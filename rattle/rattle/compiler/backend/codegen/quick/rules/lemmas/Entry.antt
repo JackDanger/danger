@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a direct call to the first operation, and the words that come in.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.flat_ir.specs.Meaning use meaning, word_for
+from Rattle.flat_ir.specs.Operators use x86_floats
+from Rattle.flat_ir.specs.Program use
+    IsPlacement, Placement, Program, is_among, names_of, parameter_keys, place_of
+from Rattle.flat_rules.specs.Lemmas.Names use are_orderly, stack_words-parameter_keys
+from Rattle.flat_rules.specs.Running use IsRunning, reading
+from Rattle.flat_stages.specs.Stages use IsLinkedWith, ReadsCode
+from Rattle.o3_interface.specs.Boundary use IsAtEntry, entry_words
+from Rattle.o3_interface.specs.Compiled use scene_of
+from Rattle.o3_interface.specs.Frame use IsPlaced, Scene, core, frame_at, processor_of, top
+from Rattle.o3_interface.specs.Lowered use IsFrom, Lowered, mir_of
+from Rattle.o3_interface.specs.Names use Names, Place, in_register, in_xmm, on_stack, word_at
+from Rattle.o3_rules.specs.Lemmas.Calls use are_words, word_found
+from Rattle.o3_rules.specs.Lemmas.Calls.Entries use plain_signature
+from Rattle.o3_rules.specs.Lemmas.Function.Entry use HasBegun
+from Rattle.o3_rules.specs.Lemmas.Function.Functions use
+    call_at, direct_is_tracked, outer_top, whole_body
+from Rattle.o3_rules.specs.Lemmas.Machine.Entering use IsTyped
+from Rattle.o3_rules.specs.Lemmas.Machine.Loops use tracked_is_lowered
+from Rattle.o3_tracking.specs.Activation use Activation, Goes, setting
+from Rattle.o3_tracking.specs.Tracks use no_points
+from Rattle.o3_tracking.specs.Words use Received, is_same_place, word_in
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use after_arguments, none_taken
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, Host, StartsCall
+from Rattle.x64_refinement.specs.Linking use Linking, signature_in
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use can_start, context_of, prologue
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Setting, function
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Types use Concrete, Declarations
+from native.Bool use eqb
+from native.List use get_elem?, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Words
+
+same_place : (place : Place) → is_same_place place place ≡ true
+same_place (in_register _) = grind_qf only
+same_place (in_xmm _) = grind_qf only
+same_place (on_stack _) = grind_qf only
+
+mod _ (it : Core) (key : ℕ) where
+  word_for-places : (keys : List ℕ)
+      → is_among keys key ≡ true
+      → word_for keys (map (word_at it) (map place_of keys)) key
+        ≡ some (word_at it (place_of key) % 2 ^ 64)
+  word_for-places [] never = absurd (false≢true never)
+  word_for-places (first ∷ rest) listed =
+      by_test (eqb first key)
+        (λ here. let same : first ≡ key = grind_qf only here in rw here (rw same))
+        λ later. rw later (word_for-places rest (grind_qf only (listed, later)))
+
+  word_in-places : (keys : List ℕ)
+      → is_among keys key ≡ true
+      → (n : ℕ) × (word_in (map place_of keys) (map (word_at it) (map place_of keys)) (place_of key)
+          ≡ some n)
+  word_in-places [] never = absurd (false≢true never)
+  word_in-places (first ∷ rest) listed =
+      by_test (is_same_place (place_of first) (place_of key))
+        (λ here. (word_at it (place_of first), rw here))
+        λ later.
+          let differs : ¬ (key ≡ first) = λ same. false≢true (
+            sym later
+            ∙ ap (λ other. is_same_place (place_of first) (place_of other)) same
+            ∙ same_place (place_of first)) in
+          let (n, found) = word_in-places rest (grind_qf only (listed, differs)) in
+          (n, rw later found)
+
+  -- What is known of a place's word is known of its key's.
+  pub received_by_key : (keys : List ℕ) (Then : ℕ → Type 0)
+      → let words = map (word_at it) (map place_of keys) in
+        is_among keys key ≡ true
+        → word_at it (place_of key) < 2 ^ 64
+        → Received (map place_of keys) words (place_of key) Then
+        → (n : ℕ) × (word_for keys words key ≡ some n) × (n < 2 ^ 64) × Then n
+  received_by_key keys Then listed small received =
+      let (n, found) = word_in-places keys listed in
+      (word_at it (place_of key), word_for-places keys listed ∙ ap some (mod-eq_of_lt small), small,
+        subst⁻¹ Then (word_found it (map place_of keys) (place_of key) n found) (received n found))
+
+-- ## Functions that aren't generic
+
+pub has_no_arguments :
+    (declarations : Declarations) (f : Function) (arguments : List Concrete) (context : Context)
+    → f.generics.parameter_count ≡ 0
+    → context_of declarations f arguments ≡ some context
+    → arguments ≡ []
+has_no_arguments _ _ [] _ _ _ = refl
+has_no_arguments _ f (_ ∷ rest) _ is_plain found =
+    let differs : eqb (length rest + 1) f.generics.parameter_count ≡ false =
+      grind_qf only is_plain in
+    absurd (grind_qf only (found, is_plain))
+
+pub direct_signature : (linking : Linking) (it : Setting) (site : CallSite)
+    → site.way ≡ 0
+    → site.callee.generic_args ≡ []
+    → signature_in linking it (routine_of site) site.arguments
+      ≡ Convention.direct_signature it.program.declarations site.arguments site.result_type
+direct_signature linking it site is_direct is_plain =
+    ap (λ way. signature_in linking it (function site.callee site.result_type way) site.arguments)
+      is_direct
+    ∙ plain_signature linking it site.callee site.result_type site.arguments (ap length is_plain)
+
+-- ## The first operation
+
+mod _ (call : Activation) (f : Function) (program : Program) (placement : Placement) where
+  -- MIR still waits at its reserves, and the code has made its frame.
+  pub record HasEntered (bytes : Bytes) : Type 0 where
+    pub is_running : IsRunning call program placement
+    pub has_function : call.function ≡ f
+    pub is_direct : call.site.way ≡ 0
+    pub has_no_wrapper : call.frame.start ≡ call.start.cpu
+    pub typed : IsTyped (setting call).program.declarations f call.site
+    pub has_begun : HasBegun (reading call program placement) has_no_wrapper bytes
+    pub is_waiting :
+        call.start.thread ≡ resumed
+          (prologue f (whole_body typed.context f (get_elem? call.site.arguments)))
+          call.site.callers
+
+  abbrev pub GoesFromEntry : Bytes → Type 1
+  GoesFromEntry bytes =
+      Goes (reading call program placement) (no_points (meaning program placement)) false false
+        (mir_of call.scene call.start)
+        (IsFrom ((meaning program placement).enter call.frame.base (entry_words call.frame)) bytes)
+
+pub incoming_word :
+    {call : Activation} {program : Program} {placement : Placement} (key : ℕ) (Then : ℕ → Type 0)
+    → IsRunning call program placement
+    → is_among (parameter_keys program.stack_parameters) key ≡ true
+    → Received call.scene.names.parameters (entry_words call.frame) (place_of key) Then
+    → (n : ℕ) × (word_for (parameter_keys program.stack_parameters) (entry_words call.frame) key
+        ≡ some n)
+      × (n < 2 ^ 64)
+      × Then n
+incoming_word {call} {program} key Then running listed received =
+    let keys = parameter_keys program.stack_parameters in
+    let places : call.scene.names.parameters ≡ map place_of keys =
+      ap (λ (names : Names). names.parameters) running.has_names in
+    rw places (
+      received_by_key (core call.scene call.frame.start) key keys Then listed
+        (are_words call call.frame.start [ place_of key ] 0) (rw places at received))
+
+mod _ {linked : Linked} (host : Host linked) (program : Program) (placement : Placement)
+    (entry constants : ℕ) (f : Function) (site : CallSite) where
+  abbrev pub scene : Scene
+  scene = scene_of host (names_of program) x86_floats entry constants (meaning program placement)
+
+  mod _ (start : State (processor_of scene)) (starts : StartsCall host site start) where
+    pub direct_is_lowered :
+        IsPlacement program.objects placement
+        → host.setting.program.functions site.callee.id ≡ some f
+        → site.way ≡ 0
+        → entry ≡ linked.address (Symbol.Function site.callee.id)
+        → ((context : Context)
+            → context_of host.setting.program.declarations f site.callee.generic_args ≡ some context
+            → can_start context f ≡ true)
+        → (IsTyped host.setting.program.declarations f site
+            → program.stack_parameters ≡ (after_arguments
+                (signature_in host.linking host.setting (routine_of site) site.arguments).parameters
+                none_taken).stack)
+        → ((base : ℕ) (at_entry : IsAtEntry (frame_at scene start.cpu base))
+              (placed : IsPlaced (frame_at scene start.cpu base))
+              (below : top (frame_at scene start.cpu base)
+                ≤ outer_top scene f (meaning program placement) site start starts)
+              (bytes : Bytes)
+            → let call =
+                call_at scene f
+                  (meaning program placement)
+                  site start starts base at_entry placed below in
+              HasEntered call f program placement bytes
+              → GoesFromEntry call f program placement bytes)
+        → Lowered scene (meaning program placement) start (EndsCall host f site start)
+    direct_is_lowered is_placement has_function is_direct has_entry can counted goes =
+        tracked_is_lowered scene _ start _ (
+          direct_is_tracked scene f (meaning program placement) site start starts has_function
+            is_direct has_entry (are_orderly program) can
+            (λ typed. stack_words-parameter_keys program.stack_parameters ∙ counted typed)
+            λ base at_entry placed below typed bytes begun waiting.
+              goes base at_entry placed below bytes (record {
+                is_running = record {
+                  has_names = refl;
+                  has_area = refl;
+                  has_floats = refl;
+                  is_placement = is_placement;
+                };
+                has_function = refl;
+                is_direct = is_direct;
+                has_no_wrapper = refl;
+                typed = typed;
+                has_begun = begun;
+                is_waiting = waiting;
+              }))
+
+pub code_is_read : (declarations : Declarations) (f : Function) (program : Program)
+    → ((linked : Linked) (host : Host linked) (site : CallSite)
+        → IsLinkedWith host declarations site.callee.id f
+        → site.way ≡ 0
+        → ((context : Context)
+            → context_of host.setting.program.declarations f site.callee.generic_args ≡ some context
+            → can_start context f ≡ true)
+          × (IsTyped host.setting.program.declarations f site
+              → program.stack_parameters ≡ (after_arguments
+                  (signature_in host.linking host.setting
+                    (routine_of site)
+                    site.arguments).parameters
+                  none_taken).stack))
+    → ((call : Activation) (placement : Placement) (bytes : Bytes)
+        → IsLinkedWith call.scene.host declarations call.site.callee.id f
+        → HasEntered call f program placement bytes
+        → GoesFromEntry call f program placement bytes)
+    → ReadsCode declarations f program
+code_is_read declarations f program starts_well goes placement _ linked host placed is_linked site
+      start is_callee is_direct starts =
+    let own : IsLinkedWith host declarations site.callee.id f = rw is_callee is_linked in
+    let (can, counted) = starts_well linked host site own is_direct in
+    direct_is_lowered host program placement _ 0 f site start starts placed own.has_function
+      is_direct (ap (λ id. linked.address (Symbol.Function id)) (sym is_callee)) can counted
+      λ _ _ _ _ bytes. goes _ placement bytes own

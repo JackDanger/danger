@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Inside one of the linker's routines: up to a request, on from its answer, and back to the caller.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use Agree, IsWellFormed, MayBecome
+from RattleFunction.Cache use Updates, no_updates
+from RattleFunction.Frames use frames_after
+from RattleFunction.Processor use Cpu, Processor, Routine
+from RattleFunction.Simulation use
+    IsCall, IsReturn, State, Synchronizes, TablesGrow, after_step, is_kept, synchronizes, the_cache
+from RattleInstances.Behavior use MayReach
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Value use Pointer, Value, unit
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Build use Build, Region, kept_at, setting_of, source_in
+from RattleThreads.Kernel use LentStack, Service, advises, in_lent, unmaps
+from RattleThreads.Proofs.Lending use MayLend, SameBeside, still_agrees
+from RattleThreads.Proofs.Protocol use
+    Reserve, Spare, discarded, for_advice, for_release, for_unreserve, left_over, may_advise,
+    no_spare, used, with_registers
+from RattleThreads.Proofs.Solo.Plans use
+    Given, Plan, Seed, Tail, after_code, assuming, known_in, seeded
+from RattleThreads.Proofs.Solo.Ranks use if_resumed
+from RattleThreads.Proofs.Solo.Slots use by_taking
+from RattleThreads.Proofs.Solo.Stretches use after_stretch, free_is_private, moved
+from RattleThreads.Stubs use
+    Condition, IsPublicIn, Knowledge, MakesRoom, OnResult, Releases, Requests, RequestsOnly,
+    ReturnsOn, RunsWithin, encoding_in, provenance_of, stack_below
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, []
+from std.Option use Option, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+mod Inside {processor : Processor} {build : Build processor} (given : Given build) (id : ThreadId)
+    (region : Region) (routine : Routine) (arguments : List Value) (start : State processor)
+    (is_call : IsCall processor (setting_of build region) routine arguments start) where
+
+abbrev pub top : ℕ
+top = processor.frame_top (setting_of build region) routine arguments start.cpu
+
+abbrev pub scratch : ℕ → Bool
+scratch = stack_below build region top
+
+-- All of `IsReturn` but the registers.
+pub record InStub (memory : Memory) (bytes : ℕ → ℕ) (tables : processor.Tables) : Type 0 where
+  pub agree :
+      Agree ((the_cache processor (setting_of build region)).Describes tables) memory bytes
+  pub has_updates :
+      Updates (the_cache processor (setting_of build region)) (λ _. true) start.tables tables
+  pub may_become :
+      MayBecome
+        (setting_of build region)
+        (is_kept processor (setting_of build region) routine arguments start.cpu)
+        start.memory start.cpu.bytes memory bytes
+
+pub in_stub_gets :
+    {Both : Spare → State processor → Type 0} {mir code : Bool} {spare : Spare}
+    (now : State processor) (Then : Condition build)
+    → InStub now.memory now.cpu.bytes now.tables
+    → RunsWithin build scratch (λ _. false) Then now.cpu
+    → ((cpu : Cpu processor.Registers) (n : ℕ)
+        → InStub now.memory cpu.bytes now.tables
+        → Then cpu
+        → Plan given id region Both mir code spare (moved now cpu n)
+          × Plan given id region Both mir true spare (moved now cpu n))
+    → Plan given id region Both mir code spare now
+in_stub_gets {code} now Then inside gets rest =
+    after_stretch now Then code top (λ _. false)
+      (λ number block found.
+        is_call.stack_is_free number block
+          (sym (inside.may_become.same_stack_blocks number) ∙ found))
+      inside.agree (λ _ never. absurd (false≢true never)) gets
+      λ cpu n same in_sync. rest cpu n (record {
+        agree = in_sync;
+        has_updates = inside.has_updates;
+        may_become = record {
+          same_addresses = inside.may_become.same_addresses;
+          same_stack_blocks = inside.may_become.same_stack_blocks;
+          same_private_bytes = λ address kept private.
+              same address (grind_qf only kept)
+              ∙ inside.may_become.same_private_bytes address kept private;
+        };
+      })
+
+abbrev pub asking_at : Cpu processor.Registers → (m n : ℕ) → State processor
+asking_at cpu m n = record start { cpu = cpu; steps = m; instructions = n }
+
+-- The stub gets to a request, before MIR has moved.
+pub until_request :
+    {mir code : Bool} {spare : Spare} (service : Service) (Then : Condition build)
+    (cpu : Cpu processor.Registers) (m n : ℕ)
+    → InStub start.memory cpu.bytes start.tables
+    → Requests build scratch service Then cpu
+    → ((last : Cpu processor.Registers) (k : ℕ) (has_moved : Bool)
+        → InStub start.memory last.bytes start.tables
+        → IsWellFormed (setting_of build region) start.memory last.bytes
+        → build.host.kernel.service_at last.registers ≡ some service
+        → Then last
+        → Plan given id region (Tail given id region) mir has_moved spare (asking_at last m k))
+    → Plan given id region (Tail given id region) mir code spare (asking_at cpu m n)
+until_request {code} service Then cpu m n inside asks rest =
+    in_stub_gets (asking_at cpu m n)
+      (λ last. (build.host.kernel.service_at last.registers ≡ some service) × Then last) inside
+      asks
+      λ last k still holds.
+        (assuming λ is_valid. rest last k code still is_valid.0 holds.0 holds.1,
+          assuming λ is_valid. rest last k true still is_valid.0 holds.0 holds.1)
+
+abbrev pub answered_at : Thread → (later : State processor) (m n : ℕ) → State processor
+answered_at thread later m n = record later {
+  thread = thread;
+  frames = frames_after start.thread start.frames;
+  touched = [];
+  steps = m;
+  instructions = n;
+}
+
+-- The caller can go on if the routine returns this value.
+abbrev pub CallerGoesOn : Thread → Value → Type 0
+CallerGoesOn thread value =
+    (later : State processor)
+    → IsReturn processor (setting_of build region) routine arguments start value later
+    → (m n : ℕ) → Seed given id region (answered_at thread later m n)
+
+abbrev pub HasReturned : Value → Condition build
+HasReturned value last =
+    (later : Knowledge build)
+    → IsPublicIn build later (provenance_of value)
+    → processor.Returns (setting_of build region) (encoding_in build later) routine arguments
+        start.cpu value last
+
+pub until_return : (thread : Thread) (value : Value) (later : State processor) (m n : ℕ)
+    → InStub later.memory later.cpu.bytes later.tables
+    → RunsWithin build scratch (λ _. false) (HasReturned value) later.cpu
+    → IsPublicIn build (known_in build later) (provenance_of value)
+    → CallerGoesOn thread value
+    → Tail given id region no_spare (answered_at thread later m n)
+until_return thread value later m n inside gets is_known goes_on =
+    in_stub_gets (answered_at thread later m n) (HasReturned value) inside gets
+      λ cpu k still has_returned.
+        let seed =
+          goes_on (record later { cpu = cpu })
+            (record {
+              in_sync = still.agree;
+              returns = has_returned (known_in build later) is_known;
+              memory = still.may_become;
+              tables = still.has_updates;
+            })
+            m k in
+        (seeded seed, seeded seed)
+
+pub still_in_stub : (cpu : Cpu processor.Registers)
+    → InStub start.memory cpu.bytes start.tables
+    → {memory : Memory} {bytes : ℕ → ℕ} {tables : processor.Tables}
+    → MayBecome (setting_of build region) (λ _. true) start.memory cpu.bytes memory bytes
+    → TablesGrow processor (setting_of build region) start.tables tables
+    → Agree ((the_cache processor (setting_of build region)).Describes tables) memory bytes
+    → InStub memory bytes tables
+still_in_stub _ inside changed updated in_sync = record {
+  agree = in_sync;
+  has_updates = updated;
+  may_become = record {
+    same_addresses = changed.same_addresses;
+    same_stack_blocks = changed.same_stack_blocks;
+    same_private_bytes = λ address kept was_private.
+        changed.same_private_bytes address refl was_private
+        ∙ inside.may_become.same_private_bytes address kept was_private;
+  };
+}
+
+pub after_lending : (lent : Option LentStack) (old new : ℕ → ℕ)
+    → ((address : ℕ) → in_lent lent address ≡ true → scratch address ≡ true)
+    → MayLend (setting_of build region) start.memory lent
+    → SameBeside lent old new
+    → InStub start.memory old start.tables
+    → InStub start.memory new start.tables
+after_lending lent old new is_scratch may_lend same inside = record {
+  agree =
+      still_agrees (setting_of build region) start.memory lent may_lend
+        ((the_cache processor (setting_of build region)).Describes start.tables) old new same
+        inside.agree;
+  has_updates = inside.has_updates;
+  may_become = record {
+    same_addresses = inside.may_become.same_addresses;
+    same_stack_blocks = inside.may_become.same_stack_blocks;
+    same_private_bytes = λ address kept private.
+        same address (grind_qf only (kept, is_scratch address))
+        ∙ inside.may_become.same_private_bytes address kept private;
+  };
+}
+
+abbrev pub Resumption :
+    (cpu : Cpu processor.Registers) (m n : ℕ) (result : ℤ) (kept : Spare)
+    (IsNext : Memory → Thread → Type 0)
+    → Type 0
+Resumption cpu m n result kept IsNext =
+    (later : State processor) (registers : processor.Registers) (thread : Thread)
+    → Synchronizes processor (setting_of build region) (asking_at cpu m n) later
+    → build.host.kernel.Resumes cpu.registers result registers
+    → IsNext later.memory thread
+    → Tail given id region kept (
+        with_registers build
+          (after_step processor (setting_of build region) later thread later.memory) registers)
+
+mod _ (cpu : Cpu processor.Registers) (m n : ℕ)
+    (inside : InStub start.memory cpu.bytes start.tables) {some_bytes : ℕ → ℕ}
+    (well_formed : IsWellFormed (setting_of build region) start.memory some_bytes) where
+  pub resuming :
+      (result : ℤ) (kept : Spare) (IsNext : Memory → Thread → Type 0) (Then : Condition build)
+      → OnResult build scratch result Then cpu
+      → ((later : State processor) (thread : Thread)
+          → InStub later.memory later.cpu.bytes later.tables
+          → Then later.cpu
+          → IsNext later.memory thread
+          → Tail given id region kept (answered_at thread later (suc m) n))
+      → Resumption cpu m n result kept IsNext
+  resuming _ _ _ _ on_result rest _ registers thread
+        (synchronizes {memory} {bytes} {tables} changed updated in_sync _) is_resumed is_next =
+      let after : Cpu processor.Registers = record { registers = registers; bytes = bytes } in
+      let private =
+        free_is_private (setting_of build region) top start.memory some_bytes well_formed
+          is_call.stack_is_free in
+      rest (record start { memory = memory; cpu = after; tables = tables }) thread
+        (still_in_stub cpu inside changed updated in_sync)
+        (on_result after is_resumed λ address is_scratch.
+          changed.same_private_bytes address refl (private address is_scratch))
+        is_next
+
+  pub giving : (result : ℤ) (value : Value) (next : Thread)
+      → ((later : Knowledge build) → IsPublicIn build later (provenance_of value))
+      → ReturnsOn build region (known_in build start) routine arguments start.cpu result value cpu
+      → CallerGoesOn next value
+      → Resumption cpu m n result no_spare λ _ thread. thread ≡ next
+  giving result value _ is_known does goes_on =
+      resuming result no_spare _ (RunsWithin build scratch (λ _. false) (HasReturned value)) does
+        λ later thread still gets is_next.
+          until_return thread value later (suc m) n still gets (is_known (known_in build later))
+            (subst (λ it. CallerGoesOn it value) (sym is_next) goes_on)
+
+pub at_the_call : InStub start.memory start.cpu.bytes start.tables
+at_the_call = record {
+  agree = is_call.in_sync;
+  has_updates = no_updates;
+  may_become = record {
+    same_addresses = λ _ block found _. (block, found, refl, refl);
+    same_stack_blocks = λ _. refl;
+    same_private_bytes = λ _ _ _. refl;
+  };
+}
+
+mod _ (thread : Thread) (Then : Condition build) (m : ℕ)
+    (rest : (later : State processor) (n : ℕ)
+      → InStub later.memory later.cpu.bytes later.tables
+      → Then later.cpu
+      → Tail given id region no_spare (answered_at thread later m n)) where
+  pub unreserving : (spare : Reserve) (later : State processor) (n : ℕ)
+      → InStub later.memory later.cpu.bytes later.tables
+      → Requests build scratch
+          (unmaps spare.pages)
+          (λ cpu. (result : ℤ) → OnResult build scratch result Then cpu)
+          later.cpu
+      → Tail given id region (left_over spare) (answered_at thread later m n)
+  unreserving spare later n inside asks =
+      in_stub_gets (answered_at thread later m n) _ inside asks λ cpu k still holds.
+        let after = λ (registers : processor.Registers). record later {
+          cpu = record cpu { registers = registers };
+        } in
+        let plan : Tail given id region (left_over spare)
+            (moved (answered_at thread later m n) cpu k) =
+          after_code (some (unmaps spare.pages)) holds.0 (if_resumed cpu.registers)
+            (λ _. no_spare) (λ way. answered_at thread (after way.1) m k)
+            (λ _ next.
+              for_unreserve spare refl
+                λ result registers is_resumed. next (result, registers, is_resumed))
+            λ way.
+              rest (after way.1) k still (holds.1 way.0 (after way.1).cpu way.2 λ _ _. refl) in
+        (plan, plan)
+
+  releasing : (index : ℕ)
+      → index < 2
+      → (later : State processor) (n : ℕ) → InStub later.memory later.cpu.bytes later.tables
+      → Releases build scratch index Then later.cpu
+      → Tail given id region no_spare (answered_at thread later m n)
+  releasing index below later n inside gets =
+      in_stub_gets (answered_at thread later m n) _ inside gets λ cpu k still locks.
+        let after = λ (registers : processor.Registers). record later {
+          cpu = record cpu { registers = registers };
+        } in
+        let plan : Tail given id region no_spare (moved (answered_at thread later m n) cpu k) =
+          by_taking (moved (answered_at thread later m n) cpu k) index false Then
+            (λ address.
+              Requests build scratch (unmaps (kept_at build address))
+                λ last. (result : ℤ) → OnResult build scratch result Then last)
+            below locks (λ registers. rest (after registers) (suc k) still)
+            λ address registers _.
+              unreserving (used (kept_at build address)) (after registers) (suc k) still in
+        (plan, plan)
+
+pub making_room : (thread : Thread) (value : Value) (m : ℕ)
+    → ((later : Knowledge build) → IsPublicIn build later (provenance_of value))
+    → CallerGoesOn thread value
+    → (later : State processor) (n : ℕ) → InStub later.memory later.cpu.bytes later.tables
+    → MakesRoom build region (known_in build start) routine arguments start.cpu value later.cpu
+    → Tail given id region no_spare (answered_at thread later m n)
+making_room thread value m is_known goes_on =
+    releasing thread _ m
+      (releasing thread _ m
+        (λ later n still gets.
+          until_return thread value later m n still gets (is_known (known_in build later))
+            goes_on)
+        1 omega)
+      0 omega
+
+-- Linux granted the pages, and the stub says how to back them.
+pub advising :
+    (part : Range) (size : ℕ) (value : Value) (thread : Thread) (later : State processor)
+    (m n : ℕ)
+    → MayReach (source_in build) (on_memory (MemoryOp.map_pages size))
+    → InStub later.memory later.cpu.bytes later.tables
+    → Requests build scratch
+        (advises part)
+        (λ cpu. (result : ℤ)
+          → ReturnsOn build region
+              (known_in build start)
+              routine arguments start.cpu result value cpu)
+        later.cpu
+    → IsPublicIn build (known_in build later) (provenance_of value)
+    → CallerGoesOn thread value
+    → Tail given id region may_advise (answered_at thread later m n)
+advising part size value thread later m n reached inside asks is_known goes_on =
+    in_stub_gets (answered_at thread later m n) _ inside asks λ cpu k still holds.
+      let after = λ (registers : processor.Registers). record later {
+        cpu = record cpu { registers = registers };
+      } in
+      let plan : Tail given id region may_advise (moved (answered_at thread later m n) cpu k) =
+        after_code (some (advises part)) holds.0 (if_resumed cpu.registers) (λ _. no_spare)
+          (λ way. answered_at thread (after way.1) m k)
+          (λ _ next.
+            for_advice part size refl reached
+              λ result registers is_resumed. next (result, registers, is_resumed))
+          λ way.
+            until_return thread value (after way.1) m k still
+              (holds.1 way.0 (after way.1).cpu way.2 λ _ _. refl) is_known goes_on in
+      (plan, plan)
+
+-- MIR has unmapped the pages, and the stub has yet to.
+pub releasing_pages :
+    (pointer : Pointer) (size : ℕ) (thread : Thread) (later : State processor) (m n : ℕ)
+    → MayReach (source_in build) (on_memory (MemoryOp.unmap_pages pointer size))
+    → InStub later.memory later.cpu.bytes later.tables
+    → RequestsOnly build region
+        (known_in build start)
+        routine arguments start.cpu
+        (unmaps (range pointer.address size))
+        unit later.cpu
+    → CallerGoesOn thread unit
+    → Tail given id region
+        (discarded (range pointer.address size))
+        (answered_at thread later m n)
+releasing_pages pointer size thread later m n reached inside asks goes_on =
+    let part = range pointer.address size in
+    in_stub_gets (answered_at thread later m n) _ inside asks λ cpu k still holds.
+      let after = λ (registers : processor.Registers). record later {
+        cpu = record cpu { registers = registers };
+      } in
+      let plan : Tail given id region (discarded part)
+          (moved (answered_at thread later m n) cpu k) =
+        after_code (some (unmaps part)) holds.0 (if_resumed cpu.registers) (λ _. no_spare)
+          (λ way. answered_at thread (after way.1) m k)
+          (λ _ next.
+            for_release part pointer size refl reached
+              λ result registers is_resumed. next (result, registers, is_resumed))
+          λ way.
+            until_return thread unit (after way.1) m k still
+              (holds.1 way.0 (after way.1).cpu way.2 λ _ _. refl) tt goes_on in
+      (plan, plan)

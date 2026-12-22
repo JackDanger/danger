@@ -1,0 +1,111 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Mapping a file's bytes, advice about those pages, and ending the process by a signal.
+
+ghost { from Rattle.assembler.specs.Assembler use Meets };
+ghost { use Rattle.runtime.specs.Routines as spec };
+
+use crate::at;
+use crate::linux::{
+    self, SIGNAL_SET_BYTES, SYS_EXIT_GROUP, SYS_GETPID, SYS_GETTID, SYS_MADVISE, SYS_MMAP,
+    SYS_RT_SIGPROCMASK, SYS_TGKILL,
+};
+use assembler::Instruction::{Alu, Mov, Ret, Shift, Store, Ud2, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R12, R13, Rax, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::Source::{Imm, Reg};
+use assembler::{AluOp, Assembler, Condition, RelativeOp, ShiftOp, Width};
+use object::Code;
+
+const PROT_READ: i32 = 0x1;
+
+const MAP_PRIVATE: i32 = 0x2;
+
+const SIG_UNBLOCK: i32 = 1;
+
+const EXIT_BY_SIGNAL: i32 = 128;
+
+/// `fn(descriptor: u64, offset: u64, size: u64) -> *const u8`, which is null if Linux refuses or
+/// the size is 0. The pages are private and read-only.
+pub fn map() -> Code
+    ensures { Meets result spec.MapFileCode }
+{
+    let mut asm = Assembler::new();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+
+    asm.emit(Alu(AluOp::Cmp, Rdx, Imm(0)));
+    asm.jump(RelativeOp::JumpIf(Condition::Equal), to_failed);
+    asm.emit(Mov(R8, Reg(Rdi)));
+    asm.emit(Mov(R9, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rdx)));
+    asm.emit(Mov(Rdi, Imm(0)));
+    asm.emit(Mov(Rdx, Imm(PROT_READ)));
+    asm.emit(Mov(R10, Imm(MAP_PRIVATE)));
+    linux::call(&mut asm, SYS_MMAP);
+    linux::jump_if_failed(&mut asm, to_failed);
+    asm.emit(Ret);
+
+    asm.bind(failed);
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+
+    asm.finish_short()
+}
+
+/// `fn(start: *const u8, size: u64, advice: u64)`. Advice changes nothing that a program sees, so
+/// a refusal doesn't matter.
+pub fn advise() -> Code
+    ensures { Meets result spec.AdviseFileCode }
+{
+    let mut asm = Assembler::new();
+    linux::call(&mut asm, SYS_MADVISE);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(signal: u8) -> !`. It unblocks the signal in this thread and sends it to this thread. If the
+/// process survives that, as when the signal is ignored, it exits with 128 plus the signal.
+pub fn end_by_signal() -> Code
+    ensures { Meets result spec.EndBySignalCode }
+{
+    let mut asm = Assembler::new();
+
+    asm.emit(ZeroExtend(Rdi, Width::Bits8));
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Alu(AluOp::Sub, Rcx, Imm(1)));
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(Shift(ShiftOp::Shl, Rax));
+    asm.emit(Alu(AluOp::Sub, Rsp, Imm(SIGNAL_SET_BYTES)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rax));
+
+    asm.emit(Mov(Rdi, Imm(SIG_UNBLOCK)));
+    asm.emit(Mov(Rsi, Reg(Rsp)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Mov(R10, Imm(SIGNAL_SET_BYTES)));
+    linux::call(&mut asm, SYS_RT_SIGPROCMASK);
+
+    linux::call(&mut asm, SYS_GETPID);
+    asm.emit(Mov(R13, Reg(Rax)));
+    linux::call(&mut asm, SYS_GETTID);
+    asm.emit(Mov(Rsi, Reg(Rax)));
+    asm.emit(Mov(Rdi, Reg(R13)));
+    asm.emit(Mov(Rdx, Reg(R12)));
+    linux::call(&mut asm, SYS_TGKILL);
+
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Alu(AluOp::Add, Rdi, Imm(EXIT_BY_SIGNAL)));
+    linux::call(&mut asm, SYS_EXIT_GROUP);
+    asm.emit(Ud2);
+
+    asm.finish_short()
+}
+
+/// `fn() -> isize`. Pure no-libc binaries have no C `errno`, so return 0.
+pub fn last_os_error() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+    asm.finish_short()
+}

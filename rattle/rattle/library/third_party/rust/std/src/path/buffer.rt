@@ -1,0 +1,361 @@
+// Modified by Anthropic, 2026-12-14
+
+use core::cmp::Ordering;
+use core::convert::Infallible;
+use core::hash::{Hash, Hasher};
+use core::ops::DerefUnsized;
+use core::option::ToTarget;
+use core::slice::words::find_byte;
+use core::str::FromStr;
+use crate::borrow::CowStr;
+use crate::ffi::{AsOsStr, OsString, RefOsStr};
+use crate::fmt::{self, Debug, Formatter};
+use crate::path::key::{are_equal, hash, order};
+use crate::path::{Ancestors, AsPath, Components, Display, Iter, RefPath, StripPrefixError};
+use crate::string::String;
+use crate::vec::Vec;
+
+#[derive(Clone, Drop)]
+pub struct PathBuf {
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Default for PathBuf {
+    ghost is_default = { λ it. it.bytes ≡ [] };
+
+    fn default() -> PathBuf {
+        PathBuf::new()
+    }
+}
+
+impl PathBuf {
+    #[inline]
+    pub const fn new() -> PathBuf
+        ensures { result.bytes ≡ [] }
+    {
+        PathBuf { bytes: Vec::new() }
+    }
+
+    pub fn with_capacity(capacity: usize) -> PathBuf
+        ensures { result.bytes ≡ [] }
+    {
+        PathBuf { bytes: Vec::with_capacity(capacity) }
+    }
+
+    #[inline]
+    pub fn as_path(&self) -> RefPath<'_>
+        ensures { result.bytes.now ≡ self.now.bytes }
+    {
+        RefPath::of(self.bytes.as_slice())
+    }
+
+    #[inline]
+    pub fn into_os_string(self) -> OsString
+        ensures { result ≡ self.bytes }
+    {
+        OsString::from_vec(self.bytes)
+    }
+
+    /// An absolute path replaces this one.
+    pub fn push<P: AsPath + Drop>(&mut self, path: P)
+        ensures { self.new.bytes ≡ specs.parts.joined self.old.bytes (P-AsPath.text path) }
+    {
+        let added = path.as_ref();
+        if added.is_absolute() {
+            self.bytes.clear();
+        } else if needs_separator(self.bytes.as_slice()) {
+            self.bytes.push(b'/');
+        }
+        Vec::extend_from_bytes(&mut self.bytes, added.bytes());
+    }
+
+    /// Goes to the parent, and returns whether there was one.
+    pub fn pop(&mut self) -> bool
+        ensures moves { result ≡ true → specs.parts.IsParent self.old.bytes (Some self.new.bytes) }
+        ensures stays { result ≡ false → specs.parts.IsParent self.old.bytes None × (self.new.bytes ≡ self.old.bytes) }
+    {
+        let Some(parent) = self.as_path().parent() else {
+            return false;
+        };
+        let len = parent.bytes().len();
+        self.bytes.truncate(len);
+        true
+    }
+
+    pub fn set_file_name<S: AsOsStr + Drop>(&mut self, name: S)
+        ensures {
+            (text : List ℕ) × S-AsOsStr.as_ref_gives name text
+            × specs.edits.IsRenamed self.old.bytes text self.new.bytes
+        }
+    {
+        if self.as_path().file_name().is_some() {
+            self.pop();
+        }
+        self.push(name.as_ref());
+    }
+
+    /// Replaces the extension, or removes it if the new one is empty. Otherwise it is like `add_extension`.
+    pub fn set_extension<S: AsOsStr + Drop>(&mut self, extension: S) -> bool
+        ensures edits {
+            (text : List ℕ) × S-AsOsStr.as_ref_gives extension text × specs.parts.Lacks 47 text
+            × specs.edits.SetsExtension self.old.bytes text result self.new.bytes
+        }
+        panics_only_if {
+            ((text : List ℕ) × S-AsOsStr.as_ref_gives extension text × ¬ (specs.parts.Lacks 47 text))
+            ⊎ S-AsOsStr.as_ref-allows this-call (record { now = extension }) panic
+            ⊎ S-Drop.drop-allows this-call extension panic
+        }
+    {
+        let removed = match self.as_path().extension() {
+            Some(old) => old.as_bytes().len() + 1,
+            None => 0,
+        };
+        self.replace_end(removed, extension.as_ref().as_bytes())
+    }
+
+    /// Returns whether there was a file's name to add it to. Panics if the extension has a separator.
+    pub fn add_extension<S: AsOsStr + Drop>(&mut self, extension: S) -> bool
+        ensures edits {
+            (text : List ℕ) × S-AsOsStr.as_ref_gives extension text × specs.parts.Lacks 47 text
+            × specs.edits.AddsExtension self.old.bytes text result self.new.bytes
+        }
+        panics_only_if {
+            ((text : List ℕ) × S-AsOsStr.as_ref_gives extension text × ¬ (specs.parts.Lacks 47 text))
+            ⊎ S-AsOsStr.as_ref-allows this-call (record { now = extension }) panic
+            ⊎ S-Drop.drop-allows this-call extension panic
+        }
+    {
+        let added = extension.as_ref().as_bytes();
+        if added.is_empty() { self.as_path().file_name().is_some() } else { self.replace_end(0, added) }
+    }
+
+    /// Puts an extension in place of the last bytes of the file's name, and of any separators after it.
+    fn replace_end(&mut self, removed: usize, extension: &[u8]) -> bool
+        ensures edits { specs.edits.EndsAnew self.old.bytes removed extension.now result self.new.bytes }
+        ensures lacks { specs.parts.Lacks 47 extension.now }
+        panics_only_if { ¬ (specs.parts.Lacks 47 extension.now) }
+    {
+        assert!(find_byte(b'/', extension).is_none());
+        if self.as_path().file_name().is_none() {
+            return false;
+        }
+
+        let end = self.as_path().components().as_path().bytes().len();
+        self.bytes.truncate(end.saturating_sub(removed));
+        if !extension.is_empty() {
+            self.bytes.push(b'.');
+            self.bytes.extend_from_slice(extension);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+        ensures { self.new.bytes ≡ [] }
+    {
+        self.bytes.clear();
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    pub fn reserve(&mut self, additional: usize)
+        ensures { self.new.bytes ≡ self.old.bytes }
+    {
+        self.bytes.reserve(additional);
+    }
+
+    pub fn shrink_to_fit(&mut self)
+        ensures { self.new.bytes ≡ self.old.bytes }
+    {
+        self.bytes.shrink_to_fit();
+    }
+}
+
+fn needs_separator(path: &[u8]) -> bool
+    ensures { result ≡ not (eqb (length path.now) 0 || specs.parts.is_separator path.now (length path.now - 1)) }
+{
+    !path.is_empty() && path[path.len() - 1] != b'/'
+}
+
+impl Debug for PathBuf {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.as_path().as_os_str(), f)
+    }
+}
+
+impl From<OsString> for PathBuf {
+    ghost from_gives = { λ text path. path.bytes ≡ text };
+
+    fn from(text: OsString) -> PathBuf {
+        PathBuf { bytes: text.into_vec() }
+    }
+}
+
+impl From<String> for PathBuf {
+    ghost from_gives = { λ text path. path.bytes ≡ text };
+
+    fn from(text: String) -> PathBuf {
+        PathBuf { bytes: text.into_bytes() }
+    }
+}
+
+impl From<&str> for PathBuf {
+    ghost from_gives = { λ text path. path.bytes ≡ text.now };
+
+    fn from(text: &str) -> PathBuf {
+        RefPath::new(text).to_path_buf()
+    }
+}
+
+impl From<RefOsStr<'_>> for PathBuf {
+    ghost from_gives = { λ text path. path.bytes ≡ text.bytes.now };
+
+    fn from(text: RefOsStr<'_>) -> PathBuf {
+        RefPath::new(text).to_path_buf()
+    }
+}
+
+impl From<RefPath<'_>> for PathBuf {
+    ghost from_gives = { λ borrowed path. path.bytes ≡ borrowed.bytes.now };
+
+    fn from(path: RefPath<'_>) -> PathBuf {
+        path.to_path_buf()
+    }
+}
+
+impl<S: AsOsStr> From<&S> for PathBuf {
+    ghost from_gives = { λ text path. S-AsOsStr.as_ref_gives text.now path.bytes };
+
+    fn from(text: &S) -> PathBuf {
+        PathBuf::from(S::as_ref(text))
+    }
+}
+
+impl FromStr for PathBuf {
+    type Err = Infallible;
+
+    ghost from_str_gives = { λ text result. result ≡ Ok (record { bytes = text }) };
+
+    fn from_str(text: &str) -> Result<PathBuf, Infallible> {
+        Ok(PathBuf::from(text))
+    }
+}
+
+impl<'a> DerefUnsized<'a> for PathBuf {
+    type Ref = RefPath<'a>;
+
+    #[inline]
+    fn deref(&'a self) -> RefPath<'a> {
+        self.as_path()
+    }
+}
+
+impl<'a> ToTarget for &'a PathBuf {
+    type Target = RefPath<'a>;
+
+    ghost to_target_gives = { λ it target. target.bytes.now ≡ it.now.bytes };
+
+    #[inline]
+    fn to_target(it: &'a PathBuf) -> RefPath<'a> {
+        it.as_path()
+    }
+}
+
+impl<'a> IntoIterator for &'a PathBuf {
+    type Item = RefOsStr<'a>;
+    type IntoIter = Iter<'a>;
+
+    ghost into_iter_gives = { λ path made. made ≡ record { rest = path.now.bytes; is_at_start = true } };
+
+    fn into_iter(self) -> Iter<'a> {
+        self.as_path().iter()
+    }
+}
+
+impl<P: AsPath + Drop> Extend<P> for PathBuf {
+    ghost extend_one_gives = {
+        λ before item after. after.bytes ≡ specs.parts.joined before.bytes (P-AsPath.text item)
+    };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = P> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push(item);
+        }
+    }
+
+    fn extend_one(collection: &mut PathBuf, item: P) {
+        collection.push(item);
+    }
+}
+
+impl<P: AsPath + Drop> FromIterator<P> for PathBuf {
+    ghost start_gives = { λ it. it ≡ Some (record { bytes = [] }) };
+    ghost collect_one_gives = {
+        λ before item wants_more after.
+            (after.bytes ≡ specs.parts.joined before.bytes (P-AsPath.text item)) × (wants_more ≡ true)
+    };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> PathBuf
+    where
+        I: IntoIterator<Item = P> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = PathBuf::new();
+        collected.extend(items);
+        collected
+    }
+
+    fn start_collecting() -> Option<PathBuf> {
+        Some(PathBuf::new())
+    }
+
+    fn collect_one(collected: &mut PathBuf, item: P, _more: usize) -> bool {
+        collected.push(item);
+        true
+    }
+}
+
+impl PartialEq for PathBuf {
+    ghost eq = { λ x y. specs.cmp.is_eq (specs.path.order x.bytes y.bytes) };
+
+    fn eq(&self, other: &Self) -> bool {
+        are_equal(self.bytes.as_slice(), other.bytes.as_slice())
+    }
+}
+
+impl Eq for PathBuf {}
+
+impl PartialOrd for PathBuf {
+    ghost partial_cmp = { λ x y. Some (specs.path.order x.bytes y.bytes) };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(order(self.bytes.as_slice(), other.bytes.as_slice()))
+    }
+}
+
+impl Ord for PathBuf {
+    ghost cmp = { λ x y. specs.path.order x.bytes y.bytes };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        order(self.bytes.as_slice(), other.bytes.as_slice())
+    }
+}
+
+impl Hash for PathBuf {
+    ghost hash = { λ x. specs.path.hash x.bytes };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash(self.bytes.as_slice(), state);
+    }
+}

@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Which interrupts a processor may take between two instructions. CR8 holds back vectors whose
+-- priority class is at most its value, and a debug trap goes first. `route` holds back or diverts
+-- them for virtual machines. SDM 3A 7.8, 9.4, 13.8.3 and 13.9, APM 2 8.5.2 and 16.6.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, eqBits, false, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&&◌, ◌&&◌, ◌==◌, ◌||◌, ◌≡◌,
+}
+use X86.Machine.ApicRules.{
+  Apic-afterInit, Apic-afterNmi, Apic-deliverable, Apic-dispatch, Apic-raced,
+}
+use X86.Machine.Guest.Arrival.{Arrival, Route, eqRoute}
+use X86.Machine.Guest.Route.{Regs-interruptFlag, Regs-postedBy, Regs-route}
+use X86.State.Apic.{Apic, PreemptionTimer, eqPreemptionTimer, priorityClass}
+use X86.State.Interrupt.{Interrupt}
+use X86.State.Mode.{Regs-in64BitMode, Regs-inUserMode, Regs-trapDue}
+use X86.State.Regs.{InterruptShadow, Regs, eqInterruptShadow}
+use X86.State.Regs.InterruptShadow.{movSs, sti}
+use X86.State.Uintr
+use X86.State.Virt
+use X86.Std.Option
+
+unfoldable pub Regs-takes : (r : Regs) (a : Apic) (x : Arrival) → Bool
+Regs-takes r a x = Regs-route r a.preemptionTimer x == Route.deliver
+
+unfoldable pub Regs-takesInterrupts : (r : Regs) (a : Apic) → Bool
+Regs-takesInterrupts r a =
+    Regs-interruptFlag r
+    && r.interruptShadow == InterruptShadow.none
+    && ! Regs-trapDue r
+    && Regs-takes r a Arrival.interrupt
+
+-- NMIs wait after a load of SS, and after STI except with FRED or in a guest.
+unfoldable pub Regs-delaysNmi : (r : Regs) → Bool
+Regs-delaysNmi r =
+    r.interruptShadow == movSs
+    || (r.interruptShadow == sti && ! r.cr4.fred && ! Virt.inGuest r.virt)
+
+unfoldable pub Regs-takesNmi : (r : Regs) (a : Apic) → Bool
+Regs-takesNmi r a =
+    ! r.nmiBlocked && ! Regs-delaysNmi r && ! Regs-trapDue r && Regs-takes r a Arrival.nmi
+
+unfoldable pub Regs-takesUser : (r : Regs) (a : Apic) → Bool
+Regs-takesUser r a =
+    r.cr4.uintr
+    && r.uintr.uif
+    && Regs-inUserMode r
+    && Regs-in64BitMode r
+    && r.interruptShadow != movSs
+    && ! Regs-trapDue r
+    && Regs-takes r a Arrival.user
+
+unfoldable pub Regs-masks : (r : Regs) (vector : Bits 8) → Bool
+Regs-masks r vector = Bits.ule (priorityClass vector) r.cr8
+
+-- The event is pending. Those that the controller does not hold always count.
+unfoldable pub Regs-arrived : (r : Regs) (a : Apic) → Arrival → Bool
+Regs-arrived r a Arrival.init = a.initPending
+Regs-arrived r a Arrival.sipi = Option.isSome a.sipiVector
+Regs-arrived r a Arrival.nmi = a.nmiPending
+Regs-arrived r a Arrival.interrupt =
+    Option.isSome a.extIntPending
+    || (Apic-raced a && Option.all (Regs-masks r) (Apic-deliverable a))
+    || Option.any (λ v. ! Regs-masks r v && ! Regs-postedBy r v) (Apic-deliverable a)
+Regs-arrived r a Arrival.preemption = a.preemptionTimer == PreemptionTimer.expired
+Regs-arrived r a Arrival.doorbell =
+    if Virt.inVmxGuest r.virt
+    then Option.any (λ v. ! Regs-masks r v && Regs-postedBy r v) (Apic-deliverable a)
+    else a.doorbell
+Regs-arrived r a Arrival.user = true
+Regs-arrived r a Arrival.virtualNmi = true
+Regs-arrived r a Arrival.owed = true
+
+-- The event is there, and guest mode decides what it does.
+unfoldable pub Regs-diverts : (r : Regs) (a : Apic) (x : Arrival) → Bool
+Regs-diverts r a x = Regs-route r a.preemptionTimer x == Route.divert && Regs-arrived r a x
+
+pub data Accepted : Type 0 where
+  deliver : (e : Interrupt) → Accepted
+  -- Call the handler for user interrupts.
+  user : Accepted
+  -- Reset the processor.
+  init : Accepted
+  -- Drop an INIT and stay in a shutdown entered inside an NMI handler. SDM 3A 7.15.
+  ignoredInit : Accepted
+  -- Start a waiting processor at a page of low memory.
+  sipi : (page : Bits 8) → Accepted
+  -- Let guest mode handle the event.
+  diverted : (x : Arrival) → Accepted
+
+-- What a processor may take, with its controller afterwards.
+pub data Accept (p : Profile) (r : Regs) (a : Apic) : Accepted → Apic → Type 0 where
+  external :
+      (vector : Bits 8) (ready : Regs-takesInterrupts r a ≡ true)
+      (highest : Apic-deliverable a ≡ some vector) (unmasked : Regs-masks r vector ≡ false)
+      → Accept p r a (deliver (Interrupt.external vector)) (Apic-dispatch a vector)
+  -- A vector of the same class that was offered earlier goes first.
+  earlier :
+      (top vector : Bits 8) (allowed : Profile.allows p Choice.earlierVectorFirst ≡ true)
+      (ready : Regs-takesInterrupts r a ≡ true) (highest : Apic-deliverable a ≡ some top)
+      (unmasked : Regs-masks r top ≡ false)
+      (sameClass : (priorityClass vector == priorityClass top) ≡ true)
+      (offered : Bits.bit (a.irr &&& a.offered) (Bits.toNat vector) ≡ true)
+      → Accept p r a (deliver (Interrupt.external vector)) (Apic-dispatch a vector)
+  -- A new priority masked an interrupt that was already signalled, or INIT dropped it.
+  spurious :
+      (ready : Regs-takesInterrupts r a ≡ true)
+      (masked : Option.all (Regs-masks r) (Apic-deliverable a) ≡ true) (raced : Apic-raced a ≡ true)
+      → Accept p r a
+          (deliver (Interrupt.external a.spuriousVector))
+          (record a { priorityRaced = false })
+  -- From an external controller (ExtINT). CR8 does not apply.
+  extInt :
+      (vector : Bits 8) (ready : Regs-takesInterrupts r a ≡ true)
+      (pending : a.extIntPending ≡ some vector)
+      → Accept p r a (deliver (Interrupt.external vector)) (record a { extIntPending = none })
+  nmi : (ready : Regs-takesNmi r a ≡ true) (pending : a.nmiPending ≡ true)
+      → Accept p r a (deliver (Interrupt.nmi a.nmiSources)) (Apic-afterNmi a)
+  user : (ready : Regs-takesUser r a ≡ true) (pending : Uintr.pending r.uintr ≡ true)
+      → Accept p r a user a
+  init : (ready : Regs-takes r a Arrival.init ≡ true) (pending : a.initPending ≡ true)
+      → Accept p r a init (Apic-afterInit a)
+  ignoredInit :
+      (ready : Regs-takes r a Arrival.init ≡ true) (bare : Virt.isBare r.virt ≡ true)
+      (inside : r.nmiBlocked ≡ true) (pending : a.initPending ≡ true)
+      → Accept p r a ignoredInit (record a { initPending = false })
+  sipi :
+      (page : Bits 8) (ready : Regs-takes r a Arrival.sipi ≡ true)
+      (received : a.sipiVector ≡ some page) (initialized : a.initPending ≡ false)
+      → Accept p r a (sipi page) a
+  diverted : (x : Arrival) (diverts : Regs-diverts r a x ≡ true) → Accept p r a (diverted x) a

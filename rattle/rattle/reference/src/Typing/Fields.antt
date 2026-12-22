@@ -1,0 +1,78 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The fields of structs, variants and tuples.
+
+from Rattle.limits.specs.TheConstants use TUPLE_WIDTH
+use Rattle.syntax.specs.Literals as Token
+from RattleReference.Macros.Hygiene use unmarked
+from RattleReference.Names.Items use
+    Field, Id, Kind, Variant, a_data_type, is_visible, item, positional
+from RattleReference.Prelude use
+    Bool, List, Option, Text, [], attempt, expect, false, find, get_elem?, invalid, none, not,
+    numbered, pure, require, same_text, some, try_map, ℕ, if◌then◌else◌, ◌-◌, ◌<◌, ◌>>=◌, ◌>>◌,
+    ◌||◌, ◌∷◌
+from RattleReference.Traits use ParamEnv, normalize
+from RattleReference.Types use
+    Ty, has_head, head, inner_tuples, of_named, of_tuple, part, parts, substitute
+from RattleReference.Typing.Tree use Expr, field, operation
+mod Fields (env : ParamEnv) (here : Id) where
+from RattleReference.Typing.Coercions env use autoderef, is_core
+from RattleReference.Typing.Rules env use Rule, known_type, solver
+
+abbrev kind_of : Ty → Option Kind
+kind_of τ = elim (head τ) [ of_named id ↦ some (item env.items id).kind | _ ↦ none ]
+
+abbrev pub is_struct : Ty → Bool
+is_struct τ = elim (kind_of τ) [ some (a_data_type is_enum _) ↦ not is_enum | _ ↦ false ]
+
+abbrev pub variant_of : Ty → ℕ → Rule Variant
+variant_of τ which = elim (kind_of τ) [
+  | some (a_data_type _ variants) ↦ do
+    require (not (is_core "non_null" τ || is_core "table" τ || is_core "simd" τ))
+        "only the compiler makes this type"
+    expect "no such variant" (get_elem? variants which)
+  | _ ↦ invalid "not a struct or an enum"
+]
+
+abbrev field_type : Ty → Field → Rule Ty
+field_type τ declared = do
+  require (is_visible env.items here declared.visibility) "a field is private"
+  solver (normalize env (substitute (parts τ) declared.type))
+
+abbrev pub positional_fields : Ty → (which : ℕ) → Rule (List Ty)
+positional_fields τ which = variant_of τ which >>= λ declared. elim declared.form [
+  | positional ↦ try_map declared.fields (field_type τ)
+  | _ ↦ invalid "the fields aren't positional"
+]
+
+abbrev pub field_named : Ty → (which : ℕ) → Text → Rule (ℕ × Ty)
+field_named τ which name = do
+  let fields = numbered (← variant_of τ which).fields
+  (number, declared) ←
+      expect "no such field" (find (λ it. same_text (unmarked name) it.1.name) fields)
+  pure (number, (← field_type τ declared))
+
+abbrev field_of_tuple : Expr → Ty → (inner : List Ty) → ℕ → Rule Expr
+field_of_tuple place τ [] n = do
+  pure (operation (← expect "no such field" (get_elem? (parts τ) n)) (field n) [ place ])
+field_of_tuple place τ (rest ∷ inner) n =
+    if n < TUPLE_WIDTH
+    then pure (operation (part τ n) (field n) [ place ])
+    else field_of_tuple (operation rest (field TUPLE_WIDTH) [ place ]) rest inner (n - TUPLE_WIDTH)
+
+abbrev field_in : Expr → Ty → Text → Rule Expr
+field_in place τ name =
+    if is_struct τ
+    then (do (number, σ) ← field_named τ 0 name; pure (operation σ (field number) [ place ]))
+    else if not (has_head of_tuple τ) then invalid "no such field"
+    else elim (Token.literal_value name) [
+      | some (Token.integer n []) ↦ field_of_tuple place τ (inner_tuples τ) n
+      | _ ↦ invalid "no such field"
+    ]
+
+-- A private field is passed over.
+abbrev pub field_of : Expr → Text → Rule Expr
+field_of value name = do
+  found ← autoderef value λ place. known_type place >>= λ τ. attempt (field_in place τ name)
+  expect "no such field" found

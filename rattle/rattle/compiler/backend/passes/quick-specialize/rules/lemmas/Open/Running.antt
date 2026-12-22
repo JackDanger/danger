@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bodies that run alike, though their blocks and exits differ.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.specializer_rules.specs.Lemmas.Open.Shifting use
+    iterate-mapped, mapped, mapped-bind, on_leaving, run-shifted
+from Rattle.specializer_rules.specs.Shifting use ArmsStop, Stops, StopsAt, shifted, shifted_flow
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, or_fault, reserving, returning,
+    run_action, run_arms, run_body, run_statement
+from RattleDenotation.Expressions use Locals, end_storage, read
+use RattleDenotation.Operations
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Statement, Ty, abort, arm, block, exit, loop, otherwise, return, skip, switch,
+    unreachable, with_storage, ◌⨾◌
+from RattleMirOptimizer.Proofs.Locals.Simulation use run_body-append, run_single
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Code use Op
+use RattleSpecializer.Meaning
+from RattleTrees.Node use fault, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use iterate, node, pure, ◌>>=◌
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub lowered : ℕ → ℕ
+lowered zero = 0
+lowered (suc depth) = depth
+
+-- The innermost target is gone, and its exits go to `depth`.
+abbrev pub redirected : (depth : ℕ) → ℕ → ℕ
+redirected depth zero = depth
+redirected _ (suc other) = other
+
+mod _ (rest : Locals → Code Flow) where
+  abbrev IsOver : Code Flow → Type 0
+  IsOver t = (t >>= and_then rest) ≡ t
+
+  over_after : {A : Type 0} (first : Code A) (next : A → Code Flow)
+      → ((a : A) → IsOver (next a))
+      → IsOver (first >>= next)
+  over_after first next over = bind_assoc first next (and_then rest) ∙ λ i. first >>= λ a. over a i
+
+  over_choice : (test : Bool) (a b : Code Flow) → IsOver a → IsOver b → IsOver (cond test a b)
+  over_choice true _ _ p _ = p
+  over_choice false _ _ _ q = q
+
+abbrev left : Flow → Flow
+left (normally l) = exiting 0 l
+left flow = flow
+
+mod _ (context : Context) (types : List Ty) where
+  loop_is_left : (body : Body) (l : Locals)
+      → run_statement context types (loop body) l
+        ≡ mapped left (run_statement context types (loop body) l)
+  loop_is_left body l =
+      let round = λ (m : Locals). mapped after_iteration (run_body context types body m) in
+      (λ i. iterate (λ m. same m i) l) ∙ iterate-mapped left round l
+    where
+      by_flow : (flow : Flow) → after_iteration flow ≡ on_leaving left (after_iteration flow)
+      by_flow (exiting zero _) = refl
+      by_flow _ = refl
+
+      same : (m : Locals)
+          → mapped after_iteration (run_body context types body m)
+            ≡ mapped (on_leaving left) (mapped after_iteration (run_body context types body m))
+      same m =
+          (λ i. run_body context types body m >>= λ flow. pure (by_flow flow i))
+          ∙ sym (mapped-bind after_iteration _ λ it. pure (on_leaving left it))
+
+  mutual
+    is_over : (body : Body)
+        → Stops body
+        → (rest : Locals → Code Flow) (l : Locals) → IsOver rest (run_body context types body l)
+    is_over skip never _ _ = absurd never
+    is_over (last ⨾ skip) stops rest l =
+        let same = run_single context types last l in
+        ap (λ t. t >>= and_then rest) same ∙ statement_is_over last stops rest l ∙ sym same
+    is_over (_ ⨾ second ⨾ more) stops rest _ = over_after rest _ _ (elim [
+      | normally m ↦ is_over (second ⨾ more) stops rest m
+      | exiting depth m ↦ pure-bind (exiting depth m) (and_then rest)
+      | returning value ↦ pure-bind (returning value) (and_then rest)
+    ])
+
+    statement_is_over : (last : Statement)
+        → StopsAt last
+        → (rest : Locals → Code Flow) (l : Locals)
+        → IsOver rest
+            (reserving (is_some (late_method last)) for_tables (run_statement context types last l))
+    statement_is_over (with_storage _ ty body) stops rest _ = over_after rest _ _ λ pointer.
+        over_after rest _ _ λ inner.
+          let free = run_action (end_storage context ty pointer) in
+          let last : Flow → Code Flow = λ flow. free >>= λ _. pure flow in
+          let stopped = λ (k : Locals → Code Flow). is_over body stops k inner in
+          let abandoned : Locals → Code Flow = λ _. node fault in
+          ap (λ t. t >>= last >>= and_then rest) (sym (stopped abandoned))
+          ∙ ap (λ t. t >>= and_then rest) (bind_assoc _ (and_then abandoned) last)
+          ∙ over_after rest _ (λ flow. and_then abandoned flow >>= last)
+              (elim [
+                | normally _ ↦
+                    ap (λ t. t >>= and_then rest) (fault-bind last)
+                    ∙ fault-bind (and_then rest)
+                    ∙ sym (fault-bind last)
+                | exiting depth m ↦
+                    let same = pure-bind (exiting depth m) last in
+                    ap (λ t. t >>= and_then rest) same
+                    ∙ over_after rest free _ (λ _. pure-bind (exiting depth m) (and_then rest))
+                    ∙ sym same
+                | returning value ↦
+                    let same = pure-bind (returning value) last in
+                    ap (λ t. t >>= and_then rest) same
+                    ∙ over_after rest free _ (λ _. pure-bind (returning value) (and_then rest))
+                    ∙ sym same
+              ])
+          ∙ sym (bind_assoc _ (and_then abandoned) last)
+          ∙ ap (λ t. t >>= last) (stopped abandoned)
+    statement_is_over (Statement.cond _ a b) stops rest l =
+        over_after rest _ _
+          λ holds. over_choice rest holds _ _ (is_over a stops.0 rest l) (is_over b stops.1 rest l)
+    statement_is_over (switch _ arms) stops rest l =
+        over_after rest _ _ λ bits. arms_are_over arms stops rest bits l
+    statement_is_over (loop body) _ rest l =
+        let same = loop_is_left body l in
+        ap (λ t. t >>= and_then rest) same
+        ∙ over_after rest _ (λ flow. pure (left flow))
+            (elim [
+              | normally m ↦ pure-bind (exiting 0 m) (and_then rest)
+              | exiting depth m ↦ pure-bind (exiting depth m) (and_then rest)
+              | returning value ↦ pure-bind (returning value) (and_then rest)
+            ])
+        ∙ sym same
+    statement_is_over (exit depth) _ rest l = pure-bind (exiting depth l) (and_then rest)
+    statement_is_over (return a) _ rest l =
+        elim (read context l a)
+          as (λ found. IsOver rest (or_fault (bind found λ value. some (returning value)))) [
+            | some value ↦ pure-bind (returning value) (and_then rest)
+            | none ↦ fault-bind (and_then rest)
+          ]
+    statement_is_over (abort kind) _ rest _ =
+        node-bind _ _ ∙ λ i. node (op (inl (Operations.abort kind)) (no_answer i))
+      where
+        no_answer : (λ (never : ⊥). absurd {A = Code Flow} never >>= and_then rest) ≡ absurd
+        no_answer = fun_ext λ never. absurd never
+    statement_is_over unreachable _ rest _ = fault-bind (and_then rest)
+    statement_is_over _ never _ _ = absurd never
+
+    arms_are_over : (arms : Arms)
+        → ArmsStop arms
+        → (rest : Locals → Code Flow) (bits : ℕ) (l : Locals)
+        → IsOver rest (run_arms context types arms bits l)
+    arms_are_over (arm _ body others) stops rest bits l =
+        over_choice rest _ _ _ (is_over body stops.0 rest l)
+          (arms_are_over others stops.1 rest bits l)
+    arms_are_over (otherwise body) stops rest _ l = is_over body stops rest l
+
+  abbrev pub RunAlike : (a b : Body) → Type 0
+  RunAlike a b = (l : Locals) → run_body context types a l ≡ run_body context types b l
+
+  pub nothing_after : (body rest : Body) → Stops body → RunAlike (append body rest) body
+  nothing_after body rest stops l =
+      run_body-append context types body rest l ∙ is_over body stops (run_body context types rest) l
+
+  pub alike_after : (first a b : Body) → RunAlike a b → RunAlike (append first a) (append first b)
+  alike_after first a b same l =
+      run_body-append context types first a l
+      ∙ (λ i. run_body context types first l >>= and_then λ m. same m i)
+      ∙ sym (run_body-append context types first b l)
+
+  pub run-block : (body : Body) (l : Locals)
+      → run_body context types (block body ⨾ skip) l
+        ≡ mapped after_block (run_body context types body l)
+  run-block body = run_single context types (block body)
+
+  run-exit : (body : Body) (depth : ℕ) (l : Locals)
+      → run_body context types (append body (exit depth ⨾ skip)) l
+        ≡ (run_body context types body l >>= and_then λ m. pure (exiting depth m))
+  run-exit body depth l = run_body-append context types body _ l ∙ λ i.
+      run_body context types body l >>= and_then λ m. run_single context types (exit depth) m i
+
+  pub without_last_exit :
+      (body : Body) → RunAlike (block (append body (exit 0 ⨾ skip)) ⨾ skip) (block body ⨾ skip)
+  without_last_exit body l =
+      run-block _ l
+      ∙ ap (mapped after_block) (run-exit body 0 l)
+      ∙ bind_assoc _ _ _
+      ∙ (λ i. run_body context types body l >>= λ flow. by_flow flow i)
+      ∙ sym (run-block body l)
+    where
+      by_flow : (flow : Flow)
+          → mapped after_block (and_then (λ m. pure (exiting 0 m)) flow) ≡ pure (after_block flow)
+      by_flow (normally m) = pure-bind (exiting 0 m) λ it. pure (after_block it)
+      by_flow (exiting depth m) = pure-bind (exiting depth m) λ it. pure (after_block it)
+      by_flow (returning value) = pure-bind (returning value) λ it. pure (after_block it)
+
+  pub without_block : (body : Body) → RunAlike (block (shifted suc body) ⨾ skip) body
+  without_block body l =
+      run-block _ l
+      ∙ ap (mapped after_block) (run-shifted context types suc body l)
+      ∙ mapped-bind (shifted_flow suc) _ _
+      ∙ (λ i. run_body context types body l >>= λ flow. pure (by_flow flow i))
+      ∙ bind-pure _
+    where
+      by_flow : (flow : Flow) → after_block (shifted_flow suc flow) ≡ flow
+      by_flow (exiting _ _) = refl
+      by_flow _ = refl
+
+  pub straight_to : (body : Body) (depth : ℕ)
+      → RunAlike
+          (block body ⨾ exit depth ⨾ skip)
+          (append (shifted (redirected depth) body) (exit depth ⨾ skip))
+  straight_to body depth l =
+      let leave =
+        and_then λ (m : Locals). pure {E = Operations.Op ⊕ Operations.Call} (exiting depth m) in
+      run-exit (block body ⨾ skip) depth l
+      ∙ ap (λ t. t >>= leave) (run-block body l)
+      ∙ mapped-bind after_block _ leave
+      ∙ (λ i. run_body context types body l >>= λ flow. by_flow flow i)
+      ∙ sym (mapped-bind (shifted_flow (redirected depth)) _ leave)
+      ∙ sym (ap (λ t. t >>= leave) (run-shifted context types (redirected depth) body l))
+      ∙ sym (run-exit _ depth l)
+    where
+      by_flow : (flow : Flow)
+          → and_then (λ m. pure (exiting depth m)) (after_block flow)
+            ≡ and_then (λ m. pure (exiting depth m)) (shifted_flow (redirected depth) flow)
+      by_flow (exiting zero _) = refl
+      by_flow _ = refl

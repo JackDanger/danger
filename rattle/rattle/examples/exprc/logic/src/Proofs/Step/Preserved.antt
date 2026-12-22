@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of the machine keeps the invariant, or gets to the goal.
+
+from RattleX86Execution.Trees use AllowsSaving, saved_after
+from RattleX86Thread.Plan use Handles, IsFollowed, IsPoised, Plan, space
+from RattleX86Thread.Proofs.Calls use IsSettled-no_signal, IsSettled-steady
+from RattleX86Thread.Proofs.Memory use
+    Keeps, Keeps-Internal, Keeps-addPrefetched, Keeps-forget, answer_is_expected
+from RattleX86Thread.Proofs.Step.Alone use
+    is_the_thread, no_contest, of_each_thread, others_fill_nothing
+from RattleX86Thread.Proofs.Step.Invariant use
+    Expected, Holds, Holds-owes, Holds-seenBy, Holds-undisturbed, Owes
+from RattleX86Thread.Setup use IsStill, Outside, Process, Setup, Trace, linux
+from RattleX86Thread.Thread use HasEnded, IsAlone, IsPrivate, view
+from X86.Init use
+    Bool, Nat, Option, [], false, inl, inr, none, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Memory
+from X86.Machine.Request use Req
+from X86.State.Regs use Regs, UserRegs
+use X86.Std.List
+from X86User.Linux.Interface use interface
+from X86User.Linux.Monad use M
+from X86User.Linux.State use State
+use X86User.Machine.Closed
+from X86User.Machine.Interface use Event
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans
+from X86User.Machine.Pins use
+    Buffer-pin, KernelReq-pinnedAfter, KernelReq-pinsAfter, Pin-intact, Thread-pinned
+from X86User.Machine.Step use Activity, KernelAnswer, KernelStep, Step, StepLabel, UserStep
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use
+    Pins, Pins-empty, Thread, Thread-entering, Thread-isAbsent, Threads-get, Threads-set,
+    UserMachine
+use X86User.Machine.World
+from X86User.Proofs.Lent use Buffer-pin_intact, UserMachine-input_one
+from X86User.Proofs.Reach use Kernel-loc_reach
+from X86User.Proofs.Threads use Threads-get_set_ne, Threads-get_set_same
+from std.Path use ap, ◌∙◌
+
+abbrev Machine : Type 0
+Machine = UserMachine interface State
+
+abbrev pub committed_after : Activity → Bool → Bool
+committed_after (Activity.commit _) _ = true
+committed_after _ committed = committed
+
+abbrev extended : Trace → Option (Event interface) → Trace
+extended trace none = trace
+extended trace (some event) = trace ++ [ event ]
+
+abbrev IsHeard : Outside → Option (Event interface) → Type 0
+IsHeard _ none = Unit {0}
+IsHeard world (some event) = (task : Option Nat) × World.Step world tt (task, some event) tt
+
+saves_nothing : (setup : Setup) (start : Regs) (request : Req)
+    → AllowsSaving (space setup start (Unit {0})) start request
+    → saved_after request start ≡ start
+saves_nothing _ _ (Req.persist _) allowed = absurd allowed
+saves_nothing _ _ _ _ = refl
+
+steps_if_present :
+    {setup : Setup} {machine : Machine} {index : Nat} {old new : Thread interface State}
+    {label : StepLabel interface} {memory : Memory Nat}
+    → UserStep x86Isa setup.config linux machine index old label new memory
+    → Thread-isAbsent old ≡ false
+unfolding Thread-isAbsent
+steps_if_present (UserStep.start _ _ _) = refl
+steps_if_present _ = refl
+
+abbrev pub IsOver : Setup → Plan → Process → Type 0
+IsOver setup plan process = IsPoised setup plan.After process ⊎ HasEnded plan.Ends process
+
+mod _ {setup : Setup} {world : Outside} {plan : Plan} (still : IsStill world)
+    (followed : IsFollowed setup world plan) {committed : Bool} {now : Process}
+    (holds : Holds setup world plan committed now) where
+  unfolding UserMachine.setThread
+
+  abbrev Next : Bool → Machine → Trace → Type 0
+  Next committed machine trace =
+      let next : Process = record { machine = machine; world = tt; trace = trace } in
+      IsOver setup plan next ⊎ Holds setup world plan committed next
+
+  abbrev Owed : Thread interface State → Type 0
+  Owed = Owes setup world plan committed now.kernel (view now.mem) now.trace
+
+  mod _ (thread : Thread interface State) {state : State} {memory : Memory Nat} {trace : Trace}
+      (is_private : IsPrivate setup memory) where
+    abbrev changed : Machine
+    changed = record now.machine {
+      threads = Threads-set now.threads 0 thread;
+      kernel = state;
+      mem = memory;
+    }
+
+    still_alone : IsAlone setup (record { machine = changed; world = tt; trace = trace })
+    still_alone = record {
+      is_running = holds.is_alone.is_running;
+      no_others = λ index other.
+          Threads-get_set_ne _ _ index thread other ∙ holds.is_alone.no_others index other;
+      memory = is_private;
+    }
+
+    goes_on : {later : Bool}
+        → Owes setup world plan later state (view memory) trace thread
+        → Next later changed trace
+    goes_on owes = inr (record { is_alone = still_alone; owes = rw Threads-get_set_same owes })
+
+  becomes : (thread : Thread interface State) {state : State} {trace : Trace} {later : Bool}
+      → Owes setup world plan later state (view now.mem) trace thread
+      → Next later
+          (record now.machine { threads = Threads-set now.threads 0 thread; kernel = state })
+          trace
+  becomes thread = goes_on thread holds.is_alone.memory
+
+  resumes : (later : Bool) (user : UserRegs)
+      → now.kernel ≡ setup.kernel
+      → Expected setup world plan later user (view now.mem) now.trace
+      → Next later (UserMachine.setThread now.machine 0 (Thread.ready user)) now.trace
+  resumes false user same seen = becomes _ (refl, same, seen)
+  resumes true user same seen = inl (inl (record {
+    is_alone = still_alone _ holds.is_alone.memory;
+    kernel = same;
+    user = user;
+    thread = Threads-get_set_same _ _ _;
+    seen = seen;
+  }))
+
+  enters : (later : Bool) (entry : KernelEntry) (user : UserRegs)
+      → now.kernel ≡ setup.kernel
+      → Handles setup world plan
+          (Expected setup world plan later)
+          entry user
+          (view now.mem)
+          now.trace
+      → Next later
+          (UserMachine.setThread now.machine 0 (Thread-entering linux 0 user entry))
+          now.trace
+  unfolding Pins-empty
+  enters later entry user same handled =
+      becomes _ (rw same (refl, IsSettled-steady setup.is_settled, handled))
+
+  user_step : {old new : Thread interface State} {label : StepLabel interface} {memory : Memory Nat}
+      → UserStep x86Isa setup.config linux now.machine 0 old label new memory
+      → Threads-get now.threads 0 ≡ old
+      → Owed old
+      → Next
+          (committed_after label.0 committed)
+          (record (UserMachine.setThread now.machine 0 new) { mem = memory })
+          (extended now.trace label.1)
+  unfolding Thread-pinned
+  user_step (UserStep.start {r = start} core mode settled) _ (early, same, seen) =
+      becomes _ (early, same, followed.instruction core start _ _ mode.0 settled seen)
+  user_step (UserStep.answer {r = start} {q = request} answered) asking (early, same, attempt) =
+      let unpinned =
+        of_each_thread holds.is_alone (λ thread. Thread-pinned thread ≡ []) refl (rw asking) in
+      let (answer, saved, is_private, seen) =
+        answer_is_expected setup start (Unit {0}) same holds.is_alone.memory unpinned
+          attempt.is_safe.0 answered in
+      let kept = saves_nothing setup start request attempt.is_safe.0 in
+      goes_on _ is_private (early, same,
+        rw (saved, seen)
+          (record {
+            no_protection_key = attempt.no_protection_key;
+            is_safe = rw kept at (attempt.is_safe.1 _ answer);
+            only_pages = λ prompt.
+                let (allowed, rest) = attempt.only_pages prompt in
+                rw kept at (
+                  rest _
+                    (answer_is_expected setup start ⊥ same holds.is_alone.memory unpinned allowed
+                      answered).0);
+          }))
+  user_step (UserStep.sample _) _ owed = absurd owed.2.is_safe.0
+  user_step (UserStep.pageFault cause) _ (early, same, attempt) = becomes _ (early, same,
+      record {
+        no_protection_key = attempt.no_protection_key;
+        is_safe = attempt.is_safe.1 _ (inr (inr (tt, cause, refl)));
+        only_pages = λ prompt. absurd (cc only prompt);
+      })
+  user_step (UserStep.commit in_user_mode) _ (_, same, attempt) =
+      resumes true _ same (rw in_user_mode at attempt.is_safe.1)
+  user_step (UserStep.syscall entered) _ (_, same, attempt) =
+      enters true _ _ same (rw entered at attempt.is_safe.1)
+  user_step UserStep.fault _ owed = absurd (owed.2.only_pages refl)
+  user_step UserStep.delayedFault _ (early, same, attempt) =
+      enters _ _ _ same (rw early attempt.is_safe)
+  user_step UserStep.interrupt _ (early, same, seen) =
+      enters _ _ _ same (rw early (followed.interrupt _ _ _ seen))
+  user_step (UserStep.signal due) _ owed =
+      absurd (cc only (rw (owed.1, IsSettled-no_signal setup.is_settled) at due))
+
+  kernel_answer :
+      (pins : Pins) {request : KernelReq interface State}
+      (next : KernelReq-Ans request → M UserRegs) {answer : KernelReq-Ans request}
+      {event : Option (Event interface)} {after : Machine}
+      → KernelAnswer setup.config linux now.machine 0 request answer event after
+      → IsHeard world event
+      → Owed (Thread.inKernel pins (KernelProg.ask request next))
+      → Next committed
+          (UserMachine.setThread after 0 (
+            Thread.inKernel
+              (KernelReq-pinsAfter (UserMachine.reach linux now.machine) pins request)
+              (next answer)))
+          (extended now.trace event)
+  unfolding KernelReq-pinnedAfter UserMachine.reach Buffer-pin Pin-intact
+  kernel_answer _ _ (KernelAnswer.choose allowed) _ (calm, steady, rest) =
+      becomes _ (calm, steady, rest _ allowed)
+  kernel_answer _ _ KernelAnswer.getModify _ (calm, steady, (keeps, rest)) =
+      becomes _ (calm, keeps steady, rest)
+  kernel_answer _ _ KernelAnswer.send _ (calm, steady, (keeps, rest)) =
+      becomes _ (calm, keeps steady, rest)
+  kernel_answer _ _ (KernelAnswer.receive admitted) (_, World.Step.reply replies)
+        (calm, steady, waits) =
+      let (keeps, rest) = waits.4 _ _ admitted replies in becomes _ (calm, keeps steady, rest)
+  kernel_answer _ _ (KernelAnswer.noReply released) _ owed = absurd (cc only (released, owed.2.0))
+  kernel_answer _ _ (KernelAnswer.pinLoose {buffer} junk) _ (calm, steady, (granted, rest)) =
+      rw (UserMachine-input_one now.machine 0 junk buffer _ (others_fill_nothing holds.is_alone),
+          Kernel-loc_reach linux now.kernel buffer granted)
+        (becomes _ (ap (List.filter _) calm,
+          (rw (Buffer-pin_intact buffer _ granted) steady.0, steady.1), rest))
+  kernel_answer _ _ _ _ owed = absurd owed.2
+
+  kernel_step :
+      {pins : Pins} {rest : M UserRegs} {event : Option (Event interface)} {after : Machine}
+      → KernelStep setup.config linux now.machine 0 pins rest event after
+      → IsHeard world event
+      → Owed (Thread.inKernel pins rest)
+      → Next committed after (extended now.trace event)
+  kernel_step KernelStep.resume _ (_, _, (same, seen)) = resumes _ _ same seen
+  kernel_step (KernelStep.endThread survives _) _ owed = absurd (cc only (survives, owed.2.2))
+  kernel_step (KernelStep.endAll over) _ (_, _, (silent, status, ends, good)) =
+      rw silent (inl (inr (refl, status, cc only (over, ends), good)))
+  kernel_step (KernelStep.answer {k = next} answered) heard owed =
+      kernel_answer _ next answered heard owed
+  kernel_step (KernelStep.copyOut _ _ _ _) _ owed = absurd owed.2
+
+  background : {memory : Memory Nat}
+      → Keeps setup now.mem memory
+      → Next committed (record now.machine { mem = memory }) now.trace
+  background (is_private, same) = inr (record {
+    is_alone = record {
+      is_running = holds.is_alone.is_running;
+      no_others = holds.is_alone.no_others;
+      memory = is_private;
+    };
+    owes = rw same holds.owes;
+  })
+
+  machine_step : {label : StepLabel interface} {after : Machine}
+      → Step x86Isa setup.config linux now.machine label after
+      → IsHeard world label.1
+      → Next (committed_after label.0 committed) after (extended now.trace label.1)
+  unfolding Thread-isAbsent
+  machine_step (Step.user thread step) _ =
+      let present = steps_if_present {setup = setup} step in
+      let own = is_the_thread holds.is_alone thread present in
+      rw own (
+        user_step (rw (own, Holds-seenBy holds) at step) (rw own at thread)
+          (Holds-owes holds thread present))
+  machine_step (Step.kernel thread step _) heard =
+      kernel_step (rw (is_the_thread holds.is_alone thread refl, Holds-seenBy holds) at step) heard
+        (Holds-owes holds thread refl)
+  machine_step (Step.act _ _ _ _) (_, World.Step.act moves) = absurd (still.never_moves _ _ moves)
+  machine_step (Step.contest place apart race) _ =
+      absurd (cc only (race, no_contest holds.is_alone apart place))
+  machine_step (Step.reread index _ disturbed) _ =
+      absurd (cc only (disturbed, Holds-undisturbed holds index))
+  machine_step (Step.memory step) _ = background (Keeps-Internal holds.is_alone.memory step)
+  machine_step (Step.prefetch _ _ _ _) _ =
+      background (Keeps-addPrefetched holds.is_alone.memory _ _)
+  machine_step (Step.forget _) _ = background (Keeps-forget holds.is_alone.memory _)
+  machine_step Step.stutter _ = inr holds
+
+  pub preserved : {label : Closed.Label} {next : Process}
+      → Closed.Step x86Isa setup.config linux world now label next
+      → IsOver setup plan next
+        ⊎ Holds setup world plan (committed_after label.activity committed) next
+  preserved (Closed.Step.ofMachine step) = machine_step step tt
+  preserved (Closed.Step.ofWorld _ (World.Step.internal moves)) =
+      absurd (still.never_moves _ _ moves)
+  preserved (Closed.Step.sync step heard) = machine_step step (_, heard)
+
+  pub commits_once : {task : Option Nat} {next : Process}
+      → Closed.Step x86Isa setup.config linux world now
+          (record { activity = Activity.commit 0; task = task })
+          next
+      → committed ≡ false
+  commits_once (Closed.Step.ofMachine (Step.user thread (UserStep.commit _))) =
+      (rw thread at holds.owes).0
+  commits_once (Closed.Step.ofMachine (Step.user thread (UserStep.syscall _))) =
+      (rw thread at holds.owes).0
+  commits_once (Closed.Step.ofMachine (Step.user thread UserStep.fault)) =
+      (rw thread at holds.owes).0
+  commits_once (Closed.Step.sync (Step.user _ step) _) = elim step [ ]

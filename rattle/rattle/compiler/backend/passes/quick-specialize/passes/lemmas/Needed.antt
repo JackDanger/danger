@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A spelled function needs only its parameters, and how a reader follows what is needed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Marking.Stable use one_end
+from Rattle.specializer_passes.specs.Lemmas.Nesting use
+    IsLeaf, acting, addressing, closer_is_inner, listing_is_nested
+from Rattle.specializer_passes.specs.Lemmas.Order use arms_begin, arms_end
+from Rattle.specializer_passes.specs.Needed use
+    HoldsOfNeeded, IsCaseOf, Leads, Needs, choosing, falls_through, flows, joining, leaving, onward,
+    reads
+from Rattle.specializer_passes.specs.Nested use IsEnd, IsNested, c_at, is_final, op_at
+from Rattle.specializer_rules.specs.Building use can_be_read
+from Rattle.specializer_rules.specs.Finished use IsTidy, operands_in
+from Rattle.specializer_rules.specs.Lemmas.Alike.Inverting use arms_in_order, body_in_order
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLanguage.Syntax use Arms, Body, Function, Statement
+from RattleLanguage.Types use Declarations
+from RattleLists.Cases use by_test
+from RattleSpecializer.Code use Instruction, Listing, Op, Reading, Store, blank
+from RattleSpecializer.Meaning use
+    CanRun, Closes, Frame, IsListingOf, Ready, Says, Spells, SpellsArms, Target, Written, aborts,
+    acts, allocates, also, at, encloses, ends, exits, faults, frame_of, goes_on, last_arm, leaves,
+    next_arm, repeats, returns, skips, switches, tests
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps of a reader
+
+mod _ {store : Store} {listing : Listing} where
+  pub needed_can_be_read :
+      {value here : ℕ} → Needs store listing value here → can_be_read (op_at listing value) ≡ true
+  needed_can_be_read (reads _ _ can) = can
+  needed_can_be_read (flows _ _ _ later) = needed_can_be_read later
+
+  mod _ {P : (value : ℕ) → Type 0} {here : ℕ} (holds : HoldsOfNeeded store listing P here) where
+    pub holds_of_operand : (value : ℕ)
+        → IsTidy store listing × (here < length listing)
+        → IsIn value (operands_in store (get_or listing here blank))
+        → value < 2 ^ 31
+        → P value
+    holds_of_operand value (tidy, inside) is_read small =
+        let found = get_elem?-eq-get_or listing blank inside in
+        holds value (reads small is_read (tidy.earlier here value _ found is_read small).1)
+
+    pub holds_along : (next : ℕ)
+        → Leads listing here next
+        → (can_be_read (op_at listing here) ≡ true → P here)
+        → HoldsOfNeeded store listing P next
+    holds_along next leads own value needs =
+        by_test (eqb value here)
+          (λ is.
+            let same : value ≡ here = grind_qf only is in
+            rw same (own (rw same at (needed_can_be_read needs))))
+          λ other. holds value (flows next leads (grind_qf only other) needs)
+
+    -- Also into a storage, a block or a loop, and past the end of all but a loop.
+    pub holds_next : (next : ℕ)
+        → (falls_through (op_at listing here) ≡ true) × (here < length listing)
+        → next ≡ suc here
+        → (can_be_read (op_at listing here) ≡ true → P here)
+        → HoldsOfNeeded store listing P next
+    holds_next next (falls, inside) is_next = holds_along next (onward falls inside is_next)
+
+    holds_unread : (next : ℕ) {kind : Op}
+        → op_at listing here ≡ kind
+        → can_be_read kind ≡ false
+        → Leads listing here next
+        → HoldsOfNeeded store listing P next
+    holds_unread next is unread leads =
+        holds_along next leads λ never. absurd (false≢true (sym unread ∙ rw is at never))
+
+    pub holds_past_exit : (end : ℕ)
+        → op_at listing here ≡ Op.exit
+        → op_at listing (c_at listing here) ≡ Op.block
+        → IsEnd listing (c_at listing here) end
+        → HoldsOfNeeded store listing P end
+    holds_past_exit end is target is_end = holds_unread end is refl (leaving is target is_end)
+
+    pub holds_in_arm : (case next : ℕ)
+        → op_at listing here ≡ Op.switch
+        → IsCaseOf listing here case
+        → next ≡ suc case
+        → HoldsOfNeeded store listing P next
+    holds_in_arm case next is own is_next = holds_unread next is refl (choosing case is own is_next)
+
+    pub holds_past_arm : (start end : ℕ)
+        → IsCaseOf listing start here
+        → IsEnd listing start end
+        → HoldsOfNeeded store listing P end
+    holds_past_arm _ end (is, own) is_end = holds_unread end is refl (joining is (rw own is_end))
+
+    pub holds_more : {Q : (value : ℕ) → Type 0}
+        → ((value : ℕ) → can_be_read (op_at listing value) ≡ true → P value → Q value)
+        → HoldsOfNeeded store listing Q here
+    holds_more more value needs = more value (needed_can_be_read needs) (holds value needs)
+
+-- ## What is needed is ready
+
+abbrev is_straight : Op → Bool
+is_straight Op.exit = false
+is_straight Op.switch = false
+is_straight Op.case = false
+is_straight _ = true
+
+mod _ (it : Frame) (nested : IsNested it.listing) where
+  abbrev op : ℕ → Op
+  op = op_at it.listing
+
+  abbrev Covers : Ready → (here : ℕ) → Type 0
+  Covers ready = HoldsOfNeeded it.store it.listing λ value. ready value ≡ true
+
+  abbrev AreCovered : List Target → Type 0
+  AreCovered around =
+      (depth start end : ℕ) (there : Ready)
+      → get_elem? around depth ≡ some (start, there)
+      → op start ≡ Op.block
+      → IsEnd it.listing start end
+      → Covers there end
+
+  by_row : {ready : Ready} {here : ℕ}
+      → CanRun it ready here
+      → ((value next : ℕ)
+          → Leads it.listing here next
+          → ¬ (value ≡ here)
+          → Needs it.store it.listing value next
+          → ready value ≡ true)
+      → Covers ready here
+  by_row can _ value (reads small is_read _) = can value is_read small
+  by_row _ later value (flows next leads other needs) = later value next leads other needs
+
+  only_onward : {here next : ℕ}
+      → is_straight (op here) ≡ true
+      → Leads it.listing here next
+      → (falls_through (op here) ≡ true) × (here < length it.listing) × (next ≡ suc here)
+  only_onward _ (onward falls inside is_next) = (falls, inside, is_next)
+  only_onward straight (leaving is _ _) = absurd (false≢true (rw is at straight))
+  only_onward straight (choosing _ is _ _) = absurd (false≢true (rw is at straight))
+  only_onward straight (joining is _) = absurd (false≢true (rw is at straight))
+
+  leaf_goes_straight : (kind : Op) → IsLeaf it kind → is_straight kind ≡ true
+  leaf_goes_straight Op.exit never = absurd (never.1 refl)
+  leaf_goes_straight Op.switch never = absurd (false≢true (sym never.0.1))
+  leaf_goes_straight Op.case never = absurd (false≢true (sym never.0.0))
+  leaf_goes_straight _ _ = refl
+
+  -- The row may give a value.
+  computing : {ready : Ready} {here : ℕ}
+      → is_straight (op here) ≡ true
+      → CanRun it ready here
+      → Covers (also here ready) (suc here)
+      → Covers ready here
+  computing straight can later = by_row can λ value _ leads other needs.
+      let has = later value (rw (only_onward straight leads).2 at needs) in
+      grind_qf only (has, other)
+
+  entering : {ready : Ready} {here : ℕ}
+      → is_straight (op here) ≡ true
+      → CanRun it ready here
+      → Covers ready (suc here)
+      → Covers ready here
+  entering straight can later =
+      by_row can λ value _ leads _ needs. later value (rw (only_onward straight leads).2 at needs)
+
+  stopping : {ready : Ready} {here : ℕ}
+      → is_straight (op here) ≡ true
+      → falls_through (op here) ≡ false
+      → CanRun it ready here
+      → Covers ready here
+  stopping straight stops can =
+      by_row can λ _ _ leads _ _. absurd (false≢true (sym stops ∙ (only_onward straight leads).0))
+
+  reads_nothing : (ready : Ready) (here : ℕ) {kind : Op}
+      → op here ≡ kind
+      → operands_in it.store (record (at it here) { op = kind }) ≡ []
+      → CanRun it ready here
+  reads_nothing _ here is none value is_read _ =
+      let listed : IsIn value (operands_in it.store (record (at it here) { op = op here })) =
+        is_read in
+      absurd (rw (is, none) at listed)
+
+  at_end : {ready : Ready} {start end : ℕ} (kind : Op)
+      → Closes it kind start end
+      → is_final kind ≡ true
+      → Covers ready (suc end)
+      → Covers ready end
+  at_end Op.end_storage (is, _) _ = entering (ap is_straight is) (reads_nothing _ _ is refl)
+  at_end Op.end_block (is, _) _ = entering (ap is_straight is) (reads_nothing _ _ is refl)
+  at_end Op.end_loop (is, _) _ = entering (ap is_straight is) (reads_nothing _ _ is refl)
+  at_end Op.end_switch (is, _) _ = entering (ap is_straight is) (reads_nothing _ _ is refl)
+  at_end Op.case _ never = absurd (false≢true never)
+  at_end _ _ never = absurd (false≢true never)
+
+  is_end : {start : ℕ} (end : ℕ) {kind : Op}
+      → Closes it kind start end
+      → is_final kind ≡ true
+      → IsEnd it.listing start end
+  is_end _ (is, own) final = (ap is_final is ∙ final, own)
+
+  at_case : {ready : Ready} {start end here : ℕ}
+      → Closes it Op.case start here
+      → IsEnd it.listing start end
+      → Covers ready end
+      → Covers ready here
+  at_case {start} {end} (is, own) last later =
+      by_row (reads_nothing _ _ is refl) λ value next leads _ needs. elim leads [
+        | onward falls _ _ ↦ absurd (false≢true (rw is at falls))
+        | leaving other _ _ ↦ absurd (cc only (is, other))
+        | choosing _ other _ _ ↦ absurd (cc only (is, other))
+        | joining _ found ↦
+            later value (rw (one_end nested start next end (rw own at found) last) at needs)
+      ]
+
+  abbrev AreArmsCovered : Ready → (start from end : ℕ) → Type 0
+  AreArmsCovered ready start from end =
+      (case : ℕ)
+      → IsCaseOf it.listing start case
+      → from ≤ case × case < end
+      → Covers ready (suc case)
+
+  at_switch : {ready : Ready} {here end : ℕ}
+      → op here ≡ Op.switch
+      → IsEnd it.listing here end
+      → CanRun it ready here
+      → AreArmsCovered ready here (suc here) end
+      → Covers ready here
+  at_switch {here} {end} is last can arms = by_row can λ value next leads _ needs. elim leads [
+    | onward falls _ _ ↦ absurd (false≢true (rw is at falls))
+    | leaving other _ _ ↦ absurd (cc only (is, other))
+    | joining other _ ↦ absurd (cc only (is, other))
+    | choosing case _ own is_next ↦
+        let late = (nested.starts case (ap closes own.0)).0 in
+        let (found, closing, early) = nested.cases case own.0 in
+        let same = one_end nested here found end (rw own.1 at closing) last in
+        arms case own (omega only (late, own.1), omega only (early, same)) value
+          (rw is_next at needs)
+  ]
+
+  -- An arm from the case at `here` up to `next`, and those after it.
+  one_more_arm :
+      {around : List Target} {before after : Ready} {start here next end : ℕ} {body : Body}
+      → start < here
+      → Spells it around before (suc here) next body after
+      → Covers before (suc here)
+      → AreArmsCovered before start next end
+      → AreArmsCovered before start here end
+  one_more_arm {here} {next} order body first rest case own range =
+      by_test (eqb case here) (λ is. let same : case ≡ here = grind_qf only is in rw same first)
+        λ other.
+          by_test (ltb case next)
+            (λ early.
+              let inner =
+                closer_is_inner it body case (grind_qf only (other, early, range))
+                  (ap closes own.0) in
+              absurd (omega only (inner, own.1, order)))
+            λ late. rest case own (grind_qf only (late, range))
+
+  no_more_arms : (ready : Ready) (start end : ℕ) → AreArmsCovered ready start end end
+  no_more_arms _ _ _ _ _ range = absurd (omega only range)
+
+  within : (around : List Target) (here : ℕ) (own : Ready)
+      → (op here ≡ Op.block → (end : ℕ) → IsEnd it.listing here end → Covers own end)
+      → AreCovered around
+      → AreCovered ((here, own) ∷ around)
+  within _ here own first _ zero start end there found is last =
+      let same : (here, own) ≡ (start, there) = cc only found in
+      let starts : start ≡ here = sym (ap (λ (target : Target). target.0) same) in
+      let lands : there ≡ own = sym (ap (λ (target : Target). target.1) same) in
+      rw lands (first (rw starts at is) end (rw starts at last))
+  within _ _ _ _ covered (suc depth) start end there found is last =
+      covered depth start end there found is last
+
+  mutual
+    body_covers : {around : List Target} {before after : Ready} {from to : ℕ} {body : Body}
+        → Spells it around before from to body after
+        → AreCovered around
+        → Covers after to
+        → Covers before from
+    body_covers (ends fewer) _ later = λ value needs. fewer value (later value needs)
+    body_covers (skips (inl is) _ can rest) covered later =
+        computing (ap is_straight is) can (body_covers rest covered later)
+    body_covers (skips {from} (inr is) _ can rest) covered later =
+        computing (leaf_goes_straight _ (addressing it (op from) is.0)) can
+          (body_covers rest covered later)
+    body_covers (goes_on _ can first rest) covered later =
+        statement_covers first can covered (body_covers rest covered later)
+
+    statement_covers :
+        {around : List Target} {here next : ℕ} {before after : Ready} {first : Statement}
+        → Says it around before here next first after
+        → CanRun it before here
+        → AreCovered around
+        → Covers after next
+        → Covers before here
+    statement_covers (acts act) can _ later =
+        computing (leaf_goes_straight _ (acting it act)) can later
+    statement_covers (leaves (exits {depth} {there} is found fewer)) can covered _ =
+        by_row can λ value next leads _ needs. elim leads [
+          | onward falls _ _ ↦ absurd (false≢true (rw is at falls))
+          | choosing _ other _ _ ↦ absurd (cc only (is, other))
+          | joining other _ ↦ absurd (cc only (is, other))
+          | leaving _ target last ↦
+              fewer value (covered depth _ next there found target last value needs)
+        ]
+    statement_covers (leaves (returns is _)) can _ _ =
+        stopping (ap is_straight is) (ap falls_through is) can
+    statement_covers (leaves (aborts is)) can _ _ =
+        stopping (ap is_straight is) (ap falls_through is) can
+    statement_covers (leaves (faults is)) can _ _ =
+        stopping (ap is_straight is) (ap falls_through is) can
+    statement_covers (allocates is _ _ body closed) can covered later =
+        computing (ap is_straight is) can (body_covers body covered (at_end _ closed refl later))
+    statement_covers (encloses {around} {after} {here} {end} is body closed) can covered later =
+        let last = at_end _ closed refl later in
+        let inner =
+          within around here after
+            (λ _ other found. rw (one_end nested here other end found (is_end _ closed refl)) last)
+            covered in
+        entering (ap is_straight is) can (body_covers body inner last)
+    statement_covers (repeats {around} {head} {here} {end} is (fewer, _) body (closer, _)) can
+          covered _ =
+        let last : Covers head end =
+          stopping (ap is_straight closer) (ap falls_through closer)
+            (reads_nothing _ _ closer refl) in
+        let inner = within around here head (λ never. absurd (cc only (is, never))) covered in
+        entering (ap is_straight is) can
+          λ value needs. fewer value (body_covers body inner last value needs)
+    statement_covers (tests kind _ cases first second closed) can covered later =
+        let last = at_end _ closed refl later in
+        let found = is_end _ closed refl in
+        at_switch kind.0 found can (
+          one_more_arm (omega only) first (body_covers first covered (at_case cases.1 found last)) (
+            one_more_arm (omega only (body_in_order first)) second (body_covers second covered last)
+              (no_more_arms _ _ _)))
+    statement_covers (switches kind _ arms) can covered later =
+        let closed = arms_end it arms in
+        at_switch kind.0 (is_end _ closed refl) can
+          (arms_cover arms (omega only) covered (at_end _ closed refl later))
+
+    arms_cover :
+        {around : List Target} {before after : Ready} {start first count here end : ℕ} {arms : Arms}
+        → SpellsArms it start around before first count here end arms after
+        → start < here
+        → AreCovered around
+        → Covers after end
+        → AreArmsCovered before start here end
+    arms_cover (last_arm _ _ body _) order covered last =
+        one_more_arm order body (body_covers body covered last) (no_more_arms _ _ _)
+    arms_cover (next_arm _ _ body rest) order covered last =
+        let next = at_case (arms_begin it rest) (is_end _ (arms_end it rest) refl) last in
+        one_more_arm order body (body_covers body covered next)
+          (arms_cover rest (omega only (order, body_in_order body)) covered last)
+
+  past_all : Covers (λ _. false) (length it.listing)
+  past_all =
+      let past = get_or-eq_default it.listing blank {n = length it.listing} (omega only) in
+      let is : op (length it.listing) ≡ Op.nothing = ap (λ (row : Instruction). row.op) past in
+      by_row (reads_nothing _ _ is refl)
+        λ _ _ leads _ _. absurd (omega only (only_onward (ap is_straight is) leads).1)
+
+  whole : {before : Ready} {from : ℕ} {body : Body}
+      → Spells it [] before from (length it.listing) body (λ _. false)
+      → Covers before from
+  whole body = body_covers body (λ _ _ _ _ never _ _. absurd (cc only never)) past_all
+
+pub needs_only_parameters :
+    {store : Store} {reading : Reading} {written : Written} {declarations : Declarations}
+    {f : Function}
+    → IsListingOf store reading written declarations f
+    → HoldsOfNeeded store written.listing
+        (λ value. value < written.parameter_count)
+        written.parameter_count
+needs_only_parameters {store} {reading} {written} {declarations} {f} given value needs =
+    let it = frame_of store reading written declarations f given.terms in
+    let is = whole it (listing_is_nested given) given.parts.3 value needs in grind_qf only is

@@ -1,0 +1,155 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The MIR that has been loaded for the interpreter, and what else it mentions.
+
+use crate::back::mentions::{add_of_declaration, add_terms};
+use crate::checked::Output;
+use base::ItemId;
+use codegen::Named;
+use interpreter::{Computation, Options, Program};
+use limits::CompilationConfig;
+use lower::Lowered;
+use mir::{
+    AllStatements, Constant, Declaration, FunctionRef, ImplConstant, PackedDeclaration,
+    PackedFunction, Rvalue, Statement,
+};
+use std::collections::HashSet;
+
+#[derive(Drop)]
+pub(super) struct PartialProgram {
+    program: Program,
+    /// The ids that it has, and those that have been looked for.
+    tried: HashSet<ItemId>,
+    /// What a run may need, with the likeliest last.
+    mentioned: Vec<ItemId>,
+}
+
+impl PartialProgram {
+    pub(super) fn new(limits: CompilationConfig) -> Self {
+        PartialProgram {
+            program: Program::new(limits),
+            tried: HashSet::new(),
+            mentioned: Vec::new(),
+        }
+    }
+
+    pub(super) fn next_untried(&mut self) -> Option<ItemId> {
+        loop {
+            let id = *self.mentioned.last()?;
+            if !self.tried.contains(&id) {
+                return Some(id);
+            }
+            self.mentioned.pop();
+        }
+    }
+
+    pub(super) fn mark_tried(&mut self, id: ItemId) {
+        self.tried.insert(id);
+    }
+
+    /// Runs the entry that was added for the static `id`.
+    pub(super) fn compute(&mut self, id: ItemId, writable: bool, options: &Options) -> Computation {
+        self.program.compute(id, id, writable, options)
+    }
+
+    /// The function takes its static's id, which no other function has.
+    pub(super) fn add_entry(&mut self, id: ItemId, function: PackedFunction) {
+        self.mention(ids_in_function(&function.get()));
+        self.program.add_function(id, "", function);
+    }
+
+    pub(super) fn add_function(&mut self, id: ItemId, function: &PackedFunction) {
+        self.tried.insert(id);
+        self.add_entry(id, function.clone());
+    }
+
+    /// An error names such a function, if the run stops in it.
+    pub(super) fn add_named(&mut self, function: &Named<PackedFunction>) {
+        let (id, name) = (function.id(), function.name().as_str());
+        self.tried.insert(id);
+        self.mention(ids_in_function(&function.item().get()));
+        self.program.add_function(id, name, function.item().clone());
+    }
+
+    pub(super) fn add_declaration(&mut self, id: ItemId, declaration: &PackedDeclaration) {
+        self.tried.insert(id);
+        self.mention(ids_in_declaration(&declaration.get()));
+        self.program.add_declaration(id, declaration.clone());
+    }
+
+    pub(super) fn add_declarations(&mut self, all: &Lowered, first: usize) {
+        let declarations = all.declarations();
+        for index in first..declarations.len() {
+            let (id, declaration) = &declarations[index];
+            self.add_declaration(*id, declaration);
+        }
+    }
+
+    pub(super) fn add_all(&mut self, lowered: &Lowered) {
+        for (id, function) in lowered.functions() {
+            self.add_function(*id, function);
+        }
+        self.add_declarations(lowered, 0);
+    }
+
+    pub(super) fn add_output(&mut self, out: &Output) {
+        for it in out.functions() {
+            self.add_named(it);
+        }
+        for it in out.declarations() {
+            self.add_declaration(it.id(), it.item());
+        }
+        self.add_all(&out.lowered);
+    }
+
+    fn mention(&mut self, mut ids: Vec<ItemId>) {
+        while let Some(id) = ids.pop() {
+            self.mentioned.push(id);
+        }
+    }
+}
+
+/// A constant can't call through a pointer, so this leaves out a function that is only pointed to.
+fn ids_in_function(function: &mir::Function<'_>) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    add_terms(function.generics.terms.clone(), &mut ids);
+    for statement in AllStatements::new(function.body.clone()) {
+        if let Statement::Call(_, FunctionRef::Function(id, _), _)
+        | Statement::Assign(_, Rvalue::StaticPointer(id)) = statement
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn ids_in_declaration(declaration: &Declaration<'_>) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    add_of_declaration(declaration, &mut ids);
+    match declaration {
+        Declaration::Impl(it) => add_members(it, &mut ids),
+        Declaration::Static(it) => add_pointees(&it.initial, &mut ids),
+        _ => {}
+    }
+    ids
+}
+
+fn add_members(item: &mir::Impl<'_>, out: &mut Vec<ItemId>) {
+    for method in item.methods.clone() {
+        out.push(method.function);
+    }
+    for constant in item.constants.clone() {
+        if let ImplConstant::InStatic(id) = constant {
+            out.push(id);
+        }
+    }
+}
+
+fn add_pointees(constant: &Constant<'_>, out: &mut Vec<ItemId>) {
+    for part in constant.parts() {
+        if let Constant::Static(id, _) = part {
+            out.push(id);
+        }
+    }
+}

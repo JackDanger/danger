@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operands that stand for an address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Address, Rbp, Register
+from Rattle.assembler.specs.Lemmas.Running use Goal, Runner, World
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, immediate_word, wrap
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use negative, negative_part, negsuc, pos, ℤ
+from RattleLanguage.Options use bind, only_if
+from RattleMini.Code use above as over, below as under
+from RattleMini.Commands use Wanted, displaced, further, locate, plus
+from RattleMini.Words use Binary, Word, above, add, below, binary, number
+from RattleMini.X64 use depth_of, displacement, frame_address, small_number
+from RattleMiniProof.Machine.Commands.Registers use AreFree, Avoids, CanComputeAll, HoldAll
+from RattleMiniProof.Machine.Commands.Steps use effective-below
+from RattleMiniProof.Machine.Meaning use CanCompute, Frame, value
+from RattleMiniProof.Machine.Processor use Station, is_saved
+from RattleMiniProof.Machine.Words use value_is_word
+from RattleMiniProof.Machine.X64.Runs use is_register
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.List use [], ◌++◌ as append, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+bind_found : {A B : Type 0} (first : Option A) (next : A → Option B) {b : B}
+    → bind first next ≡ some b
+    → (a : A) × (first ≡ some a) × (next a ≡ some b)
+bind_found (some a) _ found = (a, refl, found)
+bind_found none _ found = absurd (cc only found)
+
+only_if_found :
+    {A : Type 0} (test : Bool) (a : A) {b : A} → only_if test a ≡ some b → (test ≡ true) × (a ≡ b)
+only_if_found true _ found = (refl, cc only found)
+only_if_found false _ found = absurd (cc only found)
+
+adds : (base : ℕ) (offset : ℤ) (more : ℕ)
+    → negative_part offset ≤ 2 ^ 64
+    → wrap (base + immediate_word (plus offset more))
+      ≡ wrap (wrap (base + immediate_word offset) + more)
+unfolding plus
+adds _ (pos _) _ _ = omega only
+adds _ (negsuc n) more fits =
+    by_test (leb more n)
+      (λ within.
+        let order : more ≤ n = grind_qf only within in rw within (omega only (order, fits)))
+      λ beyond. let order : n < more = grind_qf only beyond in rw beyond (omega only (order, fits))
+
+is_small_number :
+    (word : Word) (n : ℕ) → small_number word ≡ some n → (word ≡ number n) × n < 2 ^ 31
+unfolding small_number
+is_small_number (number own) n found =
+    let (test, same) = only_if_found _ own found in (ap number same, grind_qf only (test, same))
+is_small_number _ _ found = absurd (cc only found)
+
+is_depth : (word : Word) (offset : ℕ) → depth_of word ≡ some offset → word ≡ below offset
+unfolding depth_of
+is_depth (below _) _ found = ap below (cc only found)
+is_depth _ _ found = absurd (cc only found)
+
+is_displacement : (frame : Frame) (bytes : ℕ → ℕ) (op : Binary) (a b : Word) (n : ℕ)
+    → displacement op b ≡ some n
+    → value frame bytes (binary op a b) ≡ wrap (value frame bytes a + n)
+unfolding displacement value
+is_displacement frame bytes add a b n found =
+    let (same, small) = is_small_number b n found in rw same (omega only small)
+is_displacement _ _ _ _ _ _ found = absurd (cc only found)
+
+below_part : (n : ℕ) → negative_part (negative n) ≡ n
+below_part zero = refl
+below_part (suc _) = refl
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  abbrev Can : Word → Type 0
+  Can = CanCompute station.frame station.rights bytes
+
+  abbrev value_of : Word → ℕ
+  value_of = value station.frame bytes
+
+  abbrev Points : Address → Word → Core → Type 0
+  Points it word t = (negative_part it.offset ≤ 2 ^ 64) × (effective it t ≡ value_of word)
+
+  in_frame : (word : Word) (it : Address) (t : Core)
+      → Can word
+      → t.register Rbp ≡ station.frame.pointer
+      → frame_address word ≡ some it
+      → Points it word t
+  unfolding frame_address value CanCompute
+  in_frame (below offset) it t can has found =
+      let same : under Rbp offset ≡ it = cc only found in
+      let low = station.fits.pointer in
+      subst (λ own. Points own (below offset) t) same (omega only (below_part offset, can, low),
+          omega only (has, effective-below Rbp offset t (omega only (can, has, low))))
+  in_frame (above offset) it t can has found =
+      let same : over Rbp offset ≡ it = cc only found in
+      subst (λ own. Points own (above offset) t) same (omega only, omega only (can, has))
+  in_frame (binary op a b) it t can has found =
+      let (offset, is_below, later) = bind_found (depth_of a) _ found in
+      let (n, is_added, last) = bind_found (displacement op b) _ later in
+      let (test, same) = only_if_found _ _ last in
+      let order : n ≤ offset = grind_qf only test in
+      let is_frame = is_depth a offset is_below in
+      let inside : offset ≤ station.frame.pointer = subst Can is_frame can.0 in
+      let base : value_of a ≡ station.frame.pointer - offset = ap value_of is_frame in
+      let low = station.fits.pointer in
+      subst (λ own. Points own (binary op a b) t) same
+        (omega only (below_part (offset - n), inside, low),
+          omega only (has, order, inside, base, low,
+            is_displacement station.frame bytes op a b n is_added,
+            effective-below Rbp (offset - n) t (omega only (inside, has, low))))
+  in_frame _ _ _ _ _ found = absurd (cc only found)
+
+  is_displaced : (word : Word) (it : Word × ℕ)
+      → Can word
+      → displaced word ≡ some it
+      → Can it.0 × (value_of word ≡ wrap (value_of it.0 + it.1))
+  unfolding displaced CanCompute
+  is_displaced (binary op a b) it can found =
+      let (n, is_added, last) = bind_found (displacement op b) _ found in
+      let same : ◌≡◌ {A = Word × ℕ} (a, n) it = cc only last in
+      subst
+        (λ (own : Word × ℕ). Can own.0 × (value_of (binary op a b) ≡ wrap (value_of own.0 + own.1)))
+        same (can.0, is_displacement station.frame bytes op a b n is_added)
+  is_displaced _ _ _ found = absurd (cc only found)
+
+  pub record Locates (r : Register) (word : Word) (it : Wanted × Address) : Type 0 where
+    pub can_compute : (rest : Wanted)
+        → CanComputeAll goal station bytes rest
+        → CanComputeAll goal station bytes (append it.0 rest)
+    pub are_free : (rest : Wanted) → Avoids r rest → AreFree rest → AreFree (append it.0 rest)
+    pub can_compute_own : CanComputeAll goal station bytes it.0
+    pub is_free : AreFree it.0
+    pub avoids : (other : Register) → is_register other r ≡ false → Avoids other it.0
+    pub rest_holds : (rest : Wanted) (t : Core)
+        → HoldAll goal station bytes (append it.0 rest) t
+        → HoldAll goal station bytes it.0 t × HoldAll goal station bytes rest t
+    pub points : (t : Core) (more : ℕ)
+        → t.register Rbp ≡ station.frame.pointer
+        → HoldAll goal station bytes it.0 t
+        → value_of word + more < 2 ^ 64
+        → effective (further it.1 more) t ≡ value_of word + more
+
+  goes_further : (it : Address) (word : Word) (t : Core) (more : ℕ)
+      → Points it word t
+      → value_of word + more < 2 ^ 64
+      → effective (further it more) t ≡ value_of word + more
+  goes_further it _ t more points fits =
+      adds (t.register it.base) it.offset more points.0 ∙ omega only (points.1, fits)
+
+  by_register : (r : Register) (word base : Word) (n : ℕ)
+      → is_saved r ≡ false
+      → Can base
+      → value_of word ≡ wrap (value_of base + n)
+      → Locates r word ([ (r, base) ], over r n)
+  by_register r word base n is_scratch can same = record {
+    can_compute = λ _ others. (can, others);
+    are_free = λ _ avoids free. (is_scratch, avoids, free);
+    can_compute_own = (can, tt);
+    is_free = (is_scratch, tt, tt);
+    avoids = λ _ differs. (differs, tt);
+    rest_holds = λ _ _ held. ((held.0, tt), held.1);
+    points = λ t more _ held.
+        goes_further (over r n) word t more (omega only, omega only (held.0, same));
+  }
+
+  pub locates :
+      (r : Register) (word : Word) → is_saved r ≡ false → Can word → Locates r word (locate r word)
+  unfolding locate
+  locates r word is_scratch can =
+      (elim (frame_address word)
+          as (λ found.
+            frame_address word ≡ found
+            → Locates r word (elim found [
+              | some it ↦ ([], it)
+              | none ↦ elim (displaced word) [
+                | some it ↦ ([ (r, it.0) ], over r it.1)
+                | none ↦ ([ (r, word) ], over r 0)
+              ]
+            ])) [
+              | some it ↦ λ found. record {
+                can_compute = λ _ others. others;
+                are_free = λ _ _ free. free;
+                can_compute_own = tt;
+                is_free = tt;
+                avoids = λ _ _. tt;
+                rest_holds = λ _ _ held. (tt, held);
+                points =
+                    λ t more has _. goes_further it word t more (in_frame word it t can has found);
+              }
+              | none ↦ λ _.
+                  (elim (displaced word)
+                      as (λ found.
+                        displaced word ≡ found
+                        → Locates r word (elim found [
+                          | some it ↦ ([ (r, it.0) ], over r it.1)
+                          | none ↦ ([ (r, word) ], over r 0)
+                        ])) [
+                          | some it ↦ λ found.
+                              let (can_base, same) = is_displaced word it can found in
+                              by_register r word it.0 it.1 is_scratch can_base same
+                          | none ↦ λ _.
+                              by_register r word word 0 is_scratch can
+                                (omega only (value_is_word station.fits word can))
+                        ])
+                    refl
+            ])
+        refl

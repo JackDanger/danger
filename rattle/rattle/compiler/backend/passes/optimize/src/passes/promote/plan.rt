@@ -1,0 +1,572 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which storage is promoted, and the parts that it is split into.
+
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of };
+ghost { from Rattle.mir_optimizer.specs.Valid.Plan use IsValidPlan };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { use RattlePlans.Plan as Plans };
+ghost { from native.List use get_elem? as slice_get };
+
+use crate::table::{Span, Table};
+use mir::{List, Local, Operand, Place, Projection, Rvalue, Statement, Ty};
+
+pub type PartId = u32;
+
+/// A whole storage, which is its own parent and has its pointer for an index, or a field.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub ty: Ty,
+    /// The `MaybeUninit` of it that a storage is declared as.
+    pub cover: Option<Ty>,
+    pub is_enum: bool,
+    pub is_array: bool,
+    /// Whether fresh storage holds a value of the type.
+    pub is_blank: bool,
+    pub parent: PartId,
+    pub variant: u32,
+    pub index: u32,
+    /// Empty unless the part is split.
+    pub variants: Span,
+    pub view: View,
+    /// It is an array that stays in the storage.
+    pub stays: bool,
+    /// It stays, or a part of it does.
+    pub holds: bool,
+}
+
+/// Whether a part that is split has locals for its fields.
+#[derive(Clone, Copy)]
+pub struct View {
+    /// One local holds all of it.
+    pub is_viewed: bool,
+    /// It is read out of such a local.
+    pub is_seen: bool,
+    /// Fresh storage holds no value of its type.
+    pub needs_bytes: bool,
+}
+
+pub const NO_VIEW: View = View {
+    is_viewed: false,
+    is_seen: false,
+    needs_bytes: false,
+};
+
+pub const NO_SPAN: Span = Span { start: 0, end: 0 };
+
+#[derive(Drop)]
+pub struct Plan {
+    /// By the storage's pointer, for each local that there was before the pass.
+    pub roots: Table<Option<PartId>>,
+    pub parts: Table<Part>,
+    /// Each variant's fields, in `parts`.
+    pub variants: Table<Span>,
+    ghost has_roots: { All (λ root. (id : ℕ) → root ≡ Some id → id < length parts) roots },
+    ghost has_variants: { All (λ part. part.variants.end ≤ length variants) parts },
+    ghost has_fields: { All (λ fields. fields.end ≤ length parts) variants },
+    ghost ordered_variants: { All (λ part. part.variants.start ≤ part.variants.end) parts },
+    ghost ordered_fields: { All (λ fields. fields.start ≤ fields.end) variants },
+    ghost has_pointers: {
+        (id : ℕ) (part : _)
+        → slice_get parts id ≡ Some part
+        → id ≤ part.parent
+        → part.index < length roots
+    },
+}
+
+/// What a statement does with promoted storage.
+#[derive(Clone, Copy)]
+pub enum Access {
+    Load(Local, PartId),
+    ReadVariant(Local, PartId),
+    Store(PartId, Operand),
+    Clear(PartId),
+    Begin(PartId),
+}
+
+impl Plan {
+    ghost { from Prim.Native.Nat use suc };
+    ghost { from Rattle.mir.specs.Bodies use statement_of };
+    ghost { from Rattle.mir.specs.Meaning use rvalue_of };
+    ghost {
+      from Rattle.mir_optimizer.specs.Promote.Growing use
+        Adds, AddsSince, IsDescribed, Narrows, SetsVariants, SetsView
+    };
+    ghost {
+      from Rattle.mir_optimizer.specs.Promote.Plans use
+        AccessIn, AccessNames, AreNumbered, ArePartsIn, IfPartsIn, Has, HasLocal, HasVariant,
+        IsAccess, IsOutside, IsPartAt, IsRight, after_step, after_steps, fields_in, id_of, no_span,
+        part_in, part_used, plan_of, root_in, span_in, within_step, within_steps
+    };
+    ghost {
+      from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, NamesOnly, PlaceNames
+    };
+    ghost { from Rattle.mir_optimizer.specs.Terms use IsTypeBelow };
+    ghost { from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use OperandIn, StatementIn };
+    ghost { from RattleLemmas.Options use IfSome };
+    ghost { from RattleLemmas.Tests use IsFalse };
+    ghost { from RattleDenotation.Context use Context };
+    ghost { from RattleLanguage.Options use bind };
+    ghost { use RattleLanguage.Syntax as Syntax };
+    ghost { from RattlePlans.Plan use is_cleared, pieces };
+
+    pub fn new(local_count: u32) -> Self
+        ensures roots { length result.roots ≡ local_count }
+        ensures right { (c : Context) → IsRight result c }
+        ensures typed { (count : ℕ) → ArePartsIn count result }
+    {
+        Plan {
+            roots: Table::filled(local_count, None),
+            parts: Table::new(),
+            variants: Table::new(),
+        }
+    }
+
+    pub fn add_part(&mut self, part: Part) -> PartId
+        requires whole { part.variants ≡ no_span }
+        requires pointer { length self.old.parts ≤ part.parent → HasLocal self.old part.index }
+        ensures id { (result ≡ length self.old.parts) × (length self.new.parts ≡ suc result) }
+        ensures added { part_in self.new result ≡ part }
+        ensures adds { Adds self.old self.new × (self.new.variants ≡ self.old.variants) }
+        ensures right {
+            (c : Context) → IsDescribed c part → IsRight self.old c → IsRight self.new c
+        }
+        ensures typed {
+            IfPartsIn self.old λ count. IsTypeBelow count part.ty → ArePartsIn count self.new
+        }
+    {
+        self.parts.push(part)
+    }
+
+    /// Its fields are the parts from `start` on.
+    pub fn add_variant(&mut self, start: PartId)
+        requires { start ≤ length self.old.parts }
+        ensures count { length self.new.variants ≡ suc (length self.old.variants) }
+        ensures added {
+            span_in self.new (length self.old.variants)
+            ≡ record { start = start; end = length self.old.parts }
+        }
+        ensures adds { Adds self.old self.new }
+        ensures right { (c : Context) → IsRight self.old c → IsRight self.new c }
+        ensures typed { IfPartsIn self.old λ count. ArePartsIn count self.new }
+    {
+        self.variants.push(self.parts.since(start));
+    }
+
+    /// Drops what has been added since there were this many parts and variants.
+    pub fn take_back(&mut self, parts: u32, variants: u32)
+        requires { (earlier : _) × IsValidPlan earlier × AddsSince earlier self.old parts variants }
+        ensures narrows {
+            (earlier : _) → AddsSince earlier self.old parts variants → Narrows earlier self.new
+        }
+        ensures typed { IfPartsIn self.old λ count. ArePartsIn count self.new }
+    {
+        self.parts.truncate(parts);
+        self.variants.truncate(variants);
+    }
+
+    /// They are those from `start` on.
+    pub fn set_variants(&mut self, id: PartId, start: u32)
+        requires part { Has self.old id }
+        requires start { start ≤ length self.old.variants }
+        ensures sets { SetsVariants self.old self.new id start }
+        ensures typed { IfPartsIn self.old λ count. ArePartsIn count self.new }
+    {
+        let (part, variants) = (self.part(id), self.variants.since(start));
+        self.parts.put(id, Part { variants, ..part });
+    }
+
+    pub fn set_root(&mut self, pointer: Local, id: PartId)
+        requires pointer { HasLocal self.old pointer }
+        requires part { Has self.old id }
+        requires root {
+            ((part_in self.old id).parent ≡ id) × ((part_in self.old id).index ≡ pointer)
+        }
+        ensures roots { length self.new.roots ≡ length self.old.roots }
+        ensures right { (c : Context) → IsRight self.old c → IsRight self.new c }
+        ensures typed { IfPartsIn self.old λ count. ArePartsIn count self.new }
+    {
+        self.roots.put(pointer, Some(id));
+    }
+
+    pub fn clear_root(&mut self, pointer: Local)
+        requires { HasLocal self.old pointer }
+        ensures cleared { root_in self.new pointer ≡ None }
+        ensures narrows { Narrows self.old self.new }
+    {
+        self.roots.put(pointer, None);
+    }
+
+    pub fn set_view(&mut self, id: PartId, view: View)
+        requires { Has self.old id }
+        ensures sets { SetsView self.old self.new id view }
+        ensures typed { IfPartsIn self.old λ count. ArePartsIn count self.new }
+    {
+        let part = self.part(id);
+        self.parts.put(id, Part { view, ..part });
+    }
+
+    /// The part stays, or holds one that does.
+    pub fn set_holds(&mut self, id: PartId, stays: bool)
+        requires { Has self.old id }
+        ensures roots { self.new.roots ≡ self.old.roots }
+        ensures size { length self.new.parts ≡ length self.old.parts }
+        ensures right { (c : Context) → IsRight self.old c → IsRight self.new c }
+        ensures typed { IfPartsIn self.old λ count. ArePartsIn count self.new }
+    {
+        let (part, holds) = (self.part(id), true);
+        self.parts.put(
+            id,
+            Part {
+                stays,
+                holds,
+                ..part
+            },
+        );
+    }
+
+    /// How many variants have locals for their fields.
+    #[inline]
+    pub fn piece_count(&self, id: PartId) -> u32
+        requires { Has self.now id }
+        ensures { result ≡ pieces (plan_of self.now) id }
+    {
+        if self.part(id).view.is_viewed {
+            return 0;
+        }
+        self.variant_count(id)
+    }
+
+    #[inline]
+    pub fn part(&self, id: PartId) -> Part
+        requires { Has self.now id }
+        ensures part { result ≡ part_in self.now id }
+        ensures typed { IfPartsIn self.now λ count. IsTypeBelow count result.ty }
+    {
+        self.parts.item(id)
+    }
+
+    /// It holds the part's value, or its variant if it is split.
+    #[inline]
+    pub fn local(&self, id: PartId) -> Local
+        requires part { Has self.now id }
+        requires fits { AreNumbered self.now (length self.now.parts) }
+        ensures { result ≡ (plan_of self.now).locals + id }
+    {
+        self.roots.len() + id
+    }
+
+    #[inline]
+    pub fn variant_count(&self, id: PartId) -> u32
+        requires { Has self.now id }
+        ensures { result ≡ (plan_of self.now).variants id }
+    {
+        self.part(id).variants.len()
+    }
+
+    #[inline]
+    pub fn field_count(&self, id: PartId, variant: u32) -> u32
+        requires { HasVariant self.now id variant }
+        ensures { result ≡ (plan_of self.now).fields id variant }
+    {
+        self.fields(id, variant).len()
+    }
+
+    #[inline]
+    pub fn field(&self, id: PartId, variant: u32, index: u32) -> PartId
+        requires variant { HasVariant self.now id variant }
+        requires index { index < (plan_of self.now).fields id variant }
+        ensures field { result ≡ (plan_of self.now).first_field id variant + index }
+        ensures inside { Has self.now result }
+    {
+        self.fields(id, variant).start + index
+    }
+
+    #[inline]
+    fn fields(&self, id: PartId, variant: u32) -> Span
+        requires { HasVariant self.now id variant }
+        ensures { result ≡ fields_in self.now id variant }
+    {
+        self.variants.item(self.part(id).variants.start + variant)
+    }
+
+    pub fn step(&self, id: PartId, step: Projection) -> Option<PartId>
+        requires { Has self.now id }
+        ensures step { after_step (plan_of self.now) step id ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        match step {
+            Projection::Field(variant, index) => self.child(id, variant, index),
+            Projection::Further(count) => self.further_on(id, count),
+            _ => None,
+        }
+    }
+
+    /// The element that is a known number of elements past this one.
+    fn further_on(&self, id: PartId, count: Operand) -> Option<PartId>
+        requires { Has self.now id }
+        ensures step { Plans.further_on (plan_of self.now) (operand_of count) id ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        let more = Self::known_count(count)?;
+        if !self.is_element(id) {
+            return None;
+        }
+        let part = self.part(id);
+        if more > (u32::MAX - part.index) as u128 {
+            return None;
+        }
+        self.child(part.parent, 0, part.index + more as u32)
+    }
+
+    fn known_count(count: Operand) -> Option<u128>
+        ensures { Plans.known_count (operand_of count) ≡ id_of result }
+    {
+        match count {
+            Operand::Constant(Ty::Usize, bits) => Some(bits as u128),
+            Operand::WideConstant(Ty::Usize, bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    fn is_element(&self, id: PartId) -> bool
+        requires { Has self.now id }
+        ensures { result ≡ Plans.is_element (plan_of self.now) id }
+    {
+        let parent = self.part(id).parent;
+        if parent >= id {
+            return false;
+        }
+        self.part(parent).is_array & (self.variant_count(parent) == 1)
+    }
+
+    fn child(&self, id: PartId, variant: u32, index: u32) -> Option<PartId>
+        requires { Has self.now id }
+        ensures step { Plans.field (plan_of self.now) variant index id ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        if variant >= self.variant_count(id) {
+            return None;
+        }
+        if index >= self.field_count(id, variant) {
+            return None;
+        }
+        Some(self.field(id, variant, index))
+    }
+
+    fn follow(&self, start: Option<PartId>, mut steps: List<'_, Projection>) -> Option<PartId>
+        requires { IfSome start (Has self.now) }
+        ensures steps { after_steps (plan_of self.now) steps (id_of start) ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        let mut id = start?;
+        while let Some(step) = steps.next() {
+            id = self.step(id, step)?;
+        }
+        Some(id)
+    }
+
+    #[inline]
+    pub fn root(&self, pointer: Local) -> Option<PartId>
+        requires { HasLocal self.now pointer }
+        ensures root { result ≡ root_in self.now pointer }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        self.roots.item(pointer)
+    }
+
+    #[inline]
+    pub fn part_at(&self, place: &Place<'_>) -> Option<PartId>
+        requires { PlaceNames (HasLocal self.now) (place_of place.now) }
+        ensures part { IsPartAt self.now (place_of place.now) result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        let Operand::Copy(pointer) = place.pointer else {
+            return None;
+        };
+        self.moved(self.follow(self.root(pointer), place.projections.clone()))
+    }
+
+    #[inline]
+    fn moved(&self, found: Option<PartId>) -> Option<PartId>
+        requires { IfSome found (Has self.now) }
+        ensures moved { bind (id_of found) (Plans.moved (plan_of self.now)) ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        let id = found?;
+        if self.part(id).stays {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// The part at the place, or the array that stays around it.
+    pub fn staying_at(&self, place: &Place<'_>) -> Option<PartId>
+        requires { PlaceNames (HasLocal self.now) (place_of place.now) }
+        ensures part { Plans.staying_at (plan_of self.now) (place_of place.now) ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        let Operand::Copy(pointer) = place.pointer else {
+            return None;
+        };
+        self.follow_within(self.root(pointer), place.projections.clone())
+    }
+
+    fn follow_within(
+        &self,
+        start: Option<PartId>,
+        mut steps: List<'_, Projection>,
+    ) -> Option<PartId>
+        requires { IfSome start (Has self.now) }
+        ensures steps { within_steps (plan_of self.now) steps (id_of start) ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        let mut id = start?;
+        while let Some(step) = steps.next() {
+            id = self.step_within(id, step)?;
+        }
+        Some(id)
+    }
+
+    fn step_within(&self, id: PartId, step: Projection) -> Option<PartId>
+        requires { Has self.now id }
+        ensures step { within_step (plan_of self.now) step id ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        match step {
+            Projection::Field(variant, index) => self.field_within(id, variant, index),
+            Projection::Element(index) => self.element_within(id, index),
+            _ => None,
+        }
+    }
+
+    fn field_within(&self, id: PartId, variant: u32, index: u32) -> Option<PartId>
+        requires { Has self.now id }
+        ensures step { Plans.field_within (plan_of self.now) variant index id ≡ id_of result }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        if self.part(id).stays {
+            return Some(id);
+        }
+        self.child(id, variant, index)
+    }
+
+    fn element_within(&self, id: PartId, index: Operand) -> Option<PartId>
+        requires { Has self.now id }
+        ensures step {
+            Plans.element_within (plan_of self.now) (operand_of index) id ≡ id_of result
+        }
+        ensures inside { IfSome result (Has self.now) }
+    {
+        if self.part(id).stays & self.is_kept(index) {
+            return Some(id);
+        }
+        None
+    }
+
+    fn is_kept(&self, operand: Operand) -> bool
+        ensures { result ≡ Plans.is_kept (plan_of self.now) (operand_of operand) }
+    {
+        let Operand::Copy(local) = operand else {
+            return true;
+        };
+        if local >= self.roots.len() {
+            return false;
+        }
+        let Some(_) = self.root(local) else {
+            return true;
+        };
+        false
+    }
+
+    pub fn access(&self, statement: &Statement<'_>) -> Option<Access>
+        requires { NamesOnly (HasLocal self.now) (statement_of statement.now) }
+        ensures access { IsAccess self.now (statement_of statement.now) result }
+        ensures inside { IfSome result λ it. Has self.now (part_used it) }
+        ensures names { IfSome result (AccessNames (HasLocal self.now)) }
+        ensures typed {
+            (count : ℕ)
+            → StatementIn count (statement_of statement.now)
+            → IfSome result (AccessIn count)
+        }
+    {
+        match statement {
+            Statement::Assign(target, rvalue) => self.read(*target, rvalue),
+            Statement::Store(place, source) => self.write(place, *source),
+            Statement::WithStorage(pointer, _, _) => Some(Access::Begin(self.root(*pointer)?)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn write(&self, place: &Place<'_>, source: Operand) -> Option<Access>
+        requires { PlaceNames (HasLocal self.now) (place_of place.now) }
+        ensures access {
+            IsAccess self.now (Syntax.store (place_of place.now) (operand_of source)) result
+        }
+        ensures inside { IfSome result λ it. Has self.now (part_used it) }
+        ensures names {
+            IsAllowed (HasLocal self.now) (operand_of source)
+            → IfSome result (AccessNames (HasLocal self.now))
+        }
+        ensures typed {
+            (count : ℕ) → OperandIn count (operand_of source) → IfSome result (AccessIn count)
+        }
+    {
+        let id = self.part_at(place)?;
+        if self.is_cleared(source, id) {
+            return Some(Access::Clear(id));
+        }
+        Some(Access::Store(id, source))
+    }
+
+    #[inline]
+    pub fn is_cleared(&self, source: Operand, id: PartId) -> bool
+        requires { Has self.now id }
+        ensures { result ≡ is_cleared (plan_of self.now) (operand_of source) id }
+    {
+        is_composite(source) & self.part(id).cover.is_some()
+    }
+
+    #[inline]
+    fn read(&self, target: Local, rvalue: &Rvalue<'_>) -> Option<Access>
+        requires { NamesOnly (HasLocal self.now) (Syntax.assign target (rvalue_of rvalue.now)) }
+        ensures access { IsAccess self.now (Syntax.assign target (rvalue_of rvalue.now)) result }
+        ensures inside { IfSome result λ it. Has self.now (part_used it) }
+        ensures names { IfSome result (AccessNames (HasLocal self.now)) }
+        ensures typed { (count : ℕ) → IfSome result (AccessIn count) }
+    {
+        match rvalue {
+            Rvalue::Load(place) => Some(Access::Load(target, self.part_at(place)?)),
+            Rvalue::VariantAt(place) => Some(Access::ReadVariant(target, self.part_at(place)?)),
+            _ => None,
+        }
+    }
+
+    pub fn is_under(&self, inner: PartId, outer: PartId) -> bool
+        requires { Has self.now inner }
+        ensures { IsFalse result → IsOutside self.now outer inner }
+    {
+        let mut id = inner;
+        while id != outer {
+            let parent = self.part(id).parent;
+            if parent >= id {
+                return false;
+            }
+            id = parent;
+        }
+        true
+    }
+}
+
+/// Whether it is a constant of a composite type, as the uninitialized one is.
+pub fn is_composite(source: Operand) -> bool
+    ensures { result ≡ Plans.is_composite (operand_of source) }
+{
+    match source {
+        Operand::Copy(_) => false,
+        Operand::Constant(ty, _) => matches!(ty, Ty::Term(_)),
+        Operand::WideConstant(ty, _) => matches!(ty, Ty::Term(_)),
+    }
+}

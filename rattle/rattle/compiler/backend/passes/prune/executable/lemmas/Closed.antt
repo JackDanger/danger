@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A pruned program is closed, as the backend needs.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.codegen.specs.Closed use
+    HasFunction, HasHeadOf, HasTypedValue, IsClosed, arms_names, body_names, generics_of,
+    statement_names
+from Rattle.codegen.specs.Program use program_of
+from Rattle.pruned.specs.Pruned use ArePruned
+use Rattle.x64_refinement.specs.Internal.Uses
+from RattleBehavior.Locals use layout_of_local, room_for_local
+from RattleBehavior.Proofs.Locals use HasNoMoreLocals, has_no_more_locals
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, all_code, with_id
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, Body, Constant, Constants, Function, FunctionId, FunctionRef, GenericArg, Generics, Impl,
+    Statement, Static, Term, TermIndex, ThreadLocal, TypeDefinition, ◌⨾◌
+from RattleLanguage.Types use Environment
+from RattleMirOptimizer.Foreign use no_code_is_tame
+from RattleMirOptimizer.Proofs.Lists use gathers, in_either, in_left, in_right
+from RattlePruning.Crates use filtered, only
+from RattlePruning.Declared use main_is_root
+from RattlePruning.Names use
+    in_arms, in_body, in_constant, in_constants, in_statement, in_term, in_type
+from RattlePruning.Proofs.Code.Rvalues use same_local_layout
+from RattlePruning.Proofs.Crates use if_kept, was_kept
+from RattlePruning.Proofs.Live use plain_scene
+from RattlePruning.Proofs.Machine.Statics use pruning_keeps_statics
+from RattlePruning.Pruned use IsPruned, IsSameAt, context_in, items_of, static_terms, with_items
+from RattlePruning.Reaching use Reaches, from_function, from_impl, from_static, from_type
+from RattleTables.Table use IsIn, Item, function_item, gather, impl_item, type_item
+from std.Bool use Bool, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+in_both : {A B : Type 0} (a : A) (b : B) (left right : List A) (left' right' : List B)
+    → (IsIn a left → IsIn b left')
+    → (IsIn a right → IsIn b right')
+    → IsIn a (left ++ right)
+    → IsIn b (left' ++ right')
+in_both a b left right left' right' first second found = elim (in_either a left right found) [
+  | inl it ↦ in_left b left' right' (first it)
+  | inr it ↦ in_right b left' right' (second it)
+]
+
+mod _ (id : FunctionId) (arguments : List GenericArg) where
+  abbrev is_function : FunctionRef → FunctionId
+  is_function (Mir.function own _) = own
+  is_function _ = id
+
+  mutual
+    pub body_names_it :
+        (body : Body) → IsIn (Mir.function id arguments) (body_names body) → IsIn id (in_body body)
+    body_names_it Mir.skip never = absurd never
+    body_names_it (first ⨾ rest) found =
+        in_both (Mir.function id arguments) id _ _ _ _ (statement_names_it first)
+          (body_names_it rest) found
+
+    statement_names_it : (it : Statement)
+        → IsIn (Mir.function id arguments) (statement_names it)
+        → IsIn id (in_statement it)
+    statement_names_it (Mir.assign _ (Mir.function_pointer (Mir.function _ _))) (inl same) =
+        inl (ap is_function same)
+    statement_names_it (Mir.assign _ (Mir.function_pointer _)) (inl never) = grind_qf only never
+    statement_names_it (Mir.call _ (Mir.method _ _ _ _) _) (inl never) = grind_qf only never
+    statement_names_it (Mir.call _ (Mir.function _ (_ ∷ _)) _) (inl same) =
+        inl (ap is_function same)
+    statement_names_it (Mir.assign _ (Mir.function_pointer _)) (inr never) = absurd never
+    statement_names_it (Mir.call _ (Mir.method _ _ _ _) _) (inr never) = absurd never
+    statement_names_it (Mir.call _ (Mir.function _ (_ ∷ _)) _) (inr never) = absurd never
+    statement_names_it (Mir.with_storage _ ty body) found =
+        in_right id (in_type ty) _ (body_names_it body found)
+    statement_names_it (Statement.cond _ on_true on_false) found =
+        in_both (Mir.function id arguments) id _ _ _ _
+          (λ it. in_right id _ _ (body_names_it on_true it)) (body_names_it on_false) found
+    statement_names_it (Mir.switch _ arms) found = in_right id _ _ (arms_name_it arms found)
+    statement_names_it (Mir.block body) found = body_names_it body found
+    statement_names_it (Mir.loop body) found = body_names_it body found
+    statement_names_it _ never = absurd never
+
+    arms_name_it :
+        (arms : Arms) → IsIn (Mir.function id arguments) (arms_names arms) → IsIn id (in_arms arms)
+    arms_name_it (Mir.arm _ body rest) found =
+        in_both (Mir.function id arguments) id _ _ _ _ (body_names_it body) (arms_name_it rest)
+          found
+    arms_name_it (Mir.otherwise body) found = body_names_it body found
+
+mod _ (it : FunctionId × List TermIndex) where
+  mutual
+    pub constant_names_it : (constant : Constant)
+        → IsIn it (Uses.function_constants constant)
+        → IsIn it.0 (in_constant constant)
+    constant_names_it (Mir.function_constant _ _) (inl same) = inl λ i. (same i).0
+    constant_names_it (Mir.function_constant _ _) (inr never) = absurd never
+    constant_names_it (Mir.aggregate_constant ty _ fields) found =
+        in_right it.0 (in_type ty) _ (constants_name_it fields found)
+    constant_names_it (Mir.repeat_constant ty _ element) found =
+        in_right it.0 (in_type ty) _ (constant_names_it element found)
+    constant_names_it _ never = absurd never
+
+    constants_name_it : (constants : Constants)
+        → IsIn it (Uses.in_constants constants)
+        → IsIn it.0 (in_constants constants)
+    constants_name_it Mir.no_constants never = absurd never
+    constants_name_it (Mir.next_constant first rest) found =
+        in_both it it.0 _ _ _ _ (constant_names_it first) (constants_name_it rest) found
+
+  methods_name_it : (methods : List (FunctionId × List TermIndex))
+      → IsIn it methods
+      → IsIn it.0 (map (λ (method : FunctionId × List TermIndex). method.0) methods)
+  methods_name_it [] never = absurd never
+  methods_name_it (_ ∷ _) (inl same) = inl λ i. (same i).0
+  methods_name_it (_ ∷ rest) (inr later) = inr (methods_name_it rest later)
+
+-- It is reached from a function that is kept with all that it reaches.
+pub record HasRoot (program : Program) (keeps : ℕ → Bool) (id : ℕ) : Type 0 where
+  pub root : FunctionId
+  pub reaches : Reaches program root id
+  pub is_whole : (name : ℕ) → Reaches program root name → keeps name ≡ true
+
+pub record KeepsRoots (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId)
+    : Type 0 where
+  pub keeps : ℕ → Bool
+  pub all_reached : (id : ℕ) → Reaches (program_of limits old) main id → keeps id ≡ true
+  pub only_reached : (id : ℕ) → keeps id ≡ true → HasRoot (program_of limits old) keeps id
+  pub is_filtered : all_code new ≡ filtered keeps (all_code old)
+
+mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId)
+    (it : KeepsRoots limits old new main) where
+  pub same_if_kept : (id : ℕ)
+      → it.keeps id ≡ true
+      → IsSameAt (items_of (program_of limits new)) (items_of (program_of limits old)) id
+  same_if_kept id kept =
+      let code = all_code old in
+      record {
+        function =
+            (λ i. with_id (it.is_filtered i).functions id)
+            ∙ if_kept it.keeps code.functions id kept;
+        type = (λ i. with_id (it.is_filtered i).types id) ∙ if_kept it.keeps code.types id kept;
+        impl = (λ i. with_id (it.is_filtered i).impls id) ∙ if_kept it.keeps code.impls id kept;
+        thread_local =
+            (λ i. with_id (it.is_filtered i).thread_locals id)
+            ∙ if_kept it.keeps code.thread_locals id kept;
+      }
+
+  pub keeps_main : IsPruned (program_of limits old) main (items_of (program_of limits new))
+  keeps_main = record {
+    is_tame = no_code_is_tame;
+    keeps = λ id reached. same_if_kept id (it.all_reached id reached);
+  }
+
+  same_statics : (program_of limits new).statics ≡ (program_of limits old).statics
+  same_statics = λ i. (it.is_filtered i).statics
+
+  pub has_same_rest :
+      program_of limits new ≡ with_items (program_of limits old) (items_of (program_of limits new))
+  has_same_rest = λ i. record (program_of limits new) { statics = same_statics i }
+
+  abbrev Reached : ℕ → Type 0
+  Reached = HasRoot (program_of limits old) it.keeps
+
+  same_at : (id : ℕ)
+      → Reached id
+      → IsSameAt (items_of (program_of limits new)) (items_of (program_of limits old)) id
+  same_at id reached = same_if_kept id (reached.is_whole id reached.reaches)
+
+  further : {id name : ℕ} (from : Reached id)
+      → Reaches (program_of limits old) from.root name
+      → Reached name
+  further from reaches = record { root = from.root; reaches = reaches; is_whole = from.is_whole }
+
+  from_old : {X : Type 0} (items : CrateCode → List (ℕ × X)) (id : ℕ) (item : X)
+      → items (all_code new) ≡ only it.keeps (items (all_code old))
+      → with_id (items (all_code new)) id ≡ some item
+      → Reached id × (with_id (items (all_code old)) id ≡ some item)
+  from_old items id item same found =
+      let (kept, was) =
+        was_kept it.keeps (items (all_code old)) id item
+          (sym (ap (λ list. with_id list id) same) ∙ found) in
+      (it.only_reached id kept, was)
+
+  old_function : (id : ℕ) (f : Function)
+      → (program_of limits new).functions id ≡ some f
+      → Reached id × ((program_of limits old).functions id ≡ some f)
+  old_function id f = from_old (λ code. code.functions) id f λ i. (it.is_filtered i).functions
+
+  old_impl : (id : ℕ) (impl : Impl)
+      → (program_of limits new).declarations.impls id ≡ some impl
+      → Reached id × ((program_of limits old).declarations.impls id ≡ some impl)
+  old_impl id impl = from_old (λ code. code.impls) id impl λ i. (it.is_filtered i).impls
+
+  old_type : (id : ℕ) (own : TypeDefinition)
+      → (program_of limits new).declarations.types id ≡ some own
+      → Reached id × ((program_of limits old).declarations.types id ≡ some own)
+  old_type id own = from_old (λ code. code.types) id own λ i. (it.is_filtered i).types
+
+  no_larger : (id : ℕ) (found : Option ThreadLocal)
+      → (program_of limits new).declarations.thread_locals id ≡ found
+      → room_for_local (program_of limits new).declarations id
+        ≤ room_for_local (program_of limits old).declarations id
+  no_larger _ none missing = rw missing omega
+  no_larger id (some item) found =
+      let (from, _) =
+        from_old (λ code. code.thread_locals) id item (λ i. (it.is_filtered i).thread_locals)
+          found in
+      let pruned : IsPruned (program_of limits old) from.root (items_of (program_of limits new)) =
+        record {
+          is_tame = no_code_is_tame;
+          keeps = λ name reached. same_if_kept name (from.is_whole name reached);
+        } in
+      let same : layout_of_local (program_of limits new).declarations id
+          ≡ layout_of_local (program_of limits old).declarations id =
+        same_local_layout (plain_scene pruned) id
+          (record { root = from.root; is_root = main_is_root; reaches = from.reaches }) in
+      rw same omega
+
+  pub adds_no_locals :
+      HasNoMoreLocals (program_of limits new).declarations (program_of limits old).declarations
+  adds_no_locals =
+      has_no_more_locals (program_of limits new).declarations (program_of limits old).declarations
+        λ id. no_larger id _ refl
+
+  still_there : (id : ℕ)
+      → Reached id
+      → HasFunction (program_of limits old) id
+      → HasFunction (program_of limits new) id
+  still_there id reached has = ap is_some (same_at id reached).function ∙ has
+
+  same_head : (term : Term)
+      → ((id : ℕ) → IsIn id (in_term term) → Reached id)
+      → HasHeadOf (program_of limits old) term
+      → HasHeadOf (program_of limits new) term
+  same_head (Mir.named_term id _) reached has =
+      ap is_some (same_at id (reached id (inl refl))).type ∙ has
+  same_head (Mir.impl_term id _) reached has =
+      ap is_some (same_at id (reached id (inl refl))).impl ∙ has
+  same_head _ _ has = has
+
+  abbrev WasThere : Item → Generics → Type 0
+  WasThere item generics =
+      (generics_of (program_of limits old) item ≡ some generics)
+      × ((id : ℕ) → IsIn id (gather in_term generics.terms) → Reached id)
+
+  was_there : (item : Item) (generics : Generics)
+      → generics_of (program_of limits new) item ≡ some generics
+      → WasThere item generics
+  was_there (function_item id) generics found =
+      let (f, has, same) =
+        bind_found ((program_of limits new).functions id) (λ (own : Function). some own.generics)
+          found in
+      let (reached, had) = old_function id f has in
+      subst (WasThere (function_item id)) (some-injective f.generics generics same)
+        (λ i. bind (had i) λ own. some own.generics,
+          λ name listed.
+            further reached
+              (from_function id f reached.reaches had (in_left name _ _ (in_left name _ _ listed))))
+  was_there (impl_item id) generics found =
+      let (impl, has, same) =
+        bind_found ((program_of limits new).declarations.impls id)
+          (λ (own : Impl). some own.generics) found in
+      let (reached, had) = old_impl id impl has in
+      subst (WasThere (impl_item id)) (some-injective impl.generics generics same)
+        (λ i. bind (had i) λ own. some own.generics,
+          λ name listed.
+            further reached (from_impl id impl reached.reaches had (in_left name _ _ listed)))
+  was_there (type_item id) generics found =
+      let (own, has, same) =
+        bind_found ((program_of limits new).declarations.types id)
+          (λ (other : TypeDefinition). some other.generics) found in
+      let (reached, had) = old_type id own has in
+      subst (WasThere (type_item id)) (some-injective own.generics generics same)
+        (λ i. bind (had i) λ other. some other.generics,
+          λ name listed.
+            further reached (from_type id own reached.reaches had (in_left name _ _ listed)))
+  was_there _ generics found = absurd (none-ne-some generics found)
+
+  mod _ (closed : IsClosed (program_of limits old)) where
+    still_typed : (item : Static) (terms : Environment)
+        → IsIn item (program_of limits old).statics
+        → static_terms (program_of limits new) item ≡ some terms
+        → let target = with_items (program_of limits old) (items_of (program_of limits new)) in
+          HasTypedValue target item (context_in target terms)
+    still_typed item terms listed found placement low =
+        let same =
+          pruning_keeps_statics (program_of limits old) main (items_of (program_of limits new)) item
+            keeps_main listed in
+        let was = sym same.0 ∙ found in
+        let (value, is_value, typed) = closed.static_values item terms listed was placement low in
+        (value, (same.1 terms was).1 placement ∙ is_value,
+          ap (λ (found : Option Layout). is_some (bind found λ layout. layout.encode 0 value))
+              (same.1 terms was).0
+            ∙ typed)
+
+    pub is_still_closed : IsClosed (program_of limits new)
+    is_still_closed = record {
+      terms = λ item generics term found listed.
+          let (had, reached) = was_there item generics found in
+          same_head term (λ id own. reached id (gathers in_term id generics.terms term listed own))
+            (closed.terms item generics term had listed);
+      methods = λ id impl method found listed.
+          let (reached, had) = old_impl id impl found in
+          still_there method.0
+            (further reached (
+              from_impl id impl reached.reaches had
+                (in_right method.0 _ _ (methods_name_it method impl.methods listed))))
+            (closed.methods id impl method had listed);
+      bodies = λ caller id f arguments found listed.
+          let (reached, had) = old_function caller f found in
+          still_there id
+            (further reached (
+              from_function caller f reached.reaches had
+                (in_right id _ _ (body_names_it id arguments f.body listed))))
+            (closed.bodies caller id f arguments had listed);
+      static_terms = λ item term listed found.
+          let was = subst (IsIn item) same_statics listed in
+          same_head term
+            (λ id own. record {
+              root = main;
+              reaches =
+                  from_static item was (
+                    in_left id _ _ (in_left id _ _ (gathers in_term id item.terms term found own)));
+              is_whole = it.all_reached;
+            })
+            (closed.static_terms item term was found);
+      static_functions = λ item entry listed found.
+          let was = subst (IsIn item) same_statics listed in
+          still_there entry.0
+            (record {
+              root = main;
+              reaches =
+                  from_static item was
+                    (in_right entry.0 _ _ (constant_names_it entry item.initial found));
+              is_whole = it.all_reached;
+            })
+            (closed.static_functions item entry was found);
+      static_values = λ item terms listed found.
+          subst (λ (p : Program). HasTypedValue p item (context_in p terms)) (sym has_same_rest)
+            (still_typed item terms (subst (IsIn item) same_statics listed) found);
+    }
+
+mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId)
+    (it : ArePruned limits old new main) where
+  pub from_main : KeepsRoots limits old new main
+  from_main = record {
+    keeps = it.keeps;
+    all_reached = it.all_reached;
+    only_reached = λ id kept. record {
+      root = main;
+      reaches = it.only_reached id kept;
+      is_whole = it.all_reached;
+    };
+    is_filtered = it.is_filtered;
+  }

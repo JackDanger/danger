@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime needs of Linux. `lemmas/Linux.antt` proves it of the model.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use Chip, HasCode
+use Rattle.assembler.specs.Lemmas.Running
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.assembler.types use
+    R10, R11, R8, R9, Rax, Rcx, Rdi, Rdx, Rsi, Rsp, Syscall, Ud2,
+    instruction-Instruction as Instruction, instruction-Register as Register
+from Rattle.linux.specs.Lemmas.Clock use Clock, clock_service
+from Rattle.linux.specs.Lemmas.Listed use list_service
+from Rattle.linux.specs.Lemmas.Operands use service_for
+from Rattle.linux.specs.Observe use is_page_advice
+from Rattle.runtime.specs.Object use breakpoint, ignore_action
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use i32, i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.Proofs use Indirect, Row, indirect_row, rows
+from RattleThreads.Kernel use
+    Kernel, Service, advises, claims_stack, discards, ends_process, ends_thread, maps, memory_size,
+    reads_size, remaps, sets_up, stack_limit, starts_thread, unmaps, waits, wakes, yields
+from X86.Std.List use ◌∈◌
+from native.Bool use leb, ltb
+from native.List use get_or, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- The service that a system call's number and arguments ask for.
+pub data Means : (words : List ℕ) → Service → Type 0 where
+  to_transfer : {row : Row} {a b c d e f : ℕ} {service : Service}
+      → row ∈ rows
+      → service_for row (λ i. get_or [ a, b, c, d, e ] i f) ≡ some service
+      → Means [ row.number, a, b, c, d, e, f ] service
+  to_use_list : {a b c d e f : ℕ} {service : Service} (call : Indirect)
+      → list_service call (λ i. get_or [ a, b, c, d, e ] i f) ≡ some service
+      → Means [ (indirect_row call).number, a, b, c, d, e, f ] service
+  to_map : {size : ℕ} → 0 < size → Means [ 9, 0, size, 0x3, 0x22, 2 ^ 64 - 1, 0 ] (maps size)
+  to_map_stack :
+      {size : ℕ} → 0 < size → Means [ 9, 0, size, 0x3, 0x2_0022, 2 ^ 64 - 1, 0 ] (maps size)
+  to_unmap : {start size : ℕ}
+      → start % 4096 ≡ 0
+      → 0 < size
+      → Means [ 11, start, size ] (unmaps (range start size))
+  to_remap : {start size new_size : ℕ}
+      → 0 < size × size ≤ new_size × new_size + 8192 ≤ 2 ^ 47
+      → Means [ 25, start, size, new_size, 1 ] (remaps (range start size) new_size)
+  to_advise : {start size advice : ℕ}
+      → (start % 4096 ≡ 0) × 4096 ≤ start
+      → 0 < size
+      → is_page_advice advice ≡ true
+      → Means [ 28, start, size, advice ] (advises (range start size))
+  to_discard : {start size : ℕ}
+      → start % 4096 ≡ 0
+      → 0 < size
+      → Means [ 28, start, size, 4 ] (discards (range start size))
+  to_read_limit : {place : ℕ} → 0 < place → Means [ 97, 3, place ] (reads_size stack_limit place)
+  to_read_memory : {place : ℕ} → 0 < place → Means [ 99, place ] (reads_size memory_size place)
+  to_claim_stack :
+      {probe : ℕ} → 0 < probe × (probe % 8 ≡ 0) → Means [ 14, 3, probe, 0, 8 ] (claims_stack probe)
+  to_clone : {stack : ℕ} → 0 < stack → Means [ 56, 0x5_0f00, stack ] starts_thread
+  to_end_thread : Means [ 60 ] ends_thread
+  to_wait : {address expected timeout : ℕ}
+      → expected < 2 ^ 32
+      → Means
+          [ 202, address, 128, expected, timeout ]
+          (waits address expected (only_if (ltb 0 timeout) (range timeout 16)))
+  to_yield : Means [ 24 ] yields
+  -- Linux has at most 2^22 threads.
+  to_wake : {address count : ℕ}
+      → count < 2 ^ 31
+      → Means [ 202, address, 129, count ] (wakes address (only_if (leb count (2 ^ 22)) count))
+  to_exit :
+      {code : ℕ} {rest : List ℕ} → Means (231 ∷ code ∷ rest) (ends_process (exited (code % 256)))
+
+abbrev pub Names : (words : List ℕ) → (Register → ℕ) → Type 0
+Names words register =
+    take (length words) (map register [ Rax, Rdi, Rsi, Rdx, R10, R8, R9 ]) ≡ words
+
+-- This is the next instruction.
+pub record IsAt (image : Image) (i : Instruction) (pc : ℕ) : Type 0 where
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub next : ℕ
+  pub is : Is i at pc next
+
+abbrev pub survives_call : Register → Bool
+survives_call Rax = false
+survives_call Rcx = false
+survives_call R11 = false
+survives_call _ = true
+
+pub record IsLinux (chip : Chip) (abi : Running.Abi chip) (kernel : Kernel (processor_of chip abi))
+    (image : Image) : Type 0 where
+  pub is_not_run : (rights : Rights) (cpu : Cpu chip.Registers)
+      → chip.MayRun image rights cpu
+      → kernel.service_at cpu.registers ≡ none
+  pub panics : (registers : chip.Registers) (pc : ℕ)
+      → IsAt image Ud2 pc
+      → chip.program_counter registers ≡ pc
+      → kernel.service_at registers ≡ some (ends_process panicked)
+  pub overflows : (registers : chip.Registers) (pc : ℕ) (linked : Linked)
+      → HasCode image linked
+      → HasText linked.text pc breakpoint.bytes
+      → chip.program_counter registers ≡ pc
+      → kernel.service_at registers ≡ some (ends_process overflowed)
+  pub serves : (registers : chip.Registers) (pc : ℕ) (words : List ℕ) (service : Service)
+      → IsAt image Syscall pc
+      → chip.program_counter registers ≡ pc
+      → Names words (chip.register registers)
+      → Means words service
+      → kernel.service_at registers ≡ some service
+  pub ignores : (registers : chip.Registers) (pc action : ℕ) (linked : Linked)
+      → IsAt image Syscall pc
+      → chip.program_counter registers ≡ pc
+      → Names [ 13, 13, action, 0, 8 ] (chip.register registers)
+      → 0 < action
+      → HasCode image linked
+      → HasText linked.text action ignore_action.bytes
+      → kernel.service_at registers ≡ some (sets_up (range action 32))
+  pub resumes : (before after : chip.Registers) (pc : ℕ) (result : ℤ) (call : IsAt image Syscall pc)
+      → chip.program_counter before ≡ pc
+      → kernel.Resumes before result after
+      → (chip.program_counter after ≡ call.next)
+        × (from_bits i64 (chip.register after Rax) ≡ result)
+        × ((r : Register) → survives_call r ≡ true → chip.register after r ≡ chip.register before r)
+  pub forks : (parent child : chip.Registers) (pc : ℕ) (call : IsAt image Syscall pc)
+      → chip.program_counter parent ≡ pc
+      → kernel.Forks parent child
+      → (chip.program_counter child ≡ call.next)
+        × (chip.register child Rax ≡ 0)
+        × ((chip.register child Rdx ≡ chip.register parent Rdx)
+            × (chip.register child R8 ≡ chip.register parent R8)
+            × (chip.register child R9 ≡ chip.register parent R9)
+            × (chip.register child Rsi ≡ chip.register parent Rsi))
+
+-- A thread at an entry of the vDSO's clock asks for the time, and returns as from a C function.
+pub record HasClock (chip : Chip) (abi : Running.Abi chip) (kernel : Kernel (processor_of chip abi))
+    (clock : Clock) : Type 0 where
+  pub is_low : (address : ℕ) → clock.is_entry address ≡ true → IsUserAddress address
+  pub serves : (registers : chip.Registers)
+      → clock.is_entry (chip.program_counter registers) ≡ true
+      → let register = chip.register registers in
+        kernel.service_at registers
+        ≡ clock_service clock (register Rdi) (register Rsi) (register Rsp)
+  pub returns : (before after : chip.Registers) (result : ℤ)
+      → clock.is_entry (chip.program_counter before) ≡ true
+      → kernel.Resumes before result after
+      → (chip.program_counter after ≡ clock.returns_to)
+        × (from_bits i32 (chip.register after Rax % 2 ^ 32) ≡ result)
+        × (chip.register after Rsp ≡ (chip.register before Rsp + 8) % 2 ^ 64)
+        × (map (chip.register after) callee_saved ≡ map (chip.register before) callee_saved)

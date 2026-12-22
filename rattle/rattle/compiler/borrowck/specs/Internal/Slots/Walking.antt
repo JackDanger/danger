@@ -1,0 +1,114 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of the check of moves keeps.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.body.specs.Ranges use AwaitIn, CanWalk, HasPoint, places_of, points_of
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Walking use Nested
+from Rattle.body.types use handle-Body as Body
+from Rattle.borrowck.specs.Ids.Body use CanChoose
+from Rattle.borrowck.specs.Internal.Slots.Layout use Grows, IsCut, Layout, place_count, slot_count
+from Rattle.borrowck.specs.Types.Moves use Moves
+from Rattle.borrowck.types use
+    moves-flow-Choice as Choice, moves-flow-Frame as Frame, moves-flow-Join as Join,
+    moves-flow-Nest as Nest
+from native.List use length
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub record IsFor (function : Function) (it : Moves) : Type 0 where
+  pub state : length it.state ≡ slot_count it.layout
+  pub places : place_count it.layout ≡ places_of function
+  pub point : HasPoint function it.point
+  pub may_drop : 0 < length function.tables.flagged → length it.may_drop ≡ points_of function
+
+-- Only what the slots hold has changed.
+pub record Keeps (old new : Moves) : Type 0 where
+  pub layout : new.layout ≡ old.layout
+  pub state : length new.state ≡ length old.state
+  pub point : new.point ≡ old.point
+  pub may_drop : length new.may_drop ≡ length old.may_drop
+
+mod _ (function : Function) (old new : Moves) where
+  -- More places are in scope.
+  pub record Adds : Type 0 where
+    pub layout : Grows old.layout new.layout
+    pub is_for : IsFor function new
+
+  -- The same places are in scope, at another point.
+  pub record Stays : Type 0 where
+    pub layout : new.layout ≡ old.layout
+    pub is_for : IsFor function new
+
+abbrev pub size : Join → ℕ
+size it = length it.state
+
+abbrev pub sizes : List Join → List ℕ
+sizes = map size
+
+pub record Reaches (before after : List Join) : Type 0 where
+  pub each : sizes after ≡ sizes before
+  pub count : length after ≡ length before
+
+abbrev pub Fits : Choice → (slots : ℕ) → Type 0
+Fits it slots = (size it.start ≡ slots) × (size it.end ≡ slots)
+
+-- ## The statements around the walk
+
+-- The places that are in scope in a body, and the sizes of the states that it may exit to.
+pub record Level : Type 0 where
+  pub layout : Layout
+  pub targets : List ℕ
+
+abbrev pub level : Moves → Nest → Level
+level it nest = record { layout = it.layout; targets = sizes nest.targets }
+
+mod _ (function : Function) where
+  mod _ (outer : Level) (slots : ℕ) (targets : List ℕ) where
+    abbrev pub AddsNothing : Type 0
+    AddsNothing = (slots ≡ slot_count outer.layout) × (targets ≡ outer.targets)
+
+    abbrev pub AddsTarget : Type 0
+    AddsTarget = (slots ≡ slot_count outer.layout) × (targets ≡ outer.targets ++ [ slots ])
+
+    -- The frame can go on when a body with these slots and targets ends.
+    abbrev pub Waits : Frame → Type 0
+    Waits (Frame.Scope it) =
+        (it.outer ≡ slot_count outer.layout)
+        × IsCut outer.layout.by_place (slot_count outer.layout)
+        × (targets ≡ outer.targets)
+    Waits (Frame.OnTrue choice on_false) =
+        AddsNothing × Fits choice slots × CanWalk function (length targets) on_false
+    Waits (Frame.Arm choice it) =
+        AddsNothing × Fits choice slots × CanChoose function (length targets) it.arms it.otherwise
+    Waits (Frame.LastArm choice) = AddsNothing × Fits choice slots
+    Waits Frame.Block = AddsTarget
+    Waits (Frame.Loop _ body) = AddsTarget × CanWalk function (length targets) body
+    Waits (Frame.OnCancel resumed point it) =
+        AddsNothing × (size resumed ≡ slots) × HasPoint function point × AwaitIn function it
+    Waits (Frame.OnFunctionCancel resumed point) =
+        AddsNothing × (size resumed ≡ slots) × HasPoint function point
+
+  pub record Links (outer : Level) (waiting : Frame × Body) (inner : Level) : Type 0 where
+    pub layout : Grows outer.layout inner.layout
+    pub frame : Waits outer (slot_count inner.layout) inner.targets waiting.0
+    pub rest : CanWalk function (length outer.targets) waiting.1
+
+  pub record IsNested (waiting : List (Frame × Body)) (inner : Level) : Type 0 where
+    pub outermost : Level
+    pub frames : Nested Links outermost waiting inner
+
+  -- The walk can go on in the innermost body.
+  pub record IsIn (it : Moves) (nest : Nest) : Type 0 where
+    pub is_for : IsFor function it
+    pub rest : CanWalk function (length nest.targets) nest.bodies.rest
+    pub nested : IsNested nest.bodies.open (level it nest)
+
+  -- The walk has left the body that the frame waits for.
+  pub record HasEnded (it : Moves) (nest : Nest) (frame : Frame) : Type 0 where
+    pub is_for : IsFor function it
+    pub outer : Level
+    pub links : Links outer (frame, nest.bodies.rest) (level it nest)
+    pub nested : IsNested nest.bodies.open outer

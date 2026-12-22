@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for one word of eight lanes.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, bit, effective, load, wrap
+from Rattle.x64_refinement.specs.Instructions use Address, R8, Rax, Rbp, Rcx, Rsi
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Eights use
+    AddTopBits, Average, CompareWords, Differs, Flip, IsLess, Oppose, Test, TopBits, is_opposite,
+    low_bits, lower_bits
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, Heap, assuming, at_address, go
+from Rattle.x64_refinement.specs.Lemmas.Copies use by_when
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Eights.Bits use
+    Has, are_bytes, from_lower, from_ones, gathers, has_averages, has_differences, has_low_bits,
+    has_lower_bits, has_ones, has_same, has_spread, has_top_bits, has_xor, rank
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from RattleIntegers.Integer use ℤ
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp
+from RattleMachine.Thread use Computation
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap₂, refl, ◌∙◌, ◌≡◌
+
+abbrev pub in_frame : ℤ → Address
+in_frame offset = record { base = Rbp; offset = offset }
+
+-- A byte's place in the order of its type.
+abbrev pub place_of : (signed : Bool) (byte : ℕ) → ℕ
+place_of true byte = rank byte
+place_of false byte = byte
+
+-- What the top bit says.
+abbrev tested : BinaryOp → (signed : Bool) (x y : ℕ) → Bool
+tested Mir.lt signed x y = ltb (place_of signed x) (place_of signed y)
+tested Mir.ge signed x y = ltb (place_of signed x) (place_of signed y)
+tested Mir.gt signed x y = ltb (place_of signed y) (place_of signed x)
+tested Mir.le signed x y = ltb (place_of signed y) (place_of signed x)
+tested _ _ x y = not (eqb x y)
+
+abbrev pub answer : BinaryOp → (signed : Bool) (x y : ℕ) → Bool
+answer operator signed x y =
+    cond (is_opposite operator) (not (tested operator signed x y)) (tested operator signed x y)
+
+flips : (b : Bool) → bit_xor (bit b) 1 ≡ bit (not b)
+flips true = refl
+flips false = refl
+
+is_a_bit : (b : Bool) → bit b ≤ 1
+is_a_bit true = omega only
+is_a_bit false = omega only
+
+is_place : (signed : Bool) (byte : ℕ) → byte < 256 → place_of signed byte < 256
+is_place true _ _ = omega only
+is_place false _ is_byte = is_byte
+
+top_if_less : (x y : ℕ) → (x < 256) × (y < 256) → (255 - x + y) / 2 / 128 ≡ bit (ltb x y)
+top_if_less _ _ are_small = grind_qf only are_small
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    {h : Heap} where
+  -- The word at this offset from `rbp` has these bytes.
+  pub record IsWord (offset : ℤ) (s : Core) (bytes : ℕ → ℕ) : Type 0 where
+    pub can_read : CanRead this h (effective (in_frame offset) s) 8
+    pub has : Has (load 8 (effective (in_frame offset) s) s.bytes) bytes
+
+  -- The top bits of `rax` have these values.
+  abbrev Answers : (ℕ → Bool) → (to : ℕ) → Core → Type 0
+  Answers holds to s =
+      (t : Core) (tops : ℕ → ℕ)
+      → kept t ≡ kept s
+      → Has (t.register Rax) tops
+      → ((i : ℕ) → i < 8 → tops i / 128 ≡ bit (holds i))
+      → At aim tree h to t
+
+  run_flip : (signed : Bool) (from to : ℕ) (s : Core) (xs ys : ℕ → ℕ)
+      → Flip signed at from to
+      → Has (s.register Rax) xs × Has (s.register Rcx) ys × (s.register Rsi ≡ lower_bits)
+      → ((t : Core)
+          → (kept t ≡ kept s) × (t.register Rsi ≡ lower_bits)
+          → Has (t.register Rax) (λ i. 255 - place_of signed (xs i))
+          → Has (t.register Rcx) (λ i. place_of signed (ys i))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_flip false _ _ _ _ _ code (first, second, is_lower) rest = go code tt tt refl (
+      rest _ (refl, is_lower)
+        (has_same _ (has_xor first has_ones) λ i inside. from_ones _ (are_bytes first i inside))
+        second)
+  run_flip true _ _ s _ ys code (first, second, is_lower) rest =
+      let lower : Has (s.register Rsi) (λ _. 127) = rw is_lower has_lower_bits in
+      let taken =
+        has_same (λ i. 255 - rank (ys i)) (has_xor second lower)
+          λ i inside. from_lower _ (are_bytes second i inside) in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest tt tt refl (
+            rest _ (refl, is_lower)
+              (has_same _ (has_xor first lower) λ i inside. from_lower _ (are_bytes first i inside))
+              (has_same _ (has_xor taken has_ones)
+                λ i inside. from_ones _ (omega only) ∙ omega only))))
+
+  run_average : (from to : ℕ) (s : Core) (xs ys : ℕ → ℕ)
+      → Average at from to
+      → Has (s.register Rax) xs × Has (s.register Rcx) ys × (s.register Rsi ≡ lower_bits)
+      → ((t : Core)
+          → kept t ≡ kept s
+          → Has (t.register Rax) (λ i. (xs i + ys i) / 2)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_average _ _ _ _ _ code (first, second, is_lower) rest = assuming λ _ words.
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go code.rest.rest.rest.first tt tt refl (
+              go code.rest.rest.rest.rest.first tt tt refl (
+                go code.rest.rest.rest.rest.rest tt tt refl
+                  (rest _ refl (rw is_lower (has_averages first second (words.register Rcx)))))))))
+
+  mod _ (left right : ℤ) (from to : ℕ) (s : Core) (xs ys : ℕ → ℕ) (first : IsWord left s xs)
+      (second : IsWord right s ys) where
+    run_differs :
+        Differs (in_frame left) (in_frame right) at from to
+        → Answers (λ i. not (eqb (xs i) (ys i))) to s
+        → At aim tree h from s
+    run_differs code rest =
+        let (tops, has_tops, say) = has_differences first.has second.has in
+        let later = code.rest.rest.rest in
+        go code.first tt first.can_read refl (
+          go code.rest.first tt second.can_read refl (
+            go code.rest.rest.first tt tt refl (
+              go later.first tt tt refl (
+                go later.rest.first tt tt refl (
+                  go later.rest.rest.first tt tt refl
+                    (go later.rest.rest.rest tt tt refl (rest _ tops refl has_tops say)))))))
+
+    run_is_less : (signed : Bool)
+        → IsLess signed (in_frame left) (in_frame right) at from to
+        → Answers (λ i. ltb (place_of signed (xs i)) (place_of signed (ys i))) to s
+        → At aim tree h from s
+    run_is_less signed code rest = go code.first tt first.can_read refl (
+        go code.rest.first tt second.can_read refl (
+          go code.rest.rest.first tt tt refl (
+            run_flip signed _ _ _ xs ys code.rest.rest.rest.first (first.has, second.has, refl)
+              λ t (keeps, is_lower) taken ranked.
+                run_average _ to t _ _ code.rest.rest.rest.rest (taken, ranked, is_lower)
+                  λ u still has. rest u _ (still ∙ keeps) has λ i inside.
+                    top_if_less _ _ (is_place signed (xs i) (are_bytes first.has i inside),
+                      are_bytes ranked i inside))))
+
+  run_top_bits : (from to : ℕ) (s : Core) (bytes : ℕ → ℕ)
+      → TopBits at from to
+      → Has (s.register Rax) bytes
+      → ((t : Core)
+          → (kept t ≡ kept s) × (t.register R8 ≡ s.register R8) × (t.register Rcx ≡ low_bits)
+          → Has (t.register Rax) (λ i. bytes i / 128)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_top_bits _ _ _ _ code has rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl
+        (go code.rest.rest tt tt refl (rest _ (refl, refl, refl) (has_top_bits has))))
+
+  mod _ (signed : Bool) (left right : ℤ) (from to : ℕ) (s : Core) (xs ys : ℕ → ℕ)
+      (first : IsWord left s xs) (second : IsWord right s ys) where
+    run_test : (operator : BinaryOp)
+        → Test operator signed (in_frame left) (in_frame right) at from to
+        → Answers (λ i. tested operator signed (xs i) (ys i)) to s
+        → At aim tree h from s
+    run_test Mir.eq = run_differs left right from to s xs ys first second
+    run_test Mir.ne = run_differs left right from to s xs ys first second
+    run_test Mir.lt = run_is_less left right from to s xs ys first second signed
+    run_test Mir.ge = run_is_less left right from to s xs ys first second signed
+    run_test Mir.gt = run_is_less right left from to s ys xs second first signed
+    run_test Mir.le = run_is_less right left from to s ys xs second first signed
+    run_test _ = λ never _. absurd never
+
+  run_oppose : (operator : BinaryOp) (from to : ℕ) (s : Core) (holds : ℕ → Bool)
+      → Oppose operator at from to
+      → Has (s.register Rax) (λ i. bit (holds i)) × (s.register Rcx ≡ low_bits)
+      → ((t : Core)
+          → kept t ≡ kept s
+          → Has (t.register Rax) (λ i. bit (cond (is_opposite operator) (not (holds i)) (holds i)))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_oppose operator from to s holds code (has, is_low) rest =
+      by_when (is_opposite operator) _ at from to code
+        (λ stays ends. at_address ends (rest s refl (rw stays has)))
+        λ turns step.
+          let low : Has (s.register Rcx) (λ _. 1) = rw is_low has_low_bits in
+          go step tt tt refl
+            (rest _ refl (rw turns (has_same _ (has_xor has low) λ i _. flips (holds i))))
+
+  pub run_compare_words :
+      (operator : BinaryOp) (signed : Bool) (left right : ℤ) (from to : ℕ) (s : Core)
+      (xs ys : ℕ → ℕ)
+      → CompareWords operator signed (in_frame left) (in_frame right) at from to
+      → IsWord left s xs
+      → IsWord right s ys
+      → ((t : Core)
+          → kept t ≡ kept s
+          → Has (t.register Rax) (λ i. bit (answer operator signed (xs i) (ys i)) * 255)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_compare_words operator signed left right from _ s xs ys code first second rest =
+      run_test signed left right from _ s xs ys first second operator code.first
+        λ t tops keeps has say.
+          run_top_bits _ _ t tops code.rest.first has λ u (still, _, is_low) bits.
+            run_oppose operator _ _ u (λ i. tested operator signed (xs i) (ys i))
+              code.rest.rest.first (has_same _ bits say, is_low)
+              λ v yet answers. assuming λ _ words. go code.rest.rest.rest tt tt refl (
+                rest _ (yet ∙ still ∙ keeps)
+                  (has_spread answers (words.register Rax) λ _ _. is_a_bit _))
+
+  pub run_add_top_bits : (offset : ℤ) (from to : ℕ) (s : Core) (bytes : ℕ → ℕ)
+      → AddTopBits (in_frame offset) at from to
+      → IsWord offset s bytes
+      → ((t : Core)
+          → kept t ≡ kept s
+          → t.register R8
+            ≡ wrap (
+                wrap (s.register R8 * 2 ^ 8)
+                + (bytes 0 / 128
+                    + 2 * (bytes 1 / 128)
+                    + 4 * (bytes 2 / 128)
+                    + 8 * (bytes 3 / 128)
+                    + 16 * (bytes 4 / 128)
+                    + 32 * (bytes 5 / 128)
+                    + 64 * (bytes 6 / 128)
+                    + 128 * (bytes 7 / 128))
+                + 0)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_add_top_bits _ _ _ s bytes code word rest = go code.first tt word.can_read refl (
+      run_top_bits _ _ _ bytes code.rest.first word.has λ t (keeps, same, _) bits.
+        assuming λ _ words.
+          let later = code.rest.rest in
+          go later.first tt tt refl (
+            go later.rest.first tt tt refl (
+              go later.rest.rest.first tt tt refl (
+                go later.rest.rest.rest.first tt tt refl (
+                  go later.rest.rest.rest.rest tt tt refl (
+                    rest _ keeps (
+                      ap₂ (λ total more. wrap (wrap (total * 2 ^ 8) + more + 0)) same
+                        (gathers bits (words.register Rax)
+                          λ i inside. omega only (are_bytes word.has i inside)))))))))

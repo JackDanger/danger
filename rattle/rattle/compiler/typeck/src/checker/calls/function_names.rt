@@ -1,0 +1,218 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function's name has a type of its own, which takes no space: that of a closure that calls it.
+//!
+//! A call of such a value, or a pointer made from it, names the function itself. A name stays a pointer
+//! in a constant, behind a `dyn`, and if its function is `async` or `unsafe` or has a `pin` parameter.
+
+ghost { from Rattle.typeck.specs.Ids use Builds, Grows, HasAnyTy, HasExpr, HasTy };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::checker::Checker;
+use crate::{Arm, Expr, ExprKind, Origin, PatternKind};
+use base::SmallVec;
+use types::{Head, Ty};
+
+impl Checker<'_> {
+    /// `path` is a pointer if it names a function. It stays one where a known type is expected.
+    #[inline]
+    pub(crate) fn path_as_value(&mut self, path: Expr, expected: Option<Ty>) -> Expr
+        requires { HasExpr self.old.cx path × HasAnyTy self.old.cx expected }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !matches!(self.cx.kind(path), ExprKind::Function(..)) || self.is_made_dyn(path) {
+            return path;
+        }
+        if !self.can_forward_to(path) {
+            return path;
+        }
+        match expected {
+            Some(wanted) => self.name_as_expected(path, wanted),
+            None => self.name_with_own_type(path),
+        }
+    }
+
+    /// A `dyn` hides the type, and only a pointer can be promoted.
+    fn is_made_dyn(&self, name: Expr) -> bool
+        requires { HasExpr self.now.cx name }
+    {
+        matches!(self.cx.becomes_dyn(), Some((span, _)) if span == self.cx.span(name))
+    }
+
+    fn name_as_expected(&mut self, name: Expr, expected: Ty) -> Expr
+        requires { HasExpr self.old.cx name × HasTy self.old.cx expected }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !matches!(self.head(expected), Head::Unknown(_) | Head::Closure(_)) {
+            return name;
+        }
+        if let Some(same) = self.as_expected_name(name, expected) {
+            return same;
+        }
+        match self.function_as_closure(name, expected) {
+            Some(closure) => closure,
+            None => self.name_with_own_type(name),
+        }
+    }
+
+    /// Where the type of the same function's name is expected, this has its generic arguments.
+    fn as_expected_name(&mut self, name: Expr, expected: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx name × HasTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (closure, earlier) = self.name_of_type(expected)?;
+        let (own, other) = self.instances(name, earlier)?;
+        if !self.cx.may_unify(own, other) {
+            return None;
+        }
+        self.cx.unify(own, other);
+        Some(self.copied_to(closure, name))
+    }
+
+    /// The same expression, where `place` is.
+    fn copied_to(&mut self, expr: Expr, place: Expr) -> Expr
+        requires { HasExpr self.old.cx expr × HasExpr self.old.cx place }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.cx
+            .add(self.cx.kind(expr), self.cx.ty(expr), self.cx.span(place))
+    }
+
+    /// The generic arguments of two names of one function, as tuples.
+    fn instances(&mut self, first: Expr, second: Expr) -> Option<(Ty, Ty)>
+        requires { HasExpr self.old.cx first × HasExpr self.old.cx second }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. HasTy self.new.cx it.0 × HasTy self.new.cx it.1)
+        }
+    {
+        let (ExprKind::Function(id, own), ExprKind::Function(other_id, other)) = (
+            self.cx.kind(first),
+            self.cx.kind(second),
+        ) else {
+            return None;
+        };
+        if id != other_id {
+            return None;
+        }
+        let (left, right) = (
+            SmallVec::from_slice(self.cx.types(own)),
+            SmallVec::from_slice(self.cx.types(other)),
+        );
+        Some((
+            self.tuple_type(left.as_slice()),
+            self.tuple_type(right.as_slice()),
+        ))
+    }
+
+    fn name_with_own_type(&mut self, name: Expr) -> Expr
+        requires { HasExpr self.old.cx name }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        // A constant's type is written, and so can't be this one.
+        if self.is_constant {
+            return name;
+        }
+        for index in 0..self.named_functions.len() {
+            if let Some(same) = self.as_earlier_name(name, index) {
+                return same;
+            }
+        }
+
+        let closure = self.forwarder(name);
+        self.named_functions.push((closure, name));
+        closure
+    }
+
+    /// Another value of an earlier name's type, if that is the same function at the same arguments.
+    fn as_earlier_name(&mut self, name: Expr, index: usize) -> Option<Expr>
+        requires { HasExpr self.old.cx name }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (closure, earlier) = self.named_function(index)?;
+        let (own, other) = self.instances(name, earlier)?;
+        self.solve();
+        if self.cx.has_unknown(own)
+            || self.cx.has_unknown(other)
+            || !self.cx.may_unify(own, other)
+        {
+            return None;
+        }
+        Some(self.copied_to(closure, name))
+    }
+
+    fn named_function(&self, index: usize) -> Option<(Expr, Expr)>
+        ensures { IfSome result (λ it. HasExpr self.now.cx it.0 × HasExpr self.now.cx it.1) }
+    {
+        let (closure, name) = self.named_functions.get(index).copied()?;
+        if closure.0 >= self.cx.len() || name.0 >= self.cx.len() {
+            return None;
+        }
+        Some((self.cx.nth(closure.0), self.cx.nth(name.0)))
+    }
+
+    fn name_of_type(&self, ty: Ty) -> Option<(Expr, Expr)>
+        requires { HasTy self.now.cx ty }
+        ensures { IfSome result (λ it. HasExpr self.now.cx it.0 × HasExpr self.now.cx it.1) }
+    {
+        for index in 0..self.named_functions.len() {
+            if let Some((closure, name)) = self.named_function(index)
+                && self.cx.head(self.cx.ty(closure)) == self.cx.head(ty)
+            {
+                return Some((closure, name));
+            }
+        }
+        None
+    }
+
+    /// The name whose type this is, as a pointer.
+    pub(crate) fn function_behind(&self, ty: Ty) -> Option<Expr>
+        requires { HasTy self.now.cx ty }
+        ensures { IfSome result (HasExpr self.now.cx) }
+    {
+        Some(self.name_of_type(ty)?.1)
+    }
+
+    /// The same for a value that needn't be computed, and is sure to be assigned.
+    pub(crate) fn function_in(&self, value: Expr) -> Option<Expr>
+        requires { HasExpr self.now.cx value }
+        ensures { IfSome result (HasExpr self.now.cx) }
+    {
+        match self.cx.kind(value) {
+            ExprKind::Variable(_) if self.has_bare_let => None,
+            ExprKind::Closure(_) | ExprKind::Variable(_) => self.function_behind(self.cx.ty(value)),
+            _ => None,
+        }
+    }
+
+    /// `value` has the type of `name`, and becomes a pointer of type `to`.
+    pub(crate) fn name_to_pointer(&mut self, value: Expr, name: Expr, to: Ty, plain: Ty) -> Expr
+        requires {
+            HasTy self.old.cx plain
+            × HasExpr self.old.cx value
+            × HasExpr self.old.cx name
+            × HasTy self.old.cx to
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let span = self.cx.span(value);
+        let here = self.copied_to(name, value);
+        let written = self.cx.written_instance(name);
+        self.cx.set_written_instance(here, written);
+        let callable = self.without_location(here).unwrap_or(here);
+        let pointer = self.to_pointer(callable, to, plain);
+        if self.function_in(value).is_some() {
+            self.replaced_names.push(value);
+            return pointer;
+        }
+
+        let any = self
+            .cx
+            .add_pattern(PatternKind::Wild, self.cx.ty(value), span);
+        let arms = self.cx.add_arms(&[Arm::new(any, None, pointer)]);
+        let read = self.cx.add(ExprKind::Value(value), self.cx.ty(value), span);
+        self.cx
+            .add(ExprKind::Match(Origin::AsIs, read, arms), to, span)
+    }
+}

@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The interface of `join`, which ends if both closures do. `JoinCode.antt` has the source.
+mod Join {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleAssertions.Shares use Share
+from RattleContracts.Bounds {𝓁} use has_method
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContracts.Thread {𝓁} use with_share
+from RattleContracts.Witness {𝓁} use is_fn_once
+from RattleContractsTests.Queue.Mir.Ids use fn_once_trait
+from RattleContractsTests.Support.Effects use MayStart, MayWait, MayWake
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee, Pointer, ptr
+from RattleOwnership.Formula {𝓁} use Bound, Formula, Row, falike, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Forms {𝓁} use fplace
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Needs use Needs
+from RattleOwnership.References use reference
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+use RattleOwnership.Stage
+from RattleOwnership.Values use unit_type
+from RattleSep.Cost use Affords
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Bounds {𝓁} use provided
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract, contract, row_of
+from RattleSpecs.Proofs.SepScript {𝓁} use others
+from RattleSpecs.Witness {𝓁} use froom
+from RattleTriples.Fold use Fold, IsTotal, partial_fold
+from RattleTriples.Measure use Cost
+from RattleTriples.Obligations use Obligation
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- `A: Send`, of what the first closure takes and gives.
+abbrev pub fsent : (pre post : Formula) → Formula
+fsent pre post = falike pre ⋆ falike post
+
+-- A closure, its witness of `FnOnce()`, and what calling it gives.
+pub record Side : Type (𝓁 + 1) where
+  pub type : Name
+  pub model : Model
+  pub witness : Concrete
+  pub post : Formula
+
+-- The closures may wait only below the join's level, and its caller may hold only locks above it.
+abbrev pub waiting_below : (level : ℕ) → Fold → Needs
+waiting_below level fold = record { fold = fold; waits_below = level; alive = Stage.below 0 }
+
+pub from_lower :
+    (level : ℕ) (debts : List Obligation) → AllFrom (suc level) debts → AllFrom level debts
+from_lower level [] h = tt
+from_lower level (debt ∷ rest) (h, others) = (omega, from_lower level rest others)
+
+abbrev pub side_contract : Lifetime → Needs → Formula → Contract
+side_contract κ needs post =
+    contract [] unit_type (Unit {0}) (λ _. []) (λ _. needs) (λ _. κ) (λ _. ftrue) λ _ _. post
+
+abbrev pub sleeping_join_contract : Lifetime → Needs → (a b : Side) → Contract
+sleeping_join_contract κ needs a b =
+    contract [ reference, reference ] unit_type (Pointer × Pointer) (λ g. [ ptr g.0, ptr g.1 ])
+      (λ _. needs) (λ _. κ)
+      (λ g.
+        fsent (fplace a.type a.model g.0 ⋆ ftrue) (froom a.type g.0 ⋆ a.post)
+        ⋆ fplace a.type a.model g.0
+        ⋆ fplace b.type b.model g.1)
+      λ g _. (froom a.type g.0 ⋆ a.post) ⋆ froom b.type g.1 ⋆ b.post
+
+-- A closure in general: what calling it at an address takes and gives, and on which threads.
+pub record Job : Type (𝓁 + 1) where
+  pub type : Concrete
+  pub witness : Concrete
+  pub Ghost : Type 0
+  pub pointer : Ghost → Pointer
+  pub Suits : Thread → Type 0
+  pub pre : Ghost → Formula
+  pub post : Ghost → Formula
+
+abbrev pub job_contract : Lifetime → Fold → Job → Contract
+job_contract κ fold job = record {
+  parameters = [ reference ];
+  result = unit_type;
+  Ghost = job.Ghost;
+  arguments = λ g. [ ptr (job.pointer g) ];
+  fold = λ _. fold;
+  during = λ _. κ;
+  Suits = λ _. job.Suits;
+  pre = job.pre;
+  post = λ g _. job.post g;
+}
+
+-- For closures that claim only safety. It has no level, and the child borrows half the share.
+abbrev pub plain_join_contract : Lifetime → (a b : Job) → Contract
+plain_join_contract κ a b = record {
+  parameters = [ reference, reference ];
+  result = unit_type;
+  Ghost = a.Ghost × b.Ghost;
+  arguments = λ g. [ ptr (a.pointer g.0), ptr (b.pointer g.1) ];
+  fold = λ _. partial_fold;
+  during = λ _. κ;
+  Suits = λ _ t. ((q : Share) → b.Suits (with_share t q)) × (t.owes ≡ []);
+  pre = λ g. fsent (a.pre g.0) (a.post g.0) ⋆ a.pre g.0 ⋆ b.pre g.1;
+  post = λ g _. a.post g.0 ⋆ b.post g.1;
+}
+
+-- The child owes its parent a wake-up, so its closure has to end.
+pub record Joins (cost : Cost) (own closures : Fold) : Type 0 where
+  pub affords : Affords cost own closures
+  pub total : IsTotal closures
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub is_side : Lifetime → Needs → Side → Bound
+  is_side κ needs side =
+      is_fn_once side.witness side.type side.model (side_contract κ needs side.post)
+
+  -- The first closure has no home, which is `A: Send`.
+  abbrev pub join_bounds : Lifetime → (level : ℕ) → Fold → (a b : Side) → List Bound
+  join_bounds κ level fold a b =
+      [ is_side κ (waiting_below level fold) a, is_side κ (waiting_below level fold) b ]
+
+  abbrev pub is_job : Lifetime → Fold → Job → Bound
+  is_job κ fold job = has_method job.witness fn_once_trait 0 (job_contract κ fold job)
+
+  pub data SleepingJoinDeclares (cost : Cost) : Callee → Row → Type (𝓁 + 1) where
+    sleeping_join_declared :
+        (κ : Lifetime) (level : ℕ) (own closures : Fold) (a b : Side) ⦃starts : MayStart own⦄
+        ⦃waits : MayWait own⦄ ⦃wakes : MayWake own⦄
+        → Joins cost own closures
+        → SleepingJoinDeclares cost
+            (record {
+              id = 780;
+              generic_args = [ concrete_of a.type, a.witness, concrete_of b.type, b.witness ];
+            })
+            (provided
+              (join_bounds κ level closures a b)
+              (row_of (sleeping_join_contract κ (waiting_below (suc level) own) a b)))
+    plain_join_declared : (κ : Lifetime) (a b : Job)
+        → ((t : Thread) → t.owes ≡ [] → a.Suits t)
+        → SleepingJoinDeclares cost
+            (record { id = 780; generic_args = [ a.type, a.witness, b.type, b.witness ] })
+            (provided
+              [ is_job κ partial_fold a, is_job κ partial_fold b ]
+              (row_of (plain_join_contract κ a b)))
+
+abbrev pub sleeping_join_exports : Cost → Exports
+sleeping_join_exports cost = record no_exports {
+  specs = one_triple_each (SleepingJoinDeclares cost);
+}

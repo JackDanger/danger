@@ -1,0 +1,489 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run of the process with one step or pause at each time. A finite path is one too.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls
+from RattleDenotation.Denotation use goes_on
+from RattleFunction.Agreement use is_own
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, Store, after_action, assigned, no_patch, seen_by, stores
+from RattleThreads.Kernel use Service, found_in, waits
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, absent, acts, advancing,
+    asleep, begins, by_kernel, by_user, clobbers, clobbers_early, copies, ends, entered, enters,
+    executing, flushes, flushes_early, grants_thread, in_kernel, landing, leaves, moves_pages,
+    ready, resumes, retires, retries, sleeps, uses_stack, wakes_some, woken_up
+from RattleThreads.Proofs.Endless.Flatten use Eventually, Flat, Route, flatten, forwards
+from RattleThreads.Proofs.Foresight use phase_of
+from RattleThreads.Runs use
+    FairRun, ProcessSteps, is_advance_of, is_landing_of, may_stay, stays, then_steps
+from native.Bool use eqb
+from native.List use length, length-append, length-map
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Sleep : Type 0 where
+  tentative firm restarting awake : Sleep
+
+abbrev pub sleep_of : Option Phase → Sleep
+sleep_of (some (asleep true)) = tentative
+sleep_of (some (asleep false)) = firm
+sleep_of (some entered) = restarting
+sleep_of _ = awake
+
+abbrev pub IsSettled : Sleep → Type 0
+IsSettled tentative = ⊥
+IsSettled _ = Unit
+
+abbrev pub WontRestart : Sleep → Type 0
+WontRestart firm = Unit
+WontRestart awake = Unit
+WontRestart _ = ⊥
+
+abbrev pub IsFirm : Sleep → Type 0
+IsFirm firm = Unit
+IsFirm _ = ⊥
+
+pub assigned_same :
+    {A : Type 0} (table : ThreadId → A) (id : ThreadId) (new : A) → assigned table id new id ≡ new
+assigned_same table id new = grind
+
+pub assigned_other :
+    {A : Type 0} (table : ThreadId → A) (id : ThreadId) (new : A) (other : ThreadId)
+    → ¬ (other ≡ id)
+    → assigned table id new other ≡ table other
+assigned_other table id new other differs = grind
+
+pub same_or_not : (a b : ℕ) → (a ≡ b) ⊎ ¬ (a ≡ b)
+same_or_not a b = omega
+
+abbrev pub ChangesCount : ThreadId → Label → (before after : ℕ) → Type 0
+ChangesCount id (landing own) before after = (own ≡ id) × (suc after ≡ before)
+ChangesCount _ _ before after = (after ≡ before) ⊎ (after ≡ suc before)
+
+abbrev AddsAtMostOne : Buffered → ThreadId → Buffered → Type 0
+AddsAtMostOne before id after =
+    ((length (after.buffers id) ≡ length (before.buffers id))
+      ⊎ (length (after.buffers id) ≡ suc (length (before.buffers id))))
+    × ((other : ThreadId)
+        → ¬ (other ≡ id)
+        → length (after.buffers other) ≡ length (before.buffers other))
+
+action_adds : (memory : Buffered) (id : ThreadId) (action : Action)
+    → AddsAtMostOne memory id (after_action memory id action)
+action_adds memory id (stores it) =
+    let longer = memory.buffers id ++ [ it ] in
+    (inr (
+        ap length (assigned_same memory.buffers id longer)
+        ∙ omega (length-append (memory.buffers id) [ it ])),
+      λ other differs. ap length (assigned_other memory.buffers id longer other differs))
+action_adds _ _ _ = (inl refl, λ _ _. refl)
+
+pub firm_stays : (it : Sleep) → IsFirm it → WontRestart it
+firm_stays firm _ = tt
+firm_stays _ never = absurd never
+
+mod _ {processor : Processor} where
+  abbrev pub sleep_in : Process processor → ThreadId → Sleep
+  sleep_in now id = sleep_of (phase_of (now.tasks id))
+
+  abbrev pub buffered_count : Process processor → ThreadId → ℕ
+  buffered_count now id = length (now.memory.buffers id)
+
+  abbrev pub Advances : Process processor → ThreadId → Label → Type 0
+  Advances now id (advancing own) = (own ≡ id) × IsSettled (sleep_in now id)
+  Advances _ _ _ = Unit
+
+  -- All that matters here about a step.
+  pub record Summary (now : Process processor) (id : ThreadId) (label : Label)
+      (after : Process processor) : Type 0 where
+    pub own_count : ChangesCount id label (buffered_count now id) (buffered_count after id)
+    pub other_counts :
+        (other : ThreadId) → ¬ (other ≡ id) → buffered_count after other ≡ buffered_count now other
+    pub advances : Advances now id label
+    pub stays_firm :
+        (other : ThreadId) → IsFirm (sleep_in now other) → WontRestart (sleep_in after other)
+
+  abbrev MayFollow : (before after : Task processor) → Type 0
+  MayFollow before after =
+      IsFirm (sleep_of (phase_of before)) → WontRestart (sleep_of (phase_of after))
+
+  follows_itself : (task : Task processor) → MayFollow task task
+  follows_itself task = firm_stays (sleep_of (phase_of task))
+
+  follows_waking : (wakes_it : Bool) (task : Task processor)
+      → MayFollow task (cond wakes_it (woken_up task) task)
+  follows_waking false task = follows_itself task
+  follows_waking true (in_kernel _ _ _) = λ _. tt
+  follows_waking true _ = λ _. tt
+
+  follows_assigning :
+      (before after : ThreadId → Task processor) (id : ThreadId) (new : Task processor)
+      → ((other : ThreadId) → MayFollow (before other) (after other))
+      → MayFollow (before id) new
+      → (other : ThreadId) → MayFollow (before other) (assigned after id new other)
+  follows_assigning before after id new others own other = elim (same_or_not other id) [
+    | inl same ↦
+        subst (λ it. MayFollow (before it) (assigned after id new it)) (sym same)
+          (subst (MayFollow (before id)) (sym (assigned_same after id new)) own)
+    | inr differs ↦
+        subst (MayFollow (before other)) (sym (assigned_other after id new other differs))
+          (others other)
+  ]
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor)
+    (id : ThreadId) where
+  replacing : (new : Task processor)
+      → WontRestart (sleep_of (phase_of new))
+      → (other : ThreadId) → MayFollow (now.tasks other) (assigned now.tasks id new other)
+  replacing new holds =
+      follows_assigning now.tasks now.tasks id new (λ other. follows_itself (now.tasks other))
+        λ _. holds
+
+  user_summary : {task : Task processor} {label : Label} {after : Process processor}
+      → UserStep host now id task label after
+      → now.tasks id ≡ task
+      → Summary now id label after
+  user_summary (begins {start} _) _ = record {
+    own_count = inl refl;
+    other_counts = λ _ _. refl;
+    advances = tt;
+    stays_firm = replacing (executing start []) tt;
+  }
+  user_summary (acts {start} {log} action _ _) _ =
+      let counts = action_adds now.memory id action in
+      record {
+        own_count = counts.0;
+        other_counts = counts.1;
+        advances = tt;
+        stays_firm = replacing (executing start (action ∷ log)) tt;
+      }
+  user_summary (retires last registers _ _) is_task =
+      let counts = action_adds now.memory id last in
+      record {
+        own_count = counts.0;
+        other_counts = counts.1;
+        advances = (refl,
+            subst (λ (it : Task processor). IsSettled (sleep_of (phase_of it))) (sym is_task) tt);
+        stays_firm = replacing (ready registers) tt;
+      }
+  user_summary (enters {registers} {service} _) is_task = record {
+    own_count = inl refl;
+    other_counts = λ _ _. refl;
+    advances = (refl,
+        subst (λ (it : Task processor). IsSettled (sleep_of (phase_of it))) (sym is_task) tt);
+    stays_firm =
+        follows_assigning now.tasks now.tasks id
+          (in_kernel registers (found_in (seen_by now.memory id) service) entered)
+          (λ other. follows_itself (now.tasks other))
+          (subst (λ (it : Task processor). IsFirm (sleep_of (phase_of it))) is_task);
+  }
+  user_summary (resumes {after} _) _ = record {
+    own_count = inl refl;
+    other_counts = λ _ _. refl;
+    advances = tt;
+    stays_firm = replacing (ready after) tt;
+  }
+  user_summary leaves _ = record {
+    own_count = inl refl;
+    other_counts = λ _ _. refl;
+    advances = tt;
+    stays_firm = replacing absent tt;
+  }
+
+  mod _ {registers : processor.Registers} where
+    kernel_adds : {service : Service} {phase next : Phase} {after : Process processor}
+        → KernelStep host now id registers service phase next after
+        → AddsAtMostOne now.memory id after.memory
+    kernel_adds (copies piece _ _) = action_adds now.memory id (stores piece)
+    kernel_adds (clobbers piece _ _) = action_adds now.memory id (stores piece)
+    kernel_adds (uses_stack piece _ _) = action_adds now.memory id (stores piece)
+    kernel_adds (clobbers_early piece _ _) = action_adds now.memory id (stores piece)
+    kernel_adds (moves_pages _ _ _ _ _) = (inl (length-map _ _), λ _ _. length-map _ _)
+    kernel_adds _ = (inl refl, λ _ _. refl)
+
+    kernel_tasks : {service : Service} {phase next : Phase} {after : Process processor}
+        → KernelStep host now id registers service phase next after
+        → (other : ThreadId) → MayFollow (now.tasks other) (after.tasks other)
+    kernel_tasks (grants_thread child _ _ _) other =
+        follows_assigning now.tasks now.tasks now.task_count (ready child)
+          (λ it. follows_itself (now.tasks it)) (λ _. tt) other
+    kernel_tasks (wakes_some is_woken _ _ _ _) other =
+        follows_waking (is_woken other) (now.tasks other)
+    kernel_tasks _ other = follows_itself (now.tasks other)
+
+    kernel_phase : {service : Service} {phase next : Phase} {after : Process processor}
+        → KernelStep host now id registers service phase next after
+        → IsFirm (sleep_of (some phase))
+        → WontRestart (sleep_of (some next))
+    kernel_phase ends never = never
+    kernel_phase (sleeps _ _) never = never
+    kernel_phase retries never = never
+    kernel_phase _ _ = tt
+
+  pub summary_of : {label : Label} {after : Process processor}
+      → ProcessStep host now id label after
+      → Summary now id label after
+  summary_of (by_user is_task step) = user_summary step is_task
+  summary_of (by_kernel {registers} {service} {next} {after} is_task step) = record {
+    own_count = (kernel_adds step).0;
+    other_counts = (kernel_adds step).1;
+    advances = tt;
+    stays_firm =
+        follows_assigning now.tasks after.tasks id (in_kernel registers service next)
+          (kernel_tasks step)
+          λ is_firm.
+            kernel_phase step
+              (subst (λ (it : Task processor). IsFirm (sleep_of (phase_of it))) is_task is_firm);
+  }
+  summary_of (flushes oldest rest is_buffer) = record {
+    own_count = (refl,
+        ap (λ (it : List Store). suc (length it)) (assigned_same now.memory.buffers id rest)
+          ∙ ap length (sym is_buffer));
+    other_counts =
+        λ other differs. ap length (assigned_other now.memory.buffers id rest other differs);
+    advances = tt;
+    stays_firm = λ other. follows_itself (now.tasks other);
+  }
+  summary_of (flushes_early older patch newer kept is_buffer _) =
+      let old : Store = record { patch = patch; is_unordered = true } in
+      let new : Store = record { patch = cond kept patch no_patch; is_unordered = true } in
+      record {
+        own_count = inl (
+            ap length (assigned_same now.memory.buffers id (older ++ new ∷ newer))
+            ∙ length-append older (new ∷ newer)
+            ∙ sym (length-append older (old ∷ newer))
+            ∙ ap length (sym is_buffer));
+        other_counts = λ other differs.
+            ap length (assigned_other now.memory.buffers id (older ++ new ∷ newer) other differs);
+        advances = tt;
+        stays_firm = λ other. follows_itself (now.tasks other);
+      }
+
+abbrev pub is_marked : (Label → Bool) → Option Label → Bool
+is_marked test (some label) = test label
+is_marked _ none = false
+
+abbrev pub IsOver : (mark : ℕ → Option Label) (time : ℕ) → Type 0
+IsOver mark time = (later : ℕ) → time ≤ later → mark later ≡ none
+
+mod _ {processor : Processor} (host : Host processor) where
+  abbrev pub Move : Process processor → Option Label → Process processor → Type 0
+  Move now none after = now ≡ after
+  Move now (some label) after =
+      (id : ThreadId) × (now.ended ≡ none) × ProcessStep host now id label after
+
+  pub record Timeline : Type 0 where
+    pub state : (time : ℕ) → Process processor
+    pub mark : (time : ℕ) → Option Label
+    pub move : (time : ℕ) → Move (state time) (mark time) (state (suc time))
+    pub drains : (id : ThreadId) (now : ℕ)
+        → Eventually
+            (λ time.
+              IsOver mark time
+              ⊎ (is_marked (is_landing_of id) (mark time) ≡ true)
+              ⊎ (buffered_count (state time) id ≡ 0))
+            now
+    pub resolves : (id : ThreadId) (now : ℕ)
+        → Eventually (λ time. IsOver mark time ⊎ IsSettled (sleep_in (state time) id)) now
+
+  abbrev prepended : {A : Type 0} → A → (ℕ → A) → ℕ → A
+  prepended first _ zero = first
+  prepended _ rest (suc time) = rest time
+
+  pausing_after : {first last : Process processor} {labels : List Label}
+      → ProcessSteps host first labels last
+      → (state : ℕ → Process processor) × (mark : ℕ → Option Label) × ((time : ℕ)
+          → Move (state time) (mark time) (state (suc time)))
+        × (state 0 ≡ first)
+        × (end : ℕ) × (state end ≡ last)
+        × IsOver mark end
+  pausing_after {first} stays = (λ _. first, λ _. none, λ _. refl, refl, 0, refl, λ _ _. refl)
+  pausing_after {first} (then_steps {label} id goes_on step rest) =
+      let (state, mark, move, starts, end, reaches, is_over) = pausing_after rest in
+      (prepended first state, prepended (some label) mark,
+        elim [
+          | zero ↦ (id, goes_on, subst (ProcessStep host first id label) (sym starts) step)
+          | suc time ↦ move time
+        ],
+        refl, suc end, reaches,
+        elim [ zero ↦ λ never. absurd omega | suc later ↦ λ ordered. is_over later omega ])
+
+  pub path_timeline : {first last : Process processor} {labels : List Label}
+      → ProcessSteps host first labels last
+      → (line : Timeline) × (line.state 0 ≡ first) × (end : ℕ) × (line.state end ≡ last)
+  path_timeline path =
+      let (state, mark, move, starts, end, reaches, is_over) = pausing_after path in
+      (record {
+        state = state;
+        mark = mark;
+        move = move;
+        drains = λ _ now. (now + end, omega, inl λ later ordered. is_over later omega);
+        resolves = λ _ now. (now + end, omega, inl λ later ordered. is_over later omega);
+      },
+        starts, end, reaches)
+
+  route_of : {first last : Process processor} {labels : List Label}
+      → ProcessSteps host first labels last
+      → Route Move first (map some labels) last
+  route_of stays = refl
+  route_of (then_steps {next} id goes_on step rest) = (next, (id, goes_on, step), route_of rest)
+
+  any_marked : (test : Label → Bool) (labels : List Label)
+      → any (is_marked test) (map some labels) ≡ any test labels
+  any_marked _ [] = refl
+  any_marked test (first ∷ rest) = ap (λ it. test first || it) (any_marked test rest)
+
+  stays_ended : (now : Process processor) (mark : Option Label) (after : Process processor)
+      → Move now mark after
+      → is_some now.ended ≡ true
+      → (mark ≡ none) × (is_some after.ended ≡ true)
+  stays_ended _ none _ same has_ended =
+      (refl, ap (λ (it : Process processor). is_some it.ended) (sym same) ∙ has_ended)
+  stays_ended _ (some _) _ step has_ended =
+      absurd (false≢true (ap is_some (sym step.1) ∙ has_ended))
+
+  settled_by_advance :
+      (now : Process processor) (mark : Option Label) (after : Process processor) (id : ThreadId)
+      → Move now mark after
+      → is_marked (is_advance_of id) mark ≡ true
+      → IsSettled (sleep_in now id)
+  settled_by_advance now (some (advancing own)) _ id step is_own =
+      let facts = (summary_of host now step.0 step.2).advances in
+      let same : step.0 ≡ id = grind only (facts.0, is_own) in
+      subst (λ it. IsSettled (sleep_in now it)) same facts.1
+  settled_by_advance _ _ _ _ _ never = absurd (false≢true never)
+
+  settled_by_staying : (may_hang : HangingCalls) (task : Task processor)
+      → may_stay may_hang task ≡ true
+      → IsSettled (sleep_of (phase_of task))
+  settled_by_staying may_hang (in_kernel registers service (asleep true)) = not_staying service
+    where
+      not_staying : (it : Service)
+          → ¬ (
+              may_stay {processor = processor} may_hang (in_kernel registers it (asleep true))
+              ≡ true)
+      not_staying (waits _ _ none) = false≢true
+      not_staying _ = false≢true
+  settled_by_staying _ _ = λ _. tt
+
+  abbrev pub Rests : HangingCalls → Process processor → ThreadId → Type 0
+  Rests may_hang now id = is_some now.ended || may_stay may_hang (now.tasks id) ≡ true
+
+  pub record FairTimeline (may_hang : HangingCalls) (states : ℕ → Process processor) : Type 0 where
+    pub line : Timeline
+    pub turns : (id : ThreadId) (now : ℕ)
+        → Eventually
+            (λ time.
+              Rests may_hang (line.state time) id
+              ⊎ (is_marked (is_advance_of id) (line.mark time) ≡ true))
+            now
+    pub clock : ℕ → ℕ
+    pub at_start : line.state 0 ≡ states 0
+    pub at_clock : (k : ℕ) → line.state (clock k) ≡ states k
+    pub clock_rises : (k : ℕ) → clock k ≤ clock (suc k)
+    pub clock_is_late : (k : ℕ) → k ≤ clock k
+
+  one_of_three : (a b c : Bool) → a || b || c ≡ true → (a ≡ true) ⊎ (b ≡ true) ⊎ (c ≡ true)
+  one_of_three true _ _ _ = inl refl
+  one_of_three false true _ _ = inr (inl refl)
+  one_of_three false false _ holds = inr (inr holds)
+
+  either_one : (a b : Bool) → (a ≡ true) ⊎ (b ≡ true) → a || b ≡ true
+  either_one true _ _ = refl
+  either_one false _ (inl never) = absurd (false≢true never)
+  either_one false _ (inr holds) = holds
+
+  mod _ (may_hang : HangingCalls) (run : FairRun host may_hang) where
+    flat : Flat (λ _. Move) run.state λ k. map some (run.labels k)
+    flat =
+        flatten (λ _. Move) run.state (λ k. map some (run.labels k)) (λ k. route_of (run.steps k))
+          none λ _ _. refl
+
+    at_round :
+        (P : Process processor → Type 0) (k : ℕ) → P (run.state k) → P (flat.point (flat.clock k))
+    at_round P k = subst P (sym (flat.at_clock k))
+
+    over_once_ended : (k : ℕ) → is_some (run.state k).ended ≡ true → IsOver flat.mark (flat.clock k)
+    over_once_ended k has_ended later ordered =
+        (stays_ended (flat.point later) (flat.mark later) (flat.point (suc later)) (flat.edge later)
+          (forwards (λ time. is_some (flat.point time).ended ≡ true) (flat.clock k)
+            (at_round (λ it. is_some it.ended ≡ true) k has_ended)
+            (λ time _ so_far.
+              (stays_ended (flat.point time) (flat.mark time) (flat.point (suc time))
+                (flat.edge time) so_far).1)
+            later ordered)).0
+
+    -- What each fairness clause of the run says of its timeline.
+    fairly : (Goal : ℕ → Type 0) (test : Label → Bool) (holds : Process processor → Bool) (now : ℕ)
+        → Eventually
+            (λ k.
+              is_some (run.state k).ended || any test (run.labels k) || holds (run.state k) ≡ true)
+            now
+        → ((time : ℕ) → is_some (flat.point time).ended ≡ true → IsOver flat.mark time → Goal time)
+        → ((time : ℕ) → is_marked test (flat.mark time) ≡ true → Goal time)
+        → ((time : ℕ) → holds (flat.point time) ≡ true → Goal time)
+        → Eventually Goal now
+    fairly Goal test holds now (k, ordered, some_one) if_ended if_marked if_holds =
+        let late = flat.clock_is_late k in
+        elim (one_of_three (is_some (run.state k).ended) (any test (run.labels k))
+          (holds (run.state k)) some_one) [
+            | inl has_ended ↦ (flat.clock k, omega,
+                if_ended (flat.clock k) (at_round (λ it. is_some it.ended ≡ true) k has_ended)
+                  (over_once_ended k has_ended))
+            | inr (inl has_label) ↦
+                let found =
+                  flat.has_marks (is_marked test) k (any_marked test (run.labels k) ∙ has_label) in
+                (found.0, omega found.1, if_marked found.0 found.2)
+            | inr (inr does) ↦ (flat.clock k, omega,
+                if_holds (flat.clock k) (at_round (λ it. holds it ≡ true) k does))
+          ]
+
+    pub fair_timeline : FairTimeline may_hang run.state
+    fair_timeline = record {
+      line = record {
+        state = flat.point;
+        mark = flat.mark;
+        move = flat.edge;
+        drains = λ id now.
+            fairly
+              (λ time.
+                IsOver flat.mark time
+                ⊎ (is_marked (is_landing_of id) (flat.mark time) ≡ true)
+                ⊎ (buffered_count (flat.point time) id ≡ 0))
+              (is_landing_of id) (λ it. eqb (buffered_count it id) 0) now (run.to_stores id now)
+              (λ _ _ is_over. inl is_over) (λ _ does. inr (inl does))
+              λ time is_empty. inr (inr (grind only is_empty));
+        resolves = λ id now.
+            fairly (λ time. IsOver flat.mark time ⊎ IsSettled (sleep_in (flat.point time) id))
+              (is_advance_of id) (λ it. may_stay may_hang (it.tasks id)) now (run.to_threads id now)
+              (λ _ _ is_over. inl is_over)
+              (λ time does. inr (
+                settled_by_advance (flat.point time) (flat.mark time) (flat.point (suc time)) id
+                  (flat.edge time) does))
+              λ time does. inr (settled_by_staying may_hang ((flat.point time).tasks id) does);
+      };
+      turns = λ id now.
+          fairly
+            (λ time.
+              Rests may_hang (flat.point time) id
+              ⊎ (is_marked (is_advance_of id) (flat.mark time) ≡ true))
+            (is_advance_of id) (λ it. may_stay may_hang (it.tasks id)) now (run.to_threads id now)
+            (λ time has_ended _.
+              inl (either_one (is_some (flat.point time).ended) _ (inl has_ended)))
+            (λ _ does. inr does)
+            λ time does. inl (either_one (is_some (flat.point time).ended) _ (inr does));
+      clock = flat.clock;
+      at_start = flat.at_start;
+      at_clock = flat.at_clock;
+      clock_rises = flat.clock_rises;
+      clock_is_late = flat.clock_is_late;
+    }

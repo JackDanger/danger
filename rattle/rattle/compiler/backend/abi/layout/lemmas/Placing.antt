@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loops that visit fields in their order in memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Composite use field_extents
+from Rattle.layout.specs.Internal.Variants use as_slot, first_align_in
+from Rattle.layout.specs.Lemmas.Loops use map_after_set, to_get_elem, to_slice_get
+from Rattle.layout.specs.Lemmas.Orders use IsSequence, is_sequence, sequence_of
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.layout.types use variant-Field as Field
+from RattleLanguage.Layout.Rules use
+    Extent, Slot, at_offsets, fields_end, offset_in, round_up, takes_no_room
+from RattleLanguage.Options use any, traverse
+from RattleLanguage.Proofs.Usable.Lists use each_map, largest_is_least, map_at, split_option
+from RattleLists.Cases use same_some
+from RattleLists.Elements use at_other, at_set, is_below
+from RattleUsable.Conditions use are_distinct, is_order
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_elem? as slice_get, length, length-map, set
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+use std.Option as maybe
+from std.Option use some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub visits : List Field → (order : List ℕ) → List ℕ
+visits fields = sequence_of (length (field_extents fields))
+
+pub visits_all : (fields : List Field) (order : List ℕ)
+    → is_order (length fields) order ≡ true
+    → IsSequence (field_extents fields) order (visits fields order)
+visits_all fields order valid = is_sequence (field_extents fields) order (
+    ap (λ count. is_order count order) (length-map fields λ (it : Field). as_extent it.layout)
+    ∙ valid)
+
+pub extent_count : (fields : List Field) → length (field_extents fields) ≡ length fields
+extent_count fields = length-map fields λ (it : Field). as_extent it.layout
+
+pub extent_of_field : (fields : List Field) (number : ℕ) {field : Field}
+    → slice_get fields number ≡ Some field
+    → get_elem? (field_extents fields) number ≡ some (as_extent field.layout)
+extent_of_field fields number {field} found =
+    map_at (λ (it : Field). as_extent it.layout) fields number field
+      (to_get_elem fields number found)
+
+-- A field that is still to come will get its offset, and any other has it.
+pub record IsPlacing (extents : List Extent) (target : ℕ → ℕ) (fields : List Field) (end : ℕ)
+    (rest : List ℕ) : Type 0 where
+  pub same : field_extents fields ≡ extents
+  pub distinct : are_distinct rest ≡ true
+  pub offsets : (number : ℕ) (field : Field)
+      → slice_get fields number ≡ Some field
+      → target number
+        ≡ cond (any (eqb number) rest) (offset_in extents number end rest) field.offset
+  pub fits : (number : ℕ) (field : Field)
+      → slice_get fields number ≡ Some field
+      → any (eqb number) rest ≡ false
+      → field.offset + field.layout.size < 2 ^ 64
+
+ends_after : (target : ℕ → ℕ) (extents : List Extent) (number : ℕ) (extent : Extent)
+    → get_elem? extents number ≡ some extent
+    → target number + extent.size ≤ fields_end (at_offsets target extents)
+ends_after _ [] _ _ found = absurd cc
+ends_after _ (first ∷ _) zero extent found = let same : first.size ≡ extent.size = cc in omega
+ends_after target (_ ∷ rest) (suc number) extent found =
+    omega (ends_after (λ it. target (suc it)) rest number extent found)
+
+have_offsets : (target : ℕ → ℕ) (fields : List Field)
+    → ((number : ℕ) (field : Field)
+        → slice_get fields number ≡ Some field
+        → target number ≡ field.offset)
+    → map as_slot fields ≡ at_offsets target (field_extents fields)
+have_offsets _ [] _ = refl
+have_offsets target (first ∷ rest) each =
+    rw (each 0 first refl, have_offsets (λ it. target (suc it)) rest λ number. each (suc number))
+
+mod _ {extents : List Extent} {target : ℕ → ℕ} {fields : List Field} {end : ℕ} where
+  pub all_placed :
+      IsPlacing extents target fields end [] → map as_slot fields ≡ at_offsets target extents
+  all_placed placing =
+      have_offsets target fields placing.offsets ∙ ap (at_offsets target) placing.same
+
+  pub all_fit : IsPlacing extents target fields end [] → fields_end (map as_slot fields) < 2 ^ 64
+  all_fit placing =
+      let own_end = λ (slot : Slot). slot.offset + slot.extent.size in
+      omega only (
+        largest_is_least own_end (2 ^ 64 - 1) (map as_slot fields) (
+          each_map (λ slot. own_end slot ≤ 2 ^ 64 - 1) as_slot fields
+            λ field (number, found).
+              omega only (placing.fits number field (to_slice_get fields number found) refl)))
+
+  mod _ {number : ℕ} {rest : List ℕ} {field : Field}
+      (placing : IsPlacing extents target fields end (number ∷ rest))
+      (found : slice_get fields number ≡ Some field) where
+    abbrev rounded : ℕ
+    rounded = round_up end field.layout.align
+
+    has_extent : get_elem? extents number ≡ some (as_extent field.layout)
+    has_extent =
+        ap (λ it. get_elem? it number) (sym placing.same) ∙ extent_of_field fields number found
+
+    offset_step : (other : ℕ)
+        → offset_in extents other end (number ∷ rest)
+          ≡ cond
+              (eqb number other)
+              rounded
+              (offset_in extents other (rounded + field.layout.size) rest)
+    offset_step other = rw has_extent
+
+    pub next_is_inside : rounded + field.layout.size ≤ fields_end (at_offsets target extents)
+    next_is_inside =
+        let own : target number ≡ rounded =
+          grind_qf only (offset_step number, placing.offsets number field found) in
+        omega only (own, ends_after target extents number (as_extent field.layout) has_extent)
+
+    pub place_next : (offset next : ℕ)
+        → offset ≡ rounded
+        → next ≡ rounded + field.layout.size
+        → next < 2 ^ 64
+        → IsPlacing extents target (set fields number (record field { offset = offset })) next rest
+    place_next offset next at_offset at_next small =
+        let placed : Field = record field { offset = offset } in
+        let is_placed : (own : Field)
+            → slice_get (set fields number placed) number ≡ Some own
+            → own ≡ placed =
+          λ own has.
+            same_some {a = own} {b = placed}
+              (sym has ∙ at_set fields number placed (is_below fields number {a = field} found)) in
+        record {
+          same =
+              map_after_set (λ (it : Field). as_extent it.layout) fields number field placed found
+                refl
+              ∙ placing.same;
+          distinct = grind_qf only placing.distinct;
+          offsets = λ other own has. elim (ℕ_discrete other number) [
+            | yes same ↦
+                let is : own.offset ≡ offset =
+                  ap (λ (it : Field). it.offset) (is_placed own (rw same at has)) in
+                rw same (
+                  grind_qf only (is, at_offset, placing.distinct, offset_step number,
+                    placing.offsets number field found))
+            | no differs ↦
+                let before : slice_get fields other ≡ Some own = grind at_other in
+                rw at_next
+                  (grind_qf only (differs, offset_step other, placing.offsets other own before))
+          ];
+          fits = λ other own has later. elim (ℕ_discrete other number) [
+            | yes same ↦
+                rw (is_placed own (rw same at has)) (omega only (at_offset, at_next, small))
+            | no differs ↦
+                let before : slice_get fields other ≡ Some own = grind at_other in
+                placing.fits other own before (grind_qf only (differs, later))
+          ];
+        }
+
+abbrev pub HasFirstAlign : List Extent → (align : ℕ) (rest : List ℕ) → Type 0
+HasFirstAlign extents align rest =
+    (left : List Extent) × (traverse (get_elem? extents) rest ≡ some left)
+    × (first_align_in left ≡ align)
+
+pub first_align_step : (extents : List Extent) (align number : ℕ) (rest : List ℕ) {extent : Extent}
+    → get_elem? extents number ≡ some extent
+    → HasFirstAlign extents align (number ∷ rest)
+    → (takes_no_room extent ≡ true → HasFirstAlign extents align rest)
+      × (takes_no_room extent ≡ false → extent.align ≡ align)
+first_align_step extents align number rest {extent} found (left, is, value) =
+    elim (split_option (traverse (get_elem? extents) rest)) [
+      | inl missing ↦ absurd (cc only (rw (found, missing) at is))
+      | inr (later, has) ↦
+          let whole : first_align_in (extent ∷ later) ≡ align =
+            ap first_align_in (maybe.some-injective (extent ∷ later) left (rw (found, has) at is))
+            ∙ value in
+          (λ empty. (later, has, rw empty at whole), λ full. rw full at whole)
+    ]
+
+-- A goal writes a field that a loop reads as `get_or` at this default.
+abbrev pub no_field : Field
+no_field = record {
+  ty = record { index = 0 };
+  offset = 0;
+  layout = record {
+    size = 0;
+    align = 0;
+    inhabited = false;
+    niche = record { offset = 0; size = 0; first = 0; count = 0; has_wrapped = false };
+  };
+}

@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `src/statics.rt` gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.layout.specs.Shape use multiples
+from Rattle.mir.specs.Constants use constant_of, constants_of, element_of
+from Rattle.mir.specs.Types.Constant use Constant as packed-Constant
+from Rattle.mir.types use constant-Constant as packed-Constant-variants
+from Rattle.object.types use contents-Pointer as Pointer
+from Rattle.recipes.specs.Slots use asked, needs_for, required, slot_count
+pub from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.recipes.types use slots-Owner as Owner
+from Rattle.x64_backend.types use
+    statics-Aggregate as Aggregate, statics-Fields as Fields, statics-Number as Number,
+    statics-Writer as Writer, statics-tables-Tables as Tables
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+pub from Rattle.x64_refinement.specs.Internal.StaticDefinitions use
+    HasBytes, HasWritten, IsDescriptor, IsStatic, IsVariable, with_pointers
+from Rattle.x64_refinement.specs.Internal.Statics use
+    Holder, WritesConstant, WritesFields, Written, nothing_written, write_number
+from RattleLanguage.Syntax use Constant, Constants, Static, next_constant, no_constants
+from RattleTables.Requests use Needs
+from native.List use get_elem?, get_or
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, Option as prelude-Option, none, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- These slots count up from their symbol, need no layout and have no scope.
+abbrev pub OnlyAsks : Slots → Type 0
+OnlyAsks it =
+    (it.own.owner ≡ Owner.Function)
+    × (it.own.parameter_count ≡ 0)
+    × (required it ≡ [])
+    × (it.scopes ≡ [])
+
+abbrev pub static_needs : Static → Slots → Needs
+static_needs item = needs_for (record { parameter_count = 0; terms = item.terms })
+
+-- ## For its own functions
+
+abbrev pub holder_of : Tables → Holder
+holder_of it = record { id = it.id; asked = asked it.slots; slot_count = slot_count it.slots }
+
+abbrev pub as_written : (bytes : List ℕ) → List Pointer → Written
+as_written bytes pointers = record {
+  bytes = λ i. get_or bytes i 0;
+  references = with_pointers pointers [];
+}
+
+unfoldable pub stored_copies : (size offset bits count : ℕ) (earlier : ℕ → ℕ) → ℕ → ℕ
+stored_copies _ _ _ zero earlier = earlier
+stored_copies size offset bits (suc count) earlier =
+    stored size (offset + count * size) bits (stored_copies size offset bits count earlier)
+
+abbrev pub with_numbers : List Number → (earlier : ℕ → ℕ) → ℕ → ℕ
+with_numbers [] earlier = earlier
+with_numbers (it ∷ rest) earlier =
+    with_numbers rest (stored_copies it.size it.offset it.bits it.count earlier)
+
+pub record WritesAlike (these those : List Number) : Type 0 where
+  pub same : with_numbers these (λ _. 0) ≡ with_numbers those λ _. 0
+
+abbrev pub written_of : Writer → Written
+written_of it = record {
+  bytes = with_numbers it.numbers λ _. 0;
+  references = with_pointers it.pointers [];
+}
+
+pub record Shows (numbers : List Number) (bytes : List ℕ) : Type 0 where
+  pub each : (i : ℕ) → get_or bytes i 0 ≡ with_numbers numbers (λ _. 0) i
+
+unfoldable pub low_bytes : (count n : ℕ) → List ℕ
+low_bytes zero _ = []
+low_bytes (suc count) n = n % 256 ∷ low_bytes count (n / 256)
+
+unfoldable pub copied_bytes : (size bits count : ℕ) → List ℕ
+copied_bytes _ _ zero = []
+copied_bytes size bits (suc count) = copied_bytes size bits count ++ low_bytes size bits
+
+abbrev pub with_copies : Number → (count : ℕ) → Written → Written
+with_copies it count before = record before {
+  bytes = stored_copies it.size it.offset it.bits count before.bytes;
+}
+
+pub record IsRow (shapes : Shapes) (shape : ShapeId) (size count : ℕ) : Type 0 where
+  pub offsets : (index : ℕ) → shapes.offset shape 0 index ≡ get_elem? (multiples size 0 count) index
+  pub has_no_tag : shapes.tag_of_variant shape 0 ≡ none
+
+pub record IsNumberFor (shapes : Shapes) (constant : Constant) (offset : ℕ) (it : Number)
+    : Type 0 where
+  pub writes : (holder : Holder) (before : Written)
+      → WritesConstant shapes holder constant offset before (with_copies it it.count before)
+
+pub record AreBytesFor (shapes : Shapes) (constant : Constant) (bytes : List ℕ) : Type 0 where
+  pub writes : (holder : Holder)
+      → WritesConstant shapes holder constant 0 nothing_written (as_written bytes [])
+
+abbrev pub with_tag : Shapes → ShapeId → (variant offset : ℕ) → Written → Written
+with_tag shapes shape variant offset =
+    write_number (offset + (shapes.tag shape).start) (shapes.tag shape).size
+      (shapes.tag_of_variant shape variant)
+
+mod _ (shapes : Shapes) (holder : Holder) (old new : Writer) where
+  pub record Writes (constant : Constant) (offset : ℕ) : Type 0 where
+    pub writes : WritesConstant shapes holder constant offset (written_of old) (written_of new)
+
+  pub record WritesFrom (fields : Constants) (offset : ℕ) (shape : ShapeId) (variant index : ℕ)
+      : Type 0 where
+    pub writes : (offsets : ℕ → Option ℕ)
+        → ((more other : ℕ)
+            → other ≡ index + more
+            → offsets more ≡ shapes.offset shape variant other)
+        → WritesFields shapes holder fields offsets offset (written_of old) (written_of new)
+
+unfoldable pub copies : (count : ℕ) → Constant → Constants
+copies zero _ = no_constants
+copies (suc count) element = next_constant element (copies count element)
+
+abbrev pub fields_of : Fields → Constants
+fields_of (Fields.Listed fields) = constants_of fields
+fields_of (Fields.Repeated it) = copies it.count (element_of it.element)
+
+abbrev pub TakesField : (old : Fields) → prelude-Option packed-Constant → (new : Fields) → Type 0
+TakesField old None _ = fields_of old ≡ no_constants
+TakesField old (Some first) new = fields_of old ≡ next_constant (constant_of first) (fields_of new)
+
+-- `new` is `old` with the aggregate's remaining fields written, and then its tag.
+pub record Finishes (shapes : Shapes) (holder : Holder) (old new : Writer) (it : Aggregate)
+    : Type 0 where
+  pub untagged : Writer
+  pub fields :
+      WritesFrom shapes holder old untagged
+        (fields_of it.fields)
+        it.offset it.shape it.variant it.index
+  pub tag : written_of new ≡ with_tag shapes it.shape it.variant it.offset (written_of untagged)
+
+abbrev pub FinishesAll : Shapes → Holder → (old new : Writer) → List Aggregate → Type 0
+FinishesAll _ _ old new [] = old ≡ new
+FinishesAll shapes holder old new (first ∷ rest) =
+    (middle : Writer) × Finishes shapes holder old middle first
+    × FinishesAll shapes holder middle new rest
+
+-- Still to write: `inner` and then `outer`, or nothing if `outer` reached its end.
+abbrev pub left : (inner : prelude-Option Aggregate) (outer : Aggregate) → List Aggregate
+left None _ = []
+left (Some inner) outer = [ inner, outer ]

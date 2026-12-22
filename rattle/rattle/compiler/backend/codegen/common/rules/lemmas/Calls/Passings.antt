@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a value is passed, from what the layouts say of its type.
+
+from Rattle.layout.specs.Soundness use Answers, AreSound, HasKind
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-IntTy as IntTy, ty-Ty as Ty
+from Rattle.o3_tracking.specs.Arguments use direct_for, direct_result_for, indirect_for
+from Rattle.x64_refinement.specs.Convention use
+    direct_passing, direct_returning, passing_by_size, returning_by_size, type_of, type_size,
+    word_passing
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout, size_of_layout
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, concrete_type
+from RattleLanguage.Value use Value
+from std.Bool use true
+from std.Logic use inl, inr
+from std.Option use some, some as Some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) (ty : Concrete) where
+  direct_by_kind : (kind : Kind)
+      → HasKind ty kind
+      → direct_passing declarations ty ≡ direct_for kind (type_size declarations ty)
+  direct_by_kind (Kind.Scalar (Ty.Float _)) same = rw same
+  direct_by_kind (Kind.Scalar _) same = rw same
+  direct_by_kind (Kind.Array _) (_, same) = rw same
+  direct_by_kind (Kind.Simd _) (_, same) = rw same
+  direct_by_kind Kind.MaybeUninit (_, same) = rw same
+  direct_by_kind Kind.Instance (_, _, same) = rw same
+
+  result_by_kind : (kind : Kind)
+      → HasKind ty kind
+      → direct_returning declarations ty ≡ direct_result_for kind (type_size declarations ty)
+  result_by_kind (Kind.Scalar (Ty.Float _)) same = rw same
+  result_by_kind (Kind.Scalar _) same = rw same
+  result_by_kind (Kind.Array _) (_, same) = rw same
+  result_by_kind (Kind.Simd _) (_, same) = rw same
+  result_by_kind Kind.MaybeUninit (_, same) = rw same
+  result_by_kind Kind.Instance (_, _, same) = rw same
+
+  word_by_kind : (kind : Kind) → HasKind ty kind → word_passing ty ≡ indirect_for kind
+  word_by_kind (Kind.Scalar (Ty.Int IntTy.U128)) same = rw same
+  word_by_kind (Kind.Scalar _) same = rw same
+  word_by_kind (Kind.Array _) (_, same) = rw same
+  word_by_kind (Kind.Simd _) (_, same) = rw same
+  word_by_kind Kind.MaybeUninit (_, same) = rw same
+  word_by_kind Kind.Instance (_, _, same) = rw same
+
+-- Two types that are passed alike.
+pub record AreAlike (declarations : Declarations) (first second : Concrete) : Type 0 where
+  pub size : type_size declarations first ≡ type_size declarations second
+  pub direct : direct_passing declarations first ≡ direct_passing declarations second
+  pub result : direct_returning declarations first ≡ direct_returning declarations second
+  pub word : word_passing first ≡ word_passing second
+
+-- A value is passed as any type that it has.
+pub passed_as_its_type : (context : Context) (value : Value) (ty : Mir.Ty) (own : Concrete)
+    → has_type context value ty ≡ true
+    → concrete context ty ≡ some own
+    → AreAlike context.declarations (type_of value) own
+passed_as_its_type context value ty own is_typed is_concrete =
+    let program = context.declarations in
+    let encoding = λ (layout : Layout). layout.encode 0 value in
+    let (image, encoded) = the_value (bind (type_layout context ty) encoding) is_typed in
+    let (layout, has_layout, encodes) = bind_found (type_layout context ty) encoding encoded in
+    let is_laid_out : layout_of program own ≡ some layout = rw is_concrete at has_layout in
+    let (its, has_its, same_size, _, types) =
+      own_layout program own layout 0 value image is_laid_out encodes in
+    let size =
+      size_of_layout program (type_of value) its has_its
+      ∙ same_size
+      ∙ sym (size_of_layout program own layout is_laid_out) in
+    elim types [
+      | inl same ↦ record {
+        size = size;
+        direct = ap (direct_passing program) same;
+        result = ap (direct_returning program) same;
+        word = ap word_passing same;
+      }
+      | inr (is_raw, is_non_null) ↦ record {
+        size = size;
+        direct =
+            ap (direct_passing program) is_raw
+            ∙ ap passing_by_size
+                (ap (type_size program) (sym is_raw) ∙ size ∙ ap (type_size program) is_non_null)
+            ∙ ap (direct_passing program) (sym is_non_null);
+        result =
+            ap (direct_returning program) is_raw
+            ∙ ap returning_by_size
+                (ap (type_size program) (sym is_raw) ∙ size ∙ ap (type_size program) is_non_null)
+            ∙ ap (direct_returning program) (sym is_non_null);
+        word = ap word_passing is_raw ∙ ap word_passing (sym is_non_null);
+      }
+    ]
+
+mod _ (answers : Answers) (context : Context) (Describes : ShapeId → Concrete → Type 0)
+    (sound : AreSound answers context.declarations context.environment Describes) where
+  -- The type is passed as its shape says.
+  pub record IsPassedAs (shape : ShapeId) (ty : Concrete) : Type 0 where
+    pub size : type_size context.declarations ty ≡ (answers.layout shape).size
+    pub direct :
+        direct_passing context.declarations ty
+        ≡ direct_for (answers.kind shape) (answers.layout shape).size
+    pub result :
+        direct_returning context.declarations ty
+        ≡ direct_result_for (answers.kind shape) (answers.layout shape).size
+    pub word : word_passing ty ≡ indirect_for (answers.kind shape)
+
+  pub described_passing :
+      (shape : ShapeId) (ty : Concrete) → Describes shape ty → IsPassedAs shape ty
+  described_passing shape ty describes =
+      let (layout, has_layout, extent) = sound.layout shape ty describes in
+      let size =
+        size_of_layout context.declarations ty layout has_layout
+        ∙ ap (λ (it : Extent). it.size) extent in
+      let has_kind = sound.kind shape ty describes in
+      record {
+        size = size;
+        direct =
+            direct_by_kind context.declarations ty (answers.kind shape) has_kind
+            ∙ ap (direct_for (answers.kind shape)) size;
+        result =
+            result_by_kind context.declarations ty (answers.kind shape) has_kind
+            ∙ ap (direct_result_for (answers.kind shape)) size;
+        word = word_by_kind context.declarations ty (answers.kind shape) has_kind;
+      }
+
+  mod _ (is_for_x86 : context.declarations.target ≡ x86_64) (written : Ty) (shape : ShapeId)
+      (has_shape : answers.shape written ≡ Some shape) where
+    pub type_passing :
+        (ty : Concrete) → concrete context (ty_of written) ≡ some ty → IsPassedAs shape ty
+    type_passing ty is_concrete =
+        let (own, is_own, describes) = sound.shape written shape has_shape in
+        let found : concrete_type x86_64 context.environment (ty_of written) ≡ some ty =
+          subst (λ target. concrete_type target context.environment (ty_of written) ≡ some ty)
+            is_for_x86 is_concrete in
+        let same : own ≡ ty = cc only (is_own, found) in
+        described_passing shape ty (subst (Describes shape) same describes)
+
+    pub value_passing : (value : Value)
+        → has_type context value (ty_of written) ≡ true
+        → IsPassedAs shape (type_of value)
+    value_passing value is_typed =
+        let (own, is_own, _) = sound.shape written shape has_shape in
+        let is_concrete : concrete context (ty_of written) ≡ some own =
+          ap (λ target. concrete_type target context.environment (ty_of written)) is_for_x86
+          ∙ is_own in
+        let alike = passed_as_its_type context value (ty_of written) own is_typed is_concrete in
+        let passed = type_passing own is_concrete in
+        record {
+          size = alike.size ∙ passed.size;
+          direct = alike.direct ∙ passed.direct;
+          result = alike.result ∙ passed.result;
+          word = alike.word ∙ passed.word;
+        }

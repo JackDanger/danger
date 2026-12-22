@@ -1,0 +1,452 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `spec { λ run. .. }`, which is any predicate on a function's run. The other clauses are sugar for it.
+--
+-- Each triple among its conjuncts is a rule for callers. Those are all that a `Callable` holds, so
+-- nothing that uses one can tell how the spec was written. `Changing` reads the rules off a spec
+-- whose triples bind the thread's account.
+
+mod Spec {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Quantifiers use given
+from RattleDenotation.Operations use Builtin
+from RattleDescriptions.Callable {𝓁} use
+    AllOutlive, Callable, Over, Regions, Written, callable, header_at, on_models
+from RattleDescriptions.Calls use Ambient, Floor, Receiver, ThisCall, Wanted, ambient_for, needs_for
+from RattleDescriptions.Clauses {𝓁} use Arguments
+from RattleDescriptions.Function {𝓁} use
+    Constraint, FunctionContract, Offer, bounds_at, callee_at, permissions_if
+from RattleDescriptions.Io {𝓁} use for_all_arguments
+from RattleDescriptions.Mode {𝓁} use
+    Effects, IsEnoughFor, SettlesInDebt, needs_to_change, no_effects, ranked_floor, settling_floor,
+    when_partial
+from RattleLanguage.Types use Concrete, Declarations
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model
+from RattleOwnership.Observations.Observing use observed
+from RattleOwnership.Setting {𝓁} use Setting, the_notes
+from RattleOwnership.Source {𝓁} use SourceType
+from RattleSpecs.Accounts use Account, account_of
+from RattleSpecs.Forms.Header {𝓁, 𝓁} use Signature, specified
+from RattleSpecs.Markers {𝓁} use Markers
+from RattleSpecs.Spec {𝓁} use Run, changes, close, of_thread, triple
+from RattleSpecs.Tables use AreCovered
+from RattleSpecs.Termination use IsFree, IsTerminating, MayPerform
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- A condition binds the parameters itself, since a `&mut`'s last value is known only within a triple.
+abbrev pub Pre : (parameters : List SourceType) → Type (𝓁 + 1)
+Pre parameters = ThisCall → Over parameters (Type 𝓁)
+
+abbrev pub Post : (parameters : List SourceType) (result : SourceType) → Type (𝓁 + 1)
+Post parameters result = ThisCall → Over parameters (result.Value → Type 𝓁)
+
+-- This binds the operation last.
+abbrev pub Limit : (parameters : List SourceType) → Type (𝓁 + 1)
+Limit parameters = ThisCall → Over parameters Effects
+
+-- These also bind the thread's account, before the call and after it.
+abbrev pub PreAt : (parameters : List SourceType) → Type (𝓁 + 1)
+PreAt parameters = (before : Account) → Pre parameters
+
+abbrev pub PostAt : (parameters : List SourceType) (result : SourceType) → Type (𝓁 + 1)
+PostAt parameters result =
+    (before : Account) → ThisCall → Over parameters (result.Value → (after : Account) → Type 𝓁)
+
+pub record WrittenChange (parameters : List SourceType) (result : SourceType) : Type (𝓁 + 1) where
+  pub requires : PreAt parameters
+  pub ensures : PostAt parameters result
+  pub total_if : PreAt parameters
+  pub allows : Limit parameters
+  -- Whether the partial triple may be called in debt.
+  pub serves_in_debt : Bool
+
+abbrev pub constantly : (parameters : List SourceType) → Type 𝓁 → Pre parameters
+constantly parameters fact _ = for_all_arguments parameters (Type 𝓁) fact
+
+abbrev pub and_over : (types : List SourceType) (P Q : Over types (Type 𝓁)) → Over types (Type 𝓁)
+and_over [] P Q = P × Q
+and_over (_ ∷ rest) P Q = λ x. and_over rest (P x) (Q x)
+
+abbrev pub map_over {ℓ ℓ'} :
+    {A : Type ℓ} {B : Type ℓ'} (types : List SourceType) → (A → B) → Over types A → Over types B
+map_over [] f it = f it
+map_over (_ ∷ rest) f it = λ x. map_over rest f (it x)
+
+abbrev pub whatever_is_passed : (parameters : List SourceType) → Effects → Limit parameters
+whatever_is_passed parameters effects _ = for_all_arguments parameters Effects effects
+
+abbrev pub while_owing_nothing :
+    (parameters : List SourceType) → PreAt parameters → PreAt parameters
+while_owing_nothing parameters pre before this =
+    map_over parameters (λ (P : Type 𝓁). P × (before.owes ≡ [])) (pre before this)
+
+abbrev pub unchanged : (parameters : List SourceType) (result : SourceType)
+    → Post parameters result
+    → PostAt parameters result
+unchanged parameters result post before this =
+    map_over {A = result.Value → Type 𝓁} {B = result.Value → Account → Type 𝓁} parameters
+      (λ P r after. P r × (before ≡ after)) (post this)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- One call of a function, before its callees are filled in.
+  pub record SourceRun (parameters : List SourceType) (result : SourceType) : Type (𝓁 + 2) where
+    -- The open tree, and what the signature owns on entry and on exit.
+    pub call : Run Model
+    pub arguments : Model
+    pub outlives : List (Lifetime × Lifetime)
+    -- The link gives these two, so that no spec names a measure.
+    pub floor : Floor
+    pub has_total_bounds : Bool
+
+  mod _ {parameters : List SourceType} {result : SourceType} where
+    mod _ (run : SourceRun parameters result) where
+      abbrev pub this_run : Ambient → Ends → ThisCall
+      this_run a π = record {
+        ends = π;
+        lock_limit = suc run.floor.level;
+        alive = a.alive;
+        depth = a.depth;
+      }
+
+      abbrev pub AtEntry : Ambient → Pre parameters → Ends → Type 𝓁
+      AtEntry a pre π = on_models parameters (Type 𝓁) (pre (this_run a π)) π run.arguments
+
+      abbrev pub AllowedAtEntry : Ambient → Limit parameters → Ends → Effects
+      AllowedAtEntry a allows π =
+          on_models parameters Effects (allows (this_run a π)) π run.arguments
+
+      -- A lock level is a precondition on what the thread owes, which `of_thread` adds.
+      abbrev pub HasTriple : Wanted → (Ends → Type 𝓁) → Post parameters result → Type (𝓁 + 2)
+      HasTriple wanted Given post =
+          let needs = needs_for wanted run.floor in
+          triple needs.fold (of_thread needs run.call.thread (observed Given)) run.call λ m.
+            observed λ π.
+              on_models parameters (result.Value → Type 𝓁)
+                (post (this_run (ambient_for wanted.is_total run.floor) π)) π run.arguments
+                (result.decode π m)
+
+      abbrev pub first_account : Account
+      first_account = account_of run.call.thread
+
+      abbrev pub HasChange :
+          Wanted → (settles : Bool) → (Ends → Type 𝓁) → PostAt parameters result → Type (𝓁 + 2)
+      HasChange wanted settles Given post =
+          let needs = needs_to_change settles wanted run.floor in
+          changes needs.fold
+            (of_thread needs run.call.thread
+              (given (SettlesInDebt settles run.call.thread.owes) (observed Given)))
+            run.call
+            λ m after. observed λ π.
+              on_models parameters (result.Value → Account → Type 𝓁)
+                (post first_account
+                  (this_run (ambient_for wanted.is_total (settling_floor settles run.floor)) π))
+                π run.arguments (result.decode π m) after
+
+      abbrev pub Assumes :
+          Ambient → Limit parameters → Pre parameters → (may : Builtin → Bool) → Ends → Type 𝓁
+      Assumes a allows pre may π =
+          AtEntry a pre π × AreCovered (AllowedAtEntry a allows π) may × AllOutlive run.outlives
+
+    -- The call does only what `allows` says, as do its callees and the threads that it starts.
+    unfoldable pub partial : (allows : Limit parameters) (pre : Pre parameters)
+        → SourceRun parameters result
+        → Post parameters result
+        → Type (𝓁 + 2)
+    partial allows pre run post =
+        (may : Builtin → Bool)
+        → HasTriple run (record { is_total = false; may = may })
+            (Assumes run when_partial allows pre may) post
+
+    -- It ends if its bounds' methods do.
+    unfoldable pub total : (allows : Limit parameters) (pre : Pre parameters)
+        → SourceRun parameters result
+        → Post parameters result
+        → Type (𝓁 + 2)
+    total allows pre run post =
+        partial allows pre run post
+        × (run.has_total_bounds ≡ true
+            → (may : Builtin → Bool)
+            → HasTriple run (record { is_total = true; may = may })
+                (Assumes run (ambient_for true run.floor) allows pre may) post)
+
+    -- The triples under those two, which also say what becomes of the thread's account. This one may
+    -- be called in debt, and may run for good once it owes nothing.
+    unfoldable pub partial_triple : (allows : Limit parameters) (pre : PreAt parameters)
+        → SourceRun parameters result
+        → PostAt parameters result
+        → Type (𝓁 + 2)
+    partial_triple allows pre run post =
+        (may : Builtin → Bool) (settles : Bool)
+        → HasChange run (record { is_total = false; may = may }) settles
+            (Assumes run when_partial allows (pre (first_account run)) may) post
+
+    -- As with `total`, it is partial if its bounds' methods are, and then its thread owes nothing.
+    unfoldable pub total_triple : (allows : Limit parameters) (pre : PreAt parameters)
+        → SourceRun parameters result
+        → PostAt parameters result
+        → Type (𝓁 + 2)
+    total_triple allows pre run post =
+        (is_total : Bool) (may : Builtin → Bool)
+        → (is_total ≡ true → run.has_total_bounds ≡ true)
+        → HasChange run (record { is_total = is_total; may = may }) false
+            (Assumes run (ambient_for is_total run.floor) allows (pre (first_account run)) may) post
+
+    abbrev pub terminates : SourceRun parameters result → Type 0
+    terminates run = IsTerminating (close run.call)
+
+    -- The bare predicate on the closed tree. It says nothing of threads that the call starts, and has
+    -- to hold whatever the last values are.
+    abbrev pub performs_only : Limit parameters → SourceRun parameters result → Type 𝓁
+    performs_only allows run =
+        (π : Ends) (operation : Builtin)
+        → MayPerform (close run.call) operation
+        → IsFree operation ⊎ AllowedAtEntry run (ambient_for true run.floor) allows π operation
+
+    -- What the plain clauses stand for. Their `allows` is `panicking_if` of `panics_only_if`.
+    abbrev pub desugared : Written parameters result → SourceRun parameters result → Type (𝓁 + 2)
+    desugared it run =
+        partial it.allows it.requires run it.ensures
+        × total it.allows (λ this. and_over parameters (it.requires this) (it.total_if this)) run
+            it.ensures
+
+    abbrev pub both_triples :
+        WrittenChange parameters result → SourceRun parameters result → Type (𝓁 + 2)
+    both_triples it run =
+        partial_triple it.allows
+          (cond it.serves_in_debt it.requires (while_owing_nothing parameters it.requires)) run
+          it.ensures
+        × total_triple it.allows
+            (λ before this. and_over parameters (it.requires before this) (it.total_if before this))
+            run it.ensures
+
+-- ---- Reading the rules off a spec
+
+abbrev pub OfRuns : (parameters : List SourceType) (result : SourceType) → Type (𝓁 + 3)
+OfRuns parameters result =
+    (R : Resources) (S : Setting ⦃R = R⦄)
+    → SourceRun ⦃R = R⦄ ⦃S = S⦄ parameters result
+    → Type (𝓁 + 2)
+
+-- These rules and the rest give the whole spec.
+abbrev pub Suffice : {parameters : List SourceType} {result : SourceType} (A : Type 𝓁)
+    → (A → Written parameters result)
+    → (Rest spec : OfRuns parameters result) → Type (𝓁 + 2)
+Suffice {parameters} {result} A rules Rest spec =
+    (R : Resources) (S : Setting ⦃R = R⦄) (run : SourceRun ⦃R = R⦄ ⦃S = S⦄ parameters result)
+    → ((x : A) → desugared ⦃R = R⦄ ⦃S = S⦄ (rules x) run)
+    → Rest R S run
+    → spec R S run
+
+abbrev pub SufficeToChange : {parameters : List SourceType} {result : SourceType} (A : Type 𝓁)
+    → (A → WrittenChange parameters result)
+    → (Rest spec : OfRuns parameters result) → Type (𝓁 + 2)
+SufficeToChange {parameters} {result} A rules Rest spec =
+    (R : Resources) (S : Setting ⦃R = R⦄) (run : SourceRun ⦃R = R⦄ ⦃S = S⦄ parameters result)
+    → ((x : A) → both_triples ⦃R = R⦄ ⦃S = S⦄ (rules x) run)
+    → Rest R S run
+    → spec R S run
+
+-- The compiler finds these by matching on the spec, and regroups a longer product in pairs. A caller
+-- picks a triple by a value of the index.
+pub data Conjuncts (parameters : List SourceType) (result : SourceType)
+    : Type 𝓁 → Type (𝓁 + 3) where
+  a_partial a_total : (allows : Limit parameters) (pre : Pre parameters)
+      → Post parameters result
+      → Conjuncts parameters result (Unit {𝓁})
+  some_clauses : Written parameters result → Conjuncts parameters result (Unit {𝓁})
+  a_partial_triple a_total_triple : (allows : Limit parameters) (pre : PreAt parameters)
+      → PostAt parameters result
+      → Conjuncts parameters result (Unit {𝓁})
+  some_triples : WrittenChange parameters result → Conjuncts parameters result (Unit {𝓁})
+  both_of : {A B : Type 𝓁}
+      → Conjuncts parameters result A
+      → Conjuncts parameters result B
+      → Conjuncts parameters result (A ⊎ B)
+  for_every : {A : Type 𝓁} (X : Type 𝓁)
+      → (X → Conjuncts parameters result A)
+      → Conjuncts parameters result (X × A)
+  no_triple : OfRuns parameters result → Conjuncts parameters result (Lift {0, 𝓁} ⊥)
+  -- Any spec, with rules that compute without a look at the index.
+  read_as :
+      (A : Type 𝓁) (rules : A → Written parameters result) (Rest spec : OfRuns parameters result)
+      → Suffice A rules Rest spec
+      → Conjuncts parameters result A
+  read_changing :
+      (A : Type 𝓁) (rules : A → WrittenChange parameters result)
+      (Rest spec : OfRuns parameters result)
+      → SufficeToChange A rules Rest spec
+      → Conjuncts parameters result A
+
+mod _ {parameters : List SourceType} {result : SourceType} where
+  abbrev pub says : ⦃R : Resources⦄ ⦃S : Setting⦄ (A : Type 𝓁)
+      → Conjuncts parameters result A
+      → SourceRun parameters result
+      → Type (𝓁 + 2)
+  says _ (a_partial allows pre post) run = partial allows pre run post
+  says _ (a_total allows pre post) run = total allows pre run post
+  says _ (some_clauses it) run = desugared it run
+  says _ (a_partial_triple allows pre post) run = partial_triple allows pre run post
+  says _ (a_total_triple allows pre post) run = total_triple allows pre run post
+  says _ (some_triples it) run = both_triples it run
+  says _ (both_of {A} {B} a b) run = says A a run × says B b run
+  says _ (for_every {A} X each) run = (x : X) → says A (each x) run
+  says ⦃R⦄ ⦃S⦄ _ (no_triple Holds) run = Holds R S run
+  says ⦃R⦄ ⦃S⦄ _ (read_as A rules _ spec _) run = ((x : A) → desugared (rules x) run) × spec R S run
+  says ⦃R⦄ ⦃S⦄ _ (read_changing A rules _ spec _) run =
+      ((x : A) → both_triples (rules x) run) × spec R S run
+
+  abbrev pub rule_if : (is_total : Type 𝓁) (allows : Limit parameters) (pre : Pre parameters)
+      → Post parameters result
+      → Written parameters result
+  rule_if is_total allows pre post = record {
+    requires = pre;
+    ensures = post;
+    total_if = constantly parameters is_total;
+    allows = allows;
+  }
+
+  abbrev pub no_rule : Written parameters result
+  no_rule =
+      rule_if (Lift {0, 𝓁} ⊥) (whatever_is_passed parameters no_effects)
+        (constantly parameters (Lift {0, 𝓁} ⊥))
+        λ _. for_all_arguments parameters (result.Value → Type 𝓁) λ _. Lift {0, 𝓁} ⊥
+
+  -- A triple that reads the account gives no plain rule.
+  abbrev pub rule_at : (A : Type 𝓁) → Conjuncts parameters result A → A → Written parameters result
+  rule_at _ (a_partial allows pre post) _ = rule_if (Lift {0, 𝓁} ⊥) allows pre post
+  rule_at _ (a_total allows pre post) _ = rule_if (Unit {𝓁}) allows pre post
+  rule_at _ (some_clauses it) _ = it
+  rule_at _ (both_of {A} a _) (inl x) = rule_at A a x
+  rule_at _ (both_of {B} _ b) (inr y) = rule_at B b y
+  rule_at _ (for_every {A} _ each) x = rule_at A (each x.0) x.1
+  rule_at _ (no_triple _) x = absurd x.lower
+  rule_at _ (read_as _ rules _ _ _) x = rules x
+  rule_at _ _ _ = no_rule
+
+  abbrev pub change_if : (is_total : Bool) (allows : Limit parameters) (pre : PreAt parameters)
+      → PostAt parameters result
+      → WrittenChange parameters result
+  change_if is_total allows pre post = record {
+    requires = pre;
+    ensures = post;
+    total_if = λ _. constantly parameters (cond is_total (Unit {𝓁}) (Lift {0, 𝓁} ⊥));
+    allows = allows;
+    serves_in_debt = not is_total;
+  }
+
+  abbrev pub as_change : Written parameters result → WrittenChange parameters result
+  as_change it = record {
+    requires = λ _. it.requires;
+    ensures = unchanged parameters result it.ensures;
+    total_if = λ _. it.total_if;
+    allows = it.allows;
+    serves_in_debt = false;
+  }
+
+  abbrev pub written_change_at :
+      (A : Type 𝓁) → Conjuncts parameters result A → A → WrittenChange parameters result
+  written_change_at _ (a_partial_triple allows pre post) _ = change_if false allows pre post
+  written_change_at _ (a_total_triple allows pre post) _ = change_if true allows pre post
+  written_change_at _ (some_triples it) _ = it
+  written_change_at _ (read_changing _ rules _ _ _) x = rules x
+  written_change_at _ (both_of {A} a _) (inl x) = written_change_at A a x
+  written_change_at _ (both_of {B} _ b) (inr y) = written_change_at B b y
+  written_change_at _ (for_every {A} _ each) x = written_change_at A (each x.0) x.1
+  written_change_at A plain x = as_change (rule_at A plain x)
+
+-- A function's signature and spec, at one meaning of its generic arguments.
+pub record SpecifiedInstance : Type (𝓁 + 3) where
+  pub generic_args : List Concrete
+  pub constraints : List Constraint
+  pub receiver : Receiver
+  pub lifetime_count : ℕ
+  pub outlives : Regions → List (Lifetime × Lifetime)
+  pub parameters : Regions → List SourceType
+  pub result : Regions → SourceType
+  pub Ghost : Type 𝓁
+  pub conjuncts : (κ : Regions) → Conjuncts (parameters κ) (result κ) Ghost
+
+abbrev pub read_rules : SpecifiedInstance → Callable
+read_rules it =
+    callable it.receiver it.lifetime_count it.outlives it.parameters it.result it.Ghost
+      λ κ. rule_at it.Ghost (it.conjuncts κ)
+
+pub record SpecifiedFunction : Type (𝓁 + 3) where
+  pub id : ℕ
+  pub is_confined : Bool
+  pub Generics : Type (𝓁 + 1)
+  pub at_generics : Declarations → Generics → SpecifiedInstance
+
+abbrev pub contract_from : SpecifiedFunction → FunctionContract
+contract_from f = record {
+  id = f.id;
+  is_confined = f.is_confined;
+  Generics = f.Generics;
+  at_generics = λ D g.
+      let it = f.at_generics D g in
+      record {
+        generic_args = it.generic_args;
+        constraints = it.constraints;
+        callable = read_rules it;
+      };
+}
+
+-- ---- The spec itself, for the crate's theorem
+
+-- One way in which the link may run a function. The two floors are its bounds' and its own.
+pub record Situation (f : SpecifiedFunction) (rank : ℕ) : Type (𝓁 + 1) where
+  pub generics : f.Generics
+  pub has_total_bounds : Bool
+  pub witnesses : Floor
+  pub own : Floor
+  pub is_enough : IsEnoughFor rank (ranked_floor rank) witnesses own
+
+mod _ {rank : ℕ} (f : SpecifiedFunction) (D : Declarations) (markers : Markers)
+    (how : Situation f rank) where
+  abbrev pub signature_in : Signature
+  signature_in =
+      let it = f.at_generics D how.generics in
+      let bare =
+        callable it.receiver it.lifetime_count it.outlives it.parameters it.result (Unit {𝓁})
+          λ _ _. no_rule in
+      let never = Lift {0, 𝓁} ⊥ in
+      record (header_at bare (record { is_total = false; may = λ _. true }) how.own).signature {
+        bounds = bounds_at ⦃D = D⦄ markers how.has_total_bounds how.witnesses it.constraints;
+        permissions = permissions_if f.is_confined;
+      }
+
+  abbrev pub source_run : ⦃R : Resources⦄ ⦃S : Setting⦄ (a : Arguments (Regions × Unit {𝓁}))
+      → Run Model
+      → let it = f.at_generics D how.generics in
+        SourceRun (it.parameters a.ghost.0) (it.result a.ghost.0)
+  source_run a run = record {
+    call = run;
+    arguments = a.models;
+    outlives = (f.at_generics D how.generics).outlives a.ghost.0;
+    floor = how.own;
+    has_total_bounds = how.has_total_bounds;
+  }
+
+-- The spec as it was written. It declares no row, so callers use the offer of `contract_from f`.
+abbrev pub written_offer : SpecifiedFunction → Offer
+written_offer f D markers rank = record {
+  Has = λ callee. (how : Situation f rank) × (callee_at (contract_from f) D how.generics ≡ callee);
+  export = λ _ z.
+      let it = f.at_generics D z.0.generics in
+      specified (signature_in f D markers z.0) λ R S a run.
+        says ⦃R = R⦄ ⦃S = S⦄ it.Ghost (it.conjuncts a.ghost.0)
+          (source_run f D markers z.0 ⦃R = R⦄ ⦃S = S⦄ a run);
+  Declares = λ _ _. Lift {0, 𝓁 + 1} ⊥;
+  rows_follow = λ _ _ it. absurd it.lower;
+  predicates = [];
+  predicates_follow = λ _ _ _. tt;
+  only_rows = none;
+}

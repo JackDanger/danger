@@ -1,0 +1,637 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What is known of locals' values at one point in a body.
+//!
+//! A fact holds until a local that it mentions is assigned. Comparing times finds that out when the
+//! fact is used, so an assignment takes constant time.
+
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of, project, ty_of };
+ghost { from Rattle.mir.types use rvalue-Projection as Projection };
+ghost {
+  from Rattle.mir_optimizer.specs.Traversal.Bodies.Propagating use
+    FactIn, FactsIn, IfFactsIn, ValueIn, ValuesIn
+};
+ghost { from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use PlaceIn };
+ghost {
+  from Rattle.mir_optimizer.specs.Propagating.Facts use
+    AreOwn, AreTimes, AreUnnamed, Every, Has, HasEach, HasField, HasNames, HasPlace, History, IsAt,
+    IsFresh, IsLatest, IsRecorded, IsUnchanged, KnowsOf, Pushed, StepIsUnchanged, Tells,
+    assigned_at, claims, facts_of, forget, newest_first, place_at
+};
+ghost { from Rattle.mir_optimizer.specs.Promote.Reading use step_operands };
+ghost { from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, below };
+ghost { from Rattle.mir_optimizer.specs.Terms use IsTypeBelow };
+ghost { from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event };
+ghost { from RattleLanguage.Proofs.Options use All };
+ghost { from RattleLanguage.Syntax use copy, field_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost {
+  from RattleMirOptimizer.Propagate use
+    IsBuilt, equals, has_field, has_lanes, has_numbers, has_variant, is_address, is_further,
+    is_scaled, points_to
+};
+ghost { from std.List use List as Items, map };
+
+use super::unnamed::name_in_fact;
+use crate::passes::common::{extend, local_of};
+use crate::table::{Table, at, next_index};
+use mir::{List, Local, Operand, Place, Projection, Ty};
+use std::marker::Model;
+
+/// An event's position.
+type Time = u32;
+
+/// The most fields that are written again at a store.
+const MOST_REBUILT: u32 = 64;
+
+/// What a local is equal to.
+#[derive(Drop)]
+pub enum Fact {
+    Unknown,
+    /// The pointer to a storage of this type. It is only a hint.
+    Storage(Ty),
+    Value(Operand),
+    AddressOf(PlaceBuf),
+    /// A variant, and its fields.
+    Construct(u32, Table<Operand>),
+    /// A pointer's address.
+    Addr(Local),
+    /// The size of this many values of the type, and whether the product may have wrapped.
+    Scaled(Operand, Ty, bool),
+    /// A pointer's address, plus the size of this many values of the type, and whether it may have
+    /// wrapped.
+    Further(Local, Operand, Ty, bool),
+    /// A vector's lanes.
+    Numbers(Table<u32>),
+    /// The same, as constants.
+    Lanes(Table<Operand>),
+}
+
+#[derive(Drop)]
+pub struct PlaceBuf {
+    pub pointer: Operand,
+    pub ty: Ty,
+    pub steps: Table<Projection>,
+}
+
+impl PlaceBuf {
+    pub fn new() -> Self
+        ensures { (count : ℕ) → PlaceIn count (place_at result) }
+    {
+        PlaceBuf {
+            pointer: Operand::Copy(0),
+            ty: Ty::Unit,
+            steps: Table::new(),
+        }
+    }
+
+    pub fn push(&mut self, step: Projection)
+        ensures place { place_at self.new ≡ project (place_at self.old) [ step ] }
+        ensures steps { self.new ≡ record self.old { steps = self.old.steps ++ [ step ] } }
+    {
+        self.steps.push(step);
+    }
+
+    /// Takes off the last step, and gives its index if it is to a field of the first variant.
+    pub fn pop_field(&mut self) -> Option<u32>
+        ensures place {
+            IfSome result λ index. place_at self.old ≡ field_of (place_at self.new) 0 index
+        }
+        ensures ty { self.new.ty ≡ self.old.ty }
+        ensures names { (count : ℕ) → HasPlace count self.old → HasPlace count self.new }
+        ensures typed {
+            (count : ℕ) → PlaceIn count (place_at self.old) → PlaceIn count (place_at self.new)
+        }
+    {
+        let last = self.steps.pop()?;
+        first_variant_field(last)
+    }
+
+    pub fn as_place(&self) -> Place<'_>
+        ensures { place_of result ≡ place_at self.now }
+    {
+        Place {
+            pointer: self.pointer,
+            ty: self.ty,
+            projections: List::new(self.steps.as_slice()),
+        }
+    }
+
+    pub fn set(&mut self, other: &PlaceBuf)
+        ensures { self.new ≡ other.now }
+    {
+        self.reset(other.pointer, other.ty);
+        extend(&mut self.steps, &other.steps, 0);
+    }
+
+    pub fn reset(&mut self, pointer: Operand, ty: Ty)
+        ensures { self.new ≡ record { pointer = pointer; ty = ty; steps = [] } }
+    {
+        self.pointer = pointer;
+        self.ty = ty;
+        self.steps.truncate(0);
+    }
+}
+
+fn first_variant_field(step: Projection) -> Option<u32>
+    ensures { IfSome result λ index. step ≡ Projection.Field 0 index }
+{
+    match step {
+        Projection::Field(variant, index) if variant == 0 => Some(index),
+        _ => None,
+    }
+}
+
+/// An assignment, or a test that has shown a local's value.
+#[derive(Drop)]
+pub struct Event {
+    local: Local,
+    is_assignment: bool,
+    fact: Fact,
+    /// The local's entries in `times` and `latest` before this.
+    previous: (Time, Option<Time>),
+    /// The same of `unnamed`.
+    was_unnamed: bool,
+}
+
+#[derive(Drop)]
+pub struct Facts {
+    /// Those on the way to this point.
+    events: Vec<Event>,
+    /// For each local, the time just after it was last assigned.
+    times: Table<Time>,
+    /// Each local's last event.
+    latest: Table<Option<Time>>,
+    /// True only of a local that no fact is about or mentions, so forgetting it changes nothing.
+    unnamed: Table<bool>,
+    /// Whether stores are all that read the local, which is only a hint.
+    only_stored: Table<bool>,
+    ghost invariant: {
+        AreTimes (newest_first events) times latest
+          × AreOwn (length times) (newest_first events)
+          × AreUnnamed (length times) (newest_first events) unnamed
+          × (length times ≤ length only_stored)
+    },
+}
+
+impl Model for Facts {
+    ghost Value = { History };
+
+    ghost Facts = {
+        λ events times latest unnamed only_stored. record { events = newest_first events; count = length times }
+    };
+}
+
+impl Facts {
+    pub fn new(local_count: u32, only_stored: Table<bool>) -> Self
+        requires { local_count ≤ length only_stored }
+        ensures { result ≡ record { events = []; count = local_count } }
+    {
+        Facts {
+            events: Vec::new(),
+            times: Table::filled(local_count, 0),
+            latest: Table::filled(local_count, None),
+            unnamed: Table::filled(local_count, true),
+            only_stored,
+        }
+    }
+
+    /// An assignment's fact speaks of the values from before it.
+    #[inline]
+    pub fn push(&mut self, local: Local, is_assignment: bool, fact: Fact)
+        requires { (local < self.old.count) × HasNames self.old.count fact }
+        ensures events { Pushed self.old.events self.new.events local is_assignment fact }
+        ensures count { self.new.count ≡ self.old.count }
+    {
+        let now = next_index(self.events.len());
+        let previous = (self.times.item(local), self.latest.item(local));
+        let was_unnamed = self.unnamed.item(local);
+        self.times
+            .put(local, either(is_assignment, now + 1, previous.0));
+        self.latest.put(local, Some(now));
+        name_in_fact(&mut self.unnamed, &fact);
+        self.unnamed.put(local, forgets(is_assignment, &fact));
+        self.events.push(Event {
+            local,
+            is_assignment,
+            fact,
+            previous,
+            was_unnamed,
+        });
+    }
+
+    #[inline]
+    pub fn is_unnamed(&self, local: Local) -> bool
+        requires { local < self.now.count }
+        ensures {
+            IsTrue result → forget local (facts_of self.now.events) ≡ facts_of self.now.events
+        }
+    {
+        self.unnamed.item(local)
+    }
+
+    pub fn is_only_stored(&self, local: Local) -> bool
+        requires { local < self.now.count }
+    {
+        self.only_stored.item(local)
+    }
+
+    pub fn mark(&self) -> usize
+        ensures { result ≡ length self.now.events }
+    {
+        self.events.len()
+    }
+
+    /// Goes back to the facts that held at a mark.
+    pub fn restore(&mut self, mark: usize)
+        ensures events {
+            (later earlier : Items Event)
+            → self.old.events ≡ later ++ earlier
+            → length earlier ≡ mark
+            → self.new.events ≡ earlier
+        }
+        ensures count { self.new.count ≡ self.old.count }
+        ensures typed { IfFactsIn self.old λ count. FactsIn count self.new }
+    {
+        'events: while self.mark() > mark {
+            self.pop();
+        }
+    }
+
+    #[inline]
+    pub fn equal(&self, operand: Operand) -> Option<Operand>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result
+              λ it. KnowsOf (facts_of self.now.events) (operand_of operand) (equals (operand_of it))
+        }
+        ensures names { IfSome result (Has self.now.count) }
+        ensures typed { IfFactsIn self.now λ count. IfSome result (ValueIn count) }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Value(value) = fact {
+            Some(*value)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn pointee(&self, operand: Operand) -> Option<&PlaceBuf>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result λ it.
+              KnowsOf (facts_of self.now.events) (operand_of operand) (points_to (place_at it.now))
+        }
+        ensures names { IfSome result λ it. HasPlace self.now.count it.now }
+        ensures typed {
+            IfFactsIn self.now λ count. IfSome result λ it. PlaceIn count (place_at it.now)
+        }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::AddressOf(place) = fact {
+            Some(place)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn storage(&self, operand: Operand) -> Option<Ty>
+        requires { Has self.now.count operand }
+        ensures { IfFactsIn self.now λ count. IfSome result (IsTypeBelow count) }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Storage(ty) = fact {
+            Some(*ty)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn variant(&self, operand: Operand) -> Option<u32>
+        requires { Has self.now.count operand }
+        ensures {
+            IfSome result
+              λ it. KnowsOf (facts_of self.now.events) (operand_of operand) (has_variant it)
+        }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Construct(variant, _) = fact {
+            Some(*variant)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn addressed(&self, operand: Operand) -> Option<Local>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result
+              λ it. KnowsOf (facts_of self.now.events) (operand_of operand) (is_address (copy it))
+        }
+        ensures names { IfSome result (below self.now.count) }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Addr(pointer) = fact {
+            Some(*pointer)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn scaled(&self, operand: Operand) -> Option<(Operand, Ty, bool)>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result λ it.
+              KnowsOf
+                (facts_of self.now.events)
+                (operand_of operand)
+                (is_scaled (operand_of it.0) (ty_of it.1) it.2)
+        }
+        ensures names { IfSome result λ it. Has self.now.count it.0 }
+        ensures typed {
+            IfFactsIn self.now
+              λ count. IfSome result λ it. ValueIn count it.0 × IsTypeBelow count it.1
+        }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Scaled(count, ty, wraps) = fact {
+            Some((*count, *ty, *wraps))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn further(&self, operand: Operand) -> Option<(Local, Operand, Ty, bool)>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result λ it.
+              KnowsOf
+                (facts_of self.now.events)
+                (operand_of operand)
+                (is_further (copy it.0) (operand_of it.1) (ty_of it.2) it.3)
+        }
+        ensures names { IfSome result λ it. (it.0 < self.now.count) × Has self.now.count it.1 }
+        ensures typed {
+            IfFactsIn self.now
+              λ count. IfSome result λ it. ValueIn count it.1 × IsTypeBelow count it.2
+        }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Further(pointer, count, ty, wraps) = fact {
+            Some((*pointer, *count, *ty, *wraps))
+        } else {
+            None
+        }
+    }
+
+    pub fn numbers(&self, operand: Operand) -> Option<&Table<u32>>
+        requires { Has self.now.count operand }
+        ensures {
+            IfSome result
+              λ it. KnowsOf (facts_of self.now.events) (operand_of operand) (has_numbers it.now)
+        }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Numbers(numbers) = fact {
+            Some(numbers)
+        } else {
+            None
+        }
+    }
+
+    pub fn lanes(&self, operand: Operand) -> Option<&Table<Operand>>
+        requires { Has self.now.count operand }
+        ensures {
+            IfSome result λ it.
+              KnowsOf
+                (facts_of self.now.events)
+                (operand_of operand)
+                (has_lanes (map operand_of it.now))
+        }
+    {
+        let fact = self.get(operand)?;
+        if let Fact::Lanes(lanes) = fact {
+            Some(lanes)
+        } else {
+            None
+        }
+    }
+
+    /// Of a `Construct`, only the variant need still hold.
+    #[inline]
+    fn get(&self, operand: Operand) -> Option<&Fact>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result λ fact. Tells (facts_of self.now.events) (operand_of operand) fact.now
+        }
+        ensures names { IfSome result λ fact. HasNames self.now.count fact.now }
+        ensures typed { IfFactsIn self.now λ count. IfSome result λ fact. FactIn count fact.now }
+    {
+        let time = self.find(operand)?;
+        let fact = self.fact_at(time, operand);
+        if self.is_fresh(fact, time) {
+            Some(fact)
+        } else {
+            None
+        }
+    }
+
+    pub fn field(&self, operand: Operand, variant: u32, index: u32) -> Option<Operand>
+        requires { Has self.now.count operand }
+        ensures learns {
+            IfSome result λ field.
+              KnowsOf
+                (facts_of self.now.events)
+                (operand_of operand)
+                (has_field variant index (operand_of field))
+        }
+        ensures names { IfSome result (Has self.now.count) }
+        ensures typed { IfFactsIn self.now λ count. IfSome result (ValueIn count) }
+    {
+        let time = self.find(operand)?;
+        let field = field_of(self.fact_at(time, operand), variant, index)?;
+        if self.is_unchanged(field, time) {
+            Some(field)
+        } else {
+            None
+        }
+    }
+
+    /// The variant and fields that the local was built of, if they are few and each still holds the same.
+    pub fn built(&self, local: Local) -> Option<(u32, List<'_, Operand>)>
+        requires { local < self.now.count }
+        ensures learns {
+            IfSome result λ it. IsBuilt (facts_of self.now.events) local it.0 (map operand_of it.1)
+        }
+        ensures names { IfSome result λ it. HasEach self.now.count it.1 }
+        ensures typed { IfFactsIn self.now λ count. IfSome result λ it. ValuesIn count it.1 }
+    {
+        let time = self.find(Operand::Copy(local))?;
+        let Fact::Construct(variant, fields) = self.fact_at(time, Operand::Copy(local)) else {
+            return None;
+        };
+        if fields.len() > MOST_REBUILT {
+            return None;
+        }
+        if self.are_unchanged(fields, time) {
+            Some((*variant, List::new(fields.as_slice())))
+        } else {
+            None
+        }
+    }
+
+    fn are_unchanged(&self, operands: &Table<Operand>, since: Time) -> bool
+        requires { HasEach self.now.count operands.now }
+        ensures { IsTrue result → Every (IsUnchanged self.now.events since) operands.now }
+    {
+        for index in 0..operands.len() {
+            if !self.is_unchanged(operands.item(index), since) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pop(&mut self)
+        requires { 0 < length self.old.events }
+        ensures events { (last : Event) × (self.old.events ≡ last ∷ self.new.events) }
+        ensures count { self.new.count ≡ self.old.count }
+    {
+        let event = self.events.pop().unwrap();
+        self.times.put(event.local, event.previous.0);
+        self.latest.put(event.local, event.previous.1);
+        self.unnamed.put(event.local, event.was_unnamed);
+    }
+
+    #[inline]
+    fn find(&self, operand: Operand) -> Option<Time>
+        requires { Has self.now.count operand }
+        ensures { IfSome result (IsLatest self.now.events (operand_of operand)) }
+    {
+        let local = local_of(operand)?;
+        self.latest.item(local)
+    }
+
+    #[inline]
+    fn fact_at(&self, time: Time, _operand: Operand) -> &Fact
+        requires { IsLatest self.now.events (operand_of _operand) time }
+        ensures learns { IsRecorded self.now.events (operand_of _operand) result.now time }
+        ensures names { HasNames self.now.count result.now }
+        ensures typed { IfFactsIn self.now λ count. FactIn count result.now }
+    {
+        &self.event(time).fact
+    }
+
+    #[inline]
+    fn event(&self, time: Time) -> &Event
+        requires { time < length self.now.events }
+        ensures learns { IsAt self.now.events time result.now }
+        ensures names { HasNames self.now.count result.now.fact }
+        ensures typed { IfFactsIn self.now λ count. FactIn count result.now.fact }
+    {
+        at(self.events.as_slice(), time as usize)
+    }
+
+    #[inline]
+    fn time_of(&self, local: Local) -> Time
+        requires { local < self.now.count }
+        ensures { assigned_at self.now.events local ≤ result }
+    {
+        self.times.item(local)
+    }
+
+    #[inline]
+    fn is_fresh(&self, fact: &Fact, since: Time) -> bool
+        requires { HasNames self.now.count fact.now }
+        ensures { IsTrue result → IsFresh self.now.events since fact.now }
+    {
+        match fact {
+            Fact::Unknown => false,
+            Fact::Storage(_) => true,
+            Fact::Value(value) => self.is_unchanged(*value, since),
+            Fact::AddressOf(place) => self.is_same_place(place, since),
+            Fact::Construct(..) | Fact::Numbers(_) | Fact::Lanes(_) => true,
+            Fact::Addr(pointer) => self.is_unchanged(Operand::Copy(*pointer), since),
+            Fact::Scaled(count, ..) => self.is_unchanged(*count, since),
+            Fact::Further(pointer, count, ..) => {
+                self.is_unchanged(Operand::Copy(*pointer), since) & self.is_unchanged(*count, since)
+            }
+        }
+    }
+
+    fn is_same_place(&self, place: &PlaceBuf, since: Time) -> bool
+        requires { HasPlace self.now.count place.now }
+        ensures {
+            IsTrue result
+            → IsUnchanged self.now.events since place.now.pointer
+              × Every (StepIsUnchanged self.now.events since) place.now.steps
+        }
+    {
+        for index in 0..place.steps.len() {
+            if !self.is_same_step(place.steps.item(index), since) {
+                return false;
+            }
+        }
+        self.is_unchanged(place.pointer, since)
+    }
+
+    fn is_same_step(&self, step: Projection, since: Time) -> bool
+        requires { All (IsAllowed (below self.now.count)) (step_operands step) }
+        ensures { IsTrue result → StepIsUnchanged self.now.events since step }
+    {
+        match step {
+            Projection::Element(index) => self.is_unchanged(index, since),
+            Projection::Further(count) => self.is_unchanged(count, since),
+            _ => true,
+        }
+    }
+
+    #[inline]
+    fn is_unchanged(&self, operand: Operand, since: Time) -> bool
+        requires { Has self.now.count operand }
+        ensures { IsTrue result → IsUnchanged self.now.events since operand }
+    {
+        match operand {
+            Operand::Copy(local) => self.time_of(local) <= since,
+            _ => true,
+        }
+    }
+}
+
+fn field_of(fact: &Fact, variant: u32, index: u32) -> Option<Operand>
+    ensures { IfSome result (HasField fact.now variant index) }
+{
+    let Fact::Construct(own, fields) = fact else {
+        return None;
+    };
+    if *own == variant {
+        fields.try_get(index)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn forgets(is_assignment: bool, fact: &Fact) -> bool
+    ensures { IsTrue result → (is_assignment ≡ true) × (claims fact.now ≡ []) }
+{
+    match fact {
+        Fact::Unknown | Fact::Storage(_) => is_assignment,
+        _ => false,
+    }
+}
+
+#[inline]
+fn either(condition: bool, first: Time, second: Time) -> Time
+    ensures { result ≡ cond condition first second }
+{
+    if condition { first } else { second }
+}

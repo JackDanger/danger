@@ -1,0 +1,440 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each function that finds or reads a table, from its parts.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size, Width
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.types use Addr, BinOp, Cond, Operand as Word, Test-Type as Test
+from Rattle.mir.specs.Meaning use generic_arg_of
+from Rattle.mir.types use rvalue-GenericArg as GenericArg
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Descriptors use method_by_routine
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Listing use
+    lists_tables, stores_next, stores_none, stores_sooner
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Rvalues use
+    align_from_evaluates, c_function_pointer_evaluates, const_value_evaluates,
+    function_pointer_operates, is_same_evaluates, size_from_evaluates, table_pointer_evaluates
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Statics use static_pointer_evaluates
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Arguments use
+    finds_site, finds_term, is_term, table_of_part, table_of_pointer, witness_of_term,
+    witness_of_vtable
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Descriptors use
+    descriptor_at_site, descriptor_in_pointer, descriptor_of_function, descriptor_of_method,
+    method_in_slot, method_in_vtable
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Measures use
+    measures_align, measures_size, required_is_laid_out, trusts_part, trusts_type
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Within use still_early
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.recipes.specs.Slots use Asks, AsksWith, as_known, required
+from Rattle.recipes.types use error-Error as Error
+from Rattle.tables.types use routine-Routine as Routine
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, Deed
+from Rattle.to_mid.specs.Internal.Builtins.Finding use
+    AreInScope, AsksLayout, CallsTables, Evaluated, Finds, FindsAlign, FindsDescriptor, FindsMethod,
+    FindsNothing, FindsSite, FindsSlot, FindsTable, FindsTerm, FindsThreadLocal, FindsWitness,
+    ListsTables, LoadsLowest, LoadsSlot, ReadsPointer, ReadsSlot, StopsAt, StoresTables,
+    TakesSymbol, TrustsLayout, Yields, is_equal
+from Rattle.to_mid.specs.Internal.Gathering use StoresWord
+from Rattle.to_mid.specs.Internal.Locals use Allocates, in_area
+from Rattle.to_mid.specs.Internal.Temporaries use Gives, GivesIn, address_at, count, is_earlier
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Acting use acts_so, is_early, is_more, ◌▸▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Asking use asks_none
+from Rattle.to_mid.specs.Lemmas.Building.Finding.Passes use
+    finds_after, finds_by_acting, finds_so, of_needs, term_has_value, terms_have_values, ◌▸▸▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Finding.Pieces use
+    adds_to, compares, points_into_area, raises_two, stores_word
+from Rattle.to_mid.specs.Lemmas.Building.Sequencing use conclude, emitting
+from Rattle.to_mid.specs.Lemmas.Building.Writing use no_code
+from Rattle.to_mid.types use builder-Builder as Builder, function-Lowering as Lowering
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Results use IfErr, IfOk
+from RattleLemmas.Widths use of_bool
+from RattleTables.Requests use
+    Request, callee_request, field_request, method_request, term_request, vtable_request
+from RattleTables.Table use IsIn
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev with_out : Lowering → Builder → Lowering
+with_out pass out = record pass { out = out }
+
+all_known : (terms : List ℕ) → map generic_arg_of (as_known terms) ≡ map Mir.known terms
+all_known [] = refl
+all_known (first ∷ rest) = ap (λ others. Mir.known first ∷ others) (all_known rest)
+
+pub is_dyn : (argument : GenericArg)
+    → ((term : ℕ) → ¬ (argument ≡ GenericArg.Known term))
+    → is_term (generic_arg_of argument) ≡ false
+is_dyn (GenericArg.Known term) never = absurd (never term refl)
+is_dyn _ _ = refl
+
+still_there : {old new : Builder} {Done : Deed} (word : Word)
+    → is_earlier (count old) word ≡ true
+    → Acts old new Done
+    → Yields old new word Done
+still_there word is_there acts = record {
+  acts = acts;
+  is_there = grind_qf only (is_there, acts.advances.registers);
+}
+
+mod _ (old new : Lowering) (result : Word) where
+  abbrev Answers : Result ℤ Error → Type 1
+  Answers slot =
+      (request : Request) → IfOk slot (Asks old.slots request) → FindsSlot old new result request
+
+  abbrev Refuses : Result ℤ Error → Type 1
+  Refuses slot = IfErr slot λ _. FindsNothing old new result
+
+mod _ {old new : Lowering} {result : Word} where
+  pub any_deed : FindsNothing old new result → (Done : _) → Finds old new result Done
+  any_deed found Done = finds_so Done found λ _ _ _ _ _ never. absurd (never ⊥)
+
+  pub term_found :
+      (term : ℕ) → FindsSlot old new result (term_request term) → FindsTerm old new result term
+  term_found term found = finds_so _ found λ _ _ _ _ _ code. finds_term term code
+
+  pub site_found : (id : ℕ) (arguments : List GenericArg) (slot : Result ℤ Error)
+      → IfOk slot (AsksWith old.slots arguments (callee_request id))
+      → Answers old new result slot
+      → Refuses old new result slot
+      → FindsSite old new result id (map generic_arg_of arguments)
+  site_found _ _ (Err _) _ _ refuses = any_deed refuses _
+  site_found id _ (Ok _) (terms, same, asks) answers _ =
+      rw (same, all_known terms)
+        (finds_so _ (answers _ asks) λ _ _ _ _ _ code. finds_site id terms code)
+
+  pub method_found : (term index : ℕ) (arguments : List GenericArg) (slot : Result ℤ Error)
+      → AreInScope old.generics.now (map generic_arg_of arguments)
+      → IfOk slot (AsksWith old.slots arguments (method_request term index))
+      → Answers old new result slot
+      → Refuses old new result slot
+      → FindsMethod old new result (Mir.known term) index (map generic_arg_of arguments)
+  method_found _ _ _ (Err _) _ _ _ refuses = any_deed refuses _
+  method_found term index _ (Ok _) scoped (terms, same, asks) answers _ =
+      let inside = rw (same, all_known terms) at scoped in
+      rw (same, all_known terms)
+        (finds_after _ (answers _ asks) λ _ _ _ _ fits code _.
+          method_in_slot term index terms (terms_have_values terms fits inside) code)
+
+  pub term_as_witness :
+      {term : ℕ} → FindsTerm old new result term → FindsWitness old new result (Mir.known term)
+  term_as_witness found = finds_so _ found λ _ _ _ _ _ code _. witness_of_term code
+
+  pub required_is_trusted : (term : ℕ)
+      → IsIn term (required old.slots)
+      → FindsSlot old new result (term_request term)
+      → TrustsLayout old new result (Mir.known term)
+  required_is_trusted term among found = finds_after _ found λ _ _ _ _ fits code _.
+      required_is_laid_out term (of_needs fits _ (fits.has_slots.required term among))
+        (finds_term term code)
+
+  pub type_is_trusted : (term : ℕ)
+      → FindsSlot old new result (field_request term [])
+      → TrustsLayout old new result (Mir.known term)
+  type_is_trusted term found = finds_so _ found λ _ _ _ _ _ code _. trusts_type term code
+
+  pub layout_is_trusted : (term : ℕ) (slot : Result ℤ Error)
+      → IfOk slot (AsksLayout old.slots term)
+      → Answers old new result slot
+      → TrustsLayout old new result (Mir.known term)
+  layout_is_trusted term (Err _) _ answers = type_is_trusted term (answers _ tt)
+  layout_is_trusted term (Ok _) (inl (among, asks)) answers =
+      required_is_trusted term among (answers _ asks)
+  layout_is_trusted term (Ok _) (inr asks) answers = type_is_trusted term (answers _ asks)
+
+  pub part_is_trusted : (source : Mir.Operand) (index : ℕ)
+      → FindsTable old new result (Mir.table_part source index)
+      → TrustsLayout old new result (Mir.table_part source index)
+  part_is_trusted source index found =
+      finds_so _ found λ _ _ _ _ _ code closed. trusts_part source index (code closed)
+
+  pub pointer_as_table : {source : Mir.Operand}
+      → ReadsPointer old new result source
+      → FindsTable old new result (Mir.from_table source)
+  pointer_as_table found = finds_so _ found λ _ _ _ _ _ code closed. table_of_pointer (code closed)
+
+  pub site_as_descriptor : (id : ℕ) (arguments : List Mir.GenericArg)
+      → FindsSite old new result id arguments
+      → FindsDescriptor old new result (Mir.function id arguments)
+  site_as_descriptor id arguments found = (λ _ never. cc only never,
+      finds_so _ found λ _ _ _ _ _ code _ _. descriptor_at_site id arguments code)
+
+  pub pointer_as_descriptor : (source : Mir.Operand)
+      → ReadsPointer old new result source
+      → FindsDescriptor old new result (Mir.indirect source)
+  pointer_as_descriptor source found = (λ _ never. cc only never,
+      finds_so _ found λ _ _ _ _ _ code closed _. descriptor_in_pointer source (code closed))
+
+  pub table_evaluated : (term : ℕ)
+      → FindsSlot old new result (vtable_request term)
+      → Evaluated old new result (Mir.table_pointer term)
+  table_evaluated term found =
+      finds_so _ found
+        λ _ _ _ _ _ code _ known now _ _ _. table_pointer_evaluates term code known now
+
+  pub function_evaluated : (name : Mir.FunctionRef)
+      → FindsDescriptor old new result name
+      → Evaluated old new result (Mir.function_pointer name)
+  function_evaluated name (is_rattle, found) =
+      finds_so _ found λ it _ _ _ fits code target known now used closed _.
+        function_pointer_operates target name
+          (code closed λ id same.
+            it.call.scene.host.has_table_runtime.data_agree.has_pointer fits.input.id id
+              it.call.function target (fits.is_linked.has_function ∙ ap some fits.is_function.0)
+              (rw (← same) (used _ (inl refl))))
+          is_rattle known now
+
+mod _ (old : Lowering) {out : Builder} {result : Word} (id : ℕ) where
+  pub function_as_descriptor : {named : Builder} {code : Word}
+      → TakesSymbol old.out named (Symbol.Descriptors id) code
+      → Gives named out result (λ regs. Words.binary BinOp.Add Size.S64 (Mid.operand regs code) 8)
+      → is_earlier (count out) result ≡ true
+      → FindsDescriptor old (with_out old out) result (Mir.function id [])
+  function_as_descriptor {named} {code} takes gives is_there = (λ _ never. cc only never,
+      finds_so _
+        (finds_by_acting old takes
+          ▸▸▸ finds_by_acting (with_out old named)
+              (record { acts = adds_to code result 8 gives; is_there = is_there }))
+        λ _ _ _ _ _ (_, taking, adding, (grows, early, _)) _ constant.
+          descriptor_of_function id (constant id refl) grows early taking (adding early))
+
+  pub c_function_evaluated :
+      TakesSymbol old.out out (Symbol.Function id) result
+      → Evaluated old (with_out old out) result (Mir.c_function_pointer id)
+  c_function_evaluated takes =
+      finds_so _ (finds_by_acting old takes)
+        λ _ _ _ _ _ code _ known now _ _ _. c_function_pointer_evaluates id code known now
+
+  pub static_evaluated :
+      TakesSymbol old.out out (Symbol.Static id) result
+      → Evaluated old (with_out old out) result (Mir.static_pointer id)
+  static_evaluated takes =
+      finds_so _ (finds_by_acting old takes)
+        λ _ _ _ _ _ code _ known now _ _ _. static_pointer_evaluates id code known now
+
+  pub thread_local_evaluated :
+      FindsThreadLocal old.out out id result
+      → Evaluated old (with_out old out) result (Mir.thread_local_pointer id)
+  thread_local_evaluated found =
+      finds_so _ (finds_by_acting old found)
+        λ _ _ _ _ _ code _ known now _ _ hidden. code known now (hidden refl)
+
+mod _ {old middle : Lowering} {first result : Word} where
+  pub part_found : {read out : Builder} (source : Mir.Operand) (index : ℕ) (test : Test)
+      → ReadsPointer old middle first source
+      → ReadsSlot middle.out read first (pos (32 + 8 * index)) result
+      → test ≡ is_equal result 0
+      → StopsAt read out test
+      → FindsTable old (with_out middle out) result (Mir.table_part source index)
+  part_found {read} _ index _ points reads is_test stops =
+      finds_so _
+        (points
+          ▸▸▸ finds_by_acting middle reads
+          ▸▸▸ finds_by_acting (with_out middle read) (still_there result reads.is_there stops))
+        λ _ _ _ _ _ (_, pointing, (_, reading, testing, (second, later, _)), (grows, early, _))
+            closed.
+          table_of_part index (grows, second) (early, later) (pointing closed) (reading early)
+            (testing result 0 is_test (omega only) later)
+
+  pub witness_found : {out : Builder} (argument : Mir.GenericArg)
+      → is_term argument ≡ false
+      → FindsTable old middle first argument
+      → LoadsSlot middle.out out first (pos 24) result
+      → FindsWitness old (with_out middle out) result argument
+  witness_found argument is_dyn finds loads =
+      finds_so _ (finds ▸▸▸ finds_by_acting middle loads)
+        λ _ _ _ _ _ (_, finding, loading, (grows, early, _)) closed.
+          witness_of_vtable argument is_dyn grows early (finding closed) (loading early)
+
+  pub size_evaluated : {out : Builder} (argument : Mir.GenericArg)
+      → TrustsLayout old middle first argument
+      → LoadsSlot middle.out out first (negsuc 7) result
+      → Evaluated old (with_out middle out) result (Mir.size_from argument)
+  size_evaluated argument finds loads =
+      finds_so _ (finds ▸▸▸ finds_by_acting middle loads)
+        λ _ _ _ _ _ (_, finding, loading, (grows, early, _)) _ known now _ closed _.
+          size_from_evaluates argument (measures_size grows early (finding closed) (loading early))
+            known now
+
+  pub align_evaluated : {out : Builder} (argument : Mir.GenericArg)
+      → TrustsLayout old middle first argument
+      → FindsAlign middle.out out first result
+      → Evaluated old (with_out middle out) result (Mir.align_from argument)
+  align_evaluated argument finds aligns =
+      finds_so _ (finds ▸▸▸ finds_by_acting middle aligns)
+        λ _ _ _ _ _ (_, finding, raising, (grows, early, _)) _ known now _ closed _.
+          align_from_evaluates argument (raising _ _ _ argument (grows, early) (finding closed))
+            known now
+
+  pub const_evaluated : {out : Builder} (term : ℕ)
+      → FindsTerm old middle first term
+      → LoadsSlot middle.out out first (pos 24) result
+      → Evaluated old (with_out middle out) result (Mir.const_value term)
+  const_evaluated term finds loads =
+      finds_so _ (finds ▸▸▸ finds_by_acting middle loads)
+        λ _ _ _ _ _ (_, finding, loading, (grows, early, _)) _ known now _ _ _.
+          const_value_evaluates term grows early finding (loading early) known now
+
+  pub same_evaluated :
+      {last : Lowering} {out : Builder} {second : Word} (left right : Mir.GenericArg)
+      → FindsWitness old middle first left
+      → FindsWitness middle last second right
+      → Gives last.out out result
+          (λ regs. of_bool (Mid.test regs (Test.Int Cond.Eq Width.W64 first second)))
+      → is_earlier (count out) result ≡ true
+      → Evaluated old (with_out last out) result (Mir.is_same left right)
+  same_evaluated {last} {second = second} left right one two gives is_there =
+      finds_so _
+        (one
+          ▸▸▸ two
+          ▸▸▸ finds_by_acting last
+              (record { acts = compares first second result gives; is_there = is_there }))
+        λ _ _ _ _ _ (_, a, (_, b, comparing, (further, later, _)), (grows, early, _)) _ known now _
+            closed _.
+          is_same_evaluates left right (grows, further) (early, later) (a (grind_qf only closed))
+            (b (grind_qf only closed)) (comparing (still_early first further early, later)) known
+            now
+
+  pub method_loaded : {out : Builder} (witness : Mir.GenericArg) (index : ℕ)
+      → is_term witness ≡ false
+      → FindsTable old middle first witness
+      → LoadsSlot middle.out out first (negsuc (7 + 8 * index)) result
+      → FindsMethod old (with_out middle out) result witness index []
+  method_loaded witness index is_dyn finds loads =
+      finds_so _ (finds ▸▸▸ finds_by_acting middle loads)
+        λ _ _ _ _ _ (_, finding, loading, (grows, early, _)) closed.
+          method_in_vtable witness index is_dyn grows early (finding closed) (loading early)
+
+  pub method_with_list :
+      {listed : Lowering} {out : Builder} {list : Word} (witness : Mir.GenericArg) (index : ℕ)
+      (arguments : List Mir.GenericArg)
+      → (is_term witness ≡ false) × (0 < length arguments)
+      → FindsTable old middle first witness
+      → ListsTables middle listed list arguments
+      → CallsTables listed.out out Routine.Method
+          [ first, Word.Imm index, list, Word.Imm (length arguments) ]
+          result
+      → FindsMethod old (with_out listed out) result witness index arguments
+  method_with_list _ _ [] kind _ _ _ = absurd (omega only kind.1)
+  method_with_list {listed} witness index (one ∷ rest) kind finds lists calls =
+      finds_so _ (finds ▸▸▸ lists ▸▸▸ finds_by_acting listed calls)
+        λ _ _ _ _ _ (_, finding, (_, listing, calling, (second, has_list, _)), (grows, early, _))
+            closed.
+          method_by_routine witness index one rest kind.0 (grows, second) (early, has_list)
+            (finding closed) listing (calling (omega only))
+
+pub method_as_descriptor :
+    {old new : Lowering} {result : Word} (witness : Mir.GenericArg) (trait index : ℕ)
+    (arguments : List Mir.GenericArg)
+    → FindsMethod old new result witness index arguments
+    → FindsDescriptor old new result (Mir.method witness trait index arguments)
+method_as_descriptor witness trait index arguments finds = (λ _ never. cc only never,
+    finds_so _ finds λ _ _ _ _ _ finding closed _.
+      descriptor_of_method witness trait index arguments (finding (grind_qf only closed)))
+
+pub align_found : {old loaded new : Builder} {table exponent result : Word}
+    → LoadsLowest old loaded Width.W8 table (negsuc 15) exponent
+    → Gives loaded new result
+        (λ regs. Words.binary BinOp.Shl Size.S64 1 (Mid.operand regs exponent))
+    → is_earlier (count new) result ≡ true
+    → FindsAlign old new table result
+align_found {old} {loaded} {exponent = exponent} {result} loads gives is_there =
+    let raises = raises_two exponent result gives in
+    record {
+      acts =
+          acts_so _ (loads.acts ▸▸ raises)
+            λ _ _ _ _ hosts (_, loading, raising) _ _ _ _ (grows, early) laying.
+              let first = loads.acts.advances in
+              let later = is_early loaded exponent loads.is_there in
+              measures_align grows early laying
+                (is_more hosts old loaded (first.registers, first.depth, raises.advances.depth),
+                  later)
+                (loading refl early) (raising later);
+      is_there = is_there;
+    }
+
+-- ## Lists
+
+pub none_stored : (pass : Lowering) (next : Addr) → StoresTables pass pass next []
+none_stored pass _ = record {
+  achieves = λ ready.
+      conclude _ (emitting ready (refl, no_code pass.out))
+        λ it _ _ _ _ (same, _) offset _ _. stores_none it _ offset same;
+  is_there = refl;
+  same_points = refl;
+  names = asks_none;
+}
+
+pub next_stored :
+    {old found new : Lowering} {stored : Builder} {table : Word} (term : ℕ) (next after : Addr)
+    (rest : List Mir.GenericArg)
+    → term < old.generics.now.parameter_count + length old.generics.now.terms
+    → FindsTerm old found table term
+    → StoresWord found.out stored Width.W64 next table
+    → ((offset : ℕ) → next ≡ in_area offset → after ≡ in_area (offset + 8))
+    → StoresTables (with_out found stored) new after rest
+    → StoresTables old new next (Mir.known term ∷ rest)
+next_stored {found = found} {table = table} term next _ _ in_scope finds stores is_after others =
+    finds_after _
+      (finds
+        ▸▸▸ finds_by_acting found {result = Word.Imm 0}
+            (record { acts = stores_word next table stores; is_there = refl })
+        ▸▸▸ others)
+      λ _ _ _ _ fits (_, finding, (_, storing, rest, (second, _, _)), (grows, early, _)) offset
+          is_there inside.
+        stores_next term offset (grows, second) (omega only inside) early
+          (term_has_value term fits in_scope) finding
+          (storing offset is_there (omega only (inside, grows.depth)))
+          (rest (offset + 8) (is_after offset is_there)
+            (omega only (inside, grows.depth, second.depth)))
+
+pub tables_listed :
+    {old stored : Lowering} {room out : Builder} {result : Word} (start : Addr)
+    (arguments : List Mir.GenericArg)
+    → length arguments < 2 ^ 47
+    → Allocates old.out room (8 * length arguments) start
+    → StoresTables (with_out old room) stored start arguments
+    → GivesIn stored.out out result (λ _ _. true) (λ world regs. address_at world regs start)
+    → is_earlier (count out) result ≡ true
+    → ListsTables old (with_out stored out) result arguments
+tables_listed {old} {stored} {room} {result = result} _ arguments few placed stores points
+      is_there =
+    let offset = placed.offset in
+    let reserved : Yields old.out room (Word.Imm 0) λ _ _ from to.
+      (from ≡ to)
+      × ((old.out.depth ≤ offset) × (offset + 8 * length arguments ≤ room.depth))
+      × Unit {1} =
+      record {
+        acts = record {
+          advances = placed.lays_out.advances;
+          back = λ graph to before.
+              let taken = (placed.is_allocated before.others.is_accepted).is_new in
+              (to, placed.lays_out.back graph to before, λ _ _. (refl, omega only taken, tt));
+        };
+        is_there = refl;
+      } in
+    let pointing = points_into_area offset result (rw placed.is_at at points) in
+    finds_so _
+      (finds_by_acting old reserved
+        ▸▸▸ stores
+        ▸▸▸ finds_by_acting stored (record { acts = pointing; is_there = is_there }))
+      λ _ _ _ _ _ (_, (same, inside, _), (_, storing, last, (second, _, _)), (grows, _, _)).
+        rw same (
+          lists_tables offset
+            (record {
+              registers = omega only (grows.registers, second.registers);
+              depth = omega only (grows.depth, second.depth);
+            },
+              pointing.advances.depth)
+            (omega only (inside, second.depth)) few
+            (stores_sooner grows.registers (storing offset placed.is_at inside.1))
+            (last (omega only (inside, second.depth))))

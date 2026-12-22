@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for an executable to keep `main`'s contract.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
+from Rattle.linux.specs.Executable use
+    HasNoWritableCode, IsHost, IsNeverKilled, IsStart, MayShow, Process, is_open, linux_with,
+    outside, snapshot
+from Rattle.linux.specs.NewMemory use WaitsForReturn
+from Rattle.linux.specs.Rights use HasRights
+from Rattle.linux.specs.Settings use inputs_of, launched
+from Rattle.linux.specs.Subset use KeepsToSubset
+from RattleBehavior.Behavior use
+    Explanation, HangingCalls, Snapshot, Source, crashed, exited, panicked
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Locals use LocalsNeed
+from RattleDenotation.Operations use Builtin, abort
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Guarantee use Assumptions, Claim, main_call
+from RattleGuarantees.Limit use RequestsOnly
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleLinuxInputs.Inputs use Inputs
+from X86.Isa use x86Isa
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use Launch, Launch-valid, loadable
+from X86User.Linux.Host use Host
+from X86User.Linux.Interface use interface
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.State use State
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.Properties use Defined, Reachable, Run, Run-Fair
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What shows of `KeepsWithin`. An exit looks like a return, and the heap's abort like any overflow.
+abbrev pub ShowsOnly : (limit : Option (Builtin → Type 0)) → Snapshot → Type 0
+ShowsOnly none _ = Unit {0}
+ShowsOnly (some Allowed) seen =
+    (may : Builtin → Bool)
+    → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → ∥ RequestsOnly linux_calls (λ operation. may operation ≡ true) seen.trace ∥₁
+      × (seen.status ≡ panicked → may (abort user_abort) ≡ true)
+
+pub record KeepsClaim {κ μ} (claim : Claim {κ, μ}) (seen : Snapshot) : Type (κ ⊔ μ) where
+  pub has_not_crashed : ¬ (seen.status ≡ crashed)
+  pub may_panic : seen.status ≡ panicked → claim.may_panic ≡ true
+  pub always : ∥ claim.always seen.trace ∥₁
+  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁
+  pub limit : ShowsOnly claim.limit seen
+
+pub record RunsWell {κ μ} (source : Source) (claim : Claim {κ, μ}) (host : UserConfig)
+    (may_hang : HangingCalls) (start : Process) (linux : Kernel interface State)
+    : Type (κ ⊔ μ) where
+  pub is_defined : Defined x86Isa host linux (outside may_hang) start
+  pub keeps_to_subset : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → KeepsToSubset source.config.uses_avx512 host now.machine
+  pub has_rights : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → HasRights linux now.machine
+  pub waits_for_return : WaitsForReturn host linux (outside may_hang) start
+  pub follows_table : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → IsRunFrom (is_open start.machine.kernel) (snapshot now).trace
+  -- Under any scheduler, fair or not, and through a kill.
+  pub keeps : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → KeepsClaim claim (snapshot now)
+  pub is_explained : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → MayShow source (snapshot now)
+  -- One run of MIR explains the whole run, and says which overflow it was, if any.
+  pub has_cause : (run : Run x86Isa host linux (outside may_hang) start)
+      → Run-Fair run
+      → IsNeverKilled run.state
+      → ∥ Explanation source may_hang (λ time. snapshot (run.state time)) ∥₁
+  -- A fair run ends if the calls that the claim assumes to return do, and those it counts stop.
+  pub ends : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → ((name : String) (arguments : List ℕ)
+          → assumed.returns name arguments ≡ true
+          → may_hang name arguments ≡ false)
+      → (run : Run x86Isa host linux (outside may_hang) start) → Run-Fair run
+      → (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (snapshot (run.state time)).trace)
+            ≡ count assumed.finitely_many (calls_of (snapshot (run.state since)).trace))
+      → ¬ ((time : ℕ) → (run.state time).status ≡ none)
+
+abbrev pub source_of : RuntimeConfig → Program → (main : FunctionId) → Source
+source_of config program main = record { program = program; main = main_call main; config = config }
+
+pub record MeetsClaim {κ μ} (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
+    (claim : Inputs → Claim {κ, μ}) (file : File) : Type (κ ⊔ μ) where
+  pub loads : (launch : Launch) → Launch-valid launch ≡ true → loadable file launch ≡ true
+  pub no_writable_code : HasNoWritableCode file
+  pub locals_size : ℕ
+  pub locals_need_it : LocalsNeed program.declarations locals_size
+  pub runs : (host : Host) (launch : Launch) (may_hang : HangingCalls) (start : Process)
+      → IsHost (launched launch locals_size (source_of defaults program main)) host launch
+      → IsStart host may_hang file launch start
+      → (allocator : Allocator)
+      → RunsWell
+          (launched launch locals_size (source_of defaults program main))
+          (claim (inputs_of launch))
+          host.config may_hang start
+          (linux_with allocator)

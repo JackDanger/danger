@@ -1,0 +1,398 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copying the rows that a plan keeps compacts the listing.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use
+    Compacts, IsAtHand, Plan, is_kept, moved, rank, renumbered, select
+from Rattle.specializer_passes.specs.Copying use Changes, IsListAt, Renumbers, kept_rows
+from Rattle.specializer_passes.specs.Lemmas.Marking.Stable use readable_opens
+from Rattle.specializer_passes.specs.Lemmas.Selecting use
+    by_cases, length-select, origin, rank-origin, rank_grows, rank_is_less, selected
+from Rattle.specializer_passes.specs.Marking use IsChosen, row
+from Rattle.specializer_passes.specs.Orderly use IsEarlier, IsOrderly
+from Rattle.specializer_rules.specs.Building use AreListed, can_be_read, has_list, list_end
+from Rattle.specializer_rules.specs.Finished use IsInside, IsTidy, operands_in
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleSpecializer.Code use
+    Instruction, Listing, Op, Other, Store, blank, reads_a, reads_b, slice
+from RattleSpecializer.Meaning use Written
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, length, length-append, length-map
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub item_of_slice : (items : List ℕ) (count start value : ℕ)
+    → IsIn value (slice items start count)
+    → (index : ℕ) × start ≤ index × index < start + count × (value ≡ get_or items index 0)
+item_of_slice _ zero _ _ never = absurd never
+item_of_slice _ (suc _) start _ (inl p) = (start, omega, omega, p)
+item_of_slice items (suc count) start value (inr p) =
+    let (index, low, high, is) = item_of_slice items count (suc start) value p in
+    (index, omega low, omega high, is)
+
+pub in_slice : (items : List ℕ) (count start index : ℕ)
+    → start ≤ index
+    → index < start + count
+    → IsIn (get_or items index 0) (slice items start count)
+in_slice _ zero _ _ low high = absurd (omega (low, high))
+in_slice items (suc count) start index low high =
+    by_cases (ltb start index)
+      (λ p. inr (in_slice items count (suc start) index (grind_qf only p) (omega high)))
+      λ p. let same : index ≡ start = grind_qf only (p, low) in inl (rw same)
+
+pub row_has_place : (rows : Listing) (it : Instruction)
+    → IsIn it rows
+    → (position : ℕ) × position < length rows × (get_or rows position blank ≡ it)
+row_has_place [] _ never = absurd never
+row_has_place (_ ∷ _) _ (inl p) = (0, omega, sym p)
+row_has_place (_ ∷ rest) it (inr p) =
+    let (position, inside, is) = row_has_place rest it p in (suc position, omega inside, is)
+
+pub row_is_in : (rows : Listing) (position : ℕ)
+    → position < length rows
+    → IsIn (get_or rows position blank) rows
+row_is_in [] _ never = absurd (omega never)
+row_is_in (_ ∷ _) zero _ = inl refl
+row_is_in (_ ∷ rest) (suc position) inside = inr (row_is_in rest position (omega inside))
+
+mod _ (store : Store) (listing : Listing) (plan : Plan) where
+  abbrev kept : ℕ → Bool
+  kept = is_kept store listing plan
+
+  abbrev at : ℕ → Instruction
+  at position = get_or listing position blank
+
+  pub nothing_yet : (first : List ℕ) → Renumbers store listing plan first 0 first
+  nothing_yet _ = record {
+    same_length = refl;
+    done = λ _ _ p _. absurd (omega p.0);
+    rest = λ _ _. refl;
+  }
+
+  pub passes_row : {first lists : List ℕ} (here : ℕ)
+      → (kept here ≡ false) ⊎ (has_list (at here).op ≡ false)
+      → Renumbers store listing plan first here lists
+      → Renumbers store listing plan first (suc here) lists
+  passes_row here idle it = record {
+    same_length = it.same_length;
+    done = λ position index p listed.
+        by_cases (ltb position here) (λ q. it.done position index (grind_qf only q, p.1) listed)
+          λ q.
+            let same : position ≡ here = grind_qf only (q, p.0) in
+            absurd (elim idle [
+              | inl r ↦ true≢false (sym p.1 ∙ ap kept same ∙ r)
+              | inr r ↦ true≢false (sym listed.0 ∙ ap (λ n. has_list (at n).op) same ∙ r)
+            ]);
+    rest = λ index apart. it.rest index λ position p. apart position (omega p);
+  }
+
+  mod _ {floor : ℕ} (listed : AreListed store floor listing) where
+    is_apart : (earlier later index : ℕ)
+        → earlier < later
+        → has_list (at later).op ≡ true
+        → (at later).a ≤ index
+        → ¬ (IsListAt store listing plan earlier index)
+    is_apart earlier later _ order has low (own, _, high) =
+        omega (listed.apart earlier later order (own, has), low, high)
+
+    pub not_moved_yet : {first lists : List ℕ} (here index : ℕ)
+        → has_list (at here).op ≡ true
+        → (at here).a ≤ index
+        → Renumbers store listing plan first here lists
+        → get_or lists index 0 ≡ get_or first index 0
+    not_moved_yet here index has low it =
+        it.rest index λ other early. is_apart other here index early has low
+
+    pub moves_row : {first lists : List ℕ} (here : ℕ) (later : List ℕ)
+        → has_list (at here).op ≡ true
+        → Changes
+            (renumbered store listing plan)
+            (at here).a
+            ((at here).a + (at here).b)
+            lists later
+        → Renumbers store listing plan first here lists
+        → Renumbers store listing plan first (suc here) later
+    moves_row here _ has change it = record {
+      same_length = change.same_length ∙ it.same_length;
+      done = λ position index p own.
+          by_cases (ltb position here)
+            (λ q.
+              let early : position < here = grind_qf only q in
+              let below : index < (at here).a =
+                by_cases (ltb index (at here).a) (λ r. grind_qf only r)
+                  λ r. absurd (is_apart position here index early has (grind_qf only r) own) in
+              change.outside index (inl below) ∙ it.done position index (early, p.1) own)
+            λ q.
+              let same : position ≡ here = grind_qf only (q, p.0) in
+              let (_, low, high) = subst (λ n. IsListAt store listing plan n index) same own in
+              change.inside index low high
+              ∙ ap (renumbered store listing plan)
+                  (it.rest index λ other r. is_apart other here index r has low);
+      rest = λ index apart.
+          let off : index < (at here).a ⊎ (at here).a + (at here).b ≤ index =
+            by_cases (ltb index (at here).a) (λ p. inl (grind_qf only p))
+              λ p.
+                by_cases (ltb index ((at here).a + (at here).b))
+                  (λ q. absurd (apart here omega (has, grind_qf only p, grind_qf only q)))
+                  λ q. inr (grind_qf only q) in
+          change.outside index off ∙ it.rest index λ position p. apart position (omega p);
+    }
+
+mod _ (store : Store) (old : Written) (floor : ℕ) (plan : Plan) (more lists : List ℕ)
+    (orderly : IsOrderly store old.listing floor)
+    (chosen : IsChosen store old.listing old.parameter_count plan)
+    (done : Renumbers store old.listing plan (store.lists ++ more) (length old.listing) lists) where
+  abbrev size : ℕ
+  size = length old.listing
+
+  abbrev stays : ℕ → Bool
+  stays = is_kept store old.listing plan
+
+  abbrev old_row : ℕ → Instruction
+  old_row position = get_or old.listing position blank
+
+  abbrev rows : Listing
+  rows = kept_rows store old.listing plan size
+
+  as_before : (index : ℕ)
+      → index < length store.lists
+      → get_or (store.lists ++ more) index 0 ≡ get_or store.lists index 0
+  as_before = get_or-append store.lists more 0
+
+  pub below_floor :
+      (index : ℕ) → index < floor → get_or lists index 0 ≡ get_or (store.lists ++ more) index 0
+  below_floor index low =
+      done.rest index
+        λ position _ (has, p, _). omega ((orderly.lists.inside position has).0, p, low)
+
+  pub above_lists : (index : ℕ)
+      → length store.lists ≤ index
+      → get_or lists index 0 ≡ get_or (store.lists ++ more) index 0
+  above_lists index high =
+      done.rest index
+        λ position _ (has, _, p). omega ((orderly.lists.inside position has).1, p, high)
+
+  anew : (here index : ℕ)
+      → here < size × (stays here ≡ true)
+      → IsListAt store old.listing plan here index
+      → get_or lists index 0 ≡ renumbered store old.listing plan (get_or store.lists index 0)
+  anew here index is own =
+      done.done here index is own
+      ∙ ap (renumbered store old.listing plan)
+          (as_before index (omega ((orderly.lists.inside here own.0).1, own.2)))
+
+  pub same_terms : (here : ℕ) (leaf : Other) (index : ℕ)
+      → (old_row here).op ≡ Op.other
+      → get_elem? store.others (old_row here).c ≡ some leaf
+      → (old_row here).a + (old_row here).b ≤ index
+      → index < (old_row here).a + (old_row here).b + leaf.term_count
+      → get_or lists index 0 ≡ get_or store.lists index 0
+  same_terms here leaf index is found low high =
+      let has = ap has_list is in
+      let ends : list_end store floor (old_row here)
+          ≡ (old_row here).a + (old_row here).b + leaf.term_count =
+        rw (is, found) in
+      done.rest index (λ position _ (own, p, q).
+        by_cases (ltb position here)
+          (λ r. omega (orderly.lists.apart position here (grind_qf only r) (own, has), low, q))
+          λ r.
+            by_cases (ltb here position)
+              (λ t.
+                omega
+                  (orderly.lists.apart here position (grind_qf only t) (has, own), ends, high, p))
+              λ t. let same : position ≡ here = grind_qf only (r, t) in omega (low, rw same at q))
+      ∙ as_before index (omega ((orderly.lists.inside here has).1, ends, high))
+
+  pub compacts : (new : Written)
+      → new.listing ≡ rows
+      → new.variables ≡ map
+          (λ number. get_or old.variables number 0)
+          (select plan.is_read (length old.variables))
+      → (new.parameter_count ≡ old.parameter_count) × (new.result ≡ old.result)
+      → Compacts store old lists new
+  compacts _ listing variables header = record {
+    plan = plan;
+    each = λ here inside. record {
+      suits = chosen.suits here inside;
+      ends_unused = chosen.ends_unused here;
+      moves = λ is. record {
+        first = chosen.first here (inside, is);
+        second = chosen.second here (inside, is);
+        listed = λ has index low high. (chosen.listed here index (inside, is) has low high,
+            anew here index (inside, is) (has, low, high));
+        terms = same_terms here;
+      };
+    };
+    parameters = chosen.parameters;
+    ends_nowhere = chosen.ends_nowhere;
+    liveness = chosen.liveness;
+    more_lists = omega (done.same_length, length-append store.lists more);
+    listing = listing;
+    variables = variables;
+    same_header = header;
+  }
+
+  pub row_origin : (position : ℕ)
+      → position < length rows
+      → (here : ℕ) × (here < size × (stays here ≡ true))
+        × (rank stays here ≡ position)
+        × (get_or rows position blank ≡ moved store old.listing plan (old_row here))
+  row_origin position inside =
+      let make = λ (here : ℕ). moved store old.listing plan (old_row here) in
+      let (is, early, back) =
+        rank-origin stays size position
+          (omega (inside, length-map (select stays size) make, length-select stays size)) in
+      let here = origin stays size position in
+      (here, (early, is), back,
+        ap (λ n. get_or rows n blank) (sym back) ∙ selected stays make blank size here is early)
+
+  mod _ (instructions : Listing) where
+    abbrev later : Store
+    later = record store { instructions = instructions; lists = lists }
+
+    abbrev WasRead : (here value : ℕ) → Type 0
+    WasRead here value =
+        (was : ℕ) × IsIn was (operands_in store (old_row here))
+        × IsEarlier store old.listing here was
+        × IsAtHand store old.listing plan here was
+        × (value ≡ renumbered store old.listing plan was)
+
+    from_list : (here value : ℕ)
+        → here < size × (stays here ≡ true)
+        → has_list (old_row here).op ≡ true
+        → IsIn value (slice lists (old_row here).a (old_row here).b)
+        → (was : ℕ) × IsIn was (slice store.lists (old_row here).a (old_row here).b)
+          × IsEarlier store old.listing here was
+          × IsAtHand store old.listing plan here was
+          × (value ≡ renumbered store old.listing plan was)
+    from_list here value is has listed =
+        let (index, low, high, same) = item_of_slice lists _ _ value listed in
+        (_, in_slice store.lists _ _ index low high, orderly.listed here index has low high,
+          chosen.listed here index is has low high, same ∙ anew here index is (has, low, high))
+
+    from_fields : (here a b value : ℕ) (first second : Bool)
+        → (first ≡ true
+            → IsEarlier store old.listing here a × IsAtHand store old.listing plan here a)
+        → (second ≡ true
+            → IsEarlier store old.listing here b × IsAtHand store old.listing plan here b)
+        → let renamed = renumbered store old.listing plan in
+          IsIn value (
+            cond first [ cond first (renamed a) a ] []
+            ++ cond second [ cond second (renamed b) b ] [])
+          → (was : ℕ) × IsIn was (cond first [ a ] [] ++ cond second [ b ] [])
+            × IsEarlier store old.listing here was
+            × IsAtHand store old.listing plan here was
+            × (value ≡ renamed was)
+    from_fields _ a _ _ true _ has _ (inl p) = (a, inl refl, (has refl).0, (has refl).1, p)
+    from_fields _ _ b _ true true _ has (inr (inl p)) =
+        (b, inr (inl refl), (has refl).0, (has refl).1, p)
+    from_fields _ _ _ _ true true _ _ (inr (inr never)) = absurd never
+    from_fields _ _ _ _ true false _ _ (inr never) = absurd never
+    from_fields _ _ b _ false true _ has (inl p) = (b, inl refl, (has refl).0, (has refl).1, p)
+    from_fields _ _ _ _ false true _ _ (inr never) = absurd never
+    from_fields _ _ _ _ false false _ _ never = absurd never
+
+    by_kind : (here value : ℕ) (kind : Op)
+        → here < size × (stays here ≡ true)
+        → (old_row here).op ≡ kind
+        → IsIn value
+            (operands_in later (moved store old.listing plan (record (old_row here) { op = kind })))
+        → (was : ℕ) × IsIn was (operands_in store (record (old_row here) { op = kind }))
+          × IsEarlier store old.listing here was
+          × IsAtHand store old.listing plan here was
+          × (value ≡ renumbered store old.listing plan was)
+    by_kind here value Op.construct is p = from_list here value is (ap has_list p)
+    by_kind here value Op.call is p = from_list here value is (ap has_list p)
+    by_kind here value Op.other is p = from_list here value is (ap has_list p)
+    by_kind here value kind is p =
+        from_fields here _ _ value (reads_a kind) (reads_b kind)
+          (λ q. let r = ap reads_a p ∙ q in (orderly.first here r, chosen.first here is r))
+          λ q. let r = ap reads_b p ∙ q in (orderly.second here r, chosen.second here is r)
+
+    was_read : (here value : ℕ)
+        → here < size × (stays here ≡ true)
+        → IsIn value (operands_in later (moved store old.listing plan (old_row here)))
+        → WasRead here value
+    was_read here value is = by_kind here value (old_row here).op is refl
+
+    same_place : (kind : Op) (it : Instruction)
+        → has_list kind ≡ true
+        → moved store old.listing plan (record it { op = kind }) ≡ record it { op = kind }
+    same_place Op.construct _ _ = refl
+    same_place Op.call _ _ = refl
+    same_place Op.other _ _ = refl
+    same_place _ _ never = absurd (false≢true never)
+
+    still_inside : (here : ℕ)
+        → here < size × (stays here ≡ true)
+        → IsInside store (old_row here)
+        → IsInside later (moved store old.listing plan (old_row here))
+    still_inside here is it =
+        let longer : length store.lists ≤ length lists =
+          omega (done.same_length, length-append store.lists more) in
+        record {
+          list = λ has.
+              subst (λ (i : Instruction). i.a + i.b ≤ length lists)
+                (sym (same_place _ (old_row here) has)) (omega (it.list has, longer));
+          leaf = λ p.
+              let (leaf, found, fits) = it.leaf p in
+              subst
+                (λ (i : Instruction).
+                  (own : Other) × (get_elem? store.others i.c ≡ some own)
+                  × (i.a + i.b + own.term_count ≤ length lists))
+                (sym (same_place _ (old_row here) (ap has_list p)))
+                (leaf, found, omega (fits, longer));
+          constants = λ value listed.
+              let (was, earlier, _, _, same) = was_read here value is listed in
+              by_cases (ltb was (2 ^ 31))
+                (λ p.
+                  let number : value ≡ rank stays was = same ∙ rw p in
+                  inl (grind_qf only (number, p, rank_is_less stays was)))
+                λ p. let plain : value ≡ was = same ∙ rw p in rw plain (it.constants was earlier);
+        }
+
+    pub is_tidy :
+        ((row : Instruction) → IsIn row old.listing → IsInside store row) → IsTidy later rows
+    is_tidy inside = record {
+      inside = λ row listed.
+          let (position, within, is) = row_has_place rows row listed in
+          let (here, kept, _, same) = row_origin position within in
+          subst (IsInside later) (sym same ∙ is)
+            (still_inside here kept (inside _ (row_is_in old.listing here kept.0)));
+      no_gaps = λ row listed nothing.
+          let (position, within, is) = row_has_place rows row listed in
+          let (here, kept, _, same) = row_origin position within in
+          chosen.is_real here kept.0 kept.1
+            (ap (λ (it : Instruction). it.op) (sym same ∙ is) ∙ nothing);
+      earlier = λ position value row found listed small.
+          let within = index_in_bounds rows position row found in
+          let is = some-injective _ row (sym (get_elem?-eq-get_or rows blank within) ∙ found) in
+          let (here, kept, place, same) = row_origin position within in
+          let (was, _, readable_then, at_hand, renamed) =
+            was_read here value kept
+              (subst (λ it. IsIn value (operands_in later it)) (sym is ∙ same) listed) in
+          by_cases (ltb was (2 ^ 31))
+            (λ p.
+              let little : was < 2 ^ 31 = grind_qf only p in
+              let (early, used) = at_hand little in
+              let kind = (readable_then little).1 in
+              let opened : closes (old_row was).op ≡ false = readable_opens _ kind in
+              let also : stays was ≡ true = rw opened (grind_qf only used) in
+              let number : value ≡ rank stays was = renamed ∙ rw p in
+              let make = λ (n : ℕ). moved store old.listing plan (old_row n) in
+              let there = selected stays make blank size was also (omega (early, kept.0)) in
+              (omega (number, place, rank_grows stays was here also early),
+                ap (λ n. can_be_read (get_or rows n blank).op) number
+                  ∙ ap (λ (it : Instruction). can_be_read it.op) there
+                  ∙ kind))
+            λ p.
+              let plain : value ≡ was = renamed ∙ rw p in absurd (grind_qf only (plain, p, small));
+    }

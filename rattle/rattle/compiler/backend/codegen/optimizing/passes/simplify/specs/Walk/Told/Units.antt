@@ -1,0 +1,455 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the rules for lines on lanes find: an operand that the line gives back, a known result, or a
+-- cheaper line.
+from Prim.Native.Nat use bit_and, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Class
+from Rattle.lanes_theory.specs.Lane use Floating, Ordering, lane, per, result, units
+from Rattle.lanes_theory.specs.Lemmas.Lookups.Unclamped use AreSmall
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.types use
+    Addr, BinOp, Cond, FloatCond, LaneOp, Operand, Reg-Type as Reg, Test-Type as Test, VectorOp
+from Rattle.simplify.specs.Walk.Known use Ordered, k_of
+from Rattle.simplify.specs.Walk.Reading use lanes_word
+from Rattle.simplify.specs.Walk.Table use Finds
+from Rattle.simplify.specs.Walk.Told use Both, Has, Holding, Live, ToldAt, dom_of, out_of, table_of
+from Rattle.simplify.specs.Walk.Values use InTable, KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-lanes-Line as Line,
+    walk-lanes-choosing-extremes-Order as Order, walk-lanes-choosing-masks-Masked as Masked,
+    walk-lanes-units-Bits as Bits, walk-lanes-units-Side as Side, walk-state-Walk as Walk,
+    walk-tables-value_table-Key as Key, walk-tables-values-Values as Values
+from Rattle.walk_theory.specs.Facts use Fact, Meets, Names, current
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.wide_run.specs.Run use Floats, Mem
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Widths use bits
+from RattleLemmas.Words use sign_bit
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub Is : Known → Bits → Type 0
+Is k Bits.Zeros = k.hi ≡ 0
+Is k Bits.Ones = k.lo ≡ 2 ^ 64 - 1
+Is k Bits.Mixed = Unit {0}
+
+abbrev pub Sorts : Known → Bits → Type 0
+Sorts k b = (k.hi < 2 ^ 64) × Is k b
+
+-- zeros change nothing on either side, or on the right alone
+abbrev pub zero_unit : Bits → Bits → Side
+zero_unit Bits.Zeros Bits.Zeros = Side.Lhs
+zero_unit Bits.Zeros Bits.Ones = Side.Rhs
+zero_unit Bits.Zeros Bits.Mixed = Side.Rhs
+zero_unit Bits.Ones Bits.Zeros = Side.Lhs
+zero_unit Bits.Ones Bits.Ones = Side.Neither
+zero_unit Bits.Ones Bits.Mixed = Side.Neither
+zero_unit Bits.Mixed Bits.Zeros = Side.Lhs
+zero_unit Bits.Mixed Bits.Ones = Side.Neither
+zero_unit Bits.Mixed Bits.Mixed = Side.Neither
+
+abbrev pub right_unit : Bits → Side
+right_unit Bits.Zeros = Side.Lhs
+right_unit Bits.Ones = Side.Neither
+right_unit Bits.Mixed = Side.Neither
+
+abbrev pub meet : Bits → Bits → Side
+meet Bits.Zeros Bits.Zeros = Side.Lhs
+meet Bits.Zeros Bits.Ones = Side.Lhs
+meet Bits.Zeros Bits.Mixed = Side.Lhs
+meet Bits.Ones Bits.Zeros = Side.Rhs
+meet Bits.Ones Bits.Ones = Side.Lhs
+meet Bits.Ones Bits.Mixed = Side.Rhs
+meet Bits.Mixed Bits.Zeros = Side.Rhs
+meet Bits.Mixed Bits.Ones = Side.Lhs
+meet Bits.Mixed Bits.Mixed = Side.Neither
+
+abbrev pub meet_not : Bits → Bits → Side
+meet_not Bits.Zeros Bits.Zeros = Side.Rhs
+meet_not Bits.Zeros Bits.Ones = Side.Rhs
+meet_not Bits.Zeros Bits.Mixed = Side.Rhs
+meet_not Bits.Ones Bits.Zeros = Side.Rhs
+meet_not Bits.Ones Bits.Ones = Side.Neither
+meet_not Bits.Ones Bits.Mixed = Side.Neither
+meet_not Bits.Mixed Bits.Zeros = Side.Rhs
+meet_not Bits.Mixed Bits.Ones = Side.Neither
+meet_not Bits.Mixed Bits.Mixed = Side.Neither
+
+abbrev pub side_of_each : BinOp → Bits → Bits → Side
+side_of_each BinOp.Add a b = zero_unit a b
+side_of_each BinOp.Sub a b = right_unit b
+side_of_each BinOp.Mul a b = Side.Neither
+side_of_each BinOp.MulHigh a b = Side.Neither
+side_of_each BinOp.And a b = meet a b
+side_of_each BinOp.Or a b = zero_unit a b
+side_of_each BinOp.Xor a b = zero_unit a b
+side_of_each BinOp.Shl a b = Side.Neither
+side_of_each BinOp.Shr a b = Side.Neither
+side_of_each BinOp.Sar a b = Side.Neither
+side_of_each BinOp.Rol a b = Side.Neither
+side_of_each BinOp.Deposit a b = Side.Neither
+side_of_each BinOp.Extract a b = Side.Neither
+side_of_each BinOp.MulHighSigned a b = Side.Neither
+side_of_each BinOp.ClmulLow a b = Side.Neither
+side_of_each BinOp.ClmulHigh a b = Side.Neither
+
+abbrev pub side_of_vector : VectorOp → Bits → Bits → Side
+side_of_vector VectorOp.AndNot a b = meet_not a b
+side_of_vector VectorOp.Shl a b = right_unit b
+side_of_vector VectorOp.Shr a b = right_unit b
+side_of_vector VectorOp.Sar a b = right_unit b
+side_of_vector VectorOp.ShlBy a b = Side.Neither
+side_of_vector VectorOp.ShrBy a b = Side.Neither
+side_of_vector VectorOp.SarBy a b = Side.Neither
+side_of_vector VectorOp.ZipLow a b = Side.Neither
+side_of_vector VectorOp.ZipHigh a b = Side.Neither
+side_of_vector VectorOp.Pack a b = Side.Neither
+side_of_vector VectorOp.PackSigned a b = Side.Neither
+side_of_vector VectorOp.Narrow a b = Side.Neither
+side_of_vector VectorOp.MulWide a b = Side.Neither
+side_of_vector VectorOp.MulAdd a b = Side.Neither
+side_of_vector VectorOp.SumAbs a b = Side.Neither
+side_of_vector VectorOp.Tops a b = Side.Neither
+side_of_vector VectorOp.IntToFloat a b = Side.Neither
+side_of_vector VectorOp.AddClamped a b = Side.Neither
+side_of_vector VectorOp.SubClamped a b = Side.Neither
+side_of_vector VectorOp.AddClampedSigned a b = Side.Neither
+side_of_vector VectorOp.SubClampedSigned a b = Side.Neither
+side_of_vector VectorOp.ExtendLow a b = Side.Neither
+side_of_vector VectorOp.ExtendHigh a b = Side.Neither
+side_of_vector VectorOp.MulHighSigned a b = Side.Neither
+side_of_vector VectorOp.Magnitude a b = Side.Neither
+side_of_vector VectorOp.FloatToInt a b = Side.Neither
+side_of_vector VectorOp.Quotient a b = Side.Neither
+side_of_vector VectorOp.WidenFloatLow a b = Side.Neither
+side_of_vector VectorOp.WidenFloatHigh a b = Side.Neither
+side_of_vector VectorOp.NarrowFloats a b = Side.Neither
+side_of_vector VectorOp.IntToDoubleLow a b = Side.Neither
+side_of_vector VectorOp.IntToDoubleHigh a b = Side.Neither
+side_of_vector VectorOp.DoublesToInts a b = Side.Neither
+side_of_vector VectorOp.Rol a b = Side.Neither
+side_of_vector VectorOp.MulAddBytes a b = Side.Neither
+side_of_vector VectorOp.MulLongLow a b = Side.Neither
+side_of_vector VectorOp.MulLongHigh a b = Side.Neither
+side_of_vector VectorOp.SpreadLow a b = Side.Neither
+side_of_vector VectorOp.SpreadHigh a b = Side.Neither
+
+-- the first two lanes are the first word, and the last two the second
+abbrev pub side_of_pick : ℕ → ℕ → Side
+side_of_pick low high =
+    cond (eqb low 0 && eqb high 1) Side.Lhs (cond (eqb low 2 && eqb high 3) Side.Rhs Side.Neither)
+
+abbrev pub side_of : LaneOp → Bits → Bits → Side
+side_of (LaneOp.Each o) a b = side_of_each o a b
+side_of (LaneOp.Test c) a b = Side.Neither
+side_of (LaneOp.Float o) a b = Side.Neither
+side_of (LaneOp.FloatTest c) a b = Side.Neither
+side_of (LaneOp.Vector o) a b = side_of_vector o a b
+side_of (LaneOp.Pick low high) a b = side_of_pick low high
+side_of (LaneOp.ShiftAnd left n) a b = Side.Neither
+side_of (LaneOp.Choose c) a b = Side.Neither
+side_of (LaneOp.Lookup high) a b = Side.Neither
+side_of (LaneOp.Slide n) a b = Side.Neither
+side_of (LaneOp.FloatChoose g) a b = Side.Neither
+side_of (LaneOp.Lowest o) a b = Side.Neither
+
+abbrev pub operand_at : Line → Side → Option Operand
+operand_at l Side.Lhs = Option.some l.lhs
+operand_at l Side.Rhs = Option.some l.rhs
+operand_at l Side.Neither = Option.none
+
+pub record GivenBack (v : Values) (l : Line) (r : Option Operand) : Type 0 where
+  pub k : Known
+  pub k' : Known
+  pub a : Bits
+  pub b : Bits
+  pub left : KnownIs k v l.lhs
+  pub right : KnownIs k' v l.rhs
+  pub sorts : Sorts k a
+  pub sorts' : Sorts k' b
+  pub answer : r ≡ operand_at l (side_of l.op a b)
+
+-- the line's operands are names of the output
+abbrev pub Named : Walk → Option Line → Type 0
+Named w Option.none = Unit {0}
+Named w (Option.some l) =
+    InTable l.lhs × InTable l.rhs × Live (out_of w) l.lhs × Live (out_of w) l.rhs
+
+-- wherever the tables of w are told, P holds of the words
+abbrev pub Wherever : Walk → (List Fact → (ℕ → Bool) → Type 0) → (ℕ → Regs → Mem → Type 0) → Type 0
+Wherever w Q P =
+    (fs : List Fact) (sc : ℕ → Bool)
+    → ToldAt fs sc w
+    → Q fs sc
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+    → P area ρ' m
+
+-- the same with no fact that w.version names the memory now: a test at the end of a block has none
+abbrev pub Anywhere : Walk → (List Fact → (ℕ → Bool) → Type 0) → (ℕ → Regs → Mem → Type 0) → Type 0
+Anywhere w Q P =
+    (fs : List Fact) (sc : ℕ → Bool)
+    → ToldAt fs sc w
+    → Q fs sc
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m
+    → P area ρ' m
+
+-- l' may stand for l
+pub record SameWord (w : Walk) (l l' : Line) : Type 0 where
+  pub left : Live (out_of w) l'.lhs
+  pub right : Live (out_of w) l'.rhs
+  pub scope : (fs : List Fact) (sc : ℕ → Bool)
+      → ToldAt fs sc w
+      → Both l.lhs l.rhs fs sc
+      → Both l'.lhs l'.rhs fs sc
+  pub word :
+      Wherever w (Both l.lhs l.rhs) λ area ρ m. lanes_word l area ρ m ≡ lanes_word l' area ρ m
+
+abbrev pub SameIf : Walk → Line → Option Line → Type 0
+SameIf w l Option.none = Unit {0}
+SameIf w l (Option.some l') = SameWord w l l'
+
+abbrev pub Commutes : LaneOp → Type 0
+Commutes op = (φ : Floats) (u : Width) (x y : ℕ) → result φ op u x y ≡ result φ op u y x
+
+-- the line gives its left operand
+abbrev pub Repeats : Walk → Line → Type 0
+Repeats w l =
+    Wherever w (Both l.lhs l.rhs) λ area ρ m. lanes_word l area ρ m ≡ some (operand ρ l.lhs)
+
+abbrev pub SignsKnown : Values → Line → Option ℕ → Type 0
+SignsKnown v l Option.none = Unit {0}
+SignsKnown v l (Option.some n) =
+    (l.op ≡ LaneOp.Test Cond.Sgt)
+    × (k k' : Known) × KnownIs k v l.lhs
+    × KnownIs k' v l.rhs
+    × (k.hi ≡ 0)
+    × (k'.lo ≡ k'.hi)
+    × (n < 2 ^ 64)
+    × ((i : ℕ)
+        → i < per l.w
+        → lane l.w n i ≡ ones_if (width l.w) (sign_bit (width l.w) (lane l.w k'.lo i)))
+
+-- the Known is ordered and true of the line's word, on words that meet what is known of its
+-- operands
+abbrev pub LineKnown : Values → Line → Known → Type 0
+LineKnown v l r =
+    Ordered (k_of r)
+    × (k k' : Known) × KnownIs k v l.lhs
+    × KnownIs k' v l.rhs
+    × ((φ : Floats) (x y : ℕ)
+        → Meets (k_of k) x
+        → Meets (k_of k') y
+        → Meets (k_of r) (result φ l.op l.w x y))
+
+-- the line picks from two known words, and n is the word that it gives
+abbrev pub PicksKnown : Values → Line → Option ℕ → Type 0
+PicksKnown v l Option.none = Unit {0}
+PicksKnown v l (Option.some n) =
+    (k k' : Known) × KnownIs k v l.lhs
+    × KnownIs k' v l.rhs
+    × (k.lo ≡ k.hi)
+    × (k'.lo ≡ k'.hi)
+    × (n < 2 ^ 64)
+    × ((φ : Floats) → n ≡ result φ l.op l.w k.lo k'.lo)
+
+-- the line takes the high lane of its first word and the low lane of its second, or the first
+-- word's low lane where its two lanes are one number
+abbrev pub PicksMiddle : Values → Line → Type 0
+PicksMiddle v l =
+    (l.op ≡ LaneOp.Pick 1 2)
+    ⊎ ((l.op ≡ LaneOp.Pick 0 2)
+        × (k : Known) × KnownIs k v l.lhs
+        × (k.lo ≡ k.hi)
+        × (lane Width.W32 k.lo 0 ≡ lane Width.W32 k.lo 1))
+
+-- r has the word of x
+abbrev pub Moved : Walk → Reg → Reg → Type 0
+Moved w x r =
+    (r.id < (out_of w).nregs)
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc (Operand.Reg x)
+        → Has sc (Operand.Reg r))
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc (Operand.Reg x)
+        → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m
+        → ρ' r.id ≡ ρ' x.id)
+
+-- the word is in a register, and r has the word of that register
+abbrev pub TakenBack : Walk → Operand → Option Reg → Type 0
+TakenBack w word Option.none = Unit {0}
+TakenBack w word (Option.some r) = (held : Reg) × (word ≡ Operand.Reg held) × Moved w held r
+
+-- the word is in a register that a move filled from the register r
+abbrev pub FromLanes : Walk → Operand → Option Operand → Type 0
+FromLanes w word Option.none = Unit {0}
+FromLanes w word (Option.some r) =
+    (held from : Reg) × (word ≡ Operand.Reg held) × (r ≡ Operand.Reg from) × Moved w held from
+
+-- the line makes the word of a register, in the memory now
+abbrev pub HalvesLine : Walk → Operand → Option Line → Type 0
+HalvesLine w o Option.none = Unit {0}
+HalvesLine w o (Option.some l) =
+    (held : Reg) × (o ≡ Operand.Reg held)
+    × Live (out_of w) l.lhs
+    × Live (out_of w) l.rhs
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc o
+        → Has sc l.lhs
+          × Has sc l.rhs
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+              → operand ρ' o
+                ≡ result m.space.floats l.op l.w (operand ρ' l.lhs) (operand ρ' l.rhs)))
+
+-- the same word as any splat whose operand a move brought from the lane
+abbrev pub SpreadsIf : Walk → Line → Reg → Option Line → Type 0
+SpreadsIf w l lane r =
+    (held : Reg)
+    → l.op ≡ LaneOp.Pick 0 0
+    → l.lhs ≡ Operand.Reg held
+    → Moved w held lane
+    → SameIf w l r
+
+abbrev pub WordIs : Walk → Width → Addr → Option Operand → Type 0
+WordIs w u a r =
+    (c : Class) × Finds (dom_of w) (table_of w) (Key.Load u a c w.version.nth) w.block r
+
+-- o is in scope where a is
+abbrev pub Under_scope : Walk → Operand → Operand → Type 0
+Under_scope w a o =
+    Live (out_of w) o
+    × ((fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w → Holding a fs sc → Holding o fs sc)
+
+-- a line wrote a
+abbrev pub Defined : Walk → Operand → Option Line → Type 0
+Defined w a Option.none = Unit {0}
+Defined w a (Option.some l) =
+    Under_scope w a l.lhs
+    × Under_scope w a l.rhs
+    × Wherever w (Holding a) (λ area ρ m.
+      operand ρ a ≡ result m.space.floats l.op l.w (operand ρ l.lhs) (operand ρ l.rhs))
+    × Anywhere w (Holding a)
+        λ area ρ m. operand ρ a ≡ result m.space.floats l.op l.w (operand ρ l.lhs) (operand ρ l.rhs)
+
+-- a shift of each lane of x by the count wrote a
+abbrev pub Unshifted : Walk → VectorOp → Width → Operand → Operand → Option Operand → Type 0
+Unshifted w op u a count Option.none = Unit {0}
+Unshifted w op u a count (Option.some x) =
+    Under_scope w a x
+    × Wherever w (Holding a) λ area ρ m.
+      operand ρ a ≡ result m.space.floats (LaneOp.Vector op) u (operand ρ x) (operand ρ count)
+
+-- the word with the top bit of each lane set
+abbrev pub top_bit : Width → ℕ
+top_bit u = units u * 2 ^ (bits (width u) - 1)
+
+-- a is o with the top bit of each lane flipped
+abbrev pub Compared : Walk → Width → Operand → Option Operand → Type 0
+Compared w u a Option.none = Unit {0}
+Compared w u a (Option.some o) =
+    Under_scope w a o
+    × Wherever w (Holding a) λ area ρ m.
+      operand ρ a ≡ result m.space.floats (LaneOp.Each BinOp.Xor) u (operand ρ o) (top_bit u)
+
+-- the operand holds this word
+abbrev pub IsWord : Walk → Operand → ℕ → Type 0
+IsWord w a n = Wherever w (Holding a) λ area ρ m. operand ρ a ≡ n
+
+abbrev pub IsLowMask : Walk → Operand → Type 0
+IsLowMask w a = (n : ℕ) × (bit_and n 0x0F0F_0F0F_0F0F_0F0F ≡ n) × IsWord w a n
+
+-- each byte of the word is below 16
+abbrev pub HasSmallBytes : Walk → Operand → Type 0
+HasSmallBytes w a = Wherever w (Holding a) λ area ρ m. AreSmall (operand ρ a)
+
+-- the line gives what a shift of bytes gives with the bits that both keep
+abbrev pub MaskedIs : Walk → Line → Option Masked → Type 0
+MaskedIs w l Option.none = Unit {0}
+MaskedIs w l (Option.some f) =
+    (f.bits < 2 ^ 64)
+    × Under_scope w l.lhs f.shift.lhs
+    × Live (out_of w) f.shift.lhs
+    × Wherever w (Both l.lhs l.rhs) λ area ρ m.
+      result m.space.floats l.op l.w (operand ρ l.lhs) (operand ρ l.rhs)
+      ≡ result m.space.floats f.shift.op f.shift.w (operand ρ f.shift.lhs) f.bits
+
+-- the line gives 0
+abbrev pub FindsZeros : Walk → Line → Type 0
+FindsZeros w l =
+    Wherever w (Both l.lhs l.rhs)
+      λ area ρ m. result m.space.floats l.op l.w (operand ρ l.lhs) (operand ρ l.rhs) ≡ 0
+
+-- low and high are the low and the high lanes of o, each beside 0, at this width
+abbrev pub Unzipped : Walk → Width → Operand → Operand → Option Operand → Type 0
+Unzipped w u low high Option.none = Unit {0}
+Unzipped w u low high (Option.some o) =
+    Under_scope w low o
+    × Wherever w (Both low high) λ area ρ m.
+      (operand ρ low ≡ result m.space.floats (LaneOp.Vector VectorOp.ZipLow) u (operand ρ o) 0)
+      × (operand ρ high ≡ result m.space.floats (LaneOp.Vector VectorOp.ZipHigh) u (operand ρ o) 0)
+
+-- the line shifts a whole word by a number
+abbrev pub Shifted : Line → VectorOp → Option ℕ → Type 0
+Shifted l op Option.none = Unit {0}
+Shifted l op (Option.some n) =
+    (l.op ≡ LaneOp.Vector op) × (l.w ≡ Width.W64) × (l.rhs ≡ Operand.Imm n)
+
+-- shifts of two words that leave n bytes of the first out, and so fit together
+pub record SlideBy (down up : Line) (n : ℕ) : Type 0 where
+  pub some : 0 < n
+  pub few : n < 8
+  pub by_down : Shifted down VectorOp.Shr (Option.some (n * 8))
+  pub by_up : Shifted up VectorOp.Shl (Option.some (64 - n * 8))
+
+-- the line that the shifts of two words make
+abbrev pub Slides : Line → Line → Option Line → Type 0
+Slides down up Option.none = Unit {0}
+Slides down up (Option.some l) =
+    (n : ℕ) × SlideBy down up n
+    × (l ≡ record { op = LaneOp.Slide n; w = Width.W64; lhs = down.lhs; rhs = up.lhs })
+
+-- the mask asks which of the two floats of each lane is less, and the line chooses by it
+abbrev pub Lesser : Walk → Operand → Operand → Operand → Option Line → Type 0
+Lesser w a x y Option.none = Unit {0}
+Lesser w a x y (Option.some l) =
+    (g : Bool) × (u : Width) × Floating u
+    × (l ≡ record { op = LaneOp.FloatChoose g; w = u; lhs = x; rhs = y })
+    × Wherever w (Holding a) λ area ρ m.
+      operand ρ a
+      ≡ result m.space.floats (LaneOp.FloatTest FloatCond.Lt) u (cond g (operand ρ y) (operand ρ x))
+          (cond g (operand ρ x) (operand ρ y))
+
+-- where the tables are told, the line gives what a select of the two words by the test gives
+abbrev pub Picks : Walk → Test → Operand → Operand → Option Line → Type 0
+Picks w t a b Option.none = Unit {0}
+Picks w t a b (Option.some l) =
+    (l.lhs ≡ a)
+    × (l.rhs ≡ b)
+    × Wherever w (Both a b)
+        λ area ρ m. lanes_word l area ρ m ≡ some (cond (test ρ t) (operand ρ a) (operand ρ b))
+
+-- the mask is the test of the order, read either way
+abbrev pub Orders : Walk → Operand → Option Order → Type 0
+Orders w a Option.none = Unit {0}
+Orders w a (Option.some o) =
+    Under_scope w a o.above
+    × Under_scope w a o.below
+    × Wherever w (Holding a) (λ area ρ m.
+      (operand ρ a
+        ≡ result m.space.floats (LaneOp.Test o.greater) o.w (operand ρ o.above) (operand ρ o.below))
+      × (operand ρ a
+          ≡ result m.space.floats (LaneOp.Test o.less) o.w (operand ρ o.below) (operand ρ o.above)))
+    × Ordering o.greater
+    × Ordering o.less

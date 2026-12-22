@@ -1,0 +1,1717 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The machine that interleaves a program's threads. See `Machine.antt` and `Thread.antt`.
+
+ghost {
+  from Rattle.interpreter.specs.Holding use
+    CanCall, CanInvoke, CanResume, Fits, Gives, Grows, IsSettled, Owns
+};
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+pub(crate) mod atomics;
+pub(crate) mod canon;
+pub(crate) mod clock;
+pub(crate) mod freeze;
+pub(crate) mod history;
+pub(crate) mod lazy_statics;
+pub(crate) mod memory;
+pub(crate) mod platform;
+pub(crate) mod statics;
+pub(crate) mod symbols;
+pub(crate) mod view;
+pub(crate) mod world;
+
+use crate::choices::{Choices, Script};
+use crate::machine::canon::{Canon, Digests};
+use crate::denotation::context::{Evaluator, or_abort};
+use crate::denotation::frame::{Frame, Invocation, Next};
+use crate::language::bytes::Byte;
+use crate::language::integer::Integer;
+use crate::language::value::{Callee, Pointer, Provenance, Value};
+use crate::machine::lazy_statics::LazyStatics;
+use crate::machine::view::{ThreadId, View};
+use crate::machine::world::{Spawned, World};
+use crate::outcome::{Fault, Outcome, require};
+use crate::program::Program;
+use crate::run::{BacktraceLine, Computation, Options, Run};
+use crate::types::Types;
+use crate::unwinding::{AT_THE_ROOT, InTailDrop, Known, PANIC_IN_MAIN, Panic, UnwindFacts};
+use base::ItemId;
+use layout::Concrete;
+use std::collections::{HashMap, HashSet};
+use limits::Limit;
+use mir::{AbortKind, Entry, IntTy, PackedDeclaration, Ty};
+use std::mem;
+use std::sync::Arc;
+
+#[derive(Drop)]
+#[partial]
+struct Thread<'a> {
+    /// The innermost comes last. A thread with none has ended.
+    frames: Vec<Frame<'a>>,
+    /// What it has seen. The history holds this during the thread's turn.
+    view: View,
+    /// In an unwind run, the panics in flight, the innermost last. A second is raised and caught
+    /// inside a destructor that a tail of the first runs.
+    panics: Vec<Panic>,
+    /// The payload of the panic that `attempt` stopped last, until `caught` takes it.
+    caught: Option<(Value, Value)>,
+    /// Where and why the search of a panic stopped at a barrier, which aborted the run.
+    barrier: Option<String>,
+}
+
+/// A state of a machine, without its table of types, which the machine keeps for every state that
+/// it is given back. Unchanged threads and blocks are `Arc`-shared across snapshots.
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Snapshot<'a> {
+    world: World,
+    threads: Vec<Arc<Thread<'a>>>,
+    steps_left: u64,
+}
+
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Machine<'a> {
+    program: &'a Program,
+    evaluator: Evaluator<'a>,
+    threads: Vec<Thread<'a>>,
+    /// Threads borrowed from a restored snapshot until stepped, so unchanged threads are neither
+    /// duplicated on restore nor copied back into the next snapshot.
+    frozen: Vec<Option<Arc<Thread<'a>>>>,
+    steps_left: u64,
+    max_call_depth: usize,
+    has_inputs: bool,
+    /// When profiling, how many statements each function ran in steps, by its name.
+    profile: Option<HashMap<&'a str, u64>>,
+    /// How many visible operations a reduced step ran after its first with no call between them
+    /// to end the step at, which the reduction's step shape doesn't allow.
+    missed_boundaries: u64,
+}
+
+/// Danger's runtime: its calls are each one visible operation of an exploration.
+const DANGER: &str = "std::danger::";
+
+/// Model-only `aux` state and peeks: `Aux::with` releases its mutex before returning, so it never
+/// splits a step or holds a lock across step boundaries.
+const DANGER_AUX: &str = "std::danger_aux::";
+
+/// How a step of a lowered Danger model merges operations; see `Machine::run_step`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reduction {
+    /// Every `std::danger` call starts a step, and a step ends after its first visible operation.
+    None,
+    /// Steps take the shape `(R|N) L*` of Danger's `proofs/src/Reduction.antt`: one operation,
+    /// then left movers, here unlocks and the process's own work.
+    LeftMovers,
+    /// As `LeftMovers`, but an unlock is an operation, since a lock taken and released in one
+    /// step can hide a weakly fair process's starvation (Danger's `proofs/src/Lassos.antt`).
+    LeftMoversButUnlocks,
+}
+
+/// What a call into `std::danger` is to a reduced step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// One operation another process sees or waits on, and the only one of its step: a model
+    /// build's `operation`, a send to a FIFO mailbox, a receive, a lock, a gate, finishing, a
+    /// spin, or reading the model.
+    Operation,
+    /// `model::leave`, which a model build calls just before a mailbox, lock or gate operation:
+    /// it starts that operation's step without being an operation itself.
+    Opens,
+    /// A left mover, which joins the step before it, and after which the step takes no
+    /// operation: an unlock.
+    Moves,
+    /// Nothing another process sees, such as `Pid::new`, `choose` or a held lock's data.
+    Local,
+}
+
+impl Reduction {
+    /// What a call into the `std::danger` function with this path is to a step.
+    pub(crate) fn kind(self, function: &str) -> Kind {
+        let last = function.rsplit("::").next().unwrap_or(function);
+        match last.split('#').next().unwrap_or(last) {
+            "operation" | "send" | "receive" | "lock" | "wait" | "open" | "is_open" | "finish"
+            | "is_at" | "is_done" | "variable" => Kind::Operation,
+            "leave" => Kind::Opens,
+            "drop" if self == Reduction::LeftMoversButUnlocks => Kind::Operation,
+            "drop" => Kind::Moves,
+            _ => Kind::Local,
+        }
+    }
+}
+
+impl<'a> Machine<'a> {
+    pub(crate) fn new(program: &'a Program, options: &Options, steps: u64) -> Self
+        ensures { result.threads ≡ [] }
+    {
+        Machine {
+            program,
+            evaluator: Evaluator {
+                types: Types::new(program.items(), options.limits.max_interpreted_elements),
+                program,
+                world: World::new(options),
+                decoded: 0,
+            },
+            threads: Vec::new(),
+            frozen: Vec::new(),
+            steps_left: steps,
+            max_call_depth: options.limits.max_interpreted_call_depth,
+            has_inputs: options.has_inputs,
+            profile: None,
+            missed_boundaries: 0,
+        }
+    }
+
+    pub(crate) fn run(mut self, entry: ItemId, arguments: &[u128]) -> Run
+        requires { self.threads ≡ [] }
+    {
+        let outcome = self.run_to_end(entry, arguments);
+        self.report(outcome)
+    }
+
+    pub(crate) fn compute(
+        mut self,
+        entry: ItemId,
+        id: ItemId,
+        writable: bool,
+        statics: &mut LazyStatics,
+    ) -> Computation
+        requires { self.threads ≡ [] }
+    {
+        let steps = self.steps_left;
+        self.evaluator.world.is_computing = true;
+        mem::swap(statics, &mut self.evaluator.world.memory.lazy);
+        let value = self.run_and_freeze(entry, id, writable);
+        mem::swap(statics, &mut self.evaluator.world.memory.lazy);
+        Computation {
+            value,
+            steps: steps.saturating_sub(self.steps_left),
+            calls: self.calls(),
+            has_chosen_nan: self.evaluator.world.choices.has_chosen_nan,
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(thread) = self.threads.get(self.evaluator.world.me) {
+            for frame in thread
+                .frames
+                .iter()
+                .rev()
+                .take(limits::MAX_BACKTRACE_FRAMES)
+            {
+                names.push(String::from(frame.name()));
+            }
+        }
+        names
+    }
+
+    fn run_and_freeze(
+        &mut self,
+        entry: ItemId,
+        id: ItemId,
+        writable: bool,
+    ) -> Result<PackedDeclaration, Outcome>
+        requires { self.old.threads ≡ [] }
+    {
+        let outcome = self.run_to_end(entry, &[]);
+        if let Some(limit) = self.limit_reached(outcome, Limit::ConstantSteps) {
+            return Err(Outcome::Reached(limit));
+        }
+        let value = self.evaluator.types.take_returned().ok_or(outcome)?;
+        let ty = self.first_call(entry, &[])?.result;
+
+        // A `const` block that each use runs again is computed as `[block; 0]`, so freezing can't see
+        // a pointer to its temporary.
+        require(
+            self.evaluator.world.omits_temporary != Some(ty),
+            Fault::UseAfterFree,
+        )?;
+
+        let (_, source) = self.program.function(entry)?;
+        freeze::freeze(&mut self.evaluator, id, writable, &source, ty, &value)
+    }
+
+    fn run_to_end(&mut self, entry: ItemId, arguments: &[u128]) -> Outcome
+        requires { self.old.threads ≡ [] }
+    {
+        let mut state = self.start(entry, arguments);
+        loop {
+            match state {
+                Ok(()) => state = self.take_turn(),
+                Err(outcome) => return outcome,
+            }
+        }
+    }
+
+    fn start<level l>(&mut self, entry: ItemId, arguments: &[u128]) -> Result<(), Outcome>
+        logic l
+        requires { self.old.threads ≡ [] }
+        ensures { OnOk result (All ((CanResume {l}) self.new.evaluator.types) self.new.threads) }
+    {
+        if self.has_inputs {
+            self.evaluator.world.add_empty_inputs()?;
+        }
+
+        let statics = if self.evaluator.world.is_computing {
+            Vec::new()
+        } else {
+            self.program.statics()
+        };
+        for item in statics.iter() {
+            self.evaluator.place_static(item)?;
+        }
+        for item in statics {
+            self.evaluator.initialize_static(item)?;
+        }
+
+        let invocation = self.first_call(entry, arguments)?;
+        self.add_thread(invocation, View::default())
+    }
+
+    /// The call that passes these bits at the entry's own types.
+    fn first_call<level l>(&mut self, entry: ItemId, bits: &[u128]) -> Result<Invocation, Outcome>
+        logic l
+        ensures {
+            (self.new.threads ≡ self.old.threads)
+            × (Gives {l}) self.old.evaluator.types self.new.evaluator.types
+                (λ known it. (CanInvoke {l}) known it × (Owns {l}) known it.result)
+                result
+        }
+    {
+        let (_, function) = self.program.function(entry)?;
+        let context = self
+            .evaluator
+            .item_context(function.generics.terms.clone())?;
+        require(
+            function.parameters.len() == bits.len(),
+            Fault::WrongArguments,
+        )?;
+
+        let mut arguments = Vec::new();
+        for (ty, bits) in function.parameters.clone().zip(bits) {
+            arguments.push(self.evaluator.scalar_value(context.concrete(ty)?, *bits)?);
+        }
+
+        let callee = Callee {
+            id: entry,
+            generic_args: Vec::new(),
+        };
+        Ok(Invocation {
+            callee,
+            arguments,
+            result: context.concrete(function.result)?,
+        })
+    }
+
+    fn add_thread<level l>(&mut self, invocation: Invocation, view: View) -> Result<(), Outcome>
+        logic l
+        requires {
+            All ((CanResume {l}) self.old.evaluator.types) self.old.threads
+            × (CanInvoke {l}) self.old.evaluator.types invocation
+        }
+        ensures main { length self.old.threads ≤ length self.new.threads }
+        ensures holds {
+            OnOk result (All ((CanResume {l}) self.new.evaluator.types) self.new.threads)
+        }
+    {
+        let mut thread = Thread::new(view);
+        thread.call(self.program, &mut self.evaluator, invocation)?;
+        self.threads.push(thread);
+        Ok(())
+    }
+
+    /// Any thread that hasn't ended, even one that is asleep.
+    fn choose_thread(&mut self) -> Result<ThreadId, Outcome>
+        ensures main { IfOk result (λ id. id < length self.new.threads) }
+        ensures holds {
+            (self.new.threads ≡ self.old.threads)
+            × (self.new.evaluator.types ≡ self.old.evaluator.types)
+        }
+    {
+        let mut alive = Vec::new();
+        for id in 0..self.threads.len() {
+            if !self.threads[id].frames.is_empty() {
+                alive.push(id);
+            }
+        }
+
+        let world = &mut self.evaluator.world;
+        if alive.len() <= world.blocked_count() {
+            return Err(Outcome::Deadlocked);
+        }
+        if alive.len() <= world.sleepers.len() {
+            world.skip_to_first_deadline();
+        }
+        Ok(alive[world.choices.below(alive.len())])
+    }
+
+    /// Runs one thread for a while. Short turns interleave finely, and long ones let a thread get
+    /// far ahead.
+    fn take_turn<level l>(&mut self) -> Result<(), Outcome>
+        logic l
+        requires { All ((CanResume {l}) self.old.evaluator.types) self.old.threads }
+        ensures { OnOk result (All ((CanResume {l}) self.new.evaluator.types) self.new.threads) }
+    {
+        let me = self.choose_thread()?;
+        self.evaluator.world.switch_to(me);
+
+        let choices = &mut self.evaluator.world.choices;
+        let longest = if choices.one_in(4) {
+            limits::LONG_TURN_STEPS
+        } else {
+            limits::SHORT_TURN_STEPS
+        };
+        let length = choices.below(longest) + 1;
+        self.evaluator.world.pass_steps(length);
+
+        self.swap_view(me);
+        for _ in 0..length {
+            let thread = &mut self.threads[me];
+            if thread.frames.is_empty() || self.evaluator.world.is_asleep(me) {
+                break;
+            }
+            self.steps_left = self.steps_left.checked_sub(1).ok_or(Outcome::OutOfSteps)?;
+            thread.step(self.program, &mut self.evaluator, self.max_call_depth)?;
+
+            if let Some(spawned) = self.evaluator.types.take_spawned() {
+                self.start_spawned(spawned)?;
+            }
+        }
+        self.swap_view(me);
+        Ok(())
+    }
+
+    fn swap_view<level l>(&mut self, id: ThreadId)
+        logic l
+        requires given { id < length self.old.threads }
+        requires holds { All ((CanResume {l}) self.old.evaluator.types) self.old.threads }
+        ensures main { length self.old.threads ≤ length self.new.threads }
+        ensures holds { All ((CanResume {l}) self.new.evaluator.types) self.new.threads }
+    {
+        let view = &mut self.threads[id].view;
+        self.evaluator.world.history.swap_view(view);
+    }
+
+    /// A thread's function takes one pointer and returns `()`.
+    fn start_spawned<level l>(&mut self, spawned: Spawned) -> Result<(), Outcome>
+        logic l
+        requires {
+            All ((CanResume {l}) self.old.evaluator.types) self.old.threads
+            × (CanCall {l}) self.old.evaluator.types spawned.callee
+        }
+        ensures main { length self.old.threads ≤ length self.new.threads }
+        ensures holds {
+            OnOk result (All ((CanResume {l}) self.new.evaluator.types) self.new.threads)
+        }
+    {
+        let invocation = Invocation {
+            callee: spawned.callee,
+            arguments: vec![Value::Pointer(spawned.argument)],
+            result: Concrete::scalar(Ty::Unit),
+        };
+        self.add_thread(invocation, spawned.view)
+    }
+
+    /// Makes every choice that an exploration enumerates come from the script.
+    pub(crate) fn follow(&mut self, picks: Vec<u32>, is_sequential: bool) {
+        self.evaluator.world.choices.script = Some(Script {
+            picks,
+            counts: Vec::new(),
+            is_sequential,
+            is_judging: false,
+            has_diverged: false,
+            last_stale: None,
+        });
+    }
+
+    pub(crate) fn script(&self) -> Option<&Script> {
+        self.evaluator.world.choices.script.as_ref()
+    }
+
+    pub(crate) fn take_script(&mut self) -> Option<Script> {
+        self.evaluator.world.choices.script.take()
+    }
+
+    fn thread_ref(&self, id: ThreadId) -> Option<&Thread<'a>> {
+        if let Some(Some(shared)) = self.frozen.get(id) {
+            return Some(shared);
+        }
+        self.threads.get(id)
+    }
+
+    fn thaw(&mut self, id: ThreadId) -> Result<(), Outcome> {
+        let shared = match self.frozen.get_mut(id) {
+            Some(slot) => slot.take(),
+            None => None,
+        };
+        if let Some(shared) = shared {
+            let copy = duplicate_thread(&shared, &mut self.evaluator)?;
+            if let Some(slot) = self.threads.get_mut(id) {
+                *slot = copy;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn picks_made(&self) -> usize {
+        self.evaluator.world.choices.picks_made()
+    }
+
+    pub(crate) fn pick_thread(&mut self, count: usize) -> usize
+        requires { 0 < count }
+        ensures { result < count }
+    {
+        self.evaluator.world.choices.pick_thread(count)
+    }
+
+    /// Starts the program, and runs nothing past the statics.
+    pub(crate) fn begin(&mut self, entry: ItemId) -> Result<(), Outcome>
+        requires { self.old.threads ≡ [] }
+    {
+        self.start(entry, &[])
+    }
+
+    pub(crate) fn alive_count(&self) -> usize {
+        (0..self.threads.len())
+            .filter(|&id| self.thread_ref(id).is_some_and(|thread| !thread.frames.is_empty()))
+            .count()
+    }
+
+    /// The threads that can take a step: those that haven't ended and aren't asleep with no timeout.
+    /// One asleep with a timeout can take a step, in which its time is up.
+    pub(crate) fn runnable(&self) -> Vec<ThreadId> {
+        let world = &self.evaluator.world;
+        let mut found = Vec::new();
+        for id in 0..self.threads.len() {
+            let is_blocked = world
+                .sleepers
+                .iter()
+                .any(|sleeper| sleeper.thread == id && sleeper.deadline.is_none());
+            if self.thread_ref(id).is_some_and(|thread| !thread.frames.is_empty()) && !is_blocked {
+                found.push(id);
+            }
+        }
+        found
+    }
+
+    /// Runs a thread until it has done what another thread can see, or blocks, or ends. With
+    /// `is_fine`, a plain access to memory after the first spawn also ends the step. Once a call
+    /// into one of the `splitting` paths has done something visible, the step ends where the next
+    /// such call starts, so a lock taken and released through them never shares one step. Then
+    /// the history drops what no live thread can read or race with again, leaving `main` out
+    /// when `ignores_main`: a lowered Danger model's `main` only spawns its processes, joins them
+    /// and waits on gates, so an older write it could still find would only hold it back.
+    pub(crate) fn take_step(
+        &mut self,
+        me: ThreadId,
+        is_fine: bool,
+        splitting: &[String],
+        opaque: &[String],
+        reduction: Reduction,
+        budget: u64,
+        ignores_main: bool,
+    ) -> Result<(), Outcome>
+        requires { me < length self.old.threads }
+    {
+        self.thaw(me)?;
+        let world = &mut self.evaluator.world;
+        world.me = me;
+        world.sleepers.retain(|sleeper| sleeper.thread != me);
+        world.received = None;
+        world.step_reads.clear();
+        world.step_writes.clear();
+        world.step_dirty = false;
+        self.swap_view(me);
+        let ended = self.run_step(me, is_fine, splitting, opaque, reduction, budget, ignores_main);
+        self.evaluator.world.choices.is_opaque_step = false;
+        self.swap_view(me);
+        let takes_latest = self.evaluator.world.choices.takes_latest();
+        let mut views: Vec<&View> = Vec::with_capacity(self.threads.len());
+        for id in 0..self.threads.len() {
+            if ignores_main && id == 0 {
+                continue;
+            }
+            let thread = match self.frozen.get(id).and_then(|slot| slot.as_ref()) {
+                Some(shared) => Some(&**shared),
+                None => self.threads.get(id),
+            };
+            if let Some(thread) = thread
+                && !thread.frames.is_empty()
+            {
+                views.push(&thread.view);
+            }
+        }
+        self.evaluator.world.history.prune(&views, takes_latest);
+        ended
+    }
+
+    /// Runs the thread until it does something visible, outside the `opaque` paths, or blocks.
+    /// A call into `std::danger`, Danger's mailboxes, locks and gates, is one visible operation:
+    /// the step ends where it starts, and the next runs the whole call, unless it blocks.
+    ///
+    /// With a `reduction`, a step is instead one operation and the left movers after it, as
+    /// Danger's `proofs/src/Reduction.antt` coarsens a run: a `std::danger` call that is no
+    /// operation by `Reduction::kind` joins the step, and the step ends where the next operation
+    /// starts, a call into `std::danger` or a visible intrinsic outside the `opaque` paths.
+    fn run_step(
+        &mut self,
+        me: ThreadId,
+        is_fine: bool,
+        splitting: &[String],
+        opaque: &[String],
+        reduction: Reduction,
+        budget: u64,
+        ignores_main: bool,
+    ) -> Result<(), Outcome> {
+        let mut is_main = ignores_main && me == 0 && !self.is_in_wait_for(me);
+        let mut seen = self.visible(is_fine);
+        let mut has_acted = false;
+        let mut has_moved_opaquely = false;
+        let mut was_opaque = false;
+        let mut left = budget;
+        let mut step_missed = 0u64;
+        let mut is_in_danger = self.is_in_danger(me);
+        let mut is_in_danger_opaque = self.is_in_danger_opaque(me);
+        let mut is_in_danger_aux = self.is_in_danger_aux(me);
+        let mut is_in_opaque = self.is_inside(me, opaque);
+        let mut is_in_splitting = self.is_inside(me, splitting);
+        let mut is_finishing =
+            ignores_main && me != 0 && is_in_danger && self.danger_call(me).ends_with("::finish");
+        if is_in_danger && reduction != Reduction::None {
+            has_acted = matches!(reduction.kind(self.danger_call(me)), Kind::Operation | Kind::Moves);
+        }
+        let mut has_run = false;
+        loop {
+            let Some(thread) = self.threads.get_mut(me) else {
+                return Ok(());
+            };
+            if thread.frames.is_empty() || self.evaluator.world.is_asleep(me) {
+                return Ok(());
+            }
+            if !is_main
+                && !is_finishing
+                && reduction != Reduction::None
+                && has_acted
+                && !is_in_danger
+                && !is_in_danger_aux
+                && !is_in_opaque
+                && thread.frames.last().is_some_and(|frame| frame.next_is_visible())
+            {
+                return Ok(());
+            }
+            left = left.checked_sub(1).ok_or(Outcome::OutOfSteps)?;
+            self.steps_left = self.steps_left.checked_sub(1).ok_or(Outcome::OutOfSteps)?;
+            if let (Some(profile), Some(frame)) = (&mut self.profile, thread.frames.last()) {
+                let count = profile.entry(frame.name()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            let depth = thread.frames.len();
+            let top = thread.frames.last().map_or(0, |frame| frame.name().as_ptr().addr());
+            self.evaluator.world.choices.is_opaque_step =
+                is_in_opaque || is_in_danger_aux || is_in_danger_opaque || is_main || is_finishing;
+            thread.step(self.program, &mut self.evaluator, self.max_call_depth)?;
+            if let Some(spawned) = self.evaluator.types.take_spawned() {
+                self.evaluator.world.step_dirty = true;
+                self.start_spawned(spawned)?;
+            }
+            if is_in_danger_aux || is_in_danger_opaque {
+                self.evaluator.world.step_dirty = true;
+            }
+            let frames_changed = self.threads.get(me).is_some_and(|found| {
+                found.frames.len() != depth
+                    || found.frames.last().map_or(0, |frame| frame.name().as_ptr().addr()) != top
+            });
+            let was_in_danger = is_in_danger;
+            if frames_changed {
+                is_in_danger = self.is_in_danger(me);
+                is_in_danger_opaque = self.is_in_danger_opaque(me);
+                is_in_danger_aux = self.is_in_danger_aux(me);
+                is_in_opaque = self.is_inside(me, opaque);
+                is_in_splitting = self.is_inside(me, splitting);
+                is_main = ignores_main && me == 0 && !self.is_in_wait_for(me);
+                if ignores_main && me != 0 && is_in_danger && !has_acted && self.danger_call(me).ends_with("::finish") {
+                    is_finishing = true;
+                }
+            }
+            let is_moving_left =
+                reduction == Reduction::None && !is_fine && splitting.is_empty() && self.is_moving_left_in_tail(me);
+            if !is_main && !is_finishing && !is_moving_left {
+                if reduction == Reduction::None {
+                    if is_in_danger && !was_in_danger && has_run {
+                        return Ok(());
+                    }
+                } else if is_in_danger && !was_in_danger {
+                    match reduction.kind(self.danger_call(me)) {
+                        Kind::Operation | Kind::Opens if has_acted => return Ok(()),
+                        Kind::Operation | Kind::Moves => has_acted = true,
+                        Kind::Opens | Kind::Local => {}
+                    }
+                }
+            }
+            has_run = true;
+            let now_visible = self.visible(is_fine);
+            if is_main || is_finishing || is_moving_left {
+                seen = now_visible;
+            } else if now_visible != seen {
+                let is_hidden = is_in_danger || is_in_danger_aux || is_in_opaque;
+                if !is_hidden && reduction == Reduction::None {
+                    return Ok(());
+                }
+                if !is_hidden {
+                    if has_acted {
+                        step_missed = step_missed.saturating_add(1);
+                        self.missed_boundaries = self.missed_boundaries.max(step_missed);
+                    }
+                    has_acted = true;
+                }
+                if !is_in_danger && !is_in_danger_aux && !has_moved_opaquely && is_in_splitting {
+                    has_moved_opaquely = true;
+                    was_opaque = true;
+                }
+                seen = now_visible;
+            } else if has_moved_opaquely && !is_in_danger && !is_in_danger_aux {
+                if is_in_splitting && !was_opaque {
+                    return Ok(());
+                }
+                was_opaque = is_in_splitting;
+            }
+        }
+    }
+
+    fn is_in_wait_for(&self, thread: ThreadId) -> bool {
+        let Some(found) = self.threads.get(thread) else {
+            return false;
+        };
+        found
+            .frames
+            .iter()
+            .any(|frame| frame.name().starts_with("std::thread::wait_for"))
+    }
+
+    /// Whether the thread's innermost function outside `core` has a path that starts with one of
+    /// these. Code that an opaque crate calls back, such as a `Drop` or a closure, is the
+    /// innermost such function while it runs, so its own operations stay visible.
+    fn is_inside(&self, thread: ThreadId, paths: &[String]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(found) = self.threads.get(thread) else {
+            return false;
+        };
+        let innermost = found
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| !frame.name().starts_with("core::"));
+        match innermost {
+            Some(frame) => paths.iter().any(|path| frame.name().starts_with(path.as_str())),
+            None => false,
+        }
+    }
+
+    /// The outermost `std::danger` function the thread is in.
+    fn danger_call(&self, thread: ThreadId) -> &str {
+        self.threads
+            .get(thread)
+            .and_then(|found| found.frames.iter().map(|frame| frame.name()).find(|name| name.starts_with(DANGER)))
+            .unwrap_or("")
+    }
+
+    /// Whether the thread is inside a call into `std::danger`.
+    fn is_in_danger(&self, thread: ThreadId) -> bool {
+        self.threads.get(thread).is_some_and(|found| {
+            found.frames.iter().any(|frame| frame.name().starts_with(DANGER))
+        })
+    }
+
+    /// Whether the thread is inside a `std::danger` call other than the transparent
+    /// `std::danger::model::operation` wrapper (e.g. mailboxes, locks, gates, `finish`).
+    fn is_in_danger_opaque(&self, thread: ThreadId) -> bool {
+        self.threads.get(thread).is_some_and(|found| {
+            found
+                .frames
+                .iter()
+                .any(|frame| frame.name().starts_with(DANGER) && !frame.name().ends_with("::operation"))
+        })
+    }
+
+    /// Whether the thread is inside a call into `std::danger_aux`.
+    fn is_in_danger_aux(&self, thread: ThreadId) -> bool {
+        self.threads.get(thread).is_some_and(|found| {
+            found.frames.iter().any(|frame| frame.name().starts_with(DANGER_AUX))
+        })
+    }
+
+    fn visible(&self, is_fine: bool) -> u64 {
+        let world = &self.evaluator.world;
+        if is_fine {
+            world.events.wrapping_add(world.touches)
+        } else {
+            world.events
+        }
+    }
+
+    /// A hash of the state that doesn't depend on addresses, ids or how often things happened.
+    /// With `has_previous`, it tells apart which thread stepped last, which a bound on
+    /// preemptions needs.
+    pub(crate) fn fingerprint(&self, digests: &mut Digests, has_previous: bool) -> u64 {
+        let mut views: Vec<&View> = Vec::with_capacity(self.threads.len());
+        for id in 0..self.threads.len() {
+            if let Some(thread) = self.thread_ref(id)
+                && !thread.frames.is_empty()
+            {
+                views.push(&thread.view);
+            }
+        }
+        let mut canon = Canon::new(&self.evaluator.types, &self.evaluator.world, digests, &views);
+        if has_previous {
+            canon.word(self.evaluator.world.previous.map_or(u64::MAX, |thread| thread as u64));
+        }
+        canon.word(self.threads.len() as u64);
+        for id in 0..self.threads.len() {
+            let Some(thread) = self.thread_ref(id) else {
+                canon.word(0);
+                continue;
+            };
+            canon.word(thread.frames.len() as u64);
+            if thread.frames.is_empty() {
+                continue;
+            }
+            for frame in thread.frames.iter() {
+                canon.frame(frame);
+            }
+            canon.word(thread.panics.len() as u64);
+            for panic in thread.panics.iter() {
+                canon.value(&panic.data);
+                canon.value(&panic.table);
+                canon.word(panic.catcher as u64);
+                canon.word(panic.landing.map_or(u64::MAX, |depth| depth as u64));
+            }
+            match &thread.caught {
+                Some((data, table)) => {
+                    canon.word(1);
+                    canon.value(data);
+                    canon.value(table);
+                }
+                None => canon.word(0),
+            }
+            canon.view(&thread.view);
+        }
+        canon.finish(self.threads.len())
+    }
+
+    /// Runs a predicate to its end on a thread of its own, which no other thread sees. It reads the
+    /// latest write of each atomic and records no access, so the machine is fit only to be dropped.
+    pub(crate) fn judge(
+        &mut self,
+        predicate: ItemId,
+        state: Option<ItemId>,
+        budget: u64,
+    ) -> Result<bool, Outcome> {
+        self.start_judging();
+        let invocation = self.state_call(predicate, state)?;
+        let value = self.evaluate(invocation, budget)?;
+        Ok(matches!(value, Value::Bool(true)))
+    }
+
+    /// The text a function that takes nothing gives as an `Option<&str>`, as
+    /// `std::danger::model::violated` names a false invariant. Like `judge`, it leaves the machine
+    /// fit only to be dropped or judged again.
+    pub(crate) fn judge_name(&mut self, function: ItemId, budget: u64) -> Result<Option<String>, Outcome> {
+        self.start_judging();
+        let invocation = self.state_call(function, None)?;
+        let value = self.evaluate(invocation, budget)?;
+        let mut leaves = Vec::new();
+        leaves_of(&value, &mut leaves);
+        let (Some(Value::Pointer(start)), Some(Value::Int(_, length))) = (leaves.first(), leaves.get(1)) else {
+            return Ok(None);
+        };
+        let length = length.clone().to_u64().ok_or(Fault::WrongResult)?;
+        let bytes = self.evaluator.world.load(*start, length, 1)?;
+        let mut text = Vec::new();
+        for byte in bytes.iter() {
+            text.push(byte.clone().number()?);
+        }
+        Ok(Some(String::from_utf8(text).map_err(|_| Fault::WrongResult)?))
+    }
+
+    /// The bytes of what a refinement's mapping gives in this state: either plain data (no
+    /// pointer) or a `(ptr: *const u8, len: u64)` `SpecImage` whose pointed-to bytes have no
+    /// provenance, so that two states' images are equal exactly when their bytes are. Like
+    /// `judge`, it leaves the machine fit only to be dropped or judged again.
+    pub(crate) fn image(&mut self, map: ItemId, state: Option<ItemId>, budget: u64) -> Result<Vec<Byte>, Outcome> {
+        self.start_judging();
+        let invocation = self.state_call(map, state)?;
+        let ty = invocation.result;
+        let value = self.evaluate(invocation, budget)?;
+        let mut leaves = Vec::new();
+        leaves_of(&value, &mut leaves);
+        if let (Some(Value::Pointer(start)), Some(Value::Int(_, length))) = (leaves.first(), leaves.get(1))
+            && leaves.len() == 2
+        {
+            let length = length.clone().to_u64().ok_or(Fault::WrongResult)?;
+            let loaded = if length == 0 {
+                Vec::new()
+            } else {
+                self.evaluator.world.load(*start, length, 1)?
+            };
+            require(
+                loaded.iter().all(|byte| byte.provenance() == Provenance::None),
+                Fault::WrongResult,
+            )?;
+            return Ok(loaded);
+        }
+        let bytes = self.evaluator.encode(ty, &value)?;
+        if bytes.iter().all(|byte| byte.provenance() == Provenance::None) {
+            return Ok(bytes);
+        }
+        Err(Outcome::Faulted(Fault::WrongResult))
+    }
+
+    /// Whether a predicate over images holds: each image is put in a block of its own and the
+    /// predicate is given a reference to each (`init(&a)` / `next(&a, &b)`), or `(ptr, len)` pairs
+    /// when the predicate takes twice as many parameters (`SpecImage` byte slices).
+    pub(crate) fn judge_images(&mut self, predicate: ItemId, images: &[&[Byte]], budget: u64) -> Result<bool, Outcome> {
+        self.start_judging();
+        let wants_len = self
+            .program
+            .function(predicate)
+            .ok()
+            .is_some_and(|(_, function)| function.parameters.len() == images.len() * 2);
+        let mut arguments = Vec::new();
+        for image in images {
+            let pointer = self
+                .evaluator
+                .world
+                .allocate_stack(image.len().max(1) as u64, 16)
+                .ok_or(Outcome::Aborted(AbortKind::StackOverflow))?;
+            if !image.is_empty() {
+                self.evaluator.world.store(pointer, 1, image)?;
+            }
+            arguments.push(Value::Pointer(pointer));
+            if wants_len {
+                arguments.push(Value::Int(IntTy::U64, Integer::natural(image.len() as u64)));
+            }
+        }
+        let invocation = self.call_with(predicate, arguments)?;
+        let value = self.evaluate(invocation, budget)?;
+        Ok(matches!(value, Value::Bool(true)))
+    }
+
+    fn start_judging(&mut self) {
+        self.evaluator.world.history.is_judging = true;
+        if let Some(script) = &mut self.evaluator.world.choices.script {
+            script.is_judging = true;
+        }
+    }
+
+    /// A call of a function that takes nothing, or a reference to the static `state`.
+    fn state_call(&mut self, entry: ItemId, state: Option<ItemId>) -> Result<Invocation, Outcome> {
+        match state {
+            None => self.first_call(entry, &[]),
+            Some(id) => {
+                let pointer = self.evaluator.world.find_static(id)?;
+                self.call_with(entry, vec![Value::Pointer(pointer)])
+            }
+        }
+    }
+
+    /// Runs a call to its end on a thread of its own, which no other thread sees, and gives what it
+    /// returns.
+    fn evaluate(&mut self, invocation: Invocation, budget: u64) -> Result<Value, Outcome> {
+        let mut thread = Thread::new(View::default());
+        thread.call(self.program, &mut self.evaluator, invocation)?;
+        self.evaluator.world.me = self.threads.len();
+        self.evaluator.world.history.swap_view(&mut thread.view);
+
+        let mut left = budget;
+        loop {
+            left = left.checked_sub(1).ok_or(Outcome::OutOfSteps)?;
+            if thread.frames.len() > 1 {
+                thread.step(self.program, &mut self.evaluator, self.max_call_depth)?;
+            } else {
+                let Some(frame) = thread.frames.last_mut() else {
+                    return Err(Outcome::Faulted(Fault::MissingReturn));
+                };
+                match frame.step(&mut self.evaluator)? {
+                    Next::Continue => {}
+                    Next::Call(invocation) => {
+                        thread.call(self.program, &mut self.evaluator, invocation)?
+                    }
+                    Next::Return(value) => return Ok(value),
+                }
+            }
+            self.evaluator.types.take_spawned();
+        }
+    }
+
+    /// A call of a function that takes these values, as they are.
+    fn call_with(&mut self, entry: ItemId, arguments: Vec<Value>) -> Result<Invocation, Outcome> {
+        let (_, function) = self.program.function(entry)?;
+        let context = self
+            .evaluator
+            .item_context(function.generics.terms.clone())?;
+        require(
+            function.parameters.len() == arguments.len(),
+            Fault::WrongArguments,
+        )?;
+        Ok(Invocation {
+            callee: Callee {
+                id: entry,
+                generic_args: Vec::new(),
+            },
+            arguments,
+            result: context.concrete(function.result)?,
+        })
+    }
+
+    /// The `proc` a thread runs, as Danger names it: `NAME[k]` for the `k`th thread, in the order
+    /// they were spawned, with a function named `proc_NAME` on its stack. A thread that has ended
+    /// has no stack, so once one of a proc's threads ends, the later ones' `k` counts down.
+    pub(crate) fn proc_of(&self, thread: ThreadId) -> Option<String> {
+        let name = self.proc_name(thread)?;
+        let earlier = (0..thread).filter(|other| self.proc_name(*other).as_deref() == Some(&name)).count();
+        Some(format!("{name}[{earlier}]"))
+    }
+
+    /// How many picks had been made when an atomic access last took a write older than the latest.
+    pub(crate) fn last_stale(&self) -> Option<usize> {
+        self.script().and_then(|script| script.last_stale)
+    }
+
+    /// What snapshots hold, counting what they share once: the bytes of chunks and of chunk tables,
+    /// and summed over the snapshots, their history's lines, accesses, messages and messages'
+    /// bytes, and their threads' frames.
+    pub(crate) fn census<'s>(snapshots: impl Iterator<Item = &'s Snapshot<'a>> + Drop) -> String
+    where
+        'a: 's,
+    {
+        let mut blocks = HashSet::new();
+        let mut chunks = HashSet::new();
+        let mut bytes = [0usize; 2];
+        let mut history = [0usize; 4];
+        let mut frames = 0usize;
+        let mut count = 0usize;
+        for snapshot in snapshots {
+            count = count.saturating_add(1);
+            let (chunk_bytes, table_bytes) = snapshot.world.memory.blocks.census(&mut blocks, &mut chunks);
+            bytes[0] = bytes[0].saturating_add(chunk_bytes);
+            bytes[1] = bytes[1].saturating_add(table_bytes);
+            for (total, more) in history.iter_mut().zip(snapshot.world.history.census()) {
+                *total = total.saturating_add(more);
+            }
+            frames = frames.saturating_add(snapshot.threads.iter().map(|thread| thread.frames.len()).sum::<usize>());
+        }
+        format!(
+            "{count} snapshots hold {} KB of chunks in {} blocks and {} KB of chunk tables; summed, their \
+             histories hold {} lines, {} accesses and {} messages of {} KB, and their threads {frames} frames",
+            bytes[0] / 1024,
+            blocks.len(),
+            bytes[1] / 1024,
+            history[0],
+            history[1],
+            history[2],
+            history[3] / 1024
+        )
+    }
+
+    /// Starts counting the statements each function runs in steps.
+    pub(crate) fn start_profile(&mut self) {
+        if self.profile.is_none() {
+            self.profile = Some(HashMap::new());
+        }
+    }
+
+    /// The counts since the last call, which start again from nothing.
+    pub(crate) fn take_profile(&mut self) -> Vec<(&'a str, u64)> {
+        match &mut self.profile {
+            Some(profile) => profile.drain().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The thread that took the latest step.
+    pub(crate) fn last_thread(&self) -> Option<ThreadId> {
+        self.evaluator.world.previous
+    }
+
+    pub(crate) fn proc_name(&self, thread: ThreadId) -> Option<String> {
+        let found = self.thread_ref(thread)?;
+        found.frames.iter().find_map(|frame| {
+            let name = frame.name();
+            let last = name.rsplit("::").next()?;
+            let proc = last.strip_prefix("proc_")?;
+            Some(String::from(proc.split('#').next().unwrap_or(proc)))
+        })
+    }
+
+    /// A thread as a report shows it: its number, and its proc's name if it runs one.
+    pub(crate) fn thread_label(&self, thread: ThreadId) -> String {
+        match self.proc_of(thread) {
+            Some(proc) => format!("thread {thread} ({proc})"),
+            None => format!("thread {thread}"),
+        }
+    }
+
+    /// Where and why a panic's search met a barrier, if one aborted the run.
+    pub(crate) fn barrier_note(&self) -> Option<String> {
+        (0..self.threads.len()).find_map(|id| self.thread_ref(id).and_then(|thread| thread.barrier.clone()))
+    }
+
+    /// Whether the thread is running an unwind tail, in a call into `std::danger` that only
+    /// releases a lock: a left mover, which stays in the step that raised the panic. Only a step
+    /// that no reduction shapes takes it so: a reduced step joins an unlock by `Reduction::kind`,
+    /// and under a liveness property or `--fine` an unlock is its own step.
+    fn is_moving_left_in_tail(&self, thread: ThreadId) -> bool {
+        let Some(found) = self.threads.get(thread) else {
+            return false;
+        };
+        if found.panics.is_empty() || !found.frames.iter().any(|frame| frame.is_in_tail()) {
+            return false;
+        }
+        found
+            .frames
+            .iter()
+            .find(|frame| frame.name().starts_with(DANGER))
+            .is_some_and(|frame| is_left_mover(frame.name()))
+    }
+
+    /// Where a thread is: its innermost user function (when paused inside a Danger runtime hook)
+    /// or its innermost function, and the MIR position in it.
+    pub(crate) fn place_of(&self, thread: ThreadId) -> String {
+        let Some(found) = self.thread_ref(thread) else {
+            return String::from("its end");
+        };
+        let Some(top) = found.frames.last() else {
+            return String::from("its end");
+        };
+        let top_name = top.name();
+        if top_name.starts_with(DANGER) || top_name.starts_with(DANGER_AUX) {
+            if let Some(caller) = found.frames.iter().rev().find(|frame| {
+                let name = frame.name();
+                !name.starts_with(DANGER)
+                    && !name.starts_with(DANGER_AUX)
+                    && !name.starts_with("core::")
+                    && !name.starts_with("std::")
+                    && !name.starts_with("os::")
+            }) {
+                let op = top_name.rsplit("::").next().unwrap_or(top_name);
+                let op = op.split('#').next().unwrap_or(op);
+                return format!("{} at {:?} ({op})", caller.name(), caller.path());
+            }
+        }
+        format!("{top_name} at {:?}", top.path())
+    }
+
+    pub(crate) fn step_footprint(&self) -> (Vec<u64>, Vec<u64>, bool) {
+        let world = &self.evaluator.world;
+        let dirty = world.step_dirty || world.is_asleep(world.me) || !self.is_alive(world.me);
+        (world.step_reads.clone(), world.step_writes.clone(), dirty)
+    }
+
+    /// The threads that are alive and not asleep in `snapshot`, matching `Machine::runnable`.
+    pub(crate) fn snapshot_runnable(snapshot: &Snapshot<'_>) -> Vec<ThreadId> {
+        let mut ready = Vec::new();
+        for (id, thread) in snapshot.threads.iter().enumerate() {
+            let is_blocked = snapshot
+                .world
+                .sleepers
+                .iter()
+                .any(|sleeper| sleeper.thread == id && sleeper.deadline.is_none());
+            if !thread.frames.is_empty() && !is_blocked {
+                ready.push(id);
+            }
+        }
+        ready
+    }
+
+    /// Fails only on a coroutine that hasn't started.
+    pub(crate) fn snapshot(&mut self) -> Result<Snapshot<'a>, Outcome> {
+        let mut threads = Vec::with_capacity(self.threads.len());
+        for id in 0..self.threads.len() {
+            if let Some(Some(shared)) = self.frozen.get(id) {
+                threads.push(Arc::clone(shared));
+            } else if let Some(thread) = self.threads.get(id) {
+                threads.push(Arc::new(duplicate_thread(thread, &mut self.evaluator)?));
+            }
+        }
+        let mut world = self.evaluator.world.clone();
+        world.choices.script = None;
+        Ok(Snapshot {
+            world,
+            threads,
+            steps_left: self.steps_left,
+        })
+    }
+
+    /// Moves every thread out into a snapshot without duplicating any frame, for a machine that
+    /// will only be judged or discarded next.
+    pub(crate) fn take_snapshot(&mut self) -> Result<Snapshot<'a>, Outcome> {
+        for id in 0..self.threads.len() {
+            if let Some(thread) = self.thread_ref(id) {
+                for frame in thread.frames.iter() {
+                    require(matches!(frame.entry, Entry::Start), Fault::WrongType)?;
+                }
+            }
+        }
+        let mut threads = Vec::with_capacity(self.threads.len());
+        for id in 0..self.threads.len() {
+            let shared = match self.frozen.get_mut(id) {
+                Some(slot) => slot.take(),
+                None => None,
+            };
+            match shared {
+                Some(shared) => threads.push(shared),
+                None => {
+                    let moved = match self.threads.get_mut(id) {
+                        Some(slot) => mem::replace(slot, Thread::new(View::default())),
+                        None => Thread::new(View::default()),
+                    };
+                    threads.push(Arc::new(moved));
+                }
+            }
+        }
+        let mut world = self.evaluator.world.clone();
+        world.choices.script = None;
+        Ok(Snapshot {
+            world,
+            threads,
+            steps_left: self.steps_left,
+        })
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: &Snapshot<'a>) -> Result<(), Outcome> {
+        self.threads.clear();
+        self.frozen.clear();
+        for thread in snapshot.threads.iter() {
+            self.threads.push(Thread::new(View::default()));
+            self.frozen.push(Some(Arc::clone(thread)));
+        }
+        self.evaluator.world = snapshot.world.clone();
+        self.evaluator.decoded = 0;
+        self.steps_left = snapshot.steps_left;
+        self.missed_boundaries = 0;
+        self.evaluator.types.take_spawned();
+        self.evaluator.types.take_returned();
+        Ok(())
+    }
+
+    /// Notes that the thread is about to step, and whether that preempts the one before it.
+    pub(crate) fn note_stepped(&mut self, thread: ThreadId, runnable: &[ThreadId]) {
+        let world = &mut self.evaluator.world;
+        let is_preemption = match world.previous {
+            Some(previous) => {
+                previous != thread && runnable.contains(&previous) && !world.is_asleep(previous)
+            }
+            None => false,
+        };
+        world.preemptions = world.preemptions.saturating_add(is_preemption as u32);
+        world.previous = Some(thread);
+    }
+
+    pub(crate) fn preemptions(&self) -> u32 {
+        self.evaluator.world.preemptions
+    }
+
+    pub(crate) fn has_read_clock(&self) -> bool {
+        self.evaluator.world.has_read_clock
+    }
+
+    /// Whether a pick in the script was out of range, so the run went its own way from there.
+    pub(crate) fn has_diverged(&self) -> bool {
+        self.script().is_some_and(|script| script.has_diverged)
+    }
+
+    /// The threads that haven't ended and wait with no timeout.
+    pub(crate) fn blocked_forever(&self) -> Vec<ThreadId> {
+        let world = &self.evaluator.world;
+        (0..self.threads.len())
+            .filter(|&thread| {
+                self.is_alive(thread)
+                    && world
+                        .sleepers
+                        .iter()
+                        .any(|waiter| waiter.thread == thread && waiter.deadline.is_none())
+            })
+            .collect()
+    }
+
+    /// The sender of the message the last step received through Danger's mailboxes, if it did.
+    pub(crate) fn received(&self) -> Option<u64> {
+        self.evaluator.world.received
+    }
+
+    pub(crate) fn missed_boundaries(&self) -> u64 {
+        self.missed_boundaries
+    }
+
+    pub(crate) fn steps_left(&self) -> u64 {
+        self.steps_left
+    }
+
+    pub(crate) fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    pub(crate) fn is_alive(&self, thread: ThreadId) -> bool {
+        self.thread_ref(thread).is_some_and(|it| !it.frames.is_empty())
+    }
+
+    pub(crate) fn world(&self) -> &World {
+        &self.evaluator.world
+    }
+
+    /// The backtrace is of the thread that ended the run, or of every thread if none did.
+    fn report(&self, outcome: Outcome) -> Run {
+        let shows_all = matches!(outcome, Outcome::Deadlocked | Outcome::OutOfSteps);
+
+        let mut backtrace = Vec::new();
+        for (id, thread) in self.threads.iter().enumerate() {
+            if shows_all || id == self.evaluator.world.me {
+                for frame in thread
+                    .frames
+                    .iter()
+                    .rev()
+                    .take(limits::MAX_BACKTRACE_FRAMES)
+                {
+                    backtrace.push(BacktraceLine::new(id, frame));
+                }
+            }
+        }
+        let reached = self.limit_reached(outcome, Limit::InterpretedSteps);
+        let mut run = Run::new(outcome, reached, &self.evaluator.world, backtrace);
+        run.barrier = self.barrier_note();
+        run
+    }
+
+    /// A refused block counts even if the program went on.
+    fn limit_reached(&self, outcome: Outcome, on_steps: Limit) -> Option<Limit> {
+        let me = self.threads.get(self.evaluator.world.me);
+        match outcome {
+            _ if self.evaluator.world.memory.has_refused() => Some(Limit::InterpretedBlockBytes),
+            Outcome::OutOfSteps => Some(on_steps),
+            Outcome::NoRoomForArray => Some(Limit::InterpretedElements),
+            Outcome::TooComplex | Outcome::Aborted(AbortKind::TableOverflow) => Some(
+                Limit::HeldTypes,
+            ),
+            Outcome::Aborted(AbortKind::StackOverflow) if me?.frames.len() >= self.max_call_depth =>
+                Some(Limit::InterpretedCallDepth),
+            _ => None,
+        }
+    }
+}
+
+fn duplicate_thread<'a>(
+    thread: &Thread<'a>,
+    evaluator: &mut Evaluator<'_>,
+) -> Result<Thread<'a>, Outcome> {
+    let mut frames = Vec::with_capacity(thread.frames.len());
+    for frame in thread.frames.iter() {
+        frames.push(frame.duplicate(evaluator)?);
+    }
+    let mut panics = Vec::with_capacity(thread.panics.len());
+    for panic in thread.panics.iter() {
+        panics.push(Panic {
+            data: panic.data.copy(),
+            table: panic.table.copy(),
+            catcher: panic.catcher,
+            landing: panic.landing,
+        });
+    }
+    Ok(Thread {
+        frames,
+        view: thread.view.clone(),
+        panics,
+        caught: thread.caught.as_ref().map(|(data, table)| (data.copy(), table.copy())),
+        barrier: thread.barrier.clone(),
+    })
+}
+
+fn returned(value: &Value, choices: &mut Choices) -> Outcome {
+    match value {
+        Value::Float(float) => Outcome::Returned(float.choose_bits(choices) as u128),
+        _ => match value.bits() {
+            Some(bits) => Outcome::Returned(bits),
+            None => Outcome::ReturnedNonScalar,
+        },
+    }
+}
+
+/// The sender in what a call of Danger's `Mailboxes::receive` returned, `Some((sender, message))`.
+fn received_from(function: &str, value: &Value) -> Option<u64> {
+    let last = function.rsplit("::").next()?;
+    if !function.starts_with(DANGER) || last.split('#').next()? != "receive" {
+        return None;
+    }
+    let Value::Aggregate(_, 1, fields, _, _) = value else {
+        return None;
+    };
+    let Some(Value::Aggregate(_, _, pair, _, _)) = fields.first() else {
+        return None;
+    };
+    match pair.first() {
+        Some(Value::Int(_, sender)) => sender.clone().to_u64(),
+        _ => None,
+    }
+}
+
+impl<'a> Thread<'a> {
+    fn new(view: View) -> Self {
+        Thread {
+            frames: Vec::new(),
+            view,
+            panics: Vec::new(),
+            caught: None,
+            barrier: None,
+        }
+    }
+
+    /// A call of one of `core::panicking::unwind`'s functions, other than `attempt`, in an unwind
+    /// run.
+    fn unwind_call(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        facts: &UnwindFacts,
+        known: Known,
+        invocation: Invocation,
+    ) -> Result<(), Outcome> {
+        let depth = self.frames.len().checked_sub(1).ok_or(Fault::WrongArguments)?;
+        match known {
+            Known::Raise => {
+                let mut parts = invocation.arguments.into_iter();
+                let data = parts.next().ok_or(Fault::WrongArguments)?;
+                let table = parts.next().ok_or(Fault::WrongArguments)?;
+                let catcher = self.search(evaluator, facts)?;
+                self.panics.push(Panic {
+                    data,
+                    table,
+                    catcher,
+                    landing: None,
+                });
+                self.unwind(evaluator, facts)
+            }
+            Known::Unwound => {
+                let landed = match self.panics.last_mut() {
+                    Some(panic) if panic.landing == Some(depth) => {
+                        panic.landing = None;
+                        true
+                    }
+                    _ => false,
+                };
+                let caller = self.frames.last_mut().ok_or(Fault::WrongArguments)?;
+                require(caller.is_placed_check(caller.destination), Fault::MisplacedCheck)?;
+                caller.landed = landed;
+                caller.finish_call(evaluator, Value::Bool(landed))
+            }
+            Known::Resume => {
+                let caller = self.frames.last_mut().ok_or(Fault::WrongArguments)?;
+                require(caller.is_in_tail() && !self.panics.is_empty(), Fault::MisplacedCheck)?;
+                caller.abandon(evaluator)?;
+                self.frames.pop();
+                self.unwind(evaluator, facts)
+            }
+            Known::Caught => {
+                let (data, table) = match self.caught.take() {
+                    Some(parts) => parts,
+                    None => (
+                        Value::Pointer(Pointer::without_provenance(0)),
+                        Value::Pointer(Pointer::without_provenance(0)),
+                    ),
+                };
+                let pair = evaluator.construct(invocation.result, 0, vec![data, table])?;
+                let caller = self.frames.last_mut().ok_or(Fault::WrongArguments)?;
+                caller.finish_call(evaluator, pair)
+            }
+            Known::Unwinding => {
+                let is_unwinding = !self.panics.is_empty();
+                let caller = self.frames.last_mut().ok_or(Fault::WrongArguments)?;
+                caller.finish_call(evaluator, Value::Bool(is_unwinding))
+            }
+            Known::Attempt => Err(Fault::WrongArguments.into()),
+        }
+    }
+
+    /// The search phase: the depth of the `attempt` that will catch a panic raised now, testing
+    /// each frame for a barrier first, from the innermost. A barrier, or no `attempt` at all,
+    /// aborts the thread where the panic was raised, before any destructor runs.
+    fn search(&mut self, evaluator: &Evaluator<'_>, facts: &UnwindFacts) -> Result<usize, Outcome> {
+        for depth in (0..self.frames.len()).rev() {
+            let Some(frame) = self.frames.get(depth) else {
+                continue;
+            };
+            if facts.known(frame.id()) == Some(Known::Attempt) {
+                return Ok(depth);
+            }
+            let reason = if frame.is_in_tail() {
+                Some("a call inside an unwind tail")
+            } else {
+                match frame.whole_body() {
+                    Some(body) => facts.barrier(
+                        &evaluator.types,
+                        frame.id(),
+                        body,
+                        frame.call_index(),
+                        &frame.context.term_values(),
+                    ),
+                    None => Some("a frame with no body"),
+                }
+            };
+            if let Some(reason) = reason {
+                self.barrier = Some(format!(
+                    "a panic aborts at a barrier: {} at {:?}, call {}: {reason}",
+                    frame.name(),
+                    frame.path(),
+                    frame.call_index()
+                ));
+                return Err(Outcome::Aborted(AbortKind::UserAbort));
+            }
+        }
+        if evaluator.world.me == 0 && !self.frames.is_empty() {
+            return Ok(AT_THE_ROOT);
+        }
+        self.barrier = Some(String::from("a panic aborts at the thread's root: no attempt catches it"));
+        Err(Outcome::Aborted(AbortKind::UserAbort))
+    }
+
+    /// The cleanup phase, by checked returns: each frame returns without writing its destination,
+    /// until one whose next statement is a check, which then gives `true` and runs the tail, or the
+    /// `attempt` that the search found, which returns `true`.
+    fn unwind(&mut self, evaluator: &mut Evaluator<'_>, facts: &UnwindFacts) -> Result<(), Outcome> {
+        loop {
+            let depth = self.frames.len().checked_sub(1).ok_or(Fault::WrongArguments)?;
+            let catcher = self.panics.last().map(|panic| panic.catcher).ok_or(Fault::WrongArguments)?;
+            let frame = self.frames.last_mut().ok_or(Fault::WrongArguments)?;
+            if catcher != AT_THE_ROOT && depth == catcher {
+                frame.abandon(evaluator)?;
+                self.frames.pop();
+                if let Some(panic) = self.panics.pop() {
+                    self.caught = Some((panic.data, panic.table));
+                }
+                let caller = self.frames.last_mut().ok_or(Fault::WrongArguments)?;
+                return caller.finish_call(evaluator, Value::Bool(true));
+            }
+            if catcher != AT_THE_ROOT && depth < catcher {
+                return Err(Fault::WrongArguments.into());
+            }
+            if frame.land_at_check(facts.unwound()) {
+                if let Some(panic) = self.panics.last_mut() {
+                    panic.landing = Some(depth);
+                }
+                return Ok(());
+            }
+            frame.abandon(evaluator)?;
+            self.frames.pop();
+            if self.frames.is_empty() {
+                return Err(Outcome::Exited(PANIC_IN_MAIN));
+            }
+        }
+    }
+
+    fn step<level l>(
+        &mut self,
+        program: &'a Program,
+        evaluator: &mut Evaluator<'_>,
+        max_call_depth: usize,
+    ) -> Result<(), Outcome>
+        logic l
+        requires given { 0 < length self.old.frames }
+        requires holds { (CanResume {l}) evaluator.old.types self.old }
+        ensures {
+            OnOk result (
+              (Grows {l}) evaluator.old.types evaluator.new.types
+              × (CanResume {l}) evaluator.new.types self.new)
+        }
+    {
+        let frame = self.frames.last_mut().unwrap();
+        match frame.step(evaluator)? {
+            Next::Continue => Ok(()),
+            Next::Call(_) if self.frames.len() >= max_call_depth => Err(Outcome::Aborted(
+                AbortKind::StackOverflow,
+            )),
+            Next::Call(invocation) => self.call(program, evaluator, invocation),
+            Next::Return(value) => {
+                if let Some(sender) = self.frames.last().and_then(|returning| received_from(returning.name(), &value)) {
+                    evaluator.world.received = Some(sender);
+                }
+                self.return_value(evaluator, value)
+            }
+        }
+    }
+
+    fn call<level l>(
+        &mut self,
+        program: &'a Program,
+        evaluator: &mut Evaluator<'_>,
+        invocation: Invocation,
+    ) -> Result<(), Outcome>
+        logic l
+        requires {
+            (CanResume {l}) evaluator.old.types self.old × (CanInvoke {l}) evaluator.old.types invocation
+        }
+        ensures {
+            OnOk result (
+              (Grows {l}) evaluator.old.types evaluator.new.types
+              × (CanResume {l}) evaluator.new.types self.new)
+        }
+    {
+        if evaluator.world.models_heap {
+            if let Some(value) = heap_model(program, evaluator, &invocation)? {
+                return match self.frames.last_mut() {
+                    Some(caller) => caller.finish_call(evaluator, value),
+                    None => Err(Fault::WrongArguments.into()),
+                };
+            }
+        }
+        if let Some(facts) = program.unwind_facts()
+            && let Some(known) = facts.known(invocation.callee.id)
+            && known != Known::Attempt
+        {
+            return self.unwind_call(evaluator, facts, known, invocation);
+        }
+        let invocation = match program.unwind_facts() {
+            Some(facts) => match or_abort(facts.in_tail_drop(&mut evaluator.types, &invocation.callee))? {
+                Some(InTailDrop::Run(callee)) => Invocation {
+                    callee,
+                    arguments: invocation.arguments,
+                    result: invocation.result,
+                },
+                Some(InTailDrop::Abort) => return Err(Outcome::Aborted(AbortKind::UserAbort)),
+                None => invocation,
+            },
+            None => invocation,
+        };
+        self.frames
+            .push(Frame::enter(evaluator, program, invocation)?);
+        Ok(())
+    }
+
+    /// Any thread can end the program, but only the first does so by returning.
+    fn return_value<level l>(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        value: Value,
+    ) -> Result<(), Outcome>
+        logic l
+        requires {
+            (CanResume {l}) evaluator.old.types self.old
+            × (Fits {l}) evaluator.old.types value
+            × (IsSettled {l}) evaluator.old.types value
+        }
+        ensures {
+            OnOk result (
+              (Grows {l}) evaluator.old.types evaluator.new.types
+              × (CanResume {l}) evaluator.new.types self.new)
+        }
+    {
+        self.frames.pop();
+        match self.frames.last_mut() {
+            Some(caller) => caller.finish_call(evaluator, value),
+            None if evaluator.world.me == 0 => {
+                let outcome = returned(&value, &mut evaluator.world.choices);
+                evaluator.types.keep_returned(value);
+                Err(outcome)
+            }
+            None => Ok(evaluator.world.free_thread_locals()?),
+        }
+    }
+}
+
+/// The calls into `std::danger` that only release a lock, whose order with other processes'
+/// operations doesn't matter (Danger's `proofs/src/Merging.antt`). A send is not one: the fork's
+/// mailboxes are one FIFO queue per receiver, and two senders' sends to one queue don't commute.
+fn is_left_mover(name: &str) -> bool {
+    name.ends_with("::drop")
+}
+
+/// The heap crate's entry points that `models_heap` takes over, by name. Each takes the size and
+/// alignment, and a block too for `deallocate` and `reallocate`, as its last arguments.
+#[derive(Clone, Copy, PartialEq)]
+enum HeapCall {
+    Allocate,
+    AllocateZeroed,
+    Deallocate,
+    Reallocate,
+}
+
+fn heap_call(name: &str) -> Option<HeapCall> {
+    match name {
+        "heap::allocate" | "heap::alloc::impl-Heaps::allocate" => Some(HeapCall::Allocate),
+        "heap::allocate_zeros" | "heap::alloc::impl-Heaps::allocate_zeroed" => Some(HeapCall::AllocateZeroed),
+        "heap::deallocate" | "heap::alloc::impl-Heaps::deallocate" => Some(HeapCall::Deallocate),
+        "heap::alloc::impl-Heaps::reallocate" => Some(HeapCall::Reallocate),
+        _ => None,
+    }
+}
+
+/// What a call of one of the heap's entry points returns when each object is a block of its own,
+/// or `None` for any other call. A zero-sized object is a dangling pointer at its alignment, as the
+/// heap gives, and a refused allocation is null.
+fn heap_model(program: &Program, evaluator: &mut Evaluator<'_>, invocation: &Invocation) -> Result<Option<Value>, Outcome> {
+    let (name, _) = program.function(invocation.callee.id)?;
+    let Some(call) = heap_call(name) else {
+        return Ok(None);
+    };
+    let arguments = &invocation.arguments;
+    let count = arguments.len();
+    let number = |back: usize| -> Result<u64, Fault> {
+        arguments.get(count.wrapping_sub(back)).ok_or(Fault::WrongArguments)?.as_usize()
+    };
+    let world = &mut evaluator.world;
+    let allocate = |world: &mut World, size: u64, align: u64| -> Pointer {
+        if size == 0 {
+            return Pointer::without_provenance(align);
+        }
+        world.allocate_object(size, align).unwrap_or(Pointer::without_provenance(0))
+    };
+    let value = match call {
+        HeapCall::Allocate | HeapCall::AllocateZeroed => {
+            let (size, align) = (number(2)?, number(1)?);
+            let pointer = allocate(world, size, align);
+            if call == HeapCall::AllocateZeroed && pointer.address != 0 && size > 0 {
+                world.store(pointer, 1, &vec![Byte::new(0); size as usize])?;
+            }
+            Value::Pointer(pointer)
+        }
+        HeapCall::Deallocate => {
+            let (size, start) = (number(2)?, arguments.get(count.wrapping_sub(3)).ok_or(Fault::WrongArguments)?.as_pointer()?);
+            if size > 0 {
+                world.free_object(start, size)?;
+            }
+            Value::Unit
+        }
+        HeapCall::Reallocate => {
+            let (size, new_size, align) = (number(3)?, number(2)?, number(1)?);
+            let start = arguments.get(count.wrapping_sub(4)).ok_or(Fault::WrongArguments)?.as_pointer()?;
+            let moved = allocate(world, new_size, align);
+            if moved.address != 0 {
+                let kept = size.min(new_size);
+                if kept > 0 {
+                    let bytes = world.load(start, kept, 1)?;
+                    world.store(moved, 1, &bytes)?;
+                }
+                if size > 0 {
+                    world.free_object(start, size)?;
+                }
+            }
+            Value::Pointer(moved)
+        }
+    };
+    Ok(Some(value))
+}
+
+/// The numbers and pointers in a value, in the order its fields lay them out.
+fn leaves_of<'v>(value: &'v Value, leaves: &mut Vec<&'v Value>) {
+    match value {
+        Value::Aggregate(_, _, fields, _, _) => {
+            for field in fields.iter() {
+                leaves_of(field, leaves);
+            }
+        }
+        other => leaves.push(other),
+    }
+}

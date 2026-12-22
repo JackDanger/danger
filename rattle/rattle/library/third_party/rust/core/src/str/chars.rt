@@ -1,0 +1,360 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Iterating over a text's bytes and characters.
+
+use super::RefStr;
+use super::utf8::is_continuation;
+use crate::intrinsics::{
+    count_ones, simd_ge, simd_splat, simd_to_bitmask, simd_wrapping_sub, wrapping_add,
+};
+use crate::iter::FusedIterator;
+use crate::marker::Model;
+use crate::simd::Simd;
+use crate::slice::Iter;
+use crate::slice::words::read_lanes;
+
+const BLOCK: usize = 32;
+
+impl<'a> RefStr<'a> {
+    #[inline]
+    pub fn bytes(self) -> Bytes<'a>
+        ensures { result ≡ self.now }
+    {
+        Bytes { rest: self.bytes.iter() }
+    }
+
+    #[inline]
+    pub fn chars(self) -> Chars<'a>
+        ensures same { result ≡ self.now }
+        ensures is_utf8 { specs.utf8.IsUtf8 self.now }
+        ensures after_first {
+            (c : ℕ) (rest : List ℕ) → specs.utf8.IsFirst self.now c rest
+              → specs.str.IsBoundary self.now (length (specs.utf8.encode c))
+        }
+        ensures before_last {
+            (c : ℕ) (rest : List ℕ) → specs.utf8.IsLast self.now c rest
+              → specs.str.IsBoundary self.now (length self.now - length (specs.utf8.encode c))
+        }
+    {
+        // A proof learns the text's invariant by reading its field.
+        let _bytes = self.bytes;
+        Chars { rest: self }
+    }
+
+    #[inline]
+    pub fn char_indices(self) -> CharIndices<'a>
+        ensures { (result.source ≡ self.now) × (result.count ≡ 0) }
+    {
+        CharIndices { position: 0, chars: self.chars() }
+    }
+}
+
+/// A contract sees the bytes that are left.
+#[derive(Clone, Drop)]
+pub struct Bytes<'a> {
+    pub(crate) rest: Iter<'a, u8>,
+}
+
+impl<'a> Model for Bytes<'a> {
+    ghost Value = { List ℕ };
+    ghost Bytes = { λ rest. rest };
+}
+
+impl Iterator for Bytes<'_> {
+    type Item = u8;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        Some(*self.rest.next()?)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.rest.len();
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, index: usize) -> Option<u8> {
+        self.rest.pass_front(index);
+        self.next()
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.rest.len()
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<u8> {
+        self.next_back()
+    }
+}
+
+impl FusedIterator for Bytes<'_> {}
+
+impl DoubleEndedIterator for Bytes<'_> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLast };
+    ghost remaining_back = { specs.remaining.from_last λ it. it };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<u8> {
+        Some(*self.rest.next_back()?)
+    }
+}
+
+impl ExactSizeIterator for Bytes<'_> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.rest.len()
+    }
+}
+
+/// A contract sees the bytes that are left.
+#[derive(Clone, Drop)]
+pub struct Chars<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Model for Chars<'a> {
+    ghost Value = { List ℕ };
+    ghost Chars = { λ rest. rest.now };
+}
+
+impl<'a> Chars<'a> {
+    #[inline]
+    pub fn as_str(&self) -> &'a str
+        ensures { result.now ≡ self.now }
+    {
+        self.rest
+    }
+}
+
+impl Chars<'_> {
+    /// This hides `Iterator`'s, and decodes nothing.
+    pub fn count(self) -> usize
+        ensures {
+            (characters : List ℕ) → specs.utf8.AreScalars characters
+              → self ≡ specs.utf8.encode_all characters
+              → result ≡ length characters
+        }
+    {
+        let bytes = self.rest.as_bytes();
+        let (len, mut index, mut count) = (bytes.len(), 0, 0);
+        while len - index >= BLOCK {
+            index += BLOCK;
+            count += starts_before(bytes, index);
+        }
+        while index < len {
+            count += !is_continuation(bytes[index]) as usize;
+            index += 1;
+        }
+        count
+    }
+}
+
+/// How many characters start in the block before `end`.
+#[inline]
+fn starts_before(bytes: &[u8], end: usize) -> usize
+    requires { 32 ≤ end × end ≤ length bytes.now }
+    ensures within { result ≤ 32 }
+    ensures counts {
+        result + specs.starts.starts_in (drop end bytes.now) ≡ specs.starts.starts_in (drop (end - 32) bytes.now)
+    }
+{
+    // Continuations are the first 0x40 bytes past ASCII.
+    let above_ascii = simd_wrapping_sub(read_lanes(bytes, end), simd_splat(0x80));
+    let starts: Simd<i8, BLOCK> = simd_ge(above_ascii, simd_splat(0x40));
+    count_ones(simd_to_bitmask(starts)) as usize
+}
+
+/// Where the character after the first `count` starts, or else the end.
+fn start_after(bytes: &[u8], count: usize) -> usize
+    ensures cuts { specs.str.IsBoundary bytes.now result }
+    ensures passes {
+        (passed : ℕ)
+        × (passed + specs.starts.starts_in (drop result bytes.now) ≡ specs.starts.starts_in bytes.now)
+        × passed ≤ count
+        × (result < length bytes.now → passed ≡ count)
+    }
+{
+    let (len, mut at, mut left) = (bytes.len(), 0, count);
+    while left >= BLOCK && len - at >= BLOCK {
+        at += BLOCK;
+        left -= starts_before(bytes, at);
+    }
+    while at < len {
+        if !is_continuation(bytes[at]) {
+            if left == 0 {
+                return at;
+            }
+            left -= 1;
+        }
+        at += 1;
+    }
+    len
+}
+
+impl Iterator for Chars<'_> {
+    type Item = char;
+
+    ghost next_gives = { specs.iter.Lifted (specs.utf8.Takes specs.utf8.IsFirst) };
+    ghost remaining = { specs.remaining.first_chars };
+
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let (first, rest) = self.rest.first_and_rest();
+        self.rest = rest;
+        Some(first)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let bytes = self.as_str().len();
+        (bytes.saturating_add(3) / 4, Some(bytes))
+    }
+
+    #[inline]
+    fn nth(&mut self, index: usize) -> Option<char> {
+        self.rest = self.rest.cut_at(start_after(self.rest.bytes, index)).1;
+        self.next()
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.as_str().chars().count()
+    }
+
+    #[inline]
+    fn last(self) -> Option<char> {
+        self.rest.split_last_char().0
+    }
+}
+
+impl FusedIterator for Chars<'_> {}
+
+impl DoubleEndedIterator for Chars<'_> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.utf8.Takes specs.utf8.IsLast) };
+    ghost remaining_back = { specs.remaining.last_chars };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<char> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let (last, rest) = self.rest.last_and_rest();
+        self.rest = rest;
+        Some(last)
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct CharIndices<'a> {
+    position: usize,
+    chars: Chars<'a>,
+}
+
+impl<'a> Model for CharIndices<'a> {
+    ghost Value = { specs.iter.Enumerating (List ℕ) };
+    ghost CharIndices = { λ position chars. record { source = chars; count = position } };
+}
+
+impl<'a> CharIndices<'a> {
+    #[inline]
+    pub fn as_str(&self) -> &'a str
+        ensures { result.now ≡ self.now.source }
+    {
+        self.chars.as_str()
+    }
+
+    /// This hides `Iterator`'s, so that a proof knows where the text may be cut.
+    #[inline]
+    pub fn nth<level l>(&mut self, index: usize) -> Option<(usize, char)>
+        logic l
+        ensures value {
+            specs.iter.SkipsThenYields (specs.iter.Lifted {l} specs.str.YieldsFirstIndexed) self.old index result self.new
+        }
+        ensures boundary {
+            elim result [
+              | Some found ↦ Lift {0, l} (
+                  self.old.count + length self.old.source < 2 ^ usize_bits
+                    → self.old.count ≤ found.0 × specs.str.IsBoundary self.old.source (found.0 - self.old.count))
+              | None ↦ Unit {l}
+            ]
+        }
+    {
+        let passed = start_after(self.chars.rest.bytes, index);
+        self.chars.rest = self.chars.rest.cut_at(passed).1;
+        self.position = wrapping_add(self.position, passed);
+        self.next()
+    }
+
+    /// The position of the next character.
+    #[inline]
+    pub fn offset(&self) -> usize
+        ensures { result ≡ self.now.count }
+    {
+        self.position
+    }
+}
+
+impl Iterator for CharIndices<'_> {
+    type Item = (usize, char);
+
+    ghost next_gives = { specs.iter.Lifted specs.str.YieldsFirstIndexed };
+    ghost remaining = { specs.remaining.first_indexed };
+
+    #[inline]
+    fn next(&mut self) -> Option<(usize, char)> {
+        if self.chars.rest.is_empty() {
+            return None;
+        }
+        let (first, len, rest) = self.chars.rest.first_len_and_rest();
+        let position = self.position;
+        self.chars.rest = rest;
+        self.position = wrapping_add(position, len);
+        Some((position, first))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.as_str().chars().size_hint()
+    }
+
+    #[inline]
+    fn nth(&mut self, index: usize) -> Option<(usize, char)> {
+        CharIndices::nth(self, index)
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.as_str().chars().count()
+    }
+
+    #[inline]
+    fn last(self) -> Option<(usize, char)> {
+        let (last, front) = self.chars.rest.split_last_char();
+        Some((wrapping_add(self.position, front.len()), last?))
+    }
+}
+
+impl FusedIterator for CharIndices<'_> {}
+
+impl DoubleEndedIterator for CharIndices<'_> {
+    ghost next_back_gives = { specs.iter.Lifted specs.str.YieldsLastIndexed };
+    ghost remaining_back = { specs.remaining.last_indexed };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, char)> {
+        let last = self.chars.next_back()?;
+        Some((wrapping_add(self.position, self.chars.as_str().len()), last))
+    }
+}

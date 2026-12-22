@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of the wrapper's frame while it runs.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_bytes, set_register
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, on_stack, word_at
+from Rattle.o3_tracking.specs.Shared.Wrapper use Wrapper, can_save, list_size
+from Rattle.x64_refinement.specs.Instructions use
+    Mem, Mov, R11, R8, R9, Rbp, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord
+from Rattle.x64_refinement.specs.Internal.Frame use below
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, assuming, at_core, entry_core, frame_base, go,
+    runner_of, stack_limit, updates_transitive
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, bounds, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-below
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Locals use same_word_at
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    Incoming, first_heap, frame_after_writes, incoming, is_free, read_private, stored_or_same,
+    write_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use reads_at, run_load_known
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    CanCall, HasServed, seeing, served_in_frame
+from RattleFunction.Proofs.Frame use InFrame, no_slots
+from RattleFunction.Simulation use TablesGrow
+from RattleLanguage.Bytes use end_of
+from RattleMachine.Thread use Computation
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn
+from native.List use get_or
+from std.Bool use false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The registers that bring arguments
+
+abbrev pub arguments : Core → Incoming
+arguments s = record (incoming s) { r10 = 0 }
+
+abbrev pub word_of : Incoming → Place → ℕ
+word_of all (in_register Rdi) = get_or all.words 0 0
+word_of all (in_register Rsi) = get_or all.words 1 0
+word_of all (in_register Rdx) = get_or all.words 2 0
+word_of all (in_register Rcx) = get_or all.words 3 0
+word_of all (in_register R8) = get_or all.words 4 0
+word_of all (in_register R9) = get_or all.words 5 0
+word_of all (in_register _) = all.r11
+word_of all (in_xmm x) = all.floats x
+word_of _ (on_stack _) = 0
+
+pub word_of-arguments : (s : Core) (place : Place)
+    → can_save place ≡ true
+    → word_of (arguments s) place ≡ word_at s place
+word_of-arguments _ (in_register Rdi) _ = refl
+word_of-arguments _ (in_register Rsi) _ = refl
+word_of-arguments _ (in_register Rdx) _ = refl
+word_of-arguments _ (in_register Rcx) _ = refl
+word_of-arguments _ (in_register R8) _ = refl
+word_of-arguments _ (in_register R9) _ = refl
+word_of-arguments _ (in_register R11) _ = refl
+word_of-arguments _ (in_xmm _) _ = refl
+word_of-arguments _ _ never = absurd (false≢true never)
+
+-- All that `kept` has but `rsp`, which moves.
+abbrev pub frame_of : Core → Kept
+frame_of s = record (kept s) { rsp = 0 }
+
+mod _ {linked : Linked} (this : Activation linked) (it : Wrapper) where
+  abbrev pub heap : Tables → Heap
+  heap tables = seeing tables (first_heap this)
+
+  abbrev pub bottom : ℕ
+  bottom = frame_base this - list_size it
+
+  abbrev pub HaveArrived : List Place → Incoming → Type 0
+  HaveArrived places all =
+      (place : Place) → IsIn place places → word_of all place ≡ word_at (entry_core this) place
+
+  abbrev pub HasWord : (bytes : ℕ → ℕ) (depth n : ℕ) → Type 0
+  HasWord bytes depth n = load 8 (frame_base this - depth) bytes ≡ n
+
+  -- In the list and above it, only the words at these depths have changed.
+  pub record Changes (least most : ℕ) (old new : ℕ → ℕ) : Type 0 where
+    pub keeps : (address : ℕ)
+        → (bottom ≤ address) × (address < end_of this.host.setting.stack)
+        → (address + most < frame_base this) ⊎ (frame_base this + 8 ≤ address + least)
+        → new address ≡ old address
+
+  pub record IsFramed (tables : Tables) (k : Kept) : Type 0 where
+    pub has_list : (stack_limit this + list_size it ≤ frame_base this) × (list_size it ≤ 2 ^ 31)
+    pub rbp : k.rbp ≡ frame_base this
+    pub others : k.others ≡ (kept (entry_core this)).others
+    pub updates :
+        TablesGrow (the_processor (runner_of this.host)) this.host.setting this.start.tables tables
+    pub in_frame :
+        InFrame (the_start this) (DescribedIn this tables) no_slots this.start.memory k.bytes
+    pub saves_rbp : load 8 (frame_base this) k.bytes ≡ (entry_core this).register Rbp
+    pub keeps_above : (address : ℕ)
+        → (frame_base this + 8 ≤ address) × (address < end_of this.host.setting.stack)
+        → k.bytes address ≡ this.start.cpu.bytes address
+
+  mod _ {least most : ℕ} {old new : ℕ → ℕ} (changes : Changes least most old new) where
+    pub still_has : (depth n : ℕ)
+        → (depth ≤ list_size it) × (list_size it ≤ frame_base this)
+        → (depth + 8 ≤ least) ⊎ (most + 8 ≤ depth)
+        → HasWord old depth n
+        → HasWord new depth n
+    still_has depth _ inside apart has =
+        same_word_at this _ old new (λ a within.
+          changes.keeps a (omega only (inside, within, bounds this))
+            (omega only (inside, within, apart)))
+        ∙ has
+
+    pub changes_more :
+        (fewer more : ℕ) → (fewer ≤ least) × (most ≤ more) → Changes fewer more old new
+    changes_more _ _ wider = record {
+      keeps = λ a inside apart. changes.keeps a inside (omega only (apart, wider));
+    }
+
+    pub changes_again : {last : ℕ → ℕ} → Changes least most new last → Changes least most old last
+    changes_again next = record {
+      keeps = λ a inside apart. next.keeps a inside apart ∙ changes.keeps a inside apart;
+    }
+
+  pub no_changes : {least most : ℕ} {bytes : ℕ → ℕ} → Changes least most bytes bytes
+  no_changes = record { keeps = λ _ _ _. refl }
+
+  mod _ {tables : Tables} {k : Kept} (framed : IsFramed tables k) where
+    framed_after : (later : Tables) (new : ℕ → ℕ) {least most : ℕ}
+        → TablesGrow (the_processor (runner_of this.host)) this.host.setting this.start.tables later
+        → InFrame (the_start this) (DescribedIn this later) no_slots this.start.memory new
+        → 8 ≤ least
+        → Changes least most k.bytes new
+        → IsFramed later (record k { bytes = new })
+    framed_after _ new updates in_frame is_below changes = record {
+      has_list = framed.has_list;
+      rbp = framed.rbp;
+      others = framed.others;
+      updates = updates;
+      in_frame = in_frame;
+      saves_rbp =
+          same_word_at this _ k.bytes new (λ a within.
+            changes.keeps a (omega only (within, bounds this))
+              (inr (omega only (within, is_below))))
+          ∙ framed.saves_rbp;
+      keeps_above = λ a above.
+          changes.keeps a (omega only above) (inr (omega only (above, is_below)))
+          ∙ framed.keeps_above a above;
+    }
+
+    -- Code has written between these addresses, which are below the frame's base.
+    pub framed_after_writes : (new : ℕ → ℕ) (start end : ℕ)
+        → (this.host.setting.stack.start ≤ start) × (end ≤ frame_base this)
+        → ((a : ℕ) → (new a ≡ k.bytes a) ⊎ ((start ≤ a) × (a < end)))
+        → IsFramed tables (record k { bytes = new })
+    framed_after_writes new _ _ inside writes =
+        framed_after tables new {least = 8} {most = frame_base this} framed.updates
+          (frame_after_writes framed.in_frame new λ a. elim (writes a) [
+            | inl same ↦ inl same
+            | inr written ↦
+                let limits = written & inside & bounds this in
+                inr (is_free this a (omega only limits), inl (omega only limits))
+          ])
+          omega (record { keeps = λ a _ apart. omega only (writes a, apart, inside) })
+
+  mod _ {tables : Tables} (s : Core) (framed : IsFramed tables (frame_of s))
+      (has_room : (stack_limit this ≤ s.register Rsp) × (s.register Rsp ≤ bottom)) where
+    pub can_call : CanCall this (heap tables) (kept s)
+    can_call = record {
+      has_room = omega only has_room;
+      is_free = λ a low high. is_free this a (omega only (low, high, has_room, bounds this));
+    }
+
+    mod _ {later : Tables} {after : Kept}
+        (served : HasServed this (heap tables) (kept s) later after) where
+      pub served_changes : (least most : ℕ) → Changes least most s.bytes after.bytes
+      served_changes _ _ = record {
+        keeps = λ a inside _. served.same_bytes a (inl (omega only (inside, has_room)));
+      }
+
+      pub framed_when_served : IsFramed later (record (frame_of s) { bytes = after.bytes })
+      framed_when_served =
+          framed_after framed later after.bytes (updates_transitive framed.updates served.updates)
+            (served_in_frame served (omega only has_room) framed.in_frame) omega
+            (served_changes 8 8)
+
+in_list : {linked : Linked} {this : Activation linked} {it : Wrapper} {tables : Tables} (s : Core)
+    → IsFramed this it tables (frame_of s)
+    → (depth : ℕ) → depth ≤ list_size it
+    → effective (below Rbp depth) s ≡ frame_base this - depth
+in_list {this} s framed depth inside =
+    effective-below Rbp depth s (omega only (framed.rbp, framed.has_list, inside, bounds this))
+    ∙ ap (λ base. base - depth) framed.rbp
+
+mod _ {at : Placement} {this : Activation at.image} {it : Wrapper} {aim : Aim this}
+    {tree : Computation} {tables : Tables} {from to : ℕ} (s : Core)
+    (framed : IsFramed this it tables (frame_of s)) (depth : ℕ)
+    (inside : depth ≤ list_size it) where
+  pub run_store : (r : Register)
+      → StoreWord (below Rbp depth) r at from to
+      → 8 ≤ depth
+      → ((bytes : ℕ → ℕ)
+          → IsFramed this it tables (record (frame_of s) { bytes = bytes })
+          → Changes this it depth depth s.bytes bytes
+          → HasWord this it bytes depth (s.register r)
+          → At aim tree (heap this it tables) to (record s { bytes = bytes }))
+      → At aim tree (heap this it tables) from s
+  run_store r code is_below rest = assuming λ _ words.
+      let address = frame_base this - depth in
+      let limits = bounds this & framed.has_list & inside & is_below in
+      let is_address = in_list s framed depth inside in
+      let writes = stored_or_same 8 address (s.register r) s.bytes in
+      go code tt
+        (write_private this (heap this it tables) _ 8
+          λ a within. is_free this a (omega only (limits, is_address, within)))
+        refl
+        (at_core (ap (λ a. set_bytes 8 a (s.register r) s) (sym is_address)) (
+          rest _
+            (framed_after_writes this it framed _ address (address + 8) (omega only limits) writes)
+            (record { keeps = λ a _ apart. omega only (writes a, apart, limits) })
+            (omega only (load-stored 8 address (s.register r) s.bytes, words.register r))))
+
+  pub run_load : (r : Register) (n : ℕ)
+      → Is (Mov r (Mem (below Rbp depth))) at from to
+      → HasWord this it s.bytes depth n
+      → At aim tree (heap this it tables) to (set_register r n s)
+      → At aim tree (heap this it tables) from s
+  run_load _ n code has = run_load_known s n code (
+      reads_at this (heap this it tables) s _ _ n (in_list s framed depth inside)
+        (read_private this (heap this it tables) _ 8
+          λ a within. is_free this a (omega only (within, inside, framed.has_list, bounds this)))
+        has)

@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Accesses of one instruction that may come in any order, while their faults come in turn.
+use X86.Base.Address.{Bytes, Bytes-loc, Loc-place, byteAfter, overlap}
+use X86.Base.Bits
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{accessesReorder, loadsReorder}
+use X86.Init.{
+  List, Nat, Option, [], eqNat, false, inl, inr, mulNat, none, some, true, !◌, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌&&◌, ◌∷◌,
+}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.Memory.RmwKind.{implicit, lock}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.Prog.{ask}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.Machine.Request.Req.{fence, load, rmw, store, translate}
+use X86.Sem.Sem.{
+  Sem, attempt, onFault, parAllUnder, parUnder, pure, raise, regs, shows, showsIf, toOption, void,
+  ◌>>=◌,
+}
+use X86.State.Translation.{Access-isShadow, Access-isUser, Translation}
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Sum
+
+-- Bytes loaded early, newest first: `none` until memory that is not plain user memory is met.
+abbrev pub Early : Type 0
+Early = Option (List Bytes)
+
+unfoldable pub Early-after : (x : Early) (q : Req) → Req-Ans q → Early
+Early-after x (translate _ acc) (Translation.ok _) =
+    if Access-isUser acc && ! Access-isShadow acc then x else some (Option.getD x [])
+Early-after x (load loc) v = Option.map (Loc-place loc v ∷◌) x
+Early-after x _ _ = x
+
+-- Make any number of a tree's requests, noting the loads, and resume with the rest.
+unfoldable pub Prog-advance :
+    {α β : Type 0} (x : Early) → Prog β → (Early → Prog β → Prog α) → Prog α
+Prog-advance x (ask q k) resume = Prog.bind Prog.anyBool (elim [
+  | false ↦ resume x (ask q k)
+  | true ↦ ask q λ a. Prog-advance (Early-after x q a) (k a) resume
+])
+Prog-advance x t resume = resume x t
+
+-- `ahead` may advance before each load, which takes the newest early bytes at its place if they
+-- cover it. A store, lock or drain ends this.
+unfoldable pub Prog-reusing : {α β : Type 0} (x : Early) (ahead : Prog β) → Prog α → Prog α
+Prog-reusing x ahead (ask (load loc) k) = Prog-advance x ahead λ y rest.
+    elim (Option.filter (λ z. List.all loc (List.contains (Bytes-loc z)))
+      (Option.bind y (List.find? λ z. overlap loc (Bytes-loc z)))) [
+        | some b ↦
+            Prog-reusing y rest (k (Bits.ofBytes _ (List.map (λ z. byteAfter z (0 # 8) b) loc)))
+        | none ↦ ask (load loc) λ v.
+            Prog-reusing (Option.map (List.filter λ z. ! overlap loc (Bytes-loc z)) y) rest (k v)
+      ]
+Prog-reusing x ahead (ask (rmw implicit loc f) k) =
+    ask (rmw implicit loc f)
+      λ v. Prog-reusing (Option.map (List.filter λ y. ! overlap loc (Bytes-loc y)) x) ahead (k v)
+Prog-reusing x ahead (ask (rmw lock loc f) k) = ask (rmw lock loc f) k
+Prog-reusing x ahead (ask (store kind bytes) k) = ask (store kind bytes) k
+Prog-reusing x ahead (ask (fence Fence.drain) k) = ask (fence Fence.drain) k
+Prog-reusing x ahead (ask q k) = ask q λ a. Prog-reusing x ahead (k a)
+Prog-reusing x ahead t = t
+
+unfoldable pub reusing : (ahead m : Sem Unit) → Sem Unit
+reusing ahead m = λ c r. Prog-reusing none (ahead c r) (m c r)
+
+-- Each of `reads`, whose addresses are known already, may be begun once before any load of `m`,
+-- also if `m` never needs it. In a VMX guest such a read could exit, so none is made.
+unfoldable pub readingAhead : (reads : List (Sem Unit)) (m : Sem Unit) → Sem Unit
+readingAhead reads m = do
+  if (← showsIf loadsReorder (List.length reads != 0 && ! Virt.inVmxGuest (← regs).virt))
+      then reusing (void (parAllUnder loadsReorder (List.map toOption reads))) m
+      else m
+
+-- As `parUnder`, but a fault of `y` waits for `x` except under `d`.
+unfoldable pub inTurnUnder : {α β : Type 0} (order d : Choice) (x : Sem α) (y : Sem β) → Sem (α × β)
+inTurnUnder order d x y = do
+  if (← shows d) then parUnder order x y else do
+    (a, later) ← parUnder order x (attempt y)
+    elim later [ inl e ↦ raise e | inr b ↦ pure (a, b) ]
+
+-- As `par`, but a fault of `y` waits for `x` except under `d`.
+unfoldable pub inTurn : {α β : Type 0} (d : Choice) (x : Sem α) (y : Sem β) → Sem (α × β)
+inTurn d x y = inTurnUnder accessesReorder d x y
+
+-- As `inTurn`, for the loads of two parts of one operand.
+unfoldable pub loadInTurn : {α β : Type 0} (d : Choice) (x : Sem α) (y : Sem β) → Sem (α × β)
+loadInTurn d x y = inTurnUnder loadsReorder d x y
+
+-- As `inTurn`, for a list.
+unfoldable pub allInTurn : {α : Type 0} (d : Choice) → List (Sem α) → Sem (List α)
+allInTurn d [] = pure []
+allInTurn d (m ∷ rest) = do x ← inTurn d m (allInTurn d rest); pure (x.0 ∷ x.1)
+
+-- The loads may come as in `loose`, but a fault is found as in `ordered`. Accessed flags that
+-- `loose` set before its fault stay set.
+unfoldable pub faultsInOrder : {α : Type 0} (loose ordered : Sem α) → Sem α
+faultsInOrder loose ordered = do
+  if (← shows loadsReorder) then onFault loose (λ _. ordered) else ordered
+
+-- Under `d`, loads may be made before their turn. One that faults is made again in its turn.
+unfoldable pub loadAhead :
+    {α : Type 0} (d : Choice) (f : Nat → Sem α) (ks : List Nat) → Sem (List (Nat × Option α))
+loadAhead d f ks = do
+  if ! (← showsIf d (! List.isEmpty ks))
+      then pure (List.map (λ k. (k, none)) ks)
+      else parAllUnder loadsReorder
+          (List.map (λ k. do pure (k, Sum.getRight? (← attempt (f k)))) ks)
+
+-- A load on which no address depends may come after its turn. `m` repeats it.
+unfoldable pub loadLate : {α : Type 0} (early : α) (m : Sem α) → Sem α
+loadLate early m = do
+  if (← shows loadsReorder)
+      then do pure (Option.getD (Sum.getRight? (← attempt m)) early)
+      else pure early
+
+-- The value loaded ahead, or else a load now.
+unfoldable pub orLoad : {α : Type 0} (f : Nat → Sem α) (early : Nat × Option α) → Sem α
+orLoad f early = elim early.1 [ none ↦ f early.0 | some x ↦ pure x ]

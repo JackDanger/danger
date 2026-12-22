@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory once the start code has also put tables into the statics that hold some.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.link.specs.Link use is_cache
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, bounds_range, cache_range, first_stack, in_an_item, is_below_stack, is_fixed,
+    is_in_item, is_outside_cache, is_outside_locals, is_per_thread, is_present, items, locals_range,
+    owns_bounds, owns_settings, owns_slots, place_of, same_owner, settings_range, slots_range,
+    stack_is_above, which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use IsSpace, prepared_ram, tables_are_owned
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, Space, filled_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use end_of, in_range, range
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (mapped : Mapped) where
+  pub record IsInVariable (entry : Entry) : Type 0 where
+    pub it : Definition
+    pub is_item : IsIn (items mapped) it
+    pub is_variable : (contents : _) × (it.contents ≡ Kinds.Variable contents)
+    pub is_inside :
+        ((place_of mapped it).start ≤ entry.place) × (entry.place + 8 ≤ end_of (place_of mapped it))
+
+  abbrev is_variable : Contents → Bool
+  is_variable (Kinds.Variable _) = true
+  is_variable _ = false
+
+  abbrev IsElsewhere : (address : ℕ) → Type 0
+  IsElsewhere address = (it : Definition) → Owns mapped it address → is_variable it.contents ≡ false
+
+  in_another : {it : Definition} {address : ℕ}
+      → Owns mapped it address
+      → is_variable it.contents ≡ false
+      → IsElsewhere address
+  in_another owns is_other _ also =
+      ap (λ (it : Definition). is_variable it.contents) (same_owner mapped also owns) ∙ is_other
+
+  -- Only an item that passes the test can have this address, and no variable does.
+  by_exclusion : (test : Contents → Bool) (address : ℕ) {inside : Bool}
+      → ((contents : Contents) → is_variable contents ≡ true → test contents ≡ false)
+      → ((it : Definition) → Owns mapped it address → test it.contents ≡ false → inside ≡ false)
+      → inside ≡ true
+      → IsElsewhere address
+  by_exclusion _ _ fails excludes is_inside it owns =
+      by_test (is_variable it.contents)
+        (λ holds. absurd (cc only (is_inside, excludes it owns (fails it.contents holds))))
+        λ same. same
+
+  skips : (late : List Entry)
+      → Each IsInVariable late
+      → (address : ℕ) → IsElsewhere address
+      → (bytes : ℕ → ℕ) → filled_in 0 late bytes address ≡ bytes address
+  skips [] _ _ _ _ = refl
+  skips (first ∷ rest) (own, others) address elsewhere bytes =
+      let never : ¬ ((first.place ≤ address) × (address < first.place + 8)) = λ inside.
+        let wrong : true ≡ false =
+          sym (ap is_variable own.is_variable.1)
+          ∙ elsewhere own.it
+              (record { is_item = own.is_item; is_inside = omega only (inside, own.is_inside) }) in
+        cc only wrong in
+      skips rest others address elsewhere _
+      ∙ (stored_writes 8 (0 + first.place) (0 + first.target) bytes).keeps address
+          (grind_qf only never)
+
+  pub skips_cache : (late : List Entry)
+      → Each IsInVariable late
+      → (address : ℕ) → in_range (cache_range mapped) address ≡ true
+      → (bytes : ℕ → ℕ) → filled_in 0 late bytes address ≡ bytes address
+  skips_cache late each address inside = skips late each address (
+      by_exclusion is_cache address (λ _ holds. grind_qf only holds) (λ _. is_outside_cache mapped)
+        inside)
+
+  pub skips_tables : (space : Space)
+      → IsSpace mapped space
+      → (late : List Entry) → Each IsInVariable late
+      → (address : ℕ)
+      → (in_range (cache_range mapped) address ≡ true)
+        ⊎ (in_range (range space.start space.table_size) address ≡ true)
+      → (bytes : ℕ → ℕ) → filled_in 0 late bytes address ≡ bytes address
+  skips_tables _ _ late each address (inl inside) = skips_cache late each address inside
+  skips_tables space is_space late each address (inr inside) = skips late each address (
+      in_another (tables_are_owned mapped space is_space address inside).0
+        (ap is_variable mapped.has_settings.1.1))
+
+  mod _ (space : Space) (late : List Entry) (ram : ℕ → ℕ) where
+    -- Making the tables changes only the cache and the stack.
+    pub record IsFinished : Type 0 where
+      pub are_bytes : AreBytes ram
+      pub in_variables : Each IsInVariable late
+      pub keeps : (address : ℕ)
+          → in_range (cache_range mapped) address ≡ false
+          → in_range (range space.start space.table_size) address ≡ false
+          → in_range space.stack address ≡ false
+          → ram address ≡ filled_in 0 late (prepared_ram mapped space) address
+
+mod _ {mapped : Mapped} {space : Space} {late : List Entry} {ram : ℕ → ℕ}
+    (finished : IsFinished mapped space late ram) (is_space : IsSpace mapped space)
+    (address : ℕ) where
+  if_present :
+      is_present mapped address ≡ true
+      → in_range (cache_range mapped) address ≡ false
+      → (Owns mapped mapped.settings address → in_range (settings_range mapped) address ≡ true)
+      → ram address ≡ filled_in 0 late (prepared_ram mapped space) address
+  if_present present not_cache if_settings =
+      let no_table : ¬ (in_range (range space.start space.table_size) address ≡ true) = λ inside.
+        let (owns, outside) = tables_are_owned mapped space is_space address inside in
+        cc only (outside, if_settings owns) in
+      let no_stack : ¬ (in_range space.stack address ≡ true) =
+        λ inside. cc only (present, is_space.is_apart address inside) in
+      finished.keeps address not_cache (grind_qf only no_table) (grind_qf only no_stack)
+
+  pub finished_item : {it : Definition}
+      → Owns mapped it address
+      → is_cache it.contents ≡ false
+      → ¬ (it ≡ mapped.settings)
+      → ram address ≡ filled_in 0 late (prepared_ram mapped space) address
+  finished_item owns is_plain differs =
+      if_present (rw (is_in_item mapped (λ _. true) owns refl))
+        (is_outside_cache mapped owns is_plain)
+        λ also. absurd (differs (same_owner mapped owns also))
+
+  abbrev IsKept : Type 0
+  IsKept = ram address ≡ prepared_ram mapped space address
+
+  unless_variable :
+      IsElsewhere mapped address
+      → filled_in 0 late (prepared_ram mapped space) address ≡ prepared_ram mapped space address
+  unless_variable elsewhere = skips mapped late finished.in_variables address elsewhere _
+
+  pub finished_strings : in_range (first_stack mapped) address ≡ true → IsKept
+  finished_strings inside =
+      let unowned : (it : Definition) → ¬ (Owns mapped it address) =
+        λ _ owns. cc only (inside, is_below_stack mapped owns) in
+      if_present (grind_qf only inside)
+        (grind_qf only (inside, stack_is_above mapped, mapped.program.has_cache.is_in_range,
+          mapped.program.has_bounds.has_locals))
+        (λ owns. absurd (unowned _ owns))
+      ∙ unless_variable λ it owns. absurd (unowned it owns)
+
+  pub finished_bounds : in_range (bounds_range mapped) address ≡ true → IsKept
+  finished_bounds inside =
+      let owns = owns_bounds mapped address inside in
+      finished_item owns (ap is_cache mapped.input_bounds.2.1) (λ same.
+        cc only (sym mapped.input_bounds.2.0 ∙ ap symbol_of same ∙ mapped.has_settings.1.0))
+      ∙ unless_variable (in_another mapped owns (ap (is_variable mapped) mapped.input_bounds.2.1))
+
+  pub finished_settings : in_range (settings_range mapped) address ≡ true → IsKept
+  finished_settings inside =
+      let owns = owns_settings mapped address inside in
+      if_present (rw (is_in_item mapped (λ _. true) owns refl))
+        (is_outside_cache mapped owns (ap is_cache mapped.has_settings.1.1)) (λ _. inside)
+      ∙ unless_variable (in_another mapped owns (ap (is_variable mapped) mapped.has_settings.1.1))
+
+  pub finished_slots : in_range (slots_range mapped) address ≡ true → IsKept
+  finished_slots inside =
+      let owns = owns_slots mapped address inside in
+      let no_stack : ¬ (in_range space.stack address ≡ true) = λ also.
+        grind_qf only (is_in_item mapped (λ _. true) owns refl, is_space.is_apart address also) in
+      finished.keeps address (is_outside_cache mapped owns (ap is_cache mapped.has_settings.1.1))
+        (grind_qf only (inside, is_space.has_tables)) (grind_qf only no_stack)
+      ∙ unless_variable (in_another mapped owns (ap (is_variable mapped) mapped.has_settings.1.1))
+
+  pub finished_constants : in_an_item mapped is_fixed address ≡ true → IsKept
+  finished_constants found =
+      let (it, owns, fixed) = which_item mapped is_fixed address found in
+      let kinds : (contents : Contents)
+          → is_fixed contents ≡ true
+          → (is_cache contents ≡ false) × (is_variable mapped contents ≡ false) =
+        λ _ holds. grind_qf only holds in
+      finished_item owns (kinds it.contents fixed).0 (λ same.
+        let wrong : true ≡ false =
+          sym fixed
+          ∙ ap (λ (own : Definition). is_fixed own.contents) same
+          ∙ ap is_fixed mapped.has_settings.1.1 in
+        cc only wrong)
+      ∙ unless_variable (in_another mapped owns (kinds it.contents fixed).1)
+
+  pub finished_locals : in_range (locals_range mapped) address ≡ true → IsKept
+  finished_locals inside =
+      if_present (grind_qf only inside)
+        (grind_qf only (inside, mapped.program.has_cache.is_in_range))
+        (λ owns. absurd (
+          cc only
+            (inside, is_outside_locals mapped owns (ap is_per_thread mapped.has_settings.1.1))))
+      ∙ unless_variable (
+          by_exclusion mapped is_per_thread address (λ _ holds. grind_qf only holds)
+            (λ _. is_outside_locals mapped) inside)

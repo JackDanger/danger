@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The steps for arithmetic with two results, and for funnel shifts.
+
+mod Wide {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleDenotation.Context use gives
+from RattleDenotation.Intrinsics use as_struct, intrinsic_action
+from RattleIntegers.Integer use floor_div, pos, ℤ
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Operators use funnel_value, halves, wide_values, with_overflow, wrap
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use
+    IntTy, Intrinsic, Operand, Ty, TypeDefinition, WideOp, assign, funnel_shl, funnel_shr,
+    intrinsic, wide
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, from_args, instance_of, instantiate, variants_of
+from RattleLanguage.Value use
+    Value, aggregate, bool, fits, int, to_bits, to_values, unsigned_of, width
+from RattleOwnership.Values use HasLayout, HasType, HasVariants, bool_type, int_type
+from RattleSep.Places.Typing use aggregate_typed, bool_typed, int_typed
+from RattleSep.Proofs.OneStep use IsOneStep
+from RattleSep.Proofs.Operators use fits-wrap
+from RattleSep.Statements.Control {𝓁} use Activation, Stack, context_for
+from RattleSep.Statements.Features use FeatureFor, with_feature
+from RattleSep.Statements.Operands {𝓁} use
+    AllRead, all_values, IfSome, bind_as, if_bound, operands_read, variant_known, when_some
+from RattleSep.Statements.Rules {𝓁} use receive_rule, value_rule
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Typed, field_types, known_flat, local_type, operand_in, shown_values, type_in
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Plain
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Logic
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+low_half_fits : (t : IntTy) (bits : ℕ) → bits < 2 ^ width t → fits (unsigned_of t) (pos bits) ≡ true
+low_half_fits IntTy.u8 bits small = grind only small
+low_half_fits _ bits small = grind only small
+
+-- The local x has the type `pair`, which is a struct of these two fields. `a_pair refl` proves it.
+pub data IsPair ⦃D : Declarations⦄ (F : Frame) (x : ℕ) (pair : Ty) (first second : Concrete)
+    : Concrete → Type 0 where
+  a_pair : {id : ℕ} {arguments : GenericArgs} {definition : TypeDefinition}
+      → ◌≡◌
+          {A = Option Concrete
+            × Option Concrete
+            × Option TypeDefinition
+            × ℕ
+            × Option (List Concrete)}
+          (local_type F x, type_in F pair, F.known.types id, length definition.variants,
+            field_types F.known (instance_of id arguments) 0)
+          (some (instance_of id arguments), some (instance_of id arguments), some definition, 1,
+            some [ first, second ])
+      → IsPair F x pair first second (instance_of id arguments)
+
+-- An array has fields too.
+abbrev pub IsInstance : Concrete → Type 0
+IsInstance (instance_of _ _) = Unit {0}
+IsInstance _ = ⊥
+
+if_traversed : {A B : Type 0} (P : List B → Type 0) (f : A → Option B) (all : List A)
+    → ((found : List B) → length all ≡ length found → P found)
+    → IfSome (traverse f all) P
+if_traversed _ _ [] h = h [] refl
+if_traversed P f (a ∷ rest) h = if_bound P (f a) _ λ b _. if_bound P (traverse f rest) _ λ _ e.
+    when_some (λ others. P (b ∷ others)) e
+      (if_traversed (λ others. P (b ∷ others)) f rest λ found same. h (b ∷ found) (ap suc same))
+
+is_a_struct : ⦃D : Declarations⦄ (F : Frame) (c : Concrete) {fields : List Concrete}
+    → IsInstance c
+    → variants_of D c ≡ some [ fields ]
+    → as_struct (context_for F) c ≡ some c
+is_a_struct ⦃D⦄ F (instance_of id arguments) _ e =
+    let c = instance_of id arguments in
+    let P = λ (all : List (List Concrete)). length all ≡ 1 → as_struct (context_for F) c ≡ some c in
+    when_some P e
+      (if_bound P (D.types id) _ λ definition is_defined.
+        if_bound P (instantiate D definition.generics (from_args arguments)) _ λ _ _.
+          if_traversed P _ definition.variants λ _ as_many is_one.
+            bind_as (λ (it : TypeDefinition). only_if (eqb (length it.variants) 1) c) is_defined
+            ∙ ap (λ count. only_if (eqb count 1) c) (as_many ∙ is_one))
+      refl
+is_a_struct _ _ h _ = absurd h
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {X : Activation} {Γ : Hypotheses}
+    {A : Assigned} {s : Stack} {x : ℕ} {sources : List Operand} {found : List Typed} where
+  by_definition :
+      (name : Intrinsic) ⦃one : IsOneStep (intrinsic name sources)⦄ ⦃has : FeatureFor name⦄
+      (c : Concrete) (v : Value)
+      → local_type X.frame x ≡ some c
+      → traverse (operand_in A) sources ≡ some found
+      → intrinsic_action (context_for X.frame) name (shown_values found) ≡ gives v
+      → (HasLayout c → HasType c v)
+      → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (assign x (intrinsic name sources)) s)
+  by_definition name ⦃has = has⦄ c v is_c are acts typed = record {
+    run = λ rest. record {
+      it = record {
+        it = λ begun.
+            (value_rule {X = X} {A = A} {s = s} {x = x} {r = intrinsic name sources} v
+                (λ _ l knows.
+                  let values = all_values X.frame l (
+                    when_some (AllRead X.frame l sources) are
+                      (operands_read X.frame l knows sources)) in
+                  inl (
+                    with_feature name has
+                    ∙ bind_as (intrinsic_action (context_for X.frame) name)
+                        (values.0 ∙ ap some values.2)
+                    ∙ acts))
+                (receive_rule c v is_c refl (typed (begun.each x c is_c)) rest.it)).it
+              begun;
+      };
+    };
+  }
+
+  pub funneling : {t : IntTy} (to_the_left : Bool) (n : ℤ)
+      → ◌≡◌ {A = Option Concrete × Option (List Typed)}
+          (local_type X.frame x, traverse (operand_in A) sources)
+          (some (int_type t), some found)
+      → funnel_value to_the_left (shown_values found) ≡ some (int t (wrap t n))
+      → Plain
+          (After X Γ ((x, (int_type t, int t (wrap t n))) ∷ A) s)
+          (At X Γ A (assign x (intrinsic (cond to_the_left funnel_shl funnel_shr) sources)) s)
+  funneling {t} true n e is =
+      by_definition funnel_shl _ _ (λ j. (e j).0) (λ j. (e j).1) (bind_as gives is)
+        λ _. int_typed t _ (fits-wrap t n)
+  funneling {t} false n e is =
+      by_definition funnel_shr _ _ (λ j. (e j).0) (λ j. (e j).1) (bind_as gives is)
+        λ _. int_typed t _ (fits-wrap t n)
+
+  mod _ {op : WideOp} {pair : Ty} where
+    pub two_results : {c d own : Concrete} {hides : Bool} {a b : Value}
+        → local_type X.frame x ≡ some own
+        → type_in X.frame pair ≡ some own
+        → IsInstance own
+        → HasVariants own hides [ [ c, d ] ]
+        → has_overlaid_fields D own ≡ false
+        → traverse (operand_in A) sources ≡ some found
+        → wide_values op (shown_values found) ≡ some [ a, b ]
+        → HasType c a
+        → HasType d b
+        → Plain
+            (After X Γ ((x, (own, aggregate own 0 (to_values [ a, b ]))) ∷ A) s)
+            (At X Γ A (assign x (intrinsic (wide op pair) sources)) s)
+    two_results {c} {d} {own} {hides} {a} {b} is_local is_named is_instance has_fields flat are is
+          first second =
+        let is_struct =
+          bind_as (as_struct (context_for X.frame)) is_named
+          ∙ is_a_struct X.frame own is_instance has_fields.variants_are in
+        by_definition (wide op pair) own (aggregate own 0 (to_values [ a, b ])) is_local are
+          (λ j.
+            bind (is_struct j)
+              λ ty. bind (is j) λ fields. gives (aggregate ty 0 (to_values fields)))
+          λ laid.
+            aggregate_typed {hides = hides} {k = 0} {types = [ c, d ]} laid
+              (record { variants = [ [ c, d ] ]; has_variants = has_fields; found = refl }) flat
+              (a, (b, tt)) (first, (second, tt))
+
+    pairing : {c d own : Concrete} {a b : Value}
+        → IsPair X.frame x pair c d own
+        → traverse (operand_in A) sources ≡ some found
+        → wide_values op (shown_values found) ≡ some [ a, b ]
+        → HasType c a
+        → HasType d b
+        → Plain
+            (After X Γ ((x, (own, aggregate own 0 (to_values [ a, b ]))) ∷ A) s)
+            (At X Γ A (assign x (intrinsic (wide op pair) sources)) s)
+    pairing {c} {d} {a} {b} (a_pair {id} {arguments} {definition} e) are is first second =
+        let own = instance_of id arguments in
+        let is_struct : bind (type_in X.frame pair) (as_struct (context_for X.frame)) ≡ some own =
+          (λ j. bind (e j).1 (as_struct (context_for X.frame)))
+          ∙ bind_as (λ (it : TypeDefinition). only_if (eqb (length it.variants) 1) own)
+              (X.frame.known.has_types id definition λ j. (e j).2)
+          ∙ λ j. only_if (eqb (e j).3 1) own in
+        by_definition (wide op pair) own (aggregate own 0 (to_values [ a, b ])) (λ j. (e j).0) are
+          (λ j.
+            bind (is_struct j)
+              λ ty. bind (is j) λ fields. gives (aggregate ty 0 (to_values fields)))
+          λ laid.
+            aggregate_typed laid (variant_known X.frame.known own 0 [ c, d ] λ j. (e j).4)
+              (known_flat X.frame.known own 0 [ c, d ] λ j. (e j).4)
+              (a, (b, tt)) (first, (second, tt))
+
+    -- A checked operation is this, and then a branch on the flag. The exact result is n.
+    pub overflowing : {t : IntTy} {own : Concrete} (n : ℤ)
+        → IsPair X.frame x pair (int_type t) bool_type own
+        → traverse (operand_in A) sources ≡ some found
+        → wide_values op (shown_values found) ≡ with_overflow t n
+        → Plain
+            (After X Γ
+              ((x, (own, aggregate own 0 (to_values [ int t (wrap t n), bool (not (fits t n)) ])))
+                ∷ A)
+              s)
+            (At X Γ A (assign x (intrinsic (wide op pair) sources)) s)
+    overflowing {t} n e are is = pairing e are is (int_typed t _ (fits-wrap t n)) (bool_typed _)
+
+    pub widening : {own : Concrete} (t : IntTy) (n : ℤ)
+        → let high = floor_div n (2 ^ width t) in
+          IsPair X.frame x pair (int_type (unsigned_of t)) (int_type t) own
+          → traverse (operand_in A) sources ≡ some found
+          → wide_values op (shown_values found) ≡ halves t n
+          → fits t high ≡ true
+          → Plain
+              (After X Γ
+                ((x, (own,
+                    aggregate own 0
+                      (to_values [ int (unsigned_of t) (pos (to_bits t n)), int t high ])))
+                  ∷ A)
+                s)
+              (At X Γ A (assign x (intrinsic (wide op pair) sources)) s)
+    widening t n e are is small =
+        pairing e are is (int_typed _ _ (low_half_fits t _ (to_bits-lt t n))) (int_typed t _ small)

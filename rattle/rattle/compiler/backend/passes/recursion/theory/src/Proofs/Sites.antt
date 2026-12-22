@@ -1,0 +1,430 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two places where the code changes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use Context, concrete, gives, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, and_then, exiting, finish_with, or_fault, returning as leaving, run_body
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, read_known, update
+from RattleDenotation.Operations use Call, Op, call as invoking
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Options use any, bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use
+    Body, FunctionRef, GenericArg, Local, Operand, Term, binary, call, constant, copy, exit,
+    function, known, return, skip, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Environment, add_terms, concrete_term, instantiate, lookup, part_of
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Agreement use run_body-early, update-same
+from RattleMirOptimizer.Proofs.Copying.Guarded use
+    Guarded, guarded_at, guarded_bad, guarded_fault, guarded_pure
+from RattleMirOptimizer.Proofs.Copying.Statements use callee_tree
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleMirOptimizer.Proofs.Renaming use callee_at, kept_found
+from RattleRecursion.Moves use Move, moving, pass_arguments
+from RattleRecursion.Owed use
+    Join, Operation, Owed, after_call, ending, exclusive_or, is_constant_of, is_same_type,
+    joined_with, just_result, product, sum, type_of, wrapping_form
+from RattleRecursion.Proofs.Cutting use CutBody
+from RattleRecursion.Proofs.Gatherer use result_is_word, sets_gatherer
+from RattleRecursion.Proofs.Joins use constant_is_word, join_is_total, join_regroups
+from RattleRecursion.Proofs.Locals use
+    agree_gathers, both_hold, found_holding, found_in_front, same_type_lem
+from RattleRecursion.Proofs.Moves use moves_pass
+from RattleRecursion.Proofs.Owing use comes_after_call
+from RattleRecursion.Proofs.Setup use
+    Agree, Case, Stop, Stops, TakesOver, calls, flows, is_good, itself, resume, setting_of, total,
+    types
+from RattleRecursion.Proofs.Stale.Expressions use kept_read
+from RattleRecursion.Turning use
+    Scope, are_parameters, can_gather, gathering, is_gatherer, is_itself, paying, restart, returning
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind, trigger-bind
+from RattleTrees.Tree use pure, trigger, ◌>>=◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## A function's first terms are its generic arguments
+
+keeps_earlier_terms :
+    (target : Target) (part : Concrete → ℕ → Option Concrete) (terms : List Term)
+    (earlier : Environment) (index : ℕ) (it : Option Concrete)
+    → get_elem? earlier index ≡ some it
+    → get_elem? (add_terms target part terms earlier) index ≡ some it
+keeps_earlier_terms _ _ [] _ _ _ p = p
+keeps_earlier_terms target part (term ∷ rest) earlier index it p =
+    let more = [ concrete_term target part earlier term ] in
+    keeps_earlier_terms target part rest (earlier ++ more) index it
+      (found_in_front earlier more index it p)
+
+found_mapped : (list : List Concrete) (index : ℕ) (it : Concrete)
+    → get_elem? list index ≡ some it
+    → get_elem? (map some list) index ≡ some (some it)
+found_mapped [] _ it never = absurd (none-ne-some it never)
+found_mapped (first ∷ _) zero it p = λ i. some (p i)
+found_mapped (_ ∷ rest) (suc index) it p = found_mapped rest index it p
+
+reads_parameters :
+    (context : Context) (locals : Locals) (values : List Concrete) (first : ℕ)
+    (arguments : List GenericArg)
+    → are_parameters first (length values) arguments ≡ true
+    → ((index : ℕ) (it : Concrete)
+        → get_elem? values index ≡ some it
+        → lookup context.environment (first + index) ≡ some it)
+    → traverse (read_known context locals) arguments ≡ some values
+reads_parameters _ _ [] _ [] _ _ = refl
+reads_parameters context locals (value ∷ values) first (known index ∷ rest) p found =
+    let (same, later) =
+      both_hold (eqb index first) (are_parameters (suc first) (length values) rest) p in
+    let here : index ≡ first + 0 = omega only ((eqb-eq-true_iff index first).0 same) in
+    let others = reads_parameters context locals values (suc first) rest later λ i it q.
+      let further : suc first + i ≡ first + suc i = omega in
+      ap (lookup context.environment) further ∙ found (suc i) it q in
+    λ i.
+      bind ((ap (lookup context.environment) here ∙ found 0 value refl) i)
+        λ a. bind (others i) λ more. some (a ∷ more)
+reads_parameters _ _ _ _ _ never _ = absurd (false≢true never)
+
+if_found : {A : Type 0} (test : Bool) (it : Option A) (a : A)
+    → cond test it none ≡ some a
+    → (test ≡ true) × (it ≡ some a)
+if_found true _ _ p = (refl, p)
+if_found false _ a never = absurd (none-ne-some a never)
+
+is_value : (it : Option Value) → is_some it ≡ true → (value : Value) × (it ≡ some value)
+is_value (some value) _ = (value, refl)
+is_value none never = absurd (false≢true never)
+
+wraps_plainly : (operation : Operation) (value : Value)
+    → gives_in (binary_mode (wrapping_form operation)) value ≡ gives value
+wraps_plainly sum _ = refl
+wraps_plainly product _ = refl
+wraps_plainly exclusive_or _ = refl
+
+mod _ (c : Case) where
+  abbrev run : Body → Locals → Code Flow
+  run = run_body c.context (types c)
+
+  names_itself : (callee : FunctionRef) (locals : Locals)
+      → is_itself c.join c.id c.f callee ≡ true
+      → callee_at c.context locals callee ≡ (false, some (itself c))
+  names_itself (function id arguments) locals p =
+      let count = c.f.generics.parameter_count in
+      let (same_id, own) = both_hold (eqb id c.id) (are_parameters 0 count arguments) p in
+      let (environment, made, same) =
+        bind_found (instantiate c.source.declarations c.f.generics c.generic_args) _
+          c.has_context in
+      let (as_many, is_made) = only_if_found (eqb (length c.generic_args) count) _ made in
+      let is_environment =
+        is_made ∙ ap (λ (it : Context). it.environment) (some-injective _ c.context same) in
+      let are_read =
+        reads_parameters c.context locals c.generic_args 0 arguments
+          (ap (λ n. are_parameters 0 n arguments)
+              ((eqb-eq-true_iff (length c.generic_args) count).0 as_many)
+            ∙ own)
+          λ index it found.
+            let at : 0 + index ≡ index = omega in
+            (λ i. lookup (sym is_environment i) (at i)) ∙ λ i.
+            bind
+              (keeps_earlier_terms c.source.declarations.target
+                (part_of c.source.declarations c.source.declarations.limits.max_type_depth)
+                c.f.generics.terms (map some c.generic_args) index (some it)
+                (found_mapped c.generic_args index it found) i)
+              λ term. term in
+      λ i. (false,
+        bind (are_read i)
+          λ them. some (record { id = (eqb-eq-true_iff id c.id).0 same_id i; generic_args = them }))
+  names_itself _ _ never = absurd (false≢true never)
+
+  is_early : (destination : Local) (callee : FunctionRef) (arguments : List Operand)
+      → is_itself c.join c.id c.f callee ≡ true
+      → late_method (call destination callee arguments) ≡ none
+  is_early _ (function _ _) _ _ = refl
+  is_early _ _ _ never = absurd (false≢true never)
+
+  mod _ (it : Join) (is_join : c.join ≡ some it) where
+    abbrev IsWord : Value → Type 0
+    IsWord value = has_type c.context value (type_of it.word) ≡ true
+
+    abbrev join : Value → Value → Option Value
+    join = binary_value (wrapping_form it.operation)
+
+    gathers : {so_far : Value} {assigned : List Local} {new old : Locals}
+        → Agree c so_far assigned new old
+        → (other : Operand) (value : Value) (rest : Body) → read c.context old other ≡ some value
+        → IsWord value
+        → (later : Value) × (join so_far value ≡ some later)
+          × IsWord later
+          × (run (gathering it other ⨾ rest) new ≡ run rest (update new it.gatherer later))
+    gathers {so_far} {new} {old} agree other value rest found typed =
+        let ty = type_of it.word in
+        let operator = wrapping_form it.operation in
+        let finishing =
+          λ (a b : Value). bind (binary_value operator a b) (gives_in (binary_mode operator)) in
+        let (holds, _, is_word) = agree.gathers it is_join in
+        let (later, joined, also) =
+          join_is_total c.context it.word it.operation so_far value is_word typed in
+        let is_read = kept_found (kept_read c.context old new agree.carries other) found in
+        let evaluates : evaluate c.context new (binary operator ty (copy it.gatherer) other)
+            ≡ gives later =
+          (λ i.
+            bind (bind (holds i) λ own. only_if (has_type c.context own ty) own)
+              λ a. bind (is_read i) (finishing a))
+          ∙ (λ i. bind (only_if (is_word i) so_far) λ a. finishing a value)
+          ∙ (λ i. bind (joined i) (gives_in (binary_mode operator)))
+          ∙ wraps_plainly it.operation later in
+        (later, joined, also,
+          sets_gatherer c it is_join (binary operator ty (copy it.gatherer) other) later rest new
+            evaluates also refl)
+
+    gathered_value : {so_far : Value} {assigned : List Local} {new old : Locals}
+        → Agree c so_far assigned new old
+        → (other : Operand) → can_gather c.join c.id c.f assigned it other ≡ true
+        → (value : Value) × (read c.context old other ≡ some value) × IsWord value
+    gathered_value {assigned} {old} agree (copy x) p =
+        let is_parameter = ltb x (length c.f.parameters) in
+        let (is_set, typed) = both_hold (is_parameter || any (eqb x) assigned) _ p in
+        let (ty, declared, same) =
+          found_holding (get_elem? (types c) x) (is_same_type (type_of it.word)) typed in
+        let (value, found) = is_value (old x) (by_kind is_parameter refl is_set ty declared) in
+        (value, found,
+          agree.typed it x value is_join
+            (declared ∙ λ i. some (sym (same_type_lem (type_of it.word) ty same) i)) found)
+      where
+        by_kind : (b : Bool)
+            → ltb x (length c.f.parameters) ≡ b
+            → b || any (eqb x) assigned ≡ true
+            → (ty : RattleLanguage.Syntax.Ty) → get_elem? (types c) x ≡ some ty
+            → is_some (old x) ≡ true
+        by_kind true q _ _ _ = agree.parameters x ((ltb-eq-true_iff _ _).0 q)
+        by_kind false _ q ty declared =
+            agree.variables x (index_in_bounds (types c) x ty declared) q
+    gathered_value {old} _ (constant ty bits) p =
+        let (same, small) =
+          both_hold (is_same_type ty (type_of it.word)) (is_constant_of it.word bits) p in
+        let (value, found, typed) = constant_is_word c.context it.word it.operation bits small in
+        (value,
+          (λ i. read c.context old (constant (same_type_lem ty (type_of it.word) same i) bits))
+            ∙ found,
+          typed)
+
+    takes_over : (before : Locals) (other : Operand) (so_far value later : Value)
+        → IsWord so_far
+        → IsWord value
+        → read c.context before other ≡ some value
+        → join so_far value ≡ some later
+        → TakesOver c before (joined_with other) so_far later
+    takes_over _ _ so_far value later first second found joined answer whole is_result _ amount =
+        let inner : join value answer ≡ some whole =
+          sym (λ i. bind (found i) λ x. total (is_join i) x answer) ∙ amount in
+        (λ i. total (is_join i) later answer)
+        ∙ sym (λ i. bind (joined i) λ left. join left answer)
+        ∙ join_regroups c.context it.word it.operation so_far value answer first second
+            (result_is_word c it is_join answer is_result)
+        ∙ (λ i. bind (inner i) (join so_far))
+        ∙ sym λ i. total (is_join i) so_far whole
+
+  -- The target pays what is owed into the gatherer.
+  pays : {so_far : Value} {assigned : List Local} {new old : Locals}
+      → Agree c so_far assigned new old
+      → (owed : Owed) (rest code : Body) → paying c.join c.id c.f assigned owed rest ≡ some code
+      → (later : Value) × (paid : Locals) × (run code new ≡ run rest paid)
+        × Agree c later assigned paid old
+        × TakesOver c old owed so_far later
+  pays {so_far} {new} agree just_result rest code p = (so_far, new,
+      ap (λ it. run it new) (sym (some-injective rest code p)), agree,
+      λ answer value _ _ same. ap (total c.join so_far) (some-injective answer value same))
+  pays {so_far} {assigned} {new} {old} agree (joined_with other) rest code p =
+      let (it, is_join, checked) = bind_found c.join _ p in
+      let (may, same) =
+        only_if_found (can_gather c.join c.id c.f assigned it other) (gathering it other ⨾ rest)
+          checked in
+      let (value, found, typed) = gathered_value it is_join agree other may in
+      let (later, joined, is_word, runs) = gathers it is_join agree other value rest found typed in
+      (later, update new it.gatherer later, ap (λ body. run body new) (sym same) ∙ runs,
+        agree_gathers c it later is_join is_word agree,
+        takes_over it is_join old other so_far value later (agree.gathers it is_join).2 typed found
+          joined)
+
+  abbrev giving : Option Value → Code Flow
+  giving it = or_fault (bind it λ value. some (leaving value))
+
+  abbrev stopping : Option Value → Code Stop
+  stopping it = or_fault (bind it λ value. some (flows (leaving value)))
+
+  returns : (source : Operand) (rest : Body) (locals : Locals) (value : Value)
+      → read c.context locals source ≡ some value
+      → run (return source ⨾ rest) locals ≡ pure (leaving value)
+  returns _ rest _ value p =
+      (λ i. giving (p i) >>= and_then (run rest)) ∙ pure-bind (leaving value) (and_then (run rest))
+
+mod _ (c : Case) (scope : Scope) where
+  abbrev Matched : (so_far : Value) → Code Flow → Code Stop → Type 1
+  Matched so_far = Guarded (setting_of c.source) (is_good c) (Stops c scope so_far scope.assigned)
+
+  mod _ (source : Operand) (so_far : Value) (new old : Locals)
+      (agree : Agree c so_far scope.assigned new old) where
+    returns_value : (value : Value)
+        → read c.context old source ≡ some value
+        → (join : Option Join) → c.join ≡ join
+        → (good : Bool) → has_type c.context value c.f.result ≡ good
+        → Matched so_far (run c (returning join source) new) (pure (flows (leaving value)))
+    returns_value value _ _ _ false bad = guarded_bad (flows (leaving value)) bad
+    returns_value value found none is true _ =
+        guarded_at
+          (returns c source skip new value
+            (kept_found (kept_read c.context old new agree.carries source) found))
+          refl (guarded_pure (leaving value) (flows (leaving value)) λ i. total (is i) so_far value)
+    returns_value value found (some it) is true good =
+        let last = return (copy it.gatherer) ⨾ skip in
+        let (later, joined, _, runs) =
+          gathers c it is agree source value last found (result_is_word c it is value good) in
+        guarded_at
+          (runs
+            ∙ returns c (copy it.gatherer) skip (update new it.gatherer later) later
+                (update-same new it.gatherer it.gatherer later refl))
+          refl
+          (guarded_pure (leaving later) (flows (leaving value))
+            ((λ i. total (is i) so_far value) ∙ joined))
+
+    returns_alike : (found : Option Value)
+        → read c.context old source ≡ found
+        → Matched so_far (run c (returning c.join source) new) (stopping c found)
+    returns_alike none _ = guarded_fault
+    returns_alike (some value) p = returns_value value p c.join refl _ refl
+
+  pub cut_return : (source : Operand) (rest : Body)
+      → CutBody c scope (returning c.join source) (return source ⨾ rest)
+  cut_return source rest = record {
+    first = λ locals. stopping c (read c.context locals source);
+    splits = λ locals. splits (read c.context locals source);
+    refines = λ so_far new old agree. returns_alike source so_far new old agree _ refl;
+  }
+    where
+      splits : (found : Option Value)
+          → (giving c found >>= and_then (run c rest)) ≡ (stopping c found >>= resume c)
+      splits none = fault-bind (and_then (run c rest)) ∙ sym (fault-bind (resume c))
+      splits (some value) =
+          pure-bind (leaving value) (and_then (run c rest))
+          ∙ sym (pure-bind (flows (leaving value)) (resume c))
+
+  mod _ (destination : Local) (arguments : List Operand) (rest : Body) where
+    abbrev after_answer : Locals → Value → Code Flow
+    after_answer locals answer =
+        finish_with c.context (types c) locals destination answer >>= and_then (run c rest)
+
+    abbrev result_type : Option Concrete
+    result_type = bind (get_elem? (types c) destination) (concrete c.context)
+
+    abbrev at_call : Locals → Option (List Value) → Option Concrete → Code Stop
+    at_call locals values result = or_fault values >>= λ them.
+        or_fault result >>= λ ty. pure (calls them ty (after_answer locals))
+
+    abbrev calling : Locals → Option (List Value) → Option Concrete → Code Flow
+    calling locals values result = or_fault values >>= λ them. or_fault result >>= λ ty.
+        trigger {E = Op ⊕ Call} (std.Logic.inr (invoking (itself c) them ty))
+        >>= finish_with c.context (types c) locals destination
+
+    call_splits : (locals : Locals) (values : Option (List Value)) (result : Option Concrete)
+        → (calling locals values result >>= and_then (run c rest))
+          ≡ (at_call locals values result >>= resume c)
+    call_splits _ none _ =
+        ap (λ it. it >>= and_then (run c rest)) (fault-bind _)
+        ∙ fault-bind _
+        ∙ sym (ap (λ it. it >>= resume c) (fault-bind _) ∙ fault-bind _)
+    call_splits _ (some them) none =
+        ap (λ it. it >>= and_then (run c rest)) (pure-bind them _ ∙ fault-bind _)
+        ∙ fault-bind _
+        ∙ sym (ap (λ it. it >>= resume c) (pure-bind them _ ∙ fault-bind _) ∙ fault-bind _)
+    call_splits locals (some them) (some ty) =
+        ap (λ it. it >>= and_then (run c rest)) (pure-bind them _ ∙ pure-bind ty _)
+        ∙ bind_assoc _ (finish_with c.context (types c) locals destination) (and_then (run c rest))
+        ∙ trigger-bind _ (after_answer locals)
+        ∙ sym (
+            ap (λ it. it >>= resume c) (pure-bind them _ ∙ pure-bind ty _)
+            ∙ pure-bind (calls them ty (after_answer locals)) (resume c))
+
+    mod _ (moves : List Move) (owed : Owed) (code : Body)
+        (can_move : pass_arguments
+            (types c)
+            c.f.parameters
+            (λ local. not (is_gatherer c.join local))
+            arguments moves
+          ≡ true)
+        (is_owed : ending c.join c.f.result scope.next scope.exits rest (after_call destination)
+          ≡ some owed)
+        (is_paid : paying c.join c.id c.f scope.assigned owed
+            (moving moves (exit scope.depth ⨾ skip))
+          ≡ some code)
+        (so_far : Value) (new old : Locals) (agree : Agree c so_far scope.assigned new old) where
+      restarts_with : (values : List Value) (ty : Concrete)
+          → traverse (read c.context old) arguments ≡ some values
+          → (good : Bool) → have_types c.context values c.f.parameters ≡ good
+          → Matched so_far (run c code new) (pure (calls values ty (after_answer old)))
+      restarts_with values ty _ false bad = guarded_bad (calls values ty (after_answer old)) bad
+      restarts_with values ty found true typed =
+          let last = exit scope.depth ⨾ skip in
+          let (later, paid, runs, also, taken) =
+            pays c agree owed (moving moves last) code is_paid in
+          let (moved, passes, fresh) =
+            moves_pass c arguments moves last later scope.assigned paid old values can_move also
+              found typed in
+          guarded_at (runs ∙ passes ∙ pure-bind (exiting scope.depth moved) (and_then (run c skip)))
+            refl
+            (guarded_pure (exiting scope.depth moved) (calls values ty (after_answer old)) (refl,
+              record {
+                later = later;
+                agree = fresh;
+                before = old;
+                owed = owed;
+                takes_over = taken;
+                comes = λ answer is_result.
+                    comes_after_call c old answer is_result owed scope.next scope.exits destination
+                      rest is_owed;
+              }))
+
+      restarts : (values : Option (List Value)) (result : Option Concrete)
+          → traverse (read c.context old) arguments ≡ values
+          → Matched so_far (run c code new) (at_call old values result)
+      restarts none _ _ = guarded_at refl (fault-bind _) guarded_fault
+      restarts (some them) none _ = guarded_at refl (pure-bind them _ ∙ fault-bind _) guarded_fault
+      restarts (some them) (some ty) found =
+          guarded_at refl (pure-bind them _ ∙ pure-bind ty _) (restarts_with them ty found _ refl)
+
+  pub cut_restart :
+      (destination : Local) (callee : FunctionRef) (arguments : List Operand) (moves : List Move)
+      (rest new : Body)
+      → restart c.join c.id c.f scope destination callee arguments moves rest ≡ some new
+      → CutBody c scope new (call destination callee arguments ⨾ rest)
+  cut_restart destination callee arguments moves rest new found =
+      let (tests, later) = if_found _ _ new found in
+      let (is_own, can_move) = both_hold (is_itself c.join c.id c.f callee) _ tests in
+      let (owed, is_owed, is_paid) = bind_found _ _ later in
+      let values = λ (locals : Locals). traverse (read c.context locals) arguments in
+      let result = result_type destination arguments rest in
+      record {
+        first = λ locals. at_call destination arguments rest locals (values locals) result;
+        splits = λ locals.
+            let go = λ (it : RattleLanguage.Value.Callee). or_fault (values locals) >>= λ them.
+            or_fault result >>= λ ty.
+            trigger {E = Op ⊕ Call} (std.Logic.inr (invoking it them ty))
+            >>= finish_with c.context (types c) locals destination in
+            run_body-early c.context (types c) (call destination callee arguments) rest locals
+              (is_early c destination callee arguments is_own)
+            ∙ ap (λ it. it >>= and_then (run c rest))
+                ((λ i. callee_tree (names_itself c callee locals is_own i) >>= go)
+                  ∙ pure-bind (itself c) go)
+            ∙ call_splits destination arguments rest locals (values locals) result;
+        refines = λ so_far t s agree.
+            restarts destination arguments rest moves owed new can_move is_owed is_paid so_far t s
+              agree (values s) result refl;
+      }

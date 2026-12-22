@@ -1,0 +1,268 @@
+-- Copyright 2009-2021 Intel Corporation
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Anthropic, 2026-12-14
+
+-- The kernel in AVX2 and FMA for 8 lanes, or in AVX-512 for 16.
+--
+-- rdi goes through the order, up to rsi. rdx has the walkers, rcx the queues, r8 the boxes, r12 the
+-- links and r9 their count. The balls, their count and `enough` stay on the stack. r10 is 7, and
+-- vectors 13 to 15 are twice each lane's number, 0 and `GRAZE`. In AVX-512, vector 16 is `DEAD`.
+--
+-- In a turn, rbx points to the walker. r13 is its number, r11 its link, rbp its depth and vector 12
+-- its end.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Rattle.kernel.specs.Steps use
+    CAUSE, DEAD, DEPTH, END, KEYS, LANES, LINK, NODES, PARTS, PLACE, TIME, WORDS
+from Rattle.kernel.specs.Tests use GRAZE
+from RattleAssembly.Body use Body
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    Place, adc, add, al, and, at, byte, cmove, cmp, dec, dword, eax, ebp, ebx, imm, imul3, inc,
+    indexed, ja, jae, jb, je, jmp, jne, jnz, kandq, kmovq, label, lea, machine_code, minus, mov,
+    movzx, popcnt, prefetcht0, r10, r10d, r11, r11b, r11d, r12, r13, r13b, r13d, r14, r14d, r15, r8,
+    r9, rax, rbp, rbx, rcx, rdi, rdx, ret, rorx, rsi, rsp, sbb, shl, shr, test, tzcnt, vaddps,
+    vblendvps, vcmpltps, vcmpnltps, vfmadd231ps, vfmsub132ps, vfmsub213ps, vfmsub231ps,
+    vfnmadd231ps, vmaxps, vminps, vmovd, vmovmskps, vmovq, vmovups, vmulps, vpaddd, vpandd,
+    vpblendmd, vpbroadcastd, vpcmpeqd, vpermq_imm, vpminud, vpmovzxbw, vpmovzxwd, vpord, vpshufd,
+    vpunpcklqdq, vshufi64x2, vsqrtps, vsubps, vzeroupper, xmm0, xmm1, xmm11, xmm12, xmm2, ymm0
+from RattleAssembly.Mnemonics.Places use mask, vector
+from RattleAssembly.Vector use bits256, bits512
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- Labels. Some are only there to cut the proof into steps.
+
+abbrev pub AHEAD : ℕ
+AHEAD = 0
+
+abbrev pub AHEAD_ROWS : ℕ
+AHEAD_ROWS = 1
+
+abbrev pub TURN : ℕ
+TURN = 2
+
+abbrev pub LOAD : ℕ
+LOAD = 3
+
+abbrev pub KIND : ℕ
+KIND = 4
+
+abbrev pub NODE : ℕ
+NODE = 5
+
+abbrev pub PUSH : ℕ
+PUSH = 6
+
+abbrev pub POP : ℕ
+POP = 7
+
+abbrev pub TAKE : ℕ
+TAKE = 8
+
+abbrev pub ENQUEUE : ℕ
+ENQUEUE = 9
+
+abbrev pub NEXT : ℕ
+NEXT = 10
+
+abbrev pub LEAF : ℕ
+LEAF = 11
+
+abbrev pub BLOCK : ℕ
+BLOCK = 12
+
+abbrev pub STOP : ℕ
+STOP = 13
+
+abbrev pub ROWS : ℕ
+ROWS = 14
+
+abbrev pub ROW : ℕ
+ROW = 15
+
+abbrev pub BLEND : ℕ
+BLEND = 16
+
+abbrev pub SOONEST : ℕ
+SOONEST = 17
+
+-- ---- Where the two differ
+
+abbrev pub by_width : {A : Type 0} (avx2 avx512 : A) → A
+by_width = cond (eqb LANES 8)
+
+abbrev v : ℕ → Place
+v = vector (by_width bits256 bits512)
+
+abbrev BYTES : ℕ
+BYTES = 4 * LANES
+
+-- A comparison goes to a vector or to a mask.
+abbrev flags : ℕ → Place
+flags n = by_width (v n) (mask n)
+
+abbrev flag_bits : (low whole : Place) (from : ℕ) → Instruction
+flag_bits low whole from = by_width (vmovmskps low (v from)) (kmovq whole (mask from))
+
+abbrev blend : (to new by : ℕ) → Instruction
+blend to new by =
+    by_width (vblendvps (v to) (v to) (v new) (v by)) (vpblendmd (v to) (mask by) (v to) (v new))
+
+abbrev Shuffle : Type 0
+Shuffle = (to from : Place) (order : ℕ) → Instruction
+
+abbrev quarters : Shuffle
+quarters to from = by_width (vpermq_imm to from) (vshufi64x2 to from from)
+
+-- The code asks the cache for what the walker this many turns on will read.
+abbrev pub LEAD : ℕ
+LEAD = by_width 10 7
+
+-- ---- The parts
+
+abbrev field : (index : ℕ) → Place
+field index = at rbx (4 * index)
+
+abbrev slot : ℕ → Place
+slot n = at rsp (minus (8 * n))
+
+abbrev constant : Place → (bits : ℕ) → List Instruction
+constant to bits = [ mov eax (imm bits), vmovd xmm0 eax, vpbroadcastd to xmm0 ]
+
+abbrev starting : List Instruction
+starting =
+    [ mov (slot 1) rbx, mov (slot 2) rbp, mov (slot 3) r12, mov (slot 4) r13, mov (slot 5) r14,
+      mov (slot 6) r15 ]
+    ++ [ mov r12 (at rsp 8), shl r9 (by_width 3 4), add rsi rdi, mov r10d (imm 7) ]
+    ++ constant (v 15) GRAZE
+    ++ constant (v 14) 0
+    ++ by_width [] (constant (v 16) DEAD)
+    ++ [ mov rax (imm 0x0e0c_0a08_0604_0200), vmovq xmm0 rax ]
+    ++ by_width []
+        [ mov rax (imm 0x1e1c_1a18_1614_1210), vmovq xmm1 rax, vpunpcklqdq xmm0 xmm0 xmm1 ]
+    ++ [ vpmovzxbw ymm0 xmm0, vpmovzxwd (v 13) (by_width xmm0 ymm0), jmp NEXT ]
+
+abbrev lines : (count : ℕ) → (ℕ → Place) → List Instruction
+lines zero _ = []
+lines (suc n) place = lines n place ++ [ prefetcht0 (place (64 * n)) ]
+
+abbrev prefetching : List Instruction
+prefetching =
+    [ label AHEAD, movzx eax (byte (at rdi LEAD)), imul3 eax eax (4 * WORDS),
+      mov eax (indexed rdx rax 1 (4 * LINK)), test al (imm 7), jnz AHEAD_ROWS ]
+    ++ by_width [] [ add rax rax ]
+    ++ lines PARTS (indexed r12 rax 8)
+    ++ [ lea rax (indexed rax rax 2 0) ]
+    ++ lines (3 * PARTS) (indexed r8 rax 8)
+
+abbrev prefetching_rows : List Instruction
+prefetching_rows =
+    let row = λ (n : ℕ). lines (2 * PARTS) λ offset. at rax (4 * BYTES * n + offset) in
+    [ label AHEAD_ROWS, mov ebp eax, and ebp (imm 7), cmp rbp (imm 4), ja TURN ]
+    ++ [ shr eax 3, shl rax (by_width 7 8), add rax (at rsp 24) ]
+    ++ row 0
+    ++ [ cmp rbp (imm 2), jb TURN ]
+    ++ row 1
+    ++ [ je TURN ]
+    ++ row 2
+    ++ [ cmp rbp (imm 4), jb TURN ]
+    ++ row 3
+    ++ [ jmp TURN ]
+
+abbrev turning : List Instruction
+turning =
+    [ label TURN, movzx r13d (byte (at rdi 0)), inc rdi, imul3 ebx r13d (4 * WORDS), add rbx rdx,
+      label LOAD, mov r11d (field LINK), mov ebp (field DEPTH), vpbroadcastd (v 12) (field END),
+      label KIND, cmp rbp (imm 16), jae NEXT, test r11b (imm 7), jnz LEAF ]
+    ++ by_width [ cmp r11 r9 ] [ lea rax (indexed r11 r11 1 0), cmp rax r9 ]
+    ++ [ jae NEXT, imul3 rax r11 (3 * LANES), add rax r8 ]
+
+abbrev slab : (axis : ℕ) (enter exit : Place) → List Instruction
+slab a enter exit = [ vpbroadcastd exit (field a), vpbroadcastd (v 5) (field (3 + a)),
+    vmovups (v 4) (at rax (BYTES * a)), vfmsub213ps (v 4) exit (v 5),
+    vfmsub132ps exit (v 5) (at rax (BYTES * (3 + a))), vminps enter (v 4) exit,
+    vmaxps exit (v 4) exit ]
+
+abbrev narrow : (axis : ℕ) → List Instruction
+narrow a = slab a (v 2) (v 3) ++ [ vmaxps (v 0) (v 2) (v 0), vminps (v 1) (v 3) (v 1) ]
+
+-- The new frame is always written, but counts only if the ray meets a box.
+abbrev pushing : List Instruction
+pushing =
+    [ label NODE ] ++ slab 2 (v 0) (v 1) ++ narrow 1 ++ narrow 0 ++ [ vmaxps (v 0) (v 0) (v 14),
+      vminps (v 1) (v 1) (v 12), vcmpnltps (flags 1) (v 0) (v 1), label PUSH,
+      by_width (vpord (v 0) (v 0) (v 1)) (blend 0 16 1), flag_bits r14d r14 1, imul3 eax ebp BYTES,
+      vmovups (indexed rbx rax 1 (4 * (KEYS + LANES))) (v 0),
+      mov (indexed rbx rbp 4 (4 * (NODES + 1))) r11d, cmp r14 (imm (by_width 0xff 0xffff)),
+      adc rbp (imm 0) ]
+
+abbrev popping : List Instruction
+popping =
+    let node = indexed rbx rbp 4 (4 * NODES) in
+    [ label POP, rorx r15 rbp (by_width 59 58), add r15 rbx, vmovups (v 0) (at r15 (4 * KEYS)),
+      vcmpltps (flags 1) (v 0) (v 12), flag_bits r14d r14 1, popcnt r14 r14,
+      quarters (v 1) (v 0) 0x4e, vpminud (v 1) (v 0) (v 1) ]
+    ++ by_width [] [ quarters (v 2) (v 1) 0xb1, vpminud (v 1) (v 1) (v 2) ]
+    ++ [ vpshufd (v 2) (v 1) 0x4e, vpminud (v 1) (v 1) (v 2), vpshufd (v 2) (v 1) 0xb1,
+        vpminud (v 1) (v 1) (v 2), vpcmpeqd (flags 2) (v 1) (v 0), flag_bits eax rax 2,
+        tzcnt rax rax, label TAKE ]
+    ++ by_width [ mov r11d eax, add r11d node ] [ imul3 r11d node 2, add r11d eax ]
+    ++ [ cmp r11 r9, jae NEXT, vmovd (field TIME) xmm1,
+        mov (dword (indexed r15 rax 4 (4 * KEYS))) (imm DEAD), mov (field PLACE) r11d,
+        mov r11 (indexed r12 r11 8 0), cmp r14 (imm 2), sbb rbp (imm 0), adc rbp (imm 0),
+        mov (field DEPTH) ebp, cmp r14 (imm 0), cmove r11 r10, mov (field LINK) r11d, label ENQUEUE,
+        and r11d (imm 7), shl r11d 8, add r11 rcx, movzx eax (byte (at r11 255)),
+        mov (indexed r11 rax 1 0) r13b, inc eax, mov (at r11 255) al ]
+
+abbrev ending : List Instruction
+ending =
+    [ label NEXT, cmp rdi rsi, jb AHEAD ]
+    ++ [ mov rbx (slot 1), mov rbp (slot 2), mov r12 (slot 3), mov r13 (slot 4), mov r14 (slot 5),
+        mov r15 (slot 6) ]
+    ++ [ vzeroupper, ret ]
+
+abbrev stopping : List Instruction
+stopping = [ label LEAF, mov r14d r11d, and r14d (imm 7), cmp r14 (imm 5), jb ROWS, je BLOCK,
+    cmp r14 (imm 7), jne NEXT, cmp rbp (imm 0), je NEXT, jmp POP, label BLOCK,
+    vpbroadcastd (v 12) (field TIME), mov (field CAUSE) r11d, label STOP, vmovd eax xmm12,
+    mov (field END) eax, cmp rax (at rsp 40), jb NEXT, jmp POP ]
+
+-- Each lane keeps its soonest end in vector 12, and the cause in vector 11.
+abbrev rows : List Instruction
+rows = [ label ROWS, shr r11 3, lea rax (indexed r11 r14 1 0), cmp rax (at rsp 32), ja NEXT,
+    imul3 rax r11 (4 * BYTES), add rax (at rsp 24), shl r11 (by_width 4 5),
+    vpbroadcastd (v 5) (field 6), vpbroadcastd (v 6) (field 7), vpbroadcastd (v 7) (field 8),
+    vpbroadcastd (v 8) (field 9), vpbroadcastd (v 9) (field 10), vpbroadcastd (v 10) (field 11),
+    vpbroadcastd (v 11) (field CAUSE), label ROW, vmovups (v 0) (at rax 0),
+    vmovups (v 1) (at rax BYTES), vmovups (v 2) (at rax (2 * BYTES)),
+    vmovups (v 4) (at rax (3 * BYTES)), vsubps (v 0) (v 0) (v 5), vsubps (v 1) (v 1) (v 6),
+    vsubps (v 2) (v 2) (v 7), vmulps (v 3) (v 0) (v 8), vfmadd231ps (v 3) (v 1) (v 9),
+    vfmadd231ps (v 3) (v 2) (v 10), vfmsub231ps (v 0) (v 8) (v 3), vfmsub231ps (v 1) (v 9) (v 3),
+    vfmsub231ps (v 2) (v 10) (v 3), vmulps (v 4) (v 4) (v 4), vfnmadd231ps (v 4) (v 0) (v 0),
+    vfnmadd231ps (v 4) (v 1) (v 1), vfnmadd231ps (v 4) (v 2) (v 2), label BLEND,
+    vsqrtps (v 1) (v 4), vcmpltps (flags 4) (v 15) (v 4), vsubps (v 0) (v 3) (v 1),
+    vaddps (v 1) (v 3) (v 1), vmaxps (v 0) (v 0) (v 14), vminps (v 1) (v 1) (v 12),
+    vcmpltps (flags 1) (v 0) (v 1), by_width vpandd kandq (flags 1) (flags 4) (flags 1),
+    vmovd xmm2 r11d, vpbroadcastd (v 2) xmm2, vpaddd (v 2) (v 2) (v 13), blend 12 0 1, blend 11 2 1,
+    add r11 (imm (2 * LANES)), add rax (imm (4 * BYTES)), dec r14, jnz ROW ]
+
+abbrev pair_up : Shuffle → (order : ℕ) → List Instruction
+pair_up swap order = [ swap (v 0) (v 12) order, swap (v 1) (v 11) order,
+    vcmpltps (flags 2) (v 0) (v 12), vminps (v 12) (v 0) (v 12), blend 11 1 2 ]
+
+abbrev soonest : List Instruction
+soonest =
+    [ label SOONEST ]
+    ++ pair_up quarters 0x4e
+    ++ by_width [] (pair_up quarters 0xb1)
+    ++ pair_up vpshufd 0x4e
+    ++ pair_up vpshufd 0xb1
+    ++ [ vpbroadcastd (v 12) xmm12, vmovd (field CAUSE) xmm11, jmp STOP ]
+
+-- A node's step runs straight through.
+abbrev pub body : Body
+body = machine_code (
+    starting ++ prefetching ++ turning ++ pushing ++ popping ++ ending ++ prefetching_rows
+    ++ stopping ++ rows ++ soonest)

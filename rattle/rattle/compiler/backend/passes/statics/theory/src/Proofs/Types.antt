@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Types that are spelled alike are one type.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Syntax use
+    Term, Ty, array, bool, const_term, int, isize, raw_pointer, type_term, usize
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Environment, add_terms, array_of, concrete_term, concrete_type, instance_of, lookup,
+    to_args
+from RattleMirOptimizer.Constants use is_plain
+from RattleStaticReads.Folded use
+    SameBefore, SameSpelling, SameTerm, SameType, arrays, both_plain, both_terms, fixed_array,
+    named_element, names, next_term, no_terms, numbers, plain_array, plain_arrays, plain_types,
+    spelled
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+in_front : {A : Type 0} (front back : List A) (i : ℕ)
+    → i < length front
+    → get_elem? (front ++ back) i ≡ get_elem? front i
+in_front [] _ _ never = absurd omega
+in_front (_ ∷ _) _ zero _ = refl
+in_front (_ ∷ rest) back (suc i) below = in_front rest back i omega
+
+last_of : {A : Type 0} (list : List A) (a : A) → get_elem? (list ++ [ a ]) (length list) ≡ some a
+last_of [] _ = refl
+last_of (_ ∷ rest) a = last_of rest a
+
+longer : {A : Type 0} (list : List A) (a : A) → length (list ++ [ a ]) ≡ suc (length list)
+longer [] _ = refl
+longer (_ ∷ rest) a = ap suc (longer rest a)
+
+mod _ (target : Target) (part : Concrete → ℕ → Option Concrete) where
+  stays : (terms : List Term) (earlier : Environment) (i : ℕ)
+      → i < length earlier
+      → get_elem? (add_terms target part terms earlier) i ≡ get_elem? earlier i
+  stays [] _ _ _ = refl
+  stays (term ∷ rest) earlier i below =
+      let one = concrete_term target part earlier term in
+      stays rest (earlier ++ [ one ]) i (omega only (below, longer earlier one))
+      ∙ in_front earlier [ one ] i below
+
+  -- What a term means, by an environment that agrees with the whole one on the terms before it.
+  record Meant (all : Environment) (at : ℕ) (term : Term) : Type 0 where
+    before : Environment
+    means : lookup all at ≡ concrete_term target part before term
+    agrees : (k : ℕ) → k < at → lookup before k ≡ lookup all k
+
+  meant : (terms : List Term) (earlier : Environment) (i : ℕ) (term : Term)
+      → get_elem? terms i ≡ some term
+      → Meant (add_terms target part terms earlier) (length earlier + i) term
+  meant [] _ _ term never = absurd (none-ne-some term never)
+  meant (first ∷ rest) earlier zero term found =
+      let one = concrete_term target part earlier first in
+      let size = longer earlier one in
+      let here : length earlier + 0 ≡ length earlier = omega in
+      record {
+        before = earlier;
+        means =
+            ap (λ it. bind it λ (o : Option Concrete). o)
+              (ap (get_elem? (add_terms target part rest (earlier ++ [ one ]))) here
+                ∙ stays rest (earlier ++ [ one ]) (length earlier) (omega only size)
+                ∙ last_of earlier one)
+            ∙ ap (concrete_term target part earlier) (some-injective first term found);
+        agrees = λ k below.
+            ap (λ it. bind it λ (o : Option Concrete). o)
+              (sym (stays (first ∷ rest) earlier k (omega only below)));
+      }
+  meant (first ∷ rest) earlier (suc i) term found =
+      let one = concrete_term target part earlier first in
+      let here : length earlier + suc i ≡ length (earlier ++ [ one ]) + i =
+        omega only (longer earlier one) in
+      rw here (meant rest (earlier ++ [ one ]) i term found)
+
+  plain_alike : (ty : Ty) (a b : Environment)
+      → is_plain ty ≡ true
+      → concrete_type target a ty ≡ concrete_type target b ty
+  plain_alike bool _ _ _ = refl
+  plain_alike (int _) _ _ _ = refl
+  plain_alike usize _ _ _ = refl
+  plain_alike isize _ _ _ = refl
+  plain_alike (Ty.float _) _ _ _ = refl
+  plain_alike (Ty.maybe_nan _) _ _ _ = refl
+  plain_alike raw_pointer _ _ _ = refl
+  plain_alike _ _ _ never = absurd (false≢true never)
+
+  mod _ (own other : List Term) where
+    abbrev left : Environment
+    left = add_terms target part own []
+
+    abbrev right : Environment
+    right = add_terms target part other []
+
+    mutual
+      same_term : {i j : ℕ} → SameTerm own other i j → lookup left i ≡ lookup right j
+      same_term (spelled {i} {j} {s} {t} first second alike) =
+          let zero_i : 0 + i ≡ i = omega in
+          let zero_j : 0 + j ≡ j = omega in
+          let a : Meant left i s = rw (← zero_i) (meant own [] i s first) in
+          let b : Meant right j t = rw (← zero_j) (meant other [] j t second) in
+          a.means ∙ same_spelling a.before b.before a.agrees b.agrees alike ∙ sym b.means
+
+      same_spelling : {i j : ℕ} {s t : Term} (a b : Environment)
+          → ((k : ℕ) → k < i → lookup a k ≡ lookup left k)
+          → ((k : ℕ) → k < j → lookup b k ≡ lookup right k)
+          → SameSpelling own other i j s t
+          → concrete_term target part a s ≡ concrete_term target part b t
+      same_spelling a b _ _ (plain_types ty plain) = plain_alike ty a b plain
+      same_spelling a b _ _ (plain_arrays ty count plain) =
+          ap (λ it. bind it λ element. some (array_of element count)) (plain_alike ty a b plain)
+      same_spelling _ _ _ _ (numbers _) = refl
+      same_spelling a b p q (names id each) =
+          ap (λ it. bind it λ arguments. some (instance_of id (to_args arguments)))
+            (same_before a b p q each)
+      same_spelling a b p q
+            (fixed_array {n} count (next_term {a = x} {b = y} u v element no_terms) small size) =
+          let zero_n : 0 + n ≡ n = omega in
+          let c : Meant right n (const_term count) = rw (← zero_n) (meant other [] n _ size.1) in
+          let fits : ltb count 0x100000000 ≡ true = (ltb-eq-true_iff _ _).1 small in
+          rw (p x u, q y v, q n size.0, same_term element, c.means, fits)
+      same_spelling a b p _ (named_element {a = x} ty count plain element) =
+          let zero_x : 0 + x ≡ x = omega in
+          let e : Meant left x (type_term ty) = rw (← zero_x) (meant own [] x _ element.1) in
+          ap (λ it. bind it λ found. some (array_of found count))
+            (p x element.0 ∙ e.means ∙ plain_alike ty e.before b plain)
+      same_spelling a b p q
+            (arrays (
+              next_term {a = x} {b = y} u v element
+                (next_term {a = m} {b = n} u' v' count no_terms))) =
+          rw (p x u, p m u', q y v, q n v', same_term element, same_term count)
+
+      same_before : {i j : ℕ} {xs ys : List ℕ} (a b : Environment)
+          → ((k : ℕ) → k < i → lookup a k ≡ lookup left k)
+          → ((k : ℕ) → k < j → lookup b k ≡ lookup right k)
+          → SameBefore own other i j xs ys
+          → traverse (lookup a) xs ≡ traverse (lookup b) ys
+      same_before _ _ _ _ no_terms = refl
+      same_before a b p q (next_term {a = x} {b = y} u v first rest) =
+          rw (same_before a b p q rest, p x u, q y v, same_term first)
+
+    pub same_type : {s t : Ty}
+        → SameType own other s t
+        → concrete_type target left s ≡ concrete_type target right t
+    same_type (both_plain ty plain) = plain_alike ty left right plain
+    same_type (both_terms alike) = same_term alike
+    same_type (plain_array ty count j plain is) =
+        let zero_j : 0 + j ≡ j = omega in
+        let b : Meant right j (type_term (array ty count)) =
+          rw (← zero_j) (meant other [] j _ is) in
+        ap (λ it. bind it λ element. some (array_of element count))
+          (plain_alike ty left b.before plain)
+        ∙ sym b.means

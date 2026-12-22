@@ -1,0 +1,146 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The files that `map_file` has mapped, so that `File`'s opens, writes and resizes can refuse to change one.
+//!
+//! The set holds a file's device and inode once for each live `Mapping` of it. A `Registration` is a mapping's
+//! place in it: only `register` makes one, after adding its key, and its drop takes one copy of that key out.
+//! `specs/System/Fs/Mapped.antt` shows that these steps keep the count of each key equal to the number of live
+//! mappings of that file. A writer reads the set and holds it across its call, so no file is mapped meanwhile.
+
+use core::marker::Model;
+use crate::fs::{File, Metadata};
+use crate::io::{self, Errno, Error};
+use crate::os::unix::fs::MetadataExt;
+use crate::sync::{RwLock, RwLockReadGuard};
+use crate::vec::Vec;
+
+/// Linux's `ETXTBSY`, which it gives for a write to a file that it is running, of the kind `ExecutableFileBusy`.
+const TEXT_BUSY: u16 = 26;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Key {
+    device: u64,
+    inode: u64,
+}
+
+impl Model for Key {
+    ghost Value = { specs.mapped.Key };
+    ghost Key = { λ device inode. record { device = device; inode = inode } };
+}
+
+impl Key {
+    fn of(metadata: &Metadata) -> Key {
+        Key { device: metadata.dev(), inode: metadata.ino() }
+    }
+}
+
+static MAPPED: RwLock<Vec<Key>> = RwLock::new(Vec::new());
+
+/// The set, held for reading. While it is held, nothing is mapped or unmapped.
+pub(crate) type Held = RwLockReadGuard<'static, Vec<Key>>;
+
+/// One live `Mapping`'s copy of its file's key.
+pub(crate) struct Registration {
+    key: Key,
+}
+
+/// Adds the file's key, before the file is mapped.
+#[partial]
+pub(crate) fn register(metadata: &Metadata) -> Registration {
+    let key = Key::of(metadata);
+    let mut mapped = MAPPED.write();
+    add(&mut *mapped, key);
+    Registration { key }
+}
+
+impl Drop for Registration {
+    /// Takes one copy of the key out, after the file is unmapped.
+    #[partial]
+    fn drop(&mut self) {
+        let mut mapped = MAPPED.write();
+        take_out(&mut *mapped, self.key);
+    }
+}
+
+/// The set, held for reading.
+#[partial]
+#[never_panics]
+pub(crate) fn held() -> Held {
+    MAPPED.read()
+}
+
+/// Whether the set holds the file whose status this is.
+#[partial]
+#[never_panics]
+pub(crate) fn holds(mapped: &Held, status: &Metadata) -> bool {
+    position(mapped.as_slice(), Key::of(status), 0).is_some()
+}
+
+/// What std answers for a mapped file.
+pub(crate) fn busy() -> Error
+    ensures { result ≡ specs.mapped.text_busy }
+{
+    Error::from_errno(Errno(TEXT_BUSY))
+}
+
+/// Holds the set, and fails if the file is mapped. Hold the answer until the call that changes the file is over.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub(crate) fn unmapped(file: &File) -> io::Result<Held> {
+    let mapped = MAPPED.read();
+    if mapped.is_empty() {
+        return Ok(mapped);
+    }
+    let key = Key::of(&file.metadata()?);
+    refused_if(mapped, key)
+}
+
+#[partial]
+#[never_panics]
+fn refused_if(mapped: Held, key: Key) -> io::Result<Held> {
+    if position(mapped.as_slice(), key, 0).is_some() {
+        return Err(busy());
+    }
+    Ok(mapped)
+}
+
+fn add(keys: &mut Vec<Key>, key: Key)
+    ensures { keys.new ≡ keys.old ++ [ key ] }
+{
+    keys.push(key);
+}
+
+/// Takes out one copy of the key, if there is one.
+#[partial]
+fn take_out(keys: &mut Vec<Key>, key: Key)
+    ensures {
+        specs.mapped.TakesOne key keys.old keys.new
+        ⊎ ((specs.mapped.count key keys.old ≡ 0) × (keys.new ≡ keys.old))
+    }
+{
+    if let Some(index) = position(keys.as_slice(), key, 0) {
+        keys.remove(index);
+    }
+}
+
+/// The first index from `from` on that holds the key.
+#[partial]
+#[never_panics]
+fn position(keys: &[Key], key: Key, from: usize) -> Option<usize>
+    ensures found {
+        (index : ℕ) → result ≡ Some index
+        → (from ≤ index) × (x : specs.mapped.Key) × specs.vec.HasAt keys.now index x × (specs.mapped.same key x ≡ true)
+    }
+    ensures missing { result ≡ None → specs.mapped.count key (drop from keys.now) ≡ 0 }
+{
+    if from >= keys.len() {
+        return None;
+    }
+    let x = keys[from];
+    if key.device == x.device && key.inode == x.inode {
+        return Some(from);
+    }
+    position(keys, key, from + 1)
+}

@@ -1,0 +1,96 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which arm a branch runs, whether or not it is left out.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Context use Context, as_bits, as_bool
+from RattleDenotation.Denotation use Flow, and_then, normally, run_arms, run_body, run_statement
+from RattleDenotation.Expressions use Locals, read
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Operand, Statement, Ty, arm, otherwise, skip, switch, u32, ◌⨾◌
+from RattleLanguage.Value use int
+from RattleMirOptimizer.Copying use are_empty, is_skip
+from RattleMirOptimizer.Promote.Parts use arm_for, new_cond, new_switch
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleTrees.Proofs.Tree use bind-pure, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, ◌∙◌, ◌≡◌
+
+is_nothing : (body : Body) → is_skip body ≡ true → skip ≡ body
+is_nothing skip _ = refl
+is_nothing _ wrong = absurd (false≢true wrong)
+
+no_arm : (arms : Arms) (bits : ℕ) → are_empty arms ≡ true → skip ≡ arm_for arms bits
+no_arm (arm _ body rest) bits empty = grind_qf only (empty, is_nothing body, no_arm rest bits)
+no_arm (otherwise body) _ empty = is_nothing body empty
+
+pub tag_bits : (variant : ℕ) → variant < 2 ^ 32 → as_bits (int u32 (pos variant)) ≡ some variant
+tag_bits variant small = grind_qf only small
+
+mod _ (context : Context) (types : List Ty) (locals : Locals) where
+  abbrev run : Body → Code Flow
+  run body = run_body context types body locals
+
+  pub arms_run :
+      (arms : Arms) (bits : ℕ) → run_arms context types arms bits locals ≡ run (arm_for arms bits)
+  arms_run (arm keys body rest) bits =
+      rw (arms_run rest bits)
+        (elim (is_some (find (eqb bits) keys))
+          as (λ b.
+            cond b (run body) (run (arm_for rest bits)) ≡ run (cond b body (arm_for rest bits))) [
+              | true ↦ refl
+              | false ↦ refl
+            ])
+  arms_run (otherwise _) _ = refl
+
+  alone : (t : Code Flow) → (t >>= and_then (run_body context types skip)) ≡ t
+  alone t =
+      let same : and_then (run_body context types skip) ≡ pure =
+        fun_ext (elim [ normally _ ↦ refl | _ ↦ refl ]) in
+      ap (λ (k : Flow → Code Flow). t >>= k) same ∙ bind-pure t
+
+  mod _ (test : Operand) (arms : Arms) (bits : ℕ)
+      (reads : bind (read context locals test) as_bits ≡ some bits) where
+    pub switch_runs :
+        run_statement context types (switch test arms) locals ≡ run (arm_for arms bits)
+    switch_runs = rw (reads, pure-bind) (arms_run arms bits)
+
+    pub one_switch_runs : run (switch test arms ⨾ skip) ≡ run (arm_for arms bits)
+    one_switch_runs = alone _ ∙ switch_runs
+
+    pub new_switch_runs : run (new_switch test arms) ≡ run (arm_for arms bits)
+    new_switch_runs = go (are_empty arms) refl
+      where
+        go : (b : Bool)
+            → are_empty arms ≡ b
+            → run (cond b skip (switch test arms ⨾ skip)) ≡ run (arm_for arms bits)
+        go true empty = ap run (no_arm arms bits empty)
+        go false _ = one_switch_runs
+
+  pub new_cond_runs : (test : Operand) (a b : Body) (holds : Bool)
+      → bind (read context locals test) as_bool ≡ some holds
+      → run (new_cond test a b) ≡ cond holds (run a) (run b)
+  new_cond_runs test a b holds reads = go (is_skip a && is_skip b) refl
+    where
+      go : (empty : Bool)
+          → is_skip a && is_skip b ≡ empty
+          → run (cond empty skip (Statement.cond test a b ⨾ skip)) ≡ cond holds (run a) (run b)
+      go true e =
+          (elim holds as (λ c. run skip ≡ cond c (run skip) (run skip)) [
+            | true ↦ refl
+            | false ↦ refl
+          ])
+          ∙ ap₂ (λ (x y : Body). cond holds (run x) (run y)) (is_nothing a (grind_qf only e))
+              (is_nothing b (grind_qf only e))
+      go false _ =
+          let chosen : run_statement context types (Statement.cond test a b) locals
+              ≡ cond holds (run a) (run b) =
+            rw (reads, pure-bind) in
+          alone _ ∙ chosen

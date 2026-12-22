@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR does with a system call's buffers, a stage at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleDenotation.Platform use Buffer
+from RattleLanguage.Bytes use Bytes, Range, from_list, from_offset, in_range, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, store
+from RattleLanguage.Options use all
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, uninit
+from RattleMachine.World use World, fill_buffers, perform_plain, refusals, sent_numbers
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, ThreadId, block_id, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, assume, done, impossible, require, undefined, ◌>>=◌
+from RattleThreads.Kernel use bytes_in, filled_with, fits_buffers
+from RattleThreads.Proofs.Sharing.Blocks use Replaces, block_at, set_replaces
+from RattleThreads.Proofs.Sharing.Lookup use Spans, access_cases, access_is
+from RattleThreads.Proofs.Sharing.Recorded use done_injective, plain_outcome
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of bytes
+
+abbrev pub sent_as : Byte → (junk : ℕ) → ℕ
+sent_as it junk = elim it [ byte n _ ↦ n | uninit ↦ junk % 256 ]
+
+pub sends_actual : (size start : ℕ) (loaded : Bytes) (junk actual : ℕ → ℕ)
+    → ((index address : ℕ)
+        → index < size
+        → address ≡ start + index
+        → sent_as (loaded index) (junk index) ≡ actual address)
+    → sent_numbers size loaded junk ≡ bytes_in actual start size
+sends_actual zero _ _ _ _ _ = refl
+sends_actual (suc size) start loaded junk actual each =
+    let first = each 0 start omega omega in
+    let rest =
+      sends_actual size (suc start) (λ index. loaded (suc index)) (λ index. junk (suc index)) actual
+        λ index address less place. each (suc index) address (omega less) (omega place) in
+    λ i. first i ∷ rest i
+
+abbrev pub as_bytes : List ℕ → List Byte
+as_bytes = map λ n. byte n no_provenance
+
+pub bytes_length : (numbers : List ℕ) → length (as_bytes numbers) ≡ length numbers
+bytes_length [] = refl
+bytes_length (_ ∷ rest) = ap suc (bytes_length rest)
+
+pub are_bytes : (numbers : List ℕ) → all is_byte (as_bytes numbers) ≡ all (λ n. ltb n 256) numbers
+are_bytes [] = refl
+are_bytes (first ∷ rest) = ap (λ it. ltb first 256 && it) (are_bytes rest)
+
+pub byte_listed : (numbers : List ℕ) (index : ℕ)
+    → index < length numbers
+    → from_list (as_bytes numbers) index ≡ byte (get_or numbers index 0) no_provenance
+byte_listed [] _ less = absurd (omega less)
+byte_listed (_ ∷ _) zero _ = refl
+byte_listed (_ ∷ rest) (suc index) less = byte_listed rest index (omega less)
+
+abbrev pub one_filled : Range → List ℕ → (old : ℕ → ℕ) (address : ℕ) → ℕ
+one_filled part first old address =
+    cond (in_range (range part.start (length first)) address)
+      (get_or first (address - part.start) 0) (old address)
+
+nothing_filled : (parts : List Range) (old : ℕ → ℕ) → filled_with parts [] old ≡ old
+nothing_filled [] _ = refl
+nothing_filled (_ ∷ _) _ = refl
+
+pub fills_first : (part : Range) (parts : List Range) (received : List (List ℕ)) (old : ℕ → ℕ)
+    → filled_with parts (drop 1 received) (one_filled part (get_or received 0 []) old)
+      ≡ filled_with (part ∷ parts) received old
+fills_first part parts [] old =
+    let empty : (address : ℕ) → in_range (range part.start 0) address ≡ false =
+      λ _. grind_qf only tt in
+    nothing_filled parts _ ∙ λ i address.
+    cond (empty address i) (get_or [] (address - part.start) 0) (old address)
+fills_first _ _ (_ ∷ _) _ = refl
+
+pub first_fits : (part : Range) (parts : List Range) (received : List (List ℕ))
+    → fits_buffers (part ∷ parts) received ≡ true
+    → (leb (length (get_or received 0 [])) part.size && all (λ n. ltb n 256) (get_or received 0 [])
+        ≡ true)
+      × (fits_buffers parts (drop 1 received) ≡ true)
+first_fits _ [] [] _ = (grind_qf only tt, refl)
+first_fits _ (_ ∷ _) [] _ = (grind_qf only tt, refl)
+first_fits part parts (first ∷ rest) all_fit =
+    regroup (leb (length first) part.size) (all (λ n. ltb n 256) first) (fits_buffers parts rest)
+      all_fit
+  where
+    regroup : (a b c : Bool) → a && b && c ≡ true → (a && b ≡ true) × (c ≡ true)
+    regroup _ _ _ each = grind_qf only each
+
+-- ## One load or store
+
+abbrev pub bytes_at : Memory → BlockId → Range → Bytes
+bytes_at memory block part =
+    overwrite (range 0 part.size) (from_offset part.start (block_at memory block).contents)
+      λ _. uninit
+
+pub byte_at : (memory : Memory) (block : BlockId) (part : Range) (index address : ℕ)
+    → index < part.size
+    → address ≡ part.start + index
+    → bytes_at memory block part index ≡ (block_at memory block).contents address
+byte_at memory block part index address less place =
+    let is_in : in_range (range 0 part.size) index ≡ true = grind_qf only less in
+    let same : part.start + (index - 0) ≡ address = omega place in
+    rw is_in (ap (block_at memory block).contents same)
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
+  is_aligned : eqb (pointer.address % 1) 0 ≡ true
+  is_aligned = let is_zero : pointer.address % 1 ≡ 0 = omega in ap (λ it. eqb it 0) is_zero
+
+  pub load_cases :
+      eqb size 0 ≡ false
+      → ((block : BlockId) × (block_id pointer ≡ some block)
+          × Spans memory pointer size block
+          × (load_bytes memory pointer size 1
+              ≡ done (bytes_at memory block (range pointer.address size))))
+        ⊎ ((load_bytes memory pointer size 1 ≡ undefined)
+            × ((new : Bytes) → store_bytes memory pointer size 1 new ≡ undefined))
+  load_cases not_empty = elim (access_cases memory pointer size) [
+    | inr never ↦ inr (rw (is_aligned, not_empty, never), λ _. rw (is_aligned, not_empty, never))
+    | inl (block, has_block, spans) ↦ inl (block, has_block, spans,
+        rw (is_aligned, not_empty, (access_is memory pointer size block has_block spans).0))
+  ]
+
+  pub load_of_nothing : eqb size 0 ≡ true → load_bytes memory pointer size 1 ≡ done λ _. uninit
+  load_of_nothing is_empty = rw (is_aligned, is_empty)
+
+  pub store_of_nothing :
+      (new : Bytes) → eqb size 0 ≡ true → store_bytes memory pointer size 1 new ≡ done memory
+  store_of_nothing _ is_empty = rw (is_aligned, is_empty)
+
+  abbrev pub overwritten : Bytes → Block → Block
+  overwritten new block = record block {
+    contents = overwrite (range pointer.address size) new block.contents;
+  }
+
+  pub store_sets : (new : Bytes) (block : BlockId) (after : Memory)
+      → eqb size 0 ≡ false
+      → block_id pointer ≡ some block
+      → Spans memory pointer size block
+      → store_bytes memory pointer size 1 new ≡ done after
+      → Replaces memory block (overwritten new (block_at memory block)) after
+  store_sets new block after not_empty has_block spans went =
+      let found = access_is memory pointer size block has_block spans in
+      let changed = set memory block (overwritten new (block_at memory block)) in
+      let checked : store_bytes memory pointer size 1 new
+          ≡ (require (block_at memory block).writable >>= λ _. done changed) =
+        rw (is_aligned, not_empty, found.0) in
+      subst (Replaces memory block _) (by_check _ changed (sym checked ∙ went))
+        (set_replaces memory block _ found.1)
+    where
+      by_check : (test : Bool) (changed : Memory)
+          → (require test >>= λ _. done changed) ≡ done after
+          → changed ≡ after
+      by_check true _ same = done_injective same
+      by_check false _ never = absurd (grind_qf only never)
+
+pub not_done : {A : Type 0} {result : Result A} {a : A} → result ≡ undefined → ¬ (result ≡ done a)
+not_done never went = grind_qf only (never, went)
+
+pub load_answer : (result : Result Bytes) (memory after : Memory) (answer : Bytes)
+    → ◌>>=◌ {B = Bytes × Memory} result (λ bytes. done (bytes, memory)) ≡ done (answer, after)
+    → (result ≡ done answer) × (memory ≡ after)
+load_answer (done _) _ _ _ went =
+    let same = done_injective went in (λ i. done (same i).0, λ i. (same i).1)
+load_answer _ _ _ _ never = absurd (grind_qf only never)
+
+pub store_answer : (result : Result Memory) (after : Memory)
+    → ◌>>=◌ {B = Unit {0} × Memory} result (λ changed. done (tt, changed)) ≡ done (tt, after)
+    → result ≡ done after
+store_answer (done _) _ went = λ i. done (done_injective went i).1
+store_answer _ _ never = absurd (grind_qf only never)
+
+pub keeps_outside :
+    (id : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (world after : World)
+    (answer : MemoryAnswer o)
+    → ¬ (perform_memory x86_64 o choice world.memory ≡ impossible)
+    → perform_plain x86_64 id o choice world ≡ done (answer, after)
+    → (after.trace ≡ refusals o answer world.trace) × (after.sleepers ≡ world.sleepers)
+keeps_outside id o choice world _ _ possible went =
+    let same = done_injective (
+      sym went
+      ∙ (plain_outcome id o choice world (λ never. not_done never went) possible).is_done) in
+    ((λ i. (same i).1.trace) ∙ sym λ i. refusals o (same i).0 world.trace, λ i. (same i).1.sleepers)
+
+-- `fill_buffers`, a stage at a time.
+mod _ (id : ThreadId) (received : List (List ℕ)) (world : World) where
+  mod _ (buffer : Buffer) (rest : List Buffer) where
+    abbrev pub merged : (old : Bytes) → Bytes
+    merged =
+        overwrite (range 0 (length (as_bytes (get_or received 0 []))))
+          (from_list (as_bytes (get_or received 0 [])))
+
+    abbrev pub after_store : Unit {0} × World → Result World
+    after_store stored = fill_buffers x86_64 id rest (drop 1 received) stored.1
+
+    pub once_loaded :
+        leb (length (as_bytes (get_or received 0 []))) buffer.size
+            && all is_byte (as_bytes (get_or received 0 []))
+          ≡ true
+        → (loaded : Result Bytes) → load_bytes world.memory buffer.start buffer.size 1 ≡ loaded
+        → fill_buffers x86_64 id (buffer ∷ rest) received world ≡ (
+            loaded >>= λ old.
+            perform_plain x86_64 id (store buffer.start buffer.size 1 (merged old)) tt world
+            >>= after_store)
+    once_loaded allowed _ went i = assume (allowed i) >>= λ _. went i >>= λ old.
+        perform_plain x86_64 id (store buffer.start buffer.size 1 (merged old)) tt world
+        >>= after_store

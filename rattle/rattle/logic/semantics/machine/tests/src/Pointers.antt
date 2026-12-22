@@ -1,0 +1,255 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Provenance: what pointers may and may not be used for.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negative
+from RattleLanguage.Syntax use
+    Function, Intrinsic, Place, Statement, Ty, TypeDefinition, abort, add, addr, address_of, arm,
+    array, binary, bit_or, bit_xor, bool, constant, construct, copy, distance, element_of, eq,
+    expose_provenance, field_of, i64, i8, int, intrinsic, isize, load, loop, map_pages,
+    maybe_uninit, mul, named, neg, non_null, offset, operand, otherwise, raw_pointer, remap_pages,
+    return, skip, store, strict, switch, u16, u8, unary, unit, unmap_pages, user_abort, usize,
+    with_addr, with_exposed_provenance, with_storage, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use bool, int, unit
+from RattleLanguageTests.Layouts use struct
+from RattleLanguageTests.Targets use OnEach
+from RattleMachine.Machine use faulted, returned
+from RattleMachineTests.Build use Ends, at, copy_of, fn, long, number, program, runs, word, ◌≔◌
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+-- Keeps a flag in a pointer's low bit, which needs only strict provenance.
+abbrev tagging : (mask : ℕ) → Function
+tagging mask = fn [] long [ non_null, raw_pointer, usize, long ] λ x tagged address result.
+    with_storage x long (
+      store (at x long) (constant long 42)
+      ⨾ address ≔ intrinsic addr [ copy x ]
+      ⨾ address ≔ binary bit_or usize (copy address) (word 1)
+      ⨾ tagged ≔ intrinsic with_addr [ copy x, copy address ]
+      ⨾ address ≔ intrinsic addr [ copy tagged ]
+      ⨾ address ≔ binary bit_xor usize (copy address) (word mask)
+      ⨾ tagged ≔ intrinsic with_addr [ copy tagged, copy address ]
+      ⨾ result ≔ load (at tagged long)
+      ⨾ return (copy result)
+      ⨾ skip)
+    ⨾ skip
+
+pointer_tagging : OnEach λ target. Ends (program target [] [ tagging 1 ]) [] (returned (number 42))
+pointer_tagging = (runs refl, runs refl, runs refl)
+
+tag_left_on_faults : Ends (program x86_64 [] [ tagging 0 ]) [] faulted
+tag_left_on_faults = runs refl
+
+-- struct Node { value: u64, links: usize }, where `links` is the xor of the neighbors' addresses.
+abbrev node : TypeDefinition
+node = struct [ long, usize ]
+
+-- Builds the list 1, 2, 3 and reads its digits in order.
+abbrev xor_list : (to_address : Intrinsic) → Function
+xor_list to_address =
+    fn [] long [ non_null, raw_pointer, usize, usize, usize, usize, named 0, long, long ]
+      λ nodes p a b c links item digit total.
+        let slot = λ (index : ℕ). Place.element_of (at nodes (array (named 0) 3)) (word index) in
+        with_storage nodes (array (named 0) 3) (
+          p ≔ address_of (slot 0)
+          ⨾ a ≔ intrinsic to_address [ copy p ]
+          ⨾ p ≔ address_of (slot 1)
+          ⨾ b ≔ intrinsic to_address [ copy p ]
+          ⨾ p ≔ address_of (slot 2)
+          ⨾ c ≔ intrinsic to_address [ copy p ]
+          ⨾ links ≔ binary bit_xor usize (copy a) (copy c)
+          ⨾ item ≔ construct (named 0) 0 [ constant long 1, copy b ]
+          ⨾ store (slot 0) (copy item)
+          ⨾ item ≔ construct (named 0) 0 [ constant long 2, copy links ]
+          ⨾ store (slot 1) (copy item)
+          ⨾ item ≔ construct (named 0) 0 [ constant long 3, copy b ]
+          ⨾ store (slot 2) (copy item)
+          -- From here on `a` is the current node and `b` the one before it.
+          ⨾ b ≔ operand (word 0)
+          ⨾ total ≔ operand (constant long 0)
+          ⨾ loop (
+              switch (copy a) (arm [ 0 ] (return (copy total) ⨾ skip) (otherwise skip))
+              ⨾ p ≔ intrinsic with_exposed_provenance [ copy a ]
+              ⨾ digit ≔ load (field_of (at p (named 0)) 0 0)
+              ⨾ links ≔ load (field_of (at p (named 0)) 0 1)
+              ⨾ total ≔ binary (mul strict) long (copy total) (constant long 10)
+              ⨾ total ≔ binary (add strict) long (copy total) (copy digit)
+              ⨾ c ≔ binary bit_xor usize (copy links) (copy b)
+              ⨾ b ≔ copy_of a
+              ⨾ a ≔ copy_of c
+              ⨾ skip)
+          ⨾ skip)
+        ⨾ skip
+
+exposed_xor_list : OnEach λ target.
+    Ends (program target [ node ] [ xor_list expose_provenance ]) [] (returned (number 123))
+exposed_xor_list = (runs refl, runs refl, runs refl)
+
+unexposed_xor_list_faults : Ends (program x86_64 [ node ] [ xor_list addr ]) [] faulted
+unexposed_xor_list_faults = runs refl
+
+-- Frees a page and maps another, which lands at the same address. Then it reads through one of the
+-- two pointers.
+abbrev reuse : Function
+reuse =
+    fn [ bool ] long [ raw_pointer, raw_pointer, unit, usize, usize, bool, long ]
+      λ stale old new freed a b same result.
+        old ≔ intrinsic map_pages [ word 4096 ]
+        ⨾ freed ≔ intrinsic unmap_pages [ copy old, word 4096 ]
+        ⨾ new ≔ intrinsic map_pages [ word 4096 ]
+        ⨾ a ≔ intrinsic addr [ copy old ]
+        ⨾ b ≔ intrinsic addr [ copy new ]
+        ⨾ same ≔ binary eq usize (copy a) (copy b)
+        ⨾ Statement.cond (copy same) skip (abort user_abort ⨾ skip)
+        ⨾ Statement.cond (copy stale) (result ≔ load (at old long) ⨾ skip)
+            (result ≔ load (at new long) ⨾ skip)
+        ⨾ return (copy result)
+        ⨾ skip
+
+use_after_free_faults : Ends (program x86_64 [] [ reuse ]) [ bool true ] faulted
+use_after_free_faults = runs refl
+
+new_page_is_zero : Ends (program x86_64 [] [ reuse ]) [ bool false ] (returned (number 0))
+new_page_is_zero = runs refl
+
+-- Stores 7 in a mapping, grows it, and reads through one of its two pointers.
+abbrev remapping : (is_stale : Bool) → Program
+remapping is_stale =
+    program x86_64 []
+      [ fn [] long [ raw_pointer, raw_pointer, long ] λ old new result.
+          old ≔ intrinsic map_pages [ word 16 ]
+          ⨾ store (at old long) (constant long 7)
+          ⨾ new ≔ intrinsic remap_pages [ copy old, word 16, word 24 ]
+          ⨾ result ≔ load (at (cond is_stale old new) long)
+          ⨾ return (copy result)
+          ⨾ skip ]
+
+a_remap_keeps_its_bytes : Ends (remapping false) [] (returned (number 7))
+a_remap_keeps_its_bytes = runs refl
+
+use_after_remap_faults : Ends (remapping true) [] faulted
+use_after_remap_faults = runs refl
+
+use_after_scope_faults :
+    Ends
+      (program x86_64 []
+        [ fn [] long [ non_null, long ] λ x result.
+            with_storage x long (store (at x long) (constant long 1) ⨾ skip)
+            ⨾ result ≔ load (at x long)
+            ⨾ return (copy result)
+            ⨾ skip ])
+      [] faulted
+use_after_scope_faults = runs refl
+
+-- Stores a value in eight bytes of storage, and loads a type from some offset into it.
+abbrev reinterpret : Ty → (bits index : ℕ) → Ty → Program
+reinterpret from bits index to =
+    program x86_64 []
+      [ fn [] to [ non_null, usize, to ] λ x address result.
+          with_storage x long (
+            store (at x from) (constant from bits)
+            ⨾ address ≔ intrinsic addr [ copy x ]
+            ⨾ address ≔ binary (add strict) usize (copy address) (word index)
+            ⨾ x ≔ intrinsic with_addr [ copy x, copy address ]
+            ⨾ result ≔ load (at x to)
+            ⨾ return (copy result)
+            ⨾ skip)
+          ⨾ skip ]
+
+little_endian : Ends (reinterpret long 0xff0201 2 (int i8)) [] (returned (int i8 (negative 1)))
+little_endian = runs refl
+
+uninitialized_faults : Ends (reinterpret (int u8) 1 0 long) [] faulted
+uninitialized_faults = runs refl
+
+out_of_bounds_faults :
+    Ends
+      (program x86_64 []
+        [ fn [] long [ raw_pointer, long ] λ page result.
+            page ≔ intrinsic map_pages [ word 8 ]
+            ⨾ result ≔ load (element_of (at page (array long 2)) (word 1))
+            ⨾ abort user_abort
+            ⨾ skip ])
+      [] faulted
+out_of_bounds_faults = runs refl
+
+misaligned_faults : Ends (reinterpret long 1 1 (int u16)) [] faulted
+misaligned_faults = runs refl
+
+invalid_bool_faults : Ends (reinterpret long 2 0 bool) [] faulted
+invalid_bool_faults = runs refl
+
+-- Loads a stored pointer at some type, stores that back, and then uses the pointer.
+abbrev copied_as : Ty → Program
+copied_as ty =
+    program x86_64 []
+      [ fn [] long [ non_null, non_null, ty, long ] λ x slot bits result.
+          with_storage x long (
+            with_storage slot non_null (
+              store (at x long) (constant long 7)
+              ⨾ store (at slot non_null) (copy x)
+              ⨾ bits ≔ load (at slot ty)
+              ⨾ store (at slot ty) (copy bits)
+              ⨾ x ≔ load (at slot non_null)
+              ⨾ result ≔ load (at x long)
+              ⨾ return (copy result)
+              ⨾ skip)
+            ⨾ skip)
+          ⨾ skip ]
+
+memory_keeps_provenance : Ends (copied_as raw_pointer) [] (returned (number 7))
+memory_keeps_provenance = runs refl
+
+untyped_copies_keep_provenance :
+    Ends (copied_as (array (maybe_uninit (int u8)) 8)) [] (returned (number 7))
+untyped_copies_keep_provenance = runs refl
+
+integers_lose_provenance : Ends (copied_as usize) [] faulted
+integers_lose_provenance = runs refl
+
+-- Replaces a stored pointer's last byte by the same number from a pointer to another block.
+abbrev spliced : Function
+spliced =
+    let any_byte = Ty.maybe_uninit (int u8) in
+    fn [] long [ non_null, non_null, any_byte, long ] λ x slot piece result.
+      let last = Place.element_of (at slot (array any_byte 8)) (word 7) in
+      with_storage x long (
+        with_storage slot non_null (
+          store (at x long) (constant long 7)
+          ⨾ store (at slot non_null) (copy slot)
+          ⨾ piece ≔ load last
+          ⨾ store (at slot non_null) (copy x)
+          ⨾ store last (copy piece)
+          ⨾ x ≔ load (at slot non_null)
+          ⨾ result ≔ load (at x long)
+          ⨾ return (copy result)
+          ⨾ skip)
+        ⨾ skip)
+      ⨾ skip
+
+spliced_pointer_faults : Ends (program x86_64 [] [ spliced ]) [] faulted
+spliced_pointer_faults = runs refl
+
+-- Moves one pointer back by 3 bytes, and measures it from its old place or from another block.
+abbrev measuring : (other_block : Bool) → Program
+measuring other_block =
+    program x86_64 []
+      [ fn [] isize [ raw_pointer, raw_pointer, raw_pointer, isize ] λ first second moved n.
+          first ≔ intrinsic map_pages [ word 8 ]
+          ⨾ second ≔ intrinsic map_pages [ word 8 ]
+          ⨾ n ≔ unary neg isize (constant isize 3)
+          ⨾ moved ≔ intrinsic offset [ copy first, copy n ]
+          ⨾ n ≔ intrinsic distance [ copy moved, copy (cond other_block second first) ]
+          ⨾ return (copy n)
+          ⨾ skip ]
+
+an_offset_is_a_distance : Ends (measuring false) [] (returned (int i64 (negative 3)))
+an_offset_is_a_distance = runs refl
+
+two_blocks_have_none : Ends (measuring true) [] faulted
+two_blocks_have_none = runs refl

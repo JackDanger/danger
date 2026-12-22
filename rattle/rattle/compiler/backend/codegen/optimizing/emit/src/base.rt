@@ -1,0 +1,398 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where `rbp` points into the frame, so that far words take short offsets. It is a search, whose
+//! marks are checked.
+
+ghost { from Rattle.o3_emission.specs.Rewritten use SetsBase, SparesBase };
+ghost { from Rattle.o3_emission.specs.Stances use WritesOther, sets_base as spec_sets_base };
+ghost {
+  from Rattle.o3_emit.specs.Based use
+    AreBases, IsSparing, MayRebase, PassesHere, Reaches, Stays, based_at, based_label,
+    is_far as spec_is_far, rebase_of, rebased as spec_rebased
+};
+ghost { from Rattle.x64.specs.Exec use meaning };
+ghost { from Rattle.x64.types use Inst };
+ghost { from Rattle.x64_asm.types use Item };
+ghost { from Rattle.x64_layout_theory.specs.Laid use Each };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsFalse, IsTrue };
+
+use crate::Refused;
+use crate::plan::{Need, need};
+use crate::shift::{operand, with_operand};
+use ids::{FnId, Label};
+use low_func::regs::Locs;
+use low_func::target::Machine;
+use machine::{Reg, Size};
+use o3_graph::Graph;
+use wide_low::Loc;
+use x64::{Coding, Inst, Mem, Op, RSP};
+use x64_asm::Item;
+use x64_machine::X64;
+
+const RBP: Reg = Reg { n: 5 };
+
+/// An offset of one byte reaches this far to each side.
+const REACH: i32 = 128;
+
+/// The search gives up after this many sweeps.
+const SWEEPS: u32 = 16;
+
+#[derive(Drop)]
+pub struct Bases {
+    /// How far `rbp` is above the stack pointer.
+    pub base: u32,
+    /// By item and by label: `rbp` is that far up, or the item makes it so.
+    pub items: Vec<bool>,
+    pub labels: Vec<bool>,
+}
+
+impl Bases {
+    pub fn at(&self, item: usize) -> bool
+        ensures { result ≡ based_at self.now item }
+    {
+        item < self.items.len() && self.items[item]
+    }
+
+    fn label(&self, label: Label) -> bool
+        ensures { result ≡ based_label self.now label.id }
+    {
+        (label.id as usize) < self.labels.len() && self.labels[label.id as usize]
+    }
+}
+
+fn is_far(mem: Mem, base: u32) -> bool
+    requires { base < 2 ^ 31 }
+    ensures { result ≡ spec_is_far base mem }
+{
+    match mem {
+        Mem::Base { base: from, disp } => from.n == RSP.n && disp >= REACH,
+        Mem::Indexed {
+            base: from,
+            disp,
+            ..
+        } => {
+            from.n == RSP.n
+                && disp >= REACH
+                && base <= disp as u32 + REACH as u32
+                && (disp as u32) < base + REACH as u32
+        }
+        Mem::Scaled { .. } => false,
+    }
+}
+
+fn rebased(mem: Mem, base: u32) -> Mem
+    requires { base < 2 ^ 31 }
+    ensures { result ≡ spec_rebased base mem }
+{
+    match mem {
+        Mem::Base { disp, .. } if disp >= 0 => Mem::Base {
+            base: RBP,
+            disp: disp - base as i32,
+        },
+        Mem::Indexed {
+            index,
+            scale,
+            disp,
+            ..
+        } if disp >= 0 => Mem::Indexed {
+            base: RBP,
+            index,
+            scale,
+            disp: disp - base as i32,
+        },
+        _ => mem,
+    }
+}
+
+pub fn rebase(op: Op, base: u32) -> Op
+    requires { base < 2 ^ 31 }
+    ensures { result ≡ rebase_of base op }
+{
+    match operand(op) {
+        Some(mem) if is_far(mem, base) => with_operand(op, rebased(mem, base)),
+        _ => op,
+    }
+}
+
+pub fn sets_base(op: Op, base: u32) -> bool
+    ensures { result ≡ spec_sets_base base op }
+{
+    match op {
+        Op::Lea {
+            s: Size::S64,
+            dst,
+            src: Mem::Base { base: from, disp },
+        } => dst.n == RBP.n && from.n == RSP.n && disp >= 0 && disp as u32 == base,
+        _ => false,
+    }
+}
+
+fn writes(op: Op, register: Reg, written: &mut Locs) -> bool
+    ensures { IsFalse result → Each (WritesOther register.n) (meaning op).writes }
+{
+    written.len = 0;
+    X64::writes(op, written);
+    for index in 0..written.len {
+        if let Loc::Gpr { reg } = written.locs[index] {
+            if reg.n == register.n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn spares(item: &Item, written: &mut Locs) -> bool
+    ensures { IsTrue result → SparesBase item.now }
+{
+    match *item {
+        Item::Inst {
+            inst: Inst::Op { op, .. },
+        } => !writes(op, RBP, written) && !writes(op, RSP, written),
+        Item::AddrOf { dst, .. } | Item::Address { dst, .. } => dst.n != RBP.n,
+        _ => true,
+    }
+}
+
+fn item_sets(items: &[Item], index: usize, base: u32) -> bool
+    ensures { IsTrue result → SetsBase items.now base index }
+{
+    if index >= items.len() {
+        return false;
+    }
+    match items[index] {
+        Item::Inst {
+            inst: Inst::Op { op, .. },
+        } => sets_base(op, base),
+        _ => false,
+    }
+}
+
+fn may_rebase(op: Op, base: u32, written: &mut Locs) -> bool
+    requires { base < 2 ^ 31 }
+    ensures { IsTrue result → MayRebase base op }
+{
+    match operand(op) {
+        Some(mem) if is_far(mem, base) => !writes(op, RSP, written),
+        _ => true,
+    }
+}
+
+fn keeps_if(is_wanted: bool, coding: Coding, op: Op, base: u32, written: &mut Locs) -> bool
+    ensures {
+        IsTrue result
+        → is_wanted ≡ true
+        → (spec_sets_base base op ≡ true) ⊎ SparesBase (Item.Inst (Inst.Op coding op))
+    }
+{
+    let item = Item::Inst {
+        inst: Inst::Op { coding, op },
+    };
+    !is_wanted || sets_base(op, base) || spares(&item, written)
+}
+
+fn rebases_if(is_based: bool, op: Op, base: u32, written: &mut Locs) -> bool
+    requires { base < 2 ^ 31 }
+    ensures { IsTrue result → is_based ≡ true → MayRebase base op }
+{
+    !is_based || may_rebase(op, base, written)
+}
+
+fn traps(graph: &Graph, callee: FnId) -> bool {
+    matches!(need(graph, callee), Need::Trap)
+}
+
+fn stays(graph: &Graph, items: &[Item], bases: &Bases, index: usize) -> bool
+    requires { index < 2 ^ 62 }
+    ensures { IsTrue result → Stays graph.now items.now bases.now index (index + 1) }
+{
+    !bases.at(index + 1) || bases.at(index) || item_sets(items, index + 1, bases.base)
+}
+
+fn is_sparing(
+    graph: &Graph,
+    items: &[Item],
+    bases: &Bases,
+    index: usize,
+    written: &mut Locs,
+) -> bool
+    ensures { IsTrue result → IsSparing graph.now items.now bases.now index }
+{
+    index >= items.len() || spares(&items[index], written)
+}
+
+fn reaches(graph: &Graph, items: &[Item], bases: &Bases, index: usize, to: Label) -> bool
+    ensures { IsTrue result → Reaches graph.now items.now bases.now index to.id }
+{
+    !bases.label(to) || bases.at(index)
+}
+
+fn passes(
+    graph: &Graph,
+    items: &[Item],
+    bases: &Bases,
+    index: usize,
+    item: &Item,
+    written: &mut Locs,
+) -> bool
+    requires { index < 2 ^ 62 × bases.now.base < 2 ^ 31 }
+    ensures { IsTrue result → PassesHere graph.now items.now bases.now index item.now }
+{
+    let (here, next) = (bases.at(index), bases.at(index + 1));
+    let goes_on = stays(graph, items, bases, index);
+    match *item {
+        Item::Here { label } => bases.label(label) == here && goes_on,
+        Item::Jmp { to } => reaches(graph, items, bases, index, to),
+        Item::Jcc { to, .. } => reaches(graph, items, bases, index, to) && goes_on,
+        Item::AddrOf { dst, label } => {
+            reaches(graph, items, bases, index, label)
+                && goes_on
+                && (!here
+                    || (dst.n != RBP.n
+                        && is_sparing(graph, items, bases, index + 1, written)
+                        && is_sparing(graph, items, bases, index + 2, written)))
+        }
+        Item::Entry { table, to } => !bases.label(to) || bases.label(table),
+        Item::Call { callee } | Item::CallVia { callee } => {
+            matches!(need(graph, callee), Need::Trap) || goes_on
+        }
+        Item::Tail { .. } => true,
+        Item::Address { dst, .. } => goes_on && (!next || dst.n != RBP.n),
+        Item::Inst { inst } => match inst {
+            Inst::Op { coding, op } => {
+                let keeps = keeps_if(next, coding, op, bases.base, written);
+                goes_on && keeps && rebases_if(here, op, bases.base, written)
+            }
+            Inst::Ret | Inst::JmpTo { .. } | Inst::Ud2 => true,
+            _ => goes_on,
+        },
+    }
+}
+
+fn are_right(graph: &Graph, items: &[Item], bases: &Bases) -> bool
+    requires { length items.now < 2 ^ 30 × bases.now.base < 2 ^ 31 }
+    ensures { IsTrue result → AreBases graph.now items.now bases.now }
+{
+    if bases.at(0) {
+        return false;
+    }
+    let mut written = Locs::new();
+    for index in 0..items.len() {
+        if !passes(graph, items, bases, index, &items[index], &mut written) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The distance of the first address in the frame that `rbp` is given.
+fn find_base(items: &[Item]) -> Option<u32>
+    ensures { IfSome result λ it. it < 2 ^ 31 }
+{
+    for item in items {
+        if let Item::Inst {
+            inst: Inst::Op {
+                op: Op::Lea {
+                    dst,
+                    src: Mem::Base { base, disp },
+                    ..
+                },
+                ..
+            },
+        } = *item
+        {
+            if dst.n == RBP.n && base.n == RSP.n && disp >= 2 * REACH {
+                return Some(disp as u32);
+            }
+        }
+    }
+    None
+}
+
+/// Returns whether the label had its mark until now.
+fn unmark(labels: &mut [bool], label: Label) -> bool {
+    match labels.get_mut(label.id as usize) {
+        Some(mark) => std::mem::replace(mark, false),
+        None => false,
+    }
+}
+
+/// Marks the items by the labels' marks, and returns whether a label lost its own.
+fn sweep(graph: &Graph, items: &[Item], bases: &mut Bases) -> bool
+    ensures { bases.new.base ≡ bases.old.base }
+{
+    let mut written = Locs::new();
+    let mut has_changed = false;
+    let mut is_based = false;
+    let mut falls = true;
+    bases.items.clear();
+    for index in 0..items.len() {
+        let item = &items[index];
+        match *item {
+            Item::Here { label } => {
+                if falls && !is_based {
+                    has_changed |= unmark(&mut bases.labels, label);
+                }
+                is_based = bases.label(label);
+            }
+            Item::Jmp { to } | Item::Jcc { to, .. } | Item::AddrOf { label: to, .. } => {
+                if !is_based {
+                    has_changed |= unmark(&mut bases.labels, to);
+                }
+            }
+            Item::Entry { table, to } => {
+                if !bases.label(table) {
+                    has_changed |= unmark(&mut bases.labels, to);
+                }
+            }
+            _ => {}
+        }
+
+        let sets = item_sets(items, index, bases.base);
+        let keeps = spares(item, &mut written);
+        bases.items.push(is_based || sets);
+        is_based = sets || (is_based && keeps);
+        falls = match *item {
+            Item::Call { callee } | Item::CallVia { callee } => !traps(graph, callee),
+            Item::Jmp { .. } | Item::Entry { .. } | Item::Tail { .. } => false,
+            Item::Inst { inst } => !matches!(inst, Inst::Ret | Inst::JmpTo { .. } | Inst::Ud2),
+            _ => true,
+        };
+    }
+    has_changed
+}
+
+fn search(graph: &Graph, items: &[Item], labels: usize) -> Option<Bases>
+    ensures { IfSome result λ it. it.base < 2 ^ 31 }
+{
+    let mut bases = Bases {
+        base: find_base(items)?,
+        items: Vec::with_capacity(items.len()),
+        labels: vec![true; labels],
+    };
+    for _ in 0..SWEEPS {
+        if !sweep(graph, items, &mut bases) {
+            return Some(bases);
+        }
+    }
+    None
+}
+
+pub fn choose(graph: &Graph, items: &[Item], labels: usize, refused: &mut Refused) -> Bases
+    requires { length items.now < 2 ^ 30 }
+    ensures { AreBases graph.now items.now result }
+{
+    if let Some(bases) = search(graph, items, labels) {
+        if are_right(graph, items, &bases) {
+            return bases;
+        }
+        refused.base = true;
+    }
+    Bases {
+        base: 0,
+        items: Vec::new(),
+        labels: Vec::new(),
+    }
+}

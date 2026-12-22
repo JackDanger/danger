@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Acquire and release: which accesses each thread has seen, and which writes it may still read.
+--
+-- Every access gets a fresh number. A thread's view is the set of accesses that happen before its
+-- next one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleLanguage.Bytes use Bytes, Range, overlap
+from RattleLanguage.Options use all
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, assume, assumed, done, require, ◌>>=◌, ◌>>◌
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub AccessId : Type 0
+AccessId = ℕ
+
+abbrev pub View : Type 0
+View = AccessId → Bool
+
+abbrev pub join : View → View → View
+join a b access = a access || b access
+
+abbrev pub view_if : Bool → View → View
+view_if wanted view access = wanted && view access
+
+pub record Location : Type 0 where
+  pub block : BlockId
+  pub addresses : Range
+
+abbrev pub collide : Location → Location → Bool
+collide a b = eqb a.block b.block && overlap a.addresses b.addresses
+
+abbrev pub same_location : Location → Location → Bool
+same_location a b =
+    eqb a.block b.block
+    && eqb a.addresses.start b.addresses.start
+    && eqb a.addresses.size b.addresses.size
+
+pub record Access : Type 0 where
+  pub location : Location
+  pub writes : Bool
+  pub is_atomic : Bool
+
+-- Overlapping accesses conflict if one writes, unless both are atomics on the same bytes.
+abbrev pub conflict : Access → Access → Bool
+conflict a b =
+    collide a.location b.location
+    && (a.writes || b.writes)
+    && not (a.is_atomic && b.is_atomic && same_location a.location b.location)
+
+-- An atomic write.
+pub record Message : Type 0 where
+  pub access : AccessId
+  pub bytes : Bytes
+  pub view : View  -- what a reader acquires
+  pub is_update : Bool  -- whether it read the message before it, so that nothing can come between
+
+pub record History : Type 0 where
+  pub accesses : List Access  -- an access's number is its position
+  pub views : ThreadId → View
+  -- Each location's messages, latest first. The last one holds what was there before them all.
+  pub messages : Location → List Message
+  pub fenced : View  -- the global view: what any thread had seen at a fence or a `SeqCst` write
+  pub woken : (address : ℕ) → View  -- what any thread had seen when it woke a futex
+
+abbrev pub empty_history : History
+empty_history = record {
+  accesses = [];
+  views = λ _ _. false;
+  messages = λ _. [];
+  fenced = λ _. false;
+  woken = λ _ _. false;
+}
+
+abbrev pub learn : ThreadId → View → History → History
+learn me view history = record history {
+  views = λ id. cond (eqb id me) (join view (history.views id)) (history.views id);
+}
+
+abbrev pub after_fence : ThreadId → History → History
+after_fence me history = record (learn me history.fenced history) {
+  fenced = join (history.views me) history.fenced;
+}
+
+abbrev pub publish : View → History → History
+publish view history = record history { fenced = join view history.fenced }
+
+abbrev pub after_wake : ThreadId → (address : ℕ) → History → History
+after_wake me address history = record history {
+  woken = λ other.
+      cond (eqb other address) (join (history.views me) (history.woken other))
+        (history.woken other);
+}
+
+-- The view has each of these accesses that conflicts with `new`. They are numbered from `first`.
+abbrev pub sees_conflicts : View → (new : Access) (first : AccessId) → List Access → Bool
+sees_conflicts _ _ _ [] = true
+sees_conflicts view new number (old ∷ rest) =
+    (not (conflict old new) || view number) && sees_conflicts view new (number + 1) rest
+
+-- An access races unless its thread has seen every earlier one that it conflicts with. A write
+-- replaces the messages that it overlaps.
+abbrev pub record_access : ThreadId → Access → History → Result History
+record_access me new history = do
+  let number = length history.accesses
+  require (sees_conflicts (history.views me) new 0 history.accesses)
+  done (
+      learn me (eqb number) (record history {
+        accesses = history.accesses ++ [ new ];
+        messages =
+            λ other. cond (new.writes && collide other new.location) [] (history.messages other);
+      }))
+
+-- Nothing passes over the oldest message, so its `access` doesn't matter.
+abbrev pub messages_at : Location → (current : Bytes) → History → List Message
+messages_at location current history = elim (history.messages location) [
+  | [] ↦ [ record { access = 0; bytes = current; view = λ _. false; is_update = false } ]
+  | first ∷ rest ↦ first ∷ rest
+]
+
+abbrev pub set_messages : Location → List Message → History → History
+set_messages location messages history = record history {
+  messages = λ other. cond (same_location other location) messages (history.messages other);
+}
+
+-- An atomic access may pass over any latest messages that its thread hasn't seen. Its age is how
+-- many it passes over.
+abbrev pub message_at_age : View → (age : ℕ) → List Message → Result Message
+message_at_age view age messages = do
+  assume (all (λ (newer : Message). not (view newer.access)) (take age messages))
+  assumed (get_elem? messages age)
+
+-- A write goes directly after the message of that age.
+abbrev pub insert_message : Message → (age : ℕ) → List Message → Result (List Message)
+insert_message new zero messages = done (new ∷ messages)
+insert_message new (suc younger) messages = do
+  following ← assumed (get_elem? messages younger)
+  assume (not following.is_update)
+  done (take (suc younger) messages ++ new ∷ drop (suc younger) messages)

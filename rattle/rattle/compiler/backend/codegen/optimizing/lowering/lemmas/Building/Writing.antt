@@ -1,0 +1,415 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the builder's steps compose.
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Case, Label, Run
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code, Line, end_of, line_of
+from Rattle.mid.types use
+    Block-Type as Block, Inst, Operand as Word, Otherwise, Reg-Type as Reg, Term
+from Rattle.o3_graph.specs.Meaning use func_of
+from Rattle.o3_graph.types use Graph
+from Rattle.to_mid.specs.Internal.Code use
+    Before, Binds, EndsWith, Fragment, HasFinished, Instructions, IsStart, ListsRegisters,
+    ListsWords, Nothing, OthersLeadTo, Switches, Writes, block_at, prefixed, switch_on, ◌▹◌
+from Rattle.to_mid.specs.Internal.Functions use IsFinished
+from Rattle.to_mid.specs.Internal.Temporaries use Others, WrittenParts, count, others_of, written
+from Rattle.to_mid.specs.Lemmas.Building.Lists use
+    get_elem?-append, get_elem?-map, get_elem?-set_other, get_elem?-set_same, still_true
+from Rattle.to_mid.types use builder-Builder as Builder
+from native.List use drop_left, elements, get_elem?, get_or, length, take-length, take_left
+from std.Bool use false
+from std.List use List, List as Vec, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub start_of_start : {A : Type 0} (start more : List A) {longer whole : List A}
+    → longer ≡ start ++ more
+    → IsStart longer whole
+    → IsStart start whole
+start_of_start start more is_longer (rest, is_whole) =
+    (more ++ rest, is_whole ∙ ap (λ it. it ++ rest) is_longer ∙ append_assoc start more rest)
+
+pub whole_start : {A : Type 0} (list : List A) → IsStart list list
+whole_start list = ([], sym (append-nil list))
+
+pub same_start : {A : Type 0} {old new : List A} → new ≡ old → IsStart old new
+same_start {old = old} same = ([], same ∙ sym (append-nil old))
+
+infixr 30 ◌▷◌
+pub ◌▷◌ : {a b c : Builder} {First Second : Fragment}
+    → Writes a b First
+    → Writes b c Second
+    → Writes a c (First ▹ Second)
+◌▷◌ {a} first second = record {
+  grows = omega only (first.grows, second.grows);
+  keeps = (start_of_start a.pieces first.keeps.0.0 first.keeps.0.1 second.keeps.0,
+      second.keeps.1 ∙ first.keeps.1);
+  back = λ graph to before.
+      let later = second.back graph to before in
+      let earlier = first.back graph later.0 later.1 in
+      (earlier.0, earlier.1, (later.0, earlier.2, later.2));
+}
+
+pub weaken : {a b : Builder} {Written Wanted : Fragment}
+    → Writes a b Written
+    → ((graph : Graph) (from to : Code) → Written graph from to → Wanted graph from to)
+    → Writes a b Wanted
+weaken writes implies = record {
+  grows = writes.grows;
+  keeps = writes.keeps;
+  back = λ graph to before.
+      let it = writes.back graph to before in (it.0, it.1, implies graph it.0 to it.2);
+}
+
+pub prefixed-append : (graph : Graph) (a b : List Inst) (code : Code)
+    → prefixed graph (a ++ b) code ≡ prefixed graph a (prefixed graph b code)
+prefixed-append graph a b code =
+    ap (λ (lines : List Line). let whole : Code = (lines, code.1) in whole)
+      (ap (λ lines. lines ++ code.0) (map-append (line_of (func_of graph)) a b)
+        ∙ append_assoc (map (line_of (func_of graph)) a) (map (line_of (func_of graph)) b) code.0)
+
+-- The tables that `Others` has may differ.
+pub before_others : (old new : Builder) (graph : Graph) (added : List Inst) (to : Code)
+    → (new.graph.blocks ≡ old.graph.blocks)
+      × (new.graph.instructions ≡ old.graph.instructions)
+      × (new.graph.operands ≡ old.graph.operands)
+      × (new.graph.cases ≡ old.graph.cases)
+      × (new.ended ≡ old.ended)
+      × (new.block ≡ old.block)
+    → OthersLeadTo graph (others_of old)
+    → new.pending ≡ old.pending ++ added
+    → Before graph new to
+    → Before graph old (prefixed graph added to)
+before_others old _ graph added to (blocks, instructions, operands, cases, ended, block) others
+      pending before =
+    record {
+      instructions = subst (λ it. IsStart it graph.instructions) instructions before.instructions;
+      operands = subst (λ it. IsStart it graph.operands) operands before.operands;
+      others = others;
+      cases = subst (λ it. IsStart it graph.cases) cases before.cases;
+      ended = λ label own is_ended found.
+          before.ended label own (ap (λ it. get_or it label false) ended ∙ is_ended)
+            (ap (λ it. get_elem? it label) blocks ∙ found);
+      current = λ label is_current.
+          before.current label (block ∙ is_current)
+          ∙ ap (λ (code : Code). some code)
+              (ap (λ it. prefixed graph it to) pending
+                ∙ prefixed-append graph old.pending added to);
+    }
+
+before_added : (old new : Builder) (graph : Graph) (added : List Inst) (to : Code)
+    → written new ≡ written old
+    → new.pending ≡ old.pending ++ added
+    → Before graph new to
+    → Before graph old (prefixed graph added to)
+before_added old new graph added to same pending before =
+    before_others old new graph added to (ap (λ (it : WrittenParts). it.blocks) same,
+        ap (λ (it : WrittenParts). it.instructions) same,
+        ap (λ (it : WrittenParts). it.operands) same, ap (λ (it : WrittenParts). it.cases) same,
+        ap (λ (it : WrittenParts). it.ended) same, ap (λ (it : WrittenParts). it.block) same)
+      (subst (λ (it : WrittenParts). OthersLeadTo graph it.others) same before.others) pending
+      before
+
+pub adds : (old new : Builder) (added : List Inst)
+    → written new ≡ written old
+    → new.pending ≡ old.pending ++ added
+    → count old ≤ count new
+    → Writes old new (Instructions added)
+adds old new added same pending grows = record {
+  grows = grows;
+  keeps = (same_start (ap (λ (it : WrittenParts). it.others.pieces) same),
+      ap (λ (it : WrittenParts). it.others.depth) same);
+  back = λ graph to before.
+      (prefixed graph added to, before_added old new graph added to same pending before, refl);
+}
+
+pub stays : (old new : Builder)
+    → (written new ≡ written old) × (new.pending ≡ old.pending)
+    → count old ≤ count new
+    → Writes old new Nothing
+stays old new same grows = adds old new [] same.0 (same.1 ∙ sym (append-nil old.pending)) grows
+
+pub no_code : (builder : Builder) → Writes builder builder Nothing
+no_code builder = stays builder builder (refl, refl) omega
+
+pub labeled : (old new : Builder) (block : Block)
+    → (new.graph.blocks ≡ old.graph.blocks ++ [ block ])
+    → (new.ended ≡ old.ended ++ [ false ])
+    → new ≡ record old { graph.blocks = new.graph.blocks; ended = new.ended }
+    → Writes old new Nothing
+labeled old new block blocks ended same =
+    subst (λ it. Writes old it Nothing) (sym same)
+      (record {
+        grows = omega;
+        keeps = (same_start refl, refl);
+        back = λ _ to before. (to,
+            record {
+              instructions = before.instructions;
+              operands = before.operands;
+              cases = before.cases;
+              others = before.others;
+              ended = λ label found is_ended is_found.
+                  before.ended label found
+                    (ap (λ it. get_or it label false) ended
+                      ∙ still_true old.ended [ false ] label is_ended)
+                    (ap (λ it. get_elem? it label) blocks
+                      ∙ get_elem?-append old.graph.blocks [ block ] label found is_found);
+              current = before.current;
+            },
+            refl);
+      })
+
+pub rows_between : {A : Type 0} (start middle : List A) {longer whole : List A} (run : Run)
+    → longer ≡ start ++ middle
+    → IsStart longer whole
+    → (run.first ≡ length start) × (run.len ≡ length middle)
+    → rows whole run ≡ middle
+rows_between start middle run is_longer (rest, is_whole) (is_first, is_length) = rw (is_whole,
+    is_longer, is_first, is_length, append_assoc start middle rest,
+    drop_left start (middle ++ rest), take_left middle rest)
+
+block_found : (graph : Graph) (label : Label) (block : Block)
+    → get_elem? graph.blocks label.id ≡ some block
+    → block_at graph label
+      ≡ some (
+          prefixed graph
+            (rows graph.instructions block.insts)
+            ([], end_of (func_of graph) block.term))
+unfolding MidGraph.graph
+block_found graph label block found =
+    let lines : Block → List Line =
+      λ it. map (line_of (func_of graph)) (rows graph.instructions it.insts) in
+    let code : Block → Code = λ it. (lines it, end_of (func_of graph) it.term) in
+    ap (λ blocks. get_elem? (map code blocks) label.id) (take-length graph.blocks)
+    ∙ get_elem?-map code graph.blocks label.id block found
+    ∙ ap (λ it. let whole : Code = (it, end_of (func_of graph) block.term) in some whole)
+        (sym (append-nil (lines block)))
+
+-- What `finish_block` does to the builder, which then leaves the block.
+pub finished_block : (old new : Builder) (label : Label) (term : Term)
+    → old.block ≡ Some label
+    → HasFinished old new label term
+    → Writes old (record new { block = None }) (EndsWith term)
+finished_block old new label term is_current has =
+    let block : Block = record { insts = has.run; term = term } in
+    record {
+      grows = omega only has.same_count;
+      keeps = (same_start (ap (λ (it : Others). it.pieces) has.others),
+          ap (λ (it : Others). it.depth) has.others);
+      back = λ graph _ before. (([], end_of (func_of graph) term),
+          record {
+            instructions =
+                start_of_start old.graph.instructions old.pending has.instructions
+                  before.instructions;
+            operands = subst (λ it. IsStart it graph.operands) has.operands before.operands;
+            cases = subst (λ it. IsStart it graph.cases) has.cases before.cases;
+            others = subst (OthersLeadTo graph) has.others before.others;
+            ended = λ other found is_ended is_found.
+                let differs : label.id ≢ other =
+                  λ same. grind_qf only (same, has.is_new, is_ended) in
+                before.ended other found
+                  (ap (λ it. get_or it other false) has.ended
+                    ∙ grind only (elements, differs, is_ended))
+                  (ap (λ it. get_elem? it other) has.blocks
+                    ∙ get_elem?-set_other old.graph.blocks label.id other block differs
+                    ∙ is_found);
+            current = λ other is_other.
+                let found =
+                  before.ended label.id block
+                    (ap (λ it. get_or it label.id false) has.ended
+                      ∙ grind only (elements, has.is_inside.1))
+                    (ap (λ it. get_elem? it label.id) has.blocks
+                      ∙ get_elem?-set_same old.graph.blocks label.id block has.is_inside.0) in
+                ap (block_at graph)
+                  (let same : other ≡ label = grind_qf only (is_other, is_current) in same)
+                ∙ block_found graph label block found
+                ∙ ap (λ it. some (prefixed graph it ([], end_of (func_of graph) term)))
+                    (rows_between old.graph.instructions old.pending has.run has.instructions
+                      before.instructions has.is_run);
+          },
+          refl);
+    }
+
+-- Outside a block, the rest of it is any code.
+pub unreached : (old new : Builder) (graph : Graph) (from to : Code)
+    → old.block ≡ None
+    → (new.graph ≡ old.graph) × (new.ended ≡ old.ended) × (new.declined ≡ old.declined)
+    → (new.pieces ≡ old.pieces) × (new.depth ≡ old.depth)
+    → Before graph new to
+    → Before graph old from
+unreached old new graph _ _ is_outside (same, ended, declined) (pieces, depth) before = record {
+  others =
+      subst (OthersLeadTo graph)
+        (let it : others_of new ≡ others_of old = rw (same, declined, pieces, depth) in it)
+        before.others;
+  instructions =
+      subst (λ (it : Graph). IsStart it.instructions graph.instructions) same before.instructions;
+  operands = subst (λ (it : Graph). IsStart it.operands graph.operands) same before.operands;
+  cases = subst (λ (it : Graph). IsStart it.cases graph.cases) same before.cases;
+  ended =
+      λ label block is_ended found. before.ended label block (rw ended is_ended) (rw same found);
+  current = λ _ is_inside. absurd (grind_qf only (is_inside, is_outside));
+}
+
+pub dropped : (old new : Builder) (term : Term)
+    → old.block ≡ None
+    → (new.graph ≡ old.graph) × (new.ended ≡ old.ended) × (new.declined ≡ old.declined)
+    → (new.pieces ≡ old.pieces) × (new.depth ≡ old.depth)
+    → Writes old new (EndsWith term)
+dropped old new term is_outside same keeps = record {
+  keeps = (same_start keeps.0, keeps.1);
+  grows = omega only (ap (λ (it : Graph). length it.classes) same.0);
+  back = λ graph to before. (([], end_of (func_of graph) term),
+      unreached old new graph _ to is_outside same keeps before, refl);
+}
+
+pub bound : (old middle : Builder) (label : Label)
+    → Writes old middle (EndsWith (Term.Jump label))
+    → (middle.block ≡ None) × (middle.pending ≡ [])
+    → Writes old (record middle { block = Some label }) (Binds label)
+bound _ middle label jumps (is_outside, is_empty) = record {
+  grows = jumps.grows;
+  keeps = jumps.keeps;
+  back = λ graph to before.
+      let it = jumps.back graph to (
+        unreached middle (record middle { block = Some label }) graph to to is_outside
+          (refl, refl, refl) (refl, refl) before) in
+      (it.0, it.1, (it.2,
+        before.current label refl ∙ ap (λ pending. some (prefixed graph pending to)) is_empty));
+}
+
+-- Rows are added to tables that no written code changes with.
+pub extended : (old : Builder) (graph whole : Graph) (code : Code)
+    → (graph.blocks ≡ old.graph.blocks)
+      × (graph.instructions ≡ old.graph.instructions)
+      × (graph.cases ≡ old.graph.cases)
+    → IsStart old.graph.operands graph.operands
+    → IsStart old.graph.results graph.results
+    → IsStart old.graph.callees graph.callees
+    → IsStart old.graph.locations graph.locations
+      × IsStart old.graph.symbols graph.symbols
+      × (old.graph.area ≤ graph.area)
+    → Before whole (record old { graph = graph }) code
+    → Before whole old code
+extended old graph whole _ (blocks, instructions, cases) operands results callees
+      (locations, symbols, area) before =
+    record {
+      instructions =
+          subst (λ it. IsStart it whole.instructions)
+            (let it : graph.instructions ≡ old.graph.instructions = rw instructions in it)
+            before.instructions;
+      operands = start_of_start old.graph.operands operands.0 operands.1 before.operands;
+      cases =
+          subst (λ it. IsStart it whole.cases)
+            (let it : graph.cases ≡ old.graph.cases = rw cases in it) before.cases;
+      others = record {
+        results = start_of_start old.graph.results results.0 results.1 before.others.results;
+        callees = start_of_start old.graph.callees callees.0 callees.1 before.others.callees;
+        is_accepted = before.others.is_accepted;
+        locations =
+            start_of_start old.graph.locations locations.0 locations.1 before.others.locations;
+        symbols = start_of_start old.graph.symbols symbols.0 symbols.1 before.others.symbols;
+        area = omega only (area, before.others.area);
+        depth = before.others.depth;
+      };
+      ended = λ label block is_ended found. before.ended label block is_ended (rw blocks found);
+      current = before.current;
+    }
+
+pub same_names : (graph : Graph)
+    → IsStart graph.locations graph.locations
+      × IsStart graph.symbols graph.symbols
+      × (graph.area ≤ graph.area)
+same_names graph = (whole_start graph.locations, whole_start graph.symbols, omega)
+
+pub listed_words : (old : Builder) (operands : Vec Word) (words : List Word) (run : Run)
+    → operands ≡ old.graph.operands ++ words
+    → (run.first ≡ length old.graph.operands) × (run.len ≡ length words)
+    → Writes old (record old { graph.operands = operands }) (ListsWords run words)
+listed_words old operands words run longer is_run = record {
+  grows = omega;
+  keeps = (same_start refl, refl);
+  back = λ graph to before. (to,
+      extended old (record old.graph { operands = operands }) graph to (refl, refl, refl)
+        (words, longer) (whole_start old.graph.results) (whole_start old.graph.callees)
+        (same_names old.graph) before,
+      (refl, rows_between old.graph.operands words run longer before.operands is_run));
+}
+
+pub listed_registers : (old : Builder) (results : Vec Reg) (registers : List Reg) (run : Run)
+    → results ≡ old.graph.results ++ registers
+    → (run.first ≡ length old.graph.results) × (run.len ≡ length registers)
+    → Writes old (record old { graph.results = results }) (ListsRegisters run registers)
+listed_registers old results registers run longer is_run = record {
+  grows = omega;
+  keeps = (same_start refl, refl);
+  back = λ graph to before. (to,
+      extended old (record old.graph { results = results }) graph to (refl, refl, refl)
+        (whole_start old.graph.operands) (registers, longer) (whole_start old.graph.callees)
+        (same_names old.graph) before,
+      (refl, rows_between old.graph.results registers run longer before.others.results is_run));
+}
+
+pub then_nothing : {a b c : Builder} → Writes a b Nothing → Writes b c Nothing → Writes a c Nothing
+then_nothing first second = weaken (first ▷ second) λ _ _ _ parts. parts.1 ∙ parts.2
+
+pub finished : (builder : Builder) (results : Vec Reg) (run : Run) (parameters : List Reg)
+    → (builder.block ≡ None) × (builder.declined ≡ None) × (builder.depth ≤ builder.graph.area)
+    → results ≡ builder.graph.results ++ parameters
+    → (run.first ≡ length builder.graph.results) × (run.len ≡ length parameters)
+    → IsFinished builder parameters (record builder.graph { results = results; parameters = run })
+finished builder results run parameters (is_outside, is_accepted, depth) longer is_run =
+    let graph = record builder.graph { results = results; parameters = run } in
+    (record {
+      instructions = whole_start graph.instructions;
+      operands = whole_start graph.operands;
+      cases = whole_start graph.cases;
+      others = record {
+        results = (parameters, longer);
+        callees = whole_start graph.callees;
+        is_accepted = is_accepted;
+        locations = whole_start graph.locations;
+        symbols = whole_start graph.symbols;
+        area = omega;
+        depth = depth;
+      };
+      ended = λ _ _ _ found. found;
+      current = λ _ is_inside. absurd (grind_qf only (is_inside, is_outside));
+    },
+      rows_between builder.graph.results parameters run longer (whole_start results) is_run)
+
+pub switched :
+    (old new : Builder) (table : _) (register : Reg) (cases : List Case) (default : Otherwise)
+    (run : Run)
+    → Writes (record old { graph.cases = table }) new (EndsWith (Term.Switch register run default))
+    → table ≡ old.graph.cases ++ cases
+    → (run.first ≡ length old.graph.cases) × (run.len ≡ length cases)
+    → Writes old new (Switches register cases default)
+switched old _ _ register cases default run ends table is_run = record {
+  grows = ends.grows;
+  keeps = ends.keeps;
+  back = λ graph to before.
+      let it = ends.back graph to before in
+      let is_switch : (other : Otherwise)
+          → switch_on register.id (rows graph.cases run) other
+            ≡ ([], end_of (func_of graph) (Term.Switch register run other)) =
+        elim [ Otherwise.Stuck ↦ refl | Otherwise.Goto _ ↦ refl ] in
+      (it.0,
+        record {
+          instructions = it.1.instructions;
+          operands = it.1.operands;
+          cases = start_of_start old.graph.cases cases table it.1.cases;
+          ended = it.1.ended;
+          others = it.1.others;
+          current = it.1.current;
+        },
+        it.2
+          ∙ sym (is_switch default)
+          ∙ ap (λ found. switch_on register.id found default)
+              (rows_between old.graph.cases cases run table it.1.cases is_run));
+}

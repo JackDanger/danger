@@ -1,0 +1,282 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A ticket lock for two threads. Both of its functions are total, and neither costs a credit.
+--
+--     const TURN: u32 = 1 << 31;
+--
+--     fn lock(word: *const AtomicU32) {
+--         let old = word.fetch_add(1);
+--         if old % TURN == 0 { return }
+--         while word.fetch_add(0) / TURN == old / TURN {}
+--     }
+--
+--     fn unlock(word: *const AtomicU32) { word.fetch_add(TURN - 1); }
+--
+-- It polls with an update because the turn wraps, so a stale load could see an earlier turn like its own.
+mod Lock {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌
+from RattleContracts.AtomicSteps {𝓁} use an_addition, on_word
+from RattleContracts.Crate {𝓁} use Crate, Exports, Implements, Proved, crate, no_exports
+from RattleContracts.Steps {0, 𝓁} use implementing_spec
+from RattleContractsTests.Threads.Fifo.Protocol {𝓁} use
+    Lock, Queue, Ticket, adding, after_joining, after_polling, behind, duty, fseat, fticket,
+    in_line, joins, leaves, nobody, one_in_line, polls, queue_length, served, ticket_cargo, u32_of,
+    word_of
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Function, Intrinsic, Rvalue, Statement, Ty, acquire_release, arm, binary,
+    constant, copy, intrinsic, loop, raw_pointer, return, skip, strict, switch, u32, wrapping,
+    ◌⨾◌ as ◌⨟◌
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Callee, Pointer, Value, ptr
+from RattleMachineTests.Build use fn, ◌≔◌
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Formula {𝓁} use Formula, Row, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Proofs.Lifetime use ⊑_static
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use int_type, raw_pointer_type, unit_type
+from RattleOwnership.Word {𝓁} use fword_for
+from RattleSep.Statements.Known use nothing_known
+from RattleSep.Statements.Rules {𝓁} use argument
+from RattleSep.Statements.Steps {𝓁} use
+    Invariant, branching, computing, finishing, repeating, returning, rewriting, switching
+from RattleSep.Statements.Waiting {𝓁} use staying, waiting_for
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use frunning, the_logic
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, assuming, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepScript {𝓁} use cases, have, ◌>>=◌, ◌>>◌
+from RattleSpecs.Termination use returns
+from RattleTriples.Measure use no_calls
+from RattleTriples.Memory {𝓁} use obligations
+from RattleTriples.Milestones {𝓁} use Excuse, its_own
+from RattleTriples.Obligations use Futex, IsBelow, Obligation, PrecedesAll, is_kept
+from RattleTypes.Rules.Words {𝓁} use word_for_twice
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌
+
+abbrev pub ticket_lock_id : ℕ
+ticket_lock_id = 1200
+
+abbrev pub ticket_unlock_id : ℕ
+ticket_unlock_id = 1201
+
+abbrev pub add_to : (word amount : ℕ) → Rvalue
+add_to word amount =
+    intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) acquire_release (Ty.int u32))
+      [ copy word, constant (Ty.int u32) amount ]
+
+abbrev pub by_turn : BinaryOp → (x : ℕ) → Rvalue
+by_turn o x = binary o (Ty.int u32) (copy x) (constant (Ty.int u32) 2147483648)
+
+abbrev pub ticket_lock : Function
+ticket_lock =
+    fn [ raw_pointer ] Ty.unit [ Ty.int u32, Ty.int u32, Ty.int u32, Ty.int u32, Ty.bool ]
+      λ word old ahead turn now is_same.
+        old ≔ add_to word 1
+        ⨟ ahead ≔ by_turn (BinaryOp.rem strict) old
+        ⨟ switch (copy ahead) (arm [ 0 ] (return (constant Ty.unit 0) ⨟ skip) (Arms.otherwise skip))
+        ⨟ turn ≔ by_turn (BinaryOp.div strict) old
+        ⨟ loop (
+            now ≔ add_to word 0
+            ⨟ now ≔ by_turn (BinaryOp.div strict) now
+            ⨟ is_same ≔ binary BinaryOp.eq (Ty.int u32) (copy now) (copy turn)
+            ⨟ Statement.cond (copy is_same) skip (return (constant Ty.unit 0) ⨟ skip)
+            ⨟ skip)
+        ⨟ skip
+
+abbrev pub ticket_unlock : Function
+ticket_unlock =
+    fn [ raw_pointer ] Ty.unit [ Ty.int u32 ]
+      λ word old. old ≔ add_to word 2147483647 ⨟ return (constant Ty.unit 0) ⨟ skip
+
+-- ---- The specs
+
+abbrev pub holding : Lock → Ticket → Thread → Thread
+holding l e t = record t { owes = duty l e ∷ t.owes }
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub flock : Lock → Formula → Pointer → Formula
+  flock l guarded p = fword_for [] (int_type u32) p (ticket_cargo l guarded)
+
+  abbrev pub ticket_lock_spec : Lock → Formula → Row
+  ticket_lock_spec l guarded = record {
+    Ghost = Lift {0, 𝓁} (Pointer × Token × (t : Thread) × IsBelow l.level t.owes);
+    claim = λ record { lower = z }. record { thread = z.2.id; fold = returns no_calls };
+    parameters = [ raw_pointer_type ];
+    result = unit_type;
+    pre = λ record { lower = z } arguments.
+        fgiven ([ ptr z.0 ] ≡ arguments) (frunning z.1 z.2 (flock l guarded z.0 ⋆ fseat l));
+    post = λ record { lower = z } _.
+        fsome (Bool × Ticket)
+          λ y. frunning z.1 (holding l y.1 z.2) (fticket (l.slot y.0) (served y.1) ⋆ guarded);
+  }
+
+  abbrev pub ticket_unlock_spec : Lock → Formula → Row
+  ticket_unlock_spec l guarded = record {
+    Ghost = Lift {0, 𝓁} (Pointer × Token × Thread × Bool × Ticket);
+    claim = λ record { lower = z }. record { thread = z.2.id; fold = returns no_calls };
+    parameters = [ raw_pointer_type ];
+    result = unit_type;
+    pre = λ record { lower = z } arguments. fgiven ([ ptr z.0 ] ≡ arguments) (
+        frunning z.1 (holding l z.4 z.2)
+          (flock l guarded z.0 ⋆ fticket (l.slot z.3) (served z.4) ⋆ guarded));
+    post = λ record { lower = z } _. frunning z.1 z.2 (fseat l);
+  }
+
+  pub data TicketDeclares : Callee → Row → Type (𝓁 + 1) where
+    ticket_lock_declared : (l : Lock) (guarded : Formula)
+        → TicketDeclares
+            (record { id = ticket_lock_id; generic_args = [] })
+            (ticket_lock_spec l guarded)
+    ticket_unlock_declared : (l : Lock) (guarded : Formula)
+        → TicketDeclares
+            (record { id = ticket_unlock_id; generic_args = [] })
+            (ticket_unlock_spec l guarded)
+
+abbrev pub ticket_exports : Exports
+ticket_exports = record no_exports { specs = one_triple_each TicketDeclares }
+
+abbrev pub ticket_crate : Crate
+ticket_crate =
+    crate ticket_exports [ (ticket_lock_id, ticket_lock), (ticket_unlock_id, ticket_unlock) ]
+
+-- ---- The proofs
+
+abbrev bit_of : Bool → Value
+bit_of turn = u32_of (cond turn 1 0)
+
+parts_of : (turn : Bool) (q : Queue)
+    → (binary_value (BinaryOp.div strict) (word_of turn q) (u32_of 2147483648) ≡ some (bit_of turn))
+      × (binary_value (BinaryOp.rem strict) (word_of turn q) (u32_of 2147483648)
+          ≡ some (u32_of (queue_length q)))
+parts_of true nobody = (refl, refl)
+parts_of false nobody = (refl, refl)
+parts_of _ _ = (refl, refl)
+
+compared : (turn : Bool)
+    → (binary_value BinaryOp.eq (bit_of turn) (bit_of turn) ≡ some (Value.bool true))
+      × (binary_value BinaryOp.eq (bit_of (not turn)) (bit_of turn) ≡ some (Value.bool false))
+compared true = (refl, refl)
+compared false = (refl, refl)
+
+below_all : (f : Futex) (O : List Obligation) → IsBelow f.level O → PrecedesAll f O
+below_all f [] h = tt
+below_all f (_ ∷ rest) h = (inl h.0, below_all f rest h.1)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  lock_meets :
+      (l : Lock) (guarded : Formula) → Implements ticket_lock [] (ticket_lock_spec l guarded)
+  lock_meets l guarded =
+      implementing_spec ticket_lock [] (ticket_lock_spec l guarded) nothing_known refl refl
+        λ record { lower = g } arguments. do
+          let C = ticket_cargo l guarded
+          let τ = g.1
+          let t = g.2
+          given_arguments ← obtain "pre" itself
+          rewriting 0 refl (ap (λ values. argument values 0) (sym given_arguments))
+          have [ "pre" ] [ "alive", "thread", "lock", "seat" ] itself
+          have [ "thread" ] [ "ambient", "owes" ] itself
+          have [ "lock" ] [ "lock", "word" ] (word_for_twice [] (int_type u32) g.0 C)
+          old ←
+              on_word C τ (λ v. alive τ ∗ after_joining l guarded t.id t.owes v) "word"
+                [ "seat", "owes" ] "joined" refl (an_addition 1 refl refl) refl ⊑_static itself
+                (adding l guarded 1 τ _ (after_joining l guarded t.id t.owes)
+                  (joins l guarded t.id t.owes))
+          have [ "joined" ] [ "alive", "joined" ] itself
+          cases "joined" itself do
+            z ← obtain "joined" itself
+            have [ "joined" ] [ "ticket", "owes", "guarded" ] itself
+            have [ "ambient", "owes" ] [ "thread" ] itself
+            rewriting 1 refl z.2
+            computing refl (parts_of z.0 nobody).1
+            switching refl
+            returning refl
+            finishing [ "alive", "thread", "ticket", "guarded" ] (choosing _ (z.0, z.1) itself)
+          z ← obtain "joined" itself
+          let mine = behind z.1 z.2
+          let debts : List Obligation = duty l mine ∷ t.owes
+          rewriting 1 refl z.3
+          computing refl (parts_of z.0 one_in_line).1
+          switching refl
+          computing refl (parts_of z.0 one_in_line).0
+          -- It waits for the ticket ahead, which precedes its own.
+          let in_the_queue : Invariant = record {
+            Ghost = Unit {0};
+            locals = λ _. [];
+            holds = λ _. mean (fticket (l.slot (not z.0)) mine) ∗ obligations t.id debts;
+            size = λ _. 0;
+          }
+          round ←
+              waiting_for in_the_queue (λ _. (is_kept (duty l z.1), 0)) tt [ "joined" ] "loop" refl
+                itself
+          have [ "loop" ] [ "ticket", "owes" ] itself
+          have [ "lock" ] [ "lock", "word" ] (word_for_twice [] (int_type u32) g.0 C)
+          now ←
+              on_word C τ (λ v. alive τ ∗ after_polling l guarded z.0 round.1 z.1 z.2 v) "word"
+                [ "news", "ticket" ] "polled" refl (an_addition 0 refl refl) refl ⊑_static itself
+                (adding l guarded 0 τ _ (after_polling l guarded z.0 round.1 z.1 z.2)
+                  (polls l guarded z.0 round.1 z.1 z.2))
+          have [ "polled" ] [ "alive", "polled" ] itself
+          cases "polled" itself do
+            y ← obtain "polled" itself
+            unheard ← obtain "polled" itself
+            rewriting 4 refl y.1
+            computing refl (parts_of z.0 y.0).0
+            computing refl (compared z.0).0
+            differs ← branching refl λ _.
+                let excuse : Excuse (is_kept (duty l z.1), 0) round.1 = record {
+                  milestone = is_kept (duty l z.1);
+                  source = its_own refl;
+                  unheard = unheard;
+                  owes = debts;
+                  allowed = (inr (refl, omega), below_all (in_line l z.1.position) t.owes g.3);
+                } in
+                repeating (staying tt) [ "owes", "polled" ] refl
+                  (choosing _ excuse (mono itself (assuming _ _ _ itself) ⨾ add_emp)) itself refl
+            absurd cc
+          y ← obtain "polled" itself
+          have [ "ambient", "owes" ] [ "thread" ] itself
+          rewriting 4 refl y.1
+          computing refl (parts_of (not z.0) y.0).0
+          computing refl (compared z.0).1
+          _ ← branching refl λ is_same. absurd cc
+          returning refl
+          finishing [ "alive", "thread", "polled" ] (choosing _ (not z.0, mine) itself)
+
+  unlock_meets :
+      (l : Lock) (guarded : Formula) → Implements ticket_unlock [] (ticket_unlock_spec l guarded)
+  unlock_meets l guarded =
+      implementing_spec ticket_unlock [] (ticket_unlock_spec l guarded) nothing_known refl refl
+        λ record { lower = g } arguments. do
+          let left = mean (fseat l) ∗ obligations g.2.id g.2.owes
+          given_arguments ← obtain "pre" itself
+          rewriting 0 refl (ap (λ values. argument values 0) (sym given_arguments))
+          have [ "pre" ] [ "alive", "thread", "word", "ticket", "guarded" ] itself
+          have [ "thread" ] [ "ambient", "owes" ] itself
+          have [ "ticket", "owes" ] [ "mine" ] itself
+          _ ←
+              on_word (ticket_cargo l guarded) g.1 (λ _. alive g.1 ∗ left) "word"
+                [ "mine", "guarded" ] "left" refl (an_addition 2147483647 refl refl) refl ⊑_static
+                itself
+                (adding l guarded 2147483647 g.1 _ (λ _. left)
+                  (leaves l guarded g.2.id g.2.owes g.4 g.3))
+          have [ "left" ] [ "alive", "seat", "owes" ] itself
+          have [ "ambient", "owes" ] [ "thread" ] itself
+          returning refl
+          finishing [ "alive", "thread", "seat" ] itself
+
+  pub ticket_proved : Proved ticket_crate
+  ticket_proved _ _ (ticket_lock_declared l guarded) = lock_meets l guarded
+  ticket_proved _ _ (ticket_unlock_declared l guarded) = unlock_meets l guarded

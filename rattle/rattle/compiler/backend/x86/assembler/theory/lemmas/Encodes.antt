@@ -1,0 +1,478 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Our encoding of an instruction is the optimizing backend's, which the x86 model decodes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Encoding use
+    InRange, IsI32, alu_code, alu_opcode, based, bits, condition_code, constant, direct, encode,
+    equal_wide, float, head, immediate, indirect, is_short, lea_wide, load, locked, low_bits,
+    memory, modrm, move_wide, mul_add, number, opcode_bytes, relative, relative_opcode, rex_prefix,
+    rorx, rounding_code, shift_by, shift_code, sign_extended, sign_extension, sized, ucomis,
+    xmm_number, zero_extension
+from Rattle.assembler.types use
+    Add, Alu, Below, Bits, Bits16, Bits32, Bits64, Bits8, CallIndirect, ClearHighHalves, Cmov, Cqo,
+    Div, Double, EqualWide, Float, FloatToFloat, FloatToInt, FromXmm, Idiv, Imm, Imul, IntToFloat,
+    JumpIf, JumpIndirect, Lea, LeaWide, Load, LoadAddress, LoadWide, Locked, Lzcnt, Mem, Mov,
+    MovAbs, Mul, MulAdd, Pause, Popcnt, Rax, Reg, Relative, Ret, Rorx, Rsp, Set, Shift, ShiftImm,
+    Shl, SignExtend, SignsWide, Single, SpreadWide, Store, StoreWide, Syscall, TiesEven, ToXmm,
+    Tzcnt, Ucomis, Ud2, Xmm0, ZeroExtend, instruction-Address as Address,
+    instruction-AluOp as AluOp, instruction-Condition as Condition, instruction-FloatOp as FloatOp,
+    instruction-Instruction as Instruction, instruction-LockedOp as LockedOp,
+    instruction-Precision as Precision, instruction-Register as Register,
+    instruction-RelativeOp as RelativeOp, instruction-ShiftOp as ShiftOp,
+    instruction-Width as Width, instruction-Xmm as Xmm
+use Rattle.assembler_theory.specs.Names as X
+from Rattle.assembler_theory.specs.Translation use
+    in_mem, to_alu, to_cond, to_float, to_float_op, to_inst, to_shift, to_vreg, to_width
+from Rattle.object.specs.Code use little_endian
+from Rattle.parts.specs.Lay use
+    fits8, lay, lay_disp, lay_head, lay_prefix, lay_rm, lay_tail, lay_vex, little
+from Rattle.parts.specs.Spells use bytes_of
+use Rattle.parts.specs.Table
+from Rattle.parts.specs.Table use alu_digit, any_width, cond_code, parts, shift_digit
+from Rattle.parts.types use Operands, Prefix, Trailer
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLemmas.Widths use of_ℤ, to_ℤ, w32, w8
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, or-false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub number-lt : (r : Register) → number r < 16
+number-lt Rax = omega
+number-lt _ = omega
+
+pub xmm_number-lt : (x : Xmm) → xmm_number x < 8
+xmm_number-lt Xmm0 = omega
+xmm_number-lt _ = omega
+
+pub alu_code-lt : (op : AluOp) → alu_code op < 8
+alu_code-lt Add = omega
+alu_code-lt _ = omega
+
+pub shift_code-lt : (op : ShiftOp) → shift_code op < 8
+shift_code-lt Shl = omega
+shift_code-lt _ = omega
+
+pub condition_code-lt : (c : Condition) → condition_code c < 16
+condition_code-lt Below = omega
+condition_code-lt _ = omega
+
+alu_digit-to_alu : (op : AluOp) → alu_digit (to_alu op) ≡ alu_code op
+alu_digit-to_alu Add = refl
+alu_digit-to_alu _ = refl
+
+alu_opcode-eq : (op : AluOp) → 8 * alu_digit (to_alu op) + 2 + 1 ≡ alu_opcode op
+alu_opcode-eq Add = refl
+alu_opcode-eq _ = refl
+
+shift_digit-to_shift : (op : ShiftOp) → shift_digit (to_shift op) ≡ shift_code op
+shift_digit-to_shift Shl = refl
+shift_digit-to_shift _ = refl
+
+cond_code-to_cond : (c : Condition) → cond_code (to_cond c) ≡ condition_code c
+cond_code-to_cond Below = refl
+cond_code-to_cond _ = refl
+
+pub eqb-refl : (n : ℕ) → eqb n n ≡ true
+eqb-refl n = grind_qf
+
+of_z-to_z : (n : ℕ) → n < 2 ^ 32 → of_ℤ w32 (to_ℤ w32 n) ≡ n
+of_z-to_z n is_small = grind_qf
+
+pub to_z-fits : (n : ℕ) → n < 2 ^ 32 → IsI32 (to_ℤ w32 n)
+to_z-fits n is_small = record { fits = grind_qf }
+
+little_endian-eq : (count n : ℕ) → little_endian count n ≡ little count n []
+unfolding little_endian little
+little_endian-eq zero n = refl
+little_endian-eq (suc count) n = ap (n % 256 ∷◌) (little_endian-eq count (n / 256))
+
+-- ## Forms
+
+abbrev rex_for : (is_forced is_wide : Bool) → ℕ
+rex_for is_forced is_wide = if is_wide then 0x48 else (if is_forced then 0x40 else 0)
+
+as_head : (is_forced is_wide : Bool) (opcode reg rm : ℕ) (rest : List ℕ)
+    → opcode < 0x1000
+    → head (rex_for is_forced is_wide) opcode reg rm ++ rest
+      ≡ lay_head Prefix.Bare is_forced is_wide (reg, 0, rm) opcode rest
+unfolding head rex_prefix opcode_bytes lay_head
+as_head true true opcode reg rm rest is_small = grind_qf
+as_head false true opcode reg rm rest is_small = grind_qf
+as_head _ _ opcode reg rm rest is_small = grind_qf
+
+as_memory : (reg base : ℕ) (offset : ℤ)
+    → IsI32 offset
+    → memory reg base (low_bits offset)
+      ≡ lay_rm reg (X.Rm.Mem (X.Mem.Base (record { n = base }) offset)) []
+unfolding memory based lay_rm lay_disp little little_endian
+as_memory reg base (pos n) fits = grind_qf
+as_memory reg base (negsuc n) fits = grind_qf
+
+as_bare : (opcode : ℕ) (is_wide : Bool)
+    → opcode < 0x1000
+    → head (rex_for false is_wide) opcode 0 0
+      ≡ lay (parts Prefix.Bare false is_wide opcode Operands.None Trailer.None) []
+as_bare opcode is_wide is_small = sym (append-nil _) ∙ as_head false is_wide opcode 0 0 [] is_small
+
+abbrev Bounded : (opcode reg rm : ℕ) → Type 0
+Bounded opcode reg rm = (opcode < 0x1000) × (reg < 16) × (rm < 16)
+
+abbrev on_registers : (reg rm : ℕ) → Operands
+on_registers reg rm = Operands.ModRm reg (X.Rm.Reg (record { n = rm }))
+
+as_direct : (prefix : Prefix) (is_forced is_wide : Bool) (opcode reg rm : ℕ)
+    → Bounded opcode reg rm
+    → lay_prefix prefix (direct (rex_for is_forced is_wide) opcode reg rm)
+      ≡ lay (parts prefix is_forced is_wide opcode (on_registers reg rm) Trailer.None) []
+unfolding direct lay_head lay_rm
+as_direct prefix is_forced is_wide opcode reg rm bounds =
+    ap (lay_prefix prefix) (as_head is_forced is_wide opcode reg rm [ modrm 3 reg rm ] bounds.0)
+
+with_trailer : (is_wide : Bool) (opcode reg rm : ℕ) (trailer : Trailer)
+    → Bounded opcode reg rm
+    → direct (rex_for false is_wide) opcode reg rm ++ lay_tail trailer []
+      ≡ lay (parts Prefix.Bare false is_wide opcode (on_registers reg rm) trailer) []
+unfolding direct lay_rm
+with_trailer is_wide opcode reg rm trailer bounds =
+    rw append_assoc
+      (as_head false is_wide opcode reg rm (modrm 3 reg rm ∷ lay_tail trailer []) bounds.0)
+
+as_indirect : (prefix : Prefix) (is_forced is_wide : Bool) (opcode : ℕ) (r : Register) (a : Address)
+    → IsI32 a.offset
+    → opcode < 0x1000
+    → lay_prefix prefix (indirect (rex_for is_forced is_wide) opcode (number r) a)
+      ≡ lay
+          (parts prefix is_forced is_wide opcode
+            (Operands.ModRm (number r) (in_mem a))
+            Trailer.None)
+          []
+unfolding indirect lay_head
+as_indirect prefix is_forced is_wide opcode r a fits is_small =
+    rw (as_memory (number r) (number a.base) a.offset fits) (
+      ap (lay_prefix prefix) (
+        as_head is_forced is_wide opcode (number r) (number a.base)
+          (lay_rm (number r) (in_mem a) []) is_small))
+
+as_sized : (width : Width) (opcode : ℕ) (r : Register) (a : Address)
+    → IsI32 a.offset
+    → opcode < 0x0FFF
+    → sized width opcode r a
+      ≡ lay (any_width opcode (to_width width) (number r) (in_mem a) Trailer.None) []
+unfolding sized
+as_sized Bits8 opcode r a fits is_small =
+    rw (or-false (leb 4 (number r)))
+      (as_indirect Prefix.Bare (leb 4 (number r)) false opcode r a fits omega)
+as_sized Bits16 opcode r a fits is_small =
+    as_indirect Prefix.P66 false false (opcode + 1) r a fits omega
+as_sized Bits32 opcode r a fits is_small =
+    as_indirect Prefix.Bare false false (opcode + 1) r a fits omega
+as_sized Bits64 opcode r a fits is_small =
+    as_indirect Prefix.Bare false true (opcode + 1) r a fits omega
+
+as_locked : (width : Width) (opcode : ℕ) (r : Register) (a : Address)
+    → IsI32 a.offset
+    → opcode < 0x0FFF
+    → 0xF0 ∷ sized width opcode r a
+      ≡ lay (Table.locked opcode (to_width width) (number r) (in_mem a)) []
+unfolding lay_head
+as_locked Bits8 opcode r a fits is_small = ap (0xF0 ∷◌) (as_sized Bits8 opcode r a fits is_small)
+as_locked width opcode r a fits is_small = ap (0xF0 ∷◌) (as_sized width opcode r a fits is_small)
+
+is_short-low_bits : (n : ℤ)
+    → IsI32 n
+    → (is_short (low_bits n) ≡ fits8 n) × (fits8 n ≡ true → low_bits n % 256 ≡ of_ℤ w8 n)
+is_short-low_bits (pos n) fits = grind_qf
+is_short-low_bits (negsuc n) fits = grind_qf
+
+pub by_cases : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by_cases true if_so _ = if_so refl
+by_cases false _ if_not = if_not refl
+
+as_immediate : (opcode reg : ℕ) (r : Register) (n : ℤ)
+    → IsI32 n
+    → (opcode < 0xFE) × (reg < 16)
+    → immediate opcode reg r (low_bits n)
+      ≡ lay
+          (cond
+            (fits8 n)
+            (parts Prefix.Bare false true
+              (opcode + 2)
+              (on_registers reg (number r))
+              (Trailer.One (of_ℤ w8 n)))
+            (parts Prefix.Bare false true opcode
+              (on_registers reg (number r))
+              (Trailer.Four (of_ℤ w32 n))))
+          []
+unfolding immediate
+as_immediate opcode reg r n fits bounds =
+    let (same_test, same_byte) = is_short-low_bits n fits in
+    by_cases (fits8 n)
+      (λ short.
+        rw (same_test, short, same_byte short)
+          (with_trailer true (opcode + 2) reg (number r) (Trailer.One (of_ℤ w8 n))
+            (omega only (bounds, number-lt r))))
+      λ long.
+        rw (same_test, long, little_endian-eq)
+          (with_trailer true opcode reg (number r) (Trailer.Four (of_ℤ w32 n))
+            (omega only (bounds, number-lt r)))
+
+as_constant : (r : Register) (n : ℕ) → constant r n ≡ bytes_of (to_inst (MovAbs r n))
+unfolding constant
+as_constant r n =
+    by_cases (leb n 0xFFFFFFFF)
+      (λ small.
+        rw (small, little_endian-eq)
+          (as_head false false (0xB8 + number r % 8) 0 (number r) (little 4 n []) omega))
+      λ large.
+        by_cases (leb 0xFFFFFFFF80000000 n)
+          (λ negative.
+            rw (large, negative, little_endian-eq)
+              (with_trailer true 0xC7 0 (number r) (Trailer.Four (n % 2 ^ 32))
+                (omega only (number-lt r))))
+          λ wide.
+            rw (large, wide, little_endian-eq)
+              (as_head false true (0xB8 + number r % 8) 0 (number r) (little 8 n []) omega)
+
+as_round : (opcode mode : ℕ) (x y : Xmm)
+    → opcode < 256
+    → [ 0x66, 0x0F, 0x3A, opcode, modrm 3 (xmm_number x) (xmm_number y), mode ]
+      ≡ lay
+          (parts Prefix.P66 false false
+            (0x3A00 + opcode)
+            (on_registers (xmm_number x) (xmm_number y))
+            (Trailer.One mode))
+          []
+unfolding lay_head lay_rm
+as_round opcode mode x y is_byte = grind_qf (xmm_number-lt x, xmm_number-lt y)
+
+as_scalar : (prefix : Prefix) (opcode : ℕ) (x y : Xmm)
+    → opcode < 0x1000
+    → lay_prefix prefix (direct 0 opcode (xmm_number x) (xmm_number y))
+      ≡ lay
+          (parts prefix false false opcode
+            (on_registers (xmm_number x) (xmm_number y))
+            Trailer.None)
+          []
+as_scalar prefix opcode x y is_small =
+    as_direct prefix false false opcode (xmm_number x) (xmm_number y)
+      (omega (xmm_number-lt x, xmm_number-lt y))
+
+as_float : (op : FloatOp) (p : Precision) (x y : Xmm)
+    → float op p x y
+      ≡ lay
+          (Table.float_arith
+            (to_float_op op)
+            (to_float p)
+            (to_vreg x)
+            (X.Rm.Reg (record { n = xmm_number y })))
+          []
+unfolding float
+as_float FloatOp.Add Single x y = as_scalar Prefix.PF3 0x0F58 x y omega
+as_float FloatOp.Sub Single x y = as_scalar Prefix.PF3 0x0F5C x y omega
+as_float FloatOp.Mul Single x y = as_scalar Prefix.PF3 0x0F59 x y omega
+as_float FloatOp.Div Single x y = as_scalar Prefix.PF3 0x0F5E x y omega
+as_float FloatOp.Sqrt Single x y = as_scalar Prefix.PF3 0x0F51 x y omega
+as_float (FloatOp.Round TiesEven) Single x y = as_round 0x0A 8 x y omega
+as_float (FloatOp.Round way) Single x y = as_round 0x0A (rounding_code way) x y omega
+as_float FloatOp.Add Double x y = as_scalar Prefix.PF2 0x0F58 x y omega
+as_float FloatOp.Sub Double x y = as_scalar Prefix.PF2 0x0F5C x y omega
+as_float FloatOp.Mul Double x y = as_scalar Prefix.PF2 0x0F59 x y omega
+as_float FloatOp.Div Double x y = as_scalar Prefix.PF2 0x0F5E x y omega
+as_float FloatOp.Sqrt Double x y = as_scalar Prefix.PF2 0x0F51 x y omega
+as_float (FloatOp.Round TiesEven) Double x y = as_round 0x0B 8 x y omega
+as_float (FloatOp.Round way) Double x y = as_round 0x0B (rounding_code way) x y omega
+
+as_mul_add :
+    (p : Precision) (sum x y : Xmm) → mul_add p sum x y ≡ bytes_of (to_inst (MulAdd p sum x y))
+unfolding lay_vex lay_rm
+as_mul_add Single sum x y = grind_qf (xmm_number-lt sum, xmm_number-lt x, xmm_number-lt y)
+as_mul_add Double sum x y = grind_qf (xmm_number-lt sum, xmm_number-lt x, xmm_number-lt y)
+
+as_move_wide : (opcode : ℕ) (a : Address)
+    → IsI32 a.offset
+    → opcode < 256
+    → move_wide opcode a
+      ≡ lay_vex Prefix.Bare false
+          (15, 0, number a.base)
+          0 true
+          (0xC100 + opcode)
+          (lay_rm 15 (in_mem a) [])
+unfolding move_wide lay_vex
+as_move_wide opcode a fits is_byte =
+    rw (as_memory 15 (number a.base) a.offset fits) (grind_qf (number-lt a.base))
+
+as_equal_wide : (a : Address) → IsI32 a.offset → equal_wide a ≡ bytes_of (to_inst (EqualWide a))
+unfolding equal_wide lay_vex
+as_equal_wide a fits = rw (as_memory 15 (number a.base) a.offset fits) (grind_qf (number-lt a.base))
+
+as_signs_wide : (r : Register) → encode (SignsWide r) ≡ bytes_of (to_inst (SignsWide r))
+unfolding encode lay_vex lay_rm
+as_signs_wide r = grind_qf (number-lt r)
+
+as_spread_wide : (x : Xmm) → encode (SpreadWide x) ≡ bytes_of (to_inst (SpreadWide x))
+unfolding encode lay_vex lay_rm
+as_spread_wide x = grind_qf (xmm_number-lt x)
+
+as_clearing : encode ClearHighHalves ≡ bytes_of (to_inst ClearHighHalves)
+unfolding encode lay_vex
+as_clearing = refl
+
+as_relative : (op : RelativeOp) (distance : ℕ)
+    → relative op (of_ℤ w32 (to_ℤ w32 distance)) ≡ bytes_of (to_inst (Relative op distance))
+unfolding head rex_prefix opcode_bytes lay_head relative_opcode little little_endian
+as_relative (JumpIf Below) distance = refl
+as_relative (LoadAddress Rax) distance = refl
+as_relative _ distance = refl
+
+as_lea_wide : (r : Register) (n : ℕ)
+    → IsI32 (to_ℤ w32 n)
+    → lea_wide r (of_ℤ w32 (to_ℤ w32 n)) ≡ bytes_of (to_inst (LeaWide r n))
+unfolding lea_wide indirect lay_head lay_rm lay_disp little little_endian
+as_lea_wide Rsp n fits =
+    as_indirect Prefix.Bare false true 0x8D Rsp (record { base = Rsp; offset = to_ℤ w32 n }) fits
+      omega
+as_lea_wide _ n _ = refl
+
+as_rorx : (r : Register) (count : ℕ) → rorx r count ≡ bytes_of (to_inst (Rorx r count))
+unfolding lay_vex lay_rm
+as_rorx Rax count = refl
+as_rorx _ count = refl
+
+-- ## Instructions
+
+pub encode-eq : (i : Instruction) → InRange i → i ≢ Syscall → encode i ≡ bytes_of (to_inst i)
+unfolding encode load zero_extension sign_extension shift_by bits locked ucomis lay_head
+encode-eq (Mov r (Reg from)) _ _ =
+    as_direct Prefix.Bare false true 0x8B (number r) (number from)
+      (omega only (number-lt r, number-lt from))
+encode-eq (Mov r (Mem a)) fits _ = as_indirect Prefix.Bare false true 0x8B r a fits omega
+encode-eq (Mov r (Imm n)) _ _ = as_constant r (sign_extended n)
+encode-eq (MovAbs r n) _ _ = as_constant r n
+encode-eq (LeaWide r n) fits _ =
+    ap (lea_wide r) (sym (of_z-to_z n fits)) ∙ as_lea_wide r n (to_z-fits n fits)
+encode-eq (Rorx r count) _ _ = as_rorx r count
+encode-eq (Lea r a) fits _ = as_indirect Prefix.Bare false true 0x8D r a fits omega
+encode-eq (Load r Bits8 a) fits _ = as_indirect Prefix.Bare false false 0x0FB6 r a fits omega
+encode-eq (Load r Bits16 a) fits _ = as_indirect Prefix.Bare false false 0x0FB7 r a fits omega
+encode-eq (Load r Bits32 a) fits _ = as_indirect Prefix.Bare false false 0x8B r a fits omega
+encode-eq (Load r Bits64 a) fits _ = as_indirect Prefix.Bare false true 0x8B r a fits omega
+encode-eq (Store width a r) fits _ = as_sized width 0x88 r a fits omega
+encode-eq (ZeroExtend r Bits8) _ _ =
+    as_direct Prefix.Bare (leb 4 (number r)) false 0x0FB6 (number r) (number r)
+      (omega only (number-lt r))
+encode-eq (ZeroExtend r Bits16) _ _ =
+    as_direct Prefix.Bare false false 0x0FB7 (number r) (number r) (omega only (number-lt r))
+encode-eq (ZeroExtend r Bits32) _ _ =
+    as_direct Prefix.Bare false false 0x8B (number r) (number r) (omega only (number-lt r))
+encode-eq (ZeroExtend r Bits64) _ _ =
+    as_direct Prefix.Bare false true 0x8B (number r) (number r) (omega only (number-lt r))
+encode-eq (SignExtend r Bits8) _ _ =
+    as_direct Prefix.Bare (leb 4 (number r)) true 0x0FBE (number r) (number r)
+      (omega only (number-lt r))
+encode-eq (SignExtend r Bits16) _ _ =
+    as_direct Prefix.Bare false true 0x0FBF (number r) (number r) (omega only (number-lt r))
+encode-eq (SignExtend r Bits32) _ _ =
+    as_direct Prefix.Bare false true 0x63 (number r) (number r) (omega only (number-lt r))
+encode-eq (SignExtend r Bits64) _ _ =
+    as_direct Prefix.Bare false true 0x8B (number r) (number r) (omega only (number-lt r))
+encode-eq (Alu op r (Reg from)) _ _ = rw (alu_opcode-eq op) (
+    as_direct Prefix.Bare false true (alu_opcode op) (number r) (number from)
+      (omega only (alu_code-lt op, number-lt r, number-lt from)))
+encode-eq (Alu op r (Mem a)) fits _ =
+    rw (alu_opcode-eq op)
+      (as_indirect Prefix.Bare false true (alu_opcode op) r a fits (omega only (alu_code-lt op)))
+encode-eq (Alu op r (Imm n)) fits _ =
+    rw (alu_digit-to_alu op)
+      (as_immediate 0x81 (alu_code op) r n fits (omega only (alu_code-lt op)))
+encode-eq (Imul r (Reg from)) _ _ =
+    as_direct Prefix.Bare false true 0x0FAF (number r) (number from)
+      (omega only (number-lt r, number-lt from))
+encode-eq (Imul r (Mem a)) fits _ = as_indirect Prefix.Bare false true 0x0FAF r a fits omega
+encode-eq (Imul r (Imm n)) fits _ = as_immediate 0x69 (number r) r n fits (omega only (number-lt r))
+encode-eq Cqo _ _ = as_bare 0x99 true omega
+encode-eq (Mul r) _ _ =
+    as_direct Prefix.Bare false true 0xF7 4 (number r) (omega only (number-lt r))
+encode-eq (Div r) _ _ =
+    as_direct Prefix.Bare false true 0xF7 6 (number r) (omega only (number-lt r))
+encode-eq (Idiv r) _ _ =
+    as_direct Prefix.Bare false true 0xF7 7 (number r) (omega only (number-lt r))
+encode-eq (Shift op r) _ _ = rw (shift_digit-to_shift op) (
+    as_direct Prefix.Bare false true 0xD3 (shift_code op) (number r)
+      (omega only (shift_code-lt op, number-lt r)))
+encode-eq (ShiftImm op r count) _ _ = rw (shift_digit-to_shift op) (
+    with_trailer true 0xC1 (shift_code op) (number r) (Trailer.One count)
+      (omega only (shift_code-lt op, number-lt r)))
+encode-eq (Set c r) _ _ = rw (cond_code-to_cond c) (
+    as_direct Prefix.Bare (leb 4 (number r)) false (0x0F90 + condition_code c) 0 (number r)
+      (omega only (condition_code-lt c, number-lt r)))
+encode-eq (Cmov c r from) _ _ = rw (cond_code-to_cond c) (
+    as_direct Prefix.Bare false true (0x0F40 + condition_code c) (number r) (number from)
+      (omega only (condition_code-lt c, number-lt r, number-lt from)))
+encode-eq (Bits Popcnt r from) _ _ =
+    as_direct Prefix.PF3 false true 0x0FB8 (number r) (number from)
+      (omega only (number-lt r, number-lt from))
+encode-eq (Bits Lzcnt r from) _ _ =
+    as_direct Prefix.PF3 false true 0x0FBD (number r) (number from)
+      (omega only (number-lt r, number-lt from))
+encode-eq (Bits Tzcnt r from) _ _ =
+    as_direct Prefix.PF3 false true 0x0FBC (number r) (number from)
+      (omega only (number-lt r, number-lt from))
+encode-eq (Locked LockedOp.Swap width a r) fits _ = as_sized width 0x86 r a fits omega
+encode-eq (Locked LockedOp.Add width a r) fits _ = as_locked width 0x0FC0 r a fits omega
+encode-eq (Locked LockedOp.CompareSwap width a r) fits _ = as_locked width 0x0FB0 r a fits omega
+encode-eq (ToXmm x r) _ _ =
+    as_direct Prefix.P66 false true 0x0F6E (xmm_number x) (number r)
+      (omega only (xmm_number-lt x, number-lt r))
+encode-eq (FromXmm Single r x) _ _ =
+    as_direct Prefix.P66 false false 0x0F7E (xmm_number x) (number r)
+      (omega only (xmm_number-lt x, number-lt r))
+encode-eq (FromXmm Double r x) _ _ =
+    as_direct Prefix.P66 false true 0x0F7E (xmm_number x) (number r)
+      (omega only (xmm_number-lt x, number-lt r))
+encode-eq (Float op p x y) _ _ = rw (eqb-refl (xmm_number x)) (as_float op p x y)
+encode-eq (MulAdd p sum x y) _ _ = as_mul_add p sum x y
+encode-eq (Ucomis Single x y) _ _ =
+    as_direct Prefix.Bare false false 0x0F2E (xmm_number x) (xmm_number y)
+      (omega only (xmm_number-lt x, xmm_number-lt y))
+encode-eq (Ucomis Double x y) _ _ =
+    as_direct Prefix.P66 false false 0x0F2E (xmm_number x) (xmm_number y)
+      (omega only (xmm_number-lt x, xmm_number-lt y))
+encode-eq (IntToFloat Single x r) _ _ = rw (eqb-refl (xmm_number x)) (
+    as_direct Prefix.PF3 false true 0x0F2A (xmm_number x) (number r)
+      (omega only (xmm_number-lt x, number-lt r)))
+encode-eq (IntToFloat Double x r) _ _ = rw (eqb-refl (xmm_number x)) (
+    as_direct Prefix.PF2 false true 0x0F2A (xmm_number x) (number r)
+      (omega only (xmm_number-lt x, number-lt r)))
+encode-eq (FloatToInt Single r x) _ _ =
+    as_direct Prefix.PF3 false true 0x0F2C (number r) (xmm_number x)
+      (omega only (xmm_number-lt x, number-lt r))
+encode-eq (FloatToInt Double r x) _ _ =
+    as_direct Prefix.PF2 false true 0x0F2C (number r) (xmm_number x)
+      (omega only (xmm_number-lt x, number-lt r))
+encode-eq (FloatToFloat Single x y) _ _ = rw (eqb-refl (xmm_number x)) (
+    as_direct Prefix.PF2 false false 0x0F5A (xmm_number x) (xmm_number y)
+      (omega only (xmm_number-lt x, xmm_number-lt y)))
+encode-eq (FloatToFloat Double x y) _ _ = rw (eqb-refl (xmm_number x)) (
+    as_direct Prefix.PF3 false false 0x0F5A (xmm_number x) (xmm_number y)
+      (omega only (xmm_number-lt x, xmm_number-lt y)))
+encode-eq (LoadWide a) fits _ = as_move_wide 0x10 a fits omega
+encode-eq (StoreWide a) fits _ = as_move_wide 0x11 a fits omega
+encode-eq (EqualWide a) fits _ = as_equal_wide a fits
+encode-eq (SignsWide r) _ _ = as_signs_wide r
+encode-eq (SpreadWide x) _ _ = as_spread_wide x
+encode-eq ClearHighHalves _ _ = as_clearing
+encode-eq (Relative op distance) fits _ =
+    ap (relative op) (sym (of_z-to_z distance fits)) ∙ as_relative op distance
+encode-eq (CallIndirect r) _ _ =
+    as_direct Prefix.Bare false false 0xFF 2 (number r) (omega only (number-lt r))
+encode-eq (JumpIndirect r) _ _ =
+    as_direct Prefix.Bare false false 0xFF 4 (number r) (omega only (number-lt r))
+encode-eq Ret _ _ = as_bare 0xC3 false omega
+encode-eq Ud2 _ _ = as_bare 0x0F0B false omega
+encode-eq Pause _ _ = ap (lay_prefix Prefix.PF3) (as_bare 0x90 false omega)
+encode-eq Syscall _ is_ordinary = absurd (is_ordinary refl)

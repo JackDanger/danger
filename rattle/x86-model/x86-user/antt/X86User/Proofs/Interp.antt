@@ -1,0 +1,589 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The interpreter takes exactly the steps of a process.
+use X86.Base.Address.{Bytes, Contents-read, Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, leb_iff}
+use X86.Exec.Interp.{serveMemory}
+use X86.Exec.Paging.{guardThen}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, eqBits, eqNat, eqOption, false, inl, inr,
+  modNat, mulNat, none, refl, some, true, !◌, if◌then◌else◌, ◌*◌, ◌==◌, ◌↔◌, ◌≡◌, ◌≢◌,
+}
+use X86.Init.Basic.{discrete}
+use X86.Machine.Memory
+use X86.Machine.Memory.{BufferEntry, Fence, MemEvent, Memory}
+use X86.Machine.Memory.Agent.{processor}
+use X86.Machine.Processor.{Isa}
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{PlatformReq, Req, Req-Ans}
+use X86.Machine.Request.PlatformReq.{clock, random, readMsr}
+use X86.Machine.Request.Req.{
+  changeTlb, choice, fence, fetch, load, persist, platform, rmw, store, translate,
+}
+use X86.Proofs.Basics
+use X86.Proofs.Basics.{
+  always_bind, always_get?, always_none, always_some, and_left, and_right, beq_false_of_ne,
+  beq_self, by_cases, by_option, eq_of_beq, get?_of_mem, or_true,
+}
+use X86.Proofs.Bytes.{Contents-holds_place, drained_fenced}
+use X86.Proofs.Interp.{
+  dequeue_sound, internal_complete, repeatStore_sound, serveMemory_complete, serveMemory_sound,
+}
+use X86.Proofs.Paging.{always_provided, provided_true}
+use X86.State.Mode.{Regs-inUserMode}
+use X86.State.Regs.{Regs, UserRegs}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Exec.Interp
+use X86User.Exec.Interp.{
+  Interp-execute, KernelOracle, UserMachineAction, UserMachineAction-Valid, UserOracle,
+}
+use X86User.Exec.Interp.UserMachineAction.{
+  act, contest, exec, execute, forget, interrupt, kernel, loadUnknown, pageFault, prefetch,
+  propagate, repeatStore, reread, signal, start, stutter, unpromised,
+}
+use X86User.Exec.SystemRegs.{UserConfig-systemRegs}
+use X86User.Machine.Interface.{Event, Interface}
+use X86User.Machine.Interface.SampleSource.{random, tsc}
+use X86User.Machine.Kernel.{Kernel}
+use X86User.Machine.KernelProg.{ForkChild, ForkChild-join, KernelProg, KernelReq, KernelReq-Ans}
+use X86User.Machine.KernelProg.KernelExit.{fail, thread, unmodelled}
+use X86User.Machine.KernelProg.KernelProg.{ask, exit, ret}
+use X86User.Machine.KernelProg.KernelReq.{
+  block, choose, drain, drainOther, exec, flushCode, fork, getModify, load, notify, peek, pin,
+  pinLoose, pinRead, receive, rmw, scanNonzero, send, spawn, store, unpin,
+}
+use X86User.Machine.Pins.{KernelReq-pinnedAfter}
+use X86User.Machine.Step.{
+  Activity, KernelAnswer, KernelStep, Step, UserAnswer, UserMachine-afterExec,
+}
+use X86User.Machine.Step.KernelAnswer.{
+  choose, drain, drainOther, exec, flushCode, fork, forkOutside, getModify, load, noFork, noReply,
+  noSpawn, notify, peek, pin, pinLoose, pinRead, receive, rmw, scanNonzero, send, spawn, store,
+  unpin, wake,
+}
+use X86User.Machine.Step.KernelStep.{answer, copyOut, endAll, endThread, resume}
+use X86User.Machine.Step.Step.{
+  act, contest, forget, kernel, memory, prefetch, reread, stutter, user,
+}
+use X86User.Machine.Step.UserAnswer.{
+  changeTlb, choice, fence, fetch, load, persist, readMsr, rmw, store, translate, unpromised,
+}
+use X86User.Machine.Step.UserStep.{
+  answer, commit, delayedFault, fault, interrupt, pageFault, sample, signal, start, syscall,
+}
+use X86User.Machine.UserConfig.{ThreadMode, UserConfig, UserMode, idtBase, isGdtBase, xfdValue}
+use X86User.Machine.UserMachine
+use X86User.Machine.UserMachine.{
+  Pins, Thread, Thread-born, Thread-isAbsent, Threads-get, UserMachine,
+}
+use X86User.Proofs.Basics.{ofNat_toNat}
+use X86User.Proofs.Lent.{UserAnswer-exact, UserAnswer-update, UserMachine-Serves-found}
+use X86User.Theorems
+use std.HLevel.{hedberg}
+use std.Path.{ap, subst, subst_refl, sym, ◌∙◌}
+
+tiled : (h : UserConfig) (root : Nat) (on : Bool)
+    → UserMode h (record (UserConfig-systemRegs h root) { xfd = xfdValue h on })
+unfolding X86.Proofs.Unfold.all UserConfig-systemRegs idtBase isGdtBase
+tiled h root on =
+    let off : (b : Bool) → false ≡ true → b ≡ true = λ b e. cc in
+    let held : (y : Bool) × (xfdValue h on ≡ xfdValue h y) = (on, refl) in search (off h.lass, held)
+
+pub UserConfig-userMode : (h : UserConfig) (root : Nat) → UserMode h (UserConfig-systemRegs h root)
+unfolding UserConfig-systemRegs
+UserConfig-userMode h root = tiled h root false
+
+pub UserConfig-threadMode : (h : UserConfig) (root : Nat) (x : Option Bool)
+    → ThreadMode h x
+        (record (UserConfig-systemRegs h root) { xfd = xfdValue h (Option.getD x false) })
+UserConfig-threadMode h root none = (tiled h root false, refl)
+UserConfig-threadMode h root (some on) = (tiled h root on, beq_self (xfdValue h on))
+
+none_of_isNone : {A : Type 0} (x : Option A) → Option.isNone x ≡ true → x ≡ none
+none_of_isNone none _ = refl
+none_of_isNone (some _) e = cc
+
+if_true : {A : Type 0} {b : Bool} (x y : A) → b ≡ true → (if b then x else y) ≡ x
+if_true x y e = rw e
+
+abbrev UserOracle-blank : UserOracle
+UserOracle-blank = record { number = 0; flag = false; code = none; register = none }
+
+abbrev KernelOracle-blank : {I : Interface} → KernelOracle I
+KernelOracle-blank = record {
+  choice = λ _. none;
+  number = 0;
+  reply = λ _. none;
+  pieces = none;
+  junk = [];
+}
+
+module _ {A : Type 0} ⦃eq : DecidableEq A⦄ (B : A → Type 0) (q : A) (a : B q) where
+  onlyIf : (other : A) → Dec (q ≡ other) → Option (B other)
+  onlyIf other (yes e) = some (subst B e a)
+  onlyIf other (no _) = none
+
+  only : (other : A) → Option (B other)
+  only other = onlyIf other (discrete A q other)
+
+  onlyIf_self : (d : Dec (q ≡ q)) → onlyIf q d ≡ some a
+  unfolding onlyIf
+  onlyIf_self (yes e) =
+      ap some (ap (λ p. subst B p a) (hedberg (discrete A) q q e refl) ∙ subst_refl B a)
+  onlyIf_self (no ne) = absurd (ne refl)
+
+  only_self : only q ≡ some a
+  unfolding only
+  only_self = onlyIf_self _
+
+pub Thread-isAbsent_iff :
+    {I : Interface} {κ : Type 0} (x : Thread I κ) → Thread-isAbsent x ≡ true ↔ x ≡ Thread.absent
+unfolding Thread-isAbsent
+Thread-isAbsent_iff Thread.absent = (λ _. refl, λ _. refl)
+Thread-isAbsent_iff _ = (λ e. cc, λ e. cc)
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (s : UserMachine I κ) (i : Nat) where
+  pub serve_sound :
+      (e : MemEvent) (m : Memory Nat) → Interp.serve h s i e ≡ some m → UserMachine.Serves h s i e m
+  unfolding Interp.serve
+  serve_sound e = (serveMemory_sound _ _ _ 0 e).holds
+
+  pub serve_complete : (e : MemEvent) {m : Memory Nat}
+      → UserMachine.Serves h s i e m
+      → ((loc : Loc) (v : Option (List Byte)) → e ≢ MemEvent.fetch loc v)
+      → Interp.serve h s i e ≡ some m
+  unfolding Interp.serve serveMemory
+  serve_complete (MemEvent.fetch loc v) b other = absurd (other loc v refl)
+  serve_complete (MemEvent.fence Fence.lfence) b other = (serveMemory_complete _ _ _ b).1
+  serve_complete _ b other = (serveMemory_complete _ _ _ b).1
+
+  always_served : {α : Type 0} {P : α → Type 0} (e : MemEvent) (f : Memory Nat → α)
+      → ((m : Memory Nat) → UserMachine.Serves h s i e m → P (f m))
+      → Basics.Always P (Option.bind (Interp.serve h s i e) λ m. some (f m))
+  always_served e f g = always_bind _ _ λ m b. always_some (g m (serve_sound e m b))
+
+  load_keeps : {bytes : Bytes} {m : Memory Nat}
+      → UserMachine.Serves h s i (MemEvent.load bytes) m
+      → UserMachine.Serves h s i (MemEvent.load bytes) s.mem
+  load_keeps (Memory.Serve.load bytes ready current) = Memory.Serve.load bytes ready current
+
+module _ {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) (i : Nat) (r : Regs) where
+  answerPlatform_sound : (x : UserOracle) (q : PlatformReq)
+      → Basics.Always
+          (λ a. UserAnswer h K s i r (platform q) a r s.mem)
+          (Interp.answerPlatform h x q)
+  unfolding Interp.answerPlatform
+  answerPlatform_sound x (readMsr _) = always_provided _ _ readMsr
+  answerPlatform_sound x _ = always_none
+
+  pub answer_sound : (x : UserOracle) (q : Req)
+      → Basics.Always (λ y. UserAnswer h K s i r q y.0 y.1 y.2) (Interp.answer h K s i r x q)
+  unfolding Interp.answer serveMemory
+  answer_sound x (Req.any _) = always_provided _ _ λ b. UserAnswer.any ((leb_iff _ _).0 b)
+  answer_sound x (choice d) = always_provided _ _ choice
+  answer_sound x (translate _ _) = always_some translate
+  answer_sound x (fetch loc) = always_bind _ _ λ m b.
+      always_some (fetch ((serveMemory_sound _ _ _ x.number (MemEvent.fetch loc x.code)).holds m b))
+  answer_sound x (load _) = always_served h s i _ _ λ m. UserAnswer-exact K s
+  answer_sound x (store _ _) = always_served h s i _ _ λ m. store
+  answer_sound x (rmw who loc f) = always_bind _ _ λ m b. always_provided _ _ λ known.
+      let old = Contents-read s.mem.contents (8 * List.length loc) loc in
+      let served = serve_sound h s i _ m b in
+      by_cases (Bits.ofNat (8 * List.length loc) x.number == old)
+        (λ e.
+          subst (λ v. UserAnswer h K s i r (rmw who loc f) v r m) (sym (eq_of_beq _ old e))
+            (UserAnswer-update h s i loc f old served))
+        λ e. rmw old served (rw e at known)
+  answer_sound x (fence _) = always_served h s i _ _ λ m. fence
+  answer_sound x (persist _) = always_some persist
+  answer_sound x (changeTlb _) = always_some changeTlb
+  answer_sound x (platform q) =
+      always_bind _ _ λ a b. always_some ((answerPlatform_sound x q).holds a b)
+  answer_sound x _ = always_none
+
+  abbrev Taken :
+      (d : Bool) (q : Req) (k : Req-Ans q → Prog Regs) (a : Req-Ans q) (r' : Regs) (m : Memory Nat)
+      → Type 0
+  Taken d q k a r' m =
+      Threads-get s.threads i ≡ Thread.running r d (ask q k)
+      → (x : UserMachineAction h.lastCore I κ) × UserMachineAction-Valid h K s x
+        × (Interp.next isa h K s x
+            ≡ some ((Activity.progress i, none),
+                record (UserMachine.setThread s i (Thread.running r' d (k a))) { mem = m }))
+
+  go :
+      {d : Bool} {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q} {r' : Regs} {m : Memory Nat}
+      (x : UserOracle)
+      → Interp.answer h K (UserMachine.seenBy K s i) i r x q ≡ some (a, r', m)
+      → Taken d q k a r' m
+  unfolding Interp.next Interp-execute
+  go {q = platform clock} x b now = unfold Interp.answer Interp.answerPlatform in cc
+  go {q = platform random} x b now = unfold Interp.answer Interp.answerPlatform in cc
+  go x b now = (execute i x, tt, rw (now, b))
+
+  pub answer_complete :
+      {d : Bool} {q : Req} (k : Req-Ans q → Prog Regs) (a : Req-Ans q) {r' : Regs} {m : Memory Nat}
+      → UserAnswer h K (UserMachine.seenBy K s i) i r q a r' m
+      → Taken d q k a r' m
+  unfolding Interp.next Interp.answer Interp.answerPlatform guardThen UserMachine.setThread
+      UserMachine.seenBy Interp.serve
+  answer_complete k a (UserAnswer.any b) =
+      go (record UserOracle-blank { number = a }) (provided_true _ _ ((leb_iff _ _).1 b))
+  answer_complete k a (choice b) = go (record UserOracle-blank { flag = a }) (provided_true _ _ b)
+  answer_complete k _ (unpromised {la} {acc} {a} b) = λ now. (unpromised i a,
+      λ _ _ la' acc' _ e. let same : (la' ≡ la) × (acc' ≡ acc) = (cc, cc) in rw (same.0, same.1) b,
+      rw now)
+  answer_complete k a (fetch b) =
+      let (j, served) = serveMemory_complete _ _ _ b in
+      go (record UserOracle-blank { code = a; number = j }) unfold serveMemory in rw served
+  answer_complete k a (load free any b) = λ now. (loadUnknown i free (Bits.toNat a), any,
+      rw (now, ofNat_toNat a, serve_complete h s i _ b λ _ _ e. cc))
+  answer_complete k a (rmw {loc} {f} old b known) =
+      let read =
+        (Contents-holds_place _ loc refl old).0
+          (UserMachine-Serves-found h s i loc old (f old) b) in
+      go (record UserOracle-blank { number = Bits.toNat a })
+        (rw (ofNat_toNat a, sym read, serve_complete h s i _ b λ _ _ e. cc, known,
+          or_true (a == old)))
+  answer_complete k a (store b) = go UserOracle-blank (rw (serve_complete h s i _ b λ _ _ e. cc))
+  answer_complete k a (fence b) = go UserOracle-blank (rw (serve_complete h s i _ b λ _ _ e. cc))
+  answer_complete k a (readMsr known) = go (record UserOracle-blank { register = a }) (rw known)
+  answer_complete k _ _ = go UserOracle-blank refl
+
+module _ {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) where
+  spawn_sound :
+      (i : Nat) (admit : Nat → κ → Option κ) (child : UserRegs) (hold : Option (κ → Bool))
+      (id : Nat → I.Notice) (x : Option κ)
+      → admit (List.length s.threads) s.kernel ≡ x
+      → Basics.Always
+          (λ y. KernelAnswer h K s i (spawn id admit child hold) y.0 y.1 y.2)
+          (some (Interp.spawn s i id (Thread-born child hold) x))
+  unfolding Interp.spawn
+  spawn_sound i admit child hold id none e = always_some (noSpawn e)
+  spawn_sound i admit child hold id (some _) e =
+      always_some (spawn (record { next = refl; admitted = e }))
+
+  fork_sound : (i : Nat) (child : ForkChild I κ) (junk : Bytes) (x : Option κ)
+      → ForkChild-join child (List.length s.threads) s.kernel ≡ x
+      → child.inModel ≡ true
+      → Basics.Always
+          (λ y. KernelAnswer h K s i (fork child) y.0 y.1 y.2)
+          (Interp.fork K s i child junk x)
+  unfolding Interp.fork
+  fork_sound i child junk none e inModel = always_some (noFork inModel e)
+  fork_sound i child junk (some _) e inModel =
+      always_provided _ _ (fork junk inModel (record { next = refl; admitted = e }))
+
+  always_if : {α : Type 0} {P : α → Type 0} (b : Bool) {x y : Option α}
+      → (b ≡ true → Basics.Always P x)
+      → (b ≡ false → Basics.Always P y)
+      → Basics.Always P (if b then x else y)
+  always_if true f g = f refl
+  always_if false f g = g refl
+
+  receive_sound :
+      (i : Nat) (q : I.Request) (admit : I.Reply q → κ → Option κ) (ready : κ → Bool)
+      (reply : Option (I.Reply q))
+      → Basics.Always
+          (λ (y : Option (I.Reply q) × Option (Event I) × UserMachine I κ).
+            KernelAnswer h K s i (receive q admit ready) y.0 y.1 y.2)
+          (elim reply [
+            | none ↦ guardThen (ready s.kernel) (none, none, s)
+            | some a ↦
+                Option.map
+                  (λ y. (some a, some (Event.reply i q a), record s { kernel = y }))
+                  (admit a s.kernel)
+          ])
+  receive_sound i q admit ready none = always_provided _ _ noReply
+  receive_sound i q admit ready (some a) = admitted (admit a s.kernel) refl
+    where
+      admitted : (x : Option κ)
+          → admit a s.kernel ≡ x
+          → Basics.Always
+              (λ (y : Option (I.Reply q) × Option (Event I) × UserMachine I κ).
+                KernelAnswer h K s i (receive q admit ready) y.0 y.1 y.2)
+              (Option.map (λ y. (some a, some (Event.reply i q a), record s { kernel = y })) x)
+      admitted none _ = always_none
+      admitted (some _) e = always_some (receive e)
+
+  pub answerKernel_sound : (i : Nat) (x : KernelOracle I) (q : KernelReq I κ)
+      → Basics.Always (λ y. KernelAnswer h K s i q y.0 y.1 y.2) (Interp.answerKernel h K s i x q)
+  unfolding Interp.answerKernel
+  answerKernel_sound i x (choose y) =
+      always_bind (x.choice y) (λ a. guardThen (I.allows y a) (a, none, s))
+        λ _ _. always_provided _ _ choose
+  answerKernel_sound i x (getModify _) = always_some getModify
+  answerKernel_sound i x (scanNonzero _) = always_some scanNonzero
+  answerKernel_sound i x (pinRead _) = always_some pinRead
+  answerKernel_sound i x (peek _) = always_some peek
+  answerKernel_sound i x (pin _) = always_some pin
+  answerKernel_sound i x (pinLoose _) = always_some (pinLoose x.junk)
+  answerKernel_sound i x (unpin _) = always_some unpin
+  answerKernel_sound i x (load _ _) = always_served h s i _ _ λ m b. load (load_keeps h s i b)
+  answerKernel_sound i x (store _ _) = always_served h s i _ _ λ m. store
+  answerKernel_sound i x (rmw _ _) = always_served h s i _ _ λ m. rmw
+  answerKernel_sound i x drain = always_provided _ _ drain
+  answerKernel_sound i x (drainOther _) = always_provided _ _ drainOther
+  answerKernel_sound i x (flushCode _) = always_provided _ _ flushCode
+  answerKernel_sound i x (block _) = always_provided _ _ wake
+  answerKernel_sound i x (spawn id admit child hold) = spawn_sound i admit child hold _ _ refl
+  answerKernel_sound i x (fork child) =
+      always_if child.inModel (fork_sound i child x.junk _ refl) λ e. always_some (forkOutside e)
+  answerKernel_sound i x (exec _ _) = always_none
+  answerKernel_sound i x (notify _) = always_some notify
+  answerKernel_sound i x (send _ _) = always_some send
+  answerKernel_sound i x (receive q admit ready) = receive_sound i q admit ready (x.reply q)
+
+  fill_sound :
+      (i : Nat) (pins : Pins) (pieces : List BufferEntry) (q : KernelReq I κ)
+      (k : KernelReq-Ans q → KernelProg I κ UserRegs)
+      → Basics.Always
+          (KernelStep h K s i pins (ask q k) none)
+          (Interp.copyOut K s i pins pieces q k)
+  unfolding Interp.copyOut
+  fill_sound i pins pieces (store _ _) k =
+      always_provided _ _ λ b. copyOut pieces refl (and_left _ _ b) (and_right _ _ b)
+  fill_sound i pins pieces _ k = always_none
+
+  pub work_sound : (i : Nat) (pins : Pins) (x : KernelOracle I) (rest : KernelProg I κ UserRegs)
+      → Basics.Always
+          (λ y. KernelStep h K s i pins rest y.0 y.1)
+          (Interp.kernelStep h K s i pins x rest)
+  unfolding Interp.kernelStep
+  work_sound i pins x (ret _) = always_some resume
+  work_sound i pins x (exit (thread last)) = always_provided _ _ λ ok.
+      by_option (last s.kernel).status (λ over. rw over (endThread over (rw over at ok)))
+        λ status over. rw over (endAll over)
+  work_sound i pins x (exit (fail _)) = always_none
+  work_sound i pins x (exit unmodelled) = always_none
+  work_sound i pins x (ask q k) =
+      by_option x.pieces
+        (λ whole.
+          rw whole
+            (always_bind _ _ λ y b. always_some (answer ((answerKernel_sound i _ q).holds y b))))
+        λ pieces torn.
+          rw torn (always_bind _ _ λ t b. always_some ((fill_sound i pins pieces q k).holds t b))
+
+  abbrev Stays : KernelReq I κ → Type 0
+  Stays (exec _ _) = ⊥
+  Stays _ = Unit
+
+  pub answerKernel_complete :
+      ⦃requests : DecidableEq I.Request⦄ ⦃choices : DecidableEq I.Choice⦄ {i : Nat}
+      {q : KernelReq I κ} {a : KernelReq-Ans q} {e : Option (Event I)} {t : UserMachine I κ}
+      → KernelAnswer h K s i q a e t
+      → Stays q
+      → (x : KernelOracle I) × (x.pieces ≡ none)
+        × (Interp.answerKernel h K s i x q ≡ some (a, e, t))
+  unfolding Interp.answerKernel Interp.spawn Interp.fork
+  answerKernel_complete (choose {x} {a} ok) _ =
+      (record KernelOracle-blank { choice = only I.Answer x a }, refl,
+        rw (only_self I.Answer x a) (provided_true _ _ ok))
+  answerKernel_complete {i} (load {v} b) _ = (record KernelOracle-blank { number = Bits.toNat v },
+      refl, rw (ofNat_toNat v, serve_complete h s i _ b λ _ _ e. cc))
+  answerKernel_complete {i} (rmw {old} b) _ =
+      (record KernelOracle-blank { number = Bits.toNat old }, refl,
+        rw (ofNat_toNat old, serve_complete h s i _ b λ _ _ e. cc))
+  answerKernel_complete {i} (store b) _ =
+      (KernelOracle-blank, refl, rw (serve_complete h s i _ b λ _ _ e. cc))
+  answerKernel_complete (drain b) _ = (KernelOracle-blank, refl, provided_true _ _ b)
+  answerKernel_complete (drainOther b) _ = (KernelOracle-blank, refl, provided_true _ _ b)
+  answerKernel_complete (flushCode b) _ = (KernelOracle-blank, refl, provided_true _ _ b)
+  answerKernel_complete (wake b) _ = (KernelOracle-blank, refl, provided_true _ _ b)
+  answerKernel_complete (spawn can) _ =
+      (KernelOracle-blank, refl, rw (rw can.next at can.admitted, ← can.next))
+  answerKernel_complete (noSpawn b) _ = (KernelOracle-blank, refl, rw b)
+  answerKernel_complete (fork {j} junk inModel can pinned) _ =
+      (record KernelOracle-blank { junk = junk }, refl,
+        if_true _ _ inModel
+          ∙ rw (rw can.next at can.admitted, ← can.next) (provided_true _ _ pinned))
+  answerKernel_complete (noFork inModel b) _ =
+      (KernelOracle-blank, refl, if_true _ _ inModel ∙ rw b)
+  answerKernel_complete (pinLoose junk) _ = (record KernelOracle-blank { junk = junk }, refl, refl)
+  answerKernel_complete (forkOutside b) _ = (KernelOracle-blank, refl, rw b)
+  answerKernel_complete (exec _ _ _) stays = absurd stays
+  answerKernel_complete (receive {q} {a} b) _ =
+      (record KernelOracle-blank { reply = only I.Reply q a }, refl, rw (only_self I.Reply q a, b))
+  answerKernel_complete (noReply b) _ = (KernelOracle-blank, refl, provided_true _ _ b)
+  answerKernel_complete _ _ = (KernelOracle-blank, refl, refl)
+
+  abbrev GoesOn : KernelProg I κ UserRegs → Type 0
+  GoesOn (ask q _) = Stays q
+  GoesOn _ = Unit
+
+  pub work_complete :
+      ⦃requests : DecidableEq I.Request⦄ ⦃choices : DecidableEq I.Choice⦄ {i : Nat} {pins : Pins}
+      {rest : KernelProg I κ UserRegs} {e : Option (Event I)} {t : UserMachine I κ}
+      → KernelStep h K s i pins rest e t
+      → GoesOn rest
+      → (x : KernelOracle I) × (Interp.kernelStep h K s i pins x rest ≡ some (e, t))
+  unfolding Interp.kernelStep Interp.copyOut guardThen
+  work_complete (answer b) stays =
+      let (x, whole, e) = answerKernel_complete b stays in (x, rw (e, whole, Interp.kernelStep))
+  work_complete (copyOut pieces target copy same) _ =
+      (record KernelOracle-blank { pieces = some pieces }, rw (← target, copy, same))
+  work_complete (endThread goesOn drained) _ = (KernelOracle-blank, rw (goesOn, drained))
+  work_complete (endAll over) _ = (KernelOracle-blank, rw over)
+  work_complete resume _ = (KernelOracle-blank, refl)
+
+module _ {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) where
+  pub execute_sound : (i : Nat) (r : Regs) (d : Bool) (x : UserOracle) (rest : Prog Regs)
+      → Threads-get s.threads i ≡ Thread.running r d rest
+      → Basics.Always (λ y. Step isa h K s y.0 y.1) (Interp-execute h K s i r d x rest)
+  unfolding Interp-execute Interp.sample UserMachine.setThread UserMachine.seenBy
+  execute_sound i r d x (ret r') running = always_some (
+      by_cases (Regs-inUserMode r') (λ mode. rw mode (user running (commit mode)))
+        λ mode. rw mode (user running (syscall mode)))
+  execute_sound i r false x (exit (Exit.raise _)) running = always_some (user running fault)
+  execute_sound i r true x (exit (Exit.raise _)) running = always_some (user running delayedFault)
+  execute_sound i r d x (exit _) running = always_none
+  execute_sound i r d x (ask (platform clock) _) running =
+      always_some (user running (sample {x = tsc} _))
+  execute_sound i r d x (ask (platform random) _) running =
+      always_some (user running (sample {x = random} _))
+  execute_sound i r d x (ask q _) running = always_bind _ _ λ y b.
+      always_some (
+        user running (answer ((answer_sound isa h K (UserMachine.seenBy K s i) i r x q).holds y b)))
+
+  abbrev Sound : UserMachineAction h.lastCore I κ → Type 0
+  Sound a = Basics.Always (λ y. Step isa h K s y.0 y.1) (Interp.next isa h K s a)
+
+  pub next_sound :
+      (a : UserMachineAction h.lastCore I κ) → UserMachineAction-Valid h K s a → Sound a
+  unfolding Interp.next UserMachine.setThread UserMachine.seenBy UserMachine-afterExec
+      KernelReq-pinnedAfter
+  next_sound (start i j system hidden) offered = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (start i j system hidden)
+      go (Thread.ready _) now = rw now (always_some (user now (start j offered.0 offered.1)))
+      go _ now = rw now always_none
+  next_sound (execute i y) _ = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (execute i y)
+      go (Thread.running r d rest) now = rw now (execute_sound i r d y rest now)
+      go _ now = rw now always_none
+  next_sound (pageFault i cause) _ = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (pageFault i cause)
+      go (Thread.running _ _ (ask (translate _ _) _)) now =
+          rw now (always_some (user now (pageFault cause)))
+      go _ now = rw now always_none
+  next_sound (unpromised i a) offered = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (unpromised i a)
+      go (Thread.running _ _ (ask (translate _ _) _)) now =
+          unfold UserMachine.setThread in
+          rw now (always_some (user now (answer (unpromised (offered _ _ _ _ _ now)))))
+      go _ now = rw now always_none
+  next_sound (loadUnknown i free v) offered = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (loadUnknown i free v)
+      go (Thread.running _ _ (ask (load _) _)) now =
+          rw now (always_served h s i _ _ λ m b. user now (answer (load free offered b)))
+      go _ now = rw now always_none
+  next_sound (interrupt i) _ = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (interrupt i)
+      go (Thread.ready _) now = rw now (always_some (user now interrupt))
+      go _ now = rw now always_none
+  next_sound (signal i) _ = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (signal i)
+      go (Thread.ready _) now = rw now (always_provided _ _ λ due. user now (signal due))
+      go _ now = rw now always_none
+  next_sound (act a k hit) _ = always_get? _ k _ λ x found.
+      always_provided _ _
+        λ ok. act found (none_of_isNone _ (and_left _ _ ok)) (and_right _ _ ok) hit
+  next_sound (contest i j a) _ = always_provided _ _ λ ok.
+      contest {i = i} {j = j} a
+        (λ e. let no = rw (e, beq_self j) at (and_left (! (i == j)) _ ok) in cc)
+        (and_right (! (i == j)) _ ok)
+  next_sound (reread i junk) _ = always_bind _ _ λ q e. always_some (reread i junk e)
+  next_sound (kernel i y) offered = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (kernel i y)
+      go (Thread.inKernel pins rest) now = rw now (
+          always_bind _ _ λ t b. always_provided _ _ λ unfenced.
+            kernel now ((work_sound isa h K (UserMachine.seenBy K s i) i pins y rest).holds t b)
+              grind_qf)
+      go _ now = rw now always_none
+  next_sound (exec i y) offered = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → Sound (exec i y)
+      go (Thread.inKernel pins (ask (exec g x) k)) now = rw now (
+          always_provided _ _ λ drained.
+            kernel now (answer (exec y (offered pins g x k now) drained))
+              (drained_fenced _ _ drained))
+      go _ now = rw now always_none
+  next_sound (propagate a k) _ =
+      always_bind _ _ λ m b. always_some (memory ((dequeue_sound _ _ (processor a) k).holds m b))
+  next_sound (repeatStore a k) _ =
+      always_bind _ _
+        λ m b. always_some (memory ((repeatStore_sound _ _ (processor a) k).holds m b))
+  next_sound (prefetch i la) _ =
+      always_bind _ _ λ a code. always_provided _ _ λ allowed. prefetch i la allowed code
+  next_sound (forget i) _ = always_some (forget i)
+  next_sound stutter _ = always_some stutter
+
+  kernel_complete :
+      ⦃requests : DecidableEq I.Request⦄ ⦃choices : DecidableEq I.Choice⦄ {i : Nat} {pins : Pins}
+      {rest : KernelProg I κ UserRegs} {e : Option (Event I)} {t : UserMachine I κ}
+      → Threads-get s.threads i ≡ Thread.inKernel pins rest
+      → KernelStep h K (UserMachine.seenBy K s i) i pins rest e t
+      → Memory.fenced s.mem (processor i) ≡ false
+      → (a : UserMachineAction h.lastCore I κ) × UserMachineAction-Valid h K s a
+        × (Interp.next isa h K s a ≡ some ((Activity.progress i, e), t))
+  unfolding Interp.next UserMachine.seenBy UserMachine-afterExec KernelReq-pinnedAfter
+  kernel_complete {i} now (answer (exec {g} y loads drained)) unfenced = (exec i y,
+      λ _ g' _ _ e. let same : g' ≡ g = cc in rw same loads, rw now (provided_true _ _ drained))
+  kernel_complete {i} now b unfenced =
+      let x = work_complete isa h K _ b tt in
+      (kernel i x.0, tt, rw (now, x.1) (provided_true _ _ (rw unfenced)))
+
+  pub next_complete :
+      ⦃requests : DecidableEq I.Request⦄ ⦃choices : DecidableEq I.Choice⦄
+      {l : Activity × Option (Event I)} {t : UserMachine I κ}
+      → Step isa h K s l t
+      → (a : UserMachineAction h.lastCore I κ) × UserMachineAction-Valid h K s a
+        × (Interp.next isa h K s a ≡ some (l, t))
+  unfolding Interp.next Interp-execute Interp.sample UserMachine.setThread UserMachine.seenBy
+  next_complete (user {i} now (start {r} j mode settled)) =
+      (start i j r.system r.hidden, (mode, settled), rw now)
+  next_complete (user {i} now (answer b)) = answer_complete isa h K s i _ _ _ b now
+  next_complete (user {i} now (sample {x = tsc} a)) =
+      (execute i (record UserOracle-blank { number = a }), tt, rw now)
+  next_complete (user {i} now (sample {x = random} a)) =
+      (execute i (record UserOracle-blank { register = a }), tt, rw now)
+  next_complete (user {i} now (pageFault cause)) = (pageFault i cause, tt, rw now)
+  next_complete (user {i} now (commit mode)) = (execute i UserOracle-blank, tt, rw (now, mode))
+  next_complete (user {i} now (syscall mode)) = (execute i UserOracle-blank, tt, rw (now, mode))
+  next_complete (user {i} now fault) = (execute i UserOracle-blank, tt, rw now)
+  next_complete (user {i} now delayedFault) = (execute i UserOracle-blank, tt, rw now)
+  next_complete (user {i} now interrupt) = (interrupt i, tt, rw now)
+  next_complete (user {i} now (signal due)) = (signal i, tt, rw now (provided_true _ _ due))
+  next_complete (act {a} found running admits hit) =
+      let (k, e) = get?_of_mem found in
+      (act a k hit, tt, rw e (provided_true _ _ (simp (running, admits) refl)))
+  next_complete (contest {i} {j} a other race) =
+      (contest i j a, tt, provided_true _ _ (rw (beq_false_of_ne i j other) race))
+  next_complete (reread i junk disturbed) = (reread i junk, tt, rw disturbed)
+  next_complete (kernel {i} now b unfenced) = kernel_complete now b unfenced
+  next_complete (memory {i = a} b) =
+      let k = internal_complete _ _ (processor a) b in
+      elim k.1 [ inl e ↦ (propagate a k.0, tt, rw e) | inr e ↦ (repeatStore a k.0, tt, rw e) ]
+  next_complete (prefetch i la allowed code) =
+      (prefetch i la, tt, rw code (provided_true _ _ allowed))
+  next_complete (forget i) = (forget i, tt, refl)
+  next_complete stutter = (stutter, tt, refl)
+
+pub userInterpreterExact : Theorems.UserInterpreterExact
+userInterpreterExact I requests choices κ isa h K s t l =
+    (next_complete isa h K s ⦃requests = requests⦄ ⦃choices = choices⦄,
+      λ x. (next_sound isa h K s x.0 x.1).holds (l, t) x.2)

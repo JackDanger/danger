@@ -1,0 +1,647 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A set whose keys are kept in order.
+
+mod merge;
+mod methods;
+
+pub(crate) use merge::Merge;
+pub use methods::ExtractIf;
+pub use crate::collections::set_operations::{
+    Merged as Difference, Merged as Intersection, Merged as SymmetricDifference, Merged as Union,
+};
+
+use crate::collections::btree_map::{self, BTreeMap, IntoEntries, KeyRange, Keys};
+use crate::collections::{OrdKey, OrdQuery};
+use crate::fmt::{self, Debug, Formatter};
+use crate::vec::Vec;
+use core::clone::ExactClone;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::iter::FusedIterator;
+use core::marker::Model;
+use core::ops::{BitAnd, BitOr, BitXor, Sub};
+
+#[keyed_by(Ord)]
+pub struct BTreeSet<K: Ord> {
+    pub(crate) map: BTreeMap<K, ()>,
+}
+
+impl<K: Ord> Model for BTreeSet<K> {
+    ghost Value = { specs.btree.BTreeMap K Unit };
+    ghost BTreeSet = { λ map. map };
+}
+
+unsafe impl<#[may_dangle] K: Drop + Ord> Drop for BTreeSet<K> {
+    ghost dropped = { λ it. specs.vec.All it (λ entry. K-Drop.dropped entry.0) };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if { specs.vec.All self (λ entry. K-Drop.drop-total_if this-call entry.0) }
+        panics_only_if { specs.vec.Any self (λ entry. K-Drop.drop-allows this-call entry.0 panic) }
+        spec defaults {
+            record { ends = λ bounds _ it _. (bounds.0).0 it.0; panics = λ (_, it, _, cause). inl (inl (it.0, cause)) }
+        };
+}
+
+impl<K: Ord> BTreeSet<K> {
+    pub const fn new() -> BTreeSet<K>
+        ensures { specs.btree.entries result ≡ [] }
+    {
+        BTreeSet { map: BTreeMap::new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length (specs.btree.entries self.now) }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+        ensures fits { result < 2 ^ 63 }
+    {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length (specs.btree.entries self.now)) 0 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+    {
+        self.map.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&K>
+        ensures {
+            specs.btree.seen result ≡ specs.btree.get_elem? (specs.btree.keys (specs.btree.entries self.now)) 0
+        }
+    {
+        Some(self.map.first_key_value()?.0)
+    }
+
+    pub fn last(&self) -> Option<&K>
+        ensures {
+            let all = specs.btree.keys (specs.btree.entries self.now) in
+            specs.btree.seen result ≡ specs.btree.get_elem? all (length all - 1)
+        }
+    {
+        Some(self.map.last_key_value()?.0)
+    }
+
+    pub fn pop_first(&mut self) -> Option<K>
+    where
+        K: Drop,
+        ensures {
+            specs.iter.YieldsFirst (specs.btree.keys (specs.btree.entries self.old)) result
+                (specs.btree.keys (specs.btree.entries self.new))
+        }
+    {
+        Some(self.map.pop_first()?.0)
+    }
+
+    pub fn pop_last(&mut self) -> Option<K>
+    where
+        K: Drop,
+        ensures {
+            specs.iter.YieldsLast (specs.btree.keys (specs.btree.entries self.old)) result
+                (specs.btree.keys (specs.btree.entries self.new))
+        }
+    {
+        Some(self.map.pop_last()?.0)
+    }
+
+    pub fn clear(&mut self)
+    where
+        K: Drop,
+        ensures { specs.btree.entries self.new ≡ [] }
+        ensures drops { specs.vec.All self.old (λ entry. K-Drop.dropped entry.0) }
+    {
+        self.map.clear();
+    }
+
+    pub fn iter(&self) -> Iter<'_, K>
+        ensures all { result ≡ specs.walking.all_of (specs.btree.keys (specs.btree.entries self.now)) }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+    {
+        Iter { keys: self.map.keys() }
+    }
+}
+
+impl<K: Ord> BTreeSet<K> {
+    pub fn contains<Q: OrdQuery>(&self, key: Q) -> bool
+    where
+        K: OrdKey<Q>,
+        ensures {
+            result ≡ specs.btree.has (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.now
+        }
+    {
+        self.map.contains_key(key)
+    }
+
+    pub fn range<R: KeyRange<K> + Drop>(&self, range: R) -> Range<'_, K>
+        ensures all {
+            result
+            ≡ specs.btree.keys
+                (specs.key_ranges.in_range K-Ord.cmp (specs.btree.entries self.now) (R-KeyRange.start range)
+                    (R-KeyRange.end range))
+        }
+        ensures fits { length result < 2 ^ 64 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+        panics_only_if {
+            (specs.key_ranges.is_backward K-Ord.cmp (R-KeyRange.start range) (R-KeyRange.end range) ≡ true) ⊎ bounds-panic
+        }
+    {
+        Range { entries: self.map.range(range) }
+    }
+
+    pub fn is_subset(&self, other: &BTreeSet<K>) -> bool
+        ensures { (result ≡ true) ↔ specs.ordered_sets.IsSubset K-Ord.cmp self.now other.now }
+    {
+        if self.len() > other.len() {
+            return false;
+        }
+        let (part, whole) = (&self.map.sorted.raw, &other.map.sorted.raw);
+        part.is_subset_by(whole, &|one: &K, other: &K| K::cmp(one, other))
+    }
+
+    pub fn is_superset(&self, other: &BTreeSet<K>) -> bool
+        ensures { (result ≡ true) ↔ specs.ordered_sets.IsSubset K-Ord.cmp other.now self.now }
+    {
+        other.is_subset(self)
+    }
+
+    pub fn is_disjoint(&self, other: &BTreeSet<K>) -> bool
+        ensures { (result ≡ true) ↔ specs.ordered_sets.AreDisjoint K-Ord.cmp self.now other.now }
+    {
+        self.intersection(other).next().is_none()
+    }
+}
+
+impl<K: Ord + Drop> BTreeSet<K> {
+    /// Returns whether the key is new. If it isn't, the stored key stays.
+    pub fn insert(&mut self, key: K) -> bool
+        ensures {
+            (result ≡ not (specs.btree.has (K-Ord.cmp key) self.old))
+            × specs.btree.Alters K-Ord.cmp self.old self.new
+                  (K-Ord.cmp key) (Some (key, tt)) (Some tt)
+        }
+    {
+        self.map.insert(key, ()).is_none()
+    }
+
+    /// As `insert`, but if memory runs out it gives the key back, and the set stays as it was.
+    pub fn try_put(&mut self, key: K) -> Result<bool, K>
+        ensures puts {
+            (is_new : _) → result ≡ Ok is_new
+            → (is_new ≡ not (specs.btree.has (K-Ord.cmp key) self.old))
+              × specs.btree.Alters K-Ord.cmp self.old self.new (K-Ord.cmp key) (Some (key, tt)) (Some tt)
+        }
+        ensures refused { (back : _) → result ≡ Err back → (back ≡ key) × (self.new ≡ self.old) }
+        ensures absent { (back : _) → result ≡ Err back → specs.btree.has (K-Ord.cmp key) self.old ≡ false }
+    {
+        match self.map.try_put(key, ()) {
+            Ok(old) => return Ok(old.is_none()),
+            Err((key, _)) => return Err(key),
+        }
+    }
+
+    /// Returns whether the key was there.
+    pub fn remove<Q: OrdQuery>(&mut self, key: Q) -> bool
+    where
+        K: OrdKey<Q>,
+        ensures removes {
+            (result ≡ specs.btree.has (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.old)
+            × specs.btree.Alters K-Ord.cmp self.old self.new
+                  (specs.against Q-Ord.cmp K-Borrow.borrowed key) None None
+        }
+        ensures gone { specs.btree.has (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.new ≡ false }
+    {
+        self.map.remove(key).is_some()
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn retain<F: FnMut(&K) -> bool + Unconditional + Drop>(&mut self, mut keep: F)
+        ensures value {
+            specs.vec.Retains F-FnMut.post keep (specs.btree.keys (specs.btree.entries self.old))
+                (specs.btree.keys (specs.btree.entries self.new))
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new }
+    {
+        self.map.retain(move |key: &K, _value: &mut ()| -> bool
+            ensures { F-FnMut.post keep key result after.keep }
+        {
+            keep(key)
+        });
+    }
+}
+
+impl<K: Ord + Debug> Debug for BTreeSet<K> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl<K: Ord + Clone + ExactClone> Clone for BTreeSet<K> {
+    ghost is_clone = { λ original clone. specs.clone.IsEquality K-Clone.is_clone → clone ≡ original };
+    ghost exact = { specs.clone.given K-Clone.exact λ keys _ _ it. it keys };
+
+    fn clone(&self) -> BTreeSet<K> {
+        BTreeSet { map: self.map.clone() }
+    }
+}
+
+impl<K: Ord> Default for BTreeSet<K> {
+    ghost is_default = { λ it. specs.btree.entries it ≡ [] };
+
+    fn default() -> BTreeSet<K> {
+        BTreeSet::new()
+    }
+}
+
+impl<K: Ord + Drop, const N: usize> From<[K; N]> for BTreeSet<K> {
+    ghost from_gives = {
+        λ items set. specs.built.HoldsLasts K-Ord.cmp (specs.built.as_entries items) (specs.btree.entries set)
+    };
+
+    #[partial]
+    #[never_panics]
+    fn from(items: [K; N]) -> Self {
+        if N > btree_map::MOST {
+            let map = BTreeMap::from_entries(as_entries(Vec::from(items)));
+            return BTreeSet { map };
+        }
+        from_few(items)
+    }
+}
+
+/// It is a function of its own so that a long array's frame has no room for these copies.
+#[inline(never)]
+#[partial]
+#[never_panics]
+fn from_few<K: Ord + Drop, const N: usize>(items: [K; N]) -> BTreeSet<K>
+    ensures { specs.built.HoldsLasts K-Ord.cmp (specs.built.as_entries items) (specs.btree.entries result) }
+{
+    let entries = items.map(
+        |key: K| -> (K, ())
+            ensures { result ≡ (key, tt) }
+        { (key, ()) },
+    );
+    BTreeSet {
+        map: BTreeMap::from(entries),
+    }
+}
+
+#[partial]
+#[never_panics]
+fn as_entries<K: Drop>(keys: Vec<K>) -> Vec<(K, ())>
+    ensures { result ≡ specs.built.as_entries keys }
+{
+    let mut entries = Vec::with_capacity(keys.len());
+    for key in keys {
+        entries.push((key, ()));
+    }
+    entries
+}
+
+impl<K: Ord + Drop> Extend<K> for BTreeSet<K> {
+    ghost extend_gives = {
+        λ before after. specs.built.KeepsStored K-Ord.cmp (specs.btree.entries before) (specs.btree.entries after)
+    };
+    ghost extend_one_gives = {
+        λ before key after. specs.btree.Alters K-Ord.cmp before after (K-Ord.cmp key) (Some (key, tt)) (Some tt)
+    };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = K> + Drop,
+        I::IntoIter: Drop,
+    {
+        for key in items {
+            self.insert(key);
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut Self, key: K) {
+        collection.insert(key);
+    }
+}
+
+impl<K: Ord + Drop> FromIterator<K> for BTreeSet<K> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> BTreeSet<K>
+    where
+        I: IntoIterator<Item = K> + Drop,
+        I::IntoIter: Drop,
+    {
+        BTreeSet { map: BTreeMap::from_iter(items.into_iter().map(|key| (key, ()))) }
+    }
+}
+
+impl<K: Ord> PartialEq for BTreeSet<K> {
+    ghost eq = { specs.btree.map_eq K-PartialEq.eq λ _ _. true };
+
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl<K: Ord> Eq for BTreeSet<K> {}
+
+impl<K: Ord> PartialOrd for BTreeSet<K> {
+    ghost partial_cmp = { specs.btree.map_partial_cmp K-PartialOrd.partial_cmp λ _ _. Some specs.cmp.Equal };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.map.partial_cmp(&other.map)
+    }
+}
+
+impl<K: Ord> Ord for BTreeSet<K> {
+    ghost cmp = { specs.btree.map_cmp K-Ord.cmp λ _ _. specs.cmp.Equal };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.map.cmp(&other.map)
+    }
+}
+
+impl<K: Ord + Hash> Hash for BTreeSet<K> {
+    ghost hash = { specs.btree.map_hash K-Hash.hash λ _ state. state };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.map.hash(state);
+    }
+}
+
+#[derive_where(Drop)]
+pub struct Iter<'a, K> {
+    pub(crate) keys: Keys<'a, K, ()>,
+}
+
+impl<'a, K> Model for Iter<'a, K> {
+    ghost Value = { specs.counted.Counted K };
+    ghost Iter = { λ keys. keys };
+}
+
+impl<'a, K> Iterator for Iter<'a, K> {
+    type Item = &'a K;
+
+    ghost next_gives = { specs.iter.Lifted (specs.walking.Reads specs.iter.YieldsFirstRef) };
+    ghost remaining = { specs.walking.unread specs.iter.YieldsFirstRef };
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<&'a K> {
+        self.keys.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.keys.count()
+    }
+
+    fn last(self) -> Option<&'a K> {
+        self.keys.last()
+    }
+}
+
+impl<'a, K> FusedIterator for Iter<'a, K> {}
+
+impl<'a, K> Clone for Iter<'a, K> {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { Some specs.clone.same };
+
+    fn clone(&self) -> Self {
+        Iter { keys: self.keys.clone() }
+    }
+}
+
+impl<'a, K> DoubleEndedIterator for Iter<'a, K> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.walking.Reads specs.iter.YieldsLastRef) };
+    ghost remaining_back = { specs.walking.unread specs.iter.YieldsLastRef };
+
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<&'a K> {
+        self.keys.next_back()
+    }
+}
+
+impl<K> ExactSizeIterator for Iter<'_, K> {
+    ghost len_gives = { λ it len. len ≡ it.len };
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+impl<K: Debug> Debug for Iter<'_, K> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+#[derive_where(Drop)]
+pub struct Range<'a, K> {
+    pub(crate) entries: btree_map::Range<'a, K, ()>,
+}
+
+impl<'a, K> Model for Range<'a, K> {
+    ghost Value = { List K };
+    ghost Range = { λ entries. specs.btree.keys entries };
+}
+
+impl<'a, K> Clone for Range<'a, K> {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { Some specs.clone.same };
+
+    fn clone(&self) -> Self {
+        Range { entries: self.entries.clone() }
+    }
+}
+
+impl<'a, K> Iterator for Range<'a, K> {
+    type Item = &'a K;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstRef };
+    ghost remaining = { specs.remaining.from_first specs.btree.now };
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<&'a K> {
+        Some(self.entries.next()?.0)
+    }
+
+    fn last(mut self) -> Option<&'a K> {
+        self.next_back()
+    }
+}
+
+impl<'a, K> FusedIterator for Range<'a, K> {}
+
+impl<'a, K> DoubleEndedIterator for Range<'a, K> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLastRef };
+    ghost remaining_back = { specs.remaining.from_last specs.btree.now };
+
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<&'a K> {
+        Some(self.entries.next_back()?.0)
+    }
+}
+
+impl<K: Debug> Debug for Range<'_, K> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<'a, K: Ord> IntoIterator for &'a BTreeSet<K> {
+    type Item = &'a K;
+    type IntoIter = Iter<'a, K>;
+
+    ghost into_iter_gives = {
+        λ set made.
+          (made ≡ specs.walking.all_of (specs.btree.keys (specs.btree.entries set.now))) × made.len < 2 ^ 64
+    };
+
+    fn into_iter(self) -> Iter<'a, K> {
+        self.iter()
+    }
+}
+
+#[derive(Drop)]
+pub struct IntoIter<K> {
+    pub(crate) entries: IntoEntries<K, ()>,
+}
+
+impl<K> Model for IntoIter<K> {
+    ghost Value = { specs.counted.Counted K };
+    ghost IntoIter = { λ entries. record { left = specs.btree.keys entries.left; len = entries.len } };
+}
+
+impl<K: Drop> Iterator for IntoIter<K> {
+    type Item = K;
+
+    ghost next_gives = { specs.iter.Lifted (specs.counted.WhileExact specs.iter.YieldsFirst) };
+    ghost remaining = { specs.counted.from_first };
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<K> {
+        let (key, ()) = self.entries.next()?;
+        Some(key)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.entries.len();
+        (len, Some(len))
+    }
+
+    fn last(mut self) -> Option<K> {
+        self.next_back()
+    }
+}
+
+impl<K: Drop> FusedIterator for IntoIter<K> {}
+
+impl<K: Drop> DoubleEndedIterator for IntoIter<K> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.counted.WhileExact specs.iter.YieldsLast) };
+    ghost remaining_back = { specs.counted.from_last };
+
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<K> {
+        let (key, ()) = self.entries.next_back()?;
+        Some(key)
+    }
+}
+
+impl<K: Drop> ExactSizeIterator for IntoIter<K> {
+    ghost len_gives = { λ it len. len ≡ it.len };
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl<K: Ord + Drop> IntoIterator for BTreeSet<K> {
+    type Item = K;
+    type IntoIter = IntoIter<K>;
+
+    ghost into_iter_gives = {
+        λ set made.
+          (made.left ≡ specs.btree.keys (specs.btree.entries set)) × specs.counted.IsExact made × made.len < 2 ^ 64
+    };
+
+    fn into_iter(self) -> IntoIter<K> {
+        let BTreeSet { map } = self;
+        IntoIter { entries: map.into_raw().into_entries() }
+    }
+}
+
+// ---- Operators, which build a new set
+
+impl<'b, K: Ord + Clone + Drop> BitOr<&'b BTreeSet<K>> for &BTreeSet<K> {
+    type Output = BTreeSet<K>;
+
+    ghost gives = {
+        λ left right result.
+            specs.clone.IsEquality K-Clone.is_clone
+            → specs.ordered_sets.Combines K-Ord.cmp specs.set_operations.union left.now right.now result
+    };
+
+    #[partial]
+    #[never_panics]
+    fn bitor(self, other: &'b BTreeSet<K>) -> BTreeSet<K> {
+        self.union(other).into_set()
+    }
+}
+
+impl<'b, K: Ord + Clone + Drop> BitAnd<&'b BTreeSet<K>> for &BTreeSet<K> {
+    type Output = BTreeSet<K>;
+
+    ghost gives = {
+        λ left right result.
+            specs.clone.IsEquality K-Clone.is_clone
+            → specs.ordered_sets.Combines K-Ord.cmp specs.set_operations.intersection left.now right.now result
+    };
+
+    #[partial]
+    #[never_panics]
+    fn bitand(self, other: &'b BTreeSet<K>) -> BTreeSet<K> {
+        self.intersection(other).into_set()
+    }
+}
+
+impl<'b, K: Ord + Clone + Drop> Sub<&'b BTreeSet<K>> for &BTreeSet<K> {
+    type Output = BTreeSet<K>;
+
+    ghost gives = {
+        λ left right result.
+            specs.clone.IsEquality K-Clone.is_clone
+            → specs.ordered_sets.Combines K-Ord.cmp specs.set_operations.difference left.now right.now result
+    };
+
+    #[partial]
+    #[never_panics]
+    fn sub(self, other: &'b BTreeSet<K>) -> BTreeSet<K> {
+        self.difference(other).into_set()
+    }
+}
+
+impl<'b, K: Ord + Clone + Drop> BitXor<&'b BTreeSet<K>> for &BTreeSet<K> {
+    type Output = BTreeSet<K>;
+
+    ghost gives = {
+        λ left right result.
+            specs.clone.IsEquality K-Clone.is_clone
+            → specs.ordered_sets.Combines K-Ord.cmp specs.set_operations.symmetric_difference left.now right.now result
+    };
+
+    #[partial]
+    #[never_panics]
+    fn bitxor(self, other: &'b BTreeSet<K>) -> BTreeSet<K> {
+        self.symmetric_difference(other).into_set()
+    }
+}

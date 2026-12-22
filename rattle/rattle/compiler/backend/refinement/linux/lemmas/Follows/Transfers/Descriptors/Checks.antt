@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A step or a request that is right with no duty to the table is right with one.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult
+from Rattle.linux.specs.Lemmas.Follows.Follows use Asks, Becomes, Stay, Then, at_return
+from Rattle.linux.specs.Lemmas.Follows.Group use calm
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use opens_alike
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Knows, Local, Scene, Sees, Setup, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Space use layout_of
+from Rattle.linux.specs.Lemmas.Follows.Table use Counts, Duties, Duty, is_checked, stays_balanced
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Grants use IsBalancedAt, Updates
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Unseen use IsUnseen, is_unseen, itself
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Usual use
+    IsSilent, chooses, drains, is_abandoned, modifies, notifies, stores
+from Rattle.linux.specs.Lemmas.Follows.Waiters use
+    ShowsWaiters, awaits_reply, is_waiting, still_shows_waiters
+from Rattle.linux.specs.Observe use LinuxEvent, add_event
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleDenotation.Platform use Event
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Kernel use Service, waits
+from RattleThreads.Machine use Task, answered, asleep, in_kernel, woken_up
+from X86.Base.Bits use toNat
+from X86User.Linux.Interface use Notice, Request, interface
+from X86User.Linux.State use FdTable, State
+use X86User.Machine.Interface
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq, KernelReq-Ans
+from std.Bool use false, false≢true, true
+from std.List use List, [], foldl, foldl-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+mod Checks (setup : Setup) (slot : ℕ) where
+
+abbrev pub trace_of : List LinuxEvent → List Event
+trace_of = foldl add_event []
+
+pub with_last : (events : List LinuxEvent) (last : LinuxEvent)
+    → add_event (trace_of events) last ≡ trace_of (events ++ [ last ])
+with_last events last = sym (foldl-append add_event [] events [ last ])
+
+-- ## One step
+
+abbrev pub with_duty : Duty → Stay setup → Stay setup
+with_duty duty stay = record stay { local.duty = duty }
+
+abbrev pub IsUnchecked : Stay setup → Type 0
+IsUnchecked stay = is_checked stay.local.duty ≡ false
+
+abbrev pub IsIdle : Stay setup → Type 0
+IsIdle stay = awaits_reply stay.local.task ≡ false
+
+knows_duty : {local : Local setup} {now : Scene setup} (duty : Duty)
+    → Knows slot local now
+    → Knows slot (record local { duty = duty }) now
+knows_duty _ knows = assumption knows
+
+pub sees_duty : {local : Local setup} {now : Scene setup} (duty : Duty)
+    → Sees slot local now
+    → Sees slot (record local { duty = duty }) now
+sees_duty duty sees = record {
+  scene = sees.scene;
+  knows = knows_duty duty sees.knows;
+  sound = sees.sound;
+  stays_sound = sees.stays_sound;
+  unfiltered = sees.unfiltered;
+  waiters = sees.waiters;
+  code = sees.code;
+  bytes = sees.bytes;
+}
+
+pub shows_if_idle : {local : Local setup} {now : Scene setup}
+    → IsScene now
+    → ShowsWaiters now.process
+    → Knows slot local now
+    → is_waiting slot (trace_of now.events) ≡ awaits_reply local.task
+shows_if_idle {local} {now} scene waiters knows =
+    let if_woken : (task : Task (processor_of setup))
+        → is_some (sleeps_on task) ≡ true
+        → awaits_reply (woken_up task) ≡ awaits_reply task =
+      elim [
+        | in_kernel _ (waits _ _ _) (asleep _) ↦ λ _. refl
+        | _ ↦ λ never. absurd (false≢true never)
+      ] in
+    (λ i. is_waiting (scene.seating.own_seat slot local.id knows.seat i) (sym scene.trace i))
+    ∙ waiters.each local.id
+    ∙ elim knows.task [
+      | inl same ↦ ap (awaits_reply {processor = processor_of setup}) same
+      | inr woken ↦
+          ap (awaits_reply {processor = processor_of setup}) woken.1 ∙ if_woken local.task woken.0
+    ]
+
+pub table_is_unseen : {Relates : (old new : FdTable) → Type 0} {old new : State}
+    → Updates Relates old new
+    → IsUnseen setup slot old new
+table_is_unseen {old} {new} it =
+    subst (IsUnseen setup slot old) it.only_table
+      (is_unseen setup slot old (record old { fds = new.fds }) refl)
+
+recount :
+    {stay : Stay setup} {now : Scene setup} {old new : State} {events : List LinuxEvent}
+    {local : Local setup} (it : Becomes slot stay now old events local) (before after : Duty)
+    → IsScene now
+    → IsUnseen setup slot old new
+    → Counts setup.inherited slot now.kernel.current new.current
+        (trace_of now.events)
+        (trace_of events)
+        before after
+    → Becomes slot (with_duty before stay) now new events (record local { duty = after })
+recount {now} {old} {new} {events} it before after scene unseen counts =
+    let later : Scene setup = record now {
+      events = events;
+      process = it.process;
+      reserved = it.reserved;
+    } in
+    record {
+      process = it.process;
+      reserved = it.reserved;
+      moves = unseen.moves later it.moves;
+      knows = knows_duty after (unseen.knows later it.knows);
+      same_count = it.same_count;
+      table =
+          transport
+            (λ i.
+              Counts setup.inherited slot now.kernel.current new.current (sym scene.trace i)
+                (sym it.moves.is_scene.trace i) before after)
+            counts;
+      opens =
+          opens_alike setup.loading (layout_of now.kernel) (layout_of old) (layout_of new)
+            unseen.same_pages it.opens;
+      keeps_window = it.keeps_window;
+      guards = it.guards;
+    }
+
+pub checks :
+    (stay : Stay setup) {now : Scene setup} {old new : State} {events : List LinuxEvent}
+    (before after : Duty) (First Second : Stay setup → Type 0)
+    → IsUnchecked stay
+    → Sees slot stay.local now
+    → is_checked before ≡ true
+    → is_checked after ≡ true
+    → IsUnseen setup slot old new
+    → ((others : Duties)
+        → IsBalancedAt setup.inherited slot others before old.current (trace_of now.events)
+        → IsBalancedAt setup.inherited slot others after new.current (trace_of events))
+    → ((later : Stay setup)
+        → IsUnchecked later
+        → (is_waiting slot (trace_of events) ≡ false → IsIdle later)
+        → First later
+        → Second (with_duty after later))
+    → Then slot stay now old events First
+    → Then slot (with_duty before stay) now new events Second
+checks stay {now} {old} {new} before after _ _ is_unchecked sees was_fine is_fine unseen balances
+      next (local, change, rest) =
+    let (stays_unchecked, keeps) = change.table.if_unchecked is_unchecked in
+    (record local { duty = after },
+      recount change before after sees.scene unseen (record {
+        if_unchecked = λ never. absurd (false≢true (sym never ∙ was_fine));
+        if_checked = λ _. (is_fine,
+            λ others it.
+              balances others (stays_balanced _ now.kernel.current old.current keeps it));
+      }),
+      next (record stay { local = local }) stays_unchecked
+        (λ is_idle.
+          sym (
+            shows_if_idle change.moves.is_scene
+              (still_shows_waiters change.moves.steps sees.waiters) change.knows)
+          ∙ is_idle)
+        rest)
+
+-- ## One request
+
+abbrev pub Carries : Duty → Stay setup → (First Second : Stay setup → Type 0) → Type 0
+Carries duty stay First Second =
+    (later : Stay setup)
+    → IsUnchecked later
+    → (IsIdle stay → IsIdle later)
+    → First later
+    → Second (with_duty duty later)
+
+mod _ (duty : Duty) (is_fine : is_checked duty ≡ true) (stay : Stay setup)
+    (is_unchecked : IsUnchecked stay) where
+  pub checks_quietly :
+      {now : Scene setup} {kernel : State} {events : List LinuxEvent}
+      (First Second : Stay setup → Type 0)
+      → Sees slot (with_duty duty stay).local now
+      → trace_of now.events ≡ trace_of events
+      → Carries duty stay First Second
+      → (Sees slot stay.local now → Then slot stay now kernel events First)
+      → Then slot (with_duty duty stay) now kernel events Second
+  checks_quietly {kernel} First Second view same next h =
+      let sees = sees_duty stay.local.duty view in
+      checks stay duty duty First Second is_unchecked sees is_fine is_fine
+        (itself setup slot kernel)
+        (λ others. subst (IsBalancedAt setup.inherited slot others duty kernel.current) same)
+        (λ later still is_idle. next later still λ was. is_idle (
+          ap (is_waiting slot) (sym same) ∙ shows_if_idle sees.scene sees.waiters sees.knows ∙ was))
+        (h sees)
+
+  pub checks_silent : {asked : KernelReq interface State}
+      → IsSilent asked
+      → (First Second : KernelReq-Ans asked → Stay setup → Type 0)
+      → ((it : KernelReq-Ans asked) → Carries duty stay (First it) (Second it))
+      → Asks slot stay asked First
+      → Asks slot (with_duty duty stay) asked Second
+  checks_silent chooses _ _ next h = λ it ok. next it stay is_unchecked (λ was. was) (h it ok)
+  checks_silent modifies First Second next h = λ now sees.
+      checks_quietly (First now.kernel) (Second now.kernel) sees refl (next now.kernel) (h now)
+  checks_silent stores _ _ next h = (h.0, h.1, next tt _ is_unchecked (λ was. was) h.2)
+  checks_silent drains _ _ next h = next tt _ is_unchecked (λ was. was) h
+  checks_silent notifies First Second next h = λ now sees.
+      checks_quietly (First tt) (Second tt) sees
+        (with_last now.events (Interface.notice slot (Notice.ending none))) (next tt) (h now)
+  checks_silent is_abandoned First Second next h = (h.0,
+      λ now sees. ((h.1 now (sees_duty stay.local.duty sees)).0,
+        λ over.
+          checks_quietly (First none) (Second none) sees refl (next none) λ it. (h.1 now it).1 over,
+        λ found after admitted may.
+          checks_quietly (First (some found)) (Second (some found)) sees
+            (with_last now.events (Interface.reply slot Request.abandon found)) (next (some found))
+            λ it. (h.1 now it).2 found after admitted may))
+
+mod _ (duty : Duty) (is_fine : is_checked duty ≡ true) (stay : Stay setup)
+    (is_unchecked : IsUnchecked stay) where
+  pub checks_result : (registers : Registers) (service : Service) (result : U64)
+      → HasResult slot registers service result stay
+      → HasResult slot registers service result (with_duty duty stay)
+  checks_result _ _ _ (awake, inl is_hurried) = (awake, inl is_hurried)
+  checks_result registers service result (awake, inr (is_calm, finishes)) =
+      let IsLast = λ (last : Stay setup).
+        (last.local.task ≡ in_kernel registers service (answered (from_bits i64 (toNat result))))
+        × (last.local.mood ≡ calm) in
+      (awake,
+        inr (is_calm,
+          λ now sees.
+            checks_quietly duty is_fine (at_return stay) is_unchecked IsLast IsLast sees refl
+              (λ _ _ _ it. it) (finishes now)))

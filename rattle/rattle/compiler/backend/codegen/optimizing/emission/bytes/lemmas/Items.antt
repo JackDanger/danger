@@ -1,0 +1,278 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor does at written bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.assembler.specs.Loaded use HasStub, Linked
+from Rattle.machine.types use Reg
+from Rattle.o3_bytes.specs.Behaves use From, HasConstant, ItemBehaves, LineBehaves, Syncs
+from Rattle.o3_bytes.specs.Internal use HasBytes, completed, detoured
+from Rattle.o3_bytes.specs.Lemmas.Single use has_inst, lies_in_image, runs_atomically, runs_plainly
+from Rattle.o3_bytes.specs.Lemmas.Stubs use
+    branches_by_stub, calls_by_stub, jumps_by_stub, loads_by_stub
+from Rattle.o3_bytes.specs.Lines use
+    Line, Referent, address_of, branch_to, byte_of, call_to, field_of, item, jump_to, referent_of
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.object.specs.Code use width
+from Rattle.object.specs.Stubs use jump_end
+from Rattle.parts.specs.Lay use little
+from Rattle.parts.specs.Lemmas.Bytes use little-length
+from Rattle.x64.specs.Exec use distance, exec, is_sync, push
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Needs use runs
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Cond, Inst, Rel
+from Rattle.x64_asm.specs.Behaves use ItemRuns
+from Rattle.x64_asm.types use Item
+from Rattle.x64_assemble_theory.specs.Assembled use Lie, Spelled, Stops, Written
+from Rattle.x64_assemble_theory.specs.Lemmas.Distance use little_byte, past_shift
+from Rattle.x64_assemble_theory.specs.Lemmas.Items use ends_exec
+from Rattle.x64_assemble_theory.specs.Lemmas.Sound use call_goes
+from Rattle.x86_processor.specs.Instruction use Host
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Processor use at, set_gpr
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Words use displace
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+either : (taken : Option Bool) (target next : ℕ) (core : Core)
+    → ◌≡◌ {A = Option State}
+        (taken >>= λ it. cond it (some (at target core)) (some (at next core)))
+        (taken >>= λ it. some (at (cond it target next) core))
+either (some true) _ _ _ = refl
+either _ _ _ _ = refl
+
+mod _ (next target : ℕ) (core : Core) where
+  unfolding exec
+
+  jump_goes : (reach : Rel)
+      → displace next (distance reach) ≡ target
+      → target < 2 ^ 47
+      → exec (Inst.Jmp reach) next core ≡ some (at target core)
+  jump_goes _ lands low = rw (lands, ltb_of_lt target (2 ^ 47) low)
+
+  branch_goes : (condition : Cond) (reach : Rel)
+      → displace next (distance reach) ≡ target
+      → target < 2 ^ 47
+      → exec (Inst.Jcc condition reach) next core
+        ≡ (holds condition core.flags >>= λ taken. some (at (cond taken target next) core))
+  branch_goes condition _ lands low =
+      rw (lands, ltb_of_lt target (2 ^ 47) low)
+        (either (holds condition core.flags) target next core)
+
+  address_goes : (register : Reg) (reach : ℤ)
+      → displace next reach ≡ target
+      → exec (Inst.LeaRip register reach) next core
+        ≡ some (at next (set_gpr core register.n target))
+  address_goes _ _ lands = rw lands
+
+-- Padding follows only an instruction that doesn't read the address after it.
+ignores_padding : (it : Inst) (entry own end : ℕ) (core : Core)
+    → Stops (Item.Inst it) own end
+    → exec it (entry + own) core ≡ exec it (entry + end) core
+ignores_padding it _ _ _ core stops = elim stops.1 [
+  | inl ends ↦ ends_exec it ends _ _ core
+  | inr same ↦ rw same
+]
+
+mod _ {host : Host} {image : Image} {entry : ℕ} {bytes : List ℕ} (is_version_3 : IsVersion3 host)
+    (has_bytes : HasBytes image entry bytes) (from to : ℕ) (is_inside : to ≤ length bytes) where
+  -- ## Any instruction
+
+  abbrev Does : Inst → Type 0
+  Does it =
+      From host image (entry + from) (exec it (entry + to))
+      × Syncs host image (entry + from) it (entry + to)
+
+  single_does : (it : Inst)
+      → Spelled bytes from to it
+      → Passes (is_sync it || runs it)
+      → ¬ (it ≡ Inst.Ud2)
+      → Does it
+  single_does it spelled can_run is_defined =
+      let code =
+        has_inst host image entry from to bytes it is_version_3 has_bytes spelled is_inside can_run
+          is_defined in
+      (runs_plainly host image _ _ it code, runs_atomically host image _ _ it code)
+
+  does : (it : Inst) → Spelled bytes from to it → Passes (is_sync it || runs it) → Does it
+  unfolding exec
+  does Inst.Ud2 _ _ = (λ _ _ _ _ after _ _ ran. absurd (none-ne-some after ran),
+      λ _ _ _ after _ _ ran. absurd (none-ne-some after ran))
+  does it spelled can_run = single_does it spelled can_run λ same. cc
+
+  has_effect : (it : Inst) (effect : Core → Option State)
+      → Spelled bytes from to it
+      → Passes (is_sync it || runs it)
+      → ((core : Core) → exec it (entry + to) core ≡ effect core)
+      → From host image (entry + from) effect
+  has_effect it _ spelled can_run same readable writable core cpu after fits shown ran =
+      (does it spelled can_run).0 readable writable core cpu after fits shown (same _ ∙ ran)
+
+  -- ## The instructions that hold a distance
+
+  mod _ (target : ℕ) where
+    jumps : (reach : Rel)
+        → Spelled bytes from to (Inst.Jmp reach)
+        → displace (entry + to) (distance reach) ≡ target
+        → target < 2 ^ 47
+        → From host image (entry + from) λ core. some (at target core)
+    jumps reach spelled lands low =
+        has_effect (Inst.Jmp reach) _ spelled tt λ core. jump_goes _ target core reach lands low
+
+    branches : (condition : Cond) (reach : Rel)
+        → Spelled bytes from to (Inst.Jcc condition reach)
+        → displace (entry + to) (distance reach) ≡ target
+        → target < 2 ^ 47
+        → From host image (entry + from) λ core.
+          holds condition core.flags >>= λ taken. some (at (cond taken target (entry + to)) core)
+    branches condition reach spelled lands low =
+        has_effect (Inst.Jcc condition reach) _ spelled tt
+          λ core. branch_goes _ target core condition reach lands low
+
+    calls : (reach : ℤ)
+        → Spelled bytes from to (Inst.Call reach)
+        → displace (entry + to) reach ≡ target
+        → target < 2 ^ 47
+        → From host image
+            (entry + from)
+            λ core. push core (entry + to) >>= λ pushed. some (at target pushed)
+    calls reach spelled lands low =
+        has_effect (Inst.Call reach) _ spelled tt
+          λ core. call_goes reach (entry + to) target core lands low
+
+    takes_address : (register : Reg) (reach : ℤ)
+        → Spelled bytes from to (Inst.LeaRip register reach)
+        → displace (entry + to) reach ≡ target
+        → From host image
+            (entry + from)
+            λ core. some (at (entry + to) (set_gpr core register.n target))
+    takes_address register reach spelled lands =
+        has_effect (Inst.LeaRip register reach) _ spelled tt
+          λ core. address_goes _ target core register reach lands
+
+  -- ## A table's row
+
+  has_constant : (word i : ℕ)
+      → Lie bytes from (little 4 word [])
+      → to ≡ from + 4
+      → i < 4
+      → HasConstant host image (entry + from + i) (byte_of word i)
+  has_constant word i lies ends small =
+      let four = little-length 4 word in
+      let found = lies_in_image from (little 4 word []) has_bytes lies omega i omega in
+      (found.0 ∙ ap some (little_byte word i small), found.1)
+
+mod _ (host : Host) (image : Image) (address offset : ℕ → ℕ) (place : Referent → ℕ)
+    (entry from to : ℕ) (bytes : List ℕ) (is_version_3 : IsVersion3 host)
+    (has_bytes : HasBytes image entry bytes) (is_inside : to ≤ length bytes) where
+  pub item_behaves : (own : Item)
+      → Written bytes offset from to own
+      → ((label : ℕ) → offset label ≤ length bytes)
+      → ItemRuns own
+      → ItemBehaves host image address
+          (λ label. entry + offset label)
+          place
+          (entry + from)
+          (entry + to)
+          own
+  item_behaves (Item.Inst it) (own, stops, spelled) _ can_run =
+      let fits : own ≤ length bytes = omega stops.0 in
+      (has_effect is_version_3 has_bytes from own fits it _ spelled can_run
+          λ core. ignores_padding it entry own to core stops,
+        λ access core cpu after makes shown ran.
+          (does is_version_3 has_bytes from own fits it spelled can_run).1 access core cpu after
+            makes shown (ignores_padding it entry own to _ stops ∙ ran))
+  item_behaves (Item.Here _) (is_here, is_empty) _ _ =
+      (ap (entry +◌) is_here, ap (entry +◌) is_empty)
+  item_behaves (Item.Jmp label) (own, stops, reach, lands, spelled) are_inside _ =
+      let low : entry + offset label.id < 2 ^ 47 = omega (are_inside label.id, has_bytes.is_low) in
+      jumps is_version_3 has_bytes from own omega _ reach spelled
+        (past_shift entry own _ (distance reach) lands omega) low
+  item_behaves (Item.Jcc condition label) (reach, lands, spelled) are_inside _ =
+      let low : entry + offset label.id < 2 ^ 47 = omega (are_inside label.id, has_bytes.is_low) in
+      branches is_version_3 has_bytes from to is_inside _ condition reach spelled
+        (past_shift entry to _ (distance reach) lands omega) low
+  item_behaves (Item.AddrOf register label) (reach, lands, spelled) are_inside _ =
+      takes_address is_version_3 has_bytes from to is_inside _ register reach spelled
+        (past_shift entry to _ reach lands (omega (are_inside label.id, has_bytes.is_low)))
+  item_behaves (Item.Entry table label) (lies, ends) are_inside _ =
+      let word = (offset label.id + 2 ^ 64 - offset table.id) % 2 ^ 32 in
+      let same : (entry + offset label.id + 2 ^ 64 - (entry + offset table.id)) % 2 ^ 32 ≡ word =
+        omega (are_inside table.id, has_bytes.is_low) in
+      (omega,
+        λ i small.
+          rw same (has_constant is_version_3 has_bytes from to is_inside word i lies ends small))
+  item_behaves _ _ _ _ = tt
+
+  pub reference_behaves : (line : Line) (referent : Referent) (distance : ℤ)
+      → referent_of line ≡ some referent
+      → Spelled bytes from to (completed line distance)
+      → displace (entry + to) distance ≡ place referent
+      → place referent < 2 ^ 47
+      → LineBehaves host image address offset place (entry + from) (entry + to) line
+  reference_behaves (item _) referent _ names _ _ _ = absurd (none-ne-some referent names)
+  reference_behaves (call_to it) referent reach names spelled lands low =
+      rw (some-injective it referent names)
+        (false, calls is_version_3 has_bytes from to is_inside _ reach spelled lands low)
+  reference_behaves (jump_to it) referent reach names spelled lands low =
+      rw (some-injective it referent names)
+        (false, jumps is_version_3 has_bytes from to is_inside _ (Rel.Near reach) spelled lands low)
+  reference_behaves (branch_to condition it) referent reach names spelled lands low =
+      rw (some-injective it referent names) (false,
+        branches is_version_3 has_bytes from to is_inside _ condition (Rel.Near reach) spelled lands
+          low)
+  reference_behaves (address_of register it) referent reach names spelled lands _ =
+      rw (some-injective it referent names)
+        (takes_address is_version_3 has_bytes from to is_inside _ register reach spelled lands)
+
+  mod _ (linked : Linked) (has_code : HasCode image linked) (referent : Referent)
+      (low : place referent < 2 ^ 47) (start gap : ℕ) where
+    skips : (size : ℕ)
+        → let stub = entry + start + size + gap in
+          stub < 2 ^ 47 → displace (entry + (start + size)) (pos gap) ≡ stub
+    skips _ is_low = omega only is_low
+
+    -- The line's field begins at `start`.
+    pub detour_behaves : (line : Line)
+        → referent_of line ≡ some referent
+        → to ≡ start + width (field_of line)
+        → Spelled bytes from (start + jump_end (field_of line)) (detoured line (pos gap))
+        → HasStub linked.text (field_of line) (entry + start) gap (place referent)
+        → LineBehaves host image address offset place (entry + from) (entry + to) line
+    detour_behaves (item _) names _ _ _ = absurd (none-ne-some referent names)
+    detour_behaves (call_to it) names ends spelled stub =
+        let near : entry + start + 4 + gap < 2 ^ 47 = omega only stub.has_text.in_user_space in
+        rw (some-injective it referent names, ends) (true,
+            calls_by_stub image linked is_version_3 has_code low stub _ (
+              calls is_version_3 has_bytes from _ (rw ends at is_inside) _ (pos gap) spelled
+                (skips 4 near) near))
+    detour_behaves (jump_to it) names ends spelled stub =
+        let near : entry + start + 4 + gap < 2 ^ 47 = omega only stub.has_text.in_user_space in
+        rw (some-injective it referent names) (true,
+          jumps_by_stub image linked is_version_3 has_code low stub (
+            jumps is_version_3 has_bytes from _ (rw ends at is_inside) _ (Rel.Near (pos gap))
+              spelled (skips 4 near) near))
+    detour_behaves (branch_to condition it) names ends spelled stub =
+        let near : entry + start + 4 + gap < 2 ^ 47 = omega only stub.has_text.in_user_space in
+        rw (some-injective it referent names, ends) (true,
+            branches_by_stub image linked is_version_3 has_code low stub condition _ (
+              branches is_version_3 has_bytes from _ (rw ends at is_inside) _ condition
+                (Rel.Near (pos gap)) spelled (skips 4 near) near))
+    detour_behaves (address_of register it) names ends spelled stub =
+        let near : entry + start + 5 + gap < 2 ^ 47 = omega only stub.has_text.in_user_space in
+        let next : entry + to ≡ entry + start + 7 = omega only ends in
+        rw (some-injective it referent names, next)
+          (loads_by_stub image linked is_version_3 has_code low register.n stub (
+            jumps is_version_3 has_bytes from _ (omega only (ends, is_inside)) _
+              (Rel.Near (pos gap)) spelled (skips 5 near) near))

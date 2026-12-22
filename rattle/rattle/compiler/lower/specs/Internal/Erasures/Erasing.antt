@@ -1,0 +1,485 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An `Erasure` follows `Erasure.antt` on the entries that it has seen.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.body.specs.Erasure as spec
+from Rattle.body.specs.Erasure use
+    LangItems, applied_to, erase_table, erase_term, intern, term_index
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types use term_at
+from Rattle.limits.specs.TheConstants use MAX_BUILT_IN_PARTS, MAX_TERMS
+from Rattle.lower.specs.BuiltIn use never_id, tuple_id
+from Rattle.lower.specs.Internal.Erasures.Interning use
+    HasMade, IsForm, IsIndexed, KeepsSetup, applied, made, term_for
+from Rattle.lower.specs.Internal.Families use arity_of, id_of
+from Rattle.lower.specs.Known use Known, known_of
+from Rattle.lower.specs.Lang use lang_of
+from Rattle.lower.specs.Order use is_bare_pointer, is_scalar, reads, terms_among, visit
+from Rattle.lower.specs.Refusals use
+    ExplainsTerms, IsBuiltInTable, IsUncomputed, arity, generic_count
+use Rattle.lower.specs.Terms as typed
+from Rattle.lower.specs.Terms use
+    Listing, built_in, child, children, head, is_marker, library_impl, number, parameter_at,
+    parameter_shows, plain_term_of, table_of
+from Rattle.lower.types use
+    built_in-BuiltIn as BuiltIn, context-Context as Context, context-Error as Error,
+    erasure-Erased as Erased, erasure-Erasure as Erasure
+from Rattle.mir.specs.Meaning use term_of, ty_of
+from Rattle.mir.types use ty-Ty as mir-Ty
+from Rattle.types.specs.Layout.Storage use Table, nodes
+from Rattle.types.specs.Table use ChildrenComeFirst
+from Rattle.types.types use
+    head-Head as Head, item-Generics as Generics, item-parameters-Parameter as Parameter,
+    lang-LangItem as LangItem, table-Ty as Ty
+from RattleGenerated.Prelude use Result
+from RattleLanguage.Options use bind, without
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use MatchOption
+from RattleLemmas.Quantifiers use All, Any, Contains
+from RattleLemmas.Results use MatchResult
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true
+from std.List use IsPrefix, List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub known_by : Context → Known
+known_by cx = known_of cx.items.now cx.local.now
+
+abbrev pub IsVisited : Erased → Type 0
+IsVisited (Erased.Term _ _) = Unit
+IsVisited Erased.Marker = Unit
+IsVisited _ = ⊥
+
+-- The forms whose type is named by its term.
+abbrev pub NeedsTerm : Head → Type 0
+NeedsTerm (Head.Scalar _) = ⊥
+NeedsTerm (Head.Reference _) = ⊥
+NeedsTerm (Head.Pointer _) = ⊥
+NeedsTerm _ = Unit
+
+abbrev pub IsNoLangType : Known → (id : ℕ) → Type 0
+IsNoLangType known id = All (λ item. known.lang item ≢ Some id) [ LangItem.NonNull, LangItem.Table,
+    LangItem.RefSlice, LangItem.MutSlice, LangItem.BoxDyn, LangItem.Simd ]
+
+abbrev pub IsTaken : Known → (id : ℕ) → Error → Type 0
+IsTaken known id error =
+    (error ≡ Error.IdTaken id)
+    × Any (λ item. known.lang item ≡ Some id) [ LangItem.NonNull, LangItem.Table, LangItem.RefSlice,
+        LangItem.MutSlice, LangItem.BoxDyn, LangItem.Simd ]
+
+-- `erase` and `erase_next`, for any numbering.
+mod _ (lang : LangItems) (table : Types.Table) where
+  abbrev pub erase_by : (number_of : Types.Ty → Mir.TermIndex) → Types.Ty → Mir.Ty
+  erase_by number_of ty =
+      elim (bind (term_at table ty) λ term. some (erase_term lang table number_of term)) [
+        | some (Mir.type_term (Mir.maybe_uninit _)) ↦ Mir.generic (number_of ty)
+        | some (Mir.type_term plain) ↦ plain
+        | _ ↦ Mir.generic (number_of ty)
+      ]
+
+  abbrev pub next_by : (count : ℕ) (number_of : Types.Ty → Mir.TermIndex)
+      → Types.Term
+      → (made : List Mir.Term) → ℕ × List Mir.Term
+  next_by count number_of term made =
+      let first = intern (erase_term lang table number_of term) made in
+      elim (applied_to lang table term) [
+        | [] ↦ first
+        | own ↦ intern (Mir.apply_term (count + first.0) (map number_of own)) first.1
+      ]
+
+-- The terms that a run of visits makes. The `first` of the `used` entries had theirs before it.
+pub record Plan : Type 0 where
+  pub listing : Listing
+  pub number_of : Types.Ty → Mir.TermIndex
+  pub count : ℕ
+  pub first : ℕ
+  pub used : List Ty
+  pub terms : (used_so_far : List Ty) → List Mir.Term
+
+mod _ (known : Known) (generics : Generics) (table : Table) where
+  -- Each family that was seen has had what it reads seen.
+  abbrev pub IsClosed : (seen : List Ty) → Type 0
+  IsClosed seen =
+      All
+        (λ ty.
+          (index : ℕ)
+          → head table ty ≡ Head.Apply index
+          → All (Contains seen) (reads known generics table ty))
+        seen
+
+  abbrev pub HasTypes : Ty → (count : ℕ) → Type 0
+  HasTypes ty count =
+      (length (children table ty) ≡ count)
+      × All (λ it. is_marker known generics table it ≡ false) (children table ty)
+
+  -- What `form_of` asserts.
+  abbrev pub IsChecked : Ty → Type 0
+  IsChecked ty = is_marker known generics table ty ≡ false → elim (head table ty) [
+    | Head.Never ↦ IsNoLangType known never_id
+    | Head.Tuple ↦ IsNoLangType known (tuple_id (length (children table ty)))
+    | Head.BuiltIn trait ↦
+        (library_impl known table trait (children table ty) ≡ None
+          → known.impl_shows (built_in known generics table trait ty).0 ≡ None)
+        × (0 < length (children table ty))
+        × (library_impl known table trait (children table ty) ≡ None
+            → known.has_item (built_in known generics table trait ty).0 ≡ false)
+    | Head.DynTable ↦ 0 < length (without (is_marker known generics table) (children table ty))
+    | Head.Part _ ↦ HasTypes ty 1
+    | Head.Apply _ ↦
+        (0 < length (children table ty))
+        × (is_marker known generics table (child table ty 0) ≡ false)
+    | Head.MaybeUninit ↦ HasTypes ty 1
+    | Head.Array ↦ HasTypes ty 2
+    | _ ↦ Unit
+  ]
+
+  -- `ExplainsTerms` doesn't refuse this entry.
+  pub record IsAccepted (ty : Ty) : Type 0 where
+    pub fits : arity known generics table ty ≤ MAX_BUILT_IN_PARTS
+    pub finds_drop : IsBuiltInTable known generics table ty → known.lang LangItem.Drop ≢ None
+    pub is_computed : IsUncomputed known generics table ty → ⊥
+
+  -- What `leaf` has no answer for.
+  abbrev pub IsCompound : Ty → Type 0
+  IsCompound ty = (is_marker known generics table ty ≡ false) × elim (head table ty) [
+    | Head.Parameter _ ↦ ⊥
+    | Head.Scalar _ ↦ ⊥
+    | Head.Reference _ ↦ ⊥
+    | Head.Pointer _ ↦ ⊥
+    | Head.Function _ _ ↦ ⊥
+    | Head.Dyn ↦ ⊥
+    | Head.Bound _ _ _ ↦ ⊥
+    | Head.Binding _ ↦ ⊥
+    | Head.Named id ↦ is_bare_pointer known id ≡ false
+    | _ ↦ Unit
+  ]
+
+  mod _ (listing : Listing) where
+    abbrev pub lang : LangItems
+    lang = lang_of known table
+
+    abbrev pub whole : Types.Table
+    whole = table_of known generics table listing
+
+    abbrev pub ListsAll : Type 0
+    ListsAll =
+        (ty : Ty)
+        → ty.index < length table.entries
+        → parameter_at known generics table ty ≡ None
+        → Contains listing.used ty ⊎ Contains listing.unused ty
+
+    -- A body's or a declaration's: MIR has the used entries, in order.
+    abbrev pub plan_of : Plan
+    plan_of = record {
+      listing = listing;
+      number_of = term_index lang whole;
+      count = (erase_table lang whole).parameter_count;
+      first = 0;
+      used = listing.used;
+      terms = λ those. (erase_table lang (record whole { in_mir = length those })).terms;
+    }
+
+  mod _ (plan : Plan) where
+    abbrev its : LangItems
+    its = lang plan.listing
+
+    abbrev all : Types.Table
+    all = whole plan.listing
+
+    abbrev pub BeginsPlan : (seen : List Ty) → Type 0
+    BeginsPlan seen = IsPrefix (terms_among known generics table seen) plan.used
+
+    abbrev pub terms_after : (seen : List Ty) → List Mir.Term
+    terms_after seen = plan.terms (terms_among known generics table seen)
+
+    pub record MayFollow (seen : List Ty) (ty : Ty) : Type 0 where
+      pub is_ordered : ChildrenComeFirst (nodes table)
+      pub lists_all : ListsAll plan.listing
+      pub is_past : plan.first ≤ length (terms_among known generics table seen)
+      pub has_read : All (Contains seen) (reads known generics table ty)
+      pub is_new : Contains seen ty → ⊥
+      pub is_term : parameter_at known generics table ty ≡ None
+      pub is_no_marker : is_marker known generics table ty ≡ false
+      pub is_checked : IsChecked ty
+      pub begins : BeginsPlan (seen ++ [ ty ])
+
+    -- Each entry's number and terms come from those before it.
+    abbrev pub Steps : Type 0
+    Steps =
+        (seen : List Ty) (ty : Ty)
+        → MayFollow seen ty
+        → let step =
+            next_by its all plan.count plan.number_of
+              (typed.term_of known generics table plan.listing ty) (terms_after seen) in
+          (plan.number_of (number known generics table plan.listing ty) ≡ plan.count + step.0)
+          × (terms_after (seen ++ [ ty ]) ≡ step.1)
+
+    abbrev pub arguments_in : List Ty → List Mir.TermIndex
+    arguments_in types =
+        map plan.number_of
+          (without (spec.is_marker its all) (map (number known generics table plan.listing) types))
+
+    abbrev pub IsErasedIn : (index : Types.Ty) → Erased → Type 0
+    IsErasedIn _ Erased.Unvisited = Unit
+    IsErasedIn index (Erased.Scalar ty) =
+        (ty_of ty ≡ erase_by its all plan.number_of index) × (spec.is_marker its all index ≡ false)
+    IsErasedIn index (Erased.Term term ty) =
+        (term ≡ plan.number_of index)
+        × (ty_of ty ≡ erase_by its all plan.number_of index)
+        × (spec.is_marker its all index ≡ false)
+    IsErasedIn index Erased.Marker = spec.is_marker its all index ≡ true
+
+    abbrev pub AreErasedIn : (entries : List Erased) → Type 0
+    AreErasedIn entries =
+        (ty : Ty) (erased : Erased)
+        → get_elem? entries ty.index ≡ Some erased
+        → IsErasedIn (number known generics table plan.listing ty) erased
+
+    pub record IsEntryIn (seen : List Ty) (ty : Ty) (it : Erased) : Type 0 where
+      pub is_erased : IsErasedIn (number known generics table plan.listing ty) it
+      pub is_seen : IsVisited it ↔ Contains seen ty
+      pub is_checked : IsVisited it → IsChecked ty
+      pub is_accepted : IsVisited it → IsAccepted ty
+      pub is_scalar : elim it [
+        | Erased.Unvisited ↦ is_scalar table ty ≡ false
+        | Erased.Scalar _ ↦ is_scalar table ty ≡ true
+        | _ ↦ Unit
+      ]
+
+    -- `entries` stands in for the erasure's own, which `add_if_ready` writes last.
+    pub record TracksWith (seen : List Ty) (entries : List Erased) (it : Erasure) : Type 0 where
+      pub is_ordered : ChildrenComeFirst (nodes table)
+      pub lists_all : ListsAll plan.listing
+      pub has_few_generics : plan.count ≤ MAX_TERMS
+      pub steps : Steps
+      pub is_past : plan.first ≤ length (terms_among known generics table seen)
+      pub begins : BeginsPlan seen
+      pub is_closed : IsClosed seen
+      pub is_inside : All (λ (ty : Ty). ty.index < length table.entries) seen
+      pub is_open : it.first_sealed ≡ None
+      pub non_null : it.non_null ≡ known.lang LangItem.NonNull
+      pub dyn_table : it.table ≡ known.lang LangItem.Table
+      pub parameter_count : it.parameter_count ≡ plan.count
+      pub has_no_others : length it.parameters ≡ length generics.parameters
+      pub parameters : (index : ℕ) (parameter : Parameter) (erased : Erased) (shown : Option ℕ)
+          → get_elem? generics.parameters index ≡ Some parameter
+          → get_elem? it.parameters index ≡ Some (erased, shown)
+          → IsVisited erased
+            × IsErasedIn index erased
+            × (shown ≡ parameter_shows known generics table parameter)
+      pub has_each_entry : length entries ≡ length table.entries
+      pub each_entry : (ty : Ty) (erased : Erased)
+          → get_elem? entries ty.index ≡ Some erased
+          → IsEntryIn seen ty erased
+      pub is_indexed : IsIndexed it
+      pub makes : made it ≡ terms_after seen
+      pub writes : map term_of it.terms ≡ made it
+
+    abbrev pub TracksPlan : (seen : List Ty) → Erasure → Type 0
+    TracksPlan seen it = TracksWith seen it.entries it
+
+  mod _ (listing : Listing) where
+    abbrev pub Begins : (seen : List Ty) → Type 0
+    Begins = BeginsPlan (plan_of listing)
+
+    abbrev pub terms_for : (seen : List Ty) → List Mir.Term
+    terms_for = terms_after (plan_of listing)
+
+    abbrev pub erased_arguments : List Ty → List Mir.TermIndex
+    erased_arguments = arguments_in (plan_of listing)
+
+    abbrev pub IsErased : (index : Types.Ty) → Erased → Type 0
+    IsErased = IsErasedIn (plan_of listing)
+
+    abbrev pub Tracks : (seen : List Ty) → Erasure → Type 0
+    Tracks = TracksPlan (plan_of listing)
+
+mod _ (known : Known) (table : Table) (roots : List Ty) (old : Erasure) where
+  -- The erasure goes on to these entries, for any plan that begins with what it has then seen.
+  pub record Advances (new : Erasure) : Type 0 where
+    pub at : (generics : Generics) (plan : Plan) (seen : List Ty)
+        → let then = foldl (visit known generics table) seen roots in
+          BeginsPlan known generics table plan then
+          → TracksPlan known generics table plan seen old
+          → TracksPlan known generics table plan then new
+
+  pub record Stops (Other : Error → Type 0) (error : Error) : Type 0 where
+    pub at : (generics : Generics) (plan : Plan) (seen : List Ty)
+        → let then = foldl (visit known generics table) seen roots in
+          BeginsPlan known generics table plan then
+          → TracksPlan known generics table plan seen old
+          → ExplainsTerms known generics table then error ⊎ Other error
+
+abbrev pub VisitsOr :
+    (Error → Type 0)
+    → Known
+    → Table
+    → (roots : List Ty) (old new : Erasure) → Result (Unit {0}) Error
+    → Type 0
+VisitsOr Other known table roots old new result =
+    MatchResult result (λ _. Advances known table roots old new) (Stops known table roots old Other)
+
+abbrev pub Visits :
+    Known → Table → (roots : List Ty) (old new : Erasure) → Result (Unit {0}) Error → Type 0
+Visits = VisitsOr λ _. ⊥
+
+-- The same, from the start.
+abbrev pub Fills : Known → Generics → Table → (roots : List Ty) → Erasure → Type 0
+Fills known generics table roots it =
+    (listing : Listing)
+    → let seen = foldl (visit known generics table) [] roots in
+      ListsAll known generics table listing
+      → Begins known generics table listing seen
+      → Tracks known generics table listing seen it
+
+abbrev pub HasEntry : Erasure → Ty → (Erased → Type 0) → Type 0
+HasEntry it ty Holds =
+    (erased : Erased) × (get_elem? it.entries ty.index ≡ Some erased) × Holds erased
+
+abbrev pub HasType : mir-Ty → Erased → Type 0
+HasType ty (Erased.Scalar its) = ty ≡ its
+HasType ty (Erased.Term _ its) = ty ≡ its
+HasType _ _ = ⊥
+
+abbrev pub HasTerm : ℕ → Erased → Type 0
+HasTerm term (Erased.Term its _) = term ≡ its
+HasTerm _ _ = ⊥
+
+pub record KeepsTerms (old new : Erasure) : Type 0 where
+  pub setup : KeepsSetup old new
+  pub terms : new.terms ≡ old.terms
+  pub known : new.known ≡ old.known
+  pub chains : new.chains ≡ old.chains
+
+pub record OnlyGathers (old new : Erasure) : Type 0 where
+  pub keeps : KeepsTerms old new
+  pub entries : new.entries ≡ old.entries
+
+-- The arguments that `add_arguments` adds.
+pub record Gathers (old new : Erasure) (types : List Ty) : Type 0 where
+  pub only : OnlyGathers old new
+  pub added : List ℕ
+  pub arguments : new.arguments ≡ old.arguments ++ added
+  pub are_erased : (known : Known) (generics : Generics) (table : Table) (plan : Plan)
+      → AreErasedIn known generics table plan old.entries
+      → added ≡ arguments_in known generics table plan types
+
+-- What `apply` makes.
+pub record Applies (old new : Erasure) (outer : Ty) (index : ℕ) (own : List Ty) (result : ℕ)
+    : Type 0 where
+  pub witness : ℕ
+  pub has_term : HasEntry old outer (HasTerm witness)
+  pub added : List ℕ
+  pub are_erased : (known : Known) (generics : Generics) (table : Table) (plan : Plan)
+      → AreErasedIn known generics table plan old.entries
+      → added ≡ arguments_in known generics table plan own
+  pub makes :
+      IsIndexed old
+      → HasMade old new
+          (applied old.parameter_count (Mir.part_term witness index) added (made old))
+          result
+
+mod _ (known : Known) (generics : Generics) (table : Table) (plan : Plan) (seen : List Ty)
+    (ty : Ty) where
+  -- The entry is about to be visited for the first time.
+  pub record IsFresh (it : Erasure) : Type 0 where
+    pub is_new : Contains seen ty → ⊥
+    pub is_inside : ty.index < length table.entries
+    pub begins : BeginsPlan known generics table plan (visit known generics table seen ty)
+    pub tracks : TracksPlan known generics table plan seen it
+
+  -- The visit is over once the entry has been written.
+  abbrev pub Becomes : Erasure → Erased → Type 0
+  Becomes it erased =
+      TracksWith known generics table plan (visit known generics table seen ty)
+        (set it.entries ty.index erased) it
+
+-- What a compound entry reads after its children.
+abbrev pub contents : Table → Ty → List Ty
+contents table ty = elim (head table ty) [
+  | Head.BuiltIn _ ↦ children table (child table ty 0)
+  | _ ↦ []
+]
+
+-- Nothing changes, and the entry is compound.
+pub record Waits (known : Known) (table : Table) (ty : Ty) (old new : Erasure) : Type 0 where
+  pub stays : new ≡ old
+  pub is_compound : (generics : Generics) (plan : Plan) (seen : List Ty)
+      → TracksPlan known generics table plan seen old
+      → IsCompound known generics table ty
+
+abbrev pub ErasesLeaf : Known → Table → Ty → (old new : Erasure) → Option Erased → Type 0
+ErasesLeaf known table ty old new result =
+    MatchOption result (Waits known table ty old new) λ erased.
+      (generics : Generics) (plan : Plan) (seen : List Ty)
+      → IsFresh known generics table plan seen ty old
+      → Becomes known generics table plan seen ty new erased
+
+abbrev pub AddsIfReady : Known → Table → Ty → (old new : Erasure) → Result Bool Error → Type 0
+AddsIfReady known table ty old new result =
+    MatchResult result
+      (λ added. elim added [
+        | true ↦ Advances known table [ ty ] old new
+        | false ↦ Waits known table ty old new
+      ])
+      (Stops known table [ ty ] old λ _. ⊥)
+
+abbrev pub Erases : Known → Table → Ty → (old new : Erasure) → Result Erased Error → Type 0
+Erases known table ty old new result =
+    (generics : Generics) (plan : Plan) (seen : List Ty)
+    → IsCompound known generics table ty
+    → All (λ it. HasEntry old it IsVisited) (reads known generics table ty)
+    → IsFresh known generics table plan seen ty old
+    → MatchResult result (Becomes known generics table plan seen ty new)
+        (ExplainsTerms known generics table (visit known generics table seen ty))
+
+-- The form and the added arguments make the spec's term.
+pub record IsFormOf (known : Known) (generics : Generics) (table : Table) (plan : Plan) (ty : Ty)
+    (old new : Erasure) (form : Head) : Type 0 where
+  pub added : List ℕ
+  pub arguments : new.arguments ≡ old.arguments ++ added
+  pub gathers : OnlyGathers old new
+  pub is_checked : IsChecked known generics table ty
+  pub is_accepted : IsAccepted known generics table ty
+  pub is_form : IsForm form added
+  pub needs_term : NeedsTerm form
+  pub term :
+      let its = lang known generics table plan.listing in
+      let all = whole known generics table plan.listing in
+      term_for form added
+      ≡ erase_term its all plan.number_of (plain_term_of known generics table plan.listing ty)
+
+abbrev pub FindsForm :
+    Known → Table → Head → List Ty → (old new : Erasure) → Result Head Error → Type 0
+FindsForm known table its_head parts old new result =
+    (generics : Generics) (plan : Plan) (seen : List Ty) (ty : Ty)
+    → head table ty ≡ its_head
+    → children table ty ≡ parts
+    → IsCompound known generics table ty
+    → All (Contains seen) (reads known generics table ty)
+    → TracksPlan known generics table plan seen old
+    → MatchResult result (IsFormOf known generics table plan ty old new)
+        (ExplainsTerms known generics table [ ty ])
+
+-- The impl for a built-in witness, and its arguments.
+pub record IsBuiltInFor (known : Known) (generics : Generics) (table : Table) (trait : ℕ) (ty : Ty)
+    (old new : Erasure) (it : BuiltIn) : Type 0 where
+  pub id : id_of it ≡ (built_in known generics table trait ty).0
+  pub arity : arity_of it ≡ arity known generics table ty
+  pub has_self : 0 < length (children table ty)
+  pub finds_drop : known.lang LangItem.Drop ≢ None
+  pub gathers : Gathers old new (built_in known generics table trait ty).1
+
+abbrev pub PicksBuiltIn :
+    Known → Table → (trait : ℕ) → List Ty → (old new : Erasure) → Result BuiltIn Error → Type 0
+PicksBuiltIn known table trait parts old new result =
+    (generics : Generics) (ty : Ty)
+    → head table ty ≡ Head.BuiltIn trait
+    → children table ty ≡ parts
+    → is_marker known generics table ty ≡ false
+    → MatchResult result (IsBuiltInFor known generics table trait ty old new)
+        (ExplainsTerms known generics table [ ty ])

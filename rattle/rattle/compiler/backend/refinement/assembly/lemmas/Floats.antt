@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's bits for each operation on floats are ours, NaNs included.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembler_theory.specs.Lemmas.Floats use
+    Spreads, add_spreads, div_spreads, mul_add_spreads, mul_spreads, sub_spreads
+from Rattle.assembly_theory.specs.Direct use float_op
+from Rattle.assembly_theory.specs.Lemmas.Lanes use per_half
+from Rattle.assembly_theory.specs.Lemmas.Numbers use Fits, by_sign, to_w
+from Rattle.assembly_theory.specs.Translation use to_float_op
+from Rattle.x64.specs.Floats use in_lanes
+from Rattle.x64_theory.specs.Lemmas.Floats use on_lane, on_three
+use RattleAssembly.Floats as F
+from RattleAssembly.Forms use has_first_form, is_fused, is_test
+from RattleAssembly.Operands use Width, invert, is_negative, size_of, width32, width64
+from RattleAssembly.State use joined, lane, size32
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use hid, nan_bits, quiet, to_bits, top
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, Format, down, fin, inf, is_nan, nan, up
+from RattleIntegers.Integer use negsuc, pos
+from RattleLemmas.Floats use convert, convert_value, from_int, quieted
+from RattleLemmas.Widths use w32
+from RattleLemmas.Words use replace_low
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from RattleX86Floats.Results use
+    binary_result, operation_result, result_bits, ternary_result, truncate_value, unary_result,
+    unless_nan
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## NaNs
+
+abbrev nan_of : Format → (is_quiet : Bool) → ℕ → Float
+nan_of f is_quiet a = nan (leb (top f) a) is_quiet (a % hid f % quiet f)
+
+abbrev IsNan : Width → ℕ → Type 0
+IsNan w a = nan_bits (F.format_of w) a ≡ true
+
+nan_value : (w : Width) (a : ℕ)
+    → IsNan w a
+    → let f = F.format_of w in F.value w a ≡ nan_of f (leb (quiet f) (a % hid f)) a
+nan_value width32 a given =
+    let fields : (a % 2 ^ 31 / 2 ^ 23 ≡ 255) × (eqb (a % 2 ^ 23) 0 ≡ false) = grind_qf only given in
+    rw (fields.0, fields.1)
+nan_value width64 a given =
+    let fields : (a % 2 ^ 63 / 2 ^ 52 ≡ 2047) × (eqb (a % 2 ^ 52) 0 ≡ false) =
+      grind_qf only given in
+    rw (fields.0, fields.1)
+
+quiet-eq : (w : Width) (a : ℕ)
+    → Fits (size_of w) a
+    → IsNan w a
+    → quieted (F.format_of w) a ≡ to_bits (F.format_of w) (nan_of (F.format_of w) true a)
+quiet-eq width32 _ _fits _given = grind_qf
+quiet-eq width64 _ _fits _given = grind_qf
+
+skips :
+    (x : Float) (rest : List Float) → is_nan x ≡ false → F.first_nan (x ∷ rest) ≡ F.first_nan rest
+skips (nan _ _ _) _ never = absurd (cc only never)
+skips _ _ _ = refl
+
+result-eq : (x : Float) (w : Width) → result_bits (F.format_of w) x ≡ F.result w [] x
+unfolding result_bits F.result
+result-eq (nan _ _ _) width32 = refl
+result-eq _ _ = refl
+
+passed-eq : (w : Width) (x : Float) (a : ℕ) {rest : List ℕ} {later : ℕ}
+    → Fits (size_of w) a
+    → (is_nan (F.value w a) ≡ true → is_nan x ≡ true)
+    → later ≡ F.result w rest x
+    → unless_nan (F.format_of w) a later ≡ F.result w (a ∷ rest) x
+unfolding F.result
+passed-eq w _ a {rest} fits spreads same =
+    let by_value = sym (nan_bits_is (F.format_of w) a) in
+    by_cases (nan_bits (F.format_of w) a)
+      (λ it. rw (it, spreads (by_value ∙ it), nan_value w a it) (quiet-eq w a fits it))
+      λ it. rw (it, skips (F.value w a) (map (F.value w) rest) (by_value ∙ it)) same
+
+-- ## Arithmetic
+
+pub unary-eq : (w : Width) (op : Float → Float)
+    → ((sign is_quiet : Bool) (payload : ℕ) → is_nan (op (nan sign is_quiet payload)) ≡ true)
+    → (a : ℕ) → Fits (size_of w) a
+    → unary_result (F.format_of w) op a ≡ F.result w [ a ] (op (F.value w a))
+unary-eq w op keeps a fits = passed-eq w _ a fits (spreads (F.value w a)) (result-eq _ w)
+  where
+    spreads : (x : Float) → is_nan x ≡ true → is_nan (op x) ≡ true
+    spreads (nan sign is_quiet payload) _ = keeps sign is_quiet payload
+    spreads _ never = absurd (cc only never)
+
+mod _ (w : Width) (old a b : ℕ) (first : Fits (size_of w) a) (second : Fits (size_of w) b) where
+  binary-eq : (op : Format → Float → Float → Float)
+      → Spreads (op (F.format_of w))
+      → binary_result (F.format_of w) (op (F.format_of w)) a b ≡ F.arithmetic op w a b
+  binary-eq op spreads =
+      let x = op (F.format_of w) (F.value w a) (F.value w b) in
+      passed-eq w x a first (λ it. spreads _ _ (grind_qf only it))
+        (passed-eq w x b second (λ it. spreads _ _ (grind_qf only it)) (result-eq x w))
+
+  pub arithmetic-eq : (o : F.OnFloats)
+      → is_test o || is_fused o ≡ false
+      → operation_result (float_op o) (F.format_of w) a b ≡ F.on_floats o w old a b
+  arithmetic-eq F.sum _ = binary-eq Arithmetic.add (add_spreads _)
+  arithmetic-eq F.difference _ = binary-eq Arithmetic.sub (sub_spreads _)
+  arithmetic-eq F.product _ = binary-eq Arithmetic.mul (mul_spreads _)
+  arithmetic-eq F.quotient _ = binary-eq Arithmetic.div (div_spreads _)
+  arithmetic-eq F.least _ = refl
+  arithmetic-eq F.greatest _ = refl
+  arithmetic-eq _ never = absurd (cc only never)
+
+keeps_nan : (negates : Bool) (x : Float) → is_nan (F.neg_if negates x) ≡ is_nan x
+keeps_nan true (inf _) = refl
+keeps_nan _ _ = refl
+
+pub fusing-eq : (p t : Bool) (w : Width) (a b c : ℕ)
+    → Fits (size_of w) a
+    → Fits (size_of w) b
+    → Fits (size_of w) c
+    → let f = F.format_of w in
+      ternary_result f (λ x y z. Arithmetic.mul_add f (F.neg_if p x) y (F.neg_if t z)) a b c
+      ≡ F.fusing p t w a b c
+fusing-eq p t w a b c first second third =
+    let factor = F.neg_if p (F.value w a) in
+    let term = F.neg_if t (F.value w c) in
+    let x = Arithmetic.mul_add (F.format_of w) factor (F.value w b) term in
+    let spreads = mul_add_spreads (F.format_of w) factor (F.value w b) term in
+    passed-eq w x a first (λ it. spreads (grind_qf only (keeps_nan p (F.value w a) ∙ it)))
+      (passed-eq w x b second (λ it. spreads (grind_qf only it))
+        (passed-eq w x c third (λ it. spreads (grind_qf only (keeps_nan t (F.value w c) ∙ it)))
+          (result-eq x w)))
+
+-- ## Conversions
+
+pub from_integer-eq :
+    (w : Width) (a : ℕ) → from_int (F.format_of w) w32 a ≡ F.of_float F.from_integer w a
+unfolding from_int
+from_integer-eq w a =
+    ap (λ n. to_bits (F.format_of w) (of_int (F.format_of w) n))
+      (by_sign w32 a (λ n. n ≡ cond (is_negative size32 a) (negsuc (invert size32 a)) (pos a))
+        (λ _low. grind_qf) λ _high. grind_qf)
+
+truncated_whole : (sign : Bool) (n : ℕ)
+    → truncate_value w32 (fin sign n (pos 0)) ≡ F.truncated (fin sign n (pos 0)) % 2 ^ 32
+truncated_whole false _ = grind_qf
+truncated_whole true _ = grind_qf
+
+pub truncated-eq : (x : Float) → truncate_value w32 x ≡ F.truncated x % 2 ^ 32
+truncated-eq (fin sign m e) =
+    let same : (k : ℕ) → k * 1 / 1 ≡ k = λ _. omega in
+    rw (same (m * up e / down e)) at (truncated_whole sign (m * up e / down e))
+truncated-eq (inf true) = refl
+truncated-eq _ = refl
+
+abbrev converting : Width → Float → ℕ
+converting w = F.converted (F.format_of w) (F.format_of (F.other w))
+
+payload-eq : (w : Width) (a : ℕ)
+    → convert_value (F.format_of (F.other w)) a (nan true true 0)
+      ≡ converting w (nan_of (F.format_of w) true a)
+payload-eq width32 _ = grind_qf
+payload-eq width64 _ = grind_qf
+
+rounds : (w : Width) (a : ℕ) (x : Float)
+    → F.value w a ≡ x
+    → convert_value (F.format_of (F.other w)) a x ≡ converting w x
+rounds w a (nan _ _ _) same =
+    payload-eq w a
+    ∙ ap (converting w)
+        (sym (nan_value w a (nan_bits_is (F.format_of w) a ∙ ap is_nan same)) ∙ same)
+rounds _ _ _ _ = refl
+
+pub converted-eq :
+    (w : Width) (a : ℕ) → convert (F.format_of (F.other w)) a ≡ F.of_float F.to_other_width w a
+unfolding convert
+converted-eq width32 a = rounds width32 a (F.value width32 a) refl
+converted-eq width64 a = rounds width64 a (F.value width64 a) refl
+
+-- ## The first lane
+
+abbrev pub on_bits : F.OnFloats → Format → (old a b : ℕ) → ℕ
+on_bits (F.fused _ _ _) format old a b = on_three format a b old
+on_bits o format _ a b = on_lane (in_lanes (to_float_op o)) format a b
+
+pub on_bits-eq : (o : F.OnFloats)
+    → has_first_form o ≡ true
+    → (w : Width) (old a b : ℕ) → Fits (size_of w) old
+    → Fits (size_of w) a
+    → Fits (size_of w) b
+    → on_bits o (F.format_of w) old a b ≡ F.on_floats o w old a b
+unfolding on_lane on_three
+on_bits-eq (F.fused false false F.roles231) _ w old a b x y z =
+    fusing-eq false false w a b old y z x
+on_bits-eq (F.fused _ _ _) never _ _ _ _ _ _ _ = absurd (cc only never)
+on_bits-eq F.least never _ _ _ _ _ _ _ = absurd (cc only never)
+on_bits-eq F.greatest never _ _ _ _ _ _ _ = absurd (cc only never)
+on_bits-eq (F.test _) never _ _ _ _ _ _ _ = absurd (cc only never)
+on_bits-eq o _ w old a b _ y z = arithmetic-eq w old a b y z o refl
+
+pub merge-eq : (w : Width) (kept first : ℕ)
+    → Fits (size_of w) first
+    → replace_low (to_w (size_of w)) (kept % 2 ^ 128) first
+      ≡ joined
+          (size_of w)
+          (per_half (size_of w))
+          λ k. cond (eqb k 0) first (lane (size_of w) k kept)
+unfolding joined lane
+merge-eq width32 _ _ _given = omega
+merge-eq width64 _ _ _given = omega

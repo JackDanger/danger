@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The image has the linked bytes, and the pool among them.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.assembler.specs.Lemmas.Detours use length-linked_bytes, width-through
+from Rattle.assembler.specs.Loaded use Detours, HasText, Linked, linked_bytes
+from Rattle.o3_bytes.specs.Internal use HasBytes
+from Rattle.o3_bytes.specs.Lemmas.Offsets use waiting_is_inside, waits_in_own_line
+from Rattle.o3_bytes.specs.Lemmas.Relocating use
+    Each, Keeps, Respects, Sets, fill_keeps, relocate_keeps, relocate_sets
+from Rattle.o3_bytes.specs.Lines use Line, byte_of, pool, pool_byte, referent_of, symbol
+from Rattle.o3_bytes.specs.Relocated use Relocated, reference
+from Rattle.object.specs.Code use Code, width
+from Rattle.object.types use relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from RattleFunction.Processor use Image
+from native.Decide use dec_le, dec_lt
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev end_of : Relocation Symbol → ℕ
+end_of it = it.offset + width it.field
+
+abbrev Covers : (i : ℕ) → Relocation Symbol → Type 0
+Covers i it = (it.offset ≤ i) × (i < end_of it)
+
+mod _ {lines : List Line} {constants : List ℕ} {code : Code}
+    (it : Relocated lines constants code) where
+  pub end_is_inside : it.piece.end ≤ it.piece.at + length code.bytes
+  end_is_inside = omega only (it.pool_follows, it.pool_fits)
+
+  ends_in_piece : Each (λ listed. it.piece.at + end_of listed ≤ it.piece.end) code.relocations
+  ends_in_piece j listed found =
+      let (end, waits, same) = it.lists_only j listed found in
+      omega only (ap end_of same, waiting_is_inside lines it.has_items it.is_assembled _ end waits)
+
+  mod _ (linked : Linked) (detours : Detours) (entry : ℕ) where
+    abbrev bytes : List ℕ
+    bytes = linked_bytes linked detours entry code
+
+    abbrev size : ℕ
+    size = length code.bytes
+
+    respects : (i : ℕ) (Holds : ℕ → Type 0)
+        → Each
+            (λ listed.
+              (Covers i listed → (word k : ℕ) → Holds (byte_of word k))
+              → Respects linked detours entry size i Holds listed)
+            code.relocations
+    respects i Holds j listed found holds =
+        let fits : end_of listed ≤ size =
+          omega only (ends_in_piece j listed found, end_is_inside) in
+        let same = width-through (detours (entry + listed.offset)) listed.field in
+        (fits,
+          λ old sized.
+            fill_keeps i Holds _ listed.offset _ _ old (omega only (fits, same, sized))
+              λ inside. holds (omega only (inside, same)))
+
+    pub same_length : length bytes ≡ size
+    same_length = length-linked_bytes detours entry linked code λ k default inside.
+        omega only
+          (end_is_inside, ends_in_piece k _ (get_elem?-eq-get_or code.relocations default inside))
+
+    pub has_bytes : (image : Image)
+        → HasCode image linked
+        → HasText linked.text entry bytes
+        → HasBytes image entry bytes
+    has_bytes image has_code has_text = record {
+      each = λ i inside.
+          let found = has_code (entry + i) _ (has_text.byte i inside) in
+          (found.0, found.1,
+            relocate_keeps linked detours entry size i (◌< 256) code.relocations code.bytes
+              (λ j listed found. respects i (◌< 256) j listed found λ _ _ _. omega only) refl
+              (it.are_bytes i));
+      is_low = has_text.in_user_space;
+    }
+
+    pub keeps_pool : (i : ℕ)
+        → i < 8 * length constants
+        → get_or bytes (it.pool_start + i) 0 ≡ pool_byte constants i
+    keeps_pool i inside =
+        let Holds : ℕ → Type 0 = ◌≡ pool_byte constants i in
+        relocate_keeps linked detours entry size _ Holds code.relocations code.bytes
+          (λ j listed found.
+            respects _ Holds j listed found
+              λ covers. absurd (omega only (covers, ends_in_piece j listed found, it.pool_follows)))
+          refl (it.has_pool i inside)
+
+    mod _ (i : ℕ) (line : Line) (found : get_elem? lines i ≡ some line) (byte : ℕ)
+        (in_line : (it.piece.offset i ≤ it.piece.at + byte)
+          × (it.piece.at + byte < it.piece.offset (suc i))) where
+      abbrev end : ℕ
+      end = it.piece.offset (suc i) - it.piece.at
+
+      -- The line's own relocation, if it has one, keeps the byte at this value.
+      abbrev StaysAt : (value : ℕ) → Type 0
+      StaysAt value =
+          (target : Symbol)
+          → referent_of line ≡ some (symbol target)
+          → Keeps linked detours entry size byte (◌≡ value) (reference line target end)
+
+      -- No other relocation covers it.
+      each_respects : (value : ℕ)
+          → StaysAt value
+          → Each (Respects linked detours entry size byte (◌≡ value)) code.relocations
+      each_respects value stays j listed is_listed =
+          let cases : Covers byte listed ⊎ ((byte < listed.offset) ⊎ (end_of listed ≤ byte)) =
+            grind_qf only in
+          elim cases [
+            | inl covers ↦
+                let (other, waits, same) = it.lists_only j listed is_listed in
+                let (own, ends) =
+                  waits_in_own_line lines it.has_items it.is_assembled i line _ other byte found
+                    in_line waits
+                    (omega only (covers, ap end_of same, ap (λ r. r.offset) same,
+                      waiting_is_inside lines it.has_items it.is_assembled _ other waits)) in
+                let same_end : end ≡ other = omega only ends in
+                (omega only (ends_in_piece j listed is_listed, end_is_inside),
+                  subst⁻¹ (Keeps linked detours entry size byte (◌≡ value))
+                    (same ∙ rw (same_end, own))
+                    (stays listed.target (ap referent_of own ∙ waits.3)))
+            | inr apart ↦
+                respects byte (◌≡ value) j listed is_listed
+                  λ covers. absurd (omega only (covers, apart))
+          ]
+
+      pub keeps_byte :
+          StaysAt (get_or code.bytes byte 0) → get_or bytes byte 0 ≡ get_or code.bytes byte 0
+      keeps_byte stays =
+          relocate_keeps linked detours entry size byte (◌≡ get_or code.bytes byte 0)
+            code.relocations code.bytes (each_respects _ stays) refl refl
+
+      -- It is the assembler's byte, unless it is part of the distance to the pool.
+      pub keeps_draft :
+          StaysAt (get_or code.bytes byte 0)
+          → (referent_of line ≡ some pool → byte + 4 < end)
+          → get_or bytes byte 0 ≡ get_or it.draft (it.piece.at + byte) 0
+      keeps_draft stays is_early =
+          keeps_byte stays
+          ∙ it.has_draft byte (omega only (in_line, it.is_assembled.inside (suc i))) λ other waits.
+            elim (dec_lt (byte + 4) other) [
+              | yes early ↦ inl early
+              | no late ↦ elim (dec_le other byte) [
+                | yes after ↦ inr after
+                | no before ↦
+                    let (own, ends) =
+                      waits_in_own_line lines it.has_items it.is_assembled i line pool other byte
+                        found in_line waits
+                        (omega only (late, before,
+                          waiting_is_inside lines it.has_items it.is_assembled _ other waits)) in
+                    absurd (omega only (is_early (ap referent_of own ∙ waits.3), ends, late))
+              ]
+            ]
+
+      pub fills_in : (target : Symbol) (value : ℕ)
+          → referent_of line ≡ some (symbol target)
+          → Sets linked detours entry size byte (◌≡ value) (reference line target end)
+          → get_or bytes byte 0 ≡ value
+      fills_in target value waits sets =
+          let (j, is_listed) =
+            it.lists_each target end (i, line, found, waits, omega only in_line) in
+          relocate_sets linked detours entry size byte (◌≡ value) code.relocations code.bytes j _
+            (each_respects value λ other names old sized _.
+              let same : other ≡ target = cc only (names, waits) in rw same (sets old sized))
+            refl is_listed sets

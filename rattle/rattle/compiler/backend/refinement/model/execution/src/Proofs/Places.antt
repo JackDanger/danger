@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Ranges of virtual addresses: their permissions, their places and their bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Memory use Permission, allowed, can_read, load_bytes
+from RattleLemmas.Proofs.Memory use allowed_at, load_bytes-lt, load_bytes_alike
+from RattleLemmas.Proofs.Tests use Passes_of_true, true_of_Passes
+from RattleX86Execution.Accesses use IsLockable, one
+from RattleX86Execution.Environment use
+    Environment, HasBytes, IsMapped, Permits, permits, place_of, places_of, to_physical
+from RattleX86Words.Lists use Every
+from RattleX86Words.Proofs.Lists use
+    Every-map, length-map, length-range', map-range'_alike, range'_bounds
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Init use Bool, true, ◌++◌
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_lt
+from X86.Std.List use headD, length, map, range'
+from std.List use map-id
+from std.Path use ap, ◌≡◌
+
+-- ## Permissions
+
+pub can_read_of_permits : (kind : AccessKind) (permission : Permission)
+    → permits kind permission ≡ true
+    → can_read permission ≡ true
+can_read_of_permits _ _ permitted = grind_qf
+
+pub allowed_within : (test : Permission → Bool) (permissions : ℕ → Permission) (size first : ℕ)
+    → allowed test permissions size first ≡ true
+    → (address : ℕ) → first ≤ address
+    → address < first + size
+    → test (permissions address) ≡ true
+allowed_within test permissions size first all_pass address above below =
+    let passes =
+      allowed_at test permissions size first (Passes_of_true _ all_pass) (address - first) omega in
+    let same : first + (address - first) ≡ address = omega in true_of_Passes _ (rw same at passes)
+
+pub Permits_of_allowed : (env : Environment) (kind : AccessKind) (address size : ℕ)
+    → allowed (permits kind) env.permissions size address ≡ true
+    → Permits env kind address size
+Permits_of_allowed _ _ address size passes = record { out = allowed_within _ _ size address passes }
+
+mod _ {env : Environment} {kind : AccessKind} {address size : ℕ}
+    (permitted : Permits env kind address size) where
+  pub Permits_at :
+      (index : ℕ) → index < size → permits kind (env.permissions (address + index)) ≡ true
+  Permits_at index inside = permitted.out (address + index) omega omega
+
+  pub Permits-IsMapped : (index : ℕ) → index < size → IsMapped env (address + index)
+  Permits-IsMapped index inside = can_read_of_permits kind _ (Permits_at index inside)
+
+  pub Permits-IsReadable :
+      (index : ℕ) → index < size → env.space.IsReadable (place_of env (address + index))
+  Permits-IsReadable index inside = env.readable _ (Permits-IsMapped index inside)
+
+  pub Permits_part : (first count : ℕ)
+      → address ≤ first
+      → first + count ≤ address + size
+      → Permits env kind first count
+  Permits_part first count starts_inside ends_inside = record {
+    out = λ it above below. permitted.out it omega omega;
+  }
+
+  pub Permits_ends_low : 0 < size → address + (size - 1) < 2 ^ 47 - 64
+  Permits_ends_low not_empty = (env.in_user_space _ (Permits-IsMapped (size - 1) omega)).1
+
+  -- ## Bytes
+
+  mod _ {bytes : ℕ → ℕ} {memory : Contents} (has_bytes : HasBytes env bytes memory) where
+    pub load_bytes_from_places :
+        load_bytes (λ index. toNat (Table.get memory (place_of env (address + index)))) size 0
+        ≡ load_bytes bytes size address
+    load_bytes_from_places =
+        load_bytes_alike _ bytes size 0 address
+          λ index inside. grind_qf only (has_bytes.out _ (Permits-IsMapped index inside))
+
+    pub load_bytes_fits : load_bytes bytes size address < 256 ^ size
+    load_bytes_fits = rw (← load_bytes_from_places) (
+        load_bytes-lt _ (λ index. toNat_lt (Table.get memory (place_of env (address + index)))) size
+          0)
+
+-- ## Places
+
+mod _ (env : Environment) where
+  unfolding places_of to_physical
+
+  pub length-places_of : (address size : ℕ) → length (places_of env address size) ≡ size
+  length-places_of _ _ = rw (length-map, length-range')
+
+  pub places_of_by_index : (address first count : ℕ)
+      → places_of env (address + first) count
+        ≡ map (λ index. place_of env (address + index)) (range' first count)
+  places_of_by_index address first count =
+      map-range'_alike (place_of env) _ count (address + first) first λ index _.
+        ap (place_of env)
+          let same : address + first + index ≡ address + (first + index) = omega in same
+
+  pub places_of_from_start : (address size : ℕ)
+      → places_of env address size ≡ map (λ index. place_of env (address + index)) (range' 0 size)
+  places_of_from_start address size = grind_qf only (places_of_by_index address 0 size)
+
+  pub Every-places_of : (Fact : PAddr → Type 0) (address size : ℕ)
+      → ((index : ℕ) → index < size → Fact (place_of env (address + index)))
+      → Every (places_of env address size) Fact
+  Every-places_of Fact address size holds = rw (places_of_from_start address size) (
+      Every-map Fact _ (range' 0 size)
+        λ index listed. holds index (omega (range'_bounds 0 size listed).1))
+
+  pub places_of_split : (address size count : ℕ)
+      → count ≤ size
+      → places_of env address count ++ places_of env (address + count) (size - count)
+        ≡ places_of env address size
+  places_of_split address size zero _ = grind_qf
+  places_of_split _ zero (suc count) too_many = absurd omega
+  places_of_split address (suc size) (suc count) fits =
+      grind_qf (places_of_split (suc address) size count omega)
+
+  -- Translation keeps the offset in a page, so a page's bytes stay together and stay aligned.
+  pub places_of_in_page : (address size : ℕ)
+      → address % 4096 + size ≤ 4096
+      → range' (place_of env address) size ≡ places_of env address size
+  places_of_in_page address size in_page = rw map-id at (
+      map-range'_alike (λ place. place) (place_of env) size (place_of env address) address
+        λ index inside.
+          let same_page : (address + index) / 4096 ≡ address / 4096 = omega in rw same_page omega)
+
+  pub places_of_aligned : (address : ℕ) {size : ℕ}
+      → IsLockable size
+      → address % size ≡ 0
+      → headD (places_of env address size) 0 % size ≡ 0
+  places_of_aligned _ one _ = omega
+  places_of_aligned _ _ is_aligned = omega

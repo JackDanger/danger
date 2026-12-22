@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linux emulates `int3`. It reads the instruction back from memory, and then raises SIGTRAP.
+
+from Prim.Native.Nat use ℕ, ◌/◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use Stay, Wp
+from Rattle.linux.specs.Lemmas.Follows.Group use calm
+from Rattle.linux.specs.Lemmas.Follows.Rules use unchanged, wp_bind, wp_demand, wp_get, wp_request
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Scene, Setup, allocator_of, ends_with, linux_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Pipe use from_numbers, sees_code
+from Rattle.linux.specs.Lemmas.Follows.Signals.Trap use wp_trap
+from Rattle.linux.specs.Lemmas.Follows.Space use IsLoading
+from Rattle.x86_processor.specs.Instruction use ReadsGate, has_byte
+from Rattle.x86_processor.specs.Lemmas.Text use byte_in_image
+from RattleBehavior.Behavior use overflowed
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+use X86.Base.Table
+from X86.State.Regs use UserRegs
+from X86.State.Translation use Access as PageAccess, AccessKind
+use X86.Std.BitVec
+from X86User.Linux.Kernel use pageFault, unpromised
+from X86User.Linux.Mm.Touch use residentSpace
+from X86User.Linux.Monad use pinRead
+from X86User.Linux.Signal.Fault use breakpoint
+use X86User.Linux.State
+from X86User.Machine.AddressSpace use Buffer, lookup
+from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
+from X86User.Machine.Kernel use Unpromised
+from X86User.Machine.KernelProg use KernelReq
+from X86User.Machine.UserConfig use idtBase
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {setup : Setup} {now : Scene setup} (scene : IsScene now) (address : Bits 64)
+    (access : PageAccess) (reads : ReadsGate address access) where
+  gate_is_unmapped : Table.get (State.space now.kernel) (toNat address / 4096) ≡ none
+  unfolding readsBreakpointGate inBreakpointGate idtBase Table.get Table.ofFn
+  gate_is_unmapped =
+      let no_page : Table.get now.kernel.pages (toNat address / 4096) ≡ none =
+        grind_qf only (scene.layout.is_low (toNat address / 4096), reads.0) in
+      rw no_page
+
+  pub gate_is_hidden :
+      (Table.get ((linux_of setup).space now.kernel) (toNat address / 4096) ≡ none)
+      × ((linux_of setup).unpromised now.kernel access.kind address ≡ Unpromised.emulated)
+  unfolding residentSpace unpromised readsBreakpointGate
+  gate_is_hidden =
+      let in_gate : inBreakpointGate address ≡ true = grind_qf only reads.0 in
+      (gate_is_unmapped, rw (reads.1, in_gate) (grind_qf only tt))
+
+abbrev opcode : UserRegs → Buffer
+opcode context = record { start = context.rip; size = 1; kind = AccessKind.read }
+
+mod _ {setup : Setup} {slot : ℕ} {Fails : ℕ → Stay setup → Type 0} (context : UserRegs)
+    (is_at : has_byte setup.loading.image (toNat context.rip) 0xcc ≡ true) where
+  wp_read_opcode : {Returns : List Byte → Stay setup → Type 0} {stay : Stay setup}
+      → IsLoading setup.loading
+      → sleeps_on stay.local.task ≡ none
+      → Returns [ ofNat 8 0xcc ] (record stay { pins = opcode context ∷ stay.pins })
+      → Wp slot Returns Fails (pinRead context.rip 1) stay
+  unfolding pinRead
+  wp_read_opcode {stay} loading awake returns =
+      let rip = toNat context.rip in
+      let code = byte_in_image setup.loading.image rip 0xcc is_at in
+      let is_constant = loading.image_is_constant rip (grind_qf only code) in
+      wp_request (KernelReq.pinRead (opcode context)) ((awake,
+          λ address inside.
+            let same : address ≡ rip = grind_qf only inside in
+            inl (refl, rw same (grind_qf only is_constant))),
+        λ _ sees bytes same.
+          let is_seen = sees_code sees rip 0xcc (grind_qf only code) in
+          let is_read : bytes ≡ [ ofNat 8 0xcc ] =
+            sym (from_numbers bytes) ∙ ap (map (ofNat 8)) (same ∙ λ i. [ is_seen i ]) in
+          (stay.local, unchanged sees, rw is_read returns))
+
+  pub wp_breakpoint :
+      {Returns : UserRegs → Stay setup → Type 0} {stay : Stay setup} (address : Bits 64)
+      (access : PageAccess)
+      → ReadsGate address access
+      → stay.local.mood ≡ calm
+      → sleeps_on stay.local.task ≡ none
+      → ends_with stay.local.task ≡ some overflowed
+      → Wp slot Returns Fails (pageFault (allocator_of setup) slot context address access) stay
+  unfolding pageFault lookup breakpoint BitVec.toNat BitVec.ofNat
+  wp_breakpoint address access reads is_calm awake asks = wp_bind _ _ (
+      wp_get λ now sees.
+        let loading = sees.scene.layout.is_loading in
+        let is_refused : lookup (State.space now.kernel) access.kind (toNat address) ≡ none =
+          rw (gate_is_unmapped sees.scene address access reads) in
+        rw (is_refused, reads.0)
+          (wp_bind _ _ (
+            wp_read_opcode loading awake (
+              wp_bind _ _ (
+                wp_read_opcode loading awake
+                  (wp_bind _ _ (wp_demand _ refl (wp_trap false _ _ _ is_calm awake asks))))))))

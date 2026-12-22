@@ -1,0 +1,164 @@
+use base::Span;
+
+const COPY: char = '\u{E000}';
+const REGION: char = '\u{E001}';
+const OPENED: char = '\u{E002}';
+const CLOSED: char = '\u{E003}';
+
+/// Where each part of a lowered `.dg` file came from: copies keep their text, and a rewritten form
+/// stands for its whole span.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct SourceMap {
+    copies: Vec<(u32, u32, u32)>,
+    regions: Vec<(u32, u32, u32, u32)>,
+}
+
+impl SourceMap {
+    /// For a text in which each edit, in order, replaced a stretch of the original with one of another
+    /// length. What was written stands for the edit's last stretch.
+    pub(crate) fn from_edits(
+        edits: &[(usize, usize, usize, (usize, usize))],
+        original_len: usize,
+    ) -> SourceMap {
+        let mut map = SourceMap::default();
+        let (mut original, mut lowered) = (0usize, 0usize);
+        for &(start, len, written, (shown_start, shown_len)) in edits {
+            let kept = start.saturating_sub(original);
+            if kept > 0 {
+                map.copies.push((lowered as u32, original as u32, kept as u32));
+            }
+            lowered += kept;
+            map.regions.push((lowered as u32, written as u32, shown_start as u32, shown_len as u32));
+            (original, lowered) = (start + len, lowered + written);
+        }
+        let rest = original_len.saturating_sub(original);
+        map.copies.push((lowered as u32, original as u32, rest as u32));
+        map
+    }
+
+    /// The span in the file as read that a span of the lowered text came from.
+    pub fn original(&self, span: Span) -> Option<Span> {
+        let start = span.start();
+        for &(lowered, original, len) in &self.copies {
+            if lowered <= start && start < lowered + len || start == lowered && len == 0 {
+                let offset = start - lowered;
+                let room = len - offset;
+                let kept = if span.len() < room { span.len() } else { room };
+                let from = original + offset;
+                if span.len() > room
+                    && let Some(last) = self.copied_at(start + span.len() - 1)
+                    && last >= from
+                {
+                    return Some(Span::new(from, last + 1 - from));
+                }
+                return Some(Span::new(from, kept));
+            }
+        }
+        let mut found: Option<(u32, u32, u32, u32)> = None;
+        for &region in &self.regions {
+            let (lowered, len, _, _) = region;
+            if lowered <= start && start < lowered + len {
+                found = match found {
+                    Some(known) if known.1 <= len => Some(known),
+                    _ => Some(region),
+                };
+            }
+        }
+        found.map(|(_, _, original, len)| Span::new(original, len))
+    }
+
+    /// Where a byte of the lowered text that some copy holds was read.
+    fn copied_at(&self, position: u32) -> Option<u32> {
+        for &(lowered, original, len) in &self.copies {
+            if lowered <= position && position < lowered + len {
+                return Some(original + position - lowered);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn has_markers(text: &str) -> bool {
+    text.chars().any(|it| it == COPY || it == REGION || it == OPENED || it == CLOSED)
+}
+
+pub(crate) fn copied(text: &str, original: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    out.push(COPY);
+    out.push_str(format!("{original}").as_str());
+    out.push(OPENED);
+    out.push_str(text);
+    out.push(CLOSED);
+    out
+}
+
+pub(crate) fn region(generated: &str, original: usize, len: usize) -> String {
+    let mut out = String::with_capacity(generated.len() + 24);
+    out.push(REGION);
+    out.push_str(format!("{original}").as_str());
+    out.push(',');
+    out.push_str(format!("{len}").as_str());
+    out.push(OPENED);
+    out.push_str(generated);
+    out.push(CLOSED);
+    out
+}
+
+#[derive(Drop)]
+enum Open {
+    Copy { lowered: usize, original: u32 },
+    Region { lowered: usize, original: u32, len: u32 },
+}
+
+pub(crate) fn stripped(marked: &str) -> (String, SourceMap) {
+    let mut out = String::with_capacity(marked.len());
+    let mut map = SourceMap::default();
+    let mut open: Vec<Open> = Vec::new();
+    let mut header: Option<(char, String)> = None;
+    for character in marked.chars() {
+        if let Some((kind, mut words)) = header.take() {
+            if character != OPENED {
+                words.push(character);
+                header = Some((kind, words));
+                continue;
+            }
+            let (original, len) = numbers(words.as_str());
+            let lowered = out.len();
+            if kind == COPY {
+                open.push(Open::Copy { lowered, original });
+            } else {
+                open.push(Open::Region { lowered, original, len });
+            }
+            continue;
+        }
+        if character == COPY || character == REGION {
+            header = Some((character, String::new()));
+        } else if character == CLOSED {
+            match open.pop() {
+                Some(Open::Copy { lowered, original }) => {
+                    map.copies.push((lowered as u32, original, (out.len() - lowered) as u32));
+                }
+                Some(Open::Region { lowered, original, len }) => {
+                    map.regions.push((lowered as u32, (out.len() - lowered) as u32, original, len));
+                }
+                None => {}
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    (out, map)
+}
+
+fn numbers(words: &str) -> (u32, u32) {
+    let mut found = [0u32; 2];
+    let mut at = 0;
+    for character in words.chars() {
+        if character == ',' {
+            at = 1;
+        } else if let Some(digit) = character.to_digit(10) {
+            found[at] = found[at].saturating_mul(10).saturating_add(digit);
+        }
+    }
+    (found[0], found[1])
+}

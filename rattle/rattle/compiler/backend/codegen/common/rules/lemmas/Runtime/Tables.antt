@@ -1,0 +1,343 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading the cache of tables, and calling the routines that fill it. MIR stands still.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, load_cong
+from Rattle.assembler.specs.Machine use load
+from Rattle.o3_interface.specs.Boundary use CanAccess, IsAfter, IsAt, IsReadyFor
+from Rattle.o3_interface.specs.Frame use CpuOf, is_spill, processor_of
+from Rattle.o3_interface.specs.Lowered use
+    GoesOn, IsFrom, MirState, Points, Soon, beside, may_read, mir_of
+from Rattle.o3_interface.specs.Names use atomic, atomic_load, is_jump
+from Rattle.o3_refinement.specs.Lemmas.Traps use only_jumps_stop
+from Rattle.o3_rules.specs.Lemmas.Runtime.Routines use
+    IsSentToTable, IsWaiting, KeepsBlocks, Resumes, ResumesWith, by_keeping_routine,
+    passed_by_tables, still_waiting, taken_is_shown, world
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Ends, Goes, IsLaidOut, IsOwn, Passed, setting
+from Rattle.o3_tracking.specs.Tracks use Halts
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes, Junk, call
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rcx, Rdi, Rdx, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use TableRoutine
+from Rattle.x64_refinement.specs.Internal.TableRuntime use
+    IsInCall, WaitsToBuild, asker_for, routine_for
+from Rattle.x64_refinement.specs.Lemmas.Activation use updates_extend
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Frames use call_frame
+use RattleFunction.Processor as Processors
+from RattleFunction.Processor use in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Slots
+from RattleFunction.Simulation use Reaches, State, TablesGrow, is_cache_word
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleMachine.Thread use Thread
+from RattleTables.Executable use Executable, IsSharedWord
+from RattleTables.Queries use IsAnswer, MayAsk, Query
+from RattleTables.Reads use AreTables, IsAwaited, first_slot, vtable_part
+from RattleTables.Stored use Tables
+from RattleTables.Table use or_zero
+from RattleTables.View use Extends, View
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, false≢true, or-false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub load_le-load : (size address : ℕ) (bytes : Bytes)
+    → AreBytes bytes
+    → load_bytes bytes size address ≡ load size address bytes
+unfolding load load_bytes
+load_le-load zero _ _ _ = omega
+load_le-load (suc size) address bytes are_bytes =
+    let next : suc address ≡ address + 1 = omega in
+    omega only (are_bytes address, load_le-load size (address + 1) bytes are_bytes,
+      ap (load_bytes bytes size) next)
+
+byte_of_load : (size address i : ℕ) (bytes : Bytes)
+    → AreBytes bytes
+    → i < size
+    → word_bytes (load_bytes bytes size address) i ≡ bytes (address + i)
+byte_of_load size address i bytes are_bytes inside =
+    ap (λ it. word_bytes it i) (load_le-load size address bytes are_bytes)
+    ∙ word_bytes-load size address i bytes inside
+    ∙ omega only (are_bytes (address + i))
+
+store_le-load_le : (size address : ℕ) (bytes : Bytes)
+    → AreBytes bytes
+    → (it : ℕ) → store_bytes bytes size address (load_bytes bytes size address) it ≡ bytes it
+unfolding store_bytes
+store_le-load_le size address bytes are_bytes it =
+    let stored = word_bytes (load_bytes bytes size address) (it - address) in
+    by_test (leb address it && ltb it (address + size))
+      (λ inside.
+        ap (λ b. cond b stored (bytes it)) inside
+        ∙ byte_of_load size address (it - address) bytes are_bytes (grind_qf only inside)
+        ∙ ap bytes (grind_qf only inside))
+      (ap λ b. cond b stored (bytes it))
+
+pub first_registers : (words : List ℕ)
+    → length words ≤ 4
+    → length words ≡ length (take (length words) [ Rdi, Rsi, Rdx, Rcx ])
+first_registers [] _ = refl
+first_registers [ _ ] _ = refl
+first_registers [ _, _ ] _ = refl
+first_registers [ _, _, _ ] _ = refl
+first_registers [ _, _, _, _ ] _ = refl
+first_registers (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) never = absurd (omega only never)
+
+take-map : (f : Register → ℕ) (count : ℕ) (registers : List Register)
+    → take count (map f registers) ≡ map f (take count registers)
+take-map _ zero _ = refl
+take-map _ (suc _) [] = refl
+take-map f (suc count) (first ∷ rest) = ap (λ more. f first ∷ more) (take-map f count rest)
+
+second_taken :
+    (count a b : ℕ) (rest : List ℕ) → 2 ≤ count → b ≡ get_or (take count (a ∷ b ∷ rest)) 1 0
+second_taken zero _ _ _ never = absurd (omega only never)
+second_taken (suc zero) _ _ _ never = absurd (omega only never)
+second_taken (suc (suc _)) _ _ _ _ = refl
+
+pub still_awaited : {executable : Executable} {old new : View} {address : ℕ}
+    → Extends old new
+    → IsAwaited executable old address
+    → IsAwaited executable new address
+still_awaited grows (first_slot own table needs found has_needs has_steps same) =
+    first_slot own table needs (grows.table_at _ _ found) has_needs has_steps same
+still_awaited grows (vtable_part own witness impl index found is_impl inside same) =
+    vtable_part own witness impl index (grows.table_at _ _ found) is_impl inside same
+
+-- What the cache's bytes look like to a thread that reads one of its words.
+mod _ (this : Activation) (now : MirState) (cpu : CpuOf this.scene) (tables : Tables)
+    (well_formed : IsWellFormed (setting this) now.memory cpu.bytes) where
+  abbrev seen : Bytes
+  seen address =
+      cond (in_cache (setting this).image address)
+        (this.scene.host.linking.growth.bytes tables address) (cpu.bytes address)
+
+  seen_are_bytes : AreBytes (this.scene.host.linking.growth.bytes tables) → AreBytes seen
+  seen_are_bytes are_bytes address =
+      by_test (in_cache (setting this).image address) (λ inside. rw inside (are_bytes address))
+        λ outside. rw outside (well_formed.has_bytes address)
+
+  seen_outside : (address : ℕ)
+      → in_range (setting this).stack address || any (has_byte address) now.memory ≡ true
+      → seen address ≡ cpu.bytes address
+  seen_outside address elsewhere =
+      by_test (in_cache (setting this).image address)
+        (λ inside. absurd (
+          grind_qf only (elsewhere, well_formed.cache_is_apart address inside,
+            well_formed.image_is_apart address (grind_qf only inside))))
+        λ outside. rw outside
+
+  seen_word : (address : ℕ)
+      → AreBytes seen
+      → ((i : ℕ) → i < 8 → in_cache (setting this).image (address + i) ≡ true)
+      → load_bytes seen 8 address ≡ load 8 address (this.scene.host.linking.growth.bytes tables)
+  seen_word address are_bytes inside =
+      load_le-load 8 address seen are_bytes
+      ∙ load_cong 8 address address (this.scene.host.linking.growth.bytes tables) seen
+          λ i is_small. rw (inside i is_small)
+
+is_cached : (this : Activation) (address : ℕ)
+    → IsSharedWord this.scene.host.linking.executable address
+    → is_cache_word (setting this).image (Processors.reads (range address 8)) ≡ true
+is_cached this _ (aligned, inl inside) =
+    grind_qf only (aligned, rw this.scene.host.has_table_runtime.data_agree.has_cache at inside)
+is_cached this _ (aligned, inr inside) =
+    grind_qf only
+      (aligned, rw this.scene.host.has_table_runtime.data_agree.has_shortcut_words at inside)
+
+mod _ (this : Activation) (points : Points this.mid) (mir : Bool) (now : MirState) (bytes : Bytes)
+    (slots : Slots) (number : ℕ) (words : List ℕ) (next : List ℕ → Junk → this.mid.S) where
+  -- Another thread may be filling the word, so this is no plain load.
+  pub by_reading_cache :
+      let address = get_or words 0 0 in
+      (this.scene.names.callee number).action ≡ atomic atomic_load 8
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → IsInCall now.frames
+      → IsAwaited this.scene.host.linking.executable now.tables.view address
+      → Resumes this points mir now bytes slots number words next (λ tables results.
+        AreTables this.scene.host.linking.executable tables.view
+        × (results ≡ [ or_zero (tables.view.word address) ]))
+      → Ends this points mir now bytes (call number words next)
+  by_reading_cache is_action laid_out agrees running awaited rest =
+      let address = get_or words 0 0 in
+      let shows = this.scene.host.has_table_runtime.data_agree in
+      let callee = this.scene.names.callee number in
+      let executable = this.scene.host.linking.executable in
+      let Back : List ℕ → State (processor_of this.scene) → Type 0 = λ results later.
+        IsWaiting now (mir_of this.scene later)
+        × (AreTables executable later.tables.view
+            × (results ≡ [ or_zero (later.tables.view.word address) ]))
+        × AreWords results
+        × Passed this slots (λ _. false) now bytes (mir_of this.scene later) later.cpu.bytes
+        × KeepsBlocks now bytes later.cpu.bytes in
+      Halts.calls false (λ ready. ready ≡ now) Back
+        (λ jumps. absurd (false≢true (sym (ap is_jump is_action) ∙ jumps)))
+        (λ _ _ _. Reaches.arrives (refl, (refl, laid_out.spills_are_private,
+          subst⁻¹
+            (λ action. IsReadyFor this.frame callee words action (may_read this.scene now) bytes)
+            is_action tt)))
+        (λ _ cpu count same at_call.
+          subst⁻¹
+            (λ ready.
+              Soon this.scene (GoesOn this.frame number words Back ready cpu false)
+                (beside this.scene ready cpu count))
+            same
+            (Reaches.assumes λ valid.
+              let is_shared = shows.awaited_is_shared now.tables address valid.1 awaited in
+              let is_word = is_cached this address is_shared in
+              let inside : (i : ℕ) → i < 8 → in_cache (setting this).image (address + i) ≡ true =
+                λ _ small. grind_qf only (is_word, small) in
+              let Grown = TablesGrow (processor_of this.scene) (setting this) now.tables in
+              let are_bytes = λ (tables : Tables) (grown : Grown tables).
+                seen_are_bytes this now cpu tables valid.0 λ it. shows.are_bytes tables it in
+              let is_at =
+                subst (λ it. IsAt this.frame callee words it bytes cpu) is_action at_call.1 in
+              let kept =
+                λ (tables : Tables) (it : ℕ) (_ : 0 ≤ it) (spilled : is_spill this.frame it ≡ true).
+                  seen_outside this now cpu tables valid.0 it (grind_qf only spilled) in
+              let last = inside 7 (omega only) in
+              let can_access : CanAccess this.frame callee words 8 = record {
+                is_aligned = is_shared.0;
+                has_no_spill = λ it low high.
+                    let same_place : address + (it - address) ≡ it = omega only low in
+                    let is_cached : in_cache (setting this).image it ≡ true =
+                      ap (in_cache (setting this).image) (sym same_place)
+                      ∙ inside (it - address) (omega only (low, high)) in
+                    grind_qf only (valid.0.image_is_apart it (grind_qf only is_cached));
+                is_low = omega only (valid.0.is_mapped (address + 7) (grind_qf only last)).1;
+              } in
+              let runs = λ (tables : Tables) (grown : Grown tables).
+                is_at (seen this now cpu tables valid.0) (kept tables) (are_bytes tables grown)
+                  can_access in
+              let unchanged =
+                λ (tables : Tables) (grown : Grown tables) (stepped : CpuOf this.scene)
+                    (went : this.scene.host.chip.Step (setting this).image
+                      (Processors.atomic (Processors.reads (range address 8)))
+                      (record cpu { bytes = seen this now cpu tables valid.0 }) stepped)
+                    (it : ℕ).
+                  (runs tables grown).1 stepped went it
+                  ∙ store_le-load_le 8 address (seen this now cpu tables valid.0)
+                      (are_bytes tables grown) it in
+              Reaches.by_cache {access = Processors.reads (range address 8)} {callee = running.0}
+                running.1 is_word running.2 (λ tables _. tables)
+                (λ tables grown. (inl refl, ((runs tables grown).0,
+                  λ stepped went it cached. unchanged tables grown stepped went it ∙ rw cached)))
+                λ tables stepped grown went. Reaches.assumes λ still.
+                  let cache = this.scene.host.has_table_runtime.data_agree.are_tables _ still.1 in
+                  let n = or_zero (tables.view.word address) in
+                  let is_word_now =
+                    shows.awaited_word tables address still.1
+                      (still_awaited (updates_extend this.scene.host _ _ grown).0 awaited) in
+                  let small : AreWords [ n ] = elim [
+                    | zero ↦ omega only (is_word_now,
+                        load-lt 8 address (this.scene.host.linking.growth.bytes tables))
+                    | suc _ ↦ omega
+                  ] in
+                  Reaches.arrives (
+                    inl (λ never. absurd (false≢true never), ([ n ], small,
+                      subst⁻¹ (IsAfter this.frame callee words cpu [ n ] stepped) is_action
+                        (record {
+                          can_access = can_access;
+                          seen = seen this now cpu tables valid.0;
+                          are_bytes = are_bytes tables grown;
+                          stepped = stepped;
+                          kept_before = kept tables;
+                          step = went;
+                          has_results =
+                              ap (λ it. [ it ])
+                                (sym (
+                                  seen_word this now cpu tables valid.0 address
+                                    (are_bytes tables grown) inside
+                                  ∙ is_word_now));
+                          same_registers = refl;
+                          kept_after = λ _ _ _. refl;
+                        }),
+                      laid_out.spills_are_private, (still_waiting now tables now.steps,
+                      (cache, refl), small,
+                      passed_by_tables this cpu.bytes stepped.bytes tables now.steps laid_out agrees
+                        at_call.0 valid.0 still.0 still.2 grown
+                        (λ it taken.
+                          unchanged tables grown stepped went it
+                          ∙ seen_outside this now cpu tables valid.0 it (grind_qf only taken))
+                        λ it hidden _.
+                          unchanged tables grown stepped went it
+                          ∙ seen_outside this now cpu tables valid.0 it (grind_qf only hidden),
+                      λ it taken.
+                        unchanged tables grown stepped went it
+                        ∙ seen_outside this now cpu tables valid.0 it (grind_qf only taken)
+                        ∙ at_call.0 it (taken_is_shown this laid_out it taken)))))))
+        (λ _ _ _ _ stopped. absurd (only_jumps_stop stopped (ap is_jump is_action)))
+        λ results later (waits, given, small, has_passed, keeps).
+          subst⁻¹
+            (λ moved.
+              Goes this points moved true (mir_of this.scene later)
+                (IsFrom (next results) later.cpu.bytes))
+            (or-false mir)
+            (rest (mir_of this.scene later) results later.cpu.bytes waits given small has_passed
+              keeps)
+
+  pub by_query :
+      (query : Query) (routine : TableRoutine) (given : List ℕ) (index : ℕ) (word : ℕ → Option ℕ)
+      (builds : Bool) (later : Thread)
+      → routine_for query ≡ some routine
+      → 2 ≤ length given
+      → IsSentToTable
+          (this.scene.names.callee number)
+          routine words
+          (take (length given) [ Rdi, Rsi, Rdx, Rcx ])
+          given
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → get_elem? now.frames index ≡ some call_frame
+      → WaitsToBuild builds now.thread later
+      → ((address n : ℕ)
+          → word address ≡ some n
+          → ((i : ℕ) → i < 8 → IsOwn this now (address + i)) × (load 8 address bytes ≡ n))
+      → ((a b c d : ℕ)
+          → take (length given) [ a, b, c, d ] ≡ given
+          → MayAsk this.scene.host.linking.executable now.tables.view
+              (asker_for word builds later)
+              query a b c d)
+      → ResumesWith this points mir now bytes slots number words next [ Rax ] (λ tables results.
+        (result : ℕ) × (results ≡ [ result ])
+        × IsAnswer this.scene.host.linking.executable tables.view query (get_or given 1 0) result)
+      → Ends this points mir now bytes (call number words next)
+  by_query query routine given index word builds later is_for has_count is_sent laid_out agrees
+        is_running waits has_word may_ask =
+      by_keeping_routine this points mir now bytes slots number words next routine
+        (take (length given) [ Rdi, Rsi, Rdx, Rcx ]) [ Rax ] given _ is_sent laid_out agrees
+        λ goal s entered finish.
+          let executable = this.scene.host.linking.executable in
+          let are_given : take (length given) (map s.register [ Rdi, Rsi, Rdx, Rcx ]) ≡ given =
+            take-map s.register (length given) [ Rdi, Rsi, Rdx, Rcx ] ∙ entered.has_words in
+          this.scene.host.has_table_runtime.answers goal
+            (world this points mir now bytes slots number words next now.tables) _ s query routine
+            word entered.is_called (this.site.callee, index, is_running) is_for builds later waits
+            (λ address n found.
+              let (own, value) = has_word address n found in
+              let first = own 0 (omega only) in
+              (omega only
+                  (entered.is_below (address + 0) (grind_qf only first.is_hidden) first.is_seen),
+                λ it low high.
+                  let place : address + (it - address) ≡ it = omega only low in
+                  ap (is_private (setting this) now.memory) (sym place)
+                  ∙ (own (it - address) (omega only (low, high))).is_hidden,
+                load_cong 8 address address bytes s.bytes (λ i is_inside.
+                    ap (λ b. b % 256) (entered.shows (address + i) (own i is_inside).is_seen))
+                  ∙ value))
+            (may_ask (s.register Rdi) (s.register Rsi) (s.register Rdx) (s.register Rcx) are_given)
+            λ tables t answer. finish tables t (t.register Rax, refl,
+              subst (λ second. IsAnswer executable tables.view query second (t.register Rax))
+                (second_taken (length given) _ _ _ has_count ∙ ap (λ it. get_or it 1 0) are_given)
+                answer)

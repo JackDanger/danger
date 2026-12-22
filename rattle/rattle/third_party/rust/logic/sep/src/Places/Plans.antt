@@ -1,0 +1,512 @@
+-- Modified by Anthropic, 2026-12-21
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the rules for a layout ensure, beyond what `is_usable` says: every variant with values can
+-- be written, the tag is aligned, and the alignment is one of the parts'.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Plan, best_plan, case_of, cases_align, cases_from, discriminants, fits_in,
+    has_no_values, in_memory, largest, last_best, overlaid_plan, present, round_up, smallest,
+    tag_size, takes_no_room, takes_the_end, with_no_tag, with_payloads_after, with_tag_in_front,
+    with_tag_in_niche
+from RattleLanguage.Layout.Scalars use Niche, niche, no_niche
+from RattleLanguage.Options use all, bind, find, is_some, only_if, traverse, without
+from RattleLanguage.Proofs.Options use All, all_at, find_found, index_in_bounds, traverse_found
+from RattleLanguage.Syntax use Form, IntTy, Repr, c_payloads, overlaid, rust
+from RattleLanguage.Target use Target, int_align
+from RattleLanguage.Value use width
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleSep.Places.Alignments use
+    align_1, align_2, align_4, align_8, either_number, int_alignment
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IfAny : {A : Type 0} → (A → Type 0) → Option A → Type 0
+IfAny P (some a) = P a
+IfAny P none = Unit {0}
+
+pub if_bound : {A B : Type 0} (P : B → Type 0) (o : Option A) (f : A → Option B)
+    → ((a : A) → o ≡ some a → IfAny P (f a))
+    → IfAny P (bind o f)
+if_bound P (some a) f h = h a refl
+if_bound P none f h = tt
+
+pub if_only : {A : Type 0} (P : A → Type 0) (b : Bool) (o : Option A)
+    → (b ≡ true → IfAny P o)
+    → IfAny P (cond b o none)
+if_only P true o h = h refl
+if_only P false o h = tt
+
+pub if_found : {A : Type 0} {o : Option A} {a : A} (P : A → Type 0) → o ≡ some a → IfAny P o → P a
+if_found P e = subst (IfAny P) e
+
+pub either_way {ℓ κ} : {A : Type ℓ} (P : A → Type κ) (b : Bool) (x y : A)
+    → (b ≡ true → P x)
+    → (b ≡ false → P y)
+    → P (cond b x y)
+either_way P true x y p q = p refl
+either_way P false x y p q = q refl
+
+-- ---- Lists
+
+pub larger_of : (P : ℕ → Type 0) (a b : ℕ) → P a → P b → P (max a b)
+larger_of P a b p q = either_number P a b (λ _. p) λ _. q
+
+pub smaller_of : (P : ℕ → Type 0) (a b : ℕ) → P a → P b → P (min a b)
+smaller_of P a b p q =
+    let which : (a ≡ min a b) ⊎ (b ≡ min a b) = omega in
+    elim which [ inl e ↦ subst P e p | inr e ↦ subst P e q ]
+
+mod _ {A : Type 0} where
+  abbrev pub Has : List A → A → Type 0
+  Has list a = (index : ℕ) × (get_elem? list index ≡ some a)
+
+  largest_of : (P : ℕ → Type 0) (f : A → ℕ) (list : List A) (least : ℕ)
+      → P least
+      → All (λ a. P (f a)) list
+      → P (max least (largest f list))
+  largest_of P _ [] least p _ = subst P omega p
+  largest_of P f (first ∷ rest) least p each =
+      subst P omega
+        (largest_of P f rest (max least (f first)) (larger_of P least (f first) p each.0) each.1)
+
+  smallest_of : (P : ℕ → Type 0) (f : A → ℕ) (most : ℕ)
+      → P most
+      → (list : List A) → All (λ a. P (f a)) list
+      → P (smallest f most list)
+  smallest_of _ _ _ p [] _ = p
+  smallest_of P f most p (first ∷ rest) each =
+      smaller_of P (f first) (smallest f most rest) each.0 (smallest_of P f most p rest each.1)
+
+  all_without :
+      (P : A → Type 0) (test : A → Bool) (list : List A) → All P list → All P (without test list)
+  all_without _ _ [] _ = tt
+  all_without P test (first ∷ rest) each =
+      let kept = all_without P test rest each.1 in
+      either_way (All P) (test first) (without test rest) (first ∷ without test rest) (λ _. kept)
+        λ _. (each.0, kept)
+
+  pub all_weaken :
+      (P Q : A → Type 0) → ((a : A) → P a → Q a) → (list : List A) → All P list → All Q list
+  all_weaken _ _ _ [] _ = tt
+  all_weaken P Q implies (first ∷ rest) each =
+      (implies first each.0, all_weaken P Q implies rest each.1)
+
+  still_has : (test : A → Bool) (a : A)
+      → test a ≡ false
+      → (list : List A) (index : ℕ) → get_elem? list index ≡ some a
+      → Has (without test list) a
+  still_has _ _ _ [] _ e = absurd cc
+  still_has test a fails (first ∷ rest) zero e =
+      either_way (λ list. Has list a) (test first) (without test rest) (first ∷ without test rest)
+        (λ passes. let clash = sym passes ∙ ap test (some-injective first a e) ∙ fails in absurd cc)
+        λ _. (0, e)
+  still_has test a fails (first ∷ rest) (suc index) e =
+      let later = still_has test a fails rest index e in
+      either_way (λ list. Has list a) (test first) (without test rest) (first ∷ without test rest)
+        (λ _. later) λ _. (suc later.0, later.1)
+
+  between : (f : A → ℕ) (most : ℕ) (a : A) (list : List A) (index : ℕ)
+      → get_elem? list index ≡ some a
+      → (smallest (λ n. n) most (map f list) ≤ f a) × (f a ≤ largest (λ n. n) (map f list))
+  between _ _ _ [] _ e = absurd cc
+  between f _ a (first ∷ _) zero e = omega only (ap f (some-injective first a e))
+  between f most a (_ ∷ rest) (suc index) e = omega only (between f most a rest index e)
+
+  the_first : (a : A) (list : List A) (index : ℕ)
+      → length list ≤ 1
+      → get_elem? list index ≡ some a
+      → get_elem? list 0 ≡ some a
+  the_first _ _ zero _ e = e
+  the_first a list (suc index) short e =
+      absurd (omega only (short, index_in_bounds list (suc index) a e))
+
+  best_of :
+      (P : A → Type 0) (score : A → ℕ) (list : List A) → All P list → IfAny P (last_best score list)
+  best_of _ _ [] _ = tt
+  best_of P score (first ∷ rest) each =
+      (elim (last_best score rest)
+          as (λ o.
+            IfAny P o
+            → IfAny P (elim o as (λ _. Option A) [
+              | some later ↦ some (cond (ltb (score later) (score first)) first later)
+              | none ↦ some first
+            ])) [
+              | some later ↦ λ p.
+                  either_way P (ltb (score later) (score first)) first later (λ _. each.0) λ _. p
+              | none ↦ λ _. each.0
+            ])
+        (best_of P score rest each.1)
+
+-- ---- Cases
+
+pub case_at : (repr : Repr) (variants : List (List Extent)) (first k : ℕ) (extents : List Extent)
+    → get_elem? variants k ≡ some extents
+    → (index : ℕ) × (index ≡ first + k)
+      × (get_elem? (cases_from repr first variants) k ≡ some (case_of repr index extents))
+case_at _ [] _ _ _ e = absurd cc
+case_at repr (own ∷ _) first zero extents e =
+    (first, omega, λ j. some (case_of repr first (some-injective own extents e j)))
+case_at repr (_ ∷ rest) first (suc k) extents e =
+    let it = case_at repr rest (first + 1) k extents e in (it.0, omega only it.1, it.2)
+
+pub cases_numbered : (repr : Repr) (count : ℕ) (variants : List (List Extent)) (first : ℕ)
+    → first + length variants ≤ count
+    → All (λ (case : Case). case.index < count) (cases_from repr first variants)
+cases_numbered _ _ [] _ _ = tt
+cases_numbered repr count (_ ∷ rest) first h =
+    (omega only h, cases_numbered repr count rest (first + 1) (omega only h))
+
+mod _ (P : ℕ → Type 0) (repr : Repr) (one : P 1) (asked : P repr.align) where
+  each_align : (variants : List (List Extent)) (first : ℕ)
+      → All (All λ (extent : Extent). P extent.align) variants
+      → All (λ (case : Case). P case.align) (cases_from repr first variants)
+  each_align [] _ _ = tt
+  each_align (own ∷ rest) first each =
+      (largest_of P (λ (extent : Extent). extent.align) own (max 1 repr.align)
+          (larger_of P 1 repr.align one asked) each.0,
+        each_align rest (first + 1) each.1)
+
+  pub cases_align_of : (target : Target) (variants : List (List Extent))
+      → All (All λ (extent : Extent). P extent.align) variants
+      → P (cases_align target (cases_from repr 0 variants))
+  cases_align_of _ variants each =
+      largest_of P (λ (case : Case). case.align) (cases_from repr 0 variants) 1 one
+        (each_align variants 0 each)
+
+-- ---- Plans
+
+pub int_small : (ty : IntTy) → (1 ≤ width ty / 8) × (width ty / 8 ≤ 16)
+int_small IntTy.u8 = omega
+int_small _ = omega
+
+-- Every case's index is below `count`.
+mod _ (target : Target) (cases : List Case) (count : ℕ) where
+  pub data TagKind (plan : Plan) : Type 0 where
+    no_tag :
+        plan.tag ≡ range 0 0
+        → ((case : Case) → plan.tag_of case ≡ none)
+        → cases_align target cases ≡ plan.align
+        → (no_niche ≡ plan.niche) ⊎ ((host : ℕ) × (host < count) × (plan.untagged ≡ some host))
+        → TagKind plan
+    in_front : (size : ℕ)
+        → (1 ≤ size) × (size ≤ 16)
+        → plan.tag ≡ plan.niche.bytes
+        → range 0 size ≡ plan.niche.bytes
+        → max (int_align target size) (cases_align target cases) ≡ plan.align
+        → (All
+              (λ (case : Case). All (λ (extent : Extent). IsAlignment extent.align) case.extents)
+              cases
+            → IsAlignment size)
+        → TagKind plan
+    in_a_niche :
+        plan.tag ≡ plan.niche.bytes
+        → cases_align target cases ≡ plan.align
+        → (host : ℕ) × (host < count) × (plan.untagged ≡ some host)
+        → TagKind plan
+
+  pub record GoodPlan (plan : Plan) : Type 0 where
+    pub kind : TagKind plan
+    pub writes : (case : Case)
+        → Has cases case
+        → has_no_values case ≡ false
+        → (is_some (plan.tag_of case) ≡ true) ⊎ (plan.untagged ≡ some case.index)
+
+  abbrev is_absent : Case → Bool
+  is_absent case = has_no_values case && all takes_no_room case.extents
+
+  is_present :
+      (case : Case) → Has cases case → has_no_values case ≡ false → Has (present cases) case
+  is_present case has inhabited =
+      still_has is_absent case (ap (λ b. b && all takes_no_room case.extents) inhabited) cases has.0
+        has.1
+
+  in_memory_all : (P : Extent → Type 0) (case : Case) → All P case.extents → All P (in_memory case)
+  in_memory_all P case each =
+      (elim (traverse (get_elem? case.extents) case.order)
+          as (λ o.
+            ((list : List Extent) → o ≡ some list → All P list)
+            → All P (elim o as (λ _. List Extent) [
+              | some (first ∷ rest) ↦ first ∷ rest
+              | _ ↦ case.extents
+            ])) [ some (first ∷ rest) ↦ λ h. h (first ∷ rest) refl | _ ↦ λ _. each ])
+        (traverse_found P (get_elem? case.extents)
+          (λ index extent. all_at P case.extents index extent each) case.order)
+
+  -- A tag's size is 1, 2, 4 or 8, or a field's alignment that lies between those.
+  tag_size_of : (P Q : ℕ → Type 0)
+      → P 1
+      → P 2
+      → P 4
+      → P 8
+      → Q 32
+      → ((narrowest room : ℕ) → P narrowest → Q room → P (max narrowest (min room 8)))
+      → All (λ (case : Case). All (λ (extent : Extent). Q extent.align) case.extents) cases
+      → P (tag_size target cases)
+  tag_size_of P Q one two four eight most widened each =
+      let takes_room = λ (extent : Extent). not (takes_no_room extent) in
+      let align_of =
+        λ (o : Option Extent). elim o as (λ _. ℕ) [ some extent ↦ extent.align | none ↦ 32 ] in
+      let first_align = λ (case : Case). align_of (find takes_room (in_memory case)) in
+      let room = smallest first_align 32 cases in
+      let too_narrow = λ (size : ℕ). not (fits_in size (discriminants target cases)) in
+      let narrowest = smallest (λ size. size) 8 (without too_narrow [ 1, 2, 4 ]) in
+      let narrow =
+        smallest_of P (λ size. size) 8 eight (without too_narrow [ 1, 2, 4 ])
+          (all_without P too_narrow [ 1, 2, 4 ] (one, (two, (four, tt)))) in
+      let roomy = smallest_of Q first_align 32 most cases (
+        all_weaken _ (λ case. Q (first_align case))
+          (λ case own.
+            (elim (find takes_room (in_memory case))
+                as (λ o. find takes_room (in_memory case) ≡ o → Q (align_of o)) [
+                  | some extent ↦ λ e.
+                      (find_found (λ (it : Extent). Q it.align) takes_room (in_memory case) extent
+                        (in_memory_all (λ it. Q it.align) case own) e).0
+                  | none ↦ λ _. most
+                ])
+              refl)
+          cases each) in
+      either_way P (leb room 16 && eqb (int_align target room) room) (max narrowest (min room 8))
+        narrowest (λ _. widened narrowest room narrow roomy) λ _. narrow
+
+  all_anyway : {A : Type 0} (P : A → Type 0) → ((a : A) → P a) → (list : List A) → All P list
+  all_anyway _ _ [] = tt
+  all_anyway P h (first ∷ rest) = (h first, all_anyway P h rest)
+
+  front_is_good : (size : ℕ)
+      → (1 ≤ size) × (size ≤ 16)
+      → (All
+            (λ (case : Case). All (λ (extent : Extent). IsAlignment extent.align) case.extents)
+            cases
+          → IsAlignment size)
+      → GoodPlan (with_tag_in_front target cases size)
+  front_is_good size bounds aligned = record {
+    kind = in_front size bounds refl refl refl aligned;
+    writes = λ case _ inhabited.
+        inl (ap (λ b. is_some (only_if (not b) (modulo case.discriminant (256 ^ size)))) inhabited);
+  }
+
+  mod _ (numbered : All (λ (case : Case). case.index < count) cases) where
+    no_tag_is_good : length (present cases) ≤ 1 → GoodPlan (with_no_tag target cases)
+    no_tag_is_good short = record {
+      kind =
+          no_tag refl (λ _. refl) refl
+            ((elim (get_elem? (present cases) 0)
+                as (λ o.
+                  get_elem? (present cases) 0 ≡ o
+                  → (no_niche ≡ elim o as (λ _. Niche) [ some case ↦ case.niche | none ↦ no_niche ])
+                    ⊎ ((host : ℕ) × (host < count)
+                        × (bind o (λ (case : Case). some case.index) ≡ some host))) [
+                          | some case ↦ λ e. inr (case.index,
+                              all_at (λ (it : Case). it.index < count) (present cases) 0 case
+                                (all_without _ is_absent cases numbered) e,
+                              refl)
+                          | none ↦ λ _. inl refl
+                        ])
+              refl);
+      writes = λ case has inhabited.
+          let it = is_present case has inhabited in
+          inr (
+            ap (λ o. bind {B = ℕ} o λ (only : Case). some only.index)
+              (the_first case (present cases) it.0 short it.1));
+    }
+
+    guest_in_range : (host case : Case)
+        → Has cases case
+        → has_no_values case ≡ false
+        → eqb case.index host.index ≡ false
+        → let guests =
+            map
+              (λ (it : Case). it.index)
+              (without (λ (it : Case). eqb it.index host.index) (present cases)) in
+          let lowest = smallest (λ n. n) (length cases) guests in
+          in_range (range lowest (largest (λ n. n) guests + 1 - lowest)) case.index ≡ true
+    guest_in_range host case has inhabited is_guest =
+        let is_host = λ (it : Case). eqb it.index host.index in
+        let here = is_present case has inhabited in
+        let guest = still_has is_host case is_guest (present cases) here.0 here.1 in
+        let (low, high) =
+          between (λ (it : Case). it.index) (length cases) case (without is_host (present cases))
+            guest.0 guest.1 in
+        grind_qf only (low, high)
+
+    host_or_guest : (index host tag : ℕ) (inside is_host : Bool)
+        → eqb index host ≡ is_host
+        → (is_host ≡ false → inside ≡ true)
+        → (is_some (only_if (inside && not is_host) tag) ≡ true)
+          ⊎ ◌≡◌ {A = Option ℕ} (some host) (some index)
+    host_or_guest _ _ _ _ true e _ = inr (ap some (grind_qf only e))
+    host_or_guest _ _ tag _ false _ inside =
+        inl (ap (λ b. is_some (only_if (b && true) tag)) (inside refl))
+
+    niche_is_good : IfAny GoodPlan (with_tag_in_niche target cases)
+    niche_is_good = if_bound GoodPlan (last_best (λ (case : Case). case.size) cases) _ λ host found.
+        let gap = host.niche in
+        let is_host = λ (case : Case). eqb case.index host.index in
+        let guests = map (λ (case : Case). case.index) (without is_host (present cases)) in
+        let lowest = smallest (λ n. n) (length cases) guests in
+        let indices = range lowest (largest (λ n. n) guests + 1 - lowest) in
+        let left = gap.numbers.size - indices.size in
+        let at_end = takes_the_end gap indices.size in
+        let size = round_up host.size (cases_align target cases) in
+        let start = λ (case : Case).
+          cond (is_host case || leb case.size gap.bytes.start) 0
+            (round_up (end_of gap.bytes) case.align) in
+        let number = λ (case : Case).
+          (gap.numbers.start + cond at_end left 0 + case.index - lowest) % 256 ^ gap.bytes.size in
+        let plan : Plan = record {
+          size = size;
+          align = cases_align target cases;
+          start = start;
+          tag = gap.bytes;
+          tag_of =
+              λ case. only_if (in_range indices case.index && not (is_host case)) (number case);
+          untagged = some host.index;
+          niche = niche gap.bytes (range (gap.numbers.start + cond at_end 0 indices.size) left);
+        } in
+        if_only GoodPlan
+          (leb indices.size gap.numbers.size
+            && all (λ (case : Case). leb (start case + case.size) size) cases)
+          (some plan)
+          λ _. record {
+            kind = in_a_niche refl refl (host.index,
+                if_found (λ (it : Case). it.index < count) found
+                  (best_of _ (λ (case : Case). case.size) cases numbered),
+                refl);
+            writes = λ case has inhabited.
+                host_or_guest case.index host.index (number case) (in_range indices case.index)
+                  (is_host case) refl (guest_in_range host case has inhabited);
+          }
+
+    best_is_good : GoodPlan (best_plan target cases)
+    best_is_good =
+        let size = tag_size target cases in
+        let plain = with_tag_in_front target cases size in
+        let is_better = λ (other : Plan).
+          ltb other.size plain.size
+          || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size in
+        let chosen = λ (o : Option Plan). elim o as (λ _. Plan) [
+          | some other ↦ cond (is_better other) other plain
+          | none ↦ plain
+        ] in
+        let good =
+          front_is_good size
+            (tag_size_of (λ n. (1 ≤ n) × (n ≤ 16)) (λ _. Unit {0}) omega omega omega omega tt
+              (λ _ _ h _. omega only h)
+              (all_anyway _ (λ case. all_anyway _ (λ _. tt) case.extents) cases))
+            (tag_size_of IsAlignment IsAlignment align_1 align_2 align_4 align_8
+              (record { exponent = 5; is = refl })
+              λ narrowest room p q.
+                larger_of IsAlignment narrowest (min room 8) p
+                  (smaller_of IsAlignment room 8 q align_8)) in
+        either_way GoodPlan (leb (length (present cases)) 1) (with_no_tag target cases)
+          (chosen (with_tag_in_niche target cases)) (λ short. no_tag_is_good (grind_qf only short))
+          λ _.
+            (elim (with_tag_in_niche target cases)
+                as (λ o. IfAny GoodPlan o → GoodPlan (chosen o)) [
+                  | some other ↦
+                      λ h. either_way GoodPlan (is_better other) other plain (λ _. h) λ _. good
+                  | none ↦ λ _. good
+                ])
+              niche_is_good
+
+  abbrev pub plan_for : (tag : Option IntTy) → Plan
+  plan_for tag = elim tag [
+    | some ty ↦ with_tag_in_front target cases (width ty / 8)
+    | none ↦ best_plan target cases
+  ]
+
+  pub plan_is_good :
+      All (λ (case : Case). case.index < count) cases
+      → (tag : Option IntTy) → GoodPlan (plan_for tag)
+  plan_is_good _ (some ty) = front_is_good (width ty / 8) (int_small ty) λ _. int_alignment ty
+  plan_is_good numbered none = best_is_good numbered
+
+  -- As C's `struct { tag; union { variants } }`: the tag is in front, and the variants after it.
+  payloads_is_good : (size : ℕ)
+      → (1 ≤ size) × (size ≤ 16)
+      → (All
+            (λ (case : Case). All (λ (extent : Extent). IsAlignment extent.align) case.extents)
+            cases
+          → IsAlignment size)
+      → GoodPlan (with_payloads_after target cases size)
+  payloads_is_good size bounds aligned = record {
+    kind = in_front size bounds refl refl refl aligned;
+    writes = (front_is_good size bounds aligned).writes;
+  }
+
+  abbrev pub payloads_for : (tag : Option IntTy) → Plan
+  payloads_for tag = elim tag [
+    | some ty ↦ with_payloads_after target cases (width ty / 8)
+    | none ↦ with_payloads_after target cases 4
+  ]
+
+  payloads_are_good : (tag : Option IntTy) → GoodPlan (payloads_for tag)
+  payloads_are_good (some ty) =
+      payloads_is_good (width ty / 8) (int_small ty) λ _. int_alignment ty
+  payloads_are_good none = payloads_is_good 4 omega λ _. align_4
+
+  -- A union's variants all start at 0, with no tag and no niche.
+  overlaid_kind : TagKind (overlaid_plan target cases)
+  overlaid_kind = no_tag refl (λ _. refl) refl (inl refl)
+
+  -- The plan that `arrangement_of` takes for a form and a tag.
+  abbrev pub form_plan : (form : Form) (tag : Option IntTy) → Plan
+  form_plan form tag = elim form [
+    | rust ↦ plan_for tag
+    | c_payloads ↦ payloads_for tag
+    | overlaid ↦ overlaid_plan target cases
+  ]
+
+  abbrev pub overlays : Form → Bool
+  overlays form = elim form [ | overlaid ↦ true | _ ↦ false ]
+
+  -- Only a union's plan can't say which variant was written: its fields' bytes are its value.
+  pub record FormIsGood (form : Form) (tag : Option IntTy) : Type 0 where
+    pub kind : TagKind (form_plan form tag)
+    pub writes : overlays form ≡ false
+        → (case : Case)
+        → Has cases case
+        → has_no_values case ≡ false
+        → (is_some ((form_plan form tag).tag_of case) ≡ true)
+          ⊎ ((form_plan form tag).untagged ≡ some case.index)
+
+  pub form_is_good :
+      All (λ (case : Case). case.index < count) cases
+      → (form : Form) (tag : Option IntTy) → FormIsGood form tag
+  form_is_good numbered rust tag =
+      let good = plan_is_good numbered tag in record { kind = good.kind; writes = λ _. good.writes }
+  form_is_good _ c_payloads tag =
+      let good = payloads_are_good tag in record { kind = good.kind; writes = λ _. good.writes }
+  form_is_good _ overlaid _ = record {
+    kind = overlaid_kind;
+    writes = λ never. absurd cc;
+  }
+
+pub one_case :
+    (target : Target) (case : Case) → with_no_tag target [ case ] ≡ best_plan target [ case ]
+one_case target case =
+    let cases : List Case = [ case ] in
+    let plain = with_tag_in_front target cases (tag_size target cases) in
+    let is_better = λ (other : Plan).
+      ltb other.size plain.size
+      || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size in
+    let tagged : Plan = elim (with_tag_in_niche target cases) [
+      | some other ↦ cond (is_better other) other plain
+      | none ↦ plain
+    ] in
+    elim (has_no_values case && all takes_no_room case.extents)
+      as (λ b.
+        with_no_tag target cases
+        ≡ cond (leb (length (cond b [] cases)) 1) (with_no_tag target cases) tagged) [
+          | true ↦ refl
+          | false ↦ refl
+        ]

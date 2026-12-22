@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A table keeps knowing its handles and lists as it grows.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Errors use IsDefinite
+from Rattle.layout.specs.Internal.Lookups use handle_for, scalar_index, value_at
+from Rattle.layout.specs.Internal.Nodes use Keeps, first_node
+from Rattle.layout.specs.Internal.Ranges use
+    HasParts, HaveParts, IsAt, IsList, Knows, KnowsAll, KnowsParts, is_list, is_unknown, unknowns_in
+from Rattle.layout.specs.Internal.Steps use last_part_of
+from Rattle.layout.specs.Lemmas.Lists use
+    each_of_none, each_with_last, get_elem?-slice_get, get_with_last, in_by_get, split_found
+from Rattle.layout.types use
+    concrete-Concrete as Concrete, concrete-Node as Node, error-Error as Error,
+    parts-KnownPart as KnownPart
+from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all as list_all
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
+from RattleLemmas.Results use IfErr, IfOk, is_ok, result_ok
+from RattleLists.Cases use same_some
+from RattleLists.Elements use at_front, at_map, is_below
+from RattleLists.Ends use map_next
+from native.List use get_elem?, length, length-append
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some as Some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- One table
+
+pub at_is_inside : {nodes : List Node} {index : ℕ} {node : Node}
+    → IsAt nodes index node
+    → index < length nodes + first_node
+at_is_inside {nodes} {index} {node} it =
+    omega (it.high, is_below nodes (index - first_node) {a = node} it.found)
+
+pub is_found : (nodes : List Node) (position index : ℕ) (node : Node)
+    → index ≡ position + first_node
+    → get_elem? nodes position ≡ Some node
+    → IsAt nodes index node
+is_found nodes position index _ same found =
+    let back : index - first_node ≡ position = omega same in
+    record { high = omega same; found = rw back found }
+
+pub knows_scalar :
+    (nodes : List Node) (handle : Concrete) → handle.index < first_node → Knows nodes handle
+knows_scalar _ _ low = record { inside = omega low; value = λ _ it. absurd (omega (low, it.high)) }
+
+pub knows_value : {nodes : List Node} {node : Node} (handle : Concrete)
+    → IsAt nodes handle.index node
+    → is_list node ≡ false
+    → Knows nodes handle
+knows_value {node} _ it no_list = record {
+  inside = at_is_inside it;
+  value =
+      λ other again. rw (← same_some {a = node} {b = other} (sym it.found ∙ again.found)) no_list;
+}
+
+pub no_arguments : (nodes : List Node) → IsList nodes 0
+no_arguments _ = record { is = inl refl }
+
+pub one_more : {nodes : List Node} {list earlier : ℕ} {last : Concrete}
+    → IsAt nodes list (Node.Argument earlier last)
+    → IsList nodes list
+one_more found = record { is = inr (_, found, refl) }
+
+pub list_is_inside :
+    {nodes : List Node} {list : ℕ} → IsList nodes list → list < length nodes + first_node
+list_is_inside it = elim it.is [ inl empty ↦ omega empty | inr (_, found, _) ↦ at_is_inside found ]
+
+pub list_is_high : {nodes : List Node} {list : ℕ} → IsList nodes list → list ≢ 0 → first_node ≤ list
+list_is_high it other = elim it.is [
+  | inl empty ↦ absurd (other empty)
+  | inr (_, found, _) ↦ found.high
+]
+
+is_no_list : (node : Node)
+    → ((earlier : ℕ) (last : Concrete) → node ≢ Node.Argument earlier last)
+    → is_list node ≡ false
+is_no_list (Node.Argument earlier last) other = absurd (other earlier last refl)
+is_no_list _ _ = refl
+
+pub ends_in_argument : {nodes : List Node} {list : ℕ} {node : Node}
+    → IsList nodes list
+    → list ≢ 0
+    → IsAt nodes list node
+    → ((earlier : ℕ) (last : Concrete) → node ≢ Node.Argument earlier last)
+    → ⊥
+ends_in_argument {node} it filled own other = elim it.is [
+  | inl empty ↦ filled empty
+  | inr (last, found, is) ↦ cc (own.found, found.found, is, is_no_list node other)
+]
+
+pub parts_are_earlier : (nodes : List Node) (node : Node)
+    → HasParts nodes node
+    → last_part_of node < length nodes + first_node
+parts_are_earlier _ (Node.Unknown _) _ = omega
+parts_are_earlier _ (Node.Array _ _) known = known.inside
+parts_are_earlier _ (Node.Simd _ _) known = known.inside
+parts_are_earlier _ (Node.MaybeUninit _) known = known.inside
+parts_are_earlier _ (Node.Instance _ _) list = list_is_inside list
+parts_are_earlier _ (Node.Const _) _ = omega
+parts_are_earlier _ (Node.Witness _ _) list = list_is_inside list
+parts_are_earlier _ (Node.Argument _ _) (list, known) = omega (list_is_inside list, known.inside)
+
+-- ---- A larger table
+
+mod _ {old new : List Node} (keeps : Keeps old new) where
+  same_inside :
+      (position : ℕ) → position < length old → get_elem? new position ≡ get_elem? old position
+  same_inside position inside = rw keeps.is (at_front old keeps.added position inside)
+
+  pub still_at : {index : ℕ} {node : Node} → IsAt old index node → IsAt new index node
+  still_at {index} {node} it = record {
+    high = it.high;
+    found =
+        same_inside (index - first_node) (is_below old (index - first_node) {a = node} it.found)
+        ∙ it.found;
+  }
+
+  pub still_knows : {handle : Concrete} → Knows old handle → Knows new handle
+  still_knows {handle} it = record {
+    inside = rw keeps.is (omega (it.inside, length-append old keeps.added));
+    value = λ node later. it.value node (record {
+      high = later.high;
+      found =
+          sym (same_inside (handle.index - first_node) (omega (it.inside, later.high)))
+          ∙ later.found;
+    });
+  }
+
+  pub still_list : {list : ℕ} → IsList old list → IsList new list
+  still_list it = record {
+    is = elim it.is [
+      | inl empty ↦ inl empty
+      | inr (node, found, is) ↦ inr (node, still_at found, is)
+    ];
+  }
+
+  pub still_has_parts : (node : Node) → HasParts old node → HasParts new node
+  still_has_parts (Node.Unknown _) holds = holds
+  still_has_parts (Node.Array _ _) known = still_knows known
+  still_has_parts (Node.Simd _ _) known = still_knows known
+  still_has_parts (Node.MaybeUninit _) known = still_knows known
+  still_has_parts (Node.Instance _ _) list = still_list list
+  still_has_parts (Node.Const _) holds = holds
+  still_has_parts (Node.Witness _ _) list = still_list list
+  still_has_parts (Node.Argument _ _) (list, known) = (still_list list, still_knows known)
+
+  still_if_ok : (value : Result Concrete Error) → IfOk value (Knows old) → IfOk value (Knows new)
+  still_if_ok (Ok _) known = still_knows known
+  still_if_ok (Err _) holds = holds
+
+  pub still_knows_all :
+      {values : List (Result Concrete Error)} → KnowsAll old values → KnowsAll new values
+  still_knows_all it = record { each = λ value is_in. still_if_ok value (it.each value is_in) }
+
+-- ---- Adding a node
+
+mod _ (nodes : List Node) (added : Node) where
+  pub one_added : Keeps nodes (nodes ++ [ added ])
+  one_added = record { added = [ added ]; is = refl }
+
+  pub HaveParts-push : HaveParts nodes → HasParts nodes added → HaveParts (nodes ++ [ added ])
+  HaveParts-push all own = record {
+    at = λ position node found. elim (get_with_last nodes added node position found) [
+      | inl old ↦ still_has_parts one_added node (all.at position node old)
+      | inr (_, same) ↦ rw same (still_has_parts one_added added own)
+    ];
+  }
+
+  pub is_last :
+      (index : ℕ) → index ≡ length nodes + first_node → IsAt (nodes ++ [ added ]) index added
+  is_last index same = record {
+    high = omega same;
+    found = get_elem?-push nodes added (index - first_node) (omega same);
+  }
+
+pub HaveParts-empty : HaveParts []
+HaveParts-empty = record { at = λ _ _ found. absurd cc }
+
+pub no_more_unknowns : (nodes : List Node) (added : Node)
+    → is_unknown added ≡ false
+    → unknowns_in (nodes ++ [ added ]) ≡ unknowns_in nodes
+unfolding unknowns_in
+no_more_unknowns [] _ other = rw other
+no_more_unknowns (_ ∷ rest) added other = rw (no_more_unknowns rest added other)
+
+pub no_unknowns : unknowns_in [] ≡ 0
+unfolding unknowns_in
+no_unknowns = refl
+
+is_no_unknown : (nodes : List Node) (position term : ℕ)
+    → unknowns_in nodes ≡ 0
+    → get_elem? nodes position ≢ Some (Node.Unknown term)
+unfolding unknowns_in
+is_no_unknown [] _ _ _ found = cc
+is_no_unknown (first ∷ _) zero term none found =
+    omega (rw (same_some {a = first} {b = Node.Unknown term} found) at none)
+is_no_unknown (_ ∷ rest) (suc position) term none found =
+    is_no_unknown rest position term (omega none) found
+
+pub is_plain_value : {nodes : List Node} {handle : Concrete} {node : Node}
+    → unknowns_in nodes ≡ 0
+    → Knows nodes handle
+    → IsAt nodes handle.index node
+    → ((term : ℕ) × (node ≡ Node.Unknown term))
+      ⊎ ((list : ℕ) × (last : Concrete) × (node ≡ Node.Argument list last))
+    → ⊥
+is_plain_value {nodes} closed _ it (inl (term, is)) =
+    is_no_unknown nodes _ term closed (rw is at it.found)
+is_plain_value {node} _ known it (inr (_, _, is)) = cc (rw is at (known.value node it))
+
+-- ---- Environments
+
+scalar_is_first : (ty : Ty) → scalar_index ty < first_node
+scalar_is_first (Ty.Float Format.Binary32) = omega
+scalar_is_first (Ty.MaybeNan Format.Binary32) = omega
+scalar_is_first (Ty.Int IntTy.U8) = omega
+scalar_is_first _ = omega
+
+pub one_more_value : (values : List (Result Concrete Error)) (last : Concrete)
+    → list_all is_ok values ≡ true
+    → list_all is_ok (values ++ [ Ok last ]) ≡ true
+one_more_value [] _ _ = refl
+one_more_value (Ok _ ∷ rest) last all = one_more_value rest last all
+one_more_value (Err _ ∷ _) _ all = absurd cc
+
+pub fails_definitely : (values : List (Result Concrete Error)) (index : ℕ)
+    → list_all is_ok values ≡ true
+    → IfErr (value_at values index) IsDefinite
+fails_definitely [] _ _ = tt
+fails_definitely (Ok _ ∷ _) zero _ = tt
+fails_definitely (Ok _ ∷ rest) (suc index) all = fails_definitely rest index all
+fails_definitely (Err _ ∷ _) _ all = absurd cc
+
+mod _ (nodes : List Node) where
+  pub knows_none : KnowsAll nodes []
+  knows_none = record { each = each_of_none _ }
+
+  pub knows_one_more : {values : List (Result Concrete Error)} (last : Result Concrete Error)
+      → KnowsAll nodes values
+      → IfOk last (Knows nodes)
+      → KnowsAll nodes (values ++ [ last ])
+  knows_one_more {values} last it own = record { each = each_with_last _ values last it.each own }
+
+  pub knows_found : (outcome : Result Concrete Error) (value : Concrete)
+      → Some value ≡ result_ok outcome
+      → IfOk outcome (Knows nodes)
+      → Knows nodes value
+  knows_found (Ok own) value is known = rw (same_some {a = value} {b = own} is) known
+  knows_found (Err _) _ is _ = absurd cc
+
+  pub knows_value_at : (values : List (Result Concrete Error)) (index : ℕ)
+      → KnowsAll nodes values
+      → IfOk (value_at values index) (Knows nodes)
+  knows_value_at values index it = elim (split_found (get_elem? values index)) [
+    | inl missing ↦ rw missing tt
+    | inr (value, found) ↦ rw found (it.each value (in_by_get values index value found))
+  ]
+
+  pub knows_handle_for : (values : List (Result Concrete Error)) (ty : Ty)
+      → KnowsAll nodes values
+      → IfOk (handle_for values ty) (Knows nodes)
+  knows_handle_for values (Ty.Term index) it = knows_value_at values index it
+  knows_handle_for _ ty _ = knows_scalar nodes _ (scalar_is_first ty)
+
+  pub knows_no_parts : KnowsParts nodes []
+  knows_no_parts = record { values = knows_none }
+
+  pub knows_next_part : {known : List KnownPart} (last : KnownPart)
+      → KnowsParts nodes known
+      → IfOk last.value (Knows nodes)
+      → KnowsParts nodes (known ++ [ last ])
+  knows_next_part last it own = record {
+    values = rw map_next (knows_one_more last.value it.values own);
+  }
+
+  pub knows_part : (known : List KnownPart) (position : ℕ) (it : KnownPart)
+      → get_elem? known position ≡ Some it
+      → KnowsParts nodes known
+      → IfOk it.value (Knows nodes)
+  knows_part known position it found all =
+      all.values.each it.value (position, rw (at_map, get_elem?-slice_get, found))
+
+pub still_knows_parts : {old new : List Node} {known : List KnownPart}
+    → Keeps old new
+    → KnowsParts old known
+    → KnowsParts new known
+still_knows_parts keeps it = record { values = still_knows_all keeps it.values }

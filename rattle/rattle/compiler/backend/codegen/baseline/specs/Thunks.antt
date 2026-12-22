@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `src/thunks.rt` gives.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Given, Is, Meets, Placement, ◌▹◌
+from Rattle.assembler.types use
+    instruction-Instruction as Instruction, instruction-Register as Register
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Items use function_of, generics_of
+from Rattle.mir.specs.Meaning use term_of, ty_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.specs.Types.Items.ItemGenerics use Generics
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.object.specs.Code use Code
+from Rattle.recipes.specs.Slots use is_plain, needs_for
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.x64_backend.specs.Frames.Slots use slot_from
+from Rattle.x64_backend.specs.Frames.Tables use StartsAs
+from Rattle.x64_backend.types use
+    call-slots-Slot as Slot, thunks-Conversion as Own, thunks-Returning as OwnReturning,
+    thunks-short-Move as OwnMove
+from Rattle.x64_refinement.specs.Convention use none_taken, result_register
+from Rattle.x64_refinement.specs.Instructions use Address, Mem
+from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, StoreWord
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, above, below
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Thunk use
+    Conversion, DescriptorServes, Every, FindTerm, GiveResult, HaveReprs, IsFixed, IsSafe, Move,
+    NeedsNoTable, Returning, Way, WaysAgree, WrittenThunk, all_moves, as_it_is, frame_word,
+    from_address, from_float, in_order, is_named_term, move, returning, spilled_if_scalar,
+    spilled_if_small, unconverted, way_of
+from RattleLanguage.Syntax use Ty
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, map, ◌∷◌
+from std.Option use Option as Maybe, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- A thunk depends on only these parts of its plan.
+abbrev pub typed : Plan → Function → Plan
+typed plan function = record plan {
+  f.generics = generics_of function.generics;
+  f.parameters = map ty_of function.parameters;
+  f.result = ty_of function.result;
+}
+
+abbrev pub shaped : Plan → Layouts → Plan
+shaped plan layouts = record plan { shapes = shapes_of layouts }
+
+abbrev pub plan_of : Plan → Function → Layouts → Plan
+plan_of plan function layouts = typed (shaped plan layouts) function
+
+abbrev pub AreCovered : Plan → Type 0
+AreCovered plan = HaveReprs plan (plan.f.result ∷ plan.f.parameters)
+
+abbrev pub IsThunkFor : Maybe (Code × Bool) → (id : ℕ) → Plan → Type 0
+IsThunkFor None _ plan = WaysAgree plan
+IsThunkFor (Some (code, instantiates)) id plan = Meets code (WrittenThunk plan id instantiates)
+
+pub record IsThunk (code : Maybe (Code × Bool)) (id : ℕ) (function : Function) (layouts : Layouts)
+    (slots : Slots) : Type 0 where
+  pub fits : (plan : Plan)
+      → plan.f ≡ function_of function
+      → plan.shapes ≡ shapes_of layouts
+      → plan.needs ≡ needs_for (generics_of function.generics) slots
+      → plan.is_plain ≡ is_plain slots
+      → AreCovered plan
+      → IsThunkFor code id plan
+
+-- ## For its own functions
+
+abbrev pub conversion_from : Own → Conversion
+conversion_from Own.Unconverted = unconverted
+conversion_from Own.FirstWord = from_address 0
+conversion_from Own.SecondWord = from_address 8
+conversion_from (Own.SpilledIfScalar term) = spilled_if_scalar term
+
+abbrev pub returning_from : OwnReturning → Returning
+returning_from OwnReturning.AsItIs = as_it_is
+returning_from OwnReturning.FromFloat = from_float
+returning_from (OwnReturning.SpilledIfSmall term) = spilled_if_small term
+
+-- The frame has 32 bytes for each of them, and 80 more.
+abbrev pub HasFewParameters : Function → Type 0
+HasFewParameters function = 80 + 32 * length (map ty_of function.parameters) < 2 ^ 31
+
+abbrev pub HasTerms : Function → Type 0
+HasTerms function = 0 < function.generics.parameter_count + length function.generics.terms
+
+abbrev pub MayBuild : Plan → (instantiates : Bool) → Type 0
+MayBuild plan instantiates =
+    instantiates ≡ false
+    → (plan.shapes.terms_have_values ≡ true)
+      × NeedsNoTable (returning plan)
+      × DescriptorServes plan plan.f.parameters
+
+pub record HoldsTerm (function : Function) (slots : Slots) (term : ℕ) (address : Address)
+    : Type 0 where
+  pub finds : (plan : Plan)
+      → StartsAs plan slots
+      → (at : Placement) (from to : ℕ) → Is (Instruction.Mov Register.Rax (Mem address)) at from to
+      → FindTerm (typed plan function) term at from to
+
+abbrev pub is_named_in : List Term → (index : ℕ) → Bool
+is_named_in terms index = is_named_term (get_elem? (map term_of terms) index)
+
+abbrev pub names_type : Generics → (term : ℕ) → Bool
+names_type generics term =
+    leb generics.parameter_count term
+    && is_named_in generics.terms (term - generics.parameter_count)
+
+abbrev pub OpensFrame : (size : ℕ) → Fragment
+OpensFrame size = Given (size ≤ 2 ^ 31) (
+    StoreWord (below Register.Rsp 8) Register.Rbp
+    ▹ Is (Instruction.Lea Register.Rbp (below Register.Rsp 8))
+    ▹ Is (Instruction.Lea Register.Rsp (below Register.Rbp size))
+    ▹ CheckStack)
+
+abbrev pub LoadsBack : (lowest index : ℕ) → Fragment
+LoadsBack lowest index =
+    Is (Instruction.Mov (result_register index) (Mem (frame_word (lowest - index))))
+
+-- `LeaveThunk`, with the result's way as an argument.
+abbrev pub Leaves : Plan → Returning → Fragment
+Leaves plan way =
+    GiveResult plan way
+    ▹ Is (Instruction.Lea Register.Rsp (above Register.Rbp 8))
+    ▹ Is (Instruction.Mov Register.Rbp (Mem (above Register.Rbp 0)))
+    ▹ Is Instruction.Ret
+
+abbrev pub move_from : OwnMove → Move
+move_from it = move it.source (conversion_from it.conversion) (slot_from it.slot)
+
+abbrev pub AreMoves : Plan → List Ty → List OwnMove → Type 0
+AreMoves plan types moves =
+    (map move_from moves ≡ all_moves (map (way_of plan) types) 0 none_taken)
+    × Every (λ (way : Way). IsFixed way.0) (map (way_of plan) types)
+
+abbrev pub AreOrdered : Plan → List OwnMove → Type 0
+AreOrdered plan moves =
+    (map move_from moves ≡ in_order (all_moves (map (way_of plan) plan.f.parameters) 0 none_taken))
+    × IsSafe (map move_from moves)
+
+abbrev pub IsOneLine : Own → Slot → Type 0
+IsOneLine (Own.SpilledIfScalar _) _ = ⊥
+IsOneLine _ (Slot.Word _) = Unit
+IsOneLine Own.Unconverted (Slot.Float _) = Unit
+IsOneLine _ _ = ⊥
+
+abbrev pub CanWrite : OwnMove → Type 0
+CanWrite it = IsOneLine it.conversion it.slot

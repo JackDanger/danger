@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Setting aside room for storage of open types.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Lemmas.Running use run_branch_out, symbol_is_low
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, compared, compute, effective, load, set_flags, set_register, subtract_with, wrap
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Framing use
+    Changes, HasWord, IsFramed, arguments, bottom, frame_of, heap, run_load, still_has
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Terms use
+    IsOwnTable, is_small, run_load_type, term_has_value
+from Rattle.o3_tracking.specs.Shared.Wrapper use
+    AreAsked, AreEachAsked, AsksLayout, Chain, Lower, LowerAll, TakeChains, Wrapper, chain_start,
+    lowered
+from Rattle.x64_refinement.specs.Instructions use Equal, R10, R11, R15, Rax, Rcx, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use info_in, size_in
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayStop, assuming, at_address, go, go_branch, stack_limit,
+    the_context
+from Rattle.x64_refinement.specs.Lemmas.Control.Alignment use power_fits, splits_power
+from Rattle.x64_refinement.specs.Lemmas.Invariant use bounds
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use Incoming
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    SeesCache, ShowsLayout, reading_layout, reads_below, run_load_known, seeing_cache
+from RattleDenotation.Denotation use can_start
+from RattleFunction.Processor use overflow
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Syntax use TermIndex
+from RattleLanguage.Types use Concrete, lookup
+from RattleMachine.Thread use Computation
+from RattleTables.Requests use Home
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn
+from native.Bits use two-pow-pos
+from native.Bool use ltb
+from native.List use get_or, length
+from native.Nat use div-add-mod', mod-lt
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+cofactor : (k : ℕ) → k ≤ 63 → 2 ^ 63 ≡ 2 ^ (63 - k) * 2 ^ k
+cofactor k is_small = splits_power 63 (63 - k) k (omega only is_small)
+
+times_grows : (a more b : ℕ) → a * b ≤ (a + more) * b
+times_grows a more b = omega
+
+mul_monotone : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+mul_monotone a b c is_less =
+    let same : a + (b - a) ≡ b = omega only is_less in
+    subst (λ n. a * c ≤ n * c) same (times_grows a (b - a) c)
+
+stays_above : (a b x : ℕ) → 0 < b → a * b ≤ x → a * b ≤ x / b * b
+stays_above a b x positive is_above =
+    by_test (ltb (x / b) a)
+      (λ is_less. absurd (
+        omega only (is_above, div-add-mod' x b, mod-lt x positive,
+          mul_monotone (x / b + 1) a b (grind_qf only is_less))))
+      λ is_more. mul_monotone a (x / b) b (grind_qf only is_more)
+
+rounds_down : (address k : ℕ)
+    → k ≤ 63
+    → let rounded = address / 2 ^ k * 2 ^ k in
+      (rounded ≤ address) × (address < rounded + 2 ^ k) × ((address < 2 ^ 63) ⊎ (2 ^ 63 ≤ rounded))
+rounds_down address k small =
+    let parts = div-add-mod' address (2 ^ k) & mod-lt address (two-pow-pos k) in
+    (omega only parts, omega only parts,
+      by_test (ltb address (2 ^ 63)) (λ low. inl (grind_qf only low))
+        λ high. inr (
+          subst (◌≤ address / 2 ^ k * 2 ^ k) (sym (cofactor k small)) (
+            stays_above (2 ^ (63 - k)) (2 ^ k) address (two-pow-pos k)
+              (grind_qf only (high, cofactor k small)))))
+
+first_byte : (address : ℕ) (bytes : ℕ → ℕ) → load 1 address bytes % 64 ≡ load 8 address bytes % 64
+unfolding load
+first_byte _ _ = omega only
+
+is_word :
+    {linked : Linked} {this : Activation linked} {h : Heap} {s : Core} {ty : Concrete}
+    (shown : ShowsLayout this h s Rax ty)
+    → shown.info < 2 ^ 64
+is_word {s} shown =
+    omega only (shown.has_info.has_word, load-lt 8 (effective (info_in Rax) s) s.bytes)
+
+-- All the arguments but the result's address, whose register is borrowed.
+abbrev pub others_of : Core → Incoming
+others_of s = record (arguments s) { r11 = 0 }
+
+mod _ {linked : Linked} (this : Activation linked) (it : Wrapper) where
+  abbrev pub IsInScope : TermIndex → Type 0
+  IsInScope term = term < this.plan.f.generics.parameter_count + length this.plan.f.generics.terms
+
+  -- Since `origin`, the list and the arguments haven't changed.
+  pub record IsStoring (origin : Core) (table top : ℕ) (tables : Tables) (s : Core) : Type 0 where
+    pub framed : IsFramed this it tables (frame_of s)
+    pub changes : Changes this it 0 0 origin.bytes s.bytes
+    pub same : others_of s ≡ others_of origin
+    pub is_own : IsOwnTable this (heap this it tables) table
+    pub has_room : (stack_limit this ≤ s.register Rsp) × (s.register Rsp ≤ top)
+
+mod _ (at : Placement) {this : Activation at.image} (it : Wrapper) {aim : Aim this}
+    {tree : Computation} (origin : Core) (table top : ℕ)
+    (is_generic : 0 < this.plan.f.generics.parameter_count)
+    (starts : can_start (the_context this) this.plan.f ≡ true)
+    (has_table : HasWord this it origin.bytes 8 table)
+    (has_top : HasWord this it origin.bytes 16 top) (is_below : top ≤ bottom this it)
+    (overflows : (tables : Tables) → MayStop aim tree (heap this it tables)) where
+  abbrev Storing : Tables → Core → Type 0
+  Storing = IsStoring this it origin table top
+
+  -- The storage that ends at `end` starts at `start`.
+  abbrev IsLowered : (start end : ℕ) → Type 0
+  IsLowered start end = (stack_limit this ≤ start) × (start ≤ end) × (end ≤ top)
+
+  still_storing : {tables : Tables} {s : Core}
+      → Storing tables s
+      → (t : Core) → frame_of t ≡ frame_of s
+      → (others_of t ≡ others_of s) × (t.register Rsp ≡ s.register Rsp)
+      → Storing tables t
+  still_storing {tables} storing _ same_frame same = record {
+    framed = subst⁻¹ (IsFramed this it tables) same_frame storing.framed;
+    changes =
+        subst⁻¹ (Changes this it 0 0 origin.bytes) (λ i. (same_frame i).bytes) storing.changes;
+    same = same.0 ∙ storing.same;
+    is_own = storing.is_own;
+    has_room = omega only (same.1, storing.has_room);
+  }
+
+  mod _ (home : Home) (term : TermIndex) (from to end : ℕ) (code : Lower it home at from to)
+      (limits : IsLowered end top) where
+    abbrev Lowers : Core → Type 0
+    Lowers s =
+        (tables : Tables) (t : Core)
+        → Storing tables t
+        → (t.register Rsp ≡ s.register Rsp) × (t.register R11 ≡ lowered (the_context this) end term)
+        → IsLowered (lowered (the_context this) end term) end
+        → At aim tree (heap this it tables) to t
+
+    -- From the size on.
+    lowers_laid_out : (ty : Concrete) (tables : Tables) (s : Core)
+        → lookup this.environment term ≡ some ty
+        → ShowsLayout this (heap this it tables) s Rax ty
+        → Storing tables s
+        → s.register R11 ≡ end
+        → Lowers s
+        → At aim tree (heap this it tables) code.code.rest.rest.rest.middle s
+    lowers_laid_out ty tables s has_value shown storing r11 rest =
+        let layout = shown.layout in
+        let is_sized = is_small this ty layout shown.has_layout in
+        let k = shown.info % 64 in
+        let start = (end - layout.size) / layout.align * layout.align in
+        let is_start : lowered (the_context this) end term ≡ start =
+          rw (has_value, shown.has_layout) refl in
+        let sizing = code.code.rest.rest.rest.rest in
+        let shifting = sizing.rest.rest.rest in
+        let size = load 8 (effective (size_in Rax) s) s.bytes in
+        let count = load 1 (effective (info_in Rax) s) s.bytes in
+        let taken = subtract_with R11 size 0 s in
+        let word = taken.register R11 in
+        let shifted = wrap (word / 2 ^ (count % 64) * 2 ^ (count % 64)) in
+        let counted = set_register Rcx count (set_register R10 (s.register Rcx) taken) in
+        let masked =
+          set_register Rcx (s.register Rcx)
+            (compute R11 shifted (compute R11 (word / 2 ^ (count % 64)) counted)) in
+        let last = set_flags (compared shifted (s.register R15)) masked in
+        let facts = is_sized & limits & is_below & bounds this & r11 in
+        let is_taken : ((layout.size ≤ end) × (word ≡ end - layout.size))
+            ⊎ ((end < layout.size) × (2 ^ 63 ≤ word) × (word < 2 ^ 64)) =
+          omega only (facts, shown.size.has_word) in
+        let low = word / layout.align * layout.align in
+        let near : (low ≤ word) × (word < low + layout.align) × ((word < 2 ^ 63) ⊎ (2 ^ 63 ≤ low)) =
+          rw (← shown.align) (rounds_down word k (omega only)) in
+        let is_count : count % 64 ≡ k =
+          first_byte _ s.bytes ∙ ap (λ n. n % 64) shown.has_info.has_word in
+        let is_masked : shifted ≡ low =
+          rw (is_count, shown.align) (omega only (near, is_taken, facts)) in
+        let is_exact : layout.size ≤ end → low ≡ start = λ fits.
+          ap (λ n. n / layout.align * layout.align) {x = word} (omega only (fits, is_taken)) in
+        let r15 : s.register R15 ≡ stack_limit this =
+          ap (λ all. get_or all 4 0) storing.framed.others in
+        let small : layout.align ≤ 2 ^ 63 = rw (← shown.align) (power_fits k (omega only)) in
+        let known = facts & near & is_taken & is_masked & r15 & small in
+        let limit = this.is_entry.is_call.passes.has_limit in
+        go sizing.first tt shown.size.can_read refl (
+          go sizing.rest.first tt tt refl (
+            go sizing.rest.rest.first tt
+              (λ a from below. shown.has_info.can_read a from (omega only below)) refl
+              (go shifting.first tt tt refl (
+                go shifting.rest.first tt tt refl (
+                  go shifting.rest.rest.first tt tt refl (
+                    go shifting.rest.rest.rest.first tt tt refl (record {
+                      from =
+                          run_branch_out shifting.rest.rest.rest.rest.first
+                            (symbol_is_low at.image _) refl
+                            (λ _ _.
+                              ((overflows tables).stops _ _
+                                (this.host.is_linked.entry overflow)).from)
+                            λ is_high.
+                              let is_above : (stack_limit this ≤ low) × (layout.size ≤ end) =
+                                grind_qf only (is_high, known, limit) in
+                              let same = is_exact is_above.1 in
+                              (at_address shifting.rest.rest.rest.rest.rest.0 (
+                                rest tables last (still_storing storing last refl (refl, refl))
+                                  (refl, is_masked ∙ same ∙ sym is_start)
+                                  (omega only (is_above, same, known, is_start)))).from;
+                    })))))))
+
+    run_lower : (tables : Tables) (s : Core)
+        → IsInScope this it term
+          × AsksLayout this.host.linking.executable this.site.callee.id home term
+        → Storing tables s
+        → s.register R11 ≡ end
+        → Lowers s
+        → At aim tree (heap this it tables) from s
+    run_lower tables s asked storing r11 rest =
+        let (ty, has_value) = term_has_value this starts term asked.0 in
+        let framed = storing.framed in
+        let h = heap this it tables in
+        let reading = code.code.rest.rest in
+        let ends = reading.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+        run_load s framed 8 (omega only) Rax table code.code.first
+          (still_has this it storing.changes 8 table (omega only framed.has_list) (inr omega)
+            has_table)
+          (run_load_type (set_register Rax table s) Rax Rax _ term ty code.code.rest.first
+            is_generic storing.is_own asked.1 has_value
+            λ address measures.
+              let t = set_register Rax address (set_register Rax table s) in
+              let tested = λ (n : ℕ). set_flags (compared n 0) (set_register R10 n t) in
+              elim measures [
+                | inl laid_out ↦
+                    reading_layout {this = this} {h = h} {s = t} Rax ty laid_out λ shown.
+                      run_load_known t shown.info reading.first shown.has_info (
+                        go reading.rest.first.first tt tt refl (
+                          go_branch Equal code.label reading.rest.first.rest refl
+                            (λ is_zero.
+                              absurd (grind_qf only (is_zero, shown.is_set, is_word shown)))
+                            λ _.
+                              lowers_laid_out ty tables (tested shown.info) has_value
+                                (record {
+                                  layout = shown.layout;
+                                  has_layout = shown.has_layout;
+                                  size = record {
+                                    can_read = shown.size.can_read;
+                                    has_word = shown.size.has_word;
+                                  };
+                                  info = shown.info;
+                                  has_info = record {
+                                    can_read = shown.has_info.can_read;
+                                    has_word = shown.has_info.has_word;
+                                  };
+                                  is_set = shown.is_set;
+                                  align = shown.align;
+                                  is_scalar = shown.is_scalar;
+                                })
+                                (still_storing storing _ refl (refl, refl)) r11 rest))
+                | inr (missing, is_zero) ↦ seeing_cache λ (cache : SeesCache this h s.bytes).
+                    assuming {s = t} λ _ words.
+                      let same : lowered (the_context this) end term ≡ end =
+                        rw (has_value, missing) refl in
+                      run_load_known t 0 reading.first (reads_below t cache Rax 16 0 words is_zero)
+                        (go reading.rest.first.first tt tt refl (
+                          go_branch Equal code.label reading.rest.first.rest refl
+                            (λ _. at_address (ends.0 ∙ sym ends.1) (
+                              rest tables (tested 0) (still_storing storing _ refl (refl, refl))
+                                (refl, r11 ∙ sym same) (omega only (same, limits))))
+                            λ never. absurd (grind_qf only never)))
+              ])
+
+  run_lower_all : (homes : List Home) (chain : Chain) (from to : ℕ) (tables : Tables) (s : Core)
+      → LowerAll it homes at from to
+      → AreAsked this.host.linking.executable this.site.callee.id homes chain
+      → ((term : TermIndex) → IsIn term chain → IsInScope this it term)
+      → Storing tables s
+      → s.register R11 ≡ top
+      → ((later : Tables) (t : Core)
+          → let start = chain_start (the_context this) top chain in
+            Storing later t
+            → (t.register Rsp ≡ s.register Rsp) × (t.register R11 ≡ start)
+            → IsLowered start top
+            → At aim tree (heap this it later) to t)
+      → At aim tree (heap this it tables) from s
+  run_lower_all [] (_ ∷ _) _ _ _ _ _ never _ _ _ _ = absurd never
+  run_lower_all (_ ∷ _) [] _ _ _ _ _ never _ _ _ _ = absurd never
+  run_lower_all [] [] _ _ tables s code _ _ storing r11 rest =
+      at_address code (rest tables s storing (refl, r11) (omega only storing.has_room))
+  run_lower_all (home ∷ homes) (term ∷ outer) from to tables s code asked inside storing r11 rest =
+      run_lower_all homes outer from _ tables s code.first asked.1
+        (λ own listed. inside own (inr listed)) storing r11
+        λ later t still same limits.
+          run_lower home term _ to _ code.rest limits later t (inside term (inl refl), asked.0)
+            still same.1
+            λ last u now again lower.
+              rest last u now (again.0 ∙ same.0, again.1) (omega only (limits, lower))
+
+  pub run_take_chains :
+      (homes : List (List Home)) (chains : List Chain) (from to : ℕ) (tables : Tables) (s : Core)
+      → TakeChains it homes at from to
+      → AreEachAsked this.host.linking.executable this.site.callee.id homes chains
+      → ((chain : Chain) (term : TermIndex)
+          → IsIn chain chains
+          → IsIn term chain
+          → IsInScope this it term)
+      → Storing tables s
+      → ((later : Tables) (t : Core)
+          → Storing later t
+          → t.register Rsp ≤ s.register Rsp
+          → ((chain : Chain)
+              → IsIn chain chains
+              → t.register Rsp ≤ chain_start (the_context this) top chain)
+          → At aim tree (heap this it later) to t)
+      → At aim tree (heap this it tables) from s
+  run_take_chains [] (_ ∷ _) _ _ _ _ _ never _ _ _ = absurd never
+  run_take_chains (_ ∷ _) [] _ _ _ _ _ never _ _ _ = absurd never
+  run_take_chains [] [] _ _ tables s code _ _ storing rest =
+      at_address code (rest tables s storing (omega only) λ _ never. absurd never)
+  run_take_chains (first ∷ homes) (chain ∷ others) from to tables s code each_asked asked storing
+        rest =
+      run_load s storing.framed 16 (omega only) R11 top code.first.first
+        (still_has this it storing.changes 16 top (omega only storing.framed.has_list) (inr omega)
+          has_top)
+        (run_lower_all first chain _ _ tables (set_register R11 top s) code.first.rest.first
+          each_asked.0 (λ term. asked chain term (inl refl))
+          (record {
+            framed = storing.framed;
+            changes = storing.changes;
+            same = storing.same;
+            is_own = storing.is_own;
+            has_room = storing.has_room;
+          })
+          refl
+          λ later t still same limits.
+            let least =
+              cond (ltb (t.register R11) (t.register Rsp)) (t.register R11) (t.register Rsp) in
+            let is_least : least ≡ min (t.register R11) (t.register Rsp) = grind_qf only in
+            let facts = is_least & same & limits & still.has_room in
+            let u =
+              set_register Rsp least (set_flags (compared (t.register R11) (t.register Rsp)) t) in
+            go code.first.rest.rest.first tt tt refl (
+              go code.first.rest.rest.rest refl tt refl (
+                run_take_chains homes others _ to later u code.rest each_asked.1
+                  (λ own term listed. asked own term (inr listed))
+                  (record {
+                    framed = still.framed;
+                    changes = still.changes;
+                    same = still.same;
+                    is_own = still.is_own;
+                    has_room = omega only facts;
+                  })
+                  λ last v now lower each. rest last v now (omega only (lower, facts)) λ own. elim [
+                    | inl is_first ↦ rw is_first (omega only (lower, facts))
+                    | inr listed ↦ each own listed
+                  ])))

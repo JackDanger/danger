@@ -1,0 +1,459 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two copies of one leaf, whose operands read the same values.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.specializer_rules.specs.Decoding use are_read
+from Rattle.specializer_rules.specs.Following use Side, Widens, run
+from Rattle.specializer_rules.specs.Lemmas.Sharing use
+    KnowsResult, both_finish, both_run, faults_after_asking, value_is_confined
+from Rattle.specializer_rules.specs.Lemmas.Steps use fits_alike
+from Rattle.specializer_rules.specs.Lemmas.Values.Fizzling use
+    Fizzles, fizzles_at, fizzles_hides, moves_or_computes, only_moves, without_layout,
+    without_operand, without_plan
+from Rattle.specializer_rules.specs.Lemmas.Values.Numbered use
+    item, mentioned, numbered, numbering, runs_numbered
+from Rattle.specializer_rules.specs.Lemmas.Values.Reading use is_copied, runs_alike
+from Rattle.specializer_rules.specs.Lemmas.Values.Vectors use
+    HasPlainLanes, checks_alike, checks_lanes, giving, numbered_vector, vector_runs_numbered
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Denotation use Flow, finish_with, normally, reserving, run_statement
+from RattleDenotation.Expressions use Locals, read, update
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Local, Operand, Rvalue, Statement, Ty, VectorOp, assign, bulk, call, each_lane, generic, skip,
+    vector, ◌⨾◌
+from RattleLanguage.Types use Concrete, scalar, simd_of
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Copying use local_type
+from RattleMirOptimizer.Proofs.Copying.Guarded use reserving-bind
+from RattleMirOptimizer.Proofs.Hiding.Confined use Confined, KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, Known, KnowsValue, Relation, Secrets, knowing
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost
+from RattleMirOptimizer.Proofs.Locals.Running use asking
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, run_single
+from RattleMirOptimizer.Proofs.PlainLanes use laid_out_is_plain
+from RattleMirOptimizer.Proofs.Promote.Avoiding use confined_reserve
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleMirOptimizer.Proofs.Promote.Leaves use assigned, ending, is_leaf, leaf_runs, value_of
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleSpecializer.Leaves use Parts, inside, leaf_parts, rvalue_parts, target_of, vector_parts
+from RattleSpecializer.Meaning use Each
+from RattleTrees.Proofs.Tree use fault-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- If the old operand has a value, the new one has it too, and it names no private block.
+abbrev pub ReadsAlike : (new old : Side) → Secrets → (l m : Locals) (a b : Operand) → Type 0
+ReadsAlike new old now l m a b =
+    (value : Value)
+    → read old.context m b ≡ some value
+    → (read new.context l a ≡ some value) × KnowsValue now.known value
+
+pub record IsSameLeaf (new old : Side) (now : Secrets) (l m : Locals) (a b : Parts Statement)
+    (x y : Local) : Type 0 where
+  pub operands : Each (ReadsAlike new old now l m) a.operands b.operands
+  pub mentions : map (mentioned new.context) a.mentions ≡ map (mentioned old.context) b.mentions
+  pub targets : local_type new.context new.types x ≡ local_type old.context old.types y
+  pub same_program : new.context.declarations ≡ old.context.declarations
+
+mod _ (new old : Side) (now : Secrets) (l m : Locals) where
+  same_count : (news olds : List Operand)
+      → Each (ReadsAlike new old now l m) news olds
+      → length news ≡ length olds
+  same_count [] [] _ = refl
+  same_count (_ ∷ news) (_ ∷ olds) h = ap suc (same_count news olds h.1)
+  same_count _ _ never = absurd never
+
+  same_values : (news olds : List Operand)
+      → Each (ReadsAlike new old now l m) news olds
+      → are_read old.context m olds ≡ true
+      → map (read new.context l) news ≡ map (read old.context m) olds
+  same_values [] [] _ _ = refl
+  same_values (first ∷ news) (other ∷ olds) h all_read =
+      let (value, found) = some_found (read old.context m other) (grind_qf only all_read) in
+      ap₂ ◌∷◌ ((h.0 value found).0 ∙ sym found) (same_values news olds h.1 (grind_qf only all_read))
+  same_values _ _ never _ = absurd never
+
+  same_items : (news olds : List Operand)
+      → Each (ReadsAlike new old now l m) news olds
+      → (x : Local) (value : Value) → item (map (read old.context m) olds) x ≡ some value
+      → (item (map (read new.context l) news) x ≡ some value) × KnowsValue now.known value
+  same_items [] [] _ _ value never = absurd (none-ne-some value never)
+  same_items (_ ∷ _) (_ ∷ _) h zero value found = h.0 value found
+  same_items (_ ∷ news) (_ ∷ olds) h (suc x) value found = same_items news olds h.1 x value found
+  same_items _ _ never _ _ _ = absurd never
+
+record Assigns (it : Statement) (x : Local) : Type 0 where
+  is_a_leaf : is_leaf it ≡ true
+  copied : is_copied it ≡ true
+  target : assigned it ≡ some x
+
+abbrev HasForm : Statement → Option (Parts Statement) → Type 0
+HasForm it (some parts) =
+    Assigns it (target_of it) × ((count : ℕ) → Assigns (numbered parts.left count) 0)
+HasForm _ none = Unit
+
+has_form : (it : Statement) → is_copied it ≡ true → HasForm it (leaf_parts it)
+has_form (assign x e) _ = by_parts (rvalue_parts e)
+  where
+    by_parts : (found : Option (Parts Rvalue))
+        → HasForm (assign x e) (elim found [
+          | some it ↦
+              some
+                (record { left = assign 0 it.left; operands = it.operands; mentions = it.mentions })
+          | none ↦ none
+        ])
+    by_parts (some _) = search
+    by_parts none = tt
+has_form (bulk _ _ _) _ = search
+has_form (call _ _ _) _ = search
+has_form _ never = absurd (false≢true never)
+
+-- What a numbered leaf computes, once it has its tables.
+abbrev computing : Context → Statement → Locals → Code Value
+computing context it locals =
+    asking context it locals (value_of context (some (generic 0)) it locals)
+
+runs_as_numbered : (side : Side) (it : Statement) (parts : Parts Statement) (locals : Locals)
+    → is_copied it ≡ true
+    → leaf_parts it ≡ some parts
+    → run side (it ⨾ skip) locals ≡ (
+        computing
+          (numbering side.context side.types (target_of it) parts.mentions)
+          (numbered parts.left (length parts.operands))
+          (item (map (read side.context locals) parts.operands))
+        >>= finish_with side.context side.types locals (target_of it))
+runs_as_numbered side it parts locals copied found =
+    let form = (subst (HasForm it) found (has_form it copied)).0 in
+    let runs = runs_numbered side.context side.types locals it parts copied found in
+    let finish = finish_with side.context side.types locals (target_of it) in
+    run_single side.context side.types it locals
+    ∙ ap (asking side.context it locals) (
+        leaf_runs side.context side.types it locals form.is_a_leaf ∙ λ i.
+        value_of side.context (bind (form.target i) (get_elem? side.types)) it locals
+        >>= ending side.context side.types (form.target i) locals)
+    ∙ sym (reserving-bind _ _ _ finish)
+    ∙ sym λ i. reserving (runs.asks i) for_tables (runs.computes i) >>= finish
+
+computing_is_confined : (context : Context) (it : Statement) (locals : Locals) (known : Known)
+    → is_leaf it ≡ true
+    → assigned it ≡ some 0
+    → KnowsLocals known locals
+    → Confined (KnowsResult context [ generic 0 ] (some 0)) known (computing context it locals)
+computing_is_confined context it locals known leaf target h = confined_reserve _ _ _ λ more within.
+    subst
+      (λ found.
+        Confined (KnowsResult context [ generic 0 ] found) more
+          (value_of context (bind found (get_elem? [ generic 0 ])) it locals))
+      target
+      (value_is_confined context [ generic 0 ] it locals more leaf
+        λ x value found. value_within known more within value (h x value found))
+
+abbrev pub Ends :
+    (new old : Side) → Relation Flow Flow → Secrets → (l m : Locals) (x y : Local) → Type 0
+Ends new old After now l m x y =
+    (more : Known) (value : Value)
+    → Widens now more
+    → KnowsValue more value
+    → Fits old.context old.types y value
+    → After (knowing now more) (normally (update l x value)) (normally (update m y value))
+
+copied_leaf_hides :
+    {setting : Setting} {new old : Side} {After : Relation Flow Flow} {now : Secrets} {l m : Locals}
+    (s t : Statement) (a b : Parts Statement)
+    → (is_copied s ≡ true) × (is_copied t ≡ true)
+    → (leaf_parts s ≡ some a) × (leaf_parts t ≡ some b) × (a.left ≡ b.left)
+    → IsSameLeaf new old now l m a b (target_of s) (target_of t)
+    → Ends new old After now l m (target_of s) (target_of t)
+    → Hides setting After now (run new (s ⨾ skip) l) (run old (t ⨾ skip) m)
+copied_leaf_hides {setting} {new} {old} {After} {now} {l} {m} s t a b copied parts same after =
+    hides_at
+      (runs_as_numbered new s a l copied.0 parts.0 ∙ λ i.
+        computing
+          (record {
+            declarations = same.same_program i;
+            environment = same.targets i ∷ same.mentions i;
+          })
+          (numbered (parts.2 i) (same_count new old now l m _ _ same.operands i)) more_values
+        >>= finish_new)
+      (runs_as_numbered old t b m copied.1 parts.1)
+      (elim (runs_alike context (some (generic 0)) values more_values each leaf form.copied) [
+        | inl faults ↦
+            let needed = is_some (late_method leaf) in
+            let value = value_of context (some (generic 0)) leaf values in
+            hides_at refl (reserving-bind needed for_tables value finish_old) (
+              faults_after_asking needed
+                (ap (λ it. it >>= finish_old) faults ∙ fault-bind finish_old))
+        | inr computes ↦
+            hides_at
+              (sym
+                λ i. reserving (is_some (late_method leaf)) for_tables (computes i) >>= finish_new)
+              refl
+              (both_run
+                (computing_is_confined context leaf values now.known form.is_a_leaf form.target
+                  λ x value found. (alike x value found).1)
+                finish_new finish_old finished)
+      ])
+  where
+    context : Context
+    context = numbering old.context old.types (target_of t) b.mentions
+
+    leaf : Statement
+    leaf = numbered b.left (length b.operands)
+
+    form : Assigns leaf 0
+    form = (subst (HasForm t) parts.1 (has_form t copied.1)).1 (length b.operands)
+
+    values : Locals
+    values = item (map (read old.context m) b.operands)
+
+    more_values : Locals
+    more_values = item (map (read new.context l) a.operands)
+
+    alike : (x : Local) (value : Value)
+        → values x ≡ some value
+        → (more_values x ≡ some value) × KnowsValue now.known value
+    alike = same_items new old now l m a.operands b.operands same.operands
+
+    each : (x : Local) → AtMost (values x) (more_values x)
+    each x = record { keeps = λ value found. (alike x value found).0 }
+
+    finish_new : Value → Code Flow
+    finish_new = finish_with new.context new.types l (target_of s)
+
+    finish_old : Value → Code Flow
+    finish_old = finish_with old.context old.types m (target_of t)
+
+    finished : (more : Known) (value : Value)
+        → Widens now more
+        → KnowsResult context [ generic 0 ] (some 0) more value
+        → Hides setting After (knowing now more) (finish_new value) (finish_old value)
+    finished more value widens known = both_finish new old l m _ _ value λ fit.
+        let plain : Side = record { context = context; types = [ generic 0 ] } in
+        (fits_alike new old _ _ value same.targets same.same_program fit,
+          after more value widens (known (fits_alike plain old 0 (target_of t) value refl refl fit))
+            fit)
+
+-- ## Vectors
+
+abbrev whole : Parts VectorOp → Parts Statement
+whole it = record { left = vector 0 it.left; operands = it.operands; mentions = it.mentions }
+
+in_whole : (x : Local) (op : VectorOp) (it : Parts Statement)
+    → leaf_parts (vector x op) ≡ some it
+    → (own : Parts VectorOp) × (vector_parts op ≡ some own) × (whole own ≡ it)
+in_whole x op it = by_parts (vector_parts op)
+  where
+    by_parts : (found : Option (Parts VectorOp))
+        → inside (vector 0) found ≡ some it
+        → (own : Parts VectorOp) × (found ≡ some own) × (whole own ≡ it)
+    by_parts (some own) is = (own, refl, some-injective _ it is)
+    by_parts none never = absurd (none-ne-some it never)
+
+abbrev operation_of : Statement → Option VectorOp
+operation_of (vector _ op) = some op
+operation_of _ = none
+
+copied_form : (it : Statement) (parts : Parts Statement)
+    → leaf_parts it ≡ some parts
+    → ((is_copied it ≡ true) × (operation_of parts.left ≡ none))
+      ⊎ ((x : Local) × (op : VectorOp) × (it ≡ vector x op))
+copied_form (assign _ e) parts is = inl (refl, by_parts (rvalue_parts e) is)
+  where
+    by_parts : (found : Option (Parts Rvalue))
+        → elim found as (λ _. Option (Parts Statement)) [
+          | some it ↦
+              some
+                (record { left = assign 0 it.left; operands = it.operands; mentions = it.mentions })
+          | none ↦ none
+        ]
+          ≡ some parts
+        → operation_of parts.left ≡ none
+    by_parts (some _) found = rw (← some-injective _ parts found)
+    by_parts none never = absurd (none-ne-some parts never)
+copied_form (bulk _ _ _) parts is = inl (refl, rw (← some-injective _ parts is))
+copied_form (call _ _ _) parts is = inl (refl, rw (← some-injective _ parts is))
+copied_form (vector x op) _ _ = inr (x, op, refl)
+copied_form _ parts never = absurd (none-ne-some parts never)
+
+mod _ {setting : Setting} {new old : Side} {After : Relation Flow Flow} {now : Secrets}
+    {l m : Locals} (x y : Local) (s t : VectorOp) (a b : Parts VectorOp)
+    (parts : (vector_parts s ≡ some a) × (vector_parts t ≡ some b) × (a.left ≡ b.left))
+    (same : IsSameLeaf new old now l m (whole a) (whole b) x y)
+    (after : Ends new old After now l m x y) where
+  abbrev Goal : Type 1
+  Goal = Hides setting After now (run new (vector x s ⨾ skip) l) (run old (vector y t ⨾ skip) m)
+
+  fizzling : Fizzles (run_statement old.context old.types (vector y t) m) → Goal
+  fizzling it = fizzles_hides (fizzles_at (run_single old.context old.types (vector y t) m) it)
+
+  runs_as :
+      (side : Side) (z : Local) (op : VectorOp) (it : Parts VectorOp) (locals : Locals) (ty : Ty)
+      → get_elem? side.types z ≡ some ty
+      → vector_parts op ≡ some it
+      → (checks_lanes op ≡ true → HasPlainLanes side.context ty)
+      → run side (vector z op ⨾ skip) locals ≡ (
+          value_of
+            (giving side.context ty it.mentions)
+            (some (generic 0))
+            (vector 0 (numbered_vector it.left (length it.operands)))
+            (item (map (read side.context locals) it.operands))
+          >>= finish_with side.context side.types locals z)
+  runs_as side z op it locals ty typed found plain =
+      let finish = finish_with side.context side.types locals z in
+      run_single side.context side.types (vector z op) locals
+      ∙ leaf_runs side.context side.types (vector z op) locals refl
+      ∙ ap (λ own. value_of side.context own (vector z op) locals >>= finish) typed
+      ∙ ap (λ code. code >>= finish)
+          (sym (vector_runs_numbered side.context locals ty z op it found plain))
+
+  mod _ (ty own : Ty) (typed : get_elem? old.types y ≡ some ty)
+      (also_typed : get_elem? new.types x ≡ some own)
+      (plain : checks_lanes t ≡ true → HasPlainLanes old.context ty)
+      (all_read : are_read old.context m b.operands ≡ true) where
+    same_type : concrete new.context own ≡ concrete old.context ty
+    same_type = rw (typed, also_typed) at same.targets
+
+    abbrev context : Context
+    context = giving old.context ty b.mentions
+
+    abbrev leaf : Statement
+    leaf = vector 0 (numbered_vector b.left (length b.operands))
+
+    abbrev values : Locals
+    values = item (map (read old.context m) b.operands)
+
+    finished : (more : Known) (value : Value)
+        → Widens now more
+        → KnowsResult context [ generic 0 ] (some 0) more value
+        → Hides setting After
+            (knowing now more)
+            (finish_with new.context new.types l x value)
+            (finish_with old.context old.types m y value)
+    finished more value widens known = both_finish new old l m _ _ value λ fit.
+        let bare : Side = record { context = context; types = [ generic 0 ] } in
+        (fits_alike new old _ _ value same.targets same.same_program fit,
+          after more value widens (known (fits_alike bare old 0 y value (rw typed) refl fit)) fit)
+
+    both_compute : Goal
+    both_compute =
+        hides_at
+          (runs_as new x s a l own also_typed parts.0 (λ checks lane count is.
+              plain (sym (checks_alike s t a b parts) ∙ checks) lane count (sym same_type ∙ is))
+            ∙ λ i.
+                value_of
+                  (record {
+                    declarations = same.same_program i;
+                    environment = same_type i ∷ same.mentions i;
+                  })
+                  (some (generic 0))
+                  (vector 0
+                    (numbered_vector (parts.2 i) (same_count new old now l m _ _ same.operands i)))
+                  (item (same_values new old now l m _ _ same.operands all_read i))
+                >>= finish_with new.context new.types l x)
+          (runs_as old y t b m ty typed parts.1 plain)
+          (both_run
+            (computing_is_confined context leaf values now.known refl refl λ u value found.
+              (same_items new old now l m a.operands b.operands same.operands u value found).1)
+            _ _ finished)
+
+  mod _ (ty : Ty) (typed : get_elem? old.types y ≡ some ty) where
+    with_type :
+        is_some (concrete old.context ty) ≡ true
+        → (checks_lanes t ≡ true → HasPlainLanes old.context ty)
+        → Goal
+    with_type known plain = by_reads (are_read old.context m b.operands) refl
+      where
+        by_own : (found : Option Ty)
+            → get_elem? new.types x ≡ found
+            → are_read old.context m b.operands ≡ true
+            → Goal
+        by_own (some own) is all_read = both_compute ty own typed is plain all_read
+        by_own none is _ =
+            let missing = rw (typed, is) at same.targets in absurd (grind_qf only (known, missing))
+
+        by_reads : (test : Bool) → are_read old.context m b.operands ≡ test → Goal
+        by_reads true all_read = by_own (get_elem? new.types x) refl all_read
+        by_reads false unread =
+            fizzling (without_operand old.context old.types m y t (rw parts.1 unread))
+
+    by_layout :
+        only_moves t ≡ true → (found : Option Layout) → type_layout old.context ty ≡ found → Goal
+    by_layout moves none missing =
+        fizzling (without_layout old.context old.types m y t ty typed missing moves)
+    by_layout _ (some layout) found =
+        let (own, known, laid_out) =
+          bind_found (concrete old.context ty) (layout_of old.context.declarations) found in
+        with_type (ap is_some known) λ _ lane count is.
+          laid_out_is_plain old.context.declarations (simd_of (scalar lane) count) (
+            subst (λ it. is_some (layout_of old.context.declarations it) ≡ true)
+              (some-injective own _ (sym known ∙ is)) (ap is_some laid_out))
+
+  by_type : (found : Option Ty) → get_elem? old.types y ≡ found → Goal
+  by_type none missing = fizzling (without_plan old.context old.types m y t (rw missing))
+  by_type (some ty) typed = elim (moves_or_computes t b parts.1) [
+    | inl moves ↦ by_layout ty typed moves _ refl
+    | inr (e, is) ↦ by_lanes e is (concrete old.context ty) refl
+  ]
+    where
+      by_lanes : (e : Rvalue)
+          → t ≡ each_lane e
+          → (found : Option Concrete) → concrete old.context ty ≡ found
+          → Goal
+      by_lanes _ is none missing =
+          fizzling (without_plan old.context old.types m y t (rw (typed, is, missing)))
+      by_lanes _ is (some _) known =
+          with_type ty typed (ap is_some known)
+            λ never. absurd (false≢true (sym (ap checks_lanes is) ∙ never))
+
+  vectors_hide : Goal
+  vectors_hide = by_type (get_elem? old.types y) refl
+
+pub same_leaf_hides :
+    {setting : Setting} {new old : Side} {After : Relation Flow Flow} {now : Secrets} {l m : Locals}
+    (s t : Statement) (a b : Parts Statement)
+    → (leaf_parts s ≡ some a) × (leaf_parts t ≡ some b) × (a.left ≡ b.left)
+    → IsSameLeaf new old now l m a b (target_of s) (target_of t)
+    → Ends new old After now l m (target_of s) (target_of t)
+    → Hides setting After now (run new (s ⨾ skip) l) (run old (t ⨾ skip) m)
+same_leaf_hides {setting} {new} {old} {After} {now} {l} {m} s t a b parts same after =
+    elim (copied_form s a parts.0) [
+      | inl (copied, plain) ↦ elim (copied_form t b parts.1) [
+        | inl (also, _) ↦ copied_leaf_hides s t a b (copied, also) parts same after
+        | inr (y, op, is) ↦
+            let (own, _, made) = in_whole y op b (rw is at parts.1) in
+            absurd (
+              none-ne-some own.left
+                (sym plain ∙ ap operation_of parts.2 ∙ ap (λ it. operation_of it.left) (sym made)))
+      ]
+      | inr (x, first, is) ↦
+          let (own, found, made) = in_whole x first a (rw is at parts.0) in
+          let form = ap (λ it. operation_of it.left) made ∙ ap operation_of parts.2 in
+          elim (copied_form t b parts.1) [
+            | inl (_, plain) ↦ absurd (none-ne-some own.left (sym plain ∙ sym form))
+            | inr (y, second, also) ↦
+                let (other, also_found, also_made) = in_whole y second b (rw also at parts.1) in
+                let left =
+                  some-injective own.left other.left
+                    (form ∙ ap (λ it. operation_of it.left) (sym also_made)) in
+                rw (is, also)
+                  (vectors_hide {new = new} {old = old} x y first second own other
+                    (found, also_found, left) (rw (made, also_made) (rw (is, also) at same))
+                    (rw (is, also) at after))
+          ]
+    ]

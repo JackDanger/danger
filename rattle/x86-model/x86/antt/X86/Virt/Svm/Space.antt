@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The address space that a VMCB describes, and what an exit reports of it.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.Choice.{
+  absentEntryUnmarked, nestedFetchMarked, svmReportsFree, trappedFetchLooksUser,
+}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBits, eqNat, false, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌==◌, ◌^^^◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Guest.NestedEntry.{GuestAccessKind-isTable}
+use X86.Machine.Guest.TlbFlush
+use X86.Msr.Masks.{bitsAt, everyBit}
+use X86.Sem.Sem.{Sem, anyOf, pure, shows, showsIf, ◌>>=◌}
+use X86.State.GuestSpace.{ApicPage, GuestSpace, NestedPaging, NptControls}
+use X86.State.Paging
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.SvmState.{Vmcb}
+use X86.State.Translation.{
+  Access-isFetch, Access-isShadow, Access-isUser, Access-stores, NestedFault, TlbFlush,
+  eqNestedFaultCause,
+}
+use X86.State.Translation.NestedFaultCause.{misconfigured, notPresent, permissions}
+use X86.State.Vmcb
+use X86.Std.List
+use X86.Virt.Space.{NestedFault-physical, Regs-hostPaging, logRoom}
+
+-- APM 2 15.25.5, 15.25.13 and 15.25.14.
+unfoldable pub Vmcb-space : (v : Vmcb) (host : Regs) → GuestSpace
+Vmcb-space v host =
+    let controls : NptControls = record {
+      rogpt = Vmcb.control v Vmcb.rogptEnable;
+      gmet = Vmcb.control v Vmcb.gmetEnable;
+      sss = Vmcb.control v Vmcb.sssEnable && host.cr4.pae && host.efer.nxe;
+    } in
+    record {
+      asid = Vmcb.guestAsid v;
+      nested =
+          if Vmcb.nests v
+          then some (NestedPaging.npt (Vmcb.word v Vmcb.nestedCr3) controls)
+          else none;
+      host = Regs-hostPaging host;
+      pdptes = [];
+      refused = none;
+      logRoom = if Vmcb.logs v then some (logRoom (Vmcb.logIndex v)) else none;
+      sharesMisses = false;
+      apicPage =
+          if Vmcb.xAvic v
+          then some (ApicPage.guest (Vmcb.frame v Vmcb.apicBar) (Vmcb.frame v Vmcb.backingPage))
+          else none;
+    }
+
+-- NW, CD, PG, CR3, PSE, PAE, PGE, LME, LMA and NXE are the same. APM 2 15.16.
+unfoldable pub Vmcb-samePaging : (v old : Vmcb) → Bool
+Vmcb-samePaging v old =
+    List.all {A = Nat × Bits 64}
+      [
+        (Vmcb.Save-cr0, bitsAt [ 29, 30, 31 ]),
+        (Vmcb.Save-cr3, everyBit),
+        (Vmcb.Save-cr4, bitsAt [ 4, 5, 7 ]),
+        (Vmcb.Save-efer, bitsAt [ 8, 10, 11 ]),
+      ]
+      λ x. (Vmcb.word v x.0 ^^^ Vmcb.word old x.0) &&& x.1 == 0 # 64
+
+-- What TLB control asks for, or `none` for a reserved value. APM 2 15.16.1.
+unfoldable pub Vmcb-flushes : (v : Vmcb) → Option (List TlbFlush)
+Vmcb-flushes v =
+    let asid = Vmcb.guestAsid v in
+    List.lookup (Vmcb.tlbCommand v) [
+      (0, []),
+      (1, [ TlbFlush.allAsids ]),
+      (3, [ TlbFlush.oneAsid asid ]),
+      (7, [ TlbFlush.asidKeepGlobals asid ]),
+    ]
+
+-- A fetch may report only its page.
+unfoldable pub NestedFault-reported : (f : NestedFault) → Sem (Bits 64)
+NestedFault-reported f =
+    if Access-isFetch f.target.access
+    then anyOf (NestedFault-physical f) [ Bits.splice (NestedFault-physical f) 0 (0 # 12) ]
+    else pure (NestedFault-physical f)
+
+-- The accesses that GMET and SSS check keep the guest's privilege. The SSS mark of a guest's table
+-- is usually left out. APM 2 15.25.6.
+unfoldable pub NestedFault-errorCode : (f : NestedFault) (r : Paging) → Sem (Bits 64)
+NestedFault-errorCode f r = do
+  let acc = f.target.access
+  let byLevel : Bool = elim (Paging.nested r) [
+    | some (NestedPaging.npt _ c) ↦ (c.gmet && Access-isFetch acc) || (c.sss && Access-isShadow acc)
+    | _ ↦ false
+  ]
+  wrong ← showsIf trappedFetchLooksUser byLevel
+  let table = GuestAccessKind-isTable f.target.purpose
+  unmarked ←
+      if table && f.shadow
+      then do pure (! (← shows svmReportsFree))
+      else showsIf absentEntryUnmarked (f.shadow && f.cause != permissions)
+  fetch ←
+      if r.guest.host.pae && r.guest.host.nxe
+      then pure (Access-isFetch acc)
+      else shows nestedFetchMarked
+  pure (
+      Bits.ofFlags 64 [
+        (0, f.cause != notPresent),
+        (1, Access-stores acc),
+        (2, Access-isUser acc || ! byLevel || wrong),
+        (3, f.cause == misconfigured),
+        (4, fetch),
+        (6, Access-isShadow acc),
+        (32, ! table),
+        (33, table),
+        (37, f.shadow && ! unmarked),
+      ])

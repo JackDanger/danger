@@ -1,0 +1,683 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The names in each module.
+
+mod binding;
+mod common;
+mod crates;
+mod globs;
+pub(crate) mod imports;
+mod index;
+mod lookup;
+mod passage;
+mod paths;
+mod rules;
+
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+mod loose;
+
+use crate::Error;
+use base::{IdVec, ItemId, Name, hash_with};
+pub(crate) use binding::{Binding, Namespace, Target};
+use common::Common;
+pub(crate) use crates::ExternCrate;
+use encoding::{Encode, compact};
+use globs::GlobIndex;
+use index::{Index, Place};
+pub(crate) use lookup::{Found, dollar_crate};
+pub(crate) use loose::is_loose_item;
+pub(crate) use passage::Rivals;
+pub(crate) use rules::Position;
+use rules::Rules;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use types::{FullName, IdLists, Visibility};
+
+pub(crate) const NAMESPACES: [Namespace; 2] = [Namespace::Types, Namespace::Values];
+
+/// The first segment of `::a::b`. It is like a module that has just the crate's dependencies.
+pub(crate) const ALL_CRATES: &str = "::";
+
+pub(crate) const IMPORTABLE: [Namespace; 3] = [
+    Namespace::Types,
+    Namespace::Values,
+    Namespace::Macros,
+];
+
+/// An interface's bindings, in the form that all its dependents share.
+#[derive(Drop)]
+pub(crate) struct PublicNames {
+    bindings: IdVec<(), Binding>,
+    /// The key and the position of each that has a name.
+    named: Vec<(ItemId, usize)>,
+    /// The positions of the modules and the macros among those.
+    on_macro_paths: Vec<usize>,
+    /// Those that are `_`.
+    unnamed: Vec<Binding>,
+    keys_by_parent: IdLists,
+    ghost has_named: { All (λ it. it.1 < length bindings) named },
+}
+
+/// One of a library's bindings.
+#[derive(Drop)]
+struct Shared {
+    names: Arc<PublicNames>,
+    library: usize,
+    position: usize,
+    ghost is_there: { position < length (names).bindings },
+}
+
+impl Shared {
+    #[inline]
+    fn binding(&self) -> &Binding {
+        &self.names.bindings.as_slice()[self.position]
+    }
+}
+
+impl PublicNames {
+    pub(crate) fn new(bindings: IdVec<(), Binding>) -> Self {
+        let (mut named, mut unnamed, mut keys_by_parent) = (Vec::new(), Vec::new(), IdLists::new());
+        let (all, mut on_macro_paths) = (bindings.as_slice(), Vec::new());
+        for position in 0..all.len() {
+            let binding = &all[position];
+            if binding.name.as_str() == "_" {
+                unnamed.push(binding.clone());
+            } else {
+                let key = binding.namespace.mark(binding.key());
+                named.push((key, position));
+                keys_by_parent.push(binding.parent, key);
+                if binding.is_module_or_macro() {
+                    on_macro_paths.push(position);
+                }
+            }
+        }
+        PublicNames {
+            bindings,
+            named,
+            on_macro_paths,
+            unnamed,
+            keys_by_parent,
+        }
+    }
+
+    pub(crate) fn bindings(&self) -> &[Binding] {
+        self.bindings.as_slice()
+    }
+
+    pub(crate) fn unnamed(&self) -> &[Binding] {
+        &self.unnamed
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Bindings {
+    /// Each after its key.
+    named: Vec<(ItemId, Binding)>,
+    /// Those called `_`, which have no key.
+    unnamed: Vec<Binding>,
+}
+
+impl Bindings {
+    pub(crate) fn new(all: Vec<Binding>) -> Self {
+        let (mut named, mut unnamed) = (Vec::with_capacity(all.len()), Vec::new());
+        for binding in all {
+            if binding.name.as_str() == "_" {
+                unnamed.push(binding);
+            } else {
+                named.push((binding.namespace.mark(binding.key()), binding));
+            }
+        }
+        Bindings { named, unnamed }
+    }
+}
+
+/// A `use from::*`, as the module that it is in, `from` and its visibility.
+pub(crate) type Opened = (ItemId, ItemId, Visibility);
+
+#[derive(Drop)]
+pub(crate) struct Names {
+    root: ItemId,
+    dependencies: Vec<FullName>,
+    /// Other names for crates. They hide those of the dependencies, and a later one hides an earlier.
+    crate_aliases: Vec<(Name, ItemId)>,
+    /// `core`'s prelude, and those of `std` that come before it.
+    prelude: Option<ItemId>,
+    std_preludes: Vec<ItemId>,
+    libraries: Vec<Arc<PublicNames>>,
+    index: Index,
+    /// The parent and the path of each of this crate's modules, apart from its root.
+    modules: HashMap<ItemId, (ItemId, Arc<FullName>)>,
+    /// Those that are in a function's body.
+    blocks: HashSet<ItemId>,
+    /// Those whose braces a macro wrote.
+    expanded: HashSet<ItemId>,
+    globs: Vec<Opened>,
+    globs_by_module: HashMap<ItemId, Vec<(ItemId, Visibility)>>,
+    glob_index: GlobIndex,
+    extern_crates: Vec<ExternCrate>,
+    /// The modules with a glob that isn't private.
+    reexporters: Vec<ItemId>,
+    reexporting: HashSet<ItemId>,
+    /// The impl that a block is the outermost one of a member of.
+    impls_around: HashMap<ItemId, ItemId>,
+    rules: Rules,
+    /// The hash of the last name in each import.
+    imported: HashSet<ItemId>,
+    /// For each module that picks a dialect, whether its comparisons are loose.
+    loose: HashMap<ItemId, bool>,
+    common: Option<Common>,
+    start: Option<Arc<common::Start>>,
+}
+
+fn std_preludes(is_unconfined: bool) -> Vec<ItemId> {
+    let prelude = ItemId::root("std").child("prelude");
+    if is_unconfined {
+        vec![prelude.child("unconfined"), prelude]
+    } else {
+        vec![prelude]
+    }
+}
+
+impl Names {
+    pub(crate) fn new(root: ItemId) -> Self
+        ensures { result.index ≡ 0 }
+    {
+        Names {
+            root,
+            dependencies: Vec::new(),
+            crate_aliases: Vec::new(),
+            prelude: None,
+            std_preludes: Vec::new(),
+            libraries: Vec::new(),
+            index: Index::new(),
+            modules: HashMap::new(),
+            blocks: HashSet::new(),
+            expanded: HashSet::new(),
+            globs: Vec::new(),
+            globs_by_module: HashMap::new(),
+            glob_index: GlobIndex::new(),
+            extern_crates: Vec::new(),
+            reexporters: Vec::new(),
+            reexporting: HashSet::new(),
+            impls_around: HashMap::new(),
+            rules: Rules::new(),
+            imported: HashSet::new(),
+            loose: HashMap::new(),
+            common: None,
+            start: None,
+        }
+    }
+
+    /// No names, but this module and those that it is in.
+    pub(crate) fn around(&self, mut module: ItemId) -> Names {
+        let mut names = Names::new(self.root);
+        names.prelude = self.prelude;
+        while let Some((parent, path)) = self.modules.get(&module) {
+            names.modules.insert(module, (*parent, path.clone()));
+            if self.is_block(module) {
+                names.blocks.insert(module);
+            }
+            module = *parent;
+        }
+        names
+    }
+
+    pub(crate) fn reserve_shared(&mut self, additional: usize)
+        ensures { self.new.index ≡ self.old.index }
+    {
+        self.index.reserve(additional);
+    }
+
+    /// Takes all but its `_`s. It is false if an earlier library gives a name another meaning.
+    pub(crate) fn add_library(&mut self, library: &Arc<PublicNames>) -> bool
+        requires { self.old.index ≡ 0 }
+        ensures { self.new.index ≡ self.old.index }
+    {
+        let number = self.libraries.len();
+        self.libraries.push(library.clone());
+        self.common = None;
+
+        for &(key, position) in &library.named {
+            let shared = Shared {
+                names: library.clone(),
+                library: number,
+                position,
+            };
+            if !self.index.share(key, shared) && !self.agrees_with(key, library, position) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn agrees_with(&self, key: ItemId, library: &PublicNames, position: usize) -> bool {
+        match (self.with_key(key), library.bindings().get(position)) {
+            (Some(old), Some(new)) => old.has_name_of(new) && old.target == new.target,
+            _ => false,
+        }
+    }
+
+    /// Whether another name has this one's key.
+    pub(crate) fn collides(&self, binding: &Binding) -> bool {
+        let key = binding.namespace.mark(binding.key());
+        matches!(self.with_key(key), Some(other) if !other.has_name_of(binding))
+    }
+
+    /// Says whether the name was free.
+    pub(crate) fn bind(&mut self, binding: Binding) -> bool {
+        self.glob_index.add_name(&binding);
+        self.note_common(&binding);
+        if binding.name.as_str() != "_" {
+            return self
+                .index
+                .push_named(binding.namespace.mark(binding.key()), binding);
+        }
+        self.index.push_unnamed(binding);
+        true
+    }
+
+    /// Takes out what one file has bound, for [`Self::bind_all`].
+    pub(crate) fn take_bindings(&mut self) -> Bindings {
+        Bindings::new(std::mem::replace(&mut self.index, Index::new()).into_own())
+    }
+
+    /// Binds every name that is free, and fails if one isn't.
+    pub(crate) fn bind_each(&mut self, files: Vec<Bindings>) -> Result<(), Error> {
+        let mut total = 0usize;
+        for file in &files {
+            total = total.saturating_add(file.named.len());
+        }
+        self.index.reserve(total);
+
+        let (mut last, mut outcome) = (Vec::new(), Ok(()));
+        for Bindings { named, mut unnamed } in files {
+            for (key, binding) in named {
+                self.glob_index.add_name(&binding);
+                self.note_common(&binding);
+                if matches!(self.with_key(key), Some(other) if !other.has_name_of(&binding)) {
+                    outcome = Err(Error::IdCollision);
+                } else if !self.index.push_named(key, binding) {
+                    outcome = Err(Error::DuplicateName);
+                }
+            }
+            last.append(&mut unnamed);
+        }
+        for binding in last {
+            self.index.push_unnamed(binding);
+        }
+        outcome
+    }
+
+    /// If a name is taken or repeated, it changes nothing and returns false.
+    pub(crate) fn bind_all(&mut self, files: Vec<Bindings>) -> bool {
+        let count = self.index.own().len();
+        if self.bind_each(files).is_ok() {
+            return true;
+        }
+        self.keep_first(count);
+        false
+    }
+
+    fn keep_first(&mut self, count: usize) {
+        while count < self.index.own().len() {
+            self.index.pop();
+        }
+    }
+
+    pub(crate) fn unbind(&mut self, parent: ItemId, name: &str, namespace: Namespace) {
+        if self.get(parent, name, namespace).is_some() {
+            self.index.remove(namespace.mark(parent.child(name)));
+        }
+    }
+
+    /// Goes back to when this many had been added, and these were the globs.
+    pub(crate) fn undo(&mut self, count: usize, globs: Vec<Opened>) {
+        self.keep_first(count);
+        self.set_globs(globs);
+    }
+
+    /// Unlike [`Self::unbind`], this also finds a `_`.
+    pub(crate) fn remove(&mut self, binding: &Binding) {
+        if binding.name.as_str() != "_" {
+            return self.unbind(binding.parent, binding.name.as_str(), binding.namespace);
+        }
+        if let Some(index) = position_of(self.index.own(), binding) {
+            self.index.remove_at(index);
+        }
+    }
+
+    pub(crate) fn note_import(&mut self, hash: ItemId) {
+        self.imported.insert(hash);
+    }
+
+    /// Whether an import, a glob or the prelude could pass this name on.
+    pub(crate) fn may_be_imported(&self, module: ItemId, name: &str) -> bool {
+        self.imported.contains(&ItemId::root(name)) || self.is_imported_whole(module)
+    }
+
+    /// A name in a module that re-exports a glob counts too, since it may hide one of that glob's.
+    pub(crate) fn is_imported_whole(&self, module: ItemId) -> bool {
+        self.is_prelude(module)
+            || self.reexports(module)
+            || self.globs.iter().any(|glob| glob.1 == module)
+    }
+
+    pub(crate) fn add_dependency(&mut self, krate: &str)
+        ensures { self.new.index ≡ self.old.index }
+    {
+        self.dependencies.push(FullName::root(krate));
+    }
+
+    pub(crate) fn add_crate_alias(&mut self, name: &str, krate: ItemId) {
+        self.crate_aliases.push((Name::new(name), krate));
+    }
+
+    /// The crate that the build gives this name.
+    pub(crate) fn given_crate(&self, name: &str) -> Option<ItemId> {
+        for (alias, krate) in self.crate_aliases.iter().rev() {
+            if alias.as_str() == name {
+                return Some(*krate);
+            }
+        }
+        self.dependency(name)
+    }
+
+    pub(crate) fn dependency(&self, name: &str) -> Option<ItemId> {
+        let id = ItemId::root(name);
+        for krate in &self.dependencies {
+            if krate.id() == id && krate.as_str() == name {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Whether the root or another module has this path's id.
+    pub(crate) fn has_other_module(&self, path: &FullName) -> bool {
+        path.id() == self.root || matches!(self.path_of(path.id()), Some(other) if *other != *path)
+    }
+
+    pub(crate) fn add_module(&mut self, path: &FullName, parent: ItemId) {
+        self.modules
+            .insert(path.id(), (parent, Arc::new(path.clone())));
+        self.note_shared(path.id());
+    }
+
+    pub(crate) fn add_block(&mut self, path: &FullName, parent: ItemId) {
+        self.add_module(path, parent);
+        self.blocks.insert(path.id());
+    }
+
+    pub(crate) fn note_expanded(&mut self, modules: &[ItemId]) {
+        self.expanded.extend(modules);
+    }
+
+    pub(crate) fn is_expanded(&self, module: ItemId) -> bool {
+        self.expanded.contains(&module)
+    }
+
+    pub(crate) fn add_glob(&mut self, glob: Opened) {
+        let (module, from, visibility) = glob;
+        let mut own = self.globs_by_module.remove(&module).unwrap_or(Vec::new());
+        if !own.contains(&(from, visibility)) {
+            self.globs.push(glob);
+            own.push((from, visibility));
+            self.note_shared(from);
+        }
+        self.globs_by_module.insert(module, own);
+        self.index_glob(module, from, visibility);
+
+        if visibility != Visibility::Within(self.named_module(module))
+            && self.reexporting.insert(module)
+        {
+            self.reexporters.push(module);
+        }
+    }
+
+    pub(crate) fn set_globs(&mut self, globs: Vec<Opened>) {
+        self.globs.clear();
+        self.globs_by_module.clear();
+        self.reexporters.clear();
+        self.reexporting.clear();
+        self.glob_index.forget_globs();
+        for &glob in &globs {
+            self.add_glob(glob);
+        }
+    }
+
+    pub(crate) fn reexporters(&self) -> &[ItemId] {
+        &self.reexporters
+    }
+
+    pub(crate) fn reexports(&self, module: ItemId) -> bool {
+        !self.reexporters.is_empty() && self.reexporting.contains(&module)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_globs(&self, module: ItemId) -> bool {
+        !self.globs_of(module).is_empty()
+    }
+
+    pub(crate) fn set_prelude(&mut self, module: ItemId)
+        ensures { self.new.index ≡ self.old.index }
+    {
+        self.prelude = Some(module);
+        self.common = None;
+    }
+
+    /// Does nothing unless the crate depends on `std`.
+    pub(crate) fn set_std_preludes(&mut self, is_unconfined: bool) {
+        self.std_preludes = match self.dependency("std") {
+            Some(_) => std_preludes(is_unconfined),
+            None => Vec::new(),
+        };
+        self.list_common();
+    }
+
+    pub(crate) fn std_preludes(&self) -> &[ItemId] {
+        &self.std_preludes
+    }
+
+    pub(crate) fn is_prelude(&self, module: ItemId) -> bool {
+        self.prelude == Some(module) || self.std_preludes.contains(&module)
+    }
+
+    /// Whether it is one prelude's, and a prelude that comes first has its name too.
+    pub(crate) fn is_hidden_by_prelude(&self, binding: &Binding) -> bool {
+        for &prelude in &self.std_preludes {
+            if prelude == binding.parent || !self.is_prelude(binding.parent) {
+                return false;
+            } else if self
+                .get(prelude, binding.name.as_str(), binding.namespace)
+                .is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a name that a module doesn't have is looked for in the same places.
+    pub(crate) fn has_same_fallbacks(&self, other: &Names) -> bool {
+        self.dependencies == other.dependencies
+            && self.crate_aliases == other.crate_aliases
+            && self.extern_crates == other.extern_crates
+            && self.prelude == other.prelude
+            && self.std_preludes == other.std_preludes
+            && self.globs == other.globs
+    }
+
+    pub(crate) fn root(&self) -> ItemId {
+        self.root
+    }
+
+    pub(crate) fn prelude(&self) -> Option<ItemId> {
+        self.prelude
+    }
+
+    /// The crate's own, each `_`, and any of another crate's that an edit has since brought.
+    pub(crate) fn added(&self) -> &[Binding] {
+        self.index.own()
+    }
+
+    /// Adds those of a module's or an enum's bindings that aren't among [`Self::added`].
+    pub(crate) fn push_shared<'a>(&'a self, parent: ItemId, out: &mut Vec<&'a Binding>) {
+        self.push_shared_from(0, parent, out);
+    }
+
+    fn push_shared_from<'a>(&'a self, first: usize, parent: ItemId, out: &mut Vec<&'a Binding>) {
+        for number in first..self.libraries.len() {
+            for &key in self.libraries[number].keys_by_parent.get(parent) {
+                if let Some(binding) = self.if_from(number, key) {
+                    out.push(binding);
+                }
+            }
+        }
+    }
+
+    /// This takes time in proportion to the libraries, so a clean build avoids it.
+    pub(crate) fn all(&self) -> Vec<&Binding> {
+        self.all_from(0)
+    }
+
+    fn if_from(&self, library: usize, key: ItemId) -> Option<&Binding> {
+        match self.index.find(key)? {
+            Place::Shared(it) if it.library == library => Some(it.binding()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn globs(&self) -> &[Opened] {
+        &self.globs
+    }
+
+    pub(crate) fn parent(&self, module: ItemId) -> Option<ItemId> {
+        Some(self.modules.get(&module)?.0)
+    }
+
+    #[inline]
+    pub(crate) fn is_block(&self, module: ItemId) -> bool {
+        !self.blocks.is_empty() && self.blocks.contains(&module)
+    }
+
+    /// Where a block looks for a name that it doesn't have.
+    #[inline]
+    pub(crate) fn around_block(&self, module: ItemId) -> Option<ItemId> {
+        if self.is_block(module) {
+            self.parent(module)
+        } else {
+            None
+        }
+    }
+
+    /// What `self` means, which is never a block.
+    pub(crate) fn named_module(&self, mut module: ItemId) -> ItemId {
+        while let Some(outer) = self.around_block(module) {
+            module = outer;
+        }
+        module
+    }
+
+    /// What `super` means in a named module.
+    pub(crate) fn named_parent(&self, module: ItemId) -> Option<ItemId> {
+        Some(self.named_module(self.parent(module)?))
+    }
+
+    pub(crate) fn add_impls_around(&mut self, blocks: &[(ItemId, ItemId)]) {
+        for &(block, id) in blocks {
+            self.impls_around.insert(block, id);
+        }
+    }
+
+    /// The innermost impl that has this block or module in one of its members.
+    pub(crate) fn impl_around(&self, mut module: ItemId) -> Option<ItemId> {
+        while !self.impls_around.is_empty() {
+            if let Some(&id) = self.impls_around.get(&module) {
+                return Some(id);
+            }
+            module = self.parent(module)?;
+        }
+        None
+    }
+
+    pub(crate) fn path_of(&self, module: ItemId) -> Option<&FullName> {
+        Some(&self.modules.get(&module)?.1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, parent: ItemId, name: &str, namespace: Namespace) -> Option<&Binding> {
+        let found = self.with_key(namespace.mark(key_to_find(parent, name)))?;
+        if found.parent == parent && found.namespace == namespace && found.name.as_str() == name {
+            Some(found)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn with_key(&self, key: ItemId) -> Option<&Binding> {
+        match self.index.find(key)? {
+            Place::Shared(it) => Some(it.binding()),
+            Place::Own(binding) => Some(binding),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_see(&self, module: ItemId, visibility: Visibility) -> bool {
+        let Visibility::Within(outer) = visibility else {
+            return true;
+        };
+        if outer == self.root {
+            return true;
+        }
+
+        let mut ancestor = Some(module);
+        while let Some(id) = ancestor {
+            if id == outer {
+                return true;
+            }
+            ancestor = self.parent(id);
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn outer_module(&self, module: ItemId, name: &str) -> Option<ItemId> {
+        match name {
+            _ if name == ALL_CRATES => Some(ItemId::root(ALL_CRATES)),
+            "crate" => Some(self.root),
+            "self" => Some(module),
+            "super" => self.named_parent(module),
+            _ => self.crate_named(name),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn globs_of(&self, module: ItemId) -> &[(ItemId, Visibility)] {
+        match self.globs_by_module.get(&module) {
+            Some(globs) => globs.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+/// The key that such a binding would have. Globs try each name in many modules, so this claims no id, and
+/// its caller has to compare the name.
+#[inline(always)]
+fn key_to_find(parent: ItemId, name: &str) -> ItemId {
+    ItemId::from_bits(hash_with(parent.to_bits(), name.as_bytes()))
+}
+
+fn position_of(all: &[Binding], binding: &Binding) -> Option<usize>
+    ensures { IfSome result (λ it. it < length all.now) }
+{
+    for index in 0..all.len() {
+        if all[index] == *binding {
+            return Some(index);
+        }
+    }
+    None
+}

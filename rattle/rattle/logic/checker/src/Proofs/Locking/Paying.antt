@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for the author of a function whose spec binds the account, or that calls one.
+mod Paying {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleChecker.Proofs.Locking.Held {𝓁} use by_owed, is_itself, owed_if
+from RattleChecker.Proofs.Tests {𝓁} use same_number
+from RattleDescriptions.Locking use
+    Acquires, Debt, EndsWithin, MayWaitFor, all_but, is_same_promise, obligation_for, owing,
+    owing_only, paying
+from RattleSep.Proofs.Waking use true_or_false
+from RattleSpecs.Accounts use Account
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleTriples.Obligations use IsBelow, Obligation
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Taking a lock
+
+all_higher : (level : ℕ) (all : List Obligation) → IsBelow level all → AllFrom (suc level) all
+all_higher _ [] _ = tt
+all_higher level (_ ∷ rest) (this, others) = (omega only this, all_higher level rest others)
+
+pub below_limit : (level limit : ℕ) (all : List Obligation)
+    → AllFrom limit all
+    → level < limit
+    → IsBelow level all
+below_limit _ _ [] _ _ = tt
+below_limit level limit (_ ∷ rest) (this, others) less =
+    (omega only (this, less), below_limit level limit rest others less)
+
+pub may_take {κ} : {Ends : ℕ → Type κ} (level : ℕ) (it : Account)
+    → MayWaitFor level it
+    → Ends (suc (suc level))
+    → EndsWithin it Ends
+may_take level it below ends = record {
+  lock_limit = suc (suc level);
+  is_allowed = all_higher (suc level) it.owes below;
+  ends = ends;
+}
+
+-- ---- Paying for it
+
+same_level : (a b : Obligation) → is_same_promise a b ≡ true → a.futex.level ≡ b.futex.level
+same_level a b same = same_number a.futex.level b.futex.level (grind only same)
+
+not_listed :
+    (o : Obligation) (all : List Obligation) → IsBelow o.futex.level all → all_but o all ≡ all
+not_listed _ [] _ = refl
+not_listed o (first ∷ rest) (less, others) = elim (true_or_false (is_same_promise o first)) [
+  | inl same ↦ let equal = same_level o first same in absurd (omega only (equal, less))
+  | inr differs ↦ λ i. cond (differs i) rest (first ∷ not_listed o rest others i)
+]
+
+but_first : (o : Obligation) (all : List Obligation) → all_but o (o ∷ all) ≡ all
+but_first o all = ap (λ b. cond b all (o ∷ all_but o all)) (is_itself o)
+
+but_both : (o other : Obligation) (all : List Obligation)
+    → IsBelow o.futex.level all
+    → all_but o (all_but other (o ∷ all)) ≡ all_but other all
+but_both o other all below =
+    let left = λ (b : Bool). all_but o (cond b all (o ∷ all_but other all)) in
+    elim (true_or_false (is_same_promise other o)) [
+      | inr differs ↦ ap left differs ∙ but_first o (all_but other all)
+      | inl same ↦
+          let too = subst (λ level. IsBelow level all) (sym (same_level other o same)) below in
+          ap left same ∙ not_listed o all below ∙ sym (not_listed other all too)
+    ]
+
+pays_owed : (debt : Debt) (it : Account) → paying debt (owing debt it) ≡ it
+pays_owed debt it =
+    by_owed (λ this. paying this (owing this it) ≡ it) debt
+      (ap (λ all. owing_only all it) (but_first (obligation_for debt) it.owes)) refl
+
+pub pays_back :
+    {debt : Debt} {before after : Account} → Acquires debt before after → paying debt after ≡ before
+pays_back {debt} {before} it = ap (paying debt) (sym it.owes_it) ∙ pays_owed debt before
+
+pays_both : (debt other : Debt) (it : Account)
+    → MayWaitFor debt.level it
+    → paying debt (paying other (owing debt it)) ≡ paying other it
+pays_both debt other it below =
+    let Pays = λ (a b : Debt). paying a (paying b (owing a it)) ≡ paying b it in
+    let both = but_both (obligation_for debt) (obligation_for other) it.owes below in
+    by_owed (λ this. Pays this other) debt
+      (by_owed (Pays (owed_if true debt)) other (ap (λ all. owing_only all it) both)
+        (pays_owed (owed_if true debt) it))
+      refl
+
+-- Another debt was paid under the lock.
+pub pays_around : {debt : Debt} {before after : Account}
+    → Acquires debt before after
+    → (other : Debt) → paying debt (paying other after) ≡ paying other before
+pays_around {debt} {before} it other =
+    ap (λ now. paying debt (paying other now)) (sym it.owes_it)
+    ∙ pays_both debt other before it.is_lowest
+
+-- ---- The heap's lock
+
+-- The thread doesn't hold it, so it may allocate.
+abbrev pub AboveHeap : Account → Type 0
+AboveHeap it = AllFrom 1 it.owes
+
+pub the_rest_above :
+    (o : Obligation) (all : List Obligation) → AllFrom 1 all → AllFrom 1 (all_but o all)
+the_rest_above _ [] _ = tt
+the_rest_above o (first ∷ rest) (this, others) =
+    elim (is_same_promise o first) as (λ b. AllFrom 1 (cond b rest (first ∷ all_but o rest))) [
+      | true ↦ others
+      | false ↦ (this, the_rest_above o rest others)
+    ]
+
+still_above : (debt : Debt) (it : Account)
+    → AboveHeap it
+    → AboveHeap (paying debt it) × AboveHeap (owing debt it)
+still_above debt it above =
+    by_owed (λ this. AboveHeap (paying this it) × AboveHeap (owing this it)) debt
+      (the_rest_above (obligation_for debt) it.owes above, (omega, above)) (above, above)
+
+mod _ (debt : Debt) (before after : Account) (above : AboveHeap before) where
+  pub above_when_paid : paying debt before ≡ after → AboveHeap after
+  above_when_paid pays = subst AboveHeap pays (still_above debt before above).0
+
+  pub above_when_taken : Acquires debt before after → AboveHeap after
+  above_when_taken it = subst AboveHeap it.owes_it (still_above debt before above).1
+
+-- For a `default_tactic`.
+pub ruleset accounts = (below_limit, pays_back, pays_around, the_rest_above)

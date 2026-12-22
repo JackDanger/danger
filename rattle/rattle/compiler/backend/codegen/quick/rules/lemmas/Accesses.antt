@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program loads and stores where MIR has, in memory that both see.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq
+from Rattle.flat_ir.specs.Program use Placement, Program
+use Rattle.flat_ir.specs.Words as Flat
+from Rattle.flat_ir.specs.Words use
+    Word, digit, is_blank, is_marked, low_part, plain, pointing, settled, unless_blank
+from Rattle.flat_rules.specs.Holding use Hiding, Stands
+from Rattle.flat_rules.specs.Lemmas.Words use byte_or, digit-settled
+from Rattle.flat_rules.specs.Running use ground
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use HasStored
+use Rattle.o3_tracking.specs.Activation as Shared
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, Describes, Public, setting
+from Rattle.o3_tracking.specs.Builtins.Memory use MayRead, MayWrite
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use digits-word_bytes, word_bytes-load
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Grows, Slots, stays_public
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use digits
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, to_block, uninit
+from RattleLemmas.Memory use can_read, load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from RattleMachine.Thread use Thread
+from native.Bool use ltb, of_all_below
+from std.Bool use false, not, true
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub digit-load_le : (size start i : ℕ) (bytes : Bytes)
+    → AreBytes bytes
+    → i < size
+    → digit (load_bytes bytes size start) i ≡ bytes (start + i)
+digit-load_le size start i bytes are_bytes inside =
+    ap (λ n. digit n i) (load-eq bytes are_bytes size start)
+    ∙ word_bytes-load size start i bytes inside
+    ∙ omega only (are_bytes (start + i))
+
+mod _ (this : Activation) (hiding : Hiding) (now : MirState) where
+  -- The first bytes of the word stand for those of the image.
+  abbrev pub StandsFor : (size : ℕ) → Mir.Bytes → Word → Type 0
+  StandsFor size image it = (i : ℕ) → i < size → Stands this hiding now (image i) (it i)
+
+  pub plain_stands : (size n : ℕ) (provenance : Provenance)
+      → Public this now provenance
+      → StandsFor size (digits n provenance) (plain n)
+  plain_stands _ n provenance is_public i _ =
+      subst⁻¹ (λ it. Stands this hiding now it (plain n i)) (digits-word_bytes n provenance i)
+        ((digit n i, refl, omega only), inl is_public)
+
+  pub marked_stands : (size n : ℕ) (id : BlockId) (object : ℕ)
+      → hiding id ≡ some object
+      → StandsFor size (digits n (to_block id)) (pointing (some object) n)
+  marked_stands _ n id object hides i _ =
+      subst⁻¹ (λ it. Stands this hiding now it (pointing (some object) n i))
+        (digits-word_bytes n (to_block id) i)
+        ((digit n i, refl, omega only), inr (id, object, refl, hides, refl))
+
+  pub unmarked_stands : (it : Byte) (own : Flat.Byte) (fill : ℕ)
+      → Stands this hiding now it own
+      → is_some own.mark ≡ false
+      → Shared.Stands this now it (byte_or own fill)
+  unmarked_stands uninit _ _ _ _ = tt
+  unmarked_stands (byte _ _) _ _ ((_, known, same), inl is_public) _ = (rw known same, is_public)
+  unmarked_stands (byte _ _) _ _ (_, inr (_, _, _, _, marked)) is_plain =
+      absurd (grind_qf only (marked, is_plain))
+
+  pub byte_stands : (size : ℕ) (own : Byte) (it : Word) (fill i : ℕ)
+      → Stands this hiding now own (it i)
+      → is_marked size it ≡ false
+      → i < size
+      → Shared.Stands this now own (digit (settled size it fill) i)
+  byte_stands size own it fill i stands is_plain inside =
+      let each =
+        of_all_below size (λ index. not (is_some (it index).mark)) (grind_qf only is_plain) in
+      subst⁻¹ (Shared.Stands this now own) (digit-settled size it fill i inside)
+        (unmarked_stands own (it i) _ stands (grind_qf only (each i inside)))
+
+  pub settled_stands : (size : ℕ) (image : Mir.Bytes) (it : Word) (fill i : ℕ)
+      → StandsFor size image it
+      → is_marked size it ≡ false
+      → i < size
+      → Shared.Stands this now (image i) (digit (settled size it fill) i)
+  settled_stands size image it fill i stands is_plain inside =
+      byte_stands size (image i) it fill i (stands i inside) is_plain inside
+
+  pub shared_stands : (it : Byte) (n : ℕ)
+      → Shared.Stands this now it n
+      → n < 256
+      → Stands this hiding now it (record { bits = some n; mark = none })
+  shared_stands uninit _ _ _ = tt
+  shared_stands (byte _ _) n (same, is_public) small =
+      ((n, refl, omega only (same, small)), inl is_public)
+
+  pub loaded_stands : (size start : ℕ) (image : Mir.Bytes) (bytes : Bytes)
+      → AreBytes bytes
+      → ((i : ℕ) → i < size → Shared.Stands this now (image i) (bytes (start + i)))
+      → StandsFor size image (plain (load_bytes bytes size start))
+  loaded_stands size start image bytes are_bytes each i inside =
+      rw (digit-load_le size start i bytes are_bytes inside)
+        (shared_stands (image i) _ (each i inside) (are_bytes (start + i)))
+
+  blank_stands : (it : Byte) (own other : Flat.Byte)
+      → Stands this hiding now it own
+      → is_some own.bits ≡ false
+      → Stands this hiding now it other
+  blank_stands uninit _ _ _ _ = tt
+  blank_stands (byte _ _) _ _ ((_, known, _), _) unknown = absurd (grind_qf only (known, unknown))
+
+  -- What a load or an extension makes of the low bytes.
+  pub low_part_stands : (size : ℕ) (image : Mir.Bytes) (it above : Word)
+      → StandsFor size image it
+      → StandsFor size image (unless_blank size it (low_part size it above))
+  low_part_stands size image it above stands i inside =
+      by_test (is_blank size it)
+        (λ blank.
+          let here = of_all_below size _ blank i inside in
+          blank_stands (image i) (it i) _ (stands i inside) (grind_qf only here))
+        λ is_not.
+          let early : ltb i size ≡ true = grind_qf only inside in
+          rw (is_not, early) (stands i inside)
+
+  pub still_stands : (later : MirState) (it : Byte) (own : Flat.Byte)
+      → Grows (setting this) now.memory later.memory
+      → later.tables ≡ now.tables
+      → Stands this hiding now it own
+      → Stands this hiding later it own
+  still_stands _ uninit _ _ _ _ = tt
+  still_stands _ (byte _ provenance) _ grows tables (known, inl is_public) =
+      (known, inl (rw tables (stays_public (Describes this now) grows provenance is_public)))
+  still_stands _ (byte _ _) _ _ _ (known, inr marked) = (known, inr marked)
+
+mod _ (this : Activation) (program : Program) (placement : Placement) where
+  pub may_read : (now : MirState) (start size : ℕ)
+      → ((i : ℕ)
+          → i < size
+          → (can_read (held_at this.frame now (start + i)) ≡ true) × start + i + 4096 < 2 ^ 47)
+      → MayRead (ground this.frame program placement (held_at this.frame now)) start size
+  may_read _ _ _ each i inside = (grind_qf only (each i inside).0, (each i inside).1)
+
+  mod _ {slots : Slots} {now later : MirState} {to : Pointer} {size : ℕ} {image : Mir.Bytes}
+      {thread : Thread} (stored : HasStored this slots now to size image thread later) where
+    pub may_write :
+        MayWrite (ground this.frame program placement (held_at this.frame later)) to.address size
+    may_write i inside =
+        let writes = stored.writes i inside in
+        (grind_qf only (writes.0, stored.is_apart i inside), writes.1)
+
+mod _ (this : Activation) (hiding : Hiding) {slots : Slots} {now later : MirState} {to : Pointer}
+    {size : ℕ} {image : Mir.Bytes} {thread : Thread}
+    (stored : HasStored this slots now to size image thread later) where
+  pub agrees_after_store : (it : Word) (fill : ℕ) (bytes : Bytes)
+      → Agrees this now bytes
+      → StandsFor this hiding now size image it
+      → is_marked size it ≡ false
+      → Agrees this later (store_bytes bytes size to.address (settled size it fill))
+  agrees_after_store it fill bytes agrees stands is_plain =
+      let n = settled size it fill in
+      stored.agrees bytes _ agrees
+        (λ i inside.
+          rw (store_bytes_inside bytes size to.address n i inside)
+            (settled_stands this hiding now size image it fill i stands is_plain inside,
+              omega only))
+        λ address outside.
+          store_bytes_outside bytes size to.address n address (grind_qf only outside)

@@ -1,0 +1,373 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for a cast to or from a float.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use
+    Core, HasFloat, float_in, other_precision, set_register, set_xmm, truncated_word
+from Rattle.x64_refinement.specs.Instructions use
+    Add, FloatOp, FloatToFloat, FromXmm, GreaterOrEqual, Less, Rax, Rcx, ToXmm, Xmm0
+from Rattle.x64_refinement.specs.Internal.Codegen use is_narrow
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    ChangeFormat, ConvertToFloat, ConvertToInt, FloatToSigned, SignedToFloat, precision_of,
+    two_to_the_63
+pub from Rattle.x64_refinement.specs.Internal.Value.WholePart use HasWholePart
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, at_address, go, go_any, go_branch, go_jump
+from Rattle.x64_refinement.specs.Lemmas.Invariant use bounds
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use run_arithmetic, run_from_xmm, run_mask
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, of_int_fits, rounded_fits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnsigned use
+    doubled_half, lowered_word, sticky_half
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsResult, float_in-pattern, format_of-precision_of, is_own_rounding, operation-same
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithWord
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use of_int, rounded, to_signed, whole
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonicalize, down, fin, inf, is_nan, prec, up
+from RattleIeee.Round use round
+from RattleIntegers.Integer use modulo, neg_ℤ, negative_part, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use IntTy, i128, i64, u128, u64
+use RattleLanguage.Value as Mir
+from RattleLanguage.Value use fits, from_bits, max_value, min_value, width
+from RattleMachine.Thread use Computation
+from native.Bits use bit_and-two-pow-sub-one, bit_or-div-two-pow, bit_or-mod-two-pow, bit_or-zero
+from native.Bool use leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+either_bit : (a b : ℕ) → (a < 2) × (b < 2) → bit_or a b ≡ max a b
+either_bit zero zero _ = refl
+either_bit zero (suc zero) _ = refl
+either_bit (suc zero) zero _ = refl
+either_bit (suc zero) (suc zero) _ = refl
+either_bit _ _ are_bits = absurd (omega only are_bits)
+
+halves : (n : ℕ) → bit_or (n / 2) (bit_and n 1) ≡ sticky_half n
+halves n =
+    ap (bit_or (n / 2)) (bit_and-two-pow-sub-one 1 n) ∙ by_parity (n / 2 % 2) (n % 2) refl refl
+  where
+    by_parity : (a b : ℕ) → n / 2 % 2 ≡ a → n % 2 ≡ b → bit_or (n / 2) (n % 2) ≡ sticky_half n
+    by_parity a b has_a has_b =
+        let no_high : n % 2 / 2 ≡ 0 = omega in
+        let same_low : n % 2 % 2 ≡ b = omega in
+        let high : bit_or (n / 2) (n % 2) / 2 ≡ n / 2 / 2 =
+          bit_or-div-two-pow 1 (n / 2) (n % 2)
+          ∙ ap (bit_or (n / 2 / 2)) no_high
+          ∙ bit_or-zero (n / 2 / 2) in
+        let lowest : bit_or (n / 2) (n % 2) % 2 ≡ bit_or a b =
+          bit_or-mod-two-pow 1 (n / 2) (n % 2)
+          ∙ ap (bit_or (n / 2 % 2)) same_low
+          ∙ ap (λ k. bit_or k b) has_a in
+        grind_qf only (high, lowest, has_a, has_b, either_bit a b omega)
+
+-- ## Floats to integers
+
+truncated-canonicalize : (x : Float) → truncated_word (canonicalize x) ≡ truncated_word x
+truncated-canonicalize (inf _) = refl
+truncated-canonicalize _ = refl
+
+truncated-same :
+    (x y : Float) → canonicalize x ≡ canonicalize y → truncated_word x ≡ truncated_word y
+truncated-same x y same =
+    sym (truncated-canonicalize x) ∙ ap truncated_word same ∙ truncated-canonicalize y
+
+pub truncated-whole_part : (x : Float) (n : ℤ)
+    → HasWholePart x n
+    → truncated_word x ≡ cond (fits i64 n) (modulo n (2 ^ 64)) (2 ^ 63)
+truncated-whole_part x n has =
+    ap (λ b. cond (not b && fits i64 (to_signed 65 x)) (Mir.to_bits i64 (to_signed 65 x)) (2 ^ 63))
+      has.is_number
+    ∙ ap (λ k. cond (fits i64 k) (Mir.to_bits i64 k) (2 ^ 63)) has.is
+
+pub whole_part_of_whole :
+    (format : Format) (x : Float) → whole format x ≡ true → HasWholePart x (to_signed 64 x)
+whole_part_of_whole format (fin sign m e) is_whole = record {
+  is_number = refl;
+  is = same_part sign (m * up e / down e) (is_small format _ (m * up e / down e) _ is_whole);
+}
+  where
+    is_small : (f : Format) (a : Bool) (k : ℕ) (b : Bool)
+        → a && leb k (2 ^ prec f) && b ≡ true
+        → k ≤ 2 ^ 53
+    is_small binary32 a k b holds = grind_qf only holds
+    is_small binary64 a k b holds = grind_qf only holds
+
+    same_part : (b : Bool) (k : ℕ)
+        → k ≤ 2 ^ 53
+        → cond b (neg_ℤ (pos (min k (2 ^ 65)))) (pos (min k (2 ^ 65 - 1)))
+          ≡ cond b (neg_ℤ (pos (min k (2 ^ 64)))) (pos (min k (2 ^ 64 - 1)))
+    same_part true k bound =
+        let same : min k (2 ^ 65) ≡ min k (2 ^ 64) = omega only bound in
+        ap (λ j. neg_ℤ (pos j)) same
+    same_part false k bound =
+        let same : min k (2 ^ 65 - 1) ≡ min k (2 ^ 64 - 1) = omega only bound in ap pos same
+whole_part_of_whole _ _ is_whole = absurd (cc only is_whole)
+
+abbrev saturated : (bits : ℕ) (sign : Bool) (k : ℕ) → ℤ
+saturated bits sign k = cond sign (neg_ℤ (pos (min k (2 ^ bits)))) (pos (min k (2 ^ bits - 1)))
+
+negated_fits :
+    (ty : IntTy) (k : ℕ) → fits ty (neg_ℤ (pos k)) ≡ true → k ≤ negative_part (min_value ty)
+negated_fits _ zero _ = omega only
+negated_fits ty (suc k) in_range = ((fits_iff ty (negsuc k)).0 in_range).0
+
+limits_are_inside : (ty : IntTy)
+    → IsWordSized ty
+    → (negative_part (min_value ty) < 2 ^ (width ty + 1))
+      × (positive_part (max_value ty) + 1 < 2 ^ (width ty + 1))
+      × (2 ^ (width ty + 1) ≤ 2 ^ 65)
+limits_are_inside u128 never = absurd never
+limits_are_inside i128 never = absurd never
+limits_are_inside _ _ = omega
+
+not_saturated : (ty : IntTy) (sign : Bool) (k : ℕ)
+    → IsWordSized ty
+    → fits ty (saturated (width ty + 1) sign k) ≡ true
+    → saturated 65 sign k ≡ saturated (width ty + 1) sign k
+not_saturated ty true k is_sized in_range =
+    let same : min k (2 ^ 65) ≡ min k (2 ^ (width ty + 1)) =
+      omega only
+        (negated_fits ty (min k (2 ^ (width ty + 1))) in_range, limits_are_inside ty is_sized) in
+    ap (λ j. neg_ℤ (pos j)) same
+not_saturated ty false k is_sized in_range =
+    let same : min k (2 ^ 65 - 1) ≡ min k (2 ^ (width ty + 1) - 1) =
+      omega only (((fits_iff ty (pos (min k (2 ^ (width ty + 1) - 1)))).0 in_range).1,
+        limits_are_inside ty is_sized) in
+    ap pos same
+
+-- A truncating cast saturates outside its type, so a result that fits is the whole part.
+pub whole_part_of_truncated : (ty : IntTy) (x : Float)
+    → IsWordSized ty
+    → is_nan x ≡ false
+    → fits ty (to_signed (width ty + 1) x) ≡ true
+    → HasWholePart x (to_signed (width ty + 1) x)
+whole_part_of_truncated ty (fin sign m e) is_sized _ in_range = record {
+  is_number = refl;
+  is = not_saturated ty sign (m * up e / down e) is_sized in_range;
+}
+whole_part_of_truncated ty (inf true) is_sized _ in_range =
+    absurd
+      (omega only (negated_fits ty (2 ^ (width ty + 1)) in_range, limits_are_inside ty is_sized))
+whole_part_of_truncated ty (inf false) is_sized _ in_range = absurd (
+    omega only
+      (((fits_iff ty (pos (2 ^ (width ty + 1) - 1))).0 in_range).1, limits_are_inside ty is_sized))
+whole_part_of_truncated _ _ _ is_number _ = absurd (cc only is_number)
+
+-- Every word-sized type but `u64` fits an `i64`.
+abbrev IsNarrow : IntTy → Type 0
+IsNarrow u64 = ⊥
+IsNarrow _ = Unit
+
+fits_signed :
+    (ty : IntTy) (n : ℤ) → IsNarrow ty → IsWordSized ty → fits ty n ≡ true → fits i64 n ≡ true
+fits_signed u64 _ is_narrow _ _ = absurd is_narrow
+fits_signed u128 _ _ never _ = absurd never
+fits_signed i128 _ _ never _ = absurd never
+fits_signed _ n _ _ in_range = grind_qf only in_range
+
+pub from_bits-word : (n : ℤ) → fits i64 n ≡ true → from_bits i64 (modulo n (2 ^ 64)) ≡ n
+from_bits-word (pos _) in_range = grind_qf
+from_bits-word (negsuc _) in_range = grind_qf
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) where
+  run_signed_to_float : (n : ℤ)
+      → SignedToFloat format at from to
+      → fits i64 n ≡ true
+      → s.register Rax ≡ modulo n (2 ^ 64)
+      → ((word : ℕ) → IsResult format word (of_int format n) → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_signed_to_float n code in_range has_word rest =
+      let same =
+        ap (λ f. of_int f (from_bits i64 (s.register Rax))) (format_of-precision_of format)
+        ∙ ap (of_int format) (ap (from_bits i64) has_word ∙ from_bits-word n in_range) in
+      go_any code.first tt tt λ result has.
+        run_from_xmm at to format (of_int format n) code.rest (of_int_fits format n)
+          (subst (HasFloat (precision_of format) result) same has) rest
+
+  pub run_float_to_signed :
+      FloatToSigned format at from to
+      → IsPattern format (s.register Rax)
+      → ((word : ℕ)
+          → word ≡ truncated_word (of_bits format (s.register Rax))
+          → At aim tree h to (set_register Rax word (set_xmm Xmm0 (s.register Rax) s)))
+      → At aim tree h from s
+  run_float_to_signed code is_small rest = go code.first tt tt refl (
+      go code.rest tt tt refl (
+        rest (truncated_word (float_in (precision_of format) (s.register Rax)))
+          (ap truncated_word (float_in-pattern format _ is_small))))
+
+  run_other_format : (old : Format)
+      → other_precision (precision_of format) ≡ precision_of old
+      → (Is (ToXmm Xmm0 Rax)
+            ▹ Is (FloatToFloat (precision_of format) Xmm0 Xmm0)
+            ▹ Is (FromXmm (precision_of format) Rax Xmm0))
+          at from to
+      → IsPattern old (s.register Rax)
+      → ((word : ℕ)
+          → IsResult format word (rounded format (of_bits old (s.register Rax)))
+          → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_other_format old is_other code is_small rest =
+      let x = of_bits old (s.register Rax) in
+      let same =
+        ap (λ f. rounded f (float_in (other_precision (precision_of format)) (s.register Rax)))
+          (format_of-precision_of format)
+        ∙ ap (rounded format)
+            (ap (λ p. float_in p (s.register Rax)) is_other ∙ float_in-pattern old _ is_small) in
+      go code.first tt tt refl (
+        go_any code.rest.first tt tt λ result has.
+          run_from_xmm at to format (rounded format x) code.rest.rest (rounded_fits format x)
+            (subst (HasFloat (precision_of format) result) same has) rest)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_change_format : (old new : Format)
+      → ChangeFormat old new at from to
+      → IsPattern old (s.register Rax)
+      → ((word : ℕ)
+          → IsResult new word (rounded new (of_bits old (s.register Rax)))
+          → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_change_format binary32 binary64 code is_small rest =
+      run_other_format at to binary64 binary32 refl code is_small rest
+  run_change_format binary64 binary32 code is_small rest =
+      run_other_format at to binary32 binary64 refl code is_small rest
+  run_change_format old _ code is_small rest =
+      at_address code (rest (s.register Rax) (is_own_rounding old _ is_small) s refl refl)
+
+  run_unsigned_to_float : (format : Format) (n : ℕ)
+      → ConvertToFloat u64 format at from to
+      → (n < 2 ^ 64) × (s.register Rax ≡ n)
+      → ((word : ℕ) → IsResult format word (of_int format (pos n)) → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_unsigned_to_float format n labeled has_word rest =
+      let code = labeled.code.code in
+      let large = code.rest.rest.rest in
+      let halved = large.rest.rest.rest.rest.rest in
+      let (ends, is_finished) = halved.rest.rest in
+      let y = round format false (sticky_half n) 1 in
+      go code.first.first tt tt refl (
+        go_branch Less labeled.label code.first.rest refl
+          (λ is_large.
+            let range : (2 ^ 63 ≤ n) × (n < 2 ^ 64) = grind_qf only (is_large, has_word) in
+            at_address (large.first.0 ∙ sym large.first.1) (
+              go large.rest.first tt tt refl (
+                go large.rest.rest.first tt tt refl (
+                  go large.rest.rest.rest.first tt tt refl (
+                    go large.rest.rest.rest.rest.first tt tt refl (
+                      run_signed_to_float at halved.middle format (pos (sticky_half n)) halved.first
+                        (grind_qf only range)
+                        (halves (s.register Rax) ∙ ap sticky_half has_word.1 ∙ is_word n range)
+                        λ half has t keeps has_half.
+                          let is_half = subst⁻¹ (λ w. IsResult format w y) has_half has in
+                          let x = of_bits format (t.register Rax) in
+                          run_arithmetic at halved.rest.middle format FloatOp.Add Rax
+                            halved.rest.first is_half.is_small is_half.is_small
+                            λ word doubles u still_keeps has_result. at_address ends (
+                              rest word
+                                (subst (IsResult format word)
+                                  (operation-same FloatOp.Add format x y x y is_half.is is_half.is
+                                    ∙ doubled_half format n range)
+                                  doubles)
+                                u (still_keeps ∙ keeps) has_result)))))))
+          λ is_small.
+            run_signed_to_float at code.rest.middle format (pos n) code.rest.first
+              (grind_qf only (is_small, has_word)) (omega only has_word)
+              λ word has t keeps has_result.
+                go_jump labeled.code.label code.rest.rest.first
+                  (at_address (ends ∙ sym is_finished) (rest word has t keeps has_result)))
+    where
+      is_word : (k : ℕ) → (2 ^ 63 ≤ k) × (k < 2 ^ 64) → sticky_half k ≡ sticky_half k % 2 ^ 64
+      is_word k bounds = grind_qf only bounds
+
+  run_float_to_unsigned : (format : Format) (n : ℕ)
+      → ConvertToInt format u64 at from to
+      → IsPattern format (s.register Rax)
+      → HasWholePart (of_bits format (s.register Rax)) (pos n)
+      → n < 2 ^ 64
+      → WithWord aim tree h to s (n % 2 ^ 64)
+      → At aim tree h from s
+  run_float_to_unsigned format n labeled is_small has is_word rest =
+      let code = labeled.code in
+      let large = code.rest.rest.rest in
+      let lowered = large.rest.rest.rest in
+      let (ends, is_finished) = lowered.rest.rest in
+      let (is_pattern_of_63, is_word_of_63) =
+        elim format as (λ f. IsPattern f (two_to_the_63 f) × (two_to_the_63 f < 2 ^ 64)) [
+          | binary32 ↦ omega only
+          | binary64 ↦ omega only
+        ] in
+      go code.first tt tt refl (
+        run_float_to_signed at code.rest.middle format code.rest.first is_small
+          λ first is_truncated.
+            let has_first = is_truncated ∙ truncated-whole_part _ (pos n) has in
+            go code.rest.rest.first.first tt tt refl (
+              go_branch GreaterOrEqual labeled.label code.rest.rest.first.rest refl
+                (λ has_fit.
+                  at_address (ends ∙ sym is_finished)
+                    (rest _ refl (grind_qf only (has_fit, has_first))))
+                λ is_large.
+                  let range : (2 ^ 63 ≤ n) × (n < 2 ^ 64) =
+                    grind_qf only (is_large, has_first, is_word) in
+                  go large.first tt tt refl (
+                    run_load_word at large.rest.middle Rcx (two_to_the_63 format) large.rest.first
+                      is_word_of_63
+                      (run_arithmetic at large.rest.rest.middle format FloatOp.Sub Rcx
+                        large.rest.rest.first is_small is_pattern_of_63
+                        λ less has_less t keeps is_less.
+                          run_float_to_signed at lowered.middle format lowered.first
+                            (subst⁻¹ (IsPattern format) is_less has_less.is_small)
+                            λ second is_second.
+                              let has_second : second ≡ n - 2 ^ 63 =
+                                is_second
+                                ∙ ap (λ w. truncated_word (of_bits format w)) is_less
+                                ∙ truncated-same _ _ has_less.is
+                                ∙ lowered_word format (s.register Rax) n has.is range in
+                              run_mask at lowered.rest.middle Add Rax (2 ^ 63) lowered.rest.first
+                                (omega only) (λ _ _. tt)
+                                λ _.
+                                  at_address ends
+                                    (rest _ keeps (omega only (has_second, range)))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) where
+  pub run_convert_to_float : (old : IntTy) (n : ℤ)
+      → ConvertToFloat old format at from to
+      → IsWordSized old
+      → fits old n ≡ true
+      → s.register Rax ≡ modulo n (2 ^ 64)
+      → ((word : ℕ) → IsResult format word (of_int format n) → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_convert_to_float u64 (pos n) code _ in_range has_word =
+      run_unsigned_to_float at to format n code (grind_qf only (in_range, has_word))
+  run_convert_to_float u64 (negsuc _) _ _ in_range _ = absurd (grind_qf only in_range)
+  run_convert_to_float old n code is_sized in_range has_word =
+      run_signed_to_float at to format n code (fits_signed old n tt is_sized in_range) has_word
+
+  pub run_convert_to_int : (new : IntTy) (n : ℤ)
+      → ConvertToInt format new at from to
+      → IsPattern format (s.register Rax)
+      → HasWholePart (of_bits format (s.register Rax)) n
+      → IsWordSized new
+      → fits new n ≡ true
+      → WithWord aim tree h to s (modulo n (2 ^ 64))
+      → At aim tree h from s
+  run_convert_to_int u64 (pos n) code is_small has _ in_range rest =
+      run_float_to_unsigned at to format n code is_small has (grind_qf only in_range) rest
+  run_convert_to_int u64 (negsuc _) _ _ _ _ in_range _ = absurd (grind_qf only in_range)
+  run_convert_to_int new n code is_small has is_sized in_range rest =
+      run_float_to_signed at to format code is_small λ word is_truncated. rest _ refl (
+        is_truncated
+        ∙ truncated-whole_part _ n has
+        ∙ ap (λ b. cond b (modulo n (2 ^ 64)) (2 ^ 63)) (fits_signed new n tt is_sized in_range))

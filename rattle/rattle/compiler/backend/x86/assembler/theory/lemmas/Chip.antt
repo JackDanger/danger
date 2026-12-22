@@ -1,0 +1,324 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- x86-64 does what `Machine.antt` says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Encoding use number, xmm_number
+from Rattle.assembler.specs.Follows use Allows, Follows, HasCode, Shows, Suits
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, destination, execute
+from Rattle.assembler.types use
+    Bits16, Bits8, ClearHighHalves, EqualWide, Float, Load, LoadWide, Locked, Mem, Mov, MulAdd,
+    SignsWide, SpreadWide, Store, StoreWide, TiesEven, instruction-FloatOp as FloatOp,
+    instruction-Instruction as Instruction, instruction-LockedOp as LockedOp,
+    instruction-Register as Register
+from Rattle.assembler_theory.specs.Chip use bare, with_bytes
+pub from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.assembler_theory.specs.Lemmas.Conditions use Agrees, agrees_unknown
+from Rattle.assembler_theory.specs.Lemmas.Encodes use number-lt, xmm_number-lt
+from Rattle.assembler_theory.specs.Lemmas.Executes use Gives, IsSound, Permits, gives, seen
+from Rattle.assembler_theory.specs.Lemmas.Text use has_inst
+from Rattle.assembler_theory.specs.Lemmas.Words use of_z-immediate
+from Rattle.assembler_theory.specs.Translation use to_inst
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use known
+use Rattle.x64.specs.State
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Conds use Known-known
+from Rattle.x86_processor.specs.Instruction use
+    Host, MayRun, Registers, Step, grants_read, grants_write, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+use Rattle.x86_processor.specs.Lemmas.Execute
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    CanRun, by_extension, by_move, by_store, by_update, core_of, shows_its_core
+use Rattle.x86_processor.specs.Lemmas.Rows
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, in_range
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write
+use X86.Base.Size
+from X86.Config.Feature use avx, avx2, bmi1, bmi2, fma, lzcnt, popcnt, sse41
+from X86.Init use [], if◌then◌else◌, ◌∷◌
+from X86.Std.BitVec use toNat_lt
+from X86User.Machine.UserConfig use Supports
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, transport, ◌∙◌, ◌≡◌
+
+-- What our instructions need beyond the baseline. x86-64-v3 has it all.
+pub record HasExtensions (host : Host) : Type 0 where
+  pub has_features : Supports host.config [ sse41, popcnt, lzcnt, bmi1, bmi2, avx, avx2, fma ]
+  pub enables_avx : host.config.osxsave && host.config.xcr0.sse && host.config.xcr0.avx ≡ true
+
+can_run : (host : Host) → HasExtensions host → (i : Instruction) → CanRun host (to_inst i)
+can_run host extended (Float (FloatOp.Round TiesEven) _ _ _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core), tt)
+can_run host extended (MulAdd _ _ _ _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended (LoadWide _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended (StoreWide _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended (EqualWide _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended (SignsWide _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended (SpreadWide _) =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended ClearHighHalves =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core),
+      extended.enables_avx)
+can_run host extended _ =
+    (λ core. grind_qf only (host.has_baseline core, extended.has_features core), grind_qf)
+
+-- ## Rights
+
+all_allowed : (can : Permission → Bool) (perm : ℕ → Permission) (size start : ℕ)
+    → ((address : ℕ) → start ≤ address → address < start + size → can (perm address) ≡ true)
+    → allowed can perm size start ≡ true
+unfolding allowed
+all_allowed _ _ zero _ _ = refl
+all_allowed can perm (suc size) start each =
+    rw (each start omega omega)
+      (all_allowed can perm size (suc start) λ address above below. each address omega omega)
+
+is_in_range : (part : Range) (address : ℕ)
+    → part.start ≤ address
+    → address < part.start + part.size
+    → in_range part address ≡ true
+is_in_range part address above below = grind_qf
+
+mod _ (image : Image) (rights : Rights) (part : Range) where
+  abbrev Grants : ((address : ℕ) → Bool) → Type 0
+  Grants grants =
+      (address : ℕ)
+      → part.start ≤ address
+      → address < part.start + part.size
+      → grants address ≡ true
+
+  may_write :
+      Grants (grants_write rights)
+      → allowed can_write (permissions image rights) part.size part.start ≡ true
+  may_write granted = all_allowed _ _ _ _ λ address above below.
+      (permission_allows (grants_write rights address) (is_code image address)
+        (grants_read rights address)).1
+      ∙ granted address above below
+
+  may_read :
+      Grants (λ address. grants_read rights address || grants_write rights address)
+      → allowed can_read (permissions image rights) part.size part.start ≡ true
+  may_read granted = all_allowed _ _ _ _ λ address above below.
+      (permission_allows (grants_write rights address) (is_code image address)
+        (grants_read rights address)).0
+      ∙ grind_qf only (granted address above below)
+
+permits_own : (image : Image) (c : State.Core) (access : Access)
+    → Allows (atomic access) (some access)
+    → Permits (record c { perm = permissions image (atomic access) }) (some access)
+permits_own image c (reads part) allows =
+    (may_read image (atomic (reads part)) part
+        λ address above below. rw (is_in_range part address above below),
+      allows.2)
+permits_own image c (writes part) allows =
+    (may_write image (atomic (writes part)) part (is_in_range part), allows.2)
+permits_own image c (updates part) allows =
+    (may_read image (atomic (updates part)) part (is_in_range part),
+      may_write image (atomic (updates part)) part (is_in_range part), ap (λ n. eqb n 0) allows.1)
+
+permits : (image : Image) (c : State.Core) (rights : Rights) (access : Option Access)
+    → Allows rights access
+    → Permits (record c { perm = permissions image rights }) access
+permits _ _ _ none _ = tt
+permits image c (plain readable writable) (some (reads part)) allows =
+    (may_read image (plain readable writable) part
+        λ address above below. rw (allows.each address above below),
+      allows.is_low)
+permits image c (plain readable writable) (some (writes part)) allows =
+    (may_write image (plain readable writable) part allows.each, allows.is_low)
+permits _ _ (plain _ _) (some (updates _)) allows = absurd allows
+permits image c (atomic _) (some made) allows =
+    subst (λ it. Permits (record c { perm = permissions image (atomic it) }) (some made)) allows.0
+      (permits_own image c made (refl, allows.1, allows.2))
+
+suits : (c : State.Core) (flags : Flags) (rights : Rights) (i : Instruction)
+    → Allows rights (access_of i (seen c flags))
+    → Suits rights i
+    → Execute.Suits c.gpr (to_inst i) rights
+unfolding Size.bytes
+suits _ _ (plain _ _) _ _ _ = tt
+suits c _ (atomic _) (Mov r (Mem a)) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset) (by_move (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Load r Bits8 a) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset)
+      (by_extension (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Load r Bits16 a) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset)
+      (by_extension (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Load r _ a) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset) (by_move (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Store Bits8 a r) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset) (by_store (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Store _ a r) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset) (by_store (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Locked LockedOp.Swap Bits8 a r) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset)
+      (by_update (λ _e. cc) (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Locked _ Bits8 a r) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset)
+      (by_update (λ _e. cc) (rw (of_z-immediate a.offset) allows.1))
+suits c _ (atomic _) (Locked _ _ a r) allows _ =
+    rw (← allows.0, ← of_z-immediate a.offset)
+      (by_update (λ _e. cc) (rw (of_z-immediate a.offset) allows.1))
+suits _ _ _ _ _ is_suited = absurd (grind_qf only is_suited)
+
+-- ## One instruction
+
+are_words : (registers : Registers) (r : Register) → (bare registers).register r < 2 ^ 64
+are_words registers r = toNat_lt {n = 64} _
+
+mod _ (host : Host) where
+  shows_seen : {c : State.Core} {pc : ℕ} {cpu : Cpu Registers} (flags : Flags)
+      → Rows.Shows host view c pc cpu
+      → Agrees c.flags flags
+      → Shows (x86_chip host) cpu.registers pc (seen c flags) × (cpu.bytes ≡ c.mem)
+  shows_seen {c} {cpu} flags shown agrees =
+      (record {
+        is_at = shown.rip;
+        register = λ j r. shown.gpr (number r) (number-lt r) j;
+        xmm = λ j x.
+            low_half host.config.xcr0.zmmHi256 _ _ _
+              (shown.vec (xmm_number x) (omega (xmm_number-lt x))).0 j;
+        wide = low_bytes host.config.xcr0.zmmHi256 _ _ _ (shown.vec 15 omega).0;
+        flags = (c.flags, shown.flags, agrees);
+      },
+        λ j address. shown.bytes address j)
+    where
+      low_half : (is_wide : Bool) (whole low high : ℕ)
+          → whole % 2 ^ (if is_wide then 512 else 256)
+            ≡ (low + 2 ^ 128 * high) % 2 ^ (if is_wide then 512 else 256)
+          → whole % 2 ^ 128 % 2 ^ 64 ≡ low % 2 ^ 64
+      low_half true whole low high same = omega
+      low_half false whole low high same = omega
+
+      low_bytes : (is_wide : Bool) (whole low high : ℕ)
+          → whole % 2 ^ (if is_wide then 512 else 256)
+            ≡ (low + 2 ^ 128 * high) % 2 ^ (if is_wide then 512 else 256)
+          → (whole % 2 ^ 128 + 2 ^ 128 * (whole / 2 ^ 128)) % 256 ^ 32
+            ≡ (low + 2 ^ 128 * high) % 256 ^ 32
+      low_bytes true whole low high same = omega
+      low_bytes false whole low high same = omega
+
+  mod _ (extended : HasExtensions host) (image : Image) (at : Placement) (rights : Rights)
+      (i : Instruction) (from to : ℕ) (registers : Registers) where
+    abbrev EndsAs : Core → Cpu Registers → Type 0
+    EndsAs s after =
+        (result : ℕ) × MayGive i s result
+        × Shows (x86_chip host) after.registers (destination i to s) (execute i to result s)
+        × (after.bytes ≡ (execute i to result s).bytes)
+
+    abbrev Runs : Core → Type 0
+    Runs s =
+        ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+        → CanExecute i to s
+        → Allows rights (access_of i s)
+        → Suits rights i
+        → MayRun host image rights (with_bytes registers s.bytes)
+          × ((after : Cpu Registers)
+              → Step host image rights (with_bytes registers s.bytes) after
+              → EndsAs s after)
+
+    is_decoded : (c : State.Core) (flags : Flags)
+        → HasCode image at.image
+        → Is i at from to
+        → ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+        → CanExecute i to (seen c flags)
+        → Execute.HasInst host image from (to_inst i) to
+    is_decoded c flags has_code code has_bytes can =
+        subst⁻¹ (Execute.HasInst host image from (to_inst i)) code.ends (
+          has_inst host image from i code.in_range
+            (λ same. subst (λ it. CanExecute it to (seen c flags)) same can)
+            (λ same. subst (λ it. CanExecute it to (seen c flags)) same can)
+            (can_run host extended i) code.has_text.in_user_space
+            λ j is_index.
+              let found = has_code (from + j) _ (code.has_text.byte j is_index) in
+              (found.0, found.1, has_bytes (from + j) _ found.0))
+
+    runs_seen : (c : State.Core) (flags : Flags)
+        → HasCode image at.image
+        → Is i at from to
+        → Rows.Shows host view c from (with_bytes registers c.mem)
+        → IsSound c flags
+        → Runs (seen c flags)
+    runs_seen c flags has_code code shown sound has_bytes can allows is_suited = by_result _ refl (
+        gives given flags to
+          (record { words = sound.words; bytes = sound.bytes; flags = sound.flags }) i code.in_range
+          can (permits image c rights _ allows))
+      where
+        given : State.Core
+        given = record c { perm = permissions image rights }
+
+        is_there : Execute.HasInst host image from (to_inst i) to
+        is_there = is_decoded c flags has_code code has_bytes can
+
+        by_result : (found : Option State.State)
+            → exec (to_inst i) to given ≡ found
+            → Gives given flags to i found
+            → MayRun host image rights (with_bytes registers c.mem)
+              × ((after : Cpu Registers)
+                  → Step host image rights (with_bytes registers c.mem) after
+                  → EndsAs (seen c flags) after)
+        by_result none _ outcome = absurd outcome
+        by_result (some state) ran (result, may_give, has_pc, has_core, agrees) =
+            let (may_run, steps) =
+              Execute.executes rights is_there shown (suits c flags rights i allows is_suited)
+                ran in
+            (may_run,
+              λ after step.
+                let ends =
+                  transport
+                    (λ j.
+                      Shows (x86_chip host) after.registers (has_pc j) (has_core j)
+                      × (after.bytes ≡ (has_core j).bytes))
+                    (shows_seen _ (steps after step) agrees) in
+                (result, may_give, ends.0, ends.1))
+
+    runs : (s : Core)
+        → HasCode image at.image
+        → Is i at from to
+        → Shows (x86_chip host) registers from s
+        → ((address : ℕ) → s.bytes address < 256)
+        → Runs s
+    runs s has_code code shows are_bytes =
+        let (status, has_status, agrees) = shows.flags in
+        let own = shows_its_core host (with_bytes registers s.bytes) in
+        let c = record (core_of (with_bytes registers s.bytes)) { flags = status } in
+        let same : seen c s.flags ≡ s =
+          λ j. record s { register = shows.register j; xmm = shows.xmm j; wide = shows.wide j } in
+        subst Runs same (
+          runs_seen c s.flags has_code code
+            (record {
+              rip = shows.is_at;
+              gpr = own.gpr;
+              flags = has_status;
+              vec = own.vec;
+              mask = own.mask;
+              bytes = own.bytes;
+            })
+            (record { words = are_words registers; bytes = are_bytes; flags = agrees }))
+
+  pub x86_follows : HasExtensions host → Follows (x86_chip host)
+  x86_follows extended = record {
+    are_words = are_words;
+    are_halves = λ _ _. omega;
+    has_unknown_flags =
+        λ registers. (known registers.flags, Known-known registers.flags, agrees_unknown);
+    executes = runs extended;
+  }

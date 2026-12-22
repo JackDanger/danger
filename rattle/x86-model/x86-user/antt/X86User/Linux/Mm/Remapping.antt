@@ -1,0 +1,55 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What a call that changes the address space owes to other calls under way.
+use X86.Init.{Bool, Nat, eqBits, eqNat, eqOption, some, !◌, ◌!=◌, ◌&&◌, ◌==◌}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Linux.Interface.{interface}
+use X86User.Linux.Mm.FileMap.{MmState-stillMaps}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.Pages.{MmState-bufferMustFault, inDoubt}
+use X86User.Linux.Monad.{M, demand, drain, ensuring, modifyState, void, when}
+use X86User.Linux.Return.{unlessGroupExit}
+use X86User.Linux.State
+use X86User.Linux.State.{FileMap, PageRange, State, ThreadGroup-dying}
+use X86User.Linux.Vdso.{State-seed}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, request}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{KernelReq, KernelReq-Ans, pure, ◌>>=◌, ◌>>◌}
+
+-- After the step, what calls under way rely on must still hold.
+unfoldable pub checkedRequest : (q : KernelReq interface State) → M (KernelReq-Ans q)
+checkedRequest q = do
+  a ← request q
+  x ← get
+  demand (
+      List.all x.seeds (λ s. Option.all (λ y. State-seed x y == some s.0) s.1)
+      && List.all x.expectedFaults λ y. MmState-bufferMustFault x.mm y.1)
+  pure a
+
+-- A call that changes the space must not disturb calls under way.
+unfoldable pub changingSpace : (c : M U64) → M U64
+changingSpace c = KernelProg.interpret checkedRequest c
+
+-- The caller's stores reach memory first, as Linux locks the space before it looks at anything.
+-- In a dying process, unmapping then counts as not done, unless it meets a mapped file or the
+-- caller is a child of `vfork`.
+unfoldable pub endBeforeUnmapping : (i : Nat) (p : PageRange) → M Unit
+endBeforeUnmapping i p = do
+  drain
+  x ← get
+  let meets : FileMap → Bool = λ v.
+      ! PageRange.disjoint v.pages p
+      && List.any (List.filter (PageRange.contains p) (PageRange.toList v.pages))
+          (MmState-stillMaps x.mm v)
+  when (ThreadGroup-dying x.group && ! x.inVfork && ! List.any x.files meets)
+      (void (unlessGroupExit i))
+
+-- A call that changes the space, while free pages in `pages` may be in use.
+unfoldable pub remapping : (i : Nat) (pages : State → PageRange) (c : M U64) → M U64
+remapping i pages c = changingSpace do
+  inDoubt i pages
+  ensuring c (
+      modifyState
+        λ x. record x { remapping = List.filter (λ y. y.0 != (State.task x i).tid) x.remapping })

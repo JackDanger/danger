@@ -1,0 +1,501 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A statement that may stay refines itself.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleDenotation.Bulk use bulk_transfer
+from RattleDenotation.Constants use constant_of
+from RattleDenotation.Context use Context, as_bits, as_bool, concrete, performs
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, after_scope, and_then, can_enter, choose_nans,
+    exiting, finish_with, load_constant, normally, of_trait, or_fault, reserving, returning,
+    run_action, run_arms, run_body, run_statement, run_transfer, total_size, with_terms, write
+from RattleDenotation.Expressions use
+    Locals, as_witness, begin_storage, end_storage, holds_of, read, store_action
+from RattleDenotation.Operations use Room, end_of_scope, for_scope, for_tables, reserve
+from RattleDenotation.Tables use late_method
+from RattleDenotation.Vectors use becomes_bytes, plan_for
+from RattleLanguage.Options use any, bind, find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Place, Statement, Ty, VectorOp, abort, arm, assign, block, bulk,
+    call, exit, label, loop, otherwise, read_constant, return, skip, store, switch, type_overflow,
+    unreachable, vector, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, has_nan
+from RattleMirOptimizer.Proofs.Copying.Agreement use refines_unless
+from RattleMirOptimizer.Proofs.Copying.Guarded use source_is, target_is
+from RattleMirOptimizer.Proofs.Copying.Statements use callee_tree
+from RattleMirOptimizer.Proofs.Refinement use
+    Either, aborting-bind, choose_then_abort, refines_abort, refines_after, refines_bind,
+    refines_fault, refines_iterate, refines_op, refines_pure, refines_weaken
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Setting
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, kept_found, kept_then, mapped, unchanged, was_faulty
+from RattleMirOptimizer.Proofs.Unassigned use runs_abort, unassigned_store
+from RattleRecursion.Owed use Join
+from RattleRecursion.Proofs.Locals use
+    agree_among_more, agree_forgets, agree_leaves_scope, agree_writes, both_hold, in_witness
+from RattleRecursion.Proofs.Setup use AgreeAmong, Case, Within, setting_of, types
+from RattleRecursion.Proofs.Stale.Expressions use
+    Carries, kept_argument, kept_callee, kept_read, kept_reads, kept_run, kept_store
+from RattleRecursion.Proofs.Stale.Vectors use kept_vector, vector_value
+from RattleRecursion.Turning use
+    destination_of, every_in_arms, every_in_body, every_inside, is_gatherer, may_stay
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A statement, as a body runs it.
+abbrev pub run_first : Context → List Ty → Statement → Locals → Code Flow
+run_first context all_types it locals =
+    reserving (is_some (late_method it)) for_tables (run_statement context all_types it locals)
+
+abbrev pub with_destination : Statement → List Local → List Local
+with_destination it assigned = elim (destination_of it) [
+  | some local ↦ local ∷ assigned
+  | none ↦ assigned
+]
+
+both_reserve :
+    {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} {t : Code A} {s : Code B}
+    (needed : Bool) (room : Room)
+    → Refines setting Q t s
+    → Refines setting Q (reserving needed room t) (reserving needed room s)
+both_reserve true room h = refines_op (inl (reserve room)) λ _. h
+both_reserve false _ h = h
+
+mod _ (context : Context) (all_types : List Ty) (old new : Locals) (carries : Carries old new) where
+  mod _ (place : Place) (source : Operand) where
+    abbrev storing : Locals → Code Flow → ℕ → Code Flow
+    storing locals next nans =
+        run_action (store_action context locals place source nans) >>= λ _. next
+
+    runs_to_abort : (locals : Locals) (next : Code Flow) (nans : ℕ)
+        → store_action context locals place source nans
+          ≡ performs (RattleDenotation.Operations.abort type_overflow) absurd
+        → storing locals next nans ≡ aborting type_overflow
+    runs_to_abort _ next _ p =
+        (λ i. (ap run_action p ∙ runs_abort) i >>= λ _. next)
+        ∙ aborting-bind type_overflow λ _. next
+
+    aborts_whatever_bits : {setting : Setting} {Q : Flow → Flow → Type 0} (t : Code Flow)
+        → ((nans : ℕ) → storing new t nans ≡ aborting type_overflow)
+        → (has : Bool)
+        → Refines setting Q
+            (cond has (node (choose ω pure)) (pure 0) >>= storing new t)
+            (aborting type_overflow)
+    aborts_whatever_bits t aborts true =
+        target_is (node-bind (choose ω pure) (storing new t))
+          (choose_then_abort ω _ type_overflow λ nans. pure-bind nans (storing new t) ∙ aborts nans)
+    aborts_whatever_bits t aborts false =
+        target_is (pure-bind 0 (storing new t) ∙ aborts 0) (refines_abort type_overflow)
+
+    both_store : {setting : Setting} {Q : Flow → Flow → Type 0} {t s : Code Flow}
+        → Kept (read context old source) (read context new source)
+        → Refines setting Q t s
+        → Refines setting Q
+            (choose_nans (read context new source) >>= storing new t)
+            (choose_nans (read context old source) >>= storing old s)
+    both_store (unchanged p) next = refines_unless (unchanged (ap choose_nans p)) λ nans.
+        refines_unless (mapped run_action (kept_store context old new carries place source nans))
+          λ _. next
+    both_store {t} {s} (was_faulty unset) _ =
+        let any_bits : (nans : ℕ)
+            → store_action context old place source nans ≡ store_action context old place source 0 =
+          λ nans. rw unset in
+        source_is ((λ i. choose_nans (unset i) >>= storing old s) ∙ pure-bind 0 (storing old s))
+          (elim (unassigned_store context old place source 0 unset) [
+            | inl faults ↦
+                source_is ((λ i. run_action (faults i) >>= λ _. s) ∙ fault-bind λ _. s)
+                  refines_fault
+            | inr aborts ↦ source_is (runs_to_abort old s 0 aborts) (
+                aborts_whatever_bits t
+                  (λ nans. runs_to_abort new t nans (
+                    kept_found (kept_store context old new carries place source nans)
+                      (any_bits nans ∙ aborts)))
+                  (holds_of (read context new source) has_nan))
+          ])
+
+run_statement-vector :
+    (context : Context) (all_types : List Ty) (x : Local) (operation : VectorOp) (locals : Locals)
+    → run_statement context all_types (vector x operation) locals ≡ (
+        vector_value context (get_elem? all_types x) operation locals
+        >>= finish_with context all_types locals x)
+run_statement-vector context all_types x operation locals =
+    let finish = finish_with context all_types locals x in
+    let bits = choose_nans (bind (becomes_bytes operation) (read context locals)) in
+    let planned = λ (nans : ℕ).
+      or_fault (bind (get_elem? all_types x) λ ty. plan_for context locals ty nans operation) in
+    let acting = RattleDenotation.Denotation.run_actions in
+    sym (
+      bind_assoc bits _ finish ∙ λ i. bits >>= λ nans.
+      (bind_assoc (planned nans) (λ plan. acting plan.lanes >>= λ lanes. pure (plan.result lanes))
+            finish
+          ∙ λ j. planned nans >>= λ plan.
+              (bind_assoc (acting plan.lanes) (λ lanes. pure (plan.result lanes)) finish ∙ λ k.
+              acting plan.lanes >>= λ lanes. pure-bind (plan.result lanes) finish k)
+                j)
+        i)
+
+mod _ (c : Case) (so_far : Value) where
+  abbrev pub Flows : (count : ℕ) (assigned after : List Local) (new old : Flow) → Type 0
+  Flows count _ after (normally new) (normally old) = AgreeAmong c count so_far after new old
+  Flows count assigned _ (exiting depth new) (exiting other old) =
+      (depth ≡ other) × AgreeAmong c count so_far assigned new old
+  Flows _ _ _ (returning new) (returning old) = (new ≡ old) × (c.join ≡ none)
+  Flows _ _ _ _ _ = ⊥
+
+  abbrev Stays : Statement → Type 0
+  Stays it = may_stay c.join c.id c.f it && every_inside (may_stay c.join c.id c.f) it ≡ true
+
+  is_false : (b other : Bool) → not b && other ≡ true → b ≡ false
+  is_false b other p = grind_qf
+
+  has_no_join : (join : Option Join) → not (is_some join) && true ≡ true → join ≡ none
+  has_no_join none _ = refl
+  has_no_join (some _) never = absurd (false≢true never)
+
+  still_listed : (x : Local) (assigned : List Local) (y : Local)
+      → any (eqb y) assigned ≡ true
+      → any (eqb y) (x ∷ assigned) ≡ true
+  still_listed _ _ _ p = grind_qf only p
+
+  listed_after : (it : Statement) (assigned : List Local) (y : Local)
+      → any (eqb y) assigned ≡ true
+      → any (eqb y) (with_destination it assigned) ≡ true
+  listed_after it assigned y p = by_destination (destination_of it)
+    where
+      by_destination : (found : Option Local)
+          → any
+              (eqb y)
+              (elim found as (λ _. List Local) [ some local ↦ local ∷ assigned | none ↦ assigned ])
+            ≡ true
+      by_destination (some x) = still_listed x assigned y p
+      by_destination none = p
+
+  mod _ (count : ℕ) where
+    exits_forget : (more fewer after : List Local)
+        → ((y : Local) → any (eqb y) fewer ≡ true → any (eqb y) more ≡ true)
+        → (new old : Flow) → Flows count more after new old
+        → Flows count fewer after new old
+    exits_forget _ _ _ _ (normally _) (normally _) h = h
+    exits_forget _ fewer _ p (exiting _ _) (exiting _ _) h = (h.0, agree_forgets c fewer p h.1)
+    exits_forget _ _ _ _ (returning _) (returning _) h = h
+    exits_forget _ _ _ _ _ _ never = absurd never
+
+    all_forget : (more fewer : List Local)
+        → ((y : Local) → any (eqb y) fewer ≡ true → any (eqb y) more ≡ true)
+        → (new old : Flow) → Flows count more more new old
+        → Flows count fewer fewer new old
+    all_forget _ fewer p (normally _) (normally _) h = agree_forgets c fewer p h
+    all_forget _ fewer p (exiting _ _) (exiting _ _) h = (h.0, agree_forgets c fewer p h.1)
+    all_forget _ _ _ (returning _) (returning _) h = h
+    all_forget _ _ _ _ _ never = absurd never
+
+    leave_block : (assigned : List Local) (new old : Flow)
+        → Flows count assigned assigned new old
+        → Flows count assigned assigned (after_block new) (after_block old)
+    leave_block _ (normally _) (normally _) h = h
+    leave_block _ (exiting zero _) (exiting zero _) h = h.1
+    leave_block _ (exiting (suc a) _) (exiting (suc b) _) h = (omega only h.0, h.1)
+    leave_block _ (exiting _ _) (exiting _ _) never = absurd (omega only never.0)
+    leave_block _ (returning _) (returning _) h = h
+    leave_block _ _ _ never = absurd never
+
+    end_iteration : (assigned : List Local) (new old : Flow)
+        → Flows count assigned assigned new old
+        → Either
+            (AgreeAmong c count so_far assigned)
+            (Flows count assigned assigned)
+            (after_iteration new)
+            (after_iteration old)
+    end_iteration _ (normally _) (normally _) h = h
+    end_iteration _ (exiting zero _) (exiting zero _) h = h.1
+    end_iteration _ (exiting (suc a) _) (exiting (suc b) _) h = (omega only h.0, h.1)
+    end_iteration _ (exiting _ _) (exiting _ _) never = absurd (omega only never.0)
+    end_iteration _ (returning _) (returning _) h = h
+    end_iteration _ _ _ never = absurd never
+
+    leave_scope : (outer : ℕ) (assigned : List Local)
+        → length (types c) ≤ outer
+        → (new old : Flow) → Flows count assigned assigned new old
+        → Flows outer assigned assigned (after_scope outer new) (after_scope outer old)
+    leave_scope outer _ p (normally _) (normally _) h = agree_leaves_scope c outer p h
+    leave_scope outer _ p (exiting _ _) (exiting _ _) h = (h.0, agree_leaves_scope c outer p h.1)
+    leave_scope _ _ _ (returning _) (returning _) h = h
+    leave_scope _ _ _ _ _ never = absurd never
+
+  mod _ {context : Context} {all_types : List Ty} (within : Within c context all_types)
+      (assigned : List Local) (new old : Locals)
+      (agree : AgreeAmong c (length all_types) so_far assigned new old) (x : Local)
+      (spares : is_gatherer c.join x ≡ false) (value : Value) where
+    both_write : (found : Option Locals)
+        → write context all_types old x value ≡ found
+        → Refines
+            (setting_of c.source)
+            (AgreeAmong c (length all_types) so_far (x ∷ assigned))
+            (or_fault (write context all_types new x value))
+            (or_fault found)
+    both_write none _ = refines_fault
+    both_write (some changed) p =
+        let (also, q, later) = agree_writes c x value changed within spares p agree in
+        target_is (ap or_fault q) (refines_pure also changed later)
+
+    both_finish_by : (found : Option Locals)
+        → write context all_types old x value ≡ found
+        → Refines
+            (setting_of c.source)
+            (Flows (length all_types) assigned (x ∷ assigned))
+            (finish_with context all_types new x value)
+            (or_fault (bind found λ changed. some (normally changed)))
+    both_finish_by none _ = refines_fault
+    both_finish_by (some changed) p =
+        let (also, q, later) = agree_writes c x value changed within spares p agree in
+        target_is (λ i. or_fault (bind (q i) λ it. some (normally it)))
+          (refines_pure (normally also) (normally changed) later)
+
+    both_finish :
+        Refines
+          (setting_of c.source)
+          (Flows (length all_types) assigned (x ∷ assigned))
+          (finish_with context all_types new x value)
+          (finish_with context all_types old x value)
+    both_finish = both_finish_by _ refl
+
+  has_all_types : {context : Context} {all_types : List Ty}
+      → Within c context all_types
+      → length (types c) ≤ length all_types
+  has_all_types within = omega only (ap length within.extends, length-append (types c) within.more)
+
+  abbrev giving : Option Value → Code Flow
+  giving it = or_fault (bind it λ value. some (returning value))
+
+  both_return : {count : ℕ} {assigned : List Local} {old new : Option Value}
+      → c.join ≡ none
+      → Kept old new
+      → Refines (setting_of c.source) (Flows count assigned assigned) (giving new) (giving old)
+  both_return {old = none} _ _ = refines_fault
+  both_return {old = some value} no_join kept =
+      target_is (ap giving (kept_found kept refl))
+        (refines_pure (returning value) (returning value) (refl, no_join))
+
+  goes_on : (context : Context) (all_types : List Ty) (rest : Body) (assigned more : List Local)
+      → ((y : Local) → any (eqb y) assigned ≡ true → any (eqb y) more ≡ true)
+      → ((t s : Locals)
+          → AgreeAmong c (length all_types) so_far more t s
+          → Refines
+              (setting_of c.source)
+              (Flows (length all_types) more more)
+              (run_body context all_types rest t)
+              (run_body context all_types rest s))
+      → (new old : Flow) → Flows (length all_types) assigned more new old
+      → Refines
+          (setting_of c.source)
+          (Flows (length all_types) assigned assigned)
+          (and_then (run_body context all_types rest) new)
+          (and_then (run_body context all_types rest) old)
+  goes_on _ all_types _ assigned more p later (normally t) (normally s) h =
+      refines_weaken (all_forget (length all_types) more assigned p) (later t s h)
+  goes_on _ _ _ _ _ _ _ (exiting a t) (exiting b s) h = refines_pure (exiting a t) (exiting b s) h
+  goes_on _ _ _ _ _ _ _ (returning a) (returning b) h = refines_pure (returning a) (returning b) h
+  goes_on _ _ _ _ _ _ _ _ _ never = absurd never
+
+  asks_alike :
+      (context : Context) (all_types : List Ty) (it : Statement) (new old : Locals)
+      {Q : Flow → Flow → Type 0}
+      → Refines
+          (setting_of c.source)
+          Q
+          (run_statement context all_types it new)
+          (run_statement context all_types it old)
+      → Refines
+          (setting_of c.source)
+          Q
+          (run_first context all_types it new)
+          (run_first context all_types it old)
+  asks_alike _ _ it _ _ running = both_reserve (is_some (late_method it)) _ running
+
+  mutual
+    stays_running :
+        {context : Context} {all_types : List Ty} (within : Within c context all_types)
+        (it : Statement) (assigned : List Local) (new old : Locals)
+        → Stays it
+        → AgreeAmong c (length all_types) so_far assigned new old
+        → Refines
+            (setting_of c.source)
+            (Flows (length all_types) assigned (with_destination it assigned))
+            (run_statement context all_types it new)
+            (run_statement context all_types it old)
+    stays_running {context} within (assign x e) assigned new old may h =
+        refines_unless (kept_run context old new h.carries e)
+          (both_finish within assigned new old h x (is_false _ _ may))
+    stays_running {context} {all_types} _ (store place source) _ new old _ h =
+        both_store context all_types old new h.carries place source
+          (kept_read context old new h.carries source)
+          (refines_pure (normally new) (normally old) h)
+    stays_running {context} {all_types} within (vector x operation) assigned new old may h =
+        target_is (run_statement-vector context all_types x operation new) (
+          source_is (run_statement-vector context all_types x operation old) (
+            refines_bind
+              (kept_vector (setting_of c.source) context (get_elem? all_types x) operation old new
+                h.carries)
+              λ value _ p.
+                source_is (ap (finish_with context all_types old x) (sym p))
+                  (both_finish within assigned new old h x (is_false _ _ may) value)))
+    stays_running {context} within (bulk x operation sources) assigned new old may h =
+        refines_unless
+          (mapped or_fault (
+            kept_then (bulk_transfer context operation)
+              (kept_reads context old new h.carries sources)))
+          λ transfer.
+            refines_after (run_transfer transfer)
+              (both_finish within assigned new old h x (is_false _ _ may))
+    stays_running {context} {all_types} within (call x name arguments) assigned new old may h =
+        refines_unless (mapped callee_tree (kept_callee context old new h.carries name)) λ _.
+          refines_unless (mapped or_fault (kept_reads context old new h.carries arguments)) λ _.
+            refines_after (or_fault (bind (get_elem? all_types x) (concrete context)))
+              λ _. refines_after _ (both_finish within assigned new old h x (is_false _ _ may))
+    stays_running {context} {all_types} within (read_constant x source trait index) assigned new old
+          may h =
+        refines_unless
+          (mapped
+            (λ (it : Bool × Option Concrete). cond it.0 (aborting type_overflow) (or_fault it.1))
+            (kept_argument context old new h.carries source))
+          λ witness.
+            refines_after (or_fault (constant_of context.declarations witness trait index)) λ held.
+              refines_after (or_fault (get_elem? all_types x)) λ ty.
+                refines_after (load_constant context ty held)
+                  (both_finish within assigned new old h x (is_false _ _ may))
+    stays_running {context} {all_types} within (with_storage x ty body) assigned new old may h =
+        refines_after (run_action (begin_storage context ty)) λ pointer.
+          refines_bind (both_write within assigned new old h x (is_false _ _ may) pointer _ refl)
+            λ t s inner.
+              refines_bind (stays_body within body (x ∷ assigned) t s (both_hold _ _ may).1 inner)
+                λ a b flows. refines_after (run_action (end_storage context ty pointer)) λ _.
+                  refines_pure a b (
+                    exits_forget (length all_types) (x ∷ assigned) assigned (x ∷ assigned)
+                      (still_listed x assigned) a b flows)
+    stays_running {context} {all_types} within (with_witness table trait terms variables body)
+          assigned new old may h =
+        refines_unless
+          (mapped or_fault (
+            kept_then (of_trait context.declarations trait)
+              (kept_then as_witness (kept_read context old new h.carries table))))
+          λ witness.
+            let inner = with_terms context witness terms in
+            let running = λ (locals : Locals).
+              reserving true (for_scope (total_size inner variables)) (
+                run_body inner (all_types ++ variables) body locals >>= λ flow.
+                reserving true end_of_scope (pure (after_scope (length all_types) flow))) in
+            both_reserve true for_tables
+              (elim (can_enter inner (all_types ++ variables))
+                as (λ b.
+                  Refines (setting_of c.source) (Flows (length all_types) assigned assigned)
+                    (cond b (running new) (aborting type_overflow))
+                    (cond b (running old) (aborting type_overflow))) [
+                      | true ↦ both_reserve true (for_scope (total_size inner variables)) (
+                          refines_bind
+                            (stays_body (in_witness c within witness terms variables) body assigned
+                              new old may
+                              (agree_among_more c (length (all_types ++ variables))
+                                (omega only (length-append all_types variables)) h))
+                            λ a b flows. both_reserve true end_of_scope (
+                              refines_pure _ _ (
+                                leave_scope (length (all_types ++ variables)) (length all_types)
+                                  assigned (has_all_types within) a b flows)))
+                      | false ↦ refines_abort type_overflow
+                    ])
+    stays_running {context} within (Statement.cond test on_true on_false) assigned new old may h =
+        let (first, second) = both_hold _ _ may in
+        refines_unless
+          (mapped or_fault (kept_then as_bool (kept_read context old new h.carries test)))
+          (elim [
+            | true ↦ stays_body within on_true assigned new old first h
+            | false ↦ stays_body within on_false assigned new old second h
+          ])
+    stays_running {context} within (switch test arms) assigned new old may h =
+        refines_unless
+          (mapped or_fault (kept_then as_bits (kept_read context old new h.carries test)))
+          λ bits. stays_arms within arms bits assigned new old may h
+    stays_running {all_types} within (block body) assigned new old may h =
+        refines_bind (stays_body within body assigned new old may h)
+          λ a b flows. refines_pure _ _ (leave_block (length all_types) assigned a b flows)
+    stays_running {all_types} within (loop body) assigned new old may h =
+        refines_iterate {Q = AgreeAmong c (length all_types) so_far assigned} _ _
+          (λ t s again. refines_bind (stays_body within body assigned t s may again) λ a b flows.
+            refines_pure (after_iteration a) (after_iteration b)
+              (end_iteration (length all_types) assigned a b flows))
+          new old h
+    stays_running _ (exit depth) _ new old _ h =
+        refines_pure (exiting depth new) (exiting depth old) (refl, h)
+    stays_running {context} _ (return source) _ new old may h =
+        both_return (has_no_join c.join may) (kept_read context old new h.carries source)
+    stays_running _ (label _) _ new old _ h = refines_pure (normally new) (normally old) h
+    stays_running _ (abort kind) _ _ _ _ _ = refines_abort kind
+    stays_running _ unreachable _ _ _ _ _ = refines_fault
+
+    pub stays_body :
+        {context : Context} {all_types : List Ty} (within : Within c context all_types)
+        (body : Body) (assigned : List Local) (new old : Locals)
+        → every_in_body (may_stay c.join c.id c.f) body ≡ true
+        → AgreeAmong c (length all_types) so_far assigned new old
+        → Refines
+            (setting_of c.source)
+            (Flows (length all_types) assigned assigned)
+            (run_body context all_types body new)
+            (run_body context all_types body old)
+    stays_body _ skip _ new old _ h = refines_pure (normally new) (normally old) h
+    stays_body {context} {all_types} within (first ⨾ rest) assigned new old may h =
+        let (own, others) = both_hold (may_stay c.join c.id c.f first) _ may in
+        let (nested, later) = both_hold (every_inside (may_stay c.join c.id c.f) first) _ others in
+        let more = with_destination first assigned in
+        refines_bind
+          (asks_alike context all_types first new old
+            (stays_running within first assigned new old (λ i. own i && nested i) h))
+          (goes_on context all_types rest assigned more (listed_after first assigned)
+            λ t s. stays_body within rest more t s later)
+
+    stays_arms :
+        {context : Context} {all_types : List Ty} (within : Within c context all_types)
+        (arms : Arms) (bits : ℕ) (assigned : List Local) (new old : Locals)
+        → every_in_arms (may_stay c.join c.id c.f) arms ≡ true
+        → AgreeAmong c (length all_types) so_far assigned new old
+        → Refines
+            (setting_of c.source)
+            (Flows (length all_types) assigned assigned)
+            (run_arms context all_types arms bits new)
+            (run_arms context all_types arms bits old)
+    stays_arms {context} {all_types} within (arm keys body rest) bits assigned new old may h =
+        let (first, second) = both_hold _ _ may in
+        let taken = stays_body within body assigned new old first h in
+        let passed = stays_arms within rest bits assigned new old second h in
+        elim (is_some (find (eqb bits) keys))
+          as (λ b.
+            Refines (setting_of c.source) (Flows (length all_types) assigned assigned)
+              (cond b (run_body context all_types body new)
+                (run_arms context all_types rest bits new))
+              (cond b (run_body context all_types body old)
+                (run_arms context all_types rest bits old))) [ true ↦ taken | false ↦ passed ]
+    stays_arms within (otherwise body) _ assigned new old may h =
+        stays_body within body assigned new old may h
+
+  pub stays_statement :
+      {context : Context} {all_types : List Ty} (within : Within c context all_types)
+      (it : Statement) (assigned : List Local) (new old : Locals)
+      → may_stay c.join c.id c.f it && every_inside (may_stay c.join c.id c.f) it ≡ true
+      → AgreeAmong c (length all_types) so_far assigned new old
+      → Refines
+          (setting_of c.source)
+          (Flows (length all_types) assigned (with_destination it assigned))
+          (run_first context all_types it new)
+          (run_first context all_types it old)
+  stays_statement {context} {all_types} within it assigned new old may h =
+      asks_alike context all_types it new old (stays_running within it assigned new old may h)

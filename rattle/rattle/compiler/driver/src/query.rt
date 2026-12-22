@@ -1,0 +1,337 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The queries, and which of their results count as unchanged.
+
+ghost { from Rattle.driver.specs.Inputs use IsOwner, MayAsk, Names, Presumes, ids_in, inputs_of };
+ghost { from Rattle.driver.specs.Keys use CanHold, ValueKind, kind_of };
+ghost { from Rattle.driver.specs.Ranks use IsOfAnItem, MayRead, WaitsUpTo, rank };
+ghost { from Rattle.driver.specs.SameKeys use is_exact };
+ghost { from Rattle.driver.types use query-Key as Key };
+ghost { from Rattle.engine.specs.Inputs use AreInputs };
+ghost { from Rattle.engine.specs.Reader use Extends };
+ghost { from Rattle.std_lemmas.specs.Maps use values };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+
+use crate::back::foreign::ForeignHeaders;
+use crate::back::mentions::outside_mentions;
+use crate::back::{self, Compiled, MadeUp};
+use crate::batch::{Batch, Versioned};
+use crate::checked::Checked;
+use crate::front::{self, Ahead};
+use crate::passes::IllFormed;
+use crate::scope::Scope;
+use crate::scope::reals::Reusable;
+use crate::scratch::{LatestMarks, Scratches, SpareTested};
+use base::ItemId;
+use codegen::Header;
+use engine::{Mode, Pending, Queries, QueryKey, Reader, Rules};
+use limits::{CompilationConfig, EffortConfig};
+use parallel::Shards;
+use pool::Pool;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// An input: a batch's items, and their file.
+    Batch(ItemId),
+    /// An input: the batches whose MIR has made-up parts that other items use.
+    Generators,
+    /// An input with no value. It is set when what a query has read of the dependencies changes.
+    Imported,
+
+    // These are of a batch.
+    /// The engine keeps an old batch here while its items' text is the same, so moving them changes nothing.
+    /// A batch whose panics print another location gets a new version.
+    Text(ItemId),
+    Mir(ItemId),
+    Mentions(ItemId),
+    Code(ItemId),
+
+    /// Which of the generators has each made-up part.
+    Owners,
+    /// The same, with that generator's MIR. It changes more often, so no query reads it.
+    MadeUp,
+
+    // These are of one item, so that code depends on no more than it names.
+    Layout(ItemId),
+    Header(ItemId),
+}
+
+impl Key {
+    pub(crate) fn item(self) -> ItemId
+        requires { IsOfAnItem self }
+    {
+        match self {
+            Key::Layout(id) | Key::Header(id) => id,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl QueryKey for Key {
+    ghost eq_is_exact = { is_exact λ _ _. refl };
+}
+
+#[derive(Drop)]
+pub enum Value {
+    Batch(Versioned),
+    Ids(Vec<ItemId>),
+    Imported(()),
+
+    Text(Versioned),
+    Mir(Arc<Checked>),
+    Code(Arc<Compiled>),
+
+    Owners(Box<HashMap<ItemId, ItemId>>),
+    MadeUp(Arc<MadeUp>),
+    Layout(Option<Box<layout::Item>>),
+    Header(Result<Option<Box<Header>>, IllFormed>),
+}
+
+impl Value {
+    pub fn batch(&self) -> &Versioned
+        requires { kind_of self.now ≡ ValueKind.batch }
+    {
+        let Value::Batch(it) = self else {
+            unreachable!()
+        };
+        it
+    }
+
+    pub fn ids(&self) -> &[ItemId]
+        requires { kind_of self.now ≡ ValueKind.ids }
+        ensures { result.now ≡ ids_in self.now }
+    {
+        let Value::Ids(it) = self else { unreachable!() };
+        it
+    }
+
+    pub fn text(&self) -> &Versioned
+        requires { kind_of self.now ≡ ValueKind.text }
+    {
+        let Value::Text(it) = self else {
+            unreachable!()
+        };
+        it
+    }
+
+    pub fn mir(&self) -> &Arc<Checked>
+        requires { kind_of self.now ≡ ValueKind.mir }
+    {
+        let Value::Mir(it) = self else { unreachable!() };
+        it
+    }
+
+    pub fn code(&self) -> &Arc<Compiled>
+        requires { kind_of self.now ≡ ValueKind.code }
+    {
+        let Value::Code(it) = self else {
+            unreachable!()
+        };
+        it
+    }
+
+    pub fn owners(&self) -> &HashMap<ItemId, ItemId>
+        requires { kind_of self.now ≡ ValueKind.owners }
+        ensures { values result.now ≡ ids_in self.now }
+    {
+        let Value::Owners(it) = self else {
+            unreachable!()
+        };
+        it
+    }
+
+    pub fn made_up(&self) -> &Arc<MadeUp>
+        requires { kind_of self.now ≡ ValueKind.made_up }
+    {
+        let Value::MadeUp(made_up) = self else {
+            unreachable!()
+        };
+        made_up
+    }
+
+    #[total]
+    pub fn layout(&self) -> Option<&layout::Item>
+        requires { kind_of self.now ≡ ValueKind.layout }
+    {
+        let Value::Layout(it) = self else {
+            unreachable!()
+        };
+        Some(it.as_ref()?)
+    }
+
+    /// Whoever builds the key refuses a header that is ill formed.
+    pub fn header(&self) -> Option<&Header>
+        requires { kind_of self.now ≡ ValueKind.header }
+    {
+        match self {
+            Value::Header(Ok(Some(it))) => Some(it),
+            Value::Header(_) => None,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// What the queries use besides each other.
+#[derive(Drop)]
+pub struct Passes {
+    pub(crate) mode: Mode,
+    pub(crate) limits: CompilationConfig,
+    pub(crate) effort: EffortConfig,
+    /// The crate as it last resolved with no errors. It starts out with no items.
+    pub(crate) scope: Scope,
+    /// A query that uses this also reads the batch, which changes if the item leaves it.
+    pub(crate) batch_of: Shards<HashMap<ItemId, ItemId>>,
+    pub(crate) scratches: Scratches,
+    pub(crate) marks: Box<LatestMarks>,
+    pub(crate) reusable: Box<Reusable>,
+}
+
+impl Passes {
+    pub fn new(mode: Mode, krate: &str, limits: CompilationConfig, effort: EffortConfig) -> Self
+        ensures { (input : _) → ¬ IsOwner result.batch_of input }
+    {
+        Passes {
+            mode,
+            limits,
+            effort,
+            scope: Scope::empty(krate, limits, effort),
+            batch_of: Shards::empty(),
+            scratches: Scratches::new(),
+            marks: Box::new(LatestMarks::new()),
+            reusable: Box::new(Reusable::new()),
+        }
+    }
+
+    /// The batch that has one of the crate's own items.
+    pub fn batch_with(&self, item: ItemId) -> Option<ItemId>
+        ensures { IfSome result (λ id. IsOwner self.now.batch_of (Key.Batch id)) }
+    {
+        self.batch_of.get(item)
+    }
+}
+
+/// What runs the queries of one build, during which the resolved items can't change.
+#[derive(Drop)]
+pub struct Building<'a> {
+    passes: &'a Passes,
+    foreign: &'a ForeignHeaders,
+    pub(crate) tested: SpareTested<'a>,
+    revealed: SpareTested<'a>,
+    ahead: Ahead,
+}
+
+impl<'a> Building<'a> {
+    /// It lowers these batches at once.
+    pub fn new(
+        passes: &'a Passes,
+        foreign: &'a ForeignHeaders,
+        batches: Vec<Arc<Batch>>,
+        pool: &Pool,
+    ) -> Self
+        ensures { result.passes.now ≡ passes.now }
+    {
+        let tested = SpareTested::new(passes.scope.definitions.items(), &passes.marks);
+        let revealed = SpareTested::new(passes.scope.revealed_items(), &passes.marks);
+        let ahead = front::lower_ahead(passes, &tested, &revealed, batches, pool);
+        Building {
+            passes,
+            foreign,
+            tested,
+            revealed,
+            ahead,
+        }
+    }
+}
+
+pub type Db<'a> = Reader<'a, Passes>;
+
+pub type Read<T> = Result<T, Pending<Key>>;
+
+pub fn read<'a>(db: &mut Db<'a>, key: Key) -> Read<&'a Value>
+    requires { MayAsk (inputs_of db.old) key }
+    ensures reader { Extends db.old db.new }
+    ensures kind { IfOk result (λ value. CanHold key value.now) }
+    ensures named { IfOk result (λ value. AreInputs (inputs_of db.old) (Names key value.now)) }
+    ensures waits { WaitsUpTo (rank key) result }
+    ensures next { IfErr result (MayAsk (inputs_of db.old)) }
+{
+    db.get(key)
+}
+
+impl Rules for Passes {
+    type Key = Key;
+
+    type Value = Value;
+
+    ghost can_set = { CanHold };
+
+    // TODO(driver-theorem): say what each query computes, beyond its kind.
+    ghost computes = { λ _. CanHold };
+
+    ghost needs = { λ _. MayRead };
+
+    ghost presumes = { Presumes };
+
+    ghost names = { Names };
+
+    #[total]
+    fn is_unchanged(_key: Key, old: &Value, new: &Value) -> bool {
+        match (old, new) {
+            (Value::Text(old), Value::Text(new)) => old.is_same(new),
+            (Value::Mir(old), Value::Mir(new)) => old.is_same(new),
+            (Value::Owners(old), Value::Owners(new)) => **old == **new,
+
+            (Value::Layout(Some(old)), Value::Layout(Some(new))) => old.is_same(new),
+            (Value::Header(Ok(Some(old))), Value::Header(Ok(Some(new)))) => old.is_same(new),
+            _ => false,
+        }
+    }
+}
+
+impl Queries<Building<'_>> for Passes {
+    ghost uses = { λ building. IsOwner building.passes.now.batch_of };
+
+    fn run(queries: &Building<'_>, key: Key, db: &mut Db<'_>) -> Read<Value> {
+        let passes = queries.passes;
+        Ok(match key {
+            Key::Batch(_) | Key::Generators | Key::Imported => unreachable!(),
+
+            Key::Text(id) => Value::Text(read(db, Key::Batch(id))?.batch().clone()),
+            Key::Mir(id) => {
+                let checked = front::mir(
+                    passes,
+                    &queries.tested,
+                    &queries.revealed,
+                    &queries.ahead,
+                    db,
+                    id,
+                );
+                Value::Mir(checked?)
+            }
+            Key::Mentions(id) => Value::Ids(outside_mentions(
+                passes,
+                read(db, Key::Mir(id))?.mir(),
+            )),
+            Key::Code(id) => {
+                let mut scratch = passes.scratches.take();
+                let compiled = back::code(passes, &mut scratch.codegen, db, id);
+                passes.scratches.give_back(scratch);
+                Value::Code(Arc::new(compiled?))
+            }
+
+            Key::Owners => Value::Owners(Box::new(back::owners(db)?)),
+            Key::MadeUp => Value::MadeUp(Arc::new(back::made_up(db)?)),
+            Key::Layout(id) => Value::Layout(back::layout(passes, db, id)?),
+            Key::Header(id) => {
+                let mut tested = queries.tested.take();
+                let header = back::header(passes, queries.foreign, &mut tested, db, id);
+                queries.tested.give_back(tested);
+                Value::Header(header?)
+            }
+        })
+    }
+}

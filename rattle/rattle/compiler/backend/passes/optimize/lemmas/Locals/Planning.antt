@@ -1,0 +1,431 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The parts that splitting makes are well formed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Lemmas.Layouts use laid_at, laid_both, laid_if_each
+from Rattle.mir_optimizer.specs.Lemmas.Lists use mapped_at
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Separating use
+    in_prefix, just_added, own_prefix, prefix_twice
+from Rattle.mir_optimizer.specs.Lemmas.Promote.Checking use as_field, same_definition
+from Rattle.mir_optimizer.specs.Locals.Splitting use
+    AreFields, Each, Fewer, HaveLayouts, IsPlanned, IsRow, Planned, added_by, all_numbered,
+    flattened, numbered, part_from, part_if, part_in, parts_in, splitting_by
+from Rattle.mir_optimizer.specs.Promote.Plans use HasLayout
+from Rattle.mir_optimizer.specs.Propagating.Separating use IsPrefix
+from Rattle.mir_optimizer.specs.Terms use AreLaidOut, HasOutline
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPart use Part as Pieces
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPlan use Plan
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use bind, is_some, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use Local, Ty, TypeDefinition
+from RattleLanguage.Types use Concrete, array_of, from_args, instance_of, instantiate, variants_of
+from RattleLists.Elements use passes_at
+from RattleMirOptimizer.Operands use EachBy, both_empty, both_next
+from RattleMirOptimizer.Proofs.Lists use found_in_snoc
+from RattleMirOptimizer.Proofs.Locals.Aggregates use each_backward, each_of_traverse
+from RattleMirOptimizer.Proofs.Locals.Numbers use is_some-only_if
+from RattleMirOptimizer.Split use
+    HasType, IsWellFormed, Part, Slot, Splitting, field_slot, has_parts, local_in, tag_slot
+from RattlePlans.Proofs.Growing use field_is_laid
+from RattlePlans.Proofs.Trees use as_many
+from native.Bool use ltb
+from native.List use get_elem?, get_elem? as slice_get, get_or, length, length-append, length-map
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use
+    Option, Option as Maybe, none, none as None, none-ne-some, some, some as Some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub each_with : {A : Type 0} (P : ℕ → A → Type 0) (items more : List A) (index : ℕ) (last : A)
+    → more ≡ items ++ [ last ]
+    → length items ≡ index
+    → Each P items
+    → P index last
+    → Each P more
+each_with P items _ _ last same is_last each holds other item found =
+    elim (found_in_snoc items other last item (ap (λ it. get_elem? it other) (sym same) ∙ found)) [
+      | inl h ↦ each other item h
+      | inr h ↦ subst₂ P (sym is_last ∙ h.0) h.1 holds
+    ]
+
+each_length : {A B : Type 0} {R : A → B → Type 0} {left : List A} {right : List B}
+    → EachBy R left right
+    → length left ≡ length right
+each_length both_empty = refl
+each_length (both_next _ rest) = ap suc (each_length rest)
+
+each_by_index : {A B : Type 0} {R : A → B → Type 0} (left : List A) (right : List B)
+    → length left ≡ length right
+    → ((index : ℕ) (a : A) (b : B)
+        → get_elem? left index ≡ some a
+        → get_elem? right index ≡ some b
+        → R a b)
+    → EachBy R left right
+each_by_index [] [] _ _ = both_empty
+each_by_index (a ∷ left) (b ∷ right) same each =
+    both_next (each 0 a b refl refl)
+      (each_by_index left right (omega only same) λ index. each (suc index))
+each_by_index _ _ same _ = absurd (omega only same)
+
+abbrev IsType : Context → MirTy → Concrete → Type 0
+IsType c ty own = concrete c (ty_of ty) ≡ some own
+
+record Outlined (c : Context) (ty : MirTy) (it : TypeDefinition) : Type 0 where
+  whole : Concrete
+  is_type : IsType c ty whole
+  is_aggregate : has_parts whole ≡ true
+  rows : (variants : List (List Concrete))
+      → variants_of c.declarations whole ≡ some variants
+      → EachBy
+          (λ (written : List Ty) (own : List Concrete). length written ≡ length own)
+          it.variants variants
+
+outlined : (c : Context) (ty : MirTy) (it : TypeDefinition) → HasOutline c ty it → Outlined c ty it
+outlined _ _ _ (inr (count, (element, is), is_struct)) = record {
+  whole = array_of element count;
+  is_type = is;
+  is_aggregate = refl;
+  rows = λ variants found.
+      rw (is_struct, ← some-injective [ repeat count element ] variants found)
+        (both_next (as_many count _ element) both_empty);
+}
+outlined c _ it (inl (id, arguments, is, defined)) = record {
+  whole = instance_of id arguments;
+  is_type = is;
+  is_aggregate = refl;
+  rows = λ variants found.
+      let (_, _, has_variants) =
+        bind_found (instantiate c.declarations it.generics (from_args arguments)) _
+          (rw defined at found) in
+      lengths (each_of_traverse _ it.variants variants has_variants);
+}
+  where
+    lengths : {f : Ty → Option Concrete} {written : List (List Ty)} {own : List (List Concrete)}
+        → EachBy (λ a b. traverse f a ≡ some b) written own
+        → EachBy (λ a b. length a ≡ length b) written own
+    lengths both_empty = both_empty
+    lengths (both_next {a} {b} first rest) =
+        both_next (each_length (each_of_traverse _ a b first)) (lengths rest)
+
+field_types_lem :
+    (c : Context) (ty : MirTy) (rows : List (List MirTy)) (it : AreFields c ty rows)
+    (outline : Outlined c ty it.0) (variants : List (List Concrete))
+    → variants_of c.declarations outline.whole ≡ some variants
+    → EachBy (EachBy (IsType c)) rows variants
+field_types_lem c ty rows (first, defined, count, _, each) outline variants found =
+    let pairs = outline.rows variants found in
+    each_by_index rows variants (count ∙ each_length pairs) λ variant row types has_row has_types.
+      let (other, is_other, written, has_written, width_is, fields) = each variant row has_row in
+      let (own, has_own, as_long) = each_backward pairs variant types has_types in
+      each_by_index row types
+        (width_is
+          ∙ ap length (
+              some-injective written own (
+                sym has_written
+                ∙ ap (λ (it : TypeDefinition). get_elem? it.variants variant)
+                    (same_definition c ty other first is_other defined)
+                ∙ has_own))
+          ∙ as_long)
+        λ index a b has_a has_b. fields index a has_a outline.whole b outline.is_type (
+          ap
+            (λ (all : Option (List (List Concrete))).
+              bind all λ list. bind (get_elem? list variant) λ inner. get_elem? inner index)
+            found
+          ∙ ap (λ (inner : Option (List Concrete)). bind inner λ list. get_elem? list index)
+              has_types
+          ∙ has_b)
+
+numbered_at : (y : Local) (row : List MirTy) (first index : ℕ)
+    → get_elem? (numbered first row) index ≡ some y
+    → (y ≡ first + index) × (index < length row)
+numbered_at y [] _ _ found = absurd (none-ne-some y found)
+numbered_at y (_ ∷ _) first zero found = (omega only (some-injective first y found), omega)
+numbered_at y (_ ∷ rest) first (suc index) found =
+    let it = numbered_at y rest (suc first) index found in (omega only it.0, omega only it.1)
+
+all_numbered-length :
+    (rows : List (List MirTy)) (first : ℕ) → length (all_numbered first rows) ≡ length rows
+all_numbered-length [] _ = refl
+all_numbered-length (row ∷ rest) first = ap suc (all_numbered-length rest (first + length row))
+
+abbrev IsFieldAt : List (List MirTy) → (first variant index : ℕ) → Local → Type 0
+IsFieldAt rows first variant index y =
+    bind (get_elem? (all_numbered first rows) variant) (λ locals. get_elem? locals index) ≡ some y
+
+field_bounds : (y index : ℕ) (rows : List (List MirTy)) (first variant : ℕ)
+    → IsFieldAt rows first variant index y
+    → (first ≤ y) × (y < first + length (flattened rows))
+field_bounds y _ [] _ _ found = absurd (none-ne-some y found)
+field_bounds y index (row ∷ rest) first zero found =
+    let it = numbered_at y row first index found in
+    (omega only it.0, omega only (it.0, it.1, length-append row (flattened rest)))
+field_bounds y index (row ∷ rest) first (suc variant) found =
+    let it = field_bounds y index rest (first + length row) variant found in
+    (omega only it.0, omega only (it.1, length-append row (flattened rest)))
+
+fields_are_apart : (y index other : ℕ) (rows : List (List MirTy)) (first a b : ℕ)
+    → IsFieldAt rows first a index y
+    → IsFieldAt rows first b other y
+    → (a ≡ b) × (index ≡ other)
+fields_are_apart y _ _ [] _ _ _ found _ = absurd (none-ne-some y found)
+fields_are_apart y index other (row ∷ _) first zero zero p q =
+    (refl, omega only ((numbered_at y row first index p).0, (numbered_at y row first other q).0))
+fields_are_apart y index other (row ∷ rest) first zero (suc b) p q =
+    let it = numbered_at y row first index p in
+    absurd (omega only (it.0, it.1, (field_bounds y other rest (first + length row) b q).0))
+fields_are_apart y index other (row ∷ rest) first (suc a) zero p q =
+    let it = numbered_at y row first other q in
+    absurd (omega only (it.0, it.1, (field_bounds y index rest (first + length row) a p).0))
+fields_are_apart y index other (row ∷ rest) first (suc a) (suc b) p q =
+    let it = fields_are_apart y index other rest (first + length row) a b p q in (ap suc it.0, it.1)
+
+mod _ (ty : MirTy) (first : Local) (rows : List (List MirTy)) (y : Local) where
+  slot_bounds : (slot : Slot)
+      → local_in (part_from ty first rows) slot ≡ some y
+      → (first ≤ y) × (y < first + length (added_by rows))
+  slot_bounds tag_slot found =
+      let same = (only_if_found (ltb 1 (length rows)) first found).1 in
+      (omega only same, omega only same)
+  slot_bounds (field_slot variant index) found =
+      let it = field_bounds y index rows (suc first) variant found in
+      (omega only it.0, omega only it.1)
+
+  slots_are_apart : (a b : Slot)
+      → local_in (part_from ty first rows) a ≡ some y
+      → local_in (part_from ty first rows) b ≡ some y
+      → a ≡ b
+  slots_are_apart tag_slot tag_slot _ _ = refl
+  slots_are_apart tag_slot (field_slot variant index) p q = absurd (
+      omega only ((only_if_found (ltb 1 (length rows)) first p).1,
+        (field_bounds y index rows (suc first) variant q).0))
+  slots_are_apart (field_slot variant index) tag_slot p q = absurd (
+      omega only ((only_if_found (ltb 1 (length rows)) first q).1,
+        (field_bounds y index rows (suc first) variant p).0))
+  slots_are_apart (field_slot a index) (field_slot b other) p q =
+      let it = fields_are_apart y index other rows (suc first) a b p q in ap₂ field_slot it.0 it.1
+
+-- The locals from `first` on have these types.
+abbrev Lies : List Ty → (first : Local) → List MirTy → Type 0
+Lies _ _ [] = ⊤
+Lies types first (ty ∷ rest) =
+    (get_elem? types first ≡ some (ty_of ty)) × Lies types (suc first) rest
+
+lies_added : (last added old : List MirTy) (first : ℕ)
+    → length old ≡ first
+    → IsPrefix (old ++ added) last
+    → Lies (map ty_of last) first added
+lies_added _ [] _ _ _ _ = tt
+lies_added last (ty ∷ rest) old first is_first prefix =
+    let later = subst (λ it. IsPrefix it last) (sym (append_assoc old [ ty ] rest)) prefix in
+    (ap (get_elem? (map ty_of last)) (sym is_first)
+        ∙ in_prefix (prefix_twice {a = old ++ [ ty ]} (record { more = rest; joined = refl }) later)
+            (length old) (ty_of ty) (just_added ty old),
+      lies_added last rest (old ++ [ ty ]) (suc first)
+        (omega only (is_first, length-append old [ ty ])) later)
+
+row_lies : (s : Splitting) (rest : List MirTy) {row : List MirTy} {types : List Concrete}
+    → EachBy (IsType s.context) row types
+    → (first next : ℕ) → first + length row ≡ next
+    → Lies s.new_types first (row ++ rest)
+    → EachBy (HasType s) (numbered first row) types × Lies s.new_types next rest
+row_lies s rest both_empty first next is_next lies = (both_empty,
+    subst (λ it. Lies s.new_types it rest) (let same : first ≡ next = omega only is_next in same)
+      lies)
+row_lies s rest (both_next {a} means others) first next is_next lies =
+    let it = row_lies s rest others (suc first) next (omega only is_next) lies.1 in
+    (both_next (record { written = ty_of a; is_written = lies.0; means = means }) it.0, it.1)
+
+rows_lie : (s : Splitting) {rows : List (List MirTy)} {variants : List (List Concrete)}
+    → EachBy (EachBy (IsType s.context)) rows variants
+    → (first : ℕ) → Lies s.new_types first (flattened rows)
+    → EachBy (EachBy (HasType s)) (all_numbered first rows) variants
+rows_lie _ both_empty _ _ = both_empty
+rows_lie s (both_next {a = row} {old = rest} types others) first lies =
+    let it = row_lies s (flattened rest) types first (first + length row) refl lies in
+    both_next it.0 (rows_lie s others (first + length row) it.1)
+
+pub prefix_length :
+    {old new : List MirTy} (it : IsPrefix old new) → length new ≡ length old + length it.more
+prefix_length {old} it = ap length it.joined ∙ length-append old it.more
+
+or_found : {A : Type 0} (items : List A) (index : ℕ) (other item : A)
+    → get_elem? items index ≡ some item
+    → get_or items index other ≡ item
+or_found [] _ _ item found = absurd (none-ne-some item found)
+or_found (first ∷ _) zero _ item found = some-injective first item found
+or_found (_ ∷ rest) (suc index) other item found = or_found rest index other item found
+
+mod _ (c : Context) (ty : MirTy) (laid : HasLayout c ty) where
+  row_is_laid : (variant : ℕ) (row : List MirTy) → IsRow c ty variant row → AreLaidOut c row
+  row_is_laid variant row (it, defined, own, has_own, width, each) =
+      laid_if_each c row λ index field found.
+        field_is_laid c (ty_of ty) (ty_of field) it variant index laid defined
+          (omega only (width, index_in_bounds row index field found,
+            ap length (or_found it.variants variant [] own has_own)))
+          (as_field c ty variant index field (each index field found))
+
+rows_are_laid : (c : Context) (rows : List (List MirTy))
+    → Each (λ _. AreLaidOut c) rows
+    → AreLaidOut c (flattened rows)
+rows_are_laid _ [] _ = refl
+rows_are_laid c (row ∷ rest) each =
+    laid_both c row (flattened rest) (each 0 row refl)
+      (rows_are_laid c rest λ index. each (suc index))
+
+with_last_part : (last : Maybe Pieces) (part : Part) (parts : List (Maybe Pieces)) (x : Local)
+    → parts_in (parts ++ [ last ]) x ≡ some part
+    → (parts_in parts x ≡ some part) ⊎ ((length parts ≡ x) × (part_if (Some last) ≡ some part))
+with_last_part _ _ [] zero found = inr (refl, found)
+with_last_part _ part [] (suc _) found = absurd (none-ne-some part found)
+with_last_part _ _ (_ ∷ _) zero found = inl found
+with_last_part last part (_ ∷ rest) (suc x) found = elim (with_last_part last part rest x found) [
+  | inl h ↦ inl h
+  | inr h ↦ inr (ap suc h.0, h.1)
+]
+
+mod _ {c : Context} {types locals : List MirTy} {parts : List (Maybe Pieces)}
+    (it : Planned c types parts locals) where
+  pub still_planned :
+      {fewer : List (Maybe Pieces)} → Fewer parts fewer → Planned c types fewer locals
+  still_planned earlier = record {
+    prefix = it.prefix;
+    each = λ x part found. it.each x part (earlier x part found);
+    are_apart = λ x x' y part part' slot slot' p q.
+        it.are_apart x x' y part part' slot slot' (earlier x part p) (earlier x' part' q);
+    laid = it.laid;
+  }
+
+  pub planned_whole : Planned c types (parts ++ [ None ]) locals
+  planned_whole = still_planned λ x part found. elim (with_last_part None part parts x found) [
+    | inl h ↦ h
+    | inr h ↦ absurd (none-ne-some part h.1)
+  ]
+
+  pub planned_part : (ty : MirTy) (rows : List (List MirTy)) (pieces : Pieces)
+      → slice_get types (length parts) ≡ Some ty
+      → AreFields c ty rows
+      → part_in pieces ≡ part_from ty (length locals) rows
+      → Planned c types (parts ++ [ Some pieces ]) (locals ++ added_by rows)
+  planned_part ty rows pieces has_ty fields is_made = record {
+    prefix = prefix_twice it.prefix grows;
+    each = λ x part found. elim (by_cases x part found) [
+      | inl h ↦ λ last others first prefix bound.
+          it.each x part h last others first (prefix_twice grows prefix)
+            (omega only (bound, length-append locals (added_by rows)))
+      | inr h ↦ subst₂ (IsPlanned c types (locals ++ added_by rows)) h.0 h.1 is_planned
+    ];
+    are_apart = λ x x' y part part' slot slot' p q has_y has_y'. elim (by_cases x part p) [
+      | inl a ↦ elim (by_cases x' part' q) [
+        | inl b ↦ it.are_apart x x' y part part' slot slot' a b has_y has_y'
+        | inr b ↦ absurd (not_both x y part slot slot' a has_y (in_made y part' slot' b.1 has_y'))
+      ]
+      | inr a ↦ elim (by_cases x' part' q) [
+        | inl b ↦ absurd (not_both x' y part' slot' slot b has_y' (in_made y part slot a.1 has_y))
+        | inr b ↦ (sym a.0 ∙ b.0,
+            slots_are_apart ty (length locals) rows y slot slot' (in_made y part slot a.1 has_y)
+              (in_made y part' slot' b.1 has_y'))
+      ]
+    ];
+    laid = λ laid.
+        let own = laid_at c types (length parts) ty laid has_ty in
+        laid_both c locals (added_by rows) (it.laid laid) (
+          rows_are_laid c rows
+            λ variant row found. row_is_laid c ty own variant row (fields.4 variant row found));
+  }
+    where
+      made : Part
+      made = part_from ty (length locals) rows
+
+      grows : IsPrefix locals (locals ++ added_by rows)
+      grows = record { more = added_by rows; joined = refl }
+
+      by_cases : (x : Local) (part : Part)
+          → parts_in (parts ++ [ Some pieces ]) x ≡ some part
+          → (parts_in parts x ≡ some part) ⊎ ((length parts ≡ x) × (made ≡ part))
+      by_cases x part found = elim (with_last_part (Some pieces) part parts x found) [
+        | inl h ↦ inl h
+        | inr h ↦ inr (h.0, sym is_made ∙ some-injective _ part h.1)
+      ]
+
+      in_made : (y : Local) (part : Part) (slot : Slot)
+          → made ≡ part
+          → local_in part slot ≡ some y
+          → local_in made slot ≡ some y
+      in_made _ _ slot same found = ap (λ own. local_in own slot) same ∙ found
+
+      not_both : (x y : Local) (part : Part) (slot other : Slot)
+          → parts_in parts x ≡ some part
+          → local_in part slot ≡ some y
+          → local_in made other ≡ some y
+          → ⊥
+      not_both x y part slot other found a b =
+          omega only
+            (((it.each x part found locals (λ _. none) (length locals) own_prefix omega).is_new slot
+                y a).1,
+              (slot_bounds ty (length locals) rows y other b).0)
+
+      is_planned : IsPlanned c types (locals ++ added_by rows) (length parts) made
+      is_planned last others first prefix bound =
+          let lies = lies_added last (added_by rows) locals (length locals) refl prefix in
+          let outline = outlined c ty fields.0 fields.1 in
+          record {
+            own = outline.whole;
+            of_local = mapped_at ty_of types (length parts) has_ty;
+            of_type = outline.is_type;
+            has_parts = outline.is_aggregate;
+            is_flat = ?part_is_flat;
+            has_fields = λ variants found.
+                rows_lie
+                  (record {
+                    context = c;
+                    old_types = map ty_of types;
+                    new_types = map ty_of last;
+                    parts = others;
+                    first_temporary = first;
+                  })
+                  (field_types_lem c ty rows fields outline variants found) (suc (length locals))
+                  lies.1;
+            has_tag = λ _ found.
+                ap (get_elem? (map ty_of last))
+                  (sym (only_if_found (ltb 1 (length rows)) (length locals) found).1)
+                ∙ lies.0;
+            tag_fits =
+                subst (λ count. count ≤ cond (is_some made.tag) (2 ^ 32) 1)
+                  (sym (all_numbered-length rows (suc (length locals))))
+                  (subst (λ has_tag. length rows ≤ cond has_tag (2 ^ 32) 1)
+                    (sym (is_some-only_if (ltb 1 (length rows)) (length locals)))
+                    (grind_qf only fields.3));
+            is_new = λ slot y found.
+                let h = slot_bounds ty (length locals) rows y slot found in
+                (omega only (h.0, prefix_length it.prefix, length-map types ty_of),
+                  omega only (h.1, bound, length-append locals (added_by rows)));
+          }
+
+pub is_well_formed : {c : Context} {locals last : List MirTy} (plan : Plan)
+    → Planned c plan.types plan.parts locals
+    → plan.first_temporary ≡ length locals
+    → IsPrefix locals last
+    → IsWellFormed (splitting_by c plan last)
+is_well_formed {last} plan it is_first prefix = record {
+  in_order = omega only (is_first, prefix_length it.prefix, length-map plan.types ty_of);
+  each = λ x part found. it.each x part found last _ _ prefix (omega only is_first);
+  are_apart = it.are_apart;
+}
+
+pub parts_are_laid : {c : Context} {locals : List MirTy} (plan : Plan)
+    → Planned c plan.types plan.parts locals
+    → AreLaidOut c plan.types
+    → HaveLayouts c plan
+parts_are_laid {c} {locals} plan it laid x part found =
+    let is_part = it.each x part found locals (λ _. none) (length locals) own_prefix omega in
+    ap₂ ◌&&◌
+      (passes_at (λ ty. is_some (type_layout c ty)) (map ty_of plan.types) x laid is_part.of_local)
+      refl

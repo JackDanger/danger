@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Single instructions of the hand-written routines.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Is, Label as Bound, Placement, RefersToLabel, label_address
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, forget_instruction, label_is_low, rights_of, run, run_branch,
+    run_jump, same_address, same_core
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, byte_count, compared, compute, effective, exchanged, execute, immediate_word,
+    is_known, load, negate, set_flags, set_register, source_access, source_word, test, test_words,
+    wrap
+from Rattle.assembler.types use
+    Add, Alu, And, Below, Cmp, Imm, Imul, Jump, JumpIf, Load, Mem, Mov, R12, R13, R14, R15, Rbp,
+    Rbx, Reg, Ret, Rsp, Sub, instruction-Address as Address, instruction-Condition as Condition,
+    instruction-Register as Physical, instruction-Source as Operand, instruction-Width as Width
+from Rattle.object.types use Runtime, Table
+from Rattle.table_listings.types use Line as Listed
+from Rattle.tables.specs.Lemmas.Running.Matching use CanRead, Entry, is_a_cache, reads_filled
+from Rattle.tables.specs.Lemmas.Running.Shared use Site, placement_of
+from Rattle.tables.specs.Linking use HasListing
+from RattleFunction.Cache use no_updates
+from RattleIntegers.Integer use ℤ
+from RattleTableCache.Proofs use filled_fits
+from RattleTables.View use View
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record HasOperand {linked : Linked} {runner : Runner linked} (w : World runner) (s : Core)
+    (source : Operand) (n : ℕ) : Type 0 where
+  pub is_allowed : Allows (rights_of w) (source_access source s)
+  pub value : source_word source s ≡ n
+
+mod _ {linked : Linked} {runner : Runner linked} {w : World runner} {s : Core} where
+  pub in_register : {r : Physical} → HasOperand w s (Reg r) (s.register r)
+  in_register = record { is_allowed = tt; value = refl }
+
+  pub in_instruction : {n : ℤ} → HasOperand w s (Imm n) (immediate_word n)
+  in_instruction = record { is_allowed = tt; value = refl }
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {from to : ℕ} {s : Core} {r : Physical} {source : Operand} {n : ℕ} where
+  pub moving :
+      Is (Mov r source) at from to
+      → HasOperand w s source n
+      → From goal w to (set_register r n s)
+      → From goal w from s
+  moving code operand rest =
+      run code tt operand.is_allowed refl
+        (same_core (ap (λ word. set_register r word s) (sym operand.value)) rest)
+
+  pub adding :
+      Is (Alu Add r source) at from to
+      → HasOperand w s source n
+      → (sum : ℕ) → wrap (s.register r + n) ≡ sum
+      → ((flags : Flags) → From goal w to (set_flags flags (set_register r sum s)))
+      → From goal w from s
+  adding code operand sum is_sum rest =
+      let flags = (execute (Alu Add r source) to 0 s).flags in
+      let same : sum ≡ wrap (s.register r + source_word source s + 0) =
+        omega only (is_sum, operand.value) in
+      run code tt operand.is_allowed refl
+        (same_core (ap (λ word. set_flags flags (set_register r word s)) same) (rest flags))
+
+  pub multiplying :
+      Is (Imul r source) at from to
+      → HasOperand w s source n
+      → From goal w to (compute r (wrap (s.register r * n)) s)
+      → From goal w from s
+  multiplying code operand rest =
+      run code tt operand.is_allowed refl
+        (same_core (ap (λ word. compute r (wrap (s.register r * word)) s) (sym operand.value)) rest)
+
+  pub subtracting :
+      Is (Alu Sub r source) at from to
+      → HasOperand w s source n
+      → (left : ℕ) → wrap (s.register r + negate n) ≡ left
+      → ((flags : Flags) → From goal w to (set_flags flags (set_register r left s)))
+      → From goal w from s
+  subtracting code operand left is_left rest =
+      let flags = (execute (Alu Sub r source) to 0 s).flags in
+      let same : n ≡ source_word source s + 0 = omega only operand.value in
+      run code tt operand.is_allowed refl (
+        same_core
+          (ap (λ word. set_flags flags (set_register r word s))
+            (sym is_left ∙ ap (λ m. wrap (s.register r + negate m)) same))
+          (rest flags))
+
+  pub masking :
+      Is (Alu And r source) at from to
+      → HasOperand w s source n
+      → (left : ℕ) → bit_and (s.register r) n ≡ left
+      → From goal w to (set_flags (exchanged (eqb left 0)) (set_register r left s))
+      → From goal w from s
+  masking code operand left is_left rest = run code tt operand.is_allowed refl (
+      same_core
+        (ap (λ word. set_flags (exchanged (eqb word 0)) (set_register r word s))
+          (sym is_left ∙ ap (bit_and (s.register r)) (sym operand.value)))
+        rest)
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {from to : ℕ} {s : Core} where
+  pub branching : {middle n : ℕ} {r : Physical} {source : Operand} (c : Condition) (name : Bound)
+      → Is (Alu Cmp r source) at from middle
+      → RefersToLabel (JumpIf c) name at middle to
+      → HasOperand w s source n
+      → is_known c (compared (s.register r) (source_word source s)) ≡ true
+      → ((flags : Flags)
+          → test_words c (s.register r) n ≡ true
+          → From goal w (label_address at name) (set_flags flags s))
+      → ((flags : Flags)
+          → test_words c (s.register r) n ≡ false
+          → From goal w to (set_flags flags s))
+      → From goal w from s
+  branching {n} {r} {source} c name compares jumps operand known taken not_taken =
+      run compares tt operand.is_allowed refl (
+        run_branch jumps (label_is_low at name) known (λ holds. taken _ (same ∙ holds))
+          λ fails. not_taken _ (same ∙ fails))
+    where
+      as_words :
+          (own : Condition) → test_words own (s.register r) n ≡ test own (compared (s.register r) n)
+      as_words Below = refl
+      as_words _ = refl
+
+      same : test_words c (s.register r) n ≡ test c (compared (s.register r) (source_word source s))
+      same = as_words c ∙ ap (λ m. test c (compared (s.register r) m)) (sym operand.value)
+
+  pub jumping : (name : Bound)
+      → RefersToLabel Jump name at from to
+      → From goal w (label_address at name) s
+      → From goal w from s
+  jumping name code rest = run_jump code (label_is_low at name) (forget_instruction rest)
+
+mod _ (at : Placement) {runner : Runner at.image} {goal : Goal runner} {w : World runner} {s : Core}
+    (name : Bound) (from to : ℕ) (binds : Binds name at from to) where
+  pub at_label : From goal w to s → From goal w (label_address at name) s
+  at_label = same_address (binds.0 ∙ sym binds.1)
+
+  pub past_label : From goal w to s → From goal w from s
+  past_label = same_address binds.0
+
+abbrev pub shifted : (bytes n : ℕ) → ℕ
+shifted zero n = n
+shifted (suc bytes) n = shifted bytes (n / 256)
+
+mod _ (it : Entry) where
+  abbrev pub the_view : View
+  the_view = it.world.tables.view
+
+  pub word_bounds :
+      (address n : ℕ) → the_view.word address ≡ some n → 0 < address × address < 2 ^ 47 × n < 2 ^ 64
+  word_bounds = filled_fits it.caller.is_linked (is_a_cache it no_updates)
+
+  pub in_table : {s : Core} {place : Address} (address n : ℕ)
+      → the_view.word address ≡ some n
+      → s.bytes ≡ it.start.bytes
+      → effective place s ≡ address
+      → HasOperand it.world s (Mem place) n
+  in_table {s} {place} address n filled same_bytes is_address =
+      let read =
+        subst⁻¹ (λ a. CanRead it it.world.tables it.start.bytes 8 a n) is_address
+          (reads_filled it (is_a_cache it no_updates) it.may_call.is_valid address n filled) in
+      record {
+        is_allowed = read.is_allowed;
+        value = ap (load 8 (effective place s)) same_bytes ∙ read.value;
+      }
+
+  abbrev pub Has : (count address n : ℕ) → Type 0
+  Has = CanRead it it.world.tables it.start.bytes
+
+  skipping : (bytes count : ℕ) {all address n : ℕ}
+      → all ≡ count + bytes
+      → Has all address n
+      → Has count (address + bytes) (shifted bytes n)
+  unfolding load
+  skipping zero count {address} {n} sum read =
+      let same : address ≡ address + 0 = omega in
+      subst (λ a. Has count a n) same
+        (subst (λ size. Has size address n) {y = count} (omega only sum) read)
+  skipping (suc bytes) count {address} {n} sum read =
+      let whole : Has (suc (count + bytes)) address n =
+        subst (λ size. Has size address n) (omega only sum) read in
+      let rest : Has (count + bytes) (address + 1) (n / 256) = record {
+        is_allowed = record {
+          each = λ other over beneath.
+              whole.is_allowed.each other (omega only over) (omega only beneath);
+          is_low = omega only whole.is_allowed.is_low;
+        };
+        value = omega only whole.value;
+      } in
+      let same : address + 1 + bytes ≡ address + suc bytes = omega in
+      subst (λ a. Has count a (shifted bytes (n / 256))) same (skipping bytes count refl rest)
+
+  first_bytes : {more address n : ℕ}
+      → Has (suc (suc more)) address n
+      → Has 1 address (n % 256) × Has 2 address (n % 65536)
+  unfolding load
+  first_bytes read =
+      (record {
+        is_allowed = record {
+          each = λ other over beneath. read.is_allowed.each other over (omega only beneath);
+          is_low = omega only read.is_allowed.is_low;
+        };
+        value = omega only read.value;
+      },
+        record {
+          is_allowed = record {
+            each = λ other over beneath. read.is_allowed.each other over (omega only beneath);
+            is_low = omega only read.is_allowed.is_low;
+          };
+          value = omega only read.value;
+        })
+
+  -- The byte and the two bytes that are that far into a table's word.
+  pub within : {address n : ℕ}
+      → the_view.word address ≡ some n
+      → (bytes more : ℕ) → 8 ≡ suc (suc more) + bytes
+      → Has 1 (address + bytes) (shifted bytes n % 256)
+        × Has 2 (address + bytes) (shifted bytes n % 65536)
+  within {address} {n} filled bytes more sum = first_bytes (
+      skipping bytes (suc (suc more)) sum
+        (reads_filled it (is_a_cache it no_updates) it.may_call.is_valid address n filled))
+
+  pub loading :
+      {site : Site it} {from to address n : ℕ} {s : Core} {r : Physical} {width : Width}
+      {place : Address}
+      → Is (Load r width place) (placement_of it site) from to
+      → Has (byte_count width) address n
+      → s.bytes ≡ it.start.bytes
+      → (value : ℕ) → (effective place s ≡ address) × (value ≡ n)
+      → From it.goal it.world to (set_register r value s)
+      → From it.goal it.world from s
+  loading {n} {s} {r} {width} {place} code has same_bytes value facts rest =
+      let read = subst⁻¹ (λ a. Has (byte_count width) a n) facts.0 has in
+      run code tt read.is_allowed refl (
+        same_core
+          (ap (λ word. set_register r word s)
+            (facts.1
+              ∙ sym read.value
+              ∙ ap (load (byte_count width) (effective place s)) (sym same_bytes)))
+          rest)
+
+  pub in_image : {s : Core} {place : Address} {address n : ℕ}
+      → Has 8 address n
+      → s.bytes ≡ it.start.bytes
+      → effective place s ≡ address
+      → HasOperand it.world s (Mem place) n
+  in_image {s} {place} {n} has same_bytes is_address =
+      let read = subst⁻¹ (λ a. Has 8 a n) is_address has in
+      record {
+        is_allowed = read.is_allowed;
+        value = ap (load 8 (effective place s)) same_bytes ∙ read.value;
+      }
+
+  pub returning : {site : Site it} {from to : ℕ} {s : Core} (back : ℕ)
+      → Is Ret (placement_of it site) from to
+      → s.register Rsp ≡ it.start.register Rsp
+      → load 8 (s.register Rsp) s.bytes ≡ back
+      → IsUserAddress back
+      → From it.goal it.world back (set_register Rsp (s.register Rsp + 8) s)
+      → From it.goal it.world from s
+  returning back code same is_back is_low rest =
+      let top = same ∙ it.may_call.has_top in
+      run code (subst⁻¹ IsUserAddress is_back is_low)
+        (record {
+          each = λ other over beneath. grind_qf only (
+              it.may_call.has_stack.each other (omega only (top, over))
+                (omega only (top, beneath)));
+          is_low = omega only (top, it.may_call.has_stack.is_low);
+        })
+        refl (same_address (sym is_back) rest)
+
+  abbrev pub site_of : (index : ℕ) (lines : List Listed)
+      → HasListing it.caller.executable it.linked index lines
+      → Site it
+  site_of index _ found = record {
+    base = it.linked.address (Runtime (Table index));
+    offset = found.offset;
+    has_label = found.has_label;
+  }
+
+  abbrev pub saved_registers : Core → List ℕ
+  saved_registers s = [ s.register Rbx, s.register Rbp, s.register R12, s.register R13,
+      s.register R14, s.register R15 ]
+
+  abbrev pub IsBack : Core → Type 0
+  IsBack t =
+      (t.register Rsp ≡ it.start.register Rsp + 8) × (saved_registers t ≡ saved_registers it.start)
+
+  -- Only the flags and the caller's scratch registers have changed.
+  abbrev pub Keeps : Core → Type 0
+  Keeps s =
+      (s.bytes ≡ it.start.bytes)
+      × (s.register Rsp ≡ it.start.register Rsp)
+      × (saved_registers s ≡ saved_registers it.start)

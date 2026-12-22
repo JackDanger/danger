@@ -1,0 +1,243 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lowering's side of a function's entry and return.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.o3_interface.specs.Boundary use AtReturn, HasOpened, IsAtEntry
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Frame, Scene, core, frame_at, is_spill, processor_of, top
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MayOpen, MirState, SpillsArePrivate, held_at
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use Holds, result_bytes
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, StartsCall
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use context_of, reserving
+from RattleDenotation.Operations use for_frame, reserve
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_private
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use resumed
+use RattleFunction.Processor as Processors
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use
+    InFrame, Slots, Start, frame_at_exit, frame_at_start, is_spill as is_below_top, no_slots
+from RattleFunction.Simulation use State, TablesGrow, aborts, encoding, the_cache
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Value use BlockId, Provenance, Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A step that leaves memory alone changes nothing that Mid holds.
+pub holds_the_same :
+    {scene : Scene} (frame : Frame scene) (now : MirState) → held_at frame now ≼ held_at frame now
+holds_the_same _ _ _ = omega
+
+-- MIR's blocks have no byte among the spills.
+pub block_is_shown :
+    {scene : Scene} (frame : Frame scene) (memory : Memory) (id : BlockId) (block : Block)
+    (address : ℕ)
+    → SpillsArePrivate frame memory
+    → get_elem? memory id ≡ some block
+    → has_byte address block ≡ true
+    → is_spill frame address ≡ false
+block_is_shown frame memory id block address are_private found has =
+    by_test (is_spill frame address)
+      (λ spilled.
+        grind_qf only
+          (are_private address spilled, any_at (has_byte address) memory id block found has))
+      λ it. it
+
+pub above_is_shown : {scene : Scene} (frame : Frame scene) (address : ℕ)
+    → top frame ≤ address
+    → is_spill frame address ≡ false
+above_is_shown _ _ above = grind_qf only above
+
+-- What holds of Mid's bytes holds of the processor's.
+pub shown_frame :
+    {scene : Scene} (frame : Frame scene) {origin : Start scene.host.setting}
+    {Describes : Provenance → Type 0} {slots : Slots} {memory : Memory} {bytes : Bytes}
+    (actual : Bytes)
+    → top frame ≡ origin.top
+    → SpillsArePrivate frame memory
+    → ((address : ℕ) → is_spill frame address ≡ false → actual address ≡ bytes address)
+    → InFrame origin Describes slots memory bytes
+    → InFrame origin Describes slots memory actual
+shown_frame frame {Describes} {memory} _ same_top are_private shows it = record {
+  agree = λ id block address found has.
+      subst⁻¹ (Encodes Describes memory (block.contents address))
+        (shows address (block_is_shown frame memory id block address are_private found has))
+        (it.agree id block address found has);
+  grows = it.grows;
+  blocks = it.blocks;
+  are_new = it.are_new;
+  keeps_callers = λ address above is_callers.
+      shows address (above_is_shown frame address (omega only (above, same_top)))
+      ∙ it.keeps_callers address above is_callers;
+}
+
+mod _ (scene : Scene) (f : Function) (site : CallSite) (start : State (processor_of scene))
+    (starts : StartsCall scene.host site start) where
+  abbrev pub frame_top : ℕ
+  frame_top =
+      (processor_of scene).frame_top scene.host.setting (routine_of site) site.arguments start.cpu
+
+  -- The call's start, as `RattleFunction.Proofs.Frame` has it.
+  abbrev pub first : Start scene.host.setting
+  first = record {
+    top = frame_top;
+    is_lent =
+        (processor_of scene).is_lent scene.host.setting (routine_of site) site.arguments start.cpu;
+    memory = start.memory;
+    bytes = start.cpu.bytes;
+    stack_is_free = starts.is_call.stack_is_free;
+  }
+
+  pub first_frame :
+      InFrame first
+        ((the_cache (processor_of scene) scene.host.setting).Describes start.tables)
+        no_slots start.memory start.cpu.bytes
+  first_frame = frame_at_start starts.is_call.in_sync
+
+  pub frame_is_free :
+      IsWellFormed scene.host.setting start.memory start.cpu.bytes
+      → (address : ℕ) → address < frame_top
+      → in_range scene.host.setting.stack address ≡ true
+      → is_private scene.host.setting start.memory address ≡ true
+  frame_is_free well_formed address below on_stack =
+      is_below_top first_frame well_formed address below on_stack
+        λ _ part never. absurd (none-ne-some part never)
+
+  mod _ (is_direct : site.way ≡ 0)
+      (is_entry : scene.entry ≡ scene.linked.address (Symbol.Function site.callee.id))
+      (same_top : top (frame_at scene start.cpu 0) ≡ frame_top) where
+    pub is_at_entry : IsAtEntry (frame_at scene start.cpu 0)
+    is_at_entry =
+        let passes = starts.is_call.passes in
+        let has_entry : scene.host.setting.image.entry (routine_of site)
+            ≡ some (scene.linked.address (Symbol.Function site.callee.id)) =
+          rw is_direct (scene.host.is_linked.entry (routine_of (record site { way = 0 }))) in
+        record {
+          is_at = cc only (has_entry, starts.is_call.is_at, is_entry);
+          is_called = record {
+            can_return = passes.can_return;
+            is_aligned = passes.is_aligned;
+            has_thread_pointer = passes.has_thread_pointer;
+            has_limit = passes.has_limit;
+            is_above_limit = passes.is_above_limit;
+          };
+          is_on_stack = omega only (same_top, passes.has_result_place.is_above);
+        }
+
+    -- MIR waits to reserve the frame.
+    pub may_open : (Done : State (processor_of scene) → Type 0) (tree : Computation)
+        → IsWellFormed scene.host.setting start.memory start.cpu.bytes
+        → start.thread ≡ resumed (reserving true for_frame tree) site.callers
+        → MayOpen scene Done start
+    may_open Done tree well_formed is_waiting = record {
+      is_at_entry = is_at_entry;
+      is_free = λ address inside.
+          frame_is_free well_formed address (grind_qf only (inside, same_top))
+            (grind_qf only inside);
+      may_overflow = λ cpu _ overflows.
+          let at_reserve =
+            is_waiting
+            ∙ ap (λ n. at_node n site.callers)
+                (root-node (op (inl (reserve for_frame)) λ _. tree)) in
+          aborts (scene.host.is_linked.entry Processors.overflow ∙ ap some (sym overflows.is_at))
+            (inr (inl (ap runs_out at_reserve)));
+    }
+
+  mod _ (base : ℕ) (same_top : top (frame_at scene start.cpu 0) ≡ frame_top) where
+    mod _ (well_formed : IsWellFormed scene.host.setting start.memory start.cpu.bytes) where
+      pub spills_are_private : SpillsArePrivate (frame_at scene start.cpu base) start.memory
+      spills_are_private address spilled =
+          frame_is_free well_formed address (grind_qf only (spilled, same_top))
+            (grind_qf only spilled)
+
+      pub opened_frame : (cpu : CpuOf scene)
+          → HasOpened (frame_at scene start.cpu base) cpu
+          → InFrame first
+              ((the_cache (processor_of scene) scene.host.setting).Describes start.tables)
+              no_slots start.memory cpu.bytes
+      opened_frame cpu opened = record {
+        agree = λ id block address found has.
+            let is_outside : in_range scene.host.setting.stack address
+                  && ltb address (top (frame_at scene start.cpu base))
+                ≡ false =
+              by_test
+                (in_range scene.host.setting.stack address
+                  && ltb address (top (frame_at scene start.cpu base)))
+                (λ inside.
+                  grind_qf only
+                    (frame_is_free well_formed address (grind_qf only (inside, same_top))
+                        (grind_qf only inside),
+                      any_at (has_byte address) start.memory id block found has))
+                λ it. it in
+            subst⁻¹
+              (Encodes ((the_cache (processor_of scene) scene.host.setting).Describes start.tables)
+                start.memory (block.contents address))
+              (opened.keeps_bytes address is_outside)
+              (first_frame.agree id block address found has);
+        grows = first_frame.grows;
+        blocks = first_frame.blocks;
+        are_new = first_frame.are_new;
+        keeps_callers =
+            λ address above _. opened.keeps_bytes address (grind_qf only (above, same_top));
+      }
+
+    pub exits : (now : State (processor_of scene)) (result : Value) (words : List ℕ) (bytes : Bytes)
+        → now.thread ≡ at_node (ret result) site.callers
+        → now.frames ≡ start.frames
+        → TablesGrow (processor_of scene) scene.host.setting start.tables now.tables
+        → SpillsArePrivate (frame_at scene start.cpu base) now.memory
+        → InFrame first
+            ((the_cache (processor_of scene) scene.host.setting).Describes now.tables)
+            no_slots now.memory bytes
+        → AtReturn (frame_at scene start.cpu base) words bytes now.cpu
+        → Holds scene.host.setting.program.declarations
+            (encoding (processor_of scene) scene.host.setting now)
+            result
+            (result_bytes scene.host.setting
+              (signature_in scene.host.linking scene.host.setting (routine_of site) site.arguments)
+              (core scene start.cpu)
+              (core scene now.cpu))
+        → ((context : Context)
+            → context_of scene.host.setting.program.declarations f site.callee.generic_args
+              ≡ some context
+            → has_type context result f.result ≡ true)
+        → EndsCall scene.host f site start now
+    exits now result _ _ is_returning same_frames grown are_private in_frame at_return holds
+          is_typed =
+        let shown =
+          shown_frame (frame_at scene start.cpu base) now.cpu.bytes same_top are_private
+            at_return.shows in_frame in
+        (record {
+          result = result;
+          is_returning = is_returning;
+          is_return = record {
+            in_sync = shown.agree;
+            returns = record {
+              has_result = holds;
+              is_back = (at_return.is_back.is_at, at_return.is_back.has_popped);
+              keeps_registers = at_return.is_back.keeps_registers;
+            };
+            memory = frame_at_exit shown λ _. refl;
+            tables = grown;
+          };
+          same_frames = same_frames;
+        },
+          is_typed)

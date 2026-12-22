@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes the code may read, and what writing and checking them mean.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.encoding.specs.Format use Format, fail, return, ◌>>=◌
+from Rattle.encoding.specs.Primitives use byte_string
+from Rattle.mir.specs.Internal.Parser use Bytes, Parser, Raw, parse
+from Rattle.mir.specs.Internal.Shape use Kind, Shape, Test, accepts_all, accepts_each, after_each
+use Rattle.mir.specs.Internal.Shapes
+from RattleLanguage.Options use all
+from RattleLemmas.Lists use sum_by
+from RattleLemmas.Options use MatchOption
+from RattleLemmas.Tests use IsTrue
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, ◌++◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub element_of : Kind → Shape
+element_of Kind.statements = Shapes.statement
+element_of Kind.constants = Shapes.constant
+
+abbrev pub sound_within : (depth : ℕ) → Test
+sound_within zero _ _ = false
+sound_within (suc depth) kind packed =
+    accepts_all (element_of kind) (λ kind inner. sound_within depth kind inner) packed
+
+-- Each element is accepted, at every depth.
+unfoldable pub is_sound : Test
+is_sound kind packed = sound_within (suc (length packed.bytes)) kind packed
+
+abbrev pub accepts : Shape → Bytes → Bool
+accepts shape = shape.accepts is_sound
+
+abbrev pub Accepts : Shape → Bytes → Type 0
+Accepts shape input = IsTrue (accepts shape input)
+
+abbrev pub AcceptsAll : Shape → Raw → Type 0
+AcceptsAll element packed = IsTrue (accepts_all element is_sound packed)
+
+-- How a file holds an item.
+abbrev pub stored : {A : Type 0} → Shape → Parser A → Format A
+stored shape parser =
+    byte_string >>= λ bytes. cond (accepts shape bytes) (return (parse parser bytes)) fail
+
+-- The item that a file's bytes hold, when they are checked only later.
+abbrev pub loaded : {A : Type 0} → Shape → Parser A → Bytes → Option A
+loaded shape parser bytes = cond (accepts shape bytes) (Some (parse parser bytes)) None
+
+pub record Spells (shape : Shape) (old new : Bytes) : Type 0 where
+  pub written : Bytes
+  pub appends : new ≡ old ++ written
+  pub accepted : (rest : Bytes) → Accepts shape (written ++ rest)
+  pub ends : (rest : Bytes) → shape.rest (written ++ rest) ≡ rest
+
+-- The bytes spell just the elements, so another can be added.
+pub record SpellsAll (element : Shape) (packed : Raw) : Type 0 where
+  pub accepted :
+      (rest : Bytes) → IsTrue (accepts_each element is_sound packed.count (packed.bytes ++ rest))
+  pub ends : (rest : Bytes) → after_each element packed.count (packed.bytes ++ rest) ≡ rest
+
+-- The inner lists that a check has yet to look into.
+pub record Owed : Type 0 where
+  pub are_bodies_sound : Bool
+  pub are_sound : Bool
+  pub size : ℕ
+
+abbrev pub size_of : Raw → ℕ
+size_of packed = length packed.bytes + 1
+
+-- The next body counts only if it has statements.
+unfoldable pub owed_of : (next : Raw) (bodies aggregates : List Raw) → Owed
+owed_of next bodies aggregates =
+    let are_bodies_sound = is_sound Kind.statements next && all (is_sound Kind.statements) bodies in
+    record {
+      are_bodies_sound = are_bodies_sound;
+      are_sound = are_bodies_sound && all (is_sound Kind.constants) aggregates;
+      size =
+          cond (eqb next.count 0) 0 (size_of next)
+          + sum_by size_of bodies
+          + sum_by size_of aggregates;
+    }
+
+abbrev pub Pays : Kind → Option Raw → (old new : Owed) → Type 0
+Pays kind result old new = MatchOption result (new ≡ old) λ packed.
+    (old.are_sound ≡ (is_sound kind packed && new.are_sound))
+    × (old.size ≡ new.size + size_of packed)
+
+-- A check answers for what it has looked at, and owes the rest.
+abbrev pub Decides : (is_accepted result : Bool) (old new : Owed) → Type 0
+Decides is_accepted result old new = (is_accepted && old.are_sound) ≡ (result && new.are_sound)
+
+abbrev pub Checks : Shape → (result : Bool) (old new : Bytes) (owed_old owed_new : Owed) → Type 0
+Checks shape result old new owed_old owed_new =
+    Decides (accepts shape old) result owed_old owed_new
+    × (IsTrue result
+        → (new ≡ shape.rest old) × (owed_new.size + length new ≤ owed_old.size + length old))
+
+pub record ChecksAfter (so_far : Bool) (shape : Shape) (result : Bool) (old new : Bytes)
+    (owed_old owed_new : Owed) : Type 0 where
+  pub goes_on : IsTrue so_far → Checks shape result old new owed_old owed_new
+  pub stops : so_far ≡ false → result ≡ false

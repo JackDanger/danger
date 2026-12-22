@@ -1,0 +1,125 @@
+// Distributed termination detection: Safra's algorithm (Dijkstra, EWD998), on N nodes that send
+// each other work messages while a token circulates to find out whether the computation is over.
+//
+// A node is active or passive. An active node may send work to any node, or go passive. A passive
+// node becomes active again when work arrives. The computation has terminated when every node is
+// passive and no work is in flight; nothing in the system can observe that directly. Node 0 sends a
+// token around the ring (to N-1, then N-2, ... back to 0). Each passive node adds its message
+// counter (sent minus received) to the token, and stains the token black if the node received work
+// since the token last passed. Node 0 announces termination when the token comes back white, node 0
+// is white, and the counters sum to zero.
+//
+// Specification:
+//   safety    `no_false_alarm`: if termination is announced, the computation really is over
+//   liveness  `detected`: once the computation is over, termination is eventually announced
+//
+// Each bug is a variant; the expectations at the end of the file state what checking finds:
+//   no_blacken    a node that receives work does not stain the token; a message can then dodge the
+//                 token, and termination is announced while a node is still working
+//   no_counters   without the counters, a message in flight while the token goes around is
+//                 invisible
+//   never_whiten  node 0 forgets to whiten itself when it starts a new round; once it has received
+//                 work it stays black, every later round fails, and termination is never detected
+//   unsigned_counter  the counter is also kept as a u64, which a node that receives work before it
+//                 has sent any underflows: `danger check` reports the overflow, which a
+//                 `danger build --release` binary would let wrap
+//
+//   danger test examples/termination.dg
+//   danger run  examples/termination.dg     runs it on threads
+
+param N: usize = 3;
+param WORK: u64 = 200_000;
+model { WORK = 2; }
+
+variant no_blacken;
+variant no_counters;
+variant never_whiten;
+variant unsigned_counter;
+
+enum Msg {
+    Work,
+    Token { sum: i64, black: bool },
+}
+
+shared budget: u64 = WORK;
+shared terminated: bool = false;
+
+aux in_flight: u64 = 0;
+
+proc node[i in 0..N] daemon mailbox<Msg> {
+    let mut active = true;
+    let mut black = false;
+    let mut counter: i64 = 0;
+    let mut unsigned: u64 = 0;
+    let mut token: Option<(i64, bool)> = if i == 0 { Some((0, true)) } else { None };
+    let mut announced = false;
+    while !announced {
+        if active {
+            choose {
+                work => {
+                    let left = load budget;
+                    let mut sent = false;
+                    if left > 0 {
+                        sent = (cas budget: left => left - 1).is_ok();
+                    }
+                    if sent {
+                        let to = choose(0..N);
+                        counter += 1;
+                        if unsigned_counter { unsigned += 1; }
+                        aux { in_flight += 1; }
+                        send to node[to]: Msg::Work;
+                    } else {
+                        active = false;
+                    }
+                }
+                rest => {
+                    active = false;
+                }
+            }
+        } else if token.is_some() {
+            let (sum, token_black) = token.take().unwrap();
+            if i == 0 {
+                let counted = if no_counters { 0 } else { sum + counter };
+                if !token_black && !black && counted == 0 {
+                    announced = true;
+                } else {
+                    if !never_whiten { black = false; }
+                    send to node[N - 1]: Msg::Token { sum: 0, black: false };
+                }
+            } else {
+                send to node[i - 1]: Msg::Token { sum: sum + counter, black: token_black || black };
+                black = false;
+            }
+        } else {
+            receive {
+                Msg::Work => {
+                    aux { in_flight -= 1; }
+                    counter -= 1;
+                    if unsigned_counter { unsigned -= 1; }
+                    active = true;
+                    if !no_blacken { black = true; }
+                }
+                Msg::Token { sum, black: token_black } => {
+                    token = Some((sum, token_black));
+                }
+            }
+        }
+    }
+    store terminated = true;
+    log!("node 0 announced termination");
+}
+
+#[native]
+proc waiter {
+    load terminated until |over| over;
+}
+
+invariant no_false_alarm: !terminated || (forall n in node { !n.active } && in_flight == 0);
+
+property detected: forall n in node { !n.active } && in_flight == 0 leads_to terminated;
+
+expect [] => pass;
+expect [no_blacken] => violates no_false_alarm;
+expect [no_counters] => violates no_false_alarm;
+expect [never_whiten] => violates detected;
+expect [unsigned_counter] => overflow;

@@ -1,0 +1,330 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A backend for functions with no open types, which aims at good code for little build time.
+//!
+//! One walk turns MIR into flat operations on words, and simplifies them as it goes. A small
+//! struct or enum is just some words. Some passes improve those, one backward finds what is live,
+//! one forward gives out registers, and one writes the code.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.flat.specs.Internal.Existing use IsIndexed };
+ghost { from Rattle.flat.specs.Ready use IsCodeIn, IsKept };
+ghost { from Rattle.flat.specs.View use IsCounted, program_of };
+ghost { from Rattle.flat_ir.specs.Program use IsShaped };
+ghost { from Rattle.flat_rules.specs.Knowing use AreAvailable };
+ghost { from Rattle.flat_stages.specs.Stages use Finishes, Improves };
+ghost { from Rattle.o3_graph.specs.Halves use MayLower };
+ghost { from Rattle.o3_interface.specs.Compiled use IsCompiled };
+ghost { from Rattle.specializer.specs.Handles use SameCode, specializer_in };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+mod allocate;
+mod builder;
+mod calls;
+mod cells;
+mod data;
+mod dispatch;
+mod emit;
+mod encode;
+mod fold;
+mod from_code;
+mod from_mir;
+mod improve;
+mod lanes;
+mod promote;
+mod reached;
+mod scalars;
+mod sweep;
+mod table;
+
+pub use data::doubles::{Doubles, doubles_in};
+use base::ItemId;
+use fallback::Cause;
+use layout::Layouts;
+use limits::{BUILDS_AFTER_UNROLLING, MAX_FLAT_FRAME_BYTES};
+use mir::Function;
+use object::Code;
+use reached::Reached;
+use table::Table;
+use x64_backend::{Compiled, Signatures};
+
+/// What one thread reuses from function to function.
+#[derive(Drop)]
+pub struct Backend {
+    reader: from_code::Reader,
+    homes: Table<from_mir::Home>,
+    promoter: promote::Promoter,
+    recaller: improve::recall::Recaller,
+    unroller: improve::unroll::Unroller,
+    steering: improve::Steering,
+    dispatcher: dispatch::Dispatcher,
+    sweeper: sweep::Sweeper,
+    allocator: allocate::Allocator,
+    encoder: encode::Encoder,
+    moves: Table<(u8, emit::Place)>,
+    reached: Reached,
+}
+
+impl Backend {
+    pub fn new() -> Backend {
+        Backend {
+            reader: from_code::Reader::new(),
+            homes: Table::new(),
+            promoter: promote::Promoter::new(),
+            recaller: improve::recall::Recaller::new(),
+            unroller: improve::unroll::Unroller::new(),
+            steering: improve::Steering::new(),
+            dispatcher: dispatch::Dispatcher::new(),
+            sweeper: sweep::Sweeper::new(),
+            allocator: allocate::Allocator::new(),
+            encoder: encode::Encoder::new(),
+            moves: Table::new(),
+            reached: Reached::Header,
+        }
+    }
+
+    /// `None` leaves the function to the one-pass backend.
+    pub fn compile<level l>(
+        &mut self,
+        id: ItemId,
+        function: &Function<'_>,
+        layouts: &Layouts<'_>,
+        signatures: &Signatures<'_>,
+    ) -> Option<Compiled>
+    where
+        l >= 1,
+        logic l
+        ensures has_shapes { IfSome result λ _. MayLower function.now layouts.now }
+        ensures has_bytes { IfSome result λ it. 0 < length it.code.bytes }
+        ensures is_compiled {
+            IfSome result
+              λ it. IsCompiled id function.now layouts.now signatures.now it.code it.slots
+        }
+    {
+        self.compile_expecting(id, function, layouts, signatures, false)
+    }
+
+    /// The same. It is read once if the caller knows that it needs a table.
+    pub fn compile_expecting<level l>(
+        &mut self,
+        id: ItemId,
+        function: &Function<'_>,
+        layouts: &Layouts<'_>,
+        signatures: &Signatures<'_>,
+        table: bool,
+    ) -> Option<Compiled>
+    where
+        l >= 1,
+        logic l
+        ensures has_shapes { IfSome result λ _. MayLower function.now layouts.now }
+        ensures has_bytes { IfSome result λ it. 0 < length it.code.bytes }
+        ensures is_compiled {
+            IfSome result
+              λ it. IsCompiled id function.now layouts.now signatures.now it.code it.slots
+        }
+    {
+        self.pad_all(false);
+        let compiled = self.compile_once(id, function, layouts, signatures, table);
+        if !self.allocator.needs_padding {
+            return compiled;
+        }
+        self.pad_all(true);
+        self.compile_once(id, function, layouts, signatures, table)
+    }
+
+    fn pad_all(&mut self, pads: bool) {
+        self.reader.l.pads_all = pads;
+        self.allocator.needs_padding = false;
+    }
+
+    fn compile_once<level l>(
+        &mut self,
+        id: ItemId,
+        function: &Function<'_>,
+        layouts: &Layouts<'_>,
+        signatures: &Signatures<'_>,
+        table: bool,
+    ) -> Option<Compiled>
+    where
+        l >= 1,
+        logic l
+        ensures has_shapes { IfSome result λ _. MayLower function.now layouts.now }
+        ensures has_bytes { IfSome result λ it. 0 < length it.code.bytes }
+        ensures is_compiled {
+            IfSome result
+              λ it. IsCompiled id function.now layouts.now signatures.now it.code it.slots
+        }
+    {
+        self.reached = Reached::Header;
+        let slots = from_mir::read(
+            id,
+            function,
+            layouts,
+            signatures,
+            table,
+            &mut self.reader.l,
+            &mut self.homes,
+            &mut self.reached,
+        )?;
+        self.reached = Reached::Promoting;
+        if !self.promoter.run(&mut self.reader.l.b, 3, true) {
+            return None;
+        }
+        let code = self.finish()?;
+        Some(Compiled { code, slots })
+    }
+
+    /// Why `compile` has just declined a function.
+    pub fn cause(&self) -> Cause {
+        self.reached.cause(self.reader.l.is_supported)
+    }
+
+    /// The same for a function that needs no tables.
+    pub fn compile_code<level l>(
+        &mut self,
+        written: &mut specializer::Written<'_, '_>,
+    ) -> Option<Code>
+    where
+        l >= 1,
+        logic l
+        ensures same { SameCode written.old written.new }
+        ensures keeps { IsKept (specializer_in written.old) (specializer_in written.new) }
+        ensures is_compiled {
+            IfSome result λ it.
+              IsCodeIn (specializer_in written.old) (specializer_in written.new) written.old.code it
+        }
+    {
+        self.pad_all(false);
+        let code = self.compile_code_once(written);
+        if !self.allocator.needs_padding {
+            return code;
+        }
+        self.pad_all(true);
+        self.compile_code_once(written)
+    }
+
+    fn compile_code_once<level l>(
+        &mut self,
+        written: &mut specializer::Written<'_, '_>,
+    ) -> Option<Code>
+    where
+        l >= 1,
+        logic l
+        ensures same { SameCode written.old written.new }
+        ensures keeps { IsKept (specializer_in written.old) (specializer_in written.new) }
+        ensures is_compiled {
+            IfSome result λ it.
+              IsCodeIn (specializer_in written.old) (specializer_in written.new) written.old.code it
+        }
+    {
+        written.show();
+        if !from_code::read(written, &mut self.reader) {
+            return None;
+        }
+        improve::shortcut::shorten_all(&mut self.reader.l.b);
+        let is_unrolled = self.unroller.run(&mut self.reader.l.b);
+        let rounds = if is_unrolled {
+            BUILDS_AFTER_UNROLLING
+        } else {
+            1
+        };
+        if !self.promoter.run(&mut self.reader.l.b, rounds, is_unrolled) {
+            return None;
+        }
+        if !self.unroll_again() {
+            return None;
+        }
+        self.finish()
+    }
+
+    /// A loop's count may show once its objects are variables. This says whether the builder still
+    /// holds the function.
+    fn unroll_again<level l>(&mut self) -> bool
+    where
+        l >= 1,
+        logic l
+        requires shaped {
+            IsShaped (program_of self.old.reader.l.b)
+            × IsCounted self.old.reader.l.b
+            × IsIndexed self.old.reader.l.b
+        }
+        requires available { AreAvailable (program_of self.old.reader.l.b) }
+        ensures improves {
+            IsTrue result
+            → Improves (program_of self.old.reader.l.b) (program_of self.new.reader.l.b)
+              × IsCounted self.new.reader.l.b
+        }
+        ensures exists { IsIndexed self.new.reader.l.b }
+    {
+        let b = &mut self.reader.l.b;
+        if !self.unroller.run(b) {
+            return true;
+        }
+        self.promoter.run(b, BUILDS_AFTER_UNROLLING, true)
+    }
+
+    /// Whether `compile_code` has just declined code because it needs a table.
+    pub fn needs_table(&self) -> bool {
+        self.reader.needs_table
+    }
+
+    /// How many objects of the latest function got no place in its frame.
+    pub fn hidden_objects(&self) -> u32 {
+        let mut count = 0u32;
+        for index in 0..self.allocator.offsets.len() {
+            count += (self.allocator.offsets.item(index) == flat_ir::NONE) as u32;
+        }
+        count
+    }
+
+    /// Compiles what the builder holds.
+    fn finish<level l>(&mut self) -> Option<Code>
+    where
+        l >= 1,
+        logic l
+        requires shaped {
+            IsShaped (program_of self.old.reader.l.b) × IsCounted self.old.reader.l.b
+        }
+        requires indexed { IsIndexed self.old.reader.l.b }
+        ensures finishes { IfSome result λ it. Finishes (program_of self.old.reader.l.b) it }
+    {
+        self.reader.l.b.forget_links();
+        self.recaller.recall(&mut self.reader.l.b);
+        if !self.steering.run(&mut self.promoter, &mut self.reader.l.b) {
+            return None;
+        }
+        self.dispatcher.run(&mut self.reader.l.b);
+        self.reached = Reached::Allocating;
+        if !self.sweeper.run(&mut self.reader.l.b)
+            || !self.allocator.run(&self.reader.l.b, &mut self.sweeper)
+        {
+            return None;
+        }
+        if self.allocator.frame_size > MAX_FLAT_FRAME_BYTES {
+            return None;
+        }
+
+        self.reached = Reached::Encoding;
+        self.encoder.clear();
+        let count = self.reader.l.b.position();
+        let mut emitter = emit::Emitter {
+            b: &self.reader.l.b,
+            s: &self.sweeper,
+            a: &self.allocator,
+            out: &mut self.encoder,
+            moves: &mut self.moves,
+            count,
+            frame: emit::frame::NO_FRAME,
+            oldest: 0,
+        };
+        emitter.run();
+        let written = emitter.out.finish();
+        drop(emitter);
+        written
+    }
+}

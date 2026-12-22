@@ -1,0 +1,546 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program refines the one whose jumps it shortens.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌/◌, ◌<◌
+from Rattle.flat.specs.Lemmas.Passes.Matching use
+    Alike, IsAt, Link, Near, beside, both_give_up, matches
+from Rattle.flat.specs.Lemmas.Passes.Operands use IsAs, same_test
+from Rattle.flat.specs.Lemmas.Passes.Pacing use
+    Comes, Goal, Related, already, both_slide, follows, still_related, what_comes
+from Rattle.flat.specs.Passes.Shortcutting use Shortcut, Shortcuts, falling, past_label, turned
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    branch_step, jump_step, label_step, move_is_step, move_of_step, nothing_step
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside, op_found
+from Rattle.flat_ir.specs.Meaning use
+    State, compares_floats, float, forbidden, goes, is_empty, meaning, move, next, number, onward,
+    step, takes_outgoing, test
+from Rattle.flat_ir.specs.Operators use is_width, or_negated
+from Rattle.flat_ir.specs.Program use
+    IsOperand, IsShaped, Placement, Program, has_third, is_jump_to, is_label, nothing, op_at,
+    target, third
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Lockstep use by_lockstep
+from Rattle.flat_rules.specs.Lemmas.Moving use gives_up, is_past
+from Rattle.flat_rules.specs.Lemmas.Stepping use
+    ends, gives, jumps, loops, move_makes, passes, sets, waits
+from Rattle.flat_stages.specs.Building use Slides, stays, steps
+from Rattle.flat_sweeping.specs.Lemmas.Targets use lands_ahead, lands_on
+from Rattle.wide_run.specs.Run use ◌⊑◌
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use bind_found
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+has_none : (list : List (ℕ × Word)) → (is_empty list || false) ≡ true → list ≡ []
+has_none [] _ = refl
+has_none (_ ∷ _) never = absurd (cc only never)
+
+flips : (one other : ℕ) (found : Option Bool) (answer : Bool)
+    → ¬ (other % 2 ≡ one % 2)
+    → or_negated one found ≡ some answer
+    → or_negated other found ≡ some (not answer)
+flips _ _ none _ _ never = absurd (cc only never)
+flips one other (some holds) _ differ is =
+    by_test (eqb (one % 2) 1)
+      (λ odd.
+        let even : eqb (other % 2) 1 ≡ false = grind_qf only (odd, differ) in
+        rw even (grind_qf only (rw odd at is)))
+      λ even.
+        let odd : eqb (other % 2) 1 ≡ true = grind_qf only (even, differ) in
+        rw odd (grind_qf only (rw even at is))
+
+opposite_test :
+    (program : Program) (placement : Placement) (s : State) (op : Op) (condition : ℕ)
+    (answer : Bool)
+    → (condition / 2 ≡ op.x / 2) × ¬ (condition % 2 ≡ op.x % 2)
+    → test program placement s op ≡ some answer
+    → test program placement s (record op { x = condition }) ≡ some (not answer)
+opposite_test program placement s op condition answer (same, differ) found =
+    by_test (compares_floats program placement op)
+      (λ floats.
+        let read = float program placement s op.width in
+        let (_, left, rest) = bind_found (read op.a) _ (rw floats at found) in
+        let (_, right, tested) = bind_found (read op.b) _ rest in
+        rw (floats, left, right, same) (flips op.x condition _ answer differ tested))
+      λ words.
+        let read = number program placement s op.width in
+        let (_, wide, both) = bind_found (only_if (is_width op.width) tt) _ (rw words at found) in
+        let (_, left, rest) = bind_found (read op.a) _ both in
+        let (_, right, tested) = bind_found (read op.b) _ rest in
+        rw (words, wide, left, right, same) (flips op.x condition _ answer differ tested)
+
+jump_or_branch : (label : ℕ) (op : Op)
+    → is_jump_to label op ≡ true
+    → (op.kind ≡ Kind.Jump) ⊎ (op.kind ≡ Kind.Branch)
+jump_or_branch _ record { kind = Kind.Jump; .. } _ = inl refl
+jump_or_branch _ record { kind = Kind.Branch; .. } _ = inr refl
+jump_or_branch _ _ never = absurd (cc only never)
+
+abbrev link : Link
+link = record {
+  renamed = λ index. index;
+  IsSeen = λ _. Unit;
+  IsKept = λ _. Unit;
+  IsPlaced = λ source target. target ≡ source;
+}
+
+-- ## Steps that only move on
+
+mod _ (program : Program) (placement : Placement) (symbol : ℕ → ℕ) (s : State)
+    (quiet : (s.gives_up ≡ false) × (s.outgoing ≡ [])) where
+  abbrev here : Op
+  here = op_at program s.position
+
+  abbrev landed : (to : ℕ) → State
+  landed to = record (onward program placement s) { position = to }
+
+  mod _ (inside : s.position < length program.ops) where
+    over_nothing :
+        here.kind ≡ Kind.Nothing
+        → move program placement s symbol ≡ goes λ _. next program placement s
+    over_nothing kind =
+        move_of_step program placement s symbol _ inside quiet.0 (rw quiet.1 refl)
+          (nothing_step program placement s symbol here kind)
+
+  over_label :
+      here.kind ≡ Kind.Label → move program placement s symbol ≡ goes λ _. landed (suc s.position)
+  over_label kind =
+      move_of_step program placement s symbol _
+        (is_inside program s.position λ never. cc only (never, kind)) quiet.0 (rw quiet.1 refl)
+        (label_step program placement s symbol here kind)
+
+  by_jump : (to : ℕ)
+      → here.kind ≡ Kind.Jump
+      → target program s.position here.c ≡ some to
+      → move program placement s symbol ≡ goes λ _. landed to
+  by_jump _ kind lands =
+      move_of_step program placement s symbol _
+        (is_inside program s.position λ never. cc only (never, kind)) quiet.0 (rw quiet.1 refl)
+        (jump_step program placement s symbol here kind ∙ rw lands refl)
+
+  mod _ (kind : here.kind ≡ Kind.Branch) where
+    by_branch : (to : ℕ)
+        → test program placement s here ≡ some true
+        → target program s.position here.c ≡ some to
+        → move program placement s symbol ≡ goes λ _. landed to
+    by_branch _ holds lands =
+        move_of_step program placement s symbol _
+          (is_inside program s.position λ never. cc only (never, kind)) quiet.0 (rw quiet.1 refl)
+          (branch_step program placement s symbol here kind ∙ rw (holds, lands) refl)
+
+    past_branch :
+        test program placement s here ≡ some false
+        → move program placement s symbol ≡ goes λ _. landed (suc s.position)
+    past_branch fails =
+        move_of_step program placement s symbol _
+          (is_inside program s.position λ never. cc only (never, kind)) quiet.0 (rw quiet.1 refl)
+          (branch_step program placement s symbol here kind ∙ rw fails refl)
+
+mod _ {old new : Program} (shaped : IsShaped old) (it : Shortcuts old new)
+    (same_operand : (position index : ℕ)
+      → IsOperand old position index
+      → op_at new index ≡ op_at old index)
+    (still_lands : (from name to : ℕ)
+      → target old from name ≡ some to
+      → target new from name ≡ some to) where
+  abbrev name : ℕ
+  name = (op_at old it.at).c
+
+  is_ahead : it.at < it.to
+  is_ahead =
+      shaped.jumps_go_forward name it.at it.to (rw it.is_ahead.0 (grind_qf only)) it.is_ahead.1
+
+  reaches : (from : ℕ) → from < it.to → target old from name ≡ some it.to
+  reaches from early = lands_ahead old shaped from name it.to early it.is_ahead.1
+
+  -- No run comes to a jump that only a branch led to.
+  abbrev IsAway : (position : ℕ) → Type 0
+  IsAway position = it.drops ≡ true → ¬ (it.from ≡ it.at) → ¬ (position ≡ it.at)
+
+  is_kept : (position : ℕ)
+      → ¬ (position ≡ it.from)
+      → IsAway position
+      → op_at new position ≡ op_at old position
+  is_kept position other away =
+      let elsewhere : eqb position it.from ≡ false = grind_qf only other in
+      let stays_there : it.drops && eqb position it.at ≡ false =
+        by_test it.drops
+          (λ drops.
+            by_test (eqb position it.at)
+              (λ is.
+                let same : position ≡ it.at = grind_qf only is in
+                absurd (away drops (λ from. other (same ∙ sym from)) same))
+              λ is_not. rw (drops, is_not))
+          λ keeps. rw keeps in
+      rw (it.ops position, stays_there, elsewhere)
+
+  is_instead : ¬ (it.from ≡ it.at) → op_at new it.from ≡ it.instead
+  is_instead other =
+      let apart : it.drops && eqb it.from it.at ≡ false = grind_qf only other in
+      let same : eqb it.from it.from ≡ true = grind_qf only in rw (it.ops it.from, apart, same)
+
+  is_gone : it.drops ≡ true → op_at new it.at ≡ nothing
+  is_gone drops =
+      let same : eqb it.at it.at ≡ true = grind_qf only in rw (it.ops it.at, drops, same)
+
+  follows_branch : {from : ℕ} {instead : Op} {drops : Bool}
+      → Shortcut old it.at it.to from instead drops
+      → drops ≡ true
+      → ¬ (from ≡ it.at)
+      → it.at ≡ suc from
+  follows_branch (past_label _ _ _) never _ = absurd (cc only never)
+  follows_branch (turned after _ _ _) _ _ = after
+  follows_branch (falling _ _) _ other = absurd (other refl)
+
+  label_is_away :
+      (label position : ℕ) → is_label label (op_at old position) ≡ true → IsAway position
+  label_is_away label position is_it _ _ same = cc only (rw (same, it.is_ahead.0) at is_it)
+
+  mod _ (placement : Placement) (symbol : ℕ → ℕ) where
+    abbrev Level : (s t : State) → Type 0
+    Level s t = Alike link s t × IsAway s.position
+
+    away_after : (s later : State)
+        → ¬ (s.position ≡ it.from)
+        → IsAway s.position
+        → Comes old placement symbol s later
+        → IsAway later.position
+    away_after s later other away comes drops apart same =
+        let after = follows_branch it.way drops apart in
+        let inside = is_inside old it.at λ never. cc only (never, it.is_ahead.0) in
+        elim comes [
+          | inr last ↦ omega only (last, same, inside)
+          | inl (waits _ place _) ↦ away drops apart (sym place ∙ same)
+          | inl (passes _ place _) ↦ other (omega only (place, same, after))
+          | inl (jumps _ lands _) ↦ elim (lands_on old s.position _ _ (rw same at lands)) [
+            | inl ahead ↦ cc only (rw it.is_ahead.0 at ahead.1)
+            | inr behind ↦ cc only (rw it.is_ahead.0 at behind.1)
+          ]
+          | inl (ends _ last _) ↦ omega only (last, same, inside)
+          | inl (gives place _) ↦ other (omega only (place, same, after))
+          | inl (sets place _) ↦ other (omega only (place, same, after))
+          | inl (loops place _) ↦ other (omega only (place, same, after))
+        ]
+
+    mod _ (s t : State) (alike : Alike link s (beside s t)) (inside : s.position < length old.ops)
+        (running : s.gives_up ≡ false) where
+      abbrev other : State
+      other = beside s t
+
+      abbrev op : Op
+      op = op_at old s.position
+
+      is_as : (index : ℕ)
+          → op_at new index ≡ op_at old index
+          → IsAs old new placement s other index index
+      is_as index same = record {
+        has_value = rw (same, alike.values index tt);
+        has_class = rw same;
+        is_any = refl;
+      }
+
+      operands :
+          (op_at new op.a ≡ op_at old op.a)
+          × (op_at new op.b ≡ op_at old op.b)
+          × (op_at new (third op) ≡ op_at old (third op))
+      operands =
+          by_test (ltb 0 s.position)
+            (λ later.
+              let (a, b, c) = shaped.operands_come_first s.position (grind_qf only later) in
+              (same_operand _ _ a, same_operand _ _ b, same_operand _ _ c))
+            λ first.
+              let same : s.position ≡ 0 = grind_qf only first in
+              let found = op_found old 0 _ shaped.starts_with_any in
+              let any = same_operand 1 0 (omega only, inr (inl (rw found refl))) in
+              let bare : (op.a ≡ 0) × (op.b ≡ 0) × (third op ≡ 0) =
+                rw (same, found) (refl, refl, refl) in
+              rw (bare.0, bare.1, bare.2) (any, any, any)
+
+      steps_alike :
+          ¬ (s.position ≡ it.from) → IsAway s.position → Goal old new placement symbol Level s other
+      steps_alike elsewhere away = elim (move_is_step old placement s symbol running) [
+        | inl stops ↦ inl stops
+        | inr found ↦
+            let place = alike.is_placed in
+            let here : IsAt old new placement symbol link s.position t.position =
+              rw place (record { same = λ _. refl; earlier = λ _. refl; next = refl }) in
+            let (a, b, c) = operands in
+            let (own, is_step, both) =
+              (matches old new placement symbol link s t it.same_size.0 alike here op (is_as op.a a)
+                  (is_as op.b b) it.header.objects it.same_size.1 op.kind
+                  (λ has. rw has (is_as op.c (rw has at c))) (λ _. tt)
+                  λ _ to lands. (to, rw place (still_lands s.position op.c to lands), refl)).holds
+                _ found.0 in
+            let is_op = ap (op_at new) place ∙ is_kept s.position elsewhere away in
+            let same_op =
+              ap (λ c. step new placement other symbol (record op { c = c })) {x = op.c}
+                {y = cond (has_third op.kind) op.c op.c} (grind_qf only) in
+            inr (other, stays,
+              rw
+                (move_of_step new placement other symbol own
+                  (omega only (place, inside, it.same_size.0)) running (rw is_op found.1)
+                  (ap (step new placement other symbol) is_op ∙ same_op ∙ is_step))
+                (still_related old new placement symbol Level (Near old new placement symbol link)
+                  (Comes old placement symbol s)
+                  (λ _ later _ near comes. (near, away_after s later elsewhere away comes)) _ _
+                  (what_comes old placement symbol s _ (move_makes old placement symbol s)) both))
+      ]
+
+      abbrev mine : (position : ℕ) → State
+      mine position = record s { position = position; incoming = λ _. none }
+
+      abbrev theirs : (position : ℕ) → State
+      theirs position = record other { position = position; incoming = λ _. none }
+
+      meet_at : (position : ℕ) (ready : State)
+          → s.position < position
+          → ready ≡ record other { position = position; incoming = ready.incoming }
+          → IsAway position
+          → Slides old placement symbol s (mine position)
+          → Slides new placement symbol other ready
+          → Goal old new placement symbol Level s other
+      meet_at position ready later is_ready away slides also = inr (other, stays,
+          both_slide old new placement symbol Level slides also
+            (omega only later, rw is_ready (omega only (later, alike.is_placed)))
+            (inr (ready, stays,
+              (rw is_ready (record {
+                is_beside = refl;
+                is_placed = refl;
+                values = alike.values;
+                variables = alike.variables;
+                arrived = λ _ _ never. absurd (cc only never);
+              }),
+              away))))
+
+      mod _ (quiet : s.outgoing ≡ []) (is_here : s.position ≡ it.from) where
+        place : other.position ≡ it.from
+        place = alike.is_placed ∙ is_here
+
+        -- From the jump, the old run goes on to its label.
+        jumps_on : Slides old placement symbol (mine it.at) (mine it.to)
+        jumps_on =
+            steps
+              (by_jump old placement symbol (mine it.at) (running, quiet) it.to it.is_ahead.0
+                (reaches it.at is_ahead))
+              stays
+
+        ends_away : IsAway it.to
+        ends_away = label_is_away name it.to it.is_ahead.1
+
+        same_answer :
+            (c : ℕ) → test new placement other (record op { c = c }) ≡ test old placement s op
+        same_answer =
+            same_test old new placement s other op (is_as op.a operands.0) (is_as op.b operands.1)
+
+        goes_past : (label : ℕ)
+            → (it.at ≡ suc label) × ((op_at old label).kind ≡ Kind.Label)
+            → is_jump_to (op_at old label).c op ≡ true
+            → (it.instead ≡ record op { c = name }) × (it.drops ≡ false)
+            → (op.kind ≡ Kind.Jump)
+              ⊎ (op.kind ≡ Kind.Branch) × (answer : Bool) × (test old placement s op ≡ some answer)
+            → Goal old new placement symbol Level s other
+        goes_past label (after, kind) is_jump (instead, keeps) how =
+            let is_bound : is_label (op_at old label).c (op_at old label) ≡ true =
+              rw kind (grind_qf only) in
+            let early = shaped.jumps_go_forward _ s.position label is_jump is_bound in
+            let own : op.c ≡ (op_at old label).c = elim how [
+              | inl jump ↦ grind_qf only (rw jump at is_jump)
+              | inr (branch, _, _) ↦ grind_qf only (rw branch at is_jump)
+            ] in
+            let lands : target old s.position op.c ≡ some label =
+              rw own (lands_ahead old shaped s.position _ label early is_bound) in
+            let far : s.position < it.to = omega only (early, after, is_ahead) in
+            let is_op : op_at new other.position ≡ record op { c = name } =
+              rw place (is_instead (omega only (is_here, early, after)) ∙ instead) in
+            let aims : target new other.position name ≡ some it.to =
+              rw alike.is_placed (still_lands s.position name it.to (reaches s.position far)) in
+            let onward_from : Slides old placement symbol (mine label) (mine it.to) =
+              steps (over_label old placement symbol (mine label) (running, quiet) kind)
+                (rw (← after) jumps_on) in
+            elim how [
+              | inl jump ↦
+                  meet_at it.to (theirs it.to) far refl ends_away
+                    (steps (by_jump old placement symbol s (running, quiet) label jump lands)
+                      onward_from)
+                    (steps
+                      (by_jump new placement symbol other (running, quiet) it.to (rw is_op jump)
+                        (rw is_op aims))
+                      stays)
+              | inr (branch, true, holds) ↦
+                  meet_at it.to (theirs it.to) far refl ends_away
+                    (steps
+                      (by_branch old placement symbol s (running, quiet) branch label holds lands)
+                      onward_from)
+                    (steps
+                      (by_branch new placement symbol other (running, quiet) (rw is_op branch) it.to
+                        (rw is_op (same_answer name ∙ holds)) (rw is_op aims))
+                      stays)
+              | inr (branch, false, fails) ↦
+                  meet_at (suc s.position) (theirs (suc s.position)) omega refl
+                    (λ never. absurd (cc only (never, keeps)))
+                    (steps (past_branch old placement symbol s (running, quiet) branch fails) stays)
+                    (steps
+                      (past_branch new placement symbol other (running, quiet) (rw is_op branch)
+                        (rw is_op (same_answer name ∙ fails)))
+                      (rw alike.is_placed stays))
+            ]
+
+        turns : (condition : ℕ) (answer : Bool)
+            → (it.at ≡ suc s.position) × (op.kind ≡ Kind.Branch)
+            → is_label op.c (op_at old (suc it.at)) ≡ true
+            → (condition / 2 ≡ op.x / 2) × ¬ (condition % 2 ≡ op.x % 2)
+            → (it.instead ≡ record op { c = name; x = condition }) × (it.drops ≡ true)
+            → test old placement s op ≡ some answer
+            → Goal old new placement symbol Level s other
+        turns condition answer (after, branch) is_bound opposite (instead, drops) found =
+            let far : s.position < it.to = omega only (after, is_ahead) in
+            let is_op : op_at new other.position ≡ record op { c = name; x = condition } =
+              rw place (is_instead (omega only (is_here, after)) ∙ instead) in
+            let tested =
+              opposite_test new placement other (record op { c = name }) condition answer opposite
+                (same_answer name ∙ found) in
+            by_test answer
+              (λ holds.
+                let beyond : s.position < suc it.at = omega only after in
+                let between = theirs it.at in
+                meet_at (suc it.at) (theirs (suc it.at)) beyond refl
+                  (label_is_away op.c (suc it.at) is_bound)
+                  (steps
+                    (by_branch old placement symbol s (running, quiet) branch (suc it.at)
+                      (rw holds at found)
+                      (lands_ahead old shaped s.position op.c (suc it.at) beyond is_bound))
+                    stays)
+                  (steps
+                    (past_branch new placement symbol other (running, quiet) (rw is_op branch)
+                      (rw is_op (rw holds at tested)))
+                    (rw (alike.is_placed, ← after)
+                      (steps
+                        (over_nothing new placement symbol between (running, quiet)
+                          (rw it.same_size.0
+                            (is_inside old it.at λ never. cc only (never, it.is_ahead.0)))
+                          (rw (is_gone drops) refl))
+                        stays))))
+              λ fails.
+                meet_at it.to (theirs it.to) far refl ends_away
+                  (steps
+                    (past_branch old placement symbol s (running, quiet) branch (rw fails at found))
+                    (rw (← after) jumps_on))
+                  (steps
+                    (by_branch new placement symbol other (running, quiet) (rw is_op branch) it.to
+                      (rw is_op (rw fails at tested))
+                      (rw (is_op, alike.is_placed)
+                        (still_lands s.position name it.to (reaches s.position far))))
+                    stays)
+
+        falls :
+            (s.position ≡ it.at) × (it.drops ≡ true)
+            → ((op_at old (suc it.at)).kind ≡ Kind.Label) × (it.to ≡ suc (suc it.at))
+            → Goal old new placement symbol Level s other
+        falls (at, drops) (kind, last) =
+            let there : other.position ≡ it.at = alike.is_placed ∙ at in
+            let label : op_at new (suc it.at) ≡ op_at old (suc it.at) =
+              is_kept (suc it.at) (omega only (at, is_here)) λ _ _. omega only in
+            meet_at it.to (theirs it.to) (omega only (at, last)) refl ends_away
+              (steps
+                (by_jump old placement symbol s (running, quiet) it.to (rw at it.is_ahead.0)
+                  (rw at (reaches it.at is_ahead)))
+                stays)
+              (steps
+                (over_nothing new placement symbol other (running, quiet)
+                  (omega only (alike.is_placed, inside, it.same_size.0))
+                  (rw (there, is_gone drops) refl))
+                (steps
+                  (over_label new placement symbol (next new placement other) (running, quiet)
+                    (rw (there, label) kind))
+                  (rw (there, last) stays)))
+
+      mod _
+          (found : (step old placement s symbol op ≡ some (move old placement s symbol))
+            × (is_empty s.outgoing || takes_outgoing op ≡ true))
+          (is_here : s.position ≡ it.from) where
+        answer : op.kind ≡ Kind.Branch → (holds : Bool) × (test old placement s op ≡ some holds)
+        answer branch =
+            let (holds, tested, _) =
+              bind_found (test old placement s op) _
+                (sym (branch_step old placement s symbol op branch) ∙ found.0) in
+            (holds, tested)
+
+        by_way : {from : ℕ} {instead : Op} {drops : Bool}
+            → Shortcut old it.at it.to from instead drops
+            → (s.position ≡ from) × (it.instead ≡ instead) × (it.drops ≡ drops)
+            → Goal old new placement symbol Level s other
+        by_way (past_label {place = label} after kind is_jump) (at, instead, drops) =
+            let jumps_there = rw (← at) at is_jump in
+            elim (jump_or_branch _ op jumps_there) [
+              | inl jump ↦
+                  goes_past (has_none s.outgoing (rw jump at found.1)) is_here label (after, kind)
+                    jumps_there (rw (← at) at instead, drops) (inl jump)
+              | inr branch ↦
+                  let (holds, tested) = answer branch in
+                  goes_past (has_none s.outgoing (rw branch at found.1)) is_here label (after, kind)
+                    jumps_there (rw (← at) at instead, drops) (inr (branch, holds, tested))
+            ]
+        by_way (turned {condition = condition} after kind is_bound opposite) (at, instead, drops) =
+            let branch = rw (← at) at kind in
+            let (holds, tested) = answer branch in
+            turns (has_none s.outgoing (rw branch at found.1)) is_here condition holds
+              (rw (← at) at after, branch) (rw (← at) at is_bound) (rw (← at) at opposite)
+              (rw (← at) at instead, drops) tested
+        by_way (falling kind last) (at, _, drops) =
+            let jump : op.kind ≡ Kind.Jump = rw at it.is_ahead.0 in
+            falls (has_none s.outgoing (rw jump at found.1)) is_here (at, drops) (kind, last)
+
+      shortens : s.position ≡ it.from → Goal old new placement symbol Level s other
+      shortens is_here = elim (move_is_step old placement s symbol running) [
+        | inl stops ↦ inl stops
+        | inr found ↦ by_way found is_here it.way (is_here, refl, refl)
+      ]
+
+    moves : (s t : State) → Level s t → Goal old new placement symbol Level s t
+    moves s t (alike, away) =
+        let same = subst (Alike link s) alike.is_beside alike in
+        let inside = is_inside old it.at λ never. cc only (never, it.is_ahead.0) in
+        subst (Goal old new placement symbol Level s) (sym alike.is_beside) (
+          by_test s.gives_up
+            (λ does. inr (beside s t, stays,
+              rw (gives_up old placement symbol s does,
+                  gives_up new placement symbol (beside s t) does)
+                (still_related old new placement symbol Level (Near old new placement symbol link)
+                  (λ later. later.position ≡ length old.ops)
+                  (λ _ _ _ near last. (near, λ _ _ never. omega only (never, last, inside)))
+                  (forbidden old placement s) (forbidden new placement (beside s t)) (λ _. refl)
+                  (both_give_up old new placement symbol link s t it.same_size.0 same))))
+            λ running.
+              by_test (ltb s.position (length old.ops))
+                (λ within.
+                  by_test (eqb s.position it.from)
+                    (λ is. shortens s t same (grind_qf only within) running (grind_qf only is))
+                    λ is_not.
+                      steps_alike s t same (grind_qf only within) running (grind_qf only is_not)
+                        away)
+                λ past. inl (is_past old placement symbol s running (grind_qf only past)))
+
+  pub refines : (placement : Placement) → meaning old placement ⊑ meaning new placement
+  refines placement =
+      by_lockstep old new placement
+        (λ symbol. Related old new placement symbol (Level placement symbol))
+        (λ symbol base words junk _.
+          already old new placement symbol _ _ _
+            (record {
+              is_beside = refl;
+              is_placed = refl;
+              values = λ _ _. refl;
+              variables = λ _ _. refl;
+              arrived = λ _ _ came. rw it.header.stack_parameters came;
+            },
+              λ drops apart never. omega only (never, follows_branch it.way drops apart)))
+        λ symbol. follows old new placement symbol _ (moves placement symbol)

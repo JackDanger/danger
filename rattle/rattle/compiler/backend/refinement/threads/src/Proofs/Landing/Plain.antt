@@ -1,0 +1,540 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The events that change the buffers: a plain action, a landing and a leak.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMachine.History use Location, Message
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, IsWithin, Patch, Store, after_action, assigned, no_patch, patched, stores
+from RattleThreads.Proofs.Foresight use
+    IsFirstDue, MayAppend, Retags, Tag, Tags, adds_tag, drops_tag, keeps_tags
+from RattleThreads.Proofs.Landing.Facts use
+    IsAmong, IsSorted, StartsWith, among_any, among_back, among_front, among_parts, assigned_again,
+    assigned_at, cons_parts, cut_at, eqb_same, joined_twice, map_around, map_joined, never_both,
+    none_or_some, not_both, patched_at, patched_off, sorted_parts, true_or_false
+from RattleThreads.Proofs.Landing.Ghost use
+    Lands, LandsAfter, Mail, MailListed, MailSettled, message_of, scene_of
+from RattleThreads.Proofs.Landing.Invariant use IsCoherent, Release, Scene
+from RattleThreads.Proofs.Landing.Ledger use HoldsWrite, IsCalm, Ledger
+from RattleThreads.Proofs.Landing.Queue use
+    Cursor, Entry, IsQueue, Queue, QueueFirm, QueuePuts, cursor_is_among, drained_puts_nothing,
+    from_appended, from_replaced, has_tag, new_is_due_last, older_or_later, one_entry,
+    puts_is_buffered, queue_appended, queue_replaced, replaced, store_of, tag_of, tags_replaced,
+    to_appended, to_replaced
+from RattleThreads.Proofs.Landing.Stores use
+    AlsoPuts, Remains, after_draining, coherent_drained, coherent_poked, coherent_restated,
+    coherent_stored
+from RattleThreads.Proofs.Landing.Views use listed_puts
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {buffers : ThreadId → List Store} {tags : Tags} (scene : Scene) {queue : Queue}
+    (holds : IsQueue buffers tags queue) (id : ThreadId) (new : Entry) (other : ThreadId)
+    (due : ℕ) where
+  pub puts_appended : (address n : ℕ)
+      → AlsoPuts
+          (record scene { Puts = QueuePuts queue })
+          id new.tag.due new.store.patch other due address n
+      → QueuePuts (assigned queue id (queue id ++ [ new ])) other due address n
+  puts_appended _ _ (inl old) =
+      (old.0, to_appended holds id new other old.0 (inl old.1), old.2, old.3)
+  puts_appended _ _ (inr it) =
+      (new, to_appended holds id new other new (inr (it.0, refl)), sym it.1, it.2)
+
+  pub appended_puts : (address n : ℕ)
+      → QueuePuts (assigned queue id (queue id ++ [ new ])) other due address n
+      → AlsoPuts
+          (record scene { Puts = QueuePuts queue })
+          id new.tag.due new.store.patch other due address n
+  appended_puts address _ puts = elim (from_appended holds id new other puts.0 puts.1) [
+    | inl old ↦ inl (puts.0, old, puts.2, puts.3)
+    | inr (own, same) ↦ inr (own, sym puts.2 ∙ ap (λ (e : Entry). e.tag.due) same,
+        ap (λ (e : Entry). e.store.patch address) (sym same) ∙ puts.3)
+  ]
+
+pub length_after_store : (real : Buffered) (id : ThreadId) (it : Store)
+    → length ((after_action real id (stores it)).buffers id) ≡ suc (length (real.buffers id))
+length_after_store real id it =
+    ap length (assigned_at real.buffers (real.buffers id ++ [ it ]) {id = id} refl)
+    ∙ omega (length-append (real.buffers id) [ it ])
+
+mod _ {tags : Tags} {id : ThreadId} {stamp before after : ℕ} where
+  pub same_tags : {new_tags : Tags}
+      → Retags tags id stamp before after new_tags
+      → after ≡ before
+      → tags ≡ new_tags
+  same_tags (keeps_tags _) _ = refl
+  same_tags (adds_tag more _ _) same = absurd omega
+  same_tags (drops_tag fewer _ _ _ _) same = absurd omega
+
+  pub one_more_tag : {new_tags : Tags}
+      → Retags tags id stamp before after new_tags
+      → after ≡ suc before
+      → (due : ℕ) × MayAppend tags id due
+        × (assigned tags id (tags id ++ [ record { due = due; stamp = stamp } ]) ≡ new_tags)
+  one_more_tag (keeps_tags same) more = absurd omega
+  one_more_tag (adds_tag _ due may) _ = (due, may, refl)
+  one_more_tag (drops_tag fewer _ _ _ _) more = absurd omega
+
+-- The last pending release of a location may be the one that lands.
+settles : (due : ℕ) (front back : List Release) (tail : List Message) (it : Message)
+    → ((release : Release) → IsAmong release front → eqb release.due due ≡ false)
+    → StartsWith (λ (release : Release). eqb release.due due) back
+    → get_elem? (map message_of back ++ tail) 0 ≡ some it
+    → ((get_elem? tail 0 ≡ some it)
+        × ((release : Release) → IsAmong release (front ++ back) → ¬ (release.due ≡ due)))
+      ⊎ ((release : Release) × IsAmong release (front ++ back)
+          × (release.due ≡ due)
+          × (release.message ≡ it))
+settles _ front [] _ _ fails _ found = inl (found,
+    λ release among same. elim (among_parts release front [] among) [
+      | inl early ↦ never_both (eqb_same same) (fails release early)
+      | inr never ↦ never
+    ])
+settles due front (first ∷ rest) _ it _ passes found = inr (first,
+    among_back first front (first ∷ rest) (inl refl), (eqb-eq-true_iff first.due due).0 passes,
+    some-injective first.message it found)
+
+has_head : {A : Type 0} (front back : List A) (old : A)
+    → get_elem? back 0 ≡ some old
+    → (new : A) × (get_elem? (front ++ back) 0 ≡ some new)
+has_head [] _ old found = (old, found)
+has_head (first ∷ _) _ _ _ = (first, refl)
+
+mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags ledger)
+    (id : ThreadId) where
+  abbrev scene : Scene
+  scene = scene_of real.ram holds.ghost ledger
+
+  mod _ (patch : Patch)
+      (may : (address : ℕ)
+        → is_some (patch address) ≡ true
+        → IsCalm real id address
+          × ((block : BlockId)
+              → ledger.Place address block
+              → HoldsWrite ledger id block address)) where
+    pub stored_plainly : (is_unordered : Bool) (tag : Tag)
+        → MayAppend tags id tag.due
+        → Lands
+            (after_action real id (stores (record { patch = patch; is_unordered = is_unordered })))
+            (assigned tags id (tags id ++ [ tag ]))
+            (record ledger { flat = patched patch ledger.flat })
+    stored_plainly is_unordered tag is_last =
+        let new : Entry = record {
+          store = record { patch = patch; is_unordered = is_unordered };
+          tag = tag;
+        } in
+        let queue = assigned holds.ghost.queue id (holds.ghost.queue id ++ [ new ]) in
+        let stored =
+          coherent_stored scene holds.coherent id tag.due patch
+            (λ due address n puts.
+              (new_is_due_last holds.queue id new is_last id due address n puts).1 refl)
+            (λ other due address m _ found puts.
+              (may address (ap is_some found)).0 other
+                (puts_is_buffered holds.queue other due address m puts))
+            λ address _ block found. (may address (ap is_some found)).1 block in
+        record {
+          ghost = record holds.ghost { queue = queue };
+          queue = queue_appended holds.queue id new is_last;
+          mail = holds.mail;
+          fenced = holds.fenced;
+          woken = holds.woken;
+          coherent =
+              coherent_restated _ stored (QueuePuts queue) (QueueFirm queue) scene.Listed
+                scene.Settled (puts_appended scene holds.queue id new)
+                (appended_puts scene holds.queue id new)
+                (λ other _ _ firm. (firm.0,
+                  to_appended holds.queue id new other firm.0 (inl firm.1), firm.2, firm.3, firm.4))
+                (λ _ _ it. it) (λ _ _ it. it) (λ _ message it. (message, it)) stored.settled;
+        }
+
+    pub locked_plainly :
+        real.buffers id ≡ []
+        → Lands
+            (record real { ram = patched patch real.ram })
+            tags
+            (record ledger { flat = patched patch ledger.flat })
+    locked_plainly is_drained = record {
+      ghost = holds.ghost;
+      queue = holds.queue;
+      mail = holds.mail;
+      fenced = holds.fenced;
+      woken = holds.woken;
+      coherent =
+          coherent_poked scene holds.coherent (patched patch real.ram) (patched patch ledger.flat)
+            λ address. elim (none_or_some (patch address)) [
+              | inl empty ↦ inl (patched_off patch real.ram address empty,
+                  patched_off patch ledger.flat address empty)
+              | inr (_, found) ↦
+                  let facts = may address (ap is_some found) in
+                  inr
+                    (patched_at patch real.ram address found
+                        ∙ sym (patched_at patch ledger.flat address found),
+                      λ due n puts.
+                        drained_puts_nothing holds.queue puts.0
+                          (ap real.buffers (
+                              facts.0 puts.0
+                                (puts_is_buffered holds.queue puts.0 due address n puts.1))
+                            ∙ is_drained)
+                          due address n puts.1,
+                      λ block placed. (id, facts.1 block placed))
+            ];
+    }
+
+  -- The entry's bytes reach memory, and `instead` is what is left of it.
+  mod _ (cursor : Cursor holds.ghost.queue id) (instead : List Entry) (stays : Bool)
+      (if_stays : stays ≡ true → IsAmong cursor.entry instead)
+      (only_if_stays : (it : Entry) (address n : ℕ)
+        → IsAmong it instead
+        → it.store.patch address ≡ some n
+        → (stays ≡ true) × (it ≡ cursor.entry)) where
+    drained : (publishes : Bool) (mail : Mail)
+        → let after =
+            after_draining scene cursor.entry.tag.due cursor.entry.store.patch stays publishes in
+          ((other : ThreadId) (theirs address m n : ℕ)
+            → cursor.entry.store.patch address ≡ some n
+            → scene.Puts other theirs address m
+            → cursor.entry.tag.due ≤ theirs)
+          → ((location : Location) (it : Release)
+              → scene.Listed location it
+              → it.due ≡ cursor.entry.tag.due
+              → publishes ≡ true)
+          → (publishes ≡ true
+              → (stays ≡ false)
+                × ((other : ThreadId) (theirs address n : ℕ)
+                    → scene.Puts other theirs address n
+                    → cursor.entry.tag.due ≤ theirs))
+          → ((location : Location) (it : Release)
+              → after.Listed location it
+              → MailListed mail location it)
+          → ((location : Location) (it : Release)
+              → MailListed mail location it
+              → after.Listed location it)
+          → ((location : Location) (it : Message)
+              → scene.Settled location it
+              → (new : Message) × MailSettled mail location new)
+          → ((location : Location) (it : Message)
+              → MailSettled mail location it
+              → after.Settled location it)
+          → IsCoherent (record after {
+            Puts = QueuePuts (replaced cursor instead);
+            Firm = QueueFirm (replaced cursor instead);
+            Listed = MailListed mail;
+            Settled = MailSettled mail;
+          })
+    drained publishes mail is_first if_listed if_published to_listed from_listed to_settled
+          from_settled =
+        let kept : (other : ThreadId) (it : Entry) (due : ℕ)
+            → IsAmong it (holds.ghost.queue other)
+            → it.tag.due ≡ due
+            → Remains cursor.entry.tag.due stays due
+            → IsAmong it (replaced cursor instead other) =
+          λ other it _ found when remains.
+            to_replaced holds.queue cursor instead other it found
+              λ same. if_stays (remains (sym when ∙ ap (λ (e : Entry). e.tag.due) same)) in
+        let after =
+          coherent_drained scene holds.coherent id cursor.entry.tag.due cursor.entry.store.patch
+            stays publishes
+            (λ _ _ found. (cursor.entry, cursor_is_among holds.queue cursor, refl, found))
+            (λ other _ address _ puts same.
+              ap (λ (e : Entry). e.store.patch address)
+                (sym (
+                  one_entry holds.queue other id puts.0 cursor.entry puts.1
+                    (cursor_is_among holds.queue cursor) (puts.2 ∙ same)))
+              ∙ puts.3)
+            is_first if_listed if_published
+            λ location old it.
+              let new = to_settled location old it in (new.0, from_settled location new.0 new.1) in
+        coherent_restated _ after (QueuePuts (replaced cursor instead))
+          (QueueFirm (replaced cursor instead)) (MailListed mail) (MailSettled mail)
+          (λ other due _ _ it. (it.0.0, kept other it.0.0 due it.0.1 it.0.2 it.1, it.0.2, it.0.3))
+          (λ other _ address n puts.
+            elim (from_replaced holds.queue cursor instead other puts.0 puts.1) [
+              | inl old ↦ ((puts.0, old.0, puts.2, puts.3), λ same. absurd (old.1 (puts.2 ∙ same)))
+              | inr (own, new) ↦
+                  let facts = only_if_stays puts.0 address n new puts.3 in
+                  ((puts.0,
+                      subst⁻¹ (λ e. IsAmong e (holds.ghost.queue other)) facts.1
+                        (subst⁻¹ (λ owner. IsAmong cursor.entry (holds.ghost.queue owner)) own
+                          (cursor_is_among holds.queue cursor)),
+                      puts.2, puts.3),
+                    λ _. facts.0)
+            ])
+          (λ other due _ it.
+            (it.0.0, kept other it.0.0 due it.0.1 it.0.2 it.1, it.0.2, it.0.3, it.0.4))
+          to_listed from_listed
+          (λ location message. elim [
+            | inl old ↦ to_settled location message old.0
+            | inr it ↦
+                let old = (holds.coherent.listed location it.0 it.1).settled in
+                to_settled location old.0 old.1
+          ])
+          λ location message it. after.settled location message (from_settled location message it)
+
+  cursor_at : (older : List Store) (it : Store) (newer : List Store)
+      → real.buffers id ≡ older ++ it ∷ newer
+      → (cursor : Cursor holds.ghost.queue id) × (map store_of cursor.older ≡ older)
+        × (cursor.entry.store ≡ it)
+        × (map store_of cursor.newer ≡ newer)
+  cursor_at older it newer splits =
+      let found =
+        map_around store_of (holds.ghost.queue id) older it newer
+          (sym (holds.queue.has_stores id) ∙ splits) in
+      (record { older = found.0; entry = found.1; newer = found.2; splits = found.3 }, found.4,
+        found.5, found.6)
+
+  head_landed : (entry : Entry) (newer : List Entry)
+      → holds.ghost.queue id ≡ entry ∷ newer
+      → IsFirstDue tags entry.tag
+      → Lands
+          (record {
+            ram = patched entry.store.patch real.ram;
+            buffers = assigned real.buffers id (map store_of newer);
+          })
+          (assigned tags id (map tag_of newer))
+          ledger
+  head_landed entry newer splits is_first_due =
+      let due = entry.tag.due in
+      let cursor : Cursor holds.ghost.queue id = record {
+        older = [];
+        entry = entry;
+        newer = newer;
+        splits = splits;
+      } in
+      let cut = λ (location : Location).
+        cut_at (λ (it : Release). eqb it.due due) (holds.ghost.mail.pending location) in
+      let mail : Mail = record {
+        pending = λ location. (cut location).front;
+        tail = λ location. map message_of (cut location).back ++ holds.ghost.mail.tail location;
+      } in
+      let parts = λ (location : Location).
+        sorted_parts LandsAfter (cut location).front (cut location).back
+          (subst (IsSorted LandsAfter) (cut location).splits (holds.mail.sorted location)) in
+      let is_first : (other : ThreadId) (theirs address n : ℕ)
+          → scene.Puts other theirs address n
+          → due ≤ theirs =
+        λ other _ _ _ puts.
+          let found = has_tag holds.queue other puts.0 puts.1 in
+          subst (λ it. due ≤ it) puts.2 (is_first_due other found.0 puts.0.tag found.1) in
+      let listed : (location : Location) (it : Release)
+          → IsAmong it ((cut location).front ++ (cut location).back)
+          → scene.Listed location it =
+        λ location it. subst⁻¹ (IsAmong it) (cut location).splits in
+      record {
+        ghost = record holds.ghost {
+          queue = replaced cursor [];
+          landed = λ number. holds.ghost.landed number || holds.ghost.released due number;
+          mail = mail;
+        };
+        queue =
+            queue_replaced holds.queue cursor [] _ _ tt (λ _ never. absurd never) refl
+              (tags_replaced holds.queue cursor [] _ refl);
+        mail = record {
+          splits = λ location.
+              holds.mail.splits location
+              ∙ ap (λ list. list ++ holds.ghost.mail.tail location)
+                  (ap (map message_of) (cut location).splits
+                    ∙ map_joined message_of (cut location).front (cut location).back)
+              ∙ joined_twice (map message_of (cut location).front)
+                  (map message_of (cut location).back) (holds.ghost.mail.tail location);
+          sorted = λ location. (parts location).0;
+        };
+        fenced =
+            λ number it. ap (λ b. b || holds.ghost.released due number) (holds.fenced number it);
+        woken = λ address number a b it.
+            ap (λ c. c || holds.ghost.released due number) (holds.woken address number a b it);
+        coherent =
+            drained cursor [] false (λ never. false≢true never) (λ _ _ _ never. absurd never) true
+              mail (λ other theirs address m _ _. is_first other theirs address m) (λ _ _ _ _. refl)
+              (λ _. (refl, is_first))
+              (λ location it found.
+                elim (among_parts it (cut location).front (cut location).back
+                  (subst (IsAmong it) (cut location).splits found.0)) [
+                    | inl front ↦ front
+                    | inr back ↦ absurd (found.1 (
+                          is_last_due due it (cut location).back (cut location).passes
+                            (parts location).1 back
+                            (is_first it.thread it.due _ _
+                              (listed_puts (holds.coherent.listed location it found.0)).1)))
+                  ])
+              (λ location it found.
+                (listed location it (among_front it (cut location).front (cut location).back found),
+                  λ same. never_both (eqb_same same) ((cut location).fails it found)))
+              (λ location.
+                has_head (map message_of (cut location).back) (holds.ghost.mail.tail location))
+              λ location it found.
+                elim (settles due (cut location).front (cut location).back
+                  (holds.ghost.mail.tail location) it (cut location).fails (cut location).passes
+                  found) [
+                    | inl old ↦ inl (old.0,
+                        λ release among.
+                          old.1 release (subst (IsAmong release) (cut location).splits among))
+                    | inr new ↦ inr (new.0, listed location new.0 new.1, new.2, new.3)
+                  ];
+      }
+    where
+      is_last_due : (due : ℕ) (it : Release) (back : List Release)
+          → StartsWith (λ (release : Release). eqb release.due due) back
+          → IsSorted LandsAfter back
+          → IsAmong it back
+          → due ≤ it.due
+          → it.due ≡ due
+      is_last_due _ _ [] _ _ never _ = absurd never
+      is_last_due due _ (first ∷ _) passes _ (inl same) _ =
+          ap (λ (r : Release). r.due) same ∙ (eqb-eq-true_iff first.due due).0 passes
+      is_last_due due it (first ∷ _) passes sorted (inr later) least =
+          omega (sorted.0 it later, (eqb-eq-true_iff first.due due).0 passes)
+
+  pub oldest_landed : (oldest : Store) (rest : List Store) (first : Tag) (others : List Tag)
+      → real.buffers id ≡ oldest ∷ rest
+      → tags id ≡ first ∷ others
+      → IsFirstDue tags first
+      → Lands
+          (record { ram = patched oldest.patch real.ram; buffers = assigned real.buffers id rest })
+          (assigned tags id others)
+          ledger
+  oldest_landed oldest rest first others has_stores has_tags is_first =
+      by_cases (holds.ghost.queue id) refl (sym (holds.queue.has_stores id) ∙ has_stores)
+        (sym (holds.queue.has_tags id) ∙ has_tags)
+    where
+      by_cases : (list : List Entry)
+          → holds.ghost.queue id ≡ list
+          → map store_of list ≡ oldest ∷ rest
+          → map tag_of list ≡ first ∷ others
+          → Lands
+              (record {
+                ram = patched oldest.patch real.ram;
+                buffers = assigned real.buffers id rest;
+              })
+              (assigned tags id others)
+              ledger
+      by_cases [] _ never _ = absurd (grind_qf only never)
+      by_cases (entry ∷ newer) splits one two =
+          let parts = cons_parts one in
+          let marks = cons_parts two in
+          subst
+            (λ (it : Store × List Store × List Tag).
+              Lands
+                (record {
+                  ram = patched it.0.patch real.ram;
+                  buffers = assigned real.buffers id it.1;
+                })
+                (assigned tags id it.2) ledger)
+            {x = (entry.store, map store_of newer, map tag_of newer)} {y = (oldest, rest, others)}
+            (λ i. (parts.0 i, parts.1 i, marks.1 i))
+            (head_landed entry newer splits (subst⁻¹ (IsFirstDue tags) marks.0 is_first))
+
+  pub loose_leaked : (older : List Store) (patch : Patch) (newer : List Store) (stays : Bool)
+      → real.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+      → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+      → Lands
+          (record {
+            ram = patched patch real.ram;
+            buffers = assigned real.buffers id (
+                older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
+          })
+          tags ledger
+  loose_leaked older patch newer stays splits is_clear =
+      let found = cursor_at older (record { patch = patch; is_unordered = true }) newer splits in
+      let tag = found.0.entry.tag in
+      let entry : Entry = record {
+        store = record { patch = patch; is_unordered = true };
+        tag = tag;
+      } in
+      let left : Bool → Entry = λ b. record {
+        store = record { patch = cond b patch no_patch; is_unordered = true };
+        tag = tag;
+      } in
+      let cursor : Cursor holds.ghost.queue id = record {
+        older = found.0.older;
+        entry = entry;
+        newer = found.0.newer;
+        splits =
+            found.0.splits
+            ∙ ap (λ (it : Store). found.0.older ++ record { store = it; tag = tag } ∷ found.0.newer)
+                found.2;
+      } in
+      let is_among = cursor_is_among holds.queue cursor in
+      let not_firm : (other : ThreadId) (due stamp : ℕ)
+          → scene.Firm other due stamp
+          → ¬ (due ≡ tag.due) =
+        λ other _ _ firm same.
+          never_both
+            (ap (λ (e : Entry). e.store.is_unordered)
+              (one_entry holds.queue other id firm.0 entry firm.1 is_among (firm.2 ∙ same)))
+            firm.4 in
+      let unlisted : (location : Location) (it : Release)
+          → scene.Listed location it
+          → ¬ (it.due ≡ tag.due) =
+        λ location it listed.
+          let firm = (holds.coherent.listed location it listed).firm in
+          not_firm it.thread it.due firm.0 firm.1 in
+      record {
+        ghost = record holds.ghost {
+          queue = replaced cursor [ left stays ];
+          landed = λ number. holds.ghost.landed number || false;
+        };
+        queue =
+            queue_replaced holds.queue cursor [ left stays ] _ tags (λ _ never. absurd never, tt)
+              (λ _. elim [
+                | inl same ↦ ap (λ (e : Entry). e.tag.due) same
+                | inr never ↦ absurd never
+              ])
+              (sym (
+                map_joined store_of cursor.older (left stays ∷ cursor.newer)
+                ∙ ap₂ (λ a b. a ++ (left stays).store ∷ b) found.1 found.3))
+              λ other.
+                assigned_again tags id other
+                ∙ tags_replaced holds.queue cursor [ left stays ] (tags id)
+                    (holds.queue.has_tags id
+                      ∙ ap (map tag_of) cursor.splits
+                      ∙ map_joined tag_of cursor.older (entry ∷ cursor.newer)
+                      ∙ sym (map_joined tag_of cursor.older (left stays ∷ cursor.newer)))
+                    other;
+        mail = holds.mail;
+        fenced = λ number it. ap (λ b. b || false) (holds.fenced number it);
+        woken = λ address number a b it. ap (λ c. c || false) (holds.woken address number a b it);
+        coherent =
+            drained cursor [ left stays ] stays (λ it. inl (ap left (sym it)))
+              (λ it address _. elim [
+                | inr never ↦ absurd never
+                | inl same ↦ λ value. elim (true_or_false stays) [
+                  | inl kept ↦ (kept, same ∙ ap left kept)
+                  | inr gone ↦ absurd (
+                      not_both (ap (λ (e : Entry). e.store.patch address) (same ∙ ap left gone))
+                        value)
+                ]
+              ])
+              false holds.ghost.mail
+              (λ other theirs address m n value puts.
+                elim (holds.coherent.loose_alone id other tag.due theirs address n m
+                  (entry, is_among, refl, value) puts) [
+                    | inr firm ↦ absurd (not_firm id tag.due firm.0 firm.1 refl)
+                    | inl own ↦
+                        elim (older_or_later holds.queue cursor puts.0
+                          (subst (λ owner. IsAmong puts.0 (holds.ghost.queue owner)) own puts.1)) [
+                            | inr later ↦ subst (λ it. tag.due ≤ it) puts.2 later
+                            | inl before ↦
+                                let test = λ (it : Store). is_some (it.patch address) in
+                                absurd (
+                                  never_both (is_clear address (ap is_some value)) (
+                                    ap not (
+                                      ap (any test) (sym found.1)
+                                      ∙ among_any store_of test cursor.older puts.0 before
+                                          (ap is_some puts.3))))
+                          ]
+                  ])
+              (λ location it listed same. absurd (unlisted location it listed same))
+              (λ never. absurd (false≢true never)) (λ _ _ it. it.0)
+              (λ location it listed. (listed, unlisted location it listed))
+              (λ _ message it. (message, it)) λ location _ it. inl (it, unlisted location);
+      }

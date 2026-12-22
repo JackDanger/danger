@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code after a function's end, through which its references reach any address.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.limits.specs.TheConstants use MAX_OFFSET
+from Rattle.object.specs.Code use Code, distance, has_near, is_near, little_endian, width
+from Rattle.object.types use
+    Address, AddressOrStub, FarHigh, FarLow, Near, NearOrStub, relocation-Field as Field,
+    relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## One stub
+
+-- `rorx r, r, count`
+abbrev pub rotation : (r count : ℕ) → Bytes
+rotation r count = [ 0xC4, 0xE3 - r / 8 * 0xA0, 0xFB, 0xF0, 0xC0 + r % 8 * 9, count ]
+
+-- `lea r, [rip + low]; rorx r, r, 31; lea r, [r * 1 + high]; rorx r, r, 33`. Rotating brings the high
+-- bits within reach of a 32-bit addition. No other register or flag changes.
+abbrev pub far_load : (r low high : ℕ) → Bytes
+far_load r low high =
+    [ 0x48 + r / 8 * 4, 0x8D, r % 8 * 8 + 5 ]
+    ++ little_endian 4 low
+    ++ rotation r 31
+    ++ [ 0x48 + r / 8 * 6, 0x8D, r % 8 * 8 + 4, r % 8 * 8 + 5 ]
+    ++ little_endian 4 high
+    ++ rotation r 33
+
+-- It ends with `jmp rax`, or with a jump back.
+abbrev pub stub : Field → (low high back : ℕ) → Bytes
+stub Near low high _ = far_load 0 low high ++ [ 0xFF, 0xE0 ]
+stub (Address r) low high back = far_load r low high ++ 0xE9 ∷ little_endian 4 back
+stub _ _ _ _ = []
+
+abbrev pub stub_size : Field → ℕ
+stub_size Near = 29
+stub_size (Address _) = 32
+stub_size _ = 0
+
+-- From the end of a stub to the end of its `lea`.
+abbrev pub way_back : (stub place : ℕ) → ℕ
+way_back stub place = distance (stub + 32) (place + 7)
+
+-- How far into the field the jump to its stub ends.
+abbrev pub jump_end : Field → ℕ
+jump_end (Address _) = 5
+jump_end _ = 4
+
+abbrev pub or_stub : (gap : ℕ) → Field → Field
+or_stub gap Near = NearOrStub gap
+or_stub gap (Address _) = AddressOrStub gap
+or_stub _ field = field
+
+-- `rsp` can't be an index.
+abbrev pub suits_stub : Field → Bool
+suits_stub (Address r) = ltb r 16 && not (eqb r 4)
+suits_stub _ = true
+
+-- ## A stub for each near relocation, the first of which is at `start`
+
+abbrev pub stubs : (start : ℕ) → List (Relocation Symbol) → Bytes
+stubs _ [] = []
+stubs start (r ∷ rest) =
+    stub r.field 0 0 (way_back start r.offset) ++ stubs (start + stub_size r.field) rest
+
+abbrev pub to_stub : (start : ℕ) → Relocation Symbol → Relocation Symbol
+to_stub start r = record r { field = or_stub (start - (r.offset + jump_end r.field)) r.field }
+
+abbrev pub to_stubs : (start : ℕ) → List (Relocation Symbol) → List (Relocation Symbol)
+to_stubs _ [] = []
+to_stubs start (r ∷ rest) = to_stub start r ∷ to_stubs (start + stub_size r.field) rest
+
+abbrev pub in_stub : (start : ℕ) → Relocation Symbol → List (Relocation Symbol)
+in_stub start r =
+    cond (is_near r.field)
+      [
+        record r { offset = start + 3; field = FarLow },
+        record r { offset = start + 17; field = FarHigh },
+      ]
+      []
+
+abbrev pub in_stubs : (start : ℕ) → List (Relocation Symbol) → List (Relocation Symbol)
+in_stubs _ [] = []
+in_stubs start (r ∷ rest) = in_stub start r ++ in_stubs (start + stub_size r.field) rest
+
+-- They lie one after another between these offsets, and each can have a stub.
+abbrev pub suit_stubs : (from : ℕ) → List (Relocation Symbol) → (to : ℕ) → Bool
+suit_stubs from [] to = leb from to
+suit_stubs from (r ∷ rest) to =
+    leb from r.offset && suits_stub r.field && suit_stubs (r.offset + width r.field) rest to
+
+abbrev pub takes_stubs : Code → Bool
+takes_stubs code =
+    has_near code.relocations
+    && leb (length code.bytes + 32 * length code.relocations) MAX_OFFSET
+    && suit_stubs 0 code.relocations (length code.bytes)
+
+abbrev pub extended : Code → Code
+extended code =
+    let start = length code.bytes in
+    record {
+      bytes = code.bytes ++ stubs start code.relocations;
+      relocations = to_stubs start code.relocations ++ in_stubs start code.relocations;
+    }
+
+unfoldable pub with_stubs : Code → Code
+with_stubs code = cond (takes_stubs code) (extended code) code

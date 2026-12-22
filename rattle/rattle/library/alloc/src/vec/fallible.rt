@@ -1,0 +1,177 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adding elements, with an error in place of the abort when the allocator is full.
+
+use super::Vec;
+use super::editing::fill;
+use super::gap::replace_with;
+use core::alloc::{AllocError, Allocator};
+use core::ops::DerefSliceMut;
+use core::slot::{self, Slot};
+
+impl<T, A: Allocator> Vec<T, A> {
+    pub fn try_extend_from_copies(&mut self, values: &[T]) -> Result<(), AllocError>
+    where
+        T: Copy,
+        ensures adds { result ≡ Ok tt → self.new ≡ self.old ++ values.now }
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        self.try_reserve(values.len())?;
+        let len = self.len();
+        replace_with(
+            self,
+            move |elements: Vec<T, A>| -> Vec<T, A>
+                ensures { (result ≡ elements ++ values.now) ⊎ (result ≡ elements) }
+            { with_copies(elements, values) },
+        );
+        has_grown(self.len() - len, values.len())
+    }
+
+    pub fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
+    where
+        T: Clone,
+        ensures adds { result ≡ Ok tt → specs.clone.Appends T-Clone.is_clone self.old other.now self.new }
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        self.try_reserve(other.len())?;
+        let len = self.len();
+        replace_with(
+            self,
+            move |elements: Vec<T, A>| -> Vec<T, A>
+                ensures { specs.clone.Appends T-Clone.is_clone elements other.now result ⊎ (result ≡ elements) }
+            { with_clones(elements, other) },
+        );
+        has_grown(self.len() - len, other.len())
+    }
+
+    pub fn try_resize(&mut self, len: usize, value: T) -> Result<(), AllocError>
+    where
+        T: Clone + Drop,
+        ensures resizes {
+            result ≡ Ok tt
+            → specs.clone.Appends (specs.clone.or_itself T-Clone.is_clone) (take len self.old)
+                (specs.vec.replicate (len - length self.old) value) self.new
+        }
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+        ensures shrinks { len ≤ length self.old → result ≡ Ok tt }
+    {
+        let old_len = self.len();
+        if len <= old_len {
+            self.truncate(len);
+            return Ok(());
+        }
+
+        let count = len - old_len;
+        self.try_reserve(count)?;
+        replace_with(
+            self,
+            move |elements: Vec<T, A>| -> Vec<T, A>
+                ensures { specs.runs.Fills T-Clone.is_clone elements count value result ⊎ (result ≡ elements) }
+            { with_repeats(elements, count, value) },
+        );
+        has_grown(self.len() - old_len, count)
+    }
+
+    /// Gives the value back if there is no room for it.
+    #[track_caller]
+    pub fn try_insert(&mut self, index: usize, value: T) -> Result<(), T>
+        ensures {
+            ((result ≡ Ok tt) × (self.new ≡ take index self.old ++ value ∷ drop index self.old))
+            ⊎ ((result ≡ Err value) × (self.new ≡ self.old))
+        }
+        panics_only_if {
+            length self.old < index
+            ⊎ specs.vec.InSomeCall A-Allocator.allocate-allows A-Allocator.deallocate-allows
+                A-Allocator.allocate_zeroed-allows A-Allocator.reallocate-allows
+        }
+    {
+        if self.len() < index {
+            core::panicking::abort("index out of bounds");
+        }
+        self.try_push(value)?;
+        self.as_mut_slice().split_at_mut(index).1.rotate_right(1);
+        Ok(())
+    }
+}
+
+#[inline]
+fn has_grown(added: usize, wanted: usize) -> Result<(), AllocError>
+    ensures grown { result ≡ Ok tt → added ≡ wanted }
+    ensures short { (error : _) → result ≡ Err error → ¬ (added ≡ wanted) }
+{
+    if added == wanted { Ok(()) } else { Err(AllocError) }
+}
+
+/// No contract shows a capacity, so this tests that it has the room.
+#[inline]
+fn with_room<T, A: Allocator>(elements: Vec<T, A>, count: usize) -> Result<Vec<Slot<T>, A>, Vec<T, A>>
+    ensures {
+        (result ≡ Ok (specs.slot.filled elements ++ specs.slot.vacant count)) ⊎ (result ≡ Err elements)
+    }
+{
+    let len = elements.len();
+    let mut slots = elements.into_slots();
+    slots.set_slot_count(len.saturating_add(count));
+    if slots.len() - len == count {
+        return Ok(slots);
+    }
+    slots.set_slot_count(len);
+    Err(slots.into_values())
+}
+
+#[inline]
+fn with_copies<T: Copy, A: Allocator>(elements: Vec<T, A>, values: &[T]) -> Vec<T, A>
+    ensures { (result ≡ elements ++ values.now) ⊎ (result ≡ elements) }
+{
+    let len = elements.len();
+    if values.len() == 0 {
+        return elements;
+    }
+    let mut slots = match with_room(elements, values.len()) {
+        Ok(slots) => slots,
+        Err(elements) => return elements,
+    };
+    slot::copy_from(slots.deref_mut().split_at_mut(len).1, values);
+    slots.into_values()
+}
+
+#[inline]
+fn with_clones<T: Clone, A: Allocator>(elements: Vec<T, A>, other: &[T]) -> Vec<T, A>
+    ensures { specs.clone.Appends T-Clone.is_clone elements other.now result ⊎ (result ≡ elements) }
+{
+    let len = elements.len();
+    let mut slots = match with_room(elements, other.len()) {
+        Ok(slots) => slots,
+        Err(elements) => return elements,
+    };
+    clone_into(slots.deref_mut().split_at_mut(len).1, other);
+    slots.into_values()
+}
+
+#[inline]
+fn clone_into<T: Clone>(slots: &mut [Slot<T>], other: &[T])
+    requires { length slots.old ≡ length other.now }
+    ensures {
+        (made : List T) × (slots.new ≡ specs.slot.filled made) × specs.clone.AreClones T-Clone.is_clone other.now made
+    }
+{
+    let (len, mut index) = (other.len(), 0);
+    while index != len {
+        slots[index].put(T::clone(&other[index]));
+        index += 1;
+    }
+}
+
+#[inline]
+fn with_repeats<T: Clone + Drop, A: Allocator>(elements: Vec<T, A>, count: usize, value: T) -> Vec<T, A>
+    ensures { specs.runs.Fills T-Clone.is_clone elements count value result ⊎ (result ≡ elements) }
+{
+    let len = elements.len();
+    let mut slots = match with_room(elements, count) {
+        Ok(slots) => slots,
+        Err(elements) => return elements,
+    };
+    fill(slots.deref_mut().split_at_mut(len).1, value);
+    slots.into_values()
+}

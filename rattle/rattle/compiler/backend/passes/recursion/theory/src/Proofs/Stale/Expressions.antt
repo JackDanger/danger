@@ -1,0 +1,231 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An expression that doesn't fault gives the same with more locals assigned.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Action, Context, gives, usize_value, with_layout
+from RattleDenotation.Denotation use run_rvalue
+from RattleDenotation.Expressions use
+    Locals, any_pointer, cast_by, declares_method, evaluate, holds_of, impl_of, method_of,
+    offset_by, read, read_as, read_known, store_action, unless_too_deep, with_field, with_place
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Operators use
+    cast_value, reinterpreted_value, rounded_value, saturated_value, truncated_value
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, TraitId, Ty, address_of,
+    align_from, binary, bit_cast, cast, choose_bits, constant, construct, copy, deref, element_of,
+    extract, fetch, field_of, from_table, function, function_pointer, further, indirect, indirect_c,
+    intrinsic, is_same, known, load, method, mul_add, operand, rounding_cast, saturating_cast,
+    size_from, table_part, truncating_cast, unaligned, unary, variant_at, variant_of
+from RattleLanguage.Target use Target, has_intrinsic
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of, variants_of
+from RattleLanguage.Value use Callee, Pointer, Value, to_function
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, Unless, argument_at, callee_at, kept_after, kept_bind, kept_then, mapped, or_overflow,
+    through, unchanged
+from RattleTrees.Node use fault
+from RattleTrees.Tree use node
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none
+from std.Path use refl, ◌≡◌
+
+abbrev pub Carries : (old new : Locals) → Type 0
+Carries old new = (x : Local) → Kept (old x) (new x)
+
+pub kept_if : {A : Type 0} {old new : Option A} (test : Bool)
+    → Kept old new
+    → Kept (cond test old none) (cond test new none)
+kept_if true h = h
+kept_if false _ = unchanged refl
+
+abbrev method_at :
+    Declarations
+    → TraitId
+    → ℕ
+    → Option (List Concrete)
+    → Bool × Option Concrete
+    → Bool × Option Callee
+method_at declarations trait index more witness =
+    (witness.0
+        || holds_of witness.1 λ it.
+          not (is_some (method_of declarations it trait index []))
+          && holds_of (impl_of declarations it)
+              (declares_method it trait index),
+      bind witness.1 λ it. bind more λ rest. method_of declarations it trait index rest)
+
+abbrev measured : Context → (Layout → ℕ) → Bool × Option Concrete → Option Action
+measured context measure it = unless_too_deep it.0 (
+    bind (bind it.1 (layout_of context.declarations))
+      λ layout. gives (usize_value context (measure layout)))
+
+abbrev pointing : Context → Bool × Option Callee → Option Action
+pointing context it =
+    unless_too_deep it.0
+      (bind it.1 λ callee. any_pointer context (λ _. none) λ origin. to_function origin callee)
+
+abbrev with_any : Declarations → (Concrete → Option Action) → Bool × Option Concrete → Option Action
+with_any declarations next it = unless_too_deep it.0 (
+    bind
+      (bind it.1 λ witness.
+        bind (impl_of declarations witness)
+          λ impl. only_if (eqb impl.trait declarations.any_trait) witness)
+      next)
+
+kept_any :
+    (declarations : Declarations) (f g : Concrete → Option Action)
+    {old new : Bool × Option Concrete}
+    → Unless (false, none) old new
+    → ((witness : Concrete) → Kept (f witness) (g witness))
+    → Kept (with_any declarations f old) (with_any declarations g new)
+kept_any declarations f g {new} h next = through (with_any declarations f) refl h (by_depth new.0)
+  where
+    by_depth :
+        (b : Bool) → Kept (with_any declarations f (b, new.1)) (with_any declarations g (b, new.1))
+    by_depth true = unchanged refl
+    by_depth false = kept_bind (unchanged refl) next
+
+kept_layout : (context : Context) (ty : Concrete) (f g : Layout → Option Action)
+    → ((layout : Layout) → Kept (f layout) (g layout))
+    → Kept (with_layout context ty f) (with_layout context ty g)
+kept_layout context ty f g next =
+    elim (layout_of context.declarations ty) as (λ it. Kept (or_overflow it f) (or_overflow it g)) [
+      | Option.some layout ↦ next layout
+      | none ↦ unchanged refl
+    ]
+
+kept_field :
+    (context : Context) (locals : Locals) (variant index : ℕ)
+    (f g : Pointer → Concrete → Option Action)
+    → ((pointer : Pointer) (ty : Concrete) → Kept (f pointer ty) (g pointer ty))
+    → (pointer : Pointer) (ty : Concrete)
+    → Kept
+        (with_field context locals variant index f pointer ty)
+        (with_field context locals variant index g pointer ty)
+kept_field context _ variant index _ _ next pointer ty = kept_layout context ty _ _ λ _.
+    kept_after (shape_of context.declarations ty) λ shape.
+      kept_after (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) λ field.
+        kept_after (variants_of context.declarations ty) λ variants.
+          kept_after (bind (get_elem? variants variant) λ types. get_elem? types index)
+            (next (offset_by pointer field.offset))
+
+pub runs_no_action : (target : Target) (it : Rvalue) → run_rvalue target it none ≡ node fault
+runs_no_action _ (intrinsic (fetch (BinaryOp.add _) _ _) _) = refl
+runs_no_action _ (intrinsic (fetch _ _ _) _) = refl
+runs_no_action _ (intrinsic _ _) = refl
+runs_no_action _ _ = refl
+
+mod _ (context : Context) (old new : Locals) (carries : Carries old new) where
+  pub kept_read : (it : Operand) → Kept (read context old it) (read context new it)
+  kept_read (copy x) = carries x
+  kept_read (constant _ _) = unchanged refl
+
+  pub kept_reads : (list : List Operand)
+      → Kept (traverse (read context old) list) (traverse (read context new) list)
+  kept_reads [] = unchanged refl
+  kept_reads (first ∷ rest) = kept_bind (kept_read first) λ _. kept_then _ (kept_reads rest)
+
+  kept_as : (ty : Ty) (it : Operand) → Kept (read_as context old ty it) (read_as context new ty it)
+  kept_as _ it = kept_then _ (kept_read it)
+
+  kept_cast : (convert : Ty → Value → Option Value) (from to : Ty) (it : Operand)
+      → Kept (cast_by context old convert from to it) (cast_by context new convert from to it)
+  kept_cast _ from _ it = kept_then _ (kept_as from it)
+
+  kept_place : (place : Place) (f g : Pointer → Concrete → Option Action)
+      → ((pointer : Pointer) (ty : Concrete) → Kept (f pointer ty) (g pointer ty))
+      → Kept (with_place context old place f) (with_place context new place g)
+  kept_place (deref it _) _ _ next =
+      kept_bind (kept_then _ (kept_read it)) λ pointer. kept_bind (unchanged refl) (next pointer)
+  kept_place (field_of place variant index) f g next =
+      kept_place place _ _ (kept_field context old variant index f g next)
+  kept_place (element_of place index) f g next = kept_bind (kept_then _ (kept_read index)) λ n.
+      kept_place place _ _ λ pointer. elim [
+        | array_of element count ↦
+            kept_field context old 0 n f g next pointer (array_of element count)
+        | simd_of lane count ↦ kept_field context old 0 n f g next pointer (simd_of lane count)
+        | _ ↦ unchanged refl
+      ]
+  kept_place (further place count) _ _ next =
+      kept_bind (kept_then _ (kept_read count))
+        λ _. kept_place place _ _ λ _ ty. kept_layout context ty _ _ λ _. next _ ty
+  kept_place (unaligned place) f g next = kept_place place f g next
+
+  pub kept_argument : (it : GenericArg)
+      → Unless (false, none) (argument_at context old it) (argument_at context new it)
+  kept_argument (known _) = unchanged refl
+  kept_argument (from_table table) =
+      mapped (λ it. argument_at context (λ _. it) (from_table (copy 0))) (kept_read table)
+  kept_argument (table_part table index) =
+      mapped (λ it. argument_at context (λ _. it) (table_part (copy 0) index)) (kept_read table)
+
+  pub kept_callee : (it : FunctionRef)
+      → Unless (false, none) (callee_at context old it) (callee_at context new it)
+  kept_callee (function _ _) = unchanged refl
+  kept_callee (method witness trait index more) =
+      mapped (method_at context.declarations trait index (traverse (read_known context old) more))
+        (kept_argument witness)
+  kept_callee (indirect pointer) =
+      mapped (λ it. callee_at context (λ _. it) (indirect (copy 0))) (kept_read pointer)
+  kept_callee (indirect_c pointer) =
+      mapped (λ it. callee_at context (λ _. it) (indirect_c (copy 0))) (kept_read pointer)
+
+  kept_pointer : (it : FunctionRef)
+      → Kept
+          (evaluate context old (function_pointer it))
+          (evaluate context new (function_pointer it))
+  kept_pointer (function _ _) = unchanged refl
+  kept_pointer (method witness trait index more) =
+      mapped (pointing context) (kept_callee (method witness trait index more))
+  kept_pointer (indirect pointer) = mapped (pointing context) (kept_callee (indirect pointer))
+  kept_pointer (indirect_c _) = unchanged refl
+
+  pub kept_rvalue : (it : Rvalue) → Kept (evaluate context old it) (evaluate context new it)
+  kept_rvalue (operand a) = kept_then _ (kept_read a)
+  kept_rvalue (unary _ ty a) = kept_then _ (kept_then _ (kept_as ty a))
+  kept_rvalue (binary _ ty a b) = kept_bind (kept_as ty a) λ _. kept_then _ (kept_read b)
+  kept_rvalue (mul_add _ ty a b c) =
+      kept_bind (kept_as ty a) λ _. kept_bind (kept_read b) λ _. kept_then _ (kept_read c)
+  kept_rvalue (cast from to a) = kept_then _ (kept_cast cast_value from to a)
+  kept_rvalue (truncating_cast from to a) = kept_then _ (kept_cast truncated_value from to a)
+  kept_rvalue (saturating_cast from to a) = kept_then _ (kept_cast saturated_value from to a)
+  kept_rvalue (bit_cast from to a) = kept_then _ (kept_cast reinterpreted_value from to a)
+  kept_rvalue (rounding_cast mode from to a) =
+      kept_then _ (kept_cast (rounded_value mode) from to a)
+  kept_rvalue (choose_bits format a) = kept_then _ (kept_as (Ty.maybe_nan format) a)
+  kept_rvalue (construct _ _ fields) =
+      kept_bind (unchanged refl) λ _. kept_then _ (kept_reads fields)
+  kept_rvalue (extract a _ _) = kept_then _ (kept_read a)
+  kept_rvalue (variant_of a) = kept_then _ (kept_read a)
+  kept_rvalue (load place) = kept_place place _ _ λ _ _. unchanged refl
+  kept_rvalue (address_of place) = kept_place place _ _ λ _ _. unchanged refl
+  kept_rvalue (variant_at place) = kept_place place _ _ λ _ _. unchanged refl
+  kept_rvalue (size_from it) = mapped (measured context λ layout. layout.size) (kept_argument it)
+  kept_rvalue (align_from it) = mapped (measured context λ layout. layout.align) (kept_argument it)
+  kept_rvalue (is_same a b) =
+      kept_any context.declarations _ _ (kept_argument a)
+        λ _. kept_any context.declarations _ _ (kept_argument b) λ _. unchanged refl
+  kept_rvalue (function_pointer it) = kept_pointer it
+  kept_rvalue (intrinsic name sources) =
+      kept_if (has_intrinsic context.declarations.target name) (kept_then _ (kept_reads sources))
+  kept_rvalue _ = unchanged refl
+
+  pub kept_run : (it : Rvalue)
+      → Unless
+          (node fault)
+          (run_rvalue context.declarations.target it (evaluate context old it))
+          (run_rvalue context.declarations.target it (evaluate context new it))
+  kept_run it =
+      through (run_rvalue context.declarations.target it)
+        (runs_no_action context.declarations.target it) (kept_rvalue it) (unchanged refl)
+
+  pub kept_store : (place : Place) (it : Operand) (nans : ℕ)
+      → Kept (store_action context old place it nans) (store_action context new place it nans)
+  kept_store place it _ =
+      kept_place place _ _
+        λ _ ty. kept_layout context ty _ _ λ _. kept_then _ (kept_then _ (kept_read it))

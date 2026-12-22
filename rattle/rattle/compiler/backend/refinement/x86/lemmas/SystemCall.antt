@@ -1,0 +1,310 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `syscall` does to the registers.
+--
+-- This restates parts of the model's definition of it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.x86_processor.specs.Instruction use IsOrdinary, registers_of
+from X86.Base.Address use Loc, Size32Up-wrap
+from X86.Base.Bits use Bits, bit, field, ofBool, ofFlags, ofNat, setBit, slice, splice, toNat, zext
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Init use eqNat, !◌, if◌then◌else◌, ~~~◌, ◌&&&◌, ◌<<<◌, ◌>>>◌, ◌^^^◌, ◌|||◌
+from X86.Insn.Instr use exec
+from X86.Insn.System.FarInstr use run
+from X86.Insn.System.KernelEntry use checkFastTarget, execSyscall, syscallLongMode
+from X86.Machine.Prog use Prog, bind
+from X86.Sem.Access use linearAddress
+from X86.Sem.Breakpoint use dropHeldHits
+from X86.Sem.ControlFlow use setSsp, setTracker
+from X86.Sem.Fault use gpIf
+from X86.Sem.Registers use setGpr, setMonitored, setRflags
+from X86.Sem.SegmentLoad use noteFarTransfer, selectCode, setCode, setSegment, widenFrom
+use X86.Sem.Segmentation
+from X86.Sem.Segmentation use canonical
+from X86.Sem.Sem use
+    Env, cpu, lift, modifyRegs, pure, quirk, raiseIf, regs, showsIf, void, when, ◌>>=◌
+from X86.Sem.ShadowFrame use enterShadowFast
+from X86.Sem.Stack use checkTarget, stackBits
+from X86.State.Cet use CetControl-ofBits, Tracker
+from X86.State.Control use
+    Cr0-ofBits, Cr4-linearBits, Flags-ofBits, Flags-toBits, SystemFlags-ofBits, SystemFlags-toBits
+from X86.State.Debug use PendingBreakpoint-hits
+from X86.State.Mode use
+    CodeSize-mode, Mode, Regs-addressWidth, Regs-cetControl, Regs-in64BitMode, Regs-inUserMode,
+    Regs-mode, Regs-shadowActive, Regs-shadowEnabled, Regs-tracking, Regs-trapDue, Regs-withTracker,
+    is64Bit
+use X86.State.Regs
+from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs, eqGpr, rflags
+from X86.State.Segment use Segment, Selector-plus, flat, flatCode64, flatData, ring0
+use X86.Std.BitVec
+from X86.Std.List use List, [], all, foldl, ◌∷◌
+from X86.Syntax.General use FarInstr
+from X86.Syntax.Instr use Instr
+from X86User.Machine.Entry use NothingPending, SyscallEntry, nullDataSegments, syscallContext
+from X86User.Machine.UserConfig use UserConfig, UserMode
+from native.Bits use digit_laws, test_bit, test_bit_def, zero-bit_and
+from native.Bool use eqb
+from std.Bool use Bool, and-false, false, true, ◌&&◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- What the kernel is given by `syscall`.
+pub record IsSystemCall (start r : Regs) : Type 0 where
+  pub leaves_user_mode : Regs-inUserMode r ≡ false
+  pub is_modeled : SyscallEntry start r
+  pub is_ordinary : IsOrdinary (syscallContext start r)
+  pub flags : Bits 64
+  pub registers :
+      registers_of (syscallContext start r)
+      ≡ let next = BitVec.add start.rip (ofNat 64 2) in
+        record (registers_of start.user) {
+          rip = next;
+          gpr = Table.set (Table.set start.gpr Gpr.rcx next) Gpr.r11 flags;
+          resumes = false;
+        }
+
+-- ## The trap flag, which is bit 8 of the flags
+
+abbrev IsClear : {width : ℕ} → Bits width → (place : ℕ) → Type 0
+IsClear word place = test_bit (toNat word) place ≡ false
+
+set_bit_is_clear : {width : ℕ} (word : Bits width) (place index : ℕ) (value : Bool)
+    → place < width
+    → IsClear word place
+    → (eqb index place && value) ≡ false
+    → IsClear (setBit word index value) place
+unfolding setBit splice slice zext ofBool BitVec.setWidth ◌^^^◌ ◌<<<◌ ◌>>>◌
+set_bit_is_clear word place index true fits clear other =
+    simp (BitVec.toNat_ofNat, digit_laws) grind_qf
+set_bit_is_clear word place index false fits clear other =
+    simp (BitVec.toNat_ofNat, digit_laws) grind_qf
+
+set_bits_is_clear : (flags : List (ℕ × Bool)) (word : Bits 64)
+    → IsClear word 8
+    → all flags (λ flag. ! (eqb flag.0 8 && flag.1)) ≡ true
+    → IsClear (foldl (λ so_far flag. setBit so_far flag.0 flag.1) word flags) 8
+set_bits_is_clear [] word clear others = clear
+set_bits_is_clear (flag ∷ rest) word clear others =
+    set_bits_is_clear rest (setBit word flag.0 flag.1)
+      (set_bit_is_clear word 8 flag.0 flag.1 omega clear grind_qf) grind_qf
+
+of_flags_is_clear : (flags : List (ℕ × Bool))
+    → all flags (λ flag. ! (eqb flag.0 8 && flag.1)) ≡ true
+    → IsClear (ofFlags 64 flags) 8
+unfolding ofFlags
+of_flags_is_clear flags =
+    set_bits_is_clear flags (ofNat 64 0) (simp (BitVec.toNat_ofNat, digit_laws))
+
+bit_of_clear : (word : Bits 64) → IsClear word 8 → bit word 8 ≡ false
+unfolding bit BitVec.getLsbD ◌>>>◌ BitVec.toNat BitVec.ofNat
+bit_of_clear word clear = grind_qf (test_bit_def (toNat word) 8)
+
+masked_is_clear : {width : ℕ} (left right mask : Bits width)
+    → IsClear left 8
+    → IsClear right 8
+    → IsClear ((left ||| right) &&& mask) 8
+unfolding ◌&&&◌ ◌|||◌
+masked_is_clear left right mask left_clear right_clear =
+    simp (BitVec.toNat_ofNat, digit_laws) grind_qf
+
+trap_flag_stays_clear : (r : Regs) (mask : Bits 64)
+    → r.systemFlags.tf ≡ false
+    → (SystemFlags-ofBits (rflags r &&& mask)).tf ≡ false
+unfolding SystemFlags-ofBits rflags Flags-toBits SystemFlags-toBits
+trap_flag_stays_clear r mask clear = bit_of_clear _ (
+    masked_is_clear (Flags-toBits r.flags) (SystemFlags-toBits r.systemFlags) mask
+      (of_flags_is_clear _ refl) (of_flags_is_clear _ (rw clear)))
+
+-- ## What holds in user mode
+
+mod _ {config : UserConfig} (r : Regs) (user : UserMode config r.system) where
+  is_long_mode : IsOrdinary r.user → Regs-mode r ≡ Mode.long64
+  unfolding Regs-mode CodeSize-mode Cr0-ofBits bit BitVec.getLsbD ◌>>>◌ BitVec.toNat BitVec.ofNat
+  is_long_mode ordinary =
+      let active : r.efer.lma ≡ true = grind_qf only user.longMode in
+      simp (user.cr0, active, ordinary.is_64_bit.0, ordinary.is_64_bit.1)
+
+  has_no_shadow_stack : Regs-shadowEnabled r ≡ false
+  unfolding Regs-shadowEnabled Regs-cetControl Regs-inUserMode CetControl-ofBits bit BitVec.getLsbD
+      ◌>>>◌ BitVec.toNat BitVec.ofNat
+  has_no_shadow_stack = rw (user.ring3, user.noCet) (and-false _)
+
+  entry_is_canonical : canonical r r.lstar ≡ true
+  unfolding canonical Cr4-linearBits field slice zext BitVec.setWidth ◌>>>◌ ~~~◌ BitVec.toNat
+      BitVec.ofNat
+  entry_is_canonical = grind_qf only (user.lstar, BitVec.toNat_lt r.lstar)
+
+is_64_bit : (r : Regs) → Regs-mode r ≡ Mode.long64 → Regs-in64BitMode r ≡ true
+unfolding Regs-in64BitMode is64Bit
+is_64_bit r long = rw long
+
+no_trap_is_due : (r : Regs) → NothingPending r.hidden → Regs-trapDue r ≡ false
+unfolding Regs-trapDue HiddenRegs-initial PendingBreakpoint-hits ◌&&&◌ BitVec.toNat BitVec.ofNat
+no_trap_is_due r quiet = rw (quiet, zero-bit_and)
+
+-- ## The steps of the instruction
+
+add_zero : (word : Bits 64) → BitVec.add word (ofNat 64 0) ≡ word
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+add_zero word = BitVec.ext _ _ (omega (BitVec.toNat_lt word))
+
+code_is_flat : (r : Regs) (offset : Bits 64)
+    → Regs-in64BitMode r ≡ true
+    → Segmentation.start r Regs.Seg.cs offset ≡ offset
+unfolding Segmentation.start Segmentation.longModeBase Regs-addressWidth Size32Up-wrap zext
+    BitVec.setWidth BitVec.add BitVec.toNat BitVec.ofNat
+code_is_flat r offset wide = rw wide (BitVec.ext _ _ (omega (BitVec.toNat_lt offset)))
+
+abbrev with_code : Regs → Segment → Loc → Regs
+with_code r code monitored = record r {
+  cs = record code { selector.rpl = ring0 };
+  cpl = ring0;
+  monitored = monitored;
+}
+
+-- The registers in the kernel. The last three arguments depend on the processor and its setup.
+abbrev entered : Regs → (monitored : Loc) (shadow_stack : Bits 64) → Tracker → Regs
+entered r monitored shadow_stack tracker =
+    record (with_code r (flatCode64 r.star.kernel ring0) monitored) {
+      rip = r.lstar;
+      gpr = Table.set (Table.set r.gpr Gpr.rcx r.rip) Gpr.r11 (rflags r);
+      ss = flatData (Selector-plus r.star.kernel (ofNat 13 1)) ring0;
+      flags = Flags-ofBits (rflags r &&& ~~~ r.fmask);
+      systemFlags = SystemFlags-ofBits (rflags r &&& ~~~ r.fmask);
+      ssp = shadow_stack;
+      cet.kernel.tracker = tracker;
+    }
+
+mod _ (environment : Env) where
+  unfolding ◌>>=◌ bind pure regs modifyRegs when quirk cpu
+
+  -- Only some processors check the target, and it passes.
+  checks_target : (r : Regs) (target : Bits 64)
+      → Regs-mode r ≡ Mode.long64
+      → canonical r target ≡ true
+      → checkFastTarget target environment r ≡ Prog.ret (tt, r)
+  unfolding checkFastTarget checkTarget void lift linearAddress Segmentation.linear
+      Segmentation.flat Segmentation.checked Segmentation.canonicalRange
+  checks_target r target long fits =
+      let passes : checkTarget target environment r ≡ Prog.ret (tt, r) =
+        simp (long, code_is_flat r target (is_64_bit r long), add_zero, fits) in
+      grind_qf only passes
+
+  -- Some processors stop monitoring memory when the code segment changes.
+  sets_code : (r : Regs) (code : Segment)
+      → Regs-in64BitMode r ≡ true
+      → (monitored : Loc) × (setCode code ring0 environment r
+          ≡ Prog.ret (tt, with_code r code monitored))
+  unfolding setCode selectCode widenFrom noteFarTransfer setMonitored
+  sets_code r code wide =
+      (if CpuModel-hasQuirk environment.cpu Quirk.farTransferEndsMonitor then [] else r.monitored,
+        grind_qf)
+
+  enters_shadow_stack : (old r : Regs)
+      → Regs-shadowEnabled old ≡ false
+      → (shadow_stack : Bits 64) × (enterShadowFast old environment r
+          ≡ Prog.ret (tt, record r { ssp = shadow_stack }))
+  unfolding enterShadowFast Regs-shadowActive setSsp
+  enters_shadow_stack old r off = (if Regs-shadowActive r then ofNat 64 0 else r.ssp, grind_qf)
+
+  sets_tracker : (r : Regs)
+      → r.cpl ≡ ring0
+      → (tracker : Tracker) × (setTracker Tracker.waiting environment r
+          ≡ Prog.ret (tt, record r { cet.kernel.tracker = tracker }))
+  unfolding setTracker Regs-withTracker Regs-cetControl
+  sets_tracker r level =
+      let in_kernel : Regs-inUserMode r ≡ false =
+        unfold Regs-inUserMode BitVec.toNat BitVec.ofNat in rw level in
+      (if Regs-tracking r then Tracker.waiting else r.cet.kernel.tracker, grind_qf only in_kernel)
+
+  takes_long_mode : {config : UserConfig} (r : Regs)
+      → UserMode config r.system
+      → NothingPending r.hidden
+      → exec (Instr.far FarInstr.syscall) environment r ≡ syscallLongMode environment r
+  unfolding exec run execSyscall dropHeldHits
+  takes_long_mode r user quiet = grind_qf only (user.syscall, user.longMode, no_trap_is_due r quiet)
+
+  enters_kernel : {config : UserConfig} (r : Regs)
+      → IsOrdinary r.user
+      → UserMode config r.system
+      → NothingPending r.hidden
+      → (monitored : Loc) × (shadow_stack : Bits 64) × (tracker : Tracker) × (exec
+            (Instr.far FarInstr.syscall)
+            environment r
+          ≡ Prog.ret (tt, entered r monitored shadow_stack tracker))
+  unfolding syscallLongMode showsIf gpIf raiseIf stackBits setGpr setSegment Regs.setSegment
+      setRflags
+  enters_kernel r ordinary user quiet =
+      let long = is_long_mode r user ordinary in
+      let wide = is_64_bit r long in
+      let fits = entry_is_canonical r user in
+      let (monitored, code) = sets_code r (flatCode64 r.star.kernel ring0) wide in
+      let (shadow_stack, shadow) =
+        enters_shadow_stack r (with_code r (flatCode64 r.star.kernel ring0) monitored)
+          (has_no_shadow_stack r user) in
+      let (tracker, tracks) =
+        sets_tracker (entered r monitored shadow_stack r.cet.kernel.tracker) refl in
+      (monitored, shadow_stack, tracker,
+        takes_long_mode r user quiet
+          ∙ rw (wide, checks_target r r.lstar long fits, fits, code, shadow) tracks)
+
+-- ## The whole instruction
+
+pub system_call : (config : UserConfig) (model : CpuModel) (start : Regs) (next : Bits 64)
+    → IsOrdinary start.user × UserMode config start.system × NothingPending start.hidden
+    → toNat next ≡ toNat start.rip + 2
+    → (r : Regs) × (r.systemFlags.tf ≡ false)
+      × IsSystemCall start r
+      × (exec
+            (Instr.far FarInstr.syscall)
+            (record { cpu = model; start = start })
+            (record start {
+              user = record start.user { rip = next; systemFlags.rf = false };
+              hidden.interruptShadow = InterruptShadow.none;
+            })
+          ≡ Prog.ret (tt, r))
+unfolding syscallContext HiddenRegs-initial Regs-withTracker Regs-cetControl Regs-inUserMode
+    flatCode64 flat nullDataSegments rflags Table.get Table.set BitVec.add BitVec.toNat BitVec.ofNat
+system_call config model start next (ordinary, user, quiet) is_next =
+    let fetched = record start {
+      rip = next;
+      systemFlags.rf = false;
+      interruptShadow = InterruptShadow.none;
+    } in
+    let (monitored, shadow_stack, tracker, runs) =
+      enters_kernel (record { cpu = model; start = start }) fetched (assumption only ordinary) user
+        λ i. record (quiet i) { interruptShadow = InterruptShadow.none } in
+    let returns : next ≡ BitVec.add start.rip (ofNat 64 2) =
+      BitVec.ext _ _ (omega only (is_next, BitVec.toNat_lt next)) in
+    let r = entered fetched monitored shadow_stack tracker in
+    (r, trap_flag_stays_clear fetched (~~~ start.fmask) ordinary.has_no_traps.0,
+      record {
+        leaves_user_mode = refl;
+        is_modeled = record {
+          system = refl;
+          hidden =
+              (λ i. record (quiet i) {
+                interruptShadow = InterruptShadow.none;
+                monitored = monitored;
+              },
+                refl);
+          entry = refl;
+          code = refl;
+          stack = refl;
+          «data» = ordinary.is_flat;
+          kept = refl;
+          flags = refl;
+          systemFlags = refl;
+        };
+        is_ordinary = assumption only ordinary;
+        flags = rflags fetched;
+        registers = λ i. record (registers_of start.user) {
+          rip = returns i;
+          gpr = Table.set (Table.set start.gpr Gpr.rcx (returns i)) Gpr.r11 (rflags fetched);
+          resumes = false;
+        };
+      },
+      runs)

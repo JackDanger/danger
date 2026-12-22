@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run through a span, for one order of its pair.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.types use
+    improve-decide-orders-Cell as Cell, improve-decide-orders-Effect as Effect,
+    improve-decide-orders-End as End, improve-decide-orders-Family as Family,
+    improve-decide-orders-Order as Order, improve-decide-orders-Pair as Pair
+from Rattle.flat_ir.specs.Meaning use
+    State, changed, computed, goes, is_float_value, jumping, move, test, value
+from Rattle.flat_ir.specs.Operators use is_wide, or_negated
+from Rattle.flat_ir.specs.Program use
+    IsShaped, Placement, Program, gives_value, is_jump_to, nothing, op_at, target
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Knowing use is_set_of
+from Rattle.flat_stages.specs.Building use Slides
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Orders
+
+abbrev pub swapped : Order → Order
+swapped Order.Less = Order.Greater
+swapped Order.Greater = Order.Less
+swapped other = other
+
+-- A NaN counts as both, as it does in the flags.
+abbrev pub is_below : Order → Bool
+is_below Order.Less = true
+is_below Order.Unordered = true
+is_below _ = false
+
+abbrev pub is_equal : Order → Bool
+is_equal Order.Equal = true
+is_equal Order.Unordered = true
+is_equal _ = false
+
+-- By half the number of the condition.
+abbrev pub answers : Family → (below equal : Bool) → List (Option Bool)
+answers Family.Unsigned below equal = [ none, some below, some equal, some (below || equal) ]
+answers Family.Signed below equal =
+    [ none, none, some equal, none, none, none, some below, some (below || equal) ]
+answers Family.Floats below equal =
+    [ none, some below, some equal, some (below || equal), none, some (below && equal) ]
+
+abbrev pub answer : Family → Order → (condition : ℕ) → Option Bool
+answer family order condition =
+    or_negated condition
+      (get_or (answers family (is_below order) (is_equal order)) (condition / 2) none)
+
+abbrev pub is_floats : Family → Bool
+is_floats Family.Floats = true
+is_floats _ = false
+
+-- ## Spans
+
+abbrev pub gives_word : Kind → Bool
+gives_word Kind.Get = true
+gives_word Kind.Address = true
+gives_word Kind.Alu = true
+gives_word Kind.Multiply = true
+gives_word Kind.Shift = true
+gives_word Kind.Extend = true
+gives_word Kind.Compare = true
+gives_word _ = false
+
+-- A function up to the end of a span.
+pub record Text : Type 0 where
+  pub op : (position : ℕ) → Op
+  pub is_float : (variable : ℕ) → Bool
+  pub start : ℕ
+  pub len : ℕ
+  pub pair : Pair
+
+abbrev pub bits_of : Op → ℕ
+bits_of op = op.c + 2 ^ 32 * op.d
+
+abbrev pub testing : (condition width left right : ℕ) → Op
+testing condition width left right = record nothing {
+  kind = Kind.Compare;
+  width = width;
+  x = condition;
+  a = left;
+  b = right;
+}
+
+-- By the distance from the start.
+abbrev pub Cells : Type 0
+Cells = ℕ → Cell
+
+abbrev pub cells_of : List Cell → Cells
+cells_of list index = get_or list index Cell.Empty
+
+mod _ (text : Text) where
+  abbrev pub end_of : ℕ
+  end_of = text.start + text.len
+
+  abbrev pub IsIn : (position : ℕ) → Type 0
+  IsIn position = (text.start ≤ position) × (position < end_of)
+
+  abbrev pub IsOut : (position : ℕ) → Type 0
+  IsOut position = (position < text.start) ⊎ (end_of ≤ position)
+
+  pub record IsShownBy (program : Program) : Type 0 where
+    pub ops : (position : ℕ) → position < end_of → op_at program position ≡ text.op position
+    pub floats : program.is_float ≡ text.is_float
+    pub fits : (0 < text.start) × (0 < text.len) × (end_of ≤ length program.ops)
+
+  pub record IsFloatConstant (op : Op) : Type 0 where
+    pub kind : (op.kind ≡ Kind.ToFloat) × (op.class ≡ 16) × (is_wide op.width ≡ true)
+    pub source : (0 < op.a) × ((text.op op.a).kind ≡ Kind.Constant) × ((text.op op.a).class ≤ 8)
+
+  abbrev pub float_of : Op → Word
+  float_of op = low_part op.width (plain (bits_of (text.op op.a))) unknown
+
+  -- What the last of the first `count` operations to set the variable has put in it.
+  unfoldable pub held_below : Cells → (variable count : ℕ) → Option ℕ
+  held_below _ _ zero = none
+  held_below cells variable (suc index) =
+      let earlier = held_below cells variable index in
+      elim (cells index) [
+        | Cell.Word bits ↦
+            cond (is_set_of variable (text.op (text.start + index))) (some bits) earlier
+        | _ ↦ earlier
+      ]
+
+  abbrev pub held : Cells → (variable : ℕ) → Option ℕ
+  held cells variable = held_below cells variable text.len
+
+  -- A program with this text is at the start of the span, and its pair is in this order.
+  pub record Run (order : Order) : Type 0 where
+    pub program : Program
+    pub placement : Placement
+    pub symbol : ℕ → ℕ
+    pub first : State
+    pub is_shaped : IsShaped program
+    pub is_shown : IsShownBy program
+    pub starts : (first.position ≡ text.start) × (first.gives_up ≡ false) × (first.outgoing ≡ [])
+    pub are_before : (text.pair.left < text.start) × (text.pair.right < text.start)
+    pub straight : (condition : ℕ) (it : Bool)
+        → answer text.pair.family order condition ≡ some it
+        → test program placement first
+            (testing condition text.pair.width text.pair.left text.pair.right)
+          ≡ some it
+    pub turned : (condition : ℕ) (it : Bool)
+        → answer text.pair.family (swapped order) condition ≡ some it
+        → test program placement first
+            (testing condition text.pair.width text.pair.right text.pair.left)
+          ≡ some it
+    pub constants : (own : ℕ)
+        → (own ≡ text.pair.left) ⊎ (own ≡ text.pair.right)
+        → IsFloatConstant (text.op own)
+        → value program placement first own ≡ some (float_of (text.op own))
+
+  mod _ {order : Order} (run : Run order) where
+    -- What the run has changed so far.
+    pub record Holds (cells : Cells) (now : State) : Type 0 where
+      pub flags :
+          (now.gives_up ≡ run.first.gives_up)
+          × (now.base ≡ run.first.base)
+          × (now.thread_pointer ≡ run.first.thread_pointer)
+          × (now.hidden ≡ run.first.hidden)
+          × (now.outgoing ≡ run.first.outgoing)
+          × (now.sent ≡ run.first.sent)
+      pub outside : (index : ℕ) → IsOut index → now.values index ≡ run.first.values index
+      pub words : (index bits : ℕ)
+          → cells index ≡ Cell.Word bits
+          → let op = text.op (text.start + index) in
+            (op.kind ≡ Kind.Set)
+            ⊎ (gives_value op.kind ≡ true) × (now.values (text.start + index) ≡ some (plain bits))
+      pub floats : (index : ℕ)
+          → cells index ≡ Cell.Float
+          → now.values (text.start + index) ≡ some (float_of (text.op (text.start + index)))
+      pub variables : (variable : ℕ)
+          → now.variables variable ≡ elim (held cells variable) [
+            | some bits ↦ plain bits
+            | none ↦ run.first.variables variable
+          ]
+
+    abbrev pub IsCleared : State → Type 0
+    IsCleared now = (text.op text.start).kind ≡ Kind.Branch → (key : ℕ) → now.incoming key ≡ none
+
+    pub record At (count : ℕ) (cells : Cells) (now : State) : Type 0 where
+      pub position : now.position ≡ text.start + count
+      pub holds : Holds cells now
+      pub rest : (index : ℕ) → count ≤ index → cells index ≡ Cell.Empty
+      pub is_cleared : 0 < count → IsCleared now
+
+    abbrev pub Exits : End → State → Type 0
+    Exits End.Falls last = last.position ≡ end_of
+    Exits (End.Leaves label) last =
+        (from : ℕ) × IsIn from
+        × (is_jump_to label (text.op from) ≡ true)
+        × (target run.program from label ≡ some last.position)
+    Exits (End.Stops _) _ = ⊥
+
+  mod _ (order : Order) (count : ℕ) (cells : Cells) where
+    -- It holds wherever the run has come this far.
+    abbrev pub Always : ((run : Run order) → State → Type 0) → Type 0
+    Always Fact = (run : Run order) (now : State) → At run count cells now → Fact run now
+
+    abbrev pub IsWord : (index bits : ℕ) → Type 0
+    IsWord index bits = Always λ run now.
+        (value run.program run.placement now index ≡ some (plain bits))
+        × (is_float_value run.program run.placement index ≡ false)
+        × (eqb index 0 ≡ false)
+
+    abbrev pub IsLike : (index own : ℕ) → Type 0
+    IsLike index own = Always λ run now.
+        (value run.program run.placement now index ≡ value run.program run.placement now own)
+        × (is_float_value run.program run.placement index
+            ≡ is_float_value run.program run.placement own)
+        × (eqb index 0 ≡ eqb own 0)
+
+    abbrev pub Answers : Op → Bool → Type 0
+    Answers op it = Always λ run now. test run.program run.placement now op ≡ some it
+
+    abbrev pub Computes : Op → (bits : ℕ) → Type 0
+    Computes op bits =
+        Always λ run now. computed run.program run.placement now run.symbol op ≡ some (plain bits)
+
+    -- What the next operation does.
+    abbrev pub Does : Effect → Type 0
+    Does (Effect.Gives cell) = Always λ run now.
+        (later : State) × (move run.program run.placement now run.symbol ≡ goes λ _. later)
+        × At run (suc count) (changed cells count cell) later
+    Does (Effect.Jumps label) =
+        (is_jump_to label (text.op (text.start + count)) ≡ true)
+        × Always λ run now.
+          some (move run.program run.placement now run.symbol)
+          ≡ jumping run.program run.placement now label
+    Does Effect.Unknown = Unit
+
+    abbrev pub IsReached : Type 0
+    IsReached =
+        (run : Run order)
+        → (now : State) × Slides run.program run.placement run.symbol run.first now
+          × At run count cells now
+
+  abbrev pub Finishes : Order → Cells → End → Type 0
+  Finishes order cells end =
+      (run : Run order)
+      → (last : State) × Slides run.program run.placement run.symbol run.first last
+        × Holds run cells last
+        × IsCleared run last
+        × Exits run end last

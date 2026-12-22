@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- AMX tiles. Writing a tile clears whatever lies outside its configured shape. Loads and stores
+-- go row by row and can resume. No access is checked for alignment. SDM 1 19.1, SDM 2A 2.10,
+-- ISE ch. 3.
+use X86.Arith.Matrix.{RowConversion-row, TileProduct-row, multipliable}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{gatherDefersFault, loadsReorder, storesReorder, tileStopsForInterrupt}
+use X86.Init.{
+  List, Nat, Option, [], addBits, addNat, eqBits, eqNat, mulBits, mulNat, none, some, subNat, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌,
+}
+use X86.Insn.ReadWrite.{AddrOrigin-value, RegImm-read, linearPart, locateRun}
+use X86.Insn.Simd.FloatEnv.{follows}
+use X86.Insn.Simd.MaskedMove.{attemptLanes, firstFault}
+use X86.Insn.Simd.VecOperand.{requireSimd, writeVec}
+use X86.Machine.Memory.{StoreKind}
+use X86.Msr.XsaveOffsets.{tileDataOnly}
+use X86.Sem.Access.{loadLinear, storeLinear, transfer}
+use X86.Sem.Fault.{checkXfd, gpIf, udIf}
+use X86.Sem.Physical.{DataMove, MoveOrder, MoveSource}
+use X86.Sem.Physical.Atomicity.{bytewise, ordinary}
+use X86.Sem.Progress.{commitProgress, suspendInstruction}
+use X86.Sem.Sem.{
+  Sem, anyUpTo, maybe, modifyRegs, pure, raise, regs, shows, showsIf, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Exception}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{Mxcsr}
+use X86.State.Tiles
+use X86.State.Tiles.{TReg, Tile, Tile-usable, Tiles, eqTReg}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.List
+use X86.Std.Sum
+use X86.Syntax.Operand.{AddrOrigin, Address, Encoding}
+use X86.Syntax.Simd.{Amx, TileAddress, TileProduct}
+use X86.Syntax.Simd.Amx.{
+  ldtilecfg, multiplyAdd, rowToVector, sttilecfg, tileloadd, tilerelease, tilestored, tilezero,
+}
+use X86.Syntax.Simd.TileProduct.{fp8, int8, tcmmimfp16ps, tcmmrlfp16ps, tdpbf16ps, tdpfp16ps}
+
+-- How a product reads the old result.
+unfoldable pub TileProduct-control : TileProduct → Sem Mxcsr
+TileProduct-control (fp8 _ _) = do
+  pure (if (← follows ChipResult.tileSumKeepsDenormal) then Mxcsr.initial else Mxcsr.flushing)
+TileProduct-control (int8 _ _) = pure Mxcsr.flushing
+TileProduct-control tdpbf16ps = pure Mxcsr.flushing
+TileProduct-control tdpfp16ps = pure Mxcsr.flushing
+TileProduct-control tcmmrlfp16ps = pure Mxcsr.flushing
+TileProduct-control tcmmimfp16ps = pure Mxcsr.flushing
+
+-- Tile data may be found disabled before or after the other checks.
+unfoldable pub useTileData : (checks : Sem Unit) → Sem Unit
+useTileData checks = do
+  when (Bits.subsetOf tileDataOnly (← regs).xfd) (maybe checks)
+  checkXfd tileDataOnly
+  checks
+
+unfoldable pub readTile : (t : TReg) → Sem Tile
+readTile t = do pure (Table.get (← regs).tiles.tile t)
+
+unfoldable pub setTiles : (f : Tiles → Tiles) → Sem Unit
+setTiles f = modifyRegs λ r. record r { tiles = f r.tiles }
+
+-- Replace the rows from `first` on with `rows` and then zeros.
+unfoldable pub writeRows : (t : TReg) (first : Nat) (rows : List (Bits 512)) → Sem Unit
+writeRows t first rows = do
+  let old = (← readTile t).row
+  setTiles λ s. Tiles.withRows s t (
+      Table.ofFn λ i.
+        if Bits.toNat i <ᵇ first
+        then Table.get old i
+        else List.getD rows (Bits.toNat i - first) (0 # 512))
+
+unfoldable pub setStartRow : (i : Nat) → Sem Unit
+setStartRow i = setTiles λ s. record s { startRow = Bits.ofNat 8 i }
+
+unfoldable pub TileAddress-row : (a : TileAddress) (i : Nat) → Sem Address
+TileAddress-row a i = do
+  let stride = AddrOrigin-value (← regs) (AddrOrigin.regs none a.stride)
+  pure (record {
+    seg = a.seg;
+    origin = AddrOrigin.regs a.base none;
+    disp = a.disp + Bits.ofNat 64 i * stride;
+    addressSize = a.addressSize;
+  })
+
+unfoldable pub loadBytes : (a : Address) (bytes : Nat) → Sem (Bits 512)
+loadBytes a bytes = do
+  pure (Bits.zext 512 (← loadLinear bytewise (← linearPart a 0 bytes read) (8 * bytes)))
+
+unfoldable pub storeBytes : (a : Address) (bytes : Nat) (x : Bits 512) → Sem Unit
+storeBytes a bytes x = do
+  storeLinear bytewise StoreKind.plain (← linearPart a 0 bytes write) (Bits.zext (8 * bytes) x)
+
+-- Stop before row `next`, for a fault or an interrupt.
+unfoldable pub suspendAt : (next : Nat) (leftover : Sem Unit) (fault : Option Exception) → Sem Unit
+suspendAt next leftover fault = do
+  setStartRow next
+  elim fault [ some e ↦ do commitProgress; leftover; raise e | none ↦ suspendInstruction ]
+
+-- `prepare` the remaining rows, or some of them, and `finish` those before the first fault,
+-- which after some progress may wait for the next attempt. `leftover` may do part of the faulting
+-- row.
+unfoldable pub forRows :
+    {α : Type 0} (t : Tile) (prepare : Nat → Sem α) (finish : Nat → List α → Sem Unit)
+    (leftover : Nat → Sem Unit)
+    → Sem Unit
+forRows t prepare finish leftover = do
+  let start = Bits.toNat (← regs).tiles.startRow
+  let rows = Bits.toNat t.rowCount
+  useTileData (udIf (! Tile-usable t || rows ≤ᵇ start))
+  stops ← showsIf tileStopsForInterrupt (start + 1 <ᵇ rows)
+  postponed ← anyUpTo (if stops then rows - start - 1 else 0)
+  results ← attemptLanes loadsReorder prepare (List.range' start (rows - start - postponed))
+  let ready =
+      List.filterMap (λ x. Sum.getRight? x.1) (List.takeWhile (λ x. Sum.isRight x.1) results)
+  finish start ready
+  let next = start + List.length ready
+  if next == rows then setStartRow 0 else do
+    waits ← showsIf gatherDefersFault (next != start)
+    suspendAt next (leftover next) (if waits then none else firstFault results)
+
+unfoldable pub storeRows : (moves : List (DataMove 512)) → Sem Unit
+storeRows moves = do
+  transfer ordinary StoreKind.plain
+      (if (← shows storesReorder) then MoveOrder.free else MoveOrder.inOrder) moves
+
+unfoldable pub run : Amx → Sem Unit
+run (ldtilecfg src) = do
+  x ← loadBytes src 64
+  let configures = Tiles.configures x
+  gpIf (! configures && Bits.lane x 8 0 != 0 # 8)
+  setTiles λ _. if configures then Tiles.withConfig Tiles.initial x else Tiles.initial
+run (sttilecfg dst) = do storeBytes dst 64 (Tiles.config (← regs).tiles)
+run tilerelease = setTiles λ _. Tiles.initial
+run (tilezero dst) = do
+  useTileData (udIf ((← readTile dst).rowCount == 0 # 8))
+  writeRows dst 0 []
+  setStartRow 0
+run (tileloadd _ dst src) = do
+  t ← readTile dst
+  forRows t (λ i. do loadBytes (← TileAddress-row src i) (Bits.toNat t.rowBytes)) (writeRows dst)
+      λ _. pure tt
+run (tilestored dst src) = do
+  t ← readTile src
+  let value : Nat → Bits 512 = λ i. Table.get t.row (Bits.ofNat 4 i)
+  forRows t
+      (λ i. do
+        pure (record {
+          src = MoveSource.value (value i);
+          dst = (← locateRun (← TileAddress-row dst i) 0 (Bits.toNat t.rowBytes) write);
+        }))
+      (λ _. storeRows)
+      λ i. do storeBytes (← TileAddress-row dst i) (Bits.toNat t.rowBytes) (value i)
+run (multiplyAdd product dst left right) = do  -- TDPBSSD TCMMRLFP16PS and so on
+  old ← readTile dst
+  a ← readTile left
+  b ← readTile right
+  let repeated = dst == left || dst == right || left == right
+  useTileData (udIf (repeated || ! multipliable old a b))
+  writeRows dst 0 (
+      List.map (TileProduct-row product (← TileProduct-control product) old a b)
+        (List.range (Bits.toNat old.rowCount)))
+  setStartRow 0
+run (rowToVector conversion dst src row) = do  -- TILEMOVROW TCVTROW
+  t ← readTile src
+  useTileData do
+    when (← regs).cr0.ts (maybe (raise Exception.deviceNotAvailable))
+    udIf (! Tile-usable t)
+    -- AVX-512 state is checked with the tile, so not by `Instr.unit`.
+    requireSimd Encoding.evex
+  writeVec Encoding.evex dst (RowConversion-row conversion t (Bits.field (← RegImm-read row) 0 4))
+  setStartRow 0

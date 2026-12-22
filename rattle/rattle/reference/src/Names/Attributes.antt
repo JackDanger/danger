@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An item's visibility and attributes.
+
+from Rattle.syntax.specs.Ast use Ast, Sort
+from RattleReference.Macros.Hygiene use unmarked
+from RattleReference.Names.Items use Id, Item, Visibility
+from RattleReference.Names.Outlines use Segment, is_just, lone, unqualified
+from RattleReference.Prelude use
+    Bool, List, Option, Result, String, Text, [], any, done, false, filter_map, invalid, is_empty,
+    length, list_of, map, maybe_of, none, pure, require, some, spells, take, text, try_flat_map,
+    try_map, unwrap_or, without, without_last, if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌,
+    ◌∷◌
+
+abbrev pub visibility_of : (address : List Id) → Ast Sort.visibility → Result Visibility
+visibility_of _ Ast.public = pure []
+visibility_of address (Ast.restricted path) =
+    if is_just (text "self") path then pure address
+    else if any (λ (it : Segment). spells "crate" it.name) (take 1 (unqualified path))
+    then pure (take (length (unqualified path)) address)
+    else if is_just (text "super") path && 1 < length address then pure (without_last address)
+    else invalid "no such visibility"
+visibility_of address _ = pure address
+
+-- A trait's members are as visible as it is.
+abbrev pub visibility_in : (parent : Item) → Ast Sort.visibility → Result Visibility
+visibility_in parent seen = elim parent.syntax [
+  | Ast.trait_item _ _ _ _ _ ↦ unwritten >> pure parent.visibility
+  | Ast.impl_item _ _ (Ast.some _) _ _ _ _ ↦ unwritten >> pure []
+  | _ ↦ visibility_of parent.address seen
+]
+  where
+    unwritten : Result Unit
+    unwritten = elim seen [ Ast.private ↦ done | _ ↦ invalid "a trait's member has no visibility" ]
+
+abbrev known_attributes : List String
+known_attributes = [ "derive", "allow", "deny", "deprecated", "doc", "expect", "forbid",
+    "non_exhaustive", "track_caller", "warn", "uses", "keyed_by", "targets", "edition", "no_std",
+    "tactic", "should_panic", "thread_local", "derive_where", "dialect", "new_thread", "unproved",
+    "cold", "must_use", "dyn_form", "macro_export", "macro_use", "may_dangle", "inline", "linear",
+    "never_panics", "partial", "repr", "total", "unconfined", "unsafe", "form_in", "ref_form",
+    "sized_form", "slice_form", "str_form", "tail_form", "tail_ref_form", "global_allocator" ]
+
+abbrev pub attributes_of : (in_core : Bool) → Ast Sort.attribute → Result (List (Text × Text))
+attributes_of in_core (Ast.attribute_named _ written value arguments) = do
+  let name = unmarked written
+  let known =
+      known_attributes
+      ++ (if in_core
+          then [ "default_in_dyn", "derived", "intrinsic", "lang", "long_tuples",
+              "never_zero", "system_call" ]
+          else [])
+  require (any (λ it. spells it name) known) "an unknown attribute"
+  let words : List Text = elim (maybe_of value) [
+    | some it ↦ [ word it ]
+    | none ↦ map word (list_of arguments)
+  ]
+  let alignments = if spells "repr" name then filter_map alignment (list_of arguments) else []
+  pure (
+      map (λ it. (name, it)) (if is_empty words then [ [] ] else words)
+      ++ map (λ it. (text "align", it)) alignments)
+  where
+    -- `#[repr(align(8))]` also gives the pair that `#[align = 8]` would.
+    alignment : Ast Sort.expr → Option Text
+    alignment (Ast.call (Ast.named path) (Ast.cons (Ast.literal token) Ast.nil)) =
+        if is_just (text "align") path then some token else none
+    alignment _ = none
+
+    word : Ast Sort.expr → Text
+    word (Ast.literal token) = without (◌== 0x22) token
+    word (Ast.named path) = unwrap_or (lone path) []
+    word _ = []
+attributes_of _ Ast.malformed = pure []
+
+-- Whether an impl marks one of its parameters `#[may_dangle]`.
+abbrev pub may_dangle : Item → Bool
+may_dangle this = elim this.syntax [
+  | Ast.impl_item generics _ _ _ _ _ _ ↦ any is_marked (list_of generics)
+  | _ ↦ false
+]
+  where
+    is_mark : Ast Sort.attribute → Bool
+    is_mark (Ast.attribute_named _ name _ _) = spells "may_dangle" (unmarked name)
+    is_mark _ = false
+
+    is_marked : Ast Sort.generic → Bool
+    is_marked (Ast.lifetime_parameter attributes _ _) = any is_mark (list_of attributes)
+    is_marked (Ast.type_parameter attributes _ _ _) = any is_mark (list_of attributes)
+    is_marked (Ast.const_parameter attributes _ _ _) = any is_mark (list_of attributes)
+    is_marked (Ast.level_parameter attributes _) = any is_mark (list_of attributes)
+    is_marked _ = false
+
+abbrev paths_among : Ast (Sort.many Sort.expr) → Result (List (Ast Sort.path))
+paths_among arguments =
+    try_map (list_of arguments) (elim [ Ast.named path ↦ pure path | _ ↦ invalid "not a path" ])
+
+-- The paths in `#[outer(inner(..))]`.
+abbrev paths_within : (outer inner : String) → Ast Sort.attribute → Result (List (Ast Sort.path))
+paths_within outer inner = elim [
+  | Ast.attribute_named _ name _ (Ast.cons (Ast.call (Ast.named path) arguments) Ast.nil) ↦
+      if spells outer (unmarked name) && is_just (text inner) path
+      then paths_among arguments
+      else pure []
+  | _ ↦ pure []
+]
+
+abbrev pub uses_in : Ast Sort.attribute → Result (List (Ast Sort.path))
+uses_in (Ast.attribute_named is_inner name value arguments) =
+    if spells "uses" (unmarked name)
+    then paths_among arguments
+    else paths_within "thread_local" "uses" (Ast.attribute_named is_inner name value arguments)
+uses_in Ast.malformed = pure []
+
+abbrev pub defined_in : List (Ast Sort.attribute) → Result (Option (Ast Sort.path))
+defined_in attributes = try_flat_map attributes (paths_within "unsafe" "defines") >>= elim [
+  | [] ↦ pure none
+  | [ path ] ↦ pure (some path)
+  | _ ↦ invalid "an item defines only one other"
+]

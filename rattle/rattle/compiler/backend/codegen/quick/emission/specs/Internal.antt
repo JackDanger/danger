@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant between a program's state and the processor's.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.flat_ir.specs.Meaning use State, meaning, number
+from Rattle.flat_ir.specs.Operators use x86_floats
+from Rattle.flat_ir.specs.Program use names_of, op_at
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_machine.specs.Internal.Selected use
+    EndsWith, IsAimedAt, IsCopied, IsRun, IsSelected, joined, pick, prologue
+from Rattle.flat_machine.specs.Internal.Shows use Setup, Shows, Waiting, depth, settled
+from Rattle.flat_machine.specs.Lines use Behaves, Line, entry, here
+from Rattle.o3_bytes.specs.Behaves use IsShown
+from Rattle.o3_interface.specs.Boundary use IsAtEntry
+from Rattle.o3_interface.specs.Compiled use X86, host_of, scene_of
+from Rattle.o3_interface.specs.Emitted use Performs
+use Rattle.o3_interface.specs.Frame as Stack
+from Rattle.o3_interface.specs.Frame use
+    AvoidsSpills, Frame, IsSane, Scene, frame_at, limit_of, space
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.wide_run.specs.Run use Bytes, Fun
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Internal use core_of
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Options use is_some
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use at
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- One call of code that is loaded.
+pub record Call : Type 1 where
+  pub setup : Setup
+  pub lines : List Line
+  pub selected : IsSelected setup lines
+  pub linked : Linked
+  pub x86 : X86 linked
+  pub entry : ℕ
+  pub behaves : Behaves x86 entry lines
+  pub start : Cpu Registers
+
+mod _ (it : Call) where
+  abbrev pub function : Fun
+  function = meaning it.setup.program it.setup.placement
+
+  abbrev pub scene : Scene
+  scene = scene_of (host_of it.x86) (names_of it.setup.program) x86_floats it.entry 0 function
+
+  abbrev pub entry_core : Core
+  entry_core = core_of it.start
+
+  abbrev pub body_rsp : ℕ
+  body_rsp = entry_core.gpr 4 - depth it.setup
+
+  abbrev pub frame : Frame scene
+  frame = frame_at scene it.start (body_rsp + it.setup.layout.first)
+
+  -- The index of the first line of this position.
+  abbrev pub line_of : (position : ℕ) → ℕ
+  line_of position = length (prologue it.setup) + length (joined it.setup it.selected.own position)
+
+  -- What the body leaves alone.
+  pub record IsOpen (core : Core) : Type 0 where
+    pub entered : IsAtEntry frame
+    pub sane : IsSane it.x86.setting it.start.bytes
+    pub has_rsp : (core.gpr 4 ≡ body_rsp) × (body_rsp + depth it.setup ≡ entry_core.gpr 4)
+    pub is_above_limit :
+        it.setup.layout.is_framed ≡ true
+        → it.setup.layout.checks_late ≡ false
+        → limit_of it.x86.setting ≤ body_rsp
+    pub reserved : (core.gpr 14 ≡ entry_core.gpr 14) × (core.gpr 15 ≡ entry_core.gpr 15)
+    pub has_return_address :
+        load_bytes core.mem 8 (entry_core.gpr 4) ≡ load_bytes it.start.bytes 8 (entry_core.gpr 4)
+    pub has_saved : (index register : ℕ)
+        → get_elem? it.setup.layout.saved index ≡ some register
+        → load_bytes core.mem 8 (entry_core.gpr 4 - 8 - 8 * index) ≡ entry_core.gpr register
+    pub keeps_others : (register : ℕ)
+        → IsIn register [ 3, 5, 12, 13 ]
+        → IsIn register it.setup.layout.saved ⊎ (core.gpr register ≡ entry_core.gpr register)
+
+  pub record IsAtLine (line : ℕ) (waiting : Waiting) (now : State) (cpu : Cpu Registers)
+      : Type 0 where
+    pub core : Core
+    pub is_shown :
+        IsShown it.x86.machine it.x86.setting.image (at (it.behaves.address line) core) cpu
+    pub is_open : IsOpen core
+    pub shows : Shows it.setup waiting core now
+
+  -- What a jump from here, or from further on, finds at these labels.
+  abbrev pub AreEntered : (from : ℕ) (labels : List ℕ) → Type 0
+  AreEntered from labels =
+      (to label : ℕ)
+      → IsIn label labels
+      → IsAimedAt it.setup from label to
+      → EndsWith it.setup (it.selected.own to) [ here label ] (λ _. Unit)
+        × (it.selected.is_reached (suc to) ≡ true)
+        × (it.selected.waiting (suc to) ≡ settled)
+
+  -- The code has picked an entry of a table, and the program has yet to find its test.
+  pub record Coasts (now : State) (cpu : Cpu Registers) : Type 0 where
+    pub value : ℕ
+    pub width : ℕ
+    pub key : ℕ
+    pub labels : List ℕ
+    pub is_run : IsRun it.setup value width now.position key labels
+    pub n : ℕ
+    pub has_number : number it.setup.program it.setup.placement now width value ≡ some n
+    pub head : ℕ
+    pub are_entered : (head < now.position) × AreEntered head labels
+    pub is_quiet : (now.sent ≡ none) × (now.outgoing ≡ []) × (now.incoming ≡ λ _. none)
+    pub line : ℕ
+    pub are_at : (i : ℕ)
+        → i < length (map entry labels)
+        → get_elem? it.lines (line + i) ≡ get_elem? (map entry labels) i
+    pub is_at : IsAtLine (line + pick n key (length labels - 1)) settled now cpu
+
+  pub data Stage (now : State) (cpu : Cpu Registers) : Type 0 where
+    starting :
+        (it.selected.is_reached now.position ≡ true) × (now.sent ≡ none)
+        → IsAtLine (line_of now.position) (it.selected.waiting now.position) now cpu
+        → Stage now cpu
+    landing :
+        ((op_at it.setup.program now.position).kind ≡ Kind.Label)
+          ⊎ ((op_at it.setup.program now.position).kind ≡ Kind.Loop)
+        → (it.selected.is_reached (suc now.position) ≡ true)
+          × (it.selected.waiting (suc now.position) ≡ settled)
+          × (now.sent ≡ none)
+        → IsAtLine (line_of (suc now.position)) settled now cpu
+        → Stage now cpu
+    coasting : Coasts now cpu → Stage now cpu
+    stopped : (length it.setup.program.ops ≤ now.position) × (now.gives_up ≡ false) → Stage now cpu
+    stuck :
+        ((op_at it.setup.program now.position).kind ≡ Kind.Unreachable) × (now.gives_up ≡ false)
+        → Stage now cpu
+
+  -- The program has gone back to a loop's head, and the code runs a copy of its lines.
+  pub record Copies (rank : ℕ) (now : State) (cpu : Cpu Registers) : Type 0 where
+    pub from : ℕ
+    pub left : ℕ
+    pub before : Waiting
+    pub lines : List Line
+    pub is_copied : IsCopied it.setup from left now.position before lines
+    pub is_ranked : left ≤ rank
+    pub is_reached :
+        ((op_at it.setup.program now.position).kind ≡ Kind.Loop)
+          × (it.selected.is_reached (suc now.position) ≡ true)
+        ⊎ (it.selected.is_reached now.position ≡ true)
+    pub has_not_sent : now.sent ≡ none
+    pub line : ℕ
+    pub is_late : (from < length it.setup.program.ops) × (line_of from ≤ line)
+    pub are_at : (i : ℕ) → i < length lines → get_elem? it.lines (line + i) ≡ get_elem? lines i
+    pub is_at : IsAtLine line before now cpu
+
+  -- `Midway` is for the states in which `sent` is set.
+  mod _ (Midway : State → Cpu Registers → Type 0) where
+    abbrev pub Holds : (rank : ℕ) → State → Bytes → Cpu Registers → Type 0
+    Holds rank now bytes cpu =
+        Stack.Shows frame bytes cpu
+        × ((2 * (length it.setup.program.ops - now.position) + 40 ≤ rank) × Stage now cpu
+            ⊎ (2 * (length it.setup.program.ops - now.position) + 40 ≤ rank + 1)
+              × (is_some now.sent ≡ true)
+              × Midway now cpu
+            ⊎ Copies rank now cpu)
+
+    abbrev pub Acts : (rank : ℕ) → State → Held → Bytes → Cpu Registers → Type 0
+    Acts rank now held bytes cpu =
+        Performs frame function Holds rank held bytes cpu
+          (function.act now (memory_of (space frame) held bytes))
+
+  abbrev pub Never : State → Cpu Registers → Type 0
+  Never _ _ = ⊥
+
+  -- The words are settled, and the rest of the operation's lines do what is left of it.
+  abbrev pub Midway : State → Cpu Registers → Type 0
+  Midway now cpu =
+      (rank : ℕ) (held : Held) (bytes : Bytes)
+      → AvoidsSpills frame held
+      → Stack.Shows frame bytes cpu
+      → 2 * (length it.setup.program.ops - now.position) + 40 ≤ rank + 1
+      → Acts Never rank now held bytes cpu
+
+  pub record IsStarting (rank : ℕ) (now : State) (bytes : Bytes) (cpu : Cpu Registers)
+      : Type 0 where
+    pub is_inside : now.position < length it.setup.program.ops
+    pub is_reached : it.selected.is_reached now.position ≡ true
+    pub has_not_sent : now.sent ≡ none
+    pub is_ranked : 2 * (length it.setup.program.ops - now.position) + 40 ≤ rank
+    pub shows : Stack.Shows frame bytes cpu
+    pub is_at : IsAtLine (line_of now.position) (it.selected.waiting now.position) now cpu
+
+  -- The operation's lines do its step.
+  abbrev pub StepsFrom : State → Type 0
+  StepsFrom now =
+      (rank : ℕ) (held : Held) (bytes : Bytes) (cpu : Cpu Registers)
+      → AvoidsSpills frame held
+      → IsStarting rank now bytes cpu
+      → Acts Midway rank now held bytes cpu

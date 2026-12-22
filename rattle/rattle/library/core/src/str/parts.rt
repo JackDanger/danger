@@ -1,0 +1,381 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! More ways to cut a text into parts.
+
+pub(super) mod reverse;
+
+use crate::iter::FusedIterator;
+use crate::marker::Model;
+use super::pattern::Pattern;
+use super::split::count_parts;
+use super::{Matches, RefStr, Split};
+
+impl<'a> RefStr<'a> {
+    pub fn match_indices<P: Pattern>(self, pattern: P) -> MatchIndices<'a, P>
+        ensures { (result.search ≡ specs.split.searching self.now pattern) × (result.end ≡ length self.now) }
+    {
+        MatchIndices { matches: self.matches(pattern), end: self.len() }
+    }
+
+    pub fn rsplit<P: Pattern>(self, pattern: P) -> RSplit<'a, P>
+        ensures { result ≡ Some (specs.split.searching self.now pattern) }
+    {
+        RSplit { rest: Some(self), pattern, was_empty: false }
+    }
+
+    /// These two give at most `count` parts, the last of which is all that is left.
+    pub fn splitn<P: Pattern>(self, count: usize, pattern: P) -> SplitN<'a, P>
+        ensures { (result.parts ≡ Some (specs.split.searching self.now pattern)) × (result.count ≡ count) }
+    {
+        SplitN { parts: self.split(pattern), count }
+    }
+
+    pub fn rsplitn<P: Pattern>(self, count: usize, pattern: P) -> RSplitN<'a, P>
+        ensures { (result.parts ≡ Some (specs.split.searching self.now pattern)) × (result.count ≡ count) }
+    {
+        RSplitN { parts: self.rsplit(pattern), count }
+    }
+
+    /// It leaves out a last part that is empty.
+    pub fn split_terminator<P: Pattern>(self, pattern: P) -> SplitTerminator<'a, P>
+        ensures { (result.parts ≡ Some (specs.split.searching self.now pattern)) × (result.has_last ≡ true) }
+    {
+        SplitTerminator { parts: self.split(pattern), has_last: true }
+    }
+
+    /// The same, but each part keeps the match that ends it.
+    pub fn split_inclusive<P: Pattern>(self, pattern: P) -> SplitInclusive<'a, P>
+        ensures { result ≡ specs.split.searching self.now pattern }
+    {
+        SplitInclusive { matches: self.matches(pattern) }
+    }
+
+    #[inline]
+    pub fn split_ascii_whitespace(self) -> SplitAsciiWhitespace<'a>
+        ensures { result ≡ self.now }
+    {
+        SplitAsciiWhitespace { rest: self }
+    }
+
+    #[inline]
+    pub fn split_at_checked(self, middle: usize) -> Option<(&'a str, &'a str)>
+        ensures {
+            elim result [
+              | Some parts ↦ specs.str.IsBoundary self.now middle
+                  × (parts.0.now ≡ take middle self.now)
+                  × (parts.1.now ≡ drop middle self.now)
+              | None ↦ ¬ (specs.str.IsBoundary self.now middle)
+            ]
+        }
+    {
+        if self.is_char_boundary(middle) { Some(self.cut_at(middle)) } else { None }
+    }
+}
+
+#[derive(Drop)]
+pub struct MatchIndices<'a, P> {
+    matches: Matches<'a, P>,
+    /// The position of the end of what is left.
+    end: usize,
+    ghost is_within: { length matches.rest ≤ end },
+}
+
+impl<'a, P> Model for MatchIndices<'a, P> {
+    ghost Value = { specs.split.Placed P };
+    ghost MatchIndices = { λ matches end. record { search = matches; end = end } };
+}
+
+impl<'a, P: Clone> Clone for MatchIndices<'a, P> {
+    ghost is_clone = {
+        λ original clone. P-Clone.is_clone original.search.pattern clone.search.pattern
+            × (clone.search.rest ≡ original.search.rest)
+            × (clone.search.skipped ≡ original.search.skipped)
+            × (clone.end ≡ original.end)
+    };
+
+    fn clone(&self) -> Self {
+        let (rest, skipped) = (self.matches.rest, self.matches.skipped);
+        MatchIndices { matches: Matches { rest, pattern: self.matches.pattern.clone(), skipped }, end: self.end }
+    }
+}
+
+impl<'a, P: Pattern> Iterator for MatchIndices<'a, P> {
+    type Item = (usize, &'a str);
+
+    ghost next_gives = {
+        specs.iter.Lifted (specs.split.YieldsFirstPlaced
+            (specs.split.Onward (specs.split.FindsFirst P-Pattern.prefix_gives P-Pattern.suffix_gives)))
+    };
+    ghost remaining = {
+        specs.text_left.first_placed
+            (specs.text_left.first_advances P-Pattern.prefix_gives P-Pattern.suffix_gives)
+    };
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let Some(found) = self.matches.take_first() else {
+            self.matches.rest = "";
+            return None;
+        };
+        Some((self.end - found.after.len() - found.text.len(), found.text))
+    }
+
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        count_parts!(self)
+    }
+}
+
+impl<'a, P: Pattern> FusedIterator for MatchIndices<'a, P> {}
+
+#[derive(Clone, Drop)]
+pub struct RSplit<'a, P> {
+    rest: Option<&'a str>,
+    pattern: P,
+    /// Whether the latest match was, in which case the next search mustn't find it again.
+    was_empty: bool,
+}
+
+impl<'a, P> Model for RSplit<'a, P> {
+    ghost Value = { specs.split.Splitting P };
+    ghost RSplit = { λ rest pattern was_empty. specs.split.from_end rest pattern was_empty };
+}
+
+impl<'a, P: Pattern> Iterator for RSplit<'a, P> {
+    type Item = &'a str;
+
+    ghost next_gives = {
+        specs.iter.Lifted (specs.split.YieldsPart
+            (specs.split.Onward (specs.split.FindsLast P-Pattern.prefix_gives P-Pattern.suffix_gives)))
+    };
+    ghost remaining = {
+        specs.text_left.splitting
+            (specs.text_left.last_advances P-Pattern.prefix_gives P-Pattern.suffix_gives)
+    };
+
+    fn next(&mut self) -> Option<&'a str> {
+        let text = self.rest.take()?;
+        let Some(found) = text.last_match_skipping(&mut self.pattern, self.was_empty) else {
+            return Some(text);
+        };
+        self.rest = Some(found.before);
+        self.was_empty = found.text.is_empty();
+        Some(found.after)
+    }
+
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        count_parts!(self)
+    }
+}
+
+impl<'a, P: Pattern> FusedIterator for RSplit<'a, P> {}
+
+#[derive(Clone, Drop)]
+pub struct SplitN<'a, P> {
+    parts: Split<'a, P>,
+    count: usize,
+}
+
+impl<'a, P> Model for SplitN<'a, P> {
+    ghost Value = { specs.split.Limited P };
+    ghost SplitN = { λ parts count. record { parts = parts; count = count } };
+}
+
+impl<'a, P: Pattern> Iterator for SplitN<'a, P> {
+    type Item = &'a str;
+
+    ghost next_gives = {
+        specs.iter.Lifted (specs.split.YieldsLimited
+            (specs.split.Onward (specs.split.FindsFirst P-Pattern.prefix_gives P-Pattern.suffix_gives)))
+    };
+    ghost remaining = {
+        specs.text_left.limited
+            (specs.text_left.first_advances P-Pattern.prefix_gives P-Pattern.suffix_gives)
+    };
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.count == 0 {
+            return None;
+        }
+        self.count -= 1;
+        if self.count == 0 { self.parts.take_rest() } else { self.parts.next() }
+    }
+
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        count_parts!(self)
+    }
+}
+
+impl<'a, P: Pattern> FusedIterator for SplitN<'a, P> {}
+
+#[derive(Clone, Drop)]
+pub struct RSplitN<'a, P> {
+    parts: RSplit<'a, P>,
+    count: usize,
+}
+
+impl<'a, P> Model for RSplitN<'a, P> {
+    ghost Value = { specs.split.Limited P };
+    ghost RSplitN = { λ parts count. record { parts = parts; count = count } };
+}
+
+impl<'a, P: Pattern> Iterator for RSplitN<'a, P> {
+    type Item = &'a str;
+
+    ghost next_gives = {
+        specs.iter.Lifted (specs.split.YieldsLimited
+            (specs.split.Onward (specs.split.FindsLast P-Pattern.prefix_gives P-Pattern.suffix_gives)))
+    };
+    ghost remaining = {
+        specs.text_left.limited
+            (specs.text_left.last_advances P-Pattern.prefix_gives P-Pattern.suffix_gives)
+    };
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.count == 0 {
+            return None;
+        }
+        self.count -= 1;
+        if self.count == 0 { self.parts.rest.take() } else { self.parts.next() }
+    }
+
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        count_parts!(self)
+    }
+}
+
+impl<'a, P: Pattern> FusedIterator for RSplitN<'a, P> {}
+
+#[derive(Clone, Drop)]
+pub struct SplitTerminator<'a, P> {
+    parts: Split<'a, P>,
+    /// Whether the text's last part is still to come.
+    has_last: bool,
+}
+
+impl<'a, P> Model for SplitTerminator<'a, P> {
+    ghost Value = { specs.split.Terminated P };
+    ghost SplitTerminator = { λ parts has_last. record { parts = parts; has_last = has_last } };
+}
+
+impl<'a, P: Pattern> Iterator for SplitTerminator<'a, P> {
+    type Item = &'a str;
+
+    ghost next_gives = {
+        specs.iter.Lifted (specs.split.YieldsTowardLast
+            (specs.split.Onward (specs.split.FindsFirst P-Pattern.prefix_gives P-Pattern.suffix_gives)))
+    };
+    ghost remaining = {
+        specs.text_left.toward_last
+            (specs.text_left.first_advances P-Pattern.prefix_gives P-Pattern.suffix_gives)
+    };
+
+    fn next(&mut self) -> Option<&'a str> {
+        let part = self.parts.next()?;
+        if part.is_empty() && self.has_last && self.parts.rest().is_none() { None } else { Some(part) }
+    }
+
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        count_parts!(self)
+    }
+}
+
+impl<'a, P: Pattern> FusedIterator for SplitTerminator<'a, P> {}
+
+#[derive(Clone, Drop)]
+pub struct SplitInclusive<'a, P> {
+    matches: Matches<'a, P>,
+}
+
+impl<'a, P> Model for SplitInclusive<'a, P> {
+    ghost Value = { specs.split.Searching P };
+    ghost SplitInclusive = { λ matches. matches };
+}
+
+impl<'a, P: Pattern> Iterator for SplitInclusive<'a, P> {
+    type Item = &'a str;
+
+    ghost next_gives = {
+        specs.iter.Lifted (specs.split.YieldsFirstInclusive
+            (specs.split.Onward (specs.split.FindsFirst P-Pattern.prefix_gives P-Pattern.suffix_gives)))
+    };
+    ghost remaining = {
+        specs.text_left.first_inclusive
+            (specs.text_left.first_advances P-Pattern.prefix_gives P-Pattern.suffix_gives)
+    };
+
+    fn next(&mut self) -> Option<&'a str> {
+        let text = self.matches.rest;
+        if let Some(found) = self.matches.take_first() {
+            return Some(text.cut_back(found.after.len()).0);
+        }
+        self.matches.rest = "";
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        count_parts!(self)
+    }
+}
+
+impl<'a, P: Pattern> FusedIterator for SplitInclusive<'a, P> {}
+
+/// A contract sees the bytes that are left.
+#[derive(Clone, Drop)]
+pub struct SplitAsciiWhitespace<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Model for SplitAsciiWhitespace<'a> {
+    ghost Value = { List ℕ };
+    ghost SplitAsciiWhitespace = { λ rest. rest.now };
+}
+
+impl<'a> Iterator for SplitAsciiWhitespace<'a> {
+    type Item = &'a str;
+
+    ghost next_gives = { specs.iter.Lifted (specs.whitespace.YieldsFirstWord specs.char.is_ascii_whitespace) };
+    ghost remaining = { specs.text_left.first_words specs.char.is_ascii_whitespace };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let (word, rest) = self.rest.split_first_word(true);
+        self.rest = rest;
+        word
+    }
+
+    fn count(mut self) -> usize {
+        count_parts!(self)
+    }
+}
+
+impl<'a> FusedIterator for SplitAsciiWhitespace<'a> {}
+
+impl<'a> DoubleEndedIterator for SplitAsciiWhitespace<'a> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.whitespace.YieldsLastWord specs.char.is_ascii_whitespace) };
+    ghost remaining_back = { specs.text_left.last_words specs.char.is_ascii_whitespace };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        let (word, rest) = self.rest.split_last_word(true);
+        self.rest = rest;
+        word
+    }
+}

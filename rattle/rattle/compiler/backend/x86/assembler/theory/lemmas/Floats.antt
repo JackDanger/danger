@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- x86's float instructions give what IEEE 754 says, with some NaN for a NaN.
+
+from Prim.Native.Nat use compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use
+    HasFloat, float_in, float_operation, float_part, format_of, other_precision, truncated_word
+from Rattle.assembler.types use
+    Double, Single, TiesEven, TowardNegative, TowardPositive, TowardZero,
+    instruction-FloatOp as FloatOp, instruction-Precision as Precision
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembler_theory.specs.Translation use to_float, to_float_op, to_rounding
+from Rattle.machine.specs.Floats use unary
+from Rattle.machine.specs.Sizes use format
+from Rattle.x64.specs.Floats use arith, fused, in_lanes, of_int, to_format, to_int
+from Rattle.x64_theory.specs.Lemmas.Floats use
+    Word, float_lane-lt, float_lane_is, fused-lt, fused_is, of_int-lt, of_int_is, on_lane, on_three,
+    to_format-lt, to_format_is, to_int_is
+use RattleIeee.Arithmetic
+from RattleIeee.Arithmetic use add, div, mul, mul_add, round_with, sqrt, sub, ties_even, to_whole
+use RattleIeee.Bits as FloatBits
+from RattleIeee.Bits use hid, nan_bits, of_bits, ones, to_bits, top
+use RattleIeee.Convert
+from RattleIeee.Convert use of_int as X-of_int, rounded as X-rounded, to_signed
+use RattleIeee.Float as Ieee
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, down, emax, fin, inf, is_nan as X-is_nan, low, nan, neg,
+    prec, up
+from RattleIeee.Round use nearest, odd, round, size, units
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLemmas.Floats use convert, convert_value, from_int, other_format, quieted
+from RattleLemmas.Proofs.Floats use nan_bits_by_magnitude
+from RattleLemmas.Widths use to_ℤ, w64, width_of
+from RattleLemmas.Words use replace_low, truncate
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from RattleX86Floats.Results use result_bits, truncate_value, unless_nan
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, or-true, true, ◌||◌
+from std.Path use ap, refl, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev pub x86_format : Precision → Format
+x86_format p = format (to_float p)
+
+-- The float in a vector register's low bits.
+abbrev pub lane : Precision → (vector : ℕ) → ℕ
+lane p vector = truncate (width_of (x86_format p)) vector
+
+pub lane-lt : (p : Precision) (vector : ℕ) → Word (x86_format p) (lane p vector)
+lane-lt Single _ = omega
+lane-lt Double _ = omega
+
+pub float_part-eq : (p : Precision) (vector : ℕ) → float_part p (vector % 2 ^ 64) ≡ lane p vector
+float_part-eq Single _ = omega
+float_part-eq Double _ = refl
+
+format_of-eq : (p : Precision) → format_of p ≡ x86_format p
+format_of-eq Single = refl
+format_of-eq Double = refl
+
+abbrev pub value_in : Precision → (vector : ℕ) → Float
+value_in p vector = of_bits (x86_format p) (lane p vector)
+
+pub float_in-eq : (p : Precision) (vector : ℕ) → float_in p (vector % 2 ^ 64) ≡ value_in p vector
+float_in-eq Single vector = ap (FloatBits.of_bits Ieee.binary32) (float_part-eq Single vector)
+float_in-eq Double vector = refl
+
+-- ## NaNs
+
+pub record Spells (f : Format) (bits : ℕ) (x : Float) : Type 0 where
+  pub if_nan : X-is_nan x ≡ true → nan_bits f bits ≡ true
+  pub if_number : X-is_nan x ≡ false → bits ≡ to_bits f x
+
+pub spells_result : (f : Format) (x : Float) → Spells f (result_bits f x) x
+unfolding result_bits nan_bits
+spells_result binary32 x = record {
+  if_nan = λ is_nan. rw is_nan;
+  if_number = λ is_number. rw is_number;
+}
+spells_result binary64 x = record {
+  if_nan = λ is_nan. rw is_nan;
+  if_number = λ is_number. rw is_number;
+}
+
+quiet_is_nan : (f : Format) (a : ℕ) → ones f * hid f ≤ a % top f → nan_bits f (quieted f a) ≡ true
+quiet_is_nan binary32 a is_special = nan_bits_by_magnitude binary32 (quieted binary32 a) ∙ grind_qf
+quiet_is_nan binary64 a is_special = nan_bits_by_magnitude binary64 (quieted binary64 a) ∙ grind_qf
+
+-- x86 passes on an operand that is a NaN.
+pub spells_passed : (f : Format) (a bits : ℕ) (x : Float)
+    → (X-is_nan (of_bits f a) ≡ true → X-is_nan x ≡ true)
+    → Spells f bits x
+    → Spells f (unless_nan f a bits) x
+spells_passed f a bits x spreads spells =
+    by_cases (nan_bits f a)
+      (λ is_nan. rw is_nan (record {
+        if_nan = λ _. quiet_is_nan f a (below (sym (nan_bits_by_magnitude f a) ∙ is_nan));
+        if_number =
+            λ is_number. absurd (cc only (is_number, spreads (sym (nan_bits_is f a) ∙ is_nan)));
+      }))
+      λ is_number. rw is_number spells
+  where
+    below : {m n : ℕ} → ltb m n ≡ true → m ≤ n
+    below passes = grind_qf only passes
+
+abbrev pub Spreads : (Float → Float → Float) → Type 0
+Spreads op = (x y : Float) → X-is_nan x || X-is_nan y ≡ true → X-is_nan (op x y) ≡ true
+
+pub add_spreads : (f : Format) → Spreads (add f)
+unfolding add X-is_nan
+add_spreads f (nan _ _ _) _ _ = refl
+add_spreads f _ (nan _ _ _) _ = refl
+add_spreads f _ _ has_nan = absurd (cc only has_nan)
+
+pub sub_spreads : (f : Format) → Spreads (sub f)
+unfolding sub X-is_nan add neg
+sub_spreads f (nan _ _ _) _ _ = refl
+sub_spreads f _ (nan _ _ _) _ = refl
+sub_spreads f _ _ has_nan = absurd (cc only has_nan)
+
+pub mul_spreads : (f : Format) → Spreads (mul f)
+unfolding mul X-is_nan
+mul_spreads f (nan _ _ _) _ _ = refl
+mul_spreads f _ (nan _ _ _) _ = refl
+mul_spreads f _ _ has_nan = absurd (cc only has_nan)
+
+pub div_spreads : (f : Format) → Spreads (div f)
+unfolding div X-is_nan
+div_spreads f (nan _ _ _) _ _ = refl
+div_spreads f _ (nan _ _ _) _ = refl
+div_spreads f _ _ has_nan = absurd (cc only has_nan)
+
+pub spells_binary : (f : Format) (op : Float → Float → Float) (a b : ℕ)
+    → Spreads op
+    → let x = op (of_bits f a) (of_bits f b) in
+      Spells f (unless_nan f a (unless_nan f b (result_bits f x))) x
+spells_binary f op a b spreads =
+    spells_passed f a _ _ (λ is_nan. spreads _ _ (grind_qf only is_nan))
+      (spells_passed f b _ _ (λ is_nan. spreads _ _ (grind_qf only is_nan)) (spells_result f _))
+
+spells_unary : (f : Format) (op : Float → Float) (a : ℕ)
+    → ((sign is_quiet : Bool) (payload : ℕ) → X-is_nan (op (nan sign is_quiet payload)) ≡ true)
+    → Spells f (unless_nan f a (result_bits f (op (of_bits f a)))) (op (of_bits f a))
+unfolding X-is_nan
+spells_unary f op a on_nan = spells_passed f a _ _ (spreads (of_bits f a)) (spells_result f _)
+  where
+    spreads : (x : Float) → X-is_nan x ≡ true → X-is_nan (op x) ≡ true
+    spreads (nan sign is_quiet payload) _ = on_nan sign is_quiet payload
+    spreads _ is_nan = absurd (cc only is_nan)
+
+pub mul_add_spreads : (f : Format) (x y z : Float)
+    → X-is_nan x || X-is_nan y || X-is_nan z ≡ true
+    → X-is_nan (mul_add f x y z) ≡ true
+unfolding mul_add mul add X-is_nan
+mul_add_spreads f (nan _ _ _) _ _ _ = refl
+mul_add_spreads f _ (nan _ _ _) _ _ = refl
+mul_add_spreads f (fin _ _ _) (fin _ _ _) (nan _ _ _) _ = refl
+mul_add_spreads f x y (nan sign is_quiet payload) _ =
+    add_spreads f (mul f x y) (nan sign is_quiet payload) (or-true (X-is_nan (mul f x y)))
+mul_add_spreads f _ _ _ has_nan = absurd (cc only has_nan)
+
+round_is_number : (f : Format) (s : Bool) (num den : ℕ) → X-is_nan (round f s num den) ≡ false
+unfolding round units odd X-is_nan
+round_is_number f s num den =
+    let n = num * 2 ^ low f in
+    let k = size (n / den) - prec f in
+    let q = nearest (n / (den * 2 ^ k)) (compare (n % (den * 2 ^ k) * 2) (den * 2 ^ k)) in
+    by_size (ltb (q * 2 ^ k) (2 ^ (low f + suc (emax f)))) q k
+  where
+    by_size : (fits : Bool) (q k : ℕ)
+        → X-is_nan (cond fits (odd (suc (prec f)) s q k (low f)) (inf s)) ≡ false
+    by_size true zero _ = refl
+    by_size _ _ _ = refl
+
+-- ## Instructions
+
+-- What an instruction leaves in the low half of a register that held `old`.
+abbrev pub merged : Precision → (old bits : ℕ) → ℕ
+merged p old bits = replace_low (width_of (x86_format p)) old bits % 2 ^ 64
+
+float_part-merged : (p : Precision) (old bits : ℕ)
+    → Word (x86_format p) bits
+    → float_part p (merged p old bits) ≡ bits
+float_part-merged Single _ _ is_word = omega
+float_part-merged Double _ _ is_word = omega
+
+abbrev Has : Ieee.Format → (bits : ℕ) → Ieee.Float → Type 0
+Has f bits x =
+    cond (Ieee.is_nan x) (FloatBits.nan_bits f bits ≡ true) (bits ≡ FloatBits.to_bits f x)
+
+has_float : (p : Precision) (old : ℕ) {bits spelled : ℕ} (x : Float) (y : Ieee.Float)
+    → Word (x86_format p) bits
+    → bits ≡ spelled
+    → Spells (x86_format p) spelled x
+    → y ≡ x
+    → HasFloat p (merged p old bits) y
+has_float p old {bits} {spelled} x y is_word same spells is_that_float =
+    let f = x86_format p in
+    transport
+      (λ i.
+        Has (sym (format_of-eq p) i) (sym (float_part-merged p old bits is_word ∙ same) i)
+          (sym is_that_float i))
+      (by_test (Ieee.is_nan x) (λ is_nan. spells.if_nan is_nan)
+        λ is_number. spells.if_number is_number)
+  where
+    by_test : {A B : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → B) → cond b A B
+    by_test true if_so _ = if_so refl
+    by_test false _ if_not = if_not refl
+
+abbrev x86_operation : FloatOp → Format → (x y : Float) → Float
+x86_operation FloatOp.Add f x y = add f x y
+x86_operation FloatOp.Sub f x y = sub f x y
+x86_operation FloatOp.Mul f x y = mul f x y
+x86_operation FloatOp.Div f x y = div f x y
+x86_operation FloatOp.Sqrt f _ y = sqrt f y
+x86_operation (FloatOp.Round way) f _ y = unary (to_rounding way) f y
+
+float_operation-eq :
+    (op : FloatOp) (f : Format) (x y : Float) → float_operation op f x y ≡ x86_operation op f x y
+float_operation-eq FloatOp.Add f x y = refl
+float_operation-eq FloatOp.Sub f x y = refl
+float_operation-eq FloatOp.Mul f x y = refl
+float_operation-eq FloatOp.Div f x y = refl
+float_operation-eq FloatOp.Sqrt f _ y = refl
+float_operation-eq (FloatOp.Round TiesEven) f _ y = refl
+float_operation-eq (FloatOp.Round TowardNegative) f _ y = refl
+float_operation-eq (FloatOp.Round TowardPositive) f _ y = refl
+float_operation-eq (FloatOp.Round TowardZero) f _ y = refl
+
+spells_operation : (op : FloatOp) (f : Format) (a b : ℕ)
+    → Spells f
+        (on_lane (in_lanes (to_float_op op)) f a b)
+        (x86_operation op f (of_bits f a) (of_bits f b))
+unfolding on_lane sqrt round_with X-is_nan
+spells_operation FloatOp.Add f a b = spells_binary f (add f) a b (add_spreads f)
+spells_operation FloatOp.Sub f a b = spells_binary f (sub f) a b (sub_spreads f)
+spells_operation FloatOp.Mul f a b = spells_binary f (mul f) a b (mul_spreads f)
+spells_operation FloatOp.Div f a b = spells_binary f (div f) a b (div_spreads f)
+spells_operation FloatOp.Sqrt f _ b = spells_unary f (sqrt f) b λ _ _ _. refl
+spells_operation (FloatOp.Round TiesEven) f _ b =
+    spells_unary f (to_whole ties_even f) b λ _ _ _. refl
+spells_operation (FloatOp.Round way) f _ b =
+    spells_unary f (unary (to_rounding way) f) b λ _ _ _. refl
+
+pub gives_operation : (op : FloatOp) (p : Precision) (a b : ℕ)
+    → HasFloat p
+        (merged p a (arith (to_float_op op) (x86_format p) (lane p a) (lane p b)))
+        (float_operation op (format_of p) (float_in p (a % 2 ^ 64)) (float_in p (b % 2 ^ 64)))
+gives_operation op p a b =
+    let f = x86_format p in
+    has_float p a (x86_operation op f (value_in p a) (value_in p b)) _
+      (float_lane-lt (in_lanes (to_float_op op)) f (lane p a) (lane p b))
+      (float_lane_is (in_lanes (to_float_op op)) f (lane p a) (lane p b) (lane-lt p a)
+        (lane-lt p b))
+      (spells_operation op f (lane p a) (lane p b))
+      ((λ i. float_operation op (format_of-eq p i) (float_in-eq p a i) (float_in-eq p b i))
+        ∙ float_operation-eq op f (value_in p a) (value_in p b))
+
+pub gives_mul_add : (p : Precision) (sum a b : ℕ)
+    → HasFloat p (merged p sum (fused (x86_format p) (lane p a) (lane p b) (lane p sum))) (
+        Arithmetic.mul_add
+          (format_of p)
+          (float_in p (a % 2 ^ 64))
+          (float_in p (b % 2 ^ 64))
+          (float_in p (sum % 2 ^ 64)))
+unfolding on_three
+gives_mul_add p sum a b =
+    let f = x86_format p in
+    let x = mul_add f (value_in p a) (value_in p b) (value_in p sum) in
+    let spreads = mul_add_spreads f (value_in p a) (value_in p b) (value_in p sum) in
+    has_float p sum x _ (fused-lt f (lane p a) (lane p b) (lane p sum))
+      (fused_is f (lane p a) (lane p b) (lane p sum) (lane-lt p a) (lane-lt p b) (lane-lt p sum))
+      (spells_passed f (lane p a) _ x (λ is_nan. spreads (grind_qf only is_nan))
+        (spells_passed f (lane p b) _ x (λ is_nan. spreads (grind_qf only is_nan))
+          (spells_passed f (lane p sum) _ x (λ is_nan. spreads (grind_qf only is_nan))
+            (spells_result f x))))
+      λ i.
+        Arithmetic.mul_add (format_of-eq p i) (float_in-eq p a i) (float_in-eq p b i)
+          (float_in-eq p sum i)
+
+spells_number : (f : Format) (x : Float) → X-is_nan x ≡ false → Spells f (to_bits f x) x
+spells_number f x is_number = record {
+  if_nan = λ is_nan. absurd (cc only (is_nan, is_number));
+  if_number = λ _. refl;
+}
+
+from_bits-eq : (a : ℕ) → a < 2 ^ 64 → from_bits i64 a ≡ to_ℤ w64 a
+from_bits-eq a is_word = grind_qf
+
+pub gives_of_int : (p : Precision) (old a : ℕ)
+    → a < 2 ^ 64
+    → HasFloat p
+        (merged p old (of_int (x86_format p) w64 a))
+        (Convert.of_int (format_of p) (from_bits i64 a))
+unfolding from_int X-of_int
+gives_of_int p old a is_word =
+    let f = x86_format p in
+    has_float p old (X-of_int f (to_ℤ w64 a)) _ (of_int-lt f w64 a) (of_int_is f w64 a is_word)
+      (spells_number f _ (is_number (to_ℤ w64 a)))
+      λ i. Convert.of_int (format_of-eq p i) (from_bits-eq a is_word i)
+  where
+    is_number : (n : ℤ) → X-is_nan (X-of_int (x86_format p) n) ≡ false
+    is_number (pos n) = round_is_number _ false n 1
+    is_number (negsuc n) = round_is_number _ true (suc n) 1
+
+-- A NaN of the other format, with its sign and the top of its payload.
+abbrev nan_in : Format → (bits : ℕ) → ℕ
+nan_in f a =
+    cond (leb (top (other_format f)) a) (top f) 0
+    + ones f * hid f
+    + a % hid (other_format f) * hid f / hid (other_format f)
+
+spells_rounded : (f : Format) (a : ℕ) (x : Float) → Spells f (convert_value f a x) (X-rounded f x)
+unfolding X-rounded X-is_nan
+spells_rounded binary32 a (nan _ _ _) = record {
+  if_nan = λ _. quiet_is_nan binary32 (nan_in binary32 a) grind_qf;
+  if_number = λ is_number. absurd (cc only is_number);
+}
+spells_rounded binary64 a (nan _ _ _) = record {
+  if_nan = λ _. quiet_is_nan binary64 (nan_in binary64 a) grind_qf;
+  if_number = λ is_number. absurd (cc only is_number);
+}
+spells_rounded f _ (inf s) = spells_number f (inf s) refl
+spells_rounded f _ (fin s m e) = spells_number f _ (round_is_number f s (m * up e) (down e))
+
+converts : (p : Precision) (old bits : ℕ) (y : Ieee.Float)
+    → Word (other_format (x86_format p)) bits
+    → y ≡ of_bits (other_format (x86_format p)) bits
+    → HasFloat p (merged p old (to_format (x86_format p) bits)) (Convert.rounded (format_of p) y)
+unfolding convert
+converts p old bits y is_word is_that_float =
+    let f = x86_format p in
+    let x = of_bits (other_format f) bits in
+    has_float p old (X-rounded f x) _ (to_format-lt f bits) (to_format_is f bits is_word)
+      (spells_rounded f bits x) λ i. Convert.rounded (format_of-eq p i) (is_that_float i)
+
+pub gives_converted : (p : Precision) (old a : ℕ)
+    → HasFloat p
+        (merged p old (to_format (x86_format p) (lane (other_precision p) a)))
+        (Convert.rounded (format_of p) (float_in (other_precision p) (a % 2 ^ 64)))
+gives_converted Single old a =
+    converts Single old (lane Double a) _ (lane-lt Double a) (float_in-eq Double a)
+gives_converted Double old a =
+    converts Double old (lane Single a) _ (lane-lt Single a) (float_in-eq Single a)
+
+-- Only the whole part of a finite float matters.
+truncated_whole : (sign : Bool) (n : ℕ)
+    → truncate_value w64 (fin sign n (pos 0)) ≡ truncated_word (fin sign n (pos 0))
+unfolding X-is_nan to_signed
+truncated_whole false n = grind_qf
+truncated_whole true n = grind_qf
+
+whole-eq : (x : Float) → truncate_value w64 x ≡ truncated_word x
+unfolding X-is_nan to_signed
+whole-eq (fin sign m e) =
+    let same : (n : ℕ) → n * 1 / 1 ≡ n = λ n. omega in
+    let known = rw (same (m * up e / down e)) at (truncated_whole sign (m * up e / down e)) in known
+whole-eq (inf true) = refl
+whole-eq _ = refl
+
+pub to_int-eq : (p : Precision) (a : ℕ)
+    → to_int (x86_format p) w64 (lane p a) ≡ truncated_word (float_in p (a % 2 ^ 64))
+to_int-eq p a =
+    to_int_is (x86_format p) w64 (lane p a) (lane-lt p a)
+    ∙ whole-eq (value_in p a)
+    ∙ ap truncated_word (sym (float_in-eq p a))

@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What calls, returns and indirect jumps do when control-flow enforcement is on.
+use X86.Base.Address.{Loc, Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size
+use X86.Base.Size.{Size32Up-size}
+use X86.Config.Choice.Choice.{endBeforeAlignment, legacyMapIgnoresAc, shadowAlignmentChecked}
+use X86.Init.{
+  Bool, Nat, [], addBits, addNat, divNat, eqBits, eqNat, false, modNat, subBits, subNat, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌+++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Sem.Access.{checkFetch, checksAlignment, load, locateLinear, store}
+use X86.Sem.Fault.{alignmentFault, gp}
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBoolIf, anyOf, maybe, modifyRegs, persist, pure, raiseIf, regs, shows, startRegs, when,
+  whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Cet.{Tracker, eqTracker}
+use X86.State.Cet.Tracker.{idle, suppressed, waiting}
+use X86.State.Control.{Cr4-linearBits}
+use X86.State.Interrupt.{ControlFault}
+use X86.State.Interrupt.Exception.{controlProtection}
+use X86.State.Mode.{
+  Regs-addressWidth, Regs-awaitsEndbranch, Regs-cetControl, Regs-inUserMode, Regs-shadowActive,
+  Regs-systemWidth, Regs-tracking, Regs-withTracker,
+}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{read, shadowRead, shadowWrite}
+use X86.State.Translation.Privilege.{implicit, supervisor, user}
+
+unfoldable pub setTracker : (t : Tracker) → Sem Unit
+setTracker t = do when (Regs-tracking (← regs)) (modifyRegs λ x. Regs-withTracker x t)
+
+unfoldable pub waitUnlessSuppressed : Sem Unit
+waitUnlessSuppressed = do
+  when ((Regs-cetControl (← regs)).tracker != suppressed) (setTracker waiting)
+
+-- Whether the legacy map marks the page of this instruction. SDM 1 18.3.6.
+unfoldable pub onLegacyPage : Sem Bool
+onLegacyPage = do
+  r ← startRegs
+  let page = Bits.field (Segmentation.instructionStart r) 12 (Cr4-linearBits r.cr4 - 12)
+  let width = Regs-systemWidth r
+  let la =
+      Size32Up-wrap width (((Regs-cetControl r).legacyMap +++ 0 # 12) + Bits.ofNat 64 (page / 8))
+  let explicit = supervisor r.systemFlags.ac
+  let kernel = if (← shows legacyMapIgnoresAc) then implicit else explicit
+  let privilege = if Regs-inUserMode r then user else kernel
+  loc ← locateLinear r la 1 (record { kind = read; privilege = privilege; width = width }) gp
+  pure (Bits.bit (← load 8 loc) (page % 8))
+
+-- For an instruction that is not ENDBR. On a legacy page the wait ends and the instruction
+-- restarts, so its first and last byte may be fetched again.
+unfoldable pub checkEndbranch : Sem Unit
+checkEndbranch = do
+  r ← startRegs
+  when (Regs-awaitsEndbranch r) do
+    admitted ← if (Regs-cetControl r).legIwEn then onLegacyPage else pure false
+    raiseIf (! admitted) (controlProtection ControlFault.endbranch)
+    persist λ x. Regs-withTracker x (if (Regs-cetControl r).suppressDis then idle else suppressed)
+    Sem.forM (λ rip. maybe (checkFetch rip))
+        [ r.rip, Size32Up-wrap (Regs-addressWidth r) ((← regs).rip - 1 # 64) ]
+
+-- CR4.LASS reads the AC flag, which a transfer may change before or after this access.
+unfoldable pub locateShadow : (la : Bits 64) (size : Nat) (kind : AccessKind) → Sem Loc
+locateShadow la size kind = do
+  r ← regs
+  let everSet = r.systemFlags.ac || (← startRegs).systemFlags.ac
+  ac ← anyBoolIf (r.cr4.lass && everSet)
+  let privilege = if Regs-inUserMode r then user else supervisor ac
+  whenShownIf shadowAlignmentChecked (checksAlignment r && Bits.toNat la % size != 0) do
+    whenShownIf endBeforeAlignment (! Segmentation.canonicalRange r la size) (maybe gp)
+    alignmentFault
+  locateLinear r (Size32Up-wrap (Regs-addressWidth r) la) size
+      (record { kind = kind; privilege = privilege; width = Regs-addressWidth r }) gp
+
+unfoldable pub loadShadow : (n : Nat) (la : Bits 64) → Sem (Bits n)
+loadShadow n la = do load n (← locateShadow la (n / 8) shadowRead)
+
+unfoldable pub storeShadow : {n : Nat} (la : Bits 64) (v : Bits n) → Sem Unit
+storeShadow {n} la v = do store (← locateShadow la (n / 8) shadowWrite) v
+
+unfoldable pub setSsp : (ssp : Bits 64) → Sem Unit
+setSsp ssp = modifyRegs λ r. record r { ssp = ssp }
+
+-- Where no check catches a pointer that is too high, its upper half stays or is cleared.
+unfoldable pub mayNarrow : (ssp : Bits 64) → Sem (Bits 64)
+mayNarrow ssp = do
+  let low = Size32Up-wrap (Regs-addressWidth (← regs)) ssp
+  if low == ssp then pure ssp else anyOf ssp [ low ]
+
+unfoldable pub narrowSsp : Sem Unit
+narrowSsp = do r ← regs; when (Regs-shadowActive r) do setSsp (← mayNarrow r.ssp)
+
+unfoldable pub addSsp : (delta : Bits 64) → Sem Unit
+addSsp delta = do
+  modifyRegs λ r. record r {
+    ssp =
+        Bits.splice r.ssp 0
+          (Bits.zext (Size.bits (Size32Up-size (Regs-addressWidth r))) (r.ssp + delta));
+  }
+  narrowSsp

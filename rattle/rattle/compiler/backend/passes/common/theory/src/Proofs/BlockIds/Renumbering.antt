@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- When a tree does the same with other ids.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use
+    AtomicOp, Call, Op, Request, RequestAnswer, advise_file, atomic, atomic_store, await_reply,
+    compare_exchange, find_thread_local, map_file, on_world, plain, remap_pages, spawn, swap,
+    system_call, update, update_if, wait
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Pointer, Value
+from RattleMirOptimizer.BlockIds use
+    KeepsApart, in_buffer, in_byte, in_invocation, in_pointer, in_value
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleTrees.Node use Arity, Choice, choose, fault, fin, op, ret, ω, ◌⊕◌
+from RattleTrees.Tree use root
+from std.Bool use Bool
+from std.List use List, map
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The answer to any operation.
+pub data Reply : Type 0 where
+  no_reply : Reply
+  bytes_reply : Bytes → Reply
+  pointer_reply : Pointer → Reply
+  flag_reply : Bool → Reply
+  number_reply : ℤ → Reply
+  value_reply : Value → Reply
+
+abbrev pub memory_reply : (o : MemoryOp) → MemoryAnswer o → Reply
+memory_reply (load _ _ _) bytes = bytes_reply bytes
+memory_reply (allocate_stack _ _) pointer = pointer_reply pointer
+memory_reply (map_pages _) (some pointer) = pointer_reply pointer
+memory_reply (find_exposed _) pointer = pointer_reply pointer
+memory_reply (find_static _) pointer = pointer_reply pointer
+memory_reply _ _ = no_reply
+
+abbrev pub request_reply : (request : Request) → RequestAnswer request → Reply
+request_reply (plain o) answer = memory_reply o answer
+request_reply (remap_pages _ _ size) answer = memory_reply (map_pages size) answer
+request_reply (map_file _ _ size) answer = memory_reply (map_pages size) answer
+request_reply (find_thread_local _ _ _) pointer = pointer_reply pointer
+request_reply (atomic _ (atomic_store _) _ _) _ = no_reply
+request_reply (atomic _ _ _ _) bytes = bytes_reply bytes
+request_reply (await_reply _) result = number_reply result
+request_reply _ _ = no_reply
+
+abbrev pub reply : (o : (Op ⊕ Call).Operation) → (Op ⊕ Call).Answer o → Reply
+reply (inl (on_world request)) answer = request_reply request answer
+reply (inl (spawn _ _)) started = flag_reply started
+reply (inl (system_call _ _)) result = number_reply result
+reply (inl _) _ = no_reply
+reply (inr _) value = value_reply value
+
+abbrev pub choice_number : (arity : Arity) → Choice arity → ℕ
+choice_number (fin _) choice = choice.0
+choice_number ω choice = choice
+
+mod _ (f : BlockId → BlockId) where
+  abbrev pub in_bytes : Bytes → Bytes
+  in_bytes bytes i = in_byte f (bytes i)
+
+  abbrev pub in_memory_op : MemoryOp → MemoryOp
+  in_memory_op (load pointer size align) = load (in_pointer f pointer) size align
+  in_memory_op (store pointer size align bytes) =
+      store (in_pointer f pointer) size align (in_bytes bytes)
+  in_memory_op (free_stack pointer size) = free_stack (in_pointer f pointer) size
+  in_memory_op (free_thread_local pointer size) = free_thread_local (in_pointer f pointer) size
+  in_memory_op (unmap_pages pointer size) = unmap_pages (in_pointer f pointer) size
+  in_memory_op (expose pointer) = expose (in_pointer f pointer)
+  in_memory_op other = other
+
+  abbrev pub in_atomic : AtomicOp → AtomicOp
+  in_atomic (atomic_store new) = atomic_store (in_bytes new)
+  in_atomic (swap new) = swap (in_bytes new)
+  in_atomic (compare_exchange expected new) = compare_exchange expected (in_bytes new)
+  in_atomic other = other
+
+  abbrev pub in_request : Request → Request
+  in_request (plain o) = plain (in_memory_op o)
+  in_request (remap_pages pointer size new_size) = remap_pages (in_pointer f pointer) size new_size
+  in_request (advise_file pointer size advice) = advise_file (in_pointer f pointer) size advice
+  in_request (atomic order o pointer size) = atomic order (in_atomic o) (in_pointer f pointer) size
+  in_request (wait pointer expected has_timeout) = wait (in_pointer f pointer) expected has_timeout
+  in_request (await_reply it) = await_reply (record it { filled = map (in_buffer f) it.filled })
+  in_request other = other
+
+  abbrev pub in_operation : (Op ⊕ Call).Operation → (Op ⊕ Call).Operation
+  in_operation (inl (on_world request)) = inl (on_world (in_request request))
+  in_operation (inl (spawn invocation size)) = inl (spawn (in_invocation f invocation) size)
+  in_operation (inl (system_call name operands)) =
+      inl (system_call name (map (in_value f) operands))
+  in_operation (inl other) = inl other
+  in_operation (inr invocation) = inr (in_invocation f invocation)
+
+  abbrev pub in_reply : Reply → Reply
+  in_reply (bytes_reply bytes) = bytes_reply (in_bytes bytes)
+  in_reply (pointer_reply pointer) = pointer_reply (in_pointer f pointer)
+  in_reply (value_reply value) = value_reply (in_value f value)
+  in_reply other = other
+
+  -- An atomic update holds a function, which must not look at ids either.
+  abbrev pub ChangeCommutes : AtomicOp → Type 0
+  ChangeCommutes (update change) = (old : Bytes) → change (in_bytes old) ≡ in_bytes (change old)
+  ChangeCommutes (update_if _ change) =
+      (old : Bytes) → change (in_bytes old) ≡ in_bytes (change old)
+  ChangeCommutes _ = Unit
+
+  abbrev pub Commutes : (Op ⊕ Call).Operation → Type 0
+  Commutes (inl (on_world (atomic _ o _ _))) = ChangeCommutes o
+  Commutes _ = Unit
+
+  mod _ {A : Type 0} (in_result : A → A) where
+    abbrev pub RenumbersRoot : (Next : Code A → Code A → Type 0) → Root A → Root A → Type 0
+    RenumbersRoot _ (ret a) (ret b) = b ≡ in_result a
+    RenumbersRoot _ fault fault = Unit
+    RenumbersRoot Next (choose arity next) (choose other renumbered) =
+        (other ≡ arity)
+        × ((a : Choice arity) (b : Choice other)
+            → choice_number other b ≡ choice_number arity a
+            → Next (next a) (renumbered b))
+    RenumbersRoot Next (op o next) (op other renumbered) =
+        (other ≡ in_operation o)
+        × Commutes o
+        × ((a : (Op ⊕ Call).Answer o) (b : (Op ⊕ Call).Answer other)
+            → reply other b ≡ in_reply (reply o a)
+            → Next (next a) (renumbered b))
+    RenumbersRoot _ _ _ = ⊥
+
+    abbrev pub RenumbersFor : (steps : ℕ) → Code A → Code A → Type 0
+    RenumbersFor zero _ _ = Unit
+    RenumbersFor (suc steps) t u = RenumbersRoot (λ a b. RenumbersFor steps a b) (root t) (root u)
+
+-- The second tree does what the first does, with the new ids in its operations, answers and result.
+pub record Renumbers (f : BlockId → BlockId) {A : Type 0} (in_result : A → A) (t u : Code A)
+    : Type 0 where
+  pub for : (steps : ℕ) → RenumbersFor f in_result steps t u
+
+abbrev pub ForeignCodeIgnoresIds : Program → Type 0
+ForeignCodeIgnoresIds program =
+    (f : BlockId → BlockId)
+    → KeepsApart f
+    → (id : FunctionId) (arguments : List Value) (result : Concrete)
+    → Renumbers f (in_value f) (program.foreign id arguments result)
+        (program.foreign id (map (in_value f) arguments) result)

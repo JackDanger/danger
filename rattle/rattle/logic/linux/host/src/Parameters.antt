@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A row's kinds, as a signature's parameters.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleCallTable.Linux.External.Signature use Extent
+from RattleLanguage.Options use any, bind
+from RattleLinux.Translation use
+    Form, Kind, any_bytes, in_room, input, narrow, output, path, poll_entries, size_of,
+    size_of_room, unknown, updated
+from RattleSpecs.SystemCalls use
+    Parameter, Size, fills_bytes, fills_items, fills_queued, fills_struct, fixed_size, next_u32,
+    next_usize, previous_u32, sends_bytes, sends_items, sends_queued, sends_string, starts_as,
+    takes_u32, takes_u8, takes_usize, updates_entries, updates_room, updates_size, updates_struct
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev extent_for : Size → (index : ℕ) → Extent
+extent_for (fixed_size bytes) _ = Extent.fixed bytes
+extent_for (next_u32 item_size) i = Extent.items (suc i) item_size
+extent_for (next_usize item_size) i = Extent.items (suc i) item_size
+extent_for (previous_u32 item_size) i = Extent.items i item_size
+
+abbrev with_count : Size → Kind → List Kind
+with_count (fixed_size _) buffer = [ buffer ]
+with_count (next_u32 _) buffer = [ buffer, narrow ]
+with_count (next_usize _) buffer = [ buffer, Kind.wide ]
+with_count (previous_u32 _) buffer = [ narrow, buffer ]
+
+abbrev pub kinds_for : (index : ℕ) → Parameter → List Kind
+kinds_for _ takes_u8 = [ unknown ]
+kinds_for _ takes_u32 = [ narrow ]
+kinds_for _ takes_usize = [ Kind.wide ]
+kinds_for _ sends_string = [ path ]
+kinds_for _ (fills_struct size) = [ output (Extent.fixed size) true ]
+kinds_for i sends_bytes = [ input (Extent.items (suc i) 1) true, Kind.wide ]
+kinds_for i fills_bytes = [ output (Extent.items (suc i) 1) true, Kind.wide ]
+kinds_for i (sends_items size) = with_count size (input (extent_for size i) false)
+kinds_for i (fills_items size is_counted) = with_count size (output (extent_for size i) is_counted)
+kinds_for _ (updates_struct size) = [ updated (Extent.fixed size) any_bytes ]
+kinds_for i updates_entries = [ updated (Extent.items (suc i) 8) poll_entries, narrow ]
+kinds_for _ (updates_size room) = [ updated (Extent.fixed 4) (size_of_room room) ]
+kinds_for _ updates_room = [ updated (Extent.fixed 128) in_room ]
+kinds_for i sends_queued =
+    [ input (Extent.fixed 8) false, Kind.wide, narrow, input (Extent.items (suc i) 1) false ]
+kinds_for i fills_queued = [ output (Extent.fixed 8) true, Kind.wide, Kind.wide, narrow,
+    output (Extent.items (suc i) 1) true ]
+kinds_for _ (starts_as _) = []
+
+abbrev pub past : {A : Type 0} → List A → (index : ℕ) → ℕ
+past [] i = i
+past (_ ∷ rest) i = past rest (suc i)
+
+abbrev pub params_of : (index : ℕ) → List Parameter → List Kind
+params_of _ [] = []
+params_of i (first ∷ rest) = kinds_for i first ++ params_of (past (kinds_for i first) i) rest
+
+-- No row takes a `u8`, and `Queues` has those that take a message.
+abbrev pub AreWide : List Parameter → Type 0
+AreWide [] = Unit {0}
+AreWide (takes_u8 ∷ _) = ⊥
+AreWide (sends_queued ∷ _) = ⊥
+AreWide (fills_queued ∷ _) = ⊥
+AreWide (_ ∷ rest) = AreWide rest
+
+abbrev Parsed : (index : ℕ) → List Kind → Type 0
+Parsed i kinds =
+    (parameters : List Parameter) × AreWide parameters × (params_of i parameters ≡ kinds)
+
+abbrev if_equal : {A : Type 0} (a b : ℕ) → (a ≡ b → Option A) → Option A
+if_equal {A} a b next =
+    (elim (eqb a b) as (λ t. eqb a b ≡ t → Option A) [
+      | true ↦ λ e. next (grind_qf only e)
+      | false ↦ λ _. none
+    ])
+      refl
+
+abbrev same_extent : (a b : Extent) → Option (a ≡ b)
+same_extent (Extent.fixed a) (Extent.fixed b) = if_equal a b λ e. some λ j. Extent.fixed (e j)
+same_extent (Extent.items a m) (Extent.items b n) =
+    if_equal a b λ e. if_equal m n λ f. some λ j. Extent.items (e j) (f j)
+same_extent _ _ = none
+
+abbrev same_bool : (a b : Bool) → Option (a ≡ b)
+same_bool true true = some refl
+same_bool false false = some refl
+same_bool _ _ = none
+
+abbrev same_form : (a b : Form) → Option (a ≡ b)
+same_form any_bytes any_bytes = some refl
+same_form poll_entries poll_entries = some refl
+same_form (size_of_room a) (size_of_room b) = if_equal a b λ e. some λ j. size_of_room (e j)
+same_form in_room in_room = some refl
+same_form _ _ = none
+
+abbrev same_kind : (a b : Kind) → Option (a ≡ b)
+same_kind narrow narrow = some refl
+same_kind Kind.wide Kind.wide = some refl
+same_kind path path = some refl
+same_kind (input a m) (input b n) =
+    bind (same_extent a b) λ e. bind (same_bool m n) λ f. some λ j. input (e j) (f j)
+same_kind (output a m) (output b n) =
+    bind (same_extent a b) λ e. bind (same_bool m n) λ f. some λ j. output (e j) (f j)
+same_kind (updated a m) (updated b n) =
+    bind (same_extent a b) λ e. bind (same_form m n) λ f. some λ j. updated (e j) (f j)
+same_kind _ _ = none
+
+abbrev same_kinds : (a b : List Kind) → Option (a ≡ b)
+same_kinds [] [] = some refl
+same_kinds (a ∷ m) (b ∷ n) =
+    bind (same_kind a b) λ e. bind (same_kinds m n) λ f. some λ j. e j ∷ f j
+same_kinds _ _ = none
+
+abbrev if_wide : (parameters : List Parameter) → Option (AreWide parameters)
+if_wide [] = some tt
+if_wide (takes_u8 ∷ _) = none
+if_wide (sends_queued ∷ _) = none
+if_wide (fills_queued ∷ _) = none
+if_wide (_ ∷ rest) = if_wide rest
+
+abbrev is_counted_by : (index : ℕ) → Kind → Bool
+is_counted_by i (input (Extent.items j _) _) = eqb i j
+is_counted_by i (output (Extent.items j _) _) = eqb i j
+is_counted_by i (updated (Extent.items j _) _) = eqb i j
+is_counted_by _ _ = false
+
+abbrev as_output : Size → (is_counted : Bool) → Parameter
+as_output (fixed_size bytes) true = fills_struct bytes
+as_output (next_usize size) true =
+    cond (eqb size 1) fills_bytes (fills_items (next_usize size) true)
+as_output size is_counted = fills_items size is_counted
+
+mod _ (kinds : List Kind) where
+  abbrev size_at : (index : ℕ) → Extent → Size
+  size_at i (Extent.items j item_size) = elim (get_or kinds j unknown) [
+    | narrow ↦ cond (ltb j i) (previous_u32 item_size) (next_u32 item_size)
+    | _ ↦ next_usize item_size
+  ]
+  size_at _ extent = fixed_size (size_of extent 0)
+
+  abbrev parameter_at : (index : ℕ) → Kind → Parameter
+  parameter_at _ narrow = takes_u32
+  parameter_at _ path = sends_string
+  parameter_at i (input extent is_counted) =
+      cond is_counted sends_bytes (sends_items (size_at i extent))
+  parameter_at i (output extent is_counted) = as_output (size_at i extent) is_counted
+  parameter_at _ (updated extent any_bytes) = updates_struct (size_of extent 0)
+  parameter_at _ (updated _ poll_entries) = updates_entries
+  parameter_at _ (updated _ (size_of_room room)) = updates_size room
+  parameter_at _ (updated _ in_room) = updates_room
+  parameter_at _ _ = takes_usize
+
+  -- A buffer's count is part of the buffer's parameter.
+  abbrev guess : (index : ℕ) → List Kind → List Parameter
+  guess _ [] = []
+  guess i (first ∷ rest) =
+      cond (any (is_counted_by i) kinds) [] [ parameter_at i first ] ++ guess (suc i) rest
+
+abbrev pub parse : (index : ℕ) (kinds : List Kind) → Option (Parsed index kinds)
+parse i kinds =
+    let parameters = guess kinds i kinds in
+    bind (if_wide parameters) λ are_wide.
+      bind (same_kinds (params_of i parameters) kinds) λ same. some (parameters, are_wide, same)

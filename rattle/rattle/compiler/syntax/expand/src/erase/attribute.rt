@@ -1,0 +1,242 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What becomes of one attribute.
+
+use super::Stretch;
+use crate::Error;
+use crate::conditions::Conditions;
+use crate::token::{Group, Tokens};
+use syntax::{Input, Kind, TokenKind};
+
+#[derive(Drop)]
+pub(super) struct Sifted {
+    pub(super) is_inner: bool,
+    /// What is between its brackets.
+    pub(super) inside: Stretch,
+    /// The attributes in it that a later pass reads. A `cfg_attr` can have several.
+    pub(super) kept: Vec<Stretch>,
+    /// Whether it has a `cfg` that doesn't hold.
+    pub(super) is_false: bool,
+    pub(super) is_test: bool,
+    /// Whether a `doc = ".."` counts as one that a later pass reads.
+    keeps_docs: bool,
+}
+
+/// It gives `None` for an attribute that may not be made of tokens, which a later pass then judges.
+pub(super) fn sift(
+    conditions: Conditions<'_>,
+    attribute: Input<'_>,
+    keeps_docs: bool,
+) -> Result<Option<Sifted>, Error> {
+    let Some(tokens) = tokens_of(conditions, attribute) else {
+        return Ok(None);
+    };
+
+    let is_inner = tokens.is(1, TokenKind::Bang);
+    let whole = inside(tokens.at(if is_inner { 2 } else { 1 }).group());
+    let mut sifted = Sifted {
+        is_inner,
+        inside: bytes_of(&tokens, whole),
+        kept: Vec::new(),
+        is_false: false,
+        is_test: false,
+        keeps_docs: keeps_docs && !is_inner,
+    };
+
+    let mut pending = vec![whole];
+    while let Some(part) = pending.pop()
+        && !sifted.is_false
+    {
+        sifted.add(conditions, &tokens, part, &mut pending)?;
+    }
+    Ok(Some(sifted))
+}
+
+pub(super) fn tokens_of(conditions: Conditions<'_>, attribute: Input<'_>) -> Option<Tokens> {
+    let tokens = Tokens::of(attribute).ok()?;
+    if !conditions.allows_any && has_brace(&tokens) {
+        return None;
+    }
+    Some(tokens)
+}
+
+/// antt text is always in braces.
+fn has_brace(tokens: &Tokens) -> bool {
+    for index in 0..tokens.len() {
+        if tokens.is(index, TokenKind::OpenBrace) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Sifted {
+    fn add(
+        &mut self,
+        conditions: Conditions<'_>,
+        tokens: &Tokens,
+        part: Stretch,
+        pending: &mut Vec<Stretch>,
+    ) -> Result<(), Error> {
+        let first = next_plain(tokens, part.start);
+        let second = next_plain(tokens, first.saturating_add(1));
+        let third = next_plain(tokens, second.saturating_add(1));
+
+        match role_of(
+            tokens.spelling(first),
+            tokens.spelling(second),
+            tokens.spelling(third),
+        ) {
+            Role::Inert if !is_alone(tokens, part) => return Err(Error::MalformedAttribute),
+            Role::Inert => {
+                let has_text = tokens.is(second, TokenKind::Eq)
+                    && tokens.is(third, TokenKind::Quoted);
+                if self.keeps_docs && has_text && tokens.spelling(first) == "doc" {
+                    self.kept.push(bytes_of(tokens, part));
+                }
+            }
+            Role::Condition => {
+                let Stretch { start, end } = arguments(tokens, second, part.end)?;
+                self.is_false = !conditions.holds_on_item(tokens, start, end)?;
+            }
+            Role::Conditional => {
+                let list = arguments(tokens, second, part.end)?;
+                pending.append(&mut chosen(conditions, tokens, list)?);
+            }
+            Role::Test => {
+                self.is_test = !self.is_inner;
+                self.kept.push(bytes_of(tokens, part));
+            }
+            Role::Other => self.kept.push(bytes_of(tokens, part)),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Role {
+    /// It doesn't change what a program does.
+    Inert,
+    Condition,
+    Conditional,
+    Test,
+    Other,
+}
+
+pub(super) fn role_of(name: &str, next: &str, third: &str) -> Role {
+    if next == "::" {
+        return match name {
+            "clippy" | "diagnostic" => Role::Inert,
+            // It is for a formatter. There are no attribute macros, so no tool's can change a program.
+            _ if third == "skip" && !syntax::is_contract_attribute(name) => Role::Inert,
+            _ => Role::Other,
+        };
+    }
+    match name {
+        "cfg" => Role::Condition,
+        "cfg_attr" => Role::Conditional,
+        "test" => Role::Test,
+        // There are no lints.
+        "allow" | "automatically_derived" | "deny" | "deprecated" | "expect" | "forbid" | "warn" =>
+            Role::Inert,
+        // The build sets the crate's name and kind, and the limits.
+        "crate_name" | "crate_type" | "doc" | "recursion_limit" | "type_length_limit" => Role::Inert,
+        "feature" => Role::Inert,
+        _ => Role::Other,
+    }
+}
+
+/// The attributes that a `cfg_attr` with these arguments stands for, from the last to the first.
+fn chosen(
+    conditions: Conditions<'_>,
+    tokens: &Tokens,
+    list: Stretch,
+) -> Result<Vec<Stretch>, Error> {
+    if !conditions.allows_any {
+        return Err(Error::OtherCondition);
+    }
+
+    let mut parts = split_at_commas(tokens, list);
+    parts.reverse();
+    let Stretch { start, end } = parts.pop().ok_or(Error::MalformedCondition)?;
+    if !conditions.holds(tokens, start, end)? {
+        parts.clear();
+    }
+    Ok(parts)
+}
+
+fn split_at_commas(tokens: &Tokens, list: Stretch) -> Vec<Stretch> {
+    let (mut parts, mut start, mut end) = (Vec::new(), list.start, list.start);
+    while end < list.end {
+        let after = tokens.at(end).after;
+        if tokens.is(end, TokenKind::Comma) {
+            parts.push(Stretch { start, end });
+            start = after;
+        }
+        end = after;
+    }
+    if start < end {
+        parts.push(Stretch { start, end });
+    }
+    parts
+}
+
+/// Whether it is a path, and then arguments, a value or nothing. Erasing it can then hide no other
+/// attribute. A value is a literal or a macro's call.
+fn is_alone(tokens: &Tokens, part: Stretch) -> bool {
+    let mut index = next_plain(tokens, part.start);
+    let (mut is_joined, mut is_value, mut is_call) = (true, false, false);
+    while index < part.end {
+        let token = tokens.at(index);
+        let next = next_plain(tokens, token.after);
+        match token.kind {
+            Kind::Plain(TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) =>
+                return is_call == is_value && next >= part.end,
+            Kind::Plain(TokenKind::Quoted | TokenKind::Number) => return is_value
+                && is_joined
+                && next >= part.end,
+            Kind::Plain(TokenKind::Bang) if is_value => is_call = true,
+            Kind::Plain(TokenKind::Eq) if !is_value => (is_value, is_joined) = (true, true),
+            Kind::Plain(TokenKind::ColonColon) => is_joined = true,
+            Kind::Plain(TokenKind::Comma) => return false,
+            _ if is_joined && !is_call => is_joined = false,
+            _ => return false,
+        }
+        index = next;
+    }
+    !is_value
+}
+
+/// What is in the parentheses that open at this token. Nothing may follow them before `end`.
+fn arguments(tokens: &Tokens, open: usize, end: usize) -> Result<Stretch, Error> {
+    let token = tokens.at(open);
+    if tokens.is(open, TokenKind::OpenParen) && next_plain(tokens, token.after) >= end {
+        Ok(inside(token.group()))
+    } else {
+        Err(Error::MalformedCondition)
+    }
+}
+
+/// Passes over the brackets of fragments.
+fn next_plain(tokens: &Tokens, mut index: usize) -> usize {
+    while !matches!(tokens.at(index).kind, Kind::Plain(_)) {
+        index = index.saturating_add(1);
+    }
+    index
+}
+
+fn inside(group: Group) -> Stretch {
+    Stretch {
+        start: group.open + 1,
+        end: group.close,
+    }
+}
+
+fn bytes_of(tokens: &Tokens, part: Stretch) -> Stretch {
+    Stretch {
+        start: tokens.at(part.start).start,
+        end: tokens.at(part.end).start,
+    }
+}

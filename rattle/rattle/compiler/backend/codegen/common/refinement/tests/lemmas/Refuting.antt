@@ -1,0 +1,506 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Following a `Simulation` along one real run, to find where it is wrong.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is
+from Rattle.assembler.specs.Follows use AllPass, Allows, Shows, core_of
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.assembler.specs.Machine use CanExecute, Core, access_of, destination, execute
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.o3_interface.specs.Compiled use host_of
+from Rattle.o3_refinement_tests.specs.Lemmas.Running use placed
+from Rattle.o3_refinement_tests.specs.Witness use Call, IsOffImage
+from Rattle.object.specs.Code use Code
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use Instruction, Register, Rsp
+from Rattle.x64_refinement.specs.Lemmas.Activation use runner_of
+from Rattle.x86_processor.specs.Instruction use
+    Host, IsAllowed, MayRun, Registers, Step, control_state, is_kernel_entry, retires
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Invocation, abort, fence, for_frame, on_memory, on_world, plain, reserve
+from RattleDenotation.Program use tree_for
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Function use CallSite, Simulation
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsPanicking, IsRoutine, at_builtin, finds_exposed,
+    finds_thread_local, is_atomic, is_fence, perform_atomic, perform_local, resumed
+use RattleFunction.Processor as Target
+from RattleFunction.Processor use Access, Cpu, Image, Processor, Rights, atomic, program_in, updates
+from RattleFunction.Simulation use
+    IsValid, Reaches, State, aborts, after_instruction, arrives, assumes, by_atomic, by_cache,
+    by_finding, by_instruction, by_memory, by_routine, by_step, faults, is_cache_word, panics,
+    plain_rights, synchronizes, with_tables
+from RattleInstances.Program use or_instance, own_tree, picked
+from RattleInstances.Thread use ThreadStep, chooses
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, store
+from RattleLanguage.Syntax use Function, heap_overflow
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done
+from RattleTrees.Node use choose, ret, ω
+from RattleTrees.Proofs.Tree use root-node
+from X86.State.Regs use Regs
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub keeps_direction : (host : Host) (image : Image) (rights : Rights) (cpu after : Cpu Registers)
+    → MayRun host image rights cpu
+    → Step host image rights cpu after
+    → after.registers.flags.df ≡ false
+unfolding MayRun control_state
+keeps_direction _ _ _ _ _ may_run (retires {last} attempt now r retries gets is_done) =
+    let kept = subst (IsAllowed attempt) is_done (may_run.1 last attempt now retries gets).1 in
+    ap (λ (it : Regs). it.user.flags.df) kept ∙ attempt.is_ordinary.0.copies_forward
+
+-- It can only reserve its frame, fence, store, overflow or return.
+abbrev pub IsQuiet : Thread → Type 0
+IsQuiet (at_builtin (reserve for_frame) _ _) = Unit
+IsQuiet (at_builtin (on_world fence) _ _) = Unit
+IsQuiet (at_builtin (on_world (plain (store _ _ _ _))) _ _) = Unit
+IsQuiet (at_builtin (abort heap_overflow) _ _) = Unit
+IsQuiet (at_node (ret _) []) = Unit
+IsQuiet _ = ⊥
+
+mod _ {f : Function} {arguments : List Value} {code : Code} (it : Call f arguments code) where
+  abbrev pub processor : Processor
+  processor = the_processor (runner_of (host_of it.x86))
+
+  abbrev pub trap : ℕ
+  trap = it.linked.address (Symbol.Runtime Runtime.Overflow) + 2
+
+  abbrev pub entry : ℕ
+  entry = it.linked.address (Symbol.Function it.input.id)
+
+  abbrev pub first : Core
+  first = core_of (x86_chip it.x86.machine) it.start.cpu
+
+  pub traps : (rights : Rights) (cpu : Cpu Registers)
+      → processor.program_counter cpu.registers ≡ trap
+      → ¬ (MayRun it.x86.machine it.x86.setting.image rights cpu)
+  unfolding MayRun
+  traps _ cpu is_at may_run =
+      let next : trap + 1 ≡ it.linked.address (Symbol.Runtime Runtime.Overflow) + 3 = omega in
+      let low = it.x86.is_linked.has_code _ _ (it.abort_traps.byte 2 omega) in
+      let high = rw (← next) at (it.x86.is_linked.has_code _ _ (it.abort_traps.byte 3 omega)) in
+      let enters : is_kernel_entry it.x86.setting.image trap ≡ true =
+        rw (low.0, low.1, high.0, high.1) in
+      cc only
+        (enters, subst (λ at. is_kernel_entry it.x86.setting.image at ≡ false) is_at may_run.0)
+
+  -- The instruction at a place in the code, and where it leads.
+  pub record Moves (Spot : ℕ → Core → Type 0) (at : ℕ) (s : Core) : Type 0 where
+    pub instruction : Instruction
+    pub next : ℕ
+    pub is : Is instruction (placed it.linked) at next
+    pub is_inside : in_range (range entry (length code.bytes)) at ≡ true
+    pub has_stack : s.register Rsp ≡ first.register Rsp
+    pub can : CanExecute instruction next s
+    pub allows : (readable writable : ℕ → Bool)
+        → AllPass readable (range (first.register Rsp) 8)
+        → Allows (Target.plain readable writable) (access_of instruction s)
+    pub keeps : (result : ℕ) → (execute instruction next result s).bytes ≡ s.bytes
+    pub goes :
+        (result : ℕ) → Spot (destination instruction next s) (execute instruction next result s)
+
+  -- The same, for an instruction anywhere in the executable.
+  pub record Goes (Spot : ℕ → Core → Type 0) (at : ℕ) (s : Core) : Type 0 where
+    pub instruction : Instruction
+    pub next : ℕ
+    pub is : Is instruction (placed it.linked) at next
+    pub can : CanExecute instruction next s
+    pub allows : (readable writable : ℕ → Bool)
+        → AllPass readable (range (first.register Rsp) 8)
+        → Allows (Target.plain readable writable) (access_of instruction s)
+    pub keeps : (result : ℕ) → (execute instruction next result s).bytes ≡ s.bytes
+    pub goes :
+        (result : ℕ) → Spot (destination instruction next s) (execute instruction next result s)
+
+  pub moving_goes :
+      {Spot : ℕ → Core → Type 0} {at : ℕ} {s : Core} → Moves Spot at s → Goes Spot at s
+  moving_goes move = record {
+    instruction = move.instruction;
+    next = move.next;
+    is = move.is;
+    can = move.can;
+    allows = move.allows;
+    keeps = move.keeps;
+    goes = move.goes;
+  }
+
+  -- The processor is at one of the spots, and has written nothing.
+  pub record IsOn (Spot : ℕ → Core → Type 0) (cpu : Cpu Registers) : Type 0 where
+    pub at : ℕ
+    pub s : Core
+    pub shows : Shows (x86_chip it.x86.machine) cpu.registers at s
+    pub spot : Spot at s
+    pub has_bytes : (s.bytes ≡ it.start.cpu.bytes) × (cpu.bytes ≡ it.start.cpu.bytes)
+
+  pub stays_on :
+      {Spot : ℕ → Core → Type 0} (readable writable : ℕ → Bool) (cpu later : Cpu Registers)
+      (on : IsOn Spot cpu)
+      → Goes Spot on.at on.s
+      → AllPass readable (range (first.register Rsp) 8)
+      → Step it.x86.machine it.x86.setting.image (Target.plain readable writable) cpu later
+      → IsOn Spot later
+  stays_on readable writable cpu later on move may_return step =
+      let rights = Target.plain readable writable in
+      let well_formed = it.is_valid.0 in
+      let (result, _, shows, has_bytes) =
+        (it.x86.follows.executes it.x86.setting.image (placed it.linked) rights move.instruction
+            on.at move.next cpu.registers on.s it.x86.is_linked.has_code move.is on.shows
+            (λ address.
+              subst⁻¹ (λ (b : ℕ → ℕ). b address < 256) on.has_bytes.0
+                (well_formed.has_bytes address))
+            (λ address n found.
+              subst (λ x. x < 256) (well_formed.has_image address n found)
+                (well_formed.has_bytes address))
+            move.can (move.allows _ _ may_return) tt).1
+          later
+          (subst⁻¹
+            (λ b. Step it.x86.machine it.x86.setting.image rights (record cpu { bytes = b }) later)
+            (on.has_bytes.0 ∙ sym on.has_bytes.1) step) in
+      let kept = move.keeps result ∙ on.has_bytes.0 in
+      record {
+        at = _;
+        s = _;
+        shows = shows;
+        spot = move.goes result;
+        has_bytes = (kept, has_bytes ∙ kept);
+      }
+
+  mod _ (Spot : ℕ → Core → Type 0)
+      (moves : (at : ℕ) (s : Core) → Spot at s → (at ≡ trap) ⊎ Moves Spot at s)
+      (Waits : Thread → Memory → (steps : ℕ) → Type 0) (most : ℕ)
+      (is_quiet : (thread : Thread) (memory : Memory) (steps : ℕ)
+        → Waits thread memory steps
+        → IsQuiet thread)
+      (is_early : (thread : Thread) (memory : Memory) (steps : ℕ)
+        → Waits thread memory steps
+        → steps ≤ it.start.steps + most)
+      (steps_on : (thread next : Thread) (memory : Memory) (steps : ℕ)
+        → Waits thread memory steps
+        → ThreadStep (program_in it.x86.setting) thread next
+        → Waits next memory (suc steps)
+          × ((frames : List Frame) → frames_after thread frames ≡ frames))
+      (stores : (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+          (memory : Memory) (steps : ℕ) (choice : MemoryChoice o)
+        → Waits (at_builtin (on_memory o) next callers) memory steps
+        → (answer : MemoryAnswer o) × (after : Memory) × (perform_local memory o choice 0
+            ≡ done (answer, after))
+          × Waits (resumed (next answer) callers) after (suc steps)
+          × ((frames : List Frame)
+              → frames_after (at_builtin (on_memory o) next callers) frames ≡ frames))
+      (has_begun : (thread : Thread) (memory : Memory) (steps : ℕ) (next : Unit {0} → Computation)
+          (callers : List Caller)
+        → Waits thread memory steps
+        → thread ≡ at_builtin (reserve for_frame) next callers
+        → steps ≡ it.start.steps)
+      (is_fine : (thread : Thread) (memory : Memory) (steps : ℕ)
+        → Waits thread memory steps
+        → IsWellFormed it.x86.setting memory it.start.cpu.bytes
+          × AllPass (is_private it.x86.setting memory) (range (first.register Rsp) 8)
+          × IsOffImage it.x86 memory) where
+    pub record Bad (now : State processor) : Type 0 where
+      pub at : ℕ
+      pub s : Core
+      pub shows : Shows (x86_chip it.x86.machine) now.cpu.registers at s
+      pub spot : Spot at s
+      pub has_bytes : (s.bytes ≡ it.start.cpu.bytes) × (now.cpu.bytes ≡ it.start.cpu.bytes)
+      pub forward : now.cpu.registers.flags.df ≡ false
+      pub waits : Waits now.thread now.memory now.steps
+      pub tables : now.tables ≡ it.start.tables
+      pub frames : now.frames ≡ it.start.frames
+
+    pub is_valid : (now : State processor) → Bad now → IsValid processor it.x86.setting now
+    is_valid now bad =
+        subst⁻¹
+          (λ (w : processor.Tables × (ℕ → ℕ)).
+            IsValid processor it.x86.setting (record now { tables = w.0; cpu.bytes = w.1 }))
+          (λ i. (bad.tables i, bad.has_bytes.1 i))
+          ((is_fine _ _ _ bad.waits).0, it.is_valid.1, it.is_valid.2)
+
+    no_atomic : (now : State processor) (access : Access)
+        → Bad now
+        → (is_cache_word it.x86.setting.image access ≡ true)
+          ⊎ ((address : ℕ) × (access ≡ updates (range address 1))
+              × (in_range it.x86.setting.stack address ≡ true))
+        → ¬ (MayRun it.x86.machine it.x86.setting.image (atomic access) now.cpu)
+    no_atomic now access bad kind = elim (moves bad.at bad.s bad.spot) [
+      | inl is_trap ↦ traps _ now.cpu (bad.shows.is_at ∙ is_trap)
+      | inr move ↦
+          let rsp = ap (λ (all : Register → ℕ). all Rsp) bad.shows.register ∙ move.has_stack in
+          let private = (is_fine _ _ _ bad.waits).1.each (first.register Rsp) omega omega in
+          it.has_no_atomics now access (is_valid now bad) bad.forward
+            (ap (in_range (range entry (length code.bytes))) bad.shows.is_at ∙ move.is_inside)
+            (ap (in_range it.x86.setting.stack) rsp ∙ grind_qf only private) kind
+    ]
+
+    executes : (now : State processor)
+        → Bad now
+        → MayRun it.x86.machine it.x86.setting.image
+            (plain_rights processor it.x86.setting now)
+            now.cpu
+        → (cpu : Cpu Registers) × Step it.x86.machine it.x86.setting.image
+            (plain_rights processor it.x86.setting now)
+            now.cpu cpu
+          × Bad (after_instruction processor it.x86.setting now cpu)
+    executes now bad may_run = elim (moves bad.at bad.s bad.spot) [
+      | inl is_trap ↦ absurd (traps _ now.cpu (bad.shows.is_at ∙ is_trap) may_run)
+      | inr move ↦
+          let valid = is_valid now bad in
+          let rights = plain_rights processor it.x86.setting now in
+          let (cpu, step) = it.can_step now valid (is_fine _ _ _ bad.waits).2 bad.forward may_run in
+          let private = (is_fine _ _ _ bad.waits).1 in
+          let on =
+            stays_on _ _ now.cpu cpu
+              (record {
+                at = bad.at;
+                s = bad.s;
+                shows = bad.shows;
+                spot = bad.spot;
+                has_bytes = bad.has_bytes;
+              })
+              (moving_goes move)
+              (record {
+                each = λ address high low. grind_qf only (private.each address high low);
+                is_low = private.is_low;
+              })
+              step in
+          (cpu, step,
+            record {
+              at = on.at;
+              s = on.s;
+              shows = on.shows;
+              spot = on.spot;
+              has_bytes = on.has_bytes;
+              forward = keeps_direction _ _ rights now.cpu cpu may_run step;
+              waits = bad.waits;
+              tables = bad.tables;
+              frames = bad.frames;
+            })
+    ]
+
+    no_abort : (now : State processor)
+        → Bad now
+        → ¬ (
+            it.x86.setting.image.entry Target.overflow
+            ≡ some (processor.program_counter now.cpu.registers))
+    no_abort now bad is_at =
+        let same =
+          some-injective _ _ (sym (it.x86.is_linked.entry Target.overflow) ∙ is_at)
+          ∙ bad.shows.is_at in
+        elim (moves bad.at bad.s bad.spot) [
+          | inl is_trap ↦ omega only (same, is_trap)
+          | inr move ↦ grind_qf only (same, move.is_inside, it.abort_is_later)
+        ]
+
+    no_fault : (thread : Thread) → IsQuiet thread → ¬ (HasFaulted thread)
+    no_fault (at_node (ret _) []) _ never = never
+    no_fault (at_builtin (reserve for_frame) _ _) _ never = never
+    no_fault (at_builtin (on_world fence) _ _) _ never = never
+    no_fault (at_builtin (on_world (plain (store _ _ _ _))) _ _) _ never = never
+    no_fault (at_builtin (abort heap_overflow) _ _) _ never = never
+    no_fault _ never _ = never
+
+    no_panic : (thread : Thread) → IsQuiet thread → ¬ (IsPanicking thread)
+    no_panic (at_node (ret _) []) _ never = never
+    no_panic (at_builtin (reserve for_frame) _ _) _ never = never
+    no_panic (at_builtin (on_world fence) _ _) _ never = never
+    no_panic (at_builtin (on_world (plain (store _ _ _ _))) _ _) _ never = never
+    no_panic (at_builtin (abort heap_overflow) _ _) _ never = never
+    no_panic _ never _ = never
+
+    no_finding : {thread : Thread} {address : ℕ} {next : Pointer → Thread}
+        → Finds it.x86.setting thread address next
+        → ¬ (IsQuiet thread)
+    no_finding finds_exposed never = never
+    no_finding (finds_thread_local _) never = never
+
+    no_routine :
+        {o : Builtin} {routine : Target.Routine} {values : List Value}
+        (next : BuiltinAnswer o → Computation) (callers : List Caller)
+        → IsRoutine o routine values
+        → ¬ (IsQuiet (at_builtin o next callers))
+    no_routine _ _ IsRoutine.maps never = never
+    no_routine _ _ IsRoutine.unmaps never = never
+    no_routine _ _ IsRoutine.remaps never = never
+    no_routine _ _ IsRoutine.spawns never = never
+    no_routine _ _ IsRoutine.waits never = never
+    no_routine _ _ IsRoutine.wakes never = never
+    no_routine _ _ IsRoutine.calls_system never = never
+    no_routine _ _ IsRoutine.calls_system_with_six never = never
+
+    only_a_fence : {memory : Memory} {thread : Thread} {access : Access}
+        → IsAtomic it.x86.setting memory thread access
+        → IsQuiet thread
+        → ((address : ℕ) × (access ≡ updates (range address 1))
+            × (in_range it.x86.setting.stack address ≡ true))
+          × ((next : Thread) × (perform_atomic thread memory ≡ done (next, memory)))
+    only_a_fence (is_atomic _ _ _) never = absurd never
+    only_a_fence (is_fence {address} private) _ =
+        ((address, refl, grind_qf only private), (_, refl))
+
+    pub follow : {Goal : State processor → Type 0} {now : State processor}
+        → Reaches processor it.x86.setting Goal now
+        → Bad now
+        → (later : State processor) × Bad later × Goal later
+    follow {now} (arrives goal) bad = (now, bad, goal)
+    follow (faults has) bad = absurd (no_fault _ (is_quiet _ _ _ bad.waits) has)
+    follow (panics _ is) bad = absurd (no_panic _ (is_quiet _ _ _ bad.waits) is)
+    follow {now} (aborts is_at _) bad = absurd (no_abort now bad is_at)
+    follow {now} (assumes next) bad = follow (next (is_valid now bad)) bad
+    follow {now} (by_instruction may_run next) bad =
+        let (cpu, step, still) = executes now bad may_run in follow (next cpu step) still
+    follow {now} (by_cache {access} _ is_word _ _ safe _) bad =
+        let same : (with_tables processor it.x86.setting now now.tables).cpu ≡ now.cpu =
+          ap (λ b. record now.cpu { bytes = b })
+            (fun_ext λ address. grind_qf only ((is_valid now bad).2 address)) in
+        absurd (
+          no_atomic now access bad (inl is_word) (
+            subst (MayRun it.x86.machine it.x86.setting.image (atomic access)) same
+              (safe now.tables no_updates).1.0))
+    follow {now} (by_step {thread} move next) bad =
+        let (waits, same) = steps_on now.thread thread now.memory now.steps bad.waits move in
+        follow next (record {
+          at = bad.at;
+          s = bad.s;
+          shows = bad.shows;
+          spot = bad.spot;
+          has_bytes = bad.has_bytes;
+          forward = bad.forward;
+          waits = waits;
+          tables = bad.tables;
+          frames = same now.frames ∙ bad.frames;
+        })
+    follow {now} (by_memory {o} {next} {callers} is_at choice _ _ rest) bad =
+        let (answer, after, performed, waits, same) =
+          stores o next callers now.memory now.steps choice
+            (subst (λ t. Waits t now.memory now.steps) is_at bad.waits) in
+        follow (rest 0 answer after performed) (record {
+          at = bad.at;
+          s = bad.s;
+          shows = bad.shows;
+          spot = bad.spot;
+          has_bytes = bad.has_bytes;
+          forward = bad.forward;
+          waits = waits;
+          tables = bad.tables;
+          frames = ap (λ t. frames_after t now.frames) is_at ∙ same now.frames ∙ bad.frames;
+        })
+    follow (by_finding finds _ _) bad = absurd (no_finding finds (is_quiet _ _ _ bad.waits))
+    follow {now} (by_atomic {access} is_one in_sync safe _) bad =
+        let (kind, (next, performed)) = only_a_fence is_one (is_quiet _ _ _ bad.waits) in
+        absurd (
+          no_atomic now access bad (inr kind)
+            (safe (record now { touched = [] }) next now.memory
+              (synchronizes
+                (record {
+                  same_addresses = λ _ block found _. (block, found, refl, refl);
+                  same_stack_blocks = λ _. refl;
+                  same_private_bytes = λ _ _ _. refl;
+                })
+                no_updates in_sync (is_valid now bad))
+              performed).0)
+    follow (by_routine {next} {callers} is_at routine _ _) bad =
+        absurd (no_routine next callers routine (subst IsQuiet is_at (is_quiet _ _ _ bad.waits)))
+
+    mod _ (Done : State processor → Type 0)
+        (not_done : (now : State processor) → Bad now → ¬ (Done now)) (origin : State processor)
+        (simulation : Simulation processor it.x86.setting origin Done) where
+      entering : (site : CallSite)
+          → (next : Unit {0} → Computation) × (resumed
+                (own_tree
+                  (program_in it.x86.setting)
+                  (Invocation.call site.callee site.arguments site.result_type))
+                site.callers
+              ≡ at_builtin (reserve for_frame) next site.callers)
+      entering site = by_function (it.x86.setting.program.functions site.callee.id)
+        where
+          by_function : (found : Option Function)
+              → (next : Unit {0} → Computation) × (resumed
+                    (tree_for it.x86.setting.program found
+                      (Invocation.call site.callee site.arguments site.result_type))
+                    site.callers
+                  ≡ at_builtin (reserve for_frame) next site.callers)
+          by_function none = (_, ap (λ n. at_node n site.callers) (root-node _))
+          by_function (some _) = (_, ap (λ n. at_node n site.callers) (root-node _))
+
+      -- Only the first call is still at its start.
+      is_first_call : (site : CallSite) (memory : Memory) (steps : ℕ) (found : List ℕ)
+          → Waits
+              (resumed
+                (or_instance
+                  (program_in it.x86.setting)
+                  found
+                  (Invocation.call site.callee site.arguments site.result_type))
+                site.callers)
+              memory steps
+          → steps ≤ it.start.steps
+      is_first_call site _ _ [] waits =
+          let (next, is_reserving) = entering site in
+          omega only (has_begun _ _ _ next site.callers waits is_reserving)
+      is_first_call site memory steps (id ∷ more) waits =
+          let (next, is_reserving) = entering site in
+          let trees = λ (choice : ℕ). own_tree (program_in it.x86.setting) (
+            Invocation.call (picked site.callee (id ∷ more) choice) site.arguments
+              site.result_type) in
+          let picking =
+            subst (λ n. Waits (at_node n site.callers) memory steps) (root-node (choose ω trees))
+              waits in
+          let picked = steps_on _ _ memory steps picking (chooses ω trees site.callers 0) in
+          omega only (has_begun _ _ _ next site.callers picked.0 is_reserving)
+
+      rounds : (left : ℕ) (now : State processor)
+          → it.start.steps + most < now.steps + left
+          → it.start.steps ≤ now.steps
+          → Bad now
+          → ¬ (simulation.Invariant now)
+      rounds zero now over _ bad _ = omega only (over, is_early _ _ _ bad.waits)
+      rounds (suc left) now over begun bad holds =
+          let (later, still, goal) = follow (simulation.is_kept now holds) bad in
+          elim goal [
+            | inl is_done ↦ not_done later still is_done
+            | inr (moved, inl again) ↦
+                rounds left later (omega only (over, moved.0)) (omega only (begun, moved.0)) still
+                  again
+            | inr (moved, inr (site, is_entry, _)) ↦ omega only (moved.0, begun,
+                is_first_call site later.memory later.steps
+                  (it.x86.setting.image.instance site.callee)
+                  (subst (λ thread. Waits thread later.memory later.steps) is_entry.has_entered
+                    still.waits))
+          ]
+
+      pub is_wrong : Bad origin → it.start.steps ≤ origin.steps → ⊥
+      is_wrong bad begun = rounds (suc most) origin (omega only begun) begun bad simulation.at_start
+
+    pub starts_badly :
+        Spot (processor.program_counter it.start.cpu.registers) first
+        → Waits it.start.thread it.start.memory it.start.steps
+        → Bad it.start
+    starts_badly spot waits = record {
+      at = _;
+      s = first;
+      shows = record {
+        is_at = refl;
+        register = refl;
+        xmm = refl;
+        wide = refl;
+        flags = it.x86.follows.has_unknown_flags it.start.cpu.registers;
+      };
+      spot = spot;
+      has_bytes = (refl, refl);
+      forward = it.copies_forward;
+      waits = waits;
+      tables = refl;
+      frames = refl;
+    }

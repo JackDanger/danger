@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Typing rules for safe code. A derivation is a list of rules, whose arguments are rows, values and
+-- pure facts. Its proof is private, so nothing but the rules can make one.
+--
+-- Every rule holds for every fold. Only a call, an abort and the end of an iteration mention it.
+-- The modules in `Safe/` have the rules.
+mod Safe {𝓁} where
+pub mod TypingContext
+pub mod Places
+pub mod Control
+pub mod Borrows
+pub mod Indirect
+pub mod Debts
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleContracts.Crate {𝓁} use Implements
+from RattleContracts.Safe.TypingContext {𝓁} use Rows, all_rows, rows_added, with_rows
+from RattleContracts.Steps {0, 𝓁} use HasSignature, implementing
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Types use Concrete, Environment, instantiate
+from RattleLanguage.Value use Value
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Formula {𝓁} use Formula, ◌⋆◌
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token, before, halved
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Position, before_body, executing, execution_laws, in_function, settled, to_go_on
+from RattleSep.Statements.Known use Known
+from RattleSep.Statements.Rules {𝓁} use as_parameters, frame_of
+from RattleSep.Statements.Symbolic use Assigned, Frame
+from RattleSep.Triple {𝓁} use frame
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract, row_of
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, first, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Proof, have, taken, taking, ◌>>=◌, ◌>>◌
+from RattleSpecs.Steps {0, 𝓁} use on_thread
+from RattleSpecs.Thread {𝓁} use fthread
+from RattleTriples.Fold use Fold
+from RattleTypes.Builtin.Mutable {𝓁} use opened_mut
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- A `&mut` whose referent is in use as a place. It holds half of the token from before.
+pub record Opened : Type (𝓁 + 1) where
+  pub lifetime : Lifetime
+  pub type : Name
+  pub name : ℕ
+  pub value : Value
+  pub before : Token
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  abbrev pub all_open : List Opened → Assertion
+  all_open [] = emp
+  all_open (o ∷ rest) =
+      opened_mut o.lifetime o.type o.name o.value (halved o.before) ∗ all_open rest
+
+  abbrev pub in_hand : Thread → Token → List Opened → Assertion → Hypotheses
+  in_hand t τ O P =
+      [ ("alive", alive τ), ("thread", on_thread t), ("open", all_open O), ("rows", P) ]
+
+  -- What stays the same throughout one function's derivation, but for what the thread owes.
+  pub record Typing : Type (𝓁 + 1) where
+    pub frame : Frame
+    pub fold : Fold
+    pub thread : Thread
+    pub token : Token
+    -- It includes the thread as the function leaves it.
+    pub post : Value → Formula
+
+  abbrev pub activation : Typing → Activation
+  activation X = record {
+    frame = X.frame;
+    claim = record { thread = X.thread.id; fold = X.fold };
+    post = λ v. alive X.token ∗ mean (X.post v);
+  }
+
+  pub record Derivation (X : Typing) (τ : Token) (O : List Opened) (Δ : Rows)
+      (g : Assigned × Position) : Type (𝓁 + 2) where
+    it : Proof (executing (activation X)) (in_hand X.thread τ O (all_rows Δ)) g
+
+  going_on :
+      {X : Typing} {τ : Token} {O : List Opened} {Δ : Rows} {g : Assigned × Position}
+      {Γ : Hypotheses}
+      → Derivation X τ O Δ g
+      → taken [ "alive", "thread", "open", "rows" ] Γ
+        ⊢ alive τ ∗ on_thread X.thread ∗ all_open O ∗ all_rows Δ
+      → Proof (executing (activation X)) Γ g
+  going_on {X} {g} next e = taking [ "alive", "thread", "open", "rows" ] (
+      (execution_laws (activation X)).weaken _ _ g
+        (first _ ⨾ e ⨾ mono itself (mono itself (mono itself alone))) next.it.it)
+
+  -- A function meets its contract if its body has a derivation. `names` are for the precondition's parts.
+  pub by_typing :
+      {environment : Environment} (f : Function) (generic_args : List Concrete) (c : Contract)
+      (K : Known)
+      → instantiate S.declarations f.generics generic_args ≡ some environment
+      → HasSignature f environment c.parameters c.result
+      → (names : List String)
+      → ((g : c.Ghost) (τ : Token) (t : Thread)
+          → τ.lifetime ⊑ c.during g
+          → c.Suits g t
+          → Derivation
+              (record {
+                frame = frame_of S.valid_target K f environment c.result;
+                fold = c.fold g;
+                thread = t;
+                token = τ;
+                post = λ v. fthread t ⋆ c.post g v;
+              })
+              τ []
+              (with_rows names (c.pre g) [])
+              (as_parameters (c.arguments g) (λ i. i) c.parameters,
+                settled to_go_on (before_body f.body in_function)))
+      → Implements f generic_args (row_of c)
+  by_typing f generic_args c K found signature names body =
+      implementing f generic_args c K found signature λ g τ t lasts suits. do
+        have [ "pre" ] [ "open", "rows" ] (alone ⨾ rows_added names (c.pre g) [] ⨾ add_emp)
+        going_on (body g τ t lasts suits) itself

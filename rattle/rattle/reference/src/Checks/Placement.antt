@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which declarations and modifiers may stand where.
+
+from Rattle.syntax.specs.Ast use Ast, Modifiers, Sort
+from Rattle.syntax.types use token-TokenKind as TokenKind
+from RattleReference.Names.Items use Item, attribute, is_trait
+from RattleReference.Names.Outlines use heading, is_just, parameters_of
+from RattleReference.Prelude use
+    Bool, Result, [], all, any, done, false, for_each, invalid, is_empty, is_some, list_of,
+    maybe_of, not, require, some, spells, text, true, undecided, unwrap_or, when, if◌then◌else◌,
+    ◌&&◌, ◌++◌, ◌>>◌, ◌||◌, ◌∷◌
+
+pub data Container : Type 0 where
+  in_module in_trait in_impl in_trait_impl in_extern : Container
+
+abbrev container_of : (parent : Item) → Container
+container_of parent = elim parent.syntax [
+  | Ast.trait_item _ _ _ _ _ ↦ in_trait
+  | Ast.impl_item _ _ Ast.none _ _ _ _ ↦ in_impl
+  | Ast.impl_item _ _ _ _ _ _ _ ↦ in_trait_impl
+  | _ ↦ if parent.is_extern then in_extern else in_module
+]
+
+abbrev fits : Container → Ast Sort.declaration → Bool
+fits in_module (Ast.type_alias _ _ Ast.nil Ast.nil (Ast.some _) Ast.nil) = true
+fits in_trait (Ast.type_alias _ Ast.nil _ Ast.nil Ast.none Ast.nil) = true
+fits in_trait_impl (Ast.type_alias _ Ast.nil Ast.nil Ast.nil (Ast.some _) Ast.nil) = true
+fits in_extern (Ast.type_alias _ Ast.nil Ast.nil Ast.nil Ast.none Ast.nil) = true
+fits in_extern _ = false
+fits _ (Ast.type_alias _ _ _ _ _ _) = false
+fits in_trait (Ast.const_item _ _ _) = true
+fits _ (Ast.const_item _ _ value) = is_some (maybe_of value)
+fits in_module (Ast.static_item is_mutable _ _ value) = not is_mutable && is_some (maybe_of value)
+fits in_module (Ast.impl_item _ sign _ _ _ _ _) = not (is_some sign)
+fits in_module _ = true
+fits _ _ = false
+
+abbrev may_stand : Item → Container → Ast Sort.declaration → Bool
+may_stand here container (Ast.function_item _ _ _ _ _ _ _ body) =
+    let has_body = is_some body in
+    elim container [
+      | in_module ↦
+          has_body || any (λ name. is_some (attribute here name)) [ "intrinsic", "system_call" ]
+      | in_impl ↦ has_body
+      | in_trait ↦ not here.is_async
+      | in_trait_impl ↦ (has_body || spells "drop" here.name) && not here.is_async
+      | in_extern ↦ not (has_body || here.is_async) && is_empty here.generics.parameters
+    ]
+may_stand here in_module (Ast.static_item false _ _ Ast.none) =
+    is_some (attribute here "thread_local")
+may_stand here in_module (Ast.trait_item _ _ _ _ _) = not here.is_async
+may_stand here in_module (Ast.extern_block _ _) = here.is_unsafe && not here.is_async
+may_stand here in_module (Ast.impl_item _ sign (Ast.some _) _ _ _ _) =
+    not here.is_async && elim sign [ some TokenKind.Question ↦ false | _ ↦ true ]
+may_stand here container other = not (here.is_async || here.is_unsafe) && fits container other
+
+abbrev only_outlives : Ast Sort.predicate → Bool
+only_outlives (Ast.bounded _ _ bounds) =
+    all (elim [ Ast.lifetime_bound _ ↦ true | _ ↦ false ]) (list_of bounds)
+only_outlives _ = true
+
+-- Lifetimes mean nothing here, so an associated type that is generic only in them is a plain one.
+abbrev without_lifetimes : Ast Sort.declaration → Ast Sort.declaration
+without_lifetimes (Ast.type_alias name generics bounds earlier type later) =
+    let whole = Ast.type_alias name generics bounds earlier type later in
+    if is_empty (parameters_of whole) && all only_outlives (list_of earlier ++ list_of later)
+    then Ast.type_alias name Ast.nil bounds Ast.nil type Ast.nil
+    else whole
+without_lifetimes other = other
+
+abbrev is_left_out : Container → Ast Sort.declaration → Bool
+is_left_out in_module (Ast.impl_item _ _ _ _ (some _) _ _) = true
+is_left_out in_module _ = false
+is_left_out in_extern _ = false
+is_left_out _ (Ast.type_alias _ Ast.nil _ Ast.nil _ Ast.nil) = false
+is_left_out _ (Ast.type_alias _ _ _ _ _ _) = true
+is_left_out _ _ = false
+
+abbrev may_define : Container → Ast Sort.declaration → Bool
+may_define in_module (Ast.function_item _ _ Ast.nil _ _ _ Ast.nil (some _)) = true
+may_define in_module (Ast.type_alias _ Ast.nil _ _ _ _) = true
+may_define _ _ = false
+
+abbrev is_marked_safe : Modifiers → Bool
+is_marked_safe modifiers = spells "safe" (unwrap_or modifiers.word [])
+
+-- An extern function is unsafe unless it says otherwise.
+abbrev pub is_unsafe_in : (parent : Item) → Modifiers → Ast Sort.declaration → Bool
+is_unsafe_in parent modifiers (Ast.function_item _ _ _ _ _ _ _ _) =
+    modifiers.is_unsafe || parent.is_extern && not (is_marked_safe modifiers)
+is_unsafe_in _ modifiers _ = modifiers.is_unsafe
+
+abbrev pub check_placement : (parent here : Item) → Modifiers → Result Unit
+check_placement parent here modifiers = do
+  let syntax = without_lifetimes here.syntax
+  when (is_left_out (container_of parent) syntax)
+      (undecided "a named impl or a generic associated type")
+  elim here.syntax [
+    | Ast.function_item (some _) _ _ _ _ _ _ _ ↦ undecided "an extern function"
+    | Ast.extern_block abi _ ↦ when (not (spells "\"Rattle\"" abi)) (undecided "a foreign block")
+    | Ast.extern_crate _ _ ↦ undecided "an extern crate"
+    | _ ↦ done
+  ]
+  when (spells "asm" (unwrap_or modifiers.word [])) (undecided "an asm function")
+  require (may_stand here (container_of parent) syntax) "an item can't stand here"
+  when (is_marked_safe modifiers)
+      (require (here.is_extern && not here.is_unsafe) "this can't be marked safe")
+  when ((here.is_extern || is_some here.defines) && not (is_empty here.blocks))
+      (undecided "an extern item or its definition is in a body")
+  when (is_some here.defines) (
+      require (may_define (container_of parent) here.syntax && not here.is_async)
+        "this can't define an extern item")
+  when (is_some (attribute here "global_allocator")) (elim here.syntax [
+    | Ast.static_item _ _ _ (Ast.some _) ↦ done
+    | _ ↦ invalid "a global allocator is a static"
+  ])
+  require (not modifiers.is_final || is_trait parent) "only a trait's function is final"
+  for_each (heading here.syntax).1 (elim [
+    | Ast.const_parameter _ _ (Ast.named_type path) Ast.none ↦
+        require (is_just (text "usize") path) "not a usize"
+    | Ast.const_parameter _ _ _ (Ast.some _) ↦ undecided "a default for a const parameter"
+    | Ast.const_parameter _ _ _ _ ↦ invalid "not a usize"
+    | _ ↦ done
+  ])

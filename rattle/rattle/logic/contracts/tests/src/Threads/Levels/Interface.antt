@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the sleeping mutex and its guard own. `Contracts.antt` has its functions.
+mod Interface {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Shares use half, whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContractsTests.Threads.Levels.Contracts {𝓁} use LeveledDeclares, Rank, Ticket, lock_futex
+from RattleContractsTests.Threads.Sync.LockInterface {𝓁} use
+    content_in, flag_in, funlocked, guard_value, is_held, mutex_of, mutex_value
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value, unit
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Atom {𝓁} use has_promise, has_word, is_due
+from RattleOwnership.Builtin {𝓁} use datum_model, fmut, name_at
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, fat, fatom, fatomic, fborrow, feither, fincluded, fown, ftrue, fvariable,
+    ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
+from RattleOwnership.Name {𝓁} use
+    Name, a_token, arg_0, arg_1, concrete_of, datum_of, region_of, unmarked
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token, entire, halved
+from RattleOwnership.Values use IsPlace, Represents, int_type
+from RattleOwnership.Word {𝓁} use fseen
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Proofs.SepScript {𝓁} use held
+from RattleTriples.Obligations use Futex, Obligation
+from RattleTriples.State.Messages use latest_of
+from RattleTypes.Rules.Held {𝓁} use fopened
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- One time that a mutex is shared.
+pub record Lock : Type (𝓁 + 1) where
+  pub level : Rank
+  pub invariant : Name
+  pub content : Name
+  pub lifetime : Lifetime
+  pub address : Pointer
+  -- The ghost names of the content, of the holder's promise, and of a mark that is lent out for as
+  -- long as the lock is held.
+  pub tracker : ℕ
+  pub holder : ℕ
+  pub mark : ℕ
+  pub start : View
+
+abbrev pub LockNames : Type 0
+LockNames = ℕ × ℕ × ℕ × View
+
+abbrev pub lock_at : (level : Rank) (I T : Name) → Lifetime → Pointer → LockNames → Lock
+lock_at level I T β p z = record {
+  level = level;
+  invariant = I;
+  content = T;
+  lifetime = β;
+  address = p;
+  tracker = z.0;
+  holder = z.1;
+  mark = z.2;
+  start = z.3;
+}
+
+abbrev pub rank_in : Model → Rank
+rank_in m = (number_of (left_of m), number_of (right_of m))
+
+abbrev pub token_in : Name → Token
+token_in a = elim (datum_of a) [
+  | a_token τ ↦ τ
+  | _ ↦ record { lifetime = []; portions = λ _. entire }
+]
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub flag_of : Lock → Pointer
+  flag_of l = flag_in (concrete_of l.content) l.address
+
+  abbrev pub futex_of : Lock → Futex
+  futex_of l = lock_futex l.level (flag_of l).address
+
+  abbrev pub wake_of : Lock → ℕ → Obligation
+  wake_of l i = record { name = i; futex = futex_of l }
+
+  abbrev pub fkey : Lock → ℕ → Formula
+  fkey l i = fvariable l.holder (half whole) (number i)
+
+  abbrev pub fmark : Lock → Formula
+  fmark l = fvariable l.mark whole nil
+
+  -- While the lock is held, its holder has promised a wake-up.
+  abbrev pub fholder : Lock → (held : Bool) → Formula
+  fholder l false = fsome ℕ λ i. fkey l i ⋆ fkey l i
+  fholder l true = fsome ℕ λ i. fkey l i ⋆ fatom (has_promise (wake_of l i) true) ⋆ fmark l
+
+  abbrev pub fguarded : Lock → Formula
+  fguarded l = funlocked l.invariant l.content l.lifetime l.tracker l.address
+
+  abbrev pub fcontent : Lock → (held : Bool) → Formula
+  fcontent l held = cond held ftrue (fguarded l ⋆ fborrow l.lifetime (fmark l))
+
+  -- A wait may read an old value. So each unlock in the past is known to be followed by a wake.
+  abbrev pub fchange : Lock → (old new : Bool) (access : ℕ) → Formula
+  fchange l true false access = fsome ℕ λ i. fatom (is_due (wake_of l i) (eqb access))
+  fchange l _ _ access = ftrue
+
+  abbrev pub Says : Lock → Bytes → (held : Bool) → Type 0
+  Says l xs held = (v : Value) × Represents (int_type u32) (flag_of l) v xs × (is_held v ≡ held)
+
+  abbrev pub fpast : Lock → (held : Bool) → List Message → Formula
+  fpast l held [] = ffalse
+  fpast l held (m ∷ older) = fgiven (Says l m.bytes held) (
+      feither (ftruth (older ≡ [])) (
+        fgiven (m.is_update ≡ true)
+          (fsome Bool λ was. fchange l was held m.access ⋆ fpast l was older)))
+
+  abbrev pub freleased : Lock → (held : Bool) → Message → Formula
+  freleased l held m =
+      fsome ((V : View) × V ⊆ join l.start m.view) λ z. fseen z.0 ⋆ fat z.0 (fcontent l held)
+
+  abbrev pub flock_body : Lock → Formula
+  flock_body l = fsome ((born : View) × List Message × Bool × born ⊆ l.start) λ z.
+      fatom (has_word (flag_of l) 4 z.0 z.1)
+      ⋆ freleased l z.2 (latest_of z.1)
+      ⋆ fholder l z.2
+      ⋆ fpast l z.2 z.1
+
+  abbrev pub fhandle : Lock → Lifetime → Formula
+  fhandle l γ = fseen l.start ⋆ fatomic γ (flock_body l)
+
+  abbrev pub fleveled : Lock → Formula
+  fleveled l =
+      fsome (Lifetime × IsPlace (mutex_of (concrete_of l.content)) l.address)
+        λ z. fincluded l.lifetime z.0 ⋆ fhandle l z.0
+
+  abbrev pub fnot_locked : (I T : Name) → Value → Formula
+  fnot_locked I T v =
+      fsome
+        (Model
+          × (flag content : Value) × (mutex_value (concrete_of T) flag content ≡ v)
+          × (is_held flag ≡ false))
+        λ z. fown T z.0 z.2 ⋆ fown I z.0 unit
+
+  abbrev pub leveled_meaning : Name → Definition
+  leveled_meaning a =
+      let I = unmarked (arg_0 (arg_1 a)) in
+      let T = unmarked (arg_1 (arg_1 a)) in
+      record {
+        owned = λ _. fnot_locked I T;
+        lent = λ β _ p.
+            fsome LockNames λ z. fleveled (lock_at (rank_in (datum_model (arg_0 a))) I T β p z);
+        pinned = none;
+      }
+
+  abbrev pub fleveled_guard :
+      Lifetime → (level : Rank) → Ticket → (I T : Name) → Model → Value → Formula
+  fleveled_guard κ level ticket I T m v =
+      fsome
+        (Lifetime
+          × (p : Pointer) × LockNames
+          × Lifetime
+          × (guard_value (concrete_of T) p ≡ v)
+          × (ticket.1 ≡ (flag_in (concrete_of T) p).address)
+          × IsPlace (mutex_of (concrete_of T)) p)
+        λ z.
+          let l = lock_at level I T z.0 z.1 z.2 in
+          fincluded κ z.0
+          ⋆ fmut z.0 T (pair (number l.tracker) m) (content_in (concrete_of T) z.1)
+          ⋆ fincluded κ z.3
+          ⋆ fhandle l z.3
+          ⋆ fkey l ticket.0
+          ⋆ fopened z.0 (fmark l) (halved ticket.2)
+
+  -- Nothing reads through a `&` to a guard.
+  abbrev pub leveled_guard_meaning : Name → Definition
+  leveled_guard_meaning a =
+      let ns = datum_model (name_at a 1) in
+      record {
+        owned =
+            fleveled_guard (region_of (arg_0 a)) (rank_in (left_of ns))
+              (number_of (left_of (right_of ns)), number_of (left_of (right_of (right_of ns))),
+                token_in (name_at a 2))
+              (unmarked (name_at a 3)) (unmarked (name_at a 4));
+        lent = λ _ _ _. ftrue;
+        pinned = none;
+      }
+
+-- A client also sees `lock_exports`, for the MIR types.
+abbrev pub leveled_exports : Exports
+leveled_exports = record no_exports {
+  definitions = [ (700, leveled_meaning), (701, leveled_guard_meaning) ];
+  specs = one_triple_each LeveledDeclares;
+}

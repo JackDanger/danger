@@ -1,0 +1,89 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules that make acquire and release useful.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleLanguage.Options use all
+from RattleMachine.History use
+    Access, History, Message, View, conflict, message_at_age, record_access, sees_conflicts
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use done, impossible, require, ◌>>◌
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+passes_seen : (view : View) (messages : List Message) (seen_age age : ℕ) (seen : Message)
+    → get_elem? messages seen_age ≡ some seen
+    → view seen.access ≡ true
+    → seen_age < age
+    → all (λ (newer : Message). not (view newer.access)) (take age messages) ≡ false
+passes_seen _ [] _ _ seen found _ _ = absurd (none-ne-some seen found)
+passes_seen _ (_ ∷ _) _ zero _ _ _ older = absurd omega
+passes_seen view (first ∷ rest) zero (suc age) seen found is_seen _ = grind_qf
+passes_seen view (first ∷ rest) (suc seen_age) (suc age) seen found is_seen older =
+    grind_qf only (passes_seen view rest seen_age age seen found is_seen omega)
+
+-- Coherence: a thread that has seen a message can't read an older one.
+pub no_older_message : (view : View) (messages : List Message) (seen_age age : ℕ) (seen : Message)
+    → get_elem? messages seen_age ≡ some seen
+    → view seen.access ≡ true
+    → seen_age < age
+    → message_at_age view age messages ≡ impossible
+no_older_message view messages seen_age age seen found is_seen older =
+    rw (passes_seen view messages seen_age age seen found is_seen older)
+
+and_implies : (a b c : Bool) → ((not a || b) && c ≡ true) ↔ ((a ≡ true → b ≡ true) × (c ≡ true))
+and_implies true b c = (grind_qf, λ both. ap₂ ◌&&◌ (both.0 refl) both.1)
+and_implies false _ _ = (λ holds. (λ never. absurd (false≢true never), holds), λ both. both.1)
+
+pub sees_conflicts_iff : (view : View) (new : Access) (first : ℕ) (accesses : List Access)
+    → (sees_conflicts view new first accesses ≡ true) ↔ (
+        (i : ℕ) (old : Access)
+        → get_elem? accesses i ≡ some old
+        → conflict old new ≡ true
+        → view (first + i) ≡ true)
+sees_conflicts_iff _ _ _ [] = (λ _ _ old found. absurd (none-ne-some old found), λ _. refl)
+sees_conflicts_iff view new first (head ∷ rest) =
+    let later = sees_conflicts_iff view new (first + 1) rest in
+    let parts =
+      and_implies (conflict head new) (view first) (sees_conflicts view new (first + 1) rest) in
+    let here : first + 0 ≡ first = omega in
+    let shift : (i : ℕ) → first + suc i ≡ first + 1 + i = omega in
+    (λ sees. elim [
+      | zero ↦ λ old found clash.
+          ap view here
+          ∙ (parts.0 sees).0 (ap (λ it. conflict it new) (some-injective head old found) ∙ clash)
+      | suc i ↦ λ old found clash. ap view (shift i) ∙ later.0 (parts.0 sees).1 i old found clash
+    ],
+      λ each. parts.1 (λ clash. ap view (sym here) ∙ each 0 head refl clash,
+        later.1 λ i old found clash. ap view (sym (shift i)) ∙ each (suc i) old found clash))
+
+-- An access that doesn't fault happens after every earlier one that it conflicts with.
+pub conflicts_are_ordered :
+    (me : ThreadId) (new : Access) (history : History) (number : ℕ) (old : Access)
+    → get_elem? history.accesses number ≡ some old
+    → conflict old new ≡ true
+    → IfDone (record_access me new history) λ _. history.views me number ≡ true
+conflicts_are_ordered me new history number old found conflicting =
+    by_races (sees_conflicts (history.views me) new 0 history.accesses) _ refl
+  where
+    by_races : (b : Bool) (after : History)
+        → sees_conflicts (history.views me) new 0 history.accesses ≡ b
+        → IfDone (require b >> done after) λ _. history.views me number ≡ true
+    by_races false _ _ = tt
+    by_races true _ sees =
+        let same : number ≡ 0 + number = omega in
+        ap (history.views me) same
+        ∙ (sees_conflicts_iff (history.views me) new 0 history.accesses).0 sees number old found
+            conflicting
+
+-- A thread forgets nothing, and has seen its own access.
+pub views_grow : (me : ThreadId) (new : Access) (history : History) (id : ThreadId) (number : ℕ)
+    → (history.views id number ≡ true) ⊎ ((id ≡ me) × (number ≡ length history.accesses))
+    → IfDone (record_access me new history) λ after. after.views id number ≡ true
+views_grow me new history id number seen = grind_qf

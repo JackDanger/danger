@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction, which may take several attempts and enter the kernel.
+
+from RattleX86Execution.Trees use Space, saving_wp
+from RattleX86Thread.Kernel use kernel_wp
+from RattleX86Thread.Setup use IsUsed, Outside, Process, Setup, Trace, linux
+from RattleX86Thread.Thread use IsAlone, view
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Init use Bool, Fin, [], false, suc, true, ◌#◌, ◌≡◌, ◌⊎◌
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Prog
+use X86.Sem.Segmentation
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Regs, UserRegs
+from X86.State.Translation use AccessKind, PageFaultCause, Translation
+from X86User.Linux.Interface use ExitStatus
+use X86User.Linux.State
+use X86User.Machine.AddressSpace
+from X86User.Machine.Entry use NothingPending, syscallContext
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.Modelled use CommitsInModel
+from X86User.Machine.UserConfig use UserMode
+from X86User.Machine.UserMachine use Thread, Threads-get
+
+-- How the machine answers an attempt that began with these registers.
+abbrev pub space : Setup → (start : Regs) (MayPage : Type 0) → Space
+space setup start MayPage = record {
+  profile = setup.config.cfg.profile;
+  Translates = λ address access found.
+      (found ≡ AddressSpace.translate (State.space setup.kernel) address access)
+      ⊎ ((place : PAddr) × (found ≡ Translation.ok place)
+          × AddressSpace.MayMap (State.space setup.kernel) access.kind (Bits.toNat address) place)
+      ⊎ (MayPage × (cause : PageFaultCause) × (found ≡ Translation.pageFault cause));
+  MayTranslate = λ address _. Segmentation.canonical start address ≡ true;
+  IsReadable = IsUsed setup AccessKind.read;
+  IsWritable = IsUsed setup AccessKind.write;
+  IsExecutable = IsUsed setup AccessKind.execute;
+  MayBeSaved = λ _. ⊥;
+  IsHarmless = λ _. ⊥;
+}
+
+abbrev pub Sight : Type 1
+Sight = UserRegs → Contents → Trace → Type 0
+
+-- What the thread sees before and after the instruction, and how the process may end instead.
+pub record Plan : Type 1 where
+  pub Before : Sight
+  pub After : Sight
+  pub Ends : Trace → ExitStatus → Type 0
+
+-- The thread is between instructions, and sees this.
+pub record IsPoised (setup : Setup) (Seen : Sight) (process : Process) : Type 0 where
+  pub is_alone : IsAlone setup process
+  pub kernel : process.kernel ≡ setup.kernel
+  pub user : UserRegs
+  pub thread : Threads-get process.threads 0 ≡ Thread.ready user
+  pub seen : Seen user (view process.mem) process.trace
+
+mod _ (setup : Setup) (world : Outside) (plan : Plan) where
+  -- The kernel goes back to a thread that meets `Seen`, or ends the process.
+  abbrev pub Handles : (Seen : Sight) → KernelEntry → UserRegs → Contents → Trace → Type 0
+  Handles Seen entry user memory trace =
+      kernel_wp world memory plan.Ends
+        (λ back state later. (state ≡ setup.kernel) × Seen back memory later)
+        (linux.enter 0 user entry) [] setup.kernel trace
+
+  -- An attempt that succeeds stays in user mode, or is a system call.
+  abbrev pub Commits : Trace → (last saved : Regs) → Contents → (in_user_mode : Bool) → Type 0
+  Commits trace last _ memory true = plan.After last.user memory trace
+  Commits trace last saved memory false =
+      Handles plan.After KernelEntry.syscall (syscallContext saved last) memory trace
+
+  -- What is left of an attempt succeeds, or faults and starts again. It faults only if Linux
+  -- paged memory out, so a fair run doesn't do that forever.
+  pub record Attempts (start : Regs) (is_delayed : Bool) (rest : Prog Regs) (memory : Contents)
+      (trace : Trace) : Type 0 where
+    pub no_protection_key : Bits.slice start.pkru 0 2 ≡ 0 # 2
+    pub is_safe :
+        saving_wp
+          (space setup start (Unit {0}))
+          (λ fault saved left. Handles plan.Before (KernelEntry.fault fault) saved.user left trace)
+          (λ last saved left.
+            CommitsInModel saved last (Regs-inUserMode last)
+            × Commits trace last saved left (Regs-inUserMode last))
+          rest start memory
+    pub only_pages :
+        is_delayed ≡ false
+        → saving_wp (space setup start ⊥) (λ _ _ _. ⊥) (λ _ _ _. Unit {0}) rest start memory
+
+  -- What a program proves of its plan.
+  pub record IsFollowed : Type 0 where
+    pub instruction :
+        (core : Fin (suc setup.config.lastCore)) (start : Regs) (memory : Contents) (trace : Trace)
+        → UserMode setup.config start.system
+        → NothingPending start.hidden
+        → plan.Before start.user memory trace
+        → Attempts start false
+            (x86Isa (setup.config.cfg.cpu core) start EntryPoint.instruction)
+            memory trace
+    pub interrupt : (user : UserRegs) (memory : Contents) (trace : Trace)
+        → plan.Before user memory trace
+        → Handles plan.Before KernelEntry.interrupt user memory trace

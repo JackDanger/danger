@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the turner's state stands for a scope, and how its steps add up.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as mir-specs-Bodies-Body, append, body_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.recursion.specs.Moving use GathersInVariable
+from Rattle.recursion.specs.Steps use
+    Advanced, Counted, Pushed, Turning, TurningStatement, WroteFirst
+from Rattle.recursion.specs.Views use
+    Describes, OfFunction, SameWalk, around, ending_at, maybe_join, scope_of
+from Rattle.recursion.types use owed-Level as Level, owed-Walk as Walk, turn-Turner as Turner
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Body, Function, FunctionRef, Operand, Statement, block, call, exit, local_types, loop, skip, ◌⨾◌
+from RattleLemmas.Options use IsSome, option_to_list
+from RattleRecursion.Moves use Move, moving, pass_arguments
+from RattleRecursion.Owed use Ending, Join, Owed, after_call, elsewhere, ending, push
+from RattleRecursion.Turning use
+    Scope, Turns, TurnsStatement, after, at_last_call, before, destination_of, in_block, in_loop,
+    in_turn, inside, is_gatherer, is_itself, paying
+from native.List use get_elem?, length, length as vec_len, take
+from std.Bool use cond, not, true, ◌&&◌
+from std.List use List, List as Vec, [], append_assoc, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Around : Type 0
+Around = Ending × (ℕ → Ending)
+
+abbrev within : Walk → Around → Option Level → Around
+within walk outer found = elim found [
+  | some (Level.Rest rest) ↦
+      (ending (maybe_join walk.join) (ty_of walk.result) outer.0 outer.1 (body_of rest), outer.1)
+  | some Level.Block ↦ (outer.0, push outer.0 outer.1)
+  | some Level.Loop ↦ (elsewhere, push elsewhere outer.1)
+  | none ↦ (elsewhere, λ _. elsewhere)
+]
+
+in_front : {A : Type 0} (list more : List A) (index : ℕ)
+    → index < length list
+    → get_elem? (list ++ more) index ≡ get_elem? list index
+in_front [] _ _ never = absurd (omega only never)
+in_front (_ ∷ _) _ zero _ = refl
+in_front (_ ∷ rest) more (suc index) p = in_front rest more index (omega only p)
+
+at_end : {A : Type 0} (list : List A) (last : A)
+    → get_elem? (list ++ last ∷ []) (length list) ≡ some last
+at_end [] _ = refl
+at_end (_ ∷ rest) last = at_end rest last
+
+mod _ (old new : Walk) (more : List Level) (join : new.join ≡ old.join)
+    (result : new.result ≡ old.result) (levels : new.levels ≡ old.levels ++ more) where
+  same_below : (depth : ℕ) → depth ≤ length old.levels → around new depth ≡ around old depth
+  same_below zero _ = refl
+  same_below (suc depth) p = λ i.
+      within (record old { join = join i; result = result i }) (same_below depth (omega only p) i)
+        (((λ j. get_elem? (levels j) depth) ∙ in_front old.levels more depth (omega only p)) i)
+
+abbrev at_top : Walk → Around
+at_top walk = around walk (length walk.levels)
+
+same_top : (old new : Walk) → SameWalk old new → at_top new ≡ at_top old
+same_top old new (join, result, levels) =
+    ap (λ list. around new (length list)) levels
+    ∙ same_below old new [] join result (levels ∙ sym (std.List.append-nil _)) _ omega
+
+pushed_top : (old new : Walk) (level : Level)
+    → new.join ≡ old.join
+    → new.result ≡ old.result
+    → new.levels ≡ old.levels ++ level ∷ []
+    → at_top new ≡ within old (at_top old) (some level)
+pushed_top old new level join result levels =
+    let count = length old.levels in
+    let longer : length new.levels ≡ suc count =
+      omega only (ap length levels, native.List.length-append old.levels [ level ]) in
+    ap (around new) longer ∙ λ i.
+    within (record old { join = join i; result = result i })
+      (same_below old new [ level ] join result levels count omega i)
+      (((λ j. get_elem? (levels j) count) ∙ at_end old.levels level) i)
+
+abbrev with_top : ℕ → Around → List ℕ → Scope
+with_top depth top assigned = record {
+  depth = depth;
+  next = top.0;
+  exits = top.1;
+  assigned = reverse assigned;
+}
+
+-- A fact about the function, the join and a scope.
+abbrev Fact : Type 1
+Fact = Option Join → ℕ → Function → Scope → Type 0
+
+moved : (P : Fact) (old new : Turner) (from : Function → Scope) (to : Scope)
+    → new.walk.join ≡ old.walk.join
+    → new.walk.result ≡ old.walk.result
+    → new.header ≡ old.header
+    → ((f : Function) → ty_of old.walk.result ≡ f.result → to ≡ from f)
+    → OfFunction new (λ f. P (maybe_join new.walk.join) new.header.now.id f to)
+    → OfFunction old λ f. P (maybe_join old.walk.join) old.header.now.id f (from f)
+moved P old new from to join result header scope it f describes same =
+    coe 0 1
+      (i.
+        P (maybe_join (join i)) (header i).now.id f (scope f (ap ty_of same ∙ describes.result) i))
+      (it f (subst (λ h. Describes h f) (sym λ i. (header i).now) describes)
+        (result ∙ same ∙ sym λ i. (header i).now.result))
+
+pub counted_refl : (it : Turner) (calls : ℕ) → Counted it it calls
+counted_refl _ _ = record {
+  walk = (refl, refl, refl);
+  header = refl;
+  assigned = refl;
+  counts_up = omega;
+  had_call = λ never. absurd (omega only never);
+}
+
+pub counted_then : {a b c : Turner} {m n : ℕ} (total : ℕ)
+    → m ≤ total
+    → n ≤ total
+    → Counted a b m
+    → Counted b c n
+    → Counted a c total
+counted_then _ p q first second = record {
+  walk = (second.walk.0 ∙ first.walk.0, second.walk.1 ∙ first.walk.1, second.walk.2 ∙ first.walk.2);
+  header = second.header ∙ first.header;
+  assigned = second.assigned ∙ first.assigned;
+  counts_up = omega only (first.counts_up, second.counts_up);
+  had_call = λ grew.
+      grind_qf only
+        (grew, p, q, first.counts_up, second.counts_up, first.had_call, second.had_call);
+}
+
+pub advanced : {a b : Turner} {m : ℕ} → Counted a b m → Advanced a b m
+advanced it = record {
+  walk = it.walk;
+  header = it.header;
+  more = [];
+  assigned = it.assigned ∙ sym (std.List.append-nil _);
+  counts_up = it.counts_up;
+  had_call = it.had_call;
+}
+
+pub advanced_then : {a b c : Turner} {m n : ℕ} (total : ℕ)
+    → m ≤ total
+    → n ≤ total
+    → Advanced a b m
+    → Advanced b c n
+    → Advanced a c total
+advanced_then {a} _ p q first second = record {
+  walk = (second.walk.0 ∙ first.walk.0, second.walk.1 ∙ first.walk.1, second.walk.2 ∙ first.walk.2);
+  header = second.header ∙ first.header;
+  more = first.more ++ second.more;
+  assigned =
+      second.assigned
+      ∙ ap (λ list. list ++ second.more) first.assigned
+      ∙ append_assoc a.assigned first.more second.more;
+  counts_up = omega only (first.counts_up, second.counts_up);
+  had_call = λ grew.
+      grind_qf only
+        (grew, p, q, first.counts_up, second.counts_up, first.had_call, second.had_call);
+}
+
+pub still_gathers : (old new : Turner)
+    → SameWalk old.walk new.walk
+    → new.header ≡ old.header
+    → GathersInVariable old.header.now old.walk.join
+    → GathersInVariable new.header.now new.walk.join
+still_gathers _ _ walk header gathers =
+    coe 1 0 (i. GathersInVariable (header i).now (walk.0 i)) gathers
+
+mod _ {old new : Turner} {calls : ℕ} (it : Counted old new calls) (depth : ℕ) where
+  same_scope : scope_of new depth ≡ scope_of old depth
+  same_scope = λ i. with_top depth (same_top old.walk new.walk it.walk i) (it.assigned i)
+
+  pub turning_earlier : {a b : Body} → Turning new depth a b → Turning old depth a b
+  turning_earlier {a} {b} h = record {
+    out =
+        moved (λ join id f scope. Turns join id f scope a b) old new (λ _. scope_of old depth)
+          (scope_of new depth) it.walk.0 it.walk.1 it.header (λ _ _. same_scope) h.out;
+  }
+
+one_more : {depth inner : ℕ} → inner ≡ depth + 1 → inner ≡ suc depth
+one_more p = omega only p
+
+mod _ {old new : Turner} (depth inner : ℕ) (deeper : inner ≡ depth + 1) {a b : Body} where
+  pub turning_block :
+      Pushed old new Level.Block
+      → Turning new inner a b
+      → TurningStatement old depth (block a) (block b)
+  turning_block it h = record {
+    out = λ f describes same. in_block (
+        moved (λ join id g scope. Turns join id g scope a b) old new
+          (λ g.
+            inside (maybe_join old.walk.join) old.header.now.id g (scope_of old depth)
+              (scope_of old depth).next)
+          (scope_of new inner) it.join it.result it.header
+          (λ _ _ i.
+            with_top (one_more deeper i)
+              (pushed_top old.walk new.walk Level.Block it.join it.result it.levels i)
+              (it.assigned i))
+          h.out f describes same);
+  }
+
+  pub turning_loop :
+      Pushed old new Level.Loop
+      → Turning new inner a b
+      → TurningStatement old depth (loop a) (loop b)
+  turning_loop it h = record {
+    out = λ f describes same. in_loop (
+        moved (λ join id g scope. Turns join id g scope a b) old new
+          (λ g.
+            inside (maybe_join old.walk.join) old.header.now.id g (scope_of old depth) elsewhere)
+          (scope_of new inner) it.join it.result it.header
+          (λ _ _ i.
+            with_top (one_more deeper i)
+              (pushed_top old.walk new.walk Level.Loop it.join it.result it.levels i)
+              (it.assigned i))
+          h.out f describes same);
+  }
+
+shorter : {A : Type 0} (list left dropped : List A) (last : A)
+    → list ++ last ∷ [] ≡ left ++ dropped
+    → length dropped ≡ 1
+    → left ≡ list
+shorter {A} list left dropped last same one =
+    let count : length left ≡ length list = omega only (ap length same, one,
+      native.List.length-append list [ last ], native.List.length-append left dropped) in
+    sym (take_front left dropped) ∙ (λ i. take (count i) (sym same i)) ∙ take_front list [ last ]
+  where
+    take_front : (a b : List A) → take (length a) (a ++ b) ≡ a
+    take_front [] _ = refl
+    take_front (first ∷ rest) b = ap (λ it. first ∷ it) (take_front rest b)
+
+one_item : {A : Type 0} (it : Maybe A) → IsSome it → length (option_to_list it) ≡ 1
+one_item (Some _) _ = refl
+one_item None never = cc
+
+pub pushing : (old : Turner) (levels : Vec Level) (level : Level)
+    → levels ≡ old.walk.levels ++ level ∷ []
+    → Pushed old (record old { walk = record old.walk { levels = levels } }) level
+pushing _ _ _ p = record {
+  join = refl;
+  result = refl;
+  levels = p;
+  header = refl;
+  assigned = refl;
+  calls = refl;
+}
+
+-- The level is taken off again.
+pub popped :
+    {old pushed inner : Turner} {level : Level} {calls : ℕ} (new : Turner) (dropped : Maybe Level)
+    → Pushed old pushed level
+    → Counted pushed inner calls
+    → inner.walk.levels ≡ new.walk.levels ++ option_to_list dropped
+    → (0 < vec_len inner.walk.levels → IsSome dropped)
+    → (new.walk.join ≡ inner.walk.join) × (new.walk.result ≡ inner.walk.result)
+    → (new.header ≡ inner.header) × (new.assigned ≡ inner.assigned) × (new.calls ≡ inner.calls)
+    → Counted old new calls
+popped {old} {inner} {level} new dropped first second levels one walk rest = record {
+  walk = (walk.0 ∙ second.walk.0 ∙ first.join, walk.1 ∙ second.walk.1 ∙ first.result,
+      shorter old.walk.levels new.walk.levels (option_to_list dropped) level
+        (sym (second.walk.2 ∙ first.levels) ∙ levels)
+        (one_item dropped (
+          one (
+            omega only (ap length (second.walk.2 ∙ first.levels),
+              native.List.length-append old.walk.levels [ level ])))));
+  header = rest.0 ∙ second.header ∙ first.header;
+  assigned = rest.1 ∙ second.assigned ∙ first.assigned;
+  counts_up = omega only (first.calls, second.counts_up, rest.2);
+  had_call = λ grew. second.had_call (omega only (grew, first.calls, rest.2));
+}
+
+abbrev pub listed : Option ℕ → List ℕ
+listed (some local) = [ local ]
+listed none = []
+
+abbrev pub TurningBefore : Turner → (depth : ℕ) (rest : Body) (old new : Statement) → Type 0
+TurningBefore it depth rest old new =
+    let join = maybe_join it.walk.join in
+    OfFunction it λ f.
+      TurnsStatement join it.header.now.id f
+        (before join it.header.now.id f (scope_of it depth) rest) old new
+
+pub under_rest :
+    {old pushed : Turner} {it written : Statement} (depth : ℕ) (rest : mir-specs-Bodies-Body)
+    → Pushed old pushed (Level.Rest rest)
+    → TurningStatement pushed depth it written
+    → TurningBefore old depth (body_of rest) it written
+under_rest {old} {pushed} {it} {written} depth rest first turns =
+    let of_join = maybe_join old.walk.join in
+    moved (λ j id g scope. TurnsStatement j id g scope it written) old pushed
+      (λ g. before of_join old.header.now.id g (scope_of old depth) (body_of rest))
+      (scope_of pushed depth) first.join first.result first.header
+      (λ g is.
+        (λ i.
+          with_top depth
+            (pushed_top old.walk pushed.walk (Level.Rest rest) first.join first.result first.levels
+              i)
+            (first.assigned i))
+        ∙ λ i. record (scope_of old depth) {
+          next = ending of_join (is i) (at_top old.walk).0 (at_top old.walk).1 (body_of rest);
+        })
+      turns.out
+
+-- A statement has been written, and its destination is now assigned.
+pub wrote_first :
+    {old : Turner} {start end : Body} (it written : Statement) (middle new : Turner) (depth : ℕ)
+    (rest : Body)
+    → end ≡ append start (written ⨾ skip)
+    → TurningBefore old depth rest it written
+    → Counted old middle (RattleRecursion.Turning.calls_in it)
+    → SameWalk middle.walk new.walk × (new.header ≡ middle.header) × (new.calls ≡ middle.calls)
+    → new.assigned ≡ middle.assigned ++ listed (destination_of it)
+    → WroteFirst old new depth it rest start end
+wrote_first {old} it written middle new depth rest appends turns counted same assigned =
+    let join = same.0.0 ∙ counted.walk.0 in
+    let result = same.0.1 ∙ counted.walk.1 in
+    let walk : SameWalk old.walk new.walk = (join, result, same.0.2 ∙ counted.walk.2) in
+    let header = same.1 ∙ counted.header in
+    let more = assigned ∙ ap (λ list. list ++ listed (destination_of it)) counted.assigned in
+    record {
+      advanced = record {
+        walk = walk;
+        header = header;
+        more = listed (destination_of it);
+        assigned = more;
+        counts_up = omega only (counted.counts_up, same.2);
+        had_call = λ grew. counted.had_call (omega only (grew, same.2));
+      };
+      written = written;
+      appends = appends;
+      turns = λ later h. record {
+        out = λ f describes equal. in_turn (turns f describes equal) (
+            moved (λ j id g scope. Turns j id g scope rest later) old new
+              (λ g. after (maybe_join old.walk.join) old.header.now.id g (scope_of old depth) it)
+              (scope_of new depth) join result header
+              (λ _ _.
+                (λ i. with_top depth (same_top old.walk new.walk walk i) (more i))
+                ∙ by_destination (destination_of it))
+              h.out f describes equal);
+      };
+    }
+  where
+    by_destination : (found : Option ℕ)
+        → with_top depth (at_top old.walk) (old.assigned ++ listed found)
+          ≡ elim found as (λ _. Scope) [
+            | some local ↦ record (scope_of old depth) {
+              assigned = local ∷ (scope_of old depth).assigned;
+            }
+            | none ↦ scope_of old depth
+          ]
+    by_destination (some local) = λ i. record (scope_of old depth) {
+      assigned = std.List.reverse-append old.assigned [ local ] i;
+    }
+    by_destination none = ap (with_top depth (at_top old.walk)) (std.List.append-nil old.assigned)
+
+-- A last call, from what the checks found. `later` is the turner after the walk.
+pub restarted :
+    (old later : Turner) (depth destination : ℕ) (callee : FunctionRef) (arguments : List Operand)
+    (moves : List Move) (rest : Body) (owed : Owed) (code : Body)
+    → SameWalk old.walk later.walk × (later.header ≡ old.header) × (later.assigned ≡ old.assigned)
+    → ((f : Function)
+        → Describes old.header.now f
+        → is_itself none old.header.now.id f callee ≡ true)
+    → ((f : Function)
+        → Describes old.header.now f
+        → pass_arguments
+            (local_types f)
+            f.parameters
+            (λ local. not (is_gatherer (maybe_join later.walk.join) local))
+            arguments moves
+          ≡ true)
+    → ending_at old.walk (length old.walk.levels) rest (after_call destination) ≡ some owed
+    → OfFunction later (λ f.
+      paying
+        (maybe_join later.walk.join)
+        later.header.now.id f
+        (reverse later.assigned)
+        owed
+        (moving moves (exit depth ⨾ skip))
+      ≡ some code)
+    → Turning old depth (call destination callee arguments ⨾ rest) code
+restarted old later depth destination callee arguments moves rest owed code same own passes found
+      pays =
+    record {
+      out = λ f describes equal.
+          let join = maybe_join old.walk.join in
+          let last = moving moves (exit depth ⨾ skip) in
+          let paid =
+            λ (it : Owed). paying join old.header.now.id f (reverse old.assigned) it last in
+          let can_move : pass_arguments (local_types f) f.parameters
+                (λ local. not (is_gatherer join local)) arguments moves
+              ≡ true =
+            coe 0 1
+              (i.
+                pass_arguments (local_types f) f.parameters
+                  (λ local. not (is_gatherer (maybe_join (same.0.0 i)) local)) arguments moves
+                ≡ true)
+              (passes f describes) in
+          let is_owed : ending join f.result (at_top old.walk).0 (at_top old.walk).1 rest
+                (after_call destination)
+              ≡ some owed =
+            (λ i.
+              ending join (sym (ap ty_of equal ∙ describes.result) i) (at_top old.walk).0
+                (at_top old.walk).1 rest (after_call destination))
+            ∙ found in
+          let is_paid : paid owed ≡ some code =
+            moved (λ j id g scope. paying j id g scope.assigned owed last ≡ some code) old later
+              (λ _. scope_of old depth)
+              (record (scope_of old depth) { assigned = reverse later.assigned }) same.0.0 same.0.1
+              same.1 (λ _ _ i. record (scope_of old depth) { assigned = reverse (same.2 i) }) pays f
+              describes equal in
+          at_last_call destination callee arguments moves rest code
+            ((λ i. cond (own f describes i && can_move i) (bind (is_owed i) paid) none) ∙ is_paid);
+    }

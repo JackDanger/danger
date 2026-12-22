@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a state of MIR tells of the run that led to it.
+--
+-- A thread's region is unmapped, and the thread exits, long after MIR has left the spawn.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBehavior.Behavior use next_operation
+from RattleBehavior.Budget use Usage, asks, new_threads, usage_after
+from RattleDenotation.Operations use Builtin, Invocation, on_world, plain, spawn
+from RattleInstances.Behavior use MayReach, Source, StartsIn, as_loaded
+from RattleInstances.Fairness use mover
+from RattleInstances.Machine use
+    Step, StepBy, Steps, first_step, no_steps, pauses, schedules, spawns, wakes_up
+from RattleInstances.Program use initial_memory
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use bind
+from RattleMachine.Machine use State, halted, running, start
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, impossible
+from RattleThreads.Needs use MaySpawn
+from RattleTrees.Node use op
+from native.List use get_elem?, length, length-set
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub thread_count : State → ℕ
+thread_count (running threads _) = length threads
+thread_count (halted _ _) = 0
+
+starts_alone : (main : Invocation) (memory : Result Memory) (state : State)
+    → start main memory ≡ some state
+    → ¬ (1 < thread_count state)
+starts_alone _ impossible state never _ = none-ne-some state never
+starts_alone _ _ state found many = omega (ap thread_count (some-injective _ state found), many)
+
+pub record HasPast (source : Source) (state : State) (used : Usage) : Type 0 where
+  pub leads_on : (last : State)
+      → Steps source.program state last
+      → (first : State) × StartsIn source first × Steps source.program first last
+  pub has_tried : 0 < used new_threads → MaySpawn source
+  pub has_spawned : 1 < thread_count state → MaySpawn source
+
+mod _ {source : Source} where
+  pub no_past : {state : State} → StartsIn source state → HasPast source state λ _. 0
+  no_past {state} starts = record {
+    leads_on = λ _ steps. (state, starts, steps);
+    has_tried = λ never. absurd (omega never);
+    has_spawned = λ many. absurd (
+        starts_alone source.main (initial_memory (as_loaded source.config source.program) starts.0)
+          state starts.1 many);
+  }
+
+  mod _ {threads : List Thread} {world : World} {used : Usage}
+      (past : HasPast source (running threads world) used) (id : ThreadId) where
+    pub is_reached : {thread : Thread} {operation : Builtin}
+        → get_elem? threads id ≡ some thread
+        → next_operation thread ≡ some operation
+        → MayReach source operation
+    is_reached found is_next =
+        let (first, starts, steps) = past.leads_on _ (no_steps (running threads world)) in
+        record {
+          first = first;
+          starts = starts;
+          threads = threads;
+          world = world;
+          steps = steps;
+          id = id;
+          is_next = ap (λ (it : Option Thread). bind it next_operation) found ∙ is_next;
+        }
+
+    asks_to_spawn : (thread : Thread)
+        → get_elem? threads id ≡ some thread
+        → 0 < asks source.config thread new_threads
+        → MaySpawn source
+    asks_to_spawn (at_node (op (inl (spawn invocation _)) _) _) found _ =
+        (invocation, _, is_reached found refl)
+    asks_to_spawn (at_node (op (inl (on_world (plain (map_pages _)))) _) _) _ never =
+        absurd (omega never)
+    asks_to_spawn _ _ never = absurd (omega never)
+
+    only_spawns_add : {thread : Thread} {after : State}
+        → StepBy source.program threads world id thread after
+        → get_elem? threads id ≡ some thread
+        → 1 < thread_count after
+        → MaySpawn source
+    only_spawns_add (spawns invocation _ _) found _ = (invocation, _, is_reached found refl)
+    only_spawns_add _ _ many = past.has_spawned (grind only (many, length-set))
+
+  pub past_after : {before after : State} {used : Usage} (step : Step source.program before after)
+      → HasPast source before used
+      → HasPast source after (usage_after source.config (mover step) used)
+  past_after {used} (schedules threads world id thread found awake move) past = record {
+    leads_on = λ last steps.
+        past.leads_on last (first_step (schedules threads world id thread found awake move) steps);
+    has_tried = λ has_asked.
+        let cases : (0 < used new_threads) ⊎ (0 < asks source.config thread new_threads) =
+          omega has_asked in
+        elim cases [
+          | inl earlier ↦ past.has_tried earlier
+          | inr now ↦ asks_to_spawn past id thread found now
+        ];
+    has_spawned = only_spawns_add past id move found;
+  }
+  past_after (wakes_up threads world id asleep) past = record {
+    leads_on =
+        λ last steps. past.leads_on last (first_step (wakes_up threads world id asleep) steps);
+    has_tried = past.has_tried;
+    has_spawned = past.has_spawned;
+  }
+  past_after (pauses _) past = past

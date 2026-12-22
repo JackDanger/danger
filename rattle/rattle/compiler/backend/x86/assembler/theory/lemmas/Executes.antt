@@ -1,0 +1,588 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each instruction does on the optimizing backend's machine what it does on ours.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use InRange, number, xmm_number
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, add_with, bit, borrow_with, byte_count, compute,
+    destination, effective, execute, four_times, immediate_word, join_with, load, mask_with, negate,
+    push, quarter, same_quarters, set_flags, set_register, set_wide, set_xmm, signed_div,
+    signed_rem, stored, subtract_with, test, top_bits, unknown_flags, wrap
+from Rattle.assembler.types use
+    Adc, Add, Alu, And, Below, Bits, Bits16, Bits32, Bits64, Bits8, Call, CallIndirect,
+    ClearHighHalves, Cmov, Cmp, Cqo, Div, Double, EqualWide, Float, FloatToFloat, FloatToInt,
+    FromXmm, Idiv, Imm, Imul, IntToFloat, Jump, JumpIf, JumpIndirect, Lea, LeaWide, Load,
+    LoadAddress, LoadWide, Locked, Lzcnt, Mem, Mov, MovAbs, Mul, MulAdd, Or, Pause, Popcnt, Rax,
+    Rcx, Rdx, Reg, Relative, Ret, Rorx, Rsp, Sar, Sbb, Set, Shift, ShiftImm, Shl, Shr, SignExtend,
+    SignsWide, Single, SpreadWide, Store, StoreWide, Sub, ToXmm, Tzcnt, Ucomis, Xor, ZeroExtend,
+    instruction-AluOp as AluOp, instruction-Instruction as Instruction,
+    instruction-LockedOp as LockedOp, instruction-Register as Register, instruction-Width as Width,
+    instruction-Xmm as Xmm
+pub from Rattle.assembler_theory.specs.Chip use seen
+from Rattle.assembler_theory.specs.Lemmas.Conditions use
+    Agrees, agrees_borrowed, agrees_carried, agrees_compared, agrees_exchanged, agrees_floats,
+    agrees_unknown, holds-eq
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases, xmm_number-lt
+from Rattle.assembler_theory.specs.Lemmas.Floats use
+    float_part-eq, gives_converted, gives_mul_add, gives_of_int, gives_operation, lane, merged,
+    to_int-eq, x86_format
+from Rattle.assembler_theory.specs.Lemmas.Words use
+    displace-eq, divides, divides_signed, extend-16, extend-32, extend-64, extend-8, immediate-lt,
+    load-eq, of_z-immediate, sar-eq, sign_extended-eq, spread-eq, stored-eq
+use Rattle.assembler_theory.specs.Names as X
+from Rattle.assembler_theory.specs.Translation use to_alu, to_float_op, to_inst, to_width
+from Rattle.machine.specs.Sizes use width as Number-width
+from Rattle.x64.specs.Bitwise use bits_val
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags as Status
+from Rattle.x64.specs.Floats use arith, fused, of_int, to_format
+from Rattle.x64.specs.Meaning use alu, alu_writes, longer, meaning
+from Rattle.x64.specs.Packed use lane_val
+from Rattle.x64.specs.Places use put
+from Rattle.x64.specs.Shuffles use broadcast_val, signs_val
+use Rattle.x64.specs.State
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, added, alu_flags_is, alu_val_is, taken
+from Rattle.x64_theory.specs.Lemmas.Packed use eq_law
+from Rattle.x64_theory.specs.Lemmas.Product use high_half_eq, low_half_eq
+from Rattle.x64_theory.specs.Lemmas.Shifts use
+    bits_lzcnt, bits_popcnt, bits_tzcnt, rorx_rol, shift_sar, shift_shl, shift_shr
+from Rattle.x64_theory.specs.Lemmas.Shuffles use broadcast_law, signs_law
+from RattleFunction.Processor use Access, reads, updates, writes
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform, to_gpr, write_all
+from RattleLemmas.Lanes use join_lanes, lanes, lanewise
+from RattleLemmas.Memory use allowed, can_read, can_write, store_bytes, update
+from RattleLemmas.Processor use at, get_whole, set_high, set_vec, set_whole
+from RattleLemmas.Widths use
+    Width as Widths-Width, bytes as Widths-bytes, of_bool, w128, w64, w8, width_of
+from RattleLemmas.Words use low_part, replace_low
+from X86.Syntax.General use Sign
+from X86.Syntax.Operand use Length
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq_of_lt, mul-one
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record IsSound (c : State.Core) (f : Flags) : Type 0 where
+  pub words : (r : Register) → c.gpr (number r) < 2 ^ 64
+  pub bytes : (address : ℕ) → c.mem address < 256
+  pub flags : Agrees c.flags f
+
+abbrev pub Permits : State.Core → Option Access → Type 0
+Permits _ none = Unit
+Permits c (some (reads part)) =
+    (allowed can_read c.perm part.size part.start ≡ true) × (part.start + part.size < 2 ^ 47)
+Permits c (some (writes part)) =
+    (allowed can_write c.perm part.size part.start ≡ true) × (part.start + part.size < 2 ^ 47)
+Permits c (some (updates part)) =
+    (allowed can_read c.perm part.size part.start ≡ true)
+    × (allowed can_write c.perm part.size part.start ≡ true)
+    × (eqb (part.start % part.size) 0 ≡ true)
+
+abbrev size_of : Width → Widths-Width
+size_of width = Number-width (to_width width)
+
+is_small : (n : ℕ) → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+is_small n fits = omega
+
+pub is_below : {a b : ℕ} → a < b → ltb a b ≡ true
+is_below less = grind_qf
+
+sets_byte : (word : ℕ) (b : Bool) → replace_low w8 word (of_bool b) ≡ word / 256 * 256 + bit b
+sets_byte word true = omega
+sets_byte word false = omega
+
+bool_byte-eq : (b : Bool) → (of_bool b ≡ bit b) × (bit b ≤ 1)
+bool_byte-eq true = omega
+bool_byte-eq false = omega
+
+cond-mod : (test : Bool) (a b : ℕ) → cond test a b % 2 ^ 64 ≡ cond test (a % 2 ^ 64) (b % 2 ^ 64)
+cond-mod true _ _ = refl
+cond-mod false _ _ = refl
+
+bytes-eq : (width : Width) → Widths-bytes (size_of width) ≡ byte_count width
+bytes-eq Bits8 = refl
+bytes-eq _ = refl
+
+low-mod : (width : Width) (word : ℕ)
+    → low_part (size_of width) word % 256 ^ byte_count width ≡ word % 256 ^ byte_count width
+low-mod Bits64 _ = refl
+low-mod _ _ = omega
+
+put-mod : (width : Width) (word new : ℕ)
+    → new < 256 ^ byte_count width
+    → put (size_of width) word new % 256 ^ byte_count width ≡ new
+put-mod Bits8 _ _ fits = omega
+put-mod _ _ _ fits = omega
+
+sum-mod : (width : Width) (a b : ℕ)
+    → alu_val X.AluOp.Add 0 (size_of width) a (low_part (size_of width) b) % 256 ^ byte_count width
+      ≡ (a + b) % 256 ^ byte_count width
+sum-mod Bits64 a b = omega (add_is w64 a b)
+sum-mod width a b = omega (add_is (size_of width) a (low_part (size_of width) b))
+
+spreads : (a : ℕ) → broadcast_val Length.v256 w64 a ≡ four_times (a % 2 ^ 64)
+unfolding join_lanes lanes
+spreads a = broadcast_law Length.v256 w64 a ∙ omega only
+
+compares_quarters : (a b : ℕ) → lanewise 32 w128 (lane_val X.LaneOp.Eq w64) a b ≡ same_quarters a b
+unfolding join_lanes lanes
+compares_quarters a b =
+    rw (eq_law X.Width.W64 (a % 2 ^ 128) (b % 2 ^ 128),
+        eq_law X.Width.W64 (a / 2 ^ 128 % 2 ^ 128) (b / 2 ^ 128 % 2 ^ 128))
+      grind_qf
+
+gathers : (a : ℕ) → signs_val Length.v256 w64 a ≡ top_bits a
+unfolding lanes
+gathers a =
+    let first : a % 2 ^ 64 ≡ quarter 0 a = omega only in
+    let third : a / 2 ^ 64 / 2 ^ 64 % 2 ^ 64 ≡ quarter 2 a = omega only in
+    let fourth : a / 2 ^ 64 / 2 ^ 64 / 2 ^ 64 % 2 ^ 64 ≡ quarter 3 a = omega only in
+    signs_law Length.v256 w64 a ∙ rw (first, third, fourth) (grind_qf only tt)
+
+-- What `cmpxchg` leaves in `rax`, and what it stores.
+sets_zero : (width : Width) (expected old : ℕ)
+    → expected < 2 ^ 64
+    → old < 256 ^ byte_count width
+    → (alu_flags X.AluOp.Cmp 0 (size_of width) (low_part (size_of width) expected) old).zf
+      ≡ some (eqb old (expected % 256 ^ byte_count width))
+sets_zero Bits8 expected old is_word fits =
+    rw
+      (alu_flags_is X.AluOp.Cmp false (size_of Bits8) (low_part (size_of Bits8) expected) old
+        grind_qf grind_qf)
+      (ap some grind_qf)
+sets_zero width expected old is_word fits =
+    rw
+      (alu_flags_is X.AluOp.Cmp false (size_of width) (low_part (size_of width) expected) old
+        grind_qf grind_qf)
+      (ap some grind_qf)
+
+compares : (width : Width) (expected old new : ℕ)
+    → expected < 2 ^ 64
+    → old < 256 ^ byte_count width
+    → let w = size_of width in
+      let size = 256 ^ byte_count width in
+      (cond (eqb (low_part w expected) old) expected (put w expected old) % size ≡ old)
+      × (cond (eqb (low_part w expected) old) (low_part w new) old % size
+          ≡ cond (eqb old (expected % size)) new old % size)
+compares Bits8 expected old new is_word fits = grind_qf
+compares _ expected old new is_word fits = grind_qf
+
+mod _ (c : State.Core) (f : Flags) (next : ℕ) where
+  abbrev s : Core
+  s = seen c f
+
+  abbrev vector : Xmm → ℕ
+  vector x = c.vec (xmm_number x)
+
+  abbrev pub Gives : Instruction → Option State.State → Type 0
+  Gives _ none = ⊥
+  Gives i (some after) =
+      (result : ℕ) × MayGive i (seen c f) result
+      × (after.pc ≡ destination i next (seen c f))
+      × (seen after.core (execute i next result (seen c f)).flags
+          ≡ execute i next result (seen c f))
+      × Agrees after.core.flags (execute i next result (seen c f)).flags
+
+  sets : (r : Register) (flags : Flags) {a b : ℕ}
+      → a ≡ b
+      → set_flags flags (set_register r a s) ≡ set_flags flags (set_register r b s)
+  sets r flags = ap λ word. set_flags flags (set_register r word s)
+
+  sets_both : {a b d e : ℕ}
+      → a ≡ b
+      → d ≡ e
+      → compute Rdx d (set_register Rax a s) ≡ compute Rax b (set_register Rdx e s)
+  sets_both {a} {b} {d} {e} first second =
+      λ j. record s { register = λ r. each r j; flags = unknown_flags }
+    where
+      each : (r : Register)
+          → (compute Rdx d (set_register Rax a s)).register r
+            ≡ (compute Rax b (set_register Rdx e s)).register r
+      each Rax = first
+      each Rdx = second
+      each _ = refl
+
+  sets_low : (x : Xmm) (word : ℕ) (high : ℕ → ℕ)
+      → high 15 ≡ c.high 15
+      → seen (set_high (set_vec c (xmm_number x) word) high) f ≡ set_xmm x (word % 2 ^ 64) s
+  unfolding update
+  sets_low x word high same =
+      let keeps : get_whole (set_high (set_vec c (xmm_number x) word) high) 15 32 ≡ s.wide =
+        grind_qf only (same, xmm_number-lt x) in
+      λ j. record s {
+        xmm = λ other. cond-mod (eqb (xmm_number other) (xmm_number x)) word (vector other) j;
+        wide = keeps j;
+      }
+
+  sets_xmm : (x : Xmm) (word : ℕ)
+      → seen (set_high (set_vec c (xmm_number x) word) c.high) f ≡ set_xmm x (word % 2 ^ 64) s
+  sets_xmm x word = sets_low x word c.high refl
+
+  -- Under VEX the register's upper bytes are cleared.
+  sets_and_clears :
+      (x : Xmm) (word : ℕ) → seen (set_vec c (xmm_number x) word) f ≡ set_xmm x (word % 2 ^ 64) s
+  unfolding update
+  sets_and_clears x word =
+      sets_low x word (update c.high (xmm_number x) 0) (grind_qf only (xmm_number-lt x))
+
+  sets_wide : (word : ℕ) → word < 256 ^ 32 → seen (set_whole c 15 word) f ≡ set_wide word s
+  unfolding update
+  sets_wide word fits =
+      let keeps : (x : Xmm) → (seen (set_whole c 15 word) f).xmm x ≡ s.xmm x =
+        λ x. grind_qf only (xmm_number-lt x) in
+      let whole : get_whole (set_whole c 15 word) 15 32 ≡ word = omega only fits in
+      λ j. record s { xmm = λ x. keeps x j; wide = whole j }
+
+  stores : (count address theirs ours : ℕ) (t : Core)
+      → theirs % 256 ^ count ≡ ours % 256 ^ count
+      → record t { bytes = store_bytes c.mem count address theirs }
+        ≡ record t { bytes = stored count address ours c.mem }
+  stores count address theirs ours t same =
+      λ j. record t { bytes = stored-eq count address theirs ours c.mem same j }
+
+  pushes :
+      record (set_register Rsp (s.register Rsp - 8) s) {
+        bytes = store_bytes c.mem 8 (s.register Rsp - 8) next;
+      }
+      ≡ push next s
+  pushes = stores 8 (s.register Rsp - 8) next next (set_register Rsp (s.register Rsp - 8) s) refl
+
+  mod _ (ok : IsSound c f) where
+    new_top : 8 ≤ s.register Rsp → (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ c.gpr 4 - 8
+    new_top has_room = omega (ok.words Rsp)
+
+    adds : (r : Register) (b n carry : ℕ) {status : Status}
+        → status ≡ added w64 (s.register r) b n
+        → n ≡ b + carry
+        → Agrees status (add_with r b carry s).flags
+    adds r b n carry {status} is_status same =
+        let total : s.register r + n ≡ s.register r + b + carry = omega in
+        agrees_carried status _
+          (ap (λ (it : Status). it.cf) is_status ∙ ap (λ sum. some (leb (2 ^ 64) sum)) total)
+
+    subtracts : (r : Register) (b n borrow : ℕ) {status : Status}
+        → status ≡ taken w64 (s.register r) b n
+        → n ≡ b + borrow
+        → Agrees status (subtract_with r b borrow s).flags
+    subtracts r b n borrow {status} is_status same =
+        agrees_carried status _
+          (ap (λ (it : Status). it.cf) is_status ∙ ap (λ sum. some (ltb (s.register r) sum)) same)
+
+    -- Any source acts as the immediate that has its value.
+    alu_gives : (op : AluOp) (r : Register) (b : ℕ)
+        → b < 2 ^ 64
+        → CanExecute (Alu op r (Imm (pos b))) next s
+        → Gives (Alu op r (Imm (pos b))) (
+            (alu (to_alu op) w64 (s.register r) b c.flags >>= λ it.
+            write_all c.gpr
+              (alu_writes (to_alu op) (to_gpr (number r)))
+              it.0
+              (record c { flags = it.1 }))
+            >>= λ after. some (at next (set_high after c.high)))
+    unfolding update
+    alu_gives Add r b is_word _ =
+        let same : alu_val X.AluOp.Add 0 w64 (s.register r) b ≡ wrap (s.register r + b + 0) =
+          omega (alu_val_is X.AluOp.Add false w64 (s.register r) b (ok.words r) is_word) in
+        (0, tt, refl, sets r (add_with r b 0 s).flags same,
+          adds r b b 0 (alu_flags_is X.AluOp.Add false w64 (s.register r) b (ok.words r) is_word)
+            omega)
+    alu_gives Sub r b is_word _ =
+        let same : alu_val X.AluOp.Sub 0 w64 (s.register r) b
+            ≡ wrap (s.register r + negate (b + 0)) =
+          omega (alu_val_is X.AluOp.Sub false w64 (s.register r) b (ok.words r) is_word) in
+        (0, tt, refl, sets r (subtract_with r b 0 s).flags same,
+          subtracts r b b 0
+            (alu_flags_is X.AluOp.Sub false w64 (s.register r) b (ok.words r) is_word) omega)
+    alu_gives Adc r b is_word can =
+        let carry = test Below f in
+        let same : alu_val X.AluOp.Adc (of_bool carry) w64 (s.register r) b
+            ≡ wrap (s.register r + b + bit carry) =
+          omega (alu_val_is X.AluOp.Adc carry w64 (s.register r) b (ok.words r) is_word,
+            bool_byte-eq carry) in
+        rw (ok.flags.answers Below can) (0, tt, refl,
+          sets r (add_with r b (bit carry) s).flags same,
+          adds r b (b + of_bool carry) (bit carry)
+            (alu_flags_is X.AluOp.Adc carry w64 (s.register r) b (ok.words r) is_word)
+            (omega (bool_byte-eq carry)))
+    alu_gives Sbb r b is_word can =
+        let carry = test Below f in
+        let same : alu_val X.AluOp.Sbb (of_bool carry) w64 (s.register r) b
+            ≡ wrap (s.register r + negate (b + bit carry)) =
+          omega (alu_val_is X.AluOp.Sbb carry w64 (s.register r) b (ok.words r) is_word,
+            bool_byte-eq carry) in
+        rw (ok.flags.answers Below can) (0, tt, refl,
+          sets r (borrow_with r b (bit carry) s).flags same,
+          subst⁻¹ (λ status. Agrees status (borrow_with r b (bit carry) s).flags)
+            (alu_flags_is X.AluOp.Sbb carry w64 (s.register r) b (ok.words r) is_word
+              ∙ ap (λ n. taken w64 (s.register r) b (b + n)) (bool_byte-eq carry).0)
+            (agrees_borrowed (s.register r) b (bit carry) (ok.words r) is_word
+              (bool_byte-eq carry).1))
+    alu_gives And r b is_word _ = (0, tt, refl,
+        sets r (mask_with r b s).flags
+          (alu_val_is X.AluOp.And false w64 (s.register r) b (ok.words r) is_word),
+        agrees_exchanged _ _ (
+          ap (λ (it : Status). it.zf)
+            (alu_flags_is X.AluOp.And false w64 (s.register r) b (ok.words r) is_word)))
+    alu_gives Or r b is_word _ = (0, tt, refl,
+        sets r (join_with r b s).flags
+          (alu_val_is X.AluOp.Or false w64 (s.register r) b (ok.words r) is_word),
+        agrees_exchanged _ _ (
+          ap (λ (it : Status). it.zf)
+            (alu_flags_is X.AluOp.Or false w64 (s.register r) b (ok.words r) is_word)))
+    alu_gives Xor r b is_word _ = (0, tt, refl,
+        sets r unknown_flags
+          (alu_val_is X.AluOp.Xor false w64 (s.register r) b (ok.words r) is_word),
+        agrees_unknown)
+    alu_gives Cmp r b is_word _ =
+        (0, tt, refl, refl, agrees_compared (s.register r) b (ok.words r) is_word)
+
+    pub gives : (i : Instruction)
+        → InRange i
+        → CanExecute i next (seen c f)
+        → Permits c (access_of i (seen c f))
+        → Gives i (exec (to_inst i) next c)
+    unfolding exec meaning longer perform update
+    gives (Mov r (Reg _)) _ _ _ = (0, tt, refl, refl, ok.flags)
+    gives (Mov r (Mem a)) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 8 (effective a s))
+          (0, tt, refl, refl, ok.flags)
+    gives (Mov r (Imm n)) fits _ _ = (0, tt, refl, sets r f (sign_extended-eq n fits), ok.flags)
+    gives (MovAbs r n) fits _ _ = (0, tt, refl, sets r f (is_small n fits), ok.flags)
+    gives (Lea r a) _ _ _ = rw (of_z-immediate a.offset) (0, tt, refl, refl, ok.flags)
+    gives (LeaWide Rsp n) fits _ _ =
+        (0, tt, refl, sets Rsp f (displace-eq (s.register Rsp) n fits), ok.flags)
+    gives (LeaWide r n) fits _ _ =
+        (0, tt, refl, sets r f (rw mul-one (displace-eq (s.register r) n fits)), ok.flags)
+    gives (Load r Bits8 a) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 1 (effective a s))
+          (0, tt, refl, sets r f (mod-eq_of_lt (load-lt 1 (effective a s) c.mem)), ok.flags)
+    gives (Load r Bits16 a) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 2 (effective a s))
+          (0, tt, refl, sets r f (mod-eq_of_lt (load-lt 2 (effective a s) c.mem)), ok.flags)
+    gives (Load r Bits32 a) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 4 (effective a s))
+          (0, tt, refl, sets r f (mod-eq_of_lt (load-lt 4 (effective a s) c.mem)), ok.flags)
+    gives (Load r Bits64 a) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 8 (effective a s))
+          (0, tt, refl, refl, ok.flags)
+    gives (Store width a r) _ _ permitted =
+        rw (bytes-eq width, of_z-immediate a.offset, permitted.0) (0, tt, refl,
+            stores (byte_count width) (effective a s) (low_part (size_of width) (s.register r))
+              (s.register r) s (low-mod width (s.register r)),
+            ok.flags)
+    gives (ZeroExtend r Bits64) _ _ _ =
+        (0, tt, refl, sets r f (sym (is_small (s.register r) (ok.words r))), ok.flags)
+    gives (ZeroExtend r _) _ _ _ = (0, tt, refl, refl, ok.flags)
+    gives (SignExtend r Bits8) _ _ _ = (0, tt, refl, sets r f (extend-8 (s.register r)), ok.flags)
+    gives (SignExtend r Bits16) _ _ _ = (0, tt, refl, sets r f (extend-16 (s.register r)), ok.flags)
+    gives (SignExtend r Bits32) _ _ _ = (0, tt, refl, sets r f (extend-32 (s.register r)), ok.flags)
+    gives (SignExtend r Bits64) _ _ _ =
+        (0, tt, refl, sets r f (extend-64 (s.register r) (ok.words r)), ok.flags)
+    gives (Alu Add r (Reg from)) _ can _ = alu_gives Add r (s.register from) (ok.words from) can
+    gives (Alu op r (Reg from)) _ can _ = alu_gives op r (s.register from) (ok.words from) can
+    gives (Alu op r (Mem a)) _ can permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 8 (effective a s))
+          (alu_gives op r (load 8 (effective a s) c.mem) (load-lt 8 (effective a s) c.mem) can)
+    gives (Alu op r (Imm n)) fits can _ =
+        rw (of_z-immediate n, is_small (immediate_word n) (immediate-lt n fits))
+          (alu_gives op r (immediate_word n) (immediate-lt n fits) can)
+    gives (Imul r (Reg from)) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (low_half_eq Sign.signed 64 (s.register r) (s.register from)),
+        agrees_unknown)
+    gives (Imul r (Mem a)) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 8 (effective a s)) (0, tt,
+            refl,
+            sets r unknown_flags
+              (low_half_eq Sign.signed 64 (s.register r) (load 8 (effective a s) c.mem)),
+            agrees_unknown)
+    gives (Imul r (Imm n)) _ _ _ = rw (of_z-immediate n) (0, tt, refl,
+        sets r unknown_flags (low_half_eq Sign.signed 64 (s.register r) (immediate_word n)),
+        agrees_unknown)
+    gives Cqo _ _ _ =
+        (0, tt, refl, sets Rdx f (spread-eq (s.register Rax) (ok.words Rax)), ok.flags)
+    gives (Mul r) _ _ _ = (0, tt, refl,
+        sets_both (low_half_eq Sign.unsigned 64 (s.register Rax) (s.register r)) (
+          high_half_eq 64 (s.register Rax) (s.register r) ∙ λ j.
+          is_small (s.register Rax) (ok.words Rax) j
+          * is_small (s.register r) (ok.words r) j
+          / 2 ^ 64),
+        agrees_unknown)
+    gives (Div r) _ can _ =
+        let whole = s.register Rdx * 2 ^ 64 + s.register Rax in
+        rw
+          (divides (s.register Rdx) (s.register Rax) (s.register r) (ok.words Rax) (ok.words r) can)
+          (0, tt, refl, sets_both {a = whole / s.register r} {d = whole % s.register r} refl refl,
+            agrees_unknown)
+    gives (Idiv r) _ can _ =
+        rw (can.0,
+            divides_signed (s.register Rax) (s.register r) (ok.words Rax) (ok.words r) can.1 can.2)
+          (0, tt, refl,
+            sets_both {a = signed_div (s.register Rax) (s.register r)}
+              {d = signed_rem (s.register Rax) (s.register r)} refl refl,
+            agrees_unknown)
+    gives (Shift Shl r) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (shift_shl w64 (s.register r) (ok.words r) (s.register Rcx % 64)),
+        agrees_unknown)
+    gives (Shift Shr r) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (shift_shr w64 (s.register r) (ok.words r) (s.register Rcx % 64)),
+        agrees_unknown)
+    gives (Shift Sar r) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (
+          shift_sar w64 (s.register r) (ok.words r) (s.register Rcx % 64)
+          ∙ sar-eq (s.register r) (s.register Rcx % 64)),
+        agrees_unknown)
+    gives (ShiftImm Shl r count) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (shift_shl w64 (s.register r) (ok.words r) (count % 64)),
+        agrees_unknown)
+    gives (ShiftImm Shr r count) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (shift_shr w64 (s.register r) (ok.words r) (count % 64)),
+        agrees_unknown)
+    gives (ShiftImm Sar r count) _ _ _ = (0, tt, refl,
+        sets r unknown_flags (
+          shift_sar w64 (s.register r) (ok.words r) (count % 64)
+          ∙ sar-eq (s.register r) (count % 64)),
+        agrees_unknown)
+    gives (Rorx r count) _ _ _ =
+        (0, tt, refl, sets r f (rorx_rol w64 (s.register r) (ok.words r) count), ok.flags)
+    gives (Set k r) _ can _ =
+        rw (holds-eq k ok.flags can)
+          (0, tt, refl, sets r f (sets_byte (s.register r) (test k f)), ok.flags)
+    gives (Cmov k r from) _ can _ = rw (holds-eq k ok.flags can) (0, tt, refl, refl, ok.flags)
+    gives (Bits Popcnt r from) _ _ _ = (bits_val X.BitsOp.Popcnt w64 (s.register from),
+        bits_popcnt w64 (s.register from) (ok.words from), refl, refl, agrees_unknown)
+    gives (Bits Lzcnt r from) _ _ _ = (bits_val X.BitsOp.Lzcnt w64 (s.register from),
+        bits_lzcnt w64 (s.register from) (ok.words from), refl, refl, agrees_unknown)
+    gives (Bits Tzcnt r from) _ _ _ = (bits_val X.BitsOp.Tzcnt w64 (s.register from),
+        bits_tzcnt w64 (s.register from) (ok.words from), refl, refl, agrees_unknown)
+    gives (Locked LockedOp.Swap width a r) _ _ permitted =
+        let old = load (byte_count width) (effective a s) c.mem in
+        rw (bytes-eq width, of_z-immediate a.offset, permitted.2, permitted.0, permitted.1,
+            load-eq c.mem ok.bytes (byte_count width) (effective a s))
+          (put (size_of width) (s.register r) old,
+            put-mod width (s.register r) old (load-lt (byte_count width) (effective a s) c.mem),
+            refl,
+            stores (byte_count width) (effective a s) (low_part (size_of width) (s.register r))
+              (s.register r) (compute r (put (size_of width) (s.register r) old) s)
+              (low-mod width (s.register r)),
+            agrees_unknown)
+    gives (Locked LockedOp.Add width a r) _ _ permitted =
+        let old = load (byte_count width) (effective a s) c.mem in
+        rw (bytes-eq width, of_z-immediate a.offset, permitted.2, permitted.0, permitted.1,
+            load-eq c.mem ok.bytes (byte_count width) (effective a s))
+          (put (size_of width) (s.register r) old,
+            put-mod width (s.register r) old (load-lt (byte_count width) (effective a s) c.mem),
+            refl,
+            stores (byte_count width) (effective a s)
+              (alu_val X.AluOp.Add 0 (size_of width) old (low_part (size_of width) (s.register r)))
+              (old + s.register r) (compute r (put (size_of width) (s.register r) old) s)
+              (sum-mod width old (s.register r)),
+            agrees_unknown)
+    gives (Locked LockedOp.CompareSwap width a r) _ _ permitted =
+        let old = load (byte_count width) (effective a s) c.mem in
+        rw (bytes-eq width, of_z-immediate a.offset, permitted.2, permitted.0, permitted.1,
+            load-eq c.mem ok.bytes (byte_count width) (effective a s))
+          let found =
+              compares width (s.register Rax) old (s.register r) (ok.words Rax)
+                (load-lt (byte_count width) (effective a s) c.mem) in
+            let same = eqb (low_part (size_of width) (s.register Rax)) old in
+            let result = cond same (s.register Rax) (put (size_of width) (s.register Rax) old) in
+            (result, found.0, refl,
+              stores (byte_count width) (effective a s)
+                (cond same (low_part (size_of width) (s.register r)) old)
+                (cond (eqb old (s.register Rax % 256 ^ byte_count width)) (s.register r) old)
+                (set_flags (Flags.exchanged (eqb old (s.register Rax % 256 ^ byte_count width)))
+                  (set_register Rax result s))
+                found.1,
+              agrees_exchanged _ _ (
+                sets_zero width (s.register Rax) old (ok.words Rax)
+                  (load-lt (byte_count width) (effective a s) c.mem)))
+    gives (ToXmm x r) _ _ _ = (0, tt, refl,
+        sets_xmm x (s.register r)
+          ∙ ap (λ word. set_xmm x word s) (is_small (s.register r) (ok.words r)),
+        ok.flags)
+    gives (FromXmm Single r x) _ _ _ =
+        (0, tt, refl, sets r f (sym (float_part-eq Single (vector x))), ok.flags)
+    gives (FloatToFloat Single x y) _ _ _ =
+        (merged Single (vector x) (to_format (x86_format Single) (lane Double (vector y))),
+          gives_converted Single (vector x) (vector y), refl,
+          sets_xmm x (
+            replace_low (width_of (x86_format Single)) (vector x)
+              (to_format (x86_format Single) (lane Double (vector y)))),
+          ok.flags)
+    gives (FromXmm Double r x) _ _ _ =
+        (0, tt, refl, sets r f (sym (float_part-eq Double (vector x))), ok.flags)
+    gives (FloatToFloat Double x y) _ _ _ =
+        (merged Double (vector x) (to_format (x86_format Double) (lane Single (vector y))),
+          gives_converted Double (vector x) (vector y), refl,
+          sets_xmm x (
+            replace_low (width_of (x86_format Double)) (vector x)
+              (to_format (x86_format Double) (lane Single (vector y)))),
+          ok.flags)
+    gives (Float op p x y) _ _ _ =
+        (merged p (vector x)
+            (arith (to_float_op op) (x86_format p) (lane p (vector x)) (lane p (vector y))),
+          gives_operation op p (vector x) (vector y), refl,
+          sets_xmm x (
+            replace_low (width_of (x86_format p)) (vector x)
+              (arith (to_float_op op) (x86_format p) (lane p (vector x)) (lane p (vector y)))),
+          ok.flags)
+    gives (MulAdd p sum x y) _ _ _ =
+        (merged p (vector sum)
+            (fused (x86_format p) (lane p (vector x)) (lane p (vector y)) (lane p (vector sum))),
+          gives_mul_add p (vector sum) (vector x) (vector y), refl,
+          sets_and_clears sum (
+            replace_low (width_of (x86_format p)) (vector sum)
+              (fused (x86_format p) (lane p (vector x)) (lane p (vector y)) (lane p (vector sum)))),
+          ok.flags)
+    gives (Ucomis p x y) _ _ _ = (0, tt, refl, refl, agrees_floats p (vector x) (vector y))
+    gives (IntToFloat p x r) _ _ _ =
+        (merged p (vector x) (of_int (x86_format p) w64 (s.register r)),
+          gives_of_int p (vector x) (s.register r) (ok.words r), refl,
+          sets_xmm x (
+            replace_low (width_of (x86_format p)) (vector x)
+              (of_int (x86_format p) w64 (s.register r))),
+          ok.flags)
+    gives (FloatToInt p r x) _ _ _ = (0, tt, refl, sets r f (to_int-eq p (vector x)), ok.flags)
+    gives (LoadWide a) _ _ permitted =
+        let is_low : effective a s + 32 < 2 ^ 64 = omega only permitted.1 in
+        rw (of_z-immediate a.offset, permitted.0, is_below is_low,
+            load-eq c.mem ok.bytes 32 (effective a s))
+          (0, tt, refl, sets_wide _ (load-lt 32 (effective a s) c.mem), ok.flags)
+    gives (StoreWide a) _ _ permitted =
+        let is_low : effective a s + 32 < 2 ^ 64 = omega only permitted.1 in
+        rw (of_z-immediate a.offset, is_below is_low, of_z-immediate a.offset, permitted.0)
+          (0, tt, refl, stores 32 (effective a s) s.wide s.wide s refl, ok.flags)
+    gives (EqualWide a) _ _ permitted =
+        rw (of_z-immediate a.offset, permitted.0, load-eq c.mem ok.bytes 32 (effective a s),
+            compares_quarters s.wide (load 32 (effective a s) c.mem))
+          (0, tt, refl, sets_wide _ grind_qf, ok.flags)
+    gives (SignsWide r) _ _ _ = (0, tt, refl, sets r f (gathers s.wide), ok.flags)
+    gives (SpreadWide x) _ _ _ =
+        rw (spreads (vector x)) (0, tt, refl, sets_wide _ (omega only), ok.flags)
+    gives ClearHighHalves _ _ _ = (_, tt, refl, refl, ok.flags)
+    gives (Relative Jump distance) fits can _ =
+        rw (displace-eq next distance fits, is_below can) (0, tt, refl, refl, ok.flags)
+    gives (Relative (JumpIf k) distance) fits can _ =
+        rw (holds-eq k ok.flags can.1, displace-eq next distance fits, is_below can.0)
+          (by_cases (test k f) (λ jumps. rw jumps (0, tt, rw jumps, refl, ok.flags))
+            λ falls. rw falls (0, tt, rw falls, refl, ok.flags))
+    gives (Relative Call distance) fits can permitted =
+        rw (displace-eq next distance fits, new_top can.1, permitted.0, is_below can.0)
+          (0, tt, refl, pushes, ok.flags)
+    gives (Relative (LoadAddress r) distance) fits _ _ =
+        (0, tt, refl, sets r f (displace-eq next distance fits), ok.flags)
+    gives (CallIndirect r) _ can permitted =
+        rw (new_top can.1, permitted.0, is_below can.0) (0, tt, refl, pushes, ok.flags)
+    gives (JumpIndirect r) _ can _ = rw (is_below can) (0, tt, refl, refl, ok.flags)
+    gives Ret _ can permitted =
+        rw (permitted.0, load-eq c.mem ok.bytes 8 (s.register Rsp), is_below can) (0, tt, refl,
+            sets Rsp f (is_small (s.register Rsp + 8) (omega only permitted.1)), ok.flags)
+    gives Pause _ _ _ = (0, tt, refl, refl, ok.flags)
+    gives _ _ can _ = absurd can

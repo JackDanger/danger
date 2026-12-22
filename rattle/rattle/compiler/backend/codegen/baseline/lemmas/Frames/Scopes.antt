@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A scope's frame keeps the homes and the spares' types of the locals from outside.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.types use instruction-Register as Register
+from Rattle.x64_backend.specs.Emits use HasHomes
+from Rattle.x64_backend.specs.Frames.Spares use AreScopeSpares, AreSpares, IsSpare
+from Rattle.x64_backend.specs.Inputs use Lacks
+from Rattle.x64_backend.specs.Statements.Witness use KeepsRooms
+from Rattle.x64_backend.specs.Types.Frame use Frame
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Shapes, all_types, below, depth_after, home_size, is_away, local_repr, spare_of, type_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use
+    HasLanes, fixed_lanes, generic_lanes, same_lanes
+from Rattle.x64_refinement.specs.Internal.Witness use
+    flat_terms, given_term, given_terms, opened_terms, scope_plan
+from Rattle.x64_refinement.specs.Lemmas.Control.Witness use length-given
+from Rattle.x64_refinement.specs.Lemmas.Invariant use away_facts, repr_cases, unplaced_repr
+from RattleLanguage.Syntax use Body, Generics, Term, Ty, generic, local_types
+from RattleLists.Elements use
+    at_back, at_below, at_front, at_take, front_or_back, is_below, is_below as slice_get_within,
+    still_at
+from native.List use get_elem?, length, length-append, length-take_of_le, take
+from std.Bool use false
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (generics : Generics) (own : List Term) where
+  abbrev opened : Generics
+  opened = record { parameter_count = 0; terms = opened_terms generics own }
+
+  still_a_term : (index : ℕ) {term : Term}
+      → get_elem? generics.terms index ≡ some term
+      → get_elem? opened.terms (generics.parameter_count + index) ≡ some term
+  still_a_term index found =
+      let given = given_terms generics.parameter_count in
+      let flat = flat_terms generics in
+      let place = generics.parameter_count + index in
+      still_at (flat ++ [ given_term (length flat) ]) own place (
+        still_at flat [ given_term (length flat) ] place (
+          ap (λ count. get_elem? flat (count + index)) (sym (length-given generics.parameter_count))
+          ∙ at_back given generics.terms index
+          ∙ found))
+
+  from_zero : (index : ℕ) {lane : Ty}
+      → HasLanes opened (generic (0 + index)) lane
+      → HasLanes opened (generic index) lane
+  from_zero index {lane} = subst (λ it. HasLanes opened (generic it) lane) (omega only)
+
+  still_has_lanes : (ty lane : Ty) → HasLanes generics ty lane → HasLanes opened ty lane
+  still_has_lanes _ _ (fixed_lanes index lane count is_term) =
+      from_zero _ (fixed_lanes _ lane count (still_a_term index is_term))
+  still_has_lanes _ _ (generic_lanes index lane count is_term) =
+      from_zero _ (generic_lanes _ lane count (still_a_term index is_term))
+  still_has_lanes _ _ (same_lanes index earlier lane is_term has) =
+      from_zero _
+        (same_lanes _ earlier lane (still_a_term index is_term) (still_has_lanes _ lane has))
+
+  still_a_spare : (shapes : Shapes) (ty spare : Ty)
+      → IsSpare shapes generics ty spare
+      → IsSpare shapes opened ty spare
+  still_a_spare _ _ _ (inl is_unused) = inl is_unused
+  still_a_spare _ ty spare (inr (inl has, is_lane)) =
+      inr (inl (still_has_lanes ty spare has), is_lane)
+  still_a_spare _ _ _ (inr (inr shows, is_lane)) = inr (inr shows, is_lane)
+
+mod _ (plan own : Plan) (terms : List Term) (variables : List Ty) (body : Body) where
+  abbrev inner : Plan
+  inner = scope_plan plan own terms variables body
+
+  abbrev outer_types : List Ty
+  outer_types = local_types plan.f
+
+  has_types : local_types inner.f ≡ outer_types ++ variables
+  has_types = sym (append_assoc plan.f.parameters plan.f.variables variables)
+
+  has_all_types : all_types inner ≡ outer_types ++ (variables ++ own.spare)
+  has_all_types =
+      ap (λ types. types ++ own.spare) has_types ∙ append_assoc outer_types variables own.spare
+
+  same_type :
+      (local : ℕ) → local < length outer_types → type_repr inner local ≡ type_repr plan local
+  same_type local is_outer = rw (has_all_types,
+      at_front outer_types (variables ++ own.spare) local is_outer,
+      at_front outer_types plan.spare local is_outer)
+
+  same_repr :
+      0 < plan.room
+      → (local : ℕ) → local < length outer_types
+      → local_repr inner local ≡ local_repr plan local
+  same_repr has_room local is_outer =
+      unplaced_repr inner local (inl (omega only has_room))
+      ∙ same_type local is_outer
+      ∙ sym (unplaced_repr plan local (inl (omega only has_room)))
+
+  same_depth :
+      0 < plan.room
+      → (count : ℕ) → count ≤ length outer_types
+      → depth_after inner count ≡ depth_after plan count
+  unfolding depth_after
+  same_depth _ zero _ = refl
+  same_depth has_room (suc local) is_outer = λ i.
+      same_depth has_room local (omega only is_outer) i
+      + home_size (same_repr has_room local (omega only is_outer) i)
+
+  is_unplaced : (it : Plan) (local : ℕ) → 0 < it.room → is_away it local ≡ false
+  is_unplaced it local has_room = elim (repr_cases it local) [
+    | inl unplaced ↦ unplaced.0
+    | inr placed ↦ absurd (omega only (has_room, (away_facts it local placed.0).0))
+  ]
+
+  pub lacks_variables : (outer frame : Frame)
+      → 0 < plan.room
+      → HasHomes plan outer
+      → frame.homes ≡ take outer.own outer.homes
+      → frame.size ≡ outer.own_size
+      → Lacks inner frame (variables ++ own.spare)
+  lacks_variables outer frame has_room homes is_front has_size =
+      let count : length frame.homes ≡ length outer_types =
+        ap length is_front
+        ∙ length-take_of_le outer.own outer.homes
+            (omega only (homes.own, homes.count, length-append outer_types plan.spare))
+        ∙ homes.own in
+      record {
+        count = rw (has_all_types, count) (sym (length-append outer_types _));
+        size =
+            has_size
+            ∙ homes.own_size
+            ∙ sym (ap (depth_after inner) count ∙ same_depth has_room _ (omega only));
+        each = λ local it is_there.
+            let is_outer : local < length outer_types =
+              omega only (slice_get_within frame.homes local {a = it} is_there, count) in
+            let is_kept = at_take outer.homes outer.own local (omega only (is_outer, homes.own)) in
+            let found = rw (is_front, is_kept) at is_there in
+            let (repr, flag, _) = homes.types local it found in
+            let is_there = flag ∙ is_unplaced plan local has_room in
+            ((homes.each local it (record { found = found; is_used = is_there })).0
+                ∙ ap (below Register.Rbp)
+                    (sym (same_depth has_room (suc local) (omega only is_outer))),
+              repr ∙ sym (same_type local is_outer),
+              is_there ∙ sym (is_unplaced inner local has_room));
+        later = λ i. rw (has_all_types, count) (at_back outer_types _ i);
+      }
+
+  mod _ (outside : AreSpares plan.shapes plan.f.generics outer_types plan.spare)
+      (spares : AreScopeSpares plan.shapes inner.f.generics plan.spare
+        (length outer_types)
+        variables own.spare) where
+    pub are_inner_spares : AreSpares plan.shapes inner.f.generics (local_types inner.f) own.spare
+    are_inner_spares =
+        rw (has_types, spares.is_both)
+          (record {
+            each = λ local spare found. elim (front_or_back spares.kept spares.more local found) [
+              | inl is_kept ↦ elim (spares.are_kept.each local spare is_kept) [
+                | inl is_unused ↦
+                    let (ty, is_type) =
+                      at_below outer_types local (
+                        omega only (is_below spares.kept local is_kept, spares.are_kept.counted)) in
+                    (ty, still_at outer_types variables local is_type, inl is_unused)
+                | inr was_spare ↦
+                    let (ty, is_type, is_spare) = outside.each local spare was_spare in
+                    (ty, still_at outer_types variables local is_type,
+                      still_a_spare plan.f.generics terms plan.shapes ty spare is_spare)
+              ]
+              | inr (index, is_later, is_more) ↦
+                  let (ty, is_type, is_spare) = spares.are_spares.each index spare is_more in
+                  (ty,
+                    rw (is_later, spares.are_kept.counted)
+                      (at_back outer_types variables index ∙ is_type),
+                    is_spare)
+            ];
+          })
+
+    pub keeps_rooms : KeepsRooms plan inner
+    keeps_rooms local is_outer has_lanes =
+        let has = rw (unplaced_repr inner (spare_of inner local) (inr (omega only))) at has_lanes in
+        let (spare, is_kept) =
+          at_below spares.kept local (omega only (is_outer, spares.are_kept.counted)) in
+        let is_inside : get_elem? (all_types inner) (length (local_types inner.f) + local)
+            ≡ some spare =
+          at_back (local_types inner.f) own.spare local
+          ∙ ap (λ all. get_elem? all local) spares.is_both
+          ∙ still_at spares.kept spares.more local is_kept in
+        elim (spares.are_kept.each local spare is_kept) [
+          | inl is_unused ↦ absurd (cc only (rw (is_inside, is_unused) at has))
+          | inr was_spare ↦
+              rw (unplaced_repr plan (spare_of plan local) (inr (omega only)),
+                  at_back outer_types plan.spare local ∙ was_spare)
+                (rw is_inside at has)
+        ]

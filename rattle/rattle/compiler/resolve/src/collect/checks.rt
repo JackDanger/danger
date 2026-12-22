@@ -1,0 +1,117 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which attributes and modifiers an item may have.
+
+use crate::Error;
+use crate::attributes::{check_marks_agree, check_on_item, defined_path, find, test_expectation};
+use crate::collect::Kind;
+use crate::error::Outcome;
+use crate::macros::macro_derives;
+use crate::resolver::{check_form_on, written_name};
+use syntax::{Item, ItemKind};
+
+fn has_claim(item: Item<'_>) -> bool {
+    find(item.attributes(), "never_panics").is_some() || find(item.attributes(), "total").is_some()
+}
+
+/// It has the contract of what it defines.
+fn check_definition(item: Item<'_>) -> Outcome<()> {
+    let is_plain = match item.kind() {
+        ItemKind::Function(it) => {
+            it.clauses().is_empty()
+                && it.generics().is_empty()
+                && it.abi().is_none()
+                && !item.is_async()
+                && !item.is_const()
+                && !item.is_asm()
+        }
+        ItemKind::TypeAlias { generics, .. } => generics.is_empty(),
+        _ => false,
+    };
+    if is_plain
+        && item.attributes().len() == 1
+        && matches!(item.visibility(), syntax::Visibility::Private)
+    {
+        check_modifiers(item)
+    } else {
+        Err((item.span(), Error::MisplacedDefinition))
+    }
+}
+
+pub(crate) fn check_attributes(item: Item<'_>) -> Outcome<()> {
+    if item.attributes().is_empty() {
+        return check_modifiers(item);
+    }
+    if defined_path(item).is_some() {
+        return check_definition(item);
+    }
+    let derives = find(item.attributes(), "derive").is_some();
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        // After another attribute it parses as the item's, so its crate would silently lose it.
+        if attribute.is_inner() {
+            return Err((attribute.name().span(), Error::MisplacedAttribute));
+        }
+        if derives && is_data(item) && crate::attributes::is_unknown(attribute) {
+            continue;
+        }
+        if attribute.name().as_str() == "path" && matches!(item.kind(), ItemKind::Module { .. }) {
+            continue;
+        }
+        check_on_item(attribute, Kind::of(&item.kind()), derives)?;
+        check_form_on(attribute, item)?;
+    }
+    check_marks_agree(attributes)?;
+    if let Some(export) = find(item.attributes(), "macro_export")
+        && !matches!(item.kind(), ItemKind::MacroRules { .. })
+    {
+        return Err((export.name().span(), Error::MisplacedAttribute));
+    }
+    if let Some(helpers) = find(item.attributes(), "macro_derive")
+        && !matches!(item.kind(), ItemKind::MacroRules { .. })
+    {
+        return Err((helpers.name().span(), Error::MisplacedAttribute));
+    }
+    if let Some(attribute) = find(item.attributes(), "macro_use")
+        && !matches!(
+            item.kind(),
+            ItemKind::Module { .. } | ItemKind::ExternCrate { .. }
+        )
+    {
+        return Err((attribute.name().span(), Error::MisplacedAttribute));
+    }
+
+    // A type's mark doesn't reach the impl that a macro derives.
+    if derives
+        && has_claim(item)
+        && let Some(path) = macro_derives(item)?.first().copied()
+    {
+        return Err((path.span(), Error::MarkOnMacroDerive));
+    }
+    test_expectation(item)?;
+    check_modifiers(item)
+}
+
+/// Its unknown attributes may be helpers, so they are checked with its fields.
+fn is_data(item: Item<'_>) -> bool {
+    matches!(item.kind(), ItemKind::Struct(_) | ItemKind::Enum(_))
+}
+
+/// The grammar lets any item have any of these.
+fn check_modifiers(item: Item<'_>) -> Outcome<()> {
+    let kind = Kind::of(&item.kind());
+    let is_misplaced = ((item.is_final() || item.is_const() || item.is_async())
+        && kind != Kind::Function)
+        || (item.is_unsafe() && !matches!(kind, Kind::Function | Kind::Trait | Kind::Impl))
+        || item.is_safe()
+        || (matches!(item.kind(), ItemKind::Impl(_) | ItemKind::MacroRules { .. })
+            && written_name(item).is_none()
+            && !matches!(item.visibility(), syntax::Visibility::Private));
+    if is_misplaced {
+        Err((item.span(), Error::MisplacedModifier))
+    } else {
+        Ok(())
+    }
+}

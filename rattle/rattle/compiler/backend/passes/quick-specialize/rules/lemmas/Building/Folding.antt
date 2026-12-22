@@ -1,0 +1,393 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rows whose values the builder finds or computes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.specializer_rules.specs.Building use
+    AreReady, Expects, IsAtHand, IsLaid, IsWorld, Knows, Scene, State, World, is_defined, no_index
+from Rattle.specializer_rules.specs.Folding use
+    binary_bits, flipped, keeps_left, masked, sign_extended, unary_bits
+from Rattle.specializer_rules.specs.Lemmas.Alike.Rows use reads_alike
+from Rattle.specializer_rules.specs.Lemmas.Building.Pointing use unfolded
+from Rattle.specializer_rules.specs.Lemmas.Building.Reading use
+    constant_at_hand, constant_is_large, same_concrete, typed
+from Rattle.specializer_rules.specs.Lemmas.Building.Recalling use has_that_variant, ready_row
+from Rattle.specializer_rules.specs.Lemmas.Building.Simplifying use
+    IsFolded, Yields, yields_what_it_reads
+from Rattle.specializer_rules.specs.Lemmas.Folding use
+    argument_is_measured, constant_alike, field_is_built, folded_is_given, type_is_measured,
+    variant_is_known, word_is_constant
+from Rattle.specializer_rules.specs.Lemmas.Folding.Integers use
+    binary_folds, exact_cast_folds, left_is_kept, order_folds, truncating_cast_folds, unary_folds
+from Rattle.specializer_rules.specs.Moves use AreReadyFor, IsOfType, IsVariantOf
+from Rattle.specializer_rules.specs.Open use row as row_at
+from RattleDenotation.Context use Action, concrete, gives, usize_value
+from RattleDenotation.Expressions use Locals, evaluate, read, scalar_value
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    BinaryOp, Operand, Rvalue, Ty, UnaryOp, constant, construct, int, u32, usize
+from RattleLanguage.Types use Concrete, a_const, as_const, lookup, scalar
+from RattleLanguage.Value use Value
+from RattleLists.Cases use same_found
+from RattleLists.Elements use or_is
+from RattleMirOptimizer.Folding use IsScalar, Scalar, compared
+from RattleMirOptimizer.Proofs.Hiding.Relation use Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use Gives, GivesAtMost
+from RattleMirOptimizer.Propagate use FoldsTo
+from RattleSpecializer.Code use Constant, Instruction, Op, Store, constant_at, slice
+from RattleSpecializer.Meaning use
+    Computes, Each, Frame, IsOperand, IsType, Ready, at, local_of, of_constant, of_position
+from RattleTables.Table use IsIn
+from RattleTrees.Node use ret
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+operand_at : (it : Frame) (count start index : ℕ) (operands : List Operand)
+    → Each (IsOperand it) (slice it.store.lists start count) operands
+    → index < count
+    → let value = get_or it.store.lists (start + index) 0 in
+      (b : Operand) × (get_elem? operands index ≡ some b)
+      × IsOperand it value b
+      × IsIn value (slice it.store.lists start count)
+operand_at _ zero _ _ _ _ never = absurd (omega only never)
+operand_at _ (suc _) _ _ [] never _ = absurd never
+operand_at _ (suc _) start zero (first ∷ _) (is, _) _ =
+    let same : start + 0 ≡ start = omega only in rw same (first, refl, is, inl refl)
+operand_at it (suc count) start (suc index) (_ ∷ rest) (_, others) inside =
+    let same : start + suc index ≡ suc start + index = omega only in
+    let (b, found, is, listed) =
+      operand_at it count (suc start) index rest others (omega only inside) in
+    rw same (b, found, is, inr listed)
+
+mod _ (it : Frame) where
+  pub is_constant : {value : ℕ} {a : Operand} (own : Constant)
+      → IsOperand it value a
+      → constant_at it.store value ≡ some own
+      → (ty : Ty) × IsType it own.ty ty × (a ≡ constant ty own.bits)
+  is_constant {value} own (of_position small _) found =
+      absurd (constant_is_large it value own found small)
+  is_constant _ (of_constant other ty there is) found = rw (same_found found there) (ty, is, refl)
+
+  pub is_copy : {value : ℕ} {a : Operand}
+      → IsOperand it value a
+      → value < 2 ^ 31
+      → a ≡ Operand.copy (local_of it value)
+  is_copy (of_position _ _) _ = refl
+  is_copy {value} (of_constant own _ found _) small =
+      absurd (constant_is_large it value own found small)
+
+  pub has_value :
+      (term : ℕ) (ty : Ty) → IsType it term ty → concrete it.context ty ≡ it.reading.value term
+  has_value _ _ (_, value, is, _, _) = is ∙ sym value
+
+pub as_op : (it : Frame) (row : Instruction) (e : Rvalue) {op : Op}
+    → row.op ≡ op
+    → Computes it row row.op e
+    → Computes it row op e
+as_op it row e is = subst (λ own. Computes it row own e) is
+
+-- A row that the builder looks into.
+mod _ {world : World} {state : State} {ready : Ready} (expects : Expects world state)
+    (are_ready : AreReady world.frame state ready) (value : ℕ) (is_ready : ready value ≡ true)
+    (op : Op) (is : (row_at state.out value).op ≡ op) (defined : is_defined op ≡ true) where
+  abbrev own : Instruction
+  own = row_at state.out value
+
+  stands : at world.frame value ≡ own
+  stands =
+      ready_row expects are_ready value is_ready
+        λ loops. grind_qf only (subst (λ it. is_defined it ≡ true) (sym is ∙ loops) defined)
+
+  has_op : (at world.frame value).op ≡ op
+  has_op = ap (λ (it : Instruction). it.op) stands ∙ is
+
+  restated : (e : Rvalue)
+      → Computes world.frame (at world.frame value) (at world.frame value).op e
+      → Computes world.frame own op e
+  restated e computes =
+      subst (λ it. Computes world.frame it op e) stands
+        (subst (λ it. Computes world.frame (at world.frame value) it e) has_op computes)
+
+  pub is_said : (e : Rvalue) × Computes world.frame own op e
+  is_said =
+      let (inside, lasts) = are_ready.written value is_ready in
+      let (_, _, said) = are_ready.earlier value inside lasts in
+      let (e, computes) = said.computed (ap is_defined has_op ∙ defined) in (e, restated e computes)
+
+  pub reads_ready : AreReadyFor world.frame ready own
+  reads_ready =
+      let (inside, lasts) = are_ready.written value is_ready in
+      let (reads, _, _) = are_ready.earlier value inside lasts in
+      subst (AreReadyFor world.frame ready) stands λ other listed small.
+        (are_ready.closed value is_ready other listed small, (reads other listed small).1)
+
+  pub is_given : {now : Secrets} {l : Locals}
+      → Knows world l state ready now
+      → (e : Rvalue) × (x : Value) × Computes world.frame own op e
+        × (l (local_of world.frame value) ≡ some x)
+        × (action : Action) × (evaluate world.frame.context l e ≡ some action)
+        × ((other : Value) → action ≡ ret other → other ≡ x)
+  is_given knows =
+      let (e, x, action, computes, holds, evaluates, only, _) =
+        (knows.defined value is_ready).computed (ap is_defined has_op ∙ defined) in
+      (e, x, restated e computes, holds, action, evaluates, only)
+
+mod _ (scene : Scene) (is_world : IsWorld scene.world) (old : State) (all : Store)
+    (row : Instruction) (value : ℕ) where
+  abbrev it : Frame
+  it = scene.world.frame
+
+  abbrev Folded : Type 0
+  Folded = IsFolded scene is_world old all row value
+
+  pub field_is_folded :
+      let whole = row_at old.out row.a in
+      Expects scene.world old
+      → (row.op ≡ Op.extract) × (row.a < 2 ^ 31) × (whole.op ≡ Op.construct)
+      → (whole.c ≡ row.b / 2 ^ 16) × (row.b % 2 ^ 16 < whole.b)
+      → get_elem? old.store.lists (whole.a + row.b % 2 ^ 16) ≡ some value
+      → Folded
+  field_is_folded expects (is, small, builds) (variant, inside) listed ready e (are_ready, _)
+        (computes, reads, _) =
+      let whole = row_at old.out row.a in
+      let index = row.b % 2 ^ 16 in
+      let (a, is_operand, extracts) = as_op it row e is computes in
+      let is_ready = (reads row.a (rw is (inl refl)) small).0 in
+      let is_item = or_is it.store.lists _ 0 (expects.store.lists _ value listed) in
+      let (_, (_, fields, _, (_, each), _)) =
+        is_said expects are_ready row.a is_ready Op.construct builds refl in
+      let (b, _, is_field, within) = operand_at it whole.b whole.a index fields each inside in
+      let field : IsOperand it value b = subst (λ own. IsOperand it own b) is_item is_field in
+      (record {
+        is_ready = reads_ready expects are_ready row.a is_ready Op.construct builds refl value (
+            rw builds
+              (subst (λ own. IsIn own (slice it.store.lists whole.a whole.b)) is_item within));
+        operand = b;
+        is_operand = field;
+      },
+        λ _ l knows.
+          let (_, x, (ty, others, _, (_, all_are), built), holds, action, evaluates, only) =
+            is_given expects are_ready row.a is_ready Op.construct builds refl knows in
+          let (other, found, is_other, _) =
+            operand_at it whole.b whole.a index others all_are inside in
+          let same_field : IsOperand it value other =
+            subst (λ own. IsOperand it own other) is_item is_other in
+          let made = ap (evaluate it.context l) (sym built) ∙ evaluates in
+          let (kind, has_kind, first) = bind_found (concrete it.context ty) _ made in
+          let (values, has_values, last) =
+            bind_found (traverse (read it.context l) others) _ first in
+          let gives_x : Gives it.context l (construct ty whole.c others) x = record {
+            is_given = made ∙ sym last ∙ ap gives (only _ (sym (some-injective _ action last)));
+          } in
+          yields_what_it_reads it l e b row.ty (
+            rw (extracts, ← variant, reads_alike it _ _ _ l field same_field)
+              (field_is_built it.context l a ty whole.c others x gives_x
+                (record { is_read = rw (is_copy it is_operand small) holds }) index other found)))
+
+  pub left_is_folded : (op : BinaryOp) (kind : Scalar) (right : Constant)
+      → (row.op ≡ Op.binary op) × (value ≡ row.a)
+      → IsScalar (it.reading.value row.c) kind
+      → (constant_at it.store row.b ≡ some right) × (keeps_left op right.bits ≡ true)
+      → Folded
+  left_is_folded op kind right (is, same) scalar_type (found, keeps) _ e _ (computes, reads, _) =
+      let (b, second, (ty, a, has_type, first, computed)) = as_op it row e is computes in
+      let (other, _, is_right) = is_constant it right second found in
+      (record {
+        is_ready = rw same (reads row.a (rw is (inl refl)));
+        operand = a;
+        is_operand = rw same first;
+      },
+        λ _ l _. yields_what_it_reads it l e a row.ty (
+          rw (computed, is_right)
+            (folded_is_given l (
+              left_is_kept it.context ty kind (rw (has_value it row.c ty has_type) scalar_type) op a
+                other right.bits keeps))))
+
+  mod _ (result : Constant) (is_result : constant_at it.store value ≡ some result) where
+    by_constant : (ready : Ready) (e : Rvalue) (ty : Ty)
+        → IsLaid it result.ty × (it.reading.value result.ty ≡ concrete it.context ty)
+        → ((now : Secrets) (l : Locals)
+            → Knows scene.world l old ready now
+            → Yields it l e (constant ty result.bits) row.ty)
+        → (hand : IsAtHand it ready value) × ((now : Secrets) (l : Locals)
+            → Knows scene.world l old ready now
+            → Yields it l e hand.operand row.ty)
+    by_constant ready _ ty (laid, same) yields =
+        let hand = constant_at_hand is_world ready value result is_result laid in
+        let (own, has_type, is) = is_constant it result hand.is_operand is_result in
+        (hand,
+          λ now l knows action found.
+            let (x, plain, reads) = yields now l knows action found in
+            (x, plain,
+              λ fits.
+                ap (read it.context l) is
+                ∙ constant_alike it.context it.context own ty result.bits
+                    (has_value it result.ty own has_type ∙ same) refl
+                ∙ reads fits))
+
+    like_type : (term : ℕ) (ty : Ty)
+        → IsType it term ty
+        → it.reading.value result.ty ≡ it.reading.value term
+        → IsLaid it result.ty × (it.reading.value result.ty ≡ concrete it.context ty)
+    like_type _ _ (own, found, is, _, laid) same =
+        ((own, same ∙ found, laid), same ∙ found ∙ sym is)
+
+    folds : (e : Rvalue) (ty : Ty) (bits : ℕ) (l : Locals)
+        → result.bits ≡ bits
+        → FoldsTo it.context e (constant ty bits)
+        → Yields it l e (constant ty result.bits) row.ty
+    folds e ty _ l same folded =
+        yields_what_it_reads it l e (constant ty result.bits) row.ty
+          (rw same (folded_is_given l folded))
+
+    pub variant_is_folded :
+        Expects scene.world old
+        → (row.op ≡ Op.variant_of) × (it.reading.value result.ty ≡ some (scalar (int u32)))
+        → IsVariantOf old row.a result.bits × ¬ (result.bits ≡ no_index) × (result.bits < 2 ^ 32)
+        → Folded
+    variant_is_folded expects (is, tag) (shown, known, small) ready e (are_ready, _)
+          (computes, reads, _) =
+        let (a, is_operand, looks) = as_op it row e is computes in
+        by_constant ready e (int u32) ((_, tag, refl), tag)
+          λ _ l knows. yields_what_it_reads it l e (constant (int u32) result.bits) row.ty (record {
+            keeps = λ action found.
+                let seen = ap (evaluate it.context l) (sym looks) ∙ found in
+                let (x, has, _) = bind_found (read it.context l a) _ seen in
+                let (kind, fields, built) =
+                  has_that_variant expects are_ready row.a result.bits x knows
+                    (reads row.a (rw is (inl refl))) (shown, known)
+                    (record { operand = a; is_operand = is_operand; reads = has }) in
+                (variant_is_known it.context l a kind result.bits fields
+                    (record { is_read = has ∙ ap some built }) small).keeps
+                  action seen;
+          })
+
+    mod _ (kind : Scalar) (scalar_type : IsScalar (it.reading.value row.c) kind) (left : Constant)
+        (is_left : constant_at it.store row.a ≡ some left) where
+      pub unary_is_folded : (op : UnaryOp) (bits : ℕ)
+          → (row.op ≡ Op.unary op) × (unary_bits op left.bits ≡ some bits)
+          → (result.bits ≡ masked kind bits) × (it.reading.value result.ty ≡ it.reading.value row.c)
+          → Folded
+      unary_is_folded op bits (is, computed) (same, typed_so) ready e _ (computes, _, _) =
+          let (ty, _, has_type, first, shape) = as_op it row e is computes in
+          let (own, _, is_first) = is_constant it left first is_left in
+          by_constant ready e ty (like_type row.c ty has_type typed_so) λ _ l _.
+            folds e ty _ l same (
+              rw (shape, is_first)
+                (unary_folds it.context ty kind (rw (has_value it row.c ty has_type) scalar_type) op
+                  own left.bits bits computed))
+
+      pub cast_is_folded : (target : Scalar)
+          → (row.op ≡ Op.cast) ⊎ (row.op ≡ Op.truncating_cast)
+          → IsScalar (it.reading.value row.ty) target
+          → (result.bits ≡ masked target (sign_extended kind left.bits))
+            × (it.reading.value result.ty ≡ it.reading.value row.ty)
+          → Folded
+      cast_is_folded target (inl is) to_scalar (same, typed_so) ready e _ (computes, _, _) =
+          let (to, has_to, (ty, _, has_type, first, shape)) = as_op it row e is computes in
+          let (own, _, is_first) = is_constant it left first is_left in
+          by_constant ready e to (like_type row.ty to has_to typed_so) λ _ l _.
+            folds e to _ l same (
+              rw (shape, is_first)
+                (exact_cast_folds it.context ty kind
+                  (rw (has_value it row.c ty has_type) scalar_type) to target
+                  (rw (has_value it row.ty to has_to) to_scalar) own left.bits))
+      cast_is_folded target (inr is) to_scalar (same, typed_so) ready e _ (computes, _, _) =
+          let (to, has_to, (ty, _, has_type, first, shape)) = as_op it row e is computes in
+          let (own, _, is_first) = is_constant it left first is_left in
+          by_constant ready e to (like_type row.ty to has_to typed_so) λ _ l _.
+            folds e to _ l same (
+              rw (shape, is_first)
+                (truncating_cast_folds it.context ty kind
+                  (rw (has_value it row.c ty has_type) scalar_type) to target
+                  (rw (has_value it row.ty to has_to) to_scalar) own left.bits))
+
+      mod _ (op : BinaryOp) (is : row.op ≡ Op.binary op) (right : Constant)
+          (is_right : constant_at it.store row.b ≡ some right) where
+        pub order_is_folded : (holds : Bool)
+            → compared op (flipped kind left.bits) (flipped kind right.bits) ≡ some holds
+            → (result.bits ≡ cond holds 1 0) × (it.reading.value result.ty ≡ some (scalar Ty.bool))
+            → Folded
+        order_is_folded holds computed (same, typed_so) ready e _ (computes, _, _) =
+            let (_, second, (ty, _, has_type, first, shape)) = as_op it row e is computes in
+            let (s, _, is_first) = is_constant it left first is_left in
+            let (t, _, is_second) = is_constant it right second is_right in
+            by_constant ready e Ty.bool ((_, typed_so, refl), typed_so)
+              λ _ l _. folds e Ty.bool _ l same (
+                rw (shape, is_first, is_second)
+                  (order_folds it.context ty kind (rw (has_value it row.c ty has_type) scalar_type)
+                    s t left.bits right.bits op holds computed))
+
+        pub binary_is_folded : (bits : ℕ)
+            → binary_bits kind op left.bits right.bits ≡ some bits
+            → (result.bits ≡ masked kind bits)
+              × (it.reading.value result.ty ≡ it.reading.value row.c)
+            → Folded
+        binary_is_folded bits computed (same, typed_so) ready e _ (computes, _, _) =
+            let (_, second, (ty, _, has_type, first, shape)) = as_op it row e is computes in
+            let (s, _, is_first) = is_constant it left first is_left in
+            let (t, _, is_second) = is_constant it right second is_right in
+            by_constant ready e ty (like_type row.c ty has_type typed_so) λ _ l _.
+              folds e ty _ l same (
+                rw (shape, is_first, is_second)
+                  (binary_folds it.context ty kind (rw (has_value it row.c ty has_type) scalar_type)
+                    s t left.bits right.bits op bits computed))
+
+    mod _
+        (is_word : IsLaid it result.ty
+          × (it.reading.value result.ty ≡ concrete it.context usize)) where
+      measured : (e : Rvalue) (l : Locals)
+          → IsLaid it row.ty
+          → Gives it.context l e (usize_value it.context result.bits)
+          → Yields it l e (constant usize result.bits) row.ty
+      measured _ _ laid given action found =
+          let (ty, has_type) = typed is_world row.ty laid in
+          (usize_value it.context result.bits, some-injective action _ (sym found ∙ given.is_given),
+            λ fits. word_is_constant it.context ty result.bits (fits ty has_type))
+
+      pub number_is_folded :
+          row.op ≡ Op.const_value
+          → ((n : ℕ) → it.reading.value row.c ≡ some (a_const n) → result.bits ≡ n)
+          → Folded
+      number_is_folded is same ready e _ (computes, _, laid) =
+          let (index, (own, found, there), shape) = as_op it row e is computes in
+          by_constant ready e usize is_word λ _ l _ action evaluated.
+            let (n, is_number, _) =
+              bind_found (bind (lookup it.context.environment index) as_const) _
+                (ap (evaluate it.context l) (sym shape) ∙ evaluated) in
+            let number = by_kind own n (rw there at is_number) in
+            measured e l laid
+              (rw (shape, same n (found ∙ ap some number))
+                (argument_is_measured it.context l index n (there ∙ ap some number)))
+              action evaluated
+        where
+          by_kind : (own : Concrete) (n : ℕ) → as_const own ≡ some n → own ≡ a_const n
+          by_kind (a_const m) n found = ap a_const (some-injective m n found)
+          by_kind _ n never = absurd (none-ne-some n never)
+
+      pub layout_is_folded : (own : Concrete) (layout : Layout)
+          → (it.reading.value row.c ≡ some own)
+            × (layout_of it.context.declarations own ≡ some layout)
+          → (row.op ≡ Op.size_of) × (result.bits ≡ layout.size)
+            ⊎ (row.op ≡ Op.align_of) × (result.bits ≡ layout.align)
+          → Folded
+      layout_is_folded _ layout (found, laid_out) (inl (is, same)) ready e _ (computes, _, laid) =
+          let (ty, has_type, shape) = as_op it row e is computes in
+          by_constant ready e usize is_word λ _ l _. measured e l laid (
+            rw (shape, same)
+              (type_is_measured it.context l ty layout
+                (rw (has_value it row.c ty has_type, found) laid_out)).0)
+      layout_is_folded _ layout (found, laid_out) (inr (is, same)) ready e _ (computes, _, laid) =
+          let (ty, has_type, shape) = as_op it row e is computes in
+          by_constant ready e usize is_word λ _ l _. measured e l laid (
+            rw (shape, same)
+              (type_is_measured it.context l ty layout
+                (rw (has_value it row.c ty has_type, found) laid_out)).1)

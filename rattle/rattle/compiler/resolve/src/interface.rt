@@ -1,0 +1,677 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a crate shows to the crates that depend on it.
+
+ghost { from Rattle.resolve.specs.Formats.InterfaceContents use format as format_of_Contents };
+
+mod file;
+mod made;
+mod markers;
+pub(crate) mod mentions;
+mod reach;
+mod tables;
+
+ghost { from Rattle.types.specs.Table use Has };
+
+use crate::definitions::paths::stored::StoredPaths;
+use crate::names::{Binding, PublicNames};
+use crate::resolver::Form;
+use crate::terms::trait_of;
+use crate::{BuildTarget, Changes, Definitions, Error};
+use base::{IdVec, ItemId, Name};
+use encoding::{DecodeError, Decoder, Encode, Encoder};
+use expansion::SavedMacro;
+use mentions::Mentions;
+use parallel::{cheap_tasks, concat, sort_by_hash};
+use pool::Pool;
+use reach::{Shown, forms_among, macros_among, paths_among, reach};
+use std::sync::Arc;
+use tables::{Entries, Sorted, TABLES};
+use types::{Head, Item, ItemKind, Items, Kept, Library, Listings, Needs, Table, Ty};
+use walk::Preorder;
+pub use made::MadeItems;
+pub use markers::{HiddenMarker, HiddenMarkers};
+pub(crate) use tables::has_name;
+
+/// It has a copy of every item that the crate's public names reach, so a crate needs only its
+/// direct dependencies. It has no positions and no private fields, and doesn't depend on the order
+/// of items. A clone shares all of it.
+#[derive(Clone, Drop)]
+pub struct Interface {
+    indexed: Arc<Indexed>,
+}
+
+/// The contents, with all that each dependent would otherwise work out from them.
+#[derive(Drop)]
+struct Indexed {
+    krate: Name,
+    targets: List<BuildTarget>,
+    /// Whether it was built with `--panic unwind`.
+    unwinds: bool,
+    prelude: Option<ItemId>,
+    names: Arc<PublicNames>,
+    library: Arc<Library>,
+    /// A packed library has its own.
+    needs: Option<Needs>,
+    macros: List<(ItemId, SavedMacro)>,
+    paths: Paths,
+    forms: List<Form>,
+    index: Listings,
+    impls_by_home: Listings,
+    /// Those that the items are from.
+    crates: Vec<Name>,
+    omitted: Omitted,
+    /// That of its file, if it was read from one.
+    checksum: Option<u64>,
+    /// After a compiler bug. No crate can load it, in memory or from a file.
+    is_flawed: bool,
+    mentions: Mentions,
+}
+
+/// Those of its modules and macros, and of what its items are in.
+#[derive(Drop)]
+enum Paths {
+    Sorted(List<Name>),
+    File(Arc<StoredPaths>),
+}
+
+/// All but the items and the paths. The bindings are sorted by key, and the macros by id.
+#[derive(Drop)]
+struct Contents {
+    krate: Name,
+    targets: List<BuildTarget>,
+    unwinds: bool,
+    prelude: Option<ItemId>,
+    bindings: List<Binding>,
+    /// Each macro's rules.
+    macros: List<(ItemId, SavedMacro)>,
+    omitted: Omitted,
+    /// Sorted by target.
+    forms: List<Form>,
+}
+
+impl Encode for Contents {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_Contents };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.krate.encode(out);
+        self.targets.encode(out);
+        self.unwinds.encode(out);
+        self.prelude.encode(out);
+        self.bindings.encode(out);
+        self.macros.encode(out);
+        self.omitted.encode(out);
+        self.forms.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Contents {
+            krate: Name::decode(input)?,
+            targets: List::decode(input)?,
+            unwinds: bool::decode(input)?,
+            prelude: Option::decode(input)?,
+            bindings: List::decode(input)?,
+            macros: List::decode(input)?,
+            omitted: Omitted::decode(input)?,
+            forms: List::decode(input)?,
+        })
+    }
+}
+
+/// For `core` and for `std`: if an interface leaves out its items, the checksum of the file that has them.
+type Omitted = (Option<u64>, Option<u64>);
+
+#[derive(Drop)]
+struct Tables {
+    library: Arc<Library>,
+    crates: Vec<Name>,
+    index: Listings,
+    impls_by_home: Listings,
+}
+
+impl Tables {
+    fn in_parallel(list: List<Item>, pool: &Pool) -> Self {
+        let (ids, entries) = ids_and_entries(list.as_slice(), pool);
+        let all = entries.as_slice();
+        let mut lists = pool.map(&TABLES, |table| tables::fill(*table, all));
+        let impls_by_home = lists.pop().unwrap();
+        let impls = lists.pop().unwrap();
+        let index = lists.pop().unwrap();
+        let (langs, crates) = tables::langs_and_crates(&entries);
+        let library = Arc::new(Library::new(list, ids, langs, impls));
+        Tables {
+            library,
+            crates,
+            index,
+            impls_by_home,
+        }
+    }
+
+    /// With none of the lists that dependents search.
+    fn of_items_alone(list: List<Item>) -> Self {
+        let ids = tables::ids_of(list.as_slice());
+        Tables {
+            library: Arc::new(Library::new(list, ids, Vec::new(), Listings::new(Vec::new()))),
+            crates: Vec::new(),
+            index: Listings::new(Vec::new()),
+            impls_by_home: Listings::new(Vec::new()),
+        }
+    }
+}
+
+fn ids_and_entries(items: &[Item], pool: &Pool) -> (Vec<ItemId>, Vec<Entries>) {
+    let tasks = cheap_tasks(pool, items);
+    let ids = concat(pool.map(&tasks, |task| tables::ids_of(task)));
+    let sorted = Sorted { ids: &ids, items };
+    let entries = pool.map(&tasks, |task| Entries::of(task, sorted));
+    (ids, entries)
+}
+
+impl Interface {
+    pub fn new(definitions: &Definitions, pool: &Pool) -> Self {
+        Interface::beside(definitions, &[], pool)
+    }
+
+    /// For dependents that all load `given` too, so it copies no item of those.
+    pub fn beside(definitions: &Definitions, given: &[Interface], pool: &Pool) -> Self {
+        let (hidden, made) = (HiddenMarkers::new(), MadeItems::new());
+        Interface::with_markers(definitions, given, &hidden, &made, pool)
+    }
+
+    /// The same, with what the crate's bodies say of its hidden types.
+    pub fn with_markers(
+        definitions: &Definitions,
+        given: &[Interface],
+        hidden: &HiddenMarkers,
+        made: &MadeItems,
+        pool: &Pool,
+    ) -> Self {
+        Interface::shown(definitions, given, hidden, made, pool)
+    }
+
+    /// The same items and macros, for a caller that reads nothing else. No crate can depend on it.
+    pub fn without_names(
+        definitions: &Definitions,
+        given: &[Interface],
+        hidden: &HiddenMarkers,
+        made: &MadeItems,
+        pool: &Pool,
+    ) -> Self {
+        let Shown {
+            ids,
+            items,
+            is_flawed,
+            ..
+        } = reach(definitions, given, hidden, made, false, pool);
+        let contents = Contents {
+            krate: Name::new(definitions.krate()),
+            targets: List::new(),
+            unwinds: definitions.settings.configuration.unwinds,
+            prelude: None,
+            bindings: List::new(),
+            macros: List::from_vec(macros_among(definitions, &ids, given)),
+            omitted: (None, None),
+            forms: List::new(),
+        };
+        let tables = Tables::of_items_alone(List::from_vec(concat(sort_by_hash(pool, items))));
+        let paths = Paths::Sorted(List::new());
+        Interface::from_parts(contents, paths, tables, None, None, is_flawed)
+    }
+
+    fn shown(
+        definitions: &Definitions,
+        given: &[Interface],
+        hidden: &HiddenMarkers,
+        made: &MadeItems,
+        pool: &Pool,
+    ) -> Self {
+        let Shown {
+            ids,
+            items,
+            bindings,
+            is_flawed,
+            reaches_std,
+        } = reach(definitions, given, hidden, made, true, pool);
+        let (mut bindings, macros) = (
+            concat(sort_by_hash(pool, bindings)),
+            macros_among(definitions, &ids, given),
+        );
+        if !macros.is_empty() || !definitions.names().reexporters().is_empty() {
+            // Each `$crate::name` shows its binding again, and so does each glob that brings it.
+            bindings.dedup();
+        }
+
+        let paths = paths_among(definitions, &ids, given, &items, pool);
+        let contents = Contents {
+            krate: Name::new(definitions.krate()),
+            targets: List::from_vec(definitions.targets().to_vec()),
+            unwinds: definitions.settings.configuration.unwinds,
+            prelude: definitions
+                .names()
+                .prelude()
+                .filter(|module| ids.contains(*module)),
+            bindings: List::from_vec(bindings),
+            macros: List::from_vec(macros),
+            omitted: (
+                checksum_among(given, "core"),
+                checksum_among(given, "std").filter(|_| reaches_std),
+            ),
+            forms: List::from_vec(forms_among(definitions, &ids, given)),
+        };
+        let tables = Tables::in_parallel(List::from_vec(concat(sort_by_hash(pool, items))), pool);
+        let needs = Needs::of(tables.library.clone());
+        let paths = Paths::Sorted(List::from_vec(paths));
+        Interface::from_parts(contents, paths, tables, Some(needs), None, is_flawed)
+    }
+
+    fn from_parts(
+        contents: Contents,
+        paths: Paths,
+        tables: Tables,
+        needs: Option<Needs>,
+        checksum: Option<u64>,
+        is_flawed: bool,
+    ) -> Self {
+        let Contents {
+            krate,
+            targets,
+            unwinds,
+            prelude,
+            bindings,
+            macros,
+            omitted,
+            forms,
+        } = contents;
+        let Tables {
+            library,
+            crates,
+            index,
+            impls_by_home,
+        } = tables;
+
+        let indexed = Indexed {
+            krate,
+            targets,
+            unwinds,
+            prelude,
+            names: Arc::new(PublicNames::new(bindings)),
+            needs,
+            library,
+            macros,
+            paths,
+            forms,
+            index,
+            impls_by_home,
+            crates,
+            omitted,
+            checksum,
+            is_flawed,
+            mentions: Mentions::new(),
+        };
+        Interface {
+            indexed: Arc::new(indexed),
+        }
+    }
+
+    pub fn krate(&self) -> &str {
+        self.indexed.krate.as_str()
+    }
+
+    pub fn targets(&self) -> &[BuildTarget] {
+        self.indexed.targets.as_slice()
+    }
+
+    /// Whether the crate was built with `--panic unwind`.
+    pub fn unwinds(&self) -> bool {
+        self.indexed.unwinds
+    }
+
+    /// They are sorted by id. For an interface that was read from a file, this decodes them all.
+    pub fn items(&self) -> &[Item] {
+        self.indexed.library.items()
+    }
+
+    /// One for each item.
+    pub fn ids(&self) -> &[ItemId] {
+        self.library().ids()
+    }
+
+    pub fn has_path_at(&self, position: usize, path: &[u8]) -> bool {
+        self.library().has_path(position, path)
+    }
+
+    /// These take no decoding.
+    pub fn unpacked_items(&self) -> &[Item] {
+        self.indexed.library.unpacked()
+    }
+
+    /// Whether one is a clone of the other, which takes no time to tell.
+    pub fn is_shared_with(&self, other: &Interface) -> bool {
+        Arc::ptr_eq(&self.indexed, &other.indexed)
+    }
+
+    pub fn is_same(&self, other: &Interface) -> bool {
+        self.has_same_setting(other)
+            && are_same(self.macros(), other.macros())
+            && self.paths() == other.paths()
+            && self.bindings() == other.bindings()
+            && self.library().ids() == other.library().ids()
+            && self
+                .items()
+                .iter()
+                .zip(other.items().iter())
+                .all(|(a, b)| a.is_same(b))
+    }
+
+    /// Whether they differ at most in their paths, names, items and macros.
+    pub(crate) fn has_same_setting(&self, other: &Interface) -> bool {
+        self.krate() == other.krate()
+            && self.targets() == other.targets()
+            && self.unwinds() == other.unwinds()
+            && self.prelude() == other.prelude()
+            && self.forms() == other.forms()
+            && self.indexed.omitted == other.indexed.omitted
+    }
+
+    pub(crate) fn is_flawed(&self) -> bool {
+        self.indexed.is_flawed
+    }
+
+    pub fn is_from_file(&self) -> bool {
+        self.indexed.checksum.is_some()
+    }
+
+    pub fn is_core(&self) -> bool {
+        self.krate() == "core"
+    }
+
+    pub fn is_std(&self) -> bool {
+        self.krate() == "std"
+    }
+
+    /// Whether it leaves out the items of this file of `core`.
+    pub(crate) fn omits_core(&self, core: &Interface) -> bool {
+        core.checksum().is_some() && self.indexed.omitted.0 == core.checksum()
+    }
+
+    /// Checks that these have the items that it leaves out.
+    pub(crate) fn check_omitted(&self, interfaces: &[Interface]) -> Result<(), Error> {
+        let (of_core, of_std) = self.indexed.omitted;
+        if of_core.is_some() && of_core != checksum_among(interfaces, "core") {
+            Err(Error::OtherCore)
+        } else if of_std.is_some() && of_std != checksum_among(interfaces, "std") {
+            Err(Error::OtherStd)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// If not, this is still the interface of the definitions that the changes were made to.
+    pub fn may_show(&self, changes: &Changes) -> bool {
+        let Some(showing) = changes.showing() else {
+            return true;
+        };
+        for &id in showing.iter() {
+            if id == ItemId::root(self.krate()) || self.item(id).is_some() {
+                return true;
+            }
+        }
+
+        // A `$crate::name` may come to mean something.
+        !showing.is_empty()
+            && (!self.macros().is_empty()
+                || self
+                    .bindings()
+                    .iter()
+                    .any(|it| showing.contains(&it.target.id())))
+    }
+
+    pub(crate) fn prelude(&self) -> Option<ItemId> {
+        self.indexed.prelude
+    }
+
+    pub(crate) fn bindings(&self) -> &[Binding] {
+        self.indexed.names.bindings()
+    }
+
+    pub fn macros(&self) -> &[(ItemId, SavedMacro)] {
+        self.indexed.macros.as_slice()
+    }
+
+    pub(crate) fn paths(&self) -> &[Name] {
+        match &self.indexed.paths {
+            Paths::Sorted(paths) => paths.as_slice(),
+            Paths::File(paths) => paths.listed(),
+        }
+    }
+
+    /// Those of the two that have many.
+    pub(crate) fn paths_in_place(&self) -> Option<&Arc<StoredPaths>> {
+        match &self.indexed.paths {
+            Paths::File(paths) if self.is_core() || self.is_std() => Some(paths),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn forms(&self) -> &[Form] {
+        self.indexed.forms.as_slice()
+    }
+
+    pub(crate) fn names(&self) -> &Arc<PublicNames> {
+        &self.indexed.names
+    }
+
+    pub(crate) fn library(&self) -> &Arc<Library> {
+        &self.indexed.library
+    }
+
+    pub(crate) fn needs(&self) -> Option<&Needs> {
+        self.indexed.needs.as_ref()
+    }
+
+    pub(crate) fn index(&self) -> &Listings {
+        &self.indexed.index
+    }
+
+    pub(crate) fn push_impls_at(&self, home: ItemId, out: &mut Vec<ItemId>) {
+        self.indexed.impls_by_home.push_list(home, out);
+    }
+
+    pub(crate) fn has_items_of(&self, krate: &str) -> bool {
+        has_name(&self.indexed.crates, krate)
+    }
+
+    pub(crate) fn item(&self, id: ItemId) -> Option<&Item> {
+        self.library().item(self.library().position_of(id)?)
+    }
+
+    /// Its own binding of the same name.
+    pub(crate) fn binding_like(&self, other: &Binding) -> Option<&Binding> {
+        let key = sort_key(other);
+        let mut index = self.bindings().partition_point(|it| sort_key(it) < key);
+        while let Some(binding) = self.bindings().get(index)
+            && sort_key(binding) == key
+        {
+            if binding.has_name_of(other) {
+                return Some(binding);
+            }
+            index = index.saturating_add(1);
+        }
+        None
+    }
+}
+
+type List<T> = IdVec<(), T>;
+
+fn checksum_among(interfaces: &[Interface], krate: &str) -> Option<u64> {
+    for interface in interfaces {
+        if interface.krate() == krate {
+            return interface.indexed.checksum;
+        }
+    }
+    None
+}
+
+fn sort_key(binding: &Binding) -> (u64, u64) {
+    (binding.key().to_bits(), binding.namespace.rank())
+}
+
+pub(crate) fn public_part(items: &Items, item: &Item) -> Option<Item> {
+    let mut shown = item.clone();
+    match item.kind() {
+        // A string literal in any crate fills in this one's field.
+        ItemKind::Type(_)
+            if matches!(
+                item.lang(),
+                Some(types::LangItem::RefStr | types::LangItem::RefCStr)
+            ) => {}
+        // An index in any crate reads a slice's length. So its fields are listed, though they count as hidden.
+        ItemKind::Type(_) if is_slice(item) => return Some(item.pruned(Kept::AllAsHidden)),
+        ItemKind::Type(_) => return Some(item.pruned(Kept::Public)),
+        ItemKind::Impl(it) if !it.members().is_empty() => {
+            let mut members = Vec::new();
+            for &id in it.members() {
+                if items.find(id)?.is_public() {
+                    members.push(id);
+                }
+            }
+            members.sort();
+            if members.as_slice() != it.members() {
+                shown.set_members(members);
+            }
+        }
+        _ => {}
+    }
+    Some(shown)
+}
+
+/// An impl's outermost type or else its trait, if its own crate defines that, and otherwise all in its
+/// header that the crate does. It shows with any of them, as its users may infer the others. A named
+/// impl has no home, and shows only where something names it.
+pub(crate) fn homes_of_impl(items: &Items, item: &Item) -> Vec<ItemId> {
+    let mut homes = Vec::new();
+    if item.is_named_impl() {
+        return homes;
+    }
+    let is_own = |id: &ItemId| items.find(*id).is_some_and(|it| it.krate() == item.krate());
+    push_anchors(item, &mut homes);
+    homes.retain(is_own);
+    homes.truncate(1);
+    if homes.is_empty() {
+        push_header_mentions(item, &mut homes);
+        homes.retain(is_own);
+    }
+    homes
+}
+
+/// If it is an impl, adds its outermost type and its trait. Its users may infer the rest of its header.
+fn push_anchors(item: &Item, ids: &mut Vec<ItemId>) {
+    let ItemKind::Impl(header) = item.kind() else {
+        return;
+    };
+    let table = item.own_table();
+    if let Head::Named(id) = table.head_at(header.self_ty()) {
+        ids.push(id);
+    }
+    match header.implements() {
+        Some(bound) => ids.extend(trait_of(table.head_at(bound))),
+        None => ids.extend(header.unsized_trait()),
+    }
+}
+
+/// If it is an impl, adds its anchors, and then all that its type and its trait's arguments name.
+fn push_header_mentions(item: &Item, ids: &mut Vec<ItemId>) {
+    push_anchors(item, ids);
+    let ItemKind::Impl(header) = item.kind() else {
+        return;
+    };
+    let table = item.own_table();
+    let Some(bound) = header.implements() else {
+        return push_named(table, header.self_ty(), ids);
+    };
+
+    for &argument in table.children_at(bound) {
+        if !matches!(table.head_at(argument), Head::Binding(_)) {
+            push_named(table, argument, ids);
+        }
+    }
+}
+
+fn push_named(table: &Table, ty: Ty, ids: &mut Vec<ItemId>)
+    requires { Has table.now ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        if let Head::Named(id) | Head::Bound { trait_id: id, .. } = table.head_at(part) {
+            ids.push(id);
+        }
+        walk.enter(table.children_at(part));
+    }
+}
+
+fn push_table(table: &Table, ids: &mut Vec<ItemId>) {
+    for index in 0..table.len() {
+        if let Head::Named(id) | Head::Impl(id) | Head::Bound { trait_id: id, .. } = table.head_at(
+            Ty::from_index(index),
+        ) {
+            ids.push(id);
+        }
+    }
+}
+
+pub(crate) fn push_mentions(item: &Item, ids: &mut Vec<ItemId>) {
+    push_table(item.own_table(), ids);
+    match item.kind() {
+        ItemKind::Type(definition) => {
+            ids.extend(definition.dyn_form());
+            ids.extend_from_slice(definition.default_only());
+            for parameter in definition.ghost_parameters() {
+                if !parameter.1.as_str().is_empty() {
+                    ids.push(parameter.0);
+                }
+            }
+            for rule in definition.markers() {
+                ids.push(rule.0);
+                for &(_, needed) in rule.1.as_slice() {
+                    ids.push(needed);
+                }
+            }
+        }
+        ItemKind::Trait(it) => {
+            ids.extend_from_slice(it.methods());
+            ids.extend_from_slice(it.constants());
+            ids.extend_from_slice(it.final_methods());
+            for part in it.parts() {
+                if let types::Part::Family(id) = part {
+                    ids.push(*id);
+                }
+            }
+        }
+        ItemKind::Impl(it) => {
+            ids.extend_from_slice(it.members());
+            ids.extend_from_slice(item.namesakes());
+        }
+        _ => {}
+    }
+}
+
+fn is_slice(item: &Item) -> bool {
+    matches!(
+        item.lang(),
+        Some(types::LangItem::RefSlice | types::LangItem::MutSlice)
+    )
+}
+
+fn are_same(these: &[(ItemId, SavedMacro)], those: &[(ItemId, SavedMacro)]) -> bool {
+    these.len() == those.len()
+        && these
+            .iter()
+            .zip(those.iter())
+            .all(|(a, b)| a.0 == b.0 && a.1.is_same(&b.1))
+}

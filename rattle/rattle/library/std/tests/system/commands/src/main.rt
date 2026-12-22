@@ -1,0 +1,124 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Starts programs: one that succeeds, one that fails, some whose output it reads, one that it writes to, one that
+//! it kills, two that are missing, ones with `Stdio::from` of a `File` or another child's stream, and an `ENOEXEC`
+//! shell script.
+
+use std::env;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+#[unconfined]
+fn text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => String::from("not UTF-8\n"),
+    }
+}
+
+#[unconfined]
+fn run() -> io::Result<()> {
+    let status = Command::new("/bin/true").status()?;
+    println!("true {} {status}", status.success());
+    println!("false {:?}", Command::new("/bin/false").status()?.code());
+
+    let echoed = Command::new("/bin/echo").arg("hello").arg("world").output()?;
+    print!("echo {}", text(echoed.stdout));
+    println!("stderr {}", echoed.stderr.len());
+
+    let found = Command::new("echo").env_clear().env("PATH", "/bin").arg("found on the path").output()?;
+    print!("{}", text(found.stdout));
+
+    let variables = Command::new("/usr/bin/env").env_clear().env("ONLY", "this").env("GONE", "x").env_remove("GONE").output()?;
+    print!("{}", text(variables.stdout));
+
+    print!("{}", text(Command::new("/bin/pwd").current_dir("/").output()?.stdout));
+
+    let mut cat = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    if let Some(mut input) = cat.stdin.take() {
+        input.write_all(b"piped\n")?;
+    }
+    print!("{}", text(cat.wait_with_output()?.stdout));
+
+    let mut sleeper = Command::new("/bin/sleep").arg("60").spawn()?;
+    println!("running {:?}", sleeper.try_wait()?);
+    sleeper.kill()?;
+    println!("killed {:?}", sleeper.wait()?.signal());
+
+    match Command::new("/nonexistent/program").status() {
+        Ok(_) => println!("missing ran"),
+        Err(error) => println!("missing {:?}", error.kind()),
+    }
+    match Command::new("no-such-program-anywhere").env("PATH", "/bin").output() {
+        Ok(_) => println!("not on the path ran"),
+        Err(error) => println!("not on the path {:?}", error.kind()),
+    }
+
+    let mut arguments = env::args();
+    let _ = arguments.next();
+    let dir = match arguments.next() {
+        Some(dir) => PathBuf::from(&dir),
+        None => env::temp_dir(),
+    };
+
+    let file_path = dir.as_path().join("stdio_file");
+    let sink = File::create(&file_path)?;
+    let _ = Command::new("/bin/echo").arg("from file").stdout(Stdio::from(sink)).status()?;
+    let source = File::open(&file_path)?;
+    let from_file = Command::new("/bin/cat").stdin(Stdio::from(source)).output()?;
+    print!("{}", text(from_file.stdout));
+
+    let mut producer = Command::new("/bin/echo").arg("chained pipe").stdout(Stdio::piped()).spawn()?;
+    if let Some(producer_out) = producer.stdout.take() {
+        let consumer = Command::new("/bin/cat").stdin(Stdio::from(producer_out)).output()?;
+        print!("{}", text(consumer.stdout));
+    }
+    let _ = producer.wait()?;
+
+    let mut receiver = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    if let Some(receiver_in) = receiver.stdin.take() {
+        let _ = Command::new("/bin/echo").arg("into child stdin").stdout(Stdio::from(receiver_in)).status()?;
+    }
+    print!("{}", text(receiver.wait_with_output()?.stdout));
+
+    let mut err_producer = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("echo from stderr >&2")
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(err_out) = err_producer.stderr.take() {
+        let err_consumer = Command::new("/bin/cat").stdin(Stdio::from(err_out)).output()?;
+        print!("{}", text(err_consumer.stdout));
+    }
+    let _ = err_producer.wait()?;
+
+    let script_path = dir.as_path().join("no_shebang.sh");
+    fs::write(&script_path, b"echo script $1 $2\n")?;
+    fs::set_permissions(&script_path, Permissions::from_mode(0o755))?;
+    let direct = Command::new(&script_path).arg("one").arg("two").output()?;
+    print!("{}", text(direct.stdout));
+
+    let via_path = Command::new("no_shebang.sh")
+        .env_clear()
+        .env("PATH", &dir)
+        .arg("via")
+        .arg("path")
+        .output()?;
+    print!("{}", text(via_path.stdout));
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("failed: {error}");
+            1
+        }
+    }
+}

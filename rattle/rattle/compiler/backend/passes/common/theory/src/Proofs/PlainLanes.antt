@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lanes of a vector that has a type are scalars, whose layouts depend on no term.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context, has_type
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use if_small, is_vector, layout_of, layout_within, shape_by, shape_of
+from RattleLanguage.Layout.Scalars use Layout, scalar_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, encode_variant
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.EveryLayout use of_every_layout
+from RattleLanguage.Proofs.Layout use same_type_found
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations, Environment, concrete_type, scalar, simd_of
+from RattleLanguage.Value use Value, aggregate
+from std.Bool use Bool, false, false≢true, true
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_plain : Ty → Bool
+is_plain Ty.unit = true
+is_plain Ty.bool = true
+is_plain (Ty.int _) = true
+is_plain (Ty.float _) = true
+is_plain (Ty.maybe_nan _) = true
+is_plain Ty.raw_pointer = true
+is_plain Ty.non_null = true
+is_plain _ = false
+
+abbrev pub lanes_are_plain : Concrete → Bool
+lanes_are_plain (simd_of (scalar lane) _) = is_plain lane
+lanes_are_plain _ = true
+
+abbrev pub has_plain_lanes : Value → Bool
+has_plain_lanes (aggregate ty _ _) = lanes_are_plain ty
+has_plain_lanes _ = true
+
+pub plain_anywhere : (target : Target) (old new : Environment) (ty : Ty)
+    → is_plain ty ≡ true
+    → concrete_type target old ty ≡ concrete_type target new ty
+plain_anywhere _ _ _ (Ty.array _ _) never = absurd (false≢true never)
+plain_anywhere _ _ _ (Ty.simd _ _) never = absurd (false≢true never)
+plain_anywhere _ _ _ (Ty.maybe_uninit _) never = absurd (false≢true never)
+plain_anywhere _ _ _ (Ty.generic _) never = absurd (false≢true never)
+plain_anywhere _ _ _ _ _ = refl
+
+scalar_is_plain : (target : Target) (ty : Ty) (layout : Layout)
+    → scalar_layout target ty ≡ some layout
+    → is_plain ty ≡ true
+scalar_is_plain _ Ty.unit _ _ = refl
+scalar_is_plain _ Ty.bool _ _ = refl
+scalar_is_plain _ (Ty.int _) _ _ = refl
+scalar_is_plain _ (Ty.float _) _ _ = refl
+scalar_is_plain _ (Ty.maybe_nan _) _ _ = refl
+scalar_is_plain _ Ty.raw_pointer _ _ = refl
+scalar_is_plain _ Ty.non_null _ _ = refl
+scalar_is_plain _ _ layout never = absurd (none-ne-some layout never)
+
+mod _ (declarations : Declarations) where
+  shaped_is_plain : (depth : ℕ) (ty : Concrete) (shape : Shape)
+      → shape_by declarations (layout_within declarations depth) ty ≡ some shape
+      → lanes_are_plain ty ≡ true
+  shaped_is_plain depth (simd_of (scalar lane) count) _ found =
+      let tested = only_if (is_vector (scalar lane) count) (scalar lane) in
+      let (layout, has_layout, _) =
+        bind_found (bind tested (layout_within declarations depth)) _ found in
+      let (own, passes, laid_out) =
+        bind_found tested (layout_within declarations depth) has_layout in
+      let same = (only_if_found (is_vector (scalar lane) count) (scalar lane) passes).1 in
+      by_depth depth layout (ap (layout_within declarations depth) same ∙ laid_out)
+    where
+      by_depth : (left : ℕ) (layout : Layout)
+          → layout_within declarations left (scalar lane) ≡ some layout
+          → is_plain lane ≡ true
+      by_depth zero layout never = absurd (none-ne-some layout never)
+      by_depth (suc _) layout p = scalar_is_plain declarations.target lane layout p
+  shaped_is_plain _ _ _ _ = refl
+
+  record TakesPlain (layout : Layout) : Type 0 where
+    each : (nans : ℕ) (value : Value) (bytes : Bytes)
+        → layout.encode nans value ≡ some bytes
+        → has_plain_lanes value ≡ true
+
+  no_aggregate : (layout : Layout)
+      → ((nans : ℕ) (ty : Concrete) (variant : ℕ) (values : RattleLanguage.Value.Values)
+          → layout.encode nans (aggregate ty variant values) ≡ none)
+      → TakesPlain layout
+  no_aggregate _ refuses = record {
+    each = λ nans. elim [
+      | aggregate ty variant values ↦
+          λ bytes p. absurd (none-ne-some bytes (sym (refuses nans ty variant values) ∙ p))
+      | _ ↦ λ _ _. refl
+    ];
+  }
+
+  takes_plain : (ty : Concrete) (layout : Layout)
+      → layout_of declarations ty ≡ some layout
+      → TakesPlain layout
+  takes_plain = of_every_layout declarations TakesPlain (record {
+    of_scalar = elim [
+      | Ty.unit ↦ no_aggregate _ λ _ _ _ _. refl
+      | Ty.bool ↦ no_aggregate _ λ _ _ _ _. refl
+      | Ty.int _ ↦ no_aggregate _ λ _ _ _ _. refl
+      | Ty.float _ ↦ no_aggregate _ λ _ _ _ _. refl
+      | Ty.maybe_nan _ ↦ no_aggregate _ λ _ _ _ _. refl
+      | Ty.raw_pointer ↦ no_aggregate _ λ _ _ _ _. refl
+      | Ty.non_null ↦ no_aggregate _ λ _ _ _ _. refl
+      | _ ↦ tt
+    ];
+    of_maybe_uninit = λ _ _ _. no_aggregate _ λ _ _ _ _. refl;
+    of_shape = λ depth ty shape _ found _. record {
+      each = λ nans. elim [
+        | aggregate own variant values ↦ λ bytes p.
+            ap lanes_are_plain
+              (same_type_found declarations.target own ty
+                (encode_variant declarations.target ty shape nans variant values) bytes p).0
+            ∙ shaped_is_plain depth ty shape found
+        | _ ↦ λ _ _. refl
+      ];
+    };
+    of_restricted = λ _ _ _ plain _ _ it. record {
+      each = λ nans value _ p.
+          let (bytes, found, _) = bind_found (plain.encode nans value) _ p in
+          it.each nans value bytes found;
+    };
+    with_niche = λ _ _ it. record { each = it.each };
+  })
+
+  pub written_is_plain : (ty : Concrete) (layout : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
+      → layout_of declarations ty ≡ some layout
+      → layout.encode nans value ≡ some bytes
+      → has_plain_lanes value ≡ true
+  written_is_plain ty layout nans value bytes found =
+      (takes_plain ty layout found).each nans value bytes
+
+  pub laid_out_is_plain :
+      (ty : Concrete) → is_some (layout_of declarations ty) ≡ true → lanes_are_plain ty ≡ true
+  laid_out_is_plain (simd_of (scalar lane) count) p = by_shape _ refl p
+    where
+      by_shape : (found : Option Shape)
+          → shape_of declarations (simd_of (scalar lane) count) ≡ found
+          → is_some (
+              bind (bind found (if_small declarations)) λ shape.
+                some (aggregate_layout declarations.target (simd_of (scalar lane) count) shape))
+            ≡ true
+          → is_plain lane ≡ true
+      by_shape none _ never = absurd (false≢true never)
+      by_shape (some shape) q _ =
+          shaped_is_plain declarations.limits.max_type_depth (simd_of (scalar lane) count) shape q
+  laid_out_is_plain _ _ = refl
+
+  pub encoded_is_plain : (found : Option Concrete) (value : Value)
+      → is_some (bind (bind found (layout_of declarations)) λ layout. layout.encode 0 value) ≡ true
+      → has_plain_lanes value ≡ true
+  encoded_is_plain none _ never = absurd (false≢true never)
+  encoded_is_plain (some ty) value p = by_layout _ refl p
+    where
+      by_bytes : (layout : Layout)
+          → layout_of declarations ty ≡ some layout
+          → (bytes : Option Bytes) → layout.encode 0 value ≡ bytes
+          → is_some bytes ≡ true
+          → has_plain_lanes value ≡ true
+      by_bytes _ _ none _ never = absurd (false≢true never)
+      by_bytes layout q (some bytes) r _ = (takes_plain ty layout q).each 0 value bytes r
+
+      by_layout : (found : Option Layout)
+          → layout_of declarations ty ≡ found
+          → is_some (bind found λ layout. layout.encode 0 value) ≡ true
+          → has_plain_lanes value ≡ true
+      by_layout none _ never = absurd (false≢true never)
+      by_layout (some layout) q r = by_bytes layout q _ refl r
+
+pub typed_is_plain : (context : Context) (value : Value) (ty : Ty)
+    → has_type context value ty ≡ true
+    → has_plain_lanes value ≡ true
+typed_is_plain context value ty =
+    encoded_is_plain context.declarations (RattleDenotation.Context.concrete context ty) value

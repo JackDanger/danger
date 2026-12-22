@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Waiting for a store, an interrupt or a time.
+use X86.Base.Address.{Loc, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16Up, Size16Up-size}
+use X86.Base.Size.Size.{b32}
+use X86.Config.Choice.Choice.{
+  monitorWatchesCode, mwaitIgnoresUpperRcx, steppedWaitStops, userMonitor, waitSkipsDebug,
+}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Feature.{Feature, hypervisor, maskedWake, monitorlessWait}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Nat, [], eqBits, max, modNat, subNat, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌,
+  ◌-◌, ◌==◌, ◌>>>◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{readGpr}
+use X86.Msr.Masks.{CpuModel-bitsFor, high32}
+use X86.Msr.MsrSwitch
+use X86.Sem.Access.{checkLass, linearAddress, locate, locatePages, orderLoads}
+use X86.Sem.Fault.{gp, gpIf, requireTsc, udIf}
+use X86.Sem.Progress.{setResumeFlag, unlessTrapped, wait}
+use X86.Sem.Registers.{gpr, setMonitored, setOnlyFlag}
+use X86.Sem.Sem.{
+  Sem, anyBool, anyBoolIf, anyOf, cpu, maybe, modifyRegs, persist, pure, quirk, regs, shows,
+  showsIf, startRegs, unlessShown, void, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flag}
+use X86.State.Mode.{Regs-in64BitMode, Regs-trapPending}
+use X86.State.Regs.{Gpr, InterruptShadow, Seg, eqInterruptShadow, eqSeg}
+use X86.State.Regs.Gpr.{rax, rbx, rcx}
+use X86.State.Segment
+use X86.State.Segment.{ring0}
+use X86.State.Translation.AccessKind.{execute, read}
+use X86.Std.List
+use X86.Syntax.System.{WaitInstr}
+use X86.Syntax.System.WaitInstr.{monitor, monitorx, mwait, mwaitx, tpause, umonitor, umwait}
+
+-- The aligned line of the smallest size in CPUID leaf 5, or one byte. SDM 3A 11.10.5.
+unfoldable pub CpuModel-monitorLine : (c : CpuModel) (a : PAddr) → Loc
+CpuModel-monitorLine c a =
+    let size = max 1 (Bits.field (c.cpuid 5 0).eax 0 16) in List.range' (a - a % size) size
+
+unfoldable pub requireMonitor : Sem Unit
+requireMonitor = do
+  udIf (← MsrSwitch.applies MsrSwitch.noMonitor)
+  when ((← regs).cpl != ring0)
+      do udIf (← MsrSwitch.applies MsrSwitch.kernelOnlyMonitor); udIf (! (← shows userMonitor))
+
+-- A hypervisor may skip MONITOR or MWAIT and the checks of its operands.
+unfoldable pub skippedByHost : Sem Bool
+skippedByHost = do anyBoolIf (CpuModel-has (← cpu) hypervisor)
+
+unfoldable pub upperRcxSet : Sem Bool
+upperRcxSet = do pure (Regs-in64BitMode (← regs) && (← gpr rcx) &&& high32 != 0 # 64)
+
+unfoldable pub monitorOperand : (seg : Seg) (addressSize : Size16Up) (address : Gpr) → Sem Loc
+monitorOperand seg addressSize address = do
+  r ← regs
+  let offset = Bits.zext 64 (← readGpr (Size16Up-size addressSize) address)
+  if (← showsIf monitorWatchesCode
+        (seg == Seg.cs && ! Regs-in64BitMode r && ! Segment.readable r.cs))
+      then do
+        la ← linearAddress seg offset 1 execute
+        checkLass seg la 1 read
+        locatePages la 1 read
+      else locate seg offset 1 read
+
+-- The check may be skipped, since MSR 123H can turn UMONITOR off. SDM 4 Table 2-2.
+unfoldable pub userMonitorOperand : (seg : Seg) (addressSize : Size16Up) (address : Gpr) → Sem Unit
+userMonitorOperand seg addressSize address = maybe (void (monitorOperand seg addressSize address))
+
+-- MONITOR and MONITORX. The old watch ends in a step of its own, so that a new watch on the same
+-- line starts afresh.
+unfoldable pub armMonitor : (seg : Seg) (addressSize : Size16Up) → Sem Unit
+armMonitor seg addressSize = do
+  if (← skippedByHost)
+      then do orderLoads; setMonitored []
+      else do
+        gpIf ((← readGpr b32 rcx) != 0 # 32)
+        gpIf ((← upperRcxSet) && (← quirk Quirk.monitorChecksRcx))
+        loc ← monitorOperand seg addressSize rax
+        orderLoads
+        persist λ r. record r { monitored = [] }
+        setMonitored (List.flatMap (CpuModel-monitorLine (← cpu)) loc)
+
+-- ECX of MWAIT and MWAITX.
+abbrev pub WaitOptions : Type 0
+WaitOptions = Bits 32
+
+unfoldable pub WaitOptions-breaksWhenMasked : (x : WaitOptions) → Bool
+WaitOptions-breaksWhenMasked x = Bits.bit x 0
+
+-- Only MWAITX has a timer.
+unfoldable pub WaitOptions-timed : (x : WaitOptions) → Bool
+WaitOptions-timed x = Bits.bit x 1
+
+unfoldable pub WaitOptions-monitorless : (x : WaitOptions) → Bool
+WaitOptions-monitorless x = Bits.bit x 2
+
+-- Each option needs a feature.
+unfoldable pub waitOptions : (known : List (Nat × Feature)) → Sem WaitOptions
+waitOptions known = do
+  options ← readGpr b32 rcx
+  gpIf (! Bits.subsetOf (Bits.zext 64 options) (CpuModel-bitsFor (← cpu) known))
+  when (← upperRcxSet) (unlessShown mwaitIgnoresUpperRcx gp)
+  pure options
+
+-- A hypervisor that performs the wait need not show `waitSkipsDebug`.
+unfoldable pub skipsDebug : Sem Bool
+skipsDebug = do pure ((← shows waitSkipsDebug) && ! (← skippedByHost))
+
+-- RF may stay set, and a pending trap may wait as after a load of SS.
+unfoldable pub maySkipDebug : Sem Unit
+maySkipDebug = do
+  when (← startRegs).systemFlags.rf do when (← skipsDebug) setResumeFlag
+  when (Regs-trapPending (← regs)) do
+    when (← skipsDebug) do
+      shadow ← anyOf InterruptShadow.movSs [ InterruptShadow.none ]
+      modifyRegs λ r. record r { interruptShadow = shadow }
+
+-- No wait begins while a trap is put off.
+unfoldable pub untimedWait : (options : WaitOptions) → Sem Unit
+untimedWait options = do
+  r ← regs
+  let waits =
+      (! List.isEmpty r.monitored || WaitOptions-monitorless options)
+      && r.interruptShadow != InterruptShadow.movSs
+  when (WaitOptions-monitorless options) (setMonitored [])
+  when waits (unlessTrapped (shows steppedWaitStops) (wait (WaitOptions-breaksWhenMasked options)))
+
+unfoldable pub userWait : (control : Gpr) → Sem Unit
+userWait control = do
+  requireTsc
+  gpIf ((← readGpr b32 control) >>> 1 != 0 # 32)
+  setOnlyFlag Flag.cf (← anyBool)
+
+unfoldable pub run : WaitInstr → Sem Unit
+run (monitor seg addressSize) = do requireMonitor; armMonitor seg addressSize
+run (monitorx seg addressSize) = armMonitor seg addressSize
+run (umonitor seg addressSize address) = do
+  userMonitorOperand seg addressSize address
+  setMonitored []
+run mwait = do
+  requireMonitor
+  when (! (← skippedByHost)) do
+    options ← waitOptions [ (0, maskedWake), (2, monitorlessWait) ]
+    gpIf (! WaitOptions-monitorless options && ! CpuModel-has (← cpu) Feature.monitor)
+    maySkipDebug
+    untimedWait options
+run mwaitx = do
+  options ← waitOptions [ (0, maskedWake), (1, Feature.monitorx) ]
+  maySkipDebug
+  when (! WaitOptions-timed options || (← readGpr b32 rbx) == 0 # 32) (untimedWait options)
+run (tpause control) = userWait control
+run (umwait control) = userWait control

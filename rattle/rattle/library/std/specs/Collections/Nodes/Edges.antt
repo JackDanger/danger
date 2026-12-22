@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a range of keys starts and ends in a tree. No public contract cites these.
+from Prim.Native.Nat use bit_or, min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included, Unbounded
+from Rattle.core.specs.Traits.Cmp use Greater, Less, Ordering
+from Rattle.std.specs.Collections.KeyRanges use below, tie_as
+from Rattle.std.specs.Collections.Nodes use Node, node, shape_of, with_digit
+from Rattle.std.specs.Collections.Nodes.Balance use IsBalanced, own
+from Rattle.std.specs.Collections.Nodes.Gaps use Occurs, last, place_in
+from Rattle.std.specs.Collections.Nodes.Places use Reaches
+from Rattle.std.specs.Collections.RawTree use IsAt, RawMap, Searches, place, within
+from RattleOwnership.References use MutValue, RefValue
+from native.Bool use leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {ℓ} {K : Type 0} where
+  -- A closure that is given this key first is one that searches.
+  abbrev pub Seeks :
+      {Q : Type 0} (gives : Q × RefValue K → Ordering → Type ℓ) (key : Q)
+      (cmp : K → K → Ordering) (query : K → Ordering)
+      → Type ℓ
+  Seeks gives key = Searches λ stored. gives (key, stored)
+
+  -- Given an end first, it searches for the key that the end stands for.
+  abbrev pub Orders :
+      {Q : Type 0} (gives : Q × RefValue K → Ordering → Type ℓ) (cmp : K → K → Ordering) (key_of : Q → K) → Type ℓ
+  Orders {Q} gives cmp key_of = (end : Q) → Seeks gives end cmp (cmp (key_of end))
+
+-- It seeks the gap on one side of the equal key.
+abbrev pub beside : {K : Type 0} (is_after : Bool) (query : K → Ordering) → K → Ordering
+beside is_after = tie_as (cond is_after Greater Less)
+
+abbrev pub cut_of : {A : Type 0} → Bound A → (is_end : Bool) → Option (A × Bool)
+cut_of (Included key) is_end = some (key, is_end)
+cut_of (Excluded key) is_end = some (key, not is_end)
+cut_of Unbounded _ = none
+
+-- A range's run comes first, unless the range has no start.
+abbrev pub with_run : {Q A : Type 0} (start : Bound Q) (run others : List A) → List A
+with_run Unbounded run others = others ++ run
+with_run (Included _) run others = run ++ others
+with_run (Excluded _) run others = run ++ others
+
+mod _ {K V : Type 0} where
+  abbrev pub count_below : (query : K → Ordering) → List (K × V) → ℕ
+  count_below query list = length (below query list)
+
+  -- The entries on one side of the gap.
+  abbrev pub IsEndRun : (is_first : Bool) → RawMap K V → (run : List (K × V)) (gap : ℕ) → Type 0
+  IsEndRun is_first map run gap =
+      (run ≡ cond is_first (within map 0 gap) (within map gap last)) × (is_first ≡ false → gap < last)
+
+  abbrev pub map_of : Node K V → RawMap K V
+  map_of root = record { entries = root.all; len = length root.all; rank = root.rank; shape = shape_of root }
+
+  -- A `Path` with these digits leads to the tree.
+  pub record IsUnder (map : RawMap K V) (tree : Node K V) (digits shift : ℕ) : Type 0 where
+    pub height : ℕ
+    pub spare : ℕ
+    pub fits : 6 * height ≤ shift × shift ≤ 57 × digits + 64 * 2 ^ shift ≤ 2 ^ 63
+    pub aligned : (low : ℕ) → low < 64 * 2 ^ shift → bit_or digits low ≡ digits + low
+    pub narrow : own (shape_of tree) ≤ 63
+    pub balanced : IsBalanced height (shape_of tree)
+    pub occurs : Occurs map.entries (place map digits) tree.all
+    pub reaches : Reaches map.shape (shape_of tree) (suc (height + spare)) digits shift (place map digits)
+    pub places : (low : ℕ) → low < 64 * 2 ^ shift
+        → place map (digits + low) ≡ place map digits + place_in (shape_of tree) shift low
+    pub ranks : (low : ℕ) → low < 64 * 2 ^ shift
+        → min (map.rank (digits + low)) (length map.entries)
+          ≡ place map digits + min (tree.rank (low * 2 ^ (57 - shift))) (length tree.all)
+
+  abbrev pub IsLeafOf : RawMap K V → (leaf : List (K × V)) (digits shift : ℕ) → Type 0
+  IsLeafOf map leaf = IsUnder map (node leaf [])
+
+  -- The tree has the start of a range, and what the range has of it ends at `until`.
+  pub record StartsIn (map : RawMap K V) (tree : Node K V) (digits shift start end until : ℕ) : Type 0 where
+    pub under : IsUnder map tree digits shift
+    pub inside : digits ≤ start × start < until
+    pub stops : min (place map until) (place map end) ≡ min (place map digits + length tree.all) (place map end)
+
+  -- What a change to the tree does to the root above it.
+  pub record LendsUnder (root tree : MutValue (Node K V)) (digits shift : ℕ) : Type 0 where
+    pub before : List (K × V)
+    pub after : List (K × V)
+    pub was : (root.old.all ≡ before ++ (tree.old.all ++ after)) × (length before ≡ place (map_of root.old) digits)
+    pub is : root.new.all ≡ before ++ (tree.new.all ++ after)
+    pub same_shape : shape_of tree.new ≡ shape_of tree.old → shape_of root.new ≡ shape_of root.old
+    pub moves : (gap : ℕ)
+        → place (map_of root.new) gap + place_in (shape_of tree.old) shift (gap - digits)
+          ≡ place (map_of root.old) gap + place_in (shape_of tree.new) shift (gap - digits)
+
+  -- The first run between two gaps is in this row, from one index to the other. Then comes the gap `until`.
+  pub record LendsRun (old new : RawMap K V) (row : MutValue (List (K × V))) (start end digits shift : ℕ)
+      (is_leaf : Bool) (from to until : ℕ) : Type 0 where
+    pub fits : from ≤ to × to ≤ length row.old × shift ≤ 57
+    pub stops : place old start + to ≡ min (place old until) (place old end) + from
+    pub names : (index : ℕ) → from ≤ index → index < to
+        → IsAt old (with_digit digits shift (index + 1)) (place old start + (index - from))
+    pub before : List (K × V)
+    pub after : List (K × V)
+    pub was : (old.entries ≡ before ++ (between row.old from to ++ after)) × (length before ≡ place old start)
+    pub is : (part : List (K × V))
+        → row.new ≡ take from row.old ++ (part ++ drop to row.old)
+        → (is_leaf ≡ false → length part + from ≡ to)
+        → new.entries ≡ before ++ (part ++ after)
+    pub same_shape : length row.new ≡ length row.old → new.shape ≡ old.shape
+    pub in_leaf : is_leaf ≡ true
+        → let past = place old start + (length row.old - from) in
+          ((index : ℕ) → index ≤ length row.old
+            → place old (with_digit digits shift index) + from ≡ place old start + index)
+          × (place old start + (to - from) ≡ min (place old end) past)
+          × (length row.new + 1 ≡ length row.old
+            → (gap : ℕ) → place new gap + cond (leb past (place old gap)) 1 0 ≡ place old gap)

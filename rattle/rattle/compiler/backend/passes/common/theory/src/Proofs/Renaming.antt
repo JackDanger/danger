@@ -1,0 +1,515 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A renamed expression does what the old one does, unless that faults.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Action, Context, gives, has_type, usize_value, with_layout
+from RattleDenotation.Denotation use run_rvalue
+from RattleDenotation.Expressions use
+    Locals, any_pointer, callee_too_deep, cast_by, declares_method, evaluate, holds_of, impl_of,
+    method_of, needed_align, offset_by, part_too_deep, read, read_as, read_callee, read_generic,
+    read_known, scalar_value, store_action, unless_too_deep, with_field, with_place
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Operators use
+    cast_value, reinterpreted_value, rounded_value, saturated_value, truncated_value
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Intrinsic, Local, Operand, Place, Rvalue, TraitId, Ty, atomic_load,
+    atomic_store, black_box, compare_exchange, copy, fetch, from_table, function, function_pointer,
+    generic, indirect, indirect_c, known, method, select, swap, table_part, transmute, wide
+from RattleLanguage.Target use has_intrinsic
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, from_args, instantiate, lookup, simd_of, variants_of,
+    witness_of
+from RattleLanguage.Value use Callee, Pointer, Value, to_function
+from RattleMirOptimizer.Matching use
+    Pairs, SameArgument, SameCallee, SameIntrinsic, SamePlace, SameRvalue, names_a_type, next_pair,
+    no_pairs, same_address_of, same_align_from, same_align_of, same_atomic_load, same_atomic_store,
+    same_binary, same_bit_cast, same_black_box, same_c_function_pointer, same_cast,
+    same_choose_bits, same_compare_exchange, same_const_value, same_construct, same_deref,
+    same_element, same_extract, same_fetch, same_field, same_function, same_function_pointer,
+    same_further, same_indirect, same_indirect_c, same_intrinsic, same_is_same, same_known,
+    same_load, same_method, same_mul_add, same_operand, same_part, same_repeat, same_rounding_cast,
+    same_saturating_cast, same_select, same_size_from, same_size_of, same_static_pointer, same_swap,
+    same_table, same_table_pointer, same_thread_local_pointer, same_transmute, same_truncating_cast,
+    same_unaligned, same_unary, same_variant_at, same_variant_of, same_wide, untyped
+from RattleMirOptimizer.Renaming use
+    Renaming, SameOperand, SameType, known_callee, matching, new_context, old_context,
+    same_constant, same_copy
+from RattleTrees.Node use fault
+from RattleTrees.Tree use node
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Either the old result is the one that stands for a fault, or the new one equals it.
+pub data Unless {A : Type 0} (faulty old new : A) : Type 0 where
+  was_faulty : old ≡ faulty → Unless faulty old new
+  unchanged : old ≡ new → Unless faulty old new
+
+abbrev pub Kept : {A : Type 0} → Option A → Option A → Type 0
+Kept = Unless none
+
+pub through : {A B : Type 0} {faulty old new : A} {also last : B} (f : A → B)
+    → f faulty ≡ also
+    → Unless faulty old new
+    → Unless also (f new) last
+    → Unless also (f old) last
+through f faults (was_faulty p) _ = was_faulty (ap f p ∙ faults)
+through f _ (unchanged p) (was_faulty q) = was_faulty (ap f p ∙ q)
+through f _ (unchanged p) (unchanged q) = unchanged (ap f p ∙ q)
+
+pub mapped : {A B : Type 0} {faulty old new : A} (f : A → B)
+    → Unless faulty old new
+    → Unless (f faulty) (f old) (f new)
+mapped f h = through f refl h (unchanged refl)
+
+pub kept_bind : {A B : Type 0} {old new : Option A} {f g : A → Option B}
+    → Kept old new
+    → ((a : A) → Kept (f a) (g a))
+    → Kept (bind old f) (bind new g)
+kept_bind {A} {new} {f} {g} h next =
+    through (λ (it : Option A). bind it f) refl h
+      (elim new as (λ it. Kept (bind it f) (bind it g)) [ some a ↦ next a | none ↦ unchanged refl ])
+
+pub kept_then : {A B : Type 0} {old new : Option A} (f : A → Option B)
+    → Kept old new
+    → Kept (bind old f) (bind new f)
+kept_then _ h = kept_bind h λ _. unchanged refl
+
+pub kept_after : {A B : Type 0} (first : Option A) {f g : A → Option B}
+    → ((a : A) → Kept (f a) (g a))
+    → Kept (bind first f) (bind first g)
+kept_after first = kept_bind {old = first} {new = first} (unchanged refl)
+
+pub kept_found :
+    {A : Type 0} {old new : Option A} {a : A} → Kept old new → old ≡ some a → new ≡ some a
+kept_found {a} (was_faulty p) found = absurd (none-ne-some a (sym p ∙ found))
+kept_found (unchanged p) found = sym p ∙ found
+
+pub kept_each : {A B : Type 0} {R : A → A → Type 0} (f g : A → Option B)
+    → ((a b : A) → R a b → Kept (f a) (g b))
+    → {olds news : List A} → Pairs R olds news
+    → Kept (traverse f olds) (traverse g news)
+kept_each f g each no_pairs = unchanged refl
+kept_each f g each (next_pair h rest) =
+    kept_bind (each _ _ h) λ _. kept_then _ (kept_each f g each rest)
+
+-- A context whose first two terms have these values.
+abbrev pub with_two : Declarations → Option Concrete → Option Concrete → Context
+with_two declarations a b = record { declarations = declarations; environment = [ a, b ] }
+
+pub same_has_type : (r : Renaming) (s t : Ty)
+    → SameType r s t
+    → (value : Value) → has_type (old_context r) value s ≡ has_type (new_context r) value t
+same_has_type r _ _ p value = λ i. has_type (with_two r.declarations (p i) none) value (generic 0)
+
+untyped_action : (r : Renaming) (name : Intrinsic)
+    → names_a_type name ≡ false
+    → (values : List Value)
+    → intrinsic_action (old_context r) name values ≡ intrinsic_action (new_context r) name values
+untyped_action _ (wide _ _) p _ = absurd (true≢false p)
+untyped_action _ (select _) p _ = absurd (true≢false p)
+untyped_action _ (Intrinsic.repeat _) p _ = absurd (true≢false p)
+untyped_action _ (black_box _) p _ = absurd (true≢false p)
+untyped_action _ (transmute _ _) p _ = absurd (true≢false p)
+untyped_action _ (atomic_load _ _) p _ = absurd (true≢false p)
+untyped_action _ (atomic_store _ _) p _ = absurd (true≢false p)
+untyped_action _ (swap _ _) p _ = absurd (true≢false p)
+untyped_action _ (compare_exchange _ _) p _ = absurd (true≢false p)
+untyped_action _ (fetch _ _ _) p _ = absurd (true≢false p)
+untyped_action _ _ _ _ = refl
+
+same_support : (r : Renaming) {old new : Intrinsic}
+    → SameIntrinsic (matching r) old new
+    → has_intrinsic r.declarations.target old ≡ has_intrinsic r.declarations.target new
+same_support _ (untyped _) = refl
+same_support _ _ = refl
+
+pub kept_if : {A : Type 0} {old new : Option A} (a b : Bool)
+    → a ≡ b
+    → Kept old new
+    → Kept (std.Bool.cond a old none) (std.Bool.cond b new none)
+kept_if false _ _ _ = was_faulty refl
+kept_if true true _ h = h
+kept_if true false p _ = absurd (true≢false p)
+
+same_action : (r : Renaming) {old new : Intrinsic}
+    → SameIntrinsic (matching r) old new
+    → (values : List Value)
+    → intrinsic_action (old_context r) old values ≡ intrinsic_action (new_context r) new values
+same_action r (untyped {name} p) values = untyped_action r name p values
+same_action r (same_wide {op} p) values =
+    λ i. intrinsic_action (with_two r.declarations (p i) none) (wide op (generic 0)) values
+same_action r (same_select p) values =
+    λ i. intrinsic_action (with_two r.declarations (p i) none) (select (generic 0)) values
+same_action r (same_repeat p) values =
+    λ i. intrinsic_action (with_two r.declarations (p i) none) (Intrinsic.repeat (generic 0)) values
+same_action r (same_black_box p) values =
+    λ i. intrinsic_action (with_two r.declarations (p i) none) (black_box (generic 0)) values
+same_action r (same_atomic_load {order} p) values = λ i.
+    intrinsic_action (with_two r.declarations (p i) none) (atomic_load order (generic 0)) values
+same_action r (same_atomic_store {order} p) values = λ i.
+    intrinsic_action (with_two r.declarations (p i) none) (atomic_store order (generic 0)) values
+same_action r (same_swap {order} p) values =
+    λ i. intrinsic_action (with_two r.declarations (p i) none) (swap order (generic 0)) values
+same_action r (same_compare_exchange {order} p) values = λ i.
+    intrinsic_action (with_two r.declarations (p i) none) (compare_exchange order (generic 0))
+      values
+same_action r (same_fetch {op} {order} p) values =
+    λ i. intrinsic_action (with_two r.declarations (p i) none) (fetch op order (generic 0)) values
+same_action r (same_transmute p q) values = λ i.
+    intrinsic_action (with_two r.declarations (p i) (q i)) (transmute (generic 0) (generic 1))
+      values
+
+-- Whether a part or a method is too deep to have a value, and its value.
+abbrev pub argument_at : Context → Locals → GenericArg → Bool × Option Concrete
+argument_at context locals it = (part_too_deep context locals it, read_generic context locals it)
+
+abbrev pub callee_at : Context → Locals → FunctionRef → Bool × Option Callee
+callee_at context locals it = (callee_too_deep context locals it, read_callee context locals it)
+
+abbrev pub method_at :
+    Declarations
+    → TraitId
+    → ℕ
+    → Bool × Option Concrete
+    → Option (List Concrete)
+    → Bool × Option Callee
+method_at declarations trait index witness more =
+    (witness.0
+        || holds_of witness.1 λ it.
+          not (is_some (method_of declarations it trait index []))
+          && holds_of (impl_of declarations it)
+              (declares_method it trait index),
+      bind witness.1 λ it. bind more λ rest. method_of declarations it trait index rest)
+
+found_bind : {A B : Type 0} (first : Option A) (f g : A → Option B)
+    → ((a : A) → is_some (f a) ≡ is_some (g a))
+    → is_some (bind first f) ≡ is_some (bind first g)
+found_bind (some a) _ _ h = h a
+found_bind none _ _ _ = refl
+
+method_found :
+    (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    (more : List Concrete)
+    → is_some (method_of declarations witness trait index [])
+      ≡ is_some (method_of declarations witness trait index more)
+method_found declarations (witness_of id arguments) trait index more =
+    found_bind (declarations.impls id) _ _ λ impl.
+      found_bind (instantiate declarations impl.generics (from_args arguments)) _ _ λ environment.
+        found_bind (get_elem? impl.methods index) _ _ λ entry.
+          found_bind (traverse (lookup environment) entry.1) _ _ λ own.
+            elim (eqb impl.trait trait)
+              as (λ b.
+                is_some {A = Callee} (only_if b (record { id = entry.0; generic_args = own ++ [] }))
+                ≡ is_some {A = Callee}
+                    (only_if b (record { id = entry.0; generic_args = own ++ more }))) [
+                      | true ↦ refl
+                      | false ↦ refl
+                    ]
+method_found _ _ _ _ _ = refl
+
+known_method :
+    (declarations : Declarations) (trait : TraitId) (index : ℕ) (witness : Option Concrete)
+    (more : Option (List Concrete)) (callee : Callee)
+    → (method_at declarations trait index (false, witness) more).1 ≡ some callee
+    → method_at declarations trait index (false, witness) more ≡ (false, some callee)
+known_method _ _ _ none _ callee p = absurd (none-ne-some callee p)
+known_method _ _ _ (some _) none callee p = absurd (none-ne-some callee p)
+known_method declarations trait index (some it) (some more) _ p =
+    let found = method_found declarations it trait index more ∙ ap is_some p in
+    λ i.
+      (not (found i)
+          && holds_of (impl_of declarations it)
+              (declares_method it trait index),
+        p i)
+
+pub known_callee_at : (context : Context) (locals : Locals) (name : FunctionRef) (callee : Callee)
+    → known_callee context name ≡ some callee
+    → callee_at context locals name ≡ (false, some callee)
+known_callee_at _ _ (function _ _) _ p = λ i. (false, p i)
+known_callee_at context locals (method (known it) trait index more) callee p =
+    known_method context.declarations trait index (lookup context.environment it)
+      (traverse (read_known context locals) more) callee p
+known_callee_at _ _ (method _ _ _ _) callee p = absurd (none-ne-some callee p)
+known_callee_at _ _ _ callee p = absurd (none-ne-some callee p)
+
+abbrev pub measured : Context → (Layout → ℕ) → Bool × Option Concrete → Option Action
+measured context measure it = unless_too_deep it.0 (
+    bind (bind it.1 (layout_of context.declarations))
+      λ layout. gives (usize_value context (measure layout)))
+
+abbrev pub with_any :
+    Declarations → (Concrete → Option Action) → Bool × Option Concrete → Option Action
+with_any declarations next it = unless_too_deep it.0 (
+    bind
+      (bind it.1 λ witness.
+        bind (impl_of declarations witness)
+          λ impl. only_if (eqb impl.trait declarations.any_trait) witness)
+      next)
+
+pub kept_any :
+    (declarations : Declarations) (f g : Concrete → Option Action)
+    {old new : Bool × Option Concrete}
+    → Unless (false, none) old new
+    → ((witness : Concrete) → Kept (f witness) (g witness))
+    → Kept (with_any declarations f old) (with_any declarations g new)
+kept_any declarations f g {new} h next = through (with_any declarations f) refl h (by_depth new.0)
+  where
+    by_depth :
+        (b : Bool) → Kept (with_any declarations f (b, new.1)) (with_any declarations g (b, new.1))
+    by_depth true = unchanged refl
+    by_depth false = kept_bind (unchanged refl) next
+
+abbrev pub or_overflow : Option Layout → (Layout → Option Action) → Option Action
+or_overflow it next = elim it [ some layout ↦ next layout | none ↦ unless_too_deep true none ]
+
+kept_layout : (context : Context) (ty : Concrete) (f g : Layout → Option Action)
+    → ((layout : Layout) → Kept (f layout) (g layout))
+    → Kept (with_layout context ty f) (with_layout context ty g)
+kept_layout context ty f g next =
+    elim (layout_of context.declarations ty) as (λ it. Kept (or_overflow it f) (or_overflow it g)) [
+      | some layout ↦ next layout
+      | none ↦ unchanged refl
+    ]
+
+kept_field :
+    (context : Context) (locals : Locals) (variant index : ℕ)
+    (f g : Pointer → Concrete → Option Action)
+    → ((pointer : Pointer) (ty : Concrete) → Kept (f pointer ty) (g pointer ty))
+    → (pointer : Pointer) (ty : Concrete)
+    → Kept
+        (with_field context locals variant index f pointer ty)
+        (with_field context locals variant index g pointer ty)
+kept_field context _ variant index _ _ next pointer ty = kept_layout context ty _ _ λ _.
+    kept_after (shape_of context.declarations ty) λ shape.
+      kept_after (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) λ field.
+        kept_after (variants_of context.declarations ty) λ variants.
+          kept_after (bind (get_elem? variants variant) λ types. get_elem? types index)
+            (next (offset_by pointer field.offset))
+
+abbrev pub pointing : Context → Bool × Option Callee → Option Action
+pointing context it =
+    unless_too_deep it.0
+      (bind it.1 λ callee. any_pointer context (λ _. none) λ origin. to_function origin callee)
+
+-- Each local that has a value has it under its new name too.
+abbrev pub Carries : Renaming → (old new : Locals) → Type 0
+Carries r old new = (x y : Local) → r.local x ≡ some y → Kept (old x) (new y)
+
+mod _ (r : Renaming) (old new : Locals) (carries : Carries r old new) where
+  pub kept_operand : {a b : Operand}
+      → SameOperand r a b
+      → Kept (read (old_context r) old a) (read (new_context r) new b)
+  kept_operand (same_copy {x} {y} p) = carries x y p
+  kept_operand (same_constant {bits} p) =
+      unchanged λ i. scalar_value (with_two r.declarations (p i) none) (generic 0) bits
+
+  pub kept_operands : {olds news : List Operand}
+      → Pairs (SameOperand r) olds news
+      → Kept (traverse (read (old_context r) old) olds) (traverse (read (new_context r) new) news)
+  kept_operands =
+      kept_each (read (old_context r) old) (read (new_context r) new) λ _ _. kept_operand
+
+  kept_as : (s t : Ty) {a b : Operand}
+      → SameType r s t
+      → SameOperand r a b
+      → Kept (read_as (old_context r) old s a) (read_as (new_context r) new t b)
+  kept_as s t p h =
+      kept_bind (kept_operand h)
+        λ value. unchanged λ i. only_if (same_has_type r s t p value i) value
+
+  kept_cast : (convert : Ty → Value → Option Value) (s t s' t' : Ty) {a b : Operand}
+      → SameType r s t
+      → SameType r s' t'
+      → SameOperand r a b
+      → Kept
+          (cast_by (old_context r) old convert s s' a)
+          (cast_by (new_context r) new convert t t' b)
+  kept_cast _ s t _ _ p q h = kept_bind (kept_as s t p h) λ _. kept_then _ (unchanged q)
+
+  pub kept_place : {p q : Place}
+      → SamePlace (matching r) p q
+      → (f g : Pointer → Concrete → Option Action)
+      → ((pointer : Pointer) (ty : Concrete) → Kept (f pointer ty) (g pointer ty))
+      → Kept (with_place (old_context r) old p f) (with_place (new_context r) new q g)
+  kept_place (same_deref h p) _ _ next =
+      kept_bind (kept_then _ (kept_operand h)) λ pointer. kept_bind (unchanged p) (next pointer)
+  kept_place (same_field {variant} {index} h) f g next =
+      kept_place h _ _ (kept_field (old_context r) old variant index f g next)
+  kept_place (same_element h index) f g next = kept_bind (kept_then _ (kept_operand index)) λ n.
+      kept_place h _ _ λ pointer. elim [
+        | array_of element count ↦
+            kept_field (old_context r) old 0 n f g next pointer (array_of element count)
+        | simd_of lane count ↦
+            kept_field (old_context r) old 0 n f g next pointer (simd_of lane count)
+        | _ ↦ unchanged refl
+      ]
+  kept_place (same_further h count) _ _ next =
+      kept_bind (kept_then _ (kept_operand count))
+        λ _. kept_place h _ _ λ _ ty. kept_layout (old_context r) ty _ _ λ _. next _ ty
+  kept_place (same_unaligned h) f g next = kept_place h f g next
+
+  same_align : {p q : Place}
+      → SamePlace (matching r) p q
+      → (align : ℕ) → needed_align p align ≡ needed_align q align
+  same_align (same_deref _ _) _ = refl
+  same_align (same_field h) align = same_align h align
+  same_align (same_element h _) align = same_align h align
+  same_align (same_further h _) align = same_align h align
+  same_align (same_unaligned _) _ = refl
+
+  same_term : {v w : GenericArg}
+      → SameArgument (matching r) v w
+      → read_known (old_context r) old v ≡ read_known (new_context r) new w
+  same_term (same_known p) = p
+  same_term (same_table _) = refl
+  same_term (same_part _) = refl
+
+  pub kept_argument : {v w : GenericArg}
+      → SameArgument (matching r) v w
+      → Unless (false, none) (argument_at (old_context r) old v) (argument_at (new_context r) new w)
+  kept_argument (same_known p) = unchanged λ i. (false, p i)
+  kept_argument (same_table h) =
+      mapped (λ it. argument_at (old_context r) (λ _. it) (from_table (copy 0))) (kept_operand h)
+  kept_argument (same_part {index} h) =
+      mapped (λ it. argument_at (old_context r) (λ _. it) (table_part (copy 0) index))
+        (kept_operand h)
+
+  same_arguments : {olds news : List GenericArg}
+      → Pairs (SameArgument (matching r)) olds news
+      → traverse (read_known (old_context r) old) olds
+        ≡ traverse (read_known (new_context r) new) news
+  same_arguments no_pairs = refl
+  same_arguments (next_pair h rest) = λ i.
+      bind (same_term h i) λ first. bind (same_arguments rest i) λ others. some (first ∷ others)
+
+  pub kept_callee : {f g : FunctionRef}
+      → SameCallee (matching r) f g
+      → Unless (false, none) (callee_at (old_context r) old f) (callee_at (new_context r) new g)
+  kept_callee (same_function {id} h) =
+      unchanged
+        λ i. (false, bind (same_arguments h i) λ it. some (record { id = id; generic_args = it }))
+  kept_callee (same_method {w} {trait} {index} {olds} h more) =
+      through
+        (λ it.
+          method_at r.declarations trait index it (traverse (read_known (old_context r) old) olds))
+        refl (kept_argument h)
+        (unchanged λ i.
+          method_at r.declarations trait index (argument_at (new_context r) new w)
+            (same_arguments more i))
+  kept_callee (same_indirect h) =
+      mapped (λ it. callee_at (old_context r) (λ _. it) (indirect (copy 0))) (kept_operand h)
+  kept_callee (same_indirect_c h) =
+      mapped (λ it. callee_at (old_context r) (λ _. it) (indirect_c (copy 0))) (kept_operand h)
+
+  kept_pointer : {f g : FunctionRef}
+      → SameCallee (matching r) f g
+      → Kept
+          (evaluate (old_context r) old (function_pointer f))
+          (evaluate (new_context r) new (function_pointer g))
+  kept_pointer (same_function {id} h) =
+      mapped (pointing (old_context r)) (kept_callee (same_function {id = id} h))
+  kept_pointer (same_method {trait} {index} h more) =
+      mapped (pointing (old_context r))
+        (kept_callee (same_method {trait = trait} {index = index} h more))
+  kept_pointer (same_indirect h) = mapped (pointing (old_context r)) (kept_callee (same_indirect h))
+  kept_pointer (same_indirect_c _) = unchanged refl
+
+  pub kept_rvalue : {e e' : Rvalue}
+      → SameRvalue (matching r) e e'
+      → Kept (evaluate (old_context r) old e) (evaluate (new_context r) new e')
+  kept_rvalue (same_operand h) = kept_then _ (kept_operand h)
+  kept_rvalue (same_unary {s} {t} p h) = kept_then _ (kept_then _ (kept_as s t p h))
+  kept_rvalue (same_binary {s} {t} p h h') =
+      kept_bind (kept_as s t p h) λ _. kept_then _ (kept_operand h')
+  kept_rvalue (same_mul_add {s} {t} p h h' h'') =
+      kept_bind (kept_as s t p h)
+        λ _. kept_bind (kept_operand h') λ _. kept_then _ (kept_operand h'')
+  kept_rvalue (same_cast {s} {t} {s'} {t'} p q h) =
+      kept_then _ (kept_cast cast_value s t s' t' p q h)
+  kept_rvalue (same_truncating_cast {s} {t} {s'} {t'} p q h) =
+      kept_then _ (kept_cast truncated_value s t s' t' p q h)
+  kept_rvalue (same_saturating_cast {s} {t} {s'} {t'} p q h) =
+      kept_then _ (kept_cast saturated_value s t s' t' p q h)
+  kept_rvalue (same_bit_cast {s} {t} {s'} {t'} p q h) =
+      kept_then _ (kept_cast reinterpreted_value s t s' t' p q h)
+  kept_rvalue (same_rounding_cast {mode} {s} {t} {s'} {t'} p q h) =
+      kept_then _ (kept_cast (rounded_value mode) s t s' t' p q h)
+  kept_rvalue (same_choose_bits {format} h) =
+      kept_then _ (kept_as (Ty.maybe_nan format) (Ty.maybe_nan format) refl h)
+  kept_rvalue (same_construct p h) = kept_bind (unchanged p) λ _. kept_then _ (kept_operands h)
+  kept_rvalue (same_extract h) = kept_then _ (kept_operand h)
+  kept_rvalue (same_variant_of h) = kept_then _ (kept_operand h)
+  kept_rvalue (same_load h) = kept_place h _ _ λ _ _. unchanged (simp (same_align h))
+  kept_rvalue (same_address_of h) = kept_place h _ _ λ _ _. unchanged refl
+  kept_rvalue (same_variant_at h) = kept_place h _ _ λ _ _. unchanged (simp (same_align h))
+  kept_rvalue (same_size_of p) = kept_then _ (unchanged p)
+  kept_rvalue (same_align_of p) = kept_then _ (unchanged p)
+  kept_rvalue (same_size_from h) = mapped (measured (old_context r) λ it. it.size) (kept_argument h)
+  kept_rvalue (same_align_from h) =
+      mapped (measured (old_context r) λ it. it.align) (kept_argument h)
+  kept_rvalue (same_const_value p) = kept_then _ (kept_then _ (unchanged p))
+  kept_rvalue (same_table_pointer p) = kept_then _ (unchanged p)
+  kept_rvalue (same_is_same h h') =
+      kept_any r.declarations _ _ (kept_argument h)
+        λ _. kept_any r.declarations _ _ (kept_argument h') λ _. unchanged refl
+  kept_rvalue (same_function_pointer h) = kept_pointer h
+  kept_rvalue same_c_function_pointer = unchanged refl
+  kept_rvalue same_static_pointer = unchanged refl
+  kept_rvalue same_thread_local_pointer = unchanged refl
+  kept_rvalue (same_intrinsic h more) =
+      kept_if _ _ (same_support r h)
+        (kept_bind (kept_operands more) λ values. unchanged (same_action r h values))
+
+  fetch_faults :
+      (op : RattleLanguage.Syntax.BinaryOp) (order : RattleLanguage.Syntax.Ordering) (s t : Ty)
+      (olds news : List Operand)
+      → (run_rvalue r.declarations.target (Rvalue.intrinsic (fetch op order s) olds) none
+          ≡ node fault)
+        × (run_rvalue r.declarations.target (Rvalue.intrinsic (fetch op order s) olds)
+            ≡ run_rvalue r.declarations.target (Rvalue.intrinsic (fetch op order t) news))
+  fetch_faults (RattleLanguage.Syntax.BinaryOp.add _) _ _ _ _ _ = (refl, refl)
+  fetch_faults _ _ _ _ _ _ = (refl, refl)
+
+  untyped_runs : (name : Intrinsic) (olds news : List Operand)
+      → (run_rvalue r.declarations.target (Rvalue.intrinsic name olds) none ≡ node fault)
+        × (run_rvalue r.declarations.target (Rvalue.intrinsic name olds)
+            ≡ run_rvalue r.declarations.target (Rvalue.intrinsic name news))
+  untyped_runs (fetch op order ty) olds news = fetch_faults op order ty ty olds news
+  untyped_runs _ _ _ = (refl, refl)
+
+  same_runner : {old new : Rvalue}
+      → SameRvalue (matching r) old new
+      → (run_rvalue r.declarations.target old none ≡ node fault)
+        × (run_rvalue r.declarations.target old ≡ run_rvalue r.declarations.target new)
+  same_runner (same_intrinsic {olds} {news} (untyped {name} _) _) = untyped_runs name olds news
+  same_runner (same_intrinsic {olds} {news} (same_fetch {op} {order} {s} {t} _) _) =
+      fetch_faults op order s t olds news
+  same_runner _ = (refl, refl)
+
+  pub kept_run : {e e' : Rvalue}
+      → SameRvalue (matching r) e e'
+      → Unless
+          (node fault)
+          (run_rvalue r.declarations.target e (evaluate (old_context r) old e))
+          (run_rvalue r.declarations.target e' (evaluate (new_context r) new e'))
+  kept_run {e} {e'} h =
+      through (run_rvalue r.declarations.target e) (same_runner h).0 (kept_rvalue h)
+        (unchanged λ i. (same_runner h).1 i (evaluate (new_context r) new e'))
+
+  pub kept_store : {p q : Place} {a b : Operand}
+      → SamePlace (matching r) p q
+      → SameOperand r a b
+      → (nans : ℕ)
+      → Kept (store_action (old_context r) old p a nans) (store_action (new_context r) new q b nans)
+  kept_store h value nans = kept_place h _ _ λ _ ty.
+      kept_layout (old_context r) ty _ _
+        λ _. kept_bind (kept_then _ (kept_operand value)) λ _. unchanged (simp (same_align h))

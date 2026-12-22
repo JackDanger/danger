@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory while an initializer runs: the statics as they were loaded, and then blocks on the stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lower.specs.Lemmas.Folding.Ending use done_first, same_done
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overlap, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Proofs.Bytes use Agree, overwrite_inside
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use add_terms, part_of
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleLists.Cases use by_test, not_none, same_found, same_some
+from RattleLists.Elements use at_front, front_or_back, front_or_end, is_below, same_or_set
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, access, allocate, block_id, deallocate, find_block, holds_static,
+    is_clear_of, load_bytes, new_block, pointer_into, stack, static, store_bytes, write_block
+from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use cleanup
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} {a : A} where
+  after_require : (test : Bool) (rest : Result A) → (require test >> rest) ≡ done a → rest ≡ done a
+  after_require true _ is = is
+  after_require false _ never = absurd (cc only never)
+
+  after_assume : (test : Bool) (rest : Result A) → (assume test >> rest) ≡ done a → rest ≡ done a
+  after_assume true _ is = is
+  after_assume false _ never = absurd (cc only never)
+
+  pub after_required : {B : Type 0} (found : Option B) (next : B → Result A)
+      → (required found >>= next) ≡ done a
+      → (b : B) × (found ≡ some b) × (next b ≡ done a)
+  after_required (some b) _ is = (b, refl, is)
+  after_required none _ never = absurd (cc only never)
+
+set_behind : {A : Type 0} (front back : List A) (index : ℕ) (new : A)
+    → set (front ++ back) (length front + index) new ≡ front ++ set back index new
+set_behind {A} [] _ index _ = let same : length {A = A} [] + index ≡ index = omega in rw same
+set_behind (first ∷ rest) back index new =
+    let same : length (first ∷ rest) + index ≡ suc (length rest + index) = omega in
+    rw same (ap (λ it. first ∷ it) (set_behind rest back index new))
+
+-- ## What each operation changes
+
+abbrev pub IsIn : Memory → Pointer → BlockId → Block → Type 0
+IsIn memory pointer id block = (block_id pointer ≡ some id) × (get_elem? memory id ≡ some block)
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
+  accessed : (found : BlockId × Block)
+      → access memory pointer size ≡ done found
+      → IsIn memory pointer found.0 found.1
+  accessed found is =
+      let (id, has_id, rest) = after_required (block_id pointer) _ is in
+      let (block, has_block, last) = after_required (get_elem? memory id) _ rest in
+      let at = range pointer.address size in
+      let same : (id, block) ≡ found = same_done (
+        after_require (not (any (overlap at) block.holes)) _
+          (after_require (block.live && is_inside at block.addresses) _ last)) in
+      subst (λ (it : BlockId × Block). IsIn memory pointer it.0 it.1) same (has_id, has_block)
+
+  -- One block changes, and keeps its kind.
+  pub record Changes (later : Memory) (New : (old new : Block) → Type 0) : Type 0 where
+    pub id : BlockId
+    pub old : Block
+    pub new : Block
+    pub is_in : IsIn memory pointer id old
+    pub is_set : set memory id new ≡ later
+    pub same_kind : new.kind ≡ old.kind
+    pub is_new : New old new
+
+  abbrev pub IsWritten : Bytes → (old new : Block) → Type 0
+  IsWritten bytes old new = new.contents ≡ overwrite (range pointer.address size) bytes old.contents
+
+  pub after_store : (align : ℕ) (bytes : Bytes) (later : Memory)
+      → store_bytes memory pointer size align bytes ≡ done later
+      → ((size ≡ 0) × (memory ≡ later)) ⊎ Changes later (IsWritten bytes)
+  after_store align bytes later is =
+      let rest = after_require (eqb (pointer.address % align) 0) _ is in
+      by_test (eqb size 0) (λ empty. inl (grind_qf only empty, same_done (rw empty at rest)))
+        λ full.
+          let (found, has, written) =
+            done_first (access memory pointer size) (write_block memory pointer size bytes)
+              (rw full at rest) in
+          inr (record {
+            id = found.0;
+            old = found.1;
+            new = record found.1 {
+              contents = overwrite (range pointer.address size) bytes found.1.contents;
+            };
+            is_in = accessed found has;
+            is_set = same_done (after_require found.1.writable _ written);
+            same_kind = refl;
+            is_new = refl;
+          })
+
+  pub after_free : (may_free : BlockKind → Bool) (later : Memory)
+      → deallocate memory pointer size may_free ≡ done later
+      → Changes later λ old new. new.contents ≡ old.contents
+  after_free may_free later is =
+      let (found, has, freed) = done_first (access memory pointer size) _ is in
+      record {
+        id = found.0;
+        old = found.1;
+        new = record found.1 { live = false };
+        is_in = accessed found has;
+        is_set =
+            same_done
+              (after_require (eqb size found.1.addresses.size && may_free found.1.kind) _ freed);
+        same_kind = refl;
+        is_new = refl;
+      }
+
+  -- Whether or not the block is still live.
+  abbrev pub Stores : Bytes → Type 0
+  Stores bytes =
+      (id : BlockId) (block : Block)
+      → IsIn memory pointer id block
+      → Agree size (from_offset pointer.address block.contents) bytes
+
+  pub loads_stored : (align : ℕ) (bytes stored : Bytes)
+      → load_bytes memory pointer size align ≡ done bytes
+      → Stores stored
+      → Agree size bytes stored
+  loads_stored align bytes stored is stores i inside =
+      let full : eqb size 0 ≡ false = grind_qf only inside in
+      let rest = after_require (eqb (pointer.address % align) 0) _ is in
+      let (found, has, last) = done_first (access memory pointer size) _ (rw full at rest) in
+      let contents = from_offset pointer.address found.1.contents in
+      let at_start : i ≡ 0 + i = omega in
+      ap bytes at_start
+      ∙ sym (ap (λ (it : Bytes). it (0 + i)) (same_done last))
+      ∙ overwrite_inside (range 0 size) contents (λ _. uninit) i inside
+      ∙ stores found.0 found.1 (accessed found has) i inside
+
+pub after_allocate :
+    (target : Target) (new : Block) (align : ℕ) (memory : Memory) (made : Pointer × Memory)
+    → allocate target new align memory ≡ done made
+    → (pointer_into (length memory) new.addresses.start, memory ++ [ new ]) ≡ made
+after_allocate target new align memory _ is = same_done (
+    after_assume (all (is_clear_of new.addresses) memory) _ (
+      after_assume (ltb (end_of new.addresses) (address_space target)) _
+        (after_assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0) _ is)))
+
+mod _ {memory later : Memory} {pointer : Pointer} {size : ℕ} where
+  pub stores_written : (bytes : Bytes)
+      → Changes memory pointer size later (IsWritten memory pointer size bytes)
+      → Stores later pointer size bytes
+  stores_written bytes it id block (has_id, has_block) i inside =
+      elim (same_or_set memory it.id id it.new {a = block} (rw it.is_set has_block)) [
+        | inl (_, same) ↦
+            ap (λ (its : Block). its.contents (pointer.address + i)) (sym same)
+            ∙ ap (λ (its : Bytes). its (pointer.address + i)) it.is_new
+            ∙ overwrite_inside (range pointer.address size) bytes it.old.contents i inside
+        | inr (differs, _) ↦ absurd (differs (same_found has_id it.is_in.0))
+      ]
+
+  pub still_stores :
+      {New : (old new : Block) → Type 0} (it : Changes memory pointer size later New)
+      (other : Pointer) (count : ℕ) (bytes : Bytes)
+      → (block_id other ≡ some it.id → it.new.contents ≡ it.old.contents)
+      → Stores memory other count bytes
+      → Stores later other count bytes
+  still_stores it other count bytes keeps stores id block (has_id, has_block) =
+      elim (same_or_set memory it.id id it.new {a = block} (rw it.is_set has_block)) [
+        | inl (same_id, same) ↦
+            let is_it = has_id ∙ ap some same_id in
+            subst (λ (its : Bytes). Agree count (from_offset other.address its) bytes)
+              (sym (keeps is_it) ∙ ap (λ (its : Block). its.contents) same)
+              (stores it.id it.old (is_it, it.is_in.1))
+        | inr (_, was) ↦ stores id block (has_id, was)
+      ]
+
+pub stores_before :
+    (memory : Memory) (new : Block) (pointer : Pointer) (id size : ℕ) (bytes : Bytes)
+    → block_id pointer ≡ some id
+    → id < length memory
+    → Stores memory pointer size bytes
+    → Stores (memory ++ [ new ]) pointer size bytes
+stores_before memory new _ id _ _ has_id inside stores other block (has_other, has_block) =
+    let same = same_found has_other has_id in
+    stores other block
+      (has_other, sym (at_front memory [ new ] other (omega only (same, inside))) ∙ has_block)
+
+-- ## The statics stay
+
+abbrev AreOnStack : List Block → Type 0
+AreOnStack blocks =
+    (index : ℕ) (block : Block) → get_elem? blocks index ≡ some block → block.kind ≡ stack
+
+mod _ (first : Memory) where
+  pub record Kept (memory : Memory) : Type 0 where
+    pub more : List Block
+    pub is : first ++ more ≡ memory
+    pub on_stack : AreOnStack more
+
+  pub kept_at_first : Kept first
+  kept_at_first = record {
+    more = [];
+    is = append-nil first;
+    on_stack = λ _ _ never. absurd (not_none never);
+  }
+
+  pub kept_by_new :
+      (memory : Memory) (new : Block) → new.kind ≡ stack → Kept memory → Kept (memory ++ [ new ])
+  kept_by_new _ new is_stack kept = record {
+    more = kept.more ++ [ new ];
+    is = sym (append_assoc first kept.more [ new ]) ∙ ap (λ it. it ++ [ new ]) kept.is;
+    on_stack = λ index block found. elim (front_or_end kept.more new index found) [
+      | inl was ↦ kept.on_stack index block was
+      | inr (_, same) ↦ subst (λ (it : Block). it.kind ≡ stack) same is_stack
+    ];
+  }
+
+  pub kept_by_change :
+      {memory later : Memory} {pointer : Pointer} {size : ℕ} {New : (old new : Block) → Type 0}
+      (it : Changes memory pointer size later New)
+      → length first ≤ it.id
+      → Kept memory
+      → Kept later
+  kept_by_change it is_late kept =
+      elim (front_or_back first kept.more it.id {a = it.old} (rw kept.is it.is_in.1)) [
+        | inl early ↦ absurd (omega only (is_late, is_below first it.id early))
+        | inr (index, at, found) ↦ record {
+          more = set kept.more index it.new;
+          is = sym (set_behind first kept.more index it.new) ∙ rw (← at, kept.is) it.is_set;
+          on_stack = λ other block has. elim (same_or_set kept.more index other it.new has) [
+            | inl (_, same) ↦
+                subst (λ (its : Block). its.kind ≡ stack) same
+                  (it.same_kind ∙ kept.on_stack index it.old found)
+            | inr (_, was) ↦ kept.on_stack other block was
+          ];
+        }
+      ]
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev pub AreLoaded : List Static → List Block → Type 0
+  AreLoaded [] [] = Unit
+  AreLoaded (item ∷ items) (block ∷ blocks) =
+      (block.kind ≡ static item.id)
+      × (block.addresses.start ≡ placement.of_static item.id)
+      × AreLoaded items blocks
+  AreLoaded _ _ = ⊥
+
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    adds_one : (item : Static) (memory later : Memory)
+        → add_static program placement contents item memory ≡ done later
+        → (block : Block) × (memory ++ [ block ] ≡ later) × AreLoaded [ item ] [ block ]
+    adds_one item memory later is =
+        let declarations = program.declarations in
+        let typed = after_require (all (λ old. not (holds_static item.id old)) memory) _ is in
+        let context : Context = record {
+          declarations = declarations;
+          environment =
+              add_terms declarations.target
+                (part_of declarations declarations.limits.max_type_depth) item.terms [];
+        } in
+        let (layout, _, laid_out) = after_required (type_layout context item.type) _ typed in
+        let (bytes, _, encoded) = after_required (contents item context layout) _ laid_out in
+        let addresses = range (placement.of_static item.id) layout.size in
+        let block =
+          record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+            writable = item.writable;
+          } in
+        let (made, allocated, last) =
+          done_first (allocate declarations.target block layout.align memory) _ encoded in
+        (block,
+          ap (λ (it : Pointer × Memory). it.1)
+              (after_allocate declarations.target block layout.align memory made allocated)
+            ∙ same_done last,
+          (refl, refl, tt))
+
+    adds_all : (items : List Static) (memory later : Memory)
+        → add_statics program placement contents items memory ≡ done later
+        → (blocks : List Block) × (memory ++ blocks ≡ later) × AreLoaded items blocks
+    adds_all [] memory _ is = ([], append-nil memory ∙ same_done is, tt)
+    adds_all (item ∷ items) memory later is =
+        let (larger, added, rest) =
+          done_first (add_static program placement contents item memory) _ is in
+        let (block, grown, loaded) = adds_one item memory larger added in
+        let (blocks, all_grown, all_loaded) = adds_all items larger later rest in
+        (block ∷ blocks,
+          sym (append_assoc memory [ block ] blocks) ∙ ap (λ it. it ++ blocks) grown ∙ all_grown,
+          (loaded.0, loaded.1, all_loaded))
+
+  pub are_loaded : (first : Memory)
+      → initial_memory program placement ≡ done first
+      → AreLoaded program.statics first
+  are_loaded first is =
+      let (_, _, second) =
+        done_first (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
+          is in
+      let (blocks, same, loaded) =
+        adds_all
+          (λ item context layout.
+            bind (value_of_constant program placement item.id context item.initial)
+              (layout.encode (placement.of_nans item.id)))
+          program.statics [] first second in
+      subst (AreLoaded program.statics) same loaded
+
+  none_on_stack : (id : StaticId) (start : ℕ) (blocks : List Block)
+      → AreOnStack blocks
+      → find_block (holds_static id) start blocks ≡ none
+  none_on_stack _ _ [] _ = refl
+  none_on_stack id start (block ∷ rest) on_stack =
+      let fails : holds_static id block ≡ false = rw (on_stack 0 block refl) refl in
+      rw fails (none_on_stack id (start + 1) rest λ index. on_stack (suc index))
+
+  found_among :
+      (id : StaticId) (items : List Static) (blocks more : List Block) (start : ℕ)
+      (found : BlockId × Block)
+      → AreLoaded items blocks
+      → AreOnStack more
+      → find_block (holds_static id) start (blocks ++ more) ≡ some found
+      → (position : ℕ) × (position_of id items ≡ some position)
+        × (found.0 ≡ start + position)
+        × (found.1.addresses.start ≡ placement.of_static id)
+  found_among id [] [] more start _ _ on_stack is =
+      absurd (not_none (sym (none_on_stack id start more on_stack) ∙ is))
+  found_among id (item ∷ items) (block ∷ blocks) more start found loaded on_stack is =
+      let later = found_among id items blocks more (start + 1) found loaded.2 on_stack in
+      let tests : holds_static id block ≡ eqb item.id id = rw loaded.0 refl in
+      by_test (eqb item.id id)
+        (λ here.
+          let same : (start, block) ≡ found = same_some (rw (tests ∙ here) at is) in
+          let same_id : item.id ≡ id = grind_qf only here in
+          (0, rw here refl, sym (λ i. (same i).0) ∙ omega,
+            sym (λ i. (same i).1.addresses.start) ∙ loaded.1 ∙ ap placement.of_static same_id))
+        λ there.
+          let (position, is_at, has_id, has_start) = later (rw (tests ∙ there) at is) in
+          (position + 1, rw (there, is_at) refl, omega only has_id, has_start)
+  found_among _ _ _ _ _ _ never _ _ = absurd never
+
+  mod _ (first : Memory) (loaded : AreLoaded program.statics first) where
+    pub finds_static : (id : StaticId) (memory : Memory) (found : BlockId × Block)
+        → Kept first memory
+        → find_block (holds_static id) 0 memory ≡ some found
+        → (position_of id program.statics ≡ some found.0)
+          × (found.1.addresses.start ≡ placement.of_static id)
+    finds_static id _ found kept is =
+        let (position, is_at, has_id, has_start) =
+          found_among id program.statics first kept.more 0 found loaded kept.on_stack
+            (rw kept.is is) in
+        (is_at ∙ ap some (omega only has_id), has_start)
+
+  is_static : (own : ℕ) (items : List Static) (blocks : List Block) (index : ℕ) (block : Block)
+      → AreLoaded items blocks
+      → get_elem? blocks index ≡ some block
+      → cleanup 0 own block ≡ none
+  is_static _ [] [] _ _ _ never = absurd (not_none never)
+  is_static own (_ ∷ _) (_ ∷ _) zero _ loaded found =
+      subst (λ (it : Block). cleanup 0 own it ≡ none) (same_some found) (rw loaded.0 refl)
+  is_static own (_ ∷ items) (_ ∷ blocks) (suc index) block loaded found =
+      is_static own items blocks index block loaded.2 found
+  is_static _ _ _ _ _ never _ = absurd never
+
+  pub nothing_to_clean : (first : Memory)
+      → AreLoaded program.statics first
+      → (memory : Memory) (id : ℕ) → Kept first memory
+      → bind (get_elem? memory id) (cleanup 0 id) ≡ none
+  nothing_to_clean first loaded memory id kept = by_block (get_elem? memory id) refl
+    where
+      by_block :
+          (found : Option Block) → get_elem? memory id ≡ found → bind found (cleanup 0 id) ≡ none
+      by_block none _ = refl
+      by_block (some block) found =
+          elim (front_or_back first kept.more id {a = block} (rw kept.is found)) [
+            | inl early ↦ is_static id program.statics first id block loaded early
+            | inr (index, _, late) ↦ rw (kept.on_stack index block late) refl
+          ]

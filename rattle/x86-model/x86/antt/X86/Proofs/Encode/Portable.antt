@@ -1,0 +1,828 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- More features keep a form valid, and some form is valid in every variation.
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, leb_iff, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size16Up, Size32Down, Size32Down-size, eqSize16Up}
+use X86.Config.Config.{CpuModel-avx10Version, CpuModel-has, Vendor, eqVendor}
+use X86.Config.Config.Vendor.{amd, intel}
+use X86.Config.Feature
+use X86.Config.Feature.{Feature, avx10, avx512f, eqFeature}
+use X86.Config.Quirk
+use X86.Config.Quirk.{CpuModel-hasQuirk}
+use X86.Decode.DecodeM.{TupleType-unscaled}
+use X86.Decode.Head.{Dialect, Dialect-apx, Dialect-is64Bit, Head}
+use X86.Decode.Line.{WBit, When, eqWhen}
+use X86.Decode.Line.When.{
+  amd, apx, avx10Aux, avx10v2, has, hasUnless512, intel, mandatory, noRep, noRex2, not64, only64,
+  rex2, rexB,
+}
+use X86.Encode.Encoder.{encodings, everyWidth, forms}
+use X86.Encode.Field.{regGpr, rm}
+use X86.Encode.Form
+use X86.Encode.Form.{Form, wAllows}
+use X86.Encode.Map.Branch.{branchForms}
+use X86.Encode.Map.Move.{extend, extendRax, moveForms}
+use X86.Encode.Operands.{
+  Need, Operands, RegField, RegField-fits, RmField-register, RmField-vectorIndex, blank,
+}
+use X86.Encode.Operands.Need.{either, fails, holds, mmx, notMmx, tracked}
+use X86.Encode.Portable.{
+  Dialect-Extends, Need-lasts, baseline, lastingForms, portableBytes, portableEncodings, variations,
+}
+use X86.Encode.Prefixes.{
+  addressPrefixes, escape, escapeValid, evexEscape, headBytes, headValid, legacyEscape,
+  legacyPrefixes, notRxb, vexEscape, vvvvByte, wrxb,
+}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, eqBits, eqList, eqNat, eqOption, false, inl,
+  inr, max, none, refl, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌,
+  ◌≤◌, ◌⊎◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, beq_self, by_cases, by_option, eq_of_beq, or_true}
+use X86.Proofs.Encode.Feed.{bits}
+use X86.Proofs.Encode.Reads.{granted}
+use X86.Proofs.Encode.Slots.{
+  Need-steady, Only, Only-blank, Only-out, Slot, Slots, eqSlot, fields, keep, marked, stable,
+}
+use X86.Proofs.Encode.Sound.{Good, Slotted, portable}
+use X86.Proofs.Unfold
+use X86.State.Mode
+use X86.State.Mode.{Mode}
+use X86.State.Regs.{Gpr, eqSeg}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Branch, Move, Sign}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Address, Encoding, Reg, RegMem, eqLength}
+use X86.Syntax.System.{Confidential, SvmOp}
+use std.Bool.{false≢true}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+long_eq : (d c : Dialect)
+    → Mode.codeSize d.mode ≡ Mode.codeSize c.mode
+    → Dialect-is64Bit d ≡ Dialect-is64Bit c
+unfolding Dialect-is64Bit Mode.is64Bit Mode.codeSize
+long_eq d c e = long d.mode ∙ ap (◌== Size16Up.b64) e ∙ sym (long c.mode)
+  where
+    long : (m : Mode) → Mode.is64Bit m ≡ (Mode.codeSize m == Size16Up.b64)
+    long Mode.long64 = refl
+    long _ = refl
+
+abbrev anyVendor : Form → Bool
+anyVendor f = List.all f.variant.conditions (◌!= When.intel)
+
+-- The form does not ask for Intel.
+abbrev Form-Neutral : Form → Type 0
+Form-Neutral f =
+    (anyVendor f ≡ true) × ((E : Slots) × (List.all f.operands.needs (Need-steady E) ≡ true))
+
+abbrev Vendors : Dialect → Dialect → Type 0 → Type 0
+Vendors d c P = (d.cpu.vendor ≡ c.cpu.vendor) ⊎ ((c.cpu.vendor ≡ Vendor.intel) × P)
+
+record Above (f : Form) (d c : Dialect) : Type 0 where
+  more : Dialect-Extends d c
+  vendor : Vendors d c (Form-Neutral f)
+  segments :
+      (d.allSegments ≡ c.allSegments) ⊎ ((c.allSegments ≡ false) × (f.operands.noTrack ≡ false))
+
+weaken : {A B P Q : Type 0} → (P → Q) → A ⊎ (B × P) → A ⊎ (B × Q)
+weaken g (inl a) = inl a
+weaken g (inr x) = inr (x.0, g x.1)
+
+not_intel : (x : When) → stable x ≡ true → (x != When.intel) ≡ true
+unfolding stable
+not_intel When.intel e = absurd (false≢true e)
+not_intel _ e = refl
+
+both : (a b x y : Bool)
+    → (a ≡ true → x ≡ true)
+    → (b ≡ true → y ≡ true)
+    → (a && b) ≡ true
+    → (x && y) ≡ true
+both a b x y = grind_qf
+
+kept : (a x b : Bool) → (a ≡ true → x ≡ true) → (a && b) ≡ true → (x && b) ≡ true
+kept a x b = grind_qf
+
+module _ {α : Type 0} where
+  all_both : (p q r : α → Bool) (l : List α)
+      → ((x : α) → p x ≡ true → q x ≡ true → r x ≡ true)
+      → List.all l p ≡ true
+      → List.all l q ≡ true
+      → List.all l r ≡ true
+  all_both p q r [] h a b = refl
+  all_both p q r (x ∷ l) h a b = grind_qf (h x, all_both p q r l h)
+
+  all_more : (p r : α → Bool) (l : List α)
+      → ((x : α) → p x ≡ true → r x ≡ true)
+      → List.all l p ≡ true
+      → List.all l r ≡ true
+  all_more p r l h a = all_both p p r l (λ x e _. h x e) a a
+
+  option_more : (p r : α → Bool) (o : Option α)
+      → ((x : α) → p x ≡ true → r x ≡ true)
+      → Option.all p o ≡ true
+      → Option.all r o ≡ true
+  option_more p r none h a = refl
+  option_more p r (some x) h a = h x a
+
+  of_all : (p : α → Bool) (x : α) (l : List α) → x ∈ l → List.all l p ≡ true → p x ≡ true
+  of_all p x _ ◌∈◌.head a = and_left _ _ a
+  of_all p x _ (◌∈◌.tail m) a = of_all p x _ m (and_right _ _ a)
+
+  of_cons : (a x : α) (l : List α) → a ∈ x ∷ l → (a ≡ x) ⊎ (a ∈ l)
+  of_cons a _ l ◌∈◌.head = inl refl
+  of_cons a x l (◌∈◌.tail m) = inr m
+
+  pub of_filter : (p : α → Bool) (x : α) (l : List α) → x ∈ List.filter p l → (x ∈ l) × (p x ≡ true)
+  of_filter p x [] m = elim m [ ]
+  of_filter p x (y ∷ l) m =
+      let later : x ∈ List.filter p l → (x ∈ y ∷ l) × (p x ≡ true) =
+        λ k. (◌∈◌.tail (of_filter p x l k).0, (of_filter p x l k).1) in
+      by_cases (p y)
+        (λ e. elim (of_cons x y _ (rw e at m)) [ inl s ↦ rw s (◌∈◌.head, e) | inr k ↦ later k ])
+        λ e. later (rw e at m)
+
+  in_filter : (p : α → Bool) {x : α} {l : List α} → x ∈ l → p x ≡ true → x ∈ List.filter p l
+  in_filter p ◌∈◌.head e = rw e ◌∈◌.head
+  in_filter p {l = y ∷ _} (◌∈◌.tail m) e =
+      let later = in_filter p m e in by_cases (p y) (λ s. rw s (◌∈◌.tail later)) λ s. rw s later
+
+  in_contains : ⦃i : DecidableEq α⦄ {x : α} {l : List α} → x ∈ l → List.contains l x ≡ true
+  in_contains {x} ◌∈◌.head = rw (beq_self x)
+  in_contains (◌∈◌.tail m) = rw (in_contains m) (or_true _)
+
+  -- The last element, if the others pass the test and this one does not.
+  last : (p : α → Bool) (x y : α) (l : List α)
+      → x ∈ l ++ [ y ]
+      → List.all l p ≡ true
+      → p x ≡ false
+      → x ≡ y
+  last p x y [] m a n = elim (of_cons x y [] m) [ inl s ↦ s | inr k ↦ elim k [ ] ]
+  last p x y (z ∷ l) m a n = elim (of_cons x z _ m) [
+    | inl s ↦ absurd (cc (and_left (p z) _ a))
+    | inr k ↦ last p x y l k (and_right _ _ a) n
+  ]
+
+  of_contains : ⦃i : DecidableEq α⦄ (x : α) (l : List α) → List.contains l x ≡ true → x ∈ l
+  of_contains x [] e = absurd (false≢true e)
+  of_contains x (y ∷ l) e =
+      let later = of_contains x l in
+      by_cases (x == y) (λ s. rw (← eq_of_beq x y s) ◌∈◌.head) λ s. ◌∈◌.tail (later (rw s at e))
+
+  of_kept : (p : α → Bool) (o : Option α) (x : α)
+      → Option.filter p o ≡ some x
+      → (o ≡ some x) × (p x ≡ true)
+  of_kept p none x e = absurd cc
+  of_kept p (some y) x e =
+      by_cases (p y) (λ s. let k = rw s at e in (k, cc k)) λ s. absurd (cc (rw s at e))
+
+module _ {α β : Type 0} (f : α → Option β) (y : β) where
+  pub of_filterMap : (l : List α) → y ∈ List.filterMap f l → (x : α) × (x ∈ l) × (f x ≡ some y)
+  of_filterMap [] m = elim m [ ]
+  of_filterMap (x ∷ l) m =
+      let later : y ∈ List.filterMap f l → (z : α) × (z ∈ x ∷ l) × (f z ≡ some y) =
+        λ k. let r = of_filterMap l k in (r.0, ◌∈◌.tail r.1, r.2) in
+      by_option (f x) (λ e. later (rw e at m))
+        λ z e. elim (of_cons y z _ (rw e at m)) [ inl s ↦ (x, ◌∈◌.head, cc) | inr k ↦ later k ]
+
+  pub in_filterMap : (x : α) (l : List α) → x ∈ l → f x ≡ some y → y ∈ List.filterMap f l
+  in_filterMap x [] m e = elim m [ ]
+  in_filterMap x (z ∷ l) m e = elim (of_cons x z l m) [
+    | inl s ↦ rw (← s, e) ◌∈◌.head
+    | inr k ↦
+        let later = in_filterMap x l k e in
+        by_option (f z) (λ n. rw n later) λ w n. rw n (◌∈◌.tail later)
+  ]
+
+module _ {f : Form} {d c : Dialect} (a : Above f d c) where
+  Above-long : Dialect-is64Bit d ≡ Dialect-is64Bit c
+  Above-long = long_eq d c a.more.codeSize
+
+  Above-head : Form.head d f ≡ Form.head c f
+  unfolding Form.head
+  Above-head = elim a.segments [
+    | inl e ↦ rw (a.more.codeSize, Above-long, e)
+    | inr e ↦ rw (a.more.codeSize, e.1)
+  ]
+
+  Above-apx : Dialect-apx c ≡ true → Dialect-apx d ≡ true
+  unfolding Dialect-apx
+  Above-apx = grind_qf (a.more.features Feature.apx, a.more.apx, Above-long)
+
+  Above-version :
+      (2 ≤ᵇ CpuModel-avx10Version c.cpu) ≡ true → (2 ≤ᵇ CpuModel-avx10Version d.cpu) ≡ true
+  Above-version e =
+      (leb_iff 2 _).1 (omega ((leb_iff 2 (CpuModel-avx10Version c.cpu)).0 e, a.more.avx10))
+
+  Above-w : (w : Bool) (b : WBit) → wAllows d w b ≡ wAllows c w b
+  unfolding wAllows
+  Above-w w WBit.size32 = rw Above-long
+  Above-w w WBit.size64 = rw Above-long
+  Above-w w _ = refl
+
+  Above-meets : (x : When)
+      → Vendors d c ((x != When.intel) ≡ true)
+      → Form.meets c f x ≡ true
+      → Form.meets d f x ≡ true
+  unfolding Form.meets CpuModel-hasQuirk Quirk.vendor
+  Above-meets (When.w b) _ e = rw (Above-head, Above-w) e
+  Above-meets apx _ e = Above-apx e
+  Above-meets (has g) _ e = a.more.features g e
+  Above-meets (hasUnless512 g) _ e = grind_qf (a.more.features g)
+  Above-meets avx10v2 _ e = Above-version e
+  Above-meets avx10Aux _ e =
+      grind_qf (Above-version, a.more.features avx10, a.more.features Feature.avx10Aux)
+  Above-meets only64 _ e = rw Above-long e
+  Above-meets not64 _ e = rw Above-long e
+  Above-meets amd (inl s) e = rw s e
+  Above-meets amd (inr s) e = absurd (false≢true (rw s.0 at e))
+  Above-meets intel (inl s) e = rw s e
+  Above-meets intel (inr s) e = absurd (false≢true s.1)
+  Above-meets (mandatory _) _ e = rw Above-head e
+  Above-meets noRep _ e = rw Above-head e
+  Above-meets rexB _ e = rw Above-head e
+  Above-meets rex2 _ e = rw Above-head e
+  Above-meets noRex2 _ e = rw Above-head e
+  Above-meets _ _ e = e
+
+  Above-grants : (E : Slots) (n : Need)
+      → Vendors d c (Need-steady E n ≡ true)
+      → Need-lasts n ≡ true
+      → Form.grants c f n ≡ true
+      → Form.grants d f n ≡ true
+  unfolding Form.grants Need-lasts Need-steady
+  Above-grants E (holds x) k l e = Above-meets x (weaken (not_intel x) k) e
+  Above-grants E (fails x) k l e = absurd (false≢true l)
+  Above-grants E (either x y) k l e =
+      let p = Above-meets x (weaken (λ s. not_intel x (and_left _ _ s)) k) in
+      let q = Above-meets y (weaken (λ s. not_intel y (and_right _ _ s)) k) in grind_qf (p, q)
+  Above-grants E mmx k l e = rw Above-head e
+  Above-grants E notMmx k l e = rw Above-head e
+  Above-grants E tracked k l e = rw Above-head e
+  Above-grants E _ k l e = e
+
+  Above-conditions :
+      List.all f.variant.conditions (Form.meets c f) ≡ true
+      → List.all f.variant.conditions (Form.meets d f) ≡ true
+  Above-conditions = elim a.vendor [
+    | inl s ↦ all_more _ _ f.variant.conditions λ x. Above-meets x (inl s)
+    | inr s ↦ all_both _ _ _ f.variant.conditions (λ x k. Above-meets x (inr (s.0, k))) s.1.0
+  ]
+
+  Above-needs :
+      List.all f.operands.needs Need-lasts ≡ true
+      → List.all f.operands.needs (Form.grants c f) ≡ true
+      → List.all f.operands.needs (Form.grants d f) ≡ true
+  Above-needs l = elim a.vendor [
+    | inl s ↦ all_both _ _ _ f.operands.needs (λ n. Above-grants [] n (inl s)) l
+    | inr s ↦
+        let E = s.1.1.0 in
+        all_both (λ n. Need-steady E n && Need-lasts n) _ _ f.operands.needs
+          (λ n k. Above-grants E n (inr (s.0, and_left _ _ k)) (and_right _ _ k))
+          (all_both (Need-steady E) Need-lasts _ f.operands.needs (λ n x y. rw (x, y)) s.1.1.1 l)
+  ]
+
+  Above-fits : (h : Head) (r : RegField) → RegField-fits c h r ≡ true → RegField-fits d h r ≡ true
+  unfolding RegField-fits
+  Above-fits h (RegField.gpr n) e = grind_qf Above-apx
+  Above-fits h _ e = e
+
+  Above-escape : (h : Head) → escapeValid c h ≡ true → escapeValid d h ≡ true
+  unfolding escapeValid
+  Above-escape h = grind_qf (Above-apx, a.more.features avx512f, Above-long, a.more.vex)
+
+  Above-headValid : (h : Head) → headValid c h ≡ true → headValid d h ≡ true
+  unfolding headValid
+  Above-headValid h = rw Above-long (grind_qf (Above-escape h, a.segments))
+
+  Above-valid :
+      List.all f.operands.needs Need-lasts ≡ true → Form.valid c f ≡ true → Form.valid d f ≡ true
+  unfolding Form.valid Form.segmentFits Form.broadcastFits Form.roundingFits
+  Above-valid l =
+      let h = Form.head c f in
+      rw Above-head (
+        kept _ _ _ (
+          kept _ _ _ (
+            kept _ _ _ (
+              both _ _ _ _
+                (both _ _ _ _
+                  (both _ _ _ _ (both _ _ _ _ (Above-headValid h) Above-conditions) (Above-needs l))
+                  (all_more (RegField-fits c h) (RegField-fits d h)
+                    [ Form.reg f, RmField-register (Form.rm f), Form.vvvv f ] (Above-fits h)))
+                (option_more (RegField-fits c h) (RegField-fits d h)
+                  (RmField-vectorIndex (Form.rm f)) (Above-fits h))))))
+
+pub in_left : {α : Type 0} {x : α} {xs : List α} (ys : List α) → x ∈ xs → x ∈ xs ++ ys
+in_left ys ◌∈◌.head = ◌∈◌.head
+in_left ys (◌∈◌.tail m) = ◌∈◌.tail (in_left ys m)
+
+in_right : {α : Type 0} {x : α} (xs : List α) {ys : List α} → x ∈ ys → x ∈ xs ++ ys
+in_right [] m = m
+in_right (_ ∷ xs) m = ◌∈◌.tail (in_right xs m)
+
+of_append : {α : Type 0} {x : α} (xs ys : List α) → x ∈ xs ++ ys → (x ∈ xs) ⊎ (x ∈ ys)
+of_append [] ys m = inr m
+of_append (_ ∷ xs) ys ◌∈◌.head = inl ◌∈◌.head
+of_append (_ ∷ xs) ys (◌∈◌.tail m) = elim (of_append xs ys m) [
+  | inl a ↦ inl (◌∈◌.tail a)
+  | inr a ↦ inr a
+]
+
+pub of_flatMap : {α β : Type 0} (g : α → List β) (y : β) (xs : List α)
+    → y ∈ List.flatMap g xs
+    → (x : α) × (x ∈ xs) × (y ∈ g x)
+of_flatMap g y [] m = elim m [ ]
+of_flatMap g y (x ∷ xs) m = elim (of_append (g x) _ m) [
+  | inl a ↦ (x, ◌∈◌.head, a)
+  | inr a ↦ let (z, k, b) = of_flatMap g y xs a in (z, ◌∈◌.tail k, b)
+]
+
+in_flatMap : {α β : Type 0} (g : α → List β) (y : β) {x : α} {xs : List α}
+    → x ∈ xs
+    → y ∈ g x
+    → y ∈ List.flatMap g xs
+in_flatMap g y ◌∈◌.head m = in_left _ m
+in_flatMap g y (◌∈◌.tail k) m = in_right _ (in_flatMap g y k m)
+
+valid_of_bytes : (w : Nat) (c : Dialect) (f : Form) (bs : List Byte)
+    → Form.bytes w c f ≡ some bs
+    → Form.valid c f ≡ true
+unfolding Form.bytes
+valid_of_bytes w c f bs e =
+    by_cases (Form.valid c f) (λ v. v)
+      λ v.
+        by_option (Form.operandBytes w c f) (λ n. absurd (cc (rw n at e)))
+          λ x n. absurd (cc (rw (n, v) at e))
+
+same_head : (d c : Dialect) (f : Form)
+    → Mode.codeSize d.mode ≡ Mode.codeSize c.mode
+    → headBytes (Form.head d f) ≡ headBytes (Form.head c f)
+unfolding Form.head headBytes addressPrefixes escape legacyPrefixes legacyEscape vexEscape
+    evexEscape wrxb notRxb vvvvByte
+same_head d c f mode = by_cases f.operands.noTrack (λ n. rw (mode, n)) λ n. rw (mode, n)
+
+same_operands : (w : Nat) (d c : Dialect) (f : Form)
+    → Mode.codeSize d.mode ≡ Mode.codeSize c.mode
+    → Form.operandBytes w d f ≡ Form.operandBytes w c f
+unfolding Form.operandBytes Form.writing Form.head
+same_operands w d c f mode = rw (mode, long_eq d c mode)
+
+same_opcode : (d c : Dialect) (f : Form) → (Form.head d f).opcode ≡ (Form.head c f).opcode
+unfolding Form.head
+same_opcode d c f = refl
+
+bytes_of_valid : (w : Nat) (d c : Dialect) (f : Form) (bs : List Byte)
+    → Mode.codeSize d.mode ≡ Mode.codeSize c.mode
+    → Form.valid d f ≡ true
+    → Form.bytes w c f ≡ some bs
+    → Form.bytes w d f ≡ some bs
+unfolding Form.bytes
+bytes_of_valid w d c f bs mode v e =
+    simp (v, same_head d c f mode, same_operands w d c f mode, same_opcode d c f)
+      (simp (valid_of_bytes w c f bs e) at e)
+
+lastingNeeds : {d c : Dialect} (w : Nat) (b : Dialect) (f : Form) (i : Instr) (bs : List Byte)
+    → Above f d c
+    → f ∈ lastingForms i
+    → Form.valid c f ≡ true
+    → Mode.codeSize d.mode ≡ Mode.codeSize b.mode
+    → Form.bytes w b f ≡ some bs
+    → bs ∈ List.filterMap (Form.bytes w d) (forms i)
+unfolding lastingForms
+lastingNeeds {d} w b f i bs a m v mode e =
+    let k = of_filter (λ (x : Form). List.all x.operands.needs Need-lasts) f (forms i) m in
+    in_filterMap (Form.bytes w d) bs f (forms i) k.0
+      (bytes_of_valid w d b f bs mode (Above-valid a k.1 v) e)
+
+abbrev vary : Dialect → Vendor → Bool → Dialect
+vary base v s = record base { cpu = record (base.cpu) { vendor = v }; allSegments = s }
+
+listed : (base : Dialect) (v : Vendor) (s : Bool) → vary base v s ∈ variations base
+unfolding variations
+listed base intel false = ◌∈◌.head
+listed base intel true = ◌∈◌.tail ◌∈◌.head
+listed base amd false = ◌∈◌.tail (◌∈◌.tail ◌∈◌.head)
+listed base amd true = ◌∈◌.tail (◌∈◌.tail (◌∈◌.tail ◌∈◌.head))
+
+above_variation : (d base : Dialect)
+    → Dialect-Extends d base
+    → (c : Dialect) × (c ∈ variations base) × ((f : Form) → Above f d c)
+unfolding CpuModel-has CpuModel-avx10Version
+above_variation d base x = (vary base d.cpu.vendor d.allSegments,
+    listed base d.cpu.vendor d.allSegments,
+    λ _. record {
+      more = record {
+        codeSize = x.codeSize;
+        vex = x.vex;
+        features = x.features;
+        avx10 = x.avx10;
+        apx = x.apx;
+      };
+      vendor = inl refl;
+      segments = inl refl;
+    })
+
+pub encodings_of_portable : {d base : Dialect} (i : Instr) (bs : List Byte)
+    → Dialect-Extends d base
+    → bs ∈ portableEncodings base i
+    → bs ∈ encodings d i
+unfolding portableEncodings portableBytes encodings everyWidth
+encodings_of_portable {d} {base} i bs x m =
+    let (w, width, m) =
+      of_flatMap (λ w. List.filterMap (portableBytes base i w) (lastingForms i)) bs [ 0, 1, 2 ] m in
+    let allows = λ (f : Form) (bytes : List Byte) (c : Dialect).
+      Form.valid c f || List.contains (List.filterMap (Form.bytes w c) (lastingForms i)) bytes in
+    let test = λ (f : Form) (bytes : List Byte). List.all (variations base) (allows f bytes) in
+    let f =
+      of_filterMap (λ g. Option.filter (test g) (Form.bytes w base g)) bs (lastingForms i) m in
+    let e = of_kept (test f.0) (Form.bytes w base f.0) bs f.2 in
+    let c = above_variation d base x in
+    let k = of_all (allows f.0 bs) c.0 (variations base) c.1 e.1 in
+    in_flatMap (λ w. List.filterMap (Form.bytes w d) (forms i)) bs width
+      (by_cases (Form.valid c.0 f.0)
+        (λ v. lastingNeeds w base f.0 i bs (c.2 _) f.1 v x.codeSize e.0)
+        λ v.
+          let g =
+            of_filterMap (Form.bytes w c.0) bs (lastingForms i) (of_contains bs _ (rw v at k)) in
+          lastingNeeds w c.0 g.0 i bs (c.2 _) g.1 (valid_of_bytes w c.0 g.0 bs g.2)
+            (c.2 g.0).more.codeSize g.2)
+
+pub portable_of_valid : (base : Dialect) (f : Form) (i : Instr) (w : Nat) (bs : List Byte)
+    → w ∈ [ 0, 1, 2 ]
+    → f ∈ lastingForms i
+    → List.all (variations base) (λ c. Form.valid c f) ≡ true
+    → Form.bytes w base f ≡ some bs
+    → bs ∈ portableEncodings base i
+unfolding portableEncodings portableBytes everyWidth
+portable_of_valid base f i w bs width m v e =
+    let allows = λ (c : Dialect).
+      Form.valid c f || List.contains (List.filterMap (Form.bytes w c) (lastingForms i)) bs in
+    in_flatMap (λ w. List.filterMap (portableBytes base i w) (lastingForms i)) bs width
+      (in_filterMap _ bs f (lastingForms i) m
+        (rw (e, all_more (λ c. Form.valid c f) allows (variations base) (λ c k. rw k) v)))
+
+version_le : (a b x y : Bool) (n : Nat)
+    → (a ≡ true → x ≡ true)
+    → (b ≡ true → y ≡ true)
+    → (if a then max 0 (if b then 2 else 0) else 0) ≤ (if x then max n (if y then 2 else 0) else 0)
+version_le true true true true n _ _ = omega
+version_le true true true false n _ g = absurd (false≢true (g refl))
+version_le true true false y n f _ = absurd (false≢true (f refl))
+version_le true false x y n _ _ = omega
+version_le false b x y n _ _ = omega
+
+pub extends_baseline : (d : Dialect) (features : List Feature)
+    → List.all features (CpuModel-has d.cpu) ≡ true
+    → Dialect-Extends d (baseline d.mode features)
+unfolding baseline CpuModel-has CpuModel-avx10Version bits
+extends_baseline d features e =
+    let more = λ (x : Feature) (m : List.contains features x ≡ true).
+      of_all (CpuModel-has d.cpu) x features (of_contains x features m) e in
+    record {
+      codeSize = refl;
+      vex = λ k. k;
+      features = more;
+      avx10 = version_le _ _ _ _ _ (more avx10) (more Feature.avx10v2);
+      apx = λ k. absurd (false≢true k);
+    }
+
+-- Portable bytes exist
+
+extends_vary :
+    (base : Dialect) (v w : Vendor) (s t : Bool) → Dialect-Extends (vary base v s) (vary base w t)
+unfolding CpuModel-has CpuModel-avx10Version
+extends_vary base v w s t = record {
+  codeSize = refl;
+  vex = λ k. k;
+  features = λ _ k. k;
+  avx10 = omega;
+  apx = λ k. k;
+}
+
+abbrev Lasts : Form → Type 0
+Lasts f = List.all f.operands.needs Need-lasts ≡ true
+
+abbrev Everywhere : Dialect → Instr → Type 0
+Everywhere base i =
+    (bs : List Byte) × ((v : Vendor) (s : Bool)
+      → (f : Form) × (f ∈ forms i) × Lasts f × (Form.bytes 0 (vary base v s) f ≡ some bs))
+
+Everywhere-portable : (base : Dialect) (i : Instr)
+    → Everywhere base i
+    → (f : Form) × (f ∈ lastingForms i) × (Option.isSome (portableBytes base i 0 f) ≡ true)
+unfolding portableBytes
+Everywhere-portable base i (bs, h) =
+    let lasting : (f : Form) → f ∈ forms i → Lasts f → f ∈ lastingForms i =
+      unfold lastingForms in λ f. in_filter λ (x : Form). List.all x.operands.needs Need-lasts in
+    let at = λ (v : Vendor) (s : Bool).
+      let (g, m, l, e) = h v s in
+      in_contains (in_filterMap (Form.bytes 0 (vary base v s)) bs g _ (lasting g m l) e) in
+    let (f, m, l, e) = h base.cpu.vendor base.allSegments in
+    let e : Form.bytes 0 base f ≡ some bs = e in
+    let allows = λ (c : Dialect).
+      Form.valid c f || List.contains (List.filterMap (Form.bytes 0 c) (lastingForms i)) bs in
+    let each : (v : Vendor) (s : Bool) → allows (vary base v s) ≡ true =
+      λ v s. rw (at v s) (or_true _) in
+    let all : List.all (variations base) allows ≡ true =
+      unfold variations in rw (each intel false, each intel true, each amd false, each amd true) in
+    (f, lasting f m l, rw (e, all))
+
+needs_of_valid : (c : Dialect) (f : Form)
+    → Form.valid c f ≡ true
+    → List.all f.operands.needs (Form.grants c f) ≡ true
+unfolding Form.valid
+needs_of_valid c f v = grind_qf
+
+module _ {E : Slots} (f : Form) (l : Only E f.operands) where
+  Only-steady :
+      (c : Dialect) → Form.valid c f ≡ true → List.all f.operands.needs (Need-steady E) ≡ true
+  unfolding marked
+  Only-steady c v =
+      let g = needs_of_valid c f v in
+      let n = granted c f f.operands.needs λ x m. of_all (Form.grants c f) x _ m g in
+      and_right _ _ (and_left _ _ (rw n at l.marked))
+
+  Only-lasts :
+      (c : Dialect) → Form.valid c f ≡ true → (! List.contains E Slot.fails) ≡ true → Lasts f
+  unfolding Need-steady Need-lasts
+  Only-lasts c v k =
+      all_more (Need-steady E) Need-lasts f.operands.needs
+        (elim [ fails _ ↦ grind_qf | _ ↦ λ _. refl ]) (Only-steady c v)
+
+  -- Intel with few segments allows the least.
+  spread : (base : Dialect) (bs : List Byte)
+      → (! List.contains E Slot.fails && ! List.contains E Slot.noTrack) ≡ true
+      → anyVendor f ≡ true
+      → Form.bytes 0 (vary base intel false) f ≡ some bs
+      → (v : Vendor) (s : Bool) → Lasts f × (Form.bytes 0 (vary base v s) f ≡ some bs)
+  unfolding fields keep blank
+  spread base bs k n e v s =
+      let valid = valid_of_bytes 0 _ f bs e in
+      let lasts = Only-lasts _ valid (and_left _ _ k) in
+      let a : Above f (vary base v s) (vary base intel false) = record {
+        more = extends_vary base v intel s false;
+        vendor = inr (refl, (n, (E, Only-steady _ valid)));
+        segments = inr (refl, ap (λ (o : Operands). o.noTrack) (Only-out l Slot.noTrack grind_qf));
+      } in
+      (lasts, bytes_of_valid 0 (vary base v s) _ f bs refl (Above-valid a lasts valid) e)
+
+  Everywhere-of : (base : Dialect) (i : Instr) (bs : List Byte)
+      → f ∈ forms i
+      → (! List.contains E Slot.fails && ! List.contains E Slot.noTrack) ≡ true
+      → anyVendor f ≡ true
+      → Form.bytes 0 (vary base intel false) f ≡ some bs
+      → Everywhere base i
+  Everywhere-of base i bs m k n e =
+      (bs, λ v s. let x = spread base bs k n e v s in (f, m, x.0, x.1))
+
+abbrev pub Written : Dialect → Instr → Type 0
+Written d i = (f : Form) × (f ∈ forms i) × (bs : List Byte) × (Form.bytes 0 d f ≡ some bs)
+
+-- Each extension has a form.
+abbrev pub Somewhere : Dialect → Instr → Type 0
+Somewhere base i = (d : Dialect) → Dialect-Extends d base → Written d i
+
+varied : (base : Dialect) (i : Instr)
+    → Somewhere base i
+    → (v : Vendor) (s : Bool) → Written (vary base v s) i
+varied base i h v s = h _ (extends_vary base v base.cpu.vendor s base.allSegments)
+
+Somewhere-single : (base : Dialect) (i : Instr) (g : Form)
+    → Somewhere base i
+    → forms i ≡ [ g ]
+    → ((f : Form)
+        → f ∈ forms i
+        → (E : Slots) × Only E f.operands × ((! List.contains E Slot.fails) ≡ true))
+    → Everywhere base i
+Somewhere-single base i g h one slots =
+    let is =
+      λ (x : Form) (m : x ∈ forms i). last (λ _. false) x g [] (subst (x ∈◌) one m) refl refl in
+    let (f, m, bs, e) = varied base i h intel false in
+    let (E, l, k) = slots f m in
+    (bs,
+      λ v s.
+        let (x, n, b, y) = varied base i h v s in
+        (f, m, Only-lasts f l _ (valid_of_bytes 0 _ f bs e) k,
+          bytes_of_valid 0 (vary base v s) _ f bs refl
+            (rw (is f m, ← is x n) (valid_of_bytes 0 _ x b y)) e))
+
+Somewhere-skinit : (base : Dialect)
+    → Somewhere base (Instr.svm SvmOp.skinit)
+    → Everywhere base (Instr.svm SvmOp.skinit)
+unfolding Unfold.all
+Somewhere-skinit base h =
+    let d = record base {
+      cpu = record (base.cpu) {
+        vendor = Vendor.intel;
+        features = λ x. x == Feature.svmLock || CpuModel-has base.cpu x;
+      };
+      allSegments = false;
+    } in
+    let (f, m, bs, e) = h d (record {
+      codeSize = refl;
+      vex = λ k. k;
+      features = λ _ k. rw k (or_true _);
+      avx10 = omega;
+      apx = λ k. k;
+    }) in
+    elim (of_cons f _ _ m) [
+      | inl s ↦
+          Everywhere-of {E = []} f (rw s Only-blank) base (Instr.svm SvmOp.skinit) bs m refl (rw s)
+            (rw s ∙ e)
+      | inr k ↦
+          let s = last (λ _. false) f _ [] k refl refl in
+          absurd (false≢true (rw s at (needs_of_valid d f (valid_of_bytes 0 d f bs e))))
+    ]
+
+Somewhere-tdcall : (base : Dialect)
+    → Somewhere base (Instr.confidential Confidential.tdcall)
+    → Everywhere base (Instr.confidential Confidential.tdcall)
+unfolding Unfold.all
+Somewhere-tdcall base h =
+    let d = record base {
+      cpu = record (base.cpu) {
+        vendor = Vendor.intel;
+        features = λ x. x == Feature.hypervisor || CpuModel-has base.cpu x;
+      };
+      allSegments = false;
+    } in
+    let (f, m, bs, e) = h d (record {
+      codeSize = refl;
+      vex = λ k. k;
+      features = λ _ k. rw k (or_true _);
+      avx10 = omega;
+      apx = λ k. k;
+    }) in
+    elim (of_cons f _ _ m) [
+      | inl s ↦ absurd (false≢true (rw s at (needs_of_valid d f (valid_of_bytes 0 d f bs e))))
+      | inr k ↦
+          let s = last (λ _. false) f _ [] k refl refl in
+          absurd (false≢true (rw s at (needs_of_valid d f (valid_of_bytes 0 d f bs e))))
+    ]
+
+abbrev wordForm : List When → Operands → Form
+wordForm cs o = record {
+  opcode = 0x63;
+  variant = record {
+    encoding = Encoding.legacy;
+    conditions = cs ++ [ only64, When.w WBit.w0, When.memory ];
+    tuple = TupleType-unscaled;
+  };
+  operands = o;
+}
+
+same_word : (base : Dialect) (s : Bool) (o : Operands)
+    → (Form.bytes 0 (vary base intel s) (wordForm [ When.intel ] o)
+        ≡ Form.bytes 0 (vary base intel s) (wordForm [] o))
+      × (Form.bytes 0 (vary base amd s) (wordForm [ When.amd ] o)
+          ≡ Form.bytes 0 (vary base amd s) (wordForm [] o))
+unfolding Unfold.all
+same_word base s o = (refl, refl)
+
+-- The two vendors' forms of MOVSXD have the same bytes.
+Everywhere-twins : {E : Slots} (base : Dialect) (i : Instr) (bs : List Byte) (o : Operands)
+    → wordForm [ When.intel ] o ∈ forms i
+    → wordForm [ When.amd ] o ∈ forms i
+    → Only E o
+    → (! List.contains E Slot.fails && ! List.contains E Slot.noTrack) ≡ true
+    → Form.bytes 0 (vary base intel false) (wordForm [ When.intel ] o) ≡ some bs
+    → Everywhere base i
+Everywhere-twins base i bs o m n l k e =
+    let all = spread (wordForm [] o) l base bs k refl (sym (same_word base false o).0 ∙ e) in
+    (bs,
+      elim [
+        | intel ↦ λ s. (_, m, (all intel s).0, (same_word base s o).0 ∙ (all intel s).1)
+        | amd ↦ λ s. (_, n, (all amd s).0, (same_word base s o).1 ∙ (all amd s).1)
+      ])
+
+neutral_onlyIf : (b : Bool) (fs : List Form)
+    → List.all fs anyVendor ≡ true
+    → List.all (Form.onlyIf b fs) anyVendor ≡ true
+unfolding Form.onlyIf
+neutral_onlyIf false fs e = refl
+neutral_onlyIf true fs e = e
+
+neutral_extendRax : (sz : Size16Up) (dst : Gpr) (half : Size) (src : RegMem half)
+    → List.all (extendRax sz dst half src) anyVendor ≡ true
+unfolding extendRax Form.op
+neutral_extendRax sz dst half (RegMem.reg (Reg.low _)) = neutral_onlyIf _ _ refl
+neutral_extendRax sz dst _ _ = refl
+
+abbrev movsx :
+    (sz : Size16Up) (dst : Gpr) (half : Size32Down) → RegMem (Size32Down-size half) → Instr
+movsx sz dst half src = Instr.move (Move.extend Sign.signed sz dst half src)
+
+-- With 16 bits on both sides, what AMD allows Intel allows.
+abbrev Narrow : Dialect → Gpr → RegMem (Size32Down-size Size32Down.b16) → Type 0
+Narrow base dst src =
+    (a : Form) × (b : Form) × (o : Operands) × (forms (movsx Size16Up.b16 dst Size32Down.b16 src)
+      ≡ [ a, b, wordForm [ When.intel ] o ])
+    × (anyVendor a ≡ true)
+    × (anyVendor b ≡ true)
+    × (Form.bytes 0 (vary base intel false) a ≡ Form.bytes 0 (vary base amd false) a)
+    × (Form.bytes 0 (vary base intel false) b ≡ Form.bytes 0 (vary base amd false) b)
+
+narrow : (base : Dialect) (dst : Gpr) (src : RegMem (Size32Down-size Size32Down.b16))
+    → Narrow base dst src
+unfolding Unfold.all
+narrow base dst (RegMem.reg (Reg.low _)) = (_, _, _, refl, refl, refl, refl, refl)
+narrow base dst (RegMem.mem a) = sized a a.addressSize
+  where
+    sized :
+        (a : Address) (s : Size16Up) → Narrow base dst (RegMem.mem (record a { addressSize = s }))
+    sized a Size16Up.b16 = (_, _, _, refl, refl, refl, refl, refl)
+    sized a _ = (_, _, _, refl, refl, refl, refl, refl)
+
+Somewhere-narrow : (base : Dialect) (dst : Gpr) (src : RegMem (Size32Down-size Size32Down.b16))
+    → let i = movsx Size16Up.b16 dst Size32Down.b16 src in
+      Good i (forms i) → Somewhere base i → Everywhere base i
+unfolding portable
+Somewhere-narrow base dst src good h =
+    let (g, m, bs, e) = varied base _ h amd false in
+    let (E, l, k) = good.slots g m in
+    let (a, b, o, is, na, nb, ea, eb) = narrow base dst src in
+    elim (of_cons g a _ (subst (g ∈◌) is m)) [
+      | inl s ↦ Everywhere-of g l base _ bs m k (rw s na) (rw s ea ∙ e)
+      | inr n ↦ elim (of_cons g b _ n) [
+        | inl s ↦ Everywhere-of g l base _ bs m k (rw s nb) (rw s eb ∙ e)
+        | inr n ↦
+            let s = last (λ _. false) g _ [] n refl refl in
+            absurd (false≢true (invalid o (rw s at (valid_of_bytes 0 _ g bs e))))
+      ]
+    ]
+  where
+    invalid : (o : Operands)
+        → Form.valid (vary base amd false) (wordForm [ When.intel ] o) ≡ true
+        → false ≡ true
+    invalid o = unfold Form.valid Form.meets CpuModel-hasQuirk Quirk.vendor in grind_qf
+
+intel_only :
+    (base : Dialect) (sz : Size16Up) (dst : Gpr) (half : Size32Down)
+    (src : RegMem (Size32Down-size half))
+    → let i = movsx sz dst half src in
+      Good i (forms i)
+      → Somewhere base i
+      → (f : Form) → f ∈ extend sz [ regGpr dst, rm src ] Sign.signed half
+      → anyVendor f ≡ false
+      → ((o : Operands)
+          → f ≡ wordForm [ When.intel ] o
+          → wordForm [ When.amd ] o ∈ extend sz [ regGpr dst, rm src ] Sign.signed half
+          → Everywhere base i)
+      → Everywhere base i
+unfolding extend X86.Encode.Map.Move.extendDouble X86.Encode.Map.Move.movsxd Form.op Form.onlyIf
+intel_only base Size16Up.b16 dst Size32Down.b16 src good h f m n twin =
+    Somewhere-narrow base dst src good h
+intel_only base Size16Up.b32 dst Size32Down.b32 src good h f m n twin =
+    twin _ (last anyVendor f _ [ _, _ ] m refl n) ◌∈◌.head
+intel_only base Size16Up.b64 dst Size32Down.b32 src good h f m n twin =
+    twin _ (last anyVendor f _ [ _, _, _ ] m refl n) (◌∈◌.tail ◌∈◌.head)
+intel_only base _ dst _ src good h f m n twin =
+    absurd (false≢true (sym n ∙ of_all anyVendor f _ m refl))
+
+Somewhere-extend :
+    (base : Dialect) (sz : Size16Up) (dst : Gpr) (half : Size32Down)
+    (src : RegMem (Size32Down-size half))
+    → let i = movsx sz dst half src in Good i (forms i) → Somewhere base i → Everywhere base i
+unfolding portable forms moveForms
+Somewhere-extend base sz dst half src good h =
+    let i = movsx sz dst half src in
+    let (f, m, bs, e) = varied base i h intel false in
+    let (E, l, k) = good.slots f m in
+    by_cases (anyVendor f) (λ n. Everywhere-of f l base i bs m k n e)
+      λ n. elim (of_append (extendRax sz dst _ src) _ m) [
+        | inl x ↦
+            absurd (false≢true (sym n ∙ of_all anyVendor f _ x (neutral_extendRax sz dst _ src)))
+        | inr x ↦ intel_only base sz dst half src good h f x n λ o s t.
+            Everywhere-twins base i bs o (subst (◌∈ forms i) s m) (in_right _ t)
+              (subst (λ (g : Form). Only E g.operands) s l) k (rw s at e)
+      ]
+
+Somewhere-usual : (base : Dialect) (i : Instr)
+    → Somewhere base i
+    → ((f : Form) → f ∈ forms i → Slotted (Instr.move Move.nop) f)
+    → Everywhere base i
+unfolding portable
+Somewhere-usual base i h slots =
+    let (f, m, bs, e) = varied base i h intel false in
+    let (E, l, k) = slots f m in Everywhere-of f l base i bs m (and_left _ _ k) (and_right _ _ k) e
+
+Somewhere-everywhere :
+    (base : Dialect) (i : Instr) → Good i (forms i) → Somewhere base i → Everywhere base i
+unfolding portable forms branchForms Form.op
+Somewhere-everywhere base (Instr.svm SvmOp.skinit) good h = Somewhere-skinit base h
+Somewhere-everywhere base (Instr.confidential Confidential.tdcall) good h = Somewhere-tdcall base h
+Somewhere-everywhere base (Instr.branch (Branch.jmpIndirect t s x)) good h =
+    Somewhere-single base (Instr.branch (Branch.jmpIndirect t s x)) _ h refl good.slots
+Somewhere-everywhere base (Instr.branch (Branch.callIndirect t s x)) good h =
+    Somewhere-single base (Instr.branch (Branch.callIndirect t s x)) _ h refl good.slots
+Somewhere-everywhere base (Instr.move (Move.extend Sign.signed sz dst half src)) good h =
+    Somewhere-extend base sz dst half src good h
+Somewhere-everywhere base i good h = Somewhere-usual base i h good.slots
+
+pub Somewhere-portable : (base : Dialect) (i : Instr)
+    → Good i (forms i)
+    → Somewhere base i
+    → (f : Form) × (f ∈ lastingForms i) × (Option.isSome (portableBytes base i 0 f) ≡ true)
+Somewhere-portable base i good h = Everywhere-portable base i (Somewhere-everywhere base i good h)

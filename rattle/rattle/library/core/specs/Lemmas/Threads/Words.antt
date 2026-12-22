@@ -1,0 +1,250 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomic operations on a `usize`.
+mod Words {𝓁} where
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleContracts.Proofs.Digits use Below
+from RattleContracts.Proofs.WordOps {𝓁} use
+    AtomicType, WordOp, an_exchange, found_some, represents_a_number
+from RattleDenotation.Operations use AtomicOp, Request, on_world
+from RattleIntegers.Integer use difference, pos
+from RattleLanguage.Bytes use Bytes, byte_number, number_bytes, read_digits, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout, is_byte
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Operand, Ty, acquire_release, intrinsic, wrapping
+from RattleLanguage.Target use
+    Endianness, PointerSize, address_space, big_endian, bits32, bits64, little_endian,
+    unsigned_word, word_bytes
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use
+    Byte, Pointer, Value, byte, from_bits, int, no_provenance, ptr, to_bits, uninit, width
+from RattleOwnership.Values use
+    AreBytes, HasType, Represents, a_usize, layout_for, number_of, type_size
+from RattleSep.Places.Typing use layout_is, stored_are_bytes, stored_decodes
+from RattleSep.Proofs.Operators use fits-wrap
+from RattleSep.State.Messages {𝓁} use stored_by
+from RattleSep.Statements.Effects {𝓁} use
+    Does, added_bytes, adds_atomically, fetch_op, has_atomics, wide_atomic
+from RattleSep.Statements.Scalars use of_size, typed_usize, unsigned_fits, usize_type, usize_typed
+from RattleSep.Statements.Symbolic use Frame
+from RattleTypes.Rules.Words {𝓁} use IsAtomic, Stores
+from native.Bool use eqb
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_more : (size : ℕ) (low : Byte) (high : Option ℕ)
+    → is_byte low ≡ true
+    → Below (256 ^ size) high
+    → Below (256 ^ suc size) (bind (byte_number low) λ m. bind high λ n. some (m + 256 * n))
+one_more _ uninit _ _ _ = tt
+one_more _ (byte _ _) none _ _ = tt
+one_more size (byte m _) (some n) digit small =
+    let low : m < 256 = grind in omega (native.Nat.pow-suc 256 size)
+
+digits_below : (size : ℕ) (b : Bytes) → AreBytes b → Below (256 ^ size) (read_digits size b)
+digits_below zero _ _ = omega
+digits_below (suc size) b each =
+    one_more size (b 0) (read_digits size λ i. b (suc i)) (each 0)
+      (digits_below size (λ i. b (suc i)) λ i. each (suc i))
+
+number_below : (order : Endianness) (size : ℕ) (b : Bytes)
+    → AreBytes b
+    → Below (256 ^ size) (read_number order size b)
+number_below little_endian size b each = digits_below size b each
+number_below big_endian size b each =
+    digits_below size (λ i. b (size - 1 - i)) λ i. each (size - 1 - i)
+
+word_size : (size : PointerSize)
+    → let bytes = width (unsigned_word (of_size size)) / 8 in
+      (bytes ≡ word_bytes (of_size size)) × 0 < bytes × (256 ^ bytes ≡ address_space (of_size size))
+word_size bits32 = (refl, omega, refl)
+word_size bits64 = (refl, omega, refl)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub word_layout : Layout
+  word_layout = int_layout D.target (unsigned_word D.target)
+
+  abbrev decoded : ℕ → Option Value
+  decoded bits = some (int (unsigned_word D.target) (from_bits (unsigned_word D.target) bits))
+
+  pub atomic_usize : AtomicType usize_type (int_layout D.target (unsigned_word D.target))
+  atomic_usize = record {
+    is = sym (layout_is usize_type word_layout refl);
+    is_number = λ v b. found_some decoded (read_number D.target.endianness word_layout.size b);
+  }
+
+  pub usize_is_atomic : word_bytes D.target ≤ D.target.int_max_align → IsAtomic usize_type
+  usize_is_atomic enough =
+      let (size, sized, _) = word_size D.target.pointer_size in
+      let aligned : min word_layout.size D.target.int_max_align ≡ word_layout.size =
+        omega only (subst (λ n. n ≤ D.target.int_max_align) (sym size) enough) in
+      record {
+        sized = subst (λ (l : Layout). 0 < l.size) atomic_usize.is sized;
+        aligned = subst (λ (l : Layout). l.align ≡ l.size) atomic_usize.is aligned;
+      }
+
+  pub wide_usize :
+      let layout = int_layout D.target (unsigned_word D.target) in
+      word_bytes D.target ≤ D.target.max_atomic_size
+      → only_if (has_atomics layout.size) layout ≡ some layout
+  wide_usize wide =
+      wide_atomic word_layout
+        (subst (λ n. n ≤ D.target.max_atomic_size) (sym (word_size D.target.pointer_size).0) wide)
+
+  pub usize_read : {v : Value} (b : Bytes)
+      → AreBytes b
+      → (layout_for usize_type).decode b ≡ some v
+      → (n : ℕ) × (a_usize n ≡ v)
+        × (read_number D.target.endianness (type_size usize_type) b ≡ some n)
+  usize_read {v} b are_bytes decodes =
+      let t = unsigned_word D.target in
+      let (n, read, e) =
+        bind_found (read_number D.target.endianness word_layout.size b) decoded
+          (ap (λ (l : Layout). l.decode b) atomic_usize.is ∙ decodes) in
+      let small : n < address_space D.target =
+        subst (λ limit. n < limit) (word_size D.target.pointer_size).2
+          (subst (Below (256 ^ word_layout.size)) read
+            (number_below D.target.endianness word_layout.size b are_bytes)) in
+      let same_value : int t (from_bits t n) ≡ v = cc only e in
+      (n,
+        ap (λ ok. int t (cond ok (pos n) (difference n (2 ^ width t))))
+            (sym (unsigned_fits D.target n small))
+          ∙ same_value,
+        ap (λ (l : Layout). read_number D.target.endianness l.size b) (sym atomic_usize.is) ∙ read)
+
+  pub a_usize_exchange : {F : Frame} {sources : List Operand} {p : Pointer} {u : Value} (old : ℕ)
+      → word_bytes D.target ≤ D.target.max_atomic_size
+      → old < address_space D.target
+      → HasType usize_type u
+      → WordOp F
+          (intrinsic (Intrinsic.compare_exchange acquire_release Ty.usize) sources)
+          [ ptr p, a_usize old, u ]
+          usize_type p true
+          λ v w. (n : ℕ) × (a_usize n ≡ v) × (only_if (eqb n old) u ≡ w)
+  a_usize_exchange {F} {sources} {p} {u} old wide small typed =
+      let expected = usize_typed small in
+      let (_, is, read) =
+        usize_read expected.bytes (stored_are_bytes expected) (stored_decodes expected) in
+      let it =
+        an_exchange {F = F} {sources = sources} {ty = Ty.usize} {p = p} atomic_usize
+          (wide_usize wide) {old = a_usize old} old
+          (ap (λ b. bind b (read_number D.target.endianness (type_size usize_type)))
+              expected.encodes
+            ∙ read
+            ∙ ap (λ v. some (number_of v)) is)
+          typed in
+      record {
+        op = it.op;
+        finds_a_number = it.finds_a_number;
+        result = it.result;
+        does = it.does;
+        is_reading = it.is_reading;
+        answers = it.answers;
+        writes = λ v b represents.
+            let (w, stores, (bytes, again, wrote)) = it.writes v b represents in
+            let (n, is_n, read_n) = usize_read bytes again.are_bytes again.decodes in
+            (w, stores, (n, is_n,
+              ap (λ o. bind o λ k. only_if (eqb k old) u) (sym read_n) ∙ wrote));
+      }
+
+-- ---- Adding
+
+abbrev pub IsWrappedSum : (space m n sum : ℕ) → Type 0
+IsWrappedSum space m n sum = m < space × sum < space × ((sum ≡ m + n) ⊎ (sum + space ≡ m + n))
+
+wrapped_sum : (size : PointerSize) (m n : ℕ)
+    → m < address_space (of_size size)
+    → n < address_space (of_size size)
+    → (sum : ℕ) × (wrap (unsigned_word (of_size size)) (pos (m + n)) ≡ pos sum)
+      × IsWrappedSum (address_space (of_size size)) m n sum
+wrapped_sum bits32 m n h k =
+    let sum = (m + n) % 4294967296 in
+    (sum,
+      ap (λ ok. cond ok (pos sum) (difference sum (2 ^ 32)))
+        (unsigned_fits (of_size bits32) sum omega),
+      (h, omega, omega))
+wrapped_sum bits64 m n h k =
+    let sum = (m + n) % 18446744073709551616 in
+    (sum,
+      ap (λ ok. cond ok (pos sum) (difference sum (2 ^ 64)))
+        (unsigned_fits (of_size bits64) sum omega),
+      (h, omega, omega))
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub Added : (amount : ℕ) → Value → Option Value → Type 0
+  Added amount v w =
+      (old : ℕ) × (new : ℕ) × (a_usize old ≡ v) × (some (a_usize new) ≡ w)
+      × IsWrappedSum (address_space D.target) old amount new
+
+  mod _ {F : Frame} {p : Pointer} (amount : ℕ) (small : amount < address_space D.target) where
+    abbrev pub adding : AtomicOp
+    adding = fetch_op F (BinaryOp.add wrapping) word_layout (a_usize amount)
+
+    pub adds : (v : Value) (b : Bytes)
+        → Represents usize_type p v b
+        → (w : Option Value)
+          × Stores usize_type p w (stored_by adding (type_size usize_type) b)
+          × Added amount v w
+    adds v b it =
+        let t = unsigned_word D.target in
+        let n = number_of v in
+        let (is_n, in_range) = typed_usize it.typed in
+        let (new, is_new, is_sum) = wrapped_sum D.target.pointer_size n amount in_range small in
+        let sum = wrap t (pos (n + amount)) in
+        let written =
+          number_bytes D.target.endianness word_layout.size (to_bits t sum) no_provenance in
+        let typed : HasType usize_type (int t sum) = record {
+          has_layout = it.typed.has_layout;
+          bytes = written;
+          encodes = ap (λ (l : Layout). l.encode 0 (int t sum)) (sym atomic_usize.is)
+              ∙ λ i. only_if (eqb_IntTy_refl t i && fits-wrap t (pos (n + amount)) i) written;
+        } in
+        let added = added_bytes F t (pos amount) b (pos n)
+          (ap (λ (l : Layout). l.decode b) atomic_usize.is ∙ it.decodes ∙ ap some is_n) in
+        (some (int t sum),
+          subst {A = Option Bytes}
+            (λ o.
+              Represents usize_type p (int t sum)
+                (elim o as (λ _. Bytes) [ some bytes ↦ bytes | none ↦ λ _. uninit ]))
+            (sym added)
+            (record {
+              place = it.place;
+              typed = typed;
+              decodes = stored_decodes typed;
+              are_bytes = stored_are_bytes typed;
+            }),
+          (n, new, sym is_n, ap (λ z. some (int t z)) (sym is_new), is_sum))
+
+    pub a_usize_addition : {sources : List Operand}
+        → word_bytes D.target ≤ D.target.max_atomic_size
+        → WordOp F
+            (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) acquire_release Ty.usize) sources)
+            [ ptr p, a_usize amount ]
+            usize_type p true (Added amount)
+    a_usize_addition {sources} wide = record {
+      op = adding;
+      finds_a_number = λ _. represents_a_number atomic_usize;
+      result = (layout_for usize_type).decode;
+      does =
+          subst
+            (λ (l : Layout).
+              Does F
+                (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) acquire_release Ty.usize) sources)
+                [ ptr p, a_usize amount ]
+                (on_world (Request.atomic acquire_release adding p l.size)) l.decode)
+            atomic_usize.is
+            (adds_atomically {t = unsigned_word D.target} {n = pos amount}
+              λ i. (wide_usize wide i, some usize_type));
+      is_reading = refl;
+      answers = λ _ _ it. it.decodes;
+      writes = adds;
+    }

@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lines that reach memory do to a core.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, From, KeepsBut, May, Reaches, Runs, Spares, Symbols, scratch, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsMemory
+from Rattle.flat.specs.Internal.Writing.Moving use address_in, holder, spent
+from Rattle.flat.specs.Written use Adds
+from Rattle.flat.types use emit-Place as Place, encode-Encoder as Encoder, encode-Rm as Rm
+from Rattle.flat_ir.specs.Meaning use address
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use Program, atomic_of
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use is_straight
+from Rattle.flat_machine.specs.Lines use Line, plain
+from Rattle.o3_bytes.specs.Behaves use Makes
+from Rattle.o3_interface.specs.Names use access_of, answer, written
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.State as Machine
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst
+from RattleLanguage.Options use all
+from RattleLemmas.Memory use Permission, can_read, can_write, load_bytes, store_bytes
+from native.Bool use leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## Addresses
+
+-- The second offset goes back, or the sum can grow by the size of a copy.
+abbrev pub can_add : (offset more : ℕ) → Bool
+can_add offset more = leb (2 ^ 31) more || ltb (offset + more + 256) (2 ^ 31)
+
+abbrev pub displaced : Place → (spare more : ℕ) → Rm
+displaced (Place.Frame offset) spare more = record {
+  base = cond (can_add offset more) 4 spare;
+  index = 4;
+  scale = 0;
+  offset = cond (can_add offset more) ((offset + more) % 2 ^ 32) more;
+}
+displaced from spare more = record { base = holder from spare; index = 4; scale = 0; offset = more }
+
+abbrev pub CanPoint : Place → Type 0
+CanPoint (Place.Frame offset) = offset < 2 ^ 31
+CanPoint _ = Unit
+
+abbrev pub Points : (from : Place) (spare more : ℕ) → List Line → Type 0
+Points from spare more =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares (spent from spare) old new
+        × (address_in new (displaced from spare more) ≡ (word_at old from + widened more) % 2 ^ 64)
+
+abbrev pub HasAddress : Op → Type 0
+HasAddress op = (op.kind ≡ Kind.Address) ⊎ (op.kind ≡ Kind.Load) ⊎ (op.kind ≡ Kind.Store)
+
+pub record IsAddress (op : Op) (it : Rm) : Type 0 where
+  pub is_memory : IsMemory it
+  pub frees_r11 : op.kind ≡ Kind.Store → ¬ (it.base ≡ 11) × ¬ (it.index ≡ 11)
+
+abbrev pub Addresses : Program → Op → (base index : Place) → Rm → List Line → Type 0
+Addresses program op base index it lines =
+    (at : ℕ)
+    → From program op base index (λ placement now _ _. address program placement now op ≡ some at)
+        (λ _ _ old new. Spares scratch old new × (address_in new it ≡ at)) lines
+
+-- ## Copies
+
+-- It has no index, and its offset can grow by the size of a copy.
+pub record IsRoomy (it : Rm) : Type 0 where
+  pub form : (it.base < 16) × (it.index ≡ 4) × (it.scale ≡ 0)
+  pub offset : (it.offset < 2 ^ 32) × ((it.offset + 2 ^ 31) % 2 ^ 32 + 256 < 2 ^ 32)
+
+abbrev pub copied : (old : Bytes) (to from count : ℕ) → Bytes
+copied old to from count byte =
+    cond (leb to byte && ltb byte (to + count)) (old (from + (byte - to))) (old byte)
+
+-- The first `done` of `size` bytes.
+abbrev pub CopiesFirst : (to from : Rm) (size done : ℕ) → List Line → Type 0
+CopiesFirst to from size done =
+    Runs
+      (λ _ core.
+        let target = address_in core to in
+        let source = address_in core from in
+        May can_write core size target
+        × May can_read core size source
+        × ((target ≡ source) ⊎ (target + size ≤ source) ⊎ (source + size ≤ target)))
+      λ _ old new.
+        KeepsBut [ 31 ] old new
+        × ((byte : ℕ)
+            → new.mem byte ≡ copied old.mem (address_in old to) (address_in old from) done byte)
+
+-- ## Atomics
+
+mod _ (op : Op) (pointer operand third : Place) where
+  abbrev pub words_at : Core → List ℕ
+  words_at core = [ word_at core pointer, word_at core operand, word_at core third ]
+
+  -- What `Syncs` needs, from the core at the first line. The result is in `rax`.
+  pub record Synchronizes (old new : Encoder) : Type 1 where
+    pub first : List Line
+    pub instruction : Inst
+    pub last : List Line
+    pub adds : Adds old new (first ++ plain instruction ∷ last)
+    pub are_straight : (all is_straight first ≡ true) × (all is_straight last ≡ true)
+    pub Ready : (start now : Core) → Type 0
+    pub prepares :
+        Runs
+          (λ _ core. CanRead core pointer × CanRead core operand × CanRead core third)
+          (λ _ start now.
+            Spares (1 ∷ 2 ∷ scratch) start now
+            × ((rights : ℕ → Permission) → Ready start (record now { perm = rights })))
+          first
+    pub accesses : (start now : Core)
+        → Ready start now
+        → word_at start pointer % op.width ≡ 0
+        → Makes now instruction (access_of op.width (words_at start) (atomic_of op.x))
+    pub finishes :
+        (place : Symbols) (start now : Core) (seen later : Bytes) (rights : ℕ → Permission)
+        (after : Machine.State)
+        → AreBytes seen × AreBytes later
+        → Ready start now
+        → exec instruction 0 (record now { mem = seen }) ≡ some after
+        → let at = word_at start pointer in
+          let found = load_bytes seen op.width at in
+          let result = get_or (answer (words_at start) (atomic_of op.x) found) 0 0 in
+          ((byte : ℕ)
+            → after.core.mem byte
+              ≡ store_bytes seen op.width at
+                  (written op.width (words_at start) (atomic_of op.x) found)
+                  byte)
+          × Reaches place last
+              (record after.core { mem = later; perm = rights })
+              λ new.
+                Spares scratch (record start { mem = later; perm = rights }) new
+                × (¬ (op.x ≡ 1) → new.gpr 0 % 256 ^ op.width ≡ result % 256 ^ op.width)

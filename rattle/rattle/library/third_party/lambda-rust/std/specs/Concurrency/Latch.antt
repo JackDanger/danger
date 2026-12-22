@@ -1,0 +1,136 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- The private protocol of a flag that one thread sets once and another sleeps on. Setting it hands
+-- over P. If it has a level, the setter owes a wake-up until then, as a lock's holder does.
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleAssertions.Shares use half, whole
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, int
+from RattleMachine.History use Message, View
+from RattleOwnership.Atom use has_addresses, has_credit, has_promise, has_word, is_due, is_reached
+from RattleOwnership.Formula use
+    Formula, falive, fat, fatom, fatomic, feither, flender, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use nil, number
+from RattleOwnership.Tokens use Token, entire, halved, with_atom
+from RattleOwnership.Values use Represents, int_type
+from RattleOwnership.Word use fseen
+from RattleTriples.Obligations use Futex, Obligation, is_noticed, is_visible
+from native.Bool use eqb
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Latch : Type 0 where
+  pub flag : Pointer
+  pub level : Option ℕ
+  -- The two credits that it spends are numbered below this.
+  pub credits : ℕ
+  pub start : View
+  pub unset : Message
+  -- The ghost names of the setter's first promise, and of the rights to set it and to take what it
+  -- carries.
+  pub promised : ℕ
+  pub setter : ℕ
+  pub taker : ℕ
+
+abbrev pub or_lowest : Option ℕ → ℕ
+or_lowest none = 0
+or_lowest (some level) = level
+
+abbrev pub latch_futex : (flag : Pointer) (level : Option ℕ) (credits : ℕ) → Futex
+latch_futex flag level credits = record {
+  address = flag.address;
+  level = or_lowest level;
+  place = 0;
+  sole = none;
+  credits = credits;
+}
+
+abbrev pub debt_named : Latch → (name : ℕ) → Obligation
+debt_named l name = record { name = name; futex = latch_futex l.flag l.level l.credits }
+
+abbrev pub latch_debt : Latch → Obligation
+latch_debt l = debt_named l l.promised
+
+abbrev pub owed_at : (level : Option ℕ) → Obligation → List Obligation
+owed_at none _ = []
+owed_at (some _) debt = [ debt ]
+
+abbrev pub latch_debts : Latch → List Obligation
+latch_debts l = owed_at l.level (latch_debt l)
+
+abbrev pub fif_leveled {𝓁} : Latch → Formula {𝓁} → Formula {𝓁}
+fif_leveled l P = feither P (ftruth (l.level ≡ none))
+
+abbrev pub latch_messages : Latch → Option Message → List Message
+latch_messages l none = [ l.unset ]
+latch_messages l (some m) = [ m, l.unset ]
+
+abbrev pub fright {𝓁} : ℕ → Formula {𝓁}
+fright γ = fvariable γ whole nil
+
+-- Until it is set, the latch and its setter have half each. So together they can rename the promise.
+abbrev pub fnamed {𝓁} : Latch → (name : ℕ) → Formula {𝓁}
+fnamed l name = fvariable l.setter (half whole) (number name)
+
+-- A reader may wait until it no longer passes over this write.
+abbrev pub fwill_show {𝓁} : Latch → Message → Formula {𝓁}
+fwill_show l m =
+    fsome ((i : ℕ) × i < l.credits)
+      λ z. fatom (is_reached (is_noticed z.0 (is_visible (suc m.access))))
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub Shows : Latch → ℕ → Bytes → Type 0
+  Shows l n = Represents (int_type u32) l.flag (int u32 (pos n))
+
+  abbrev pub flatch_state {𝓁} : Latch → Formula {𝓁} → Option Message → Formula {𝓁}
+  flatch_state l P none = fsome ℕ λ name.
+      fnamed l name
+      ⋆ fif_leveled l (
+          fatom (has_promise (debt_named l name) true)
+          ⋆ fsome ((i : ℕ) × i < l.credits) λ z. fatom (has_credit z.0))
+  flatch_state l P (some m) = fgiven (Shows l 1 m.bytes) (
+      fif_leveled l
+          ((fsome ℕ λ name. fatom (is_due (debt_named l name) (eqb m.access))) ⋆ fwill_show l m)
+      ⋆ fright l.setter
+      ⋆ feither (fat m.view P) (fright l.taker))
+
+  abbrev pub flatch_body {𝓁} : Latch → Formula {𝓁} → Formula {𝓁}
+  flatch_body l P =
+      fsome (Option Message)
+        λ state. fatom (has_word l.flag 4 l.start (latch_messages l state)) ⋆ flatch_state l P state
+
+  abbrev pub flatch {𝓁} : Lifetime → Latch → Formula {𝓁} → Formula {𝓁}
+  flatch κ l P = fseen l.start ⋆ fatomic κ (flatch_body l P)
+
+  -- ---- Its two ends. Each has half of a lifetime's token, and the setter's half travels with P. So
+  -- the waiter can then end that lifetime and free the flag.
+
+  pub record Signal : Type 0 where
+    pub latch : Latch
+    pub is_unset : Shows latch 0 latch.unset.bytes
+    pub atom : ℕ
+
+  -- Each end's token, which is made from ρ.
+  abbrev pub end_token : Signal → (ρ : Token) → Token
+  end_token s ρ = halved (with_atom s.atom entire ρ)
+
+  abbrev pub fsetter {𝓁} : Signal → (ρ : Token) → Formula {𝓁} → Formula {𝓁}
+  fsetter s ρ P =
+      let σ = end_token s ρ in
+      flatch σ.lifetime s.latch (P ⋆ falive σ) ⋆ fnamed s.latch s.latch.promised
+
+  abbrev pub fwaiter {𝓁} : Signal → (ρ : Token) → Formula {𝓁} → Formula {𝓁}
+  fwaiter s ρ P =
+      let σ = end_token s ρ in
+      flatch σ.lifetime s.latch (P ⋆ falive σ)
+      ⋆ falive σ
+      ⋆ fright s.latch.taker
+      ⋆ fatom (has_addresses whole s.latch.flag.address 4)
+      ⋆ flender 0 σ.lifetime (flatch_body s.latch (P ⋆ falive σ))

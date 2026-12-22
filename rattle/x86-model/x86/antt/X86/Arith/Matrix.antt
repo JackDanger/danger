@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Products of tiles, and conversions of their rows.
+use X86.Arith.Convert.{Format16-ofSingle, Format16-toSingle}
+use X86.Arith.Fp8.{Format8-toHalf}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{ExactResult, FloatValue}
+use X86.Arith.Ieee.ExactResult.{dividedByZero, infinite, invalid, ratio}
+use X86.Arith.Ieee.FloatValue.{finite, infinity, nan}
+use X86.Arith.Lanes.{setLanes}
+use X86.Arith.Packed.{dotProduct}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Init.{
+  Bool, List, Nat, [], addBits, divNat, eqBits, eqNat, false, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌+++◌,
+  ◌+◌, ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{Mxcsr}
+use X86.State.Mxcsr.RoundMode.{nearest}
+use X86.State.Tiles.{Tile, Tile-columns, Tile-element, Tile-usable}
+use X86.Std.List
+use X86.Syntax.Simd.{Format16, Format8, RowConversion, TileProduct}
+use X86.Syntax.Simd.RowConversion.{tcvtrowd2ps, tcvtrowps2, tilemovrow}
+use X86.Syntax.Simd.TileProduct.{fp8, int8, tcmmimfp16ps, tcmmrlfp16ps, tdpbf16ps, tdpfp16ps}
+use X86.Syntax.VecShape.{Half-index}
+
+-- Exact on sums of FP8 products, which are whole numbers of units.
+unfoldable pub ExactResult-whole : ExactResult → FloatValue
+ExactResult-whole (ratio s a b) = finite s (a / b)
+ExactResult-whole (infinite s) = infinity s
+ExactResult-whole (dividedByZero s) = infinity s
+ExactResult-whole invalid = nan false
+
+unfoldable pub tileAdd : (x y : Bits 32) → Bits 32
+tileAdd x y = (Ieee.binary Ieee.single Mxcsr.flushing (Ieee.add nearest) x y).value
+
+-- The sum of the products, rounded after each one.
+unfoldable pub sumProducts : (terms : List (Bits 32 × Bits 32)) → Bits 32
+sumProducts terms = List.foldl (λ sum p. Ieee.flushedMulAdd p.0 p.1 sum) (0 # 32) terms
+
+-- The even and the odd halves of the elements are summed separately.
+unfoldable pub pairProducts :
+    (format : Format16) (old : Bits 32) (terms : List (Bits 32 × Bits 32)) → Bits 32
+pairProducts format old terms =
+    let sum : Nat → Bits 32 = λ i. sumProducts (
+      List.map
+        (λ p. (Format16-toSingle (Bits.lane p.0 16 i) format,
+          Format16-toSingle (Bits.lane p.1 16 i) format))
+        terms) in
+    tileAdd old (tileAdd (sum 0) (sum 1))
+
+unfoldable pub conjugate : (x : Bits 32) → Bits 32
+conjugate x = Bits.setBit x 31 (! Bits.msb x)
+
+unfoldable pub swapParts : (x : Bits 32) → Bits 32
+swapParts x = Bits.lane x 16 0 +++ Bits.lane x 16 1
+
+unfoldable pub unpackSingle : Bits 32 → FloatValue
+unpackSingle = Ieee.unpack Ieee.single Mxcsr.flushing
+
+unfoldable pub roundSingle : (e : ExactResult) → Bits 32
+roundSingle e = (Ieee.finish Ieee.single Mxcsr.flushing [] e).value
+
+unfoldable pub Format8-value : (format : Format8) (x : Bits 8) → FloatValue
+Format8-value format x = unpackSingle (Format16-toSingle (Format8-toHalf x format) Format16.half)
+
+-- The exact sum of the products is rounded and then added. Any NaN gives the default NaN.
+unfoldable pub float8Products :
+    (left right : Format8) (old : FloatValue) (terms : List (Bits 32 × Bits 32)) → Bits 32
+float8Products left right old terms =
+    let products =
+      List.flatMap
+        (λ p.
+          List.map
+            (λ i.
+              Ieee.mul Ieee.single (Format8-value left (Bits.lane p.0 8 i))
+                (Format8-value right (Bits.lane p.1 8 i)))
+            (List.range 4))
+        terms in
+    let sum =
+      List.foldl (λ sum x. Ieee.add nearest (ExactResult-whole sum) (ExactResult-whole x))
+        (ratio false 0 1) products in
+    roundSingle (Ieee.add nearest old (unpackSingle (roundSingle sum)))
+
+-- One element of the result, from a row of the left factor zipped with a column of the right.
+module _ (c : Mxcsr) (old : Bits 32) (terms : List (Bits 32 × Bits 32)) where
+  unfoldable pub TileProduct-accumulate : TileProduct → Bits 32
+  TileProduct-accumulate (int8 left right) =
+      List.foldl (λ sum p. sum + Bits.ofInt 32 (dotProduct 8 left right p.0 p.1)) old terms
+  TileProduct-accumulate tdpbf16ps = pairProducts Format16.bfloat16 old terms
+  TileProduct-accumulate tdpfp16ps = pairProducts Format16.half old terms
+  TileProduct-accumulate tcmmrlfp16ps =
+      pairProducts Format16.half old (List.map (λ p. (conjugate p.0, p.1)) terms)
+  TileProduct-accumulate tcmmimfp16ps =
+      pairProducts Format16.half old (List.map (λ p. (swapParts p.0, p.1)) terms)
+  TileProduct-accumulate (fp8 left right) =
+      float8Products left right (Ieee.unpack Ieee.single c old) terms
+
+unfoldable pub TileProduct-row :
+    (product : TileProduct) (c : Mxcsr) (old left right : Tile) (i : Nat) → Bits 512
+TileProduct-row product c old left right i = Bits.ofList 512 (
+    List.map
+      (λ j.
+        TileProduct-accumulate c (Tile-element old i j)
+          (List.map (λ k. (Tile-element left i k, Tile-element right k j))
+            (List.range (Tile-columns left)))
+          product)
+      (List.range (Tile-columns old)))
+
+unfoldable pub multipliable : (old left right : Tile) → Bool
+multipliable old left right =
+    Tile-usable old
+    && Tile-usable left
+    && Tile-usable right
+    && old.rowBytes == right.rowBytes
+    && old.rowCount == left.rowCount
+    && Tile-columns left == Bits.toNat right.rowCount
+
+unfoldable pub RowConversion-apply : (x : Bits 32) → RowConversion → Bits 32
+RowConversion-apply x tilemovrow = x
+RowConversion-apply x tcvtrowd2ps = (Ieee.ofInt Ieee.single Mxcsr.initial (Bits.toInt x)).value
+RowConversion-apply x (tcvtrowps2 format half) =
+    setLanes (0 # 32) [ (Half-index half, Format16-ofSingle x format) ]
+
+-- Zero outside the configured shape.
+unfoldable pub RowConversion-row : (conversion : RowConversion) (t : Tile) (i : Nat) → Bits 512
+RowConversion-row conversion t i =
+    let columns = if i <ᵇ Bits.toNat t.rowCount then Tile-columns t else 0 in
+    Bits.ofList 512
+      (List.map (λ j. RowConversion-apply (Tile-element t i j) conversion) (List.range columns))

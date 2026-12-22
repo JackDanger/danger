@@ -1,0 +1,450 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The test that bodies are well typed.
+
+mod calls;
+mod forms;
+
+ghost { from Rattle.body.specs.Internal.Structuring use lang_of };
+ghost {
+  from Rattle.body.specs.Internal.Testing use
+    AreStructured, HasScope, IsFit, IsReceived, Starts, Suits, read_body
+};
+ghost {
+  from Rattle.body.specs.Ranges use CanStart, EntryIn, HasType, NoteIn, RvalueIn, StatementIn
+};
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.body.specs.Structure use IsStructured };
+ghost {
+  from Rattle.body.specs.Typing use
+    AreBodies, Gives, IsDynAt, IsScoped, IsShown, IsTypedNote, IsTypedPlace, IsTypedStatement,
+    IsWellTyped, Receives, ShowEach, Shows, body_of, tables_in
+};
+ghost { from Rattle.types.specs.Internal.Viewing use seen };
+ghost { from Rattle.types.specs.Checks.Kinds use IsScope };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use map };
+
+use super::{scopes, structure};
+use crate::place::Entry;
+use crate::{Note, Point, Ranged, Rvalue, Statement, Variable};
+use base::{ItemId, Occurrences};
+use types::{Head, In, Item, ItemKind, Origin, Ty, View, lifetime_count, trait_in};
+
+/// It tests their exits and scopes too. Their tables have been tested. `local` has the items that their closures add, and all start with `inherited` lifetimes.
+/// A body that has an entry in `may_await` is to be lowered, so its structure is tested too.
+pub fn are_bodies(
+    view: View<'_>,
+    local: &[Item],
+    inherited: usize,
+    bodies: &[(ItemId, Ranged<'_>)],
+    may_await: &[bool],
+) -> bool
+    requires { All (HasScope (seen view)) bodies.now }
+    ensures {
+        IsTrue result
+        ↔ AreBodies (seen view) local.now inherited (map read_body bodies.now)
+          × All Starts bodies.now
+          × AreStructured (seen view) (lang_of view) bodies.now may_await.now
+    }
+{
+    if bodies.is_empty() {
+        return false;
+    }
+    are_typed(view, inherited, bodies, may_await)
+        && receive_closures(view, inherited, local, bodies)
+}
+
+fn are_typed(
+    view: View<'_>,
+    inherited: usize,
+    bodies: &[(ItemId, Ranged<'_>)],
+    may_await: &[bool],
+) -> bool
+    requires { All (HasScope (seen view)) bodies.now }
+    ensures {
+        IsTrue result
+        ↔ All (IsFit (seen view) inherited) bodies.now
+          × All Starts bodies.now
+          × AreStructured (seen view) (lang_of view) bodies.now may_await.now
+    }
+{
+    for index in 0..bodies.len() {
+        if !is_fit(
+            view,
+            inherited,
+            &bodies[index],
+            may_await.get(index).copied(),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_fit(
+    view: View<'_>,
+    inherited: usize,
+    it: &(ItemId, Ranged<'_>),
+    may_await: Option<bool>,
+) -> bool
+    requires { HasScope (seen view) it.now }
+    ensures {
+        IsTrue result
+        ↔ IsFit (seen view) inherited it.now
+          × Starts it.now
+          × IfSome may_await (IsStructured (seen view) (lang_of view) (read it.now.1))
+    }
+{
+    let (of, test) = (it.1, Test { view, of: it.1 });
+    if of.generics().lifetimes().len() < inherited {
+        return false;
+    }
+    match may_await {
+        Some(may_await) => test.can_be_lowered(may_await),
+        None => scopes::is_nested(of, None) && test.is_well_typed(),
+    }
+}
+
+#[inline]
+pub(super) fn is_typed_place(view: View<'_>, of: Ranged<'_>, entry: &Entry) -> bool
+    requires { EntryIn (read of) entry.now }
+    ensures { IsTrue result ↔ IsTypedPlace (seen view) (read of) entry.now }
+{
+    Test { view, of }.is_typed_place(entry)
+}
+
+#[inline(always)]
+pub(super) fn is_typed(view: View<'_>, of: Ranged<'_>, statement: &Statement) -> bool
+    requires { StatementIn (read of) statement.now }
+    ensures { IsTrue result ↔ IsTypedStatement (seen view) (read of) statement.now }
+{
+    Test { view, of }.is_typed(statement)
+}
+
+pub(super) fn tables_in(view: View<'_>, of: Ranged<'_>, witness: Ty) -> Vec<Ty>
+    requires { HasType (read of) witness }
+    ensures value { result ≡ tables_in (seen view) (read of) witness }
+    ensures has { All (HasType (read of)) result }
+{
+    Test { view, of }.tables_in(witness)
+}
+
+fn receive_closures(
+    view: View<'_>,
+    inherited: usize,
+    local: &[Item],
+    bodies: &[(ItemId, Ranged<'_>)],
+) -> bool
+    ensures { IsTrue result ↔ All (IsReceived (seen view) inherited bodies.now) local.now }
+{
+    if local.is_empty() {
+        return true;
+    }
+    let by_id = Occurrences::new(ids_of(bodies));
+    for closure in local {
+        if !receive(view, inherited, closure, bodies, &by_id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn receive(
+    view: View<'_>,
+    inherited: usize,
+    closure: &Item,
+    bodies: &[(ItemId, Ranged<'_>)],
+    by_id: &Occurrences,
+) -> bool
+    requires { by_id.now ≡ map (λ it. it.0) bodies.now }
+    ensures { IsTrue result ↔ IsReceived (seen view) inherited bodies.now closure.now }
+{
+    let Some(id) = body_of(view, closure) else {
+        return true;
+    };
+    let mut next = by_id.first(id);
+    while let Some(position) = next {
+        if !suits(view, inherited, closure, &bodies[position]) {
+            return false;
+        }
+        next = by_id.after(position);
+    }
+    true
+}
+
+/// For an index of the bodies.
+pub fn ids_of(bodies: &[(ItemId, Ranged<'_>)]) -> Vec<ItemId>
+    ensures { result ≡ map (λ it. it.0) bodies.now }
+{
+    let mut ids = Vec::with_capacity(bodies.len());
+    for it in bodies {
+        ids.push(it.0);
+    }
+    ids
+}
+
+fn suits(view: View<'_>, inherited: usize, closure: &Item, it: &(ItemId, Ranged<'_>)) -> bool
+    ensures { IsTrue result ↔ Suits (seen view) inherited closure.now it.now }
+{
+    let test = Test { view, of: it.1 };
+    body_of(view, closure) != Some(it.0)
+        || inherited as u64 <= lifetime_count(closure) && test.receives(closure.id())
+}
+
+fn body_of(_view: View<'_>, item: &Item) -> Option<ItemId>
+    ensures { result ≡ body_of (seen _view) item.now }
+{
+    let ItemKind::Type(it) = item.kind() else {
+        return None;
+    };
+    match it.origin() {
+        Origin::Closure(id) | Origin::Opaque(id) => Some(id),
+        Origin::Written | Origin::Derived | Origin::Coroutine(_) => None,
+    }
+}
+
+/// A body, with the items that it sees.
+#[derive(Clone, Copy)]
+struct Test<'a> {
+    view: View<'a>,
+    of: Ranged<'a>,
+}
+
+impl<'a> Test<'a> {
+    #[inline]
+    fn scope(self) -> In<'a>
+        ensures view { result.view ≡ self.view }
+        ensures table { result.table.now ≡ (read self.of).table }
+        ensures generics { result.generics.now ≡ (read self.of).generics }
+    {
+        In::new(self.view, self.of.table(), self.of.generics())
+    }
+
+    fn is_well_typed(self) -> bool
+        requires { IsScope (seen self.view) (read self.of).table (read self.of).generics }
+        ensures { IsTrue result ↔ IsWellTyped (seen self.view) (read self.of) }
+    {
+        let (scope, parameters) = (self.scope(), self.of.generics().parameters().len() as u64);
+        scope.asks_plainly(parameters.saturating_sub(1))
+            && scope.are_declared(&self.of.function.tables().lifetimes)
+            && self.are_typed_places()
+            && self.are_typed_statements()
+    }
+
+    fn can_be_lowered(self, may_await: bool) -> bool
+        requires { IsScope (seen self.view) (read self.of).table (read self.of).generics }
+        ensures {
+            IsTrue result
+            ↔ IsWellTyped (seen self.view) (read self.of)
+              × IsScoped (seen self.view) (read self.of)
+              × CanStart (read self.of)
+              × IsStructured
+                  (seen self.view)
+                  (lang_of self.view)
+                  (read self.of)
+                  may_await
+        }
+    {
+        let (scope, parameters) = (self.scope(), self.of.generics().parameters().len() as u64);
+        scope.asks_plainly(parameters.saturating_sub(1))
+            && scope.are_declared(&self.of.function.tables().lifetimes)
+            && structure::passes(self.view, self.of, may_await, true)
+    }
+
+    fn receives(self, closure: ItemId) -> bool
+        ensures { IsTrue result ↔ Receives (seen self.view) closure (read self.of) }
+    {
+        if self.of.parameter_count() == 0 {
+            return false;
+        }
+        let (table, ty) = (
+            self.of.table(),
+            self.of.declaration(Variable::from_index(0)).ty,
+        );
+        if matches!(table.head_at(ty), Head::Named(id) if id == closure) {
+            return true;
+        }
+        match table.children_at(ty).first() {
+            Some(pointee) => matches!(table.head_at(*pointee), Head::Named(id) if id == closure),
+            None => false,
+        }
+    }
+
+    fn are_typed_statements(self) -> bool
+        ensures {
+            IsTrue result
+            ↔ All
+                (λ node.
+                  IsTypedStatement (seen self.view) (read self.of) node.statement)
+                (read self.of).tables.nodes
+        }
+    {
+        for index in 0..self.of.on_cancel().end().index() {
+            if !self.is_typed(&self.of.node(Point::from_index(index)).statement) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn is_typed(self, statement: &Statement) -> bool
+        requires { StatementIn (read self.of) statement.now }
+        ensures {
+            IsTrue result
+            ↔ IsTypedStatement (seen self.view) (read self.of) statement.now
+        }
+    {
+        let of = self.of;
+        match *statement {
+            Statement::Assign(variable, value) => self.gives(value, of.declaration(variable).ty),
+            Statement::Call(_, callee, operands) => {
+                self.accepts(of.callee(callee), of.operands(operands))
+            }
+            Statement::Replace(_, _, witness) | Statement::Drop(_, witness) => self.shows(witness),
+            Statement::Await(it, _) => self.shows(it.witness),
+            Statement::Note(note) => self.is_typed_note(note),
+            _ => true,
+        }
+    }
+
+    #[inline]
+    fn is_typed_note(self, note: Note) -> bool
+        requires { NoteIn (read self.of) note }
+        ensures { IsTrue result ↔ IsTypedNote (seen self.view) (read self.of) note }
+    {
+        match note {
+            Note::Requires(_, witness) => self.shows(witness),
+            Note::Freeze(holder, _) | Note::Reserve(holder, _) => {
+                let ty = self.of.declaration(holder).ty;
+                matches!(self.of.table().head_at(ty), Head::Reference(_)) || self.is_wide(ty)
+            }
+            _ => true,
+        }
+    }
+
+    #[inline(always)]
+    fn gives(self, value: Rvalue, ty: Ty) -> bool
+        requires { RvalueIn (read self.of) value × HasType (read self.of) ty }
+        ensures { IsTrue result ↔ Gives (seen self.view) (read self.of) value ty }
+    {
+        let (of, table) = (self.of, self.of.table());
+        match value {
+            Rvalue::Borrow(..) => matches!(table.head_at(ty), Head::Reference(_)),
+            Rvalue::Reborrow(place) => self.is_wide(ty) && self.is_wide(of.places().ty(place)),
+            // A type that has the last of them has the others too.
+            Rvalue::Construct(variant, fields) => match of.operands(fields).len().checked_sub(1) {
+                Some(last) => self.has_field(variant, last, ty),
+                None => true,
+            },
+            Rvalue::ToTable(witness, markers) => self.makes_table(witness, of.types(markers), ty),
+            Rvalue::ToPointer(callee) => {
+                let count = table.children_at(ty).len().saturating_sub(1);
+                self.takes(count, ty) && self.is_static(of.callee(callee), count)
+            }
+            _ => true,
+        }
+    }
+
+    fn makes_table(self, witness: Ty, markers: &[Ty], ty: Ty) -> bool
+        requires {
+            HasType (read self.of) witness
+            × All (HasType (read self.of)) markers.now
+            × HasType (read self.of) ty
+        }
+        ensures {
+            IsTrue result
+            ↔ IsDynAt
+                (seen self.view)
+                (read self.of)
+                1
+                (ShowEach
+                  (seen self.view)
+                  (read self.of)
+                  (tables_in (seen self.view) (read self.of) witness ++ markers.now))
+                ty
+        }
+    {
+        let Some(object) = self.dyn_at(1, ty) else {
+            return false;
+        };
+        let mut witnesses = self.tables_in(witness);
+        witnesses.extend_from_slice(markers);
+        self.show_each(&witnesses, self.of.table().children_at(object))
+    }
+
+    fn show_each(self, witnesses: &[Ty], bounds: &[Ty]) -> bool
+        requires { All (HasType (read self.of)) witnesses.now }
+        ensures {
+            IsTrue result
+            ↔ ShowEach (seen self.view) (read self.of) witnesses.now bounds.now
+        }
+    {
+        self.all_show(witnesses) && self.are_shown(witnesses, bounds)
+    }
+
+    fn tables_in(self, witness: Ty) -> Vec<Ty>
+        requires { HasType (read self.of) witness }
+        ensures value {
+            result ≡ tables_in (seen self.view) (read self.of) witness
+        }
+        ensures has { All (HasType (read self.of)) result }
+    {
+        let table = self.of.table();
+        if !matches!(table.head_at(witness), Head::DynTable) {
+            return vec![witness];
+        }
+        match table.children_at(witness).split_first() {
+            Some((_, rest)) => rest.to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    fn all_show(self, witnesses: &[Ty]) -> bool
+        requires { All (HasType (read self.of)) witnesses.now }
+        ensures {
+            IsTrue result ↔ All (Shows (seen self.view) (read self.of)) witnesses.now
+        }
+    {
+        for it in witnesses {
+            if !self.shows(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_shown(self, witnesses: &[Ty], bounds: &[Ty]) -> bool
+        requires { All (HasType (read self.of)) witnesses.now }
+        ensures {
+            IsTrue result
+            ↔ All (IsShown (seen self.view) (read self.of) witnesses.now) bounds.now
+        }
+    {
+        for bound in bounds {
+            if !self.any_shows(witnesses, *bound) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn any_shows(self, witnesses: &[Ty], bound: Ty) -> bool
+        requires { All (HasType (read self.of)) witnesses.now }
+        ensures {
+            IsTrue result ↔ IsShown (seen self.view) (read self.of) witnesses.now bound
+        }
+    {
+        let wanted = trait_in(self.of.table(), bound);
+        for it in witnesses {
+            if self.scope().shows(*it) == wanted {
+                return true;
+            }
+        }
+        false
+    }
+}

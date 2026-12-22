@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which pairs of accesses race. Both threads have seen the block's allocation, and nothing since.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use Request, atomic, atomic_store, fence, plain, wait, wake
+from RattleLanguage.Bytes use number_bytes
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, map_pages, store
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMachine.History use empty_history
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMemory.Memory use pointer_into
+from RattleMemory.Result use Result, done, undefined, ◌>>=◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev Access : Type 0
+Access = (thread : ℕ) → World → Result World
+
+abbrev doing : (request : Request) → RequestChoice request → Access
+doing request choice me w = perform x86_64 me request choice w >>= λ reply. done reply.1
+
+abbrev p : Pointer
+p = pointer_into 0 4096
+
+abbrev writes : Access
+writes = doing (plain (store p 8 8 (number_bytes little_endian 8 1 no_provenance))) tt
+
+abbrev reads : Access
+reads = doing (plain (load p 4 4)) tt
+
+abbrev stores : (size : ℕ) → Access
+stores size =
+    doing
+      (atomic acquire_release (atomic_store (number_bytes little_endian size 1 no_provenance)) p
+        size)
+      0
+
+abbrev frees : Access
+frees = doing (plain (free_stack p 8)) tt
+
+abbrev at_first : Result World
+at_first = done (record { memory = []; history = empty_history; sleepers = []; trace = [] })
+
+abbrev shared_local : Result World
+shared_local =
+    at_first
+    >>= doing (plain (allocate_stack 8 8)) 4096 0
+    >>= writes 0
+    >>= doing fence tt 0
+    >>= doing fence tt 1
+
+abbrev races : (first second : Access) → Option Bool
+races first second = elim (shared_local >>= first 1 >>= second 0) [
+  | undefined ↦ some true
+  | done _ ↦ some false
+  | _ ↦ none
+]
+
+these_race :
+    [ races writes writes, races writes reads, races reads writes, races (stores 4) reads,
+      races (stores 4) (stores 8), races reads frees, races writes (doing (wait p 0 false) 0) ]
+    ≡ [ some true, some true, some true, some true, some true, some true, some true ]
+these_race = refl
+
+these_do_not :
+    [ races reads reads, races (stores 4) (stores 4), races (λ _. done) frees ]
+    ≡ [ some false, some false, some false ]
+these_do_not = refl
+
+-- ---- A thread that hasn't seen the allocation, and a wake
+
+abbrev races_with : (allocation : Access) → Bool
+races_with allocation = elim (at_first >>= allocation 0 >>= writes 1) [
+  | undefined ↦ true
+  | _ ↦ false
+]
+
+an_unseen_allocation_races :
+    [ races_with (doing (plain (allocate_stack 8 8)) 4096),
+      races_with (doing (plain (map_pages 4096)) (some 4096)) ]
+    ≡ [ true, true ]
+an_unseen_allocation_races = refl
+
+a_wake_of_one_leaves_the_other :
+    let waits = doing (wait p 1 false) 0 in
+    elim (shared_local >>= waits 0 >>= waits 1 >>= doing (wake 4096 (some 1)) (λ _. 0) 2) [
+        | done world ↦ length world.sleepers
+        | _ ↦ 0
+      ]
+    ≡ 1
+a_wake_of_one_leaves_the_other = refl

@@ -1,0 +1,654 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Selects an instruction or a few for each operation.
+
+ghost { from Rattle.flat.specs.Internal.Fine use HasPart };
+ghost {
+  from Rattle.flat.specs.Internal.Writing.Effects use
+    CanBeMade, CanKeep, Compares, Computes, IsTarget, PutsAway, Writes, is_calculated
+};
+ghost {
+  from Rattle.flat.specs.Internal.Writing.Emitting use
+    CatchesUpFor, IsFirstMark, IsGiven, IsGivenIn, IsReady, IsShort, IsSized, Operates, SameButCode,
+    SameTables, Turned, setup_of, walking
+};
+ghost {
+  from Rattle.flat.specs.Internal.Writing.Ranges use
+    CanTurn, CanWrite, HasOperands, HasSmallFrame, HasSymbol, ReloadsExist
+};
+ghost { from Rattle.flat.specs.Internal.Writing.Vectors use gives_vector };
+ghost { from Rattle.flat.specs.Placed use IsPlaced };
+ghost { from Rattle.flat.specs.Swept use kept, life_at, swept };
+ghost { from Rattle.flat.specs.Types.SweepSweeper use Sweeper };
+ghost { from Rattle.flat.specs.View use HasSymbols, program_of };
+ghost { from Rattle.flat.specs.Written use IsChosenFor, IsClear };
+ghost { from Rattle.flat.types use builder-Builder as Builder };
+ghost { from Rattle.flat_ir.specs.Program use IsShaped, Program, is_loop, is_silent, symbol_at };
+ghost { from Rattle.flat_ir.types use Kind as Kinds };
+ghost { from Rattle.flat_machine.specs.Allocated use is_incoming };
+ghost { from Rattle.flat_machine.specs.Live use goes_on, returns_here };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleTables.Table use IsIn };
+
+mod accesses;
+mod choosing;
+mod floats;
+pub mod frame;
+mod moves;
+mod places;
+mod pointers;
+mod products;
+mod tables;
+mod turns;
+mod vectors;
+mod words;
+
+use crate::allocate::Allocator;
+use crate::builder::Builder;
+use crate::encode::floats::store_vector;
+use crate::encode::{ALWAYS, Encoder, control, memory};
+use crate::sweep::{NO_REGISTER, Sweeper};
+use crate::table::Table;
+use flat_ir::*;
+use frame::Frame;
+use object::Symbol;
+use places::{fetch, home, lend, life, place, store};
+
+#[derive(Clone, Copy)]
+pub enum Place {
+    Register(u8),
+    Slot(u32),
+    Constant(u64),
+    /// The address of this place in the frame.
+    Frame(u32),
+}
+
+#[derive(Drop)]
+pub struct Emitter<'a> {
+    pub b: &'a Builder,
+    pub s: &'a Sweeper,
+    pub a: &'a Allocator,
+    pub out: &'a mut Encoder,
+    /// Moves into registers that are to be made all at once.
+    pub moves: &'a mut Table<(u8, Place)>,
+    /// How many operations there are.
+    pub count: u32,
+    pub frame: Frame,
+    /// The first of the reloaded lives that may not have ended.
+    pub oldest: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Walk {
+    is_reached: bool,
+    /// The call whose words are yet to be put away, `NONE` for the start, or zero.
+    call: u32,
+    /// The values whose product has its low half in `rax`. The first is `ANY` if there are none. If
+    /// the second is `NONE`, `rax` has the first itself.
+    left: Value,
+    right: Value,
+}
+
+#[inline(always)]
+#[total]
+fn walking(is_reached: bool, call: u32) -> Walk
+    ensures { result ≡ walking is_reached call }
+{
+    Walk {
+        is_reached,
+        call,
+        left: ANY,
+        right: ANY,
+    }
+}
+
+#[inline(always)]
+#[total]
+fn keeping(value: Value) -> Walk
+    ensures { result ≡ record (walking true 0) { left = value; right = 0xffffffff } }
+{
+    Walk {
+        is_reached: true,
+        call: 0,
+        left: value,
+        right: NONE,
+    }
+}
+
+#[inline(always)]
+#[total]
+fn is_held(value: Value, walk: Walk) -> bool
+    ensures { IsTrue result → ¬ (value ≡ 0) × (walk.left ≡ value) × (walk.right ≡ 0xffffffff) }
+{
+    walk.left != ANY && walk.left == value && walk.right == NONE
+}
+
+/// It has no code, and may come between a call and its words.
+#[inline(always)]
+fn is_silent(op: Op, end: u32) -> bool
+    ensures {
+        (b : Builder) (s : Sweeper) (position : ℕ)
+        → (life_at b s position).end ≡ end
+        → result ≡ is_silent (kept b s position op)
+    }
+{
+    if (op.kind as u8) < Kind::Symbol as u8 {
+        return true;
+    }
+    match op.kind {
+        Kind::Set => op.a == ANY,
+        Kind::EndLoop | Kind::Unreachable => false,
+        _ => end == 0,
+    }
+}
+
+#[inline(always)]
+fn binds(op: Op) -> bool
+    ensures { IsTrue result ↔ ((op.kind ≡ Kinds.Label) ⊎ (is_loop op.c op ≡ true)) }
+{
+    matches!(op.kind, Kind::Label | Kind::Loop)
+}
+
+/// Code is also written for what follows an `Unreachable`.
+#[inline(always)]
+fn falls(op: Op) -> bool
+    ensures { IsTrue result ↔ ((goes_on op ≡ true) ⊎ (op.kind ≡ Kinds.Unreachable)) }
+{
+    match op.kind {
+        Kind::Jump | Kind::Return => false,
+        Kind::Call => op.x != FOR_GOOD,
+        _ => true,
+    }
+}
+
+#[inline(always)]
+fn latest_call(op: Op, position: u32, call: u32) -> u32
+    ensures { result ≡ cond (returns_here op) position call }
+{
+    match op.kind {
+        Kind::Call if op.x != FOR_GOOD => position,
+        _ => call,
+    }
+}
+
+impl<'a> Emitter<'a> {
+    pub fn run<level l>(&mut self)
+    where
+        l >= 1,
+        logic l
+        requires given {
+            IsShaped (swept self.old.b.now self.old.s.now)
+            × IsPlaced self.old.b.now self.old.s.now self.old.a.now
+            × IsClear self.old.out.old
+            × (self.old.count ≡ length self.old.b.now.ops)
+            × ((self.old.frame.size ≡ 0) × (self.old.oldest ≡ 0))
+        }
+        requires symbols { HasSymbols self.old.b.now }
+        ensures same {
+            (self.new.b.now ≡ self.old.b.now)
+            × (self.new.s.now ≡ self.old.s.now)
+            × (self.new.a.now ≡ self.old.a.now)
+        }
+        ensures chooses {
+            IsShort self.new.out.old
+            → IsChosenFor self.old.b.now self.old.s.now self.old.a.now self.new.frame.size
+                self.new.out.old
+        }
+    {
+        self.moves.clear();
+        frame::prologue(self);
+        let first = turns::first_mark(self);
+        let mut walk = walking(true, NONE);
+        for position in 1..self.count {
+            walk = self.turn(position, walk, first);
+        }
+        if walk.is_reached || self.out.is_empty() {
+            control::trap(self.out);
+        }
+    }
+
+    #[inline(always)]
+    fn turn<level l>(&mut self, position: u32, walk: Walk, first: u64) -> Walk
+    where
+        l >= 1,
+        logic l
+        requires can { CanTurn self.old position walk }
+        requires marks { IsFirstMark self.old first }
+        ensures same { SameTables self.old self.new }
+        ensures turns {
+            (given : IsGiven self.old)
+            → IsSized self.old × (0 < position) × (position < self.old.count)
+            → IsReady (setup_of given) position self.old walk
+            → Turned (setup_of given) position self.old self.new walk result
+              × IsReady (setup_of given) (position + 1) self.new result
+        }
+    {
+        let op = lend(self.b, position);
+        if is_silent(*op, life(self, position).end) {
+            return walk;
+        } else if products::is_low_half(*op, walk.left, walk.right) {
+            products::low_half(self, *op, position);
+            return walking(true, 0);
+        } else if is_held(op.a, walk)
+            && pointers::is_through(*op)
+            && let Some(slot) = pointers::slot_of(self, *op, position)
+        {
+            return keeping(pointers::access(self, *op, position, slot, true));
+        }
+        let call = self.catch_up(*op, walk.call);
+
+        if binds(*op) {
+            let is_reached = walk.is_reached | (op.kind == Kind::Loop) | self.out.is_used(op.c);
+            self.out.bind(op.c);
+            return walking(is_reached, call);
+        } else if !walk.is_reached {
+            return walking(false, walk.call);
+        } else if op.kind == Kind::Branch
+            && op.d == STARTS_TABLE
+            && let Some(run) = tables::run_from(self, *op, position)
+        {
+            tables::write(self, *op, position, run);
+            return walking(false, call);
+        } else if op.kind == Kind::MultiplyHigh {
+            products::high_half(self, *op, position);
+            return Walk {
+                left: op.a,
+                right: op.b,
+                ..walking(true, 0)
+            };
+        } else if pointers::is_through(*op)
+            && let Some(slot) = pointers::slot_of(self, *op, position)
+        {
+            return keeping(pointers::access(self, *op, position, slot, false));
+        }
+        let label = turns::label_after(self, first, *op, position);
+        if label != NONE {
+            turns::mark(self, *op, position, label);
+            return walking(true, 0);
+        } else if let Some(head) = turns::head_for(self, first, *op, position) {
+            turns::turn(self, *op, position, head);
+            return walking(false, 0);
+        }
+
+        self.operation(op, position);
+        walking(falls(*op), latest_call(*op, position, call))
+    }
+
+    /// Gives the call whose words are still to be put away.
+    #[inline(always)]
+    fn catch_up<level l>(&mut self, op: Op, call: u32) -> u32
+    where
+        l >= 1,
+        logic l
+        requires reloads { ReloadsExist self.old.s.now self.old.a.now }
+        requires moves { ¬ (call ≡ 0) → CanBeMade self.old.moves.old }
+        ensures same { SameTables self.old self.new }
+        ensures call { result ≡ cond (is_incoming op) call 0 }
+        ensures catches_up { CatchesUpFor self.old self.new op call result }
+    {
+        if op.kind == Kind::Incoming {
+            return call;
+        } else if call != 0 {
+            moves::after_call(self, call);
+        }
+        0
+    }
+
+    fn operation<level l>(&mut self, op: &Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires names { CanWrite self.old position op.now }
+        requires frame { HasSmallFrame self.old }
+        requires reloads { ReloadsExist self.old.s.now self.old.a.now }
+        requires moves {
+            (op.now.kind ≡ Kinds.Call) ⊎ (op.now.kind ≡ Kinds.Return) → CanBeMade self.old.moves.old
+        }
+        ensures same { SameButCode self.old self.new }
+        ensures operates {
+            ¬ (op.now.kind ≡ Kinds.Label) × ¬ (is_loop op.now.c op.now ≡ true)
+            → Operates self.old self.new position op.now
+        }
+    {
+        match op.kind {
+            Kind::Get => moves::get(self, *op, position),
+            Kind::Set => moves::set(self, *op, position),
+            Kind::Incoming => moves::incoming(self, *op, position),
+            Kind::Outgoing => moves::outgoing(self, *op, position),
+            Kind::Store | Kind::Copy => self.write(op, position),
+            Kind::Select | Kind::FloatMulAdd | Kind::DivideLong | Kind::Carry => {
+                self.of_three(*op, position)
+            }
+            Kind::Atomic => self.sync(*op, position),
+            Kind::Barrier => self.wait(*op, position),
+            Kind::Call | Kind::Return => frame::leave(self, *op, position),
+            Kind::Jump => self.out.jump(ALWAYS, op.c),
+            Kind::Unreachable => self.stop(op, position),
+            Kind::Branch => {
+                let (first, second) = (place(self, op.a), place(self, op.b));
+                compare(self.out, self.b, *op, first, second);
+                self.out.jump(op.x, op.c);
+            }
+            _ if gives_vector(*op) => self.vector(*op, position),
+            kind if (kind as u8) < Kind::Store as u8 => self.value(op, position),
+            _ => {}
+        }
+    }
+
+    /// No run gets here, so the jump only ends the code that leads here.
+    fn stop<level l>(&mut self, _op: &Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        ensures same { SameButCode self.old self.new }
+        ensures operates {
+            _op.now.kind ≡ Kinds.Unreachable → Operates self.old self.new position _op.now
+        }
+    {
+        if position >= self.b.ops.len().saturating_sub(1) {
+            return;
+        }
+        let next = self.b.ops.lend(position + 1);
+        if next.kind == Kind::Label {
+            self.out.jump_from_rare(next.c);
+        }
+    }
+
+    fn write<level l>(&mut self, op: &Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires names { CanWrite self.old position op.now }
+        requires kind { (op.now.kind ≡ Kinds.Store) ⊎ (op.now.kind ≡ Kinds.Copy) }
+        ensures same { SameButCode self.old self.new }
+        ensures operates {
+            (op.now.kind ≡ Kinds.Store) ⊎ (op.now.kind ≡ Kinds.Copy)
+            → Operates self.old self.new position op.now
+        }
+    {
+        let (first, second) = (place(self, op.a), place(self, op.b));
+        if op.kind == Kind::Store {
+            let value = place(self, op.c);
+            if op.width == VECTOR_BYTES {
+                accesses::store_vector(self.out, *op, first, second, value);
+            } else {
+                accesses::store(self.out, *op, first, second, value);
+            }
+        } else {
+            accesses::copy(self.out, op.d, first, second);
+        }
+    }
+
+    fn sync<level l>(&mut self, op: Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires { CanWrite self.old position op × (op.kind ≡ Kinds.Atomic) }
+        ensures same { SameButCode self.old self.new }
+        ensures operates { op.kind ≡ Kinds.Atomic → Operates self.old self.new position op }
+    {
+        let (first, second, new) = (place(self, op.a), place(self, op.b), place(self, op.c));
+        let result = accesses::atomic(self.out, op, first, second, new);
+        let home = home(self, position);
+        keep(self.out, home, result);
+    }
+
+    fn wait<level l>(&mut self, op: Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        ensures same { SameButCode self.old self.new }
+        ensures operates { op.kind ≡ Kinds.Barrier → Operates self.old self.new position op }
+    {
+        if op.c == PAUSES {
+            control::pause(self.out);
+        }
+    }
+
+    fn value<level l>(&mut self, op: &Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires names { CanWrite self.old position op.now }
+        requires kind { (op.now.kind ≡ Kinds.Load) ⊎ (is_calculated op.now.kind ≡ true) }
+        requires narrow { gives_vector op.now ≡ false }
+        ensures same { SameButCode self.old self.new }
+        ensures operates { Operates self.old self.new position op.now }
+    {
+        let (first, second) = (place(self, op.a), place(self, op.b));
+        let home = home(self, position);
+        let to = target(home.0, op.class);
+        let result = if op.kind == Kind::Load {
+            accesses::load(self.out, *op, first, second, to);
+            to
+        } else {
+            calculate(self.out, self.b, *op, first, second, to)
+        };
+        keep(self.out, home, result);
+    }
+
+    fn of_three<level l>(&mut self, op: Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires names { CanWrite self.old position op }
+        requires kind {
+            (op.kind ≡ Kinds.Select)
+            ⊎ (op.kind ≡ Kinds.FloatMulAdd)
+            ⊎ (op.kind ≡ Kinds.DivideLong)
+            ⊎ (op.kind ≡ Kinds.Carry)
+        }
+        ensures same { SameButCode self.old self.new }
+        ensures operates { Operates self.old self.new position op }
+    {
+        if let Kind::FloatMulAdd = op.kind
+            && op.x != 0
+        {
+            return self.of_three_vectors(op, position);
+        }
+        let (first, second, third) = (place(self, op.a), place(self, op.b), place(self, op.c));
+        let home = home(self, position);
+        let to = target(home.0, op.class);
+        let result = match op.kind {
+            Kind::Select => choosing::select(self.out, op, first, second, third, to),
+            Kind::DivideLong => words::divide_long(self.out, first, second, third),
+            Kind::Carry => choosing::carry(self.out, first, second, third, to),
+            _ => floats::mul_add(self.out, op, first, second, third, to),
+        };
+        keep(self.out, home, result);
+    }
+
+    fn of_three_vectors<level l>(&mut self, op: Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires names { CanWrite self.old position op }
+        requires kind { (op.kind ≡ Kinds.FloatMulAdd) × ¬ (op.x ≡ 0) }
+        ensures same { SameButCode self.old self.new }
+        ensures operates { Operates self.old self.new position op }
+    {
+        let (first, second, third) = (place(self, op.a), place(self, op.b), place(self, op.c));
+        let home = home(self, position);
+        let to = target(home.0, op.class);
+        let result = vectors::mul_add(self.out, op, first, second, third, to);
+        vectors::assign(self.out, home, Place::Register(result), NONE);
+    }
+
+    fn vector<level l>(&mut self, op: Op, position: u32)
+    where
+        l >= 1,
+        logic l
+        requires { CanWrite self.old position op × (gives_vector op ≡ true) }
+        ensures same { SameButCode self.old self.new }
+        ensures operates { Operates self.old self.new position op }
+    {
+        let (first, second) = (place(self, op.a), place(self, op.b));
+        let home = home(self, position);
+        let mut to = if home.0 != NO_REGISTER { home.0 } else { XMM15 };
+        match op.kind {
+            Kind::Load => accesses::load_vector(self.out, op, first, second, to),
+            Kind::Lanes => to = vectors::lanes(self.out, op, first, second, to),
+            Kind::SetLane => to = vectors::set_half(self.out, op, first, second, to),
+            Kind::LanesBy => vectors::by_constant(self.out, op, first, to),
+            _ => vectors::broadcast(self.out, op.width, first, to),
+        }
+        vectors::assign(self.out, home, Place::Register(to), NONE);
+    }
+}
+
+/// The result's home, or the scratch register of its kind.
+#[inline(always)]
+#[total]
+fn target(home: u8, class: u8) -> u8
+    ensures { result ≡ cond (eqb home 255) (cond (eqb class 16) 31 0) home }
+{
+    if home != NO_REGISTER {
+        home
+    } else if class == FLOAT {
+        XMM15
+    } else {
+        RAX
+    }
+}
+
+#[inline(always)]
+fn gives_vector(op: Op) -> bool
+    ensures { result ≡ gives_vector op }
+{
+    match op.kind {
+        Kind::Lanes | Kind::LanesBy | Kind::Broadcast | Kind::SetLane => true,
+        Kind::Load => op.width == VECTOR_BYTES,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn compare<level l>(out: &mut Encoder, b: &Builder, op: Op, left: Place, right: Place)
+where
+    l >= 1,
+    logic l
+    requires { HasOperands b.now op }
+    ensures {
+        (program : Program)
+        → IsGivenIn program b.now op left right
+          × ((op.kind ≡ Kinds.Compare) ⊎ (op.kind ≡ Kinds.Branch))
+        → Writes out.old out.new (Compares program op left right)
+    }
+{
+    if b.op(op.a).class == FLOAT || b.op(op.b).class == FLOAT {
+        floats::compare(out, op.width, left, right);
+    } else {
+        words::compare(out, op.width, left, right);
+    }
+}
+
+/// Gives the register with the result.
+#[inline(always)]
+fn calculate<level l>(
+    out: &mut Encoder,
+    b: &Builder,
+    op: Op,
+    first: Place,
+    second: Place,
+    to: u8,
+) -> u8
+where
+    l >= 1,
+    logic l
+    requires names { HasOperands b.now op × HasSymbol b.now op }
+    requires kind { is_calculated op.kind ≡ true }
+    requires part { HasPart op }
+    ensures {
+        (program : Program)
+        → IsGivenIn program b.now op first second
+          × IsTarget program op to
+          × (is_calculated op.kind ≡ true)
+        → Writes out.old out.new (Computes program op first second to result)
+    }
+{
+    match op.kind {
+        Kind::Address => accesses::pointer(out, op, first, second, to),
+        Kind::Extend => words::extend(out, op, first, to),
+        Kind::Alu | Kind::Multiply => return words::binary(out, op, first, second, to),
+        _ => return rare(out, b, op, first, second, to),
+    }
+    to
+}
+
+fn rare<level l>(out: &mut Encoder, b: &Builder, op: Op, first: Place, second: Place, to: u8) -> u8
+where
+    l >= 1,
+    logic l
+    requires names { HasOperands b.now op × HasSymbol b.now op }
+    requires part { HasPart op }
+    requires kind {
+        (is_calculated op.kind ≡ true)
+        × ¬ IsIn op.kind [ Kinds.Address, Kinds.Extend, Kinds.Alu, Kinds.Multiply ]
+    }
+    ensures {
+        (program : Program)
+        → IsGivenIn program b.now op first second
+          × IsTarget program op to
+          × (is_calculated op.kind ≡ true)
+        → Writes out.old out.new (Computes program op first second to result)
+    }
+{
+    match op.kind {
+        Kind::Symbol => words::address_of(out, symbol(b, op.c), op.x != 0, to),
+        Kind::Shift if op.b == ANY => words::shift_by_constant(out, op, first, to),
+        Kind::Shift => words::shift_by_value(out, op, first, second, to),
+        Kind::MultiplyHigh => return words::multiply_high(out, op, first, second),
+        Kind::Divide => return words::divide(out, op, first, second),
+        Kind::Insert => {
+            let classes = (b.op(op.a).class, b.op(op.b).class);
+            return words::insert(out, op, classes, first, second, to);
+        }
+        Kind::Compare => {
+            compare(out, b, op, first, second);
+            words::from_flags(out, op.x, to);
+        }
+        Kind::FloatBinary => return floats::binary(out, op, first, second, to),
+        Kind::FloatUnary => floats::unary(out, op, first, to),
+        Kind::ToFloat => floats::from_bits(out, op.width, first, to),
+        Kind::FromFloat => floats::to_bits(out, op.width, first, to),
+        Kind::IntToFloat => floats::from_integer(out, op.width, first, to),
+        Kind::FloatToInt => floats::to_integer(out, op.width, first, to),
+        Kind::Count => words::count(out, op, first, to),
+        Kind::Rotate => words::rotate(out, op, first, to),
+        Kind::Signs => vectors::signs(out, op, first, to),
+        Kind::GetLane => vectors::get_half(out, op, first, to),
+        _ => unreachable!(),
+    }
+    to
+}
+
+#[inline(always)]
+fn symbol(b: &Builder, index: u32) -> Symbol
+    requires { index < length b.now.symbols }
+    ensures { result ≡ symbol_at (program_of b.now) index }
+{
+    b.symbols.item(index)
+}
+
+/// Puts a result in its home. A float is stored whole, since a whole load of half a store waits.
+#[inline(always)]
+fn keep<level l>(out: &mut Encoder, home: (u8, u32), from: u8)
+where
+    l >= 1,
+    logic l
+    ensures { CanKeep home from → Writes out.old out.new (PutsAway home from) }
+{
+    let (register, slot) = home;
+    if register != NO_REGISTER && register != from {
+        fetch(out, register, Place::Register(from));
+    }
+    if slot == NONE {
+        return;
+    }
+    if from >= XMM0 {
+        store_vector(out, memory(RSP, slot), from);
+    } else {
+        store(out, memory(RSP, slot), 8, Place::Register(from), RAX);
+    }
+}

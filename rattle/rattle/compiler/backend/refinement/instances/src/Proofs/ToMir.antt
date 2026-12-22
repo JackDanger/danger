@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With no instances, whatever this machine does, MIR's does.
+
+from Prim.Native.Nat use suc, zero, ℕ
+use RattleBehavior.Behavior as MirBehavior
+from RattleBehavior.Behavior use Behavior, HangingCalls, MayAsk
+use RattleBehavior.Budget as MirBudget
+from RattleBehavior.Budget use RuntimeConfig, usage_after
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Program use Program
+use RattleInstances.Behavior as OwnBehavior
+use RattleInstances.Budget as OwnBudget
+from RattleInstances.Declaring use plain, plain_source
+use RattleInstances.Fairness as OwnFairness
+use RattleInstances.Machine as OwnMachine
+use RattleInstances.Thread as OwnThread
+use RattleMachine.Fairness as MirFairness
+from RattleMachine.Fairness use MayHang
+use RattleMachine.Machine as MirMachine
+from RattleMachine.Machine use State
+use RattleMachine.Thread as MirThread
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from std.List use List
+from std.Logic use ∥∥₁_map
+from std.Path use ap₂, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ {program : Program} where
+  abbrev pub thread_step : {before after : Thread}
+      → OwnThread.ThreadStep (plain program) before after
+      → MirThread.ThreadStep program before after
+  thread_step (OwnThread.chooses arity next callers choice) =
+      MirThread.chooses arity next callers choice
+  thread_step (OwnThread.reserves room next callers) = MirThread.reserves room next callers
+  thread_step (OwnThread.calls invocation next callers) = MirThread.calls invocation next callers
+  thread_step (OwnThread.returns value caller callers) = MirThread.returns value caller callers
+
+  abbrev pub step_by :
+      {threads : List Thread} {world : World} {me : ThreadId} {thread : Thread} {after : State}
+      → OwnMachine.StepBy (plain program) threads world me thread after
+      → MirMachine.StepBy program threads world me thread after
+  step_by (OwnMachine.moves it) = MirMachine.moves (thread_step it)
+  step_by (OwnMachine.halts thread outcome ends) = MirMachine.halts thread outcome ends
+  step_by (OwnMachine.performs request next callers choice answer after is_done) =
+      MirMachine.performs request next callers choice answer after is_done
+  step_by (OwnMachine.violates request next callers choice fails) =
+      MirMachine.violates request next callers choice fails
+  step_by (OwnMachine.calls_platform name operands next callers junk it after is_done) =
+      MirMachine.calls_platform name operands next callers junk it after is_done
+  step_by (OwnMachine.misuses_platform name operands next callers junk fails) =
+      MirMachine.misuses_platform name operands next callers junk fails
+  step_by (OwnMachine.exhausts thread may) = MirMachine.exhausts thread may
+  step_by (OwnMachine.cleans_up value id o is_left) = MirMachine.cleans_up value id o is_left
+  step_by (OwnMachine.spawns invocation next callers) = MirMachine.spawns invocation next callers
+  step_by (OwnMachine.spawn_fails invocation next callers) =
+      MirMachine.spawn_fails invocation next callers
+
+  abbrev pub step : {before after : State}
+      → OwnMachine.Step (plain program) before after
+      → MirMachine.Step program before after
+  step (OwnMachine.schedules threads world me thread is_at is_awake it) =
+      MirMachine.schedules threads world me thread is_at is_awake (step_by it)
+  step (OwnMachine.wakes_up threads world id is_asleep) =
+      MirMachine.wakes_up threads world id is_asleep
+  step (OwnMachine.pauses state) = MirMachine.pauses state
+
+  pub steps : {first last : State}
+      → OwnMachine.Steps (plain program) first last
+      → MirMachine.Steps program first last
+  steps (OwnMachine.no_steps state) = MirMachine.no_steps state
+  steps (OwnMachine.first_step it rest) = MirMachine.first_step (step it) (steps rest)
+
+  same_mover : {before after : State} (it : OwnMachine.Step (plain program) before after)
+      → MirFairness.mover (step it) ≡ OwnFairness.mover it
+  same_mover (OwnMachine.pauses _) = refl
+  same_mover _ = refl
+
+  same_writes : {before after : State} (it : OwnMachine.Step (plain program) before after)
+      → MirFairness.missed_writes (step it) ≡ OwnFairness.missed_writes it
+  same_writes (OwnMachine.schedules _ _ _ _ _ _ (OwnMachine.moves _)) = refl
+  same_writes _ = refl
+
+  abbrev pub run : OwnFairness.Run (plain program) → MirFairness.Run program
+  run it = record { state = it.state; step = λ time. step (it.step time) }
+
+  pub is_fair : {may_hang : MayHang} {it : OwnFairness.Run (plain program)}
+      → OwnFairness.IsFair may_hang it
+      → MirFairness.IsFair may_hang (run it)
+  is_fair {it} fair = record {
+    to_threads = λ id now.
+        let (later, is_later, turn) = fair.to_threads id now in
+        (later, is_later, λ can. ((turn can).0, same_mover (it.step later) ∙ (turn can).1));
+    to_writes = λ now.
+        let (settled, sees) = fair.to_writes now in
+        (settled, λ time is_later. rw (same_writes (it.step time)) (sees time is_later));
+  }
+
+  same_usage : (config : RuntimeConfig) (it : OwnFairness.Run (plain program)) (time : ℕ)
+      → MirBudget.usage config (run it) time ≡ OwnBudget.usage config it time
+  same_usage _ _ zero = refl
+  same_usage config it (suc time) =
+      ap₂ (usage_after config) (same_mover (it.step time)) (same_usage config it time)
+
+mod _ (source : MirBehavior.Source) where
+  pub explanation : {may_hang : HangingCalls} {behavior : Behavior}
+      → OwnBehavior.Explanation (plain_source source) may_hang behavior
+      → MirBehavior.Explanation source may_hang behavior
+  explanation {behavior} it = record {
+    run = run {program = source.program} it.run;
+    starts = it.starts;
+    is_fair = is_fair {program = source.program} it.is_fair;
+    clock = it.clock;
+    never_goes_back = it.never_goes_back;
+    never_stops = it.never_stops;
+    explains = λ time.
+        let (shows, asks, maps, spawns) = it.explains time in
+        (shows,
+          subst⁻¹
+            (λ used.
+              MayAsk source.config (it.run.state (it.clock time)) used (behavior time).ledger.asked)
+            (same_usage {program = source.program} source.config it.run (it.clock time)) asks,
+          maps, spawns);
+  }
+
+  pub allows : {may_hang : HangingCalls} {behavior : Behavior}
+      → OwnBehavior.Allows (plain_source source) may_hang behavior
+      → MirBehavior.Allows source may_hang behavior
+  allows it = ∥∥₁_map it explanation
+
+  pub may_reach : {operation : Builtin}
+      → OwnBehavior.MayReach (plain_source source) operation
+      → MirBehavior.MayReach source operation
+  may_reach it = record {
+    first = it.first;
+    starts = it.starts;
+    threads = it.threads;
+    world = it.world;
+    steps = steps {program = source.program} it.steps;
+    id = it.id;
+    is_next = it.is_next;
+  }
+
+  -- Safety is of all runs, so it goes the other way.
+  pub was_safe : MirBehavior.IsSafe source → OwnBehavior.IsSafe (plain_source source)
+  was_safe safe outcome trace (first, starts, ends) =
+      safe outcome trace (first, starts, steps {program = source.program} ends)

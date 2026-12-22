@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The storages that take no stack, since nothing reads their pointer.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mir.specs.Meaning use place_of, ty_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.types use item-Entry as Entry-variants, ty-Ty as Ty
+from Rattle.o3_tracking.specs.Admitting use statement_is_closed
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Statement
+from RattleTables.Table use IsIn
+from native.Bool use leb
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some as Some
+from std.Path use ◌≡◌
+
+-- Statements without their bodies.
+abbrev pub Heads : Type 0
+Heads = List Statement
+
+-- None for a statement that names no local, or that the pass declines unread.
+abbrev pub own_head : Statement → Heads
+own_head (Mir.with_storage pointer ty _) = [ Mir.with_storage pointer ty Mir.skip ]
+own_head (Statement.cond condition _ _) = [ Statement.cond condition Mir.skip Mir.skip ]
+own_head (Mir.switch source _) = [ Mir.switch source (Mir.otherwise Mir.skip) ]
+own_head (Mir.assign local rvalue) = [ Mir.assign local rvalue ]
+own_head (Mir.store place source) = [ Mir.store place source ]
+own_head (Mir.vector local operation) = [ Mir.vector local operation ]
+own_head (Mir.bulk local operator sources) = [ Mir.bulk local operator sources ]
+own_head (Mir.call local name sources) = [ Mir.call local name sources ]
+own_head (Mir.return source) = [ Mir.return source ]
+own_head _ = []
+
+abbrev mutual
+  pub body_heads : Body → Heads
+  body_heads Mir.skip = []
+  body_heads (Mir.◌⨾◌ first rest) = statement_heads first ++ body_heads rest
+
+  pub statement_heads : Statement → Heads
+  statement_heads (Mir.with_storage pointer ty body) =
+      Mir.with_storage pointer ty Mir.skip ∷ body_heads body
+  statement_heads (Statement.cond condition on_true on_false) =
+      Statement.cond condition Mir.skip Mir.skip ∷ body_heads on_true ++ body_heads on_false
+  statement_heads (Mir.switch source arms) =
+      Mir.switch source (Mir.otherwise Mir.skip) ∷ arms_heads arms
+  statement_heads (Mir.block body) = body_heads body
+  statement_heads (Mir.loop body) = body_heads body
+  statement_heads other = own_head other
+
+  pub arms_heads : Arms → Heads
+  arms_heads (Mir.arm _ body rest) = body_heads body ++ arms_heads rest
+  arms_heads (Mir.otherwise body) = body_heads body
+
+-- A coroutine starts by loading its tag.
+abbrev pub entry_heads : Entry → Heads
+entry_heads Entry-variants.Start = []
+entry_heads (Entry-variants.Resume tag local _) = [ Mir.assign local (Mir.load (place_of tag)) ]
+
+abbrev pub function_heads : Entry → Body → Heads
+function_heads entry body = entry_heads entry ++ body_heads body
+
+-- Its alignment divides the shadow of a byte.
+pub record CanHide (layouts : Layouts) (ty : Mir.Ty) : Type 0 where
+  pub written : Ty
+  pub shape : ShapeId
+  pub is_written : ty_of written ≡ ty
+  pub has_shape : (answers_of layouts).shape written ≡ Some shape
+  pub divides : 2 ^ 15 % ((answers_of layouts).layout shape).align ≡ 0
+
+-- It names only the first locals.
+abbrev pub NamesBelow : (count : ℕ) → Statement → Type 0
+NamesBelow count head = statement_is_closed (leb count) head ≡ true
+
+abbrev pub AllowsHiding : Layouts → (unread : List Bool) → Statement → Type 0
+AllowsHiding layouts unread (Mir.with_storage pointer ty _) =
+    get_or unread pointer false ≡ true → CanHide layouts ty
+AllowsHiding _ unread head =
+    NamesBelow (length unread) head
+    → statement_is_closed (λ local. get_or unread local false) head ≡ true
+
+pub record AreHideable (layouts : Layouts) (unread : List Bool) (heads : Heads) : Type 0 where
+  pub each : (head : Statement) → IsIn head heads → AllowsHiding layouts unread head
+
+-- ## The search
+
+pub record MarksMore (old new : List Bool) : Type 0 where
+  pub size : length new ≡ length old
+  pub stays : (local : ℕ) → get_or old local false ≡ true → get_or new local false ≡ true
+
+abbrev pub Test : Type 0
+Test = (is_left_out : ℕ → Bool) → Bool
+
+-- The test passes if no marked local is left out.
+abbrev pub PassesOnce : (named : List Bool) → Test → Type 0
+PassesOnce named test =
+    (is_left_out : ℕ → Bool)
+    → ((local : ℕ) → get_or named local false ≡ true → is_left_out local ≡ false)
+    → test is_left_out ≡ true
+
+pub record MarksNamed (old new : List Bool) (test : Test) : Type 0 where
+  pub more : MarksMore old new
+  pub passes : PassesOnce new test
+
+-- A storage doesn't read its pointer, and the pass declines a witness's constant unread.
+abbrev pub reads_closed : (is_left_out : ℕ → Bool) → Statement → Bool
+reads_closed _ (Mir.with_storage _ _ _) = true
+reads_closed _ (Mir.read_constant _ _ _ _) = true
+reads_closed is_left_out other = statement_is_closed is_left_out other
+
+-- The pass declines a statement that names a local which the function lacks.
+pub record MarksKnown (old new : List Bool) (statement : Statement) : Type 0 where
+  pub more : MarksMore old new
+  pub passes :
+      NamesBelow (length old) statement
+      → PassesOnce new λ is_left_out. reads_closed is_left_out statement
+
+-- The locals that some statement names, and those whose storage can't be hidden.
+pub record Marked : Type 0 where
+  pub named : List Bool
+  pub shown : List Bool
+
+abbrev pub marked : (named shown : List Bool) → Marked
+marked named shown = record { named = named; shown = shown }
+
+abbrev pub IsMarked : Layouts → Marked → Statement → Type 0
+IsMarked layouts it (Mir.with_storage pointer ty _) =
+    pointer < length it.shown → CanHide layouts ty ⊎ (get_or it.shown pointer false ≡ true)
+IsMarked _ it head =
+    NamesBelow (length it.named) head
+    → PassesOnce it.named λ is_left_out. statement_is_closed is_left_out head
+
+pub record Marks (layouts : Layouts) (heads : Heads) (old new : Marked) : Type 0 where
+  pub named : MarksMore old.named new.named
+  pub shown : MarksMore old.shown new.shown
+  pub marks : (head : Statement) → IsIn head heads → IsMarked layouts new head
+
+-- The first locals have their answer, and none that is marked is unread.
+pub record AreAnswered (flags unread : List Bool) : Type 0 where
+  pub each : (local : ℕ) → get_or unread local false ≡ true → get_or flags local false ≡ false

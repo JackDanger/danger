@@ -1,0 +1,719 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lines for each operation on floats do.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, Compares, Computes, Fetches, IsGiven, IsTarget, Reaches, Spares, Symbols, Yields,
+    operand_for, scratch, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsSize, IsXmm, float_arithmetic, float_of, float_operation, instruction, mem_of, rm_of, size_of,
+    vexed, xm_of, xmm
+from Rattle.flat.specs.Internal.Writing.Moving use Holds, Offers, holder, offered
+from Rattle.flat.specs.Lemmas.Writing.Effects.FloatValues use
+    compares_alike, computes_alike, converts_alike, cut_size, is_apart, is_arithmetic,
+    is_conversion, lane, lane_bytes, lane_is_short, low_of_vector, low_size, merged, other_is_short,
+    rounds_alike, truncates_alike
+from Rattle.flat.specs.Lemmas.Writing.Lines.Floating use
+    FindsFloat, clears, compares_floats, computes_apart, computes_float, converts, gives_bits,
+    gives_integer, loads_float, takes_bits, takes_integer, vector
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use finds_float, finds_word
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    AreAmong, float_register, reaches_less, reaches_then, register_fits, slot_address, spares_less,
+    spares_then, spent_is_scratch, still_readable, word_kept, word_register
+from Rattle.flat.specs.Lemmas.Writing.Lines.Sides use
+    IsFloatPlace, IsWordPlace, allows_fewer, float_holder, float_is_moved, float_is_offered,
+    float_target, holder_is_not, is_float_place, is_on, is_word_place, loads_fewer, operand_fits,
+    suited_is_apart, word_is_apart, word_is_moved, word_is_offered, word_target
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use
+    after, fits_class, has_float, has_number, has_word, spells_low_part, spells_parts, spells_plain,
+    spells_unknown, spells_unless_blank
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    float_binary_result, float_to_int_result, float_unary_result, from_float_result,
+    int_to_float_result, to_float_result
+from Rattle.flat_ir.specs.Lemmas.Numbers use part_fits
+from Rattle.flat_ir.specs.Meaning use State, float, is_as, number, value, word
+from Rattle.flat_ir.specs.Operators use
+    float_operator_of, format_of, function_of, is_wide, x86_floats
+from Rattle.flat_ir.specs.Program use Placement, Program, op_at
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use overwrites_rdx
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Internal.Shows use Spells, register_word
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.flat_rules.specs.Lemmas.Words use no_digit_beyond
+from Rattle.machine.specs.Sizes use format
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Floats use arith
+from Rattle.mid.types use FloatOp
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use
+    Op-Type as Machine-Op, Xm, vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_select_theory.specs.Choices use sse
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if
+from RattleLemmas.Floats use convert
+from RattleLemmas.Memory use can_read
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Widths use Width, bits, w64
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.Nat use mod-mod, pow-le-pow_right
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `ANY` has no known byte.
+pub is_not_any : (program : Program) (placement : Placement) (now : State) (width index n : ℕ)
+    → float program placement now width index ≡ some n
+    → ¬ (index ≡ 0)
+is_not_any program placement now width index n found is_any =
+    by_test (eqb width 4) (λ four. grind_qf only (rw is_any at found, four))
+      λ other. grind_qf only (rw is_any at found, other)
+
+-- ## Operands and results
+
+-- The operand that an instruction is offered has the place's word.
+after_float_offer :
+    {place : Symbols} {core : Core} {first rest : List Line} {Then : Core → Type 0}
+    (index spare width : ℕ) (from : Place)
+    → IsXmm spare × IsFloatPlace index from × ¬ (index ≡ 0)
+    → Offers from spare first
+    → ((symbol : Symbol) → place symbol < 2 ^ 47) × IsWellFormed core × CanRead core from
+    → ((middle : Core)
+        → Spares [ spare ] core middle
+        → FindsFloat middle
+            (format (float_of width))
+            (xm_of (operand_for (offered from spare)))
+            (word_at core from)
+        → Reaches place rest middle Then)
+    → Reaches place (first ++ rest) core Then
+after_float_offer {place} {core} index spare width from (is_float, side, later) offers
+      (are_low, fits, reads) onward =
+    reaches_then (offers place core are_low fits reads) λ middle (spares, still, same).
+      onward middle (spares_less [ spare ] spares (spent_is_scratch from spare)) (
+        rw (← same (float_is_moved spare is_float index from side later)) (
+          finds_float middle (lane width) _ (lane_is_short width) spares.0.fits
+            (float_is_offered spare is_float index from side) still))
+
+mod _ (program : Program) (op : Op) (first second : Place) (to : ℕ) where
+  abbrev changed : List ℕ
+  changed = to ∷ scratch ++ cond (overwrites_rdx op) [ 2 ] []
+
+  pub may_change :
+      (register : ℕ) → (register ≡ to) ⊎ IsIn register scratch → AreAmong [ register ] changed
+  may_change _ either _ is = grind_qf only (either, is)
+
+  pub yields_float : {old new : Core} (result width bits : ℕ)
+      → IsXmm result × IsSize width × (op.class ≡ 16)
+      → Spares changed old new
+      → vector new result % 256 ^ width ≡ bits % 256 ^ width
+      → Yields program op first second to result (low_part width (plain bits) unknown) old new
+  yields_float {new = new} result width bits (is_float, is_size, class) spares same = record {
+    spares = spares;
+    spells =
+        spells_low_part width _ bits (plain bits) (spells_plain bits bits refl)
+          (rw (float_register new result is_float) (low_of_vector width is_size _ ∙ same));
+    fits = rw class (omega only (register_fits new result spares.0.fits));
+  }
+
+mod _ (program : Program) (op : Op) (first second : Place)
+    (given : IsGiven program op first second) where
+  -- ## Arithmetic
+
+  pub record IsBinary (to : ℕ) : Type 0 where
+    pub is_size : IsSize op.width
+    pub is_opcode : IsIn op.x [ 0x51, 0x58, 0x59, 0x5A, 0x5C, 0x5E ]
+    pub is_operator : IsIn op.x [ 0x58, 0x59, 0x5C, 0x5E ]
+    pub is_float : IsXmm to × ¬ (to ≡ 30)
+    pub class : op.class ≡ 16
+    pub left : IsFloatPlace op.a first
+    pub right : IsFloatPlace op.b second
+
+  pub is_binary : (to : ℕ) → op.kind ≡ Kind.FloatBinary → IsTarget program op to → IsBinary to
+  is_binary to kind is_target =
+      let sides = rw kind at given.has_right_sides in
+      let class : op.class ≡ 16 = grind_qf only sides in
+      record {
+        is_size = grind_qf only sides;
+        is_opcode = grind_qf only (rw kind at given.is_valid);
+        is_operator = grind_qf only (rw kind at given.is_valid);
+        is_float = float_target program op to is_target class;
+        class = class;
+        left =
+            is_float_place program given.any_is_zero op.a first given.has_first
+              (grind_qf only sides);
+        right =
+            is_float_place program given.any_is_zero op.b second given.has_second
+              (grind_qf only sides);
+      }
+
+  second_survives : (result : ℕ) (old new : Core)
+      → IsXmm result
+      → (second ≡ Place.Register result → first ≡ Place.Register result)
+      → Spares [ result ] old new
+      → register_word new result ≡ word_at old first
+      → word_at new second ≡ word_at old second
+  second_survives result old new is_float shares spares fetched = by_place second refl
+    where
+      by_place : (place : Place) → second ≡ place → word_at new place ≡ word_at old place
+      by_place (Place.Register own) is_it =
+          by_test (eqb own result)
+            (λ same.
+              let is_result : own ≡ result = grind_qf only same in
+              rw is_result (fetched ∙ ap (word_at old) (shares (rw is_result at is_it))))
+            λ other.
+              let apart = rw is_it at (suited_is_apart program op.b second given.has_second) in
+              word_kept spares (Place.Register own) (apart.0, grind_qf only other)
+      by_place (Place.Constant own) _ = refl
+      by_place place _ = word_kept spares place (grind_qf only is_float)
+
+  pub binary_computes : (to result : ℕ) (fetching offering : List Line)
+      → op.kind ≡ Kind.FloatBinary
+      → IsBinary to
+      → (result ≡ to) ⊎ (result ≡ 31)
+      → (second ≡ Place.Register result → first ≡ Place.Register result)
+      → Fetches result first fetching
+      → Offers second 30 offering
+      → Computes program op first second to result (
+          fetching
+          ++ offering
+          ++ [ instruction
+                (float_operation op.x op.width result (operand_for (offered second 30))) ])
+  binary_computes to result fetching offering kind facts which shares fetches offers =
+      let is_float : IsXmm result × ¬ (result ≡ 30) = omega only (which, facts.is_float) in
+      let own = may_change program op first second to result (grind_qf only which) in
+      let spare = may_change program op first second to 30 (inr grind_qf) in
+      (is_float.0.1, grind_qf only (is_float, facts.is_float),
+        λ symbol it placement now place core are_low fits (has_a, has_b, (_, _, found, _)).
+          after (float_operator_of op.x) _
+            (sym (float_binary_result program placement now symbol op kind) ∙ found)
+            λ operator is_operator found.
+              after (float program placement now op.width op.a) _ found λ left is_left found.
+                after (float program placement now op.width op.b) _ found λ right is_right found.
+                  let moved =
+                    float_is_moved result is_float.0 op.a first facts.left
+                      (is_not_any program placement now op.width op.a left is_left) in
+                  rw (append_assoc fetching offering,
+                      is_arithmetic op.width result _ op.x operator is_operator,
+                      ← some-injective _ it found)
+                    (reaches_then (fetches place core are_low fits has_a.can_read)
+                      λ one (spares, fetched).
+                        after_float_offer op.b 30 op.width second ((omega, omega), facts.right,
+                            is_not_any program placement now op.width op.b right is_right)
+                          offers (are_low, spares.0.fits,
+                            still_readable spares.0 (grind_qf only is_float) second has_b.can_read)
+                          λ two spared finds.
+                            reaches_less
+                              (computes_float place two spared.0.fits result is_float.0 _
+                                (float_of op.width) _ _ finds)
+                              λ new sets.
+                                let kept : register_word two result ≡ word_at core first =
+                                  spared.0.registers result is_float.0.1 (grind_qf only is_float)
+                                  ∙ fetched moved in
+                                let in_first : vector two result % 256 ^ op.width ≡ left =
+                                  sym (low_of_vector op.width facts.is_size _)
+                                  ∙ ap (λ n. n % 256 ^ op.width)
+                                      (sym (float_register two result is_float.0) ∙ kept)
+                                  ∙ sym (has_float has_a op.width left is_left).1 in
+                                let in_second : word_at one second % 256 ^ op.width ≡ right =
+                                  ap (λ n. n % 256 ^ op.width)
+                                    (second_survives result core one is_float.0 shares spares
+                                      (fetched moved))
+                                  ∙ sym (has_float has_b op.width right is_right).1 in
+                                yields_float program op first second to result op.width _
+                                  (is_float.0, facts.is_size, facts.class)
+                                  (spares_then (spares_then (spares_less _ spares own) spared spare)
+                                    sets.spares own)
+                                  (rw sets.has (
+                                    merged op.width facts.is_size _ _
+                                    ∙ rw (computes_alike op.width facts.is_size, in_first,
+                                        in_second)))))
+
+  pub apart_computes : (to own : ℕ) (offering : List Line)
+      → op.kind ≡ Kind.FloatBinary
+      → IsBinary to
+      → (first ≡ Place.Register own) × IsXmm own × ¬ (own ≡ 30)
+      → Offers second 30 offering
+      → Computes program op first second to to (
+          offering
+          ++ [ vexed (float_arithmetic op.x op.width to own (operand_for (offered second 30))) ])
+  apart_computes to own offering kind facts (held, is_own, apart) offers =
+      let is_float = facts.is_float in
+      let changes = may_change program op first second to to (inl refl) in
+      let spare = may_change program op first second to 30 (inr grind_qf) in
+      (is_float.0.1, grind_qf only is_float,
+        λ symbol it placement now place core are_low fits (has_a, has_b, (_, _, found, _)).
+          after (float_operator_of op.x) _
+            (sym (float_binary_result program placement now symbol op kind) ∙ found)
+            λ operator is_operator found.
+              after (float program placement now op.width op.a) _ found λ left is_left found.
+                after (float program placement now op.width op.b) _ found λ right is_right found.
+                  rw (is_apart op.width to _ own op.x operator is_operator,
+                      ← some-injective _ it found)
+                    (after_float_offer op.b 30 op.width second ((omega, omega), facts.right,
+                        is_not_any program placement now op.width op.b right is_right)
+                      offers (are_low, fits, has_b.can_read)
+                      λ two spared finds.
+                        reaches_less
+                          (computes_apart place two spared.0.fits to is_float.0 _
+                            (float_of op.width) own _ _ finds)
+                          λ new sets.
+                            let kept : register_word two own ≡ word_at core first =
+                              spared.0.registers own is_own.1 (grind_qf only apart)
+                              ∙ rw held refl in
+                            let in_first : vector two own % 256 ^ op.width ≡ left =
+                              sym (low_of_vector op.width facts.is_size _)
+                              ∙ ap (λ n. n % 256 ^ op.width)
+                                  (sym (float_register two own is_own) ∙ kept)
+                              ∙ sym (has_float has_a op.width left is_left).1 in
+                            let in_second : word_at core second % 256 ^ op.width ≡ right =
+                              sym (has_float has_b op.width right is_right).1 in
+                            yields_float program op first second to to op.width _
+                              (is_float.0, facts.is_size, facts.class)
+                              (spares_then (spares_less _ spared spare) sets.spares changes)
+                              (rw sets.has (
+                                merged op.width facts.is_size _ _
+                                ∙ rw
+                                    (computes_alike op.width facts.is_size, in_first, in_second)))))
+
+  -- ## One operand
+
+  -- `reads_float` and `gives_float` say the sides.
+  pub record IsUnary (reads_float gives_float : Bool) (to : ℕ) : Type 0 where
+    pub is_size : IsSize op.width
+    pub operand : cond reads_float (IsFloatPlace op.a first) (IsWordPlace first)
+    pub target : cond gives_float (IsXmm to × (op.class ≡ 16)) ((to < 16) × (op.class ≤ 8))
+
+  mod _ (to : ℕ) (is_target : IsTarget program op to) where
+    from_float : is_on program given.any_is_zero op.a true ≡ true → IsFloatPlace op.a first
+    from_float = is_float_place program given.any_is_zero op.a first given.has_first
+
+    from_word : is_on program given.any_is_zero op.a false ≡ true → IsWordPlace first
+    from_word = is_word_place program given.any_is_zero op.a first given.has_first
+
+    to_float : op.class ≡ 16 → IsXmm to × (op.class ≡ 16)
+    to_float class = ((float_target program op to is_target class).0, class)
+
+    to_word : op.class ≤ 8 → (to < 16) × (op.class ≤ 8)
+    to_word class = ((word_target program op to is_target class).0, class)
+
+    pub is_on_float : op.kind ≡ Kind.FloatUnary → IsUnary true true to
+    is_on_float kind =
+        let sides = rw kind at given.has_right_sides in
+        record {
+          is_size = grind_qf only sides;
+          operand = from_float (grind_qf only sides);
+          target = to_float (grind_qf only sides);
+        }
+
+    pub makes_float : (op.kind ≡ Kind.ToFloat) ⊎ (op.kind ≡ Kind.IntToFloat) → IsUnary false true to
+    makes_float kind =
+        let sides = given.has_right_sides in
+        record {
+          is_size = grind_qf only (kind, sides);
+          operand = from_word (grind_qf only (kind, sides));
+          target = to_float (grind_qf only (kind, sides));
+        }
+
+    pub makes_word :
+        (op.kind ≡ Kind.FromFloat) ⊎ (op.kind ≡ Kind.FloatToInt) → IsUnary true false to
+    makes_word kind =
+        let sides = given.has_right_sides in
+        record {
+          is_size = grind_qf only (kind, sides);
+          operand = from_float (grind_qf only (kind, sides));
+          target = to_word (grind_qf only (kind, sides));
+        }
+
+  mod _ (to : ℕ) (before : List Line) where
+    pub unary_computes :
+        op.kind ≡ Kind.FloatUnary
+        → IsUnary true true to
+        → Fetches to first before
+        → Computes program op first second to to (
+            before
+            ++ [ instruction (float_operation op.x op.width to (operand_for (Place.Register to))) ])
+    unary_computes kind facts fetches =
+        let (is_float, class) = facts.target in
+        let own = may_change program op first second to to (inl refl) in
+        (is_float.1, refl,
+          λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, _)).
+            after (float program placement now op.width op.a) _
+              (sym (float_unary_result program placement now symbol op kind) ∙ found)
+              λ n is_number found.
+                let moved =
+                  float_is_moved to is_float op.a first facts.operand
+                    (is_not_any program placement now op.width op.a n is_number) in
+                reaches_then (fetches place core are_low fits has_a.can_read)
+                  λ one (spares, fetched).
+                    let in_word : register_word one to % 256 ^ op.width ≡ n =
+                      ap (λ m. m % 256 ^ op.width) (fetched moved)
+                      ∙ sym (has_float has_a op.width n is_number).1 in
+                    let finds = λ (w : Width) (short : bits w < 65).
+                      finds_float one w (Place.Register to) short spares.0.fits
+                        (omega only is_float) tt in
+                    let own_place = operand_for (Place.Register to) in
+                    by_test (eqb op.x 0x5A)
+                      (λ is_cast.
+                        let opcode : op.x ≡ 0x5A = grind_qf only is_cast in
+                        let turned : IsSize (12 - op.width) = omega only facts.is_size in
+                        rw (← some-injective _ it (rw is_cast at found),
+                            ap (λ x. float_operation x op.width to own_place) opcode
+                              ∙ is_conversion op.width to own_place facts.is_size)
+                          (reaches_less
+                            (converts place one spares.0.fits to is_float (float_of (12 - op.width))
+                              _ (register_word one to) (finds _ (other_is_short (12 - op.width))))
+                            λ new sets.
+                              yields_float program op first second to to (12 - op.width)
+                                (convert (format_of (12 - op.width)) n) (is_float, turned, class)
+                                (spares_then (spares_less _ spares own) sets.spares own)
+                                (rw sets.has (
+                                  merged (12 - op.width) turned _ _
+                                  ∙ rw (converts_alike op.width _ facts.is_size, in_word)))))
+                      λ other.
+                        after (function_of op.x) _ (rw other at found) λ function is_function found.
+                          let operator = FloatOp.Of function in
+                          let in_vector : vector one to % 256 ^ op.width ≡ n =
+                            sym (low_of_vector op.width facts.is_size _)
+                            ∙ rw (← float_register one to is_float) in_word in
+                          rw (← some-injective _ it found, other, is_function)
+                            (reaches_less
+                              (computes_float place one spares.0.fits to is_float (sse operator)
+                                (float_of op.width) _ (register_word one to)
+                                (finds (lane op.width) (lane_is_short op.width)))
+                              λ new sets.
+                                yields_float program op first second to to op.width
+                                  (arith x86_floats operator (format_of op.width) n n)
+                                  (is_float, facts.is_size, class)
+                                  (spares_then (spares_less _ spares own) sets.spares own)
+                                  (rw sets.has (
+                                    merged op.width facts.is_size _ _
+                                    ∙ ap (λ m. m % 256 ^ op.width)
+                                        (computes_alike op.width facts.is_size operator
+                                            (vector one to) (register_word one to)
+                                          ∙ rw (in_vector, in_word))))))
+
+    -- What is left once the word's low bytes are in the vector.
+    takes_word : (last : List Line)
+        → op.kind ≡ Kind.ToFloat
+        → IsUnary false true to
+        → Offers first 0 before
+        → ((place : Symbols) (core : Core)
+            → IsWellFormed core
+            → CanRead core (offered first 0)
+            → Reaches place last core λ new.
+              Spares [ to ] core new
+              × (vector new to % 256 ^ op.width ≡ word_at core (offered first 0) % 256 ^ op.width))
+        → Computes program op first second to to (before ++ last)
+    takes_word _ kind facts offers takes =
+        let (is_float, class) = facts.target in
+        (is_float.1, refl,
+          λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, _)).
+            after (only_if (is_wide op.width) tt) _
+              (sym (to_float_result program placement now symbol op kind) ∙ found)
+              λ _ _ found. after (word program placement now op.a) _ found λ own is_word found.
+                rw (← some-injective _ it found) (
+                  reaches_then (offers place core are_low fits has_a.can_read)
+                    λ one (spares, reads, same).
+                      reaches_less (takes place one spares.0.fits reads) λ new (spared, taken).
+                        record {
+                          spares =
+                              spares_then
+                                (spares_less _ (spares_less [ 0 ] spares (spent_is_scratch first 0))
+                                  (may_change program op first second to 0 (inr grind_qf)))
+                                spared (may_change program op first second to to (inl refl));
+                          spells = spells_low_part op.width _ _ own (has_word has_a own is_word).0 (
+                              rw (float_register new to is_float,
+                                  ← same (word_is_moved 0 omega first))
+                                (low_of_vector op.width facts.is_size _ ∙ taken));
+                          fits = rw class (omega only (register_fits new to spared.0.fits));
+                        }))
+
+    pub moves_bits : (from : ℕ)
+        → op.kind ≡ Kind.ToFloat
+        → IsUnary false true to
+        → Offers first 0 before
+        → (offered first 0 ≡ Place.Register from) × (from < 16)
+        → Computes program op first second to to (
+            before
+            ++ [ instruction (Machine-Op.ToXmm (size_of op.width) (xmm to) (register from)) ])
+    moves_bits from kind facts offers (is_there, is_word) =
+        takes_word _ kind facts offers λ place core fits _.
+          reaches_less (takes_bits place core fits to facts.target.0 (size_of op.width) from)
+            λ _ sets. (sets.spares,
+              rw (sets.has, is_there, word_register core from is_word)
+                (low_size op.width facts.is_size _))
+
+    pub loads_bits : (offset : ℕ)
+        → op.kind ≡ Kind.ToFloat
+        → IsUnary false true to
+        → Offers first 0 before
+        → first ≡ Place.Slot offset
+        → Computes program op first second to to (
+            before
+            ++ [ instruction (
+                  Machine-Op.FloatLoad
+                    (float_of op.width)
+                    (xmm to)
+                    (mem_of (operand_for (Place.Slot offset)))) ])
+    loads_bits offset kind facts offers is_slot =
+        takes_word _ kind facts offers λ place core fits reads.
+          let (near, (low, may)) = rw is_slot at reads in
+          let at = slot_address core offset near (omega only low) in
+          let short : op.width ≤ 8 = omega only facts.is_size in
+          reaches_less
+            (loads_float place core fits to facts.target.0 (float_of op.width) _ (
+              rw (lane_bytes op.width facts.is_size, at)
+                (allows_fewer can_read core.perm 8 op.width _ short may)))
+            λ _ sets. (sets.spares,
+              rw (sets.has, is_slot, lane_bytes op.width facts.is_size, at)
+                (loads_fewer core.mem fits.2 8 op.width _ short))
+
+    pub gives_word :
+        op.kind ≡ Kind.FromFloat
+        → IsUnary true false to
+        → Holds first 31 before
+        → Computes program op first second to to (
+            before
+            ++ [ instruction
+                  (Machine-Op.FromXmm (size_of op.width) (register to) (xmm (holder first 31))) ])
+    gives_word kind facts holds =
+        let from = holder first 31 in
+        let is_float = float_holder 31 (omega, omega) op.a first facts.operand in
+        let wide : op.width ≤ op.class = grind_qf only (rw kind at given.has_true_class) in
+        (omega only facts.target, refl,
+          λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, _)).
+            after (only_if (is_wide op.width && is_as program placement true op.a) tt) _
+              (sym (from_float_result program placement now symbol op kind) ∙ found)
+              λ _ _ found. after (value program placement now op.a) _ found λ own is_value found.
+                rw (← some-injective _ it found) (
+                  reaches_then (holds place core are_low fits has_a.can_read) λ one (spares, held).
+                    let spells : Spells (register_word one from) own =
+                      by_test (eqb op.a 0)
+                        (λ is_any.
+                          rw (← some-injective unknown own (rw is_any at is_value))
+                            (spells_unknown _))
+                        λ later.
+                          rw
+                            (held (
+                              float_is_moved 31 (omega, omega) op.a first facts.operand
+                                (grind_qf only later)))
+                            (has_a.spells own is_value).0 in
+                    reaches_less
+                      (gives_bits place one spares.0.fits to facts.target.0 (size_of op.width) from)
+                      λ new sets.
+                        let low = vector one from % 256 ^ op.width in
+                        let has : register_word new to ≡ low =
+                          sets.has ∙ cut_size op.width facts.is_size _ in
+                        let small : low < 256 ^ op.width =
+                          part_fits op.width (omega only facts.is_size) _ in
+                        record {
+                          spares =
+                              spares_then
+                                (spares_less _
+                                  (spares_less [ 31 ] spares (spent_is_scratch first 31))
+                                  (may_change program op first second to 31 (inr grind_qf)))
+                                sets.spares (may_change program op first second to to (inl refl));
+                          spells = rw has (
+                              spells_unless_blank op.width low own _ (
+                                spells_parts op.width low _ 0 own (plain 0) (spells,
+                                    rw (float_register one from is_float)
+                                      (mod-mod _ _ ∙ sym (low_of_vector op.width facts.is_size _)))
+                                  (spells_plain 0 0 refl,
+                                    λ i late _.
+                                      no_digit_beyond op.width low i small late
+                                      ∙ sym (no_digit_beyond 0 0 i omega omega))));
+                          fits = rw has (omega only (small, pow-le-pow_right {n = 256} omega wide));
+                        }))
+
+    abbrev IsCleared : (old new : Core) → Type 0
+    IsCleared old new =
+        Spares (changed program op first second to) old new
+        × CanRead new (offered first 0)
+        × (word_at new (offered first 0) ≡ word_at old first)
+
+    pub rounds :
+        op.kind ≡ Kind.IntToFloat
+        → IsUnary false true to
+        → Offers first 0 before
+        → Computes program op first second to to (
+            before
+            ++ [ instruction (
+                  Machine-Op.Vector
+                    (Whole.Packed PackedOp.Xorps)
+                    (xmm to)
+                    (xmm to)
+                    (Xm.Xmm (xmm to))) ]
+            ++ [ instruction (
+                  Machine-Op.IntToFloat
+                    (float_of op.width)
+                    Size.S64
+                    (xmm to)
+                    (xmm to)
+                    (rm_of (operand_for (offered first 0)))) ])
+    rounds kind facts offers =
+        let (is_float, class) = facts.target in
+        let own = may_change program op first second to to (inl refl) in
+        let from = offered first 0 in
+        let is_word = word_is_offered 0 omega first facts.operand in
+        (is_float.1, refl,
+          λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, _)).
+            after (only_if (is_wide op.width) tt) _
+              (sym (int_to_float_result program placement now symbol op kind) ∙ found)
+              λ _ _ found. after (number program placement now 8 op.a) _ found λ n is_number found.
+                rw (← some-injective _ it found) (
+                  reaches_then
+                    (reaches_then (offers place core are_low fits has_a.can_read)
+                      λ one (spares, reads, same).
+                        reaches_less {Then = IsCleared core}
+                          (clears place one spares.0.fits to is_float)
+                          λ two cleared.
+                            (spares_then
+                                (spares_less _ (spares_less [ 0 ] spares (spent_is_scratch first 0))
+                                  (may_change program op first second to 0 (inr grind_qf)))
+                                cleared own,
+                              still_readable cleared.0 (grind_qf only is_float) from reads,
+                              word_kept cleared from (word_is_apart to is_float from is_word)
+                                ∙ same (word_is_moved 0 omega first)))
+                    λ two (spares, reads, same).
+                      let fits_word = operand_fits two from spares.0.fits is_word in
+                      let is_it : word_at two from ≡ n =
+                        omega only (fits_word, same, has_number has_a 8 n omega is_number) in
+                      reaches_less
+                        (takes_integer place two spares.0.fits to is_float (float_of op.width)
+                          Size.S64 _ (finds_word two w64 from omega spares.0.fits is_word reads))
+                        λ new sets.
+                          yields_float program op first second to to op.width _
+                            (is_float, facts.is_size, class) (spares_then spares sets.spares own)
+                            (rw sets.has (
+                              merged op.width facts.is_size _ _
+                              ∙ rw (rounds_alike op.width facts.is_size _ fits_word, is_it)))))
+
+    pub truncates :
+        op.kind ≡ Kind.FloatToInt
+        → IsUnary true false to
+        → Offers first 31 before
+        → Computes program op first second to to (
+            before
+            ++ [ instruction (
+                  Machine-Op.FloatToInt
+                    (float_of op.width)
+                    Size.S64
+                    (register to)
+                    (xm_of (operand_for (offered first 31)))) ])
+    truncates kind facts offers = (omega only facts.target, refl,
+        λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, classed)).
+          after (float program placement now op.width op.a) _
+            (sym (float_to_int_result program placement now symbol op kind) ∙ found)
+            λ n is_number found.
+              let same = some-injective _ it found in
+              after_float_offer op.a 31 op.width first ((omega, omega), facts.operand,
+                  is_not_any program placement now op.width op.a n is_number)
+                offers (are_low, fits, has_a.can_read)
+                λ one spares finds.
+                  reaches_less
+                    (gives_integer place one spares.0.fits to facts.target.0 (float_of op.width)
+                      Size.S64 _ (word_at core first) finds)
+                    λ new sets.
+                      let spells : Spells (register_word new to) it =
+                        rw (← same, sets.has, truncates_alike op.width facts.is_size,
+                            ← (has_float has_a op.width n is_number).1)
+                          (spells_plain _ _ refl) in
+                      record {
+                        spares =
+                            spares_then
+                              (spares_less _ spares
+                                (may_change program op first second to 31 (inr grind_qf)))
+                              sets.spares (may_change program op first second to to (inl refl));
+                        spells = spells;
+                        fits =
+                            fits_class program placement now op _ _ it (rw kind refl) classed
+                              (ap (λ (own : Word). (own 0).bits) (sym same))
+                              (register_fits new to sets.spares.0.fits, spells);
+                      })
+
+  -- ## Comparisons
+
+  pub record IsComparison : Type 0 where
+    pub is_size : IsSize op.width
+    pub condition : op.x < 16
+    pub left : IsFloatPlace op.a first
+    pub right : IsFloatPlace op.b second
+
+  mod _
+      (on_floats : eqb (op_at program op.a).class 16 || eqb (op_at program op.b).class 16
+        ≡ true) where
+    pub is_comparison : (op.kind ≡ Kind.Compare) ⊎ (op.kind ≡ Kind.Branch) → IsComparison
+    is_comparison kind =
+        let sides = given.has_right_sides in
+        record {
+          is_size = grind_qf only (kind, sides, on_floats);
+          condition = grind_qf only (kind, given.is_valid);
+          left =
+              is_float_place program given.any_is_zero op.a first given.has_first
+                (grind_qf only (kind, sides, on_floats));
+          right =
+              is_float_place program given.any_is_zero op.b second given.has_second
+                (grind_qf only (kind, sides, on_floats));
+        }
+
+    pub compares : (holding offering : List Line)
+        → IsComparison
+        → Holds first 31 holding
+        → Offers second 30 offering
+        → Compares program op first second (
+            holding
+            ++ offering
+            ++ [ instruction (
+                  Machine-Op.Ucomis
+                    (float_of op.width)
+                    (xmm (holder first 31))
+                    (xm_of (operand_for (offered second 30)))) ])
+    compares holding offering facts holds offers answer placement now place core are_low fits
+          (has_a, has_b, tested) =
+        let from = holder first 31 in
+        let is_float = float_holder 31 (omega, omega) op.a first facts.left in
+        after (float program placement now op.width op.a) _ (rw on_floats at tested)
+          λ left is_left found.
+            after (float program placement now op.width op.b) _ found λ right is_right found.
+              rw (append_assoc holding offering) (
+                reaches_then (holds place core are_low fits has_a.can_read) λ one (spent, held).
+                  let spares = spares_less [ 31 ] spent (spent_is_scratch first 31) in
+                  after_float_offer op.b 30 op.width second ((omega, omega), facts.right,
+                      is_not_any program placement now op.width op.b right is_right)
+                    offers
+                    (are_low, spares.0.fits, still_readable spares.0 grind_qf second has_b.can_read)
+                    λ two spared finds.
+                      reaches_less
+                        (compares_floats place two spared.0.fits from (float_of op.width) _ _ finds)
+                        λ new (kept, flags).
+                          let moved =
+                            float_is_moved 31 (omega, omega) op.a first facts.left
+                              (is_not_any program placement now op.width op.a left is_left) in
+                          let in_first : vector two from % 256 ^ op.width ≡ left =
+                            sym (low_of_vector op.width facts.is_size _)
+                            ∙ ap (λ n. n % 256 ^ op.width)
+                                (sym (float_register two from is_float)
+                                  ∙ spared.0.registers from is_float.1
+                                      (holder_is_not op.a first facts.left)
+                                  ∙ held moved)
+                            ∙ sym (has_float has_a op.width left is_left).1 in
+                          let in_second : word_at one second % 256 ^ op.width ≡ right =
+                            ap (λ n. n % 256 ^ op.width)
+                              (word_kept (spares_less scratch spares λ _ is. grind_qf only is)
+                                second (suited_is_apart program op.b second given.has_second))
+                            ∙ sym (has_float has_b op.width right is_right).1 in
+                          (spares_then
+                              (spares_then (spares_less scratch spares λ _ is. grind_qf only is)
+                                spared λ _ is. grind_qf only is)
+                              kept λ _ never. absurd never,
+                            rw flags (
+                              compares_alike op.width facts.is_size op.x _ _ answer facts.condition
+                                (rw (in_first, in_second) found))))

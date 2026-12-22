@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What lowering needs of a body, beyond its ranges and the forms of its types. The part on places,
+-- flags and `await`s follows from `Checking`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.body.specs.Layouts use is_laid_out
+from Rattle.body.specs.Storage use within
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.specs.Typing use OfPlace, declared, entry_of, head_of
+from Rattle.body.types use
+    function-Declaration as Declaration, function-Home as Home, function-Node as Node,
+    handle-Variable as Variable, place-Entry as Entry, place-Place as Place, place-Step as Step,
+    statement-Callee as Callee, statement-Operand as Operand, statement-Rvalue as Rvalue,
+    statement-Statement as Statement
+from Rattle.types.specs.Checks.Kinds use World, named_in, shows
+from Rattle.types.specs.Checks.Settled use
+    FitsFamilies, HasDropImpls, HasMethods, HasTerm, IsSettled
+from Rattle.types.specs.Table use Has
+from Rattle.types.types use head-Head as Head, lang-LangItem as LangItem, table-Ty as Ty
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use any
+from RattleLemmas.Options use IfSome, IsSome
+from RattleLemmas.Proofs.Rules use props
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use IsTrue
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- MIR writes such a type with no term.
+abbrev pub is_scalar : Head → Bool
+is_scalar (Head.Scalar _) = true
+is_scalar (Head.Reference _) = true
+is_scalar (Head.Pointer _) = true
+is_scalar _ = false
+
+abbrev pub is_number : Head → Bool
+is_number (Head.Scalar _) = true
+is_number _ = false
+
+mod _ (world : World) (lang : LangItem → Option ℕ) (it : Function) where
+  abbrev pub IsErased : Ty → Type 0
+  IsErased = HasTerm world it.table it.generics
+
+  -- ## Places
+
+  abbrev pub is_in_memory : Variable → Bool
+  is_in_memory x = elim (declared world it x) [
+    | Some its ↦ elim its.home [ Home.InLocal ↦ false | _ ↦ true ]
+    | None ↦ true
+  ]
+
+  abbrev pub has_address_within : (fuel : ℕ) → Place → Bool
+  has_address_within zero _ = true
+  has_address_within (suc fuel) place = elim (entry_of world it place) [
+    | None ↦ true
+    | Some entry ↦ elim entry.from [
+      | None ↦ is_in_memory entry.root
+      | Some (parent, Step.Field _) ↦ has_address_within fuel parent
+      | Some (parent, Step.Payload _ _) ↦ has_address_within fuel parent
+      | Some _ ↦ true
+    ]
+  ]
+
+  -- It is no local, and no field of one.
+  unfoldable pub has_address : Place → Bool
+  has_address place = has_address_within (suc place.field-0) place
+
+  abbrev pub is_whole : Place → Bool
+  is_whole place = elim (entry_of world it place) [
+    | Some entry ↦ elim entry.from [ None ↦ true | Some _ ↦ false ]
+    | None ↦ false
+  ]
+
+  abbrev pub is_lang : LangItem → (id : ℕ) → Bool
+  is_lang item id = elim (lang item) [ Some its ↦ eqb its id | None ↦ false ]
+
+  abbrev pub holds_slice : Place → Bool
+  holds_slice place = elim (entry_of world it place) [
+    | Some entry ↦ elim (head_of world it entry.ty) [
+      | Head.Named id ↦ is_lang LangItem.RefSlice id || is_lang LangItem.MutSlice id
+      | _ ↦ false
+    ]
+    | None ↦ false
+  ]
+
+  abbrev pub may_follow : (parent : Place) → Step → Bool
+  may_follow _ Step.Deref = true
+  may_follow parent (Step.Element _) = has_address parent || (is_whole parent && holds_slice parent)
+  may_follow parent _ = has_address parent || is_whole parent
+
+  abbrev pub is_readable_within : (fuel : ℕ) → Place → Bool
+  is_readable_within zero _ = true
+  is_readable_within (suc fuel) place = elim (entry_of world it place) [
+    | None ↦ true
+    | Some entry ↦ elim entry.from [
+      | None ↦ true
+      | Some (parent, step) ↦ may_follow parent step && is_readable_within fuel parent
+    ]
+  ]
+
+  -- A local is read at most one field deep, and an indexed array is in memory.
+  unfoldable pub is_readable : Place → Bool
+  is_readable place = is_readable_within (suc place.field-0) place
+
+  abbrev pub IsReadable : Place → Type 0
+  IsReadable place = IsTrue (is_readable place)
+
+  abbrev pub IsWritable : Place → Type 0
+  IsWritable place = IsReadable place × IsTrue (has_address place || is_whole place)
+
+  abbrev pub IsStored : Place → Type 0
+  IsStored place = IsReadable place × IsTrue (has_address place)
+
+  abbrev pub is_indexed_within : (fuel : ℕ) → Place → Bool
+  is_indexed_within zero _ = false
+  is_indexed_within (suc fuel) place = elim (entry_of world it place) [
+    | None ↦ false
+    | Some entry ↦ elim entry.from [
+      | None ↦ false
+      | Some (_, Step.Element _) ↦ true
+      | Some (parent, _) ↦ is_indexed_within fuel parent
+    ]
+  ]
+
+  unfoldable pub is_indexed : Place → Bool
+  is_indexed place = is_indexed_within (suc place.field-0) place
+
+  -- ## Statements
+
+  -- It has a term. If the library has that trait, it shows it, and the trait has these methods.
+  abbrev pub ShowsLang : LangItem → (methods : ℕ) → Ty → Type 0
+  ShowsLang item methods witness =
+      IsErased witness
+      × IfSome (lang item) λ trait.
+        (shows world it.table it.generics witness ≡ Some trait) × HasMethods world methods trait
+
+  abbrev pub is_of_place : Ty → Bool
+  is_of_place ty = any (λ (entry : Entry). eqb entry.ty.index ty.index) it.tables.places.entries
+
+  -- A constant's type needs no term, or has one for a place.
+  abbrev pub IsOperand : Operand → Type 0
+  IsOperand (Operand.Constant ty _) = IsTrue (is_scalar (head_of world it ty) || is_of_place ty)
+  IsOperand _ = ⊤
+
+  abbrev pub IsCallee : Callee → Type 0
+  IsCallee (Callee.Method witness _ _ _) = IsErased witness
+  IsCallee _ = ⊤
+
+  abbrev pub IsRvalue : Rvalue → Type 0
+  IsRvalue (Rvalue.Operand a) = IsOperand a
+  IsRvalue (Rvalue.Read place) = IsReadable place
+  IsRvalue (Rvalue.Take place) = IsReadable place
+  IsRvalue (Rvalue.Borrow _ place) = IsStored place
+  IsRvalue (Rvalue.Address place) = IsStored place
+  IsRvalue (Rvalue.VariantOf place) = IsWritable place
+  IsRvalue (Rvalue.Reborrow place) = IsWritable place
+  IsRvalue (Rvalue.ConstValue ty) = IsErased ty
+  IsRvalue (Rvalue.Unary _ a) = IsOperand a
+  IsRvalue (Rvalue.Binary _ a b) = IsOperand a × IsOperand b
+  IsRvalue (Rvalue.Cast a) = IsOperand a
+  IsRvalue (Rvalue.Repeat a _) = IsOperand a
+  IsRvalue (Rvalue.ToSlice a count) = IsOperand a × IsErased count
+  IsRvalue (Rvalue.ToTable witness _) = IsErased witness
+  IsRvalue _ = ⊤
+
+  -- This says nothing of the bodies inside it, or of the operands in a list.
+  abbrev pub IsStatement : (may_await : Bool) → Statement → Type 0
+  IsStatement _ (Statement.Assign _ value) = IsRvalue value
+  IsStatement _ (Statement.Write place value) = IsWritable place × IsOperand value
+  IsStatement _ (Statement.Replace place value witness) =
+      IsStored place × IsOperand value × ShowsLang LangItem.Drop 1 witness
+  IsStatement _ (Statement.Drop place witness) = IsStored place × ShowsLang LangItem.Drop 1 witness
+  IsStatement _ (Statement.Branch condition _ _) = IsOperand condition
+  IsStatement _ (Statement.Switch place _ _) =
+      OfPlace world it place λ ty. is_number (head_of world it ty) ≡ false → IsWritable place
+  IsStatement _ (Statement.Return value) = IsOperand value
+  IsStatement may_await (Statement.Await its _) =
+      IsTrue may_await × IsTrue (is_in_memory its.future) × ShowsLang LangItem.Future 2 its.witness
+  IsStatement _ _ = ⊤
+
+  pub record IsStructured (may_await : Bool) : Type 0 where
+    pub settled : IsSettled world it.table it.generics (lang LangItem.Drop)
+    pub families : FitsFamilies world it.table it.generics false
+    -- A built-in witness of `Drop` may stand for one of the library's impls.
+    pub drops : (ty : Ty) (drop : ℕ)
+        → Has it.table ty
+        → head_of world it ty ≡ Head.BuiltIn drop
+        → lang LangItem.Drop ≡ Some drop
+        → HasDropImpls world lang drop
+    pub result : IsErased it.result
+    pub values : All (λ (entry : Entry). IsErased entry.ty) it.tables.places.entries
+    pub operands : All IsOperand it.tables.operands
+    pub callees : All IsCallee it.tables.callees
+    pub flags : All (λ place. is_indexed place ≡ false) it.tables.flagged
+    pub homes :
+        All
+          (λ (its : Declaration). its.home ≡ Home.InFrame → IsTrue may_await)
+          it.tables.declarations
+    pub statements : All (λ (node : Node). IsStatement may_await node.statement) it.tables.nodes
+    pub layouts :
+        All (λ (node : Node). IsTrue (is_laid_out world lang it node.statement)) it.tables.nodes
+
+mod _ (world : World) (lang : LangItem → Option ℕ) (it : Coroutine) where
+  abbrev pub is_among : (x : ℕ) → List Variable → Bool
+  is_among x = any λ (other : Variable). eqb other.field-0 x
+
+  abbrev pub HasField : (x : ℕ) → Type 0
+  HasField x = IsTrue (is_among x it.fields || any (λ slot. is_among x slot.1) it.shared)
+
+  abbrev pub Keeps : Statement → Type 0
+  Keeps (Statement.Await its _) =
+      All (λ (x : Variable). HasField x.field-0)
+        (within it.function.tables.variables its.kept.field-0)
+  Keeps _ = ⊤
+
+  pub record IsPlanned : Type 0 where
+    pub function : IsStructured world lang it.function true
+    pub frame : IsSome (named_in (head_of world it.function it.frame))
+    pub poll : IsErased world lang it.function it.poll
+    pub shared : All (λ slot. IsErased world lang it.function slot.0) it.shared
+    pub kept : All (λ (node : Node). Keeps node.statement) it.function.tables.nodes
+    pub fields : (x : ℕ) (its : Declaration)
+        → get_elem? it.function.tables.declarations x ≡ Some its
+        → its.home ≡ Home.InFrame
+        → HasField x
+
+-- ## A ghost field has to be a proposition

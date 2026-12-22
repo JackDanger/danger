@@ -1,0 +1,1 @@
+../../../third_party/agda/tools/agda2antt/src/agda.rs

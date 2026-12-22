@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a caller has tested before it asks for the code for open types.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mid.types use Addr
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.types use
+    body-Statement as Statement-variants, rvalue-Operand as Operand,
+    rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+from Rattle.o3_tracking.specs.Shared.Loans use buffer
+from Rattle.to_mid.specs.Internal.Shared.Chains use is_open_at, is_open_in
+from Rattle.to_mid.specs.Internal.Shared.Lending use source_of
+from Rattle.to_mid.specs.Internal.Shared.Open use is_fixed
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, loans-Source as Source, shared-Shared as Shared
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option as prelude-Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub IsOther : prelude-Option (ℕ × Operand) → (index : ℕ) → Type 0
+IsOther (Some (at, _)) index = ¬ (index ≡ at)
+IsOther None _ = Unit
+
+mod _ (layouts : Layouts) (types : List Ty) where
+  unfoldable pub has_open_type : Operand → Bool
+  has_open_type (Operand.Copy local) = is_open_at layouts types local
+  has_open_type (Operand.Constant ty _) = is_open_in layouts ty
+  has_open_type (Operand.WideConstant ty _) = is_open_in layouts ty
+
+  abbrev pub count_open : List Operand → ℕ
+  count_open [] = 0
+  count_open (first ∷ rest) = cond (has_open_type first) 1 0 + count_open rest
+
+  -- The first of the fields has this index.
+  abbrev pub AreClosedFrom :
+      (but : prelude-Option (ℕ × Operand)) (index : ℕ) → List Operand → Type 0
+  AreClosedFrom _ _ [] = Unit
+  AreClosedFrom but index (first ∷ rest) =
+      (IsOther but index → has_open_type first ≡ false) × AreClosedFrom but (suc index) rest
+
+mod _ (pass : Lowering) (shared : Shared) where
+  abbrev pub is_open : Operand → Bool
+  is_open = has_open_type pass.layouts.now shared.types
+
+  abbrev pub IsOpen : Operand → Type 0
+  IsOpen source = is_open source ≡ true
+
+  abbrev pub IsOpenLocal : (local : ℕ) → Type 0
+  IsOpenLocal local = IsOpen (Operand.Copy local)
+
+  abbrev pub open_among : List Operand → ℕ
+  open_among = count_open pass.layouts.now shared.types
+
+  abbrev pub AreClosedBut : prelude-Option (ℕ × Operand) → List Operand → Type 0
+  AreClosedBut but = AreClosedFrom pass.layouts.now shared.types but 0
+
+  -- It speaks only of the values that are taken apart, and the types that are measured.
+  abbrev pub ReadsOpen : Rvalue → Type 0
+  ReadsOpen (Rvalue-variants.Extract whole _ _) = IsOpen whole
+  ReadsOpen (Rvalue-variants.VariantOf whole) = IsOpen whole
+  ReadsOpen (Rvalue-variants.VariantAt place) = is_open_in pass.layouts.now place.ty ≡ true
+  ReadsOpen (Rvalue-variants.SizeOf ty) = is_open_in pass.layouts.now ty ≡ true
+  ReadsOpen (Rvalue-variants.AlignOf ty) = is_open_in pass.layouts.now ty ≡ true
+  ReadsOpen _ = Unit
+
+  pub record InvolvesOpen (local : ℕ) (value : Rvalue) : Type 0 where
+    pub reads : is_open (Operand.Copy local) ≡ false → ReadsOpen value
+
+  -- Only an open local that isn't fixed borrows.
+  pub record MayBorrow (local : ℕ) : Type 0 where
+    pub is_open : shared.is_borrowing ≡ true → IsOpenLocal local
+    pub is_loose : shared.is_borrowing ≡ true → is_fixed shared local ≡ false
+
+  abbrev pub IsBegun : Statement → Type 0
+  IsBegun (Statement-variants.Assign local _) = MayBorrow local
+  IsBegun (Statement-variants.Call local _ _) = MayBorrow local
+  IsBegun _ = Unit
+
+-- A fixed local is built in its buffer.
+pub record MayStay (shared : Shared) (local : ℕ) (within : Source) : Type 0 where
+  pub is_loose : ¬ (source_of within ≡ buffer local) → is_fixed shared local ≡ false
+
+abbrev pub IsRoomFor : Lowering → Shared → (local : ℕ) → prelude-Option (Addr × Source) → Type 0
+IsRoomFor pass shared local (Some room) =
+    IsOpenLocal pass shared local × MayStay shared local room.1
+IsRoomFor _ _ _ None = Unit
+
+-- A fixed local isn't lent.
+abbrev pub IsLoose : Shared → (local : ℕ) → Type 0
+IsLoose shared local = shared.is_borrowing ≡ true → is_fixed shared local ≡ false
+
+abbrev pub SameBorrowing : (old new : Shared) → Type 0
+SameBorrowing old new = (new.is_borrowing ≡ old.is_borrowing) × (new.fixed ≡ old.fixed)
+
+abbrev pub SameLocals : (old new : Shared) → Type 0
+SameLocals old new = (new.types ≡ old.types) × (new.fixed ≡ old.fixed)

@@ -1,0 +1,384 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ways in which a move of the old program is followed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Equations use gives_up
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, calls, copies, forbidden, goes, halts, is_empty, pending, reads,
+    returns, sending, settle_all, stack_words, step, takes_outgoing, writes
+from Rattle.flat_ir.specs.Program use never, op_at
+from Rattle.flat_ir.specs.Words use Word, is_marked, settled
+from Rattle.flat_ir.types use Op
+from Rattle.flat_rules.specs.Knowing use IsInformed
+from Rattle.flat_rules.specs.Lemmas.Bytes use Covers, bytes_of
+from Rattle.flat_rules.specs.Lemmas.Giving use HasMore
+from Rattle.flat_rules.specs.Lemmas.Knowing use Onward, adds_informed, falls_informed
+from Rattle.flat_rules.specs.Lemmas.Marks use AreNamed, slides_named, stays_named
+from Rattle.flat_rules.specs.Lemmas.Moving use is_past, or_halts, steps
+from Rattle.flat_rules.specs.Lemmas.Pointing use more_still, same_word
+from Rattle.flat_rules.specs.Lemmas.Rebuilding.Relating use
+    AreMore, Both, Case, Fell, Goal, IsFine, IsNear, Related, SlidesOn, fell, new_move, old_move,
+    related_after, stopped, total
+from Rattle.flat_rules.specs.Lemmas.Sound use After, stays_sound
+from Rattle.flat_rules.specs.Lemmas.Words use settles_as
+from Rattle.flat_rules.specs.Lockstep use
+    Again, both_move, source_gives_up, source_goes, source_halts
+from Rattle.flat_rules.specs.Rebuilt use GivesBetween
+from Rattle.flat_stages.specs.Building use
+    IsMore, IsQuiet, IsSound, OnlyAdds, Reading, falls_through, stays
+from Rattle.wide_run.specs.Run use Junk
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any, is_some, ◌>>=◌
+from RattleLanguage.Proofs.Options use index_in_bounds
+from native.Bool use all_below, all_below_of_forall, eqb, of_all_below
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Words that go out
+
+abbrev pub AreMoreWords : (less more : List Word) → Type 0
+AreMoreWords [] [] = Unit
+AreMoreWords (first ∷ less) (other ∷ more) = IsMore first other × AreMoreWords less more
+AreMoreWords _ _ = ⊥
+
+pub marked_below : (width : ℕ) {less more : Word}
+    → ((index : ℕ) → index < width → Covers (less index) (more index))
+    → is_marked width less ≡ true
+    → is_marked width more ≡ true
+marked_below width {less} {more} covers marked =
+    let clear = λ (it : Word) (index : ℕ). not (is_some (it index).mark) in
+    by_test (all_below width (clear more))
+      (λ unmarked.
+        let also : all_below width (clear less) ≡ true =
+          all_below_of_forall width (clear less) λ i inside.
+            unless_marked_there (less i).mark (more i).mark (covers i inside).mark
+              (of_all_below width (clear more) unmarked i inside) in
+        absurd (cc only (rw also at marked)))
+      λ some_mark. rw some_mark refl
+  where
+    unless_marked_there : (own other : Option ℕ)
+        → ((object : ℕ) → own ≡ some object → other ≡ some object)
+        → not (is_some other) ≡ true
+        → not (is_some own) ≡ true
+    unless_marked_there none _ _ _ = refl
+    unless_marked_there (some object) _ within clear =
+        absurd (cc only (rw (within object refl) at clear))
+
+pub marked_more : (width : ℕ) {less more : Word}
+    → width ≤ 8
+    → IsMore less more
+    → is_marked width less ≡ true
+    → is_marked width more ≡ true
+marked_more width short has =
+    marked_below width λ index inside. bytes_of has index (omega only (inside, short))
+
+pub some_cond : (test : Bool) (a b : Move) → some (cond test a b) ≡ cond test (some a) (some b)
+some_cond true _ _ = refl
+some_cond false _ _ = refl
+
+any_marked : (less more : List Word)
+    → AreMoreWords less more
+    → any (is_marked 8) less ≡ true
+    → any (is_marked 8) more ≡ true
+any_marked [] [] _ never = never
+any_marked (first ∷ less) (other ∷ more) (has, rest) marked =
+    by_test (is_marked 8 first) (λ here. rw (marked_more 8 omega has here) refl)
+      λ later. grind_qf only (any_marked less more rest (rw later at marked))
+any_marked _ _ never _ = absurd never
+
+settles_all : (less more : List Word) (mine : Junk) (head : ℕ)
+    → AreMoreWords less more
+    → (junk : Junk) × (junk 0 ≡ head) × (settle_all less junk ≡ settle_all more mine)
+settles_all [] [] _ head _ = (λ _. head, refl, refl)
+settles_all (first ∷ less) (other ∷ more) mine head (has, rest) =
+    let (later, starts, same) =
+      settles_all less more (λ index. mine (suc index)) (settled 8 other (mine 1)) rest in
+    (elim [ zero ↦ head | suc index ↦ later index ], refl,
+      rw (starts, same, settles_as 8 (mine 1) first other omega has) refl)
+settles_all _ _ _ _ never = absurd never
+
+pub same_stack :
+    (less more : List (ℕ × Word)) → AreMore less more → stack_words more ≡ stack_words less
+same_stack [] [] _ = refl
+same_stack (_ ∷ less) (_ ∷ more) (key, _, rest) = rw (same_stack less more rest, key) refl
+same_stack _ _ never = absurd never
+
+pending_more : (less more : List (ℕ × Word)) (key : ℕ)
+    → AreMore less more
+    → IsMore (pending less key) (pending more key)
+pending_more [] [] _ _ = same_word _
+pending_more (first ∷ less) (_ ∷ more) key (same, has, rest) = rw (← same) (
+    by_test (eqb first.0 key) (λ here. rw here has)
+      λ later. rw later (pending_more less more key rest))
+pending_more _ _ _ never = absurd never
+
+pub all_pending : (less more : List (ℕ × Word)) (keys : List ℕ)
+    → AreMore less more
+    → AreMoreWords (map (pending less) keys) (map (pending more) keys)
+all_pending _ _ [] _ = tt
+all_pending less more (key ∷ keys) are =
+    (pending_more less more key are, all_pending less more keys are)
+
+pub both_empty : (less more : List (ℕ × Word)) → AreMore less more → is_empty more ≡ is_empty less
+both_empty [] [] _ = refl
+both_empty (_ ∷ _) (_ ∷ _) _ = refl
+both_empty _ _ never = absurd never
+
+mod _ (it : Case) where
+  -- ## The new program
+
+  abbrev pub GoesOn : (u later : State) → Type 0
+  GoesOn u later =
+      (later.position ≡ u.position)
+      ⊎ ((later.position ≡ suc u.position) × (falls_through (op_at it.whole u.position) ≡ true))
+
+  pub stays_fine :
+      (u : State) → IsFine it u → Onward (new_move it u) λ later. GoesOn u later → IsFine it later
+  stays_fine u fine =
+      all_three (new_move it u)
+        (stays_sound it.whole it.placement it.symbol it.are_shaped.1 u fine.is_sound)
+        (falls_informed it.whole it.placement it.symbol it.are_shaped.1 u fine.is_sound
+          fine.is_informed)
+        (stays_named it.whole it.placement it.symbol u fine.are_named)
+    where
+      all_three : (own : Move)
+          → After own (IsSound it.whole it.placement it.symbol)
+          → Onward own (λ later. GoesOn u later → IsInformed it.whole it.placement later)
+          → After own (AreNamed it.whole)
+          → Onward own λ later. GoesOn u later → IsFine it later
+      all_three halts _ _ _ = tt
+      all_three (goes _) sound informed named = λ junk on. record {
+        is_sound = sound junk;
+        is_informed = informed junk on;
+        are_named = named junk;
+      }
+      all_three (reads _ _ _) sound informed named = λ bits later found on. record {
+        is_sound = sound bits later found;
+        is_informed = informed bits later found on;
+        are_named = named bits later found;
+      }
+      all_three (writes _ _ _ _) sound informed named =
+          λ on. record { is_sound = sound; is_informed = informed on; are_named = named }
+      all_three (copies _ _ _ _) sound informed named =
+          λ on. record { is_sound = sound; is_informed = informed on; are_named = named }
+      all_three (calls _ _ _) sound informed named = λ other results on. record {
+        is_sound = sound results;
+        is_informed = informed other results on;
+        are_named = named results;
+      }
+      all_three (returns _) _ _ _ = tt
+
+  pub fine_by : (u : State) (own : Move)
+      → IsFine it u
+      → new_move it u ≡ own
+      → Onward own λ later. GoesOn u later → IsFine it later
+  fine_by u _ fine same = rw same at (stays_fine u fine)
+
+  pub sound_by : (s : State) (own : Move)
+      → IsSound it.old it.placement it.symbol s
+      → old_move it s ≡ own
+      → After own (IsSound it.old it.placement it.symbol)
+  sound_by s _ sound same =
+      rw same at (stays_sound it.old it.placement it.symbol it.are_shaped.0 s sound)
+
+  pub moves_by : (u : State) (op : Op)
+      → get_elem? it.whole.ops u.position ≡ some op
+      → u.gives_up ≡ false
+      → is_empty u.outgoing || takes_outgoing op ≡ true
+      → new_move it u ≡ or_halts (step it.whole it.placement u it.symbol op)
+  moves_by u op found running may =
+      let same = op_found it.whole u.position op found in
+      steps it.whole it.placement it.symbol u running
+        (index_in_bounds it.whole.ops u.position op found) (rw same may)
+      ∙ rw same refl
+
+  pub record Gave (u : State) (to : ℕ) (given : Reading) (word : Word) : Type 0 where
+    pub ready : State
+    pub slides : SlidesOn it u ready
+    pub is_at : ready.position ≡ to
+    pub adds : OnlyAdds it.whole it.placement it.symbol u ready
+    pub is_fine : IsFine it ready
+    pub has : HasMore word (given it.whole it.placement it.symbol ready)
+
+  pub gives : (u : State) {from to : ℕ} {given wanted : Reading} (word : Word)
+      → GivesBetween it.whole from to given wanted
+      → (u.position ≡ from) × (u.gives_up ≡ false) × (u.outgoing ≡ []) × (u.sent ≡ none)
+      → IsFine it u
+      → HasMore word (wanted it.whole it.placement it.symbol u)
+      → Gave u to given word
+  gives u _ between (at, running, nothing_out, nothing_sent) fine (wanted, is_wanted, less) =
+      let quiet : IsQuiet it.whole it.placement it.symbol u = record {
+        goes_on = running;
+        has_nothing = (nothing_out, nothing_sent);
+      } in
+      let (ready, slides, is_at, adds, sound, found, is_found, more) =
+        between.gives it.placement it.symbol u wanted (at, quiet, fine.is_sound) is_wanted in
+      record {
+        ready = ready;
+        slides = slides;
+        is_at = is_at;
+        adds = adds;
+        is_fine = record {
+          is_sound = sound;
+          is_informed =
+              adds_informed it.whole it.placement it.symbol it.are_shaped.1 u ready fine.is_informed
+                adds (rw (at, is_at) (between.in_order, between.are_quiet));
+          are_named = slides_named it.whole it.placement it.symbol slides fine.are_named;
+        };
+        has = (found, is_found, more_still less more);
+      }
+
+  -- ## Giving up
+
+  pub both_give_up : (s u : State)
+      → Both it (IsNear it) (forbidden it.old it.placement s) (forbidden it.whole it.placement u)
+  both_give_up _ _ =
+      (refl, refl, λ _ _. (0, stopped (is_past it.old it.placement it.symbol _ refl (omega only))))
+
+  -- What follows from the old program's step.
+  pub record Decided (rank : ℕ) (s t : State) (found : Option Move) : Type 0 where
+    pub follows : old_move it s ≡ or_halts found → Goal it rank s t
+
+  -- Both settle the same words, and then send them.
+  pub about_to : (s ready : State) (junk mine : Junk) (words : List ℕ)
+      → junk 0 ≡ mine 0
+      → let own = about_to_send it.old it.placement s junk words in
+        let other = about_to_send it.whole it.placement ready mine words in
+        (own.gives_up ≡ false
+          → (old_move it own ≡ halts) ⊎ Both it (IsNear it) (old_move it own) (new_move it other))
+        → Again it.old it.whole it.placement it.symbol (Related it) own other
+  about_to s ready junk mine words same sends =
+      let own = about_to_send it.old it.placement s junk words in
+      let other = about_to_send it.whole it.placement ready mine words in
+      (0,
+        by_test (eqb (junk 0) 1)
+          (λ quits. inr (other, stays,
+            rw (gives_up it.old it.placement own it.symbol quits,
+                gives_up it.whole it.placement other it.symbol (rw same at quits))
+              (both_give_up own other)))
+          λ running. elim (sends running) [
+            | inl stops ↦ inl (stopped stops)
+            | inr both ↦ inr (other, stays, both)
+          ])
+
+  mod _ {rank : ℕ} {s t : State} where
+    pub stuck : Decided rank s t none
+    stuck = record { follows = source_halts }
+
+    pub then : {A : Type 0} (first : Option A) (rest : A → Option Move)
+        → ((own : A) → first ≡ some own → Decided rank s t (rest own))
+        → Decided rank s t (first >>= rest)
+    then (some own) _ each = each own refl
+    then none _ _ = stuck
+
+    pub either : (test : Bool) (a b : Option Move)
+        → (test ≡ true → Decided rank s t a)
+        → (test ≡ false → Decided rank s t b)
+        → Decided rank s t (cond test a b)
+    either true _ _ first _ = first refl
+    either false _ _ _ second = second refl
+
+    pub together : (ready : State) (own other : Move)
+        → SlidesOn it t ready
+        → new_move it ready ≡ other
+        → Both it (IsNear it) own other
+        → Decided rank s t (some own)
+    together ready own other slides is_other both = record {
+      follows = λ is_own.
+          both_move ready slides (rw (is_own, is_other) (related_after it own other both));
+    }
+
+    -- The old program goes on to the next position, and the new one slides to its code.
+    pub alone : (later ready : State)
+        → (s.position < total it) × (2 * (total it - s.position) ≤ rank)
+        → later.position ≡ suc s.position
+        → SlidesOn it t ready
+        → (IsSound it.old it.placement it.symbol s
+            × (IsSound it.old it.placement it.symbol later → Fell it later ready))
+        → Decided rank s t (some (goes λ _. later))
+    alone later ready bound next slides (sound, arrives) = record {
+      follows = λ is_move.
+          source_goes (λ _. later) (λ _. 0) ready (2 * (total it - later.position)) is_move slides
+            (omega only (bound, next))
+            (inl (fell ready stays (arrives (sound_by s _ sound is_move λ _. 0)) (omega only)));
+    }
+
+    -- Where the new program has more marks, the old one gives up.
+    pub unless_marked : (ready : State) (is_own is_other : Bool) (own other : Junk → State)
+        → SlidesOn it t ready
+        → new_move it ready ≡ cond is_other (forbidden it.whole it.placement ready) (goes other)
+        → (is_own ≡ true → is_other ≡ true)
+        → (own λ _. 1).gives_up ≡ true
+        → ((is_own ≡ false) × (is_other ≡ false)
+            → old_move it s ≡ goes own
+            → new_move it ready ≡ goes other
+            → (mine : Junk)
+            → (junk : Junk) × Again it.old it.whole it.placement it.symbol
+                (Related it)
+                (own junk)
+                (other mine))
+        → Decided rank s t (some (cond is_own (forbidden it.old it.placement s) (goes own)))
+    unless_marked ready true _ _ _ slides is_move more _ _ =
+        together ready _ _ slides (rw (more refl) at is_move) (both_give_up s ready)
+    unless_marked ready false true own _ slides is_move _ quits _ = record {
+      follows = λ moves.
+          source_gives_up own (λ _. 1) ready _ _ moves
+            (gives_up it.old it.placement (own λ _. 1) it.symbol quits) slides is_move
+            λ _. is_past it.old it.placement it.symbol _ refl (omega only);
+    }
+    unless_marked ready false false _ _ slides is_move _ _ both = record {
+      follows =
+          λ moves. both_move ready slides (rw (moves, is_move) (both (refl, refl) moves is_move));
+    }
+
+    pub both_send : (ready : State) (less more : List Word) (own other : List ℕ → Move)
+        → SlidesOn it t ready
+        → (s.sent ≡ none) × (ready.sent ≡ none)
+        → new_move it ready ≡ sending it.whole it.placement ready more other
+        → AreMoreWords less more
+        → ((any (is_marked 8) less ≡ false) × (any (is_marked 8) more ≡ false)
+            → (junk mine : Junk) (words : List ℕ) → junk 0 ≡ mine 0
+            → let from = about_to_send it.old it.placement s junk words in
+              let to = about_to_send it.whole it.placement ready mine words in
+              IsSound it.old it.placement it.symbol from × IsFine it to
+              → from.gives_up ≡ false
+              → Both it (IsNear it) (old_move it from) (new_move it to))
+        → IsSound it.old it.placement it.symbol s × IsFine it ready
+        → Decided rank s t (some (sending it.old it.placement s less own))
+    both_send ready less more own other slides sent is_move are sends (sound, fine) =
+        let pauses =
+          λ (junk : Junk). about_to_send it.old it.placement s junk (settle_all less junk) in
+        let begins : sending it.old it.placement s less own
+            ≡ cond (any (is_marked 8) less) (forbidden it.old it.placement s) (goes pauses) =
+          ap
+            (λ (settled_words : Option (List ℕ)).
+              cond (any (is_marked 8) less) (forbidden it.old it.placement s)
+                (elim settled_words [ none ↦ goes pauses | some numbers ↦ own numbers ]))
+            sent.0 in
+        let resumes =
+          λ (junk : Junk). about_to_send it.whole it.placement ready junk (settle_all more junk) in
+        let also_begins : sending it.whole it.placement ready more other
+            ≡ cond (any (is_marked 8) more) (forbidden it.whole it.placement ready) (goes resumes) =
+          ap
+            (λ (settled_words : Option (List ℕ)).
+              cond (any (is_marked 8) more) (forbidden it.whole it.placement ready)
+                (elim settled_words [ none ↦ goes resumes | some numbers ↦ other numbers ]))
+            sent.1 in
+        subst (λ first. Decided rank s t (some first)) (sym begins)
+          (unless_marked ready _ _ pauses resumes slides (is_move ∙ also_begins)
+            (any_marked less more are) refl
+            λ unmarked moves also mine.
+              let (junk, head, same) = settles_all less more mine (mine 0) are in
+              (junk,
+                rw same (
+                  about_to s ready junk mine _ head λ running. inr (
+                    sends unmarked junk mine _ head (rw same at (sound_by s _ sound moves junk),
+                        fine_by ready _ fine also mine (inl refl))
+                      running))))

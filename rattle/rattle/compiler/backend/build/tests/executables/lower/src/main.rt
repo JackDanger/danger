@@ -1,0 +1,143 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate inlines a read of a table that lies in the crate below, and sees only that crate's export.
+//! It also inlines an instance, which then gets no code.
+
+use base::{ItemId, Name};
+use codegen::{BuildError, Named, Unit, link_pieces};
+use limits::CompilationConfig;
+use mir::{
+    BodyBuf, Constant, Declaration, Entry, Function, FunctionRef, GenericArg, Generics, IntTy,
+    List, Operand, PackedDeclaration, PackedFunction, Place, Rvalue, Statement, Static, Term,
+    TermBuf, Ty,
+};
+use mir_library::{Bodies, Declared, Defined, Hint, Source, Visible};
+use mir_optimizer::Budget;
+use o3_worker::Worker;
+use backend::{compile_crate, executable_from, rewrite_crate};
+use pool::Pool;
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+fn main() {
+    let mut workers = vec![Worker::fresh().expect("room for the tables")];
+    println!("functions built in steps: {:?}", build(&mut workers).ok());
+}
+
+fn build(workers: &mut Vec<Worker>) -> Result<usize, BuildError> {
+    let (upper, lower) = (
+        vec![calling("main", "read")],
+        vec![reading("read", "table"), generic("shared")],
+    );
+    let table = vec![byte("table", 7)];
+    let below = bodies_of(&lower, &table);
+    let exported = below.export(Visible::Generic);
+    let steps = [
+        ("upper", vec![bodies_of(&upper, &[]), exported]),
+        ("lower", vec![below]),
+    ];
+
+    let (limits, pool) = (CompilationConfig::default(), Pool::new(1));
+    let (mut rewrites, mut pieces) = (Vec::new(), Vec::new());
+    for (name, crates) in &steps {
+        let id = ItemId::root(name);
+        let rewrite = rewrite_crate(id, crates, limits, Budget::large(), &pool).expect(
+            "it is small",
+        );
+        let own = compile_crate(crates, &rewrite, workers, &pool)?;
+        pieces.append(&mut own.into_vec());
+        rewrites.push(rewrite);
+    }
+
+    let main = ItemId::root("main");
+    let linked = link_pieces(pieces, main, limits, codegen::runtime_config(), &pool)?;
+    let proved = [Unit::new(upper, Vec::new()), Unit::new(lower, table)];
+    executable_from(&proved, main, &rewrites, limits, &linked)?;
+    Ok(linked.units().iter().map(|it| it.functions().len()).sum())
+}
+
+fn function(name: &str, body: &BodyBuf) -> Named<PackedFunction> {
+    with_generics(name, 0, &TermBuf::new(), body)
+}
+
+fn with_generics(name: &str, count: u32, terms: &TermBuf, body: &BodyBuf) -> Named<PackedFunction> {
+    let packed = PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: count,
+            terms: terms.as_list(),
+        },
+        parameters: List::empty(),
+        result: BYTE,
+        variables: List::new(&[BYTE, Ty::NonNull]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    });
+    Named::new(ItemId::root(name), Name::new(name), packed)
+}
+
+fn calling(name: &str, callee: &str) -> Named<PackedFunction> {
+    let (mut terms, mut body) = (TermBuf::new(), BodyBuf::new());
+    let byte = [GenericArg::Known(terms.push(&Term::Type(BYTE)))];
+    let shared = FunctionRef::Function(ItemId::root("shared"), List::new(&byte));
+    body.push(&Statement::Call(0, shared, List::empty()));
+    let callee = FunctionRef::Function(ItemId::root(callee), List::empty());
+    body.push(&Statement::Call(0, callee, List::empty()));
+    body.push(&Statement::Return(Operand::Copy(0)));
+    with_generics(name, 0, &terms, &body)
+}
+
+fn generic(name: &str) -> Named<PackedFunction> {
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Return(Operand::Constant(BYTE, 1)));
+    with_generics(name, 1, &TermBuf::new(), &body)
+}
+
+fn reading(name: &str, table: &str) -> Named<PackedFunction> {
+    let place = Place {
+        pointer: Operand::Copy(1),
+        ty: BYTE,
+        projections: List::empty(),
+    };
+    let mut body = BodyBuf::new();
+    let pointer = Rvalue::StaticPointer(ItemId::root(table));
+    body.push(&Statement::Assign(1, pointer));
+    body.push(&Statement::Assign(0, Rvalue::Load(place)));
+    body.push(&Statement::Return(Operand::Copy(0)));
+    function(name, &body)
+}
+
+fn byte(name: &str, bits: u128) -> Named<PackedDeclaration> {
+    let packed = PackedDeclaration::new(&Declaration::Static(Static {
+        id: ItemId::root(name),
+        terms: List::empty(),
+        ty: BYTE,
+        initial: Constant::Scalar(BYTE, bits),
+        writable: false,
+    }));
+    Named::new(ItemId::root(name), Name::new(name), packed)
+}
+
+fn bodies_of(
+    functions: &[Named<PackedFunction>],
+    declarations: &[Named<PackedDeclaration>],
+) -> Bodies {
+    let (mut defined, mut declared, mut roots) = (Vec::new(), Vec::new(), Vec::new());
+    for named in functions {
+        roots.push(named.id());
+        defined.push(Defined {
+            id: named.id(),
+            name: named.name().clone(),
+            header: None,
+            source: Some(Source::new(named.item().clone(), Hint::INLINE)),
+        });
+    }
+    for named in declarations {
+        declared.push(Declared {
+            id: named.id(),
+            name: named.name().clone(),
+            declaration: named.item().clone(),
+        });
+    }
+    Bodies::new(defined, declared, roots)
+}

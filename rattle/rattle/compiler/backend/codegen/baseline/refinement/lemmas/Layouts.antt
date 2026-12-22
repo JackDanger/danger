@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `compiler/backend/abi/layout` ensures is what the proof assumes.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.layout.specs.Shape use Matches, offsets_in
+use Rattle.layout.specs.Soundness
+from Rattle.layout.specs.Soundness use Answers, HasKind, element_type
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.types use layouts-Kind as Declared-Kind
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, array_kind, scalar_kind
+from Rattle.x64_refinement.specs.Internal.Layouts use
+    has_lanes, kind_of, shapes_from, shapes_of, written
+from Rattle.x64_refinement.specs.Internal.Planned use MayRunIn, context_in
+from Rattle.x64_refinement.specs.Internal.Shapes use
+    AreSound, HasTags, IsArrayOf, count_variants, field_at, tag_bytes, tag_for, untagged_variant,
+    variant_with
+from RattleDenotation.Program use Program
+from RattleIeee.Float use binary32
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Rules use Extent
+use RattleLanguage.Layout.Shapes as Semantics
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Environment, concrete_type, instantiate, scalar, simd_of, variants_of
+from RattleLemmas.Options use IfSome, MatchOption
+from RattleLists.Elements use mapped_from
+from native.List use get_elem?, length-map
+from std.Bool use true
+from std.List use map
+from std.Logic use inl, inr, ◌↔◌
+from std.Option use Option, Option as Prelude-Option, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub written-ty_of : (ty : Ty) → written (ty_of ty) ≡ some ty
+written-ty_of (Ty.Int IntTy.U8) = refl
+written-ty_of (Ty.Float Format.Binary32) = refl
+written-ty_of (Ty.MaybeNan Format.Binary32) = refl
+written-ty_of _ = refl
+
+pub shape-ty_of : (answers : Answers) (ty : Ty)
+    → (shapes_from answers).shape (ty_of ty) ≡ to_maybe (answers.shape ty)
+shape-ty_of answers ty =
+    ap (λ found. bind found λ it. to_maybe (answers.shape it)) (written-ty_of ty)
+
+abbrev meaning_or : Syntax.Ty → Option Ty → Syntax.Ty
+meaning_or _ (some ty) = ty_of ty
+meaning_or ty none = ty
+
+ty_of-written : (ty : Syntax.Ty) → ty ≡ meaning_or ty (written ty)
+ty_of-written (Syntax.int Syntax.u8) = refl
+ty_of-written (Syntax.float binary32) = refl
+ty_of-written (Syntax.maybe_nan binary32) = refl
+ty_of-written _ = refl
+
+was_some :
+    {A : Type 0} (option : Prelude-Option A) (a : A) → to_maybe option ≡ some a → option ≡ Some a
+was_some (Some _) _ same = cc only same
+was_some None _ same = absurd (cc only same)
+
+scalar_kinds_agree : (ty : Concrete) (kind : Declared-Kind) (own : Syntax.Ty)
+    → HasKind ty kind
+    → (kind_of kind ≡ scalar_kind own) ↔ (ty ≡ scalar own)
+scalar_kinds_agree _ (Declared-Kind.Scalar _) _ is_it =
+    (λ same. cc only (same, is_it), λ same. cc only (same, is_it))
+scalar_kinds_agree _ Declared-Kind.Instance _ is_it =
+    (λ same. absurd (cc only same), λ same. absurd (cc only (same, is_it.2)))
+scalar_kinds_agree _ _ _ is_it =
+    (λ same. absurd (cc only same), λ same. absurd (cc only (same, is_it.1)))
+
+has_elements : (ty : Concrete) (kind : Declared-Kind) (count : ℕ)
+    → HasKind ty kind
+    → kind_of kind ≡ array_kind count
+    → (own : Concrete) × IsArrayOf ty own count × (element_type ty ≡ some own)
+has_elements _ (Declared-Kind.Array _) _ (own, is_it) same =
+    (own, inl (cc only (is_it, same)), ap element_type is_it)
+has_elements _ (Declared-Kind.Simd _) _ (own, is_it) same =
+    (own, inr (cc only (is_it, same)), ap element_type is_it)
+has_elements _ _ _ _ same = absurd (cc only same)
+
+is_simd : (ty : Concrete) (kind : Declared-Kind)
+    → HasKind ty kind
+    → has_lanes kind ≡ true
+    → (own : Concrete) × (count : ℕ) × (ty ≡ simd_of own count) × (element_type ty ≡ some own)
+is_simd _ (Declared-Kind.Simd count) (own, is_it) _ = (own, count, is_it, ap element_type is_it)
+is_simd _ _ _ never = absurd (cc only never)
+
+mod _ (answers : Answers) (program : Program) (environment : Environment)
+    (Describes : ShapeId → Concrete → Type 0)
+    (sound : Soundness.AreSound answers program.declarations environment Describes) where
+  mod _ (id : ShapeId) (ty : Concrete) (describes : Describes id ty) where
+    has_field : (variant index offset : ℕ)
+        → (shapes_from answers).offset id variant index ≡ some offset
+        → (inner : Concrete) × (field_at program.declarations ty variant index
+            ≡ some (offset, inner))
+          × ((it : ShapeId)
+              → to_maybe (answers.field id variant index) ≡ some it
+              → Describes it inner)
+    has_field variant index offset found =
+        let (own, is_own, has_offset) = bind_found (to_maybe (answers.get id)) _ found in
+        let is_got = was_some (answers.get id) own is_own in
+        let (shape, has_shape, matches) =
+          subst
+            (λ got. MatchOption got (shape_of program.declarations ty ≡ none) λ it.
+              (shape : Semantics.Shape) × (shape_of program.declarations ty ≡ some shape)
+              × Matches it shape)
+            is_got (sound.get id ty describes) in
+        let (inner, has_type, if_known) =
+          sound.field id ty own variant index offset describes is_got has_offset in
+        let (variants, has_variants, is_inner) =
+          bind_found (variants_of program.declarations ty) _ has_type in
+        let (offsets, has_offsets, is_offset) =
+          bind_found (get_elem? (offsets_in own.parts) variant) _ has_offset in
+        let (fields, has_fields, are_offsets) =
+          mapped_from (map λ (field : Semantics.Field). field.offset) shape.variants variant
+            (ap (λ all. get_elem? all variant) (sym matches.offsets) ∙ has_offsets) in
+        let (field, is_field, is_at) =
+          mapped_from (λ (field : Semantics.Field). field.offset) fields index
+            (ap (λ all. get_elem? all index) are_offsets ∙ is_offset) in
+        (inner, rw (has_shape, has_fields, is_field, has_variants, is_inner, is_at),
+          λ it is_known.
+            subst (λ got. IfSome got λ known. Describes known inner)
+              (was_some (answers.field id variant index) it is_known) if_known)
+
+    has_tags : (got : Prelude-Option Shape)
+        → answers.get id ≡ got
+        → MatchOption got (shape_of program.declarations ty ≡ none) (λ it.
+          (shape : Semantics.Shape) × (shape_of program.declarations ty ≡ some shape)
+          × Matches it shape)
+        → 0 < count_variants program.declarations ty
+        → HasTags (shapes_from answers) program.declarations id ty
+    unfolding count_variants tag_bytes untagged_variant tag_for variant_with
+    has_tags None _ has_none has_some =
+        let is_zero : count_variants program.declarations ty ≡ 0 = rw has_none in
+        absurd (omega only (is_zero, has_some))
+    has_tags (Some _) is_got (shape, has_shape, matches) _ = record {
+      count = rw (is_got, has_shape, matches.offsets) (length-map shape.variants _);
+      bytes = rw (is_got, has_shape) matches.tag;
+      untagged = rw (is_got, has_shape) matches.untagged;
+      number = λ _ _. rw (is_got, has_shape, matches.tags);
+      only_variant = rw (is_got, has_shape, matches.tags, matches.untagged);
+    }
+
+  pub answers_are_sound :
+      program.declarations.target ≡ x86_64
+      → AreSound (shapes_from answers) (context_in program environment) Describes
+  answers_are_sound is_for_x86 = record {
+    shape = λ ty id found.
+        let (it, is_written, has_shape) = bind_found (written ty) _ found in
+        let (own, is_own, describes) =
+          sound.shape it id (was_some (answers.shape it) id has_shape) in
+        let means : ty ≡ ty_of it = ty_of-written ty ∙ ap (meaning_or ty) is_written in
+        let same : concrete_type program.declarations.target environment ty
+            ≡ concrete_type x86_64 environment (ty_of it) =
+          λ i. concrete_type (is_for_x86 i) environment (means i) in
+        (own, same ∙ is_own, describes);
+    layout = λ id ty describes.
+        let (it, has_layout, has_extent) = sound.layout id ty describes in
+        (it, has_layout, ap (λ (extent : Extent). extent.size) has_extent,
+          ap (λ (extent : Extent). extent.align) has_extent);
+    scalar_kind = λ id ty own describes.
+        scalar_kinds_agree ty (answers.kind id) own (sound.kind id ty describes);
+    field = λ id ty variant index offset describes. has_field id ty describes variant index offset;
+    element = λ id ty count describes is_array.
+        let (own, is_array_of, has_element) =
+          has_elements ty (answers.kind id) count (sound.kind id ty describes) is_array in
+        (own, is_array_of,
+          λ it is_known.
+            let (inner, is_inner, stands) =
+              sound.element id it ty describes (was_some (answers.element id) it is_known) in
+            let same : inner ≡ own = cc only (sym is_inner ∙ has_element) in
+            subst (Describes it) same stands);
+    vector = λ id ty describes is_vector.
+        let (own, count, is_it, has_element) =
+          is_simd ty (answers.kind id) (sound.kind id ty describes) is_vector in
+        (own, count, is_it,
+          λ it is_known.
+            let (inner, is_inner, stands) =
+              sound.element id it ty describes (was_some (answers.element id) it is_known) in
+            let same : inner ≡ own = cc only (sym is_inner ∙ has_element) in
+            subst (Describes it) same stands);
+    tags = λ id ty describes.
+        has_tags id ty describes (answers.get id) refl (sound.get id ty describes);
+  }
+
+-- Two fields of `IsPlanFor`, whose `Describes` is `StandsFor` in every environment.
+mod _ (layouts : Layouts) (program : Program) (f : Syntax.Function)
+    (is_for : IsFor layouts program.declarations f.generics) (environment : Environment)
+    (may_run : MayRunIn program f environment) where
+  is_instance : instantiate program.declarations f.generics may_run.0 ≡ some environment
+  is_instance =
+      let (own, is_own, same) =
+        bind_found (instantiate program.declarations f.generics may_run.0) _ may_run.1 in
+      let is_context : context_in program own ≡ context_in program environment = cc only same in
+      is_own ∙ λ i. some (is_context i).environment
+
+  pub layouts_have_values :
+      (shapes_of layouts).terms_have_values ≡ true → all is_some environment ≡ true
+  layouts_have_values says_so =
+      is_for.has_values may_run.0 environment is_instance (grind_qf only says_so)
+
+  pub layouts_have_shapes :
+      program.declarations.target ≡ x86_64
+      → all is_some environment ≡ true
+      → AreSound
+          (shapes_of layouts)
+          (context_in program environment)
+          (StandsFor layouts program.declarations)
+  layouts_have_shapes is_for_x86 has_values =
+      answers_are_sound (answers_of layouts) program environment _
+        (is_for.sound may_run.0 environment is_instance has_values) is_for_x86

@@ -1,0 +1,295 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Splitting: keeping a struct or an enum in one local for each field, and one for its variant.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, Function, FunctionRef, Intrinsic, Local, Operand, Place, Rvalue,
+    Statement, Ty, abort, assign, block, call, constant, construct, copy, exit, extract, int,
+    intrinsic, label, local_types, loop, method, operand, return, skip, store, switch, u32, unit,
+    unreachable, variant_of, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, array_of, instance_of, variants_of
+from RattleLanguage.Value use int, unit
+from RattleMirOptimizer.Operands use
+    DefinitionBy, EachBy, IsCond, IsSwitch, PlaceBy, arm_for, have_layouts, root_type
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Part : Type 0 where
+  pub ty : Ty
+  pub tag : Option Local  -- a struct has none
+  pub fields : List (List Local)  -- by variant
+
+pub data Slot : Type 0 where
+  tag_slot : Slot
+  field_slot : (variant index : ℕ) → Slot
+
+abbrev pub local_in : Part → Slot → Option Local
+local_in part tag_slot = part.tag
+local_in part (field_slot variant index) =
+    bind (get_elem? part.fields variant) λ locals. get_elem? locals index
+
+-- The new function has the old one's locals, then those of the parts, and then temporaries.
+pub record Splitting : Type 0 where
+  pub context : Context
+  pub old_types : List Ty
+  pub new_types : List Ty
+  pub parts : Local → Option Part
+  pub first_temporary : Local
+
+pub record HasType (s : Splitting) (x : Local) (ty : Concrete) : Type 0 where
+  pub written : Ty
+  pub is_written : get_elem? s.new_types x ≡ some written
+  pub means : concrete s.context written ≡ some ty
+
+abbrev pub has_parts : Concrete → Bool
+has_parts (instance_of _ _) = true
+has_parts (array_of _ _) = true
+has_parts _ = false
+
+pub record IsPart (s : Splitting) (x : Local) (part : Part) : Type 0 where
+  pub own : Concrete
+  pub has_parts : has_parts own ≡ true
+  pub is_flat : has_overlaid_fields s.context.declarations own ≡ false
+  pub of_local : get_elem? s.old_types x ≡ some part.ty
+  pub of_type : concrete s.context part.ty ≡ some own
+  pub has_fields : (variants : List (List Concrete))
+      → variants_of s.context.declarations own ≡ some variants
+      → EachBy (EachBy (HasType s)) part.fields variants
+  pub has_tag : (tag : Local) → part.tag ≡ some tag → get_elem? s.new_types tag ≡ some (int u32)
+  pub tag_fits : length part.fields ≤ cond (is_some part.tag) (2 ^ 32) 1
+  pub is_new : (slot : Slot) (y : Local)
+      → local_in part slot ≡ some y
+      → (length s.old_types ≤ y) × (y < s.first_temporary)
+
+pub record IsWellFormed (s : Splitting) : Type 0 where
+  pub in_order : length s.old_types ≤ s.first_temporary
+  pub each : (x : Local) (part : Part) → s.parts x ≡ some part → IsPart s x part
+  pub are_apart : (x x' y : Local) (part part' : Part) (slot slot' : Slot)
+      → s.parts x ≡ some part
+      → s.parts x' ≡ some part'
+      → local_in part slot ≡ some y
+      → local_in part' slot' ≡ some y
+      → (x ≡ x') × (slot ≡ slot')
+
+-- ---- Code for one part
+
+abbrev pub variant_in : Part → Operand
+variant_in part = elim part.tag [ some tag ↦ copy tag | none ↦ constant (int u32) 0 ]
+
+abbrev pub set_tag : Part → Rvalue → Body
+set_tag part e = elim part.tag [ some tag ↦ assign tag e ⨾ skip | none ↦ skip ]
+
+abbrev pub assign_each : List Local → (value : (index : ℕ) → Rvalue) → Body
+assign_each [] _ = skip
+assign_each (x ∷ rest) value = assign x (value 0) ⨾ assign_each rest λ index. value (suc index)
+
+abbrev pub copy_each : List Local → List Operand → Body
+copy_each targets sources =
+    assign_each targets λ index. operand (native.List.get_or sources index (constant unit 0))
+
+-- Runs the body for the variant that the part holds.
+pub data ByVariant (part : Part) (body : (variant : ℕ) (fields : List Local) → Body)
+    : Body → Type 0 where
+  for_struct : (fields : List Local)
+      → part.tag ≡ none
+      → get_elem? part.fields 0 ≡ some fields
+      → ByVariant part body (body 0 fields)
+  for_enum : (tag : Local) (arms : Arms)
+      → part.tag ≡ some tag
+      → ((variant : ℕ) (fields : List Local)
+          → get_elem? part.fields variant ≡ some fields
+          → arm_for arms variant ≡ body variant fields)
+      → ByVariant part body (switch (copy tag) arms ⨾ skip)
+
+abbrev pub Gathers : Part → (target : Local) → Body → Type 0
+Gathers part target =
+    ByVariant part
+      λ variant fields. assign target (construct part.ty variant (map copy fields)) ⨾ skip
+
+pub data Scatters (part : Part) (source : Operand) : Body → Type 0 where
+  scatters : {body : Body}
+      → ByVariant part (λ variant fields. assign_each fields (extract source variant)) body
+      → Scatters part source (append (set_tag part (variant_of source)) body)
+
+-- ---- Statements
+
+-- Pairs of a split local and a temporary that holds its whole value.
+abbrev pub Wholes : Type 0
+Wholes = List (Local × Local)
+
+abbrev pub is_method : FunctionRef → Bool
+is_method (method _ _ _ _) = true
+is_method _ = false
+
+-- The statement reads `x` before it can abort. Otherwise gathering an unassigned `x` would add a fault.
+pub data ReadsFirst (context : Context) (x : Local) : Statement → Type 0 where
+  to_return : ReadsFirst context x (return (copy x))
+  to_store : (place : Place)
+      → have_layouts context [ root_type place ] ≡ true
+      → ReadsFirst context x (store place (copy x))
+  to_copy : (y : Local) → ReadsFirst context x (assign y (operand (copy x)))
+  to_construct : (y : Local) (ty : Ty) (variant index : ℕ) (fields : List Operand)
+      → get_elem? fields index ≡ some (copy x)
+      → ReadsFirst context x (assign y (construct ty variant fields))
+  to_intrinsic : (y : Local) (name : Intrinsic) (index : ℕ) (operands : List Operand)
+      → get_elem? operands index ≡ some (copy x)
+      → ReadsFirst context x (assign y (intrinsic name operands))
+  to_call : (y : Local) (callee : FunctionRef) (index : ℕ) (arguments : List Operand)
+      → is_method callee ≡ false
+      → get_elem? arguments index ≡ some (copy x)
+      → ReadsFirst context x (call y callee arguments)
+
+mod _ (s : Splitting) where
+  pub data Whole (wholes : Wholes) : Operand → Operand → Type 0 where
+    whole_constant : (ty : Ty) (bits : ℕ) → Whole wholes (constant ty bits) (constant ty bits)
+    not_split :
+        (x : Local) → x < length s.old_types → s.parts x ≡ none → Whole wholes (copy x) (copy x)
+    gathered : (position : ℕ) (x temporary : Local)
+        → get_elem? wholes position ≡ some (x, temporary)
+        → Whole wholes (copy x) (copy temporary)
+
+  -- Gathers what a statement reads, in temporaries below `next`.
+  pub data Gathered (statement : Statement) : Wholes → (next : Local) → Body → Type 0 where
+    none_gathered : Gathered statement [] s.first_temporary skip
+    one_more :
+        {wholes : Wholes} {next : Local} {earlier body : Body} (x temporary : Local) (part : Part)
+        → Gathered statement wholes next earlier
+        → s.parts x ≡ some part
+        → ReadsFirst s.context x statement
+        → next ≤ temporary
+        → get_elem? s.new_types temporary ≡ some part.ty
+        → Gathers part temporary body
+        → Gathered statement ((x, temporary) ∷ wholes) (suc temporary) (append earlier body)
+
+  -- Gives `x` an operand's value.
+  pub data Sets (x : Local) (source : Operand) : Body → Type 0 where
+    sets_whole : s.parts x ≡ none → Sets x source (assign x (operand source) ⨾ skip)
+    sets_part : {body : Body} (part : Part)
+        → s.parts x ≡ some part
+        → Scatters part source body
+        → Sets x source body
+
+  pub data SplitLeaf (wholes : Wholes) : Statement → Body → Type 0 where
+    by_construct :
+        {old new : List Operand} (x : Local) (part : Part) (ty : Ty) (variant : ℕ)
+        (fields : List Local)
+        → s.parts x ≡ some part
+        → get_elem? part.fields variant ≡ some fields
+        → EachBy (Whole wholes) old new
+        → SplitLeaf wholes
+            (assign x (construct ty variant old))
+            (append (copy_each fields new) (set_tag part (operand (constant (int u32) variant))))
+    by_copy : {body : Body} (x y : Local) (to from : Part)
+        → x ≢ y
+        → s.parts x ≡ some to
+        → s.parts y ≡ some from
+        → to.ty ≡ from.ty
+        → ByVariant from
+            (λ variant fields.
+              copy_each (native.List.get_or to.fields variant []) (map copy fields))
+            body
+        → SplitLeaf wholes
+            (assign x (operand (copy y)))
+            (append (set_tag to (operand (variant_in from))) body)
+    by_tag : {body : Body} (x y : Local) (from : Part)
+        → x ≢ y
+        → s.parts y ≡ some from
+        → Sets x (variant_in from) body
+        → SplitLeaf wholes (assign x (variant_of (copy y))) body
+    by_field : {body : Body} (x y field : Local) (from : Part) (variant index : ℕ)
+        → x ≢ y
+        → s.parts y ≡ some from
+        → local_in from (field_slot variant index) ≡ some field
+        → Sets x (copy field) body
+        → SplitLeaf wholes (assign x (extract (copy y) variant index)) body
+    into_whole : {old new : Local → Statement} (x : Local)
+        → s.parts x ≡ none
+        → DefinitionBy (Whole wholes) old new
+        → SplitLeaf wholes (old x) (new x ⨾ skip)
+    into_part : {old new : Local → Statement} {body : Body} (x temporary : Local) (part : Part)
+        → s.parts x ≡ some part
+        → DefinitionBy (Whole wholes) old new
+        → s.first_temporary ≤ temporary
+        → get_elem? s.new_types temporary ≡ some part.ty
+        → Scatters part (copy temporary) body
+        → SplitLeaf wholes (old x) (new temporary ⨾ body)
+    whole_store : {p q : Place} {a b : Operand}
+        → PlaceBy (Whole wholes) p q
+        → Whole wholes a b
+        → SplitLeaf wholes (store p a) (store q b ⨾ skip)
+    whole_return :
+        {a b : Operand} → Whole wholes a b → SplitLeaf wholes (return a) (return b ⨾ skip)
+    same_exit : (depth : ℕ) → SplitLeaf wholes (exit depth) (exit depth ⨾ skip)
+    same_abort : (kind : AbortKind) → SplitLeaf wholes (abort kind) (abort kind ⨾ skip)
+    same_unreachable : SplitLeaf wholes unreachable (unreachable ⨾ skip)
+    no_label : (number : ℕ) → SplitLeaf wholes (label number) skip
+
+  pub data Split : (old new : Body) → Type 0 where
+    split_skip : Split skip skip
+    split_both : {a a' b b' : Body} → Split a a' → Split b b' → Split (append a b) (append a' b')
+    split_leaf : {statement : Statement} {wholes : Wholes} {next : Local} {first rest : Body}
+        → Gathered statement wholes next first
+        → SplitLeaf wholes statement rest
+        → Split (statement ⨾ skip) (append first rest)
+    split_block : {old new : Body} → Split old new → Split (block old ⨾ skip) (block new ⨾ skip)
+    split_loop : {old new : Body} → Split old new → Split (loop old ⨾ skip) (loop new ⨾ skip)
+    split_storage : {old new : Body} (x : Local) (ty : Ty)
+        → s.parts x ≡ none
+        → Split old new
+        → Split (with_storage x ty old ⨾ skip) (with_storage x ty new ⨾ skip)
+    split_cond : {a b : Operand} {t t' f f' new : Body}
+        → Whole [] a b
+        → Split t t'
+        → Split f f'
+        → IsCond b t' f' new
+        → Split (Statement.cond a t f ⨾ skip) new
+    split_switch : {a b : Operand} {old arms : Arms} {new : Body}
+        → Whole [] a b
+        → ((bits : ℕ) → Split (arm_for old bits) (arm_for arms bits))
+        → IsSwitch b arms new
+        → Split (switch a old ⨾ skip) new
+
+  -- Scatters each split local below the count.
+  pub data Starts : (count : ℕ) → Body → Type 0 where
+    no_parameters : Starts 0 skip
+    whole_parameter :
+        {x : Local} {earlier : Body} → Starts x earlier → s.parts x ≡ none → Starts (suc x) earlier
+    split_parameter : {x : Local} {earlier body : Body} (part : Part)
+        → Starts x earlier
+        → s.parts x ≡ some part
+        → Scatters part (copy x) body
+        → Starts (suc x) (append earlier body)
+
+abbrev pub splitting :
+    Context → Function → (more : List Ty) (parts : Local → Option Part) → Local → Splitting
+splitting context f more parts first_temporary = record {
+  context = context;
+  old_types = local_types f;
+  new_types = f.parameters ++ (f.variables ++ more);
+  parts = parts;
+  first_temporary = first_temporary;
+}
+
+-- The pass may turn `f` into `with_body f more body`.
+pub record IsSplit (context : Context) (f : Function) (more : List Ty) (body : Body) : Type 0 where
+  pub parts : Local → Option Part
+  pub first_temporary : Local
+  pub start : Body
+  pub rest : Body
+  pub has_layouts : have_layouts context more ≡ true
+  pub is_well_formed : IsWellFormed (splitting context f more parts first_temporary)
+  pub of_parameters :
+      Starts (splitting context f more parts first_temporary) (length f.parameters) start
+  pub of_body : Split (splitting context f more parts first_temporary) f.body rest
+  pub is_body : append start rest ≡ body

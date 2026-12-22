@@ -1,0 +1,604 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a function keeps its locals.
+//!
+//! Below `rbp` come the tables' address, the result's address, the locals and their spares. Then
+//! come the storage and temporaries of whichever statements are running. Anything whose size is
+//! known only at run time is allocated below all of those.
+
+ghost { from Rattle.assembler.types use instruction-Register as Register };
+ghost { from Rattle.layout.specs.Internal.Functions use answers_of };
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.mir.specs.Items use generics_of };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from Rattle.mir.types use ty-Ty as Ty };
+ghost { from Rattle.x64_backend.specs.Bounds use CanAdd, IsSmall, height };
+ghost { from Rattle.x64_backend.specs.Frames.Currents use IsCurrentRepr };
+ghost { from Rattle.x64_backend.specs.Frames.Locals use AreCurrent, Locals };
+ghost { from Rattle.x64_backend.specs.Meaning use marked, repr_from };
+ghost { from Rattle.x64_backend.types use frame-Repr as Repr };
+ghost { use Rattle.x64_refinement.specs.Convention };
+ghost { use Rattle.x64_refinement.specs.Internal.Frame as spec };
+ghost { from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of };
+ghost { from Rattle.x64_refinement.specs.Internal.Prologue use is_open };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk, MatchResult, OnOk };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.List use List as Items, map };
+
+use crate::refusal::Refusal;
+use crate::vector::spares::{name_vectors, scope_spare_types, shows_lanes, spare_types};
+use assembler::{Address, Register};
+use layout::{Kind, Layouts, ShapeId};
+use limits::MAX_OFFSET;
+use mir::{Format, Function, Generics, IntTy, List, Local, TermIndex, Ty};
+use std::marker::Model;
+
+pub const TABLES: Address = Address {
+    base: Register::Rbp,
+    offset: -8,
+};
+
+pub const RESULT: Address = Address {
+    base: Register::Rbp,
+    offset: -16,
+};
+
+/// A value that fits in a register. In the frame it is extended to 64 bits.
+#[derive(Clone, Copy)]
+pub enum Scalar {
+    Bool,
+    /// It has at most 64 bits. A pointer is a `u64`.
+    Int(IntTy),
+    Float(Format),
+}
+
+/// What the code knows about a type.
+#[derive(Clone, Copy)]
+pub enum Repr {
+    Unit,
+    Scalar(Scalar),
+    /// This many bytes, with this shape.
+    Fixed(u32, ShapeId),
+    /// Its layout is in this term's table.
+    Open(TermIndex),
+}
+
+/// A local's place in the frame. For an open type, that holds the address of a buffer.
+#[derive(Clone, Copy)]
+pub struct Home {
+    pub address: Address,
+    pub repr: Repr,
+    /// The value is built where it goes, or stays where the caller has it.
+    pub is_away: bool,
+    pub ghost is_below: { height address ≡ 0 },
+    pub ghost is_small: { IsSmall repr },
+}
+
+/// The locals' homes, with the layouts that gave their shapes.
+#[derive(Drop)]
+pub struct Frame<'a> {
+    layouts: &'a Layouts<'a>,
+    homes: Vec<Home>,
+    /// How many of the homes are for MIR's locals. The spares' come next.
+    own: u32,
+    /// The bytes that those take.
+    own_size: u32,
+    spare: Vec<Ty>,
+    size: u32,
+    ghost invariant: {
+        record {
+          current : AreCurrent layouts.now homes;
+          fits : size ≤ MAX_OFFSET;
+          own_fit : own_size ≤ MAX_OFFSET;
+          are_few : own ≤ MAX_OFFSET;
+        }
+    },
+}
+
+impl<'a> Model for Frame<'a> {
+    ghost Value = { Locals };
+
+    ghost Frame = {
+        λ layouts homes own own_size spare size. record {
+          layouts = layouts.now;
+          homes = homes;
+          own = own;
+          own_size = own_size;
+          spare = spare;
+          size = size;
+        }
+    };
+}
+
+impl<'a> Frame<'a> {
+    ghost { from Rattle.x64_backend.specs.Emits use HasHomes, IsHomeOf };
+    ghost {
+      from Rattle.x64_backend.specs.Inputs use AddsHome, AreAllMarked, AreMarked, IsPlanOf, Lacks
+    };
+    ghost { from Rattle.x64_backend.specs.Frames.Spares use AreSpares };
+    ghost { from Rattle.x64_backend.specs.Statements.Witness use IsFrameInside };
+    ghost {
+      from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector, has_lane_spare
+    };
+
+    /// `homes` is a buffer to reuse. `placed` marks the locals whose values stay out of the frame.
+    pub fn new(
+        function: &Function<'_>,
+        layouts: &'a Layouts<'a>,
+        mut homes: Vec<Home>,
+        placed: &[bool],
+    ) -> Result<Frame<'a>, Refusal>
+        ensures homes {
+            IfOk result λ it. (plan : spec.Plan)
+              → IsPlanOf plan function.now layouts.now
+              → plan.spare ≡ map ty_of it.spare
+              → AreAllMarked plan placed.now
+              → HasHomes plan it
+        }
+        ensures layouts { IfOk result λ it. it.layouts ≡ layouts.now }
+    {
+        homes.clear();
+        let mut frame = Frame {
+            layouts,
+            homes,
+            own: 0,
+            own_size: 0,
+            spare: Vec::new(),
+            size: 16,
+        };
+
+        let lent = lendable(placed, Repr::of(function.result, layouts));
+        frame.add_all(function.parameters.clone(), lent, true)?;
+        frame.add_all(function.variables.clone(), placed, false)?;
+        let spare = frame.spares_for(function);
+        frame.add_spares(spare)?;
+        Ok(frame)
+    }
+
+    /// Most functions have no vector, and need no spares.
+    fn spares_for(&self, function: &Function<'_>) -> Vec<Ty>
+        ensures {
+            AreSpares
+              (shapes_of self.now.layouts)
+              (generics_of function.now.generics)
+              (map ty_of function.now.parameters ++ map ty_of function.now.variables)
+              (map ty_of result)
+        }
+    {
+        if self.shows_vectors()
+            || (self.has_open_locals() && name_vectors(function.generics.terms.clone()))
+        {
+            spare_types(function, self.layouts())
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the layouts say that some local is a vector.
+    pub fn shows_vectors(&self) -> bool {
+        for home in self.homes.as_slice() {
+            if shows_lanes(home.repr, self.layouts) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A copy with homes for a scope's variables too. `generics` are the scope's.
+    pub fn with_more(
+        &self,
+        variables: List<'_, Ty>,
+        generics: &Generics<'_>,
+    ) -> Result<Frame<'a>, Refusal>
+        ensures homes {
+            IfOk result
+              (IsFrameInside self.now (map ty_of variables) (generics_of generics.now))
+        }
+        ensures layouts { IfOk result λ it. it.layouts ≡ self.now.layouts }
+    {
+        let spare = scope_spare_types(
+            &self.spare,
+            self.own,
+            variables.clone(),
+            generics,
+            self.layouts,
+        );
+
+        let mut frame = self.without_spares();
+        frame.add_all(variables, &[], false)?;
+        frame.add_spares(spare)?;
+        Ok(frame)
+    }
+
+    fn without_spares(&self) -> Frame<'a>
+        ensures homes { result.homes ≡ take self.now.own self.now.homes }
+        ensures size { result.size ≡ self.now.own_size }
+        ensures layouts { result.layouts ≡ self.now.layouts }
+    {
+        let mut homes = self.homes.as_slice().to_vec();
+        homes.truncate(self.own as usize);
+        Frame {
+            layouts: self.layouts,
+            homes,
+            own: 0,
+            own_size: 0,
+            spare: Vec::new(),
+            size: self.own_size,
+        }
+    }
+
+    /// Comes after MIR's locals.
+    fn add_spares(&mut self, spare: Vec<Ty>) -> Result<(), Refusal>
+        ensures homes {
+            OnOk result (
+              (plan : spec.Plan)
+              → shapes_of self.old.layouts ≡ plan.shapes
+              → plan.spare ≡ map ty_of spare
+              → Lacks plan self.old plan.spare
+              → AreSpares plan.shapes plan.f.generics (Syntax.local_types plan.f) plan.spare
+              → HasHomes plan self.new)
+        }
+        ensures spare { OnOk result (self.new.spare ≡ spare) }
+        ensures layouts { OnOk result (self.new.layouts ≡ self.old.layouts) }
+    {
+        let own = self.len()?;
+        let own_size = self.size;
+
+        self.add_all(List::new(&spare), &[], false)?;
+        self.own = own;
+        self.own_size = own_size;
+        self.spare = spare;
+        Ok(())
+    }
+
+    pub fn add_all(
+        &mut self,
+        types: List<'_, Ty>,
+        placed: &[bool],
+        lends: bool,
+    ) -> Result<(), Refusal>
+        ensures homes {
+            OnOk result (
+              (plan : spec.Plan) (rest : Items Syntax.Ty)
+              → shapes_of self.old.layouts ≡ plan.shapes
+              → AreMarked plan placed.now lends (length self.old.homes) (length types)
+              → Lacks plan self.old (map ty_of types ++ rest)
+              → Lacks plan self.new rest)
+        }
+        ensures layouts { OnOk result (self.new.layouts ≡ self.old.layouts) }
+    {
+        for ty in types {
+            let repr = Repr::of(ty, self.layouts());
+            let is_away = is_marked(placed, self.homes.len()) & repr.may_be_away(lends);
+            self.add(repr, is_away)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, repr: Repr, is_away: bool) -> Result<(), Refusal>
+        requires small { IsSmall repr }
+        requires current { IsCurrentRepr self.old.layouts repr }
+        ensures size {
+            OnOk result (
+              self.new.size ≡ self.old.size
+                + spec.home_size (cond is_away spec.no_repr (repr_from repr)))
+        }
+        ensures homes { OnOk result (AddsHome self.old self.new repr is_away) }
+        ensures layouts { OnOk result (self.new.layouts ≡ self.old.layouts) }
+    {
+        let bytes = match repr {
+            _ if is_away => 8,
+            Repr::Unit => 0,
+            Repr::Fixed(size, _) => padded(size),
+            Repr::Scalar(_) | Repr::Open(_) => 8,
+        };
+
+        self.size = deeper(self.size, bytes, 1)?;
+        self.homes.push(Home {
+            address: at_depth(self.size),
+            repr,
+            is_away,
+        });
+        Ok(())
+    }
+
+    pub fn into_homes(self) -> Vec<Home> {
+        let Frame { homes, .. } = self;
+        homes
+    }
+
+    #[inline]
+    pub fn layouts(&self) -> &'a Layouts<'a>
+        ensures { result.now ≡ self.now.layouts }
+    {
+        self.layouts
+    }
+
+    pub fn size(&self) -> u32
+        ensures value { result ≡ self.now.size }
+        ensures fits { result ≤ MAX_OFFSET }
+    {
+        self.size
+    }
+
+    pub fn has_open_locals(&self) -> bool
+        ensures { result ≡ false → All (λ it. is_open (repr_from it.repr) ≡ false) self.now.homes }
+    {
+        self.homes
+            .iter()
+            .any(|home| matches!(home.repr, Repr::Open(_)))
+    }
+
+    fn len(&self) -> Result<u32, Refusal>
+        ensures value { IfOk result λ it. it ≡ length self.now.homes }
+        ensures bound { IfOk result λ it. it ≤ MAX_OFFSET }
+    {
+        if self.homes.len() > MAX_OFFSET as usize {
+            return Err(Refusal::LargeFrame);
+        }
+        Ok(self.homes.len() as u32)
+    }
+
+    pub fn has_spares(&self) -> bool
+        ensures { result ≡ false → self.now.spare ≡ [] }
+    {
+        !self.spare.is_empty()
+    }
+
+    /// How many locals MIR has.
+    pub fn own_count(&self) -> u32
+        ensures value { result ≡ self.now.own }
+        ensures bound { result ≤ MAX_OFFSET }
+    {
+        self.own
+    }
+
+    /// The spare that holds a lane of this local, if it is a vector whose lanes are known.
+    pub fn spare_of(&self, local: Local) -> Option<Local>
+        ensures {
+            IfSome result λ it. (plan : spec.Plan)
+              → HasHomes plan self.now
+              → (it ≡ spec.spare_of plan local) × IsVector plan local
+        }
+    {
+        let spare = self.own.checked_add(local)?;
+
+        match self.homes.get(spare as usize)?.repr {
+            Repr::Unit => None,
+            Repr::Scalar(_) | Repr::Fixed(..) | Repr::Open(_) => Some(spare),
+        }
+    }
+
+    /// Whether this local has a spare that is used.
+    pub fn has_spare(&self, local: Local) -> bool
+        ensures { (plan : spec.Plan) → HasHomes plan self.now → result ≡ has_lane_spare plan local }
+    {
+        match self.homes.get(self.own as usize + local as usize) {
+            Some(spare) => !matches!(spare.repr, Repr::Unit),
+            None => false,
+        }
+    }
+
+    /// Refuses a local that isn't in the frame.
+    #[inline(always)]
+    pub fn home(&self, local: Local) -> Result<Home, Refusal>
+        ensures found { IfOk result λ it. IsHomeOf self.now local it }
+        ensures current { IfOk result λ it. IsCurrentRepr self.now.layouts it.repr }
+    {
+        let home = self.entry(local)?;
+        if home.is_away {
+            return Err(Refusal::Unsupported);
+        }
+        Ok(home)
+    }
+
+    #[inline(always)]
+    pub fn find(&self, local: Local) -> Option<Home>
+        ensures { result ≡ slice_get self.now.homes local }
+    {
+        self.homes.get(local as usize).copied()
+    }
+
+    #[inline(always)]
+    pub fn entry(&self, local: Local) -> Result<Home, Refusal>
+        ensures found { IfOk result λ it. slice_get self.now.homes local ≡ Some it }
+        ensures current { IfOk result λ it. IsCurrentRepr self.now.layouts it.repr }
+    {
+        match self.homes.get(local as usize) {
+            Some(&home) => Ok(home),
+            None => Err(Refusal::IllTyped),
+        }
+    }
+}
+
+/// A large result may be built early, over an argument.
+fn lendable(placed: &[bool], returned: Repr) -> &[bool]
+    ensures { result.now ≡ cond (spec.is_large (repr_from returned)) [] placed.now }
+{
+    match returned {
+        Repr::Fixed(size, _) if size > 64 => &[],
+        _ => placed,
+    }
+}
+
+fn is_marked(placed: &[bool], local: usize) -> bool
+    ensures { result ≡ marked placed.now local }
+{
+    match placed.get(local) {
+        Some(&is_placed) => is_placed,
+        None => false,
+    }
+}
+
+impl Repr {
+    fn may_be_away(self, lends: bool) -> bool
+        ensures {
+            result ≡ cond lends (spec.is_far (repr_from self)) (spec.is_fixed (repr_from self))
+        }
+    {
+        match self {
+            Repr::Fixed(size, _) => !lends || size > 16,
+            Repr::Open(_) => lends,
+            Repr::Unit | Repr::Scalar(_) => false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn of(ty: Ty, layouts: &Layouts<'_>) -> Repr
+        ensures value { repr_from result ≡ spec.repr_of (shapes_of layouts.now) (ty_of ty) }
+        ensures small { IsSmall result }
+        ensures current { IsCurrentRepr layouts.now result }
+    {
+        match ty {
+            Ty::Term(term) => Repr::of_term(term, layouts),
+            _ => Repr::of_scalar(ty, layouts),
+        }
+    }
+
+    fn of_term(term: TermIndex, layouts: &Layouts<'_>) -> Repr
+        ensures value {
+            repr_from result ≡ spec.repr_of (shapes_of layouts.now) (ty_of (Ty.Term term))
+        }
+        ensures small { IsSmall result }
+        ensures current { IsCurrentRepr layouts.now result }
+    {
+        let Some(shape) = layouts.shape(Ty::Term(term)) else {
+            return Repr::Open(term);
+        };
+
+        let size = layouts.layout(shape).size();
+        match layouts.kind(shape) {
+            Kind::Scalar(scalar) => Repr::of_scalar(scalar, layouts),
+            _ if size <= limits::MAX_FIXED_VALUE_BYTES => Repr::Fixed(size as u32, shape),
+            _ => Repr::Open(term),
+        }
+    }
+
+    #[inline(always)]
+    fn of_scalar(ty: Ty, layouts: &Layouts<'_>) -> Repr
+        requires { (index : ℕ) → ty ≢ Ty.Term index }
+        ensures value { repr_from result ≡ spec.repr_of_known (shapes_of layouts.now) (ty_of ty) }
+        ensures small { IsSmall result }
+        ensures current { IsCurrentRepr layouts.now result }
+    {
+        match ty {
+            Ty::Unit => Repr::Unit,
+            Ty::Bool => Repr::Scalar(Scalar::Bool),
+            Ty::Usize | Ty::RawPointer | Ty::NonNull => Repr::Scalar(Scalar::Int(IntTy::U64)),
+            Ty::Isize => Repr::Scalar(Scalar::Int(IntTy::I64)),
+            Ty::Int(IntTy::U128 | IntTy::I128) => Repr::Fixed(16, scalar_shape(ty, layouts)),
+            Ty::Int(ty) => Repr::Scalar(Scalar::Int(ty)),
+            Ty::Float(format) | Ty::MaybeNan(format) => Repr::Scalar(Scalar::Float(format)),
+            Ty::Term(_) => unreachable!(),
+        }
+    }
+
+    /// Whether it is a 128-bit integer.
+    #[inline(always)]
+    pub fn is_long(self, layouts: &Layouts<'_>) -> bool
+        ensures { result ≡ spec.is_long (shapes_of layouts.now) (repr_from self) }
+    {
+        let Repr::Fixed(size, shape) = self else {
+            return false;
+        };
+        if size != 16 {
+            return false;
+        }
+        matches!(layouts.kind(shape), Kind::Scalar(_))
+    }
+
+    #[inline(always)]
+    pub fn expect_scalar(self) -> Result<Scalar, Refusal>
+        ensures { IfOk result λ it. self ≡ Repr.Scalar it }
+    {
+        match self {
+            Repr::Scalar(scalar) => Ok(scalar),
+            _ => Err(Refusal::IllTyped),
+        }
+    }
+}
+
+/// How far below `rbp` a new allocation starts, if `depth` bytes are taken.
+#[inline]
+pub fn deeper(depth: u32, size: u32, align: u32) -> Result<u32, Refusal>
+    requires { 0 < align }
+    ensures value { IfOk result λ it. it ≡ spec.deeper depth size align }
+    ensures bound { IfOk result λ it. it ≤ MAX_OFFSET }
+{
+    let end = (depth as u64 + size as u64 + align as u64 - 1) / align as u64 * align as u64;
+    if end > MAX_OFFSET as u64 {
+        return Err(Refusal::LargeFrame);
+    }
+    Ok(end as u32)
+}
+
+/// A size, rounded up to whole words.
+pub fn padded(size: u32) -> u32
+    requires { size ≤ spec.largest_fixed }
+    ensures { result ≡ Convention.padded size }
+{
+    (size + 7) / 8 * 8
+}
+
+pub fn at_depth(depth: u32) -> Address
+    requires { depth ≤ MAX_OFFSET }
+    ensures value { result ≡ spec.below Register.Rbp depth }
+    ensures height { height result ≡ 0 }
+{
+    at(Register::Rbp, -(depth as i32))
+}
+
+pub fn at(base: Register, offset: i32) -> Address
+    ensures { result ≡ record { base = base; offset = offset } }
+{
+    Address { base, offset }
+}
+
+pub fn plus(address: Address, bytes: u32) -> Address
+    requires { CanAdd address bytes }
+    ensures value { result ≡ spec.plus address bytes }
+    ensures height { height result ≤ height address + bytes }
+{
+    at(address.base, address.offset + bytes as i32)
+}
+
+fn scalar_shape(ty: Ty, layouts: &Layouts<'_>) -> ShapeId
+    requires { (index : ℕ) → ty ≢ Ty.Term index }
+    ensures { (answers_of layouts.now).shape ty ≡ Some result }
+{
+    layouts.shape(ty).unwrap()
+}
+
+/// Whether a value of this type has a fixed place in a frame. Any other term is open.
+#[inline]
+pub fn fits_frame(term: TermIndex, layouts: &Layouts<'_>) -> bool
+    ensures {
+        result ≡ true → is_open (spec.repr_of (shapes_of layouts.now) (Syntax.generic term)) ≡ false
+    }
+{
+    match layouts.size(Ty::Term(term)) {
+        Some(size) => size <= limits::MAX_FIXED_VALUE_BYTES,
+        None => false,
+    }
+}
+
+/// A type's shape, or else its term: each scalar has a shape.
+pub fn shape_or_term(ty: Ty, layouts: &Layouts<'_>) -> Result<ShapeId, TermIndex>
+    ensures {
+        MatchResult result
+          (λ shape. (answers_of layouts.now).shape ty ≡ Some shape)
+          λ term. (ty ≡ Ty.Term term) × ((answers_of layouts.now).shape ty ≡ None)
+    }
+{
+    let Ty::Term(term) = ty else {
+        return Ok(scalar_shape(ty, layouts));
+    };
+    match layouts.shape(ty) {
+        Some(shape) => Ok(shape),
+        None => Err(term),
+    }
+}

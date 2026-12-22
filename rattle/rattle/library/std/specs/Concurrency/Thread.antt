@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a `JoinHandle` means.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Rattle.alloc.specs.Heap use allocation
+from Rattle.core.specs.Threads.Levels use Level
+from Rattle.core.specs.Unsafe.Memory use value_at
+from Rattle.os.specs.Local use exit_limit
+from Rattle.std.specs.Concurrency.Latch use Signal, fwaiter
+use Rattle.std.types as types
+from RattleAssertions.Shares use half, whole
+from RattleDescriptions.Calls use ThisCall
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin use Scalar
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula use Definition, Formula, fatom, finvariant, fown, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation, fsome
+from RattleOwnership.Formula.Forms use ffalse
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
+from RattleOwnership.Name use Name
+from RattleOwnership.References use variant
+from RattleOwnership.Stage use Extent, ending_at, unbounded, up_to
+from RattleOwnership.Tokens use Token
+pub from RattleSpecs.Accounts use MayDetach
+from RattleTriples.Measure use Depth
+from std.Bool use Bool, cond, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A new thread's level is the highest that its parent may wait for.
+abbrev pub child_level : (lock_limit : ℕ) → Level
+child_level limit = limit - 1
+
+-- A total thread's destructors may take the locks that its closure may.
+abbrev pub exit_level_at : (is_total : Bool) (lock_limit : ℕ) → Extent
+exit_level_at is_total limit = cond is_total (up_to (limit - exit_limit 0)) unbounded
+
+abbrev pub starting_at : (lock_limit : ℕ) (exit_level : Extent) → ThisCall → ThisCall
+starting_at limit level this =
+    record this { lock_limit = limit; alive = ending_at level; depth = Depth.unbounded }
+
+-- The call that a new thread makes in total code, if nobody joins it.
+abbrev pub detached_call : ThisCall → ThisCall
+detached_call this = starting_at this.lock_limit (exit_level_at true this.lock_limit) this
+
+-- The same for one that is joined.
+abbrev pub child_call : ThisCall → ThisCall
+child_call this = detached_call (record this { lock_limit = child_level this.lock_limit })
+
+-- The same for one that needn't end.
+abbrev pub endless_call : ThisCall → ThisCall
+endless_call this = starting_at this.lock_limit unbounded this
+
+-- A detached thread has its caller's limit, but its exit level depends on whether the call is total.
+abbrev pub InEitherMode {𝓁} : ThisCall → (ThisCall → Type 𝓁) → Type 𝓁
+InEitherMode this P =
+    (is_total : Bool) × P (starting_at this.lock_limit (exit_level_at is_total this.lock_limit) this)
+
+-- A partial call starts owing nothing, so there it may be made with any limit.
+abbrev pub AtSomeLimit {𝓁} : ThisCall → (ThisCall → Type 𝓁) → Type 𝓁
+AtSomeLimit this P = (z : ℕ × Extent) × P (starting_at z.0 z.1 this)
+
+pub record Handle : Type 0 where
+  -- It has one only if its work is total. It is on `lock_limit`'s scale, where the heap is at 0 and a
+  -- mutex of level n is at n + 1.
+  pub level : Option Level
+  -- A ghost variable, which is `nil` until it lists the thread's result.
+  pub outcome : ℕ
+
+abbrev pub level_in : (code : ℕ) → Option Level
+level_in zero = none
+level_in (suc level) = some level
+
+abbrev pub handle_of : Model → Handle
+handle_of m = record { level = level_in (number_of (left_of m)); outcome = number_of (right_of m) }
+
+abbrev pub first_field : Model → Model
+first_field m = left_of (right_of m)
+
+-- For a `total_if`.
+abbrev pub MayJoin : Option Level → (lock_limit : ℕ) → Type 0
+MayJoin none _ = ⊥
+MayJoin (some level) limit = level < limit
+
+-- ---- The result
+
+abbrev pub foutcome {𝓁} : Handle → Model → Formula {𝓁}
+foutcome h = fvariable h.outcome (half whole)
+
+-- The thread has returned this.
+abbrev pub fulfills {𝓁} : Handle → (result : Model) → Formula {𝓁}
+fulfills h result = foutcome h (pair result nil)
+
+abbrev pub IfReturned {𝓁} : (Model → Type 𝓁) → (outcome : Model) → Type 𝓁
+IfReturned Post (pair result _) = Post result
+IfReturned Post (number _) = Unit {𝓁}
+
+abbrev pub fpromise {𝓁} : Handle → (Ends → Model → Type 𝓁) → Formula {𝓁}
+fpromise h Post = fsome Model λ x. foutcome h x ⋆ fobservation (λ π. IfReturned (Post π) x)
+
+-- Whatever the thread returns satisfies Post.
+abbrev pub promises {𝓁} : Handle → (Post : Ends → Model → Type 𝓁) → Formula {𝓁}
+promises h Post = finvariant (fpromise h Post)
+
+-- The same two, for a handle that is inside a value. A refused spawn has none, and so promises nothing.
+abbrev pub promising {𝓁} : (Is : Ends → Handle → Type 0) (Post : Ends → Model → Type 𝓁) → Formula {𝓁}
+promising Is Post =
+    fsome Model λ m.
+      fobservation (λ π. (h : Handle) → Is π h → h ≡ handle_of m) ⋆ promises (handle_of m) Post
+
+abbrev pub fulfilling {𝓁} : (handle : Ends → Handle) (result : Model) → Formula {𝓁}
+fulfilling handle result =
+    fsome Model λ m. fobservation (λ π. handle π ≡ handle_of m) ⋆ fulfills (handle_of m) result
+
+abbrev pub or_any : Option Handle → Handle
+or_any (some h) = h
+or_any none = record { level = none; outcome = 0 }
+
+-- ---- Ownership
+
+abbrev pub Flag {𝓁} : Name {𝓁}
+Flag = Scalar (Ty.int u32)
+
+abbrev pub child_value : Concrete → (is_done result : Pointer) → Value
+child_value c is_done result = aggregate c 0 (to_values [ ptr is_done, ptr result ])
+
+mod _ ⦃D : Declarations⦄ where
+  -- What a thread hands over as it ends.
+  abbrev pub fdone {𝓁} : Name {𝓁} → Handle → (result : Pointer) → Formula {𝓁}
+  fdone T h result = fsome Model λ m. value_at T result m ⋆ fulfills h m
+
+  pub record Child (h : Handle) (v : Value) : Type 0 where
+    pub type : Concrete
+    pub signal : Signal
+    pub result : Pointer
+    pub value_is : child_value type signal.latch.flag result ≡ v
+    pub level_is : h.level ≡ signal.latch.level
+
+  -- The right to join a thread, and so to get back the token ρ that keeps its borrows alive.
+  abbrev pub joinable {𝓁} : Name {𝓁} → Handle → (ρ : Token) → Value → Formula {𝓁}
+  joinable T h ρ v = fsome (Child h v) λ child.
+      fwaiter child.signal ρ (fdone T h child.result)
+      ⋆ allocation Flag child.signal.latch.flag 1
+      ⋆ allocation T child.result 1
+
+  -- Nobody needs a handle's token back, since its thread borrows nothing.
+  abbrev pub definition {𝓁} : Name {𝓁} → Definition {𝓁}
+  definition T = record {
+    owned = λ m v.
+        fsome ((c : Concrete) × (child : Value) × (aggregate c 0 (to_values [ child ]) ≡ v))
+          λ z. fsome Token λ ρ. joinable T (handle_of m) ρ z.1;
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }
+
+  -- A `JoinHandle` has that, and its claim on a cell that it shares with its thread.
+  abbrev pub handle_definition {𝓁} : (self : Concrete) → Name {𝓁} → Definition {𝓁}
+  handle_definition self T = record {
+    owned = λ m v.
+        fsome (Model × (held : Value) × (aggregate self 0 (to_values [ held ]) ≡ v))
+          λ z. fown (types.thread-orphans-Held-name T) (variant 0 [ variant 1 [ m ], z.0 ]) z.1;
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }

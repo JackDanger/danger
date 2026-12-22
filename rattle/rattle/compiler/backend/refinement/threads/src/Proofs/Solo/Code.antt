@@ -1,0 +1,438 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread's compiled code, and its start and end, as plans.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleBehavior.Budget use asks
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Sha256 use word
+from RattleFunction.Agreement use IsPublic, own_part
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame, call_frame, frames_after
+from RattleFunction.Function use IsExit
+from RattleFunction.Operations use perform_atomic, resumed, touched_after
+from RattleFunction.Processor use Cpu, Processor, Setting, atomic, function
+from RattleFunction.Proofs.Compose use synchronizes_counts
+from RattleFunction.Simulation use
+    Executes, InSync, Reaches, State, Synchronizes, aborts, after_instruction, after_step, arrives,
+    assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory, by_routine, by_step,
+    faults, panics, synchronizes, the_cache, with_tables
+from RattleInstances.Program use enter
+from RattleInstances.Thread use ThreadStep, calls, returns
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use BlockId, Provenance, Value, int
+from RattleMachine.Proofs.Progress use by_option, finishes
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Build use Build, IsRegion, Region, kept_at, pages_under, setting_of, source_in
+from RattleThreads.Kernel use Service, ends_process, unmaps
+from RattleThreads.Proofs.Protocol use
+    IsNewborn, RealMove, atomically, finding, for_abort, for_end, for_panic, for_return,
+    has_faulted, locally, misaccesses, misreturns, no_spare, on_cache, silently
+from RattleThreads.Proofs.Solo.Plans use
+    FirstCall, Given, Milestone, Plan, Prospect, Seed, Tail, after_code, after_mir, assuming,
+    at_last, in_code, is_undefined, known_in, newborn, recounted, seeded, sequel_of, simulation_of
+from RattleThreads.Proofs.Solo.Ranks use if_cached, if_found, if_performed, one_way
+from RattleThreads.Proofs.Solo.Slots use by_offering
+from RattleThreads.Proofs.Solo.Stretches use IsFreeBelow, after_stretch, by_plain_instruction, moved
+from RattleThreads.Proofs.Solo.Systems use routine_plan
+from RattleThreads.Stubs use
+    Begins, Condition, Finishes, IsCalled, Knowledge, Offers, Requests, UnmapsOwn, encoding_in,
+    stack_below
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.List use drop
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+uncounted :
+    {processor : Processor} (setting : Setting) (now : State processor) (m n : ℕ)
+    (P : State processor → Type 0)
+    → ((it : State processor) → Synchronizes processor setting now it → P (recounted it m n))
+    → (later : State processor) → Synchronizes processor setting (recounted now m n) later
+    → P later
+uncounted _ _ _ _ _ holds _ (synchronizes changed updated in_sync is_valid) =
+    holds _ (synchronizes changed updated in_sync is_valid)
+
+same_registers : {processor : Processor} {setting : Setting} {now later : State processor}
+    → Synchronizes processor setting now later
+    → later.cpu.registers ≡ now.cpu.registers
+same_registers (synchronizes _ _ _ _) = refl
+
+abbrev exit_code : Value → Option ℕ
+exit_code (int u8 (pos code)) = some code
+exit_code _ = none
+
+is_exit_code :
+    (value : Value) → ((code : ℕ) × (value ≡ int u8 (pos code))) ⊎ (none ≡ exit_code value)
+is_exit_code (int u8 (pos code)) = inl (code, refl)
+is_exit_code _ = inr refl
+
+mod _ {processor : Processor} {build : Build processor} (given : Given build) (id : ThreadId)
+    (region : Region) where
+  abbrev pub FullPlan : (mir code : Bool) → State processor → Type 0
+  FullPlan mir code = Plan given id region (Tail given id region) mir code no_spare
+
+  by_silent_step : {mir code : Bool} (now : State processor) (thread : Thread)
+      → ThreadStep (source_in build).program now.thread thread
+      → FullPlan true code (after_step processor (setting_of build region) now thread now.memory)
+      → FullPlan mir code now
+  by_silent_step now thread move rest =
+      after_mir one_way (λ _. after_step processor (setting_of build region) now thread now.memory)
+        (λ _ next. silently thread move (next tt)) λ _. rest
+
+  -- A side has moved if its count is above `steps` or `instructions`.
+  abbrev Covers : (steps instructions : ℕ) → State processor → Type 0
+  Covers steps instructions now =
+      (mir code : Bool)
+      → (steps < now.steps → true ≡ mir)
+      → (instructions < now.instructions → true ≡ code)
+      → (m n : ℕ) → FullPlan mir code (recounted now m n)
+
+  mod _ (it : FirstCall build id region) where
+    mod _ (origin : State processor) (steps instructions : ℕ)
+        (rest : (next : State processor)
+          → Milestone given id region it origin next
+          → Covers steps instructions next) where
+      code_plan : {now : State processor}
+          → Reaches processor (setting_of build region) (Milestone given id region it origin) now
+          → Covers steps instructions now
+      code_plan {now} (arrives goal) = rest now goal
+      code_plan (faults is_at) = λ _ _ _ _ _ _. is_undefined λ _. has_faulted is_at
+      code_plan {now} (aborts is_at why) = λ _ _ _ _ _ _.
+          at_last (some (ends_process overflowed)) (given.stubs.do_overflow now.cpu.registers is_at)
+            λ _. for_abort why
+      code_plan {now} (panics is_at why) = λ _ _ _ _ _ _.
+          at_last (some (ends_process panicked)) (given.stubs.do_panic now.cpu.registers is_at)
+            λ _. for_panic why
+      code_plan (assumes next) =
+          λ mir code a b m n. assuming λ is_valid. code_plan (next is_valid) mir code a b m n
+      code_plan {now} (by_instruction may_run next) = λ mir _ a _ m n.
+          by_plain_instruction (recounted now m n) may_run
+            λ cpu went. code_plan (next cpu went) mir true a (λ _. refl) m (suc n)
+      code_plan {now}
+            (by_cache {access = word} {callee} depth is_word has_frame new_tables runs next) =
+          λ mir _ a _ m n.
+            let setting = setting_of build region in
+            after_code none
+              (given.stubs.are_not_run (atomic word)
+                (with_tables processor setting now now.tables).cpu (runs now.tables no_updates).1.0)
+              (if_cached setting now word) (λ _. no_spare)
+              (λ way. record now {
+                cpu = way.1;
+                tables = new_tables way.0 way.2;
+                steps = m;
+                instructions = suc n;
+              })
+              (λ _ onward. on_cache word callee depth new_tables is_word has_frame λ tables updated.
+                let own = runs tables updated in
+                (own.0, (own.1.0,
+                  λ cpu went. (own.1.1 cpu went, onward (tables, cpu, updated, went)))))
+              λ way. code_plan (next way.0 way.1 way.2 way.3) mir true a (λ _. refl) m (suc n)
+      code_plan {now} (by_step {thread} move next) = λ _ code _ b m n.
+          by_silent_step (recounted now m n) thread move
+            (code_plan next true code (λ _. refl) b (suc m) n)
+      code_plan {now}
+            (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) =
+          λ _ code _ b m n.
+            after_mir (if_performed now.memory o choice)
+              (λ way.
+                record (after_step processor (setting_of build region) (recounted now m n)
+                  (resumed (onward way.1) callers) way.2) {
+                    touched = touched_after (plain_access o way.1) now.touched;
+                  })
+              (λ _ goes.
+                locally o onward callers choice is_at is_local possible
+                  λ skipped answer memory went. goes (skipped, answer, memory, went))
+              λ way. code_plan (next way.0 way.1 way.2 way.3) true code (λ _. refl) b (suc m) n
+      code_plan {now} (by_finding {address} {next = onward} finds in_sync next) = λ _ code _ b m n.
+          let setting = setting_of build region in
+          let after = λ (later : State processor) (provenance : Provenance).
+            after_step processor setting later
+              (onward (record { address = address; provenance = provenance })) later.memory in
+          after_mir (if_found setting (recounted now m n)) (λ way. after way.0 way.1)
+            (λ _ goes.
+              finding address onward finds in_sync
+                λ later provenance synced is_public. goes (later, provenance, synced, is_public))
+            λ way.
+              uncounted setting now m n
+                (λ later.
+                  IsPublic ((the_cache processor setting).Describes later.tables) later.memory way.1
+                  → FullPlan true code (after later way.1))
+                (λ later synced is_public.
+                  code_plan (next later way.1 synced is_public) true code (λ _. refl)
+                    (λ more.
+                      b (subst (λ count. instructions < count) (synchronizes_counts synced).1 more))
+                    (suc m) n)
+                way.0 way.2 way.3
+      code_plan {now} (by_atomic {access = word} is_at in_sync runs next) = λ mir code _ _ m n.
+          let setting = setting_of build region in
+          by_option (build.host.kernel.service_at now.cpu.registers)
+            (λ no_service. at_last none no_service λ _.
+              atomically word is_at in_sync λ before thread memory.
+                uncounted setting now m n
+                  (λ first.
+                    perform_atomic first.thread first.memory ≡ done (thread, memory)
+                    → Executes processor setting (atomic word) first λ cpu.
+                      InSync processor setting (record first { memory = memory; cpu = cpu })
+                      × ((after : State processor)
+                          → Synchronizes processor setting
+                              (after_instruction processor setting
+                                (after_step processor setting first thread memory) cpu)
+                              after
+                          → Tail given id region no_spare after))
+                  (λ first synced performed.
+                    let own = runs first thread memory synced performed in
+                    (own.0,
+                      λ cpu went. (own.1 cpu went,
+                        uncounted setting
+                          (after_instruction processor setting
+                            (after_step processor setting first thread memory) cpu)
+                          (suc m) (suc n) (Tail given id region no_spare)
+                          λ after again. seeded (
+                            in_code it origin after (suc m) (suc n)
+                              (next first after thread memory cpu synced performed went again)))))
+                  before)
+            λ service is_service. is_undefined λ _.
+              misaccesses word is_at in_sync λ before thread memory.
+                uncounted setting now m n
+                  (λ first. ¬ (perform_atomic first.thread first.memory ≡ done (thread, memory)))
+                  (λ first synced performed. none-ne-some service (
+                    sym (
+                      given.stubs.are_not_run (atomic word) first.cpu
+                        (runs first thread memory synced performed).0)
+                    ∙ ap build.host.kernel.service_at (same_registers synced)
+                    ∙ is_service))
+                  before
+      code_plan {now}
+            (by_routine {o} {next = onward} {callers} {routine} {arguments} is_at is_routine is_call
+              next) =
+          λ mir code _ b m n.
+            routine_plan given id region routine arguments now is_call mir code m n callers
+              is_routine onward (is_at,
+                given.stubs.do_routines region (known_in build now) o routine arguments now.cpu
+                  it.is_region is_routine (is_call.is_at, is_call.passes),
+                λ answer later is_return j k. in_code it origin _ j k (next answer later is_return))
+              λ answer later is_return k.
+                (code_plan (next answer later is_return) true code (λ _. refl) b (suc m) k,
+                  code_plan (next answer later is_return) true true (λ _. refl) (λ _. refl) (suc m)
+                    k)
+
+    -- The thread's function has returned.
+    mod _ (now : State processor) (value : Value)
+        (has_returned : now.thread ≡ at_node (ret value) [])
+        (in_sync : InSync processor (setting_of build region) now)
+        (owns_nothing : (block : BlockId)
+          → own_part (setting_of build region) now.memory block ≡ none) where
+      until_end : (code : Bool) (service : Service) (Then : Condition build)
+          → Requests build (stack_below build region (end_of region.stack)) service Then now.cpu
+          → ((cpu : Cpu processor.Registers) (n : ℕ) (Next : Prospect processor) (has_moved : Bool)
+              → InSync processor (setting_of build region) (moved now cpu n)
+              → Then cpu
+              → RealMove build id region
+                  (sequel_of given id region (Tail given id region) Next true has_moved)
+                  no_spare
+                  (moved now cpu n)
+                  (some service))
+          → FullPlan true code now
+      until_end code service Then asks serves =
+          after_stretch now
+            (λ cpu. (build.host.kernel.service_at cpu.registers ≡ some service) × Then cpu) code
+            (end_of region.stack) (λ _. false)
+            (λ number block found. absurd (none-ne-some block (sym (owns_nothing number) ∙ found)))
+            in_sync (λ _ never. absurd (false≢true never)) asks
+            λ cpu n _ agrees holds.
+              (at_last (some service) holds.0 λ Next. serves cpu n Next code agrees holds.1,
+                at_last (some service) holds.0 λ Next. serves cpu n Next true agrees holds.1)
+
+      unmapping :
+          ¬ (id ≡ 0) → (code : Bool) → UnmapsOwn build region now.cpu → FullPlan true code now
+      unmapping not_main code finishes =
+          until_end code (unmaps (pages_under build region)) _ finishes
+            λ _ _ _ _ agrees then_leaves.
+              for_end value not_main has_returned agrees refl owns_nothing then_leaves
+
+      offering : (index : ℕ) (IfFull : Condition build)
+          → index < 2
+          → ¬ (id ≡ 0)
+          → pages_under build region ≡ kept_at build region.stack.start
+          → ((cpu : Cpu processor.Registers) (n : ℕ)
+              → InSync processor (setting_of build region) (moved now cpu n)
+              → IfFull cpu
+              → FullPlan true true (moved now cpu n))
+          → (code : Bool) → Offers build region index IfFull now.cpu
+          → FullPlan true code now
+      offering index IfFull below not_main has_size if_full code gets =
+          after_stretch now _ code (end_of region.stack) (λ _. false)
+            (λ number block found. absurd (none-ne-some block (sym (owns_nothing number) ∙ found)))
+            in_sync (λ _ never. absurd (false≢true never)) gets
+            λ cpu n _ agrees locks.
+              let plan : (has_moved : Bool) → FullPlan true has_moved (moved now cpu n) = λ _.
+                by_offering (moved now cpu n) index value IfFull below not_main has_returned agrees
+                  owns_nothing has_size locks
+                  λ registers. if_full (record cpu { registers = registers }) (suc n) agrees in
+              (plan code, plan true)
+
+    end_plan : (now : State processor) (value : Value)
+        → now.thread ≡ at_node (ret value) []
+        → InSync processor (setting_of build region) now
+        → ((block : BlockId) → own_part (setting_of build region) now.memory block ≡ none)
+        → (code : Bool) (who : ThreadId) → id ≡ who
+        → Finishes build who region value now.cpu
+        → FullPlan true code now
+    end_plan now value has_returned in_sync owns_nothing code zero is_main finishes =
+        elim (is_exit_code value) [
+          | inl (status, is_code) ↦
+              until_end now value has_returned in_sync owns_nothing code
+                (ends_process (exited status)) (λ _. Unit) (finishes status is_code)
+                λ _ _ _ _ _ _.
+                  for_return status is_main
+                    (has_returned ∙ ap (λ result. Thread.at_node (ret result) []) is_code)
+          | inr no_code ↦ is_undefined λ _.
+              misreturns value is_main has_returned
+                λ status is_code. none-ne-some status (no_code ∙ ap exit_code is_code)
+        ]
+    end_plan now value has_returned in_sync owns_nothing code (suc _) is_other finishes =
+        let not_main : ¬ (id ≡ 0) = λ is_main. omega (is_other, is_main) in
+        elim finishes [
+          | inl unmaps_own ↦
+              unmapping now value has_returned in_sync owns_nothing not_main code unmaps_own
+          | inr (has_size, offers) ↦
+              offering now value has_returned in_sync owns_nothing 0 _ omega not_main has_size
+                (λ cpu n agrees.
+                  offering (moved now cpu n) value has_returned agrees owns_nothing 1 _ omega
+                    not_main has_size
+                    (λ last k still.
+                      unmapping (moved now last k) value has_returned still owns_nothing not_main
+                        true)
+                    true)
+                code offers
+        ]
+
+    exit_plan : (now : State processor)
+        → IsExit processor (setting_of build region) it.site it.start now
+        → (mir code : Bool) (m n : ℕ) → FullPlan mir code (recounted now m n)
+    exit_plan now exits _ code m n =
+        let ended : Thread = resumed (pure exits.result) [] in
+        by_silent_step (recounted now m n) ended
+          (subst (λ thread. ThreadStep (source_in build).program thread ended)
+            (sym (exits.is_returning ∙ ap (Thread.at_node (ret exits.result)) it.is_outermost))
+            (returns exits.result pure []))
+          (end_plan
+            (after_step processor (setting_of build region) (recounted now m n) ended now.memory)
+            exits.result (ap (λ first. Thread.at_node first []) (root-node (ret exits.result)))
+            exits.is_return.in_sync
+            (λ block. exits.is_return.memory.same_stack_blocks block ∙ it.owns_nothing block) code
+            id refl (it.finishes (known_in build now) exits.result now.cpu exits.is_return.returns))
+
+    -- Both sides move before the invariant holds again.
+    invariant_plan : (now : State processor)
+        → (simulation_of given id region it).Invariant now
+        → (mir code : Bool) (m n : ℕ) → FullPlan mir code (recounted now m n)
+    invariant_plan now holds mir code =
+        code_plan now now.steps now.instructions at_milestone
+          ((simulation_of given id region it).is_kept now holds) mir code
+          (λ never. absurd (omega never)) λ never. absurd (omega never)
+      where
+        at_milestone : (next : State processor)
+            → Milestone given id region it now next
+            → Covers now.steps now.instructions next
+        at_milestone next (inl exits) = λ a b _ _. exit_plan next exits a b
+        at_milestone next (inr (both, again)) = λ a _ by_mir by_code m n.
+            subst (λ flag. FullPlan a flag (recounted next m n)) (by_code both.1)
+              (subst (λ flag. FullPlan flag true (recounted next m n)) (by_mir both.0)
+                (seeded (
+                  in_code it next next m n
+                    ((simulation_of given id region it).is_kept next again))))
+
+  start_plan : (invocation : Invocation) (now : State processor)
+      → IsRegion build region
+      → IsNewborn build id region invocation now
+      → Begins build id region (known_in build now) invocation now.cpu
+      → FullPlan false false now
+  start_plan (call callee arguments result_type) now is_region is_newborn has_start =
+      assuming λ is_valid.
+        after_stretch now _ false (end_of region.stack) _ (is_free _) is_newborn.in_sync
+          (λ _ is_fixed. is_fixed) (has_start is_valid.1 is_valid.2)
+          λ cpu n _ in_sync holds. (calling cpu n in_sync holds.0 holds.1.0 holds.1.1 false,
+            calling cpu n in_sync holds.0 holds.1.0 holds.1.1 true)
+    where
+      is_free : (top : ℕ) → IsFreeBelow (setting_of build region) top now.memory
+      is_free _ number block found =
+          absurd (none-ne-some block (sym (is_newborn.owns_nothing number) ∙ found))
+
+      calling : (cpu : Cpu processor.Registers) (n : ℕ)
+          → InSync processor (setting_of build region) (moved now cpu n)
+          → (way : ℕ)
+          → IsCalled build
+              (setting_of build region)
+              (known_in build now)
+              (function callee result_type way)
+              arguments cpu
+          → ((later : Knowledge build) (result : Value) (last : Cpu processor.Registers)
+              → processor.Returns
+                  (setting_of build region)
+                  (encoding_in build later)
+                  (function callee result_type way)
+                  arguments cpu result last
+              → Finishes build id region result last)
+          → (code : Bool) → FullPlan false code (moved now cpu n)
+      calling cpu n in_sync way is_called finishes code =
+          let invocation : Invocation = call callee arguments result_type in
+          let inside : Thread = resumed (enter (source_in build).program invocation) [ pure ] in
+          let first =
+            after_step processor (setting_of build region) (moved now cpu n) inside now.memory in
+          let one_frame : first.frames ≡ [ call_frame ] =
+            λ i. frames_after (is_newborn.thread i) (is_newborn.frames i) in
+          let it : FirstCall build id region = record {
+            is_region = is_region;
+            site = record {
+              callee = callee;
+              arguments = arguments;
+              result_type = result_type;
+              way = way;
+              callers = [ pure ];
+            };
+            start = first;
+            is_entry = record {
+              has_entered = refl;
+              is_call = record {
+                is_at = is_called.0;
+                in_sync = in_sync;
+                passes = is_called.1;
+                stack_is_free = is_free _;
+              };
+              has_frame =
+                  one_frame
+                  ∙ ap (λ (frames : List Frame). call_frame ∷ drop 1 frames) (sym one_frame);
+            };
+            is_outermost = refl;
+            owns_nothing = is_newborn.owns_nothing;
+            finishes = finishes;
+          } in
+          by_silent_step (moved now cpu n) inside
+            (subst (λ thread. ThreadStep (source_in build).program thread inside)
+              (sym is_newborn.thread) (calls invocation pure []))
+            (invariant_plan it first (simulation_of given id region it).at_start true code
+              first.steps n)
+
+  pub seed_plan : {now : State processor} → Seed given id region now → FullPlan false false now
+  seed_plan (newborn invocation now is_region is_newborn has_start) =
+      start_plan invocation now is_region is_newborn has_start
+  seed_plan (in_code it origin now m n reaches) =
+      code_plan it origin now.steps now.instructions
+        (λ next. elim [
+          | inl exits ↦ λ a b _ _. exit_plan it next exits a b
+          | inr again ↦ λ a b _ _. invariant_plan it next again.1 a b
+        ])
+        reaches false false (λ never. absurd (omega never)) (λ never. absurd (omega never)) m n

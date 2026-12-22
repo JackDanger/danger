@@ -1,0 +1,348 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values, their types and their bytes.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout, size_of_layout, value_size
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, if_small, is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape, encode_variant
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Ty
+use RattleLanguage.Target as Target
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleLanguage.Value use Pointer, Provenance, Value, Values, aggregate, has_nan, ptr, to_values
+from RattleMemory.Memory use Memory
+from RattleMini.Objects use size
+use RattleMiniProof.Encodings.Arrangement
+from RattleMiniProof.Encodings.Encodings use field_encodes, from_values-to_values
+from RattleMiniProof.Encodings.Laws use holds_of_decode, nans_are_unused
+from RattleMiniProof.Encodings.Parts use of_same_type, the_value
+from RattleMiniProof.Encodings.Shapes use field_at
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Layouts use is_type_size
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use cond, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub encoding_of : (declarations : Declarations) (value : Value) (ty : Concrete)
+    → IsOf declarations value ty
+    → (layout : Layout) × (bytes : Bytes) × (layout_of declarations ty ≡ some layout)
+      × (layout.encode 0 value ≡ some bytes)
+encoding_of declarations value ty is_typed =
+    let (bytes, found) =
+      the_value (bind (layout_of declarations ty) λ layout. layout.encode 0 value) is_typed in
+    let (layout, has_layout, encodes) = bind_found (layout_of declarations ty) _ found in
+    (layout, bytes, has_layout, encodes)
+
+pub is_of_encoded :
+    (declarations : Declarations) (value : Value) (ty : Concrete) (layout : Layout) (bytes : Bytes)
+    → layout_of declarations ty ≡ some layout
+    → layout.encode 0 value ≡ some bytes
+    → IsOf declarations value ty
+is_of_encoded _ value _ _ _ has_layout encodes =
+    ap (λ found. is_some (bind found λ (it : Layout). it.encode 0 value)) has_layout
+    ∙ ap is_some encodes
+
+-- An array or a vector, by its lanes' layout.
+record Lanes (declarations : Declarations) (lane : Concrete) (count : ℕ) (ty : Concrete)
+    (layout : Layout) : Type 0 where
+  inner : Layout
+  align : ℕ
+  has_inner : layout_within declarations declarations.limits.max_type_depth lane ≡ some inner
+  is_layout :
+      aggregate_layout declarations.target ty (record (array_shape inner count) { align = align })
+      ≡ layout
+
+mod _ (declarations : Declarations) (lane : Concrete) (count : ℕ) (layout : Layout) where
+  lanes_of_array :
+      layout_of declarations (array_of lane count) ≡ some layout
+      → Lanes declarations lane count (array_of lane count) layout
+  lanes_of_array has_layout =
+      let ty = array_of lane count in
+      let (shape, is_small, is_aggregate) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations)) _ has_layout in
+      let (found, has_shape, passes) =
+        bind_found (shape_of declarations ty) (if_small declarations) is_small in
+      let (inner, has_inner, is_found) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth lane) _
+          has_shape in
+      let is_shape : array_shape inner count ≡ found = cc only is_found in
+      let is_built : aggregate_layout declarations.target ty shape ≡ layout =
+        cc only is_aggregate in
+      record {
+        inner = inner;
+        align = inner.align;
+        has_inner = has_inner;
+        is_layout =
+            ap (aggregate_layout declarations.target ty)
+              (is_shape ∙ (only_if_found _ found passes).1)
+            ∙ is_built;
+      }
+
+  lanes_of_vector :
+      layout_of declarations (simd_of lane count) ≡ some layout
+      → Lanes declarations lane count (simd_of lane count) layout
+  lanes_of_vector has_layout =
+      let ty = simd_of lane count in
+      let within = layout_within declarations declarations.limits.max_type_depth in
+      let (shape, is_small, is_aggregate) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations)) _ has_layout in
+      let (found, has_shape, passes) =
+        bind_found (shape_of declarations ty) (if_small declarations) is_small in
+      let (inner, is_inner, is_found) =
+        bind_found (bind (only_if (is_vector lane count) lane) within) _ has_shape in
+      let (same, is_same, has_inner) =
+        bind_found (only_if (is_vector lane count) lane) _ is_inner in
+      let is_shape : record (array_shape inner count) { align = count * inner.size } ≡ found =
+        cc only is_found in
+      let is_built : aggregate_layout declarations.target ty shape ≡ layout =
+        cc only is_aggregate in
+      record {
+        inner = inner;
+        align = count * inner.size;
+        has_inner = ap within (only_if_found _ lane is_same).1 ∙ has_inner;
+        is_layout =
+            ap (aggregate_layout declarations.target ty)
+              (is_shape ∙ (only_if_found _ found passes).1)
+            ∙ is_built;
+      }
+
+same_lanes :
+    (declarations : Declarations) (Stands : Encoding) (lane : Concrete) (count : ℕ)
+    (old new : Concrete) (layout : Layout) (values : Values) (actual : ℕ → ℕ)
+    (holds : Holds declarations Stands (aggregate old 0 values) actual)
+    → layout_of declarations new ≡ some layout
+    → Lanes declarations lane count old holds.layout
+    → Lanes declarations lane count new layout
+    → Holds declarations Stands (aggregate new 0 values) actual
+same_lanes declarations _ _ count old new layout values _ holds has_layout before later =
+    let same : before.inner ≡ later.inner = cc only (sym before.has_inner ∙ later.has_inner) in
+    let fields = λ (inner : Layout).
+      encode_variant declarations.target old (array_shape inner count) holds.nans 0 values in
+    let encodes : fields before.inner ≡ some holds.bytes =
+      (of_same_type old old _ holds.bytes (
+        ap (λ (it : Layout). it.encode holds.nans (aggregate old 0 values)) before.is_layout
+        ∙ holds.encodes)).1 in
+    let sizes : layout.size ≡ holds.layout.size =
+      ap (λ (it : Layout). it.size) (sym later.is_layout)
+      ∙ ap (λ (it : Layout). count * it.size) (sym same)
+      ∙ ap (λ (it : Layout). it.size) before.is_layout in
+    record {
+      layout = layout;
+      nans = holds.nans;
+      bytes = holds.bytes;
+      has_layout = has_layout;
+      encodes =
+          ap (λ (it : Layout). it.encode holds.nans (aggregate new 0 values)) (sym later.is_layout)
+          ∙ ap (λ test. cond test (fields later.inner) none) ((same_type_iff new new).1 λ _. new)
+          ∙ ap fields (sym same)
+          ∙ encodes;
+      each = λ i inside. holds.each i (omega only (inside, sizes));
+    }
+
+pub is_of_type : (context : Context) (value : Value) (ty : Ty) (own : Concrete)
+    → concrete context ty ≡ some own
+    → has_type context value ty ≡ true
+    → IsOf context.declarations value own
+is_of_type context value _ _ is_own is_typed =
+    ap
+      (λ found.
+        is_some
+          (bind (bind found (layout_of context.declarations)) λ (it : Layout). it.encode 0 value))
+      (sym is_own)
+    ∙ is_typed
+
+pub has_type_of : (context : Context) (value : Value) (ty : Ty) (own : Concrete)
+    → concrete context ty ≡ some own
+    → IsOf context.declarations value own
+    → has_type context value ty ≡ true
+has_type_of context value _ _ is_own is_typed =
+    ap
+      (λ found.
+        is_some
+          (bind (bind found (layout_of context.declarations)) λ (it : Layout). it.encode 0 value))
+      is_own
+    ∙ is_typed
+
+mod _ (declarations : Declarations) where
+  pub is_of_own : (value : Value) (ty : Concrete)
+      → IsOf declarations value ty
+      → IsOf declarations value (type_of value)
+  is_of_own value ty is_typed =
+      let (layout, bytes, has_layout, encodes) = encoding_of declarations value ty is_typed in
+      let (own, has_own, _, same, _) =
+        own_layout declarations ty layout 0 value bytes has_layout encodes in
+      is_of_encoded declarations value (type_of value) own bytes has_own (same 0 ∙ encodes)
+
+  pub size_of_value : (value : Value) (ty : Concrete) (n : ℕ)
+      → IsOf declarations value ty
+      → size declarations ty ≡ some n
+      → value_size declarations value ≡ n
+  size_of_value value ty n is_typed has_size =
+      let (layout, bytes, has_layout, encodes) = encoding_of declarations value ty is_typed in
+      let (own, has_own, same, _, _) =
+        own_layout declarations ty layout 0 value bytes has_layout encodes in
+      size_of_layout declarations (type_of value) own has_own
+      ∙ same
+      ∙ sym (size_of_layout declarations ty layout has_layout)
+      ∙ is_type_size declarations ty n has_size
+
+  pub aggregate_type : (own ty : Concrete) (variant : ℕ) (fields : Values)
+      → IsOf declarations (aggregate own variant fields) ty
+      → own ≡ ty
+  aggregate_type own ty variant fields is_typed =
+      let value = aggregate own variant fields in
+      let (layout, bytes, has_layout, encodes) = encoding_of declarations value ty is_typed in
+      elim (own_layout declarations ty layout 0 value bytes has_layout encodes).4 [
+        | inl same ↦ same
+        | inr (_, is_pointer) ↦
+            absurd (cc only (subst (IsOf declarations value) is_pointer is_typed))
+      ]
+
+  pub same_passing : (value : Value) (ty : Concrete)
+      → IsOf declarations value ty
+      → word_passing (type_of value) ≡ word_passing ty
+  same_passing value ty is_typed =
+      let (layout, bytes, has_layout, encodes) = encoding_of declarations value ty is_typed in
+      elim (own_layout declarations ty layout 0 value bytes has_layout encodes).4 [
+        | inl same ↦ ap word_passing same
+        | inr (is_raw, is_pointer) ↦ ap word_passing is_raw ∙ ap word_passing (sym is_pointer)
+      ]
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  pub address_is_word : (pointer : Pointer) (ty : Concrete)
+      → IsOf declarations (ptr pointer) ty
+      → pointer.address < 2 ^ 64
+  address_is_word pointer ty is_typed =
+      by_test (ltb pointer.address (256 ^ Target.word_bytes declarations.target))
+        (λ holds. grind_qf only (
+          subst (λ target. ltb pointer.address (256 ^ Target.word_bytes target) ≡ true) is_for_x86
+            holds))
+        λ fails. absurd (grind_qf only (fails, is_of_own declarations (ptr pointer) ty is_typed))
+
+  pub size_is_small : (ty : Concrete) (n : ℕ) → size declarations ty ≡ some n → n < 2 ^ 63
+  size_is_small ty n has_size = omega only (Arrangement.size_is_small declarations is_for_x86 ty,
+      is_type_size declarations ty n has_size)
+
+  pub field_is_of :
+      (ty own : Concrete) (variant index offset : ℕ) (values : List Value) (value : Value)
+      → IsOf declarations (aggregate ty variant (to_values values)) ty
+      → get_elem? values index ≡ some value
+      → field_at declarations ty variant index ≡ some (offset, own)
+      → IsOf declarations value own
+  field_is_of ty own variant index offset values value is_typed is_value is_field =
+      let (layout, bytes, has_layout, encodes) =
+        encoding_of declarations (aggregate ty variant (to_values values)) ty is_typed in
+      let (at, type, inner, part, is_at, has_inner, is_part) =
+        field_encodes declarations is_for_x86 ty layout 0 variant (to_values values) bytes
+          has_layout encodes index value
+          (ap (λ list. get_elem? list index) (from_values-to_values values) ∙ is_value) in
+      let same : type ≡ own = cc only (sym is_at ∙ is_field) in
+      let no_nans : 0 ≡ 0 / 256 ^ at = omega in
+      subst (IsOf declarations value) same (
+        is_of_encoded declarations value type inner part has_inner
+          (ap (λ nans. inner.encode nans value) no_nans ∙ is_part))
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+    -- What MIR stores, the machine's bytes stand for, if MIR chose `holds.nans`.
+    pub stands_for :
+        (ty : Concrete) (layout : Layout) (nans : ℕ) (value : Value) (encoded : Bytes)
+        (actual : ℕ → ℕ) (holds : Holds declarations (Encodes Describes memory) value actual)
+        → layout_of declarations ty ≡ some layout
+        → layout.encode nans value ≡ some encoded
+        → (has_nan value ≡ true → holds.nans ≡ nans)
+        → (value_size declarations value ≡ layout.size)
+          × ((i : ℕ) → i < layout.size → Encodes Describes memory (encoded i) (actual i))
+    stands_for ty layout nans value encoded actual holds has_layout encodes same_nans =
+        let (own, has_own, has_size, agrees, _) =
+          own_layout declarations ty layout nans value encoded has_layout encodes in
+        let is_own : holds.layout ≡ own = cc only (sym holds.has_layout ∙ has_own) in
+        let either : layout.encode holds.nans value ≡ layout.encode nans value =
+          by_test (has_nan value) (λ has_some. ap (λ n. layout.encode n value) (same_nans has_some))
+            λ has_none.
+              nans_are_unused declarations is_for_x86 ty layout holds.nans value has_layout has_none
+              ∙ sym (
+                  nans_are_unused declarations is_for_x86 ty layout nans value has_layout
+                    has_none) in
+        let same : holds.bytes ≡ encoded = cc only (
+          sym holds.encodes
+          ∙ ap (λ (it : Layout). it.encode holds.nans value) is_own
+          ∙ agrees holds.nans
+          ∙ either
+          ∙ encodes) in
+        (size_of_layout declarations (type_of value) own has_own ∙ has_size,
+          λ i inside.
+            subst (λ (it : Bytes). Encodes Describes memory (it i) (actual i)) same
+              (holds.each i (omega only (inside, has_size, ap (λ (it : Layout). it.size) is_own))))
+
+    pub transmuted :
+        (from to : Concrete) (old new : Layout) (nans : ℕ) (value result : Value) (encoded : Bytes)
+        (actual : ℕ → ℕ) (holds : Holds declarations (Encodes Describes memory) value actual)
+        → ((i : ℕ) → actual i < 256)
+        → layout_of declarations from ≡ some old
+        → layout_of declarations to ≡ some new
+        → old.size ≡ new.size
+        → old.encode nans value ≡ some encoded
+        → new.decode encoded ≡ some result
+        → (has_nan value ≡ true → holds.nans ≡ nans)
+        → Holds declarations (Encodes Describes memory) result actual
+    transmuted from to old new nans value result encoded actual holds are_bytes has_old has_new
+          same_size encodes decodes same_nans =
+        let stands =
+          (stands_for from old nans value encoded actual holds has_old encodes same_nans).1 in
+        (holds_of_decode declarations is_for_x86 Describes memory to new encoded result actual
+          has_new decodes λ i inside. (stands i (omega only (inside, same_size)), are_bytes i)).0
+
+    pub array_is_vector : (lane : Concrete) (count : ℕ) (values : Values) (actual : ℕ → ℕ)
+        → ((i : ℕ) → actual i < 256)
+        → IsOf declarations (aggregate (simd_of lane count) 0 values) (simd_of lane count)
+        → Holds declarations
+            (Encodes Describes memory)
+            (aggregate (array_of lane count) 0 values)
+            actual
+        → Holds declarations
+            (Encodes Describes memory)
+            (aggregate (simd_of lane count) 0 values)
+            actual
+    array_is_vector lane count values actual _ is_typed holds =
+        let new = simd_of lane count in
+        let (layout, _, has_layout, _) =
+          encoding_of declarations (aggregate new 0 values) new is_typed in
+        same_lanes declarations (Encodes Describes memory) lane count (array_of lane count) new
+          layout values actual holds has_layout
+          (lanes_of_array declarations lane count holds.layout holds.has_layout)
+          (lanes_of_vector declarations lane count layout has_layout)
+
+    pub vector_is_array : (lane : Concrete) (count : ℕ) (values : Values) (actual : ℕ → ℕ)
+        → ((i : ℕ) → actual i < 256)
+        → IsOf declarations (aggregate (array_of lane count) 0 values) (array_of lane count)
+        → Holds declarations
+            (Encodes Describes memory)
+            (aggregate (simd_of lane count) 0 values)
+            actual
+        → Holds declarations
+            (Encodes Describes memory)
+            (aggregate (array_of lane count) 0 values)
+            actual
+    vector_is_array lane count values actual _ is_typed holds =
+        let new = array_of lane count in
+        let (layout, _, has_layout, _) =
+          encoding_of declarations (aggregate new 0 values) new is_typed in
+        same_lanes declarations (Encodes Describes memory) lane count (simd_of lane count) new
+          layout values actual holds has_layout
+          (lanes_of_vector declarations lane count holds.layout holds.has_layout)
+          (lanes_of_array declarations lane count layout has_layout)

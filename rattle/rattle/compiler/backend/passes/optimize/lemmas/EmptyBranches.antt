@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A writer leaves out a branch whose arms are all empty, which only rearranges the body.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.mir_optimizer.specs.Lemmas.Lists use both_true
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsLeaf
+from Rattle.mir_optimizer.specs.Traversal.Writing use new_cond, new_switch
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Statement, Ty, abort, arm, assign, block, bulk, call, exit, label,
+    loop, otherwise, return, skip, store, switch, unreachable, with_storage, ◌⨾◌
+from RattleMirOptimizer.Control use
+    Implements, IsBranch, Point, Rearranges, adds_block, allocates, at_end, at_exit, at_start,
+    bodies_of, branches, copies, drops_block, drops_branch, ends, falls, is_cond, is_switch, joins,
+    jumps, loops, moves_on, nowhere, start_of, takes_first, with_bodies
+from RattleMirOptimizer.Copying use are_empty, is_skip
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, []
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- The new body runs the same statements, wherever it stands.
+pub record IsTrimmed (old new : Body) : Type 0 where
+  pub implements : (n : ℕ) (next : Point) (exits : ℕ → Point)
+      → Implements n next exits (start_of n old next exits) new
+
+pub trimmed_rearranges : {old new : Body} → IsTrimmed old new → Rearranges new old
+trimmed_rearranges it = it.implements 0 nowhere λ _. nowhere
+
+pub trimmed_skip : IsTrimmed skip skip
+trimmed_skip = record { implements = λ _ _ _. moves_on at_end falls }
+
+pub trimmed_next : {first : Statement} {written old new : Body}
+    → IsTrimmed (first ⨾ skip) written
+    → IsTrimmed old new
+    → IsTrimmed (first ⨾ old) (append written new)
+trimmed_next {written} {old} {new} first rest = record {
+  implements = λ n next exits.
+      let between = start_of n old next exits in
+      takes_first (at_start old) (
+        joins between written new (first.implements n between exits)
+          (rest.implements n next exits));
+}
+
+implements_leaf : (n : ℕ) (next : Point) (exits : ℕ → Point) (depth : ℕ) (leaf : Statement)
+    → IsLeaf depth leaf
+    → Implements n next exits (start_of n (leaf ⨾ skip) next exits) (leaf ⨾ skip)
+implements_leaf _ _ _ _ (assign _ _) _ = copies _ refl
+implements_leaf _ _ _ _ (store _ _) _ = copies _ refl
+implements_leaf _ _ _ _ (Statement.vector _ _) _ = copies _ refl
+implements_leaf _ _ _ _ (bulk _ _ _) _ = copies _ refl
+implements_leaf _ _ _ _ (call _ _ _) _ = copies _ refl
+implements_leaf _ _ _ _ (label _) _ = copies _ refl
+implements_leaf _ _ _ _ (return _) _ = ends _ refl
+implements_leaf _ _ _ _ (abort _) _ = ends _ refl
+implements_leaf _ _ _ _ unreachable _ = ends _ refl
+implements_leaf _ _ _ _ (exit levels) _ = moves_on (at_exit levels skip) (jumps levels)
+implements_leaf _ _ _ _ _ never = absurd never
+
+pub trimmed_leaf :
+    (depth : ℕ) (leaf : Statement) → IsLeaf depth leaf → IsTrimmed (leaf ⨾ skip) (leaf ⨾ skip)
+trimmed_leaf depth leaf is_leaf = record {
+  implements = λ n next exits. implements_leaf n next exits depth leaf is_leaf;
+}
+
+mod _ {old new : Body} (inner : IsTrimmed old new) where
+  pub trimmed_block : IsTrimmed (block old ⨾ skip) (block new ⨾ skip)
+  trimmed_block = record { implements = λ _ _ _. drops_block (adds_block (inner.implements _ _ _)) }
+
+  pub trimmed_loop : IsTrimmed (loop old ⨾ skip) (loop new ⨾ skip)
+  trimmed_loop = record { implements = λ _ _ _. loops (inner.implements _ _ _) }
+
+  pub trimmed_storage : (x : Local) (ty : Ty)
+      → IsTrimmed (with_storage x ty old ⨾ skip) (with_storage x ty new ⨾ skip)
+  trimmed_storage x ty = record { implements = λ _ _ _. allocates x ty (inner.implements _ _ _) }
+
+-- ## Branches
+
+abbrev pub arm_at : Arms → ℕ → Body
+arm_at (otherwise body) _ = body
+arm_at (arm _ body _) zero = body
+arm_at (arm _ _ rest) (suc index) = arm_at rest index
+
+pub record AreTrimmed (old new : Arms) : Type 0 where
+  pub keys : with_bodies old (arm_at new) ≡ new
+  pub each : (index : ℕ) (body : Body)
+      → get_elem? (bodies_of old) index ≡ some body
+      → IsTrimmed body (arm_at new index)
+
+mod _ {old new : Body} (first : IsTrimmed old new) where
+  trimmed_first : (body : Body) → some old ≡ some body → IsTrimmed body new
+  trimmed_first body found = subst (λ it. IsTrimmed it new) (some-injective old body found) first
+
+  pub trimmed_otherwise : AreTrimmed (otherwise old) (otherwise new)
+  trimmed_otherwise = record {
+    keys = refl;
+    each = elim [ zero ↦ trimmed_first | suc _ ↦ λ body never. absurd (none-ne-some body never) ];
+  }
+
+  pub trimmed_arm : (keys : List ℕ) {olds news : Arms}
+      → AreTrimmed olds news
+      → AreTrimmed (arm keys old olds) (arm keys new news)
+  trimmed_arm keys rest = record {
+    keys = ap (arm keys new) rest.keys;
+    each = elim [ zero ↦ trimmed_first | suc index ↦ rest.each index ];
+  }
+
+empty_body : (body : Body) → is_skip body ≡ true → body ≡ skip
+empty_body skip _ = refl
+empty_body _ never = absurd (false≢true never)
+
+empty_arm : (arms : Arms) (index : ℕ) → are_empty arms ≡ true → arm_at arms index ≡ skip
+empty_arm (otherwise body) _ empty = empty_body body empty
+empty_arm (arm _ body rest) zero empty =
+    empty_body body (both_true (is_skip body) (are_empty rest) empty).0
+empty_arm (arm _ body rest) (suc index) empty =
+    empty_arm rest index (both_true (is_skip body) (are_empty rest) empty).1
+
+trimmed_branch : {old new : Arms} {branch : Statement} {rebuild : (ℕ → Body) → Statement}
+    → AreTrimmed old new
+    → IsBranch branch (bodies_of old) rebuild
+    → (is_empty : Bool) → are_empty new ≡ is_empty
+    → IsTrimmed (branch ⨾ skip) (cond is_empty skip (rebuild (arm_at new) ⨾ skip))
+trimmed_branch {new} arms is_branch false _ = record {
+  implements = λ n next exits.
+      branches is_branch (arm_at new)
+        λ index body found. (arms.each index body found).implements n next exits;
+}
+trimmed_branch {new} arms is_branch true empty = record {
+  implements = λ n next exits. drops_branch is_branch λ index body found.
+      let it = subst (IsTrimmed body) (empty_arm new index empty) (arms.each index body found) in
+      it.implements n next exits;
+}
+
+pub trimmed_cond : (test : Operand) {old new old' new' : Body}
+    → IsTrimmed old new
+    → IsTrimmed old' new'
+    → IsTrimmed (Statement.cond test old old' ⨾ skip) (new_cond test new new')
+trimmed_cond test {old} {old'} on_true on_false =
+    trimmed_branch (trimmed_arm on_true [] (trimmed_otherwise on_false)) (is_cond test old old') _
+      refl
+
+pub trimmed_switch : (test : Operand) {old new : Arms}
+    → AreTrimmed old new
+    → IsTrimmed (switch test old ⨾ skip) (new_switch test new)
+trimmed_switch test {old} {new} arms =
+    subst
+      (λ it. IsTrimmed (switch test old ⨾ skip) (cond (are_empty new) skip (switch test it ⨾ skip)))
+      arms.keys (trimmed_branch arms (is_switch test old) (are_empty new) refl)

@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The registers that bring a shared function's arguments are few, and the wrapper knows each.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use At
+from Rattle.mid.types use Reg-Type as Reg
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.o3_graph.specs.Meaning use place_of
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, on_stack
+from Rattle.o3_tracking.specs.Arguments use next_place, places_for
+from Rattle.to_mid.specs.Internal.Calls use AreNumbered, ListsMore, taken_of
+from Rattle.to_mid.specs.Internal.Calls.Parameters use
+    HasAddress, TakesFirst, at_address, in_registers
+from Rattle.to_mid.specs.Internal.Shared.Entry use HasParts
+from Rattle.to_mid.specs.Internal.Shared.Wrapping use CanArrive, can_arrive, registers_in
+from Rattle.to_mid.specs.Lemmas.Building.Existing use greatest-append
+from Rattle.to_mid.types use
+    call-arguments-Parameters as Parameters, call-convention-Slots as Slots,
+    function-Lowering as Lowering, shared-Shared as Shared
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, by_address, in_float, in_many_words, in_two_words, in_word,
+    not_passed, take_next, word_register
+from RattleLanguage.Options use all
+from RattleLists.Cases use by_test
+from RattleLists.Members use in_at, in_map
+from RattleLists.Tests use all-append, passes_in
+from native.Bool use ltb, of_all_below
+from native.List use get_elem?-eq-get_or, get_or, length
+from std.Bool use Bool, true
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, ◌≡◌
+
+pub registers_in-append : (front back : List Place)
+    → registers_in (front ++ back) ≡ registers_in front + registers_in back
+registers_in-append [] _ = omega
+registers_in-append (in_register _ ∷ rest) back = omega (registers_in-append rest back)
+registers_in-append (in_xmm _ ∷ rest) back = omega (registers_in-append rest back)
+registers_in-append (on_stack _ ∷ rest) back = registers_in-append rest back
+
+pub arrives_at : (locations : List At) (index : ℕ) (default : At)
+    → CanArrive (map place_of locations)
+    → index < length locations
+    → can_arrive (place_of (get_or locations index default)) ≡ true
+arrives_at locations index default can inside =
+    passes_in can_arrive _ _ can.each
+      (in_map place_of locations _ (in_at locations index (get_elem?-eq-get_or _ default inside)))
+
+-- These places took these slots.
+record Took (taken : Taken) (places : List Place) : Type 0 where
+  each : all can_arrive places ≡ true
+  counts : registers_in places ≡ taken.words + taken.floats
+  are_few : (taken.words ≤ 6) × (taken.floats ≤ 8)
+
+one_more : (old new : Taken) (places : List Place) (place : Place)
+    → Took old places
+    → can_arrive place ≡ true
+    → new.words + new.floats ≡ old.words + old.floats + registers_in [ place ]
+    → (new.words ≤ 6) × (new.floats ≤ 8)
+    → Took new (places ++ [ place ])
+one_more _ _ places place took can counts are_few = record {
+  each = rw (all-append can_arrive places [ place ], took.each, can) refl;
+  counts = omega only (registers_in-append places [ place ], took.counts, counts);
+  are_few = are_few;
+}
+
+takes_word : (taken : Taken) (places : List Place)
+    → Took taken places
+    → Took (take_next in_word taken) (places ++ [ next_place in_word taken ])
+takes_word taken places took =
+    by_test (ltb taken.words 6)
+      (λ is.
+        let inside : taken.words < 6 = grind_qf only is in
+        rw is (
+          one_more taken _ places _ took
+            (of_all_below 6 (λ n. can_arrive (in_register (word_register n))) refl _ inside)
+            (omega only) (omega only inside, took.are_few.1)))
+      λ is. rw is (one_more taken _ places _ took refl (omega only) took.are_few)
+
+takes_float : (taken : Taken) (places : List Place)
+    → Took taken places
+    → Took (take_next in_float taken) (places ++ [ next_place in_float taken ])
+takes_float taken places took =
+    by_test (ltb taken.floats 8)
+      (λ is.
+        let inside : taken.floats < 8 = grind_qf only is in
+        rw is
+          (one_more taken _ places _ took refl (omega only) (took.are_few.0, omega only inside)))
+      λ is. rw is (takes_word taken places took)
+
+takes_argument : (passing : Passing) (taken : Taken) (places : List Place)
+    → Took taken places
+    → Took (after_argument passing taken) (places ++ places_for passing taken)
+takes_argument not_passed _ places took = rw (append-nil places) took
+takes_argument in_word taken places took = takes_word taken places took
+takes_argument (in_many_words _) taken places took = takes_word taken places took
+takes_argument by_address taken places took = takes_word taken places took
+takes_argument in_float taken places took = takes_float taken places took
+takes_argument in_two_words taken places took =
+    subst (Took _) (append_assoc places _ _) (takes_word _ _ (takes_word taken places took))
+
+took_more : {old new : Slots} {locations more : List At} {passing : Passing}
+    → ListsMore old new locations more passing
+    → Took (taken_of old) (map place_of locations)
+    → Took (taken_of new) (map place_of more)
+took_more {passing} lists took = rw (lists.taken, lists.places) (takes_argument passing _ _ took)
+
+took_first : (is_lent : ℕ → Bool) (old : Lowering) (total : ℕ) (new : Lowering) (it : Parameters)
+    → TakesFirst is_lent old total new it
+    → Took (taken_of it.slots) (map place_of it.locations)
+took_first _ _ zero _ _ (_, listed, _) =
+    rw (listed.taken, listed.places)
+      (record { each = refl; counts = refl; are_few = (omega only, omega only) })
+took_first is_lent old (suc local) _ _ (middle, before, earlier, last) =
+    let took = took_first is_lent old local middle before earlier in
+    elim last [
+      | inl (_, receives) ↦ took_more receives.adds.lists took
+      | inr (_, lends) ↦ took_more lends.adds.lists took
+    ]
+
+arrive_with : (taken : Taken) (places last : List Place)
+    → Took taken places
+    → all can_arrive last ≡ true
+    → registers_in last ≤ 2
+    → CanArrive (places ++ last)
+arrive_with _ places last took each are_few = record {
+  each = rw (all-append can_arrive places last, took.each) each;
+  are_few = omega only (registers_in-append places last, took.counts, took.are_few, are_few);
+}
+
+arrive_last :
+    {old new : Lowering} {passing : Passing} {registers : List Reg} (taken : Taken)
+    (first last : List At)
+    → Took taken (map place_of first)
+    → HasAddress old new passing last registers
+    → CanArrive (map place_of ((first ++ last) ++ [ At.Gpr 10 ]))
+arrive_last taken first _ took (in_registers _ _) =
+    rw (append-nil first, map-append) (arrive_with taken _ _ took refl (omega only))
+arrive_last taken first _ took (at_address _ _ _ _) =
+    rw (append_assoc first, map-append) (arrive_with taken _ _ took refl (omega only))
+
+pub parameters_can_arrive :
+    {old new : Lowering} {before after : Shared} {id : ℕ} {function : Function} {it : Parameters}
+    → HasParts old new before after id function it
+    → CanArrive (map place_of it.locations)
+parameters_can_arrive parts =
+    rw parts.declares.has_locations
+      (arrive_last _ _ _ (took_first _ _ _ _ _ parts.receives) parts.declares.has_address)
+
+-- ## Numbers
+
+none_numbered : (locations : List At) → map place_of locations ≡ [] → AreNumbered locations
+none_numbered [] _ = omega only
+none_numbered (_ ∷ _) never = absurd (cc only never)
+
+first_numbered :
+    (is_lent : ℕ → Bool) (old : Lowering) (total : ℕ) (new : Lowering) (it : Parameters)
+    → TakesFirst is_lent old total new it
+    → AreNumbered it.locations
+first_numbered _ _ zero _ it (_, listed, _) = none_numbered it.locations listed.places
+first_numbered is_lent old (suc local) _ _ (middle, before, earlier, last) =
+    let are = first_numbered is_lent old local middle before earlier in
+    elim last [
+      | inl (_, receives) ↦ receives.adds.lists.numbered are
+      | inr (_, lends) ↦ lends.adds.lists.numbered are
+    ]
+
+last_numbered :
+    {old new : Lowering} {passing : Passing} {registers : List Reg} (first last : List At)
+    → AreNumbered first
+    → HasAddress old new passing last registers
+    → AreNumbered ((first ++ last) ++ [ At.Gpr 10 ])
+last_numbered first _ are (in_registers _ _) =
+    rw (append-nil first, greatest-append) (omega only are)
+last_numbered first _ are (at_address _ _ _ _) =
+    rw (append_assoc first, greatest-append) (omega only are)
+
+pub parameters_are_numbered :
+    {old new : Lowering} {before after : Shared} {id : ℕ} {function : Function} {it : Parameters}
+    → HasParts old new before after id function it
+    → AreNumbered it.locations
+parameters_are_numbered parts =
+    rw parts.declares.has_locations
+      (last_numbered _ _ (first_numbered _ _ _ _ _ parts.receives) parts.declares.has_address)

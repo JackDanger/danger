@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Locals of a function with no generic parameters that share the bytes of their homes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Base, Inst, Operand as Word, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use operand_of, place_of, ty_of
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_tracking.specs.Homes use is_overlaid, shared, unread
+from Rattle.o3_tracking.specs.Known use
+    IsInCallers, Run, base, is_home_of, is_spot_of, result_room, size_of, types
+from Rattle.o3_tracking.specs.Shared.Borrowing use Lends
+from Rattle.o3_tracking.specs.Shared.Loans use Loan, Loans
+from Rattle.o3_tracking.specs.Shared.Open use own_loan
+from Rattle.to_mid.specs.Internal.Code use Binds, Fragment, Instructions
+from Rattle.to_mid.specs.Internal.Control.Lending use IsLending
+from Rattle.to_mid.specs.Internal.Locals use at_base
+from Rattle.to_mid.specs.Internal.Operands use HasShape
+from Rattle.to_mid.specs.Internal.Places use offset_of
+from Rattle.to_mid.specs.Internal.Places.Relaying use wrapped
+from Rattle.to_mid.specs.Internal.Shared.Lending use loans_of
+from Rattle.to_mid.specs.Internal.Slots use
+    Fixed, cedes_in, fixed, is_area, is_bare_in, is_below, is_hidden_in, is_lent_in, is_shared_in,
+    is_special_in, is_unread, is_writable
+from Rattle.to_mid.specs.Internal.Statements use loans_in, origin, owned_in
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, place-pieces-Zone as Zone, shared-spots-Spot as Spot,
+    shared-spots-relay-Around as Around, value-Source as Source, value-Value as Value
+from Rattle.x64_refinement.specs.Convention use by_address, padded
+from RattleLanguage.Bytes use end_of
+use RattleLanguage.Syntax as Mir
+from RattleTables.Table use IsIn
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+pub record IsSpot (basis : Fixed) (spot : Spot) : Type 0 where
+  pub home : Value
+  pub has_home : get_elem? basis.homes spot.local ≡ some home
+  pub is_at : home.source ≡ Source.Memory (at_base spot.base spot.start)
+  pub has_size : home.size ≡ spot.size
+  pub is_inside : is_below basis.zone.end (at_base spot.base spot.start) ≡ true
+
+abbrev pub start_of : Run → Spot → ℕ
+start_of it spot = origin it spot.base + spot.start
+
+abbrev pub LiesAt : Run → Zone → Base → (offset room : ℕ) → Type 0
+LiesAt it _ Base.Area offset room = offset + room ≤ it.call.scene.area
+LiesAt it zone (Base.Reg register) offset room =
+    let start = it.pin register.id + offset in
+    (it.plan.is_pinned register.id ≡ true)
+    × IsInCallers it start room
+    × (is_writable zone (Base.Reg register) ≡ true
+        → (it.result_passing ≡ by_address)
+          × (((result_room it).start ≤ start) × (start + room ≤ end_of (result_room it))))
+
+abbrev pub Anchors : Fixed → Fragment
+Anchors basis graph from to =
+    ((basis.zone.room ≡ 0) × (from ≡ to))
+    ⊎ ((result : Reg) × (basis.result_address ≡ Some result)
+        × Instructions [ Inst.Move basis.zone.anchor (Word.Reg result) ] graph from to)
+
+abbrev pub Starts : Label → Fixed → Fragment
+Starts start basis graph from to =
+    (first : Code) × Binds start graph from first × Anchors basis graph first to
+
+pub record Overlays (it : Run) (basis : Fixed) : Type 0 where
+  pub has_types : map ty_of basis.types ≡ types it
+  pub are_open : (local : ℕ)
+      → is_shared_in basis local ≡ false
+      → it.plan.is_open local ≡ is_unread basis local || is_special_in basis local
+  pub is_lending : IsLending it basis
+  pub cedes : (pointer : ℕ) → it.plan.cedes pointer ≡ cedes_in basis pointer
+  pub have_no_home : (local : ℕ)
+      → is_shared_in basis local ≡ false
+      → is_hidden_in basis local ≡ true
+      → it.plan.home local ≡ unread
+  pub are_plain :
+      (local : ℕ) → is_shared_in basis local ≡ false → is_overlaid (it.plan.home local) ≡ false
+  pub are_spots : (spot : Spot)
+      → IsSpot basis spot
+      → (it.plan.home spot.local ≡ shared (start_of it spot))
+        × ((spot.size ≡ size_of it spot.local) × (16 < spot.size))
+        × LiesAt it basis.zone spot.base spot.start (padded spot.size)
+  pub are_apart : (local other address : ℕ)
+      → is_spot_of it local address ≡ true
+      → ¬ (is_home_of it other address ≡ true)
+
+abbrev pub AreSpotted : Fixed → Loans → Type 0
+AreSpotted basis loans =
+    (loan : Loan)
+    → IsIn loan loans
+    → (loan ≡ own_loan loan.local) × (is_shared_in basis loan.local ≡ true)
+
+-- The code can't read these locals.
+abbrev pub AreGone : Lowering → (is_gone : ℕ → Bool) → Type 0
+AreGone pass is_gone =
+    (local : ℕ)
+    → is_gone local ≡ true
+    → ((is_shared_in (fixed pass) local ≡ true)
+        × ((loan : Loan) → IsIn loan (loans_of pass.loans) → ¬ (loan.local ≡ local)))
+      ⊎ ((is_shared_in (fixed pass) local ≡ false)
+          × (is_unread (fixed pass) local || is_special_in (fixed pass) local ≡ true))
+
+abbrev pub named_in : prelude-Option Spot → ℕ
+named_in (Some spot) = suc spot.local
+named_in None = 0
+
+abbrev pub LendsSpot : (old new : Loans) → prelude-Option Spot → Type 0
+LendsSpot old new (Some spot) = Lends old new (own_loan spot.local)
+LendsSpot old new None = new ≡ old
+
+abbrev pub IsBypassed : Lowering → (local : ℕ) → Type 0
+IsBypassed pass local =
+    (is_lent_in (fixed pass) local ≡ true) × (is_bare_in (fixed pass) local ≡ true)
+
+-- The next statement stores the local there, and the code takes both together.
+abbrev pub IsRelayed :
+    Lowering → (local : ℕ) (rest later : Mir.Body) → prelude-Option Place → Type 0
+IsRelayed pass local rest later (Some place) =
+    (rest ≡ Mir.◌⨾◌ (Mir.store (place_of place) (Mir.copy local)) later) × IsBypassed pass local
+IsRelayed _ _ rest later None = later ≡ rest
+
+-- The next statement builds a value around the local, and the third stores that.
+abbrev pub IsWrapped :
+    Lowering → (local : ℕ) (rest later : Mir.Body) → prelude-Option Around → Type 0
+IsWrapped pass local rest later (Some it) =
+    (rest ≡ Mir.◌⨾◌ (Mir.assign it.local (wrapped local (ty_of it.ty) it.variant))
+        (Mir.◌⨾◌ (Mir.store (place_of it.place) (Mir.copy it.local)) later))
+    × (IsBypassed pass local × IsBypassed pass it.local)
+    × (owned_in pass.owned it.local ≡ none)
+IsWrapped _ _ rest later None = later ≡ rest
+
+-- ## What a statement writes over
+
+abbrev pub IsBeside : (target other : Spot) → Type 0
+IsBeside target other =
+    ¬ (is_area target.base ≡ is_area other.base)
+    ⊎ ((other.base ≡ target.base)
+        × ((other.start + other.size ≤ target.start)
+            ⊎ (target.start + padded target.size ≤ other.start)))
+
+abbrev pub AreApart : (first second : Spot) → Type 0
+AreApart first second = IsBeside first second × IsBeside second first
+
+abbrev pub IsNamed : List Operand → (local : ℕ) → Type 0
+IsNamed fields local = (index : ℕ) × (get_elem? fields index ≡ some (Operand.Copy local))
+
+mod _ (pass : Lowering) (target : Spot) where
+  -- Writing the target leaves the local's value alone.
+  abbrev pub IsSafe : (local : ℕ) → Type 0
+  IsSafe local =
+      (other : Spot)
+      → IsSpot (fixed pass) other
+      → other.local ≡ local
+      → (local ≡ target.local) ⊎ IsBeside target other
+
+  abbrev pub StartsAt : (local start : ℕ) → Type 0
+  StartsAt local start =
+      (other : Spot) × IsSpot (fixed pass) other
+      × (other.local ≡ local)
+      × ¬ (local ≡ target.local)
+      × ((other.base ≡ target.base) × (other.start ≡ start))
+
+  abbrev pub AreFieldsAt : ShapeId → (variant first : ℕ) → List Operand → Type 0
+  AreFieldsAt shape variant first fields =
+      (index local : ℕ)
+      → get_elem? fields index ≡ some (Operand.Copy local)
+      → IsSafe local
+        ⊎ ((offset : ℕ) × (offset_of pass.layouts.now shape variant (first + index) ≡ some offset)
+            × StartsAt local (target.start + offset))
+
+  -- Each of these loans is of a safe local, or of a field.
+  abbrev pub AreSafe : List Operand → (kept : Loans) → Type 0
+  AreSafe fields kept =
+      (loan : Loan) → IsIn loan kept → IsSafe loan.local ⊎ IsNamed fields loan.local
+
+  pub data Spares (statement : Mir.Statement) (kept : Loans) : Type 0 where
+    beside : AreSafe [] kept → Spares statement kept
+    copied : (source : ℕ)
+        → statement ≡ Mir.assign target.local (Mir.operand (Mir.copy source))
+        → StartsAt source target.start
+        → Spares statement kept
+    extracted : (source variant index offset start : ℕ) (shape : ShapeId)
+        → statement ≡ Mir.assign target.local (Mir.extract (Mir.copy source) variant index)
+        → HasShape pass (Operand.Copy source) shape
+        → offset_of pass.layouts.now shape variant index ≡ some offset
+        → StartsAt source start × (target.start ≡ start + offset)
+        → Spares statement kept
+    built : (ty : Mir.Ty) (variant : ℕ) (fields : List Operand) (shape : ShapeId)
+        → statement ≡ Mir.assign target.local (Mir.construct ty variant (map operand_of fields))
+        → HasShape pass (Operand.Copy target.local) shape
+        → AreFieldsAt shape variant 0 fields
+        → AreSafe fields kept
+        → Spares statement kept
+
+-- ## A field that stays where it is
+
+abbrev pub LiesInside : (part whole : Spot) (offset : ℕ) → Type 0
+LiesInside part whole offset =
+    (part.base ≡ whole.base)
+    × (part.start ≡ whole.start + offset)
+    × (offset + padded part.size ≤ padded whole.size)
+
+-- The statement gives the local a field of a value that is in its spot, around the local's.
+pub record IsCut (pass : Lowering) (statement : Mir.Statement) (local : ℕ) : Type 0 where
+  pub part : Spot
+  pub whole : Spot
+  pub variant : ℕ
+  pub index : ℕ
+  pub offset : ℕ
+  pub shape : ShapeId
+  pub is_it : statement ≡ Mir.assign local (Mir.extract (Mir.copy whole.local) variant index)
+  pub has_shape : HasShape pass (Operand.Copy whole.local) shape
+  pub has_offset : offset_of pass.layouts.now shape variant index ≡ some offset
+  pub are_spots : (IsSpot (fixed pass) part × (part.local ≡ local)) × IsSpot (fixed pass) whole
+  pub lies : LiesInside part whole offset
+  pub is_held : IsIn (own_loan whole.local) (loans_in pass)

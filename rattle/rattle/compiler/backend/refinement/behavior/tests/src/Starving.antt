@@ -1,0 +1,360 @@
+-- If A's `or` is a loop, as `fetch_or` is on x86-64, the program in `Contended.antt` may run
+-- forever. In this fair run, B adds between every two of A's tries.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Allows, HangingCalls, MayAsk, Shows, Snapshot, Source, at_most, is_running, refusals_in,
+    running, takes_at_most
+from RattleBehavior.Budget use Resource, usage
+from RattleBehaviorTests.Atomics use
+    Has, all_are_awake, calm, first_message, has, has_at_first, having_accessed, having_written,
+    messages_after, new_message, on_messages, once_found, performs_on_cell
+from RattleBehaviorTests.Cells use
+    Places, first_cell, first_world, four_bytes, id_of, pointer_of, second_cell
+from RattleBehaviorTests.Contended use
+    Position, Prelude, adding, after_prelude, calling, changing, contended, entering, fetching,
+    finding_flag, finding_x, loading, on, opened, opens, polling, retrying, spawning, starting,
+    storing, thread_at, trying
+from RattleBehaviorTests.Exploring use invocation_of
+from RattleBehaviorTests.OneCall use main
+from RattleDenotation.Operations use AtomicOp, atomic, atomic_load, for_frame, plain, update_if
+from RattleDenotation.Platform use calls_in
+from RattleLanguage.Bytes use digits
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use all, only_if
+from RattleLanguage.Syntax use FunctionId, acquire_release
+from RattleLanguage.Value use no_provenance
+from RattleMachine.Fairness use
+    HasTurn, MayHang, Run, access_count, in_calls, is_runnable, missed_writes, mover
+from RattleMachine.History use Message, learn
+from RattleMachine.Machine use
+    State, Step, StepBy, is_asleep, moves, performs, running, schedules, spawns, trace_of
+from RattleMachine.Thread use Thread, calls, chooses, new_thread, reserves
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, ◌>>=◌
+from RattleTrees.Node use fin
+from RattleTrees.Tree use pure
+from native.Bool use eqb, leb
+from native.List use get_elem?, set
+from std.Bool use cond, false, false≢true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev with_loop : Source
+with_loop = contended loading
+
+abbrev places : Places
+places = record {
+  address = λ cell. 8 + 4 * id_of cell;
+  is_aligned = elim [ first_cell ↦ refl | _ ↦ refl ];
+}
+
+abbrev placed : FunctionId → Position → Thread
+placed = thread_at places loading
+
+-- What a load gives after a store of `n`.
+abbrev low_word : ℕ → ℕ
+low_word n =
+    n % 256
+    + 256
+      * (n / 256 % 256 + 256 * (n / 256 / 256 % 256 + 256 * (n / 256 / 256 / 256 % 256 + 256 * 0)))
+
+has_changed : (expected : ℕ) → eqb (low_word (expected + 2)) expected ≡ false
+has_changed expected = by_low_byte _
+  where
+    by_low_byte : (rest : ℕ) → eqb ((expected + 2) % 256 + 256 * rest) expected ≡ false
+    by_low_byte rest = grind_qf
+
+-- The latest store to `x` was of `n`, and there has been none to `done`.
+data Holding (n : ℕ) (world : World) : Type 0 where
+  holding : (newest : Message) (older : List Message)
+      → Has places
+          (record newest { bytes = four_bytes (digits n no_provenance) } ∷ older)
+          [ first_message ]
+          [] world
+      → Holding n world
+
+is_calm : {n : ℕ} {world : World}
+    → Holding n world
+    → ((id : ThreadId) → is_asleep world id ≡ false) × ([] ≡ world.trace)
+is_calm (holding _ _ it) = all_are_awake places it
+
+-- ## The schedule
+
+data Phase : Type 0 where
+  b_starts a_starts : Prelude → Phase
+  b_spawns a_loads b_polls b_adds a_tries a_retries : Phase
+
+abbrev next_phase : Phase → Phase
+next_phase (b_starts calling) = b_starts entering
+next_phase (b_starts entering) = b_starts finding_x
+next_phase (b_starts finding_x) = b_starts finding_flag
+next_phase (b_starts finding_flag) = b_spawns
+next_phase b_spawns = a_starts calling
+next_phase (a_starts calling) = a_starts entering
+next_phase (a_starts entering) = a_starts finding_x
+next_phase (a_starts finding_x) = a_starts finding_flag
+next_phase (a_starts finding_flag) = a_loads
+next_phase a_loads = b_polls
+next_phase b_polls = b_adds
+next_phase b_adds = a_tries
+next_phase a_tries = a_retries
+next_phase a_retries = b_polls
+
+abbrev whose_turn : Phase → ThreadId
+whose_turn (a_starts _) = 1
+whose_turn a_loads = 1
+whose_turn a_tries = 1
+whose_turn a_retries = 1
+whose_turn _ = 0
+
+abbrev phase_at : (time : ℕ) → Phase
+phase_at zero = b_starts calling
+phase_at (suc time) = next_phase (phase_at time)
+
+abbrev threads_in : Phase → (n : ℕ) → List Thread
+threads_in (b_starts stage) _ = [ placed 0 (starting stage) ]
+threads_in b_spawns _ = [ placed 0 (on spawning) ]
+threads_in (a_starts stage) _ = [ placed 0 (on polling), placed 1 (starting stage) ]
+threads_in a_loads _ = [ placed 0 (on polling), placed 1 (on loading) ]
+threads_in b_polls n = [ placed 0 (on polling), placed 1 (on (trying (low_word n))) ]
+threads_in b_adds n = [ placed 0 (on adding), placed 1 (on (trying (low_word n))) ]
+threads_in a_tries n = [ placed 0 (on polling), placed 1 (on (trying n)) ]
+threads_in a_retries n = [ placed 0 (on polling), placed 1 (on (retrying (low_word n))) ]
+
+abbrev last_stored : Phase → (n : ℕ) → ℕ
+last_stored a_tries n = n + 2
+last_stored _ n = n
+
+data IsIn (phase : Phase) : State → Type 0 where
+  is_in : (n : ℕ) {world : World}
+      → Holding (last_stored phase n) world
+      → IsIn phase (running (threads_in phase n) world)
+
+-- ## Its steps
+
+-- A step of that thread which passes over no write.
+record Turn (me : ThreadId) (then : Phase) (now : State) : Type 0 where
+  after : State
+  step : Step with_loop.program now after
+  lands : IsIn then after
+  has_moved : (thread : Thread) × (mover step ≡ some (me, thread))
+  misses_nothing : missed_writes step ≡ []
+
+mod _ {threads : List Thread} {world : World} {me : ThreadId} (position : Position)
+    (facts : (get_elem? threads me ≡ some (placed me position))
+      × (is_asleep world me ≡ false)) where
+  abbrev scheduled : {after : State}
+      → StepBy with_loop.program threads world me (opened places loading me position) after
+      → Step with_loop.program (running threads world) after
+  scheduled =
+      schedules threads world me (opened places loading me position)
+        (facts.0 ∙ ap some (opens places loading me position)) facts.1
+
+  takes :
+      {then : Phase} {after : State}
+      (move : StepBy with_loop.program threads world me (opened places loading me position) after)
+      → missed_writes (scheduled move) ≡ []
+      → IsIn then after
+      → Turn me then (running threads world)
+  takes {after} move misses_nothing lands = record {
+    after = after;
+    step = scheduled move;
+    lands = lands;
+    has_moved = (_, refl);
+    misses_nothing = misses_nothing;
+  }
+
+starts_up :
+    {threads : List Thread} {world : World} {then : Phase} {n : ℕ} (me : ThreadId) (stage : Prelude)
+    → get_elem? threads me ≡ some (placed me (starting stage))
+    → Holding n world
+    → IsIn then (running (set threads me (placed me (after_prelude loading me stage))) world)
+    → Turn me then (running threads world)
+starts_up me calling found it =
+    takes (starting calling) (found, (is_calm it).0 me) (moves (calls (invocation_of me) pure []))
+      refl
+starts_up me entering found it =
+    takes (starting entering) (found, (is_calm it).0 me) (moves (reserves for_frame _ [ pure ]))
+      refl
+starts_up _ finding_x found (holding _ _ (has scene _ _)) =
+    takes (starting finding_x) (found, refl)
+      (performs (plain (find_static 0)) _ [ pure ] tt (pointer_of places first_cell)
+        (calm places scene []) refl)
+      refl
+starts_up _ finding_flag found (holding _ _ (has scene _ _)) =
+    takes (starting finding_flag) (found, refl)
+      (performs (plain (find_static 1)) _ [ pure ] tt (pointer_of places second_cell)
+        (calm places scene []) refl)
+      refl
+
+next_turn :
+    (phase : Phase) {now : State} → IsIn phase now → Turn (whose_turn phase) (next_phase phase) now
+next_turn (b_starts calling) (is_in n it) = starts_up 0 calling refl it (is_in n it)
+next_turn (b_starts entering) (is_in n it) = starts_up 0 entering refl it (is_in n it)
+next_turn (b_starts finding_x) (is_in n it) = starts_up 0 finding_x refl it (is_in n it)
+next_turn (b_starts finding_flag) (is_in n it) = starts_up 0 finding_flag refl it (is_in n it)
+next_turn (a_starts calling) (is_in n it) = starts_up 1 calling refl it (is_in n it)
+next_turn (a_starts entering) (is_in n it) = starts_up 1 entering refl it (is_in n it)
+next_turn (a_starts finding_x) (is_in n it) = starts_up 1 finding_x refl it (is_in n it)
+next_turn (a_starts finding_flag) (is_in n it) = starts_up 1 finding_flag refl it (is_in n it)
+next_turn b_spawns (is_in n (holding newest older (has scene same_x same_flag))) =
+    let later = record scene {
+      history = learn 1 (scene.history.views 0) scene.history;
+      never_races = scene.never_races;
+    } in
+    takes (on spawning) (refl, refl) (spawns (invocation_of 1) _ [ pure ]) refl
+      (is_in n (holding newest older (has later same_x same_flag)))
+next_turn a_loads (is_in n (holding newest older (has scene same_x same_flag))) =
+    let found = record newest { bytes = four_bytes (digits n no_provenance) } in
+    let later = having_accessed places 1 atomic_load first_cell 0 scene found false in
+    takes (on loading) (refl, refl)
+      (performs (atomic acquire_release atomic_load (pointer_of places first_cell) 4) _ [ pure ] 0
+        found.bytes (calm places later [])
+        (performs_on_cell places 1 atomic_load first_cell 0 scene [] (found ∷ older) same_x))
+      refl (is_in n (holding newest older (has later same_x same_flag)))
+next_turn b_polls (is_in n (holding newest older (has scene same_x same_flag))) =
+    let later = having_accessed places 0 atomic_load second_cell 0 scene first_message false in
+    takes (on polling) (refl, refl)
+      (performs (atomic acquire_release atomic_load (pointer_of places second_cell) 4) _ [ pure ] 0
+        first_message.bytes (calm places later [])
+        (performs_on_cell places 0 atomic_load second_cell 0 scene [] [ first_message ] same_flag))
+      refl (is_in n (holding newest older (has later same_x same_flag)))
+next_turn b_adds (is_in n (holding newest older (has scene same_x same_flag))) =
+    let o = fetching λ old. old + 2 in
+    let found = record newest { bytes = four_bytes (digits n no_provenance) } in
+    let bytes = digits (low_word n + 2) no_provenance in
+    let new = new_message places 0 o first_cell 0 scene found bytes in
+    let later = having_written places 0 o first_cell 0 scene found bytes (new ∷ found ∷ older) in
+    let messages = messages_after places 0 o first_cell 0 scene found bytes new (found ∷ older) in
+    takes (on adding) (refl, refl)
+      (performs (atomic acquire_release o (pointer_of places first_cell) 4) _ [ pure ] 0 found.bytes
+        (calm places later [])
+        (performs_on_cell places 0 o first_cell 0 scene [] (found ∷ older) same_x))
+      refl
+      (is_in (low_word n) (
+        holding new (found ∷ older)
+          (has later (messages first_cell) (messages second_cell ∙ same_flag))))
+next_turn a_tries (is_in n (holding newest older (has scene same_x same_flag))) =
+    let wanted = digits (bit_or (low_word (n + 2)) 1) no_provenance in
+    let o : AtomicOp = update_if n (changing λ old. bit_or old 1) in
+    let found = record newest { bytes = four_bytes (digits (n + 2) no_provenance) } in
+    let later = having_accessed places 1 o first_cell 0 scene found false in
+    let fails : on_messages places 1 o first_cell 0 scene [] (found ∷ older)
+        ≡ done (found.bytes, calm places later []) =
+      λ i.
+        once_found places 1 o first_cell 0 scene [] (found ∷ older) found
+          (only_if (has_changed n i) wanted)
+        >>= λ result. done (result.0, result.1) in
+    takes (on (trying n)) (refl, refl)
+      (performs (atomic acquire_release o (pointer_of places first_cell) 4) _ [ pure ] 0 found.bytes
+        (calm places later [])
+        (performs_on_cell places 1 o first_cell 0 scene [] (found ∷ older) same_x ∙ fails))
+      refl
+      (subst⁻¹
+        (λ wins. IsIn a_retries (
+          running [ placed 0 (on polling),
+              placed 1 (on (cond wins storing (retrying (low_word (n + 2))))) ]
+            (calm places later [])))
+        (has_changed n) (is_in (n + 2) (holding newest older (has later same_x same_flag))))
+next_turn a_retries (is_in n it) =
+    takes (on (retrying (low_word n))) (refl, (is_calm it).0 1)
+      (moves (chooses (fin 0) _ [ pure ] (0, omega))) refl (is_in n it)
+
+-- ## The run
+
+abbrev state_at : (time : ℕ) → (state : State) × IsIn (phase_at time) state
+state_at zero = (running [ new_thread main ] (first_world places (digits 0 no_provenance)),
+    is_in 0 (holding first_message [] (has_at_first places)))
+state_at (suc time) =
+    let turn = next_turn (phase_at time) (state_at time).1 in (turn.after, turn.lands)
+
+abbrev turn_at :
+    (time : ℕ) → Turn (whose_turn (phase_at time)) (phase_at (suc time)) (state_at time).0
+turn_at time = next_turn (phase_at time) (state_at time).1
+
+abbrev the_run : Run with_loop.program
+the_run = record { state = λ time. (state_at time).0; step = λ time. (turn_at time).step }
+
+polls_again : (now : ℕ) → (later : ℕ) × now ≤ later × (phase_at later ≡ b_polls)
+polls_again zero = (10, omega, refl)
+polls_again (suc now) =
+    let (later, order, polls) = polls_again now in
+    (suc (suc (suc (suc later))), omega only order,
+      ap (λ phase. next_phase (next_phase (next_phase (next_phase phase)))) polls)
+
+only_two : (may_hang : MayHang) (id : ℕ) {state : State}
+    → IsIn b_polls state
+    → false ≡ is_runnable may_hang state (suc (suc id))
+only_two _ _ (is_in _ _) = refl
+
+gets_turns : (may_hang : MayHang) (id : ThreadId) (now : ℕ)
+    → (later : ℕ) × now ≤ later × HasTurn may_hang the_run id later
+gets_turns may_hang id now =
+    let (later, order, polls) = polls_again now in
+    let moves_at : (time : ℕ) (me : ThreadId)
+        → whose_turn (phase_at time) ≡ me
+        → HasTurn may_hang the_run me time =
+      λ time _ same _.
+        subst (λ me. (thread : Thread) × (mover (turn_at time).step ≡ some (me, thread))) same
+          (turn_at time).has_moved in
+    elim id as (λ me. (time : ℕ) × now ≤ time × HasTurn may_hang the_run me time) [
+      | zero ↦ (later, order, moves_at later 0 (ap whose_turn polls))
+      | suc zero ↦ (suc (suc later), omega only order,
+          moves_at (suc (suc later)) 1
+            (ap (λ phase. whose_turn (next_phase (next_phase phase))) polls))
+      | suc (suc other) ↦ (later, order,
+          λ runnable. absurd (false≢true (
+              only_two may_hang other
+                (subst (λ phase. IsIn phase (state_at later).0) polls (state_at later).1)
+              ∙ runnable)))
+    ]
+
+abbrev still_running : Snapshot
+still_running = record {
+  status = running;
+  trace = [];
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+}
+
+looks_busy : {phase : Phase} {state : State} (earlier : Resource → ℕ)
+    → IsIn phase state
+    → Shows state running []
+      × MayAsk with_loop.config state earlier (λ _. 0)
+      × ([] ≡ trace_of state)
+looks_busy {phase} _ (is_in n {world} it) =
+    (subst⁻¹ (λ trace. Shows (running (threads_in phase n) world) running (calls_in trace))
+        (is_calm it).1 is_running,
+      λ _. omega, (is_calm it).1)
+
+starving_is_allowed : (hangs : HangingCalls) → Allows (contended loading) hangs λ _. still_running
+starving_is_allowed hangs = ∣ record {
+  run = the_run;
+  starts =
+      (record {
+        of_static = λ id. 8 + 4 * id;
+        of_nans = λ _. 0;
+        of_function = λ _ _. (0, omega);
+        of_table = λ _ _. (0, omega);
+      },
+        refl);
+  is_fair = record {
+    to_threads = gets_turns (in_calls hangs);
+    to_writes = λ now. (0,
+        λ time _.
+          ap (all λ (it : Message). leb (access_count (state_at now).0) it.access)
+            (turn_at time).misses_nothing);
+  };
+  clock = λ time. time;
+  never_goes_back = λ time. omega;
+  never_stops = λ target. (target, omega);
+  explains = λ time.
+      let (shows, may_ask, is_silent) =
+        looks_busy (usage with_loop.config the_run time) (state_at time).1 in
+      (shows, may_ask, λ has_size. omega only (ap (refusals_in has_size λ _. false) is_silent),
+        λ most.
+          omega only
+            (ap (refusals_in (at_most most) (takes_at_most with_loop.config most)) is_silent));
+} ∣₁

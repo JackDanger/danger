@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Floating-point arithmetic on one lane, under the controls in MXCSR.
+use X86.Arith.FloatCompare.{FloatPredicate-bit, Precision-format, pickFloat}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{
+  ExactResult, FloatFormat, FloatFormat-width, FloatOrder, FloatResult, FloatValue,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{List, Nat, [], eqNat, false, modNat, subNat, if◌then◌else◌, ◌%◌, ◌++◌, ◌-◌, ◌==◌, ◌∷◌}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, Mxcsr, RoundMode, eqFloatException}
+use X86.Std.List
+use X86.Syntax.Operand.{Rounding}
+use X86.Syntax.Operand.Rounding.{masked, mxcsr, sae, static}
+use X86.Syntax.Simd.{
+  AlternatingOp, ComplexOp, FloatOp, FloatPredicate, FmaOp, FmaOrder, HorizontalOp, Precision,
+}
+use X86.Syntax.Simd.ComplexOp.{vfcmaddc, vfcmulc, vfmaddc, vfmulc}
+use X86.Syntax.Simd.FmaOp.{fmadd, fmsub, fnmadd, fnmsub}
+use X86.Syntax.Simd.FmaOrder.{o132, o213, o231}
+use X86.Syntax.Simd.Precision.{bfloat16, double, half, single}
+
+-- MXCSR as one instruction sees it.
+unfoldable pub Rounding-apply : (m : Mxcsr) → Rounding → Mxcsr
+Rounding-apply m mxcsr = m
+Rounding-apply m sae = Mxcsr.allMasked m
+Rounding-apply m masked = Mxcsr.allMasked m
+Rounding-apply m (static mode) = record (Mxcsr.allMasked m) { mode = mode }
+
+unfoldable pub Rounding-neverFaulting : Rounding → Rounding
+Rounding-neverFaulting mxcsr = masked
+Rounding-neverFaulting rounding = rounding
+
+-- Half precision ignores the two denormal switches, and bfloat16 all of MXCSR.
+unfoldable pub Precision-control : (m : Mxcsr) → Precision → Mxcsr
+Precision-control m half = record m { denormalsAreZero = false; flushToZero = false }
+Precision-control m bfloat16 = Mxcsr.flushing
+Precision-control m single = m
+Precision-control m double = m
+
+unfoldable pub Precision-rounding : (encoded : Rounding) → Precision → Rounding
+Precision-rounding encoded bfloat16 = sae
+Precision-rounding encoded half = encoded
+Precision-rounding encoded single = encoded
+Precision-rounding encoded double = encoded
+
+-- One lane of the result from the same lane of the old destination and the two sources.
+abbrev pub LaneFn : (p : Precision) → Type 0
+LaneFn p =
+    Mxcsr
+    → (old left right : Bits (FloatFormat-width (Precision-format p)))
+    → FloatResult (FloatFormat-width (Precision-format p))
+
+-- Flush a result that is tiny before rounding.
+unfoldable pub flushedEarly : (f : LaneFn bfloat16) → LaneFn bfloat16
+flushedEarly f = λ c old x y.
+    let truncated = f (record c { mode = RoundMode.towardZero }) old x y in
+    if List.contains truncated.raised FloatException.underflow then truncated else f c old x y
+
+unfoldable pub FloatOp-apply : (p : Precision) → FloatOp → LaneFn p
+FloatOp-apply p FloatOp.add = λ c _. Ieee.binary (Precision-format p) c (Ieee.add c.mode)
+FloatOp-apply p FloatOp.sub = λ c _. Ieee.binary (Precision-format p) c (Ieee.sub c.mode)
+FloatOp-apply p FloatOp.mul =
+    λ c _. Ieee.binary (Precision-format p) c (Ieee.mul (Precision-format p))
+FloatOp-apply p FloatOp.div =
+    λ c _. Ieee.binary (Precision-format p) c (Ieee.div (Precision-format p))
+FloatOp-apply p FloatOp.min = λ c _. pickFloat FloatOrder.less (Precision-format p) c
+FloatOp-apply p FloatOp.max = λ c _. pickFloat FloatOrder.greater (Precision-format p) c
+
+unfoldable pub squareRoot : (p : Precision) → LaneFn p
+squareRoot p = λ c _ _. Ieee.unary (Precision-format p) c (Ieee.sqrt (Precision-format p))
+
+unfoldable pub HorizontalOp-op : HorizontalOp → FloatOp
+HorizontalOp-op HorizontalOp.hadd = FloatOp.add
+HorizontalOp-op HorizontalOp.hsub = FloatOp.sub
+
+unfoldable pub AlternatingOp-inLane : (i : Nat) → AlternatingOp → FmaOp
+AlternatingOp-inLane i AlternatingOp.fmaddsub = if i % 2 == 0 then fmsub else fmadd
+AlternatingOp-inLane i AlternatingOp.fmsubadd = if i % 2 == 0 then fmadd else fmsub
+
+unfoldable pub FmaOp-exact :
+    (t : FloatFormat) (mode : RoundMode) (a b term : FloatValue) → FmaOp → ExactResult
+FmaOp-exact t mode a b term fmadd = Ieee.mulAdd t mode a b term
+FmaOp-exact t mode a b term fmsub = Ieee.mulAdd t mode a b (Ieee.negate term)
+FmaOp-exact t mode a b term fnmadd = Ieee.mulAdd t mode (Ieee.negate a) b term
+FmaOp-exact t mode a b term fnmsub = Ieee.mulAdd t mode (Ieee.negate a) b (Ieee.negate term)
+
+-- The order of the operands decides which NaN wins. SDM 1 14.5.2.
+unfoldable pub FmaOp-apply :
+    (op : FmaOp) (t : FloatFormat) (c : Mxcsr) (x y term : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+FmaOp-apply op t c x y term = Ieee.ternary t c (λ a b z. FmaOp-exact t c.mode a b z op) x y term
+
+unfoldable pub FmaOrder-apply : (op : FmaOp) (p : Precision) → FmaOrder → LaneFn p
+FmaOrder-apply op p o132 = λ c dst left right. FmaOp-apply op (Precision-format p) c dst right left
+FmaOrder-apply op p o213 = λ c dst left right. FmaOp-apply op (Precision-format p) c left dst right
+FmaOrder-apply op p o231 = λ c dst left right. FmaOp-apply op (Precision-format p) c left right dst
+
+-- The first of two rounded steps multiplies by the real part of the right source.
+unfoldable pub ComplexOp-byReal : (c : Mxcsr) (old x y : Bits 16) → ComplexOp → FloatResult 16
+ComplexOp-byReal c old x y vfmulc = FloatOp-apply half FloatOp.mul c old x y
+ComplexOp-byReal c old x y vfcmulc = FloatOp-apply half FloatOp.mul c old x y
+ComplexOp-byReal c old x y vfmaddc = FmaOp-apply fmadd Ieee.half c x y old
+ComplexOp-byReal c old x y vfcmaddc = FmaOp-apply fmadd Ieee.half c x y old
+
+-- The part of the result from which the second step subtracts.
+unfoldable pub ComplexOp-subtractingPart : ComplexOp → Nat
+ComplexOp-subtractingPart vfmulc = 0
+ComplexOp-subtractingPart vfmaddc = 0
+ComplexOp-subtractingPart vfcmulc = 1
+ComplexOp-subtractingPart vfcmaddc = 1
+
+unfoldable pub ComplexOp-part :
+    (op : ComplexOp) (c : Mxcsr) (old x y : Bits 32) (i : Nat) → FloatResult 16
+ComplexOp-part op c old x y i =
+    let first = ComplexOp-byReal c (Bits.lane old 16 i) (Bits.lane x 16 i) (Bits.lane y 16 0) op in
+    let step = if i == ComplexOp-subtractingPart op then fnmadd else fmadd in
+    let second =
+      FmaOp-apply step Ieee.half c (Bits.lane x 16 (1 - i)) (Bits.lane y 16 1) first.value in
+    record { value = second.value; raised = first.raised ++ second.raised }
+
+-- A complex number is two 16-bit floats in a 32-bit lane.
+unfoldable pub ComplexOp-apply : (op : ComplexOp) → LaneFn single
+ComplexOp-apply op = λ c old x y.
+    let parts : List (FloatResult 16) =
+      List.map (ComplexOp-part op (Precision-control c half) old x y) [ 0, 1 ] in
+    record {
+      value = Bits.ofList 32 (List.map (λ z. z.value) parts);
+      raised = List.flatMap (λ z. z.raised) parts;
+    }
+
+unfoldable pub FloatPredicate-apply : (q : FloatPredicate) (p : Precision) → LaneFn p
+FloatPredicate-apply q p = λ c _ x y.
+    let r = FloatPredicate-bit q (Precision-format p) c x y in
+    record { value = Bits.sext (FloatFormat-width (Precision-format p)) r.value; raised = r.raised }

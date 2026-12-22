@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of an instruction under way, and what may follow it.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Processor use Cpu, Processor, Rights, Setting
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMachine.Thread use at_node
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use
+    Action, CanAct, Holds, IsPlain, Log, Permits, Replays, after_action, lets_read, lets_write,
+    replayed, seen_by
+from RattleThreads.Build use Region, setting_of
+from RattleThreads.Proofs.Foresight use Retags, Tags, adds_tag, drops_tag, keeps_tags
+from RattleThreads.Proofs.Protocol use Spare
+from RattleThreads.Proofs.SharingLaws use Local, NoOtherGot, RetagsFor, WritesAlone
+from RattleThreads.Proofs.Steps.Invariant use AreWithin, Books, Ghost, Premises, Scene, whole_of
+from RattleThreads.Proofs.Steps.Moves use Inside, IsAwake, Moves
+from RattleThreads.Runs use is_update
+from RattleTrees.Node use ret
+from native.List use get_elem?
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, ◌≡◌
+
+pub same_tags : {tags : Tags} {id : ThreadId} {stamp before after : ℕ} {new : Tags}
+    → Retags tags id stamp before after new
+    → after ≡ before
+    → tags ≡ new
+same_tags (keeps_tags _) _ = refl
+same_tags (adds_tag longer _ _) same = absurd (omega (longer, same))
+same_tags (drops_tag shorter _ _ _ _) same = absurd (omega (shorter, same))
+
+written_is_touched : (address : ℕ) (touched : List History.Access)
+    → any (λ (it : History.Access). it.writes && in_range it.location.addresses address) touched
+      ≡ true
+    → any (λ (it : History.Access). in_range it.location.addresses address) touched ≡ true
+written_is_touched _ [] found = found
+written_is_touched address (first ∷ rest) found = grind_qf (written_is_touched address rest)
+
+pub is_also_readable :
+    (setting : Setting) (memory : Memory) (touched : List History.Access) (address : ℕ)
+    → is_writable setting memory touched address || is_some (setting.image.bytes address) ≡ true
+    → is_readable setting memory touched address ≡ true
+is_also_readable setting memory touched address may =
+    grind_qf only (may, written_is_touched address touched)
+
+pub or_left : {a : Bool} (b : Bool) → a ≡ true → a || b ≡ true
+or_left b holds = ap (λ it. it || b) holds
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
+  abbrev pub NoOtherReads : Ghost processor → (address : ℕ) → Type 0
+  NoOtherReads ghost address =
+      (other : ThreadId) (theirs : Local processor)
+      → ghost.locals other ≡ some theirs
+      → is_readable (setting_of given.build theirs.region) theirs.memory theirs.touched address
+        ≡ true
+      → other ≡ id
+
+  abbrev pub NoOtherWrites : Ghost processor → (address : ℕ) → Type 0
+  NoOtherWrites ghost address =
+      (other : ThreadId) (theirs : Local processor)
+      → ghost.locals other ≡ some theirs
+      → is_writable (setting_of given.build theirs.region) theirs.memory theirs.touched address
+        ≡ true
+      → other ≡ id
+
+  pub no_other_reads : (scene : Scene) (ghost : Ghost processor) (address : ℕ)
+      → WritesAlone given.build (whole_of scene ghost) id address
+      → NoOtherReads ghost address
+  no_other_reads _ _ _ alone other theirs found readable =
+      alone.1 other theirs found (or_left _ readable)
+
+  mod _ (scene : Scene) (ghost : Ghost processor) (region : Region) (spare : Spare)
+      (rank : given.protocol.Rank) where
+    pub record Retired (after : Scene) (registers : processor.Registers) : Type 0 where
+      pub later : Ghost processor
+      pub moved : Bool
+      pub next : State processor
+      pub new_spare : Spare
+      pub code : given.protocol.Rank
+      pub mir : given.protocol.Rank
+      pub moves : Moves given id scene.tags moved ghost later
+      pub inside : Inside given id after later region new_spare next
+      pub awake : IsAwake given id later
+      pub has_registers : next.cpu.registers ≡ registers
+      pub obeys : given.protocol.Obeys id region code mir new_spare next
+      pub gets_on : (moved ≡ true) ⊎ given.protocol.Less code rank
+
+    -- The thread has left its region, and its MIR has ended.
+    pub record Left (after : Scene) (registers : processor.Registers) : Type 0 where
+      pub later : Ghost processor
+      pub moved : Bool
+      pub value : Value
+      pub moves : Moves given id scene.tags moved ghost later
+      pub books : Books given after.count after.trace after.ledger later
+      pub shared : given.Shared (whole_of after later)
+      pub not_main : ¬ (id ≡ 0)
+      pub found : get_elem? later.threads id ≡ some (at_node (ret value) [])
+      pub awake : IsAwake given id later
+      pub is_leaving : given.protocol.Leaving registers
+
+    pub record Alone (start : processor.Registers) (log : Log) (rights : Rights) : Type 0 where
+      pub bytes : ℕ → ℕ
+      pub may_run :
+          processor.MayRun given.build.host.image rights
+            (record { registers = start; bytes = bytes })
+      pub reads_enough : (address : ℕ)
+          → IsPlain rights
+          → lets_write rights address || is_some (given.build.host.image.bytes address) ≡ true
+          → lets_read rights address ≡ true
+      pub has_bytes : (address : ℕ) → bytes address < 256
+      pub has_image : Holds bytes given.build.host.image.bytes
+      pub replays : Replays log bytes
+      pub is_mapped : AreWithin given rights scene.mapped
+      pub sees : (address : ℕ)
+          → lets_read rights address ≡ true
+          → seen_by scene.real id address ≡ replayed log bytes address
+      pub reads_alone :
+          (address : ℕ) → lets_read rights address ≡ true → NoOtherWrites ghost address
+      pub writes_alone :
+          ((address : ℕ) → lets_write rights address ≡ true → NoOtherReads ghost address)
+          ⊎ ((is_update rights ≡ true)
+              × ((cpu : Cpu processor.Registers) (address : ℕ)
+                  → processor.Step given.build.host.image rights
+                      (record { registers = start; bytes = bytes })
+                      cpu
+                  → lets_write rights address ≡ true
+                  → cpu.bytes address ≡ replayed log bytes address))
+      pub is_delivered : (address : ℕ)
+          → lets_read rights address || lets_write rights address ≡ true
+          → NoOtherGot given.build (whole_of scene ghost) id address
+      pub retire : (last : Action) (registers : processor.Registers) (tags : Tags)
+          → Permits rights last
+          → CanAct scene.real id last
+          → RetagsFor given.build (whole_of scene ghost) id last tags
+          → processor.Step given.build.host.image rights
+              (record { registers = start; bytes = bytes })
+              (record { registers = registers; bytes = replayed (last ∷ log) bytes })
+          → let after = record scene { real = after_action scene.real id last; tags = tags } in
+            Retired after registers ⊎ Left after registers

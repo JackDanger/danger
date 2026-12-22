@@ -1,0 +1,423 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Events in an SVM guest. APM 2 15.8.4, 15.12 to 15.14, 15.20 and 15.21.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Config.Choice.Choice.{
+  avicFree, debugExitKeepsControls, debugTrapsInexact, exitFetchesCode, exitSetsRf, svmEffectsFree,
+  svmReportsFree, taskExitSetsRf, wideV86Code,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature.{decodeAssists, nrips}
+use X86.Delivery.Delivery
+use X86.Delivery.EventKind.{
+  EventKind, Interrupt-int1, Interrupt-setsExt, VectorOf-debug, VectorOf-invalidTss,
+  VectorOf-machineCheck, VectorOf-nmi,
+}
+use X86.Delivery.EventKind.EventKind.{
+  external, hardwareException, nmi, other, privilegedException, reserved, softwareException,
+}
+use X86.Delivery.Gate.{
+  Delivery-errorCode, Delivery-pageFaultCode, Delivery-savedFrame, ReturnFrame-interrupted,
+}
+use X86.Delivery.Startup.{Regs-afterInit}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, inl, inr, none, some, suc, true,
+  zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌+++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.KernelEntry.{execInt, softwareInterrupt}
+use X86.Machine.Accept.{Regs-diverts}
+use X86.Machine.Guest.Arrival.{Arrival}
+use X86.Machine.Guest.Arrival.Arrival.{doorbell, init, nmi}
+use X86.Machine.Guest.GuestNotice.{TaskRequest, TaskSource, eqTaskSource}
+use X86.Machine.Guest.GuestNotice.GuestNotice.{delivering, exit, taskSwitch}
+use X86.Machine.Guest.GuestWalk.{Translation-isPageFault}
+use X86.Machine.Guest.SvmRoute.{SvmGuest-interruptDue, SvmGuest-nmiDue}
+use X86.Machine.Memory.{RmwKind}
+use X86.Machine.Prog.{Stop}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Machine.Request.{Req, Req-Ans, VirtReq}
+use X86.Machine.Request.Req.{readApic, rmw, translate, virt}
+use X86.Sem.Access.{linearAddress, load, programAccess}
+use X86.Sem.Breakpoint.{reportDebug, watchingAccesses}
+use X86.Sem.Fault.{gpIf, stuckUnless}
+use X86.Sem.Physical
+use X86.Sem.Progress.{clearResumeFlag, setResumeFlag}
+use X86.Sem.Registers.{setRflags}
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyBoolIf, anyUpTo, ask, attempt, cpu, maybe, modifyRegs, notifyHost,
+  persist, pure, regs, shows, startRegs, stuck, unlessShown, unlessShownIf, when, whenShown,
+  whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Debug.{DebugCtl-toBits}
+use X86.State.Interrupt.{
+  DebugCause, Exception, Exception-exceptionClass, Exception-vector, Exception-withExternal,
+  ExceptionClass-ofVector, InjectedKind, Interrupt, SoftwareKind,
+}
+use X86.State.Interrupt.Exception.{debug, doubleFault, pageFault}
+use X86.State.Mode.{Mode, Regs-inRealMode, Regs-mode, Regs-paging, eqMode}
+use X86.State.Regs.{InterruptShadow, Seg, eqExceptionClass}
+use X86.State.Regs.ExceptionClass.{benign}
+use X86.State.Segment.{Selector-toBits}
+use X86.State.SvmExit
+use X86.State.SvmState.{SvmGuest}
+use X86.State.Translation.{
+  Access, Access-isFetch, PageFaultCause, Privilege, Translation, eqNestedFaultCause,
+}
+use X86.State.Translation.AccessKind.{execute, read}
+use X86.State.Translation.NestedFaultCause.{apicPage, logFull, misplaced}
+use X86.State.Translation.Translation.{ok, pageFault, unmodelled}
+use X86.State.Virt.{VirtMode, VmExit}
+use X86.State.Vmcb
+use X86.State.Vmcb.{avicEnable, nextRip, vIrq, vNmi, vNmiEnable, vNmiMask}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{
+  ActivityState, ActivityState-ofStop, EventWord, EventWord-errorCode, EventWord-hasErrorCode,
+  EventWord-isOneOf, EventWord-kind, EventWord-namesTrap, EventWord-valid, EventWord-vector,
+  Virt-ExitContext, Virt-persistMode, Virt-resume, Virt-vmExit,
+}
+use X86.Virt.Space.{Virt-leaveSpace}
+use X86.Virt.Svm.Avic.{SvmGuest-acknowledge, SvmGuest-answerDoorbell}
+use X86.Virt.Svm.Branch.{Regs-beforeEvent}
+use X86.Virt.Svm.Exit.{
+  SvmGuest-exit, SvmGuest-keepInterruptShadow, SvmGuest-leftShadow, SvmGuest-orZero,
+  SvmGuest-regainShadow,
+}
+use X86.Virt.Svm.Slot.{Vmcb-injected, Vmcb-usual}
+use X86.Virt.Svm.Space.{NestedFault-errorCode, NestedFault-reported}
+use X86.Virt.Svm.Swap.{Vmcb-restoreSpeculation}
+
+-- Save the guest, with an event on its way.
+unfoldable pub SvmGuest-startEvent : (g : SvmGuest) → Sem Unit
+SvmGuest-startEvent g = do Virt-persistMode (VirtMode.svmGuest g); persist Regs-beforeEvent
+
+-- Unless `strict`, the bytes are read as data, from pages of either level.
+unfoldable pub SvmGuest-translateCode : (strict : Bool) (offset : Bits 64) → Sem Translation
+SvmGuest-translateCode strict offset = do
+  la ← linearAddress Seg.cs offset 1 execute
+  fetch ← programAccess execute
+  let look : (acc : Access)
+        → Sem (Req-Ans (translate (Size32Up-wrap (Access.width fetch) la) acc)) =
+      λ acc. ask (translate (Size32Up-wrap fetch.width la) acc)
+  if strict then look fetch else do
+    a ← look (record {
+      kind = read;
+      privilege = Privilege.supervisor (! (← anyBool));
+      width = fetch.width;
+    })
+    if Translation-isPageFault a
+        then look (record { kind = read; privilege = Privilege.user; width = fetch.width })
+        else pure a
+
+-- Up to `left` bytes of code, ending at the first fault. Uncached memory gives any bytes.
+unfoldable pub SvmGuest-codeBytes :
+    (strict : Bool) (offset : Bits 64) (left : Nat) → Sem (List Byte)
+SvmGuest-codeBytes strict offset zero = pure []
+SvmGuest-codeBytes strict offset (suc left) = do
+  elim (← attempt (SvmGuest-translateCode strict offset)) [
+    | inr (pageFault (PageFaultCause.nested f)) ↦ do
+      stuckUnless (f.cause != apicPage && f.cause != misplaced)
+      pure []
+    | inl _ ↦ pure []
+    | inr (pageFault _) ↦ pure []
+    | inr unmodelled ↦ do
+      noise ← anyBits 120
+      pure (List.take (← anyUpTo (left + 1)) (Bits.toBytes noise))
+    | inr (ok a) ↦ do pure ((← load 8 [ a ]) ∷ (← SvmGuest-codeBytes strict (offset + 1 # 64) left))
+  ]
+
+-- Usually none for a fault during a delivery. Older parts may stop early (AMD erratum
+-- 1096).
+unfoldable pub SvmGuest-faultingCode : (during : Virt-ExitContext) (acc : Access) → Sem (List Byte)
+SvmGuest-faultingCode during acc = do
+  if Access-isFetch acc || ! CpuModel-has (← cpu) decodeAssists then pure [] else do
+    strict ← shows exitFetchesCode
+    count ←
+        Vmcb-usual (if Option.isSome during.event && ! strict then 0 # 64 else 15 # 64) (15 # 64)
+    SvmGuest-codeBytes strict (← regs).rip (Bits.toNat count)
+
+unfoldable pub SvmGuest-pagingExit :
+    (g : SvmGuest) (during : Virt-ExitContext) (acc : Access) (code : Nat) (error address : Bits 64)
+    → Sem Unit
+SvmGuest-pagingExit g during acc code error address = do
+  SvmGuest-exit g
+      (record {
+        code = code;
+        info1 = some error;
+        info2 = some address;
+        nextRip = none;
+        bytes = (← SvmGuest-faultingCode during acc);
+      })
+      during
+
+-- A fault that would have escalated is usually not marked as external, unless an earlier event
+-- led to it. #TS and real mode usually report a code too.
+unfoldable pub SvmGuest-reportedError :
+    (during : Virt-ExitContext) → Exception → Sem (Option (Bits 64))
+SvmGuest-reportedError during doubleFault = pure none
+SvmGuest-reportedError during e = do
+  odd ← shows svmReportsFree
+  inherited ← anyBoolIf (Option.isSome (← startRegs).delivering)
+  let marked = odd || inherited || Option.all (◌== benign) (← regs).delivering
+  let real = Regs-inRealMode (← regs)
+  let full =
+      if real
+      then Exception-withExternal (Option.any (λ x. Interrupt-setsExt x.0) during.event) e
+      else e
+  code ← Delivery-errorCode (Interrupt.exception
+        (if marked then full else Exception-withExternal false e))
+  pure (Option.filter (λ _. ! odd || (! real && Exception-vector e != VectorOf-invalidTss)) code)
+
+-- The saved address is the one that delivery would push, but usually RF is not.
+unfoldable pub SvmGuest-asDelivered : (e : Exception) → Sem Unit
+SvmGuest-asDelivered e = do
+  frame ← Delivery-savedFrame (Interrupt.exception e) (← regs).cs.selector
+  modifyRegs (ReturnFrame-interrupted frame)
+  whenShown exitSetsRf (setRflags frame.rflags)
+
+-- An instruction that faults after it has saved its progress may still be in the shadow.
+unfoldable pub SvmGuest-mayRegainShadow : Sem Unit
+SvmGuest-mayRegainShadow = do when (← SvmGuest-leftShadow) (maybe SvmGuest-regainShadow)
+
+unfoldable pub SvmGuest-withoutTag : (address : Bits 64) → Sem (Bits 64)
+SvmGuest-withoutTag address = do
+  if (← Delivery.losesTag address)
+      then do pure (Bits.splice address 57 (← anyBits 7))
+      else pure address
+
+unfoldable pub SvmGuest-reportInterceptedDebug : (e : Exception) → Sem Unit
+SvmGuest-reportInterceptedDebug e = do
+  let old = (← regs).debug.debugCtl
+  reportDebug (Interrupt.exception e)
+  whenShownIf debugExitKeepsControls
+      (DebugCtl-toBits (← regs).debug.debugCtl != DebugCtl-toBits old)
+      (persist λ r. record r { debug.debugCtl = old })
+
+-- End guest mode in a state that only the pending INIT can leave.
+unfoldable pub SvmGuest-abandon : (g : SvmGuest) → Sem Unit
+SvmGuest-abandon g = do
+  c ← cpu
+  Vmcb-restoreSpeculation g.host
+  when (Vmcb.nests g.vmcb) (modifyRegs λ r. record r { pat = Vmcb.word g.host Vmcb.Save-pat })
+  modifyRegs λ r. record (Regs-afterInit r c) { nmiBlocked = true }
+  Virt-leaveSpace none
+  Virt-resume ActivityState.halted
+
+-- An INIT that the host lets through may come before a single-step trap. APM 2 8.5.
+unfoldable pub SvmGuest-yieldToInit : (g : SvmGuest) → Exception → Sem Unit
+SvmGuest-yieldToInit g (debug DebugCause.singleStep) =
+    when (! Vmcb.intercepts g.vmcb SvmExit.init)
+      do a ← ask readApic; when (Regs-diverts (← regs) a init) (maybe (SvmGuest-abandon g))
+SvmGuest-yieldToInit g _ = pure tt
+
+-- Exit if the host takes `e`. The debug registers are written first, and CR2 is not.
+unfoldable pub SvmGuest-onException :
+    (g : SvmGuest) (during : Virt-ExitContext) (e : Exception) → Sem Unit
+SvmGuest-onException g during e = do
+  let code = SvmExit.exception (Exception-vector e)
+  SvmGuest-yieldToInit g e
+  SvmGuest-keepInterruptShadow during
+  when (Exception-exceptionClass e != benign) SvmGuest-mayRegainShadow
+  elim e as (λ _. Sem Unit) [
+    | pageFault _ acc (PageFaultCause.nested f) ↦ do
+      stuckUnless (f.cause != apicPage)
+      SvmGuest-asDelivered e
+      when (f.cause == logFull) do
+        SvmGuest-exit g
+            (record {
+              code = SvmExit.pmlFull;
+              info1 = some (← anyBits 64);
+              info2 = some (← anyBits 64);
+              nextRip = none;
+              bytes = [];
+            })
+            during
+      SvmGuest-pagingExit g during acc SvmExit.nestedFault
+          (← NestedFault-errorCode f (Regs-paging (← regs))) (← NestedFault-reported f)
+    | pageFault address acc cause ↦ when (Vmcb.intercepts g.vmcb code) do
+      SvmGuest-asDelivered e
+      SvmGuest-pagingExit g during acc code (← Delivery-pageFaultCode acc cause)
+          (← SvmGuest-withoutTag address)
+    | _ ↦ when (Vmcb.intercepts g.vmcb code) do
+      SvmGuest-reportInterceptedDebug e
+      SvmGuest-asDelivered e
+      SvmGuest-exit g (record (SvmExit.plain code) { info1 = (← SvmGuest-reportedError during e) })
+          during
+  ]
+
+-- APM 2 15.14.1; the flags are bits 36, 38, 44 and 48 of EXITINFO2.
+unfoldable pub SvmGuest-onTaskSwitch :
+    (g : SvmGuest) (during : Virt-ExitContext) (x : TaskRequest) → Sem Unit
+SvmGuest-onTaskSwitch g during x = do
+  let rf = x.leaving.systemFlags.rf
+  let how = Bits.ofFlags 32 [
+    (4, x.source == TaskSource.iret),
+    (6, x.source == TaskSource.jump),
+    (12, Option.isSome x.errorCode),
+    (16, rf),
+  ]
+  whenShownIf taskExitSetsRf rf setResumeFlag
+  SvmGuest-exit g
+      (record {
+        code = SvmExit.taskSwitch;
+        info1 = some (Bits.zext 64 (Selector-toBits x.target));
+        info2 = some (how +++ Bits.zext 32 (← SvmGuest-orZero x.errorCode (0 # 64)));
+        nextRip = none;
+        bytes = [];
+      })
+      during
+
+-- Runs on the saved registers before each request. Counting the bus locks of a delivery is not
+-- modelled.
+unfoldable pub SvmGuest-onRequest : (g : SvmGuest) (during : Virt-ExitContext) → Req → Sem Unit
+SvmGuest-onRequest g during (virt (VirtReq.notify (exit (VmExit.svm x)))) = SvmGuest-exit g x during
+SvmGuest-onRequest g during (virt (VirtReq.notify (taskSwitch x))) =
+    when (Vmcb.intercepts g.vmcb SvmExit.taskSwitch) (SvmGuest-onTaskSwitch g during x)
+SvmGuest-onRequest g during (rmw RmwKind.lock loc _) = stuckUnless (
+    ! Vmcb.intercepts g.vmcb SvmExit.busLock
+    || Option.isNone during.event
+    || Physical.aligned (List.headD loc 0) (List.length loc))
+SvmGuest-onRequest g during _ = pure tt
+
+-- A wait before the instruction pointer has moved is for an x87 error.
+unfoldable pub SvmGuest-onStop : (g : SvmGuest) (during : Virt-ExitContext) → Stop → Sem Unit
+SvmGuest-onStop g during (Stop.waiting _) = do
+  when (Vmcb.intercepts g.vmcb SvmExit.ferrFreeze && (← regs).rip == (← startRegs).rip)
+      (SvmGuest-exit g (SvmExit.plain SvmExit.ferrFreeze) during)
+SvmGuest-onStop g during _ = pure tt
+
+unfoldable pub SvmGuest-onShutdown : (g : SvmGuest) (during : Virt-ExitContext) → Sem Unit
+SvmGuest-onShutdown g during = do
+  when (Vmcb.intercepts g.vmcb SvmExit.shutdown)
+      do whenShown exitSetsRf setResumeFlag; SvmGuest-exit g (SvmExit.plain SvmExit.shutdown) during
+  persist λ r. record r { interruptShadow = InterruptShadow.none }
+
+-- It does not block physical NMIs.
+unfoldable pub SvmGuest-virtualNmi : (code : Option (Bits 32)) → Sem Unit
+SvmGuest-virtualNmi code = Delivery.run (Interrupt.injected (record {
+  kind = InjectedKind.nmi;
+  vector = VectorOf-nmi;
+  errorCode = code;
+  exceptionClass = benign;
+}))
+
+-- The delivery begins with the instruction. APM 2 15.7.3 names no exception.
+unfoldable pub SvmGuest-guestInt : (e : Interrupt) → Sem Unit
+SvmGuest-guestInt e = do notifyHost (delivering e (← regs).rip); execInt e
+
+-- Run `m` as an instruction that ends at the next instruction pointer, if there is one.
+unfoldable pub SvmGuest-asInstruction : (g : SvmGuest) (m : Sem Unit) → Sem Unit
+SvmGuest-asInstruction g m = do
+  let next = Vmcb.word g.vmcb (if CpuModel-has (← cpu) nrips then nextRip else Vmcb.Save-rip)
+  modifyRegs λ r. record r { rip = next; interruptShadow = InterruptShadow.none }
+  clearResumeFlag
+  watchingAccesses debugTrapsInexact m
+
+-- DR6 stays as the host set it (APM 2 15.12.2 and D.1). The controls change as for INT1.
+unfoldable pub SvmGuest-reportInjectedDebug : Sem Unit
+SvmGuest-reportInjectedDebug = do
+  let status = (← regs).debug.dr6
+  reportDebug Interrupt-int1
+  persist λ r. record r { debug.dr6 = status }
+
+-- Exceptions but #DB and #MC push RF set. #TS usually pushes it clear.
+unfoldable pub SvmGuest-injectException : (event : EventWord) → Sem Unit
+SvmGuest-injectException event = do
+  let vector = EventWord-vector event
+  when (vector == VectorOf-debug) SvmGuest-reportInjectedDebug
+  when (vector != VectorOf-debug && vector != VectorOf-machineCheck) setResumeFlag
+  when (vector == VectorOf-invalidTss) (unlessShown svmEffectsFree clearResumeFlag)
+  Delivery.run (Interrupt.injected (record {
+    kind = InjectedKind.exception;
+    vector = vector;
+    errorCode = EventWord-errorCode event;
+    exceptionClass = ExceptionClass-ofVector (Bits.toNat vector);
+  }))
+
+-- Deliver what VMRUN owes: the injected event or, if there is none, #GP. Interrupts push an error
+-- code if asked.
+unfoldable pub SvmGuest-inject : (g : SvmGuest) → Sem Unit
+SvmGuest-inject g = do
+  let event = Vmcb-injected g.vmcb
+  let coded : InjectedKind → Interrupt → Interrupt = λ kind plain.
+      if EventWord-hasErrorCode event
+      then Interrupt.injected (record {
+        kind = kind;
+        vector = EventWord-vector event;
+        errorCode = EventWord-errorCode event;
+        exceptionClass = benign;
+      })
+      else plain
+  let software : SoftwareKind → Interrupt =
+      λ kind. coded InjectedKind.software (Interrupt.software kind (EventWord-vector event))
+  let masks = EventWord-isOneOf event [ nmi ] && Vmcb.flag g.vmcb vNmiEnable
+  SvmGuest-startEvent (record g {
+    owesEvent = false;
+    vmcb = Vmcb.setFlag g.vmcb vNmiMask (masks || Vmcb.flag g.vmcb vNmiMask);
+  })
+  gpIf (! EventWord-valid event)
+  elim (EventWord-kind event) [
+    | external ↦
+        Delivery.run (coded InjectedKind.exception (Interrupt.external (EventWord-vector event)))
+    | nmi ↦ SvmGuest-virtualNmi (EventWord-errorCode event)
+    | EventKind.softwareInterrupt ↦ do
+      stuckUnless (CpuModel-has (← cpu) nrips)
+      SvmGuest-asInstruction g (SvmGuest-guestInt (software SoftwareKind.interrupt))
+    | hardwareException ↦
+        if EventWord-namesTrap event
+        then SvmGuest-asInstruction g (softwareInterrupt (software SoftwareKind.trap))
+        else SvmGuest-injectException event
+    | reserved ↦ stuck system
+    | privilegedException ↦ stuck system
+    | softwareException ↦ stuck system
+    | other ↦ stuck system
+  ]
+
+unfoldable pub SvmGuest-exitFor : (code : Nat) → Sem Unit
+SvmGuest-exitFor code = Virt-vmExit (VmExit.svm (SvmExit.plain code))
+
+-- AVIC usually honours the intercept.
+unfoldable pub SvmGuest-takeInterrupt : (g : SvmGuest) → Sem (Option (Bits 8))
+SvmGuest-takeInterrupt g = do
+  let avic = Vmcb.flag g.vmcb avicEnable
+  when (Vmcb.intercepts g.vmcb SvmExit.vintr)
+      (unlessShownIf avicFree avic (SvmGuest-exitFor SvmExit.vintr))
+  if avic
+      then do SvmGuest-startEvent g; SvmGuest-acknowledge g
+      else do
+        SvmGuest-startEvent (record g { vmcb = Vmcb.setFlag g.vmcb vIrq false })
+        pure (some (Vmcb.vIntrVector g.vmcb))
+
+unfoldable pub SvmGuest-boundary :
+    (g : SvmGuest) (stopped : Option Stop) (otherwise : Sem Unit) → Sem Unit
+SvmGuest-boundary g stopped otherwise = do
+  r ← regs
+  if g.owesEvent then SvmGuest-inject g
+      else if SvmGuest-nmiDue g r
+      then do
+        Delivery.afterHiddenExit
+        SvmGuest-startEvent
+            (record g { vmcb = Vmcb.setFlag (Vmcb.setFlag g.vmcb vNmi false) vNmiMask true })
+        SvmGuest-virtualNmi none
+      else if SvmGuest-interruptDue g r
+      then do
+        Delivery.afterHiddenExit
+        elim (← SvmGuest-takeInterrupt g) [
+          | some vector ↦ Delivery.run (Interrupt.external vector)
+          | none ↦ Virt-resume (ActivityState-ofStop stopped)
+        ]
+      else do whenShownIf wideV86Code (Regs-mode r == Mode.wideV86) (stuck system); otherwise
+
+-- An event that exits stays pending for the host.
+unfoldable pub SvmGuest-arrive : (g : SvmGuest) (stopped : Option Stop) → Arrival → Sem Unit
+SvmGuest-arrive g stopped init = do
+  when (Vmcb.intercepts g.vmcb SvmExit.init) (SvmGuest-exitFor SvmExit.init)
+  SvmGuest-abandon g
+SvmGuest-arrive g stopped doorbell = do
+  SvmGuest-answerDoorbell g false
+  Virt-resume (ActivityState-ofStop stopped)
+SvmGuest-arrive g stopped nmi = SvmGuest-exitFor SvmExit.nmi
+SvmGuest-arrive g stopped _ = SvmGuest-exitFor SvmExit.intr

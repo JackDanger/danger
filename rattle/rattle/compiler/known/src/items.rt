@@ -1,0 +1,427 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The items that one check can read.
+
+mod admission;
+mod admitted;
+mod handles;
+mod listing;
+mod reaching;
+
+ghost { from Rattle.body.specs.Internal.Testing use AreStructured };
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.body.specs.Typing use IsWellTyped };
+ghost { from Rattle.known.specs.Calls use IsReached };
+ghost { from Rattle.known.specs.Snapshots use AreOf };
+ghost { from Rattle.known.specs.World use IsSound };
+ghost { from Rattle.types.specs.Internal.LocalIndex use IsIndexOf };
+ghost { from Rattle.types.specs.Items use lang_id };
+ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+ghost { from RattleLemmas.Options use IfSome, IsSomeAnd };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+pub use admission::{Admission, admit_all, admit_item, admit_unproved, view_of_crate, view_with};
+pub use admitted::{Admitted, admit, are_in_range, in_range};
+use base::{ItemId, Snapshot};
+use body::{Ranged, are_bodies};
+pub use handles::{Body, BuiltIns, Coroutine, Declared, Described, Function, InView, Source};
+use limits::EffortConfig;
+pub use listing::Listing;
+use listing::{Snapshots, snapshots_of};
+use types::{
+    Definition, Family, Head, Impl, Item, ItemKind, Items, LangItem, Lifetime, LocalIndex, Part,
+    Signature, Trait, Ty, View, covers_fields, extends, holds_witnesses,
+};
+
+/// Which items had been tested. It takes no memory.
+pub type Marks = Snapshot<Vec<bool>>;
+
+/// A crate's items, and those of one function's closures.
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    items: &'a Items,
+    marks: &'a Snapshot<Vec<bool>>,
+    local: &'a [Item],
+    index: LocalIndex<'a>,
+    /// One or none, as for the index.
+    snapshots: &'a [Snapshots],
+    ghost is_sound: { IsSound items.now marks.now.value local.now },
+    ghost is_indexed: { IsIndexOf index local.now },
+    ghost are_snapshots: { AreOf local.now snapshots.now },
+}
+
+impl<'a> Known<'a> {
+    ghost { from Rattle.body.specs.Ranges use CanStart };
+    ghost { from Rattle.body.specs.Typing use AreBodies, Receives };
+    ghost { from Rattle.known.specs.Bodies use AllStart, AreReady, IsBodyOf, IsInReach, bodies_of };
+    ghost { from Rattle.known.specs.Calls use SeesMethod };
+    ghost { from Rattle.known.specs.Snapshots use values_of };
+    ghost {
+      from Rattle.known.specs.Families use
+        AsksLike, IsFamilyOf, IsHeaderOf, IsHidden, IsInside, IsReadFrom
+    };
+    ghost { from Rattle.known.specs.Scopes use reach_by, seen_by };
+    ghost {
+      from Rattle.known.specs.World use
+        Describes, IsData, IsFunction, IsImpl, IsItem, IsTrait, IsUsable
+    };
+    ghost { from Rattle.known.specs.Typed use ListsField, method_at, parts_seen, supertrait_of };
+    ghost { from RattleLanguage.Options use is_some };
+    ghost { from RattleLemmas.Quantifiers use All };
+    ghost { from RattleLanguage.Options use find };
+    ghost { from RattleLemmas.Options use IfSome, IsSome, IsSomeAnd };
+    ghost { from RattleLemmas.Tests use IsTrue };
+    ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+    ghost { from Rattle.types.specs.Checks.Kinds use CoversFields, Extends, HoldsWitnesses };
+    ghost { from Rattle.types.specs.Items use lang_id };
+    ghost { from Rattle.types.specs.Table use Has };
+    ghost { from Rattle.types.specs.Views use has_id };
+    ghost { from Rattle.types.specs.Checks.Kinds use family_at, impl_shows };
+    ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+
+    /// The test of exits, scopes and typing. Each body has to start with `inherited` lifetimes.
+    pub(crate) fn has_bodies(
+        self,
+        view: View<'_>,
+        inherited: usize,
+        bodies: &[(ItemId, Ranged<'_>)],
+        may_await: &[bool],
+    ) -> bool
+        requires view { (view.items.now ≡ self.items.now) × (view.local.now ≡ self.local.now) }
+        requires reached { All (IsInReach self) bodies.now }
+        ensures ready { IsTrue result → AreReady self inherited bodies.now }
+        ensures structured {
+            IsTrue result
+            → AreStructured
+                (seen_by self)
+                (lang_id self.items.now)
+                bodies.now may_await.now
+        }
+        ensures exactly {
+            IsTrue result
+            ↔ AreBodies (seen_by self) self.local.now inherited (bodies_of bodies.now)
+              × AllStart bodies.now
+              × AreStructured
+                  (seen_by self)
+                  (lang_id self.items.now)
+                  bodies.now may_await.now
+        }
+    {
+        are_bodies(view, self.local, inherited, bodies, may_await)
+    }
+
+    pub fn body_at<'b>(
+        self,
+        bodies: &[(ItemId, Ranged<'b>)],
+        inherited: usize,
+        index: usize,
+    ) -> (ItemId, Ranged<'b>)
+        requires ready { AreReady self inherited bodies.now }
+        requires index { index < length bodies.now }
+        ensures start { CanStart (read result.1) }
+        ensures typed { IsWellTyped (seen_by self) (read result.1) }
+        ensures reached { IsReached (reach_by self) (read result.1) }
+        ensures inherits { inherited ≤ length (read result.1).generics.lifetimes }
+        ensures receives {
+            (closure : _)
+            → IsBodyOf (seen_by self) bodies.now (index, closure)
+            → Receives (seen_by self) closure (read result.1)
+        }
+    {
+        let (id, function) = bodies[index];
+        (id, function)
+    }
+
+    #[inline]
+    pub fn view(self) -> View<'a>
+        ensures items { result.items.now ≡ self.items.now }
+        ensures local { result.local.now ≡ self.local.now }
+    {
+        View::new(self.items, self.local).indexed(self.index)
+    }
+
+    /// None of this takes memory.
+    pub fn snapshots(self) -> (Snapshot<Items>, Snapshot<Vec<Snapshot<Item>>>)
+        ensures items { result.0.value ≡ self.items.now }
+        ensures local { values_of result.1.value ≡ self.local.now }
+    {
+        let local = match self.snapshots.first() {
+            Some(kept) => Snapshot::of(kept),
+            None => Snapshot::of(&snapshots_of(self.local)),
+        };
+        (Snapshot::of(self.items), local)
+    }
+
+    pub(crate) fn holds_witnesses(self, holder: &'a Item) -> bool
+        ensures { IsTrue result → HoldsWitnesses (seen_by self) holder.now }
+    {
+        holds_witnesses(self.view(), holder)
+    }
+
+    /// Whether an impl has a further witness for each field of its `Self`.
+    pub fn covers_fields(self, extended: &Item) -> bool
+        ensures { IsTrue result → CoversFields (seen_by self) extended.now }
+    {
+        covers_fields(self.view(), extended)
+    }
+
+    /// Whether the second item's generics start with those of the first.
+    pub fn extends(self, outer: &Item, inner: &Item) -> bool
+        ensures { IsTrue result → Extends (seen_by self) outer.now inner.now }
+    {
+        extends(self.view(), outer, inner)
+    }
+
+    pub fn marks(self) -> Snapshot<Snapshot<Vec<bool>>>
+        ensures { result.value.value ≡ self.marks.now.value }
+    {
+        Snapshot::of(self.marks)
+    }
+
+    pub fn find_local(self, id: ItemId) -> Option<&'a Item>
+        ensures { option_copied result ≡ find (has_id id) self.local.now }
+    {
+        self.view().find_local(id)
+    }
+
+    #[inline]
+    pub fn find(self, id: ItemId) -> Option<&'a Item>
+        ensures found { option_copied result ≡ seen_by self id }
+        ensures usable {
+            IsItem (reach_by self) id
+            → IfSome result λ it. Describes (reach_by self) id it.now
+        }
+    {
+        self.view().find(id)
+    }
+
+    // These take a proof that there is such an item.
+
+    #[inline]
+    pub fn item(self, id: ItemId) -> &'a Item
+        requires { IsItem (reach_by self) id }
+        ensures found { Describes (reach_by self) id result.now }
+    {
+        self.find(id).unwrap()
+    }
+
+    pub fn data(self, id: ItemId) -> (&'a Item, &'a Definition)
+        requires { IsData (reach_by self) id }
+        ensures found { Describes (reach_by self) id result.0.now }
+        ensures kind { result.0.now.kind ≡ ItemKind.«Type» result.1.now }
+    {
+        let item = self.item(id);
+        let ItemKind::Type(it) = item.kind() else {
+            unreachable!()
+        };
+        (item, it)
+    }
+
+    pub fn trait_item(self, id: ItemId) -> (&'a Item, &'a Trait)
+        requires { IsTrait (reach_by self) id }
+        ensures found { Describes (reach_by self) id result.0.now }
+        ensures kind { result.0.now.kind ≡ ItemKind.Trait result.1.now }
+    {
+        let item = self.item(id);
+        let ItemKind::Trait(it) = item.kind() else {
+            unreachable!()
+        };
+        (item, it)
+    }
+
+    pub fn impl_item(self, id: ItemId) -> (&'a Item, &'a Impl)
+        requires { IsImpl (reach_by self) id }
+        ensures found { Describes (reach_by self) id result.0.now }
+        ensures kind { result.0.now.kind ≡ ItemKind.Impl result.1.now }
+    {
+        let item = self.item(id);
+        let ItemKind::Impl(it) = item.kind() else {
+            unreachable!()
+        };
+        (item, it)
+    }
+
+    pub fn function_item(self, id: ItemId) -> (&'a Item, &'a Signature)
+        requires { IsFunction (reach_by self) id }
+        ensures found { Describes (reach_by self) id result.0.now }
+        ensures kind { result.0.now.kind ≡ ItemKind.Function result.1.now }
+    {
+        let item = self.item(id);
+        let ItemKind::Function(it) = item.kind() else {
+            unreachable!()
+        };
+        (item, it)
+    }
+
+    /// The id of a lang item. Whether it was tested is another matter.
+    pub fn lang(self, lang: LangItem) -> Option<ItemId>
+        ensures { result ≡ lang_id self.items.now lang }
+    {
+        self.items.lang(lang)
+    }
+
+    pub fn limits(&self) -> &'a EffortConfig {
+        self.items.limits()
+    }
+
+    pub fn items(self) -> &'a Items
+        ensures { result.now ≡ self.items.now }
+    {
+        self.items
+    }
+
+    pub fn field_type(self, item: &Item, variant: u32, index: u32) -> Ty
+        requires usable { IsUsable (reach_by self) item.now }
+        requires listed { ListsField item.now variant index }
+        ensures { Has item.now.table result }
+    {
+        let ItemKind::Type(it) = item.kind() else {
+            unreachable!()
+        };
+        let fields = it.variants()[variant as usize].fields();
+        fields[index as usize].ty()
+    }
+
+    pub fn part_count(self, trait_id: ItemId) -> u32
+        requires { IsTrait (reach_by self) trait_id }
+        ensures { result ≡ parts_seen (seen_by self) trait_id }
+    {
+        let (_, it) = self.trait_item(trait_id);
+        base::checked::to_u32(it.parts().len())
+    }
+
+    /// Whether the part is a bound on `Self`.
+    pub fn is_supertrait(self, trait_id: ItemId, index: u32) -> bool
+        requires is_trait { IsTrait (reach_by self) trait_id }
+        requires index { index < parts_seen (seen_by self) trait_id }
+        ensures { result ≡ is_some (supertrait_of (seen_by self) trait_id index) }
+    {
+        let (item, it) = self.trait_item(trait_id);
+        let Part::Witness(bound) = it.parts()[index as usize] else {
+            return false;
+        };
+        let subject = item.table().children_at(bound)[0];
+        matches!(item.table().head_at(subject), Head::Parameter(0))
+    }
+
+    pub fn method(self, trait_id: ItemId, index: u32) -> &'a Item
+        requires listed { IsSome (method_at (seen_by self) trait_id index) }
+        requires seen { SeesMethod (reach_by self) trait_id index }
+        ensures found { method_at (seen_by self) trait_id index ≡ Some result.now }
+        ensures usable { IsUsable (reach_by self) result.now }
+        ensures extends {
+            IsSomeAnd
+              (seen_by self trait_id)
+              λ outer. Extends (seen_by self) outer result.now
+        }
+    {
+        let (_, it) = self.trait_item(trait_id);
+        self.item(it.methods()[index as usize])
+    }
+
+    pub fn family(self, trait_id: ItemId, index: u32) -> Option<Family<'a>>
+        requires { IsTrait (reach_by self) trait_id }
+        ensures found {
+            IfSome result λ it.
+              IsFamilyOf (reach_by self) it
+              × (it.outer.now.path.id ≡ trait_id)
+              × (it.index ≡ index)
+        }
+        ensures complete { IsSome (family_at (seen_by self) trait_id index) → IsSome result }
+    {
+        self.view().family(trait_id, index)
+    }
+
+    pub fn as_family(self, trait_id: ItemId) -> Option<Family<'a>>
+        requires { IsItem (reach_by self) trait_id }
+        ensures {
+            IfSome result
+              λ it. IsFamilyOf (reach_by self) it × (it.item.now.path.id ≡ trait_id)
+        }
+    {
+        self.view().as_family(trait_id)
+    }
+
+    pub fn bounds_family(self, trait_id: ItemId) -> Option<Family<'a>>
+        requires { IsItem (reach_by self) trait_id }
+        ensures { IfSome result (IsFamilyOf (reach_by self)) }
+    {
+        self.view().bounds_family(trait_id)
+    }
+
+    /// The family that an item implements, if it is a hidden impl.
+    pub fn family_of_impl(self, item: &Item) -> Option<Family<'a>>
+        requires { Describes (reach_by self) item.now.path.id item.now }
+        ensures { IfSome result (IsHidden (reach_by self) item.now) }
+    {
+        self.view().family_of_impl(item)
+    }
+
+    pub fn hidden(self, item: &'a Item, family: Family<'_>) -> Hidden<'a>
+        requires { IsHidden (reach_by self) item.now family }
+        ensures read { IsReadFrom (reach_by self) item.now result }
+        ensures header {
+            IsHeaderOf (seen_by self) item.now.table item.now.generics family result
+        }
+        ensures asked { AsksLike result.outer.now item.now }
+    {
+        let ItemKind::Impl(it) = item.kind() else {
+            unreachable!()
+        };
+        let (header, of_trait) = (it.implements().unwrap(), family.outer().generics());
+        let written = item.table().children_at(header);
+        Hidden {
+            outer: self.item(family.outer_impl(item).unwrap()),
+            of_trait: &written[..of_trait.parameters().len() - 1],
+            lifetimes: &item.table().lifetimes_at(header)[of_trait.lifetimes().len()..],
+            terms: family.arguments_of(item).unwrap(),
+            witnesses: it.witnesses(),
+        }
+    }
+
+    /// The family's impl inside an impl of its outer trait, if it is in view.
+    pub fn hidden_impl(self, family: Family<'_>, outer: ItemId) -> Option<ItemId>
+        requires family { IsFamilyOf (reach_by self) family }
+        requires outer {
+            IsImpl (reach_by self) outer
+            × (impl_shows (seen_by self) outer ≡ Some family.outer.now.path.id)
+        }
+        ensures { IfSome result (IsInside (reach_by self) family outer) }
+    {
+        let hidden = self.find(family.impl_in(outer))?;
+        if let ItemKind::Impl(it) = hidden.kind()
+            && let Head::Bound { trait_id, .. } = hidden.table().head_at(it.implements()?)
+            && trait_id == family.id()
+        {
+            return Some(family.impl_in(outer));
+        }
+        None
+    }
+
+    /// Whether the function returns `impl Trait`.
+    pub fn has_real_types(self) -> bool {
+        types::real_count(self.local) > 0
+    }
+
+    pub fn is_async(self, id: ItemId) -> bool {
+        match self.items.find(id) {
+            Some(item) => matches!(item.kind(), ItemKind::Function(it) if it.is_async()),
+            None => false,
+        }
+    }
+}
+
+/// What the header of a family's impl says.
+#[derive(Clone, Copy)]
+pub struct Hidden<'a> {
+    /// The impl that it is in.
+    pub outer: &'a Item,
+    /// The arguments of that impl's trait.
+    pub of_trait: &'a [Ty],
+    /// What an `Apply` would have.
+    pub lifetimes: &'a [Lifetime],
+    pub terms: &'a [Ty],
+    pub witnesses: &'a [(u32, Ty)],
+}

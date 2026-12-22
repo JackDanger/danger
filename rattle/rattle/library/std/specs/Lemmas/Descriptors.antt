@@ -1,0 +1,231 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Examples of runs of Linux's table of descriptors, and of what `Numbers` needs besides.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.String use String
+from Rattle.std.specs.System.Files use AreFiles, Stage, misused, stage_in, stage_of
+from Rattle.std.specs.Lemmas.Numbers use
+    GoesByNumber, IsUnraced, in_flight, one_thread_is_unraced, returned
+from RattleDenotation.Platform use Event, Exchange, replied, requested
+from RattleDescriptions.Io.Sessions use Log, all_calls, history, no_calls, then_call
+from RattleGuarantees.Calls use calls_of
+from RattleIntegers.Integer use negsuc, pos
+from RattleLinuxDescriptors.Proofs.Checking use
+    IsReplayed, by_checking, by_refuting, is_unique_in_turn
+from RattleLinuxDescriptors.Proofs.Streams use keeps_its_file
+from RattleLinuxDescriptors.Proofs.Unique use in_all
+from RattleLinuxDescriptors.Streams use IsRun, given_at, last_file, standard_output
+from RattleLinuxDescriptors.Table use Descriptors, IsRunFrom, acts, replies, requests, steps, stops
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev made : (name : String) (arguments : List ℕ) (result : ℕ) → Exchange
+made name arguments result = record {
+  request = record { name = name; arguments = arguments; sent = [] };
+  received = [];
+  result = pos result;
+}
+
+abbrev opened : (descriptor : ℕ) → Exchange
+opened = made "openat" [ 0xffffff9c ]
+
+abbrev written : (descriptor : ℕ) → Exchange
+written n = made "write" [ n, 1 ] 1
+
+abbrev closed : (descriptor : ℕ) → Exchange
+closed n = made "close" [ n ] 0
+
+abbrev piped : (first second : ℕ) → Exchange
+piped first second = record (made "pipe2" [ 0 ] 0) {
+  received = [ [ first, 0, 0, 0, second, 0, 0, 0 ] ];
+}
+
+abbrev in_turn : (thread : ℕ) → List Exchange → List Event
+in_turn _ [] = []
+in_turn thread (call ∷ rest) =
+    requested thread call.request ∷ replied thread call ∷ in_turn thread rest
+
+abbrev streams : Descriptors
+streams n = ltb n 3
+
+-- ---- What the table allows
+
+abbrev RunInTurn : List Exchange → Type 0
+RunInTurn calls = IsRunFrom streams (in_turn 0 calls)
+
+runs : (calls : List Exchange) → IsReplayed streams (in_turn 0 calls) → RunInTurn calls
+runs calls = by_checking streams (in_turn 0 calls)
+
+reusing_a_number : RunInTurn [ opened 3, closed 3, opened 3 ]
+reusing_a_number = runs [ opened 3, closed 3, opened 3 ] refl
+
+abbrev failing_to_close : List Exchange
+failing_to_close = [ opened 3, record (closed 3) { result = negsuc 3 }, opened 3 ]
+
+after_a_failed_close : RunInTurn failing_to_close
+after_a_failed_close = runs failing_to_close refl
+
+replacing_on_purpose : RunInTurn [ piped 3 4, made "dup2" [ 4, 1 ] 1 ]
+replacing_on_purpose = runs [ piped 3 4, made "dup2" [ 4, 1 ] 1 ] refl
+
+-- Thread 2 opens a file and writes it while thread 1's `close` is in flight.
+abbrev raced : List Event
+raced =
+    in_turn 1 [ opened 3 ]
+    ++ [ requested 1 (closed 3).request ]
+    ++ in_turn 2 [ opened 3, written 3 ]
+    ++ [ replied 1 (closed 3) ]
+
+before_close_returns : IsRunFrom streams raced
+before_close_returns = by_checking streams raced refl
+
+abbrev unanswered : List Event
+unanswered = requested 1 (closed 2).request ∷ in_turn 2 [ opened 2 ]
+
+if_close_never_returns : IsRunFrom streams unanswered
+if_close_never_returns = by_checking streams unanswered refl
+
+abbrev during_a_pipe : Exchange → List Event
+during_a_pipe call =
+    requested 1 (piped 7 7).request ∷ in_turn 2 [ call ] ++ [ replied 1 (piped 7 7) ]
+
+-- The `close` comes between the pipe's two steps.
+closing_one_end : IsRunFrom streams (during_a_pipe (closed 7))
+closing_one_end = steps (requests 1 (piped 7 7)) (
+    steps (requests 2 (closed 7)) (
+      steps (acts 1 7 (piped 7 7) [] [ 7 ] refl λ _. refl) (
+        steps (acts 2 7 (closed 7) [] [] refl λ it. it) (
+          steps (acts 1 7 (piped 7 7) [] [] refl λ _. refl)
+            (steps (replies 2 (closed 7) refl) (steps (replies 1 (piped 7 7) refl) stops))))))
+
+-- ---- What it rules out
+
+clashes : (descriptor : ℕ) (calls : List Exchange)
+    → is_unique_in_turn descriptor false (streams descriptor) (in_turn 0 calls) ≡ false
+    → ¬ (RunInTurn calls)
+clashes n calls = by_refuting n streams (in_turn 0 calls)
+
+a_live_number : ¬ (RunInTurn [ opened 3, opened 3 ])
+a_live_number = clashes 3 [ opened 3, opened 3 ] refl
+
+after_a_stray_close : ¬ (RunInTurn [ closed 3, opened 3, opened 3 ])
+after_a_stray_close = clashes 3 [ closed 3, opened 3, opened 3 ] refl
+
+twice_for_one_close : ¬ (IsRunFrom streams (raced ++ in_turn 1 [ opened 3 ]))
+twice_for_one_close run =
+    let twice : 3 ≤ 2 = in_all 3 (raced ++ in_turn 1 [ opened 3 ]) run in omega only twice
+
+an_open_stream : ¬ (RunInTurn [ opened 1 ])
+an_open_stream = clashes 1 [ opened 1 ] refl
+
+a_replaced_stream : ¬ (RunInTurn [ made "dup2" [ 4, 1 ] 1, opened 1 ])
+a_replaced_stream = clashes 1 [ made "dup2" [ 4, 1 ] 1, opened 1 ] refl
+
+a_copy_onto_itself : ¬ (RunInTurn [ made "dup2" [ 1, 1 ] 1, opened 1 ])
+a_copy_onto_itself = clashes 1 [ made "dup2" [ 1, 1 ] 1, opened 1 ] refl
+
+by_other_calls : ¬ (RunInTurn [ made "open" [ 0, 0 ] 3, made "socket" [ 2, 1, 0 ] 3 ])
+by_other_calls = clashes 3 [ made "open" [ 0, 0 ] 3, made "socket" [ 2, 1, 0 ] 3 ] refl
+
+in_a_buffer : ¬ (RunInTurn [ closed 4, opened 4, piped 3 4 ])
+in_a_buffer = clashes 4 [ closed 4, opened 4, piped 3 4 ] refl
+
+both_ends_alike : ¬ (RunInTurn [ closed 3, piped 3 3 ])
+both_ends_alike = clashes 3 [ closed 3, piped 3 3 ] refl
+
+-- ---- The standard streams
+
+abbrev opening_and_printing : (descriptor : ℕ) → List Event
+opening_and_printing n = in_turn 0 [ opened n, written 1 ]
+
+a_print_reaches_the_stream : last_file 1 (opening_and_printing 3) ≡ standard_output
+a_print_reaches_the_stream =
+    keeps_its_file 1 {trace = opening_and_printing 3}
+      (streams, λ _ low. grind only low, runs [ opened 3, written 1 ] refl) omega refl
+
+-- Linux does this if standard output is closed at launch, and the print lands in the file.
+without_the_assumption :
+    let trace = opening_and_printing 1 in
+    IsRunFrom (λ n. eqb n 0 || eqb n 2) trace × (last_file 1 trace ≡ given_at 1 1) × ¬ (IsRun trace)
+without_the_assumption = (by_checking (λ n. eqb n 0 || eqb n 2) (opening_and_printing 1) refl, refl,
+    λ run.
+      let kept = keeps_its_file 1 {trace = opening_and_printing 1} run omega refl in cc only kept)
+
+-- ---- Sessions
+
+abbrev log_of : Log → List (ℕ × Exchange) → Log
+log_of so_far [] = so_far
+log_of so_far (first ∷ rest) = log_of (then_call so_far first.0 first.1) rest
+
+abbrev pub NotMisused : Stage → Type 0
+NotMisused misused = ⊥
+NotMisused _ = Unit {0}
+
+abbrev pub IsFine : Log → (file : ℕ) → Type 0
+IsFine log file = NotMisused (stage_in file (history file log))
+
+abbrev pub HasTwoFiles : Log → Type 0
+HasTwoFiles no_calls = Unit {0}
+HasTwoFiles (then_call earlier own _) = cond (ltb own 3) (HasTwoFiles earlier) ⊥
+
+no_others : (file : ℕ) (log : Log) → 3 ≤ file → HasTwoFiles log → history file log ≡ []
+no_others _ no_calls _ _ = refl
+no_others file (then_call earlier own call) high low =
+    either (ltb own 3) refl low (no_others file earlier high)
+  where
+    either : (b : Bool)
+        → ltb own 3 ≡ b
+        → cond b (HasTwoFiles earlier) ⊥
+        → (HasTwoFiles earlier → history file earlier ≡ [])
+        → history file (then_call earlier own call) ≡ []
+    either false _ never _ = absurd never
+    either true is others so_far =
+        let differs : eqb file own ≡ false = grind only (high, is) in
+        ap (λ b. cond b (history file earlier ++ [ call ]) (history file earlier)) differs
+        ∙ so_far others
+
+pub in_order :
+    (log : Log) → HasTwoFiles log → IsFine log 0 → IsFine log 1 → IsFine log 2 → AreFiles log
+in_order _ _ fine _ _ zero e = subst NotMisused e fine
+in_order _ _ _ fine _ (suc zero) e = subst NotMisused e fine
+in_order _ _ _ _ fine (suc (suc zero)) e = subst NotMisused e fine
+in_order log two _ _ _ (suc (suc (suc n))) e =
+    subst NotMisused (ap stage_of (sym (no_others (suc (suc (suc n))) log omega two)) ∙ e) tt
+
+abbrev then_exiting : List Event
+then_exiting =
+    in_turn 0 [ opened 3, closed 3 ] ++ [ requested 0 (made "exit_group" [ 0 ] 0).request ]
+
+an_exit_is_no_race : IsUnraced 3 then_exiting
+an_exit_is_no_race =
+    one_thread_is_unraced 3 {trace = then_exiting}
+      (returned (opened 3) refl (returned (closed 3) refl in_flight))
+
+-- The write reaches the second file, but this log says that it was the first's.
+abbrev misplaced : Log
+misplaced = log_of no_calls [ (1, opened 3), (2, opened 3), (1, written 3), (1, closed 3) ]
+
+it_is_in_order : AreFiles misplaced × ¬ (GoesByNumber 3 misplaced)
+it_is_in_order =
+    (in_order misplaced tt tt tt tt, λ goes. let is = ((goes.0).1 refl).0 in cc only is)
+
+abbrev unclosed : Log
+unclosed = log_of no_calls [ (1, opened 3), (2, opened 3), (1, written 3) ]
+
+-- On one thread, only the table rules out this misplaced write.
+the_table_is_needed :
+    let trace = in_turn 0 (all_calls unclosed) in
+    AreFiles unclosed
+    × IsUnraced 3 trace
+    × ¬ (GoesByNumber 3 unclosed)
+    × ¬ (IsRunFrom streams trace)
+the_table_is_needed = (in_order unclosed tt tt tt tt, refl,
+    λ goes. let is = (goes.1 refl).0 in cc only is, clashes 3 (all_calls unclosed) refl)
+
+-- The same calls complete in the race, which is a run of the table.
+the_table_is_not_enough : (all_calls misplaced ≡ calls_of raced) × ¬ (IsUnraced 3 raced)
+the_table_is_not_enough = (refl, λ e. cc only e)

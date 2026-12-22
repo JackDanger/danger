@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the reader of MIR leaves a statement for one of its bodies, and comes back to it.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.flat.specs.Internal.Existing use IsIndexed, LabelExists, StaysIndexed
+from Rattle.flat.specs.Internal.Flow use Closes, JumpsTo, Leaves, Passes, PassesOwn
+from Rattle.flat.specs.Internal.Holding use DatumExists
+from Rattle.flat.specs.Internal.Locals use GoesOn, HoldsExisting, IsLaidOut
+from Rattle.flat.specs.Internal.Mir use ReadsArms, ReadsBody, ReadsStatement
+from Rattle.flat.specs.Open use BindsHere, EndsLoop, Jumps
+from Rattle.flat.types use
+    builder-Builder as Builder, from_mir-Home as Home, from_mir-Reader as Reader,
+    from_mir-Scope as Scope, from_mir-Switch as Switch
+from Rattle.mir.specs.Bodies use Body, TakesStatement, arms_with, body_of
+from Rattle.mir.specs.Types.BodyStatement use Statement
+use RattleLanguage.Syntax as Mir
+from native.List use get_elem?, length, set
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## Whole bodies and statements
+
+pub record MayRead (r : Reader) : Type 0 where
+  pub exist : HoldsExisting r
+  pub shaped : r.l.is_supported ≡ true → IsLaidOut r
+
+pub record HasReadBody (old : Reader) (body : Mir.Body) (new : Reader) : Type 1 where
+  pub meaning : ReadsBody old new body
+  pub exists : GoesOn old new
+  pub flows : Passes old.l.b new.l.b old.targets
+
+pub record HasRead (old : Reader) (statement : Mir.Statement) (new : Reader) : Type 1 where
+  pub meaning : ReadsStatement old new statement
+  pub exists : GoesOn old new
+  pub flows : Passes old.l.b new.l.b old.targets
+
+pub record IsNext (r : Reader) (old : Body) (first : Statement) (new : Body) : Type 1 where
+  pub is_reached : r.l.b.is_reached ≡ true
+  pub is_supported : r.l.is_supported ≡ true
+  pub is_taken : TakesStatement old (Some first) new
+
+abbrev pub TakesReachable : Reader → (old : Body) → Option Statement → (new : Body) → Type 1
+TakesReachable r old None _ = ReadsBody r r (body_of old)
+TakesReachable r old (Some first) new = IsNext r old first new
+
+-- ## The code after a body
+
+pub record HasJumped (old new : Builder) (label : ℕ) : Type 0 where
+  pub meaning : Jumps old new label
+  pub exists : StaysIndexed old new
+  pub flows : JumpsTo old new label
+
+pub record HasBound (old new : Builder) (label : ℕ) : Type 0 where
+  pub meaning : BindsHere old new label
+  pub exists : StaysIndexed old new
+  pub flows : Closes old new label
+
+pub record Joins (done : ℕ) (old new : Reader) : Type 1 where
+  pub last : Builder
+  pub binds : HasBound old.l.b last done
+  pub is : new ≡ record old { l.b = last }
+
+-- A branch jumps to `done`, and the rest begins at `next`.
+pub record Turns (next done : ℕ) (old : Reader) (Rest : Reader → Type 1) : Type 1 where
+  pub back : Builder
+  pub bound : Builder
+  pub jumps : HasJumped old.l.b back done
+  pub binds : HasBound back bound next
+  pub rest : Rest (record old { l.b = bound })
+
+pub record Repeats (start : ℕ) (old new : Reader) : Type 1 where
+  pub back : Builder
+  pub last : Builder
+  pub jumps : HasJumped old.l.b back start
+  pub meaning : EndsLoop back last start
+  pub exists : StaysIndexed back last
+  pub flows : Leaves back last start
+  pub is : new ≡ record old { l.b = last }
+
+pub record Frees (pointer outer : ℕ) (old new : Reader) : Type 1 where
+  pub home : Home
+  pub is_found : get_elem? old.homes pointer ≡ Some home
+  pub is : new ≡ record old {
+    l.b.scope = outer;
+    homes = set old.homes pointer (record home { storage = None });
+  }
+
+mod _ (rest : Switch) where
+  pub record MaySwitch (r : Reader) : Type 0 where
+    pub exist : HoldsExisting r × DatumExists r.l rest.tested × LabelExists r.l.b rest.done
+    pub shaped : IsLaidOut r
+
+  pub record HasSwitched (old new : Reader) : Type 1 where
+    pub later : Reader
+    pub meaning :
+        ReadsArms old later rest.tested (arms_with body_of rest.arms rest.otherwise) rest.done
+    pub exists : GoesOn old later
+    pub flows : PassesOwn old.l.b later.l.b old.targets rest.done
+    pub joins : Joins rest.done later new
+
+-- What a scope needs once its body has been read.
+abbrev pub Resumes : Scope → Reader → Type 0
+Resumes (Scope.Storage pointer _) r = pointer < length r.homes
+Resumes (Scope.OnTrue _ other done) r =
+    (HoldsExisting r × LabelExists r.l.b other × LabelExists r.l.b done) × IsLaidOut r
+Resumes (Scope.Arm next rest) r = LabelExists r.l.b next × MaySwitch rest r
+Resumes (Scope.LastBranch done) r = IsIndexed r.l.b × LabelExists r.l.b done
+Resumes (Scope.Block done) r = IsIndexed r.l.b × LabelExists r.l.b done
+Resumes (Scope.Loop start _) r = IsIndexed r.l.b × LabelExists r.l.b start
+
+-- What is written from the end of the body to the end of the statement.
+abbrev pub Finishes : Scope → (old new : Reader) → Type 1
+Finishes (Scope.Storage pointer outer) old new = Frees pointer outer old new
+Finishes (Scope.OnTrue on_false other done) old new =
+    Turns other done old
+      λ begun. (later : Reader) × HasReadBody begun (body_of on_false) later × Joins done later new
+Finishes (Scope.Arm next rest) old new =
+    Turns next rest.done old λ begun. HasSwitched rest begun new
+Finishes (Scope.LastBranch done) old new = Joins done old new
+Finishes (Scope.Block done) old new =
+    (targets : List ℕ)
+    → old.targets ≡ targets ++ [ done ]
+    → Joins done (record old { targets = targets }) new
+Finishes (Scope.Loop start outer) old new =
+    (targets : List ℕ)
+    → old.targets ≡ targets ++ [ start ]
+    → Repeats start (record old { targets = targets; loops = outer }) new
+
+-- ## What is still to come
+
+mod _ (Then : Reader → Type 1) where
+  pub record Runs (body : Mir.Body) (r : Reader) : Type 1 where
+    pub may_read : MayRead r
+    pub then : (new : Reader) → HasReadBody r body new → Then new
+
+  pub record Awaits (scope : Scope) (r : Reader) : Type 1 where
+    pub resumes : Resumes scope r
+    pub then : (new : Reader) → Finishes scope r new → Then new
+
+-- `Then` holds now, or it will once the body is read and its scope is finished.
+abbrev pub Goes : (Then : Reader → Type 1) → Reader → Option (Scope × Body) → Type 1
+Goes Then r None = Then r
+Goes Then r (Some inner) = Runs (Awaits Then inner.0) (body_of inner.1) r

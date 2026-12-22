@@ -1,0 +1,104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction whose results fit their destinations keeps the state well formed.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌<◌, ◌^◌
+from RattleLemmas.Instructions use
+    Destination, DestinationsFit, FitsDestination, FitsSource, KeepsRanges, MicroOp, Source,
+    SourcesFit, SourcesFitFrom, address_of, gpr, literal, mem, perform, read, read_all, to_gpr,
+    to_mask, to_spread, to_vec, to_whole, vec, whole, write, write_all
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use Architecture, Core, IsWellFormed, Kept, set_flags
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Options use IfSome_of_ForSome, by_bind
+from RattleLemmas.Proofs.Processor use
+    IsWellFormed-set_gpr, IsWellFormed-set_vec, store_keeps, store_lanes_keeps
+from RattleLists.Cases use not_none, same_some
+from native.Nat use mod-lt, one-le-pow
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ {I : Architecture} (start : Core I) (before : ℕ → ℕ) where
+  write_keeps : (core : Core I) (to : Destination I) (value : ℕ) {after : Core I}
+      → FitsDestination to value
+      → Kept start core
+      → write before core to value ≡ some after
+      → Kept start after
+  write_keeps core (to_gpr register) value fits (same, is_formed) wrote =
+      subst (Kept start) (same_some wrote)
+        (same, IsWellFormed-set_gpr core register value is_formed fits)
+  write_keeps core (to_vec register) value fits (same, is_formed) wrote =
+      subst (Kept start) (same_some wrote)
+        (same, IsWellFormed-set_vec core register value is_formed fits)
+  write_keeps core (to_whole register) value _ (same, is_formed) wrote =
+      subst (Kept start) (same_some wrote)
+        (same, IsWellFormed-set_vec core register (value % 2 ^ 128) is_formed (omega only))
+  write_keeps _ (to_mask _) _ _ kept wrote = subst (Kept start) (same_some wrote) kept
+  write_keeps core (to_spread _) value _ kept wrote =
+      store_lanes_keeps start core _ _ value kept wrote
+  write_keeps core _ value _ kept wrote = store_keeps start core _ _ value kept wrote
+
+  write_all_keeps :
+      (core : Core I) (writes : List (Destination I)) (values : List ℕ) {after : Core I}
+      → DestinationsFit writes values
+      → Kept start core
+      → write_all before writes values core ≡ some after
+      → Kept start after
+  write_all_keeps _ [] _ _ kept wrote = subst (Kept start) (same_some wrote) kept
+  write_all_keeps _ (_ ∷ _) [] _ _ never = absurd (not_none never)
+  write_all_keeps core (to ∷ rest) (value ∷ others) (fits, others_fit) kept wrote =
+      by_bind (write before core to value) _ wrote λ next first.
+        write_all_keeps next rest others others_fit (write_keeps core to value fits kept first)
+
+pub SourcesFitFrom-suc :
+    {I : Architecture} (index : ℕ) (reads : List (Source I)) (skipped : ℕ) (values : List ℕ)
+    → SourcesFitFrom (suc index) reads (skipped ∷ values) ↔ SourcesFitFrom index reads values
+SourcesFitFrom-suc _ [] _ _ = (λ fit. fit, λ fit. fit)
+SourcesFitFrom-suc index (_ ∷ rest) skipped values =
+    let (forth, back) = SourcesFitFrom-suc (suc index) rest skipped values in
+    (λ fit. (fit.0, forth fit.1), λ fit. (fit.0, back fit.1))
+
+mod _ {I : Architecture}
+    (addresses_fit : (registers : ℕ → ℕ) (place : I.Address)
+      → I.address registers place < 2 ^ 64) where
+  fits_if_read : (core : Core I) (from : Source I) {value : ℕ}
+      → IsWellFormed core
+      → read core from ≡ some value
+      → FitsSource from value
+  fits_if_read _ (gpr register) (general, _, _) got = grind_qf only (got, general register)
+  fits_if_read _ (vec register) (_, vectors, _) got = grind_qf only (got, vectors register)
+  fits_if_read _ (literal _) _ got = cc only got
+  fits_if_read _ (whole _ size) _ got = rw (← same_some got) (mod-lt _ (one-le-pow size 256 omega))
+  fits_if_read core (mem place size) (_, _, memory) got =
+      grind_qf only (got, load_bytes-lt core.mem memory size (I.address core.gpr place))
+  fits_if_read core (address_of place) _ got = grind_qf only (got, addresses_fit core.gpr place)
+  fits_if_read _ _ _ _ = tt
+
+  all_fit_if_read : (core : Core I) (reads : List (Source I)) {values : List ℕ}
+      → IsWellFormed core
+      → read_all core reads ≡ some values
+      → SourcesFit reads values
+  all_fit_if_read _ [] _ _ = tt
+  all_fit_if_read core (from ∷ rest) is_formed got =
+      by_bind (read core from) _ got λ value first later.
+        by_bind (read_all core rest) _ later λ others rest_read same.
+          subst (SourcesFit (from ∷ rest)) (same_some same) (fits_if_read core from is_formed first,
+            (SourcesFitFrom-suc 0 rest value others).1
+              (all_fit_if_read core rest is_formed rest_read))
+
+  pub Kept-perform : (op : MicroOp I) (core : Core I)
+      → KeepsRanges op
+      → IsWellFormed core
+      → IfSome (perform op core) (Kept core)
+  unfolding perform
+  Kept-perform op core keeps is_formed = IfSome_of_ForSome (Kept core) (perform op core) λ _ ran.
+      by_bind (read_all core op.reads) _ ran λ values got rest.
+        by_bind (op.run values core.flags) _ rest λ outcome computed.
+          let fit =
+            rw computed at
+              (keeps values (all_fit_if_read core op.reads is_formed got) core.flags) in
+          write_all_keeps core core.gpr (set_flags core outcome.1) op.writes outcome.0 fit
+            (refl, is_formed)

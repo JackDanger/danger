@@ -1,0 +1,282 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Constant operands.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.x64_refinement.specs.Convention use Holds, type_of
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, holds_unit, own_layout
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use scalar_value
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use modulo, pos, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Bytes use from_list
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use maybe_uninit_layout
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Provenance, Value, Values, aggregate, any_bytes, bool, float, from_bits, int, maybe_nan, ptr,
+    uninit, unit
+from RattleMemory.Memory use Memory
+from RattleMini.Numbers use Number, literal
+from RattleMini.Objects use as_integer
+from RattleMini.Operands use constant_number
+from RattleMiniProof.Arithmetic use literal_denotes
+from RattleMiniProof.Encodings.Laws use encoded_int_fits
+from RattleMiniProof.Machine.Scene use Denotes, Scene
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Scalars use IsUsable, number_of
+from RattleMiniProof.Objects.Typing use address_is_word, encoding_of, is_of_own, is_of_type
+from native.Bool use eqb
+from std.Bool use cond, not
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) where
+  pub type_cases : (value : Value) (ty : Concrete)
+      → IsOf declarations value ty
+      → (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar Ty.raw_pointer) × (ty ≡ scalar Ty.non_null))
+  type_cases value ty is_of =
+      let (layout, bytes, has_layout, encodes) = encoding_of declarations value ty is_of in
+      (own_layout declarations ty layout 0 value bytes has_layout encodes).4
+
+  own_is_integer : (value : Value) (ty : Concrete) (kind : IntTy)
+      → IsOf declarations value ty
+      → as_integer ty ≡ some kind
+      → ¬ (as_integer (type_of value) ≡ none)
+  own_is_integer value ty _ is_of found never = elim (type_cases value ty is_of) [
+    | inl same ↦ cc only (sym never ∙ ap as_integer same ∙ found)
+    | inr (is_raw, _) ↦ cc only (sym never ∙ ap as_integer is_raw)
+  ]
+
+  has_fields : (own : Concrete) (variant : ℕ) (fields : Values) (ty : Concrete) (kind : IntTy)
+      → IsOf declarations (aggregate own variant fields) ty
+      → ¬ (as_integer ty ≡ some kind)
+  has_fields _ _ _ (scalar (Ty.int _)) _ never _ = cc only never
+  has_fields _ _ _ (scalar Ty.bool) _ never _ = cc only never
+  has_fields _ _ _ (scalar Ty.raw_pointer) _ never _ = cc only never
+  has_fields _ _ _ (scalar Ty.non_null) _ never _ = cc only never
+  has_fields _ _ _ (scalar (Ty.float _)) _ never _ = cc only never
+  has_fields _ _ _ (scalar (Ty.maybe_nan _)) _ never _ = cc only never
+  has_fields _ _ _ _ _ _ never = cc only never
+
+  pub is_numeric : (value : Value) (ty : Concrete) (kind : IntTy)
+      → IsOf declarations value ty
+      → as_integer ty ≡ some kind
+      → ((n : ℤ) × (number_of value ≡ some n))
+        ⊎ ((format : Format) × (value ≡ maybe_nan format none))
+  is_numeric (int _ n) _ _ _ _ = inl (n, refl)
+  is_numeric (bool _) _ _ _ _ = inl (_, refl)
+  is_numeric (ptr _) _ _ _ _ = inl (_, refl)
+  is_numeric (float _ _) _ _ _ _ = inl (_, refl)
+  is_numeric (maybe_nan _ (some _)) _ _ _ _ = inl (_, refl)
+  is_numeric (maybe_nan format none) _ _ _ _ = inr (format, refl)
+  is_numeric (aggregate own variant fields) ty kind is_of found =
+      absurd (has_fields own variant fields ty kind is_of found)
+  is_numeric value ty kind is_of found = absurd (own_is_integer value ty kind is_of found refl)
+
+  is_no_integer : (value : Value) (ty : Concrete)
+      → IsOf declarations value ty
+      → as_integer ty ≡ none
+      → as_integer (type_of value) ≡ none
+  is_no_integer value ty is_of missing = elim (type_cases value ty is_of) [
+    | inl same ↦ ap as_integer same ∙ missing
+    | inr (_, is_pointer) ↦ absurd (cc only (sym missing ∙ ap as_integer is_pointer))
+  ]
+
+abbrev IsMadeOf : Context → Ty → (bits : ℕ) → Concrete → Value → Type 0
+IsMadeOf _ _ bits own value =
+    ((kind : Ty) × (own ≡ scalar kind) × (constant_value kind bits ≡ some value))
+    ⊎ ((inner : Concrete) × (count : ℕ) × (own ≡ maybe_uninit_of inner)
+        × (value ≡ any_bytes inner (repeat count uninit)))
+
+made_of : (context : Context) (ty : Ty) (bits : ℕ) (own : Concrete) (value : Value)
+    → (elim own as (λ _. Option Value) [
+      | scalar kind ↦ constant_value kind bits
+      | maybe_uninit_of inner ↦
+          bind
+            (type_layout context ty)
+            λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+      | _ ↦ none
+    ])
+      ≡ some value
+    → IsMadeOf context ty bits own value
+made_of _ _ _ (scalar kind) _ found = inl (kind, refl, found)
+made_of context ty bits (maybe_uninit_of inner) _ found =
+    let (layout, _, passes) = bind_found (type_layout context ty) _ found in
+    inr (inner, layout.size, refl, sym (only_if_found (eqb bits 0) _ passes).1)
+made_of _ _ _ _ _ never = absurd (cc only never)
+
+constant_found : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → scalar_value context ty bits ≡ some value
+    → (own : Concrete) × (concrete context ty ≡ some own)
+      × IsOf context.declarations value own
+      × IsMadeOf context ty bits own value
+constant_found context ty bits value found =
+    let (made, is_made, passes) = bind_found _ (λ it. only_if (has_type context it ty) it) found in
+    let (is_typed, same) = only_if_found (has_type context made ty) made passes in
+    let (own, is_own, makes) = bind_found (concrete context ty) _ is_made in
+    (own, is_own, is_of_type context value ty own is_own (rw (← same) is_typed),
+      made_of context ty bits own value (makes ∙ ap some same))
+
+pub constant_is_of : (context : Context) (ty : Ty) (bits : ℕ) (own : Concrete) (value : Value)
+    → concrete context ty ≡ some own
+    → scalar_value context ty bits ≡ some value
+    → IsOf context.declarations value own
+constant_is_of context ty bits own value is_own found =
+    let (other, is_other, is_of, _) = constant_found context ty bits value found in
+    subst (IsOf context.declarations value) (some-injective _ _ (sym is_other ∙ is_own)) is_of
+
+abbrev IsRead : (Public : Provenance → Type 0) → Scene → Number → Value → Type 0
+IsRead Public scene it value =
+    (n : ℤ) × (number_of value ≡ some n) × Denotes scene it n × IsUsable Public value
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  mod _ (scene : Scene) (bits : ℕ) where
+    reads_literal : (it : Number) → some (literal bits) ≡ some it → Denotes scene it (pos bits)
+    reads_literal it same =
+        subst (λ found. Denotes scene found (pos bits)) (some-injective _ _ same)
+          (literal_denotes bits)
+
+    reads_scalar : (kind : Ty) (value : Value) (it : Number)
+        → constant_value kind bits ≡ some value
+        → IsOf declarations value (scalar kind)
+        → constant_number (scalar kind) bits ≡ some it
+        → IsRead (IsPublic Describes memory) scene it value
+    reads_scalar (Ty.int ty) value it makes is_of found =
+        let n = from_bits ty bits in
+        let same = (only_if_found _ (int ty n) makes).1 in
+        let (layout, bytes, has_layout, encodes) =
+          encoding_of declarations (int ty n) (scalar (Ty.int ty))
+            (subst⁻¹ (λ v. IsOf declarations v (scalar (Ty.int ty))) same is_of) in
+        let whole = literal_denotes {scene = scene} (modulo n (2 ^ 128)) in
+        subst (IsRead (IsPublic Describes memory) scene it) same (n, refl,
+          subst (λ found. Denotes scene found n) (some-injective _ _ found)
+            (record {
+              low = whole.low;
+              high = whole.high;
+              has_value = whole.has_value ∙ omega only (modulo-lt (2 ^ 128) omega n);
+            }),
+          encoded_int_fits declarations ty n layout 0 bytes has_layout encodes)
+    reads_scalar Ty.bool value it makes _ found =
+        let (is_small, same) = only_if_found _ (bool (eqb bits 1)) makes in
+        let is_bits : bits ≡ cond (eqb bits 1) 1 0 = grind_qf only is_small in
+        subst (IsRead (IsPublic Describes memory) scene it) same
+          (_, refl, subst (λ n. Denotes scene it (pos n)) is_bits (reads_literal it found), tt)
+    reads_scalar Ty.raw_pointer value it makes is_of found =
+        let same = some-injective _ _ makes in
+        subst (IsRead (IsPublic Describes memory) scene it) same (_, refl, reads_literal it found,
+          (tt,
+          address_is_word declarations is_for_x86 _ (scalar Ty.raw_pointer)
+            (subst⁻¹ (λ v. IsOf declarations v (scalar Ty.raw_pointer)) same is_of)))
+    reads_scalar (Ty.float format) value it makes _ found =
+        subst (IsRead (IsPublic Describes memory) scene it)
+          (only_if_found _ (float format bits) makes).1 (_, refl, reads_literal it found, tt)
+    reads_scalar (Ty.maybe_nan format) value it makes _ found =
+        let (is_number, same) = only_if_found (not (nan_bits format bits)) (literal bits) found in
+        let is_value : maybe_nan format (some bits) ≡ value =
+          ap (λ test. maybe_nan format (only_if test bits)) (sym is_number)
+          ∙ (only_if_found _ _ makes).1 in
+        subst (IsRead (IsPublic Describes memory) scene it) is_value
+          (_, refl, reads_literal it (ap some same), tt)
+    reads_scalar Ty.non_null _ _ never _ _ = absurd (cc only never)
+    reads_scalar _ _ _ _ _ never = absurd (cc only never)
+
+  none_are_set : (count i : ℕ) → from_list (repeat count uninit) i ≡ uninit
+  none_are_set zero _ = refl
+  none_are_set (suc _) zero = refl
+  none_are_set (suc count) (suc i) = none_are_set count i
+
+  holds_blank : (inner : Concrete) (count : ℕ) (actual : ℕ → ℕ)
+      → IsOf declarations (any_bytes inner (repeat count uninit)) (maybe_uninit_of inner)
+      → Holds declarations (Encodes Describes memory) (any_bytes inner (repeat count uninit)) actual
+  holds_blank inner count actual is_of =
+      let value = any_bytes inner (repeat count uninit) in
+      let (layout, bytes, has_layout, encodes) =
+        encoding_of declarations value (maybe_uninit_of inner) is_of in
+      let (own, _, is_layout) =
+        bind_found _ (λ it. some (maybe_uninit_layout inner it)) has_layout in
+      let passes =
+        (cond_found _ _ (
+          ap (λ (it : RattleLanguage.Layout.Layout). it.encode 0 value)
+            (some-injective _ _ is_layout)
+          ∙ encodes)).1 in
+      let same = (only_if_found _ _ passes).1 in
+      record {
+        layout = layout;
+        nans = 0;
+        bytes = bytes;
+        has_layout = has_layout;
+        encodes = encodes;
+        each = λ i _.
+            subst (λ it. Encodes Describes memory it (actual i))
+              (sym (none_are_set count i) ∙ λ j. same j i) tt;
+      }
+
+  holds_scalar : (kind : Ty) (bits : ℕ) (value : Value) (actual : ℕ → ℕ)
+      → constant_value kind bits ≡ some value
+      → as_integer (type_of value) ≡ none
+      → Holds declarations (Encodes Describes memory) value actual
+  holds_scalar Ty.unit bits _ actual makes _ =
+      subst (λ it. Holds declarations (Encodes Describes memory) it actual)
+        (only_if_found _ unit makes).1 (holds_unit declarations is_for_x86 Describes memory actual)
+  holds_scalar Ty.bool _ _ _ makes never =
+      absurd (cc only (ap (λ it. as_integer (type_of it)) (only_if_found _ _ makes).1 ∙ never))
+  holds_scalar (Ty.int _) _ _ _ makes never =
+      absurd (cc only (ap (λ it. as_integer (type_of it)) (only_if_found _ _ makes).1 ∙ never))
+  holds_scalar (Ty.float _) _ _ _ makes never =
+      absurd (cc only (ap (λ it. as_integer (type_of it)) (only_if_found _ _ makes).1 ∙ never))
+  holds_scalar (Ty.maybe_nan _) _ _ _ makes never =
+      absurd (cc only (ap (λ it. as_integer (type_of it)) (only_if_found _ _ makes).1 ∙ never))
+  holds_scalar Ty.raw_pointer _ _ _ makes never =
+      absurd (cc only (ap (λ it. as_integer (type_of it)) (some-injective _ _ makes) ∙ never))
+  holds_scalar _ _ _ _ never _ = absurd (cc only never)
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) (ty : Ty) (bits : ℕ) (value : Value)
+    (found : scalar_value context ty bits ≡ some value) where
+  pub constant_is_read : (scene : Scene) (own : Concrete) (it : Number)
+      → concrete context ty ≡ some own
+      → constant_number own bits ≡ some it
+      → (n : ℤ) × (number_of value ≡ some n)
+        × Denotes scene it n
+        × IsUsable (IsPublic Describes memory) value
+  constant_is_read scene own it is_own has_number =
+      let (other, is_other, is_of, made) = constant_found context ty bits value found in
+      let same : other ≡ own = some-injective _ _ (sym is_other ∙ is_own) in
+      elim made [
+        | inl (kind, is_scalar, makes) ↦
+            reads_scalar context.declarations is_for_x86 Describes memory scene bits kind value it
+              makes (subst (IsOf context.declarations value) is_scalar is_of)
+              (ap (λ c. constant_number c bits) (sym is_scalar ∙ same) ∙ has_number)
+        | inr (_, _, is_blank, _) ↦
+            absurd (cc only (ap (λ c. constant_number c bits) (sym is_blank ∙ same) ∙ has_number))
+      ]
+
+  -- Any bytes hold a constant that is no number.
+  pub constant_is_blank : (to : Concrete) (actual : ℕ → ℕ)
+      → IsOf context.declarations value to
+      → as_integer to ≡ none
+      → Holds context.declarations (Encodes Describes memory) value actual
+  constant_is_blank to actual is_of missing =
+      let (_, _, _, made) = constant_found context ty bits value found in
+      elim made [
+        | inl (kind, _, makes) ↦
+            holds_scalar context.declarations is_for_x86 Describes memory kind bits value actual
+              makes (is_no_integer context.declarations value to is_of missing)
+        | inr (inner, count, _, same) ↦
+            subst⁻¹ (λ it. Holds context.declarations (Encodes Describes memory) it actual) same
+              (holds_blank context.declarations is_for_x86 Describes memory inner count actual (
+                is_of_own context.declarations _ to
+                  (subst (λ it. IsOf context.declarations it to) same is_of)))
+      ]

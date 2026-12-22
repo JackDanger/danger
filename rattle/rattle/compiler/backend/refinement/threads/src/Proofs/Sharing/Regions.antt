@@ -1,0 +1,610 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pages change hands, while MIR's memory stays as it is.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use Encodes, has_byte, lies_on
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, ThreadId, has_address, pages, stack, static, thread_local
+from RattleThreads.Buffers use Store
+from RattleThreads.Build use ArePages, Build, Region, in_region, setting_of
+from RattleThreads.Kernel use whole_pages
+from RattleThreads.Proofs.Landing.Laws use lands_zeroed
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Aside use Aside, aside_along
+from RattleThreads.Proofs.Sharing.Blocks use Becomes, becomes_itself, becomes_then, block_at
+from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Others, Present, Settled, ledger_of
+from RattleThreads.Proofs.Sharing.Space use
+    IsRegionOf, LiesAs, Map, Owner, Regions, Space, both_true, byte_is_seen, byte_of, executable,
+    is_backed, is_empty_mapping, is_outside, is_unseen, locals_owner, nobody, of_local, of_pages,
+    of_stack, of_static, owns_own_stack, pages_of, region_of, slots, spare_of, stack_owner
+from RattleThreads.Proofs.SharingLaws use Local, cache_of, without_pages
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub handed_to : Owner → (area : ℕ → Bool) → (ℕ → Owner) → (address : ℕ) → Owner
+handed_to heir area owner address = cond (area address) heir (owner address)
+
+abbrev pub zeroed : (area : ℕ → Bool) → (ℕ → ℕ) → (address : ℕ) → ℕ
+zeroed area bytes address = cond (area address) 0 (bytes address)
+
+-- None of the block's bytes shares a page with the area, nor does its start if it never had any.
+abbrev pub HasLeft : (area : ℕ → Bool) → Block → Type 0
+HasLeft area block =
+    (address neighbor : ℕ)
+    → (has_address block address ≡ true)
+      ⊎ ((is_empty_mapping block ≡ true) × (block.addresses.start ≡ address))
+    → neighbor / 4096 ≡ address / 4096
+    → ¬ (area neighbor ≡ true)
+
+mod _ {processor : Processor} (build : Build processor) where
+  pub block_is_owned : {memory : Memory} {chart : Map} {mapped : ℕ → Bool} {count : ℕ}
+      → Space build memory chart mapped count
+      → (block : BlockId) (address : ℕ) → has_byte address (block_at memory block) ≡ true
+      → ¬ (chart.owner address ≡ nobody)
+  block_is_owned space block address has free = elim (byte_of space block address has) [
+    | of_static _ _ owned _ _ ↦ grind_qf only (owned, free)
+    | of_pages _ owned ↦ grind_qf only (owned, free)
+    | of_stack _ _ _ owned _ _ _ ↦ grind_qf only (owned, free)
+    | of_local _ _ _ _ owned _ _ ↦ grind_qf only (owned, free)
+  ]
+
+  -- ## What a thread can't notice
+
+  abbrev pub rehoused : (g after : Global processor) → Global processor
+  rehoused g after = record after {
+    memory = g.memory;
+    history = g.history;
+    tables = g.tables;
+    held = g.held;
+  }
+
+  mod _ (g after : Global processor) (space : Space build g.memory g.chart g.mapped g.count)
+      (same_bytes : (address : ℕ)
+        → is_unseen (g.chart.owner address) ≡ false
+        → after.flat address ≡ g.flat address) where
+    pub rehoused_becomes : (id : ThreadId) (region : Region)
+        → g.chart.regions id ≡ some region
+        → (memory : Memory) (bytes : ℕ → ℕ)
+        → Becomes (setting_of build region) memory bytes g.memory g.flat
+        → Becomes (setting_of build region) memory bytes g.memory after.flat
+    rehoused_becomes id region has_region _ _ before =
+        becomes_then _ before (owns_own_stack space id region has_region) (
+          becomes_itself (setting_of build region) g.memory g.flat after.flat λ address private.
+            same_bytes address (
+              ap is_unseen (
+                stack_owner space id region address has_region
+                  (both_true (in_range region.stack address) _ private).0)))
+
+    pub rehoused_settled : (id : ThreadId) (region : Region) (spare new_spare : Option Reserve)
+        → after.chart.regions id ≡ g.chart.regions id
+        → after.chart.spares id ≡ new_spare
+        → Settled build g id region spare
+        → Settled build (rehoused g after) id region new_spare
+    rehoused_settled id region _ _ same_region has_spare before = record {
+      has_region = same_region ∙ before.has_region;
+      has_spare = has_spare;
+      locals_live = before.locals_live;
+      locals_zero = λ address among. elim (before.locals_zero address among) [
+        | inl found ↦ inl found
+        | inr is_zero ↦ inr (
+            same_bytes address
+              (ap is_unseen (locals_owner space id region address before.has_region among))
+            ∙ is_zero)
+      ];
+    }
+
+    pub rehoused_present : (id : ThreadId) (own : Local processor) (spare : Option Reserve)
+        → after.chart.regions id ≡ g.chart.regions id
+        → after.chart.spares id ≡ spare
+        → Present build g id own
+        → Present build (rehoused g after) id (record own { spare = spare })
+    rehoused_present id own spare same_region has_spare before = record {
+      settled = rehoused_settled id own.region own.spare spare same_region has_spare before.settled;
+      has_held = before.has_held;
+      well_formed = before.well_formed;
+      holds_tables = before.holds_tables;
+      others_update = before.others_update;
+      becomes =
+          rehoused_becomes id own.region before.settled.has_region own.memory own.bytes
+            before.becomes;
+      shorter = before.shorter;
+      flags = before.flags;
+      statics = before.statics;
+      contents = λ block address has real. elim (before.contents block address has real) [
+        | inl stale ↦ inl stale
+        | inr current ↦
+            inr (current.0,
+              current.1 ∙ sym (same_bytes address (byte_is_seen space block address has)))
+      ];
+      claimed = before.claimed;
+      touched_visible = before.touched_visible;
+    }
+
+    pub rehoused_others : (locals : ThreadId → Option (Local processor)) (id : ThreadId)
+        → ((other : ThreadId)
+            → ¬ (other ≡ id)
+            → other < g.count
+            → (after.chart.regions other ≡ g.chart.regions other)
+              × (after.chart.spares other ≡ g.chart.spares other))
+        → Others build g locals id
+        → Others build (rehoused g after) locals id
+    rehoused_others _ _ kept before other theirs differs found =
+        let present = before other theirs differs found in
+        let same =
+          kept other differs
+            (space.regions.has_region other theirs.region present.settled.has_region).1 in
+        rehoused_present other theirs theirs.spare same.0 (same.1 ∙ present.settled.has_spare)
+          present
+
+  -- ## Zeroing pages that nobody owns
+
+  mod _ (g : Global processor) (core : Core build g) (area : ℕ → Bool)
+      (is_free : (address : ℕ) → area address ≡ true → g.chart.owner address ≡ nobody) where
+    pub zeroing_spares : (address : ℕ)
+        → ¬ (g.chart.owner address ≡ nobody)
+        → zeroed area g.flat address ≡ g.flat address
+    zeroing_spares address owned =
+        by_test (area address) (λ inside. absurd (owned (is_free address inside)))
+          λ outside. rw outside
+
+    pub core_zeroed :
+        Core build (record g { real.ram = zeroed area g.real.ram; flat = zeroed area g.flat })
+    core_zeroed =
+        let in_image : (address : ℕ)
+            → is_outside build address ≡ true
+            → zeroed area g.flat address ≡ g.flat address =
+          λ address outside.
+            zeroing_spares address (grind_qf only (core.space.regions.has_image address outside)) in
+        record {
+          space = core.space;
+          landing =
+              lands_zeroed g.real g.tags (ledger_of build g) core.landing area λ address inside.
+                (λ thread waiting. elim (core.buffered thread address waiting) [
+                  | inl (block, has, _) ↦
+                      block_is_owned core.space block address has (is_free address inside)
+                  | inr (region, has_region, inl on_stack) ↦
+                      grind_qf only
+                        (stack_owner core.space thread region address has_region on_stack,
+                          is_free address inside)
+                  | inr (_, _, inr owned) ↦ grind_qf only (owned, is_free address inside)
+                ],
+                  λ block has.
+                    block_is_owned core.space block address has (is_free address inside));
+          encodes = λ block address has. elim (core.encodes block address has) [
+            | inl dirty ↦ inl dirty
+            | inr clean ↦ inr (
+                subst
+                  (Encodes ((cache_of build).Describes g.tables) g.memory
+                    ((block_at g.memory block).contents address))
+                  (sym (zeroing_spares address (block_is_owned core.space block address has)))
+                  clean)
+          ];
+          has_bytes = λ address. grind_qf only (core.has_bytes address);
+          has_image =
+              λ address n found. in_image address (rw found) ∙ core.has_image address n found;
+          has_cache = λ address inside.
+              in_image address (grind_qf only inside) ∙ core.has_cache address inside;
+          aside =
+              aside_along build _ core.space.regions core.aside
+                λ address owned. zeroing_spares address (grind_qf only owned);
+          buffered = core.buffered;
+          real_bytes = record {
+            in_ram = λ address. grind_qf only (core.real_bytes.in_ram address);
+            in_buffers = core.real_bytes.in_buffers;
+          };
+          held_writable = core.held_writable;
+          unborn = core.unborn;
+        }
+
+  -- ## Handing pages over
+
+  abbrev pub uses_region : ThreadId → (region : Region) → Block → Bool
+  uses_region id region block = block.live && elim block.kind [
+    | stack ↦ lies_on region.stack block.addresses
+    | thread_local _ thread ↦ eqb thread id
+    | _ ↦ false
+  ]
+
+  abbrev pub LeavesKept :
+      Global processor
+      → (regions : ThreadId → Option Region) (spares : ThreadId → Option Reserve) → Type 0
+  LeavesKept g regions spares =
+      (index : ℕ) (id : ThreadId)
+      → g.chart.kept index ≡ some id
+      → g.chart.regions id ≡ none
+      → id < g.count
+      → (regions id ≡ none) × (spares id ≡ g.chart.spares id)
+
+  pub record Handover (g : Global processor) (area : ℕ → Bool) (giver heir : Owner)
+      (regions : ThreadId → Option Region) (spares : ThreadId → Option Reserve) (mapped : ℕ → Bool)
+      (count : ℕ) : Type 0 where
+    pub was_owned : (address : ℕ) → area address ≡ true → g.chart.owner address ≡ giver
+    pub not_fixed : ¬ (giver ≡ executable) × ¬ (giver ≡ slots)
+    pub is_vacant :
+        (block : BlockId) → giver ≡ pages_of block → HasLeft area (block_at g.memory block)
+    pub more_threads : g.count ≤ count
+    pub mapped_outside : (address : ℕ) → area address ≡ false → mapped address ≡ g.mapped address
+    pub mapped_inside : (address : ℕ)
+        → area address ≡ true
+        → (is_backed build mapped address heir ≡ true)
+          × (mapped address ≡ true → 4096 ≤ address × address + 4096 < 2 ^ 47)
+    pub is_zero : (id : ThreadId) (spare : Reserve) (address : ℕ)
+        → heir ≡ spare_of id
+        → spares id ≡ some spare
+        → area address ≡ true
+        → spare.is_dirty address ≡ false
+        → g.flat address ≡ 0
+    pub each_region : (id : ThreadId) (region : Region)
+        → regions id ≡ some region
+        → ((g.chart.regions id ≡ some region) × ¬ (giver ≡ region_of id))
+          ⊎ (IsRegionOf build id region
+              × id < count
+              × (heir ≡ region_of id)
+              × ((address : ℕ) → in_region build region address ≡ true → area address ≡ true))
+    pub each_spare : (id : ThreadId) (spare : Reserve)
+        → spares id ≡ some spare
+        → ((g.chart.spares id ≡ some spare) × ¬ (giver ≡ spare_of id))
+          ⊎ (ArePages build spare.pages
+              × (heir ≡ spare_of id)
+              × (area ≡ in_range (whole_pages spare.pages)))
+    -- A thread loses its region only once it has nothing left there.
+    pub keeps_region : (id : ThreadId) (region : Region)
+        → g.chart.regions id ≡ some region
+        → (regions id ≡ some region)
+          ⊎ ((g.real.buffers id ≡ [])
+              × ((block : BlockId) → ¬ (uses_region id region (block_at g.memory block) ≡ true)))
+    pub spare_is_drained : (id : ThreadId) (region : Region)
+        → g.chart.regions id ≡ some region
+        → giver ≡ spare_of id
+        → g.real.buffers id ≡ []
+    pub keeps_kept : LeavesKept g regions spares
+
+  mod _ (g : Global processor) (core : Core build g) (area : ℕ → Bool) (giver heir : Owner)
+      (regions : ThreadId → Option Region) (spares : ThreadId → Option Reserve) (mapped : ℕ → Bool)
+      (count : ℕ) (it : Handover g area giver heir regions spares mapped count) where
+    abbrev new_chart : Map
+    new_chart = record {
+      owner = handed_to heir area g.chart.owner;
+      regions = regions;
+      spares = spares;
+      kept = g.chart.kept;
+    }
+
+    keeps_owner : (owner : Owner)
+        → ¬ (giver ≡ owner)
+        → (address : ℕ) → g.chart.owner address ≡ owner
+        → new_chart.owner address ≡ owner
+    keeps_owner _ differs address owned =
+        by_test (area address)
+          (λ inside. absurd (differs (sym (it.was_owned address inside) ∙ owned)))
+          λ outside. rw outside owned
+
+    gets_owner : (region : Range) (address : ℕ)
+        → area ≡ in_range (whole_pages region)
+        → in_range (whole_pages region) address ≡ true
+        → new_chart.owner address ≡ heir
+    gets_owner _ address is_area inside =
+        ap (λ test. cond test heir (g.chart.owner address)) ((λ i. is_area i address) ∙ inside)
+
+    new_regions : Regions build new_chart mapped count
+    new_regions = record {
+      has_region = λ id region found. elim (it.each_region id region found) [
+        | inl (had, differs) ↦
+            let old = core.space.regions.has_region id region had in
+            (old.0, omega (old.1, it.more_threads),
+              λ address inside. keeps_owner _ differs address (old.2 address inside))
+        | inr (is_region, started, is_heir, in_area) ↦ (is_region, started,
+            λ address inside.
+              ap (λ test. cond test heir (g.chart.owner address)) (in_area address inside)
+              ∙ is_heir)
+      ];
+      has_spare = λ id region found. elim (it.each_spare id region found) [
+        | inl (had, differs) ↦
+            let old = core.space.regions.has_spare id region had in
+            (old.0, λ address inside. keeps_owner _ differs address (old.1 address inside))
+        | inr (is_region, is_heir, is_area) ↦
+            (is_region, λ address inside. gets_owner region.pages address is_area inside ∙ is_heir)
+      ];
+      backed = λ address.
+          by_test (area address)
+            (λ inside.
+              ap (λ test. is_backed build mapped address (cond test heir (g.chart.owner address)))
+                inside
+              ∙ (it.mapped_inside address inside).0)
+            λ outside.
+              ap (λ test. is_backed build mapped address (cond test heir (g.chart.owner address)))
+                outside
+              ∙ grind_qf only
+                  (core.space.regions.backed address, it.mapped_outside address outside);
+      in_user_space = λ address is_mapped.
+          by_test (area address) (λ inside. (it.mapped_inside address inside).1 is_mapped)
+            λ outside.
+              core.space.regions.in_user_space address
+                (sym (it.mapped_outside address outside) ∙ is_mapped);
+      has_image = λ address outside.
+          keeps_owner _ it.not_fixed.0 address (core.space.regions.has_image address outside);
+      has_slots = λ address inside.
+          keeps_owner _ it.not_fixed.1 address (core.space.regions.has_slots address inside);
+    }
+
+    new_aside : Aside build new_chart count g.kept g.flat
+    new_aside = record {
+      zeros = λ id spare address found inside clean. elim (it.each_spare id spare found) [
+        | inl (had, _) ↦ core.aside.zeros id spare address had inside clean
+        | inr (_, is_heir, is_area) ↦
+            it.is_zero id spare address is_heir found ((λ i. is_area i address) ∙ inside) clean
+      ];
+      empty = core.aside.empty;
+      full = λ index id is_full.
+          let old = core.aside.full index id is_full in
+          let same = it.keeps_kept index id is_full old.has_ended old.had_started in
+          record {
+            is_slot = old.is_slot;
+            spare = old.spare;
+            has_ended = same.0;
+            had_started = omega only (old.had_started, it.more_threads);
+            has_spare = same.1 ∙ old.has_spare;
+            is_named = old.is_named;
+            is_full = old.is_full;
+          };
+      once = core.aside.once;
+    }
+
+    still_housed : (block : BlockId) (id : ThreadId) (region : Region) {kind : BlockKind}
+        → (block_at g.memory block).kind ≡ kind
+        → uses_region id region (record (block_at g.memory block) { kind = kind }) ≡ true
+        → g.chart.regions id ≡ some region
+        → regions id ≡ some region
+    still_housed block id region is_kind uses had = elim (it.keeps_region id region had) [
+      | inl same ↦ same
+      | inr (_, unused) ↦ absurd (
+          unused block (
+            (λ i. uses_region id region (record (block_at g.memory block) { kind = is_kind i }))
+            ∙ uses))
+    ]
+
+    still_lies : (block : BlockId) (kind : BlockKind)
+        → (block_at g.memory block).kind ≡ kind
+        → (block_at g.memory block).live ≡ true
+        → LiesAs build g.chart block
+            (block_at g.memory block).addresses
+            (block_at g.memory block).holes
+            (block_at g.memory block).writable
+            kind
+        → LiesAs build new_chart block
+            (block_at g.memory block).addresses
+            (block_at g.memory block).holes
+            (block_at g.memory block).writable
+            kind
+    still_lies _ (static _) _ _ lies = (lies.0,
+        λ address inside.
+          let old = lies.1 address inside in
+          (keeps_owner _ it.not_fixed.0 address old.0, old.1, old.2))
+    still_lies block pages _ live lies = λ address neighbor inside is_there same_page.
+        let owned = lies address neighbor inside is_there same_page in
+        by_test (area neighbor)
+          (λ given. absurd (
+            it.is_vacant block (sym (it.was_owned neighbor given) ∙ owned) address neighbor
+              (inl (grind_qf only (live, inside, is_there))) same_page given))
+          λ outside. rw outside owned
+    still_lies block stack is_kind live (id, region, had, lies) =
+        (id, region, still_housed block id region is_kind (ap₂ ◌&&◌ live lies) had, lies)
+    still_lies block (thread_local _ id) is_kind live
+          (region, align, offset, had, has_offset, is_there) =
+        let same : eqb id id ≡ true = grind_qf only tt in
+        (region, align, offset, still_housed block id region is_kind (ap₂ ◌&&◌ live same) had,
+          has_offset, is_there)
+
+    pub core_handed_over : Core build (record g {
+      chart = record {
+        owner = handed_to heir area g.chart.owner;
+        regions = regions;
+        spares = spares;
+        kept = g.chart.kept;
+      };
+      mapped = mapped;
+      count = count;
+    })
+    core_handed_over = record {
+      space = record {
+        laid_out = core.space.laid_out;
+        regions = new_regions;
+        sane = λ block. grind_qf only (core.space.sane block, it.more_threads);
+        lies = λ block live. still_lies block _ refl live (core.space.lies block live);
+        keeps_page = λ block neighbor is_empty same_page.
+            let owned = core.space.keeps_page block neighbor is_empty same_page in
+            by_test (area neighbor)
+              (λ given. absurd (
+                it.is_vacant block (sym (it.was_owned neighbor given) ∙ owned) _ neighbor
+                  (inr (is_empty, refl)) same_page given))
+              λ outside. rw outside owned;
+        disjoint = core.space.disjoint;
+      };
+      landing = core.landing;
+      encodes = core.encodes;
+      has_bytes = core.has_bytes;
+      has_image = core.has_image;
+      has_cache = core.has_cache;
+      aside = new_aside;
+      buffered = λ id address waiting.
+          let not_drained : ¬ (g.real.buffers id ≡ []) = λ drained.
+            false≢true
+              (sym (ap (any λ (entry : Store). is_some (entry.patch address)) drained) ∙ waiting) in
+          elim (core.buffered id address waiting) [
+            | inl in_block ↦ inl in_block
+            | inr (region, had, place) ↦ elim (it.keeps_region id region had) [
+              | inr (drained, _) ↦ absurd (not_drained drained)
+              | inl same ↦ inr (region, same,
+                  elim place [
+                    | inl on_stack ↦ inl on_stack
+                    | inr owned ↦ inr (
+                        keeps_owner _
+                          (λ is_giver. not_drained (it.spare_is_drained id region had is_giver))
+                          address owned)
+                  ])
+            ]
+          ];
+      real_bytes = core.real_bytes;
+      held_writable = core.held_writable;
+      unborn = λ id late. core.unborn id (omega (late, it.more_threads));
+    }
+
+  -- ## Mapping and unmapping
+
+  abbrev pub AreFree : (mapped : ℕ → Bool) → Range → Type 0
+  AreFree mapped part =
+      (part.start % 4096 ≡ 0)
+      × 4096 ≤ part.start
+      × end_of (whole_pages part) + 4096 ≤ 2 ^ 47
+      × ((address : ℕ)
+          → in_range (whole_pages part) address ≡ true
+          → build.host.is_loaded address || mapped address ≡ false)
+
+  abbrev pub granted :
+      Global processor → Range → Owner → (spares : ThreadId → Option Reserve) → Global processor
+  granted g part heir spares = record g {
+    real.ram = zeroed (in_range (whole_pages part)) g.real.ram;
+    flat = zeroed (in_range (whole_pages part)) g.flat;
+    chart = record {
+      owner = handed_to heir (in_range (whole_pages part)) g.chart.owner;
+      regions = g.chart.regions;
+      spares = spares;
+      kept = g.chart.kept;
+    };
+    mapped = λ address. in_range (whole_pages part) address || g.mapped address;
+  }
+
+  abbrev pub revoked :
+      Global processor
+      → Range
+      → (removes : Bool) (regions : ThreadId → Option Region) (spares : ThreadId → Option Reserve)
+      → Global processor
+  revoked g part removes regions spares = record g {
+    chart = record {
+      owner = handed_to nobody (in_range (whole_pages part)) g.chart.owner;
+      regions = regions;
+      spares = spares;
+      kept = g.chart.kept;
+    };
+    mapped = without_pages removes part g.mapped;
+  }
+
+  mod _ (g : Global processor) (core : Core build g) (part : Range) where
+    pub free_is_nobodys :
+        AreFree g.mapped part
+        → (address : ℕ) → in_range (whole_pages part) address ≡ true
+        → g.chart.owner address ≡ nobody
+    free_is_nobodys free address inside = grind_qf only (free.3 address inside,
+        core.space.regions.backed address, core.space.laid_out.writable_is_loaded address)
+
+    pub grant_spares :
+        AreFree g.mapped part
+        → (address : ℕ) → is_unseen (g.chart.owner address) ≡ false
+        → zeroed (in_range (whole_pages part)) g.flat address ≡ g.flat address
+    grant_spares free address seen =
+        zeroing_spares g core (in_range (whole_pages part)) (free_is_nobodys free) address
+          λ is_free. false≢true (sym seen ∙ ap is_unseen is_free)
+
+    pub core_granted : (heir : Owner) (spares : ThreadId → Option Reserve)
+        → AreFree g.mapped part
+        → ((mapped : ℕ → Bool) (address : ℕ) → is_backed build mapped address heir ≡ mapped address)
+        → ((id : ThreadId) (spare : Reserve)
+            → spares id ≡ some spare
+            → (g.chart.spares id ≡ some spare)
+              ⊎ (ArePages build spare.pages × (heir ≡ spare_of id) × (part ≡ spare.pages)))
+        → LeavesKept g g.chart.regions spares
+        → Core build (granted g part heir spares)
+    core_granted heir spares free is_dynamic each_spare keeps_kept =
+        let area = in_range (whole_pages part) in
+        core_handed_over (record g { real.ram = zeroed area g.real.ram; flat = zeroed area g.flat })
+          (core_zeroed g core area (free_is_nobodys free)) area nobody heir g.chart.regions spares
+          (λ address. area address || g.mapped address) g.count
+          (record {
+            was_owned = free_is_nobodys free;
+            not_fixed = (λ never. grind_qf only never, λ never. grind_qf only never);
+            is_vacant = λ _ never. absurd (grind_qf only never);
+            more_threads = omega;
+            mapped_outside = λ address outside. ap (λ test. test || g.mapped address) outside;
+            mapped_inside = λ address inside.
+                (is_dynamic (λ it. area it || g.mapped it) address
+                    ∙ ap (λ test. test || g.mapped address) inside,
+                  λ _. grind_qf only (inside, free.1, free.2));
+            is_zero = λ _ _ address _ _ inside _. ap (λ test. cond test 0 (g.flat address)) inside;
+            each_region = λ _ _ found. inl (found, λ never. grind_qf only never);
+            each_spare = λ id region found. elim (each_spare id region found) [
+              | inl had ↦ inl (had, λ never. grind_qf only never)
+              | inr (is_region, is_heir, is_part) ↦
+                  inr (is_region, is_heir, λ i. in_range (whole_pages (is_part i)))
+            ];
+            keeps_region = λ _ _ had. inl had;
+            spare_is_drained = λ _ _ _ never. absurd (grind_qf only never);
+            keeps_kept = keeps_kept;
+          })
+
+    pub core_revoked :
+        (removes : Bool) (giver : Owner) (regions : ThreadId → Option Region)
+        (spares : ThreadId → Option Reserve)
+        → ((address : ℕ)
+            → in_range (whole_pages part) address ≡ true
+            → g.chart.owner address ≡ giver)
+        → ¬ (giver ≡ executable) × ¬ (giver ≡ slots)
+        → ((block : BlockId)
+            → giver ≡ pages_of block
+            → HasLeft (in_range (whole_pages part)) (block_at g.memory block))
+        → ((id : ThreadId) (region : Region)
+            → regions id ≡ some region
+            → (g.chart.regions id ≡ some region) × ¬ (giver ≡ region_of id))
+        → ((id : ThreadId) (spare : Reserve)
+            → spares id ≡ some spare
+            → (g.chart.spares id ≡ some spare) × ¬ (giver ≡ spare_of id))
+        → ((id : ThreadId) (region : Region)
+            → g.chart.regions id ≡ some region
+            → (regions id ≡ some region)
+              ⊎ ((g.real.buffers id ≡ [])
+                  × ((block : BlockId)
+                      → ¬ (uses_region id region (block_at g.memory block) ≡ true))))
+        → ((id : ThreadId) (region : Region)
+            → g.chart.regions id ≡ some region
+            → giver ≡ spare_of id
+            → g.real.buffers id ≡ [])
+        → LeavesKept g regions spares
+        → Core build (revoked g part removes regions spares)
+    core_revoked removes giver regions spares was_owned not_fixed is_vacant each_region each_spare
+          keeps_region spare_is_drained keeps_kept =
+        core_handed_over g core (in_range (whole_pages part)) giver nobody regions spares
+          (without_pages removes part g.mapped) g.count
+          (record {
+            was_owned = was_owned;
+            not_fixed = not_fixed;
+            is_vacant = is_vacant;
+            more_threads = omega;
+            mapped_outside = λ address. (shrinks removes address).0;
+            mapped_inside = λ address _. (refl,
+                λ is_mapped.
+                  core.space.regions.in_user_space address ((shrinks removes address).1 is_mapped));
+            is_zero = λ _ _ _ never _ _ _. absurd (grind_qf only never);
+            each_region = λ id region found. inl (each_region id region found);
+            each_spare = λ id region found. inl (each_spare id region found);
+            keeps_region = keeps_region;
+            spare_is_drained = spare_is_drained;
+            keeps_kept = keeps_kept;
+          })
+      where
+        shrinks : (does : Bool) (address : ℕ)
+            → (in_range (whole_pages part) address ≡ false
+                → without_pages does part g.mapped address ≡ g.mapped address)
+              × (without_pages does part g.mapped address ≡ true → g.mapped address ≡ true)
+        shrinks true address = (ap λ test. not test && g.mapped address,
+            λ both. (both_true (not (in_range (whole_pages part) address)) _ both).1)
+        shrinks false _ = (λ _. refl, λ is_mapped. is_mapped)

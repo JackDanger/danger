@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program gets only to the system calls that its text names.
+
+pub mod Trees
+pub mod Actions
+pub mod Bodies
+pub mod Text
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleBehavior.Behavior use next_operation
+from RattleDenotation.Operations use
+    Builtin, Invocation, await_reply, call, on_memory, on_world, system_call
+from RattleDenotation.Program use tree_for
+from RattleInstances.Behavior use MayReach, Source
+from RattleInstances.Calls use CallOnly, calls_only
+use RattleInstances.Machine as Machine
+from RattleInstances.Machine use Step, StepBy, Steps
+from RattleInstances.Program use Program, bare, callee_of, or_instance, own_tree
+from RattleInstances.Proofs.Calls.Bodies use runs_function
+from RattleInstances.Proofs.Calls.Trees use
+    ForeignKeeps, Keeps, NodeKeeps, at_root, by_node, by_pure, may_perform
+from RattleInstances.Thread use ThreadStep, calls, chooses, reserves, returns
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State, halted, running, start, stopped
+from RattleMachine.Thread use Caller, Thread, at_node, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Node use op
+from RattleTrees.Tree use pure, root
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  abbrev Each : List A → Type 0
+  Each [] = Unit
+  Each (first ∷ rest) = P first × Each rest
+
+  each_at : (all : List A) (index : ℕ) (it : A) → Each all → get_elem? all index ≡ some it → P it
+  each_at [] _ it _ never = absurd (none-ne-some it never)
+  each_at (first ∷ _) zero it each found = subst P (some-injective first it found) each.0
+  each_at (_ ∷ rest) (suc index) it each found = each_at rest index it each.1 found
+
+  each_set : (all : List A) (index : ℕ) (it : A) → Each all → P it → Each (set all index it)
+  each_set [] _ _ _ _ = tt
+  each_set (_ ∷ _) zero _ each new = (new, each.1)
+  each_set (_ ∷ rest) (suc index) it each new = (each.0, each_set rest index it each.1 new)
+
+  one_more : (all : List A) (it : A) → Each all → P it → Each (all ++ [ it ])
+  one_more [] _ _ new = (new, tt)
+  one_more (_ ∷ rest) it each new = (each.0, one_more rest it each.1 new)
+
+mod _ (may_call : (name : String) → Bool) where
+  abbrev ThreadKeeps : Thread → Type 0
+  ThreadKeeps (at_node now callers) =
+      NodeKeeps may_call (Keeps may_call) now
+      × Each (λ (caller : Caller). (value : Value) → Keeps may_call (caller value)) callers
+
+  abbrev StateKeeps : State → Type 0
+  StateKeeps (running threads _) = Each ThreadKeeps threads
+  StateKeeps (halted _ _) = Unit
+
+  is_new : (invocation : Invocation) → ThreadKeeps (new_thread invocation)
+  is_new _ = ((refl, by_pure may_call), tt)
+
+  at_first : (main : Invocation) (memory : Result Memory) (state : State)
+      → start main memory ≡ some state
+      → StateKeeps state
+  at_first main (done _) state found =
+      subst StateKeeps (some-injective _ state found) (is_new main, tt)
+  at_first _ undefined state found = subst StateKeeps (some-injective _ state found) tt
+  at_first _ impossible state never = absurd (none-ne-some state never)
+
+  either : (test : Bool) (if_so if_not : State)
+      → StateKeeps if_so
+      → StateKeeps if_not
+      → StateKeeps (cond test if_so if_not)
+  either true _ _ if_so _ = if_so
+  either false _ _ _ if_not = if_not
+
+  is_next : (found : Option Thread) (operation : Builtin)
+      → ((thread : Thread) → found ≡ some thread → ThreadKeeps thread)
+      → bind found next_operation ≡ some operation
+      → may_perform may_call (inl operation) ≡ true
+  is_next (some (at_node (op (inl own) _) _)) operation keeps same =
+      subst (λ it. may_perform may_call (inl it) ≡ true) (some-injective own operation same)
+        ((keeps _ refl).0).0
+  is_next _ operation _ never = absurd (none-ne-some operation never)
+
+  mod _ (program : Program) (names : CallOnly may_call program.functions)
+      (foreign : ForeignKeeps may_call program.foreign) where
+    finds : (found : Option Function) (invocation : Invocation)
+        → ((f : Function) → found ≡ some f → calls_only may_call f.body ≡ true)
+        → Keeps may_call (tree_for (bare program) found invocation)
+    finds (some f) (call callee arguments result) allowed =
+        runs_function may_call program.declarations f (allowed f refl) callee.generic_args arguments
+          result
+    finds none (call callee arguments result) _ =
+        by_node may_call _ (refl, λ _. foreign callee.id arguments result)
+
+    enters_own : (invocation : Invocation) → Keeps may_call (own_tree program invocation)
+    enters_own (call callee arguments result) =
+        finds (program.functions callee.id) (call callee arguments result) (names callee.id)
+
+    enters : (instances : List FunctionId) (invocation : Invocation)
+        → Keeps may_call (or_instance program instances invocation)
+    enters [] invocation = enters_own invocation
+    enters (_ ∷ _) (call _ arguments result) =
+        by_node may_call _ λ _. enters_own (call _ arguments result)
+
+    after_move : {before after : Thread}
+        → ThreadStep program before after
+        → ThreadKeeps before
+        → ThreadKeeps after
+    after_move (chooses _ _ _ choice) it = (at_root may_call (it.0 choice), it.1)
+    after_move (reserves _ _ _) it = (at_root may_call ((it.0).1 tt), it.1)
+    after_move (calls invocation _ _) it =
+        (at_root may_call (enters (program.instance (callee_of invocation)) invocation), ((it.0).1,
+          it.1))
+    after_move (returns value _ _) it = (at_root may_call ((it.1).0 value), (it.1).1)
+
+    after_own : {threads : List Thread} {world : World} {me : ℕ} {thread : Thread} {after : State}
+        → StepBy program threads world me thread after
+        → ((next : Thread) → ThreadKeeps next → Each ThreadKeeps (set threads me next))
+        → ThreadKeeps thread
+        → StateKeeps after
+    after_own (Machine.moves step) put it = put _ (after_move step it)
+    after_own (Machine.performs _ next callers _ answer _ _) put it =
+        put (at_node (root (next answer)) callers) (at_root may_call ((it.0).1 answer), it.1)
+    after_own {threads} {me = me} (Machine.calls_platform _ _ next callers _ open_call later _) put
+          it =
+        let waiting = at_node (op (inl (on_world (await_reply open_call))) next) callers in
+        either open_call.row.exits (halted stopped later.trace)
+          (running (set threads me waiting) later) tt (put waiting ((refl, (it.0).1), it.1))
+    after_own (Machine.cleans_up value _ o _) put _ =
+        put (at_node (op (inl (on_memory o)) λ _. pure value) [])
+          ((refl, λ _. by_pure may_call value), tt)
+    after_own {threads} {me = me} (Machine.spawns invocation next callers) put it =
+        let parent = at_node (root (next true)) callers in
+        one_more ThreadKeeps (set threads me parent) (new_thread invocation)
+          (put parent (at_root may_call ((it.0).1 true), it.1)) (is_new invocation)
+    after_own (Machine.spawn_fails _ next callers) put it =
+        put (at_node (root (next false)) callers) (at_root may_call ((it.0).1 false), it.1)
+    after_own _ _ _ = tt
+
+    after_step :
+        {before after : State} → Step program before after → StateKeeps before → StateKeeps after
+    after_step (Machine.schedules threads _ me thread found _ step) each =
+        after_own step (λ next. each_set ThreadKeeps threads me next each)
+          (each_at ThreadKeeps threads me thread each found)
+    after_step _ each = each
+
+    after_steps :
+        {before after : State} → Steps program before after → StateKeeps before → StateKeeps after
+    after_steps (Machine.no_steps _) keeps = keeps
+    after_steps (Machine.first_step step rest) keeps = after_steps rest (after_step step keeps)
+
+  pub reaches_only : {source : Source} {name : String} {operands : List Value}
+      → CallOnly may_call source.program.functions
+      → ForeignKeeps may_call source.program.foreign
+      → MayReach source (system_call name operands)
+      → may_call name ≡ true
+  reaches_only {source} {name} {operands} names foreign it =
+      let each =
+        after_steps source.program names foreign it.steps
+          (at_first source.main _ it.first it.starts.1) in
+      is_next (get_elem? it.threads it.id) (system_call name operands)
+        (λ thread. each_at ThreadKeeps it.threads it.id thread each) it.is_next

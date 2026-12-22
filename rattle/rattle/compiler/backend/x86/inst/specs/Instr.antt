@@ -1,0 +1,398 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Each instruction in the x86 model's syntax. One that has no bytes is `ud2`, or anything.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌
+from Rattle.machine.types use Float, FloatUn, Reg, Vreg, Width
+from Rattle.x64.specs.Operand use
+    Form, addr, at128, at256, byte, cc, distance, encoding, gpr, imm, located, low, lowest, lz,
+    merged, one_lane, packed, rm, scalar, sf, shifted, si, sl, sn, source, ss, stored, su, sw, sz,
+    target, unary, under, unmasked, update, vreg, with_imm, with_reg, word, xm
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.types use
+    AluOp, BitOp, BitsOp, Coding, FloatOp, Inst, Mem-Type as Mem, Op-Type as Op, Rm, ShiftOp,
+    SyncOp, ThreeOp, UnaryOp, WideOp, Xm, vector-FloatLaneOp as FloatLaneOp, vector-Lane as Lane,
+    vector-LaneOp as LaneOp, vector-Long as Long, vector-Mix as Mix, vector-PackedOp as PackedOp,
+    vector-Whole as Whole
+use X86.Base.Bits
+use X86.Base.Size as Z
+from X86.State.Mxcsr use RoundMode
+from X86.State.Regs use Seg, VReg
+from X86.Decode.SimdField use halfAt
+from X86.Syntax.Instr use Instr
+use X86.Syntax.Operand as O
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+
+abbrev pub ud2 : Instr
+ud2 = S.move S.ud2
+
+-- ---- operations
+
+abbrev pub shift_op : ShiftOp → S.ShiftOp
+shift_op ShiftOp.Rol = S.rol
+shift_op ShiftOp.Shl = S.shl
+shift_op ShiftOp.Shr = S.shr
+shift_op ShiftOp.Sar = S.sar
+
+abbrev pub sign : Bool → S.Sign
+sign true = S.signed
+sign false = S.unsigned
+
+abbrev pub doubled : Width → S.Widths
+doubled Width.W8 = S.bw
+doubled Width.W16 = S.wd
+doubled _ = S.dq
+
+abbrev pub fourfold : Width → S.Widths
+fourfold Width.W8 = S.bd
+fourfold _ = S.wq
+
+abbrev pub fp : Float → S.Precision
+fp Float.F32 = S.single
+fp Float.F64 = S.double
+
+abbrev pub fi : Float → S.IeeePrecision
+fi Float.F32 = S.single
+fi Float.F64 = S.double
+
+abbrev pub fq : Float → S.SsePrecision
+fq Float.F32 = S.single
+fq Float.F64 = S.double
+
+abbrev pub other : Float → Float
+other Float.F32 = Float.F64
+other Float.F64 = Float.F32
+
+abbrev pub round_mode : FloatUn → RoundMode
+round_mode FloatUn.Floor = RoundMode.down
+round_mode FloatUn.Ceil = RoundMode.up
+round_mode FloatUn.Trunc = RoundMode.towardZero
+round_mode _ = RoundMode.nearest
+
+abbrev pub round : FloatUn → S.FloatUnaryOp
+round u =
+    S.round (record { places = Bits.ofNat 4 0; mode = some (round_mode u); inexact = S.suppressed })
+
+abbrev pub predicate : FloatLaneOp → S.FloatPredicate
+predicate FloatLaneOp.Eq = record {
+  less = false;
+  equal = true;
+  greater = false;
+  unordered = false;
+  kind = S.quiet;
+}
+predicate FloatLaneOp.Lt = record {
+  less = true;
+  equal = false;
+  greater = false;
+  unordered = false;
+  kind = S.signaling;
+}
+predicate FloatLaneOp.Le = record {
+  less = true;
+  equal = true;
+  greater = false;
+  unordered = false;
+  kind = S.signaling;
+}
+predicate _ = record {
+  less = true;
+  equal = false;
+  greater = true;
+  unordered = true;
+  kind = S.quiet;
+}
+
+-- ---- on general registers
+
+abbrev pub alu : AluOp → (s : Z.Size) → O.TwoOperands s → Instr
+alu AluOp.Add s p = S.arithmetic (S.alu S.add s (update p) S.set)
+alu AluOp.Or s p = S.arithmetic (S.alu S.or s (update p) S.set)
+alu AluOp.And s p = S.arithmetic (S.alu S.and s (update p) S.set)
+alu AluOp.Sub s p = S.arithmetic (S.alu S.sub s (update p) S.set)
+alu AluOp.Xor s p = S.arithmetic (S.alu S.xor s (update p) S.set)
+alu AluOp.Cmp s p = S.arithmetic (S.cmp s p)
+alu AluOp.Adc s p = S.arithmetic (S.withCarry S.adc s (update p))
+alu AluOp.Sbb s p = S.arithmetic (S.withCarry S.sbb s (update p))
+
+abbrev pub on_one : UnaryOp → Width → Rm → Instr
+on_one UnaryOp.Not w p = S.arithmetic (S.not (sz w) (target p))
+on_one UnaryOp.Neg w p = S.arithmetic (S.unary S.neg (sz w) (target p) S.set)
+on_one UnaryOp.Swap w (Rm.Reg r) = S.move (S.bswap (sw w) (gpr r))
+on_one UnaryOp.Swap w (Rm.Mem m) = ud2
+on_one UnaryOp.Inc w p = S.arithmetic (S.unary S.inc (sz w) (target p) S.set)
+on_one UnaryOp.Dec w p = S.arithmetic (S.unary S.dec (sz w) (target p) S.set)
+
+abbrev pub constant : (s : Z.Size) → Reg → ℕ → Instr
+constant s d v = S.move (S.mov s (O.reg (low d) (O.imm (Bits.ofNat (Z.bits s) v))))
+
+abbrev pub sync : SyncOp → Width → Mem → Reg → Instr
+sync SyncOp.Load Width.W8 m r = S.move (S.extend S.unsigned Z.b32 (gpr r) Z.b8 (O.mem (addr m)))
+sync SyncOp.Load Width.W16 m r = S.move (S.extend S.unsigned Z.b32 (gpr r) Z.b16 (O.mem (addr m)))
+sync SyncOp.Load w m r = S.move (S.mov (sz w) (O.reg (low r) (O.mem (addr m))))
+sync SyncOp.Swap w m r = S.exchange (S.xchg (sz w) (O.mem (addr m)) (low r))
+sync SyncOp.Add w m r = S.exchange (S.xadd (sz w) (O.mem O.locked (addr m)) (low r))
+sync SyncOp.CompareSwap w m r = S.exchange (S.cmpxchg (sz w) (O.mem O.locked (addr m)) (low r))
+
+-- ---- on vector registers, in each form
+
+abbrev pub Two : Type 0
+Two = Form → Vreg → Vreg → Xm → Instr
+
+abbrev pub binary : S.PackedOp → Z.Size → Two
+binary o s f d x p = S.simdInt (S.binary o s (O.vec (packed f d x p)))
+
+abbrev pub logic : S.LogicOp → Two
+logic o f d x p = S.simdInt (S.floatLogic o S.single (packed f d x p))
+
+abbrev pub widen : Bool → S.Widths → Form → Vreg → Xm → Instr
+widen s w f d p = S.simdMove (S.widen (sign s) w (unary f d p))
+
+abbrev pub on_lanes : LaneOp → Width → Two
+on_lanes LaneOp.Add w f d x p = binary S.padd (sz w) f d x p
+on_lanes LaneOp.Sub w f d x p = binary S.psub (sz w) f d x p
+on_lanes LaneOp.Mul w f d x p = binary S.pmull (sz w) f d x p
+on_lanes LaneOp.Eq w f d x p = S.simdCompare (S.pcmpeq (sz w) (O.vec (packed f d x p)))
+on_lanes LaneOp.Gt w f d x p = S.simdCompare (S.pcmpgt (sz w) (O.vec (packed f d x p)))
+on_lanes LaneOp.MinSigned w f d x p = binary (S.pmin S.signed) (sz w) f d x p
+on_lanes LaneOp.MaxSigned w f d x p = binary (S.pmax S.signed) (sz w) f d x p
+on_lanes LaneOp.MinUnsigned w f d x p = binary (S.pmin S.unsigned) (sz w) f d x p
+on_lanes LaneOp.MaxUnsigned w f d x p = binary (S.pmax S.unsigned) (sz w) f d x p
+on_lanes LaneOp.UnpackLow w f d x p = S.simdShuffle (S.unpck O.low (lz w) (O.vec (packed f d x p)))
+on_lanes LaneOp.UnpackHigh w f d x p =
+    S.simdShuffle (S.unpck O.high (lz w) (O.vec (packed f d x p)))
+on_lanes LaneOp.AddClamped w f d x p = binary (S.padds S.unsigned) (sz w) f d x p
+on_lanes LaneOp.SubClamped w f d x p = binary (S.psubs S.unsigned) (sz w) f d x p
+on_lanes LaneOp.AddClampedSigned w f d x p = binary (S.padds S.signed) (sz w) f d x p
+on_lanes LaneOp.SubClampedSigned w f d x p = binary (S.psubs S.signed) (sz w) f d x p
+on_lanes LaneOp.Magnitude w f d x p = S.simdInt (S.unary S.pabs (sz w) (O.vec (unary f d p)))
+on_lanes LaneOp.Extend w f d x p = widen true (doubled w) f d p
+
+abbrev pub on_floats : FloatLaneOp → Float → Two
+on_floats FloatLaneOp.Add t f d x p = S.simdFloat (S.packed S.add (fp t) (packed f d x p))
+on_floats FloatLaneOp.Mul t f d x p = S.simdFloat (S.packed S.mul (fp t) (packed f d x p))
+on_floats FloatLaneOp.Sub t f d x p = S.simdFloat (S.packed S.sub (fp t) (packed f d x p))
+on_floats FloatLaneOp.Div t f d x p = S.simdFloat (S.packed S.div (fp t) (packed f d x p))
+on_floats FloatLaneOp.Min t f d x p = S.simdFloat (S.packed S.min (fp t) (packed f d x p))
+on_floats FloatLaneOp.Max t f d x p = S.simdFloat (S.packed S.max (fp t) (packed f d x p))
+on_floats (FloatLaneOp.Of FloatUn.Sqrt) t f d x p = S.simdFloat (S.sqrtPacked (fp t) (unary f d p))
+on_floats (FloatLaneOp.Of u) t f d x p = S.simdMath (S.unaryPacked (round u) (fp t) (unary f d p))
+on_floats o t f d x p = S.simdFloat (S.cmpPacked (predicate o) (fq t) (packed f d x p))
+
+abbrev pub on_packed : PackedOp → Two
+on_packed PackedOp.Andps f d x p = logic S.LogicOp.and f d x p
+on_packed PackedOp.Andnps f d x p = logic S.LogicOp.andn f d x p
+on_packed PackedOp.Orps f d x p = logic S.LogicOp.or f d x p
+on_packed PackedOp.Xorps f d x p = logic S.LogicOp.xor f d x p
+on_packed PackedOp.Packsswb f d x p = S.simdShuffle (S.pack S.signed S.wb (O.vec (packed f d x p)))
+on_packed PackedOp.Packssdw f d x p = S.simdShuffle (S.pack S.signed S.dw (O.vec (packed f d x p)))
+on_packed PackedOp.Packuswb f d x p =
+    S.simdShuffle (S.pack S.unsigned S.wb (O.vec (packed f d x p)))
+on_packed PackedOp.Packusdw f d x p =
+    S.simdShuffle (S.pack S.unsigned S.dw (O.vec (packed f d x p)))
+on_packed PackedOp.Pshufb f d x p = S.simdShuffle (S.pshufb (O.vec (packed f d x p)))
+on_packed PackedOp.Pmulhuw f d x p = binary (S.pmulh S.unsigned) Z.b16 f d x p
+on_packed PackedOp.Pmuludq f d x p = binary (S.pmuldq S.unsigned) Z.b64 f d x p
+on_packed PackedOp.Pmaddwd f d x p = S.simdInt (S.pmadd S.pmaddwd (O.vec (packed f d x p)))
+on_packed PackedOp.Psadbw f d x p = S.simdInt (S.psadbw (O.vec (unmasked f d x p)))
+on_packed PackedOp.Cvtdq2ps f d x p =
+    S.simdConvert (S.packed (S.fromInt S.signed Z.b32 S.single) (unary f d p))
+on_packed PackedOp.Pmulhw f d x p = binary (S.pmulh S.signed) Z.b16 f d x p
+on_packed PackedOp.Cvttps2dq f d x p =
+    S.simdConvert (S.packed (S.toInt S.truncated S.single S.signed Z.b32) (unary f d p))
+on_packed PackedOp.Cvtps2pd f d x p =
+    S.simdConvert (S.packed (S.float S.single S.double) (unary f d p))
+on_packed PackedOp.Cvtpd2ps f d x p =
+    S.simdConvert (S.packed (S.float S.double S.single) (unary f d p))
+on_packed PackedOp.Cvtdq2pd f d x p =
+    S.simdConvert (S.packed (S.fromInt S.signed Z.b32 S.double) (unary f d p))
+on_packed PackedOp.Cvttpd2dq f d x p =
+    S.simdConvert (S.packed (S.toInt S.truncated S.double S.signed Z.b32) (unary f d p))
+on_packed PackedOp.Pmaddubsw f d x p = S.simdInt (S.pmadd S.pmaddubsw (O.vec (packed f d x p)))
+on_packed PackedOp.Pmuldq f d x p = binary (S.pmuldq S.signed) Z.b64 f d x p
+
+abbrev pub shift_all : S.PlainShift → Width → Two
+shift_all o w f d x p = S.simdInt (S.shift o (sw w) (O.vec (packed f d x p)))
+
+abbrev pub whole : Whole → Two
+whole (Whole.Lanes o w) f d x p = on_lanes o w f d x p
+whole (Whole.Floats o t) f d x p = on_floats o t f d x p
+whole (Whole.Packed o) f d x p = on_packed o f d x p
+whole (Whole.Align n) f d x p = S.simdShuffle (S.palignr (O.vec (packed f d x p)) (byte n))
+whole (Whole.ShiftBy o w) f d x p = binary (S.shiftv (shift_op o)) (sz w) f d x p
+whole (Whole.ShiftAll ShiftOp.Rol w) f d x p = ud2
+whole (Whole.ShiftAll ShiftOp.Shl w) f d x p = shift_all S.shl w f d x p
+whole (Whole.ShiftAll ShiftOp.Shr w) f d x p = shift_all S.shr w f d x p
+whole (Whole.ShiftAll ShiftOp.Sar w) f d x p = shift_all S.sar w f d x p
+whole (Whole.Spread w) f d x p = S.simdShuffle (S.vbroadcast (lz w) (unary f d p))
+whole (Whole.Clmul n) f d x p =
+    S.crypto (S.pclmulqdq (unmasked f d x p) (halfAt (byte n) 0) (halfAt (byte n) 4))
+
+abbrev pub move : Form → Vreg → Vreg → Instr
+move f d x = S.simdMove (S.SimdMove.mov O.aligned S.Lane.single (under f) (vreg d) (O.reg (vreg x)))
+
+abbrev pub load : Form → Vreg → Mem → Instr
+load f d m =
+    S.simdMove (S.SimdMove.mov O.unaligned S.Lane.single (under f) (vreg d) (O.mem (addr m)))
+
+abbrev pub store : Form → Mem → Vreg → Instr
+store f m x = S.simdMove (S.movStore O.unaligned S.Lane.single (under f) (addr m) (vreg x))
+
+abbrev pub shift_lanes : ShiftOp → Width → Form → Vreg → Vreg → ℕ → Instr
+shift_lanes o w f d x n = S.simdInt (S.shiftImm (shift_op o) (sw w) (shifted f d x) (byte n))
+
+abbrev pub shuffle : S.ShuffleOp → Form → Vreg → Vreg → ℕ → Instr
+shuffle o f d x n = S.simdShuffle (S.shuffle o (O.vec (unary f d (Xm.Xmm x))) (byte n))
+
+abbrev pub fma_lanes : Float → Two
+fma_lanes t f d x p = S.simdFloat (S.fmaPacked S.fmadd S.o231 (fp t) (packed f d x p))
+
+-- the register that the high half of the last byte names
+abbrev pub named : Vreg → VReg
+named d = Bits.ofNat 5 (Bits.field (byte (d.n % 16 * 16)) 4 4)
+
+abbrev pub by_tops : Two
+by_tops Form.legacy d x p = ud2
+by_tops (Form.vex l) d x p =
+    S.simdShuffle (S.blendv Z.b8 (S.SignBlend.vex l (vreg d) (vreg x) (xm p) (named d)))
+
+abbrev pub mix : Mix → Two
+mix Mix.Singles = fma_lanes Float.F32
+mix Mix.Doubles = fma_lanes Float.F64
+mix Mix.Tops = by_tops
+
+abbrev pub signs : Width → Form → Reg → Vreg → Instr
+signs Width.W8 f d x = S.simdMove (S.pmovmskb (under f) (gpr d) (vreg x))
+signs Width.W16 f d x = ud2
+signs Width.W32 f d x = S.simdMove (S.movmsk Z.b32 (under f) (gpr d) (vreg x))
+signs Width.W64 f d x = S.simdMove (S.movmsk Z.b64 (under f) (gpr d) (vreg x))
+
+abbrev pub broadcast : Width → Form → Vreg → Lane → Instr
+broadcast w f d (Lane.Xmm x) = S.simdShuffle (S.vbroadcast (lz w) (unary f d (Xm.Xmm x)))
+broadcast w f d (Lane.Mem m) = S.simdShuffle (S.vbroadcast (lz w) (unary f d (Xm.Mem m)))
+
+abbrev pub insert : Form → Vreg → Vreg → Vreg → ℕ → Instr
+insert f d x y n = S.simdMove (S.vinsert S.Lane32Up.b64 O.v128 (packed f d x (Xm.Xmm y)) (byte n))
+
+abbrev pub extract : Form → Vreg → Vreg → ℕ → Instr
+extract f d x n = S.simdMove (S.vextract S.Lane32Up.b64 O.v128 (stored f d x) (byte n))
+
+abbrev pub long : Form → Long → Instr
+long f (Long.Vector by d x p) = whole by f d x p
+long f (Long.Load d m) = load f d m
+long f (Long.Store m x) = store f m x
+long f (Long.Move d x) = move f d x
+long f (Long.Shift o w d x n) = shift_lanes o w f d x n
+long f (Long.Pshufd d x n) = shuffle S.pshufd f d x n
+long f (Long.Widen s w d p) = widen s (doubled w) f d p
+long f (Long.Broadcast w d a) = broadcast w f d a
+long f (Long.Grow s u v d x) = widen s (fourfold u) f d (Xm.Xmm x)
+long f (Long.Mix t d x p) = mix t f d x p
+long f (Long.Insert d x y up) = insert f d x y (cond up 1 0)
+long f (Long.Extract d x) = extract f d x 1
+long f (Long.Signs w d x) = signs w f d x
+long f (Long.Vpermq d x n) = shuffle S.vpermq f d x n
+long f (Long.WidenFloats true d p) = on_packed PackedOp.Cvtdq2pd f d d p
+long f (Long.WidenFloats false d p) = on_packed PackedOp.Cvtps2pd f d d p
+
+abbrev pub on_float : FloatOp → Float → O.Scalar O.FloatScalar → Instr
+on_float FloatOp.Add t v = S.simdFloat (S.scalar S.add (fi t) v)
+on_float FloatOp.Mul t v = S.simdFloat (S.scalar S.mul (fi t) v)
+on_float FloatOp.Sub t v = S.simdFloat (S.scalar S.sub (fi t) v)
+on_float FloatOp.Div t v = S.simdFloat (S.scalar S.div (fi t) v)
+on_float (FloatOp.Of FloatUn.Sqrt) t v = S.simdFloat (S.sqrtScalar (fi t) v)
+on_float (FloatOp.Of u) t v = S.simdMath (S.unaryScalar (round u) (fi t) v)
+
+-- ---- all
+
+abbrev pub op_instr : Coding → Op → Instr
+op_instr c (Op.Mov s d p) = S.move (S.mov (ss s) (O.reg (low d) (source p)))
+op_instr c (Op.Const d v) = cond (leb v 0xffff_ffff) (constant Z.b32 d v) (constant Z.b64 d v)
+op_instr c (Op.Store w m r) = S.move (S.mov (sz w) (O.mem (addr m) (O.reg (low r))))
+op_instr c (Op.StoreImm m i) = S.move (S.mov (si i) (O.mem (addr m) (O.imm (imm i))))
+op_instr c (Op.Movzx n d p) = S.move (S.extend S.unsigned Z.b32 (gpr d) (sn n) (rm p))
+op_instr c (Op.Movsx n s d p) = S.move (S.extend S.signed (su s) (gpr d) (sn n) (rm p))
+op_instr c (Op.Movsxd d p) = S.move (S.extend S.signed Z.b64 (gpr d) Z.b32 (rm p))
+op_instr c (Op.Lea s d m) = S.move (S.lea (su s) (gpr d) (addr m))
+op_instr c (Op.Alu o w d p) = alu o (sz w) (O.reg (low d) (source p))
+op_instr c (Op.AluTo o w p r) = alu o (sz w) (with_reg p r)
+op_instr c (Op.AluImm o p i) = alu o (si i) (with_imm p (imm i))
+op_instr c (Op.Test w p r) = S.arithmetic (S.test (sz w) (rm p) (O.reg (low r)))
+op_instr c (Op.Unary o w p) = on_one o w p
+op_instr c (Op.Shift o s p n) =
+    S.shift (S.shift (shift_op o) (ss s) (O.inPlace (rm p)) (O.imm (byte n)) S.set)
+op_instr c (Op.ShiftCl o s p) = S.shift (S.shift (shift_op o) (ss s) (O.inPlace (rm p)) O.cl S.set)
+op_instr c (Op.Imul s d p) = S.arithmetic (S.imul (su s) (O.inPlace (gpr d)) (rm p) S.set)
+op_instr c (Op.ImulImm s d p z) =
+    S.arithmetic (S.imulImm (su s) (gpr d) (rm p) (Bits.zext (Z.bits (ss s)) (word z)) S.set)
+op_instr c (Op.Wide WideOp.Mul s p) = S.arithmetic (S.mul S.unsigned (ss s) (rm p) S.set)
+op_instr c (Op.Wide WideOp.Imul s p) = S.arithmetic (S.mul S.signed (ss s) (rm p) S.set)
+op_instr c (Op.Wide WideOp.Div s p) = S.arithmetic (S.div S.unsigned (ss s) (rm p) S.set)
+op_instr c (Op.Wide WideOp.Idiv s p) = S.arithmetic (S.div S.signed (ss s) (rm p) S.set)
+op_instr c (Op.Cdq s) = S.move (S.cwd (su s))
+op_instr c (Op.Set k p) = S.bitOps (S.setcc (cc k) (rm p))
+op_instr c (Op.Cmov k s d p) = S.move (S.cmovcc (cc k) (su s) (O.inPlace (gpr d)) (rm p))
+op_instr c (Op.FloatLoad t d m) = S.simdMove (S.movScalarLoad (sf t) (one_lane c) (vreg d) (addr m))
+op_instr c (Op.FloatStore t m x) =
+    S.simdMove (S.movScalarStore (sf t) (one_lane c) (addr m) (vreg x))
+op_instr c (Op.Movaps d x) = move (at128 c) d x
+op_instr c (Op.VecLoad d m) = load (at128 c) d m
+op_instr c (Op.VecStore m x) = store (at128 c) m x
+op_instr c (Op.ToXmm s d r) =
+    S.simdMove (S.SimdMove.movFromInt (encoding c) (su s) (vreg d) (O.reg (gpr r)))
+op_instr c (Op.FromXmm s d x) =
+    S.simdMove (S.SimdMove.movToInt (encoding c) (su s) (O.reg (gpr d)) (vreg x))
+op_instr c (Op.FloatArith o t d x p) = on_float o t (scalar c d x p)
+op_instr c (Op.Fma t d x p) = S.simdFloat (S.fmaScalar S.fmadd S.o231 (fi t) (scalar c d x p))
+op_instr c (Op.Ucomis t x p) = S.simdFloat (S.comis S.quiet (fp t) (vreg x) (lowest c p))
+op_instr c (Op.IntToFloat t s d x p) =
+    S.simdConvert (S.fromGpr S.signed (sl s) (fi t) (merged c d x p))
+op_instr c (Op.FloatToInt t s d p) =
+    S.simdConvert (S.toGpr S.truncated (fi t) S.signed (sl s) (gpr d) (lowest c p))
+op_instr c (Op.FloatToFloat t d x p) =
+    S.simdConvert (S.scalar (fi (other t)) (fi t) (scalar c d x p))
+op_instr c (Op.Vector by d x p) = whole by (at128 c) d x p
+op_instr c (Op.ShiftLanes o w d x n) = shift_lanes o w (at128 c) d x n
+op_instr c (Op.Pshufd d x n) = shuffle S.pshufd (at128 c) d x n
+op_instr c (Op.Signs w d x) = signs w (at128 c) d x
+op_instr c (Op.Bits BitsOp.Popcnt s d p) = S.bitOps (S.popcnt (su s) (gpr d) (rm p) S.set)
+op_instr c (Op.Bits BitsOp.Lzcnt s d p) = S.bitOps (S.countZeros O.high (su s) (gpr d) (rm p) S.set)
+op_instr c (Op.Bits BitsOp.Tzcnt s d p) = S.bitOps (S.countZeros O.low (su s) (gpr d) (rm p) S.set)
+op_instr c (Op.Bits BitsOp.Blsi s d p) = S.bitOps (S.bls S.blsi (sl s) (gpr d) (rm p) S.set)
+op_instr c (Op.Bits BitsOp.Blsr s d p) = S.bitOps (S.bls S.blsr (sl s) (gpr d) (rm p) S.set)
+op_instr c (Op.Three ThreeOp.Andn s d p r) = S.bitOps (S.andn (sl s) (gpr d) (gpr r) (rm p) S.set)
+op_instr c (Op.Three ThreeOp.Pdep s d p r) = S.bitOps (S.pdep (sl s) (gpr d) (gpr r) (rm p))
+op_instr c (Op.Three ThreeOp.Pext s d p r) = S.bitOps (S.pext (sl s) (gpr d) (gpr r) (rm p))
+op_instr c (Op.Three ThreeOp.Shlx s d p r) = S.shift (S.shiftx S.shl (sl s) (gpr d) (rm p) (gpr r))
+op_instr c (Op.Three ThreeOp.Shrx s d p r) = S.shift (S.shiftx S.shr (sl s) (gpr d) (rm p) (gpr r))
+op_instr c (Op.Three ThreeOp.Sarx s d p r) = S.shift (S.shiftx S.sar (sl s) (gpr d) (rm p) (gpr r))
+op_instr c (Op.Rorx s d p n) = S.shift (S.rorx (sl s) (gpr d) (rm p) (byte n))
+op_instr c (Op.Mulx s h l p) = S.arithmetic (S.mulx (sl s) (gpr h) (gpr l) (rm p))
+op_instr c (Op.TestImm p i) = S.arithmetic (S.test (si i) (rm p) (O.imm (imm i)))
+op_instr c (Op.Bit BitOp.Test s d r) = S.bitOps (S.bt (su s) (O.reg (low d)) (O.reg (low r)))
+op_instr c (Op.Bit BitOp.Set s d r) =
+    S.bitOps (S.bitModify S.bts (su s) (O.reg (low d)) (O.reg (low r)))
+op_instr c (Op.Bit BitOp.Flip s d r) =
+    S.bitOps (S.bitModify S.btc (su s) (O.reg (low d)) (O.reg (low r)))
+op_instr c (Op.Long o) = long at256 o
+op_instr c (Op.MixLanes t d x p) = mix t (at128 c) d x p
+op_instr c (Op.Prefetch m) = S.cache (S.prefetch S.t0 (addr m))
+
+abbrev pub instr : Inst → Instr
+instr (Inst.Op c o) = op_instr c o
+instr (Inst.Jmp r) = S.branch (S.jmp Z.b64 (word (distance r)))
+instr (Inst.Jcc k r) = S.branch (S.jcc (cc k) Z.b64 (word (distance r)))
+instr (Inst.JmpTo r) = S.branch (S.jmpIndirect S.tracked Z.b64 (O.reg (low r)))
+instr (Inst.Call z) = S.branch (S.call Z.b64 (word z))
+instr (Inst.CallTo r) = S.branch (S.callIndirect S.tracked Z.b64 (O.reg (low r)))
+instr Inst.Ret = S.branch (S.ret Z.b64 (Bits.ofNat 16 0))
+instr (Inst.LeaRip d z) = S.move (S.lea Z.b64 (gpr d) (located Seg.ds O.rip z))
+instr Inst.Ud2 = ud2
+instr Inst.Vzeroupper = S.Instr.state S.vzeroupper
+instr Inst.Pause = S.cache S.pause
+instr (Inst.Sync o w m r) = sync o w m r
+instr (Inst.Push r) = S.stack (S.push Z.b64 (O.reg (low r)))
+instr (Inst.Pop r) = S.stack (S.pop Z.b64 (O.reg (low r)))

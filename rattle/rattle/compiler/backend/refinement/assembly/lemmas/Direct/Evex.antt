@@ -1,0 +1,340 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A form is proved by running the lines of the model's decoder on it.
+--
+-- This is adapted from `View.antt` and `Check.antt` in the optimizing backend's encoder, which has
+-- VEX alone.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.assembly_theory.specs.Lemmas.Direct.Addresses
+from Rattle.assembly_theory.specs.Lemmas.Encodes use is_real, is_real_mem, laid-eq, to_prefix
+from Rattle.assembly_theory.specs.Lemmas.Numbers use is_less, number-lt
+from Rattle.assembly_theory.specs.Translation use to_mem, to_rm
+from Rattle.parts.specs.Lay use lay, lay_tail
+from Rattle.parts.specs.Lemmas.Check use Claim, Holds
+from Rattle.parts.specs.Lemmas.Constants use constant, nothing, u8
+from Rattle.parts.specs.Lemmas.Head use head_ok
+from Rattle.parts.specs.Lemmas.Length use lay-Puts
+from Rattle.parts.specs.Lemmas.ModRm use low_field, middle_field, top_field
+use Rattle.parts.specs.Lemmas.View as Vex
+from Rattle.parts.specs.Spells use Real
+from Rattle.parts.types use Operands, Parts, Trailer
+from Rattle.x64.specs.Needs use Has
+from Rattle.x64.specs.Operand use addr, byte
+from Rattle.x64.specs.Valid use RealRm
+from RattleAssembly.Bytes use
+    Form, Place, Prefix, bit, bytes_of, direct, evex, far_extensions, far_operand_bytes,
+    index_number, indirect, prefix_code, three_fields, vex
+from RattleAssembly.Forms use is_address
+from RattleAssembly.State use Register, Size, number
+from RattleLemmas.Widths use of_bool
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Decoding.Encoded use Encoded, IsReadable, NamesOperand, NamesReg, with_limits
+from RattleX86Decoding.Fields use Immediate, IsEncodedBy, Operand, after_opcode
+from RattleX86Decoding.Heads use IsPlain, head_of_evex, parse_head
+from RattleX86Decoding.Proofs.Evex use parse_evex
+from RattleX86Decoding.Proofs.Simulation use
+    IsReadable-with_limits, decodes_as_encoded, simulate_encoded, simulation
+from RattleX86Decoding.Readers use everywhere, unknown
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use Feature, avx512f
+from X86.Decode.Head use Head, empty
+from X86.Syntax.Instr use Instr
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- How many registers there are of the kind that each operand names.
+pub record Counts : Type 0 where
+  pub first : ℕ
+  pub second : ℕ
+  pub last : ℕ
+
+abbrev pub is_within : ℕ → Place → Bool
+is_within count (direct r) = ltb r count
+is_within count (indirect a) = ltb 0 count && is_address a
+
+abbrev pub are_within : Counts → (r second : ℕ) → Place → Bool
+are_within counts r second place =
+    ltb r counts.first && ltb second counts.second && is_within counts.last place
+
+abbrev pub are_at_most : ℕ → Counts → Bool
+are_at_most n counts = leb counts.first n && leb counts.second n && leb counts.last n
+
+abbrev pub is_readable : Counts → Form → Bool
+is_readable counts (evex _ _ opcode r second mask place last) =
+    (leb 0x100 opcode && ltb opcode 0x400 && ltb mask 16 && ltb (length last) 2)
+    && are_at_most 32 counts
+    && are_within counts r second place
+is_readable counts (vex _ _ _ opcode r second place last) =
+    (leb 0x100 opcode && ltb opcode 0x400 && ltb (length last) 2)
+    && are_at_most 16 counts
+    && are_within counts r second place
+is_readable _ _ = false
+
+-- ## What the decoder sees
+
+abbrev pub index_bit : Place → ℕ
+index_bit (direct r) = r / 16
+index_bit (indirect a) = index_number a.index / 8
+
+abbrev pub base_bit : Place → ℕ
+base_bit (direct r) = r % 16 / 8
+base_bit (indirect a) = number a.base / 8
+
+abbrev pub trailing : List ℕ → Immediate
+trailing [] = constant false 0 0 0
+trailing (n ∷ _) = constant false 8 8 n
+
+abbrev pub trailer : List ℕ → Trailer
+trailer [] = Trailer.None
+trailer (n ∷ _) = Trailer.One n
+
+pub first : ℕ → Place → Byte
+first r (direct other) = byte (three_fields 3 r other)
+first r (indirect a) = Addresses.first r a
+
+pub after : ℕ → Place → List ℕ → List Byte
+after _ (direct _) rest = map byte rest
+after r (indirect a) rest = Addresses.after r a rest
+
+abbrev pub operand : Head → ℕ → Place → Operand
+operand _ _ (direct other) = Operand.in_register other
+operand h r (indirect a) = Operand.in_memory (Addresses.parts r a h) (addr (to_mem a))
+
+index_number-lt : (index : Option (Register × Size)) → index_number index < 16
+index_number-lt none = omega
+index_number-lt (some it) = number-lt it.0
+
+has_bits : (r : ℕ) (place : Place)
+    → is_within 32 place ≡ true
+    → index_bit place < 2
+      × base_bit place < 2
+      × (far_extensions r place ≡ r % 16 / 8 * 4 + index_bit place * 2 + base_bit place)
+has_bits _ (direct _) is_valid = (omega (is_less is_valid), omega, refl)
+has_bits _ (indirect a) _ = (omega (index_number-lt a.index), omega (number-lt a.base), refl)
+
+is_laid : (r : ℕ) (place : Place) (rest : List ℕ)
+    → (map byte (far_operand_bytes r place ++ rest) ≡ first r place ∷ after r place rest)
+      × length (after r place rest) ≤ 5 + length (map byte rest)
+unfolding first after
+is_laid _ (direct _) _ = (refl, omega)
+is_laid r (indirect a) rest = (Addresses.is_laid r a rest, Addresses.is_short r a rest)
+
+is_spelled : (last : List ℕ)
+    → length last < 2
+    → IsEncodedBy (trailing last) (map byte last)
+      × length (map byte last) < 2
+      × (lay_tail (trailer last) [] ≡ last)
+is_spelled [] _ = (nothing, omega, refl)
+is_spelled [ n ] _ = (u8 n, omega, refl)
+is_spelled (_ ∷ _ ∷ _) _long = absurd omega
+
+mod _ (c : CpuModel) (apx : Bool) (features : List Feature) (counts : Counts) (prefix : Prefix)
+    (is_wide : Bool) (opcode r second mask : ℕ) (last : List ℕ) where
+  abbrev pub head : Place → Head
+  head place =
+      head_of_evex (opcode / 256) is_wide (r % 16 / 8 * 8 + r / 16 * 16) (index_bit place * 8)
+        (base_bit place * 8) (second % 16) (second / 16 * 16) (prefix_code prefix) 2 (mask % 8)
+        (eqb (mask / 8) 1) (byte (opcode % 256))
+
+  abbrev pub view : Place → Encoded
+  view place = record {
+    fields = record {
+      cpu = c;
+      has_apx = apx;
+      features = features;
+      head = head place;
+      reg = r;
+      operand = operand (head place) r place;
+      is_reg_low = false;
+      is_operand_low = false;
+      immediate = trailing last;
+      modrm = first r place;
+      after_modrm = after r place last;
+      immediate_bytes = map byte last;
+    };
+    vvvv = second;
+    reg_limit = counts.first;
+    vvvv_limit = counts.second;
+    operand_limit = counts.last;
+    is_never_scaled = true;
+  }
+
+  abbrev CanRead : Place → Type 0
+  CanRead place = is_readable counts (evex prefix is_wide opcode r second mask place last) ≡ true
+
+  is_plain : (place : Place) → IsPlain (head place)
+  unfolding empty
+  is_plain _ = grind_qf
+
+  names : (place : Place)
+      → CanRead place
+      → NamesReg (view place) × NamesOperand (view place) (operand (head place) r place)
+  unfolding first after empty
+  names (direct other) _given =
+      grind_qf (top_field 3 r other omega, middle_field 3 r other, low_field 3 r other)
+  names (indirect a) is_valid =
+      let fields = Addresses.has_fields r a in
+      (grind_qf, (omega only fields.0,
+        λ tuple unused _.
+          Addresses.reads_address r a _ c apx (is_plain (indirect a)) tuple unused last
+            (grind_qf only is_valid) refl refl refl))
+
+  valid : (place : Place) → CanRead place → Has c features → IsReadable (view place)
+  valid place is_valid has = record {
+    features = has;
+    head = is_plain place;
+    vvvv = (omega, grind_qf only is_valid);
+    reg = λ _. (names place is_valid).0;
+    operand = (names place is_valid).1;
+    immediate = (is_spelled last (grind_qf only is_valid)).0;
+  }
+
+  after_head :
+      (place : Place) → after_opcode (view place).fields ≡ first r place ∷ after r place last
+  after_head (direct _) = refl
+  after_head (indirect _) = refl
+
+  reads_head : (place : Place)
+      → CanRead place
+      → CpuModel-has c avx512f ≡ true
+      → parse_head c apx 15 empty
+          (map byte (bytes_of (evex prefix is_wide opcode r second mask place last)))
+        ≡ some (head place, after_opcode (view place).fields)
+  reads_head place is_valid has =
+      let bits = has_bits r place (grind_qf only is_valid) in
+      let same_bit : bit is_wide ≡ of_bool is_wide = grind_qf only in
+      rw (after_head place, bits.2, same_bit, ← (is_laid r place last).0)
+        (parse_evex c apx 14 _ _ (r % 16 / 8) (index_bit place) (base_bit place) (r / 16)
+          (opcode / 256) is_wide (second % 16) (prefix_code prefix) (mask / 8) 2 (second / 16)
+          (mask % 8) has (grind_qf only (is_valid, bits.0, bits.1)) (grind_qf only is_valid)
+          (grind_qf only) (grind_qf only is_valid))
+
+-- ## Checking a form
+
+abbrev pub known : Counts → List ℕ → Vex.Known
+known counts last = record {
+  regMax = counts.first;
+  rmMax = counts.last;
+  vvMax = counts.second;
+  lowReg = false;
+  lowRm = false;
+  constant = trailing last;
+}
+
+abbrev pub vex_parts :
+    Prefix → (is_long is_wide : Bool) (opcode r second : ℕ) → Place → List ℕ → Parts
+vex_parts prefix is_long is_wide opcode r second place last = record {
+  prefix = to_prefix prefix;
+  force_rex = false;
+  rex_w = is_wide;
+  opcode = 0xc000 + opcode;
+  operands = Operands.Vex r second is_long (to_rm place);
+  tail = trailer last;
+}
+
+-- What the decoder reads, and what it should. A form with no opcode claims nothing.
+abbrev pub reading : (opcode : ℕ) → Encoded → Instr → Claim
+reading opcode seen it = elim (eqb opcode 0) [
+  | true ↦ (unknown, unknown)
+  | false ↦ let read = simulate_encoded seen in (read, everywhere it read)
+]
+
+unfoldable pub claim : CpuModel → Bool → List Feature → Counts → Form → Instr → Claim
+claim c apx features counts (evex prefix is_wide opcode r second mask place last) =
+    reading opcode (view c apx features counts prefix is_wide opcode r second mask last place)
+claim c apx features counts (vex prefix is_long is_wide opcode r second place last) =
+    reading opcode (
+      with_limits counts.first counts.second counts.last (
+        Vex.view c apx features (known counts last)
+          (vex_parts prefix is_long is_wide opcode r second place last)))
+claim _ _ _ _ _ = λ _. (unknown, unknown)
+
+unfoldable pub computes : Unit {0}
+unfolding claim simulation
+computes = tt
+
+abbrev pub is_evex : Form → Bool
+is_evex (evex _ _ _ _ _ _ _ _) = true
+is_evex _ = false
+
+length-map : (all : List ℕ) → length (map byte all) ≡ length all
+length-map [] = refl
+length-map (_ ∷ rest) = omega (length-map rest)
+
+pub is_near : (count : ℕ) (place : Place)
+    → leb count 16 && is_within count place ≡ true
+    → (is_real place ≡ true)
+      × RealRm (to_rm place)
+      × Vex.rm_of (Vex.place_rm (to_rm place)) < count
+      × ((k : Immediate) → Vex.Distance (Vex.place_rm (to_rm place)) k)
+is_near _ (direct _) _given = (grind_qf, grind_qf, grind_qf, λ _. tt)
+is_near _ (indirect a) _given = (grind_qf, is_real_mem a grind_qf, grind_qf, λ _. tt)
+
+pub checked : (c : CpuModel) (features : List Feature) (counts : Counts) (form : Form) (it : Instr)
+    → ((apx : Bool) → Holds (claim c apx features counts form it))
+    → is_readable counts form ≡ true
+    → Has c features
+    → (is_evex form ≡ true → CpuModel-has c avx512f ≡ true)
+    → Decodes c (map byte (bytes_of form)) it
+unfolding claim empty
+checked c features counts (evex prefix is_wide opcode r second mask place last) it holds is_valid
+      has has_evex =
+    record {
+      out = λ apx.
+          let has_opcode : eqb opcode 0 ≡ false = grind_qf only is_valid in
+          let laid = is_laid r place last in
+          decodes_as_encoded _
+            (valid c apx features counts prefix is_wide opcode r second mask last place is_valid
+              has)
+            _ it
+            (omega only (ap length laid.0, laid.1, (is_spelled last (grind_qf only is_valid)).1))
+            (reads_head c apx features counts prefix is_wide opcode r second mask last place
+              is_valid (has_evex refl))
+            (rw has_opcode at (holds apx)).out;
+    }
+checked c features counts (vex prefix is_long is_wide opcode r second place last) it holds is_valid
+      has _ =
+    let has_opcode : eqb opcode 0 ≡ false = grind_qf only is_valid in
+    let parts = vex_parts prefix is_long is_wide opcode r second place last in
+    let spelled = is_spelled last (grind_qf only is_valid) in
+    let near = is_near counts.last place (grind_qf only is_valid) in
+    let same : lay parts [] ≡ bytes_of (vex prefix is_long is_wide opcode r second place last) =
+      rw spelled.2 (
+        laid-eq (vex prefix is_long is_wide opcode r second place last)
+          (grind_qf only (is_valid, near.0))) in
+    let real : Real parts.operands = (grind_qf only is_valid, grind_qf only is_valid, near.1) in
+    let knows : Vex.Knows (known counts last) parts = record {
+      bounds = record {
+        reg = grind_qf only is_valid;
+        rm = near.2;
+        vv = grind_qf only is_valid;
+        lowReg = λ never. absurd (cc only never);
+        lowRm = λ never. absurd (cc only never);
+        plain = λ never. absurd (cc only never);
+      };
+      spelt = rw spelled.2 spelled.0;
+      distance = near.3 _;
+    } in
+    subst (λ all. Decodes c (map byte all) it) same
+      (record {
+        out = λ apx.
+            let seen = Vex.view c apx features (known counts last) parts in
+            decodes_as_encoded _
+              (IsReadable-with_limits seen
+                (Vex.valid c apx features (known counts last) parts real knows has) _ _ _
+                (λ _. knows.bounds.reg) knows.bounds.vv (grind_qf only is_valid))
+              _ it (rw length-map (omega only ((lay-Puts parts (grind_qf only)).1 [])))
+              (head_ok c apx parts.prefix false is_wide parts.operands parts.opcode _ real
+                  (grind_qf only is_valid)
+                ∙ ap (λ rest. some (seen.head, rest))
+                    (sym (Vex.view_bytes c apx features (known counts last) parts)))
+              (rw has_opcode at (holds apx)).out;
+      })
+checked _ _ _ _ _ _ never _ _ = absurd (cc only never)

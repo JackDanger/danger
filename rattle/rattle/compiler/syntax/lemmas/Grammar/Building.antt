@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a run of the parser's steps leaves on the stack, even after an error in an earlier item.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.syntax.specs.Ast use Sort
+from Rattle.syntax.specs.Input use Input
+from Rattle.syntax.specs.Internal.Entries use is_spelled
+from Rattle.syntax.specs.Internal.Roles use all_fit, fits, is_literal
+use Rattle.syntax.specs.Internal.Steps as S
+from Rattle.syntax.specs.Internal.Tests use at_literal, at_name
+from Rattle.syntax.specs.Internal.Tree use Role, Shape, Tree, is_of, is_whole
+from Rattle.syntax.specs.Lookahead use Test, at, at_block, holds, same_kind, spelled, ◌or◌
+from Rattle.syntax.types use Bang, DotDot, End, False, Lifetime, Number, Quoted, True, Underscore
+from RattleLanguage.Options use all as list_all, any
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Goal : Type 1
+Goal = (pushed : List Tree) (rest : Input) → Type 0
+
+pub either : {A : Type 0} (P : A → Type 0) (test : Bool) {x y : A}
+    → (test ≡ true → P x)
+    → (test ≡ false → P y)
+    → P (if test then x else y)
+either P true left right = left refl
+either P false left right = right refl
+
+abbrev pub IsOne : List Tree → (Tree → Type 0) → Type 0
+IsOne (only ∷ []) P = P only
+IsOne _ P = true ≡ false
+
+pub the_one : {P : Tree → Type 0} (Q : List Tree → Type 0) (all : List Tree)
+    → IsOne all P
+    → ((only : Tree) → P only → Q [ only ])
+    → Q all
+the_one Q [] one more = absurd cc
+the_one Q (only ∷ []) one more = more only one
+the_one Q (_ ∷ _ ∷ _) one more = absurd cc
+
+pub record Built (base : List Tree) (ok : Goal) (state : S.State) : Type 0 where
+  pub spelled : is_spelled state.rest ≡ true
+  pub pushed : List Tree
+  pub above : state.stack ≡ base ++ pushed
+  pub unless_failed : state.has_failed ≡ false → ok pushed state.rest
+
+abbrev pub built :
+    {base : List Tree} {ok : Goal} {state : S.State} (spelled : is_spelled state.rest ≡ true)
+    (pushed : List Tree)
+    → state.stack ≡ base ++ pushed
+    → (state.has_failed ≡ false → ok pushed state.rest)
+    → Built base ok state
+built spelled pushed above fine = record {
+  spelled = spelled;
+  pushed = pushed;
+  above = above;
+  unless_failed = fine;
+}
+
+pub one_more : {stack : List Tree} (base acc more : List Tree)
+    → stack ≡ base ++ acc
+    → stack ++ more ≡ base ++ (acc ++ more)
+one_more {stack} base acc more same = ap (◌++ more) same ∙ append_assoc base acc more
+
+pub reframe : {stack : List Tree} (base acc : List Tree) {ok outer_ok : Goal} {state : S.State}
+    → stack ≡ base ++ acc
+    → Built stack ok state
+    → ((pushed : List Tree) (rest : Input) → ok pushed rest → outer_ok (acc ++ pushed) rest)
+    → Built base outer_ok state
+reframe base acc {state = state} same it more =
+    built it.spelled (acc ++ it.pushed) (it.above ∙ one_more base acc it.pushed same)
+      λ runs. more it.pushed state.rest (it.unless_failed runs)
+
+-- If `before` holds, a production fails or pushes a tree of these roles. It fails unless `starts` holds.
+pub record Promise : Type 0 where
+  pub role : Role
+  pub also : List Sort
+  pub before : Test
+  pub starts : Test
+
+abbrev pub one : Role → Promise
+one role = record { role = role; also = []; before = holds true; starts = holds true }
+
+abbrev pub implied_sorts : Sort → List Sort
+implied_sorts Sort.path = [ Sort.type, Sort.argument, Sort.pat, Sort.expr, Sort.statement ]
+implied_sorts Sort.type = [ Sort.argument ]
+implied_sorts Sort.expr = [ Sort.statement ]
+implied_sorts Sort.attribute = [ Sort.item ]
+implied_sorts _ = []
+
+abbrev pub one_of : Sort → Promise
+one_of sort = record (one (Role.of sort)) { also = implied_sorts sort }
+
+abbrev pub one_after : Test → Sort → Promise
+one_after test sort = record (one_of sort) { before = test }
+
+abbrev pub one_list : Sort → Promise
+one_list sort = one (Role.list (Role.of sort))
+
+abbrev pub one_block : Promise
+one_block = record (one_list Sort.statement) {
+  also = [ Sort.expr, Sort.statement ];
+  starts = at_block;
+}
+
+abbrev pub Kept : Promise → Input → Goal
+Kept promise text pushed rest = IsOne pushed λ tree.
+    (fits tree promise.role ≡ true)
+    × (list_all (is_of tree) promise.also ≡ true)
+    × (promise.starts text ≡ true)
+    × (is_whole tree ≡ true)
+
+abbrev pub Makes : (S.State → S.State) → Promise → Type 0
+Makes step promise =
+    (state : S.State)
+    → is_spelled state.rest ≡ true
+    → (state.has_failed ≡ false → promise.before state.rest ≡ true)
+    → Built state.stack
+        (λ pushed rest. (state.has_failed ≡ false) × Kept promise state.rest pushed rest)
+        (step state)
+
+abbrev pub promise_of : S.Nested → Promise
+promise_of S.Nested.type = one_of Sort.type
+promise_of S.Nested.trait = one_of Sort.path
+promise_of S.Nested.alternative = one_of Sort.pat
+promise_of S.Nested.block_like = one_of Sort.expr
+promise_of S.Nested.else_block = one_block
+promise_of S.Nested.import = one_of Sort.import
+promise_of S.Nested.item_list = one_list Sort.item
+promise_of (S.Nested.binary lowest _) = one_after (holds (ltb 0 lowest)) Sort.expr
+
+abbrev pub Builds : (S.State → S.State) → (base : List Tree) (before after : Goal) → Type 0
+Builds step base before after =
+    (state : S.State) → Built base before state → Built base after (step state)
+
+pub repeat_builds :
+    (deeper : S.Nested → S.State → S.State) (stop : Test) (rule : S.Rule) (base : List Tree)
+    (Holds : List Tree → Type 0)
+    → Builds
+        (rule deeper)
+        base
+        (λ pushed rest. (stop rest ≡ false) × Holds pushed)
+        (λ pushed _. Holds pushed)
+    → (limit : ℕ)
+    → Builds
+        (S.repeat limit stop rule deeper)
+        base
+        (λ pushed _. Holds pushed)
+        λ pushed _. Holds pushed
+unfolding S.repeat S.failed is_spelled
+repeat_builds deeper stop rule base Holds once zero state it =
+    built refl it.pushed it.above λ (runs : true ≡ false). absurd (cc runs)
+repeat_builds deeper stop rule base Holds once (suc limit) state it =
+    either (Built base λ pushed _. Holds pushed) (stop state.rest) (λ _. it)
+      λ goes.
+        repeat_builds deeper stop rule base Holds once limit (rule deeper state)
+          (once state (built it.spelled it.pushed it.above λ runs. (goes, it.unless_failed runs)))
+
+pub all_fit-push : (all : List Tree) (last : Tree) (role : Role)
+    → all_fit all role ≡ true
+    → fits last role ≡ true
+    → all_fit (all ++ [ last ]) role ≡ true
+all_fit-push [] last role others fit = grind_qf
+all_fit-push (_ ∷ rest) last role others fit = grind_qf (all_fit-push rest last role)
+
+abbrev pub role_of : Shape → Role
+role_of (Shape.syntax sort) = Role.of sort
+role_of _ = Role.word
+
+abbrev pub EndIsNoToken : Type 0
+EndIsNoToken = same_kind End Lifetime || is_literal End ≡ false
+
+pub end_is_no_token : EndIsNoToken
+unfolding same_kind
+end_is_no_token = refl
+
+pub name_is_no_other : (text : Input)
+    → at_name text ≡ true
+    → (at Lifetime or at_literal or at Bang or at Underscore or at DotDot) text ≡ false
+unfolding same_kind
+name_is_no_other text found = grind_qf
+
+pub sign_is_no_other : (text : Input)
+    → (at Bang or at Underscore) text ≡ true
+    → (at Lifetime or at_literal) text ≡ false
+unfolding same_kind
+sign_is_no_other text found = grind_qf
+
+pub end_is_no_other :
+    any (same_kind End) [ Lifetime, Number, Quoted, True, False, Bang, Underscore, DotDot ] ≡ false
+unfolding same_kind
+end_is_no_other = refl

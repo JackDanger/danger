@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps compose, and every table has a meaning.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Handles use Meaning, scalars, value_of
+from Rattle.layout.specs.Internal.Memos use Has, HasMeaning, IsValid
+from Rattle.layout.specs.Internal.Nodes use Explains, Grows, Keeps, Means, first_node
+from Rattle.layout.specs.Internal.Steps use Allows, IsAcyclic, Step, last_part_of, node_value
+from Rattle.layout.specs.Lemmas.Lists use get_with_last
+from Rattle.layout.specs.Lemmas.Loops use at_end
+from Rattle.layout.specs.Sources use Source
+from Rattle.layout.specs.Types.Item use Item
+from Rattle.layout.specs.Types.MemoEntry use Entry
+from Rattle.layout.types use concrete-Node as Node
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from RattleLanguage.Target use x86_64
+use RattleLanguage.Types
+from RattleLanguage.Types use Declarations, a_const, scalar
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
+from RattleLemmas.Proofs.Tests use ltb_of_lt, not-ltb_of_le
+from RattleLists.Cases use same_some
+from RattleLists.Elements use at_front, is_below, or_is
+from native.Bool use ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from native.Nat use le_refl, lt-suc_self, zero-add
+from std.Bool use cond
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub Keeps-stay : (nodes : List Node) → Keeps nodes nodes
+Keeps-stay nodes = record { added = []; is = sym (append-nil nodes) }
+
+pub Keeps-then : {a b c : List Node} → Keeps a b → Keeps b c → Keeps a c
+Keeps-then first second = record {
+  added = first.added ++ second.added;
+  is = second.is ∙ rw (first.is, append_assoc);
+}
+
+mod _ {P : Meaning → Type 0} where
+  pub Grows-stay :
+      {nodes : List Node} → ((m : Meaning) → Explains m nodes → P m) → Grows nodes nodes P
+  Grows-stay holds = record {
+    keeps = Keeps-stay _;
+    at = λ m explains. (explains, holds m explains);
+  }
+
+  pub Grows-then : {Q : Meaning → Type 0} {a b c : List Node}
+      → Grows a b P
+      → Grows b c Q
+      → Grows a c λ m. P m × Q m
+  Grows-then first second = record {
+    keeps = Keeps-then first.keeps second.keeps;
+    at = λ m explains.
+        let later = second.at m explains in
+        let earlier = first.at m later.0 in (earlier.0, (earlier.1, later.1));
+  }
+
+  pub Grows-so : {Q : Meaning → Type 0} {a b : List Node}
+      → Grows a b P
+      → ((m : Meaning) → Explains m a → P m → Q m)
+      → Grows a b Q
+  Grows-so grows follows = record {
+    keeps = grows.keeps;
+    at = λ m explains. let it = grows.at m explains in (it.0, follows m it.0 it.1);
+  }
+
+mod _ {S : Type 0} {source : Source S} {P : Meaning → Type 0} where
+  pub Step-grows :
+      {state : S} {old new : List Node} → Grows old new P → Step source state state old new P
+  Step-grows {state} grows = record {
+    precedes = source.stays state;
+    keeps = grows.keeps;
+    at = λ m _. grows.at m;
+  }
+
+  pub Step-stay : {state : S} {nodes : List Node}
+      → ((m : Meaning) → Explains m nodes → P m)
+      → Step source state state nodes nodes P
+  Step-stay holds = Step-grows (Grows-stay holds)
+
+  pub Step-then : {Q : Meaning → Type 0} {x y z : S} {a b c : List Node}
+      → Step source x y a b P
+      → Step source y z b c Q
+      → Step source x z a c λ m. P m × Q m
+  Step-then {x} {y} {z} first second = record {
+    precedes = source.chains x y z first.precedes second.precedes;
+    keeps = Keeps-then first.keeps second.keeps;
+    at = λ m is_in explains.
+        let later = second.at m is_in explains in
+        let earlier = first.at m (source.remembers y z m.program second.precedes is_in) later.0 in
+        (earlier.0, (earlier.1, later.1));
+  }
+
+  pub Step-so : {Q : Meaning → Type 0} {x y : S} {a b : List Node}
+      → Step source x y a b P
+      → ((m : Meaning) → Explains m a → P m → Q m)
+      → Step source x y a b Q
+  Step-so step follows = record {
+    precedes = step.precedes;
+    keeps = step.keeps;
+    at = λ m is_in explains. let it = step.at m is_in explains in (it.0, follows m it.0 it.1);
+  }
+
+  -- What held of the programs at the start still does.
+  pub Step-knowing : {Q : Declarations → Type 0} {x y : S} {a b : List Node}
+      → ((program : Declarations) → source.is_in x program → Q program)
+      → Step source x y a b P
+      → Step source x y a b λ m. Q m.program × P m
+  Step-knowing {x} {y} known step = record {
+    precedes = step.precedes;
+    keeps = step.keeps;
+    at = λ m is_in explains.
+        let it = step.at m is_in explains in
+        (it.0, (known m.program (source.remembers x y m.program step.precedes is_in), it.1));
+  }
+
+mod _ {S R : Type 0} {source : Source S} {target : R → Item} {y z : S} {b c : List Node}
+    {memo : List Entry} {shared : List R} where
+  unfoldable pub meant_before : {P : Meaning → Type 0}
+      → Step source y z b c P
+      → HasMeaning source target z c memo shared
+      → HasMeaning source target y b memo shared
+  meant_before step it = record {
+    meaning = it.meaning;
+    is_in = source.remembers y z it.meaning.program step.precedes it.is_in;
+    explains = (step.at it.meaning it.is_in it.explains).0;
+    valid = it.valid;
+  }
+
+  pub meant_after :
+      {P Q : Meaning → Type 0} {x : S} {a : List Node} {later : List Entry} {more : List R}
+      → Step source x y a b (λ m. IsValid target m memo shared → IsValid target m later more × P m)
+      → Step source y z b c Q
+      → HasMeaning source target z c memo shared
+      → HasMeaning source target z c later more
+  unfolding meant_before
+  meant_after first second it =
+      let between = meant_before second it in
+      record {
+        meaning = it.meaning;
+        is_in = it.is_in;
+        explains = it.explains;
+        valid = ((first.at it.meaning between.is_in between.explains).1 it.valid).0;
+      }
+
+pub still_allows : {S : Type 0} (source : Source S) {before after : S} {depth : ℕ} (less : ℕ)
+    → Allows source before depth
+    → source.precedes before after × (less ≤ depth)
+    → Allows source after less
+still_allows source {before} {after} _ (small, allowed) (precedes, fewer) =
+    (omega only (small, fewer),
+      λ program is_in.
+        omega only (allowed program (source.remembers before after program precedes is_in), fewer))
+
+mod _ {S : Type 0} (source : Source S) (before after : S) (nodes : List Node) where
+  pub Step-read : (id : ℕ) (item : Item)
+      → source.precedes before after
+      → ((program : Declarations) → source.is_in after program → (item.id ≡ id) × Has program item)
+      → Step source before after nodes nodes λ m. (item.id ≡ id) × Has m.program item
+  Step-read _ _ precedes has = record {
+    precedes = precedes;
+    keeps = Keeps-stay nodes;
+    at = λ m is_in explains. (explains, has m.program is_in);
+  }
+
+pub Step-miss :
+    {S : Type 0} {source : Source S} {P : Meaning → Type 0} {before after : S} {nodes : List Node}
+    → source.precedes before after
+    → ((m : Meaning) → P m)
+    → Step source before after nodes nodes P
+Step-miss precedes holds = record {
+  precedes = precedes;
+  keeps = Keeps-stay _;
+  at = λ m _ explains. (explains, holds m);
+}
+
+pub Grows-push : (nodes : List Node) (node : Node) (index : ℕ)
+    → index ≡ length nodes + first_node
+    → Grows nodes (nodes ++ [ node ]) λ m. Means m index node
+Grows-push nodes node index is_last = record {
+  keeps = record { added = [ node ]; is = refl };
+  at = λ m explains.
+      (record {
+        at = λ position other found.
+            explains.at position other (
+              at_front nodes [ node ] position (is_below nodes position {a = other} found) ∙ found);
+      },
+        rw is_last
+          (explains.at (length nodes) node (get_elem?-push nodes node (length nodes) refl)));
+}
+
+pub IsAcyclic-push : (nodes : List Node) (node : Node)
+    → IsAcyclic nodes
+    → last_part_of node < length nodes + first_node
+    → IsAcyclic (nodes ++ [ node ])
+IsAcyclic-push nodes node acyclic earlier position other found =
+    elim (get_with_last nodes node other position found) [
+      | inl old ↦ acyclic position other old
+      | inr (at_end, same) ↦ rw (same, at_end) earlier
+    ]
+
+pub value_of_node : (m : Meaning) (index : ℕ) (node : Node) (value : Types.Concrete)
+    → Means m index node
+    → node_value m node ≡ some value
+    → value ≡ m.values index
+value_of_node m index (Node.Unknown _) value means is = cc
+value_of_node m index _ value means is = cc
+
+-- ---- Scalars
+
+pub scalar_is_low : (index : ℕ) (ty : Ty) → get_elem? scalars index ≡ Some ty → index < first_node
+scalar_is_low = λ k' x'. is_below scalars k' {a = x'}
+
+pub low_is_scalar : (m : Meaning) (index : ℕ)
+    → index < first_node
+    → m.values index ≡ scalar (ty_of (get_or scalars index Ty.Unit))
+low_is_scalar m index low =
+    m.at_scalars index _ (get_elem?-eq-get_or scalars Ty.Unit {n = index} low)
+
+-- ---- Building a meaning, one node at a time
+
+abbrev value_for : Meaning → Node → Types.Concrete
+value_for m node = elim (node_value m node) [ some value ↦ value | none ↦ a_const 0 ]
+
+abbrev list_for : Meaning → Node → List Types.Concrete
+list_for m (Node.Argument list last) = m.lists list ++ [ value_of m last ]
+list_for _ _ = []
+
+record Extends (count : ℕ) (old new : Meaning) : Type 0 where
+  program : new.program ≡ old.program
+  unknowns : (term : ℕ) → new.unknowns term ≡ old.unknowns term
+  values : (index : ℕ) → index < count → new.values index ≡ old.values index
+  lists : (index : ℕ) → index < count → new.lists index ≡ old.lists index
+
+means_by_parts : (old new : Meaning) (index : ℕ) (node : Node)
+    → Extends index old new
+    → last_part_of node < index
+    → new.values index ≡ value_for old node
+    → new.lists index ≡ list_for old node
+    → Means new index node
+means_by_parts _ _ _ (Node.Unknown term) same _ value _ = cc (same.unknowns term)
+means_by_parts _ _ _ (Node.Array element _) same earlier value _ =
+    cc (same.values element.index earlier)
+means_by_parts _ _ _ (Node.Simd lane _) same earlier value _ = cc (same.values lane.index earlier)
+means_by_parts _ _ _ (Node.MaybeUninit inner) same earlier value _ =
+    cc (same.values inner.index earlier)
+means_by_parts _ _ _ (Node.Instance list _) same earlier value _ =
+    rw (same.lists list earlier) value
+means_by_parts _ _ _ (Node.Const _) _ _ value _ = value
+means_by_parts _ _ _ (Node.Witness list _) same earlier value _ = rw (same.lists list earlier) value
+means_by_parts _ _ _ (Node.Argument list last) same earlier _ is =
+    rw (same.lists list omega, same.values last.index omega) is
+
+define : (m : Meaning) (index : ℕ) (value : Types.Concrete) (list : List Types.Concrete)
+    → first_node ≤ index
+    → (new : Meaning) × Extends index m new × (new.values index ≡ value) × (new.lists index ≡ list)
+define m index value list high =
+    let new : Meaning = record m {
+      values = λ other. cond (ltb other index) (m.values other) value;
+      lists = λ other. cond (ltb other index) (m.lists other) list;
+      at_scalars = λ other ty found.
+          rw (ltb_of_lt other index (omega (scalar_is_low other ty found)))
+            (m.at_scalars other ty found);
+      at_no_arguments = rw (ltb_of_lt 0 index omega) m.at_no_arguments;
+    } in
+    (new,
+      record {
+        program = refl;
+        unknowns = λ _. refl;
+        values = λ other low. rw (ltb_of_lt other index low);
+        lists = λ other low. rw (ltb_of_lt other index low);
+      },
+      rw (not-ltb_of_le index index omega), rw (not-ltb_of_le index index omega))
+
+explain_from : (nodes : List Node) (start : ℕ) (m : Meaning)
+    → first_node ≤ start
+    → ((position : ℕ) (node : Node)
+        → get_elem? nodes position ≡ Some node
+        → last_part_of node < position + start)
+    → (new : Meaning) × Extends start m new
+      × ((position : ℕ) (node : Node)
+          → get_elem? nodes position ≡ Some node
+          → Means new (position + start) node)
+explain_from [] start m _ _ = (m,
+    record { program = refl; unknowns = λ _. refl; values = λ _ _. refl; lists = λ _ _. refl },
+    λ _ _ found. absurd cc)
+explain_from (first ∷ rest) start m high acyclic =
+    let next = define m start (value_for m first) (list_for m first) high in
+    let last =
+      explain_from rest (suc start) next.0 (omega only high)
+        λ position node found. omega only (acyclic (suc position) node found) in
+    let extends : Extends start m last.0 = record {
+      program = last.1.program ∙ next.1.program;
+      unknowns = λ term. last.1.unknowns term ∙ next.1.unknowns term;
+      values = λ index low. last.1.values index (omega only low) ∙ next.1.values index low;
+      lists = λ index low. last.1.lists index (omega only low) ∙ next.1.lists index low;
+    } in
+    (last.0, extends,
+      elim [
+        | zero ↦ λ node found.
+            rw (zero-add, ← same_some {a = first} {b = node} found)
+              (means_by_parts m last.0 start first extends (omega only (acyclic 0 first refl))
+                (last.1.values start (lt-suc_self start) ∙ next.2)
+                (last.1.lists start (lt-suc_self start) ∙ next.3))
+        | suc position ↦ λ node found.
+            let same : suc position + start ≡ position + suc start = omega only high in
+            rw same (last.2 position node found)
+      ])
+
+pub has_meaning : (nodes : List Node)
+    → IsAcyclic nodes
+    → (program : Declarations) → program.target ≡ x86_64
+    → (unknowns : ℕ → Types.Concrete)
+    → (m : Meaning) × (m.program ≡ program)
+      × Explains m nodes
+      × ((term : ℕ) → m.unknowns term ≡ unknowns term)
+has_meaning nodes acyclic program is_x86_64 unknowns =
+    let start : Meaning = record {
+      program = program;
+      is_x86_64 = is_x86_64;
+      values = λ index. scalar (ty_of (get_or scalars index Ty.Unit));
+      lists = λ _. [];
+      unknowns = unknowns;
+      at_scalars = λ index ty found.
+          ap (λ own. Types.Concrete.scalar (ty_of own))
+            (or_is scalars index Ty.Unit {a = ty} found);
+      at_no_arguments = refl;
+    } in
+    let it = explain_from nodes first_node start (le_refl first_node) acyclic in
+    (it.0, it.1.program, record { at = it.2 }, it.1.unknowns)

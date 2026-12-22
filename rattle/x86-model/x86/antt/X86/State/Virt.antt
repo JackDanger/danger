@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A host runs a guest under a control structure in memory: Intel's VMCS or AMD's VMCB. It holds
+-- the guest's registers and lists the events that return to the host, which are called exits.
+-- SDM 3C 26 and 27, APM 2 15.5.
+use X86.Base.Address.{ByteUpdate, Bytes, Bytes-loc, PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqList, eqNat, eqPair, false, none, true,
+  if◌then◌else◌, ◌!=◌, ◌&&◌, ◌+◌, ◌==◌, ◌∷◌,
+}
+use X86.State.GuestSpace.{GuestSpace, blank as GuestSpace-blank}
+use X86.State.SvmExit.{SvmExit}
+use X86.State.SvmState.{AvicPages, SvmGuest, Vmcb}
+use X86.State.VmxExit.{VmxExit}
+use X86.State.VmxState.{VmxGuest, VmxRoot}
+
+pub data VirtMode : Type 0 where
+  -- Neither a guest nor in VMX operation. An AMD host is bare.
+  bare : VirtMode
+  vmxRoot : (x : VmxRoot) → VirtMode
+  vmxGuest : (g : VmxGuest) → VirtMode
+  -- A failed exit stops the processor until a reset. SDM 3C 30.7.
+  vmxAborted : VirtMode
+  svmGuest : (g : SvmGuest) → VirtMode
+
+-- Memory within one page that software must leave alone for now: an active VMCS, the VMXON
+-- region, AMD's host save area, or a VMCB, bitmap, list, log or virtual APIC register in use.
+pub record Lease : Type 0 where
+  pub start : PAddr
+  pub size : Nat
+  -- The processor may write anything there.
+  pub occupied : Bool
+  -- Some of the bytes, as the processor last saw them.
+  pub seen : Bytes
+
+unfoldable pub Lease-admits : (x : Lease) (a : PAddr) → Bool
+Lease-admits x a = x.occupied && x.start ≤ᵇ a && a <ᵇ x.start + x.size
+
+unfoldable pub Lease-afterWrite : (x : Lease) (y : ByteUpdate) → Lease
+Lease-afterWrite x y = if Lease-admits x y.addr then record x { seen = [ (y.addr, y.new) ] } else x
+
+unfoldable pub Lease-brokenBy : (x : Lease) (bytes : Bytes) → Bool
+Lease-brokenBy x bytes = Bytes-loc x.seen == Bytes-loc bytes && x.seen != bytes
+
+-- What a host adds to the FRED frame of an event that it injects. SDM 3C 29.6.1.
+pub record InjectedData : Type 0 where
+  pub «data» : Bits 64
+  pub nestedException : Bool
+
+pub record Virt : Type 0 where
+  pub mode : VirtMode
+  -- AMD's global interrupt flag.
+  pub gif : Bool
+  pub leases : List Lease
+  -- Each VMCB as its last exit under each ASID left it, latest first. INIT on the host keeps
+  -- them. APM 2 15.15.
+  pub vmcbCache : List (PAddr × Vmcb)
+  -- The virtual processors entered since their guest was last flushed. INIT keeps them.
+  pub entered : List AvicPages
+  -- The processor tried to enter a guest before the run began. An entry under EPT, or any on AMD,
+  -- is stuck until it has flushed all that it cached from second tables and, on AMD, has been told
+  -- the address of the save area again. INIT keeps these.
+  pub pastUnknown : Bool
+  pub saveAreaUnknown : Bool
+  pub injected : Option InjectedData
+  -- AMD's records of the last branch and the one before an interrupt, as far as known.
+  pub branches : List (Bits 64)
+  -- The address space, in a guest.
+  pub space : GuestSpace
+
+unfoldable pub initial : Virt
+initial = record {
+  mode = bare;
+  gif = true;
+  leases = [];
+  vmcbCache = [];
+  entered = [];
+  pastUnknown = false;
+  saveAreaUnknown = false;
+  injected = none;
+  branches = [];
+  space = GuestSpace-blank;
+}
+
+unfoldable pub isBare : (v : Virt) → Bool
+isBare v = elim v.mode [ bare ↦ true | _ ↦ false ]
+
+unfoldable pub inSvmGuest : (v : Virt) → Bool
+inSvmGuest v = elim v.mode [ svmGuest _ ↦ true | _ ↦ false ]
+
+unfoldable pub inVmxGuest : (v : Virt) → Bool
+inVmxGuest v = elim v.mode [ vmxGuest _ ↦ true | _ ↦ false ]
+
+unfoldable pub inGuest : (v : Virt) → Bool
+inGuest v = elim v.mode [ vmxGuest _ ↦ true | svmGuest _ ↦ true | _ ↦ false ]
+
+unfoldable pub afterInit : (v : Virt) → Virt
+afterInit v = record initial {
+  vmcbCache = if inGuest v then [] else v.vmcbCache;
+  entered = v.entered;
+  pastUnknown = v.pastUnknown;
+  saveAreaUnknown = v.saveAreaUnknown;
+}
+
+pub data VmExit : Type 0 where
+  vmx : (x : VmxExit) → VmExit
+  svm : (x : SvmExit) → VmExit

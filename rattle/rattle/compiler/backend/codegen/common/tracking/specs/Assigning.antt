@@ -1,0 +1,210 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Assignments that read or write an open local.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, LiesIn, Run, Scope, Shows, lending, size_of, this, types
+from Rattle.o3_tracking.specs.Operands use image_of, operand_size, operand_type
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, Loan, Loans, Source
+from Rattle.o3_tracking.specs.Shared.Open use IsAddress, IsDraft, IsRoom, Settles, room_loan
+from Rattle.o3_tracking.specs.Statements use Facts
+from Rattle.o3_tracking.specs.Within use Lasts, Taken
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use type_size, word_bytes
+from Rattle.x64_refinement.specs.Internal.Shapes use
+    count_variants, field_at, tag_bytes, tag_for, untagged_variant
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Expressions use read, update
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Information use BytesBelow
+from RattleLanguage.Syntax use Local, Operand, Ty, copy
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, byte, no_provenance, uninit
+from RattleMachine.Thread use Computation
+from RattleTables.Table use IsIn
+from native.List use get_elem?
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ## Taking a value from where it lies
+
+mod _ (it : Run) where
+  pub record Offers (known : Known) (now : MirState) (image : Mir.Bytes) (size : ℕ)
+      (source : Source) (is_whole : Bool) (start : ℕ) : Type 0 where
+    pub is_word : start < 2 ^ 64
+    pub lies : LiesIn it now start size is_whole source
+    pub stands : (regs : Regs) (bytes : Bytes)
+        → Shows it known now regs bytes
+        → (i : ℕ) → i < size
+        → Stands (this it) now (image i) (bytes (start + i))
+
+  -- The code ends the statement that gives the target this value.
+  abbrev pub Assigns :
+      Scope
+      → Taken
+      → (from to : Code) → Known
+      → MirState
+      → Computation
+      → (Given : Facts) → Local
+      → Value
+      → (after : Loans) → Type 1
+  Assigns scope taken from to known now tree Given target value after =
+      Settles it scope taken from to known now tree Given
+        (λ next. (next.locals ≡ update known.locals target value) × (next.loans ≡ after)) λ _. Unit
+
+  -- The loan's local takes the value that is offered at this address.
+  abbrev pub Takes : Scope → Taken → (from to : Code) → Loan → Addr → (after : Loans) → Type 1
+  Takes scope taken from to loan place after =
+      (known : Known) (now : MirState) (tree : Computation) (value : Value) (ty : Ty)
+      (image : Mir.Bytes) (start : ℕ)
+      → IsSettled it scope known now
+      → get_elem? (types it) loan.local ≡ some ty
+      → has_type it.context value ty ≡ true
+      → IsImage it.context.declarations value image
+      → Offers known now image (size_of it loan.local) loan.source loan.is_whole start
+      → Assigns scope taken from to known now tree (IsAddress it place start) loan.local value after
+
+-- The target gets the operand's bytes, which may be read as another type.
+abbrev pub CopiesFrom :
+    Run → Scope → Taken → (from to : Code) → Local → Operand → (after : Loans) → Type 1
+CopiesFrom it scope taken from to target source after =
+    (known : Known) (now : MirState) (tree : Computation) (value result : Value) (ty : Ty)
+    (image : Mir.Bytes)
+    → IsSettled it scope known now
+    → read it.context known.locals source ≡ some value
+    → get_elem? (types it) target ≡ some ty
+    → has_type it.context result ty ≡ true
+    → IsImage it.context.declarations result image
+    → operand_size it source ≡ size_of it target
+    → BytesBelow (operand_size it source) image (image_of it.context known source)
+    → Assigns it scope taken from to known now tree (λ _ _. Unit) target result after
+
+abbrev pub passed_to : Loan → Local → (is_whole : Bool) → Loan
+passed_to loan local is_whole = record { local = local; source = loan.source; is_whole = is_whole }
+
+pub record IsPart (it : Run) (known : Known) (source : Operand) (variant index : ℕ) (target : Local)
+    (image : Mir.Bytes) : Type 0 where
+  pub whole : Value
+  pub ty : Concrete
+  pub field : Concrete
+  pub offset : ℕ
+  pub is_read : read it.context known.locals source ≡ some whole
+  pub is_local : (local : Local) × (source ≡ copy local) × ¬ (local ≡ target)
+  pub has_type : concrete it.context (operand_type (types it) source) ≡ some ty
+  pub is_at : field_at it.context.declarations ty variant index ≡ some (offset, field)
+  pub has_size : type_size it.context.declarations field ≡ size_of it target
+  pub is_inside : offset + size_of it target ≤ operand_size it source
+  pub is_part :
+      (i : ℕ) → i < size_of it target → image_of it.context known source (offset + i) ≡ image i
+
+-- ## Building a value in a room
+
+abbrev pub AreBeside : (old new : Loans) (target : Local) → Type 0
+AreBeside old new target = (loan : Loan) → IsIn loan new → IsIn loan old × ¬ (loan.local ≡ target)
+
+-- What the code sets out to build, and what was known before.
+pub record Draft : Type 0 where
+  pub origin : Known
+  pub target : Local
+  pub start : ℕ
+  pub within : Source
+  pub whole : Mir.Bytes
+
+abbrev pub IsGood : (whole partial : Mir.Bytes) (offset : ℕ) → Type 0
+IsGood whole partial offset = (whole offset ≡ uninit) ⊎ (partial offset ≡ whole offset)
+
+pub record IsBuilding (run : Run) (it : Draft) (static : Loans) (IsDone : (offset : ℕ) → Type 0)
+    (known : Known) : Type 0 where
+  pub is_room : IsRoom run it.target it.start it.within
+  pub is_draft : IsDraft known (room_loan it.target it.within) it.start
+  pub among : AreAmong static known.loans
+  pub are_others : (loan : Loan) → IsIn loan static → ¬ (loan.local ≡ it.target)
+  pub others : (local : Local)
+      → ¬ (local ≡ it.target)
+      → (known.locals local ≡ it.origin.locals local)
+        × (known.images local ≡ it.origin.images local)
+  pub good : (offset : ℕ) → IsDone offset → IsGood it.whole (known.images it.target) offset
+
+abbrev pub OrIn : (IsDone : ℕ → Type 0) (start size offset : ℕ) → Type 0
+OrIn IsDone start size offset = IsDone offset ⊎ (in_range (range start size) offset ≡ true)
+
+mod _ (it : Run) (draft : Draft) (Kept : MirState → Facts) where
+  -- The code builds on, and what follows ends the statement.
+  pub record Proceeds (taken more : Taken) (from to : Code) (before after : Loans)
+      (WasDone IsDone : ℕ → Type 0) : Type 1 where
+    pub proceeds :
+        (scope : Scope) (known : Known) (now : MirState) (tree : Computation) (end : Code)
+        (IsNext : Known → Type 0)
+        → scope.owned draft.target ≡ none
+        → Lasts it scope taken Kept
+        → IsSettled it scope known now
+        → IsBuilding it draft before WasDone known
+        → ((next : Known) (later : MirState)
+            → IsSettled it (lending scope next.loans) next later
+            → IsBuilding it draft after IsDone next
+            → Settles it
+                (lending scope next.loans)
+                more to end next later tree
+                (Kept later)
+                IsNext
+                λ _. Unit)
+        → Settles it scope taken from end known now tree (Kept now) IsNext λ _. Unit
+
+mod _ (it : Run) (origin : Known) (target : Local) (whole : Mir.Bytes) (ty : Concrete)
+    (variant : ℕ) where
+  pub record IsSource (index : ℕ) (source : Operand) : Type 0 where
+    pub value : Value
+    pub offset : ℕ
+    pub field : Concrete
+    pub is_read : read it.context origin.locals source ≡ some value
+    pub is_other : ¬ (source ≡ copy target)
+    pub is_at : field_at it.context.declarations ty variant index ≡ some (offset, field)
+    pub is_inside : offset + operand_size it source ≤ size_of it target
+    pub fits : (i : ℕ)
+        → i < operand_size it source
+        → (whole (offset + i) ≡ uninit) ⊎ (whole (offset + i) ≡ image_of it.context origin source i)
+
+  pub record IsInField (sources : List Operand) (Chosen : (index : ℕ) → Type 0) (at : ℕ)
+      : Type 0 where
+    pub index : ℕ
+    pub source : Operand
+    pub offset : ℕ
+    pub field : Concrete
+    pub is_chosen : Chosen index
+    pub is_source : get_elem? sources index ≡ some source
+    pub is_at : field_at it.context.declarations ty variant index ≡ some (offset, field)
+    pub is_inside : in_range (range offset (operand_size it source)) at ≡ true
+
+  abbrev pub IsInTag : (at : ℕ) → Type 0
+  IsInTag at =
+      (is_some (tag_for it.context.declarations ty variant) ≡ true)
+      × (in_range (tag_bytes it.context.declarations ty) at ≡ true)
+
+  pub record IsAssembly (sources : List Operand) : Type 0 where
+    pub is_variant : variant < count_variants it.context.declarations ty
+    pub unless_tagged :
+        tag_for it.context.declarations ty variant ≡ none
+        → untagged_variant it.context.declarations ty ≡ some variant
+    pub each : (index : ℕ) (source : Operand)
+        → get_elem? sources index ≡ some source
+        → IsSource index source
+    pub tag_is_inside : end_of (tag_bytes it.context.declarations ty) ≤ size_of it target
+    pub tag_fits : (number i : ℕ)
+        → tag_for it.context.declarations ty variant ≡ some number
+        → i < (tag_bytes it.context.declarations ty).size
+        → let at = (tag_bytes it.context.declarations ty).start + i in
+          (whole at ≡ uninit) ⊎ (whole at ≡ byte (word_bytes number i) no_provenance)
+    pub is_covered : (at : ℕ) → (whole at ≡ uninit) ⊎ IsInField sources (λ _. Unit) at ⊎ IsInTag at

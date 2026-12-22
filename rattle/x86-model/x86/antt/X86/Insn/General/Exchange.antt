@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Exchange, compare-and-exchange and atomic updates.
+use X86.Arith.Scalar.{Cond-holds, addFlags, compareFlags}
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{
+  Size, Size32Up, Size32Up-bytes, Size32Up-size, bits as Size-bits, bytes as Size-bytes, eqSize,
+  eqSize32Up,
+}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Init.{[], addBits, addNat, eqBits, !◌, if◌then◌else◌, ◌!=◌, ◌+◌, ◌==◌, ◌∷◌}
+use X86.Insn.ReadWrite.{
+  RegMem-rmwDest, RmwDest-flagsFirst, RmwDest-modify, locateMem, memFlagsFirst, modifyMem, readGpr,
+  readGprPair, readReg, requireAligned, writeGpr, writeGprPair, writeReg,
+}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Sem.Registers.{setFlag, setFlags}
+use X86.Sem.Sem.{
+  Sem, anyOf, cpu, pure, raise, regs, stuck, void, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flag}
+use X86.State.Interrupt.{ErrorCode-zero, Exception}
+use X86.State.Regs.Gpr.{rax, rbx, rcx, rdx}
+use X86.State.Translation.{AccessKind}
+use X86.Syntax.General.{Exchange}
+use X86.Syntax.General.Exchange.{cmpccxadd, cmpxchg, cmpxchg8b16b, rao, xadd, xchg}
+use X86.Syntax.Operand.{Address, Cond, Lock, RmwDest}
+use X86.Syntax.Operand.RmwDest.{mem, reg}
+
+-- A failed compare writes memory back, but usually leaves a register alone.
+unfoldable pub compareExchange : {size : Size} (expected new : Bits (Size-bits size))
+    → RmwDest size
+    → Sem (Bits (Size-bits size))
+compareExchange expected new (mem lock a) =
+    modifyMem lock a λ old. if old == expected then new else old
+compareExchange {size} expected new (reg r) = do
+  old ← readReg r
+  if old == expected
+      then writeReg r new
+      else do whenShownIf Choice.failedCmpxchgWrites (size == Size.b32) (writeReg r old)
+  pure old
+
+-- Without the feature, APM 3 CMPXCHG16B raises #UD and SDM 2 #GP.
+unfoldable pub requireCmpxchg16b : (a : Address) → Sem Unit
+requireCmpxchg16b a = do
+  when (! CpuModel-has (← cpu) Feature.cmpxchg16b)
+      do raise (← anyOf Exception.invalidOpcode [ Exception.generalProtection ErrorCode-zero ])
+  requireAligned a 16
+
+-- Returns the old value.
+unfoldable pub compareAdd :
+    (cond : Cond) (size : Size) (dst : Address) (b addend : Bits (Size-bits size))
+    → Sem (Bits (Size-bits size))
+compareAdd cond size dst b addend = do
+  let flags = (← regs).flags
+  whenShown Choice.cmpccxaddAligned (requireAligned dst (Size-bytes size))
+  modifyMem Lock.locked dst λ a. if Cond-holds (compareFlags a b flags) cond then a + addend else a
+
+unfoldable pub run : Exchange → Sem Unit
+run (xchg _ left right) = do
+  b ← readReg right
+  -- XCHG with a memory operand is always locked.
+  writeReg right (← RmwDest-modify (RegMem-rmwDest Lock.locked left) λ _. b)
+run (xadd _ (reg dst) src) = do
+  a ← readReg dst
+  b ← readReg src
+  writeReg src a
+  writeReg dst (a + b)
+  setFlags (addFlags a b (a + b))
+run (xadd _ (mem lock dst) src) = do
+  b ← readReg src
+  memFlagsFirst dst (λ a. setFlags (addFlags a b (a + b))) lock
+  a ← modifyMem lock dst λ a. a + b
+  writeReg src a
+  setFlags (addFlags a b (a + b))
+run (cmpxchg size dst src) = do
+  expected ← readGpr size rax
+  RmwDest-flagsFirst (λ old. setFlags (compareFlags expected old)) dst
+  old ← compareExchange expected (← readReg src) dst
+  when (old != expected) (writeGpr size rax old)
+  setFlags (compareFlags expected old)
+run (cmpxchg8b16b size lock dst) = do
+  expected ← readGprPair (Size32Up-size size) rdx rax
+  new ← readGprPair (Size32Up-size size) rcx rbx
+  when (size == Size32Up.b64) (requireCmpxchg16b dst)
+  memFlagsFirst dst (λ old. setFlag Flag.zf (old == expected)) lock
+  old ← modifyMem lock dst λ old. if old == expected then new else old
+  when (old != expected) (writeGprPair (Size32Up-size size) rdx rax old)
+  setFlag Flag.zf (old == expected)
+run (cmpccxadd cond size dst compared addend) = do
+  b ← readGpr (Size32Up-size size) compared
+  a ← compareAdd cond (Size32Up-size size) dst b (← readGpr (Size32Up-size size) addend)
+  writeGpr (Size32Up-size size) compared a
+  setFlags (compareFlags a b)
+run (rao _ size dst _) = do
+  requireAligned dst (Size32Up-bytes size)
+  void (locateMem dst (Size32Up-bytes size) AccessKind.write)
+  stuck Unmodelled.instruction

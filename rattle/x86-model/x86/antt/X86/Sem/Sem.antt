@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The monad instructions are written in: reader for what is fixed during an instruction, state for
+-- the registers, over `Prog`. The registers are a working copy. It replaces the saved copy when the
+-- instruction completes and is dropped if it faults; `persist` changes the saved copy early.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{accessesReorder, free}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature.{hypervisor}
+use X86.Config.Quirk
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBool, false, inl, inr, none, some, subNat, !◌, if◌then◌else◌, ◌!=◌,
+  ◌-◌, ◌^◌, ◌∷◌, ◌⊎◌,
+}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Exit, Prog, Stop, Unmodelled}
+use X86.Machine.Prog.Prog.{exit, ret}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Req, Req-Ans, VirtReq}
+use X86.Sem.Interleave.{Prog-par, Prog-parAll}
+use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{Regs}
+use X86.State.Virt
+use X86.Std.List
+
+pub record Env : Type 0 where
+  pub cpu : CpuModel
+  -- The registers when the instruction began.
+  pub start : Regs
+
+-- Instruction semantics: a tree over a working copy of the registers.
+abbrev pub Sem : (α : Type 0) → Type 0
+Sem α = Env → Regs → Prog (α × Regs)
+
+unfoldable pub pure : {α : Type 0} → α → Sem α
+pure a = λ _ r. ret (a, r)
+
+unfoldable pub ◌>>=◌ : {α β : Type 0} → Sem α → (α → Sem β) → Sem β
+◌>>=◌ m f = λ c r. Prog.bind (m c r) λ x. f x.0 c x.1
+
+abbrev pub ◌>>◌ : {β : Type 0} → Sem Unit → Sem β → Sem β
+◌>>◌ m k = ◌>>=◌ m λ _. k
+
+-- ## Registers
+
+unfoldable pub run : (m : Sem Unit) (c : CpuModel) (r : Regs) → Prog Regs
+run m c r = Prog.bind (m (record { cpu = c; start = r }) r) λ x. ret x.1
+
+unfoldable pub lift : {α : Type 0} (t : Prog α) → Sem α
+lift t = λ _ r. Prog.bind t λ a. ret (a, r)
+
+unfoldable pub cpu : Sem CpuModel
+cpu = λ c r. ret (c.cpu, r)
+
+unfoldable pub startRegs : Sem Regs
+startRegs = λ c r. ret (c.start, r)
+
+unfoldable pub regs : Sem Regs
+regs = λ _ r. ret (r, r)
+
+unfoldable pub modifyRegs : (f : Regs → Regs) → Sem Unit
+modifyRegs f = λ _ r. ret (tt, f r)
+
+-- The tree of a computation on the current registers. Its changes to the working copy are
+-- dropped; a `persist` inside still changes the saved copy.
+unfoldable pub detach : {α : Type 0} (m : Sem α) → Sem (Prog α)
+detach m = λ c r. ret (Prog.bind (m c r) λ x. ret x.0, r)
+
+-- Run `m` on a copy of the working registers, and drop its changes to them.
+unfoldable pub scratch : {α : Type 0} (m : Sem α) → Sem α
+scratch m = do lift (← detach m)
+
+-- Run `m` with registers `r`, and drop its register changes.
+unfoldable pub withRegs : {α : Type 0} (r : Regs) (m : Sem α) → Sem α
+withRegs r m = scratch do modifyRegs λ _. r; m
+
+-- ## Requests and exits
+
+unfoldable pub ask : (q : Req) → Sem (Req-Ans q)
+ask q = lift (Prog.request q)
+
+unfoldable pub askPlatform : (q : PlatformReq) → Sem (PlatformReq-Ans q)
+askPlatform q = ask (Req.platform q)
+
+unfoldable pub raise : {α : Type 0} (e : Exception) → Sem α
+raise e = lift (exit (Exit.raise e))
+
+unfoldable pub stop : {α : Type 0} (s : Stop) → Sem α
+stop s = lift (exit (Exit.stop s))
+
+unfoldable pub stuck : {α : Type 0} (reason : Unmodelled) → Sem α
+stuck reason = lift (exit (Exit.stuck reason))
+
+-- A change that survives a later fault.
+unfoldable pub persist : (f : Regs → Regs) → Sem Unit
+persist f = do ask (Req.persist f); modifyRegs f
+
+-- Save the working registers, so a later trap sees a completed instruction.
+unfoldable pub commit : Sem Unit
+commit = do r ← regs; persist λ _. r
+
+-- ## Sequencing and catching faults
+
+unfoldable pub when : (b : Bool) (m : Sem Unit) → Sem Unit
+when b m = if b then m else pure tt
+
+unfoldable pub raiseIf : (b : Bool) (e : Exception) → Sem Unit
+raiseIf b e = when b (raise e)
+
+-- Run `m`, which may fault, and drop its result.
+unfoldable pub void : {α : Type 0} (m : Sem α) → Sem Unit
+void m = do _ ← m; pure tt
+
+unfoldable pub mapM : {α β : Type 0} (f : α → Sem β) → List α → Sem (List β)
+mapM f [] = pure []
+mapM f (a ∷ rest) = do b ← f a; bs ← mapM f rest; pure (b ∷ bs)
+
+unfoldable pub forM : {α : Type 0} (f : α → Sem Unit) → List α → Sem Unit
+forM f [] = pure tt
+forM f (a ∷ rest) = do f a; forM f rest
+
+-- Return a fault instead of raising it. Register changes are dropped.
+unfoldable pub attempt : {α : Type 0} (m : Sem α) → Sem (Exception ⊎ α)
+attempt m = do lift (Prog.attempt (← detach m))
+
+-- `none` if `m` faults or is stuck. Register changes are dropped.
+abbrev pub toOption : {α : Type 0} (m : Sem α) → Sem (Option α)
+toOption m = do lift (Prog.toOption (← detach m))
+
+-- Run `m`. If it faults, drop its register changes and run the handler.
+unfoldable pub onFault : {α : Type 0} (m : Sem α) (handler : Exception → Sem α) → Sem α
+onFault {α} m handler = do
+  elim (← attempt {α = α × Regs} do pure ((← m), (← regs))) [
+    | inl e ↦ handler e
+    | inr x ↦ do modifyRegs λ _. x.1; pure x.0
+  ]
+
+-- Run `m`. If it faults, `first` runs before the fault is raised.
+abbrev pub beforeFault : {α : Type 0} (m : Sem α) (first : Sem Unit) → Sem α
+beforeFault m first = onFault m λ e. do first; raise e
+
+unfoldable pub notifyHost : (x : GuestNotice) → Sem Unit
+notifyHost x = do when (Virt.inGuest (← regs).virt) (ask (Req.virt (VirtReq.notify x)))
+
+-- ## Results that are left open
+
+abbrev pub anyUpTo : (bound : Nat) → Sem Nat
+anyUpTo bound = lift (Prog.anyUpTo bound)
+
+unfoldable pub anyBool : Sem Bool
+anyBool = lift Prog.anyBool
+
+abbrev pub anyBoolIf : (matters : Bool) → Sem Bool
+anyBoolIf matters = if matters then anyBool else pure false
+
+unfoldable pub anyBits : (n : Nat) → Sem (Bits n)
+anyBits n = do pure (Bits.ofNat n (← anyUpTo (2 ^ n - 1)))
+
+unfoldable pub anyOf : {α : Type 0} (first : α) (rest : List α) → Sem α
+anyOf first rest = do pure (List.getD rest (← anyUpTo (List.length rest)) first)
+
+unfoldable pub maybe : (m : Sem Unit) → Sem Unit
+maybe m = do when (← anyBool) m
+
+-- As `maybe`, but the answer `false` runs `m`.
+unfoldable pub maySkip : (m : Sem Unit) → Sem Unit
+maySkip m = do when (! (← anyBool)) m
+
+-- ## How chips differ
+
+unfoldable pub shows : (d : Choice) → Sem Bool
+shows d = lift (Prog.shows d)
+
+-- `shows d` if it `matters`, and otherwise false without asking.
+unfoldable pub showsIf : (d : Choice) (matters : Bool) → Sem Bool
+showsIf d matters = if matters then shows d else pure false
+
+-- `shows d`, but either answer under a hypervisor, which may carry out the step itself.
+unfoldable pub showsBare : (d : Choice) → Sem Bool
+showsBare d = do if CpuModel-has (← cpu) hypervisor then anyBool else shows d
+
+unfoldable pub whenShown : (d : Choice) (m : Sem Unit) → Sem Unit
+whenShown d m = do when (← shows d) m
+
+abbrev pub whenShownIf : (d : Choice) (matters : Bool) (m : Sem Unit) → Sem Unit
+whenShownIf d matters m = when matters (whenShown d m)
+
+unfoldable pub unlessShown : (d : Choice) (m : Sem Unit) → Sem Unit
+unlessShown d m = do when (! (← shows d)) m
+
+abbrev pub unlessShownIf : (d : Choice) (matters : Bool) (m : Sem Unit) → Sem Unit
+unlessShownIf d matters m = do when (! (← showsIf d matters)) m
+
+abbrev pub unlessShownBare : (d : Choice) (m : Sem Unit) → Sem Unit
+unlessShownBare d m = do when (! (← showsBare d)) m
+
+-- The `usual` answer, or under `d` the opposite.
+unfoldable pub usually : (d : Choice) (usual : Bool) → Sem Bool
+usually d usual = do pure (usual != (← shows d))
+
+-- `usually d usual` if it `matters`, and otherwise false.
+unfoldable pub usuallyIf : (d : Choice) (usual matters : Bool) → Sem Bool
+usuallyIf d usual matters = if matters then usually d usual else pure false
+
+-- Whether the processor follows `q`: chips of `q.vendor` do and others do not, and the reverse
+-- where `q.liftedBy` is shown.
+unfoldable pub quirk : (q : Quirk) → Sem Bool
+quirk q = do
+  let usual = CpuModel-hasQuirk (← cpu) q
+  elim (Quirk.liftedBy q) [ some d ↦ usually d usual | none ↦ pure usual ]
+
+unfoldable pub quirkIf : (q : Quirk) (matters : Bool) → Sem Bool
+quirkIf q matters = if matters then quirk q else pure false
+
+unfoldable pub whenQuirk : (q : Quirk) (m : Sem Unit) → Sem Unit
+whenQuirk q m = do when (← quirk q) m
+
+abbrev pub whenQuirkIf : (q : Quirk) (matters : Bool) (m : Sem Unit) → Sem Unit
+whenQuirkIf q matters m = when matters (whenQuirk q m)
+
+-- An undefined result as a function of the inputs: the processor's own, or any constant.
+unfoldable pub undefinedResult : (u : ChipResult) (n : Nat) → Sem (List Nat → Bits n)
+undefinedResult u n = do
+  if (← shows (free u))
+      then do x ← anyBits n; pure λ _. x
+      else do pure ((← cpu).result u n)
+
+-- The processor's own value for `f`. A value that is not `ok` is replaced by `exact`.
+unfoldable pub boundedResult :
+    (f : ChipResult) (inputs : List Nat) {n : Nat} (ok : Bits n → Bool) (exact : Bits n)
+    → Sem (Bits n)
+boundedResult f inputs {n} ok exact = do
+  let x = (← cpu).result f n inputs
+  pure (if ok x then x else exact)
+
+-- ## Interleaving
+
+-- Two computations whose accesses may interleave under `order`. Register changes are dropped.
+unfoldable pub parUnder : {α β : Type 0} (order : Choice) (x : Sem α) (y : Sem β) → Sem (α × β)
+parUnder order x y = do lift (Prog-par order (← detach x) (← detach y))
+
+unfoldable pub par : {α β : Type 0} (x : Sem α) (y : Sem β) → Sem (α × β)
+par x y = parUnder accessesReorder x y
+
+-- As `parUnder`, for a list.
+unfoldable pub parAllUnder : {α : Type 0} (order : Choice) (ms : List (Sem α)) → Sem (List α)
+parAllUnder order ms = do lift (Prog-parAll order (← mapM detach ms))
+
+unfoldable pub parAll : {α : Type 0} (ms : List (Sem α)) → Sem (List α)
+parAll ms = parAllUnder accessesReorder ms
+
+-- Computations whose accesses may interleave, each returning its change to the registers.
+unfoldable pub parModify : (changes : List (Sem (Regs → Regs))) → Sem Unit
+parModify changes = do forM modifyRegs (← parAll changes)

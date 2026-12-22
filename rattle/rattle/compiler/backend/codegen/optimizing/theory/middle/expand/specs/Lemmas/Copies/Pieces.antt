@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One piece of a long copy: what it does to memory, and what is true midway through the copy.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Lemmas.Copies.Moved use
+    Partly, all_moved, at_rest, move_down, move_up, put_up
+from Rattle.expand_theory.specs.Lemmas.Effects use Copied, given_holds
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Effect, Regs, address, effect, operand, set, write
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.wide_run.specs.Run use AreBytes, Around, Mem, Space, load, perm_of, refill, store
+from RattleLemmas.Memory use
+    Permission, allowed, can_read, can_write, load_bytes, store_bytes, unmapped, writable
+from RattleLemmas.Proofs.Memory use allowed_at, allowed_of_each, store_bytes-lt
+from RattleLemmas.Proofs.Tests use Passes-leb, Passes-ltb, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what a copy that happened shows of its memory and its two ranges
+pub record Span (m : Mem) (to from n : ℕ) (apart : Bool) : Type 0 where
+  pub readable : Passes (allowed can_read (perm_of m) n from)
+  pub writable : Passes (allowed can_write (perm_of m) n to)
+  pub source : from + n < 2 ^ 64
+  pub target : to + n < 2 ^ 64
+  pub disjoint : apart ≡ true → (to + n ≤ from) ⊎ (from + n ≤ to)
+  pub bytes : AreBytes m.at
+
+abbrev pub copy_of : Mem → ℕ → ℕ → ℕ → Mem
+copy_of m to from n = refill m (store_bytes m.at n to (load_bytes m.at n from)) m.world
+
+pub Span-of : (m : Mem) (to from n : ℕ) (apart : Bool) (e : Effect)
+    → AreBytes m.at
+    → (k : Copied m n from to apart e) → Span m to from n apart × (e ≡ write (copy_of m to from n))
+unfolding load store
+Span-of m to from n apart e bytes k =
+    let read =
+      given_holds (allowed can_read (perm_of m) n from) (load_bytes m.at n from) k.v k.read in
+    let wrote =
+      given_holds (allowed can_write (perm_of m) n to)
+        (refill m (store_bytes m.at n to k.v) m.world) k.w k.wrote in
+    (record {
+      readable = rw read.0 tt;
+      writable = rw wrote.0 tt;
+      source = k.source;
+      target = k.target;
+      disjoint = k.disjoint;
+      bytes = bytes;
+    },
+      k.is
+        ∙ ap write (sym wrote.1)
+        ∙ ap (λ (v : ℕ). write (refill m (store_bytes m.at n to v) m.world)) (sym read.1))
+
+either_true :
+    (apart x y : Bool) → (apart ≡ true → (x ≡ true) ⊎ (y ≡ true)) → (not apart || x || y) ≡ true
+either_true false x y h = refl
+either_true true x y h = elim (h refl) [ inl e ↦ rw e refl | inr e ↦ rw e (or-true x) ]
+  where
+    or-true : (b : Bool) → (b || true) ≡ true
+    or-true true = refl
+    or-true false = refl
+
+Fits-below : (a b : ℕ) → a < b → ltb a b ≡ true
+Fits-below a b h = true_of_Passes _ (Passes-ltb a b h)
+
+fits : (a b : ℕ) → a ≤ b → leb a b ≡ true
+fits a b h = true_of_Passes _ (Passes-leb a b h)
+
+-- a copy whose guard and permissions hold
+pub effect_of : (area : ℕ) (ρ : Regs) (m : Mem) (d a : Addr) (s : ℕ) (apart : Bool) (to from : ℕ)
+    → address area ρ d ≡ to
+    → address area ρ a ≡ from
+    → from + s < 2 ^ 64
+    → to + s < 2 ^ 64
+    → (apart ≡ true → (to + s ≤ from) ⊎ (from + s ≤ to))
+    → Passes (allowed can_read (perm_of m) s from)
+    → Passes (allowed can_write (perm_of m) s to)
+    → effect area ρ m (Inst.Copy d a s apart) ≡ some (write (copy_of m to from s))
+unfolding effect load store
+effect_of area ρ m d a s apart to from is_to is_from source target disjoint reads writes =
+    let overlap =
+      either_true apart (leb (to + s) from) (leb (from + s) to)
+        λ e. elim (disjoint e) [ inl h ↦ inl (fits _ _ h) | inr h ↦ inr (fits _ _ h) ] in
+    let can-read : allowed can_read (perm_of m) s from ≡ true = true_of_Passes _ reads in
+    let can_write_lem : allowed can_write (perm_of m) s to ≡ true = true_of_Passes _ writes in
+    rw (is_to, is_from, Fits-below (from + s) (2 ^ 64) source, Fits-below (to + s) (2 ^ 64) target,
+      overlap, can-read, can_write_lem)
+
+mod _ (m₀ : Mem) (to from n : ℕ) (apart : Bool) (span : Span m₀ to from n apart) where
+  -- the memory of a copy that has moved the bytes from lo up to hi
+  pub record Midway (lo hi : ℕ) (m : Mem) : Type 0 where
+    pub ok : m.space ≡ m₀.space
+    pub world : m.world ≡ m₀.world
+    pub bytes : AreBytes m.at
+    pub moved : Partly m₀.at m.at to from lo hi
+
+  same_perm : (lo hi : ℕ) (m : Mem) → Midway lo hi m → perm_of m ≡ perm_of m₀
+  same_perm lo hi m h =
+      ap₂
+        (λ (o : Space) (w : Around) (x : ℕ).
+          cond (o.fixed x || o.heap x) (cond (o.rom x) Permission.readable (w.held x)) unmapped)
+        h.ok h.world
+
+  -- one piece of the range
+  pub piece_effect : (area : ℕ) (ρ : Regs) (m : Mem) (d a : Addr) (lo hi p s : ℕ)
+      → Midway lo hi m
+      → address area ρ d ≡ to + p
+      → address area ρ a ≡ from + p
+      → p + s ≤ n
+      → effect area ρ m (Inst.Copy d a s apart) ≡ some (write (copy_of m (to + p) (from + p) s))
+  piece_effect area ρ m d a lo hi p s h is_to is_from inside =
+      let same = same_perm lo hi m h in
+      effect_of area ρ m d a s apart (to + p) (from + p) is_to is_from (omega span.source)
+        (omega span.target)
+        (λ e. elim (span.disjoint e) [ inl apart-up ↦ inl omega | inr apart_down ↦ inr omega ])
+        (allowed_of_each can_read (perm_of m) s (from + p) λ k l.
+          let sum : from + (p + k) ≡ from + p + k = omega in
+          subst (λ (f : ℕ → Permission). Passes (can_read (f (from + p + k)))) (sym same)
+            (rw sum at (allowed_at can_read (perm_of m₀) n from span.readable (p + k) omega)))
+        (allowed_of_each can_write (perm_of m) s (to + p) λ k l.
+          let sum : to + (p + k) ≡ to + p + k = omega in
+          subst (λ (f : ℕ → Permission). Passes (can_write (f (to + p + k)))) (sym same)
+            (rw sum at (allowed_at can_write (perm_of m₀) n to span.writable (p + k) omega)))
+
+  -- a load of a piece, before any of it has moved
+  pub load_effect : (area : ℕ) (ρ : Regs) (a : Addr) (r : Reg) (w : Width) (p : ℕ)
+      → address area ρ a ≡ from + p
+      → p + bytes (width w) ≤ n
+      → effect area ρ m₀ (Inst.Load w r a)
+        ≡ some (set r.id (load_bytes m₀.at (bytes (width w)) (from + p)))
+  unfolding effect load
+  load_effect area ρ a r w p is inside =
+      let s = bytes (width w) in
+      let source = span.source in
+      let can_read_lem : allowed can_read (perm_of m₀) s (from + p) ≡ true = true_of_Passes _ (
+        allowed_of_each can_read (perm_of m₀) s (from + p) λ k l.
+          let sum : from + (p + k) ≡ from + p + k = omega in
+          rw sum at (allowed_at can_read (perm_of m₀) n from span.readable (p + k) omega)) in
+      rw (is, Fits-below (from + p + s) (2 ^ 64) omega, can_read_lem)
+
+  -- a store of a piece, whatever has moved
+  pub store_effect :
+      (area : ℕ) (ρ : Regs) (m : Mem) (a : Addr) (w : Width) (x : Operand) (lo hi p : ℕ)
+      → Midway lo hi m
+      → address area ρ a ≡ to + p
+      → p + bytes (width w) ≤ n
+      → effect area ρ m (Inst.Store w a x)
+        ≡ some (write
+            (refill m (store_bytes m.at (bytes (width w)) (to + p) (operand ρ x)) m.world))
+  unfolding effect store
+  store_effect area ρ m a w x lo hi p h is inside =
+      let s = bytes (width w) in
+      let target = span.target in
+      let same = same_perm lo hi m h in
+      let can_write_lem : allowed can_write (perm_of m) s (to + p) ≡ true = true_of_Passes _ (
+        allowed_of_each can_write (perm_of m) s (to + p) λ k l.
+          let sum : to + (p + k) ≡ to + p + k = omega in
+          subst (λ (f : ℕ → Permission). Passes (can_write (f (to + p + k)))) (sym same)
+            (rw sum at (allowed_at can_write (perm_of m₀) n to span.writable (p + k) omega))) in
+      rw (is, Fits-below (to + p + s) (2 ^ 64) omega, can_write_lem)
+
+  -- a word that was read before anything moved, stored just above what has moved
+  pub piece_put : (hi s : ℕ) (m : Mem)
+      → Midway 0 hi m
+      → Midway 0
+          (hi + s)
+          (refill m (store_bytes m.at s (to + hi) (load_bytes m₀.at s (from + hi))) m.world)
+  piece_put hi s m h = record {
+    ok = h.ok;
+    world = h.world;
+    bytes = store_bytes-lt m.at s (to + hi) _ h.bytes;
+    moved = put_up m₀.at m.at to from hi s span.bytes h.moved;
+  }
+
+  -- one piece moved above what has moved
+  pub piece_up : (lo hi s : ℕ) (m : Mem)
+      → Midway lo hi m
+      → lo ≤ hi
+      → ((k : ℕ) → k < s → (from + hi + k < to + lo) ⊎ (to + hi ≤ from + hi + k))
+      → Midway lo (hi + s) (copy_of m (to + hi) (from + hi) s)
+  piece_up lo hi s m h ordered unread = record {
+    ok = h.ok;
+    world = h.world;
+    bytes = store_bytes-lt m.at s (to + hi) _ h.bytes;
+    moved = move_up m₀.at m.at to from lo hi hi s h.bytes h.moved refl ordered unread;
+  }
+
+  -- one piece moved below what has moved
+  pub piece_down : (lo hi p s : ℕ) (m : Mem)
+      → Midway lo hi m
+      → p + s ≡ lo
+      → lo ≤ hi
+      → ((k : ℕ) → k < s → (from + p + k < to + lo) ⊎ (to + hi ≤ from + p + k))
+      → Midway p hi (copy_of m (to + p) (from + p) s)
+  piece_down lo hi p s m h is ordered unread = record {
+    ok = h.ok;
+    world = h.world;
+    bytes = store_bytes-lt m.at s (to + p) _ h.bytes;
+    moved = move_down m₀.at m.at to from lo hi p s h.bytes h.moved is ordered unread;
+  }
+
+  -- all of it has moved
+  pub finished : (m : Mem) → Midway 0 n m → m ≡ copy_of m₀ to from n
+  finished m h = λ k. record {
+    space = h.ok k;
+    at = all_moved m₀.at m.at to from n span.bytes h.moved k;
+    world = h.world k;
+  }
+
+  pub unmoved : (lo : ℕ) → Midway lo lo m₀
+  unmoved lo = record {
+    ok = refl;
+    world = refl;
+    bytes = span.bytes;
+    moved = at_rest m₀.at to from lo;
+  }

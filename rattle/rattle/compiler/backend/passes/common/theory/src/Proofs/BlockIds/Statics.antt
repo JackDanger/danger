@@ -1,0 +1,228 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's statics point only to each other.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, end_of, overwrite, range
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use all, bind, repeat, traverse
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, aggregate_constant, constant, function_constant,
+    next_constant, no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Environment, instantiate, lookup
+from RattleLanguage.Value use BlockId, Pointer, Value, aggregate, next_value, ptr, to_values, uninit
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant,
+    values_of_constants
+from RattleMemory.Memory use
+    Block, Memory, allocate, holds_static, is_clear_of, new_block, pointer_into, static
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
+from RattleMirOptimizer.BlockIds use KeepsApart, in_value, in_values, map_some
+from RattleMirOptimizer.Proofs.BlockIds.Expressions use copies_move, reading, type_is_blind
+from RattleMirOptimizer.Proofs.BlockIds.Layouts use overwrite_moves
+from RattleMirOptimizer.Proofs.BlockIds.Options use
+    Moved, both_none, by_alike, if_found, in_any_case, moved_path, moves_to
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use in_bytes
+from native.Bool use eqb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+stays : (f : BlockId → BlockId) {value : Value}
+    → value ≡ in_value f value
+    → Moved (in_value f) (some value) (some value)
+stays _ = moves_to
+
+position_is_small : (id : StaticId) (statics : List Static) (n : ℕ)
+    → position_of id statics ≡ some n
+    → n < length statics
+position_is_small _ [] n found = absurd (none-ne-some n found)
+position_is_small id (first ∷ rest) n found =
+    go (eqb first.id id) (position_of id rest) (position_is_small id rest) found
+  where
+    go : (b : Bool) (later : Option ℕ)
+        → ((k : ℕ) → later ≡ some k → k < length rest)
+        → cond b (some 0) (bind later λ k. some (k + 1)) ≡ some n
+        → n < suc (length rest)
+    go true _ _ e = omega only (some-injective 0 n e)
+    go false none _ e = absurd (none-ne-some n e)
+    go false (some k) small e = omega only (some-injective (k + 1) n e, small k refl)
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev initial_bytes : Static → Context → Layout → Option Bytes
+  initial_bytes item context layout =
+      bind (value_of_constant program placement item.id context item.initial)
+        (layout.encode (placement.of_nans item.id))
+
+  mod _ (f : BlockId → BlockId) (apart : KeepsApart f)
+      (fixes : (n : BlockId) → n < length program.statics → f n ≡ n) (inside : StaticId)
+      (context : Context) where
+    mutual
+      constant_stays : (it : Constant)
+          → Moved
+              (in_value f)
+              (value_of_constant program placement inside context it)
+              (value_of_constant program placement inside context it)
+      constant_stays (scalar_constant ty bits) =
+          reading f apart context (λ _. none) (λ _. none) (λ _. both_none) (constant ty bits)
+      constant_stays (aggregate_constant ty variant constants) =
+          in_any_case (concrete context ty) λ own.
+            by_alike {k = λ it. some (aggregate own variant it)}
+              {l = λ it. some (aggregate own variant it)} (constants_stay constants)
+              λ _ _ it. moves_to (ap (aggregate own variant) it.path)
+      constant_stays (repeat_constant ty count element) = in_any_case (concrete context ty) λ own.
+          let array = λ (it : Value). aggregate own 0 (to_values (repeat count it)) in
+          by_alike {k = λ it. some (array it)} {l = λ it. some (array it)} (constant_stays element)
+            λ a _ it. moves_to (ap array it.path ∙ ap (aggregate own 0) (copies_move f a count))
+      constant_stays (function_constant _ indices) =
+          in_any_case (traverse (lookup context.environment) indices) λ _. stays f refl
+      constant_stays (table_constant index) =
+          in_any_case (lookup context.environment index) λ _. stays f refl
+      constant_stays (static_constant id offset) =
+          if_found (position_of id program.statics) λ n found.
+            moves_to {a = ptr (pointer_into n (placement.of_static id + offset))} (
+              ap (λ it. ptr (pointer_into it (placement.of_static id + offset)))
+                (sym (fixes n (position_is_small id program.statics n found))))
+
+      constants_stay : (it : Constants)
+          → Moved
+              (in_values f)
+              (values_of_constants program placement inside context it)
+              (values_of_constants program placement inside context it)
+      constants_stay no_constants = moves_to refl
+      constants_stay (next_constant first rest) = by_alike (constant_stays first) λ a b p.
+          by_alike {k = λ it. some (next_value a it)} {l = λ it. some (next_value b it)}
+            (constants_stay rest) λ _ _ q. moves_to (ap₂ next_value p.path q.path)
+
+  abbrev pub IsFixed : Block → Type 0
+  IsFixed block =
+      (f : BlockId → BlockId)
+      → KeepsApart f
+      → ((n : BlockId) → n < length program.statics → f n ≡ n)
+      → block.contents ≡ in_bytes f block.contents
+
+  abbrev pub Placed : (count : ℕ) → Memory → Type 0
+  Placed count memory = (length memory ≡ count) × All IsFixed memory
+
+  one_more : (count : ℕ) (memory : Memory) (block : Block)
+      → Placed count memory
+      → IsFixed block
+      → Placed (suc count) (memory ++ [ block ])
+  one_more _ memory block placed fixed =
+      (omega only (placed.0, length-append memory [ block ]), go memory placed.1)
+    where
+      go : (memory : Memory) → All IsFixed memory → All IsFixed (memory ++ [ block ])
+      go [] _ = (fixed, tt)
+      go (_ ∷ rest) each = (each.0, go rest each.1)
+
+  if_there : {A B : Type 0} (P : B → Type 0) (found : Option A) (next : A → Result B)
+      → ((a : A) → found ≡ some a → IfDone (next a) P)
+      → IfDone (◌>>=◌ (required found) next) P
+  if_there _ none _ _ = tt
+  if_there _ (some a) _ rest = rest a refl
+
+  static_is_placed : (count : ℕ) (item : Static) (memory : Memory)
+      → Placed count memory
+      → IfDone (add_static program placement initial_bytes item memory) (Placed (suc count))
+  static_is_placed count item memory placed =
+      if_done-bind (Placed (suc count))
+        (require (all (λ old. not (holds_static item.id old)) memory))
+        (λ _. ◌>>=◌ (required terms) with_terms)
+        λ _ _. if_there (Placed (suc count)) terms with_terms λ environment _.
+          in_context (record { declarations = program.declarations; environment = environment })
+    where
+      terms : Option Environment
+      terms =
+          instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+
+      with_bytes : Layout → Bytes → Result Memory
+      with_bytes layout bytes =
+          let addresses = range (placement.of_static item.id) layout.size in
+          let block =
+            new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit) in
+          ◌>>=◌
+            (allocate program.declarations.target (record block { writable = item.writable })
+              layout.align memory)
+            λ it. done it.1
+
+      allocated : (a b c : Bool) (it : Pointer × Memory)
+          → Placed (suc count) it.1
+          → IfDone
+              (◌>>=◌ {B = Memory} (assume a >> (assume b >> (assume c >> done it))) λ it. done it.1)
+              (Placed (suc count))
+      allocated true true true _ holds = holds
+      allocated _ _ _ _ _ = tt
+
+      in_context : (context : Context)
+          → IfDone
+              (◌>>=◌
+                (required (type_layout context item.type))
+                λ layout. ◌>>=◌ (required (initial_bytes item context layout)) (with_bytes layout))
+              (Placed (suc count))
+      in_context context =
+          if_there (Placed (suc count)) (type_layout context item.type) _ λ layout has_layout.
+            if_there (Placed (suc count)) (initial_bytes item context layout) (with_bytes layout)
+              λ bytes found.
+                let start = placement.of_static item.id in
+                let addresses = range start layout.size in
+                let plain =
+                  new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit) in
+                let block = record plain { writable = item.writable } in
+                allocated (ltb 0 start && eqb (start % layout.align) 0)
+                  (ltb (end_of addresses) (address_space program.declarations.target))
+                  (all (is_clear_of addresses) memory)
+                  (pointer_into (length memory) start, memory ++ [ block ])
+                  (one_more count memory block placed λ f apart fixes.
+                    let blind =
+                      type_is_blind f apart context (concrete context item.type) layout
+                        has_layout in
+                    let encode = layout.encode (placement.of_nans item.id) in
+                    let stays : Moved (in_bytes f) (initial_bytes item context layout)
+                        (initial_bytes item context layout) =
+                      by_alike {k = encode} {l = encode}
+                        (constant_stays f apart fixes item.id context item.initial)
+                        λ a _ it.
+                          subst⁻¹ (λ v. Moved (in_bytes f) (encode a) (encode v)) it.path
+                            (blind.encodes _ a) in
+                    let same =
+                      some-injective bytes (in_bytes f bytes)
+                        (sym found ∙ moved_path stays ∙ ap (map_some (in_bytes f)) found) in
+                    ap (λ it. overwrite addresses it λ _. uninit) same
+                    ∙ overwrite_moves f addresses bytes λ _. uninit)
+
+      with_terms : Environment → Result Memory
+      with_terms environment =
+          let context : Context = record {
+            declarations = program.declarations;
+            environment = environment;
+          } in
+          ◌>>=◌ (required (type_layout context item.type))
+            λ layout. ◌>>=◌ (required (initial_bytes item context layout)) (with_bytes layout)
+
+  statics_are_placed : (count total : ℕ) (items : List Static) (memory : Memory)
+      → count + length items ≡ total
+      → Placed count memory
+      → IfDone (add_statics program placement initial_bytes items memory) (Placed total)
+  statics_are_placed _ _ [] _ e placed = (omega only (e, placed.0), placed.1)
+  statics_are_placed count total (item ∷ rest) memory e placed =
+      if_done-bind (Placed total) (add_static program placement initial_bytes item memory)
+        (add_statics program placement initial_bytes rest)
+        λ larger found. statics_are_placed (suc count) total rest larger (omega only e) (
+          subst (λ it. IfDone it (Placed (suc count))) found
+            (static_is_placed count item memory placed))
+
+  pub statics_are_fixed :
+      IfDone (initial_memory program placement) (Placed (length program.statics))
+  statics_are_fixed =
+      if_done-bind (Placed (length program.statics))
+        (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [])
+        (λ _. add_statics program placement initial_bytes program.statics [])
+        λ _ _. statics_are_placed 0 (length program.statics) program.statics [] omega (refl, tt)

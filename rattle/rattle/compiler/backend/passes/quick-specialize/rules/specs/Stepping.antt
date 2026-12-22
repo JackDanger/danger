@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a step that adds at most a few rows does to the body that is open.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.specializer_rules.specs.Building use
+    AreReady, CanRead, Condition, Falls, GoesOn, Has, Holds, IsAtHand, IsLaid, IsLater, IsUnderWay,
+    Knows, Scene, Since, State, no_index, side_of
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Open use Brings, goes_on, row
+from Rattle.specializer_rules.specs.Remembering use Remembers, spares_store
+from RattleDenotation.Context use Action, Context, has_type
+from RattleDenotation.Denotation use Flow, normally, returning
+from RattleDenotation.Expressions use Locals, evaluate, read, store_action, update, with_place
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Rvalue, Statement, Ty, assign, skip, store, ◌⨾◌
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, KnowsValue, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, Gives
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Code use Instruction, Op, reached
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    Acts, AreAmong, Computes, Frame, IsOperand, IsType, Leaves, PointsTo, Ready, at, local_of,
+    operands_of, stored_to
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub NoVariable : (number : ℕ) → Type 0
+NoVariable _ = ⊥
+
+abbrev pub Never : {Index : Type 0} → Condition Index
+Never _ _ _ _ = ⊥
+
+abbrev pub Implies : {Index : Type 0} (P Q : Condition Index) → Type 0
+Implies {Index} P Q =
+    (i : Index) (now : Secrets) (l : Locals) (left : Code Flow) → P i now l left → Q i now l left
+
+abbrev pub AreReadyFor : Frame → Ready → Instruction → Type 0
+AreReadyFor it ready row = (value : ℕ) → IsIn value (operands_of it row) → CanRead it ready value
+
+abbrev pub IsOfType : Frame → Value → (term : ℕ) → Type 0
+IsOfType it x term = (ty : Ty) → IsType it term ty → has_type it.context x ty ≡ true
+
+-- What the old side does next, and what it has left after that.
+pub record Next (Index : Type 0) : Type 1 where
+  pub side : Side
+  pub Ghost : Type 0
+  pub rest : Index → Ghost → Flow → Code Flow
+  pub Before : Index → Ghost → Relation Locals Locals
+  pub used : Locals → Locals  -- the locals that the step reads
+
+abbrev pub Awaits : {Index : Type 0} → Next Index → Statement → Condition Index
+Awaits next s i now l left =
+    (g : next.Ghost) × (m : Locals) × next.Before i g now l m
+    × (left ≡ (run next.side (s ⨾ skip) m >>= next.rest i g))
+
+mod _ (scene : Scene) (old new : State) where
+  abbrev it : Frame
+  it = scene.world.frame
+
+  abbrev pub Begins : Ready → Condition scene.Index → Type 1
+  Begins ready Here = IsUnderWay scene old ready Here × (old.is_reachable ≡ true) × Unit {1}
+
+  abbrev pub Always : Ready → Condition scene.Index → (Locals → Type 0) → Type 0
+  Always ready Here P =
+      (i : scene.Index) (now : Secrets) (l : Locals) (left : Code Flow)
+      → Falls scene old ready Here i now l left
+      → P l
+
+  pub record Names (ready : Ready) (Here : Condition scene.Index) (result : ℕ) : Type 1 where
+    pub goes_on : GoesOn scene old new ready Here
+    pub at_hand : IsAtHand it goes_on.more result
+
+  abbrev pub Stays : Type 1
+  Stays =
+      (ready : Ready) (Here : Condition scene.Index)
+      → IsUnderWay scene old ready Here
+      → GoesOn scene old new ready Here
+
+  abbrev pub Gets : (number result : ℕ) → Type 1
+  Gets number result =
+      (ready : Ready) (Here : Condition scene.Index)
+      → Begins ready Here
+      → Always ready Here (λ l. (x : Value) × Holds scene.world l number x)
+      → Names ready
+          (Since scene.world ready NoVariable Here
+            λ _ l. (x : Value) × Holds scene.world l number x × Has scene.world l result x)
+          result
+
+  abbrev pub Sets : (number value : ℕ) → Type 1
+  Sets number value =
+      (ready : Ready) (Here : Condition scene.Index) (term : ℕ)
+      → Begins ready Here
+      → IsAtHand it ready value
+      → get_elem? scene.world.variables number ≡ some term
+      → Always ready Here (λ l. (x : Value) × Has scene.world l value x × IsOfType it x term)
+      → GoesOn scene old new ready (
+          Since scene.world ready (λ other. other ≡ number) Here
+            λ _ l. (x : Value) × Has scene.world l value x × Holds scene.world l number x)
+
+  -- The new side alone computes a value.
+  abbrev pub Computed : Instruction → (result : ℕ) → Type 1
+  Computed row result =
+      (ready : Ready) (Here : Condition scene.Index) (e : Rvalue)
+      → Begins ready Here
+      → Computes it row row.op e × AreReadyFor it ready row × IsLaid it row.ty
+      → Always ready Here (λ l. (x : Value) × Gives it.context l e x × IsOfType it x row.ty)
+      → Names ready
+          (Since scene.world ready NoVariable Here
+            λ earlier l. (x : Value) × Gives it.context earlier e x × Has scene.world l result x)
+          result
+
+  -- Where the old side's rvalue has a meaning, the new side's has the same.
+  pub record IsLikeValue (ready : Ready) (next : Next scene.Index) (target : Local) (own e : Rvalue)
+      (ty : ℕ) : Type 0 where
+    pub spares : spares_store next.side.context own ≡ true
+    pub same_program : it.context.declarations ≡ next.side.context.declarations
+    pub same_type : (x : Value) → Fits next.side.context next.side.types target x → IsOfType it x ty
+    pub each : (i : scene.Index) (g : next.Ghost) (now : Secrets) (l m : Locals)
+        → Knows scene.world l old ready now
+        → next.Before i g now l m
+        → KnowsLocals now.known (next.used m)
+          × (evaluate next.side.context m own ≡ evaluate next.side.context (next.used m) own)
+          × ((action : Action)
+              → evaluate next.side.context m own ≡ some action
+              → evaluate it.context l e ≡ some action)
+
+  -- The same, whatever the value's type.
+  pub record IsLikeAction (ready : Ready) (next : Next scene.Index) (own e : Rvalue) : Type 0 where
+    pub spares : spares_store next.side.context own ≡ true
+    pub each : (i : scene.Index) (g : next.Ghost) (now : Secrets) (l m : Locals)
+        → Knows scene.world l old ready now
+        → next.Before i g now l m
+        → KnowsLocals now.known (next.used m)
+          × (evaluate next.side.context m own ≡ evaluate next.side.context (next.used m) own)
+          × ((action : Action)
+              → evaluate next.side.context m own ≡ some action
+              → evaluate it.context l e ≡ some action)
+
+  abbrev pub HasAssigned : Ready → Next scene.Index → Local → (result : ℕ) → Condition scene.Index
+  HasAssigned ready next target result i now l left =
+      (g : next.Ghost) × (earlier : Secrets) × (start : Locals) × (m : Locals) × (x : Value)
+      × next.Before i g earlier start m
+      × IsLater scene.world ready NoVariable earlier start now l
+      × KnowsValue now.known x
+      × Fits next.side.context next.side.types target x
+      × Has scene.world l result x
+      × (left ≡ next.rest i g (normally (update m target x)))
+
+  -- The old side assigns what the result holds.
+  abbrev pub Assigned : Instruction → (result : ℕ) → Type 1
+  Assigned row result =
+      (ready : Ready) (next : Next scene.Index) (target : Local) (own e : Rvalue)
+      → Begins ready (Awaits next (assign target own))
+      → Computes it row row.op e × AreReadyFor it ready row × IsLaid it row.ty
+      → IsLikeValue ready next target own e row.ty
+      → Names ready (HasAssigned ready next target result) result
+
+  pub record IsLikeStore (ready : Ready) (next : Next scene.Index) (own place : Place)
+      (source value : Operand) : Type 0 where
+    pub same_program : it.context.declarations ≡ next.side.context.declarations
+    pub each : (i : scene.Index) (g : next.Ghost) (now : Secrets) (l m : Locals)
+        → Knows scene.world l old ready now
+        → next.Before i g now l m
+        → KnowsLocals now.known (next.used m)
+          × ((x : Value)
+              → read next.side.context m source ≡ some x
+              → (read it.context l value ≡ some x)
+                × (read next.side.context (next.used m) source ≡ some x))
+          × ((nans : ℕ)
+              → (store_action next.side.context m own source nans
+                  ≡ store_action next.side.context (next.used m) own source nans)
+                × ((action : Action)
+                    → store_action next.side.context m own source nans ≡ some action
+                    → store_action it.context l place value nans ≡ some action))
+
+  abbrev pub Stored : Instruction → Type 1
+  Stored row =
+      (ready : Ready) (next : Next scene.Index) (own place : Place) (source value : Operand)
+      → Begins ready (Awaits next (store own source))
+      → PointsTo it row.a row.c place × IsOperand it row.b value × AreReadyFor it ready row
+      → IsLikeStore ready next own (stored_to row place) source value
+      → GoesOn scene old new ready λ i now l left.
+        (g : next.Ghost) × (earlier : Secrets) × (m : Locals) × next.Before i g earlier l m
+        × IsLater scene.world ready NoVariable earlier l now l
+        × (left ≡ next.rest i g (normally m))
+
+  -- Whatever a row does that may write to memory, the caller shows.
+  abbrev pub Performed : (result : ℕ) → Type 1
+  Performed result =
+      (ready : Ready) (Here Then : Condition scene.Index) (s : Statement)
+      → Begins ready Here
+      → Acts it result s × ((at it result).folds ≡ false) × AreReadyFor it ready (at it result)
+      → ((i : scene.Index)
+          → Brings scene.setting (scene.Last i) (side_of it) (Falls scene old ready Here i)
+              (s ⨾ skip)
+              λ now flow left.
+                (earlier : Secrets) × (l : Locals) × (rest : Code Flow) × (x : Value) × Falls scene
+                  old ready Here i earlier l rest
+                × (flow ≡ normally (update l (local_of it result) x))
+                × Then i now (update l (local_of it result) x) left)
+      → Names ready Then result
+
+  abbrev pub Stopped : Type 1
+  Stopped =
+      (ready : Ready) (Here : Condition scene.Index) (s : Statement)
+      → Begins ready Here
+      → Leaves it [] ready (length old.out) s
+        × ((at it (length old.out)).folds ≡ false)
+        × AreReadyFor it ready (at it (length old.out))
+      → ((i : scene.Index)
+          → Brings scene.setting (scene.Last i) (side_of it) (Falls scene old ready Here i)
+              (s ⨾ skip)
+              λ now flow left. (x : Value) × (flow ≡ returning x) × scene.Returns i now x left)
+      → GoesOn scene old new ready Never
+
+  abbrev pub Exited : (target : ℕ) → Type 1
+  Exited target =
+      (ready there : Ready) (Here : Condition scene.Index) (depth : ℕ)
+      → Begins ready Here
+      → (get_elem? scene.around depth ≡ some (target, there)) × AreAmong there ready
+      → Implies (Falls scene old ready Here) (scene.Lands target)
+      → GoesOn scene old new ready Never
+
+-- ## What the last store left
+
+abbrev pub Arrives : Context → Locals → Place → Pointer → Concrete → Type 0
+Arrives context l place pointer ty =
+    (next : Pointer → Concrete → Option Action) → with_place context l place next ≡ next pointer ty
+
+abbrev pub IsReached : Context → Place → Locals → Type 0
+IsReached context place l =
+    (pointer : Pointer) × (ty : Concrete) × Arrives context l place pointer ty
+
+mod _ (scene : Scene) (Then : Value → Condition scene.Index) where
+  -- The old side moves on once the value at the place is known, and that shows its type.
+  abbrev pub Learns : Place → Condition scene.Index → (ty : ℕ) → Type 1
+  Learns place Here ty =
+      (i : scene.Index) (t : Code Flow) (now : Secrets) (l : Locals) (left : Code Flow)
+      (pointer : Pointer) (own : Concrete) (x : Value)
+      → Here i now l left
+      → Arrives scene.world.frame.context l place pointer own
+        × Remembers scene.world.frame.context.declarations now.known pointer own x
+      → ((rest : Code Flow)
+          → Then x i now l rest × (¬ (ty ≡ reached) → IsOfType scene.world.frame x ty)
+          → Hides scene.setting (scene.Last i) now t rest)
+      → Hides scene.setting (scene.Last i) now t left
+
+  abbrev pub HasFound : Ready → (value : ℕ) → Condition scene.Index
+  HasFound ready value i now l left =
+      (earlier : Locals) × (x : Value) × Then x i now earlier left
+      × IsLater scene.world ready NoVariable now earlier now l
+      × Has scene.world l value x
+
+mod _ (scene : Scene) (old new : State) (address own : ℕ) where
+  pub record CanRecall (ready : Ready) (place : Place) (Here : Condition scene.Index) : Type 1 where
+    pub under_way : IsUnderWay scene old ready Here
+    pub is_reachable : old.is_reachable ≡ true
+    pub holds : ¬ (old.held.storage ≡ no_index)
+    pub points : PointsTo scene.world.frame address own place
+    pub can_read : CanRead scene.world.frame ready address
+    pub arrives : Always scene old new ready Here (IsReached scene.world.frame.context place)
+
+  abbrev pub FindsNothing : Type 1
+  FindsNothing =
+      (ready : Ready) (place : Place) (Here : Condition scene.Index)
+      → CanRecall ready place Here
+      → GoesOn scene old new ready (Since scene.world ready NoVariable Here λ _ _. Unit)
+
+  abbrev pub Finds : (ty value : ℕ) → Type 1
+  Finds ty value =
+      (ready : Ready) (place : Place) (Here : Condition scene.Index)
+      (Then : Value → Condition scene.Index)
+      → CanRecall ready place Here
+      → (¬ (ty ≡ reached) → IsLaid scene.world.frame ty) × Learns scene Then place Here ty
+      → Names scene old new ready (HasFound scene Then ready value) value
+
+-- A load through `address` would give `found`, which is to have the type `ty`.
+abbrev pub Recalls : (address own ty : ℕ) → Option ℕ → Scene → (old new : State) → Type 1
+Recalls address own ty (some value) scene old new = Finds scene old new address own ty value
+Recalls address own _ none scene old new = FindsNothing scene old new address own
+
+abbrev pub Reloads : Instruction → Option ℕ → Scene → (old new : State) → Type 1
+Reloads row (some value) scene old new =
+    ¬ (old.held.storage ≡ no_index) → Assigned scene old new row value
+Reloads row none scene old new = FindsNothing scene old new row.a row.c
+
+abbrev pub IsVariantOf : State → (value variant : ℕ) → Type 0
+IsVariantOf state value variant =
+    (variant ≡ no_index)
+    ⊎ (((value < 2 ^ 31)
+          × (value < length state.out)
+          × ((row state.out value).op ≡ Op.construct)
+          × ((row state.out value).c ≡ variant))
+        ⊎ ((value ≡ state.held.value)
+            × (variant ≡ state.held.variant)
+            × ¬ (state.held.storage ≡ no_index)))

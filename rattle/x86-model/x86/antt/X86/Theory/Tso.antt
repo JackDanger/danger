@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The x86-TSO storage machine as Sewell et al. give it (CACM 2010), and the accesses it covers.
+-- Its locations are numbered; `Cells` says which bytes of memory make up each.
+use X86.Base.Address.{Contents, Contents-read, Loc, Loc-Value, Loc-change, Loc-place}
+use X86.Base.Bits
+use X86.Base.Lts
+use X86.Base.Lts.{Lts}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], eqNat, false, mulNat, none, some, true, !◌,
+  if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Memory.{Agent, Fence, MemEvent, RmwKind, eqAgent}
+use X86.Machine.Memory.BufferedFence.{endString, mfence, sfence}
+use X86.Machine.Memory.Fence.{buffered, lfence}
+use X86.Machine.Memory.MemEvent.{fetch, load, prefetch, store, walkRead, walkUpdate}
+use X86.Machine.Memory.StoreKind.{nonTemporal, plain, string}
+use X86.Std.List
+use X86.Std.Option
+use X86.Theory.Ex86.{eventsOf}
+
+pub data TsoEvent : Type 0 where
+  read : (a v : Nat) → TsoEvent
+  write : (a v : Nat) → TsoEvent
+  fence : TsoEvent
+  lock : TsoEvent
+  unlock : TsoEvent
+
+pub record Tso (π : Type 0) : Type 0 where
+  pub mem : Nat → Nat
+  -- Oldest write first.
+  pub buffer : Table (Agent π) (List (Nat × Nat))
+  pub owner : Option (Agent π)
+
+unfoldable pub unblocked : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (s : Tso π) (i : Agent π) → Bool
+unblocked s i = Option.all (◌== i) s.owner
+
+pub data Step {π : Type 0} ⦃eqπ : DecidableEq π⦄ (s : Tso π) (i : Agent π)
+    : Option TsoEvent → Tso π → Type 0 where
+  readMemory :
+      {a : Nat} (free : unblocked s i ≡ true)
+      (unbuffered : List.lookup a (Table.get s.buffer i) ≡ none)
+      → Step s i (some (read a (s.mem a))) s
+  readBuffer :
+      {a v : Nat} (free : unblocked s i ≡ true)
+      (newest : List.lookup a (List.reverse (Table.get s.buffer i)) ≡ some v)
+      → Step s i (some (read a v)) s
+  write : {a v : Nat}
+      → Step s i
+          (some (write a v))
+          (record s { buffer = Table.set s.buffer i (Table.get s.buffer i ++ [ (a, v) ]) })
+  propagate :
+      {a v : Nat} {rest : List (Nat × Nat)} (free : unblocked s i ≡ true)
+      (oldest : Table.get s.buffer i ≡ (a, v) ∷ rest)
+      → Step s i none (record s {
+        mem = λ x. if x == a then v else s.mem x;
+        buffer = Table.set s.buffer i rest;
+      })
+  fence : (empty : Table.get s.buffer i ≡ []) → Step s i (some fence) s
+  lock : (free : s.owner ≡ none) → Step s i (some lock) (record s { owner = some i })
+  unlock : (held : s.owner ≡ some i) (empty : Table.get s.buffer i ≡ [])
+      → Step s i (some unlock) (record s { owner = none })
+
+abbrev pub lts : {π : Type 0} ⦃eqπ : DecidableEq π⦄ → Lts (Agent π × Option TsoEvent) (Tso π)
+lts s (i, e) = Step s i e
+
+-- The bytes of each location. Sizes may differ.
+abbrev pub Cells : Type 0
+Cells = List Loc
+
+unfoldable pub distinct : Loc → Bool
+distinct [] = true
+distinct (a ∷ rest) = ! List.contains rest a && distinct rest
+
+-- No byte appears twice.
+unfoldable pub Cells-disjoint : (cells : Cells) → Bool
+Cells-disjoint cells = distinct (List.flatten cells)
+
+-- Locations past the end have no bytes and hold 0.
+abbrev pub Cells-loc : (cells : Cells) (a : Nat) → Loc
+Cells-loc cells a = List.getD cells a []
+
+unfoldable pub Cells-values : (cells : Cells) (contents : Contents) (a : Nat) → Nat
+Cells-values cells contents a =
+    Bits.toNat (Contents-read contents (8 * List.length (Cells-loc cells a)) (Cells-loc cells a))
+
+-- A plain or locked access to one whole cell, or a fence.
+pub data CellAccess (cells : Cells) : Type 0 where
+  read : (a : Nat) (v : Loc-Value (Cells-loc cells a)) → CellAccess cells
+  write : (a : Nat) (v : Loc-Value (Cells-loc cells a)) → CellAccess cells
+  rmw : (a : Nat) (old new : Loc-Value (Cells-loc cells a)) → CellAccess cells
+  fence : CellAccess cells
+  drain : CellAccess cells
+
+unfoldable pub CellAccess-toMemory : {cells : Cells} → CellAccess cells → MemEvent
+CellAccess-toMemory {cells} (read a v) = load (Loc-place (Cells-loc cells a) v)
+CellAccess-toMemory {cells} (write a v) = store plain (Loc-place (Cells-loc cells a) v)
+CellAccess-toMemory {cells} (rmw a old new) =
+    MemEvent.rmw RmwKind.lock (Loc-change (Cells-loc cells a) old new)
+CellAccess-toMemory fence = MemEvent.fence (buffered mfence)
+CellAccess-toMemory drain = MemEvent.fence Fence.drain
+
+unfoldable pub CellAccess-toTso : {cells : Cells} → CellAccess cells → List TsoEvent
+CellAccess-toTso (read a v) = [ read a (Bits.toNat v) ]
+CellAccess-toTso (write a v) = [ write a (Bits.toNat v) ]
+CellAccess-toTso (rmw a old new) =
+    [ lock, read a (Bits.toNat old), write a (Bits.toNat new), unlock ]
+CellAccess-toTso fence = [ fence ]
+CellAccess-toTso drain = [ fence ]
+
+-- The weaker fences, and weaker stores of no bytes, which this machine lacks.
+unfoldable pub MemEvent-idle : MemEvent → Bool
+MemEvent-idle (MemEvent.fence (buffered sfence)) = true
+MemEvent-idle (MemEvent.fence (buffered endString)) = true
+MemEvent-idle (MemEvent.fence lfence) = true
+MemEvent-idle (store nonTemporal []) = true
+MemEvent-idle (store string []) = true
+MemEvent-idle (load _) = false
+MemEvent-idle (store _ _) = false
+MemEvent-idle (MemEvent.rmw _ _) = false
+MemEvent-idle (MemEvent.fence _) = false
+MemEvent-idle (fetch _ _) = false
+MemEvent-idle (prefetch _) = false
+MemEvent-idle (walkRead _ _) = false
+MemEvent-idle (walkUpdate _) = false
+
+-- Each agent's events in `h` but the `idle` ones, with values read, are those in `accesses`.
+abbrev pub Performs :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} (h : List (Agent π × MemEvent))
+    (accesses : Agent π → List (CellAccess cells))
+    → Type 0
+Performs {π} h accesses =
+    (i : Agent π)
+    → List.filter (λ x. ! MemEvent-idle x) (eventsOf i h)
+      ≡ List.map CellAccess-toMemory (accesses i)
+
+-- The machine can make these accesses, taking memory from `initial` to `final`.
+abbrev pub TsoAllows :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} (initial final : Nat → Nat)
+    (accesses : Agent π → List (CellAccess cells))
+    → Type 0
+TsoAllows {π} initial final accesses =
+    (h : List (Agent π × TsoEvent)) × (t : Tso π) × Lts.Trace lts
+      (record { mem = initial; buffer = Table.const []; owner = none }) h t
+    × (t.mem ≡ final)
+    × ((i : Agent π)
+        → (Table.get t.buffer i ≡ []) × (eventsOf i h ≡ List.flatMap CellAccess-toTso (accesses i)))

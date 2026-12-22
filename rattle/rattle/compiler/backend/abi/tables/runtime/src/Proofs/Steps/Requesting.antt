@@ -1,0 +1,494 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps that only a function has.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleDenotation.Constants use Held, constant_of
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use TraitId
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    witness_of
+from RattleLanguage.Value use Callee
+from RattleTableRuntime.Contents use IsField, Stands, depth_limit
+from RattleTableRuntime.Language use find_constant, follow_path, run_step
+from RattleTableRuntime.Meaning use
+    Attempts, Caller, InFunctionFrame, Memory, Postcondition, in_cache
+from RattleTableRuntime.Proofs.Layouts use lay_out_spec
+from RattleTableRuntime.Proofs.Methods use find_constant_spec, listed_more, method_entry_spec
+from RattleTableRuntime.Proofs.Paths use follow_path_spec
+from RattleTableRuntime.Proofs.Rules use Returns, Since, enter
+from RattleTableRuntime.Proofs.Sharing use CanLayOut, share_spec
+from RattleTableRuntime.Proofs.Steps.Applying use applies_function, keyed, sets_key, still_only_key
+from RattleTableRuntime.Proofs.Steps.Constructing use fetches_value, first_value, listed_key
+from RattleTableRuntime.Proofs.Steps.Decoding use
+    HasAction, HasFields, as_numbers, opcode_for, same_inside
+from RattleTableRuntime.Proofs.Steps.Frames use
+    HasFrame, Keeps, below_frames, keeps_all, keeps_less, unchanged
+from RattleTableRuntime.Proofs.Steps.Lists use AreDeclared
+from RattleTableRuntime.Proofs.Steps.Recipes use byte_at, head_at, leads_to, unit_fits
+from RattleTableRuntime.Proofs.Tables use table_fits
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Tries, trying
+from RattleTableRuntime.Scratch use function_frame, item_frame
+from RattleTables.Encoding use HasUnit, past
+from RattleTables.Format use
+    argument_step, field_type_step, info_at, no_layout, offset_step, with_code_step
+from RattleTables.Prepared use IsConstant, IsLaidOut
+from RattleTables.Proofs.Lists use index_of, inspect, value_in
+from RattleTables.Requests use FieldPath, along, field_in
+from RattleTables.Steps use
+    Action, CanTake, Found, HaveValues, Progress, Source, a_constant, a_dyn, a_field, a_method,
+    an_offset, applied, applying, applying_with_code, applying_witness, assigns, copies_by,
+    finding_field, finding_offset, making_array, making_const, making_maybe_uninit, making_simd,
+    making_vtable, result_of, taking_argument, taking_constant, taking_method, taking_part, value_at
+from RattleTables.Table use Table, function_item, or_zero, slot_at, word_at
+from RattleTables.View use Represents
+from native.List use length
+from std.Bool use not, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub keeps_frame : {before after : ℕ → ℕ}
+    → ((index : ℕ) → InFunctionFrame index → after index ≡ before index)
+    → Keeps function_frame item_frame before after
+keeps_frame same = record { same = λ index from to. same index (from, to) }
+
+can_lay_out : CanLayOut
+can_lay_out caller _ _ table ty has_room may_run_out is_cache is_table may_abort Then goes_on =
+    lay_out_spec caller table ty has_room may_run_out is_cache is_table may_abort Then
+      λ result after later it. goes_on result after later (it.1, keeps_frame it.2)
+
+-- Only a witness's own trait can have its constant.
+has_constant : (declarations : Declarations) (index : ℕ) (witness : Concrete)
+    → (own : TraitId) × ((trait : TraitId) (held : Held)
+        → constant_of declarations witness trait index ≡ some held
+        → trait ≡ own)
+has_constant _ _ (scalar _) = (0, λ _ _ wrong. absurd (none-ne-some _ wrong))
+has_constant _ _ (instance_of _ _) = (0, λ _ _ wrong. absurd (none-ne-some _ wrong))
+has_constant _ _ (a_const _) = (0, λ _ _ wrong. absurd (none-ne-some _ wrong))
+has_constant _ _ (array_of _ _) = (0, λ _ _ wrong. absurd (none-ne-some _ wrong))
+has_constant _ _ (simd_of _ _) = (0, λ _ _ wrong. absurd (none-ne-some _ wrong))
+has_constant _ _ (maybe_uninit_of _) = (0, λ _ _ wrong. absurd (none-ne-some _ wrong))
+has_constant declarations _ (witness_of id _) = elim (inspect (declarations.impls id)) [
+  | inl lacks ↦ (0, λ _ _ wrong. grind_qf only (lacks, wrong))
+  | inr it ↦ (it.0.trait, λ _ _ found. grind_qf only (it.1, found))
+]
+
+tries_constant : (caller : Caller) {room : ℕ} (memory : Memory)
+    → 2 ≤ room
+    → IsCache caller.is_linked memory.tables
+    → (address : ℕ) (witness : Concrete) → Represents memory.tables.view address witness
+    → (index : ℕ) {Then : Postcondition}
+    → ((result : ℕ) (after : Memory)
+        → Since caller.is_linked memory.tables.view after
+        → ((n : ℕ)
+            → (¬ (result ≡ 0) → n ≡ result)
+            → IsConstant caller.executable after.tables.view n witness index)
+        → Keeps function_frame item_frame memory.scratch_word after.scratch_word
+        → Then result after)
+    → Attempts caller (Tries caller room) find_constant [ address, index ] memory Then
+tries_constant caller memory has_room is_cache address witness is_table index {Then} goes_on =
+    let own = has_constant caller.executable.program.declarations index witness in
+    let found = constant_of caller.executable.program.declarations witness own.0 index in
+    record {
+      may_fail = not (is_some found);
+      is_cache = is_cache;
+      runs =
+          find_constant_spec (trying caller (not (is_some found))) memory address index witness
+            has_room is_cache is_table
+            (λ never. elim (inspect found) [
+              | inl lacks ↦ ap (λ it. not (is_some it)) lacks
+              | inr it ↦ absurd (never own.0 it.0 it.1)
+            ])
+            Then
+            λ result positive right.
+              goes_on result memory (unchanged caller memory is_cache)
+                (λ _ same.
+                  subst⁻¹ (λ n. IsConstant caller.executable memory.tables.view n witness index)
+                    (same (omega only positive)) right)
+                (keeps_all refl);
+      recovers = λ lacks after valid grows kept.
+          goes_on 0 after (record { is_cache = valid; extends = grows })
+            (λ _ _ trait held has. absurd (
+              cc only (
+                sym lacks
+                ∙ ap (λ it. not (is_some it))
+                    (ap
+                        (λ other.
+                          constant_of caller.executable.program.declarations witness other index)
+                        (sym (own.1 trait held has))
+                      ∙ has))))
+            (keeps_frame kept);
+    }
+
+mod _ (caller : Caller) {room address recipe : ℕ} {table : Table} {now : Progress} (memory : Memory)
+    (has_room : 19 ≤ room) (may_run_out : caller.MayRunOut)
+    (is_cache : IsCache caller.is_linked memory.tables)
+    (framed : HasFrame caller.executable memory.tables.view memory.scratch_word function_frame
+      address recipe table now)
+    (at head : ℕ) (has_head : HasUnit caller.executable (past at 0) head) where
+  abbrev Answers : Option Found → Type 1
+  Answers wanted = Returns caller room run_step [ at ] memory λ result after.
+      (found : Found) × (wanted ≡ some found)
+      × Stands caller.executable after.tables.view result found
+      × Keeps function_frame item_frame memory.scratch_word after.scratch_word
+
+  along_needs_layout : (ty : Concrete) (path : FieldPath)
+      → layout_of caller.executable.program.declarations ty ≡ none
+      → along caller.executable.program.declarations path ty ≡ none
+  along_needs_layout ty [] lacks = ap (λ it. bind {B = ℕ × Concrete} it λ _. some (0, ty)) lacks
+  along_needs_layout ty (first ∷ rest) lacks =
+      ap
+        (λ it.
+          bind {B = ℕ × Concrete}
+            (bind it λ _. field_in caller.executable.program.declarations ty first.0 first.1)
+            λ (own : ℕ × Concrete).
+              bind (along caller.executable.program.declarations rest own.1)
+                λ (last : ℕ × Concrete). some (own.0 + last.0, last.1))
+        lacks
+
+  tries_path : (own opcode : ℕ) (ty : Concrete) (path : FieldPath)
+      → Represents memory.tables.view own ty
+      → head % 16 ≡ opcode
+      → (opcode ≡ offset_step) ⊎ (opcode ≡ field_type_step)
+      → head / 16 ≡ 2 * length path
+      → HasFields caller.executable recipe at 4 path
+      → {Then : Postcondition}
+      → ((result : ℕ) (after : Memory) (last : ℕ × Concrete)
+          → Since caller.is_linked memory.tables.view after
+          → Keeps function_frame item_frame memory.scratch_word after.scratch_word
+          → along caller.executable.program.declarations path ty ≡ some last
+          → 0 < result
+          → (opcode ≡ offset_step → result ≡ last.0 + 1)
+            × (opcode ≡ field_type_step
+                → IsLaidOut caller.executable after.tables.view result last.1)
+          → Then result after)
+      → ((after : Memory)
+          → Since caller.is_linked memory.tables.view after
+          → Keeps function_frame item_frame memory.scratch_word after.scratch_word
+          → along caller.executable.program.declarations path ty ≡ none
+          → Then 0 after)
+      → Attempts caller (Tries caller (room - 1)) follow_path [ own, at ] memory Then
+  tries_path own opcode ty path is_table is_opcode is_path count listed {Then} finds fails =
+      record {
+        may_fail = not (is_some (along caller.executable.program.declarations path ty));
+        is_cache = is_cache;
+        runs =
+            follow_path_spec
+              (trying caller (not (is_some (along caller.executable.program.declarations path ty))))
+              may_run_out own at opcode ty path (omega only has_room) is_cache is_table is_path
+              (has_head ∙ ap some (omega only (is_opcode, count))) listed
+              (ap λ it. not (is_some it)) Then
+              λ result after later it.
+                let last = value_in (along caller.executable.program.declarations path ty) it.1.1 in
+                finds result after last.0 later (keeps_frame it.3) last.1 it.0 (it.2 last.0 last.1);
+        recovers = λ lacks after valid grows kept.
+            fails after (record { is_cache = valid; extends = grows }) (keeps_frame kept)
+              (is_none (along caller.executable.program.declarations path ty) lacks);
+      }
+    where
+      is_none : (option : Option (ℕ × Concrete)) → not (is_some option) ≡ true → option ≡ none
+      is_none none _ = refl
+      is_none (some _) wrong = absurd (cc only wrong)
+
+  empty_path : (ty : Concrete) (last : ℕ × Concrete)
+      → along caller.executable.program.declarations [] ty ≡ some last
+      → last.1 ≡ ty
+  empty_path ty last leads = sym (
+      ap (λ (it : ℕ × Concrete). it.1)
+        (same_inside
+          (bind_found {B = ℕ × Concrete} (layout_of caller.executable.program.declarations ty)
+            (λ _. some (0, ty)) leads).2))
+
+  finds_field : (source : Source) (path : FieldPath)
+      → head % 16 ≡ field_type_step
+      → HasAction caller.executable recipe at (head / 16) (finding_field source path)
+      → HaveValues caller.executable.program.declarations
+          (depth_limit caller.executable)
+          table now
+          [ source ]
+      → Answers (
+          result_of caller.executable.program.declarations
+            (depth_limit caller.executable)
+            table now
+            (finding_field source path))
+  finds_field source path is_opcode listed have Then goes_on =
+      let ty = first_value caller table now source [] have in
+      let ends : (result : ℕ) (after : Memory)
+          → Since caller.is_linked memory.tables.view after
+          → Keeps function_frame item_frame memory.scratch_word after.scratch_word
+          → 0 < result
+          → IsField caller.executable after.tables.view result ty.0 path
+          → Then result after =
+        λ result after later kept positive right. goes_on result after later (a_field ty.0 path,
+          ap (λ it. bind it λ own. some (a_field own path)) ty.2, (positive, right), kept) in
+      enter caller (omega only has_room) (refl,
+        λ _ _ _. (head, has_head, (omega, (λ wrong. absurd (omega only (wrong, is_opcode)),
+          λ _.
+            fetches_value caller memory (omega only has_room) may_run_out is_cache framed _ source
+              ty.0 listed.0.0 ty.2
+              λ own is_table. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                λ _. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                  λ _. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                    λ _.
+                      tries_path own field_type_step ty.0 path is_table is_opcode (inr refl)
+                        listed.1 listed.2
+                        (λ result after last later kept leads positive it.
+                          (λ wrong. absurd (omega only (wrong, is_opcode)),
+                            λ _.
+                              (λ _. ends result after later kept positive (record {
+                                if_found = λ _ same.
+                                    subst
+                                      (λ (other : ℕ × Concrete).
+                                        IsLaidOut caller.executable after.tables.view result
+                                          other.1)
+                                      (same_inside (sym leads ∙ same)) (it.1 refl);
+                                if_none = λ lacks. absurd (
+                                    none-ne-some _
+                                      (sym (along_needs_layout ty.0 path lacks) ∙ leads));
+                                if_constant = λ empty _.
+                                    subst (Represents after.tables.view result)
+                                      (empty_path ty.0 last (
+                                        ap
+                                          (λ other.
+                                            along caller.executable.program.declarations other ty.0)
+                                          (sym empty)
+                                        ∙ leads))
+                                      (it.1 refl).0;
+                              }),
+                                λ wrong. absurd (omega only (wrong, positive)))))
+                        λ after later kept lacks. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                          λ _. (λ wrong. absurd (wrong refl),
+                            λ _.
+                              let still = later.extends.table_at _ _ is_table in
+                              let it = head_at caller.is_linked later.is_cache ty.0 still in
+                              (it.n, in_cache it.has_word,
+                                (λ is_fixed.
+                                  ends own after later kept
+                                    (omega only (table_fits caller.is_linked is_cache is_table).0)
+                                    (record {
+                                      if_found =
+                                          λ _ wrong. absurd (none-ne-some _ (sym lacks ∙ wrong));
+                                      if_constant = λ _ _. still;
+                                      if_none = λ no_layout. elim (it.if_zero is_fixed).layout [
+                                        | inl wrong ↦
+                                            absurd
+                                              (none-ne-some _ (sym no_layout ∙ wrong.has_layout))
+                                        | inr info ↦ later.is_cache.has_constants.word _ _ info.1
+                                      ];
+                                    }),
+                                λ is_cached.
+                                  let place =
+                                    slot_at (word_at caller.executable.built_in_address no_layout)
+                                      info_at in
+                                  let fits =
+                                    caller.is_linked.is_placed.bytes_fit _ _
+                                      (byte_at caller.is_linked 7 place 0
+                                        caller.is_linked.has_no_layout).2 in
+                                  (omega only fits.1,
+                                    ends _ after later kept omega (record {
+                                      if_found =
+                                          λ _ wrong. absurd (none-ne-some _ (sym lacks ∙ wrong));
+                                      if_none = λ _.
+                                          later.is_cache.has_constants.word place 0
+                                            caller.is_linked.has_no_layout;
+                                      if_constant = λ _ wrong.
+                                          absurd (
+                                            grind_qf only
+                                              (it.tells.if_constant ∙ wrong, is_cached));
+                                    })))))))))))))
+
+  pub run_step_spec : (destination : Source) (action : Action)
+      → head % 16 ≡ opcode_for action
+      → argument_step < opcode_for action
+      → HasAction caller.executable recipe at (head / 16) action
+      → CanTake caller.executable.program.declarations
+          (depth_limit caller.executable)
+          table now
+          (assigns destination action)
+      → ((found : Found)
+          → result_of caller.executable.program.declarations
+              (depth_limit caller.executable)
+              table now action
+            ≡ some found
+          → opcode_for action ≡ with_code_step
+          → AreDeclared caller.is_linked table (
+              copies_by caller.executable.program.declarations
+                (depth_limit caller.executable)
+                table now action found
+              ++ now.copies))
+      → Answers (
+          result_of caller.executable.program.declarations
+            (depth_limit caller.executable)
+            table now action)
+  run_step_spec _ (applying _ _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (applying_witness _ _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (making_array _ _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (making_simd _ _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (making_maybe_uninit _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (making_const _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (taking_part _ _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (taking_argument _ _) _ wrong _ _ _ = absurd (omega only wrong)
+  run_step_spec _ (finding_field source path) is_opcode _ listed have _ =
+      finds_field source path is_opcode listed have
+  run_step_spec _ (finding_offset source path) is_opcode _ listed have _ = λ _ goes_on.
+      let ty = first_value caller table now source [] have in
+      let wanted = ap (λ it. bind it λ own. some (an_offset own path)) ty.2 in
+      let offset =
+        λ (it : Option (ℕ × Concrete)). or_zero (bind it λ (last : ℕ × Concrete). some last.0) in
+      enter caller (omega only has_room) (refl,
+        λ _ _ _. (head, has_head, (omega, (λ wrong. absurd (omega only (wrong, is_opcode)),
+          λ _.
+            fetches_value caller memory (omega only has_room) may_run_out is_cache framed _ source
+              ty.0 listed.0.0 ty.2
+              λ own is_table. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                λ _. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                  λ _. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                    λ _.
+                      tries_path own offset_step ty.0 path is_table is_opcode (inl refl) listed.1
+                        listed.2
+                        (λ result after last later kept leads _ it.
+                          (λ _. (omega,
+                              goes_on _ after later (an_offset ty.0 path, wanted,
+                                as_numbers (max result 1 - 1) last.0 (omega only (it.0 refl))
+                                  ∙ sym (ap offset leads),
+                                kept)),
+                            λ wrong. absurd (omega only (wrong, is_opcode))))
+                        λ after later kept lacks.
+                          (λ _. (omega,
+                              goes_on _ after later
+                                (an_offset ty.0 path, wanted, sym (ap offset lacks), kept)),
+                            λ wrong. absurd (omega only (wrong, is_opcode))))))))))
+  run_step_spec _ (taking_constant source index) is_opcode _ listed have _ = λ Then goes_on.
+      let witness = first_value caller table now source [] have in
+      enter caller (omega only has_room) (refl,
+        λ _ _ _. (head, has_head, (omega, (λ wrong. absurd (omega only (wrong, is_opcode)),
+          λ _.
+            fetches_value caller memory (omega only has_room) may_run_out is_cache framed _ source
+              witness.0 listed.0 witness.2
+              λ own is_table. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                λ _. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                  λ _.
+                    (λ _. (index, listed.1,
+                        tries_constant caller memory (omega only has_room) is_cache own witness.0
+                          is_table index
+                          λ result after later right kept.
+                            let ends : (n : ℕ)
+                                → 0 < n
+                                → (¬ (result ≡ 0) → n ≡ result)
+                                → Then n after =
+                              λ n positive same. goes_on n after later (a_constant witness.0 index,
+                                ap (λ it. bind it λ value. some (a_constant value index)) witness.2,
+                                (positive, right n same), kept) in
+                            let it =
+                              head_at caller.is_linked later.is_cache witness.0
+                                (later.extends.table_at _ _ is_table) in
+                            let fits =
+                              caller.is_linked.is_placed.bytes_fit _ _
+                                (byte_at caller.is_linked 7
+                                  (slot_at (word_at caller.executable.built_in_address no_layout)
+                                    info_at)
+                                  0 caller.is_linked.has_no_layout).2 in
+                            (λ wrong. absurd (omega only (wrong, is_opcode)),
+                              λ _. (λ is_found. ends result (omega only is_found) λ _. refl,
+                                λ lacks. (it.n, in_cache it.has_word,
+                                  (λ _.
+                                    ends own
+                                      (omega only (table_fits caller.is_linked is_cache is_table).0)
+                                      λ wrong. absurd (wrong lacks),
+                                  λ _. (omega only fits.1,
+                                    ends _ omega λ wrong. absurd (wrong lacks))))))),
+                      λ wrong. absurd (omega only (wrong, is_opcode)))))))))
+  run_step_spec _ (making_vtable source) is_opcode _ listed have _ = λ Then goes_on.
+      let witness = first_value caller table now source [] have in
+      enter caller (omega only has_room) (refl,
+        λ _ _ _. (head, has_head, (omega, (λ wrong. absurd (omega only (wrong, is_opcode)),
+          λ _.
+            fetches_value caller memory (omega only has_room) may_run_out is_cache framed _ source
+              witness.0 listed.0 witness.2
+              λ own is_table. (λ wrong. absurd (omega only (wrong, is_opcode)),
+                λ _.
+                  (λ _.
+                      share_spec caller memory own witness.0 can_lay_out (omega only has_room)
+                        may_run_out is_cache is_table Then
+                        λ result after later it. goes_on result after later (a_dyn witness.0,
+                          ap (λ own. bind own λ value. some (a_dyn value)) witness.2, it.0, it.1),
+                    λ wrong. absurd (omega only (wrong, is_opcode))))))))
+  run_step_spec _ (taking_method source index more) is_opcode _ listed have _ = λ Then goes_on.
+      let it = first_value caller table now source more have in
+      enter caller (omega only has_room) (refl,
+        λ _ _ _. (head, has_head, (omega, (λ wrong. absurd (omega only (wrong, is_opcode)),
+          λ _.
+            fetches_value caller memory (omega only has_room) may_run_out is_cache framed _ source
+              it.0 listed.0.0 it.2
+              λ own is_table.
+                (λ _. (index, listed.0.1, (omega only (unit_fits caller.is_linked _ _ has_head).1,
+                    (head, has_head, (omega,
+                    method_entry_spec caller memory own index it.0 (omega only has_room) may_run_out
+                      is_cache is_table
+                      (λ may_fail.
+                        listed_more (trying caller may_fail) memory framed (head / 16) more
+                          listed.1.0 listed.1.1 it.1 it.3)
+                      Then
+                      λ result after later made.
+                        goes_on result after later (a_method it.0 index it.1,
+                          λ i.
+                            bind (it.2 i) λ witness.
+                              bind (it.3 i) λ values. some (a_method witness index values),
+                          (made.0, made.1), made.2))))),
+                  λ wrong. absurd (omega only (wrong, is_opcode)))))))
+  run_step_spec _ (applying_with_code id other sources) is_opcode _ listed have declared =
+      λ Then goes_on.
+        let values =
+          value_in
+            (traverse
+              (value_at caller.executable.program.declarations (depth_limit caller.executable) table
+                now)
+              sources)
+            have in
+        let callee : Callee = record { id = id; generic_args = values.0 } in
+        let wanted =
+          ap
+            (λ it. bind it (
+              applied caller.executable.program.declarations (depth_limit caller.executable) table
+                now (function_item id)))
+            values.1 in
+        let choice =
+          index_of (caller.executable.copies callee) other
+            (declared _ wanted refl (callee, other) (inl refl)) in
+        let to =
+          leads_to caller.is_linked (past at 2)
+            (caller.executable.recipe_address (function_item id)) listed.0 in
+        let code =
+          leads_to caller.is_linked (past at 6) (caller.executable.code_address other) listed.1 in
+        enter caller (omega only has_room) (refl,
+          λ _ _ _. (head, has_head, (omega,
+            (λ _. (below_frames caller omega,
+              (omega only (unit_fits caller.is_linked _ _ has_head).1, (below_frames caller omega,
+              (head, has_head, (omega, (omega only listed.2, (below_frames caller omega,
+              (below_frames caller omega, (to.0, to.2, (code.0, code.2,
+              applies_function caller
+                (keyed caller memory function_frame (past at 10) (head / 16 - 6))
+                (omega only has_room) may_run_out is_cache to.0 id values.0 code.0 to.1
+                (listed_key caller memory may_run_out is_cache framed _ _ sources values.0
+                  (omega only listed.2) listed.3 values.1)
+                (λ _. record {
+                  choice = suc choice.0;
+                  id = other;
+                  is_chosen = choice.1;
+                  is_at = code.1;
+                })
+                Then
+                λ result after later made. goes_on result after later (_, wanted, made.0,
+                  keeps_less
+                    (still_only_key caller
+                      (sets_key caller memory function_frame (past at 10) (head / 16 - 6))
+                      made.1).frames
+                    omega omega))))))))))),
+            λ wrong. absurd (omega only (wrong, is_opcode))))))

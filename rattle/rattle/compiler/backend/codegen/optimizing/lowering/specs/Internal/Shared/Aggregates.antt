@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code does that builds or takes apart a value whose layout is in a table.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Addr
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Assigning use Draft, IsAssembly, IsInField, Proceeds
+from Rattle.o3_tracking.specs.Known use Known, Run, size_of, types
+use Rattle.o3_tracking.specs.Shared.Loans as Tracked
+from Rattle.o3_tracking.specs.Shared.Open use HasSource, IsAddress
+from Rattle.o3_tracking.specs.Statements use Facts
+from Rattle.o3_tracking.specs.Within use Finds, Taken
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Shared.Lending use loan_of
+from Rattle.to_mid.specs.Internal.Shared.Open use HasOpen
+from Rattle.to_mid.specs.Internal.Shared.Steps use Steps
+from Rattle.to_mid.specs.Internal.Shared.Tables.Parts use IsPlaced, KeepsPlace
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use IsThere
+from Rattle.to_mid.specs.Internal.Statements use loans_in
+from Rattle.to_mid.specs.Internal.Temporaries use count, is_earlier_address
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, loans-Loan as Loan, shared-Shared as Shared,
+    shared-place-Located as Located
+from RattleDenotation.Context use concrete
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, lookup
+from RattleMachine.Thread use Computation
+from RattleTables.Table use IsIn
+from native.List use get_elem?
+from std.Bool use Bool, not, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub TellsOpenLocal : Lowering → Shared → Mir.Operand → (result : Bool) → Type 1
+TellsOpenLocal pass shared source result =
+    (it : Run)
+    → HasOpen it pass.layouts.now shared
+    → result ≡ not (is_closed it.plan.is_open source)
+
+abbrev pub IsChosen : List Mir.Operand → (are_open : Bool) → Run → (index : ℕ) → Type 0
+IsChosen sources are_open it index =
+    (source : Mir.Operand)
+    → get_elem? sources index ≡ some source
+    → not (is_closed it.plan.is_open source) ≡ are_open
+
+-- ## Finding a value and its table
+
+pub record IsStill (old new : Lowering) (result : Located) : Type 0 where
+  pub same_loans : loans_in new ≡ loans_in old
+  pub is_there : IsThere new.out result
+
+abbrev pub Places : (old new : Lowering) → Addr → Mir.TermIndex → Located → Type 1
+Places old new start term result =
+    (shared : Shared)
+    → is_earlier_address (count old.out) start ≡ true
+    → Steps old new shared shared λ it _ from to.
+      IsStill old new result
+      × ((known : Known) (now : MirState) (tree : Computation) (address : ℕ) (ty : Concrete)
+          → IsIn (Mir.generic term) (types it)
+          → lookup it.context.environment term ≡ some ty
+          → Finds it (taken_by old.out) from to known now tree (IsAddress it start address)
+              (λ (_ : Unit {0}). tree) (λ _ _. Unit) λ _. IsPlaced it result address ty)
+
+pub record Locates (it : Run) (taken : Taken) (from to : Code) (static : Tracked.Loans)
+    (loan : Tracked.Loan) (result : Located) : Type 1 where
+  pub start : Known → ℕ
+  pub finds :
+      (known : Known) (now : MirState) (tree : Computation) (stated : Mir.Ty) (ty : Concrete)
+      → (IsIn loan static → IsIn loan known.loans)
+      → is_some (known.locals loan.local) ≡ true
+      → get_elem? (types it) loan.local ≡ some stated
+      → concrete it.context stated ≡ some ty
+      → HasSource it known loan (start known)
+        × Finds it taken from to known now tree
+            (λ _ _. Unit)
+            (λ (_ : Unit {0}). tree)
+            (λ _ _. Unit)
+            λ _. IsPlaced it result (start known) ty
+
+mod _ (old new : Lowering) (before after : Shared) where
+  abbrev pub FindsWhole : Operand → Located → Loan → Type 1
+  FindsWhole source result loan = Steps old new before after λ it _ from to.
+      (local : ℕ)
+      → source ≡ Operand.Copy local
+      → (loan.local ≡ local)
+        × IsStill old new result
+        × Locates it (taken_by old.out) from to (loans_in old) (loan_of loan) result
+
+  -- ## Building
+
+  mod _ (whole : Located) (within : Tracked.Source) (variant : ℕ) where
+    abbrev pub BuildsOn :
+        (Given : Run → Draft → Concrete → Type 0)
+        (Adds : Run → Draft → Concrete → (at : ℕ) → Type 0)
+        → Type 1
+    BuildsOn Given Adds = Steps old new before after λ it _ from to.
+        (draft : Draft) (ty : Concrete) (WasDone : ℕ → Type 0) (Kept : MirState → Facts)
+        → KeepsPlace it whole draft.start ty Kept
+        → within ≡ draft.within
+        → draft.start + size_of it draft.target < 2 ^ 64
+        → Given it draft ty
+        → Proceeds it draft Kept (taken_by old.out) (taken_by new.out) from to (loans_in old)
+            (loans_in new) WasDone λ at. WasDone at ⊎ Adds it draft ty at
+
+    abbrev pub Assembles : List Mir.Operand → Run → Draft → Concrete → Type 0
+    Assembles sources it draft ty =
+        IsAssembly it draft.origin draft.target draft.whole ty variant sources
+
+    abbrev pub WritesSome : List Mir.Operand → (Chosen : Run → (index : ℕ) → Type 0) → Type 1
+    WritesSome sources Chosen = BuildsOn (Assembles sources) λ it draft ty.
+        IsInField it draft.origin draft.target draft.whole ty variant sources (Chosen it)
+
+    abbrev pub WritesField : (index : ℕ) → Mir.Operand → Type 1
+    WritesField index source =
+        (sources : List Mir.Operand)
+        → get_elem? sources index ≡ some source
+        → WritesSome sources λ _ chosen. chosen ≡ index
+
+    abbrev pub WritesFields : List Mir.Operand → (are_open : Bool) → Type 1
+    WritesFields sources are_open = WritesSome sources (IsChosen sources are_open)
+
+    abbrev pub Builds : List Mir.Operand → Type 1
+    Builds sources = BuildsOn (Assembles sources) λ _ _ _ _. Unit {0}

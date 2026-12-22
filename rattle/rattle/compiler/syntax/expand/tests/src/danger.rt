@@ -1,0 +1,359 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use expansion::{Error, Refusal, lower_danger, lower_danger_in, lower_danger_with};
+
+const SHARED: &str = "shared outer: Mutex<u32> level 2 = 0;\nshared inner: Mutex<u32> level 1 = 0;\nshared free: Mutex<u32> = 0;\nshared x: u32 = 0;\n";
+
+fn refusals(body: &str) -> Vec<(String, Refusal)> {
+    let text = format!("{SHARED}{body}");
+    match lower_danger(text.as_str(), "test", false) {
+        Ok(_) => Vec::new(),
+        Err(errors) => errors
+            .iter()
+            .filter_map(|(span, error)| match error {
+                Error::Danger(refusal) => {
+                    let start = span.start() as usize;
+                    let end = start + span.len() as usize;
+                    Some((String::from(&text[start..end]), *refusal))
+                }
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+fn lowered(body: &str) -> String {
+    let text = format!("{SHARED}{body}");
+    match lower_danger(text.as_str(), "test", false) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("{body} doesn't lower"),
+    }
+}
+
+#[test]
+fn a_call_under_a_lock_takes_only_lower_levels() {
+    let body = "fn same() { lock g = outer { *g += 1; } }\nproc p { lock g = outer { same(); } }\n";
+    assert_eq!(refusals(body), vec![(String::from("same"), Refusal::CallUnorderedLevel)]);
+    let body = "fn low() { lock g = inner { *g += 1; } }\nproc p { lock g = outer { low(); } }\n";
+    assert_eq!(refusals(body), Vec::new());
+}
+
+#[test]
+fn levels_are_followed_through_every_call() {
+    let body = "fn deep() { lock g = outer { *g += 1; } }\nfn middle() { deep(); }\nproc p { lock g = inner { middle(); } }\n";
+    assert_eq!(refusals(body), vec![(String::from("middle"), Refusal::CallUnorderedLevel)]);
+    let body = "fn again() { again(); lock g = outer { *g += 1; } }\nproc p { lock g = inner { again(); } }\n";
+    assert_eq!(refusals(body), vec![(String::from("again"), Refusal::CallUnorderedLevel)]);
+}
+
+#[test]
+fn a_call_under_a_leveled_lock_neither_waits_nor_takes_an_unleveled_lock() {
+    let body = "fn waits() -> u32 { load x until |v| v > 0 }\nproc p { lock g = outer { waits(); } }\n";
+    assert_eq!(refusals(body), vec![(String::from("waits"), Refusal::CallBlocksUnderLevel)]);
+    let body = "fn loose() { lock g = free { *g += 1; } }\nproc p { lock g = outer { loose(); } }\n";
+    assert_eq!(refusals(body), vec![(String::from("loose"), Refusal::CallUnleveledUnderLevel)]);
+    let body = "fn loose() { lock g = free { *g += 1; } }\nproc p { loose(); }\n";
+    assert_eq!(refusals(body), Vec::new());
+}
+
+#[test]
+fn a_function_reaches_shared_state_through_its_first_parameter() {
+    let text = lowered("fn bump<T: Into<u32>>(by: T) { fetch x += by.into(); }\nfn read() -> u32 { load x }\nproc p { bump(read()); }\n");
+    assert!(text.contains("fn bump<T: Into<u32>>(__dg_g: &'static __DgGlobals, by: T)"));
+    assert!(text.contains("fn read(__dg_g: &'static __DgGlobals)"));
+    assert!(text.contains("bump(__dg_g, read(__dg_g))"));
+    let text = lowered("fn item(n: u64) -> u64 { n + 1 }\nfn before(item: u64) -> u64 { item - 1 }\nproc p { store x = before(item(1)) as u32; }\n");
+    assert!(text.contains("fn before(item: u64) -> u64 { item - 1 }"), "{text}");
+}
+
+#[test]
+fn orderings_are_refused_by_operation() {
+    let body = "proc p { let v = load @acquire/relaxed x; store @release/relaxed x = v; }\n";
+    assert_eq!(
+        refusals(body),
+        vec![
+            (String::from("relaxed"), Refusal::LoadTwoOrderings),
+            (String::from("relaxed"), Refusal::UpdateTwoOrderings),
+        ]
+    );
+}
+
+#[test]
+fn a_quantifier_stands_in_predicates_only() {
+    let body = "invariant idle: forall k in 0..2 { k < 2 };\nproc p { let all = forall k in 0..2 { k < 2 }; }\n";
+    assert_eq!(refusals(body), vec![(String::from("forall"), Refusal::QuantifierInCode)]);
+    let text = lowered("invariant idle: forall k in 0..2 { k < 2 };\nexpect [] => overflow;\nproc p { store x = 1; }\n");
+    assert!(!text.contains("forall"));
+    assert!(!text.contains("overflow"));
+}
+
+fn model(text: &str) -> String {
+    match lower_danger(text, "test", true) {
+        Ok(Some(it)) => it.text,
+        Ok(None) => panic!("{text} doesn't parse"),
+        Err(errors) => {
+            let found: Vec<Error> = errors.iter().map(|(_, it)| *it).collect();
+            panic!("{text} is refused: {found:?}")
+        }
+    }
+}
+
+const COUNTED: &str = "shared flag: [bool; 2] = [false, false];\naux entered: u64 = 0;\nvariant bug;\nproc worker[i in 0..2] {\n    label idle;\n    store flag[i] = true;\n    aux { entered += 1; }\n    label cs;\n    store flag[i] = false;\n}\ninvariant one_inside: !(worker[0].at(cs) && worker[1].at(cs)) && entered <= 2;\nexpect [] => pass;\nexpect [bug] => violates one_inside;\n";
+
+#[test]
+fn a_model_build_keeps_aux_code_and_judges_invariants() {
+    let text = model(COUNTED);
+    assert!(text.contains("__dg_aux.entered += 1"), "{text}");
+    assert!(text.contains("pub entered: u64"), "{text}");
+    assert!(text.contains("fn __dg_violated() -> Option<&'static str>"), "{text}");
+    assert!(text.contains("return Some(\"one_inside\")"), "{text}");
+    assert!(text.contains("::std::danger::model::is_at(&__dg_g.__dg_model, __dg_pid_worker(((0)) as usize).index(), 622126801846138931u64)"), "{text}");
+    assert!(text.contains("::std::danger::model::publish(__dg_violated)"), "{text}");
+    assert!(text.contains("__dg_g.__dg_model.positions()[__dg_me].store(622126801846138931u64, ::std::sync::atomic::Ordering::Relaxed)"), "{text}");
+    assert!(text.contains("__dg_g.__dg_aux.peek(|__dg_aux: &mut __DgAux|"), "{text}");
+    assert!(text.contains("::std::danger::model::leave(&__dg_g.__dg_model, __dg_me)"), "{text}");
+    assert!(text.contains("::std::danger::model::expect(\"violates\", Some(\"one_inside\"))"), "{text}");
+}
+
+#[test]
+fn a_may_panic_process_ends_in_panicked_which_a_predicate_reads() {
+    let text = model("shared x: u64 = 0;\n#[may_panic]\nproc worker[i in 0..2] {\n    store x = 1;\n}\ninvariant calm: !panicked(worker[0]);\nexpect [] => pass;\n");
+    assert!(text.contains("if ::std::danger::may_panic(move || proc_worker("), "{text}");
+    assert!(text.contains("::std::danger::model::end_in_panic(&__dg_g.__dg_model, __dg_base_worker() + __dg_k)"), "{text}");
+    assert!(text.contains("::std::danger::model::has_panicked(&__dg_g.__dg_model, __dg_pid_worker(((0)) as usize).index())"), "{text}");
+    let native = lowered("shared x: u64 = 0;\n#[may_panic]\nproc worker { store x = 1; }\n");
+    assert!(native.contains("let _ = ::std::danger::may_panic(move || proc_worker("), "{native}");
+}
+
+#[test]
+fn a_native_build_erases_what_only_a_model_needs() {
+    let text = match lower_danger(COUNTED, "test", false) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("doesn't lower"),
+    };
+    assert!(!text.contains("entered"), "{text}");
+    assert!(!text.contains("::std::danger::model"), "{text}");
+}
+
+#[test]
+fn a_model_predicate_reads_shared_atomics_and_quantifies_over_processes() {
+    let text = model("shared count: u64 = 0;\nproc node[i in 0..3] { fetch count += 1; }\ninvariant bounded: count <= 3 && forall n in node { worker_ok(n) };\nfn worker_ok(n: usize) -> bool { n < 10 }\n");
+    assert!(text.contains("::std::danger_aux::peek(&__dg_g.count)"), "{text}");
+    assert!(text.contains("(0..__dg_count_node()).all(|__dg_k: usize| { let n = __dg_base_node() + __dg_k;"), "{text}");
+}
+
+#[test]
+fn aux_state_is_refused_outside_aux_code() {
+    let text = "aux seen: u64 = 0;\nproc p { let copy = seen; }\n";
+    match lower_danger(text, "test", true) {
+        Err(errors) => assert!(errors.iter().any(|(_, it)| matches!(it, Error::Danger(Refusal::AuxOutsideAux)))),
+        _ => panic!("aux state read outside aux code is not refused"),
+    }
+}
+
+#[test]
+fn a_model_build_takes_the_model_values_of_params() {
+    let text = "param ROUNDS: u64 = 200_000;\nmodel { ROUNDS = 0; }\nshared x: u64 = 0;\nproc p { store x = ROUNDS; }\n";
+    assert!(model(text).contains("pub const ROUNDS: u64 = 0;"));
+    match lower_danger(text, "test", false) {
+        Ok(Some(it)) => assert!(it.text.contains("pub const ROUNDS: u64 = 200_000;")),
+        _ => panic!("doesn't lower"),
+    }
+}
+
+fn refusals_in_both_builds(text: &str) -> Vec<(String, Refusal)> {
+    let mut found = Vec::new();
+    for is_model in [false, true] {
+        if let Err(errors) = lower_danger(text, "test", is_model) {
+            for (span, error) in errors.iter() {
+                if let Error::Danger(refusal) = error {
+                    let start = span.start() as usize;
+                    found.push((String::from(&text[start..start + span.len() as usize]), *refusal));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_predicate_observes_a_mailbox_or_a_lock() {
+    let text = "shared m: Mutex<u32> = 0;\nshared x: u64 = 0;\nproc p mailbox<u64> { lock g = m { *g += 1; } }\ninvariant small: *m < 3;\nproperty drains: always eventually p.mailbox.is_empty();\nrefines Spec { count: x, inside: m }\n";
+    let found = refusals_in_both_builds(text);
+    assert!(found.contains(&(String::from("mailbox"), Refusal::ObservesMailbox)), "{found:?}");
+    assert_eq!(found.iter().filter(|it| it.1 == Refusal::ObservesLock).count(), 4, "{found:?}");
+    let allowed = "shared x: u64 = 0;\nproc p { store x = 1; label cs; }\ninvariant small: x < 3 && p.at(cs);\nproperty done: eventually p.done();\n";
+    assert_eq!(refusals_in_both_builds(allowed), Vec::new());
+}
+
+const TERMINATING: &str = "shared done: bool = false;\naux in_flight: u64 = 0;\nproc node[i in 0..2] {\n    store done = false;\n    let mut active = true;\n    let mut sent: u64 = 0;\n    store done = true;\n    active = false;\n    sent += 1;\n}\ninvariant quiet: !done || forall n in node { !n.active } && in_flight == 0;\nproperty detected: forall n in node { !n.active && n.sent < 2 } leads_to done;\nproperty settles: eventually always done;\nproperty each for k in 0..2: node[k].active leads_to !node[k].active;\n";
+
+#[test]
+fn a_model_predicate_reads_process_variables_as_of_each_operation() {
+    let text = model(TERMINATING);
+    assert!(text.contains("::std::danger::model::Model::new(__dg_total(), 2)"), "{text}");
+    assert!(text.contains("<bool as ::std::danger::model::Word>::from_word(::std::danger::model::variable(&__dg_g.__dg_model, n, 0))"), "{text}");
+    assert!(text.contains("<u64 as ::std::danger::model::Word>::from_word(::std::danger::model::variable(&__dg_g.__dg_model, n, 1))"), "{text}");
+    assert!(text.contains("::std::danger::model::note(&__dg_g.__dg_model, __dg_me, 0, ::std::danger::model::Word::word(active))"), "{text}");
+    assert!(text.contains("::std::danger::model::operation(|| { ::std::danger::model::note(&__dg_g.__dg_model, __dg_me, 0, ::std::danger::model::Word::word(active)); "), "{text}");
+    let first_store = text.find(" = (false); ").expect("the first store");
+    let first_note = text.find("::std::danger::model::note(").expect("a note");
+    assert!(first_note > first_store, "a variable is noted only once it is declared: {text}");
+}
+
+#[test]
+fn properties_become_functions_that_the_explorer_options_name() {
+    let text = model(TERMINATING);
+    assert!(text.contains("pub fn __dg_from__detected() -> bool"), "{text}");
+    assert!(text.contains("pub fn __dg_to__detected() -> bool"), "{text}");
+    assert!(text.contains("pub fn __dg_to__settles() -> bool"), "{text}");
+    assert!(text.contains("::std::danger::model::finish(&__dg_g.__dg_model, __dg_me);"), "{text}");
+    assert!(!text.contains("pub fn __dg_from__settles()"), "{text}");
+    assert!(text.contains("pub fn __dg_from__each__1() -> bool"), "{text}");
+    assert!(text.contains("let k: usize = 1;"), "{text}");
+    assert!(text.contains("::std::danger::model::explore(\"--opaque std::danger_aux,std::lang::rust::sync,std::sync::mutex,os::lock --invariant test::__dg_invariant__quiet --leads-to test::__dg_from__detected,test::__dg_to__detected --eventually-always test::__dg_to__settles --leads-to test::__dg_from__each__0,test::__dg_to__each__0 --leads-to test::__dg_from__each__1,test::__dg_to__each__1\")"), "{text}");
+}
+
+#[test]
+fn a_variable_a_predicate_reads_needs_a_type_the_lowering_can_see() {
+    let text = "shared done: bool = false;\nproc node[i in 0..2] {\n    let mut seen = Vec::new();\n    store done = true;\n    seen.push(1u64);\n}\ninvariant quiet: forall n in node { n.seen.len() < 3 };\n";
+    match lower_danger(text, "test", true) {
+        Err(errors) => assert!(errors.iter().any(|(_, it)| matches!(it, Error::Danger(Refusal::ObservedVariable)))),
+        _ => panic!("lowered"),
+    }
+}
+
+#[test]
+fn a_transition_compares_two_views_of_the_shared_atomics() {
+    let text = model("shared head: u64 = 0;\nproc p { fetch head += 1; }\ntransition advances: old.head <= head;\n");
+    assert!(text.contains("pub struct __DgView { pub __dg_published: bool, pub head: <::std::sync::atomic::AtomicU64 as ::std::danger_aux::Peek>::Value, }"), "{text}");
+    assert!(text.contains("old.head <= __dg_new.head"), "{text}");
+    assert!(text.contains("pub fn __dg_next(old: &__DgView, new: &__DgView) -> bool"), "{text}");
+}
+
+#[test]
+fn announce_runs_the_monitor_that_observes_its_type() {
+    let text = model("enum Event { Seen(u64) }\nshared x: u64 = 0;\nproc p { aux { announce(Event::Seen(1)); } store x = 1; }\nmonitor InOrder observes Event {\n    var next: u64 = 0;\n    start state Watching {\n        on Event::Seen(value) => { assert!(value == next + 1); next += 1; goto Done; }\n    }\n    state Done {}\n}\n");
+    assert!(text.contains("__DgObserve::__dg_observe((Event::Seen(1)), __dg_aux)"), "{text}");
+    assert!(text.contains("impl __DgObserve for Event"), "{text}");
+    assert!(text.contains("pub InOrder: __DgMonitor_InOrder"), "{text}");
+    assert!(text.contains("(0, Event::Seen(value)) =>"), "{text}");
+    assert!(text.contains("__dg_state = 1;"), "{text}");
+}
+
+#[test]
+fn a_named_model_is_the_feature_that_names_it() {
+    let text = "param N: usize = 8;\nmodel { N = 2; }\nmodel big { N = 3; }\nshared x: u64 = 0;\nproc p[i in 0..N] { store x = 1; }\nexpect [] => pass;\nexpect [] model big => violates nothing;\n";
+    let plain = model(text);
+    assert!(plain.contains("pub const N: usize = 2;"), "{plain}");
+    assert!(plain.contains("model::expect(\"pass\", None)"), "{plain}");
+    assert!(!plain.contains("\"nothing\""), "{plain}");
+    let big = match lower_danger_with(text, "test", true, &[String::from("big")]) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("doesn't lower"),
+    };
+    assert!(big.contains("pub const N: usize = 3;"), "{big}");
+    assert!(big.contains("Some(\"nothing\")"), "{big}");
+    assert!(!big.contains("model::expect(\"pass\", None)"), "{big}");
+}
+
+#[test]
+fn native_items_leave_the_model_build_and_model_items_the_native_one() {
+    let text = "shared x: u64 = 0;\nproc p { store x = 1; }\n#[native]\nproc waiter { load x until |it| it == 1; }\n";
+    assert!(!model(text).contains("proc_waiter"));
+    assert!(lowered_native(text).contains("proc_waiter"));
+}
+
+fn lowered_native(text: &str) -> String {
+    match lower_danger(text, "test", false) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("doesn't lower"),
+    }
+}
+
+#[test]
+fn a_single_process_is_its_own_first_member() {
+    let text = model("shared x: u64 = 0;\nproc writer { store x = 1; }\nproperty finishes: always eventually writer[0].done();\n");
+    assert!(text.contains("::std::danger::model::is_done(&__dg_g.__dg_model, __dg_pid_writer().index())"), "{text}");
+}
+
+#[test]
+fn a_parameter_shadows_an_aux_name() {
+    let text = model("aux votes: u64 = 0;\nshared x: u64 = 0;\nfn twice(votes: u64) -> u64 { votes * 2 }\nproc p { store x = twice(1); aux { votes += 1; } }\n");
+    assert!(text.contains("{ votes * 2 }"), "{text}");
+}
+
+#[test]
+fn aux_code_calls_a_module_the_explorer_runs_inside_the_step() {
+    let text = model("shared x: u64 = 0;\naux seen: u64 = 0;\nproc p { store x = 1; aux { seen = 1; } }\n");
+    assert!(text.contains("__dg_aux: ::std::danger_aux::Aux::new(__DgAux { seen: 0, })"), "{text}");
+    assert!(text.contains("--opaque heap,global,alloc,std::sync::arc,std::sync::once_lock,std::danger_aux,std::lang::rust::sync,std::sync::mutex,os::lock"), "{text}");
+}
+
+#[test]
+fn strong_fairness_and_daemons_become_explorer_options() {
+    let text = model("shared x: u64 = 0;\nproc p daemon { store x = 1; }\nproc q { store x = 2; }\nfair strong q;\nproperty settles: eventually always x == 2;\n");
+    assert!(text.contains(" --daemon p"), "{text}");
+    assert!(text.contains(" --strong q"), "{text}");
+    let refused = refusals_in_both_builds("shared x: u64 = 0;\nproc q[i in 0..2] { store x = 2; }\nfair strong q[0];\nfair strong r;\n");
+    assert_eq!(refused, vec![
+        (String::from("q"), Refusal::StrongMember),
+        (String::from("r"), Refusal::UnknownProcess),
+        (String::from("q"), Refusal::StrongMember),
+        (String::from("r"), Refusal::UnknownProcess),
+    ]);
+}
+
+#[test]
+fn a_transition_is_a_refinement_the_explorer_checks() {
+    let text = model("shared head: u64 = 0;\nproc p { fetch head += 1; }\ntransition advances: old.head <= head;\n");
+    assert!(text.contains("pub fn __dg_init(_: &__DgView) -> bool { true }"), "{text}");
+    assert!(text.contains(" --refines test::__dg_view,test::__dg_init,test::__dg_next"), "{text}");
+}
+
+#[test]
+fn hot_monitor_entry_and_multi_monitor_lower() {
+    let src = "#[derive(Clone, Copy)]\nenum Ev { Go, Done }\nshared x: u64 = 0;\nproc p { aux { announce(Ev::Go); announce(Ev::Done); } store x = 1; }\nmonitor First observes Ev {\n    var entered: u64 = 0;\n    start state Idle { entry { entered += 1; } on Ev::Go => { goto Busy; } }\n    hot state Busy { on Ev::Done => { goto Idle; } }\n}\nmonitor Second observes Ev {\n    start state S { on Ev::Go => {} }\n}\n";
+    let text = model(src);
+    assert!(text.contains("__dg_is_hot"), "{text}");
+    assert!(text.contains("__dg_enter_First"), "{text}");
+    assert!(text.contains("--leads-to test::__dg_from__First,test::__dg_to__First"), "{text}");
+    assert!(text.contains("__dg_on_First(__dg_aux, self.clone())"), "{text}");
+    assert!(text.contains("__dg_on_Second(__dg_aux, self)"), "{text}");
+}
+
+#[test]
+fn tla_spec_refines_and_standalone_spec_lower() {
+    let src = "spec Counter {\n    var n: u64 = 0;\n    fair action inc() when n < 2 { n += 1; }\n    invariant ok: n <= 2;\n    property done: eventually n == 2;\n}\nshared count: u64 = 0;\nproc p { let _ = fetch count += 1; }\nrefines Counter { n: count, }\n";
+    let ref_text = model(src);
+    assert!(ref_text.contains("pub struct __DgSpec_Counter"), "{ref_text}");
+    assert!(ref_text.contains("pub fn __dg_refines_map__Counter() -> ::std::danger_aux::SpecImage"), "{ref_text}");
+    assert!(ref_text.contains("--refines test::__dg_refines_map__Counter,test::__dg_refines_init__Counter,test::__dg_refines_next__Counter"), "{ref_text}");
+    let spec_text = match lower_danger_with(src, "test", true, &[String::from("danger_spec_Counter")]) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("standalone spec doesn't lower"),
+    };
+    assert!(spec_text.contains("pub fn __dg_spec_inv__ok() -> bool"), "{spec_text}");
+    assert!(spec_text.contains("--daemon inc"), "{spec_text}");
+    assert!(spec_text.contains("--fair inc"), "{spec_text}");
+}
+
+#[test]
+fn submodule_danger_keeps_pub_fn_signatures_and_emits_model_main() {
+    let src = "shared count: u64 = 0;\npub fn bump() -> u64 { fetch count += 1 }\nproc p { let _ = bump(); }\ninvariant ok: count <= 2;\n";
+    let native = match lower_danger_in(src, "app::counter", false, &[], false) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("submodule native doesn't lower"),
+    };
+    assert!(native.contains("pub fn bump() -> u64 {"), "{native}");
+    assert!(native.contains("let __dg_g: &'static __DgGlobals = __dg_globals();"), "{native}");
+    assert!(native.contains("pub fn __dg_run()"), "{native}");
+    assert!(!native.contains("fn main()"), "{native}");
+    let model = match lower_danger_in(src, "app::counter", true, &[], false) {
+        Ok(Some(it)) => it.text,
+        _ => panic!("submodule model doesn't lower"),
+    };
+    assert!(model.contains("pub fn __dg_model_main()"), "{model}");
+    assert!(model.contains("--invariant app::counter::__dg_invariant__ok"), "{model}");
+}

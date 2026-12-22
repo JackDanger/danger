@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Breakpoints. One on code faults before the instruction. One on memory or a port usually traps
+-- after an access to its bytes; the manuals also let it be lost, or match other accesses nearby.
+-- SDM 3B 20.3.1, APM 2 13.1.3 and 13.1.7.
+use X86.Base.Address.{Bytes-loc, Loc, PAddr, Size32Up-wrap, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size
+use X86.Base.Size.{Size32Down-size}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  breakpointAfterMovSs, debugSetsBusLockBit, debugTrapsInexact, disabledPortBreakpoint,
+  disabledSlotsReported, gatherDefersFault, heldTrapFree, int1KeepsControls, int1KeepsHits,
+  longCodeBreakpoint, nextBreakpointReported, oldHitsKept, plainTrapsInexact, repOutlivesCode,
+  repProbesTarget, systemTrapsInexact, trapReportFree,
+}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.Quirk.{
+  faultNamesHeldHits, gdFaultNamesCode, heldHitsUnnamed, longBreakpointSplit, stiHoldsTrap,
+}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, divNat, eqBits, eqNat, false, none, some, subBits, subNat,
+  true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌>>>◌,
+  ◌^^^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog, Unmodelled}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{PlatformReq, Port, Req, Req-Ans}
+use X86.Machine.Request.Req.{
+  any, changeTlb, choice, fence, fetch, load, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, commit, cpu, detach, lift, modifyRegs, persist, pure, quirk, quirkIf,
+  raise, raiseIf, regs, shows, showsBare, showsIf, startRegs, stuck, when, whenQuirkIf, whenShown,
+  whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Debug
+use X86.State.Debug.{
+  BreakpointKind, Debug, DebugCtl-afterDebugException, Dr7-enabled, Dr7-length, Dr7-watchesReads,
+  PendingBreakpoint, PendingBreakpoint-hits, eqBreakpointKind, eqPendingBreakpoint,
+}
+use X86.State.Debug.PendingBreakpoint.{matched, perhaps, unnamed}
+use X86.State.Interrupt.{DebugCause, DebugCause-isTrap, DebugCause-record, Interrupt}
+use X86.State.Interrupt.DebugCause.{code, int1, registerAccess, singleStep, taskSwitch}
+use X86.State.Interrupt.Exception.{debug}
+use X86.State.Mode.{Regs-addressWidth, Regs-in64BitMode, Regs-trapDue, Regs-trapPending}
+use X86.State.Regs.{Regs, eqInterruptShadow}
+use X86.State.Regs.InterruptShadow.{movSs, sti}
+use X86.State.Translation.{AccessKind, Translation, eqAccessKind}
+use X86.Std.List
+
+pub record Breakpoint : Type 0 where
+  pub index : Nat
+  pub address : Bits 64
+  -- Address bits left out of the comparison.
+  pub ignored : Bits 64
+
+unfoldable pub covers : (b : Breakpoint) (la : Bits 64) → Bool
+covers b la = (la ^^^ b.address) &&& ~~~ b.ignored == 0 # 64
+
+-- On the page of a byte within 64 of `la`, as unselected lanes of a vector may match too.
+unfoldable pub near : (b : Breakpoint) (la : Bits 64) → Bool
+near b la =
+    List.any [ la - 64 # 64, la + 64 # 64 ]
+      (covers (record b { ignored = b.ignored ||| 0xFFF # 64 }))
+
+-- How many low bits of its mask a breakpoint uses.
+unfoldable pub maskBits : (c : CpuModel) (i : Nat) → BreakpointKind → Nat
+maskBits c i BreakpointKind.code = if CpuModel-has c Feature.wideBreakpointMasks then 32 else 12
+maskBits c i BreakpointKind.memory =
+    if CpuModel-has c Feature.wideBreakpointMasks || i == 0 then 32 else 0
+maskBits c i _ = 0
+
+-- AMD's address tags are not compared. APM 2 5.10.4.
+unfoldable pub tagBits : (r : Regs) (w : BreakpointKind) → Bits 64
+tagBits r w =
+    if w == BreakpointKind.memory && r.efer.uaie && Regs-in64BitMode r
+    then Bits.allOnes 64 <<< 57
+    else 0 # 64
+
+-- While any breakpoint is enabled, the others may be compared and reported too.
+unfoldable pub comparedSlots : Sem Debug
+comparedSlots = do
+  let d = (← regs).debug
+  all ← showsIf disabledSlotsReported (d.dr7.enables != 0 # 8)
+  pure (if all then record d { dr7.enables = Bits.allOnes 8 } else d)
+
+unfoldable pub breakpoints : (w : BreakpointKind) → Sem (List Breakpoint)
+breakpoints w = do
+  c ← cpu
+  d ← comparedSlots
+  let tag = tagBits (← regs) w
+  split ←
+      quirkIf longBreakpointSplit
+        (! (← regs).efer.lma && List.any (Debug.watching d w) λ i. Dr7-length d.dr7 i == 8)
+  pure (
+      List.map
+        (λ i.
+          let low = if split && Dr7-length d.dr7 i == 8 then 2 else Dr7-length d.dr7 i - 1 in
+          let mask =
+            Bits.zext 64 (Bits.zext (maskBits c i w) (Table.get d.mask (Bits.ofNat 2 i))) in
+          record {
+            index = i;
+            address = Table.get d.address (Bits.ofNat 2 i);
+            ignored = tag ||| mask ||| Bits.ofNat 64 low;
+          })
+        (Debug.watching d w))
+
+unfoldable pub hitsAt : (bs : List Breakpoint) (addresses : List (Bits 64)) → Bits 4
+hitsAt bs addresses = Bits.ofFlags 4 (List.map (λ b. (b.index, List.any addresses (covers b))) bs)
+
+-- The breakpoints on each kind of access.
+pub record ActiveBreakpoints : Type 0 where
+  pub stores : List Breakpoint
+  pub loads : List Breakpoint
+  pub ports : List Breakpoint
+
+unfoldable pub activeBreakpoints : Sem ActiveBreakpoints
+activeBreakpoints = do
+  let dr7 = (← regs).debug.dr7
+  memory ← breakpoints BreakpointKind.memory
+  pure (record {
+    stores = memory;
+    loads = List.filter (λ b. Dr7-watchesReads dr7 b.index) memory;
+    ports = (← breakpoints BreakpointKind.port);
+  })
+
+-- The translations so far, the breakpoints that matched, and whether any might have.
+pub record AccessLog : Type 0 where
+  pub translated : List (Bits 64 × PAddr)
+  pub hits : Bits 4
+  pub near : Bool
+
+-- Each byte is compared at every address that was translated to its page.
+unfoldable pub AccessLog-access : (w : AccessLog) (bs : List Breakpoint) (loc : Loc) → AccessLog
+AccessLog-access w bs loc =
+    let linear =
+      List.flatMap
+        (λ x.
+          List.map (λ a. Bits.splice x.0 0 (Bits.ofNat 12 a))
+            (List.filter (λ a. a / pageBytes == x.1 / pageBytes) loc))
+        w.translated in
+    record w { hits = w.hits ||| hitsAt bs linear }
+
+-- Two linear pages were translated to one physical page.
+unfoldable pub AccessLog-aliased : (w : AccessLog) → Bool
+AccessLog-aliased w =
+    List.any w.translated
+      λ x. List.any w.translated λ y. x.1 / pageBytes == y.1 / pageBytes && x.0 >>> 12 != y.0 >>> 12
+
+unfoldable pub AccessLog-usePort : (w : AccessLog) (bs : List Breakpoint) (p : Port) → AccessLog
+AccessLog-usePort w bs p =
+    let numbers =
+      List.map (Bits.ofNat 64)
+        (List.range' (Bits.toNat p.number) (Size.bits (Size32Down-size p.width) / 8)) in
+    record w { hits = w.hits ||| hitsAt bs numbers; near = w.near || ! List.isEmpty bs }
+
+unfoldable pub AccessLog-after :
+    (w : AccessLog) (x : ActiveBreakpoints) (q : Req) → Req-Ans q → AccessLog
+AccessLog-after w x (translate la _) (Translation.ok a) = record w {
+  translated = (la, a) ∷ w.translated;
+  near = w.near || List.any x.stores λ b. near b la;
+}
+AccessLog-after w x (load loc) _ = AccessLog-access w x.loads loc
+AccessLog-after w x (rmw _ loc _) _ = AccessLog-access w x.stores loc
+AccessLog-after w x (store _ bytes) _ = AccessLog-access w x.stores (Bytes-loc bytes)
+AccessLog-after w x (platform (PlatformReq.portIn p)) _ = AccessLog-usePort w x.ports p
+AccessLog-after w x (platform (PlatformReq.portOut p _)) _ = AccessLog-usePort w x.ports p
+AccessLog-after w x (any _) _ = w
+AccessLog-after w x (choice _) _ = w
+AccessLog-after w x (translate _ _) _ = w
+AccessLog-after w x (fetch _) _ = w
+AccessLog-after w x (fence _) _ = w
+AccessLog-after w x (Req.persist _) _ = w
+AccessLog-after w x (changeTlb _) _ = w
+AccessLog-after w x readApic _ = w
+AccessLog-after w x (writeApic _) _ = w
+AccessLog-after w x (platform _) _ = w
+AccessLog-after w x (translatePhysical _ _) _ = w
+AccessLog-after w x (virt _) _ = w
+
+-- The answer to `d` that puts the trap for finished parts before a later fault. A repeated
+-- instruction decides at its start. SDM 2 and APM 4 VPGATHERDD, SDM 3B 20.3.1.2.
+unfoldable pub AccessLog-trapFirst : (w : AccessLog) (d : Choice) → Option Bool
+AccessLog-trapFirst w gatherDefersFault = if w.hits == 0 # 4 then none else some true
+AccessLog-trapFirst w repProbesTarget = if w.hits == 0 # 4 then none else some false
+AccessLog-trapFirst w repOutlivesCode = some false
+AccessLog-trapFirst w _ = none
+
+unfoldable pub AccessLog-shows : (w : AccessLog) (d : Choice) → Prog Bool
+AccessLog-shows w d = elim (AccessLog-trapFirst w d) [
+  | some b ↦ Prog.bind (Prog.shows debugTrapsInexact) λ free. if free then Prog.shows d else ret b
+  | none ↦ Prog.shows d
+]
+
+unfoldable pub Prog-watching :
+    {α : Type 0} (x : ActiveBreakpoints) (w : AccessLog) → Prog α → Prog (α × AccessLog)
+Prog-watching x w (ret a) = ret (a, w)
+Prog-watching x w (exit e) = exit e
+Prog-watching x w (ask (choice d) k) = Prog.bind (AccessLog-shows w d) λ a. Prog-watching x w (k a)
+Prog-watching x w (ask q k) = ask q λ a. Prog-watching x (AccessLog-after w x q a) (k a)
+
+-- ## Noting hits
+
+unfoldable pub setDue : (due : PendingBreakpoint) (r : Regs) → Regs
+setDue due r = record r { breakpointDue = due }
+
+-- Clear the pending breakpoint and bus-lock traps. If `b`, a breakpoint trap may still follow.
+unfoldable pub resetDue : (b : Bool) (r : Regs) → Regs
+resetDue b r = record r {
+  breakpointDue = if b then perhaps else PendingBreakpoint.no;
+  busLockDue = false;
+}
+
+-- Code breakpoints with a length, and port breakpoints while CR4.DE is clear, need not match.
+unfoldable pub dropUndefined : (hits : Bits 4) → Sem (Bits 4)
+dropUndefined hits = do
+  r ← regs
+  let long =
+      List.filter (λ i. Dr7-length r.debug.dr7 i != 1) (Debug.watching r.debug BreakpointKind.code)
+  let ports = if r.cr4.de then [] else Debug.watching r.debug BreakpointKind.port
+  whenShownIf longCodeBreakpoint (! List.isEmpty long) (stuck Unmodelled.system)
+  whenShownIf disabledPortBreakpoint (! List.isEmpty ports) (stuck Unmodelled.system)
+  let doubtful = hits &&& Bits.ofFlags 4 (List.map (λ i. (i, true)) (long ++ ports))
+  if doubtful == 0 # 4 then pure hits else do pure (hits &&& ~~~ (doubtful &&& (← anyBits 4)))
+
+-- A trap is due for the hits, or under `doubt` perhaps due.
+unfoldable pub noteHits : (doubt : Choice) (found : Bits 4) → Sem Unit
+noteHits doubt found = do
+  let due = (← regs).breakpointDue
+  let hits = PendingBreakpoint-hits due ||| (← dropUndefined found)
+  if (← shows (if due == perhaps then debugTrapsInexact else doubt))
+      then modifyRegs (setDue perhaps)
+      else when (hits != 0 # 4) (modifyRegs (setDue (matched hits)))
+
+-- For an instruction that names a byte without loading it.
+unfoldable pub watchAsRead : (la : Bits 64) → Sem Unit
+watchAsRead la = do
+  let hits = hitsAt (← activeBreakpoints).loads [ la ]
+  when (hits != 0 # 4) (noteHits debugTrapsInexact hits)
+
+unfoldable pub rangeHits : (la : Bits 64) (bytes : Nat) (kind : AccessKind) → Sem (Bits 4)
+rangeHits la bytes kind = do
+  all ← activeBreakpoints
+  let width = Regs-addressWidth (← regs)
+  let start = Segmentation.untag (← regs) la
+  pure (
+      hitsAt (if kind == AccessKind.write then all.stores else all.loads)
+        (List.map (λ i. Size32Up-wrap width (start + Bits.ofNat 64 i)) (List.range bytes)))
+
+-- Bytes that are not accessed match too, if they are `watched`.
+unfoldable pub watchRange :
+    (watched : Sem Bool) (la : Bits 64) (bytes : Nat) (kind : AccessKind) → Sem Unit
+watchRange watched la bytes kind = do
+  hits ← rangeHits la bytes kind
+  when (hits != 0 # 4) do when (← watched) (noteHits plainTrapsInexact hits)
+
+-- Run `m` and note the breakpoints that its accesses hit. The hits are inexact under `doubt`, but
+-- under `debugTrapsInexact` if `m` switches tasks, is or follows a load of SS, or reaches a page
+-- through two addresses.
+unfoldable pub watchingAccesses : (doubt : Choice) (m : Sem Unit) → Sem Unit
+watchingAccesses doubt m = do
+  all ← activeBreakpoints
+  if List.isEmpty all.stores && List.isEmpty all.ports then m else do
+    tree ← detach do m; regs
+    x ← lift (Prog-watching all (record { translated = []; hits = 0 # 4; near = false }) tree)
+    let switched = x.0.tr.selector.index != (← regs).tr.selector.index
+    let held = List.any [ (← startRegs), x.0 ] λ r. r.interruptShadow == movSs
+    modifyRegs λ _. x.0
+    let odd = switched || held || AccessLog-aliased x.1
+    when x.1.near (noteHits (if odd then debugTrapsInexact else doubt) x.1.hits)
+
+-- ## Before an instruction
+
+-- Raise the pending debug trap for a data or port breakpoint or a bus lock. One that is only
+-- perhaps due may be skipped, and stays perhaps due while RF is set, as in a repeated instruction.
+unfoldable pub memoryBreakpoint : Sem Unit
+memoryBreakpoint = do
+  r ← regs
+  when (Regs-trapPending r) do
+    let mayWait = r.interruptShadow == sti && (← quirk stiHoldsTrap)
+    when (← if mayWait then shows heldTrapFree else pure true) do
+      late ← showsIf debugTrapsInexact (r.breakpointDue == perhaps)
+      raiseIf (Regs-trapDue r || late) (debug DebugCause.memory)
+      modifyRegs (resetDue r.systemFlags.rf)
+
+-- The trap that is due may no longer name the breakpoints that matched.
+unfoldable pub dropHeldHits : Sem Unit
+dropHeldHits = do
+  r ← regs
+  whenQuirkIf heldHitsUnnamed (Regs-trapDue r && ! r.busLockDue) (modifyRegs (setDue unnamed))
+
+-- After a software interrupt it may name no cause.
+unfoldable pub dropHeldCauses : Sem Unit
+dropHeldCauses = do
+  whenQuirkIf heldHitsUnnamed (Regs-trapDue (← regs))
+      (modifyRegs λ r. setDue unnamed (resetDue false r))
+
+unfoldable pub codeHits : Sem (Bits 4)
+codeHits = do
+  r ← regs
+  dropUndefined (hitsAt (← breakpoints BreakpointKind.code) [ Segmentation.instructionStart r ])
+
+unfoldable pub codeBreakpoint : Sem Unit
+codeBreakpoint = do
+  hits ← codeHits
+  r ← regs
+  raiseIf (hits &&& Dr7-enabled r.debug.dr7 != 0 # 4 && ! r.systemFlags.rf) (debug (code hits))
+
+-- A load of SS delays breakpoints by one instruction.
+unfoldable pub checkBreakpoints : Sem Unit
+checkBreakpoints = do
+  r ← regs
+  if r.interruptShadow == movSs
+      then whenShown breakpointAfterMovSs codeBreakpoint
+      else do memoryBreakpoint; codeBreakpoint
+
+-- ## What DR6 reports
+
+-- The choice under which DR6 may report any hits.
+unfoldable pub DebugCause-hitsFree : (r : Regs) → DebugCause → Choice
+DebugCause-hitsFree r taskSwitch = debugTrapsInexact
+DebugCause-hitsFree r registerAccess = systemTrapsInexact
+DebugCause-hitsFree r _ =
+    if r.breakpointDue == perhaps || r.busLockDue then debugTrapsInexact else trapReportFree
+
+unfoldable pub DebugCause-keepsHits : DebugCause → Choice
+DebugCause-keepsHits int1 = int1KeepsHits
+DebugCause-keepsHits _ = oldHitsKept
+
+-- Whether DR6 also names breakpoints on the instruction at RIP.
+unfoldable pub DebugCause-reportsCode : (r : Regs) → DebugCause → Sem Bool
+DebugCause-reportsCode r registerAccess = quirk gdFaultNamesCode
+DebugCause-reportsCode r cause =
+    showsIf nextBreakpointReported (DebugCause-isTrap cause && ! r.systemFlags.rf)
+
+unfoldable pub DebugCause-heldHits : (r : Regs) (cause : DebugCause) → Sem (Bits 4)
+DebugCause-heldHits r cause = do
+  let hits = PendingBreakpoint-hits r.breakpointDue
+  if DebugCause-isTrap cause || hits == 0 # 4
+      then pure hits
+      else do pure (if (← quirk faultNamesHeldHits) then hits else 0 # 4)
+
+unfoldable pub DebugCause-mayKeep : DebugCause → Sem Bool
+DebugCause-mayKeep int1 = shows int1KeepsControls
+DebugCause-mayKeep _ = pure false
+
+unfoldable pub DebugCause-setsBusLockBit : DebugCause → Sem Bool
+DebugCause-setsBusLockBit taskSwitch = anyBool
+DebugCause-setsBusLockBit _ = showsBare debugSetsBusLockBit
+
+unfoldable pub currentHits : (r : Regs) (cause : DebugCause) → Sem (Bits 4)
+currentHits r cause = do
+  if (← shows (DebugCause-hitsFree r cause)) then anyBits 4 else do
+    if (← DebugCause-reportsCode r cause)
+        then do pure ((← DebugCause-heldHits r cause) ||| (← codeHits))
+        else DebugCause-heldHits r cause
+
+-- The hits for DR6. Bits left by an earlier exception may stay.
+unfoldable pub reportedHits : (r : Regs) (cause : DebugCause) → Sem (Bits 4)
+reportedHits r cause = do
+  hits ← currentHits r cause
+  pure (if (← shows (DebugCause-keepsHits cause)) then hits ||| r.debug.dr6.hits else hits)
+
+-- Record the cause in DR6, perhaps set DR6.BLD, set DR6.RTM, and clear DR7.GD and the branch
+-- controls of DEBUGCTL. INT1 may skip each of the last three.
+unfoldable pub reportDebug : Interrupt → Sem Unit
+reportDebug (Interrupt.exception (debug cause)) = do
+  r ← regs
+  let d = r.debug
+  unlocked ← if d.dr6.noBusLock then pure true else DebugCause-setsBusLockBit cause
+  let old = record d.dr6 { noBusLock = unlocked && ! r.busLockDue }
+  let outside = old.noTransaction || ! (← DebugCause-mayKeep cause)
+  let dr6 =
+      DebugCause-record (record old { noTransaction = outside }) (← reportedHits r cause) cause
+  let guard = d.dr7.gd && (← DebugCause-mayKeep cause)
+  let dr7 = record d.dr7 { gd = guard }
+  let kept =
+      if (← DebugCause-mayKeep cause) then d.debugCtl else DebugCtl-afterDebugException d.debugCtl
+  persist λ s. record s { debug.dr6 = dr6; debug.dr7 = dr7; debug.debugCtl = kept }
+  persist (resetDue (Regs-trapPending r))
+reportDebug _ = pure tt
+
+unfoldable pub singleStepTrap : Sem Unit
+singleStepTrap = do commit; raise (debug singleStep)

@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The places that the slots hand out are apart, so each row of the table of callees is usable.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use xmm_number
+from Rattle.assembler.specs.Machine use register_number
+from Rattle.ids.types use At
+from Rattle.mid.types use Addr, Operand as Word
+from Rattle.o3_graph.specs.Meaning use place_of
+from Rattle.o3_graph.types use Callee, Graph
+from Rattle.o3_interface.specs.Names use Place, can_pass, in_register, in_xmm, on_stack
+from Rattle.o3_tracking.specs.Arguments use
+    last_places, next_place, places_for, places_of, result_places
+from Rattle.o3_tracking.specs.Words use is_same_place
+from Rattle.to_mid.specs.Internal.Calls use IsInOrder, IsListed
+from Rattle.to_mid.specs.Internal.Calls.Invoking use AddsPointer, Lends
+from Rattle.to_mid.specs.Internal.Calls.Parameters use TakesFirst
+from Rattle.to_mid.specs.Internal.Calls.Usable use
+    AreUsableRows, CanGive, CanSend, are_apart, can_give, can_send, is_apart_from, is_usable,
+    is_within, unusable
+from Rattle.to_mid.specs.Lemmas.Building.Lists use found_last
+from Rattle.to_mid.specs.Lemmas.Calls.Listing use listed_more
+from Rattle.to_mid.specs.Lemmas.Calls.Rows use row_added, still_a_run
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Arguments as Arguments,
+    call-arguments-Parameters as Parameters, call-convention-Slots as Slots,
+    function-Lowering as Lowering, value-Value as Value
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, by_address, float_register, in_float, in_many_words,
+    in_two_words, in_word, none_taken, not_passed, take_next, word_register
+from RattleLanguage.Options use all
+from RattleLists.Cases use both_true, by_test, same_some
+from RattleLists.Elements use passes_at
+from RattleLists.Tests use all-append, all_hold, passes_in
+from native.Bool use eq_of_all_below, leb, ltb, of_all_below
+from native.List use get_elem?, get_or, length, length-append
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Places come in order
+
+-- By a register's number, when a call takes it. The result's address and the pointer come last.
+abbrev rank : (number : ℕ) → ℕ
+rank number = get_or [ 8, 3, 2, 8, 8, 8, 1, 0, 4, 5, 7, 6 ] number 8
+
+-- The place isn't among those that are taken.
+abbrev is_later : Taken → Place → Bool
+is_later taken (in_register r) = leb taken.words (rank (register_number r))
+is_later taken (in_xmm x) = leb taken.floats (xmm_number x)
+is_later taken (on_stack index) = leb taken.stack index
+
+abbrev TakesMore : (old new : Taken) → Type 0
+TakesMore old new = (old.words ≤ new.words) × (old.floats ≤ new.floats) × (old.stack ≤ new.stack)
+
+was_later : (old new : Taken) (place : Place)
+    → TakesMore old new
+    → is_later new place ≡ true
+    → is_later old place ≡ true
+was_later _ _ (in_register _) more later = grind_qf only (more, later)
+was_later _ _ (in_xmm _) more later = grind_qf only (more, later)
+was_later _ _ (on_stack _) more later = grind_qf only (more, later)
+
+differs : (taken : Taken) (place other : Place)
+    → is_later taken place ≡ false
+    → is_later taken other ≡ true
+    → is_same_place place other ≡ false
+differs _ (in_register _) (in_register _) early late = grind_qf only (early, late)
+differs _ (in_xmm _) (in_xmm _) early late = grind_qf only (early, late)
+differs _ (on_stack _) (on_stack _) early late = grind_qf only (early, late)
+differs _ (in_register _) (in_xmm _) _ _ = refl
+differs _ (in_register _) (on_stack _) _ _ = refl
+differs _ (in_xmm _) (in_register _) _ _ = refl
+differs _ (in_xmm _) (on_stack _) _ _ = refl
+differs _ (on_stack _) (in_register _) _ _ = refl
+differs _ (on_stack _) (in_xmm _) _ _ = refl
+
+record Follow (taken : Taken) (places : List Place) : Type 0 where
+  each : all can_pass places ≡ true
+  apart : are_apart places ≡ true
+  later : all (is_later taken) places ≡ true
+
+one_before : (old new : Taken) (place : Place) (rest : List Place)
+    → TakesMore old new
+    → can_pass place ≡ true
+    → (is_later old place ≡ true) × (is_later new place ≡ false)
+    → Follow new rest
+    → Follow old (place ∷ rest)
+one_before old new place rest more can (is_free, is_taken) follow =
+    let apart : is_apart_from place rest ≡ true = all_hold _ rest λ other listed.
+      rw (differs new place other is_taken (passes_in _ rest other follow.later listed)) refl in
+    let later : all (is_later old) rest ≡ true =
+      all_hold _ rest
+        λ other listed. was_later old new other more (passes_in _ rest other follow.later listed) in
+    record { each = rw can follow.each; apart = rw apart follow.apart; later = rw is_free later }
+
+word_before : (taken : Taken) (rest : List Place)
+    → Follow (take_next in_word taken) rest
+    → Follow taken (next_place in_word taken ∷ rest)
+word_before taken rest =
+    by_test (ltb taken.words 6)
+      (λ is.
+        let inside : taken.words < 6 = grind_qf only is in
+        let ranked : rank (register_number (word_register taken.words)) ≡ taken.words =
+          eq_of_all_below 6 (λ n. rank (register_number (word_register n))) (λ n. n) refl _
+            inside in
+        rw is (
+          one_before taken _ _ rest (omega only)
+            (of_all_below 6 (λ n. can_pass (in_register (word_register n))) refl _ inside)
+            (rw ranked (grind_qf only))))
+      λ is. rw is (one_before taken _ _ rest (omega only) refl (grind_qf only))
+
+float_before : (taken : Taken) (rest : List Place)
+    → Follow (take_next in_float taken) rest
+    → Follow taken (next_place in_float taken ∷ rest)
+float_before taken rest =
+    by_test (ltb taken.floats 8)
+      (λ is.
+        let numbered : xmm_number (float_register taken.floats) ≡ taken.floats =
+          eq_of_all_below 8 (λ n. xmm_number (float_register n)) (λ n. n) refl _
+            (grind_qf only is) in
+        rw is (one_before taken _ _ rest (omega only) refl (rw numbered (grind_qf only))))
+      λ is. rw is (word_before taken rest)
+
+argument_before : (passing : Passing) (taken : Taken) (rest : List Place)
+    → Follow (after_argument passing taken) rest
+    → Follow taken (places_for passing taken ++ rest)
+argument_before not_passed _ _ follow = follow
+argument_before in_word taken rest follow = word_before taken rest follow
+argument_before (in_many_words _) taken rest follow = word_before taken rest follow
+argument_before by_address taken rest follow = word_before taken rest follow
+argument_before in_float taken rest follow = float_before taken rest follow
+argument_before in_two_words taken rest follow = word_before taken _ (word_before _ rest follow)
+
+few_words : (taken : Taken) → taken.words ≤ 6 → (take_next in_word taken).words ≤ 6
+few_words taken few = by_test (ltb taken.words 6) (λ is. rw is (grind_qf only is)) λ is. rw is few
+
+still_few :
+    (passing : Passing) (taken : Taken) → taken.words ≤ 6 → (after_argument passing taken).words ≤ 6
+still_few not_passed _ few = few
+still_few in_word taken few = few_words taken few
+still_few (in_many_words _) taken few = few_words taken few
+still_few by_address taken few = few_words taken few
+still_few in_two_words taken few = few_words _ (few_words taken few)
+still_few in_float taken few =
+    by_test (ltb taken.floats 8) (λ is. rw is few) λ is. rw is (few_words taken few)
+
+last_follow : (has_result_place has_pointer : Bool) (taken : Taken)
+    → taken.words ≤ 6
+    → Follow taken (last_places has_result_place has_pointer)
+last_follow true true _ few = record { each = refl; apart = refl; later = grind_qf only few }
+last_follow true false _ few = record { each = refl; apart = refl; later = grind_qf only few }
+last_follow false true _ few = record { each = refl; apart = refl; later = grind_qf only few }
+last_follow false false _ _ = record { each = refl; apart = refl; later = refl }
+
+all_follow : (passings : List Passing) (taken : Taken) (has_result_place has_pointer : Bool)
+    → taken.words ≤ 6
+    → Follow taken (places_of passings taken ++ last_places has_result_place has_pointer)
+all_follow [] taken has_result_place has_pointer few =
+    last_follow has_result_place has_pointer taken few
+all_follow (first ∷ rest) taken has_result_place has_pointer few =
+    rw (append_assoc (places_for first taken)) (
+      argument_before first taken _
+        (all_follow rest _ has_result_place has_pointer (still_few first taken few)))
+
+can_send_all : (passings : List Passing) (has_result_place has_pointer : Bool)
+    → can_send (places_of passings none_taken ++ last_places has_result_place has_pointer) ≡ true
+unfolding can_send
+can_send_all passings has_result_place has_pointer =
+    let follow = all_follow passings none_taken has_result_place has_pointer (omega only) in
+    rw follow.each follow.apart
+
+-- ## A call's locations
+
+mod _ {slots : Slots} (first : List At) (order : IsInOrder slots first) where
+  pub can_send_with : (last : List At) (has_result_place has_pointer : Bool)
+      → map place_of last ≡ last_places has_result_place has_pointer
+      → CanSend (first ++ last)
+  can_send_with _ has_result_place has_pointer same =
+      rw (map-append, order.lists.places, same)
+        (can_send_all order.passings has_result_place has_pointer)
+
+  pub can_send_alone : CanSend first
+  can_send_alone = subst CanSend (append-nil first) (can_send_with [] false false refl)
+
+  pub can_send_both : CanSend ((first ++ [ At.Gpr 11 ]) ++ [ At.Gpr 10 ])
+  can_send_both = rw (append_assoc first) (can_send_with _ true true refl)
+
+pub listed_can_send : {slots : Slots} {passings : List Passing} (locations : List At)
+    → IsListed slots locations passings
+    → CanSend locations
+listed_can_send {passings} locations listed =
+    can_send_alone locations (record { passings = passings; lists = listed })
+
+pub can_finish :
+    (old new : Builder) (passing : Passing) (home : Value) (before lent after : Arguments)
+    (room : prelude-Option Addr) (through : prelude-Option Word)
+    → IsInOrder before.slots before.locations
+    → Lends old new before lent passing home room
+    → AddsPointer lent after through
+    → CanSend after.locations
+can_finish _ _ _ _ _ _ _ None None order (_, _, same) again =
+    rw (again, same) (can_send_alone _ order)
+can_finish _ _ _ _ _ _ _ None (Some _) order (_, _, same) (pointer, is_pointer, adds) =
+    rw (adds.locations, same) (can_send_with _ order [ pointer ] false true (rw is_pointer refl))
+can_finish _ _ _ _ _ _ _ (Some _) None order (_, _, _, place, _, _, is_place, lends) again =
+    rw (again, lends.locations) (can_send_with _ order [ place ] true false (rw is_place refl))
+can_finish _ _ _ _ before _ _ (Some _) (Some _) order (_, _, _, place, _, _, is_place, lends)
+      (pointer, is_pointer, adds) =
+    rw (adds.locations, lends.locations, append_assoc before.locations)
+      (can_send_with _ order [ place, pointer ] true true (rw (is_place, is_pointer) refl))
+
+pub can_send_nothing : CanSend []
+unfolding can_send
+can_send_nothing = refl
+
+can_give_result : (passing : Passing) → can_give (result_places passing) ≡ true
+unfolding can_give
+can_give_result not_passed = refl
+can_give_result in_word = refl
+can_give_result in_two_words = refl
+can_give_result in_float = refl
+can_give_result by_address = refl
+can_give_result (in_many_words zero) = refl
+can_give_result (in_many_words (suc zero)) = refl
+can_give_result (in_many_words (suc (suc zero))) = refl
+can_give_result (in_many_words (suc (suc (suc zero)))) = refl
+can_give_result (in_many_words (suc (suc (suc (suc zero))))) = refl
+can_give_result (in_many_words (suc (suc (suc (suc (suc zero)))))) = refl
+can_give_result (in_many_words (suc (suc (suc (suc (suc (suc zero))))))) = refl
+can_give_result (in_many_words (suc (suc (suc (suc (suc (suc (suc zero)))))))) = refl
+can_give_result (in_many_words (suc (suc (suc (suc (suc (suc (suc (suc _))))))))) = refl
+
+pub can_give_as : (passing : Passing) (locations : List At)
+    → map place_of locations ≡ result_places passing
+    → CanGive locations
+can_give_as passing _ same = rw same (can_give_result passing)
+
+-- A value comes back in as many words as it is passed in.
+pub received_in_order :
+    (is_lent : ℕ → Bool) (old : Lowering) (total : ℕ) (new : Lowering) (it : Parameters)
+    → TakesFirst is_lent old total new it
+    → IsInOrder it.slots it.locations
+received_in_order _ _ zero _ _ (_, listed, _) = record { passings = []; lists = listed }
+received_in_order is_lent old (suc local) _ _ (middle, before, earlier, last) =
+    let order = received_in_order is_lent old local middle before earlier in
+    elim last [
+      | inl (_, receives) ↦ record {
+        passings = _;
+        lists = listed_more _ _ order.lists receives.adds.lists;
+      }
+      | inr (_, lends) ↦ record {
+        passings = _;
+        lists = listed_more _ _ order.lists lends.adds.lists;
+      }
+    ]
+
+-- ## The table
+
+still_usable : (table more : List At) (row : Callee)
+    → is_usable table row ≡ true
+    → is_usable (table ++ more) row ≡ true
+still_usable table more row usable =
+    let (inside, can) =
+      both_true (is_within table row.parameters && is_within table row.results) _ usable in
+    let parameters =
+      still_a_run table _ row.parameters _ (more, refl) (grind_qf only inside, refl) in
+    let results = still_a_run table _ row.results _ (more, refl) (grind_qf only inside, refl) in
+    rw (parameters, results, can) (grind_qf only (inside, length-append table more))
+
+-- The premises are those of `row_added`.
+pub one_more_row :
+    (new : Graph) (rows : List Callee) (table middle : List At) (row : Callee)
+    (parameters results : List At)
+    → new.callees ≡ rows ++ [ row ]
+    → (middle ≡ table ++ parameters) × (new.locations ≡ middle ++ results)
+    → (row.parameters.first ≡ length table) × (row.parameters.len ≡ length parameters)
+    → (row.results.first ≡ length middle) × (row.results.len ≡ length results)
+    → CanSend parameters × CanGive results
+    → unusable new.locations new.callees ≤ unusable table rows
+unfolding unusable
+one_more_row new rows table middle row parameters results callees tables first second
+      (sends, gives) =
+    let written =
+      row_added new rows table middle row parameters results callees tables first second in
+    let more = parameters ++ results in
+    let locations : new.locations ≡ table ++ more =
+      tables.1 ∙ ap (◌++ results) tables.0 ∙ append_assoc table parameters results in
+    let same : written.row ≡ row =
+      same_some
+        (sym written.is_at ∙ ap (λ it. get_elem? it (length rows)) callees ∙ found_last rows row) in
+    let last : is_usable new.locations row ≡ true =
+      rw (← same, written.has_parameters.1, written.has_results.1, sends, gives)
+        (grind_qf only (written.has_parameters.0, written.has_results.0)) in
+    by_test (all (is_usable table) rows)
+      (λ is.
+        let earlier : all (is_usable new.locations) rows ≡ true = rw locations (
+          all_hold _ rows
+            λ it listed. still_usable table more it (passes_in _ rows it is listed)) in
+        rw (callees, all-append, earlier, last) (omega only))
+      λ is. rw is (grind_qf only)
+
+pub none_is_unusable : (table : List At) → unusable table [] ≡ 0
+unfolding unusable
+none_is_unusable _ = refl
+
+pub are_usable : (graph : Graph) → unusable graph.locations graph.callees ≡ 0 → AreUsableRows graph
+unfolding unusable
+are_usable _ sound = grind_qf only sound
+
+pub row_is_inside : (graph : Graph) (number : ℕ) (row : Callee)
+    → unusable graph.locations graph.callees ≡ 0
+    → get_elem? graph.callees number ≡ some row
+    → (row.parameters.first + row.parameters.len ≤ length graph.locations)
+      × (row.results.first + row.results.len ≤ length graph.locations)
+row_is_inside graph number row sound found =
+    let table = graph.locations in
+    let usable = passes_at (is_usable table) _ number (are_usable graph sound) found in
+    let (inside, _) =
+      both_true (is_within table row.parameters && is_within table row.results) _ usable in
+    grind_qf only inside

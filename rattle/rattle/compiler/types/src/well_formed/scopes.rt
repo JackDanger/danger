@@ -1,0 +1,683 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests of a table against the items that it mentions.
+
+mod bindings;
+mod exact;
+mod uses;
+
+ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+ghost { from Rattle.types.specs.Arity use least_children };
+ghost {
+  from Rattle.types.specs.Internal.Viewing use
+    AreEntries, AreNeeded, IsAt, IsPath, Leads, ShowsAtAll, outer_of, seen
+};
+ghost {
+  from Rattle.types.specs.Checks.Kinds use
+    AreArguments, AsksPlainly, HasArguments, IsBoundWithout, IsBuiltIn, IsDeclared, IsKinded,
+    IsParameter, IsPlain, IsScope, IsStated, IsWitness, Suits, UsesBelow, is_binding, parameter_in,
+    shows, trait_in
+};
+ghost { from Rattle.types.specs.Closure.Mentions use id_in };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost {
+  from Rattle.types.types use
+    head-Head as Head, item-parameters-Parameter as Parameter, table-Ty as Ty
+};
+ghost { from RattleLemmas.Options use IfSome, and_then as option_and_then };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+
+use super::view::{
+    View, asked_at, implemented_by, lifetime_count, parameter_count, parameter_shows, trait_in,
+};
+use crate::{Generics, Head, Item, Lifetime, Outlives, Parameter, Sort, Table, Ty};
+use base::ItemId;
+
+/// A table, with what its types may mention.
+#[derive(Clone, Copy)]
+pub struct In<'a> {
+    view: View<'a>,
+    table: &'a Table,
+    generics: &'a Generics,
+}
+
+impl<'a> In<'a> {
+    pub fn new(view: View<'a>, table: &'a Table, generics: &'a Generics) -> Self
+        ensures view { result.view ≡ view }
+        ensures table { result.table.now ≡ table.now }
+        ensures generics { result.generics.now ≡ generics.now }
+    {
+        In {
+            view,
+            table,
+            generics,
+        }
+    }
+
+    #[inline]
+    pub(super) fn view(self) -> View<'a>
+        ensures { result ≡ self.view }
+    {
+        self.view
+    }
+
+    #[inline]
+    pub(super) fn table(self) -> &'a Table
+        ensures { result.now ≡ self.table.now }
+    {
+        self.table
+    }
+
+    pub fn is_scope(self) -> bool
+        ensures {
+            IsTrue result
+            ↔ IsScope (seen self.view) self.table.now self.generics.now
+        }
+    {
+        self.has_kinded_entries() && self.has_generics()
+    }
+
+    /// What is left to test once each entry has passed.
+    #[inline(always)]
+    pub(super) fn has_generics(self) -> bool
+        requires { AreEntries (seen self.view) self.table.now self.generics.now }
+        ensures {
+            IsTrue result
+            ↔ IsScope (seen self.view) self.table.now self.generics.now
+        }
+    {
+        self.has_parameters() && self.are_stated(self.generics.outlives())
+    }
+
+    /// They are the first entries, and each bound names only earlier witnesses.
+    fn has_parameters(self) -> bool
+        ensures first {
+            IsTrue result
+            → (ty : Ty) → ty.index < length self.generics.now.parameters
+            → Has self.table.now ty
+              × (parameter_in (node_at self.table.now ty).head ≡ Some ty.index)
+        }
+        ensures bounds {
+            IsTrue result
+            → All
+                (IsParameter (seen self.view) self.table.now self.generics.now)
+                self.generics.now.parameters
+        }
+        ensures earlier {
+            IsTrue result
+            → (index : ℕ) (bound : Ty)
+            → slice_get self.generics.now.parameters index ≡ Some (Parameter.Witness bound)
+            → UsesBelow
+                (seen self.view)
+                self.table.now self.generics.now index bound
+        }
+        ensures complete {
+            IsScope (seen self.view) self.table.now self.generics.now
+            → IsTrue result
+        }
+    {
+        let (parameters, mut needs) = (self.generics.parameters(), Vec::new());
+        for index in 0..self.generics.parameter_count() {
+            if !self.is_at(&mut needs, index, &parameters[index as usize]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_at(self, needs: &mut Vec<u64>, index: u32, parameter: &Parameter) -> bool
+        requires { AreNeeded (seen self.view) self.table.now self.generics.now needs.old }
+        ensures needs {
+            AreNeeded
+              (seen self.view)
+              self.table.now self.generics.now needs.new
+        }
+        ensures at {
+            IsTrue result
+            ↔ IsAt
+                (seen self.view)
+                self.table.now self.generics.now index parameter.now
+        }
+    {
+        let ty = Ty::from_index(index);
+        if !self.table.has(ty)
+            || !matches!(self.table.head_at(ty), Head::Parameter(own) if own == index)
+        {
+            return false;
+        }
+        match *parameter {
+            Parameter::Witness(bound) => {
+                self.is_bound(bound) && self.uses_below_with(needs, index as u64, bound)
+            }
+            _ => true,
+        }
+    }
+
+    fn has_kinded_entries(self) -> bool
+        ensures {
+            IsTrue result
+            ↔ AreEntries (seen self.view) self.table.now self.generics.now
+        }
+    {
+        for index in 0..self.table.len() {
+            let ty = Ty::from_index(index);
+            if !self.is_entry(ty, self.view.named_by(self.table.head_at(ty))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `named` is the item that its head names.
+    #[inline(always)]
+    pub(super) fn is_entry(self, ty: Ty, named: Option<&Item>) -> bool
+        requires has { Has self.table.now ty }
+        requires named {
+            option_copied named
+            ≡ option_and_then (seen self.view) (id_in (node_at self.table.now ty).head)
+        }
+        ensures {
+            IsTrue result
+            ↔ IsKinded (seen self.view) self.table.now self.generics.now ty
+        }
+    {
+        let (head, lifetimes) = (self.table.head_at(ty), self.table.lifetimes_at(ty));
+        self.has_arguments(head, named, lifetimes, self.table.children_at(ty))
+            && self.are_declared(lifetimes)
+    }
+
+    // Witnesses
+
+    #[inline(always)]
+    pub fn shows(self, ty: Ty) -> Option<ItemId>
+        requires { Has self.table.now ty }
+        ensures {
+            result ≡ shows (seen self.view) self.table.now self.generics.now ty
+        }
+    {
+        self.shows_within(ty)
+    }
+
+    fn shows_within(self, ty: Ty) -> Option<ItemId>
+        requires { Has self.table.now ty }
+        ensures {
+            ShowsAtAll (seen self.view) self.table.now self.generics.now ty result
+        }
+    {
+        let Some(outer) = self.outer_of(ty) else {
+            return self.root_shows(ty);
+        };
+        if self.outer_of(outer).is_none() {
+            return self.part_shows(ty, outer, self.root_shows(outer));
+        }
+        self.shows_by_path(ty)
+    }
+
+    /// The witness that this one is a part of.
+    #[inline]
+    fn outer_of(self, ty: Ty) -> Option<Ty>
+        requires { Has self.table.now ty }
+        ensures value { result ≡ outer_of self.table.now ty }
+        ensures leads {
+            IfSome result λ it. Has self.table.now it × Leads self.table.now ty it
+        }
+    {
+        match self.table.head_at(ty) {
+            Head::Part(_) | Head::Apply(_) => self.table.children_at(ty).first().copied(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn root_shows(self, ty: Ty) -> Option<ItemId>
+        requires has { Has self.table.now ty }
+        requires root { outer_of self.table.now ty ≡ None }
+        ensures {
+            ShowsAtAll (seen self.view) self.table.now self.generics.now ty result
+        }
+    {
+        match self.table.head_at(ty) {
+            Head::Parameter(index) => parameter_shows(self.table, self.generics, index as usize),
+            Head::Impl(id) => self.view.impl_shows(id),
+            Head::BuiltIn(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn part_shows(self, ty: Ty, outer: Ty, shown: Option<ItemId>) -> Option<ItemId>
+        requires leads { Leads self.table.now ty outer }
+        requires shown { ShowsAtAll (seen self.view) self.table.now self.generics.now outer shown }
+        ensures {
+            ShowsAtAll (seen self.view) self.table.now self.generics.now ty result
+        }
+    {
+        match self.table.head_at(ty) {
+            Head::Part(index) => self.view.part_shows(shown?, index),
+            Head::Apply(index) => self.view.family_at(shown?, index),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    fn shows_by_path(self, ty: Ty) -> Option<ItemId>
+        requires { Has self.table.now ty }
+        ensures {
+            ShowsAtAll (seen self.view) self.table.now self.generics.now ty result
+        }
+    {
+        let (mut path, mut root) = (Vec::new(), ty);
+        while let Some(outer) = self.outer_of(root) {
+            path.push(root);
+            root = outer;
+        }
+        self.shows_along(&path, root, ty)
+    }
+
+    fn shows_along(self, path: &[Ty], root: Ty, ty: Ty) -> Option<ItemId>
+        requires path { IsPath self.table.now ty path.now root }
+        requires root { Has self.table.now root × (outer_of self.table.now root ≡ None) }
+        ensures {
+            ShowsAtAll (seen self.view) self.table.now self.generics.now ty result
+        }
+    {
+        let (mut shown, mut outer, mut left) = (self.root_shows(root), root, path.len());
+        while left > 0 {
+            left -= 1;
+            shown = self.part_shows(path[left], outer, shown);
+            outer = path[left];
+        }
+        shown
+    }
+
+    fn first_of(self, terms: &[Ty]) -> Option<ItemId>
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            result ≡ option_and_then
+              (shows (seen self.view) self.table.now self.generics.now)
+              (slice_get terms.now 0)
+        }
+    {
+        self.shows(*terms.first()?)
+    }
+
+    fn after_first<'b>(self, terms: &'b [Ty]) -> &'b [Ty]
+        requires { All (Has self.table.now) terms.now }
+        ensures value { result.now ≡ drop 1 terms.now }
+        ensures has { All (Has self.table.now) result.now }
+        ensures fewer { length result.now ≤ length terms.now }
+    {
+        if terms.is_empty() { terms } else { &terms[1..] }
+    }
+
+    pub fn shows_this(self, ty: Ty, wanted: ItemId) -> bool
+        requires { Has self.table.now ty }
+        ensures {
+            IsTrue result
+            ↔ shows (seen self.view) self.table.now self.generics.now ty
+              ≡ Some wanted
+        }
+    {
+        matches!(self.shows(ty), Some(id) if id == wanted)
+    }
+
+    fn are_witnesses(self, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (IsWitness (seen self.view) self.table.now self.generics.now)
+                terms.now
+        }
+    {
+        for it in terms {
+            if !self.shows(*it).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Arguments
+
+    #[inline(always)]
+    pub fn are_arguments(self, item: &Item, first: u64, terms: &[Ty], left: u64) -> bool
+        requires {
+            All (Has self.table.now) terms.now
+            × (first + length terms.now + left < 18446744073709551616)
+        }
+        ensures {
+            IsTrue result
+            ↔ AreArguments
+                (seen self.view)
+                self.table.now self.generics.now item.now first terms.now left
+        }
+    {
+        if first + terms.len() as u64 + left != parameter_count(item) {
+            return false;
+        }
+        for index in 0..terms.len() {
+            if !self.suits(item, first as usize + index, terms[index]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn suits(self, item: &Item, index: usize, ty: Ty) -> bool
+        requires { Has self.table.now ty }
+        ensures {
+            IsTrue result
+            ↔ Suits
+                (seen self.view)
+                self.table.now self.generics.now item.now index ty
+        }
+    {
+        match asked_at(item, index) {
+            Some(wanted) => self.shows_this(ty, wanted),
+            None => true,
+        }
+    }
+
+    /// It counts the children too, so that one match serves both.
+    #[inline]
+    fn has_arguments(
+        self,
+        head: Head,
+        named: Option<&Item>,
+        lifetimes: &[Lifetime],
+        children: &[Ty],
+    ) -> bool
+        requires named { option_copied named ≡ option_and_then (seen self.view) (id_in head) }
+        requires few {
+            All (Has self.table.now) children.now
+            × (length children.now ≤ 4294967295)
+            × (length lifetimes.now ≤ 4294967295)
+        }
+        ensures children { IsTrue result → least_children head ≤ length children.now }
+        ensures arguments {
+            IsTrue result
+            → HasArguments
+                (seen self.view)
+                self.table.now self.generics.now head lifetimes.now children.now
+        }
+        ensures complete {
+            least_children head ≤ length children.now
+            → HasArguments
+                (seen self.view)
+                self.table.now self.generics.now head lifetimes.now children.now
+            → IsTrue result
+        }
+    {
+        let count = lifetimes.len() as u64;
+        match head {
+            Head::Parameter(index) => (index as usize) < self.generics.parameters().len(),
+            Head::Reference(_) => count == 1 && !children.is_empty(),
+            Head::Pointer { .. } | Head::Function { .. } => !children.is_empty(),
+            Head::MaybeUninit | Head::Tuple | Head::Binding(_) => !children.is_empty(),
+            Head::Array => children.len() >= 2,
+            Head::Named(_) => matches!(
+                named,
+                Some(item) if Sort::of(item) == Sort::Data && count == lifetime_count(item) && self.are_arguments(item, 0, children, 0)
+            ),
+            Head::Dyn => count == 1 && self.are_object_bounds(children),
+            Head::Bound { has_self, .. } => !(has_self && children.is_empty())
+                && matches!(
+ named,
+ Some(item) if Sort::of(item) == Sort::Trait
+ && item.generics().parameters().len().saturating_sub(crate::closed::arity::left_out(has_self)) <= children.len()
+),
+            Head::Impl(_) => matches!(
+                named,
+                Some(item) if Sort::of(item) == Sort::Impl
+                    && matches!(implemented_by(item), Some(shown) if self.view.is_plain(shown))
+                    && count <= lifetime_count(item)
+                    && self.are_arguments(item, 0, children, 0)
+            ),
+            Head::Part(index) => matches!(
+                self.first_of(children),
+                Some(id) if !children.is_empty() && self.view.part_at(id, index).is_some()
+            ),
+            Head::Apply(index) => !children.is_empty() && self.applies(index, lifetimes, children),
+            Head::BuiltIn(_) => matches!(
+                named,
+                Some(item) if Sort::of(item) == Sort::Trait
+                    && item.generics().inherited() == 0
+                    && lifetime_count(item) == 0
+                    && !children.is_empty()
+                    && self.is_built_in(item, children)
+            ),
+            Head::DynTable => {
+                !children.is_empty() && self.are_witnesses(self.after_first(children))
+            }
+            _ => true,
+        }
+    }
+
+    fn applies(self, index: u32, lifetimes: &[Lifetime], children: &[Ty]) -> bool
+        requires {
+            All (Has self.table.now) children.now
+            × (length children.now ≤ 4294967295)
+            × (length lifetimes.now ≤ 4294967295)
+        }
+        ensures {
+            IsTrue result
+            ↔ HasArguments
+                (seen self.view)
+                self.table.now self.generics.now
+                (Head.Apply index)
+                lifetimes.now children.now
+        }
+    {
+        if let Some(id) = self.first_of(children)
+            && let Some(outer) = self.view.find(id)
+            && let Some(family_id) = self.view.family_at(id, index)
+            && let Some(family) = self.view.find_a(Sort::Trait, family_id)
+        {
+            return lifetime_count(outer) + lifetimes.len() as u64 <= lifetime_count(family)
+                && self.are_arguments(
+                    family,
+                    parameter_count(outer),
+                    self.after_first(children),
+                    1,
+                );
+        }
+        false
+    }
+
+    fn is_built_in(self, item: &Item, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ IsBuiltIn
+                (seen self.view)
+                self.table.now self.generics.now item.now terms.now
+        }
+    {
+        if let &[pointer, second] = terms {
+            return if matches!(self.table.head_at(second), Head::Tuple | Head::Scalar(_)) {
+                parameter_count(item) == 3 && !self.table.children_at(pointer).is_empty()
+            } else {
+                parameter_count(item) == 2 && self.shows(second).is_some()
+            };
+        }
+        parameter_count(item) == 2 && self.are_witnesses(self.after_first(terms))
+    }
+
+    // Bounds
+
+    pub fn is_bound(self, ty: Ty) -> bool
+        ensures {
+            IsTrue result
+            ↔ Has self.table.now ty
+              × IsBoundWithout
+                  (seen self.view)
+                  self.table.now self.generics.now 0 ty
+        }
+    {
+        self.table.has(ty) && self.is_bound_without(0, ty)
+    }
+
+    fn are_object_bounds(self, bounds: &[Ty]) -> bool
+        requires { All (Has self.table.now) bounds.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (λ bound.
+                  IsBoundWithout
+                    (seen self.view)
+                    self.table.now self.generics.now 1 bound
+                  × IfSome (trait_in self.table.now bound) (IsPlain (seen self.view)))
+                bounds.now
+        }
+    {
+        for it in bounds {
+            if !(self.is_bound_without(1, *it) && self.is_of_plain(*it)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_of_plain(self, bound: Ty) -> bool
+        ensures {
+            IsTrue result
+            ↔ IfSome (trait_in self.table.now bound) (IsPlain (seen self.view))
+        }
+    {
+        match trait_in(self.table, bound) {
+            Some(id) => self.view.is_plain(id),
+            None => true,
+        }
+    }
+
+    fn is_bound_without(self, missing: u64, ty: Ty) -> bool
+        requires { Has self.table.now ty × (missing ≤ 1) }
+        ensures {
+            IsTrue result
+            ↔ IsBoundWithout
+                (seen self.view)
+                self.table.now self.generics.now missing ty
+        }
+    {
+        if let Head::Bound { trait_id, .. } = self.table.head_at(ty)
+            && let Some(item) = self.view.find_a(Sort::Trait, trait_id)
+        {
+            let children = self.table.children_at(ty);
+            if let Some(given) = parameter_count(item).checked_sub(1 + missing)
+                && let Some((terms, bindings)) = children.split_at_checked(given as usize)
+            {
+                return self.table.lifetimes_at(ty).len() as u64 == lifetime_count(item)
+                    && self.are_arguments(item, missing, terms, 1)
+                    && self.bind_nothing(terms)
+                    && self.bind_parts(missing, trait_id, bindings);
+            }
+        }
+        false
+    }
+
+    fn bind_nothing(self, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ All (λ it. is_binding (node_at self.table.now it).head ≡ false) terms.now
+        }
+    {
+        for it in terms {
+            if self.is_binding(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn is_binding(self, ty: Ty) -> bool
+        requires { Has self.table.now ty }
+        ensures { result ≡ is_binding (node_at self.table.now ty).head }
+    {
+        matches!(self.table.head_at(ty), Head::Binding(_))
+    }
+
+    pub fn asks_plainly(self, count: u64) -> bool
+        ensures {
+            IsTrue result
+            ↔ AsksPlainly (seen self.view) self.table.now self.generics.now count
+        }
+    {
+        for index in 0..count {
+            if let Some(id) = parameter_shows(self.table, self.generics, index as usize)
+                && !self.view.is_plain(id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Lifetimes
+
+    #[inline]
+    fn is_declared(self, lifetime: Lifetime) -> bool
+        ensures {
+            IsTrue result
+            ↔ IsDeclared
+                (seen self.view)
+                self.table.now self.generics.now lifetime
+        }
+    {
+        match lifetime {
+            Lifetime::Declared(index) => (index as usize) < self.generics.lifetimes().len(),
+            _ => true,
+        }
+    }
+
+    pub fn are_declared(self, lifetimes: &[Lifetime]) -> bool
+        ensures {
+            IsTrue result
+            ↔ All
+                (IsDeclared (seen self.view) self.table.now self.generics.now)
+                lifetimes.now
+        }
+    {
+        for it in lifetimes {
+            if !self.is_declared(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_stated(self, bounds: &[Outlives]) -> bool
+        ensures {
+            IsTrue result
+            ↔ All
+                (IsStated (seen self.view) self.table.now self.generics.now)
+                bounds.now
+        }
+    {
+        for it in bounds {
+            if !self.is_stated(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_stated(self, bound: Outlives) -> bool
+        ensures {
+            IsTrue result
+            ↔ IsStated (seen self.view) self.table.now self.generics.now bound
+        }
+    {
+        match bound {
+            Outlives::Lifetime { longer, shorter } => {
+                self.is_declared(longer) && self.is_declared(shorter)
+            }
+            Outlives::Type(ty, shorter) => self.table.has(ty) && self.is_declared(shorter),
+        }
+    }
+}

@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is known of each instruction's registers and constant.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.parts.specs.Lay use fits8
+from Rattle.parts.specs.Lemmas.Constants use
+    constant, high, i16, i32, i8, nothing, short16, short32, tail, u16, u32, u64, u8, z32, z8
+from Rattle.parts.specs.Lemmas.View use Bounds, Distance, Known, Knows, place
+from Rattle.parts.specs.Spells use Encodable
+from Rattle.parts.specs.Table use
+    Fit, FitImm, FitOp, FitRel, alu_digit, alu_imm, cond_code, constant_by, jump, op_parts,
+    parts_of, with_imm
+from Rattle.parts.types use Operands, Parts, Trailer
+from Rattle.x64.specs.Operand use distance, si, ss
+from Rattle.x64.types use
+    Coding, Imm, Inst, Narrow, Op-Type as Op, Rel, Rm, SyncOp, vector-LaneOp as LaneOp,
+    vector-Long as Long, vector-Whole as Whole
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w64
+from RattleX86Decoding.Fields use Immediate, IsEncodedBy
+use X86.Base.Size as Z
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub unsigned : Trailer → Immediate
+unsigned Trailer.None = constant false 0 0 0
+unsigned (Trailer.One n) = constant false 8 8 n
+unsigned (Trailer.Two n) = constant false 16 16 n
+unsigned (Trailer.Four n) = constant false 32 32 n
+unsigned (Trailer.Eight n) = constant false 64 64 n
+
+abbrev pub signed : ℕ → ℕ → Trailer → Immediate
+signed out val t = constant true (unsigned t).encoded_bits out val
+
+abbrev pub value : Imm → ℕ
+value (Imm.I8 n) = n
+value (Imm.I16 n) = n
+value (Imm.I32 n) = n
+value (Imm.I64 z) = of_ℤ w64 z
+
+abbrev pub immediate : Imm → Trailer → Immediate
+immediate i t = signed (Z.bits (si i)) (value i) t
+
+abbrev pub far : ℤ → Trailer → Immediate
+far z t = signed 64 (of_ℤ w64 z) t
+
+abbrev pub moved : ℕ → Operands → Trailer → Immediate
+moved v (Operands.ModRm r q) t = signed 64 v t
+moved v ops t = unsigned t
+
+abbrev pub constant_of : Inst → Parts → Immediate
+constant_of (Inst.Op Coding.Plain (Op.Const d v)) p = moved v p.operands p.tail
+constant_of (Inst.Op Coding.Plain (Op.StoreImm m i)) p = immediate i p.tail
+constant_of (Inst.Op Coding.Plain (Op.AluImm k q i)) p = immediate i p.tail
+constant_of (Inst.Op Coding.Plain (Op.TestImm q i)) p = immediate i p.tail
+constant_of (Inst.Op Coding.Plain (Op.ImulImm s d q z)) p =
+    signed (Z.bits (ss s)) (of_ℤ w64 z) p.tail
+constant_of (Inst.Jmp r) p = far (distance r) p.tail
+constant_of (Inst.Jcc k r) p = far (distance r) p.tail
+constant_of (Inst.Call z) p = far z p.tail
+constant_of (Inst.LeaRip d z) p = far z p.tail
+constant_of i p = unsigned p.tail
+
+abbrev pub byte_reg : Inst → Bool
+byte_reg (Inst.Op c (Op.Store Width.W8 m r)) = true
+byte_reg (Inst.Op c (Op.Alu k Width.W8 d q)) = true
+byte_reg (Inst.Op c (Op.AluTo k Width.W8 q r)) = true
+byte_reg (Inst.Op c (Op.Test Width.W8 q r)) = true
+byte_reg (Inst.Sync SyncOp.Load w m r) = false
+byte_reg (Inst.Sync k Width.W8 m r) = true
+byte_reg _ = false
+
+abbrev pub byte_rm : Inst → Bool
+byte_rm (Inst.Op c (Op.Movzx Narrow.N8 d q)) = true
+byte_rm (Inst.Op c (Op.Movsx Narrow.N8 s d q)) = true
+byte_rm (Inst.Op c (Op.AluImm k q (Imm.I8 n))) = true
+byte_rm (Inst.Op c (Op.TestImm q (Imm.I8 n))) = true
+byte_rm (Inst.Op c (Op.Unary k Width.W8 q)) = true
+byte_rm (Inst.Op c (Op.Set k q)) = true
+byte_rm i = byte_reg i
+
+abbrev pub known : Inst → Parts → Known
+known i p = record {
+  regMax = 16;
+  rmMax = 16;
+  vvMax = 16;
+  lowReg = byte_reg i;
+  lowRm = byte_rm i;
+  constant = constant_of i p;
+}
+
+-- The clauses only split the cases.
+bounds : (i : Inst)
+    → Fit i
+    → Encodable i
+    → let p = parts_of i in
+      Bounds (known i p) p.force_rex p.operands × Distance (place p.operands) (constant_of i p)
+bounds (Inst.Op Coding.Plain (Op.Vector (Whole.Lanes LaneOp.Add w) d x p)) fit ok = grind_qf
+bounds (Inst.Op Coding.Vex (Op.Vector (Whole.Lanes LaneOp.Add w) d x p)) fit ok = grind_qf
+bounds (Inst.Op Coding.Vex (Op.Long (Long.Vector (Whole.Lanes LaneOp.Add w) d x p))) fit ok =
+    grind_qf
+bounds i fit ok = grind_qf
+
+plain : (t : Trailer) → IsEncodedBy (unsigned t) (tail t)
+plain Trailer.None = nothing
+plain (Trailer.One n) = u8 n
+plain (Trailer.Two n) = u16 n
+plain (Trailer.Four n) = u32 n
+plain (Trailer.Eight n) = u64 n
+
+either : (P : Parts → Type 0) (b : Bool) (x y : Parts)
+    → (b ≡ true → P x)
+    → (b ≡ false → P y)
+    → P (cond b x y)
+either P true x y f g = f refl
+either P false x y f g = g refl
+
+abbrev Holds : Imm → Parts → Type 0
+Holds i p = IsEncodedBy (immediate i p.tail) (tail p.tail)
+
+whole : (o d : ℕ) (q : Rm) (i : Imm) → FitImm i → Holds i (with_imm o d q i)
+whole o d q (Imm.I8 n) h = i8 n
+whole o d q (Imm.I16 n) h = i16 n
+whole o d q (Imm.I32 n) h = i32 n
+whole o d q (Imm.I64 z) h = z32 64 z omega h
+
+shortest : (d : ℕ) (q : Rm) (i : Imm) → FitImm i → Holds i (alu_imm d q i)
+shortest d q (Imm.I8 n) h = i8 n
+shortest d q (Imm.I16 n) h =
+    either (Holds (Imm.I16 n)) (ltb n 0x80 || leb 0xff80 n) _ _ (short16 n h) λ _. i16 n
+shortest d q (Imm.I32 n) h =
+    either (Holds (Imm.I32 n)) (ltb n 0x80 || leb 0xffff_ff80 n) _ _ (short32 n h) λ _. i32 n
+shortest d q (Imm.I64 z) h =
+    either (Holds (Imm.I64 z)) (fits8 z) _ _ (λ e. z8 64 z omega grind_qf) λ _. z32 64 z omega h
+
+product : (s : Size) (d : Reg) (q : Rm) (z : ℤ)
+    → FitsSigned w32 z
+    → let t = (op_parts (Op.ImulImm s d q z)).tail in
+      IsEncodedBy (signed (Z.bits (ss s)) (of_ℤ w64 z) t) (tail t)
+product s d q z h =
+    either (λ p. IsEncodedBy (signed (Z.bits (ss s)) (of_ℤ w64 z) p.tail) (tail p.tail)) (fits8 z) _
+      _ (λ e. z8 _ z grind_qf grind_qf) λ _. z32 _ z grind_qf h
+
+loaded : (d : Reg) (v : ℕ) (a b : Bool)
+    → leb 0xffff_ffff_8000_0000 v ≡ b
+    → FitOp (Op.Const d v)
+    → let p = constant_by a b d v in IsEncodedBy (moved v p.operands p.tail) (tail p.tail)
+loaded d v true b e h = u32 v
+loaded d v false true e h = high v h e
+loaded d v false false e h = u64 v
+
+jumped : (a b : ℕ) (r : Rel)
+    → FitRel r
+    → IsEncodedBy (far (distance r) (jump a b r).tail) (tail (jump a b r).tail)
+jumped a b (Rel.Short z) h = z8 64 z omega h
+jumped a b (Rel.Near z) h = z32 64 z omega h
+
+spelt : (i : Inst) → Fit i → IsEncodedBy (constant_of i (parts_of i)) (tail (parts_of i).tail)
+spelt (Inst.Op Coding.Plain (Op.Const d v)) h = loaded d v (leb v 0xffff_ffff) _ refl h
+spelt (Inst.Op Coding.Plain (Op.StoreImm m i)) h = whole 0xc6 0 (Rm.Mem m) i h
+spelt (Inst.Op Coding.Plain (Op.AluImm k q i)) h = shortest (alu_digit k) q i h
+spelt (Inst.Op Coding.Plain (Op.TestImm q i)) h = whole 0xf6 0 q i h
+spelt (Inst.Op Coding.Plain (Op.ImulImm s d q z)) h = product s d q z h
+spelt (Inst.Jmp r) h = jumped 0xeb 0xe9 r h
+spelt (Inst.Jcc k r) h = jumped (0x70 + cond_code k) (0x0f80 + cond_code k) r h
+spelt (Inst.Call z) h = z32 64 z omega h
+spelt (Inst.LeaRip d z) h = z32 64 z omega h
+spelt i h = plain (parts_of i).tail
+
+pub knows : (i : Inst) → Fit i → Encodable i → Knows (known i (parts_of i)) (parts_of i)
+knows i fit ok = record {
+  bounds = (bounds i fit ok).0;
+  spelt = spelt i fit;
+  distance = (bounds i fit ok).1;
+}

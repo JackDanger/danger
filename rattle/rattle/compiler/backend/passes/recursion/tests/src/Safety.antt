@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program of one thread is safe if it ends well whatever the machine chooses.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Behavior use IsSafe, Shows, Status
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, Room, abort, call, on_world, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use enter
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, Function, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, aborted, cleans_up, exhausts, first_step, halted, halts,
+    is_asleep, moves, pauses, performs, returned, running, schedules, violates, wakes_up
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, calls, reserves, returns
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMachineTests.Run use ScriptCaller, callers_of
+from RattleMachineTests.Script use
+    Script, no_scripts, op_script, ret_script, scripted_enter, tree_of
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleMirOptimizer.Proofs.Programs.Theorem use source_of
+from RattleMirOptimizerTests.Returning use on_linux, untouched
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.List use get_elem?
+from std.Bool use false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data IfPossible {A : Type 0} (P : A → Type 0) : Result A → Type 0 where
+  holds : {a : A} → P a → IfPossible P (done a)
+  never_happens : IfPossible P impossible
+
+abbrev WhenDone : {A : Type 0} → (A → Type 0) → Result A → Type 0
+WhenDone P (done a) = P a
+WhenDone _ undefined = ⊥
+WhenDone _ impossible = Unit
+
+when_done : {A : Type 0} {P : A → Type 0} {it : Result A} → IfPossible P it → WhenDone P it
+when_done (holds p) = p
+when_done never_happens = tt
+
+-- However the machine chooses, the request is defined and this holds after it.
+pub record Performs (request : Request) (world : World) (P : RequestAnswer request × World → Type 0)
+    : Type 0 where
+  pub each : (choice : RequestChoice request) → IfPossible P (perform x86_64 0 request choice world)
+
+abbrev pub MayExit : Value → World → Type 0
+MayExit value world =
+    (code : ℕ) × (Value.int u8 (pos code) ≡ value)
+    × ((id : ℕ) → bind (get_elem? world.memory id) (cleanup 0 id) ≡ none)
+
+abbrev Shown : Outcome → List Event → Type 0
+Shown outcome trace =
+    (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+
+mod _ (code : List (ℕ × Function)) where
+  pub data Safe : Node (Op ⊕ Call) Value Computation → List Caller → World → Type 1 where
+    by_call : {it : Invocation} {next : Caller} {callers : List Caller} {world : World}
+        → Safe (root (enter (on_linux code) it)) (next ∷ callers) world
+        → Safe (op (inr it) next) callers world
+    by_reserving :
+        {room : Room} {next : Unit {0} → Computation} {callers : List Caller} {world : World}
+        → Safe (root (next tt)) callers world
+        → Safe (op (inl (reserve room)) next) callers world
+    by_request :
+        {request : Request} {next : RequestAnswer request → Computation} {callers : List Caller}
+        {world : World} (P : RequestAnswer request × World → Type 0)
+        → Performs request world P
+        → ((it : RequestAnswer request × World) → P it → it.1.sleepers ≡ [])
+        → ((it : RequestAnswer request × World) → P it → Safe (root (next it.0)) callers it.1)
+        → Safe (op (inl (on_world request)) next) callers world
+    by_aborting :
+        {kind : AbortKind} {next : ⊥ → Computation} {callers : List Caller} {world : World}
+        → Safe (op (inl (abort kind)) next) callers world
+    by_return : {value : Value} {caller : Caller} {callers : List Caller} {world : World}
+        → Safe (root (caller value)) callers world
+        → Safe (ret value) (caller ∷ callers) world
+    by_exit : {value : Value} {world : World} → MayExit value world → Safe (ret value) [] world
+
+  pub at_tree :
+      {tree : Computation} (first : Node (Op ⊕ Call) Value Computation) {callers : List Caller}
+      {world : World}
+      → tree ≡ node first
+      → Safe first callers world
+      → Safe (root tree) callers world
+  at_tree first {callers} {world} is =
+      subst (λ n. Safe n callers world) (sym (ap root is ∙ root-node first))
+
+  -- The same for a script that leaves memory alone, which computes where a tree doesn't.
+  abbrev pub EndsWell : (steps : ℕ) → Script Value → List ScriptCaller → World → Type 0
+  EndsWell (suc n) (op_script (inr (call callee values result)) next) callers world =
+      EndsWell n
+        (scripted_enter (on_linux code) (no_scripts (on_linux code))
+          (call callee values result)).script
+        (next ∷ callers) world
+  EndsWell (suc n) (op_script (inl (reserve _)) next) callers world =
+      EndsWell n (next tt) callers world
+  EndsWell (suc _) (op_script (inl (abort _)) _) _ _ = Unit
+  EndsWell (suc n) (ret_script value) (caller ∷ callers) world =
+      EndsWell n (caller value) callers world
+  EndsWell (suc _) (ret_script value) [] world = MayExit value world
+  EndsWell _ _ _ _ = ⊥
+
+  by_script : (steps : ℕ) (script : Script Value) (callers : List ScriptCaller) (world : World)
+      → EndsWell steps script callers world
+      → Safe (root (tree_of script)) (callers_of callers) world
+  by_script (suc n) (op_script (inr (call callee values result)) next) callers world p =
+      let it =
+        scripted_enter (on_linux code) (no_scripts (on_linux code)) (call callee values result) in
+      at_tree _ refl (
+        by_call (
+          subst (λ tree. Safe (root tree) (callers_of (next ∷ callers)) world) (it.denotes tt)
+            (by_script n it.script (next ∷ callers) world p)))
+  by_script (suc n) (op_script (inl (reserve _)) next) callers world p =
+      at_tree _ refl (by_reserving (by_script n (next tt) callers world p))
+  by_script (suc _) (op_script (inl (abort _)) _) _ _ _ = at_tree _ refl by_aborting
+  by_script (suc n) (ret_script value) (caller ∷ callers) world p =
+      at_tree _ refl (by_return (by_script n (caller value) callers world p))
+  by_script (suc _) (ret_script _) [] _ p = at_tree _ refl (by_exit p)
+  by_script _ _ _ _ never = absurd never
+
+  abbrev Invariant : State → Type 1
+  Invariant (running [ at_node first callers ] world) =
+      (world.sleepers ≡ []) × Safe first callers world
+  Invariant (running _ _) = ⊥ × Unit {1}
+  Invariant (halted outcome trace) = Shown outcome trace × Unit {1}
+
+  -- What `Safe` says, by the thread's next step.
+  abbrev Next : Node (Op ⊕ Call) Value Computation → List Caller → World → Type 1
+  Next (op (inr it) next) callers world =
+      Safe (root (enter (on_linux code) it)) (next ∷ callers) world
+  Next (op (inl (reserve _)) next) callers world = Safe (root (next tt)) callers world
+  Next (op (inl (on_world request)) next) callers world =
+      (P : RequestAnswer request × World → Type 0) × Performs request world P
+      × ((it : RequestAnswer request × World)
+          → P it
+          → (it.1.sleepers ≡ []) × Safe (root (next it.0)) callers it.1)
+  Next (op (inl (abort _)) _) _ _ = Unit
+  Next (ret value) (caller ∷ callers) world = Safe (root (caller value)) callers world
+  Next (ret value) [] world = MayExit value world × Unit {1}
+  Next _ _ _ = ⊥ × Unit {1}
+
+  next_of : {first : Node (Op ⊕ Call) Value Computation} {callers : List Caller} {world : World}
+      → Safe first callers world
+      → Next first callers world
+  next_of (by_call it) = it
+  next_of (by_reserving it) = it
+  next_of (by_request P allowed awake later) = (P, allowed, λ it p. (awake it p, later it p))
+  next_of by_aborting = tt
+  next_of (by_return it) = it
+  next_of (by_exit it) = (it, tt)
+
+  abbrev NextFor : Thread → World → Type 1
+  NextFor (at_node first callers) = Next first callers
+
+  after_own : (alone : Thread) {thread : Thread} {after : State} (world : World)
+      → StepBy (on_linux code) [ alone ] world 0 thread after
+      → world.sleepers ≡ []
+      → NextFor thread world
+      → Invariant after
+  after_own _ _ (moves (calls _ _ _)) awake it = (awake, it)
+  after_own _ _ (moves (reserves _ _ _)) awake it = (awake, it)
+  after_own _ _ (moves (returns _ _ _)) awake it = (awake, it)
+  after_own _ world (halts (at_node (ret value) []) outcome ends) _ (it, _) =
+      (subst (λ o. Shown o world.trace)
+          (ap returned it.1 ∙ some-injective (returned value) outcome ends)
+          (Status.exited it.0, _, Shows.has_returned),
+        tt)
+  after_own _ world (halts (at_node (op (inl (abort kind)) _) _) outcome ends) _ _ =
+      (subst (λ o. Shown o world.trace) (some-injective (aborted kind) outcome ends)
+          (_, _, Shows.has_aborted),
+        tt)
+  after_own _ _ (halts (at_node fault _) _ _) _ never = absurd never.0
+  after_own _ _ (halts _ outcome never) _ _ = absurd (none-ne-some outcome never)
+  after_own _ _ (performs _ _ _ choice answer after p) _ (P, allowed, later) =
+      later (answer, after) (subst (WhenDone P) p (when_done (allowed.each choice)))
+  after_own _ _ (violates _ _ _ choice p) _ (P, allowed, _) =
+      absurd (subst (WhenDone P) p (when_done (allowed.each choice)))
+  after_own _ _ (exhausts _ _) _ _ = ((_, _, Shows.has_aborted), tt)
+  after_own _ _ (cleans_up _ id o p) _ (it, _) = absurd (none-ne-some o (sym (it.2 id) ∙ p))
+  after_own _ _ _ _ never = absurd never.0
+
+  after_step : {a b : State} → Step (on_linux code) a b → Invariant a → Invariant b
+  after_step (schedules [ at_node first callers ] world zero thread found _ step) (awake, it) =
+      after_own (at_node first callers) world step awake (
+        subst (λ t. NextFor t world) (some-injective (at_node first callers) thread found)
+          (next_of it))
+  after_step (schedules [ _ ] _ (suc _) thread never _ _) _ = absurd (none-ne-some thread never)
+  after_step (wakes_up [ at_node _ _ ] world id asleep) it =
+      absurd (false≢true ((λ i. is_asleep (record world { sleepers = sym it.0 i }) id) ∙ asleep))
+  after_step (pauses _) it = it
+  after_step _ never = absurd never.0
+
+  after_steps : {a b : State} → Steps (on_linux code) a b → Invariant a → Invariant b
+  after_steps (Steps.no_steps _) it = it
+  after_steps (first_step step more) it = after_steps more (after_step step it)
+
+  pub is_safe_from_start : (config : RuntimeConfig)
+      → Safe (op (inr (main_call 0)) pure) [] untouched
+      → IsSafe (source_of (on_linux code) (main_call 0) (record config { inputs = none }))
+  is_safe_from_start _ it _ _ (a, starts, run) =
+      ∣ (after_steps run (subst Invariant (some-injective _ a starts.1) (refl, it))).0 ∣₁
+
+  pub ends_well_is_safe : (config : RuntimeConfig) (steps : ℕ)
+      → EndsWell steps (op_script (inr (main_call 0)) ret_script) [] untouched
+      → IsSafe (source_of (on_linux code) (main_call 0) (record config { inputs = none }))
+  ends_well_is_safe config steps it = is_safe_from_start config (
+      subst (λ n. Safe n [] untouched) (root-node (op (inr (main_call 0)) pure))
+        (by_script steps (op_script (inr (main_call 0)) ret_script) [] untouched it))

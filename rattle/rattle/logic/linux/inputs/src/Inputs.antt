@@ -1,0 +1,82 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's arguments and environment. Linux gives them as three read-only statics.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from RattleGuarantees.Verified use Loader
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, next_constant, no_constants,
+    scalar_constant, static_constant, u8
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+-- Strings of bytes. The first argument is usually the program's name.
+pub record Inputs : Type 0 where
+  pub arguments : List (List ℕ)
+  pub environment : List (List ℕ)
+
+abbrev pub is_string : List ℕ → Bool
+is_string = all λ byte. ltb 0 byte && ltb byte 256
+
+abbrev pub terminated : List (List ℕ) → List ℕ
+terminated [] = []
+terminated (string ∷ rest) = string ++ 0 ∷ terminated rest
+
+abbrev pub input_bytes : Inputs → List ℕ
+input_bytes inputs = terminated inputs.arguments ++ terminated inputs.environment
+
+-- This fits a slice. Linux allows at most 6 MiB.
+abbrev pub are_possible : Inputs → Bool
+are_possible inputs =
+    all is_string (inputs.arguments ++ inputs.environment)
+    && ltb (length (input_bytes inputs)) (2 ^ 31)
+
+abbrev pub input_bytes_id : StaticId
+input_bytes_id = 2000
+
+-- C's `argv` and then its `envp`.
+abbrev pub input_pointers_id : StaticId
+input_pointers_id = 2002
+
+-- For each of those two, this has a pointer to its start, to the environment's part and to its end.
+abbrev pub input_bounds_id : StaticId
+input_bounds_id = 2001
+
+abbrev pub constants_of : List Constant → Constants
+constants_of [] = no_constants
+constants_of (first ∷ rest) = next_constant first (constants_of rest)
+
+abbrev pub read_only_array : StaticId → (element : Ty) → List Constant → Static
+read_only_array id element constants =
+    let type = Ty.array element (length constants) in
+    let initial = aggregate_constant type 0 (constants_of constants) in
+    record { id = id; terms = []; type = type; initial = initial; writable = false }
+
+-- A pointer to each string, and then a null.
+abbrev pub pointers_to : (offset : ℕ) → List (List ℕ) → List Constant
+pointers_to _ [] = [ scalar_constant Ty.raw_pointer 0 ]
+pointers_to offset (string ∷ rest) =
+    static_constant input_bytes_id offset ∷ pointers_to (offset + length string + 1) rest
+
+abbrev pub input_statics : Inputs → List Static
+input_statics inputs =
+    let bytes = input_bytes inputs in
+    let middle = length (terminated inputs.arguments) in
+    let argv = pointers_to 0 inputs.arguments in
+    let pointers = argv ++ pointers_to middle inputs.environment in
+    [ read_only_array input_bytes_id (Ty.int u8) (map (scalar_constant (Ty.int u8)) bytes),
+      read_only_array input_pointers_id Ty.raw_pointer pointers,
+      read_only_array input_bounds_id Ty.non_null (
+        map (static_constant input_bytes_id) [ 0, middle, length bytes ]
+        ++ map (static_constant input_pointers_id) [ 0, 8 * length argv, 8 * length pointers ]) ]
+
+abbrev pub linux_loader : Loader Inputs
+linux_loader = record {
+  may_give = are_possible;
+  statics = input_statics;
+  exports = [ input_bounds_id ];
+}

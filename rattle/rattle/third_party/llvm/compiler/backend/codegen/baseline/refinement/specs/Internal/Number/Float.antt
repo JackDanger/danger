@@ -1,0 +1,287 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- The code that `src/number/float.rt` emits.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Add, Alu, AluOp, And, Below, BelowOrEqual, Bits8, Cmov, Cmp, Condition,
+    Double, Equal, Float, FloatOp, FloatToFloat, FloatToInt, FromXmm, GreaterOrEqual, IntToFloat,
+    Jump, Less, Mov, MovAbs, MulAdd, NoParity, NotEqual, Or, Parity, Precision, R8, Rax, Rcx, Rdi,
+    Rdx, Reg, Register, Rounding, Rsi, Set, ShiftImm, Shl, Shr, Single, TiesEven, ToXmm,
+    TowardNegative, TowardPositive, TowardZero, Ucomis, Xmm0, Xmm1, Xmm2, Xor, ZeroExtend
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    JumpWhen, LoadScalar, LoadWord, Never, PrepareWord, as_scalar, operand_repr, small, word_source
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, Scalar, a_float
+use RattleIeee.Arithmetic
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Operand, UnaryOp, abs, add, canonical, copy_sign, div, eq, ge, gt, le, lt, mul,
+    ne, neg, sqrt, sub, to_whole, u64
+from RattleLanguage.Value use eqb_Format
+from std.Bool use not
+
+abbrev pub sign_pattern : Format → ℕ
+sign_pattern binary32 = 2 ^ 31
+sign_pattern binary64 = 2 ^ 63
+
+abbrev pub nan_pattern : Format → ℕ
+nan_pattern binary32 = 0x7FC00000
+nan_pattern binary64 = 0x7FF8000000000000
+
+abbrev pub infinity_pattern : Format → ℕ
+infinity_pattern binary32 = 0x7F800000
+infinity_pattern binary64 = 0x7FF0000000000000
+
+abbrev pub half_pattern : Format → ℕ
+half_pattern binary32 = 0x3F000000
+half_pattern binary64 = 0x3FE0000000000000
+
+-- The largest number below one half.
+abbrev pub almost_half : Format → ℕ
+almost_half binary32 = 0x3EFFFFFF
+almost_half binary64 = 0x3FDFFFFFFFFFFFFF
+
+abbrev pub two_to_the_63 : Format → ℕ
+two_to_the_63 binary32 = 0x5F000000
+two_to_the_63 binary64 = 0x43E0000000000000
+
+abbrev pub fraction_bits : Format → ℕ
+fraction_bits binary32 = 23
+fraction_bits binary64 = 52
+
+abbrev pub exponent_bias : Format → ℕ
+exponent_bias binary32 = 127
+exponent_bias binary64 = 1023
+
+abbrev pub precision_of : Format → Precision
+precision_of binary32 = Single
+precision_of binary64 = Double
+
+-- `set`, from `src/number/scalar.rt`.
+abbrev pub SetBit : Condition → Fragment
+SetBit condition = Is (Set condition Rax) ▹ Is (ZeroExtend Rax Bits8)
+
+abbrev pub Mask : AluOp → Register → (bits : ℕ) → Fragment
+Mask operator r bits = PrepareWord bits Rdx ▹ Is (Alu operator r (word_source bits Rdx))
+
+abbrev pub AlignSign : (to : Format) (from : Scalar) → Fragment
+AlignSign binary32 (a_float binary64) = Is (ShiftImm Shr Rcx 32)
+AlignSign binary64 (a_float binary32) = Is (ShiftImm Shl Rcx 32)
+AlignSign _ _ = Nothing
+
+mod _ (format : Format) where
+  abbrev pub FloatArithmetic : FloatOp → (right : Register) → Fragment
+  FloatArithmetic operator right =
+      Is (ToXmm Xmm0 Rax)
+      ▹ Is (ToXmm Xmm1 right)
+      ▹ Is (Float operator (precision_of format) Xmm0 Xmm1)
+      ▹ Is (FromXmm (precision_of format) Rax Xmm0)
+
+  abbrev pub CompareFloats : (left right : Register) → Fragment
+  CompareFloats left right =
+      Is (ToXmm Xmm0 left) ▹ Is (ToXmm Xmm1 right) ▹ Is (Ucomis (precision_of format) Xmm0 Xmm1)
+
+  abbrev pub TestForNan : Fragment
+  TestForNan = CompareFloats Rax Rax
+
+  abbrev pub TestFloats : (left : Register) → Condition → (right : Register) → Fragment
+  TestFloats left condition right = CompareFloats left right ▹ SetBit condition
+
+  abbrev pub TestTwice : (first : Condition) → AluOp → (second : Condition) → Fragment
+  TestTwice first operator second =
+      CompareFloats Rax Rcx
+      ▹ Is (Set first Rax)
+      ▹ Is (Set second Rcx)
+      ▹ Is (Alu operator Rax (Reg Rcx))
+      ▹ Is (ZeroExtend Rax Bits8)
+
+  abbrev pub TakeRightIf : (greater less : Register) → Fragment
+  TakeRightIf greater less =
+      CompareFloats greater less ▹ Is (Cmov Above Rax Rcx) ▹ TestForNan ▹ Is (Cmov Parity Rax Rcx)
+
+  abbrev pub ByOrder : (if_less otherwise : Register) → Fragment
+  ByOrder if_less otherwise =
+      Is (Mov Rsi (Reg otherwise))
+      ▹ Mask Cmp Rax (sign_pattern format)
+      ▹ Is (Cmov AboveOrEqual Rsi if_less)
+      ▹ CompareFloats Rcx Rax
+      ▹ Is (Cmov NotEqual Rsi otherwise)
+      ▹ Is (Cmov Above Rsi if_less)
+      ▹ LoadWord Rax (nan_pattern format)
+      ▹ Is (Cmov NoParity Rax Rsi)
+
+  abbrev pub CopySign : (right : Scalar) → Fragment
+  CopySign right =
+      AlignSign format right
+      ▹ Mask And Rcx (sign_pattern format)
+      ▹ Mask And Rax (sign_pattern format - 1)
+      ▹ Is (Alu Or Rax (Reg Rcx))
+
+  abbrev pub RoundWith : Rounding → Fragment
+  RoundWith way = FloatArithmetic (FloatOp.Round way) Rax
+
+  abbrev pub RoundFloat : Arithmetic.Rounding → Fragment
+  RoundFloat Arithmetic.toward_zero = RoundWith TowardZero
+  RoundFloat Arithmetic.toward_negative = RoundWith TowardNegative
+  RoundFloat Arithmetic.toward_positive = RoundWith TowardPositive
+  RoundFloat Arithmetic.ties_even = RoundWith TiesEven
+  RoundFloat Arithmetic.ties_away =
+      Is (Mov Rcx (Reg Rax))
+      ▹ Mask And Rcx (sign_pattern format)
+      ▹ Mask Or Rcx (almost_half format)
+      ▹ FloatArithmetic FloatOp.Add Rcx
+      ▹ RoundWith TowardZero
+
+  abbrev pub FloatUnary : UnaryOp → Fragment
+  FloatUnary neg = Mask Xor Rax (sign_pattern format)
+  FloatUnary (abs _) = Mask And Rax (sign_pattern format - 1)
+  FloatUnary UnaryOp.is_nan = TestForNan ▹ SetBit Parity
+  FloatUnary canonical = LoadWord Rcx (nan_pattern format) ▹ TestForNan ▹ Is (Cmov Parity Rax Rcx)
+  FloatUnary (sqrt _) = FloatArithmetic FloatOp.Sqrt Rax
+  FloatUnary (to_whole _ way) = RoundFloat way
+  FloatUnary _ = Never
+
+  -- `apply` and `float_remainder`, from `src/number/remainder.rt`.
+  abbrev pub ApplyFloat : FloatOp → (left right : Register) → Fragment
+  ApplyFloat operator left right =
+      Is (ToXmm Xmm0 left)
+      ▹ Is (ToXmm Xmm1 right)
+      ▹ Is (Float operator (precision_of format) Xmm0 Xmm1)
+      ▹ Is (FromXmm (precision_of format) left Xmm0)
+
+  abbrev pub SplitSigns : Fragment
+  SplitSigns =
+      Is (Mov R8 (Reg Rax))
+      ▹ Is (MovAbs Rdx (sign_pattern format))
+      ▹ Is (Alu And R8 (Reg Rdx))
+      ▹ Is (MovAbs Rdx (sign_pattern format - 1))
+      ▹ Is (Alu And Rax (Reg Rdx))
+      ▹ Is (Alu And Rcx (Reg Rdx))
+
+  abbrev pub UnlessInvalid : (finished : Label) → Fragment
+  UnlessInvalid finished =
+      Is (MovAbs Rsi (nan_pattern format))
+      ▹ Is (MovAbs Rdx (infinity_pattern format))
+      ▹ JumpWhen Rax AboveOrEqual (Reg Rdx) finished
+      ▹ JumpWhen Rcx Above (Reg Rdx) finished
+      ▹ JumpWhen Rcx Equal (small 0) finished
+
+  abbrev pub Doubling : (start : Label) → Fragment
+  Doubling start =
+      Binds start
+      ▹ Is (Mov Rdi (Reg Rax))
+      ▹ ApplyFloat FloatOp.Add Rax Rax
+      ▹ JumpWhen Rax BelowOrEqual (Reg Rsi) start
+
+  abbrev pub Halving : (halve subtract finished : Label) → Fragment
+  Halving halve subtract finished =
+      Binds halve
+      ▹ JumpWhen Rdi Equal (Reg Rcx) finished
+      ▹ ApplyFloat FloatOp.Mul Rdi Rdx
+      ▹ Binds subtract
+      ▹ JumpWhen Rsi Below (Reg Rdi) halve
+      ▹ ApplyFloat FloatOp.Sub Rsi Rdi
+      ▹ RefersToLabel Jump halve
+
+  abbrev pub LongDivision : (double halve subtract finished : Label) → Fragment
+  LongDivision double halve subtract finished =
+      Is (Mov Rsi (Reg Rax))
+      ▹ Is (Mov Rax (Reg Rcx))
+      ▹ Doubling double
+      ▹ Is (MovAbs Rdx (half_pattern format))
+      ▹ RefersToLabel Jump subtract
+      ▹ Halving halve subtract finished
+
+  abbrev pub FloatRemainder : Fragment
+  FloatRemainder = WithLabel λ double. WithLabel λ subtract. WithLabel λ halve.
+      WithLabel λ finished.
+        SplitSigns
+        ▹ UnlessInvalid finished
+        ▹ LongDivision double halve subtract finished
+        ▹ Binds finished
+        ▹ Is (Mov Rax (Reg Rsi))
+        ▹ Is (Alu Or Rax (Reg R8))
+
+  -- `float_binary`, once the right operand is in `rcx`.
+  abbrev pub FloatOperator : (right : Scalar) → BinaryOp → Fragment
+  FloatOperator _ (add _) = FloatArithmetic FloatOp.Add Rcx
+  FloatOperator _ (sub _) = FloatArithmetic FloatOp.Sub Rcx
+  FloatOperator _ (mul _) = FloatArithmetic FloatOp.Mul Rcx
+  FloatOperator _ (div _) = FloatArithmetic FloatOp.Div Rcx
+  FloatOperator _ (BinaryOp.rem _) = FloatRemainder
+  FloatOperator _ (BinaryOp.min _) = TakeRightIf Rax Rcx
+  FloatOperator _ (BinaryOp.max _) = TakeRightIf Rcx Rax
+  FloatOperator _ (BinaryOp.minimum _) = ByOrder Rax Rcx
+  FloatOperator _ (BinaryOp.maximum _) = ByOrder Rcx Rax
+  FloatOperator right copy_sign = CopySign right
+  FloatOperator _ eq = TestTwice Equal And NoParity
+  FloatOperator _ ne = TestTwice NotEqual Or Parity
+  FloatOperator _ lt = TestFloats Rcx Above Rax
+  FloatOperator _ le = TestFloats Rcx AboveOrEqual Rax
+  FloatOperator _ gt = TestFloats Rax Above Rcx
+  FloatOperator _ ge = TestFloats Rax AboveOrEqual Rcx
+  FloatOperator _ _ = Never
+
+  abbrev pub SignedToFloat : Fragment
+  SignedToFloat =
+      Is (IntToFloat (precision_of format) Xmm0 Rax) ▹ Is (FromXmm (precision_of format) Rax Xmm0)
+
+  abbrev pub FloatToSigned : Fragment
+  FloatToSigned = Is (ToXmm Xmm0 Rax) ▹ Is (FloatToInt (precision_of format) Rax Xmm0)
+
+abbrev pub FloatBinary : Plan → BinaryOp → Format → (right : Operand) → Fragment
+FloatBinary plan operator format right =
+    LoadScalar plan Rcx right ▹ FloatOperator format (as_scalar (operand_repr plan right)) operator
+
+-- `mul_add`, from `src/number/remainder.rt`.
+abbrev pub FusedMulAdd : Plan → Scalar → (a b c : Operand) → Fragment
+FusedMulAdd plan (a_float format) a b c =
+    (LoadScalar plan Rax a ▹ Is (ToXmm Xmm1 Rax))
+    ▹ (LoadScalar plan Rax b ▹ Is (ToXmm Xmm2 Rax))
+    ▹ (LoadScalar plan Rax c ▹ Is (ToXmm Xmm0 Rax))
+    ▹ Is (MulAdd (precision_of format) Xmm0 Xmm1 Xmm2)
+    ▹ Is (FromXmm (precision_of format) Rax Xmm0)
+FusedMulAdd _ _ _ _ _ = Never
+
+abbrev pub ChangeFormat : (from to : Format) → Fragment
+ChangeFormat from to = When (not (eqb_Format from to)) (
+    Is (ToXmm Xmm0 Rax)
+    ▹ Is (FloatToFloat (precision_of to) Xmm0 Xmm0)
+    ▹ Is (FromXmm (precision_of to) Rax Xmm0))
+
+abbrev pub ConvertToFloat : (from : IntTy) (to : Format) → Fragment
+ConvertToFloat u64 to = WithLabel λ large. WithLabel λ finished.
+    JumpWhen Rax Less (small 0) large
+    ▹ SignedToFloat to
+    ▹ RefersToLabel Jump finished
+    ▹ Binds large
+    ▹ Is (Mov Rcx (Reg Rax))
+    ▹ Is (Alu And Rcx (small 1))
+    ▹ Is (ShiftImm Shr Rax 1)
+    ▹ Is (Alu Or Rax (Reg Rcx))
+    ▹ SignedToFloat to
+    ▹ FloatArithmetic to FloatOp.Add Rax
+    ▹ Binds finished
+ConvertToFloat _ to = SignedToFloat to
+
+abbrev pub ConvertToInt : (from : Format) (to : IntTy) → Fragment
+ConvertToInt from u64 = WithLabel λ finished.
+    Is (Mov Rsi (Reg Rax))
+    ▹ FloatToSigned from
+    ▹ JumpWhen Rax GreaterOrEqual (small 0) finished
+    ▹ Is (Mov Rax (Reg Rsi))
+    ▹ LoadWord Rcx (two_to_the_63 from)
+    ▹ FloatArithmetic from FloatOp.Sub Rcx
+    ▹ FloatToSigned from
+    ▹ Mask Add Rax (2 ^ 63)
+    ▹ Binds finished
+ConvertToInt from _ = FloatToSigned from

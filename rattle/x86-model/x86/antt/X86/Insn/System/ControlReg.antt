@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- MOV to and from control registers. Under `controlsKeepTlb` and `keysKeepTlb` only invalidations
+-- that both manuals promise are made. SDM 3A 5.10.4.1, APM 2 5.5.3.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size16To32, eqSize16To32}
+use X86.Base.Table
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{
+  controlsKeepTlb, cr0DropsUnused, cr3DropsUnused, cr8WriteKeepsBuffer, initKeepsCr8, keysKeepTlb,
+  la57Changes, legacyUpperHalvesLost, pagingOffLosesRegisters, pagingSwitchNeedsIdentity,
+  pdptesPassStores, pdptesRefused, writeProtectLoadsPdptes,
+}
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-has, CpuModel-physBits}
+use X86.Config.Feature.{
+  Feature, avx, avx512f, cetIbt, cetSs, fred, fsgsbase, keyLocker, la57, lam, lass, pcid, pks, pku,
+  smap, smep, smx, uintr, umip, vmx, xsave,
+}
+use X86.Config.Quirk.{CpuModel-hasQuirk}
+use X86.Config.Quirk.Quirk.{
+  amdApic, controlMoveClobbersFlags, fredDocumented, longModeChecksTask, pagingModeLocked,
+  pdptesOnDemand, unusedControlBitsLoose,
+}
+use X86.Init.{
+  Bool, List, Nat, [], eqBits, eqBool, eqNat, false, modNat, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌,
+  ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌+++◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.General.FlagChange
+use X86.Insn.General.FlagChange.{undefinedFlags}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.Request.Req.{changeTlb, readApic}
+use X86.Msr.Masks.{anyWithin}
+use X86.Sem.Access.{fence, serialize, translateLinear}
+use X86.Sem.Fault.{gp, gpIf, mayGpIf, stuckIf, stuckUnless}
+use X86.Sem.PageRoot.{
+  badPdptes, changeTlbAfter, checkShortRoot, dropPdptes, hostAddress, keepPdptes, pdptes,
+  usedRootBits,
+}
+use X86.Sem.Registers.{gpr, setGpr, setTpr, usuallyKeepUpperHalves, writeApic}
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyOf, ask, cpu, maybe, modifyRegs, onFault, persist, pure, quirk, regs, shows,
+  showsBare, showsIf, startRegs, unlessShown, void, when, whenQuirk, whenShown, whenShownIf, ◌>>=◌,
+  ◌>>◌,
+}
+use X86.State.Control.{
+  Cr0, Cr0-ofBits, Cr0-toBits, Cr0-unused, Cr3, Cr3-ofBits, Cr3-toBits, Cr4, Cr4-ofBits, Cr4-toBits,
+}
+use X86.State.Interrupt.{Exception-isNestedPageFault}
+use X86.State.Mode.{Regs-in64BitMode, Regs-paging}
+use X86.State.Paging
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Gpr, Gpr-ofNumber, Regs}
+use X86.State.Segment
+use X86.State.Segment.{CodeSize, eqCodeSize}
+use X86.State.Translation.{AccessKind, TlbOp}
+use X86.State.Translation.TlbOp.{addPdptes, dropAll, dropFailedWalks, invpcidContext, newControls}
+use X86.State.Virt
+use X86.Std.List
+use X86.Syntax.Operand.{ControlReg}
+use X86.Syntax.Operand.ControlReg.{cr0, cr2, cr3, cr4, cr8}
+
+-- Bits above 10 exist only with a feature.
+unfoldable pub Cr4-optional : List (Nat × Feature)
+Cr4-optional = [
+  (11, umip),
+  (12, la57),
+  (13, vmx),
+  (14, smx),
+  (16, fsgsbase),
+  (17, pcid),
+  (18, xsave),
+  (19, keyLocker),
+  (20, smep),
+  (21, smap),
+  (22, pku),
+  (23, cetSs),
+  (23, cetIbt),
+  (24, pks),
+  (25, uintr),
+  (27, lass),
+  (28, lam),
+  (32, fred),
+]
+
+unfoldable pub Cr4-implemented : (c : CpuModel) → Bits 64
+Cr4-implemented c =
+    0x7FF # 64
+    ||| Bits.ofFlags 64
+        (List.map (λ x. (x.0, true)) (List.filter (λ x. CpuModel-has c x.1) Cr4-optional))
+
+unfoldable pub number : ControlReg → Nat
+number cr0 = 0
+number cr2 = 2
+number cr3 = 3
+number cr4 = 4
+number cr8 = 8
+
+unfoldable pub read : (r : Regs) → ControlReg → Bits 64
+read r cr0 = Cr0-toBits r.cr0
+read r cr2 = r.cr2
+read r cr3 = Cr3-toBits r.cr3
+read r cr4 = Cr4-toBits r.cr4
+read r cr8 = Bits.zext 64 r.cr8
+
+-- What MOV reads. The value that CR8 had before INIT is not tracked.
+unfoldable pub shown : ControlReg → Sem (Bits 64)
+shown cr8 = do
+  kept ←
+      if (← shows initKeepsCr8)
+      then do pure (← ask readApic).priorityReset
+      else pure false
+  if kept then anyWithin (15 # 64) else do pure (read (← regs) cr8)
+shown cr = do pure (read (← regs) cr)
+
+unfoldable pub loadPdptes : (r : Paging) → Sem (List PageEntry)
+loadPdptes r = do
+  checkShortRoot r
+  top ← pdptes r
+  bad ← badPdptes r top
+  gpIf (List.any bad PageEntry.present && ! (← quirk pdptesOnDemand))
+  gpIf (← showsIf pdptesRefused (! List.isEmpty bad))
+  keepPdptes top
+  pure top
+
+-- Before a new root or paging mode takes effect.
+unfoldable pub checkPdptes : (r : Paging) → Sem Unit
+checkPdptes r = do when (Paging.usesPae r) (fence Fence.drain); void (loadPdptes r)
+
+unfoldable pub mayCheckPdptes : (r : Paging) → Sem Unit
+mayCheckPdptes r = do when (← showsBare writeProtectLoadsPdptes) (checkPdptes r)
+
+-- Old walks of the context being entered go before the walker can use them.
+unfoldable pub reloadAfter : (change : Regs → Regs) (v : TlbOp) → Sem Unit
+reloadAfter change v = do
+  fence Fence.drain
+  ask (changeTlb v)
+  persist change
+  dropPdptes
+  changeTlbAfter change v
+
+-- Code that switches paging must have equal linear and physical addresses. If the host's tables
+-- refuse the next address within this page, the next fetch exits instead.
+unfoldable pub requireIdentity : Sem Unit
+requireIdentity = do
+  r ← regs
+  let la = Segmentation.instructionStart r
+  let same : Sem Bool = do
+    found ← translateLinear la AccessKind.execute
+    pure (found == (← hostAddress (Bits.toNat la) AccessKind.execute))
+  stuckUnless
+      (← onFault same λ e. pure (Exception-isNestedPageFault e && Bits.toNat la % pageBytes != 0))
+
+-- With EFER.LME set this enters long mode (SDM 3A 12.8.5, APM 2 14.6). Walks cached before an
+-- INIT, which clears EFER.NXE, may remain, and so may those of a guest.
+unfoldable pub enablePaging : (x : Cr0) → Sem Unit
+enablePaging x = do
+  r ← regs
+  let change : Regs → Regs = λ s. record s { cr0 = x; efer.lma = s.efer.lme }
+  gpIf (
+      r.efer.lme
+      && (! r.cr4.pae
+          || Segment.codeSize r.cs == CodeSize.code64
+          || Segment.codeSize r.cs == CodeSize.reserved))
+  gpIf (r.efer.lme && r.tr.size == Size16To32.b16 && (← quirk longModeChecksTask))
+  checkPdptes (Regs-paging (change r))
+  when (! Virt.inGuest r.virt && ! (← showsBare keysKeepTlb)) (ask (changeTlb dropAll))
+  changeTlbAfter change newControls
+  whenShown pagingSwitchNeedsIdentity requireIdentity
+  when r.efer.lme (usuallyKeepUpperHalves legacyUpperHalvesLost)
+
+-- General and vector register `n`, as far as they exist; R16 to R31 only if XCR0 enables them.
+unfoldable pub forgetRegisters : (n : Nat) → Sem Unit
+forgetRegisters n = do
+  c ← cpu
+  let narrow = if 16 ≤ᵇ n then 0 else if CpuModel-has c avx then 256 else 128
+  v ← anyBits (if CpuModel-has c avx512f then 512 else narrow)
+  when (n <ᵇ 16 || (← regs).xcr0.apx) do setGpr (Gpr-ofNumber n) (← anyBits 64)
+  modifyRegs λ r. record r { vec = Table.set r.vec (Bits.ofNat 5 n) (Bits.zext 512 v) }
+
+-- Long mode ends with paging. APM 2 14.7 does not say what this does in 64-bit code.
+unfoldable pub disablePaging : (x : Cr0) → Sem Unit
+disablePaging x = do
+  r ← startRegs
+  gpIf (Regs-in64BitMode r && (← quirk pagingModeLocked))
+  stuckIf (Regs-in64BitMode r)
+  whenShown pagingSwitchNeedsIdentity requireIdentity
+  whenShownIf pagingOffLosesRegisters r.efer.lma (Sem.forM forgetRegisters (List.range' 8 24))
+  changeTlbAfter (λ (s : Regs). record s { cr0 = x; efer.lma = false }) dropAll
+
+-- The value a write leaves. On AMD it usually keeps unused bits.
+unfoldable pub storedCr0 : (v : Bits 64) → Sem Cr0
+storedCr0 v = do
+  let x = Cr0-ofBits v
+  let unused = if (← quirk unusedControlBitsLoose) then v &&& Cr0-unused else 0 # 64
+  if (← showsIf cr0DropsUnused (unused != 0 # 64))
+      then do maybe gp; pure (record x { spare = (← anyWithin unused) })
+      else pure (record x { spare = unused })
+
+unfoldable pub switchPaging : (old x : Cr0) → Sem Unit
+switchPaging old x =
+    if x.pg == old.pg then serialize else if x.pg then enablePaging x else disablePaging x
+
+-- Running with caches disabled is not modelled.
+unfoldable pub writeCr0 : (v : Bits 64) → Sem Unit
+writeCr0 v = do
+  gpIf (v >>> 32 != 0 # 64)
+  x ← storedCr0 v
+  r ← regs
+  gpIf ((x.pg && ! x.pe) || (x.nw && ! x.cd) || (! x.pg && r.cr4.pcide) || (! x.wp && r.cr4.cet))
+  when (Paging.usesPae (Regs-paging r) && x.pg && x.wp != r.cr0.wp) (mayCheckPdptes (Regs-paging r))
+  modifyRegs λ s. record s { cr0 = x }
+  switchPaging r.cr0 x
+  stuckIf x.cd
+
+-- Without context identifiers some low bits are unused.
+unfoldable pub keptLow : (x : Cr3) → Sem (Bits 12)
+keptLow x = do
+  let used = x.low &&& usedRootBits (Regs-paging (← regs))
+  if (← showsIf cr3DropsUnused (x.low != used))
+      then do mayGpIf (← quirk unusedControlBitsLoose); pure used
+      else pure x.low
+
+-- With context identifiers on, the top bit asks to keep cached translations.
+unfoldable pub writeCr3 : (v : Bits 64) → Sem Unit
+writeCr3 v = do
+  c ← cpu
+  r ← regs
+  let pcide = r.cr4.pcide
+  let keep = pcide && Bits.msb v
+  let x = Cr3-ofBits v
+  let address =
+      v &&& ~~~ Bits.ofFlags 64 [ (61, CpuModel-has c lam), (62, CpuModel-has c lam), (63, pcide) ]
+  let tooHigh = address >>> CpuModel-physBits c != 0 # 64
+  gpIf (address >>> 52 != 0 # 64 || (tooHigh && ! CpuModel-hasQuirk c unusedControlBitsLoose))
+  mayGpIf tooHigh
+  low ← if pcide then pure x.low else keptLow x
+  let change : Regs → Regs = λ s. record s { cr3 = record x { low = low } }
+  let reload =
+      reloadAfter change
+        (if keep then dropFailedWalks else invpcidContext (if pcide then low else 0 # 12))
+  if (← showsIf pdptesPassStores (Paging.usesPae (Regs-paging r)))
+      then do top ← loadPdptes (Regs-paging (change r)); reload; ask (changeTlb (addPdptes top))
+      else do checkPdptes (Regs-paging (change r)); reload
+
+unfoldable pub writeCr4 : (v : Bits 64) → Sem Unit
+writeCr4 v = do
+  r ← regs
+  gpIf (! Bits.subsetOf v (Cr4-implemented (← cpu)))
+  mayGpIf (! Bits.subsetOf v (Cr4-implemented (CpuModel-asReported (← cpu))))
+  let x = Cr4-ofBits v
+  gpIf (if r.efer.lma then ! x.pae else x.pcide)
+  gpIf ((x.cet && ! r.cr0.wp) || (x.pcide && ! r.cr4.pcide && r.cr3.low != 0 # 12))
+  stuckIf (← showsIf la57Changes (r.efer.lma && x.la57 != r.cr4.la57))
+  gpIf (r.efer.lma && x.la57 != r.cr4.la57)
+  stuckUnless (! x.fred || (← quirk fredDocumented))
+  when (List.any [ Cr4.pae, Cr4.pge, Cr4.pse, Cr4.smep ] λ bit. bit x != bit r.cr4)
+      (checkPdptes (record (Regs-paging r) { cr4 = x }))
+  when (Paging.usesPae (Regs-paging r) && x.cet != r.cr4.cet)
+      (mayCheckPdptes (record (Regs-paging r) { cr4 = x }))
+  let change : Regs → Regs = λ s. record s { cr4 = x }
+  let flush = x.pge != r.cr4.pge || x.pae != r.cr4.pae || (r.cr4.pcide && ! x.pcide)
+  kept ←
+      if x.pse != r.cr4.pse || (x.smep && ! r.cr4.smep) then showsBare controlsKeepTlb
+      else if x.pke && ! r.cr4.pke then showsBare keysKeepTlb
+      else pure true
+  let drop = if kept && ! flush then dropFailedWalks else dropAll
+  let reloads = x.pse != r.cr4.pse || (x.smep != r.cr4.smep && ! (← quirk pdptesOnDemand))
+  if flush || reloads then reloadAfter change drop else changeTlbAfter change drop
+
+unfoldable pub write : (v : Bits 64) → ControlReg → Sem Unit
+write v cr0 = writeCr0 v
+write v cr2 = do modifyRegs λ r. record r { cr2 = v }; serialize
+write v cr3 = writeCr3 v
+write v cr4 = writeCr4 v
+write v cr8 = do
+  gpIf (v >>> 4 != 0 # 64)
+  -- On AMD a write of the value that CR8 shows may change nothing, against APM 2 16.6.4.
+  a ← ask readApic
+  let same = (← quirk amdApic) && Bits.slice v 0 4 == (← regs).cr8
+  low ← anyOf (0 # 4) (if same then [ a.subPriority ] else [])
+  let update = setTpr (Bits.slice v 0 4 +++ low)
+  if (← showsIf initKeepsCr8 (a.priorityReset && ! same)) then maybe update else update
+  unlessShown cr8WriteKeepsBuffer serialize
+  writeApic λ b. record b { priorityMoved = true }
+
+unfoldable pub clobberFlags : (moved : Gpr) → Sem Unit
+clobberFlags moved = do
+  old ← startRegs
+  r ← regs
+  let same = Cr0-toBits r.cr0 == Cr0-toBits old.cr0 && Cr4-toBits r.cr4 == Cr4-toBits old.cr4
+  let u = if same then ChipResult.controlMove else ChipResult.modeChange
+  whenQuirk controlMoveClobbersFlags (FlagChange.write (undefinedFlags u [ (← gpr moved) ]))

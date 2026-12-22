@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An `asm fn`'s tree is a script's.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌/◌
+from RattleAssembly.Calls use Entry, Scalar, areas_of, registers_at, saved, word
+from RattleAssembly.Machine use Instruction, Memory
+from RattleAssembly.State use Registers, size64
+from RattleDenotation.Operations use on_memory
+from RattleGuarantees.Crates use with_id
+from RattleLanguage.Bytes use digits, read_number
+from RattleLanguage.Floats use float_size, forget_nan
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use all, bind, only_if, pair_up
+from RattleLanguage.Syntax use Ty, stack_overflow, u64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, byte, from_bits, int, no_provenance, ptr, to_bits, to_block,
+    uninit, width
+from RattleMirOptimizer.Foreign use
+    IsTame, Script, aborts, all_seen, chooses, faults, is_plain, loads, number_in, pointer_at,
+    provenances, returns, run, seen, stores
+from RattleRoutines.Tree use
+    Code, Parameter, Piece, Place, Routine, Running, advance, agrees, as_passed, as_scalar,
+    by_value, entry_of, extent, floats_in, from_entry, has_stack, in_memory, in_register, leaving,
+    on_pieces, or_fault, or_overflow, passes, pieces_of, place, places_in, reading, reference,
+    result_bits, result_in, slice, tree_of, word_count, writing
+from RattleRoutines.Verified use trees_of
+from RattleTameRoutines.Loops use looping, runs_loop
+from RattleTrees.Node use choose, fault, op, ω
+from RattleTrees.Tree use node
+from native.Bool use all_below, eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## The script
+
+abbrev argument_of : Place → ℕ
+argument_of it = elim it.start.provenance [ to_block k ↦ k | _ ↦ 0 ]
+
+abbrev unless_overflow : Bool → Script → Script
+unless_overflow holds next = cond holds next (aborts stack_overflow)
+
+abbrev is_number : Option ℕ → ℕ → Bool
+is_number (some own) n = eqb own n
+is_number none _ = true
+
+abbrev reads : Memory → List Place → Script → Script
+reads _ [] next = next
+reads m (it ∷ rest) next = loads (argument_of it) it.start.address (extent it) λ found.
+    unless_overflow (all_below (extent it) λ k. is_number (found k) (m (it.start.address + k)))
+      (reads m rest next)
+
+abbrev writes : Memory → List Place → Script → Script
+writes _ [] next = next
+writes m (it ∷ rest) next =
+    cond it.is_writable
+      (stores (argument_of it) it.start.address (extent it) (λ k. m (it.start.address + k))
+        (writes m rest next))
+      (writes m rest next)
+
+abbrev gives : Option Value → Script
+gives (some it) = returns it
+gives none = faults
+
+mod _ (code : List Instruction) (pieces : List Piece) (result : Concrete) (entry : Entry) where
+  abbrev leaves : Registers × Memory → Script
+  leaves last = writes last.1 (places_in pieces) (
+      gives (
+        cond (all (λ same. same) (pair_up eqb (saved last.0) (saved (registers_at entry))))
+          (result_in result last.0) none))
+
+  abbrev enters : Script
+  enters = reads entry.memory (places_in pieces) (
+      writes entry.memory (places_in pieces) (
+        unless_overflow (passes entry pieces 0 0 && has_stack entry pieces) (
+          looping
+            (λ (now : Running).
+              advance code (areas_of entry (as_passed pieces) 0) now.rest now.registers now.memory)
+            (record { rest = code; registers = registers_at entry; memory = entry.memory })
+            leaves)))
+
+abbrev on_seen : List Instruction → Concrete → Option (List Piece) → Script
+on_seen _ _ none = faults
+on_seen code result (some pieces) =
+    cond (leb (floats_in pieces) 8)
+      (chooses λ general.
+        chooses
+          λ vectors. chooses λ memory. enters code pieces result (entry_of general vectors memory))
+      faults
+
+abbrev script_of : Option Routine → List Value → Concrete → Script
+script_of (some it) arguments result = on_seen it.code result (pieces_of it.parameters arguments)
+script_of none _ _ = faults
+
+-- ## A result has no provenance
+
+abbrev IsPlain : Option Value → Type 0
+IsPlain (some it) = is_plain it ≡ true
+IsPlain none = Unit
+
+plain_number : (size bits : ℕ) (value : ℕ → Value)
+    → ((n : ℕ) → is_plain (value n) ≡ true)
+    → IsPlain
+        (bind (read_number x86_64.endianness size (digits bits no_provenance)) λ n. some (value n))
+plain_number size bits value each =
+    elim (read_number x86_64.endianness size (digits bits no_provenance))
+      as (λ found. IsPlain (bind found λ n. some (value n))) [ some n ↦ each n | none ↦ tt ]
+
+plain_if : (holds : Bool) (it : Option Value) → IsPlain it → IsPlain (cond holds it none)
+plain_if true _ known = known
+plain_if false _ _ = tt
+
+plain_only_if : (holds : Bool) (it : Value) → is_plain it ≡ true → IsPlain (only_if holds it)
+plain_only_if true _ known = known
+plain_only_if false _ _ = tt
+
+result_is_plain : (result : Concrete) (s : Registers) → IsPlain (result_in result s)
+result_is_plain (Concrete.scalar Ty.unit) _ = refl
+result_is_plain (Concrete.scalar Ty.bool) _ = plain_only_if _ _ refl
+result_is_plain (Concrete.scalar (Ty.int ty)) s =
+    plain_number (width ty / 8) (result_bits (Ty.int ty) s) (λ bits. int ty (from_bits ty bits))
+      λ _. refl
+result_is_plain (Concrete.scalar (Ty.float format)) s =
+    plain_number (float_size format) (result_bits (Ty.float format) s) (Value.float format)
+      λ _. refl
+result_is_plain (Concrete.scalar (Ty.maybe_nan format)) s =
+    plain_number (float_size format) (result_bits (Ty.maybe_nan format) s) (forget_nan format)
+      λ _. refl
+result_is_plain (Concrete.scalar Ty.raw_pointer) _ = plain_only_if _ _ refl
+result_is_plain (Concrete.scalar Ty.non_null) _ = plain_only_if _ _ refl
+result_is_plain _ _ = tt
+
+-- ## Running it
+
+mod _ (from : ℕ → Provenance) where
+  abbrev restored : Place → Place
+  restored it = record it { start = pointer_at (from (argument_of it)) it.start.address }
+
+  abbrev whole : Piece → Piece
+  whole (in_register it) = in_register it
+  whole (in_memory it) = in_memory (restored it)
+
+  abbrev all_whole : Option (List Piece) → Option (List Piece)
+  all_whole found = bind found λ pieces. some (map whole pieces)
+
+  same_scalar : (found : Option Scalar) (rest : List Piece)
+      → bind found (λ it. some (in_register it ∷ map whole rest))
+        ≡ all_whole (bind found λ it. some (in_register it ∷ rest))
+  same_scalar (some _) _ = refl
+  same_scalar none _ = refl
+
+  scalar_is_seen : (k : ℕ) (it : Value) → as_scalar (seen k it) ≡ as_scalar it
+  scalar_is_seen _ (ptr _) = refl
+  scalar_is_seen _ _ = refl
+
+  one_more : (old new : Option (List Piece)) (add_old add_new : List Piece → Option (List Piece))
+      → old ≡ all_whole new
+      → ((rest : List Piece) → add_old (map whole rest) ≡ all_whole (add_new rest))
+      → bind old add_old ≡ all_whole (bind new add_new)
+  one_more _ (some rest) _ _ same adds = rw same (adds rest)
+  one_more _ none _ _ same _ = rw same
+
+  abbrev AreFrom : (first : ℕ) → List Value → Type 0
+  AreFrom first arguments = (k : ℕ) → provenances arguments k ≡ from (first + k)
+
+  same_pieces : (parameters : List Parameter) (first : ℕ) (arguments : List Value)
+      → AreFrom first arguments
+      → pieces_of parameters arguments ≡ all_whole (pieces_of parameters (all_seen first arguments))
+  same_pieces [] _ [] _ = refl
+  same_pieces (by_value ∷ rest) first (it ∷ values) same =
+      one_more (pieces_of rest values) (pieces_of rest (all_seen (first + 1) values))
+        (λ others. bind (as_scalar it) λ own. some (in_register own ∷ others))
+        (λ others. bind (as_scalar (seen first it)) λ own. some (in_register own ∷ others))
+        (same_pieces rest (first + 1) values λ k. same (suc k) ∙ ap from omega)
+        λ others. rw (scalar_is_seen first it) (same_scalar (as_scalar it) others)
+  same_pieces (reference size count is_writable ∷ rest) first (ptr p ∷ values) same =
+      let own : p.provenance ≡ from first = same 0 ∙ ap from omega in
+      let add = λ (start : Pointer) (others : List Piece).
+        some (place start size count is_writable ∷ others) in
+      one_more (pieces_of rest values) (pieces_of rest (all_seen (first + 1) values)) (add p)
+        (add (pointer_at (to_block first) p.address))
+        (same_pieces rest (first + 1) values λ k. same (suc k) ∙ ap from omega)
+        λ others i. add (pointer_at (own i) p.address) (map whole others)
+  same_pieces (slice size count is_writable ∷ rest) first (ptr p ∷ int u64 length ∷ values) same =
+      let own : p.provenance ≡ from first = same 0 ∙ ap from omega in
+      let n = to_bits u64 length in
+      let add = λ (start : Pointer) (others : List Piece).
+        some (place start size (n * count) is_writable ∷ in_register (word size64 n) ∷ others) in
+      one_more (pieces_of rest values) (pieces_of rest (all_seen (first + 1 + 1) values)) (add p)
+        (add (pointer_at (to_block first) p.address))
+        (same_pieces rest (first + 1 + 1) values λ k. same (suc (suc k)) ∙ ap from omega)
+        λ others i. add (pointer_at (own i) p.address) (map whole others)
+  same_pieces _ _ _ _ = refl
+
+  same_places :
+      (pieces : List Piece) → places_in (map whole pieces) ≡ map restored (places_in pieces)
+  same_places [] = refl
+  same_places (in_register _ ∷ rest) = same_places rest
+  same_places (in_memory _ ∷ rest) = rw (same_places rest)
+
+  same_passed : (pieces : List Piece) → as_passed (map whole pieces) ≡ as_passed pieces
+  same_passed [] = refl
+  same_passed (in_register _ ∷ rest) = rw (same_passed rest)
+  same_passed (in_memory _ ∷ rest) = rw (same_passed rest)
+
+  same_floats : (pieces : List Piece) → floats_in (map whole pieces) ≡ floats_in pieces
+  same_floats [] = refl
+  same_floats (in_register (Scalar.float _ _) ∷ rest) = rw (same_floats rest)
+  same_floats (_ ∷ rest) = same_floats rest
+
+  same_words : (pieces : List Piece) (n : ℕ) → word_count (map whole pieces) n ≡ word_count pieces n
+  same_words [] _ = refl
+  same_words (in_register (Scalar.float _ _) ∷ rest) n = same_words rest n
+  same_words (_ ∷ rest) n = same_words rest (n + 1)
+
+  still_passes : (entry : Entry) (pieces : List Piece) (words floats : ℕ)
+      → passes entry (map whole pieces) words floats ≡ passes entry pieces words floats
+  still_passes _ [] _ _ = refl
+  still_passes entry (in_register (Scalar.float _ _) ∷ rest) words floats =
+      rw (still_passes entry rest words (floats + 1))
+  still_passes entry (_ ∷ rest) words floats = rw (still_passes entry rest (words + 1) floats)
+
+  same_all : (test : Place → Bool) (places : List Place)
+      → all test (map restored places) ≡ all (λ it. test (restored it)) places
+  same_all _ [] = refl
+  same_all test (_ ∷ rest) = rw (same_all test rest)
+
+  same_stack : (entry : Entry) (pieces : List Piece)
+      → has_stack entry (map whole pieces) ≡ has_stack entry pieces
+  same_stack _ pieces = rw (same_words pieces 0, same_places pieces, same_all)
+
+  runs_test : (holds : Bool) {tree : Code Value} {next : Script}
+      → tree ≡ run from next
+      → or_overflow holds tree ≡ run from (unless_overflow holds next)
+  runs_test true same = same
+  runs_test false _ = refl
+
+  same_byte : (it : Byte) (n : ℕ) → agrees it n ≡ is_number (number_in it) n
+  same_byte (byte _ _) _ = refl
+  same_byte uninit _ = refl
+
+  runs_reads : (m : Memory) (places : List Place) (tree : Code Value) (next : Script)
+      → tree ≡ run from next
+      → reading m (map restored places) tree ≡ run from (reads m places next)
+  runs_reads _ [] _ _ same = same
+  runs_reads m (it ∷ rest) tree next same = λ i. node (
+      op (inl (on_memory (load (restored it).start (extent it) 1))) λ found.
+        runs_test (all_below (extent it) λ k. same_byte (found k) (m (it.start.address + k)) i)
+          (runs_reads m rest tree next same) i)
+
+  runs_writes : (m : Memory) (places : List Place) (tree : Code Value) (next : Script)
+      → tree ≡ run from next
+      → writing m (map restored places) tree ≡ run from (writes m places next)
+  runs_writes _ [] _ _ same = same
+  runs_writes m (record { is_writable = false; .. } ∷ rest) tree next same =
+      runs_writes m rest tree next same
+  runs_writes m (record { is_writable = true; .. } ∷ rest) tree next same =
+      rw (runs_writes m rest tree next same)
+
+  runs_result : (found : Option Value) → IsPlain found → or_fault found ≡ run from (gives found)
+  runs_result (some _) known = rw known
+  runs_result none _ = refl
+
+  mod _ (code : List Instruction) (pieces : List Piece) (result : Concrete) (entry : Entry) where
+    runs_leaves : (last : Registers × Memory)
+        → leaving code (map whole pieces) result entry last
+          ≡ run from (leaves code pieces result entry last)
+    runs_leaves last = rw (same_places pieces) (
+        runs_writes last.1 (places_in pieces) _ _
+          (runs_result _ (plain_if _ _ (result_is_plain result last.0))))
+
+    runs_enters :
+        from_entry code (map whole pieces) result entry ≡ run from (enters code pieces result entry)
+    runs_enters =
+        rw (same_stack entry pieces, still_passes entry pieces 0 0, same_places pieces,
+            same_passed pieces)
+          (runs_reads entry.memory (places_in pieces) _ _ (
+            runs_writes entry.memory (places_in pieces) _ _ (
+              runs_test _ (
+                runs_loop _ _ from _ (leaves code pieces result entry)
+                  λ last. rw (same_places pieces) at (runs_leaves last)))))
+
+  runs_call : (code : List Instruction) (result : Concrete) (found : Option (List Piece))
+      → on_pieces code result (all_whole found) ≡ run from (on_seen code result found)
+  runs_call _ _ none = refl
+  runs_call code result (some pieces) =
+      rw (same_floats pieces) (by_count (leb (floats_in pieces) 8))
+    where
+      by_count : (fit : Bool)
+          → cond fit
+              (node (
+                choose ω λ general. node (
+                  choose ω λ vectors. node (
+                    choose ω λ memory.
+                      from_entry code
+                        (map whole pieces)
+                        result
+                        (entry_of general vectors memory)))))
+              (node fault)
+            ≡ run from (
+                cond fit
+                  (chooses λ general. chooses λ vectors.
+                    chooses λ memory. enters code pieces result (entry_of general vectors memory))
+                  faults)
+      by_count true = λ i. node (
+          choose ω λ general. node (
+            choose ω λ vectors. node (
+              choose ω
+                λ memory. runs_enters code pieces result (entry_of general vectors memory) i)))
+      by_count false = refl
+
+follows : (found : Option Routine) (arguments : List Value) (result : Concrete)
+    → let tree : List Value → Concrete → Code Value = elim found [
+      | some it ↦ tree_of it
+      | none ↦ λ _ _. node fault
+    ] in
+      tree arguments result
+      ≡ run (provenances arguments) (script_of found (all_seen 0 arguments) result)
+follows none _ _ = refl
+follows (some it) arguments result =
+    ap (on_pieces it.code result) (
+      same_pieces (provenances arguments) it.parameters 0 arguments
+        λ _. ap (provenances arguments) omega)
+    ∙ runs_call (provenances arguments) it.code result
+        (pieces_of it.parameters (all_seen 0 arguments))
+
+pub routines_are_tame : (routines : List (ℕ × Routine)) → IsTame (trees_of routines)
+routines_are_tame routines = record {
+  script = λ id. script_of (with_id routines id);
+  follows = λ id. follows (with_id routines id);
+}

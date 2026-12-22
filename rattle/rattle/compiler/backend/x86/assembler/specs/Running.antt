@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for code to reach a goal from an address.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use Chip, Follows, HasCode, Shows
+from Rattle.assembler.specs.Instructions use Register, Xmm
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from RattleDenotation.Operations use for_frame, for_tables, reserve
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Cache use Cache, Updates
+from RattleFunction.Frames use Frame
+from RattleFunction.Operations use at_builtin, is_readable, is_writable, resumed
+from RattleFunction.Processor use
+    Cpu, Encoding, Image, Processor, Rights, Routine, Setting, in_cache, plain
+from RattleFunction.Simulation use HoldsTables, Reaches, State, the_cache
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use choose, ω
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.List use List, []
+
+-- The rest of a `Processor`.
+pub record Abi (chip : Chip) : Type 1 where
+  pub Tables : Type 0
+  pub Passes :
+      Setting → Tables → Encoding → (ℕ → Bool) → Routine → List Value → Cpu chip.Registers → Type 0
+  pub Returns :
+      Setting
+      → Encoding
+      → Routine
+      → List Value
+      → Cpu chip.Registers
+      → Value
+      → Cpu chip.Registers
+      → Type 0
+  pub frame_top : Setting → Routine → List Value → Cpu chip.Registers → ℕ
+  pub is_lent : Setting → Routine → List Value → Cpu chip.Registers → ℕ → Bool
+  pub cache : Program → Image → Cache Tables
+
+abbrev pub processor_of : (chip : Chip) → Abi chip → Processor
+processor_of chip abi = record {
+  Registers = chip.Registers;
+  program_counter = chip.program_counter;
+  MayRun = chip.MayRun;
+  Step = chip.Step;
+  Passes = abi.Passes;
+  Returns = abi.Returns;
+  frame_top = abi.frame_top;
+  is_lent = abi.is_lent;
+  Tables = abi.Tables;
+  cache = abi.cache;
+}
+
+-- One thread of a linked program.
+pub record Runner (linked : Linked) : Type 1 where
+  pub chip : Chip
+  pub abi : Abi chip
+  pub follows : Follows chip
+  pub setting : Setting
+  pub has_code : HasCode setting.image linked
+
+mod _ {linked : Linked} (runner : Runner linked) where
+  abbrev pub the_processor : Processor
+  the_processor = processor_of runner.chip runner.abi
+
+  -- All of a state but the processor's part and the counts.
+  pub record World : Type 0 where
+    pub thread : Thread
+    pub memory : Memory
+    pub frames : List Frame
+    pub touched : List History.Access
+    pub tables : runner.abi.Tables
+
+  -- The counts are at least these.
+  pub record Goal : Type 1 where
+    pub Holds : State the_processor → Type 0
+    pub steps : ℕ
+    pub instructions : ℕ
+
+pub record AreWords (s : Core) : Type 0 where
+  pub register : (r : Register) → s.register r < 2 ^ 64
+  pub xmm : (x : Xmm) → s.xmm x < 2 ^ 64
+
+mod _ {linked : Linked} {runner : Runner linked} where
+  abbrev pub state_of :
+      World runner
+      → runner.chip.Registers
+      → (bytes : ℕ → ℕ) (steps instructions : ℕ) → State (the_processor runner)
+  state_of w registers bytes steps instructions = record {
+    thread = w.thread;
+    memory = w.memory;
+    frames = w.frames;
+    touched = w.touched;
+    steps = steps;
+    cpu = record { registers = registers; bytes = bytes };
+    tables = w.tables;
+    instructions = instructions;
+  }
+
+  pub record IsValidWorld (w : World runner) (bytes : ℕ → ℕ) : Type 0 where
+    pub well_formed : IsWellFormed runner.setting w.memory bytes
+    pub is_reachable :
+        Updates
+          (the_cache (the_processor runner) runner.setting)
+          (λ _. true)
+          (the_cache (the_processor runner) runner.setting).empty
+          w.tables
+    pub holds_tables : HoldsTables (the_processor runner) runner.setting w.tables bytes
+
+  abbrev pub may_read : World runner → (address : ℕ) → Bool
+  may_read w address =
+      is_readable runner.setting w.memory w.touched address
+      || in_cache runner.setting.image address
+        && (the_cache (the_processor runner) runner.setting).is_fixed w.tables address
+
+  abbrev pub rights_of : World runner → Rights
+  rights_of w = plain (may_read w) (is_writable runner.setting w.memory w.touched)
+
+  -- The goal is reached from any state with this world and core, at this address.
+  pub record From (goal : Goal runner) (w : World runner) (pc : ℕ) (s : Core) : Type 0 where
+    pub reaches : (registers : runner.chip.Registers) (steps instructions : ℕ)
+        → Shows runner.chip registers pc s
+        → (goal.steps ≤ steps) × (goal.instructions ≤ instructions)
+        → Reaches
+            (the_processor runner)
+            runner.setting goal.Holds
+            (state_of w registers s.bytes steps instructions)
+
+-- This holds of the thread once it has passed some reserves. MIR waits at a reserve for as long as the
+-- code may still run out.
+pub data AfterReserves (Holds : Thread → Type 0) : Thread → Type 0 where
+  already : {thread : Thread} → Holds thread → AfterReserves Holds thread
+  past_frame : (next : Unit {0} → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next tt) callers)
+      → AfterReserves Holds (at_builtin (reserve for_frame) next callers)
+  past_table : (next : Unit {0} → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next tt) callers)
+      → AfterReserves Holds (at_builtin (reserve for_tables) next callers)
+  -- A store chooses its NaNs before it finds that its type has no layout.
+  past_choice : (next : ℕ → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next 0) callers)
+      → AfterReserves Holds (at_node (choose ω next) callers)

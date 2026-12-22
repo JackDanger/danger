@@ -1,0 +1,298 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps that give no word: what they do, and what a core shows after them.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_emission.specs.Internal use Call, Holds, IsOpen, Midway, frame, function, line_of
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, back_is_at, front_is_at, head_is_at, next_line_is, own_are_at, processor
+from Rattle.flat_emission.specs.Lemmas.Moves use unset_is_at_home
+from Rattle.flat_emission.specs.Lemmas.Processor use ShownAt
+from Rattle.flat_emission.specs.Lemmas.Seeing use Matches, holds_at
+from Rattle.flat_ir.specs.Lemmas.Equations use move_is_step
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, act, is_empty, move, perform, step, takes_outgoing
+from Rattle.flat_ir.specs.Program use Placement, Program, gives_value, is_loop, op_at, target
+from Rattle.flat_ir.specs.Words use Word, unknown
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_machine.specs.Internal.Shows use IsAtHome, Setup, Shows, Waiting, settled, word_of
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.flat_machine.specs.Live use IsLaterBy, Item, defines, goes_on, jumps, value, variable
+from Rattle.o3_interface.specs.Emitted use HoldsNext
+use Rattle.o3_interface.specs.Frame as Stack
+from Rattle.wide_run.specs.Run use Bytes, Junk, Mem, stuck
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Options use is_some
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The step
+
+pub is_nil : {A : Type 0} (list : List A) → is_empty list ≡ true → list ≡ []
+is_nil [] _ = refl
+is_nil (_ ∷ _) never = cc
+
+mod _ (program : Program) (placement : Placement) (now : State) (memory : Mem) where
+  pub record IsDone (found : Option Move) : Type 0 where
+    pub own : Move
+    pub is_found : found ≡ some own
+    pub acts : act program placement now memory ≡ perform own memory
+    pub sends_nothing : now.outgoing ≡ []
+
+  -- An operation that takes no outgoing words is stuck, or there are none.
+  pub acts_alone : (found : Option Move)
+      → let op = op_at program now.position in
+        now.gives_up ≡ false
+        → takes_outgoing op ≡ false
+        → step program placement now memory.space.symbol op ≡ found
+        → (act program placement now memory ≡ stuck) ⊎ IsDone found
+  acts_alone _ goes_on alone steps =
+      elim (move_is_step program placement now memory.space.symbol goes_on) [
+        | inl stops ↦ inl (ap (λ own. perform own memory) stops)
+        | inr (found, may) ↦ inr (record {
+          own = move program placement now memory.space.symbol;
+          is_found = sym steps ∙ found;
+          acts = refl;
+          sends_nothing = is_nil now.outgoing (grind_qf only (alone, may));
+        })
+      ]
+
+-- ## What the core shows
+
+mod _ (it : Setup) where
+  abbrev is_unset : (position index : ℕ) → Bool
+  is_unset = it.is_allocated.are_homes.is_liveness.is_unset
+
+  -- What is needed at `to` was needed at `from`.
+  pub record Precedes (from to : ℕ) : Type 0 where
+    pub unset : (index : ℕ) → is_unset to index ≡ true → is_unset from index ≡ true
+    pub live : (item : Item)
+        → it.homes.is_live to item ≡ true
+        → (it.homes.is_live from item ≡ true) ⊎ IsLaterBy it.program is_unset from item
+
+  pub leads_on : (position : ℕ)
+      → goes_on (op_at it.program position) ≡ true
+      → gives_value (op_at it.program position).kind ≡ false
+      → ¬ ((op_at it.program position).kind ≡ Kind.Set)
+      → Precedes position (suc position)
+  leads_on position goes no_value no_variable =
+      let liveness = it.is_allocated.are_homes.is_liveness in
+      let defines_none : (item : Item) → defines it.program position item ≡ false = elim [
+        | value _ ↦ rw no_value refl
+        | variable _ ↦ grind_qf only no_variable
+      ] in
+      record {
+        unset = λ index later. (liveness.are_unset.falls position index goes later).0;
+        live = λ item later. elim (liveness.falls position item goes later) [
+          | inl defined ↦ absurd (cc only (defined, defines_none item))
+          | inr earlier ↦ earlier
+        ];
+      }
+
+  pub leads_to_target : (position to : ℕ)
+      → jumps (op_at it.program position) ≡ true
+      → target it.program position (op_at it.program position).c ≡ some to
+      → Precedes position to
+  leads_to_target position to is_jump found =
+      let liveness = it.is_allocated.are_homes.is_liveness in
+      record {
+        unset = λ index. liveness.are_unset.follows position to index is_jump found;
+        live = λ item. liveness.follows position to item is_jump found;
+      }
+
+  -- The step gives nothing, and may forget values.
+  pub record Passes (core : Core) (now later : State) : Type 0 where
+    pub leads : Precedes now.position later.position
+    pub goes_on : later.gives_up ≡ false
+    pub base : later.base ≡ now.base
+    pub thread_pointer : core.gpr 14 ≡ later.thread_pointer
+    pub variables : later.variables ≡ now.variables
+    pub incoming : (key : ℕ) → later.incoming key ≡ none
+    pub outgoing : later.outgoing ≡ []
+    pub values : (index : ℕ) (word : Word)
+        → later.values index ≡ some word
+        → (now.values index ≡ some word) × (index < now.position)
+    pub are_later : (index : ℕ)
+        → later.position ≤ index
+        → (later.values index ≡ none)
+          ⊎ (label : ℕ) × (is_loop label (op_at it.program later.position) ≡ true)
+
+  mod _ {core : Core} {now : State} where
+    -- Only a loop starts with values from later positions.
+    pub are_earlier : {waiting : Waiting}
+        → Shows it waiting core now
+        → ¬ ((op_at it.program now.position).kind ≡ Kind.Loop)
+        → (index : ℕ) → now.position ≤ index
+        → now.values index ≡ none
+    are_earlier shows other index later = elim (shows.are_later index later) [
+      | inl missing ↦ missing
+      | inr (_, at_loop) ↦ absurd (grind_qf only (other, at_loop))
+    ]
+
+    pub forgets_incoming :
+        Shows it settled core now → Shows it settled core (record now { incoming = λ _. none })
+    forgets_incoming shows = record {
+      fits = shows.fits;
+      goes_on = shows.goes_on;
+      has_base = shows.has_base;
+      has_thread_pointer = shows.has_thread_pointer;
+      are_later = shows.are_later;
+      are_unset = shows.are_unset;
+      are_at_home = shows.are_at_home;
+      are_values = shows.are_values;
+      has_keys = inl λ _ _ never. cc;
+      has_slots = shows.has_slots;
+      has_incoming = λ _ _ never. cc;
+      has_arrivals = λ _ _ never. absurd never;
+      has_outgoing = shows.has_outgoing;
+      has_product = λ _ _ _ _ never. absurd (cc only never);
+    }
+
+    -- To a state that has the same values.
+    pub passes_to : {waiting : Waiting} (later : State)
+        → Shows it waiting core now
+        → ¬ ((op_at it.program now.position).kind ≡ Kind.Loop)
+        → Precedes now.position later.position
+        → (now.position < later.position)
+          ⊎ (label : ℕ) × (is_loop label (op_at it.program later.position) ≡ true)
+        → core.gpr 14 ≡ later.thread_pointer
+        → later ≡ record now {
+          position = later.position;
+          thread_pointer = later.thread_pointer;
+          incoming = λ _. none;
+          outgoing = [];
+          sent = later.sent;
+        }
+        → Passes core now later
+    passes_to later shows other leads where_to thread_pointer same =
+        let values : later.values ≡ now.values = ap (λ (state : State). state.values) same in
+        record {
+          leads = leads;
+          goes_on = ap (λ (state : State). state.gives_up) same ∙ shows.goes_on;
+          base = ap (λ (state : State). state.base) same;
+          thread_pointer = thread_pointer;
+          variables = ap (λ (state : State). state.variables) same;
+          incoming = λ key. ap (λ (state : State). state.incoming key) same;
+          outgoing = ap (λ (state : State). state.outgoing) same;
+          values = λ index word found.
+              let had : now.values index ≡ some word = rw values at found in
+              let missing = are_earlier shows other index in (had, grind_qf only (had, missing));
+          are_later = λ index beyond. elim where_to [
+            | inl forward ↦
+                inl (rw values (are_earlier shows other index (omega only (forward, beyond))))
+            | inr back ↦ inr back
+          ];
+        }
+
+    mod _ {later : State} (shows : Shows it settled core now) (passes : Passes core now later) where
+      still_at_home : (item : Item) (word : Word)
+          → it.homes.is_live later.position item ≡ true
+          → word_of later item ≡ some word
+          → IsAtHome it settled core item word
+      still_at_home (value index) word live found =
+          let (had, earlier) = passes.values index word found in
+          elim (passes.leads.live (value index) live) [
+            | inl was_live ↦ shows.are_at_home (value index) word was_live had
+            | inr not_yet ↦ absurd (omega only (earlier, not_yet))
+          ]
+      still_at_home (variable index) word live found =
+          let had : word_of now (variable index) ≡ some word = rw passes.variables at found in
+          elim (passes.leads.live (variable index) live) [
+            | inl was_live ↦ shows.are_at_home (variable index) word was_live had
+            | inr not_yet ↦
+                let blank : unknown ≡ word = cc only (had, shows.are_unset index not_yet) in
+                subst (IsAtHome it settled core (variable index)) blank
+                  (unset_is_at_home it core index refl shows.fits)
+          ]
+
+      pub shows_passed : Shows it settled core later
+      shows_passed = record {
+        fits = shows.fits;
+        goes_on = passes.goes_on;
+        has_base = passes.base ∙ shows.has_base;
+        has_thread_pointer = passes.thread_pointer;
+        are_later = passes.are_later;
+        are_unset = λ index unset.
+            rw passes.variables (shows.are_unset index (passes.leads.unset index unset));
+        are_at_home = still_at_home;
+        are_values =
+            λ index word found. shows.are_values index word (passes.values index word found).0;
+        has_keys = inl λ key _ found. absurd (cc only (found, passes.incoming key));
+        has_slots = rw passes.outgoing omega;
+        has_incoming = λ key _ found. absurd (cc only (found, passes.incoming key));
+        has_arrivals = λ _ _ never. absurd never;
+        has_outgoing = λ _. rw passes.outgoing (inl refl);
+        has_product = λ _ _ _ _ never. absurd (cc only never);
+      }
+
+-- ## The next position
+
+mod _ (it : Call) (position : ℕ) (inside : position < length it.setup.program.ops) where
+  pub record EndsIn (first : List Line) (last : Line) : Type 0 where
+    pub first_are_at : AreAt it (line_of it position) first
+    pub is_at : get_elem? it.lines (line_of it position + length first) ≡ some last
+    pub is_last : suc (line_of it position + length first) ≡ line_of it (suc position)
+
+  pub ends_in : (first : List Line) (last : Line)
+      → it.selected.own position ≡ first ++ [ last ]
+      → EndsIn first last
+  ends_in first last same =
+      let listed = subst (AreAt it (line_of it position)) same (own_are_at it position inside) in
+      record {
+        first_are_at = front_is_at it _ first [ last ] listed;
+        is_at = head_is_at it _ last [] (back_is_at it _ first [ last ] listed);
+        is_last =
+            omega only (next_line_is it position, ap length same, length-append first [ last ]);
+      }
+
+  -- The rank falls, so the step needs no instruction.
+  pub moves_on_to :
+      (Pending : State → Cpu Registers → Type 0) (rank count : ℕ) (next : Junk → State)
+      (junk : Junk) (bytes : Bytes) (core : Core) (cpu : Cpu Registers)
+      → 2 * (length it.setup.program.ops - position) + 40 ≤ rank + 1
+      → ((next junk).position ≡ suc position) × ((next junk).sent ≡ none)
+      → it.selected.is_reached (suc position) ≡ true
+      → IsOpen it core × Matches it bytes core
+      → Shows it.setup (it.selected.waiting (suc position)) core (next junk)
+      → ShownAt (processor it) (it.behaves.address (line_of it (suc position))) core cpu
+      → HoldsNext (frame it) (function it) (Holds it Pending) rank next bytes count cpu
+  moves_on_to Pending _ _ next junk bytes core cpu ranked is_next reached opened shows shown =
+      (junk, 2 * (length it.setup.program.ops - suc position) + 40,
+        inr (omega only (inside, ranked)),
+        holds_at it Pending (suc position) (next junk) bytes core cpu is_next reached opened shows
+          shown)
+
+  pub moves_on :
+      (Pending : State → Cpu Registers → Type 0) (rank count : ℕ) (next : Junk → State)
+      (junk : Junk) (bytes : Bytes) (core : Core) (cpu : Cpu Registers)
+      → 2 * (length it.setup.program.ops - position) + 40 ≤ rank + 1
+      → ((next junk).position ≡ suc position) × ((next junk).sent ≡ none)
+      → (it.selected.is_reached (suc position) ≡ true)
+        × (it.selected.waiting (suc position) ≡ settled)
+      → IsOpen it core × Matches it bytes core
+      → Shows it.setup settled core (next junk)
+      → ShownAt (processor it) (it.behaves.address (line_of it (suc position))) core cpu
+      → HoldsNext (frame it) (function it) (Holds it Pending) rank next bytes count cpu
+  moves_on Pending rank count next junk bytes core cpu ranked is_next (reached, waits) opened
+        shows =
+      moves_on_to Pending rank count next junk bytes core cpu ranked is_next reached opened
+        (rw waits shows)
+
+  -- The words are settled.
+  pub halfway :
+      (rank count : ℕ) (next : Junk → State) (junk : Junk) (bytes : Bytes) (cpu : Cpu Registers)
+      → 2 * (length it.setup.program.ops - position) + 40 ≤ rank
+      → ((next junk).position ≡ position) × (is_some (next junk).sent ≡ true)
+      → Stack.Shows (frame it) bytes cpu
+      → Midway it (next junk) cpu
+      → HoldsNext (frame it) (function it) (Holds it (Midway it)) rank next bytes count cpu
+  halfway _ _ _ junk _ _ ranked (is_here, sent) shows midway = (junk,
+      2 * (length it.setup.program.ops - position) + 40 - 1, inr (omega only (inside, ranked)),
+      (shows, inr (inl (omega only (inside, is_here), sent, midway))))

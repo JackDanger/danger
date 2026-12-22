@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When a vector operand of the model's is one of a backend's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use Destination, MicroOp, Source, gives, perform, reading2
+from RattleLemmas.Processor use Architecture, Core, at, get_whole, set_high, set_vec, set_whole
+from RattleX86Execution.Environment use CanFault, Environment, Post, Wp
+from RattleX86Execution.Representation use Meaning, Represents, View
+from RattleX86Execution.User use IsEnabled
+from RattleX86Floats.Formats use default_controls
+from RattleX86Instructions.Operands use IsAddress
+from X86.Arith.Convert use Conversion-apply
+from X86.Arith.FloatCompare use Precision-format
+from X86.Arith.Ieee use FloatFormat-width, FloatResult
+from X86.Arith.Lanes use setLanes
+from X86.Arith.Scalar use Sign-extend
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toNat, zext
+from X86.Base.Size use Size, Size16Up, bits as Size-bits, bytes as Size-bytes
+use X86.Base.Table
+from X86.Insn.ExecUnit use ExecUnit
+from X86.Sem.Sem use Sem
+from X86.State.Mxcsr use Mxcsr
+from X86.State.Regs use KReg, Regs, VReg
+from X86.Syntax.General use Sign
+from X86.Syntax.LaneSize use
+    Conversion-source, Conversion-target, SsePrecision-precision, Widths-narrow, Widths-narrowBits,
+    Widths-wide
+from X86.Syntax.Operand use Address, Encoding, Length, VecSource
+from X86.Syntax.Simd use Conversion, SsePrecision, Widths
+from X86.Syntax.VecShape use Length-bits, Operands, Shape-whole
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record IsVector (n : ℕ) (register : VReg) : Type 0 where
+  pub exists : n < 32
+  pub same : register ≡ ofNat 5 n
+
+pub record IsMask (n : ℕ) (register : KReg) : Type 0 where
+  pub exists : n < 8
+  pub same : register ≡ record { number = ofNat 3 n }
+
+-- ## Encodings
+
+-- The widest operand that the common rules cover. `Proofs/Vectors/Wide` has those for 512 bits.
+abbrev pub max_bits : Encoding → ℕ
+max_bits Encoding.legacy = 128
+max_bits _ = 256
+
+abbrev pub writable_bits : Encoding → ℕ
+writable_bits Encoding.legacy = 128
+writable_bits _ = 512
+
+-- A `MicroOp` clears a register above the bits that it writes, as AVX does. SSE keeps them.
+abbrev pub as_encoded : {I : Architecture} → Encoding → (before after : Core I) → Core I
+as_encoded Encoding.legacy before after = set_high after before.high
+as_encoded _ _ after = after
+
+-- SSE demands that an operand of 128 bits is aligned, which a backend doesn't prove.
+abbrev pub MayBeUnaligned : Encoding → (bits : ℕ) → Type 0
+MayBeUnaligned Encoding.legacy bits = bits ≢ 128
+MayBeUnaligned _ _ = Unit
+
+-- Whether the unit is on whenever the encoding is enabled.
+abbrev pub enables_unit : Encoding → ExecUnit → Bool
+enables_unit _ ExecUnit.general = true
+enables_unit Encoding.legacy (ExecUnit.simd Encoding.legacy) = true
+enables_unit Encoding.vex (ExecUnit.simd Encoding.vex) = true
+enables_unit Encoding.evex (ExecUnit.simd Encoding.evex) = true
+enables_unit _ _ = false
+
+-- An access of 256 bits or more may be split in two, so its halves have to be whole bytes.
+abbrev pub IsAccessSize : (bits : ℕ) → Type 0
+IsAccessSize bits = (bits ≤ 256) ⊎ (bits ≡ 512)
+
+-- With a narrower address, the second half could wrap around.
+abbrev pub MaySplit : Address → (bits : ℕ) → Type 0
+MaySplit address bits = 256 ≤ bits → address.addressSize ≡ Size16Up.b64
+
+abbrev pub unmasked_operands :
+    Encoding → Length → Size → (target left : VReg) (right : VecSource) → Operands
+unmasked_operands encoding length size target left right = record {
+  shape = Shape-whole encoding length size;
+  dst = target;
+  left = left;
+  right = right;
+}
+
+-- ## A register at each length
+
+abbrev pub register_bits : Regs → (bits : ℕ) → VReg → Bits bits
+register_bits regs bits register = zext bits (Table.get regs.vec register)
+
+mod _ {I : Architecture} where
+  abbrev pub all_bits : Core I → (n : ℕ) → ℕ
+  all_bits core n = core.vec n + 2 ^ 128 * core.high n
+
+  abbrev pub get_vector : Length → Core I → (n : ℕ) → ℕ
+  get_vector Length.v128 core n = core.vec n
+  get_vector length core n = get_whole core n (Length-bits length / 8)
+
+  abbrev pub vector_word : (length : Length) → Core I → (n : ℕ) → Bits (Length-bits length)
+  vector_word length core n = ofNat (Length-bits length) (get_vector length core n)
+
+  abbrev pub set_vector : Length → Core I → (n value : ℕ) → Core I
+  set_vector Length.v128 = set_vec
+  set_vector _ = set_whole
+
+  -- Clears the first `count` registers above their low 128 bits.
+  abbrev pub clear_high : Core I → (count : ℕ) → Core I
+  clear_high core count = set_high core λ n. cond (ltb n count) 0 (core.high n)
+
+  abbrev pub vector_source : Length → (n : ℕ) → Source I
+  vector_source Length.v128 n = Source.vec n
+  vector_source length n = Source.whole n (Length-bits length / 8)
+
+  abbrev pub vector_destination : Length → (n : ℕ) → Destination I
+  vector_destination Length.v128 = Destination.to_vec
+  vector_destination _ = Destination.to_whole
+
+-- ## Operands
+
+-- The source is exactly the register's low bits.
+pub data IsRegisterSource (I : Architecture) (bits : ℕ) : Source I → VReg → Type 0 where
+  low : {n : ℕ} {register : VReg}
+      → IsVector n register
+      → bits ≡ 128
+      → IsRegisterSource I bits (Source.vec n) register
+  whole : {n count : ℕ} {register : VReg}
+      → IsVector n register
+      → 8 * count ≡ bits
+      → IsRegisterSource I bits (Source.whole n count) register
+
+pub data IsVectorSource (I : Architecture) (encoding : Encoding) (bits : ℕ)
+    : Source I → VecSource → Type 0 where
+  reg : {source : Source I} {register : VReg}
+      → IsRegisterSource I bits source register
+      → IsVectorSource I encoding bits source (VecSource.reg register)
+  mem : {ours : I.Address} {address : Address} {count : ℕ}
+      → IsAddress I ours address
+      → MaySplit address bits
+      → 8 * count ≡ bits
+      → MayBeUnaligned encoding bits
+      → IsVectorSource I encoding bits (Source.mem ours count) (VecSource.mem address)
+
+-- Here the source may have more bits than the model reads.
+pub data IsPartialSource (I : Architecture) (encoding : Encoding) (bits : ℕ)
+    : Source I → VecSource → Type 0 where
+  all : {source : Source I} {operand : VecSource}
+      → IsVectorSource I encoding bits source operand
+      → IsPartialSource I encoding bits source operand
+  part : {n : ℕ} {register : VReg}
+      → IsVector n register
+      → bits ≤ 128
+      → IsPartialSource I encoding bits (Source.vec n) (VecSource.reg register)
+
+-- The model reads only the lowest lane.
+pub data IsScalarSource (I : Architecture) (size : Size) : Source I → VecSource → Type 0 where
+  reg : {n : ℕ} {register : VReg}
+      → IsVector n register
+      → IsScalarSource I size (Source.vec n) (VecSource.reg register)
+  mem : {ours : I.Address} {address : Address} {count : ℕ}
+      → IsAddress I ours address
+      → Size-bytes size ≡ count
+      → IsScalarSource I size (Source.mem ours count) (VecSource.mem address)
+
+pub data IsVectorDestination (I : Architecture) (bits : ℕ) : Destination I → VReg → Type 0 where
+  low : {n : ℕ} {register : VReg}
+      → IsVector n register
+      → bits ≤ 128
+      → IsVectorDestination I bits (Destination.to_vec n) register
+  whole : {n : ℕ} {register : VReg}
+      → IsVector n register
+      → IsVectorDestination I bits (Destination.to_whole n) register
+
+-- The action gives this number and changes nothing, so it may run twice.
+abbrev pub ReadsValue :
+    Environment → Regs → Contents → {bits : ℕ} → Sem (Bits bits) → (value : ℕ) → Type 0
+ReadsValue env regs memory action value =
+    Wp env action regs memory
+      λ word after last. (toNat word ≡ value) × (regs ≡ after) × (memory ≡ last)
+
+-- ## Instructions
+
+-- What is left to prove after a write to the registers that gives this core.
+abbrev pub ContinuesFrom :
+    (view : View) → Environment → Core view.isa → (pc : ℕ) → Contents → Post Unit → Type 0
+ContinuesFrom view env core pc memory Then =
+    (regs : Regs) → Represents view env core pc regs memory → Then tt regs memory
+
+pub record PerformsVector (view : View) (encoding : Encoding) (operation : MicroOp view.isa)
+    (action : Sem Unit) : Type 1 where
+  pub out : (env : Environment)
+      → IsEnabled env.start encoding
+      → (core : Core view.isa) (pc : ℕ) (regs : Regs) (memory : Contents) (after : Core view.isa)
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → perform operation core ≡ some after
+      → Wp env action regs memory λ _. Represents view env (as_encoded encoding core after) pc
+
+abbrev pub binary : {I : Architecture} (a b : Source I) → Destination I → (ℕ → ℕ → ℕ) → MicroOp I
+binary a b to f = reading2 a b [ to ] λ x y. gives (f x y)
+
+abbrev pub vector_meaning : {I : Architecture} → Encoding → MicroOp I → Meaning I
+vector_meaning encoding operation next core =
+    perform operation core >>= λ after. some (at next (as_encoded encoding core after))
+
+-- ## Floats
+
+abbrev pub float_bits : SsePrecision → ℕ
+float_bits precision = FloatFormat-width (Precision-format (SsePrecision-precision precision))
+
+-- A scalar result goes in the lowest lane, and the other lanes come from a register.
+abbrev pub set_lowest : {I : Architecture} → Core I → (n upper width value : ℕ) → Core I
+set_lowest core n upper width value =
+    set_vec core n (core.vec upper - core.vec upper % 2 ^ width + value)
+
+abbrev pub set_results :
+    {bits width : ℕ} → Bits bits → (lanes : List ℕ) → (ℕ → FloatResult width) → Bits bits
+set_results old lanes result = setLanes old (map (λ i. (i, (result i).value)) lanes)
+
+-- The conversion takes the one number to the other.
+abbrev pub Converts : Conversion → (from to : ℕ) → Type 0
+Converts conversion from to =
+    (mxcsr : Mxcsr) (word : Bits (Size-bits (Conversion-source conversion)))
+    → toNat word ≡ from
+    → toNat
+        (Conversion-apply (default_controls mxcsr) (Size-bits (Conversion-target conversion)) word
+          conversion).value
+      ≡ to
+
+-- ## Widening moves
+
+-- What `pmovsx` and `pmovzx` compute.
+abbrev pub widen_lanes :
+    Sign → (widths : Widths) (bits : ℕ) → Bits (Widths-narrowBits widths bits) → Bits bits
+widen_lanes sign widths bits word = ofLanes bits (Size-bits (Widths-wide widths)) λ i.
+    Sign-extend (Size-bits (Widths-wide widths)) (lane word (Size-bits (Widths-narrow widths)) i)
+      sign
+
+abbrev pub IsWidening : Sign → Widths → (bits : ℕ) → (ℕ → ℕ) → Type 0
+IsWidening sign widths bits f =
+    let narrow = Widths-narrowBits widths bits in
+    (value : ℕ) (word : Bits narrow)
+    → toNat word ≡ value % 2 ^ narrow
+    → toNat (widen_lanes sign widths bits word) ≡ f value

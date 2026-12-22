@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one read or write of a byte does to the calls.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.solve.specs use IsSolving, IsStopped, Moves, ReadsAtMost, WritesStartOf, is_standard
+from Rattle.std.specs.System.Io use
+    Exchange, Reads, StartsWith, Writes, bytes_in, bytes_out, bytes_read, count_of, decode,
+    is_transfer
+from Rattle.std.specs.Lemmas.Io use
+    all_and_one_more, append_assoc, append_nothing, count_is, is_a_read, is_a_write, or_true,
+    read_adds_input, read_adds_no_output, take-drop, write_adds_no_input, write_adds_output
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from native.List use drop, get_elem?, length, take
+from std.Bool use true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+length-append : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+length-append [] _ = omega
+length-append (_ ∷ a) b = omega (length-append a b)
+
+pub stays : (io : List Exchange) → Moves io io [] []
+stays _ = record {
+  reads = sym (append_nothing _);
+  writes = sym (append_nothing _);
+  nothing_else = refl;
+}
+
+pub in_turn : {a b c : List Exchange} {r w r' w' : List ℕ}
+    → Moves a b r w
+    → Moves b c r' w'
+    → Moves a c (r ++ r') (w ++ w')
+in_turn {a} {b} {c} {r} {w} {r'} {w'} first second = record {
+  reads = second.reads ∙ ap (◌++ r') first.reads ∙ append_assoc (bytes_in 0 a) r r';
+  writes = second.writes ∙ ap (◌++ w') first.writes ∙ append_assoc (bytes_out 1 a) w w';
+  nothing_else = second.nothing_else ∙ first.nothing_else;
+}
+
+pub reads_on : {a b : List Exchange} {read : List ℕ} (c : List Exchange) (size total : ℕ)
+    → Moves a b read []
+    → ReadsAtMost b c size
+    → length read + size ≤ total
+    → ReadsAtMost a c total
+reads_on {read} _ _ _ first (more, second, few) fits =
+    (read ++ more, in_turn first second, omega only (length-append read more, few, fits))
+
+first_is : (buffer : List ℕ) (byte : ℕ) → get_elem? buffer 0 ≡ some byte → take 1 buffer ≡ [ byte ]
+first_is [] _ found = absurd (cc found)
+first_is (first ∷ _) byte found = let same : first ≡ byte = cc found in λ i. [ same i ]
+
+abbrev pub as_error : ℕ → Result ℕ io-Errno
+as_error error = Err (record { field-0 = error })
+
+abbrev pub Outcome : List Exchange → (IfMoved : Type 0) → Result ℕ io-Errno → Type 0
+Outcome after _ (Err _) = IsStopped after
+Outcome after _ (Ok zero) = IsStopped after
+Outcome _ IfMoved (Ok (suc _)) = IfMoved
+
+pub has_moved : (after : List Exchange) (IfMoved : Type 0) (count : ℕ)
+    → (count ≡ 0 → ⊥)
+    → Outcome after IfMoved (Ok count)
+    → IfMoved
+has_moved _ _ zero nonzero _ = absurd (nonzero refl)
+has_moved _ _ (suc _) _ moved = moved
+
+mod _ (io after : List Exchange) where
+  abbrev pub ReadsFirst : (buffer : List ℕ) → Type 0
+  ReadsFirst buffer = (byte : ℕ) → get_elem? buffer 0 ≡ some byte → Moves io after [ byte ] []
+
+  still_standard : (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → is_standard call ≡ true
+      → all is_standard after ≡ all is_standard io
+  still_standard call is_next is =
+      ap (all is_standard) (sym is_next) ∙ all_and_one_more is_standard io call is
+
+  read_is_standard : {size : ℕ} (it : Reads 0 size io after) → is_standard it.call ≡ true
+  read_is_standard it = ap (◌|| is_transfer "write" 1 it.call) (is_a_read it)
+
+  write_is_standard : {bytes : List ℕ} (it : Writes 1 bytes io after) → is_standard it.call ≡ true
+  write_is_standard it = ap (is_transfer "read" 0 it.call ||◌) (is_a_write it) ∙ or_true _
+
+  read_moves : {size : ℕ} (it : Reads 0 size io after) → Moves io after (bytes_read it.call) []
+  read_moves it = record {
+    reads = read_adds_input it;
+    writes = read_adds_no_output it 1;
+    nothing_else = still_standard it.call it.is_next (read_is_standard it);
+  }
+
+  write_moves : {bytes : List ℕ} (it : Writes 1 bytes io after)
+      → Moves io after [] (take (count_of it.call) bytes)
+  write_moves it = record {
+    reads = write_adds_no_input it 0;
+    writes = write_adds_output it;
+    nothing_else = still_standard it.call it.is_next (write_is_standard it);
+  }
+
+  by_answer : (IfMoved : Type 0) (call : Exchange) (answer : ℤ)
+      → io ++ [ call ] ≡ after
+      → is_standard call ≡ true
+      → call.result ≡ answer
+      → count_of call ≤ 1
+      → (count_of call ≡ 1 → IfMoved)
+      → Outcome after IfMoved (decode Ok as_error answer)
+  by_answer _ call (pos zero) is_next is answered _ _ =
+      (io, call, is_next, (is, count_is call 0 answered))
+  by_answer _ call (pos (suc count)) _ _ answered at_most if_moved =
+      if_moved (omega only (at_most, count_is call (suc count) answered))
+  by_answer _ call (negsuc _) is_next is answered _ _ =
+      (io, call, is_next, (is, ap (λ (it : ℤ). count_of (record call { result = it })) answered))
+
+  pub was_read : (buffer : List ℕ) (result outcome : Result ℕ io-Errno)
+      → (it : Reads 0 1 io after) × StartsWith buffer it.call
+        × (result ≡ decode Ok as_error it.call.result)
+      → result ≡ outcome
+      → Outcome after (ReadsFirst buffer) outcome
+  was_read buffer _ _ (it, starts, is) same =
+      let at_most : count_of it.call ≤ 1 = it.at_most in
+      subst (Outcome after (ReadsFirst buffer)) (sym is ∙ same) (
+        by_answer (ReadsFirst buffer) it.call it.call.result it.is_next (read_is_standard it) refl
+          at_most
+          λ is_one byte found.
+            subst (λ read. Moves io after read [])
+              (sym starts ∙ ap (λ n. take n buffer) is_one ∙ first_is buffer byte found)
+              (read_moves it))
+
+  pub was_written : (byte : ℕ) (result outcome : Result ℕ io-Errno)
+      → (it : Writes 1 [ byte ] io after) × (result ≡ decode Ok as_error it.call.result)
+      → result ≡ outcome
+      → Outcome after (Moves io after [] [ byte ]) outcome
+  was_written byte _ _ (it, is) same =
+      let at_most : count_of it.call ≤ 1 = it.at_most in
+      subst (Outcome after (Moves io after [] [ byte ])) (sym is ∙ same) (
+        by_answer (Moves io after [] [ byte ]) it.call it.call.result it.is_next
+          (write_is_standard it) refl at_most
+          λ is_one.
+            subst (Moves io after []) (λ i. take (is_one i) [ byte ]) (write_moves it))
+
+  pub is_reading : Reads 0 1 io after → ReadsAtMost io after 1
+  is_reading it = (bytes_read it.call, read_moves it,
+      omega only (it.has_bytes, it.at_most))
+
+  pub is_writing :
+      (byte : ℕ) → Writes 1 [ byte ] io after → WritesStartOf io after [ byte ]
+  is_writing byte it =
+      let count = count_of it.call in
+      (take count [ byte ], drop count [ byte ], write_moves it,
+        take-drop count [ byte ])
+
+abbrev a_write : (file byte : ℕ) → Exchange
+a_write file byte = record {
+  request = record { name = "write"; arguments = [ file, 1 ]; sent = [ [ byte ] ] };
+  received = [];
+  result = pos 1;
+}
+
+-- `main`'s contract rejects a program that writes before it has read, or that writes to another file.
+no_junk : (byte : ℕ) → IsSolving [] [ a_write 1 byte ] → ⊥
+no_junk _ (inl (_, moves, _)) = absurd (cc moves.writes)
+no_junk _ (inr (_, _, _, _, _, _, _, _, _, moves, _)) = absurd (cc moves.reads)
+
+no_other_file : (byte : ℕ) → IsSolving [] [ a_write 2 byte ] → ⊥
+no_other_file _ (inl (_, moves, _)) = absurd (cc moves.nothing_else)
+no_other_file _ (inr (_, _, _, _, _, _, _, _, _, moves, _)) = absurd (cc moves.nothing_else)

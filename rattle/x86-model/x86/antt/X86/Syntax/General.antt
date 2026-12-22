@@ -1,0 +1,374 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- General-purpose instructions, grouped as in SDM 1 5.1 and APM 1 3.3.
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{
+  Size, Size16To32, Size16Up, Size16Up-bits, Size16Up-size, Size32Down, Size32Down-size, Size32Up,
+  Size32Up-size, bits as Size-bits,
+}
+use X86.Base.Size.Size.{b16, b8}
+use X86.Init.{Bool, DecidableEq, Option, ofDiscrete}
+use X86.State.Regs.{Gpr, Seg}
+use X86.Syntax.Operand.{
+  Address, Cond, Half, LoadableSeg, Lock, Ndd, Reg, RegImm, RegMem, RegMemImm, Rep, RmwDest,
+  RmwOperands, ShiftCount, TwoOperands,
+}
+
+pub data Direction : Type 0 where
+  left right : Direction
+
+pub data Sign : Type 0 where
+  unsigned signed : Sign
+
+-- APX can tell some instructions to leave the flags alone (NF).
+pub data FlagEffect : Type 0 where
+  set keep : FlagEffect
+
+-- ## Data transfer
+
+-- If the condition fails, memory is not accessed. A register destination is written in full.
+pub data CfcmovOperands (sz : Size) : Type 0 where
+  -- Zero on failure.
+  toReg : (dst : Gpr) (src : RegMem sz) → CfcmovOperands sz
+  toMem : (dst : Address) (src : Gpr) → CfcmovOperands sz
+  -- `other` on failure.
+  select : (dst other : Gpr) (src : RegMem sz) → CfcmovOperands sz
+
+pub data EnqcmdOp : Type 0 where
+  enqcmd enqcmds : EnqcmdOp
+
+pub data Move : Type 0 where
+  mov : (size : Size) (operands : TwoOperands size) → Move
+  -- MOVZX, MOVSX and MOVSXD; on RAX also CBW, CWDE and CDQE. Some encodings have a source as
+  -- wide as the destination, or wider.
+  extend :
+      (sign : Sign) (size : Size16Up) (dst : Gpr) (srcSize : Size32Down)
+      (src : RegMem (Size32Down-size srcSize))
+      → Move
+  -- CWD, CDQ and CQO fill RDX with the sign of RAX.
+  cwd : (size : Size16Up) → Move
+  -- A load with a hint that other processors will read the line too. It only steers caches.
+  movrs : (size : Size) (dst : Reg size) (src : Address) → Move
+  -- MOVBE reverses the bytes.
+  movbeLoad : (size : Size16Up) (dst : Gpr) (src : RegMem (Size16Up-size size)) → Move
+  movbeStore : (size : Size16Up) (dst : Address) (src : Gpr) → Move
+  bswap : (size : Size16Up) (dst : Gpr) → Move
+  -- Load AL from the table at RBX, indexed by AL.
+  xlat : (seg : Seg) (addressSize : Size16Up) → Move
+  lea : (size : Size16Up) (dst : Gpr) (src : Address) → Move
+  cmovcc :
+      (cond : Cond) (size : Size16Up) (dst : Ndd Gpr Gpr) (src : RegMem (Size16Up-size size)) → Move
+  cfcmovcc : (cond : Cond) (size : Size16Up) (operands : CfcmovOperands (Size16Up-size size)) → Move
+  -- A non-temporal store.
+  movnti : (size : Size32Up) (dst : Address) (src : Gpr) → Move
+  -- A non-temporal store that is atomic when aligned.
+  movdiri : (size : Size32Up) (dst : Address) (src : Gpr) → Move
+  -- Copy 64 bytes with one atomic non-temporal store.
+  movdir64b : (dst : Gpr) (src : Address) → Move
+  -- Send 64 bytes to a device. Sent to memory, they are dropped and ZF asks for a retry.
+  enqcmd : (op : EnqcmdOp) (dst : Gpr) (src : Address) → Move
+  nop : Move
+  -- UD2 and other opcodes that are read in full and then invalid.
+  ud2 : Move
+
+-- ## Exchange
+
+pub data RaoOp : Type 0 where
+  aadd aand aor axor : RaoOp
+
+pub data Exchange : Type 0 where
+  xchg : (size : Size) (left : RegMem size) (right : Reg size) → Exchange
+  xadd : (size : Size) (dst : RmwDest size) (src : Reg size) → Exchange
+  cmpxchg : (size : Size) (dst : RmwDest size) (src : Reg size) → Exchange
+  -- CMPXCHG8B and CMPXCHG16B, on two words of `size`.
+  cmpxchg8b16b : (size : Size32Up) (lock : Lock) (dst : Address) → Exchange
+  -- Add to memory if it compares as `cond` says; always locked.
+  cmpccxadd : (cond : Cond) (size : Size32Up) (dst : Address) (compared addend : Gpr) → Exchange
+  -- An atomic update ordered like a non-temporal store. Only its faults are modelled.
+  rao : (op : RaoOp) (size : Size32Up) (dst : Address) (src : Gpr) → Exchange
+
+-- ## The stack
+
+-- `size` is the width of a slot.
+pub data StackInstr : Type 0 where
+  push : (size : Size16Up) (src : RegMemImm (Size16Up-size size)) → StackInstr
+  pop : (size : Size16Up) (dst : RegMem (Size16Up-size size)) → StackInstr
+  push2 : (first second : Gpr) → StackInstr
+  pop2 : (first second : Gpr) → StackInstr
+  pusha : (size : Size16To32) → StackInstr
+  popa : (size : Size16To32) → StackInstr
+  -- Make a stack frame, copying `level - 1` outer frame pointers.
+  enter : (size : Size16Up) (frameSize : Bits 16) (level : Bits 8) → StackInstr
+  leave : (size : Size16Up) → StackInstr
+
+-- ## Arithmetic, logic and comparison
+
+pub data AluOp : Type 0 where
+  add sub and or xor : AluOp
+
+pub data CarryOp : Type 0 where
+  adc sbb : CarryOp
+
+pub data AdxOp : Type 0 where
+  adcx adox : AdxOp
+
+pub data UnaryOp : Type 0 where
+  inc dec neg : UnaryOp
+
+pub data SourceCond : Type 0 where
+  always never : SourceCond
+  cond : (c : Cond) → SourceCond
+
+-- If the condition fails, a comparison sets these flags instead, with PF as CF and AF clear.
+pub record Guard : Type 0 where
+  pub cond : SourceCond
+  pub of : Bool
+  pub sf : Bool
+  pub zf : Bool
+  pub cf : Bool
+
+-- The binary result that is corrected to decimal.
+pub data Adjusted : Type 0 where
+  sum difference : Adjusted
+
+pub data Arithmetic : Type 0 where
+  alu :
+      (op : AluOp) (size : Size) (operands : Ndd (RmwOperands size) (TwoOperands size))
+      (effect : FlagEffect)
+      → Arithmetic
+  withCarry : (op : CarryOp) (size : Size) (operands : Ndd (RmwOperands size) (TwoOperands size))
+      → Arithmetic
+  -- Add with a carry in CF or OF, and change no other flag.
+  adx : (op : AdxOp) (size : Size32Up) (dst : Ndd Gpr Gpr) (src : RegMem (Size32Up-size size))
+      → Arithmetic
+  unary :
+      (op : UnaryOp) (size : Size) (dst : Ndd (RmwDest size) (RegMem size)) (effect : FlagEffect)
+      → Arithmetic
+  not : (size : Size) (dst : Ndd (RmwDest size) (RegMem size)) → Arithmetic
+  cmp : (size : Size) (operands : TwoOperands size) → Arithmetic
+  test : (size : Size) (left : RegMem size) (right : RegImm size) → Arithmetic
+  ccmp : (guard : Guard) (size : Size) (operands : TwoOperands size) → Arithmetic
+  ctest : (guard : Guard) (size : Size) (left : RegMem size) (right : RegImm size) → Arithmetic
+  -- One-operand MUL and IMUL.
+  mul : (sign : Sign) (size : Size) (src : RegMem size) (effect : FlagEffect) → Arithmetic
+  imul :
+      (size : Size16Up) (dst : Ndd Gpr Gpr) (src : RegMem (Size16Up-size size))
+      (effect : FlagEffect)
+      → Arithmetic
+  imulImm :
+      (size : Size16Up) (dst : Gpr) (src : RegMem (Size16Up-size size))
+      (factor : Bits (Size16Up-bits size)) (effect : FlagEffect)
+      → Arithmetic
+  -- The 16-bit form that clears the rest of the register.
+  imulzu : (dst : Gpr) (src : RegMem b16) (factor : Bits 16) (effect : FlagEffect) → Arithmetic
+  mulx : (size : Size32Up) (high low : Gpr) (src : RegMem (Size32Up-size size)) → Arithmetic
+  div : (sign : Sign) (size : Size) (src : RegMem size) (effect : FlagEffect) → Arithmetic
+  -- AAA and AAS correct one decimal digit in AL and carry into AH.
+  asciiAdjust : (result : Adjusted) → Arithmetic
+  -- DAA and DAS correct two decimal digits in AL.
+  decimalAdjust : (result : Adjusted) → Arithmetic
+  aam : (base : Bits 8) → Arithmetic
+  aad : (base : Bits 8) → Arithmetic
+
+-- ## Shifts and rotates
+
+pub data ShiftOp : Type 0 where
+  shl shr sar rol ror : ShiftOp
+
+pub data PlainShift : Type 0 where
+  shl shr sar : PlainShift
+
+pub data Shift : Type 0 where
+  shift :
+      (op : ShiftOp) (size : Size) (dst : Ndd (RegMem size) (RegMem size)) (count : ShiftCount)
+      (effect : FlagEffect)
+      → Shift
+  -- SHLD and SHRD.
+  doubleShift :
+      (direction : Direction) (size : Size16Up)
+      (dst : Ndd (RegMem (Size16Up-size size)) (RegMem (Size16Up-size size))) (fill : Gpr)
+      (count : ShiftCount) (effect : FlagEffect)
+      → Shift
+  -- RCL and RCR.
+  carryRotate :
+      (direction : Direction) (size : Size) (dst : Ndd (RegMem size) (RegMem size))
+      (count : ShiftCount)
+      → Shift
+  -- SHLX, SHRX and SARX, which like RORX keep the flags.
+  shiftx :
+      (op : PlainShift) (size : Size32Up) (dst : Gpr) (src : RegMem (Size32Up-size size))
+      (count : Gpr)
+      → Shift
+  rorx : (size : Size32Up) (dst : Gpr) (src : RegMem (Size32Up-size size)) (count : Bits 8) → Shift
+
+-- ## Bits and bytes
+
+pub data BtOp : Type 0 where
+  bts btr btc : BtOp
+
+pub data BlsOp : Type 0 where
+  blsi blsmsk blsr : BlsOp
+
+pub data BitOps : Type 0 where
+  bt : (size : Size16Up) (base : RegMem (Size16Up-size size)) (offset : RegImm (Size16Up-size size))
+      → BitOps
+  bitModify :
+      (op : BtOp) (size : Size16Up) (base : RmwDest (Size16Up-size size))
+      (offset : RegImm (Size16Up-size size))
+      → BitOps
+  -- BSF and BSR.
+  scan : (start : Half) (size : Size16Up) (dst : Gpr) (src : RegMem (Size16Up-size size)) → BitOps
+  -- TZCNT and LZCNT.
+  countZeros :
+      (start : Half) (size : Size16Up) (dst : Gpr) (src : RegMem (Size16Up-size size))
+      (effect : FlagEffect)
+      → BitOps
+  popcnt : (size : Size16Up) (dst : Gpr) (src : RegMem (Size16Up-size size)) (effect : FlagEffect)
+      → BitOps
+  bls :
+      (op : BlsOp) (size : Size32Up) (dst : Gpr) (src : RegMem (Size32Up-size size))
+      (effect : FlagEffect)
+      → BitOps
+  andn :
+      (size : Size32Up) (dst left : Gpr) (right : RegMem (Size32Up-size size)) (effect : FlagEffect)
+      → BitOps
+  bextr :
+      (size : Size32Up) (dst : Gpr) (src : RegMem (Size32Up-size size)) (control : Gpr)
+      (effect : FlagEffect)
+      → BitOps
+  bzhi :
+      (size : Size32Up) (dst : Gpr) (src : RegMem (Size32Up-size size)) (index : Gpr)
+      (effect : FlagEffect)
+      → BitOps
+  pdep : (size : Size32Up) (dst src : Gpr) (mask : RegMem (Size32Up-size size)) → BitOps
+  pext : (size : Size32Up) (dst src : Gpr) (mask : RegMem (Size32Up-size size)) → BitOps
+  setcc : (cond : Cond) (dst : RegMem b8) → BitOps
+  -- SETcc on the whole register.
+  setzucc : (cond : Cond) (dst : Gpr) → BitOps
+  crc32 : (size : Size) (dst : Gpr) (src : RegMem size) → BitOps
+
+-- ## Near jumps, calls and returns
+
+pub data LoopOp : Type 0 where
+  loop loope loopne : LoopOp
+
+-- The NOTRACK prefix lets an indirect branch land on something other than ENDBR.
+pub data Tracking : Type 0 where
+  tracked noTrack : Tracking
+
+instance abbrev pub eqTracking : DecidableEq Tracking
+eqTracking = ofDiscrete hlevel
+
+-- `size` is the width of the target and of the return address.
+-- `offset` is relative to the next instruction.
+pub data Branch : Type 0 where
+  jcc : (cond : Cond) (size : Size16Up) (offset : Bits 64) → Branch
+  -- JCXZ, JECXZ and JRCXZ; `counter` is the width of RCX.
+  jrcxz : (counter size : Size16Up) (offset : Bits 64) → Branch
+  loop : (op : LoopOp) (counter size : Size16Up) (offset : Bits 64) → Branch
+  jmp : (size : Size16Up) (offset : Bits 64) → Branch
+  jmpabs : (target : Bits 64) → Branch
+  jmpIndirect :
+      (tracking : Tracking) (size : Size16Up) (target : RegMem (Size16Up-size size)) → Branch
+  call : (size : Size16Up) (offset : Bits 64) → Branch
+  callIndirect :
+      (tracking : Tracking) (size : Size16Up) (target : RegMem (Size16Up-size size)) → Branch
+  ret : (size : Size16Up) (popBytes : Bits 16) → Branch
+
+-- ## Far transfers, software interrupts and system calls
+
+-- A segment selector with an offset. In memory the offset comes first.
+pub data FarPointer (sz : Size) : Type 0 where
+  imm : (selector : Bits 16) (offset : Bits (Size-bits sz)) → FarPointer sz
+  mem : (a : Address) → FarPointer sz
+
+pub data FarInstr : Type 0 where
+  jmpFar : (size : Size16Up) (target : FarPointer (Size16Up-size size)) → FarInstr
+  callFar : (size : Size16Up) (target : FarPointer (Size16Up-size size)) → FarInstr
+  retFar : (size : Size16Up) (popBytes : Bits 16) → FarInstr
+  int : (vector : Bits 8) → FarInstr
+  int3 int1 into : FarInstr
+  bound : (size : Size16To32) (index : Gpr) (bounds : Address) → FarInstr
+  iret : (size : Size16Up) → FarInstr
+  syscall sysenter : FarInstr
+
+-- ## Strings
+
+pub data Times : Type 0 where
+  once counted : Times
+
+-- `seg` is the segment of the operand at RSI.
+pub data StringOp : Type 0 where
+  movs : (seg : Seg) (times : Times) → StringOp
+  stos : (times : Times) → StringOp
+  lods : (seg : Seg) (times : Times) → StringOp
+  cmps : (seg : Seg) (loop : Rep) → StringOp
+  scas : (loop : Rep) → StringOp
+
+pub record StringInstr : Type 0 where
+  pub op : StringOp
+  pub size : Size
+  -- The width of RSI, RDI and RCX.
+  pub addressSize : Size16Up
+
+-- ## Ports
+
+pub data PortInstr : Type 0 where
+  -- IN and OUT; the port is in DX if not given.
+  inPort : (size : Size32Down) (port : Option (Bits 8)) → PortInstr
+  outPort : (size : Size32Down) (port : Option (Bits 8)) → PortInstr
+  -- Strings from and to the port in DX.
+  ins : (size : Size32Down) (addressSize : Size16Up) (times : Times) → PortInstr
+  outs : (size : Size32Down) (seg : Seg) (addressSize : Size16Up) (times : Times) → PortInstr
+
+-- ## Flags
+
+pub data FlagInstr : Type 0 where
+  clc stc cmc cld std cli sti lahf sahf : FlagInstr
+  -- Fill AL with CF. SDM 3B 25.15.
+  salc : FlagInstr
+  pushf : (size : Size16Up) → FlagInstr
+  popf : (size : Size16Up) → FlagInstr
+
+-- ## Segments
+
+-- The segment registers whose base is read and written directly.
+pub data BaseSeg : Type 0 where
+  fs gs : BaseSeg
+
+-- A register, or 16 bits of memory.
+pub data RegMem16 : Type 0 where
+  reg : (size : Size16Up) (r : Gpr) → RegMem16
+  mem : (a : Address) → RegMem16
+
+pub data SegmentInstr : Type 0 where
+  movToSeg : (dst : LoadableSeg) (src : RegMem b16) → SegmentInstr
+  movFromSeg : (dst : RegMem16) (src : Seg) → SegmentInstr
+  pushSeg : (size : Size16Up) (src : Seg) → SegmentInstr
+  popSeg : (size : Size16Up) (dst : LoadableSeg) → SegmentInstr
+  -- LDS, LES, LFS, LGS and LSS.
+  loadFar : (size : Size16Up) (seg : LoadableSeg) (dst : Gpr) (src : Address) → SegmentInstr
+  -- RDFSBASE, RDGSBASE, WRFSBASE and WRGSBASE.
+  readBase : (size : Size32Up) (dst : Gpr) (src : BaseSeg) → SegmentInstr
+  writeBase : (size : Size32Up) (dst : BaseSeg) (src : Gpr) → SegmentInstr
+  lar : (size : Size16Up) (dst : Gpr) (selector : RegMem b16) → SegmentInstr
+  lsl : (size : Size16Up) (dst : Gpr) (selector : RegMem b16) → SegmentInstr
+  verr : (selector : RegMem b16) → SegmentInstr
+  verw : (selector : RegMem b16) → SegmentInstr
+  arpl : (dst : RegMem b16) (src : Gpr) → SegmentInstr
+
+-- ## Fences and cache control
+
+-- The suffix of the PREFETCH mnemonic.
+pub data PrefetchHint : Type 0 where
+  none t0 t1 t2 nta w it0 it1 rst2 : PrefetchHint
+
+pub data CacheInstr : Type 0 where
+  sfence lfence mfence serialize mcommit pause : CacheInstr
+  prefetch : (hint : PrefetchHint) (target : Address) → CacheInstr
+  cldemote : (target : Address) → CacheInstr
+  clwb : (target : Address) → CacheInstr
+  clflush : (target : Address) → CacheInstr
+  clflushopt : (target : Address) → CacheInstr
+  clzero : (seg : Seg) (addressSize : Size16Up) → CacheInstr

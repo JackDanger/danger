@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a program keeps a value's bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, is_as, value, word
+from Rattle.flat_ir.specs.Program use Placement, Program, address_of
+from Rattle.flat_ir.specs.Words use Word, ends_at, number_in, target_of
+from Rattle.flat_ir.types use Room
+from Rattle.flat_rules.specs.Holding use Hiding, IsInWords, Stands
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+use Rattle.o3_tracking.specs.Activation as Shared
+from Rattle.o3_tracking.specs.Activation use Activation, setting
+from Rattle.wide_run.specs.Run use Bytes
+from RattleFunction.Agreement use is_outside_mir
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Value use uninit
+from RattleLemmas.Memory use can_read, can_write
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What the bytes of a word above a scalar's are.
+pub data Form : Type 0 where
+  zeros : Form
+  sign : Form
+  float : Form
+
+abbrev pub is_float : Form → Bool
+is_float float = true
+is_float _ = false
+
+-- The numbers are values of the program, or its variables.
+pub data Datum : Type 0 where
+  scalar : Form → (at : ℕ) → Datum
+  vector : (at : ℕ) → Datum  -- all in one value, which is kept as floats are
+  words : (at : (index : ℕ) → ℕ) → Datum
+  memory : (pointer : ℕ) → Datum
+  blank : Datum  -- no byte is initialized
+
+-- The program's state, and the hidden object that each block is.
+pub record Regs : Type 0 where
+  pub state : State
+  pub hiding : Hiding
+
+-- It reads only values below the bound.
+abbrev pub IsEarlier : Datum → (size bound : ℕ) → Type 0
+IsEarlier (scalar _ at) _ bound = at < bound
+IsEarlier (vector at) _ bound = at < bound
+IsEarlier (words at) size bound = (index : ℕ) → 8 * index < size → at index < bound
+IsEarlier (memory pointer) _ bound = pointer < bound
+IsEarlier blank _ _ = Unit
+
+abbrev pub IsExtended : Form → (size : ℕ) → Word → Type 0
+IsExtended zeros size it = ends_at size it ≡ true
+IsExtended sign size it =
+    (last : ℕ) × ((it (size - 1)).bits ≡ some last)
+    × ((i : ℕ)
+        → (size ≤ i) × (i < 8)
+        → (n : ℕ) × ((it i).bits ≡ some n) × (n % 256 ≡ cond (leb 128 (last % 256)) 255 0))
+IsExtended float _ _ = Unit
+
+-- These bytes are in the hidden object.
+pub record IsReached (program : Program) (placement : Placement) (base object address size : ℕ)
+    : Type 0 where
+  pub room : Room
+  pub exists : get_elem? program.objects object ≡ some room
+  pub is_hidden : placement.is_hidden object ≡ true
+  pub is_inside :
+      (address_of placement base object ≤ address)
+      × (address + size ≤ address_of placement base object + room.size)
+
+mod _ (call : Activation) (program : Program) (placement : Placement) (now : MirState) (regs : Regs)
+    (bytes : Bytes) where
+  abbrev pub IsScalar : Form → (size : ℕ) → Mir.Bytes → Word → Type 0
+  IsScalar form size image it =
+      IsInWords call regs.hiding now size image (λ _. it) × IsExtended form size it × (size ≤ 8)
+
+  abbrev pub IsVector : (size : ℕ) → Mir.Bytes → Word → Type 0
+  IsVector size image it =
+      ((i : ℕ) → i < size → Stands call regs.hiding now (image i) (it i)) × (size ≤ 16)
+
+  pub record IsInMemory (address size : ℕ) (image : Mir.Bytes) : Type 0 where
+    pub is_real : 0 < size → address + size < 2 ^ 47
+    pub spells : (i : ℕ) → i < size → Shared.Stands call now (image i) (bytes (address + i))
+
+  pub record IsInObject (object address size : ℕ) (image : Mir.Bytes) : Type 0 where
+    pub reaches : IsReached program placement regs.state.base object address size
+    pub spells : (i : ℕ)
+        → i < size
+        → Stands call regs.hiding now
+            (image i)
+            (regs.state.hidden object (address - address_of placement regs.state.base object + i))
+
+  abbrev pub Points : (pointer : Option Word) (mark : Option ℕ) (address : ℕ) → Type 0
+  Points pointer mark address =
+      (it : Word) × (pointer ≡ some it)
+      × (number_in 8 it ≡ some address)
+      × ((object : ℕ) → mark ≡ some object → target_of it ≡ some object)
+
+  abbrev pub MayGet : (address size : ℕ) → Type 0
+  MayGet address size =
+      (i : ℕ)
+      → i < size
+      → (can_read (held_at call.frame now (address + i)) ≡ true) × address + i + 4096 < 2 ^ 47
+
+  -- The code may write these bytes through a pointer with this mark.
+  abbrev pub MayPut : (mark : Option ℕ) (address size : ℕ) → Type 0
+  MayPut mark address size =
+      ((0 < size → address + size < 2 ^ 47)
+        × ((i : ℕ)
+            → i < size
+            → (can_write (held_at call.frame now (address + i)) ≡ true)
+              × (address + i + 4096 < 2 ^ 47)
+              × (is_outside_mir (setting call) (address + i) ≡ false)))
+      ⊎ ((object : ℕ) × (mark ≡ some object)
+          × IsReached program placement regs.state.base object address size)
+
+  abbrev pub read_value : (is_float : Bool) (at : ℕ) → Option Word
+  read_value kind at = elim (is_as program placement kind at) [
+    | true ↦ value program placement regs.state at
+    | false ↦ none
+  ]
+
+  abbrev pub read_variable : (is_float : Bool) (at : ℕ) → Option Word
+  read_variable true at = elim (program.is_float at) [
+    | true ↦ some (regs.state.variables at)
+    | false ↦ none
+  ]
+  read_variable false at = elim (program.is_float at) [
+    | true ↦ none
+    | false ↦ some (regs.state.variables at)
+  ]
+
+  -- `May` is asked of bytes in memory.
+  mod _ (May : (address size : ℕ) → Type 0) where
+    -- A pointer with this mark finds the bytes.
+    abbrev pub IsFound : (mark : Option ℕ) (address size : ℕ) → Mir.Bytes → Type 0
+    IsFound mark address size image =
+        (May address size × IsInMemory address size image)
+        ⊎ ((object : ℕ) × (mark ≡ some object) × IsInObject object address size image)
+
+    -- `read is_float at` is the word that a number names, if it is of that class.
+    abbrev pub IsKept : (read : (is_float : Bool) (at : ℕ) → Option Word)
+        → Datum
+        → (address size : ℕ) → Mir.Bytes
+        → Type 0
+    IsKept read (scalar form at) _ size image =
+        (it : Word) × (read (is_float form) at ≡ some it) × IsScalar form size image it
+    IsKept read (vector at) _ size image =
+        (it : Word) × (read true at ≡ some it) × IsVector size image it
+    IsKept read (words at) _ size image =
+        (all : ℕ → Word) × ((index : ℕ)
+          → 8 * index < size
+          → read false (at index) ≡ some (all index))
+        × IsInWords call regs.hiding now size image all
+    IsKept _ (memory pointer) address size image =
+        (mark : Option ℕ) × Points (word program placement regs.state pointer) mark address
+        × IsFound mark address size image
+    IsKept _ blank _ size image = (i : ℕ) → i < size → image i ≡ uninit
+
+  abbrev pub IsUnder : (mark : Option ℕ) (address size : ℕ) → Mir.Bytes → Type 0
+  IsUnder = IsFound MayGet
+
+  -- In values, or in memory at this address.
+  abbrev pub Holds : Datum → (address size : ℕ) → Mir.Bytes → Type 0
+  Holds = IsKept MayGet read_value
+
+  -- In variables, or in a room.
+  abbrev pub Stores : Datum → (address size : ℕ) → Mir.Bytes → Type 0
+  Stores = IsKept MayGet read_variable
+
+  -- The same, where the right to read is known otherwise.
+  abbrev pub WasHeld : Datum → (address size : ℕ) → Mir.Bytes → Type 0
+  WasHeld = IsKept (λ _ _. Unit) read_value
+
+  abbrev pub WasStored : Datum → (address size : ℕ) → Mir.Bytes → Type 0
+  WasStored = IsKept (λ _ _. Unit) read_variable

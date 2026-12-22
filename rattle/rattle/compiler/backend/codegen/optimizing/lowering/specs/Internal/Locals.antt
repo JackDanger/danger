@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The homes that `pieces.rt` gives to locals.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Addr, Base, Block-Type as Block, Index, Inst, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_homes.types use Spot
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Operands use is_covered
+from Rattle.o3_tracking.specs.Padding use IsHeld
+from Rattle.to_mid.specs.Internal.Calls use direct_at
+from Rattle.to_mid.specs.Internal.Code use Before
+from Rattle.to_mid.specs.Internal.Existing use depth_of, largest_in_registers
+from Rattle.to_mid.specs.Internal.Gathering use in_registers
+from Rattle.to_mid.specs.Internal.Moves use Advances, piece_of, pieces_in
+from Rattle.to_mid.specs.Internal.Places.Leaves use ForTypes, Partitions
+from Rattle.to_mid.specs.Internal.Slots use IsSlot, is_bare, is_from_own
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_word, is_number_kind, is_unit_type
+from Rattle.to_mid.types use
+    builder-Builder as Builder, place-pieces-Leaf as Leaf, place-pieces-Zone as Zone,
+    value-Piece as Piece, value-Source as Source, value-Value as Value
+from Rattle.x64_refinement.specs.Convention use by_address, padded
+from RattleIntegers.Integer use pos
+from native.Bool use leb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub in_area : (offset : ℕ) → Addr
+in_area offset = record { base = Base.Area; index = Index.None; disp = pos offset }
+
+abbrev pub at_base : Base → (offset : ℕ) → Addr
+at_base base offset = record { base = base; index = Index.None; disp = pos offset }
+
+-- A displacement has 31 bits.
+pub record StaysInArea (address : Addr) (bytes : ℕ) (result : Addr) : Type 0 where
+  pub is_at : (offset : ℕ)
+      → address ≡ in_area offset
+      → offset + bytes < 2 ^ 31
+      → result ≡ in_area (offset + bytes)
+
+pub record IsSpilledNear (value : Value) (result : Addr) : Type 0 where
+  pub in_place : (address : Addr)
+      → value.source ≡ Source.Memory address
+      → StaysInArea address value.start result
+  pub in_temporary :
+      in_registers value ≡ true
+      → value.size < 2 ^ 31
+      → (offset : ℕ) × (result ≡ in_area offset) × (offset + value.size < 2 ^ 31)
+
+abbrev pub code_of : Builder → List Block × List Bool × Option Label × List Inst
+code_of it = (it.graph.blocks, it.ended, it.block, it.pending)
+
+-- It takes registers, pieces or stack, and writes no code.
+pub record LaysOut (old new : Builder) : Type 0 where
+  pub advances : Advances old new
+  pub same : code_of new ≡ code_of old
+  pub back : (graph : Graph) (code : Code) → Before graph new code → Before graph old code
+
+-- What `allocate` gives, unless the function is too large.
+pub record IsAllocated (old new : Builder) (size offset : ℕ) : Type 0 where
+  pub is_aligned : offset % 8 ≡ 0
+  pub is_new : (old.depth ≤ offset) × (offset + padded size ≤ new.depth)
+  pub fits : (offset + padded size ≤ new.graph.area) × (offset + size < 2 ^ 31)
+
+pub record Allocates (old new : Builder) (size : ℕ) (address : Addr) : Type 0 where
+  pub lays_out : LaysOut old new
+  pub offset : ℕ
+  pub is_at : address ≡ in_area offset
+  pub is_near : size < 2 ^ 31 → offset + size < 2 ^ 31
+  pub is_allocated : new.declined ≡ None → IsAllocated old new size offset
+
+pub record AddsPieces (old new : Builder) (added : List Piece) (registers : ℕ) : Type 0 where
+  pub pieces : new.pieces ≡ old.pieces ++ added
+  pub count : count new ≡ count old + registers
+  pub lays_out : LaysOut old new
+
+abbrev pub pair_of : (size : ℕ) (own second : Reg) → List Piece
+pair_of size own second =
+    take ((size + 7) / 8)
+      [ record { offset = 0; size = 8; reg = own }, record { offset = 8; size = 8; reg = second } ]
+
+abbrev pub numbered : (first : ℕ) → List Leaf → List Piece
+numbered _ [] = []
+numbered first (leaf ∷ rest) =
+    record { offset = leaf.offset; size = leaf.size; reg = record { id = first } }
+    ∷ numbered (first + 1) rest
+
+abbrev pub AddsPartition : (old new : Builder) → Layouts → ShapeId → (size : ℕ) → Type 0
+AddsPartition old new layouts shape size =
+    (leaves : List Leaf) × Partitions layouts shape size leaves
+    × AddsPieces old new (numbered (count old) leaves) (length leaves)
+
+abbrev pub is_word : Layouts → ShapeId → (size : ℕ) → Bool
+is_word layouts shape size = leb size 8 && is_number_kind ((answers_of layouts).kind shape)
+
+-- The new registers are those from `next` to `end`.
+pub record ArePieces (layouts : Layouts) (shape : ShapeId) (size own second next end : ℕ)
+    (pieces : List Homes.Piece) : Type 0 where
+  pub are_apart : Homes.AreApart pieces
+  pub each : (index : ℕ) (it : Homes.Piece)
+      → get_elem? pieces index ≡ some it
+      → (it.size ≤ 8)
+        × ((it.register ≡ own)
+            ⊎ (it.register ≡ second)
+            ⊎ ((next ≤ it.register) × (it.register < end)))
+  pub is_slot : (total : ℕ)
+      → second ≡ own + total
+      → size ≤ 16
+      → IsSlot own total (is_word layouts shape size) size pieces
+  pub holds :
+      ((16 < size) × (length pieces ≡ 0))
+      ⊎ ForTypes layouts shape λ program ty. IsHeld program (is_covered pieces) ty 0
+
+abbrev pub AddsHome : (old new : Builder) → Layouts → ShapeId → (size own second : ℕ) → Type 0
+AddsHome old new layouts shape size own second =
+    (added : List Piece) × (registers : ℕ) × AddsPieces old new added registers
+    × (¬ (own ≡ second)
+        → (size ≡ ((answers_of layouts).layout shape).size) × (size ≤ largest_in_registers)
+        → ArePieces layouts shape size own second (count old) (count new) (map piece_of added))
+
+-- The registers from `next` and the stack from `depth` were free.
+mod _ (layouts : Layouts) (builder : Builder) (own second next depth : ℕ) (shape : ShapeId)
+    (home : Value) where
+  abbrev size : ℕ
+  size = ((answers_of layouts).layout shape).size
+
+  pub record IsInPieces (end : ℕ) : Type 0 where
+    pub has_size : (home.size ≡ size) × (size < 2 ^ 31)
+    pub exists : end ≤ length builder.pieces
+    pub pieces :
+        ArePieces layouts shape size own second next (count builder) (pieces_in builder home)
+
+  pub record IsInArea (graph : Graph) (offset : ℕ) : Type 0 where
+    pub has_size : home.size ≡ size
+    pub is_taken : (depth ≤ offset) × (offset + padded size ≤ builder.depth)
+    pub fits : offset + padded size ≤ graph.area
+    pub is_small : size < 2 ^ 31
+
+  abbrev pub IsPlacedAt : Base → (offset : ℕ) → Type 0
+  IsPlacedAt Base.Area offset =
+      (graph : Graph) (code : Code) → Before graph builder code → IsInArea graph offset
+  IsPlacedAt (Base.Reg register) _ = (home.size ≡ size) × (register.id < count builder)
+
+  abbrev pub IsLocal : Type 0
+  IsLocal = (home.start ≡ 0) × elim home.source as (λ _. Type 0) [
+    | Source.Pieces run ↦ IsInPieces (run.first + run.len)
+    | Source.Memory address ↦
+        ((16 < home.size) × (16 < size) × (depth_of address + home.size < 2 ^ 31))
+        × (offset : ℕ) × (address ≡ at_base address.base offset)
+        × IsPlacedAt address.base offset
+    | Source.Bits _ ↦ ⊥
+  ]
+
+-- Integers, Booleans and pointers get a word, and `()` gets none.
+abbrev pub IsSorted : Layouts → Ty → ShapeId → Type 0
+IsSorted layouts ty shape =
+    let size = ((answers_of layouts).layout shape).size in
+    (covers_word (ty_of ty) ≡ true → is_word layouts shape size ≡ true)
+    × (is_unit_type (ty_of ty) ≡ true → (size ≡ 0) × (is_word layouts shape size ≡ false))
+
+pub record IsLaid (layouts : Layouts) (builder : Builder) (types : List Ty) (local : ℕ)
+    (home : Value) : Type 0 where
+  pub ty : Ty
+  pub shape : ShapeId
+  pub has_type : get_elem? types local ≡ some ty
+  pub has_shape : (answers_of layouts).shape ty ≡ Some shape
+  pub is_sorted : IsSorted layouts ty shape
+  pub is_local :
+      IsLocal layouts builder local (local + length types) (2 * length types) 0 shape home
+
+abbrev pub may_share : Spot → Bool
+may_share (Spot.Shared _) = true
+may_share (Spot.Result _) = true
+may_share _ = false
+
+-- It took the area from this depth on.
+abbrev pub IsNew : Builder → (depth : ℕ) → Value → Type 0
+IsNew old depth home =
+    (depth ≡ old.depth)
+    × ((start : Addr) → home.source ≡ Source.Memory start → start.base ≡ Base.Area)
+
+abbrev pub IsWithin : Zone → Base → (end : ℕ) → Type 0
+IsWithin zone Base.Area end = end ≤ zone.end
+IsWithin zone (Base.Reg register) end = (register ≡ zone.anchor) × (end ≤ zone.room)
+
+abbrev pub LiesIn : Zone → Value → Type 0
+LiesIn zone home =
+    (base : Base) (offset : ℕ)
+    → home.source ≡ Source.Memory (at_base base offset)
+    → IsWithin zone base (offset + padded home.size)
+
+abbrev pub Stays : Layouts → Zone → (local : ℕ) → ShapeId → Value → Type 0
+Stays layouts zone local shape home =
+    (local < zone.parameters)
+    × (home.source ≡ Source.Memory (at_base (Base.Reg (record { id = local })) 0))
+    × (direct_at layouts shape ≡ by_address)
+
+-- It lies in the place of a parameter that stays there.
+pub record IsInside (homes : List Value) (zone : Zone) (local : ℕ) (home : Value) : Type 0 where
+  pub parameter : ℕ
+  pub offset : ℕ
+  pub whole : Value
+  pub is_late : (parameter < zone.parameters) × (zone.parameters ≤ local)
+  pub has_whole : get_elem? homes parameter ≡ some whole
+  pub stays : is_from_own parameter (some whole) ≡ true
+  pub is_at : home.source ≡ Source.Memory (at_base (Base.Reg (record { id = parameter })) offset)
+  pub fits : offset + padded home.size ≤ padded whole.size
+
+abbrev pub FitsResult : Layouts → Ty → (room : ℕ) → Type 0
+FitsResult layouts ty room =
+    (shape : ShapeId)
+    → (answers_of layouts).shape ty ≡ Some shape
+    → room ≤ padded ((answers_of layouts).layout shape).size
+
+-- No parameter lies in the memory that locals share.
+pub record AreLocals (layouts : Layouts) (builder : Builder) (zone : Zone) (types : List Ty)
+    (homes : List Value) : Type 0 where
+  pub registers : 2 * length types ≤ count builder
+  pub has_anchor : (2 * length types ≤ zone.anchor.id) × (zone.anchor.id < count builder)
+  pub each : (local : ℕ) (home : Value)
+      → get_elem? homes local ≡ some home
+      → IsLaid layouts builder types local home
+  pub differ : (a b i j : ℕ) (first second : Value) (x y : Homes.Piece)
+      → a < b
+      → get_elem? homes a ≡ some first
+      → get_elem? homes b ≡ some second
+      → get_elem? (pieces_in builder first) i ≡ some x
+      → get_elem? (pieces_in builder second) j ≡ some y
+      → ¬ (x.register ≡ y.register)
+  pub apart : (a b x y : ℕ) (first second : Value) (graph : Graph) (code : Code)
+      → a < b
+      → get_elem? homes a ≡ some first
+      → get_elem? homes b ≡ some second
+      → first.source ≡ Source.Memory (in_area x)
+      → second.source ≡ Source.Memory (in_area y)
+      → Before graph builder code
+      → zone.end ≤ y
+      → x + padded first.size ≤ y
+  pub zoned : (local offset : ℕ) (home : Value) (graph : Graph) (code : Code)
+      → get_elem? homes local ≡ some home
+      → home.source ≡ Source.Memory (in_area offset)
+      → Before graph builder code
+      → offset < zone.end
+      → (zone.parameters ≤ local) × (offset + padded home.size ≤ zone.end)
+  pub anchored : (local offset : ℕ) (register : Reg) (home : Value)
+      → get_elem? homes local ≡ some home
+      → home.source ≡ Source.Memory (at_base (Base.Reg register) offset)
+      → ((zone.parameters ≤ local) × IsWithin zone (Base.Reg register) (offset + padded home.size))
+        ⊎ ((ty : Ty) × (shape : ShapeId) × (get_elem? types local ≡ some ty)
+            × ((answers_of layouts).shape ty ≡ Some shape)
+            × Stays layouts zone local shape home)
+        ⊎ IsInside homes zone local home
+  pub spare : (local index : ℕ) (home : Value) (piece : Homes.Piece)
+      → get_elem? homes local ≡ some home
+      → get_elem? (pieces_in builder home) index ≡ some piece
+      → ¬ (piece.register ≡ zone.anchor.id)
+  pub bare : (local : ℕ) (home : Value)
+      → get_elem? homes local ≡ some home
+      → is_bare home ≡ true
+      → (zone.parameters ≤ local) × (zone.lends ≡ true)

@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The one way to prove a refinement: the two sides go from related states to related states, and
+-- both move.
+from Prim.Native.Nat use ℕ
+from Rattle.wide_run.specs.Lemmas.Endless use explains_before
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Comes, Ends, Explains, Fresh, Fun, IsCallOrReturn, Junk,
+    LeavesRom, MayDo, MayDoLikewise, MayGetStuck, Mem, Refinement, call, comes_later, comes_now,
+    ends_later, ends_now, go, grant, refill, ret, stuck
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use subst, sym, ◌≡◌
+
+mod _ (f f' : Fun) (R : f.S → Mem → f'.S → Mem → Type 0) where
+  -- The target may take steps before the source's first junk is chosen.
+  pub data Opens (start : Junk → f.S) (m : Mem) : f'.S → Mem → Type 0 where
+    opens_now : {t : f'.S} {n : Mem} (z : Junk) → R (start z) m t n → Opens start m t n
+    opens_later : {t : f'.S} {n : Mem} (k' : Junk → f'.S) (n' : Mem)
+        → f'.act t n ≡ go k' n'
+        → ((z' : Junk) → Opens start m (k' z') n')
+        → Opens start m t n
+
+  pub data Trails : (target_moved : Bool) → f.S → Mem → f'.S → Mem → Type 0 where
+    source_halts :
+        {moved : Bool} {s : f.S} {t : f'.S} {m n : Mem} → f.act s m ≡ stuck → Trails moved s m t n
+    source_steps : {moved : Bool} {s : f.S} {t : f'.S} {m n : Mem} (k : Junk → f.S) (m' : Mem)
+        → f.act s m ≡ go k m'
+        → (z : Junk) → Trails moved (k z) m' t n
+        → Trails moved s m t n
+    source_arrives : {s : f.S} {t : f'.S} {m n : Mem} (k : Junk → f.S) (m' : Mem)
+        → f.act s m ≡ go k m'
+        → (z : Junk) → R (k z) m' t n
+        → Trails true s m t n
+    target_steps : {moved : Bool} {s : f.S} {t : f'.S} {m n : Mem} (k' : Junk → f'.S) (n' : Mem)
+        → f'.act t n ≡ go k' n'
+        → ((z' : Junk) → Trails true s m (k' z') n')
+        → Trails moved s m t n
+    both_call :
+        {moved : Bool} {s : f.S} {t : f'.S} {m : Mem} (g : ℕ) (ws : List ℕ)
+        (k : List ℕ → Junk → f.S) (k' : List ℕ → Junk → f'.S)
+        → f.act s m ≡ call g ws k
+        → f'.act t m ≡ call g ws k'
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z' : Junk)
+            → AreWords rs
+            → AreBytes at
+            → LeavesRom m at
+            → Opens (k rs) (refill m at w) (k' rs z') (refill m at w))
+        → Trails moved s m t m
+    both_return : {moved : Bool} {s : f.S} {t : f'.S} {m : Mem} (rs : List ℕ)
+        → f.act s m ≡ ret rs
+        → f'.act t m ≡ ret rs
+        → Trails moved s m t m
+
+  mod _ (onward : (s : f.S) (m : Mem) (t : f'.S) (n : Mem) → R s m t n → Trails false s m t n) where
+    -- ---- The target's stretch ends if the source's does.
+    abbrev Offers : Act f.S → Type 0
+    Offers stuck = ⊥
+    Offers (go k m') =
+        (z : Junk) (moved : Bool) (t : f'.S) (n : Mem) → Trails moved (k z) m' t n → Ends f' t n
+    Offers _ = Unit {0}
+
+    answer : {moved : Bool} {s : f.S} {t : f'.S} {m n : Mem}
+        → Trails moved s m t n
+        → Offers (f.act s m)
+        → Ends f' t n
+    answer (source_halts e) o = absurd (subst Offers e o)
+    answer (source_steps _ _ e z h) o = subst Offers e o z _ _ _ h
+    answer (source_arrives _ _ e z r) o = subst Offers e o z _ _ _ (onward _ _ _ _ r)
+    answer (target_steps k' n' e h) o = ends_later k' n' e λ z'. answer (h z') o
+    answer (both_call _ _ _ _ _ e' _) _ = ends_now (subst IsCallOrReturn (sym e') tt)
+    answer (both_return _ _ e') _ = ends_now (subst IsCallOrReturn (sym e') tt)
+
+    offers : {s : f.S} {m : Mem} → Ends f s m → Offers (f.act s m)
+    offers {s} {m} (ends_now leaves) = by (f.act s m) leaves
+      where
+        by : (action : Act f.S) → IsCallOrReturn action → Offers action
+        by stuck never = never
+        by (go _ _) never = absurd never
+        by _ _ = tt
+    offers (ends_later _ _ e next) = subst Offers (sym e) λ z _ _ _ h. answer h (offers (next z))
+
+    -- ---- The source can follow the target to any action.
+    abbrev pub Starts : (Junk → f.S) → f'.S → Mem → Type 0
+    Starts start t m = Opens start m t m
+
+    mod _ (start : Junk → f.S) (first : Mem) where
+      -- Whatever the source may do from here, it may from the start.
+      abbrev IsReached : f.S → Mem → Type 0
+      IsReached s m =
+          (action : Act f.S) (last : Mem)
+          → Comes f action last s m
+          → MayDo f start first action last
+
+      reaches_next : {s : f.S} {m : Mem} (k : Junk → f.S) (m' : Mem) (z : Junk)
+          → IsReached s m
+          → f.act s m ≡ go k m'
+          → IsReached (k z) m'
+      reaches_next k m' z reached e action last comes =
+          reached action last (comes_later k m' e z comes)
+
+      abbrev Followed : Mem → Act f'.S → Type 0
+      Followed _ (go k' n') =
+          (z' : Junk) → (s : f.S) × (m : Mem) × IsReached s m × Trails true s m (k' z') n'
+      Followed n action = MayDoLikewise f f' Starts start first action n
+
+      abbrev CanFollow : f'.S → Mem → Type 0
+      CanFollow t n = MayGetStuck f start first ⊎ Followed n (f'.act t n)
+
+      abbrev OnArriving : (moved : Bool) → Type 0
+      OnArriving false = Unit {0}
+      OnArriving true =
+          (s : f.S) (m : Mem) (t : f'.S) (n : Mem) → R s m t n → IsReached s m → CanFollow t n
+
+      follow_once : {moved : Bool} {s : f.S} {t : f'.S} {m n : Mem}
+          → Trails moved s m t n
+          → OnArriving moved
+          → IsReached s m
+          → CanFollow t n
+      follow_once {m} (source_halts e) _ reached = inl (m, reached stuck m (comes_now e))
+      follow_once (source_steps k m' e z h) again reached =
+          follow_once h again (reaches_next k m' z reached e)
+      follow_once (source_arrives k m' e z r) again reached =
+          again _ _ _ _ r (reaches_next k m' z reached e)
+      follow_once {s} {m} {n} (target_steps _ _ e h) _ reached =
+          inr (subst (Followed n) (sym e) λ z'. (s, m, reached, h z'))
+      follow_once {m} (both_call g ws k _ e e' h) _ reached =
+          inr (subst (Followed m) (sym e') (k, reached (call g ws k) m (comes_now e), h))
+      follow_once {m} (both_return rs e e') _ reached =
+          inr (subst (Followed m) (sym e') (reached (ret rs) m (comes_now e)))
+
+      follow : (moved : Bool) {s : f.S} {t : f'.S} {m n : Mem}
+          → Trails moved s m t n
+          → IsReached s m
+          → CanFollow t n
+      follow false h = follow_once h tt
+      follow true h = follow_once h λ s m t n r. follow_once (onward s m t n r) tt
+
+      abbrev Explained : Act f'.S → Mem → Type 0
+      Explained action last =
+          MayGetStuck f start first ⊎ MayDoLikewise f f' Starts start first action last
+
+      explained : (action : Act f'.S) (n : Mem) → Followed n action → Explained action n
+      explained (go _ _) _ _ = inr tt
+      explained _ _ likewise = inr likewise
+
+      follow_to : {action : Act f'.S} {last n : Mem} {t : f'.S}
+          → Comes f' action last t n
+          → (moved : Bool) (s : f.S) (m : Mem) → Trails moved s m t n
+          → IsReached s m
+          → Explained action last
+      follow_to {action} {last} (comes_now e) moved _ _ h reached = elim (follow moved h reached) [
+        | inl gets_stuck ↦ inl gets_stuck
+        | inr followed ↦ explained action last (subst (Followed last) e followed)
+      ]
+      follow_to {n} (comes_later _ _ e z' rest) moved _ _ h reached =
+          elim (follow moved h reached) [
+            | inl gets_stuck ↦ inl gets_stuck
+            | inr followed ↦
+                let next = subst (Followed n) e followed z' in
+                follow_to rest true next.0 next.1 next.3 next.2
+          ]
+
+    explains : (start : Junk → f.S) (m : Mem) {t : f'.S} {n : Mem}
+        → Opens start m t n
+        → Explains f f' Starts start m t n
+    explains start m {t} {n} (opens_now z r) =
+        let h = onward (start z) m t n r in
+        record {
+          actions =
+              λ _ _ comes. follow_to start m comes false (start z) m h λ _ _ source. (z, source);
+          ends = λ ends. answer h (offers (ends z));
+        }
+    explains start m (opens_later k' n' e h) = explains_before k' n' e λ z'. explains start m (h z')
+
+    pub Trails-refines : (Given : Mem → Type 0)
+        → f'.area ≡ f.area
+        → ((base : ℕ) (ws : List ℕ) (m : Mem) (at : Bytes) (z' : Junk)
+            → Given m
+            → AreWords ws
+            → Fresh m base f.area at
+            → Starts (f.enter base ws) (f'.enter base ws z') (grant m base f.area at))
+        → Refinement Given f f'
+    Trails-refines _ area entry = record {
+      area = area;
+      R = Starts;
+      entry = entry;
+      onward = λ start _ m. explains start m;
+    }

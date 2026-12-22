@@ -1,0 +1,84 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What an exit for a fault tells of the instruction. SDM 3C 30.2.1 and 30.2.5.
+use X86.Base.Address.{Bytes-loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+  Bool, Option, addNat, eqNat, false, modNat, mulNat, none, some, true, if◌then◌else◌, ◌%◌, ◌*◌,
+  ◌+◌, ◌==◌, ◌^◌,
+}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.Exit.{raise}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{VirtReq}
+use X86.Machine.Request.Req.{any, choice, fence, load, persist, rmw, store, translate, virt}
+use X86.Sem.Sem.{Sem}
+use X86.State.Interrupt.{Exception}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, boundRange, divideError, generalProtection, invalidTss, pageFault,
+  segmentNotPresent, simdError, stackFault, x87Error,
+}
+use X86.State.Translation.{Access-stores, PageFaultCause, Translation}
+use X86.Std.List
+
+-- Whether the program reads what it located for a write to `la`, on a path where memory is zero
+-- and no page faults. Places located for a write lie above all others. The answer is open if the
+-- place is read by an access of its own, or is not reached after a load was `guessed`.
+unfoldable pub Prog-readsFirst : {α : Type 0} (la : Bits 64) (guessed : Bool) → Prog α → Option Bool
+Prog-readsFirst la guessed (ask (translate x acc) k) =
+    Prog-readsFirst la guessed
+      (k (Translation.ok (Bits.toNat x + (if Access-stores acc then 2 ^ 64 else 0))))
+Prog-readsFirst la guessed (ask (load loc) k) =
+    elim (List.any loc λ x. x % 2 ^ 64 == Bits.toNat la) [
+      | true ↦ if List.contains loc (Bits.toNat la) then none else some true
+      | false ↦ Prog-readsFirst la true (k (Bits.ofNat (8 * List.length loc) 0))
+    ]
+Prog-readsFirst la guessed (ask (rmw _ loc _) k) =
+    elim (List.any loc λ x. x % 2 ^ 64 == Bits.toNat la) [
+      | true ↦ if List.contains loc (Bits.toNat la) then none else some true
+      | false ↦ Prog-readsFirst la true (k (Bits.ofNat (8 * List.length loc) 0))
+    ]
+Prog-readsFirst la guessed (ask (store _ bytes) k) =
+    elim (List.contains (Bytes-loc bytes) (Bits.toNat la + 2 ^ 64)) [
+      | true ↦ some false
+      | false ↦ Prog-readsFirst la guessed (k tt)
+    ]
+Prog-readsFirst la guessed (ask (any _) k) = Prog-readsFirst la guessed (k 0)
+Prog-readsFirst la guessed (ask (choice _) k) = Prog-readsFirst la guessed (k false)
+Prog-readsFirst la guessed (ask (fence _) k) = Prog-readsFirst la guessed (k tt)
+Prog-readsFirst la guessed (ask (persist _) k) = Prog-readsFirst la guessed (k tt)
+Prog-readsFirst la guessed (ret _) = if guessed then none else some false
+Prog-readsFirst la guessed _ = none
+
+-- An exit for the fault reports the length of the instruction.
+unfoldable pub Exception-tellsLength : Exception → Bool
+Exception-tellsLength divideError = true
+Exception-tellsLength boundRange = true
+Exception-tellsLength (invalidTss _) = true
+Exception-tellsLength (segmentNotPresent _) = true
+Exception-tellsLength (stackFault _) = true
+Exception-tellsLength (generalProtection _) = true
+Exception-tellsLength (pageFault _ _ _) = true
+Exception-tellsLength x87Error = true
+Exception-tellsLength (alignmentCheck _) = true
+Exception-tellsLength simdError = true
+Exception-tellsLength _ = false
+
+-- The same program, which says where the instruction ends before such faults, and before a nested
+-- fault what `whole` does at the address.
+unfoldable pub Prog-notingReads : {α : Type 0} (whole : Prog α) (next : Bits 64) → Prog α → Prog α
+Prog-notingReads whole next (ask q k) = ask q λ a. Prog-notingReads whole next (k a)
+Prog-notingReads whole next (exit (raise (pageFault la acc (PageFaultCause.nested f)))) =
+    ask (virt (VirtReq.notify (GuestNotice.refused next (Prog-readsFirst la false whole))))
+      λ _. exit (raise (pageFault la acc (PageFaultCause.nested f)))
+Prog-notingReads whole next (exit (raise e)) =
+    if Exception-tellsLength e
+    then ask (virt (VirtReq.notify (GuestNotice.refused next none))) (λ _. exit (raise e))
+    else exit (raise e)
+Prog-notingReads whole next t = t
+
+unfoldable pub Virt-notingReads : (m : Sem Unit) → Sem Unit
+Virt-notingReads m = λ c r. let prog = m c r in Prog-notingReads prog r.rip prog

@@ -1,0 +1,96 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `fold.rt` gives.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use binary_op_of, ty_of, unary_op_of
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-UnaryOp as UnaryOp, rvalue-Operand as Operand,
+    ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Terms.Meaning use scalars
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.types use
+    code-Constant as Constant, code-Instruction as Instruction, code-Op as Op,
+    builder-fold-Integer as Integer
+from Rattle.specializer_rules.specs.Folding use
+    binary_bits, flipped, keeps_left, masked, sign_extended, unary_bits
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use concrete_type
+from RattleMirOptimizer.Folding use IsScalar, Scalar, compared
+from native.List use get_elem?
+from std.Bool use Bool, cond, true
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub scalar_in : Integer → Scalar
+scalar_in it = record {
+  width = it.width;
+  count = 2 ^ it.width;
+  sign = cond it.is_signed (2 ^ it.width / 2) 0;
+}
+
+pub record IsInteger (it : Integer) : Type 0 where
+  pub is_scalar : IsScalar (concrete_type x86_64 [] (ty_of it.ty)) (scalar_in it)
+  pub is_small : (0 < it.width) × (it.width ≤ 64)
+  pub is_named : (index : ℕ) → ¬ (it.ty ≡ Ty.Term index)
+
+abbrev pub IsConstant : Operand → (ℕ → Type 0) → Type 0
+IsConstant operand P = (ty : Ty) × (bits : ℕ) × (operand ≡ Operand.Constant ty bits) × P bits
+
+mod _ (it : Integer) where
+  abbrev pub wrapped : ℕ → Operand
+  wrapped bits = Operand.Constant it.ty (masked (scalar_in it) bits)
+
+  abbrev pub IsUnary : UnaryOp → (operand result : Operand) → Type 0
+  IsUnary op operand result =
+      IsConstant operand
+        λ a. (bits : ℕ) × (unary_bits (unary_op_of op) a ≡ some bits) × (result ≡ wrapped bits)
+
+  abbrev pub IsBinary : BinaryOp → (left right result : Operand) → Type 0
+  IsBinary op left right result = IsConstant right λ b.
+      ((keeps_left (binary_op_of op) b ≡ true) × (result ≡ left) × ¬ (IsConstant left λ _. Unit))
+      ⊎ IsConstant left λ a.
+        ((holds : Bool) × (compared (binary_op_of op) (flipped (scalar_in it) a)
+              (flipped (scalar_in it) b)
+            ≡ some holds)
+          × (result ≡ Operand.Constant Ty.Bool (cond holds 1 0)))
+        ⊎ ((bits : ℕ) × (binary_bits (scalar_in it) (binary_op_of op) a b ≡ some bits)
+            × (result ≡ wrapped bits))
+
+abbrev pub IsCast : (from to : Integer) (operand result : Operand) → Type 0
+IsCast from to operand result =
+    IsConstant operand λ a. result ≡ wrapped to (sign_extended (scalar_in from) a)
+
+abbrev pub IsIntegerOf : (term : ℕ) → Integer → Type 0
+IsIntegerOf term it = IsInteger it × (get_elem? scalars term ≡ some (ty_of it.ty))
+
+abbrev pub IsOperandOf : Builder → (value : ℕ) → Operand → Type 0
+IsOperandOf b value operand =
+    ((value < 2 ^ 31) × (operand ≡ Operand.Copy value))
+    ⊎ ((it : Constant) × (ty : Ty) × (2 ^ 31 ≤ value)
+        × (get_elem? b.store.constants (value - 2 ^ 31) ≡ some it)
+        × (get_elem? scalars it.ty ≡ some (ty_of ty))
+        × (operand ≡ Operand.Constant ty it.bits))
+
+-- What `fold` has computed of the row.
+abbrev pub IsFoldOf : Builder → Instruction → (folded : Operand) → Type 0
+IsFoldOf b row folded =
+    (integer : Integer) × (a : Operand) × IsIntegerOf row.c integer
+    × IsOperandOf b row.a a
+    × (((op : BinaryOp) × (right : Operand) × (row.op ≡ Op.Binary op)
+          × IsOperandOf b row.b right
+          × IsBinary integer op a right folded)
+        ⊎ (((op : UnaryOp) × (row.op ≡ Op.Unary op) × IsUnary integer op a folded)
+            ⊎ ((to : Integer) × ((row.op ≡ Op.Cast) ⊎ (row.op ≡ Op.TruncatingCast))
+                × IsIntegerOf row.ty to
+                × IsCast integer to a folded)))
+
+abbrev pub IsFoldable : Op → Type 0
+IsFoldable (Op.Binary _) = Unit
+IsFoldable (Op.Unary _) = Unit
+IsFoldable Op.Cast = Unit
+IsFoldable Op.TruncatingCast = Unit
+IsFoldable _ = ⊥

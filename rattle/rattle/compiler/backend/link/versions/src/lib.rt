@@ -1,0 +1,198 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that each object of an unproved link was compiled against the others' current interfaces.
+//!
+//! The linker compares MIR, which has no names of fields, variants or methods, no macros, and one type for
+//! all references. Nor does it name every impl that it relies on, or what a constant was computed from, such
+//! as a type's size. So each interface records one hash of its items and macros, its version, and an object
+//! lists the versions that it read.
+//!
+//! A version leaves out names, so a stale object still links if a `pub use` changed. A specialized object
+//! copies bodies from its dependencies, so those have a version too.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use base::{IdVec, ItemId, Name};
+use codegen::Unit;
+use encoding::Encode;
+use resolve::Interface;
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hasher};
+
+/// A crate's name, and the hash of its interface, of its codegen interface, or of some of its bodies.
+type Version = (Name, u64);
+
+type List = IdVec<(), Version>;
+
+/// What one file records.
+#[derive(Drop)]
+pub struct Versions {
+    own: List,
+    used: List,
+}
+
+#[derive(Drop)]
+pub enum Error {
+    // These two name a crate, and then its dependency.
+    Stale(Name, Name),
+    Missing(Name, Name),
+    /// Two objects are of crates with this name, so their items share ids.
+    SameName(Name),
+}
+
+impl Versions {
+    pub fn none() -> Self {
+        Versions {
+            own: List::new(),
+            used: List::new(),
+        }
+    }
+
+    pub fn add_interface(&mut self, interface: &Interface) {
+        let mut hasher = start(interface.krate(), "interface");
+        'items: for item in interface.items() {
+            add(&mut hasher, item.id(), item);
+        }
+        'macros: for (id, rules) in interface.macros() {
+            add(&mut hasher, *id, rules);
+        }
+        self.own
+            .push((Name::new(interface.krate()), hasher.finish()));
+    }
+
+    /// Only a constant or a `const fn` has a body there.
+    pub fn add_codegen_interface(&mut self, krate: &str, unit: &Unit) {
+        let mut hasher = start(krate, "codegen");
+        'bodies: for function in unit.functions() {
+            if !function.item().get().body.is_empty() {
+                add(&mut hasher, function.id(), function.item());
+            }
+        }
+        'declarations: for declaration in unit.declarations() {
+            add(&mut hasher, declaration.id(), declaration.item());
+        }
+        self.own.push((Name::new(krate), hasher.finish()));
+    }
+
+    /// Records only these bodies of the crate, which end in their checksum. `kind` says which they are.
+    pub fn of_encoded(&self, kind: &str, bodies: &[u8]) -> Self {
+        let krate = self.krate();
+        let mut hasher = start(krate.as_str(), kind);
+        hasher.write_u64(encoding::stored_checksum(bodies));
+
+        let mut versions = Versions::none();
+        versions.own.push((krate, hasher.finish()));
+        versions
+    }
+
+    pub fn add_encoded(&mut self, kind: &str, bodies: &[u8]) {
+        let more = self.of_encoded(kind, bodies);
+        append(&mut self.own, &more.own);
+    }
+
+    /// For a codegen interface: the checksum of the interface's file that was made with it, and then
+    /// those of the files that were read.
+    pub fn add_checksum(&mut self, krate: &str, checksum: u64) {
+        self.used.push((Name::new(krate), checksum));
+    }
+
+    pub fn checksums(&self) -> Vec<u64> {
+        self.used.as_slice().iter().map(|it| it.1).collect()
+    }
+
+    /// Takes what a dependency's file records.
+    pub fn add_dependency(&mut self, dependency: &Versions) {
+        append(&mut self.used, &dependency.own);
+    }
+
+    pub fn copy(&self) -> Self {
+        let mut copy = Versions::none();
+        append(&mut copy.own, &self.own);
+        append(&mut copy.used, &self.used);
+        copy
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        let Versions { own, used } = self;
+        encoding::to_bytes(&(own, used))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (own, used) = encoding::from_bytes::<(List, List)>(bytes).ok()?;
+        Some(Versions { own, used })
+    }
+
+    pub fn krate(&self) -> Name {
+        match self.own.as_slice().first() {
+            Some((krate, _)) => krate.clone(),
+            None => Name::new(""),
+        }
+    }
+}
+
+/// Takes what each object of a link records.
+pub fn check(objects: &[Versions]) -> Result<(), Error> {
+    check_names(objects)?;
+
+    let current = hashes_of(objects);
+    'objects: for object in objects {
+        'used: for (dependency, hash) in object.used.as_slice() {
+            if !current.contains(hash) {
+                return Err(blame(objects, object.krate(), dependency));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_names(objects: &[Versions]) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for object in objects {
+        if let Some((krate, _)) = object.own.as_slice().first()
+            && !seen.insert(krate.as_str())
+        {
+            return Err(Error::SameName(krate.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn append(list: &mut List, more: &List) {
+    for (krate, hash) in more.as_slice() {
+        list.push((krate.clone(), *hash));
+    }
+}
+
+fn hashes_of(objects: &[Versions]) -> HashSet<u64> {
+    let mut hashes = HashSet::new();
+    'objects: for object in objects {
+        'own: for (_, hash) in object.own.as_slice() {
+            hashes.insert(*hash);
+        }
+    }
+    hashes
+}
+
+fn blame(objects: &[Versions], dependent: Name, dependency: &Name) -> Error {
+    for object in objects {
+        if object.krate().as_str() == dependency.as_str() {
+            return Error::Stale(dependent, dependency.clone());
+        }
+    }
+    Error::Missing(dependent, dependency.clone())
+}
+
+/// The hash covers the crate's name and the kind of interface, so that two empty ones differ.
+fn start(krate: &str, kind: &str) -> DefaultHasher {
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(ItemId::root(krate).child(kind).to_bits());
+    hasher
+}
+
+fn add<T: Encode>(hasher: &mut DefaultHasher, id: ItemId, value: &T) {
+    hasher.write_u64(id.to_bits());
+    hasher.write(&encoding::checksum_of(&encoding::to_payload(value)));
+}

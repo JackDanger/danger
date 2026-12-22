@@ -1,0 +1,330 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `thread.rt` finds and checks.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Dispatching use CanCheck, IsWithin, head_at, searches_of
+use Rattle.flat.specs.Passes.Bypassing
+from Rattle.flat.specs.Passes.Bypassing use
+    Holding, IsBypass, IsHoist, Walks, Way, cell, gap, is_simple, is_still, rerun, unknown
+from Rattle.flat.specs.Passes.Inserting use moved
+from Rattle.flat.specs.Passes.Picking use IsPick
+from Rattle.flat.specs.Passes.Replacing use IsBare, Reads
+from Rattle.flat.specs.Picking use AreNamed
+from Rattle.flat.specs.Pruning use is_marked
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, dispatch-plan-Head as Head, dispatch-plan-Plan as Plan,
+    improve-thread-cells-Cell as Cell, improve-thread-cells-Held as Held,
+    improve-thread-cells-Known as Known, improve-thread-lives-Lives as Lives,
+    improve-thread-plan-Exit as Exit, improve-thread-plan-Search as Search,
+    improve-thread-walk-Walk as Walk
+from Rattle.flat_ir.specs.Program use is_label, kind_at, op_at
+from Rattle.flat_ir.types use Kind, Op
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Lives
+
+abbrev pub last_of : Lives → (index : ℕ) → ℕ
+last_of lives index =
+    let last = max (get_or lives.last_reads index 0) index in
+    cond (ltb 0 index && leb (get_or lives.loops last 0) index) last 0
+
+abbrev pub IsReadAt : (old new : List ℕ) (value position : ℕ) → Type 0
+IsReadAt old new value position =
+    (length new ≡ length old)
+    × ((index : ℕ) → get_or new index 0 ≡ cond (eqb index value) position (get_or old index 0))
+
+pub record AreFoundBelow (b : Builder) (lives : Lives) (count : ℕ) : Type 0 where
+  pub sizes : (length lives.last_reads ≡ length b.ops) × (length lives.loops ≡ count)
+  pub reads : (position index : ℕ)
+      → position < count
+      → Reads (op_at (program_of b) position) index
+      → position ≤ get_or lives.last_reads index 0
+  pub are_early : (index : ℕ) → get_or lives.last_reads index 0 ≤ count - 1
+  pub loops : (position earlier : ℕ)
+      → (earlier ≤ position) × (position < count)
+      → kind_at (program_of b) earlier ≡ Kind.Loop
+      → earlier ≤ get_or lives.loops position 0
+
+abbrev pub AreFound : Builder → Lives → Type 0
+AreFound b lives = AreFoundBelow b lives (length b.ops)
+
+-- ## Walks
+
+unfoldable pub held_below : List Held → (variable count : ℕ) → Known
+held_below _ _ zero = unknown
+held_below list variable (suc index) =
+    let it = get_or list index (record { variable = 0; known = unknown }) in
+    cond (eqb variable it.variable) it.known (held_below list variable index)
+
+abbrev pub holding_of : List Held → Holding
+holding_of list variable = held_below list variable (length list)
+
+mod _ (plan : Plan) (walk : Walk) where
+  abbrev pub IsAlong : Way → Type 0
+  IsAlong way =
+      (way.start ≡ walk.start) × (way.base ≡ walk.base) × (way.shift ≡ (searches_of plan).shift)
+
+  abbrev pub IsRenamed : (value new : ℕ) → Type 0
+  IsRenamed value new =
+      (value < walk.start) × (new ≡ (searches_of plan).shift value)
+      ⊎ (it : Cell) × IsIn it walk.cells × (it.old ≡ value) × (it.new ≡ new)
+
+  abbrev pub CopiesAs : (op new : Op) → Type 0
+  CopiesAs op new =
+      (new ≡ record op { a = new.a; b = new.b }) × IsRenamed op.a new.a × IsRenamed op.b new.b
+
+  abbrev pub AreMoved : Type 0
+  AreMoved = (it : Cell) → IsIn it walk.cells → it.new ≡ (searches_of plan).shift it.old
+
+abbrev pub StaysOn : (old new : Walk) → Type 0
+StaysOn old new = (new.start ≡ old.start) × (new.base ≡ old.base) × (new.index ≤ old.index + 1)
+
+mod _ (b : Builder) where
+  abbrev pub IsAt : Walk → Way → (first : Holding) → Type 0
+  IsAt walk way first =
+      Walks (program_of b) way first walk.position walk.index walk.cells (holding_of walk.held)
+
+  abbrev pub IsLatest : Lives → Walk → Type 0
+  IsLatest lives walk =
+      (it : Cell)
+      → IsIn it walk.cells
+      → is_simple (op_at (program_of b) it.old) ≡ true
+      → walk.latest < 2 ^ 32 - 1
+      → (0 < last_of lives it.old) × (last_of lives it.old ≤ walk.latest)
+
+  abbrev pub OnlyMoves : (old new : Walk) (has_moved : Bool) → Type 0
+  OnlyMoves old new has_moved =
+      (new ≡ record old { position = new.position })
+      × (has_moved ≡ false → new.position ≡ old.position)
+
+  abbrev pub Hops : (old new : Walk) (label : ℕ) (has_moved : Bool) → Type 0
+  Hops old new label has_moved =
+      OnlyMoves old new has_moved
+      × (has_moved ≡ true
+          → (old.position < new.position)
+            × (is_label label (op_at (program_of b) new.position) ≡ true))
+
+  abbrev pub Names : (old new : Walk) (source : ℕ) → Op → Type 0
+  Names old new source op =
+      (0 < source)
+      × ((op ≡ op_at (program_of b) source)
+          × (is_still (op_at (program_of b) source) ≡ true)
+          × ¬ (kind_at (program_of b) source ≡ Kind.Nothing))
+      × (new ≡ record old {
+        index = old.index + 1;
+        cells = old.cells ++ [ cell source (old.base + old.index) unknown ];
+      })
+
+  mod _ (plan : Plan) where
+    abbrev pub Skips : (old new : Walk) (has_moved : Bool) → Type 0
+    Skips old new has_moved =
+        OnlyMoves old new has_moved
+        × (has_moved ≡ true
+            → (way : Way) (first : Holding) → IsAlong plan old way
+            → IsAt old way first
+            → IsAt new way first)
+
+    abbrev pub Passes : (old new : Walk) → Op → Type 0
+    Passes old new op =
+        (way : Way) (first : Holding)
+        → IsAlong plan old way
+        → (old.index < way.len) × (way.op old.index ≡ op)
+        → IsAt old way first
+        → IsAt new way first
+
+    mod _ (lives : Lives) where
+      abbrev pub CanTake : Walk → Type 0
+      CanTake walk =
+          CanCheck b plan
+          × AreFound b lives
+          × (walk.position < length b.ops)
+          × (walk.base + walk.index + 1 < 2 ^ 32)
+
+      pub record Takes (old new : Walk) (op : Op) : Type 0 where
+        pub same : (new.start ≡ old.start) × (new.base ≡ old.base) × (new.index ≡ old.index + 1)
+        pub latest : IsLatest lives old → IsLatest lives new
+        pub passes : Passes old new op
+
+      pub record Copies (old new : Walk) (op : Op) : Type 0 where
+        pub is_simple : is_simple (op_at (program_of b) old.position) ≡ true
+        pub copies : CopiesAs plan old (op_at (program_of b) old.position) op
+        pub known : Known
+        pub why :
+            (known ≡ unknown)
+            ⊎ (kind_at (program_of b) old.position ≡ Kind.Get)
+              × (known ≡ holding_of old.held (op_at (program_of b) old.position).c)
+        pub after : new ≡ record old {
+          position = old.position + 1;
+          index = old.index + 1;
+          cells = old.cells ++ [ cell old.position (old.base + old.index) known ];
+          latest = new.latest;
+        }
+        pub latest :
+            (old.latest ≤ new.latest)
+            × (new.latest < 2 ^ 32 - 1
+                → (0 < last_of lives old.position) × (last_of lives old.position ≤ new.latest))
+
+-- ## The search
+
+abbrev pub plan_of : Search → Bypassing.Plan
+plan_of search = record {
+  all = searches_of search.plan;
+  last = last_of search.lives;
+  branch = λ start. (head_at search.plan start).value;
+  is_inside = is_marked search.are_inside;
+  is_dropped = is_marked search.are_dropped;
+}
+
+abbrev pub HasRoom : Search → Type 0
+HasRoom search = (length search.plan.ops < 2 ^ 31) × ((searches_of search.plan).shift 0 ≡ 0)
+
+abbrev pub IsMarker : Op → Kind → Type 0
+IsMarker op kind = (op.kind ≡ kind) × IsBare op × (op.c < 2 ^ 32) × (op.d < 2 ^ 32)
+
+abbrev pub EndsWithLabel : Search → (start : ℕ) → Head → Type 0
+EndsWithLabel search start head =
+    let all = searches_of search.plan in
+    let op = all.op start (head.len - 1) in
+    IsMarker op Kind.Label
+    × (all.first_label ≤ op.c)
+    × (all.landing op.c ≡ head.len - 1)
+    × (all.owner op.c ≡ start)
+
+mod _ (b : Builder) (search : Search) where
+  abbrev pub CanVerify : Type 0
+  CanVerify =
+      CanCheck b search.plan
+      × AreFound b search.lives
+      × (length search.are_inside ≡ length b.ops + 1)
+      × (length search.are_dropped ≡ length b.ops)
+
+  abbrev pub CanSearch : Type 0
+  CanSearch =
+      CanVerify
+      × ((length search.hoists ≡ length b.ops) × (length search.are_tested ≡ length b.variables))
+      × (length b.ops ≤ length search.picks.notes)
+      × IsWithin search.plan 8
+
+  abbrev pub IsNear : Exit → Type 0
+  IsNear exit = (exit.position < length b.ops) × (exit.len < 2 ^ 16)
+
+  -- Each new name has its operation.
+  abbrev pub IsAtWork : Walk → Type 0
+  IsAtWork walk =
+      CanSearch
+      × (walk.start < length b.ops)
+      × (walk.base + walk.index ≤ walk.start + length search.plan.ops)
+
+  abbrev pub AddsFew : (new : Search) (walk later : Walk) (count : ℕ) → Type 0
+  AddsFew new walk later count =
+      (length search.plan.ops ≤ length new.plan.ops)
+      × (length new.plan.ops ≤ length search.plan.ops + count)
+      × (new.plan.landings ≡ search.plan.landings)
+      × (later.start ≡ walk.start)
+
+  -- ## The check
+
+  pub record IsGap (start : ℕ) (head : Head) : Type 0 where
+    pub is_head : (head ≡ head_at search.plan start) × (0 < head.len)
+    pub fits :
+        (head.offset + head.len ≤ length search.plan.ops)
+        × (length search.plan.ops < 2 ^ 31)
+        × ((searches_of search.plan).shift 0 ≡ 0)
+    pub room :
+        (head.len ≤ (searches_of search.plan).shift start)
+        × ((searches_of search.plan).shift start < 2 ^ 32)
+    pub ends : (start < head.value) × (head.value < length b.ops)
+    pub names :
+        ((searches_of search.plan).op start (head.len - 1)).c
+        < search.plan.first_label + length search.plan.landings
+
+  abbrev pub ReplacesTest : (start : ℕ) → Head → Type 0
+  ReplacesTest start head =
+      (2 ≤ head.len)
+      × (is_simple (op_at (program_of b) start) ≡ true)
+      × (kind_at (program_of b) head.value ≡ Kind.Branch)
+      × (is_marked search.are_dropped head.value ≡ true)
+      × (is_marked search.are_inside (head.value + 1) ≡ false)
+
+  abbrev pub IsMarked : (position : ℕ) → Type 0
+  IsMarked position =
+      let plan = plan_of search in
+      let kind = kind_at (program_of b) position in
+      (plan.is_inside position ≡ true
+        → (0 < position) × ¬ (kind ≡ Kind.Label) × ¬ (kind ≡ Kind.Loop))
+      × (plan.is_dropped position ≡ true → (kind ≡ Kind.Branch) × (plan.is_inside position ≡ true))
+      × (plan.is_inside (position + 1) ≡ true
+          → (plan.is_inside position ≡ true) ⊎ (0 < plan.all.len position))
+
+  pub record IsFollowing (start : ℕ) (walk : Walk) : Type 0 where
+    pub along : IsAlong search.plan walk (gap (program_of b) (plan_of search) start)
+    pub is_at : IsAt b walk (gap (program_of b) (plan_of search) start) (holding_of [])
+    pub latest : IsLatest b search.lives walk
+
+  abbrev pub HasFollowed : (start : ℕ) → Walk → (position count : ℕ) → Type 0
+  HasFollowed start walk position count =
+      IsFollowing start walk × (walk.position ≡ position) × (walk.index ≡ count)
+
+  abbrev pub IsQuiet : (position : ℕ) → Type 0
+  IsQuiet position =
+      (is_simple (op_at (program_of b) position) ≡ true)
+      ⊎ (is_still (op_at (program_of b) position) ≡ true)
+
+  pub record Repeats (old new : Walk) : Type 0 where
+    pub same : (new.start ≡ old.start) × (new.base ≡ old.base)
+    pub next : (new.position ≡ old.position + 1) × (new.index ≡ old.index + 1)
+    pub is_quiet : IsQuiet old.position × ((searches_of search.plan).len (old.position + 1) ≡ 0)
+    pub are_moved : AreMoved search.plan old → AreMoved search.plan new
+    pub passes :
+        Passes b search.plan old new
+          (moved (searches_of search.plan) (op_at (program_of b) old.position))
+
+  pub record IsRerunning (start : ℕ) (first : Holding) (walk : Walk) : Type 0 where
+    pub along : IsAlong search.plan walk (rerun (program_of b) (plan_of search) start)
+    pub place : start + walk.index ≡ walk.position
+    pub is_at : IsAt b walk (rerun (program_of b) (plan_of search) start) first
+    pub are_moved : AreMoved search.plan walk
+    pub are_quiet : (position : ℕ) → start ≤ position → position < walk.position → IsQuiet position
+    pub are_together : (position : ℕ)
+        → start < position
+        → position ≤ walk.position
+        → (searches_of search.plan).len position ≡ 0
+
+  abbrev pub HasRerun : (start : ℕ) (first : Holding) → Walk → (branch : ℕ) → Type 0
+  HasRerun start first walk branch = IsRerunning start first walk × (walk.position ≡ branch)
+
+  abbrev pub IsPicked : (start : ℕ) → Type 0
+  IsPicked start =
+      let plan = plan_of search in
+      (IsPick (program_of b) plan.all plan.last start × (plan.is_dropped start ≡ false))
+      × AreNamed b search.plan start (plan.all.len start)
+
+  pub record IsRight (position : ℕ) : Type 0 where
+    pub room :
+        let all = searches_of search.plan in
+        all.shift (suc position) ≡ suc (all.shift position) + all.len (suc position)
+    pub is_marked : IsMarked position
+    pub is_way :
+        0 < (head_at search.plan position).len
+        → IsGap position (head_at search.plan position)
+          × (IsBypass (program_of b) (plan_of search) position
+              ⊎ IsHoist (program_of b) (plan_of search) position
+              ⊎ IsPicked position)
+
+  pub record IsVerified : Type 0 where
+    pub sizes :
+        ((searches_of search.plan).shift 0 ≡ 0)
+        × ((searches_of search.plan).shift (length b.ops) < 2 ^ 31)
+        × (length b.targets + length search.plan.landings < 2 ^ 31)
+        × (length search.plan.ops < 2 ^ 31)
+    pub ends_outside : is_marked search.are_inside (length b.ops) ≡ false
+    pub are_right : (position : ℕ) → position < length b.ops → IsRight position

@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code within a statement that may call, said of the builder alone.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Soundness use AreSound
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.machine.types use Float
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.types use Operand as Word, Reg-Type as Reg
+from Rattle.mir.specs.Types.OperatorIntrinsic use Intrinsic
+from Rattle.o3_graph.specs.Meaning use action_of, callee_of, func_of, names_of
+from Rattle.o3_graph.types use Graph, Target
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use Place, in_register
+from Rattle.o3_tracking.specs.Arguments use places_of
+from Rattle.o3_tracking.specs.Builtins.Operating use AreExactlyIn, Operates
+from Rattle.o3_tracking.specs.Known use Known, Run
+from Rattle.o3_tracking.specs.Within use IsTemporary, Taken
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.to_mid.specs.Internal.Code use Before, Fragment, Writes, calling
+from Rattle.to_mid.specs.Internal.Moves use Advances
+from Rattle.to_mid.specs.Internal.Temporaries use Computes, count, is_earlier
+from Rattle.to_mid.types use builder-Builder as Builder
+from Rattle.x64_refinement.specs.Convention use in_word, none_taken
+from Rattle.x64_refinement.specs.Instructions use Rax
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use run_rvalue
+from RattleDenotation.Intrinsics use intrinsic_action
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub taken_by : Builder → Taken
+taken_by builder = record { registers = count builder; depth = builder.depth }
+
+-- This is a call of the finished graph, which keeps no local in what the code takes.
+pub record Hosts (it : Run) (graph : Graph) (old new : Builder) : Type 0 where
+  pub has_graph : it.graph ≡ MidGraph.graph (func_of graph)
+  pub has_names : it.call.scene.names ≡ names_of graph
+  pub has_area : it.call.scene.area ≡ graph.area
+  pub has_depth : new.depth ≤ graph.area
+  pub are_temporary :
+      (register : ℕ) → count old ≤ register → register < count new → IsTemporary it register
+
+abbrev pub Deed : Type 2
+Deed = Run → Graph → (from to : Code) → Type 1
+
+pub record Acts (old new : Builder) (Done : Deed) : Type 1 where
+  pub advances : Advances old new
+  pub back : (graph : Graph) (to : Code)
+      → Before graph new to
+      → (from : Code) × Before graph old from
+        × ((it : Run) → Hosts it graph old new → Done it graph from to)
+
+-- One line calls, with each word in a general register or on the stack.
+abbrev pub CallsPlainly : Target → List Word → (results : List Place) → List Reg → Fragment
+CallsPlainly target words results returned graph from to =
+    (number : ℕ) × (callee_of graph number ≡ record {
+      action = action_of target;
+      parameters = places_of (map (λ _. in_word) words) none_taken;
+      results = results;
+      leaves = false;
+    })
+    × (from ≡ calling number words returned to)
+
+pub record CallsForWord (old new : Builder) (target : Target) (words : List Word) (result : Word)
+    : Type 0 where
+  pub register : Reg
+  pub is_result : result ≡ Word.Reg register
+  pub is_next : (register.id ≡ count old) × count old < count new
+  pub calls : Writes old new (CallsPlainly target words [ in_register Rax ] [ register ])
+
+abbrev pub is_wide : Float → ℕ
+is_wide Float.F32 = 0
+is_wide Float.F64 = 1
+
+-- The floats move to general registers, and the runtime's routine takes them there.
+pub record DividesByCall (old new : Builder) (f : Float) (left right result : Word) : Type 0 where
+  pub middle : Builder
+  pub first : Word
+  pub second : Word
+  pub are_early : (is_earlier (count old) left ≡ true) × (is_earlier (count old) right ≡ true)
+  pub moves :
+      Computes old middle
+        (λ _. true)
+        λ regs.
+          (operand regs first ≡ operand regs left) × (operand regs second ≡ operand regs right)
+  pub are_there :
+      (is_earlier (count middle) first ≡ true) × (is_earlier (count middle) second ≡ true)
+  pub calls :
+      CallsForWord middle new
+        (Target.Symbol (Symbol.Runtime Runtime.Remainder))
+        [ first, second, Word.Imm (is_wide f) ]
+        result
+
+-- ## Intrinsics on words
+
+abbrev pub IsLaidOutBy : Layouts → Context → Type 0
+IsLaidOutBy layouts context =
+    (context.declarations.target ≡ x86_64)
+    × AreSound (answers_of layouts) context.declarations context.environment
+        (StandsFor layouts context.declarations)
+
+-- With its operands in these words, the code does what the intrinsic does.
+abbrev pub Operating :
+    Builder
+    → (Needs : Run → List Value → Type 0) → Mir.Intrinsic
+    → List Word
+    → (result : Word) → Deed
+Operating old Needs name words result it _ from to =
+    (known : Known) (now : MirState) (sources : List Mir.Operand) (values : List Value)
+    → Needs it values
+    → Operates it (taken_by old) from to known now
+        (run_rvalue it.context.declarations.target (Mir.intrinsic name sources)
+          (intrinsic_action it.context name values))
+        (λ regs _. AreExactlyIn it now regs words values) result
+
+pub record Performs (old new : Builder) (Needs : Run → List Value → Type 0) (name : Mir.Intrinsic)
+    (words : List Word) (result : Word) : Type 1 where
+  pub acts : Acts old new (Operating old Needs name words result)
+  pub is_there : is_earlier (count new) result ≡ true

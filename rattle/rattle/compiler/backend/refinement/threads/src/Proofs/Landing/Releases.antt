@@ -1,0 +1,414 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomic writes: a release store, which is buffered, and a locked update, which isn't.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMachine.History use Access, Location, Message, View, collide, conflict, same_location
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Patch, assigned, patched
+from RattleThreads.Proofs.Landing.Facts use
+    Has, assigned_at, assigned_off, collide_commutes, none_or_some, patched_at, patched_off,
+    same_location_or_not, same_location_path, same_or_not, share_a_byte, true_or_false
+from RattleThreads.Proofs.Landing.Invariant use
+    AnyPuts, Final, IsCoherent, IsListed, IsListedAt, IsSettled, IsTrimmed, Release, Scene,
+    UnlistedPuts, Unseen, final_of_equal, final_of_same
+from RattleThreads.Proofs.Landing.Ledger use atomic_at
+from RattleThreads.Proofs.Landing.Stores use AlsoPuts
+from RattleThreads.Proofs.Landing.Views use Hides, listed_puts, still_bars, still_secret
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What holds once a thread's atomic write has been recorded with no race.
+pub record MayPublish (scene : Scene) (id : ThreadId) (location : Location) : Type 0 where
+  pub holds : IsCoherent scene
+  pub has_bytes : 0 < location.addresses.size
+  pub settled : (message : Message) × scene.Settled location message
+  pub alone : (other : Location) (message : Message)
+      → scene.Settled other message
+      → collide location other ≡ true
+      → other ≡ location
+  pub own_or_listed : (other : ThreadId) (due address n : ℕ)
+      → Has location address
+      → scene.Puts other due address n
+      → (other ≡ id) ⊎ IsListedAt scene location other due
+  pub not_held : (other : ThreadId) (it : Access)
+      → scene.Held other it
+      → ¬ (collide it.location location ≡ true)
+  pub let_go : (it : Access) → ¬ (scene.Held id it)
+
+-- The patch is the message's bytes.
+pub record Carries (Means : Encoding) (location : Location) (message : Message) (patch : Patch)
+    : Type 0 where
+  pub within : (address n : ℕ) → patch address ≡ some n → Has location address
+  pub value : (address : ℕ)
+      → Has location address
+      → (n : ℕ) × (patch address ≡ some n)
+        × Means (message.bytes (address - location.addresses.start)) n
+  pub trimmed : IsTrimmed location message.bytes
+
+spared_is_atomic : (location : Location) (it : Access)
+    → collide location it.location ≡ true
+    → conflict (atomic_at location true) it ≡ false
+    → (it.is_atomic ≡ true) × (it.location ≡ location)
+spared_is_atomic location it collides spared =
+    let parts =
+      both (collide location it.location) it.is_atomic (same_location location it.location) collides
+        spared in
+    (parts.0, sym (same_location_path _ _ parts.1))
+  where
+    both : (a b c : Bool) → a ≡ true → a && true && not (b && c) ≡ false → (b ≡ true) × (c ≡ true)
+    both a b c one two = (grind_qf only (one, two), grind_qf only (one, two))
+
+mod _ {scene : Scene} {id : ThreadId} {location : Location}
+    (may : MayPublish scene id location) where
+  placed_collides : (other : Location) (address : ℕ)
+      → Has location address
+      → scene.Place address other.block
+      → Has other address
+      → collide location other ≡ true
+  placed_collides other address has placed also =
+      share_a_byte location other address
+        (may.holds.one_place address _ _
+          ((may.holds.settled location _ may.settled.1).placed address has) placed)
+        has also
+
+  only_location : (other : Location) (message : Message) (address : ℕ)
+      → scene.Settled other message
+      → Has other address
+      → Has location address
+      → other ≡ location
+  only_location other message address it also has = may.alone other message it (
+      placed_collides other address has ((may.holds.settled other message it).placed address also)
+        also)
+
+  mod _ (new : Release) (stamp : ℕ) (patch : Patch) (flat : ℕ → ℕ) where
+    abbrev pub with_release : Scene
+    with_release = record scene {
+      known.released = assigned scene.known.released new.due (scene.known.views id);
+      Puts = AlsoPuts scene id new.due patch;
+      Firm =
+          λ other due it. scene.Firm other due it ⊎ ((other ≡ id) × (due ≡ new.due) × (it ≡ stamp));
+      Listed = λ other it. scene.Listed other it ⊎ ((other ≡ location) × (it ≡ new));
+      flat = flat;
+    }
+
+  mod _ (due stamp : ℕ) (message : Message) (patch : Patch) (flat : ℕ → ℕ)
+      (carries : Carries scene.Means location message patch)
+      (is_fresh : (other : ThreadId) (theirs address n : ℕ)
+        → scene.Puts other theirs address n
+        → ¬ (theirs ≡ due) × (other ≡ id → theirs < due))
+      (has_access : get_elem? scene.known.accesses message.access ≡ some (atomic_at location true))
+      (is_unseen : Unseen scene.known id message.access due)
+      (has_view : (number : ℕ) → message.view number ≡ true → scene.known.views id number ≡ true)
+      (is_recent : stamp ≤ message.access) (is_store : message.is_update ≡ false) where
+    abbrev new : Release
+    new = record { due = due; thread = id; message = message }
+
+    abbrev after : Scene
+    after = with_release new stamp patch flat
+
+    release_hides : Hides scene.known after.known λ owner theirs. owner ≡ id → theirs ≤ due
+    release_hides = record {
+      accesses = λ _ _ found. found;
+      unseen = λ owner number theirs _ matters unseen. record {
+        not_landed = unseen.not_landed;
+        by_others = unseen.by_others;
+        till_due = λ other it. elim (same_or_not other due) [
+          | inl same ↦ omega (matters (sym (
+                unseen.by_others id (
+                  ap (λ (view : View). view number)
+                    (sym (assigned_at scene.known.released (scene.known.views id) same))
+                  ∙ it))))
+          | inr differs ↦ unseen.till_due other (
+              ap (λ (view : View). view number)
+                (sym (assigned_off scene.known.released (scene.known.views id) differs))
+              ∙ it)
+        ];
+      };
+    }
+
+    stays_unseen : Unseen after.known id message.access due
+    stays_unseen =
+        release_hides.unseen id message.access due (index_in_bounds _ message.access _ has_access)
+          (λ _. omega) is_unseen
+
+    new_is_listed : IsListed after location new
+    new_is_listed = record {
+      settled = may.settled;
+      has_bytes = may.has_bytes;
+      value = λ address has.
+          let found = carries.value address has in (found.0, inr (refl, refl, found.1), found.2);
+      is_late = λ other theirs address n has. elim [
+        | inl old ↦ elim (may.own_or_listed other theirs address n has old) [
+          | inl own ↦ inl ((is_fresh other theirs address n old).1 own)
+          | inr (it, listed, by, when) ↦ inr (it, inl listed, by, when)
+        ]
+        | inr (own, same, _) ↦ inr (new, inr (refl, refl), sym own, sym same)
+      ];
+      access = has_access;
+      unseen = stays_unseen;
+      view = λ number seen. (has_view number seen,
+          ap (λ (view : View). view number)
+              (assigned_at scene.known.released (scene.known.views id) {id = due} refl)
+            ∙ has_view number seen);
+      firm = (stamp, inr (refl, refl, refl), is_recent);
+      shape = (carries.trimmed, is_store);
+    }
+
+    old_is_listed :
+        (other : Location) (it : Release) → scene.Listed other it → IsListed after other it
+    old_is_listed other it listed =
+        let old = may.holds.listed other it listed in
+        let earlier = is_fresh it.thread it.due _ _ (listed_puts old).1 in
+        record {
+          settled = old.settled;
+          has_bytes = old.has_bytes;
+          value =
+              λ address has. let found = old.value address has in (found.0, inl found.1, found.2);
+          is_late = λ owner theirs address n has. elim [
+            | inl puts ↦ elim (old.is_late owner theirs address n has puts) [
+              | inl early ↦ inl early
+              | inr (release, also, by, when) ↦ inr (release, inl also, by, when)
+            ]
+            | inr (own, same, found) ↦ inr (new,
+                inr
+                  (only_location other _ address old.settled.1 has (carries.within address n found),
+                    refl),
+                sym own, sym same)
+          ];
+          access = old.access;
+          unseen =
+              release_hides.unseen _ _ _ (index_in_bounds _ it.message.access _ old.access)
+                (λ own. omega (earlier.1 own)) old.unseen;
+          view = λ number seen. ((old.view number seen).0,
+              ap (λ (view : View). view number)
+                  (assigned_off scene.known.released (scene.known.views id) earlier.0)
+                ∙ (old.view number seen).1);
+          firm = (old.firm.0, inl old.firm.1, old.firm.2);
+          shape = old.shape;
+        }
+
+    pub coherent_released :
+        ((address : ℕ)
+          → Final
+              (AnyPuts (AlsoPuts scene id due patch) address)
+              (scene.ram address)
+              (flat address))
+        → IsCoherent
+            (with_release (record { due = due; thread = id; message = message }) stamp patch flat)
+    coherent_released is_flat = record {
+      bounded = record {
+        views = may.holds.bounded.views;
+        landed = may.holds.bounded.landed;
+        released = λ other number it. elim (same_or_not other due) [
+          | inl same ↦ may.holds.bounded.views id number (
+              ap (λ (view : View). view number)
+                (sym (assigned_at scene.known.released (scene.known.views id) same))
+              ∙ it)
+          | inr differs ↦ may.holds.bounded.released other number (
+              ap (λ (view : View). view number)
+                (sym (assigned_off scene.known.released (scene.known.views id) differs))
+              ∙ it)
+        ];
+      };
+      one_place = may.holds.one_place;
+      flat = is_flat;
+      guarded = λ other theirs address n it. elim [
+        | inl puts ↦ λ placed has.
+            elim (may.holds.guarded other theirs address n it puts placed has) [
+              | inl bars ↦ inl (
+                  still_bars release_hides other theirs it
+                    (λ own. omega ((is_fresh other theirs address n puts).1 own)) bars)
+              | inr (is_atomic, (release, listed, by, when)) ↦
+                  inr (is_atomic, (release, inl listed, by, when))
+            ]
+        | inr (own, same, found) ↦ λ placed has.
+            elim (true_or_false (conflict (atomic_at location true) it)) [
+              | inl clash ↦ inl (message.access, atomic_at location true, has_access, clash,
+                  subst⁻¹ (λ owner. Unseen after.known owner message.access theirs) own
+                    (subst⁻¹ (Unseen after.known id message.access) same stays_unseen))
+              | inr spared ↦
+                  let parts =
+                    spared_is_atomic location it
+                      (placed_collides it.location address (carries.within address n found) placed
+                        has)
+                      spared in
+                  inr (parts.0, (new, inr (parts.1, refl), sym own, sym same))
+            ]
+      ];
+      loose_alone = λ one two first second address a b. elim [
+        | inl mine ↦ elim [
+          | inl theirs ↦ elim (may.holds.loose_alone one two first second address a b mine theirs) [
+            | inl same ↦ inl same
+            | inr firm ↦ inr (firm.0, inl firm.1)
+          ]
+          | inr (own, _, found) ↦
+              elim (may.own_or_listed one first address a (carries.within address b found) mine) [
+                | inl also ↦ inl (own ∙ sym also)
+                | inr (release, listed, by, when) ↦
+                    let firm = (may.holds.listed location release listed).firm in
+                    inr (firm.0,
+                      inl (
+                        subst (λ owner. scene.Firm owner first firm.0) by
+                          (subst (λ it. scene.Firm release.thread it firm.0) when firm.1)))
+              ]
+        ]
+        | inr (own, same, _) ↦ λ _. inr (stamp, inr (own, same, refl))
+      ];
+      held = λ other it held. ((may.holds.held other it held).0,
+          still_secret release_hides other it
+            (λ _ own. absurd (may.let_go it (subst (λ owner. scene.Held owner it) own held)))
+            (may.holds.held other it held).1);
+      held_apart = may.holds.held_apart;
+      held_calm = λ one other it theirs address n held placed has. elim [
+        | inl puts ↦ may.holds.held_calm one other it theirs address n held placed has puts
+        | inr (_, _, found) ↦ absurd (
+            may.not_held one it held (
+              collide_commutes it.location location
+              ∙ placed_collides it.location address (carries.within address n found) placed has))
+      ];
+      settled = λ other settled it.
+          let old = may.holds.settled other settled it in
+          record {
+            placed = old.placed;
+            value = λ address has.
+                let found = old.value address has in
+                (found.0,
+                  final_of_same (UnlistedPuts after.Puts (after.Listed other) address) found.1
+                    (λ theirs n puts. ((puts.0.0, inl puts.0.1),
+                      λ release. elim [
+                        | inl listed ↦ puts.1 release listed
+                        | inr same ↦ λ equal.
+                            (is_fresh _ theirs address n puts.0.1).0
+                              (sym equal ∙ ap (λ (r : Release). r.due) same.1)
+                      ]))
+                    λ theirs n puts. elim puts.0.1 [
+                      | inl earlier ↦
+                          ((puts.0.0, earlier), λ release listed. puts.1 release (inl listed))
+                      | inr (_, same, value) ↦ absurd (
+                          puts.1 new
+                            (inr
+                              (only_location other settled address it has
+                                  (carries.within address n value),
+                                refl))
+                            (sym same))
+                    ],
+                  found.2);
+            view = old.view;
+            trimmed = old.trimmed;
+            not_held = old.not_held;
+          };
+      listed = λ other it. elim [
+        | inl listed ↦ old_is_listed other it listed
+        | inr same ↦
+            subst⁻¹ (λ place. IsListed after place it) same.0
+              (subst⁻¹ (IsListed after location) same.1 new_is_listed)
+      ];
+    }
+
+  abbrev pub with_update : Message → Patch → (flat : ℕ → ℕ) → Scene
+  with_update message patch flat = record scene {
+    ram = patched patch scene.ram;
+    Settled = λ other it.
+        (scene.Settled other it × ¬ (other ≡ location)) ⊎ ((other ≡ location) × (it ≡ message));
+    flat = flat;
+  }
+
+  pub coherent_updated : (message : Message) (patch : Patch) (flat : ℕ → ℕ)
+      → Carries scene.Means location message patch
+      → ((due address n : ℕ) → ¬ (scene.Puts id due address n))
+      → ((number : ℕ) → message.view number ≡ true → scene.known.landed number ≡ true)
+      → ((address : ℕ)
+          → Final (AnyPuts scene.Puts address) (patched patch scene.ram address) (flat address))
+      → IsCoherent (with_update message patch flat)
+  coherent_updated message patch flat carries is_drained has_view is_flat =
+      let after = with_update message patch flat in
+      let is_settled : IsSettled after location message = record {
+        placed = (may.holds.settled location _ may.settled.1).placed;
+        value = λ address has.
+            let found = carries.value address has in
+            (found.0,
+              inr
+                (λ due n puts. elim (may.own_or_listed puts.0.0 due address n has puts.0.1) [
+                  | inl own ↦
+                      is_drained due address n
+                        (subst (λ owner. scene.Puts owner due address n) own puts.0.1)
+                  | inr (release, listed, _, when) ↦ puts.1 release listed when
+                ],
+                  patched_at patch scene.ram address found.1),
+              found.2);
+        view = has_view;
+        trimmed = carries.trimmed;
+        not_held = λ other it held _. may.not_held other it held;
+      } in
+      record {
+        bounded = may.holds.bounded;
+        one_place = may.holds.one_place;
+        flat = is_flat;
+        guarded = may.holds.guarded;
+        loose_alone = may.holds.loose_alone;
+        held = may.holds.held;
+        held_apart = may.holds.held_apart;
+        held_calm = may.holds.held_calm;
+        settled = λ other settled. elim [
+          | inr same ↦
+              subst⁻¹ (λ place. IsSettled after place settled) same.0
+                (subst⁻¹ (IsSettled after location) same.1 is_settled)
+          | inl (it, differs) ↦
+              let old = may.holds.settled other settled it in
+              record {
+                placed = old.placed;
+                value = λ address has.
+                    let found = old.value address has in
+                    elim (none_or_some (patch address)) [
+                      | inl empty ↦ (found.0,
+                          final_of_equal (patched_off patch scene.ram address empty) refl found.1,
+                          found.2)
+                      | inr (n, value) ↦ absurd (differs (
+                            only_location other settled address it has
+                              (carries.within address n value)))
+                    ];
+                view = old.view;
+                trimmed = old.trimmed;
+                not_held = old.not_held;
+              }
+        ];
+        listed = λ other it listed.
+            let old = may.holds.listed other it listed in
+            record {
+              settled = elim (same_location_or_not other location) [
+                | inl same ↦ (message, inr (same, refl))
+                | inr differs ↦ (old.settled.0, inl (old.settled.1, differs))
+              ];
+              has_bytes = old.has_bytes;
+              value = old.value;
+              is_late = old.is_late;
+              access = old.access;
+              unseen = old.unseen;
+              view = old.view;
+              firm = old.firm;
+              shape = old.shape;
+            };
+      }
+
+-- A store that lands before one of some others, or in memory, makes no difference to their last.
+pub final_hidden :
+    {Stores : ℕ → ℕ → Type 0} {first last : ℕ} (More : ℕ → ℕ → Type 0) (start due n : ℕ)
+    → Final Stores first last
+    → Stores due n
+    → ((other m : ℕ) → Stores other m → More other m)
+    → ((other m : ℕ) → More other m → Stores other m ⊎ other ≤ due)
+    → Final More start last
+final_hidden _ _ _ _ (inr (never, _)) puts _ _ = absurd (never _ _ puts)
+final_hidden _ _ due n (inl (latest, last_puts, is_last)) puts to from = inl (latest,
+    to _ _ last_puts,
+    λ other m it. elim (from other m it) [
+      | inl old ↦ is_last other m old
+      | inr early ↦ omega (is_last due n puts)
+    ])

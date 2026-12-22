@@ -1,0 +1,369 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The instructions that an SVM host can intercept, each with the faults that come first.
+-- APM 2 15.8 to 15.11.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, Size16Up-bytes}
+use X86.Base.Size.Size16Up.{b16, b32, b64}
+use X86.Config.Choice.Choice.{
+  debugAliasResolved, heldEventNotIdle, int1ExitKeepsRf, interceptOrder, invpcidReportFree,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature.{decodeAssists, hypervisor, sev, tlbiControl, vmcbAddressCheck}
+use X86.Delivery.EventKind.{VectorOf-breakpoint, VectorOf-overflow}
+use X86.Init.{
+  Bool, Nat, Option, [], addBits, addNat, divNat, eqBits, eqNat, mulNat, none, some, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌/◌, ◌==◌, ◌^^^◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ExecUnit.{requireXsave}
+use X86.Insn.General.PortInstr
+use X86.Insn.General.PortInstr.{Port-authorize, Port-bytes}
+use X86.Insn.Instr
+use X86.Insn.ReadWrite.{linearStart, readGpr}
+use X86.Insn.System.ControlReg
+use X86.Insn.System.DebugReg
+use X86.Insn.System.Privileged
+use X86.Insn.System.Privileged.{readNative}
+use X86.Insn.System.SystemInstr.{checkUmip, selectorVisible}
+use X86.Insn.System.WaitInstr.{requireMonitor}
+use X86.Machine.Guest.SvmRoute.{
+  SvmGuest-acceptsEvents, SvmGuest-interruptDue, SvmGuest-nmiDue, SvmGuest-nmiPending,
+  SvmGuest-requested,
+}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Machine.Request.{Req, VirtReq}
+use X86.Machine.Request.Req.{fence, load, translate, virt}
+use X86.Msr.AmdMsr
+use X86.Msr.Masks.{bitsAt, everyBit}
+use X86.Sem.Fault.{gpIf, mayGpIf, requireCpl0, ud, udIf}
+use X86.Sem.Registers.{setMonitored}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyBoolIf, anyOf, cpu, maybe, par, persist, pure, regs, showsIf, stuck,
+  unlessShown, when, whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Cr0-toBits}
+use X86.State.Mode.{Regs-in64BitMode, Regs-inRealMode}
+use X86.State.Regs.{Gpr, Gpr-number, InterruptShadow, Seg, Seg-number}
+use X86.State.SvmExit
+use X86.State.SvmState.{SvmGuest}
+use X86.State.Virt.{VmExit}
+use X86.State.Vmcb
+use X86.State.Vmcb.{avicEnable, iopmBase, msrpmBase}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{FarInstr, FlagInstr, Move, PortInstr}
+use X86.Syntax.General.FarInstr.{
+  bound, callFar, int, int1, int3, into, iret, jmpFar, retFar, syscall, sysenter,
+}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Instr.Instr.{
+  confidential, far, flag, move, privileged, state, svm, system, tsx, vmx, wait,
+}
+use X86.Syntax.Operand.{ControlReg}
+use X86.Syntax.System.{Confidential, Privileged, StateInstr, SvmOp, SystemInstr, WaitInstr}
+use X86.Syntax.System.Privileged.{
+  clac, clts, erets, eretu, hlt, hreset, invd, invlpg, invlpga, invlpgb, invpcid, lgdt, lidt, lkgs,
+  lldt, lmsw, ltr, movFromCr, movFromDr, movToCr, movToDr, rdmsr, rdmsrImm, rdmsrlist, repneWbinvd,
+  stac, swapgs, sysexit, sysret, tlbsync, wbinvd, wbnoinvd, wrmsr, wrmsrlist, wrmsrns, wrmsrnsImm,
+}
+use X86.Syntax.System.SvmOp.{clgi, skinit, stgi, vmload, vmmcall, vmrun, vmsave}
+use X86.Syntax.System.SystemInstr.{
+  cpuid, ptwrite, random, rdpid, rdpkru, rdpmc, rdpru, rdtsc, rdtscp, rsm, sgdt, sidt, sldt, smsw,
+  str, urdmsr, uwrmsr, wrpkru,
+}
+use X86.Syntax.System.WaitInstr.{monitor, monitorx, mwait, mwaitx, tpause, umonitor, umwait}
+use X86.Virt.Common.{Virt-vmExit}
+use X86.Virt.ControlMemory.{Virt-anyMapBit}
+use X86.Virt.Intercept.{
+  Req-isCheck, Virt-PortUse-numbers, Virt-checksOf, Virt-faultsOf, Virt-msrPlace, Virt-portUse,
+}
+use X86.Virt.Svm.Avic.{SvmGuest-apic}
+use X86.Virt.Svm.Insn.{SvmOp-exec}
+use X86.Virt.Svm.Slot.{Vmcb-usual}
+use X86.Virt.Svm.Swap.{SvmGuest-page}
+use X86.Virt.VirtualApic
+
+unfoldable pub SvmOp-checks : (op : SvmOp) → Sem Unit
+SvmOp-checks op = Virt-faultsOf Req-isCheck (SvmOp-exec op)
+
+unfoldable pub SvmOp-exitCode : SvmOp → Nat
+SvmOp-exitCode (vmrun _) = SvmExit.vmrun
+SvmOp-exitCode vmmcall = SvmExit.vmmcall
+SvmOp-exitCode (vmload _) = SvmExit.vmload
+SvmOp-exitCode (vmsave _) = SvmExit.vmsave
+SvmOp-exitCode stgi = SvmExit.stgi
+SvmOp-exitCode clgi = SvmExit.clgi
+SvmOp-exitCode skinit = SvmExit.skinit
+
+unfoldable pub Req-onlyReads : Req → Bool
+Req-onlyReads (translate _ _) = true
+Req-onlyReads (load _) = true
+Req-onlyReads (fence _) = true
+Req-onlyReads (virt (VirtReq.isRam _)) = true
+Req-onlyReads q = Req-isCheck q
+
+unfoldable pub SvmGuest-exitWith : (code : Nat) (info1 info2 : Option (Bits 64)) → Sem Unit
+SvmGuest-exitWith code info1 info2 = do
+  Virt-vmExit (VmExit.svm (record {
+    code = code;
+    info1 = info1;
+    info2 = info2;
+    nextRip = some (← regs).rip;
+    bytes = [];
+  }))
+
+-- `assist` is reported only with decode assists, which a hypervisor may hide in part.
+unfoldable pub SvmGuest-exitAfter :
+    (g : SvmGuest) (first : Sem Unit) (code : Nat) (assist : Option (Bits 64)) → Sem Unit
+SvmGuest-exitAfter g first code assist = when (Vmcb.intercepts g.vmcb code) do
+  first
+  c ← cpu
+  hidden ←
+      anyBoolIf
+        (Option.isSome assist && CpuModel-has c hypervisor && ! CpuModel-has c decodeAssists)
+  SvmGuest-exitWith code (if CpuModel-has c decodeAssists || hidden then assist else none) none
+
+unfoldable pub SvmGuest-exitFirst : (g : SvmGuest) (code : Nat) → Sem Unit
+SvmGuest-exitFirst g code = SvmGuest-exitAfter g (pure tt) code none
+
+unfoldable pub SvmGuest-allFaults : (i : Instr) → Sem Unit
+SvmGuest-allFaults i = Virt-faultsOf Req-onlyReads (Instr.dispatch i)
+
+unfoldable pub SvmGuest-addressBits : (size : Size16Up) (seg : Seg) → Bits 6
+SvmGuest-addressBits size seg = Bits.ofNat 6 (8 * Seg-number seg + Size16Up-bytes size / 2)
+
+-- The segment and address size. IN and OUT use neither, but report a size prefix.
+unfoldable pub SvmGuest-portAddressing : PortInstr → Sem (Bits 6)
+SvmGuest-portAddressing (PortInstr.ins _ size _) = pure (SvmGuest-addressBits size Seg.es)
+SvmGuest-portAddressing (PortInstr.outs _ seg size _) = pure (SvmGuest-addressBits size seg)
+SvmGuest-portAddressing _ = do
+  size ← anyOf b32 [ if Regs-in64BitMode (← regs) then b64 else b16 ]
+  pure (Bits.zext 6 (← Vmcb-usual (Bits.zext 64 (SvmGuest-addressBits size Seg.es)) everyBit))
+
+-- The task's map of ports may be read before the host's.
+unfoldable pub SvmGuest-execPort : (g : SvmGuest) (i : PortInstr) → Sem Unit
+SvmGuest-execPort g i = do
+  u ← Virt-portUse i
+  early ← anyBool
+  let closed = Virt-anyMapBit (SvmGuest-page g iopmBase) (Virt-PortUse-numbers u)
+  when (← par (when early (Port-authorize u.port)) closed).1 do
+    when (! early) (Port-authorize u.port)
+    let how = Bits.ofFlags 4 [ (0, u.input), (2, u.string), (3, u.repeated) ]
+    let low =
+        Bits.zext 16 ((← SvmGuest-portAddressing i) +++ Bits.ofNat 3 (Port-bytes u.port) +++ how)
+    SvmGuest-exitWith SvmExit.ioio (some (Bits.zext 64 (u.port.number +++ low))) (some (← regs).rip)
+  PortInstr.runAfter early i
+
+-- SEV_STATUS is exempt. APM 2 15.34.10.
+unfoldable pub SvmGuest-interceptMsr : (g : SvmGuest) (write : Nat) → Sem Unit
+SvmGuest-interceptMsr g write = do
+  index ← readGpr Size.b32 Gpr.rcx
+  let exempt = Bits.toNat index == AmdMsr.sevStatus && CpuModel-has (← cpu) sev
+  when (Vmcb.intercepts g.vmcb SvmExit.msr && ! exempt) do
+    requireCpl0
+    let place = Virt-msrPlace [ 0, 0xC0000000, 0xC0010000 ] index
+    when
+        (Option.isNone place
+          || (← Virt-anyMapBit (SvmGuest-page g msrpmBase)
+              (List.map (λ x. 2 * x + write) (List.ofOption place))))
+        (SvmGuest-exitWith SvmExit.msr (some (Bits.ofNat 64 write)) none)
+
+-- What an exit for MOV CR reports.
+unfoldable pub SvmGuest-moveInfo : (operand : Gpr) → Option (Bits 64)
+SvmGuest-moveInfo operand = some (Bits.setBit (Bits.ofNat 64 (Gpr-number operand)) 63 true)
+
+unfoldable pub SvmGuest-interceptCrWrite : (g : SvmGuest) (cr : ControlReg) (src : Gpr) → Sem Unit
+SvmGuest-interceptCrWrite g cr src = do
+  let i = privileged (movToCr cr src)
+  let first = if ControlReg.number cr == 4 then SvmGuest-allFaults i else Virt-checksOf i
+  SvmGuest-exitAfter g first (SvmExit.crWrite (ControlReg.number cr)) (SvmGuest-moveInfo src)
+  let changed = (← readNative src) ^^^ Cr0-toBits (← regs).cr0
+  when (ControlReg.number cr == 0 && ! Bits.subsetOf changed (bitsAt [ 1, 3 ]))
+      (SvmGuest-exitAfter g first SvmExit.cr0Selective (SvmGuest-moveInfo src))
+
+-- An old name for DR6 or DR7 usually counts under its own number.
+unfoldable pub SvmGuest-interceptDr :
+    (g : SvmGuest) (i : Privileged) (code : Nat → Nat) (dr : Bits 3) (operand : Gpr) → Sem Unit
+SvmGuest-interceptDr g i code dr operand = do
+  let n = if (← showsIf debugAliasResolved (DebugReg.isAlias dr)) then dr + 2 # 3 else dr
+  SvmGuest-exitAfter g (Virt-checksOf (privileged i)) (code (Bits.toNat n))
+      (some (Bits.ofNat 64 (Gpr-number operand)))
+
+unfoldable pub SvmGuest-requireInvlpgb : (g : SvmGuest) → Sem Unit
+SvmGuest-requireInvlpgb g = do
+  udIf (CpuModel-has (← cpu) tlbiControl && ! Vmcb.allowsInvlpgb g.vmcb)
+
+-- No virtual event would end a halt, whatever the interrupt shadow. One that is held back counts
+-- as pending under `heldEventNotIdle`, and may under a clear GIF or a trap that is due.
+unfoldable pub SvmGuest-idle : (g : SvmGuest) → Sem Bool
+SvmGuest-idle g = do
+  let r = record (← regs) { interruptShadow = InterruptShadow.none }
+  requests ←
+      if Vmcb.flag g.vmcb avicEnable
+      then VirtualApic.vectors (SvmGuest-apic g) VirtualApic.irr
+      else pure (0 # 256)
+  let pending = SvmGuest-requested g || SvmGuest-nmiPending g || requests != 0 # 256
+  counts ←
+      if pending && ! SvmGuest-acceptsEvents r then anyBool else showsIf heldEventNotIdle pending
+  pure (! (counts || SvmGuest-nmiDue g r || SvmGuest-interruptDue g r))
+
+unfoldable pub SvmGuest-interceptPrivileged : (g : SvmGuest) (i : Privileged) → Sem Unit
+SvmGuest-interceptPrivileged g i =
+    let simple : Nat → Sem Unit = λ code. SvmGuest-exitAfter g (Privileged.require i) code none in
+    let unnamed : Nat → Sem Unit = λ code. SvmGuest-exitAfter g requireCpl0 code (some (0 # 64)) in
+    elim i as (λ _. Sem Unit) [
+      | movFromCr dst cr ↦
+          SvmGuest-exitAfter g requireCpl0 (SvmExit.crRead (ControlReg.number cr))
+            (SvmGuest-moveInfo dst)
+      | movToCr cr src ↦ SvmGuest-interceptCrWrite g cr src
+      | clts ↦ unnamed (SvmExit.crWrite 0)
+      | lmsw _ ↦ Sem.forM unnamed [ SvmExit.crWrite 0, SvmExit.cr0Selective ]
+      | movFromDr dst dr ↦ SvmGuest-interceptDr g i SvmExit.drRead dr dst
+      | movToDr dr src ↦ SvmGuest-interceptDr g i SvmExit.drWrite dr src
+      | lidt _ _ ↦ simple SvmExit.idtrWrite
+      | lgdt _ _ ↦ simple SvmExit.gdtrWrite
+      | lldt _ ↦ simple SvmExit.ldtrWrite
+      | ltr _ ↦ simple SvmExit.trWrite
+      | invd ↦ simple SvmExit.invd
+      | hlt ↦ do
+        simple SvmExit.hlt
+        when (Vmcb.intercepts g.vmcb SvmExit.idleHlt)
+            do when (← SvmGuest-idle g) (simple SvmExit.idleHlt)
+      | invlpg a ↦ do SvmGuest-exitAfter g requireCpl0 SvmExit.invlpg (some (← linearStart a))
+      | invlpga _ ↦ simple SvmExit.invlpga
+      | rdmsr ↦ SvmGuest-interceptMsr g 0
+      | wrmsr ↦ SvmGuest-interceptMsr g 1
+      | wbinvd ↦ simple SvmExit.wbinvd
+      | wbnoinvd ↦ simple SvmExit.wbinvd
+      | repneWbinvd ↦ simple SvmExit.wbinvd
+      | invlpgb _ ↦ do
+        whenShown interceptOrder do
+          SvmGuest-exitAfter g requireCpl0 SvmExit.invlpgb none
+          when (Regs-inRealMode (← regs)) (SvmGuest-exitFirst g SvmExit.invlpgbIllegal)
+        SvmGuest-requireInvlpgb g
+        simple SvmExit.invlpgb
+      | tlbsync ↦ do
+        SvmGuest-requireInvlpgb g
+        SvmGuest-exitAfter g (Virt-checksOf (privileged i)) SvmExit.tlbsync none
+      | invpcid kind a ↦ when (Vmcb.intercepts g.vmcb SvmExit.invpcid) do
+        Privileged.require i
+        whenShown invpcidReportFree
+            do SvmGuest-exitWith SvmExit.invpcid (some (← anyBits 64)) (some (← anyBits 64))
+        SvmGuest-exitWith SvmExit.invpcid (some (← linearStart a)) (some (← readNative kind))
+      | wrmsrns ↦ stuck system
+      | rdmsrlist ↦ stuck system
+      | wrmsrlist ↦ stuck system
+      | rdmsrImm _ _ ↦ stuck system
+      | wrmsrnsImm _ _ ↦ stuck system
+      | sysret _ ↦ pure tt
+      | sysexit _ ↦ pure tt
+      | erets ↦ pure tt
+      | eretu ↦ pure tt
+      | swapgs ↦ pure tt
+      | clac ↦ pure tt
+      | stac ↦ pure tt
+      | lkgs _ ↦ pure tt
+      | hreset ↦ pure tt
+    ]
+
+-- The exit usually shows RF clear, as the instruction left it.
+unfoldable pub SvmGuest-saveFlags : Sem Unit
+SvmGuest-saveFlags =
+    unlessShown int1ExitKeepsRf
+      do let flags = (← regs).systemFlags; persist λ r. record r { systemFlags = flags }
+
+unfoldable pub SvmGuest-interceptSystem : (g : SvmGuest) (i : SystemInstr) → Sem Unit
+SvmGuest-interceptSystem g i = elim i as (λ _. Sem Unit) [
+  | smsw _ ↦ SvmGuest-exitAfter g checkUmip (SvmExit.crRead 0) (some (0 # 64))
+  | sidt _ _ ↦ SvmGuest-exitAfter g checkUmip SvmExit.idtrRead none
+  | sgdt _ _ ↦ SvmGuest-exitAfter g checkUmip SvmExit.gdtrRead none
+  | sldt _ ↦ SvmGuest-exitAfter g selectorVisible SvmExit.ldtrRead none
+  | str _ ↦ SvmGuest-exitAfter g selectorVisible SvmExit.trRead none
+  | rdtsc ↦ SvmGuest-exitAfter g (Virt-checksOf (system i)) SvmExit.rdtsc none
+  | cpuid ↦ SvmGuest-exitFirst g SvmExit.cpuid
+  | rdtscp ↦ SvmGuest-exitAfter g (Virt-checksOf (system i)) SvmExit.rdtscp none
+  | rdpmc ↦ SvmGuest-exitAfter g (SvmGuest-allFaults (system i)) SvmExit.rdpmc none
+  | rdpru ↦ SvmGuest-exitAfter g (SvmGuest-allFaults (system i)) SvmExit.rdpru none
+  | rsm ↦ SvmGuest-exitFirst g SvmExit.rsm
+  | rdpkru ↦ pure tt
+  | wrpkru ↦ pure tt
+  | rdpid _ ↦ pure tt
+  | random _ _ _ ↦ pure tt
+  | urdmsr _ _ ↦ stuck system
+  | uwrmsr _ _ ↦ stuck system
+  | ptwrite _ _ ↦ stuck system
+]
+
+unfoldable pub SvmGuest-interceptFar : (g : SvmGuest) → FarInstr → Sem Unit
+SvmGuest-interceptFar g (int vector) =
+    SvmGuest-exitAfter g (pure tt) SvmExit.swint (some (Bits.zext 64 vector))
+SvmGuest-interceptFar g int3 = SvmGuest-exitFirst g (SvmExit.exception VectorOf-breakpoint)
+SvmGuest-interceptFar g int1 = SvmGuest-exitAfter g SvmGuest-saveFlags SvmExit.icebp none
+SvmGuest-interceptFar g into = do
+  when (← regs).flags.of (SvmGuest-exitFirst g (SvmExit.exception VectorOf-overflow))
+SvmGuest-interceptFar g (iret _) = SvmGuest-exitFirst g SvmExit.iret
+SvmGuest-interceptFar g (jmpFar _ _) = pure tt
+SvmGuest-interceptFar g (callFar _ _) = pure tt
+SvmGuest-interceptFar g (retFar _ _) = pure tt
+SvmGuest-interceptFar g (bound _ _ _) = pure tt
+SvmGuest-interceptFar g syscall = pure tt
+SvmGuest-interceptFar g sysenter = pure tt
+
+unfoldable pub SvmGuest-monitorFaults : (allowed : Sem Unit) (i : WaitInstr) → Sem Unit
+SvmGuest-monitorFaults allowed i = do
+  allowed
+  gpIf ((← readGpr Size.b32 Gpr.rcx) != 0 # 32)
+  whenShown interceptOrder (SvmGuest-allFaults (wait i))
+
+-- Without the feature, an address that the platform reserves may fault first.
+-- APM 3 E.4.9, AMD erratum 1286.
+unfoldable pub SvmGuest-blockFaults : (op : SvmOp) → Sem Unit
+SvmGuest-blockFaults op = do
+  SvmOp-checks op
+  let names = List.contains [ SvmExit.vmrun, SvmExit.vmload, SvmExit.vmsave ] (SvmOp-exitCode op)
+  mayGpIf (names && ! CpuModel-has (← cpu) vmcbAddressCheck)
+
+-- MWAIT need not count as armed, since a store may have ended the watch.
+unfoldable pub SvmGuest-interceptMwait : (g : SvmGuest) (i : WaitInstr) → Sem Unit
+SvmGuest-interceptMwait g i = do
+  let checked : Nat → Sem Unit =
+      λ code. SvmGuest-exitAfter g (SvmGuest-allFaults (wait i)) code none
+  when (! List.isEmpty (← regs).monitored) (maybe (checked SvmExit.mwaitArmed))
+  when (Vmcb.intercepts g.vmcb SvmExit.mwaitArmed) (setMonitored [])
+  checked SvmExit.mwait
+
+unfoldable pub SvmGuest-interceptWait : (g : SvmGuest) (i : WaitInstr) → Sem Unit
+SvmGuest-interceptWait g i = elim i as (λ _. Sem Unit) [
+  | monitor _ _ ↦
+      SvmGuest-exitAfter g (SvmGuest-monitorFaults requireMonitor i) SvmExit.monitor none
+  | monitorx _ _ ↦ SvmGuest-exitAfter g (SvmGuest-monitorFaults (pure tt) i) SvmExit.monitor none
+  | mwait ↦ SvmGuest-interceptMwait g i
+  | mwaitx ↦ SvmGuest-interceptMwait g i
+  | umonitor _ _ _ ↦ stuck system
+  | tpause _ ↦ stuck system
+  | umwait _ ↦ stuck system
+]
+
+-- Exit if the host intercepts the instruction.
+unfoldable pub SvmGuest-intercept : (g : SvmGuest) → Instr → Sem Unit
+SvmGuest-intercept g (privileged i) = SvmGuest-interceptPrivileged g i
+SvmGuest-intercept g (system i) = SvmGuest-interceptSystem g i
+SvmGuest-intercept g (far i) = SvmGuest-interceptFar g i
+SvmGuest-intercept g (wait i) = SvmGuest-interceptWait g i
+SvmGuest-intercept g (flag (FlagInstr.pushf _)) = SvmGuest-exitFirst g SvmExit.pushf
+SvmGuest-intercept g (flag (FlagInstr.popf _)) = SvmGuest-exitFirst g SvmExit.popf
+SvmGuest-intercept g (state StateInstr.xsetbv) =
+    SvmGuest-exitAfter g requireXsave SvmExit.xsetbv none
+SvmGuest-intercept g (svm vmmcall) = do SvmGuest-exitFirst g SvmExit.vmmcall; ud
+SvmGuest-intercept g (svm op) =
+    SvmGuest-exitAfter g (SvmGuest-blockFaults op) (SvmOp-exitCode op) none
+SvmGuest-intercept g (confidential (Confidential.snp _)) = pure tt
+SvmGuest-intercept g (confidential (Confidential.pvalidate _ _)) = pure tt
+SvmGuest-intercept g (confidential _) = stuck system
+SvmGuest-intercept g (move (Move.enqcmd _ _ _)) = stuck system
+SvmGuest-intercept g (tsx _) = stuck system
+SvmGuest-intercept g (vmx _) = stuck system
+SvmGuest-intercept g _ = pure tt

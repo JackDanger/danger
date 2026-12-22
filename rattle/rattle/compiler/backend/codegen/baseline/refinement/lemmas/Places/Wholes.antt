@@ -1,0 +1,457 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that finds a struct, enum or array in a local, and reads one of its fields.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, is_known, set_flags, set_register
+from Rattle.x64_refinement.specs.Convention use type_of, type_size
+from Rattle.x64_refinement.specs.Instructions use Address, Rbp, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    FindLocal, FindSource, Read, local_address, source_address
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsHoused, Repr, ShapeId, above, below, depth_after, fixed_repr, home, largest_fixed, local_repr,
+    local_ty, open_repr, source_repr
+from Rattle.x64_refinement.specs.Internal.Place use
+    Extract, FieldCode, InField, InSource, Known, described, known_nothing, known_path, known_shape
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, Shared, along, assuming, at_fault, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use Performs, is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, IsFrame, Kept, Ready, Scope, bounds, home_bounds, is_unlent, kept, local_place,
+    own_type, source_cases, typed_repr
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, finishing, found_is_housed, has_encoding, place_has_room, place_is_own,
+    read_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use HasLayout, IsWellTyped, holds_field
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use bind_cases, by_option, gives-bind
+from Rattle.x64_refinement.specs.Lemmas.Places.Moving use run_read_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Paths use no_steps
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use
+    CanAdvance, IsBase, IsKnownAs, OnlyCalls, PointsAt, base_is_apart, base_of, distance_of,
+    run_field
+from Rattle.x64_refinement.specs.Lemmas.Places.Sources use
+    found_source, own_start, run_find_source, source_start
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use limits
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    HasOpenType, has_open_source, has_open_type, open_type
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, own_layout, value_size
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type, type_layout
+from RattleDenotation.Denotation use finish_with, run_action
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Bytes use Range, end_of, overlap
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Local, Operand, TermIndex, Ty, assign, constant, copy, extract, generic, local_types, non_null,
+    raw_pointer
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, Values, aggregate, from_values
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) (own : Ty) where
+  type_of_typed : (value : Value)
+      → has_type context value own ≡ true
+      → (found : Concrete) × (concrete context own ≡ some found)
+        × ((type_of value ≡ found)
+            ⊎ ((type_of value ≡ scalar raw_pointer) × (found ≡ scalar non_null)))
+  type_of_typed value is_typed =
+      by_option (bind (type_layout context own) λ layout. layout.encode 0 value)
+        (λ has_none. absurd (cc only (sym (ap is_some has_none) ∙ is_typed)))
+        λ bytes has_bytes.
+          let (layout, has_layout, encodes) = bind_found (type_layout context own) _ has_bytes in
+          let (found, is_found, is_layout) = bind_found (concrete context own) _ has_layout in
+          let (_, _, _, _, which) =
+            own_layout context.declarations found layout 0 value bytes is_layout encodes in
+          (found, is_found, which)
+
+  mod _ (ty : Concrete) (variant : ℕ) (fields : Values)
+      (is_typed : has_type context (aggregate ty variant fields) own ≡ true) where
+    is_no_pointer : ¬ ((ty ≡ scalar raw_pointer) ⊎ (ty ≡ scalar non_null))
+    is_no_pointer which =
+        let well_typed = is_well_typed context (aggregate ty variant fields) own is_typed in
+        elim which [
+          | inl same ↦ cc only (
+              subst (λ it. IsWellTyped context.declarations (aggregate it variant fields)) same
+                well_typed)
+          | inr same ↦ cc only (
+              subst (λ it. IsWellTyped context.declarations (aggregate it variant fields)) same
+                well_typed)
+        ]
+
+    pub aggregate_type : concrete context own ≡ some ty
+    aggregate_type =
+        let (_, is_found, which) = type_of_typed (aggregate ty variant fields) is_typed in
+        elim which [
+          | inl same ↦ is_found ∙ ap some (sym same)
+          | inr pointers ↦ absurd (is_no_pointer (inl pointers.0))
+        ]
+
+    pub has_same_type : (value : Value) → has_type context value own ≡ true → type_of value ≡ ty
+    has_same_type value has_own =
+        let (found, is_found, which) = type_of_typed value has_own in
+        let is_ty : found ≡ ty = cc only (sym is_found ∙ aggregate_type) in
+        elim which [
+          | inl same ↦ same ∙ is_ty
+          | inr pointers ↦ absurd (is_no_pointer (inr (sym is_ty ∙ pointers.1)))
+        ]
+
+    pub aggregate_has_layout : HasLayout context.declarations ty
+    aggregate_has_layout =
+        ap is_some (has_encoding context own (aggregate ty variant fields) is_typed).2
+
+repr_of_local : {linked : Linked} {this : Activation linked} (local : Local) (value : Value)
+    → CanHold this local value
+    → HasRepr this (local_repr this.plan local) value
+repr_of_local {this} local value can_hold = typed_repr this local value can_hold.is_typed
+
+pub ranges_apart :
+    (a b : Range) → overlap a b ≡ false → min (end_of a) (end_of b) ≤ max a.start b.start
+ranges_apart _ _ apart = grind_qf only apart
+
+-- What the code may do with the address of a value of this size.
+pub record IsUsable (base : Register) (address : Address) (whole : Known) (size : ℕ) : Type 0 where
+  pub has_base : (address.base ≡ base) ⊎ (address.base ≡ Rbp)
+  pub is_near : distance_of address.offset ≤ 2 ^ 31
+  pub can_advance : CanAdvance base address size
+  pub if_open : (term : TermIndex) → whole ≡ known_path term [] → address ≡ above base 0
+
+home_is_usable : (base : Register) (depth size : ℕ) (shape : ShapeId)
+    → (depth ≤ 2 ^ 31) × (size ≤ largest_fixed)
+    → IsUsable base (below Rbp depth) (known_shape shape) size
+home_is_usable _ zero _ _ limits = record {
+  has_base = inr refl;
+  is_near = omega only;
+  can_advance = inr λ _ is_less. grind_qf only (is_less, limits);
+  if_open = λ _ same. absurd (cc only same);
+}
+home_is_usable _ (suc _) _ _ limits = record {
+  has_base = inr refl;
+  is_near = omega only limits;
+  can_advance = inr λ _ is_less. grind_qf only (is_less, limits);
+  if_open = λ _ same. absurd (cc only same);
+}
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) (local : Local)
+    (ty : Concrete) (variant : ℕ) (fields : Values)
+    (can_hold : CanHold this local (aggregate ty variant fields)) where
+  pub local_is_usable : (base : Register)
+      → ¬ (described (local_repr this.plan local) ≡ known_nothing)
+      → IsUsable base
+          (local_address this.plan base local)
+          (described (local_repr this.plan local))
+          (type_size (the_declarations this) ty)
+  local_is_usable base =
+      by_repr (local_repr this.plan local)
+        (repr_of_local local (aggregate ty variant fields) can_hold)
+    where
+      by_repr : (repr : Repr)
+          → HasRepr this repr (aggregate ty variant fields)
+          → ¬ (described repr ≡ known_nothing)
+          → IsUsable base
+              (elim repr [ open_repr _ ↦ above base 0 | _ ↦ home this.plan local ])
+              (described repr)
+              (type_size (the_declarations this) ty)
+      by_repr (fixed_repr _ shape) is_fixed _ =
+          home_is_usable base (depth_after this.plan (suc local)) _ shape (
+            omega only
+              (is_fixed.1, is_fixed.2, home_bounds this.plan local, scope.places.has_locals))
+      by_repr (open_repr _) _ _ = record {
+        has_base = inl refl;
+        is_near = omega only;
+        can_advance = inl refl;
+        if_open = λ _ _. refl;
+      }
+      by_repr _ _ is_known = absurd (is_known refl)
+
+  pub source_is_usable : (base : Register)
+      → ¬ (described (source_repr this.plan local) ≡ known_nothing)
+      → IsUsable base
+          (source_address this.plan base local)
+          (described (source_repr this.plan local))
+          (type_size (the_declarations this) ty)
+  source_is_usable base is_described = elim (source_cases this.plan local) [
+    | inl it ↦ rw it.0 (record {
+      has_base = inl refl;
+      is_near = omega only;
+      can_advance = inl refl;
+      if_open = λ _ _. refl;
+    })
+    | inr it ↦ rw (it.0, it.1) (local_is_usable base (rw it.1 at is_described))
+  ]
+
+  -- The value is inside the local's place, which is inside the frame.
+  pub whole_is_inside : {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+      → IsFrame scope locals shared bytes
+      → IsHoused this.plan local
+      → (type_size (the_declarations this) ty ≤ (local_place scope local).size)
+        × (scope.bottom ≤ (local_place scope local).start)
+        × (end_of (local_place scope local) < 2 ^ 47)
+  whole_is_inside frame is_housed =
+      omega only (place_has_room frame local (aggregate ty variant fields) can_hold is_housed,
+        frame.is_scope.has_bottom.1, bounds this)
+
+pub part_is_private :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ}
+    → IsFrame scope locals shared bytes
+    → IsWellFormed this.host.setting shared.memory bytes
+    → (local : Local) (offset size : ℕ) → offset + size ≤ (local_place scope local).size
+    → (a : ℕ) → (local_place scope local).start + offset ≤ a
+    → a < (local_place scope local).start + offset + size
+    → is_private this.host.setting shared.memory a ≡ true
+part_is_private frame well_formed local _ _ inside a low high =
+    is_unreachable frame well_formed a
+      (inl (place_is_own frame local a (grind_qf only (inside, low, high))))
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) (local : Local)
+    (ty : Concrete) (variant : ℕ) (fields : Values)
+    (can_hold : CanHold this local (aggregate ty variant fields)) where
+  is_known_as : (repr : Repr)
+      → HasRepr this repr (aggregate ty variant fields)
+      → ((term : TermIndex) → repr ≡ open_repr term → HasOpenType this.plan local term)
+      → IsKnownAs this (described repr) ty
+  is_known_as (open_repr term) _ is_open =
+      let is_term : local_ty this.plan local ≡ generic term =
+        own_type this.plan local _
+          (open_type this local term scope.places.has_started (is_open term refl)).0 in
+      (ty, 0,
+        sym (ap (concrete (the_context this)) is_term)
+          ∙ aggregate_type (the_context this) (local_ty this.plan local) ty variant fields
+              can_hold.is_typed,
+        no_steps (the_declarations this) ty (
+          aggregate_has_layout (the_context this) (local_ty this.plan local) ty variant fields
+            can_hold.is_typed))
+  is_known_as (fixed_repr _ _) has_repr _ = has_repr.0
+  is_known_as _ _ _ = tt
+
+  pub local_is_known : IsKnownAs this (described (local_repr this.plan local)) ty
+  local_is_known =
+      is_known_as _ (repr_of_local local (aggregate ty variant fields) can_hold)
+        λ term. has_open_type this.plan local term scope.places.spares_are_closed
+
+  pub source_has_repr : HasRepr this (source_repr this.plan local) (aggregate ty variant fields)
+  source_has_repr = elim (source_cases this.plan local) [
+    | inl it ↦ rw it.1 (repr_of_type this (local_ty this.plan local) _ can_hold.is_typed)
+    | inr it ↦ rw it.1 (repr_of_local local (aggregate ty variant fields) can_hold)
+  ]
+
+  source_is_known : IsKnownAs this (described (source_repr this.plan local)) ty
+  source_is_known =
+      is_known_as _ source_has_repr
+        λ term. has_open_source this.plan local term scope.places.spares_are_closed
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (s : Core) {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) (local : Local) (ty : Concrete) (variant : ℕ)
+    (fields : Values) (can_hold : CanHold this local (aggregate ty variant fields))
+    (base : Register) (is_base : IsBase base) where
+  pub run_open : (to : ℕ)
+      → FindLocal this.plan base local at from to
+      → ((t : Core)
+          → kept t ≡ kept s
+          → PointsAt base (local_address this.plan base local) (local_place scope local).start t
+          → IsKnownAs this (described (local_repr this.plan local)) ty
+          → At aim tree h to t)
+      → ¬ (described (local_repr this.plan local) ≡ known_nothing)
+      → At aim tree h from s
+  run_open to code rest is_described =
+      let apart = base_is_apart base is_base in
+      let usable = local_is_usable scope local ty variant fields can_hold base is_described in
+      run_find_local at to {s = s} ready base local code apart.from_rbp λ junk flags is_at.
+        rest (set_register base junk (set_flags flags s)) (apart.from_frame junk s)
+          (record {
+            has_base = usable.has_base;
+            is_near = usable.is_near;
+            is_at =
+                is_at
+                ∙ omega only
+                    (whole_is_inside scope local ty variant fields can_hold ready.frame
+                      (found_is_housed code)).2;
+          })
+          (local_is_known scope local ty variant fields can_hold)
+
+  pub run_in_field : (to which index offset : ℕ) (own : Concrete) (Then : Address → Fragment)
+      → InField this.plan base local which index Then at from to
+      → field_at (the_declarations this) ty which index ≡ some (offset, own)
+      → ((address : Address) (middle : ℕ) (t : Core)
+          → Then address at middle to
+          → Ready scope rsp locals h.shared (kept t)
+          → OnlyCalls rsp s.bytes t.bytes
+          → PointsAt base address ((local_place scope local).start + offset) t
+          → At aim tree h middle t)
+      → At aim tree h from s
+  run_in_field to which index offset own Then code is_field rest =
+      let address = local_address this.plan base local in
+      let is_described : ¬ (described (local_repr this.plan local) ≡ known_nothing) = λ same.
+        subst (λ it. FieldCode this.plan address it which index at code.middle code.rest.middle)
+          same code.rest.first in
+      let usable = local_is_usable scope local ty variant fields can_hold base is_described in
+      run_open code.middle code.first
+        (λ t is_kept points is_known.
+          run_field at code.rest.middle {s = t}
+            (subst⁻¹ (Ready scope rsp locals h.shared) is_kept ready) base is_base address _ points
+            ty own offset
+            (aggregate_has_layout (the_context this) (local_ty this.plan local) ty variant fields
+              can_hold.is_typed)
+            (described (local_repr this.plan local)) which index code.rest.first is_known
+            (usable.can_advance,
+              λ term is_open. ap (λ (it : Address). it.base) (usable.if_open term is_open))
+            is_field
+            λ u now only_calls inner _.
+              rest _ code.rest.middle u code.rest.rest now
+                (subst (λ (k : Kept). OnlyCalls rsp k.bytes u.bytes) is_kept only_calls) inner)
+        is_described
+
+  mod _ (is_set : locals local ≡ some (aggregate ty variant fields)) where
+    pub run_open_source : (to : ℕ)
+        → FindSource this.plan base local at from to
+        → ((t : Core)
+            → kept t ≡ kept s
+            → PointsAt base (source_address this.plan base local) (source_start scope local) t
+            → IsKnownAs this (described (source_repr this.plan local)) ty
+            → At aim tree h to t)
+        → ¬ (described (source_repr this.plan local) ≡ known_nothing)
+        → At aim tree h from s
+    run_open_source to code rest is_described =
+        let apart = base_is_apart base is_base in
+        let usable = source_is_usable scope local ty variant fields can_hold base is_described in
+        assuming λ well_formed _.
+          run_find_source at to {s = s} ready (is_unreachable ready.frame well_formed) base local _
+            code apart.from_rbp is_set
+            λ junk flags is_at.
+              rest (set_register base junk (set_flags flags s)) (apart.from_frame junk s)
+                (record {
+                  has_base = usable.has_base;
+                  is_near = usable.is_near;
+                  is_at =
+                      is_at
+                      ∙ omega only
+                          ((found_source ready.frame local _ is_set code
+                              λ _ never. cc only never).is_inside,
+                            bounds this);
+                })
+                (source_is_known scope local ty variant fields can_hold)
+
+    pub run_in_source : (to which index offset : ℕ) (own : Concrete) (Then : Address → Fragment)
+        → InSource this.plan base local which index Then at from to
+        → field_at (the_declarations this) ty which index ≡ some (offset, own)
+        → ((address : Address) (middle : ℕ) (t : Core)
+            → Then address at middle to
+            → Ready scope rsp locals h.shared (kept t)
+            → OnlyCalls rsp s.bytes t.bytes
+            → PointsAt base address (source_start scope local + offset) t
+            → At aim tree h middle t)
+        → At aim tree h from s
+    run_in_source to which index offset own Then code is_field rest =
+        let address = source_address this.plan base local in
+        let is_described : ¬ (described (source_repr this.plan local) ≡ known_nothing) = λ same.
+          subst (λ it. FieldCode this.plan address it which index at code.middle code.rest.middle)
+            same code.rest.first in
+        let usable = source_is_usable scope local ty variant fields can_hold base is_described in
+        run_open_source code.middle code.first
+          (λ t is_kept points is_known.
+            run_field at code.rest.middle {s = t}
+              (subst⁻¹ (Ready scope rsp locals h.shared) is_kept ready) base is_base address _
+              points ty own offset
+              (aggregate_has_layout (the_context this) (local_ty this.plan local) ty variant fields
+                can_hold.is_typed)
+              (described (source_repr this.plan local)) which index code.rest.first is_known
+              (usable.can_advance,
+                λ term is_open. ap (λ (it : Address). it.base) (usable.if_open term is_open))
+              is_field
+              λ u now only_calls inner _.
+                rest _ code.rest.middle u code.rest.rest now
+                  (subst (λ (k : Kept). OnlyCalls rsp k.bytes u.bytes) is_kept only_calls) inner)
+          is_described
+
+pub extract_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (source : Operand) (variant index : ℕ)
+    → Extract this.plan target source variant index at from to
+    → Performs aim scope from to (assign target (extract source variant index))
+extract_performs _ _ _ _ _ _ (constant _ _) _ _ code _ _ _ _ _ _ _ = absurd code
+extract_performs at {this} aim scope from to target (copy whole) variant index code locals h s rest
+      budget ready continues =
+    along (bind_assoc _ _ rest) (bind_cases Goes if_fault (locals whole) _ by_value)
+  where
+    next : Value → Computation
+    next value =
+        finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+    Goes : Option Action → Type 0
+    Goes action = At aim (run_action action >>= next) h from s
+
+    if_fault : Goes none
+    if_fault = along (fault-bind next) at_fault
+
+    read_field : (ty : Concrete) (fields : Values) (value : Value)
+        → locals whole ≡ some (aggregate ty variant fields)
+        → get_elem? (from_values fields) index ≡ some value
+        → At aim (next value) h from s
+    read_field ty fields value has_whole has_field = finishing locals target value rest λ can_take.
+        let it = ready.frame.has_values whole _ has_whole in
+        let start = source_start scope whole in
+        let size = value_size (the_declarations this) value in
+        let origin =
+          found_source ready.frame whole _ has_whole code.first λ _ never. cc only never in
+        let (offset, own, is_field, does_fit, holds) =
+          holds_field (the_declarations this) this.host.is_linked.is_for_x86 _ ty variant index
+            fields value _ origin.holds has_field in
+        run_in_source at s ready whole ty variant fields it.can_hold Rsi (inl refl) has_whole to
+          variant index offset own (Read this.plan target) code is_field
+          λ address middle t reading now only_calls points. assuming λ well_formed _.
+            run_read_at at to {s = t} now target address value (start + offset) size reading
+              can_take (base_of points)
+              (points.is_at ∙ omega only (origin.is_inside, does_fit, bounds this), refl)
+              (can_read_private this h (start + offset) size λ a low high.
+                is_unreachable now.frame well_formed a
+                  (inl (origin.is_own a (omega only (low, high, does_fit))).0))
+              (omega only (origin.is_inside.0, ready.frame.is_scope.has_bottom.1),
+                by_equality target whole
+                  (λ same. inl (
+                    omega only (ap (source_start scope) same,
+                      own_start scope target (is_unlent this.plan (read_is_housed reading)))))
+                  λ differ. omega only (origin.is_apart target differ,
+                    (place_has_room now.frame target value can_take (read_is_housed reading)).0,
+                    does_fit))
+              (holds_moves _ holds λ i _.
+                let same : start + offset + i ≡ start + (offset + i) = omega only in
+                omega only (only_calls (start + offset + i), origin.is_inside.0,
+                  ready.frame.is_scope.has_bottom.1, ap s.bytes same))
+              (continues (update locals target value) h)
+
+    by_value : (found : Value)
+        → locals whole ≡ some found
+        → Goes (elim found [
+          | aggregate _ own fields ↦
+              cond (eqb own variant) (bind (get_elem? (from_values fields) index) gives) none
+          | _ ↦ none
+        ])
+    by_value (aggregate ty own fields) has_whole =
+        by_test (eqb own variant)
+          (λ is_same. rw is_same (
+            bind_cases Goes if_fault (get_elem? (from_values fields) index) gives λ value has_field.
+              let same : own ≡ variant = grind_qf only is_same in
+              along (gives-bind value next) (
+                read_field ty fields value (has_whole ∙ ap (λ n. some (aggregate ty n fields)) same)
+                  has_field)))
+          λ differs. rw differs if_fault
+    by_value _ _ = if_fault

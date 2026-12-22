@@ -1,0 +1,330 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that moves from a value's address to that of a field or an element.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, add_with, compute, effective, is_known, set_register, source_word, wrap
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Instructions use Add, Address, Alu, Rbp, Rcx, Rdx, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use PrepareWord, word_source
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId
+from Rattle.x64_refinement.specs.Internal.Place use
+    Advance, ElementCode, FieldCode, Known, Scale, advanced, element_count, element_known,
+    field_address, field_known, is_near, known_nothing, known_of, known_path, known_shape,
+    static_offset, stride
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf, field_at
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayAccess, PublicIn, at_address, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase, effective-plus
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar, run_prepare_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use
+    HasLayout, element_at, field_has_layout, size_is_small
+from Rattle.x64_refinement.specs.Lemmas.Places.Offsets use run_add_field
+pub from Rattle.x64_refinement.specs.Lemmas.Places.Offsets use IsApart, IsBase, base_is_apart
+from Rattle.x64_refinement.specs.Lemmas.Places.Paths use along_nothing, as_field_in, one_step
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized, Represents, size_of_layout
+from RattleDenotation.Context use as_number, as_usize
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use is_kept
+from RattleIntegers.Integer use difference, negsuc, pos, pos as IntN-pos, ℤ, ◌+ℤ◌ as IntN-+ℤ
+from RattleLanguage.Bytes use is_inside
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Operand, TermIndex, i128, u128
+from RattleLanguage.Types use Concrete, lookup
+from RattleLanguage.Value use Provenance, Value, fits, int
+from RattleMachine.Thread use Computation
+use RattleTables.Requests
+from std.Bool use false, true
+from std.List use [], all
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub distance_of : ℤ → ℕ
+distance_of (IntN-pos n) = n
+distance_of (negsuc n) = n
+
+-- The address is this number, up to wrapping.
+pub record PointsAt (r : Register) (address : Address) (target : ℕ) (s : Core) : Type 0 where
+  pub has_base : (address.base ≡ r) ⊎ (address.base ≡ Rbp)
+  pub is_near : distance_of address.offset ≤ 2 ^ 31
+  pub is_at : effective address s ≡ wrap target
+
+pub base_of : {r : Register} {address : Address} {target : ℕ} {s : Core}
+    → PointsAt r address target s
+    → HasBase r address
+base_of {address} points = (points.has_base, by_sign address.offset points.is_near)
+  where
+    by_sign : (offset : ℤ)
+        → distance_of offset ≤ 2 ^ 31
+        → (elim offset [ IntN-pos n ↦ n | negsuc n ↦ n ]) < 2 ^ 32
+    by_sign (IntN-pos _) bound = omega only bound
+    by_sign (negsuc _) bound = omega only bound
+
+abbrev pub IsKnownAs : {linked : Linked} → Activation linked → Known → Concrete → Type 0
+IsKnownAs this (known_shape shape) ty = this.Describes shape ty
+IsKnownAs this (known_path term path) ty =
+    (whole : Concrete) × (offset : ℕ) × (lookup this.environment term ≡ some whole)
+    × (Requests.along (the_declarations this) path whole ≡ some (offset, ty))
+IsKnownAs _ known_nothing _ = Unit
+
+pub is_known_of :
+    {linked : Linked} (this : Activation linked) (found : Option ShapeId) (ty : Concrete)
+    → ((shape : ShapeId) → found ≡ some shape → this.Describes shape ty)
+    → IsKnownAs this (known_of found) ty
+is_known_of _ none _ _ = tt
+is_known_of _ (some shape) _ describes = describes shape refl
+
+same_array : (ty a b : Concrete) (m n : ℕ) → IsArrayOf ty a m → IsArrayOf ty b n → (a ≡ b) × (m ≡ n)
+same_array _ _ _ _ _ (inl first) (inl second) = (cc only (first, second), cc only (first, second))
+same_array _ _ _ _ _ (inr first) (inr second) = (cc only (first, second), cc only (first, second))
+same_array _ _ _ _ _ (inl first) (inr second) = absurd (cc only (first, second))
+same_array _ _ _ _ _ (inr first) (inl second) = absurd (cc only (first, second))
+
+distance-sub : (a b : ℕ) → distance_of (difference a b) ≤ max a b
+distance-sub a b = grind_qf
+
+stays_near : (base : Register) (offset : ℤ) (bytes : ℕ)
+    → distance_of offset ≤ 2 ^ 31
+    → is_near (record { base = base; offset = offset }) bytes ≡ true
+    → distance_of (IntN-+ℤ offset (IntN-pos bytes)) ≤ 2 ^ 31
+stays_near _ (IntN-pos _) _ _ near = grind_qf only near
+stays_near _ (negsuc n) bytes bound near = grind_qf only (bound, near, distance-sub bytes (suc n))
+
+-- The code may add to the base register, or won't have to for any offset up to `size`.
+abbrev pub CanAdvance : Register → Address → (size : ℕ) → Type 0
+CanAdvance r address size =
+    (address.base ≡ r) ⊎ ((bytes : ℕ) → bytes ≤ size → is_near address bytes ≡ true)
+
+-- At most a call's return address has been written.
+abbrev pub OnlyCalls : (rsp : ℕ) (old new : ℕ → ℕ) → Type 0
+OnlyCalls rsp old new =
+    (address : ℕ) → (new address ≡ old address) ⊎ ((rsp ≤ address + 8) × (address < rsp))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_advance : (r : Register) (address : Address) (target size bytes : ℕ)
+      → Advance address bytes at from to
+      → IsBase r
+      → PointsAt r address target s
+      → CanAdvance r address size
+      → (bytes ≤ size) × (size < 2 ^ 63)
+      → ((t : Core)
+          → kept t ≡ kept s
+          → PointsAt r (advanced address bytes) (target + bytes) t
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_advance r address target size bytes code is_base points can_advance is_inside rest =
+      by_test (is_near address bytes) near far
+    where
+      near : is_near address bytes ≡ true → At aim tree h from s
+      near holds = at_address (rw holds at code) (
+          rest s refl (
+            rw holds (record {
+              has_base = points.has_base;
+              is_near = stays_near address.base address.offset bytes points.is_near holds;
+              is_at = effective-plus r address bytes s (base_of points) ∙ omega only points.is_at;
+            })))
+
+      far : is_near address bytes ≡ false → At aim tree h from s
+      far fails =
+          let own : address.base ≡ r = elim can_advance [
+            | inl same ↦ same
+            | inr all ↦ absurd (cc only (sym fails ∙ all bytes is_inside.0))
+          ] in
+          let apart = base_is_apart address.base (subst⁻¹ IsBase own is_base) in
+          let adding : (PrepareWord bytes Rcx ▹ Is (Alu Add address.base (word_source bytes Rcx)))
+              at from to =
+            rw fails at code in
+          run_prepare_word at adding.middle bytes Rcx adding.first (omega only is_inside)
+            λ junk (has_word, has_access).
+              let t = set_register Rcx junk s in
+              let total =
+                wrap (t.register address.base + source_word (word_source bytes Rcx) t + 0) in
+              go adding.rest tt (subst⁻¹ (MayAccess this h) has_access tt) refl (
+                rest (add_with address.base (source_word (word_source bytes Rcx) t) 0 t)
+                  (apart.from_frame total t)
+                  (rw fails (record {
+                    has_base = points.has_base;
+                    is_near = points.is_near;
+                    is_at = omega only (set_register-same address.base total t,
+                        apart.from_rcx junk s, has_word, points.is_at);
+                  })))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) (r : Register) (is_base : IsBase r)
+    (address : Address) (target : ℕ) (points : PointsAt r address target s) (ty own : Concrete)
+    (offset : ℕ) (has_layout : HasLayout (the_declarations this) ty) where
+  pub run_field : (whole : Known) (variant index : ℕ)
+      → FieldCode this.plan address whole variant index at from to
+      → IsKnownAs this whole ty
+      → CanAdvance r address (type_size (the_declarations this) ty)
+        × ((term : TermIndex) → whole ≡ known_path term [] → address.base ≡ r)
+      → field_at (the_declarations this) ty variant index ≡ some (offset, own)
+      → ((t : Core)
+          → Ready scope rsp locals h.shared (kept t)
+          → OnlyCalls rsp s.bytes t.bytes
+          → PointsAt r (field_address this.plan address whole variant index) (target + offset) t
+          → IsKnownAs this (field_known this.plan whole variant index) own
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_field (known_shape shape) variant index code describes can_advance is_field rest =
+      let bytes = static_offset this.plan shape variant index in
+      let (found, is_found, inner) =
+        this.has_shapes.field shape ty variant index bytes describes code.fact in
+      let same : (bytes ≡ offset) × (found ≡ own) =
+        (cc only (is_found, is_field), cc only (is_found, is_field)) in
+      let is_inside =
+        (field_has_layout (the_declarations this) this.host.is_linked.is_for_x86 ty found variant
+          index bytes has_layout is_found).1 in
+      run_advance at to r address target (type_size (the_declarations this) ty) bytes code.code
+        is_base points can_advance.0 (omega only is_inside,
+          size_is_small (the_declarations this) this.host.is_linked.is_for_x86 ty)
+        λ t is_kept moved_to.
+          rest t (subst⁻¹ (Ready scope rsp locals h.shared) is_kept ready)
+            (λ a. inl (ap (λ (k : Kept). k.bytes a) is_kept))
+            (subst (λ n. PointsAt r (advanced address bytes) (target + n) t) same.0 moved_to)
+            (is_known_of this (this.plan.shapes.field shape variant index) own
+              λ id is_id. subst (this.Describes id) same.1 (inner id is_id))
+  run_field (known_path term []) variant index code (whole, _, has_whole, is_whole) can_advance
+        is_field rest =
+      let is_own =
+        (field_has_layout (the_declarations this) this.host.is_linked.is_for_x86 ty own variant
+          index offset has_layout is_field).0 in
+      run_add_field at to ready address.base (subst⁻¹ IsBase (can_advance.1 term refl) is_base) term
+        ty (has_whole ∙ ap some (along_nothing (the_declarations this) whole _ is_whole)) variant
+        index (offset, own) code
+        (one_step (the_declarations this) ty variant index (offset, own)
+          (as_field_in (the_declarations this) this.host.is_linked.is_for_x86 ty variant index
+            (offset, own) has_layout is_field)
+          is_own)
+        λ t is_kept has_base.
+          rest t (subst⁻¹ (Ready scope rsp locals h.shared) is_kept ready)
+            (λ a. inl (ap (λ (k : Kept). k.bytes a) is_kept))
+            (record {
+              has_base = points.has_base;
+              is_near = points.is_near;
+              is_at = omega only (has_base, points.is_at);
+            })
+            tt
+  run_field _ _ _ code _ _ _ _ = absurd code
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (ty element : Concrete) (count : ℕ)
+    (is_array : IsArrayOf ty element count)
+    (has_stride : type_size (the_declarations this) ty / max count 1
+      ≡ type_size (the_declarations this) element)
+    (r : Register) (apart : IsApart r) where
+  run_scale : (whole : Known)
+      → Scale this.plan whole at from to
+      → IsKnownAs this whole ty
+      → ((t : Core)
+          → (kept t ≡ kept s)
+            × (t.register r ≡ s.register r)
+            × (t.register Rcx ≡ wrap (s.register Rcx * type_size (the_declarations this) element))
+          → IsKnownAs this (element_known this.plan whole) element
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_scale (known_shape shape) code describes rest =
+      let (found, is_found, inner) =
+        this.has_shapes.element shape ty (element_count this.plan shape) describes code.fact in
+      let same =
+        same_array ty found element (element_count this.plan shape) count is_found is_array in
+      let (layout, has_layout, has_size, _) = this.has_shapes.layout shape ty describes in
+      let bytes = stride this.plan shape in
+      let is_stride : bytes ≡ type_size (the_declarations this) element =
+        ap (λ n. n / max (element_count this.plan shape) 1)
+          (sym (size_of_layout (the_declarations this) ty layout has_layout ∙ has_size))
+        ∙ ap (λ n. type_size (the_declarations this) ty / max n 1) same.1
+        ∙ has_stride in
+      run_prepare_word at code.code.middle bytes Rdx code.code.first
+        (omega only
+          (is_stride, size_is_small (the_declarations this) this.host.is_linked.is_for_x86 element))
+        λ junk (has_word, has_access).
+          let product =
+            wrap (s.register Rcx * source_word (word_source bytes Rdx) (set_register Rdx junk s)) in
+          go code.code.rest tt (subst⁻¹ (MayAccess this h) has_access tt) refl (
+            rest (compute Rcx product (set_register Rdx junk s)) (refl,
+                apart.from_rcx product (set_register Rdx junk s) ∙ apart.from_rdx junk s,
+                ap (λ n. wrap (s.register Rcx * n)) (has_word ∙ is_stride))
+              (is_known_of this (this.plan.shapes.element shape) element
+                λ id is_id. subst (this.Describes id) same.0 (inner id is_id)))
+  run_scale _ code _ _ = absurd code
+
+pub index_word : (Public : Provenance → Type 0) (ty : IntTy) (word index : ℕ) (value : Value)
+    → Represents Public word value
+    → as_number ty value ≡ some index
+    → word ≡ index
+index_word _ ty word index (int own (pos n)) represents is_index =
+    let same = (only_if_found _ n is_index).1 in
+    let is_word : n < 2 ^ 64 = by_type own represents.2 represents.0 in
+    omega only (represents.1, same, is_word)
+  where
+    by_type : (it : IntTy) → IsWordSized it → fits it (pos n) ≡ true → n < 2 ^ 64
+    by_type u128 never _ = absurd never
+    by_type i128 never _ = absurd never
+    by_type _ _ does_fit = grind_qf only does_fit
+index_word _ _ _ _ _ _ is_index = absurd (cc only is_index)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_element :
+      (address : Address) (target : ℕ) (whole : Known) (source : Operand)
+      (ty element own : Concrete) (count index offset : ℕ)
+      → ElementCode this.plan address.base whole source at from to
+      → IsBase address.base
+      → PointsAt address.base address target s
+      → IsKnownAs this whole ty
+      → bind (Expressions.read (the_context this) locals source) (as_usize (the_context this))
+        ≡ some index
+      → HasLayout (the_declarations this) ty
+      → IsArrayOf ty element count
+      → field_at (the_declarations this) ty 0 index ≡ some (offset, own)
+      → ((t : Core)
+          → Ready scope rsp locals h.shared (kept t)
+          → PointsAt address.base address (target + offset) t
+          → IsKnownAs this (element_known this.plan whole) own
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_element address target whole source ty element own count index offset code is_base points
+        is_known has_index has_layout is_array is_field rest =
+      let apart = base_is_apart address.base is_base in
+      let (is_element, has_offset, has_stride) =
+        element_at (the_declarations this) this.host.is_linked.is_for_x86 ty element own count index
+          offset has_layout is_array is_field in
+      let (value, has_value, converts) =
+        bind_found (Expressions.read (the_context this) locals source) _ has_index in
+      run_load_scalar at code.middle ready Rcx source value code.first has_value λ word represents.
+        let is_index = index_word (PublicIn this h.shared) _ word index value represents converts in
+        run_scale at {this = this} {aim = aim} {h = h} code.rest.middle
+          {s = set_register Rcx word s} ty element count is_array has_stride address.base apart
+          whole code.rest.first is_known
+          λ t (is_kept, has_base, is_scaled) inner.
+            let is_offset : t.register Rcx ≡ wrap offset =
+              is_scaled
+              ∙ ap wrap (
+                  ap (λ n. n * type_size (the_declarations this) element) is_index
+                  ∙ sym has_offset) in
+            let total = wrap (t.register address.base + t.register Rcx + 0) in
+            go code.rest.rest tt tt refl (
+              rest (add_with address.base (t.register Rcx) 0 t)
+                (subst⁻¹ (Ready scope rsp locals h.shared) (apart.from_frame total t ∙ is_kept)
+                  ready)
+                (record {
+                  has_base = points.has_base;
+                  is_near = points.is_near;
+                  is_at = omega only (set_register-same address.base total t, has_base,
+                      apart.from_rcx word s, is_offset, points.is_at);
+                })
+                (subst⁻¹ (IsKnownAs this (element_known this.plan whole)) is_element inner))

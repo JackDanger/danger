@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where segments, pages and blocks are.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.heap.mir
+from Rattle.heap.specs.Sizes use Holds, IsBlockSize, extent, header, segment_size, tail
+use Rattle.heap.types as types
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, no_args
+from RattleLanguage.Value use Pointer
+from RattleMemory.Memory use pointer_into
+from RattleOwnership.Model use Model, listed, number, pair
+from RattleOwnership.Values use IsPlace, field_pointer, type_size, usize_type
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub PageType : Concrete
+PageType = instance_of types.page-Page-head.id no_args
+
+abbrev pub SegmentType : Concrete
+SegmentType = instance_of types.segment-Segment-head.id no_args
+
+pub record Segment : Type 0 where
+  -- The machine's number for its mapping, where that starts, and its size.
+  pub block : ℕ
+  pub mapping : ℕ
+  pub mapped : ℕ
+  pub address : ℕ
+  pub page_shift : ℕ
+  pub page_size : ℕ
+  pub page_count : ℕ
+  -- Its atomic words are shared until this ends.
+  pub atom : ℕ
+
+abbrev pub segment_model : Segment → Model
+segment_model s = listed (
+    map number
+      [ s.block, s.mapping, s.address, s.page_shift, s.page_size, s.page_count, s.atom,
+        s.mapped ])
+
+abbrev pub inside : Segment → (offset : ℕ) → Pointer
+inside s offset = pointer_into s.block (s.address + offset)
+
+abbrev pub header_of : Segment → Pointer
+header_of s = pointer_into s.block s.address
+
+abbrev pub IsShape : (page_shift page_size page_count : ℕ) → Type 0
+IsShape shift size count =
+    ((shift ≡ 16) × (size ≡ 65536) × (count ≡ 32))
+    ⊎ ((shift ≡ 19) × (size ≡ 524288) × (count ≡ 4))
+    ⊎ ((shift ≡ 21) × (size ≡ segment_size) × (count ≡ 1))
+
+-- Offsets in the segment.
+abbrev pub page_start : Segment → ℕ → ℕ
+page_start s j = cond (eqb j 0) header (j * s.page_size)
+
+abbrev pub page_end : Segment → ℕ → ℕ
+page_end s j = let next = (j + 1) * s.page_size in next - next / segment_size * tail
+
+pub record Page : Type 0 where
+  pub segment : Segment
+  pub index : ℕ
+  pub block_size : ℕ
+  pub bin : ℕ
+  -- Its atomic words are shared until this ends.
+  pub life : ℕ
+  -- A ghost name, whose first cell says how its remote frees are taken.
+  pub mode : ℕ
+
+abbrev pub page_model : Page → Model
+page_model P = pair (segment_model P.segment) (
+    listed (map number [ P.index, P.block_size, P.bin, P.life, P.mode ]))
+
+abbrev pub room_in : Segment → ℕ → ℕ
+room_in s j = page_end s j - page_start s j
+
+abbrev pub block_offset : Page → ℕ → ℕ
+block_offset P i = page_start P.segment P.index + i * P.block_size
+
+abbrev pub block_at : Page → ℕ → Pointer
+block_at P i = inside P.segment (block_offset P i)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub Padding : Concrete
+  Padding = array_of usize_type 7
+
+  abbrev pub segment_field : Segment → ℕ → Pointer
+  segment_field s k = field_pointer SegmentType 0 k (header_of s)
+
+  abbrev pub page_header : Segment → ℕ → Pointer
+  page_header s j = field_pointer (array_of PageType 32) 0 j (segment_field s 9)
+
+  -- A function's proof is told only of the types that its body names.
+  abbrev pub HasLink : Type 0
+  HasLink = D.types types.queue-Link-head.id ≡ some mir.queue-Link
+
+  pub record HasTypes : Type 0 where
+    pub segment : D.types types.segment-Segment-head.id ≡ some mir.segment-Segment
+    pub page : D.types types.page-Page-head.id ≡ some mir.page-Page
+    pub link : HasLink
+    pub block : D.types types.stack-Block-head.id ≡ some mir.stack-Block
+
+  pub record IsSegment (s : Segment) : Type 0 where
+    pub types : HasTypes
+    pub shape : IsShape s.page_shift s.page_size s.page_count
+    pub aligned : s.address % segment_size ≡ 0
+    pub on_a_page : s.mapping % D.target.page_size ≡ 0
+    pub after_start : s.mapping ≤ s.address
+    pub before_end : s.address + extent ≤ s.mapping + s.mapped
+    pub in_space : s.mapping + s.mapped < address_space D.target
+    pub is_place : IsPlace SegmentType (header_of s)
+    pub header_fits : type_size SegmentType ≤ header
+
+  pub record IsPage (P : Page) : Type 0 where
+    pub segment : IsSegment P.segment
+    pub index : P.index < P.segment.page_count
+    pub block_size : IsBlockSize P.block_size
+    pub has_a_block : P.block_size ≤ room_in P.segment P.index
+    pub bin : Holds P.bin P.block_size
+    pub few : room_in P.segment P.index ≤ 8191 * P.block_size
+
+  abbrev pub IsBlock : Page → ℕ → Type 0
+  IsBlock P i = IsPage P × block_offset P (i + 1) ≤ page_end P.segment P.index
+
+  -- The pointer is this far into the block.
+  abbrev pub IsInside : Page → (i offset : ℕ) → Pointer → Type 0
+  IsInside P i offset p = (p ≡ inside P.segment (block_offset P i + offset)) × offset < P.block_size
+
+  abbrev pub page_field : Segment → (j k : ℕ) → Pointer
+  page_field s j k = field_pointer PageType 0 k (page_header s j)
+
+  abbrev pub page_at : Page → Pointer
+  page_at P = page_header P.segment P.index
+
+  abbrev pub field : Page → ℕ → Pointer
+  field P = page_field P.segment P.index

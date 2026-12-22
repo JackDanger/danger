@@ -1,0 +1,320 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The laws, for structs, enums, arrays and vectors.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Bytes use Bytes, from_offset, in_range, number_bytes, overwrite, read_number
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, decode_fields, encode_fields, encode_variant, field_range,
+    index_of_tag, is_number, tag_of_variant, with_tag
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Copying.Bytes use
+    byte_refl, digit, digit_of_shifted, number_grows, overwrite_below, overwrite_grows, rewritten
+from RattleLanguage.Proofs.Copying.Scalars use Laws, Restorable
+from RattleLanguage.Proofs.EveryLayout use decoded
+from RattleLanguage.Proofs.Information use
+    AreBytes, ByteBelow, BytesBelow, LoadsGrow, ValueBelow, ValuesBelow, fields_below, next_below,
+    none_below, same_value
+from RattleLanguage.Proofs.Layout use Apart, Covered, GoodShape, OfFields, same_type_found
+from RattleLanguage.Proofs.Options use All, Finds, all_at, bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Checks use is_recognized
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, Values, aggregate, next_value, no_provenance, no_values, uninit
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+record FirstField (field : Field) (fields : List Field) (bytes : Bytes) (values : Values)
+    : Type 0 where
+  first : Value
+  rest : Values
+  has_first : field.layout.decode (from_offset field.offset bytes) ≡ some first
+  has_rest : decode_fields fields bytes ≡ some rest
+  is_values : next_value first rest ≡ values
+
+first_field : (field : Field) (fields : List Field) (bytes : Bytes) (values : Values)
+    → decode_fields (field ∷ fields) bytes ≡ some values
+    → FirstField field fields bytes values
+first_field field fields bytes _ found =
+    let (first, has_first, more) =
+      bind_found {B = Values} (field.layout.decode (from_offset field.offset bytes))
+        (λ a. bind (decode_fields fields bytes) λ b. some (next_value a b)) found in
+    let (rest, has_rest, same) =
+      bind_found {B = Values} (decode_fields fields bytes) (λ b. some (next_value first b)) more in
+    record {
+      first = first;
+      rest = rest;
+      has_first = has_first;
+      has_rest = has_rest;
+      is_values = some-injective {A = Values} _ _ same;
+    }
+
+tag_found : (n first variant : ℕ) (tags : List (Option ℕ)) (otherwise : Option ℕ)
+    → index_of_tag n first tags otherwise ≡ some variant
+    → (otherwise ≡ some variant)
+      ⊎ ((index : ℕ) × (first + index ≡ variant) × (get_elem? tags index ≡ some (some n)))
+tag_found _ _ _ [] _ found = inl found
+tag_found n first variant (none ∷ rest) otherwise found =
+    elim (tag_found n (first + 1) variant rest otherwise found) [
+      | inl untagged ↦ inl untagged
+      | inr (index, sum, has) ↦ inr (suc index, omega only sum, has)
+    ]
+tag_found n first variant (some m ∷ rest) otherwise found =
+    (elim (eqb m n)
+        as (λ b.
+          eqb m n ≡ b
+          → cond b (some first) (index_of_tag n (first + 1) rest otherwise) ≡ some variant
+          → (otherwise ≡ some variant)
+            ⊎ ((index : ℕ) × (first + index ≡ variant)
+                × (get_elem? {A = Option ℕ} (some m ∷ rest) index ≡ some (some n)))) [
+                  | true ↦ λ same here. inr (0, omega only (some-injective first variant here),
+                      λ i. some (some ((native.Bool.eqb-eq-true_iff m n).0 same i)))
+                  | false ↦ λ _ later. elim (tag_found n (first + 1) variant rest otherwise later) [
+                    | inl untagged ↦ inl untagged
+                    | inr (index, sum, has) ↦ inr (suc index, omega only sum, has)
+                  ]
+                ])
+      refl found
+
+stored_fields_grow : (nans : ℕ) (fields : List Field) (less more : Values) (bytes : Bytes)
+    → OfFields Laws fields
+    → ValuesBelow less more
+    → encode_fields nans fields less ≡ some bytes
+    → Finds (encode_fields nans fields more) λ above. (i : ℕ) → ByteBelow (bytes i) (above i)
+stored_fields_grow _ _ _ _ bytes _ none_below found = (bytes, found, λ i. byte_refl (bytes i))
+stored_fields_grow _ [] _ _ bytes _ (next_below _ _ _ _ _ _) never =
+    absurd (none-ne-some bytes never)
+stored_fields_grow nans (field ∷ fields) _ _ bytes each (next_below v w less more below rest_below)
+      found =
+    let (laws, others) = each in
+    let here = field_range field in
+    let own = nans / 256 ^ field.offset in
+    let (first, has_first, later) =
+      bind_found (field.layout.encode own v)
+        (λ a. bind (encode_fields nans fields less) λ b. some (overwrite here a b)) found in
+    let (rest, has_rest, same) =
+      bind_found (encode_fields nans fields less) (λ b. some (overwrite here first b)) later in
+    let head = laws.stores v w below own first has_first in
+    let tail = stored_fields_grow nans fields less more rest others rest_below has_rest in
+    (overwrite here head.0 tail.0,
+      λ j. bind (head.1 j) λ a. bind (tail.1 j) λ b. some (overwrite here a b),
+      λ i.
+        subst (λ (it : Bytes). ByteBelow (it i) (overwrite here head.0 tail.0 i))
+          (some-injective (overwrite here first rest) bytes same)
+          (overwrite_grows here first rest head.0 tail.0 head.2 i (tail.2 i)))
+
+mod _ (target : Target) where
+  loaded_fields_grow : (fields : List Field) (less more : Bytes) (values : Values)
+      → OfFields Laws fields
+      → ((i : ℕ) → Covered target fields i → ByteBelow (less i) (more i))
+      → decode_fields fields less ≡ some values
+      → Finds (decode_fields fields more) (ValuesBelow values)
+  loaded_fields_grow [] _ _ values _ _ found = (no_values, refl,
+      subst (λ it. ValuesBelow it no_values) (some-injective {A = Values} no_values values found)
+        none_below)
+  loaded_fields_grow (field ∷ fields) less more values (laws, others) below found =
+      let it = first_field field fields less values found in
+      let head =
+        laws.loads (from_offset field.offset less) (from_offset field.offset more) it.first
+          (λ i inside. below (field.offset + i) (inl (grind_qf only inside))) it.has_first in
+      let tail =
+        loaded_fields_grow fields less more it.rest others (λ i later. below i (inr later))
+          it.has_rest in
+      (next_value head.0 tail.0,
+        λ j. bind (head.1 j) λ a. bind (tail.1 j) λ b. some (next_value a b),
+        subst (λ own. ValuesBelow own (next_value head.0 tail.0)) it.is_values
+          (next_below _ _ _ _ head.2 tail.2))
+
+  copied_fields : (fields : List Field) (bytes : Bytes) (values : Values)
+      → OfFields Laws fields
+      → Apart target fields
+      → AreBytes bytes
+      → decode_fields fields bytes ≡ some values
+      → (wanted : ℕ → ℕ) × ((nans : ℕ)
+          → ((i : ℕ) → Covered target fields i → digit nans i ≡ wanted i % 256)
+          → Finds (encode_fields nans fields values) λ copy. (i : ℕ) → ByteBelow (copy i) (bytes i))
+  copied_fields [] _ values _ _ valid found = (λ _. 0,
+      λ nans _. (λ _. uninit,
+        ap (encode_fields nans []) (sym (some-injective {A = Values} no_values values found)),
+        valid))
+  copied_fields (field ∷ fields) bytes values (laws, others) (clear, apart) valid found =
+      let it = first_field field fields bytes values found in
+      let here = field_range field in
+      let (own, restores) =
+        laws.copies (from_offset field.offset bytes) it.first (λ i. valid (field.offset + i))
+          it.has_first in
+      let (later, restores_rest) =
+        copied_fields fields bytes it.rest others apart valid it.has_rest in
+      let wanted = λ (i : ℕ) (inside : Bool). cond inside (own (i - field.offset)) (later i) in
+      (λ i. wanted i (in_range here i),
+        λ nans offers.
+          let head = restores (nans / 256 ^ field.offset) λ i inside.
+            let within : in_range here (field.offset + i) ≡ true = grind_qf only inside in
+            let back : field.offset + i - field.offset ≡ i = omega in
+            digit_of_shifted field.offset nans i
+            ∙ offers (field.offset + i) (inl within)
+            ∙ (λ j. wanted (field.offset + i) (within j) % 256)
+            ∙ λ j. own (back j) % 256 in
+          let tail =
+            restores_rest nans
+              λ i covered. offers i (inr covered) ∙ λ j. wanted i (clear i covered j) % 256 in
+          (overwrite here head.0 tail.0,
+            ap (encode_fields nans (field ∷ fields)) (sym it.is_values) ∙ λ j.
+              bind (head.1 j) λ a. bind (tail.1 j) λ b. some (overwrite here a b),
+            λ i.
+              overwrite_below here head.0 tail.0 i (λ b. ByteBelow b (bytes i))
+                (λ j inside same.
+                  subst (λ k. ByteBelow (head.0 j) (bytes k)) same (head.2 j inside))
+                λ _. tail.2 i))
+
+  mod _ (ty : Concrete) (shape : Shape) (each : All (OfFields Laws) shape.variants)
+      (good : GoodShape target shape) where
+    abbrev whole : Layout
+    whole = aggregate_layout target ty shape
+
+    loads_grow : LoadsGrow whole
+    loads_grow less more value below found =
+        let it = decoded target ty shape less value found in
+        let has_tag =
+          number_grows target.endianness shape.tag.size (from_offset shape.tag.start less)
+            (from_offset shape.tag.start more) it.tag
+            (λ i inside. below (shape.tag.start + i) (omega only (inside, good.tag_inside)))
+            it.has_tag in
+        let (values, has_values, above) =
+          loaded_fields_grow it.fields less more it.values
+            (all_at _ shape.variants it.variant it.fields each it.has_fields)
+            (λ i covered.
+              below i ((good.variant it.variant it.fields it.has_fields).inside i covered))
+            it.has_values in
+        let result : Value = aggregate ty it.variant values in
+        (result, rw (has_tag, it.has_variant, it.has_fields, has_values),
+          subst (λ own. ValueBelow own result) it.is_value
+            (fields_below ty it.variant it.values values above))
+
+    tagged_grows : (variant : ℕ) (less more bytes : Bytes) (tag : Option ℕ)
+        → ((i : ℕ) → ByteBelow (less i) (more i))
+        → with_tag target ty shape variant less tag ≡ some bytes
+        → Finds (with_tag target ty shape variant more tag) (BytesBelow shape.size bytes)
+    tagged_grows variant less more bytes none below found =
+        let (untagged, same) = only_if_found (is_number variant shape.untagged) less found in
+        (more, λ j. only_if (untagged j) more,
+          subst (λ it. BytesBelow shape.size it more) same λ i _. below i)
+    tagged_grows _ less more bytes (some n) below found =
+        let tag = number_bytes target.endianness shape.tag.size n no_provenance in
+        (overwrite shape.tag tag more, refl,
+          subst (λ it. BytesBelow shape.size it (overwrite shape.tag tag more))
+            (some-injective (overwrite shape.tag tag less) bytes found)
+            λ i _.
+              overwrite_grows shape.tag tag less tag more (λ j _. byte_refl (tag j)) i (below i))
+
+    variant_encodes :
+        (own : Concrete) (nans variant : ℕ) (fields : List Field) (values : Values) (plain : Bytes)
+        → own ≡ ty
+        → get_elem? shape.variants variant ≡ some fields
+        → encode_fields nans fields values ≡ some plain
+        → whole.encode nans (aggregate own variant values)
+          ≡ with_tag target ty shape variant plain (tag_of_variant shape variant)
+    variant_encodes own nans variant fields values plain is_own has_fields encodes =
+        let finish =
+          λ (it : Bytes). with_tag target ty shape variant it (tag_of_variant shape variant) in
+        (λ j.
+          cond ((same_type_iff own ty).1 is_own j)
+            (bind (has_fields j) λ it. bind (encode_fields nans it values) finish) none)
+        ∙ ap (λ o. bind o finish) encodes
+
+    stores_grow : (less more : Value)
+        → ValueBelow less more
+        → (nans : ℕ) (bytes : Bytes) → whole.encode nans less ≡ some bytes
+        → Finds (whole.encode nans more) (BytesBelow shape.size bytes)
+    stores_grow _ _ (same_value _) _ bytes found = (bytes, found, λ i _. byte_refl (bytes i))
+    stores_grow _ _ (fields_below own variant less more below) nans bytes found =
+        let finish =
+          λ (it : Bytes). with_tag target ty shape variant it (tag_of_variant shape variant) in
+        let (is_own, rest) =
+          same_type_found target own ty (encode_variant target ty shape nans variant less) bytes
+            found in
+        let (fields, has_fields, later) =
+          bind_found (get_elem? shape.variants variant)
+            (λ it. bind (encode_fields nans it less) finish) rest in
+        let (plain, encodes, finished) = bind_found (encode_fields nans fields less) finish later in
+        let (above, also, is_above) =
+          stored_fields_grow nans fields less more plain
+            (all_at _ shape.variants variant fields each has_fields) below encodes in
+        let result =
+          tagged_grows variant plain above bytes (tag_of_variant shape variant) is_above finished in
+        (result.0,
+          variant_encodes own nans variant fields more above is_own has_fields also ∙ result.1,
+          result.2)
+    stores_grow _ _ _ _ bytes never = absurd (none-ne-some bytes never)
+
+    -- The variant that a tag stands for writes that tag or none.
+    tag_restored : (variant n : ℕ) (fields : List Field) (plain bytes : Bytes) (tag : Option ℕ)
+        → AreBytes bytes
+        → read_number target.endianness shape.tag.size (from_offset shape.tag.start bytes) ≡ some n
+        → (is_number variant shape.untagged ≡ true) ⊎ (tag ≡ some n)
+        → is_recognized shape variant fields tag ≡ true
+        → ((i : ℕ) → ByteBelow (plain i) (bytes i))
+        → Finds
+            (with_tag target ty shape variant plain tag)
+            λ copy. BytesBelow shape.size copy bytes
+    tag_restored _ _ _ plain _ none _ _ (inl untagged) _ below =
+        (plain, λ j. only_if (untagged j) plain, λ i _. below i)
+    tag_restored _ n _ _ _ none _ _ (inr never) _ _ = absurd (none-ne-some n never)
+    tag_restored _ _ _ _ _ (some _) _ _ (inl untagged) recognized _ =
+        absurd (grind_qf only (untagged, recognized))
+    tag_restored _ n _ plain bytes (some m) valid has_tag (inr same) _ below =
+        let tag = number_bytes target.endianness shape.tag.size m no_provenance in
+        let (_, tag_below) =
+          rewritten target.endianness shape.tag.size (from_offset shape.tag.start bytes) m
+            no_provenance (λ i. valid (shape.tag.start + i)) (has_tag ∙ sym same) λ _ _. inl refl in
+        (overwrite shape.tag tag plain, refl,
+          λ i _.
+            overwrite_below shape.tag tag plain i (λ b. ByteBelow b (bytes i))
+              (λ j inside at_i. subst (λ k. ByteBelow (tag j) (bytes k)) at_i (tag_below j inside))
+              λ _. below i)
+
+    copies_lose : (bytes : Bytes) (value : Value)
+        → AreBytes bytes
+        → whole.decode bytes ≡ some value
+        → Restorable whole value bytes
+    copies_lose bytes value valid found =
+        let it = decoded target ty shape bytes value found in
+        let own = good.variant it.variant it.fields it.has_fields in
+        let (wanted, restores) =
+          copied_fields it.fields bytes it.values
+            (all_at _ shape.variants it.variant it.fields each it.has_fields) own.apart valid
+            it.has_values in
+        let writes : (is_number it.variant shape.untagged ≡ true)
+            ⊎ (tag_of_variant shape it.variant ≡ some it.tag) =
+          elim (tag_found it.tag 0 it.variant shape.tags shape.untagged it.has_variant) [
+            | inl untagged ↦ inl (
+                ap (is_number it.variant) untagged
+                ∙ (native.Bool.eqb-eq-true_iff it.variant it.variant).1 refl)
+            | inr (index, sum, has) ↦ inr (
+                ap (tag_of_variant shape) (sym sum ∙ native.Nat.zero-add index) ∙ λ j.
+                bind (has j) λ tag. tag)
+          ] in
+        (wanted,
+          λ nans offers.
+            let (plain, encodes, below) =
+              restores nans λ i covered. offers i (own.inside i covered) in
+            let result =
+              tag_restored it.variant it.tag it.fields plain bytes (tag_of_variant shape it.variant)
+                valid it.has_tag writes own.recognized below in
+            (result.0,
+              ap (whole.encode nans) (sym it.is_value)
+                ∙ variant_encodes ty nans it.variant it.fields it.values plain refl it.has_fields
+                    encodes
+                ∙ result.1,
+              result.2))
+
+    pub shape_laws : Laws whole
+    shape_laws = record { loads = loads_grow; stores = stores_grow; copies = copies_lose }

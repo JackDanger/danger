@@ -1,0 +1,340 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A counter starts, and each load and store keeps its history.
+mod Counters {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Threads.Atomic use
+    Landing, after_landing, before_landing, loads, shared_by, stores
+from Rattle.core.specs.Objects.Object use room_for
+from Rattle.core.specs.Threads.AtomicWord use HoldsContent, a_u32, is_unsigned, u32_kind, word_type
+from Rattle.core.specs.Lemmas.Threads.AtomicSharing {𝓁} use
+    after_loading, after_storing, share_for_good, share_opened
+from Rattle.ring.specs {𝓁} use
+    Counter, IsMarked, IsWrite, Sees, baton, counting, has_seen, is_at, unread
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, upd, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use ◌or◌
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Shares use whole
+from RattleAssertions.Views use ⊆_trans, ◌⊆◌
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Scalar, freferent
+from RattleOwnership.Formula {𝓁} use Formula, feither, ◌⋆◌
+from RattleOwnership.Formula.Binders use ftruth
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model, left_of, number, number_of, pair, right_of
+from RattleOwnership.Observations.Tracking {𝓁} use tracks
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleSep.Ghost {𝓁} use agree, exclusive, reset
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Laws {𝓁} use points_room
+from RattleSep.Script {𝓁} use refute, without_world
+from RattleSep.State.Messages {𝓁} use new_message
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, at_join, at_later, at_mono, at_objective, at_seen, at_split,
+    both_objective, emp_objective, first, forget, from_view, itself, join_⊆, mono, second, to_view,
+    unchanged, ⊆_refl, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right, seen_at
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    at_exists, choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, cases, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Builtin.Owned {𝓁} use place_in, scalar_in
+from RattleTypes.Rules.Borrows {𝓁} use opened
+from RattleTypes.Rules.Words {𝓁} use IsAtomic
+from RattleTypes.Tracking {𝓁} use tracks_set
+from RattleLanguage.Proofs.Options use All
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev AreUnseen : View → List Message → Type 0
+AreUnseen V = All λ (m : Message). V m.access ≡ false
+
+-- A thread doesn't pass over a write that it has seen.
+not_passed : (V : View) (mark : ℕ) (m found : Message) (rest older : List Message)
+    → Sees V mark
+    → IsMarked mark m (rest ++ found ∷ older)
+    → ¬ (V m.access ≡ false)
+not_passed _ zero _ found [] older _ is_first _ = cc
+not_passed _ zero _ found (m ∷ rest) older _ is_first _ = cc
+not_passed V (suc _) _ _ _ _ sees marked unseen =
+    let both : false ≡ true = sym unseen ∙ ap V marked.0 ∙ sees in cc
+
+sees_more : {V W : View} (mark : ℕ) → V ⊆ W → Sees V mark → Sees W mark
+sees_more zero _ _ = tt
+sees_more (suc access) grows sees = grows.each access sees
+
+sees_itself : (mark : ℕ) (m : Message) (older : List Message)
+    → IsMarked mark m older
+    → Sees m.view mark
+sees_itself zero _ _ _ = tt
+sees_itself (suc _) _ _ marked = marked.1
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  same_write : {name a b mark other : ℕ}
+      → mean (is_at name a mark) ∗ mean (is_at name b other) ⊢ truth ((a ≡ b) × (mark ≡ other))
+  same_write =
+      agree _ _ _ _ _ _
+      ⨾ for_each λ e. give (ap (λ x. number_of (left_of x)) e, ap (λ x. number_of (right_of x)) e)
+
+  seen_out : (name n : ℕ) (V : View)
+      → mean (has_seen name n) at V
+        ⊢ exists λ (z : (mark : ℕ) × Sees V mark). mean (is_at name n z.0)
+  seen_out _ _ _ =
+      at_exists _ _ _
+      ⨾ for_each λ z.
+        at_split _ _ _
+        ⨾ mono (seen_at _ _) (from_view _ (variable_objective _ _ _ _))
+        ⨾ for_each_beside _ _ λ grows. second _ ⨾ choosing _ (z.0, sees_more z.0 grows z.2) itself
+
+  seen_in : (name n mark : ℕ) (V : View)
+      → Sees V mark
+      → mean (is_at name n mark) ⊢ mean (has_seen name n) at V
+  seen_in _ _ mark V sees =
+      add_emp
+      ⨾ mono (at_seen (⊆_refl {V = V})) (to_view V (variable_objective _ _ _ _))
+      ⨾ at_join _ _ _
+      ⨾ at_mono _ (choosing _ (mark, V, sees) itself)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (K : Formula) (it : Counter) (p : Pointer) where
+  abbrev pub news : (found : ℕ) → Formula
+  news found = feither (ftruth (found ≡ it.last)) (baton it ⋆ K)
+
+  mod _ (born : View) where
+    abbrev history : List Message → Assertion
+    history messages = mean (counting K it p born messages)
+
+    unread_objective :
+        (m : Message) (older : List Message) → Objective (mean (unread K it p born m older))
+    unread_objective _ _ = exists_objective λ _.
+        both_objective (variable_objective _ _ _ _)
+          (both_objective (variable_objective _ _ _ _) (at_objective _ _))
+
+    objective : (messages : List Message) → Objective (history messages)
+    unfolding ◌or◌
+    objective [] = exists_objective λ _. emp_objective
+    objective (m ∷ older) = exists_objective λ _.
+        both_objective (variable_objective _ _ _ _)
+          (exists_objective
+            (elim [ true ↦ variable_objective _ _ _ _ | false ↦ unread_objective m older ]))
+
+    abbrev Holds : Message → Type 0
+    Holds m = (n : ℕ) × HoldsContent p n m.bytes
+
+    no_news : {P : Assertion} (n : ℕ) (V : View) → n ≡ it.last → P ⊢ mean (news n) at V
+    no_news _ V e = forget ⨾ to_view V emp_objective ⨾ at_mono _ (give e ⨾ on_left _)
+
+    mod _ (V N : View) (mark : ℕ) (sees : Sees V mark) (found : Message)
+        (older : List Message) where
+      passing : (m : Message) (rest : List Message) (other : ℕ)
+          → other ≡ mark
+          → IsMarked other m (rest ++ found ∷ older)
+          → ¬ (V m.access ≡ false)
+      passing m rest other e = not_passed V other m found rest older (subst (Sees V) (sym e) sees)
+
+      -- The only writer has seen the latest write, so its store follows that.
+      writes : (n : ℕ) (new : Message) (passed : List Message)
+          → AreUnseen V passed
+          → IsWrite p n (suc new.access) new (found ∷ older)
+          → N ⊆ join born new.view
+          → history (passed ++ found ∷ older)
+              ∗ mean (is_at it.writer it.last mark)
+              ∗ mean (baton it)
+              ∗ mean K at N
+            ⇛ history (passed ++ new ∷ found ∷ older) ∗ mean (is_at it.writer n (suc new.access))
+      writes _ _ (m ∷ rest) unseen _ _ = by do
+        begin [ "history", "mine", "_" ]
+        z ← obtain "history" itself
+        e ← learn [ "history", "mine" ] (mono (first _) itself ⨾ same_write)
+        refute [] (give (passing m rest z.1 e.1 z.2.1 unseen.0))
+      writes n new [] _ is_write carried = by do
+        begin [ "history", "mine", "baton", "passed" ]
+        z ← obtain "history" itself
+        have [ "history" ] [ "writer", "reader" ] itself
+        update [ "writer", "mine" ] [ "writer", "mine" ]
+            (reset _ _ _ _ (pair (number n) (number (suc new.access))))
+        cases "reader" itself (do
+          have [ "writer", "reader", "baton", "passed" ] [ "history" ] itself
+          finish [ "history", "mine" ] (
+              mono
+                (choosing _ (n, suc new.access, is_write)
+                  (mono itself (choosing _ (z.0, z.1, N, z.2, carried) itself ⨾ on_right _)))
+                itself))
+        _ ← obtain "reader" itself
+        refute [ "reader", "baton" ] (mono (second _ ⨾ first _) itself ⨾ exclusive _ _ _ _ _)
+
+      -- The reader finds the write that it is at, or the one after.
+      reads : (passed : List Message)
+          → AreUnseen V passed
+          → join born found.view ⊆ N
+          → history (passed ++ found ∷ older) ∗ mean (is_at it.reader it.last mark)
+            ⇛ history (passed ++ found ∷ older)
+              ∗ exists λ (z : (n next : ℕ) × IsWrite p n next found older).
+                mean (is_at it.reader z.0 z.1) ∗ mean (news z.0) at N
+      reads [] _ acquires = by do
+        begin [ "history", "mine" ]
+        z ← obtain "history" itself
+        have [ "history" ] [ "writer", "reader" ] itself
+        let all_read : mean (is_at it.writer z.0 z.1) ∗ mean (is_at it.reader z.0 z.1)
+              ⊢ history (found ∷ older) =
+            choosing _ z (mono itself (on_left _))
+        cases "reader" itself (do
+          e ← learn [ "reader", "mine" ] same_write
+          update [ "reader", "mine" ] [ "reader", "mine" ]
+              (reset _ _ _ _ (pair (number z.0) (number z.1)))
+          have [ "writer", "reader" ] [ "history" ] all_read
+          finish [ "history", "mine" ]
+              (mono itself (choosing _ z (alone ⨾ mono itself (no_news z.0 N e.0)))))
+        y ← obtain "reader" itself
+        have [ "reader" ] [ "reader", "news" ] itself
+        update [ "reader", "mine" ] [ "reader", "mine" ]
+            (reset _ _ _ _ (pair (number z.0) (number z.1)))
+        have [ "writer", "reader" ] [ "history" ] all_read
+        finish [ "history", "mine", "news" ] (
+            mono itself (
+              choosing _ z (
+                mono itself (
+                  mono (to_view N (variable_objective _ _ _ _)) (at_later _ (⊆_trans y.4 acquires))
+                  ⨾ at_join _ _ _
+                  ⨾ at_mono _ (on_right _)))))
+      reads [ m ] unseen _ = by do
+        begin [ "history", "mine" ]
+        z ← obtain "history" itself
+        have [ "history" ] [ "writer", "reader" ] itself
+        cases "reader" itself (do
+          e ← learn [ "reader", "mine" ] same_write
+          refute [] (give (passing m [] z.1 e.1 z.2.1 unseen.0)))
+        y ← obtain "reader" itself
+        e ← learn [ "reader", "mine" ] (mono (first _) itself ⨾ same_write)
+        have [ "writer", "reader" ] [ "history" ] itself
+        finish [ "history", "mine" ] (
+            mono (choosing _ z (mono itself (choosing _ y itself ⨾ on_right _))) (
+              choosing _ (y.0, y.1, y.3) (
+                along (λ (x : ℕ × ℕ). mean (is_at it.reader x.0 x.1)) (λ i. (sym e.0 i, sym e.1 i))
+                ⨾ alone
+                ⨾ mono itself (no_news y.0 N e.0))))
+      reads (m ∷ next ∷ rest) unseen _ = by do
+        begin [ "history", "mine" ]
+        z ← obtain "history" itself
+        have [ "history" ] [ "_", "reader" ] itself
+        cases "reader" itself (do
+          e ← learn [ "reader", "mine" ] same_write
+          refute [] (give (passing m (next ∷ rest) z.1 e.1 z.2.1 unseen.0)))
+        y ← obtain "reader" itself
+        e ← learn [ "reader", "mine" ] (mono (first _) itself ⨾ same_write)
+        refute [] (give (passing next rest y.1 e.1 y.3.1 unseen.1.0))
+
+  pub loading_keeps : (z : Landing p loads)
+      → mean (before_landing (counting K it p) (has_seen it.reader it.last) z)
+        ⇛ mean (after_landing (counting K it p) (λ n. has_seen it.reader n ⋆ news n) z)
+  loading_keeps z = by do
+    begin [ "history", "mine" ]
+    let s = z.step
+    let here = s.position
+    let acquires = s.acquires (sym z.is.reading)
+    have [ "history" ] [ "history" ]
+        (from_view _ (objective z.born z.messages) ⨾ along (history z.born) here.parts)
+    mine ← obtain "mine" (seen_out _ _ _)
+    update [ "history", "mine" ] [ "history", "mine" ] (
+        reads z.born z.view s.view mine.0 mine.1 here.found here.older here.passed here.unseen
+          (join_⊆ (⊆_trans z.since s.grows) acquires))
+    y ← obtain "mine" itself
+    let sees = sees_more y.1 acquires (sees_itself y.1 here.found here.older y.2.1)
+    finish [ "history", "mine" ] (
+        mono
+          (along (history z.born) (sym (after_loading z ∙ here.parts))
+            ⨾ to_view _ (objective z.born _))
+          (choosing _ (y.0, y.2.0) (mono (seen_in _ _ _ _ sees) itself ⨾ at_join _ _ _)))
+
+  pub storing_keeps : (n : ℕ) (z : Landing p (stores n))
+      → mean (before_landing (counting K it p) (has_seen it.writer it.last ⋆ baton it ⋆ K) z)
+        ⇛ mean (after_landing (counting K it p) (λ _. has_seen it.writer n) z)
+  storing_keeps n z = by do
+    begin [ "history", "mine" ]
+    let s = z.step
+    let here = s.position
+    have [ "history" ] [ "history" ]
+        (from_view _ (objective z.born z.messages) ⨾ along (history z.born) here.parts)
+    have [ "mine" ] [ "mine", "baton", "passed" ] (
+        at_split _ _ _
+        ⨾ mono itself (
+            at_split _ _ _ ⨾ mono (from_view _ (variable_objective _ _ _ _)) (at_later _ s.grows)))
+    mine ← obtain "mine" (seen_out _ _ _)
+    let (bytes, holds, is_after) = after_storing z
+    update [ "history", "mine", "baton", "passed" ] [ "history", "mine" ] (
+        writes z.born z.view s.view mine.0 mine.1 here.found here.older n (new_message s bytes)
+          here.passed here.unseen (holds, (refl, s.has_access)) (⊆_right z.born s.view))
+    finish [ "history", "mine" ] (
+        mono (along (history z.born) (sym is_after) ⨾ to_view _ (objective z.born _))
+          (choosing _ z.found (seen_in _ _ _ _ s.has_access)))
+
+  -- The contracts can be met: any word that is owned becomes a counter.
+  pub starts : IsAtomic word_type → (n : ℕ) (σ : Token)
+      → points word_type whole p (a_u32 n)
+          ∗ (mean (is_at it.writer n 0) ∗ mean (is_at it.reader n 0))
+          ∗ alive σ
+        ⇛ mean (shared_by (counting K it p) [] p) ∗ alive σ
+  starts aligned n σ =
+      share_for_good (is_unsigned u32 refl) aligned (counting K it p) p n _ σ λ _ V _ holds _.
+        from_view V (both_objective (variable_objective _ _ _ _) (variable_objective _ _ _ _))
+        ⨾ choosing _ (n, 0, (holds, refl)) (mono itself (on_left _))
+
+  -- So does one whose room is only lent.
+  pub starts_lent : {κ : Lifetime}
+      → IsAtomic word_type
+      → (n : ℕ) (σ : Token)
+      → σ.lifetime ⊑ κ
+      → opened κ (room_for word_type p) σ
+          ∗ emp
+          ∗ points word_type whole p (a_u32 n)
+          ∗ (mean (is_at it.writer n 0) ∗ mean (is_at it.reader n 0))
+        ⇛ mean (shared_by (counting K it p) κ p) ∗ alive σ
+  starts_lent aligned n σ is_within =
+      share_opened (is_unsigned u32 refl) aligned (counting K it p) p n _ emp (room_for word_type p) σ is_within
+        (λ _. first _ ⨾ points_room _ _ _ ⨾ unchanged)
+        λ _ V _ holds _.
+          from_view V (both_objective (variable_objective _ _ _ _) (variable_objective _ _ _ _))
+          ⨾ choosing _ (n, 0, (holds, refl)) (mono itself (on_left _))
+
+  repays_a_mut : ⦃B : HasBuiltins⦄ (δ : ℕ) (x : Model) (last : ℕ)
+      → points word_type whole p (a_u32 last) ∗ tracks δ x ∗ tracks δ x
+        ⊢ upd (mean (freferent (Scalar (Ty.int u32)) δ p))
+  repays_a_mut δ x last = without_world (
+      by do
+        let v = a_u32 last
+        begin [ "word", "tracks" ]
+        update [ "tracks" ] [ "tracks", "_" ] (tracks_set δ x x (scalar_model v))
+        have [ "word" ] [ "word" ] (
+            alone
+            ⨾ mono itself (scalar_in (Ty.int u32) v)
+            ⨾ place_in (scalar_model v) p v (Scalar (Ty.int u32)))
+        finish [ "word", "tracks" ] (choosing _ (scalar_model v) itself))
+
+  -- So does the target of a `&mut u32`, whose lender gets the last value back.
+  pub starts_from_a_mut : ⦃B : HasBuiltins⦄ {κ : Lifetime}
+      → IsAtomic word_type
+      → (n δ : ℕ) (x : Model) (σ : Token)
+      → σ.lifetime ⊑ κ
+      → opened κ (freferent (Scalar (Ty.int u32)) δ p) σ
+          ∗ (tracks δ x ∗ tracks δ x)
+          ∗ points word_type whole p (a_u32 n)
+          ∗ (mean (is_at it.writer n 0) ∗ mean (is_at it.reader n 0))
+        ⇛ mean (shared_by (counting K it p) κ p) ∗ alive σ
+  starts_from_a_mut aligned n δ x σ is_within =
+      share_opened (is_unsigned u32 refl) aligned (counting K it p) p n _ _
+        (freferent (Scalar (Ty.int u32)) δ p) σ is_within (repays_a_mut δ x)
+        λ _ V _ holds _.
+          from_view V (both_objective (variable_objective _ _ _ _) (variable_objective _ _ _ _))
+          ⨾ choosing _ (n, 0, (holds, refl)) (mono itself (on_left _))

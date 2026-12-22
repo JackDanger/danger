@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Forgetting a local that no fact names changes nothing.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use rvalue-Operand as MirOperand, rvalue-Projection as Projection
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Facts use spares
+from Rattle.mir_optimizer.specs.Propagating.Facts use
+    AreUnnamed, Avoids, IsUnnamed, Narrows, claims, facts_of, field_claims, forget, learn,
+    other_than
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, StepsName
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact as Recorded
+from Rattle.mir_optimizer.types use passes-propagate-facts-Fact as Recorded-variants
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Local, Operand, Place, copy, deref, element_of, field_of, further, unaligned
+from RattleLists.Cases use by_test
+from RattleMirOptimizer.Propagate use Fact, Facts, ignores, operand_ignores, place_ignores
+from native.Bool use eqb, eqb-eq-false_iff
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all_if : {A : Type 0} (P : A → Type 0) (first : A) (rest : List A) (test : Bool)
+    → (test ≡ true → P first)
+    → All P rest
+    → All P (cond test (first ∷ rest) rest)
+all_if _ _ _ true own others = (own refl, others)
+all_if _ _ _ false _ others = others
+
+mod _ (x : Local) where
+  ignored : (a : Operand) → IsAllowed (other_than x) a → operand_ignores x a ≡ true
+  ignored (copy y) other = ap not ((eqb-eq-false_iff y x).1 other)
+  ignored _ _ = refl
+
+  ignored_in_steps : (steps : List Projection) (base : Place)
+      → place_ignores x base ≡ true
+      → StepsName (other_than x) steps
+      → place_ignores x (project base steps) ≡ true
+  ignored_in_steps [] _ h _ = h
+  ignored_in_steps (Projection.Element a ∷ rest) base h each =
+      ignored_in_steps rest (element_of base (operand_of a))
+        (ap₂ (λ p q. p && q) h (ignored (operand_of a) each.0.0)) each.1
+  ignored_in_steps (Projection.Further a ∷ rest) base h each =
+      ignored_in_steps rest (further base (operand_of a))
+        (ap₂ (λ p q. p && q) h (ignored (operand_of a) each.0.0)) each.1
+  ignored_in_steps (Projection.Field variant index ∷ rest) base h each =
+      ignored_in_steps rest (field_of base variant index) h each.1
+  ignored_in_steps (Projection.Unaligned ∷ rest) base h each =
+      ignored_in_steps rest (unaligned base) h each.1
+
+  abbrev AllIgnore : List Fact → Type 0
+  AllIgnore = All λ claim. ignores x claim ≡ true
+
+  fields_ignore : (variant index : ℕ) (fields : List MirOperand)
+      → All (IsAllowed (other_than x)) (map operand_of fields)
+      → AllIgnore (field_claims variant index fields)
+  fields_ignore _ _ [] _ = tt
+  fields_ignore variant index (first ∷ rest) h =
+      (ignored (operand_of first) h.0, fields_ignore variant (suc index) rest h.1)
+
+  claims_ignore : (fact : Recorded) → Avoids x fact → AllIgnore (claims fact)
+  claims_ignore Recorded-variants.Unknown _ = tt
+  claims_ignore (Recorded-variants.Storage _) _ = tt
+  claims_ignore (Recorded-variants.Value a) h = (ignored (operand_of a) h, tt)
+  claims_ignore (Recorded-variants.AddressOf place) h =
+      (ignored_in_steps place.steps (deref (operand_of place.pointer) (ty_of place.ty))
+          (ignored (operand_of place.pointer) h.0) h.1,
+        tt)
+  claims_ignore (Recorded-variants.Construct variant fields) h =
+      (refl, (refl, fields_ignore variant 0 fields h))
+  claims_ignore (Recorded-variants.Addr pointer) h = (ignored (copy pointer) h, tt)
+  claims_ignore (Recorded-variants.Scaled number _ _) h = (ignored (operand_of number) h, tt)
+  claims_ignore (Recorded-variants.Further pointer number _ _) h =
+      (ap₂ (λ p q. p && q) (ignored (copy pointer) h.0) (ignored (operand_of number) h.1), tt)
+  claims_ignore (Recorded-variants.Numbers _) _ = (refl, tt)
+  claims_ignore (Recorded-variants.Lanes _) _ = (refl, tt)
+
+  abbrev IsSpared : Local × Fact → Type 0
+  IsSpared it = spares x it ≡ true
+
+  spared_once_forgotten : (facts : Facts) → All IsSpared (forget x facts)
+  spared_once_forgotten [] = tt
+  spared_once_forgotten (first ∷ rest) =
+      all_if IsSpared first (forget x rest) (spares x first) (λ it. it) (spared_once_forgotten rest)
+
+  spared_without : (y : Local) (facts : Facts) → All IsSpared facts → All IsSpared (forget y facts)
+  spared_without _ [] _ = tt
+  spared_without y (first ∷ rest) h =
+      all_if IsSpared first (forget y rest) (spares y first) (λ _. h.0) (spared_without y rest h.1)
+
+  spared_with : (y : Local) (test : Fact → Bool) (list : List Fact) (facts : Facts)
+      → other_than x y
+      → AllIgnore list
+      → All IsSpared facts
+      → All IsSpared (learn y test list facts)
+  spared_with _ _ [] _ _ _ h = h
+  spared_with y test (first ∷ rest) facts other each h =
+      all_if IsSpared (y, first) (learn y test rest facts) (test first)
+        (λ _. ap₂ (λ p q. p && q) (ignored (copy y) other) each.0)
+        (spared_with y test rest facts other each.1 h)
+
+  all_spared : (events : List Event) → IsUnnamed x events → All IsSpared (facts_of events)
+  all_spared [] _ = tt
+  all_spared (last ∷ earlier) h =
+      let before = all_spared earlier in
+      by_test (eqb last.local x)
+        (λ here.
+          let is : last.local ≡ x = grind_qf only here in
+          rw ((h.0 is).0, (h.0 is).1, is) (spared_once_forgotten (facts_of earlier)))
+        λ apart.
+          let other : other_than x last.local = grind_qf only apart in
+          let each = claims_ignore last.fact (h.1 other).0 in
+          let old = before (h.1 other).1 in
+          by_test last.is_assignment
+            (λ is. rw is (
+              spared_with last.local (ignores last.local) (claims last.fact) _ other each
+                (spared_without last.local (facts_of earlier) old)))
+            λ is. rw is (spared_with last.local (λ _. true) (claims last.fact) _ other each old)
+
+  forget_spared : (facts : Facts) → All IsSpared facts → forget x facts ≡ facts
+  forget_spared [] _ = refl
+  forget_spared (first ∷ rest) h =
+      ap (λ test. cond test (first ∷ forget x rest) (forget x rest)) h.0
+      ∙ ap (λ (kept : Facts). first ∷ kept) (forget_spared rest h.1)
+
+  pub nothing_to_forget :
+      (events : List Event) → IsUnnamed x events → forget x (facts_of events) ≡ facts_of events
+  nothing_to_forget events h = forget_spared (facts_of events) (all_spared events h)
+
+-- An entry that is set was set here, or was so before.
+set_entry : (table : List Bool) (y : Local) (value : Bool) (x : Local)
+    → y < length table
+    → get_or (set table y value) x false ≡ true
+    → (y ≡ x → value ≡ true) × (other_than x y → get_or table x false ≡ true)
+set_entry table y value x inside is =
+    (λ same. sym (get_or-set_same table y value false inside) ∙ (rw (← same) at is),
+      λ other. sym (get_or-set-ne table y x value false other) ∙ is)
+
+pub named : (table : List Bool) (y : Local)
+    → y < length table
+    → Narrows table (set table y false) λ x. other_than x y
+named table y inside = record {
+  same = length-set table y false;
+  each = λ x is.
+      let it = set_entry table y false x inside is in
+      let other : other_than x y = λ same. cc only (it.0 same) in (it.1 other, other);
+}
+
+pub narrows_nothing :
+    (table : List Bool) (P : Local → Type 0) → ((x : Local) → P x) → Narrows table table P
+narrows_nothing _ _ always = record { same = refl; each = λ x is. (is, always x) }
+
+pub narrows_twice : {a b c : List Bool} {P Q : Local → Type 0} (R : Local → Type 0)
+    → Narrows a b P
+    → Narrows b c Q
+    → ((x : Local) → P x → Q x → R x)
+    → Narrows a c R
+narrows_twice _ first second both = record {
+  same = second.same ∙ first.same;
+  each = λ x is.
+      let later = second.each x is in
+      let earlier = first.each x later.0 in (earlier.0, both x earlier.1 later.1);
+}
+
+mod _ (count : ℕ) (events : List Event) (last : Event) (old : List Bool)
+    (inside : last.local < count) where
+  pub unnamed_after_push : (new : List Bool) (forgets : Bool)
+      → AreUnnamed count events old
+      → Narrows old new (λ x. Avoids x last.fact)
+      → (forgets ≡ true → (last.is_assignment ≡ true) × (claims last.fact ≡ []))
+      → get_or old last.local false ≡ last.was_unnamed
+      → AreUnnamed count (last ∷ events) (set new last.local forgets)
+  unnamed_after_push new forgets before fewer own kept = record {
+    sized = length-set new last.local forgets ∙ fewer.same ∙ before.sized;
+    each = λ x is.
+        let it =
+          set_entry new last.local forgets x (omega only (inside, fewer.same, before.sized)) is in
+        (λ same. own (it.0 same),
+          λ other. let was = fewer.each x (it.1 other) in (was.1, before.each x was.0));
+    were = (λ is. before.each last.local (kept ∙ is), before.were);
+  }
+
+  pub unnamed_after_pop :
+      AreUnnamed count (last ∷ events) old
+      → AreUnnamed count events (set old last.local last.was_unnamed)
+  unnamed_after_pop before = record {
+    sized = length-set old last.local last.was_unnamed ∙ before.sized;
+    each = λ x is.
+        let it =
+          set_entry old last.local last.was_unnamed x (omega only (inside, before.sized)) is in
+        elim (ℕ_discrete last.local x) [
+          | yes same ↦ subst (λ y. IsUnnamed y events) same (before.were.0 (it.0 same))
+          | no other ↦ ((before.each x (it.1 other)).1 other).1
+        ];
+    were = before.were.1;
+  }

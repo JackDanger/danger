@@ -1,0 +1,72 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The server answers on this machine, over UDP and over TCP.
+
+#![dialect(Rust)]
+
+mod replies;
+
+use replies::replies;
+use std::io::{self, Read, Write};
+use std::net::dns::Resolver;
+use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn serve_datagrams(socket: UdpSocket) -> io::Result<()> {
+    let mut buffer = [0; 512];
+    loop {
+        let (count, client) = socket.recv_from(&mut buffer)?;
+        for reply in replies(&buffer[..count], false) {
+            socket.send_to(&reply, client)?;
+        }
+    }
+}
+
+fn serve_streams(listener: TcpListener) -> io::Result<()> {
+    loop {
+        let (mut stream, _) = listener.accept()?;
+        let mut length = [0; 2];
+        stream.read_exact(&mut length)?;
+        let mut question = vec![0; length[1] as usize];
+        stream.read_exact(&mut question)?;
+        let reply = replies(&question, true).remove(0);
+        stream.write_all(&[0, reply.len() as u8])?;
+        stream.write_all(&reply)?;
+    }
+}
+
+fn main() -> io::Result<()> {
+    let text = b"# a comment\nnameserver ::1\nnameserver bad\ndomain old\n\
+        search a.example b.example. ; no more\noptions ndots:2 timeout:99 x\n";
+    let mut resolver = Resolver::parse(text);
+    print!("{:?} {} ", resolver.servers, resolver.search.len());
+    println!("{} {:?} {}", resolver.dots, resolver.timeout, resolver.attempts);
+    println!("{:?}", Resolver::parse(b"").servers);
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let server = listener.local_addr()?;
+    let socket = UdpSocket::bind(server)?;
+    let closed: SocketAddr = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    thread::spawn(move || serve_datagrams(socket));
+    thread::spawn(move || serve_streams(listener));
+
+    resolver.servers = vec![closed, server];
+    resolver.timeout = Duration::from_millis(200);
+    let long_label = "a".repeat(64);
+    let answered = ["both", "BOTH.", "four.a.b", "short", "short.", "alias", "long", "forged", "loop", "cut"];
+    let searched = ["fails-first", "refused-first", "lost-first", "alone"];
+    for host in answered.into_iter().chain(["failing", "silent.", "a..b", "", &long_label]).chain(searched) {
+        match resolver.look_up(host) {
+            Ok(addresses) => println!("{addresses:?}"),
+            Err(error) => println!("{error}"),
+        }
+    }
+
+    // One server's time is all that a dropped question costs.
+    (resolver.servers, resolver.attempts) = (vec![server, server, server], 5);
+    let start = Instant::now();
+    println!("{:?} {}", resolver.look_up("half")?, start.elapsed() < Duration::from_millis(1500));
+    Ok(())
+}

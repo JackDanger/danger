@@ -1,0 +1,458 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the builder does to open and close a body.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Building use
+    AreDefined, AreReady, CanRead, Condition, Falls, Foresees, GoesOn, Has, Held, IsAtHand,
+    IsClosed, IsExit, IsHeld, IsLater, IsLinked, IsUnderWay, IsUntouched, Keeps, Knows, Lasts,
+    RowsLast, Scene, State, Variable, is_lasting, is_target, no_index, side_of
+from Rattle.specializer_rules.specs.Following use run
+from Rattle.specializer_rules.specs.Open use AreLike, Brings, Drafts, IsLike, IsTargeted, row
+from Rattle.specializer_rules.specs.Shifting use Stops
+pub from Rattle.specializer_rules.specs.Stepping use
+    Always, AreReadyFor, Arrives, Assigned, Awaits, Begins, Computed, Exited, Finds, Gets,
+    HasAssigned, HasFound, Implies, IsLikeAction, IsLikeStore, IsLikeValue, IsOfType, IsVariantOf,
+    Names, Never, Next, NoVariable, Performed, Recalls, Reloads, Sets, Stays, Stopped, Stored
+from RattleDenotation.Context use as_bits, as_bool
+from RattleDenotation.Denotation use Flow, after_iteration, exiting, normally, returning, run_action
+from RattleDenotation.Expressions use Locals, end_storage, update
+from RattleLanguage.Options use any, bind, find, is_some, only_if
+from RattleLanguage.Syntax use Body, Local, Ty, block, exit, loop, store, switch
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, ptr
+from RattleMirOptimizer.Proofs.Hiding.Laws use Either
+from RattleMirOptimizer.Proofs.Hiding.Relation use KnowsPointer, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Code use Instruction, Listing, Op, Span, Store, slice
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use AreAmong, Closes, Frame, Ready, also, at
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, set, take
+from std.Bool use cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Blocks
+
+abbrev pub lasting : Scene → State → (mark number : ℕ) → Option Variable
+lasting scene last mark number = bind (get_elem? last.variables number) λ (entry : Variable).
+    only_if
+      (not (eqb entry.value no_index)
+        && not (any (eqb number) (drop mark last.trail))
+        && (leb last.floor entry.since || is_some (scene.kept number)))
+      entry
+
+abbrev pub AreWritten : Listing → Ready → Type 0
+AreWritten out ready =
+    (value : ℕ) → ready value ≡ true → (value < length out) × (is_lasting (row out value).op ≡ true)
+
+-- The block was opened at `start`, and its body ends at `last`.
+abbrev pub in_block :
+    (scene : Scene) (start last : State) (ready there : Ready) (Here Lands : Condition scene.Index)
+    → Scene
+in_block scene start last ready there Here Lands = record scene {
+  around = (length start.out, there) ∷ scene.around;
+  before = ready;
+  from = suc (length start.out);
+  mark = length start.trail;
+  kept = lasting scene last (length start.trail);
+  Before = Falls scene start ready Here;
+  Lands = λ target i now l left.
+      cond (eqb target (length start.out)) (Lands i now l left) (scene.Lands target i now l left);
+}
+
+abbrev pub Closed : Scene → (old new : State) (position : ℕ) → Type 1
+Closed scene old new position =
+    (start : State) (ready there inside : Ready) (Here Lands Inside : Condition scene.Index)
+    → IsUnderWay scene start ready Here × (start.is_reachable ≡ true) × Unit {1}
+    → (position ≡ length start.out)
+      × ((row old.out position).a ≡ length start.trail)
+      × (old.floor ≡ start.floor)
+      × Lasts start old
+      × AreLike (λ target. target) start.out old.out 0 position
+    → AreAmong ready there
+      × IsClosed scene.world.frame there
+      × (IsTargeted old.out position → AreWritten old.out there)
+    → IsUnderWay (in_block scene start old ready there Here Lands) old inside Inside
+    → (old.is_reachable ≡ true
+        → AreAmong there inside
+          × Implies (Falls (in_block scene start old ready there Here Lands) old inside Inside)
+              Lands)
+    → (it : GoesOn scene start new ready Lands) × (new.is_reachable ≡ true
+        → AreAmong there it.more × ((old.is_reachable ≡ true) ⊎ IsTargeted old.out position))
+
+-- ## Rows that change nothing else
+
+abbrev pub with_row : State → Instruction → State
+with_row state it = record state { out = state.out ++ [ it ] }
+
+abbrev pub unknown : Held
+unknown = record { storage = no_index; value = no_index; variant = no_index }
+
+abbrev pub marker : Op → (c : ℕ) → Instruction
+marker op c = record { op = op; ty = 0; a = 0; b = 0; c = c; folds = false }
+
+abbrev pub opener : Op → (ty mark : ℕ) → Instruction
+opener op ty mark = record { op = op; ty = ty; a = mark; b = no_index; c = 0; folds = false }
+
+abbrev pub without : (number : ℕ) → List Variable → List Variable
+without number variables = elim (get_elem? variables number) [
+  | some entry ↦ set variables number (record entry { value = no_index })
+  | none ↦ variables
+]
+
+abbrev pub forgotten : List ℕ → List Variable → List Variable
+forgotten [] variables = variables
+forgotten (number ∷ rest) variables = forgotten rest (without number variables)
+
+abbrev pub since_mark : State → (mark : ℕ) → State
+since_mark state mark = record state {
+  variables = forgotten (drop mark state.trail) state.variables;
+  trail = take mark state.trail;
+}
+
+-- ## Exits
+
+abbrev pub exit_row : (next target : ℕ) → Instruction
+exit_row next target = record { op = Op.exit; ty = 0; a = 0; b = next; c = target; folds = false }
+
+abbrev pub holder_for : Listing → (position target : ℕ) → ℕ
+holder_for out position target =
+    let head = (row out target).b in cond (not (eqb head no_index) && ltb position head) head target
+
+abbrev pub linked : Listing → (position target : ℕ) → Listing
+linked out position target =
+    let holder = holder_for out position target in
+    let first = set out position (exit_row (row out holder).b target) in
+    set first holder (record (row first holder) { b = position })
+
+abbrev pub renaming : (old new : ℕ) → ℕ → ℕ
+renaming old new target = cond (eqb target old) new target
+
+-- The block is gone, and all its exits but those `left` go to the target.
+pub record Retargets (old new : Listing) (gone target : ℕ) (left : List ℕ) : Type 0 where
+  pub same_length : length new ≡ length old
+  pub dropped : row new gone ≡ marker Op.nothing 0
+  pub like : (position : ℕ)
+      → ¬ (position ≡ gone)
+      → ¬ (IsIn position left)
+      → IsLike (renaming gone target) (row old position) (row new position)
+  pub rows : RowsLast old new
+  pub blocks : (position : ℕ)
+      → ¬ (position ≡ gone)
+      → (row old position).op ≡ Op.block
+      → row new position ≡ record (row old position) { b = (row new position).b }
+  pub waiting : (position : ℕ)
+      → IsIn position left
+      → (row new position ≡ row old position) × IsExit old position gone
+  pub chains : (other : ℕ) → is_target (row new other).op ≡ true → IsLinked new other
+
+-- ## Loops
+
+-- Inside a loop, a turn ends `normally`, and what follows the loop ends as one of these.
+abbrev pub outside : Flow → Flow
+outside (normally l) = exiting 0 l
+outside (exiting depth l) = exiting (suc depth) l
+outside (returning value) = returning value
+
+abbrev pub turn_of : Flow → Locals ⊎ Flow
+turn_of (normally l) = inl l
+turn_of (exiting zero l) = inr (normally l)
+turn_of (exiting (suc depth) l) = inr (exiting depth l)
+turn_of (returning value) = inr (returning value)
+
+abbrev pub round : (rest : Flow → Code Flow) → Flow → Code Flow
+round rest flow = elim (after_iteration flow) [
+  | inl m ↦ pure (normally m)
+  | inr left ↦ rest left >>= λ last. pure (outside last)
+]
+
+abbrev pub Leaving : (Code Flow → Type 0) → Code Flow → Type 0
+Leaving P left = (rest : Code Flow) × (left ≡ (rest >>= λ last. pure (outside last))) × P rest
+
+mod _ (scene : Scene) (next : Next scene.Index) where
+  abbrev pub GoesRound : Condition (scene.Index × next.Ghost)
+  GoesRound (i, g) now l left = (m : Locals) × (left ≡ pure (normally m)) × next.Before i g now l m
+
+  abbrev pub StartsTurn : Body → Condition (scene.Index × next.Ghost)
+  StartsTurn body (i, g) now l left =
+      (m : Locals) × next.Before i g now l m
+      × (left ≡ (run next.side body m >>= round (next.rest i g)))
+
+  -- The loop's row follows `start`. Its body is written from `opened` to `last`.
+  mod _ (body : Body) (start opened last : State) (ready : Ready) where
+    abbrev pub IsAtHead : Secrets → Locals → Type 0
+    IsAtHead now l =
+        Knows scene.world l opened ready now
+        × Keeps (record scene { kept = lasting scene last (length start.trail) }) l
+
+    abbrev pub in_loop : Scene
+    in_loop = record {
+      setting = scene.setting;
+      Index = scene.Index × next.Ghost;
+      Last = λ it now u v.
+          Either (λ later l m. IsAtHead later l × next.Before it.0 it.1 later l m) (scene.Last it.0)
+            now (turn_of u) (turn_of v);
+      world = scene.world;
+      around = (length start.out, ready) ∷ scene.around;
+      before = ready;
+      from = suc (length start.out);
+      mark = length start.trail;
+      kept = lasting scene last (length start.trail);
+      Before = λ it now l left. IsAtHead now l × StartsTurn body it now l left;
+      Lands = λ target it now l left.
+          cond (eqb target (length start.out)) (GoesRound it now l left)
+            (Leaving (scene.Lands target it.0 now l) left);
+      Returns = λ it now value. Leaving (scene.Returns it.0 now value);
+    }
+
+pub record OpensLoop (start opened : State) : Type 0 where
+  pub out : opened.out ≡ start.out ++ [ opener Op.loop 0 0 ]
+  pub same : (opened.variables ≡ start.variables) × (opened.trail ≡ start.trail)
+  pub floor : start.floor ≤ opened.floor
+  pub is_reachable : opened.is_reachable ≡ true
+  pub held : opened.held ≡ unknown
+
+pub record ClosesLoop (last closed : State) (position : ℕ) : Type 0 where
+  pub out : closed.out ≡ last.out ++ [ marker Op.end_loop position ]
+  pub same : (closed.variables ≡ last.variables) × (closed.trail ≡ last.trail)
+  pub is_over : closed.is_reachable ≡ false
+
+-- What was known at the head is still untouched.
+abbrev pub StaysKnown : (opened last : State) → Type 0
+StaysKnown opened last =
+    (number : ℕ) (entry : Variable)
+    → get_elem? opened.variables number ≡ some entry
+    → ¬ (entry.value ≡ no_index)
+    → opened.floor ≤ entry.since
+    → IsUntouched last (length opened.trail) number entry
+
+-- ## Storage
+
+mod _ (scene : Scene) (ty : Ty) where
+  abbrev pub freeing : Pointer → Code Flow → Code Flow
+  freeing pointer rest =
+      run_action (end_storage scene.world.frame.context ty (ptr pointer)) >>= λ _. rest
+
+  abbrev pub Frees : Pointer → (Code Flow → Type 0) → Code Flow → Type 0
+  Frees pointer P left = (rest : Code Flow) × (left ≡ freeing pointer rest) × P rest
+
+  mod _ (next : Next scene.Index) (target : Local) (body : Body) (start : State)
+      (ready : Ready) where
+    abbrev pub Entered : Condition (scene.Index × Pointer)
+    Entered (i, pointer) now l left =
+        (g : next.Ghost) × (earlier : Secrets) × (first : Locals) × (m : Locals) × next.Before i g
+          earlier first m
+        × IsLater scene.world ready NoVariable earlier first now l
+        × KnowsPointer now.known pointer
+        × Fits next.side.context next.side.types target (ptr pointer)
+        × Has scene.world l (length start.out) (ptr pointer)
+        × (left ≡ (
+            run next.side body (update m target (ptr pointer)) >>= λ flow.
+            freeing pointer (next.rest i g flow)))
+
+    abbrev pub in_storage : Scene
+    in_storage = record {
+      setting = scene.setting;
+      Index = scene.Index × Pointer;
+      Last = λ it. scene.Last it.0;
+      world = scene.world;
+      around = scene.around;
+      before = also (length start.out) ready;
+      from = suc (length start.out);
+      mark = scene.mark;
+      kept = scene.kept;
+      Before = λ it now l left.
+          Knows scene.world l start (also (length start.out) ready) now
+          × Keeps scene l
+          × Entered it now l left;
+      Lands = λ target it now l. Frees it.1 (scene.Lands target it.0 now l);
+      Returns = λ it now value. Frees it.1 (scene.Returns it.0 now value);
+    }
+
+-- ## Switches
+
+abbrev pub arm_of : Store → (first count key : ℕ) → ℕ
+arm_of all first (suc (suc count)) key = elim (get_elem? all.arms first) [
+  | some keys ↦
+      cond (is_some (find (eqb key) (slice all.keys keys.start keys.len))) 0
+        (suc (arm_of all (suc first) (suc count) key))
+  | none ↦ 0
+]
+arm_of _ _ _ _ = 0
+
+abbrev pub key_of : (first : ℕ) → Value → Option ℕ
+key_of zero x = bind (as_bool x) λ holds. some (cond holds 1 0)
+key_of (suc _) x = as_bits x
+
+pub record HasArms (all : Store) (first count : ℕ) : Type 0 where
+  pub counted : (0 < count) × (first ≡ 0 → count ≡ 2)
+  pub listed : (index : ℕ)
+      → index < count
+      → (keys : Span) × (get_elem? all.arms (first + index) ≡ some keys)
+        × (keys.start + keys.len ≤ length all.keys ⊎ (suc index ≡ count))
+        × (suc index ≡ count → keys.len ≡ 0)
+
+pub record Fork (scene : Scene) : Type 1 where
+  pub start : State  -- before the switch's row
+  pub closed : State  -- after its end
+  pub ready : Ready
+  pub after : Ready
+  pub Here : Condition scene.Index
+  pub Joins : Condition scene.Index
+  pub test : ℕ
+  pub first : ℕ
+  pub count : ℕ
+
+abbrev pub joined : Option Held → State → Option Held
+joined after state =
+    cond state.is_reachable
+      (some (elim after [
+        | some other ↦
+            cond
+              (eqb other.storage state.held.storage
+                && eqb other.value state.held.value
+                && eqb other.variant state.held.variant)
+              state.held unknown
+        | none ↦ state.held
+      ]))
+      after
+
+mod _ (scene : Scene) (fork : Fork scene) where
+  abbrev frame : Frame
+  frame = scene.world.frame
+
+  abbrev position : ℕ
+  position = length fork.start.out
+
+  abbrev pub Takes : (index : ℕ) → Condition scene.Index
+  Takes index i now l left =
+      fork.Here i now l left
+      × (x : Value) × (key : ℕ) × Has scene.world l fork.test x
+      × (key_of fork.first x ≡ some key)
+      × (arm_of frame.store fork.first fork.count key ≡ index)
+
+  -- The arm's `Case` is at `case`.
+  abbrev pub in_arm : (case index : ℕ) → Scene
+  in_arm case index = record scene {
+    before = fork.ready;
+    from = suc case;
+    mark = length fork.start.trail;
+    kept = lasting scene fork.closed (length fork.start.trail);
+    Before = Falls scene fork.start fork.ready (Takes index);
+  }
+
+  pub record CanFork : Type 1 where
+    pub under_way : IsUnderWay scene fork.start fork.ready fork.Here
+    pub is_reachable : fork.start.is_reachable ≡ true
+    pub has_test : IsAtHand frame fork.ready fork.test
+    pub has_key : Always scene fork.start fork.start fork.ready fork.Here λ l.
+        (x : Value) × (key : ℕ) × Has scene.world l fork.test x × (key_of fork.first x ≡ some key)
+    pub has_arms : HasArms frame.store fork.first fork.count
+    pub after : AreAmong fork.ready fork.after
+    pub floor : fork.closed.floor ≡ fork.start.floor
+
+  abbrev pub AfterArm :
+      Listing → Option Held → (lands : Ready) → scene.Index → Relation Flow (Code Flow)
+  AfterArm _ after lands i now (normally l) left =
+      (held : Held) × (after ≡ some held)
+      × (¬ (held.storage ≡ no_index) → IsHeld scene.world l held now)
+      × AreDefined scene.world l lands
+      × Keeps (in_arm 0 0) l
+      × fork.Joins i now l left
+  AfterArm out _ _ i now (exiting depth l) left =
+      (target : ℕ) × (there : Ready) × (get_elem? scene.around depth ≡ some (target, there))
+      × IsTargeted out target
+      × AreDefined scene.world l there
+      × Keeps (in_arm 0 0) l
+      × scene.Lands target i now l left
+  AfterArm _ _ _ i now (returning value) left = scene.Returns i now value left
+
+  pub data AreDrafted (out : Listing) (lands : Ready) : (next : ℕ) → List Body → Type 0 where
+    no_arm : AreDrafted out lands (suc position) []
+    one_more : {case next : ℕ} (bodies : List Body) (body : Body)
+        → AreDrafted out lands case bodies
+        → Closes frame Op.case position case
+        → Drafts frame out scene.around fork.ready (suc case) next body lands
+        → AreDrafted out lands next (bodies ++ [ body ])
+
+  -- `done` arms are written, and the next row is a `Case` or the end.
+  pub record IsSwitching (done : ℕ) (after : Option Held) (state : State) : Type 1 where
+    pub can_fork : CanFork
+    pub bodies : List Body
+    pub counted : length bodies ≡ done
+    pub lands : Ready  -- ready at the end of each arm that has one
+    pub drafted : AreDrafted state.out lands (length state.out) bodies
+    pub brings : (index : ℕ) (body : Body) (i : scene.Index)
+        → get_elem? bodies index ≡ some body
+        → Brings scene.setting
+            (scene.Last i)
+            (side_of frame)
+            ((in_arm 0 index).Before i)
+            body
+            (AfterArm state.out after lands i)
+    pub stop : after ≡ none → (body : Body) → IsIn body bodies → Stops body
+    pub held : (it : Held)
+        → after ≡ some it
+        → ¬ (it.storage ≡ no_index)
+        → (it.storage < 2 ^ 31)
+          × CanRead frame lands it.storage
+          × IsAtHand frame lands it.value
+          × ((at frame it.storage).op ≡ Op.storage)
+    pub landing :
+        ¬ (after ≡ none)
+        → AreAmong fork.after lands × IsClosed frame lands × AreWritten state.out lands
+    pub are_ready : AreReady frame (record state { is_reachable = false }) fork.ready
+    pub lasts : Lasts fork.start state
+    pub earlier : AreLike (λ target. target) fork.start.out state.out 0 position
+    pub has_row :
+        get_elem? state.out position
+        ≡ some (record {
+          op = Op.switch;
+          ty = 0;
+          a = fork.test;
+          b = fork.count;
+          c = fork.first;
+          folds = false;
+        })
+    pub marked : length fork.start.trail ≤ length state.trail
+    pub floor : state.floor ≡ fork.start.floor
+
+abbrev pub ArmOpened : Scene → (old new : State) (position mark count : ℕ) (before : Held) → Type 1
+ArmOpened scene old new position mark count before =
+    (fork : Fork scene) (after : Option Held)
+    → IsSwitching scene fork count after old
+    → (position ≡ length fork.start.out)
+      × (mark ≡ length fork.start.trail)
+      × (before ≡ fork.start.held)
+      × (count < fork.count)
+    → Foresees (in_arm scene fork (length old.out) count) new
+    → IsUnderWay (in_arm scene fork (length old.out) count) new fork.ready (Takes scene fork count)
+
+abbrev pub SwitchClosed : Scene → (old new : State) (position mark : ℕ) → Option Held → Type 1
+SwitchClosed scene old new position mark after =
+    (fork : Fork scene)
+    → IsSwitching scene fork fork.count after old
+    → (position ≡ length fork.start.out) × (mark ≡ length fork.start.trail) × (fork.closed ≡ new)
+    → (it : GoesOn scene fork.start new fork.ready fork.Joins) × (new.is_reachable ≡ true
+        → AreAmong fork.after it.more)
+
+-- The value's variant takes this arm.
+abbrev pub Narrowed : Scene → (old new : State) (value first count index : ℕ) → Type 1
+Narrowed scene old new value first count index =
+    (ready : Ready) (Here : Condition scene.Index)
+    → Begins scene old new ready Here
+    → HasArms scene.world.frame.store first count × (index < count)
+    → Always scene old new ready Here (λ l.
+      (own : Concrete) × (variant : ℕ) × (fields : Values) × Has scene.world l value
+        (aggregate own variant fields)
+      × (arm_of scene.world.frame.store first count variant ≡ index))
+    → IsUnderWay scene new ready Here

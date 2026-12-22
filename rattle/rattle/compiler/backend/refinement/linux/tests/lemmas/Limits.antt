@@ -1,0 +1,171 @@
+-- What a limit on `main` rules out of an executable.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.linux.specs.Claim use KeepsClaim, MeetsClaim, ShowsOnly
+from Rattle.linux.specs.Executable use IsCallFor, NeedsCall, snapshot
+from Rattle.linux.specs.Lemmas.Limit use IsLimited, MayDo, needs_only
+from Rattle.linux.specs.Lemmas.Placement use usually_runs_well
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, elf_with, host_exists, in_world, later, later_is_reached, launch, loaded, plain_host,
+    proceed, starts
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, when_loaded
+from RattleBehavior.Behavior use Ledger, Snapshot, Source, crashed, exited, overflowed, panicked
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehaviorTests.OneCall use never_hangs
+from RattleDenotation.Operations use Builtin, on_world, plain, spawn, system_call, wait
+from RattleDenotation.Platform use Event, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Limit use IsRequestable, RequestsOnly
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use from_list
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Syntax use FunctionId, u32, u64
+from RattleLanguage.Value use Pointer, int, ptr
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls
+from X86.Init use ◌∈◌
+from X86User.Abi.Elf use File
+from X86User.Abi.Sysno use Sysno
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, false≢true, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_call : (name : String) → Builtin → Bool
+is_call wanted (system_call name _) = is_named wanted name
+is_call _ _ = false
+
+abbrev IsCall : (name : String) → Builtin → Type 0
+IsCall name operation = is_call name operation ≡ true
+
+-- ## Two files
+
+abbrev soon : Machine → Snapshot
+soon first = snapshot (later (in_world first) 40)
+
+-- read(0, rsp, 2), which gets no reply.
+abbrev reader : File
+reader = elf_with [ 0x48, 0x89, 0xe6, 0xb2, 2, 0x0f, 0x05 ]
+
+abbrev one_request : List Event
+one_request = [ requested 0 (record { name = "read"; arguments = [ 0, 2 ]; sent = [] }) ]
+
+abbrev HasAsked : Snapshot → Type 0
+HasAsked seen = seen.trace ≡ one_request
+
+does_ask : WhenLoaded (loaded reader) λ first. HasAsked (soon first)
+unfolding x86_user-specs-Proofs-Unfold-all proceed call_table
+does_ask = refl
+
+abbrev just_panics : File
+just_panics = elf_with [ 0x0f, 0x0b ]  -- ud2
+
+abbrev HasPanicked : Snapshot → Type 0
+HasPanicked seen = seen.status ≡ panicked
+
+does_panic : WhenLoaded (loaded just_panics) λ first. HasPanicked (soon first)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+does_panic = refl
+
+-- ## What a limit rules out, whatever else the claim allows
+
+mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) (claim : Claim {0, 0})
+    (is_plain : config.uses_avx512 ≡ false) where
+  abbrev OnlyWrites : File → Type 0
+  OnlyWrites = MeetsClaim config program main λ _. record claim { limit = some (IsCall "write") }
+
+  what_shows : (file : File) (Holds : Snapshot → Type 0)
+      → WhenLoaded (loaded file) (λ first. Holds (soon first))
+      → OnlyWrites file
+      → (seen : Snapshot) × Holds seen × ShowsOnly (some (IsCall "write")) seen
+  what_shows file Holds ran meets =
+      let (first, found, holds) = when_loaded (loaded file) (λ first. Holds (soon first)) ran in
+      let runs = usually_runs_well (
+        meets.runs plain_host launch never_hangs (in_world first) (host_exists is_plain)
+          (starts never_hangs first file found)) in
+      (soon first, holds, (runs.keeps _ (later_is_reached never_hangs (in_world first) 40)).limit)
+
+  an_unanswered_read_is_refused : ¬ (OnlyWrites reader)
+  an_unanswered_read_is_refused meets =
+      let (_, asked, within) = what_shows reader HasAsked does_ask meets in
+      ∥∥₁_elim (within (is_call "write") λ _ it. it).0 ⊥_prop
+        λ each. false≢true (subst (RequestsOnly linux_calls (IsCall "write")) asked each).0.allowed
+
+  a_panic_is_refused : ¬ (OnlyWrites just_panics)
+  a_panic_is_refused meets =
+      let (_, panics, within) = what_shows just_panics HasPanicked does_panic meets in
+      false≢true ((within (is_call "write") λ _ it. it).1 panics)
+
+-- ## What it allows
+
+no_limit_adds_nothing : (claim : Claim {0, 0}) (seen : Snapshot)
+    → ¬ (seen.status ≡ crashed)
+    → (seen.status ≡ panicked → claim.may_panic ≡ true)
+    → ∥ claim.always seen.trace ∥₁
+    → ((code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁)
+    → KeepsClaim (record claim { limit = none }) seen
+no_limit_adds_nothing _ _ runs panics always ensures = record {
+  has_not_crashed = runs;
+  may_panic = panics;
+  always = always;
+  ensures = ensures;
+  limit = tt;
+}
+
+-- Any program may run out of stack.
+a_read_and_an_overflow : (buffer : Pointer) (ledger : Ledger)
+    → ShowsOnly
+        (some (IsCall "read"))
+        (record { status = overflowed; trace = one_request; ledger = ledger })
+unfolding call_table
+a_read_and_an_overflow buffer _ = λ _ passes.
+    (∣ (record {
+      operands = [ int u32 (pos 0), ptr buffer, int u64 (pos 2) ];
+      allowed = passes _ refl;
+      row = _;
+      listed = refl;
+      header = from_list [];
+      list = from_list [];
+      footprint = _;
+      has_footprint = refl;
+      arguments = refl;
+    },
+        tt) ∣₁,
+      λ never. absurd (cc only never))
+
+-- ## A filter
+
+abbrev LacksRead : List Sysno → Type 0
+LacksRead [] = Unit
+LacksRead (Sysno.read ∷ _) = ⊥
+LacksRead (_ ∷ rest) = LacksRead rest
+
+not_listed : (calls : List Sysno) → Sysno.read ∈ calls → ¬ (LacksRead calls)
+not_listed _ ◌∈◌.head never = never
+not_listed (Sysno.read ∷ _) (◌∈◌.tail _) never = never
+not_listed (_ ∷ rest) (◌∈◌.tail member) lacks = not_listed rest member lacks
+
+mod _ {source : Source} (limited : IsLimited source (IsCall "write")) where
+  nothing_reads :
+      (operation : Builtin) → MayDo limited operation → ¬ (IsCallFor operation Sysno.read [])
+  unfolding x86_user-specs-Proofs-Unfold-all call_table
+  nothing_reads (system_call name _) may named = ∥∥₁_elim may ⊥_prop λ (it, same, asked).
+      let Named = λ (name : String).
+        IsRequestable source.program.system_calls (IsCall "write") (record it { name = name }) in
+      false≢true (subst Named (same ∙ sym (some-injective "read" name named.0)) asked).allowed
+  nothing_reads (on_world (wait _ _ true)) _ member = not_listed _ member tt
+  nothing_reads (spawn _ _) _ member = not_listed _ member tt
+  nothing_reads _ _ never = grind_qf only never
+
+  read_may_be_banned : ¬ (NeedsCall source Sysno.read [])
+  read_may_be_banned needed = elim (needs_only limited _ _ needed) [
+    | inl (inl member) ↦ not_listed _ member tt
+    | inl (inr probes) ↦ cc only probes.0
+    | inr (operation, may, is_for) ↦ nothing_reads operation may is_for
+  ]

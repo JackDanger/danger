@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for simplifying one expression.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.mir.specs.Meaning use operand_of, project
+from Rattle.mir.types use rvalue-Operand as MirOperand, rvalue-Projection as Projection
+from Rattle.mir_optimizer.specs.Lemmas.Lists use mapped_at
+from Rattle.mir_optimizer.specs.Propagating.Facts use
+    Among, KnowsOf, claims, facts_of, field_claims, place_at
+from Rattle.mir_optimizer.specs.Propagating.Folding use Folds, word_width
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use
+    Becomes, Finds, IsWord, Justifies, Knowledge, Stands
+from Rattle.mir_optimizer.specs.Terms use OpensWith
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use PlaceIn
+from Rattle.mir_optimizer.specs.Traversal.Writing use Writes
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact as Recorded
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsPlaceBuf use PlaceBuf
+from Rattle.mir_optimizer.types use
+    passes-propagate-facts-Fact as Recorded-variants, writer-Writer as Writer
+from RattleDenotation.Context use
+    Action, Context, concrete, gives, performs, type_layout, usize_value, with_layout
+from RattleDenotation.Expressions use Locals, scalar_value
+use RattleDenotation.Operations
+from RattleIntegers.Integer use difference, pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use All, bind_found
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Rvalue, Ty, address_of, assign, construct, copy, deref, field_of, skip,
+    type_overflow, u32, u64, usize, ◌⨾◌
+from RattleLanguage.Target use Target, bits32, bits64, unsigned_word
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, fits, width
+from RattleLemmas.Options use IfSome
+from RattleMirOptimizer.Operands use RvalueBy
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_constant, word_of
+from RattleMirOptimizer.Proofs.Locals.Simulation use Gives
+from RattleMirOptimizer.Propagate use
+    Composed, Fact, Facts, FoldsTo, Knows, Simplifies, Yields, first_element_of, first_field_of,
+    folded, has_count, yields_count, yields_field, yields_pointer, yields_variant
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, length-map, set
+from std.Bool use cond, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub if_some : {A : Type 0} (found : Maybe A) (P Q : A → Type 0)
+    → IfSome found P
+    → ((a : A) → P a → Q a)
+    → IfSome found Q
+if_some None _ _ _ _ = tt
+if_some (Some a) _ _ holds each = each a holds
+
+mod _ {A : Type 0} where
+  pub item_or : (default item : A) (items : List A) (index : ℕ)
+      → get_elem? items index ≡ Some item
+      → get_or items index default ≡ item
+  item_or _ _ [] _ found = absurd (grind_qf only found)
+  item_or _ _ (_ ∷ _) zero found = cc only found
+  item_or default item (_ ∷ rest) (suc index) found = item_or default item rest index found
+
+  pub after_set : (default item : A) (items : List A) (index other : ℕ)
+      → index < length items
+      → get_or (set items index item) other default
+        ≡ cond (eqb other index) item (get_or items other default)
+  after_set _ _ [] _ _ h = absurd (omega only h)
+  after_set _ _ (_ ∷ _) zero zero _ = refl
+  after_set _ _ (_ ∷ _) zero (suc _) _ = grind_qf
+  after_set _ _ (_ ∷ _) (suc _) zero _ = grind_qf
+  after_set default item (_ ∷ rest) (suc index) (suc other) h =
+      grind_qf only (after_set default item rest index other (omega only h))
+
+  pub drop_one : (items : List A) (index : ℕ) (found : Maybe A)
+      → get_elem? items index ≡ found
+      → drop index items
+        ≡ elim found as (λ _. List A) [ Some item ↦ item ∷ drop (suc index) items | None ↦ [] ]
+  drop_one items index _ same = subst (Goal items index) same (by_position items index)
+    where
+      Goal : List A → ℕ → Maybe A → Type 0
+      Goal list position found =
+          drop position list
+          ≡ elim found as (λ _. List A) [ Some item ↦ item ∷ drop (suc position) list | None ↦ [] ]
+
+      by_position : (list : List A) (position : ℕ) → Goal list position (get_elem? list position)
+      by_position [] zero = refl
+      by_position [] (suc _) = refl
+      by_position (_ ∷ _) zero = refl
+      by_position (_ ∷ rest) (suc position) = by_position rest position
+
+pub project_joined : (more steps : List Projection) (place : Place)
+    → project place (steps ++ more) ≡ project (project place steps) more
+project_joined _ [] _ = refl
+project_joined more (Projection.Field _ _ ∷ rest) _ = project_joined more rest _
+project_joined more (Projection.Element _ ∷ rest) _ = project_joined more rest _
+project_joined more (Projection.Further _ ∷ rest) _ = project_joined more rest _
+project_joined more (Projection.Unaligned ∷ rest) _ = project_joined more rest _
+
+mod _ {c : Context} (k : Knowledge) where
+  pub becomes_by : {e f g : Rvalue}
+      → RvalueBy (Stands k) e f
+      → Simplifies c (facts_of k.facts) f g
+      → Becomes c k e g
+  becomes_by {f} replaced simplified = record {
+    middle = f;
+    replaced = replaced;
+    simplified = λ _. simplified;
+  }
+
+  pub claims_nothing : {e : Rvalue} → Justifies c k e Recorded-variants.Unknown
+  claims_nothing = record { each = λ _ h. absurd h }
+
+  pub claims_one : {e : Rvalue} {claim : Fact} (fact : Recorded)
+      → claims fact ≡ [ claim ]
+      → Yields c (facts_of k.facts) e claim
+      → Justifies c k e fact
+  claims_one {e} _ is_one yields = record {
+    each = λ other h. elim (subst (Among other) is_one h) [
+      | inl same ↦ subst (Yields c (facts_of k.facts) e) same yields
+      | inr it ↦ absurd it
+    ];
+  }
+
+  pub claims_place : (place : PlaceBuf) {fact : Recorded}
+      → fact ≡ Recorded-variants.AddressOf place
+      → Justifies c k (address_of (place_at place)) fact
+  claims_place place same = claims_one _ (ap claims same) (yields_pointer (place_at place))
+
+  pub claims_fields : (ty : Ty) (variant : ℕ) (fields : List MirOperand)
+      → Justifies c k
+          (construct ty variant (map operand_of fields))
+          (Recorded-variants.Construct variant fields)
+  claims_fields ty variant fields = record {
+    each = λ claim. elim [
+      | inl same ↦ subst Known same (yields_variant ty variant _)
+      | inr (inl same) ↦
+          subst Known (ap has_count (length-map fields operand_of) ∙ same)
+            (yields_count ty variant _)
+      | inr (inr h) ↦
+          by_position claim fields 0
+            (λ offset index same.
+              let it : index ≡ offset = omega only same in ap (get_elem? fields) it)
+            h
+    ];
+  }
+    where
+      Known : Fact → Type 0
+      Known = Yields c (facts_of k.facts) (construct ty variant (map operand_of fields))
+
+      by_position : (claim : Fact) (rest : List MirOperand) (first : ℕ)
+          → ((offset index : ℕ)
+              → first + offset ≡ index
+              → get_elem? fields index ≡ get_elem? rest offset)
+          → Among claim (field_claims variant first rest)
+          → Known claim
+      by_position _ [] _ _ h = absurd h
+      by_position _ (field ∷ _) first found (inl same) = subst Known same (
+          yields_field ty variant first _ (operand_of field)
+            (mapped_at operand_of fields first (found 0 first omega)))
+      by_position claim (_ ∷ rest) first found (inr h) =
+          by_position claim rest (suc first)
+            (λ offset index same. found (suc offset) index (omega only same)) h
+
+pub finds_folded : (c : Context) (k : Knowledge) {e f : Rvalue}
+    → RvalueBy (Stands k) e f
+    → (result : Maybe MirOperand) → (word_width c ≡ 64 → Folds c f result)
+    → Finds c k e result
+finds_folded _ _ _ None _ = tt
+finds_folded _ _ {f} replaced (Some a) folds = record {
+  middle = f;
+  replaced = replaced;
+  simplified = λ word. folded f (operand_of a) (folds word);
+}
+
+fits_a_word : (target : Target) (number : ℕ)
+    → number < cond (eqb (width (unsigned_word target)) 64) (2 ^ 64) (2 ^ 32)
+    → (number < 2 ^ width (unsigned_word target))
+      × (fits (unsigned_word target) (pos number) ≡ true)
+fits_a_word record { pointer_size = bits32; .. } number h =
+    (h, (fits_iff u32 (pos number)).1 (omega, omega only h))
+fits_a_word record { pointer_size = bits64; .. } number h =
+    (h, (fits_iff u64 (pos number)).1 (omega, omega only h))
+
+pub finds_word : (c : Context) (k : Knowledge) {e : Rvalue}
+    → RvalueBy (Stands k) e e
+    → (number : ℕ) (result : Maybe MirOperand) → IfSome result (IsWord number)
+    → ((locals : Locals) → Gives c locals e (usize_value c number))
+    → Finds c k e result
+finds_word c k {e} replaced number result is_word given = finds_folded c k replaced result λ word.
+    if_some result _ _ is_word λ a (is_constant, bound).
+      let ty = word_of c in
+      let (is_small, is_natural) =
+        fits_a_word c.declarations.target number
+          (subst (λ bits. number < cond (eqb bits 64) (2 ^ 64) (2 ^ 32)) (sym word) bound) in
+      let reads : scalar_value c usize number ≡ some (usize_value c number) =
+        int_constant c usize ty refl number is_small
+        ∙ ap (λ it. some (Value.int ty (cond it (pos number) (difference number (2 ^ width ty)))))
+            is_natural in
+      subst (FoldsTo c e) (sym is_constant) (record {
+        always = λ locals _ found.
+            ap (λ (it : Option Value). bind it gives) reads ∙ sym (given locals).is_given ∙ found;
+      })
+
+pub gives_of_layout : (c : Context) (ty : Ty) (layout : Layout) (part : Layout → ℕ) (number : ℕ)
+    → type_layout c ty ≡ some layout
+    → part layout ≡ number
+    → bind (concrete c ty) (λ own. with_layout c own λ it. gives (usize_value c (part it)))
+      ≡ gives (usize_value c number)
+gives_of_layout c ty _ part _ found same =
+    let (_, has_own, has_layout) = bind_found (concrete c ty) (layout_of c.declarations) found in
+    ap
+      (λ (whole : Option Concrete).
+        bind whole λ own. with_layout c own λ it. gives (usize_value c (part it)))
+      has_own
+    ∙ ap
+        (λ (own : Option Layout). elim own as (λ _. Option Action) [
+          | some it ↦ gives (usize_value c (part it))
+          | none ↦ performs (RattleDenotation.Operations.abort type_overflow) absurd
+        ])
+        has_layout
+    ∙ ap (λ it. gives (usize_value c it)) same
+
+pub about_local : {facts : Facts} {fact : Fact} (P : Operand → Type 0) {a : Operand}
+    → KnowsOf facts a fact
+    → ((x : Local) → Knows facts x fact → P (copy x))
+    → P a
+about_local P (x, same, knows) each = subst P (sym same) (each x knows)
+
+pub wrote_assign : (before after : Writer) (x : Local) {e g : Rvalue}
+    → e ≡ g
+    → Writes before after (assign x e ⨾ skip)
+    → Writes before after (assign x g ⨾ skip)
+wrote_assign before after x = subst λ it. Writes before after (assign x it ⨾ skip)
+
+pub becomes_as : {c : Context} (k : Knowledge) {d e f g : Rvalue}
+    → d ≡ e
+    → RvalueBy (Stands k) e f
+    → Simplifies c (facts_of k.facts) f g
+    → Becomes c k d g
+becomes_as k {f} same replaced =
+    becomes_by k (subst (λ it. RvalueBy (Stands k) it f) (sym same) replaced)
+
+pub first_part : {c : Context} {facts : Facts} {q : Place} (a : Operand) (ty outer : Ty)
+    → OpensWith c outer ty
+    → Composed c facts (deref a outer) q
+    → Composed c facts (deref a ty) (field_of q 0 0)
+first_part a ty outer (inl starts) = first_field_of a ty outer starts
+first_part a ty outer (inr (count, is_array, laid)) =
+    first_element_of a ty outer count is_array laid
+
+-- A place with a step less names nothing more.
+pub names_before : (P : Projection → Type 0) (front : List Projection) (last : Projection)
+    → All P (front ++ [ last ])
+    → All P front
+names_before _ [] _ _ = tt
+names_before P (_ ∷ rest) last each = (each.0, names_before P rest last each.1)
+
+pub typed_before : (count : ℕ) (place : Place) (last : Projection)
+    → PlaceIn count (project place [ last ])
+    → PlaceIn count place
+typed_before _ _ (Projection.Further _) h = h.0
+typed_before _ _ (Projection.Element _) h = h.0
+typed_before _ _ _ h = h

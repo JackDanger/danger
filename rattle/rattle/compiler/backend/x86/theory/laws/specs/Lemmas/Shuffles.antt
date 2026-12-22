@@ -1,0 +1,132 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shuffles, look-ups, blocks and sums as operations on numbers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.x64.specs.Shuffles use
+    align_fn, at, broadcast_val, bytes_fn, distance_fn, extract_val, insert_val, pair_sum_fn,
+    shuffle_val, signs_val
+from RattleDenotation.Vectors use bitmask
+from RattleLemmas.Digits use to_digits
+from RattleLemmas.Lanes use distance_sums, join_lanes, lanes, product_sums, sign_mask
+pub from RattleLemmas.Lanes use byte_product_sums as byte_sums
+from RattleLemmas.Lists use pick
+from RattleLemmas.Widths use Width, bits, w128, w16, w32, w64, w8
+from RattleLemmas.Words use replace_low, sign_bit
+from RattleX86Arithmetic.Proofs.Blocks use
+    IsBlockwise-alignRight, toNat_set_lower_block, toNat_set_upper_block, toNat_upper_block
+from RattleX86Arithmetic.Proofs.Lanes use lanes-mod-two-pow
+from RattleX86Arithmetic.Proofs.Sha256 use toNat-schedule-msg1, toNat-schedule-msg2, toNat-twoRounds
+from RattleX86Arithmetic.Proofs.Shuffles use
+    IsBlockwise-shuffleBytes, toNat-replicate, toNat-shuffleGroups, toNat-signBits
+from RattleX86Arithmetic.Proofs.Sums use toNat-pmaddubsw, toNat-pmaddwd, toNat-psadbw
+pub from RattleX86Arithmetic.Shuffles use
+    broadcast as lane_all, look_up_bytes as looked_up, shuffle_four as shuffled
+from RattleX86Words.Proofs.Sizes use Length-lane_count, Width_lanes_fill
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Arith.Shuffle use ShuffleOp-apply
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Syntax.LaneSize use PmaddOp-lane
+from X86.Syntax.Operand use Length
+from X86.Syntax.Simd use PmaddOp, ShuffleOp
+from X86.Syntax.VecShape use Length-bits
+from native.Nat use le_of_eq
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+pub lanes_at : (L : Length) (w : Width) (a : ℕ)
+    → lanes (Length-bits L / 8) w (toNat (at L a)) ≡ lanes (Length-bits L / 8) w a
+lanes_at L w a =
+    ap (lanes (Length-bits L / 8) w) (toNat_ofNat (Length-bits L) a)
+    ∙ lanes-mod-two-pow (Length-bits L / 8) w a (Length-bits L)
+        (rw (Length-lane_count L w) (le_of_eq (Width_lanes_fill L w)))
+
+lanes16 : (w : Width) (a : ℕ) → lanes 16 w (toNat (ofNat 128 a)) ≡ lanes 16 w a
+lanes16 = lanes_at Length.v128
+
+order_cut : (k : ℕ) → to_digits 4 4 (toNat (ofNat 8 k)) ≡ to_digits 4 4 k
+order_cut k =
+    let a : k % 256 % 4 ≡ k % 4 = omega in
+    let b : k % 256 / 4 % 4 ≡ k / 4 % 4 = omega in
+    let c : k % 256 / 4 / 4 % 4 ≡ k / 4 / 4 % 4 = omega in
+    let d : k % 256 / 4 / 4 / 4 % 4 ≡ k / 4 / 4 / 4 % 4 = omega in
+    ap (to_digits 4 4) (toNat_ofNat 8 k) ∙ λ i. [ a i, b i, c i, d i ]
+
+pub pshufd_law : (k a : ℕ) → shuffle_val Length.v128 ShuffleOp.pshufd k a ≡ shuffled 16 k w32 a
+unfolding shuffle_val ShuffleOp-apply
+pshufd_law k a =
+    toNat-shuffleGroups 16 w32 refl refl (ofNat 8 k) (ofNat 128 a)
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w32 (pick 0 s t)) (lanes16 w32 a) (order_cut k)
+
+pub vpermq_law : (k a : ℕ) → shuffle_val Length.v256 ShuffleOp.vpermq k a ≡ shuffled 32 k w64 a
+unfolding shuffle_val ShuffleOp-apply
+vpermq_law k a =
+    toNat-shuffleGroups 32 w64 refl refl (ofNat 8 k) (ofNat 256 a)
+    ∙ ap₂ (λ (s t : List ℕ). join_lanes w64 (pick 0 s t)) (lanes_at Length.v256 w64 a) (order_cut k)
+
+mod _ (L : Length) where
+  pub broadcast_law : (w : Width) (a : ℕ) → broadcast_val L w a ≡ lane_all (Length-bits L / 8) w a
+  unfolding broadcast_val
+  broadcast_law w a = toNat-replicate L w (ofNat (bits w) a) a (toNat_ofNat (bits w) a)
+
+  pub signs_law : (w : Width) (a : ℕ) → signs_val L w a ≡ sign_mask (Length-bits L / 8) w a
+  unfolding signs_val
+  signs_law w a =
+      toNat-signBits L w (at L a)
+      ∙ ap (λ (l : List ℕ). bitmask (map (sign_bit w) l)) (lanes_at L w a)
+
+pub insert_long_law : (up : Bool) (a b : ℕ)
+    → a < 2 ^ 256
+    → b < 2 ^ 128
+    → insert_val Length.v256 128 (cond up 1 0) a b
+      ≡ cond up (a % 2 ^ 128 + 2 ^ 128 * b) (replace_low w128 a b)
+unfolding insert_val
+insert_long_law true a b p q = toNat_set_upper_block _ _ ∙ simp toNat_ofNat omega
+insert_long_law false a b p q = toNat_set_lower_block _ _ ∙ simp toNat_ofNat omega
+
+pub extract_long_law : (a : ℕ) → a < 2 ^ 256 → extract_val Length.v256 128 1 a ≡ a / 2 ^ 128
+unfolding extract_val
+extract_long_law a p = toNat_upper_block _ ∙ rw (toNat-ofNat_of_lt 256 a p)
+
+-- The operations of `whole_val`, on 128 bits.
+mod _ (old : Bits 128) (a b : ℕ) where
+  pub madd_law :
+      toNat (pair_sum_fn PmaddOp.pmaddwd 128 old (ofNat 128 a) (ofNat 128 b)) ≡ product_sums 16 a b
+  unfolding PmaddOp-lane
+  madd_law = toNat-pmaddwd _ _ ∙ rw (lanes16 w16 a, lanes16 w16 b)
+
+  pub mubs_law :
+      toNat (pair_sum_fn PmaddOp.pmaddubsw 128 old (ofNat 128 a) (ofNat 128 b)) ≡ byte_sums 16 a b
+  unfolding PmaddOp-lane
+  mubs_law = toNat-pmaddubsw _ _ ∙ rw (lanes16 w8 a, lanes16 w8 b)
+
+  pub sad_law : toNat (distance_fn 128 old (ofNat 128 a) (ofNat 128 b)) ≡ distance_sums 16 a b
+  sad_law = toNat-psadbw _ _ ∙ rw (lanes16 w8 a, lanes16 w8 b)
+
+  pub shufb_law : toNat (bytes_fn 128 old (ofNat 128 a) (ofNat 128 b)) ≡ looked_up a b
+  shufb_law = IsBlockwise-shuffleBytes Length.v128 old _ _ ∙ rw (lanes16 w8 a, lanes16 w8 b)
+
+  pub align_law : (k : ℕ)
+      → a < 2 ^ 128
+      → b < 2 ^ 128
+      → toNat (align_fn k 128 old (ofNat 128 a) (ofNat 128 b))
+        ≡ (a * 2 ^ 128 + b) / 256 ^ k % 2 ^ 128
+  align_law k p q =
+      IsBlockwise-alignRight k Length.v128 old _ _
+      ∙ rw (toNat-ofNat_of_lt 128 a p, toNat-ofNat_of_lt 128 b q)
+
+-- Each value fits its register.
+mod _ (L : Length) where
+  pub shuffle_lt : (op : ShuffleOp) (k a : ℕ) → shuffle_val L op k a < 2 ^ Length-bits L
+  unfolding shuffle_val
+  shuffle_lt op k a = toNat_lt _
+
+  pub extract_lt : (w k a : ℕ) → extract_val L w k a < 2 ^ w
+  unfolding extract_val
+  extract_lt w k a = toNat_lt _
+
+  pub signs_lt : (w : Width) (a : ℕ) → signs_val L w a < 2 ^ 64
+  unfolding signs_val
+  signs_lt w a = toNat_lt _

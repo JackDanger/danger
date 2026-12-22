@@ -1,0 +1,394 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The word that a `fetch` stores spells the bytes that MIR stores.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Layouts use
+    IsAtomic, holds_decoded, is_small, of_bool, of_int, of_non_null, of_pointer
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use number_found
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Fetches use changed_bytes, or_uninit
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use
+    Spells, spelled_number, spells_number
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    digits-word_bytes, low_part_of_bytes, represents_of_holds, size_of_layout, value_size
+from RattleDenotation.Context use Context, as_number, as_usize, usize_value
+from RattleDenotation.Intrinsics use fetched
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Bytes, number_bytes, read_digits, read_provenance
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout
+from RattleLanguage.Operators use binary_value, bool_binary, int_binary
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits-from_bits, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use BinaryOp, IntTy, Ty, can_fetch, u64, u8
+from RattleLanguage.Target use little_endian, unsigned_word, x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, eqb_IntTy, fits, from_bits, int, no_provenance, ptr, to_bits,
+    width
+from RattleLemmas.Widths use of_bool as bool_byte
+from RattleMemory.Memory use Memory
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (operator : BinaryOp) (word : (old operand : ℕ) → ℕ) where
+  abbrev pub OnIntegers : IntTy → Type 0
+  OnIntegers ty =
+      (a b c : ℤ)
+      → fits ty a ≡ true
+      → fits ty b ≡ true
+      → int_binary operator ty a b ≡ some (int ty c)
+      → word (to_bits ty a) (to_bits ty b) % 2 ^ width ty ≡ to_bits ty c
+
+  -- The low bytes of the word are what the operator gives. A pointer's address is a number.
+  abbrev pub Applies : Concrete → Type 0
+  Applies (scalar Ty.bool) =
+      (a b c : Bool)
+      → bool_binary operator a b ≡ some c
+      → word (bool_byte a) (bool_byte b) % 256 ≡ bool_byte c
+  Applies (scalar (Ty.int ty)) = OnIntegers ty
+  Applies _ = OnIntegers u64
+
+-- ## Operands
+
+bool_operand : (operator : BinaryOp) (a : Bool) (value result : Value)
+    → can_fetch operator ≡ true
+    → binary_value operator (bool a) value ≡ some result
+    → (b : Bool) × (c : Bool) × (value ≡ bool b)
+      × (bool_binary operator a b ≡ some c)
+      × (bool c ≡ result)
+bool_operand operator a (bool b) result _ found =
+    let (c, is_result, same) = bind_found (bool_binary operator a b) _ found in
+    (b, c, refl, is_result, some-injective (bool c) result same)
+bool_operand BinaryOp.copy_sign _ _ _ never _ = absurd (cc only never)
+bool_operand _ _ _ _ _ found = absurd (cc only found)
+
+same_type : (ty other : IntTy) (result : Option Value) (value : Value)
+    → cond (eqb_IntTy ty other) result none ≡ some value
+    → (ty ≡ other) × (result ≡ some value)
+same_type ty other _ _ found = (eq_of_eqb_IntTy ty other (grind_qf only found), grind_qf only found)
+
+int_operand : (operator : BinaryOp) (ty : IntTy) (a : ℤ) (value result : Value)
+    → can_fetch operator ≡ true
+    → binary_value operator (int ty a) value ≡ some result
+    → (b : ℤ) × (value ≡ int ty b) × (int_binary operator ty a b ≡ some result)
+int_operand (BinaryOp.shl _) _ _ _ _ never _ = absurd (cc only never)
+int_operand (BinaryOp.shr _) _ _ _ _ never _ = absurd (cc only never)
+int_operand BinaryOp.rotate_left _ _ _ _ never _ = absurd (cc only never)
+int_operand BinaryOp.rotate_right _ _ _ _ never _ = absurd (cc only never)
+int_operand BinaryOp.copy_sign _ _ _ _ never _ = absurd (cc only never)
+int_operand operator ty a (int other b) result _ found =
+    let alike = same_type ty other (int_binary operator ty a b) result found in
+    (b, ap (λ own. int own b) (sym alike.0), alike.1)
+int_operand _ _ _ _ _ _ found = absurd (cc only found)
+
+abbrev pub IsOperandFor : Concrete → Value → Type 0
+IsOperandFor (scalar Ty.bool) value = (b : Bool) × (value ≡ bool b)
+IsOperandFor (scalar (Ty.int ty)) value = (b : ℤ) × (value ≡ int ty b)
+IsOperandFor _ value = (b : ℤ) × (value ≡ int u64 b)
+
+pub operand_of :
+    {own : Concrete} {layout : Layout} (context : Context) (operator : BinaryOp) (value : Value)
+    (old new : Bytes)
+    → IsAtomic own layout
+    → context.declarations.target ≡ x86_64
+    → can_fetch operator ≡ true
+    → changed_bytes context operator layout value old ≡ some new
+    → IsOperandFor own value
+operand_of {layout} context operator value old _ is_for on_x86 may_fetch changed =
+    let (result, has_result, _) =
+      bind_found (bind (layout.decode old) λ it. fetched context operator it value) _ changed in
+    let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_result in
+    by_type is_for first result is_decoded is_fetched
+  where
+    of_address : (lowest : ℕ) (first result : Value)
+        → (pointer_layout x86_64 lowest).decode old ≡ some first
+        → fetched context operator first value ≡ some result
+        → (b : ℤ) × (value ≡ int u64 b)
+    of_address lowest first _ is_decoded is_fetched =
+        let (n, _, is_first) = bind_found (read_digits 8 old) _ is_decoded in
+        let same : ptr (record { address = n; provenance = read_provenance 8 old }) ≡ first =
+          (only_if_found (leb lowest n) _ is_first).1 in
+        let moved = binary_value operator (usize_value context n) value in
+        let (_, has_address, _) =
+          bind_found (bind moved (as_usize context)) _ (rw (← same) at is_fetched) in
+        let (number, has_number, _) = bind_found moved (as_usize context) has_address in
+        let (b, is_value, _) = int_operand operator u64 (pos n) value number may_fetch (
+          subst (λ ty. binary_value operator (int ty (pos n)) value ≡ some number)
+            (ap unsigned_word on_x86) has_number) in
+        (b, is_value)
+
+    by_type : {ty : Concrete} {it : Layout}
+        → IsAtomic ty it
+        → (first result : Value) → it.decode old ≡ some first
+        → fetched context operator first value ≡ some result
+        → IsOperandFor ty value
+    by_type of_bool _ result is_decoded is_fetched =
+        let (n, _, is_first) = bind_found (read_digits 1 old) _ is_decoded in
+        let (_, same) = only_if_found (ltb n 2) _ is_first in
+        let (b, _, is_value, _, _) =
+          bool_operand operator (eqb n 1) value result may_fetch (rw (← same) at is_fetched) in
+        (b, is_value)
+    by_type (of_int ty _) first result is_decoded is_fetched =
+        let (n, _, is_first) = bind_found (read_digits (width ty / 8) old) _ is_decoded in
+        let same = some-injective (int ty (from_bits ty n)) first is_first in
+        let (b, is_value, _) =
+          int_operand operator ty (from_bits ty n) value result may_fetch
+            (rw (← same) at is_fetched) in
+        (b, is_value)
+    by_type of_pointer first result is_decoded is_fetched =
+        of_address 0 first result is_decoded is_fetched
+    by_type of_non_null first result is_decoded is_fetched =
+        of_address 1 first result is_decoded is_fetched
+
+as_byte : (b : Bool) → cond b 1 0 ≡ bool_byte b
+as_byte true = refl
+as_byte false = refl
+
+in_bits : (ty : IntTy) → 256 ^ (width ty / 8) ≡ 2 ^ width ty
+in_bits u8 = refl
+in_bits _ = refl
+
+mod _ (declarations : Declarations) (is_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  abbrev pub IsExactly : (word : ℕ) → Value → Type 0
+  IsExactly word value =
+      Holds declarations (Encodes Describes memory) value (word_bytes word)
+      × word < 256 ^ value_size declarations value
+
+  is_number : (word n : ℕ) (value : Value) (layout : Layout) (is_valid : Bool)
+      → layout_of declarations (type_of value) ≡ some layout
+      → ((nans : ℕ)
+          → layout.encode nans value
+            ≡ only_if is_valid (number_bytes little_endian layout.size n no_provenance))
+      → IsExactly word value
+      → (is_valid ≡ true) × (word ≡ n % 256 ^ layout.size)
+  is_number word n value layout is_valid has_layout encodes (held, small) =
+      let same : held.layout ≡ layout = some-injective _ _ (sym held.has_layout ∙ has_layout) in
+      let (valid, is_bytes) =
+        only_if_found is_valid _ (sym (encodes held.nans) ∙ rw same at held.encodes) in
+      let size = size_of_layout declarations (type_of value) layout has_layout in
+      (valid,
+        sym (mod-eq_of_lt (rw size at small))
+          ∙ low_part_of_bytes layout.size word n λ i inside.
+            (subst (λ it. Encodes Describes memory it (word_bytes word i))
+              (ap (λ (bytes : Bytes). bytes i) (sym is_bytes) ∙ digits-word_bytes n no_provenance i)
+              (held.each i (rw same inside))).0)
+
+  bool_in : (word : ℕ) (b : Bool) → IsExactly word (bool b) → word ≡ bool_byte b
+  bool_in word b given =
+      let found =
+        is_number word (cond b 1 0) (bool b) (bool_layout x86_64) true
+          (ap (λ target. some (bool_layout target)) is_x86) (λ _. refl) given in
+      grind_qf only (found.1, as_byte b)
+
+  int_in : (word : ℕ) (ty : IntTy) (n : ℤ)
+      → IsExactly word (int ty n)
+      → (fits ty n ≡ true) × (word ≡ to_bits ty n)
+  int_in word ty n given =
+      let found =
+        is_number word (to_bits ty n) (int ty n) (int_layout x86_64 ty)
+          (eqb_IntTy ty ty && fits ty n) (ap (λ target. some (int_layout target ty)) is_x86)
+          (λ _. refl) given in
+      (grind_qf only found.0,
+        found.1 ∙ ap (to_bits ty n %◌) (in_bits ty) ∙ mod-eq_of_lt (to_bits-lt ty n))
+
+  mod _ (context : Context) (on_x86 : context.declarations.target ≡ x86_64) (operator : BinaryOp)
+      (may_fetch : can_fetch operator ≡ true) (word : ℕ → ℕ → ℕ) (value : Value) (operand : ℕ)
+      (given : IsExactly operand value) (old new : Bytes) (found : ℕ) where
+    abbrev Has : Layout → Bytes → ℕ → Type 0
+    Has layout = Spells (Encodes Describes memory) layout.size
+
+    abbrev Changes : Layout → Type 0
+    Changes layout =
+        found < 256 ^ layout.size
+        → Has layout old found
+        → changed_bytes context operator layout value old ≡ some new
+        → Has layout new (word found operand)
+
+    changes_bool : Applies operator word (scalar Ty.bool) → Changes (bool_layout x86_64)
+    changes_bool applies small spells changed =
+        let layout = bool_layout x86_64 in
+        let (result, has_result, is_encoded) =
+          bind_found (bind (layout.decode old) λ it. fetched context operator it value) _ changed in
+        let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_result in
+        let (n, is_read, is_first) = bind_found (read_digits 1 old) _ is_decoded in
+        let (valid, same) = only_if_found (ltb n 2) _ is_first in
+        let (b, c, is_value, applied, is_result) =
+          bool_operand operator (eqb n 1) value result may_fetch (rw (← same) at is_fetched) in
+        let is_found : found ≡ bool_byte (eqb n 1) =
+          grind_qf only (spelled_number Describes memory 1 old found n spells is_read, small, valid,
+            as_byte (eqb n 1)) in
+        let is_operand = bool_in operand b (rw is_value at given) in
+        subst (λ bytes. Has layout bytes (word found operand))
+          (some-injective _ new (rw (← is_result) at is_encoded))
+          (spells_number Describes memory 1 (cond c 1 0) _ no_provenance tt
+            (rw (is_found, is_operand) (grind_qf only (applies _ b c applied, as_byte c))))
+
+    changes_int : (ty : IntTy) → OnIntegers operator word ty → Changes (int_layout x86_64 ty)
+    changes_int ty applies small spells changed =
+        let layout = int_layout x86_64 ty in
+        let (result, has_result, is_encoded) =
+          bind_found (bind (layout.decode old) λ it. fetched context operator it value) _ changed in
+        let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_result in
+        let (n, is_read, is_first) = bind_found (read_digits layout.size old) _ is_decoded in
+        let same = some-injective (int ty (from_bits ty n)) first is_first in
+        let (b, is_value, applied) =
+          int_operand operator ty (from_bits ty n) value result may_fetch
+            (rw (← same) at is_fetched) in
+        let is_found : found ≡ n =
+          sym (mod-eq_of_lt small)
+          ∙ spelled_number Describes memory layout.size old found n spells is_read in
+        let in_range : n < 2 ^ width ty = rw (is_found, in_bits ty) at small in
+        let is_operand = int_in operand ty b (rw is_value at given) in
+        stored result is_encoded λ c is_result.
+          ap₂ (λ x y. word x y % 2 ^ width ty) (is_found ∙ sym (to_bits-from_bits ty n in_range))
+            is_operand.1
+          ∙ applies _ b c (fits-from_bits ty n in_range) is_operand.0 (applied ∙ ap some is_result)
+      where
+        stored : (result : Value)
+            → (int_layout x86_64 ty).encode 0 result ≡ some new
+            → ((c : ℤ) → result ≡ int ty c → word found operand % 2 ^ width ty ≡ to_bits ty c)
+            → Has (int_layout x86_64 ty) new (word found operand)
+        stored (int own c) is_encoded is_word =
+            let (valid, is_new) = only_if_found (eqb_IntTy own ty && fits ty c) _ is_encoded in
+            let is_own = eq_of_eqb_IntTy own ty (grind_qf only valid) in
+            subst (λ bytes. Has (int_layout x86_64 ty) bytes (word found operand)) is_new
+              (spells_number Describes memory (width ty / 8) (to_bits ty c) _ no_provenance tt (
+                rw (in_bits ty)
+                  (is_word c (ap (λ it. int it c) is_own) ∙ sym (mod-eq_of_lt (to_bits-lt ty c)))))
+        stored _ never _ = absurd (cc only never)
+
+    changes_pointer : (lowest : ℕ)
+        → (let layout = pointer_layout x86_64 lowest in
+            (pointer : Pointer)
+            → found < 256 ^ layout.size
+            → Has layout old found
+            → layout.decode old ≡ some (ptr pointer)
+            → IsPublic Describes memory pointer.provenance)
+        → OnIntegers operator word u64
+        → Changes (pointer_layout x86_64 lowest)
+    changes_pointer lowest is_public applies small spells changed =
+        let layout = pointer_layout x86_64 lowest in
+        let (result, has_result, is_encoded) =
+          bind_found (bind (layout.decode old) λ it. fetched context operator it value) _ changed in
+        let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_result in
+        let (n, is_read, is_first) = bind_found (read_digits 8 old) _ is_decoded in
+        let pointer : Pointer = record { address = n; provenance = read_provenance 8 old } in
+        let same : ptr pointer ≡ first = (only_if_found (leb lowest n) _ is_first).1 in
+        let moved = binary_value operator (usize_value context n) value in
+        let (address, has_address, is_result) =
+          bind_found (bind moved (as_usize context)) _ (rw (← same) at is_fetched) in
+        let (number, has_number, is_address) = bind_found moved (as_usize context) has_address in
+        let is_usize : unsigned_word context.declarations.target ≡ u64 = ap unsigned_word on_x86 in
+        let is_int =
+          number_found u64 number address
+            (subst (λ ty. as_number ty number ≡ some address) is_usize is_address) in
+        let (b, is_value, applied) = int_operand operator u64 (pos n) value number may_fetch (
+          subst (λ ty. binary_value operator (int ty (pos n)) value ≡ some number) is_usize
+            has_number) in
+        let is_found : found ≡ n =
+          sym (mod-eq_of_lt small) ∙ spelled_number Describes memory 8 old found n spells is_read in
+        let is_operand = int_in operand u64 b (rw is_value at given) in
+        let (_, is_new) =
+          only_if_found (leb lowest address && ltb address (256 ^ 8)) _
+            (rw (← some-injective _ result is_result) at is_encoded) in
+        let old_bits : to_bits u64 (pos n) ≡ found = omega only (is_found, small) in
+        let computed =
+          applies (pos n) b (pos address) (grind_qf only (is_found, small)) is_operand.0
+            (applied ∙ ap some is_int) in
+        subst (λ bytes. Has layout bytes (word found operand)) is_new
+          (spells_number Describes memory 8 address _ pointer.provenance
+            (is_public pointer small spells (is_decoded ∙ ap some (sym same)))
+            (rw (old_bits, ← is_operand.1) at computed))
+
+  pub operand_size :
+      {own : Concrete} {layout : Layout} (context : Context) (operator : BinaryOp) (value : Value)
+      (old new : Bytes)
+      → IsAtomic own layout
+      → context.declarations.target ≡ x86_64
+      → can_fetch operator ≡ true
+      → changed_bytes context operator layout value old ≡ some new
+      → value_size declarations value ≡ layout.size
+  operand_size context operator value old new is_for on_x86 may_fetch changed =
+      by_type is_for (operand_of context operator value old new is_for on_x86 may_fetch changed)
+    where
+      int_size : (ty : IntTy) (b : ℤ)
+          → value ≡ int ty b
+          → value_size declarations value ≡ (int_layout x86_64 ty).size
+      int_size ty _ same =
+          ap (value_size declarations) same
+          ∙ size_of_layout declarations (scalar (Ty.int ty)) (int_layout x86_64 ty)
+              (ap (λ target. some (int_layout target ty)) is_x86)
+
+      by_type : {ty : Concrete} {it : Layout}
+          → IsAtomic ty it
+          → IsOperandFor ty value
+          → value_size declarations value ≡ it.size
+      by_type of_bool (_, is_value) =
+          ap (value_size declarations) is_value
+          ∙ size_of_layout declarations (scalar Ty.bool) (bool_layout x86_64)
+              (ap (λ target. some (bool_layout target)) is_x86)
+      by_type (of_int ty _) (b, is_value) = int_size ty b is_value
+      by_type of_pointer (b, is_value) = int_size u64 b is_value
+      by_type of_non_null (b, is_value) = int_size u64 b is_value
+
+  public_when_decoded :
+      {own : Concrete} {layout : Layout} (old : Bytes) (found : ℕ) (pointer : Pointer)
+      → IsAtomic own layout
+      → found < 256 ^ layout.size
+      → Spells (Encodes Describes memory) layout.size old found
+      → layout.decode old ≡ some (ptr pointer)
+      → IsPublic Describes memory pointer.provenance
+  public_when_decoded old found pointer is_for small spells is_decoded =
+      (represents_of_holds declarations is_x86 Describes memory found (ptr pointer) _ refl
+        (is_small found is_for small)
+        (holds_decoded declarations is_x86 is_for found (ptr pointer) old Describes memory spells
+          is_decoded)).2
+
+  pub spells_change :
+      {own : Concrete} {layout : Layout} (context : Context) (operator : BinaryOp)
+      (word : ℕ → ℕ → ℕ) (value : Value) (operand : ℕ) (old : Bytes) (found : ℕ)
+      → IsAtomic own layout
+      → context.declarations.target ≡ x86_64
+      → can_fetch operator ≡ true
+      → Applies operator word own
+      → IsExactly operand value
+      → found < 256 ^ layout.size
+      → Spells (Encodes Describes memory) layout.size old found
+      → Spells
+          (Encodes Describes memory)
+          layout.size
+          (or_uninit (changed_bytes context operator layout value old))
+          (word found operand)
+  spells_change {own} {layout} context operator word value operand old found is_for on_x86 may_fetch
+        applies given small spells =
+      by_change (changed_bytes context operator layout value old) refl
+    where
+      changes : {ty : Concrete} {it : Layout} (new : Bytes)
+          → IsAtomic ty it
+          → Applies operator word ty
+          → Changes context on_x86 operator may_fetch word value operand given old new found it
+      changes new of_bool =
+          changes_bool context on_x86 operator may_fetch word value operand given old new found
+      changes new (of_int ty _) =
+          changes_int context on_x86 operator may_fetch word value operand given old new found ty
+      changes new of_pointer =
+          changes_pointer context on_x86 operator may_fetch word value operand given old new found 0
+            λ pointer. public_when_decoded old found pointer of_pointer
+      changes new of_non_null =
+          changes_pointer context on_x86 operator may_fetch word value operand given old new found 1
+            λ pointer. public_when_decoded old found pointer of_non_null
+
+      by_change : (new : Option Bytes)
+          → changed_bytes context operator layout value old ≡ new
+          → Spells (Encodes Describes memory) layout.size (or_uninit new) (word found operand)
+      by_change none _ = λ _ _. tt
+      by_change (some new) changed = changes new is_for applies small spells changed

@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running a thread's MIR until it is the code's turn.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Denotation use goes_on
+from RattleDenotation.Operations use Request, find_thread_local, plain
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsLocal, finds_exposed, finds_thread_local, perform_atomic,
+    resumed, touched_after
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Simulation use InSync, State, Synchronizes, after_step
+from RattleInstances.Machine use halts
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, find_exposed
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Pointer, Provenance, Value, int
+from RattleMachine.Machine use Outcome, ending, faulted, halted, returned
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World, plain_access
+from RattleMemory.Memory use MemoryChoice, ThreadId, access
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use Region, setting_of, source_in
+from RattleThreads.Proofs.Forward use IsAccessible, IsRecent, accessible
+from RattleThreads.Proofs.Protocol use
+    MirMove, RealMove, Sequel, Spare, finding, has_faulted, locally, misaccesses, miscalls,
+    mispasses, misreturns, misunmaps, remaps_nothing, silently, unmaps_nothing
+from RattleThreads.Proofs.SharingLaws use OnceRenewed, cache_of
+from RattleThreads.Proofs.Steps.Alone use atomic_request
+from RattleThreads.Proofs.Steps.Invariant use Ghost, Premises, Scene, local_of, sequel_of, whole_of
+from RattleThreads.Proofs.Steps.Mir use
+    Does, IsExitCode, call_is_defined, does_move, does_perform, gets_to, keeps_the_rest,
+    never_halts_badly, trace_after
+from RattleThreads.Proofs.Steps.Moves use
+    Advanced, Inside, IsAwake, Moves, advance, advance_renewed, assigned_elsewhere, assigned_here,
+    defined_of, moves_then, no_moves, own_built, plain_of, quietly, renews, same_calls_of,
+    same_refusals_of, seeing, sees_picture, sync_of, valid_of
+from RattleThreads.Proofs.Steps.Sleepers use is_awake
+from RattleTrees.Node use fault
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+misreturn_is_bad : (value : Value)
+    → ((code : ℕ) → ¬ (value ≡ int u8 (pos code)))
+    → ¬ IsExitCode (halted (returned value) [])
+misreturn_is_bad _ never code = never code.0 code.1
+
+faulted_ending :
+    (id : ThreadId) (thread : Thread) → HasFaulted thread → ending id thread ≡ some faulted
+faulted_ending _ (at_node fault _) _ = refl
+faulted_ending _ _ never = absurd never
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) (scene : Scene)
+    (region : Region) (spare : Spare) where
+  -- One step of MIR alone.
+  record Stepped (ghost : Ghost processor) (registers : processor.Registers)
+      (Then : State processor → Type 0) : Type 0 where
+    later : Ghost processor
+    next : State processor
+    moves : Moves given id scene.tags true ghost later
+    inside : Inside given id scene later region spare next
+    awake : IsAwake given id later
+    same_registers : next.cpu.registers ≡ registers
+    goes_on : Then next
+
+  mod _ {ghost : Ghost processor} {now : State processor}
+      (inside : Inside given id scene ghost region spare now) (awake : IsAwake given id ghost) where
+    ends_well : (outcome : Outcome)
+        → ending id now.thread ≡ some outcome
+        → ¬ ¬ IsExitCode (halted outcome ghost.world.trace)
+    ends_well outcome ends_so =
+        never_halts_badly (source_in given.build) given.is_x86 ghost.threads ghost.world id
+          (is_awake id ghost.world awake) inside.books.is_safe now.thread outcome
+          inside.is_in.thread (halts now.thread outcome ends_so)
+
+    mod _ (Then : State processor → Type 0) where
+      from_advanced : {world : World} {next : State processor}
+          → Advanced given id inside scene world spare next
+          → world.sleepers ≡ ghost.world.sleepers
+          → next.cpu.registers ≡ now.cpu.registers
+          → Then next
+          → Stepped ghost now.cpu.registers Then
+      from_advanced {next} advanced same_sleepers same_registers goes_on =
+          let quiet = quietly given id inside advanced (λ _ same. same) same_sleepers awake in
+          record {
+            later = advanced.later;
+            next = next;
+            moves = quiet.0;
+            inside = advanced.is_inside;
+            awake = quiet.1;
+            same_registers = same_registers;
+            goes_on = goes_on;
+          }
+
+      finds_pointer : {thread : Thread} {address : ℕ} {next : Pointer → Thread}
+          → Finds (setting_of given.build region) thread address next
+          → now.thread ≡ thread
+          → InSync processor (setting_of given.build region) now
+          → ((later : State processor) (provenance : Provenance)
+              → Synchronizes processor (setting_of given.build region) now later
+              → IsPublic ((cache_of given.build).Describes later.tables) later.memory provenance
+              → Then (
+                  after_step processor
+                    (setting_of given.build region)
+                    later
+                    (next (record { address = address; provenance = provenance }))
+                    later.memory))
+          → Stepped ghost now.cpu.registers Then
+      finds_pointer {thread} {address} {next} finds is_at in_sync goes_on =
+          by_kind finds is_at λ pointer world does kept same once.
+            let seen = seeing given id now once.0 in
+            from_advanced
+              (advance given id inside awake scene spare
+                (after_step processor (setting_of given.build region) seen (next pointer)
+                  seen.memory)
+                is_at does refl inside.books.tables_built refl
+                (same_calls_of given id inside.books kept.0)
+                (same_refusals_of given id inside.books kept.0) once.1)
+              kept.1 refl
+              (subst
+                (λ it. Then (
+                  after_step processor (setting_of given.build region) seen
+                    (next (record { address = it; provenance = pointer.provenance })) seen.memory))
+                (sym same)
+                (goes_on seen pointer.provenance
+                  (renews given id inside.books region spare now once.0
+                    (plain_of given id inside).others_update
+                    (whole_of scene (record ghost { world = world })) once.1)
+                  once.2))
+        where
+          by_kind : {before : Thread} {at : ℕ} {after : Pointer → Thread}
+              → Finds (setting_of given.build region) before at after
+              → now.thread ≡ before
+              → ((pointer : Pointer) (world : World)
+                  → Does
+                      (source_in given.build)
+                      (IsRecent scene.tags)
+                      id ghost.world before
+                      (after pointer)
+                      world
+                  → (world.trace ≡ ghost.world.trace) × (world.sleepers ≡ ghost.world.sleepers)
+                  → pointer.address ≡ at
+                  → OnceRenewed given.build given.Shared
+                      (whole_of scene (record ghost { world = world }))
+                      id
+                      (local_of region spare now)
+                      (λ memory.
+                        IsPublic
+                          ((cache_of given.build).Describes ghost.tables)
+                          memory pointer.provenance)
+                  → Stepped ghost now.cpu.registers Then)
+              → Stepped ghost now.cpu.registers Then
+          by_kind (finds_exposed {address = at} {next = rest} {callers}) _ use_it =
+              let found = (sync_of given id inside in_sync).on_find_exposed at in
+              use_it found.0 ghost.world
+                (does_perform (plain (find_exposed at)) rest callers found.1.0 found.0 ghost.world
+                  found.1.1 found.1.2)
+                (refl, refl) found.2 found.3
+          by_kind
+                (finds_thread_local {id = item} {size} {align} {offset} {next = rest} {callers}
+                  has_offset)
+                _ use_it =
+              let found =
+                (sync_of given id inside in_sync).on_find_thread_local item size align offset
+                  has_offset in
+              use_it found.0 found.1
+                (does_perform (find_thread_local item size align) rest callers found.2.0 found.0
+                  found.1 found.2.1 found.2.2)
+                (keeps_the_rest id (find_thread_local item size align) tt found.2.0 ghost.world
+                  found.1 found.0 found.2.1)
+                found.3 found.4
+
+    steps_alone : (sequel : Sequel given.build)
+        → MirMove given.build id region sequel spare now
+        → Stepped ghost now.cpu.registers (sequel.AfterMir spare)
+    steps_alone _ (has_faulted bad) =
+        absurd (ends_well faulted (faulted_ending id now.thread bad) λ never. never)
+    steps_alone _ (misreturns value is_main is_at never) =
+        absurd
+          (ends_well (returned value) (ap₂ ending is_main is_at) (misreturn_is_bad value never))
+    steps_alone _ (miscalls name operands next callers is_at missing) = absurd (
+        call_is_defined (source_in given.build) given.is_x86 ghost.threads ghost.world id
+          (is_awake id ghost.world awake) inside.books.is_safe name operands next callers
+          (inside.is_in.thread ∙ ap some is_at) (λ _. 0)
+          (rw (missing (
+              gets_to (source_in given.build) given.is_x86 ghost.threads ghost.world id
+                (is_awake id ghost.world awake) inside.books.is_safe
+                (inside.is_in.thread ∙ ap some is_at) refl))))
+    steps_alone _
+          (mispasses name operands next callers row is_at in_sync has_row is_shared missing) =
+        let defined =
+          call_is_defined (source_in given.build) given.is_x86 ghost.threads ghost.world id
+            (is_awake id ghost.world awake) inside.books.is_safe name operands next callers
+            (inside.is_in.thread ∙ ap some is_at) λ _. 0 in
+        let (header, _, first, has_header, later) =
+          (sync_of given id inside in_sync).on_list (row.header operands) is_shared
+            λ never. defined (rw (has_row, never)) in
+        let (also_shared, has_none) = missing header has_header in
+        let (listed, _, second, has_list, _) =
+          later (row.list header operands) also_shared
+            λ never. defined (rw (has_row, first, never)) in
+        absurd (defined (rw (has_row, first, second, has_none listed has_list)))
+    steps_alone _ (misunmaps pointer size next callers is_at in_sync misaligned) = absurd (
+        misaligned (
+          (sync_of given id inside in_sync).unmaps_pages pointer size (
+            defined_of given id inside awake (plain (MemoryOp.unmap_pages pointer size)) next
+              callers is_at)))
+    steps_alone _ (misaccesses access atomic_step in_sync never) =
+        let (request, next, callers, is_at, _, _, _) = atomic_request atomic_step in
+        let found =
+          (sync_of given id inside in_sync).on_atomic request next callers access
+            (subst (λ it. IsAtomic (setting_of given.build region) now.memory it access) is_at
+              atomic_step)
+            (defined_of given id inside awake request next callers is_at) in
+        absurd (
+          never (seeing given id now found.0) (resumed (next found.1) callers) found.2
+            (sees_picture given id inside.books region spare now found.0
+              (plain_of given id inside).others_update found.3 found.4)
+            (ap (λ it. perform_atomic it found.0.memory) is_at ∙ found.5))
+    steps_alone sequel (unmaps_nothing pointer next callers is_at in_sync goes_on) =
+        let request : Request = plain (MemoryOp.unmap_pages pointer 0) in
+        let (world, does, once) =
+          ((sync_of given id inside in_sync).on_unmap pointer 0
+              (defined_of given id inside awake request next callers is_at)).1
+            false λ never. absurd (omega never) in
+        let kept = keeps_the_rest id request tt does.0 ghost.world world tt does.1 in
+        let result =
+          advance_renewed given id inside awake scene spare (λ _. Unit) is_at
+            (does_perform request next callers does.0 tt world does.1 does.2) refl
+            (same_calls_of given id inside.books kept.0)
+            (same_refusals_of given id inside.books kept.0) once in
+        from_advanced (sequel.AfterMir spare) result.advanced kept.1 result.same_registers
+          (goes_on result.seen result.synced)
+    steps_alone sequel (remaps_nothing pointer size new_size next callers is_at in_sync goes_on) =
+        let result =
+          advance_renewed given id inside awake scene spare (λ _. Unit) is_at
+            (does_perform (Request.remap_pages pointer size new_size) next callers none none
+              ghost.world refl λ _ write never. absurd (none-ne-some write never))
+            refl inside.books.same_trace (same_refusals_of given id inside.books refl)
+            (sync_of given id inside in_sync).on_nothing in
+        from_advanced (sequel.AfterMir spare) result.advanced refl result.same_registers
+          (goes_on result.seen result.synced)
+    steps_alone sequel (silently thread move goes_on) =
+        let same : ghost.locals ≡ assigned ghost.locals id (some (local_of region spare now)) =
+          fun_ext λ other.
+            by_equality other id
+              (λ is_me.
+                ap ghost.locals is_me
+                ∙ inside.is_in.own
+                ∙ sym (
+                    ap (assigned ghost.locals id (some (local_of region spare now))) is_me
+                    ∙ assigned_here ghost.locals id _))
+              λ differs. sym (assigned_elsewhere ghost.locals id _ other differs) in
+        from_advanced (sequel.AfterMir spare)
+          (advance given id inside awake scene spare
+            (after_step processor (setting_of given.build region) now thread now.memory) refl
+            (does_move move) refl (own_built given id inside) refl inside.books.same_trace
+            (same_refusals_of given id inside.books refl)
+            (subst (λ it. given.Shared (record (whole_of scene ghost) { locals = it })) same
+              inside.shared))
+          refl refl goes_on
+    steps_alone sequel (locally o next callers choice is_at is_local possible goes_on) =
+        let (skipped, answer, world, memory, went, pictured, shared) =
+          (plain_of given id inside).on_local o choice is_local possible
+            (defined_of given id inside awake (plain o) next callers is_at) in
+        let kept = keeps_the_rest id (plain o) tt choice ghost.world world answer went in
+        from_advanced (sequel.AfterMir spare)
+          (advance given id inside awake scene spare
+            (record (after_step processor (setting_of given.build region) now
+              (resumed (next answer) callers) memory) {
+                touched = touched_after (plain_access o answer) now.touched;
+              })
+            is_at
+            (does_perform (plain o) next callers choice answer world went
+              λ _ write never. absurd (none-ne-some write never))
+            refl (own_built given id inside) refl
+            (same_calls_of given id inside.books (kept.0 ∙ no_refusal o choice answer is_local))
+            (same_refusals_of given id inside.books (kept.0 ∙ no_refusal o choice answer is_local))
+            shared)
+          kept.1 refl (goes_on skipped answer memory pictured)
+      where
+        no_refusal : (it : MemoryOp) (picked : MemoryChoice it) (given_back : MemoryAnswer it)
+            → IsLocal (setting_of given.build region) now.memory it picked
+            → trace_after (plain it) given_back ghost.world.trace ≡ ghost.world.trace
+        no_refusal (MemoryOp.map_pages _) _ _ never = absurd never
+        no_refusal _ _ _ _ = refl
+    steps_alone sequel (finding _ _ finds in_sync goes_on) =
+        finds_pointer (sequel.AfterMir spare) finds refl in_sync goes_on
+
+  pub record Settled (ghost : Ghost processor) (registers : processor.Registers)
+      (rank : given.protocol.Rank) : Type 0 where
+    pub later : Ghost processor
+    pub moved : Bool
+    pub now : State processor
+    pub code : given.protocol.Rank
+    pub mir : given.protocol.Rank
+    pub moves : Moves given id scene.tags moved ghost later
+    pub inside : Inside given id scene later region spare now
+    pub awake : IsAwake given id later
+    pub has_registers : now.cpu.registers ≡ registers
+    pub move :
+        RealMove given.build id region
+          (sequel_of given id region code mir)
+          spare now
+          (given.build.host.kernel.service_at now.cpu.registers)
+    pub same_rank : (moved ≡ true) ⊎ (code ≡ rank)
+
+  settles_by : {mir : given.protocol.Rank}
+      → IsAccessible given.protocol.Less mir
+      → (ghost : Ghost processor) (now : State processor) (code : given.protocol.Rank)
+      → Inside given id scene ghost region spare now
+      → IsAwake given id ghost
+      → given.protocol.Obeys id region code mir spare now
+      → Settled ghost now.cpu.registers code
+  settles_by {mir} (accessible smaller) ghost now code inside awake obeys =
+      elim (given.protocol.next_move id region code mir spare now obeys
+        (valid_of given id inside)) [
+          | inr move ↦ record {
+            later = ghost;
+            moved = false;
+            now = now;
+            code = code;
+            mir = mir;
+            moves = no_moves given id scene.tags ghost;
+            inside = inside;
+            awake = awake;
+            has_registers = refl;
+            move = move;
+            same_rank = inr refl;
+          }
+          | inl move ↦
+              let one = steps_alone inside awake (sequel_of given id region code mir) move in
+              let rest =
+                settles_by (smaller one.goes_on.1 one.goes_on.2) one.later one.next one.goes_on.0
+                  one.inside one.awake one.goes_on.3 in
+              record {
+                later = rest.later;
+                moved = true;
+                now = rest.now;
+                code = rest.code;
+                mir = rest.mir;
+                moves = moves_then given id one.moves rest.moves;
+                inside = rest.inside;
+                awake = rest.awake;
+                has_registers = rest.has_registers ∙ one.same_registers;
+                move = rest.move;
+                same_rank = inl refl;
+              }
+        ]
+
+  pub settle : {ghost : Ghost processor} {now : State processor} (code mir : given.protocol.Rank)
+      → Inside given id scene ghost region spare now
+      → IsAwake given id ghost
+      → given.protocol.Obeys id region code mir spare now
+      → Settled ghost now.cpu.registers code
+  settle {ghost} {now} code mir = settles_by (given.protocol.is_well_founded mir) ghost now code

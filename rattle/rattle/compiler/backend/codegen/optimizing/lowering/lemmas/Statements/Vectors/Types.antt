@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the compiler's layouts say of a vector's type, and the image of a vector of that type.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌^◌
+from Rattle.layout.specs.Soundness use HasKind
+from Rattle.machine.types use Width
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_lanes.specs.Lanes use IsVectorOf
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_typed
+from Rattle.o3_rules.specs.Lemmas.Values.Vectors use
+    IsOfLanes, IsOfType, image_of_lanes, lanes_of_image
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Run, size_in
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, provenance_of
+from Rattle.o3_tracking.specs.Operations use bytes_in
+from Rattle.to_mid.specs.Internal.Statements use Fits
+from Rattle.to_mid.specs.Internal.Words.Scalars use kind_of
+from Rattle.to_mid.specs.Internal.Words.Vectors use Bits, IsLanesOf, is_number, width_of
+from Rattle.to_mid.specs.Lemmas.Values.Words.Scalars use IsTypeOf, type_of_kind
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, scalar-Scalar as Scalar, vector-Lanes as Lanes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    IsLaidOutAs, vector_layout, vector_of
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from RattleDenotation.Context use Context, concrete, has_type
+use RattleLanguage.Bytes
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use concrete_type, scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, from_values, no_provenance, to_values
+from RattleLists.Elements use at_below
+from std.Bool use true
+from std.Option use some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_plain : Mir.Ty → Type 0
+is_plain (Mir.int _) = Unit
+is_plain (Mir.Ty.float _) = Unit
+is_plain (Mir.Ty.maybe_nan _) = Unit
+is_plain _ = ⊥
+
+pub plain_value : (ty : Mir.Ty) (value : Value)
+    → is_plain ty
+    → IsOfType ty value
+    → provenance_of value ≡ no_provenance
+plain_value (Mir.int _) (Value.ptr _) _ never = absurd (grind_qf only never)
+plain_value (Mir.Ty.float _) (Value.ptr _) _ never = absurd (grind_qf only never)
+plain_value (Mir.Ty.maybe_nan _) (Value.ptr _) _ never = absurd (grind_qf only never)
+plain_value _ (Value.ptr _) never _ = absurd never
+plain_value _ _ _ _ = refl
+
+sized : (found layout : Layout) (kind own : Scalar) (w width : Width)
+    → some found ≡ some layout
+    → Some own ≡ Some kind
+    → (width_of own ≡ Some w) × (width_of kind ≡ Some width)
+    → found.size ≡ bytes_in w
+    → layout.size ≡ bytes_in width
+sized found layout kind own w width same is_kind widths size =
+    let is_own : own ≡ kind = cc only is_kind in
+    let found_twice : Some w ≡ Some width = sym widths.0 ∙ ap width_of is_own ∙ widths.1 in
+    let is_width : w ≡ width = cc only found_twice in
+    ap (λ (it : Layout). it.size) (sym (some-injective found layout same))
+    ∙ size
+    ∙ ap bytes_in is_width
+
+lane_facts : (lane : Ty) (kind : Scalar) (width : Width) (layout : Layout)
+    → (kind_of lane ≡ Some kind) × (is_number lane ≡ true)
+    → width_of kind ≡ Some width
+    → scalar_layout x86_64 (ty_of lane) ≡ some layout
+    → is_plain (ty_of lane) × (layout.size ≡ bytes_in width)
+lane_facts (Ty.Int IntTy.U128) _ _ _ kind width _ = absurd (grind_qf only (kind.0, width))
+lane_facts (Ty.Int IntTy.I128) _ _ _ kind width _ = absurd (grind_qf only (kind.0, width))
+lane_facts (Ty.Int IntTy.U8) _ _ layout kind width found =
+    (tt, sized _ layout _ _ _ _ found kind.0 (refl, width) refl)
+lane_facts (Ty.Int _) _ _ layout kind width found =
+    (tt, sized _ layout _ _ _ _ found kind.0 (refl, width) refl)
+lane_facts (Ty.Float Format.Binary32) _ _ layout kind width found =
+    (tt, sized _ layout _ _ _ _ found kind.0 (refl, width) refl)
+lane_facts (Ty.Float Format.Binary64) _ _ layout kind width found =
+    (tt, sized _ layout _ _ _ _ found kind.0 (refl, width) refl)
+lane_facts (Ty.MaybeNan Format.Binary32) _ _ layout kind width found =
+    (tt, sized _ layout _ _ _ _ found kind.0 (refl, width) refl)
+lane_facts (Ty.MaybeNan Format.Binary64) _ _ layout kind width found =
+    (tt, sized _ layout _ _ _ _ found kind.0 (refl, width) refl)
+lane_facts _ _ _ _ kind _ found = absurd (cc only (kind.0, kind.1, found))
+
+pub record IsVectorType (context : Context) (ty : Mir.Ty) (lanes : Lanes) : Type 0 where
+  pub lane : Mir.Ty
+  pub layout : Layout
+  pub is_vector : concrete context ty ≡ some (vector_of lane lanes.count)
+  pub laid_out : IsLaidOutAs context.declarations lane lanes.count layout
+  pub has_size : layout.size ≡ bytes_in lanes.width
+  pub is_type : IsTypeOf lanes.kind lane × is_plain lane
+  pub has_width : width_of lanes.kind ≡ Some lanes.width
+
+pub vector_type :
+    {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) (ty : Ty)
+    (lanes : Lanes)
+    → IsLanesOf pass.layouts.now ty lanes
+    → IsVectorType it.context (ty_of ty) lanes
+vector_type {it} fits ty lanes is =
+    let program = it.context.declarations in
+    let (whole, is_whole, stands) = fits.is_sound.shape ty is.shape is.has_shape in
+    let (inner, is_simd) =
+      subst (HasKind whole) is.is_vector (fits.is_sound.kind is.shape whole stands) in
+    let (element, is_element, describes) =
+      fits.is_sound.element is.shape is.element whole stands is.has_element in
+    let same : inner ≡ element = some-injective _ _ (rw is_simd at is_element) in
+    let is_scalar : element ≡ scalar (ty_of is.lane) =
+      subst (HasKind element) is.is_scalar (fits.is_sound.kind is.element element describes) in
+    let (found, has_layout, _) = fits.is_sound.layout is.shape whole stands in
+    let (lane, layout, is_lane, laid_out) =
+      vector_layout program inner lanes.count found
+        (ap (layout_of program) (sym is_simd) ∙ has_layout) in
+    let own : lane ≡ ty_of is.lane = cc only (is_lane, same, is_scalar) in
+    let (plain, size) = lane_facts is.lane lanes.kind lanes.width layout is.has_kind is.has_width (
+      ap (λ target. scalar_layout target (ty_of is.lane)) (sym (is_for_x86 it))
+      ∙ ap (λ one. layout_of program (scalar one)) (sym own)
+      ∙ laid_out.has_lane) in
+    record {
+      lane = lane;
+      layout = layout;
+      is_vector =
+          ap (λ target. concrete_type target it.context.environment (ty_of ty)) (is_for_x86 it)
+          ∙ is_whole
+          ∙ ap some (is_simd ∙ ap (λ one. simd_of one lanes.count) is_lane);
+      laid_out = laid_out;
+      has_size = size;
+      is_type = rw own (type_of_kind is.lane lanes.kind is.has_kind.0, plain);
+      has_width = is.has_width;
+    }
+
+mod _ {context : Context} (for_x86 : context.declarations.target ≡ x86_64) {ty : Mir.Ty}
+    {lanes : Lanes} (it : IsVectorType context ty lanes) where
+  pub vector_size : size_in context (some ty) ≡ lanes.count * bytes_in lanes.width
+  vector_size = rw (it.is_vector, it.laid_out.has_whole, ← it.has_size) refl
+
+  pub record IsSpelled (bits : Bits) (value : Value) : Type 0 where
+    pub image : Bytes.Bytes
+    pub is_image : IsImage context.declarations value image
+    pub is_of_lanes : IsOfLanes lanes.count (bytes_in lanes.width) bits image
+    pub are_small : (index : ℕ) → index < lanes.count → bits index < 256 ^ bytes_in lanes.width
+
+  pub image_of_numbers : (bits : Bits) (value : Value)
+      → has_type context value ty ≡ true
+      → IsVectorOf it.lane lanes.count IsNumberOf bits value
+      → IsSpelled bits value
+  image_of_numbers bits value is_typed (values, is_vector, (counted, each)) =
+      let whole = aggregate (vector_of it.lane lanes.count) 0 (to_values values) in
+      let typed : has_type context whole ty ≡ true = rw (← is_vector) is_typed in
+      let (other, is_other, _, _, _) = image_of_typed context whole ty typed in
+      let found = lanes_of_image for_x86 it.laid_out whole other is_other refl in
+      let alike : to_values values ≡ found.values = cc only found.is_vector in
+      let listed : values ≡ from_values found.values =
+        sym (from_values-to_values values) ∙ ap from_values alike in
+      let (image, is_image, is_of, small) =
+        image_of_lanes for_x86 it.laid_out values bits other is_other
+          (rw (it.is_vector, it.laid_out.has_whole) at typed)
+          λ index own is_own. (each index own is_own,
+            plain_value it.lane own it.is_type.1 (found.each index own (rw (← listed) is_own)).2) in
+      record {
+        image = image;
+        is_image = subst (λ one. IsImage context.declarations one image) (sym is_vector) is_image;
+        is_of_lanes = subst (λ size. IsOfLanes lanes.count size bits image) it.has_size is_of;
+        are_small = λ index inside.
+            let (own, is_own) = at_below values index (omega only (inside, counted)) in
+            subst (λ size. bits index < 256 ^ size) it.has_size (small index own is_own);
+      }

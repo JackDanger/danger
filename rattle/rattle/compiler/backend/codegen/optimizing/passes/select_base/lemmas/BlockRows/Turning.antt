@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A block is selected from its end up: the rows so far, what a line read joined to what is live,
+-- and the rows turned round.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.abi_theory.specs.Signed use places_at
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Label, Signatures
+use Rattle.mid.specs.Grown as MidGrown
+from Rattle.mid.specs.Shape use Shaped, end_regs
+from Rattle.mid_flow.specs.Closed use at_exit, wanted
+from Rattle.select_base.specs.Steps use Turned
+from Rattle.select_base.specs.Views use
+    Fine, Names, ReadAt, Ready, SeenBefore, TablesSeen, TablesSized, block_of, code_of, frame_of,
+    graph_of, live_in, live_of, mid_block, noted_in, noted_of, out, place_of, point_of, reading_of,
+    row_of, seen_live, source, tables
+from Rattle.select_base.types use cx-Cx as Cx, cx-Seen as Seen
+from Rattle.selected.specs.Built use Grew, Walked
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Selected use Live
+from Rattle.wide_low.specs.Func use Func
+from Rattle.wide_low.specs.Grown use Appended, Sized, pushed
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Term as LowTerm
+from RattleLemmas.Proofs.Tests use Passes-ltb
+from RattleLemmas.Tests use Passes, is_one_of
+from native.Bool use ltb
+from native.List use drop, get_or, take
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {O : Type 0} where
+  -- rows a up to b of a table
+  abbrev seg : List (Inst O) → ℕ → ℕ → List (Inst O)
+  seg l a b = take (b - a) (drop a l)
+
+take-nil : {A : Type 0} (n : ℕ) → take {A = A} n [] ≡ []
+take-nil zero = refl
+take-nil (suc n) = refl
+
+drop-nil : {A : Type 0} (n : ℕ) → drop {A = A} n [] ≡ []
+drop-nil zero = refl
+drop-nil (suc n) = refl
+
+take-add : {A : Type 0} (m n : ℕ) (l : List A) → take (m + n) l ≡ take m l ++ take n (drop m l)
+take-add zero n l = let same : 0 + n ≡ n = omega in rw same refl
+take-add (suc m) n [] = take-nil (suc m + n) ∙ sym (take-nil n)
+take-add (suc m) n (x ∷ xs) =
+    let same : suc m + n ≡ suc (m + n) = omega in rw same (ap (λ r. x ∷ r) (take-add m n xs))
+
+drop-drop : {A : Type 0} (a n : ℕ) (l : List A) → drop n (drop a l) ≡ drop (a + n) l
+drop-drop zero n l = let same : 0 + n ≡ n = omega in rw same refl
+drop-drop (suc a) n [] = drop-nil n ∙ sym (drop-nil (suc a + n))
+drop-drop (suc a) n (x ∷ xs) =
+    let same : suc a + n ≡ suc (a + n) = omega in rw same (drop-drop a n xs)
+
+take-drop :
+    {A : Type 0} (l : List A) (a b : ℕ) → a ≤ b → take (b - a) (drop a l) ≡ drop a (take b l)
+take-drop l zero b h = let same : b - 0 ≡ b = omega in rw same refl
+take-drop [] (suc a) b h = take-nil (b - suc a) ∙ sym (rw (take-nil b) (drop-nil (suc a)))
+take-drop (x ∷ xs) (suc a) zero h = absurd omega
+take-drop (x ∷ xs) (suc a) (suc b) h =
+    let same : suc b - suc a ≡ b - a = omega in rw same (take-drop xs a b omega)
+
+mod _ {O : Type 0} where
+  seg_app : (l : List (Inst O)) (a b c : ℕ) → a ≤ b → b ≤ c → seg l a c ≡ seg l a b ++ seg l b c
+  seg_app l a b c x y =
+      let n : c - a ≡ (b - a) + (c - b) = omega in
+      let s : a + (b - a) ≡ b = omega in
+      let e : drop (b - a) (drop a l) ≡ drop b l =
+        drop-drop a (b - a) l ∙ ap (λ (k : ℕ). drop k l) s in
+      rw n (
+        take-add (b - a) (c - b) (drop a l)
+        ∙ ap (λ (y : List (Inst O)). take (b - a) (drop a l) ++ take (c - b) y) e)
+
+  seg_same :
+      (l l' : List (Inst O)) (a b : ℕ) → a ≤ b → take b l' ≡ take b l → seg l' a b ≡ seg l a b
+  seg_same l l' a b x e = take-drop l' a b x ∙ ap (drop a) e ∙ sym (take-drop l a b x)
+
+mod _ {O C : Type 0} where
+  -- a line's rows, turned round, go after those before it
+  pub turn_step : (f f₁ f₂ : Func O C) (row : ℕ) (code rest : List (Inst O))
+      → row ≤ f.ninsts
+      → pushed f row ≡ reverse rest
+      → Appended f f₁ code
+      → Turned f₁ f₂ f.ninsts
+      → pushed f₂ row ≡ reverse (code ++ rest)
+  turn_step f f₁ f₂ row code rest low h a t =
+      let from = f.ninsts in
+      let end = f₂.ninsts in
+      let more : from ≤ end = omega (a.rows, t.count) in
+      let turned : seg f₂.insts from end ≡ reverse code = t.rows ∙ ap reverse a.new in
+      let head : seg f₂.insts row from ≡ reverse rest =
+        seg_same f.insts f₂.insts row from low (t.written ∙ a.old) ∙ h in
+      seg_app f₂.insts row from end low more
+      ∙ ap₂ (λ (x y : List (Inst O)). x ++ y) head turned
+      ∙ sym (reverse-append code rest)
+
+mod _ {S O C : Type 0} where
+  -- ---- the walk up a block
+  pub record InBlock (c c' : Cx S O C) : Type 0 where
+    pub same_source : source c' ≡ source c
+    pub same_id : (out c').id ≡ (out c).id
+    pub same_block : c'.block ≡ c.block
+    pub same_first : c'.first ≡ c.first
+    pub same_kept : c'.kept ≡ c.kept
+    pub same_names : Names c c'
+    pub same_flow : (tables c').flow ≡ (tables c).flow
+    pub same_graph : (tables c').graph ≡ (tables c).graph
+
+  -- what the lines from k on and the end of the block want
+  abbrev pub WantedFrom : Cx S O C → ℕ → Live
+  WantedFrom c k = wanted (drop k (code_of c).0) λ q.
+      is_one_of (end_regs (code_of c).1) q
+      || at_exit (tables c).flow (tables c).graph (block_of c) q
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  pub record Walking (s : Signatures) (c cx : Cx S O C) (row : ℕ) (term : LowTerm C) : Type 0 where
+    pub ready : Ready χ cx
+    pub same : InBlock c cx
+    pub nothing : (tables cx).nreads ≡ 0
+    pub seen : SeenBefore cx (block_of c + 1)
+    pub fine :
+        Fine cx
+        → Fine c
+          × (code : List (Inst O)) × Walked
+              (places_at s)
+              (graph_of c)
+              (frame_of χ c)
+              (block_of c)
+              row
+              (out cx)
+              (code_of c)
+              term
+              (place_of cx)
+              (live_of cx)
+              code
+          × (pushed (out cx) row ≡ reverse code)
+          × (row ≡ row_of cx)
+          × ((r : ℕ)
+              → Passes (live_of cx r)
+              → Passes (WantedFrom c (place_of cx) r) ⊎ ReadAt (point_of cx) r)
+          × Grew (block_of c) row (out c) (out cx)
+
+mod _ {S O C : Type 0} where
+  -- cx with its place one line up
+  pub record StepUp (cx c₁ : Cx S O C) : Type 0 where
+    pub same_source : source c₁ ≡ source cx
+    pub same_out : out c₁ ≡ out cx
+    pub same_tables : tables c₁ ≡ tables cx
+    pub same_block : c₁.block ≡ cx.block
+    pub same_first : c₁.first ≡ cx.first
+    pub same_kept : c₁.kept ≡ cx.kept
+    pub same_names : Names cx c₁
+    pub same_outcome : c₁.outcome ≡ cx.outcome
+    pub up : c₁.at + 1 ≡ cx.at
+    pub inside : cx.first ≤ c₁.at
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- the point in the block moved up one line
+  pub Ready-up :
+      (cx c₁ : Cx S O C) → Ready χ cx → StepUp cx c₁ → (tables cx).nreads ≡ 0 → Ready χ c₁
+  Ready-up cx c₁ r u none = record {
+    built = rw u.same_out r.built;
+    read = subst MidGrown.Sized (sym u.same_source) r.read;
+    shaped = subst Shaped (sym u.same_source) r.shaped;
+    closed = rw (u.same_tables, u.same_source) r.closed;
+    sized = rw u.same_tables r.sized;
+    noted = rw u.same_tables r.noted;
+    noted_small = λ q t. absurd (rw (u.same_tables, none) at t);
+    noted_read = λ q t. absurd (rw (u.same_tables, none) at t);
+    kept-is = rw (u.same_kept, u.same_source) r.kept-is;
+    flowing = rw (u.same_tables, u.same_source) r.flowing;
+    reached = rw (u.same_tables, u.same_block) r.reached;
+    head = λ e.
+        let h = r.head (rw (← u.same_out) e) in
+        record {
+          kept = rw (u.same_kept, u.same_source) h.kept;
+          regs = rw (u.same_kept, u.same_out) h.regs;
+          vectors = rw (u.same_kept, u.same_out) h.vectors;
+          count = rw (u.same_out, u.same_source) h.count;
+          area = rw (u.same_out, u.same_source) h.area;
+          stack = rw u.same_out h.stack;
+        };
+    in_source = rw (u.same_source, u.same_block) r.in_source;
+    block_row = rw (u.same_first, u.same_source, u.same_block) r.block_row;
+    in_block = rw u.same_first u.inside;
+    to_end = rw (u.same_first, u.same_source, u.same_block) (omega (u.up, r.to_end));
+    below = λ e. rw (u.same_out, u.same_block) (r.below (rw (← u.same_out) e));
+  }
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- the line above the point is in the block
+  pub step_less :
+      (cx c₁ : Cx S O C) → Ready χ cx → StepUp cx c₁ → c₁.at < c₁.first + (mid_block c₁).insts.len
+  step_less cx c₁ r u = rw (u.same_first, u.same_source, u.same_block) (omega (u.up, r.to_end))
+
+-- ---- revive_reads: what the line read joins what is live
+live_and :
+    (l x : Bool) (row : Seen) (b : ℕ) → (l && seen_live row b (l && x)) ≡ (l && seen_live row b x)
+live_and true x row b = refl
+live_and false x row b = refl
+
+mod _ {S O C : Type 0} where
+  pub live_in_lem : (c : Cx S O C) (r : ℕ)
+      → live_of c r ≡ (ltb r (source c).nregs && live_in (tables c) (block_of c) r)
+  live_in_lem c r =
+      live_and (ltb r (source c).nregs) (at_exit (tables c).flow (tables c).graph (block_of c) r)
+        (get_or (tables c).seen r Seen.Never) (block_of c)
+
+  -- c' is c with the running set read in
+  pub record ReadIn (c c' : Cx S O C) : Type 0 where
+    pub same_source : source c' ≡ source c
+    pub same_out : out c' ≡ out c
+    pub same_block : c'.block ≡ c.block
+    pub same_first : c'.first ≡ c.first
+    pub same_at : c'.at ≡ c.at
+    pub same_kept : c'.kept ≡ c.kept
+    pub same_names : Names c c'
+    pub same_outcome : c'.outcome ≡ c.outcome
+    pub sized : TablesSized (tables c')
+    pub joined : (q : ℕ)
+        → live_in (tables c') (block_of c) q
+          ≡ (is_one_of (noted_in (tables c)) q || live_in (tables c) (block_of c) q)
+    pub nothing : (tables c').nreads ≡ 0
+    pub same_flow : (tables c').flow ≡ (tables c).flow
+    pub same_graph : (tables c').graph ≡ (tables c).graph
+    pub same_full : (tables c').full ≡ (tables c).full
+    pub seen : (n : ℕ)
+        → TablesSeen (tables c) n (block_of c + 1)
+        → TablesSeen (tables c') n (block_of c + 1)
+
+join_live : (l h x : Bool) → (Passes h → Passes l) → (l && (h || x)) ≡ (h || (l && x))
+join_live true h x p = refl
+join_live false true x p = absurd (p tt)
+join_live false false x p = refl
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  pub read-Live :
+      (c c' : Cx S O C) → Ready χ c → ReadIn c c' → (r : ℕ) → live_of c' r ≡ reading_of c r
+  read-Live c c' ready i r =
+      let same_block : block_of c' ≡ block_of c = ap (λ (l : Label). l.id) i.same_block in
+      let l = ltb r (source c).nregs in
+      let h = is_one_of (noted_of c) r in
+      let x = live_in (tables c) (block_of c) r in
+      let first : live_of c' r ≡ (l && (h || x)) =
+        live_in_lem c' r ∙ rw (i.same_source, same_block, i.joined r) refl in
+      first
+      ∙ join_live l h x (λ y. Passes-ltb r (source c).nregs (ready.noted_small r y))
+      ∙ ap (λ (y : Bool). h || y) (sym (live_in_lem c r))
+
+mod _ {O C : Type 0} where
+  -- the rows turned are the only change
+  pub Grew-Turned : (n first : ℕ) (f f' : Func O C) → Turned f f' first → Grew n first f f'
+  Grew-Turned n first f f' t = record {
+    id = t.same_id;
+    whole = λ e. sym t.same_full ∙ e;
+    rows = omega t.count;
+    count = t.same_nblocks;
+    outgoing = t.same_outgoing;
+    area = t.same_area;
+    closed = ap (take n) t.same_blocks;
+    written = t.written;
+    cases = ap (take f.ncases) t.same_cases;
+    tables = omega t.same_ncases;
+    regs = omega t.same_nregs;
+    vectors = omega t.same_nxmms;
+  }
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  pub Ready-read : (c c' : Cx S O C) → Ready χ c → ReadIn c c' → Ready χ c'
+  Ready-read c c' r i = record {
+    built = rw i.same_out r.built;
+    read = subst MidGrown.Sized (sym i.same_source) r.read;
+    shaped = subst Shaped (sym i.same_source) r.shaped;
+    closed = rw (i.same_flow, i.same_graph, i.same_source) r.closed;
+    sized = i.sized;
+    noted = omega i.nothing;
+    noted_small = λ q t. absurd (rw i.nothing at t);
+    noted_read = λ q t. absurd (rw i.nothing at t);
+    kept-is = rw (i.same_kept, i.same_source) r.kept-is;
+    flowing = rw (i.same_flow, i.same_graph, i.same_source) r.flowing;
+    reached = rw (i.same_graph, i.same_block) r.reached;
+    head = λ e.
+        let h = r.head (rw (← i.same_out) e) in
+        record {
+          kept = rw (i.same_kept, i.same_source) h.kept;
+          regs = rw (i.same_kept, i.same_out) h.regs;
+          vectors = rw (i.same_kept, i.same_out) h.vectors;
+          count = rw (i.same_out, i.same_source) h.count;
+          area = rw (i.same_out, i.same_source) h.area;
+          stack = rw i.same_out h.stack;
+        };
+    in_source = rw (i.same_source, i.same_block) r.in_source;
+    block_row = rw (i.same_first, i.same_source, i.same_block) r.block_row;
+    in_block = rw (i.same_first, i.same_at) r.in_block;
+    to_end = rw (i.same_first, i.same_at, i.same_source, i.same_block) r.to_end;
+    below = λ e. rw (i.same_out, i.same_block) (r.below (rw (← i.same_out) e));
+  }
+
+mod _ {S O C : Type 0} where
+  -- c' is c with the rows from first on turned round
+  pub record TurnedIn (c c' : Cx S O C) (first : ℕ) : Type 0 where
+    pub same_source : source c' ≡ source c
+    pub same_tables : tables c' ≡ tables c
+    pub same_block : c'.block ≡ c.block
+    pub same_first : c'.first ≡ c.first
+    pub same_at : c'.at ≡ c.at
+    pub same_kept : c'.kept ≡ c.kept
+    pub same_names : Names c c'
+    pub same_outcome : c'.outcome ≡ c.outcome
+    pub sized : Sized (out c')
+    pub turned : Turned (out c) (out c') first
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  pub Ready-turned : (c c' : Cx S O C) (first : ℕ) → Ready χ c → TurnedIn c c' first → Ready χ c'
+  Ready-turned c c' first r i =
+      let t = i.turned in
+      record {
+        built = i.sized;
+        read = subst MidGrown.Sized (sym i.same_source) r.read;
+        shaped = subst Shaped (sym i.same_source) r.shaped;
+        closed = rw (i.same_tables, i.same_source) r.closed;
+        sized = rw i.same_tables r.sized;
+        noted = rw i.same_tables r.noted;
+        noted_small = rw (i.same_tables, i.same_source) r.noted_small;
+        noted_read =
+            rw (i.same_tables, i.same_source, i.same_block, i.same_first, i.same_at) r.noted_read;
+        kept-is = rw (i.same_kept, i.same_source) r.kept-is;
+        flowing = rw (i.same_tables, i.same_source) r.flowing;
+        reached = rw (i.same_tables, i.same_block) r.reached;
+        head = λ e.
+            let h = r.head (sym t.same_full ∙ e) in
+            record {
+              kept = rw (i.same_kept, i.same_source) h.kept;
+              regs = rw (i.same_kept, t.same_nregs) h.regs;
+              vectors = rw (i.same_kept, t.same_nxmms) h.vectors;
+              count = rw (t.same_nblocks, i.same_source) h.count;
+              area = rw (t.same_area, i.same_source) h.area;
+              stack = rw t.same_outgoing h.stack;
+            };
+        in_source = rw (i.same_source, i.same_block) r.in_source;
+        block_row = rw (i.same_first, i.same_source, i.same_block) r.block_row;
+        in_block = rw (i.same_first, i.same_at) r.in_block;
+        to_end = rw (i.same_first, i.same_at, i.same_source, i.same_block) r.to_end;
+        below = λ e. rw (t.same_blocks, i.same_block, t.count) (r.below (sym t.same_full ∙ e));
+      }

@@ -1,0 +1,156 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `main`, whose signature gives the program's exit status whatever result it writes.
+
+ghost { from Rattle.typeck.specs.Ids use Builds, Grows, HasExpr, HasTy, NamesFunction };
+
+use crate::checker::Checker;
+use crate::context::{Frame, Target};
+use crate::{Callee, Error, Expr, ExprKind, Feature, Statement};
+use base::{SmallVec, Span};
+use syntax::{Block, Function};
+use types::{Head, Item, LangItem, Scalar, Ty};
+
+impl<'src> Checker<'src> {
+    /// The result that `main` writes, and where.
+    pub(crate) fn result_of_main(&mut self, main: Function<'src>) -> (Ty, Span)
+        ensures { Grows self.old.cx self.new.cx × HasTy self.new.cx result.0 }
+    {
+        match main.result() {
+            Some(written) => (self.resolve_type(written), written.span()),
+            None => (self.cx.unit(), main.name().span()),
+        }
+    }
+
+    /// `enter_main(()); leave_main(status)`, so that `std` can buffer what is printed in between.
+    /// Any other program has no buffer to empty, and a test runs inside its harness's `main`.
+    pub(crate) fn body_of_main(
+        &mut self,
+        span: Span,
+        block: Block<'src>,
+        written: Ty,
+        is_test: bool,
+    ) -> Expr
+        requires { HasTy self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let status = self.status_of_main(span, block, written);
+        if is_test || !self.buffers_output() {
+            return status;
+        }
+
+        let unit = self.unit(span);
+        let enter = self.pass_to(span, LangItem::EnterMain, unit);
+        let leave = self.pass_to(span, LangItem::LeaveMain, status);
+        let statements = self.cx.add_statements(&[Statement::Expr(enter)]);
+        let ty = self.cx.ty(leave);
+        self.cx.add(ExprKind::Block(statements, leave), ty, span)
+    }
+
+    fn buffers_output(&self) -> bool {
+        self.cx.main_may_print() && self.cx.lang(LangItem::EnterMain).is_some()
+    }
+
+    /// `Termination::report('body: { .. }).to_u8()`, where a `return` leaves the block. So the body's
+    /// variables are dropped before its result is reported.
+    fn status_of_main(&mut self, span: Span, block: Block<'src>, written: Ty) -> Expr
+        requires { HasTy self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (status, head) = (self.cx.frame().result, self.head(written));
+        let is_status = head == self.cx.head(status);
+        if is_status && !self.buffers_output() {
+            return self.check_block(block, status);
+        }
+
+        let target = Target {
+            outer: None,
+            is_loop: false,
+            needs_label: true,
+            ty: Some(written),
+            is_reached: false,
+        };
+        let label = self.cx.add_target(Span::new(0, 0), target);
+        self.cx.set_frame(Frame {
+            result: written,
+            returns_to: Some(label),
+            ..self.cx.frame()
+        });
+        let checked = self.check_block(block, written);
+        let inner = self.ending_temporaries(checked);
+        let body = self.cx.add(ExprKind::Labeled(label, inner), written, span);
+        if is_status {
+            return body;
+        }
+
+        // The first two need no `std`, and leave nothing to prove.
+        match head {
+            Head::Never => self.cx.add(ExprKind::NeverToAny(body), status, span),
+            Head::Scalar(Scalar::Unit) => {
+                let statements = self.cx.add_statements(&[Statement::Expr(body)]);
+                let success = self.cx.add(ExprKind::Constant(0), status, span);
+                self.cx
+                    .add(ExprKind::Block(statements, success), status, span)
+            }
+            _ if self.cx.lang(LangItem::Report).is_none() => self.reject(span, Error::MainNeedsStd),
+            _ => {
+                let code = self.pass_to(span, LangItem::Report, body);
+                let number = self.pass_to(span, LangItem::ExitStatus, code);
+                self.coerce(number, status)
+            }
+        }
+    }
+
+    /// Calls a lang item that has one parameter.
+    fn pass_to(&mut self, span: Span, lang: LangItem, argument: Expr) -> Expr
+        requires { HasExpr self.old.cx argument × NamesFunction lang }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Some(id) = self.cx.lang(lang) else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+        let (function, declared) = self.cx.signature(id);
+        let types = self.cx.fresh_arguments(function);
+
+        let mut signature = SmallVec::new();
+        self.require_bounds(span, function, types.as_slice());
+        self.add_signature(
+            span,
+            function,
+            declared.ty(),
+            types.as_slice(),
+            None,
+            &mut signature,
+        );
+        let &[result, parameter] = signature.as_slice() else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+        self.expect(span, self.cx.ty(argument), parameter);
+        self.solve();
+
+        let callee = Callee::Item(id, self.cx.add_types(types.as_slice()));
+        let arguments = self.cx.add_exprs(&[argument]);
+        self.cx.add(ExprKind::Call(callee, arguments), result, span)
+    }
+
+    /// Only the compiler calls `main` or a `drop`, and only the harness calls a test that has a result.
+    pub(crate) fn refuse_naming(&mut self, span: Span, function: &Item)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if function.is_entry_point()
+            && (!function.is_test_with_result() || self.is_in_this_crate(function))
+        {
+            self.report(span, Error::Unsupported(Feature::CallOfMain));
+        } else if is_drop(function) {
+            self.report(span, Error::ExplicitDrop);
+        }
+    }
+}
+
+/// The trait's method, or an impl's. No other of that name gets its value in place.
+fn is_drop(function: &Item) -> bool {
+    let in_place = Some(types::Receiver::Reference(types::Access::Owning));
+    matches!(function.kind(), types::ItemKind::Function(it) if it.receiver() == in_place)
+        && function.path().last() == "drop"
+}

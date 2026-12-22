@@ -1,0 +1,612 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading a table's words.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement
+from Rattle.assembler.specs.Lemmas.Running use
+    AreWords, IsValidWorld, assume_valid, set_register-same, set_register-twice
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_register
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    HasDescriptor, Passing, by_address, in_word, word_passing
+from Rattle.x64_refinement.specs.Instructions use Address, Mem, Mov, Rbp, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    InSlot, LoadSlot, LoadTable, home_in, info_in, size_in
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, ShapeId, Shapes, SparesAreClosed, above, all_types, array_kind, below, depth_after,
+    fixed_repr, largest_fixed, local_repr, local_ty, long_repr, open_repr, other_kind, repr_of,
+    repr_of_known, repr_of_shape, scalar_kind, source_repr, tables_home, type_repr
+from Rattle.x64_refinement.specs.Internal.Generic use code_in
+from Rattle.x64_refinement.specs.Internal.Instance use IsInstance, IsOpenLocal, home_at
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, CanRead, DescribedIn, Heap, Shared, assuming, at_core,
+    frame_base, go, the_context, the_declarations, world_at
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Ready, Scope, away_facts, bounds, is_open, kept, own_type, source_cases, type_repr-as
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-above, effective-below
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Frames use Frame
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use binary32
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    FunctionId, Local, TermIndex, Ty, generic, i128, local_types, u128, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, lookup, scalar
+from RattleLanguage.Value use Callee, to_function
+from RattleLists.Elements use at_below
+from RattleMachine.Thread use Computation
+from RattleTables.Executable use code_for
+from RattleTables.Format use scalar_flag
+from RattleTables.Metadata use HasLayout, digit_of, has_flag, is_scalar_type
+use RattleTables.Prepared
+from RattleTables.Proofs.Growing use still_has_layout
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Reads use AreTables
+from RattleTables.Requests use Home, Request, in_argument, in_slot, term_request
+from RattleTables.Table use IsIn, Table
+use RattleTables.View
+from native.Bits use two-pow-le-two-pow
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsTable : Shared → (address : ℕ) → Concrete → Type 0
+IsTable shared = View.Represents shared.tables.view
+
+pub record IsLaidOut {linked : Linked} (this : Activation linked) (shared : Shared) (address : ℕ)
+    (ty : Concrete) : Type 0 where
+  pub is_table : IsTable shared address ty
+  pub words : HasLayout (the_declarations this) shared.tables.view.word address ty
+
+mod _ {linked : Linked} (this : Activation linked) where
+  pub same_declarations : this.host.linking.executable.program.declarations ≡ the_declarations this
+  same_declarations =
+      ap (λ (program : Program). program.declarations)
+        this.host.has_table_runtime.data_agree.has_program
+
+  pub from_prepared : (shared : Shared) (address : ℕ) (ty : Concrete)
+      → Prepared.IsLaidOut this.host.linking.executable shared.tables.view address ty
+      → IsLaidOut this shared address ty
+  from_prepared shared address ty it = record {
+    is_table = it.0;
+    words =
+        subst (λ declarations. HasLayout declarations shared.tables.view.word address ty)
+          same_declarations it.1;
+  }
+
+  pub to_prepared : {shared : Shared} {address : ℕ} {ty : Concrete}
+      → IsLaidOut this shared address ty
+      → Prepared.IsLaidOut this.host.linking.executable shared.tables.view address ty
+  to_prepared {shared} {address} {ty} it = (it.is_table,
+      subst⁻¹ (λ declarations. HasLayout declarations shared.tables.view.word address ty)
+        same_declarations it.words)
+
+  abbrev pub IsAnswerTo : Shared → Request → (n : ℕ) → Type 0
+  IsAnswerTo shared request n =
+      Prepared.Answers this.host.linking.executable shared.tables.view this.environment n request
+
+mod _ {linked : Linked} (this : Activation linked) (h : Heap) (s : Core) where
+  -- An instruction can read this number at this address.
+  pub record ReadsAs (address : Address) (n : ℕ) : Type 0 where
+    pub can_read : CanRead this h (effective address s) 8
+    pub has_word : load 8 (effective address s) s.bytes ≡ n
+
+  -- What the laid-out table in a register says of its type.
+  pub record ShowsLayout (table : Register) (ty : Concrete) : Type 0 where
+    pub layout : Layout
+    pub has_layout : layout_of (the_declarations this) ty ≡ some layout
+    pub size : ReadsAs (size_in table) layout.size
+    pub info : ℕ
+    pub has_info : ReadsAs (info_in table) info
+    pub is_set : 0 < info
+    pub align : 2 ^ (info % 64) ≡ layout.align
+    pub is_scalar :
+        word_passing ty ≡ cond (has_flag info scalar_flag && leb layout.size 8) in_word by_address
+
+  -- All that `LoadTable` needs of the frame.
+  pub record HasOwnTable : Type 0 where
+    pub has_rbp : (s.register Rbp ≡ frame_base this) × (8 ≤ frame_base this)
+    pub can_read : CanRead this h (frame_base this - 8) 8
+    pub has_started : can_start (the_context this) this.plan.f ≡ true
+    pub spares_are_closed : SparesAreClosed this.plan
+    pub is_instance :
+        this.plan.instantiates ≡ true
+        → IsInstance this.host.linking.executable h.shared.tables.view
+            (load 8 (frame_base this - 8) s.bytes)
+            this.plan
+            (the_context this)
+
+abbrev passing_for : Ty → Option Layout → Passing
+passing_for _ (some layout) = cond (leb layout.size 8) in_word by_address
+passing_for ty none = word_passing (scalar ty)
+
+passed_by_size : (ty : Ty) → word_passing (scalar ty) ≡ passing_for ty (scalar_layout x86_64 ty)
+passed_by_size (Ty.int u8) = refl
+passed_by_size (Ty.float binary32) = refl
+passed_by_size (Ty.maybe_nan binary32) = refl
+passed_by_size _ = refl
+
+-- A 128-bit integer is a scalar too, so the code has to look at the size.
+pub takes_a_word : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (ty : Concrete) (layout : Layout) → layout_of declarations ty ≡ some layout
+    → word_passing ty ≡ cond (is_scalar_type ty && leb layout.size 8) in_word by_address
+takes_a_word _ is_for_x86 (scalar ty) _ has_layout =
+    passed_by_size ty
+    ∙ ap (passing_for ty) (ap (λ target. scalar_layout target ty) (sym is_for_x86) ∙ has_layout)
+takes_a_word _ _ _ _ _ = refl
+
+at_least_two_words : (plan : Plan) (count : ℕ) → 16 ≤ depth_after plan count
+unfolding depth_after
+at_least_two_words _ zero = omega only
+at_least_two_words plan (suc count) = omega only (at_least_two_words plan count)
+
+pub reads_at :
+    {linked : Linked} (this : Activation linked) (h : Heap) (s : Core) (address : Address)
+    (actual n : ℕ)
+    → effective address s ≡ actual
+    → CanRead this h actual 8
+    → load 8 actual s.bytes ≡ n
+    → ReadsAs this h s address n
+reads_at this h s _ _ _ same can_read has_word = record {
+  can_read = subst⁻¹ (λ a. CanRead this h a 8) same can_read;
+  has_word = ap (λ a. load 8 a s.bytes) same ∙ has_word;
+}
+
+pub still_laid_out :
+    {linked : Linked} {this : Activation linked} {old new : Shared} {address : ℕ} {ty : Concrete}
+    → Advances this old new
+    → IsLaidOut this old address ty
+    → IsLaidOut this new address ty
+still_laid_out advances it = record {
+  is_table = advances.tables.table_at _ _ it.is_table;
+  words = still_has_layout advances.tables it.words;
+}
+
+small_exponent : (n : ℕ) → 2 ^ n < 2 ^ 64 → n < 64
+small_exponent n is_small =
+    by_test (ltb n 64) (λ holds. grind_qf only holds)
+      λ fails.
+        let is_large : 64 ≤ n = grind_qf only fails in
+        absurd (omega only (is_small, two-pow-le-two-pow 64 n is_large))
+
+mod _ {declarations : Declarations} {word : ℕ → Option ℕ} {table : ℕ} {ty : Concrete}
+    (it : HasLayout declarations word table ty) where
+  pub info_is_set : 0 < it.info
+  info_is_set =
+      by_test (ltb 0 it.info) (λ holds. grind_qf only holds)
+        λ fails.
+          let is_zero : it.info ≡ 0 = grind_qf only fails in
+          absurd (none-ne-some it.layout (it.depth.from_then_on 0 (omega only is_zero)))
+
+  info_has_align : 2 ^ (it.info % 64) ≡ it.layout.align
+  info_has_align =
+      let is_small =
+        small_exponent (digit_of it.info 0 8)
+          (subst⁻¹ (λ n. n < 2 ^ 64) it.align (omega only it.is_small.1)) in
+      let same : it.info % 64 ≡ digit_of it.info 0 8 = omega only is_small in
+      ap (λ k. 2 ^ k) same ∙ it.align
+
+-- The descriptor at this origin has that function's thunk.
+abbrev pub LeadsTo :
+    {linked : Linked} → Activation linked → Heap → (origin : ℕ) → FunctionId → Type 0
+LeadsTo {linked} this h origin id =
+    (h.shared.tables.view.word (origin - 8) ≡ some (linked.address (Symbol.Thunk id)))
+    ⊎ ((callee : Callee) × (callee.id ≡ id)
+        × this.host.linking.IsConstant (to_function origin callee))
+
+-- What a thread may always assume of the cache.
+pub record SeesCache {linked : Linked} (this : Activation linked) (h : Heap) (bytes : ℕ → ℕ)
+    : Type 0 where
+  pub are_tables : AreTables this.host.linking.executable h.shared.tables.view
+  pub word : (address n : ℕ)
+      → h.shared.tables.view.word address ≡ some n
+      → ((0 < address) × (address < 2 ^ 47)) × CanRead this h address 8 × (load 8 address bytes ≡ n)
+
+sees_cache :
+    {linked : Linked} (this : Activation linked) (frames : List Frame) (tree : Computation)
+    (h : Heap) (bytes : ℕ → ℕ)
+    → IsValidWorld (world_at this frames tree h) bytes
+    → SeesCache this h bytes
+sees_cache this frames tree h bytes valid = record {
+  are_tables = this.host.has_table_runtime.data_agree.are_tables _ valid.is_reachable;
+  word = λ address n.
+      this.host.has_table_runtime.has_word (world_at this frames tree h) bytes address n valid;
+}
+
+pub table_is_not_null : {linked : Linked} {this : Activation linked} {h : Heap} {bytes : ℕ → ℕ}
+    → SeesCache this h bytes
+    → (address : ℕ) (value : Concrete) → IsTable h.shared address value
+    → 0 < address
+table_is_not_null cache address value is_table =
+    omega only (cache.are_tables.tables address (Table.value_table value) is_table).0
+
+mod _ {linked : Linked} {this : Activation linked} {h : Heap} (s : Core)
+    (cache : SeesCache this h s.bytes) (base : Register) (offset n : ℕ) where
+  pub reads_above :
+      h.shared.tables.view.word (s.register base + offset) ≡ some n
+      → ReadsAs this h s (above base offset) n
+  reads_above is_filled =
+      let (is_low, can_read, has_word) = cache.word _ n is_filled in
+      reads_at this h s (above base offset) _ n (effective-above base offset s (omega only is_low))
+        can_read has_word
+
+  pub reads_below :
+      AreWords s
+      → h.shared.tables.view.word (s.register base - offset) ≡ some n
+      → ReadsAs this h s (below base offset) n
+  reads_below words is_filled =
+      let (is_low, can_read, has_word) = cache.word _ n is_filled in
+      reads_at this h s (below base offset) _ n
+        (effective-below base offset s (omega only is_low, words.register base)) can_read has_word
+
+long_is_closed : (found : Option ShapeId) (term : TermIndex) → ¬ (long_repr found ≡ open_repr term)
+long_is_closed none _ same = cc only same
+long_is_closed (some _) _ same = cc only same
+
+pub open_is_generic : (shapes : Shapes) (ty : Ty) (term : TermIndex)
+    → repr_of shapes ty ≡ open_repr term
+    → ty ≡ generic term
+open_is_generic shapes (generic own) term is_open = by_shape (shapes.shape (generic own)) is_open
+  where
+    not_scalar : (it : Ty) → ¬ (repr_of_known shapes it ≡ open_repr term)
+    not_scalar (Ty.int u128) same = long_is_closed _ term same
+    not_scalar (Ty.int i128) same = long_is_closed _ term same
+    not_scalar (Ty.int _) same = cc only same
+    not_scalar _ same = cc only same
+
+    by_shape : (found : Option ShapeId)
+        → repr_of_shape shapes own found ≡ open_repr term
+        → Ty.generic own ≡ generic term
+    by_shape none same = cc only same
+    by_shape (some shape) same =
+        let sized : (fits : Bool)
+            → cond fits (fixed_repr (shapes.size shape) shape) (open_repr own) ≡ open_repr term
+            → Ty.generic own ≡ generic term =
+          elim [ true ↦ λ equal. cc only equal | false ↦ λ equal. cc only equal ] in
+        (elim (shapes.kind shape)
+            as (λ kind. shapes.kind shape ≡ kind → Ty.generic own ≡ generic term) [
+              | scalar_kind it ↦ λ is_kind. absurd (not_scalar it (rw is_kind at same))
+              | array_kind _ ↦
+                  λ is_kind. sized (leb (shapes.size shape) largest_fixed) (rw is_kind at same)
+              | other_kind ↦
+                  λ is_kind. sized (leb (shapes.size shape) largest_fixed) (rw is_kind at same)
+            ])
+          refl
+open_is_generic _ (Ty.int u128) term is_open = absurd (long_is_closed _ term is_open)
+open_is_generic _ (Ty.int i128) term is_open = absurd (long_is_closed _ term is_open)
+open_is_generic _ (Ty.int _) _ is_open = absurd (cc only is_open)
+open_is_generic _ _ _ is_open = absurd (cc only is_open)
+
+-- An open local's type has a value, if the function can start.
+abbrev pub HasOpenType : Plan → Local → TermIndex → Type 0
+HasOpenType plan local term =
+    (local < length (local_types plan.f)) × (type_repr plan local ≡ open_repr term)
+
+pub has_open_type : (plan : Plan) (local : Local) (term : TermIndex)
+    → SparesAreClosed plan
+    → local_repr plan local ≡ open_repr term
+    → HasOpenType plan local term
+has_open_type plan local term are_closed is_open =
+    (are_closed local term is_open, type_repr-as plan local _ is_open λ never. cc only never)
+
+pub has_open_source : (plan : Plan) (local : Local) (term : TermIndex)
+    → SparesAreClosed plan
+    → source_repr plan local ≡ open_repr term
+    → HasOpenType plan local term
+has_open_source plan local term are_closed is_open = elim (source_cases plan local) [
+  | inl it ↦ ((away_facts plan local (grind_qf only it.0)).1, sym it.1 ∙ is_open)
+  | inr it ↦ has_open_type plan local term are_closed (sym it.1 ∙ is_open)
+]
+
+pub open_type : {linked : Linked} (this : Activation linked) (local : Local) (term : TermIndex)
+    → can_start (the_context this) this.plan.f ≡ true
+    → HasOpenType this.plan local term
+    → (get_elem? (local_types this.plan.f) local ≡ some (generic term))
+      × ((ty : Concrete) × (lookup this.environment term ≡ some ty))
+open_type this local term has_started (exists, is_open) =
+    let is_generic = open_is_generic this.plan.shapes (local_ty this.plan local) term is_open in
+    let is_listed : get_elem? (local_types this.plan.f) local ≡ some (generic term) =
+      let (ty, found) = at_below (local_types this.plan.f) local exists in
+      found ∙ ap some (sym (own_type this.plan local ty found) ∙ is_generic) in
+    let (layout, has_layout) = TableLists.value_in (type_layout (the_context this) (generic term)) (
+      TableLists.holds_at (λ ty. is_some (type_layout (the_context this) ty))
+        (local_types this.plan.f) (grind_qf only has_started) local is_listed) in
+    let (ty, has_value, _) = bind_found (lookup this.environment term) _ has_layout in
+    (is_listed, (ty, has_value))
+
+pub open_local_type :
+    {linked : Linked} (this : Activation linked) (local : Local) (term : TermIndex)
+    → can_start (the_context this) this.plan.f ≡ true
+    → SparesAreClosed this.plan
+    → local_repr this.plan local ≡ open_repr term
+    → (get_elem? (local_types this.plan.f) local ≡ some (generic term))
+      × ((ty : Concrete) × (lookup this.environment term ≡ some ty))
+open_local_type this local term has_started are_closed is_open =
+    open_type this local term has_started (has_open_type this.plan local term are_closed is_open)
+
+pub own_table_of :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (h : Heap) (s : Core)
+    → Ready scope rsp locals h.shared (kept s)
+    → IsWellFormed this.host.setting h.shared.memory s.bytes
+    → HasOwnTable this h s
+own_table_of {this} {scope} h s ready well_formed =
+    let two_words = at_least_two_words this.plan (length (all_types this.plan)) in
+    record {
+      has_rbp = (ready.has_rbp, omega only (scope.places.is_ordered, bounds this));
+      can_read = λ a low high. rw (
+          is_unreachable ready.frame well_formed a
+            (inl (inl (omega only (two_words, bounds this, low, high)))));
+      has_started = scope.places.has_started;
+      spares_are_closed = scope.places.spares_are_closed;
+      is_instance = λ instantiates.
+          rw (ready.frame.has_own_table instantiates).0 (ready.frame.has_own_table instantiates).1;
+    }
+
+-- The pointer is to a descriptor in the cache, or to a constant one.
+abbrev pub IsResolved :
+    {linked : Linked} → Activation linked → Shared → (origin : ℕ) → Callee → Type 0
+IsResolved this shared origin callee =
+    (shared.tables.view.table_at origin ≡ some (Table.descriptor callee))
+    ⊎ this.host.linking.IsConstant (to_function origin callee)
+
+mod _ {linked : Linked} {this : Activation linked} {aim : Aim this} {tree : Computation} {h : Heap}
+    {pc : ℕ} {s : Core} where
+  pub seeing_cache : (SeesCache this h s.bytes → At aim tree h pc s) → At aim tree h pc s
+  seeing_cache rest = record {
+    from = assume_valid λ valid. (rest (sees_cache this aim.frames tree h s.bytes valid)).from;
+  }
+
+  pub reading_layout : (table : Register) (ty : Concrete)
+      → IsLaidOut this h.shared (s.register table) ty
+      → (ShowsLayout this h s table ty → At aim tree h pc s)
+      → At aim tree h pc s
+  reading_layout table ty it rest = seeing_cache λ cache. assuming λ _ words. rest (record {
+    layout = it.words.layout;
+    has_layout = it.words.has_layout;
+    size = reads_below s cache table 8 _ words it.words.words.0;
+    info = it.words.info;
+    has_info = reads_below s cache table 16 _ words it.words.words.1;
+    is_set = info_is_set it.words;
+    align = info_has_align it.words;
+    is_scalar =
+        takes_a_word (the_declarations this) this.host.is_linked.is_for_x86 ty it.words.layout
+          it.words.has_layout
+        ∙ ap (λ b. cond (b && leb it.words.layout.size 8) in_word by_address)
+            (sym it.words.flags.0);
+  })
+
+  pub not_null : (origin : ℕ) (callee : Callee)
+      → DescribedIn this h.shared.tables (to_function origin callee)
+      → (0 < origin → At aim tree h pc s)
+      → At aim tree h pc s
+  not_null origin _ (inl (inl is_descriptor)) rest =
+      seeing_cache λ cache. rest (omega only (cache.are_tables.tables origin _ is_descriptor).0)
+  not_null origin _ (inl (inr (is_uncallable, _, _, _))) rest =
+      seeing_cache λ cache. rest (omega only (cache.are_tables.tables origin _ is_uncallable).0)
+  not_null origin callee (inr is_constant) rest = record {
+    from = assume_valid λ valid.
+        (rest (
+          omega only
+            (this.host.has_table_runtime.has_constant (world_at this aim.frames tree h) s.bytes
+              origin callee valid is_constant).1.0)).from;
+  }
+
+  -- A descriptor has its function's thunk, or an instance's. Only one in the cache can be of a generic function.
+  pub choosing_code : (origin : ℕ) (callee : Callee)
+      → IsResolved this h.shared origin callee
+      → ((choice : ℕ) (id : FunctionId)
+          → code_for this.host.linking.executable callee choice ≡ some id
+          → LeadsTo this h origin id
+          → HasDescriptor h.shared.tables.view callee origin
+          → this.host.linking.has_thunk id ≡ true
+          → At aim tree h pc s)
+      → At aim tree h pc s
+  choosing_code _ callee (inl is_descriptor) rest = seeing_cache λ cache.
+      let (code, it, is_filled) =
+        (cache.are_tables.tables _ (Table.descriptor callee) is_descriptor).2.code in
+      let known = this.host.has_table_runtime.data_agree in
+      rest it.choice it.id it.is_chosen
+        (inl (is_filled ∙ ap some (known.only_thunks it.id code it.is_at))) (λ _. is_descriptor)
+        (known.listed_have_thunks it.id code it.is_at)
+  choosing_code _ callee (inr is_constant) rest = record {
+    from = assume_valid λ valid.
+        let (is_plain, _, _, _) =
+          this.host.has_table_runtime.has_constant (world_at this aim.frames tree h) s.bytes _
+            callee valid is_constant in
+        (rest 0 callee.id refl (inr (callee, refl, is_constant))
+          (λ is_generic. absurd (omega only (is_generic, ap length is_plain)))
+          (this.host.has_table_runtime.data_agree.constants_have_thunks _ callee is_constant)).from;
+  }
+
+  pub reading_code : (r : Register) (id : FunctionId)
+      → LeadsTo this h (s.register r) id
+      → (ReadsAs this h s (code_in r) (linked.address (Symbol.Thunk id)) → At aim tree h pc s)
+      → At aim tree h pc s
+  reading_code r _ (inl is_filled) rest =
+      seeing_cache λ cache. assuming λ _ words. rest (reads_below s cache r 8 _ words is_filled)
+  reading_code r _ (inr (callee, same, is_constant)) rest = assuming λ _ words. record {
+    from = assume_valid λ valid.
+        let (_, is_low, has_code, can_read) =
+          this.host.has_table_runtime.has_constant (world_at this aim.frames tree h) s.bytes _
+            callee valid is_constant in
+        (rest (
+          reads_at this h s (code_in r) (s.register r - 8) _
+            (effective-below r 8 s (omega only is_low, words.register r)) can_read
+            (has_code ∙ ap (λ id. linked.address (Symbol.Thunk id)) same))).from;
+  }
+
+pub run_load_known :
+    {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} (s : Core) {r : Register} {address : Address} (n : ℕ)
+    → Is (Mov r (Mem address)) at from to
+    → ReadsAs this h s address n
+    → At aim tree h to (set_register r n s)
+    → At aim tree h from s
+run_load_known s {r} _ code it rest =
+    go code tt it.can_read refl
+      (at_core (ap (λ word. set_register r word s) (sym it.has_word)) rest)
+
+is_open_local : (plan : Plan) (local : Local) (term : TermIndex)
+    → get_elem? (local_types plan.f) local ≡ some (generic term)
+    → type_repr plan local ≡ open_repr term
+    → IsOpenLocal plan term
+is_open_local plan local term is_listed of_type = (inr (TableLists.is_in_at _ local is_listed),
+    ap (repr_of plan.shapes) (sym (open_is_generic plan.shapes (local_ty plan local) term of_type))
+      ∙ of_type)
+
+pub reads_home : {linked : Linked} {this : Activation linked} {h : Heap} (s : Core)
+    → SeesCache this h s.bytes
+    → AreWords s
+    → (r : Register) (home : Home) (n : ℕ)
+    → h.shared.tables.view.word (home_at this.plan (s.register r) home) ≡ some n
+    → ReadsAs this h s (home_in this.plan r home) n
+reads_home s cache _ r (in_argument index) n = reads_above s cache r (24 + 8 * index) n
+reads_home {this} {h} s cache words r (in_slot index) n =
+    elim this.plan.is_plain
+      as (λ is_plain.
+        h.shared.tables.view.word
+            (cond is_plain (s.register r + 8 * index) (s.register r - (16 + 8 * index)))
+          ≡ some n
+        → ReadsAs this h s (cond is_plain (above r (8 * index)) (below r (16 + 8 * index))) n) [
+          | true ↦ reads_above s cache r (8 * index) n
+          | false ↦ reads_below s cache r (16 + 8 * index) n words
+        ]
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  -- Finds the word that answers a request.
+  pub run_in_slot :
+      HasOwnTable this h s
+      → (r : Register) (request : Request) (Then : Address → Fragment)
+      → InSlot this.plan r request Then at from to
+      → ((pc table n : ℕ) (word : Address)
+          → Then word at pc to
+          → ReadsAs this h (set_register r table s) word n
+          → IsAnswerTo this h.shared request n
+          → At aim tree h pc (set_register r table s))
+      → At aim tree h from s
+  run_in_slot own r request _ code rest =
+      let table = load 8 (frame_base this - 8) s.bytes in
+      let t = set_register r table s in
+      let same = set_register-same r table s in
+      let (n, is_filled, answers) =
+        (own.is_instance code.has_table).asked code.word request code.is_asked in
+      run_load_known s table code.code.first
+        (reads_at this h s tables_home (frame_base this - 8) _
+          (omega only (own.has_rbp, bounds this)) own.can_read refl)
+        (seeing_cache λ cache. assuming λ _ words.
+          rest _ table n (home_in this.plan r code.word) code.code.rest
+            (reads_home t cache words r code.word n (
+              ap (λ it. h.shared.tables.view.word (home_at this.plan it code.word)) same
+              ∙ is_filled))
+            answers)
+
+  pub run_own_slot :
+      HasOwnTable this h s
+      → (r : Register) (request : Request) → LoadSlot this.plan r request at from to
+      → ((n : ℕ) → IsAnswerTo this h.shared request n → At aim tree h to (set_register r n s))
+      → At aim tree h from s
+  run_own_slot own r request code rest =
+      run_in_slot own r request (λ word. Is (Mov r (Mem word))) code
+        λ _ table n _ loads reads answers.
+          run_load_known (set_register r table s) n loads reads
+            (at_core (sym (set_register-twice r table n s)) (rest n answers))
+
+  mod _ (own : HasOwnTable this h s) (r : Register) (term : TermIndex) where
+    pub run_own_table : (ty : Concrete)
+        → LoadTable this.plan r term at from to
+        → lookup this.environment term ≡ some ty
+        → ((table : ℕ) → IsTable h.shared table ty → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_own_table ty code has_value rest =
+        run_own_slot own r (term_request term) code
+          λ table answers. rest table (answers ty has_value)
+
+    pub run_required_table : (ty : Concrete)
+        → LoadTable this.plan r term at from to
+        → IsIn term this.plan.needs.required ⊎ IsOpenLocal this.plan term
+        → lookup this.environment term ≡ some ty
+        → ((table : ℕ)
+            → IsLaidOut this h.shared table ty
+            → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_required_table ty code is_required has_value rest = seeing_cache λ cache.
+        let laid = (own.is_instance code.has_table).laid_out term ty is_required has_value in
+        run_own_table ty code has_value λ table is_table. rest table (
+          subst (λ it. IsLaidOut this h.shared it ty)
+            (cache.are_tables.is_unique laid.0 table ty laid.1.0 is_table)
+            (from_prepared this h.shared laid.0 ty laid.1))
+
+    pub run_own_typed_table : (local : Local)
+        → LoadTable this.plan r term at from to
+        → HasOpenType this.plan local term
+        → ((ty : Concrete) (table : ℕ)
+            → lookup this.environment term ≡ some ty
+            → IsLaidOut this h.shared table ty
+            → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_own_typed_table local code is_open rest =
+        let (is_listed, (ty, has_value)) = open_type this local term own.has_started is_open in
+        run_required_table ty code (inr (is_open_local this.plan local term is_listed is_open.1))
+          has_value λ table. rest ty table has_value
+
+    pub run_own_local_table : (local : Local)
+        → LoadTable this.plan r term at from to
+        → local_repr this.plan local ≡ open_repr term
+        → ((ty : Concrete) (table : ℕ)
+            → lookup this.environment term ≡ some ty
+            → IsLaidOut this h.shared table ty
+            → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_own_local_table local code is_open =
+        run_own_typed_table local code
+          (has_open_type this.plan local term own.spares_are_closed is_open)
+
+  mod _ {scope : Scope this} {rsp : ℕ} {locals : Locals}
+      (ready : Ready scope rsp locals h.shared (kept s)) (r : Register) (term : TermIndex) where
+    pub run_load_table : (ty : Concrete)
+        → LoadTable this.plan r term at from to
+        → lookup this.environment term ≡ some ty
+        → ((table : ℕ) → IsTable h.shared table ty → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_load_table ty code has_value rest = assuming λ well_formed _.
+        run_own_table (own_table_of h s ready well_formed) r term ty code has_value rest
+
+    pub run_load_typed_table : (local : Local)
+        → LoadTable this.plan r term at from to
+        → HasOpenType this.plan local term
+        → ((ty : Concrete) (table : ℕ)
+            → lookup this.environment term ≡ some ty
+            → IsLaidOut this h.shared table ty
+            → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_load_typed_table local code is_open rest = assuming λ well_formed _.
+        run_own_typed_table (own_table_of h s ready well_formed) r term local code is_open rest
+
+    pub run_load_local_table : (local : Local)
+        → LoadTable this.plan r term at from to
+        → local_repr this.plan local ≡ open_repr term
+        → ((ty : Concrete) (table : ℕ)
+            → lookup this.environment term ≡ some ty
+            → IsLaidOut this h.shared table ty
+            → At aim tree h to (set_register r table s))
+        → At aim tree h from s
+    run_load_local_table local code is_open rest = assuming λ well_formed _.
+        run_own_local_table (own_table_of h s ready well_formed) r term local code is_open rest

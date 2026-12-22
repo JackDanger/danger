@@ -1,0 +1,427 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Conditions and switches.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.specializer_rules.specs.Building use
+    Condition, Foresees, Has, Held, IsUnderWay, IsWorld, Lasts, RowsLast, Scene, State, World
+from Rattle.specializer_rules.specs.Decoded use
+    AreKeys, AreRead, IsAt, IsCut, IsFork, Point, ReadsBody, Runs, arm_count, cut_here, cut_later,
+    nth_arm, uncut
+from Rattle.specializer_rules.specs.Decoding use
+    Accepts, Ahead, Assigned, Assigns, AssignsIn, AssignsInArms, Behind, HasAll, Visit, Within,
+    via_cond, via_last, via_leaf, via_next, via_switch
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Lemmas.Building.Lasting use like_then
+from Rattle.specializer_rules.specs.Lemmas.Building.Reading use has_one
+from Rattle.specializer_rules.specs.Lemmas.Building.Rows use here_weakens, old_side_moves
+from Rattle.specializer_rules.specs.Lemmas.Building.Switching use arm_ends
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Nesting use row_is_like
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Points use later_itself
+from Rattle.specializer_rules.specs.Moves use
+    CanFork, Fork, IsSwitching, Takes, arm_of, in_arm, joined as held_after, key_of, marker
+from Rattle.specializer_rules.specs.Open use AreLike, row
+from RattleDenotation.Context use as_bits, as_bool
+from RattleDenotation.Denotation use run_arms
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Options use all, find, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Arms, Body, Operand, Statement, arm, operand, otherwise, skip, store, switch, unreachable, ◌⨾◌
+use RattleLanguage.Value
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at, hides_fault
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides
+from RattleMirOptimizer.Proofs.Locals.Simulation use run_single
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleSpecializer.Code use Op, Span, Store
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use Frame
+from RattleTables.Table use IsIn
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub assigns_in_arm :
+    {watched before after : Assigned} {around : List Assigned} {arms : Arms} (index : ℕ)
+    → AssignsInArms watched around before arms after
+    → Assigns watched around before (nth_arm arms index) after
+assigns_in_arm _ (via_last body) = body
+assigns_in_arm zero (via_next body _) = body
+assigns_in_arm (suc index) (via_next _ rest) = assigns_in_arm index rest
+
+cut_assigns : {watched before after : Assigned} {around : List Assigned} {written arms : Arms}
+    → IsCut written arms
+    → AssignsInArms watched around before written after
+    → AssignsInArms watched around before arms after
+cut_assigns uncut it = it
+cut_assigns cut_here (via_next body _) = via_last body
+cut_assigns (cut_later cut) (via_next body rest) = via_next body (cut_assigns cut rest)
+
+pub fork_assigns :
+    {watched before after : Assigned} {around : List Assigned} {all : Store} {s : Statement}
+    {test : Operand} {first : ℕ} {arms : Arms}
+    → IsFork all s test first arms
+    → AssignsIn watched around before s after
+    → AssignsInArms watched around before arms after
+fork_assigns {watched} {before} {after} {around} {test = test} fork assigns = elim fork.is [
+  | inl (_, a, b, is, same) ↦
+      subst (λ own. AssignsInArms watched around before own after) (sym same)
+        (of_cond a b (subst (λ s. AssignsIn watched around before s after) is assigns))
+  | inr (_, written, is, cut) ↦
+      cut_assigns cut
+        (of_switch written (subst (λ s. AssignsIn watched around before s after) is assigns))
+]
+  where
+    of_cond : (a b : Body)
+        → AssignsIn watched around before (Statement.cond test a b) after
+        → AssignsInArms watched around before (arm [ 1 ] a (otherwise b)) after
+    of_cond _ _ (via_cond first second) = via_next first (via_last second)
+    of_cond _ _ (via_leaf never _ _) = absurd (false≢true (sym never))
+
+    of_switch : (written : Arms)
+        → AssignsIn watched around before (switch test written) after
+        → AssignsInArms watched around before written after
+    of_switch _ (via_switch it) = it
+    of_switch _ (via_leaf never _ _) = absurd (false≢true (sym never))
+
+takes_arm : (side : Side) (all : Store) (arms : Arms) (first key : ℕ) (m : Locals)
+    → AreKeys all first arms
+    → run_arms side.context side.types arms key m
+      ≡ run side (nth_arm arms (arm_of all first (arm_count arms) key)) m
+takes_arm _ _ (otherwise _) _ _ _ _ = refl
+takes_arm side all (arm keys body rest) first key m (own, found, _, same, others) =
+    by_test (takes_arm side all rest (suc first) key m others) (is_some (find (eqb key) keys))
+    ∙ ap (λ index. run side (nth_arm (arm keys body rest) index) m) (sym (by_count rest))
+  where
+    later : ℕ
+    later = arm_of all (suc first) (arm_count rest) key
+
+    by_test :
+        run_arms side.context side.types rest key m ≡ run side (nth_arm rest later) m
+        → (test : Bool)
+        → cond test (run side body m) (run_arms side.context side.types rest key m)
+          ≡ run side (nth_arm (arm keys body rest) (cond test 0 (suc later))) m
+    by_test _ true = refl
+    by_test p false = p
+
+    by_count : (more : Arms)
+        → arm_of all first (suc (arm_count more)) key
+          ≡ cond
+              (is_some (find (eqb key) keys))
+              0
+              (suc (arm_of all (suc first) (arm_count more) key))
+    by_count (arm _ _ _) = rw (found, same) refl
+    by_count (otherwise _) = rw (found, same) refl
+
+cut_runs : (side : Side) {written arms : Arms} (key : ℕ) (m : Locals)
+    → IsCut written arms
+    → let runs = run_arms side.context side.types written key m in
+      (runs ≡ run_arms side.context side.types arms key m) ⊎ (runs ≡ node fault)
+cut_runs _ _ _ uncut = inl refl
+cut_runs side key m (cut_here {keys} {body} {rest}) = by_test (is_some (find (eqb key) keys))
+  where
+    by_test : (test : Bool)
+        → let runs = cond test (run side body m) (run side (unreachable ⨾ rest) m) in
+          (runs ≡ run side body m) ⊎ (runs ≡ node fault)
+    by_test true = inl refl
+    by_test false = inr (fault-bind _)
+cut_runs side key m (cut_later {keys} {body} {written} {arms} cut) =
+    by_test (cut_runs side key m cut) (is_some (find (eqb key) keys))
+  where
+    by_test :
+        let later = run_arms side.context side.types written key m in
+        (later ≡ run_arms side.context side.types arms key m) ⊎ (later ≡ node fault)
+        → (test : Bool)
+        → let runs = cond test (run side body m) later in
+          (runs ≡ cond test (run side body m) (run_arms side.context side.types arms key m))
+          ⊎ (runs ≡ node fault)
+    by_test _ true = inl refl
+    by_test others false = others
+
+pub some_arms : (arms : Arms) → 0 < arm_count arms
+some_arms (arm _ _ _) = omega only
+some_arms (otherwise _) = omega only
+
+pub keys_are_listed : (all : Store) (arms : Arms) (first index : ℕ)
+    → AreKeys all first arms
+    → index < arm_count arms
+    → (keys : Span) × (get_elem? all.arms (first + index) ≡ some keys)
+      × (keys.start + keys.len ≤ length all.keys ⊎ (suc index ≡ arm_count arms))
+      × (suc index ≡ arm_count arms → keys.len ≡ 0)
+keys_are_listed _ (otherwise _) first index (own, found, empty) inside =
+    let same : first + index ≡ first = omega only inside in
+    (own, rw same found, inr (omega only inside), λ _. empty)
+keys_are_listed all (arm _ _ rest) first zero (own, found, inside, _, _) _ =
+    let same : first + 0 ≡ first = omega only in
+    (own, rw same found, inl inside, λ never. absurd (omega only (never, some_arms rest)))
+keys_are_listed all (arm _ _ rest) first (suc index) (_, _, _, _, others) p =
+    let (own, found, inside, last) =
+      keys_are_listed all rest (suc first) index others (omega only p) in
+    let same : first + suc index ≡ suc first + index = omega only in
+    (own, rw same found, elim inside [ inl fits ↦ inl fits | inr is ↦ inr (ap suc is) ],
+      λ is. last (omega only is))
+
+mod _ (side : Side) {all : Store} {s : Statement} {test : Operand} {first : ℕ} {arms : Arms}
+    (fork : IsFork all s test first arms) (m : Locals) (x : Value)
+    (reads : read side.context m test ≡ some x) where
+  without_key : key_of first x ≡ none → run side (s ⨾ skip) m ≡ node fault
+  without_key p = elim fork.is [
+    | inl (is_cond, a, b, is, _) ↦
+        let no_test : as_bool x ≡ none = grind_qf only (p, is_cond) in
+        rw is (
+          run_single side.context side.types (Statement.cond test a b) m
+          ∙ rw (reads, no_test) (fault-bind _))
+    | inr (keyed, written, is, _) ↦
+        let no_bits : as_bits x ≡ none = sym (by_first first keyed) ∙ p in
+        rw is (
+          run_single side.context side.types (switch test written) m
+          ∙ rw (reads, no_bits) (fault-bind _))
+  ]
+    where
+      by_first : (n : ℕ) → 0 < n → key_of n x ≡ as_bits x
+      by_first zero never = absurd (omega only never)
+      by_first (suc _) _ = refl
+
+  with_key : (key : ℕ)
+      → key_of first x ≡ some key
+      → (run side (s ⨾ skip) m ≡ run_arms side.context side.types arms key m)
+        ⊎ (run side (s ⨾ skip) m ≡ node fault)
+  with_key key p = elim fork.is [
+    | inl (is_cond, a, b, is, same) ↦
+        let (holds, has, is_key) =
+          bind_found (as_bool x) _ (subst (λ n. key_of n x ≡ some key) is_cond p) in
+        inl (
+          rw (is, same, sym (some-injective _ key is_key))
+            (run_single side.context side.types (Statement.cond test a b) m
+              ∙ rw (reads, has) (pure-bind holds _ ∙ by_test a b holds)))
+    | inr (keyed, written, is, cut) ↦
+        let bits : as_bits x ≡ some key = sym (by_first first keyed) ∙ p in
+        let runs : run side (s ⨾ skip) m ≡ run_arms side.context side.types written key m = rw is (
+          run_single side.context side.types (switch test written) m
+          ∙ rw (reads, bits) (pure-bind key _)) in
+        elim (cut_runs side key m cut) [
+          | inl same ↦ inl (runs ∙ same)
+          | inr faults ↦ inr (runs ∙ faults)
+        ]
+  ]
+    where
+      by_first : (n : ℕ) → 0 < n → key_of n x ≡ as_bits x
+      by_first zero never = absurd (omega only never)
+      by_first (suc _) _ = refl
+
+      by_test : (a b : Body) (holds : Bool)
+          → cond holds (run side a m) (run side b m)
+            ≡ run_arms side.context side.types (arm [ 1 ] a (otherwise b)) (cond holds 1 0) m
+      by_test _ _ true = refl
+      by_test _ _ false = refl
+
+mod _ (scene : Scene) (is_world : IsWorld scene.world) (visit : Visit scene.Index) (labels : List ℕ)
+    (accepts : Accepts scene visit labels) (point : Point scene.Index) (s : Statement)
+    (test : Operand) (value first : ℕ) (arms : Arms)
+    (fork : IsFork scene.world.frame.store s test first arms) where
+  abbrev world : World
+  world = scene.world
+
+  abbrev it : Frame
+  it = scene.world.frame
+
+  abbrev source : Side
+  source = visit.old
+
+  abbrev pub HasKey : Locals → Type 0
+  HasKey m =
+      (x : Value) × (key : ℕ) × (read source.context m test ≡ some x)
+      × (key_of first x ≡ some key)
+      × (run source (s ⨾ skip) m ≡ run_arms source.context source.types arms key m)
+
+  abbrev pub keyed : Point scene.Index
+  keyed = record point { P = λ m. point.P m × HasKey m }
+
+  -- Otherwise the old side faults.
+  pub has_key : {state : State}
+      → IsAt scene source state point
+      → Runs scene source visit.rest s point
+      → AreRead scene source point [ test ]
+      → IsAt scene source state keyed
+  has_key here runs is_read = record {
+    under_way =
+        old_side_moves scene is_world
+          (λ i t now l left (_, _, (m, (agree, holds, facts), is)) next.
+            let (x, reads) =
+              some_found (read source.context m test) (grind_qf only (is_read m holds)) in
+            let doomed : run source (s ⨾ skip) m ≡ node fault
+                → Hides scene.setting (scene.Last i) now t left =
+              λ faults.
+                hides_at refl
+                  (is
+                    ∙ runs i m
+                    ∙ ap (λ code. code >>= visit.rest i) faults
+                    ∙ fault-bind (visit.rest i))
+                  hides_fault in
+            (elim (key_of first x)
+                as (λ found.
+                  key_of first x ≡ found → Hides scene.setting (scene.Last i) now t left) [
+                    | some key ↦ λ p. elim (with_key source fork m x reads key p) [
+                      | inl taken ↦
+                          next now left (later_itself scene is_world source accepts.is_source now l)
+                            (λ _ q. q) (m, (agree, (holds, (x, key, reads, p, taken)), facts), is)
+                      | inr faults ↦ doomed faults
+                    ]
+                    | none ↦ λ p. doomed (without_key source fork m x reads p)
+                  ])
+              refl)
+          here.under_way;
+    is_reachable = here.is_reachable;
+    at_hand = here.at_hand;
+  }
+
+  mod _ (before after : Assigned) (runs : Runs scene source visit.rest s point)
+      (listed : IsIn (value, test) point.facts)
+      (has : (m : Locals) → point.P m → HasAll before m) where
+    abbrev Here : Condition scene.Index
+    Here = Within world source keyed.P point.facts point.todo
+
+    runs_arm : (i : scene.Index) (m : Locals) (key index : ℕ)
+        → run source (s ⨾ skip) m ≡ run_arms source.context source.types arms key m
+        → arm_of it.store first (arm_count arms) key ≡ index
+        → point.todo i m ≡ (run source (nth_arm arms index) m >>= visit.rest i)
+    runs_arm i m key _ by_key taken =
+        runs i m
+        ∙ ap (λ code. code >>= visit.rest i)
+            (by_key
+              ∙ takes_arm source it.store arms first key m fork.keys
+              ∙ ap (λ n. run source (nth_arm arms n) m) taken)
+
+    -- The test is a constant, so the arm is known.
+    pub known_arm : {state : State} (index : ℕ)
+        → IsAt scene source state keyed
+        → ((l : Locals) (x : Value) (key : ℕ)
+            → Has world l value x
+            → key_of first x ≡ some key
+            → arm_of it.store first (arm_count arms) key ≡ index)
+        → IsUnderWay scene state point.ready (Ahead scene visit before (nth_arm arms index))
+    known_arm index here taken =
+        let own = here.at_hand (value, test) listed in
+        here_weakens scene is_world
+          (λ i _ l _ (_, _, (m, (agree, (holds, (x, key, reads, is_key, by_key)), facts), is)). (m,
+            (agree, has m holds, λ _ never. absurd never),
+            is
+              ∙ runs_arm i m key index by_key (
+                  taken l x key
+                    (record {
+                      operand = own.operand;
+                      is_operand = own.is_operand;
+                      reads = facts (value, test) listed own.operand x own.is_operand reads;
+                    })
+                    is_key)))
+          here.under_way
+
+    mod _ (start closed : State) where
+      abbrev pub fork_of : Fork scene
+      fork_of = record {
+        start = start;
+        closed = closed;
+        ready = point.ready;
+        after = point.ready;
+        Here = Here;
+        Joins = Behind scene visit after;
+        test = value;
+        first = first;
+        count = arm_count arms;
+      }
+
+      pub can_fork :
+          IsAt scene source start keyed → closed.floor ≡ start.floor → CanFork scene fork_of
+      can_fork here floor =
+          let own = here.at_hand (value, test) listed in
+          record {
+            under_way = here.under_way;
+            is_reachable = here.is_reachable;
+            has_test = own;
+            has_key = λ _ _ _ _ (_, _, (_, (_, (_, (x, key, reads, is_key, _)), facts), _)). (x,
+                key,
+                record {
+                  operand = own.operand;
+                  is_operand = own.is_operand;
+                  reads = facts (value, test) listed own.operand x own.is_operand reads;
+                },
+                is_key);
+            has_arms = record {
+              counted = (some_arms arms,
+                  λ is_cond. elim fork.is [
+                    | inl (_, _, _, _, same) ↦ ap arm_count same
+                    | inr (keyed_arms, _, _, _) ↦ absurd (omega only (keyed_arms, is_cond))
+                  ]);
+              listed = λ index. keys_are_listed it.store arms first index fork.keys;
+            };
+            after = λ _ p. p;
+            floor = floor;
+          }
+
+      pub read_arm : (done : ℕ) (held : Option Held) (between opened last : State)
+          → let arm_scene = in_arm scene fork_of (length between.out) done in
+            IsSwitching scene fork_of done held between
+            → AssignsInArms visit.watched visit.around before arms after
+            → IsUnderWay arm_scene opened point.ready (Takes scene fork_of done)
+              × (opened.is_reachable ≡ true)
+              × Unit {1}
+            → (opened.out ≡ between.out ++ [ marker Op.case (length start.out) ])
+              × (RowsLast between.out last.out × Lasts start last)
+              × (last.floor ≡ between.floor)
+              × (row last.out (length between.out) ≡ marker Op.case (length start.out))
+            → Foresees scene last
+            → ReadsBody arm_scene source visit.watched labels opened last (nth_arm arms done)
+            → IsSwitching scene fork_of (suc done) (held_after held last) last
+      read_arm done held between opened last switching assigns (way, alive, _)
+            (out, lasts, floor, case) foreseen reads =
+          let arm_scene = in_arm scene fork_of (length between.out) done in
+          let own = switching.can_fork.has_test in
+          let inner =
+            reads visit point.ready before after (refl, refl, accepts_inside)
+              (assigns_in_arm done assigns)
+              (here_weakens arm_scene is_world
+                  (λ i _ l _ (_, _,
+                        ((m, (agree, (holds, (x, own_key, found, is_own, by_key)), facts), is), y,
+                        key, held_y, is_key, taken)).
+                    let same : y ≡ x = has_one value y x held_y (record {
+                      operand = own.operand;
+                      is_operand = own.is_operand;
+                      reads = facts (value, test) listed own.operand x own.is_operand found;
+                    }) in
+                    let one_key : own_key ≡ key =
+                      some-injective own_key key
+                        (sym is_own ∙ subst (λ z. key_of first z ≡ some key) same is_key) in
+                    (m, (agree, has m holds, λ _ never. absurd never),
+                      is
+                        ∙ runs_arm i m own_key done by_key
+                            (ap (arm_of it.store first (arm_count arms)) one_key ∙ taken)))
+                  way,
+                alive, tt) in
+          arm_ends scene is_world fork_of done held between last inner.more _ switching (lasts,
+              like_then between.out opened.out last.out (length between.out)
+                (subst (λ rows. AreLike (λ target. target) between.out rows 0 (length between.out))
+                  (sym out) (row_is_like between _))
+                λ position p q. inner.earlier position p (omega only q),
+              floor, case)
+            foreseen inner.under_way λ _. (inner.among, λ _ _ _ _ (_, _, here). here)
+        where
+          accepts_inside : Accepts (in_arm scene fork_of (length between.out) done) visit labels
+          accepts_inside = record {
+            is_source = accepts.is_source;
+            are_targets = accepts.are_targets;
+            counted = accepts.counted;
+            are_ready = λ depth target there p other q.
+                switching.can_fork.under_way.still_ready other
+                  (accepts.are_ready depth target there p other q);
+            lands = accepts.lands;
+            returns = accepts.returns;
+          }

@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomic writes never name a private block, and are never in one.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use
+    AtomicOp, atomic_load, atomic_store, compare_exchange, swap, update, update_if
+from RattleLanguage.Bytes use Bytes, from_list, read_number
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Target use Endianness, Target
+from RattleLanguage.Value use Pointer, byte, no_provenance, to_block
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, insert_message, message_at_age, messages_at,
+    record_access, sees_conflicts
+from RattleMachine.World use World, access_at, perform_plain, plain_access, written
+from RattleMemory.Memory use MemoryChoice, perform_memory
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMirOptimizer.Proofs.Hiding.Known use bytes_within
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    IsWithin, Known, KnowsAtomic, KnowsBytes, KnowsPointer
+from RattleMirOptimizer.Proofs.Programs.Histories use
+    Mirrors, both_done, mirrors_after, mirrors_bind, source_undefined, target_impossible
+from native.Bool use eqb
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreKnown : Known → List Message → Type 0
+AreKnown _ [] = Unit
+AreKnown known (first ∷ rest) = KnowsBytes known first.bytes × AreKnown known rest
+
+-- Atomic writes name known blocks, and are in them.
+pub record Tidy (known : Known) (history : History) : Type 0 where
+  pub are_known : (place : Location) → AreKnown known (history.messages place)
+  pub not_private : (place : Location) → known.has place.block ≡ false → history.messages place ≡ []
+
+pub all_within : (known more : Known)
+    → IsWithin known more
+    → (ms : List Message) → AreKnown known ms
+    → AreKnown more ms
+all_within _ _ _ [] _ = tt
+all_within known more within (first ∷ rest) p =
+    (bytes_within known more within first.bytes p.0, all_within known more within rest p.1)
+
+pub tidy_within :
+    {known : Known} {h : History} (more : Known) → IsWithin known more → Tidy known h → Tidy more h
+tidy_within {known} {h} more within it = record {
+  are_known = λ place. all_within known more within (h.messages place) (it.are_known place);
+  not_private = λ place p. it.not_private place (grind_qf only (p, within place.block));
+}
+
+pub same_messages : {known : Known} {h : History} (k : History)
+    → k.messages ≡ h.messages
+    → Tidy known h
+    → Tidy known k
+same_messages {known} _ p it = record {
+  are_known = λ place.
+      subst (λ (f : Location → List Message). AreKnown known (f place)) (sym p)
+        (it.are_known place);
+  not_private = λ place q. (λ i. p i place) ∙ it.not_private place q;
+}
+
+pub replaced : {known : Known} {h : History} (test : Location → Bool) (ms : List Message)
+    → AreKnown known ms
+    → ((place : Location) → test place ≡ true → known.has place.block ≡ false → ms ≡ [])
+    → Tidy known h
+    → Tidy known (record h { messages = λ other. cond (test other) ms (h.messages other) })
+replaced {known} {h} test ms are empty it = record {
+  are_known = λ place. elim (test place) as (λ b. AreKnown known (cond b ms (h.messages place))) [
+    | true ↦ are
+    | false ↦ it.are_known place
+  ];
+  not_private = λ place p.
+      (elim (test place) as (λ b. test place ≡ b → cond b ms (h.messages place) ≡ []) [
+        | true ↦ λ q. empty place q p
+        | false ↦ λ _. it.not_private place p
+      ])
+        refl;
+}
+
+abbrev pub StaysTidy : Known → History → History → Type 0
+StaysTidy known a b = (a ≡ b) × Tidy known a
+
+pub both_record : {known : Known} (me : ℕ) (new : Access) (h : History)
+    → Tidy known h
+    → Mirrors (StaysTidy known) (record_access me new h) (record_access me new h)
+both_record me new h it =
+    mirrors_after (require (sees_conflicts (h.views me) new 0 h.accesses)) _ _ λ _.
+      both_done _ _ (refl,
+        same_messages _ refl
+          (replaced (λ other. new.writes && collide other new.location) [] tt (λ _ _ _. refl) it))
+
+pub both_note : {known : Known} (me : ℕ) (found : Option Access) (h : History)
+    → Tidy known h
+    → Mirrors
+        (StaysTidy known)
+        (elim found as (λ _. Result History) [ some new ↦ record_access me new h | none ↦ done h ])
+        (elim found as (λ _. Result History) [ some new ↦ record_access me new h | none ↦ done h ])
+both_note me (some new) h it = both_record me new h it
+both_note _ none _ it = both_done _ _ (refl, it)
+
+mod _ {C D : Type 0} {Q : C → D → Type 0} where
+  pub when_done : {A : Type 0} (r : Result A) (f : A → Result C) (g : A → Result D)
+      → ((a : A) → r ≡ done a → Mirrors Q (f a) (g a))
+      → Mirrors Q (r >>= f) (r >>= g)
+  when_done (done a) _ _ next = next a refl
+  when_done undefined _ _ _ = source_undefined _
+  when_done impossible _ _ _ = target_impossible _
+
+  pub after_same : {A : Type 0} {P : A → Type 0} {r r' : Result A}
+      → Mirrors (λ (a b : A). (a ≡ b) × P a) r r'
+      → (f : A → Result C) (g : A → Result D) → ((a : A) → P a → Mirrors Q (f a) (g a))
+      → Mirrors Q (r >>= f) (r' >>= g)
+  after_same first f g next =
+      mirrors_bind first f g λ a _ it. subst (λ b. Mirrors Q (f a) (g b)) it.0 (next a it.1)
+
+pub was_found : {A : Type 0} (it : Option A) (a : A) → required it ≡ done a → it ≡ some a
+was_found (some b) a p = let equal : b ≡ a = cc only p in ap some equal
+was_found none _ never = cc
+
+pub was_assumed : {A : Type 0} (it : Option A) (a : A) → assumed it ≡ done a → it ≡ some a
+was_assumed (some b) a p = was_found (some b) a p
+was_assumed none _ never = cc
+
+pub from_itself : {A : Type 0} {P : A → A → Type 0} {r r' : Result A} {a : A}
+    → Mirrors P r r'
+    → r ≡ done a
+    → r' ≡ done a
+    → P a a
+from_itself (source_undefined _) _ never = cc
+from_itself (target_impossible _) never _ = cc
+from_itself {P} {a} (both_done x y holds) p q =
+    let first : x ≡ a = cc only p in
+    let second : y ≡ a = cc only q in coe 0 1 (i. P (first i) (second i)) holds
+
+pub tidy_plain :
+    {known : Known} (chip : Target) (me : ℕ) (w : World) (o : MemoryOp) (choice : MemoryChoice o)
+    (result : MemoryAnswer o × World)
+    → Tidy known w.history
+    → perform_plain chip me o choice w ≡ done result
+    → Tidy known result.1.history
+tidy_plain {known} chip me w o choice _ tidy p =
+    from_itself {P = λ (a _ : MemoryAnswer o × World). Tidy known a.1.history}
+      (mirrors_after (perform_memory chip o choice w.memory) _ _ λ result.
+        mirrors_bind (both_note me (plain_access o result.0) w.history tidy) _ _
+          λ _ _ it. both_done _ _ it.1)
+      p p
+
+mod _ (known : Known) where
+  pub element_is_known : (ms : List Message) (i : ℕ) (it : Message)
+      → AreKnown known ms
+      → get_elem? ms i ≡ some it
+      → KnowsBytes known it.bytes
+  element_is_known [] _ it _ never = absurd (none-ne-some it never)
+  element_is_known (first ∷ _) zero it p q =
+      subst (λ (x : Message). KnowsBytes known x.bytes) (some-injective first it q) p.0
+  element_is_known (_ ∷ rest) (suc i) it p q = element_is_known rest i it p.1 q
+
+  pub found_is_known : (view : View) (age : ℕ) (ms : List Message) (it : Message)
+      → AreKnown known ms
+      → message_at_age view age ms ≡ done it
+      → KnowsBytes known it.bytes
+  found_is_known view age ms it p q = by_cases _ _ refl q
+    where
+      by_cases : (test : Bool) (found : Option Message)
+          → get_elem? ms age ≡ found
+          → (assume test >> assumed found) ≡ done it
+          → KnowsBytes known it.bytes
+      by_cases true (some one) r s =
+          let same : one ≡ it = cc only s in element_is_known ms age it p (r ∙ ap some same)
+      by_cases true none _ never = cc
+      by_cases false _ _ never = cc
+
+  pub spliced : (count : ℕ) (new : Message) (ms : List Message)
+      → KnowsBytes known new.bytes
+      → AreKnown known ms
+      → AreKnown known (take count ms ++ new ∷ drop count ms)
+  spliced zero _ _ p q = (p, q)
+  spliced (suc _) _ [] p _ = (p, tt)
+  spliced (suc count) new (_ ∷ rest) p q = (q.0, spliced count new rest p q.1)
+
+  pub both_insert : (new : Message) (age : ℕ) (ms : List Message)
+      → KnowsBytes known new.bytes
+      → AreKnown known ms
+      → Mirrors
+          (λ (a b : List Message). (a ≡ b) × AreKnown known a)
+          (insert_message new age ms)
+          (insert_message new age ms)
+  both_insert _ zero _ p q = both_done _ _ (refl, (p, q))
+  both_insert new (suc age) ms p q = mirrors_after (assumed (get_elem? ms age)) _ _ λ next.
+      mirrors_after (assume (not next.is_update)) _ _
+        λ _. both_done _ _ (refl, spliced (suc age) new ms p q)
+
+  pub current_is_known : (place : Location) (current : Bytes) (h : History)
+      → KnowsBytes known current
+      → AreKnown known (h.messages place)
+      → AreKnown known (messages_at place current h)
+  current_is_known place current h p = by_list (h.messages place)
+    where
+      by_list : (ms : List Message)
+          → AreKnown known ms
+          → AreKnown known (messages_at place current (record h { messages = λ _. ms }))
+      by_list [] _ = (p, tt)
+      by_list (_ ∷ _) q = q
+
+  pub if_equal : (found : Option ℕ) (expected : ℕ) (new bytes : Bytes)
+      → KnowsBytes known new
+      → bind found (λ n. only_if (eqb n expected) new) ≡ some bytes
+      → KnowsBytes known bytes
+  if_equal none _ _ bytes _ never = absurd (none-ne-some bytes never)
+  if_equal (some n) expected new _ p q =
+      subst (KnowsBytes known) (only_if_found (eqb n expected) new q).1 p
+
+  pub written_is_known : (order : Endianness) (o : AtomicOp) (size : ℕ) (old bytes : Bytes)
+      → KnowsAtomic known o
+      → KnowsBytes known old
+      → written order o size old ≡ some bytes
+      → KnowsBytes known bytes
+  written_is_known _ atomic_load _ _ bytes _ _ never = absurd (none-ne-some bytes never)
+  written_is_known _ (atomic_store new) _ _ bytes p _ q =
+      subst (KnowsBytes known) (some-injective new bytes q) p
+  written_is_known _ (swap new) _ _ bytes p _ q =
+      subst (KnowsBytes known) (some-injective new bytes q) p
+  written_is_known order (compare_exchange expected new) size old bytes p _ q =
+      if_equal (read_number order size old) expected new bytes p q
+  written_is_known _ (update change) _ old bytes p r q =
+      subst (KnowsBytes known) (some-injective (change old) bytes q) (p known old (λ _ x. x) r)
+  written_is_known order (update_if expected change) size old bytes p r q =
+      if_equal (read_number order size old) expected (change old) bytes (p known old (λ _ x. x) r) q
+
+  pub place_is_known : (pointer : Pointer) (size : ℕ) (it : Access)
+      → KnowsPointer known pointer
+      → access_at pointer size false true ≡ some it
+      → known.has it.location.block ≡ true
+  place_is_known record { address = _; provenance = to_block id } _ it p q =
+      ap (λ (x : Access). known.has x.location.block) (sym (some-injective _ it q)) ∙ p
+  place_is_known _ _ it _ never = absurd (none-ne-some it never)
+
+  pub plain_bytes :
+      (numbers : List ℕ) → KnowsBytes known (from_list (map (λ n. byte n no_provenance) numbers))
+  plain_bytes [] _ = tt
+  plain_bytes (_ ∷ _) zero = tt
+  plain_bytes (_ ∷ rest) (suc i) = plain_bytes rest i

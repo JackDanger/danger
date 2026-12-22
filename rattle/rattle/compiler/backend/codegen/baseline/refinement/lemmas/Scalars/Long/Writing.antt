@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing a 128-bit operand to a temporary, with `rax` alone.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, load_unchanged, stored_writes
+from Rattle.assembler.specs.Machine use Core, load, set_register
+from Rattle.x64_refinement.specs.Convention use bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Address, Bits64, Load, Rax, Rbp
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CopyFixed, Write, WriteAs, WriteLong, operand_repr, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, depth_after, fixed_repr, home, home_size, is_long, local_repr
+from Rattle.x64_refinement.specs.Internal.Long use is_long_operand
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, HoldsIn, assuming, at_address, at_core, frame_base, go, the_context
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use holds_loaded, load-two_words
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Constants use
+    both_words, holds_constant, long_constant_fits, long_size, word_fits
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Ready, Scope, bounds, home_address, kept, kept_as
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    home_is_inside, local_place-as, repr_of_operand, run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use holds_long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    HasPair, Place, Stores, can_read, is_at, pair_loads, pair_writes, part_of, run_store
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use long, word
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use Operand, constant, copy
+from RattleLanguage.Value use int
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {address : Address} {start size : ℕ}
+    (place : Place this h Rbp (frame_base this) address start size)
+    (has_rbp : s.register Rbp ≡ frame_base this) where
+  run_load_eight : (word : ℕ)
+      → Is (Load Rax Bits64 address) at from to
+      → 8 ≤ size
+      → load 8 start s.bytes ≡ word
+      → At aim tree h to (set_register Rax word s)
+      → At aim tree h from s
+  run_load_eight _ code has_word loads rest = go code tt (can_read place s has_rbp has_word) refl (
+      at_core
+        (ap (λ n. set_register Rax n s)
+          (sym (ap (λ a. load 8 a s.bytes) (is_at place s has_rbp) ∙ loads)))
+        rest)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {address : Address} {start : ℕ}
+    (place : Place this h Rbp (frame_base this) address start 16)
+    (has_rbp : s.register Rbp ≡ frame_base this) where
+  run_write_number : (number : ℕ)
+      → WriteLong address number at from to
+      → number < 2 ^ 128
+      → ((t : Core)
+          → Stores start 16 [ Rax ] s t
+          → HasPair start (word_at number 0) (word_at number 8) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write_number number code is_small rest =
+      let are_words : (word_at number 0 < 2 ^ 64) × (word_at number 8 < 2 ^ 64) =
+        (word_fits number 0 is_small, word_fits number 8 is_small) in
+      run_load_word at _ Rax _ code.first are_words.0 (
+        run_store (part_of place 0 start 8 (omega only)) has_rbp code.rest.first (omega only) (
+          run_load_word at _ Rax _ code.rest.rest.first are_words.1 (
+            run_store (part_of place 8 (start + 8) 8 (omega only)) has_rbp code.rest.rest.rest
+              (omega only)
+              (rest _
+                (record {
+                  keeps = refl;
+                  others = λ r is_other. grind_qf only is_other;
+                  writes = pair_writes start _ _ s.bytes;
+                })
+                (pair_loads start _ _ s.bytes are_words)))))
+
+  run_copy_pair : {source : Address} {origin : ℕ}
+      → CopyFixed address source 16 at from to
+      → Place this h Rbp (frame_base this) source origin 16
+      → start ≤ origin
+      → ((t : Core)
+          → Stores start 16 [ Rax ] s t
+          → HasPair start (load 8 origin s.bytes) (load 8 (origin + 8) s.bytes) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_copy_pair {origin} code copied is_lower rest =
+      let (low, high) : ℕ × ℕ = (load 8 origin s.bytes, load 8 (origin + 8) s.bytes) in
+      let second = code.rest.rest in
+      run_load_eight (part_of copied 0 origin 8 (omega only)) has_rbp low code.first (omega only)
+        refl
+        (run_store (part_of place 0 start 8 (omega only)) has_rbp code.rest.first (omega only) (
+          run_load_eight (part_of copied 8 (origin + 8) 8 (omega only)) has_rbp high second.first
+            (omega only)
+            (load_unchanged 8 (origin + 8) (stored_writes 8 start low s.bytes)
+              (omega only is_lower))
+            (run_store (part_of place 8 (start + 8) 8 (omega only)) has_rbp second.rest.first
+              (omega only)
+              (at_address second.rest.rest (
+                rest _
+                  (record {
+                    keeps = refl;
+                    others = λ r is_other. grind_qf only is_other;
+                    writes = pair_writes start low high s.bytes;
+                  })
+                  (pair_loads start low high s.bytes (load-lt 8 _ _, load-lt 8 _ _)))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {rsp : ℕ}
+    (ready : Ready scope rsp locals h.shared (kept s)) {address : Address} {start : ℕ}
+    (place : Place this h Rbp (frame_base this) address start 16)
+    (is_deep : start + scope.depth ≤ frame_base this) where
+  pub run_write_long : (source : Operand) (signed : Bool) (n : ℤ)
+      → Write this.plan address source at from to
+      → is_long_operand this.plan source ≡ true
+      → Expressions.read (the_context this) locals source ≡ some (int (long signed) n)
+      → ((t : Core)
+          → Stores start 16 [ Rax ] s t
+          → HasPair start (word n 0) (word n 1) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write_long source signed n code is is_read rest =
+      by_repr source _ refl is (repr_of_operand ready.frame source _ is_read) code is_read
+    where
+      with_words : (low high : ℕ)
+          → (low < 2 ^ 64) × (high < 2 ^ 64)
+          → HoldsIn this h.shared (int (long signed) n) (word_bytes (low + 2 ^ 64 * high))
+          → (t : Core) → Stores start 16 [ Rax ] s t
+          → HasPair start low high t.bytes
+          → At aim tree h to t
+      with_words low high are_words holds t stores has =
+          let same = ((holds_long this h.shared signed n low high are_words).0 holds).1 in
+          rest t stores (record { first = has.first ∙ same.0; second = has.second ∙ same.1 })
+
+      by_repr : (own : Operand) (repr : Repr)
+          → operand_repr this.plan own ≡ repr
+          → is_long this.plan.shapes repr ≡ true
+          → HasRepr this repr (int (long signed) n)
+          → WriteAs this.plan repr address own at from to
+          → Expressions.read (the_context this) locals own ≡ some (int (long signed) n)
+          → At aim tree h from s
+      by_repr (constant ty bits) (fixed_repr _ _) _ is_wide has_repr writes reads =
+          let is_small =
+            (long_constant_fits this h.shared ty bits _ reads s.bytes has_repr is_wide).0 in
+          run_write_number at to place ready.has_rbp bits (rw is_wide at writes) is_small (
+            with_words _ _ (word_fits bits 0 is_small, word_fits bits 8 is_small)
+              (holds_constant this h.shared ty bits _ reads _ has_repr
+                λ _ i _. ap (λ it. word_bytes it i) (both_words bits)).0)
+      by_repr (copy local) (fixed_repr size shape) is_repr is_wide has_repr copies reads =
+          assuming λ well_formed _.
+            let origin = home_address this local in
+            let has_size = long_size this.plan.shapes size shape is_wide in
+            let has_room : home_size (local_repr this.plan local) ≡ 16 = rw (is_repr, has_size) in
+            let inside = home_is_inside scope local in
+            let holds : HoldsIn this h.shared (int (long signed) n) (bytes_from origin s.bytes) =
+              subst
+                (λ (it : Range).
+                  HoldsIn this h.shared (int (long signed) n) (bytes_from it.start s.bytes))
+                (local_place-as scope local _ is_repr)
+                ((ready.frame.has_values local _ reads).holds
+                  (kept_as this.plan local _ is_repr refl)) in
+            run_copy_pair at to place ready.has_rbp {origin = origin}
+              (subst (λ it. CopyFixed address (home this.plan local) it at from to) has_size copies)
+              (record {
+                down = depth_after this.plan (suc local);
+                is_below = refl;
+                adds_up = omega only (inside, has_room, bounds this);
+                is_hidden = λ a low high.
+                    is_unreachable ready.frame well_formed a
+                      (inl (inl (omega only (low, high, inside, has_room, bounds this))));
+              })
+              (omega only (inside, is_deep, ready.frame.is_scope.has_depth))
+              (with_words _ _ (load-lt 8 _ _, load-lt 8 _ _)
+                (subst (λ it. HoldsIn this h.shared (int (long signed) n) (word_bytes it))
+                  (load-two_words origin s.bytes)
+                  (holds_loaded 16 origin s.bytes well_formed.has_bytes
+                    (omega only (has_repr.1, has_size)) holds)))
+      by_repr _ _ _ never _ _ _ = absurd (cc only never)

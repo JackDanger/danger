@@ -1,0 +1,81 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each way out of a drop scope drops what is left in it, latest first.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from RattleLanguage.Types use compare_numbers
+from RattleReference.Elaboration.Builder use
+    Build, Declared, DropScope, Enclosing, JumpTarget, ScopeKind, Steps, a_finally, a_scope,
+    a_target, apart, as_body, emit, move_to, top_of, unlabeled
+from RattleReference.Elaboration.Drops use drop_place
+from RattleReference.Elaboration.Places use body_variable
+from RattleReference.Prelude use
+    List, Option, [], done, false, filter, for_each, get, invalid, is_some, length, map, modify,
+    none, numbered, pure, some, when, ℕ, ◌+◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Tries use at
+
+abbrev pub variables_in : DropScope → List Declared → List (Variable × Declared)
+variables_in scope variables =
+    filter (λ (_, it). elim it.scope [ some its ↦ its == scope | none ↦ false ])
+      (numbered variables)
+
+abbrev pub drop_scope : DropScope → Steps
+drop_scope scope = do
+  let latest_first = at (← get).output.by_scope scope
+  when (is_some (← get).draft) (for_each latest_first λ (x, τ). drop_place (body_variable x τ))
+
+abbrev pub in_new : {A : Type 0} → ScopeKind → (DropScope → Build A) → Build A
+in_new kind inner = do
+  let scope = (← get).output.scope_count
+  modify λ it. record it { output.scope_count = scope + 1 }
+  (a, body) ← apart (a_scope kind scope ∷◌) (inner scope >>= λ a. drop_scope scope >> pure a)
+  emit (Code.scope (map (λ it. it.0) (at (← get).output.by_scope scope)) body)
+  pure a
+
+abbrev compare_targets : Discrete JumpTarget
+compare_targets = hlevel compare_numbers
+
+abbrev leave_all : JumpTarget → (depth : ℕ) → List Enclosing → Build (ℕ × Variable)
+leave_all _ _ [] = invalid "a jump out of a `finally` block"
+leave_all wanted depth (a_scope _ scope ∷ outer) = drop_scope scope >> leave_all wanted depth outer
+leave_all wanted depth (a_finally body ∷ outer) =
+    emit (Code.scope [] body) >> leave_all wanted depth outer
+leave_all wanted depth (a_target target result ∷ outer) = elim (compare_targets wanted target) [
+  | yes _ ↦ pure (depth, result)
+  | no _ ↦ leave_all wanted (depth + 1) outer
+]
+
+-- Cleans up as far as a target, and gives its depth and where its value goes.
+abbrev pub leave : JumpTarget → Build (ℕ × Variable)
+leave target = do leave_all target 0 (← get).enclosing
+
+abbrev pub jump_to : JumpTarget → (value : Option Variable) → Steps
+jump_to target value = do
+  (depth, result) ← leave target
+  elim value [ some x ↦ move_to result x | none ↦ done ]
+  emit (Code.exit depth)
+
+abbrev pub in_block : JumpTarget → (result : Variable) → Steps → Steps
+in_block target result inner = do
+  (_, body) ← apart (a_target target result ∷◌) inner
+  emit (elim target [ top_of _ ↦ Code.loop body | _ ↦ Code.block body ])
+
+-- It is given the jump to make if it fails.
+abbrev pub Fallible : Type 0
+Fallible = (fail : Steps) → Steps
+
+abbrev pub on_failure : Fallible → (otherwise : Steps) → Steps
+on_failure first otherwise = do
+  let depth = length (← get).enclosing
+  let (finished, failed) : JumpTarget × JumpTarget = (unlabeled depth, unlabeled (depth + 1))
+  in_block finished 0
+      do in_block failed 0 (first (jump_to failed none) >> jump_to finished none); otherwise
+
+abbrev pub first_success : List Fallible → Fallible
+first_success [] fail = fail
+first_success (first ∷ rest) fail = on_failure first (first_success rest fail)
+
+abbrev pub fail_unless : (condition : Variable) → Fallible
+fail_unless condition fail = do emit (Code.branch (Code.move condition) Code.skip (← as_body fail))

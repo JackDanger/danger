@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Vector moves.
+use X86.Arith.Lanes.{laneAt, setLaneAt, setLanes}
+use X86.Arith.Packed.{Narrowing-apply, signBits}
+use X86.Arith.Scalar.{Sign-extend}
+use X86.Arith.Shuffle.{duplicate}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16Up-bits, Size16Up-size, Size32Up-bits, Size32Up-size, bits as Size-bits,
+}
+use X86.Base.Size.Size.{b32, b64, b8}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{
+  idleMoveAligned, nonTemporalLoadsReorder, partOrderFree, plainTrapsInexact, vmovddupReadsLess,
+  wrapFree,
+}
+use X86.Init.{
+  List, Nat, [], addNat, divNat, eqNat, id, some, subBits, subNat, !◌, if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌,
+  ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, GprMem-read, GprMem-write, linearStart, readMem, requireAligned, writeMem,
+}
+use X86.Insn.Simd.MaskedMove.{
+  LaneMask, gatherLanes, maskedLanes, scatterLanes, storeCheckingAll, storeSignMasked,
+  streamSelectedBytes, trySignMasked,
+}
+use X86.Insn.Simd.VecMemory.{
+  activeLanes, laneBase, loadLanes, loadUnmasked, loadVec, storeUnmasked, storeVec, touchMasked,
+}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-noFaultSuppression, VecDest-write, readScalar, readSource, readVec,
+  writeLanes, writeScalar, writeVec,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Sem.Breakpoint.{watchRange}
+use X86.Sem.Order.{inTurn}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Physical.Atomicity.{alignedMove, move, nonTemporal, ordinary}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.Sem.{Sem, anyBits, pure, shows, showsIf, undefinedResult, when, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{VReg}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.Empty
+use X86.Std.List
+use X86.Syntax.LaneSize.{Lane-size, Lane32Up-size, Widths-narrow, Widths-narrowBits, Widths-wide}
+use X86.Syntax.Operand.{
+  Address, Alignment, Half, Length, Masking, Merged, VecDest, VecForm, VecMem, VecSource,
+  eqAlignment,
+}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.Length.{v128, v256}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem}
+use X86.Syntax.Simd.{SimdMove}
+use X86.Syntax.Simd.SimdMove.{
+  duplicateHalf, extractps, extrq, extrqImm, insertps, insertq, insertqImm, lddqu, maskmovdqu, mov,
+  movFromInt, movHalf, movHalfStore, movLowest, movScalar, movScalarLoad, movScalarStore, movStore,
+  movToInt, movddup, movmsk, movntScalar, movntdq, movntdqa, movntp, narrow, pextr, pinsr, pmovmskb,
+  vextract, vgather, vgatherVex, vinsert, vmaskmovLoad, vmaskmovStore, vmovrs, vscatter, widen,
+}
+use X86.Syntax.VecShape.{
+  Half-index, Length-bits, Merged-dst, Merged-form, Merged-left, Merged-src, Packed-operands,
+  ScalarForm-shape, Shape, Shape-bits, Shape-bytes, Shape-whole, Unary-operands, VecDest-shape,
+  VecDest-src, VecForm-shape, VecMem-source, VexLength-length, Writemask-reg, merging,
+}
+
+unfoldable pub Merged-withLane :
+    {w : Nat} {Mask Source : Type 0} (v : Merged Mask Source) (i : Nat) (x : Bits w)
+    → Sem (Bits 128)
+Merged-withLane v i x = do pure (setLaneAt i (← readVec 128 (Merged-left v)) x)
+
+-- Lane `i` of a register, or the one lane in memory.
+unfoldable pub VecMem-readLane : (lane : Size) (i : Nat) → VecMem → Sem (Bits (Size-bits lane))
+VecMem-readLane lane i (reg v) = do pure (Bits.lane (← readVec 128 v) (Size-bits lane) i)
+VecMem-readLane lane i (mem a) = readMem lane a
+
+unfoldable pub checkMoveAlignment :
+    (alignment : Alignment) (shape : Shape) (a : Address) → Sem Atomicity
+checkMoveAlignment alignment shape a = do
+  let aligned = alignment == Alignment.aligned
+  let idle = List.isEmpty (← activeLanes shape)
+  when (← if idle then showsIf idleMoveAligned aligned else pure aligned)
+      (requireAligned a (Shape-bytes shape))
+  pure (if aligned then alignedMove else move)
+
+unfoldable pub streamTo : {n : Nat} (a : Address) (x : Bits n) → Sem Unit
+streamTo a x = storeUnmasked nonTemporal StoreKind.nonTemporal a x
+
+-- A 128-bit MOVDDUP reads only the lane it uses, and so may each half of a 256-bit one.
+unfoldable pub readDuplicated : (shape : Shape) → VecSource → Length → Sem (Bits (Shape-bits shape))
+readDuplicated shape (mem a) v128 =
+    readSource (Shape-noFaultSuppression shape) (Shape-bits shape) (broadcast a)
+readDuplicated shape (mem a) v256 = do
+  if (← shows vmovddupReadsLess)
+      then do
+        (low, high) ← inTurn partOrderFree (readMem b64 a) (readMem b64 (Address-plus a 16))
+        pure (Bits.ofList (Shape-bits shape) [ low, low, high, high ])
+      else do pure (duplicate 64 Half.low (← loadUnmasked ordinary (Shape-bits shape) a))
+readDuplicated shape src _ = do
+  pure
+      (duplicate 64 Half.low (← readSource (Shape-noFaultSuppression shape) (Shape-bits shape) src))
+
+-- Inactive lanes of memory are not written but still fault and match breakpoints.
+unfoldable pub VecDest-writeCheckingAll : {n : Nat} (s : Shape) (x : Bits n) → VecDest → Sem Unit
+VecDest-writeCheckingAll {n} s x (VecDest.mem (VecForm.evex _ (some _)) dst _) = do
+  watchRange (do pure (! (← shows plainTrapsInexact))) (← linearStart dst) (n / 8) write
+  storeCheckingAll id StoreKind.plain s.lane (← laneBase (shows wrapFree) dst) (← activeLanes s) x
+VecDest-writeCheckingAll s x v = VecDest-write s x v
+
+-- Length zero means 64. The upper half, and a field that passes bit 63, are undefined.
+unfoldable pub updateField :
+    (u : ChipResult) (dst src : VReg) (length index : Bits 6) (f : Bits 64 → Nat → Bits 64)
+    → Sem Unit
+updateField u dst src length index f = do
+  let width = Bits.toNat (length - 1 # 6) + 1
+  let inputs : List Nat = [ Bits.toNat (← readVec 128 dst), Bits.toNat (← readVec 128 src),
+      Bits.toNat length, Bits.toNat index ]
+  let any = (← undefinedResult u 128) inputs
+  let low = f (← readVec 64 dst) width
+  writeVec legacy dst (if Bits.toNat index + width ≤ᵇ 64 then Bits.splice any 0 low else any)
+
+unfoldable pub extractField : (dst : VReg) (length index : Bits 6) → Sem Unit
+extractField dst length index =
+    updateField ChipResult.extrq dst dst length index
+      λ old width. Bits.zext 64 (Bits.slice old (Bits.toNat index) width)
+
+unfoldable pub insertField : (dst src : VReg) (length index : Bits 6) → Sem Unit
+insertField dst src length index = do
+  x ← readVec 64 src
+  updateField ChipResult.insertq dst src length index
+      λ old width. Bits.splice old (Bits.toNat index) (Bits.slice x 0 width)
+
+unfoldable pub shape : SimdMove → Shape
+shape (mov _ lane form _ _) = VecForm-shape id (Lane-size lane) form
+shape (movStore _ lane form _ _) = VecForm-shape merging (Lane-size lane) form
+shape (lddqu form _ _) = VecForm-shape Empty.«elim» b64 form
+shape (vmovrs lane length masking _ _) = record {
+  encoding = evex;
+  length = length;
+  lane = lane;
+  masking = masking;
+}
+shape (movntdq form _ _) = VecForm-shape (λ _. Masking.none) b64 form
+shape (movntp _ form _ _) = VecForm-shape (λ _. Masking.none) b64 form
+shape (movntdqa form _ _) = VecForm-shape (λ _. Masking.none) b64 form
+shape (movFromInt encoding _ _ _) = Shape-whole encoding v128 b64
+shape (movToInt encoding _ _ _) = Shape-whole encoding v128 b64
+shape (movLowest encoding _ _ _) = Shape-whole encoding v128 b64
+shape (movHalfStore _ _ encoding _ _) = Shape-whole encoding v128 b64
+shape (pextr encoding _ _ _ _) = Shape-whole encoding v128 b64
+shape (extractps encoding _ _ _) = Shape-whole encoding v128 b64
+shape (maskmovdqu encoding _ _ _ _) = Shape-whole encoding v128 b64
+shape (movntScalar _ _ _) = Shape-whole legacy v128 b64
+shape (extrq _ _) = Shape-whole legacy v128 b64
+shape (extrqImm _ _ _) = Shape-whole legacy v128 b64
+shape (insertq _ _) = Shape-whole legacy v128 b64
+shape (insertqImm _ _ _ _) = Shape-whole legacy v128 b64
+shape (movScalar lane v) = ScalarForm-shape id (Size16Up-size lane) (Merged-form v)
+shape (movScalarLoad lane form _ _) = ScalarForm-shape id (Size16Up-size lane) form
+shape (movScalarStore lane form _ _) = ScalarForm-shape merging (Size16Up-size lane) form
+shape (movHalf _ _ v) = ScalarForm-shape (λ _. Masking.none) b64 (Merged-form v)
+shape (insertps v _ _ _) = ScalarForm-shape (λ _. Masking.none) b64 (Merged-form v)
+shape (pinsr _ v _) = ScalarForm-shape (λ _. Masking.none) b64 (Merged-form v)
+shape (movddup v) = (Unary-operands VecMem-source b64 v).shape
+shape (duplicateHalf _ v) = (Unary-operands VecMem-source b32 v).shape
+shape (widen _ widths v) = (Unary-operands VecMem-source (Widths-wide widths) v).shape
+shape (narrow _ widths v) = VecDest-shape (Widths-narrow widths) v
+shape (movmsk lane form _ _) = VecForm-shape Empty.«elim» (Size32Up-size lane) form
+shape (pmovmskb form _ _) = VecForm-shape Empty.«elim» b8 form
+shape (vinsert lane _ v _) = (Packed-operands VecMem-source (Lane32Up-size lane) v).shape
+shape (vextract lane _ v _) = VecDest-shape (Lane32Up-size lane) v
+shape (vmaskmovLoad lane length _ _ _) =
+    Shape-whole vex (VexLength-length length) (Lane32Up-size lane)
+shape (vmaskmovStore lane length _ _ _) =
+    Shape-whole vex (VexLength-length length) (Lane32Up-size lane)
+shape (vgatherVex lane _ length _ _ _) =
+    Shape-whole vex (VexLength-length length) (Lane32Up-size lane)
+shape (vgather lane _ length _ _ _) = Shape-whole evex length (Lane32Up-size lane)
+shape (vscatter lane _ length _ _ _) = Shape-whole evex length (Lane32Up-size lane)
+
+unfoldable pub run : (instr : SimdMove) → Sem Unit
+run instr =
+    let shape = shape instr in
+    elim instr [
+      | mov _ _ _ dst (reg v) ↦ do  -- MOVAPS MOVUPD MOVDQA and so on
+        writeLanes shape dst (← readVec (Shape-bits shape) v)
+      | mov alignment _ _ dst (mem a) ↦ do
+        writeLanes shape dst
+            (← loadVec shape (← checkMoveAlignment alignment shape a) (Shape-bits shape) a)
+      | movStore alignment _ _ dst src ↦ do
+        storeVec shape (← checkMoveAlignment alignment shape dst) dst
+            (← readVec (Shape-bits shape) src)
+      | lddqu _ dst src ↦ do writeLanes shape dst (← loadVec shape move (Shape-bits shape) src)
+      | vmovrs _ _ _ dst src ↦ do writeLanes shape dst (← loadVec shape move (Shape-bits shape) src)
+      | movntdq _ dst src ↦ do
+        requireAligned dst (Shape-bytes shape)
+        streamTo dst (← readVec (Shape-bits shape) src)
+      | movntp _ _ dst src ↦ do
+        requireAligned dst (Shape-bytes shape)
+        streamTo dst (← readVec (Shape-bits shape) src)
+      | movntdqa _ dst src ↦ do
+        requireAligned src (Shape-bytes shape)
+        x ← loadVec shape ordinary (Shape-bits shape) src
+        early ← shows nonTemporalLoadsReorder
+        writeLanes shape dst (← if early then anyBits (Shape-bits shape) else pure x)
+      | movntScalar lane dst src ↦ do streamTo dst (← readVec (Size32Up-bits lane) src)
+      | movFromInt encoding lane dst src ↦ do  -- VMOVW MOVD MOVQ
+        writeVec encoding dst (Bits.zext 128 (← GprMem-read (Size16Up-size lane) src))
+      | movToInt _ lane dst src ↦ do  -- VMOVW MOVD MOVQ
+        GprMem-write (Size16Up-size lane) dst (← readVec (Size16Up-bits lane) src)
+      | movLowest encoding lane dst src ↦ do  -- VMOVW VMOVD MOVQ
+        writeVec encoding dst (Bits.zext 128 (← readVec (Size16Up-bits lane) src))
+      | movScalar lane v ↦ do
+        writeScalar shape (Merged-dst v)
+            (← Merged-withLane v 0 (← readVec (Size16Up-bits lane) (Merged-src v)))
+      | movScalarLoad _ _ dst src ↦ do
+        writeScalar shape dst (Bits.zext 128 (← readScalar shape (mem src)))
+      | movScalarStore lane _ dst src ↦ do
+        if List.contains (← activeLanes shape) 0
+            then do writeMem (Size16Up-size lane) dst (← readVec (Size16Up-bits lane) src)
+            else touchMasked (Size16Up-bits lane) dst write
+      | movHalf _ half v ↦ do  -- MOVLP MOVHP MOVHLPS MOVLHPS
+        writeLanes shape (Merged-dst v)
+            (← Merged-withLane v (Half-index half)
+              (← VecMem-readLane b64 (1 - Half-index half) (Merged-src v)))
+      | movHalfStore _ half _ dst src ↦ do  -- MOVLP MOVHP
+        writeMem b64 dst (Bits.lane (← readVec 128 src) 64 (Half-index half))
+      | movddup v ↦ do
+        let w = Unary-operands VecMem-source b64 v
+        writeLanes shape w.dst (← readDuplicated shape w.right shape.length)
+      | duplicateHalf half v ↦  -- MOVSLDUP MOVSHDUP
+          Operands-run (Unary-operands VecMem-source b32 v) Shape-noFaultSuppression
+            λ _ _ _ x. duplicate 32 half x
+      | pinsr lane v index ↦ do
+        writeLanes shape (Merged-dst v)
+            (← Merged-withLane v (Bits.toNat index) (← GprMem-read lane (Merged-src v)))
+      | pextr _ lane dst src index ↦ do
+        GprMem-write lane dst (laneAt (Size-bits lane) (Bits.toNat index) (← readVec 128 src))
+      | extractps _ dst src index ↦ do
+        GprMem-write b32 dst (laneAt 32 (Bits.toNat index) (← readVec 128 src))
+      | insertps v srcIndex dstIndex zeroed ↦ do
+        x ←
+            Merged-withLane v (Bits.toNat dstIndex)
+              (← VecMem-readLane b32 (Bits.toNat srcIndex) (Merged-src v))
+        writeLanes shape (Merged-dst v)
+            (setLanes x (List.map (λ i. (i, 0 # 32)) (Bits.onePositions zeroed)))
+      | vinsert lane block v index ↦
+          Operands-run (Packed-operands VecMem-source (Lane32Up-size lane) v)
+            (λ (s : Shape). record (Shape-noFaultSuppression s) { length = VexLength-length block })
+            λ _ _ left x.
+              setLaneAt (Bits.toNat index) left (Bits.zext (Length-bits (VexLength-length block)) x)
+      | vextract _ block v index ↦ do
+        VecDest-writeCheckingAll shape
+            (laneAt (Length-bits (VexLength-length block)) (Bits.toNat index)
+              (← readVec (Shape-bits shape) (VecDest-src v)))
+            v
+      | extrq dst control ↦ do
+        c ← readVec 64 control
+        extractField dst (Bits.slice c 0 6) (Bits.slice c 8 6)
+      | extrqImm dst length index ↦ extractField dst length index
+      | insertq dst src ↦ do
+        c ← readVec 128 src
+        insertField dst src (Bits.slice c 64 6) (Bits.slice c 72 6)
+      | insertqImm dst src length index ↦ insertField dst src length index
+      | widen sign widths v ↦ do
+        let w = Unary-operands VecMem-source (Widths-narrow widths) v
+        x ← readSource w.shape (Widths-narrowBits widths (Shape-bits shape)) w.right
+        writeLanes shape w.dst (
+            Bits.ofLanes (Shape-bits shape) (Size-bits (Widths-wide widths)) λ i.
+              Sign-extend (Size-bits (Widths-wide widths))
+                (Bits.lane x (Size-bits (Widths-narrow widths)) i) sign)
+      | narrow narrowing widths v ↦ do
+        x ← readVec (Shape-bits shape) (VecDest-src v)
+        VecDest-write shape
+            (Bits.ofLanes (Widths-narrowBits widths (Shape-bits shape))
+              (Size-bits (Widths-narrow widths))
+              λ i.
+                Narrowing-apply (Size-bits (Widths-narrow widths))
+                  (Bits.lane x (Size-bits (Widths-wide widths)) i) narrowing)
+            v
+      | movmsk _ _ dst src ↦ do
+        setGpr dst (signBits (Size-bits shape.lane) (← readVec (Shape-bits shape) src))
+      | pmovmskb _ dst src ↦ do
+        setGpr dst (signBits (Size-bits shape.lane) (← readVec (Shape-bits shape) src))
+      | maskmovdqu _ seg addressSize src mask ↦ do
+        streamSelectedBytes seg addressSize (← readVec 128 src) (← readVec 128 mask)
+      | vmaskmovLoad _ _ dst mask src ↦ do
+        src ← trySignMasked shape src read
+        lanes ← maskedLanes shape mask src read
+        writeLanes shape dst (← loadLanes (Shape-bits shape) shape.lane src lanes)
+      | vmaskmovStore _ _ dst mask src ↦ do
+        dst ← trySignMasked shape dst write
+        lanes ← maskedLanes shape mask dst write
+        storeSignMasked shape.lane dst lanes (← readVec (Shape-bits shape) src)
+      | vgatherVex _ index _ dst src mask ↦
+          gatherLanes shape (Size32Up-size index) dst src (LaneMask.signBits mask)
+      | vgather _ index _ dst src mask ↦
+          gatherLanes shape (Size32Up-size index) dst src (LaneMask.opmask (Writemask-reg mask))
+      | vscatter _ index _ dst src mask ↦
+          scatterLanes shape (Size32Up-size index) dst src (Writemask-reg mask)
+    ]

@@ -1,0 +1,340 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Following an import's path.
+
+use super::{Import, Progress, binds, last_span};
+use crate::Error;
+use crate::error::{Outcome, at};
+use crate::names::{ALL_CRATES, Names, Namespace, Position, Target, dollar_crate};
+use crate::scope::primitive;
+use base::ItemId;
+use types::Visibility;
+
+#[derive(Clone, Copy)]
+pub(super) struct Followed {
+    pub(super) target: Target,
+    pub(super) visibility: Visibility,
+    /// Whether one of the path's names came from a glob or the prelude.
+    pub(super) may_be_hidden: bool,
+    /// Whether the first name is one of the module's own.
+    pub(super) starts_at_home: bool,
+}
+
+/// Imports that start alike, as those of one `use` do, follow their first names once. This lasts only
+/// while the names stay as they are.
+#[derive(Drop)]
+pub(super) struct Follower<'n, 'd, 's> {
+    pub(super) names: &'n Names,
+    /// An import, and what all but its last name lead to.
+    latest: Option<(&'d Import<'s>, Followed)>,
+}
+
+impl<'n, 'd, 's> Follower<'n, 'd, 's> {
+    pub(super) fn new(names: &'n Names) -> Self {
+        Follower {
+            names,
+            latest: None,
+        }
+    }
+
+    /// What an import names in one namespace.
+    pub(super) fn reach(
+        &mut self,
+        progress: &Progress<'d, 's>,
+        last: Namespace,
+    ) -> Outcome<Followed> {
+        let import = progress.import;
+        if passes_own_name(import) {
+            return follow(self.names, progress, last);
+        }
+
+        let prefix = match self.latest {
+            Some((earlier, reached)) if start_alike(earlier, import) => reached,
+            _ => follow_prefix(self.names, progress)?,
+        };
+        self.latest = Some((import, prefix));
+        follow_last(self.names, progress, prefix, last)
+    }
+
+    /// Where this import, which was followed last, looks for its last name.
+    pub(super) fn parent_of(&self, import: &Import<'_>) -> Option<ItemId> {
+        Some(self.prefix_of(import)?.target.id())
+    }
+
+    /// Whether that is another crate's module, and no glob or block is on the way.
+    pub(super) fn leaves_crate(&self, import: &Import<'_>) -> bool {
+        matches!(
+            self.prefix_of(import),
+            Some(Followed { target: Target::Module(parent), may_be_hidden: false, .. })
+                if self.names.is_fixed(parent) && self.names.around_block(import.module).is_none()
+        )
+    }
+
+    fn prefix_of(&self, import: &Import<'_>) -> Option<Followed> {
+        let (latest, prefix) = self.latest?;
+        (import.path.len() > 1
+            && !passes_own_name(import)
+            && start_alike(latest, import)).then_some(prefix)
+    }
+}
+
+/// If so, where it leads depends on what it has bound.
+fn passes_own_name(import: &Import<'_>) -> bool {
+    for index in 0..import.path.len() - 1 {
+        if binds(import, import.path[index].as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn start_alike(first: &Import<'_>, second: &Import<'_>) -> bool {
+    if first.module != second.module || first.path.len() != second.path.len() {
+        return false;
+    }
+    for index in 0..first.path.len() - 1 {
+        if first.path[index].as_str() != second.path[index].as_str() {
+            return false;
+        }
+    }
+    dollar_crate(first.path[0].origin(), Namespace::Types)
+        == dollar_crate(second.path[0].origin(), Namespace::Types)
+}
+
+/// What an import names in one namespace.
+pub(super) fn follow(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    last: Namespace,
+) -> Outcome<Followed> {
+    follow_last(names, progress, follow_prefix(names, progress)?, last)
+}
+
+/// What all but the last name lead to.
+fn follow_prefix(names: &Names, progress: &Progress<'_, '_>) -> Outcome<Followed> {
+    let import = progress.import;
+    let mut reached = Followed {
+        target: Target::Module(import.module),
+        visibility: Visibility::Public,
+        may_be_hidden: false,
+        starts_at_home: true,
+    };
+    for index in 0..import.path.len() - 1 {
+        reached = follow_one(names, progress, reached, index, Namespace::Types)?;
+    }
+    Ok(reached)
+}
+
+#[inline(always)]
+fn follow_last(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    prefix: Followed,
+    namespace: Namespace,
+) -> Outcome<Followed> {
+    let import = progress.import;
+    let reached = follow_one(names, progress, prefix, import.path.len() - 1, namespace)?;
+    if import.last_name() == ALL_CRATES {
+        return Err((last_span(import), Error::UnknownName));
+    }
+    Ok(reached)
+}
+
+fn follow_one(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    reached: Followed,
+    index: usize,
+    namespace: Namespace,
+) -> Outcome<Followed>
+    requires { index < length progress.now.import.now.path }
+{
+    let written = progress.import.path[index];
+    let name = written.as_str();
+    let step = if index > 0 {
+        follow_next(names, progress, reached, name, namespace)
+    } else if let Some(target) = dollar_crate(written.origin(), namespace) {
+        Ok(Followed { target, ..reached })
+    } else if namespace == Namespace::Macros {
+        follow_macro(names, progress, name)
+    } else {
+        follow_first(names, progress, name, namespace)
+    };
+    at(written.span(), step)
+}
+
+fn follow_first(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    name: &str,
+    namespace: Namespace,
+) -> Result<Followed, Error> {
+    let mut module = progress.import.module;
+    loop {
+        if let Some(followed) = follow_from(names, progress, module, name, namespace)? {
+            return Ok(followed);
+        }
+        match names.around_block(module) {
+            Some(outer) => module = outer,
+            None => break,
+        }
+    }
+
+    let target = match names.fallback(module, name, namespace) {
+        Some(target) => target,
+        None => primitive_alias(names, name, namespace).ok_or(Error::UnknownName)?,
+    };
+    Ok(Followed {
+        target,
+        visibility: Visibility::Public,
+        may_be_hidden: !matches!(target, Target::Module(_)),
+        starts_at_home: false,
+    })
+}
+
+/// A primitive type isn't an item, so an import binds `core`'s alias of it.
+fn primitive_alias(names: &Names, name: &str, namespace: Namespace) -> Option<Target> {
+    primitive(name)?;
+    let aliases = names.get(names.dependency("core")?, "primitive", Namespace::Types)?;
+    Some(names.get(aliases.target.id(), name, namespace)?.target)
+}
+
+/// `module` is the import's own, or one around its block.
+fn follow_from(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    module: ItemId,
+    name: &str,
+    namespace: Namespace,
+) -> Result<Option<Followed>, Error> {
+    let starts_at_home = module == progress.import.module;
+    if !(starts_at_home && has_bound(progress, name, namespace))
+        && let Some(binding) = names.get(module, name, namespace)
+    {
+        return Ok(Some(Followed {
+            target: names.unless_parameter(module, binding.target)?,
+            visibility: binding.visibility,
+            may_be_hidden: false,
+            starts_at_home,
+        }));
+    }
+
+    let Some((target, visibility)) = names.through_globs(module, name, namespace)? else {
+        return Ok(None);
+    };
+
+    // A glob can't hide an outer name, a crate, the prelude or a primitive from an import.
+    let hides_primitive = namespace == Namespace::Types
+        && primitive(name).is_some()
+        && primitive_alias(names, name, namespace) != Some(target);
+    let outside = names.first_outside(module, name, namespace);
+    if hides_primitive
+        || (outside != Ok(target) && outside != Err(Error::UnknownName))
+        || names.glob_hides(module, name, namespace)
+    {
+        return Err(Error::AmbiguousName);
+    }
+    Ok(Some(Followed {
+        target,
+        visibility,
+        may_be_hidden: true,
+        starts_at_home: false,
+    }))
+}
+
+/// A macro that the module defines before the import hides a glob's, also once the import has taken the name.
+fn own_over_glob(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    place: Position,
+    name: &str,
+    by_path: &Result<Followed, Error>,
+) -> Result<Target, Error> {
+    let (found, module) = ((*by_path)?, progress.import.module);
+    let own = progress.found(Namespace::Macros).unwrap_or(found.target);
+    if found.may_be_hidden
+        && names.defines_rules(module, name, own.id())
+        && names.sees_rules(module, Some(place), name, own.id())
+    {
+        Ok(own)
+    } else {
+        Ok(found.target)
+    }
+}
+
+/// Only an exported `macro_rules!` can be passed on to another crate.
+fn follow_macro(names: &Names, progress: &Progress<'_, '_>, name: &str) -> Result<Followed, Error> {
+    let by_path = follow_first(names, progress, name, Namespace::Macros);
+    let import = progress.import;
+    let place = Position::new(import.file, last_span(import));
+
+    let found = own_over_glob(names, progress, place, name, &by_path);
+    let target = names.with_rules(import.module, Some(place), name, found)?;
+
+    if matches!(&by_path, Ok(it) if it.target == target) {
+        return by_path;
+    }
+
+    let root = names.root();
+    let is_exported =
+        matches!(names.get(root, name, Namespace::Macros), Some(it) if it.target == target && it.visibility == Visibility::Public);
+    let visibility = if is_exported {
+        Visibility::Public
+    } else {
+        Visibility::Within(root)
+    };
+
+    // One that is defined after the import counts only if the name gets no other meaning.
+    Ok(Followed {
+        target,
+        visibility,
+        may_be_hidden: !names.sees_rules(import.module, Some(place), name, target.id()),
+        starts_at_home: true,
+    })
+}
+
+fn follow_next(
+    names: &Names,
+    progress: &Progress<'_, '_>,
+    outer: Followed,
+    name: &str,
+    namespace: Namespace,
+) -> Result<Followed, Error> {
+    if matches!(outer.target, Target::Variant(..)) {
+        return Err(Error::UnknownName);
+    }
+
+    let (import, parent) = (progress.import, outer.target.id());
+    let is_own = parent == import.module && has_bound(progress, name, namespace);
+    let own = names.get(parent, name, namespace);
+    let (target, visibility, is_from_glob) = if (is_own || own.is_none())
+        && let Some((target, visibility)) = names.through_globs(parent, name, namespace)?
+    {
+        if !names.can_see(import.module, visibility) {
+            return Err(Error::Private);
+        }
+        (target, visibility, true)
+    } else if is_own {
+        return Err(Error::UnknownName);
+    } else {
+        let member = own.map(|it| (it.target, it.visibility));
+        let target = names.next_with(import.module, parent, name, namespace, member)?;
+        (
+            target,
+            own.map_or(Visibility::Public, |it| it.visibility),
+            false,
+        )
+    };
+    Ok(Followed {
+        target,
+        visibility,
+        may_be_hidden: outer.may_be_hidden || is_from_glob,
+        starts_at_home: outer.starts_at_home,
+    })
+}
+
+/// An import doesn't see the name that it binds itself.
+pub(super) fn has_bound(progress: &Progress<'_, '_>, name: &str, namespace: Namespace) -> bool {
+    progress.found(namespace).is_some() && binds(progress.import, name)
+}

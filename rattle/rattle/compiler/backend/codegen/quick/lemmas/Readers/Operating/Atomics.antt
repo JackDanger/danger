@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operation for an atomic access.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Data use IsWord, NoVariable, Runs, made_of
+from Rattle.flat.specs.Internal.Operating.Actions use WritesAction
+from Rattle.flat.specs.Internal.Operating.Intrinsics use IsAccessed, IsLike, accessed_in
+from Rattle.flat.specs.Internal.Types use IsType, is_scalar
+from Rattle.flat.specs.Lemmas.Fine.Adding use may_follow, refines_by
+use Rattle.flat.specs.Lemmas.Folds.Keeping as Folding
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Pushing use last_side
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use runs_as, runs_pushing, same_lists
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Writing use start_is_shorter
+from Rattle.flat.specs.Lemmas.Readers.Operating.Acting use
+    are_before, is_access, operand_is_taken, operand_is_word
+from Rattle.flat.specs.Open use count
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Form as Form, data-Lowerer as Lowerer, data-Type as Data-Type
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use nothing
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Acting.Atomics use
+    HasSize, IsAccess, exchanges, fetches, loads, releases, stores, swaps
+from Rattle.flat_rules.specs.Lemmas.Acting.Inputs use AreBefore
+from Rattle.flat_rules.specs.Lemmas.Acting.Rules use acts_less
+from Rattle.flat_rules.specs.Reading.Acting use Acts, AreInputs
+from Rattle.flat_rules.specs.Reading.Known use Run, reader_of
+from Rattle.flat_rules.specs.Reading.Moving use Made
+from Rattle.mir.specs.Types.OperatorIntrinsic use Intrinsic
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Intrinsic as Intrinsic-variants, operator-Mode as Mode,
+    operator-Ordering as Ordering
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Layouts use has_layout, is_atomic
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Assigning use IsOneStep
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Builtins.Assigning use TakeWords
+from Rattle.x64_refinement.specs.Lemmas.Values use size_of_layout
+from RattleDenotation.Intrinsics use intrinsic_action
+use RattleLanguage.Syntax
+from RattleLanguage.Value use Value
+from native.List use get_elem?, get_or, length, take
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub operation_for : Intrinsic → Option ℕ
+operation_for (Intrinsic-variants.AtomicLoad _ _) = some 0
+operation_for (Intrinsic-variants.AtomicStore Ordering.AcquireRelease _) = some 1
+operation_for (Intrinsic-variants.AtomicStore Ordering.SeqCst _) = some 2
+operation_for (Intrinsic-variants.Swap _ _) = some 2
+operation_for (Intrinsic-variants.Fetch (BinaryOp.Add Mode.Wrapping) _ _) = some 3
+operation_for (Intrinsic-variants.CompareExchange _ _) = some 4
+operation_for _ = none
+
+is_known : (name : Intrinsic) (which : ℕ) → operation_for name ≡ some which → which ≤ 4
+is_known (Intrinsic-variants.AtomicStore Ordering.SeqCst _) _ is = grind_qf only is
+is_known (Intrinsic-variants.Fetch (BinaryOp.Add Mode.Wrapping) _ _) _ is = grind_qf only is
+is_known _ _ is = grind_qf only is
+
+takes_one_step : (name : Intrinsic) (which : ℕ)
+    → operation_for name ≡ some which
+    → (performed : Syntax.Intrinsic) → IsLike performed name
+    → IsOneStep performed
+takes_one_step (Intrinsic-variants.AtomicLoad _ _) _ _ performed like =
+    rw (is_access performed _ refl like).2 tt
+takes_one_step (Intrinsic-variants.AtomicStore _ _) _ _ performed like =
+    rw (is_access performed _ refl like).2 tt
+takes_one_step (Intrinsic-variants.Swap _ _) _ _ performed like =
+    rw (is_access performed _ refl like).2 tt
+takes_one_step (Intrinsic-variants.CompareExchange _ _) _ _ performed like =
+    rw (is_access performed _ refl like).2 tt
+takes_one_step (Intrinsic-variants.Fetch (BinaryOp.Add Mode.Wrapping) _ _) _ _ performed like =
+    rw (is_access performed _ refl like).2 tt
+takes_one_step _ _ never _ _ = absurd (cc only never)
+
+pub has_width : (ty : Data-Type)
+    → IsType ty × (is_scalar ty.form ≡ true)
+    → (is_width ty.size ≡ true) × (min ty.size 8 ≡ ty.size)
+has_width record { form = Form.Bool; .. } facts = grind_qf only facts
+has_width _ facts = grind_qf only facts
+
+mod _ (it : Run) (performed : Syntax.Intrinsic) (accessed : Data-Type)
+    (is_accessed : IsAccessed it performed accessed) where
+  pub has_size :
+      (ty : Syntax.Ty) → accessed_in performed ≡ some ty → HasSize it.context ty accessed.size
+  has_size ty is layout found =
+      let is_x86 = is_for_x86 (reader_of it) in
+      let (own, is_own, form) = is_accessed ty is in
+      let (other, is_other, is_for) = is_atomic it.context ty layout is_x86 found in
+      sym (
+        rw (some-injective own other (sym is_own ∙ is_other)) at form.size
+        ∙ size_of_layout it.context.declarations other layout
+            (has_layout it.context.declarations is_x86 is_for))
+
+  mod _ (made : Made) (known : Known) (now : MirState) (words : List ℕ) (values : List Value)
+      (is_made : (made.objects ≤ length it.program.objects) × AreBefore made.position words)
+      (are_words : TakeWords values) (which : ℕ)
+      (access : IsAccess it made.position words which accessed.size) where
+    accesses : (name : Intrinsic)
+        → operation_for name ≡ some which
+        → IsLike performed name
+        → Acts it made
+            (some (suc made.position))
+            known now
+            (intrinsic_action it.context performed values)
+            (AreInputs it now words values)
+            made.position
+    accesses (Intrinsic-variants.AtomicLoad _ _) is like =
+        let (ty, found, same) = is_access performed _ refl like in
+        rw same (
+          loads it made known now words values is_made are_words access _ ty (has_size ty found)
+            (cc only is))
+    accesses (Intrinsic-variants.AtomicStore Ordering.AcquireRelease _) is like =
+        let (ty, found, same) = is_access performed _ refl like in
+        rw same (
+          releases it made known now words values is_made are_words access ty (has_size ty found)
+            (cc only is))
+    accesses (Intrinsic-variants.AtomicStore Ordering.SeqCst _) is like =
+        let (ty, found, same) = is_access performed _ refl like in
+        rw same (
+          stores it made known now words values is_made are_words access ty (has_size ty found)
+            (cc only is))
+    accesses (Intrinsic-variants.Swap _ _) is like =
+        let (ty, found, same) = is_access performed _ refl like in
+        rw same (
+          swaps it made known now words values is_made are_words access _ ty (has_size ty found)
+            (cc only is))
+    accesses (Intrinsic-variants.CompareExchange _ _) is like =
+        let (ty, found, same) = is_access performed _ refl like in
+        rw same (
+          exchanges it made known now words values is_made are_words access _ ty (has_size ty found)
+            (cc only is))
+    accesses (Intrinsic-variants.Fetch (BinaryOp.Add Mode.Wrapping) _ _) is like =
+        let (ty, found, same) = is_access performed _ refl like in
+        rw same (
+          fetches it made known now words values is_made are_words access _ ty (has_size ty found)
+            (cc only is))
+    accesses _ never _ = absurd (cc only never)
+
+abbrev pub accessing : (words : List ℕ) (which width : ℕ) → Op
+accessing words which width = record nothing {
+  kind = Kind.Atomic;
+  width = width;
+  x = which;
+  a = get_or words 0 0;
+  b = get_or words 1 0;
+  c = get_or words 2 0;
+}
+
+pub record HasNext (old new : Builder) (op : Op) (it : Run) : Type 1 where
+  pub found : get_elem? it.program.ops (count old) ≡ some op
+  pub next : count new ≡ suc (count old)
+
+pub pushes_access : (old : Lowerer) (b : Builder) (words : List ℕ) (which width result : ℕ)
+    → Folding.Pushed old.b b (accessing words which width) result × result < 2 ^ 32
+    → (is_width width ≡ true) × (which ≤ 4)
+    → IsWord old (get_or words 0 0) × IsWord old (get_or words 1 0) × IsWord old (get_or words 2 0)
+    → IsWord (record old { b = b }) result
+      × Runs old
+          (record old { b = b })
+          NoVariable
+          λ it _ _. HasNext old.b b (accessing words which width) it
+pushes_access old b words which width result (pushed, small) (sized, few) (first, second, third) =
+    let op = accessing words which width in
+    let short : get_or words 2 0 < 2 ^ 32 = omega only (third.is_there.0, pushed.value, small) in
+    (last_side b old.b.ops op result false pushed.pushes pushed.value (refl, refl),
+      runs_pushing old b op (pushed.keeps ∙ rw pushed.pushes)
+        (refl, (λ kind. cc only kind, λ kind. cc only kind))
+        (λ fine.
+          refines_by pushed fine
+            (may_follow old.b op (first.is_there, second.is_there, third.is_there)
+              (grind_qf only (sized, few, short), rw (first.side, second.side, third.side), refl)
+              refl)
+            refl)
+        λ _ _ _ _ (found, next). record { found = found; next = next })
+
+pub writes_access :
+    (old : Lowerer) (b : Builder) (words : List ℕ) (how_many : ℕ) (name : Intrinsic)
+    (accessed : Data-Type) (which result : ℕ)
+    → (operation_for name ≡ some which) × (is_scalar accessed.form ≡ true)
+    → (b ≡ record old.b { ops = b.ops })
+      × (b.ops ≡ old.b.ops ++ [ accessing words which (min accessed.size 8) ])
+    → (result ≡ count old.b) × result < 2 ^ 32
+    → WritesAction old (record old { b = b }) words how_many name accessed result
+writes_access old b words how_many name accessed which result (is, scalar) (keeps, pushed)
+      (is_last, small) =
+    record {
+      was_supported = λ was. was;
+      claim = λ _ _ (operands, is_type).
+          let (sized, whole) = has_width accessed (is_type, scalar) in
+          let few = is_known name which is in
+          let (is_word, runs) =
+            pushes_access old b words which accessed.size result
+              (record { value = is_last; pushes = rw whole at pushed; keeps = keeps }, small)
+              (sized, few) (operand_is_word operands 0 (omega only),
+                operand_is_word operands 1 (omega only), operand_is_word operands 2 (omega only)) in
+          record {
+            lists = same_lists old b old.words;
+            is_word = is_word;
+            is_one_step = takes_one_step name which is;
+            runs =
+                runs_as runs
+                  λ it known now ends did performed values _ (like, is_accessed) (are_words, _) _.
+                    rw (did.next, is_last)
+                      (acts_less it (λ _ _ _ both. both.0)
+                        (accesses it performed accessed is_accessed (made_of old) known now
+                          (take how_many words) values
+                          (rw keeps at
+                              (start_is_shorter b.objects it.program.objects ends.is_end.objects),
+                            are_before operands)
+                          are_words which
+                          (record {
+                            op = accessing words which accessed.size;
+                            found = did.found;
+                            kind = (refl, refl, refl, refl);
+                            operands = (operand_is_taken operands 0, operand_is_taken operands 1,
+                                operand_is_taken operands 2);
+                            is_valid = (sized, few);
+                          })
+                          name is like));
+          };
+    }

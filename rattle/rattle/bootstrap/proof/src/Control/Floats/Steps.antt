@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that the float instructions leave in `rax`.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Alu, And, Bits8, Condition, Double, Equal, Float as Operation, FloatOp,
+    FloatToFloat, FromXmm, Instruction, NoParity, NotEqual, Or, Parity, Precision, Rax, Rcx, Reg,
+    Set, Single, Ucomis, Xmm, Xmm0, Xmm1, ZeroExtend
+from Rattle.assembler.specs.Lemmas.Running use Goal, Runner, World, assume_words, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, bit, destination, execute, float_in, float_operation,
+    float_part, format_of, other_precision, test_floats
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+use RattleIeee.Compare
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, nan
+from RattleLanguage.Floats use float_result
+from RattleLanguage.Operators use float_binary
+from RattleLanguage.Syntax use BinaryOp, Mode, add, div, eq, ge, gt, le, lt, mul, ne, sub
+from RattleLanguage.Value use Provenance, Value, bool
+from RattleMini.Code use Code, assemble, emit, nothing, ◌++◌
+from RattleMini.Statements.Floats use arithmetic, conversion, instructions, ordered, with_parity
+from RattleMiniProof.Control.Floats.Theory use IsPattern, operation_fits, rounded_fits
+from RattleMiniProof.Control.Floats.Values use
+    IsResult, eq-seen, float_type, is_own_rounding, le-seen, lt-seen, operation-seen,
+    represents_result, result_in_xmm, seen
+from RattleMiniProof.Machine.Commands.Steps use saved
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Machine.X64.Runs use Runs
+from RattleMiniProof.Machine.X64.Steps use step_any
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+low_byte : (x : ℕ) (b : Bool) → (x / 256 * 256 + bit b) % 256 ≡ bit b
+low_byte _ true = omega
+low_byte _ false = omega
+
+equality_tests : (x y : Float)
+    → (bit_and (bit (test_floats Equal x y)) (bit (test_floats NoParity x y))
+        ≡ bit (Compare.eq x y))
+      × (bit_or (bit (test_floats NotEqual x y)) (bit (test_floats Parity x y))
+          ≡ bit (Compare.ne x y))
+equality_tests (nan _ _ _) _ = (refl, refl)
+equality_tests _ (nan _ _ _) = (refl, refl)
+equality_tests x y =
+    elim (Compare.eq x y)
+      as (λ b. (bit_and (bit b) 1 ≡ bit b) × (bit_or (bit (not b)) 0 ≡ bit (not b))) [
+        | true ↦ (refl, refl)
+        | false ↦ (refl, refl)
+      ]
+
+-- Only registers have changed, and `rax` has this.
+abbrev pub Leaves : (Result : ℕ → Type 0) (s t : Core) → Type 0
+Leaves Result s t = (saved t ≡ saved s) × (t.bytes ≡ s.bytes) × Result (t.register Rax)
+
+abbrev pub Rounds : (old new : Precision) → Core → (word : ℕ) → Type 0
+Rounds old new s word =
+    IsResult (format_of new) word (rounded (format_of new) (float_in old (s.xmm Xmm0)))
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} where
+  next : {from : ℕ} {s : Core} {Then : Core → Type 0} (i : Instruction) (rest : Code)
+      → At linked.text (emit i ++ rest) from
+      → CanExecute i (past (emit i) from) s
+      → access_of i s ≡ none
+      → destination i (past (emit i) from) s ≡ past (emit i) from
+      → ((result : ℕ)
+          → MayGive i s result
+          → At linked.text rest (past (emit i) from)
+          → Runs goal {w = w} rest
+              (past (emit i) from)
+              (execute i (past (emit i) from) result s)
+              Then)
+      → Runs goal {w = w} (emit i ++ rest) from s Then
+  next i rest code can_execute no_access goes_on later then =
+      step_any i (first_of code) can_execute (rw no_access tt) λ result gives.
+        same_address (sym goes_on) (
+          later result gives (rest_of code)
+            λ t holds. same_address (past-join _ _ _) (then t holds))
+
+  last :
+      {from : ℕ} {s : Core} {Then : Core → Type 0} → Then s → Runs goal {w = w} nothing from s Then
+  last {s} holds then = same_address (omega only size_of-nothing) (then s holds)
+
+  mod _ (p : Precision) {from : ℕ} (s : Core) where
+    abbrev x : Float
+    x = float_in p (s.xmm Xmm0)
+
+    abbrev y : Float
+    y = float_in p (s.xmm Xmm1)
+
+    abbrev Gives : List Instruction → (ℕ → Type 0) → Type 0
+    Gives code Result =
+        At linked.text (assemble code) from
+        → Runs goal {w = w} (assemble code) from s (Leaves Result s)
+
+    runs_arithmetic : (op : FloatOp)
+        → Gives
+            (arithmetic op p)
+            λ word. IsResult (format_of p) word (float_operation op (format_of p) x y)
+    runs_arithmetic op code =
+        next (Operation op p Xmm0 Xmm1) _ code tt refl refl λ word has more then.
+          assume_words λ words.
+            next (FromXmm p Rax Xmm0) _ more tt refl refl
+              (λ _ _ _. last (refl, refl,
+                result_in_xmm p word _ (words.xmm Xmm0) (operation_fits op (format_of p) x y) has))
+              then
+
+    runs_ordered : (c : Condition) (a b : Xmm)
+        → Gives
+            (ordered c a b p)
+            λ word. word ≡ bit (test_floats c (float_in p (s.xmm a)) (float_in p (s.xmm b)))
+    runs_ordered c a b code = next (Ucomis p a b) _ code tt refl refl λ _ _ more.
+        next (Set c Rax) _ more (is_known_after c) refl refl λ _ _ rest.
+          next (ZeroExtend Rax Bits8) _ rest tt refl refl λ _ _ _. last (refl, refl, low_byte _ _)
+      where
+        is_known_after : (it : Condition) → CanExecute (Set it Rax) 0 (execute (Ucomis p a b) 0 0 s)
+        is_known_after _ = refl
+
+    runs_equal : Gives (with_parity Equal And NoParity p) λ word. word ≡ bit (Compare.eq x y)
+    runs_equal code = next (Ucomis p Xmm0 Xmm1) _ code tt refl refl λ _ _ a.
+        next (Set Equal Rax) _ a refl refl refl λ _ _ b.
+          next (Set NoParity Rcx) _ b refl refl refl λ _ _ c.
+            next (ZeroExtend Rax Bits8) _ c tt refl refl λ _ _ d.
+              next (ZeroExtend Rcx Bits8) _ d tt refl refl λ _ _ e.
+                next (Alu And Rax (Reg Rcx)) _ e tt refl refl λ _ _ _. last (refl, refl,
+                  (λ i.
+                      bit_and (low_byte (s.register Rax) (test_floats Equal x y) i)
+                        (low_byte (s.register Rcx) (test_floats NoParity x y) i))
+                    ∙ (equality_tests x y).0)
+
+    runs_unequal : Gives (with_parity NotEqual Or Parity p) λ word. word ≡ bit (Compare.ne x y)
+    runs_unequal code = next (Ucomis p Xmm0 Xmm1) _ code tt refl refl λ _ _ a.
+        next (Set NotEqual Rax) _ a refl refl refl λ _ _ b.
+          next (Set Parity Rcx) _ b refl refl refl λ _ _ c.
+            next (ZeroExtend Rax Bits8) _ c tt refl refl λ _ _ d.
+              next (ZeroExtend Rcx Bits8) _ d tt refl refl λ _ _ e.
+                next (Alu Or Rax (Reg Rcx)) _ e tt refl refl λ _ _ _. last (refl, refl,
+                  (λ i.
+                      bit_or (low_byte (s.register Rax) (test_floats NotEqual x y) i)
+                        (low_byte (s.register Rcx) (test_floats Parity x y) i))
+                    ∙ (equality_tests x y).1)
+
+    weaken : (code : List Instruction) (Old New : ℕ → Type 0)
+        → Gives code Old
+        → ((word : ℕ) → Old word → New word)
+        → (listed : List Instruction) → some code ≡ some listed
+        → Gives listed New
+    weaken code _ New runs implies listed same =
+        subst (λ it. Gives it New) (some-injective code listed same)
+          λ at then. runs at λ t (a, b, old). then t (a, b, implies _ old)
+
+    mod _ (Public : Provenance → Type 0) (forgets a b : Bool) (result : Value) where
+      by_arithmetic : (op : FloatOp) (mode : Mode) (listed : List Instruction)
+          → some (arithmetic op p) ≡ some listed
+          → float_result mode
+              (float_type (format_of p) forgets)
+              (float_operation op (format_of p) (seen a x) (seen b y))
+            ≡ some result
+          → Gives listed λ word. Represents Public word result
+      by_arithmetic op mode listed same gives =
+          weaken _ _ _ (runs_arithmetic op)
+            (λ word has. represents_result Public (format_of p) word _ mode forgets result has (
+              ap (float_result mode (float_type (format_of p) forgets))
+                (sym (operation-seen op (format_of p) a b x y))
+              ∙ gives))
+            listed same
+
+      by_test : (code listed : List Instruction) (found wanted : Bool)
+          → Gives code (λ word. word ≡ bit found)
+          → wanted ≡ found
+          → some code ≡ some listed
+          → some (bool wanted) ≡ some result
+          → Gives listed λ word. Represents Public word result
+      by_test code listed _ wanted runs agree same gives =
+          weaken code _ _ runs
+            (λ word has.
+              subst (Represents Public word) (some-injective (bool wanted) result gives)
+                (has ∙ ap bit (sym agree)))
+            listed same
+
+      pub runs_operator : (op : BinaryOp) (listed : List Instruction)
+          → instructions op p ≡ some listed
+          → float_binary op (float_type (format_of p) forgets) (seen a x) (seen b y) ≡ some result
+          → At linked.text (assemble listed) from
+          → Runs goal {w = w}
+              (assemble listed)
+              from s
+              (Leaves (λ word. Represents Public word result) s)
+      runs_operator (add mode) listed = by_arithmetic FloatOp.Add mode listed
+      runs_operator (sub mode) listed = by_arithmetic FloatOp.Sub mode listed
+      runs_operator (mul mode) listed = by_arithmetic FloatOp.Mul mode listed
+      runs_operator (div mode) listed = by_arithmetic FloatOp.Div mode listed
+      runs_operator eq listed = by_test _ listed _ _ runs_equal (eq-seen a b x y)
+      runs_operator ne listed = by_test _ listed _ _ runs_unequal (ap not (eq-seen a b x y))
+      runs_operator gt listed =
+          by_test _ listed _ _ (runs_ordered Above Xmm0 Xmm1) (lt-seen b a y x)
+      runs_operator ge listed =
+          by_test _ listed _ _ (runs_ordered AboveOrEqual Xmm0 Xmm1) (le-seen b a y x)
+      runs_operator lt listed =
+          by_test _ listed _ _ (runs_ordered Above Xmm1 Xmm0) (lt-seen a b x y)
+      runs_operator le listed =
+          by_test _ listed _ _ (runs_ordered AboveOrEqual Xmm1 Xmm0) (le-seen a b x y)
+      runs_operator _ _ = λ never. absurd (cc only never)
+
+  runs_change : (new : Precision) {from : ℕ} (s : Core)
+      → Gives new {from = from} s [ FloatToFloat new Xmm1 Xmm0, FromXmm new Rax Xmm1 ] λ word.
+        IsResult
+          (format_of new)
+          word
+          (rounded (format_of new) (float_in (other_precision new) (s.xmm Xmm0)))
+  runs_change new s code =
+      next (FloatToFloat new Xmm1 Xmm0) _ code tt refl refl λ word has more then.
+        assume_words λ words.
+          next (FromXmm new Rax Xmm1) _ more tt refl refl
+            (λ _ _ _. last (refl, refl,
+              result_in_xmm new word _ (words.xmm Xmm1) (rounded_fits (format_of new) _) has))
+            then
+
+  runs_move : (p : Precision) {from : ℕ} (s : Core)
+      → IsPattern (format_of p) (float_part p (s.xmm Xmm0))
+      → Gives p {from = from} s
+          [ FromXmm p Rax Xmm0 ]
+          λ word. IsResult (format_of p) word (rounded (format_of p) (float_in p (s.xmm Xmm0)))
+  runs_move p s is_small code =
+      next (FromXmm p Rax Xmm0) _ code tt refl refl
+        λ _ _ _. last (refl, refl, is_own_rounding (format_of p) _ is_small)
+
+  pub runs_conversion : (old new : Precision) {from : ℕ} (s : Core) (listed : List Instruction)
+      → IsPattern (format_of old) (float_part old (s.xmm Xmm0))
+      → conversion old new ≡ some listed
+      → At linked.text (assemble listed) from
+      → Runs goal {w = w} (assemble listed) from s (Leaves (Rounds old new s) s)
+  runs_conversion Single Double s listed _ =
+      weaken Double s _ (Rounds Single Double s) _ (runs_change Double s) (λ _ it. it) listed
+  runs_conversion Double Single s listed _ =
+      weaken Single s _ (Rounds Double Single s) _ (runs_change Single s) (λ _ it. it) listed
+  runs_conversion Single Single s listed is_small =
+      weaken Single s _ (Rounds Single Single s) _ (runs_move Single s is_small) (λ _ it. it) listed
+  runs_conversion Double Double s listed is_small =
+      weaken Double s _ (Rounds Double Double s) _ (runs_move Double s is_small) (λ _ it. it) listed

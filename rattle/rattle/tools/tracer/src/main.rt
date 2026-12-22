@@ -1,0 +1,106 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Traces any Rattle executable, and says where its threads spent their time.
+//!
+//! `README.md` has the commands.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod events;
+mod format;
+mod instrument;
+mod replay;
+mod report;
+
+use replay::Run;
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+const USAGE: &str =
+    "usage: tracer instrument PROGRAM COPY TRACE [LIST..] | report TRACE [ROWS] | json TRACE [MICROSECONDS]";
+
+/// The most that a table has, by default.
+const ROWS: u64 = 26;
+
+/// A viewer is slow with many zones, so by default it gets none that is shorter than this.
+const SHORTEST_MICROSECONDS: u64 = 10;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match run(&words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[unconfined]
+fn run(words: &[String]) -> Result<(), String> {
+    let command = if words.is_empty() {
+        ""
+    } else {
+        words[0].as_str()
+    };
+    match (command, words.len()) {
+        ("instrument", 4..) => write_copy(&words[1], &words[2], &words[3], &words[4..]),
+        ("report", 2 | 3) => print(&report::text(
+            &load(&words[1], u64::MAX)?,
+            number(words, ROWS)? as usize,
+        )),
+        ("json", 2 | 3) => print(&report::json(&load(
+            &words[1],
+            number(words, SHORTEST_MICROSECONDS)?.saturating_mul(1000),
+        )?)),
+        _ => Err(String::from(USAGE)),
+    }
+}
+
+fn number(words: &[String], default: u64) -> Result<u64, String> {
+    match words.get(2) {
+        Some(word) => word
+            .parse::<u64>()
+            .map_err(|_| format!("{word} isn't a number")),
+        None => Ok(default),
+    }
+}
+
+#[unconfined]
+fn write_copy(program: &str, copy: &str, trace: &str, paths: &[String]) -> Result<(), String> {
+    // Otherwise leaving it out would have the copy overwrite the first list.
+    if !trace.ends_with("trace") {
+        return Err(format!("the trace's path has to end with \"trace\", and {trace} doesn't"));
+    }
+
+    let mut lists = Vec::new();
+    for path in paths {
+        lists.push(String::from_utf8_lossy(&read(path)?).into_owned());
+    }
+    let mut file = read(program)?;
+    for note in instrument::instrument(&mut file, trace, &lists)? {
+        eprintln!("note: {note}");
+    }
+    fs::write(copy, &file).map_err(|error| format!("can't write {copy}: {error}"))
+}
+
+#[unconfined]
+fn load(trace: &str, shortest: u64) -> Result<Run, String> {
+    replay::replay(&read(trace)?, shortest).map_err(|reason| format!("{trace} {reason}"))
+}
+
+#[unconfined]
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|error| format!("can't read {path}: {error}"))
+}
+
+#[unconfined]
+fn print(text: &str) -> Result<(), String> {
+    io::stdout()
+        .write_all(text.as_bytes())
+        .map_err(|error| format!("can't print: {error}"))
+}

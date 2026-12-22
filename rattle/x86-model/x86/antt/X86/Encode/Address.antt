@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Writing constants and addresses.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size16Up, eqSize16Up}
+use X86.Encode.Prefixes.{byte, flag}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqNat, max, modBits, modNat, mulBits, mulNat,
+  none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Regs.{Gpr, Gpr-number, eqGpr}
+use X86.State.Regs.Gpr.{rbp, rbx, rdi, rsi, rsp}
+use X86.Std.Option
+use X86.Syntax.Operand.{AddrOrigin, Scale, Scale-shift}
+use X86.Syntax.Operand.AddrOrigin.{regs, rip}
+
+-- The low bits of v, if extending their sign gives it back.
+unfoldable pub signedBytes : {n : Nat} (bits : Nat) (v : Bits n) → Option (List Byte)
+signedBytes {n} bits v =
+    if Bits.zext n (Bits.sext 64 (Bits.zext bits v)) == v
+    then some (Bits.toBytes (Bits.zext bits v))
+    else none
+
+-- The `mod` and `rm` fields of ModRM, and the bytes after it.
+pub record RmBytes : Type 0 where
+  pub modBits : Nat
+  pub rm : Nat
+  pub rest : List Byte
+
+unfoldable pub modrmBytes : (reg : Nat) (rm : RmBytes) → List Byte
+modrmBytes reg rm = byte (64 * rm.modBits + 8 * (reg % 8) + rm.rm) ∷ rm.rest
+
+-- How to write an address.
+pub record Writing : Type 0 where
+  -- The unit of a one-byte displacement.
+  pub dispUnit : Nat
+  -- The least value of `mod`.
+  pub least : Nat
+  pub sib : Bool
+
+-- The shortest displacement from a base.
+unfoldable pub displaced :
+    (rm : Nat) (sib : List Byte) (least unit bits : Nat) (disp : Bits 64) → Option RmBytes
+displaced rm sib least unit bits disp =
+    let short = byte (Bits.toNat disp / unit) in
+    if least == 0 && disp == 0 # 64 then some (record { modBits = 0; rm = rm; rest = sib })
+    else if least <ᵇ 2 && Bits.sext 64 short * Bits.ofNat 64 unit == disp
+    then some (record { modBits = 1; rm = rm; rest = sib ++ [ short ] })
+    else Option.map (λ bytes. record { modBits = 2; rm = rm; rest = sib ++ bytes })
+        (signedBytes bits disp)
+
+unfoldable pub baseless :
+    (rm : Nat) (sib : List Byte) (bits : Nat) (disp : Bits 64) → Option RmBytes
+baseless rm sib bits disp =
+    Option.map (λ bytes. record { modBits = 0; rm = rm; rest = sib ++ bytes })
+      (signedBytes bits disp)
+
+unfoldable pub rm16 : Gpr → Option Gpr → Option Nat
+rm16 rbx (some rsi) = some 0
+rm16 rbx (some rdi) = some 1
+rm16 rbp (some rsi) = some 2
+rm16 rbp (some rdi) = some 3
+rm16 rsi none = some 4
+rm16 rdi none = some 5
+rm16 rbp none = some 6
+rm16 rbx none = some 7
+rm16 _ _ = none
+
+unfoldable pub address16 : (how : Writing) (disp : Bits 64) → AddrOrigin → Option RmBytes
+address16 how disp (regs none none) = baseless 6 [] 16 disp
+address16 how disp (regs (some base) index) =
+    if Option.any (λ i. Scale-shift i.scale != 0) index
+    then none
+    else Option.bind (rm16 base (Option.map (λ x. x.reg) index))
+        λ rm. displaced rm [] (max how.least (flag (rm == 6))) how.dispUnit 16 disp
+address16 how disp _ = none
+
+-- With `mod` 0, a SIB base of 5 means no base, so RBP and R13 take a displacement.
+unfoldable pub withSib :
+    (how : Writing) (scale : Scale) (index : Nat) (disp : Bits 64) → Option Gpr → Option RmBytes
+withSib how scale index disp none =
+    baseless 4 [ byte (64 * Scale-shift scale + 8 * (index % 8) + 5) ] 32 disp
+withSib how scale index disp (some base) =
+    let low = Gpr-number base % 8 in
+    displaced 4 [ byte (64 * Scale-shift scale + 8 * (index % 8) + low) ]
+      (max how.least (flag (low == 5))) how.dispUnit 32 disp
+
+-- A SIB index of 4 means no index, so RSP cannot be one.
+unfoldable pub address32 :
+    (long : Bool) (how : Writing) (disp : Bits 64) → AddrOrigin → Option RmBytes
+address32 long how disp rip = if long && ! how.sib then baseless 5 [] 32 disp else none
+address32 long how disp (regs base (some i)) =
+    if i.reg == rsp then none else withSib how i.scale (Gpr-number i.reg) disp base
+address32 long how disp (regs none none) =
+    if long || how.sib then withSib how Scale.x1 4 disp none else baseless 5 [] 32 disp
+address32 long how disp (regs (some base) none) =
+    let low = Gpr-number base % 8 in
+    if low == 4 || how.sib
+    then withSib how Scale.x1 4 disp (some base)
+    else displaced low [] (max how.least (flag (low == 5))) how.dispUnit 32 disp
+
+unfoldable pub addressBytes :
+    (long : Bool) (size : Size16Up) (how : Writing) (disp : Bits 64) (origin : AddrOrigin)
+    → Option RmBytes
+addressBytes long size how disp origin =
+    if size == Size16Up.b16 then address16 how disp origin else address32 long how disp origin
+
+unfoldable pub baseOf : AddrOrigin → Option Gpr
+baseOf rip = none
+baseOf (regs base _) = base
+
+unfoldable pub indexOf : AddrOrigin → Option Gpr
+indexOf rip = none
+indexOf (regs _ index) = Option.map (λ x. x.reg) index

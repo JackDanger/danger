@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each call in the new program follows the same call in the old.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
+from RattleDenotation.Denotation use
+    Flow, aborting, check_result, exiting, goes_on, normally, or_fault, returned_value, returning,
+    run_body, run_function
+from RattleDenotation.Expressions use holds_of
+from RattleDenotation.Operations use Invocation, call, for_frame
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Syntax use Body, Function, Ty, local_types, type_overflow
+from RattleLanguage.Types use Concrete, Environment, instantiate, same_type
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Operands use with_body
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Same
+from RattleOneThread.Plain use
+    AlignsIntegers, IsMadePlain, PlainBody, PlainFunction, both_missing, is_bool, is_integer,
+    made_plain
+from RattleOneThread.Proofs.Bodies use follows_body
+from RattleOneThread.Proofs.Following use Follows
+from RattleOneThread.Proofs.Foreign use script_follows
+from RattleOneThread.Proofs.Locals use Extends, Flows, arguments_fit, when_found
+from RattleOneThread.Proofs.Staying use Stays, is_still, itself, was_none
+from RattleOneThread.Proofs.Trees use
+    follows_abort, follows_at, follows_bind, follows_cond, follows_fault, follows_pure,
+    follows_reserving, follows_wanting
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use root, ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev AreSmall : List Ty → Type 0
+AreSmall more = all (λ ty. is_integer ty || is_bool ty) more ≡ true
+
+past_end :
+    {A : Type 0} (list : List A) (index : ℕ) → length list ≤ index → get_elem? list index ≡ none
+past_end [] _ _ = refl
+past_end (_ ∷ _) zero never = absurd (omega only never)
+past_end (_ ∷ rest) (suc index) late = past_end rest index (omega only late)
+
+shorter : {A : Type 0} (a b : List A) → length a ≤ length (a ++ b)
+shorter [] _ = omega
+shorter (_ ∷ rest) b = let later = shorter rest b in omega only later
+
+mod _ (context : Context) where
+  abbrev has_layout : Ty → Bool
+  has_layout ty = is_some (type_layout context ty)
+
+  small_has_layout : (ty : Ty) → is_integer ty || is_bool ty ≡ true → has_layout ty ≡ true
+  small_has_layout (Ty.int _) _ = refl
+  small_has_layout Ty.usize _ = refl
+  small_has_layout Ty.isize _ = refl
+  small_has_layout Ty.bool _ = refl
+  small_has_layout _ never = absurd (false≢true never)
+
+  all_small : (more : List Ty) → AreSmall more → all has_layout more ≡ true
+  all_small [] _ = refl
+  all_small (ty ∷ rest) small =
+      let first = small_has_layout ty (grind_qf only small) in
+      let later = all_small rest (grind_qf only small) in grind_qf only (first, later)
+
+  same_layouts :
+      (types more : List Ty) → AreSmall more → all has_layout (types ++ more) ≡ all has_layout types
+  same_layouts [] more small = all_small more small
+  same_layouts (ty ∷ rest) more small =
+      ap (λ it. has_layout ty && it) (same_layouts rest more small)
+
+abbrev after_terms : Function → List Value → (result : Concrete) → Context → Code Value
+after_terms f arguments result context =
+    cond (goes_on context f arguments result)
+      (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+      (aborting type_overflow)
+
+mod _ (f : Function) (more : List Ty) (body : Body) (small : AreSmall more)
+    (plain : PlainBody (length (local_types f)) (local_types f ++ more) f.body body)
+    (arguments : List Value) (result : Concrete) where
+  same_types : local_types (with_body f more body) ≡ local_types f ++ more
+  same_types = sym (append_assoc f.parameters f.variables more)
+
+  mod _ (context : Context) (aligns : AlignsIntegers context.declarations.target) where
+    results : (a b : Flow)
+        → Flows (length (local_types f)) a b
+        → Follows context.declarations.target Same
+            (or_fault (returned_value context f.result a))
+            (or_fault (returned_value context f.result b))
+    results (returning a) (returning b) same =
+        follows_at (ap (λ it. or_fault (returned_value context f.result (returning it))) same) refl
+          (by_test (has_type context b f.result))
+      where
+        by_test : (test : Bool)
+            → Follows context.declarations.target Same
+                (or_fault (only_if test b))
+                (or_fault (only_if test b))
+        by_test true = follows_pure b b refl
+        by_test false = follows_fault _ _ (root-node _)
+    results _ (normally _) _ = follows_fault _ _ (root-node _)
+    results _ (exiting _ _) _ = follows_fault _ _ (root-node _)
+    results _ (returning _) never = absurd never
+
+    at_entry : (test : Bool)
+        → have_types context arguments f.parameters ≡ test
+        → let it = only_if test (get_elem? arguments) in
+          Stays (λ locals. Extends (length (local_types f)) locals locals) it it
+    at_entry false _ = was_none
+    at_entry true typed =
+        let fit = arguments_fit context arguments f.parameters typed in
+        let few = shorter f.parameters f.variables in
+        is_still _ (record {
+          each = λ _. inr refl;
+          above = λ local high. past_end arguments local (omega only (fit.0, few, high));
+          fitting = fit.1;
+        })
+
+    runs :
+        Follows context.declarations.target Same
+          (run_function context (with_body f more body) arguments)
+          (run_function context f arguments)
+    runs = when_found _ _ _ _ (at_entry _ refl) λ locals it.
+        follows_bind _ _ _ _
+          (follows_at (ap (λ types. run_body context types body locals) same_types) refl
+            (follows_body context (local_types f) more f.body body locals locals aligns plain it))
+          results
+
+    same_goes_on :
+        goes_on context (with_body f more body) arguments result
+        ≡ goes_on context f arguments result
+    same_goes_on =
+        ap
+          (λ it.
+            all is_some context.environment && (has_layout context f.result && it)
+            || all is_some context.environment
+              && not (
+                  holds_of (concrete context f.result) (λ own. same_type own result)
+                  && have_types context arguments f.parameters))
+          (ap (all (has_layout context)) same_types
+            ∙ same_layouts context (local_types f) more small)
+
+    goes :
+        Follows context.declarations.target Same
+          (after_terms (with_body f more body) arguments result context)
+          (after_terms f arguments result context)
+    goes =
+        follows_at
+          (ap
+            (λ test.
+              cond test
+                (or_fault (check_result context f result) >>= λ _.
+                  run_function context (with_body f more body) arguments)
+                (aborting type_overflow))
+            same_goes_on)
+          refl
+          (follows_cond (goes_on context f arguments result) _ _ _ _
+            (when_found _ _ _ _ (itself (check_result context f result)) λ _ _. runs)
+            (follows_abort type_overflow))
+
+mod _ (source : Program) (functions : Functions) (it : IsMadePlain source functions)
+    (callee : Callee) (arguments : List Value) (result : Concrete) where
+  by_function : {old new : Option Function}
+      → PlainFunction old new
+      → Follows source.declarations.target Same
+          (tree_for (with_functions source functions) new (call callee arguments result))
+          (tree_for source old (call callee arguments result))
+  by_function both_missing =
+      let follows = it.is_tame.follows callee.id arguments result in
+      follows_reserving for_frame _ _ refl (follows_at follows follows (script_follows _ _ _))
+  by_function (made_plain f more body small plain) = follows_reserving for_frame _ _ refl (
+      follows_wanting _ _ _
+        (started (instantiate source.declarations f.generics callee.generic_args)))
+    where
+      started : (found : Option Environment)
+          → let context : Option Context =
+              bind found λ terms.
+                some (record { declarations = source.declarations; environment = terms }) in
+            Follows source.declarations.target Same
+              (or_fault context >>= after_terms (with_body f more body) arguments result)
+              (or_fault context >>= after_terms f arguments result)
+      started none = follows_fault _ _ (ap root (fault-bind _) ∙ root-node _)
+      started (some terms) = follows_at (pure-bind _ _) (pure-bind _ _) (
+          goes f more body small plain arguments result
+            (record { declarations = source.declarations; environment = terms }) it.aligns)
+
+pub call_follows : (source : Program) (functions : Functions) (invocation : Invocation)
+    → IsMadePlain source functions
+    → Follows source.declarations.target Same
+        (enter (with_functions source functions) invocation)
+        (enter source invocation)
+call_follows source functions (call callee arguments result) it =
+    by_function source functions it callee arguments result (it.each callee.id)

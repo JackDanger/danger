@@ -1,0 +1,618 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The fields of a well-typed struct or enum are well typed, and their types have layouts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Context
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use
+    arrange, arranged_shape, capped_layout, composite_layout, extent_of, has_overlaid_fields,
+    if_small, is_supported, is_vector, layout_of, layout_within, shape_by, shape_of
+from RattleLanguage.Layout.Rules use
+    Case, at_offsets, capped, case_of, cases_from, place_fields, place_in_order
+from RattleLanguage.Layout.Scalars use Layout, maybe_uninit_layout, restricted
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, elements, encode_fields, encode_variant,
+    overlaid_layout, tags_differ
+from RattleLanguage.Options use bind, is_some, only_if, pair_up, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Arrangements use chosen_plan
+from RattleLanguage.Syntax use Repr, unit
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, compare_concrete, instance_of, maybe_uninit_of,
+    same_type, scalar, simd_of, variants_of
+from RattleLanguage.Value use Value, Values, aggregate, from_values, next_value, no_values
+from RattleMirOptimizer.Operands use EachBy, both_empty, both_next
+from RattleMirOptimizer.Proofs.Locals.Numbers use is_of
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_bind, at_most_first, at_most_none, at_most_refl, at_most_rest
+from RattleMirOptimizer.Proofs.Locals.Places use get_elem?-repeat
+from RattleMirOptimizer.Propagate use type_of_field
+from RattleMirOptimizer.Split use has_parts
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub some_of_is_some :
+    {A : Type 0} (found : Option A) → is_some found ≡ true → (a : A) × (found ≡ some a)
+some_of_is_some (some a) _ = (a, refl)
+some_of_is_some none h = absurd (std.Bool.false≢true h)
+
+mod _ {A B : Type 0} where
+  pub each_of_traverse : (f : A → Option B) (list : List A) (results : List B)
+      → traverse f list ≡ some results
+      → EachBy (λ a b. f a ≡ some b) list results
+  each_of_traverse f [] results found =
+      subst (EachBy (λ a b. f a ≡ some b) []) (some-injective [] results found) both_empty
+  each_of_traverse f (first ∷ rest) results found =
+      let (b, has_b, more) = bind_found (f first) _ found in
+      let (others, has_others, same) = bind_found (traverse f rest) _ more in
+      subst (EachBy (λ a c. f a ≡ some c) (first ∷ rest)) (some-injective (b ∷ others) results same)
+        (both_next has_b (each_of_traverse f rest others has_others))
+
+  pub each_forward : {R : A → B → Type 0} {left : List A} {right : List B}
+      → EachBy R left right
+      → (index : ℕ) (a : A) → get_elem? left index ≡ some a
+      → (b : B) × (get_elem? right index ≡ some b) × R a b
+  each_forward both_empty _ a found = absurd (none-ne-some a found)
+  each_forward {R} (both_next {a = first} {b} r _) zero a found =
+      (b, refl, subst (λ it. R it b) (some-injective first a found) r)
+  each_forward (both_next _ rest) (suc index) a found = each_forward rest index a found
+
+  pub each_backward : {R : A → B → Type 0} {left : List A} {right : List B}
+      → EachBy R left right
+      → (index : ℕ) (b : B) → get_elem? right index ≡ some b
+      → (a : A) × (get_elem? left index ≡ some a) × R a b
+  each_backward both_empty _ b found = absurd (none-ne-some b found)
+  each_backward {R} (both_next {a} {b = first} r _) zero b found =
+      (a, refl, subst (R a) (some-injective first b found) r)
+  each_backward (both_next _ rest) (suc index) b found = each_backward rest index b found
+
+  traverse_at_most : (f g : A → Option B)
+      → ((a : A) → AtMost (f a) (g a))
+      → (list : List A) → AtMost (traverse f list) (traverse g list)
+  traverse_at_most _ _ _ [] = at_most_refl
+  traverse_at_most f g each (a ∷ rest) =
+      let later = traverse_at_most f g each rest in at_most_bind (each a) λ _. at_most_first _ later
+
+mod _ (declarations : Declarations) (f g : Concrete → Option Layout)
+    (each : (ty : Concrete) → AtMost (f ty) (g ty)) where
+  shape_at_most : (ty : Concrete) → AtMost (shape_by declarations f ty) (shape_by declarations g ty)
+  shape_at_most (array_of element _) = at_most_first _ (each element)
+  shape_at_most (simd_of lane count) =
+      at_most_first _ (at_most_rest (only_if (is_vector lane count) lane) each)
+  shape_at_most (instance_of id arguments) = at_most_rest (declarations.types id) λ _.
+      at_most_rest (variants_of declarations (instance_of id arguments)) λ types.
+        at_most_first _
+          (traverse_at_most (traverse f) (traverse g) (traverse_at_most f g each) types)
+  shape_at_most _ = at_most_refl
+
+  composite_at_most : (ty : Concrete)
+      → AtMost (composite_layout declarations f ty) (composite_layout declarations g ty)
+  composite_at_most ty = at_most_first _ (at_most_first (if_small declarations) (shape_at_most ty))
+
+with_more_depth : (declarations : Declarations) (depth : ℕ) (ty : Concrete)
+    → AtMost (layout_within declarations depth ty) (layout_within declarations (suc depth) ty)
+with_more_depth _ zero _ = at_most_none
+with_more_depth declarations (suc depth) ty =
+    by_cases (λ field. with_more_depth declarations depth field) ty
+  where
+    by_cases :
+        ((field : Concrete)
+          → AtMost
+              (layout_within declarations depth field)
+              (layout_within declarations (suc depth) field))
+        → (own : Concrete)
+        → AtMost
+            (layout_within declarations (suc depth) own)
+            (layout_within declarations (suc (suc depth)) own)
+    by_cases each (maybe_uninit_of inner) = at_most_first _ (each inner)
+    by_cases each (array_of element count) =
+        composite_at_most declarations _ _ each (array_of element count)
+    by_cases each (simd_of lane count) =
+        composite_at_most declarations _ _ each (simd_of lane count)
+    by_cases each (instance_of id arguments) = at_most_rest (declarations.types id) λ definition.
+        at_most_first _ (
+          at_most_first (λ plain. some (restricted declarations.target definition.repr.valid plain))
+            (composite_at_most declarations (layout_within declarations depth)
+              (layout_within declarations (suc depth)) each (instance_of id arguments)))
+    by_cases _ _ = at_most_refl
+
+abbrev placed : List RattleLanguage.Layout.Rules.Slot → List Layout → List Field
+placed slots =
+    pair_up (λ offset layout. record { offset = offset; layout = layout })
+      (map (λ (it : RattleLanguage.Layout.Rules.Slot). it.offset) slots)
+
+-- A packed type's field has its type's layout with the alignment capped, which writes alike.
+abbrev HasLayout : Field → Layout → Type 0
+HasLayout field layout = field.layout.encode ≡ layout.encode
+
+capped_encode : (pack : Option ℕ) (layout : Layout)
+    → (capped_layout pack layout).encode ≡ layout.encode
+capped_encode none _ = refl
+capped_encode (some _) _ = refl
+
+in_order : (pack : Option ℕ) (list : List Layout) (from : ℕ)
+    → EachBy HasLayout
+        (placed (place_fields from (map (capped pack) (map extent_of list)))
+          (map (capped_layout pack) list))
+        list
+in_order _ [] _ = both_empty
+in_order pack (layout ∷ rest) _ = both_next (capped_encode pack layout) (in_order pack rest _)
+
+anywhere : (pack : Option ℕ) (list : List Layout) (at_offset : ℕ → ℕ)
+    → EachBy HasLayout
+        (placed (at_offsets at_offset (map (capped pack) (map extent_of list)))
+          (map (capped_layout pack) list))
+        list
+anywhere _ [] _ = both_empty
+anywhere pack (layout ∷ rest) at_offset =
+    both_next (capped_encode pack layout) (anywhere pack rest λ number. at_offset (suc number))
+
+all_are_placed : (pack : Option ℕ) (order : List ℕ) (start : ℕ) (layouts : List Layout)
+    → EachBy HasLayout
+        (placed (place_in_order order start (map (capped pack) (map extent_of layouts)))
+          (map (capped_layout pack) layouts))
+        layouts
+all_are_placed pack [] start layouts = in_order pack layouts start
+all_are_placed pack (_ ∷ _) _ layouts = anywhere pack layouts _
+
+abbrev arranged : Repr → (Case → ℕ) → ℕ → List (List Layout) → List (List Field)
+arranged repr start index variants =
+    pair_up (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+      (map
+        (λ (case : Case).
+          map (λ (it : RattleLanguage.Layout.Rules.Slot). it.offset)
+            (place_in_order case.order (start case) case.extents))
+        (cases_from repr index (map (map (capped repr.pack)) (map (map extent_of) variants))))
+      (map (map (capped_layout repr.pack)) variants)
+
+all_are_arranged : (repr : Repr) (start : Case → ℕ) (variants : List (List Layout)) (index : ℕ)
+    → EachBy (EachBy HasLayout) (arranged repr start index variants) variants
+all_are_arranged _ _ [] _ = both_empty
+all_are_arranged repr start (first ∷ rest) index =
+    let case = case_of repr index (map (capped repr.pack) (map extent_of first)) in
+    both_next (all_are_placed repr.pack case.order (start case) first)
+      (all_are_arranged repr start rest (index + 1))
+
+unrestricted :
+    (target : Target) (valid : Option (ℕ × ℕ)) (plain : Layout) (value : Value) (bytes : Bytes)
+    → (restricted target valid plain).encode 0 value ≡ some bytes
+    → (it : Bytes) × (plain.encode 0 value ≡ some it)
+unrestricted _ none _ _ bytes found = (bytes, found)
+unrestricted _ (some _) plain value _ found =
+    let (it, has_it, _) = bind_found (plain.encode 0 value) _ found in (it, has_it)
+
+abbrev Encodes : Field → Value → Type 0
+Encodes field value = is_some (field.layout.encode 0 value) ≡ true
+
+zero_quotient : (n : ℕ) → 0 / n ≡ 0
+zero_quotient n = grind
+
+abbrev composed : Declarations → Concrete → Shape → Layout
+composed declarations ty shape =
+    cond (has_overlaid_fields declarations ty) (overlaid_layout declarations.target ty shape)
+      (aggregate_layout declarations.target ty shape)
+
+abbrev IsAggregate : Value → Type 0
+IsAggregate value =
+    (own : Concrete) × (variant : ℕ) × (values : Values) × (value ≡ aggregate own variant values)
+
+abbrev either_layout : Target → Concrete → Shape → Bool → Layout
+either_layout target ty shape overlays =
+    cond overlays (overlaid_layout target ty shape) (aggregate_layout target ty shape)
+
+-- A union's layout writes only its bytes, so a union written as an aggregate is no value.
+composed_encodes :
+    (target : Target) (ty : Concrete) (shape : Shape) (valid : Option (ℕ × ℕ)) (overlays : Bool)
+    (value : Value) (bytes : Bytes)
+    → (overlays ≡ false) ⊎ IsAggregate value
+    → (restricted target valid (either_layout target ty shape overlays)).encode 0 value
+      ≡ some bytes
+    → (it : Bytes) × ((aggregate_layout target ty shape).encode 0 value ≡ some it)
+composed_encodes target ty shape valid false value bytes _ found =
+    unrestricted target valid (aggregate_layout target ty shape) value bytes found
+composed_encodes _ _ _ _ true _ _ (inl never) _ = absurd (std.Bool.false≢true (sym never))
+composed_encodes target ty shape valid true value bytes (inr (_, _, _, is)) found =
+    let (it, has_it) =
+      unrestricted target valid (overlaid_layout target ty shape) value bytes found in
+    absurd (none-ne-some it (rw is at has_it))
+
+composed_not_overlaid :
+    (target : Target) (ty : Concrete) (shape : Shape) (valid : Option (ℕ × ℕ)) (overlays : Bool)
+    (value : Value) (bytes : Bytes)
+    → IsAggregate value
+    → (restricted target valid (either_layout target ty shape overlays)).encode 0 value
+      ≡ some bytes
+    → overlays ≡ false
+composed_not_overlaid _ _ _ _ false _ _ _ _ = refl
+composed_not_overlaid target ty shape valid true value bytes (_, _, _, is) found =
+    let (it, has_it) =
+      unrestricted target valid (overlaid_layout target ty shape) value bytes found in
+    absurd (none-ne-some it (rw is at has_it))
+
+fields_encode : (fields : List Field) (values : Values) (bytes : Bytes)
+    → encode_fields 0 fields values ≡ some bytes
+    → EachBy Encodes fields (from_values values)
+fields_encode [] no_values _ _ = both_empty
+fields_encode (field ∷ fields) (next_value value values) _ found =
+    let (_, has_first, more) =
+      bind_found (field.layout.encode (0 / 256 ^ field.offset) value) _ found in
+    let (rest, has_rest, _) = bind_found (encode_fields 0 fields values) _ more in
+    both_next
+      (ap is_some (
+        ap (λ nans. field.layout.encode nans value) (sym (zero_quotient (256 ^ field.offset)))
+        ∙ has_first))
+      (fields_encode fields values rest has_rest)
+fields_encode _ _ bytes found = absurd (none-ne-some bytes found)
+
+-- How a struct's or an enum's layout is made from its fields'.
+record Made (declarations : Declarations) (of_field : Concrete → Option Layout) (ty : Concrete)
+    (layout : Layout) : Type 0 where
+  types : List (List Concrete)
+  layouts : List (List Layout)
+  shape : Shape
+  has_types : variants_of declarations ty ≡ some types
+  has_layouts : traverse (traverse of_field) types ≡ some layouts
+  has_fields : EachBy (EachBy HasLayout) shape.variants layouts
+  encodes : (value : Value) (bytes : Bytes)
+      → (has_overlaid_fields declarations ty ≡ false) ⊎ IsAggregate value
+      → layout.encode 0 value ≡ some bytes
+      → (it : Bytes) × ((aggregate_layout declarations.target ty shape).encode 0 value ≡ some it)
+  not_overlaid : (value : Value) (bytes : Bytes)
+      → IsAggregate value
+      → layout.encode 0 value ≡ some bytes
+      → has_overlaid_fields declarations ty ≡ false
+
+arrange_fields :
+    (declarations : Declarations) (repr : Repr) (types : List (List Concrete))
+    (layouts : List (List Layout)) (shape : Shape)
+    → arrange declarations repr types layouts ≡ some shape
+    → EachBy (EachBy HasLayout) shape.variants layouts
+arrange_fields declarations repr types layouts shape found =
+    let chosen =
+      chosen_plan declarations.target repr
+        (map (map (capped repr.pack)) (map (map extent_of) layouts)) in
+    let own = arranged_shape declarations.target repr layouts in
+    subst (λ (it : Shape). EachBy (EachBy HasLayout) it.variants layouts)
+      (only_if_found (tags_differ own.tags && is_supported declarations.target repr types own) own
+        found).1
+      (all_are_arranged repr chosen.start layouts 0)
+
+made : (declarations : Declarations) (depth id : ℕ) (arguments : GenericArgs) (layout : Layout)
+    → layout_within declarations (suc depth) (instance_of id arguments) ≡ some layout
+    → Made declarations (layout_within declarations depth) (instance_of id arguments) layout
+made declarations depth id arguments layout found =
+    let ty = instance_of id arguments in
+    let of_field = layout_within declarations depth in
+    let (definition, _, first) = bind_found (declarations.types id) _ found in
+    let narrowed = λ (plain : Layout). restricted declarations.target definition.repr.valid plain in
+    let (narrow, has_narrow, is_layout) =
+      bind_found (bind (composite_layout declarations of_field ty) λ it. some (narrowed it)) _
+        first in
+    let (plain, has_plain, is_narrow) =
+      bind_found (composite_layout declarations of_field ty) (λ it. some (narrowed it))
+        has_narrow in
+    let (small, has_small, is_plain) =
+      bind_found (bind (shape_by declarations of_field ty) (if_small declarations))
+        (λ it. some (composed declarations ty it)) has_plain in
+    let (shape, has_shape, is_small) =
+      bind_found (shape_by declarations of_field ty) (if_small declarations) has_small in
+    let (again, _, second) = bind_found (declarations.types id) _ has_shape in
+    let (types, has_types, third) = bind_found (variants_of declarations ty) _ second in
+    let (layouts, has_layouts, is_arranged) =
+      bind_found (traverse (traverse of_field) types) (arrange declarations again.repr types)
+        third in
+    let same : narrowed (composed declarations ty shape) ≡ narrow =
+      ap (λ it. narrowed (composed declarations ty it)) (only_if_found _ shape is_small).1
+      ∙ ap narrowed (some-injective _ plain is_plain)
+      ∙ some-injective _ narrow is_narrow in
+    record {
+      types = types;
+      layouts = layouts;
+      shape = shape;
+      has_types = has_types;
+      has_layouts = has_layouts;
+      has_fields = arrange_fields declarations again.repr types layouts shape is_arranged;
+      encodes = λ value bytes either h.
+          composed_encodes declarations.target ty shape definition.repr.valid
+            (has_overlaid_fields declarations ty) value bytes either
+            (ap (λ (it : Layout). it.encode 0 value) same
+              ∙ ap (λ (it : Layout). it.encode 0 value) (some-injective _ layout is_layout)
+              ∙ h);
+      not_overlaid = λ value bytes agg h.
+          composed_not_overlaid declarations.target ty shape definition.repr.valid
+            (has_overlaid_fields declarations ty) value bytes agg
+            (ap (λ (it : Layout). it.encode 0 value) same
+              ∙ ap (λ (it : Layout). it.encode 0 value) (some-injective _ layout is_layout)
+              ∙ h);
+    }
+
+all_alike : (f : Concrete → Option Layout) (element : Concrete) (inner : Layout) (count : ℕ)
+    → f element ≡ some inner
+    → traverse f (repeat count element) ≡ some (repeat count inner)
+all_alike _ _ _ zero _ = refl
+all_alike f element inner (suc count) found = rw (all_alike f element inner count found, found)
+
+all_placed : (inner : Layout) (start count : ℕ)
+    → EachBy HasLayout (elements inner start count) (repeat count inner)
+all_placed _ _ zero = both_empty
+all_placed inner start (suc count) = both_next refl (all_placed inner (start + inner.size) count)
+
+made_of_parts : (declarations : Declarations) (depth : ℕ) (ty : Concrete) (layout : Layout)
+    → has_parts ty ≡ true
+    → layout_within declarations (suc depth) ty ≡ some layout
+    → Made declarations (layout_within declarations depth) ty layout
+made_of_parts declarations depth (instance_of id arguments) layout _ found =
+    made declarations depth id arguments layout found
+made_of_parts declarations depth (array_of element count) layout _ found =
+    let ty = array_of element count in
+    let of_field = layout_within declarations depth in
+    let (small, has_small, is_plain) =
+      bind_found (bind (shape_by declarations of_field ty) (if_small declarations))
+        (λ it. some (composed declarations ty it)) found in
+    let (shape, has_shape, is_small) =
+      bind_found (shape_by declarations of_field ty) (if_small declarations) has_small in
+    let (inner, has_inner, is_shape) =
+      bind_found (of_field element) (λ it. some (array_shape it count)) has_shape in
+    let same : aggregate_layout declarations.target ty (array_shape inner count) ≡ layout =
+      ap (aggregate_layout declarations.target ty) (
+        some-injective (array_shape inner count) shape is_shape
+        ∙ (only_if_found _ shape is_small).1)
+      ∙ some-injective _ layout is_plain in
+    record {
+      types = [ repeat count element ];
+      layouts = [ repeat count inner ];
+      shape = array_shape inner count;
+      has_types = refl;
+      has_layouts = rw (all_alike of_field element inner count has_inner);
+      has_fields = both_next (all_placed inner 0 count) both_empty;
+      encodes = λ value bytes _ h. (bytes, ap (λ (it : Layout). it.encode 0 value) same ∙ h);
+      not_overlaid = λ _ _ _ _. refl;
+    }
+made_of_parts _ _ _ _ wrong _ = absurd (std.Bool.false≢true wrong)
+
+pub record IsOf (declarations : Declarations) (ty : Concrete) (value : Value) : Type 0 where
+  pub is_typed : is_of declarations value (some ty) ≡ true
+
+pub record Opened (declarations : Declarations) (ty : Concrete) (variants : List (List Concrete))
+    (value : Value) : Type 0 where
+  pub variant : ℕ
+  pub fields : Values
+  pub types : List Concrete
+  pub is_value : aggregate ty variant fields ≡ value
+  pub has_types : get_elem? variants variant ≡ some types
+  pub are_typed : EachBy (IsOf declarations) types (from_values fields)
+
+same_type_is_equal : (a b : Concrete) → same_type a b ≡ true → a ≡ b
+same_type_is_equal a b =
+    elim (compare_concrete a b)
+      as (λ it. elim it as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ] ≡ true → a ≡ b) [
+        | yes same ↦ λ _. same
+        | no _ ↦ λ h. absurd (std.Bool.false≢true h)
+      ]
+
+guarded : {A : Type 0} (test : Bool) (found : Option A) (a : A)
+    → cond test found none ≡ some a
+    → (test ≡ true) × (found ≡ some a)
+guarded true _ _ h = (refl, h)
+guarded false _ a h = absurd (none-ne-some a h)
+
+mod _ (declarations : Declarations) (of_field : Concrete → Option Layout)
+    (deeper : (ty : Concrete) → AtMost (of_field ty) (layout_of declarations ty)) where
+  all_typed : {types : List Concrete} {layouts : List Layout}
+      → EachBy (λ ty layout. of_field ty ≡ some layout) types layouts
+      → (fields : List Field) (values : List Value) → EachBy HasLayout fields layouts
+      → EachBy Encodes fields values
+      → EachBy (IsOf declarations) types values
+  all_typed both_empty _ _ both_empty both_empty = both_empty
+  all_typed (both_next {a = ty} {b = layout} found rest) _ _ (both_next same layouts)
+        (both_next {b = value} encodes values) =
+      both_next
+        (record {
+          is_typed =
+              ap (λ (it : Option Layout). is_some (bind it λ own. own.encode 0 value))
+                ((deeper ty).keeps layout found)
+              ∙ ap (λ (encode : ℕ → Value → Option Bytes). is_some (encode 0 value)) (sym same)
+              ∙ encodes;
+        })
+        (all_typed rest _ _ layouts values)
+
+  opened_by :
+      (ty : Concrete) (layout : Layout) (it : Made declarations of_field ty layout) (value : Value)
+      (bytes : Bytes)
+      → (aggregate_layout declarations.target ty it.shape).encode 0 value ≡ some bytes
+      → Opened declarations ty it.types value
+  opened_by ty _ it (aggregate own variant values) bytes found =
+      let (is_own, encodes) =
+        guarded (same_type own ty) (encode_variant declarations.target ty it.shape 0 variant values)
+          bytes found in
+      let (fields, has_fields, more) = bind_found (get_elem? it.shape.variants variant) _ encodes in
+      let (inner, has_inner, _) = bind_found (encode_fields 0 fields values) _ more in
+      let (layouts, has_layouts, are_placed) =
+        each_forward it.has_fields variant fields has_fields in
+      let (types, has_types, are_laid_out) =
+        each_backward (each_of_traverse (traverse of_field) it.types it.layouts it.has_layouts)
+          variant layouts has_layouts in
+      record {
+        variant = variant;
+        fields = values;
+        types = types;
+        is_value =
+            ap (λ other. aggregate other variant values) (sym (same_type_is_equal own ty is_own));
+        has_types = has_types;
+        are_typed =
+            all_typed (each_of_traverse of_field types layouts are_laid_out) fields
+              (from_values values) are_placed (fields_encode fields values inner has_inner);
+      }
+  opened_by _ _ _ _ bytes found = absurd (none-ne-some bytes found)
+
+mod _ (declarations : Declarations) (ty : Concrete) (splits : has_parts ty ≡ true) where
+  -- A union's value is its bytes, which name no variant.
+  pub opened : (value : Value)
+      → (has_overlaid_fields declarations ty ≡ false) ⊎ IsAggregate value
+      → IsOf declarations ty value
+      → (variants : List (List Concrete)) × (variants_of declarations ty ≡ some variants)
+        × Opened declarations ty variants value
+  opened value either typed =
+      let (bytes, found) =
+        some_of_is_some (bind (layout_of declarations ty) λ own. own.encode 0 value)
+          typed.is_typed in
+      let (layout, has_layout, encodes) =
+        bind_found (layout_of declarations ty) (λ own. own.encode 0 value) found in
+      let it =
+        made_of_parts declarations declarations.limits.max_type_depth ty layout splits has_layout in
+      let (plain, has_plain) = it.encodes value bytes either encodes in
+      (it.types, it.has_types,
+        opened_by declarations (layout_within declarations declarations.limits.max_type_depth)
+          (with_more_depth declarations declarations.limits.max_type_depth) ty layout it value plain
+          has_plain)
+
+abbrev type_in : Value → Option Concrete
+type_in (aggregate ty _ _) = some ty
+type_in _ = none
+
+mod _ (declarations : Declarations) (own : Concrete) (variant : ℕ) (values : Values) where
+  type_with_parts : (ty : Concrete)
+      → has_parts ty ≡ true
+      → IsOf declarations ty (aggregate own variant values)
+      → ty ≡ own
+  type_with_parts ty splits typed =
+      let (_, _, it) =
+        opened declarations ty splits (aggregate own variant values)
+          (inr (own, variant, values, refl)) typed in
+      some-injective ty own (ap type_in it.is_value)
+
+  -- An aggregate has only the type that it names.
+  pub aggregate_type :
+      (ty : Concrete) → IsOf declarations ty (aggregate own variant values) → ty ≡ own
+  aggregate_type (instance_of id arguments) typed =
+      type_with_parts (instance_of id arguments) refl typed
+  aggregate_type (array_of element count) typed =
+      type_with_parts (array_of element count) refl typed
+  aggregate_type (simd_of lane count) typed =
+      by_shape (bind (shape_of declarations (simd_of lane count)) (if_small declarations))
+        typed.is_typed
+    where
+      by_shape : (found : Option Shape)
+          → is_some (
+              bind
+                (bind found
+                  λ it. some (aggregate_layout declarations.target (simd_of lane count) it))
+                λ layout. layout.encode 0 (aggregate own variant values))
+            ≡ true
+          → simd_of lane count ≡ own
+      by_shape none h = absurd (std.Bool.false≢true h)
+      by_shape (some shape) h =
+          let ty = simd_of lane count in
+          let inner = encode_variant declarations.target ty shape 0 variant values in
+          let (bytes, found) = some_of_is_some (cond (same_type own ty) inner none) h in
+          sym (same_type_is_equal own ty (guarded (same_type own ty) inner bytes found).0)
+  aggregate_type (maybe_uninit_of inner) typed = absurd (
+      by_layout (layout_within declarations declarations.limits.max_type_depth inner)
+        typed.is_typed)
+    where
+      by_layout : (found : Option Layout)
+          → is_some (
+              bind
+                (bind found λ it. some (maybe_uninit_layout inner it))
+                λ layout. layout.encode 0 (aggregate own variant values))
+            ≡ true
+          → ⊥
+      by_layout none h = std.Bool.false≢true h
+      by_layout (some _) h = std.Bool.false≢true h
+  aggregate_type (scalar unit) typed = absurd (std.Bool.false≢true typed.is_typed)
+  aggregate_type _ typed = absurd (std.Bool.false≢true typed.is_typed)
+
+  pub aggregate_not_overlaid :
+      IsOf declarations own (aggregate own variant values)
+      → has_overlaid_fields declarations own ≡ false
+  aggregate_not_overlaid typed = go own typed
+    where
+      go : (ty : Concrete)
+          → IsOf declarations ty (aggregate own variant values)
+          → has_overlaid_fields declarations ty ≡ false
+      go (instance_of id arguments) is_typed =
+          let (bytes, has_bytes) = some_of_is_some _ is_typed.is_typed in
+          let (layout, has_layout, enc) =
+            bind_found (layout_of declarations (instance_of id arguments)) _ has_bytes in
+          (made declarations declarations.limits.max_type_depth id arguments layout has_layout).not_overlaid
+            (aggregate own variant values) bytes (own, variant, values, refl) enc
+      go _ _ = refl
+
+pub record IsLaidOut (declarations : Declarations) (ty : Concrete) : Type 0 where
+  pub layout : Layout
+  pub found : layout_of declarations ty ≡ some layout
+
+field_within : (context : Context) (depth variant index : ℕ) (ty own : Concrete) (layout : Layout)
+    → layout_within context.declarations (suc depth) ty ≡ some layout
+    → type_of_field context variant index ty ≡ some own
+    → (it : Layout) × (layout_within context.declarations depth own ≡ some it)
+field_within context depth variant index (instance_of id arguments) own layout has_layout found =
+    let it = made context.declarations depth id arguments layout has_layout in
+    let of_field = layout_within context.declarations depth in
+    let field_in = λ (each : List (List Concrete)).
+      bind (get_elem? each variant) λ types. get_elem? types index in
+    let (types, has_types, has_own) =
+      bind_found (get_elem? it.types variant) (λ types. get_elem? types index)
+        (sym (ap (λ (each : Option (List (List Concrete))). bind each field_in) it.has_types)
+          ∙ found) in
+    let (layouts, _, are_laid_out) =
+      each_forward (each_of_traverse (traverse of_field) it.types it.layouts it.has_layouts) variant
+        types has_types in
+    let (result, _, has_result) =
+      each_forward (each_of_traverse of_field types layouts are_laid_out) index own has_own in
+    (result, has_result)
+field_within context depth zero index (array_of element count) own _ has_layout found =
+    let shape =
+      shape_by context.declarations (layout_within context.declarations depth)
+        (array_of element count) in
+    let (_, first, _) = bind_found (bind shape (if_small context.declarations)) _ has_layout in
+    let (_, second, _) = bind_found shape (if_small context.declarations) first in
+    let (result, has_result, _) =
+      bind_found (layout_within context.declarations depth element) _ second in
+    (result,
+      ap (layout_within context.declarations depth)
+          (sym (get_elem?-repeat count index element own found))
+        ∙ has_result)
+field_within context depth zero index (simd_of lane count) own _ has_layout found =
+    let shape =
+      shape_by context.declarations (layout_within context.declarations depth)
+        (simd_of lane count) in
+    let (_, first, _) = bind_found (bind shape (if_small context.declarations)) _ has_layout in
+    let (_, second, _) = bind_found shape (if_small context.declarations) first in
+    let (result, third, _) =
+      bind_found
+        (bind (only_if (is_vector lane count) lane) (layout_within context.declarations depth)) _
+        second in
+    let (_, is_lane, has_result) =
+      bind_found (only_if (is_vector lane count) lane) (layout_within context.declarations depth)
+        third in
+    (result,
+      ap (layout_within context.declarations depth) (
+          sym (get_elem?-repeat count index lane own found)
+          ∙ (only_if_found (is_vector lane count) lane is_lane).1)
+        ∙ has_result)
+field_within _ _ _ _ _ own _ _ found = absurd (none-ne-some own found)
+
+pub field_is_laid_out : (context : Context) (variant index : ℕ) (ty own : Concrete)
+    → IsLaidOut context.declarations ty
+    → type_of_field context variant index ty ≡ some own
+    → IsLaidOut context.declarations own
+field_is_laid_out context variant index ty own whole found =
+    let (layout, has_layout) =
+      field_within context context.declarations.limits.max_type_depth variant index ty own
+        whole.layout whole.found found in
+    record {
+      layout = layout;
+      found =
+          (with_more_depth context.declarations context.declarations.limits.max_type_depth
+              own).keeps
+            layout has_layout;
+    }

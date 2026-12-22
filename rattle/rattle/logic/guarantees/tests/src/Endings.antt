@@ -1,0 +1,318 @@
+-- Programs with a run that ends badly. Each is refused under the weakest claim that it breaks.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Prim.Native.String use String
+use RattleDenotation.Operations as operations
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Platform use
+    Event, Exchange, SystemRequest, calls_in, map_refused, replied, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, is_named
+from RattleGuarantees.Crates use CrateCode, all_code, link
+from RattleGuarantees.Guarantee use
+    AfterEachCall, AnyIo, Claim, IsCorrect, IsExit, MayEndAs, NoIo, OfCalls, main_call
+from RattleGuarantees.Proofs.Endings use bad_ending, bad_trace
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Function, Local, Statement, abort, constant, copy, heap_overflow, int, intrinsic, isize,
+    map_pages, non_null, raw_pointer, return, skip, store, system_call, u16, u32, u8, unreachable,
+    user_abort, with_storage, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.Machine use
+    MayEnd, Outcome, aborted, faulted, no_steps, returned, stopped, trace_of
+from RattleMachineTests.Build use at, fn, usual_limits, word, ◌≔◌
+from RattleMachineTests.Run use by_running, ending_from, first_memory, heap_is_full
+from RattleMachineTests.Script use no_scripts
+from native.Bool use eqb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub only_safe : Claim {0, 0}
+only_safe = record {
+  always = AnyIo;
+  ensures = λ _ _. Unit {0};
+  may_panic = true;
+  total = none;
+  detaches = false;
+  limit = none;
+}
+
+abbrev pub crate_of : List (ℕ × Function) → CrateCode
+crate_of functions = record (all_code []) { functions = functions }
+
+abbrev pub on_linux : List (ℕ × Function) → Program
+on_linux functions = link x86_64 usual_limits linux_calls [ crate_of functions ]
+
+-- fn main() -> u8 { let mut bytes = *b"ab"; ..; 7 }
+abbrev doing : ((bytes count : Local) → Statement) → Program
+doing statement = on_linux [
+  (0,
+      fn [] (int u8) [ non_null, isize ] λ bytes count.
+        with_storage bytes (int u16)
+          (store (at bytes (int u16)) (constant (int u16) 0x6261) ⨾ statement bytes count ⨾ skip)
+        ⨾ return (constant (int u8) 7)
+        ⨾ skip),
+]
+
+abbrev transfer : (name : String) (file size : ℕ) (bytes count : Local) → Statement
+transfer name file size bytes count =
+    count ≔ intrinsic (system_call name) [ constant (int u32) file, copy bytes, word size ]
+
+abbrev writing_to : (file : ℕ) (bytes count : Local) → Statement
+writing_to file = transfer "write" file 1
+
+-- How these claims read a transfer. Its first argument is its file, and its result counts its bytes.
+abbrev is_on : (name : String) (file : ℕ) → Exchange → Bool
+is_on name file call =
+    is_named name call.request.name && eqb (get_or call.request.arguments 0 0) file
+
+abbrev moved_by : Exchange → List ℕ
+moved_by call = elim call.result [
+  | pos count ↦ take count (get_or (call.request.sent ++ call.received) 0 [])
+  | _ ↦ []
+]
+
+abbrev moved : (name : String) (file : ℕ) → List Exchange → List ℕ
+moved _ _ [] = []
+moved name file (call ∷ rest) =
+    cond (is_on name file call) (moved_by call) [] ++ moved name file rest
+
+abbrev seven : Outcome
+seven = returned (Value.int u8 (pos 7))
+
+abbrev pub request : (name : String) (arguments : List ℕ) (sent : List (List ℕ)) → SystemRequest
+request name arguments sent = record { name = name; arguments = arguments; sent = sent }
+
+-- `main` makes a call, which moves one byte.
+abbrev moves_one : SystemRequest → (received : List (List ℕ)) → List Event
+moves_one it received =
+    [ requested 0 it, replied 0 (record { request = it; received = received; result = pos 1 }) ]
+
+abbrev wrote_to : (file : ℕ) → List Event
+wrote_to file = moves_one (request "write" [ file, 1 ] [ [ 97 ] ]) []
+
+mod _ {whole : Program} (outcome : Outcome) (trace : List Event)
+    (found : ending_from whole
+        (no_scripts whole)
+        (main_call 0)
+        []
+        (first_memory whole (no_scripts whole))
+      ≡ some (outcome, trace)) where
+  its_run : MayEnd whole (main_call 0) outcome trace
+  its_run = by_running whole (no_scripts whole) (main_call 0) [] (outcome, trace) found
+
+  by_its_ending :
+      {claim : Claim {0, 0}} → ¬ (MayEndAs claim outcome trace) → ¬ (IsCorrect whole 0 claim)
+  by_its_ending wrong correct = bad_ending correct outcome trace its_run wrong
+
+  by_its_trace :
+      {claim : Claim {0, 0}} → ¬ (claim.always (calls_in trace)) → ¬ (IsCorrect whole 0 claim)
+  by_its_trace wrong correct = bad_trace correct outcome trace its_run wrong
+
+undefined_behavior : ¬ (IsCorrect (doing λ _ _. unreachable) 0 only_safe)
+undefined_behavior = by_its_ending faulted [] refl λ never. never.lower
+
+a_panic : ¬ (IsCorrect (doing λ _ _. abort user_abort) 0 (record only_safe { may_panic = false }))
+a_panic = by_its_ending (aborted user_abort) [] refl λ may. cc only may.lower
+
+-- A limit: an allocator may give up without asking for memory.
+the_heap_need_not_be_full :
+    MayEndAs (record only_safe { may_panic = false }) (aborted heap_overflow) []
+the_heap_need_not_be_full = tt
+
+abbrev maps_and_gives_up : Program
+maps_and_gives_up = on_linux [
+  (0,
+      fn [] (int u8) [ raw_pointer ]
+        λ page. page ≔ intrinsic map_pages [ word 4096 ] ⨾ abort heap_overflow ⨾ skip),
+]
+
+-- A refusal is in the trace, where the backend's theorem finds it.
+the_mapping_failed :
+    MayEnd maps_and_gives_up (main_call 0) (aborted heap_overflow) [ map_refused 4096 ]
+the_mapping_failed =
+    by_running maps_and_gives_up (no_scripts maps_and_gives_up) (main_call 0) [ (0, heap_is_full) ]
+      (aborted heap_overflow, [ map_refused 4096 ]) refl
+
+abbrev limited_to : (Builtin → Bool) → Claim {0, 0}
+limited_to may = record only_safe { limit = some λ operation. may operation ≡ true }
+
+abbrev spares_the_heap : Builtin → Bool
+spares_the_heap (operations.abort heap_overflow) = false
+spares_the_heap _ = true
+
+a_banned_heap_abort :
+    ¬ (IsCorrect (doing λ _ _. abort heap_overflow) 0 (limited_to spares_the_heap))
+a_banned_heap_abort correct =
+    ∥∥₁_elim
+      ((correct.keeps_limit spares_the_heap λ _ passes. passes).runs_out_of_heap []
+        (its_run (aborted heap_overflow) [] refl))
+      (λ never. absurd never) λ (may : false ≡ true). cc only may
+
+abbrev makes_no_call : Builtin → Bool
+makes_no_call (operations.system_call _ _) = false
+makes_no_call _ = true
+
+a_banned_call : ¬ (IsCorrect (doing (writing_to 2)) 0 (limited_to makes_no_call))
+unfolding call_table
+a_banned_call correct =
+    let (first, starts, steps) = its_run {whole = doing (writing_to 2)} seven (wrote_to 2) refl in
+    ∥∥₁_elim
+      ((correct.keeps_limit makes_no_call λ _ passes. passes).requests (wrote_to 2)
+        (first, _, starts, steps, refl))
+      (λ never. absurd never) λ asked. let may : false ≡ true = asked.0.allowed in cc only may
+
+abbrev gives : (status : ℕ) → Claim {0, 0}
+gives wanted = record only_safe { ensures = λ status _. status ≡ wanted }
+
+the_wrong_status : ¬ (IsCorrect (doing (writing_to 1)) 0 (gives 15))
+unfolding call_table
+the_wrong_status =
+    by_its_ending seven (wrote_to 1) refl
+      λ (status, _, is_seven, is_fifteen). cc only (is_seven, is_fifteen)
+
+abbrev first_arguments : List Event → List ℕ
+first_arguments (requested _ it ∷ _) = it.arguments
+first_arguments _ = []
+
+its_arguments : {last : Event} {status : ℕ} (trace : List Event)
+    → [ last ] ≡ trace
+    → IsExit last status
+    → first_arguments trace ≡ [ status ]
+its_arguments _ is_trace exit =
+    ap first_arguments (sym is_trace)
+    ∙ ap (λ it. first_arguments [ it ]) (sym exit.is_it)
+    ∙ exit.arguments
+
+abbrev stops_with_one : (name : String) → List Event
+stops_with_one name = [ requested 0 (request name [ 1 ] []) ]
+
+one_is_not_seven : (name : String) → ¬ (MayEndAs (gives 7) stopped (stops_with_one name))
+one_is_not_seven name ([], _, status, is_trace, exit, is_seven) =
+    let is_one : 1 ≡ status =
+      ap (λ (numbers : List ℕ). get_or numbers 0 0)
+        (its_arguments (stops_with_one name) is_trace exit) in
+    omega only (is_one, is_seven)
+one_is_not_seven _ ([ _ ], _, _, is_trace, _, _) = cc only is_trace
+one_is_not_seven _ (_ ∷ _ ∷ _, _, _, is_trace, _, _) = cc only is_trace
+
+-- It would return 7, but an exit is held to the same clause.
+an_early_exit : ¬ (
+    IsCorrect
+      (doing λ _ count. count ≔ intrinsic (system_call "exit_group") [ constant (int u8) 1 ])
+      0
+      (gives 7))
+an_early_exit = by_its_ending stopped (stops_with_one "exit_group") refl (one_is_not_seven _)
+
+-- So is any other call that stops the program, whatever its name.
+another_way_out : ¬ (
+    IsCorrect
+      (record (doing λ _ count. count ≔ intrinsic (system_call "halt") [ constant (int u8) 1 ]) {
+        system_calls = λ _. linux_calls "exit_group";
+      })
+      0
+      (gives 7))
+another_way_out = by_its_ending stopped (stops_with_one "halt") refl (one_is_not_seven _)
+
+-- One that gives no status meets no claim at all.
+no_status : ¬ (MayEndAs only_safe stopped [ requested 0 (request "halt" [] []) ])
+no_status ([], _, status, is_trace, exit, _) =
+    let clash : [] ≡ [ status ] =
+      its_arguments [ requested 0 (request "halt" [] []) ] is_trace exit in
+    cc only clash
+no_status ([ _ ], _, _, is_trace, _, _) = cc only is_trace
+no_status (_ ∷ _ ∷ _, _, _, is_trace, _, _) = cc only is_trace
+
+unclaimed_output : ¬ (IsCorrect (doing (writing_to 2)) 0 (record only_safe { always = NoIo }))
+unfolding call_table
+unclaimed_output = by_its_trace seven (wrote_to 2) refl λ silent. cc only silent.lower
+
+-- An exit has a request like any other call.
+an_exit_is_seen : ¬ (
+    IsCorrect
+      (doing λ _ count. count ≔ intrinsic (system_call "exit_group") [ constant (int u8) 1 ])
+      0
+      (record only_safe { always = NoIo }))
+an_exit_is_seen =
+    by_its_trace stopped (stops_with_one "exit_group") refl λ silent. cc only silent.lower
+
+another_file : ¬ (
+    IsCorrect
+      (doing (writing_to 3))
+      0
+      (record only_safe { always = λ events. all (is_on "write" 1) (calls_of events) ≡ true }))
+unfolding call_table
+another_file = by_its_trace seven (wrote_to 3) refl λ (is_output : false ≡ true). cc only is_output
+
+-- Aborting afterwards doesn't excuse it.
+the_wrong_output : ¬ (
+    IsCorrect
+      (doing λ bytes count. Statement.block (writing_to 1 bytes count ⨾ abort user_abort ⨾ skip))
+      0
+      (record only_safe {
+        always =
+            AfterEachCall λ calls. length (moved "write" 1 calls) ≡ length (moved "read" 0 calls);
+      }))
+unfolding call_table
+the_wrong_output = by_its_trace (aborted user_abort) (wrote_to 1) refl λ kept. elim kept [
+  | inl silent ↦ cc only silent
+  | inr same ↦ let counts : ◌≡◌ {A = ℕ} 1 0 = same in omega only counts
+]
+
+-- It ignores the count, and only one of its two bytes goes out.
+a_short_write : ¬ (
+    IsCorrect
+      (doing (transfer "write" 1 2))
+      0
+      (record only_safe { ensures = OfCalls λ _ calls. length (moved "write" 1 calls) ≡ 2 }))
+unfolding call_table
+a_short_write =
+    by_its_ending seven (moves_one (request "write" [ 1, 2 ] [ [ 97, 98 ] ]) []) refl
+      λ claimed. let counts : ◌≡◌ {A = ℕ} 1 2 = claimed.3 in omega only counts
+
+abbrev read_a_byte : List Event
+read_a_byte = moves_one (request "read" [ 0, 2 ] []) [ [ 120 ] ]
+
+dropping_its_input : ¬ (
+    IsCorrect (doing (transfer "read" 0 2)) 0 (record only_safe {
+      ensures = OfCalls λ _ calls. moved "write" 1 calls ≡ moved "read" 0 calls;
+    }))
+unfolding call_table
+dropping_its_input correct =
+    let whole = doing (transfer "read" 0 2) in
+    bad_ending correct seven read_a_byte
+      (by_running whole (no_scripts whole) (main_call 0) [ (0, 0), (0, 120) ] (seven, read_a_byte)
+        refl)
+      λ claimed. let same : ◌≡◌ {A = List ℕ} [] [ 120 ] = claimed.3 in cc only same
+
+-- ---- What holds of every claim
+
+-- No program is correct for want of a run.
+nothing_keeps_false :
+    (whole : Program) → ¬ (IsCorrect whole 0 (record only_safe { always = λ _. ⊥ }))
+nothing_keeps_false _ correct =
+    let (first, starts) = correct.starts in
+    ∥∥₁_elim (correct.always (trace_of first) (first, first, starts, no_steps first, refl))
+      (λ bad. absurd bad) λ bad. bad
+
+abbrev has_a_status : Outcome → Bool
+has_a_status (aborted _) = false
+has_a_status _ = true
+
+-- Otherwise 256 could stand in for a process's 0, and meet `ensures { result ≡ 0 → anything }`.
+the_status_is_a_byte : (P : ℕ → Type 0) (outcome : Outcome) (trace : List Event)
+    → has_a_status outcome ≡ true
+    → MayEndAs (record only_safe { ensures = λ status _. P status }) outcome trace
+    → (status : ℕ) × status < 256 × P status
+the_status_is_a_byte _ (returned _) _ _ it = (it.0, it.1, it.3)
+the_status_is_a_byte _ stopped _ _ it = (it.2 % 256, omega, it.5)
+the_status_is_a_byte _ (aborted _) _ never _ = absurd (cc only never)
+the_status_is_a_byte _ faulted _ _ never = absurd never.lower

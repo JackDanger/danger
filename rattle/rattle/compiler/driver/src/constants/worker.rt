@@ -1,0 +1,235 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Computes constants and numbers, one after another, while the scope stays as it is.
+
+use super::uncomputed;
+use crate::error::{Error, Failure, Stop};
+use crate::evaluate::{Loaded, last_bits, last_has_address, last_has_cell};
+use crate::known::{self, Known};
+use crate::passes::locations::has_operations;
+use crate::passes::{self, Claim, Computed, Number};
+use crate::scope::Scope;
+use crate::scratch::Scratch;
+use base::{ItemId, Span};
+use elaborate::Elaborated;
+use lower::Lowered;
+use types::{Head, Initializer, ItemKind, Items, LangItem, Tested};
+
+#[derive(Drop)]
+pub(super) struct Worker<'a, 'i> {
+    scope: &'a Scope,
+    pub(super) scratch: &'a mut Scratch,
+    tested: &'a mut Tested<'i>,
+    loaded: Loaded,
+    /// Those that the last check made, if checking again once the crate has resolved gives the same.
+    lasting_claims: Option<Vec<Claim>>,
+}
+
+/// What checking a constant gave, for the step that lowers it.
+pub(crate) type Kept = (Box<Elaborated>, Vec<Claim>);
+
+/// What a constant turned out to be.
+#[derive(Drop)]
+pub(super) struct Settled {
+    pub(super) initializer: Initializer,
+    pub(super) variant: Option<(u32, u32)>,
+    /// Its MIR, if it was computed and isn't a scalar.
+    pub(super) value: Option<Lowered>,
+    pub(super) kept: Option<Kept>,
+    pub(super) is_put_off: bool,
+}
+
+type Typed = Result<Option<Elaborated>, Failure>;
+
+impl<'a, 'i> Worker<'a, 'i> {
+    pub(super) fn new(
+        scope: &'a Scope,
+        scratch: &'a mut Scratch,
+        tested: &'a mut Tested<'i>,
+    ) -> Self {
+        Worker {
+            scope,
+            scratch,
+            tested,
+            loaded: Loaded::new(scope),
+            lasting_claims: None,
+        }
+    }
+
+    pub(super) fn check(&mut self, id: ItemId) -> Typed {
+        let Some(site) = self.scope.computing.sites.get(&id) else {
+            return Ok(None);
+        };
+        let (mut reads, first_claim) = (Some(Vec::new()), self.scratch.claims.len());
+        let typed = passes::typed_counting(
+            Known::find(self.scope, id)?,
+            self.scratch,
+            self.tested,
+            &mut self.loaded,
+            &site.member,
+            &mut reads,
+        );
+        if let Some(reads) = &reads {
+            self.scratch.evaluation_reads.extend_from_slice(reads);
+        }
+
+        let (bodies, has_number) = typed?;
+        let tree = self.scratch.typeck.tree();
+        self.lasting_claims = match &bodies {
+            Some(it)
+                if !has_number
+                    && !it.hides(self.scope.definitions.items())
+                    && !has_operations(self.scope, &site.member, tree) => self
+                .scratch
+                .claims
+                .get(first_claim..)
+                .map(|it| it.to_vec()),
+            _ => None,
+        };
+        Ok(bodies)
+    }
+
+    /// `typed` is what the last call of [`Worker::check`] gave.
+    pub(super) fn finish(
+        &mut self,
+        id: ItemId,
+        typed: Typed,
+        runs: bool,
+    ) -> Result<Settled, Failure> {
+        let Some(elaborated) = typed? else {
+            return Ok(without_value(Initializer::Written));
+        };
+        let is_generic_method = self
+            .scope
+            .definitions
+            .items()
+            .find(id)
+            .is_some_and(|item| {
+                matches!(item.kind(), ItemKind::Function(_))
+                    && !item.generics().parameters().is_empty()
+            });
+        match self.scratch.typeck.tree().forwarded() {
+            Some(forwarded) => Ok(without_value(forwarded)),
+            None if runs && !is_generic_method => self.run(id, elaborated),
+            None => Ok(without_value(Initializer::Written)),
+        }
+    }
+
+    fn run(&mut self, id: ItemId, elaborated: Elaborated) -> Result<Settled, Failure> {
+        let (scope, variant) = (self.scope, elaborated.variant());
+        let is_built = passes::is_built(scope.definitions.items(), &elaborated);
+        let is_simple = passes::is_simple(scope.definitions.items(), &elaborated);
+        let has_closure = !self.scratch.typeck.tree().closures().is_empty();
+        let computed = passes::compute_constant(
+            scope,
+            self.scratch,
+            self.tested,
+            &mut self.loaded,
+            id,
+            elaborated,
+        );
+        let Computed {
+            value,
+            bodies,
+            is_put_off,
+        } = computed?;
+        let may_run_again = is_simple && !is_built && self.loaded.is_repeatable(id);
+        let mut settled = settled_by(scope, id, value, may_run_again);
+        let runs_again = match settled.initializer {
+            Initializer::Written => is_built,
+            Initializer::Computed(_) => scalar_runs_again(scope, id, has_closure),
+            other => matches!(other, Initializer::AtEachUse),
+        };
+        if runs_again && !self.loaded.is_repeatable(id) {
+            let error = Error::Computing(Stop::Unrepeatable, Vec::new());
+            return Err(Failure::at_item(id, error));
+        }
+
+        settled.variant = variant;
+        settled.kept = bodies.zip(self.lasting_claims.take());
+        settled.is_put_off = is_put_off;
+        Ok(settled)
+    }
+
+    /// Gives `None` unless it is a stand-in.
+    pub(super) fn number(&mut self, stand_in: Head) -> Option<Result<u64, Failure>> {
+        let Head::Uncomputed(_, _, start, id) = stand_in else {
+            return None;
+        };
+        Some(self.value_of(stand_in, id, start))
+    }
+
+    fn value_of(&mut self, stand_in: Head, id: ItemId, start: u32) -> Result<u64, Failure> {
+        let scope = self.scope;
+        if let Some(site) = scope.computing.sites.get(&id)
+            && let Some(number) = Number::of(stand_in, site.member.file(), None)?
+        {
+            return passes::compute_number(
+                scope,
+                self.scratch,
+                self.tested,
+                &mut self.loaded,
+                site.member.file(),
+                number,
+            );
+        }
+        self.scratch.evaluation_reads.push(id);
+        literal(scope.definitions.items(), id, Span::new(start, 0))
+    }
+}
+
+fn settled_by(scope: &Scope, id: ItemId, value: Option<Lowered>, may_run_again: bool) -> Settled {
+    let Some(lowered) = value else {
+        return without_value(Initializer::Written);
+    };
+    if scope.computing.scalars.contains(&id)
+        && let Some(bits) = last_bits(&lowered)
+    {
+        return without_value(Initializer::Computed(bits));
+    }
+    let items = scope.definitions.items();
+    let has_cell =
+        matches!(items.lang(LangItem::UnsafeCell), Some(cell) if last_has_cell(&lowered, cell));
+    if (has_cell && may_run_again || last_has_address(&lowered)) && !is_in_table(items, id) {
+        return without_value(Initializer::AtEachUse);
+    }
+    Settled {
+        initializer: Initializer::Written,
+        variant: None,
+        value: Some(lowered),
+        kept: None,
+        is_put_off: false,
+    }
+}
+
+/// Generic code calls a constant that is a method, which has no static if its body has a closure. And
+/// no use gets the bits of a constant that was put off.
+fn scalar_runs_again(scope: &Scope, id: ItemId, has_closure: bool) -> bool {
+    has_closure && is_method(scope.definitions.items(), id) || scope.computing.put_off.contains(&id)
+}
+
+fn without_value(initializer: Initializer) -> Settled {
+    Settled {
+        initializer,
+        variant: None,
+        value: None,
+        kept: None,
+        is_put_off: false,
+    }
+}
+
+fn literal(items: &Items, id: ItemId, span: Span) -> Result<u64, Failure> {
+    known::found(items, id)?
+        .literal()
+        .ok_or(uncomputed(id, span))
+}
+
+fn is_method(items: &Items, id: ItemId) -> bool {
+    matches!(items.find(id), Some(item) if matches!(item.kind(), ItemKind::Function(_)))
+}
+
+fn is_in_table(items: &Items, id: ItemId) -> bool {
+    matches!(items.find(id), Some(item) if passes::is_in_table(items, item))
+}

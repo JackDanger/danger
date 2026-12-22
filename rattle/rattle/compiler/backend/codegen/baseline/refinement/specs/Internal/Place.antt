@@ -1,0 +1,488 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/place*` emits, and the arms of `assign` and `statement` that use a place.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Given, Is, Label, Nothing, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use bit_count, byte_count
+from Rattle.x64_refinement.specs.Instructions use
+    AboveOrEqual, Add, Address, Alu, Bits16, Bits32, Bits64, Bits8, Cmov, Cmp, Equal, Imul, Jump,
+    Lea, Load, Mem, R8, Rax, Rcx, Rdi, Rdx, Reg, Register, Rsi, Source, Store, Sub, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Either, FindLocal, FindSource, InSlot, LoadScalar, LoadWord, Never, PrepareWord, Read, WriteAny,
+    ZeroExtendTo, local_address, size_in, small, source_address, word_source
+from Rattle.x64_refinement.specs.Internal.Forms use elements_form, named_form, term_form
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, ShapeId, above, array_kind, below, fixed_repr, largest_fixed, local_repr, no_repr,
+    open_repr, plus, source_repr
+from Rattle.x64_refinement.specs.Internal.Generic use
+    CheckLayout, LoadType, ReadOpenVariant, WriteOpenTag
+from Rattle.x64_refinement.specs.Internal.Statement.Cases use Case, JumpToCase, with_key
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Syntax use
+    Local, Operand, Place, TermIndex, Ty, constant, copy, deref, element_of, field_of, generic,
+    unaligned
+from RattleTables.Requests use FieldPath, offset_request
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- How the code can find a type's layout.
+pub data Known : Type 0 where
+  known_shape : ShapeId → Known
+  known_path : TermIndex → FieldPath → Known  -- it is this part of a term that has a layout
+  known_nothing : Known
+
+abbrev pub known_of : Option ShapeId → Known
+known_of (some shape) = known_shape shape
+known_of none = known_nothing
+
+-- The largest fixed value there ends within 31 bits.
+abbrev pub largest_offset : ℕ
+largest_offset = 2 ^ 31 - 1 - largest_fixed
+
+abbrev pub is_near : Address → (bytes : ℕ) → Bool
+is_near address bytes =
+    leb bytes largest_offset
+    && (elim address.offset [ pos n ↦ leb n (largest_offset - bytes) | negsuc _ ↦ true ])
+
+-- `advance` emits the first of these and gives the second.
+abbrev pub Advance : Address → (bytes : ℕ) → Fragment
+Advance address bytes =
+    When (not (is_near address bytes))
+      (PrepareWord bytes Rcx ▹ Is (Alu Add address.base (word_source bytes Rcx)))
+
+abbrev pub advanced : Address → (bytes : ℕ) → Address
+advanced address bytes = record address {
+  offset = cond (is_near address bytes) (plus address bytes).offset address.offset;
+}
+
+abbrev pub tag_width : (size : ℕ) → Width
+tag_width size =
+    cond (eqb size 1) Bits8 (cond (eqb size 2) Bits16 (cond (eqb size 4) Bits32 Bits64))
+
+abbrev pub root_ty : Place → Ty
+root_ty (deref _ ty) = ty
+root_ty (field_of place _ _) = root_ty place
+root_ty (element_of place _) = root_ty place
+root_ty (Place.further place _) = root_ty place
+root_ty (unaligned place) = root_ty place
+
+abbrev pub is_projected : Place → Bool
+is_projected (deref _ _) = false
+is_projected (unaligned place) = is_projected place
+is_projected _ = true
+
+-- In this path every element is the first.
+abbrev pub path_of : Place → FieldPath
+path_of (deref _ _) = []
+path_of (field_of place variant index) = path_of place ++ [ (variant, index) ]
+path_of (element_of place _) = path_of place ++ [ (0, 0) ]
+path_of (Place.further place _) = path_of place
+path_of (unaligned place) = path_of place
+
+abbrev pub has_field : Place → Bool
+has_field (deref _ _) = false
+has_field (field_of _ _ _) = true
+has_field (element_of place _) = has_field place
+has_field (Place.further place _) = has_field place
+has_field (unaligned place) = has_field place
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero (some n) = n
+or_zero none = 0
+
+abbrev pub TestTag : (variant : ℕ) (number : Option ℕ) → Fragment
+TestTag _ none = Nothing
+TestTag variant (some number) =
+    LoadWord Rdx variant
+    ▹ PrepareWord number Rcx
+    ▹ Is (Alu Cmp Rsi (word_source number Rcx))
+    ▹ Is (Cmov Equal Rax Rdx)
+
+-- Tags that count up with the variants. Variant `lowest + i` has the tag `first + i`, which wraps.
+pub record Run : Type 0 where
+  pub first : ℕ
+  pub lowest : ℕ
+  pub count : ℕ
+
+abbrev pub is_in_run : Run → (variant : ℕ) → Bool
+is_in_run run variant = leb run.lowest variant && ltb variant (run.lowest + run.count)
+
+-- A number that the run skips stands for the untagged variant, so only that one may be skipped.
+abbrev pub is_in_turn : Run → (limit : ℕ) (tag untagged : Option ℕ) (variant : ℕ) → Bool
+is_in_turn run limit (some number) _ variant =
+    let counted = run.first + (variant - run.lowest) in
+    is_in_run run variant && (eqb number counted || eqb (number + limit) counted)
+is_in_turn run _ none (some untagged) variant = eqb untagged variant || not (is_in_run run variant)
+is_in_turn _ _ none none _ = true
+
+mod _ (tag : (variant : ℕ) → Option ℕ) (untagged : Option ℕ) (limit : ℕ) (run : Run) where
+  abbrev pub are_in_turn : (count : ℕ) → Bool
+  are_in_turn count = all_below count λ variant. is_in_turn run limit (tag variant) untagged variant
+
+  -- Of an enum with `count` variants, whose tags are below `limit`.
+  pub record IsRun (count : ℕ) : Type 0 where
+    pub fits : (run.first < limit) × (run.count ≤ limit)
+    pub is_inside : run.lowest + run.count ≤ count
+    pub in_turn : are_in_turn count ≡ true
+
+-- Counting from `first`, and wrapping at `limit`, this many steps reach `number`.
+abbrev pub IsAfter : (limit first steps number : ℕ) → Type 0
+IsAfter limit first steps number = (number ≡ first + steps) ⊎ (number + limit ≡ first + steps)
+
+-- The variant that is this many steps into a run.
+pub record IsPicked (run : Run) (untagged : Option ℕ) (steps word : ℕ) : Type 0 where
+  pub if_inside : steps < run.count → word ≡ run.lowest + steps
+  pub if_outside : (other : ℕ) → untagged ≡ some other → run.count ≤ steps → word ≡ other
+
+abbrev pub Landing : (found label : Label) (variant : ℕ) → Fragment
+Landing found label variant = Binds label ▹ LoadWord Rax variant ▹ RefersToLabel Jump found
+
+-- Code for each variant that puts it in `rax`. The last variant's label is first.
+abbrev pub Landings : (found : Label) → List Label → Fragment
+Landings _ [] = Nothing
+Landings found (label ∷ earlier) = Landings found earlier ▹ Landing found label (length earlier)
+
+abbrev pub SubtractFirst : Width → (first : ℕ) → Fragment
+SubtractFirst w first =
+    When (not (eqb first 0))
+      (PrepareWord first Rcx ▹ Is (Alu Sub Rax (word_source first Rcx)) ▹ ZeroExtendTo w)
+
+abbrev pub AddLowest : (lowest : ℕ) → Fragment
+AddLowest lowest = When (not (eqb lowest 0)) (Is (Lea Rax (above Rax lowest)))
+
+abbrev pub PickCounted : Run → (untagged : Option ℕ) → Fragment
+PickCounted run none = AddLowest run.lowest
+PickCounted run (some untagged) =
+    LoadWord Rdx untagged
+    ▹ Is (Alu Cmp Rax (small run.count))
+    ▹ AddLowest run.lowest
+    ▹ Is (Cmov AboveOrEqual Rax Rdx)
+
+-- The place's type is an open local's, and so is already laid out.
+abbrev pub is_type_of : Repr → Place → Bool
+is_type_of (open_repr own) (deref _ (generic term)) = eqb own term
+is_type_of _ _ = false
+
+-- What `describe` gives.
+abbrev pub described : Repr → Known
+described (fixed_repr _ shape) = known_shape shape
+described (open_repr term) = known_path term []
+described _ = known_nothing
+
+mod _ (plan : Plan) where
+  abbrev pub StepBy : (base : Register) (count : Operand) (size : Source) → Fragment
+  StepBy base count size =
+      LoadScalar plan Rcx count ▹ Is (Imul Rcx size) ▹ Is (Alu Add base (Reg Rcx))
+
+  -- ## Types whose layout is in a table
+
+  abbrev pub Skip : (base : Register) → TermIndex → FieldPath → (count : Operand) → Fragment
+  Skip base term path count = LoadType plan R8 term path ▹ StepBy base count (Mem (size_in R8))
+
+  abbrev pub AddPath : (base : Register) → TermIndex → FieldPath → Fragment
+  AddPath base term path =
+      InSlot plan R8 (offset_request term path) λ word. Is (Alu Add base (Mem word))
+
+  abbrev pub AddMember : (base : Register) → TermIndex → (index : ℕ) → Fragment
+  AddMember base term index =
+      LoadType plan R8 term [] ▹ Is (Alu Add base (Mem (below R8 (48 + 8 * index))))
+
+  abbrev pub AddElements : (base : Register) → TermIndex → (count : ℕ) → Fragment
+  AddElements base term count =
+      LoadType plan R8 term [ (0, 0) ]
+      ▹ LoadWord Rcx count
+      ▹ Is (Imul Rcx (Mem (size_in R8)))
+      ▹ Is (Alu Add base (Reg Rcx))
+
+  abbrev pub AddField : (base : Register) → TermIndex → (variant index : ℕ) → Fragment
+  AddField base term variant index =
+      let form = term_form plan.f.generics term in
+      Either (AddPath base term [ (variant, index) ]) (
+        Either (Given ((form ≡ some named_form) × (variant ≡ 0)) (AddMember base term index))
+          (Given ((form ≡ some elements_form) × (index < 2 ^ 64)) (AddElements base term index)))
+
+  abbrev pub AddOffset : (base : Register) → TermIndex → FieldPath → Fragment
+  AddOffset base term [ one ] = AddField base term one.0 one.1
+  AddOffset base term path = AddPath base term path
+
+  -- All of a place's address but its path's offset.
+  abbrev pub Steps : (base : Register) → TermIndex → Place → Fragment
+  Steps base _ (deref pointer _) = LoadScalar plan base pointer
+  Steps base term (field_of place _ _) = Steps base term place
+  Steps base term (element_of place index) =
+      Steps base term place ▹ Skip base term (path_of place ++ [ (0, 0) ]) index
+  Steps base term (Place.further place count) =
+      Steps base term place ▹ Skip base term (path_of place) count
+  Steps base term (unaligned place) = Steps base term place
+
+  abbrev pub OpenPlace : (base : Register) → TermIndex → Place → (lays_out : Bool) → Fragment
+  OpenPlace base term place lays_out =
+      When (lays_out || is_projected place) (CheckLayout plan term)
+      ▹ Steps base term place
+      ▹ When (has_field place) (AddOffset base term (path_of place))
+
+  -- ## Fields and elements
+
+  abbrev pub static_offset : ShapeId → (variant index : ℕ) → ℕ
+  static_offset shape variant index = elim (plan.shapes.offset shape variant index) [
+    | some offset ↦ offset
+    | none ↦ 0
+  ]
+
+  -- `field` emits the first of these and gives the other two.
+  abbrev pub FieldCode : Address → Known → (variant index : ℕ) → Fragment
+  FieldCode address (known_shape shape) variant index =
+      Given (plan.shapes.offset shape variant index ≡ some (static_offset shape variant index))
+        (Advance address (static_offset shape variant index))
+  FieldCode address (known_path term []) variant index = AddField address.base term variant index
+  FieldCode _ _ _ _ = Never
+
+  abbrev pub field_address : Address → Known → (variant index : ℕ) → Address
+  field_address address (known_shape shape) variant index =
+      advanced address (static_offset shape variant index)
+  field_address address _ _ _ = address
+
+  abbrev pub field_known : Known → (variant index : ℕ) → Known
+  field_known (known_shape shape) variant index = known_of (plan.shapes.field shape variant index)
+  field_known _ _ _ = known_nothing
+
+  abbrev pub element_count : ShapeId → ℕ
+  element_count shape = elim (plan.shapes.kind shape) [ array_kind count ↦ count | _ ↦ 0 ]
+
+  abbrev pub stride : ShapeId → ℕ
+  stride shape = plan.shapes.size shape / max (element_count shape) 1
+
+  abbrev pub Scale : Known → Fragment
+  Scale (known_shape shape) =
+      Given (plan.shapes.kind shape ≡ array_kind (element_count shape))
+        (PrepareWord (stride shape) Rdx ▹ Is (Imul Rcx (word_source (stride shape) Rdx)))
+  Scale _ = Never
+
+  -- `element` emits the first of these and gives the second.
+  abbrev pub ElementCode : (base : Register) → Known → (index : Operand) → Fragment
+  ElementCode base whole index =
+      LoadScalar plan Rcx index ▹ Scale whole ▹ Is (Alu Add base (Reg Rcx))
+
+  abbrev pub element_known : Known → Known
+  element_known (known_shape shape) = known_of (plan.shapes.element shape)
+  element_known _ = known_nothing
+
+  abbrev pub FurtherCode : (base : Register) → Known → (count : Operand) → Fragment
+  FurtherCode base (known_shape shape) count =
+      PrepareWord (plan.shapes.size shape) Rdx
+      ▹ StepBy base count (word_source (plan.shapes.size shape) Rdx)
+  FurtherCode _ _ _ = Never
+
+  -- These three are for a place whose root has a shape.
+  abbrev pub closed_known : Place → Known
+  closed_known (deref _ ty) = known_of (plan.shapes.shape ty)
+  closed_known (field_of place variant index) = field_known (closed_known place) variant index
+  closed_known (element_of place _) = element_known (closed_known place)
+  closed_known (Place.further place _) = closed_known place
+  closed_known (unaligned place) = closed_known place
+
+  abbrev pub closed_address : (base : Register) → Place → Address
+  closed_address base (deref _ _) = above base 0
+  closed_address base (field_of place variant index) =
+      field_address (closed_address base place) (closed_known place) variant index
+  closed_address base (element_of place _) = closed_address base place
+  closed_address base (Place.further place _) = closed_address base place
+  closed_address base (unaligned place) = closed_address base place
+
+  abbrev pub ClosedPlace : (base : Register) → Place → Fragment
+  ClosedPlace base (deref pointer _) = LoadScalar plan base pointer
+  ClosedPlace base (field_of place variant index) =
+      ClosedPlace base place
+      ▹ FieldCode (closed_address base place) (closed_known place) variant index
+  ClosedPlace base (element_of place index) =
+      ClosedPlace base place ▹ ElementCode base (closed_known place) index
+  ClosedPlace base (Place.further place count) =
+      ClosedPlace base place ▹ FurtherCode base (closed_known place) count
+  ClosedPlace base (unaligned place) = ClosedPlace base place
+
+  abbrev pub known_from : (root : Option ShapeId) → Ty → Place → Known
+  known_from (some _) _ place = closed_known place
+  known_from none (generic term) place = known_path term (path_of place)
+  known_from none _ _ = known_nothing
+
+  abbrev pub address_from : (root : Option ShapeId) (base : Register) → Place → Address
+  address_from (some _) base place = closed_address base place
+  address_from none base _ = above base 0
+
+  abbrev pub PlaceFrom :
+      (root : Option ShapeId) → Ty → (base : Register) → Place → (lays_out : Bool) → Fragment
+  PlaceFrom (some _) _ base place _ = ClosedPlace base place
+  PlaceFrom none (generic term) base place lays_out = OpenPlace base term place lays_out
+  PlaceFrom none _ _ _ _ = Never
+
+  -- What is known once the code has laid out the root.
+  abbrev pub place_known : Place → Known
+  place_known place = known_from (plan.shapes.shape (root_ty place)) (root_ty place) place
+
+  -- `place` gives this and emits `PlaceCode`.
+  abbrev pub place_address : (base : Register) → Place → Address
+  place_address base place = address_from (plan.shapes.shape (root_ty place)) base place
+
+  abbrev pub PlaceCode : (base : Register) → Place → (lays_out : Bool) → Fragment
+  PlaceCode base place = PlaceFrom (plan.shapes.shape (root_ty place)) (root_ty place) base place
+
+  -- ## Tags
+
+  abbrev pub tag_size : ShapeId → ℕ
+  tag_size shape = (plan.shapes.tag shape).size
+
+  abbrev pub AtTag : (start : Address) → ShapeId → (Width → Address → Fragment) → Fragment
+  AtTag start shape Then =
+      let offset = (plan.shapes.tag shape).start in
+      Given (byte_count (tag_width (tag_size shape)) ≡ tag_size shape)
+        (Advance start offset ▹ Then (tag_width (tag_size shape)) (advanced start offset))
+
+  abbrev pub WriteTag : (start : Address) → ShapeId → (number : Option ℕ) → Fragment
+  WriteTag _ _ none = Nothing
+  WriteTag start shape (some number) =
+      When (not (eqb (tag_size shape) 0))
+        (AtTag start shape λ w to. LoadWord Rax number ▹ Is (Store w to Rax))
+
+  abbrev pub IsRunOf : ShapeId → Width → Run → Type 0
+  IsRunOf shape w run =
+      IsRun (plan.shapes.tag_of_variant shape) (plan.shapes.untagged shape) (2 ^ bit_count w) run
+        (plan.shapes.variant_count shape)
+
+  abbrev pub CountTags : ShapeId → Width → (from : Address) → Run → Fragment
+  CountTags shape w from run =
+      Is (Load Rax w from)
+      ▹ SubtractFirst w run.first
+      ▹ PickCounted run (plan.shapes.untagged shape)
+
+  abbrev pub CompareTags : ShapeId → Width → (from : Address) → Fragment
+  CompareTags shape w from =
+      Is (Load Rsi w from)
+      ▹ LoadWord Rax (or_zero (plan.shapes.untagged shape))
+      ▹ ForEach (plan.shapes.variant_count shape)
+          λ variant. TestTag variant (plan.shapes.tag_of_variant shape variant)
+
+  abbrev pub HasOnlyTags : ShapeId → Type 0
+  HasOnlyTags shape = plan.shapes.untagged shape ≡ none
+
+  -- The labels are those of `Landings`.
+  abbrev pub tag_cases : ShapeId → List Label → List Case
+  tag_cases _ [] = []
+  tag_cases shape (label ∷ earlier) =
+      tag_cases shape earlier
+      ++ with_key (plan.shapes.tag_of_variant shape (length earlier)) label []
+
+  abbrev pub SearchTags : ShapeId → Width → (from : Address) → Fragment
+  SearchTags shape w from = WithLabel λ search. WithLabel λ found at start end.
+      (labels : List Label) × (length labels ≡ plan.shapes.variant_count shape)
+      × (Is (Load Rax w from)
+            ▹ RefersToLabel Jump search
+            ▹ Landings found labels
+            ▹ Binds search
+            ▹ JumpToCase false (tag_cases shape labels) found
+            ▹ Binds found)
+          at start end
+
+  abbrev pub DecodeTag : ShapeId → Width → (from : Address) → Fragment
+  DecodeTag shape w from =
+      Either
+        (λ at start end.
+          (run : Run) × Given (IsRunOf shape w run) (CountTags shape w from run) at start end)
+        (Either (Given (HasOnlyTags shape) (SearchTags shape w from)) (CompareTags shape w from))
+
+  abbrev pub ReadVariant : (start : Address) → Known → Fragment
+  ReadVariant start (known_shape shape) = Given (plan.shapes.variant_count shape < 2 ^ 32) (
+      cond (eqb (tag_size shape) 0) (LoadWord Rax (or_zero (plan.shapes.variant_of_tag shape 0)))
+        (AtTag start shape (DecodeTag shape)))
+  ReadVariant start (known_path term path) = ReadOpenVariant plan start term path
+  ReadVariant _ known_nothing = Never
+
+  -- Reads the tag itself if `tags` has its shape, and else the variant.
+  abbrev pub ReadKey : (start : Address) → Known → (tags : Option ShapeId) → Fragment
+  ReadKey start known none = ReadVariant start known
+  ReadKey start known (some shape) =
+      Given ((known ≡ known_shape shape) × HasOnlyTags shape)
+        (AtTag start shape λ w from. Is (Load Rax w from))
+
+  -- ## Statements and expressions
+
+  abbrev pub InField :
+      (base : Register) → Local → (variant index : ℕ) → (Address → Fragment) → Fragment
+  InField base local variant index Then =
+      let whole = described (local_repr plan local) in
+      FindLocal plan base local
+      ▹ FieldCode (local_address plan base local) whole variant index
+      ▹ Then (field_address (local_address plan base local) whole variant index)
+
+  abbrev pub InSource :
+      (base : Register) → Local → (variant index : ℕ) → (Address → Fragment) → Fragment
+  InSource base local variant index Then =
+      let whole = described (source_repr plan local) in
+      FindSource plan base local
+      ▹ FieldCode (source_address plan base local) whole variant index
+      ▹ Then (field_address (source_address plan base local) whole variant index)
+
+  abbrev pub Extract : Local → Operand → (variant index : ℕ) → Fragment
+  Extract local (copy whole) variant index = InSource Rsi whole variant index (Read plan local)
+  Extract _ (constant _ _) _ _ = Never
+
+  abbrev pub WriteFields : Local → (variant : ℕ) → List Operand → (index : ℕ) → Fragment
+  WriteFields _ _ [] _ = Nothing
+  WriteFields local variant (value ∷ rest) index =
+      InField Rdi local variant index (λ to. WriteAny plan to value)
+      ▹ WriteFields local variant rest (suc index)
+
+  abbrev pub WriteAnyTag : (start : Address) → Known → (variant : ℕ) → Fragment
+  WriteAnyTag start (known_shape shape) variant =
+      WriteTag start shape (plan.shapes.tag_of_variant shape variant)
+  WriteAnyTag _ (known_path term []) variant =
+      Given (variant < 2 ^ 64) (WriteOpenTag plan term variant)
+  WriteAnyTag _ _ _ = Never
+
+  abbrev pub WriteVariant : Local → (variant : ℕ) → Fragment
+  WriteVariant local variant =
+      FindLocal plan Rsi local
+      ▹ WriteAnyTag (local_address plan Rsi local) (described (local_repr plan local)) variant
+
+  abbrev pub Construct : Local → (variant : ℕ) → List Operand → Fragment
+  Construct local variant fields = WriteFields local variant fields 0 ▹ WriteVariant local variant
+
+  abbrev pub KeyOf : Operand → (tags : Option ShapeId) → Fragment
+  KeyOf (copy local) tags =
+      FindSource plan Rsi local
+      ▹ ReadKey (source_address plan Rsi local) (described (source_repr plan local)) tags
+  KeyOf (constant _ _) _ = Never
+
+  abbrev pub KeyAt : Place → (tags : Option ShapeId) → Fragment
+  KeyAt place tags =
+      PlaceCode Rsi place true ▹ ReadKey (place_address Rsi place) (place_known place) tags
+
+  abbrev pub VariantOf : Operand → Fragment
+  VariantOf source = KeyOf source none
+
+  abbrev pub VariantAt : Place → Fragment
+  VariantAt place = KeyAt place none
+
+  abbrev pub AddressOfPlace : Place → Fragment
+  AddressOfPlace place = PlaceCode Rsi place false ▹ Is (Lea Rax (place_address Rsi place))
+
+  abbrev pub LoadPlace : Local → Place → Fragment
+  LoadPlace local place =
+      PlaceCode Rsi place (not (is_type_of (source_repr plan local) place))
+      ▹ Read plan local (place_address Rsi place)
+
+  abbrev pub copied_repr : Operand → Repr
+  copied_repr (copy local) = source_repr plan local
+  copied_repr (constant _ _) = no_repr
+
+  abbrev pub StorePlace : Place → Operand → Fragment
+  StorePlace place value =
+      PlaceCode Rdi place (not (is_type_of (copied_repr value) place))
+      ▹ WriteAny plan (place_address Rdi place) value

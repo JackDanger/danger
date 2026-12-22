@@ -1,0 +1,400 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Casts of 128-bit integers to floats.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use Core, HasFloat, bit, set_register, set_xmm, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Alu, Below, Cmp, Mov, Or, R8, R9, Rax, Rcx, Rdx, Reg, Set, Xmm0
+from Rattle.x64_refinement.specs.Internal.Codegen use small
+from Rattle.x64_refinement.specs.Internal.Long use LongShift, widened
+from Rattle.x64_refinement.specs.Internal.Number.Cast use Excess, LongToFloat, Scale
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    SignedToFloat, fraction_bits, precision_of
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, go, go_any
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCasts use from_bits-word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatGrid use by_order
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, of_int_fits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsResult, format_of-precision_of, result_in_xmm
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use xor-all_ones
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Counting use
+    run_leading_zeros, run_trailing_zeros
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.RoundingToOdd use RoundsToOdd, scales_up
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use deeper_bound, same_bytes
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Temporaries use
+    IsWidened, run_load_widened, run_long_shift, run_widen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use
+    Changes, HasWords, run_sign_of, still_ready
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithWord
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Counts use mod-double, trailing_step
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use
+    fill, joined, long, long_ends, negative_by_top, word
+from RattleDenotation.Expressions use Locals
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use floor_div, ltb_ℤ, modulo, negsuc, pos, ℤ
+from RattleLanguage.Syntax use i64, shr, strict
+from RattleLanguage.Value use fits, from_bits
+from RattleLemmas.Bits use count_leading_zeros, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use count_leading_zeros-le, count_leading_zeros_size
+from RattleLemmas.Proofs.Numbers use div-two-pow-lt, mul-add-div_of_lt, mul-add-mod_of_lt
+from RattleMachine.Thread use Computation
+from native.Bits use
+    bit_or-div-two-pow, bit_or-mod-two-pow, bit_or-zero, bit_xor-zero, two-pow-le-two-pow,
+    two-pow-pos
+from native.Bool use eqb, ltb
+from native.Nat use add-mul-mod_self_right, div-add-mod', le-div_iff_mul-le, mod-lt, pow-add
+from std.Bool use Bool, cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## How far to shift
+
+-- The number, with its bits inverted if it is negative.
+abbrev folded : ℤ → ℕ
+folded (pos m) = m
+folded (negsuc m) = m
+
+abbrev magnitude : ℤ → ℕ
+magnitude (pos m) = m
+magnitude (negsuc m) = suc m
+
+folds : (signed : Bool) (n : ℤ)
+    → fits (long signed) n ≡ true
+    → let mask = fill signed (word n 1) in
+      (bit_xor (word n 1) mask * 2 ^ 64 + bit_xor (word n 0) mask ≡ folded n)
+      × (magnitude n < 2 ^ 128)
+folds signed n does_fit =
+    let is_small = in_range signed n does_fit in
+    (rw (← negative_by_top signed 1 n (long_ends signed n does_fit)) (by_sign n is_small), is_small)
+  where
+    in_range : (it : Bool) (a : ℤ) → fits (long it) a ≡ true → magnitude a < 2 ^ 128
+    in_range true (pos _) holds = grind_qf only holds
+    in_range _ (pos _) holds = grind_qf only holds
+    in_range _ (negsuc _) holds = grind_qf only holds
+
+    by_sign : (a : ℤ)
+        → magnitude a < 2 ^ 128
+        → let mask = cond (ltb_ℤ a (pos 0)) (2 ^ 64 - 1) 0 in
+          bit_xor (word a 1) mask * 2 ^ 64 + bit_xor (word a 0) mask ≡ folded a
+    by_sign (pos m) is_small =
+        let is_positive : ltb_ℤ (pos m) (pos 0) ≡ false = grind_qf only in
+        rw is_positive
+          (omega only (bit_xor-zero (word (pos m) 0), bit_xor-zero (word (pos m) 1), is_small))
+    by_sign (negsuc m) is_small =
+        let is_negative : ltb_ℤ (negsuc m) (pos 0) ≡ true = grind_qf only in
+        rw is_negative (
+          omega only (xor-all_ones _ (word-lt (2 ^ 64) (omega only) (negsuc m) 0),
+            xor-all_ones _ (word-lt (2 ^ 64) (omega only) (negsuc m) 1), is_small))
+
+abbrev excess : ℕ → ℕ
+excess m = 128 - count_leading_zeros 128 m - 63
+
+leaves_63 : (m : ℕ)
+    → m < 2 ^ 128
+    → (excess m ≤ 65) × (m / 2 ^ excess m < 2 ^ 63) × (0 < excess m → 2 ^ 62 * 2 ^ excess m ≤ m)
+leaves_63 m is_small =
+    let (width, adds_up, is_below, is_tight) = count_leading_zeros_size 128 m is_small in
+    let e = excess m in
+    let fewer : width ≤ 63 + e = omega only adds_up in
+    (omega only, div-two-pow-lt 63 e (omega only (is_below, two-pow-le-two-pow _ _ fewer)),
+      λ is_positive.
+        let same : width ≡ 63 + e = omega only (adds_up, is_positive) in
+        omega only (ap (λ k. 2 ^ k) same ∙ pow-add 2 63 e, is_tight))
+
+-- ## The lowest bit
+
+fewer_zeros :
+    (e total x : ℕ) → e ≤ total → ltb (count_trailing_zeros total x) e ≡ not (eqb (x % 2 ^ e) 0)
+fewer_zeros zero _ _ _ = grind_qf only
+fewer_zeros (suc _) zero _ at_most = absurd (omega only at_most)
+fewer_zeros (suc e) (suc total) x at_most =
+    let parts : x % 2 ^ suc e ≡ x % 2 + 2 * (x / 2 % 2 ^ e) =
+      ap (λ k. x % k) {y = 2 * 2 ^ e} (omega only) ∙ mod-double x (2 ^ e) in
+    grind_qf only (trailing_step total x, parts, fewer_zeros e total (x / 2) (omega only at_most))
+
+divides_rest : (a b e : ℕ) → e ≤ 128 → a + b ≡ 2 ^ 128 → a % 2 ^ e ≡ 0 → b % 2 ^ e ≡ 0
+divides_rest a b e at_most whole divides =
+    let step = 2 ^ e in
+    let parts : 128 ≡ 128 - e + e = omega only at_most in
+    let same : b + a / step * step ≡ 2 ^ (128 - e) * step + 0 =
+      omega only
+        (div-add-mod' a (2 ^ e), divides, whole, ap (λ k. 2 ^ k) parts ∙ pow-add 2 (128 - e) e) in
+    sym (add-mul-mod_self_right b (a / step) step)
+    ∙ ap (λ k. k % step) same
+    ∙ mul-add-mod_of_lt (2 ^ (128 - e)) {base = 2 ^ e} (two-pow-pos e)
+
+or_bit : (x : ℕ) (b : Bool) → bit_or x (bit b) ≡ cond b (x / 2 * 2 + 1) x
+or_bit x false = bit_or-zero x
+or_bit x true = omega only (bit_or-div-two-pow 1 x 1 ∙ bit_or-zero (x / 2),
+    bit_or-mod-two-pow 1 x 1 ∙ with_one (x % 2) (omega only))
+  where
+    with_one : (a : ℕ) → a < 2 → bit_or a 1 ≡ 1
+    with_one zero _ = refl
+    with_one (suc zero) _ = refl
+    with_one _ never = absurd (omega only never)
+
+next_quotient : (m e : ℕ) → suc m / 2 ^ e ≡ m / 2 ^ e + bit (eqb (suc m % 2 ^ e) 0)
+next_quotient m e =
+    let step = 2 ^ e in
+    by_order step (m % step + 1)
+      (λ is_last.
+        let same : suc m ≡ (m / step + 1) * step + 0 =
+          omega only (div-add-mod' m (2 ^ e), is_last, mod-lt m (two-pow-pos e)) in
+        grind_qf only
+          (ap (λ k. k / step) same
+              ∙ mul-add-div_of_lt (m / step + 1) {base = 2 ^ e} (two-pow-pos e),
+            ap (λ k. k % step) same
+              ∙ mul-add-mod_of_lt (m / step + 1) {base = 2 ^ e} (two-pow-pos e)))
+      λ has_room.
+        let same : suc m ≡ m / step * step + (m % step + 1) = omega only (div-add-mod' m (2 ^ e)) in
+        grind_qf only
+          (ap (λ k. k / step) same ∙ mul-add-div_of_lt (m / step) {base = 2 ^ e} has_room,
+            ap (λ k. k % step) same ∙ mul-add-mod_of_lt (m / step) {base = 2 ^ e} has_room)
+
+-- The number that is converted in the place of `n`.
+record StandsIn (format : Format) (n : ℤ) (e low : ℕ) : Type 0 where
+  short : ℤ
+  does_fit : fits i64 short ≡ true
+  has_word : low ≡ modulo short (2 ^ 64)
+  scales : (result : ℕ)
+      → IsResult format result (of_int format short)
+      → IsResult format (result + e * 2 ^ fraction_bits format) (of_int format n)
+
+positive_stands_in : (q rest : ℕ)
+    → q < 2 ^ 63
+    → let odd = cond (not (eqb rest 0)) (q % 2 ^ 64 / 2 * 2 + 1) (q % 2 ^ 64) in
+      (fits i64 (pos odd) ≡ true) × (odd ≡ odd % 2 ^ 64) × RoundsToOdd q rest odd
+positive_stands_in _ _ is_small = grind_qf only is_small
+
+negative_stands_in : (q next rest bits : ℕ)
+    → q < 2 ^ 63
+    → next ≡ q + bit (eqb rest 0)
+    → (rest ≡ 0 → bits ≡ 0) × (bits ≡ 0 → rest ≡ 0)
+    → let low = modulo (negsuc q) (2 ^ 64) in
+      let less = cond (eqb rest 0) q (q / 2 * 2) in
+      (fits i64 (negsuc less) ≡ true)
+      × (cond (not (eqb bits 0)) (low / 2 * 2 + 1) low ≡ modulo (negsuc less) (2 ^ 64))
+      × RoundsToOdd next rest (suc less)
+negative_stands_in _ _ _ _ is_small is_next same = grind_qf only (is_small, is_next, same)
+
+stands_in : (format : Format) (n : ℤ)
+    → magnitude n < 2 ^ 128
+    → let e = excess (folded n) in
+      StandsIn format n e (
+        bit_or
+          (word (floor_div n (2 ^ e)) 0)
+          (bit (ltb (count_trailing_zeros 128 (modulo n (2 ^ 128))) e)))
+stands_in format (pos m) is_small =
+    let e = excess m in
+    let (is_few, is_short, is_long) = leaves_63 m is_small in
+    let same : m % 2 ^ 128 ≡ m = omega only is_small in
+    let (does_fit, is_word, is_odd) = positive_stands_in (m / 2 ^ e) (m % 2 ^ e) is_short in
+    record {
+      short = pos _;
+      does_fit = does_fit;
+      has_word =
+          ap (λ b. bit_or (m / 2 ^ e % 2 ^ 64) (bit b))
+            (ap (λ k. ltb (count_trailing_zeros 128 k) e) same
+              ∙ fewer_zeros e 128 m (omega only is_few))
+          ∙ or_bit _ _
+          ∙ is_word;
+      scales = λ result.
+          scales_up format false m e _ result is_small
+            (λ is_positive. (le-div_iff_mul-le (two-pow-pos e)).1 (is_long is_positive)) is_odd;
+    }
+stands_in format (negsuc m) is_small =
+    let e = excess m in
+    let (is_few, is_short, is_long) = leaves_63 m (omega only is_small) in
+    let bits = modulo (negsuc m) (2 ^ 128) in
+    let at_most : e ≤ 128 = omega only is_few in
+    let (does_fit, is_word, is_odd) =
+      negative_stands_in (m / 2 ^ e) (suc m / 2 ^ e) (suc m % 2 ^ e) (bits % 2 ^ e) is_short
+        (next_quotient m e) (divides_rest (suc m) bits e at_most (omega only is_small),
+          divides_rest bits (suc m) e at_most (omega only is_small)) in
+    record {
+      short = negsuc _;
+      does_fit = does_fit;
+      has_word =
+          ap (λ b. bit_or (modulo (negsuc (m / 2 ^ e)) (2 ^ 64)) (bit b))
+            (fewer_zeros e 128 bits at_most)
+          ∙ or_bit _ _
+          ∙ is_word;
+      scales = λ result.
+          scales_up format true (suc m) e _ result is_small
+            (λ is_positive.
+              (le-div_iff_mul-le (two-pow-pos e)).1 (omega only (is_long is_positive)))
+            is_odd;
+    }
+
+-- ## The code
+
+adds_exponent : (format : Format) (result e : ℕ)
+    → IsPattern format (result + e * 2 ^ fraction_bits format)
+    → wrap (result + wrap (e * 2 ^ (fraction_bits format % 64)) + 0)
+      ≡ result + e * 2 ^ fraction_bits format
+adds_exponent binary32 _ _ is_small = omega only is_small
+adds_exponent binary64 _ _ is_small = omega only is_small
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  run_excess :
+      Excess 63 at from to
+      → ((t : Core)
+          → Changes [ Rcx, Rdx ] s t
+          → t.register Rcx ≡ s.register Rcx - 63
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_excess code rest = assuming λ _ words. go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        go code.rest.rest refl tt refl (
+          rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+            (grind_qf only (words.register Rcx)))))
+
+  run_convert : (format : Format) (n : ℤ)
+      → SignedToFloat format at from to
+      → fits i64 n ≡ true
+      → s.register Rax ≡ modulo n (2 ^ 64)
+      → ((result xmm : ℕ)
+          → IsResult format result (of_int format n)
+          → At aim tree h to (set_register Rax result (set_xmm Xmm0 xmm s)))
+      → At aim tree h from s
+  run_convert format n code does_fit has_word rest =
+      let same =
+        ap (λ f. of_int f (from_bits i64 (s.register Rax))) (format_of-precision_of format)
+        ∙ ap (of_int format) (ap (from_bits i64) has_word ∙ from_bits-word n does_fit) in
+      go_any code.first tt tt λ xmm has. assuming λ _ words. go code.rest tt tt refl (
+        rest _ xmm (
+          result_in_xmm format xmm _ (words.xmm Xmm0) (of_int_fits format n)
+            (subst (HasFloat (precision_of format) xmm) same has)))
+
+abbrev ConvertShifted : Format → Fragment
+ConvertShifted format =
+    Is (Mov Rcx (small 0))
+    ▹ Is (Alu Cmp R9 (Reg R8))
+    ▹ Is (Set Below Rcx)
+    ▹ Is (Alu Or Rax (Reg Rcx))
+    ▹ SignedToFloat format
+    ▹ Is (Mov Rcx (Reg R8))
+    ▹ Scale Add format
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) where
+  run_convert_shifted : (n : ℤ)
+      → ConvertShifted format at from to
+      → StandsIn format n
+          (s.register R8)
+          (bit_or (s.register Rax) (bit (ltb (s.register R9) (s.register R8))))
+      → ((result : ℕ) → IsResult format result (of_int format n) → WithWord aim tree h to s result)
+      → At aim tree h from s
+  run_convert_shifted n code stand_in rest =
+      let converts = code.rest.rest.rest.rest in
+      let scales = converts.rest.rest in
+      let is_bit : (b : Bool) → 0 / 256 * 256 + bit b ≡ bit b = λ _. omega only in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first refl tt refl (
+            go code.rest.rest.rest.first tt tt refl (
+              run_convert at _ format stand_in.short converts.first stand_in.does_fit
+                (ap (bit_or (s.register Rax)) (is_bit _) ∙ stand_in.has_word)
+                λ result _ has.
+                  let scaled = stand_in.scales result has in
+                  go converts.rest.first tt tt refl (
+                    go scales.first tt tt refl (
+                      go scales.rest.first tt tt refl (
+                        go scales.rest.rest tt tt refl (
+                          rest _ scaled _ refl
+                            (adds_exponent format result (s.register R8) scaled.is_small)))))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (format : Format) where
+  run_shift_down : (signed : Bool) (n : ℤ)
+      → (LongShift this.plan (widened scope.depth) (shr strict) signed ▹ ConvertShifted format) at
+          from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → fits (long signed) n ≡ true
+      → (s.register Rcx ≡ excess (folded n))
+        × (s.register R8 ≡ excess (folded n))
+        × (s.register R9 ≡ count_trailing_zeros 128 (modulo n (2 ^ 128)))
+      → ((t : Core)
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → IsResult format (t.register Rax) (of_int format n)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_shift_down signed n code has_words does_fit (has_amount, has_excess, has_zeros) rest =
+      assuming λ well_formed _.
+        let is_deep : scope.depth ≤ widened scope.depth =
+          omega only (deeper_bound scope.depth 32) in
+        run_long_shift at _ ready _ is_deep (shr strict) signed n code.first has_words
+          (long_ends signed n does_fit) (omega only has_amount)
+          λ t spills (is_low, _).
+            run_convert_shifted at to format n code.rest
+              (rw (spills.others R8 refl ∙ has_excess, spills.others R9 refl ∙ has_zeros,
+                  is_low ∙ ap (λ k. word (floor_div n (2 ^ k)) 0) has_amount)
+                (stands_in format n (folds signed n does_fit).1))
+              λ result has u keeps has_result.
+                rest u
+                  (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps
+                    (still_ready well_formed is_deep spills ready))
+                  (subst⁻¹ (λ it. IsResult format it (of_int format n)) has_result has)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (format : Format) where
+  pub run_long_to_float : (signed : Bool) (n : ℤ)
+      → LongToFloat this.plan scope.depth signed format at from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → fits (long signed) n ≡ true
+      → ((t : Core)
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → IsResult format (t.register Rax) (of_int format n)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_long_to_float signed n code has_words does_fit rest = assuming λ well_formed _.
+      let depth = scope.depth in
+      let IsReady = Ready scope scope.bottom locals h.shared in
+      let loads = code.rest.rest.rest in
+      let signs = loads.rest in
+      let counts = signs.rest.rest.rest in
+      let shifts = counts.rest.rest.rest.rest in
+      run_widen at _ ready depth (omega only) signed n code.first has_words
+        (long_ends signed n does_fit)
+        λ t widens is_widened.
+          run_trailing_zeros at _ code.rest.first λ u trailing (is_trailing, _).
+            let has_zeros =
+              is_trailing
+              ∙ ap (count_trailing_zeros 128) {y = modulo n (2 ^ 128)} (
+                  omega only
+                    (widens.others Rax refl, widens.others Rdx refl, has_words, joined n)) in
+            let ready_u =
+              subst⁻¹ IsReady trailing.keeps (still_ready well_formed (omega only) widens ready) in
+            let has_slots = subst⁻¹ (IsWidened this depth n) (same_bytes trailing) is_widened in
+            go code.rest.rest.first tt tt refl (
+              run_load_widened at _ ready_u depth (omega only) n loads.first has_slots (
+                run_sign_of at _ Rcx Rdx signed signs.first λ _. go signs.rest.first tt tt refl (
+                  go signs.rest.rest.first tt tt refl (
+                    run_leading_zeros at _ counts.first λ v leading (is_leading, _).
+                      let has_leading =
+                        is_leading ∙ ap (count_leading_zeros 128) (folds signed n does_fit).0 in
+                      go counts.rest.first tt tt refl (
+                        go counts.rest.rest.first tt tt refl (
+                          run_excess at _ counts.rest.rest.rest.first λ w over is_over.
+                            let ready_w = subst⁻¹ IsReady (over.keeps ∙ leading.keeps) ready_u in
+                            let has_excess : w.register Rcx ≡ excess (folded n) =
+                              omega only
+                                (is_over, has_leading, count_leading_zeros-le 128 (folded n)) in
+                            go shifts.first tt tt refl (
+                              run_load_widened at _ ready_w depth (omega only) n shifts.rest.first
+                                (subst⁻¹ (IsWidened this depth n)
+                                  (same_bytes over ∙ same_bytes leading) has_slots)
+                                (run_shift_down at to ready_w format signed n shifts.rest.rest
+                                  (refl, refl) does_fit (has_excess, has_excess,
+                                    over.others R9 refl ∙ leading.others R9 refl ∙ has_zeros)
+                                  rest))))))))

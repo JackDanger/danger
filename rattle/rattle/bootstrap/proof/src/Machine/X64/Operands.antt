@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Addresses, operands that need no code, and temporaries.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use
+    Address, Bits16, Bits32, Bits64, Bits8, Mem, Mov, Rax, Rbp, Rcx, Register, Rsp, Source, Store
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    Goal, Runner, World, assume_words, may_read, register_number-injective, same_address,
+    set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, effective, load as read, set_flags, set_register, source_access, source_word
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleMini.Code use above as over, below as under, ◌++◌
+from RattleMini.Frames use temporary_bytes
+from RattleMini.Words use Binary, Word, above, add, below, binary, load, number
+from RattleMini.X64 use
+    Target, depth_of, displacement, frame_address, is_working, operands, reload, small,
+    small_number, source, spill, temporary
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, Frame, Rights, apply, value
+from RattleMiniProof.Machine.Placed use
+    At, first_of, given_code, past, past-join, rest_of, was_given
+from RattleMiniProof.Machine.Processor use IsAt, SameBut, Station, still_at
+from RattleMiniProof.Machine.X64.Runs use
+    Changed, Computes, Runs, changed_is_kept, changes, is_register, working_is_kept
+from RattleMiniProof.Machine.X64.Steps use MayAccess, may_write, step, writable_is_readable
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub effective_under : (r : Register) (n : ℕ) (s : Core)
+    → n ≤ s.register r
+    → s.register r < 2 ^ 64
+    → effective (under r n) s ≡ s.register r - n
+effective_under _ zero _ _ is_word = omega only is_word
+effective_under _ (suc _) _ inside is_word = omega only (inside, is_word)
+
+pub effective_over : (r : Register) (n : ℕ) (s : Core)
+    → s.register r + n < 2 ^ 64
+    → effective (over r n) s ≡ s.register r + n
+effective_over _ _ _ is_word = omega only is_word
+
+pub is_small_number :
+    (word : Word) (n : ℕ) → small_number word ≡ some n → (word ≡ number n) × n < 2 ^ 31
+unfolding small_number
+is_small_number (number m) n found =
+    let (is_small, same) = only_if_found (ltb m (2 ^ 31)) m found in
+    (ap number same, grind_qf only (is_small, same))
+is_small_number _ _ found = absurd (cc only found)
+
+pub is_displacement : (op : Binary) (b : Word) (n : ℕ)
+    → displacement op b ≡ some n
+    → (op ≡ add) × (b ≡ number n) × n < 2 ^ 31
+unfolding displacement
+is_displacement add b n found = let it = is_small_number b n found in (refl, it.0, it.1)
+is_displacement _ _ _ found = absurd (cc only found)
+
+has_depth : (word : Word) (n : ℕ) → depth_of word ≡ some n → word ≡ below n
+unfolding depth_of
+has_depth (below _) _ found = cc only found
+has_depth _ _ found = absurd (cc only found)
+
+mod _ {frame : Frame} {rights : Rights} {bytes : ℕ → ℕ} {s : Core} (is_low : frame.pointer < 2 ^ 47)
+    (pointer : s.register Rbp ≡ frame.pointer) where
+  pub frame_address_is : (word : Word) (address : Address)
+      → frame_address word ≡ some address
+      → CanCompute frame rights bytes word
+      → effective address s ≡ value frame bytes word
+  unfolding frame_address CanCompute value
+  frame_address_is (below n) _ found can =
+      ap (λ it. effective it s) (sym (some-injective _ _ found))
+      ∙ effective_under Rbp n s (omega only (can, pointer)) (omega only (pointer, is_low))
+      ∙ ap (◌- n) pointer
+  frame_address_is (above n) _ found can =
+      ap (λ it. effective it s) (sym (some-injective _ _ found))
+      ∙ effective_over Rbp n s (omega only (can, pointer))
+      ∙ ap (◌+ n) pointer
+  frame_address_is (binary op a b) _ found can =
+      let (depth, has, rest) = bind_found (depth_of a) _ found in
+      let (n, adds, last) = bind_found (displacement op b) _ rest in
+      let (inside, same) = only_if_found (leb n depth) _ last in
+      let (is_add, is_number, is_small) = is_displacement op b n adds in
+      let is_below = has_depth a depth has in
+      let fits : depth ≤ frame.pointer = subst (CanCompute frame rights bytes) is_below can.0 in
+      let total : s.register Rbp - (depth - n) ≡ apply add (frame.pointer - depth) (n % 2 ^ 64) =
+        grind_qf only (inside, fits, pointer, is_low, is_small) in
+      ap (λ it. effective it s) (sym same)
+      ∙ effective_under Rbp (depth - n) s (omega only (fits, pointer))
+          (omega only (pointer, is_low))
+      ∙ total
+      ∙ sym λ i. value frame bytes (binary (is_add i) (is_below i) (is_number i))
+  frame_address_is _ _ found _ = absurd (cc only found)
+
+-- Only this register changes, and the flags.
+pub record Sets (r : Register) (n : ℕ) (s t : Core) : Type 0 where
+  pub has : t.register r ≡ n
+  pub others : SameBut (is_register r) s t
+  pub bytes : t.bytes ≡ s.bytes
+
+pub sets : (r : Register) (n : ℕ) (flags : Flags) (s : Core)
+    → Sets r n s (set_flags flags (set_register r n s))
+sets r n _ s = record {
+  has = set_register-same r n s;
+  others = λ _ differs. grind_qf only differs;
+  bytes = refl;
+}
+
+pub sets_as : {r : Register} {m n : ℕ} {s t : Core} → Sets r m s t → m ≡ n → Sets r n s t
+sets_as it same = record { has = it.has ∙ same; others = it.others; bytes = it.bytes }
+
+pub sets_twice :
+    {r : Register} {m n : ℕ} {s t u : Core} → Sets r m s t → Sets r n t u → Sets r n s u
+sets_twice first second = record {
+  has = second.has;
+  others = λ other differs. second.others other differs ∙ first.others other differs;
+  bytes = second.bytes ∙ first.bytes;
+}
+
+mod _ {stack depth : ℕ} where
+  pub unchanged : {may_change : Register → Bool} {s : Core} → Changed stack depth may_change s s
+  unchanged = record { registers = λ _ _. refl; bytes = λ _ _. refl }
+
+  pub changed_then : {first second both : Register → Bool} {deeper : ℕ} {s t u : Core}
+      → ((r : Register) → both r ≡ false → (first r ≡ false) × (second r ≡ false))
+      → depth ≤ deeper
+      → Changed stack depth first s t
+      → Changed stack deeper second t u
+      → Changed stack depth both s u
+  changed_then within order a b = record {
+    registers =
+        λ r is_kept. b.registers r (within r is_kept).1 ∙ a.registers r (within r is_kept).0;
+    bytes = λ address aside. b.bytes address (omega only (aside, order)) ∙ a.bytes address aside;
+  }
+
+  pub by_setting :
+      {r : Register} {n : ℕ} {s t : Core} → Sets r n s t → Changed stack depth (is_register r) s t
+  by_setting it = record { registers = it.others; bytes = λ address _ i. it.bytes i address }
+
+  pub then_sets : (chain : Bool) {r : Register} {n : ℕ} {s t u : Core}
+      → Changed stack depth (changes chain r) s t
+      → Sets r n t u
+      → Changed stack depth (changes chain r) s u
+  then_sets _ first second =
+      changed_then (λ _ is_kept. (is_kept, grind_qf only is_kept)) (omega only) first
+        (by_setting second)
+
+pub register_is_working : (r other : Register)
+    → is_working r ≡ true
+    → is_working other ≡ false
+    → is_register r other ≡ false
+register_is_working r other is is_kept =
+    by_test (is_register r other)
+      (λ same.
+        absurd (cc only (is, is_kept, ap is_working (register_number-injective other r same))))
+      λ differs. differs
+
+pub changes_only_working : (chain : Bool) (r other : Register)
+    → is_working r ≡ true
+    → is_working other ≡ false
+    → changes chain r other ≡ false
+changes_only_working _ r other is is_kept =
+    grind_qf only (register_is_working r other is is_kept, is_kept)
+
+mod _ {linked : Linked} {runner : Runner linked} {w : World runner} (station : Station runner w)
+    {bytes : ℕ → ℕ} {s : Core} (at : IsAt station.frame station.stack bytes s) where
+  pub can_read : (address size : ℕ)
+      → AllIn station.rights.may_read address size
+      → AllIn (may_read w) address size × (read size address s.bytes ≡ read size address bytes)
+  can_read address size can = (λ a above_it below_it. (station.reads a (can a above_it below_it)).0,
+      load_cong size address address bytes s.bytes λ i inside. ap (◌% 256) (
+        at.has_bytes (address + i)
+          (station.reads (address + i) (can (address + i) (omega only) (omega only inside))).1))
+
+  number_source : (word : Word) (from : Source)
+      → bind (small_number word) (λ n. some (small n)) ≡ some from
+      → (source_word from s ≡ value station.frame bytes word) × MayAccess w (source_access from s)
+  unfolding value
+  number_source word from found =
+      let (n, is_number, same) = bind_found (small_number word) _ found in
+      let (is_it, is_small) = is_small_number word n is_number in
+      let wraps : n ≡ n % 2 ^ 64 = omega only is_small in
+      subst
+        (λ it.
+          (source_word it s ≡ value station.frame bytes word) × MayAccess w (source_access it s))
+        (some-injective _ _ same) (wraps ∙ sym (ap (value station.frame bytes) is_it), tt)
+
+  pub source_is : (word : Word) (from : Source)
+      → source word ≡ some from
+      → CanCompute station.frame station.rights bytes word
+      → (source_word from s ≡ value station.frame bytes word) × MayAccess w (source_access from s)
+  unfolding source CanCompute value
+  source_is (load Bits64 address) from found can =
+      let (it, is_frame, same) = bind_found (frame_address address) _ found in
+      let is_at =
+        frame_address_is {rights = station.rights} {s = s} station.fits.pointer at.pointer address
+          it is_frame can.0 in
+      let (may, has) = can_read _ 8 can.1 in
+      subst
+        (λ own.
+          (source_word own s ≡ value station.frame bytes (load Bits64 address))
+          × MayAccess w (source_access own s))
+        (some-injective _ _ same) (ap (λ a. read 8 a s.bytes) is_at ∙ has,
+          subst (λ a. AllIn (may_read w) a 8) (sym is_at) may)
+  source_is (load Bits8 address) from found _ = number_source (load Bits8 address) from found
+  source_is (load Bits16 address) from found _ = number_source (load Bits16 address) from found
+  source_is (load Bits32 address) from found _ = number_source (load Bits32 address) from found
+  source_is word from found _ = number_source word from found
+
+abbrev pub slot : (stack depth : ℕ) → ℕ
+slot stack depth = stack - (8 * depth + 8)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) {from : ℕ} {s : Core}
+    (has_stack : s.register Rsp ≡ station.stack) where
+  temporary_is : (depth : ℕ)
+      → 8 * depth + 8 ≤ temporary_bytes
+      → effective (temporary depth) s ≡ slot station.stack depth
+  temporary_is depth inside =
+      effective_under Rsp _ s (omega only (inside, has_stack, station.has_room))
+        (omega only (has_stack, station.has_room, station.fits.pointer))
+      ∙ ap (◌- (8 * depth + 8)) has_stack
+
+  temporary_is_writable : (depth : ℕ)
+      → 8 * depth + 8 ≤ temporary_bytes
+      → AllIn (may_write w) (effective (temporary depth) s) 8
+  temporary_is_writable depth inside a above_it below_it =
+      let is_at = temporary_is depth inside in
+      station.has_temporaries a (omega only (above_it, is_at, inside))
+        (omega only (below_it, is_at, inside, station.has_room))
+
+  pub spills : (depth : ℕ)
+      → At linked.text (spill depth) from
+      → Runs goal {w = w} (spill depth) from s λ t.
+        (8 * depth + 8 ≤ temporary_bytes)
+        × (read 8 (slot station.stack depth) t.bytes ≡ s.register Rax)
+        × Changed station.stack depth (λ _. false) s t
+  unfolding spill
+  spills depth code rest =
+      let (fits, same) = was_given _ _ code in
+      let inside : 8 * depth + 8 ≤ temporary_bytes = grind_qf only fits in
+      let is_at = temporary_is depth inside in
+      assume_words λ words.
+        step (Store Bits64 (temporary depth) Rax) (given_code _ _ code) tt
+          (temporary_is_writable depth inside) refl
+          (same_address (ap (λ it. past it from) same) (
+            rest _ (inside,
+              rw (← is_at) (load-stored 8 _ _ s.bytes ∙ omega only (words.register Rax)),
+              record {
+                registers = λ _ _. refl;
+                bytes = λ address aside.
+                    (stored_writes 8 _ (s.register Rax) s.bytes).keeps address
+                      (omega only (aside, is_at, inside, station.has_room));
+              })))
+
+  pub reloads : (r : Register) (depth : ℕ)
+      → At linked.text (reload r depth) from
+      → 8 * depth + 8 ≤ temporary_bytes
+      → Runs goal {w = w}
+          (reload r depth)
+          from s
+          (Sets r (read 8 (slot station.stack depth) s.bytes) s)
+  unfolding reload
+  reloads r depth code inside rest =
+      step (Mov r (Mem (temporary depth))) code tt
+        (λ a above_it below_it.
+          writable_is_readable w a (temporary_is_writable depth inside a above_it below_it))
+        refl (rest _ (rw (← temporary_is depth inside) (sets r _ s.flags s)))
+
+pub slot_is_kept : {stack depth : ℕ} {may_change : Register → Bool} {s t : Core}
+    → Changed stack (depth + 1) may_change s t
+    → 8 * depth + 8 ≤ stack
+    → read 8 (slot stack depth) t.bytes ≡ read 8 (slot stack depth) s.bytes
+slot_is_kept {stack} {depth} {s} {t} changed inside =
+    load_cong 8 _ _ s.bytes t.bytes
+      λ i _. ap (◌% 256) (changed.bytes (slot stack depth + i) (omega only inside))
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  -- Computes a word, and keeps it in a temporary.
+  pub saves : {chain : Bool} {n : ℕ} (code : Target)
+      → Computes goal station bytes chain n code
+      → (depth from : ℕ) (s : Core) → At linked.text (code Rax depth ++ spill depth) from
+      → IsAt station.frame station.stack bytes s
+      → Runs goal {w = w} (code Rax depth ++ spill depth) from s λ t.
+        (8 * depth + 8 ≤ temporary_bytes)
+        × (read 8 (slot station.stack depth) t.bytes ≡ n)
+        × Changed station.stack depth is_working s t
+  saves {chain} code computes depth from s placed at rest =
+      computes Rax depth from s (inl refl) (first_of placed) at λ t (has, changed).
+        let still = still_at at (changed_is_kept chain Rax refl changed) in
+        spills goal station still.stack_pointer depth (rest_of placed) λ u (inside, holds, last).
+          same_address (past-join _ _ from) (
+            rest u (inside, holds ∙ has,
+              changed_then (λ r is_kept. (changes_only_working chain Rax r refl is_kept, refl))
+                (omega only) changed last))
+
+  pub operands_run : {first_is_chain : Bool} {a b : ℕ} (first second : Target) (chain : Bool)
+      → Computes goal station bytes first_is_chain a first
+      → Computes goal station bytes chain b second
+      → (depth from : ℕ) (s : Core) → At linked.text (operands first second chain depth) from
+      → IsAt station.frame station.stack bytes s
+      → Runs goal {w = w} (operands first second chain depth) from s λ t.
+        (t.register Rax ≡ a) × (t.register Rcx ≡ b) × Changed station.stack depth is_working s t
+  unfolding operands
+  operands_run {first_is_chain} _ _ true one two depth from s placed at rest =
+      one Rax depth from s (inl refl) (first_of placed) at λ t (has, changed).
+        two Rcx depth _ t (inr (refl, refl)) (rest_of placed)
+          (still_at at (changed_is_kept first_is_chain Rax refl changed))
+          λ u (holds, last). same_address (past-join _ _ from) (
+            rest u (last.registers Rax refl ∙ has, holds,
+              changed_then
+                (λ r is_kept. (changes_only_working first_is_chain Rax r refl is_kept,
+                  changes_only_working true Rcx r refl is_kept))
+                (omega only) changed last))
+  operands_run {first_is_chain} first second false one two depth from s placed at rest =
+      saves second two depth from s (first_of placed) at λ t (inside, holds, changed).
+        let later = rest_of placed in
+        let still = still_at at (working_is_kept changed) in
+        one Rax (depth + 1) _ t (inl refl) (first_of later) still λ u (has, next).
+          let there = still_at still (changed_is_kept first_is_chain Rax refl next) in
+          reloads goal station there.stack_pointer Rcx depth (rest_of later) inside λ v last.
+            same_address (past-join _ _ from ∙ past-join _ _ _) (
+              rest v (last.others Rax refl ∙ has,
+                last.has ∙ slot_is_kept next (omega only (inside, station.has_room)) ∙ holds,
+                changed_then (λ r is_kept. (is_kept, register_is_working Rcx r refl is_kept))
+                  (omega only)
+                  (changed_then
+                    (λ r is_kept. (is_kept, changes_only_working first_is_chain Rax r refl is_kept))
+                    (omega only) changed next)
+                  (by_setting {depth = depth} last)))

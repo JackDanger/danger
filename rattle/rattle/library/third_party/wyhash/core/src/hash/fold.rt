@@ -1,0 +1,197 @@
+// Modified by Anthropic, 2026-12-14
+
+//! A fast hasher that isn't cryptographic. Its seed is fixed, so whoever picks the keys can make them collide.
+//!
+//! It multiplies 16 bytes at a time to 128 bits, and joins the halves by xor.
+//! This is adapted from `FoldHasher` in the earlier Rattle's core, and gives the same hashes.
+
+use crate::hash::{Hash, Hasher};
+use crate::intrinsics::{carrying_mul_add, truncating_cast, wrapping_add};
+use crate::marker::Model;
+use crate::slice::are_bytes;
+use crate::slice::loading::load_u64;
+
+const SEED: u64 = 0x243f_6a88_85a3_08d3;
+const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[derive(Clone, Copy)]
+pub struct FoldHasher {
+    state: u64,
+}
+
+impl Model for FoldHasher {
+    ghost Value = { ℕ };
+    ghost FoldHasher = { λ state. state };
+}
+
+/// The hash of one value, from a new hasher.
+pub fn hash_one<T: Hash>(value: &T) -> u64
+    ensures { result ≡ (T-Hash.hash value.now specs.hash.seed).word }
+{
+    let mut hasher = FoldHasher { state: SEED };
+    T::hash(value, &mut hasher);
+    hasher.state
+}
+
+impl FoldHasher {
+    #[inline]
+    pub(crate) fn seeded() -> FoldHasher {
+        FoldHasher { state: SEED }
+    }
+
+    /// Takes in `len` bytes, which `read_short` reads as `word`.
+    #[inline]
+    pub(crate) fn mix(&mut self, word: u64, len: u64)
+        ensures { self.new ≡ specs.hash.mix word len self.old }
+    {
+        self.state = folded_multiply(self.state ^ word, MULTIPLIER ^ len << 1);
+    }
+
+    /// Takes in 16 bytes.
+    #[inline]
+    pub(crate) fn mix_two(&mut self, first: u64, second: u64)
+        ensures { self.new ≡ specs.hash.mix_two first second self.old }
+    {
+        self.state = folded_multiply(first ^ wrapping_add(self.state, 16), second ^ MULTIPLIER);
+    }
+
+    #[inline]
+    pub(crate) fn mix_bytes(&mut self, bytes: &[u8])
+        ensures { self.new ≡ specs.hash.write bytes.now self.old }
+    {
+        let len = bytes.len();
+        if len <= 8 {
+            self.mix(read_short(bytes), len as u64);
+            return;
+        }
+
+        let mut state = wrapping_add(self.state, len as u64);
+        let mut at = 0;
+        while len - at > 16 {
+            at += 16;
+            state = folded_multiply(read_u64(bytes, at - 8) ^ state, read_u64(bytes, at) ^ MULTIPLIER);
+        }
+        let first = if len < 16 { 8 } else { len - 8 };
+        self.state = folded_multiply(read_u64(bytes, first) ^ state, read_u64(bytes, len) ^ MULTIPLIER);
+    }
+}
+
+impl Default for FoldHasher {
+    ghost is_default = { specs.hash.IsSeed };
+
+    #[inline]
+    fn default() -> FoldHasher {
+        FoldHasher { state: SEED }
+    }
+}
+
+impl Hasher for FoldHasher {
+    ghost state = { specs.hash.folding };
+    ghost digest = { specs.hash.its_word };
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.mix_bytes(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64 * 0x1_0101, 1);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(i as u64 | i as u64 >> 8 << 16, 2);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64, 4);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i, 8);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.mix_two(truncating_cast(i), truncating_cast(i >> 64));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+#[inline]
+fn folded_multiply(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.hash.folded a b }
+{
+    let (low, high): (u64, u64) = carrying_mul_add(a, b, 0, 0);
+    low ^ high
+}
+
+#[inline]
+fn read_u32(bytes: &[u8], end: usize) -> u64
+    requires { (4 ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.hash.read_u32 bytes.now end }
+{
+    bytes[end - 4] as u64
+        | (bytes[end - 3] as u64) << 8
+        | (bytes[end - 2] as u64) << 16
+        | (bytes[end - 1] as u64) << 24
+}
+
+/// The eight bytes before `end`, the lowest first.
+#[inline(always)]
+pub(crate) fn read_u64(bytes: &[u8], end: usize) -> u64
+    requires { (8 ≤ end) × (end ≤ length bytes.now) }
+    ensures is { result ≡ specs.hash.read_u64 bytes.now end }
+    ensures are_bytes { (i : ℕ) → end - 8 ≤ i → i < end → specs.hash.get_or bytes.now i 0 < 256 }
+{
+    are_bytes(bytes);
+    let (word, order) = load_u64(bytes, end);
+    if order == 1 {
+        return word;
+    }
+    gather_u64(bytes, end)
+}
+
+/// For a machine that has the highest byte first.
+#[cold]
+#[inline(never)]
+fn gather_u64(bytes: &[u8], end: usize) -> u64
+    requires { (8 ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.hash.read_u64 bytes.now end }
+{
+    bytes[end - 8] as u64
+        | (bytes[end - 7] as u64) << 8
+        | (bytes[end - 6] as u64) << 16
+        | (bytes[end - 5] as u64) << 24
+        | (bytes[end - 4] as u64) << 32
+        | (bytes[end - 3] as u64) << 40
+        | (bytes[end - 2] as u64) << 48
+        | (bytes[end - 1] as u64) << 56
+}
+
+/// Up to 8 bytes as one number.
+fn read_short(bytes: &[u8]) -> u64
+    requires { length bytes.now ≤ 8 }
+    ensures { result ≡ specs.hash.read_short bytes.now }
+{
+    let len = bytes.len();
+    if len >= 4 {
+        read_u32(bytes, 4) | read_u32(bytes, len) << (8 * (len - 4))
+    } else if len > 0 {
+        bytes[0] as u64 | (bytes[len >> 1] as u64) << 8 | (bytes[len - 1] as u64) << 16
+    } else {
+        0
+    }
+}

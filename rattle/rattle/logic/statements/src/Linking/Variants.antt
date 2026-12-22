@@ -1,0 +1,288 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The check of a type, in a form that is quick to evaluate for an enum with many variants.
+-- The layout's own definition compares every pair of tags, and indexes its lists from the start.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use capped_layout, extent_of, is_supported, layout_of, shape_from
+from RattleLanguage.Layout.Rules use
+    Arrangement, Case, Extent, Plan, Slot, best_plan, capped, case_of, cases_from, has_no_values,
+    overlaid_plan, place_in_order, with_payloads_after, with_tag_in_front
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use is_number, tags_differ
+from RattleLanguage.Options use all, any, bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    IntTy, Repr, TypeDefinition, TypeId, bool, c_payloads, overlaid, rust, u32, u64
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use width
+from RattleTypeCheck.Headers use Headers
+from RattleTypeCheck.Items use type_ok, within
+from RattleTypeCheck.Kinds use checked_type
+from RattleTypeCheck.OpenTerms use Open, holds_of, scalar
+from RattleTypeCheck.Scalars use on_target
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Whether tags differ
+
+abbrev pub rise_from : (least : ℕ) → List (Option ℕ) → Bool
+rise_from _ [] = true
+rise_from least (none ∷ rest) = rise_from least rest
+rise_from least (some n ∷ rest) = leb least n && rise_from (n + 1) rest
+
+abbrev pub keep_if : Bool → ℕ → List (Option ℕ) → List (Option ℕ)
+keep_if true n rest = some n ∷ rest
+keep_if false _ rest = rest
+
+abbrev pub those : (ℕ → Bool) → List (Option ℕ) → List (Option ℕ)
+those _ [] = []
+those test (none ∷ rest) = those test rest
+those test (some n ∷ rest) = keep_if (test n) n (those test rest)
+
+-- Unlike `||`, it evaluates the second only if it has to.
+abbrev pub or_else : Bool → (Unit {0} → Bool) → Bool
+or_else true _ = true
+or_else false second = second tt
+
+-- Tags that don't rise are split by one bit at a time, the lowest first.
+abbrev pub surely_differ : (bits unit : ℕ) → List (Option ℕ) → Bool
+surely_differ zero _ tags = rise_from 0 tags
+surely_differ (suc bits) unit tags =
+    let is_clear = λ (n : ℕ). eqb (n / unit % 2) 0 in
+    or_else (rise_from 0 tags) λ _.
+      surely_differ bits (unit * 2) (those is_clear tags)
+      && surely_differ bits (unit * 2) (those (λ n. not (is_clear n)) tags)
+
+none_is_below : (n least : ℕ) (tags : List (Option ℕ))
+    → n < least
+    → rise_from least tags ≡ true
+    → any (is_number n) tags ≡ false
+none_is_below _ _ [] _ _ = refl
+none_is_below n least (none ∷ rest) low rises = none_is_below n least rest low rises
+none_is_below n least (some m ∷ rest) low rises =
+    let both : (leb least m && rise_from (m + 1) rest) ≡ true = rises in
+    let later = none_is_below n (m + 1) rest (grind_qf only (low, both)) (grind_qf only both) in
+    let shown : (eqb m n || any (is_number n) rest) ≡ false = grind_qf only (low, both, later) in
+    shown
+
+rising_differ :
+    (least : ℕ) (tags : List (Option ℕ)) → rise_from least tags ≡ true → tags_differ tags ≡ true
+rising_differ _ [] _ = refl
+rising_differ least (none ∷ rest) rises = rising_differ least rest rises
+rising_differ least (some n ∷ rest) rises =
+    let both : (leb least n && rise_from (n + 1) rest) ≡ true = rises in
+    let later : rise_from (n + 1) rest ≡ true = grind_qf only both in
+    λ i. not (none_is_below n (n + 1) rest omega later i) && rising_differ (n + 1) rest later i
+
+stays_among : (test : ℕ → Bool) (n : ℕ) (tags : List (Option ℕ))
+    → test n ≡ true
+    → any (is_number n) (those test tags) ≡ any (is_number n) tags
+stays_among _ _ [] _ = refl
+stays_among test n (none ∷ rest) passes = stays_among test n rest passes
+stays_among test n (some m ∷ rest) passes =
+    let later = stays_among test n rest passes in
+    let by : (kept : Bool)
+        → test m ≡ kept
+        → any (is_number n) (keep_if kept m (those test rest))
+          ≡ (eqb m n || any (is_number n) rest) =
+      elim [
+        | true ↦ λ _ i. eqb m n || later i
+        | false ↦ λ fails. grind_qf only (passes, fails, later)
+      ] in
+    by (test m) refl
+
+halves_differ : (test : ℕ → Bool) (tags : List (Option ℕ))
+    → tags_differ (those test tags) ≡ true
+    → tags_differ (those (λ n. not (test n)) tags) ≡ true
+    → tags_differ tags ≡ true
+halves_differ _ [] _ _ = refl
+halves_differ test (none ∷ rest) some_do others_do = halves_differ test rest some_do others_do
+halves_differ test (some n ∷ rest) some_do others_do =
+    let fails = λ (m : ℕ). not (test m) in
+    let later = halves_differ test rest in
+    let with_it =
+      λ (its : ℕ → Bool) (passes : its n ≡ true)
+          (differ : (not (any (is_number n) (those its rest)) && tags_differ (those its rest))
+            ≡ true)
+          (then : tags_differ (those its rest) ≡ true → tags_differ rest ≡ true).
+        let same = stays_among its n rest passes in
+        let others = then (grind_qf only differ) in
+        let shown : (not (any (is_number n) rest) && tags_differ rest) ≡ true =
+          grind_qf only (same, differ, others) in
+        shown in
+    let by : (kept : Bool)
+        → test n ≡ kept
+        → tags_differ (keep_if kept n (those test rest)) ≡ true
+        → tags_differ (keep_if (not kept) n (those fails rest)) ≡ true
+        → tags_differ (some n ∷ rest) ≡ true =
+      elim [
+        | true ↦ λ is left right. with_it test is left λ own. later own right
+        | false ↦ λ is left right. with_it fails (ap not is) right (later left)
+      ] in
+    by (test n) refl some_do others_do
+
+surely : (bits unit : ℕ) (tags : List (Option ℕ))
+    → surely_differ bits unit tags ≡ true
+    → tags_differ tags ≡ true
+surely zero _ tags = rising_differ 0 tags
+surely (suc bits) unit tags =
+    let is_clear = λ (n : ℕ). eqb (n / unit % 2) 0 in
+    let left = those is_clear tags in
+    let right = those (λ n. not (is_clear n)) tags in
+    let of_left = surely bits (unit * 2) left in
+    let of_right = surely bits (unit * 2) right in
+    let by : (rises : Bool)
+        → rise_from 0 tags ≡ rises
+        → or_else rises
+            (λ _. surely_differ bits (unit * 2) left && surely_differ bits (unit * 2) right)
+          ≡ true
+        → tags_differ tags ≡ true =
+      elim [
+        | true ↦ λ rises _. rising_differ 0 tags rises
+        | false ↦
+            λ _
+                (both : (surely_differ bits (unit * 2) left && surely_differ bits (unit * 2) right)
+                  ≡ true).
+              halves_differ is_clear tags (of_left (grind_qf only both))
+                (of_right (grind_qf only both))
+      ] in
+    by (rise_from 0 tags) refl
+
+abbrev pub quickly_differ : List (Option ℕ) → Bool
+quickly_differ tags = or_else (surely_differ 64 1 tags) λ _. tags_differ tags
+
+differ_alike : (tags : List (Option ℕ)) → quickly_differ tags ≡ tags_differ tags
+differ_alike tags =
+    let by : (sure : Bool)
+        → surely_differ 64 1 tags ≡ sure
+        → or_else sure (λ _. tags_differ tags) ≡ tags_differ tags =
+      elim [ true ↦ λ is. sym (surely 64 1 tags is) | false ↦ λ _. refl ] in
+    by (surely_differ 64 1 tags) refl
+
+-- ---- The variants, with the lists in their `repr` read in one pass
+
+abbrev pub skipping : ℕ → Repr → Repr
+skipping count repr = record repr {
+  orders = drop count repr.orders;
+  discriminants = drop count repr.discriminants;
+}
+
+abbrev pub cases_along : Repr → (index : ℕ) → List (List Extent) → List Case
+cases_along _ _ [] = []
+cases_along repr index (first ∷ rest) =
+    record (case_of repr 0 first) {
+      index = index;
+      discriminant = get_or repr.discriminants 0 (pos index);
+    }
+    ∷ cases_along (skipping 1 repr) (index + 1) rest
+
+first_left : {A : Type 0} (count : ℕ) (items : List A) (otherwise : A)
+    → get_or (drop count items) 0 otherwise ≡ get_or items count otherwise
+first_left zero _ _ = refl
+first_left (suc _) [] _ = refl
+first_left (suc count) (_ ∷ rest) otherwise = first_left count rest otherwise
+
+one_more :
+    {A : Type 0} (count : ℕ) (items : List A) → drop 1 (drop count items) ≡ drop (suc count) items
+one_more zero _ = refl
+one_more (suc _) [] = refl
+one_more (suc count) (_ ∷ rest) = one_more count rest
+
+cases_alike : (repr : Repr) (index : ℕ) (variants : List (List Extent))
+    → cases_along (skipping index repr) index variants ≡ cases_from repr index variants
+cases_alike _ _ [] = refl
+cases_alike repr index (first ∷ rest) =
+    let counted : suc index ≡ index + 1 = omega in
+    let next : skipping 1 (skipping index repr) ≡ skipping (suc index) repr = λ i. record repr {
+      orders = one_more index repr.orders i;
+      discriminants = one_more index repr.discriminants i;
+    } in
+    let later =
+      ap (λ it. cases_along it (index + 1) rest) (next ∙ λ i. skipping (counted i) repr)
+      ∙ cases_alike repr (index + 1) rest in
+    λ i.
+      record (case_of (record repr { orders = [ first_left index repr.orders [] i ] }) 0 first) {
+        index = index;
+        discriminant = first_left index repr.discriminants (pos index) i;
+      }
+      ∷ later i
+
+-- ---- The check, with those two parts left open
+
+abbrev pub arrangement_with : Target → Repr → List Case → Arrangement
+arrangement_with target repr cases =
+    let tag_size = λ (ty : IntTy). width ty / 8 in
+    let plan : Plan = elim repr.form [
+      | rust ↦ elim repr.tag [
+        | some ty ↦ with_tag_in_front target cases (tag_size ty)
+        | none ↦ best_plan target cases
+      ]
+      | c_payloads ↦ elim repr.tag [
+        | some ty ↦ with_payloads_after target cases (tag_size ty)
+        | none ↦ with_payloads_after target cases 4
+      ]
+      | overlaid ↦ overlaid_plan target cases
+    ] in
+    let offsets = λ (case : Case).
+      map (λ (field : Slot). field.offset)
+        (place_in_order case.order (plan.start case) case.extents) in
+    record {
+      extent = record {
+        size = plan.size;
+        align = plan.align;
+        inhabited = elim repr.form [
+          | overlaid ↦ true
+          | _ ↦ not (all has_no_values cases)
+        ];
+        niche = plan.niche;
+      };
+      offsets = map offsets cases;
+      tag = plan.tag;
+      tags = map plan.tag_of cases;
+      untagged = plan.untagged;
+    }
+
+mod _ (declarations : Declarations) (headers : Headers) where
+  abbrev pub type_ok_by :
+      (differ : List (Option ℕ) → Bool) (cases : Repr → List (List Extent) → List Case)
+      → TypeId
+      → TypeDefinition
+      → Bool
+  type_ok_by differ cases id it =
+      within declarations headers it.generics (headers.type_kinds id) λ site terms.
+        leb (length it.variants) (2 ^ width u32)
+        && holds_of (traverse (traverse (checked_type site terms)) it.variants) λ variants.
+          let stand_in : Open → Concrete = elim [
+            | scalar ty ↦ Concrete.scalar (on_target declarations.target ty)
+            | _ ↦ Concrete.scalar bool
+          ] in
+          let types = map (map stand_in) variants in
+          let arranged = λ (repr : Repr) (layouts : List (List Layout)).
+            let shape =
+              shape_from
+                (arrangement_with declarations.target repr
+                  (cases repr (map (map (capped repr.pack)) (map (map extent_of) layouts))))
+                (map (map (capped_layout repr.pack)) layouts) in
+            only_if (differ shape.tags && is_supported declarations.target repr types shape)
+              shape in
+          all
+            (λ (repr : Repr).
+              is_some (bind (traverse (traverse (layout_of declarations)) types) (arranged repr)))
+            [ it.repr, record it.repr { tag = some u64; valid = none; pack = none; form = rust } ]
+
+  abbrev pub quick_type_ok : TypeId → TypeDefinition → Bool
+  quick_type_ok = type_ok_by quickly_differ λ repr. cases_along repr 0
+
+  pub checks_alike :
+      (id : TypeId) (it : TypeDefinition) → quick_type_ok id it ≡ type_ok declarations headers id it
+  checks_alike id it i =
+      type_ok_by (λ tags. differ_alike tags i) (λ repr variants. cases_alike repr 0 variants i) id
+        it

@@ -1,0 +1,180 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a semaphore's word means. It keeps `Kept n` while its holders' weights add up to n.
+--
+-- Each holder promises a wake-up, as a lock's does. The demander sleeps on the first holder that it saw.
+mod Count {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.os.specs.Lock.Promising use fdue, fpromised, fwhen, level_or_zero
+from Rattle.os.specs.Lock.Whole use Hold, first_turn
+from Rattle.os.specs.Lock.Word use Word, turn_debt
+from Rattle.os.specs.Lock.WordAtRest use fkey, funless_open, share_at
+from Rattle.os.specs.Semaphore.Numbers {𝓁} use Carried, Writes, fnumbers
+from RattleAssertions.Shares use Share, half, whole
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Atom {𝓁} use has_cells, has_credit, has_place, is_never_woken
+from RattleOwnership.Formula {𝓁} use
+    Formula, fatom, fatomic, feither, fincluded, ftrue, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, nil, number, pair
+from RattleOwnership.Values use int_type
+from RattleOwnership.Word {𝓁} use fseen
+from RattleTriples.Obligations use Obligation
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Count : Type 0 where
+  pub word : Word
+  -- A share of this is pledged for the mark, so a word that isn't shared has no mark.
+  pub key : ℕ
+  -- The weight of the guards that were leaked before this sharing began, and their promise's credits.
+  pub lost : ℕ
+  pub credits : ℕ
+
+abbrev pub the_mark : ℕ
+the_mark = 2147483648
+
+-- ---- The holders
+
+-- A holder's promise, and one less than its weight.
+abbrev pub Entry : Type 0
+Entry = Hold × ℕ
+
+-- Everyone who has entered, earliest first. Those who have left are `none`.
+abbrev pub Roll : Type 0
+Roll = List (Option Entry)
+
+abbrev pub weight_of : Option Entry → ℕ
+weight_of none = 0
+weight_of (some e) = suc e.1
+
+abbrev pub total_of : Roll → ℕ
+total_of [] = 0
+total_of (x ∷ rest) = weight_of x + total_of rest
+
+abbrev pub first_of : Roll → Option Hold
+first_of [] = none
+first_of (none ∷ rest) = first_of rest
+first_of (some e ∷ _) = some e.0
+
+abbrev pub hold_model : Hold → Model
+hold_model h = pair (number h.0) (number h.1)
+
+abbrev pub entry_model : Entry → Model
+entry_model e = pair (hold_model e.0) (number e.1)
+
+abbrev pub hold_debt : Count → Hold → Obligation
+hold_debt w h = turn_debt w.word (first_turn h)
+
+abbrev pub fline : Count → (i : ℕ) → Share → Model → Formula
+fline w i q m = fatom (has_cells w.word.holder λ j _. cond (eqb j i) (some (q, m)) none)
+
+abbrev pub fblank_from : Count → (i : ℕ) → Formula
+fblank_from w i = fatom (has_cells w.word.holder λ j _. cond (leb i j) (some (whole, nil)) none)
+
+-- A holder has half of its line of the roll.
+abbrev pub fentered : Count → Entry → Formula
+fentered w e = fsome ℕ λ i. fline w i (half whole) (entry_model e)
+
+abbrev pub fbound : Count → Hold → (is_awaited : Bool) → Formula
+fbound w h b =
+    fpromised w.word.level (hold_debt w h) b
+    ⋆ cond b ftrue (fwhen w.word.level (fatom (has_credit h.1)))
+
+abbrev pub fentry : Count → (is_awaited : Bool) → Option Entry → (i : ℕ) → Formula
+fentry w _ none i = fsome Model (fline w i whole)
+fentry w b (some e) i = fline w i (half whole) (entry_model e) ⋆ fbound w e.0 b
+
+abbrev pub froll : Count → (is_awaited : Bool) → Roll → (i : ℕ) → Formula
+froll w _ [] i = fblank_from w i
+froll w b (x ∷ rest) i = fentry w b x i ⋆ froll w b rest (suc i)
+
+-- This can be copied.
+abbrev pub fforsaken : Count → Formula
+fforsaken w =
+    fwhen (cond (eqb w.lost 0) none w.word.level)
+      (fatom (is_never_woken (level_or_zero w.word.level) w.credits))
+
+-- ---- The demander
+
+-- What it last saw. It watches nobody if only leaked guards were left.
+pub record Demand : Type 0 where
+  pub is_waiting : Bool
+  pub ticket : ℕ
+  pub count : ℕ
+  pub watched : Option Hold
+
+abbrev pub watched_model : Option Hold → Model
+watched_model none = number 0
+watched_model (some h) = hold_model h
+
+abbrev pub demand_model : Option Demand → Model
+demand_model none = number 0
+demand_model (some d) =
+    pair (pair (number (cond d.is_waiting 1 0)) (number d.ticket))
+      (pair (number d.count) (watched_model d.watched))
+
+abbrev pub fdemander : Count → Option Demand → Formula
+fdemander w d = fvariable w.word.claimer (half whole) (demand_model d)
+
+abbrev pub are_awaited : Option Demand → Bool
+are_awaited none = false
+are_awaited (some d) = d.is_waiting
+
+-- Every write from that access on is below the bound.
+abbrev pub BelowSince : (bound access : ℕ) → Writes → Type 0
+BelowSince _ _ [] = ⊥
+BelowSince bound access (write ∷ older) =
+    write.0 < bound × ((write.1 ≡ access) ⊎ BelowSince bound access older)
+
+-- The holder that it saw is still first, or is bound to wake it.
+abbrev pub fwatched : Count → Demand → (earliest : Option Hold) → Writes → Formula
+fwatched w d earliest writes = feither (ftruth (d.watched ≡ earliest)) (
+    fsome
+      ((h : Hold) × (since : ℕ) × (some h ≡ d.watched) × BelowSince (d.count + the_mark) since writes)
+      λ z. fdue w.word.level (hold_debt w z.0) (eqb z.1))
+
+abbrev pub fmarked : Count → Option Demand → Roll → (t : ℕ) → Writes → Formula
+fmarked w none roll t _ = ftruth (t ≡ total_of roll + w.lost)
+fmarked w (some d) roll t writes =
+    let n = total_of roll + w.lost in
+    fgiven ((t ≡ n + the_mark) × n ≤ d.count)
+      (fkey w.key (share_at d.ticket) ⋆ fwatched w d (first_of roll) writes)
+
+-- ---- The word
+
+abbrev pub fcounting : Count → (Kept : ℕ → Formula) → Carried
+fcounting w Kept t access older =
+    fsome ((roll : Roll) × Option Demand × total_of roll + w.lost < the_mark) λ z.
+      fdemander w z.1
+      ⋆ fmarked w z.1 z.0 t ((t, access) ∷ older)
+      ⋆ froll w (are_awaited z.1) z.0 0
+      ⋆ Kept (total_of z.0 + w.lost)
+
+mod _ ⦃D : Declarations⦄ (w : Count) (Kept : ℕ → Formula) where
+  abbrev pub fexact_count : Formula
+  fexact_count =
+      fseen w.word.start
+      ⋆ fatomic w.word.lifetime (fnumbers w.word.pointer w.word.start (fcounting w Kept))
+
+  -- The word is shared for κ or longer. This can be copied.
+  abbrev pub fshared_count : Lifetime → Formula
+  fshared_count κ = fincluded κ w.word.lifetime ⋆ fexact_count ⋆ fforsaken w
+
+-- What the owner of a word that isn't shared has.
+abbrev pub fcount_at_rest : (level : Option ℕ) → Value → Formula
+fcount_at_rest level v =
+    fsome ((n : ℕ) × (a_u32 n ≡ v) × n < the_mark) λ z. funless_open level (eqb z.0 0)
+
+abbrev pub fcount_place : ⦃D : Declarations⦄ (level : Option ℕ) → Pointer → Formula
+fcount_place level p =
+    fsome Value λ v. fatom (has_place (int_type u32) whole p v) ⋆ fcount_at_rest level v

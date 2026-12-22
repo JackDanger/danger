@@ -1,0 +1,372 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a recipe lies in an executable, with units of either size.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Bytes use Range, end_of, overlap, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Rules use fits_in
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    FunctionId, ImplConstant, StaticId, Ty, TypeDefinition, TypeId, const_parameter, isize, usize
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, a_const, instance_of, no_args, scalar
+from RattleLanguage.Value use width
+from RattleTables.Executable use Executable, IsPlaced, number_at
+from RattleTables.Format use
+    apply_step, apply_witness_step, argument_count_unit, argument_operand, argument_step,
+    array_head, built_in_step, code_slot, code_unit, const_head, constant_head, constant_step,
+    end_step, field_steps_unit, field_type_step, first_address, first_argument, first_constant,
+    first_power, impl_header, impl_kind, info_at, lay_out_step, layout_slots, maybe_uninit_head,
+    method_step, no_layout, number_step, offset_step, part_step, plain_kind, register_operand,
+    scalar_words, simd_head, slot_operand, steps_unit, type_header, type_kind, valid_unit,
+    variant_count_unit, vtable_step, with_code_step, table_unit, zero_const
+from RattleTables.Metadata use HasLayout, discriminant_word, first_field
+from RattleTables.Recipe use IsRecipeOf, MethodRow, Recipe, Row, kind_of, of_code, of_impl, of_type
+from RattleTables.Requests use FieldPath
+from RattleTables.Steps use
+    Action, Source, Step, a_plain_type, a_scalar, applying, applying_with_code, applying_witness,
+    assigns, finding_field, finding_offset, from_argument, from_register, from_slot, lays_out,
+    making_array, making_const, making_maybe_uninit, making_simd, making_vtable, scalars,
+    taking_argument, taking_constant, taking_method, taking_part
+from RattleTables.Table use
+    Item, Table, descriptor, function_item, globals, impl_item, slot_at, type_item, value_table,
+    word_at
+from native.Bool use all_below, eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Entry : Type 0 where
+  a_unit : ℕ → Entry
+  an_operand : Source → Entry
+  -- These take four units.
+  to_recipe : Item → Entry
+  to_code : FunctionId → Entry
+  to_static : StaticId → Entry
+
+abbrev pub number_entries : ℕ → List Entry
+number_entries n = map a_unit [ n % 2 ^ 16, n / 2 ^ 16 % 2 ^ 16, n / 2 ^ 32 % 2 ^ 16, n / 2 ^ 48 ]
+
+abbrev pub path_entries : FieldPath → List Entry
+path_entries [] = []
+path_entries (first ∷ rest) = a_unit first.0 ∷ a_unit first.1 ∷ path_entries rest
+
+mod _ (destination : Entry) where
+  abbrev pub with_items : (opcode : ℕ) (subject items : List Entry) → List Entry
+  with_items opcode subject items =
+      a_unit (opcode + 16 * length items) ∷ destination ∷ subject ++ items
+
+  abbrev pub action_entries : Action → List Entry
+  action_entries (applying item sources) =
+      a_unit (apply_step + 16 * (2 + length sources))
+      ∷ destination
+      ∷ to_recipe item
+      ∷ map an_operand sources
+  action_entries (applying_witness witness more) =
+      with_items apply_witness_step [ an_operand witness, a_unit 0 ] (map an_operand more)
+  action_entries (making_array element count) =
+      with_items built_in_step [ a_unit array_head, a_unit 0 ]
+        [ an_operand element, an_operand count ]
+  action_entries (making_simd lane count) =
+      with_items built_in_step [ a_unit simd_head, a_unit 0 ] [ an_operand lane, an_operand count ]
+  action_entries (making_maybe_uninit inner) =
+      with_items built_in_step [ a_unit maybe_uninit_head, a_unit 0 ] [ an_operand inner ]
+  action_entries (making_const n) = with_items number_step [ a_unit 0, a_unit 0 ] (number_entries n)
+  action_entries (taking_part witness index) =
+      with_items part_step [ an_operand witness, a_unit index ] []
+  action_entries (taking_argument table index) =
+      with_items argument_step [ an_operand table, a_unit index ] []
+  action_entries (taking_method witness index more) =
+      with_items method_step [ an_operand witness, a_unit index ] (map an_operand more)
+  action_entries (taking_constant witness index) =
+      with_items constant_step [ an_operand witness, a_unit index ] []
+  action_entries (making_vtable witness) =
+      with_items vtable_step [ an_operand witness, a_unit 0 ] []
+  action_entries (finding_offset ty path) =
+      with_items offset_step [ an_operand ty, a_unit 0 ] (path_entries path)
+  action_entries (finding_field ty path) =
+      with_items field_type_step [ an_operand ty, a_unit 0 ] (path_entries path)
+  action_entries (applying_with_code id copy sources) =
+      a_unit (with_code_step + 16 * (6 + length sources))
+      ∷ destination
+      ∷ to_recipe (function_item id)
+      ∷ to_code copy
+      ∷ map an_operand sources
+
+abbrev pub step_entries : Step → List Entry
+step_entries (assigns destination action) = action_entries (an_operand destination) action
+step_entries (lays_out sources) =
+    with_items (a_unit 0) lay_out_step [ a_unit 0, a_unit 0 ] (map an_operand sources)
+
+abbrev pub constant_entries : ImplConstant → List Entry
+constant_entries (ImplConstant.in_static id) = [ a_unit 0, to_static id ]
+constant_entries (ImplConstant.forwarded parameter _ index) = map a_unit [ 1, parameter, index ]
+constant_entries (const_parameter parameter) = map a_unit [ 2, parameter, 0 ]
+
+abbrev pub numbers_below : ℕ → List ℕ
+numbers_below zero = []
+numbers_below (suc count) = numbers_below count ++ [ count ]
+
+abbrev pub has_discriminants : TypeDefinition → Bool
+has_discriminants it =
+    not (all_below (length it.variants) λ variant. eqb (discriminant_word it.repr variant) variant)
+
+-- The size of a struct's only field, if that is an integer.
+abbrev pub integer_size : (variants : List (List Ty)) → ℕ
+integer_size [ [ Ty.int ty ] ] = width ty / 8
+integer_size [ [ usize ] ] = 8
+integer_size [ [ isize ] ] = 8
+integer_size _ = 0
+
+abbrev pub past : (address units : ℕ) → ℕ
+past address units = address + 2 * units
+
+mod _ (executable : Executable) where
+  abbrev pub HasUnit : (address n : ℕ) → Type 0
+  HasUnit address n = number_at executable 2 address ≡ some n
+
+  -- The distance counts from its own start, and wraps.
+  abbrev pub Leads : (address : ℕ) → Option ℕ → Type 0
+  Leads address target =
+      (n : ℕ) × (to : ℕ) × (number_at executable 8 address ≡ some n)
+      × (target ≡ some to)
+      × ((address + n) % 2 ^ 64 ≡ to)
+
+  mod _ (recipe : ℕ) where
+    abbrev pub IsOperand : (n : ℕ) → Source → Type 0
+    IsOperand n (from_argument index) = n ≡ 4 * index + argument_operand
+    IsOperand n (from_slot index) = n ≡ 4 * index + slot_operand
+    IsOperand n (from_register index) = n ≡ 4 * index + register_operand
+    IsOperand n (a_scalar index) = (n ≡ 4 * index + 3) × index < length scalars
+    IsOperand n (a_plain_type id) =
+        (word : ℕ) × (n ≡ 4 * (first_constant + word) + 3)
+        × Leads (past recipe (word * 4)) (executable.recipe_address (type_item id))
+
+    -- These entries are at that address, and `Then` holds of the one after them.
+    abbrev pub Lists : List Entry → (Then : ℕ → Type 0) (address : ℕ) → Type 0
+    Lists [] Then at = Then at
+    Lists (a_unit n ∷ rest) Then at = HasUnit at n × Lists rest Then (past at 1)
+    Lists (an_operand source ∷ rest) Then at =
+        ((n : ℕ) × HasUnit at n × IsOperand n source) × Lists rest Then (past at 1)
+    Lists (to_recipe item ∷ rest) Then at =
+        Leads at (executable.recipe_address item) × Lists rest Then (past at 4)
+    Lists (to_code id ∷ rest) Then at =
+        Leads at (executable.code_address id) × Lists rest Then (past at 4)
+    Lists (to_static id ∷ rest) Then at =
+        Leads at (executable.static_address id) × Lists rest Then (past at 4)
+
+    abbrev pub HasEntries : List Entry → (address : ℕ) → Type 0
+    HasEntries entries = Lists entries λ _. Unit
+
+    abbrev pub HasSteps : List Step → (after : List Entry) (address : ℕ) → Type 0
+    HasSteps [] after at = HasEntries (a_unit end_step ∷ after) at
+    HasSteps (first ∷ rest) after at =
+        ((destination : Source) (n : ℕ) → first ≡ assigns destination (making_const n) → n < 2 ^ 64)
+        × Lists (step_entries first) (λ next. HasSteps rest after next) at
+
+    -- The unit with this index has a position, and `Piece` holds there.
+    abbrev pub HasPiece : (index : ℕ) (Piece : ℕ → Type 0) → Type 0
+    HasPiece index Piece =
+        (position : ℕ) × HasUnit (past recipe index) position
+        × 0 < position
+        × Piece (past recipe position)
+
+    abbrev pub HasRow : (index : ℕ) → Row → Type 0
+    HasRow index row = HasPiece index (HasSteps row.steps [ an_operand row.result ])
+
+    pub record HasCode (kind : ℕ) (it : Recipe) (thunk : Option FunctionId) (row : Option Row)
+        : Type 0 where
+      pub header :
+          HasEntries
+            (map a_unit [ kind, it.argument_count, cond (eqb kind plain_kind) 1 it.word_count ])
+            recipe
+      pub code : elim thunk [
+        | some id ↦ Leads (past recipe code_unit) (
+            cond
+              (eqb kind plain_kind)
+              (bind (executable.descriptor_address id) λ it. some (it - 8))
+              (executable.code_address id))
+        | none ↦ HasEntries (number_entries 0) (past recipe code_unit)
+      ]
+      pub steps : elim row [
+        | some own ↦ HasRow steps_unit own
+        | none ↦ HasUnit (past recipe steps_unit) 0
+      ]
+
+    pub record HasImpl (it : Recipe) (parts : List Row) (methods : List MethodRow)
+        (constants : List ImplConstant) : Type 0 where
+      pub header :
+          HasEntries
+            (map a_unit [ impl_kind, it.argument_count, it.word_count, length parts, length methods,
+              length constants ])
+            recipe
+      pub part : (index : ℕ) (row : Row)
+          → get_elem? parts index ≡ some row
+          → HasRow (impl_header + index) row
+      pub method : (index : ℕ) (row : MethodRow)
+          → get_elem? methods index ≡ some row
+          → HasPiece (impl_header + length parts + index) (
+              HasSteps row.steps
+                (action_entries (a_unit 0) (applying (function_item row.function) row.arguments)))
+      pub constant : (index : ℕ) (own : ImplConstant)
+          → get_elem? constants index ≡ some own
+          → HasEntries
+              (constant_entries own)
+              (past recipe (impl_header + length parts + length methods + 5 * index))
+
+    abbrev pub variant_entries : TypeDefinition → (variant count : ℕ) → List Entry
+    variant_entries it variant count =
+        map a_unit (
+          first_field it.variants variant
+          ∷ count
+          ∷ map (λ position. get_or (get_or it.repr.orders variant []) position position)
+              (numbers_below count))
+        ++ cond (has_discriminants it) (number_entries (discriminant_word it.repr variant)) []
+
+    pub record HasType (it : Recipe) (own : TypeDefinition) (shared : List Step) (fields : List Row)
+        : Type 0 where
+      pub header : HasEntries (map a_unit [ type_kind, it.argument_count, it.word_count ]) recipe
+      pub if_generic : 0 < it.argument_count → HasPiece field_steps_unit (HasSteps shared [])
+      pub repr :
+          (exponent : ℕ) × (2 ^ exponent ≡ own.repr.align)
+          × HasEntries
+              (map a_unit [ length own.variants, length fields,
+                elim own.repr.tag [ some ty ↦ width ty / 8 | none ↦ 0 ], exponent,
+                cond own.hides_niche 1 0 + cond (has_discriminants own) 2 0 ])
+              (past recipe variant_count_unit)
+      pub valid : elim own.repr.valid [
+        | some ends ↦
+            ends.0 < 2 ^ 64
+            × ends.1 < 2 ^ 64
+            × 0 < integer_size own.variants
+            × HasPiece valid_unit (
+                HasEntries (
+                  a_unit (integer_size own.variants) ∷ number_entries ends.0
+                  ++ number_entries ends.1))
+        | none ↦ HasUnit (past recipe valid_unit) 0
+      ]
+      -- So a discriminant's word gives its sign.
+      pub discriminants_fit : fits_in 8 (negsuc 0 ∷ own.repr.discriminants) ≡ true
+      pub variant : (index : ℕ) (types : List Ty)
+          → get_elem? own.variants index ≡ some types
+          → HasPiece (type_header + index) (HasEntries (variant_entries own index (length types)))
+      pub field : (index : ℕ) (row : Row)
+          → get_elem? fields index ≡ some row
+          → let at = type_header + length own.variants + 2 * index in
+            HasPiece at (HasSteps row.steps [])
+            × HasEntries [ an_operand row.result ] (past recipe (at + 1))
+
+    abbrev pub HasRecipe : Recipe → Type 0
+    HasRecipe it = elim it.contents [
+      | of_code kind thunk row ↦ HasCode kind it thunk row
+      | of_impl parts methods constants ↦ HasImpl it parts methods constants
+      | of_type own shared fields ↦ HasType it own shared fields
+    ]
+
+  pub record IsConstantTable (table : ℕ) (ty : Concrete) : Type 0 where
+    pub head : number_at executable 8 table ≡ some constant_head
+    pub layout :
+        HasLayout executable.program.declarations (number_at executable 8) table ty
+        ⊎ ((layout_of executable.program.declarations ty ≡ none)
+            × (number_at executable 8 (slot_at table info_at) ≡ some 0))
+
+  abbrev pub globals_range : (address : ℕ) → Recipe → Range
+  globals_range address it = range address (8 * (it.word_count - 1))
+
+  pub data IsConstantAt (address : ℕ) : Table → Type 0 where
+    is_scalar : (index : ℕ) (ty : Ty)
+        → get_elem? scalars index ≡ some ty
+        → address ≡ word_at executable.built_in_address (scalar_words * index + layout_slots)
+        → IsConstantAt address (value_table (scalar ty))
+    is_zero :
+        address ≡ word_at executable.built_in_address zero_const
+        → IsConstantAt address (value_table (a_const 0))
+    is_plain_type : (id : TypeId) (recipe position : ℕ)
+        → executable.recipe_address (type_item id) ≡ some recipe
+        → HasUnit (past recipe argument_count_unit) 0
+        → HasUnit (past recipe table_unit) position
+        → address ≡ past recipe position
+        → IsConstantAt address (value_table (instance_of id no_args))
+    is_plain_function : (id : FunctionId)
+        → executable.descriptor_address id ≡ some address
+        → IsConstantAt address (descriptor (record { id = id; generic_args = [] }))
+    are_globals : (item : Item)
+        → executable.globals_address item ≡ some address
+        → IsConstantAt address (globals item)
+
+  -- What the runtime assumes of the link.
+  pub record IsLinked : Type 0 where
+    pub is_placed : IsPlaced executable
+    pub cache_fits : (executable.cache.start % 8 ≡ 0) × x86_64.page_size ≤ executable.cache.size
+    pub depth_fits : executable.program.declarations.limits.max_type_depth < 2 ^ 32
+    pub overflow_fits :
+        first_address ≤ executable.overflow_address × executable.overflow_address < 2 ^ 47
+    pub targets_fit : (id address : ℕ)
+        → (executable.code_address id ≡ some address)
+          ⊎ (executable.static_address id ≡ some address)
+        → first_address ≤ address × address < 2 ^ 47
+    pub only_code : (id : ℕ)
+        → (executable.needs (type_item id) ≡ none) × (executable.needs (impl_item id) ≡ none)
+    pub recipe_of : Item → Recipe
+    pub has_recipe : (item : Item) (address : ℕ)
+        → executable.recipe_address item ≡ some address
+        → IsRecipeOf executable item (recipe_of item) × HasRecipe address (recipe_of item)
+    pub recipes_differ : (a b : Item) (address : ℕ)
+        → executable.recipe_address a ≡ some address
+        → executable.recipe_address b ≡ some address
+        → a ≡ b
+    pub has_table : (id : TypeId) (address : ℕ)
+        → executable.recipe_address (type_item id) ≡ some address
+        → (recipe_of (type_item id)).argument_count ≡ 0
+        → HasPiece address table_unit λ table.
+          IsConstantTable table (instance_of id no_args)
+          × address ≤ table
+          × (number_at executable 8 (word_at table 1) ≡ some (table - address))
+    pub has_scalar : (index : ℕ) (ty : Ty)
+        → get_elem? scalars index ≡ some ty
+        → IsConstantTable
+            (word_at executable.built_in_address (scalar_words * index + layout_slots))
+            (scalar ty)
+    pub has_zero :
+        (number_at executable 8 (word_at executable.built_in_address zero_const) ≡ some const_head)
+        × (number_at executable 8
+              (word_at executable.built_in_address (zero_const + first_argument))
+            ≡ some 0)
+    pub has_descriptor : (id : FunctionId) (address : ℕ)
+        → executable.descriptor_address id ≡ some address
+        → (code : ℕ) × (executable.code_address id ≡ some code)
+          × (number_at executable 8 (slot_at address code_slot) ≡ some code)
+          × address < 2 ^ 47
+    pub all_constants : (address : ℕ) (table : Table)
+        → IsConstantAt address table
+        → executable.constant_at address ≡ some table
+    pub only_constants : (address : ℕ) (table : Table)
+        → executable.constant_at address ≡ some table
+        → IsConstantAt address table
+    pub has_no_layout :
+        number_at executable 8 (slot_at (word_at executable.built_in_address no_layout) info_at)
+        ≡ some 0
+    pub has_power : (exponent : ℕ)
+        → exponent < 64
+        → number_at executable 8 (word_at executable.built_in_address (first_power + exponent))
+          ≡ some (2 ^ exponent)
+    pub globals_fit : (item : Item) (address : ℕ)
+        → executable.globals_address item ≡ some address
+        → (is_some (executable.recipe_address item) ≡ true)
+          × (bind (executable.needs item) (λ it. some (kind_of executable item it))
+              ≡ some plain_kind)
+          × 1 < (recipe_of item).word_count
+          × (address % 8 ≡ 0)
+          × executable.shortcut_words.start ≤ address
+          × end_of (globals_range address (recipe_of item)) ≤ end_of executable.shortcut_words
+    pub globals_differ : (a b : Item) (first second : ℕ)
+        → executable.globals_address a ≡ some first
+        → executable.globals_address b ≡ some second
+        → overlap (globals_range first (recipe_of a)) (globals_range second (recipe_of b)) ≡ true
+        → a ≡ b

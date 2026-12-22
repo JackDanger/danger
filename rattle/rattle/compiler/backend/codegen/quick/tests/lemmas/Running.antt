@@ -1,0 +1,203 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running a small program by evaluation.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.flat_ir.specs.Meaning use State, act, meaning, move
+from Rattle.flat_ir.specs.Operators use x86_floats
+from Rattle.flat_ir.specs.Program use IsPlacement, Placement, Program, never
+from Rattle.flat_stages.specs.Stages use Improves
+from Rattle.flat_tests.specs.Lemmas.Placements use hiding_all, places_nothing
+from Rattle.wide_run.specs.Lemmas.Endless use SomeStep, comes_cases
+from Rattle.wide_run.specs.Run use
+    Act, AreWords, Comes, Ends, Explains, IsCallOrReturn, Junk, Mem, call, comes_later, comes_now,
+    ends_later, ends_now, go, grant, ◌⊑◌
+from RattleLemmas.Memory use writable
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub all_hidden : Placement
+all_hidden = hiding_all 1 true
+
+pub no_objects : IsPlacement [] all_hidden
+no_objects = places_nothing 1 true omega
+
+abbrev outside : Mem
+outside = record {
+  space = record {
+    fixed = λ address. ltb address 16;
+    heap = λ _. false;
+    floats = x86_floats;
+    symbol = λ _. 0;
+    rom = λ _. false;
+  };
+  at = λ _. 0;
+  world = record { held = λ _. writable };
+}
+
+abbrev pub memory : Mem
+memory = grant outside 16 1 λ _. 0
+
+abbrev pub words : List ℕ
+words = [ 5, 3 ]
+
+are_words : AreWords words
+are_words zero = omega
+are_words (suc zero) = omega
+are_words (suc (suc _)) = omega
+
+abbrev pub IsNever : Act State → Type 0
+IsNever (call number _ _) = number ≡ never
+IsNever _ = ⊥
+
+abbrev pub IsStop : Act State → Type 0
+IsStop (go _ _) = ⊥
+IsStop _ = Unit
+
+mod _ (program : Program) where
+  abbrev pub start : Junk → State
+  start = (meaning program all_hidden).enter 16 words
+
+  abbrev pub next : State → Mem → Act State
+  next = act program all_hidden
+
+  abbrev pub Reaches : Act State → Mem → State → Mem → Type 0
+  Reaches = Comes (meaning program all_hidden)
+
+  abbrev pub or_onward : Mem → (State → Mem → Act State × Mem) → Act State → Act State × Mem
+  or_onward _ rest (go later after) = rest (later λ _. 0) after
+  or_onward m _ action = (action, m)
+
+  -- With no junk.
+  abbrev pub run : (steps : ℕ) → State → Mem → Act State × Mem
+  run zero s m = (next s m, m)
+  run (suc steps) s m = or_onward m (run steps) (next s m)
+
+  pub runs : (steps : ℕ) (s : State) (m : Mem) → Reaches (run steps s m).0 (run steps s m).1 s m
+  runs zero _ _ = comes_now refl
+  runs (suc steps) s m = by (runs steps) (next s m) refl
+    where
+      by :
+          ((t : State) (n : Mem) → Reaches (run steps t n).0 (run steps t n).1 t n)
+          → (action : Act State) → next s m ≡ action
+          → let it = or_onward m (run steps) action in Reaches it.0 it.1 s m
+      by rest (go later after) went = comes_later later after went (λ _. 0) (rest _ after)
+      by _ _ went = comes_now went
+
+  gives_up : (s : State) (m : Mem) (flag : Bool)
+      → IsNever (next (record s { gives_up = flag }) m)
+        ⊎ (next (record s { gives_up = flag }) m ≡ next (record s { gives_up = false }) m)
+  unfolding move
+  gives_up _ _ true = inl refl
+  gives_up _ _ false = inr refl
+
+  mod _ (Last : Act State → Mem → Type 0) where
+    abbrev pub Each : Mem → (State → Mem → Type 0) → Act State → Type 0
+    Each _ Rest (go later after) = (junk : Junk) → Rest (later junk) after
+    Each m _ action = Last action m
+
+    -- Every run that doesn't give up stops this soon, with such an action.
+    abbrev pub Always : (steps : ℕ) → State → Mem → Type 0
+    Always zero _ _ = ⊥
+    Always (suc steps) s m = Each m (Always steps) (next (record s { gives_up = false }) m)
+
+    at_stop : (m : Mem) (Rest : State → Mem → Type 0) (action : Act State)
+        → IsStop action
+        → Each m Rest action
+        → Last action m
+    at_stop _ _ (go _ _) wrong _ = absurd wrong
+    at_stop _ _ _ _ last = last
+
+    pub is_last : (steps : ℕ) (s : State) (m last : Mem) (action : Act State)
+        → IsStop action
+        → Always steps s m
+        → Reaches action last s m
+        → IsNever action ⊎ Last action last
+    is_last zero _ _ _ _ _ wrong _ = absurd wrong
+    is_last (suc steps) s m last action is_stop always comes =
+        let onward : (it : Act State)
+            → SomeStep (Reaches action last) it
+            → IsNever it ⊎ Each m (Always steps) it
+            → IsNever action ⊎ Last action last =
+          elim [
+            | go later after ↦ λ (junk, rest). elim [
+              | inl wrong ↦ absurd wrong
+              | inr each ↦ is_last steps (later junk) after last action is_stop (each junk) rest
+            ]
+            | _ ↦ λ wrong _. absurd wrong
+          ] in
+        let here : IsNever (next s m) ⊎ Each m (Always steps) (next s m) =
+          elim (gives_up s m s.gives_up) [
+            | inl is_never ↦ inl is_never
+            | inr same ↦ inr (subst (Each m (Always steps)) (sym same) always)
+          ] in
+        elim (comes_cases comes) [
+          | inr step ↦ onward (next s m) step here
+          | inl (same, same_memory) ↦ elim here [
+            | inl is_never ↦ inl (subst IsNever same is_never)
+            | inr each ↦ inr (
+                subst (Last action) same_memory (
+                  at_stop m (Always steps) action is_stop
+                    (subst (Each m (Always steps)) same each)))
+          ]
+        ]
+
+  never_ends : (action : Act State) → IsNever action → IsCallOrReturn action
+  never_ends (call _ _ _) _ = tt
+  never_ends _ wrong = absurd wrong
+
+  pub ends : (steps : ℕ) (s : State) (m : Mem)
+      → Always (λ action _. IsCallOrReturn action) steps s m
+      → Ends (meaning program all_hidden) s m
+  ends zero _ _ wrong = absurd wrong
+  ends (suc steps) s m always = elim (gives_up s m s.gives_up) [
+    | inl is_never ↦ ends_now (never_ends _ is_never)
+    | inr same ↦ by (ends steps) _ same always
+  ]
+    where
+      by :
+          ((t : State) (n : Mem)
+            → Always (λ action _. IsCallOrReturn action) steps t n
+            → Ends (meaning program all_hidden) t n)
+          → (it : Act State) → next s m ≡ it
+          → Each
+              (λ action _. IsCallOrReturn action)
+              m
+              (Always (λ action _. IsCallOrReturn action) steps)
+              it
+          → Ends (meaning program all_hidden) s m
+      by rest (go later after) went each =
+          ends_later later after went λ junk. rest _ after (each junk)
+      by _ _ went is_end = ends_now (subst IsCallOrReturn (sym went) is_end)
+
+pub explains : (old new : Program)
+    → IsPlacement old.objects all_hidden
+    → Improves old new
+    → (R : (Junk → State) → State → Mem → Type 0) × Explains
+        (meaning old all_hidden)
+        (meaning new all_hidden)
+        R
+        (start old)
+        memory
+        (start new λ _. 0)
+        memory
+unfolding ◌⊑◌
+explains _ _ is_placement improves =
+    let refines = improves.refines all_hidden is_placement λ _ _. refl in
+    (refines.R,
+      refines.onward _ _ _ (
+        refines.entry 16 words outside (λ _. 0) (λ _. 0) tt are_words
+          (record {
+            aligned = λ _. refl;
+            above = omega;
+            below = omega;
+            free = λ _ inside. grind_qf only inside;
+            apart = λ _ _ _. refl;
+            mine = λ _ _. refl;
+            same = λ _ _. refl;
+            bytes = λ _. omega;
+          })))

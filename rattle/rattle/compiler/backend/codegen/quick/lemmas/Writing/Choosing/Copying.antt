@@ -1,0 +1,615 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Get` and `Set`, which copy a word from one home to another.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanMove, CanRead, CanReadWhole, IsMoved, May, Reaches, Symbols, whole_at, word_at
+from Rattle.flat.specs.Internal.Writing.Emitting use IsHomeOf, IsPlaceOf, IsReadAt
+from Rattle.flat.specs.Internal.Writing.Forms use IsXmm
+from Rattle.flat.specs.Internal.Writing.Moving use Assigns, IsStorable, is_stored
+from Rattle.flat.specs.Internal.Writing.Vectors use AssignsWhole, IsFloatPlace
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Advancing use
+    HasRoom, IsWrittenBeside, is_that_step, other_is_kept, put_is_at_home, put_keeps, room_is_low,
+    shows_next, slots_differ
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Delivering use
+    Delivered, is_float_place, whole_is_delivered, word_is_delivered
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Operands use
+    computed_is_at_home, has_operand, may_read_slot, may_write_slot
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Quiet use keeps_spared
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Values use home_is_apart, home_is_own
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use gpr_kept, reaches_less, register_fits
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_emission.specs.Lemmas.Moves use unset_is_at_home
+from Rattle.flat_emission.specs.Lemmas.Onward use acts_alone
+from Rattle.flat_emission.specs.Lemmas.Seeing use home_is_kept
+from Rattle.flat_ir.specs.Lemmas.Equations use computing_step, get_result, set_step
+from Rattle.flat_ir.specs.Meaning use
+    State, act, changed, computed, giving, goes, has_class, is_as, next, only, onward, perform,
+    step, value as word_of_value
+from Rattle.flat_ir.specs.Program use gives_value, is_static, op_at
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use Occurs, Outlasts, stays
+from Rattle.flat_machine.specs.Internal.Selected use Does, Goes, is_straight
+from Rattle.flat_machine.specs.Internal.Shows use
+    Fills, IsAtHome, Keeps, Sees, Setup, Shows, Spells, SpellsAbove, class_of, settled, word_of
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.flat_machine.specs.Live use Item, defines, goes_on, is_float, uses, value, variable
+from Rattle.wide_run.specs.Run use Mem, go
+from Rattle.x64.specs.State use Core
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Memory use can_write
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Setup) where
+  abbrev IsWhole : Item → Type 0
+  IsWhole item = (word : ℕ) → word < 2 ^ 64 → word < 256 ^ class_of it item
+
+  shares_home : {core : Core} (item other : Item) (word : Word)
+      → it.homes.life other ≡ it.homes.life item
+      → is_float it.program other ≡ is_float it.program item
+      → IsWhole other × IsWellFormed core
+      → IsAtHome it settled core item word
+      → IsAtHome it settled core other word
+  shares_home {core} _ _ _ same side (whole, fits) home = record {
+    in_its_slot = λ offset found. ((home.in_its_slot offset (rw same at found)).0,
+        whole _ (load_bytes-lt core.mem fits.2 8 _));
+    in_its_register = λ register found. elim (home.in_its_register register (rw same at found)) [
+      | inl (_, never, _) ↦ absurd never
+      | inr (_, inr (_, never, _)) ↦ absurd (cc only never)
+      | inr (alone, inl fills) ↦
+          inr (alone, inl (fills.0, whole _ (register_fits core register fits)))
+    ];
+    above = λ float. elim (home.above (sym side ∙ float)) [
+      | inl narrow ↦ inl narrow
+      | inr wide ↦ inr (record {
+        in_its_slot = rw same wide.in_its_slot;
+        in_its_register = rw same wide.in_its_register;
+      })
+    ];
+    in_its_source = λ _ _ (_, never, _). absurd (cc only never);
+  }
+
+  -- The step gives the item this word, and changes nothing else.
+  record Copies (now later : State) (written : Item) (word : Word) : Type 0 where
+    falls : let op = op_at it.program now.position in (goes_on op ≡ true) × ¬ (op.kind ≡ Kind.Loop)
+    writes : defines it.program now.position written ≡ true
+    writes_one : (item : Item) → defines it.program now.position item ≡ true → item ≡ written
+    is_whole : IsWhole written
+    sends_nothing : now.outgoing ≡ []
+    is_next : later ≡ record now {
+      position = suc now.position;
+      incoming = λ _. none;
+      values = later.values;
+      variables = later.variables;
+    }
+    values : (index : ℕ) → (later.values index ≡ now.values index) ⊎ (value index ≡ written)
+    variables :
+        (index : ℕ) → (later.variables index ≡ now.variables index) ⊎ (variable index ≡ written)
+    has_word : word_of later written ≡ some word
+
+  -- Either the homes differ, or the word is where it belongs.
+  abbrev IsNewOrThere :
+      (position : ℕ) → Core → Item → Word → (home : ℕ × ℕ) (from : Place) (own : ℕ) → Type 0
+  IsNewOrThere position core written word home from own =
+      (stays it.program it.homes position ≡ false) × ((home.1 ≡ 0xffffffff) ⊎ ¬ (home.1 ≡ own))
+      ⊎ (own ≡ home.1)
+        × ((home.0 ≡ 255) ⊎ (from ≡ Place.Register home.0))
+        × IsAtHome it settled core written word
+
+  mod _ {now later : State} {written : Item} {word : Word}
+      (copies : Copies now later written word) where
+    writes : (item : Item) → item ≡ written → defines it.program now.position item ≡ true
+    writes _ same = ap (defines it.program now.position) same ∙ copies.writes
+
+  mod _ {now later : State} {written : Item} {word : Word} (copies : Copies now later written word)
+      {core new : Core} (shows : Shows it settled core now) where
+    advances :
+        IsWellFormed new
+        → (new.gpr 4 ≡ core.gpr 4) × (new.gpr 14 ≡ core.gpr 14)
+        → ((item : Item) (wanted : Word)
+            → Outlasts it.program it.homes now.position item
+            → IsAtHome it settled core item wanted
+            → IsAtHome it settled new item wanted)
+        → IsAtHome it settled new written word
+        → Shows it settled new later
+    advances fits reserved kept at_home = shows_next it shows (record {
+      falls = copies.falls;
+      position = ap (λ (state : State). state.position) copies.is_next;
+      fits = fits;
+      does_not_give_up = ap (λ (state : State). state.gives_up) copies.is_next ∙ shows.goes_on;
+      frame = (ap (λ (state : State). state.base) copies.is_next,
+          ap (λ (state : State). state.thread_pointer) copies.is_next);
+      reserved = reserved;
+      values = λ index. elim (copies.values index) [
+        | inl same ↦ inl same
+        | inr is_it ↦ inr (writes copies (value index) is_it)
+      ];
+      variables = λ index. elim (copies.variables index) [
+        | inl same ↦ inl same
+        | inr is_it ↦ inr (writes copies (variable index) is_it)
+      ];
+      kept = kept;
+      unset = λ index. unset_is_at_home it new index refl fits;
+      defined = λ item wanted defined _ found.
+          let same = copies.writes_one item defined in
+          let given : word ≡ wanted = some-injective _ _ (sym copies.has_word ∙ rw same at found) in
+          rw (same, ← given) at_home;
+      incoming = λ key _ found.
+          let gone = ap (λ (state : State). state.incoming key) copies.is_next in
+          absurd (cc only (gone, found));
+      arrivals = λ _ _ never. absurd never;
+      has_slots = rw (ap (λ (state : State). state.outgoing) copies.is_next) shows.has_slots;
+      outgoing = λ _.
+          rw (ap (λ (state : State). state.outgoing) copies.is_next, copies.sends_nothing)
+            (inl refl);
+      product = λ _ _ _ _ never. absurd (cc only never);
+    })
+
+    shows_copy : (home : ℕ × ℕ) (from : Place) (own : ℕ) (memory : Mem)
+        → IsHomeOf it written home
+        → IsNewOrThere now.position core written word home from own
+        → Delivered it written word home from own core new
+        → Shows it settled new later × Keeps it core new memory memory
+    shows_copy home from own memory is_home which done =
+        let homes = it.is_allocated.are_homes in
+        let occurs : Occurs it.program it.homes written =
+          (now.position, rw copies.writes (grind_qf only)) in
+        let is_own = home_is_own it written home occurs is_home in
+        elim which [
+          | inl (moves, apart) ↦
+              let (puts, above) = done.puts apart in
+              let same_rsp = gpr_kept puts.keeps 4 (omega only) (grind_qf only is_own) in
+              let room : HasRoom it written done.size = (occurs, done.is_sized) in
+              let fills : Fills it written done.actual word =
+                (done.spells.0, copies.is_whole _ done.spells.1) in
+              (advances puts.keeps.fits
+                  (same_rsp, gpr_kept puts.keeps 14 (omega only) (grind_qf only is_own))
+                  (λ item wanted lasts.
+                    let live = lasts.0 in
+                    let is : Occurs it.program it.homes item = (now.position, grind_qf only live) in
+                    other_is_kept it written is_home room puts same_rsp item wanted is (refl, refl)
+                      ((now.position, copies.writes, grind_qf only live),
+                        homes.writes_spare now.position written item copies.writes moves lasts)
+                      λ register found.
+                        let other = home_is_apart it item register is found in
+                        (other.0, grind_qf only other))
+                  (put_is_at_home it written is_home room puts same_rsp word (refl, refl) fills
+                    above),
+                put_keeps it written is_home room puts same_rsp memory (λ _ is. grind_qf only is)
+                  is_own)
+          | inr (same, itself, at_home) ↦
+              let spares = done.spares same itself in
+              let same_rsp = gpr_kept spares.0 4 (omega only) (grind_qf only) in
+              let kept = λ (item : Item) (wanted : Word) (is : Occurs it.program it.homes item).
+                home_is_kept it core new same_rsp {waiting = settled} item wanted is refl
+                  (λ address _ _. ap (λ (bytes : ℕ → ℕ). bytes address) spares.1)
+                  λ register found.
+                    let other = home_is_apart it item register is found in
+                    inl (spares.0.registers register other.0 other.1,
+                      λ high. spares.0.vectors register high other.1) in
+              (advances spares.0.fits (same_rsp, gpr_kept spares.0 14 (omega only) (grind_qf only))
+                  (λ item wanted lasts.
+                    let live = lasts.0 in kept item wanted (now.position, grind_qf only live))
+                  (kept written word occurs at_home),
+                keeps_spared it spares memory)
+        ]
+
+  -- The place has the word for this item, all sixteen bytes if it is a float.
+  record Offers (core : Core) (from : Place) (written : Item) (word : Word) : Type 0 where
+    can_read : CanRead core from
+    spells : Spells (word_at core from) word
+    above :
+        is_float it.program written ≡ true
+        → CanReadWhole core from × SpellsAbove (whole_at core from) word
+
+  abbrev pub CanAssignWhole : (home : ℕ × ℕ) (from : Place) → Type 0
+  CanAssignWhole home from = ((home.0 ≡ 255) ⊎ IsXmm home.0) × IsFloatPlace from
+
+  -- A float is moved whole.
+  abbrev pub AssignsEither :
+      (is_whole : Bool) (home : ℕ × ℕ) (from : Place) (own : ℕ) → List Line → Type 0
+  AssignsEither is_whole home from own lines =
+      (is_whole ≡ false) × Assigns home.0 home.1 from own lines
+      ⊎ (is_whole ≡ true) × AssignsWhole home.0 home.1 from own lines
+
+  delivers :
+      {place : Symbols} {core : Core} {memory : Mem} (written : Item) (word : Word) (home : ℕ × ℕ)
+      (from : Place) (own : ℕ) (lines : List Line)
+      → IsWellFormed core × Sees it place core memory
+      → Occurs it.program it.homes written × IsHomeOf it written home
+      → (home.0 ≡ 255) ⊎ IsMoved home.0 from
+      → (is_float it.program written ≡ true → CanAssignWhole home from × IsMoved 31 from)
+      → Offers core from written word
+      → AssignsEither (is_float it.program written) home from own lines
+      → Reaches place lines core (Delivered it written word home from own core)
+  delivers {place} {core} written word home from own _ (fits, sees) (occurs, is_home) moved whole
+        offers assigns =
+      elim assigns [
+        | inl (is_word, does) ↦
+            let has = is_home.0 in
+            let mine = rw is_word at (it.is_allocated.are_homes.registers written home.0 occurs) in
+            let low : (home.0 ≡ 255) ⊎ (home.0 < 16) = grind_qf only (has, mine) in
+            reaches_less
+              (does place core sees.symbols_are_low fits (offers.can_read, may_store 8 (inl refl)))
+              λ new.
+                word_is_delivered it written word home from own core new fits is_word
+                  (elim low [
+                    | inl missing ↦ inl missing
+                    | inr small ↦ elim moved [ inl gone ↦ inl gone | inr is ↦ inr (small, is) ]
+                  ])
+                  offers.spells
+        | inr (float, does) ↦
+            let ((real, is_place), is_moved) = whole float in
+            let (readable, above) = offers.above float in
+            reaches_less
+              (does place core sees.symbols_are_low fits
+                (readable, may_store 16 (inr (refl, float))))
+              λ new.
+                whole_is_delivered it written word home from own core new fits float real
+                  (is_place, is_moved) (offers.spells, above)
+      ]
+    where
+      may_store : (size : ℕ)
+          → (size ≡ 8) ⊎ (size ≡ 16) × (is_float it.program written ≡ true)
+          → is_stored home.1 own ≡ true
+          → (home.1 < 2 ^ 31) × May can_write core size (core.gpr 4 + home.1)
+      may_store size sized stores =
+          let has = is_home.1 in
+          may_write_slot it sees home.1
+            (room_is_low it written size home.1 (occurs, sized) (grind_qf only (has, stores))).0
+
+  slots_apart : (item other : Item) (home theirs : ℕ × ℕ)
+      → IsWrittenBeside it item other
+      → IsHomeOf it item home × IsHomeOf it other theirs
+      → ¬ (it.homes.life item ≡ it.homes.life other)
+      → (home.1 ≡ 0xffffffff) ⊎ ¬ (home.1 ≡ theirs.1)
+  slots_apart item other home _ beside ((_, has), (_, also)) differ =
+      let same = slots_differ it other item home.1 beside in grind_qf only (has, also, differ, same)
+
+  abbrev pub CanAssign : (home : ℕ × ℕ) (from : Place) → Type 0
+  CanAssign home from =
+      ((home.0 ≡ 255) × IsStorable 8 from) ⊎ (CanMove home.0 from × ¬ (home.0 ≡ 4))
+
+  abbrev pub found_in : (home : ℕ × ℕ) → Place
+  found_in home = cond (eqb home.0 255) (Place.Slot home.1) (Place.Register home.0)
+
+  mod _ (position : ℕ) (home : ℕ × ℕ) where
+    abbrev op : Op
+    op = op_at it.program position
+
+    mod _ (kind : op.kind ≡ Kind.Get) (theirs : ℕ × ℕ) (is_home : IsHomeOf it (value position) home)
+        (is_theirs : IsHomeOf it (variable op.c) theirs) where
+      is_used : uses it.program position (variable op.c) ≡ true
+      is_used = rw kind (grind_qf only)
+
+      pub can_get : CanAssign home (found_in theirs)
+      can_get =
+          let homes = it.is_allocated.are_homes in
+          let mine = homes.registers (value position) home.0 (position, grind_qf only kind) in
+          let other = homes.registers (variable op.c) theirs.0 (position, rw is_used grind_qf) in
+          let sides = rw kind at (it.is_shaped.sides_are_right position) in
+          by_test (eqb theirs.0 255) (λ spilled. rw spilled (grind_qf only (mine, is_home.0)))
+            λ held. rw held (grind_qf only (mine, other, sides, is_home.0, is_theirs.0, held))
+
+      same_side : is_float it.program (value position) ≡ is_float it.program (variable op.c)
+      same_side = grind_qf only (rw kind at (it.is_shaped.sides_are_right position))
+
+      pub can_get_whole :
+          is_float it.program (value position) ≡ true
+          → CanAssignWhole home (found_in theirs) × IsMoved 31 (found_in theirs)
+      can_get_whole float =
+          let homes = it.is_allocated.are_homes in
+          let mine =
+            rw float at (homes.registers (value position) home.0 (position, grind_qf only kind)) in
+          let other =
+            rw (sym same_side ∙ float) at
+              (homes.registers (variable op.c) theirs.0 (position, rw is_used grind_qf)) in
+          let real : (home.0 ≡ 255) ⊎ IsXmm home.0 = grind_qf only (mine, is_home.0) in
+          by_test (eqb theirs.0 255) (λ spilled. rw spilled ((real, tt), tt))
+            λ held. rw held ((real, grind_qf only (other, is_theirs.0, held)), tt)
+
+      has_variable : {place : Symbols} {now : State} {memory : Mem} {core : Core}
+          → now.position ≡ position
+          → Shows it settled core now
+          → Sees it place core memory
+          → IsAtHome it settled core (variable op.c) (now.variables op.c)
+            × Offers core (found_in theirs) (value position) (now.variables op.c)
+      has_variable {now} {core} is_here shows sees =
+          let homes = it.is_allocated.are_homes in
+          let at_home : IsAtHome it settled core (variable op.c) (now.variables op.c) =
+            elim (homes.is_liveness.has_uses position (variable op.c) is_used) [
+              | inl live ↦ shows.are_at_home (variable op.c) _ (rw is_here live) refl
+              | inr unset ↦
+                  rw (shows.are_unset op.c (rw is_here unset))
+                    (unset_is_at_home it core op.c refl shows.fits)
+            ] in
+          let exists = (homes.have_homes position (variable op.c) (rw is_used grind_qf)).exists in
+          by_test (eqb theirs.0 255)
+            (λ spilled.
+              let slot : it.homes.slot (it.homes.life (variable op.c)) ≡ some theirs.1 =
+                grind_qf only (exists, spilled, is_theirs) in
+              rw spilled (at_home,
+                record {
+                  can_read = may_read_slot it sees theirs.1 (homes.slots _ theirs.1 slot).1;
+                  spells = (at_home.in_its_slot theirs.1 slot).0;
+                  above = λ float.
+                      let also = sym same_side ∙ float in
+                      (may_read_slot it sees theirs.1
+                          (homes.wide_slots (variable op.c) theirs.1 (position, rw is_used grind_qf)
+                            also slot).0,
+                        elim (at_home.above also) [
+                          | inl narrow ↦ narrow _
+                          | inr wide ↦ wide.in_its_slot theirs.1 slot
+                        ]);
+                }))
+            λ held.
+              let found = rw held at is_theirs.0 in
+              rw held (at_home,
+                record {
+                  can_read = tt;
+                  spells = elim (at_home.in_its_register theirs.0 found) [
+                    | inl (_, never, _) ↦ absurd never
+                    | inr (_, inr (_, never, _)) ↦ absurd (cc only never)
+                    | inr (_, inl fills) ↦ fills.0
+                  ];
+                  above = λ float. (tt,
+                      elim (at_home.above (sym same_side ∙ float)) [
+                        | inl narrow ↦ narrow _
+                        | inr wide ↦ elim (wide.in_its_register theirs.0 found).1 [
+                          | inl spells ↦ spells
+                          | inr (_, never, _) ↦ absurd (cc only never)
+                        ]
+                      ]);
+                })
+
+      get_copies : (now : State) (memory : Mem)
+          → now.position ≡ position
+          → now.gives_up ≡ false
+          → Goes it position false settled [] now memory
+          → (later : State) × Copies now later (value position) (now.variables op.c)
+            × (act it.program it.placement now memory ≡ go (λ _. later) memory)
+      get_copies now memory is_here going (_, _, moves) =
+          let symbol = memory.space.symbol in
+          let here : op_at it.program now.position ≡ op = rw is_here refl in
+          let steps = computing_step it.program it.placement now symbol op (rw kind refl) in
+          elim (acts_alone it.program it.placement now memory _ going (rw (here, kind) refl)
+            (rw here steps)) [
+              | inl stops ↦ absurd (cc only (stops, moves))
+              | inr done ↦
+                  let after =
+                    giving it.program it.placement now (onward it.program it.placement now) in
+                  let (word, found, classed) =
+                    bind_found (computed it.program it.placement now symbol op)
+                      (λ own.
+                        only_if (has_class it.program it.placement now op own)
+                          (goes λ _. after own))
+                      done.is_found in
+                  let (sized, is_word) =
+                    only_if_found _ _
+                      (sym (get_result it.program it.placement now symbol op kind) ∙ found) in
+                  (after (now.variables op.c),
+                    record {
+                      falls = rw (here, kind) (refl, λ never. cc only never);
+                      writes = rw (is_here, kind) (grind_qf only);
+                      writes_one = rw is_here (elim [
+                        | value index ↦ λ defined.
+                            let same : index ≡ position = grind_qf only defined in rw same refl
+                        | variable _ ↦ λ defined. absurd (cc only (rw kind at defined))
+                      ]);
+                      is_whole = λ _ small. grind_qf only (small, sized);
+                      sends_nothing = done.sends_nothing;
+                      is_next = refl;
+                      values = λ index. grind_qf only is_here;
+                      variables = λ _. inl refl;
+                      has_word = grind_qf only is_here;
+                    },
+                    done.acts
+                      ∙ ap (λ move. perform move memory) (sym (only_if_found _ _ classed).1)
+                      ∙ rw is_word refl)
+            ]
+
+      get_is_new : (core : Core) (word : Word)
+          → IsWhole (value position) × IsWellFormed core
+          → IsAtHome it settled core (variable op.c) word
+          → IsNewOrThere position core (value position) word home (found_in theirs) theirs.1
+      get_is_new _ word whole at_home =
+          by_test (eqb (it.homes.life (value position)) (it.homes.life (variable op.c)))
+            (λ shared.
+              let same : it.homes.life (value position) ≡ it.homes.life (variable op.c) =
+                grind_qf only shared in
+              let mine = rw same at is_home in
+              inr (grind_qf only (mine, is_theirs), grind_qf only (mine, is_theirs),
+                shares_home (variable op.c) (value position) word same same_side whole at_home))
+            λ apart. inl (rw kind apart,
+              slots_apart (value position) (variable op.c) home theirs
+                (position, grind_qf only kind, rw is_used grind_qf) (is_home, is_theirs)
+                (grind_qf only apart))
+
+      pub gets : (lines : List Line)
+          → all is_straight lines ≡ true
+          → AssignsEither (eqb op.class 16) home (found_in theirs) theirs.1 lines
+          → Does it position false settled lines settled
+      gets lines straight assigns = record {
+        are_straight = straight;
+        runs = λ place now memory core (is_here, _) shows sees moves.
+            let (later, copies, acts) = get_copies now memory is_here shows.goes_on moves in
+            let (at_home, offers) = has_variable is_here shows sees in
+            let ran =
+              delivers (value position) _ home _ theirs.1 lines (shows.fits, sees)
+                ((position, grind_qf only kind), is_home) (inr (grind_qf only)) can_get_whole offers
+                assigns in
+            (ran.new, ran.ran,
+              is_that_step it later memory acts (
+                shows_copy copies shows home _ theirs.1 memory is_home
+                  (rw is_here (get_is_new core _ (copies.is_whole, shows.fits) at_home))
+                  ran.holds));
+      }
+
+    -- `own` is the operand's slot.
+    abbrev pub IsSlotOf : (index own : ℕ) → Type 0
+    IsSlotOf index own =
+        (is_static (op_at it.program index).kind ≡ true) × (own ≡ 0xffffffff)
+        ⊎ (gives_value (op_at it.program index).kind ≡ true)
+          × (register : ℕ) × IsHomeOf it (value index) (register, own)
+
+    mod _ (kind : (0 < position) × (op.kind ≡ Kind.Set) × ¬ (op.a ≡ 0)) (from : Place)
+        (is_home : IsHomeOf it (variable op.c) home) (is_place : IsPlaceOf it op.a from) where
+      is_defined : defines it.program position (variable op.c) ≡ true
+      is_defined = rw kind.1 (grind_qf only)
+
+      suits : CanAssign home from × ((home.0 ≡ 255) ⊎ IsMoved home.0 from)
+      suits = by_place from is_place
+        where
+          by_place : (own : Place)
+              → IsPlaceOf it op.a own
+              → CanAssign home own × ((home.0 ≡ 255) ⊎ IsMoved home.0 own)
+          by_place _ (fits, _) =
+              let mine =
+                it.is_allocated.are_homes.registers (variable op.c) home.0
+                  (position, rw is_defined grind_qf) in
+              let sides = rw kind.1 at (it.is_shaped.sides_are_right position) in
+              grind_qf only (mine, sides, is_home.0, kind.2, fits)
+
+      pub can_set : CanAssign home from
+      can_set = suits.0
+
+      same_sides : is_float it.program (variable op.c) ≡ is_float it.program (value op.a)
+      same_sides = grind_qf only (rw kind.1 at (it.is_shaped.sides_are_right position), kind.2)
+
+      pub can_set_whole :
+          is_float it.program (value op.a) ≡ true → CanAssignWhole home from × IsMoved 31 from
+      can_set_whole float =
+          let mine = rw (same_sides ∙ float) at (
+            it.is_allocated.are_homes.registers (variable op.c) home.0
+              (position, rw is_defined grind_qf)) in
+          let (suits_float, moved) =
+            is_float_place it.program op.a from is_place.0 (grind_qf only float) in
+          ((grind_qf only (mine, is_home.0), suits_float), moved)
+
+      is_there : (register : ℕ) (own : Place)
+          → gives_value (op_at it.program op.a).kind ≡ true
+          → IsHomeOf it (value op.a) (home.0, register)
+          → IsPlaceOf it op.a own
+          → (home.0 ≡ 255) ⊎ (own ≡ Place.Register home.0)
+      is_there _ _ gives (has, _) (fits, found) = grind_qf only (gives, has, fits, found)
+
+      set_copies : (now : State) (memory : Mem)
+          → now.position ≡ position
+          → now.gives_up ≡ false
+          → Goes it position false settled [] now memory
+          → (later : State) × (word : Word) × (word_of_value it.program it.placement now op.a
+              ≡ some word)
+            × Copies now later (variable op.c) word
+            × (act it.program it.placement now memory ≡ go (λ _. later) memory)
+      set_copies now memory is_here going (_, _, moves) =
+          let here : op_at it.program now.position ≡ op = rw is_here refl in
+          let loud : eqb op.a 0 ≡ false = grind_qf only kind.2 in
+          let found = word_of_value it.program it.placement now op.a in
+          let after : Word → State = λ word. record (onward it.program it.placement now) {
+            variables = changed now.variables op.c word;
+          } in
+          let then = λ (word : Word). some (only it.program it.placement now (after word)) in
+          let test = is_as it.program it.placement (it.program.is_float op.c) op.a in
+          let steps : step it.program it.placement now memory.space.symbol op
+              ≡ (only_if test tt >>= λ _. found >>= then) =
+            set_step it.program it.placement now memory.space.symbol op kind.1
+            ∙ ap
+                (λ is_any. only_if test tt >>= λ _. found >>= λ word. some (
+                  only it.program it.placement now
+                    (record (cond is_any (next it.program it.placement now)
+                      (onward it.program it.placement now)) {
+                        variables = changed now.variables op.c word;
+                      })))
+                loud in
+          elim (acts_alone it.program it.placement now memory _ going (rw (here, kind.1) loud)
+            (rw here steps)) [
+              | inl stops ↦ absurd (cc only (stops, moves))
+              | inr done ↦
+                  let (_, _, rest) =
+                    bind_found (only_if test tt) (λ _. found >>= then) done.is_found in
+                  let (word, is_found, is_step) = bind_found found then rest in
+                  (after word, word, is_found,
+                    record {
+                      falls = rw (here, kind.1) (refl, λ never. cc only never);
+                      writes = rw is_here is_defined;
+                      writes_one = rw is_here (elim [
+                        | value _ ↦ λ defined. absurd (cc only (rw kind.1 at defined))
+                        | variable index ↦ λ defined.
+                            let same : index ≡ op.c = grind_qf only (rw kind.1 at defined) in
+                            rw same refl
+                      ]);
+                      is_whole = λ _ small. small;
+                      sends_nothing = done.sends_nothing;
+                      is_next = refl;
+                      values = λ _. inl refl;
+                      variables = λ index. grind_qf only;
+                      has_word = grind_qf only;
+                    },
+                    done.acts ∙ ap (λ move. perform move memory) (sym (some-injective _ _ is_step)))
+            ]
+
+      set_is_new : (own : ℕ) (core : Core) (word : Word)
+          → IsWellFormed core
+          → IsSlotOf op.a own
+          → (gives_value (op_at it.program op.a).kind ≡ true
+              → IsAtHome it settled core (value op.a) word)
+          → IsNewOrThere position core (variable op.c) word home from own
+      set_is_new _ _ _ _ (inl (static, missing)) _ =
+          inl (rw (kind.1, static) refl, grind_qf only missing)
+      set_is_new own _ word fits (inr (gives, register, is_theirs)) at_home =
+          by_test (eqb (it.homes.life (value op.a)) (it.homes.life (variable op.c)))
+            (λ shared.
+              let same : it.homes.life (variable op.c) ≡ it.homes.life (value op.a) =
+                grind_qf only shared in
+              let mine = rw same at is_home in
+              inr (grind_qf only (mine, is_theirs), is_there home.1 from gives mine is_place,
+                shares_home (value op.a) (variable op.c) word same same_sides
+                  (λ _ small. small, fits) (at_home gives)))
+            λ apart. inl (rw (kind.1, apart) (grind_qf only),
+              slots_apart (variable op.c) (value op.a) home (register, own)
+                (position, is_defined, grind_qf only gives) (is_home, is_theirs)
+                (grind_qf only apart))
+
+      pub sets : (own : ℕ) (lines : List Line)
+          → IsSlotOf op.a own
+          → all is_straight lines ≡ true
+          → AssignsEither (eqb (op_at it.program op.a).class 16) home from own lines
+          → Does it position false settled lines settled
+      sets own lines is_slot straight assigns = record {
+        are_straight = straight;
+        runs = λ place now memory core (is_here, _) shows sees moves.
+            let (later, word, found, copies, acts) =
+              set_copies now memory is_here shows.goes_on moves in
+            let is_read : IsReadAt it now.position op.a = rw is_here (kind.0, inl refl) in
+            let has = has_operand it sees shows (refl, refl) op.a is_read from is_place in
+            let at_home = λ (gives : gives_value (op_at it.program op.a).kind ≡ true).
+              computed_is_at_home it sees shows (refl, refl) op.a is_read word gives found in
+            let ran =
+              delivers (variable op.c) word home from own lines (shows.fits, sees)
+                ((position, rw is_defined grind_qf), is_home) suits.1
+                (λ float. can_set_whole (sym same_sides ∙ float))
+                (record {
+                  can_read = has.can_read;
+                  spells = (has.spells word found).0;
+                  above = λ float.
+                      let (readable, above) = has.above (grind_qf only (same_sides, float)) in
+                      (readable, above word found);
+                })
+                (rw same_sides assigns) in
+            (ran.new, ran.ran,
+              is_that_step it later memory acts (
+                shows_copy copies shows home from own memory is_home
+                  (rw is_here (set_is_new own core word shows.fits is_slot at_home)) ran.holds));
+      }

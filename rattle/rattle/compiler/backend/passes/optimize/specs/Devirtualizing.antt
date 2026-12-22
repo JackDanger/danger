@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the survey of pointers finds, and which calls it lets the pass make direct.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use StatementIn, Typing, keeps_terms
+from Rattle.mir_optimizer.specs.Traversal.Scoping use Needs, Scoping, below, fixed_scope
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    Carries, Everywhere, Rewrites, Rewriting, Rules, Same, Visits, new_storage
+from Rattle.mir_optimizer.specs.Types.PassesDevirtualizeRedirector use Redirector
+from Rattle.mir_optimizer.specs.Types.PassesDevirtualizeSurvey use Survey
+from Rattle.mir_optimizer.types use
+    passes-devirtualize-Part as Part, passes-devirtualize-Pointer as Pointer
+from RattleDenotation.Context use Context
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Body, FunctionRef, Local, Operand, Rvalue, Statement, assign, bulk, call, function,
+    function_pointer, skip, table_pointer, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, lookup, part_of
+from RattleLemmas.Quantifiers use All
+from RattleMirOptimizer.Devirtualize use DirectCallee, Pointee, Pointees, a_function, a_table
+from native.List use get_or, length
+from std.Bool use false
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The survey
+
+abbrev pub Describes : Pointer → Rvalue → Type 0
+Describes Pointer.Unassigned _ = ⊥
+Describes (Pointer.Table index) rvalue = rvalue ≡ table_pointer index
+Describes (Pointer.Function id) rvalue = rvalue ≡ function_pointer (function id [])
+Describes Pointer.Unknown _ = ⊤
+
+abbrev pub pointer_at : List Pointer → Local → Pointer
+pointer_at pointers x = get_or pointers x Pointer.Unknown
+
+abbrev pub MayHold : List Pointer → Local → Rvalue → Type 0
+MayHold pointers x = Describes (pointer_at pointers x)
+
+abbrev pub IsUnknown : List Pointer → Local → Type 0
+IsUnknown pointers x = (rvalue : Rvalue) → MayHold pointers x rvalue
+
+-- The first locals may hold anything.
+abbrev pub AreUnknown : List Pointer → (count : ℕ) → Type 0
+AreUnknown pointers count = (x : Local) → x < count → IsUnknown pointers x
+
+abbrev pub Widens : (old new : List Pointer) → Type 0
+Widens old new = (x : Local) (rvalue : Rvalue) → MayHold old x rvalue → MayHold new x rvalue
+
+-- `rewrite` refuses the other statements that assign a local.
+abbrev pub IsNoted : List Pointer → Statement → Type 0
+IsNoted pointers (assign x rvalue) = MayHold pointers x rvalue
+IsNoted pointers (call x _ _) = IsUnknown pointers x
+IsNoted pointers (Statement.vector x _) = IsUnknown pointers x
+IsNoted pointers (bulk x _ _) = IsUnknown pointers x
+IsNoted pointers (with_storage x _ _) = IsUnknown pointers x
+IsNoted _ _ = ⊤
+
+abbrev pub surveying : Visits Survey
+surveying = record {
+  worlds = record { World = List Pointer; Fits = λ last it. Widens it.pointers last };
+  Seen = IsNoted;
+}
+
+abbrev pub noting : Needs Survey
+noting = record {
+  IsSound = λ it. All (λ call. below (length it.pointers) call.0) it.called;
+  Allows = λ it. below (length it.pointers);
+}
+
+-- A table with this many terms has the one that the pointer names.
+abbrev pub PointerIn : (count : ℕ) → Pointer → Type 0
+PointerIn count (Pointer.Table index) = index < count
+PointerIn _ _ = ⊤
+
+pub data Count : Type 0 where
+  of_locals : ℕ → Count
+  of_terms : ℕ → Count
+
+abbrev pub Suffices : Count → List Pointer → Type 0
+Suffices (of_locals count) pointers = length pointers ≡ count
+Suffices (of_terms count) pointers = All (PointerIn count) pointers
+
+abbrev pub IsCovered : Count → Statement → Type 0
+IsCovered (of_locals _) _ = ⊤
+IsCovered (of_terms count) it = StatementIn count it
+
+abbrev pub keeping_count : Carries Survey
+keeping_count = record {
+  worlds = record { World = Count; Fits = λ count it. Suffices count it.pointers };
+  Given = IsCovered;
+}
+
+-- ## The calls
+
+abbrev pub pointee_of : Context → Pointer → Option Pointee
+pointee_of c (Pointer.Table index) =
+    bind (lookup c.environment index) λ witness. some (a_table witness)
+pointee_of _ (Pointer.Function id) = some (a_function (record { id = id; generic_args = [] }))
+pointee_of _ _ = none
+
+abbrev pub pointees : Context → List Pointer → Pointees
+pointees c pointers x = pointee_of c (pointer_at pointers x)
+
+-- The first terms have values.
+abbrev pub HasValues : Context → (count : ℕ) → Type 0
+HasValues c count =
+    (index : ℕ) → index < count → (value : Concrete) × (lookup c.environment index ≡ some value)
+
+abbrev pub IsPart : Context → (table position witness : ℕ) → Type 0
+IsPart c table position witness =
+    bind (lookup c.environment table)
+      (λ it. part_of c.declarations c.declarations.limits.max_type_depth it position)
+    ≡ lookup c.environment witness
+
+abbrev pub AreParts : Context → List Part → Type 0
+AreParts c = All λ it. IsPart c it.table it.position it.witness
+
+abbrev pub WitnessesIn : (count : ℕ) → List Part → Type 0
+WitnessesIn count = All λ it. it.witness < count
+
+abbrev pub Suits : Context → Redirector → Type 0
+Suits c it = HasValues c it.term_count × AreParts c it.parts
+
+-- One of the theory's relations holds, wherever the function starts.
+abbrev pub Redirects :
+    {A : Type 0} → Redirector → (Pointees → Context → A → A → Type 0) → (old new : A) → Type 0
+Redirects it Related old new =
+    (c : Context) → Suits c it → Related (pointees c it.pointers) c old new
+
+pub data RedirectsLeaf (it : Redirector) : Statement → Body → Type 0 where
+  same_leaf : {leaf : Statement} → RedirectsLeaf it leaf (leaf ⨾ skip)
+  redirected_call : {x : Local} {old new : FunctionRef} {arguments : List Operand}
+      → Redirects it DirectCallee old new
+      → RedirectsLeaf it (call x old arguments) (call x new arguments ⨾ skip)
+
+abbrev pub redirecting_rules : Redirector → Rules
+redirecting_rules it = record {
+  Leaf = λ _. RedirectsLeaf it;
+  Test = Same;
+  Storage = λ x ty before kept.
+      (before ≡ skip) × ((body : Body) → new_storage kept body ≡ (with_storage x ty body ⨾ skip));
+}
+
+abbrev pub redirecting : Rewriting Redirector
+redirecting = record {
+  worlds = record { World = Redirector; Fits = λ w it. (w ≡ it) × (it.has_refused ≡ false) };
+  rules = redirecting_rules;
+}
+
+abbrev pub IsRedirected : Redirector → (old new : Body) → Type 0
+IsRedirected it = Rewrites (redirecting_rules it) 0
+
+abbrev pub IsMadeDirect : Context → (parameter_count : ℕ) (old new : Body) → Type 0
+IsMadeDirect c parameter_count old new =
+    (it : Redirector) × Suits c it
+    × AreUnknown it.pointers parameter_count
+    × Everywhere (IsNoted it.pointers) old
+    × IsRedirected it old new
+
+abbrev pub redirecting_scope : Scoping Redirector
+redirecting_scope = fixed_scope λ it. length it.pointers
+
+abbrev pub redirecting_terms : Typing Redirector
+redirecting_terms = keeps_terms λ count it. it.term_count ≤ count

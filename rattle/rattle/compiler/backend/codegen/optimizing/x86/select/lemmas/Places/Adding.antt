@@ -1,0 +1,372 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- lea::add and its helpers: each sum that one lea works out, from what made_of found.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.machine.specs.Sizes use factor, size
+from Rattle.machine.types use Scale, Size
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use Regs as Words
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Inst as MidInst, Operand, Reg-Type as Reg
+from Rattle.select_base.specs.Views use
+    Fine, OperandOk, OperandStood, ReadOk, RegOk, Stood, graph_of, noted_of, past_of, source
+from Rattle.selected.specs.Built use choice_of
+from Rattle.selected.specs.Lemmas.Lines use Value
+from Rattle.selected.specs.Lemmas.Values use Wider, add_commutes, as_wide, bin_of, cut_sum, swapped
+from Rattle.selected.specs.Selected use Live, Moment
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst
+use Rattle.x64.specs.State as X
+from Rattle.x64.types use Mem-Type as Address, Op-Type as Op
+from Rattle.x64_select.specs.At use Cx, Did, Ready, frame_of
+from Rattle.x64_select.specs.Lemmas.Places.Spelling use one_key
+from Rattle.x64_select.specs.Lemmas.Places.Sums use lea_selected, made_fact, short_cut
+from Rattle.x64_select.specs.Lemmas.Places.Updates use row_operands, row_reads, stood_ok
+from Rattle.x64_select.specs.Views use ForLines, TermOf, scaled_mem
+from Rattle.x64_select.types use ints-lea-Addend as SumTerm
+from Rattle.x64_select_theory.specs.At use Choice, Past
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Sums use
+    Scaled, at_Indexed, at_Scaled, at_base, fold_Scaled, fold_pair, shift_as_Scale
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Tests use Passes, is_one_of
+from RattleLemmas.Widths use FitsSigned, bits, of_ℤ, w32, w64
+from RattleLemmas.Words use truncate
+from native.List use get_elem?
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the sum, where its address holds, and what it gives
+pub record SumAt (c c₁ : Cx) (s : Size) (f : Value) (src : Address) : Type 0 where
+  pub sum : ℕ → Words → ℕ
+  pub at :
+      Fine c₁
+      → (π : ℕ → Places) (L : Graph) (live₀ live : Live) (enter : List LowInst)
+      → ((r : ℕ) → Passes (is_one_of (noted_of c₁) r) → Passes (live r))
+      → Moment π
+          (graph_of c)
+          L
+          (choice_of (frame_of c) live₀ enter)
+          (past_of c)
+          live
+          λ area ρ m t first. X.address t.gpr src ≡ sum area ρ % 2 ^ 64
+  pub same : (area : ℕ) (ρ : Words) (m : Mem)
+      → Past area (past_of c) ρ m
+      → truncate (size s) (sum area ρ) ≡ f area ρ m
+
+pub sum_selected : {c c₁ c₂ : Cx} (s : Size) (to : Reg) (f : Value) (src : Address)
+    → Ready c
+    → RegOk c to
+    → Did c c₁ []
+    → SumAt c c₁ s f src
+    → Did c₁ c₂ [ Inst.Op (Op.Lea s (vreg to) src) ]
+      × (Fine c₂ → (frame_of c₁).class to.id ≡ Class.Int)
+    → ForLines c c₂ to f
+sum_selected {c} {c₁} {c₂} s to f src ready low' d u e =
+    lea_selected c c₁ c₂ s to f src u.sum ready low' d e.0 e.1 u.at u.same
+
+-- the address may be known only while nothing went wrong
+moved :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (κ : Choice) (past : List Mid.Line) (live : Live)
+    (sum : ℕ → Words → ℕ) (src src' : Address)
+    → src ≡ src'
+    → Moment π G L κ past live (λ area ρ m t first. X.address t.gpr src' ≡ sum area ρ % 2 ^ 64)
+    → Moment π G L κ past live λ area ρ m t first. X.address t.gpr src ≡ sum area ρ % 2 ^ 64
+moved π G L κ past live sum src src' e h =
+    subst
+      (λ (x : Address).
+        Moment π G L κ past live λ area ρ m t first. X.address t.gpr x ≡ sum area ρ % 2 ^ 64)
+      (sym e) h
+
+-- what a line that made_of read gives and reads
+one_Stood : (c : Cx) (a : Reg) (at : ℕ) → Stood c a.id at → OperandStood c (Operand.Reg a) at
+one_Stood c a at h q t = rw (← one_key a.id q t) h
+
+made_reads : (c : Cx) (r a : Reg) (y : Operand) (at : ℕ) (o : BinOp) (inner : Size)
+    → Ready c
+    → c.first ≤ at
+    → at < c.at
+    → get_elem? (source c).insts at ≡ some (MidInst.Bin o inner r (Operand.Reg a) y)
+    → Stood c a.id at
+    → OperandStood c y at
+    → OperandOk c (Operand.Reg a) × OperandOk c y
+made_reads c r a y at o inner ready first before row sa sy =
+    let ops = row_operands c at o inner r (Operand.Reg a) y ready before row in
+    let rr = row_reads c at o inner r (Operand.Reg a) y row in
+    (stood_ok c (Operand.Reg a) at ready first before ops.0 rr.0 (one_Stood c a at sa),
+      stood_ok c y at ready first before ops.1 rr.1 sy)
+
+pub Scaled-read : (c : Cx) (s : Size) (r i : Reg) (k : Scale)
+    → Ready c
+    → TermOf c s r (SumTerm.Scaled i k)
+    → ReadOk c i
+Scaled-read c s r i k ready h =
+    rw h.11.0 (made_reads c r h.3 h.4 h.0 h.1 h.2 ready h.5 h.6 h.7 h.9 h.10).0
+
+pub Offset-read : (c : Cx) (s : Size) (r b : Reg) (d : ℤ)
+    → Ready c
+    → TermOf c s r (SumTerm.Offset b d)
+    → ReadOk c b
+Offset-read c s r b d ready h =
+    rw h.11.0 (made_reads c r h.3 h.4 h.0 h.1 h.2 ready h.5 h.6 h.7 h.9 h.10).0
+
+pub Pair-reads : (c : Cx) (s : Size) (r b i : Reg)
+    → Ready c
+    → TermOf c s r (SumTerm.Pair b i)
+    → ReadOk c b × ReadOk c i
+Pair-reads c s r b i ready h =
+    let k = made_reads c r h.3 h.4 h.0 h.1 h.2 ready h.5 h.6 h.7 h.9 h.10 in
+    (rw h.11.0 k.0, rw h.11.2 at k.1)
+
+-- what they hold now
+Scaled-made : (c : Cx) (s : Size) (r i : Reg) (k : Scale)
+    → Ready c
+    → TermOf c s r (SumTerm.Scaled i k)
+    → (n : ℕ) × (inner : Size) × Scaled n k
+      × Wider s inner
+      × ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area (past_of c) ρ m
+          → ρ r.id
+            ≡ bin BinOp.Shl (size inner) (truncate (size inner) (ρ i.id)) (truncate (size inner) n))
+Scaled-made c s r i k ready h =
+    let is = h.11 in
+    (is.2.0, h.2, is.2.2, h.12,
+      λ area ρ m p.
+        let v =
+          made_fact c h.0 h.1 h.2 r (Operand.Reg h.3) h.4 ready h.5 h.6 h.7 h.8
+            (one_Stood c h.3 h.0 h.9) h.10 area ρ m p in
+        rw is.0 (rw (is.1, is.2.1) at v))
+
+Pair-made : (c : Cx) (s : Size) (r b i : Reg)
+    → Ready c
+    → TermOf c s r (SumTerm.Pair b i)
+    → (inner : Size) × Wider s inner
+      × ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area (past_of c) ρ m
+          → ρ r.id
+            ≡ bin BinOp.Add
+                (size inner)
+                (truncate (size inner) (ρ b.id))
+                (truncate (size inner) (ρ i.id)))
+Pair-made c s r b i ready h =
+    let is = h.11 in
+    (h.2, h.12,
+      λ area ρ m p.
+        let v =
+          made_fact c h.0 h.1 h.2 r (Operand.Reg h.3) h.4 ready h.5 h.6 h.7 h.8
+            (one_Stood c h.3 h.0 h.9) h.10 area ρ m p in
+        rw is.0 (rw (is.1, is.2) at v))
+
+Offset-made : (c : Cx) (s : Size) (r b : Reg) (d : ℤ)
+    → Ready c
+    → TermOf c s r (SumTerm.Offset b d)
+    → (n : ℕ) × (inner : Size) × Wider s inner
+      × (of_ℤ (size s) d ≡ n % 2 ^ bits (size s))
+      × ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area (past_of c) ρ m
+          → ρ r.id
+            ≡ bin BinOp.Add (size inner) (truncate (size inner) (ρ b.id)) (truncate (size inner) n))
+Offset-made c s r b d ready h =
+    let is = h.11 in
+    (is.2, h.2, h.12, is.5,
+      λ area ρ m p.
+        let v =
+          made_fact c h.0 h.1 h.2 r (Operand.Reg h.3) h.4 ready h.5 h.6 h.7 h.8
+            (one_Stood c h.3 h.0 h.9) h.10 area ρ m p in
+        rw is.0 (rw (is.1, is.3) at v))
+
+-- the sum at a scale, as lea::scaled spells it
+mod _ (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (κ : Choice) where
+  pub Scaled-at : (past : List Mid.Line) (live : Live) (x : Reg) (k : Scale) (z : ℤ)
+      → Passes (live x.id)
+      → κ.class x.id ≡ Class.Int
+      → Moment π G L κ past live λ area ρ m t first.
+        X.address t.gpr (scaled_mem (vreg x) k z) ≡ (ρ x.id * factor k + of_ℤ w64 z) % 2 ^ 64
+  Scaled-at past live x Scale.X1 z l c area ρ m t first p st =
+      let e : ρ x.id * 1 ≡ ρ x.id = omega in
+      rw e (at_base π G L κ past live x z l c area ρ m t first p st)
+  Scaled-at past live x Scale.X2 z l c area ρ m t first p st =
+      let e : ρ x.id + ρ x.id * 1 + of_ℤ w64 z ≡ ρ x.id * 2 + of_ℤ w64 z = omega in
+      at_Indexed π G L κ past live x x Scale.X1 z l c l c area ρ m t first p st ∙ rw e
+  Scaled-at past live x Scale.X4 z l c area ρ m t first p st =
+      at_Scaled π G L κ past live x Scale.X4 z l c area ρ m t first p st
+  Scaled-at past live x Scale.X8 z l c area ρ m t first p st =
+      at_Scaled π G L κ past live x Scale.X8 z l c area ρ m t first p st
+
+-- a constant of the code, in low bits
+low_turn : (s : Size) (x y u v : ℕ)
+    → truncate (size s) u ≡ truncate (size s) v
+    → truncate (size s) (x + y + u) ≡ truncate (size s) (x + v + y)
+low_turn s x y u v e =
+    let turn : x + v + y ≡ x + y + v = omega in
+    rw turn (cut_sum s (x + y) u ∙ rw e (sym (cut_sum s (x + y) v)))
+
+-- ---- the sums of add_addend
+abbrev pub TwoRegs : Cx → Cx → Address → Reg → Reg → Scale → ℤ → Type 0
+TwoRegs c c₁ src b x k d =
+    Fine c₁
+    → (src ≡ Address.Indexed (vreg b) (vreg x) k d)
+      × Passes (is_one_of (noted_of c₁) b.id)
+      × Passes (is_one_of (noted_of c₁) x.id)
+      × ((frame_of c).class b.id ≡ Class.Int)
+      × ((frame_of c).class x.id ≡ Class.Int)
+
+pub other_Scaled : {c c₁ : Cx} (s : Size) (other r i : Reg) (k : Scale) (src : Address)
+    → Ready c
+    → TermOf c s r (SumTerm.Scaled i k)
+    → TwoRegs c c₁ src other i k (pos 0)
+    → SumAt c c₁ s (bin_of BinOp.Add s (Operand.Reg other) (Operand.Reg r)) src
+other_Scaled {c} {c₁} s other r i k src ready h two = record {
+  sum = λ area ρ. ρ other.id + ρ i.id * factor k + of_ℤ w64 (pos 0);
+  at = λ fine π L live₀ live enter noted.
+      let q = two fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0 (
+        at_Indexed π (graph_of c) L κ (past_of c) live other i k (pos 0) (noted _ q.1) q.3
+          (noted _ q.2) q.4);
+  same = λ area ρ m p.
+      let u = Scaled-made c s r i k ready h in
+      let fold =
+        fold_Scaled u.0 k u.2 s u.3 (ρ i.id) (ρ r.id) (ρ other.id) (ρ other.id) (u.4 area ρ m p)
+          refl in
+      let turn : ρ other.id + ρ i.id * factor k + of_ℤ w64 (pos 0)
+          ≡ ρ i.id * factor k + ρ other.id =
+        omega in
+      rw turn (fold ∙ swapped add_commutes s (Operand.Reg other) (Operand.Reg r) area ρ m);
+}
+
+pub other_Offset : {c c₁ : Cx} (s : Size) (other r b : Reg) (d : ℤ) (src : Address)
+    → Ready c
+    → FitsSigned w32 d
+    → TermOf c s r (SumTerm.Offset b d)
+    → TwoRegs c c₁ src b other Scale.X1 d
+    → SumAt c c₁ s (bin_of BinOp.Add s (Operand.Reg other) (Operand.Reg r)) src
+other_Offset {c} {c₁} s other r b d src ready fits h two = record {
+  sum = λ area ρ. ρ b.id + ρ other.id * 1 + of_ℤ w64 d;
+  at = λ fine π L live₀ live enter noted.
+      let q = two fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0 (
+        at_Indexed π (graph_of c) L κ (past_of c) live b other Scale.X1 d (noted _ q.1) q.3
+          (noted _ q.2) q.4);
+  same = λ area ρ m p.
+      let u = Offset-made c s r b d ready h in
+      let low : truncate (size s) (of_ℤ w64 d) ≡ truncate (size s) u.0 = short_cut s d fits ∙ u.3 in
+      let fold =
+        fold_pair s u.2 (ρ b.id) u.0 (ρ r.id) (ρ other.id) (ρ other.id) (u.4 area ρ m p) refl in
+      let one : ρ other.id * 1 ≡ ρ other.id = omega in
+      rw one (
+        low_turn s (ρ b.id) (ρ other.id) (of_ℤ w64 d) u.0 low
+        ∙ fold
+        ∙ swapped add_commutes s (Operand.Reg other) (Operand.Reg r) area ρ m);
+}
+
+-- ---- the sums of add_disp, add_regs and shl
+add_low : (s : Size) (x y : ℕ)
+    → truncate (size s) (x + y) ≡ bin BinOp.Add (size s) (truncate (size s) x) (truncate (size s) y)
+unfolding bin
+add_low s x y = cut_sum s x y
+
+abbrev pub OneReg : Cx → Cx → Address → Reg → Scale → ℤ → Type 0
+OneReg c c₁ src x k d =
+    Fine c₁
+    → (src ≡ scaled_mem (vreg x) k d)
+      × Passes (is_one_of (noted_of c₁) x.id)
+      × ((frame_of c).class x.id ≡ Class.Int)
+
+pub disp_Scaled : {c c₁ : Cx} (s : Size) (a i : Reg) (k : Scale) (d : ℤ) (src : Address)
+    → Ready c
+    → TermOf c s a (SumTerm.Scaled i k)
+    → OneReg c c₁ src i k d
+    → SumAt c c₁ s (bin_of BinOp.Add s (Operand.Reg a) (Operand.Imm (of_ℤ w64 d))) src
+disp_Scaled {c} {c₁} s a i k d src ready h one = record {
+  sum = λ area ρ. ρ i.id * factor k + of_ℤ w64 d;
+  at = λ fine π L live₀ live enter noted.
+      let q = one fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0
+        (Scaled-at π (graph_of c) L κ (past_of c) live i k d (noted _ q.1) q.2);
+  same = λ area ρ m p.
+      let u = Scaled-made c s a i k ready h in
+      fold_Scaled u.0 k u.2 s u.3 (ρ i.id) (ρ a.id) (of_ℤ w64 d) (of_ℤ w64 d) (u.4 area ρ m p) refl;
+}
+
+pub disp_Pair : {c c₁ : Cx} (s : Size) (a b i : Reg) (d : ℤ) (src : Address)
+    → Ready c
+    → TermOf c s a (SumTerm.Pair b i)
+    → TwoRegs c c₁ src b i Scale.X1 d
+    → SumAt c c₁ s (bin_of BinOp.Add s (Operand.Reg a) (Operand.Imm (of_ℤ w64 d))) src
+disp_Pair {c} {c₁} s a b i d src ready h two = record {
+  sum = λ area ρ. ρ b.id + ρ i.id * 1 + of_ℤ w64 d;
+  at = λ fine π L live₀ live enter noted.
+      let q = two fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0 (
+        at_Indexed π (graph_of c) L κ (past_of c) live b i Scale.X1 d (noted _ q.1) q.3
+          (noted _ q.2) q.4);
+  same = λ area ρ m p.
+      let u = Pair-made c s a b i ready h in
+      let one : ρ i.id * 1 ≡ ρ i.id = omega in
+      rw one (
+        fold_pair s u.1 (ρ b.id) (ρ i.id) (ρ a.id) (of_ℤ w64 d) (of_ℤ w64 d) (u.2 area ρ m p) refl);
+}
+
+pub disp_plain : {c c₁ : Cx} (s : Size) (a : Reg) (d : ℤ) (src : Address)
+    → OneReg c c₁ src a Scale.X1 d
+    → SumAt c c₁ s (bin_of BinOp.Add s (Operand.Reg a) (Operand.Imm (of_ℤ w64 d))) src
+disp_plain {c} {c₁} s a d src one = record {
+  sum = λ area ρ. ρ a.id * 1 + of_ℤ w64 d;
+  at = λ fine π L live₀ live enter noted.
+      let q = one fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0
+        (Scaled-at π (graph_of c) L κ (past_of c) live a Scale.X1 d (noted _ q.1) q.2);
+  same =
+      λ area ρ m p. let e : ρ a.id * 1 ≡ ρ a.id = omega in rw e (add_low s (ρ a.id) (of_ℤ w64 d));
+}
+
+pub regs_plain : {c c₁ : Cx} (s : Size) (a b : Reg) (src : Address)
+    → TwoRegs c c₁ src a b Scale.X1 (pos 0)
+    → SumAt c c₁ s (bin_of BinOp.Add s (Operand.Reg a) (Operand.Reg b)) src
+regs_plain {c} {c₁} s a b src two = record {
+  sum = λ area ρ. ρ a.id + ρ b.id * 1 + of_ℤ w64 (pos 0);
+  at = λ fine π L live₀ live enter noted.
+      let q = two fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0 (
+        at_Indexed π (graph_of c) L κ (past_of c) live a b Scale.X1 (pos 0) (noted _ q.1) q.3
+          (noted _ q.2) q.4);
+  same = λ area ρ m p.
+      let e : ρ a.id + ρ b.id * 1 + of_ℤ w64 (pos 0) ≡ ρ a.id + ρ b.id = omega in
+      rw e (add_low s (ρ a.id) (ρ b.id));
+}
+
+word_small : (s : Size) (x y : ℕ)
+    → x ≡ y % 2 ^ bits (size s)
+    → bin BinOp.Add (size s) (truncate (size s) x) (truncate (size s) 0) ≡ x
+unfolding bin
+word_small Size.S32 x y e = omega
+word_small Size.S64 x y e = omega
+
+pub shl_plain : {c c₁ : Cx} (s : Size) (r : Reg) (n : ℕ) (k : Scale) (src : Address)
+    → Scaled n k
+    → OneReg c c₁ src r k (pos 0)
+    → SumAt c c₁ s (bin_of BinOp.Shl s (Operand.Reg r) (Operand.Imm n)) src
+shl_plain {c} {c₁} s r n k src sc one = record {
+  sum = λ area ρ. ρ r.id * factor k + of_ℤ w64 (pos 0);
+  at = λ fine π L live₀ live enter noted.
+      let q = one fine in
+      let κ = choice_of (frame_of c) live₀ enter in
+      moved π (graph_of c) L κ (past_of c) live _ src _ q.0
+        (Scaled-at π (graph_of c) L κ (past_of c) live r k (pos 0) (noted _ q.1) q.2);
+  same = λ area ρ m p.
+      let y = truncate (size s) (ρ r.id) in
+      let word = bin BinOp.Shl (size s) y (truncate (size s) n) in
+      fold_Scaled n k sc s as_wide (ρ r.id) word 0 0 refl refl
+      ∙ word_small s word (y * factor k) (shift_as_Scale sc s y);
+}

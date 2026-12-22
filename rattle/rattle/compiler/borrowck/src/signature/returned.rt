@@ -1,0 +1,625 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Choosing the lifetimes of the real type behind each returned `impl Trait`.
+//!
+//! Each is the longest of the function's own that all that flows into it outlives. Of several unrelated
+//! ones, it is one that outlives the type's `+ 'a`. The usual check then runs with that choice, so a wrong
+//! one is only an error. It is left out if the walk that finds the choice shows that it would pass.
+
+ghost { from Rattle.body.specs.Ranges use IsInRange };
+ghost { from Rattle.borrowck.specs.Faults use FailsIf, KeepsFault, ListsIf };
+ghost { from Rattle.borrowck.specs.Ids.Body use AreOf, body_of };
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows };
+ghost { from Rattle.borrowck.specs.Ids.Walk use IsWalk };
+ghost { from Rattle.known.specs.Bodies use AreReady };
+ghost { from Rattle.types.specs.Checks.Kinds use IsPromise };
+ghost { from Rattle.types.specs.Ranges use Grows as TableGrows };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from Rattle.types.specs.Views use world_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::closures::{ClosureBounds, Order, PassedBounds};
+use crate::context::{Context, Known, Scope};
+use crate::families::members::limits_of;
+use crate::ids::OriginId;
+use crate::origins::Holder;
+use crate::regions::{Instance, Relations};
+use crate::signature::promised::find_named;
+use crate::signature::{Unmet, at_home, lifetime_of, open_index, still_unmet};
+use crate::witnesses::promises::read_promises;
+use crate::{Error, Scratch};
+use base::checked::to_u32;
+use base::{Diagnostics, ItemId, Span};
+use body::{Function, Ranged};
+use known::Listing;
+use limits::CHOICES_TO_TRY_FOR_ONE_WALK;
+use types::{
+    Head, Item, ItemKind, Items, Lifetime, Table, Tested, Ty, View, keeps_promise, lifetime_count,
+    real_count,
+};
+
+/// The open lifetimes are numbered by their place in the type, and the choices by their origin.
+#[derive(Drop)]
+struct Limits {
+    /// One for each of the first rows of origins.
+    choice_count: u32,
+    ruled_out: Vec<(u32, u32)>,
+    /// Each type that has a `+ 'a`, with that choice.
+    promised: Vec<(ItemId, u32)>,
+    /// Of two open lifetimes, the first outlives the second.
+    flows: Vec<(u32, u32)>,
+    /// The same, of two choices.
+    known: Vec<(u32, u32)>,
+    /// Pairs of choices that some body would refuse. One choice alone is there twice.
+    refused: Vec<(Choice, Choice)>,
+    /// Whether the bodies and the promises have no error but for those.
+    is_checked: bool,
+    /// How many more choices may be tried for that.
+    tries_left: u32,
+}
+
+/// An open lifetime, and a choice for it.
+type Choice = (u32, u32);
+
+#[derive(Drop)]
+pub struct RealTypes {
+    pub items: Vec<Item>,
+    /// Whether [`Scratch::check`] and [`Scratch::check_promises`] would find no error with these items.
+    pub is_checked: bool,
+}
+
+impl Scratch {
+    /// Gives the first local items anew, which are the types with their fields.
+    #[cold]
+    pub fn choose_lifetimes(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        bodies: &[(ItemId, &Function)],
+        witnesses: &[(ItemId, Ty)],
+    ) -> Result<Vec<Item>, Error>
+        requires { All (λ it. IsInRange it.1.now) bodies.now }
+        ensures own { FailsIf self.new.walk.relations.tables result }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        let RealTypes { items, .. } = self.choose_and_check(tested, local, bodies, witnesses)?;
+        Ok(items)
+    }
+
+    #[cold]
+    pub fn choose_and_check(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        bodies: &[(ItemId, &Function)],
+        witnesses: &[(ItemId, Ty)],
+    ) -> Result<RealTypes, Error>
+        requires { All (λ it. IsInRange it.1.now) bodies.now }
+        ensures own { FailsIf self.new.walk.relations.tables result }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        self.forgive();
+        let bodies = known::in_range(bodies).ok_or(Error::IllFormed)?;
+        let chosen = self.choose(tested, local, &bodies, witnesses);
+        self.walk.relations.tables.fault()?;
+        chosen.ok_or(Error::IllFormed)
+    }
+
+    /// `None` if what elaboration gave is ill formed.
+    fn choose(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        bodies: &[(ItemId, Ranged<'_>)],
+        witnesses: &[(ItemId, Ty)],
+    ) -> Option<RealTypes>
+        ensures own { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        let hidden_count = real_count(local);
+        let open = &local[..hidden_count];
+        let (mut trial, count) = with_lifetimes(open, None)?;
+        trial.extend_from_slice(&local[hidden_count..]);
+
+        let inherited = lifetime_count(open.first()?) as usize;
+        let mut limits = Limits {
+            choice_count: to_u32(inherited + 1),
+            ruled_out: Vec::new(),
+            promised: promised_choices(tested.items(), open),
+            flows: Vec::new(),
+            known: Vec::new(),
+            refused: Vec::new(),
+            is_checked: false,
+            tries_left: CHOICES_TO_TRY_FOR_ONE_WALK,
+        };
+        if count > 0 && inherited > 0 {
+            self.walk.relations.unheld.is_tracked = goes_by_held(tested.items(), open, bodies);
+            let (mut marks, mut listing) = (tested.marks(), Listing::new());
+            let known = Known::of_bodies(
+                tested,
+                &mut marks,
+                &mut listing,
+                &trial,
+                inherited,
+                bodies,
+            )?;
+            limits.is_checked = !self.walk.relations.unheld.is_tracked
+                && is_usual(known, bodies, open, inherited);
+            self.find_limits(known, bodies, count, inherited, &mut limits);
+
+            let relations = &mut self.walk.relations;
+            relations.open_count = count;
+            for &(owner, witness) in witnesses {
+                if require_promise(relations, tested, &trial, owner, witness).is_some() {
+                    limits.add_promise(relations);
+                }
+            }
+            relations.open_count = 0;
+        }
+
+        limits.spread();
+        Some(RealTypes {
+            items: with_lifetimes(open, Some(&limits))?.0,
+            is_checked: limits.is_checked && limits.suit_all(open.first()?.id(), count),
+        })
+    }
+
+    /// Checks that each witness shows what its impl says, at the lifetimes that the impl has. No method
+    /// need mention those. The first local items are the types with their fields.
+    #[cold]
+    pub fn check_promises(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        witnesses: &[(ItemId, Ty)],
+    ) -> Diagnostics<Error>
+        ensures own { ListsIf self.new.walk.relations.tables result }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        self.forgive();
+        self.walk.relations.unheld.is_tracked = true;
+        let mut errors = Diagnostics::new();
+        if let Err(error) = self.first_broken_promise(tested, local, witnesses) {
+            errors.report(Span::new(0, 0), error);
+        }
+        self.report_fault(&mut errors);
+        errors
+    }
+
+    fn first_broken_promise(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        witnesses: &[(ItemId, Ty)],
+    ) -> Result<(), Error>
+        ensures own { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        let relations = &mut self.walk.relations;
+        for &(owner, witness) in witnesses {
+            require_promise(relations, tested, local, owner, witness).ok_or(Error::IllFormed)?;
+            let all_unmet = still_unmet(relations);
+            if relations.tables.has_errors() {
+                return Err(Error::NotGeneralEnough);
+            }
+            if let Some(unmet) = all_unmet.first() {
+                let longer = relations.subject(unmet.longer);
+                return Err(Error::MustOutlive { longer });
+            }
+        }
+        Ok(())
+    }
+
+    fn find_limits(
+        &mut self,
+        known: Known<'_>,
+        bodies: &[(ItemId, Ranged<'_>)],
+        count: u32,
+        inherited: usize,
+        limits: &mut Limits,
+    )
+        requires { AreReady known inherited bodies.now }
+        ensures { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        let mut order = Order::innermost_first(known, bodies, inherited);
+        let mut closures = PassedBounds::new();
+        while let Some((index, closure)) = order.next() {
+            let (id, function) = known.body_at(bodies, inherited, index);
+            let context = Context::new(known, id, function, &closures);
+            self.walk.relations.open_count = if closure.is_some() { 0 } else { count };
+            let mut moved = Diagnostics::new();
+            self.moves.run(&context, &mut moved);
+            self.walk.run(&context, self.moves.may_drop(), false, true);
+
+            let relations = &mut self.walk.relations;
+            let mut bounds = ClosureBounds::new(
+                &context,
+                relations,
+                closure,
+                order.is_method(index),
+                inherited,
+            );
+            self.check_bounds(&context, &mut bounds);
+            limits.is_checked &= moved.is_empty();
+            self.add_limits(&context, limits, index == 0);
+            closures.add(bounds);
+        }
+        self.walk.relations.open_count = 0;
+    }
+
+    fn add_limits(&mut self, context: &Context<'_>, limits: &mut Limits, is_own_body: bool)
+        requires { IsWalk self.old.walk × AreOf (body_of context.now) self.old.walk.facts }
+        ensures { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        limits.add(&mut self.walk.relations, is_own_body);
+        limits.is_checked = limits.is_checked && self.passes_rest(context);
+        self.errors.clear();
+    }
+
+    /// Does what is left of the usual check. What it finds holds at any choice only if no flow waited
+    /// for others, and no loan was followed by path.
+    fn passes_rest(&mut self, context: &Context<'_>) -> bool
+        requires { IsWalk self.old.walk × AreOf (body_of context.now) self.old.walk.facts }
+        ensures { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        let relations = &mut self.walk.relations;
+        if context.chosen.has_openings
+            || !relations.projections.is_empty()
+            || relations.tables.has_errors()
+        {
+            return false;
+        }
+        self.loans.run(
+            context,
+            &self.walk.facts,
+            &mut relations.tables,
+            &relations.unheld,
+            &mut self.errors,
+        );
+        self.errors.is_empty() && self.loans.by_path.is_empty()
+    }
+}
+
+/// Whether the usual check starts as this one does, and the function returns one such type, at its
+/// own lifetimes in order.
+fn is_usual(
+    known: Known<'_>,
+    bodies: &[(ItemId, Ranged<'_>)],
+    open: &[Item],
+    inherited: usize,
+) -> bool {
+    let (Some(&(_, function)), [real]) = (bodies.first(), open) else {
+        return false;
+    };
+    let Some(returned) = find_named(function.table(), function.result(), real.id()) else {
+        return false;
+    };
+    let mut lifetimes = function.table().lifetimes_at(returned).iter().enumerate();
+    function.generics().lifetimes().len() == inherited
+        && lifetimes.all(|(index, it)| *it == Lifetime::Declared(index as u32))
+        && limits_of(known.items(), bodies).is_empty()
+}
+
+/// Whether one of its lifetimes is still to be chosen.
+pub fn is_open(relations: &Relations, bound: Unmet) -> bool {
+    open_index(relations, bound.longer).is_some() || open_index(relations, bound.shorter).is_some()
+}
+
+/// Also counts the open lifetimes. With no limits yet, each gets a stand-in.
+fn with_lifetimes(open: &[Item], limits: Option<&Limits>) -> Option<(Vec<Item>, u32)> {
+    let (mut all, mut count) = (Vec::new(), 0);
+    for item in open {
+        let (filled, next) = filled_from(item, count, limits)?;
+        all.push(filled);
+        count = next;
+    }
+    Some((all, count))
+}
+
+fn filled_from(item: &Item, first: u32, limits: Option<&Limits>) -> Option<(Item, u32)> {
+    let field = item.only_field()?;
+    if !item.table().has(field) {
+        return None;
+    }
+    match limits {
+        Some(found) => item.with_field_lifetimes(field, first, &|it| found.longest(item.id(), it)),
+        None => item.with_field_lifetimes(field, first, &|it| Lifetime::InferredTogether(!it)),
+    }
+}
+
+/// Whether only what a value holds may rule a choice out. That is so if it has to be `'static`, or may
+/// come from another function's `impl Trait + 'a`.
+fn goes_by_held(items: &Items, open: &[Item], bodies: &[(ItemId, Ranged<'_>)]) -> bool {
+    let Some(&(function, _)) = bodies.first() else {
+        return false;
+    };
+    is_any_static(items, open)
+        || bodies
+            .iter()
+            .any(|it| uses_a_promise(items, function, it.1.table()))
+}
+
+fn uses_a_promise(items: &Items, function: ItemId, table: &Table) -> bool {
+    for index in 0..table.len() {
+        if let Head::Named(id) = table.head_at(Ty::from_index(index))
+            && items.promised_by(id).is_some()
+            && items.returner_of(id) != Some(function)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn promised_choices(items: &Items, open: &[Item]) -> Vec<(ItemId, u32)> {
+    let mut all = Vec::new();
+    for item in open {
+        if let Some(Lifetime::Declared(index)) = items.promised_by(item.id()) {
+            all.push((item.id(), index.saturating_add(1)));
+        }
+    }
+    all
+}
+
+fn is_any_static(items: &Items, open: &[Item]) -> bool {
+    for item in open {
+        if items.promised_by(item.id()) == Some(Lifetime::Static) {
+            return true;
+        }
+    }
+    false
+}
+
+/// An impl's header, in a copy of its table that has the real types and its witness too.
+#[derive(Drop)]
+struct Promise<'a> {
+    owner: &'a Item,
+    table: Table,
+    header: Ty,
+    /// The header, with the real types in place.
+    bound: Ty,
+    witness: Ty,
+}
+
+impl<'a> Promise<'a> {
+    /// `None` if what elaboration gave is ill formed.
+    fn new(items: &'a Items, local: &'a [Item], owner: ItemId, witness: Ty) -> Option<Self>
+        ensures {
+            IfSome result λ it.
+              Has it.table it.header
+              × IsPromise (world_of items.now local.now) it.table it.owner.now it.bound it.witness
+        }
+    {
+        let view = View::new(items, local);
+        let item = view.find(owner)?;
+        let ItemKind::Impl(promised) = item.kind() else {
+            return None;
+        };
+        let (header, mut table) = (promised.implements()?, item.table().clone());
+        if !table.has(header) || !table.has(promised.self_ty()) {
+            return None;
+        }
+        let reals = &local[..real_count(local)];
+        let from = named(reals, table.head_at(promised.self_ty()))?.table();
+        if !from.has(witness) || table.missing_parameter(from).is_some() {
+            return None;
+        }
+
+        let given = table.push_copy_at(from, witness);
+        let bound = push_revealed(&mut table, header, reals)?;
+        if !keeps_promise(view, &table, item, bound, given) {
+            return None;
+        }
+        Some(Promise {
+            owner: item,
+            table,
+            header,
+            bound,
+            witness: given,
+        })
+    }
+}
+
+fn named<'a>(reals: &'a [Item], head: Head) -> Option<&'a Item> {
+    for real in reals {
+        if head == Head::Named(real.id()) {
+            return Some(real);
+        }
+    }
+    None
+}
+
+fn push_revealed(table: &mut Table, ty: Ty, reals: &[Item]) -> Option<Ty>
+    requires { Has table.old ty }
+    ensures grows { TableGrows table.old table.new }
+    ensures has { HasAny table.new result }
+{
+    let (mut heads, mut fields) = (Vec::new(), Vec::new());
+    for real in reals {
+        let (head, from, field) = (Head::Named(real.id()), real.table(), real.only_field()?);
+        if table.contains_at(ty, head) {
+            if !from.has(field) || table.missing_parameter(from).is_some() {
+                return None;
+            }
+            heads.push(head);
+            fields.push(table.push_copy_at(from, field));
+        }
+    }
+    Some(table.push_replaced(ty, &heads, &fields))
+}
+
+/// Starts on an impl, and asks that the witness shows its header with the real types in place.
+fn require_promise(
+    relations: &mut Relations,
+    tested: &mut Tested<'_>,
+    local: &[Item],
+    owner: ItemId,
+    witness: Ty,
+) -> Option<()>
+    ensures kept { KeepsFault relations.old.tables relations.new.tables }
+    ensures refused { result ≡ None → relations.new.tables.refused ≡ 1 }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+{
+    let Some(promise) = Promise::new(tested.items(), local, owner, witness) else {
+        relations.tables.refuse();
+        return None;
+    };
+    let mut marks = tested.marks();
+    let Some(known) = Known::of_table(tested, &mut marks, local, &promise.table) else {
+        relations.tables.refuse();
+        return None;
+    };
+    let scope = Scope::tested(known, &promise.table, promise.owner.generics());
+    relations.start(&scope);
+    relations.signature_type(&scope, promise.header);
+
+    let (home, own) = at_home(relations, &scope);
+    let within = Instance {
+        reading: relations.stored.new_reading(),
+        ..Instance::new(own.lifetimes, own.arguments)
+    };
+    let (wanted, placeholders) = relations.bound_in(
+        &scope,
+        home,
+        promise.bound,
+        within,
+        Holder::Placeholder,
+    );
+    let shown = relations.evidence_of(&scope, home, promise.witness, within);
+    relations.meet(&scope, shown, wanted, placeholders);
+    read_promises(relations, &scope);
+    Some(())
+}
+
+impl Limits {
+    fn add_promise(&mut self, relations: &mut Relations)
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        let is_kept = self.add(relations, false);
+        self.is_checked &= is_kept
+            && relations.projections.is_empty()
+            && !relations.tables.has_errors();
+    }
+
+    /// Says whether each unmet bound is on an open lifetime.
+    fn add(&mut self, relations: &mut Relations, is_own_body: bool) -> bool
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        let mut are_open = true;
+        for unmet in still_unmet(relations) {
+            match (
+                open_index(relations, unmet.longer),
+                open_index(relations, unmet.shorter),
+            ) {
+                (Some(longer), Some(shorter)) => {
+                    self.flows.push((longer, shorter));
+                    self.refuse_between(relations, longer, shorter);
+                }
+                (None, Some(shorter)) => {
+                    self.may_try(self.choice_count);
+                    for choice in 0..self.choice_count {
+                        if !relations.is_known(unmet.longer, OriginId::new(choice)) {
+                            self.ruled_out.push((shorter, choice));
+                        }
+                    }
+                }
+                (Some(longer), None) => self.refuse_short(relations, longer, unmet.shorter),
+                (None, None) => are_open = false,
+            }
+        }
+
+        for longer in 0..self.choice_count {
+            for shorter in 0..self.choice_count {
+                if is_own_body
+                    && relations.is_known(OriginId::new(longer), OriginId::new(shorter))
+                {
+                    self.known.push((longer, shorter));
+                }
+            }
+        }
+        are_open
+    }
+
+    /// With too many tries, the usual check is the cheaper way.
+    fn may_try(&mut self, count: u32) -> bool {
+        self.is_checked &= count <= self.tries_left;
+        self.tries_left = self.tries_left.saturating_sub(count);
+        self.is_checked
+    }
+
+    fn refuse_short(&mut self, relations: &Relations, longer: u32, shorter: OriginId) {
+        if !self.may_try(self.choice_count) {
+            return;
+        }
+        for choice in 0..self.choice_count {
+            if !relations.is_known(OriginId::new(choice), shorter) {
+                self.refused.push(((longer, choice), (longer, choice)));
+            }
+        }
+    }
+
+    fn refuse_between(&mut self, relations: &Relations, longer: u32, shorter: u32) {
+        if !self.may_try(self.choice_count.saturating_mul(self.choice_count)) {
+            return;
+        }
+        'longer: for first in 0..self.choice_count {
+            'shorter: for second in 0..self.choice_count {
+                if !relations.is_known(OriginId::new(first), OriginId::new(second)) {
+                    self.refused.push(((longer, first), (shorter, second)));
+                }
+            }
+        }
+    }
+
+    /// Whether the only type's longest choices meet every bound that was found.
+    fn suit_all(&self, ty: ItemId, count: u32) -> bool {
+        let mut chosen = Vec::new();
+        for open in 0..count {
+            let Some(choice) = self.best(ty, open) else {
+                return false;
+            };
+            chosen.push((open, choice));
+        }
+        let mut refused = self.refused.iter();
+        !refused.any(|it| chosen.contains(&it.0) && chosen.contains(&it.1))
+    }
+
+    fn spread(&mut self) {
+        let mut pending = self.ruled_out.clone();
+        while let Some((open, choice)) = pending.pop() {
+            for &(longer, shorter) in &self.flows {
+                if longer == open && !self.ruled_out.contains(&(shorter, choice)) {
+                    self.ruled_out.push((shorter, choice));
+                    pending.push((shorter, choice));
+                }
+            }
+        }
+    }
+
+    /// If no choice is left it is `'static`, and `suit_all` leaves the error to the usual check.
+    fn longest(&self, ty: ItemId, open: u32) -> Lifetime {
+        lifetime_of(OriginId::new(self.best(ty, open).unwrap_or(0)))
+    }
+
+    /// The type's `+ 'a`, unless that is ruled out.
+    fn preferred(&self, ty: ItemId, open: u32) -> Option<u32> {
+        let &(_, choice) = self.promised.iter().find(|it| it.0 == ty)?;
+        (choice < self.choice_count && !self.ruled_out.contains(&(open, choice))).then_some(choice)
+    }
+
+    fn best(&self, ty: ItemId, open: u32) -> Option<u32> {
+        let mut best = self.preferred(ty, open);
+        for choice in 0..self.choice_count {
+            let is_longer = match best {
+                Some(other) => self.known.contains(&(choice, other)),
+                None => true,
+            };
+            if is_longer && !self.ruled_out.contains(&(open, choice)) {
+                best = Some(choice);
+            }
+        }
+        best
+    }
+}

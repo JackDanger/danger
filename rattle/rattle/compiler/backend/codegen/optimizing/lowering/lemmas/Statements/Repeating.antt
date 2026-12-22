@@ -1,0 +1,267 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An array that has one value in every element.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_rules.specs.Lemmas.Builtins.Bulk.Repeating use repeat_rule
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use operand_size
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Known use this
+from Rattle.to_mid.specs.Internal.Builtins.Loops use AreRepeated, FillsMemory
+from Rattle.to_mid.specs.Internal.Moves use Assigns, Nowhere, Part, byte_of, nothing, start_of
+from Rattle.to_mid.specs.Internal.Operands use Denotes
+from Rattle.to_mid.specs.Internal.Statements use LowersStatement, Setting, scope_of, setting
+from Rattle.to_mid.specs.Internal.Temporaries use World, address_at
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use extends, still_ready
+from Rattle.to_mid.specs.Lemmas.Building.Lists use earlier_or_last
+from Rattle.to_mid.specs.Lemmas.Building.Writing use no_code
+from Rattle.to_mid.specs.Lemmas.Moving.Assigning use assigns_achieve, stands_for_found
+from Rattle.to_mid.specs.Lemmas.Moving.Freeing use is_free_of
+from Rattle.to_mid.specs.Lemmas.Moving.Keeping use
+    Avoids, can_assign, in_memory, in_registers, in_sight, is_kept, slice, stays_in_home,
+    written_from
+from Rattle.to_mid.specs.Lemmas.Moving.Putting use
+    after_computing, can_put_after, puts_achieve, shows_when_kept, world_of
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    advances_then, computing_advances, moves_less, moves_nothing
+from Rattle.to_mid.specs.Lemmas.Statements.Aggregates use lowers_assignment
+from Rattle.to_mid.specs.Lemmas.Statements.Constructing use
+    operand_avoids, operand_is_spelled, stands_in
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, value-Source as Source,
+    value-Value as Held
+from RattleLanguage.Proofs.Options use index_in_bounds
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Proofs.Numbers use mul-add-le
+from RattleTables.Proofs.Lists use element_at
+from native.List use get_elem?, length-append
+from native.Nat use mul-div_cancel, zero-div
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub once_more : (element : Held) (times : ℕ) (parts : List Part)
+    → AreRepeated element times parts
+    → AreRepeated element (times + 1) (parts ++ [ (times * element.size, element) ])
+once_more element times parts (counted, each) = (length-append parts _ ∙ ap (◌+ 1) counted,
+    λ index part found. elim (earlier_or_last parts _ index part found) [
+      | inl earlier ↦ each index part earlier
+      | inr (is_last, same) ↦ rw (is_last, counted) same
+    ])
+
+-- The code finds the number of elements, unless there are no bytes.
+pub elements_fit : (total count size held : ℕ)
+    → (total ≡ count * size) × (total < 2 ^ 31) × (held ≡ min size (2 ^ 31))
+    → ((total ≡ 0) × (total / held ≡ 0))
+      ⊎ ((total / held ≡ count) × (held ≡ size) × (0 < count × count < 2 ^ 31))
+elements_fit total zero _ held facts =
+    let is_empty : total ≡ 0 = omega only facts.0 in inl (is_empty, rw is_empty (zero-div held))
+elements_fit total (suc _) zero held facts =
+    let is_empty : total ≡ 0 = omega only facts.0 in inl (is_empty, rw is_empty (zero-div held))
+elements_fit _ (suc more) (suc less) held facts =
+    let is_size : held ≡ suc less = omega only facts in
+    inr (rw (facts.0, is_size) (mul-div_cancel (suc more) omega), is_size, omega only facts)
+
+-- An element with no bytes needs no code.
+pub fills_nothing : (out : Builder) (start : Addr) (element : Held) (times : Word)
+    → ((world : World) (regs : Regs) (i : ℕ) → byte_of world regs element i ≡ none)
+    → FillsMemory out out start element times
+fills_nothing out _ _ _ is_blank = (refl,
+    moves_less nothing _ _ _ (moves_nothing nothing Nowhere (λ _ _. Unit) (no_code out))
+      λ world regs _ _. (tt, λ _ kept. kept, λ _ never. absurd never,
+        λ _ _ _ _ _ _. record {
+          each = λ i _ _ found. absurd (cc only (sym (is_blank world regs i) ∙ found));
+        }))
+
+are_closed : (is_open first rest : Bool)
+    → not is_open && (first && rest) ≡ true
+    → (is_open ≡ false) × (first ≡ true)
+are_closed _ _ _ closed = grind_qf only closed
+
+whole_slice : (world : World) (regs : Regs) (home held : Held)
+    → (held.start ≡ 0) × Avoids world regs home (slice held 0 held.size)
+    → Avoids world regs home held
+whole_slice world regs home held (starts, avoids) =
+    subst (λ start. Avoids world regs home (record held { start = start })) (sym starts) avoids
+
+mod _ (old middle new : Lowering) (local : ℕ) (source : Operand) (home element : Held)
+    (is_home : get_elem? old.homes local ≡ some home) (denotes : Denotes old middle source element)
+    (kept : setting new ≡ setting middle) (ty : Mir.Ty) (rest : List Mir.Operand) where
+  abbrev Repeats : Type 1
+  Repeats =
+      LowersStatement old new
+        (Mir.assign local (Mir.intrinsic (Mir.Intrinsic.repeat ty) (operand_of source ∷ rest)))
+
+  pub repeats_in_parts : (parts : List Part)
+      → AreRepeated element (home.size / element.size) parts
+      → Assigns middle.out new.out home parts
+      → Repeats
+  repeats_in_parts parts (counted, each) assigns =
+      let (so_far, computes) = stands_in old old middle source element refl (omega only) denotes in
+      let same = kept ∙ so_far in
+      let advances = advances_then (computing_advances computes).0 assigns.1.advances in
+      lowers_assignment old new local _ same λ ready is_free.
+        assigns_achieve old new middle.out local home parts _ _ ready same is_home computes assigns
+          λ it graph _ _ fits later assigning admits.
+            let (is_shut, source_closed) =
+              are_closed (it.plan.is_open local) _ _ admits.is_closed in
+            let free = is_free_of {it = it} is_shut admits.spares in
+            repeat_rule it local ty (operand_of source) rest is_free is_shut fits.are_covered
+              λ known now whole value count due is_value differs has_total.
+                assigning (scope_of old) known now whole _ _ (omega only) due free
+                  λ _ last bytes _ shows (_, stands).
+                    let world = world_of new it graph now bytes in
+                    let size = operand_size it (operand_of source) in
+                    let spelled =
+                      operand_is_spelled ready same advances fits later due is_shut is_home last
+                        bytes source element value shows source_closed is_value stands in
+                    let planned = fits.has_homes local home is_shut is_home in
+                    let listed = λ (k : ℕ) (part : Part) (found : get_elem? parts k ≡ some part).
+                      index_in_bounds parts k part found in
+                    elim (elements_fit home.size count size element.size
+                      (planned.0 ∙ has_total, planned.1, spelled.has_size)) [
+                        | inl (is_empty, no_parts) ↦ record {
+                          each = λ k part found.
+                              absurd (omega only (listed k part found, counted, no_parts));
+                          are_disjoint = λ i _ a _ found _ _.
+                              absurd (omega only (listed i a found, counted, no_parts));
+                          is_right = λ _ _ inside _. absurd (omega only (inside, is_empty));
+                        }
+                        | inr (is_count, is_size, has_some) ↦
+                            let total : home.size ≡ count * element.size =
+                              rw is_size (planned.0 ∙ has_total) in
+                            let at : (k : ℕ) (part : Part)
+                                → get_elem? parts k ≡ some part
+                                → (part ≡ (k * element.size, element))
+                                  × (k * element.size + element.size ≤ home.size) =
+                              λ k part found.
+                                let fits_in =
+                                  mul-add-le k element.size count element.size
+                                    (omega only (listed k part found, counted, is_count)) omega in
+                                (each k part found, omega only (fits_in, total)) in
+                            let avoids = whole_slice world last home element (
+                              operand_avoids ready same advances fits later due is_shut is_home last
+                                bytes shows.1.pins source element 0 element.size source_closed
+                                (free.is_written, λ other _. free.is_clear other)
+                                (differs has_some.0) stands (omega only)) in
+                            record {
+                              each = λ k part found.
+                                  rw (at k part found).0
+                                    (spelled.is_readable, (at k part found).1, inl avoids);
+                              are_disjoint = λ i j a b first second before.
+                                  rw ((at i a first).0, (at j b second).0)
+                                    (grind_qf only
+                                      (mul-add-le i element.size j element.size before omega));
+                              is_right = λ _ byte _ from_part index i inside is_at.
+                                  let (part, found) =
+                                    element_at parts index
+                                      (omega only (inside, counted, is_count)) in
+                                  let is_part = (at index part found).0 in
+                                  stands_for_found (Stands (this it) now) _ _ byte tt
+                                    (spelled.each i inside.1)
+                                    λ n has_byte.
+                                      from_part index _ i n (rw is_part at found)
+                                        (rw is_size (inside.1, is_at)) has_byte;
+                            }
+                      ]
+
+  pub repeats_in_memory : (start : Addr)
+      → home.source ≡ Source.Memory start
+      → FillsMemory middle.out new.out start element (Word.Imm (home.size / element.size))
+      → Repeats
+  repeats_in_memory start is_memory (_, fills) =
+      let (so_far, computes) = stands_in old old middle source element refl (omega only) denotes in
+      let same = kept ∙ so_far in
+      let moves = after_computing computes fills in
+      let is_listed = ap (λ (own : Setting). get_elem? own.fixed.homes local) same ∙ is_home in
+      lowers_assignment old new local _ same λ ready is_free.
+        let is_ready = still_ready old new ready same (extends moves.advances) in
+        puts_achieve old new local moves _ ready same λ it graph _ _ fits later putting admits.
+          let (is_shut, source_closed) = are_closed (it.plan.is_open local) _ _ admits.is_closed in
+          let free = is_free_of {it = it} is_shut admits.spares in
+          repeat_rule it local ty (operand_of source) rest is_free is_shut fits.are_covered
+            λ known now whole value count due is_value differs has_total.
+              putting (scope_of old) known now whole _ _ (omega only) due (λ _ _ _. refl)
+                λ regs bytes shows _. can_put_after old.out middle.out _ regs λ last is_found.
+                  let world = world_of new it graph now bytes in
+                  let size = operand_size it (operand_of source) in
+                  let shown =
+                    shows_when_kept ready same later due middle.out regs last bytes
+                      fills.advances.registers is_found.0 shows in
+                  let spelled =
+                    operand_is_spelled ready same moves.advances fits later due is_shut is_home last
+                      bytes source element value shown source_closed is_value is_found.1 in
+                  let planned = fits.has_homes local home is_shut is_home in
+                  let (_, starts, is_in_area) = ready.homes local home is_home in
+                  let has_bytes = (is_in_area start is_memory).2 in
+                  let first = address_at world last start in
+                  let begins : start_of world last home ≡ some first =
+                    rw (is_memory, starts) (ap some omega) in
+                  let writable =
+                    (can_assign new is_ready it graph later _ known now _ due.is_valid
+                        due.is_settled local home (is_shut, is_listed) free.is_written last bytes
+                        shown.1.pins [] (λ _ _ never. absurd (cc only never))
+                        λ _ _ _ _ never. absurd (cc only never)).can_write
+                      first begins in
+                  elim (elements_fit home.size count size element.size
+                    (planned.0 ∙ has_total, planned.1, spelled.has_size)) [
+                      | inl (is_empty, _) ↦ absurd (omega only (is_empty, has_bytes))
+                      | inr (is_count, is_size, has_some) ↦
+                          let total : count * element.size ≡ home.size =
+                            rw is_size (sym (planned.0 ∙ has_total)) in
+                          let avoids = whole_slice world last home element (
+                            operand_avoids ready same moves.advances fits later due is_shut is_home
+                              last bytes shown.1.pins source element 0 element.size source_closed
+                              (free.is_written, λ other _. free.is_clear other) (differs has_some.0)
+                              is_found.1 (omega only)) in
+                          let at_home = λ (address : ℕ).
+                            stays_in_home new is_ready it graph later _ known now _ due.is_valid
+                              due.is_settled local home (is_shut, is_listed) free.is_written last
+                              bytes shown.1.pins first address begins in
+                          record {
+                            needs =
+                                rw (is_count, total) (omega only has_some.1, spelled.is_readable,
+                                    writable, λ from comes. avoids.bytes first from begins comes);
+                            may =
+                                λ address inside. at_home address (rw (is_count, total) at inside);
+                            meets = λ other address is_read inside.
+                                free.is_clear other address is_read
+                                  (at_home address (rw (is_count, total) at inside));
+                            keeps = λ _ _ _ _ _ _ never. absurd never;
+                            gives = λ new_regs filled gave.
+                                elim (is_kept new is_ready it graph later _ known now _ due.is_valid
+                                  due.is_settled local home (is_shut, is_listed)) [
+                                    | in_registers _ nowhere _ ↦
+                                        absurd (cc only (sym (nowhere last bytes) ∙ begins))
+                                    | in_memory begin is_planned _ there _ ↦
+                                        let is_first =
+                                          some-injective _ first
+                                            (sym (there last bytes shown.1.pins) ∙ begins) in
+                                        let (_, _, is_clean, reads) =
+                                          written_from it _ begin is_planned in
+                                        (is_clean new_regs,
+                                          λ at byte _ is_there index i inside is_at.
+                                            let place : begin + at
+                                                ≡ first + index * element.size + i =
+                                              rw is_size (omega only (is_first, is_at)) in
+                                            stands_for_found (Stands (this it) now) _ _ byte tt
+                                              (spelled.each i inside.1)
+                                              λ n has_byte.
+                                                sym (
+                                                  some-injective _ byte
+                                                    (sym (reads new_regs filled at) ∙ is_there))
+                                                ∙ ap filled place
+                                                ∙ (gave index (rw is_count inside.0)).each i n
+                                                    (rw is_size inside.1) has_byte)
+                                    | in_sight _ is_it _ _ _ ↦
+                                        absurd (false≢true (sym (rw is_it at free.is_written)))
+                                  ];
+                          }
+                    ]

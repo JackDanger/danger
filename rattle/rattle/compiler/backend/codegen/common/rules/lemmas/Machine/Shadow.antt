@@ -1,0 +1,301 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR loads from and stores to a block in the shadow, and Mid stands still.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points, SpillsArePrivate, held_at
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use IsLive
+from Rattle.o3_rules.specs.Lemmas.Machine.Moving use
+    by_local, holds_more, is_constant, laid_out_after, moved, same_in_place
+from Rattle.o3_rules.specs.Lemmas.Machine.Storage use HasChanged
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Describes, Goes, IsLaidOut, IsShadowed, setting
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use has_byte, is_own, is_private, is_real, own_part
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use MayFollow, at_builtin, resumed
+from RattleFunction.Proofs.Blocks use
+    PointsInto, load_is_possible, load_reads, set_changes, store_is_possible, store_writes
+from RattleFunction.Proofs.Frame use
+    Grows, Slots, change_agrees, change_grows, or_else, own_at, own_found, same_place, with_slot,
+    with_slot_elsewhere, with_slot_here
+from RattleFunction.Proofs.Moves use loaded_byte, mapped_done
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use from_offset, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use any, only_if
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use access_at
+from RattleMemory.Memory use Block, Memory, block_id, load_bytes, store_bytes
+from RattleMemory.Result use done
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record HasIdled (this : Activation) (now later : MirState) (next : Thread) : Type 0 where
+  pub thread : later.thread ≡ next
+  pub holds_more : held_at this.frame now ≼ held_at this.frame later
+  pub memory : later.memory ≡ now.memory
+  pub frames : later.frames ≡ now.frames
+  pub tables : later.tables ≡ now.tables
+
+mod _ (this : Activation) {slots : Slots} {now : MirState} (laid_out : IsLaidOut this slots now)
+    (id : BlockId) (part : Block) (is_slot : slots id ≡ some part)
+    (is_hidden : is_real part ≡ false) where
+  -- This follows `hidden_block` in `RattleFunction.Proofs.Moves`.
+  slot_is_block :
+      (get_elem? now.memory id ≡ some part) × (part.live && is_own (setting this) part ≡ true)
+  slot_is_block =
+      let (own, found, is_live, erased) = own_found (setting this) now.memory id part (
+        laid_out.blocks id
+        ∙ ap (λ it. or_else it (own_part (setting this) this.start.memory id)) is_slot) in
+      let not_real : is_real own ≡ false =
+        ap (λ it. is_real (record part { addresses = it }))
+          (same_place (setting this) (is_real own) own part erased).0
+        ∙ is_hidden in
+      let same : own ≡ part =
+        ap (λ it. cond it (record own { contents = λ _. uninit; exposed = false }) own)
+          (sym not_real)
+        ∙ erased in
+      (found ∙ ap some same,
+        ap (λ (it : Block). it.live && is_own (setting this) it) (sym same) ∙ is_live)
+
+  mod _ (pointer : Pointer) (has_id : block_id pointer ≡ some id) where
+    pub may_follow_hidden : MayFollow (setting this) now.memory pointer
+    may_follow_hidden other is_it =
+        let same : other ≡ id = some-injective other id (sym is_it ∙ has_id) in
+        rw (same, slot_is_block.0) (grind_qf only slot_is_block.1)
+
+    is_reached : (size : ℕ) (other : BlockId) (block : Block)
+        → PointsInto now.memory pointer size (other, block)
+        → (other ≡ id)
+          × (block ≡ part)
+          × (is_inside (range pointer.address size) part.addresses ≡ true)
+    is_reached size other block points =
+        let same_id : other ≡ id = some-injective other id (sym points.0 ∙ has_id) in
+        let same : block ≡ part =
+          some-injective block part
+            (sym points.1 ∙ ap (get_elem? now.memory) same_id ∙ slot_is_block.0) in
+        (same_id, same, rw (← same) (grind_qf only points.2))
+
+    abbrev pub written : (size : ℕ) → Mir.Bytes → Block
+    written size stored = record part {
+      contents = overwrite (range pointer.address size) stored part.contents;
+    }
+
+    pub record HasWritten (size : ℕ) (stored : Mir.Bytes) (thread : Thread) (later : MirState)
+        : Type 0 where
+      pub is_inside : is_inside (range pointer.address size) part.addresses ≡ true
+      pub is_live : IsLive later.memory pointer size
+      pub changed :
+          HasChanged this now later thread (with_slot slots id (some (written size stored)))
+      pub same_private : (address : ℕ)
+          → is_private (setting this) later.memory address
+            ≡ is_private (setting this) now.memory address
+      pub same_bytes :
+          (address : ℕ) → any (has_byte address) later.memory ≡ any (has_byte address) now.memory
+
+    has_written : (size : ℕ) (stored : Mir.Bytes) (thread : Thread)
+        → PointsInto now.memory pointer size (id, part)
+        → HasWritten size stored thread (
+            moved now thread
+              (set now.memory id (written size stored))
+              (access_at pointer size true false))
+    has_written size stored thread points =
+        let new = written size stored in
+        let after = set now.memory id new in
+        let access = access_at pointer size true false in
+        let (found, is_live) = slot_is_block in
+        let changes = set_changes now.memory id part new found in
+        let grows : Grows (setting this) now.memory after = change_grows changes λ other also.
+          let equal = some-injective part other (sym found ∙ also) in
+          (λ i. (equal i).kind, λ i. (equal i).addresses) in
+        let same_bytes =
+          λ (address : ℕ). same_in_place (has_byte address) changes part found refl refl in
+        let same_private = λ (address : ℕ).
+          ap (λ taken. in_range (setting this).stack address && not taken) (same_bytes address) in
+        record {
+          is_inside = grind_qf only points.2;
+          is_live = λ _. (id, new, (has_id, changes.here, points.2, points.3));
+          changed = record {
+            thread = refl;
+            holds_more = holds_more this now thread after access λ address. inl (same_bytes address,
+                same_in_place (is_constant address) changes part found refl refl);
+            frames = refl;
+            tables = refl;
+            is_laid_out =
+                laid_out_after this laid_out (moved now thread after access) changes
+                  (with_slot slots id (some new)) refl grows
+                  (λ address spilled.
+                    same_private address ∙ laid_out.spills_are_private address spilled)
+                  (with_slot_elsewhere slots id (some new))
+                  ((λ i. only_if (is_live i) (
+                      cond (is_hidden i) (record part { contents = λ _. uninit; exposed = false })
+                        new))
+                    ∙ ap (λ it. or_else it (own_part (setting this) this.start.memory id))
+                        (sym (with_slot_here slots id (some new))))
+                  λ other is_other.
+                    let same =
+                      some-injective new other
+                        (sym (with_slot_here slots id (some new)) ∙ is_other) in
+                    rw (← same) (laid_out.are_new id part is_slot);
+            memory = grows;
+            agrees = λ bytes agrees. record {
+              agree =
+                  change_agrees changes (Describes this now) bytes bytes grows agrees.agree
+                    (λ address has. absurd (grind_qf only (has, is_hidden))) λ _ _ _ _ _ _. refl;
+              keeps_callers = agrees.keeps_callers;
+              are_bytes = agrees.are_bytes;
+              has_image = agrees.has_image;
+              has_tables = agrees.has_tables;
+            };
+          };
+          same_private = same_private;
+          same_bytes = same_bytes;
+        }
+
+    mod _ {points : Points this.mid} {mir mid : Bool} {Holds : this.mid.S → Bytes → Type 0}
+        (size align : ℕ) (callers : List Caller) (has_bytes : 0 < size) where
+      pub by_hidden_load : (next : Mir.Bytes → Computation)
+          → now.thread ≡ at_builtin (on_memory (load pointer size align)) next callers
+          → ((loaded : Mir.Bytes) (later : MirState)
+              → HasIdled this now later (resumed (next loaded) callers)
+              → (is_inside (range pointer.address size) part.addresses ≡ true)
+                × IsLive now.memory pointer size
+              → ((i : ℕ) → i < size → loaded i ≡ part.contents (pointer.address + i))
+              → Goes this points true mid later Holds)
+          → Goes this points mir mid now Holds
+      by_hidden_load next is_at rest =
+          let Next : MirState → Type 0 = λ later.
+            (loaded : Mir.Bytes) × HasIdled this now later (resumed (next loaded) callers)
+            × ((is_inside (range pointer.address size) part.addresses ≡ true)
+                × IsLive now.memory pointer size)
+            × ((i : ℕ) → i < size → loaded i ≡ part.contents (pointer.address + i)) in
+          by_local this (load pointer size align) next callers tt Next is_at
+            (λ _ _. (may_follow_hidden, λ _. load_is_possible now.memory pointer size align,
+              λ _ answer memory performed.
+                let (loaded, went, same) =
+                  mapped_done (load_bytes now.memory pointer size align) (λ it. (it, now.memory))
+                    (answer, memory) performed in
+                let (other, block, reached, gives) =
+                  load_reads now.memory pointer size align loaded has_bytes went in
+                let (_, same_block, inside) = is_reached size other block reached in
+                let access = access_at pointer size false false in
+                let more =
+                  holds_more this now (resumed (next loaded) callers) now.memory access
+                    λ _. inl (refl, refl) in
+                subst
+                  (λ (it : Mir.Bytes × Memory).
+                    let later = moved now (resumed (next it.0) callers) it.1 access in
+                    Next later
+                    × held_at this.frame now ≼ held_at this.frame later
+                    × SpillsArePrivate this.frame it.1)
+                  same ((loaded,
+                      record {
+                        thread = refl;
+                        holds_more = more;
+                        memory = refl;
+                        frames = ap (λ thread. frames_after thread now.frames) is_at;
+                        tables = refl;
+                      },
+                      (inside, λ _. (other, block, reached)),
+                      λ i early.
+                        (λ j. sym gives j i)
+                        ∙ loaded_byte size (from_offset pointer.address block.contents) i early
+                        ∙ λ j. (same_block j).contents (pointer.address + i)),
+                    more, laid_out.spills_are_private)))
+            λ later (loaded, idled, inside, each). rest loaded later idled inside each
+
+      pub by_hidden_store : (stored : Mir.Bytes) (next : Unit {0} → Computation)
+          → now.thread ≡ at_builtin (on_memory (store pointer size align stored)) next callers
+          → ((later : MirState)
+              → HasWritten size stored (resumed (next tt) callers) later
+              → Goes this points true mid later Holds)
+          → Goes this points mir mid now Holds
+      by_hidden_store stored next is_at =
+          let thread = resumed (next tt) callers in
+          by_local this (store pointer size align stored) next callers tt
+            (HasWritten size stored thread) is_at
+            λ _ _. (may_follow_hidden, λ _. store_is_possible now.memory pointer size align stored,
+              λ _ answer memory performed.
+                let (_, went, same) =
+                  mapped_done (store_bytes now.memory pointer size align stored) (λ it. (tt, it))
+                    (answer, memory) performed in
+                let (other, block, reached, gives) =
+                  store_writes now.memory pointer size align stored memory has_bytes
+                    (went ∙ ap (λ (pair : Unit {0} × Memory). done pair.1) same) in
+                let (same_id, same_block, _) = is_reached size other block reached in
+                let is_after : set now.memory id (written size stored) ≡ memory =
+                  rw (same_id, same_block) at gives in
+                let it =
+                  subst
+                    (λ after.
+                      HasWritten size stored thread
+                        (moved now thread after (access_at pointer size true false)))
+                    is_after
+                    (has_written size stored thread (rw (same_id, same_block) at reached)) in
+                (it, it.changed.holds_more, it.changed.is_laid_out.spills_are_private))
+
+mod _ (call : Activation) {slots : Slots} {now : MirState} (laid_out : IsLaidOut call slots now)
+    (pointer : Pointer) (it : IsShadowed call now pointer) where
+  pub slot_is_unreal : (part : Block) → slots it.id ≡ some part → is_real part ≡ false
+  slot_is_unreal part is_slot =
+      let (own, found, _, erased) = own_found (setting call) now.memory it.id part (
+        laid_out.blocks it.id
+        ∙ ap (λ slot. or_else slot (own_part (setting call) call.start.memory it.id)) is_slot) in
+      ap (λ place. is_real (record part { addresses = place }))
+        (sym (same_place (setting call) (is_real own) own part erased).0)
+      ∙ rw found at it.is_unreal
+
+  may_follow : MayFollow (setting call) now.memory pointer
+  may_follow other is_it = rw (some-injective other it.id (sym is_it ∙ it.has_id)) it.is_visible
+
+  mod _ (is_gone : slots it.id ≡ none) (size align : ℕ) (has_bytes : 0 < size) where
+    is_dead :
+        (other : BlockId) (block : Block) → ¬ (PointsInto now.memory pointer size (other, block))
+    is_dead other block points =
+        let same : other ≡ it.id = some-injective other it.id (sym points.0 ∙ it.has_id) in
+        let found : get_elem? now.memory it.id ≡ some block = rw (← same) points.1 in
+        let is_live : block.live && is_own (setting call) block ≡ true =
+          grind_qf only (points.2, rw found at it.is_visible, rw found at it.is_unreal) in
+        let (part, is_part, _, _) = own_at (setting call) now.memory it.id block found is_live in
+        none-ne-some part (sym (rw (is_gone, it.is_new) at (laid_out.blocks it.id)) ∙ is_part)
+
+    mod _ {points : Points call.mid} {Holds : call.mid.S → Bytes → Type 0}
+        (callers : List Caller) where
+      pub by_dead_load : (next : Mir.Bytes → Computation)
+          → now.thread ≡ at_builtin (on_memory (load pointer size align)) next callers
+          → Goes call points false false now Holds
+      by_dead_load next is_at =
+          by_local call (load pointer size align) next callers tt (λ _. ⊥) is_at
+            (λ _ _. (may_follow, λ _. load_is_possible now.memory pointer size align,
+              λ _ answer memory performed.
+                let (loaded, went, _) =
+                  mapped_done (load_bytes now.memory pointer size align) (λ own. (own, now.memory))
+                    (answer, memory) performed in
+                let (other, block, reached, _) =
+                  load_reads now.memory pointer size align loaded has_bytes went in
+                absurd (is_dead other block reached)))
+            λ _ never. absurd never
+
+      pub by_dead_store : (bytes : Mir.Bytes) (next : Unit {0} → Computation)
+          → now.thread ≡ at_builtin (on_memory (store pointer size align bytes)) next callers
+          → Goes call points false false now Holds
+      by_dead_store bytes next is_at =
+          by_local call (store pointer size align bytes) next callers tt (λ _. ⊥) is_at
+            (λ _ _. (may_follow, λ _. store_is_possible now.memory pointer size align bytes,
+              λ _ answer memory performed.
+                let (changed, went, _) =
+                  mapped_done (store_bytes now.memory pointer size align bytes) (λ own. (tt, own))
+                    (answer, memory) performed in
+                let (other, block, reached, _) =
+                  store_writes now.memory pointer size align bytes changed has_bytes went in
+                absurd (is_dead other block reached)))
+            λ _ never. absurd never

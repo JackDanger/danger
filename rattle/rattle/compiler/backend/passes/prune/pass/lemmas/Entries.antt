@@ -1,0 +1,375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program that some crates make up, in terms of their entries.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use
+    as_impl, as_static, as_thread_local, as_type, code_of, function_entry, program_of, selected,
+    with_entry, without_id
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Items use function_of, impl_of, static_of, thread_local_of, type_definition_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.pruned.specs.Pruned use AreDistinct, ids_in
+from Rattle.pruning.specs.Walk use
+    Entry, a_declaration, a_function, all_entries, declaration_entries, entries_in,
+    function_entries, ids_of, in_entry, in_statics, roots
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use all_code, with_id
+from RattleLanguage.Limits use CompilationConfig
+use RattleLanguage.Syntax as Mir
+from RattleMirOptimizer.Proofs.Lists use gathered_from, gathers
+from RattlePruning.Names use in_function, in_impl, in_static, in_thread_local, in_type_definition
+from RattlePruning.Reaching use
+    Reaches, from_function, from_impl, from_static, from_thread_local, from_type, is_main
+from RattleTables.Table use IsIn, gather
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub gather-append : {A B : Type 0} (each : A → List B) (left right : List A)
+    → gather each (left ++ right) ≡ gather each left ++ gather each right
+gather-append _ [] _ = refl
+gather-append each (first ∷ rest) right =
+    ap (λ it. each first ++ it) (gather-append each rest right)
+    ∙ sym (std.List.append_assoc (each first) (gather each rest) (gather each right))
+
+pub in_ids :
+    (entries : List (ℕ × Entry)) (it : ℕ × Entry) → IsIn it entries → IsIn it.0 (ids_of entries)
+in_ids [] _ never = absurd never
+in_ids (_ ∷ _) _ (inl same) = inl λ i. (same i).0
+in_ids (_ ∷ rest) it (inr later) = inr (in_ids rest it later)
+
+pub one_entry : (entries : List (ℕ × Entry)) (id : ℕ) (a b : Entry)
+    → AreDistinct (ids_of entries)
+    → IsIn (id, a) entries
+    → IsIn (id, b) entries
+    → a ≡ b
+one_entry [] _ _ _ _ never _ = absurd never
+one_entry (_ ∷ _) _ _ _ _ (inl p) (inl q) = (λ i. (p i).1) ∙ sym λ i. (q i).1
+one_entry (_ ∷ rest) id _ b distinct (inl p) (inr q) =
+    absurd (distinct.0 (subst (λ it. IsIn it (ids_of rest)) (λ i. (p i).0) (in_ids rest (id, b) q)))
+one_entry (_ ∷ rest) id a _ distinct (inr p) (inl q) =
+    absurd (distinct.0 (subst (λ it. IsIn it (ids_of rest)) (λ i. (q i).0) (in_ids rest (id, a) p)))
+one_entry (_ ∷ rest) id a b distinct (inr p) (inr q) = one_entry rest id a b distinct.1 p q
+
+abbrev id_of : ℕ × Entry → ℕ
+id_of it = it.0
+
+pub same_ids : (crates : List Crate) → ids_of (all_entries crates) ≡ gather ids_in crates
+same_ids [] = refl
+same_ids (first ∷ rest) =
+    map-append id_of (entries_in first) (all_entries rest)
+    ∙ (λ i.
+        map-append id_of (function_entries first.functions) (declaration_entries first.declarations)
+          i
+        ++ same_ids rest i)
+    ∙ λ i.
+        of_functions first.functions i ++ of_declarations first.declarations i ++ gather ids_in rest
+  where
+    of_functions : (items : List (Named Function))
+        → ids_of (function_entries items) ≡ map (λ (item : Named Function). item.id) items
+    of_functions [] = refl
+    of_functions (it ∷ others) = ap (λ list. it.id ∷ list) (of_functions others)
+
+    of_declarations : (items : List (Named Declaration))
+        → ids_of (declaration_entries items) ≡ map (λ (item : Named Declaration). item.id) items
+    of_declarations [] = refl
+    of_declarations (it ∷ others) = ap (λ list. it.id ∷ list) (of_declarations others)
+
+mod _ {X : Type 0} (pick : Entry → Option X) where
+  abbrev pub picked : List (ℕ × Entry) → List (ℕ × X)
+  picked [] = []
+  picked (it ∷ rest) = with_entry it.0 (pick it.1) (picked rest)
+
+  picked-append :
+      (left right : List (ℕ × Entry)) → picked (left ++ right) ≡ picked left ++ picked right
+  picked-append [] _ = refl
+  picked-append (it ∷ rest) right =
+      ap (with_entry it.0 (pick it.1)) (picked-append rest right) ∙ in_front (pick it.1)
+    where
+      in_front : (found : Option X)
+          → with_entry it.0 found (picked rest ++ picked right)
+            ≡ with_entry it.0 found (picked rest) ++ picked right
+      in_front (some _) = refl
+      in_front none = refl
+
+  abbrev pub Picks : List (ℕ × Entry) → ℕ → X → Type 0
+  Picks entries id x = (entry : Entry) × IsIn (id, entry) entries × (pick entry ≡ some x)
+
+  pub was_picked : (entries : List (ℕ × Entry)) (id : ℕ) (x : X)
+      → with_id (picked entries) id ≡ some x
+      → Picks entries id x
+  was_picked [] _ x never = absurd (none-ne-some x never)
+  was_picked (it ∷ rest) id x found = by_pick _ _ refl refl found (was_picked rest id x)
+    where
+      by_pick : (own : Option X) (test : Bool)
+          → pick it.1 ≡ own
+          → eqb it.0 id ≡ test
+          → with_id (with_entry it.0 own (picked rest)) id ≡ some x
+          → (with_id (picked rest) id ≡ some x → Picks rest id x)
+          → Picks (it ∷ rest) id x
+      by_pick (some y) true picks same has _ =
+          let is : some y ≡ some x = rw same at has in
+          (it.1, inl λ i. (sym ((eqb-eq-true_iff it.0 id).0 same) i, it.1), picks ∙ is)
+      by_pick (some _) false _ other has later =
+          let (entry, listed, picks) = later (rw other at has) in (entry, inr listed, picks)
+      by_pick none _ _ _ has later =
+          let (entry, listed, picks) = later has in (entry, inr listed, picks)
+
+  pub is_found : (entries : List (ℕ × Entry)) (id : ℕ) (entry : Entry) (x : X)
+      → AreDistinct (ids_of entries)
+      → IsIn (id, entry) entries
+      → pick entry ≡ some x
+      → with_id (picked entries) id ≡ some x
+  is_found [] _ _ _ _ never _ = absurd never
+  is_found (it ∷ rest) id entry x _ (inl same) picks =
+      let here : eqb id id ≡ true = (eqb-eq-true_iff id id).1 refl in
+      subst (λ (own : ℕ × Entry). with_id (with_entry own.0 (pick own.1) (picked rest)) id ≡ some x)
+        same (rw (picks, here))
+  is_found (it ∷ rest) id entry x distinct (inr later) picks =
+      let other : eqb it.0 id ≡ false = (eqb-eq-false_iff it.0 id).1 λ same.
+        distinct.0
+          (subst (λ own. IsIn own (ids_of rest)) (sym same) (in_ids rest (id, entry) later)) in
+      skips (pick it.1) other ∙ is_found rest id entry x distinct.1 later picks
+    where
+      skips : (own : Option X)
+          → eqb it.0 id ≡ false
+          → with_id (with_entry it.0 own (picked rest)) id ≡ with_id (picked rest) id
+      skips (some _) other = rw other
+      skips none _ = refl
+
+  in_picked : (entries : List (ℕ × Entry)) (id : ℕ) (entry : Entry) (x : X)
+      → IsIn (id, entry) entries
+      → pick entry ≡ some x
+      → IsIn (id, x) (picked entries)
+  in_picked [] _ _ _ never _ = absurd never
+  in_picked (_ ∷ rest) id entry x (inl same) picks =
+      subst (λ (own : ℕ × Entry). IsIn (id, x) (with_entry own.0 (pick own.1) (picked rest))) same
+        (subst (λ found. IsIn (id, x) (with_entry id found (picked rest))) (sym picks) (inl refl))
+  in_picked (it ∷ rest) id entry x (inr later) picks =
+      further (pick it.1) (in_picked rest id entry x later picks)
+    where
+      further : (own : Option X)
+          → IsIn (id, x) (picked rest)
+          → IsIn (id, x) (with_entry it.0 own (picked rest))
+      further (some _) found = inr found
+      further none found = found
+
+abbrev pub as_function : Entry → Option Mir.Function
+as_function (a_function it) = some (function_of it)
+as_function _ = none
+
+abbrev pub declared : {X : Type 0} → (Declaration → Option X) → Entry → Option X
+declared pick (a_declaration it) = pick it
+declared _ _ = none
+
+own_functions : (it : Crate) → picked as_function (entries_in it) ≡ map function_entry it.functions
+own_functions it =
+    picked-append as_function (function_entries it.functions) (declaration_entries it.declarations)
+    ∙ (λ i. each it.functions i ++ no_more it.declarations i)
+    ∙ append-nil _
+  where
+    each : (items : List (Named Function))
+        → picked as_function (function_entries items) ≡ map function_entry items
+    each [] = refl
+    each (first ∷ rest) = ap (λ list. function_entry first ∷ list) (each rest)
+
+    no_more :
+        (items : List (Named Declaration)) → picked as_function (declaration_entries items) ≡ []
+    no_more [] = refl
+    no_more (_ ∷ rest) = no_more rest
+
+own_declarations : {X : Type 0} (pick : Declaration → Option X) (it : Crate)
+    → picked (declared pick) (entries_in it) ≡ selected pick it.declarations
+own_declarations pick it =
+    picked-append (declared pick) (function_entries it.functions)
+      (declaration_entries it.declarations)
+    ∙ λ i. no_functions it.functions i ++ each it.declarations i
+  where
+    no_functions :
+        (items : List (Named Function)) → picked (declared pick) (function_entries items) ≡ []
+    no_functions [] = refl
+    no_functions (_ ∷ rest) = no_functions rest
+
+    each : (items : List (Named Declaration))
+        → picked (declared pick) (declaration_entries items) ≡ selected pick items
+    each [] = refl
+    each (first ∷ rest) = ap (with_entry first.id (pick first.item)) (each rest)
+
+pub all_functions : (crates : List Crate)
+    → picked as_function (all_entries crates) ≡ (all_code (map code_of crates)).functions
+all_functions [] = refl
+all_functions (first ∷ rest) =
+    picked-append as_function (entries_in first) (all_entries rest) ∙ λ i.
+    own_functions first i ++ all_functions rest i
+
+pub all_types : (crates : List Crate)
+    → picked (declared as_type) (all_entries crates) ≡ (all_code (map code_of crates)).types
+all_types [] = refl
+all_types (first ∷ rest) =
+    picked-append (declared as_type) (entries_in first) (all_entries rest) ∙ λ i.
+    own_declarations as_type first i ++ all_types rest i
+
+pub all_impls : (crates : List Crate)
+    → picked (declared as_impl) (all_entries crates) ≡ (all_code (map code_of crates)).impls
+all_impls [] = refl
+all_impls (first ∷ rest) =
+    picked-append (declared as_impl) (entries_in first) (all_entries rest) ∙ λ i.
+    own_declarations as_impl first i ++ all_impls rest i
+
+all_statics : (crates : List Crate)
+    → map without_id (picked (declared as_static) (all_entries crates))
+      ≡ (all_code (map code_of crates)).statics
+all_statics [] = refl
+all_statics (first ∷ rest) =
+    ap (map without_id) (picked-append (declared as_static) (entries_in first) (all_entries rest))
+    ∙ map-append without_id _ _
+    ∙ λ i. map without_id (own_declarations as_static first i) ++ all_statics rest i
+
+pub all_thread_locals : (crates : List Crate)
+    → picked (declared as_thread_local) (all_entries crates)
+      ≡ (all_code (map code_of crates)).thread_locals
+all_thread_locals [] = refl
+all_thread_locals (first ∷ rest) =
+    picked-append (declared as_thread_local) (entries_in first) (all_entries rest) ∙ λ i.
+    own_declarations as_thread_local first i ++ all_thread_locals rest i
+
+pub static_names : (crates : List Crate)
+    → gather (λ (it : Crate). in_statics it.declarations) crates
+      ≡ gather in_static (all_code (map code_of crates)).statics
+static_names [] = refl
+static_names (first ∷ rest) =
+    (λ i. each first.declarations i ++ static_names rest i)
+    ∙ sym (gather-append in_static (code_of first).statics (all_code (map code_of rest)).statics)
+  where
+    each : (items : List (Named Declaration))
+        → in_statics items ≡ gather in_static (map without_id (selected as_static items))
+    each [] = refl
+    each (record { id = _; name = _; item = Kinds.Static it } ∷ others) =
+        ap (λ list. in_static (static_of it) ++ list) (each others)
+    each (_ ∷ others) = each others
+
+seconds : (items : List (ℕ × Mir.Static)) (it : ℕ × Mir.Static)
+    → IsIn it items
+    → IsIn it.1 (map without_id items)
+seconds [] _ never = absurd never
+seconds (_ ∷ _) _ (inl same) = inl λ i. (same i).1
+seconds (_ ∷ rest) it (inr later) = inr (seconds rest it later)
+
+mod _ (limits : CompilationConfig) (crates : List Crate) (main : ℕ) where
+  abbrev pub Reached : ℕ → Type 0
+  Reached = Reaches (program_of limits (map code_of crates)) main
+
+  abbrev program : Program
+  program = program_of limits (map code_of crates)
+
+  pub roots_are_reached : (id : ℕ) → IsIn id (roots crates main) → Reached id
+  roots_are_reached _ (inl same) = subst Reached (sym same) is_main
+  roots_are_reached id (inr named) =
+      let (item, listed, own) =
+        gathered_from in_static id program.statics (subst (IsIn id) (static_names crates) named) in
+      from_static item listed own
+
+  pub names_are_reached : (entry : ℕ × Entry) (id : ℕ)
+      → AreDistinct (ids_of (all_entries crates))
+      → IsIn entry (all_entries crates)
+      → Reached entry.0
+      → IsIn id (in_entry entry.1)
+      → Reached id
+  names_are_reached (own, a_function it) _ distinct listed reached =
+      from_function own (function_of it) reached (
+        sym (ap (λ list. with_id list own) (all_functions crates))
+        ∙ is_found as_function _ own (a_function it) _ distinct listed refl)
+  names_are_reached (own, a_declaration (Kinds.«Type» it)) _ distinct listed reached =
+      from_type own (type_definition_of it) reached (
+        sym (ap (λ list. with_id list own) (all_types crates))
+        ∙ is_found (declared as_type) _ own (a_declaration (Kinds.«Type» it)) _ distinct listed
+            refl)
+  names_are_reached (own, a_declaration (Kinds.Impl it)) _ distinct listed reached =
+      from_impl own (impl_of it) reached (
+        sym (ap (λ list. with_id list own) (all_impls crates))
+        ∙ is_found (declared as_impl) _ own (a_declaration (Kinds.Impl it)) _ distinct listed refl)
+  names_are_reached (own, a_declaration (Kinds.Static it)) _ _ listed _ =
+      from_static (static_of it) (
+        subst (IsIn (static_of it)) (all_statics crates) (
+          seconds _ (own, static_of it)
+            (in_picked (declared as_static) (all_entries crates) own
+              (a_declaration (Kinds.Static it)) _ listed refl)))
+  names_are_reached (own, a_declaration (Kinds.ThreadLocal it)) _ distinct listed reached =
+      from_thread_local own (thread_local_of it) reached (
+        sym (ap (λ list. with_id list own) (all_thread_locals crates))
+        ∙ is_found (declared as_thread_local) _ own (a_declaration (Kinds.ThreadLocal it)) _
+            distinct listed refl)
+
+  function_names : (entry : Entry) (it : Mir.Function)
+      → as_function entry ≡ some it
+      → in_function it ≡ in_entry entry
+  function_names (a_function own) it same = ap in_function (sym (some-injective _ it same))
+  function_names (a_declaration _) it never = absurd (none-ne-some it never)
+
+  type_names : (entry : Entry) (it : Mir.TypeDefinition)
+      → declared as_type entry ≡ some it
+      → in_type_definition it ≡ in_entry entry
+  type_names (a_declaration (Kinds.«Type» _)) it same =
+      ap in_type_definition (sym (some-injective _ it same))
+  type_names _ it never = absurd (none-ne-some it never)
+
+  impl_names : (entry : Entry) (it : Mir.Impl)
+      → declared as_impl entry ≡ some it
+      → in_impl it ≡ in_entry entry
+  impl_names (a_declaration (Kinds.Impl _)) it same = ap in_impl (sym (some-injective _ it same))
+  impl_names _ it never = absurd (none-ne-some it never)
+
+  thread_local_names : (entry : Entry) (it : Mir.ThreadLocal)
+      → declared as_thread_local entry ≡ some it
+      → in_thread_local it ≡ in_entry entry
+  thread_local_names (a_declaration (Kinds.ThreadLocal _)) it same =
+      ap in_thread_local (sym (some-injective _ it same))
+  thread_local_names _ it never = absurd (none-ne-some it never)
+
+  -- What holds of the roots, and of the names in each entry that it holds of, holds of all that is
+  -- reached. `Named` is what each of those reasons gives.
+  mod _ (Holds Named : ℕ → Type 0) (gives : (id : ℕ) → Named id → Holds id)
+      (of_roots : (id : ℕ) → IsIn id (roots crates main) → Named id)
+      (of_names : (entry : ℕ × Entry) (id : ℕ)
+        → IsIn entry (all_entries crates)
+        → Holds entry.0
+        → IsIn id (in_entry entry.1)
+        → Named id) where
+    pub of_reached : {id : ℕ} → Reached id → Named id
+    of_reached is_main = of_roots main (inl refl)
+    of_reached {id} (from_static item listed named) = of_roots id (
+        inr (
+          subst (IsIn id) (sym (static_names crates))
+            (gathers in_static id program.statics item listed named)))
+    of_reached {id} (from_function own it reached found named) =
+        let (entry, listed, picks) =
+          was_picked as_function (all_entries crates) own it
+            (ap (λ list. with_id list own) (all_functions crates) ∙ found) in
+        of_names (own, entry) id listed (gives own (of_reached reached))
+          (subst (IsIn id) (function_names entry it picks) named)
+    of_reached {id} (from_type own it reached found named) =
+        let (entry, listed, picks) =
+          was_picked (declared as_type) (all_entries crates) own it
+            (ap (λ list. with_id list own) (all_types crates) ∙ found) in
+        of_names (own, entry) id listed (gives own (of_reached reached))
+          (subst (IsIn id) (type_names entry it picks) named)
+    of_reached {id} (from_impl own it reached found named) =
+        let (entry, listed, picks) =
+          was_picked (declared as_impl) (all_entries crates) own it
+            (ap (λ list. with_id list own) (all_impls crates) ∙ found) in
+        of_names (own, entry) id listed (gives own (of_reached reached))
+          (subst (IsIn id) (impl_names entry it picks) named)
+    of_reached {id} (from_thread_local own it reached found named) =
+        let (entry, listed, picks) =
+          was_picked (declared as_thread_local) (all_entries crates) own it
+            (ap (λ list. with_id list own) (all_thread_locals crates) ∙ found) in
+        of_names (own, entry) id listed (gives own (of_reached reached))
+          (subst (IsIn id) (thread_local_names entry it picks) named)

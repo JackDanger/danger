@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a run of the parser's steps can end, and what it means for one to do what a rule does.
+from Prim.Native.Nat use ℕ
+from Rattle.syntax.specs.Ast use Ast, Sort, no_modifiers
+from Rattle.syntax.specs.Input use Input
+from Rattle.syntax.specs.Internal.Meaning use is_present, many_in
+from Rattle.syntax.specs.Internal.State use good
+use Rattle.syntax.specs.Internal.Steps as S
+from Rattle.syntax.specs.Internal.Tree use Tree, ast_in
+from Rattle.syntax.specs.Lemmas.Grammar.Building use Goal, IsOne, Makes, promise_of
+use Rattle.syntax.specs.Notation as N
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Ends (base : List Tree) (ok : Goal) (bad : Type 0) (state : S.State) : Type 0 where
+  badly : state.has_errors ≡ true → bad → Ends base ok bad state
+  well : (pushed : List Tree) (rest : Input)
+      → good rest (base ++ pushed) ≡ state
+      → ok pushed rest
+      → Ends base ok bad state
+
+-- An error is never forgotten.
+abbrev pub Sticks : (S.State → S.State) → Type 0
+Sticks step = (state : S.State) → state.has_errors ≡ true → (step state).has_errors ≡ true
+
+pub and_then :
+    {base later_base : List Tree} {ok later_ok : Goal} {bad later_bad : Type 0} {state : S.State}
+    (step : S.State → S.State)
+    → Sticks step
+    → Ends base ok bad state
+    → (bad → later_bad)
+    → ((pushed : List Tree) (rest : Input)
+        → ok pushed rest
+        → Ends later_base later_ok later_bad (step (good rest (base ++ pushed))))
+    → Ends later_base later_ok later_bad (step state)
+and_then {state = state} step sticks (badly errors reason) worse more =
+    badly (sticks state errors) (worse reason)
+and_then {later_base = base} {later_ok = ok} {later_bad = bad} step sticks
+      (well pushed rest same fine) worse more =
+    subst (λ state. Ends base ok bad (step state)) same (more pushed rest fine)
+
+pub unframe : (base acc : List Tree) {ok outer_ok : Goal} {bad outer_bad : Type 0} {state : S.State}
+    → Ends (base ++ acc) ok bad state
+    → (bad → outer_bad)
+    → ((pushed : List Tree) (rest : Input) → ok pushed rest → outer_ok (acc ++ pushed) rest)
+    → Ends base outer_ok outer_bad state
+unframe base acc (badly errors reason) worse more = badly errors (worse reason)
+unframe base acc (well pushed rest same fine) worse more =
+    well (acc ++ pushed) rest (ap (good rest) (sym (append_assoc base acc pushed)) ∙ same)
+      (more pushed rest fine)
+
+pub from_empty :
+    {base : List Tree} {ok : Goal} {bad : Type 0} (step : S.State → S.State) (text : Input)
+    → Ends base ok bad (step (good text (base ++ [])))
+    → Ends base ok bad (step (good text base))
+from_empty {base} {ok} {bad} step text =
+    subst (λ stack. Ends base ok bad (step (good text stack))) (append-nil base)
+
+-- A tree's value, and what else is known of its readings.
+pub record Reads (A : Type 0) : Type 1 where
+  pub value : Tree → A
+  pub Also : Tree → Type 0
+
+abbrev pub Yields : {A : Type 0} → Reads A → Option (A × Input) → Goal
+Yields how result pushed rest =
+    IsOne pushed λ tree. (result ≡ Some (how.value tree, rest)) × how.Also tree
+
+abbrev pub Does : {A : Type 0} → (S.State → S.State) → Reads A → N.Reader A → Type 0
+Does step how reader =
+    Sticks step
+    × ((base : List Tree) (text : Input)
+        → Ends base (Yields how (reader text)) (reader text ≡ None) (step (good text base)))
+
+abbrev pub only_as : {A : Type 0} → (Tree → A) → Reads A
+only_as value = record { value = value; Also = λ _. Unit {0} }
+
+abbrev pub as_a : (sort : Sort) → Reads (Ast sort)
+as_a sort = only_as λ tree. ast_in tree sort
+
+abbrev pub as_many : (sort : Sort) → Reads (Ast (Sort.many sort))
+as_many sort = record { value = λ tree. many_in tree sort; Also = λ tree. is_present tree ≡ true }
+
+abbrev pub as_a_type : Reads (Ast Sort.type)
+as_a_type = record (as_a Sort.type) {
+  Also = λ tree.
+      (is_present tree ≡ true)
+      × (ast_in tree Sort.argument ≡ Ast.type_argument (ast_in tree Sort.type));
+}
+
+abbrev pub as_an_argument : Reads (Ast Sort.argument)
+as_an_argument = record (as_a Sort.argument) { Also = λ tree. is_present tree ≡ true }
+
+abbrev pub as_an_expr : Reads (Ast Sort.expr)
+as_an_expr = record (as_a Sort.expr) {
+  Also = λ tree.
+      (is_present tree ≡ true)
+      × (ast_in tree Sort.statement ≡ Ast.evaluate (ast_in tree Sort.expr) false);
+}
+
+abbrev pub as_a_block : Reads (Ast (Sort.many Sort.statement))
+as_a_block = record (as_many Sort.statement) {
+  Also = λ tree.
+      as_an_expr.Also tree × (ast_in tree Sort.expr ≡ Ast.block (many_in tree Sort.statement));
+}
+
+abbrev pub as_a_path : Reads (Ast Sort.path)
+as_a_path = record (as_a Sort.path) {
+  Also = λ tree.
+      let it = ast_in tree Sort.path in
+      as_a_type.Also tree
+      × as_an_expr.Also tree
+      × (ast_in tree Sort.type ≡ Ast.named_type it)
+      × (ast_in tree Sort.expr ≡ Ast.named it)
+      × (ast_in tree Sort.pat ≡ Ast.path_pattern it);
+}
+
+abbrev pub as_an_attribute : Reads (Ast Sort.attribute)
+as_an_attribute = record (as_a Sort.attribute) {
+  Also = λ tree.
+      ast_in tree Sort.item
+      ≡ Ast.declared Ast.nil Ast.private no_modifiers
+          (Ast.inner_attribute (ast_in tree Sort.attribute));
+}
+
+-- The nested rules, of the parser and of the grammar, agree.
+pub record Agreement (deeper : S.Nested → S.State → S.State) (inner : N.Inner) : Type 0 where
+  pub type : Does (deeper S.Nested.type) as_a_type inner.type
+  pub trait : Does (deeper S.Nested.trait) as_a_path inner.trait
+  pub alternative : Does (deeper S.Nested.alternative) (as_a Sort.pat) inner.alternative
+  pub block_like : Does (deeper S.Nested.block_like) as_an_expr inner.block_like
+  pub else_block : Does (deeper S.Nested.else_block) as_a_block inner.else_block
+  pub import : Does (deeper S.Nested.import) (as_a Sort.import) inner.import
+  pub item_list : Does (deeper S.Nested.item_list) (as_many Sort.item) inner.members
+  pub binary : (lowest : ℕ) (structs : Bool)
+      → Does (deeper (S.Nested.binary lowest structs)) as_an_expr (inner.operand lowest structs)
+
+pub record Context : Type 0 where
+  pub deeper : S.Nested → S.State → S.State
+  pub inner : N.Inner
+  pub agree : Agreement deeper inner
+  pub makes : (which : S.Nested) → Makes (deeper which) (promise_of which)

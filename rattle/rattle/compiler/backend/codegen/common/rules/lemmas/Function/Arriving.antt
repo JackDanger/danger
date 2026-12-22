@@ -1,0 +1,332 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arguments wait in registers and in the caller's memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs, assign
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use image_size
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_holds
+from Rattle.o3_rules.specs.Lemmas.Within use AllOf, assign_other
+from Rattle.o3_tracking.specs.Activation use Activation, setting, the_start
+from Rattle.o3_tracking.specs.Arguments use ArePassedAt, IsPassedAt, places_for
+from Rattle.o3_tracking.specs.Arriving use
+    Arrival, HasArrived, IsInCallers, Waits, arrived_bytes, received, received_but
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Words use Has
+from Rattle.wide_run.specs.Run use AreWords, Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, in_float, in_many_words, in_two_words, in_word, none_taken, not_passed
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Value use Value, uninit
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_same
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers at the entry
+
+abbrev pub AreDifferent : List ℕ → Type 0
+AreDifferent [] = Unit
+AreDifferent (first ∷ rest) = AllOf (λ other. ¬ (first ≡ other)) rest × AreDifferent rest
+
+pub assigned : (regs : Regs) (registers words : List ℕ)
+    → AreDifferent registers
+    → length registers ≡ length words
+    → map (assign regs registers words) registers ≡ words
+assigned _ [] [] _ _ = refl
+assigned _ [] (_ ∷ _) _ never = absurd (omega only never)
+assigned _ (_ ∷ _) [] _ never = absurd (omega only never)
+assigned regs (first ∷ rest) (word ∷ words) (differs, others) same =
+    let next = update regs first word in
+    ap (λ it. it ∷ map (assign next rest words) rest)
+      (assign_other next rest words first differs ∙ update_same regs first word)
+    ∙ ap (λ it. word ∷ it) (assigned next rest words others (omega only same))
+
+-- ## One argument
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) where
+  abbrev arrival : Passing → (registers words : List ℕ) → Value → Mir.Bytes → Arrival
+  arrival passing registers words value image = record {
+    passing = passing;
+    registers = registers;
+    words = words;
+    value = value;
+    image = image;
+  }
+
+  mod _ (registers : List ℕ) (value : Value) where
+    abbrev Arrives : Passing → (words : List ℕ) → Type 0
+    Arrives passing words =
+        (image : Mir.Bytes) × HasArrived this now (arrival passing registers words value image)
+          bytes
+
+    in_registers : (passing : Passing) (words : List ℕ)
+        → ¬ (passing ≡ by_address)
+        → AreWords words × (length words ≡ length (places_for passing none_taken))
+        → Has this now bytes value (arrived_bytes passing words bytes)
+        → Arrives passing words
+    in_registers _ _ differs (are_words, has_count) held = (held.bytes,
+        record {
+          is_image = image_of_holds held;
+          are_words = are_words;
+          has_count = has_count;
+          lies = λ same. absurd (differs same);
+          spells =
+              λ i _ inside. held.each i (subst (i <◌) (image_size _ (image_of_holds held)) inside);
+        })
+
+    pub arrives : (passing : Passing) (words : List ℕ) (other : Mir.Bytes)
+        → IsImage (setting this).program.declarations value other
+        → AreWords words
+        → IsPassedAt this now bytes (IsInCallers this now) passing value words
+        → Arrives passing words
+    arrives not_passed words other is_image are_words same = (other,
+        record {
+          is_image = is_image;
+          are_words = are_words;
+          has_count = ap length same;
+          lies = λ never. absurd (cc only never);
+          spells = λ _ never _. absurd (never refl);
+        })
+    arrives by_address [ address ] _ _ are_words (lies, held) = (held.bytes,
+        record {
+          is_image = image_of_holds held;
+          are_words = are_words;
+          has_count = refl;
+          lies = λ _. lies;
+          spells =
+              λ i _ inside. held.each i (subst (i <◌) (image_size _ (image_of_holds held)) inside);
+        })
+    arrives in_word [ word ] _ _ are_words held =
+        in_registers in_word [ word ] (λ never. cc only never) (are_words, refl) held
+    arrives in_float [ word ] _ _ are_words held =
+        in_registers in_float [ word ] (λ never. cc only never) (are_words, refl) held
+    arrives in_two_words [ low, high ] _ _ are_words held =
+        in_registers in_two_words [ low, high ] (λ never. cc only never) (are_words, refl) held
+    arrives (in_many_words count) [ word ] _ _ are_words held =
+        in_registers (in_many_words count) [ word ] (λ never. cc only never) (are_words, refl) held
+    arrives _ _ _ _ _ never = absurd never
+
+-- It waits while its registers and the caller's memory stay as they are.
+pub still_waits :
+    (this : Activation) (now : MirState) (it : Arrival) (regs new_regs : Regs) (bytes new : Bytes)
+    → AllOf (λ register. new_regs register ≡ regs register) it.registers
+    → ((address : ℕ) → (the_start this).top ≤ address → new address ≡ bytes address)
+    → Waits this now it regs bytes
+    → Waits this now it new_regs new
+still_waits this now it regs new_regs bytes new registers above (has_words, arrived) =
+    (same_words it.registers registers ∙ has_words,
+      record {
+        is_image = arrived.is_image;
+        are_words = arrived.are_words;
+        has_count = arrived.has_count;
+        lies = arrived.lies;
+        spells = λ i is_passed inside.
+            rw (same_byte it.passing refl i) (arrived.spells i is_passed inside);
+      })
+  where
+    same_words : (list : List ℕ)
+        → AllOf (λ register. new_regs register ≡ regs register) list
+        → map new_regs list ≡ map regs list
+    same_words [] _ = refl
+    same_words (first ∷ rest) (same, others) = rw (same, same_words rest others) refl
+
+    same_byte : (passing : Passing)
+        → it.passing ≡ passing
+        → (i : ℕ)
+        → arrived_bytes it.passing it.words new i ≡ arrived_bytes it.passing it.words bytes i
+    same_byte by_address same i =
+        let lies = arrived.lies same in rw same (above _ (omega only lies.is_above.0))
+    same_byte _ same _ = rw same refl
+
+-- ## All of them
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (first ∷ rest) = first ++ joined rest
+
+-- Each group has as many registers as its argument has words.
+abbrev pub AreGroups : List Passing → List (List ℕ) → Type 0
+AreGroups [] [] = Unit
+AreGroups (passing ∷ others) (first ∷ rest) =
+    (length first ≡ length (places_for passing none_taken)) × AreGroups others rest
+AreGroups _ _ = ⊥
+
+pub record IsFor (passings : List Passing) (groups : List (List ℕ)) (values : List Value)
+    (index : ℕ) (it : Arrival) : Type 0 where
+  pub passing : get_elem? passings index ≡ some it.passing
+  pub registers : get_elem? groups index ≡ some it.registers
+  pub value : get_elem? values index ≡ some it.value
+
+pub same_parts : (a b c d : List ℕ) → length a ≡ length c → a ++ b ≡ c ++ d → (a ≡ c) × (b ≡ d)
+same_parts [] _ [] _ _ same = (refl, same)
+same_parts [] _ (_ ∷ _) _ never _ = absurd (omega only never)
+same_parts (_ ∷ _) _ [] _ never _ = absurd (omega only never)
+same_parts (x ∷ a) b (y ∷ c) d count same =
+    let first : x ≡ y = cc only same in
+    let (early, late) = same_parts a b c d (omega only count) (cc only same) in
+    (rw (first, early) refl, late)
+
+both_are_words : (a b : List ℕ) → AreWords (a ++ b) → AreWords a × AreWords b
+both_are_words [] _ all = (λ _. grind_qf, all)
+both_are_words (_ ∷ a) b all =
+    let (early, late) = both_are_words a b λ i. all (suc i) in
+    (elim [ zero ↦ all 0 | suc i ↦ early i ], late)
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) where
+  -- The arrivals don't depend on the registers.
+  pub arrivals :
+      (passings : List Passing) (groups : List (List ℕ)) (values : List Value) (words : List ℕ)
+      → AreGroups passings groups
+      → AreWords words
+      → ((index : ℕ) (value : Value)
+          → get_elem? values index ≡ some value
+          → (image : Mir.Bytes) × IsImage (setting this).program.declarations value image)
+      → ArePassedAt this now bytes (IsInCallers this now) passings values words
+      → (arrival : ℕ → Arrival) × ((index : ℕ)
+          → index < length passings
+          → IsFor passings groups values index (arrival index)
+            × HasArrived this now (arrival index) bytes
+            × ((regs : Regs)
+                → map regs (joined groups) ≡ words
+                → Waits this now (arrival index) regs bytes))
+  arrivals [] _ _ _ _ _ _ _ =
+      (λ _. record {
+        passing = not_passed;
+        registers = [];
+        words = [];
+        value = Value.unit;
+        image = λ _. uninit;
+      },
+        λ _ never. absurd (omega only never))
+  arrivals (_ ∷ _) [] _ _ never _ _ _ = absurd never
+  arrivals (_ ∷ _) (_ ∷ _) [] _ _ _ _ never = absurd never
+  arrivals (passing ∷ others) (group ∷ groups) (value ∷ values) words (count, are_groups) are_words
+        images (own, later, is_split, is_passed, are_passed) =
+      let (first_words, later_words) =
+        both_are_words own later (subst AreWords is_split are_words) in
+      let (other, is_image) = images 0 value refl in
+      let (image, arrived) =
+        arrives this now bytes group value passing own other is_image first_words is_passed in
+      let (rest, each) =
+        arrivals others groups values later are_groups later_words (λ index. images (suc index))
+          are_passed in
+      let parts : (regs : Regs)
+          → map regs (group ++ joined groups) ≡ words
+          → (map regs group ≡ own) × (map regs (joined groups) ≡ later) =
+        λ regs same.
+          same_parts _ _ own later
+            (native.List.length-map group regs ∙ count ∙ sym arrived.has_count)
+            (sym (map-append regs group (joined groups)) ∙ same ∙ is_split) in
+      (elim [
+        | zero ↦ arrival this now bytes passing group own value image
+        | suc index ↦ rest index
+      ],
+        elim [
+          | zero ↦ λ _. (record { passing = refl; registers = refl; value = refl }, arrived,
+              λ regs same. ((parts regs same).0, arrived))
+          | suc index ↦ λ inside.
+              let (is_for, is_here, waits) = each index (omega only inside) in
+              (record {
+                passing = is_for.passing;
+                registers = is_for.registers;
+                value = is_for.value;
+              },
+                is_here, λ regs same. waits regs (parts regs same).1)
+        ])
+
+-- ## The locals at the start
+
+received_local : (known : Known) (arrival : ℕ → Arrival) (count local : ℕ)
+    → (received known arrival count).locals local
+      ≡ cond (ltb local count) (some (arrival local).value) (known.locals local)
+received_local _ _ zero local = let test : ltb local 0 ≡ false = grind_qf in rw test refl
+received_local known arrival (suc count) local =
+    by_test (eqb local count)
+      (λ here.
+        let same : local ≡ count = grind_qf only here in
+        let test : ltb local (suc count) ≡ true = grind_qf only same in rw (here, test, same) refl)
+      λ elsewhere.
+        let test : ltb local (suc count) ≡ ltb local count = grind_qf only elsewhere in
+        rw (elsewhere, test) (received_local known arrival count local)
+
+pub received_all : (known : Known) (arrival : ℕ → Arrival) (values : List Value)
+    → ((local : ℕ) → known.locals local ≡ none)
+    → ((index : ℕ) → index < length values → get_elem? values index ≡ some (arrival index).value)
+    → (received known arrival (length values)).locals ≡ get_elem? values
+received_all known arrival values has_none each = fun_ext λ local.
+    received_local known arrival (length values) local
+    ∙ by_test (ltb local (length values))
+        (λ inside. rw inside (sym (each local (grind_qf only inside))))
+        λ outside.
+          rw outside (has_none local ∙ sym (get_elem?-eq-none values (grind_qf only outside)))
+
+pub received_keeps : (known : Known) (arrival : ℕ → Arrival) (count : ℕ)
+    → let last = received known arrival count in
+      (last.slots ≡ known.slots) × (last.frames ≡ known.frames)
+received_keeps _ _ zero = (refl, refl)
+received_keeps known arrival (suc count) = received_keeps known arrival count
+
+-- ## With parameters that borrow
+
+mod _ (is_lent : ℕ → Bool) (known : Known) (arrival : ℕ → Arrival) where
+  pub keeps_loans : (count : ℕ)
+      → let last = received_but is_lent known arrival count in
+        (last.loans ≡ known.loans) × (last.lent_at ≡ known.lent_at)
+  keeps_loans zero = (refl, refl)
+  keeps_loans (suc count) =
+      by_test (is_lent count) (λ lent. rw lent (keeps_loans count))
+        λ closed. rw closed (keeps_loans count)
+
+  pub keeps_slots : (count : ℕ)
+      → let last = received_but is_lent known arrival count in
+        (last.slots ≡ known.slots) × (last.frames ≡ known.frames)
+  keeps_slots zero = (refl, refl)
+  keeps_slots (suc count) =
+      by_test (is_lent count) (λ lent. rw lent (keeps_slots count))
+        λ closed. rw closed (keeps_slots count)
+
+  pub closed_are_received : (count local : ℕ)
+      → (received_but is_lent known arrival count).locals local
+        ≡ cond
+            (ltb local count && not (is_lent local))
+            (some (arrival local).value)
+            (known.locals local)
+  closed_are_received zero local = let test : ltb local 0 ≡ false = grind_qf in rw test refl
+  closed_are_received (suc count) local =
+      let earlier = closed_are_received count local in
+      by_test (eqb local count)
+        (λ here.
+          let same : local ≡ count = grind_qf only here in
+          let tests : (ltb local (suc count) ≡ true) × (ltb local count ≡ false) =
+            grind_qf only same in
+          by_test (is_lent count)
+            (λ lent. rw (lent, tests.0) (earlier ∙ rw (tests.1, same, lent) refl))
+            λ closed. rw (closed, here, tests.0, same, closed) refl)
+        λ elsewhere.
+          let test : ltb local (suc count) ≡ ltb local count = grind_qf only elsewhere in
+          by_test (is_lent count) (λ lent. rw (lent, test) earlier)
+            λ closed. rw (closed, elsewhere, test) earlier
+
+  pub lent_keep_images : (count local : ℕ)
+      → is_lent local ≡ true
+      → (received_but is_lent known arrival count).images local ≡ known.images local
+  lent_keep_images zero _ _ = refl
+  lent_keep_images (suc count) local lent =
+      by_test (is_lent count) (λ too. rw too (lent_keep_images count local lent))
+        λ closed.
+          let differs : eqb local count ≡ false =
+            by_test (eqb local count)
+              (λ here.
+                let same : local ≡ count = grind_qf only here in
+                absurd (cc only (same, lent, closed)))
+              λ it. it in
+          rw (closed, differs) (lent_keep_images count local lent)

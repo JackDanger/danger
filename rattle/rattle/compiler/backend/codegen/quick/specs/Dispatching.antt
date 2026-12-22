@@ -1,0 +1,255 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `dispatch.rt` checks and writes.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Deciding use IsReady
+from Rattle.flat.specs.Internal.Existing use IsIndexed
+from Rattle.flat.specs.Passes.Inserting use
+    IsOnPath, MakesRoom, Search, Searches, Suits, base, is_taken, moved, search_at
+from Rattle.flat.specs.Passes.Replacing use IsBare
+from Rattle.flat.specs.Passes.Tracing use bits_of
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, builder-Target as Target, dispatch-check-Chain as Chain,
+    dispatch-plan-Head as Head, dispatch-plan-Part as Part, dispatch-plan-Plan as Plan,
+    dispatch-plan-Writing as Writing
+from Rattle.flat_ir.specs.Program use is_label, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from native.Bool use leb, ltb
+from native.List use get_or, length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub head_at : Plan → (start : ℕ) → Head
+head_at plan start = get_or plan.heads start (record { offset = 0; len = 0; value = 0; width = 8 })
+
+abbrev pub searches_of : Plan → Searches
+searches_of plan = record {
+  op = λ start index. get_or plan.ops ((head_at plan start).offset + index) nothing;
+  len = λ start. (head_at plan start).len;
+  value = λ start. (head_at plan start).value;
+  width = λ start. (head_at plan start).width;
+  first_label = plan.first_label;
+  owner = λ label. (get_or plan.landings (label - plan.first_label) (0, 0)).0;
+  landing = λ label. (get_or plan.landings (label - plan.first_label) (0, 0)).1;
+  place = λ label. get_or plan.places label 0;
+  shift = λ position.
+      let end = length plan.heads in
+      cond (leb position end) (get_or plan.shifts position 0)
+        (get_or plan.shifts end 0 + (position - end));
+}
+
+abbrev pub search_of : Plan → Chain → Search
+search_of plan chain = record {
+  op = λ index. get_or plan.ops (chain.offset + index) nothing;
+  len = chain.len;
+  start = chain.start;
+  value = chain.value;
+  width = chain.width;
+  base = chain.base;
+  new_value = chain.new_value;
+  first_label = plan.first_label;
+  owner = (searches_of plan).owner;
+  landing = (searches_of plan).landing;
+  place = (searches_of plan).place;
+}
+
+abbrev pub HasTables : Plan → Type 0
+HasTables plan = length plan.shifts ≡ length plan.heads + 1
+
+pub record CanCheck (b : Builder) (plan : Plan) : Type 0 where
+  pub is_ready : IsReady b
+  pub tables : HasTables plan × (length plan.heads ≡ length b.ops)
+  pub labels : (length plan.places ≡ length b.targets) × (plan.first_label ≡ length b.targets)
+
+-- ## The search for chains
+
+-- At most this much past the room that searches have.
+abbrev pub IsWithin : Plan → (more : ℕ) → Type 0
+IsWithin plan more = (length plan.ops ≤ 2 ^ 30 + more) × (length plan.landings ≤ 2 ^ 30 + more)
+
+-- The part has some of `count` cases.
+abbrev pub IsPart : (count : ℕ) → Part → Type 0
+IsPart count part = (part.first < part.end) × (part.end ≤ count)
+
+abbrev pub CanPlan : Builder → Plan → Type 0
+CanPlan b plan = CanCheck b plan × (length plan.are_done ≡ length b.targets) × IsWithin plan 8
+
+pub record OnlyWrites (old new : Plan) : Type 0 where
+  pub same : (new.places ≡ old.places) × (new.first_label ≡ old.first_label)
+  pub sizes :
+      (length new.heads ≡ length old.heads)
+      × (length new.shifts ≡ length old.shifts)
+      × (length new.are_done ≡ length old.are_done)
+  pub more : length old.ops ≤ length new.ops
+
+abbrev pub WritesFew : (old new : Plan) (count : ℕ) → Type 0
+WritesFew old new count =
+    OnlyWrites old new
+    × (length new.ops ≤ length old.ops + count)
+    × (length new.landings ≤ length old.landings + 1)
+
+abbrev pub CanWrite : Plan → Writing → (more : ℕ) → Type 0
+CanWrite plan writing more =
+    IsWithin plan more
+    × (writing.offset ≤ length plan.ops)
+    × ((writing.base < 2 ^ 31 + writing.offset) × (plan.first_label < 2 ^ 31))
+
+-- ## The check
+
+mod _ (plan : Plan) (chain : Chain) where
+  pub record IsChain : Type 0 where
+    pub is_search : search_of plan chain ≡ search_at (searches_of plan) chain.start
+    pub fits : (chain.offset + chain.len ≤ length plan.ops) × (length plan.ops < 2 ^ 31)
+    pub offset : chain.offset ≡ (head_at plan chain.start).offset
+    pub place : (chain.value < chain.start) × (chain.start < length plan.heads) × (chain.width ≤ 8)
+
+  abbrev pub IsAimed : (index label : ℕ) → Type 0
+  IsAimed index label =
+      let landing = (search_of plan chain).landing label in
+      (label < plan.first_label)
+      ⊎ ((plan.first_label ≤ label) × (label - plan.first_label < length plan.landings))
+        × ((index < landing) × (landing < chain.len))
+        × (is_label label ((search_of plan chain).op landing) ≡ true)
+
+  abbrev pub TestsKey : (index : ℕ) → Op → Type 0
+  TestsKey index op =
+      ((op.a ≡ chain.new_value) × (op.width ≡ chain.width) × ((op.x ≡ 3) ⊎ (op.x ≡ 4) ⊎ (op.x ≡ 5)))
+      × (chain.base ≤ op.b)
+      × (op.b < chain.base + index)
+      × (((search_of plan chain).op (op.b - chain.base)).kind ≡ Kind.Constant)
+
+  abbrev pub IsOfKind : (index : ℕ) → Op → Kind → Type 0
+  IsOfKind _ op Kind.Constant = IsBare op × (bits_of op < 256 ^ op.class)
+  IsOfKind index op Kind.Label =
+      IsBare op
+      × ((plan.first_label ≤ op.c) × (op.c - plan.first_label < length plan.landings))
+      × ((search_of plan chain).landing op.c ≡ index)
+      × ((search_of plan chain).owner op.c ≡ chain.start)
+  IsOfKind index op Kind.Jump = IsBare op × IsAimed index op.c
+  IsOfKind index op Kind.Branch = TestsKey index op × IsAimed index op.c
+  IsOfKind _ _ _ = ⊥
+
+  abbrev pub IsFormed : (index : ℕ) → Type 0
+  IsFormed index =
+      let op = (search_of plan chain).op index in
+      IsOfKind index op op.kind × (op.c < 2 ^ 32) × (op.d < 2 ^ 32)
+
+  abbrev pub AreFormed : (count : ℕ) → Type 0
+  AreFormed count = (index : ℕ) → index < count → IsFormed index
+
+  abbrev pub CanRun : Type 0
+  CanRun = IsChain × AreFormed chain.len × (length plan.places ≡ plan.first_label)
+
+  abbrev pub leaps : (index number : ℕ) → Bool
+  leaps index number =
+      let op = (search_of plan chain).op index in
+      elim op.kind [
+        | Kind.Jump ↦ true
+        | Kind.Branch ↦ is_taken (search_of plan chain) op number
+        | _ ↦ false
+      ]
+
+  abbrev pub LeadsToStop : (stops : List ℕ) (index : ℕ) → Type 0
+  LeadsToStop stops index =
+      let op = (search_of plan chain).op index in
+      (op.kind ≡ Kind.Jump) ⊎ (op.kind ≡ Kind.Branch)
+      → op.c < plan.first_label
+      → get_or stops op.c (2 ^ 32 - 1) ≡ chain.start
+
+mod _ (b : Builder) (plan : Plan) where
+  abbrev pub AreStops : (stops : List ℕ) → Type 0
+  AreStops stops =
+      (length stops ≡ length plan.places)
+      × ((label : ℕ)
+          → let start = get_or stops label (2 ^ 32 - 1) in
+            let place = get_or plan.places label 0 in
+            start < length plan.heads
+            → IsOnPath (search_at (searches_of plan) start) (program_of b) place
+              × (is_label label (op_at (program_of b) place) ≡ true))
+
+  pub record IsRight (position : ℕ) : Type 0 where
+    pub room :
+        let all = searches_of plan in
+        all.shift (suc position) ≡ suc (all.shift position) + all.len (suc position)
+    pub suits :
+        0 < (head_at plan position).len
+        → (chain : Chain) × IsChain plan chain
+          × (chain.start ≡ position)
+          × Suits (search_of plan chain) (program_of b)
+          × AreFormed plan chain chain.len
+
+  pub record IsSuited : Type 0 where
+    pub sizes :
+        ((searches_of plan).shift 0 ≡ 0)
+        × ((searches_of plan).shift (length b.ops) < 2 ^ 31)
+        × (length b.targets + length plan.landings < 2 ^ 31)
+        × (length plan.ops < 2 ^ 31)
+    pub are_right : (position : ℕ) → position < length b.ops → IsRight position
+
+  pub record MayCopy : Type 0 where
+    pub is_indexed : IsIndexed b
+    pub tables : HasTables plan × (length plan.heads ≡ length b.ops) × (length plan.ops < 2 ^ 31)
+    pub room : MakesRoom (searches_of plan) × ((head_at plan 0).len ≡ 0)
+    pub fit : (start : ℕ)
+        → (head_at plan start).offset + (head_at plan start).len ≤ length plan.ops
+          ⊎ ((head_at plan start).len ≡ 0)
+
+  abbrev pub MayInsert : Type 0
+  MayInsert = MayCopy × (length b.targets + length plan.landings < 2 ^ 31)
+
+  -- What comes before this position is in its new place.
+  pub record HasCopied (ops : List Op) (count : ℕ) : Type 0 where
+    pub size : length ops + (searches_of plan).len count ≡ (searches_of plan).shift count
+    pub outside : (position : ℕ)
+        → position < count
+        → get_or ops ((searches_of plan).shift position) nothing
+          ≡ moved (searches_of plan) (op_at (program_of b) position)
+    pub inside : (start index : ℕ)
+        → (start < count) × (index < (searches_of plan).len start)
+        → get_or ops (base (searches_of plan) start + index) nothing
+          ≡ (searches_of plan).op start index
+
+-- ## Writing
+
+pub record HasAppended (old new : List Op) (plan : Plan) (head : Head) (count : ℕ) : Type 0 where
+  pub size : length new ≡ length old + count
+  pub earlier :
+      (index : ℕ) → index < length old → get_or new index nothing ≡ get_or old index nothing
+  pub added : (index : ℕ)
+      → index < count
+      → get_or new (length old + index) nothing ≡ get_or plan.ops (head.offset + index) nothing
+
+abbrev pub renumbered : Plan → (end : ℕ) → Target → Target
+renumbered plan end it = record it {
+  first = cond (ltb it.first end) ((searches_of plan).shift it.first) it.first;
+}
+
+abbrev pub unaimed : Target
+unaimed = record { first = 2 ^ 32 - 1; jumps = 0 }
+
+mod _ (old new : Builder) where
+  abbrev pub HasAdded : (count : ℕ) → Type 0
+  HasAdded count = new ≡ record old { targets = old.targets ++ replicate count unaimed }
+
+  pub record HasRenumbered (plan : Plan) (count : ℕ) : Type 0 where
+    pub rest : new ≡ record old { targets = new.targets; latest_loop = new.latest_loop }
+    pub latest : new.latest_loop ≡ (searches_of plan).shift (min old.latest_loop (length old.ops))
+    pub size : length new.targets ≡ length old.targets
+    pub targets : (label : ℕ) (other : Target)
+        → label < length old.targets
+        → let it = get_or old.targets label other in
+          get_or new.targets label other
+          ≡ cond (ltb label count) (renumbered plan (length old.ops) it) it
+
+pub record IsInserted (old new : Builder) (plan : Plan) : Type 0 where
+  pub renumbered : Builder
+  pub labeled : Builder
+  pub copies : HasCopied old plan new.ops (length old.ops)
+  pub renumbers : HasRenumbered old renumbered plan (length old.targets)
+  pub adds : HasAdded renumbered labeled (length plan.landings)
+  pub takes : new ≡ record labeled { ops = new.ops }

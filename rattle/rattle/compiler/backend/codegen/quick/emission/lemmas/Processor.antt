@@ -1,0 +1,347 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor runs what a core runs, and shows the core's registers and bytes.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use flip_sign, load, register_number, xmm_number
+from Rattle.assembler_theory.specs.Lemmas.Encodes use number-lt, xmm_number-lt
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq
+from Rattle.machine.types use Reg, Width
+from Rattle.o3_bytes.specs.Behaves use Comes, From, IsShown, arrived, under
+from Rattle.o3_emission.specs.Lemmas.Calls.Handing.Words use pushed
+from Rattle.o3_emission.specs.Lemmas.Permissions use widened
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_emission.specs.Lemmas.Single.Bumping use Bumped, bump
+from Rattle.o3_emission.specs.Lemmas.Single.Instructions use compared, computes, run
+from Rattle.o3_emission.specs.Rewritten use where_of
+from Rattle.o3_interface.specs.Boundary use pc, return_address
+from Rattle.o3_interface.specs.Compiled use X86, host_of, scene_of
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use Scene, core as core_in
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.o3_interface.specs.Names use Names, Place, in_register, in_xmm, on_stack, word_at
+from Rattle.wide_run.specs.Processor use word_at as word_of
+from Rattle.wide_run.specs.Run use AreBytes, Floats, Fun
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.Exec use exec, imm_val, meaning, pop, push
+from Rattle.x64.specs.State use Core, State, rsp
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64.types use AluOp, Imm, Op-Type as Op, Rm
+from Rattle.x64_layout_theory.specs.Laid use rsp_reg
+from Rattle.x64_layout_theory.specs.Lemmas.Items use Writes
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Instructions use Register, Rsp, Xmm
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_val-lt
+from Rattle.x86_processor.specs.Instruction use Registers, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of, shows_its_core
+from RattleFunction.Processor use Cpu, plain
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes
+from RattleLemmas.Processor use IsWellFormed, at, set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use allowed_of_each, update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use w64
+from package.X86.Init use if◌then◌else◌
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- A function's code on an x86 chip, whichever back end wrote it.
+pub record Processor : Type 1 where
+  pub linked : Linked
+  pub x86 : X86 linked
+  pub names : Names
+  pub floats : Floats
+  pub entry : ℕ
+  pub constants : ℕ
+  pub function : Fun
+
+mod _ (it : Processor) where
+  abbrev pub scene : Scene
+  scene = scene_of (host_of it.x86) it.names it.floats it.entry it.constants it.function
+
+  abbrev pub ShownAt : (address : ℕ) → Core → Cpu Registers → Type 0
+  ShownAt address core = IsShown it.x86.machine it.x86.setting.image (at address core)
+
+  abbrev pub HasEffect : (address : ℕ) (effect : Core → Option State) → Type 0
+  HasEffect = From it.x86.machine it.x86.setting.image
+
+  -- The core with the permissions that an ordinary instruction has.
+  abbrev pub granted : (readable writable : ℕ → Bool) → Core → Core
+  granted readable writable = under it.x86.machine it.x86.setting.image (plain readable writable)
+
+-- ## Running
+
+pub run_from :
+    (it : Processor) {readable writable : ℕ → Bool} {Goal : ℕ → Cpu Registers → Type 0}
+    {address count : ℕ} (effect : Core → Option State) (core : Core) (cpu : Cpu Registers)
+    (after : State)
+    → HasEffect it address effect
+    → IsWellFormed core
+    → ShownAt it address core cpu
+    → effect (granted it readable writable core) ≡ some after
+    → ((more : ℕ) (later : Cpu Registers)
+        → count < more
+        → ShownAt it after.pc after.core later
+        → Runs (scene it) readable writable Goal more later)
+    → Runs (scene it) readable writable Goal count cpu
+run_from it {readable} {writable} {Goal} {count = count} effect core cpu after from fits shown ran
+      rest =
+    let (may, next) = from readable writable core cpu after fits shown ran in
+    Runs.executes may λ later step. onward _ later omega (next later step)
+  where
+    onward : (more : ℕ) (later : Cpu Registers)
+        → count < more
+        → Comes it.x86.machine it.x86.setting.image
+            (plain readable writable)
+            (ShownAt it after.pc after.core)
+            later
+        → Runs (scene it) readable writable Goal more later
+    onward more later moved (Comes.has_come done) = rest more later moved done
+    onward more _ moved (Comes.goes_on may next) =
+        Runs.executes may λ last step. onward (suc more) last omega (next last step)
+
+-- The processor shows no permissions.
+pub shown_under : (it : Processor) {address : ℕ} {core : Core} {cpu : Cpu Registers} (rights : Held)
+    → ShownAt it address core cpu
+    → ShownAt it address (widened rights core) cpu
+shown_under _ _ shown = record {
+  rip = shown.rip;
+  gpr = shown.gpr;
+  flags = shown.flags;
+  vec = shown.vec;
+  mask = shown.mask;
+  bytes = shown.bytes;
+}
+
+or_true : (first : Bool) → Passes (first || true)
+or_true true = tt
+or_true false = tt
+
+mod _ (it : Processor) (readable writable : ℕ → Bool) where
+  -- After at least one instruction, the processor shows this core.
+  abbrev pub GetsTo : (address : ℕ) → Core → (count : ℕ) → Cpu Registers → Type 0
+  GetsTo address core count =
+      Runs (scene it) readable writable (λ more later. count < more × ShownAt it address core later)
+        count
+
+  mod _ (core : Core) (size address : ℕ) where
+    pub may_read :
+        ((k : ℕ) → k < size → readable (address + k) ≡ true)
+        → allowed can_read (granted it readable writable core).perm size address ≡ true
+    may_read each = true_of_Passes _ (
+        allowed_of_each can_read _ size _ λ k small.
+          let own = address + k in
+          rw
+            ((permission_allows (writable own) (is_code it.x86.setting.image own) (readable own)).0,
+              each k small)
+            (or_true _))
+
+    pub may_write :
+        ((k : ℕ) → k < size → writable (address + k) ≡ true)
+        → allowed can_write (granted it readable writable core).perm size address ≡ true
+    may_write each =
+        true_of_Passes _ (allowed_of_each can_write _ size _ λ k small. rw (each k small) tt)
+
+  pub runs_effect :
+      (here next count : ℕ) (core : Core) (cpu : Cpu Registers) (effect : Core → Option State)
+      (after : Core)
+      → IsWellFormed core
+      → ShownAt it here core cpu
+      → HasEffect it here effect
+      → effect (granted it readable writable core)
+        ≡ some (at next (granted it readable writable after))
+      → GetsTo next after count cpu
+  runs_effect _ next _ core cpu effect after fits shown from ran =
+      run_from it effect core cpu (at next (granted it readable writable after)) from fits shown ran
+        λ _ _ moved there. Runs.arrives (moved, shown_under it after.perm there)
+
+mod _ (it : Processor) (readable writable : ℕ → Bool) (Goal : ℕ → Cpu Registers → Type 0) where
+  -- From every state that shows this core at this address, after at least `count` instructions,
+  -- the code gets to the goal.
+  pub record Leads (count address : ℕ) (core : Core) : Type 0 where
+    pub out : (more : ℕ) (cpu : Cpu Registers)
+        → count ≤ more
+        → ShownAt it address core cpu
+        → Runs (scene it) readable writable Goal more cpu
+
+mod _ {it : Processor} {readable writable : ℕ → Bool} {Goal : ℕ → Cpu Registers → Type 0}
+    {count here : ℕ} {core : Core} where
+  pub leads_sooner : {fewer : ℕ}
+      → fewer ≤ count
+      → Leads it readable writable Goal fewer here core
+      → Leads it readable writable Goal count here core
+  leads_sooner below rest = record { out = λ more cpu later. rest.out more cpu omega }
+
+  pub leads_by : (effect : Core → Option State) (next : ℕ) (after : Core)
+      → HasEffect it here effect
+      → IsWellFormed core
+      → effect (granted it readable writable core)
+        ≡ some (at next (granted it readable writable after))
+      → Leads it readable writable Goal (suc count) next after
+      → Leads it readable writable Goal count here core
+  leads_by effect next after from fits ran rest = record {
+    out = λ more cpu later shown.
+        runs_then
+          (runs_effect it readable writable here next more core cpu effect after fits shown from
+            ran)
+          λ most last _ (moved, there). rest.out most last omega there;
+  }
+
+  pub leads_by_bump : (kind : AluOp) (amount : ℤ) (next new_rsp : ℕ)
+      → Writes kind
+      → HasEffect it here (run (bump kind amount) next)
+      → IsWellFormed core
+      → alu_val kind 0 w64 (core.gpr rsp) (imm_val (Imm.I64 amount)) ≡ new_rsp
+      → ((after : Core)
+          → Bumped new_rsp core after
+          → Leads it readable writable Goal (suc count) next after)
+      → Leads it readable writable Goal count here core
+  leads_by_bump kind amount next _ writes from fits value rest =
+      let flags = alu_flags kind 0 w64 (core.gpr rsp) (imm_val (Imm.I64 amount)) in
+      let moved = alu_val kind 0 w64 (core.gpr rsp) (imm_val (Imm.I64 amount)) in
+      let after : Core = set_gpr (set_flags core flags) rsp moved in
+      leads_by (run (bump kind amount) next) next after from fits
+        (computes next (granted it readable writable core) kind rsp_reg amount writes)
+        (rest after record {
+          fits = IsWellFormed-set_gpr core rsp moved fits (alu_val-lt kind 0 w64 _ _);
+          has_rsp = update_same core.gpr rsp moved ∙ value;
+          gprs = update_other core.gpr rsp moved;
+          xmms = refl;
+          bytes = refl;
+        })
+
+-- ## Stubs
+
+mod _ (target : ℕ) (core : Core) where
+  pub arrived_fits : (by_stub : Bool)
+      → target < 2 ^ 47
+      → IsWellFormed core
+      → IsWellFormed (arrived by_stub target core)
+  arrived_fits true low fits = IsWellFormed-set_gpr core 0 target fits (omega only low)
+  arrived_fits false _ fits = fits
+
+  pub arrived_other : (by_stub : Bool) (number : ℕ)
+      → ¬ (number ≡ 0)
+      → (arrived by_stub target core).gpr number ≡ core.gpr number
+  arrived_other true = update_other core.gpr 0 target
+  arrived_other false = λ _ _. refl
+
+-- ## The stack
+
+abbrev pub popped : Core → Core
+popped core = set_gpr core rsp (core.gpr rsp + 8)
+
+mod _ (it : Processor) (readable writable : ℕ → Bool) (core : Core) where
+  pub pushes_word : (word : ℕ)
+      → IsWellFormed core
+      → 8 ≤ core.gpr rsp
+      → ((k : ℕ) → k < 8 → writable (core.gpr rsp - 8 + k) ≡ true)
+      → push (granted it readable writable core) word
+        ≡ some (granted it readable writable (pushed word core))
+  pushes_word _ fits deep may =
+      let down : (core.gpr rsp + (2 ^ 64 - 8)) % 2 ^ 64 ≡ core.gpr rsp - 8 = omega (fits.0 rsp) in
+      rw (down, may_write it readable writable core 8 _ may) refl
+
+  pub pops_word :
+      core.gpr rsp + 8 < 2 ^ 64
+      → ((k : ℕ) → k < 8 → readable (core.gpr rsp + k) ≡ true)
+      → pop (granted it readable writable core)
+        ≡ some (load_bytes core.mem 8 (core.gpr rsp), granted it readable writable (popped core))
+  pops_word small may =
+      let up : (core.gpr rsp + 8) % 2 ^ 64 ≡ core.gpr rsp + 8 = omega only small in
+      rw (up, may_read it readable writable core 8 _ may) refl
+
+pub compares_to : (next : ℕ) (core : Core) (left right : Reg)
+    → run (Op.AluTo AluOp.Cmp Width.W64 (Rm.Reg left) right) next core
+      ≡ some (at next (set_flags core (compared (core.gpr left.n) (core.gpr right.n))))
+unfolding exec perform meaning
+compares_to _ _ _ _ = refl
+
+abbrev pub lowered_by : (word amount : ℕ) → ℕ
+lowered_by word amount = (word + 2 ^ 64 - amount) % 2 ^ 64
+
+-- A difference that wraps is negative, so the signed comparison is right for it too.
+pub compares_exactly : (word amount limit : ℕ)
+    → word < 2 ^ 47
+    → amount < 2 ^ 47
+    → limit < 2 ^ 48
+    → ltb (flip_sign (lowered_by word amount)) (flip_sign limit) ≡ ltb word (limit + amount)
+compares_exactly _ _ _ low small near = grind_qf
+
+-- ## Showing
+
+low_half : (is_wide : Bool) (whole low high : ℕ)
+    → whole % 2 ^ (if is_wide then 512 else 256)
+      ≡ (low + 2 ^ 128 * high) % 2 ^ (if is_wide then 512 else 256)
+    → whole % 2 ^ 128 % 2 ^ 64 ≡ low % 2 ^ 64
+low_half true _ _ _ same = omega
+low_half false _ _ _ same = omega
+
+mod _ (it : Processor) where
+  pub shows_own_core : (cpu : Cpu Registers) → ShownAt it (pc (scene it) cpu) (core_of cpu) cpu
+  shows_own_core = shows_its_core it.x86.machine
+
+  mod _ {address : ℕ} {core : Core} {cpu : Cpu Registers}
+      (shown : ShownAt it address core cpu) where
+    pub shown_register :
+        (r : Register) → (core_in (scene it) cpu).register r ≡ core.gpr (register_number r)
+    shown_register r = shown.gpr _ (number-lt r)
+
+    pub shown_xmm : (x : Xmm) → (core_in (scene it) cpu).xmm x ≡ core.vec (xmm_number x) % 2 ^ 64
+    shown_xmm x =
+        low_half it.x86.machine.config.xcr0.zmmHi256 _ _ _
+          (shown.vec (xmm_number x) (omega (xmm_number-lt x))).0
+
+    pub shown_saved :
+        map (core_in (scene it) cpu).register Convention.callee_saved ≡ map core.gpr callee_saved
+    shown_saved = ap (λ read. map read Convention.callee_saved) (fun_ext shown_register)
+
+    pub shown_load :
+        AreBytes core.mem → (size at : ℕ) → load size at cpu.bytes ≡ load_bytes core.mem size at
+    shown_load are_bytes size at =
+        ap (load size at) (fun_ext shown.bytes) ∙ sym (load-eq core.mem are_bytes size at)
+
+    pub shown_word :
+        AreBytes core.mem
+        → (place : Place) → word_at (core_in (scene it) cpu) place ≡ word_of core (where_of place)
+    shown_word _ (in_register r) = shown_register r
+    shown_word _ (in_xmm x) = shown_xmm x
+    shown_word are_bytes (on_stack index) =
+        ap (λ pointer. load 8 (pointer + 8 + 8 * index) cpu.bytes) (shown_register Rsp)
+        ∙ shown_load are_bytes 8 _
+
+    pub shown_words :
+        AreBytes core.mem
+        → (places : List Place)
+        → map (word_at (core_in (scene it) cpu)) places ≡ map (word_of core) (map where_of places)
+    shown_words _ [] = refl
+    shown_words are_bytes (first ∷ rest) =
+        ap₂ ◌∷◌ (shown_word are_bytes first) (shown_words are_bytes rest)
+
+    pub shown_return_address :
+        AreBytes core.mem
+        → return_address (core_in (scene it) cpu) ≡ load_bytes core.mem 8 (core.gpr rsp)
+    shown_return_address are_bytes =
+        ap (λ pointer. load 8 pointer cpu.bytes) (shown_register Rsp) ∙ shown_load are_bytes 8 _
+
+    -- Other threads change bytes and no register.
+    pub shown_with_bytes : (later : Cpu Registers)
+        → later.registers ≡ cpu.registers
+        → ShownAt it address (set_mem core later.bytes) later
+    shown_with_bytes later same = record {
+      rip = rw same shown.rip;
+      gpr = rw same shown.gpr;
+      flags = rw same shown.flags;
+      vec = rw same shown.vec;
+      mask = rw same shown.mask;
+      bytes = λ _. refl;
+    }

@@ -1,0 +1,573 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading and writing values that have no fields.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use byte_count, load, signed_shr, stored
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, type_of, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    bytes_of_low_part, holds_int, holds_moves, holds_of_represents, on_x86, own_layout,
+    represents_of_holds, value_size, word_bytes-load, word_bytes-stored
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use binary32, binary64
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.Floats use is_pattern
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    IntTy, i128, i16, i32, i64, i8, non_null, raw_pointer, u128, u16, u32, u64, u8
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bits_type, bool, fits, float, int, maybe_nan, ptr, to_bits, width
+from RattleMemory.Memory use Memory
+from RattleMini.Numbers use Number
+from RattleMini.Objects use Object, as_integer, get, load_integer, set, size, store_integer
+from RattleMini.Words use Command, Word, store, store_long
+from RattleMiniProof.Encodings.Laws use encoded_int_fits
+from RattleMiniProof.Encodings.Parts use the_value
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, joined, value as value_of
+from RattleMiniProof.Machine.Scene use Denotes, Gives, Is, Scene, after_in, value_in
+from RattleMiniProof.Machine.Words use value_is_word
+from RattleMiniProof.Objects.Addresses use plus_is
+from RattleMiniProof.Objects.Claims use Changes, IsOf, Writes
+from RattleMiniProof.Objects.Layouts use has_size
+from RattleMiniProof.Scalars use bits_of, scalar_size
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt, pow-succ'
+from std.Bool use cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The number that an operand stands for.
+abbrev pub number_of : Value → Option ℤ
+number_of (int _ n) = some n
+number_of (bool b) = some (pos (cond b 1 0))
+number_of (ptr pointer) = some (pos pointer.address)
+number_of (float _ bits) = some (pos bits)
+number_of (maybe_nan _ (some bits)) = some (pos bits)
+number_of _ = none
+
+abbrev pub IsUsable : (Public : Provenance → Type 0) → Value → Type 0
+IsUsable Public (ptr pointer) = Public pointer.provenance × pointer.address < 2 ^ 64
+IsUsable _ (int ty n) = fits ty n ≡ true
+IsUsable _ _ = Unit
+
+abbrev pub HasPublicProvenance : (Public : Provenance → Type 0) → Value → Type 0
+HasPublicProvenance Public (ptr pointer) = Public pointer.provenance
+HasPublicProvenance _ _ = Unit
+
+-- The integer type that a scalar is read as.
+abbrev kind_of : Value → IntTy
+kind_of (int ty _) = ty
+kind_of (bool _) = u8
+kind_of (float format _) = bits_type format
+kind_of (maybe_nan format _) = bits_type format
+kind_of _ = u64
+
+abbrev byte_size : IntTy → ℕ
+byte_size ty = width ty / 8
+
+kind_size : (value : Value) (n : ℤ)
+    → number_of value ≡ some n
+    → scalar_size value ≡ byte_size (kind_of value)
+kind_size (int _ _) _ _ = refl
+kind_size (bool _) _ _ = refl
+kind_size (ptr _) _ _ = refl
+kind_size (float _ _) _ _ = refl
+kind_size (maybe_nan _ _) _ _ = refl
+kind_size _ _ never = absurd (cc only never)
+
+own_kind : (value : Value) (n : ℤ)
+    → number_of value ≡ some n
+    → as_integer (type_of value) ≡ some (kind_of value)
+own_kind (int _ _) _ _ = refl
+own_kind (bool _) _ _ = refl
+own_kind (ptr _) _ _ = refl
+own_kind (float _ _) _ _ = refl
+own_kind (maybe_nan _ _) _ _ = refl
+own_kind _ _ never = absurd (cc only never)
+
+-- ## Bytes
+
+load-split : (count more address : ℕ) (bytes : ℕ → ℕ)
+    → load (count + more) address bytes
+      ≡ load count address bytes + 256 ^ count * load more (address + count) bytes
+unfolding load
+load-split zero more address bytes =
+    let same : 0 + more ≡ more = omega in
+    let there : address + 0 ≡ address = omega in rw (same, there) omega
+load-split (suc count) more address bytes =
+    let same : suc count + more ≡ suc (count + more) = omega in
+    let there : address + suc count ≡ address + 1 + count = omega in
+    rw (same, there, pow-succ' 256 count) (omega only (load-split count more (address + 1) bytes))
+
+stored_are_bytes : (count to word : ℕ) (bytes : ℕ → ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → (address : ℕ) → stored count to word bytes address < 256
+unfolding stored
+stored_are_bytes zero _ _ _ are_bytes address = are_bytes address
+stored_are_bytes (suc count) to word bytes are_bytes address =
+    grind_qf only (stored_are_bytes count (to + 1) (word / 256) bytes are_bytes address)
+
+-- ## Integers in memory
+
+abbrev IsExtended : (low high : ℕ) → ℤ → Type 0
+IsExtended low high n = joined low high ≡ modulo n (2 ^ 128)
+
+mod _ (word : ℕ) where
+  abbrev HasBits : IntTy → ℤ → Type 0
+  HasBits ty n =
+      (fits ty n ≡ true)
+      × (word % 256 ^ byte_size ty ≡ to_bits ty n % 256 ^ byte_size ty)
+      × word < 256 ^ byte_size ty
+
+  abbrev extended : IntTy → ℕ
+  extended i8 = joined (sign_extend 8 word) (signed_shr (sign_extend 8 word) 63)
+  extended i16 = joined (sign_extend 16 word) (signed_shr (sign_extend 16 word) 63)
+  extended i32 = joined (sign_extend 32 word) (signed_shr (sign_extend 32 word) 63)
+  extended i64 = joined word (signed_shr word 63)
+  extended _ = word
+
+  extends : (ty : IntTy) (n : ℤ) → HasBits ty n → extended ty ≡ modulo n (2 ^ 128)
+  unfolding sign_extend signed_shr
+  extends _ (pos _) = λ _has. grind_qf
+  extends _ (negsuc _) = λ _has. grind_qf
+
+mod _ (scene : Scene) (address : Word) (at : ℕ) (is_at : Is scene address at) where
+  loads : (ty : IntTy) (n : ℤ)
+      → at < 2 ^ 63
+      → AllIn scene.rights.may_read at (byte_size ty)
+      → HasBits (load (byte_size ty) at scene.bytes) ty n
+      → Denotes scene (load_integer ty address) n
+  unfolding load_integer CanCompute value_of
+  loads ty n is_low can_read has = by_type ty can_read (extends _ ty n has)
+    where
+      readable : (count : ℕ)
+          → AllIn scene.rights.may_read at count
+          → AllIn scene.rights.may_read (value_in scene address) count
+      readable count = subst⁻¹ (λ it. AllIn scene.rights.may_read it count) is_at.has_value
+
+      long :
+          AllIn scene.rights.may_read at 16
+          → load 16 at scene.bytes ≡ modulo n (2 ^ 128)
+          → Denotes scene (load_integer u128 address) n
+      long may same =
+          let next = plus_is scene address at 8 (omega only is_low) is_at in
+          record {
+            low = (is_at.can_compute, readable 8 λ a above below. may a above (omega only below));
+            high = (next.can_compute,
+                subst⁻¹ (λ it. AllIn scene.rights.may_read it 8) next.has_value
+                  λ a above below. may a (omega only above) (omega only below));
+            has_value =
+                rw (is_at.has_value, next.has_value) (sym (load-split 8 8 at scene.bytes) ∙ same);
+          }
+
+      by_type : (own : IntTy)
+          → AllIn scene.rights.may_read at (byte_size own)
+          → extended (load (byte_size own) at scene.bytes) own ≡ modulo n (2 ^ 128)
+          → Denotes scene (load_integer own address) n
+      by_type u128 may same = long may same
+      by_type i128 may same = long may same
+      by_type u8 may same = record {
+        low = (is_at.can_compute, readable 1 may);
+        high = tt;
+        has_value = rw is_at.has_value (omega only same);
+      }
+      by_type u16 may same = record {
+        low = (is_at.can_compute, readable 2 may);
+        high = tt;
+        has_value = rw is_at.has_value (omega only same);
+      }
+      by_type u32 may same = record {
+        low = (is_at.can_compute, readable 4 may);
+        high = tt;
+        has_value = rw is_at.has_value (omega only same);
+      }
+      by_type u64 may same = record {
+        low = (is_at.can_compute, readable 8 may);
+        high = tt;
+        has_value = rw is_at.has_value (omega only same);
+      }
+      by_type i8 may same = record {
+        low = (is_at.can_compute, readable 1 may);
+        high = ((is_at.can_compute, readable 1 may), tt, tt);
+        has_value = rw is_at.has_value same;
+      }
+      by_type i16 may same = record {
+        low = (is_at.can_compute, readable 2 may);
+        high = ((is_at.can_compute, readable 2 may), tt, tt);
+        has_value = rw is_at.has_value same;
+      }
+      by_type i32 may same = record {
+        low = (is_at.can_compute, readable 4 may);
+        high = ((is_at.can_compute, readable 4 may), tt, tt);
+        has_value = rw is_at.has_value same;
+      }
+      by_type i64 may same = record {
+        low = (is_at.can_compute, readable 8 may);
+        high = ((is_at.can_compute, readable 8 may), tt, tt);
+        has_value = rw is_at.has_value same;
+      }
+
+  abbrev Stores : Command → (count bits : ℕ) → Type 0
+  Stores command count bits =
+      Changes scene command at count
+      × (word : ℕ) × (word % 256 ^ count ≡ bits % 256 ^ count)
+      × ((i : ℕ) → i < count → after_in scene command (at + i) ≡ word_bytes word i)
+
+  stores_word : (w : Width) (it : Number) (bits : ℕ)
+      → AllIn scene.rights.may_write at (byte_count w)
+      → Gives scene (byte_count w) it bits
+      → value_in scene it.low % 256 ^ byte_count w ≡ bits % 256 ^ byte_count w
+      → Stores (store w address it.low) (byte_count w) bits
+  unfolding CanRun after
+  stores_word w it _ may gives same =
+      (record {
+        can_run = (is_at.can_compute, gives.low,
+            subst⁻¹ (λ a. AllIn scene.rights.may_write a (byte_count w)) is_at.has_value may);
+        only = rw is_at.has_value (stored_writes (byte_count w) at _ scene.bytes).keeps;
+        are_bytes = stored_are_bytes (byte_count w) _ _ scene.bytes scene.are_bytes;
+      },
+        value_in scene it.low, same,
+        λ i inside. rw is_at.has_value (word_bytes-stored (byte_count w) at _ i scene.bytes inside))
+
+  stores_long : (it : Number) (bits : ℕ)
+      → AllIn scene.rights.may_write at 16
+      → Gives scene 16 it bits
+      → Stores (store_long address it.low it.high) 16 bits
+  unfolding CanRun after
+  stores_long it _ may gives =
+      (record {
+        can_run = (is_at.can_compute, gives.low, gives.high omega,
+            subst⁻¹ (λ a. AllIn scene.rights.may_write a 16) is_at.has_value may);
+        only = rw is_at.has_value (stored_writes 16 at _ scene.bytes).keeps;
+        are_bytes = stored_are_bytes 16 _ _ scene.bytes scene.are_bytes;
+      },
+        joined (value_in scene it.low) (value_in scene it.high), gives.has_bits,
+        λ i inside. rw is_at.has_value (word_bytes-stored 16 at _ i scene.bytes inside))
+
+  stores : (ty : IntTy) (it : Number) (bits : ℕ)
+      → AllIn scene.rights.may_write at (byte_size ty)
+      → Gives scene (byte_size ty) it bits
+      → Stores (store_integer ty address it) (byte_size ty) bits
+  unfolding store_integer
+  stores u128 it bits may gives = stores_long it bits may gives
+  stores i128 it bits may gives = stores_long it bits may gives
+  stores _ it bits may gives = stores_word _ it bits may gives (omega only gives.has_bits)
+
+-- ## Scalars
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  held_pointer : (pointer : Pointer) (actual : ℕ → ℕ)
+      → Holds declarations (Encodes Describes memory) (ptr pointer) actual
+      → IsPublic Describes memory pointer.provenance × pointer.address < 2 ^ 64
+  held_pointer pointer actual holds =
+      let same : pointer_layout x86_64 0 ≡ holds.layout =
+        cc only
+          (sym (on_x86 declarations is_for_x86 Describes memory raw_pointer) ∙ holds.has_layout) in
+      let (passes, is_bytes) =
+        only_if_found (leb 0 pointer.address && ltb pointer.address (256 ^ 8))
+          (number_bytes little_endian 8 pointer.address pointer.provenance)
+          (ap (λ (it : Layout). it.encode holds.nans (ptr pointer)) same ∙ holds.encodes) in
+      let first =
+        subst (λ it. Encodes Describes memory it (actual 0))
+          (ap (λ (bytes : Bytes). bytes 0) (sym is_bytes))
+          (holds.each 0 (subst (λ (it : Layout). 0 < it.size) same omega)) in
+      (first.1, grind_qf only passes)
+
+  pub held_is_usable : (value : Value) (actual : ℕ → ℕ)
+      → Holds declarations (Encodes Describes memory) value actual
+      → IsUsable (IsPublic Describes memory) value
+  held_is_usable (ptr pointer) actual holds = held_pointer pointer actual holds
+  held_is_usable (int ty n) _ holds =
+      encoded_int_fits declarations ty n holds.layout holds.nans holds.bytes holds.has_layout
+        holds.encodes
+  held_is_usable _ _ _ = tt
+
+  own_size : (value : Value) (n : ℤ)
+      → number_of value ≡ some n
+      → value_size declarations value ≡ scalar_size value
+  own_size (int _ _) _ _ = refl
+  own_size (bool _) _ _ = refl
+  own_size (ptr _) _ _ = ap (λ target. (pointer_layout target 0).size) is_for_x86
+  own_size (float _ _) _ _ = refl
+  own_size (maybe_nan _ _) _ _ = refl
+  own_size _ _ never = absurd (cc only never)
+
+  record IsTyped (value : Value) (ty : Concrete) : Type 0 where
+    layout : Layout
+    own : Layout
+    bytes : Bytes
+    has_layout : layout_of declarations ty ≡ some layout
+    has_own : layout_of declarations (type_of value) ≡ some own
+    same_size : own.size ≡ layout.size
+    encodes : own.encode 0 value ≡ some bytes
+    types : (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+
+  is_typed : (value : Value) (ty : Concrete) → IsOf declarations value ty → IsTyped value ty
+  is_typed value ty is_of =
+      let (bytes, found) =
+        the_value (bind (layout_of declarations ty) λ layout. layout.encode 0 value) is_of in
+      let (layout, has_layout, encodes) = bind_found (layout_of declarations ty) _ found in
+      let (own, has_own, same_size, same, types) =
+        own_layout declarations ty layout 0 value bytes has_layout encodes in
+      record {
+        layout = layout;
+        own = own;
+        bytes = bytes;
+        has_layout = has_layout;
+        has_own = has_own;
+        same_size = same_size;
+        encodes = same 0 ∙ encodes;
+        types = types;
+      }
+
+  has_kind : (value : Value) (ty : Concrete) (n : ℤ)
+      → number_of value ≡ some n
+      → IsOf declarations value ty
+      → as_integer ty ≡ some (kind_of value)
+  has_kind value ty n is_number is_of = elim (is_typed value ty is_of).types [
+    | inl same ↦ ap as_integer (sym same) ∙ own_kind value n is_number
+    | inr (is_raw, is_non_null) ↦
+        ap as_integer is_non_null ∙ ap as_integer (sym is_raw) ∙ own_kind value n is_number
+  ]
+
+  -- A scalar's size is its type's.
+  pub scalar_has_size : (value : Value) (ty : Concrete) (n : ℤ)
+      → number_of value ≡ some n
+      → IsOf declarations value ty
+      → size declarations ty ≡ some (scalar_size value)
+  scalar_has_size value ty n is_number is_of =
+      let it = is_typed value ty is_of in
+      let is_own : value_size declarations value ≡ it.own.size =
+        ap {B = ℕ} (λ (found : Option Layout). elim found [ some own ↦ own.size | none ↦ 0 ])
+          it.has_own in
+      has_size declarations ty it.layout it.has_layout
+      ∙ ap some (sym it.same_size ∙ sym is_own ∙ own_size value n is_number)
+
+  held_bits : (value : Value) (n : ℤ) (word : ℕ)
+      → number_of value ≡ some n
+      → word < 256 ^ byte_size (kind_of value)
+      → Holds declarations (Encodes Describes memory) value (word_bytes word)
+      → HasBits word (kind_of value) n
+  held_bits (int ty own) n word is_number is_small holds =
+      let same : own ≡ n = cc only is_number in
+      let it = (holds_int declarations is_for_x86 Describes memory ty own word).0 holds in
+      subst (HasBits word ty) same (it.0, it.1, is_small)
+  held_bits (bool b) n word is_number is_small holds =
+      let same : pos (cond b 1 0) ≡ n = cc only is_number in
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word (bool b) _ refl
+          (omega only is_small) holds in
+      subst (HasBits word u8) same (grind_qf only tt, grind_qf only it, is_small)
+  held_bits (ptr pointer) n word is_number is_small holds =
+      let same : pos pointer.address ≡ n = cc only is_number in
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word (ptr pointer) _ refl
+          (omega only is_small) holds in
+      subst (HasBits word u64) same (grind_qf only (it.0, it.1), omega only (it.0, it.1), is_small)
+  held_bits (float binary32 bits) n word is_number is_small holds =
+      let same : pos bits ≡ n = cc only is_number in
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word (float binary32 bits) _
+          refl (omega only is_small) holds in
+      subst (HasBits word u32) same (grind_qf only it, omega only it.1, is_small)
+  held_bits (float binary64 bits) n word is_number is_small holds =
+      let same : pos bits ≡ n = cc only is_number in
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word (float binary64 bits) _
+          refl (omega only is_small) holds in
+      subst (HasBits word u64) same (grind_qf only it, omega only it.1, is_small)
+  held_bits (maybe_nan binary32 (some bits)) n word is_number is_small holds =
+      let same : pos bits ≡ n = cc only is_number in
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word
+          (maybe_nan binary32 (some bits)) _ refl (omega only is_small) holds in
+      let is_word = (only_if_found _ (word % 2 ^ 32) (sym it.1)).1 in
+      subst (HasBits word u32) same (grind_qf only is_word, omega only is_word, is_small)
+  held_bits (maybe_nan binary64 (some bits)) n word is_number is_small holds =
+      let same : pos bits ≡ n = cc only is_number in
+      let it =
+        represents_of_holds declarations is_for_x86 Describes memory word
+          (maybe_nan binary64 (some bits)) _ refl (omega only is_small) holds in
+      let is_word = (only_if_found _ word (sym it.1)).1 in
+      subst (HasBits word u64) same
+        (grind_qf only (is_word, is_small), omega only is_word, is_small)
+  held_bits _ _ _ never _ _ = absurd (cc only never)
+
+  pub get_denotes :
+      (scene : Scene) (from : Object) (it : Number) (address : ℕ) (value : Value) (n : ℤ)
+      → get from ≡ some it
+      → IsOf declarations value from.type
+      → number_of value ≡ some n
+      → Is scene from.address address
+      → AllIn scene.rights.may_read address (scalar_size value)
+      → address < 2 ^ 63
+      → Holds declarations (Encodes Describes memory) value (bytes_from address scene.bytes)
+      → Denotes scene it n
+  unfolding get
+  get_denotes scene from it address value n found is_of is_number is_at can_read is_low holds =
+      let ty = kind_of value in
+      let count = kind_size value n is_number in
+      let same : load_integer ty from.address ≡ it =
+        cc only (rw (has_kind value from.type n is_number is_of) at found) in
+      let word = load (byte_size ty) address scene.bytes in
+      let moved = holds_moves (word_bytes word) holds λ i inside.
+        word_bytes-load (byte_size ty) address i scene.bytes
+          (omega only (inside, count, own_size value n is_number))
+        ∙ mod-eq_of_lt (scene.are_bytes (address + i)) in
+      subst (λ own. Denotes scene own n) same
+        (loads scene from.address address is_at ty n is_low
+          (subst (AllIn scene.rights.may_read address) count can_read)
+          (held_bits value n word is_number (load-lt (byte_size ty) address scene.bytes) moved))
+
+  -- A well-typed scalar is held by its own bits.
+  holds_own : (value : Value) (n : ℤ) (own : Layout) (bytes : Bytes)
+      → number_of value ≡ some n
+      → HasPublicProvenance (IsPublic Describes memory) value
+      → layout_of declarations (type_of value) ≡ some own
+      → own.encode 0 value ≡ some bytes
+      → Holds declarations (Encodes Describes memory) value (word_bytes (bits_of value))
+  holds_own (int ty n) _ own bytes _ _ has_own encodes =
+      (holds_int declarations is_for_x86 Describes memory ty n (to_bits ty n)).1
+        (encoded_int_fits declarations ty n own 0 bytes has_own encodes, refl)
+  holds_own (bool b) _ _ _ _ _ _ _ =
+      holds_of_represents declarations is_for_x86 Describes memory _ (bool b) refl
+  holds_own (ptr pointer) _ own bytes _ is_public has_own encodes =
+      let found : bind (layout_of declarations (scalar raw_pointer))
+            (λ (it : Layout). it.encode 0 (ptr pointer))
+          ≡ some bytes =
+        ap (λ it. bind it λ (layout : Layout). layout.encode 0 (ptr pointer)) has_own ∙ encodes in
+      let passes =
+        (only_if_found _ _ (
+          ap (λ it. bind it λ (layout : Layout). layout.encode 0 (ptr pointer))
+            (sym (on_x86 declarations is_for_x86 Describes memory raw_pointer))
+          ∙ found)).0 in
+      holds_of_represents declarations is_for_x86 Describes memory _ (ptr pointer)
+        (grind_qf only passes, refl, is_public)
+  holds_own (float format bits) _ own bytes _ _ has_own encodes =
+      let found : bind (layout_of declarations (type_of (float format bits)))
+            (λ (it : Layout). it.encode 0 (float format bits))
+          ≡ some bytes =
+        ap (λ it. bind it λ (layout : Layout). layout.encode 0 (float format bits)) has_own
+        ∙ encodes in
+      holds_of_represents declarations is_for_x86 Describes memory _ (float format bits)
+        (grind_qf only found, refl)
+  holds_own (maybe_nan format (some bits)) _ own bytes _ _ has_own encodes =
+      let found : bind (layout_of declarations (type_of (maybe_nan format (some bits))))
+            (λ (it : Layout). it.encode 0 (maybe_nan format (some bits)))
+          ≡ some bytes =
+        ap (λ it. bind it λ (layout : Layout). layout.encode 0 (maybe_nan format (some bits)))
+          has_own
+        ∙ encodes in
+      let facts : (is_pattern format bits ≡ true) × (nan_bits format bits ≡ false) =
+        grind_qf only found in
+      holds_of_represents declarations is_for_x86 Describes memory _ (maybe_nan format (some bits))
+        (facts.0, rw facts.1)
+  holds_own _ _ _ _ never _ _ _ = absurd (cc only never)
+
+  pub set_writes :
+      (scene : Scene) (to : Object) (it : Number) (command : Command) (address : ℕ) (value : Value)
+      (n : ℤ)
+      → set to it ≡ some command
+      → IsOf declarations value to.type
+      → number_of value ≡ some n
+      → HasPublicProvenance (IsPublic Describes memory) value
+      → Is scene to.address address
+      → AllIn scene.rights.may_write address (scalar_size value)
+      → Gives scene (scalar_size value) it (bits_of value)
+      → Writes declarations
+          (Encodes Describes memory)
+          scene command address
+          (scalar_size value)
+          value
+  unfolding set
+  set_writes scene to it command address value n found is_of is_number is_public is_at may gives =
+      let ty = kind_of value in
+      let count = kind_size value n is_number in
+      let same : store_integer ty to.address it ≡ command =
+        cc only (rw (has_kind value to.type n is_number is_of) at found) in
+      let typed = is_typed value to.type is_of in
+      let (changes, word, has_bits, each) =
+        stores scene to.address address is_at ty it (bits_of value)
+          (subst (AllIn scene.rights.may_write address) count may)
+          (subst (λ bytes. Gives scene bytes it (bits_of value)) count gives) in
+      subst
+        (λ own.
+          Writes declarations (Encodes Describes memory) scene own address (scalar_size value)
+            value)
+        same
+        (record {
+          changes = subst⁻¹ (Changes scene (store_integer ty to.address it) address) count changes;
+          holds =
+              holds_moves _
+                (holds_own value n typed.own typed.bytes is_number is_public typed.has_own
+                  typed.encodes)
+                λ i inside.
+                  let is_early : i < byte_size ty =
+                    omega only (inside, count, own_size value n is_number) in
+                  each i is_early
+                  ∙ bytes_of_low_part (byte_size ty) word (bits_of value) has_bits i is_early;
+        })
+
+low_bits : (ty : IntTy) (n : ℤ)
+    → modulo n (2 ^ 128) % 256 ^ byte_size ty ≡ to_bits ty n % 256 ^ byte_size ty
+low_bits u128 _ = refl
+low_bits i128 _ = refl
+low_bits _ (pos _) = omega
+low_bits _ (negsuc _) = omega
+
+same_low_bits : (value : Value) (n : ℤ)
+    → number_of value ≡ some n
+    → modulo n (2 ^ 128) % 256 ^ scalar_size value ≡ bits_of value % 256 ^ scalar_size value
+same_low_bits (int ty own) n is_number =
+    let same : own ≡ n = cc only is_number in rw (← same) (low_bits ty own)
+same_low_bits (bool b) n is_number =
+    let same : pos (cond b 1 0) ≡ n = cc only is_number in rw (← same) omega
+same_low_bits (ptr pointer) n is_number =
+    let same : pos pointer.address ≡ n = cc only is_number in rw (← same) omega
+same_low_bits (float binary32 bits) n is_number =
+    let same : pos bits ≡ n = cc only is_number in rw (← same) omega
+same_low_bits (float binary64 bits) n is_number =
+    let same : pos bits ≡ n = cc only is_number in rw (← same) omega
+same_low_bits (maybe_nan binary32 (some bits)) n is_number =
+    let same : pos bits ≡ n = cc only is_number in rw (← same) omega
+same_low_bits (maybe_nan binary64 (some bits)) n is_number =
+    let same : pos bits ≡ n = cc only is_number in rw (← same) omega
+same_low_bits _ _ never = absurd (cc only never)
+
+-- An operand is also a result.
+pub gives_of_denotes : (scene : Scene) (it : Number) (value : Value) (n : ℤ)
+    → number_of value ≡ some n
+    → Denotes scene it n
+    → Gives scene (scalar_size value) it (bits_of value)
+gives_of_denotes _ _ value n is_number denotes = record {
+  low = denotes.low;
+  high = λ _. denotes.high;
+  has_bits =
+      ap (λ it. it % 256 ^ scalar_size value) denotes.has_value ∙ same_low_bits value n is_number;
+}
+
+low_word : (n : ℤ) → modulo n (2 ^ 128) % 2 ^ 64 ≡ modulo n (2 ^ 64)
+low_word (pos _) = omega
+low_word (negsuc _) = omega
+
+-- The low word of an operand.
+pub low_is :
+    (scene : Scene) (it : Number) (n : ℤ) → Denotes scene it n → Is scene it.low (modulo n (2 ^ 64))
+low_is scene it n denotes = record {
+  can_compute = denotes.low;
+  has_value =
+      omega only (value_is_word scene.fits it.low denotes.low, denotes.has_value, low_word n);
+}

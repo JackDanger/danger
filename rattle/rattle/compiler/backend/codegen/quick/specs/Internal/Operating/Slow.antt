@@ -1,0 +1,524 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code writes that goes one lane at a time.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.flat.specs.Internal.Aggregates
+from Rattle.flat.specs.Internal.Aggregates use AreInOrder
+from Rattle.flat.specs.Internal.Calls use ForEach
+from Rattle.flat.specs.Internal.Data use
+    Goes, Holds, IsNumber, IsThere, IsWord, KeepsLists, Lowers, NoVariable, Runs, making
+from Rattle.flat.specs.Internal.Invoking use HoldEach
+from Rattle.flat.specs.Internal.Operating use Content, HoldsNumber, IsContent
+from Rattle.flat.specs.Internal.Operating.Intrinsics use AreGiven
+from Rattle.flat.specs.Internal.Operating.Sides use Describes, IsReadable, IsSpelled, lane_start
+from Rattle.flat.specs.Internal.Scalars use IsTypeOf
+from Rattle.flat.specs.Internal.Types use HasWidth, IsType, is_scalar
+from Rattle.flat.types use
+    data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer, data-Type as Written-Type,
+    lanes-sides-Side as Side, lanes-sides-Sides as Sides, lanes-tasks-Each as Each,
+    lanes-tasks-Recipe as Recipe, lanes-tasks-Task as Task
+from Rattle.flat_ir.specs.Operators use lane_of
+from Rattle.flat_rules.specs.Reading.Known use Run
+from Rattle.flat_rules.specs.Reading.Moving use Facts, nothing
+from Rattle.machine.specs.Sizes use width
+from Rattle.mir.specs.Meaning use binary_op_of, option_of, unary_op_of
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_lanes.specs.Lanes use Bits, top_bits
+from Rattle.o3_lanes.specs.Operators use picked
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsOfLanes, provenance_of
+from Rattle.x64_backend.types use signature-Passing as Passing
+from Rattle.x64_refinement.specs.Convention use type_of
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Operators use
+    binary_value, cast_value, mul_add_value, reinterpreted_value, rounded_value, saturated_value,
+    truncated_value, unary_value
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, no_provenance
+from RattleLemmas.Widths use of_bool
+from RattleLemmas.Words use sign_bit
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## What the operands have
+
+-- An operand, when the code runs. A scalar is in each lane.
+pub record View : Type 0 where
+  pub values : (index : ℕ) → Value
+  pub bits : Bits
+  pub address : ℕ
+  pub image : Bytes
+
+pub record Inputs : Type 0 where
+  pub x : View
+  pub y : View
+  pub z : View
+  pub lanes : (index : ℕ) → Value  -- what MIR computes, before its NaNs get bits
+
+mod _ (side : Side) (view : View) where
+  abbrev pub content_at : (index : ℕ) → Content
+  content_at index = record {
+    value = view.values index;
+    number = view.bits index;
+    address = 0;
+    image = from_offset (lane_start side index) view.image;
+  }
+
+  pub record Sees (index : ℕ) : Type 0 where
+    pub is_inside : lane_start side index + side.lane.size ≤ side.value.ty.size
+    pub is_content : IsContent side.lane (content_at index)
+    pub is_plain : provenance_of (view.values index) ≡ no_provenance
+
+  abbrev pub SeesAll : Type 0
+  SeesAll = (index : ℕ) → index < side.count → Sees index
+
+  -- The lane is a number that isn't negative.
+  abbrev pub SeesIndex : (index : ℕ) → Type 0
+  SeesIndex index =
+      Sees index × (side.lane.form ≡ Form.Signed → view.bits index < 2 ^ (8 * side.lane.size - 1))
+
+abbrev pub HoldViews : (it : Run) → MirState → Lowerer → (a b c : Side) → Inputs → Facts
+HoldViews it now l a b c inputs regs bytes =
+    Holds it now l a.value inputs.x.address inputs.x.image regs bytes
+    × Holds it now l b.value inputs.y.address inputs.y.image regs bytes
+    × Holds it now l c.value inputs.z.address inputs.z.image regs bytes
+
+abbrev pub AreReadable : Lowerer → (a b c : Side) → Type 0
+AreReadable l a b c = IsReadable l a × IsReadable l b × IsReadable l c
+
+-- ## What a lane is
+
+abbrev pub Cooks : Recipe → (ty : Written-Type) (x y value : Value) → Type 0
+Cooks Recipe.Copies _ x _ value = value ≡ x
+Cooks (Recipe.Unary operator) _ x _ value = unary_value (unary_op_of operator) x ≡ some value
+Cooks (Recipe.Binary operator) _ x y value = binary_value (binary_op_of operator) x y ≡ some value
+Cooks Recipe.Converts ty x _ value =
+    IsTypeOf ty value
+    × (own : Mir.Ty) × ((cast_value own x ≡ some value)
+        ⊎ ((mode : Mir.Mode) × (rounded_value mode own x ≡ some value)))
+Cooks Recipe.Truncates ty x _ value =
+    IsTypeOf ty value × (own : Mir.Ty) × (truncated_value own x ≡ some value)
+Cooks Recipe.Saturates ty x _ value =
+    IsTypeOf ty value × (own : Mir.Ty) × (saturated_value own x ≡ some value)
+Cooks Recipe.Reinterprets ty x _ value =
+    IsTypeOf ty value × (own : Mir.Ty) × (reinterpreted_value own x ≡ some value)
+
+abbrev pub Fuses : (x y z value : Value) → Type 0
+Fuses x y z value = (mode : Mir.Mode) × (mul_add_value mode x y z ≡ some value)
+
+abbrev pub is_true : Value → Bool
+is_true (Value.bool holds) = holds
+is_true _ = false
+
+-- Of the first values, in order.
+abbrev pub folded : Mir.BinaryOp → (start : Value) (values : ℕ → Value) (count : ℕ) → Option Value
+folded _ start _ zero = some start
+folded operator start values (suc count) =
+    bind (folded operator start values count) λ so_far. binary_value operator so_far (values count)
+
+abbrev pub block_start : (block : Option ℕ) (index : ℕ) → ℕ
+block_start none _ = 0
+block_start (some size) index = index / size * size
+
+abbrev pub block_size : (block : Option ℕ) (count : ℕ) → ℕ
+block_size none count = count
+block_size (some size) _ = size
+
+-- What the code needs of the inputs for a lane, and which numbers will do for it.
+abbrev pub Fair : Type 1
+Fair = Inputs → (index : ℕ) → Type 0
+
+abbrev pub Right : Type 1
+Right = Inputs → (index n : ℕ) → Type 0
+
+mod _ (ty : Written-Type) (a b c : Side) where
+  abbrev pub is_cooked : Recipe → Fair
+  is_cooked recipe it index =
+      Sees a it.x index
+      × Sees b it.y index
+      × Cooks recipe ty (it.x.values index) (it.y.values index) (it.lanes index)
+
+  abbrev pub fair_in : Each → Fair
+  fair_in (Each.Computes recipe) it index = is_cooked recipe it index
+  fair_in (Each.Tests recipe) it index = is_cooked recipe it index
+  fair_in Each.Selects it index = Sees a it.x index × Sees b it.y index × Sees c it.z index
+  fair_in Each.Follows it index = Sees a it.x index × Sees b it.y index × Sees c it.z index
+  fair_in Each.Sets it index = Sees a it.x index × SeesIndex b it.y index × Sees c it.z index
+  fair_in Each.Counts _ _ = Unit
+  fair_in Each.Fuses it index =
+      Sees a it.x index
+      × Sees b it.y index
+      × Sees c it.z index
+      × Fuses (it.x.values index) (it.y.values index) (it.z.values index) (it.lanes index)
+
+  abbrev pub right_in : Each → Right
+  right_in (Each.Computes _) it index n = IsNumberOf n (it.lanes index)
+  right_in (Each.Tests _) it index n = n ≡ cond (is_true (it.lanes index)) (256 ^ ty.size - 1) 0
+  right_in Each.Selects it index n =
+      n ≡ cond (sign_bit (width (lane_of a.lane.size)) (it.x.bits index)) (it.y.bits index)
+        (it.z.bits index)
+  right_in Each.Follows it index n =
+      n ≡ cond (eqb (it.x.bits index / 2 ^ index % 2) 1) (it.y.bits index) (it.z.bits index)
+  right_in Each.Sets it index n =
+      n ≡ cond (eqb index (it.y.bits index)) (it.z.bits index) (it.x.bits index)
+  right_in Each.Counts _ index n = n ≡ index
+  right_in Each.Fuses it index n = IsNumberOf n (it.lanes index)
+
+  abbrev pub fair_for : Task → Fair
+  fair_for (Task.Builds each) it index = fair_in each it index
+  fair_for (Task.Shuffles _) it _ = SeesAll a it.x × SeesAll b it.y
+  fair_for (Task.Swizzles block) it index =
+      SeesAll a it.x
+      × SeesIndex b it.y index
+      × (block_start (option_of block) index + block_size (option_of block) a.count ≤ a.count)
+  fair_for (Task.Folds operator) it _ =
+      Sees a it.x 0
+      × SeesAll b it.y
+      × (folded (binary_op_of operator) (it.x.values 0) it.y.values b.count ≡ some (it.lanes 0))
+  fair_for Task.Gets it _ = SeesAll a it.x × SeesIndex b it.y 0 × (it.y.bits 0 < a.count)
+  fair_for Task.TakesSigns it _ = SeesAll a it.x
+  fair_for Task.Other _ _ = Unit
+
+  abbrev pub right_for : Task → Right
+  right_for (Task.Builds each) it index n = right_in each it index n
+  right_for (Task.Shuffles indices) it index n =
+      (from : ℕ)
+      → get_elem? indices index ≡ some from
+      → n ≡ cond (ltb from a.count) (it.x.bits from) (it.y.bits (from - a.count))
+  right_for (Task.Swizzles block) it index n =
+      n ≡ picked (option_of block) a.count it.x.bits index (it.y.bits index)
+  right_for (Task.Folds _) it _ n = IsNumberOf n (it.lanes 0)
+  right_for Task.Gets it _ n = n ≡ it.x.bits (it.y.bits 0)
+  right_for Task.TakesSigns it _ n = n ≡ top_bits (lane_of a.lane.size) a.count it.x.bits
+  right_for Task.Other _ _ _ = ⊥
+
+-- ## Steps
+
+abbrev pub IsLike : Written-Type → Value → (n : ℕ) → Type 0
+IsLike ty value n = IsTypeOf ty value × IsNumberOf n value
+
+mod _ (old new : Lowerer) where
+  abbrev pub WritesBits : Written-Type → (number : ℕ) (result : Datum) → Type 1
+  WritesBits ty number result = Lowers old new (
+      (new ≡ record old { b = new.b })
+      × (result.ty ≡ record { form = Form.Unsigned; size = ty.size })
+      × IsWord new result.at
+      × Runs old new NoVariable λ it known now.
+        Goes old new it known now nothing (λ _ _. Unit) (IsNumber it now result.at number))
+
+  -- The condition is for equal, or else for below.
+  abbrev pub TestsIndex : (index : Datum) (condition number result : ℕ) → Type 1
+  TestsIndex index condition number result = Lowers old new (
+      IsThere old index
+      → (new ≡ record old { b = new.b })
+        × IsWord new result
+        × Runs old new NoVariable λ it known now.
+          (address n : ℕ) (image : Bytes)
+          → IsSpelled index.ty.size image n
+          → (index.ty.form ≡ Form.Signed → n < 2 ^ (8 * index.ty.size - 1))
+          → Goes old new it known now nothing (Holds it now old index address image) (
+              IsNumber it now result
+                (of_bool (cond (eqb condition 4) (eqb number n) (ltb n number)))))
+
+  abbrev pub FillsIf : Written-Type → (answer result : Datum) → Type 1
+  FillsIf ty answer result = Lowers old new (
+      IsThere old answer
+      → KeepsLists old new
+        × (IsThere new result × IsType result.ty)
+        × Runs old new NoVariable λ it known now.
+          (value : Value) (n : ℕ)
+          → IsLike answer.ty value n
+          → Goes old new it known now nothing (HoldsNumber it now old answer n)
+              (HoldsNumber it now new result (cond (is_true value) (256 ^ ty.size - 1) 0)))
+
+-- ## Putting lanes together
+
+abbrev pub HoldsLanes : (it : Run) → MirState → Lowerer → Datum → (count size : ℕ) → Bits → Facts
+HoldsLanes it now l result count size bits regs bytes =
+    (image : Bytes) → IsOfLanes count size bits image → Holds it now l result 0 image regs bytes
+
+abbrev pub HoldFields : (it : Run) → MirState → Lowerer → (size : ℕ) → Bits → Facts
+HoldFields it now l size bits regs bytes =
+    (index : ℕ) (field : Datum)
+    → IsIn (index * size, field) l.fields
+    → HoldsNumber it now l field (bits index) regs bytes
+
+-- The fields are among the first lanes.
+pub record AreLanes (fields : List (ℕ × Datum)) (size done : ℕ) : Type 0 where
+  pub in_order : AreInOrder fields
+  pub only : (field : ℕ × Datum)
+      → IsIn field fields
+      → (index : ℕ) × (index < done)
+        × (field.0 ≡ index * size)
+        × (field.1.ty.size ≡ size)
+        × (is_scalar field.1.ty.form ≡ true)
+
+abbrev pub AreListed : List (ℕ × Datum) → (size done : ℕ) → Type 0
+AreListed fields size done =
+    (index : ℕ) → index < done → (field : Datum) × IsIn (index * size, field) fields
+
+abbrev pub AddsLane : (old new : Lowerer) (made : Side) (index : ℕ) (value : Datum) → Type 0
+AddsLane old new made index value =
+    (new ≡ record old { fields = new.fields; is_supported = new.is_supported })
+    × (new.is_supported ≡ true
+        → (old.is_supported ≡ true)
+          × ((is_scalar value.ty.form ≡ true) × (value.ty.size ≡ made.lane.size))
+          × Aggregates.Lists old.fields new.fields (index * made.lane.size) value)
+
+mod _ (old new : Lowerer) (a b c : Side) (IsFair : Fair) (IsRight : Right) where
+  pub record MadeLane (index : ℕ) (result : Datum) : Type 1 where
+    pub lists : KeepsLists old new
+    pub is_there : IsThere new result × IsType result.ty
+    pub runs : Runs old new NoVariable λ it known now. (inputs : Inputs)
+        → IsFair inputs index
+        → (n : ℕ) × IsRight inputs index n
+          × Goes old new it known now nothing
+              (HoldViews it now old a b c inputs)
+              (HoldsNumber it now new result n)
+
+  abbrev pub MakesLane : (index : ℕ) (result : Datum) → Type 1
+  MakesLane index result = Lowers old new (AreReadable old a b c → MadeLane index result)
+
+  pub record Gathered (size done : ℕ) : Type 1 where
+    pub lists : (new.arguments ≡ old.arguments) × (new.outgoing ≡ old.outgoing)
+    pub are_there : Aggregates.AreThere new
+    pub are_lanes : AreLanes new.fields size done
+    pub runs : Runs old new NoVariable λ it known now. (inputs : Inputs)
+        → ((index : ℕ) → index < done → IsFair inputs index)
+        → (bits : Bits) × ((index : ℕ) → index < done → IsRight inputs index (bits index))
+          × AreListed new.fields size done
+          × Goes old new it known now nothing (HoldViews it now old a b c inputs) λ regs bytes.
+            HoldViews it now old a b c inputs regs bytes
+            × HoldFields it now new size bits regs bytes
+
+  -- For the invariant of a loop that adds lanes.
+  abbrev pub Gathers : (size done : ℕ) → Type 1
+  Gathers size done =
+      Lowers old new (AreReadable old a b c × (old.fields ≡ []) → Gathered size done)
+
+  pub record Built (count size : ℕ) (result : Datum) : Type 1 where
+    pub lists : KeepsLists old new
+    pub is_there : IsThere new result
+    pub runs : Runs old new NoVariable λ it known now. (inputs : Inputs)
+        → ((index : ℕ) → index < count → IsFair inputs index)
+        → (bits : Bits) × ((index : ℕ) → index < count → IsRight inputs index (bits index))
+          × Goes old new it known now
+              (making (length new.b.objects))
+              (HoldViews it now old a b c inputs)
+              (HoldsLanes it now new result count size bits)
+
+  abbrev pub AreReady : Type 0
+  AreReady =
+      AreReadable old a b c
+      × (old.fields ≡ [])
+      × (¬ (a.value.ty.form ≡ Form.Memory)
+          × ¬ (b.value.ty.form ≡ Form.Memory)
+          × ¬ (c.value.ty.form ≡ Form.Memory))
+
+  abbrev pub BuildsVector : Written-Type → (made : Side) (result : Datum) → Type 1
+  BuildsVector ty made result = Lowers old new (
+      AreReady
+        × (IsType ty × (ty.form ≡ Form.Words))
+        × (HasWidth made.lane × (ty.size ≡ made.count * made.lane.size))
+      → (result.ty ≡ ty) × Built made.count made.lane.size result)
+
+  -- A scalar is one lane.
+  abbrev pub BuildsScalar : (result : Datum) → Type 1
+  BuildsScalar result =
+      Lowers old new (AreReady → (is_scalar result.ty.form ≡ true) × Built 1 result.ty.size result)
+
+-- ## On the arguments
+
+abbrev pub operand_count : Task → ℕ
+operand_count (Task.Builds (Each.Computes (Recipe.Binary _))) = 2
+operand_count (Task.Builds (Each.Tests (Recipe.Binary _))) = 2
+operand_count (Task.Builds Each.Selects) = 3
+operand_count (Task.Builds Each.Follows) = 3
+operand_count (Task.Builds Each.Sets) = 3
+operand_count (Task.Builds Each.Fuses) = 3
+operand_count (Task.Builds Each.Counts) = 0
+operand_count (Task.Builds _) = 1
+operand_count Task.TakesSigns = 1
+operand_count _ = 2
+
+abbrev pub is_whole : Task → Bool
+is_whole (Task.Builds _) = true
+is_whole (Task.Shuffles _) = true
+is_whole (Task.Swizzles _) = true
+is_whole _ = false
+
+abbrev pub no_side : Side
+no_side = record {
+  value = record { ty = record { form = Form.Words; size = 0 }; at = 0xFFFF_FFFF };
+  lane = record { form = Form.Unsigned; size = 8 };
+  count = 0;
+  is_plain = true;
+}
+
+mod _ (arguments : List (Datum × Passing)) where
+  abbrev pub side_at : (index : ℕ) (side otherwise : Side) → Side
+  side_at index side otherwise = elim (get_elem? arguments index) [
+    | some it ↦ record side { value = it.0 }
+    | none ↦ otherwise
+  ]
+
+  mod _ (sides : Sides) where
+    abbrev pub first : Side
+    first = side_at 0 sides.a no_side
+
+    abbrev pub second : Side
+    second = side_at 1 sides.b first
+
+    abbrev pub third : Side
+    third = side_at 2 sides.c second
+
+mod _ (old new : Lowerer) (task : Task) where
+  abbrev pub DoesVector : Written-Type → (made a b c : Side) (result : Datum) → Type 1
+  DoesVector ty made a b c =
+      BuildsVector old new a b c (fair_for made.lane a b c task) (right_for made.lane a b c task) ty
+        made
+
+  abbrev pub DoesScalar : (a b : Side) (result : Datum) → Type 1
+  DoesScalar a b =
+      BuildsScalar old new a b b (fair_for a.lane a b b task) (right_for a.lane a b b task)
+
+  abbrev pub DoesTask : Written-Type → (made a b c : Side) (result : Datum) → Type 1
+  DoesTask ty made a b c result =
+      (is_whole task ≡ true → DoesVector ty made a b c result)
+      × (is_whole task ≡ false
+          → BuildsScalar old new a b c (fair_for made.lane a b c task)
+              (right_for made.lane a b c task) result)
+
+-- What the code checks before it starts.
+abbrev pub IsFull : Written-Type → (made : Side) → Type 0
+IsFull ty made = (ty.form ≡ Form.Words) × (0 < made.count) × (ty.size ≡ made.count * made.lane.size)
+
+abbrev pub CanStart : Task → Written-Type → Sides → Type 0
+CanStart (Task.Builds Each.Sets) ty sides = IsFull ty sides.made × (sides.c.count ≡ 0)
+CanStart (Task.Builds Each.Follows) ty sides = IsFull ty sides.made × (sides.a.count ≡ 0)
+CanStart (Task.Folds _) _ sides = sides.a.count ≡ 0
+CanStart task ty sides = is_whole task ≡ true → IsFull ty sides.made
+
+abbrev pub lanes_made : Task → Sides → ℕ
+lanes_made task sides = cond (is_whole task) sides.made.count 1
+
+abbrev pub size_made : Task → Written-Type → Sides → ℕ
+size_made task ty sides = cond (is_whole task) sides.made.lane.size ty.size
+
+-- The views are of the arguments, and a missing one repeats the last.
+abbrev pub AreOf : {it : Run} {l : Lowerer} → AreGiven it l → Inputs → Type 0
+AreOf {l = l} given inputs =
+    let IsAt = λ (view : View) (index : ℕ).
+      let last = min index (length l.arguments - 1) in
+      (view.address ≡ given.address last) × (view.image ≡ given.image last) in
+    IsAt inputs.x 0 × IsAt inputs.y 1 × IsAt inputs.z 2
+
+mod _ (old new : Lowerer) (task : Task) (ty : Written-Type) (sides : Sides) (result : Datum) where
+  abbrev pub FairHere : Fair
+  FairHere =
+      fair_for sides.made.lane (first old.arguments sides) (second old.arguments sides)
+        (third old.arguments sides) task
+
+  abbrev pub RightHere : Right
+  RightHere =
+      right_for sides.made.lane (first old.arguments sides) (second old.arguments sides)
+        (third old.arguments sides) task
+
+  abbrev pub Deed : (it : Run) → Known → MirState → Type 1
+  Deed it known now =
+      let count = lanes_made task sides in
+      (given : AreGiven it old) (inputs : Inputs)
+      → AreOf given inputs
+      → ((index : ℕ) → index < count → FairHere inputs index)
+      → (bits : Bits) × ((index : ℕ) → index < count → RightHere inputs index (bits index))
+        × Goes old new it known now (making (length new.b.objects))
+            (HoldEach it now old given.address given.image)
+            (HoldsLanes it now new result count (size_made task ty sides) bits)
+
+  pub record WorkedSlowly : Type 1 where
+    pub lists : KeepsLists (record old { arguments = [] }) new
+    pub is_there : IsThere new result × (result.ty ≡ ty) × ¬ (ty.form ≡ Form.Memory)
+    pub has_count : length old.arguments ≡ operand_count task
+    pub suits : CanStart task ty sides × (is_whole task ≡ false → is_scalar ty.form ≡ true)
+    pub is_full : lanes_made task sides * size_made task ty sides ≡ ty.size
+    pub runs : Runs (record old { arguments = [] }) new NoVariable Deed
+
+  abbrev pub WorksSlowly : Type 1
+  WorksSlowly = Lowers old new (
+      ForEach old.arguments (λ _ own _. IsType own.ty × IsThere old own)
+        × (old.fields ≡ [])
+        × IsType ty
+        × (HasWidth sides.made.lane
+            × HasWidth sides.a.lane
+            × HasWidth sides.b.lane
+            × HasWidth sides.c.lane)
+      → WorkedSlowly)
+
+-- ## The statements
+
+pub data IsRecipe : Mir.Rvalue → Recipe → List Mir.Operand → Type 0 where
+  copies : (a : Mir.Operand) → IsRecipe (Mir.Rvalue.operand a) Recipe.Copies [ a ]
+  chooses : (format : _) (a : Mir.Operand) → IsRecipe (Mir.choose_bits format a) Recipe.Copies [ a ]
+  on_one : (operator : _) (ty : Mir.Ty) (a : Mir.Operand)
+      → IsRecipe (Mir.unary (unary_op_of operator) ty a) (Recipe.Unary operator) [ a ]
+  on_two : (operator : _) (ty : Mir.Ty) (a b : Mir.Operand)
+      → IsRecipe (Mir.binary (binary_op_of operator) ty a b) (Recipe.Binary operator) [ a, b ]
+  casts : (from to : Mir.Ty) (a : Mir.Operand) → IsRecipe (Mir.cast from to a) Recipe.Converts [ a ]
+  rounds : (mode : Mir.Mode) (from to : Mir.Ty) (a : Mir.Operand)
+      → IsRecipe (Mir.rounding_cast mode from to a) Recipe.Converts [ a ]
+  truncates : (from to : Mir.Ty) (a : Mir.Operand)
+      → IsRecipe (Mir.truncating_cast from to a) Recipe.Truncates [ a ]
+  saturates : (from to : Mir.Ty) (a : Mir.Operand)
+      → IsRecipe (Mir.saturating_cast from to a) Recipe.Saturates [ a ]
+  reinterprets : (from to : Mir.Ty) (a : Mir.Operand)
+      → IsRecipe (Mir.bit_cast from to a) Recipe.Reinterprets [ a ]
+
+-- The statement asks for this task on these operands.
+pub data IsTask : Mir.VectorOp → Task → List Mir.Operand → Type 0 where
+  computes : (rvalue : Mir.Rvalue) (recipe : Recipe) (sources : List Mir.Operand)
+      → IsRecipe rvalue recipe sources
+      → IsTask (Mir.each_lane rvalue) (Task.Builds (Each.Computes recipe)) sources
+  tests : (rvalue : Mir.Rvalue) (recipe : Recipe) (sources : List Mir.Operand)
+      → IsRecipe rvalue recipe sources
+      → IsTask (Mir.all_ones_if rvalue) (Task.Builds (Each.Tests recipe)) sources
+  counts : IsTask Mir.lane_indices (Task.Builds Each.Counts) []
+  fuses : (mode : Mir.Mode) (ty : Mir.Ty) (a b c : Mir.Operand)
+      → IsTask (Mir.each_lane (Mir.mul_add mode ty a b c)) (Task.Builds Each.Fuses) [ a, b, c ]
+  selects : (mask a b : Mir.Operand)
+      → IsTask
+          (Mir.VectorOp.select (Mir.top_bits mask) a b)
+          (Task.Builds Each.Selects)
+          [ mask, a, b ]
+  follows : (mask a b : Mir.Operand)
+      → IsTask
+          (Mir.VectorOp.select (Mir.set_bits mask) a b)
+          (Task.Builds Each.Follows)
+          [ mask, a, b ]
+  sets : (a b c : Mir.Operand) → IsTask (Mir.set_lane a b c) (Task.Builds Each.Sets) [ a, b, c ]
+  shuffles : (a b : Mir.Operand) (indices : List ℕ)
+      → IsTask (Mir.shuffle a b indices) (Task.Shuffles indices) [ a, b ]
+  swizzles : (block : _) (a b : Mir.Operand)
+      → IsTask (Mir.swizzle (option_of block) a b) (Task.Swizzles block) [ a, b ]
+  folds : (operator : _) (a b : Mir.Operand)
+      → IsTask (Mir.fold (binary_op_of operator) a b) (Task.Folds operator) [ a, b ]
+  gets : (a b : Mir.Operand) → IsTask (Mir.get_lane a b) Task.Gets [ a, b ]
+  takes_signs : (a : Mir.Operand) → IsTask (Mir.to_bitmask a) Task.TakesSigns [ a ]
+
+abbrev pub HasTask : Mir.VectorOp → Task → Type 0
+HasTask _ Task.Other = Unit
+HasTask operation task = (sources : List Mir.Operand) × IsTask operation task sources
+
+abbrev pub AreDescribed : Sides → List Value → Type 0
+AreDescribed sides values =
+    let At = λ (index : ℕ) (side : Side).
+      (value : Value) → get_elem? values index ≡ some value → Describes side (type_of value) in
+    At 0 sides.a × At 1 sides.b × At 2 sides.c

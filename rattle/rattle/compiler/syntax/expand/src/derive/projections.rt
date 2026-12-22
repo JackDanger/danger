@@ -1,0 +1,188 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The associated types that a derive asks its trait of, besides the type's parameters.
+
+use crate::token::Tokens;
+use base::Span;
+use syntax::{
+    Bound, FieldKind, Fields, Generic, GenericArgument, Ident, Item, ItemKind, List, Path,
+    SegmentArguments, Type, TypeKind,
+};
+
+/// A `T::Item`, where `T` is a parameter.
+#[derive(Drop)]
+pub struct Projection<'a> {
+    pub ty: Type<'a>,
+    /// Those that it takes from a `for<..>` in its field. The derive asks its trait at all of them.
+    pub lifetimes: Vec<Ident<'a>>,
+}
+
+/// A lifetime of a `for<..>`.
+#[derive(Clone, Copy)]
+struct Binder<'a> {
+    name: Ident<'a>,
+    scope: Span,
+}
+
+/// Each one in a field's type, at any depth. It goes by spelling, so `<T as Iterator>::Item` isn't one.
+pub fn projections_in<'a>(item: Item<'a>) -> Vec<Projection<'a>> {
+    let (mut pending, mut binders, mut found) = (Vec::new(), Vec::new(), Vec::new());
+    let generics = match item.kind() {
+        ItemKind::Struct(it) if !it.generics().is_empty() => {
+            push_fields(it.fields(), &mut pending);
+            it.generics()
+        }
+        ItemKind::Enum(it) if !it.generics().is_empty() => {
+            let variants = it.variants();
+            for index in 0..variants.len() {
+                push_fields(variants.element(index).fields(), &mut pending);
+            }
+            it.generics()
+        }
+        _ => return found,
+    };
+
+    while let Some(ty) = pending.pop() {
+        if matches!(ty.kind(), TypeKind::Path(path) if is_projection(generics, path)) {
+            let lifetimes = bound_around(ty, &binders);
+            found.push(Projection { ty, lifetimes });
+        }
+        push_binders(ty, &mut binders);
+        push_parts(ty, &mut pending);
+    }
+    found.reverse();
+    found
+}
+
+fn is_projection<'a>(generics: List<'a, Generic<'a>>, path: Path<'a>) -> bool {
+    let segments = path.segments();
+    path.qualifier().is_none()
+        && segments.len() > 1
+        && declares(generics, segments.element(0).name())
+}
+
+fn bound_around<'a>(ty: Type<'a>, binders: &[Binder<'a>]) -> Vec<Ident<'a>> {
+    let mut names = Vec::new();
+    for &Binder { name, scope } in binders {
+        if starts_in(ty.span(), scope) && mentions(ty, name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn starts_in(inner: Span, outer: Span) -> bool {
+    matches!(inner.start().checked_sub(outer.start()), Some(offset) if offset < outer.len())
+}
+
+fn mentions<'a>(ty: Type<'a>, name: Ident<'a>) -> bool {
+    let Ok(tokens) = Tokens::of(ty.written()) else {
+        return false;
+    };
+    for index in 0..tokens.len() {
+        if tokens.spelling(index) == name.as_str() {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_binders<'a>(ty: Type<'a>, binders: &mut Vec<Binder<'a>>) {
+    match ty.kind() {
+        TypeKind::Fn { lifetimes, .. } => push_names(lifetimes, ty.span(), binders),
+        TypeKind::Dyn(bounds) => {
+            for index in 0..bounds.len() {
+                if let Bound::Trait {
+                    lifetimes,
+                    path,
+                    ..
+                } = bounds.element(index)
+                {
+                    push_names(lifetimes, path.span(), binders);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_names<'a>(names: List<'a, Ident<'a>>, scope: Span, binders: &mut Vec<Binder<'a>>) {
+    for index in 0..names.len() {
+        let name = names.element(index);
+        binders.push(Binder { name, scope });
+    }
+}
+
+fn declares<'a>(generics: List<'a, Generic<'a>>, name: Ident<'a>) -> bool {
+    for index in 0..generics.len() {
+        if generics.element(index).name().as_str() == name.as_str() {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_fields<'a>(fields: Fields<'a>, types: &mut Vec<Type<'a>>) {
+    if let Fields::Named(list) | Fields::Tuple(list) = fields {
+        for index in 0..list.len() {
+            if let FieldKind::Real { ty, .. } = list.element(index).kind() {
+                types.push(ty);
+            }
+        }
+    }
+}
+
+fn push_parts<'a>(ty: Type<'a>, types: &mut Vec<Type<'a>>) {
+    match ty.kind() {
+        TypeKind::Path(path) => {
+            if let Some(qualifier) = path.qualifier() {
+                types.push(qualifier.ty());
+                if let Some(as_trait) = qualifier.as_trait() {
+                    push_arguments(as_trait, types);
+                }
+            }
+            push_arguments(path, types);
+        }
+        TypeKind::Reference { target, .. } | TypeKind::Pointer { target, .. } => types.push(target),
+        TypeKind::Slice(element) | TypeKind::Array { element, .. } => types.push(element),
+        TypeKind::Tuple(parts) => push_all(parts, None, types),
+        TypeKind::Fn { inputs, output, .. } => push_all(inputs, output, types),
+        TypeKind::Dyn(bounds) => push_bounds(bounds, types),
+        _ => {}
+    }
+}
+
+fn push_all<'a>(list: List<'a, Type<'a>>, last: Option<Type<'a>>, types: &mut Vec<Type<'a>>) {
+    for index in 0..list.len() {
+        types.push(list.element(index));
+    }
+    if let Some(ty) = last {
+        types.push(ty);
+    }
+}
+
+fn push_bounds<'a>(bounds: List<'a, Bound<'a>>, types: &mut Vec<Type<'a>>) {
+    for index in 0..bounds.len() {
+        if let Bound::Trait { path, .. } = bounds.element(index) {
+            push_arguments(path, types);
+        }
+    }
+}
+
+fn push_arguments<'a>(path: Path<'a>, types: &mut Vec<Type<'a>>) {
+    let segments = path.segments();
+    match segments.element(segments.len() - 1).arguments() {
+        SegmentArguments::Angle(arguments) => {
+            for index in 0..arguments.len() {
+                match arguments.element(index) {
+                    GenericArgument::Type(ty) => types.push(ty),
+                    GenericArgument::AssociatedType { ty, .. } => types.push(ty),
+                    _ => {}
+                }
+            }
+        }
+        SegmentArguments::Fn { inputs, output } => push_all(inputs, output, types),
+        _ => {}
+    }
+}

@@ -1,0 +1,1 @@
+λ A a b p. ⟨x⟩ hcom 0 1 A [x = 0 ↦ w. coe w 1 (w'. A) a | x = 1 ↦ w. coe w 1 (w'. A) (coe w 1 (i. A) (p @ w))] (coe 0 1 (w. A) (hcom 1 0 A [x = 0 ↦ w. coe w 0 (w'. A) a | x = 1 ↦ w. coe w 0 (w'. A) (coe w 1 (i. A) a)] (coe 1 0 (w. A) a)))

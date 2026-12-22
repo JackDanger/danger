@@ -1,0 +1,102 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Sleeping until a mutex's value may have changed.
+
+use core::marker::Unconditional;
+use core::sync::atomic::{AtomicU32, Ordering};
+use crate::fmt::{self, Debug, Formatter};
+use crate::sync::futex;
+use super::MutexGuard;
+
+#[derive(Default, Drop)]
+pub struct Condvar {
+    /// How many notices there have been, wrapping around.
+    notices: AtomicU32,
+}
+
+impl Condvar {
+    pub const fn new() -> Condvar {
+        Condvar {
+            notices: futex::zero(),
+        }
+    }
+
+    /// Unlocks the mutex until the next notice. It may return sooner, so call it in a loop.
+    ///
+    /// The mutex must have no level, since locking it again would be a new debt. With a level, use `listen`.
+    #[partial]
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T>
+        requires { guard.debt.is_owed ≡ false }
+        ensures { result.debt.is_owed ≡ false }
+        panics_only_if { ⊥ }
+    {
+        // A notice that follows the unlock changes the count, so the wait can't miss it.
+        let seen = self.notices.load(Ordering::Acquire);
+        guard.wait(&self.notices, seen)
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn wait_while<'a, T, F>(
+        &self,
+        mut guard: MutexGuard<'a, T>,
+        mut condition: F,
+    ) -> MutexGuard<'a, T>
+    where
+        F: FnMut(&mut T) -> bool + Unconditional + Drop,
+        requires { guard.debt.is_owed ≡ false }
+        ensures { result.debt.is_owed ≡ false }
+    {
+        while condition(&mut *guard) {
+            guard = self.wait(guard);
+        }
+        guard
+    }
+
+    /// The first half of a wait. Call it with the mutex locked, then unlock, call the listener's `wait`, and lock again.
+    pub fn listen(&self) -> Listener<'_> {
+        Listener {
+            notices: &self.notices,
+            seen: self.notices.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn notify_one(&self) {
+        self.notices.fetch_add(1, Ordering::AcqRel);
+        futex::wake_one(&self.notices);
+    }
+
+    pub fn notify_all(&self) {
+        self.notices.fetch_add(1, Ordering::AcqRel);
+        futex::wake_all(&self.notices);
+    }
+
+    pub(crate) fn word(&mut self) -> &mut u32
+        panics_only_if { ⊥ }
+    {
+        self.notices.get_mut()
+    }
+}
+
+#[derive(Drop)]
+pub struct Listener<'a> {
+    notices: &'a AtomicU32,
+    seen: u32,
+}
+
+impl Listener<'_> {
+    /// Sleeps unless there has been a notice since `listen`. It may return sooner.
+    #[partial]
+    pub fn wait(self)
+        panics_only_if { ⊥ }
+    {
+        futex::wait(self.notices, self.seen)
+    }
+}
+
+impl Debug for Condvar {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("Condvar { .. }")
+    }
+}

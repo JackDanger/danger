@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The process's pages after `mremap` has moved or grown some.
+--
+-- This restates a few lines of the model's `Linux/Mm/Mremap.antt`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use by_cases, contains_is, has_entry
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Movable use
+    FixesFrom, fresh_is_movable, still_leaving, still_movable
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Opened use opens_within
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Updates use page_updates, sets_only, updated_page
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use Opens
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    AreLeaving, AreMovable, Growth, IsLayout, IsPlaced, Layout, Loading, Reservations, frame_for,
+    is_fixed, pages_of, writable_is_not_read_only
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages, has_right, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Moving use HaveMoved, new_address
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+use X86.Base.Table
+from X86.Init use eqBits, eqNat
+from X86.State.Translation use AccessKind
+use X86.Std.Option
+from X86User.Linux.Mm.Mremap use movePages
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.Pages use setForkAdvice, setRightsExact, unmap
+from X86User.Linux.State use MmState, PageMap, PageRange, PageState, UserPage, UserPage-promised
+from X86User.Machine.AddressSpace use Mapping-allows
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub has_page : PageRange → (page : ℕ) → Bool
+has_page part page = leb part.first page && ltb page (part.first + part.count)
+
+abbrev pub bytes_of : PageRange → Range
+bytes_of part = range (part.first * 4096) (part.count * 4096)
+
+pub in_bytes : (part : PageRange) (address : ℕ)
+    → in_range (bytes_of part) address ≡ has_page part (address / 4096)
+in_bytes _ _ = grind_qf
+
+-- A page that is gained has the rights of the first.
+unfoldable pub like : Option UserPage → (frame : ℕ) → Option UserPage
+like first frame =
+    Option.map (λ (it : UserPage). record it { frame = frame; state = PageState.normal }) first
+
+like_grants : (kind : AccessKind) (first : Option UserPage) (old new : ℕ)
+    → frame_for kind first ≡ some old
+    → frame_for kind (like first new) ≡ some new
+unfolding like frame_for UserPage-promised Mapping-allows
+like_grants _ none _ _ never = absurd (none-ne-some _ never)
+like_grants _ (some _) _ _ granted = grind_qf only granted
+
+abbrev pub moved_entry :
+    (source target : PageRange) → PageMap → (next_frame page : ℕ) → Option UserPage
+moved_entry source target pages next_frame page =
+    let index = page - target.first in
+    cond (has_page target page)
+      (cond (ltb index source.count) (Table.get pages (source.first + index))
+        (like (Table.get pages source.first) (next_frame + index)))
+      (cond (has_page source page) none (Table.get pages page))
+
+pub moved_page : (source target : PageRange) (mm : MmState) (page : ℕ)
+    → Table.get (movePages source target mm).pages page
+      ≡ moved_entry source target mm.pages mm.nextFrame page
+unfolding movePages setForkAdvice setRightsExact unmap like
+moved_page source target mm page =
+    rw (updated_page target, updated_page source, contains_is target page, contains_is source page)
+      grind_qf
+
+pub stays_exact : (source target : PageRange) (mm : MmState) (page : ℕ)
+    → has_page source page || has_page target page ≡ false
+    → Table.get (movePages source target mm).rightsExact page ≡ Table.get mm.rightsExact page
+unfolding movePages page_updates PageRange.set
+stays_exact source target mm page outside =
+    let origin = λ (it : ℕ).
+      cond (ltb it (target.first + source.count)) (it - target.first + source.first) source.first in
+    sets_only (λ it. Table.get mm.rightsExact (origin it)) target.count target.first mm.rightsExact
+      page (grind_qf only outside)
+
+-- The pages grow where they are, or go to free ones.
+pub record MayGoTo (pages : PageMap) (source target : PageRange) : Type 0 where
+  pub grows : 0 < source.count × source.count ≤ target.count
+  pub in_bounds : 0 < target.first × target.first + target.count < 2 ^ 35
+  pub is_free : (page : ℕ)
+      → has_page target page ≡ true
+      → is_some (Table.get pages page) ≡ true
+      → (target.first ≡ source.first) × (has_page source page ≡ true)
+
+abbrev pub with_moved : Reservations → (next_frame : ℕ) (source target : PageRange) → Reservations
+with_moved old next_frame source target = record old {
+  frame_of = λ page.
+      let index = page - target.first in
+      cond (has_page target page)
+        (cond (ltb index source.count) (old.frame_of (source.first + index)) (next_frame + index))
+        (old.frame_of page);
+  page_of = λ frame.
+      let page = old.page_of frame in
+      cond (leb next_frame frame) (target.first + (frame - next_frame))
+        (cond (has_page source page) (target.first + (page - source.first)) page);
+  first_spare = next_frame + target.count;
+}
+
+abbrev pub mapped_after : (source target : Range) (mapped : ℕ → Bool) (address : ℕ) → Bool
+mapped_after source target mapped address =
+    in_range target address || not (in_range source address) && mapped address
+
+mod _ {loading : Loading} {old : Layout} {reserved : Reservations} {mapped : ℕ → Bool}
+    {has_stack : Bool} {growth : Growth} {source target : PageRange}
+    (it : IsLayout loading old reserved mapped has_stack growth)
+    (may : MayGoTo old.pages source target)
+    (is_mapped : (address : ℕ)
+      → has_page source (address / 4096) ≡ true
+      → mapped address ≡ true) where
+  abbrev after : Reservations
+  after = with_moved reserved old.next_frame source target
+
+  abbrev now_mapped : ℕ → Bool
+  now_mapped = mapped_after (bytes_of source) (bytes_of target) mapped
+
+  abbrev before_pages : Pages
+  before_pages = pages_of loading reserved mapped
+
+  abbrev after_pages : Pages
+  after_pages = pages_of loading after now_mapped
+
+  abbrev IsUsable : Layout → Reservations → (page : ℕ) → Type 0
+  IsUsable layout own page =
+      IsPlaced own page
+      × (is_some (own.holder page) ≡ false)
+      × (frame_for AccessKind.read (Table.get layout.pages page) ≡ some (own.frame_of page))
+      × (frame_for AccessKind.write (Table.get layout.pages page) ≡ some (own.frame_of page))
+
+  source_is_usable : (page : ℕ) → has_page source page ≡ true → IsUsable old reserved page
+  source_is_usable page inside =
+      let same : page * 4096 / 4096 ≡ page = omega in
+      let own = is_mapped (page * 4096) (ap (has_page source) same ∙ inside) in
+      let facts = it.present (page * 4096) (grind_qf only own) in
+      subst (IsUsable old reserved) same (facts.0, facts.1,
+        it.rights AccessKind.read (page * 4096) (grind_qf only own),
+        it.rights AccessKind.write (page * 4096) (grind_qf only own))
+
+  pub stays_in_place : (address : ℕ)
+      → before_pages.is_present address ≡ true
+      → has_page target (address / 4096) ≡ true
+      → (target.first ≡ source.first) × (has_page source (address / 4096) ≡ true)
+  stays_in_place address present inside = may.is_free _ inside (has_entry it address present)
+
+  pub loaded_is_apart : (address : ℕ)
+      → loading.is_loaded address ≡ true
+      → has_page source (address / 4096) || has_page target (address / 4096) ≡ false
+  loaded_is_apart address loaded =
+      grind_qf only (loaded, stays_in_place address, is_mapped address, it.is_apart address)
+
+  held_is_apart : (page : ℕ)
+      → is_some (reserved.holder page) ≡ true
+      → has_page source page || has_page target page ≡ false
+  held_is_apart page held =
+      let exists : is_some (Table.get old.pages page) ≡ true = ap is_some (it.held page held).1 in
+      grind_qf only (held, exists, may.is_free page,
+        λ (inside : has_page source page ≡ true). (source_is_usable page inside).1)
+
+  pub frames_stay : (address : ℕ)
+      → before_pages.is_present address ≡ true
+      → after.frame_of (address / 4096) ≡ reserved.frame_of (address / 4096)
+  frames_stay address present = grind_qf only (stays_in_place address present)
+
+  pub address_stays : (address : ℕ)
+      → before_pages.is_present address ≡ true
+      → loading.is_writable address || now_mapped address ≡ true
+      → address ≡ new_address (bytes_of source) (bytes_of target) address
+  address_stays address present still = grind_qf only (still, stays_in_place address present,
+      loaded_is_apart address, it.is_loading.writable_is_loaded address)
+
+  same_place : (address : ℕ)
+      → before_pages.is_present address ≡ true
+      → place_of after_pages (new_address (bytes_of source) (bytes_of target) address)
+        ≡ place_of before_pages address
+  same_place address present =
+      by_cases (in_range (bytes_of source) address)
+        (λ inside.
+          let moved = target.first * 4096 + (address - source.first * 4096) in
+          let page : moved / 4096 ≡ target.first + (address / 4096 - source.first) =
+            grind_qf only inside in
+          let offset : moved % 4096 ≡ address % 4096 = grind_qf only inside in
+          let frame : after.frame_of (target.first + (address / 4096 - source.first))
+              ≡ reserved.frame_of (address / 4096) =
+            grind_qf only (sym (in_bytes source address) ∙ inside, may.grows) in
+          ap (λ test. place_of after_pages (cond test moved address)) inside ∙ λ i.
+          (ap after.frame_of page ∙ frame) i * 4096 + offset i)
+        λ outside.
+          ap
+            (λ test.
+              place_of after_pages
+                (cond test (target.first * 4096 + (address - source.first * 4096)) address))
+            outside
+          ∙ λ i. frames_stay address present i * 4096 + address % 4096
+
+  pub have_moved :
+      HaveMoved (bytes_of source) (bytes_of target) (pages_of loading reserved mapped) after_pages
+  have_moved = record {
+    same_image = refl;
+    grows = omega only may.grows;
+    was_writable = λ address inside.
+        grind_qf only (is_mapped address (sym (in_bytes source address) ∙ inside));
+    was_free = λ address present inside.
+        in_bytes source address
+        ∙ (stays_in_place address present (sym (in_bytes target address) ∙ inside)).1;
+    is_carried = λ address present.
+        (same_place address present, λ writable. grind_qf only (writable, may.grows));
+    has_origin = λ address present kept.
+        (grind_qf only
+            (present, kept, is_mapped (source.first * 4096 + (address - target.first * 4096))),
+          grind_qf only (present, kept, loaded_is_apart address));
+    was_spare = λ _ gained. grind_qf only (gained, it.spare_is_early);
+    fewer_spare = λ frame spare. grind_qf only (spare, it.spare_is_early, may.grows,
+        held_is_apart (reserved.page_of frame),
+        held_is_apart (target.first + (reserved.page_of frame - source.first)));
+  }
+
+  pub leaving_is_apart : {leaving : ℕ → Bool}
+      → AreLeaving loading old reserved mapped has_stack leaving
+      → (address : ℕ) → leaving address ≡ true
+      → has_page source (address / 4096) || has_page target (address / 4096) ≡ false
+  leaving_is_apart was address left =
+      let (unused, _, _, plain) = was.each address left in
+      grind_qf only (unused, plain.is_there, is_mapped address, may.is_free (address / 4096))
+
+  mod _ (new : Layout) (fixes : FixesFrom (old.next_frame + target.count) old new) where
+    pub moved_are_movable : {stack : Range}
+        → AreMovable old reserved mapped has_stack stack
+        → has_stack ≡ true
+        → ((address : ℕ) → has_page source (address / 4096) ≡ true → in_range stack address ≡ false)
+        → AreMovable new after now_mapped has_stack stack
+    moved_are_movable movable claimed off_stack =
+        let kept =
+          still_movable it movable reserved.holder mapped fixes (λ _ found. grind_qf only found)
+            λ _ held. held in
+        let was : (page : ℕ)
+            → has_page source page ≡ true
+            → is_fixed new (reserved.frame_of page) ≡ false =
+          λ page inside.
+            let same : page * 4096 / 4096 ≡ page = omega in
+            let within = ap (has_page source) same ∙ inside in
+            ap (λ own. is_fixed new (reserved.frame_of own)) (sym same)
+            ∙ kept.each (page * 4096) (
+                grind_qf only
+                  (claimed, is_mapped (page * 4096) within, off_stack (page * 4096) within)) in
+        record {
+          are_early = kept.are_early;
+          stack_is_fixed = kept.stack_is_fixed;
+          each = λ address own.
+              let index = address / 4096 - target.first in
+              grind_qf only (own, kept.each address, was (source.first + index),
+                fresh_is_movable it movable (old.next_frame + index) fixes);
+        }
+
+    mod _ (same_vdso : new.vdso ≡ old.vdso)
+        (entries : (page : ℕ)
+          → Table.get new.pages page ≡ moved_entry source target old.pages old.next_frame page)
+        (exact : (page : ℕ)
+          → has_page source page || has_page target page ≡ false
+          → Table.get new.exact page ≡ Table.get old.exact page) where
+      vdso_is_apart : (page : ℕ)
+          → PageRange.contains old.vdso.pages page ≡ true
+          → has_page source page || has_page target page ≡ false
+      vdso_is_apart page found = grind_qf only ((it.has_vdso.has_pages page found).0,
+          may.is_free page,
+          λ (inside : has_page source page ≡ true).
+            writable_is_not_read_only _ (source_is_usable page inside).3)
+
+      is_untouched : (page : ℕ)
+          → has_page source page || has_page target page ≡ false
+          → (Table.get new.pages page ≡ Table.get old.pages page)
+            × (after.frame_of page ≡ reserved.frame_of page)
+            × (IsPlaced reserved page → IsPlaced after page)
+      is_untouched page outside = (grind_qf only (outside, entries page), grind_qf only outside,
+          λ was. (was.0, was.1, grind_qf only (outside, was.2, it.spare_is_early),
+            grind_qf only (outside, was.2, was.3, it.spare_is_early)))
+
+      pub moving_spares_leaving : {leaving : ℕ → Bool}
+          → AreLeaving loading old reserved mapped has_stack leaving
+          → AreLeaving loading new after now_mapped has_stack leaving
+      moving_spares_leaving {leaving} was =
+          still_leaving after now_mapped leaving was fixes λ address left.
+            let outside = leaving_is_apart was address left in
+            (left, (is_untouched _ outside).0, λ found. grind_qf only (found, outside), λ it. it)
+
+      target_is_usable : (page : ℕ) → has_page target page ≡ true → IsUsable new after page
+      target_is_usable page inside =
+          let index = page - target.first in
+          let low : 0 < page = grind_qf only (inside, may.in_bounds) in
+          let high : page + 1 < 2 ^ 35 = grind_qf only (inside, may.in_bounds) in
+          let unheld : is_some (reserved.holder page) ≡ false =
+            grind_qf only (inside, held_is_apart page) in
+          by_cases (ltb index source.count)
+            (λ kept.
+              let was = source_is_usable (source.first + index) (grind_qf only kept) in
+              ((low, high, grind_qf only (inside, kept, was.0.2, it.spare_is_early),
+                  grind_qf only (inside, kept, was.0.2, was.0.3, it.spare_is_early)),
+                unheld, grind_qf only (inside, kept, entries page, was.2),
+                grind_qf only (inside, kept, entries page, was.3)))
+            λ gained.
+              let was = source_is_usable source.first (grind_qf only may.grows) in
+              ((low, high, grind_qf only (inside, gained), grind_qf only (inside, gained)), unheld,
+                grind_qf only
+                  (inside, gained, entries page, like_grants _ _ _ (old.next_frame + index) was.2),
+                grind_qf only
+                  (inside, gained, entries page, like_grants _ _ _ (old.next_frame + index) was.3))
+
+      pub moving_opens_target : {window : ℕ → Bool}
+          → ((address : ℕ) → has_page target (address / 4096) ≡ true → window address ≡ true)
+          → Opens loading old new window
+      moving_opens_target covers =
+          opens_within loading old new (has_page target)
+            (λ page outside. grind_qf only (outside, entries page))
+            (λ address inside.
+              (grind_qf only (inside, loaded_is_apart address), covers address inside))
+            λ page inside. writable_is_not_read_only _ (target_is_usable page inside).3
+
+      was_there : (address : ℕ)
+          → after_pages.is_present address ≡ true
+          → has_page target (address / 4096) ≡ false
+          → (before_pages.is_present address ≡ true)
+            × (has_page source (address / 4096) || has_page target (address / 4096) ≡ false)
+      was_there address present outside = (grind_qf only (present, outside),
+          grind_qf only (present, outside, loaded_is_apart address))
+
+      moved_rights : (kind : AccessKind) (address : ℕ)
+          → has_right after_pages kind address ≡ true
+          → frame_for kind (Table.get new.pages (address / 4096))
+            ≡ some (after.frame_of (address / 4096))
+      moved_rights kind address granted =
+          by_cases (has_page target (address / 4096))
+            (λ inside.
+              let usable = target_is_usable _ inside in
+              grind_qf only (granted, inside, usable.2, usable.3, loaded_is_apart address,
+                it.is_loading.image_is_constant address))
+            λ outside.
+              let was =
+                was_there address
+                  (grind_qf only (granted, it.is_loading.image_is_constant address,
+                    it.is_loading.writable_is_loaded address))
+                  outside in
+              let same = is_untouched _ was.1 in
+              ap (frame_for kind) same.0
+              ∙ it.rights kind address (grind_qf only (granted, outside))
+              ∙ ap some (sym same.1)
+
+      pub after_moving : {other : Growth}
+          → has_stack ≡ true
+          → IsLayout loading new after now_mapped has_stack other
+      after_moving claimed = record {
+        is_loading = it.is_loading;
+        is_apart =
+            λ address found. grind_qf only (found, it.is_apart address, loaded_is_apart address);
+        present = λ address found.
+            by_cases (has_page target (address / 4096))
+              (λ inside. let usable = target_is_usable _ inside in (usable.0, usable.1))
+              λ outside.
+                let was = was_there address found outside in
+                ((is_untouched _ was.1).2 (it.present address was.0).0,
+                  (it.present address was.0).1);
+        rights = moved_rights;
+        held = λ page is_held.
+            let was = it.held page is_held in
+            let same = is_untouched page (held_is_apart page is_held) in
+            (same.2 was.0, grind_qf only (same.0, same.1, was.1));
+        spare_is_early = fixes.is_between.1;
+        unclaimed = λ never. absurd (true≢false (sym claimed ∙ never));
+        is_low = λ page exists. grind_qf only (exists, entries page, may.in_bounds, it.is_low page);
+        has_vdso = record {
+          has_room = rw same_vdso it.has_vdso.has_room;
+          has_pages = λ page inside.
+              let was : PageRange.contains old.vdso.pages page ≡ true = rw same_vdso at inside in
+              let outside = vdso_is_apart page was in
+              rw ((is_untouched page outside).0, exact page outside)
+                (it.has_vdso.has_pages page was);
+          has_clock = rw same_vdso it.has_vdso.has_clock;
+        };
+      }

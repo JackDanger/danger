@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a float is in an integer type's range, by how it compares with the ends.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit
+from Rattle.x64_refinement.specs.Internal.Codegen use word_at
+from Rattle.x64_refinement.specs.Internal.Number.Cast use
+    largest_long, lower_bound, smallest_long, upper_bound
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, down_is_positive
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.WholeParts use
+    HasWhole, IsFinite, excess_in, lowering, not_saturated
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use InPair
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use le, lt
+from RattleIeee.Convert use to_signed
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, is_nan, nan, up
+from RattleIntegers.Integer use negative, pos, ℤ
+from RattleLanguage.Operators use clamp
+from RattleLanguage.Syntax use IntTy, i128, u128, u8
+from RattleLanguage.Value use Provenance, fits, int, is_signed, max_value, min_value, width
+from native.Bits use two-pow-pos
+from native.Nat use div-lt_iff_lt-mul, le-div_iff_mul-le, mul-le-mul, pow-le-pow_right
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub saturating_part : IntTy → Float → ℤ
+saturating_part ty x = clamp ty (to_signed (width ty) x)
+
+-- The range ends at two to this power.
+abbrev reach : IntTy → ℕ
+reach ty = width ty - bit (is_signed ty)
+
+abbrev upper_float : Format → IntTy → Float
+upper_float binary32 u128 = inf false
+upper_float _ ty = fin false 1 (pos (reach ty))
+
+abbrev lower_float : (signed : Bool) (power : ℕ) → Float
+lower_float signed power = cond signed (fin true 1 (pos power)) (fin false 0 (pos 0))
+
+abbrev pub IsInWords : IntTy → (number : ℕ) → ℤ → Type 1
+IsInWords ty number n =
+    (number < 2 ^ 128)
+    × ((Public : Provenance → Type 0)
+        → InPair Public (word_at number 0) (word_at number 8) (int ty n))
+
+pub record Ends (format : Format) (ty : IntTy) (bits : ℕ) (signed : Bool) : Type 1 where
+  pub are_small :
+      IsPattern format (upper_bound bits signed format)
+      × IsPattern format (lower_bound bits signed format)
+  pub upper : of_bits format (upper_bound bits signed format) ≡ upper_float format ty
+  pub lower :
+      of_bits format (lower_bound bits signed format) ≡ lower_float (is_signed ty) (reach ty)
+  pub largest : IsInWords ty (largest_long bits signed) (max_value ty)
+  pub smallest : IsInWords ty (smallest_long bits signed) (min_value ty)
+
+ends_in_words : (ty : IntTy)
+    → IsInWords ty (largest_long (width ty) (is_signed ty)) (max_value ty)
+      × IsInWords ty (smallest_long (width ty) (is_signed ty)) (min_value ty)
+ends_in_words u128 =
+    ((omega only, λ _. (refl, (refl, refl))), (omega only, λ _. (refl, (refl, refl))))
+ends_in_words i128 =
+    ((grind_qf only, λ _. (refl, (refl, refl))), (grind_qf only, λ _. (refl, (refl, refl))))
+ends_in_words _ = ((grind_qf only, λ _. (refl, refl, tt)), (grind_qf only, λ _. (refl, refl, tt)))
+
+bounds_read : (format : Format) (ty : IntTy)
+    → let upper = upper_bound (width ty) (is_signed ty) format in
+      let lower = lower_bound (width ty) (is_signed ty) format in
+      (IsPattern format upper × IsPattern format lower)
+      × (of_bits format upper ≡ upper_float format ty)
+      × (of_bits format lower ≡ lower_float (is_signed ty) (reach ty))
+bounds_read binary32 u8 = (grind_qf only, refl, refl)
+bounds_read binary64 u8 = (grind_qf only, refl, refl)
+bounds_read _ _ = (grind_qf only, refl, refl)
+
+pub ends_of : (format : Format) (ty : IntTy) → Ends format ty (width ty) (is_signed ty)
+ends_of format ty = record {
+  are_small = (bounds_read format ty).0;
+  upper = (bounds_read format ty).1;
+  lower = (bounds_read format ty).2;
+  largest = (ends_in_words ty).0;
+  smallest = (ends_in_words ty).1;
+}
+
+-- ## A NaN
+
+pub zero_pattern : (format : Format) → IsPattern format 0 × (is_nan (of_bits format 0) ≡ false)
+zero_pattern binary32 = (omega only, refl)
+zero_pattern binary64 = (omega only, refl)
+
+zero_in_words : (ty : IntTy) → IsInWords ty 0 (clamp ty (pos 0))
+zero_in_words u128 = (omega only, λ _. (refl, (refl, refl)))
+zero_in_words i128 = (omega only, λ _. (refl, (refl, refl)))
+zero_in_words _ = (omega only, λ _. (refl, refl, tt))
+
+pub nan_gives_zero :
+    (ty : IntTy) (x : Float) → is_nan x ≡ true → IsInWords ty 0 (saturating_part ty x)
+nan_gives_zero ty (nan _ _ _) _ = zero_in_words ty
+nan_gives_zero _ _ never = absurd (cc only never)
+
+-- ## Above the range
+
+power_has_steps : (power : ℕ) (e : ℤ) → 1 * 1 ≤ 2 ^ power * down e
+power_has_steps power e =
+    mul-le-mul {n₁ = 1} {m₁ = 1} (omega only (two-pow-pos power)) (omega only (down_is_positive e))
+
+abbrev Reaches : (power : ℕ) → Float → Type 0
+Reaches _ (inf false) = Unit
+Reaches power (fin false m e) = 2 ^ power ≤ m * up e / down e
+Reaches _ _ = ⊥
+
+reaches_power : (power : ℕ) (x : Float) → le (fin false 1 (pos power)) x ≡ true → Reaches power x
+reaches_power _ (inf false) _ = tt
+reaches_power _ (fin false _ e) holds =
+    (le-div_iff_mul-le (down_is_positive e)).1 (grind_qf only holds)
+reaches_power power (fin true _ e) holds = absurd (grind_qf only (holds, power_has_steps power e))
+reaches_power _ (inf true) holds = absurd (cc only holds)
+reaches_power _ (nan _ _ _) holds = absurd (cc only holds)
+
+reaches_infinity : (power : ℕ) (x : Float) → le (inf false) x ≡ true → Reaches power x
+reaches_infinity _ (inf false) _ = tt
+reaches_infinity _ (inf true) holds = absurd (cc only holds)
+reaches_infinity _ (fin _ _ _) holds = absurd (cc only holds)
+reaches_infinity _ (nan _ _ _) holds = absurd (cc only holds)
+
+reaches_upper : (format : Format) (ty : IntTy) (x : Float)
+    → le (upper_float format ty) x ≡ true
+    → Reaches (reach ty) x
+reaches_upper binary32 u128 = reaches_infinity 128
+reaches_upper _ ty = reaches_power (reach ty)
+
+clamps_large : (ty : IntTy) (whole : ℕ)
+    → 2 ^ reach ty ≤ whole
+    → clamp ty (pos (min whole (2 ^ width ty - 1))) ≡ max_value ty
+clamps_large u8 _ is_large = grind_qf only is_large
+clamps_large _ _ is_large = grind_qf only is_large
+
+clamps_infinities : (ty : IntTy)
+    → (saturating_part ty (inf false) ≡ max_value ty)
+      × (saturating_part ty (inf true) ≡ min_value ty)
+clamps_infinities u8 = (refl, refl)
+clamps_infinities _ = (refl, refl)
+
+gives_largest :
+    (ty : IntTy) (x : Float) → Reaches (reach ty) x → saturating_part ty x ≡ max_value ty
+gives_largest ty (inf false) _ = (clamps_infinities ty).0
+gives_largest ty (fin false m e) is_large = clamps_large ty (m * up e / down e) is_large
+gives_largest _ (inf true) never = absurd never
+gives_largest _ (fin true _ _) never = absurd never
+gives_largest _ (nan _ _ _) never = absurd never
+
+-- ## Below the range
+
+abbrev Sinks : (signed : Bool) (power : ℕ) → Float → Type 0
+Sinks _ _ (inf true) = Unit
+Sinks signed power (fin true m e) = cond signed (2 ^ power) 0 ≤ m * up e / down e
+Sinks signed _ (fin false m e) = (signed ≡ false) × (m * up e / down e < 1)
+Sinks _ _ _ = ⊥
+
+sinks_to_lower : (signed : Bool) (power : ℕ) (x : Float)
+    → is_nan x ≡ false
+    → not (lt (lower_float signed power) x) ≡ true
+    → Sinks signed power x
+sinks_to_lower _ _ (nan _ _ _) is_number _ = absurd (cc only is_number)
+sinks_to_lower _ _ (inf true) _ _ = tt
+sinks_to_lower true _ (inf false) _ holds = absurd (cc only holds)
+sinks_to_lower false _ (inf false) _ holds = absurd (cc only holds)
+sinks_to_lower true _ (fin true _ e) _ holds =
+    (le-div_iff_mul-le (down_is_positive e)).1 (grind_qf only holds)
+sinks_to_lower false _ (fin true _ _) _ _ = omega only
+sinks_to_lower true power (fin false _ e) _ holds =
+    absurd (grind_qf only (holds, power_has_steps power e))
+sinks_to_lower false _ (fin false _ e) _ holds =
+    (refl, (div-lt_iff_lt-mul (down_is_positive e)).1 (grind_qf only (holds, down_is_positive e)))
+
+abbrev lowest : IntTy → ℕ
+lowest ty = cond (is_signed ty) (2 ^ reach ty) 0
+
+clamps_negative :
+    (ty : IntTy) (whole : ℕ) → lowest ty ≤ whole → clamp ty (negative whole) ≡ min_value ty
+clamps_negative u8 zero is_low = grind_qf only is_low
+clamps_negative _ zero is_low = grind_qf only is_low
+clamps_negative _ (suc _) is_low = grind_qf only is_low
+
+still_low : (ty : IntTy) (whole : ℕ) → lowest ty ≤ whole → lowest ty ≤ min whole (2 ^ width ty)
+still_low u8 _ is_low = grind_qf only is_low
+still_low _ _ is_low = grind_qf only is_low
+
+clamps_none : (ty : IntTy) (whole : ℕ)
+    → (is_signed ty ≡ false) × (whole < 1)
+    → clamp ty (pos (min whole (2 ^ width ty - 1))) ≡ min_value ty
+clamps_none u8 _ is_none = grind_qf only is_none
+clamps_none _ _ is_none = grind_qf only is_none
+
+gives_smallest : (ty : IntTy) (x : Float)
+    → Sinks (is_signed ty) (reach ty) x
+    → saturating_part ty x ≡ min_value ty
+gives_smallest ty (inf true) _ = (clamps_infinities ty).1
+gives_smallest ty (fin true m e) is_low =
+    clamps_negative ty _ (still_low ty (m * up e / down e) is_low)
+gives_smallest ty (fin false m e) is_none = clamps_none ty (m * up e / down e) is_none
+gives_smallest _ (inf false) never = absurd never
+gives_smallest _ (nan _ _ _) never = absurd never
+
+-- ## In the range
+
+-- No finite `f32` is above the range of `u128`.
+abbrev IsHeld : Format → Float → Type 0
+IsHeld binary32 (fin _ m e) = m * up e / down e < 2 ^ 128
+IsHeld _ _ = Unit
+
+pattern_is_held :
+    (format : Format) (word : ℕ) → IsPattern format word → IsHeld format (of_bits format word)
+pattern_is_held binary64 _ _ = tt
+pattern_is_held binary32 word is_small = by_float _ refl
+  where
+    by_float : (x : Float) → of_bits binary32 word ≡ x → IsHeld binary32 x
+    by_float (fin own m e) same =
+        let it = lowering binary32 word is_small (subst⁻¹ IsFinite same tt) in
+        let excess = excess_in binary32 word in
+        let has = subst (λ x. HasWhole x it.sign (it.digits * 2 ^ excess)) same it.before in
+        let at_most : it.digits * 2 ^ excess ≤ (2 ^ 63 - 1) * 2 ^ 65 =
+          mul-le-mul {n₂ = 2 ^ 63 - 1} (omega only it.is_small)
+            (pow-le-pow_right {n = 2} (omega only) {j = 65} (omega only it.is_finite)) in
+        omega only (has.1, at_most)
+    by_float (inf _) _ = tt
+    by_float (nan _ _ _) _ = tt
+
+abbrev StaysBelow : (power : ℕ) → Float → Type 0
+StaysBelow _ (inf false) = ⊥
+StaysBelow power (fin false m e) = m * up e / down e < 2 ^ power
+StaysBelow _ _ = Unit
+
+below_power : (power : ℕ) (x : Float) → le (fin false 1 (pos power)) x ≡ false → StaysBelow power x
+below_power _ (inf false) fails = cc only fails
+below_power _ (fin false _ e) fails =
+    (div-lt_iff_lt-mul (down_is_positive e)).1 (grind_qf only fails)
+below_power _ (inf true) _ = tt
+below_power _ (fin true _ _) _ = tt
+below_power _ (nan _ _ _) _ = tt
+
+below_infinity : (x : Float) → IsHeld binary32 x → le (inf false) x ≡ false → StaysBelow 128 x
+below_infinity (inf false) _ fails = cc only fails
+below_infinity (fin false _ _) is_held _ = is_held
+below_infinity (inf true) _ _ = tt
+below_infinity (fin true _ _) _ _ = tt
+below_infinity (nan _ _ _) _ _ = tt
+
+below_upper : (format : Format) (ty : IntTy) (x : Float)
+    → IsHeld format x
+    → le (upper_float format ty) x ≡ false
+    → StaysBelow (reach ty) x
+below_upper binary32 u128 x is_held = below_infinity x is_held
+below_upper _ ty x _ = below_power (reach ty) x
+
+abbrev StaysAbove : (signed : Bool) (power : ℕ) → Float → Type 0
+StaysAbove _ _ (inf false) = Unit
+StaysAbove _ _ (fin false _ _) = Unit
+StaysAbove signed power (fin true m e) = (signed ≡ true) × (m * up e / down e < 2 ^ power)
+StaysAbove _ _ _ = ⊥
+
+above_lower : (signed : Bool) (power : ℕ) (x : Float)
+    → not (lt (lower_float signed power) x) ≡ false
+    → StaysAbove signed power x
+above_lower _ _ (inf false) _ = tt
+above_lower _ _ (fin false _ _) _ = tt
+above_lower true _ (fin true _ e) fails =
+    (refl, (div-lt_iff_lt-mul (down_is_positive e)).1 (grind_qf only fails))
+above_lower false _ (fin true _ _) fails = absurd (cc only fails)
+above_lower true _ (inf true) fails = cc only fails
+above_lower false _ (inf true) fails = cc only fails
+above_lower true _ (nan _ _ _) fails = cc only fails
+above_lower false _ (nan _ _ _) fails = cc only fails
+
+abbrev pub IsInside : IntTy → Float → Type 0
+IsInside ty x =
+    (fits ty (to_signed (width ty + 1) x) ≡ true)
+    × (saturating_part ty x ≡ to_signed (width ty + 1) x)
+
+positive_inside : (ty : IntTy) (whole : ℕ)
+    → whole < 2 ^ reach ty
+    → (fits ty (pos (min whole (2 ^ (width ty + 1) - 1))) ≡ true)
+      × (clamp ty (pos (min whole (2 ^ width ty - 1))) ≡ pos (min whole (2 ^ (width ty + 1) - 1)))
+positive_inside u8 _ is_small = grind_qf only is_small
+positive_inside _ _ is_small = grind_qf only is_small
+
+negative_fits : (ty : IntTy) (whole : ℕ)
+    → (is_signed ty ≡ true) × (whole < 2 ^ reach ty)
+    → (fits ty (negative whole) ≡ true) × (whole < 2 ^ width ty) × (whole < 2 ^ (width ty + 1))
+negative_fits u8 zero is_small = grind_qf only is_small
+negative_fits _ zero is_small = grind_qf only is_small
+negative_fits _ (suc _) is_small = grind_qf only is_small
+
+inside : (ty : IntTy) (x : Float)
+    → StaysBelow (reach ty) x
+    → StaysAbove (is_signed ty) (reach ty) x
+    → IsInside ty x
+inside ty (fin false m e) is_small _ = positive_inside ty (m * up e / down e) is_small
+inside ty (fin true m e) _ is_small =
+    let whole = m * up e / down e in
+    let (does_fit, narrow, wide) = negative_fits ty whole is_small in
+    let same = not_saturated (width ty + 1) true whole wide in
+    (ap (fits ty) same ∙ does_fit,
+      ap (clamp ty) (not_saturated (width ty) true whole narrow) ∙ rw does_fit (sym same))
+inside _ (inf false) never _ = absurd never
+inside _ (inf true) _ never = absurd never
+inside _ (nan _ _ _) _ never = absurd never
+
+mod _ {format : Format} {ty : IntTy} {bits : ℕ} {signed : Bool} (ends : Ends format ty bits signed)
+    (word : ℕ) where
+  abbrev pub is_above : Bool
+  is_above = le (of_bits format (upper_bound bits signed format)) (of_bits format word)
+
+  abbrev pub is_below : Bool
+  is_below = not (lt (of_bits format (lower_bound bits signed format)) (of_bits format word))
+
+  pub above_range :
+      is_above ≡ true
+      → IsInWords ty (largest_long bits signed) (saturating_part ty (of_bits format word))
+  above_range holds =
+      let x = of_bits format word in
+      subst⁻¹ (IsInWords ty (largest_long bits signed))
+        (gives_largest ty x (reaches_upper format ty x (ap (λ y. le y x) (sym ends.upper) ∙ holds)))
+        ends.largest
+
+  pub below_range :
+      is_nan (of_bits format word) ≡ false
+      → is_below ≡ true
+      → IsInWords ty (smallest_long bits signed) (saturating_part ty (of_bits format word))
+  below_range is_number holds =
+      let x = of_bits format word in
+      subst⁻¹ (IsInWords ty (smallest_long bits signed))
+        (gives_smallest ty x (
+          sinks_to_lower (is_signed ty) (reach ty) x is_number
+            (ap (λ y. not (lt y x)) (sym ends.lower) ∙ holds)))
+        ends.smallest
+
+  pub in_range :
+      IsPattern format word
+      → is_above ≡ false
+      → is_below ≡ false
+      → IsInside ty (of_bits format word)
+  in_range is_small not_above not_below =
+      let x = of_bits format word in
+      inside ty x
+        (below_upper format ty x (pattern_is_held format word is_small)
+          (ap (λ y. le y x) (sym ends.upper) ∙ not_above))
+        (above_lower (is_signed ty) (reach ty) x
+          (ap (λ y. not (lt y x)) (sym ends.lower) ∙ not_below))

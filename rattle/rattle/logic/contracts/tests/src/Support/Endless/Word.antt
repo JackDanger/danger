@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Worlds whose only memory is one static `u32`, which every thread uses atomically.
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Operations use AtomicOp, atomic, wait
+from RattleDenotation.Platform use Event
+from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use Endianness, Target
+from RattleLanguage.Value use Pointer, uninit
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, conflict, learn, message_at_age, messages_at,
+    sees_conflicts, set_messages
+from RattleMachine.World use
+    Sleeper, World, atomic_answer, may_write, needs_a_number, perform, perform_atomic, reads,
+    written
+from RattleMemory.Memory use Memory, ThreadId, pointer_into, static
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌ as and_with
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub the_word : Pointer
+the_word = pointer_into 0 4096
+
+abbrev pub memory_with : Bytes → Memory
+memory_with contents = [
+  record {
+    kind = static 0;
+    addresses = range 4096 4;
+    contents = contents;
+    live = true;
+    exposed = false;
+    writable = true;
+    holes = [];
+  },
+]
+
+abbrev pub word_in : Bytes → Bytes
+word_in contents = overwrite (range 0 4) (from_offset 4096 contents) λ _. uninit
+
+abbrev pub word_after : Endianness → AtomicOp → Bytes → Bytes
+word_after order o old = elim (written order o 4 old) [
+  | some new ↦ overwrite (range 0 4) new λ _. uninit
+  | none ↦ old
+]
+
+abbrev pub is_defined_on : Endianness → AtomicOp → (old : Bytes) → Bool
+is_defined_on order o old = not (needs_a_number o) || is_some (read_number order 4 old)
+
+abbrev pub location : Location
+location = record { block = 0; addresses = range 4096 4 }
+
+abbrev pub an_access : (writes : Bool) → Access
+an_access writes = record { location = location; writes = writes; is_atomic = true }
+
+abbrev pub Harmless : List Access → Type 0
+Harmless accesses =
+    (writes : Bool) (view : View) (count : ℕ)
+    → sees_conflicts view (an_access writes) count accesses ≡ true
+
+one_more : (a b : Bool) (view : View) (accesses : List Access) (count : ℕ)
+    → sees_conflicts view (an_access b) count (accesses ++ [ an_access a ])
+      ≡ sees_conflicts view (an_access b) count accesses
+one_more true b view [] count = refl
+one_more false true view [] count = refl
+one_more false false view [] count = refl
+one_more a b view (old ∷ rest) count =
+    ap (λ c. (not (conflict old (an_access b)) || view count) && c)
+      (one_more a b view rest (count + 1))
+
+pub still_harmless :
+    (a : Bool) (accesses : List Access) → Harmless accesses → Harmless (accesses ++ [ an_access a ])
+still_harmless a accesses h b view count = one_more a b view accesses count ∙ h b view count
+
+-- A world in which the word's latest write is `held`.
+pub record Holds (held : Bytes) (sleepers : List Sleeper) : Type 0 where
+  pub contents : Bytes
+  pub history : History
+  pub latest : Message
+  pub older : List Message
+  pub trace : List Event
+  pub harmless : Harmless history.accesses
+  pub messages : messages_at location (word_in contents) history ≡ latest ∷ older
+  pub bytes : latest.bytes ≡ held
+
+abbrev pub world_of : {held : Bytes} {sleepers : List Sleeper} → Holds held sleepers → World
+world_of {sleepers} h = record {
+  memory = memory_with h.contents;
+  history = h.history;
+  sleepers = sleepers;
+  trace = h.trace;
+}
+
+abbrev pub asleep : ThreadId → Sleeper
+asleep me = record { thread = me; address = 4096; has_timeout = false }
+
+abbrev pub with_sleepers : {held : Bytes} {before : List Sleeper} (after : List Sleeper)
+    → Holds held before
+    → Holds held after
+with_sleepers after h = record {
+  contents = h.contents;
+  history = h.history;
+  latest = h.latest;
+  older = h.older;
+  trace = h.trace;
+  harmless = h.harmless;
+  messages = h.messages;
+  bytes = h.bytes;
+}
+
+abbrev pub recorded : ThreadId → (writes : Bool) → History → History
+recorded me writes history = learn me (eqb (length history.accesses)) (record history {
+  accesses = history.accesses ++ [ an_access writes ];
+  messages = λ other. cond (writes && collide other location) [] (history.messages other);
+})
+
+mod _ {held : Bytes} {sleepers : List Sleeper} (h : Holds held sleepers) (me : ThreadId) where
+  abbrev pub acquired : (is_read : Bool) → History
+  acquired is_read = record h.history {
+    views = cond is_read (learn me h.latest.view h.history).views h.history.views;
+  }
+
+  abbrev pub after_read : Bool → Holds held sleepers
+  after_read is_read = record {
+    contents = h.contents;
+    history = recorded me false (acquired is_read);
+    latest = h.latest;
+    older = h.older;
+    trace = h.trace;
+    harmless = still_harmless false h.history.accesses h.harmless;
+    messages = h.messages;
+    bytes = h.bytes;
+  }
+
+  abbrev after_write : Bool → (new : Bytes) → Holds (overwrite (range 0 4) new λ _. uninit) sleepers
+  after_write is_read new =
+      let history = recorded me true (acquired is_read) in
+      let message : Message = record {
+        access = length h.history.accesses;
+        bytes = overwrite (range 0 4) new λ _. uninit;
+        view = history.views me;
+        is_update = is_read;
+      } in
+      record {
+        contents = overwrite (range 4096 4) new h.contents;
+        history = set_messages location (message ∷ h.latest ∷ h.older) history;
+        latest = message;
+        older = h.latest ∷ h.older;
+        trace = h.trace;
+        harmless = still_harmless true h.history.accesses h.harmless;
+        messages = refl;
+        bytes = refl;
+      }
+
+  -- What `perform_atomic` computes to, given the parts of it that don't compute.
+  abbrev accessing : (is_read may : Bool) (all : List Message) (found : Message)
+      → Option Bytes
+      → Result (Bytes × World)
+  accessing is_read may all found new =
+      let before = cond is_read (learn me found.view h.history) h.history in
+      and_with
+        (cond {A = Result Memory} may
+          (done (memory_with (overwrite (range 4096 4) (word_in h.contents) h.contents)))
+          (done (memory_with h.contents)))
+        λ _. elim new [
+          | none ↦
+              and_with (RattleMachine.History.record_access me (an_access false) before)
+                λ history. done (found.bytes, record (world_of h) { history = history })
+          | some bytes ↦
+              and_with (RattleMachine.History.record_access me (an_access true) before) λ history.
+                let message : Message = record {
+                  access = length h.history.accesses;
+                  bytes = overwrite (range 0 4) bytes λ _. uninit;
+                  view = history.views me;
+                  is_update = is_read;
+                } in
+                done (found.bytes,
+                  record (world_of h) {
+                    memory = memory_with (overwrite (range 4096 4) bytes h.contents);
+                    history = set_messages location (message ∷ all) history;
+                  })
+        ]
+
+  unless_racing : {A : Type 0} (is_read writes : Bool) (k : History → Result A)
+      → and_with (RattleMachine.History.record_access me (an_access writes) (acquired is_read)) k
+        ≡ k (recorded me writes (acquired is_read))
+  unless_racing is_read writes k i =
+      and_with
+        (and_with (require (h.harmless writes ((acquired is_read).views me) 0 i))
+          λ _. done (recorded me writes (acquired is_read)))
+        k
+
+  accessed : (is_read may : Bool) (new : Option Bytes)
+      → (next : Holds
+          (elim new [ some bytes ↦ overwrite (range 0 4) bytes λ _. uninit | none ↦ held ])
+          sleepers)
+        × (accessing is_read may (h.latest ∷ h.older) h.latest new
+            ≡ done (h.latest.bytes, world_of next))
+  accessed true true none = (after_read true, unless_racing true false _)
+  accessed true false none = (after_read true, unless_racing true false _)
+  accessed false true none = (after_read false, unless_racing false false _)
+  accessed false false none = (after_read false, unless_racing false false _)
+  accessed true true (some new) = (after_write true new, unless_racing true true _)
+  accessed true false (some new) = (after_write true new, unless_racing true true _)
+  accessed false true (some new) = (after_write false new, unless_racing false true _)
+  accessed false false (some new) = (after_write false new, unless_racing false true _)
+
+  pub atomic_step : (target : Target) (o : AtomicOp)
+      → is_defined_on target.endianness o held ≡ true
+      → (next : Holds (word_after target.endianness o held) sleepers) × (perform target me
+            (atomic acquire_release o the_word 4)
+            0
+            (world_of h)
+          ≡ done (atomic_answer o held, world_of next))
+  atomic_step target o defined =
+      let (next, e) = accessed (reads o) (may_write o) (written target.endianness o 4 held) in
+      let whole : perform_atomic target me o the_word 4 0 (world_of h)
+          ≡ done (held, world_of next) =
+        ap
+          (λ all. and_with (message_at_age (h.history.views me) 0 all) λ found.
+            and_with (require (is_defined_on target.endianness o found.bytes)) λ _.
+              accessing (reads o) (may_write o) all found
+                (written target.endianness o 4 found.bytes))
+          h.messages
+        ∙ ap
+            (λ b. and_with (require (is_defined_on target.endianness o b)) λ _.
+              accessing (reads o) (may_write o) (h.latest ∷ h.older) h.latest
+                (written target.endianness o 4 b))
+            h.bytes
+        ∙ ap
+            (λ ok. and_with (require ok) λ _.
+              accessing (reads o) (may_write o) (h.latest ∷ h.older) h.latest
+                (written target.endianness o 4 held))
+            defined
+        ∙ e
+        ∙ λ i. done (h.bytes i, world_of next) in
+      (next, λ i. and_with (whole i) λ result. done (atomic_answer o result.0, result.1))
+
+  abbrev waited : (expected : ℕ) → Option ℕ → Result (Unit {0} × World)
+  waited expected number = and_with (required number) λ n.
+      and_with (RattleMachine.History.record_access me (an_access false) h.history) λ history.
+        done (tt,
+          record (world_of h) {
+            history = history;
+            sleepers = cond (eqb n expected) (asleep me ∷ sleepers) sleepers;
+          })
+
+  pub wait_step : (target : Target) (expected n : ℕ)
+      → read_number target.endianness 4 held ≡ some n
+      → perform target me (wait the_word expected false) 0 (world_of h)
+        ≡ done (tt,
+            record (world_of (after_read false)) {
+              sleepers = cond (eqb n expected) (asleep me ∷ sleepers) sleepers;
+            })
+  wait_step target expected n is =
+      ap
+        (λ all.
+          and_with (message_at_age (h.history.views me) 0 all)
+            λ found. waited expected (read_number target.endianness 4 found.bytes))
+        h.messages
+      ∙ ap (waited expected) (ap (read_number target.endianness 4) h.bytes ∙ is)
+      ∙ unless_racing false false _

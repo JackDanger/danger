@@ -1,0 +1,930 @@
+mod ast;
+mod backend;
+mod cargo;
+mod checker_cache;
+mod cli;
+mod diag;
+mod demo;
+mod formal;
+mod gen;
+mod go;
+mod home;
+mod helpers;
+mod interleave;
+mod lexer;
+mod model;
+mod fold;
+mod native;
+mod reduction;
+mod repeat_payload;
+mod single_slot;
+mod ops;
+mod parser;
+mod sema;
+mod sugar;
+mod suite;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use ast::{Program, Verdict};
+use backend::{Backend, Explorer, Target};
+use home::Home;
+
+#[derive(Clone)]
+struct Invocation {
+    command: String,
+    file: PathBuf,
+    explorer: Option<Explorer>,
+    variants: Vec<String>,
+    model: Option<String>,
+    spec: Option<String>,
+    module: Option<String>,
+    fine: bool,
+    quick: bool,
+    list: bool,
+    json: bool,
+    verbose: bool,
+    on_host: bool,
+    rattle_deps: bool,
+    backend: Option<Backend>,
+    target: Option<Target>,
+    release: bool,
+    edition: Option<String>,
+    target_cpu: Option<String>,
+    verdict: Option<bool>,
+    trust_deps: bool,
+    output: Option<PathBuf>,
+    bin: Option<String>,
+    lib: bool,
+    selection: cargo::Selection,
+    passthrough: Vec<String>,
+    arch: Option<formal::MemoryModel>,
+    optimize: bool,
+    prove: bool,
+    strict: bool,
+}
+
+fn version() -> String {
+    let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
+    format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
+    let command = args.next().ok_or("expected a command. Run `danger --help`.")?;
+    if !matches!(command.as_str(), "check" | "test" | "run" | "build" | "emit") {
+        return Err(cli::unknown(&command));
+    }
+    let file = PathBuf::from(args.next().ok_or_else(|| format!("pass an input path. See `danger {command} --help`."))?);
+    let is_cargo = cargo::manifest_of(&file).is_some();
+    let direct = direct_source_of(&file);
+    let rust = direct.as_ref().is_some_and(|d| !d.is_rattle) && !is_cargo;
+    let is_dg = file.extension().is_some_and(|e| e == "dg");
+    if command == "emit" && !is_dg {
+        return Err("`danger emit` takes one .dg source file".into());
+    }
+    if !is_cargo && !is_dg && direct.is_none() {
+        return Err(format!("{} is not a Cargo project, Go project, Rattle project or .rs, .go, .rt or .dg file. See `danger {command} --help`.", file.display()));
+    }
+    if command == "test" && !is_cargo && direct.is_some() && !rust {
+        return Err(format!("`danger test` takes a .dg file, .rs file or Cargo package. For Rattle use `danger check {}`.",file.display()));
+    }
+    let mut invocation = Invocation {
+        command,
+        file,
+        explorer: None,
+        variants: Vec::new(),
+        model: None,
+        spec: None,
+        module: None,
+        fine: false,
+        quick: false,
+        list: false,
+        json: false,
+        verbose: false,
+        on_host: false,
+        rattle_deps: false,
+        backend: None,
+        target: None,
+        release: false,
+        edition: None,
+        target_cpu: None,
+        verdict: None,
+        trust_deps: false,
+        output: None,
+        bin: None,
+        lib: false,
+        selection: cargo::Selection::default(),
+        passthrough: Vec::new(),
+        arch: None,
+        optimize: false,
+        prove: false,
+        strict: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--explorer" => invocation.explorer = Some(Explorer::parse(&args.next().ok_or("--explorer takes prototype or mir")?)?),
+            "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
+            "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
+            "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
+            "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
+            "--fine" => invocation.fine = true,
+            "--quick" => invocation.quick = true,
+            "--list" => invocation.list = true,
+            "--verbose" => invocation.verbose = true,
+            "--json" => invocation.json = true,
+            "--on-host" => invocation.on_host = true,
+            "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
+            "--target" => invocation.target = Some(Target::parse(&args.next().ok_or("--target takes a name")?)?),
+            "--release" => invocation.release = true,
+            "--edition" => {
+                let edition = args.next().ok_or("--edition needs a year")?;
+                if !matches!(edition.as_str(), "2015" | "2018" | "2021" | "2024") {
+                    return Err("--edition takes 2015, 2018, 2021 or 2024".into());
+                }
+                invocation.edition = Some(edition);
+            }
+            "--verdict" => invocation.verdict = Some(true),
+            "--unproved" => invocation.verdict = Some(false),
+            "--trust-deps" => invocation.trust_deps = true,
+            "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
+            "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
+            "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
+            "--lib" => invocation.lib = true,
+            "--rattle-deps" => invocation.rattle_deps = true,
+            "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
+            "--no-default-features" => invocation.selection.no_default_features = true,
+            "--all-features" => invocation.selection.all_features = true,
+            "--locked" => invocation.selection.locked = true,
+            "--offline" => invocation.selection.offline = true,
+            "--frozen" => {
+                invocation.selection.locked = true;
+                invocation.selection.offline = true;
+            }
+            "--arch" | "--memory-model" => {
+                let value = args.next().ok_or("--arch takes x86_64, aarch64, or rc11")?;
+                invocation.arch = Some(
+                    formal::MemoryModel::parse(&value)
+                        .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?,
+                );
+            }
+            "--optimize" | "--synthesize-orderings" => invocation.optimize = true,
+            "--prove" => invocation.prove = true,
+            "--strict" => invocation.strict = true,
+            "--" => invocation.passthrough.extend(args.by_ref()),
+            other => {
+                return Err(format!("unknown option `{other}`. See `danger {} --help`.",invocation.command))
+            }
+        }
+    }
+    // A test plan must never claim coarse coverage for a checker run
+    // with a forwarded --fine flag. Rust's test harness owns its own argv.
+    if (is_dg || is_cargo || direct.as_ref().is_some_and(|d| d.is_rattle))
+        && matches!(invocation.command.as_str(), "check" | "test")
+        && invocation.passthrough.iter().any(|flag| flag == "--fine")
+    {
+        invocation.fine = true;
+        invocation.passthrough.retain(|flag| flag != "--fine");
+    }
+    if invocation.prove {
+        if invocation.command != "check" || !(is_dg || is_cargo) {
+            return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models".into());
+        }
+        if !invocation.variants.is_empty() || invocation.spec.is_some() {
+            return Err("--prove does not yet support --variant or --spec".into());
+        }
+        // A forwarded option must not select another program or bypass checking.
+        let mut flags = invocation.passthrough.iter();
+        while let Some(flag) = flags.next() {
+            match flag.as_str() {
+                "--no-liveness" => {}
+                "--max-states" | "--preemptions" if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
+                _ => return Err(format!("unsupported explorer argument `{flag}` with --prove")),
+            }
+        }
+    }
+    cli::options(&invocation, is_cargo, rust)?;
+    Ok(invocation)
+}
+
+fn main() -> ExitCode {
+    match drive() {
+        Ok(code) => code,
+        Err(message) => {
+            cli::report::error(&message);
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// A compile error as `FILE:LINE: MESSAGE`, followed by the line it names.
+fn located(display: &str, text: &str, error: diag::Error) -> String {
+    let mut message = format!("{display}:{}: {}", error.line, error.message);
+    let line = (error.line as usize).checked_sub(1).and_then(|n| text.lines().nth(n)).filter(|l| !l.trim().is_empty());
+    if let Some(line) = line {
+        message.push_str(&format!("\n  {:>4} | {}", error.line, line.trim_end()));
+    }
+    message
+}
+
+struct Generated {
+    native: Option<String>,
+    checker: String,
+    weak: bool,
+}
+
+const CHECKER_PROFILE: &str =
+    "[profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
+     [profile.release.package.danger-rt]\noverflow-checks = false\n";
+
+/// A parsed `.dg` file and where its generated crate lives.
+struct Source {
+    file: PathBuf,
+    display: String,
+    text: String,
+    stem: String,
+    program: Program,
+    variants: Vec<String>,
+    crate_dir: PathBuf,
+    key: String,
+    home: Home,
+    show_timings: bool,
+}
+
+impl Source {
+    fn load(file: &Path) -> Result<Source, String> {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let stem = sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
+        let display = file.display().to_string();
+        let tokens = lexer::lex(&text).map_err(|e| located(&display, &text, e))?;
+        let program = parser::parse(tokens).map_err(|e| located(&display, &text, e))?;
+        let mut variants: Vec<String> = program.variants.iter().map(|v| v.name.clone()).collect();
+        variants.sort();
+        let home = Home::find()?;
+        let key = home::source_key(file);
+        let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
+        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true })
+    }
+
+    /// Run the same validation for a standalone file and a batch of package models.
+    fn lower(&self, model: Option<&str>, native: bool) -> Result<Generated, String> {
+        let located = |e: diag::Error| located(&self.display, &self.text, e);
+        let started = Instant::now();
+        let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
+        let native_program = program.for_build(ast::Only::Native);
+        let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
+        let native_rs = native.then(|| native::standalone(&native_program, &native_symbols, &self.stem));
+        let mut model_program = program.for_build(ast::Only::Model);
+        let constraints = model_program.apply_model(model).map_err(located)?;
+        let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
+        let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, &self.stem).map_err(located)?;
+        if self.show_timings {
+            eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
+        }
+
+        Ok(Generated { native: native_rs, checker: model_rs, weak: symbols.weak_orderings() })
+    }
+
+    fn checker_package(&self, name: &str, bin: &str) -> String {
+        let features: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
+        let runtime = self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"{bin}\"\npath = \"src/check.rs\"\n\n\
+             [features]\n{features}\n[dependencies]\ndanger-rt = {{ path = \"{runtime}\" }}\n\n"
+        )
+    }
+
+    /// Write a standalone crate with both the native and model builds.
+    fn generate(&self, model: Option<&str>) -> Result<bool, String> {
+        let generated = self.lower(model, true)?;
+        let src = self.crate_dir.join("src");
+        std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+        let package = self.checker_package(&format!("dg_{}", self.stem), &format!("{}-{}-check", self.stem, self.key));
+        let manifest = format!("{package}[workspace]\n\n{CHECKER_PROFILE}");
+        write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
+        write_if_changed(&self.native_source(), generated.native.as_deref().expect("native lowering requested"))?;
+        write_if_changed(&src.join("check.rs"), &generated.checker)?;
+        Ok(generated.weak)
+    }
+
+    /// The native program, one file that every back end compiles.
+    fn native_source(&self) -> PathBuf {
+        self.crate_dir.join(format!("{}.rs", self.stem))
+    }
+
+    fn known_variants(&self, variants: &[String]) -> Result<(), String> {
+        let Some(v) = variants.iter().find(|v| !self.variants.contains(v)) else { return Ok(()) };
+        let declared = if self.variants.is_empty() {
+            "it declares none".to_string()
+        } else {
+            format!("it declares {}", self.variants.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", "))
+        };
+        Err(format!("{} has no `variant {v};` ({declared})", self.display))
+    }
+
+    fn validate_case(&self, variants: &[String], model: Option<&str>, spec: Option<&str>) -> Result<(), String> {
+        self.known_variants(variants)?;
+        if let Some(name) = model {
+            if !self.program.models.iter().any(|m| m.name.as_deref() == Some(name)) {
+                return Err(format!("{}: no `model {name} {{ .. }}` block", self.display));
+            }
+        }
+        if let Some(name) = spec {
+            if !self.program.specs.iter().any(|sp| sp.name == name) {
+                return Err(format!("{}: no `spec {name}`", self.display));
+            }
+        }
+        Ok(())
+    }
+
+    fn drive_native(&self, invocation: &Invocation) -> Result<ExitCode, String> {
+        self.known_variants(&invocation.variants)?;
+        let backend = invocation.backend.unwrap_or(Backend::Rustc);
+        let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+        let output = invocation.output.clone().unwrap_or_else(|| {
+            let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
+            let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+            let release = if invocation.release { "-release" } else { "" };
+            let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
+            self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
+        });
+        let build = backend::Build {
+            source: &self.native_source(),
+            project_root: None,
+            crate_name: &self.stem,
+            variants: &invocation.variants,
+            backend,
+            target,
+            release: invocation.release,
+            target_cpu: invocation.target_cpu.as_deref(),
+            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
+            output: &output,
+        };
+        if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
+        build.compile("2021", &[], invocation.verbose)?;
+        if invocation.command == "build" {
+            println!("{}", output.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        backend::run_program(&output, backend, target, &invocation.passthrough)
+    }
+
+    fn checker_error(&self, dir: &Path) -> String {
+        format!(
+            "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
+             The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies or Danger operations inside Rust functions, check its package with --explorer mir.",
+            self.display,
+            dir.join("src").join("check.rs").display(),
+            self.display
+        )
+    }
+
+    fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
+        self.known_variants(variants)?;
+        if let Some(fn_name) = self.program.requires_mir_explorer() {
+            return Err(format!(
+                "{} uses Danger operations inside ordinary Rust function `{fn_name}`, which requires the MIR explorer (--explorer mir with a Linux Rattle toolchain).\n  \
+                 The local explorer (--explorer local) checks self-contained .dg models whose shared operations live in `proc` blocks.",
+                self.display
+            ));
+        }
+        let target_dir = self.home.work.join("danger-build");
+        let bin = format!("{}-{}-check", self.stem, self.key);
+        let started = Instant::now();
+        let mut cargo = Command::new("cargo");
+        cargo
+            .args(["build", "--release", "--quiet", "--bin", &bin, "--manifest-path"])
+            .arg(self.crate_dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target_dir);
+        if !variants.is_empty() {
+            cargo.arg("--features").arg(variants.join(","));
+        }
+        let status = cargo.status().map_err(|e| {
+            format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
+        })?;
+        if !status.success() {
+            return Err(self.checker_error(&self.crate_dir));
+        }
+        if self.show_timings {
+            eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
+        }
+        let binary = target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        Ok(checker_cache::executable(&self.crate_dir, binary))
+    }
+}
+
+/// `danger build`, `danger run`, `danger check`, and `danger test` of a Cargo package.
+fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
+    match invocation.command.as_str() {
+        "check" => return cargo::check(invocation, &manifest),
+        "test" => return suite::cargo(invocation, manifest),
+        "build" | "run" => {}
+        other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
+    }
+    let backend = invocation.backend.unwrap_or(Backend::Rustc);
+    let verdict = invocation.verdict.unwrap_or(false);
+    if verdict && backend == Backend::Rustc {
+        return Err("rustc gives no verdict: --verdict needs --backend llvm, --backend rattle-o3, or --backend rattle".to_string());
+    }
+    if invocation.trust_deps && !verdict {
+        return Err("--trust-deps applies only with --verdict".to_string());
+    }
+    if !invocation.variants.is_empty() {
+        return Err("a Cargo build has no variants; use --features or `danger check --variant`".to_string());
+    }
+    let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+    if backend == Backend::Rustc && target != Target::host() {
+        return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
+    }
+    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
+        return Err(format!(
+            "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
+            backend.name()
+        ));
+    }
+    if invocation.lib && (invocation.bin.is_some() || invocation.command == "run") {
+        return Err("--lib builds no program, so it takes neither --bin nor run".to_string());
+    }
+    let request = cargo::Request {
+        manifest,
+        bin: invocation.bin.clone(),
+        lib: invocation.lib,
+        backend,
+        target,
+        release: invocation.release,
+        verdict,
+        trust_deps: invocation.trust_deps,
+        target_cpu: invocation.target_cpu.clone(),
+        output: invocation.output.clone(),
+        selection: invocation.selection.clone(),
+    };
+    let on_host = invocation.on_host.then_some(invocation.passthrough.as_slice());
+    let executable = match cargo::build(&request, on_host, invocation.verbose)? {
+        cargo::Product::Library => {
+            println!("{}: every crate compiles", request.manifest.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        cargo::Product::Executable(file) => file,
+        cargo::Product::Ran(code) => return Ok(code),
+    };
+    if invocation.command == "build" {
+        println!("{}", executable.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    backend::run_program(&executable, backend, target, &invocation.passthrough)
+}
+
+/// A direct Rattle (`.rt`) or standalone Rust (`.rs`) build target.
+struct DirectSource {
+    source: PathBuf,
+    project_root: Option<PathBuf>,
+    crate_name: String,
+    is_rattle: bool,
+}
+
+fn sanitize_crate_name(raw: &str) -> String {
+    let mut name: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// Detect a Rattle project, a `.rt` input or a standalone `.rs` file.
+/// Directory callers can override the default entry with `--lib`.
+fn direct_source_of(path: &Path) -> Option<DirectSource> {
+    if path.is_dir() {
+        let entry = cli::rattle_entry(path)?;
+        let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let crate_name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(sanitize_crate_name)
+            .unwrap_or_else(|| "program".to_string());
+        return Some(DirectSource {
+            source: root.join(entry),
+            project_root: Some(root),
+            crate_name,
+            is_rattle: true,
+        });
+    }
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if !matches!(ext, "rt" | "rs") {
+        return None;
+    }
+    let is_rattle = ext == "rt";
+    // Preserve a tracked Rattle entry link and its original module root.
+    // direct_files checks the link and its destination before staging it.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let abs = if is_rattle && (absolute.ends_with("src/main.rt") || absolute.ends_with("src/lib.rt")) {
+        let root = absolute.parent()?.parent()?;
+        root.canonicalize().unwrap_or_else(|_| root.to_owned()).join("src").join(absolute.file_name()?)
+    } else {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("program").to_string();
+    // If this is `.../foo/src/main.rt`, treat `.../foo` as the crate directory so sibling modules
+    // and `proofs/`/`specs/` are packed together and the crate name is `foo`.
+    if is_rattle {
+        if let Some(src_dir) = abs.parent() {
+            if src_dir.file_name().and_then(|n| n.to_str()) == Some("src") {
+                if let Some(proj) = src_dir.parent() {
+                    let project_root = proj.to_path_buf();
+                    let crate_name = if matches!(stem.as_str(), "main" | "lib") {
+                        proj.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(sanitize_crate_name)
+                            .unwrap_or_else(|| sanitize_crate_name(&stem))
+                    } else {
+                        sanitize_crate_name(&stem)
+                    };
+                    return Some(DirectSource {
+                        source: abs,
+                        project_root: Some(project_root),
+                        crate_name,
+                        is_rattle: true,
+                    });
+                }
+            }
+        }
+    }
+    let project_root = if is_rattle {
+        abs.parent()
+            .filter(|p| ["proofs", "specs", "lemmas"].iter().any(|dir| p.join(dir).is_dir()))
+            .map(Path::to_path_buf)
+    } else {
+        None
+    };
+    let crate_name = sanitize_crate_name(&stem);
+    Some(DirectSource {
+        source: abs,
+        project_root,
+        crate_name,
+        is_rattle,
+    })
+}
+
+fn library_complete(invocation: &Invocation, verdict: bool) -> ExitCode {
+    if invocation.command == "check" {
+        println!("Type check passed for {}. No executable linked.", invocation.file.display());
+    } else {
+        let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
+        println!("{}: Rattle library {scope}. No executable linked.", invocation.file.display());
+    }
+    ExitCode::SUCCESS
+}
+
+fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Result<ExitCode, String> {
+    if invocation.model.is_some() || invocation.spec.is_some() {
+        return Err("--model and --spec apply only to .dg files".into());
+    }
+    if invocation.lib && invocation.file.is_dir() && direct.is_rattle {
+        let library = invocation.file.join("src/lib.rt");
+        if !library.is_file() {
+            return Err(format!("no library at {}. Omit --lib to use src/main.rt.", library.display()));
+        }
+        direct.source = direct.source.with_file_name("lib.rt");
+    }
+    let library = invocation.lib || matches!(direct.source.file_name().and_then(|n| n.to_str()), Some("lib.rt" | "lib.rs"));
+    if library && invocation.command == "run" {
+        return Err("a library has no executable entry point. Use `danger build` or run a program that calls it.".into());
+    }
+    if library && invocation.command == "check" && (invocation.explorer.is_some() || invocation.fine
+        || !invocation.passthrough.is_empty()) {
+        return Err("library checks type-check the crate. To explore schedules, check a program with a main function.".into());
+    }
+    if !library && invocation.command == "check" && (direct.is_rattle || invocation.explorer.is_some()) {
+        if invocation.explorer == Some(Explorer::Prototype) {
+            return Err("the prototype explorer checks .dg files only. For Rattle or Rust use --explorer mir.".into());
+        }
+        if invocation.rattle_deps {
+            return cargo::rattle::explore(invocation, &direct);
+        }
+        let started = Instant::now();
+        let output = backend::Explore {
+            source: &direct.source,
+            project_root: direct.project_root.as_deref(),
+            crate_name: &direct.crate_name,
+            danger_model: false,
+            unwinds: false,
+            edition: invocation.edition.as_deref().unwrap_or("2021"),
+            variants: &invocation.variants,
+            model: None,
+            spec: None,
+            fine: invocation.fine,
+            passthrough: &invocation.passthrough,
+            stream: !invocation.json,
+        }
+        .run()?;
+        if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        return Ok(cli::report::check(invocation, "mir", output));
+    }
+    let backend = match invocation.backend {
+        Some(b) => b,
+        None if direct.is_rattle => {
+            if invocation.target == Some(Target::Aarch64) && !backend::BuildHost::is_local() {
+                Backend::Llvm
+            } else if invocation.release && !library {
+                Backend::RattleO3
+            } else {
+                Backend::Rattle
+            }
+        }
+        None => Backend::Rustc,
+    };
+    if direct.is_rattle && backend == Backend::Rustc {
+        return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
+    }
+    if matches!(backend, Backend::Rattle | Backend::RattleO3) && invocation.target_cpu.is_some() {
+        return Err("--target-cpu with Rattle sources needs --backend llvm".into());
+    }
+    let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+    let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
+    if library && backend != Backend::Rustc && (invocation.output.is_some() || invocation.target_cpu.is_some()) {
+        return Err("Rattle library checks do not link native code. Omit --output and --target-cpu.".into());
+    }
+    let home = Home::find()?;
+    let output = invocation.output.clone().unwrap_or_else(|| {
+        let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
+        let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+        let release = if invocation.release { "-release" } else { "" };
+        let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
+        if library && invocation.command == "build" {
+            return base.join(format!("lib{}{variants}{release}.rlib", direct.crate_name));
+        }
+        let suffix = match invocation.command.as_str() {
+            "check" => ".rmeta".into(),
+            "test" => format!("-tests{}",std::env::consts::EXE_SUFFIX),
+            _ if backend == Backend::Rustc => std::env::consts::EXE_SUFFIX.into(),
+            _ => String::new(),
+        };
+        base.join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
+    });
+    let options: &[&str] = match invocation.command.as_str() {
+        "build" if library => &["--crate-type=lib"],
+        "check" if library => &["--emit=metadata", "--crate-type=lib"],
+        "check" => &["--emit=metadata"],
+        "test" => &["--test"],
+        _ => &[],
+    };
+    let build = backend::Build {
+        source: &direct.source,
+        project_root: direct.project_root.as_deref(),
+        crate_name: &direct.crate_name,
+        variants: &invocation.variants,
+        backend,
+        target,
+        release: invocation.release,
+        target_cpu: invocation.target_cpu.as_deref(),
+        verdict,
+        output: &output,
+    };
+    if invocation.rattle_deps {
+        return cargo::rattle::build(invocation, &build, library);
+    }
+    let edition = invocation.edition.as_deref().unwrap_or("2021");
+    if invocation.command == "check" && invocation.json {
+        let output = build.type_check_output(edition, options)?;
+        return Ok(cli::report::type_check(invocation, backend, library, &direct.source, output));
+    }
+    if library && backend != Backend::Rustc {
+        build.compile_library(edition, invocation.verbose)?;
+        return Ok(library_complete(invocation, verdict));
+    }
+    if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
+    if let Err(error) = build.compile(edition, options, invocation.verbose) {
+        if backend == Backend::Rustc {
+            return Err(cli::projects::standalone_error(error, &direct.source, &invocation.command));
+        }
+        return Err(error);
+    }
+    match invocation.command.as_str() {
+        "build" => {
+            println!("{}", output.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => {
+            eprintln!("Type check passed for {}.", invocation.file.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => backend::run_program(&output, backend, target, &invocation.passthrough),
+    }
+}
+
+fn drive() -> Result<ExitCode, String> {
+    let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    cargo::protect_program_args(&mut raw)?;
+    // Project aliases and explicit Cargo commands can exec before dispatch.
+    // Only a program's own argv (after --) may contain an unrelated --prove.
+    let mut args = raw.iter().skip_while(|arg| arg.as_encoded_bytes().starts_with(b"+"));
+    let checking = matches!(args.next().and_then(|arg| arg.to_str()), Some("check" | "c"));
+    let mut proving = false;
+    let mut forwarded = false;
+    for arg in args {
+        forwarded |= arg == "--";
+        if arg == "--prove" || arg.as_encoded_bytes().starts_with(b"--prove=") {
+            if checking && forwarded {
+                return Err("place --prove before the explorer argument separator `--`".into());
+            }
+            if !checking && !forwarded {
+                return Err("--prove requires `danger check` on a .dg model".into());
+            }
+            proving = !forwarded;
+        }
+    }
+    if let Some(result) = cli::projects::route(&mut raw)? {
+        return Ok(result);
+    }
+    if let Some(result) = cli::early(&raw)? {
+        return Ok(result);
+    }
+    if !proving {
+        if let Some(result) = go::dispatch(&raw)? {
+            return Ok(result);
+        }
+    }
+    if let Some(result) = cargo::dispatch(&mut raw, proving)? {
+        return Ok(result);
+    }
+    let args = raw.into_iter()
+        .map(|s| s.into_string().map_err(|_| "Danger source arguments must be UTF-8"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let invocation = parse_args_from(args.into_iter())?;
+    if !invocation.file.exists() {
+        return Err(format!("cannot find {}", invocation.file.display()));
+    }
+    if let Some(output) = &invocation.output {
+        if output.is_dir() {
+            return Err(format!("--output needs a file name. {} is a directory.", output.display()));
+        }
+        if let Ok(dest) = output.canonicalize() {
+            let source = direct_source_of(&invocation.file).map(|d| d.source).or_else(|| cargo::manifest_of(&invocation.file)).unwrap_or_else(|| invocation.file.clone());
+            if source.canonicalize().is_ok_and(|input| input == dest) {
+                return Err(format!("refusing to overwrite input {}. Choose another --output.", source.display()));
+            }
+        }
+    }
+    if let Some(manifest) = cargo::manifest_of(&invocation.file) {
+        let formal_failed = run_formal_on_check(&invocation, &manifest)?;
+        let code = drive_cargo(&invocation, manifest)?;
+        return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
+    }
+    if let Some(direct) = direct_source_of(&invocation.file) {
+        return drive_direct_source(&invocation, direct);
+    }
+    drive_model(&invocation, &invocation.file)
+}
+
+fn run_formal_on_check(invocation: &Invocation, path: &Path) -> Result<bool, String> {
+    // Explicit proofs use only the selected, validated models below.
+    if invocation.command != "check" || invocation.prove {
+        return Ok(false);
+    }
+    let model = invocation.arch.unwrap_or(formal::MemoryModel::Rc11);
+    let synthesize = invocation.optimize || invocation.verbose;
+    let Ok(report) = formal::analyze_path_with_options(path, model, synthesize, false) else {
+        return Ok(false);
+    };
+    if !invocation.json {
+        print!("{}", report.to_text(synthesize));
+    }
+    Ok(report.error_count() > 0 || (invocation.strict && report.warning_count() > 0))
+}
+
+fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
+    let source = Source::load(file)?;
+    let proof = formal::Proof::check(invocation, [(source.stem.as_str(), &source)])?;
+    drive_loaded_model(invocation, file, source, proof.as_ref())
+}
+
+fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, proof: Option<&formal::Proof>) -> Result<ExitCode, String> {
+    source.show_timings = invocation.verbose;
+    source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
+    let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
+    let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
+    if invocation.command == "test" {
+        return suite::file(invocation, &source);
+    }
+    if invocation.command == "check" && explorer == Explorer::Mir {
+        let started = Instant::now();
+        let output = backend::Explore {
+            source: file,
+            project_root: None,
+            crate_name: &source.stem,
+            danger_model: true,
+            unwinds: source.program.unwinds,
+            edition: "2021",
+            variants: &invocation.variants,
+            model: invocation.model.as_deref(),
+            spec: invocation.spec.as_deref(),
+            fine: invocation.fine,
+            passthrough: &invocation.passthrough,
+            stream: !invocation.json,
+        }
+        .run()?;
+        if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        return Ok(cli::report::checked_model(invocation, "mir", output, proof));
+    }
+    if invocation.command == "check" && source.program.unwinds {
+        return Err(cli::report::unwind_notice(invocation));
+    }
+    source.generate(invocation.model.as_deref()).map_err(|message| {
+        if source.program.unwinds {
+            format!("experimental unwind program. The local frontend cannot lower this source.\n{message}")
+        } else { message }
+    })?;
+    if invocation.command == "emit" {
+        println!("{}", source.crate_dir.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(invocation.command.as_str(), "build" | "run") {
+        return source.drive_native(invocation);
+    }
+    cli::report::local_intro(invocation, &source);
+    let formal_failed = run_formal_on_check(invocation, file)?;
+    let mut run = Command::new(source.build_checker(&invocation.variants)?);
+    run.args(&invocation.passthrough);
+    if invocation.fine {
+        run.arg("--fine");
+    }
+    if let Some(spec) = &invocation.spec {
+        run.env("DANGER_SPEC", spec);
+    } else {
+        run.env_remove("DANGER_SPEC");
+    }
+    if invocation.json || invocation.prove {
+        let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
+        if !invocation.json {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let code = cli::report::checked_model(invocation, "local", output.into(), proof);
+        return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
+    }
+    let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
+    let code = ExitCode::from(status.code().unwrap_or(1) as u8);
+    Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code })
+}
+
+fn verdict_of(output: &str) -> Option<Verdict> {
+    for line in output.lines() {
+        for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS"] {
+            if let Some(rest) = line.strip_prefix(&format!("{kind} VIOLATED: `")) {
+                let name = rest.split('`').next().unwrap_or_default();
+                let name = name.split('[').next().unwrap_or_default();
+                let name = name.split(' ').next().unwrap_or_default();
+                let name = name.split(',').next().unwrap_or_default();
+                let name = name.rsplit("::").next().unwrap_or(name);
+                let stripped = name
+                    .strip_prefix("__dg_invariant__")
+                    .or_else(|| name.strip_prefix("__dg_from__"))
+                    .or_else(|| name.strip_prefix("__dg_to__"))
+                    .or_else(|| name.strip_prefix("__dg_refines_map__"));
+                let name = match stripped {
+                    Some(s) => match s.rsplit_once("__") {
+                        Some((base, suffix)) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => base,
+                        _ => s,
+                    },
+                    None => name,
+                };
+                return Some(Verdict::Violates(name.to_string()));
+            }
+        }
+        // MIR reports the barrier before printing the panic site. An
+        // expectation echoed in a counterexample is never a verdict.
+        if line.starts_with("BARRIER ABORT")
+            || (line.starts_with("the run aborted (UserAbort)") && line.contains("; a panic aborts at a barrier: "))
+        {
+            return Some(Verdict::Barrier);
+        }
+        if line.starts_with("OVERFLOW") || line.contains("with overflow") || line.contains("Overflow") || line.contains("overflowed") {
+            return Some(Verdict::Overflow);
+        }
+        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") || line.starts_with("Panic") {
+            return Some(Verdict::Assertion);
+        }
+        if line.starts_with("DEADLOCK") || line.starts_with("BLOCKED FOREVER") || line.contains("deadlocked") {
+            return Some(Verdict::Deadlock);
+        }
+        if line.starts_with("LEAK") {
+            return Some(Verdict::Leak);
+        }
+        if line.starts_with("RESULT: PASS") {
+            return Some(Verdict::Pass);
+        }
+    }
+    None
+}
+
+fn write_if_changed(path: &Path, contents: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).is_ok_and(|existing| existing == contents) {
+        return Ok(());
+    }
+    std::fs::write(path, contents).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}

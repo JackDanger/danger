@@ -1,0 +1,331 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation on vectors gives its value if each lane gives its own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Reading.Values.Giving use vector_rule
+from Rattle.o3_rules.specs.Lemmas.Values.Putting use IsDue, PutsGiven, shows_once_put
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, this, types
+from Rattle.o3_tracking.specs.Numbers use CanGive
+from Rattle.o3_tracking.specs.Operands use AreCovered
+from Rattle.o3_tracking.specs.Reading.Vectors use
+    CanFollow, CanGiveEach, CanOperate, inputs_of, lane_inputs
+from Rattle.o3_tracking.specs.Statements use DoesStatement, reader_of
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use operands_of
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Renaming use LackOne, needs_operands
+from RattleDenotation.Context use Action, Context, concrete
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use Plan, build, for_lanes, in_lane, lane_of, plan_for
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Rvalue, Ty, VectorOp, vector, works_on_lanes
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value
+from RattleTrees.Node use choose, fault, op, ret
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌≡◌
+
+pub gives_less : {Holds Less : Value → Type 0} (action : Option Action)
+    → ((value : Value) → Holds value → Less value)
+    → CanGive Holds action
+    → CanGive Less action
+gives_less none _ _ = tt
+gives_less (some (ret value)) less holds = less value holds
+gives_less {Holds} {Less} (some (choose _ next)) less (choice, holds) = (choice,
+    (elim (next choice)
+        as (λ it.
+          elim it as (λ _. Type 0) [ none ↦ Unit | some value ↦ Holds value ]
+          → elim it as (λ _. Type 0) [ none ↦ Unit | some value ↦ Less value ]) [
+            | none ↦ λ _. tt
+            | some value ↦ less value
+          ])
+      holds)
+gives_less (some fault) _ never = absurd never
+gives_less (some (op _ _)) _ never = absurd never
+
+pub each_gives_less : (actions : List (Option Action)) {Hold Less : List Value → Type 0}
+    → ((values : List Value) → Hold values → Less values)
+    → CanGiveEach actions Hold
+    → CanGiveEach actions Less
+each_gives_less [] less hold = less [] hold
+each_gives_less (first ∷ rest) less hold =
+    gives_less first (λ value. each_gives_less rest λ values. less (value ∷ values)) hold
+
+pub follows_less : {Holds Less : Value → Type 0} (found : Option Plan)
+    → ((value : Value) → Holds value → Less value)
+    → CanFollow Holds found
+    → CanFollow Less found
+follows_less none _ _ = tt
+follows_less (some plan) less holds =
+    each_gives_less plan.lanes (λ values. less (plan.result values)) holds
+
+abbrev pub AreLanes : (count : ℕ) (IsLane : (lane : ℕ) → Value → Type 0) → List Value → Type 0
+AreLanes count IsLane values =
+    (length values ≡ count)
+    × ((lane : ℕ) (value : Value) → get_elem? values lane ≡ some value → IsLane lane value)
+
+pub lanes_can_give :
+    (count : ℕ) (action : (lane : ℕ) → Option Action) (IsLane : (lane : ℕ) → Value → Type 0)
+    → ((lane : ℕ) → lane < count → CanGive (IsLane lane) (action lane))
+    → CanGiveEach (for_lanes count action) (AreLanes count IsLane)
+lanes_can_give zero _ _ _ = (refl, λ _ _ never. absurd (cc only never))
+lanes_can_give (suc count) action IsLane each =
+    gives_less (action 0)
+      (λ first is_first.
+        each_gives_less (for_lanes count λ lane. action (suc lane))
+          (λ _ (counted, others). (ap suc counted,
+            elim [
+              | zero ↦ λ value found.
+                  let same : first ≡ value = cc only found in subst (IsLane 0) same is_first
+              | suc lane ↦ others lane
+            ]))
+          (lanes_can_give count (λ lane. action (suc lane)) (λ lane. IsLane (suc lane))
+            λ lane inside. each (suc lane) (omega only inside)))
+      (each 0 (omega only))
+
+-- ## An operand with no value
+
+never_found : {A B : Type 0} (option : Option A) → bind {B = B} option (λ _. none) ≡ none
+never_found none = refl
+never_found (some _) = refl
+
+abbrev pub is_operator : Rvalue → Bool
+is_operator (Mir.intrinsic _ _) = false
+is_operator rvalue = works_on_lanes rvalue
+
+abbrev pub reads_whole : VectorOp → Bool
+reads_whole (Mir.fold _ _ _) = true
+reads_whole (Mir.get_lane _ _) = true
+reads_whole (Mir.to_bitmask _) = true
+reads_whole (Mir.from_array _) = true
+reads_whole (Mir.to_array _) = true
+reads_whole (Mir.reinterpret _) = true
+reads_whole _ = false
+
+abbrev pub reads_lanes : VectorOp → Bool
+reads_lanes (Mir.each_lane rvalue) = is_operator rvalue
+reads_lanes (Mir.all_ones_if rvalue) = is_operator rvalue
+reads_lanes (Mir.VectorOp.select (Mir.top_bits _) _ _) = true
+reads_lanes (Mir.VectorOp.select (Mir.set_bits _) _ _) = true
+reads_lanes (Mir.set_lane _ _ _) = true
+reads_lanes (Mir.shuffle _ _ _) = true
+reads_lanes (Mir.swizzle _ _ _) = true
+reads_lanes _ = false
+
+mod _ (context : Context) (locals : Locals) where
+  abbrev pub AreRead : List Operand → Type 0
+  AreRead [] = Unit
+  AreRead (first ∷ rest) =
+      ((value : Value) × (read context locals first ≡ some value)) × AreRead rest
+
+  pub read_or_lack : (sources : List Operand) → AreRead sources ⊎ LackOne context locals sources
+  read_or_lack [] = inl tt
+  read_or_lack (first ∷ rest) = by_value (read context locals first) refl (read_or_lack rest)
+    where
+      by_value : (found : Option Value)
+          → read context locals first ≡ found
+          → AreRead rest ⊎ LackOne context locals rest
+          → AreRead (first ∷ rest) ⊎ LackOne context locals (first ∷ rest)
+      by_value none lacks _ = inr (inl lacks)
+      by_value (some value) has (inl have) = inl ((value, has), have)
+      by_value (some _) _ (inr lack) = inr (inr lack)
+
+  abbrev view : (count : ℕ) → Locals
+  view count local = bind (locals local) (lane_of count 0)
+
+  lacks_lane : (count : ℕ) (source : Operand)
+      → read context locals source ≡ none
+      → read context (view count) source ≡ none
+  lacks_lane _ (Mir.copy _) lacks = rw lacks
+  lacks_lane _ (Mir.constant _ _) lacks = lacks
+
+  one_of : (count : ℕ) (a : Operand)
+      → LackOne context locals [ a, a, a ]
+      → LackOne context (view count) [ a ]
+  one_of count a (inl lacks) = inl (lacks_lane count a lacks)
+  one_of count a (inr (inl lacks)) = inl (lacks_lane count a lacks)
+  one_of count a (inr (inr (inl lacks))) = inl (lacks_lane count a lacks)
+  one_of _ _ (inr (inr (inr never))) = absurd never
+
+  lacks_in_lane : (target count : ℕ) (rvalue : Rvalue)
+      → is_operator rvalue ≡ true
+      → LackOne context locals (lane_inputs target rvalue)
+      → LackOne context (view count) (operands_of rvalue)
+  lacks_in_lane _ count (Mir.binary _ _ a _) _ (inl lacks) = inl (lacks_lane count a lacks)
+  lacks_in_lane _ count (Mir.binary _ _ _ b) _ (inr (inl lacks)) =
+      inr (inl (lacks_lane count b lacks))
+  lacks_in_lane _ count (Mir.binary _ _ a _) _ (inr (inr (inl lacks))) =
+      inl (lacks_lane count a lacks)
+  lacks_in_lane _ _ (Mir.binary _ _ _ _) _ (inr (inr (inr never))) = absurd never
+  lacks_in_lane _ count (Mir.mul_add _ _ a _ _) _ (inl lacks) = inl (lacks_lane count a lacks)
+  lacks_in_lane _ count (Mir.mul_add _ _ _ b _) _ (inr (inl lacks)) =
+      inr (inl (lacks_lane count b lacks))
+  lacks_in_lane _ count (Mir.mul_add _ _ _ _ c) _ (inr (inr (inl lacks))) =
+      inr (inr (inl (lacks_lane count c lacks)))
+  lacks_in_lane _ _ (Mir.mul_add _ _ _ _ _) _ (inr (inr (inr never))) = absurd never
+  lacks_in_lane _ count (Mir.Rvalue.operand a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.unary _ _ a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.cast _ _ a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.truncating_cast _ _ a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.saturating_cast _ _ a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.rounding_cast _ _ _ a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.bit_cast _ _ a) _ lack = one_of count a lack
+  lacks_in_lane _ count (Mir.choose_bits _ a) _ lack = one_of count a lack
+  lacks_in_lane _ _ _ never _ = absurd (cc only never)
+
+  mod _ (Holds : Value → Type 0) (target : Local) (destination : Ty) where
+    no_plan : (operation : VectorOp) (nans : ℕ)
+        → reads_whole operation ≡ true
+        → LackOne context locals (inputs_of target operation)
+        → plan_for context locals destination nans operation ≡ none
+    no_plan (Mir.fold _ _ _) _ _ (inr (inl lacks)) = rw lacks
+    no_plan (Mir.fold _ _ _) _ _ (inl lacks) = rw lacks (never_found _)
+    no_plan (Mir.fold _ _ _) _ _ (inr (inr (inl lacks))) = rw lacks (never_found _)
+    no_plan (Mir.get_lane _ _) _ _ (inr (inl lacks)) = rw lacks (never_found _)
+    no_plan (Mir.get_lane _ _) _ _ (inl lacks) = rw lacks
+    no_plan (Mir.get_lane _ _) _ _ (inr (inr (inl lacks))) = rw lacks
+    no_plan (Mir.to_bitmask _) _ _ (inl lacks) = rw lacks
+    no_plan (Mir.to_bitmask _) _ _ (inr (inl lacks)) = rw lacks
+    no_plan (Mir.to_bitmask _) _ _ (inr (inr (inl lacks))) = rw lacks
+    no_plan (Mir.from_array _) _ _ (inl lacks) = rw lacks
+    no_plan (Mir.from_array _) _ _ (inr (inl lacks)) = rw lacks
+    no_plan (Mir.from_array _) _ _ (inr (inr (inl lacks))) = rw lacks
+    no_plan (Mir.to_array _) _ _ (inl lacks) = rw lacks
+    no_plan (Mir.to_array _) _ _ (inr (inl lacks)) = rw lacks
+    no_plan (Mir.to_array _) _ _ (inr (inr (inl lacks))) = rw lacks
+    no_plan (Mir.reinterpret _) _ _ (inl lacks) = rw lacks
+    no_plan (Mir.reinterpret _) _ _ (inr (inl lacks)) = rw lacks
+    no_plan (Mir.reinterpret _) _ _ (inr (inr (inl lacks))) = rw lacks
+    no_plan (Mir.fold _ _ _) _ _ (inr (inr (inr never))) = absurd never
+    no_plan (Mir.get_lane _ _) _ _ (inr (inr (inr never))) = absurd never
+    no_plan (Mir.to_bitmask _) _ _ (inr (inr (inr never))) = absurd never
+    no_plan (Mir.from_array _) _ _ (inr (inr (inr never))) = absurd never
+    no_plan (Mir.to_array _) _ _ (inr (inr (inr never))) = absurd never
+    no_plan (Mir.reinterpret _) _ _ (inr (inr (inr never))) = absurd never
+    no_plan _ _ never _ = absurd (cc only never)
+
+    pub lacks_whole : (operation : VectorOp)
+        → reads_whole operation ≡ true
+        → LackOne context locals (inputs_of target operation)
+        → CanOperate context locals Holds destination operation
+    lacks_whole operation is lack = (0, subst⁻¹ (CanFollow Holds) (no_plan operation _ is lack) tt)
+
+    mod _ (ty : Ty) (count : ℕ)
+        (is_vector : concrete context destination ≡ some (simd_of (scalar ty) count))
+        (has_lanes : 0 < count) where
+      first_faults : (action : (lane_type : Ty) (total lane : ℕ) → Option Action)
+          → action ty count 0 ≡ none
+          → CanFollow Holds (build context locals destination 0 action)
+      first_faults action faults = rw is_vector (by_count count has_lanes (action ty count) faults)
+        where
+          by_count : {Hold : List Value → Type 0} (total : ℕ)
+              → 0 < total
+              → (own : ℕ → Option Action) → own 0 ≡ none
+              → CanGiveEach (for_lanes total own) Hold
+          by_count zero never _ _ = absurd (omega only never)
+          by_count (suc _) _ _ is_none = rw is_none tt
+
+      no_value : (rvalue : Rvalue)
+          → is_operator rvalue ≡ true
+          → LackOne context locals (lane_inputs target rvalue)
+          → in_lane context locals destination 0 rvalue count 0 ≡ none
+      no_value rvalue is lack =
+          rw
+            (needs_operands context (view count) rvalue (lacks_in_lane target count rvalue is lack))
+            (grind_qf only)
+
+      pub lacks_lanes : (operation : VectorOp)
+          → reads_lanes operation ≡ true
+          → LackOne context locals (inputs_of target operation)
+          → CanOperate context locals Holds destination operation
+      lacks_lanes (Mir.each_lane rvalue) is lack = (0, first_faults _ (no_value rvalue is lack))
+      lacks_lanes (Mir.all_ones_if rvalue) is lack =
+          (0, first_faults _ (rw (no_value rvalue is lack)))
+      lacks_lanes (Mir.VectorOp.select (Mir.top_bits _) _ _) _ (inl lacks) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.VectorOp.select (Mir.top_bits _) _ _) _ (inr (inl lacks)) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.VectorOp.select (Mir.top_bits _) _ _) _ (inr (inr (inl lacks))) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.VectorOp.select (Mir.top_bits _) _ _) _ (inr (inr (inr never))) =
+          absurd never
+      lacks_lanes (Mir.VectorOp.select (Mir.set_bits _) _ _) _ (inl lacks) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.VectorOp.select (Mir.set_bits _) _ _) _ (inr (inl lacks)) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.VectorOp.select (Mir.set_bits _) _ _) _ (inr (inr (inl lacks))) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.VectorOp.select (Mir.set_bits _) _ _) _ (inr (inr (inr never))) =
+          absurd never
+      lacks_lanes (Mir.set_lane _ _ _) _ (inl lacks) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.set_lane _ _ _) _ (inr (inl lacks)) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.set_lane _ _ _) _ (inr (inr (inl lacks))) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.set_lane _ _ _) _ (inr (inr (inr never))) = absurd never
+      lacks_lanes (Mir.shuffle _ _ _) _ (inl lacks) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.shuffle _ _ _) _ (inr (inl lacks)) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.shuffle _ _ _) _ (inr (inr (inl lacks))) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.shuffle _ _ _) _ (inr (inr (inr never))) = absurd never
+      lacks_lanes (Mir.swizzle _ _ _) _ (inl lacks) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.swizzle _ _ _) _ (inr (inl lacks)) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.swizzle _ _ _) _ (inr (inr (inl lacks))) =
+          (0, first_faults _ (simp (lacks, never_found)))
+      lacks_lanes (Mir.swizzle _ _ _) _ (inr (inr (inr never))) = absurd never
+      lacks_lanes _ never _ = absurd (cc only never)
+
+-- The code puts the bytes of the operation's value in the target's home.
+pub vector_putting_rule :
+    (it : Run) (scope : Scope) (targets : List ℕ) (from to : Code) (target : Local)
+    (operation : VectorOp) (Good : Known → Value → Type 0)
+    → scope.depth ≤ it.call.scene.area
+    → scope.owned target ≡ none
+    → it.plan.is_open target ≡ false
+    → AreCovered it
+    → ((known : Known) (now : MirState) (ty : Ty)
+        → IsSettled it scope known now
+        → get_elem? (types it) target ≡ some ty
+        → CanOperate it.context known.locals (Good known) ty operation)
+    → ((known : Known) (now : MirState) (value : Value) (inner : Scope)
+        → inner.depth ≤ scope.depth
+        → Good known value
+        → IsDue it inner target known now value
+        → Unit {1}
+          × (image : Bytes) × IsImage it.context.declarations value image
+          × PutsGiven it inner target known now from to
+              (λ _ _. Unit)
+              λ i. Stands (this it) now (image i))
+    → DoesStatement it scope targets (vector target operation) from to
+vector_putting_rule it scope targets from to target operation Good fits is_free closed are_covered
+      operates puts =
+    vector_rule (reader_of it) scope targets (record { registers = 0; depth = scope.depth }) from to
+      target operation Good (omega only, fits) is_free operates
+      λ known now value good inner ty any_bytes room settled exists is_typed valid.
+        let due : IsDue it inner target known now value = record {
+          is_settled = settled;
+          any_bytes = any_bytes;
+          is_valid = valid;
+          ty = ty;
+          exists = exists;
+          is_typed = is_typed;
+        } in
+        let (_, image, is_image, put) = puts known now value inner room.0 good due in
+        (image, is_image,
+          shows_once_put it inner target value image closed are_covered due is_image put)

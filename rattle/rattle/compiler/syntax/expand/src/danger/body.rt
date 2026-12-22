@@ -1,0 +1,1498 @@
+use super::glue::{Arm, receive};
+use super::map::{copied, region};
+use super::program::{Program, SharedKind, Takes};
+use super::{Errors, Refusal, end_of, padded, refuse, text_at};
+use base::Span;
+use syntax::{ArithmeticOp, Block, Expr, ExprKind, Ident, ItemKind, List, Parameter, StatementKind};
+
+#[derive(Drop)]
+pub(crate) struct Renderer<'p, 'a> {
+    text: &'a str,
+    origin: u32,
+    program: &'p Program,
+    process: Option<usize>,
+    pub(crate) states: Vec<String>,
+    pub(crate) in_handler: bool,
+    closures: usize,
+    levels: Vec<Option<u64>>,
+    pub(crate) fresh: usize,
+    pub(crate) errors: Errors,
+    aux_depth: usize,
+    has_labels: bool,
+    preludes: Vec<String>,
+    is_predicate: bool,
+    quantified: Vec<String>,
+    quantified_sets: Vec<Option<usize>>,
+    is_transition: bool,
+    noted: Vec<(String, usize, usize)>,
+    pub(crate) shadowed: Vec<String>,
+    pub(crate) wanted: Vec<(usize, String, Span)>,
+}
+
+fn ordering_named(name: &str) -> Option<&'static str> {
+    match name {
+        "relaxed" => Some("Relaxed"),
+        "acquire" => Some("Acquire"),
+        "release" => Some("Release"),
+        "acqrel" => Some("AcqRel"),
+        "seqcst" => Some("SeqCst"),
+        _ => None,
+    }
+}
+
+fn failure_for(success: &str) -> &'static str {
+    match success {
+        "SeqCst" => "SeqCst",
+        "AcqRel" => "Acquire",
+        "Acquire" => "Acquire",
+        _ => "Relaxed",
+    }
+}
+
+fn is_name(text: &str) -> bool {
+    let mut first = true;
+    for character in text.chars() {
+        let fits = character == '_' || character.is_ascii_alphabetic() || (!first && character.is_ascii_digit());
+        if !fits {
+            return false;
+        }
+        first = false;
+    }
+    !first
+}
+
+fn lower(known: Option<u64>, level: u64) -> u64 {
+    match known {
+        Some(known) if known < level => known,
+        _ => level,
+    }
+}
+
+fn is_mailbox_word(word: &str) -> bool {
+    word == "mailbox" || word == "inbox"
+}
+
+/// The number `std::danger::model::label_id` gives a label, worked out here so that no step of
+/// the model hashes a name.
+fn label_number(name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// The name a `let` pattern binds, without `mut`.
+pub(crate) fn bound_name(pattern: &str) -> &str {
+    let trimmed = pattern.trim();
+    match trimmed.strip_prefix("mut ") {
+        Some(rest) => rest.trim(),
+        None => trimmed,
+    }
+}
+
+fn next_boundary(text: &str, at: usize) -> usize {
+    let mut end = at + 1;
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    end
+}
+
+fn first_or_default(orders: &[&'static str], index: usize) -> &'static str {
+    if index < orders.len() { orders[index] } else { "SeqCst" }
+}
+
+fn ordering_path(name: &str) -> String {
+    format!("::std::sync::atomic::Ordering::{name}")
+}
+
+fn single_name(expr: Expr<'_>) -> Option<Ident<'_>> {
+    match expr.kind() {
+        ExprKind::Path(path) => path.as_ident(),
+        _ => None,
+    }
+}
+
+impl<'p, 'a> Renderer<'p, 'a> {
+    pub(crate) fn new(text: &'a str, origin: u32, program: &'p Program, process: Option<usize>, fresh: usize) -> Self {
+        Renderer {
+            text,
+            origin,
+            program,
+            process,
+            states: Vec::new(),
+            in_handler: false,
+            closures: 0,
+            aux_depth: 0,
+            has_labels: false,
+            preludes: Vec::new(),
+            is_predicate: false,
+            quantified: Vec::new(),
+            quantified_sets: Vec::new(),
+            is_transition: false,
+            noted: Vec::new(),
+            shadowed: Vec::new(),
+            wanted: Vec::new(),
+            levels: Vec::new(),
+            fresh,
+            errors: Vec::new(),
+        }
+    }
+
+    fn refuse(&mut self, span: Span, refusal: Refusal) {
+        let placed = Span::new(span.start() + self.origin, span.len());
+        refuse(&mut self.errors, placed, refusal);
+    }
+
+    fn next(&mut self) -> usize {
+        self.fresh += 1;
+        self.fresh
+    }
+
+    pub(crate) fn predicate(text: &'a str, origin: u32, program: &'p Program, fresh: usize) -> Self {
+        let mut renderer = Renderer::new(text, origin, program, None, fresh);
+        renderer.is_predicate = true;
+        renderer.aux_depth = 1;
+        renderer
+    }
+
+    /// A `transition`, whose shared names read the state after the step from `__dg_new`, and
+    /// which reads the state before it as `old`.
+    pub(crate) fn transition(text: &'a str, origin: u32, program: &'p Program, fresh: usize) -> Self {
+        let mut renderer = Renderer::predicate(text, origin, program, fresh);
+        renderer.is_transition = true;
+        renderer.aux_depth = 0;
+        renderer
+    }
+
+    /// A monitor's handler: `aux` code whose `goto` names one of the monitor's states.
+    pub(crate) fn monitor(text: &'a str, origin: u32, program: &'p Program, states: &[String], fresh: usize) -> Self {
+        let mut renderer = Renderer::new(text, origin, program, None, fresh);
+        for state in states {
+            renderer.states.push(state.clone());
+        }
+        renderer.in_handler = true;
+        renderer.aux_depth = 1;
+        renderer
+    }
+
+    /// Only the refusals a predicate earns, for one that the build does not lower.
+    pub(crate) fn check_predicate(&mut self) {
+        let text = self.text;
+        match syntax::parse_body(text) {
+            Ok(body) => {
+                let mut nodes = Vec::new();
+                self.collect_block(body.block(), &mut nodes);
+            }
+            Err((span, error)) => {
+                let placed = Span::new(span.start() + self.origin, span.len());
+                self.errors.push((placed, crate::Error::Syntax(error)));
+            }
+        }
+    }
+
+    pub(crate) fn whole_body(&mut self) -> String {
+        let text = self.text;
+        let body = match syntax::parse_body(text) {
+            Ok(body) => body,
+            Err((span, error)) => {
+                let placed = Span::new(span.start() + self.origin, span.len());
+                self.errors.push((placed, crate::Error::Syntax(error)));
+                return String::from(text);
+            }
+        };
+        let mut nodes = Vec::new();
+        self.collect_block(body.block(), &mut nodes);
+        self.note_variables(body.block());
+        self.has_labels = self.program.is_model
+            && self.process.is_some()
+            && nodes.iter().any(|it| matches!(it.kind(), ExprKind::Label(_)));
+        self.render(&nodes, 0, text.len(), 0)
+    }
+
+    /// The variables of this process that a predicate reads, each with where it is in scope from:
+    /// after its `let` at the top of a `proc`'s body, or throughout a machine's handler.
+    fn note_variables(&mut self, block: Block<'_>) {
+        let Some(process) = self.process else {
+            return;
+        };
+        if !self.program.is_model {
+            return;
+        }
+        let statements = block.statements();
+        for observed in &self.program.observed {
+            if observed.process != process {
+                continue;
+            }
+            let Some(k) = self.program.observed_at(process, observed.name.as_str()) else {
+                continue;
+            };
+            let mut after = if self.in_handler { Some(0) } else { None };
+            for index in 0..statements.len() {
+                if let StatementKind::Let { pattern, value, .. } = statements.element(index).kind()
+                    && bound_name(text_at(self.text, pattern.span())) == observed.name.as_str()
+                {
+                    after = Some(end_of(value.map_or(pattern.span(), |it| it.span())));
+                }
+            }
+            if let Some(after) = after {
+                self.noted.push((observed.name.clone(), k, after));
+            }
+        }
+    }
+
+    fn render(&mut self, nodes: &[Expr<'_>], start: usize, end: usize, from: usize) -> String {
+        let text = self.text;
+        let mut out = String::new();
+        let mut position = start;
+        let mut index = from;
+        while index < nodes.len() {
+            let node = nodes[index];
+            let node_start = node.span().start() as usize;
+            let node_end = end_of(node.span());
+            if node_start >= end {
+                break;
+            }
+            if node_start < position || node_end > end {
+                index += 1;
+                continue;
+            }
+            out.push_str(self.copy(position, node_start).as_str());
+            let generated = self.generate(nodes, index);
+            let generated = padded(generated, &text[node_start..node_end]);
+            let origin = self.origin as usize;
+            out.push_str(region(generated.as_str(), origin + node_start, node_end - node_start).as_str());
+            position = node_end;
+            index += 1;
+        }
+        out.push_str(self.copy(position, end).as_str());
+        out
+    }
+
+    fn copy(&self, start: usize, end: usize) -> String {
+        copied(&self.text[start..end], self.origin as usize + start)
+    }
+
+    fn first_at(nodes: &[Expr<'_>], start: usize) -> usize {
+        let mut index = 0;
+        while index < nodes.len() && (nodes[index].span().start() as usize) < start {
+            index += 1;
+        }
+        index
+    }
+
+    fn span_text(&mut self, nodes: &[Expr<'_>], span: Span) -> String {
+        let start = span.start() as usize;
+        let from = Renderer::first_at(nodes, start);
+        self.render(nodes, start, end_of(span), from)
+    }
+
+    fn sub(&mut self, nodes: &[Expr<'_>], expr: Expr<'_>) -> String {
+        format!("({})", self.span_text(nodes, expr.span()))
+    }
+
+    fn block_text(&mut self, nodes: &[Expr<'_>], block: Block<'_>) -> String {
+        self.span_text(nodes, block.span())
+    }
+
+    fn collect_list<'b>(&mut self, list: List<'b, Expr<'b>>, nodes: &mut Vec<Expr<'b>>) {
+        for index in 0..list.len() {
+            self.collect(list.element(index), nodes);
+        }
+    }
+
+    fn collect_option<'b>(&mut self, expr: Option<Expr<'b>>, nodes: &mut Vec<Expr<'b>>) {
+        if let Some(expr) = expr {
+            self.collect(expr, nodes);
+        }
+    }
+
+    fn collect_block<'b>(&mut self, block: Block<'b>, nodes: &mut Vec<Expr<'b>>) {
+        let statements = block.statements();
+        for index in 0..statements.len() {
+            match statements.element(index).kind() {
+                StatementKind::Let { value, otherwise, .. } => {
+                    self.collect_option(value, nodes);
+                    if let Some(otherwise) = otherwise {
+                        self.collect_block(otherwise, nodes);
+                    }
+                }
+                StatementKind::Item(_) => {}
+                StatementKind::Expr { value, .. } => {
+                    if index + 1 < statements.len()
+                        && let ExprKind::Goto(state) = value.kind()
+                    {
+                        self.refuse(state.span(), Refusal::AfterGoto);
+                    }
+                    self.collect(value, nodes);
+                }
+            }
+        }
+    }
+
+    /// An `aux` name that no parameter of the function being lowered shadows.
+    fn is_aux_name(&self, name: &str) -> bool {
+        self.program.is_aux(name) && !self.shadowed.iter().any(|it| it.as_str() == name)
+    }
+
+    fn is_lock(&self, name: &str) -> bool {
+        matches!(self.program.shared_named(name).map(|it| &it.kind), Some(SharedKind::Mutex { .. }))
+    }
+
+    fn refuse_observation(&mut self, expr: Expr<'_>) {
+        match expr.kind() {
+            ExprKind::Path(path) => {
+                if let Some(name) = path.as_ident()
+                    && self.is_lock(name.as_str())
+                {
+                    self.refuse(name.span(), Refusal::ObservesLock);
+                }
+            }
+            ExprKind::Field { name, .. } if is_mailbox_word(name.as_str()) => {
+                self.refuse(name.span(), Refusal::ObservesMailbox)
+            }
+            ExprKind::MethodCall { method, .. } if is_mailbox_word(method.name().as_str()) => {
+                self.refuse(method.name().span(), Refusal::ObservesMailbox)
+            }
+            _ => {}
+        }
+    }
+
+    fn collect<'b>(&mut self, expr: Expr<'b>, nodes: &mut Vec<Expr<'b>>) {
+        if self.is_predicate {
+            self.refuse_observation(expr);
+        }
+        match expr.kind() {
+            ExprKind::Path(path) => {
+                if let Some(name) = path.as_ident()
+                    && (self.is_aux_name(name.as_str())
+                        || self.is_predicate
+                            && self.program.shared_named(name.as_str()).is_some()
+                            && !self.is_lock(name.as_str()))
+                {
+                    nodes.push(expr);
+                }
+            }
+            ExprKind::Literal(_) | ExprKind::GhostMacro { .. } => {}
+            ExprKind::Continue(_) => {}
+            ExprKind::Deref(inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner)
+            | ExprKind::AsyncClosure(inner) => self.collect(inner, nodes),
+            ExprKind::Unary { operand, .. } | ExprKind::Cast { operand, .. } => {
+                self.collect(operand, nodes)
+            }
+            ExprKind::Field { operand, .. } => {
+                let indexes_process = match operand.kind() {
+                    ExprKind::Index { operand: set, .. } => {
+                        single_name(set).is_some_and(|it| self.program.process_named(it.as_str()).is_some())
+                    }
+                    _ => false,
+                };
+                if self.is_predicate && (single_name(operand).is_some() || indexes_process) {
+                    nodes.push(expr);
+                }
+                if indexes_process {
+                    if let ExprKind::Index { index, .. } = operand.kind() {
+                        self.collect(index, nodes);
+                    }
+                } else {
+                    self.collect(operand, nodes)
+                }
+            }
+            ExprKind::Borrow { place, .. } | ExprKind::RawBorrow { place, .. } => {
+                self.collect(place, nodes)
+            }
+            ExprKind::Assign { place, value, .. } => {
+                self.collect(place, nodes);
+                self.collect(value, nodes);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.collect(left, nodes);
+                self.collect(right, nodes);
+            }
+            ExprKind::Index { operand, index } => {
+                if self.is_predicate
+                    && let Some(name) = single_name(operand)
+                    && self.program.shared_named(name.as_str()).is_some()
+                    && !self.is_lock(name.as_str())
+                {
+                    nodes.push(expr);
+                } else {
+                    self.collect(operand, nodes);
+                }
+                self.collect(index, nodes);
+            }
+            ExprKind::Repeat { value, count } => {
+                self.collect(value, nodes);
+                self.collect(count, nodes);
+            }
+            ExprKind::Range { start, end, .. } => {
+                self.collect_option(start, nodes);
+                self.collect_option(end, nodes);
+            }
+            ExprKind::Call { callee, arguments } => {
+                match single_name(callee) {
+                    Some(name) if self.is_panicked_query(name.as_str(), arguments.len()) => {
+                        nodes.push(expr);
+                        if let ExprKind::Index { index, .. } = arguments.element(0).kind() {
+                            self.collect(index, nodes);
+                        }
+                        return;
+                    }
+                    Some(name) if name.as_str() == "choose" && !self.program.defines("choose") => {
+                        nodes.push(expr);
+                    }
+                    Some(name) if self.program.passes_globals(name.as_str()) => nodes.push(expr),
+                    Some(name) if name.as_str() == "announce" && !self.program.defines("announce") => {
+                        nodes.push(expr);
+                        return;
+                    }
+                    _ => self.collect(callee, nodes),
+                }
+                self.collect_list(arguments, nodes);
+            }
+            ExprKind::MethodCall { receiver, method, arguments } => {
+                if self.is_predicate && (method.name().as_str() == "at" || method.name().as_str() == "done") {
+                    nodes.push(expr);
+                    if let ExprKind::Index { index, .. } = receiver.kind() {
+                        self.collect(index, nodes);
+                    }
+                    return;
+                }
+                self.collect(receiver, nodes);
+                self.collect_list(arguments, nodes);
+            }
+            ExprKind::Struct { fields, base, .. } => {
+                for index in 0..fields.len() {
+                    self.collect(fields.element(index).value(), nodes);
+                }
+                self.collect_option(base, nodes);
+            }
+            ExprKind::Tuple(list) | ExprKind::Array(list) => self.collect_list(list, nodes),
+            ExprKind::Closure(closure) => {
+                nodes.push(expr);
+                self.collect(closure.body(), nodes);
+            }
+            ExprKind::Macro { path, .. } => {
+                if text_at(self.text, path.span()) == "log" || self.program.is_model && !self.program.aux.is_empty() {
+                    nodes.push(expr);
+                }
+            }
+            ExprKind::Load { place, until, .. } => {
+                nodes.push(expr);
+                self.collect(place, nodes);
+                self.collect_option(until, nodes);
+            }
+            ExprKind::Update { change, .. } => {
+                nodes.push(expr);
+                self.collect(change, nodes);
+            }
+            ExprKind::Cas { place, expected, new, .. } => {
+                nodes.push(expr);
+                self.collect(place, nodes);
+                self.collect(expected, nodes);
+                self.collect(new, nodes);
+            }
+            ExprKind::Fence(_) | ExprKind::Goto(_) | ExprKind::Label(_) => nodes.push(expr),
+            ExprKind::AuxBlock(body) => {
+                nodes.push(expr);
+                if self.program.is_model {
+                    self.collect_block(body, nodes);
+                }
+            }
+            ExprKind::AuxLet { value, .. } => {
+                nodes.push(expr);
+                if self.program.is_model {
+                    self.collect(value, nodes);
+                }
+            }
+            ExprKind::Quantifier { word, domain, body, .. } => {
+                if self.is_predicate {
+                    nodes.push(expr);
+                    self.collect(domain, nodes);
+                    self.collect_block(body, nodes);
+                } else {
+                    self.refuse(word.span(), Refusal::QuantifierInCode);
+                }
+            }
+            ExprKind::Send { target, message } => {
+                nodes.push(expr);
+                self.collect(target, nodes);
+                self.collect(message, nodes);
+            }
+            ExprKind::Start { index, .. } => {
+                nodes.push(expr);
+                self.collect_option(index, nodes);
+            }
+            ExprKind::Lock { place, until, body, .. } => {
+                nodes.push(expr);
+                self.collect(place, nodes);
+                self.collect_option(until, nodes);
+                self.collect_block(body, nodes);
+            }
+            ExprKind::Choose { arms } => {
+                nodes.push(expr);
+                for index in 0..arms.len() {
+                    let arm = arms.element(index);
+                    self.collect_option(arm.guard(), nodes);
+                    self.collect(arm.body(), nodes);
+                }
+            }
+            ExprKind::Receive { arms } => {
+                nodes.push(expr);
+                for index in 0..arms.len() {
+                    match arms.element(index).kind() {
+                        ItemKind::ReceiveArm { guard, body, .. } => {
+                            self.collect_option(guard, nodes);
+                            self.collect_block(body, nodes);
+                        }
+                        ItemKind::ReceiveTimeout { delay, body } => {
+                            self.collect_option(delay, nodes);
+                            self.collect_block(body, nodes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ExprKind::Let { value, .. } => self.collect(value, nodes),
+            ExprKind::Return(value) => self.collect_option(value, nodes),
+            ExprKind::Break { value, .. } => self.collect_option(value, nodes),
+            ExprKind::Block { block, .. }
+            | ExprKind::Unsafe(block)
+            | ExprKind::Const(block)
+            | ExprKind::Async { block, .. } => self.collect_block(block, nodes),
+            ExprKind::DoFinally { body, cleanup } => {
+                self.collect_block(body, nodes);
+                self.collect_block(cleanup, nodes);
+            }
+            ExprKind::If { condition, body, otherwise } => {
+                self.collect(condition, nodes);
+                self.collect_block(body, nodes);
+                self.collect_option(otherwise, nodes);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.collect(scrutinee, nodes);
+                for index in 0..arms.len() {
+                    let arm = arms.element(index);
+                    self.collect_option(arm.guard(), nodes);
+                    self.collect(arm.body(), nodes);
+                }
+            }
+            ExprKind::Loop { body, .. } => self.collect_block(body, nodes),
+            ExprKind::While { condition, body, .. } => {
+                self.collect(condition, nodes);
+                self.collect_block(body, nodes);
+            }
+            ExprKind::For { iterator, body, .. } => {
+                self.collect(iterator, nodes);
+                self.collect_block(body, nodes);
+            }
+        }
+    }
+
+    fn orderings(&mut self, list: List<'_, Ident<'_>>, most: usize, too_many: Refusal) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        for index in 0..list.len() {
+            let word = list.element(index);
+            if index >= most {
+                self.refuse(word.span(), too_many);
+            }
+            match ordering_named(word.as_str()) {
+                Some(name) => found.push(name),
+                None => self.refuse(word.span(), Refusal::Ordering),
+            }
+        }
+        found
+    }
+
+    fn root(&self, name: &str) -> String {
+        match self.program.shared_named(name) {
+            Some(shared) if shared.align.is_some() => format!("__dg_g.{name}.0"),
+            _ => format!("__dg_g.{name}"),
+        }
+    }
+
+    fn place(&mut self, nodes: &[Expr<'_>], place: Expr<'_>) -> Option<String> {
+        match place.kind() {
+            ExprKind::Path(path) => {
+                let name = path.as_ident()?;
+                match self.program.shared_named(name.as_str()) {
+                    Some(shared) if matches!(shared.kind, SharedKind::Atomic { .. }) => {
+                        Some(self.root(name.as_str()))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Index { operand, index } => {
+                let name = single_name(operand)?;
+                match self.program.shared_named(name.as_str()) {
+                    Some(shared) if matches!(shared.kind, SharedKind::Array { .. }) => {
+                        let root = self.root(name.as_str());
+                        let at = self.sub(nodes, index);
+                        Some(format!("{root}[({at}) as usize]"))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn has_globals(&self) -> bool {
+        self.process.is_some() || self.program.has_processes() || (!self.program.is_root && self.program.has_state())
+    }
+
+    fn operation_place(&mut self, nodes: &[Expr<'_>], node: Expr<'_>, place: Expr<'_>) -> String {
+        if !self.has_globals() {
+            self.refuse(node.span(), Refusal::OperationInFunction);
+            return String::from("()");
+        }
+        match self.place(nodes, place) {
+            Some(text) => text,
+            None => {
+                self.refuse(place.span(), Refusal::NotAPlace);
+                String::from("()")
+            }
+        }
+    }
+
+    fn is_under_level(&self) -> bool {
+        for level in &self.levels {
+            if level.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn innermost_level(&self) -> Option<u64> {
+        let mut found = None;
+        for level in &self.levels {
+            if let Some(level) = level {
+                found = Some(*level);
+            }
+        }
+        found
+    }
+
+    fn with_aux_names(&self, text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        let mut in_string = false;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            if in_string {
+                if byte == b'\\' && at + 1 < bytes.len() {
+                    out.push_str(&text[at..at + 2]);
+                    at += 2;
+                    continue;
+                }
+                if byte == b'"' {
+                    in_string = false;
+                }
+                out.push_str(&text[at..at + 1]);
+                at += 1;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = true;
+                out.push('"');
+                at += 1;
+                continue;
+            }
+            if byte == b'_' || byte.is_ascii_alphabetic() {
+                let start = at;
+                while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
+                    at += 1;
+                }
+                let word = &text[start..at];
+                let after_path = start > 0 && (bytes[start - 1] == b'.' || bytes[start - 1] == b':');
+                if !after_path && self.is_aux_name(word) {
+                    out.push_str("__dg_aux.");
+                }
+                out.push_str(word);
+                continue;
+            }
+            let end = next_boundary(text, at);
+            out.push_str(&text[at..end]);
+            at = end;
+        }
+        out
+    }
+
+    fn is_panicked_query(&self, name: &str, arity: usize) -> bool {
+        self.is_predicate && self.program.is_model && name == "panicked" && arity == 1 && !self.program.defines("panicked")
+    }
+
+    fn process_index(&mut self, nodes: &[Expr<'_>], receiver: Expr<'_>) -> String {
+        match receiver.kind() {
+            ExprKind::Index { operand, index } => {
+                if let Some(name) = single_name(operand)
+                    && let Some(process) = self.program.process_named(name.as_str())
+                {
+                    if process.index.is_none() {
+                        return format!("__dg_pid_{}().index()", name.as_str());
+                    }
+                    let at = self.sub(nodes, index);
+                    return format!("__dg_pid_{}(({at}) as usize).index()", name.as_str());
+                }
+            }
+            ExprKind::Path(path) => {
+                if let Some(name) = path.as_ident() {
+                    if self.quantified.iter().any(|it| it.as_str() == name.as_str()) {
+                        return String::from(name.as_str());
+                    }
+                    if self.program.process_named(name.as_str()).is_some() {
+                        return format!("__dg_pid_{}().index()", name.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.refuse(receiver.span(), Refusal::PredicateForm);
+        String::from("0")
+    }
+
+    /// The process set whose member `operand` names in a predicate: a quantified name, `p` for a
+    /// single process, or `p[i]`.
+    fn process_of(&self, operand: Expr<'_>) -> Option<usize> {
+        if !self.is_predicate {
+            return None;
+        }
+        match operand.kind() {
+            ExprKind::Path(path) => {
+                let name = path.as_ident()?;
+                for (at, bound) in self.quantified.iter().enumerate().rev() {
+                    if bound.as_str() == name.as_str() {
+                        return self.quantified_sets.get(at).copied().flatten();
+                    }
+                }
+                self.program.process_index(name.as_str())
+            }
+            ExprKind::Index { operand, .. } => self.program.process_index(single_name(operand)?.as_str()),
+            _ => None,
+        }
+    }
+
+    fn process_variable(&mut self, nodes: &[Expr<'_>], operand: Expr<'_>, process: usize, field: Ident<'_>) -> String {
+        let pid = self.process_index(nodes, operand);
+        if !self.program.is_model {
+            return String::from("false");
+        }
+        match self.program.observed_at(process, field.as_str()) {
+            Some(k) => {
+                let ty = self.program.observed.iter().find(|it| it.process == process && it.name.as_str() == field.as_str()).map_or(String::from("bool"), |it| it.ty.clone());
+                format!("<{ty} as ::std::danger::model::Word>::from_word(::std::danger::model::variable(&__dg_g.__dg_model, {pid}, {k}))")
+            }
+            None => {
+                let placed = Span::new(field.span().start() + self.origin, field.span().len());
+                self.wanted.push((process, String::from(field.as_str()), placed));
+                String::from("false")
+            }
+        }
+    }
+
+    fn check_call(&mut self, span: Span, name: &str) {
+        let Some(held) = self.innermost_level() else {
+            return;
+        };
+        let takes = self.program.takes_of(name);
+        if takes.blocks {
+            self.refuse(span, Refusal::CallBlocksUnderLevel);
+        }
+        if takes.unleveled {
+            self.refuse(span, Refusal::CallUnleveledUnderLevel);
+        }
+        if let Some(lowest) = takes.lowest
+            && lowest >= held
+        {
+            self.refuse(span, Refusal::CallUnorderedLevel);
+        }
+    }
+
+    pub(crate) fn takes(&mut self) -> (Takes, Vec<String>) {
+        let text = self.text;
+        let mut takes = Takes::default();
+        let mut callees = Vec::new();
+        let Ok(body) = syntax::parse_body(text) else {
+            return (takes, callees);
+        };
+        let mut nodes = Vec::new();
+        self.collect_block(body.block(), &mut nodes);
+        for node in &nodes {
+            match node.kind() {
+                ExprKind::Lock { place, until, .. } => {
+                    takes.uses_globals = true;
+                    let level = match single_name(place) {
+                        Some(name) => match self.program.shared_named(name.as_str()) {
+                            Some(shared) => shared.level,
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    match level {
+                        Some(level) => takes.lowest = Some(lower(takes.lowest, level)),
+                        None => takes.unleveled = true,
+                    }
+                    if until.is_some() {
+                        takes.blocks = true;
+                    }
+                }
+                ExprKind::Load { until, .. } => {
+                    takes.uses_globals = true;
+                    if until.is_some() {
+                        takes.blocks = true;
+                    }
+                }
+                ExprKind::Update { .. } | ExprKind::Cas { .. } | ExprKind::AuxBlock(_) | ExprKind::AuxLet { .. } => {
+                    takes.uses_globals = true;
+                }
+                ExprKind::Receive { .. } => takes.blocks = true,
+                ExprKind::Call { callee, .. } => {
+                    if let Some(name) = single_name(callee) {
+                        if name.as_str() == "announce" {
+                            takes.uses_globals = true;
+                        } else if self.program.defines(name.as_str()) {
+                            callees.push(String::from(name.as_str()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (takes, callees)
+    }
+
+    fn in_process(&mut self, span: Span) -> Option<usize> {
+        if self.process.is_none() {
+            self.refuse(span, Refusal::OutsideProcess);
+        }
+        self.process
+    }
+
+    fn generate(&mut self, nodes: &[Expr<'_>], index: usize) -> String {
+        let node = nodes[index];
+        let is_atomic = matches!(
+            node.kind(),
+            ExprKind::Load { .. } | ExprKind::Update { .. } | ExprKind::Cas { .. } | ExprKind::Fence(_)
+        );
+        let is_library = matches!(
+            node.kind(),
+            ExprKind::Send { .. } | ExprKind::Receive { .. } | ExprKind::Lock { .. } | ExprKind::Start { .. }
+        );
+        if !is_atomic && !is_library {
+            return self.generate_form(nodes, index);
+        }
+        let before = self.prelude(node);
+        if is_atomic {
+            self.preludes.push(before);
+            let generated = self.generate_form(nodes, index);
+            self.preludes.pop();
+            return generated;
+        }
+        let generated = self.generate_form(nodes, index);
+        if before.is_empty() {
+            return generated;
+        }
+        format!("{{ ::std::danger::model::operation(|| {{ {before}}}); {generated} }}")
+    }
+
+    fn prelude(&self, node: Expr<'_>) -> String {
+        let at = node.span().start() as usize;
+        let mut before = String::new();
+        for (name, k, after) in &self.noted {
+            if *after <= at {
+                before.push_str(
+                    format!("::std::danger::model::note(&__dg_g.__dg_model, __dg_me, {k}, ::std::danger::model::Word::word({name})); ").as_str(),
+                );
+            }
+        }
+        if self.has_labels {
+            before.push_str("::std::danger::model::leave(&__dg_g.__dg_model, __dg_me); ");
+        }
+        before
+    }
+
+    fn operation(&self, operation: String) -> String {
+        if !self.program.is_model {
+            return operation;
+        }
+        let before = self.preludes.last().map(String::as_str).unwrap_or("");
+        format!("::std::danger::model::operation(|| {{ {before}{operation} }})")
+    }
+
+    fn bound_place(&mut self, place: String) -> (String, String) {
+        if !self.program.is_model {
+            return (String::new(), place);
+        }
+        let k = self.next();
+        (format!("let __dg_place_{k} = &{place}; "), format!("__dg_place_{k}"))
+    }
+
+    fn bound_operand(&mut self, operand: String) -> (String, String) {
+        if !self.program.is_model {
+            return (String::new(), operand);
+        }
+        let k = self.next();
+        (format!("let __dg_operand_{k} = {operand}; "), format!("__dg_operand_{k}"))
+    }
+
+    fn aux_name(&mut self, name: Ident<'_>) -> String {
+        if self.aux_depth == 0 {
+            self.refuse(name.span(), Refusal::AuxOutsideAux);
+        }
+        format!("__dg_aux.{}", name.as_str())
+    }
+
+    fn generate_form(&mut self, nodes: &[Expr<'_>], index: usize) -> String {
+        let node = nodes[index];
+        let span = node.span();
+        let node_end = end_of(span);
+        match node.kind() {
+            ExprKind::Path(path) => {
+                let Some(name) = path.as_ident() else {
+                    return String::from(text_at(self.text, span));
+                };
+                if self.is_transition {
+                    return match self.program.shared_named(name.as_str()).map(|it| matches!(it.kind, SharedKind::Atomic { .. })) {
+                        Some(true) => format!("__dg_new.{}", name.as_str()),
+                        _ => {
+                            self.refuse(name.span(), Refusal::TransitionReads);
+                            String::from("false")
+                        }
+                    };
+                }
+                if self.is_aux_name(name.as_str()) {
+                    return self.aux_name(name);
+                }
+                match self.program.shared_named(name.as_str()).map(|it| matches!(it.kind, SharedKind::Atomic { .. })) {
+                    Some(true) => format!("::std::danger_aux::peek(&{})", self.root(name.as_str())),
+                    _ => {
+                        self.refuse(name.span(), Refusal::PredicateShared);
+                        String::from("false")
+                    }
+                }
+            }
+            ExprKind::Index { operand, index: at } if self.is_predicate && single_name(operand).is_some() => {
+                let place = self.place(nodes, node);
+                match place {
+                    Some(place) => format!("::std::danger_aux::peek(&{place})"),
+                    None => {
+                        self.refuse(operand.span(), Refusal::PredicateShared);
+                        let _ = at;
+                        String::from("false")
+                    }
+                }
+            }
+            ExprKind::MethodCall { receiver, method, arguments } => {
+                if method.name().as_str() == "done" && arguments.len() == 0 {
+                    let process = self.process_index(nodes, receiver);
+                    return format!("::std::danger::model::is_done(&__dg_g.__dg_model, {process})");
+                }
+                if method.name().as_str() != "at" || arguments.len() != 1 {
+                    self.refuse(method.name().span(), Refusal::PredicateForm);
+                    return String::from("false");
+                }
+                let label = String::from(text_at(self.text, arguments.element(0).span()));
+                let process = self.process_index(nodes, receiver);
+                format!("::std::danger::model::is_at(&__dg_g.__dg_model, {process}, {}u64)", label_number(label.as_str()))
+            }
+            ExprKind::Field { operand, name: field } => {
+                if let Some(process) = self.process_of(operand)
+                    && !is_mailbox_word(field.as_str())
+                {
+                    return self.process_variable(nodes, operand, process, field);
+                }
+                self.render(nodes, span.start() as usize, node_end, index + 1)
+            }
+            ExprKind::Quantifier { word, name, domain, body } => {
+                let method = if word.as_str() == "exists" { "any" } else { "all" };
+                let set = single_name(domain).and_then(|it| self.program.process_named(it.as_str()).map(|_| String::from(it.as_str())));
+                self.quantified.push(String::from(name.as_str()));
+                self.quantified_sets.push(set.as_ref().and_then(|it| self.program.process_index(it.as_str())));
+                let block = self.block_text(nodes, body);
+                self.quantified.pop();
+                self.quantified_sets.pop();
+                match set {
+                    Some(set) => format!(
+                        "(0..__dg_count_{set}()).{method}(|__dg_k: usize| {{ let {} = __dg_base_{set}() + __dg_k; {block} }})",
+                        name.as_str()
+                    ),
+                    None => {
+                        let domain = self.sub(nodes, domain);
+                        format!("({domain}).into_iter().{method}(|{}| {block})", name.as_str())
+                    }
+                }
+            }
+            ExprKind::Closure(_) => {
+                self.closures += 1;
+                let text = self.render(nodes, span.start() as usize, node_end, index + 1);
+                self.closures -= 1;
+                text
+            }
+            ExprKind::Macro { path, .. } => {
+                let written = text_at(self.text, path.span());
+                let rest = &self.text[end_of(path.span())..node_end];
+                let rest = if self.aux_depth > 0 { self.with_aux_names(rest) } else { String::from(rest) };
+                if written == "log" { format!("println{rest}") } else { format!("{written}{rest}") }
+            }
+            ExprKind::Call { callee, arguments } => {
+                let name = String::from(text_at(self.text, callee.span()));
+                if self.is_panicked_query(name.as_str(), arguments.len()) {
+                    let process = self.process_index(nodes, arguments.element(0));
+                    return format!("::std::danger::model::has_panicked(&__dg_g.__dg_model, {process})");
+                }
+                if name.as_str() == "choose" && !self.program.defines("choose") {
+                    let rest = self.render(nodes, end_of(callee.span()), node_end, index + 1);
+                    return format!("::std::danger::choose{rest}");
+                }
+                if name.as_str() == "announce" && !self.program.defines("announce") {
+                    if !self.program.is_model || self.program.monitors.is_empty() || arguments.len() != 1 {
+                        return String::from("()");
+                    }
+                    let event = self.sub(nodes, arguments.element(0));
+                    let observe = format!("__DgObserve::__dg_observe({event}, __dg_aux)");
+                    return if self.aux_depth > 0 {
+                        observe
+                    } else {
+                        format!("__dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| {observe})")
+                    };
+                }
+                self.check_call(callee.span(), name.as_str());
+                let after = end_of(callee.span());
+                let open = match self.text[after..node_end].find('(') {
+                    Some(at) => after + at + 1,
+                    None => after,
+                };
+                let rest = self.render(nodes, open, node_end, index + 1);
+                let separator = if arguments.len() == 0 { "" } else { ", " };
+                format!("{name}(__dg_g{separator}{rest}")
+            }
+            ExprKind::AuxBlock(body) => {
+                if !self.program.is_model {
+                    return String::from("{}");
+                }
+                self.aux_depth += 1;
+                let block = self.block_text(nodes, body);
+                self.aux_depth -= 1;
+                format!("{{ __dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| {block}); }}")
+            }
+            ExprKind::AuxLet { pattern, ty, value } => {
+                if !self.program.is_model {
+                    return String::from("()");
+                }
+                let pattern = String::from(text_at(self.text, pattern.span()));
+                let ty = match ty {
+                    Some(ty) => format!(": {}", text_at(self.text, ty.span())),
+                    None => String::new(),
+                };
+                self.aux_depth += 1;
+                let value = self.sub(nodes, value);
+                self.aux_depth -= 1;
+                format!("let {pattern}{ty} = __dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| {value})")
+            }
+            ExprKind::Label(name) => match self.process {
+                Some(_) if self.program.is_model => format!(
+                    "__dg_g.__dg_model.positions()[__dg_me].store({}u64, ::std::sync::atomic::Ordering::Relaxed)",
+                    label_number(name.as_str())
+                ),
+                _ => format!("::std::danger::label(\"{}\")", name.as_str()),
+            },
+            ExprKind::Fence(_) => {
+                if !self.has_globals() {
+                    self.refuse(span, Refusal::OperationInFunction);
+                }
+                self.operation(format!("::std::sync::atomic::fence({})", ordering_path("SeqCst")))
+            }
+            ExprKind::Load { order, place, until } => {
+                let orders = self.orderings(order, 1, Refusal::LoadTwoOrderings);
+                let order = first_or_default(&orders, 0);
+                if order == "Release" || order == "AcqRel" {
+                    self.refuse(span, Refusal::LoadOrdering);
+                }
+                let place = self.operation_place(nodes, node, place);
+                let (binding, place) = self.bound_place(place);
+                let order = ordering_path(order);
+                let load = match until {
+                    None => self.operation(format!("{place}.load({order})")),
+                    Some(until) => self.load_until(nodes, until, place, order),
+                };
+                if binding.is_empty() { load } else { format!("{{ {binding}{load} }}") }
+            }
+            ExprKind::Update { word, order, change } => self.update(nodes, node, word, order, change),
+            ExprKind::Cas { word, order, place, expected, new } => {
+                let orders = self.orderings(order, 2, Refusal::CasThreeOrderings);
+                let success = first_or_default(&orders, 0);
+                let failure = if orders.len() > 1 { orders[1] } else { failure_for(success) };
+                if failure == "Release" || failure == "AcqRel" {
+                    self.refuse(span, Refusal::FailureOrdering);
+                }
+                let place = self.operation_place(nodes, node, place);
+                let (place_binding, place) = self.bound_place(place);
+                let expected = self.sub(nodes, expected);
+                let (expected_binding, expected) = self.bound_operand(expected);
+                let new = self.sub(nodes, new);
+                let (new_binding, new) = self.bound_operand(new);
+                let method = if word.as_str() == "cas_weak" { "compare_exchange_weak" } else { "compare_exchange" };
+                let cas = self.operation(format!(
+                    "{place}.{method}({expected}, {new}, {}, {})",
+                    ordering_path(success),
+                    ordering_path(failure)
+                ));
+                let bindings = format!("{place_binding}{expected_binding}{new_binding}");
+                if bindings.is_empty() { cas } else { format!("{{ {bindings}{cas} }}") }
+            }
+            ExprKind::Send { target, message } => {
+                if self.in_process(span).is_none() {
+                    return String::from("()");
+                }
+                if self.closures > 0 {
+                    self.refuse(span, Refusal::InClosure);
+                }
+                let target = self.target(nodes, target);
+                let message = self.sub(nodes, message);
+                format!(
+                    "{{ let (__dg_to, __dg_message) = __dg_addressed({target}, {message}); __dg_boxes.send(__dg_to, __dg_me, __dg_message); }}"
+                )
+            }
+            ExprKind::Start { name, index } => self.start(nodes, node, name, index),
+            ExprKind::Goto(state) => {
+                if !self.in_handler {
+                    self.refuse(state.span(), Refusal::GotoOutsideHandler);
+                    return String::from("()");
+                }
+                if self.closures > 0 {
+                    self.refuse(state.span(), Refusal::InClosure);
+                }
+                let mut position = None;
+                for (at, known) in self.states.iter().enumerate() {
+                    if known.as_str() == state.as_str() {
+                        position = Some(at);
+                    }
+                }
+                match position {
+                    Some(at) => format!("{{ __dg_state = {at}; __dg_entered = false; }}"),
+                    None => {
+                        self.refuse(state.span(), Refusal::UnknownState);
+                        String::from("()")
+                    }
+                }
+            }
+            ExprKind::Lock { guard, place, until, body } => self.lock(nodes, node, guard, place, until, body),
+            ExprKind::Choose { arms } => self.choose(nodes, node, arms),
+            ExprKind::Receive { arms } => self.receive(nodes, node, arms),
+            _ => String::from(text_at(self.text, span)),
+        }
+    }
+
+    fn load_until(&mut self, nodes: &[Expr<'_>], until: Expr<'_>, place: String, order: String) -> String {
+        if self.is_under_level() {
+            self.refuse(until.span(), Refusal::BlockedUnderLevel);
+        }
+        let ExprKind::Closure(closure) = until.kind() else {
+            self.refuse(until.span(), Refusal::UntilClosure);
+            return String::from("()");
+        };
+        let parameters = closure.parameters();
+        let name = match parameters.get(0) {
+            Some(Parameter::Pattern { pattern, .. }) if parameters.len() == 1 => {
+                String::from(text_at(self.text, pattern.span()))
+            }
+            _ => {
+                self.refuse(until.span(), Refusal::UntilClosure);
+                return String::from("()");
+            }
+        };
+        let condition = self.sub(nodes, closure.body());
+        let k = self.next();
+        if self.program.is_model {
+            format!(
+                "{{ loop {{ let {name} = {}; if {condition} {{ break {name}; }} let mut __dg_attempt_{k} = 64u32; ::std::danger::spin_wait(&mut __dg_attempt_{k}); }} }}",
+                self.operation(format!("{place}.load({order})"))
+            )
+        } else {
+            format!(
+                "{{ let mut __dg_attempt_{k} = 0u32; loop {{ let {name} = {}; if {condition} {{ break {name}; }} ::std::danger::spin_wait(&mut __dg_attempt_{k}); }} }}",
+                self.operation(format!("{place}.load({order})"))
+            )
+        }
+    }
+
+    fn update(
+        &mut self,
+        nodes: &[Expr<'_>],
+        node: Expr<'_>,
+        word: Ident<'_>,
+        order: List<'_, Ident<'_>>,
+        change: Expr<'_>,
+    ) -> String {
+        let orders = self.orderings(order, 1, Refusal::UpdateTwoOrderings);
+        let order = first_or_default(&orders, 0);
+        let ExprKind::Assign { op, place, value } = change.kind() else {
+            let refusal = if word.as_str() == "fetch" { Refusal::FetchOperator } else { Refusal::StoreOperator };
+            self.refuse(change.span(), refusal);
+            return String::from("()");
+        };
+        let place = self.operation_place(nodes, node, place);
+        let (place_binding, place) = self.bound_place(place);
+        let value = self.sub(nodes, value);
+        let (value_binding, value) = self.bound_operand(value);
+        let bindings = format!("{place_binding}{value_binding}");
+        let path = ordering_path(order);
+        let update = self.update_call(word, op, change, node, place, value, order, path);
+        if bindings.is_empty() { update } else { format!("{{ {bindings}{update} }}") }
+    }
+
+    fn update_call(
+        &mut self,
+        word: Ident<'_>,
+        op: Option<ArithmeticOp>,
+        change: Expr<'_>,
+        node: Expr<'_>,
+        place: String,
+        value: String,
+        order: &str,
+        path: String,
+    ) -> String {
+        match (word.as_str(), op) {
+            ("store", None) => {
+                if order == "Acquire" || order == "AcqRel" {
+                    self.refuse(node.span(), Refusal::StoreOrdering);
+                }
+                self.operation(format!("{place}.store({value}, {path})"))
+            }
+            ("swap", None) => self.operation(format!("{place}.swap({value}, {path})")),
+            ("fetch", Some(op)) => {
+                let (method, checked, sign) = match op {
+                    ArithmeticOp::Add => ("fetch_add", Some("checked_add"), "+"),
+                    ArithmeticOp::Sub => ("fetch_sub", Some("checked_sub"), "-"),
+                    ArithmeticOp::BitAnd => ("fetch_and", None, "&"),
+                    ArithmeticOp::BitOr => ("fetch_or", None, "|"),
+                    ArithmeticOp::BitXor => ("fetch_xor", None, "^"),
+                    _ => {
+                        self.refuse(change.span(), Refusal::FetchOperator);
+                        return String::from("()");
+                    }
+                };
+                match checked {
+                    Some(checked) => {
+                        let k = self.next();
+                        let fetch = self.operation(format!("{place}.{method}(__dg_value_{k}, {path})"));
+                        format!(
+                            "{{ let __dg_value_{k} = {value}; let __dg_previous_{k} = {fetch}; if cfg!(debug_assertions) {{ __dg_previous_{k}.{checked}(__dg_value_{k}).expect(\"fetch {sign}= overflowed\"); }} __dg_previous_{k} }}"
+                        )
+                    }
+                    None => self.operation(format!("{place}.{method}({value}, {path})")),
+                }
+            }
+            ("fetch", None) => {
+                self.refuse(change.span(), Refusal::FetchOperator);
+                String::from("()")
+            }
+            _ => {
+                self.refuse(change.span(), Refusal::StoreOperator);
+                String::from("()")
+            }
+        }
+    }
+
+    fn target(&mut self, nodes: &[Expr<'_>], target: Expr<'_>) -> String {
+        match target.kind() {
+            ExprKind::Index { operand, index } => {
+                if let Some(name) = single_name(operand)
+                    && let Some(process) = self.program.process_named(name.as_str())
+                    && process.index.is_some()
+                {
+                    let at = self.sub(nodes, index);
+                    return format!("__dg_pid_{}(({at}) as usize)", name.as_str());
+                }
+            }
+            ExprKind::Path(path) => {
+                if let Some(name) = path.as_ident()
+                    && let Some(process) = self.program.process_named(name.as_str())
+                    && process.index.is_none()
+                {
+                    return format!("__dg_pid_{}()", name.as_str());
+                }
+            }
+            _ => {}
+        }
+        self.sub(nodes, target)
+    }
+
+    fn start(&mut self, nodes: &[Expr<'_>], node: Expr<'_>, name: Ident<'_>, index: Option<Expr<'_>>) -> String {
+        if self.in_process(node.span()).is_none() {
+            return String::from("()");
+        }
+        let Some(process) = self.program.process_named(name.as_str()) else {
+            self.refuse(name.span(), Refusal::UnknownProcess);
+            return String::from("()");
+        };
+        if !process.is_dormant {
+            self.refuse(name.span(), Refusal::StartNotDormant);
+        }
+        let is_indexed = process.index.is_some();
+        let target = match index {
+            Some(index) if is_indexed => {
+                let at = self.sub(nodes, index);
+                format!("__dg_pid_{}(({at}) as usize)", name.as_str())
+            }
+            None if !is_indexed => format!("__dg_pid_{}()", name.as_str()),
+            _ => {
+                self.refuse(name.span(), Refusal::StartIndex);
+                return String::from("()");
+            }
+        };
+        format!("__dg_gates.open({target}.index(), \"{}\")", name.as_str())
+    }
+
+    fn lock(
+        &mut self,
+        nodes: &[Expr<'_>],
+        node: Expr<'_>,
+        guard: Ident<'_>,
+        place: Expr<'_>,
+        until: Option<Expr<'_>>,
+        body: Block<'_>,
+    ) -> String {
+        if !self.has_globals() {
+            self.refuse(node.span(), Refusal::OperationInFunction);
+            return String::from("()");
+        }
+        let found = match single_name(place) {
+            Some(name) => match self.program.shared_named(name.as_str()) {
+                Some(shared) => match &shared.kind {
+                    SharedKind::Mutex { inner } => Some((String::from(name.as_str()), inner.clone(), shared.level)),
+                    _ => None,
+                },
+                None => None,
+            },
+            None => None,
+        };
+        let Some((name, inner, level)) = found else {
+            self.refuse(place.span(), Refusal::NotAMutex);
+            return String::from("()");
+        };
+        match (level, self.innermost_level()) {
+            (None, Some(_)) => self.refuse(node.span(), Refusal::UnleveledUnderLevel),
+            (Some(own), Some(outer)) if own >= outer => self.refuse(node.span(), Refusal::UnorderedLevel),
+            _ => {}
+        }
+        if until.is_some() && self.is_under_level() {
+            self.refuse(node.span(), Refusal::BlockedUnderLevel);
+        }
+        self.levels.push(level);
+        let condition = match until {
+            Some(until) => self.sub(nodes, until),
+            None => String::from("true"),
+        };
+        let block = self.block_text(nodes, body);
+        self.levels.pop();
+        let root = self.root(name.as_str());
+        let k = self.next();
+        let guard = guard.as_str();
+        format!(
+            "{{ let mut __dg_held_{k} = ::std::danger::lock(&{root}, &__dg_g.__dg_released_{name}, |{guard}: &{inner}| {condition}); let {guard} = &mut *__dg_held_{k}; {block} }}"
+        )
+    }
+
+    fn choose(&mut self, nodes: &[Expr<'_>], node: Expr<'_>, arms: List<'_, syntax::Arm<'_>>) -> String {
+        let mut names: Vec<String> = Vec::new();
+        let mut bodies = Vec::new();
+        for index in 0..arms.len() {
+            let arm = arms.element(index);
+            let pattern = text_at(self.text, arm.pattern().span());
+            if !is_name(pattern) {
+                self.refuse(arm.pattern().span(), Refusal::ChooseName);
+            }
+            if let Some(guard) = arm.guard() {
+                self.refuse(guard.span(), Refusal::ChooseGuard);
+            }
+            for known in &names {
+                if known.as_str() == pattern {
+                    self.refuse(arm.pattern().span(), Refusal::ChooseRepeated);
+                }
+            }
+            names.push(String::from(pattern));
+            match arm.body().kind() {
+                ExprKind::Block { label: None, .. } => {
+                    let body = self.span_text(nodes, arm.body().span());
+                    bodies.push(body);
+                }
+                _ => self.refuse(arm.body().span(), Refusal::ChooseBody),
+            }
+        }
+        if names.len() < 2 {
+            self.refuse(node.span(), Refusal::ChooseTooFew);
+            return String::from("()");
+        }
+        let k = self.next();
+        let mut out = format!("{{ let __dg_choice_{k}: usize = ::std::danger::choose(0..{}); ", bodies.len());
+        for (at, body) in bodies.iter().enumerate() {
+            if at + 1 == bodies.len() {
+                out.push_str(body.as_str());
+            } else {
+                out.push_str(format!("if __dg_choice_{k} == {at} {body} else ").as_str());
+            }
+        }
+        out.push_str(" }");
+        out
+    }
+
+    fn receive(&mut self, nodes: &[Expr<'_>], node: Expr<'_>, members: List<'_, syntax::Member<'_>>) -> String {
+        let Some(process) = self.in_process(node.span()) else {
+            return String::from("()");
+        };
+        if self.closures > 0 {
+            self.refuse(node.span(), Refusal::InClosure);
+        }
+        if self.is_under_level() {
+            self.refuse(node.span(), Refusal::BlockedUnderLevel);
+        }
+        let mut arms = Vec::new();
+        let mut defers = Vec::new();
+        let mut timeout: Option<(Option<String>, String)> = None;
+        for index in 0..members.len() {
+            let member = members.element(index);
+            if timeout.is_some() {
+                self.refuse(member.span(), Refusal::ElseNotLast);
+            }
+            match member.kind() {
+                ItemKind::ReceiveArm { pattern, sender, guard, body } => {
+                    let guard = match guard {
+                        Some(guard) => Some(self.sub(nodes, guard)),
+                        None => None,
+                    };
+                    let body = self.block_text(nodes, body);
+                    arms.push(Arm {
+                        pattern: String::from(text_at(self.text, pattern.span())),
+                        sender: sender.map(|it| String::from(it.as_str())),
+                        guard,
+                        body,
+                    });
+                }
+                ItemKind::Defer { pattern } => defers.push(String::from(text_at(self.text, pattern.span()))),
+                ItemKind::ReceiveTimeout { delay, body } => {
+                    if timeout.is_some() {
+                        self.refuse(member.span(), Refusal::SecondElse);
+                    }
+                    let delay = match delay {
+                        Some(delay) => Some(self.sub(nodes, delay)),
+                        None => None,
+                    };
+                    let body = self.block_text(nodes, body);
+                    timeout = Some((delay, body));
+                }
+                _ => {}
+            }
+        }
+        let process = &self.program.processes[process];
+        if process.message.is_none() {
+            self.refuse(node.span(), Refusal::ReceiveNoMailbox);
+        }
+        receive(process, &arms, &defers, &timeout, self.program.is_model)
+    }
+}

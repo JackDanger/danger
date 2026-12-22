@@ -1,0 +1,242 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that a function receives, and how they get to its locals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use At
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.machine.specs.Sizes use width
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Base, Index, Operand as Word, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_graph.specs.Meaning use place_of
+from Rattle.o3_graph.types use Target
+from Rattle.o3_tracking.specs.Arguments use places_for, result_places
+from Rattle.o3_tracking.specs.Arriving use arrived_bytes
+use Rattle.o3_tracking.specs.Homes
+from Rattle.to_mid.specs.Internal.Calls use
+    AreFrom, HasFirstRow, IsListed, IsRow, ListsMore, direct_at, direct_result_at, in_so_many
+from Rattle.to_mid.specs.Internal.Code use Fragment, Nothing, Writes
+from Rattle.to_mid.specs.Internal.Moves use
+    AreDisjoint, CanRead, CanWrite, Joins, Moves, byte_of, is_part_of, pieces_from, start_of,
+    with_bytes
+from Rattle.to_mid.specs.Internal.Shared.Chains use is_open_in
+from Rattle.to_mid.specs.Internal.Slots use
+    IsInArea, IsSlot, register_of, scalar_of, setting, stays_in, types_of, width_for, words_in
+from Rattle.to_mid.specs.Internal.Temporaries use World, count
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_slot, covers_word
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Parameters as Parameters,
+    function-Lowering as Lowering, value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes
+from Rattle.x64_backend.specs.Meaning use passing_from
+from Rattle.x64_backend.types use signature-Passing as Written-Passing
+from Rattle.x64_refinement.specs.Convention use Passing, by_address, none_taken, not_passed
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use FunctionId
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub numbers : List Reg → List ℕ
+numbers = map λ (it : Reg). it.id
+
+abbrev pub IsPassedAs : Layouts → Ty → Passing → Type 0
+IsPassedAs layouts ty passing =
+    ((covers_slot layouts (ty_of ty) ≡ true) × (passing ≡ in_so_many (words_in layouts (ty_of ty))))
+    ⊎ ((shape : ShapeId) × ((answers_of layouts).shape ty ≡ Some shape)
+        × (passing ≡ direct_at layouts shape))
+
+abbrev pub IsReturnedAs : Layouts → Ty → Passing → Type 0
+IsReturnedAs layouts ty passing =
+    ((covers_slot layouts (ty_of ty) ≡ true) × (passing ≡ in_so_many (words_in layouts (ty_of ty))))
+    ⊎ ((shape : ShapeId) × ((answers_of layouts).shape ty ≡ Some shape)
+        × (passing ≡ direct_result_at layouts shape))
+
+abbrev pub IsShaped : Layouts → Ty → Type 0
+IsShaped layouts ty = (shape : ShapeId) × ((answers_of layouts).shape ty ≡ Some shape)
+
+-- One more argument, in these registers.
+pub record Adds (old new : Parameters) (passing : Passing) (registers : List Reg) : Type 0 where
+  pub lists : ListsMore old.slots new.slots old.locations new.locations passing
+  pub has_registers : new.registers ≡ old.registers ++ registers
+
+abbrev pub IsMadeFrom : (old new : Builder) → Passing → List Reg → (size : ℕ) → Value → Type 0
+IsMadeFrom old new not_passed _ size result =
+    (new ≡ old)
+    × (result ≡ record {
+      source = Source.Pieces (record { first = 0; len = 0 });
+      start = 0;
+      size = size;
+    })
+IsMadeFrom old new by_address registers size result =
+    (new ≡ old)
+    × (result ≡ record {
+      source = Source.Memory (record {
+        base = Base.Reg (get_or registers 0 (register_of 0));
+        index = Index.None;
+        disp = pos 0;
+      });
+      start = 0;
+      size = size;
+    })
+IsMadeFrom old new _ registers size result = Joins old new (map Word.Reg registers) size result
+
+pub record ReceivesValue (old new : Builder) (before after : Parameters) (passing : Passing)
+    (size : ℕ) (result : Value) : Type 0 where
+  pub registers : List Reg
+  pub middle : Builder
+  pub adds : Adds before after passing registers
+  pub has_count : length registers ≡ length (places_for passing none_taken)
+  pub are_next : AreFrom (count old) registers × (count middle ≡ count old + length registers)
+  pub takes : Writes old middle Nothing
+  pub makes : IsMadeFrom middle new passing registers size result
+
+mod _ (pass : Lowering) (local : ℕ) (ty : Ty) (home : Value) (passing : Passing)
+    (registers : List Reg) (world : World) (regs : Regs) where
+  abbrev pub words : List ℕ
+  words = map regs (numbers registers)
+
+  pub record CanReceive : Type 0 where
+    pub are_words : AreWords words
+    pub is_whole : (home.start ≡ 0) × IsInArea home
+    pub fits : ¬ (passing ≡ by_address) → home.size ≤ 8 * length registers
+    pub is_slot :
+        covers_slot pass.layouts.now (ty_of ty) ≡ true
+        → IsSlot local
+            (length (types_of pass))
+            (covers_word (ty_of ty))
+            home.size
+            (pieces_from world.pieces home)
+    pub has_width :
+        covers_word (ty_of ty) ≡ true → home.size ≡ bytes (width (width_for (scalar_of (ty_of ty))))
+    pub are_apart : Homes.AreApart (pieces_from world.pieces home)
+    pub are_early : (i : ℕ) (piece : Homes.Piece)
+        → get_elem? (pieces_from world.pieces home) i ≡ some piece
+        → piece.register < count pass.out
+    pub can_write :
+        (start : ℕ) → start_of world regs home ≡ some start → CanWrite world start home.size
+    pub can_read :
+        passing ≡ by_address
+        → CanRead world (get_or words 0 0) home.size
+          × AreBytes world.memory.at
+          × ((start : ℕ)
+              → start_of world regs home ≡ some start
+              → AreDisjoint (get_or words 0 0) start home.size home.size)
+
+  pub record HasReceived (new_regs : Regs) (new : Bytes) : Type 0 where
+    pub are_clean : Homes.AreClean (pieces_from world.pieces home) new_regs
+    pub each : (i found : ℕ)
+        → i < home.size
+        → byte_of (with_bytes world new) new_regs home i ≡ some found
+        → found ≡ arrived_bytes passing words world.memory.at i
+
+abbrev pub MovesHome :
+    (old new : Lowering) (local : ℕ) → Ty → (home : Value) → Passing → List Reg → Type 0
+MovesHome old new local ty home passing registers =
+    Moves old.out new.out (λ table register. is_part_of home table register || eqb register local)
+      (λ world regs it.
+        (start : ℕ) × (start_of world regs home ≡ some start)
+        × (in_range (range start home.size) it ≡ true))
+      (CanReceive old local ty home passing registers)
+      (HasReceived old local ty home passing registers)
+
+-- The local's own registers, or new ones.
+abbrev pub AreOwnOrNew : (old new : Lowering) (local : ℕ) → List Reg → Type 0
+AreOwnOrNew old new local registers =
+    ((total : ℕ) × (registers ≡ take total
+          [ register_of local, register_of (local + length (types_of old)) ]))
+    ⊎ (AreFrom (count old.out) registers × (count old.out + length registers ≤ count new.out))
+
+pub record Receives (old new : Lowering) (before after : Parameters) (local : ℕ) : Type 0 where
+  pub ty : Ty
+  pub home : Value
+  pub passing : Passing
+  pub registers : List Reg
+  pub has_type : get_elem? old.types local ≡ some ty
+  pub has_home : get_elem? old.homes local ≡ some home
+  pub is_passed : IsPassedAs old.layouts.now ty passing
+  pub adds : Adds before after passing registers
+  pub has_count : length registers ≡ length (places_for passing none_taken)
+  pub are_own_or_new : AreOwnOrNew old new local registers
+  pub keeps : (setting new ≡ setting old) × (new.out.depth ≡ old.out.depth)
+  pub moves : MovesHome old new local ty home passing registers
+
+-- An open local's register gets the argument's address.
+pub record Lends (old new : Lowering) (before after : Parameters) (local : ℕ) : Type 0 where
+  pub is_same : new ≡ old
+  pub exists : local < length old.types
+  pub adds : Adds before after by_address [ register_of local ]
+
+mod _ (is_lent : ℕ → Bool) where
+  abbrev pub ReceivesOrLends : (old new : Lowering) (before after : Parameters) (local : ℕ) → Type 0
+  ReceivesOrLends old new before after local =
+      ((is_lent local ≡ false) × Receives old new before after local)
+      ⊎ ((is_lent local ≡ true) × Lends old new before after local)
+
+  abbrev pub TakesFirst : (old : Lowering) (total : ℕ) (new : Lowering) → Parameters → Type 0
+  TakesFirst old zero new it = (new ≡ old) × IsListed it.slots it.locations [] × (it.registers ≡ [])
+  TakesFirst old (suc local) new it =
+      (middle : Lowering) × (before : Parameters) × TakesFirst old local middle before
+      × ReceivesOrLends middle new before it local
+
+abbrev pub ReceivesFirst : (old : Lowering) (total : ℕ) (new : Lowering) → Parameters → Type 0
+ReceivesFirst old = TakesFirst (stays_in old.homes) old
+
+-- A result that goes by address has one more register.
+pub data HasAddress (old new : Lowering) (passing : Passing)
+    : (locations : List At) (registers : List Reg) → Type 0 where
+  in_registers :
+      ¬ (passing ≡ by_address)
+      → new.result_address ≡ old.result_address
+      → HasAddress old new passing [] []
+  at_address : (register : Reg)
+      → passing ≡ by_address
+      → new.result_address ≡ Some register
+      → (register.id ≡ count old.out) × (register.id < count new.out)
+      → HasAddress old new passing [ At.Gpr 11 ] [ register ]
+
+pub record Declares (old new : Lowering) (id : FunctionId) (parameters : Parameters) (returns : Ty)
+    (result : List Reg) : Type 0 where
+  pub passing : Written-Passing
+  pub locations : List At
+  pub registers : List Reg
+  pub is_passed : IsReturnedAs old.layouts.now returns (passing_from passing)
+  pub has_shape : IsShaped old.layouts.now returns
+  pub has_address : HasAddress old new (passing_from passing) locations registers
+  pub has_registers : result ≡ parameters.registers ++ registers
+  pub keeps : new ≡ record old { out = new.out; result_address = new.result_address }
+  pub writes : Writes old.out new.out (HasFirstRow id (parameters.locations ++ locations) passing)
+
+abbrev pub HasSharedRows : (parameters results : List At) → Fragment
+HasSharedRows parameters results graph from to =
+    (from ≡ to) × IsRow graph 0 Target.Code parameters results
+
+-- A shared function's row has the descriptor last, and no symbol.
+pub record DeclaresShared (old new : Lowering) (before after : Parameters) (returns : Ty)
+    (pointer : Reg) : Type 0 where
+  pub passing : Written-Passing
+  pub locations : List At
+  pub registers : List Reg
+  pub results : List At
+  pub is_passed :
+      ((is_open_in old.layouts.now returns ≡ true) × (passing ≡ Written-Passing.Address))
+      ⊎ ((is_open_in old.layouts.now returns ≡ false)
+          × IsReturnedAs old.layouts.now returns (passing_from passing))
+  pub has_shape : (passing ≡ Written-Passing.Address) ⊎ IsShaped old.layouts.now returns
+  pub has_address : HasAddress old new (passing_from passing) locations registers
+  pub has_locations : after.locations ≡ (before.locations ++ locations) ++ [ At.Gpr 10 ]
+  pub has_registers : after.registers ≡ (before.registers ++ registers) ++ [ pointer ]
+  pub has_results : map place_of results ≡ result_places (passing_from passing)
+  pub keeps : new ≡ record old { out = new.out; result_address = new.result_address }
+  pub writes : Writes old.out new.out (HasSharedRows after.locations results)

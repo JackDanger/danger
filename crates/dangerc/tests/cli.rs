@@ -1,0 +1,2548 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn cli() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+    for k in [
+        "DANGER_HOME",
+        "DANGER_TOOLCHAIN",
+        "DANGER_BUILD_HOST",
+        "RATTLE",
+        "RATTLE_SOURCES",
+        "DANGER_FORK_ROOT",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+struct Project(PathBuf);
+impl Project {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("danger-cli-{label}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        // First-run fixtures must not discover a fast-loop compiler just
+        // because the developer bootstrapped Rattle in this checkout.
+        #[cfg(unix)]
+        {
+            let home = path.with_extension("runtime");
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            fs::create_dir_all(&home).unwrap();
+            for entry in ["Cargo.toml", "crates", "examples", "bench"] {
+                std::os::unix::fs::symlink(root.join(entry), home.join(entry)).unwrap();
+            }
+        }
+        Self(path)
+    }
+    fn file(&self, name: &str, contents: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    fn cmd(&self) -> Command {
+        let mut c = cli();
+        #[cfg(unix)]
+        {
+            c.env("DANGER_HOME", self.0.with_extension("runtime"));
+            // Isolate HOME so tests expecting no Rattle toolchain do not pick up
+            // a user-installed ~/.danger/toolchain, while keeping Cargo/Rustup working.
+            if let Some(real_home) = std::env::var_os("HOME") {
+                let real = PathBuf::from(real_home);
+                if std::env::var_os("CARGO_HOME").is_none() {
+                    c.env("CARGO_HOME", real.join(".cargo"));
+                }
+                if std::env::var_os("RUSTUP_HOME").is_none() {
+                    c.env("RUSTUP_HOME", real.join(".rustup"));
+                }
+            }
+            c.env("HOME", &self.0);
+        }
+        c.current_dir(&self.0)
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
+            .env("DANGER_TARGET_DIR", self.0.join("cache"))
+            .env("CARGO_NET_OFFLINE", "true");
+        c
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+        #[cfg(unix)]
+        let _ = fs::remove_dir_all(self.0.with_extension("runtime"));
+    }
+}
+fn stdout(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn error(out: Output) -> String {
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8(out.stderr).unwrap()
+}
+#[test]
+fn every_help_page_works_without_a_project_or_toolchain() {
+    let p = Project::new("help");
+    for command in [
+        "run",
+        "check",
+        "test",
+        "emit",
+        "new",
+        "init",
+        "cargo",
+        "build",
+        "demo",
+        "example",
+        "doctor",
+        "completions",
+    ] {
+        let help = stdout(
+            p.cmd()
+                .env("PATH", "")
+                .env("DANGER_HOME", "missing")
+                .args(["help", command])
+                .output()
+                .unwrap(),
+        );
+        assert!(help.contains(&format!("Usage: danger {command}")), "{help}");
+        assert_eq!(help, stdout(p.run(&[command, "-h"])));
+        assert_eq!(help, stdout(p.run(&[command, "--help"])));
+    }
+    let msg = error(p.run(&["buidl"]));
+    assert!(msg.contains("danger build") && msg.lines().count() < 3);
+    assert!(stdout(p.run(&["help", "backends"])).contains("RATTLE_SOURCES"));
+    assert!(!p.0.join("target").exists());
+}
+
+#[test]
+fn welcome_finds_the_project_without_executing_tools() {
+    let p = Project::new("welcome");
+    let welcome = || stdout(p.cmd().env("PATH", "").output().unwrap());
+    assert!(welcome().contains("danger run FILE.rs"));
+    p.file("src/main.rt", "fn main() {}");
+    assert!(welcome().contains("Rattle project"));
+    p.file("Cargo.toml", APP);
+    assert!(welcome().contains("Cargo project"));
+    assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
+}
+
+#[test]
+fn doctor_explains_optional_tools_and_does_not_connect_or_echo_commands() {
+    let p = Project::new("doctor");
+    let out = stdout(
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "echo private-token; exit 1")
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        out.contains("\"ok\":true")
+            && out.contains("DANGER_BUILD_HOST")
+            && !out.contains("private-token"),
+        "{out}"
+    );
+    let out = p
+        .cmd()
+        .env("DANGER_TOOLCHAIN", "missing")
+        .args(["doctor", "--backend", "llvm", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("\"ok\":false"));
+    let out = p.cmd().env("PATH", "").arg("doctor").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("rustup.rs"));
+    assert!(!p.0.join("cache").exists());
+}
+
+#[test]
+fn examples_are_the_actual_demo_source_and_never_clobber_files() {
+    let p = Project::new("example");
+    let listing = stdout(p.run(&["example"]));
+    assert!(listing.contains("peterson") && listing.contains("counter"));
+    let source = stdout(p.run(&["demo", "--source"]));
+    assert_eq!(
+        source,
+        include_str!("../../../bench/agent/counter/counter.dg")
+    );
+    assert_eq!(source, stdout(p.run(&["example", "counter.dg"])));
+    let path = stdout(p.run(&["example", "counter", "--path"]));
+    assert_eq!(fs::read_to_string(Path::new(path.trim())).unwrap(), source);
+    let save = ["example", "counter", "-o", "my model.dg"];
+    stdout(p.run(&save));
+    assert_eq!(fs::read_to_string(p.0.join("my model.dg")).unwrap(), source);
+    p.file("my model.dg", "keep");
+    assert!(error(p.run(&save)).contains("already exists"));
+    assert_eq!(fs::read_to_string(p.0.join("my model.dg")).unwrap(), "keep");
+    assert!(error(p.run(&["example", "../Cargo.toml"])).contains("unknown example"));
+}
+
+const APP: &str = "[package]\nname='tiny-app'\nversion='0.1.0'\nedition='2021'\n";
+const RUST: &str = r#"
+fn main() { println!("{}", std::env::args().skip(1).collect::<Vec<_>>().join("|")); }
+#[test] fn small_test() { assert_eq!(1+1,2); }
+#[test] fn other_case() {}
+"#;
+
+#[test]
+fn rust_commands_preserve_cargo_flags_filters_arguments_and_paths() {
+    let p = Project::new("cargo");
+    p.file("Cargo.toml", "[workspace]\nmembers=['app']\nresolver='2'\n");
+    p.file("app/Cargo.toml", APP);
+    p.file("app/src/main.rs", RUST);
+    stdout(p.run(&["check", "--workspace", "--offline", "--all-targets"]));
+    let run = stdout(p.run(&[
+        "run",
+        "--backend=rustc",
+        "-q",
+        "-p",
+        "tiny-app",
+        "--",
+        "--help",
+        "--backend",
+        "rattle",
+    ]));
+    assert_eq!(run.trim(), "--help|--backend|rattle");
+    let test = stdout(p.run(&[
+        "test",
+        "--manifest-path",
+        "app/Cargo.toml",
+        "small_test",
+        "--",
+        "--nocapture",
+    ]));
+    assert!(
+        test.contains("small_test") && !test.contains("other_case"),
+        "{test}"
+    );
+    let test = stdout(p.run(&["test", "--quiet", "app", "--", "--list"]));
+    assert!(
+        test.contains("small_test") && test.contains("other_case"),
+        "{test}"
+    );
+    let tool = format!("bin/renamed{}", std::env::consts::EXE_SUFFIX);
+    let file = stdout(p.run(&["build", "--package=tiny-app", "--output", &tool]));
+    assert!(p.0.join(file.trim()).is_file());
+    assert!(p.0.join(&tool).is_file());
+    let missing = error(p.run(&["build", "--backend=llvm", "-p", "tiny-a"]));
+    assert!(missing.contains("tiny-app"), "{missing}");
+    let direct = stdout(p.run(&["run", "app", "--target-cpu=native", "--", "--help"]));
+    assert_eq!(direct.trim(), "--help");
+    assert!(!p.0.join("app/target/danger-cargo").exists());
+    assert!(!p.0.join("cache").exists());
+}
+
+#[test]
+fn rust_files_work_standalone_and_diagnostics_keep_the_source_name() {
+    let p = Project::new("standalone");
+    p.file("1 small.rs", RUST);
+    let checked = p.run(&["check", "--edition=2024", "1 small.rs"]);
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("Type check passed"));
+    stdout(checked);
+    let name = format!("my-app{}", std::env::consts::EXE_SUFFIX);
+    let run = stdout(p.run(&[
+        "run",
+        "--edition",
+        "2021",
+        "-o",
+        &name,
+        "1 small.rs",
+        "--",
+        "--help",
+        "two words",
+    ]));
+    assert_eq!(run.trim(), "--help|two words");
+    let tests = stdout(p.run(&["test", "1 small.rs", "--", "small_test", "--exact"]));
+    assert!(
+        tests.contains("1 passed") && tests.contains("1 filtered out"),
+        "{tests}"
+    );
+    p.file("lib.rs", "pub fn f() -> u32 { 12 }");
+    stdout(p.run(&["check", "--lib", "lib.rs"]));
+    stdout(p.run(&["check", "lib.rs"]));
+    p.file("broken.rs", "fn main() { let n: usize = true; }");
+    let err = error(p.run(&["check", "broken.rs"]));
+    assert!(
+        err.contains("broken.rs") && err.contains("mismatched types"),
+        "{err}"
+    );
+    let usage = error(p.run(&["check", "1 small.rs", "--fine"]));
+    assert!(usage.contains("--explorer mir"), "{usage}");
+    let raw = error(p.run(&["check", "--explorer=mir", "1 small.rs"]));
+    assert!(raw.contains("Rattle") && raw.contains("doctor"), "{raw}");
+    assert!(!p.0.join("Cargo.toml").exists());
+}
+
+#[test]
+fn discovers_the_nearest_rattle_project_even_inside_a_rust_workspace() {
+    let p = Project::new("rattle");
+    p.file("Cargo.toml", "[workspace]\nmembers=[]\n");
+    p.file("rattle/src/main.rt", "fn main() {}");
+    for cmd in ["build", "run", "check"] {
+        let err = error(
+            p.cmd()
+                .current_dir(p.0.join("rattle/src"))
+                .arg(cmd)
+                .output()
+                .unwrap(),
+        );
+        assert!(err.contains("Rattle") && err.contains("doctor"), "{err}");
+    }
+    assert!(error(p.run(&["test", "rattle"])).contains("danger check"));
+    assert!(!p.0.join("Cargo.lock").exists());
+}
+
+#[test]
+fn distinguishes_models_from_rust_compatible_dg_and_handles_missing_modules() {
+    let p = Project::new("mixed");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/data.dg",
+        r#"// expect [racy] => pass;
+pub fn model() { let _ = "proc worker {"; }
+struct Foo { spec: bool }
+"#,
+    );
+    stdout(p.run(&["check"]));
+    stdout(p.run(&["test", "small_test"]));
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let err = error(p.run(&["check", "--variant", "typo"]));
+    assert!(err.contains("typo") && err.contains("racy"), "{err}");
+    let err = error(p.run(&["test", "--module=absent"]));
+    assert!(err.contains("model") && !err.contains("data"), "{err}");
+    let err = error(p.run(&["check", "--module", "model", "--explorer", "mir"]));
+    assert!(err.contains("Rattle") && err.contains("doctor"), "{err}");
+    stdout(p.run(&["check", "--cargo"]));
+    stdout(p.run(&["check", "--locked", "--offline", "-j", "2"]));
+    stdout(p.run(&["check", "--all-targets", "--manifest-path=Cargo.toml"]));
+    let test = stdout(p.run(&["test", "small_test"]));
+    assert!(test.contains("small_test") && !test.contains("other_case"));
+    let list = stdout(p.run(&["test", "--", "--list"]));
+    assert!(list.contains("small_test") && list.contains("other_case"));
+    for args in [
+        ["check", "--locked", "--module=model"],
+        ["check", "--module=model", "--locked"],
+    ] {
+        assert!(error(p.run(&args)).contains("Rattle"));
+    }
+    assert!(error(p.run(&["check", "--backend=rustc"])).contains("--explorer"));
+    assert!(stdout(p.run(&["check"])).contains("RESULT: PASS"));
+    stdout(p.run(&["test", "--cargo", "--", "--list"]));
+    assert!(!p.0.join("target/danger-cargo").exists());
+}
+
+#[test]
+fn reject_contradictory_or_ignored_options_before_compiling() {
+    let p = Project::new("errors");
+    p.file(
+        "input.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    for (args, hint) in [
+        (
+            vec!["build", "input.dg", "--output", "input.dg"],
+            "overwrite",
+        ),
+        (
+            vec!["build", "input.dg", "--unproved", "--verdict"],
+            "either",
+        ),
+        (vec!["test", "input.dg", "--variant=racy"], "danger check"),
+        (vec!["check", "input.dg", "--backend", "llvm"], "--explorer"),
+        (vec!["check", "input.dg", "--max-states=0"], "positive"),
+        (vec!["check", "input.dg", "--max-states", "-5"], "positive"),
+        (vec!["check", "input.dg", "--module=x"], "Cargo.toml"),
+        (
+            vec!["check", "input.dg", "--spec=Missing"],
+            "no `spec Missing`",
+        ),
+        (vec!["build", "input.dg", "--quick"], "danger test"),
+        (
+            vec![
+                "build",
+                "input.dg",
+                "--backend",
+                "llvm",
+                "--backend",
+                "rattle",
+            ],
+            "once",
+        ),
+        (vec!["build", "input.dg", "--bin", "oops"], "Cargo.toml"),
+        (vec!["build", "input.dg", "--no-liveness"], "model checking"),
+    ] {
+        let err = error(p.run(&args));
+        assert!(err.contains(hint), "{args:?}: {err}");
+    }
+    assert_eq!(
+        fs::read_to_string(p.0.join("input.dg")).unwrap(),
+        include_str!("../../../bench/agent/counter/counter.dg")
+    );
+    assert!(!p.0.join("cache").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_cargo_preserves_non_utf8_and_the_double_dash_boundary() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("bytes");
+    p.file("Cargo.toml", APP);
+    p.file("cargo", "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 19\n");
+    fs::set_permissions(p.0.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let result = p
+        .cmd()
+        .env("PATH", &p.0)
+        .args(["run", "--backend=rustc", "--target-dir"])
+        .arg(bytes)
+        .args(["--", "--backend", "llvm", "--help"])
+        .arg(bytes)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(19));
+    assert_eq!(
+        result.stdout,
+        b"run\n--target-dir\na\xffb\n--\n--backend\nllvm\n--help\na\xffb\n"
+    );
+}
+
+#[test]
+fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
+    let p = Project::new("verdicts");
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("my counter.dg", counter);
+    let human = p.run(&["test", "my counter.dg", "--verbose"]);
+    let log = String::from_utf8_lossy(&human.stderr);
+    assert_eq!(log.matches("checker build").count(), 2, "{log}");
+    let text = stdout(human);
+    assert!(
+        text.contains("4 matched, 0 failed") && text.contains("violates nothing_lost"),
+        "{text}"
+    );
+    for line in text.lines().skip(1) {
+        assert!(line.len() < 90, "{line}");
+    }
+    let json = stdout(p.run(&["test", "--json", "my counter.dg"]));
+    assert_eq!(json.lines().count(), 1);
+    assert_eq!(json.matches("\"matched\":true").count(), 4, "{json}");
+    assert!(json.contains("\"complete\":true"), "{json}");
+    assert_eq!(json.matches("\"outcome\":\"fail\"").count(), 2);
+    assert!(!json.contains("\"states\":null"), "{json}");
+    assert!(json.contains("\"passed\":4,\"failed\":0"));
+    let failed = p.run(&["check", "my counter.dg", "--variant=racy", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let data = String::from_utf8(failed.stdout).unwrap();
+    assert_eq!(data.lines().count(), 1);
+    assert!(
+        data.contains("\"outcome\":\"fail\"")
+            && data.contains("Counterexample")
+            && data.contains("violates nothing_lost"),
+        "{data}"
+    );
+    let incomplete = p.run(&["check", "my counter.dg", "--max-states=1", "--json"]);
+    assert_eq!(incomplete.status.code(), Some(2));
+    let data = String::from_utf8(incomplete.stdout).unwrap();
+    assert!(
+        data.contains("\"outcome\":\"incomplete\"")
+            && data.contains("\"verdict\":null")
+            && data.contains("\"states\":1,"),
+        "{data}"
+    );
+    let exact = stdout(p.run(&["check", "my counter.dg", "--max-states=35", "--json"]));
+    assert!(exact.contains("\"states\":35,") && exact.contains("\"outcome\":\"pass\""), "{exact}");
+    let short = p.run(&["check", "my counter.dg", "--max-states=34", "--json"]);
+    assert_eq!(short.status.code(), Some(2));
+    assert!(String::from_utf8(short.stdout).unwrap().contains("\"states\":34,"));
+    #[cfg(target_pointer_width = "64")]
+    stdout(p.run(&["check", "my counter.dg", "--max-states=4294967297"]));
+    let bad = p.run(&["test", "my counter.dg", "--max-states=1", "--json"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8(bad.stdout)
+        .unwrap()
+        .contains("\"failed\":4"));
+    p.file("slow.dg", &counter.replace("expect ", "#[slow]\nexpect "));
+    let skipped = stdout(p.run(&["test", "slow.dg", "--quick", "--json"]));
+    assert!(
+        skipped.contains("\"passed\":0,\"failed\":0,\"skipped\":2"),
+        "{skipped}"
+    );
+}
+
+#[test]
+fn weak_atomic_checks_describe_the_schedules_they_explore() {
+    let p = Project::new("weak");
+    p.file(
+        "weak.dg",
+        "shared x: u64 = 0;\nproc p { store@relaxed x = 1; }\nexpect [] => pass;\n",
+    );
+    let output = stdout(p.run(&["test", "weak.dg"]));
+    assert!(
+        output.contains("sequentially consistent schedules"),
+        "{output}"
+    );
+    assert!(output.contains("races involving weaker atomic orderings"));
+    let help = stdout(p.run(&["build", "--help"]));
+    assert!(help.contains("no whole-program verdict"));
+}
+
+#[test]
+fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
+    let p = Project::new("deferred");
+    p.file(
+        "unwinds.dg",
+        include_str!("../../../examples/unwind_linear.dg"),
+    );
+    let notice = error(p.run(&["check", "unwinds.dg", "--variant", "no_ticket"]));
+    assert!(notice.contains("No verdict was produced"), "{notice}");
+    assert!(notice.contains("danger check unwinds.dg --explorer mir --variant no_ticket"), "{notice}");
+    assert!(stdout(p.run(&["example"])).contains("experimental"));
+    let out = stdout(p.run(&["test", "unwinds.dg"]));
+    assert!(
+        out.contains("deferred") && out.contains("danger test unwinds.dg --explorer mir"),
+        "{out}"
+    );
+    let json = stdout(p.run(&["test", "--json", "unwinds.dg"]));
+    assert!(
+        json.contains("\"passed\":0") && !json.contains("\"deferred\":0"),
+        "{json}"
+    );
+}
+
+#[test]
+fn like_named_sources_have_independent_generated_crates_and_executables() {
+    let p = Project::new("parallel");
+    for (name, n) in [("one", 21), ("two", 42)] {
+        p.file(
+            &format!("{name}/main.rs"),
+            &format!("fn main() {{ println!(\"{n}\"); }}"),
+        );
+        p.file(
+            &format!("{name}/model.dg"),
+            include_str!("../../../bench/agent/counter/counter.dg"),
+        );
+    }
+    let one = stdout(p.run(&["build", "one/main.rs"]));
+    let two = stdout(p.run(&["build", "two/main.rs"]));
+    assert_ne!(one, two);
+    assert_eq!(
+        stdout(Command::new(one.trim()).output().unwrap()).trim(),
+        "21"
+    );
+    assert_eq!(
+        stdout(Command::new(two.trim()).output().unwrap()).trim(),
+        "42"
+    );
+    let first = stdout(p.run(&["emit", "one/model.dg"]));
+    let second = stdout(p.run(&["emit", "two/model.dg"]));
+    assert_ne!(first, second);
+    assert!(Path::new(first.trim()).join("model.rs").exists());
+    assert!(Path::new(second.trim()).join("model.rs").exists());
+    let mut cmd = p.cmd();
+    let output = cmd
+        .env("DANGER_TARGET_DIR", "my cache")
+        .args(["emit", "one/model.dg"])
+        .output()
+        .unwrap();
+    assert!(Path::new(stdout(output).trim())
+        .join("src/check.rs")
+        .is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn probes_require_opt_in_and_never_echo_startup_output() {
+    let p = Project::new("probe");
+    let remote = r#"cat > probe-input; echo secret-from-shell; echo private-data >&2; printf 'danger-probe ready\ndanger-probe explorer\n'"#;
+    let mut cmd = p.cmd();
+    cmd.env("DANGER_BUILD_HOST", remote).arg("doctor");
+    let plain = stdout(cmd.output().unwrap());
+    assert!(plain.contains("not probed") && !p.0.join("probe-input").exists());
+    let result = cmd.args(["--json", "--probe"]).output().unwrap();
+    assert!(result.stderr.is_empty());
+    let json = stdout(result);
+    assert!(!json.contains("secret-from-shell") && !json.contains("private-data"));
+    assert!(json.contains("MIR explorer"));
+    assert!(!fs::read_to_string(p.0.join("probe-input"))
+        .unwrap()
+        .contains("tar -C"));
+    let result = cmd.args(["--backend", "llvm"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("MIR_LLVM"));
+}
+
+#[cfg(unix)]
+#[test]
+fn selected_rust_edition_reaches_every_build_and_exploration_path() {
+    let p = Project::new("editions");
+    p.file("hello.rs", "fn main() {}");
+    for (args, expected) in [
+        (&["build", "--backend=rattle"][..], "--edition 2024"),
+        (&["build", "--backend=rattle-o3"], "--edition 2024"),
+        (&["build", "--backend=llvm", "--verdict"], "--edition 2024"),
+        (&["run", "--backend=rattle", "--on-host"], "--edition 2024"),
+        (&["check", "--explorer=mir"], "hello/2024"),
+    ] {
+        let result = p
+            .cmd()
+            .env("DANGER_BUILD_HOST", "cat > script; exit 19")
+            .args(args)
+            .args(["hello.rs", "--edition=2024"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let script = fs::read_to_string(p.0.join("script"))
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&result.stderr)));
+        assert!(script.contains(expected), "{args:?}: {expected} missing");
+        fs::remove_file(p.0.join("script")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_execution_quotes_argv_and_never_implicitly_runs_or_downloads_junk() {
+    let p = Project::new("on-host");
+    p.file("app.rt", "fn main() {}");
+    let mut cmd = p.cmd();
+    cmd.env("DANGER_BUILD_HOST", r#"cat > script; exit 19"#)
+        .args([
+            "run",
+            "app.rt",
+            "--on-host",
+            "--",
+            "--help",
+            "two words",
+            "a'b",
+            "$(touch unwanted)",
+        ]);
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(19));
+    let shell = fs::read_to_string(p.0.join("script")).unwrap();
+    assert!(shell.contains("'--help' 'two words' 'a'\"'\"'b' '$(touch unwanted)' </dev/null"));
+    assert!(!shell.contains("cat \"$dir/app\""));
+    let bad = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", "cat >/dev/null; printf banner")
+        .args(["build", "app.rt", "--output", "artifact"])
+        .output()
+        .unwrap();
+    assert!(error(bad).contains("Linux executable"));
+    assert!(!p.0.join("artifact").exists());
+    assert!(error(p.run(&["run", "app.rt", "-o", "download", "--on-host"])).contains("--output"));
+    p.file("app.rs", RUST);
+    assert!(error(p.run(&["run", "app.rs", "--on-host"])).contains("--backend rattle"));
+}
+
+#[test]
+fn list_models_without_a_compiler_host_or_cache() {
+    let p = Project::new("plan");
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("my counter.dg", counter);
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("src/model.dg", counter);
+    let plan = |args: &[&str]| {
+        stdout(
+            p.cmd()
+                .env("PATH", "")
+                .env("DANGER_BUILD_HOST", "exit 97")
+                .args(["test", "--list"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let human = plan(&["my counter.dg"]);
+    assert!(human.contains("danger check 'my counter.dg' --fine --variant racy"));
+    assert!(human.contains("4 planned") && human.contains("No checks were run"));
+    let json = plan(&["--json", "--module", "model", "--fine", "--max-states=3"]);
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains("\"planned\":2") && !json.contains("\"passed\""),
+        "{json}"
+    );
+    assert!(json.contains(r#""--explorer","mir","--fine","--module","model","--variant","racy","--","--max-states","3""#), "{json}");
+    assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
+    for args in [["--fine"].as_slice(), &["--", "--fine"]] {
+        let attempted = p
+            .cmd()
+            .args(["test", "my counter.dg"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(error(attempted).contains("both atomicity modes"));
+    }
+}
+
+#[test]
+fn json_errors_remain_machine_readable_before_the_checker_starts() {
+    let p = Project::new("json-error");
+    p.file("broken.dg", "unknown item;");
+    for args in [
+        vec!["check", "missing.dg", "--json"],
+        vec!["test", "--json", "broken.dg"],
+        vec!["check", "broken.dg", "--json", "--max-states=0"],
+        vec!["doctor", "--json", "--backend=missing"],
+    ] {
+        let result = p.run(&args);
+        assert_eq!(result.status.code(), Some(2));
+        let json = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(json.lines().count(), 1);
+        assert!(
+            json.contains("\"outcome\":\"error\"")
+                && json.contains("\"verdict\":null")
+                && json.contains("\"error\":"),
+            "{json}"
+        );
+    }
+    let program_args = p.run(&["run", "missing.rs", "--", "--json"]);
+    assert!(program_args.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mixed_suite_prepares_each_module_once_and_isolates_variants() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("batch");
+    p.file("Cargo.toml", APP);
+    p.file("build.rs", "fn main() {}");
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> "$calls"
+exec "$real_cargo" "$@"
+"#,
+    );
+    fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Exercise the real session on a local Bash shell, replacing only
+    // the final invocation of cargo-check.sh with deterministic output.
+    p.file(
+        "host",
+        r#"#!/bin/bash
+echo connected >> connections
+export DANGER_BUILD_DIR="$PWD/build"
+cat > "$capture"
+bash() {
+  [[ $1 == "$dir/cargo-check.sh" && ! -e $dir/out ]] || return 2
+  mkdir -p "$dir/out"
+  echo "danger-mir-v1 0 0 0 0 0" >&2
+  if grep -q '/racy' "$dir/options.txt"; then
+    echo 'INVARIANT VIOLATED: `nothing_lost`'
+    echo 'RESULT: FAIL, 20 states'
+    return 1
+  fi
+  echo 'RESULT: PASS, 10 states'
+}
+source "$capture"
+"#,
+    );
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let result = p
+        .cmd()
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("real_cargo", env!("CARGO"))
+        .env("calls", p.0.join("calls"))
+        .env("capture", p.0.join("capture"))
+        .env("DANGER_BUILD_HOST", "bash host")
+        .args(["test", "--json"])
+        .output()
+        .unwrap();
+    let json = stdout(result);
+    assert!(json.contains("\"passed\":2,\"failed\":0"), "{json}");
+    assert_eq!(
+        fs::read_to_string(p.0.join("connections")).unwrap(),
+        "connected\n"
+    );
+    let script = fs::read_to_string(p.0.join("capture")).unwrap();
+    assert_eq!(script.matches("tar -C \"$dir\" -xzf").count(), 1);
+    assert_eq!(fs::read_dir(p.0.join("build")).unwrap().count(), 0);
+    let calls = fs::read_to_string(p.0.join("calls")).unwrap();
+    assert!(!calls.lines().any(|s| s == "vendor"), "{calls}");
+    for task in ["metadata", "check"] {
+        assert_eq!(calls.lines().filter(|s| *s == task).count(), 1, "{calls}");
+    }
+}
+
+#[test]
+fn self_contained_cargo_models_can_be_checked_without_rattle_or_a_crate_build() {
+    let p = Project::new("standalone-models");
+    p.file("Cargo.toml", APP);
+    p.file(
+        "src/main.rs",
+        "compile_error!(\"must not build the crate\");",
+    );
+    p.file(
+        "src/infra/count.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let local = |args: &[&str]| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "exit 98")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let plan = stdout(local(&["test", "--explorer=local", "--json", "--list"]));
+    assert!(plan.contains(r#""--explorer","local","--module","infra::count""#));
+    let json = stdout(local(&["test", "--explorer=local", "--json"]));
+    assert!(
+        json.contains("\"passed\":4,\"failed\":0") && json.contains("infra::count"),
+        "{json}"
+    );
+    let result = local(&[
+        "check",
+        "--explorer",
+        "local",
+        "--module",
+        "infra::count",
+        "--variant",
+        "racy",
+        "--json",
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("violates nothing_lost"));
+    assert!(
+        error(local(&["test", "--explorer=local", "--features=abc"])).contains("Cargo targets")
+    );
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("cache/danger-cargo").exists());
+}
+
+#[test]
+fn completions_are_static_and_cover_each_backend_and_explorer() {
+    let p = Project::new("shell");
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let script = stdout(
+            p.cmd()
+                .env("PATH", "")
+                .args(["completions", shell])
+                .output()
+                .unwrap(),
+        );
+        for word in [
+            "doctor",
+            "example",
+            "counter",
+            "rattle-o3",
+            "llvm",
+            "local",
+            "mir",
+            "backend",
+            "max-states",
+        ] {
+            assert!(script.contains(word), "{shell} missing {word}");
+        }
+        for marker in ["@COMMANDS@", "@FLAGS@", "@VALUES@", "@ARGS@"] {
+            assert!(!script.contains(marker));
+        }
+    }
+    assert!(error(p.run(&["completions", "nope"])).contains("bash"));
+}
+
+#[test]
+fn native_slot_transfers_zero_and_the_largest_encodable_byte() {
+    let p = Project::new("single-slot");
+    p.file(
+        "bytes.dg",
+        r#"
+        param LIMIT: u8 = 255;
+        model { LIMIT = 3; }
+        shared valid: bool = false;
+        shared byte: u8 = 0;
+        proc reader {
+            let mut sum: u64 = 0;
+            for expected in 0..LIMIT {
+                loop { let set = load valid; if set { break; } }
+                let got = load byte;
+                aux { assert!(got == expected); }
+                sum += got as u64;
+                store valid = false;
+            }
+            log!("sum {sum}");
+        }
+        proc writer {
+            for x in 0..LIMIT {
+                loop { let set = load valid; if !set { break; } }
+                store byte = x;
+                store valid = true;
+            }
+        }
+        expect [] => pass;
+        "#,
+    );
+    let dir = stdout(p.run(&["emit", "bytes.dg"]));
+    let source = fs::read_to_string(p.0.join(dir.trim()).join("bytes.rs")).unwrap();
+    assert!(source.contains("__dg_word"));
+    let normal = stdout(p.run(&["run", "bytes.dg"]));
+    let packed = stdout(p.run(&["run", "bytes.dg", "--release"]));
+    assert_eq!(normal.trim(), "sum 32385");
+    assert_eq!(packed, normal);
+}
+
+#[test]
+fn rattle_projects_start_without_a_toolchain_and_doctor_knows_what_is_missing() {
+    let p = Project::new("new-rt");
+    stdout(
+        p.cmd()
+            .env("PATH", "")
+            .args(["new", "my app", "--rattle"])
+            .output()
+            .unwrap(),
+    );
+    let entry = p.0.join("my app/src/main.rt");
+    assert!(fs::read_to_string(&entry).unwrap().contains("fn main()"));
+    let check = p
+        .cmd()
+        .current_dir(p.0.join("my app"))
+        .env("PATH", "")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    let result = String::from_utf8(check.stdout).unwrap();
+    assert!(
+        result.contains(r#""name":"Rattle","status":"error""#),
+        "{result}"
+    );
+    assert!(result.contains(r#""name":"cargo","status":"optional""#));
+    fs::write(&entry, "my changes").unwrap();
+    assert!(error(p.run(&["new", "--rattle", "my app"])).contains("already exists"));
+    assert!(error(p.run(&["init", "--rattle", "my app"])).contains("cannot create"));
+    assert_eq!(fs::read_to_string(entry).unwrap(), "my changes");
+    p.file("Cargo.toml", APP);
+    assert!(error(p.run(&["init", "--rattle"])).contains("Rust project"));
+    assert!(!p.0.join("src/main.rt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcuts_keep_cargo_arguments_and_custom_subcommands_are_explicit() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("forward");
+    p.file("Cargo.toml", APP);
+    for name in ["cargo", "rustup"] {
+        p.file(name, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+        fs::set_permissions(p.0.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| stdout(p.cmd().env("PATH", &p.0).args(args).output().unwrap());
+    for (short, command) in [("b", "build"), ("c", "check"), ("t", "test"), ("r", "run")] {
+        assert_eq!(
+            run(&[short, "--offline"]),
+            format!("{command}\n--offline\n")
+        );
+        assert_eq!(run(&[short, "--help"]), run(&[command, "--help"]));
+    }
+    assert_eq!(run(&["cargo", "build", "--help"]), "build\n--help\n");
+    assert_eq!(
+        run(&["cargo", "custom", "--backend", "--", "--help"]),
+        "custom\n--backend\n--\n--help\n"
+    );
+    assert!(error(p.run(&["custom"])).contains("unknown command"));
+    assert_eq!(
+        run(&["clippy", "--", "-D", "warnings"]),
+        "clippy\n--\n-D\nwarnings\n"
+    );
+    assert_eq!(run(&["new", "--lib", "a b"]), "new\n--lib\na b\n");
+    assert_eq!(run(&["+stable", "b", "--help"]), run(&["build", "--help"]));
+    let forwarded = run(&["+stable", "run", "--", "--help"]);
+    assert!(forwarded.starts_with("run\nstable\n") && forwarded.ends_with("\nrun\n--\n--help\n"));
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+#[test]
+fn doctor_finds_a_compiler_linked_from_a_checkout_on_path_without_running_it() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let p = Project::new("path-rattle");
+    p.file("src/main.rt", "fn main() {}");
+    p.file("rt/library/core/src/lib.rt", "");
+    p.file("rt/build/rattle", "#!/bin/sh\necho called > unexpected\n");
+    fs::set_permissions(
+        p.0.join("rt/build/rattle"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink(p.0.join("rt/build/rattle"), p.0.join("rattle")).unwrap();
+    let report = stdout(p.cmd().env("PATH", &p.0).arg("doctor").output().unwrap());
+    assert!(
+        report.contains("configured") && report.contains("build/rattle"),
+        "{report}"
+    );
+    assert!(!p.0.join("unexpected").exists());
+}
+
+#[test]
+fn mixed_cargo_hints_only_after_a_failed_human_build() {
+    let p = Project::new("mixed-build-hints");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/queue.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let built = p.run(&["build", "--offline"]);
+    assert!(built.status.success());
+    assert!(!String::from_utf8_lossy(&built.stderr).contains("Danger fork"));
+    p.file("src/main.rs", "mod queue;\nfn main() {}\n");
+    for args in [
+        &["build"][..],
+        &["run", "--offline"],
+        &["build", "--manifest-path", "Cargo.toml"],
+    ] {
+        let result = p.run(args);
+        let e = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(101), "{e}");
+        assert!(
+            e.contains("E0583") && e.contains("queue.dg") && e.contains("--backend rattle"),
+            "{e}"
+        );
+    }
+    for opt in ["--cargo", "--message-format=json", "--quiet"] {
+        let result = p.run(&["build", opt]);
+        assert_eq!(result.status.code(), Some(101));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("Danger fork"));
+    }
+}
+
+#[test]
+fn failed_standalone_compiles_explain_cargo_dependencies_only_in_a_package() {
+    let p = Project::new("standalone-cargo");
+    p.file("a package/Cargo.toml", APP);
+    p.file("a package/src/main.rs", "fn main() { missing::f() }");
+    let msg = error(p.run(&["run", "a package/src/main.rs"]));
+    assert!(
+        msg.contains("missing") && msg.contains("`danger run`") && msg.contains("Cargo.toml"),
+        "{msg}"
+    );
+    assert!(!p.0.join("a package/Cargo.lock").exists());
+    p.file("src/main.rs", "fn main() { missing::f() }");
+    assert!(!error(p.run(&["check", "src/main.rs"])).contains("Cargo dependencies"));
+}
+
+#[test]
+fn rattle_next_steps_match_the_machine_and_do_not_contact_the_host() {
+    let p = Project::new("rt-next");
+    let cmd = |args: &[&str], runner: &str| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "exit 29")
+            .env("DANGER_RUNNER", runner)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let creation = cmd(&["init", "--rattle"], "");
+    let msg = String::from_utf8(creation.stderr).unwrap();
+    assert!(creation.status.success(), "{msg}");
+    let remote = !cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    for output in [msg, stdout(cmd(&[], "")), stdout(cmd(&["doctor"], ""))] {
+        assert_eq!(output.contains("danger run --on-host"), remote, "{output}");
+        assert!(output.contains("danger run"));
+    }
+    assert!(!stdout(cmd(&["doctor"], "wrapper")).contains("--on-host"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rattle_projects_can_share_a_tracked_main_without_following_other_links() {
+    use std::os::unix::fs::symlink;
+
+    let p = Project::new("linked-entry");
+    p.file("app/src/worker.rt", "pub fn work() {}");
+    p.file("shared/main.rt", "mod worker; fn main() { worker::work() }");
+    p.file("shared/worker.rt", "private");
+    let link = p.0.join("app/src/main.rt");
+    symlink("../../shared/main.rt", &link).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&p.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run = || {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "cat > script; exit 19")
+            .args(["run", "app", "--on-host"])
+            .output()
+            .unwrap()
+    };
+
+    git(&["init", "-q"]);
+    git(&["add", "--", "app/src/main.rt"]);
+    assert!(error(run()).contains("symlink"));
+    assert!(!p.0.join("script").exists());
+
+    git(&["add", "--", "shared/main.rt"]);
+    let result = run();
+    assert_eq!(
+        result.status.code(),
+        Some(19),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let script = fs::read_to_string(p.0.join("script")).unwrap();
+    assert!(script.contains("base64 -d > \"$dir/crate/src/main.rt\""));
+    assert!(script.contains("tar -C \"$dir/crate\""));
+    assert!(!script.contains("/shared/"));
+    fs::remove_file(p.0.join("script")).unwrap();
+    fs::remove_file(&link).unwrap();
+    let another = Project::new("outside");
+    another.file("private.rt", "fn main() {}");
+    symlink(another.0.join("private.rt"), &link).unwrap();
+    assert!(error(run()).contains("symlink"));
+    assert!(!p.0.join("script").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_rust_target_never_runs_build_scripts_with_host_cfgs() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("cross-build-script");
+    p.file("Cargo.toml", APP);
+    p.file("build.rs", "fn main() {}");
+    p.file("src/main.rs", RUST);
+    p.file(
+        "tools/rustc",
+        r#"#!/bin/sh
+case "$*" in
+  -vV) echo 'host: x86_64-unknown-linux-gnu' ;;
+  '--print target-libdir --target '*) echo "$PWD/missing-libdir" ;;
+  *) PATH=${PATH#*:} exec rustc "$@" ;;
+esac
+"#,
+    );
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+if [ "$1" = check ]; then
+  echo "$*" > checked
+  echo "missing core for target" >&2
+  exit 101
+fi
+PATH=${PATH#*:} exec "$real_cargo" "$@"
+"#,
+    );
+    for tool in ["tools/rustc", "tools/cargo"] {
+        fs::set_permissions(p.0.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let result = p
+        .cmd()
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("real_cargo", env!("CARGO"))
+        .env("DANGER_BUILD_HOST", "cat > sent")
+        .args([
+            "build",
+            "--backend=llvm",
+            "--target=aarch64",
+            "--offline",
+            "--unproved",
+        ])
+        .output()
+        .unwrap();
+    let report = error(result);
+    assert!(
+        report.contains("rustup target add aarch64-unknown-linux-gnu")
+            && report.contains("missing core for target"),
+        "{report}"
+    );
+    let args = fs::read_to_string(p.0.join("checked")).unwrap();
+    assert!(
+        args.contains("--target aarch64-unknown-linux-gnu"),
+        "{args}"
+    );
+    assert!(args.contains("--offline") && !p.0.join("sent").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn alternative_cargo_builds_obey_lock_and_feature_options_without_vendoring() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("cargo-policy");
+    p.file("Cargo.toml", &format!("{APP}\n[features]\nextra=[]\n"));
+    p.file("build.rs", "fn main() {}");
+    p.file(
+        "src/main.rs",
+        "#[cfg(not(feature=\"extra\"))]\ncompile_error!(\"missing extra\");\nfn main() {}",
+    );
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$trace"
+exec "$real_cargo" "$@"
+"#,
+    );
+    fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let run = |options: &[&str]| {
+        p.cmd()
+            .env("PATH", std::env::join_paths(&paths).unwrap())
+            .env("real_cargo", env!("CARGO"))
+            .env("trace", p.0.join("trace"))
+            .env("DANGER_BUILD_HOST", "cat >/dev/null; echo ready > sent")
+            .args(["run", "--backend=rattle", "--on-host", "--all-features"])
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let fail = error(run(&["--frozen"]));
+    assert!(
+        fail.contains("--locked") && fail.contains("Cargo.lock"),
+        "{fail}"
+    );
+    assert!(!p.0.join("sent").exists() && !p.0.join("Cargo.lock").exists());
+    stdout(run(&["--offline"]));
+    let lock = fs::read(p.0.join("Cargo.lock")).unwrap();
+    fs::remove_file(p.0.join("trace")).unwrap();
+    stdout(run(&["--frozen"]));
+    assert_eq!(fs::read(p.0.join("Cargo.lock")).unwrap(), lock);
+    let calls = fs::read_to_string(p.0.join("trace")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    for line in calls.lines() {
+        assert!(
+            line.starts_with("metadata ") || line.starts_with("check "),
+            "{line}"
+        );
+        for flag in ["--locked", "--offline", "--all-features"] {
+            assert_eq!(
+                line.split_whitespace().filter(|v| *v == flag).count(),
+                1,
+                "{line}"
+            );
+        }
+    }
+    assert!(p.0.join("sent").exists());
+    fs::remove_file(p.0.join("build.rs")).unwrap();
+    fs::remove_file(p.0.join("trace")).unwrap();
+    stdout(run(&["--frozen"]));
+    let calls = fs::read_to_string(p.0.join("trace")).unwrap();
+    assert!(calls.starts_with("metadata ") && calls.lines().count() == 1, "{calls}");
+}
+
+#[test]
+fn model_plans_retain_dependency_options_and_pure_rust_errors_offer_cargo_actions() {
+    let p = Project::new("replay-policy");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    assert!(error(p.run(&["check", "--json", "--message-format=json"]))
+        .contains("--message-format=json"));
+    assert!(error(p.run(&["test", "--list"])).contains("danger test -- --list"));
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let result = stdout(p.run(&["test", "--list", "--json", "--frozen", "--all-features"]));
+    for flag in ["--locked", "--offline", "--all-features"] {
+        assert!(result.contains(flag), "{result}");
+    }
+    assert!(!p.0.join("Cargo.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_crates_do_not_hide_real_dependency_and_build_script_errors() {
+    let p = Project::new("mixed-failures");
+    p.file(
+        "Cargo.toml",
+        &format!("{APP}\n[dependencies]\nother={{path='other'}}\n"),
+    );
+    p.file("other/Cargo.toml", &APP.replace("tiny-app", "other"));
+    p.file(
+        "other/src/lib.rs",
+        "pub fn answer() { missing_dependency_function(); }",
+    );
+    // rustc cannot load this .dg module. Rattle can, once its inputs are ready.
+    p.file("src/main.rs", "mod model; fn main() {}");
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let run = || {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "cat >/dev/null; echo ready > sent")
+            .args(["run", "--backend=rattle", "--on-host", "--offline"])
+            .output()
+            .unwrap()
+    };
+    let msg = error(run());
+    assert!(
+        msg.contains("E0425") && msg.contains("missing_dependency_function"),
+        "{msg}"
+    );
+    assert!(!p.0.join("sent").exists());
+    p.file("other/src/lib.rs", "pub fn answer() {}");
+    p.file("build.rs", "fn main() { missing_build_function(); }");
+    let msg = error(run());
+    assert!(
+        msg.contains("E0425") && msg.contains("missing_build_function"),
+        "{msg}"
+    );
+    assert!(!p.0.join("sent").exists());
+    p.file("build.rs", "fn main() { panic!(\"bad generator\"); }");
+    let msg = error(run());
+    assert!(msg.contains("bad generator"), "{msg}");
+    assert!(!p.0.join("sent").exists());
+    p.file("build.rs", "fn main() {}");
+    stdout(run());
+    assert!(p.0.join("sent").exists());
+}
+
+#[test]
+fn cargo_positional_run_preserves_help_flags_and_literal_separators() {
+    let p = Project::new("positional");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    let expected = "first|two words|--|--help|--backend|invalid";
+    for prefix in [
+        &["run", "--quiet"][..],
+        &["r", "--bin", "tiny-app", "--offline"],
+        &["run", "--manifest-path=Cargo.toml", "--offline"],
+        &["run", "Cargo.toml", "--quiet"],
+        &["run", "--edition", "2021", "src/main.rs"],
+    ] {
+        let args = [
+            prefix,
+            &["first", "two words", "--", "--help", "--backend", "invalid"],
+        ]
+        .concat();
+        assert_eq!(stdout(p.run(&args)).trim(), expected, "{prefix:?}");
+    }
+    assert_eq!(
+        stdout(p.run(&["run", "--quiet", "--", "input.rs", "--help"])).trim(),
+        "input.rs|--help"
+    );
+    assert_eq!(
+        stdout(p.run(&["run", "--cargo", "--quiet", "input.rs", "--help"])).trim(),
+        "input.rs|--help"
+    );
+    assert!(error(p.run(&["run", "missing.rs"])).contains("cannot find"));
+    assert!(stdout(p.run(&["run", "src/main.rs", "--help"])).contains("Usage: danger run"));
+}
+
+#[test]
+fn standalone_libraries_produce_linkable_rlibs() {
+    let p = Project::new("lib");
+    let code = "pub fn answer() -> u32 { 42 }";
+    p.file("lib.rs", code);
+    let default = stdout(p.run(&["build", "lib.rs", "--release"]));
+    let lib = Path::new(default.trim());
+    assert!(lib.is_file() && lib.extension().unwrap() == "rlib");
+    p.file("helpers.rs", code);
+    let path = stdout(p.run(&[
+        "build",
+        "--lib",
+        "helpers.rs",
+        "--output",
+        "libhelpers.rlib",
+    ]));
+    assert_eq!(path.trim(), "libhelpers.rlib");
+    p.file("client.rs", "fn main(){println!(\"{}\",helpers::answer())}");
+    let exe = format!("client{}", std::env::consts::EXE_SUFFIX);
+    let out = Command::new("rustc")
+        .current_dir(&p.0)
+        .args([
+            "--edition=2021",
+            "client.rs",
+            "--extern",
+            "helpers=libhelpers.rlib",
+            "-o",
+            &exe,
+        ])
+        .output()
+        .unwrap();
+    stdout(out);
+    assert_eq!(
+        stdout(Command::new(p.0.join(exe)).output().unwrap()).trim(),
+        "42"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn program_help_does_not_skip_the_chosen_rustup_toolchain() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("toolchain-main");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("tools/rustup", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    fs::set_permissions(p.0.join("tools/rustup"), fs::Permissions::from_mode(0o755)).unwrap();
+    let argv = stdout(
+        p.cmd()
+            .env("PATH", p.0.join("tools"))
+            .args(["+my-toolchain", "run", "serve", "--help"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        argv.starts_with("run\nmy-toolchain\n") && argv.ends_with("\nrun\n--\nserve\n--help\n"),
+        "{argv}"
+    );
+}
+
+#[test]
+fn rattle_libraries_are_discovered_and_never_run_as_programs() {
+    let p = Project::new("rattle-lib");
+    let start = p
+        .cmd()
+        .env("PATH", "")
+        .args(["new", "--rattle", "--lib", "math"])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "{start:?}");
+    let guide = String::from_utf8(start.stderr).unwrap();
+    assert!(
+        guide.contains("danger check --lib") && !guide.contains("danger run"),
+        "{guide}"
+    );
+    assert!(p.0.join("math/src/lib.rt").is_file());
+    p.file("math/src/lib.rt", "pub fn twice(x: u32) -> u32 { x + x }");
+    assert!(error(p.run(&["init", "math", "--rattle", "--lib"])).contains("cannot create"));
+    assert!(fs::read_to_string(p.0.join("math/src/lib.rt"))
+        .unwrap()
+        .contains("twice"));
+    let welcome = stdout(p.cmd().current_dir(p.0.join("math/src")).output().unwrap());
+    assert!(
+        welcome.contains("Rattle library") && !welcome.contains("danger run"),
+        "{welcome}"
+    );
+    assert!(error(p.run(&["run", "math"])).contains("no executable"));
+    for args in [
+        &["check", "math", "--explorer", "mir"][..],
+        &["check", "math", "--fine"],
+        &["check", "math/src/lib.rt", "--max-states", "1"],
+    ] {
+        assert!(error(p.run(args)).contains("main function"));
+    }
+    assert!(error(p.run(&["build", "math", "-o", "bin"])).contains("do not link"));
+    assert!(error(p.run(&["new", "--rattle", "--bin", "--lib", "other"])).contains("choose one"));
+    assert!(!p.0.join("other").exists());
+    p.file("app/src/main.rt", "fn main() {}");
+    assert!(error(p.run(&["check", "--lib", "app"])).contains("no library"));
+    p.file("rust/src/lib.rs", "pub fn rust() {}");
+    assert!(error(p.run(&["init", "--rattle", "--lib", "rust"])).contains("Rust project"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rattle_library_checks_select_the_right_source_and_require_confirmation() {
+    let p = Project::new("rattle-lib-select");
+    p.file("Cargo.toml", APP);
+    p.file("app/src/main.rt", "fn main() {}");
+    p.file("app/src/lib.rt", "pub fn a() -> u8 { 1 }");
+    p.file("helper.rs", "pub fn a() -> u8 { 1 }");
+    let script = p.0.join("script");
+    let check = |args: &[&str]| {
+        let message = stdout(
+            p.cmd()
+                .env("SCRIPT", &script)
+                .env(
+                    "DANGER_BUILD_HOST",
+                    r#"cat > "$SCRIPT"; printf 'compiled\n'"#,
+                )
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+        assert!(message.contains("No executable linked"), "{message}");
+        let staged = fs::read_to_string(&script).unwrap();
+        let line = staged
+            .lines()
+            .find(|s| s.starts_with("bash \"$dir/rattle-"))
+            .unwrap();
+        assert!(line.contains(" --lib "), "{line}");
+        (message, line.to_string())
+    };
+    for args in [
+        &["check", "app", "--lib"][..],
+        &["build", "--lib", "app"],
+        &["build", "app/src/lib.rt"],
+    ] {
+        let (msg, line) = check(args);
+        assert!(
+            msg.contains(if args[0] == "check" {
+                "Type check passed"
+            } else {
+                "compiled without proofs"
+            }),
+            "{msg}"
+        );
+        assert!(
+            line.contains("src/lib.rt") && line.contains("rattle-build.sh"),
+            "{line}"
+        );
+    }
+    let (msg, line) = check(&["build", "app", "--verdict", "--lib"]);
+    assert!(line.contains("rattle-verdict.sh") && msg.contains("crate proofs checked"));
+    let (_, line) = check(&[
+        "build",
+        "--backend",
+        "rattle",
+        "--lib",
+        "helper.rs",
+        "--edition",
+        "2024",
+    ]);
+    assert!(
+        line.contains("--edition 2024") && line.contains("helper.rs"),
+        "{line}"
+    );
+    let denied = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", "cat >/dev/null; echo unexpected")
+        .args(["build", "app", "--lib"])
+        .output()
+        .unwrap();
+    assert!(error(denied).contains("did not confirm"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mir_state_limit_preserves_the_trace_and_suggests_a_retry() {
+    let p = Project::new("mir-state-limit");
+    p.file("main.rt", "fn main() {}");
+    let run = |json: bool| {
+        let mut cmd = p.cmd();
+        cmd.env(
+            "DANGER_BUILD_HOST",
+            r#"cat >/dev/null
+echo 'exploring schedules' >&2
+echo 'stopped after 200001 states; the newest is reached by'
+echo 'RESULT: INCOMPLETE, 200001 states, 556822 transitions'
+exit 1"#,
+        )
+        .args(["check", "main.rt"]);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.output().unwrap()
+    };
+    let human = run(false);
+    assert_eq!(human.status.code(), Some(1));
+    let trace = String::from_utf8(human.stdout).unwrap();
+    assert_eq!(trace.matches("RESULT: INCOMPLETE").count(), 1, "{trace}");
+    let message = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        message.contains("exploring schedules") && message.contains("--max-states 262144"),
+        "{message}"
+    );
+    let json = run(true);
+    assert_eq!(json.status.code(), Some(1));
+    let report = String::from_utf8(json.stdout).unwrap();
+    assert_eq!(report.lines().count(), 1);
+    assert!(
+        report.contains(r#""outcome":"incomplete","verdict":null"#) && !report.contains("262144"),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_diagnostics_use_the_local_path_without_disclosing_it_to_the_host() {
+    let p = Project::new("diagnostic-private");
+    p.file("my work/odd name.rt", "fn main() {}");
+    let shell = r#"cat > request; printf 'error: bad type\n --> /tmp/odd_name-rattle-x86_64.aA19bb/odd_name.rt:1:5\n' >&2; exit 1"#;
+    let failure = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", shell)
+        .args(["build", "my work/odd name.rt"])
+        .output()
+        .unwrap();
+    let msg = error(failure);
+    assert!(msg.contains(" --> my work/odd name.rt:1:5"), "{msg}");
+    assert!(!msg.contains("/tmp/odd_name-rattle-"), "{msg}");
+    let sent = fs::read_to_string(p.0.join("request")).unwrap();
+    assert!(!sent.contains("diagnostic-private"));
+    assert!(!sent.contains("my work/"));
+    let shell = r#"cat >/dev/null; printf 'error: bad type\n --> /tmp/explore-odd_name.aAbb65/odd_name.rt:2:5\n' >&2; exit 2"#;
+    let result = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", shell)
+        .args(["check", "my work/odd name.rt", "--json"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("my work/odd name.rt:2:5"), "{json}");
+    assert!(!json.contains("/tmp/explore-"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_rattle_entries_keep_their_role_and_root_from_inside_src() {
+    use std::os::unix::fs::symlink;
+    let p = Project::new("linked-src");
+    p.file("math/src/worker.rt", "pub fn work() {}");
+    p.file(
+        "shared/impl.rt",
+        "mod worker; pub fn f() { worker::work() }",
+    );
+    p.file("shared/start.rt", "fn main() {}");
+    let src = p.0.join("math/src");
+    symlink("../../shared/impl.rt", src.join("lib.rt")).unwrap();
+    symlink("../../shared/start.rt", src.join("main.rt")).unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&p.0)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let call = |args: &[&str]| {
+        p.cmd()
+            .current_dir(&src)
+            .env("DANGER_BUILD_HOST", "cat > script; printf 'compiled\\n'")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "--", "math/src"]);
+    assert!(error(call(&["c", "lib.rt"])).contains("symlink"));
+    assert!(error(call(&["b", "main.rt"])).contains("symlink"));
+    assert!(!src.join("script").exists());
+    git(&["add", "--", "shared/impl.rt", "shared/start.rt"]);
+    for input in ["lib.rt", "./lib.rt"] {
+        let result = stdout(call(&["c", input]));
+        assert!(result.contains("Type check passed"), "{result}");
+        let script = fs::read_to_string(src.join("script")).unwrap();
+        assert!(script.contains("base64 -d > \"$dir/crate/src/lib.rt\""));
+        assert!(script.contains("tar -C \"$dir/crate\""));
+        assert!(script.contains("math-rattle-x86_64."));
+        assert!(!script.contains("impl.rt"));
+    }
+    assert!(error(call(&["b", "./main.rt"])).contains("Linux executable"));
+    let script = fs::read_to_string(src.join("script")).unwrap();
+    assert!(script.contains("base64 -d > \"$dir/crate/src/main.rt\""));
+}
+
+#[test]
+fn standalone_rust_json_separates_type_checks_from_model_verdicts() {
+    let p = Project::new("rust-check-json");
+    p.file("lib.rs", "pub fn calc() -> u8 { 21 * 2 }");
+    p.file("invalid.rs", "fn main() { let x: usize = false; }");
+    let ok = stdout(p.run(&["check", "--json", "lib.rs"]));
+    assert_eq!(ok.lines().count(), 1);
+    for field in [
+        r#""kind":"type_check""#,
+        r#""library":true"#,
+        r#""outcome":"type_checked""#,
+        r#""verdict":null"#,
+        r#""states":null"#,
+        r#""exit_code":0"#,
+    ] {
+        assert!(ok.contains(field), "{ok}");
+    }
+    let bad = p.run(&["c", "invalid.rs", "--json"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let json = String::from_utf8(bad.stdout).unwrap();
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains("invalid.rs:1:") && json.contains("E0308"),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""outcome":"error""#) && json.contains(r#""verdict":null"#),
+        "{json}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn library_type_check_json_needs_a_real_receipt_and_retains_diagnostics() {
+    let p = Project::new("rt-check-json");
+    p.file("math/src/lib.rt", "pub fn calc() {}");
+    let call = |shell: &str| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", shell)
+            .args(["c", "math", "--lib", "--json"])
+            .output()
+            .unwrap()
+    };
+    let ok = stdout(call("cat >/dev/null; echo compiled"));
+    for field in [
+        r#""compiler":"rattle""#,
+        r#""outcome":"type_checked""#,
+        r#""verdict":null"#,
+        r#""stdout":"""#,
+    ] {
+        assert!(ok.contains(field), "{ok}");
+    }
+    let broken = call("cat >/dev/null; echo other");
+    assert_eq!(broken.status.code(), Some(2));
+    assert!(String::from_utf8(broken.stdout)
+        .unwrap()
+        .contains("did not confirm"));
+    let bad = call("cat >/dev/null; echo ' --> /tmp/math-rattle-x86_64.5BcaDE/crate/src/lib.rt:1:8' >&2; exit 17");
+    assert_eq!(bad.status.code(), Some(2));
+    let json = String::from_utf8(bad.stdout).unwrap();
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains("math/src/lib.rt:1:8") && json.contains(r#""outcome":"error""#),
+        "{json}"
+    );
+}
+
+#[test]
+fn check_and_test_discover_models_in_the_selected_workspace_member() {
+    let p = Project::new("workspace-discovery");
+    p.file(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','plain']\nresolver='2'\n",
+    );
+    p.file("app/Cargo.toml", APP);
+    p.file("app/src/main.rs", RUST);
+    p.file(
+        "app/src/counter.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    p.file("plain/Cargo.toml", &APP.replace("tiny-app", "plain"));
+    p.file("plain/src/main.rs", RUST);
+    for args in [
+        vec!["check", "-p", "tiny-app"],
+        vec!["test", "--package=tiny-app"],
+        vec!["c", "-ptiny-app"],
+    ] {
+        let out = p
+            .cmd()
+            .env("DANGER_TOOLCHAIN", p.0.join("missing"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(error(out).contains("DANGER_TOOLCHAIN"));
+    }
+    let listed = stdout(p.run(&["test", "-ptiny-app", "--list", "--json"]));
+    assert!(
+        listed.contains("counter") && listed.contains(r#""planned":"#),
+        "{listed}"
+    );
+    assert!(!p.0.join("target").exists() && !p.0.join("Cargo.lock").exists());
+    stdout(p.run(&["check", "-p", "plain"]));
+    stdout(p.run(&["check", "--cargo", "-p", "tiny-app"]));
+    stdout(p.run(&["check", "-p", "tiny-app", "-p", "plain"]));
+    stdout(p.run(&["check", "-p", "tiny-app", "--offline"]));
+    assert!(stdout(p.run(&["test", "-p", "tiny-app", "small_test"])).contains("small_test"));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_rattle_deps_stage_only_declared_modules_in_order_and_never_fallback_on_proofs() {
+    let p = Project::new("rattle-deps");
+    p.file("MODULE.bazel", "");
+    p.file(
+        "app/BUILD.bazel",
+        r#"rattle_library(name = "math", deps = ["//common", "//library/std"])"#,
+    );
+    p.file("app/src/lib.rt", "pub fn f() -> u8 { common::answer() }");
+    p.file("common/BUILD.bazel", "rattle_library(name = \"common\")");
+    p.file(
+        "common/src/lib.rt",
+        "mod more; pub fn answer() -> u8 { more::value() }",
+    );
+    p.file("common/src/more.rt", "pub fn value() -> u8 { 42 }");
+    p.file("common/src/private.rt", "do not stage");
+    p.file("common/src/unrelated.txt", "do not stage");
+    let capture = "cat > script; echo compiled";
+    let run = |args: &[&str]| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", capture)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["build", "app", "--rattle-deps", "--verdict"],
+        vec!["build", "--rattle-deps", "app", "-r"],
+    ] {
+        assert!(error(run(&args)).contains("--unproved"));
+        assert!(!p.0.join("script").exists());
+    }
+    let res = stdout(run(&["check", "--rattle-deps", "app", "--json"]));
+    assert!(
+        res.contains(r#""outcome":"type_checked""#) && res.contains(r#""verdict":null"#),
+        "{res}"
+    );
+    let script = fs::read_to_string(p.0.join("script")).unwrap();
+    assert!(!script.contains("rattle-deps-") && script.contains("cargo-math.XXXXXX"));
+    let archive = script
+        .lines()
+        .skip_while(|s| !s.contains("base64 -d > \"$dir/crates.tar.gz\""))
+        .skip(1)
+        .take_while(|s| *s != "__DANGER_END_OF_TEXT__")
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Decode the submitted payload as data. Never execute a received script.
+    let decode = if cfg!(target_os = "macos") {
+        "base64 -D"
+    } else {
+        "base64 -d"
+    };
+    p.file("payload", &format!("{archive}\n"));
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "mkdir sent && {decode} < payload | tar -xzf - -C sent"
+        ))
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    stdout(output);
+    let sent = p.0.join("sent");
+    assert_eq!(
+        fs::read_to_string(sent.join("crates.tsv")).unwrap(),
+        "common\tunits/common/src/lib.rt\t-\nmath\tunits/math/src/lib.rt\tcommon\n"
+    );
+    assert!(sent.join("units/common/src/more.rt").is_file());
+    assert!(
+        !sent.join("units/common/src/private.rt").exists()
+            && !sent.join("units/common/src/unrelated.txt").exists()
+    );
+    assert!(!sent.join("units/common/BUILD.bazel").exists());
+    assert!(!p.0.join("app/target").exists());
+    assert_eq!(
+        fs::read_dir(p.0.join("cache/danger-build/stage"))
+            .unwrap()
+            .count(),
+        0
+    );
+    fs::remove_file(p.0.join("script")).unwrap();
+    p.file(
+        "common/BUILD.bazel",
+        "rattle_library(name = \"common\", deps = select({}))",
+    );
+    assert!(error(run(&["check", "app", "--rattle-deps"])).contains("literal"));
+    assert!(!p.0.join("script").exists());
+    p.file("common/BUILD.bazel", "rattle_library(name = \"common\")");
+    fs::remove_file(p.0.join("common/src/more.rt")).unwrap();
+    std::os::unix::fs::symlink("private.rt", p.0.join("common/src/more.rt")).unwrap();
+    assert!(error(run(&["check", "app", "--rattle-deps"])).contains("symlink"));
+    assert!(!p.0.join("script").exists());
+    assert_eq!(
+        fs::read_dir(p.0.join("cache/danger-build/stage"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn rattle_deps_require_a_rattle_crate() {
+    let p = Project::new("rattle-deps-help");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("src/lib.rt", "pub fn value() {}");
+    for cmd in ["build", "run", "check"] {
+        assert!(stdout(p.run(&[cmd, "--help"])).contains("--rattle-deps"));
+        assert!(error(p.run(&[cmd, "--rattle-deps", "src/main.rs"])).contains("Rattle project"));
+    }
+    assert!(error(p.run(&["build", "--rattle-deps"])).contains("Rattle project"));
+    assert!(error(p.run(&["check", "--rattle-deps", "src/lib.rt"])).contains("BUILD.bazel"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_dependencies_must_stay_tracked_inside_the_same_workspace() {
+    use std::os::unix::fs::symlink;
+    let p = Project::new("tracked-rt-modules");
+    p.file("work/MODULE.bazel", "");
+    p.file(
+        "work/app/BUILD.bazel",
+        r#"rattle_binary(name="app",deps=["//math"])"#,
+    );
+    p.file("work/app/src/main.rt", "fn main() { math::answer(); }");
+    p.file("work/math/BUILD.bazel", r#"rattle_library(name="math")"#);
+    p.file(
+        "work/math/src/lib.rt",
+        "mod sum; pub fn answer() -> u8 { sum::answer() }",
+    );
+    p.file("work/math/src/sum/worker.rt", "pub fn value() -> u8 { 42 }");
+    p.file(
+        "work/shared/common.rt",
+        "mod worker; pub fn answer() -> u8 { worker::value() }",
+    );
+    p.file("outside.rt", "pub fn secret() {}");
+    let module = p.0.join("work/math/src/sum.rt");
+    symlink("../../shared/common.rt", &module).unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&p.0)
+            .args(args)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    git(&["add", "--", "work/math/src/sum.rt", "outside.rt"]);
+    let run = |args: &[&str]| {
+        p.cmd().env("DANGER_BUILD_HOST", r#"cat > request; echo ' --> /tmp/cargo-app.Aa12xQ/units/math/src/sum.rt:1:7' >&2; exit 1"#).args(["b","work/app","--rattle-deps"]).args(args).output().unwrap()
+    };
+    let invalid = || {
+        assert!(error(run(&[])).contains("symlink"));
+        assert!(!p.0.join("request").exists());
+    };
+    invalid();
+    git(&["add", "--", "work/shared/common.rt"]);
+    for path in [
+        "work/math/src/lib.rt",
+        "work/shared/common.rt",
+        "work/math/BUILD.bazel",
+    ] {
+        assert!(error(run(&["--output", path])).contains("overwrite"));
+        assert!(!p.0.join("request").exists());
+    }
+    let message = error(run(&[]));
+    assert!(message.contains("work/math/src/sum.rt:1:7"), "{message}");
+    assert!(!message.contains("danger-build/stage"), "{message}");
+    fs::remove_file(p.0.join("request")).unwrap();
+    fs::remove_file(&module).unwrap();
+    symlink("../../../outside.rt", &module).unwrap();
+    git(&["add", "--", "work/math/src/sum.rt"]);
+    invalid();
+    assert_eq!(
+        fs::read_dir(p.0.join("cache/danger-build/stage"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn cargo_json_preserves_package_selection_and_exit_status_without_a_schedule_verdict() {
+    let p = Project::new("cargo-report");
+    p.file(
+        "my work/Cargo.toml",
+        "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+    );
+    p.file("my work/a/Cargo.toml", APP);
+    p.file("my work/a/src/lib.rs", "pub fn value() -> u32 { 42 }");
+    p.file(
+        "my work/b/Cargo.toml",
+        &APP.replace("tiny-app", "other-app"),
+    );
+    p.file("my work/b/src/main.rs", "fn main() { let n: bool = 42; }");
+    let report = stdout(p.run(&["c", "--json", "my work", "--lib", "-ptiny-app", "--offline"]));
+    assert_eq!(report.lines().count(), 1);
+    for field in [
+        r#""kind":"type_check""#,
+        r#""compiler":"cargo""#,
+        r#""library":true"#,
+        r#""outcome":"type_checked""#,
+        r#""verdict":null,"states":null"#,
+        r#""exit_code":0"#,
+        "Cargo.toml",
+    ] {
+        assert!(report.contains(field), "{report}");
+    }
+    let bad = p.run(&[
+        "check",
+        "--manifest-path=my work/Cargo.toml",
+        "--workspace",
+        "--locked",
+        "--json",
+    ]);
+    assert_eq!(bad.status.code(), Some(101), "{bad:?}");
+    let report = String::from_utf8(bad.stdout).unwrap();
+    assert_eq!(report.lines().count(), 1);
+    for field in [
+        r#""exit_code":101"#,
+        r#""outcome":"error""#,
+        r#""library":null"#,
+        "E0308",
+        "main.rs:1:",
+    ] {
+        assert!(report.contains(field), "{report}");
+    }
+    let raw = stdout(p.run(&[
+        "check",
+        "my work",
+        "-p",
+        "tiny-app",
+        "--message-format=json",
+    ]));
+    assert!(raw.contains(r#""reason":"build-finished""#), "{raw}");
+    assert!(!raw.contains("type_checked"));
+}
+
+#[test]
+fn json_changes_the_report_without_changing_the_checker_in_mixed_packages() {
+    let p = Project::new("mixed-report");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    for args in [
+        vec!["check", "--json", "--cargo"],
+        vec!["check", "--cargo", "--json"],
+        vec!["check", "--all-targets", "--json"],
+    ] {
+        let report = stdout(p.run(&args));
+        assert!(report.contains(r#""compiler":"cargo""#), "{report}");
+        assert!(report.contains(r#""verdict":null"#));
+    }
+    let report = stdout(p.run(&["check", "--json", "--explorer=local", "--module=model"]));
+    assert!(report.contains(r#""outcome":"pass""#), "{report}");
+    assert!(!report.contains("type_checked"));
+    for flags in [
+        vec!["check", "--json", "--json"],
+        vec!["check", "--bin", "--json"],
+        vec!["check", "--jobs", "--json"],
+        vec!["check", "--manifest-path", "--json"],
+        vec!["check", "--json", "--explorer=local", "--locked"],
+        vec!["check", "--message-format", "short", "--json"],
+        vec!["c", "--json", "--cargo", "--module", "model"],
+    ] {
+        let out = p.run(&flags);
+        assert_eq!(out.status.code(), Some(2));
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(report.lines().count(), 1);
+        assert!(report.contains(r#""outcome":"error""#), "{report}");
+    }
+}
+
+#[test]
+fn package_at_a_workspace_root_explains_cargo_and_never_implies_schedule_coverage() {
+    let p = Project::new("plain-workspace");
+    p.file(
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = ['lib']\n{APP}"),
+    );
+    p.file("src/main.rs", RUST);
+    p.file("lib/Cargo.toml", &APP.replace("tiny-app", "helper"));
+    p.file("lib/src/lib.rs", "");
+    let guide = stdout(p.cmd().env("PATH", "").output().unwrap());
+    for part in [
+        "Cargo workspace",
+        "tiny-app",
+        "danger check",
+        "No concurrency models",
+        "danger demo",
+    ] {
+        assert!(guide.contains(part), "{guide}");
+    }
+    assert!(!guide.contains("NAME") && !guide.contains("danger test --list"));
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("target").exists());
+    let checked = p.run(&["check"]);
+    assert!(checked.status.success());
+    let info = String::from_utf8(checked.stderr).unwrap();
+    assert!(
+        info.contains("Rust type check passed for tiny-app")
+            && info.contains("No thread schedules")
+            && info.contains("danger demo"),
+        "{info}"
+    );
+    for args in [
+        vec!["check", "--cargo"],
+        vec!["check", "--quiet"],
+        vec!["check", "--message-format=json"],
+        vec!["check", "--workspace"],
+    ] {
+        let out = p.run(&args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("No thread schedules"));
+    }
+    p.file("src/main.rs", "fn main(){let a:u32=false;}");
+    let bad = p.run(&["check"]);
+    assert_eq!(bad.status.code(), Some(101));
+    let error = String::from_utf8(bad.stderr).unwrap();
+    assert!(error.contains("E0308") && !error.contains("type check passed"));
+}
+
+#[test]
+fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module_path() {
+    let p = Project::new("model-workspace");
+    p.file("Cargo.toml", &format!("[workspace]\nmembers=[]\n{APP}"));
+    p.file(
+        "src/main.rs",
+        "compile_error!(\"no Cargo build for isolated models\");",
+    );
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("src/queue/dispatch.dg", counter);
+    p.file(
+        "src/writer/window.dg",
+        &counter.replace("racy", "lost_write"),
+    );
+    p.file("src/more.dg", "fn model() {} // expect [] => pass;");
+    let guide = stdout(p.cmd().env("PATH", "").output().unwrap());
+    for part in [
+        "2 concurrency models",
+        "queue::dispatch",
+        "writer::window",
+        "danger check",
+        "8 checks",
+        "danger check --variant racy",
+        "danger check --cargo",
+    ] {
+        assert!(guide.contains(part), "{guide}");
+    }
+    assert!(!guide.contains("NAME") && !guide.contains("more.dg"));
+    assert!(!guide.contains("--explorer local"), "{guide}");
+    let configured = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .env("DANGER_BUILD_HOST", "exit 97")
+            .output()
+            .unwrap(),
+    );
+    for part in [
+        "in the Cargo package with Rattle",
+        "in isolation",
+        "danger check --explorer local",
+        "danger test --explorer local",
+    ] {
+        assert!(configured.contains(part), "{configured}");
+    }
+    assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
+    let plan = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .args(["test", "--list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(plan.contains(r#""explorer":"local","planned":8"#), "{plan}");
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("cache").exists());
+    let doctor = stdout(p.run(&["doctor"]));
+    assert!(
+        doctor.contains("locally") && !doctor.contains("require Rattle"),
+        "{doctor}"
+    );
+    let text = stdout(p.run(&["check"]));
+    assert!(
+        text.contains("2 of 2 models passed") && text.matches("35 states").count() == 2,
+        "{text}"
+    );
+    let json = stdout(p.run(&["c", "--json", "--fine"]));
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains(r#""kind":"model_checks""#)
+            && json.contains(r#""complete":true"#)
+            && json.matches(r#""--fine""#).count() == 2,
+        "{json}"
+    );
+    let matched = stdout(p.run(&["test", "--json"]));
+    assert!(matched.contains(r#""passed":8,"failed":0"#), "{matched}");
+    assert!(stdout(p.run(&["check", "--module", "window", "--json"])).contains("writer::window"));
+    let bad = p.run(&["check", "--variant", "racy", "--json"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let result = String::from_utf8(bad.stdout).unwrap();
+    assert!(
+        result.contains(r#""module":"queue::dispatch""#)
+            && result.contains("violates nothing_lost"),
+        "{result}"
+    );
+    let human = p.run(&["check", "--max-states=32"]);
+    assert_eq!(human.status.code(), Some(2));
+    let hint = String::from_utf8(human.stdout).unwrap();
+    assert_eq!(
+        hint.matches("No verdict. Try a higher state limit").count(),
+        2,
+        "{hint}"
+    );
+    let retry = hint
+        .lines()
+        .find_map(|line| line.split_once("with danger ").map(|(_, args)| args))
+        .unwrap();
+    assert!(
+        retry.ends_with("--module queue::dispatch --max-states 64"),
+        "{hint}"
+    );
+    assert!(!hint.contains("stopped after"), "{hint}");
+    let verbose = p.run(&["check", "--max-states=32", "--verbose"]);
+    assert_eq!(verbose.status.code(), Some(2));
+    assert!(String::from_utf8(verbose.stdout).unwrap().contains("stopped after"));
+    stdout(p.run(&retry.split_whitespace().collect::<Vec<_>>()));
+    let small = p.run(&["check", "--max-states=1", "--json"]);
+    assert_eq!(small.status.code(), Some(2));
+    let report = String::from_utf8(small.stdout).unwrap();
+    assert!(
+        report.contains(r#""complete":false"#)
+            && report.matches(r#""outcome":"incomplete""#).count() == 3,
+        "{report}"
+    );
+    p.file("src/other/dispatch.dg", counter);
+    for flag in [["--module", "dispatch"], ["--variant", "racy"]] {
+        let info = error(p.run(&["check", flag[0], flag[1]]));
+        assert!(
+            info.contains("queue::dispatch") && info.contains("other::dispatch"),
+            "{info}"
+        );
+    }
+    assert!(error(p.run(&["check", "--variant", "typo"])).contains("lost_write"));
+    assert!(!p.0.join("Cargo.lock").exists());
+}
+
+#[test]
+fn all_models_check_keeps_failures_failures_even_if_expected_and_continues() {
+    let p = Project::new("mixed-defaults");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file(
+        "src/broken.dg",
+        &counter
+            .replace("if racy {", "if !racy {")
+            .replace("expect [] => pass;", "expect [] => violates nothing_lost;")
+            .replace(
+                "expect [racy] => violates nothing_lost;",
+                "expect [racy] => pass;",
+            ),
+    );
+    p.file("src/good.dg", counter);
+    let out = p.run(&["check", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        report.contains(r#""passed":1,"failed":1,"complete":true"#)
+            && report.contains("violates nothing_lost")
+            && report.contains("Counterexample"),
+        "{report}"
+    );
+    p.file("src/broken.dg", "proc worker { store unknown = 1; }");
+    let out = p.run(&["check", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        report.contains(r#""passed":1,"failed":1,"complete":false"#)
+            && report.contains("broken.dg"),
+        "{report}"
+    );
+    assert_eq!(report.lines().count(), 1);
+}
+
+#[test]
+fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
+    let p = Project::new("preflight-mir");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/work_queue.dg",
+        include_str!("../../../examples/mixed_cargo/src/work_queue.dg"),
+    );
+    let show = stdout(p.cmd().env("PATH", "").output().unwrap());
+    assert!(
+        show.contains("needs Rattle") && show.contains("danger test --list"),
+        "{show}"
+    );
+    let configured = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .env("DANGER_BUILD_HOST", "exit 97")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        configured.contains("with Rattle") && !configured.contains("--explorer local"),
+        "{configured}"
+    );
+    let plan = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .args(["test", "--list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        plan.contains(r#""explorer":"mir""#) && plan.contains(r#""planned":3"#),
+        "{plan}"
+    );
+    let failure = error(p.run(&["check"]));
+    assert!(
+        failure.contains("submit")
+            && failure.contains("danger doctor")
+            && !failure.contains("Checking work_queue locally"),
+        "{failure}"
+    );
+    assert!(!p.0.join("target").exists() && !p.0.join("cache").exists());
+}
+
+#[test]
+fn fresh_clone_explains_only_uninitialized_path_dependencies() {
+    let p = Project::new("submodules");
+    p.file(
+        "Cargo.toml",
+        r#"[package]
+name = "app"
+version = "1.0.0"
+edition = "2021"
+[dependencies]
+small = { path = "vendor/kit/small", optional = true }
+# extras = { path = "vendor/extras" }
+"#,
+    );
+    p.file("src/main.rs", "fn main() {}");
+    p.file(".git/HEAD", "ref: refs/heads/main");
+    p.file(".gitmodules", "[submodule \"small\"]\n path = vendor/kit\n[submodule \"extras\"]\n path = vendor/extras\n");
+    let hint = "git submodule update --init -- vendor/kit";
+    let welcome = stdout(p.cmd().env("PATH", "").output().unwrap());
+    let failure = error(p.run(&["check"]));
+    for text in [welcome, failure] {
+        assert!(
+            text.contains(hint) && !text.contains("vendor/extras"),
+            "{text}"
+        );
+    }
+    assert!(!p.0.join("vendor").exists());
+    let raw = error(p.run(&["check", "--cargo"]));
+    assert!(!raw.contains(hint));
+    p.file("vendor/kit/small/Cargo.toml", "");
+    assert!(!stdout(p.run(&[])).contains("submodule update"));
+}
+
+#[test]
+fn shared_helpers_are_portable_and_deleting_one_never_uses_the_cache() {
+    let p = Project::new("helpers");
+    p.file(
+        "inputs/jobs.dg",
+        r#"#[path = "rules/queue.dg"]
+pub mod queue;
+shared job: usize = 0;
+proc Worker { store job = queue::first(); }
+invariant priority: job < 2;
+expect [] => pass;
+"#,
+    );
+    let helper = "inputs/rules/queue.dg";
+    p.file(
+        helper,
+        "//! Chosen under the queue lock.\npub fn first() -> usize { 1 } // trailing comment",
+    );
+    let emit = || p.run(&["emit", "inputs/jobs.dg"]);
+    let folder = PathBuf::from(stdout(emit()).trim());
+    for file in ["jobs.rs", "src/check.rs"] {
+        let contents = fs::read_to_string(folder.join(file)).unwrap();
+        assert!(
+            contents.contains("pub mod queue {")
+                && contents.contains("pub fn first() -> usize { 1 }")
+        );
+        assert!(!contents.contains("rules/queue.dg"));
+    }
+    p.file(helper, "pub fn first() -> usize { 7 }");
+    stdout(emit());
+    assert!(fs::read_to_string(folder.join("src/check.rs"))
+        .unwrap()
+        .contains("usize { 7 }"));
+    fs::remove_file(p.0.join(helper)).unwrap();
+    let missing = error(emit());
+    assert!(
+        missing.contains("jobs.dg:1") && missing.contains("queue.dg"),
+        "{missing}"
+    );
+    p.file(
+        "inputs/bad.dg",
+        "#[path = \"../outside.rs\"] mod helper;\nproc Job {}\nexpect [] => pass;",
+    );
+    assert!(error(p.run(&["emit", "inputs/bad.dg"])).contains("under the model"));
+    #[cfg(unix)]
+    {
+        p.file("outside.rs", "pub fn first() -> usize { 9 }");
+        std::os::unix::fs::symlink(p.0.join("outside.rs"), p.0.join(helper)).unwrap();
+        assert!(error(emit()).contains("under the model"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn package_check_and_test_each_build_once_without_mixing_variants_or_reusing_a_failed_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("batch models");
+    p.file("Cargo.toml", APP);
+    p.file(
+        "src/main.rs",
+        "compile_error!(\"must not build the Rust application\");",
+    );
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("src/in/count.dg", counter);
+    p.file("src/out/count.dg", &counter.replace("racy", "different"));
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> "$calls"
+exec "$real_cargo" "$@"
+"#,
+    );
+    fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let run = |command: &str| {
+        let log = p.0.join("calls");
+        fs::write(&log, "").unwrap();
+        let out = p
+            .cmd()
+            .env("PATH", std::env::join_paths(&paths).unwrap())
+            .env("real_cargo", env!("CARGO"))
+            .env("calls", &log)
+            .args([command, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(), "build\n", "{out:?}");
+        out
+    };
+    for command in ["check", "test", "check"] {
+        let result = stdout(run(command));
+        let count = if command == "test" { 8 } else { 2 };
+        assert!(
+            result.contains(&format!(r#""passed":{count},"failed":0"#)),
+            "{result}"
+        );
+    }
+    // Rust diagnostics happen after Danger's front end. Keep the healthy
+    // sibling's result, never the broken checker's old executable.
+    p.file(
+        "src/in/count.dg",
+        &format!("fn invalid() -> usize {{ false }}\n{counter}"),
+    );
+    let failure = run("check");
+    assert_eq!(failure.status.code(), Some(2), "{failure:?}");
+    let json = String::from_utf8(failure.stdout).unwrap();
+    assert!(
+        json.contains(r#""passed":1,"failed":1,"complete":false"#)
+            && json.contains("could not compile the checker")
+            && json.contains("count.dg"),
+        "{json}"
+    );
+    p.file("src/in/count.dg", counter);
+    assert!(stdout(run("check")).contains(r#""passed":2"#));
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("target").exists());
+}
+
+#[test]
+fn missing_cargo_has_one_actionable_message_for_the_entire_package() {
+    let p = Project::new("no-cargo-batch");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    for file in ["src/a.dg", "src/b.dg"] {
+        p.file(
+            file,
+            include_str!("../../../bench/agent/counter/counter.dg"),
+        );
+    }
+    let msg = error(p.cmd().env("PATH", "").arg("check").output().unwrap());
+    assert_eq!(msg.matches("rustup.rs").count(), 1, "{msg}");
+    assert!(msg.contains("danger demo"), "{msg}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_only_warns_about_different_builds_and_never_executes_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("doctor-duplicates");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    let script = "#!/bin/sh\ntouch executed\n#".to_owned() + &"a".repeat(20_000);
+    let mut paths = Vec::new();
+    for name in ["one", "two"] {
+        let file = format!("{name}/danger");
+        p.file(&file, &script);
+        fs::set_permissions(p.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+        paths.push(p.0.join(name));
+    }
+    paths.extend(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|dir| !dir.join("danger").is_file()),
+    );
+    let check = || {
+        stdout(
+            p.cmd()
+                .env("PATH", std::env::join_paths(&paths).unwrap())
+                .args(["doctor", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(!check().contains("two/danger"));
+    let mut other = script;
+    other.pop();
+    other.push('b');
+    p.file("two/danger", &other);
+    let report = check();
+    assert!(
+        report.contains("two/danger") && report.contains("one/danger"),
+        "{report}"
+    );
+    assert!(!p.0.join("executed").exists());
+}
+
+#[test]
+fn a_new_rust_user_can_follow_the_suggested_commands_through_an_expected_failure() {
+    let p = Project::new("first-steps");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("src/counter.rs", "fn existing() {}");
+    let guide = stdout(p.cmd().env("PATH", "").output().unwrap());
+    let save = "danger example counter -o src/counter_model.dg";
+    assert!(guide.contains(save), "{guide}");
+    let checked = p.run(&["check"]);
+    assert!(checked.status.success());
+    let text = String::from_utf8(checked.stderr).unwrap();
+    assert!(
+        text.contains(save) && text.contains("No thread schedules"),
+        "{text}"
+    );
+    assert!(!p.0.join("src/counter_model.dg").exists());
+    let copy = p.run(&["example", "counter", "-o", "src/counter_model.dg"]);
+    assert!(copy.status.success());
+    let hints = String::from_utf8(copy.stderr).unwrap();
+    assert!(
+        hints.contains("danger check src/counter_model.dg --variant racy"),
+        "{hints}"
+    );
+    let result = stdout(p.run(&["check"]));
+    assert!(
+        result.contains("RESULT: PASS") && result.contains("1 invariant"),
+        "{result}"
+    );
+    let fault = p.run(&["check", "--variant", "racy"]);
+    assert_eq!(fault.status.code(), Some(1));
+    let detail = String::from_utf8(fault.stderr).unwrap();
+    assert!(
+        detail.contains("expects `violates nothing_lost` for racy")
+            && detail.contains("danger test src/counter_model.dg"),
+        "{detail}"
+    );
+    let trace = String::from_utf8(fault.stdout).unwrap();
+    assert!(
+        trace.contains("Counterexample") && !trace.contains("Fix the program"),
+        "{trace}"
+    );
+    assert!(stdout(p.run(&["test"])).contains("4 matched, 0 failed"));
+    assert_eq!(
+        fs::read_to_string(p.0.join("src/counter.rs")).unwrap(),
+        "fn existing() {}"
+    );
+}

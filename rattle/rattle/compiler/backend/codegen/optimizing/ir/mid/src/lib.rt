@@ -1,0 +1,521 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Mid: a function as a graph of blocks over registers that may be written many times. It has no
+//! types: a register holds eight bytes, and an operation says how many of them it reads. An
+//! operation's result is extended with zeros to the whole register.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use ids::{Case, Class, FnId, Label, Run};
+use machine::{Float, FloatUn, Scale, Size, Width};
+
+#[derive(Clone, Copy)]
+pub struct Reg {
+    pub id: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum Operand {
+    Reg { reg: Reg },
+    Imm { bits: u64 },
+}
+
+#[derive(Clone, Copy)]
+pub enum Base {
+    Reg { reg: Reg },
+    /// The start of the function's area of the stack.
+    Area,
+}
+
+#[derive(Clone, Copy)]
+pub enum Index {
+    None,
+    Scaled { reg: Reg, scale: Scale },
+}
+
+/// `base + index + disp`, modulo 2^64.
+#[derive(Clone, Copy)]
+pub struct Addr {
+    pub base: Base,
+    pub index: Index,
+    pub disp: i32,
+}
+
+/// Each has a result for all operands: it wraps, and a shift's count is taken modulo the size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    /// The upper half of the unsigned product.
+    MulHigh,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    /// The low bits of `lhs`, laid where `rhs` has a bit set.
+    Deposit,
+    /// The bits of `lhs` that stand where `rhs` has a bit set, packed at the low end.
+    Extract,
+    /// The upper half of the signed product.
+    MulHighSigned,
+    /// The lower half of the carry-less product, whose additions are exclusive ors.
+    ClmulLow,
+    /// The upper half of the carry-less product.
+    ClmulHigh,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DivOp {
+    Div,
+    Rem,
+    SignedDiv,
+    SignedRem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    LeadingZeros,
+    TrailingZeros,
+    CountOnes,
+    /// The largest number of the size, divided by `src`, or by 1 if `src` is 0.
+    Reciprocal,
+    /// The bytes in the opposite order.
+    SwapBytes,
+    /// The number itself, which nothing reads. The line asks the processor for the bytes at that
+    /// address, so the searches keep it. Lowering doesn't write it yet.
+    Prefetch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cond {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// Of the second operand alone.
+    Of { op: FloatUn },
+}
+
+/// Each is false where an operand is a NaN, but for `Ne`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatCond {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+}
+
+/// What `Inst::Lanes` does with two words that it takes as lanes of one width.
+#[derive(Clone, Copy)]
+pub enum LaneOp {
+    /// The operation on each pair of lanes.
+    Each { op: BinOp },
+    /// All ones in a lane where the condition holds, and else 0.
+    Test { cond: Cond },
+    /// As `Each` and `Test`, on lanes that hold floats of 32 or 64 bits.
+    Float { op: FloatOp },
+    FloatTest { cond: FloatCond },
+    Vector { op: VectorOp },
+    /// Two of the four lanes of 32 bits of both words, which count from the first word's lowest.
+    Pick { low: u8, high: u8 },
+    /// The first word's lanes shifted left or right by `count`, and then the bits that the second
+    /// word has too.
+    ShiftAnd { left: bool, count: u8 },
+    /// The first word's lane where the test of the two lanes holds, and else the second's.
+    Choose { cond: Cond },
+    /// For each byte of the second word, the byte that it names in a table of 16, whose low or
+    /// `high` half the first word is. One that names no byte of that half gives 0. A byte below 128
+    /// counts only its low four bits.
+    Lookup { high: bool },
+    /// The eight bytes from the `skip`-th on, of the first word and then the second.
+    Slide { skip: u8 },
+    /// Of two floats, the first where it is less than the second (greater, if `greater`), and else
+    /// the second.
+    FloatChoose { greater: bool },
+    /// The operation on the lowest floats of 32 bits, and above it the first word's upper half.
+    Lowest { op: FloatOp },
+}
+
+/// The operations on lanes that no operation on words gives lane by lane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VectorOp {
+    /// The bits of the second word that the first lacks.
+    AndNot,
+    /// Each lane of the first word, shifted by the second, which is a number. A count of the width
+    /// or more leaves 0, or the sign.
+    Shl,
+    Shr,
+    Sar,
+    /// The lanes of the low halves of both words, or of the high halves, in turn.
+    ZipLow,
+    ZipHigh,
+    /// The signed lanes of twice the width, of the first word and then of the second, each as the
+    /// nearest unsigned or signed number of the width.
+    Pack,
+    PackSigned,
+    /// As `Pack`, each lane cut to the width.
+    Narrow,
+    /// The whole product of the low 32 bits.
+    MulWide,
+    /// The products of signed lanes of 16 bits, added two by two into lanes of 32.
+    MulAdd,
+    /// The sum of the distances between the bytes.
+    SumAbs,
+    /// The top bit of each lane of the first word and then of the second, as one number.
+    Tops,
+    /// The signed lanes of 32 bits of the second word, as floats.
+    IntToFloat,
+    /// Each lane of the first word, shifted by the lane of the second. A count of the width or more
+    /// leaves 0, or the sign.
+    ShlBy,
+    ShrBy,
+    SarBy,
+    /// The sum or the difference of each pair of unsigned lanes, as the nearest number of the
+    /// width.
+    AddClamped,
+    SubClamped,
+    /// The same, of signed lanes.
+    AddClampedSigned,
+    SubClampedSigned,
+    /// The signed lanes of the low half of the second word, or of its high half, at twice the
+    /// width.
+    ExtendLow,
+    ExtendHigh,
+    /// The upper half of the product of signed lanes.
+    MulHighSigned,
+    /// The distance from 0 of each signed lane of the second word.
+    Magnitude,
+    /// The floats of the second word as signed integers of their width, as `Inst::FloatToInt`
+    /// gives.
+    FloatToInt,
+    /// The quotient of each pair of unsigned lanes, or 0 where the second is 0.
+    Quotient,
+    /// The float of 32 bits in the low half of the second word, or in its high half, at 64 bits.
+    WidenFloatLow,
+    WidenFloatHigh,
+    /// The floats of 64 bits of both words, at 32 bits.
+    NarrowFloats,
+    /// The signed integer of 32 bits in the low half of the second word, or in its high half, as a
+    /// float of 64 bits.
+    IntToDoubleLow,
+    IntToDoubleHigh,
+    /// The floats of 64 bits of both words as signed integers of 32 bits, as `FloatToInt` gives.
+    DoublesToInts,
+    /// Each lane of the first word, rotated left by the second, a number below the width. It names
+    /// what two shifts and an or do, and no pass writes it.
+    Rol,
+    /// The products of unsigned bytes of the first word and signed bytes of the second, added two
+    /// by two, each sum as the nearest signed number of 16 bits.
+    MulAddBytes,
+    /// The whole products of the signed lanes of the low halves of both words, or of the high
+    /// halves.
+    MulLongLow,
+    MulLongHigh,
+    /// The lowest lane of the second word, in each lane. The two differ only in name, so that they
+    /// stay a pair.
+    SpreadLow,
+    SpreadHigh,
+}
+
+/// What `Inst::Three` does with its operands.
+#[derive(Clone, Copy)]
+pub enum ThreeOp {
+    /// `a * b + c`, rounded once.
+    Fma { f: Float },
+    /// The word of `a + b + c`, or with `less` of `a - b - c`, where `c` counts by its low bit.
+    Sum { less: bool },
+    /// The carry of the same, or with `less` its borrow, as 0 or 1.
+    Carry { less: bool },
+    /// `a * 2^64 + b` divided by `c`, or with `rest` what that leaves. `a` has to be below `c`.
+    Divide { rest: bool },
+}
+
+/// Two registers, as the low and the high word of a number of 128 bits.
+#[derive(Clone, Copy)]
+pub struct Both {
+    pub low: Reg,
+    pub high: Reg,
+}
+
+/// What `Inst::Block` makes of its numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockOp {
+    /// `a * b + c` with one rounding, in each lane of 32 bits.
+    FusedSingles,
+    /// The same in each lane of 64 bits.
+    FusedDoubles,
+}
+
+/// The operations on lanes that a processor has: a bit for each, in two words for each width.
+#[derive(Clone, Copy)]
+pub struct LaneSet {
+    pub widths: [u64; 8],
+}
+
+#[derive(Clone, Copy)]
+pub enum Test {
+    Int {
+        cond: Cond,
+        w: Width,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    Float {
+        cond: FloatCond,
+        f: Float,
+        lhs: Reg,
+        rhs: Reg,
+    },
+}
+
+/// What a line does whose length is in a register.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    /// Copies from the address in `src`, and reads all the bytes before it writes any.
+    Move,
+    /// As `Move`, and stuck where the destination starts within the source, above its start.
+    Up,
+    /// As `Move`, and stuck where the source starts within the destination, above its start.
+    Down,
+}
+
+/// The work, and the fewest and the most bytes.
+#[derive(Clone, Copy)]
+pub struct Lengths {
+    pub work: Work,
+    pub least: u32,
+    pub most: u64,
+}
+
+/// The longest copy that a pass makes of other lines.
+pub const MAX_COPY: u32 = 128;
+
+/// The longest copy that selection takes. Of a longer one `expand` makes a loop. Fifteen vector
+/// registers hold all that is read first.
+pub const MAX_LONG_COPY: u32 = 240;
+
+/// The same for ranges that are apart, which go a piece at a time. Only the size of the code limits
+/// it.
+pub const MAX_APART_COPY: u32 = 400;
+
+#[derive(Clone, Copy)]
+pub enum Inst {
+    Nop,
+    /// The whole register, between any two classes.
+    Move { dst: Reg, src: Operand },
+    Bin {
+        op: BinOp,
+        s: Size,
+        dst: Reg,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    /// Stuck where the divisor is 0 or the quotient does not fit. A pass may drop it if nothing
+    /// reads its result.
+    Div {
+        op: DivOp,
+        s: Size,
+        dst: Reg,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    Un {
+        op: UnOp,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// The low `from` bits.
+    Zext { from: Width, dst: Reg, src: Reg },
+    /// The low `from` bits, their sign extended to `to`. Stuck where `from` is the wider.
+    Sext {
+        from: Width,
+        to: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// A move that is stuck unless `src` is below 2^w: how lowering passes on that unsigned
+    /// arithmetic and casts lose nothing. `Zext` is the form that may run early.
+    AssumeFits { w: Width, dst: Reg, src: Reg },
+    /// 1 where the test holds, else 0.
+    Set { test: Test, dst: Reg },
+    Select {
+        test: Test,
+        dst: Reg,
+        yes: Operand,
+        no: Operand,
+    },
+    Lea { dst: Reg, addr: Addr },
+    Load { w: Width, dst: Reg, addr: Addr },
+    Store { w: Width, addr: Addr, src: Operand },
+    /// `len` bytes, all read before any is written. With `apart` it is stuck where the two ranges
+    /// share a byte.
+    Copy {
+        dst: Addr,
+        src: Addr,
+        len: u32,
+        apart: bool,
+    },
+    /// Stuck where `lhs` has bits above the format.
+    FloatBin {
+        op: FloatOp,
+        f: Float,
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    /// Stuck where `src` has bits above the format.
+    FloatNeg { f: Float, dst: Reg, src: Reg },
+    /// A signed integer of size `s` as a float, and back.
+    IntToFloat {
+        f: Float,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    FloatToInt {
+        f: Float,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// From the other format to `to`.
+    FloatToFloat { to: Float, dst: Reg, src: Reg },
+    /// `args` is a run of the table of operands, and `results` one of the table of results:
+    /// a row for each row of the callee's signature.
+    Call {
+        callee: FnId,
+        args: Run,
+        results: Run,
+    },
+    /// The register takes any value. It is no code, and ends what the register held.
+    Havoc { dst: Reg },
+    /// An operation on words taken as lanes of `w` bits. A longer vector is its words.
+    Lanes {
+        op: LaneOp,
+        w: Width,
+        dst: Reg,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    /// The address of the symbol that the function numbers `at`.
+    Address { dst: Reg, at: u32 },
+    /// As many bytes as `len` holds, all read before any is written. Stuck where their number is
+    /// not `within`, or where the ranges lie as its work forbids. `expand` spells it, since
+    /// selection takes none.
+    Bulk {
+        dst: Reg,
+        src: Reg,
+        len: Reg,
+        within: Lengths,
+    },
+    /// A move that is stuck unless `src` holds `bits`: how lowering passes on what a constant
+    /// holds.
+    AssumeIs { dst: Reg, src: Reg, bits: u64 },
+    Three {
+        op: ThreeOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
+    /// The low or `high` word of what `op` makes of three numbers of 128 bits.
+    Block {
+        op: BlockOp,
+        high: bool,
+        dst: Reg,
+        a: Both,
+        b: Both,
+        c: Both,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum Otherwise {
+    Stuck,
+    Goto { to: Label },
+}
+
+#[derive(Clone, Copy)]
+pub enum Term {
+    Jump { to: Label },
+    Branch { test: Test, yes: Label, no: Label },
+    /// `cases` is a run of the table of cases, matched against the whole register. Where the keys
+    /// count from 0 and anything else is stuck, it is a jump table.
+    Switch {
+        on: Reg,
+        cases: Run,
+        otherwise: Otherwise,
+    },
+    /// `values` is a run of the table of operands.
+    Return { values: Run },
+    Stuck,
+}
+
+/// `insts` is a run of the table of instructions.
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub insts: Run,
+    pub term: Term,
+}
+
+pub const INSTS: usize = wide_limits::INSTRUCTIONS;
+
+pub const BLOCKS: usize = wide_limits::BLOCKS;
+
+pub const REGS: usize = wide_limits::REGISTERS;
+
+/// Passes that copy or widen code stop at these. Selection may write two lines for one and numbers
+/// each register twice, so the tables after it take about half of what Mid's do.
+pub const MAX_GROWN_INSTS: usize = INSTS / 2;
+
+pub const MAX_GROWN_REGS: usize = REGS / 2;
+
+/// The size of each table of lists: operands, results and cases.
+pub const LISTS: usize = wide_limits::LIST_ROWS;
+
+/// One function. Each count says how many rows of the table before it are in use.
+#[derive(Drop)]
+pub struct Func {
+    pub blocks: [Block; BLOCKS],
+    pub nblocks: usize,
+    pub insts: [Inst; INSTS],
+    pub ninsts: usize,
+    pub operands: [Operand; LISTS],
+    pub noperands: usize,
+    pub results: [Reg; LISTS],
+    pub nresults: usize,
+    pub cases: [Case; LISTS],
+    pub ncases: usize,
+    /// The class of each register.
+    pub classes: [Class; REGS],
+    pub nregs: usize,
+    /// The registers that take the arguments: a run of `results`.
+    pub params: Run,
+    /// The bytes of the function's area, which starts at a multiple of 16.
+    pub area: u32,
+    /// A table had no room for a row, or the pass gave up, so the function is not whole.
+    pub full: bool,
+}

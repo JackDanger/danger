@@ -1,0 +1,122 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Builds an executable from all its crates' MIR, as a verdict does, but with no proofs.
+
+use crate::{config, proved};
+use backend::Program;
+use base::ItemId;
+use cli::arguments::{Arguments, CrateType, Target};
+use cli::{disk, messages, steps};
+use codegen::{Named, Unit};
+use mir_library::{Bodies, Declared, Defined};
+use pool::Pool;
+
+const FOR_FOREIGN_CODE: &str =
+    "note: to call foreign code, link what `object -O3 --whole-program` writes";
+
+#[never_panics]
+#[unconfined]
+pub fn write_executable(
+    arguments: &Arguments<'_>,
+    bodies: &[Bodies],
+    pool: &Pool,
+) -> Result<(), String> {
+    let (mut crates, mut foreign) = (Vec::new(), Vec::new());
+    for it in bodies {
+        crates.push(unit_of(it)?);
+        foreign.append(&mut it.foreign().to_vec());
+    }
+    for unit in &crates {
+        crate::foreign::check_ids(unit, &foreign)?;
+    }
+    steps::check_ids(&crates, arguments.crate_name)?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let program = Program {
+        crates: &crates,
+        hints: bodies,
+        assembly: &[],
+        main,
+        limits: arguments.limits,
+        runtime: arguments.runtime(),
+    };
+    let arm64_os = match arguments.target {
+        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+        Target::X86_64Linux => None,
+    };
+    if let Some(os) = arm64_os {
+        let image = match proved::arm64_image(os, arguments, program, &arguments.images, pool) {
+            Ok(image) => image,
+            Err(message) => {
+                if let Some(id_str) = message.strip_prefix("arm64: missing MIR function id=") {
+                    for b in bodies {
+                        for linked in b.linked() {
+                            if format!("{}", linked.id.to_bits()) == id_str {
+                                if !matches!(arguments.crate_type, CrateType::Bin)
+                                    && linked.name.as_str().starts_with("global::")
+                                {
+                                    return Err(format!(
+                                        "error: `{}` is not defined in this library (the `std`/`heap` global allocator uses per-thread Rattle TLS, which is not yet supported in `--crate-type cdylib|staticlib`)",
+                                        linked.name.as_str()
+                                    ));
+                                }
+                                return Err(format!(
+                                    "error: {}",
+                                    messages::undefined(linked.name.as_str())
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Err(message);
+            }
+        };
+        if matches!(arguments.crate_type, CrateType::Staticlib) {
+            return disk::write(arguments.output, &image);
+        }
+        return disk::write_executable_bytes(arguments.output, &image);
+    }
+
+    let message = match proved::build(arguments, program, config::of(arguments), pool) {
+        Ok(built) => return disk::write_executable(arguments.output, &built.bytes),
+        Err(message) => message,
+    };
+
+    // The link knows such a function only by its id.
+    if let Some(name) = Bodies::undefined(bodies, main) {
+        return Err(format!("error: {}", messages::undefined(name.as_str())));
+    }
+    if foreign.is_empty() {
+        return Err(message);
+    }
+    Err(format!("{message}\n{FOR_FOREIGN_CODE}"))
+}
+
+#[never_panics]
+pub(super) fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+    unit_of_items(bodies.functions(), bodies.declarations())
+}
+
+#[never_panics]
+pub(super) fn unit_of_items(
+    functions_in: &[Defined],
+    declarations_in: &[Declared],
+) -> Result<Unit, String> {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    'functions: for it in functions_in {
+        let Some(source) = &it.source else {
+            return Err(format!(
+                "error: no input has the body of `{}`",
+                it.name.as_str()
+            ));
+        };
+        functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+    }
+    'declarations: for it in declarations_in {
+        declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+    Ok(Unit::new(functions, declarations))
+}

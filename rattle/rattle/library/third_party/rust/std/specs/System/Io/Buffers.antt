@@ -1,0 +1,367 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- The buffers and the adapters, in terms of the streams inside them.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.std.specs.System.Io.Memory use Copies, Stays
+from Rattle.std.specs.System.Io.Seeking use GoesBy, Seeking
+from Rattle.std.specs.System.Io.Streams use
+    Answer, AsText, Consuming, Done, Giving, IsFailure, Reading, Received, Tries, WritesUpTo,
+    Writing, count_in, lacks
+from Rattle.std.types use io-seek-SeekFrom as SeekFrom
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- One step and then another, unless the first fails.
+abbrev pub Then : {S A B : Type 0} → Giving S A → (A → Giving S B) → Giving S B
+Then {S} {A} first next before result after =
+    ((value : A) × (middle : S) × first before (Ok value) middle × next value middle result after)
+    ⊎ ((error : ℕ) × first before (Err error) after × (result ≡ Err error))
+
+abbrev pub Bytes : Type 0
+Bytes = RefValue (List ℕ)
+
+abbrev pub lent : List ℕ → Bytes
+lent bytes = record { now = bytes }
+
+-- ---- `BufReader`
+
+pub record Reader (R : Type 0) : Type 0 where
+  pub inner : R
+  -- What the buffer still has of the bytes that were read.
+  pub behind : List ℕ
+  pub unread : List ℕ
+  pub capacity : ℕ
+
+mod _ {R : Type 0} where
+  abbrev pub holding : Reader R → (inner : R) (unread : List ℕ) → Reader R
+  holding it inner unread = record it { inner = inner; behind = []; unread = unread }
+
+  abbrev pub consumed : Reader R → (count : ℕ) → Reader R
+  consumed it count = record it {
+    behind = it.behind ++ take count it.unread;
+    unread = drop count it.unread;
+  }
+
+  abbrev pub Consumes : Consuming (Reader R)
+  Consumes before count after = after ≡ consumed before count
+
+  abbrev pub Refilled : Reading R ℕ → Giving (Reader R) (List ℕ)
+  Refilled reads before result after =
+      (0 < length before.unread × (result ≡ Ok before.unread) × (after ≡ before))
+      ⊎ ((old : List ℕ) × (new : List ℕ) × (answer : Answer ℕ) × (before.unread ≡ [])
+          × (length old ≡ before.capacity)
+          × (length new ≡ before.capacity)
+          × reads before.inner old new answer after.inner
+          × (after ≡ holding before after.inner (take (count_in answer) new))
+          × (result ≡ elim answer as (λ _. Answer (List ℕ)) [
+            | Ok _ ↦ Ok after.unread
+            | Err error ↦ Err error
+          ]))
+
+  abbrev pub Refills : Reading R ℕ → Giving (Reader R) Bytes
+  Refills reads before (Ok bytes) = Refilled reads before (Ok bytes.now)
+  Refills reads before (Err error) = Refilled reads before (Err error)
+
+  abbrev pub ReadsBuffered : Reading R ℕ → Reading (Reader R) ℕ
+  ReadsBuffered reads before old new result after =
+      ((before.unread ≡ [])
+        × before.capacity ≤ length old
+        × reads before.inner old new result after.inner
+        × (after ≡ holding before after.inner []))
+      ⊎ ((0 < length before.unread ⊎ length old < before.capacity)
+          × Then (Refilled reads)
+              (λ bytes middle result after.
+                Copies bytes old new result after.unread
+                × (after ≡ consumed middle (count_in result)))
+              before result after)
+
+  mod _ (empties : Reading R ℕ) where
+    abbrev pub EmptiesBuffered : Reading (Reader R) ℕ
+    EmptiesBuffered before old new result after =
+        (answer : Answer ℕ) × empties before.inner (old ++ before.unread) new answer after.inner
+        × (after ≡ holding before after.inner [])
+        × elim answer as (λ _. Type 0) [
+          | Ok more ↦ result ≡ Ok (length before.unread + more)
+          | Err error ↦ result ≡ Err error
+        ]
+
+    -- On an error, only an empty text keeps what was read so far.
+    abbrev pub EmptiesBufferedText : Reading (Reader R) ℕ
+    EmptiesBufferedText before old new result after =
+        AsText EmptiesBuffered before old new result after
+        ⊎ ((bytes : List ℕ) × (error : ℕ) × EmptiesBuffered before [] bytes (Err error) after
+            × (result ≡ Err error)
+            × (new ≡ old))
+
+  -- The buffer is dropped only if the call succeeds.
+  abbrev pub Discards : {A : Type 0} → Giving R A → Giving (Reader R) A
+  Discards moves before (Ok value) after =
+      moves before.inner (Ok value) after.inner × (after ≡ holding before after.inner [])
+  Discards moves before (Err error) after =
+      moves before.inner (Err error) after.inner × (after ≡ record before { inner = after.inner })
+
+  mod _ (seeks : Seeking R) where
+    abbrev pub SeeksInside : SeekFrom → Giving (Reader R) ℕ
+    SeeksInside position = Discards λ inner. seeks inner position
+
+    -- The inner reader is ahead by the unread bytes. It takes two calls if an `i64` can't hold the difference.
+    abbrev pub SeeksBuffered : Seeking (Reader R)
+    SeeksBuffered before (SeekFrom.Current offset) result after =
+        let ahead = pos (length before.unread) in
+        SeeksInside (SeekFrom.Current (offset -ℤ ahead)) before result after
+        ⊎ Then (SeeksInside (SeekFrom.Current (pos 0 -ℤ ahead)))
+            (λ _. SeeksInside (SeekFrom.Current offset)) before result after
+    SeeksBuffered before position result after = SeeksInside position before result after
+
+    abbrev pub MovesBy :
+        (before : Reader R) (offset : ℤ) → Answer (Unit {0}) → (after : Reader R) → Type 0
+    MovesBy before offset result after =
+        ((count : ℕ) × (offset ≡ pos count)
+          × count ≤ length before.unread
+          × (result ≡ Ok tt)
+          × (after ≡ consumed before count))
+        ⊎ ((count : ℕ) × (offset ≡ pos 0 -ℤ pos count)
+            × count ≤ length before.behind
+            × (result ≡ Ok tt)
+            × let kept = length before.behind - count in
+              after ≡ record before {
+                behind = take kept before.behind;
+                unread = drop kept before.behind ++ before.unread;
+              })
+        ⊎ GoesBy SeeksBuffered before offset result after
+
+  abbrev pub TellsBuffered : Giving R ℕ → Giving (Reader R) ℕ
+  TellsBuffered tells before result after =
+      (answer : Answer ℕ) × tells before.inner answer after.inner
+      × (after ≡ record before { inner = after.inner })
+      × elim answer as (λ _. Type 0) [
+        | Ok position ↦
+            length before.unread ≤ position × (result ≡ Ok (position - length before.unread))
+        | Err error ↦ result ≡ Err error
+      ]
+
+-- ---- `BufWriter` and `LineWriter`
+
+pub record Writer (W : Type 0) : Type 0 where
+  pub inner : W
+  pub pending : List ℕ
+  pub capacity : ℕ
+
+-- `rest` is what follows the last line break.
+abbrev pub SplitsLines : (bytes lines rest : List ℕ) → Type 0
+SplitsLines bytes lines rest =
+    (bytes ≡ lines ++ rest)
+    × (lacks 10 rest ≡ true)
+    × ((lines ≡ []) ⊎ (get_or lines (length lines - 1) 0 ≡ 10))
+
+mod _ {W : Type 0} where
+  abbrev pub room : Writer W → ℕ
+  room it = it.capacity - length it.pending
+
+  abbrev pub Inside : {A : Type 0} → Giving W A → Giving (Writer W) A
+  Inside moves before result after =
+      moves before.inner result after.inner × (after ≡ record before { inner = after.inner })
+
+  mod _ (writes : Writing W ℕ) where
+    -- The buffer keeps what wasn't written.
+    abbrev pub Drains : Giving (Writer W) (Unit {0})
+    Drains before result after =
+        WritesUpTo writes after.pending before.inner before.pending result after.inner
+        × (after.capacity ≡ before.capacity)
+
+    abbrev pub DrainsFor : {A : Type 0} → Giving W A → Giving (Writer W) A
+    DrainsFor moves = Then Drains λ _. Inside moves
+
+    abbrev pub SeeksDrained : Seeking W → Seeking (Writer W)
+    SeeksDrained seeks before position = DrainsFor (λ inner. seeks inner position) before
+
+    abbrev pub Unwraps : Writer W → Result W (Writer W × ℕ) → Type 0
+    Unwraps before (Ok inner) =
+        Drains before (Ok tt) (record before { inner = inner; pending = [] })
+    Unwraps before (Err failed) = Drains before (Err failed.1) failed.0
+
+    -- A drop writes what it can, and then drops the inner writer.
+    abbrev pub EndsDrained {κ} : (dropped : W → Type κ) (inner : W) (pending : List ℕ) → Type κ
+    EndsDrained dropped inner pending =
+        (left : List ℕ) × (result : Done) × (after : W) × WritesUpTo writes left inner pending
+          result after
+        × dropped after
+
+    abbrev pub MakesRoom : (count : ℕ) → Giving (Writer W) (Unit {0})
+    MakesRoom count before result after =
+        (count ≤ room before × Stays before result after)
+        ⊎ (room before < count × Drains before result after)
+
+    -- Bytes that would fill the buffer skip it.
+    abbrev pub Gathers : {A : Type 0} (passes : Writing W A) (value : A) → Writing (Writer W) A
+    Gathers passes value before bytes =
+        Then (MakesRoom (length bytes))
+          (λ _ middle result after.
+            (middle.capacity ≤ length bytes
+              × Inside (λ inner. passes inner bytes) middle result after)
+            ⊎ (length bytes < middle.capacity
+                × (result ≡ Ok value)
+                × (after ≡ record middle { pending = middle.pending ++ bytes })))
+          before
+
+    abbrev pub WritesBuffered : Writing (Writer W) ℕ
+    WritesBuffered before bytes = Gathers writes (length bytes) before bytes
+
+    -- Once every line is written, it keeps as much of the rest as fits.
+    abbrev pub KeepsRest : (lines rest : List ℕ) (written : ℕ) → Giving (Writer W) ℕ
+    KeepsRest lines rest written before result after =
+        (written < length lines × (result ≡ Ok written) × (after ≡ before))
+        ⊎ let kept = take (room before) rest in
+          length lines ≤ written
+          × (result ≡ Ok (written + length kept))
+          × (after ≡ record before { pending = before.pending ++ kept })
+
+    abbrev pub WritesLines : Writing (Writer W) ℕ
+    WritesLines before bytes result after =
+        (lines : List ℕ) × (rest : List ℕ) × SplitsLines bytes lines rest
+        × (((lines ≡ []) × WritesBuffered before rest result after)
+            ⊎ (0 < length lines
+                × Then (DrainsFor λ inner. writes inner lines) (KeepsRest lines rest) before result
+                    after))
+
+    mod _ (writes_all : Writing W (Unit {0})) where
+      abbrev pub WritesAllBuffered : Writing (Writer W) (Unit {0})
+      WritesAllBuffered = Gathers writes_all tt
+
+      abbrev pub PassesLines : Writing (Writer W) (Unit {0})
+      PassesLines before lines result after =
+          ((lines ≡ []) × Stays before result after)
+          ⊎ ((before.pending ≡ []) × Inside (λ inner. writes_all inner lines) before result after)
+          ⊎ Then (λ it. WritesAllBuffered it lines) (λ _. Drains) before result after
+
+      abbrev pub WritesAllLines : Writing (Writer W) (Unit {0})
+      WritesAllLines before bytes result after =
+          (lines : List ℕ) × (rest : List ℕ) × SplitsLines bytes lines rest
+          × Then (λ it. PassesLines it lines) (λ _ it. WritesAllBuffered it rest) before result
+              after
+
+-- ---- `Take`
+
+pub record Limited (R : Type 0) : Type 0 where
+  pub inner : R
+  pub limit : ℕ
+
+mod _ {R : Type 0} where
+  abbrev pub ReadsLimited : Reading R ℕ → Reading (Limited R) ℕ
+  ReadsLimited reads before old new result after =
+      ((before.limit ≡ 0) × (result ≡ Ok 0) × (new ≡ old) × (after ≡ before))
+      ⊎ ((front : List ℕ) × 0 < before.limit
+          × reads before.inner (take before.limit old) front result after.inner
+          × (length front ≡ min before.limit (length old))
+          × (new ≡ front ++ drop before.limit old)
+          × (after.limit + count_in result ≡ before.limit))
+
+  abbrev pub ShowsLimited : Giving R Bytes → Giving (Limited R) Bytes
+  ShowsLimited fills before result after =
+      ((before.limit ≡ 0) × (result ≡ Ok (lent [])) × (after ≡ before))
+      ⊎ ((answer : Answer Bytes) × 0 < before.limit
+          × fills before.inner answer after.inner
+          × (after.limit ≡ before.limit)
+          × (result ≡ elim answer as (λ _. Answer Bytes) [
+            | Ok bytes ↦ Ok (lent (take before.limit bytes.now))
+            | Err error ↦ Err error
+          ]))
+
+  abbrev pub ConsumesLimited : Consuming R → Consuming (Limited R)
+  ConsumesLimited consumes before count after =
+      consumes before.inner (min count before.limit) after.inner
+      × (after.limit ≡ before.limit - count)
+
+-- ---- `Chain`
+
+pub record Chained (A B : Type 0) : Type 0 where
+  pub first : A
+  pub second : B
+  pub is_first_done : Bool
+
+mod _ {A B : Type 0} where
+  abbrev pub InFirst : (A → A → Type 0) → (before after : Chained A B) → Type 0
+  InFirst moves before after =
+      (before.is_first_done ≡ false)
+      × moves before.first after.first
+      × (after ≡ record before { first = after.first })
+
+  abbrev pub InSecond : (B → B → Type 0) → (before after : Chained A B) → Type 0
+  InSecond moves before after =
+      (before.is_first_done ≡ true)
+      × moves before.second after.second
+      × (after ≡ record before { second = after.second })
+
+  abbrev pub Crosses : (A → A → Type 0) → (B → B → Type 0) → (before after : Chained A B) → Type 0
+  Crosses ends begins before after =
+      (before.is_first_done ≡ false)
+      × ends before.first after.first
+      × begins before.second after.second
+      × (after.is_first_done ≡ true)
+
+  abbrev pub ReadsChained : Reading A ℕ → Reading B ℕ → Reading (Chained A B) ℕ
+  ReadsChained first second before old new result after =
+      (InFirst (λ it. first it old new result) before after × (result ≡ Ok 0 → length old ≡ 0))
+      ⊎ ((between : List ℕ) × 0 < length old
+          × (length between ≡ length old)
+          × Crosses (λ it. first it old between (Ok 0)) (λ it. second it between new result) before
+              after)
+      ⊎ InSecond (λ it. second it old new result) before after
+
+  abbrev pub ShowsChained :
+      Giving A Bytes → Giving B Bytes → Giving (Chained A B) Bytes
+  ShowsChained first second before result after =
+      (InFirst (λ it. first it result) before after × ¬ (result ≡ Ok (lent [])))
+      ⊎ Crosses (λ it. first it (Ok (lent []))) (λ it. second it result) before after
+      ⊎ InSecond (λ it. second it result) before after
+
+  abbrev pub ConsumesChained : Consuming A → Consuming B → Consuming (Chained A B)
+  ConsumesChained first second before count after =
+      InFirst (λ it. first it count) before after ⊎ InSecond (λ it. second it count) before after
+
+-- ---- Iterators
+
+-- Reads that were interrupted give nothing.
+abbrev pub YieldsByte :
+    {R : Type 0} → Reading R ℕ → (before : R) → Option (Answer ℕ) → (after : R) → Type 0
+YieldsByte reads before (some (Ok byte)) after = Received reads before [ byte ] after
+YieldsByte {R} reads before (some (Err error)) after =
+    (middle : R) × Received reads before [] middle
+    × Tries reads middle (Err error) after
+    × IsFailure error
+YieldsByte {R} reads before none after =
+    (middle : R) × Received reads before [] middle × Tries reads middle (Ok 0) after
+
+abbrev pub ends_in : (byte : ℕ) → List ℕ → Bool
+ends_in _ [] = false
+ends_in byte (first ∷ rest) = eqb (get_or (first ∷ rest) (length rest) 0) byte
+
+abbrev pub without_end : (byte : ℕ) → List ℕ → List ℕ
+without_end byte bytes = cond (ends_in byte bytes) (take (length bytes - 1) bytes) bytes
+
+abbrev pub without_line_break : List ℕ → List ℕ
+without_line_break line = cond (ends_in 10 line) (without_end 13 (without_end 10 line)) line
+
+abbrev pub YieldsPart : {R : Type 0} (appends : Reading R ℕ) (trim : List ℕ → List ℕ) (before : R)
+    → Option (Answer (List ℕ))
+    → (after : R) → Type 0
+YieldsPart appends trim before (some (Ok part)) after =
+    (whole : List ℕ) × (count : ℕ) × 0 < count
+    × appends before [] whole (Ok count) after
+    × (part ≡ trim whole)
+YieldsPart appends _ before (some (Err error)) after =
+    (whole : List ℕ) × appends before [] whole (Err error) after
+YieldsPart appends _ before none after = (whole : List ℕ) × appends before [] whole (Ok 0) after
+
+pub record Splitting (R : Type 0) : Type 0 where
+  pub inner : R
+  pub delimiter : ℕ

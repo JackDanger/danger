@@ -1,0 +1,338 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A havoc that takes what memory holds. Where that can't be read, the store that follows is stuck.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, address, assign, effect, havoc, meaning, nothing, set, to, write
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Blocks use Assert, From, Leaves as Goes, mem_after, regs_after
+from Rattle.simplify_theory.specs.Dropped use Leaves
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    Simulates-refines, end_returns, go_both, source_does, source_goes, step_both, step_call,
+    step_doomed, step_left, step_right
+from Rattle.simplify_theory.specs.Lemmas.Dropped use address_stays
+from Rattle.simplify_theory.specs.Lemmas.Fused use Quiet-keeps
+from Rattle.simplify_theory.specs.Lemmas.Uses use effect_writes
+from Rattle.simplify_theory.specs.Match use now
+from Rattle.simplify_theory.specs.Uses use All, output
+from Rattle.walk_theory.specs.Filled use Filled, FilledLines, Holds, Spares, done, filled, same
+from Rattle.walk_theory.specs.Lemmas.Bytes use load_of, loaded_bytes
+from Rattle.walk_theory.specs.Lemmas.Frames use write_bytes
+from Rattle.walk_theory.specs.Lemmas.Memory use load-effect, load_past, loaded_effect, stored_effect
+from Rattle.walk_theory.specs.Lemmas.Octets use load_byte
+from Rattle.wide_run.specs.Lemmas.Lending use writes_reads
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, Mem, load, perm_of, refill, ◌⊑◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Memory use can_write, load_bytes, store_bytes, update
+from RattleLemmas.Proofs.Memory use
+    load_bytes-lt, store_bytes_inside, store_bytes_outside, update_other, update_same
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Widths use bytes
+from RattleLists.Cases use below_or_beyond
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bytes_after : (area : ℕ) (ρ : Regs) (m : Mem) (i : Inst) (e : Effect)
+    → AreBytes m.at
+    → effect area ρ m i ≡ some e
+    → AreBytes (mem_after m e).at
+bytes_after area ρ m i nothing h p = h
+bytes_after area ρ m i (set d v) h p = h
+bytes_after area ρ m i (havoc d) h p = h
+bytes_after area ρ m i (write m') h p = write_bytes area ρ m m' i h p
+
+register_stays : (area : ℕ) (ρ : Regs) (m : Mem) (i : Inst) (e : Effect) (n d : ℕ)
+    → ¬ (output i ≡ some d)
+    → effect area ρ m i ≡ some e
+    → regs_after ρ n e d ≡ ρ d
+register_stays area ρ m i nothing n d other p = refl
+register_stays area ρ m i (write m') n d other p = refl
+register_stays area ρ m i (set r v) n d other p =
+    update_other ρ r v d λ is. other (sym (effect_writes area ρ m i (set r v) p) ∙ ap some (sym is))
+register_stays area ρ m i (havoc r) n d other p =
+    update_other ρ r _ d λ is. other (sym (effect_writes area ρ m i (havoc r) p) ∙ ap some (sym is))
+
+load_keeps : (area : ℕ) (ρ : Regs) (m : Mem) (x : Width) (d : Reg) (b : Addr) (e : Effect)
+    → effect area ρ m (Inst.Load x d b) ≡ some e
+    → mem_after m e ≡ m
+load_keeps area ρ m x d b nothing p = refl
+load_keeps area ρ m x d b (set r v) p = refl
+load_keeps area ρ m x d b (havoc r) p = refl
+load_keeps area ρ m x d b (write m') p =
+    absurd (none-ne-some _ (effect_writes area ρ m (Inst.Load x d b) (write m') p))
+
+abbrev IsSet : Effect → Type 0
+IsSet (set r v) = Unit {0}
+IsSet _ = ⊥
+
+only_sets : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (d : Reg) (a : Addr) (e : Effect)
+    → effect area ρ m (Inst.Load w d a) ≡ some e
+    → IsSet e
+unfolding effect
+only_sets area ρ m w d a e p = checked (ltb (address area ρ a + bytes (width w)) (2 ^ 64)) p
+  where
+    by : (o : Option ℕ) → (o >>= to area ρ d) ≡ some e → IsSet e
+    by none q = absurd (none-ne-some e q)
+    by (some u) q = subst IsSet (some-injective _ e q) tt
+
+    checked : (t : Bool)
+        → (only_if t (address area ρ a) >>= λ x. load m (bytes (width w)) x >>= to area ρ d)
+          ≡ some e
+        → IsSet e
+    checked false q = absurd (none-ne-some e q)
+    checked true q = by (load m (bytes (width w)) (address area ρ a)) q
+
+stores_what_is_there :
+    (at : Bytes) (n a : ℕ) → AreBytes at → store_bytes at n a (load_bytes at n a) ≡ at
+stores_what_is_there at n a h = fun_ext λ x. elim (below_or_beyond x a) [
+  | inl below ↦ store_bytes_outside at n a _ x (inl below)
+  | inr from ↦ elim (below_or_beyond x (a + n)) [
+    | inl inside ↦
+        let is : a + (x - a) ≡ x = omega in
+        subst (λ y. store_bytes at n a (load_bytes at n a) y ≡ at y) is
+          (store_bytes_inside at n a _ (x - a) omega ∙ load_byte at h n a (x - a) omega)
+    | inr past ↦ store_bytes_outside at n a _ x (inr past)
+  ]
+]
+
+is_word : (w : Width) (at : Bytes) (a : ℕ)
+    → AreBytes at
+    → load_bytes at (bytes (width w)) a % 2 ^ 64 ≡ load_bytes at (bytes (width w)) a
+is_word Width.W8 at a h = omega (load_bytes-lt at h 1 a)
+is_word Width.W16 at a h = omega (load_bytes-lt at h 2 a)
+is_word Width.W32 at a h = omega (load_bytes-lt at h 4 a)
+is_word Width.W64 at a h = omega (load_bytes-lt at h 8 a)
+
+mod _ (area : ℕ) (w : Width) (a : Addr) where
+  abbrev size : ℕ
+  size = bytes (width w)
+
+  -- what a line that spares the bytes does to memory
+  spared : (ρ : Regs) (m : Mem) (i : Inst) (e : Effect)
+      → Spares w a i
+      → effect area ρ m i ≡ some e
+      → (perm_of (mem_after m e) ≡ perm_of m)
+        × ((u : ℕ)
+            → address area ρ a + size < 2 ^ 64
+            → load m size (address area ρ a) ≡ some u
+            → load (mem_after m e) size (address area ρ a) ≡ some u)
+  spared ρ m i e (inl quiet) p =
+      rw (Quiet-keeps area ρ m i e m quiet p) (refl, λ u fits found. found)
+  spared ρ m i e (inr (inl (x, d, b, is))) p =
+      rw (load_keeps area ρ m x d b e (rw is at p)) (refl, λ u fits found. found)
+  spared ρ m i e (inr (inr (x, b, v, is, clear))) p =
+      let wrote = stored_effect area ρ m x b v e (rw is at p) in
+      rw wrote.is (ap perm_of wrote.made.made,
+        λ u fits found.
+          load_past m wrote.after _ _ _ size _ u wrote.made (clear area ρ fits wrote.fits) found)
+
+  abbrev Has : Reg → Regs → Mem → Type 0
+  Has d ρ m = (address area ρ a + size < 2 ^ 64) × (load m size (address area ρ a) ≡ some (ρ d.id))
+
+  still_has : (d : Reg) (ρ : Regs) (m : Mem) (i : Inst) (e : Effect) (n : ℕ)
+      → Holds w a d (plain i)
+      → effect area ρ m i ≡ some e
+      → Has d ρ m
+      → Has d (regs_after ρ n e) (mem_after m e)
+  still_has d ρ m i e n holds p has =
+      rw (address_stays area ρ m a i e n holds.1 p, register_stays area ρ m i e n d.id holds.2 p)
+        (has.0, (spared ρ m i e holds.0 p).1 _ has.0 has.1)
+
+  abbrev IsOpen : Regs → Mem → Type 0
+  IsOpen ρ m =
+      (address area ρ a + size < 2 ^ 64)
+      × ((k : ℕ) → k < size → can_write (perm_of m (address area ρ a + k)) ≡ true)
+
+  opens : (ρ : Regs) (m : Mem) (v : Operand) (e : Effect)
+      → effect area ρ m (Inst.Store w a v) ≡ some e
+      → IsOpen ρ m
+  opens ρ m v e p =
+      let wrote = stored_effect area ρ m w a v e p in
+      (wrote.fits, λ k l. true_of_Passes _ (wrote.made.can k l))
+
+  was_open : (d : Reg) (ρ : Regs) (m : Mem) (i : Inst) (e : Effect) (n : ℕ)
+      → Holds w a d (plain i)
+      → effect area ρ m i ≡ some e
+      → IsOpen (regs_after ρ n e) (mem_after m e)
+      → IsOpen ρ m
+  was_open d ρ m i e n holds p later =
+      let (fits, can) = rw (address_stays area ρ m a i e n holds.1 p) at later in
+      let alike = (spared ρ m i e holds.0 p).0 in
+      (fits, λ k l. ap (λ perm. can_write (perm (address area ρ a + k))) (sym alike) ∙ can k l)
+
+  loads : (d : Reg) (ρ : Regs) (m : Mem) → IsOpen ρ m → ¬ (effect area ρ m (Inst.Load w d a) ≡ none)
+  loads d ρ m may fails = none-ne-some _ (
+      sym fails
+      ∙ load-effect area ρ m w d a _ may.0
+          (load_of m size _ λ k l. writes_reads _ (rw (may.1 k l) tt)))
+
+  store_keeps : (d : Reg) (ρ : Regs) (m : Mem) (e : Effect)
+      → AreBytes m.at
+      → Has d ρ m
+      → effect area ρ m (Inst.Store w a (Operand.Reg d)) ≡ some e
+      → (mem_after m e ≡ m) × ((n : ℕ) → regs_after ρ n e ≡ ρ)
+  store_keeps d ρ m e h has p =
+      let wrote = stored_effect area ρ m w a (Operand.Reg d) e p in
+      let at = address area ρ a in
+      let word : load_bytes m.at size at ≡ ρ d.id = (loaded_bytes m size at _ has.1).1 in
+      let alike : store_bytes m.at size at (ρ d.id) ≡ m.at =
+        rw (← word) (stores_what_is_there m.at size at h) in
+      rw wrote.is (wrote.made.made ∙ ap (λ own. refill m own m.world) alike, λ n. refl)
+
+mod _ (G G' : Graph) (H : Filled G G') where
+  abbrev At : ℕ → ℕ → Assert
+  At b b' area ρ ρ' m = (b' ≡ b) × (ρ' ≡ ρ) × AreBytes m.at
+
+  mod _ (area : ℕ) (e : End) where
+    jumps : (ρ : Regs) (m : Mem) → Goes e → AreBytes m.at → From G G' At ([], e) ([], e) area ρ ρ m
+    jumps ρ m goes h = source_goes G G' At area ρ ρ m e _ goes λ b c p q.
+        let (c', q', _, _) = H.blocks b c q in
+        go_both G G' At area ρ ρ m e e b b c c' p q p q' (refl, refl, h)
+
+    -- The source goes on to the store, which is stuck.
+    is_doomed : (w : Width) (a : Addr) (d : Reg) (xs between : List Line)
+        → All (Holds w a d) between
+        → (ρ ρ' : Regs) (m : Mem) → ¬ IsOpen area w a ρ m
+        → From G G' At
+            (between ++ (plain (Inst.Store w a (Operand.Reg d)) ∷ xs), e)
+            ([], stuck)
+            area ρ ρ' m
+    is_doomed w a d xs [] _ ρ ρ' m shut =
+        source_does G G' At area ρ ρ' m _ (xs, e) _ λ x p. absurd (shut (opens area w a ρ m _ x p))
+    is_doomed w a d xs (call g args results ∷ rest) all ρ ρ' m shut = absurd all.0
+    is_doomed w a d xs (plain i ∷ rest) all ρ ρ' m shut =
+        let next : Code = (rest ++ (plain (Inst.Store w a (Operand.Reg d)) ∷ xs), e) in
+        source_does G G' At area ρ ρ' m i next _ λ x p.
+          step_doomed G G' At area ρ ρ' m i next _ x 0 p (
+            is_doomed w a d xs rest all.1 _ ρ' _
+              λ later. shut (was_open area w a d ρ m i x 0 all.0 p later))
+
+    mod _ (w : Width) (a : Addr) (d : Reg) (xs ys : List Line)
+        (after : (ρ : Regs) (m : Mem)
+          → AreBytes m.at
+          → From G G' At (xs, e) (ys, e) area ρ ρ m) where
+      holding : (between : List Line)
+          → All (Holds w a d) between
+          → (ρ : Regs) (m : Mem) → AreBytes m.at
+          → Has area w a d ρ m
+          → From G G' At
+              (between ++ (plain (Inst.Store w a (Operand.Reg d)) ∷ xs), e)
+              (between ++ (plain Inst.Nop ∷ ys), e)
+              area ρ ρ m
+      unfolding effect
+      holding [] _ ρ m h has =
+          source_does G G' At area ρ ρ m _ (xs, e) _
+            λ x p.
+              let (quiet, regs) = store_keeps area w a d ρ m x h has p in
+              step_left G G' At area ρ ρ m _ (xs, e) _ x 0 p quiet
+                (rw (regs 0) (
+                  step_right G G' At area ρ ρ m Inst.Nop (xs, e) (ys, e) nothing refl refl
+                    λ n. after ρ m h))
+      holding (call g args results ∷ rest) all ρ m h has = absurd all.0
+      holding (plain i ∷ rest) all ρ m h has =
+          let next : Code = (rest ++ (plain (Inst.Store w a (Operand.Reg d)) ∷ xs), e) in
+          let next' : Code = (rest ++ (plain Inst.Nop ∷ ys), e) in
+          source_does G G' At area ρ ρ m i next _ λ x p.
+            step_both G G' At area ρ ρ m i i next next' x x p p refl λ n. (n,
+              holding rest all.1 _ _ (bytes_after area ρ m i x h p)
+                (still_has area w a d ρ m i x n all.0 p has))
+
+      mod _ (between : List Line) (all : All (Holds w a d) between) (ρ : Regs) (m : Mem)
+          (leaves : Leaves a (Inst.Havoc d)) (h : AreBytes m.at) where
+        abbrev next : Code
+        next = (between ++ (plain (Inst.Store w a (Operand.Reg d)) ∷ xs), e)
+
+        abbrev next' : Code
+        next' = (between ++ (plain Inst.Nop ∷ ys), e)
+
+        abbrev Starts : Type 0
+        Starts =
+            From G G' At (plain (Inst.Havoc d) ∷ next.0, e) (plain (Inst.Load w d a) ∷ next'.0, e)
+              area ρ ρ m
+
+        havocs : effect area ρ m (Inst.Havoc d) ≡ some (havoc d.id)
+        unfolding effect
+        havocs = refl
+
+        stays : (n : ℕ) → address area (regs_after ρ n (havoc d.id)) a ≡ address area ρ a
+        stays n = address_stays area ρ m a (Inst.Havoc d) (havoc d.id) n leaves havocs
+
+        takes : (v : ℕ) → effect area ρ m (Inst.Load w d a) ≡ some (set d.id v) → Starts
+        takes v p =
+            let (fits, found) = loaded_effect area ρ m w d a d.id v p in
+            let at = address area ρ a in
+            let word : load_bytes m.at (bytes (width w)) at ≡ v = (loaded_bytes m _ at v found).1 in
+            let small : v % 2 ^ 64 ≡ v = rw (← word) (is_word w m.at at h) in
+            let has : Has area w a d (regs_after ρ v (havoc d.id)) m =
+              rw (stays v) (fits, found ∙ ap some (sym (update_same ρ d.id _ ∙ small))) in
+            step_both G G' At area ρ ρ m (Inst.Havoc d) (Inst.Load w d a) next next' (havoc d.id)
+              (set d.id v) havocs p refl
+              λ n. (v,
+                subst
+                  (λ u.
+                    From G G' At next next' area (regs_after ρ v (havoc d.id)) (update ρ d.id u) m)
+                  small (holding between all _ m h has))
+
+        pub starts : (found : Option Effect) → effect area ρ m (Inst.Load w d a) ≡ found → Starts
+        starts none p = step_doomed G G' At area ρ ρ m (Inst.Havoc d) next _ (havoc d.id) 0 havocs (
+            is_doomed w a d xs between all _ ρ m
+              λ later. loads area w a d ρ m (rw (stays 0) at later) p)
+        starts (some (set r v)) p =
+            let is : r ≡ d.id = some-injective _ _ (effect_writes area ρ m _ (set r v) p) in
+            takes v (rw is at p)
+        starts (some nothing) p = absurd (only_sets area ρ m w d a nothing p)
+        starts (some (havoc r)) p = absurd (only_sets area ρ m w d a (havoc r) p)
+        starts (some (write m')) p = absurd (only_sets area ρ m w d a (write m') p)
+
+  ends : (area : ℕ) (e : End) (ρ : Regs) (m : Mem)
+      → AreBytes m.at
+      → From G G' At ([], e) ([], e) area ρ ρ m
+  ends area (jump l) ρ m = jumps area (jump l) ρ m tt
+  ends area (branch t a b) ρ m = jumps area (branch t a b) ρ m tt
+  ends area (switch r cases o) ρ m = jumps area (switch r cases o) ρ m tt
+  ends area (return vs) ρ m = λ h. end_returns G G' At area ρ ρ m vs vs refl
+  ends area stuck ρ m = jumps area stuck ρ m tt
+
+  lines : (area : ℕ) (e : End) {xs ys : List Line}
+      → FilledLines xs ys
+      → (ρ : Regs) (m : Mem) → AreBytes m.at
+      → From G G' At (xs, e) (ys, e) area ρ ρ m
+  lines area e done ρ m h = ends area e ρ m h
+  lines area e (same {xs} {ys} (plain i) rest) ρ m h =
+      source_does G G' At area ρ ρ m i (xs, e) _
+        λ x p.
+          step_both G G' At area ρ ρ m i i (xs, e) (ys, e) x x p p refl
+            λ n. (n, lines area e rest _ _ (bytes_after area ρ m i x h p))
+  lines area e (same {xs} {ys} (call g args results) rest) ρ m h =
+      step_call G G' At area ρ ρ m g args args results results (xs, e) (ys, e) refl
+        λ ws at w words are_bytes. lines area e rest _ _ are_bytes
+  lines area e (filled {xs} {ys} w a d between leaves all rest) ρ m h =
+      starts area e w a d xs ys (lines area e rest) between all ρ m leaves h _ refl
+
+  pub filled_refines : meaning G ⊑ meaning G'
+  filled_refines = Simulates-refines G G' At record {
+    area = H.area;
+    entry = λ base ws m z words are_bytes. now z (
+        subst
+          (λ ps.
+            From G G' At ([], jump 0) ([], jump 0) base (assign (λ q. z q % 2 ^ 64) G.params ws)
+              (assign (λ q. z q % 2 ^ 64) ps ws) m)
+          (sym H.params) (ends base (jump 0) _ m are_bytes));
+    blocks = λ b b' c c' p p'. record {
+      run = λ area ρ ρ' m at.
+          let (c₁, p₁, changed, same_end) = H.blocks b c p in
+          let is : c₁ ≡ c' = some-injective c₁ c' (sym p₁ ∙ rw (← at.0) p') in
+          subst (λ own. From G G' At c own area ρ ρ' m) is
+            (subst (λ end. From G G' At c (c₁.0, end) area ρ ρ' m) (sym same_end)
+              (rw at.1 (lines area c.1 changed ρ m at.2)));
+    };
+  }

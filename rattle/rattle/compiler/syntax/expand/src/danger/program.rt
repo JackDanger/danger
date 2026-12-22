@@ -1,0 +1,961 @@
+use super::{Errors, Refusal, refuse, text_at};
+use base::Span;
+use syntax::{Expr, ExprKind, File, Ident, Item, ItemKind, List};
+
+#[derive(Drop)]
+pub(crate) enum Unit {
+    Kept,
+    Erased,
+    Written(String),
+    Process(usize),
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum SharedKind {
+    Atomic { atomic: String },
+    Array { atomic: String, element: String, length: String },
+    Mutex { inner: String },
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Shared {
+    pub(crate) name: String,
+    pub(crate) kind: SharedKind,
+    pub(crate) init: String,
+    pub(crate) is_by_index: bool,
+    pub(crate) align: Option<String>,
+    pub(crate) level: Option<u64>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Process {
+    pub(crate) name: String,
+    pub(crate) index: Option<String>,
+    pub(crate) low: String,
+    pub(crate) high: String,
+    pub(crate) is_daemon: bool,
+    pub(crate) is_dormant: bool,
+    pub(crate) is_unfair: bool,
+    pub(crate) may_panic: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) reply: Option<String>,
+}
+
+impl Process {
+    pub(crate) fn message_type(&self) -> String {
+        match &self.message {
+            Some(message) => message.clone(),
+            None => String::from("::std::danger::NoMailbox"),
+        }
+    }
+
+    pub(crate) fn count(&self) -> String {
+        match &self.index {
+            Some(_) => format!("((({}) as usize) - (({}) as usize))", self.high, self.low),
+            None => String::from("1"),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Program {
+    pub(crate) shared: Vec<Shared>,
+    pub(crate) processes: Vec<Process>,
+    pub(crate) messages: Vec<String>,
+    pub(crate) params: Vec<(String, String)>,
+    pub(crate) functions: Vec<String>,
+    takes: Vec<Takes>,
+    units: Vec<(u32, Unit)>,
+    pub(crate) is_model: bool,
+    pub(crate) is_root: bool,
+    pub(crate) aux: Vec<AuxState>,
+    pub(crate) invariants: Vec<Invariant>,
+    pub(crate) expects: Vec<Expectation>,
+    pub(crate) variants: Vec<String>,
+    pub(crate) observed: Vec<Observed>,
+    pub(crate) properties: Vec<Property>,
+    pub(crate) transitions: Vec<Invariant>,
+    pub(crate) monitors: Vec<Monitor>,
+    pub(crate) specs: Vec<Spec>,
+    pub(crate) refinements: Vec<Refinement>,
+    pub(crate) selected_spec: Option<usize>,
+    pub(crate) strong: Vec<(String, Span)>,
+    pub(crate) model_name: Option<String>,
+}
+
+/// A variable of a process that a predicate reads, as `node[i].active` or `n.active`.
+#[derive(Clone, Drop)]
+pub(crate) struct Observed {
+    pub(crate) process: usize,
+    pub(crate) name: String,
+    pub(crate) ty: String,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) enum Temporal {
+    LeadsTo,
+    Eventually,
+    AlwaysEventually,
+    EventuallyAlways,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Property {
+    pub(crate) name: String,
+    pub(crate) temporal: Temporal,
+    pub(crate) holds: Invariant,
+    pub(crate) target: Option<Invariant>,
+    pub(crate) bound: Option<(String, String, String)>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Monitor {
+    pub(crate) name: String,
+    pub(crate) observes: String,
+    pub(crate) vars: Vec<AuxState>,
+    pub(crate) states: Vec<String>,
+    pub(crate) hot_states: Vec<usize>,
+    pub(crate) entries: Vec<Option<(String, u32)>>,
+    pub(crate) start: usize,
+    pub(crate) handlers: Vec<Handler>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct SpecAction {
+    pub(crate) name: String,
+    pub(crate) bindings: Vec<(String, String)>,
+    pub(crate) guard: Option<String>,
+    pub(crate) body: String,
+    pub(crate) is_fair: bool,
+    pub(crate) is_strong: bool,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Spec {
+    pub(crate) name: String,
+    pub(crate) vars: Vec<AuxState>,
+    pub(crate) actions: Vec<SpecAction>,
+    pub(crate) invariants: Vec<Invariant>,
+    pub(crate) properties: Vec<Property>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Refinement {
+    pub(crate) spec: String,
+    pub(crate) bindings: Vec<(String, String, u32)>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Handler {
+    pub(crate) state: usize,
+    pub(crate) pattern: String,
+    pub(crate) guard: Option<String>,
+    pub(crate) body: String,
+    pub(crate) body_start: u32,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct AuxState {
+    pub(crate) name: String,
+    pub(crate) ty: String,
+    pub(crate) init: String,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Invariant {
+    pub(crate) name: String,
+    pub(crate) start: u32,
+    pub(crate) holds: String,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Expectation {
+    pub(crate) variants: Vec<String>,
+    pub(crate) verdict: String,
+    pub(crate) property: Option<String>,
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Takes {
+    pub(crate) lowest: Option<u64>,
+    pub(crate) unleveled: bool,
+    pub(crate) blocks: bool,
+    pub(crate) uses_globals: bool,
+}
+
+impl Takes {
+    fn with(self, other: Takes) -> Takes {
+        let lowest = match (self.lowest, other.lowest) {
+            (Some(one), Some(two)) if two < one => Some(two),
+            (Some(one), _) => Some(one),
+            (None, two) => two,
+        };
+        Takes {
+            lowest,
+            unleveled: self.unleveled || other.unleveled,
+            blocks: self.blocks || other.blocks,
+            uses_globals: self.uses_globals || other.uses_globals,
+        }
+    }
+}
+
+const PRIMITIVES: [&str; 12] = [
+    "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "u128",
+];
+
+pub(crate) fn atomic_of(primitive: &str) -> Option<String> {
+    let mut known = false;
+    for name in PRIMITIVES {
+        if name == primitive && primitive != "u128" {
+            known = true;
+        }
+    }
+    if !known {
+        return None;
+    }
+    let mut out = String::from("::std::sync::atomic::Atomic");
+    let mut first = true;
+    for character in primitive.chars() {
+        if first {
+            out.push(character.to_ascii_uppercase());
+            first = false;
+        } else {
+            out.push(character);
+        }
+    }
+    Some(out)
+}
+
+fn has_attribute(item: Item<'_>, name: &str) -> bool {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        if attributes.element(index).name().as_str() == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn align_of(text: &str, item: Item<'_>) -> Option<String> {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() == "align" {
+            let arguments = attribute.arguments();
+            if let Some(first) = arguments.get(0) {
+                return Some(String::from(text_at(text, first.span())));
+            }
+        }
+    }
+    None
+}
+
+fn kind_of(type_text: &str) -> Option<SharedKind> {
+    let written = type_text.trim();
+    if let Some(atomic) = atomic_of(written) {
+        return Some(SharedKind::Atomic { atomic });
+    }
+    if written.starts_with('[') && written.ends_with(']') {
+        let inside = &written[1..written.len() - 1];
+        let semicolon = inside.rfind(';')?;
+        let element = inside[..semicolon].trim();
+        let length = inside[semicolon + 1..].trim();
+        let atomic = atomic_of(element)?;
+        return Some(SharedKind::Array {
+            atomic,
+            element: String::from(element),
+            length: String::from(length),
+        });
+    }
+    if written.starts_with("Mutex<") && written.ends_with('>') {
+        let inner = written[6..written.len() - 1].trim();
+        return Some(SharedKind::Mutex { inner: String::from(inner) });
+    }
+    None
+}
+
+fn number_in(text: &str) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut digits = 0;
+    for character in text.trim().chars() {
+        if character == '_' {
+            continue;
+        }
+        let digit = character.to_digit(10)?;
+        value = value.checked_mul(10)?.checked_add(digit as u64)?;
+        digits += 1;
+    }
+    if digits == 0 { None } else { Some(value) }
+}
+
+fn has_word(words: List<'_, Ident<'_>>, word: &str) -> bool {
+    for index in 0..words.len() {
+        if words.element(index).as_str() == word {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reserved(name: &str) -> bool {
+    name.starts_with("__dg_") || name.starts_with("proc_")
+}
+
+fn range_ends(text: &str, range: Option<Expr<'_>>) -> (String, String) {
+    match range {
+        Some(range) => match range.kind() {
+            ExprKind::Range {
+                start: Some(start),
+                end: Some(end),
+                is_inclusive: false,
+            } => (
+                String::from(text_at(text, start.span())),
+                String::from(text_at(text, end.span())),
+            ),
+            _ => (String::from("0"), String::from(text_at(text, range.span()))),
+        },
+        None => (String::from("0"), String::from("1")),
+    }
+}
+
+impl Program {
+    pub(crate) fn has_processes(&self) -> bool {
+        !self.processes.is_empty()
+    }
+
+    pub(crate) fn has_state(&self) -> bool {
+        self.has_processes() || !self.shared.is_empty() || !self.aux.is_empty()
+    }
+
+    pub(crate) fn unit_of(&self, item: Item<'_>) -> Unit {
+        let start = item.span().start();
+        for (at, unit) in &self.units {
+            if *at == start {
+                return match unit {
+                    Unit::Kept => Unit::Kept,
+                    Unit::Erased => Unit::Erased,
+                    Unit::Written(text) => Unit::Written(text.clone()),
+                    Unit::Process(index) => Unit::Process(*index),
+                };
+            }
+        }
+        Unit::Kept
+    }
+
+    pub(crate) fn shared_named(&self, name: &str) -> Option<&Shared> {
+        for shared in &self.shared {
+            if shared.name.as_str() == name {
+                return Some(shared);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn process_named(&self, name: &str) -> Option<&Process> {
+        for process in &self.processes {
+            if process.name.as_str() == name {
+                return Some(process);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn is_aux(&self, name: &str) -> bool {
+        self.is_model && self.aux.iter().any(|it| it.name.as_str() == name)
+    }
+
+    pub(crate) fn observed_at(&self, process: usize, name: &str) -> Option<usize> {
+        let mut k = 0;
+        for observed in &self.observed {
+            if observed.process == process {
+                if observed.name.as_str() == name {
+                    return Some(k);
+                }
+                k += 1;
+            }
+        }
+        None
+    }
+
+    /// How many variables of the process that reads the most a predicate reads.
+    pub(crate) fn observed_per_process(&self) -> usize {
+        let mut most = 0;
+        for process in 0..self.processes.len() {
+            let count = self.observed.iter().filter(|it| it.process == process).count();
+            if count > most {
+                most = count;
+            }
+        }
+        most
+    }
+
+    pub(crate) fn observe(&mut self, process: usize, name: &str, ty: String) {
+        if self.observed_at(process, name).is_none() {
+            self.observed.push(Observed { process, name: String::from(name), ty });
+        }
+    }
+
+    pub(crate) fn process_index(&self, name: &str) -> Option<usize> {
+        self.processes.iter().position(|it| it.name.as_str() == name)
+    }
+
+    /// An integer the text stands for, directly or as a `param` with such a value.
+    pub(crate) fn number_of(&self, text: &str) -> Option<u64> {
+        self.level_of(text)
+    }
+
+    pub(crate) fn passes_globals(&self, name: &str) -> bool {
+        self.is_root && self.has_processes() && self.takes_of(name).uses_globals
+    }
+
+    pub(crate) fn fetches_globals(&self, name: &str) -> bool {
+        !self.is_root && self.has_state() && self.takes_of(name).uses_globals
+    }
+
+    pub(crate) fn takes_of(&self, name: &str) -> Takes {
+        for (index, function) in self.functions.iter().enumerate() {
+            if function.as_str() == name && index < self.takes.len() {
+                return self.takes[index];
+            }
+        }
+        Takes::default()
+    }
+
+    pub(crate) fn summarize(&mut self, found: Vec<(String, Takes, Vec<String>)>) {
+        let mut takes = Vec::new();
+        for function in &self.functions {
+            let mut own = Takes::default();
+            for (name, direct, _) in &found {
+                if name == function {
+                    own = own.with(*direct);
+                }
+            }
+            takes.push(own);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (name, _, callees) in &found {
+                let Some(caller) = self.functions.iter().position(|it| it == name) else {
+                    continue;
+                };
+                for callee in callees {
+                    if let Some(at) = self.functions.iter().position(|it| it == callee) {
+                        let merged = takes[caller].with(takes[at]);
+                        if merged != takes[caller] {
+                            takes[caller] = merged;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.takes = takes;
+    }
+
+    pub(crate) fn defines(&self, name: &str) -> bool {
+        for function in &self.functions {
+            if function.as_str() == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn param_value(&self, name: &str) -> Option<String> {
+        self.params.iter().find(|it| it.0.as_str() == name).map(|it| it.1.clone())
+    }
+
+    fn level_of(&self, text: &str) -> Option<u64> {
+        if let Some(value) = number_in(text) {
+            return Some(value);
+        }
+        for (name, value) in &self.params {
+            if name.as_str() == text.trim() {
+                return number_in(value.as_str());
+            }
+        }
+        None
+    }
+
+    fn add_message(&mut self, message: &str) {
+        for known in &self.messages {
+            if known.as_str() == message {
+                return;
+            }
+        }
+        self.messages.push(String::from(message));
+    }
+
+    pub(crate) fn of(text: &str, file: &File<'_>, is_model: bool, features: &[String], is_root: bool, errors: &mut Errors) -> Program {
+        let mut program = Program {
+            shared: Vec::new(),
+            processes: Vec::new(),
+            messages: Vec::new(),
+            params: Vec::new(),
+            functions: Vec::new(),
+            takes: Vec::new(),
+            units: Vec::new(),
+            is_model,
+            is_root,
+            aux: Vec::new(),
+            invariants: Vec::new(),
+            expects: Vec::new(),
+            variants: Vec::new(),
+            observed: Vec::new(),
+            properties: Vec::new(),
+            transitions: Vec::new(),
+            monitors: Vec::new(),
+            specs: Vec::new(),
+            refinements: Vec::new(),
+            selected_spec: None,
+            strong: Vec::new(),
+            model_name: None,
+        };
+        let items = file.items();
+        let mut main = None;
+        let mut overrides: Vec<(String, String)> = Vec::new();
+        for pass in 0..2 {
+            for index in 0..items.len() {
+                let ItemKind::Model { name, values, .. } = items.element(index).kind() else {
+                    continue;
+                };
+                let applies = match name {
+                    None => pass == 0,
+                    Some(name) => {
+                        let selected = pass == 1 && features.iter().any(|it| it.as_str() == name.as_str());
+                        if selected {
+                            program.model_name = Some(String::from(name.as_str()));
+                        }
+                        selected
+                    }
+                };
+                if !applies || !is_model {
+                    continue;
+                }
+                for at in 0..values.len() {
+                    let field = values.element(at);
+                    let value = String::from(text_at(text, field.value().span()));
+                    match overrides.iter().position(|it| it.0.as_str() == field.name().as_str()) {
+                        Some(found) => overrides[found].1 = value,
+                        None => overrides.push((String::from(field.name().as_str()), value)),
+                    }
+                }
+            }
+        }
+        for index in 0..items.len() {
+            let item = items.element(index);
+            if let ItemKind::Param { name, value: Some(value), .. } = item.kind() {
+                let value = match overrides.iter().find(|it| it.0.as_str() == name.as_str()) {
+                    Some(found) => found.1.clone(),
+                    None => String::from(text_at(text, value.span())),
+                };
+                program.params.push((String::from(name.as_str()), value));
+            }
+        }
+        for index in 0..items.len() {
+            let item = items.element(index);
+            let start = item.span().start();
+            if has_attribute(item, if is_model { "native" } else { "model" }) {
+                program.units.push((start, Unit::Erased));
+                continue;
+            }
+            match item.kind() {
+                ItemKind::Module { .. } => {}
+                ItemKind::Function(function) => {
+                    let name = function.name();
+                    if name.as_str() == "main" {
+                        main = Some(name.span());
+                    }
+                    if is_reserved(name.as_str()) {
+                        refuse(errors, name.span(), Refusal::ReservedName);
+                    }
+                    program.functions.push(String::from(name.as_str()));
+                }
+                ItemKind::Struct(it) if is_reserved(it.name().as_str()) => {
+                    refuse(errors, it.name().span(), Refusal::ReservedName)
+                }
+                ItemKind::Enum(it) if is_reserved(it.name().as_str()) => {
+                    refuse(errors, it.name().span(), Refusal::ReservedName)
+                }
+                ItemKind::Shared { name, ty, level, value } => {
+                    let type_text = text_at(text, ty.span());
+                    let Some(kind) = kind_of(type_text) else {
+                        refuse(errors, ty.span(), Refusal::SharedType);
+                        continue;
+                    };
+                    let Some(value) = value else {
+                        refuse(errors, name.span(), Refusal::MissingInitializer);
+                        continue;
+                    };
+                    let level = match level {
+                        None => None,
+                        Some(level) => {
+                            if !matches!(kind, SharedKind::Mutex { .. }) {
+                                refuse(errors, level.span(), Refusal::LevelOnAtomic);
+                            }
+                            let found = program.level_of(text_at(text, level.span()));
+                            if found.is_none() {
+                                refuse(errors, level.span(), Refusal::LevelValue);
+                            }
+                            found
+                        }
+                    };
+                    let is_by_index = matches!(value.kind(), ExprKind::Closure(_));
+                    program.shared.push(Shared {
+                        name: String::from(name.as_str()),
+                        kind,
+                        init: String::from(text_at(text, value.span())),
+                        is_by_index,
+                        align: align_of(text, item),
+                        level,
+                    });
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Aux { name, ty, value } => {
+                    match value {
+                        Some(value) => program.aux.push(AuxState {
+                            name: String::from(name.as_str()),
+                            ty: String::from(text_at(text, ty.span())),
+                            init: String::from(text_at(text, value.span())),
+                        }),
+                        None => refuse(errors, name.span(), Refusal::MissingInitializer),
+                    }
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Param { name, ty, value } => match value {
+                    Some(_) => {
+                        let value = program.param_value(name.as_str()).unwrap_or_default();
+                        program.units.push((
+                            start,
+                            Unit::Written(format!("pub const {}: {} = {};", name.as_str(), text_at(text, ty.span()), value)),
+                        ))
+                    }
+                    None => refuse(errors, name.span(), Refusal::MissingInitializer),
+                },
+                ItemKind::VariantFlag { name } => {
+                    program.variants.push(String::from(name.as_str()));
+                    program.units.push((
+                    start,
+                    Unit::Written(format!(
+                        "pub const {0}: bool = cfg!(feature = \"{0}\");",
+                        name.as_str()
+                    )),
+                    ));
+                }
+                ItemKind::Invariant { name, holds } => {
+                    program.invariants.push(Invariant {
+                        name: String::from(name.as_str()),
+                        start: holds.span().start(),
+                        holds: String::from(text_at(text, holds.span())),
+                    });
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Expect { variants, model, verdict, property } => {
+                    let mut names = Vec::new();
+                    for at in 0..variants.len() {
+                        names.push(String::from(variants.element(at).as_str()));
+                    }
+                    program.expects.push(Expectation {
+                        variants: names,
+                        verdict: String::from(verdict.as_str()),
+                        property: property.map(|it| String::from(it.as_str())),
+                        model: model.map(|it| String::from(it.as_str())),
+                    });
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Fair { strength, name, index, label } => {
+                    if strength.as_str() != "weak" && strength.as_str() != "strong" {
+                        refuse(errors, strength.span(), Refusal::FairWord);
+                    }
+                    if strength.as_str() == "strong" {
+                        if index.is_some() || label.is_some() {
+                            refuse(errors, name.span(), Refusal::StrongMember);
+                        } else {
+                            program.strong.push((String::from(name.as_str()), name.span()));
+                        }
+                    }
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Transition { name, holds } => {
+                    program.transitions.push(Invariant {
+                        name: String::from(name.as_str()),
+                        start: holds.span().start(),
+                        holds: String::from(text_at(text, holds.span())),
+                    });
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Property { name, bound, range, words, holds, target } => {
+                    let temporal = if target.is_some() {
+                        Temporal::LeadsTo
+                    } else if words.len() == 2 && words.element(0).as_str() == "always" {
+                        Temporal::AlwaysEventually
+                    } else if words.len() == 2 {
+                        Temporal::EventuallyAlways
+                    } else {
+                        Temporal::Eventually
+                    };
+                    let bound = match (bound, range) {
+                        (Some(bound), range) => {
+                            let (low, high) = range_ends(text, range);
+                            Some((String::from(bound.as_str()), low, high))
+                        }
+                        _ => None,
+                    };
+                    let predicate = |expr: Expr<'_>| Invariant {
+                        name: String::from(name.as_str()),
+                        start: expr.span().start(),
+                        holds: String::from(text_at(text, expr.span())),
+                    };
+                    program.properties.push(Property {
+                        name: String::from(name.as_str()),
+                        temporal,
+                        holds: predicate(holds),
+                        target: target.map(predicate),
+                        bound,
+                    });
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Monitor { name, observes, members } => {
+                    if let Some(monitor) = monitor_of(text, name, observes, members, errors) {
+                        program.monitors.push(monitor);
+                    }
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Spec { name, members } => {
+                    program.specs.push(spec_of(text, name, members, errors));
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Refines { name, bindings } => {
+                    let mut mapped = Vec::new();
+                    for at in 0..bindings.len() {
+                        let field = bindings.element(at);
+                        mapped.push((
+                            String::from(field.name().as_str()),
+                            String::from(text_at(text, field.value().span())),
+                            field.value().span().start(),
+                        ));
+                    }
+                    program.refinements.push(Refinement {
+                        spec: String::from(name.as_str()),
+                        bindings: mapped,
+                    });
+                    program.units.push((start, Unit::Erased));
+                }
+                ItemKind::Model { .. } => {
+                    program.units.push((start, Unit::Erased))
+                }
+                ItemKind::Proc { name, index, range, words, message, reply, .. }
+                | ItemKind::Machine { name, index, range, words, message, reply, .. } => {
+                    if is_reserved(name.as_str()) {
+                        refuse(errors, name.span(), Refusal::ReservedName);
+                    }
+                    let (low, high) = range_ends(text, range);
+                    if let Some(message) = message {
+                        program.add_message(text_at(text, message.span()));
+                    }
+                    program.units.push((start, Unit::Process(program.processes.len())));
+                    program.processes.push(Process {
+                        name: String::from(name.as_str()),
+                        index: index.map(|it| String::from(it.as_str())),
+                        low,
+                        high,
+                        is_daemon: has_word(words, "daemon"),
+                        is_dormant: has_word(words, "dormant"),
+                        is_unfair: has_word(words, "unfair"),
+                        may_panic: has_attribute(item, "may_panic"),
+                        message: message.map(|it| String::from(text_at(text, it.span()))),
+                        reply: reply.map(|it| String::from(text_at(text, it.span()))),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(main) = main
+            && program.has_processes()
+        {
+            refuse(errors, main, Refusal::MainBesideProcess);
+        }
+        if is_model {
+            for feature in features {
+                if let Some(wanted) = feature.strip_prefix("danger_spec_")
+                    && let Some(idx) = program.specs.iter().position(|it| it.name.as_str() == wanted)
+                {
+                    program.selected_spec = Some(idx);
+                    // In standalone spec mode, erase processes so only helper functions + the spec run.
+                    for unit in &mut program.units {
+                        if matches!(unit.1, Unit::Process(_)) {
+                            unit.1 = Unit::Erased;
+                        }
+                    }
+                    program.processes.clear();
+                    program.invariants.clear();
+                    program.properties.clear();
+                    program.transitions.clear();
+                    program.refinements.clear();
+                    program.strong.clear();
+                    break;
+                }
+            }
+            for monitor in &program.monitors {
+                program.aux.push(AuxState {
+                    name: monitor.name.clone(),
+                    ty: format!("__DgMonitor_{}", monitor.name),
+                    init: format!("__DgMonitor_{}::__dg_new()", monitor.name),
+                });
+            }
+        }
+        for (name, span) in &program.strong {
+            if program.process_named(name.as_str()).is_none() {
+                refuse(errors, *span, Refusal::UnknownProcess);
+            }
+        }
+        program
+    }
+}
+
+fn monitor_of(
+    text: &str,
+    name: Ident<'_>,
+    observes: syntax::Type<'_>,
+    members: List<'_, syntax::Member<'_>>,
+    errors: &mut Errors,
+) -> Option<Monitor> {
+    let mut monitor = Monitor {
+        name: String::from(name.as_str()),
+        observes: String::from(text_at(text, observes.span())),
+        vars: Vec::new(),
+        states: Vec::new(),
+        hot_states: Vec::new(),
+        entries: Vec::new(),
+        start: 0,
+        handlers: Vec::new(),
+    };
+    for at in 0..members.len() {
+        match members.element(at).kind() {
+            ItemKind::StateVar { name, ty, value } => match value {
+                Some(value) => monitor.vars.push(AuxState {
+                    name: String::from(name.as_str()),
+                    ty: String::from(text_at(text, ty.span())),
+                    init: String::from(text_at(text, value.span())),
+                }),
+                None => refuse(errors, name.span(), Refusal::MissingInitializer),
+            },
+            ItemKind::State { words, name, members: inner } => {
+                let state = monitor.states.len();
+                monitor.states.push(String::from(name.as_str()));
+                monitor.entries.push(None);
+                if has_word(words, "start") {
+                    monitor.start = state;
+                }
+                if has_word(words, "hot") {
+                    monitor.hot_states.push(state);
+                }
+                for position in 0..inner.len() {
+                    match inner.element(position).kind() {
+                        ItemKind::Entry { body } => {
+                            monitor.entries[state] = Some((String::from(body.as_str()), body.span().start()));
+                        }
+                        ItemKind::Handler { pattern, guard, body, .. } => monitor.handlers.push(Handler {
+                            state,
+                            pattern: String::from(text_at(text, pattern.span())),
+                            guard: guard.map(|it| String::from(text_at(text, it.span()))),
+                            body: String::from(body.as_str()),
+                            body_start: body.span().start(),
+                        }),
+                        _ => refuse(errors, inner.element(position).span(), Refusal::MonitorMember),
+                    }
+                }
+            }
+            _ => refuse(errors, members.element(at).span(), Refusal::MonitorMember),
+        }
+    }
+    if monitor.states.is_empty() { None } else { Some(monitor) }
+}
+
+fn spec_of(
+    text: &str,
+    name: Ident<'_>,
+    members: List<'_, syntax::Member<'_>>,
+    errors: &mut Errors,
+) -> Spec {
+    let mut spec = Spec {
+        name: String::from(name.as_str()),
+        vars: Vec::new(),
+        actions: Vec::new(),
+        invariants: Vec::new(),
+        properties: Vec::new(),
+    };
+    for at in 0..members.len() {
+        match members.element(at).kind() {
+            ItemKind::StateVar { name, ty, value } => match value {
+                Some(value) => spec.vars.push(AuxState {
+                    name: String::from(name.as_str()),
+                    ty: String::from(text_at(text, ty.span())),
+                    init: String::from(text_at(text, value.span())),
+                }),
+                None => refuse(errors, name.span(), Refusal::MissingInitializer),
+            },
+            ItemKind::Action { words, name, bindings, guard, body } => {
+                let mut params = Vec::new();
+                for idx in 0..bindings.len() {
+                    let b = bindings.element(idx);
+                    params.push((
+                        String::from(b.name().as_str()),
+                        String::from(text_at(text, b.value().span())),
+                    ));
+                }
+                let is_strong = has_word(words, "strong");
+                let is_fair = has_word(words, "fair") || is_strong;
+                spec.actions.push(SpecAction {
+                    name: String::from(name.as_str()),
+                    bindings: params,
+                    guard: guard.map(|it| String::from(text_at(text, it.span()))),
+                    body: String::from(body.as_str()),
+                    is_fair,
+                    is_strong,
+                });
+            }
+            ItemKind::Invariant { name, holds } => {
+                spec.invariants.push(Invariant {
+                    name: String::from(name.as_str()),
+                    start: holds.span().start(),
+                    holds: String::from(text_at(text, holds.span())),
+                });
+            }
+            ItemKind::Property { name, bound, range, words, holds, target } => {
+                let temporal = if target.is_some() {
+                    Temporal::LeadsTo
+                } else if words.len() == 2 && words.element(0).as_str() == "always" {
+                    Temporal::AlwaysEventually
+                } else if words.len() == 2 {
+                    Temporal::EventuallyAlways
+                } else {
+                    Temporal::Eventually
+                };
+                let bound = match (bound, range) {
+                    (Some(bound), range) => {
+                        let (low, high) = range_ends(text, range);
+                        Some((String::from(bound.as_str()), low, high))
+                    }
+                    _ => None,
+                };
+                let predicate = |expr: Expr<'_>| Invariant {
+                    name: String::from(name.as_str()),
+                    start: expr.span().start(),
+                    holds: String::from(text_at(text, expr.span())),
+                };
+                spec.properties.push(Property {
+                    name: String::from(name.as_str()),
+                    temporal,
+                    holds: predicate(holds),
+                    target: target.map(predicate),
+                    bound,
+                });
+            }
+            _ => {}
+        }
+    }
+    spec
+}

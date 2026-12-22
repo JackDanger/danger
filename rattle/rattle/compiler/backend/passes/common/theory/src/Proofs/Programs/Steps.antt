@@ -1,0 +1,626 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The source answers each of the target's steps with a step of the same thread.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, asks, usage_after
+from RattleDenotation.Operations use
+    Invocation, Request, RequestAnswer, Room, abort, await_reply, call, for_frame, for_tables,
+    on_memory, on_world, reserve, spawn, system_call
+from RattleDenotation.Platform use Event, OpenCall, spawn_refused
+from RattleInstances.Fairness use missed_writes, mover
+from RattleInstances.Machine use
+    Step, StepBy, calls_platform, cleans_up, exhausts, halts, misuses_platform, moves, pauses,
+    performs, schedules, spawn_fails, spawns, violates, wakes_up
+from RattleInstances.Program use Program
+from RattleInstances.Thread use ThreadStep, calls, chooses, reserves, returns
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use History, Message, learn
+from RattleMachine.Machine use Outcome, State, awaken, halted, is_asleep, running, stopped
+from RattleMachine.Thread use Caller, Thread, at_node, new_thread
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds
+from RattleMirOptimizer.Proofs.Declaring use Change, ProgramSetting, after_change
+from RattleMirOptimizer.Proofs.Discipline.Functions use both_true, either_true
+from RattleMirOptimizer.Proofs.Discipline.Sleepers use
+    call_stays, fewer_without, neat_cleanup, request_sleeps
+from RattleMirOptimizer.Proofs.Hiding.Known use named_within, operation_within, value_within
+from RattleMirOptimizer.Proofs.Hiding.Later use Later, same_cleanup, with_own
+from RattleMirOptimizer.Proofs.Hiding.Memories use same_self
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    AreNamed, Grows, Known, Secrets, Stored, knowing, no_secrets, recalling
+from RattleMirOptimizer.Proofs.Hiding.Tidy use Tidy
+from RattleMirOptimizer.Proofs.Hiding.Worlds use hidden_call
+from RattleMirOptimizer.Proofs.Lists use found_below, found_in_set, set_keeps_length
+from RattleMirOptimizer.Proofs.Programs.Aborting use
+    AtAbort, AtSuch, IsAt, Stalls, found_after_set, is_aborting, is_building, is_choosing,
+    is_reserving
+use RattleMirOptimizer.Proofs.Programs.Answers
+from RattleMirOptimizer.Proofs.Programs.Answers use
+    Answered, after_later, apart_from, in_two_steps, knows, openly, plan, same_missed, same_worlds
+from RattleMirOptimizer.Proofs.Programs.Basics use
+    Anyone, IsAsleep, both_undefined, does_wait, is_by, is_wait, may_wait, source_done
+from RattleMirOptimizer.Proofs.Programs.Histories use Agree, Mirrors, agree_learn
+from RattleMirOptimizer.Proofs.Programs.Leading use running_in
+use RattleMirOptimizer.Proofs.Programs.Moving
+from RattleMirOptimizer.Proofs.Programs.Moving use matched_after
+from RattleMirOptimizer.Proofs.Programs.Private use with_both
+from RattleMirOptimizer.Proofs.Programs.Quiet use NeverFaults, expected_now, never_faults
+from RattleMirOptimizer.Proofs.Programs.Resembling use resembles
+from RattleMirOptimizer.Proofs.Programs.States use
+    Matched, Shadow, Similar, all_excused, both_halted, both_ran_out, both_running, excuse_all,
+    fewer_asleep, shadow_after, with_child, with_secrets
+from RattleMirOptimizer.Proofs.Programs.Threads use
+    Aligned, BothPerform, Settled, Tracks, inside_last, tracks_itself
+from RattleMirOptimizer.Proofs.Programs.Unseen use
+    call_spares, recalls_nothing, spawn_spares, still_recalled
+use RattleMirOptimizer.Proofs.Programs.Worlds
+from RattleMirOptimizer.Proofs.Programs.Worlds use
+    Renumbers, answers, same_call, same_request, with_history
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    Code, Root, WillAbort, aborts_later, aborts_now
+from RattleTrees.Node use choose, fault, op, ret
+from RattleTrees.Tree use pure, root
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (setting : ProgramSetting) (Excused : Type 0) (change : Change) (config : RuntimeConfig) where
+  abbrev target : Program
+  target = after_change setting.source change
+
+  abbrev chip : Target
+  chip = setting.source.declarations.target
+
+  pub record Reply (e : ℕ → ℕ) (ut us : Usage) (moved : Option (ℕ × Thread)) (missed : List Message)
+      (a b : State) : Type 1 where
+    pub state : State
+    pub step : Step setting.source b state
+    pub similar :
+        Similar setting Excused
+          (after_change setting.source change)
+          Anyone e
+          (usage_after config moved ut)
+          (usage_after config (mover step) us)
+          a state
+    pub misses : Renumbers e missed (missed_writes step)
+    pub same_mover : (is_by moved ≡ is_by (mover step)) ⊎ Stalls moved a b
+
+  mod _ (ignore_ids : CallsIgnoreIds setting.source.system_calls) where
+    mod _ {e : ℕ → ℕ} {ut us : Usage} {ts ss : List Thread} (w : World) (m : Memory) (k : History)
+        (known : Known) (secrets : ℕ → Secrets)
+        (matched : Matched setting Excused target secrets (IsAsleep w) (is_asleep w) ts ss ut us)
+        (agree : Agree e 0 w.history k) (shadow : Shadow known secrets w.memory m k)
+        (safe : NeverFaults setting.begins setting.source (running ss (with_both w m k))) (me : ℕ)
+        (s : Thread) (found : get_elem? ss me ≡ some s) (awake : is_asleep w me ≡ false) where
+      abbrev mine : Secrets
+      mine = secrets me
+
+      abbrev kept : Known
+      kept = recalling mine.known.stored known
+
+      abbrev fresh : Known
+      fresh = recalling none known
+
+      grows : (stored : Option Stored) → Grows mine (recalling stored known)
+      grows = Answers.may_learn w m k known secrets agree shadow me
+
+      abbrev Next : Secrets → World → World → Type 0
+      Next = Answers.Next w m k known secrets agree shadow me
+
+      abbrev Replies : Thread → List Message → State → Type 1
+      Replies t missed a = Reply e ut us (some (me, t)) missed a (running ss (with_both w m k))
+
+      abbrev by_me : {own : Thread} {b : State}
+          → own ≡ s
+          → StepBy setting.source ss (with_both w m k) me own b
+          → Step setting.source (running ss (with_both w m k)) b
+      by_me {own} is step =
+          schedules ss (with_both w m k) me own (found ∙ sym (ap {B = Option Thread} some is)) awake
+            step
+
+      abbrev FallsAsleep : (now : ℕ → Bool) (t' s' : Thread) → Type 0
+      FallsAsleep =
+          Moving.FallsAsleep setting Excused change config w secrets matched me s found awake
+
+      mod _ (t : Thread) (aligned : Aligned setting Excused target mine t s) where
+        both_move :
+            (missed : List Message) {own t' s' : Thread} (now : Secrets) (w' w'' : World)
+            (is : own ≡ s)
+            (step : StepBy setting.source ss (with_both w m k) me own (running (set ss me s') w''))
+            → Renumbers e missed (missed_writes (by_me is step))
+            → Settled setting Excused target now t' s' ⊎ Tracks setting Excused now t' s'
+            → Next now w' w''
+            → FallsAsleep (is_asleep w') t' s'
+            → Replies t missed (running (set ts me t') w')
+        both_move _ {own} {t'} {s'} now w' _ is step misses tracks next falls = record {
+          state = _;
+          step = by_me is step;
+          similar =
+              subst
+                (λ it.
+                  Similar setting Excused target Anyone e (usage_after config (some (me, t)) ut)
+                    (usage_after config (some (me, own)) us) (running (set ts me t') w')
+                    (running (set ss me s') it))
+                (sym next.is)
+                (both_running _ _ w' next.memory next.history next.more
+                  (with_secrets secrets me now)
+                  (matched_after setting Excused change config w secrets matched me s found awake
+                    now (is_asleep w') t own t' s' falls is
+                    (resembles setting change config Excused mine t s aligned) tracks)
+                  next.agreed next.shadows);
+          misses = misses;
+          same_mover = inl refl;
+        }
+
+      both_halt :
+          {t own : Thread} (outcome : Outcome) (trace : List Event) (is : own ≡ s)
+          (step : StepBy setting.source ss (with_both w m k) me own (halted outcome trace))
+          → Renumbers e [] (missed_writes (by_me is step))
+          → Replies t [] (halted outcome trace)
+      both_halt outcome trace is step misses = record {
+        state = _;
+        step = by_me is step;
+        similar = both_halted outcome trace;
+        misses = misses;
+        same_mover = inl refl;
+      }
+
+      both_silent : (t : Thread) {t' own s' : Thread} (now : Secrets)
+          → Aligned setting Excused target mine t s
+          → own ≡ s
+          → ThreadStep setting.source own s'
+          → Tracks setting Excused now t' s'
+          → Next now w (with_both w m k)
+          → Replies t [] (running (set ts me t') w)
+      both_silent t {t'} {s'} now aligned is step tracks next =
+          both_move t aligned [] {t' = t'} {s' = s'} now w (with_both w m k) is (moves step)
+            (λ _ _ _ _. refl) (inr tracks) next λ _ p. inr p
+
+      still_waits : (kind : AbortKind) (own : ⊥ → Code Value) (sc : List Caller)
+          → at_node (op (inl (abort kind)) own) sc ≡ s
+          → (tc : List Caller) {n : Root Value} → WillAbort kind n
+          → Settled setting Excused target mine (at_node n tc) s
+      still_waits _ own sc is _ (aborts_now _) = record {
+        aligned = (own, sc, is, inl (inl tt, λ _ never. absurd never), λ _ never. absurd never);
+      }
+      still_waits kind own sc is _ (aborts_later _ _ later) = record {
+        aligned = inr (inr (inl (kind, own, sc, is, later, tt)));
+      }
+
+      source_waits : (t t' : Thread)
+          → get_elem? ts me ≡ some t
+          → Settled setting Excused target mine t' s ⊎ Tracks setting Excused mine t' s
+          → (is_aborting t ≡ false) × ((resource : Resource) → asks config t resource ≡ 0)
+          → (IsAt me t' (running (set ts me t') w)
+              → ((is_choosing t ≡ true)
+                  × (AtAbort me (running (set ts me t') w)
+                      ⊎ AtSuch is_reserving me (running (set ts me t') w)))
+                ⊎ ((is_reserving t ≡ true) × AtSuch is_building me (running (set ts me t') w)))
+          → Replies t [] (running (set ts me t') w)
+      source_waits t t' has_t tracks (goes_on, asks_nothing) ahead =
+          let here = found_after_set ts me t t' has_t in
+          record {
+            state = _;
+            step = pauses _;
+            similar =
+                both_running (set ts me t') ss w m k known secrets
+                  (record {
+                    same_count = set_keeps_length ts me t' ∙ matched.same_count;
+                    paired = λ id a b p q. elim (found_in_set ts me id t' a p) [
+                      | inl (same, x) ↦
+                          let y =
+                            some-injective s b (sym found ∙ ap (get_elem? ss) (sym same) ∙ q) in
+                          elim tracks [
+                            | inl settled ↦ inl (
+                                coe 0 1
+                                  (i.
+                                    Settled setting Excused target (secrets (sym same i)) (x i)
+                                      (y i))
+                                  settled)
+                            | inr behind ↦ inr (tt,
+                                coe 0 1
+                                  (i. Tracks setting Excused (secrets (sym same i)) (x i) (y i))
+                                  behind)
+                          ]
+                      | inr (_, x) ↦ elim (matched.paired id a b x q) [
+                        | inl it ↦ inl it
+                        | inr behind ↦ inr (tt, behind.1)
+                      ]
+                    ];
+                    rested = λ id a b p q sleeps. elim (found_in_set ts me id t' a p) [
+                      | inl (same, _) ↦
+                          absurd (false≢true (sym awake ∙ ap (is_asleep w) (sym same) ∙ sleeps))
+                      | inr (_, x) ↦ matched.rested id a b x q sleeps
+                    ];
+                    uses_less = record {
+                      asked = λ resource.
+                          omega only (matched.uses_less.asked resource, asks_nothing resource);
+                    };
+                  })
+                  agree shadow;
+            misses = λ _ _ _ _. refl;
+            same_mover = inr (record {
+              id = me;
+              thread = t;
+              is_mover = refl;
+              was_not = goes_on;
+              is_now = ahead here;
+              same_trace = refl;
+            });
+          }
+
+      both_reserve : (room own : Room) (next : Unit {0} → Code Value) (tc : List Caller)
+          → Aligned setting Excused target mine (at_node (op (inl (reserve room)) next) tc) s
+          → BothPerform setting Excused target mine (reserve own) next tc s
+          → Replies
+              (at_node (op (inl (reserve room)) next) tc)
+              []
+              (running (set ts me (running_in (next tt) tc)) w)
+      both_reserve room own next tc aligned it =
+          both_silent (at_node (op (inl (reserve room)) next) tc) (knowing mine kept) aligned it.2
+            (reserves own it.0 it.1) ((openly it.3).1 kept tt (grows _) tt (λ _ p. p) tt)
+            (Answers.learned w m k known secrets agree shadow me)
+
+      after_move : {t t' : Thread}
+          → ThreadStep target t t'
+          → get_elem? ts me ≡ some t
+          → Aligned setting Excused target mine t s
+          → Replies t [] (running (set ts me t') w)
+      after_move (chooses arity next tc choice) _ (inl it) =
+          both_silent (at_node (choose arity next) tc) mine (inl it) it.3
+            (chooses it.0 it.1 it.2 (it.4 choice).0) (it.4 choice).1
+            (Answers.unmoved w m k known secrets agree shadow me)
+      after_move (chooses arity next tc choice) has_t
+            (inr (inr (inl (kind, own, sc, is, aborts, _)))) =
+          source_waits _ _ has_t (inl (still_waits kind own sc is tc (aborts choice)))
+            (refl, λ _. refl)
+            λ here. inl (refl, inl (kind, root (next choice), tc, aborts choice, here))
+      after_move (chooses arity next tc choice) has_t (inr (inr (inr (_, frames, tracks)))) =
+          source_waits _ _ has_t (inr (tracks choice)) (refl, λ _. refl)
+            λ here. inl (refl, inr (_, frames choice, here))
+      after_move (chooses arity next tc choice) _ (inr (inl (call x y z, own, sc, is, tracks))) =
+          both_silent (at_node (choose arity next) tc) mine
+            (inr (inl (call x y z, own, sc, is, tracks))) is (calls (call x y z) own sc)
+            (tracks choice) (Answers.unmoved w m k known secrets agree shadow me)
+      after_move (reserves for_frame next tc) has_t (inr (later, is, it)) =
+          source_waits _ _ has_t
+            (inl (
+              subst (λ n. Settled setting Excused target mine (at_node n tc) s) (sym is)
+                (record { aligned = inr it })))
+            (refl, λ _. refl) λ here. inr (refl, (_, ap (λ n. is_building (at_node n tc)) is, here))
+      after_move (reserves for_frame next tc) _ (inl it) =
+          both_reserve for_frame for_frame next tc (inl it) it
+      after_move (reserves for_tables next tc) _ (inl it) =
+          both_reserve for_tables for_tables next tc (inl it) it
+      after_move (reserves for_tables next tc) _ (inr it) =
+          both_reserve for_tables for_frame next tc (inr it) it
+      after_move (reserves room next tc) _ it = both_reserve room room next tc it it
+      after_move (calls (call a b c) next tc) _ (call x y z, own, sc, is, stands, tracks) =
+          both_silent (at_node (op (inr (call a b c)) next) tc) mine
+            (call x y z, own, sc, is, stands, tracks) is (calls (call x y z) own sc) tracks
+            (Answers.unmoved w m k known secrets agree shadow me)
+      after_move (returns value next tc) _ it =
+          both_silent (at_node (ret value) (next ∷ tc)) (knowing mine kept) it it.2
+            (returns value it.0 it.1) (it.3 kept (grows _))
+            (Answers.learned w m k known secrets agree shadow me)
+
+      mod _ (request : Request) (next : RequestAnswer request → Code Value) (tc : List Caller)
+          (it : BothPerform setting Excused target mine (on_world request) next tc s) where
+        after_request : (choice own : RequestChoice request)
+            → Renumbers e (passed_over w request choice) (passed_over (with_both w m k) request own)
+            → (a b : RequestAnswer request × World)
+            → Answered w m k known secrets agree shadow me setting Excused target chip s request
+                next tc it a b
+            → perform chip me request own (with_both w m k) ≡ done b
+            → Replies
+                (at_node (op (inl (on_world request)) next) tc)
+                (passed_over w request choice)
+                (running (set ts me (running_in (next a.0) tc)) a.1)
+        after_request _ own misses (answer, w') b (same, now, later, tracks) performed =
+            both_move (at_node (op (inl (on_world request)) next) tc) it _
+              {t' = running_in (next answer) tc} {s' = running_in (it.0 answer) it.1} now w' b.1
+              it.2
+              (performs request it.0 it.1 own answer b.1 (performed ∙ λ i. done (sym same i, b.1)))
+              misses (inr tracks) later
+              λ id asleep.
+                let either =
+                  request_sleeps chip me request own (with_both w m k) b 1 false (is_wait request)
+                    performed (may_wait request) id (ap (λ v. is_asleep v id) later.is ∙ asleep) in
+                elim (either_true (eqb id me && is_wait request) (is_asleep w id) either) [
+                  | inl p ↦
+                      let (equal, waits) = both_true (eqb id me) (is_wait request) p in
+                      inl ((eqb-eq-true_iff id me).0 equal, it.4 (does_wait request waits) answer)
+                  | inr p ↦ inr p
+                ]
+
+      mod _ (name : String) (operands : List Value) (next : ℤ → Code Value) (tc : List Caller)
+          (junk : ℕ → ℕ)
+          (it : BothPerform setting Excused target mine (system_call name operands) next tc s) where
+        abbrev Started : (a c : OpenCall × World) → Type 0
+        Started a c =
+            (b : OpenCall × World) × Worlds.Answers e 0 a b
+            × (((b.0 ≡ c.0) × (later : Later known m b.1 c.1) × AreNamed later.more b.0.filled)
+                × ((b.0 ≡ b.0)
+                    × (own : Later known w.memory b.1 b.1) × AreNamed own.more b.0.filled))
+
+        both_call :
+            Mirrors Started
+              (start_call chip me (target.system_calls name) name operands junk w)
+              (start_call chip me (target.system_calls name) name operands junk (with_both w m k))
+        both_call =
+            let named =
+              operation_within mine.known known (shadow.within me) (inl (system_call name operands))
+                (knows (openly it.3).0) in
+            in_two_steps (same_call chip me (target.system_calls name) name operands junk w k agree)
+              (with_own
+                (hidden_call chip me (with_history w k) m shadow.same shadow.tidy
+                  target.system_calls name operands junk ignore_ids named)
+                (hidden_call chip me (with_history w k) w.memory (same_self shadow.same) shadow.tidy
+                  target.system_calls name operands junk ignore_ids named))
+
+        abbrev AfterCall : (a : OpenCall × World) (stops : Bool) → Type 1
+        AfterCall a stops = Replies (at_node (op (inl (system_call name operands)) next) tc) [] (
+            cond stops (halted stopped a.1.trace)
+              (running (set ts me (at_node (op (inl (on_world (await_reply a.0))) next) tc)) a.1))
+
+        -- Both threads wait for the same reply, or both programs have stopped.
+        after_call : (a c : OpenCall × World)
+            → Started a c
+            → start_call chip me (target.system_calls name) name operands junk (with_both w m k)
+              ≡ done c
+            → (stops : Bool) → a.0.row.exits ≡ stops
+            → AfterCall a stops
+        after_call _ c (_, answers opened a k' agreed, ((same, later, named), alone)) performed
+              stops exits =
+            let own : Thread = at_node (op (inl (system_call name operands)) it.0) it.1 in
+            let t' : Thread = at_node (op (inl (on_world (await_reply opened))) next) tc in
+            let s' : Thread = at_node (op (inl (on_world (await_reply opened))) it.0) it.1 in
+            let (after, grown) =
+              after_later w m k known secrets agree shadow me a k' c.1 agreed later alone.1.keeps
+                none (recalls_nothing me later.more c.1.memory c.1.history)
+                (call_spares chip me (with_both w m k) (target.system_calls name) name operands junk
+                  c performed) in
+            let now = knowing mine (recalling none later.more) in
+            let waits : Settled setting Excused target now t' s' = record {
+              aligned = (it.0, it.1, refl,
+                  inl (inl (named_within later.more now.known (λ _ p. p) opened.filled named),
+                    λ more answer beyond _ kept _.
+                      (openly it.3).1 more answer
+                        (record {
+                          keeps = λ id p. beyond.keeps id (grown.keeps id p);
+                          hides = beyond.hides;
+                        })
+                        tt kept tt),
+                  λ never. absurd (cc only never));
+            } in
+            let step =
+              calls_platform name operands it.0 it.1 junk opened c.1
+                (performed ∙ λ i. done (sym same i, c.1)) in
+            let ends =
+              λ (b : Bool). cond b (halted stopped c.1.trace) (running (set ss me s') c.1) in
+            let goes = λ (b : Bool).
+              (also : StepBy setting.source ss (with_both w m k) me own (ends b)) × (missed_writes
+                  (by_me it.2 also)
+                ≡ []) in
+            elim stops as (λ b. goes b → AfterCall (opened, a) b) [
+              | true ↦ λ (also, sees).
+                  subst
+                    (λ trace.
+                      Replies (at_node (op (inl (system_call name operands)) next) tc) []
+                        (halted stopped trace))
+                    (ap (λ (x : World). x.trace) later.same_rest)
+                    (both_halt stopped c.1.trace it.2 also (misses_nothing _ sees))
+              | false ↦ λ (also, sees).
+                  both_move (at_node (op (inl (system_call name operands)) next) tc) it [] {t' = t'}
+                    {s' = s'} now a c.1 it.2 also (misses_nothing _ sees) (inl waits) after
+                    λ id asleep. inr (
+                      ap (λ it. is_asleep (record w { sleepers = it }) id)
+                        (sym (
+                          call_stays chip me (target.system_calls name) name operands junk
+                            (with_both w m k) c performed))
+                      ∙ ap (λ v. is_asleep v id) later.same_rest
+                      ∙ asleep)
+            ]
+              (subst goes exits (step, refl))
+          where
+            misses_nothing : (missed : List Message) → missed ≡ [] → Renumbers e [] missed
+            misses_nothing _ is = subst (Renumbers e []) (sym is) λ _ _ _ _. refl
+
+      after_spawn :
+          (invocation : Invocation) (size : ℕ) (next : Bool → Code Value) (tc : List Caller)
+          → BothPerform setting Excused target mine (spawn invocation size) next tc s
+          → Replies (at_node (op (inl (spawn invocation size)) next) tc) [] (
+              running
+                (set ts me (running_in (next true) tc) ++ [ new_thread invocation ])
+                (with_history w (learn (length ts) (w.history.views me) w.history)))
+      after_spawn invocation size next tc it =
+          let t : Thread = at_node (op (inl (spawn invocation size)) next) tc in
+          let (allowed, tracks) = openly it.3 in
+          let tidy : Tidy known (learn (length ss) (k.views me) k) = record {
+            are_known = shadow.tidy.are_known;
+            not_private = shadow.tidy.not_private;
+          } in
+          let before =
+            shadow_after {k' = learn (length ss) (k.views me) k} me (knowing mine fresh) shadow
+              shadow.same tidy (λ _ p. p) (λ _ p. p, shadow.held me)
+              (λ id differs.
+                (shadow.held id, apart_from w m k known secrets agree shadow me id differs))
+              (recalls_nothing me known m _)
+              λ id differs.
+                still_recalled known known (λ _ p. p) (spawn_spares me (length ss) m k) differs
+                  (shadow.recalled id) in
+          record {
+            state = _;
+            step = by_me it.2 (spawns invocation it.0 it.1);
+            similar =
+                both_running _ _ (with_history w (learn (length ts) (w.history.views me) w.history))
+                  m (learn (length ss) (k.views me) k) known _
+                  (with_child fresh invocation
+                    (operation_within mine.known fresh (shadow.within me)
+                      (inl (spawn invocation size)) (knows allowed))
+                    (matched_after setting Excused change config w secrets matched me s found awake
+                      (knowing mine fresh) (is_asleep w) t
+                      (at_node (op (inl (spawn invocation size)) it.0) it.1)
+                      (running_in (next true) tc) (running_in (it.0 true) it.1) (λ _ p. inr p) it.2
+                      (resembles setting change config Excused mine t s it)
+                      (inr (tracks fresh true (grows _) tt (λ _ p. p) tt))))
+                  (subst
+                    (λ id.
+                      Agree e 0 (learn id (w.history.views me) w.history)
+                        (learn (length ss) (k.views me) k))
+                    (sym matched.same_count) (agree_learn agree (length ss) (agree.same.views me)))
+                  (shadow_after (length (set ts me (running_in (next true) tc))) (no_secrets fresh)
+                    before shadow.same tidy (λ _ p. p)
+                    (λ _ p. p, λ _ x never. absurd (none-ne-some x never))
+                    (λ id _. (before.held id, λ _ x _ never _. none-ne-some x never))
+                    (recalls_nothing _ known m _) λ id _. before.recalled id);
+            misses = λ _ _ _ _. refl;
+            same_mover = inl refl;
+          }
+
+      after_step :
+          {t : Thread} {a : State} (step : StepBy target ts w me t a)
+          (has_t : get_elem? ts me ≡ some t)
+          → Settled setting Excused target mine t s
+          → let whole = schedules ts w me t has_t awake step in Replies t (missed_writes whole) a
+      after_step (moves step) has_t it = after_move step has_t it.aligned
+      after_step (halts (at_node (ret value) []) outcome ends) _ it =
+          both_halt outcome w.trace it.aligned.0 (halts (at_node (ret value) []) outcome ends)
+            λ _ _ _ _. refl
+      after_step (halts (at_node (op (inl (abort kind)) _) _) outcome ends) _ it =
+          both_halt outcome w.trace it.aligned.2
+            (halts (at_node (op (inl (abort kind)) it.aligned.0) it.aligned.1) outcome ends)
+            λ _ _ _ _. refl
+      after_step (halts (at_node fault _) _ _) _ it = absurd it.aligned.0
+      after_step (halts _ outcome never) _ _ = absurd (none-ne-some outcome never)
+      after_step (performs request next tc choice answer w' performed) _ settled =
+          let it = settled.aligned in
+          let (own, mirrors, misses) = same_request chip me w k agree request choice in
+          let (_, hidden, answered) =
+            plan w m k known secrets agree shadow me setting Excused target chip s request next tc
+              it own it.3 in
+          let (b, also, related) =
+            source_done (in_two_steps mirrors hidden) performed
+              λ wrong. never_faults safe (by_me it.2 (violates request it.0 it.1 own wrong)) in
+          after_request request next tc it choice own
+            (subst (Renumbers e (passed_over w request choice))
+              (same_missed w m k known secrets agree shadow me setting Excused target chip s request
+                own)
+              misses)
+            (answer, w') b
+            (answered (answer, w') b related also (expected_now safe me request own b also)) also
+      after_step (violates request next tc choice wrong) _ settled =
+          let it = settled.aligned in
+          let (own, mirrors, _) = same_request chip me w k agree request choice in
+          let (_, hidden, _) =
+            plan w m k known secrets agree shadow me setting Excused target chip s request next tc
+              it own it.3 in
+          absurd (
+            never_faults safe (
+              by_me it.2 (
+                violates request it.0 it.1 own
+                  (both_undefined (in_two_steps mirrors hidden) wrong))))
+      after_step (calls_platform name operands next tc junk opened w' performed) _ settled =
+          let it = settled.aligned in
+          let (b, also, related) =
+            source_done (both_call name operands next tc junk it) performed λ wrong.
+              never_faults safe
+                (by_me it.2 (misuses_platform name operands it.0 it.1 junk wrong)) in
+          after_call name operands next tc junk it (opened, w') b related also _ refl
+      after_step (misuses_platform name operands next tc junk wrong) _ settled =
+          let it = settled.aligned in
+          absurd (
+            never_faults safe (
+              by_me it.2 (
+                misuses_platform name operands it.0 it.1 junk
+                  (both_undefined (both_call name operands next tc junk it) wrong))))
+      after_step (exhausts {kind} t runs) has_t settled =
+          let (other, also, alike) =
+            (resembles setting change config Excused mine t s settled.aligned).runs kind runs in
+          record {
+            state = _;
+            step = by_me refl (exhausts s also);
+            similar = both_ran_out kind other w.trace alike;
+            misses = λ _ _ _ _. refl;
+            same_mover = inl refl;
+          }
+      after_step (cleans_up value id o needed) _ settled =
+          let it = settled.aligned in
+          let after : Thread = at_node (op (inl (on_memory o)) λ _. pure value) [] in
+          let (also, named) = same_cleanup shadow.same me id o needed in
+          let now = knowing mine kept in
+          both_move (at_node (ret value) []) it [] {t' = after} {s' = after} now w (with_both w m k)
+            it.0 (cleans_up value id o also) (λ _ _ _ _. refl)
+            (inr (
+              tracks_itself now _
+                (inside_last kept o value
+                  (operation_within known kept (λ _ p. p) (inl (on_memory o)) named)
+                  (value_within mine.known kept (shadow.within me) value it.1))
+                (neat_cleanup me id (get_elem? w.memory id) o value needed)))
+            (Answers.learned w m k known secrets agree shadow me) λ _ p. inr p
+      after_step (spawns {stack_size} invocation next tc) _ settled =
+          after_spawn invocation stack_size next tc settled.aligned
+      after_step (spawn_fails {stack_size} invocation next tc) _ settled =
+          let it = settled.aligned in
+          let now = knowing mine fresh in
+          both_move (at_node (op (inl (spawn invocation stack_size)) next) tc) it []
+            {t' = running_in (next false) tc} {s' = running_in (it.0 false) it.1} now _ _ it.2
+            (spawn_fails invocation it.0 it.1) (λ _ _ _ _. refl)
+            (inr ((openly it.3).1 fresh false (grows _) tt (λ _ p. p) tt))
+            (same_worlds w m k known secrets agree shadow me now
+              (record w { trace = w.trace ++ [ spawn_refused stack_size ] }) refl agree
+              (λ _ p. p, shadow.held me) (apart_from w m k known secrets agree shadow me)
+              (recalls_nothing me known m k))
+            λ _ p. inr p
+
+    pub reply :
+        {e : ℕ → ℕ} {ut us : Usage} {a a' b : State}
+        (step : Step (after_change setting.source change) a a')
+        → Similar setting Excused (after_change setting.source change) IsAsleep e ut us a b
+        → NeverFaults setting.begins setting.source b
+        → Reply e ut us (mover step) (missed_writes step) a' b
+    reply (pauses _) similar _ = record {
+      state = _;
+      step = pauses _;
+      similar = excuse_all similar;
+      misses = λ _ _ _ _. refl;
+      same_mover = inl refl;
+    }
+    reply (wakes_up _ _ id asleep) (both_running ts ss w m k known secrets matched agree shadow) _ =
+        record {
+          state = _;
+          step = wakes_up ss (with_both w m k) id asleep;
+          similar =
+              both_running ts ss (awaken id w) m k known secrets
+                (fewer_asleep
+                  (λ other.
+                    fewer_without (λ it. eqb it.thread id) w.sleepers λ it. eqb it.thread other)
+                  (all_excused matched))
+                agree shadow;
+          misses = λ _ _ _ _. refl;
+          same_mover = inl refl;
+        }
+    reply (schedules _ _ me t has_t awake step)
+          (both_running ts ss w m k known secrets matched agree shadow) safe =
+        let (s, found) =
+          found_below ss me (omega only (index_in_bounds ts me t has_t, matched.same_count)) in
+        elim (matched.paired me t s has_t found) [
+          | inl settled ↦
+              after_step w m k known secrets matched agree shadow safe me s found awake step has_t
+                settled
+          | inr never ↦ absurd (false≢true (sym awake ∙ never.0))
+        ]

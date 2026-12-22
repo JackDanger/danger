@@ -1,0 +1,363 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A library's items, which are a fixed list even while most are still packed.
+
+ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, KnowsItem };
+ghost { from Rattle.types.specs.Formats.Items.ItemHeader use format as format_of_Header };
+ghost { from Rattle.types.specs.Internal.Needs use IsFound };
+ghost { from Rattle.types.specs.Internal.Shelved use ArePlaces, IsPlace, IsWhole };
+ghost {
+  from Rattle.types.specs.Internal.Stored use
+    AreIdsOf, item_in, items_in, outline_of, read_named, shelved
+};
+ghost { from Rattle.types.specs.Types.ItemHeader use Header };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.Option use map as option_map };
+
+use super::packed::Packed;
+use super::reader::Reader;
+use crate::closed::Sort;
+use crate::library::needs::Need;
+use crate::{Item, Items, List};
+use base::{ItemId, Snapshot};
+use encoding::Keys;
+use memo::{Memo, Suits};
+use std::marker::Model;
+
+#[derive(Drop)]
+pub struct Shelf {
+    /// It is empty if there is a file.
+    made: List<Item>,
+    file: Option<Packed>,
+    /// How many items the file has.
+    count: usize,
+    /// Each has the cells of `CHUNK` items, once any of them is asked for.
+    chunks: Vec<Memo<Place, Chunk>>,
+    all: Memo<Option<Packed>, Unpacked>,
+    ghost invariant: {
+        (all ≡ file)
+          × IfSome file (λ file.
+            IsWhole (read_named format_of_Header) file count
+            × (count < 2 ^ 63)
+            × (count ≤ length chunks * 16)
+            × ArePlaces file 0 16 chunks)
+    },
+}
+
+impl Model for Shelf {
+    ghost Value = { List Header };
+
+    ghost Shelf = {
+        λ made file count chunks all. shelved (read_named format_of_Header) made file
+    };
+}
+
+type Cell = Memo<Place, Item>;
+
+/// Where in which file an item is. It has no bytes.
+#[derive(Drop)]
+struct Place {
+    file: Snapshot<Packed>,
+    position: Snapshot<usize>,
+}
+
+impl Place {
+    #[inline]
+    fn of(file: &Packed, position: usize) -> Self
+        ensures { IsPlace file.now position result }
+    {
+        Place {
+            file: Snapshot::of(file),
+            position: Snapshot::of(&position),
+        }
+    }
+}
+
+impl Suits<Place> for Item {
+    ghost suits = {
+        λ place item.
+          item_in (read_named format_of_Header) place.file.value place.position.value ≡ Some item
+    };
+}
+
+const CHUNK: usize = 16;
+
+#[derive(Drop)]
+struct Chunk {
+    cells: Vec<Cell>,
+}
+
+impl Suits<Place> for Chunk {
+    ghost suits = {
+        λ place chunk.
+          (length chunk.cells ≡ 16)
+          × ArePlaces place.file.value place.position.value 1 chunk.cells
+    };
+}
+
+#[derive(Drop)]
+struct Unpacked {
+    items: List<Item>,
+}
+
+impl Suits<Option<Packed>> for Unpacked {
+    ghost suits = {
+        λ file all. IfSome file (λ it. all.items ≡ items_in (read_named format_of_Header) it)
+    };
+}
+
+impl Shelf {
+    pub(super) fn made(items: List<Item>) -> Self {
+        let file = None;
+        let all = Memo::new(&file);
+        Shelf {
+            made: items,
+            file,
+            count: 0,
+            chunks: Vec::new(),
+            all,
+        }
+    }
+
+    pub(super) fn packed(file: Packed) -> Option<Self> {
+        let count = whole_rows::<Item>(&file)?;
+        let chunks = memos(&file, 0, CHUNK, count / CHUNK + 1);
+        let file = Some(file);
+        let all = Memo::new(&file);
+        Some(Shelf {
+            made: List::new(),
+            file,
+            count,
+            chunks,
+            all,
+        })
+    }
+
+    pub(super) fn unpacked(&self) -> &[Item] {
+        match &self.file {
+            Some(file) => file.kept(),
+            None => self.made.as_slice(),
+        }
+    }
+
+    pub(crate) fn packed_len(&self) -> Option<usize> {
+        Some(self.file.as_ref()?.len())
+    }
+
+    /// The outer one is `None` unless the items are packed.
+    #[inline]
+    pub(crate) fn packed_position(&self, id: ItemId) -> Option<Option<usize>> {
+        Some(self.file.as_ref()?.position_of(id))
+    }
+
+    pub(crate) fn stored_ids(&self) -> Option<Keys>
+        ensures { IfSome result (λ it. AreIdsOf self.now it.keys) }
+    {
+        match &self.file {
+            Some(file) => Some(file.keys()),
+            None => None,
+        }
+    }
+
+    pub(crate) fn packed_ids(&self) -> Option<&[ItemId]>
+        ensures { IfSome result (λ it. AreIdsOf self.now it.now) }
+    {
+        match &self.file {
+            Some(file) => Some(file.ids()),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, position: usize) -> Option<&Item>
+        ensures { option_copied result ≡ slice_get self.now position }
+    {
+        let Some(file) = &self.file else {
+            return self.made.as_slice().get(position);
+        };
+        if position >= self.count {
+            return None;
+        }
+        let cell = cell_at(&self.chunks[position / CHUNK], file, position);
+        match cell.get() {
+            Some(item) => Some(item),
+            None => first_use(cell, file, position),
+        }
+    }
+
+    /// An item's id, its sort and how many parameters it has. This decodes nothing.
+    #[inline]
+    pub(crate) fn outline(&self, position: usize) -> Option<Need>
+        ensures { result ≡ option_map outline_of (slice_get self.now position) }
+    {
+        match &self.file {
+            Some(file) => file.outline::<Item>(position),
+            None => Some(outline_of(self.made.as_slice().get(position)?)),
+        }
+    }
+
+    /// Nor does this, unless it is spliced.
+    pub(crate) fn path(&self, position: usize) -> Option<&[u8]> {
+        match &self.file {
+            Some(file) if let Some(path) = file.path(position) => Some(path),
+            Some(_) => Some(self.get(position)?.path().as_str().as_bytes()),
+            None => Some(
+                self.made
+                    .as_slice()
+                    .get(position)?
+                    .path()
+                    .as_str()
+                    .as_bytes(),
+            ),
+        }
+    }
+
+    pub(crate) fn has_path(&self, position: usize, path: &[u8]) -> Option<bool> {
+        match &self.file {
+            Some(file) if let Some(has) = file.has_path(position, path) => Some(has),
+            _ => Some(self.path(position)? == path),
+        }
+    }
+
+    pub(super) fn packs_like(&self, position: usize, other: &Shelf, in_other: usize) -> bool {
+        matches!(
+            (&self.file, &other.file),
+            (Some(own), Some(theirs)) if own.packs_like(position, theirs, in_other)
+        )
+    }
+
+    pub(super) fn all(&self) -> &[Item]
+        ensures { result.now ≡ self.now }
+    {
+        if self.file.is_none() {
+            return self.made.as_slice();
+        }
+        let all = match self.all.get() {
+            Some(all) => all,
+            None => self.all.fill(Unpacked {
+                items: self.first(self.count),
+            }),
+        };
+        all.items.as_slice()
+    }
+
+    fn first(&self, count: usize) -> List<Item>
+        requires { count ≡ length self.now }
+        ensures { result ≡ self.now }
+    {
+        let mut items = Vec::with_capacity(count);
+        for position in 0..count {
+            if let Some(item) = self.get(position) {
+                items.push(item.clone());
+            }
+        }
+        List::from_vec(items)
+    }
+
+    /// This and the next are false unless the items are packed.
+    pub(crate) fn have_traits_in(&self, items: &Items) -> bool
+        ensures { IsTrue result → All (HasItsTraits items.now) self.now }
+    {
+        match &self.file {
+            Some(file) => file.has_traits_in::<Item>(items),
+            None => false,
+        }
+    }
+
+    pub(crate) fn are_known_to(&self, items: &Items) -> bool
+        ensures { IsTrue result → All (KnowsItem items.now) self.now }
+    {
+        match &self.file {
+            Some(file) => file.is_known_to::<Item>(items),
+            None => false,
+        }
+    }
+
+    /// The same, for items that find each of these by its id.
+    pub(crate) fn are_known_where_found(&self, items: &Items) -> bool
+        requires { All (IsFound items.now) self.now }
+        ensures { IsTrue result → All (KnowsItem items.now) self.now }
+    {
+        match &self.file {
+            Some(file) => file.is_known_where_found::<Item>(items),
+            None => false,
+        }
+    }
+}
+
+/// It fails if a row isn't whole.
+fn whole_rows<R: Reader>(file: &Packed) -> Option<usize>
+    ensures { IfSome result (λ it. IsWhole R-Reader.meaning file.now it × (it < 2 ^ 63)) }
+{
+    let count = file.len();
+    if !file.is_whole() {
+        return None;
+    }
+    Some(count)
+}
+
+fn memos<T: Suits<Place> + Drop + Sync>(
+    file: &Packed,
+    first: usize,
+    step: usize,
+    count: usize,
+) -> Vec<Memo<Place, T>>
+    requires { first + count * step < 2 ^ 64 }
+    ensures count { length result ≡ count }
+    ensures places { ArePlaces file.now first step result }
+{
+    let (mut memos, mut position) = (Vec::with_capacity(count), first);
+    for _number in 0..count {
+        memos.push(Memo::new(&Place::of(file, position)));
+        position += step;
+    }
+    memos
+}
+
+#[inline(always)]
+fn cell_at<'a>(chunk: &'a Memo<Place, Chunk>, file: &Packed, position: usize) -> &'a Cell
+    requires { IsPlace file.now (position / 16 * 16) chunk.now × (position < 2 ^ 63) }
+    ensures { IsPlace file.now position result.now }
+{
+    let chunk = match chunk.get() {
+        Some(chunk) => chunk,
+        None => first_in(chunk, file, position / CHUNK * CHUNK),
+    };
+    &chunk.cells[position % CHUNK]
+}
+
+#[inline(never)]
+fn first_in<'a>(chunk: &'a Memo<Place, Chunk>, file: &Packed, first: usize) -> &'a Chunk
+    requires { IsPlace file.now first chunk.now × (first < 2 ^ 63) }
+    ensures {
+        (length result.now.cells ≡ 16) × ArePlaces file.now first 1 result.now.cells
+    }
+{
+    chunk.fill(Chunk {
+        cells: memos(file, first, 1, CHUNK),
+    })
+}
+
+#[inline(never)]
+fn first_use<'a>(cell: &'a Cell, file: &Packed, position: usize) -> Option<&'a Item>
+    requires { IsPlace file.now position cell.now }
+    ensures { option_copied result ≡ item_in (read_named format_of_Header) file.now position }
+{
+    Some(cell.fill(file.decode::<Item>(position)?))
+}
+
+#[inline]
+pub(crate) fn outline_of(item: &Item) -> Need
+    ensures { result ≡ outline_of item.now }
+{
+    (
+        item.id(),
+        Sort::of(item),
+        item.generics().parameters().len(),
+    )
+}

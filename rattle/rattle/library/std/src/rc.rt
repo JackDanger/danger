@@ -1,0 +1,324 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A value on the heap with several owners on one thread.
+
+mod counts;
+mod object;
+mod raw;
+mod weak;
+
+pub use crate::shared::{RcSlice, RcStr};
+pub use crate::shared::{RcWeakSlice, RcWeakStr};
+pub use object::{RcDyn, RcTail, WeakDyn, WeakTail};
+pub use weak::Weak;
+
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::marker::Owns;
+use core::ops::Deref;
+use core::option::ToTarget;
+use core::ptr::NonNull;
+use crate::alloc::out_of_memory;
+use crate::boxed::Box;
+use crate::intrinsics;
+use crate::sync::{ArcInner, with_one_owner};
+use counts::Observer;
+
+/// A contract sees just the value. Its block is like an `Arc`'s, but the counts aren't atomic.
+#[str_form(RcStr)]
+#[slice_form(RcSlice)]
+#[dyn_form(RcDyn)]
+#[tail_form(RcTail)]
+pub struct Rc<T>(NonNull<ArcInner<T>>);
+
+unsafe impl<T> Owns for Rc<T> {
+    ghost Value = { T };
+    ghost decode = { T-decode };
+    ghost agrees = { true };
+    ghost definition = { specs.rc.definition Self-mir T-name };
+}
+
+impl<T> Rc<T> {
+    pub fn new(value: T) -> Rc<T>
+        ensures { result ≡ value }
+    {
+        Rc(with_one_owner(value))
+    }
+
+    pub fn as_ref(&self) -> &T
+        ensures { result.now ≡ self.now }
+    {
+        &**self
+    }
+
+    /// The value, if this was its last owner.
+    pub fn into_inner(this: Rc<T>) -> Option<T>
+        ensures { elim result [ Some value ↦ value ≡ this | None ↦ ⊤ ] }
+    {
+        match Rc::try_unwrap(this) {
+            Ok(value) => Some(value),
+            Err(shared) => {
+                abandon(shared);
+                None
+            }
+        }
+    }
+
+    /// The value, if this is its only owner.
+    pub fn try_unwrap(this: Rc<T>) -> Result<T, Rc<T>>
+        ensures { (result ≡ Ok this) ⊎ (result ≡ Err this) }
+    {
+        let inner = this.0;
+        intrinsics::forget(this);
+        let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
+        if unsafe { (*place).owners } > 1 {
+            return Err(Rc(inner));
+        }
+
+        unsafe { (*place).owners = 0 };
+        let value = unsafe { intrinsics::load::<T>(&raw const (*place).value) };
+        Observer(inner).release();
+        Ok(value)
+    }
+
+    /// The value, to write to, if it has no other owner and no weak pointer.
+    pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T>
+        ensures {
+            elim result [
+                | Some value ↦ (value.old ≡ this.old) × (this.new ≡ value.new)
+                | None ↦ this.new ≡ this.old
+            ]
+        }
+    {
+        let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(this.0) };
+        if unsafe { ((*inner).owners != 1) | ((*inner).observers != 1) } {
+            return None;
+        }
+        Some(unsafe { &mut (*inner).value })
+    }
+}
+
+/// Gives up an owner that isn't the last.
+fn abandon<T>(this: Rc<T>) {
+    let inner = this.0;
+    intrinsics::forget(this);
+    let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
+
+    let owners = unsafe { (*place).owners };
+    if owners > 1 {
+        unsafe { (*place).owners = owners - 1 };
+    }
+}
+
+impl<T: Clone + Drop> Rc<T> {
+    /// The value, to write to. If it has other owners, this one gets a clone of it first.
+    /// Otherwise its weak pointers lose it.
+    #[inline]
+    pub fn make_mut(this: &mut Rc<T>) -> &mut T
+        ensures { specs.clone.or_itself T-Clone.is_clone this.old result.old }
+        ensures { this.new ≡ result.new }
+        total_if {
+            T-Clone.clone-total_if this-call (record { now = this.old }) × T-Drop.drop-total_if this-call this.old
+        }
+        panics_only_if {
+            T-Clone.clone-allows this-call (record { now = this.old }) panic
+            ⊎ T-Drop.drop-allows this-call this.old panic
+        }
+    {
+        if let Some(value) = Rc::get_mut(this) {
+            return value;
+        }
+        unshared(this)
+    }
+
+    pub fn unwrap_or_clone(this: Rc<T>) -> T
+        ensures { specs.clone.or_itself T-Clone.is_clone this result }
+    {
+        match Rc::try_unwrap(this) {
+            Ok(value) => value,
+            Err(shared) => T::clone(&*shared),
+        }
+    }
+}
+
+/// As `make_mut`, for a value that has other owners or weak pointers.
+#[inline(never)]
+fn unshared<T: Clone + Drop>(this: &mut Rc<T>) -> &mut T
+    ensures { specs.clone.or_itself T-Clone.is_clone this.old result.old }
+    ensures { this.new ≡ result.new }
+    total_if {
+        T-Clone.clone-total_if this-call (record { now = this.old }) × T-Drop.drop-total_if this-call this.old
+    }
+    panics_only_if {
+        T-Clone.clone-allows this-call (record { now = this.old }) panic
+        ⊎ T-Drop.drop-allows this-call this.old panic
+    }
+{
+    if Rc::weak_count(this) > 0 {
+        detach(this);
+        if let Some(value) = Rc::get_mut(this) {
+            return value;
+        }
+    }
+    let copy = T::clone(&**this);
+    reset(this, copy)
+}
+
+/// Moves an only owner's value to a new block.
+fn detach<T>(this: &mut Rc<T>)
+    ensures { this.new ≡ this.old }
+{
+    let place: *mut Rc<T> = unsafe { intrinsics::retype(this) };
+    let moved = detached(unsafe { intrinsics::load(place) });
+    unsafe { intrinsics::store(place, moved) };
+}
+
+fn detached<T>(this: Rc<T>) -> Rc<T>
+    ensures { result ≡ this }
+{
+    match Rc::try_unwrap(this) {
+        Ok(value) => Rc::new(value),
+        Err(shared) => shared,
+    }
+}
+
+/// Points an owner to a new value, and lends that.
+fn reset<T: Drop>(this: &mut Rc<T>, value: T) -> &mut T
+    ensures { result.old ≡ value }
+    ensures { this.new ≡ result.new }
+    total_if { T-Drop.drop-total_if this-call this.old }
+    panics_only_if { T-Drop.drop-allows this-call this.old panic }
+{
+    let fresh = with_one_owner(value);
+    *this = Rc(fresh);
+    let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(fresh) };
+    unsafe { &mut (*inner).value }
+}
+
+impl<T> Deref for Rc<T> {
+    type Target = T;
+
+    ghost deref_gives = { λ it target. target ≡ it };
+
+    fn deref(&self) -> &T {
+        let inner: *const ArcInner<T> = unsafe { intrinsics::retype(self.0) };
+        unsafe { &(*inner).value }
+    }
+}
+
+impl<T> AsRef<T> for Rc<T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}
+
+impl<'a, T> ToTarget for &'a Rc<T> {
+    type Target = &'a T;
+
+    ghost to_target_gives = { λ it target. target.now ≡ it.now };
+
+    fn to_target(it: &'a Rc<T>) -> &'a T {
+        it
+    }
+}
+
+impl<T> Clone for Rc<T> {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { specs.clone.always };
+
+    /// A full count is like a full heap.
+    fn clone(&self) -> Rc<T> {
+        let shared = self.0;
+        let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(shared) };
+
+        let owners = unsafe { (*inner).owners };
+        if owners == !0 {
+            out_of_memory();
+        }
+        unsafe { (*inner).owners = owners + 1 };
+        Rc(shared)
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for Rc<T> {
+    fn drop(&mut self)
+        total_if { T-Drop.drop-total_if this-call self }
+        panics_only_if { T-Drop.drop-allows this-call self panic }
+        spec defaults { record { ends = λ bounds. (bounds.0).0 self; panics = λ cause. inl (inl (self, cause)) } }
+    {
+        let inner = self.0;
+        let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
+
+        let owners = unsafe { (*place).owners };
+        if owners > 1 {
+            unsafe { (*place).owners = owners - 1 };
+            return;
+        }
+        unsafe { (*place).owners = 0 };
+        unsafe { intrinsics::drop_in_place(&raw mut (*place).value) };
+        Observer(inner).release();
+    }
+}
+
+// ---- It is made, compared and hashed as its value is.
+
+impl<T: Default> Default for Rc<T> {
+    ghost is_default = { T-Default.is_default };
+
+    fn default() -> Rc<T> {
+        Rc::new(T::default())
+    }
+}
+
+impl<T> From<T> for Rc<T> {
+    ghost from_gives = { λ value shared. shared ≡ value };
+
+    fn from(value: T) -> Rc<T> {
+        Rc::new(value)
+    }
+}
+
+impl<T> From<Box<T>> for Rc<T> {
+    ghost from_gives = { λ boxed shared. shared ≡ boxed };
+
+    fn from(boxed: Box<T>) -> Rc<T> {
+        Rc::new(Box::into_inner(boxed))
+    }
+}
+
+impl<T: PartialEq> PartialEq for Rc<T> {
+    ghost eq = { T-PartialEq.eq };
+
+    fn eq(&self, other: &Self) -> bool {
+        T::eq(&**self, &**other)
+    }
+}
+
+impl<T: Eq> Eq for Rc<T> {}
+
+impl<T: PartialOrd> PartialOrd for Rc<T> {
+    ghost partial_cmp = { T-PartialOrd.partial_cmp };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        T::partial_cmp(&**self, &**other)
+    }
+}
+
+impl<T: Ord> Ord for Rc<T> {
+    ghost cmp = { T-Ord.cmp };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        T::cmp(&**self, &**other)
+    }
+}
+
+impl<T: Hash> Hash for Rc<T> {
+    ghost hash = { T-Hash.hash };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        T::hash(&**self, state);
+    }
+}
+
+core::lang::rust::loose_like!([] Rc<T>, |it| &**it);

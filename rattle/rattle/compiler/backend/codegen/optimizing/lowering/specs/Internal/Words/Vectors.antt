@@ -1,0 +1,295 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Vectors as the numbers of their lanes, and the parts that a result is made of.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Run
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.machine.types use Float, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Cond, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, rvalue-Operand as Operand,
+    rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+pub from Rattle.o3_lanes.specs.Lanes use Bits, in_words, top_bits
+use Rattle.o3_tracking.specs.Floats as OnFloats
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Operations use all_ones, bytes_in, test
+from Rattle.to_mid.specs.Internal.Assigning use HasKind
+from Rattle.to_mid.specs.Internal.Moves use IsReadable, Part, byte_of, pieces_from
+from Rattle.to_mid.specs.Internal.Slots use operand_type, types_of, word_for
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, World, count, floats_of
+from Rattle.to_mid.specs.Internal.Words.Scalars use
+    IsKindOf, apply, as_number, can_apply, can_be_float, can_be_int, can_operate, covers_binary,
+    covers_unary, is_long, is_short_number, kind_of, operate, to_float, to_int
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, scalar-Scalar as Scalar,
+    value-Source as Source, value-Value as Value, vector-Lanes as Lanes, vector-Side as Side,
+    vector-lanes-Recipe as Recipe
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- Those of the operands, in the order of `inputs_in`.
+pub record Inputs : Type 0 where
+  pub first : Bits
+  pub second : Bits
+  pub third : Bits
+
+-- The code runs if some inputs are there, and gives its result for any that are.
+abbrev pub Yields :
+    (old new : Builder) {It : Type 0} (Has Gives : World → Regs → It → Type 0) → Type 0
+Yields old new {It} Has Gives =
+    ComputesWhen old new (λ world regs. (it : It) × Has world regs it)
+      λ world regs. (it : It) → Has world regs it → Gives world regs it
+
+mod _ (world : World) (regs : Regs) where
+  pub record HasLanes (value : Value) (total size : ℕ) (bits : Bits) : Type 0 where
+    pub is_readable : IsReadable world regs value
+    pub is_whole : (value.start ≡ 0) × (value.size ≡ total * size)
+    pub are_small : (index : ℕ) → index < total → bits index < 256 ^ size
+    pub bytes : (index i : ℕ)
+        → index < total
+        → i < size
+        → byte_of world regs value (index * size + i) ≡ some (word_bytes (bits index) i)
+
+  -- A scalar stands for itself in each lane.
+  abbrev pub Shows : Side → Bits → Type 0
+  Shows (Side.Lanes value lanes) bits = HasLanes value lanes.count (bytes_in lanes.width) bits
+  Shows (Side.Scalar word width) bits =
+      (operand regs word < 256 ^ bytes_in width) × ((index : ℕ) → bits index ≡ operand regs word)
+
+  abbrev pub ShowAll : (first second third : Side) → Inputs → Type 0
+  ShowAll first second third it =
+      Shows first it.first × Shows second it.second × Shows third it.third
+
+  -- The low bytes of the word, in registers that the code has taken since `old`.
+  pub record IsPart (old : Builder) (offset size word : ℕ) (part : Part) : Type 0 where
+    pub is_at : (part.0 ≡ offset) × (part.1.size ≡ size)
+    pub is_readable : IsReadable world regs part.1
+    pub in_registers : (run : Run) × (part.1.source ≡ Source.Pieces run)
+    pub is_new : (i : ℕ) (it : Homes.Piece)
+        → get_elem? (pieces_from world.pieces part.1) i ≡ some it
+        → count old ≤ it.register
+    pub bytes : (i : ℕ) → i < size → byte_of world regs part.1 i ≡ some (word_bytes word i)
+
+  abbrev pub AreParts : (old : Builder) (size : ℕ) (words : Bits) → List Part → Type 0
+  AreParts old size words parts =
+      (index : ℕ) (part : Part)
+      → get_elem? parts index ≡ some part
+      → IsPart old (index * size) size (words index) part
+
+-- ## Types and operands
+
+abbrev pub width_of : Scalar → prelude-Option Width
+width_of Scalar.Bool = Some Width.W8
+width_of (Scalar.Int int) = Some int.width
+width_of (Scalar.Float Float.F32) = Some Width.W32
+width_of (Scalar.Float Float.F64) = Some Width.W64
+width_of (Scalar.Long _) = None
+
+abbrev pub is_number : Ty → Bool
+is_number Ty.Bool = false
+is_number Ty.RawPointer = false
+is_number Ty.NonNull = false
+is_number _ = true
+
+pub record IsLanesOf (layouts : Layouts) (ty : Ty) (lanes : Lanes) : Type 0 where
+  pub shape : ShapeId
+  pub element : ShapeId
+  pub lane : Ty
+  pub has_shape : (answers_of layouts).shape ty ≡ Some shape
+  pub is_vector : (answers_of layouts).kind shape ≡ Kind.Simd lanes.count
+  pub has_element : (answers_of layouts).element shape ≡ Some element
+  pub is_scalar : (answers_of layouts).kind element ≡ Kind.Scalar lane
+  pub has_kind : (kind_of lane ≡ Some lanes.kind) × (is_number lane ≡ true)
+  pub has_width : width_of lanes.kind ≡ Some lanes.width
+  pub is_short : lanes.count ≤ 64
+
+abbrev pub IsLanesAt : Lowering → Operand → Lanes → Type 0
+IsLanesAt pass source lanes =
+    (ty : Ty) × (operand_type (types_of pass) (operand_of source) ≡ ty_of ty)
+    × IsLanesOf pass.layouts.now ty lanes
+
+-- A vector is a local.
+abbrev pub IsSideOf : Lowering → Operand → Side → Type 0
+IsSideOf pass source (Side.Lanes value lanes) =
+    (local : ℕ) × (source ≡ Operand.Copy local)
+    × (get_elem? pass.homes local ≡ some value)
+    × IsLanesAt pass source lanes
+IsSideOf pass source (Side.Scalar word width) =
+    (kind : Scalar) × HasKind pass source kind
+    × (width_of kind ≡ Some width)
+    × (word ≡ word_for source)
+
+abbrev pub Counts : (total : ℕ) → Side → Type 0
+Counts total (Side.Lanes _ lanes) = lanes.count ≡ total
+Counts _ (Side.Scalar _ _) = Unit
+
+abbrev pub IsSideFor : Lowering → (total : ℕ) → Operand → Side → Type 0
+IsSideFor pass total source side = IsSideOf pass source side × Counts total side
+
+abbrev pub width_in : Side → Width
+width_in (Side.Lanes _ lanes) = lanes.width
+width_in (Side.Scalar _ width) = width
+
+-- ## One lane at a time
+
+abbrev pub IsShortKind : Lowering → Ty → Scalar → Type 0
+IsShortKind pass ty kind = IsKindOf pass.layouts.now ty kind × (is_long kind ≡ false)
+
+mod _ (pass : Lowering) (total : ℕ) where
+  abbrev pub Casts : Mode → (from to : Ty) → Operand → Recipe → Type 0
+  Casts mode from to source (Recipe.Cast own first last side) =
+      (own ≡ mode)
+      × IsShortKind pass from first
+      × (IsShortKind pass to last × (is_short_number last ≡ true))
+      × IsSideFor pass total source side
+  Casts _ _ _ _ _ = ⊥
+
+  abbrev Copies : Operand → Recipe → Type 0
+  Copies source (Recipe.Same side) = IsSideFor pass total source side
+  Copies _ _ = ⊥
+
+  abbrev pub IsRecipeFor : Rvalue → Recipe → Type 0
+  IsRecipeFor (Rvalue-variants.Operand source) recipe = Copies source recipe
+  IsRecipeFor (Rvalue-variants.BitCast _ _ source) recipe = Copies source recipe
+  IsRecipeFor (Rvalue-variants.ChooseBits _ source) recipe = Copies source recipe
+  IsRecipeFor (Rvalue-variants.Unary operator ty source) (Recipe.Unary own kind side) =
+      (own ≡ operator)
+      × (IsShortKind pass ty kind × (covers_unary kind operator ≡ true))
+      × IsSideFor pass total source side
+  IsRecipeFor (Rvalue-variants.Binary operator ty left right)
+        (Recipe.Binary own kind first second) =
+      (own ≡ operator)
+      × (IsShortKind pass ty kind × (covers_binary kind operator ≡ true))
+      × IsSideFor pass total left first
+      × IsSideFor pass total right second
+  IsRecipeFor (Rvalue-variants.Cast from to source) recipe = Casts Mode.Strict from to source recipe
+  IsRecipeFor (Rvalue-variants.RoundingCast _ from to source) recipe =
+      Casts Mode.Strict from to source recipe
+  IsRecipeFor (Rvalue-variants.TruncatingCast from to source) recipe =
+      Casts Mode.Wrapping from to source recipe
+  IsRecipeFor (Rvalue-variants.SaturatingCast from to source) recipe =
+      Casts Mode.Saturating from to source recipe
+  IsRecipeFor (Rvalue-variants.MulAdd _ ty a b c) (Recipe.MulAdd format first second third) =
+      IsKindOf pass.layouts.now ty (Scalar.Float format)
+      × IsSideFor pass total a first
+      × IsSideFor pass total b second
+      × IsSideFor pass total c third
+  IsRecipeFor _ _ = ⊥
+
+abbrev pub ShowsRecipe : World → Regs → Recipe → Inputs → Type 0
+ShowsRecipe world regs (Recipe.Same a) = ShowAll world regs a a a
+ShowsRecipe world regs (Recipe.Unary _ _ a) = ShowAll world regs a a a
+ShowsRecipe world regs (Recipe.Binary _ _ a b) = ShowAll world regs a b a
+ShowsRecipe world regs (Recipe.Cast _ _ _ a) = ShowAll world regs a a a
+ShowsRecipe world regs (Recipe.MulAdd _ a b c) = ShowAll world regs a b c
+
+mod _ (floats : Floats) where
+  abbrev pub can_cook : Recipe → (x y z : ℕ) → Bool
+  can_cook (Recipe.Same _) _ _ _ = true
+  can_cook (Recipe.Unary operator kind _) x _ _ = can_apply floats kind operator x
+  can_cook (Recipe.Binary operator kind _ _) x y _ = can_operate floats kind operator x y
+  can_cook (Recipe.Cast mode from (Scalar.Int int) _) x _ _ = can_be_int floats mode from int x
+  can_cook (Recipe.Cast _ from (Scalar.Float f) _) x _ _ = can_be_float floats (as_number from) f x
+  can_cook (Recipe.Cast _ _ _ _) _ _ _ = false
+  can_cook (Recipe.MulAdd f _ _ _) _ _ z = OnFloats.is_clean f z
+
+  abbrev pub cooked : Recipe → (x y z : ℕ) → ℕ
+  cooked (Recipe.Same _) x _ _ = x
+  cooked (Recipe.Unary operator kind _) x _ _ = apply floats kind operator x
+  cooked (Recipe.Binary operator kind _ _) x y _ = operate floats kind operator x y
+  cooked (Recipe.Cast mode from (Scalar.Int int) _) x _ _ = to_int floats mode from int x
+  cooked (Recipe.Cast _ from (Scalar.Float f) _) x _ _ = to_float floats (as_number from) f x
+  cooked (Recipe.Cast _ _ _ _) _ _ _ = 0
+  cooked (Recipe.MulAdd f _ _ _) x y z = OnFloats.mul_add floats f x y z
+
+abbrev pub in_each : {A : Type 0} → ((x y z : ℕ) → A) → Inputs → (index : ℕ) → A
+in_each f it index = f (it.first index) (it.second index) (it.third index)
+
+abbrev pub ones_unless_zero : Width → (flag : ℕ) → ℕ
+ones_unless_zero w flag = cond (test Cond.Ne Width.W8 flag 0) (all_ones w) 0
+
+abbrev pub picked : Width → (mask on_true on_false : ℕ) → ℕ
+picked w mask on_true on_false = cond (test Cond.Slt w mask 0) on_true on_false
+
+abbrev pub has_bit : (n index : ℕ) → Bool
+has_bit n index = eqb (n / 2 ^ index % 2) 1
+
+abbrev pub by_bit : Inputs → (index : ℕ) → ℕ
+by_bit it index = cond (has_bit (it.first index) index) (it.second index) (it.third index)
+
+abbrev pub AreWords : (total : ℕ) → Bits → Type 0
+AreWords total bits = (index : ℕ) → index < total → bits index < 2 ^ 64
+
+mod _ (old new : Builder) (made : Lanes) (parts : List Part) where
+  -- A part for each lane, with these bits.
+  abbrev pub MakesLanes :
+      {It : Type 0} (Has : World → Regs → It → Type 0) (bits : World → It → Bits) → Type 0
+  MakesLanes Has bits =
+      (length parts ≡ made.count)
+      × Yields old new (λ world regs it. Has world regs it × AreWords made.count (bits world it))
+          λ world regs it. AreParts world regs old (bytes_in made.width) (bits world it) parts
+
+  -- A part for each word, whose lanes have these bits.
+  abbrev pub MakesWords :
+      {It : Type 0} (Has : World → Regs → It → Type 0) (bits : World → It → Bits) → Type 0
+  MakesWords Has bits =
+      (length parts * 8 ≡ made.count * bytes_in made.width)
+      × Yields old new Has λ world regs it.
+        (words : Bits) × AreParts world regs old 8 words parts
+        × ((index : ℕ) → index < made.count → in_words made.width words index ≡ bits world it index)
+
+  abbrev pub CooksLanes : Recipe → (is_test : Bool) → Type 0
+  CooksLanes recipe is_test =
+      MakesLanes
+        (λ world regs it.
+          ShowsRecipe world regs recipe it
+          × ((index : ℕ)
+              → index < made.count
+              → in_each (can_cook (floats_of world) recipe) it index ≡ true))
+        λ world it index.
+          let bits = in_each (cooked (floats_of world) recipe) it index in
+          cond is_test (ones_unless_zero made.width bits) bits
+
+-- The word, once these inputs are there.
+abbrev pub YieldsWord : (old new : Builder)
+    → Word
+    → {It : Type 0} (Has : World → Regs → It → Type 0) (value : World → It → ℕ) → Type 0
+YieldsWord old new word Has value =
+    Yields old new Has λ world regs it. operand regs word ≡ value world it
+
+-- ## Moving lanes
+
+abbrev pub chosen : Bits → (first total index : ℕ) → ℕ
+chosen table first total index = cond (ltb index total) (table (first + index)) 0
+
+abbrev pub shuffled : (low high : Bits) (in_low : ℕ) (indices : List ℕ) → Bits
+shuffled low high in_low indices index =
+    let wanted = get_or indices index 0 in
+    cond (ltb wanted in_low) (low wanted) (high (wanted - in_low))
+
+abbrev pub swizzled : (block : prelude-Option ℕ) (in_table : ℕ) (table indices : Bits) → Bits
+swizzled (Some size) _ table indices index = chosen table (index / size * size) size (indices index)
+swizzled None in_table table indices index = chosen table 0 in_table (indices index)
+
+mod _ (floats : Floats) (kind : Scalar) (operator : BinaryOp) (start : ℕ) (bits : Bits) where
+  abbrev pub folded : (done : ℕ) → ℕ
+  folded zero = start
+  folded (suc done) = operate floats kind operator (folded done) (bits done)
+
+  abbrev pub CanFold : (total : ℕ) → Type 0
+  CanFold total =
+      (done : ℕ) → done < total → can_operate floats kind operator (folded done) (bits done) ≡ true

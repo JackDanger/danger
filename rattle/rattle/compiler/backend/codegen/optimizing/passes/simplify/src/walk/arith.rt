@@ -1,0 +1,727 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Rewrite rules for integer instructions.
+
+mod clamps;
+pub mod limbs;
+mod nearby;
+mod powers;
+pub mod rotations;
+pub mod selects;
+
+ghost { from Rattle.machine.specs.Sizes use width as width_bits };
+ghost { from Rattle.machine.types use Size, Width };
+ghost { from Rattle.mid.types use BinOp, Inst, Operand };
+ghost { from Rattle.simplify.specs.Walk.Conditions use LiveTest, TestHolding };
+ghost {
+  from Rattle.simplify.specs.Walk.Reading use
+    Commutes, Disordered, GapIs, Idempotent, PartsOf, ReadAt, SameSum, Unextended
+};
+ghost {
+  from Rattle.simplify.specs.Walk.Told use
+    Aimed, Both as Both_, Holding, Live, Readable as Readable_, Valued, WalkOk, inst_word, no_reg,
+    out_of, values_of, word_of
+};
+ghost { from Rattle.simplify.specs.Walk.Told.Blends use MaskedAlike };
+ghost { from Rattle.simplify.specs.Walk.Values use InTable, Resolved };
+ghost { from Rattle.walk_rules.specs.Lemmas.Arith use P };
+ghost { from Rattle.walk_rules.specs.Lemmas.Arms.Kit use On, Un as Un_, Zx };
+ghost { from Rattle.walk_rules.specs.Lemmas.Shifts use Shifts };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::values::known;
+use crate::values::known::Truth;
+use crate::walk::bytes;
+use crate::walk::deciding::conditions::{simplest, unextended};
+use crate::walk::deciding::gaps::decide;
+use crate::walk::deciding::narrow;
+use crate::walk::divide::remainders;
+use crate::walk::lanes::choosing::tops::any;
+use crate::walk::lanes::from_lanes;
+use crate::walk::lanes::widths::totals;
+use crate::walk::memory::{parts, twins};
+use crate::walk::state::{Dest, Stage, Walk, held, in_reg};
+use crate::walk::tables::value_table::Expr;
+use crate::walk::tables::values::{Values, def, resolved};
+use crate::walk::words::{
+    above, carries, counters, counts, exact, extended, flips, halves, negated, pairs, products,
+    shifts, signed,
+};
+use machine::{Size, Width};
+use mid::{BinOp, Func, Inst, Operand, Reg, Test, UnOp};
+use mid_func::operand::{imm, is_imm, reg, same, same_start};
+use nearby::{Nearby, find_nearby, want_sum};
+use rotations::rotation_of;
+use selects::{counts, own_flag};
+use support::word;
+
+fn commutes(op: BinOp) -> bool
+    ensures { T result → Commutes op }
+{
+    match op {
+        BinOp::Add | BinOp::Mul | BinOp::MulHigh | BinOp::And | BinOp::Or | BinOp::Xor => true,
+        BinOp::MulHighSigned => true,
+        _ => false,
+    }
+}
+
+/// Whether `x op x` is `x`.
+fn keeps_itself(op: BinOp) -> bool
+    ensures { T result → Idempotent op }
+{
+    match op {
+        BinOp::And | BinOp::Or => true,
+        _ => false,
+    }
+}
+
+/// The canonical order of commuting operands: registers by number, then a constant.
+pub fn out_of_order(lhs: Operand, rhs: Operand) -> bool
+    ensures { T result → Disordered lhs rhs }
+{
+    match lhs {
+        Operand::Imm { .. } => !is_imm(rhs),
+        Operand::Reg { reg: a } => {
+            if let Operand::Reg { reg: b } = rhs {
+                a.id > b.id
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// The operand, or the number that a register of any class is known to hold.
+fn as_number(v: &Values, operand: Operand) -> Operand
+    requires { InTable operand }
+    ensures { Resolved result v.now operand }
+{
+    let Operand::Reg { .. } = operand else {
+        return operand;
+    };
+    let k = v.known_of(operand);
+    if k.is_exact() {
+        Operand::Imm { bits: k.lo }
+    } else {
+        operand
+    }
+}
+
+/// Resolves the operand, and truncates a constant to the size.
+pub fn read_at(out: &Func, v: &Values, s: Size, operand: Operand) -> Operand
+    requires { Readable_ out.now v.now × Live out.now operand }
+    ensures { ReadAt out.now v.now s operand result }
+{
+    match as_number(v, operand) {
+        Operand::Imm { bits } => imm(word::low(word::width_of(s), bits)),
+        Operand::Reg { .. } => operand,
+    }
+}
+
+pub fn bin(w: &mut Walk, dest: Dest, op: BinOp, s: Size, lhs: Operand, rhs: Operand) -> Operand
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) lhs × Live (out_of w.old) rhs
+    }
+    ensures { Valued w.old w.new dest (Both_ lhs rhs) (word_of (On s op lhs rhs)) result }
+{
+    let Size::S32 = s else {
+        return bin_read(w, dest, op, s, lhs, rhs);
+    };
+    if op != BinOp::Add && op != BinOp::Sub {
+        return bin_read(w, dest, op, s, lhs, rhs);
+    }
+    let a = low_half(w, lhs);
+    let b = low_half(w, rhs);
+    bin_read(w, dest, op, s, a, b)
+}
+
+/// What a sum on 32 bits may read in place of an extension, as tests do, where the extension tells
+/// no more. It waits for the last walk, since later tests may narrow the extension.
+fn low_half(w: &Walk, x: Operand) -> Operand
+    requires { WalkOk w.now × Live (out_of w.now) x }
+    ensures { Unextended (out_of w.now) (values_of w.now) Width.W32 x result }
+{
+    let inner = unextended(w.out, &w.t.values, Width::W32, x);
+    let told = known::low(Width::W32, w.t.values.known_of(inner));
+    // A loaded word often holds other fields too, and is left alone.
+    let made = def(w.out, &w.t.values, inner);
+    let is_loaded = matches!(made, Inst::Load { .. });
+    // `vector` adds products two by two where the sum reads them.
+    let is_due = w.stage == Stage::Last || matches!(made, Inst::Bin { op: BinOp::Mul, .. });
+    if is_due && !is_loaded && told.within(w.t.values.known_of(x)) {
+        return inner;
+    }
+    x
+}
+
+fn bin_read(w: &mut Walk, dest: Dest, op: BinOp, s: Size, lhs: Operand, rhs: Operand) -> Operand
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) lhs × Live (out_of w.old) rhs
+    }
+    ensures { Valued w.old w.new dest (Both_ lhs rhs) (word_of (On s op lhs rhs)) result }
+{
+    let a = read_at(w.out, &w.t.values, s, lhs);
+    let b = read_at(w.out, &w.t.values, s, rhs);
+    if commutes(op) && out_of_order(a, b) {
+        return by_rules(w, dest, op, s, b, a);
+    }
+    by_rules(w, dest, op, s, a, b)
+}
+
+/// The rules of `bin`, for operands that are resolved and in order.
+fn by_rules(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, b: Operand) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) a
+        × Live (out_of w.old) b
+        × ((n : ℕ) → a ≡ Operand.Imm n → n < P s)
+        × ((n : ℕ) → b ≡ Operand.Imm n → n < P s)
+    }
+    ensures { Valued w.old w.new dest (Both_ a b) (word_of (On s op a b)) result }
+{
+    let want = want_sum(w.out, &w.t.values, op, s, a, b);
+    if let Nearby::Sum { from, by } = find_nearby(&w.t.table, &w.analyses.dom, w.block, want) {
+        let k = known::bin(op, s, w.t.values.known_of(a), w.t.values.known_of(b));
+        let sum = added(w, dest, s, from, by);
+        w.narrow(sum, k);
+        return sum;
+    }
+    if let Operand::Imm { bits } = b {
+        let read = above::shifted(w, op, s, a, bits);
+        let once = shifts::joined(w.out, &w.t.values, op, s, read, bits);
+        return with_constant(w, dest, op, s, once.of, once.by);
+    }
+    if keeps_itself(op) && same(a, b) {
+        return zext(w, dest, word::width_of(s), a);
+    }
+    negated::of_top_bit(w, dest, op, s, a, b)
+}
+
+/// The rules for an operation with a register on the right.
+pub fn on_registers(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, b: Operand) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) a
+        × Live (out_of w.old) b
+        × ((n : ℕ) → a ≡ Operand.Imm n → n < P s)
+    }
+    ensures { Valued w.old w.new dest (Both_ a b) (word_of (On s op a b)) result }
+{
+    if op == BinOp::Sub {
+        if let Operand::Imm { bits } = a {
+            if flips::only_flips(w.out, &w.t.values, s, bits, b) {
+                return flips::flipped(w, dest, s, b, bits);
+            }
+        }
+        let x = parts_of(w.out, &w.t.values, s, a);
+        let y = parts_of(w.out, &w.t.values, s, b);
+        if same(x.from, y.from) {
+            return imm(word::low(word::width_of(s), word::sub(x.by, y.by)));
+        }
+        if let Some(gap) = between(w.out, &w.t.values, a, b) {
+            return imm(word::low(word::width_of(s), gap));
+        }
+    }
+    if op == BinOp::Add || op == BinOp::Or {
+        if let Some(value) = carries::joined(w, dest, op, s, a, b) {
+            return value;
+        }
+        if let Some(value) = bytes::joined(w, dest, s, a, b) {
+            return value;
+        }
+    }
+    if op == BinOp::Or {
+        if let Rotation::Of { src, count } = rotation_of(w.out, &w.t.values, s, a, b) {
+            return plain(w, dest, BinOp::Rol, s, src, count);
+        }
+        if let Rotation::Of { src, count } = rotation_of(w.out, &w.t.values, s, b, a) {
+            return plain(w, dest, BinOp::Rol, s, src, count);
+        }
+    }
+    if op == BinOp::Shl || op == BinOp::Shr || op == BinOp::Sar || op == BinOp::Rol {
+        return counts::shifted(w, dest, op, s, a, b);
+    }
+    if op == BinOp::Add && s == Size::S64 {
+        return negated::sum(w, dest, a, b);
+    }
+    if op == BinOp::Mul && s == Size::S64 {
+        return negated::times(w, dest, a, b);
+    }
+    remainders::bounded(w, dest, op, s, a, b)
+}
+
+#[derive(Drop)]
+pub enum Rotation {
+    Of { src: Operand, count: Operand },
+    None,
+}
+
+/// Applies no rule.
+pub fn plain(w: &mut Walk, dest: Dest, op: BinOp, s: Size, lhs: Operand, rhs: Operand) -> Operand
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) lhs × Live (out_of w.old) rhs
+    }
+    ensures { Valued w.old w.new dest (Both_ lhs rhs) (word_of (On s op lhs rhs)) result }
+{
+    let k = known::bin(op, s, w.t.values.known_of(lhs), w.t.values.known_of(rhs));
+    w.value(dest, Expr::Bin { op, s, lhs, rhs }, k)
+}
+
+fn with_constant(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, n: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × (n < P s) }
+    ensures { Valued w.old w.new dest (Holding a) (word_of (On s op a (Operand.Imm n))) result }
+{
+    let width = word::width_of(s);
+    match op {
+        BinOp::Add => added(w, dest, s, a, n),
+        BinOp::Xor => flips::xor(w, dest, s, a, n),
+        BinOp::Or => {
+            if n == 0 {
+                zext(w, dest, width, a)
+            } else {
+                plain(w, dest, op, s, a, imm(n))
+            }
+        }
+        BinOp::Sub => added(w, dest, s, a, word::low(width, word::neg(n))),
+        BinOp::Mul if signed::has_upper_half(w, dest, n) => plain(w, dest, op, s, a, imm(n)),
+        BinOp::Mul => {
+            if u64::count_ones(n) == 1 {
+                shifted(w, dest, BinOp::Shl, s, a, u64::trailing_zeros(n) as u64)
+            } else {
+                negated::product(w, dest, s, a, n)
+            }
+        }
+        BinOp::MulHigh if n > 1 && u64::count_ones(n) == 1 && w.stage == Stage::Last => {
+            let down = word::bits(width) as u64 - u64::trailing_zeros(n) as u64;
+            shifted(w, dest, BinOp::Shr, s, a, down)
+        }
+        BinOp::MulHigh => {
+            let factor = held(w, imm(n));
+            plain(w, dest, op, s, a, factor)
+        }
+        BinOp::And => {
+            let rest = without_multiple(w.out, &w.t.values, a, n);
+            match resolved(w.out, &w.t.values, rest) {
+                Operand::Imm { bits } => imm(bits & n),
+                Operand::Reg { .. } => twins::masked(w, dest, s, rest, n),
+            }
+        }
+        BinOp::Deposit | BinOp::Extract | BinOp::ClmulLow | BinOp::ClmulHigh => {
+            plain(w, dest, op, s, a, imm(n))
+        }
+        BinOp::MulHighSigned => signed_upper(w, dest, s, a, n),
+        BinOp::Shl | BinOp::Shr | BinOp::Sar | BinOp::Rol => shifted(w, dest, op, s, a, n),
+    }
+}
+
+/// The upper half of a product by 0 is 0, and that of one by 1 is the sign.
+fn signed_upper(w: &mut Walk, dest: Dest, s: Size, a: Operand, n: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × (n < P s) }
+    ensures {
+        Valued w.old w.new dest
+          (Holding a)
+          (word_of (On s BinOp.MulHighSigned a (Operand.Imm n)))
+          result
+    }
+{
+    if n == 0 {
+        return plain(w, dest, BinOp::Mul, s, a, imm(0));
+    }
+    if n == 1 {
+        let top = word::bits(word::width_of(s)) as u64 - 1;
+        return shifted(w, dest, BinOp::Sar, s, a, top);
+    }
+    plain(w, dest, BinOp::MulHighSigned, s, a, imm(n))
+}
+
+fn shifted(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, n: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Shifts op }
+    ensures { Valued w.old w.new dest (Holding a) (word_of (On s op a (Operand.Imm n))) result }
+{
+    if let (BinOp::Shr, Size::S64) = (op, s) {
+        if let Some(part) = parts::above(w, dest, a, n) {
+            return part;
+        }
+    }
+    shifted_held(w, dest, op, s, a, n)
+}
+
+fn shifted_held(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, n: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Shifts op }
+    ensures { Valued w.old w.new dest (Holding a) (word_of (On s op a (Operand.Imm n))) result }
+{
+    let width = word::width_of(s);
+    let count = n % word::bits(width) as u64;
+    if let BinOp::Shr = op {
+        if count == 63 {
+            if let Some(value) = carries::sign_of(w, dest, a) {
+                return value;
+            }
+        }
+        if count == 32 {
+            if let Some(parts) = halves::of(w.out, &w.t.values, w.block, a) {
+                return parts.high;
+            }
+        }
+    }
+    if count == 0 {
+        zext(w, dest, width, a)
+    } else if op == BinOp::Sar && known::is_not_negative(width, w.t.values.known_of(a)) {
+        plain(w, dest, BinOp::Shr, s, a, imm(count))
+    } else {
+        plain(w, dest, op, s, a, imm(count))
+    }
+}
+
+/// In the last walk, a product by 3, 5 or 9 times a power of two is a sum that an address computes,
+/// and one beside a power of two is a shift and a sum or a difference.
+pub fn product(w: &mut Walk, dest: Dest, s: Size, a: Operand, n: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × (n < P s) }
+    ensures {
+        Valued w.old w.new dest (Holding a) (word_of (On s BinOp.Mul a (Operand.Imm n))) result
+    }
+{
+    let twos = if n == 0 { 0 } else { u64::trailing_zeros(n) };
+    let odd = n >> twos;
+    if w.stage != Stage::Early && powers::is_beside(n) {
+        return powers::beside(w, dest, s, a, n);
+    }
+    if w.stage == Stage::Early || (odd != 3 && odd != 5 && odd != 9) {
+        return plain(w, dest, BinOp::Mul, s, a, imm(n));
+    }
+    let by = u64::trailing_zeros(odd - 1) as u64;
+    let scaled = plain(w, Dest::Fresh, BinOp::Shl, s, a, imm(by));
+    if twos == 0 {
+        return plain(w, dest, BinOp::Add, s, a, scaled);
+    }
+    let sum = plain(w, Dest::Fresh, BinOp::Add, s, a, scaled);
+    plain(w, dest, BinOp::Shl, s, sum, imm(twos as u64))
+}
+
+/// `(x + m) + n` is `x + (m + n)`.
+pub fn added(w: &mut Walk, dest: Dest, s: Size, a: Operand, n: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × (n < P s) }
+    ensures {
+        Valued w.old w.new dest (Holding a) (word_of (On s BinOp.Add a (Operand.Imm n))) result
+    }
+{
+    if counters::steps_within(w, s, a, n) {
+        return plain(w, dest, BinOp::Add, Size::S64, a, imm(n));
+    }
+    if counters::steps_back(w, s, a, n) {
+        let less = n + 0xffff_ffff_0000_0000;
+        return plain(w, dest, BinOp::Add, Size::S64, a, imm(less));
+    }
+    if let Inst::Bin {
+        op: BinOp::Add,
+        s: size,
+        lhs,
+        rhs: Operand::Imm { bits },
+        ..
+    } = def(w.out, &w.t.values, a)
+    {
+        if size == s {
+            let sum = word::low(word::width_of(s), word::add(bits, n));
+            return add_number(w, dest, s, a, n, lhs, sum);
+        }
+    }
+    add_number(w, dest, s, a, n, a, n)
+}
+
+/// The value of `a + n`, which reads as `from + sum`.
+fn add_number(
+    w: &mut Walk,
+    dest: Dest,
+    s: Size,
+    a: Operand,
+    n: u64,
+    from: Operand,
+    sum: u64,
+) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) a
+        × Live (out_of w.old) from
+        × (n < P s)
+        × (sum < P s)
+        × SameSum (out_of w.old) (values_of w.old) s a n from sum
+    }
+    ensures {
+        Valued w.old w.new dest (Holding a) (word_of (On s BinOp.Add a (Operand.Imm n))) result
+    }
+{
+    if sum == 0 {
+        return zext(w, dest, word::width_of(s), from);
+    }
+    let k = known::bin(BinOp::Add, s, w.t.values.known_of(a), known::exactly(n));
+    w.value(
+        dest,
+        Expr::Bin {
+            op: BinOp::Add,
+            s,
+            lhs: from,
+            rhs: imm(sum),
+        },
+        k,
+    )
+}
+
+/// One side of the sum `a`, where the mask keeps low bits alone and the other side has none of
+/// them, as in `(16 * g + j) % 16`. Else `a`.
+fn without_multiple(out: &Func, v: &Values, a: Operand, mask: u64) -> Operand
+    requires { Readable_ out.now v.now × Live out.now a }
+    ensures { MaskedAlike out.now v.now mask a result }
+{
+    let Inst::Bin {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = def(out, v, a)
+    else {
+        return a;
+    };
+    if mask > 0xffff_ffff {
+        return a;
+    }
+    if mask & (mask + 1) != 0 {
+        a
+    } else if v.known_of(lhs).zeros & mask == mask {
+        rhs
+    } else if v.known_of(rhs).zeros & mask == mask {
+        lhs
+    } else {
+        a
+    }
+}
+
+/// The bits of a float in place of their extension, so that a line on lanes can take the mask.
+fn float_bits(w: &Walk, a: Operand) -> Operand
+    requires { WalkOk w.now × Live (out_of w.now) a }
+    ensures { Unextended (out_of w.now) (values_of w.now) Width.W32 a result }
+{
+    let low = low_half(w, a);
+    if from_lanes(w, low).is_some() { low } else { a }
+}
+
+fn masked_half(w: &mut Walk, dest: Dest, a: Operand, mask: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a }
+    ensures {
+        Valued w.old w.new dest
+          (Both_ a (Operand.Imm mask))
+          (word_of (On Size.S32 BinOp.And a (Operand.Imm mask)))
+          result
+    }
+{
+    let low = float_bits(w, a);
+    plain(w, dest, BinOp::And, Size::S32, low, imm(mask))
+}
+
+pub fn masked(w: &mut Walk, dest: Dest, s: Size, a: Operand, mask: u64) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × (mask < P s) }
+    ensures {
+        Valued w.old w.new dest (Holding a) (word_of (On s BinOp.And a (Operand.Imm mask))) result
+    }
+{
+    let width = word::width_of(s);
+    let may_be_set = !known::low(width, w.t.values.known_of(a)).zeros;
+    if may_be_set & !mask == 0 {
+        zext(w, dest, width, a)
+    } else if mask == 0xff {
+        zext(w, dest, Width::W8, a)
+    } else if mask == 0xffff {
+        match totals::of_bytes(w, dest, a) {
+            Some(total) => total,
+            None => zext(w, dest, Width::W16, a),
+        }
+    } else if mask == 0xffff_ffff {
+        zext(w, dest, Width::W32, a)
+    } else if mask <= 0xffff_ffff {
+        masked_half(w, dest, a, mask)
+    } else {
+        plain(w, dest, BinOp::And, s, a, imm(mask))
+    }
+}
+
+pub fn un(w: &mut Walk, dest: Dest, op: UnOp, s: Size, src: Reg) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) (Operand.Reg src) }
+    ensures {
+        Valued w.old w.new dest
+          (Holding (Operand.Reg src))
+          (word_of (Un_ s op (Operand.Reg src)))
+          result
+    }
+{
+    if let UnOp::Not = op {
+        return flips::flipped(w, dest, s, reg(src), word::mask(word::width_of(s)));
+    }
+    narrow::un(w, dest, op, s, src)
+}
+
+pub fn zext(w: &mut Walk, dest: Dest, from: Width, src: Operand) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) src }
+    ensures { Valued w.old w.new dest (Holding src) (word_of (Zx (width_bits from) src)) result }
+{
+    match parts::low(w, dest, src, from) {
+        Some(part) => part,
+        None => zext_held(w, dest, from, src),
+    }
+}
+
+fn zext_held(w: &mut Walk, dest: Dest, from: Width, src: Operand) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) src }
+    ensures { Valued w.old w.new dest (Holding src) (word_of (Zx (width_bits from) src)) result }
+{
+    if w.t.values.known_of(src).fits(from) {
+        return resolved(w.out, &w.t.values, src);
+    }
+    if let Some(flag) = any::flag(w, dest, from, src) {
+        return flag;
+    }
+    if let Width::W32 = from {
+        if let Some(parts) = halves::of(w.out, &w.t.values, w.block, src) {
+            return parts.low;
+        }
+    }
+    let side = above::low_side(w.out, &w.t.values, from, src);
+    if let Operand::Imm { bits } = side {
+        return imm(word::low(from, bits));
+    }
+    let plain = flips::unflipped(w.out, &w.t.values, from, side);
+    let inner = unextended(w.out, &w.t.values, from, plain);
+    if w.t.values.known_of(inner).fits(from) {
+        return resolved(w.out, &w.t.values, inner);
+    }
+    if let Some(n) = exact::narrowed(w, from, inner) {
+        return n.emit(w, dest);
+    }
+    let low = extended::low_bits(w, from, inner);
+    let src = in_reg(w, Dest::Fresh, low);
+    let k = known::low(from, w.t.values.known_of(reg(src)));
+    w.value(dest, Expr::Zext { from, src }, k)
+}
+
+pub fn set(w: &mut Walk, dest: Dest, test: Test) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × LiveTest (out_of w.old) test }
+    ensures { Valued w.old w.new dest (TestHolding test) (inst_word (Inst.Set test no_reg)) result }
+{
+    let carry = pairs::steps::by_one_term(w.out, &w.t.values, test);
+    let asked = pairs::steps::as_less(carry);
+    set_by(w, dest, asked)
+}
+
+fn set_by(w: &mut Walk, dest: Dest, test: Test) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × LiveTest (out_of w.old) test }
+    ensures { Valued w.old w.new dest (TestHolding test) (inst_word (Inst.Set test no_reg)) result }
+{
+    let s = simplest(w.out, &w.t.values, test);
+    match decide(w.out, w.t, &w.analyses.dom, w.block, s.test) {
+        Truth::Holds => imm(if s.flipped { 0 } else { 1 }),
+        Truth::Fails => imm(if s.flipped { 1 } else { 0 }),
+        Truth::Unknown => {
+            let kept = if s.flipped { test } else { s.test };
+            if let Some(bit) = own_flag(&w.t.values, kept) {
+                return bit;
+            }
+            w.value(dest, Expr::Set { test: kept }, known::range(0, 1))
+        }
+    }
+}
+
+/// A sum of whole words, which may be a product written in halves.
+pub fn sum(w: &mut Walk, dest: Dest, a: Operand, b: Operand) -> Operand
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Live (out_of w.old) b
+    }
+    ensures { Valued w.old w.new dest (Both_ a b) (word_of (On Size.S64 BinOp.Add a b)) result }
+{
+    if let products::Pair::Of { x, y } = products::product(w.out, &w.t.values, a, b) {
+        return in_order(w, dest, BinOp::Mul, x, y);
+    }
+    if let products::Pair::Of { x, y } = products::high_product(w.out, &w.t.values, a, b) {
+        return in_order(w, dest, BinOp::MulHigh, x, y);
+    }
+    plain(w, dest, BinOp::Add, Size::S64, a, b)
+}
+
+/// Emits `x op y` on whole words, for a commuting `op`, with its operands in order. Of the rules
+/// in `bin`, only those for a constant apply.
+pub fn in_order(w: &mut Walk, dest: Dest, op: BinOp, x: Operand, y: Operand) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) x
+        × Live (out_of w.old) y
+        × Commutes op
+    }
+    ensures { Valued w.old w.new dest (Both_ x y) (word_of (On Size.S64 op x y)) result }
+{
+    if out_of_order(x, y) {
+        return ordered(w, dest, op, y, x);
+    }
+    ordered(w, dest, op, x, y)
+}
+
+fn ordered(w: &mut Walk, dest: Dest, op: BinOp, a: Operand, b: Operand) -> Operand
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Live (out_of w.old) b
+    }
+    ensures { Valued w.old w.new dest (Both_ a b) (word_of (On Size.S64 op a b)) result }
+{
+    match b {
+        Operand::Imm { bits } => with_constant(w, dest, op, Size::S64, a, bits),
+        Operand::Reg { .. } => plain(w, dest, op, Size::S64, a, b),
+    }
+}
+
+/// `from + by`.
+#[derive(Drop)]
+pub struct Parts {
+    pub from: Operand,
+    pub by: u64,
+}
+
+/// How far one address lies past another, where they differ in the displacement alone.
+fn between(out: &Func, v: &Values, a: Operand, b: Operand) -> Option<u64>
+    requires { Readable_ out.now v.now × Live out.now a × Live out.now b }
+    ensures { GapIs out.now v.now a b result }
+{
+    let Inst::Lea { addr: above, .. } = def(out, v, a) else {
+        return None;
+    };
+    let Inst::Lea { addr: below, .. } = def(out, v, b) else {
+        return None;
+    };
+    if !same_start(above, below) {
+        return None;
+    }
+    Some((above.disp as i64 - below.disp as i64).cast_unsigned())
+}
+
+/// The operand as a sum with a number, at this size.
+pub fn parts_of(out: &Func, v: &Values, s: Size, a: Operand) -> Parts
+    requires { Readable_ out.now v.now × Live out.now a }
+    ensures { PartsOf out.now v.now s a result }
+{
+    if let Inst::Bin {
+        op: BinOp::Add,
+        s: size,
+        lhs,
+        rhs: Operand::Imm { bits },
+        ..
+    } = def(out, v, a)
+    {
+        if size == s {
+            return Parts {
+                from: lhs,
+                by: bits,
+            };
+        }
+    }
+    Parts { from: a, by: 0 }
+}

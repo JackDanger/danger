@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The deflate decoder of the format is the one in Chained.
+
+from Rattle.format.specs.Bits use from_lsb, number
+use Rattle.format.specs.Deflate
+from Rattle.format.specs.Deflate use
+    length_code, match_distance, match_length, next_block, next_run, next_symbol, run, stored,
+    symbols
+from Rattle.format.specs.Huffman use symbol, symbol_from, word
+from Rattle.format.specs.Parser use
+    again, and_then, at_most, expect, loop, next, pure, times, ◌<|>◌, ◌>>◌
+from Rattle.lemmas.specs.Base use
+    Bool, List, Option, [], add-suc, ap, by_bool, cases_lt, drop, eqb_no, eqb_yes, false, get_or,
+    inl, inr, leb, leb_yes, length, lengths, ltb, none, refl, replicate, some, suc, suc-add, sym,
+    take, true, yes_ltb, zero, zero-add, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌∙◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.BitLaws use with_bits_is
+from Rattle.lemmas.specs.Chained.Bits use bytes_of, pick, with_bits, with_number
+from Rattle.lemmas.specs.Chained.Deflate use
+    Decoded, block, blocks, coded_block, distances_do, header, inflate, lengths_from, literals_do,
+    read_lengths, run_least, run_value, split, stored_block, under_header, with_run, with_triples
+from Rattle.lemmas.specs.Chained.Huffman use after, decode_from, or_else, whole, with_code, words
+from Rattle.lemmas.specs.HuffmanLaws use get_or-words, length-words
+from Rattle.lemmas.specs.Kraft use used_same
+from Rattle.lemmas.specs.Look use length-word
+from Rattle.lemmas.specs.Monad use runs, then-pure, turn-again
+from Rattle.lemmas.specs.Readers use code_both, number_both, run_both, test_both
+from Rattle.lemmas.specs.TableLaws use run_least_pos
+from Rattle.lemmas.specs.Words use pick_no, pick_yes
+
+-- ---- bits and numbers
+
+mod _ {X : Type 0} where
+  pub bits_same : (k : ℕ) (bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+      → and_then (times k next bs) K ≡ with_bits k bs K
+  unfolding times next with_bits
+  bits_same zero bs K = simp runs
+  bits_same (suc k) [] K = simp runs
+  bits_same (suc k) (b ∷ bs) K = simp runs (bits_same k bs λ xs. K (b ∷ xs))
+
+  number_same : (k : ℕ) (bs : List ℕ) (K : ℕ → List ℕ → Option X)
+      → and_then (number k bs) K ≡ with_number k bs K
+  unfolding number
+  number_same k bs K = simp (runs, bits_same) unfold with_number in refl
+
+  triples_same : (n : ℕ) (bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+      → and_then (times n (number 3) bs) K ≡ with_triples n bs K
+  unfolding times
+  triples_same zero bs K = simp runs unfold with_triples in refl
+  triples_same (suc n) bs K = simp (runs, number_same, triples_same n) unfold with_triples in refl
+
+  byte_first : (k : ℕ) (bs : List ℕ) (K : ℕ → List ℕ → List ℕ → Option X)
+      → with_number 8 bs (λ x r. with_bits k r (K x))
+        ≡ with_bits
+            (suc (suc (suc (suc (suc (suc (suc (suc k))))))))
+            bs
+            λ xs. K (from_lsb (take 8 xs)) (drop 8 xs)
+  unfolding with_number
+  byte_first k (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) K = refl
+  byte_first k _ K = refl
+
+  bytes_same : (n : ℕ) (bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+      → and_then (times n (number 8) bs) K ≡ with_bits (n * 8) bs λ xs. K (bytes_of n xs)
+  unfolding times bytes_of
+  bytes_same zero bs K = simp runs unfold with_bits in refl
+  bytes_same (suc n) bs K =
+      simp (runs, number_same, bytes_same n)
+        (byte_first (n * 8) bs (λ x xs. K (x ∷ bytes_of n xs))
+          ∙ ap (λ k. with_bits k bs λ xs. K (bytes_of (suc n) xs)) omega)
+
+-- ---- a symbol
+
+word_same : (v : ℕ) (w bs : List ℕ) → (expect w >> pure v) bs ≡ or_else v (after w bs) none
+unfolding expect next and_then after or_else
+word_same v [] bs = refl
+word_same v (x ∷ w) [] = refl
+word_same v (x ∷ w) (b ∷ bs) = grind_qf (word_same v w bs)
+
+search_same : (ls : List ℕ) (v : ℕ) (later : List ℕ) (ws : List (List ℕ)) (bs : List ℕ)
+    → length later ≡ length ws
+    → ((i : ℕ)
+        → i < length ws
+        → (word ls (v + i) ≡ get_or ws i []) × (length (get_or ws i []) ≡ get_or later i 0))
+    → symbol_from ls v later bs ≡ decode_from v ws bs
+unfolding symbol_from decode_from ◌<|>◌
+search_same ls v [] [] bs e h = refl
+search_same ls v [] (w ∷ ws) bs e h = absurd omega
+search_same ls v (l ∷ later) [] bs e h = absurd omega
+search_same ls v (l ∷ later) (w ∷ ws) bs e h =
+    first l w (ap (word ls) omega ∙ (h 0 omega).0) (h 0 omega).1 (
+      search_same ls (suc v) later ws bs omega
+        λ i less. rw (suc-add v i, ← add-suc v i) (h (suc i) omega))
+  where
+    first : (l : ℕ) (w : List ℕ)
+        → word ls v ≡ w
+        → length w ≡ l
+        → symbol_from ls (suc v) later bs ≡ decode_from (suc v) ws bs
+        → symbol_from ls v (l ∷ later) bs ≡ decode_from v (w ∷ ws) bs
+    first zero [] is long rest = rest
+    first zero (x ∷ w) is long rest = absurd omega
+    first (suc l) [] is long rest = absurd omega
+    first (suc l) (x ∷ w) is long rest = rw (is, word_same v (x ∷ w) bs, rest) grind_qf
+
+symbol_same : {X : Type 0} (ls bs : List ℕ) (K : ℕ → List ℕ → Option X)
+    → and_then (symbol ls bs) K ≡ with_code (words ls) bs K
+unfolding symbol with_code
+symbol_same ls bs K =
+    ap (λ d. and_then d K)
+      (search_same ls 0 ls (words ls) bs (sym (length-words ls)) λ i h.
+        let is = get_or-words ls i (omega (length-words ls)) in
+        (ap (word ls) (zero-add i) ∙ sym is, ap length is ∙ length-word ls i))
+
+-- ---- a block
+
+last_length : (s : ℕ) → leb s 285 ≡ leb (s - 257) 28
+last_length s = grind_qf
+
+pub symbols_same : (literals distances : List ℕ) (f : ℕ) (out bs : List ℕ)
+    → at_most (next_symbol literals distances) f (again out) bs
+      ≡ coded_block (words literals) (words distances) f bs out
+unfolding next_symbol match_length match_distance
+symbols_same literals distances zero out bs = unfold at_most coded_block in refl
+symbols_same literals distances (suc f) out bs =
+    turn-again _ f bs out
+    ∙ simp runs (
+        simp (number_same, symbol_same, last_length, symbols_same literals distances f)
+          unfold coded_block in refl)
+
+stored_same : (out bs : List ℕ) → stored out bs ≡ stored_block bs out
+unfolding stored
+stored_same out bs =
+    then-pure _
+    ∙ simp runs (
+        simp (bits_same, number_same, bytes_same)
+          (with_bits_is (length bs % 8) bs _ omega ∙ unfold stored_block in refl))
+
+-- ---- a header
+
+repeats : {X : Type 0} (b c : Bool) (last : ℕ) (before bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+    → pick b
+        (pick (ltb 0 (length before)) (with_number 2 bs λ x. K (replicate (3 + x) last)) none)
+        (pick c
+          (with_number 3 bs λ x. K (replicate (3 + x) 0))
+          (with_number 7 bs λ x. K (replicate (11 + x) 0)))
+      ≡ with_number (pick b 2 (pick c 3 7)) bs λ x r.
+        pick
+          (b && length before == 0)
+          none
+          (K (replicate (pick b 3 (pick c 3 11) + x) (pick b last 0)) r)
+unfolding pick
+repeats true c last [] bs K =
+    number_both (λ x _. none ≡ x) refl 2 bs (λ _ _. none) (λ _ _. none) λ _ _ _. refl
+repeats true c last (x ∷ before) bs K =
+    let some_before : ltb 0 (suc (length before)) ≡ true = grind_qf in
+    let not_first : (suc (length before) == 0) ≡ false = grind_qf in rw (some_before, not_first)
+repeats false true last before bs K = refl
+repeats false false last before bs K = refl
+
+run_same : {X : Type 0} (before : List ℕ) (s : ℕ) (bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+    → and_then (run before s bs) (λ more. K (before ++ more)) ≡ with_run s before bs K
+unfolding run
+run_same before s bs K = simp runs (
+    simp number_same (elim (cases_lt s 16) [
+      | inl h ↦
+          let is : (ltb s 16 ≡ true) × ((s == 16) ≡ false) = grind_qf in
+          unfold with_run replicate in rw (is.0, is.1)
+      | inr h ↦
+          let is : ltb s 16 ≡ false = grind_qf in
+          unfold with_run in
+          rw is (
+            repeats (s == 16) (s == 17) (get_or before (length before - 1) 0) before bs
+              λ more. K (before ++ more))
+    ]))
+
+pub lengths_same : (code : List ℕ) (total f g : ℕ) (before bs : List ℕ)
+    → length before < total
+    → length bs < f
+    → total < length before + g
+    → at_most (next_run code total) f (again before) bs
+      ≡ lengths_from g (words code) total before bs
+unfolding next_run
+lengths_same code total zero g before bs more hf hg = absurd omega
+lengths_same code total (suc f) zero before bs more hf hg = absurd omega
+lengths_same code total (suc f) (suc g) before bs more hf hg =
+    let K : List ℕ → List ℕ → Decoded = λ all r.
+      pick (leb (length all) total)
+        (pick (length all == total) (some (all, r)) (at_most (next_run code total) f (again all) r))
+        none in
+    let L : List ℕ → List ℕ → Decoded =
+      λ all r. pick (leb (length all) total) (lengths_from g (words code) total all r) none in
+    turn-again _ f bs before
+    ∙ simp runs (
+        symbol_same code bs _
+        ∙ code_both ◌≡◌ refl (words code) bs _ (λ s r. with_run s before r L)
+            (λ s r l.
+              run_same before s r K
+              ∙ run_both ◌≡◌ refl s before r K L λ e u m.
+                let all = before ++ replicate (run_least s + e) (run_value s before) in
+                let long : length before < length all = omega (lengths, run_least_pos s) in
+                test_both ◌≡◌ (leb (length all) total)
+                  (λ t.
+                    by_bool (length all == total)
+                      (λ e. pick_yes _ _ _ e ∙ sym (all_read g all u omega (omega (eqb_yes e))))
+                      λ n.
+                        pick_no _ _ _ n
+                        ∙ lengths_same code total f g all u (omega (leb_yes t, eqb_no n)) omega
+                            omega)
+                  λ _. refl)
+        ∙ sym (pick_yes _ _ (some (before, bs)) (yes_ltb more))
+        ∙ unfold lengths_from in refl)
+  where
+    all_read : (g : ℕ) (all r : List ℕ)
+        → 0 < g
+        → total ≤ length all
+        → lengths_from g (words code) total all r ≡ some (all, r)
+    all_read zero all r h enough = absurd omega
+    all_read (suc g) all r h enough = unfold lengths_from in grind_qf
+
+mod _ (out : List ℕ) where
+  unfolding and_then pick under_header
+
+  under-pick : (c : Bool) (h : Option (List ℕ × List ℕ × List ℕ))
+      → under_header (pick c h none) out ≡ pick c (under_header h out) none
+  under-pick true h = refl
+  under-pick false h = refl
+
+  under-then :
+      {A : Type 0} (d : Option (A × List ℕ)) (K : A → List ℕ → Option (List ℕ × List ℕ × List ℕ))
+      → under_header (and_then d K) out ≡ and_then d λ x r. under_header (K x r) out
+  under-then none K = refl
+  under-then (some p) K = refl
+
+pub both_do :
+    {X : Type 0} (a b : Bool) (x : Option X) → pick a (pick b x none) none ≡ pick (a && b) x none
+unfolding pick
+both_do true b x = refl
+both_do false b x = refl
+
+split_is : (n : ℕ) (d : Decoded)
+    → split n d
+      ≡ and_then d λ all r.
+        pick
+          (literals_do (take n all) && distances_do (drop n all))
+          (some (take n all, drop n all, r))
+          none
+unfolding split and_then
+split_is n none = refl
+split_is n (some p) = refl
+
+header_is : (bs : List ℕ)
+    → header bs
+      ≡ with_number 5 bs λ hlit r₁. with_number 5 r₁ λ hdist r₂. with_number 4 r₂ λ hclen r₃.
+        pick
+          (leb (hlit + 257) 286 && leb (hdist + 1) 30)
+          (with_triples (hclen + 4) r₃ λ ts r₄.
+            pick
+              (whole (length_code ts))
+              (split
+                (hlit + 257)
+                (read_lengths (words (length_code ts)) (hlit + 257 + (hdist + 1)) r₄))
+              none)
+          none
+unfolding header
+header_is bs = refl
+
+all_lengths : (code : List ℕ) (literals hdist : ℕ) (bs : List ℕ)
+    → loop (next_run code (literals + (hdist + 1))) [] bs
+      ≡ read_lengths (words code) (literals + (hdist + 1)) bs
+unfolding read_lengths
+all_lengths code literals hdist bs =
+    let total = literals + (hdist + 1) in
+    lengths_same code total (suc (length bs)) (suc total) [] bs omega omega omega
+
+dynamic_same : (out bs : List ℕ)
+    → and_then (Deflate.header bs) (λ codes. symbols codes.0 codes.1 out)
+      ≡ under_header (header bs) out
+unfolding Deflate.header
+dynamic_same out bs =
+    simp (runs, header_is, split_is, ← number_same, ← triples_same, under-pick, under-then,
+        all_lengths, symbols_same, used_same, both_do)
+      unfold under_header literals_do distances_do in refl
+
+block_same : (kind : ℕ) (out bs : List ℕ) → Deflate.block kind out bs ≡ block kind bs out
+unfolding Deflate.block block
+block_same zero out bs = stored_same out bs
+block_same (suc zero) out bs = symbols_same _ _ _ out bs
+block_same (suc (suc zero)) out bs = dynamic_same out bs
+block_same (suc (suc (suc k))) out bs = grind_qf
+
+-- ---- the stream
+
+pub blocks_same : (f : ℕ) (out bs : List ℕ) → at_most next_block f (again out) bs ≡ blocks f bs out
+unfolding next_block
+blocks_same zero out bs = unfold at_most blocks in refl
+blocks_same (suc f) out bs =
+    turn-again _ f bs out
+    ∙ simp runs (simp (number_same, block_same, blocks_same f) unfold blocks in refl)
+
+pub inflate_same : (input : List ℕ) → Deflate.inflate input ≡ inflate input
+unfolding Deflate.inflate
+inflate_same input = rw blocks_same unfold inflate in refl

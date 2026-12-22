@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One step each of the loops over edges, over what a call clobbers, and over a block's rows.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.abi_theory.specs.Signed use places_at
+from Rattle.alloc_theory.specs.Allocated use Walk, clobbered, pair, virtual
+from Rattle.alloc_theory.specs.Names use All, Demand, Names, both, reg, vreg, write, writes, ◌∈◌
+from Rattle.bits_theory.specs.Lemmas.Loops use either
+from Rattle.check_alloc.specs.Lemmas.Naming use
+    Did-flag, Did-then, all_listed, all_of_both, demanded_at, demands, nameless, names_same
+from Rattle.check_alloc.specs.Lemmas.Walking use
+    All-then, at-end, between_first, between_split, clobbers_then, dropped, in_front, on_before
+from Rattle.check_alloc.specs.Walked use
+    Clobbered, Did, Follows, Frees, Pairs_up, Ready, between, list_from, names_of, side_of
+from Rattle.equation.types use Equation
+from Rattle.equation_func.specs.Views use
+    Edged, EdgedAlso, StateFit, is_vector, is_virtual, no_run, nothing
+from Rattle.equation_func.types use
+    equations-Entries as Entries, state-Side as Table, state-State as State
+from Rattle.ids.types use Label, Run, Signatures
+from Rattle.wide_low.specs.Graph use End
+from Rattle.wide_low.specs.Meaning use holds_bits, keeps
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Loc
+from RattleLemmas.Proofs.Tests use lt_of_not-leb, not-leb_of_lt, not-ltb_of_le
+from RattleLemmas.Tests use Passes, is_one_of
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, beq, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub neither : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+neither true b e = absurd (true≢false e)
+neither false b e = (refl, e)
+
+pub each : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+each true b e = (refl, e)
+each false b e = absurd (true≢false (sym e))
+
+pub same_flag : (a b : Bool) → not (beq a b) ≡ false → a ≡ b
+same_flag true true e = refl
+same_flag true false e = absurd (true≢false e)
+same_flag false true e = absurd (true≢false e)
+same_flag false false e = refl
+
+pub equal_flags : (a b : Bool) → beq a b ≡ true → a ≡ b
+equal_flags true true e = refl
+equal_flags true false e = absurd (true≢false (sym e))
+equal_flags false true e = absurd (true≢false (sym e))
+equal_flags false false e = refl
+
+pub same_size : (x y : Loc) → is_vector x ≡ is_vector y → holds_bits x ≡ holds_bits y
+same_size (Loc.Gpr a) (Loc.Gpr b) e = refl
+same_size (Loc.Gpr a) (Loc.Xmm b) e = absurd (true≢false (sym e))
+same_size (Loc.Gpr a) (Loc.In b) e = refl
+same_size (Loc.Gpr a) (Loc.Out b) e = refl
+same_size (Loc.Xmm a) (Loc.Gpr b) e = absurd (true≢false e)
+same_size (Loc.Xmm a) (Loc.Xmm b) e = refl
+same_size (Loc.Xmm a) (Loc.In b) e = absurd (true≢false e)
+same_size (Loc.Xmm a) (Loc.Out b) e = absurd (true≢false e)
+same_size (Loc.In a) (Loc.Gpr b) e = refl
+same_size (Loc.In a) (Loc.Xmm b) e = absurd (true≢false (sym e))
+same_size (Loc.In a) (Loc.In b) e = refl
+same_size (Loc.In a) (Loc.Out b) e = refl
+same_size (Loc.Out a) (Loc.Gpr b) e = refl
+same_size (Loc.Out a) (Loc.Xmm b) e = absurd (true≢false (sym e))
+same_size (Loc.Out a) (Loc.In b) e = refl
+same_size (Loc.Out a) (Loc.Out b) e = refl
+
+pub virtual_is : {O C : Type 0} (τ : Target O C) (x : Loc) → is_virtual τ.first x ≡ virtual τ x
+virtual_is τ (Loc.Gpr a) = refl
+virtual_is τ (Loc.Xmm a) = refl
+virtual_is τ (Loc.In a) = refl
+virtual_is τ (Loc.Out a) = refl
+
+pub refuses : (st : State) (P : List Equation → Type 0)
+    → StateFit st
+    → Did st
+        (record {
+          before = st.before;
+          after = st.after;
+          locals = st.locals;
+          needs = st.needs;
+          differ = true;
+          block = st.block;
+          taken = st.taken;
+        })
+        P
+refuses st P ok = Did-flag st true P ok (λ e. refl) λ e. absurd (true≢false e)
+
+pub Did-edge : (st middle st' : State) (t : Entries) (n : ℕ) (to to2 : Label)
+    → Edged st middle t n to to2
+    → EdgedAlso middle st' t to
+    → Did st st' (Follows t st st' to to2)
+Did-edge st middle st' t n to to2 e more =
+    let run = get_or t.of to.id no_run in
+    let also = get_or t.also to.id no_run in
+    let Asked = λ (s : State) (r : Run) (here : List Equation).
+      All (Demand here (names_of s)) (list_from t r.first r.len) in
+    let early = names_same st middle e.stepped e.before e.after e.locals in
+    let late = names_same middle st' more.stepped more.before more.after more.locals in
+    Did-then st middle st' (λ here. (to.id ≡ to2.id) × Asked st run here) (Asked middle also) _
+      (record {
+        stepped = e.stepped;
+        holds = λ sound same here covers.
+            let asked = e.asks sound same in
+            (asked.0,
+              all_listed (Demand here (names_of st)) t run.first run.len λ k h.
+                demands here st covers (get_or t.rows (run.first + k) nothing) (asked.2 k h));
+      })
+      (record {
+        stepped = more.stepped;
+        holds = λ sound same here covers.
+            all_listed (Demand here (names_of middle)) t also.first also.len λ k h.
+              demands here middle covers (get_or t.rows (also.first + k) nothing)
+                (more.asks sound same k h);
+      })
+      λ here first second. (late ∙ early, first.0,
+        all_of_both (Demand here (names_of st)) _ _ first.1 (demanded_at here _ early second))
+
+-- ---- what a call clobbers
+off : (b : Bool) → Passes (not b) → b ≡ false
+off true t = absurd t
+off false t = refl
+
+mod _ {O C : Type 0} (τ : Target O C) where
+  pub record Swept (Done : Loc → Type 0) (σ σ' : Names) : Type 0 where
+    pub xs : List Loc
+    pub only : All (λ x. Passes (clobbered τ x)) xs
+    pub every : (x : Loc) → Done x → x ∈ xs
+    pub names : σ' ≡ writes σ (map both xs)
+
+  abbrev pub Upto : ℕ → ℕ → ℕ → Loc → Type 0
+  Upto g v k (Loc.Gpr r) = (r.n < g) × (keeps τ r.n ≡ false)
+  Upto g v k (Loc.Xmm x) = x.n < v
+  Upto g v k (Loc.In j) = ⊥
+  Upto g v k (Loc.Out j) = j < k
+
+  pub Swept-none : (σ : Names) → Swept (Upto 0 0 0) σ σ
+  Swept-none σ = record {
+    xs = [];
+    only = λ x m. absurd (Memᴰ.not-nil m);
+    every = λ x. elim x as (λ y. Upto 0 0 0 y → y ∈ []) [
+      | Loc.Gpr r ↦ λ h. absurd omega
+      | Loc.Xmm r ↦ λ h. absurd omega
+      | Loc.In j ↦ λ h. absurd h
+      | Loc.Out j ↦ λ h. absurd omega
+    ];
+    names = refl;
+  }
+
+  sweeps : (D E : Loc → Type 0) (σ σ' υ : Names) (x : Loc)
+      → ((y : Loc) → E y → D y ⊎ (y ≡ x))
+      → Passes (clobbered τ x)
+      → Swept D σ σ'
+      → υ ≡ write σ' (both x)
+      → Swept E σ υ
+  sweeps D E σ σ' υ x split is s e = record {
+    xs = s.xs ++ x ∷ [];
+    only = All-then (λ y. Passes (clobbered τ y)) s.xs x s.only is;
+    every = λ y h. elim (split y h) [
+      | inl d ↦ in_front s.xs x y (s.every y d)
+      | inr same ↦ rw same (at-end s.xs x)
+    ];
+    names = e ∙ ap (λ (n : Names). write n (both x)) s.names ∙ sym (clobbers_then σ s.xs x);
+  }
+
+  pub sweeps_gpr : (n : ℕ) (σ σ' υ : Names)
+      → keeps τ n ≡ false
+      → Swept (Upto n n 0) σ σ'
+      → υ ≡ write σ' (both (reg n))
+      → Swept (Upto (n + 1) n 0) σ υ
+  sweeps_gpr n σ σ' υ free =
+      sweeps (Upto n n 0) (Upto (n + 1) n 0) σ σ' υ (reg n)
+        (λ y. elim y as (λ z. Upto (n + 1) n 0 z → Upto n n 0 z ⊎ (z ≡ reg n)) [
+          | Loc.Gpr r ↦ λ h.
+              either (Upto n n 0 (Loc.Gpr r) ⊎ (Loc.Gpr r ≡ reg n)) r.n n (λ l. inl (l, h.1))
+                λ l. let is : r.n ≡ n = omega in inr (ap reg is)
+          | Loc.Xmm r ↦ λ h. inl h
+          | Loc.In j ↦ λ h. inl h
+          | Loc.Out j ↦ λ h. inl h
+        ])
+        (rw free tt)
+
+  pub passes_gpr : (n : ℕ) (σ σ' : Names)
+      → keeps τ n ≡ true
+      → Swept (Upto n n 0) σ σ'
+      → Swept (Upto (n + 1) n 0) σ σ'
+  passes_gpr n σ σ' kept s = record {
+    xs = s.xs;
+    only = s.only;
+    every = λ y. elim y as (λ z. Upto (n + 1) n 0 z → z ∈ s.xs) [
+      | Loc.Gpr r ↦ λ h.
+          either (Loc.Gpr r ∈ s.xs) r.n n (λ l. s.every (Loc.Gpr r) (l, h.1))
+            λ l. let is : r.n ≡ n = omega in absurd (true≢false (sym kept ∙ rw is at h.1))
+      | Loc.Xmm r ↦ s.every (Loc.Xmm r)
+      | Loc.In j ↦ λ h. absurd h
+      | Loc.Out j ↦ s.every (Loc.Out j)
+    ];
+    names = s.names;
+  }
+
+  pub sweeps_xmm : (n : ℕ) (σ σ' υ : Names)
+      → n < τ.first
+      → Swept (Upto (n + 1) n 0) σ σ'
+      → υ ≡ write σ' (both (vreg n))
+      → Swept (Upto (n + 1) (n + 1) 0) σ υ
+  sweeps_xmm n σ σ' υ low =
+      sweeps (Upto (n + 1) n 0) (Upto (n + 1) (n + 1) 0) σ σ' υ (vreg n)
+        (λ y. elim y as (λ z. Upto (n + 1) (n + 1) 0 z → Upto (n + 1) n 0 z ⊎ (z ≡ vreg n)) [
+          | Loc.Gpr r ↦ λ h. inl h
+          | Loc.Xmm r ↦ λ h.
+              either (Upto (n + 1) n 0 (Loc.Xmm r) ⊎ (Loc.Xmm r ≡ vreg n)) r.n n (λ l. inl l)
+                λ l. let is : r.n ≡ n = omega in inr (ap vreg is)
+          | Loc.In j ↦ λ h. inl h
+          | Loc.Out j ↦ λ h. inl h
+        ])
+        (rw (not-leb_of_lt τ.first n low) tt)
+
+  pub sweeps_out : (k : ℕ) (σ σ' υ : Names)
+      → Swept (Upto τ.first τ.first k) σ σ'
+      → υ ≡ write σ' (both (Loc.Out k))
+      → Swept (Upto τ.first τ.first (k + 1)) σ υ
+  sweeps_out k σ σ' υ =
+      sweeps (Upto τ.first τ.first k) (Upto τ.first τ.first (k + 1)) σ σ' υ (Loc.Out k)
+        (λ y.
+          elim y
+            as (λ z. Upto τ.first τ.first (k + 1) z → Upto τ.first τ.first k z ⊎ (z ≡ Loc.Out k)) [
+              | Loc.Gpr r ↦ λ h. inl h
+              | Loc.Xmm r ↦ λ h. inl h
+              | Loc.In j ↦ λ h. inl h
+              | Loc.Out j ↦ λ h.
+                  either ((j < k) ⊎ (Loc.Out j ≡ Loc.Out k)) j k (λ l. inl l)
+                    λ l. let is : j ≡ k = omega in inr (ap Loc.Out is)
+            ])
+        tt
+
+  pub Swept-all : (st st' : State) (k : ℕ) (here : List Equation)
+      → Ready st
+      → st.after.limits.outs ≤ k
+      → Swept (Upto τ.first τ.first k) (names_of st) (names_of st')
+      → Clobbered τ st st' here
+  Swept-all st st' k here ready all s = (s.xs,
+      record {
+        only = s.only;
+        every = λ y.
+            elim y
+              as (λ z.
+                Passes (clobbered τ z)
+                → z ∈ s.xs ⊎ ((side_of st.before z ≡ none) × (side_of st.after z ≡ none))) [
+                  | Loc.Gpr r ↦ λ t.
+                      let free = off (keeps τ r.n) t in
+                      inl (
+                        s.every (Loc.Gpr r)
+                          (lt_of_not-leb τ.first r.n
+                              (neither (eqb r.n τ.isa.sp || is_one_of τ.saved r.n) (leb τ.first r.n)
+                                free).1,
+                            free))
+                  | Loc.Xmm r ↦ λ t.
+                      inl
+                        (s.every (Loc.Xmm r) (lt_of_not-leb τ.first r.n (off (leb τ.first r.n) t)))
+                  | Loc.In j ↦ λ t. absurd t
+                  | Loc.Out j ↦ λ t.
+                      either
+                        (Loc.Out j ∈ s.xs
+                          ⊎ ((side_of st.before (Loc.Out j) ≡ none)
+                              × (side_of st.after (Loc.Out j) ≡ none)))
+                        j k (λ l. inl (s.every (Loc.Out j) l))
+                        λ l.
+                          inr
+                            (nameless st.before (Loc.Out j)
+                                (not-ltb_of_le j st.before.limits.outs (omega ready.outs)),
+                              nameless st.after (Loc.Out j)
+                                (not-ltb_of_le j st.after.limits.outs omega))
+                ];
+      },
+      s.names)
+
+-- ---- a block's rows
+abbrev pub Leads : {O C : Type 0} (τ : Target O C)
+    → Signatures
+    → State
+    → State
+    → List (Inst O)
+    → List (Inst O)
+    → List (Inst O)
+    → List (Inst O)
+    → List Equation
+    → Type 0
+Leads {C} τ s st st' xs ls xs' ls' here =
+    (id : ℕ) (E : ℕ → List Equation) (e e' : End C)
+    → Walk τ (places_at s) id E here e e' (names_of st') xs' ls'
+    → Walk τ (places_at s) id E here e e' (names_of st) xs ls
+
+mod _ {O C : Type 0} (τ : Target O C) (s : Signatures) (st : State) (here : List Equation) where
+  pub skips_before : (t : Table) (l ls : List (Inst O)) (a b c : ℕ)
+      → a ≤ b
+      → b ≤ c
+      → c ≤ length l
+      → Frees τ (side_of st.before) (between l a b) (side_of t)
+      → Leads τ s st (on_before st t) (between l a c) ls (between l b c) ls here
+  skips_before t l ls a b c p q r frees id E e e' w =
+      rw (between_split l a b c Inst.Nop p q r)
+        (dropped τ (places_at s) id E here e e' (names_of st) (side_of t) _ _ ls frees w)
+
+  pub pairs_first : (st' : State) (l m : List (Inst O)) (a b c d : ℕ)
+      → a < c
+      → c ≤ length l
+      → b < d
+      → d ≤ length m
+      → Pairs_up τ (places_at s) st st' (get_or l a Inst.Nop) (get_or m b Inst.Nop) here
+      → Leads τ s st st'
+          (between l a c)
+          (between m b d)
+          (between l (a + 1) c)
+          (between m (b + 1) d)
+          here
+  pairs_first st' l m a b c d p q r u paired id E e e' w =
+      rw (between_first l a c Inst.Nop p omega, between_first m b d Inst.Nop r omega)
+        (pair (paired id E) w)

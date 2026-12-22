@@ -1,0 +1,447 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Words that one instruction finds, and a result that one instruction keeps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use
+    Bits64, Lea, Mem, Mov, MovAbs, Rax, Rbp, Register, Store
+from Rattle.assembler.specs.Lemmas.Running use assume_valid, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_bytes, set_register, stored
+from Rattle.assembler.specs.Running use From, Goal
+from Rattle.x64_refinement.specs.Convention use
+    Holds, by_address, in_word, padded, type_of, word_bytes, word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_bits, holds_moves, holds_of_represents, holds_unit, word_bytes-load, word_bytes-stored
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Denotation use Flow, finish_with, normally
+from RattleDenotation.Expressions use Locals, read, scalar_value, update
+from RattleFunction.Agreement use Encodes, IsWellFormed
+use RattleFunction.Frames as Stack
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Layout.Scalars use Layout, scalar_layout
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Local, Operand, Ty, constant, copy, i128, local_types, non_null, raw_pointer, u128
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use Provenance, Value, any_bytes, no_provenance, uninit
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home, first_home
+from RattleMini.Objects use size
+from RattleMini.Statements.Calls use
+    Passed, a_number, address_at, as_word, is_word, keep_result, put, word_at, word_in
+from RattleMiniProof.Activation.Changes use
+    home_facts, is_ordered, is_unreachable, value_is_of, with_value
+from RattleMiniProof.Activation.Trees use assuming, unless_fault, world_on
+from RattleMiniProof.Control.Claims use GoesOn, IsAt
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, At, Described, HasValue, Heap, HoldsAt, IsFrame, IsLaidOut, Ready, Scope,
+    encoding_in, frame_pointer
+from RattleMiniProof.Machine.Commands.Steps use effective-below
+from RattleMiniProof.Machine.Placed use past, size_of-nothing
+from RattleMiniProof.Machine.X64.Steps use step
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Layouts use size_found
+from RattleMiniProof.Objects.Typing use address_is_word, is_of_type, same_passing, size_of_value
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from std.Bool use cond, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub FitsWord : Value → Type 0
+FitsWord value = is_word (type_of value) ≡ true
+
+pub stored_elsewhere : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → (a < address) ⊎ (address + count ≤ a)
+    → stored count address word bytes a ≡ bytes a
+unfolding stored
+stored_elsewhere zero _ _ _ _ _ = refl
+stored_elsewhere (suc count) address word bytes a apart =
+    let later = stored_elsewhere count (address + 1) (word / 256) bytes a (omega only apart) in
+    grind_qf only (later, apart)
+
+scalar_is_small : (ty : Ty) (layout : Layout)
+    → is_word (scalar ty) ≡ true
+    → scalar_layout x86_64 ty ≡ some layout
+    → layout.size ≤ 8
+scalar_is_small (Ty.int u128) _ never _ = absurd (cc only never)
+scalar_is_small (Ty.int i128) _ never _ = absurd (cc only never)
+scalar_is_small (Ty.int _) _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small (Ty.float binary32) _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small (Ty.float binary64) _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small (Ty.maybe_nan binary32) _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small (Ty.maybe_nan binary64) _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small Ty.unit _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small Ty.bool _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small raw_pointer _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small non_null _ _ found = rw (← some-injective _ _ found) omega
+scalar_is_small _ _ _ found = absurd (cc only found)
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  pub word_is_small :
+      (ty : Concrete) (n : ℕ) → is_word ty ≡ true → size declarations ty ≡ some n → n ≤ 8
+  word_is_small (scalar ty) n is sized =
+      let (layout, found, same) = size_found declarations (scalar ty) n sized in
+      let own : scalar_layout x86_64 ty ≡ some layout =
+        ap (λ target. scalar_layout target ty) (sym is_for_x86) ∙ found in
+      omega only (same, scalar_is_small ty layout is own)
+  word_is_small _ _ never _ = absurd (cc only never)
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+    holds_constant : (ty : Ty) (bits : ℕ) (value : Value)
+        → is_word (scalar ty) ≡ true
+        → constant_value ty bits ≡ some value
+        → IsOf declarations value (scalar ty)
+        → Holds declarations (Encodes Describes memory) value (word_bytes (bits % 2 ^ 64))
+    holds_constant Ty.unit _ _ _ found _ =
+        rw (← (only_if_found _ _ found).1) (holds_unit declarations is_for_x86 Describes memory _)
+    holds_constant Ty.bool bits _ _ found _ =
+        let (small, same) = only_if_found _ _ found in
+        rw (← same)
+          (holds_of_represents declarations is_for_x86 Describes memory _ _ (grind_qf only small))
+    holds_constant (Ty.int u128) _ _ never _ _ = absurd (cc only never)
+    holds_constant (Ty.int i128) _ _ never _ _ = absurd (cc only never)
+    holds_constant (Ty.int ty) bits _ _ found _ =
+        let (small, same) = only_if_found _ _ found in
+        let is_low : bits % 2 ^ 64 ≡ bits = grind_qf only small in
+        rw (← same, is_low)
+          (holds_bits declarations is_for_x86 Describes memory ty bits (grind_qf only small))
+    holds_constant (Ty.float binary32) bits _ _ found _ =
+        let (small, same) = only_if_found _ _ found in
+        rw (← same) (
+          holds_of_represents declarations is_for_x86 Describes memory _ _
+            (small, grind_qf only small))
+    holds_constant (Ty.float binary64) bits _ _ found _ =
+        let (small, same) = only_if_found _ _ found in
+        rw (← same) (
+          holds_of_represents declarations is_for_x86 Describes memory _ _
+            (small, grind_qf only small))
+    holds_constant (Ty.maybe_nan binary32) bits _ _ found _ =
+        let (small, same) = only_if_found _ _ found in
+        let is_low : bits % 2 ^ 64 ≡ bits = grind_qf only small in
+        rw (← same, is_low)
+          (holds_of_represents declarations is_for_x86 Describes memory _ _ (small, refl))
+    holds_constant (Ty.maybe_nan binary64) bits _ _ found _ =
+        let (small, same) = only_if_found _ _ found in
+        let is_low : bits % 2 ^ 64 ≡ bits = grind_qf only small in
+        rw (← same, is_low)
+          (holds_of_represents declarations is_for_x86 Describes memory _ _ (small, refl))
+    holds_constant raw_pointer bits _ _ found is_typed =
+        let same = some-injective _ _ found in
+        let small : bits < 2 ^ 64 =
+          address_is_word declarations is_for_x86
+            (record { address = bits; provenance = no_provenance }) (scalar raw_pointer)
+            (rw (← same) at is_typed) in
+        rw (← same) (
+          holds_of_represents declarations is_for_x86 Describes memory _ _
+            (omega only, omega only small, tt))
+    holds_constant _ _ _ _ found _ = absurd (cc only found)
+
+constant_holds :
+    (context : Context) (Describes : Provenance → Type 0) (memory : Memory) (ty : Ty) (bits : ℕ)
+    (own : Concrete) (value : Value)
+    → context.declarations.target ≡ x86_64
+    → concrete context ty ≡ some own
+    → is_word own ≡ true
+    → scalar_value context ty bits ≡ some value
+    → IsOf context.declarations value own
+      × Holds context.declarations (Encodes Describes memory) value (word_bytes (bits % 2 ^ 64))
+constant_holds context Describes memory ty bits (scalar known) value is_for_x86 is_own is found =
+    let made_of : Concrete → Option Value = elim [
+      | scalar known_type ↦ constant_value known_type bits
+      | maybe_uninit_of inner ↦
+          bind (type_layout context ty)
+            λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+      | _ ↦ none
+    ] in
+    let (it, made, passes) =
+      bind_found (constant_value known bits) (λ it. only_if (has_type context it ty) it)
+        (ap
+            (λ (found : Option Concrete).
+              bind (bind {B = Value} found made_of) λ it. only_if (has_type context it ty) it)
+            (sym is_own)
+          ∙ found) in
+    let (typed, same) = only_if_found (has_type context it ty) it passes in
+    let is_typed = is_of_type context value ty (scalar known) is_own (rw (← same) typed) in
+    (is_typed,
+      holds_constant context.declarations is_for_x86 Describes memory known bits value is
+        (made ∙ ap some same) is_typed)
+constant_holds _ _ _ _ _ _ _ _ _ never _ = absurd (cc only never)
+
+pub passing_of : (ty : Concrete) → word_passing ty ≡ cond (is_word ty) in_word by_address
+passing_of (scalar (Ty.int u128)) = refl
+passing_of (scalar (Ty.int i128)) = refl
+passing_of (scalar _) = refl
+passing_of _ = refl
+
+word_by_passing : (a b : Concrete) → word_passing a ≡ word_passing b → is_word a ≡ is_word b
+word_by_passing a b same = grind_qf only (passing_of a, passing_of b, same)
+
+pub same_kind : (declarations : Declarations) (value : Value) (ty : Concrete)
+    → IsOf declarations value ty
+    → is_word (type_of value) ≡ is_word ty
+same_kind declarations value ty is_typed =
+    word_by_passing _ _ (same_passing declarations value ty is_typed)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  pub context_is_for_x86 : this.context.declarations.target ≡ x86_64
+  context_is_for_x86 = rw this.same_declarations this.host.is_for_x86
+
+  abbrev pub word_for : (bytes : ℕ → ℕ) → Passed → ℕ
+  word_for bytes (word_at depth) = load 8 (frame_pointer this - depth) bytes
+  word_for _ (address_at depth) = frame_pointer this - depth
+  word_for _ (a_number n) = n % 2 ^ 64
+
+  abbrev pub IsInside : Passed → Type 0
+  IsInside (word_at depth) = (first_home + 8 ≤ depth) × (depth ≤ this.plan.homes_end)
+  IsInside (address_at depth) = depth ≤ this.plan.limit
+  IsInside (a_number _) = Unit
+
+  abbrev pub IsInWord : Memory → Value → (word : ℕ) → Type 0
+  IsInWord memory value word =
+      Holds this.context.declarations (encoding_in this memory) value (word_bytes word)
+
+  home_in_word :
+      {memory : Memory} {bytes : ℕ → ℕ} {local : Local} {value : Value}
+      (has : HasValue this memory bytes local value) (room : ℕ)
+      → ((a : ℕ) → bytes a < 256)
+      → is_word has.home.type ≡ true
+      → has.home.size ≡ room
+      → let it : Passed = elim room [ zero ↦ a_number 0 | suc _ ↦ word_at has.home.depth ] in
+        IsInside it × IsInWord memory value (word_for bytes it)
+  home_in_word {local} {value} has zero _ _ is_room =
+      let facts = home_facts this local has.home has.is_home in
+      let sized =
+        size_of_value this.context.declarations value _ _ (value_is_of this has) facts.has_size in
+      (tt, holds_moves _ has.holds λ _ inside. absurd (omega only (inside, sized, is_room)))
+  home_in_word {bytes} {local} {value} has (suc _) are_bytes is is_room =
+      let facts = home_facts this local has.home has.is_home in
+      let sized =
+        size_of_value this.context.declarations value _ _ (value_is_of this has) facts.has_size in
+      let small =
+        word_is_small this.context.declarations context_is_for_x86 _ _ is facts.has_size in
+      (omega only (facts.is_inside, is_room),
+        holds_moves _ has.holds λ i inside.
+          let address = frame_pointer this - has.home.depth in
+          omega only (word_bytes-load 8 address i bytes (omega only (inside, sized, small)),
+            are_bytes (address + i)))
+
+  pub word_found :
+      {scope : Scope this} {locals : Locals} {memory : Memory} {bytes : ℕ → ℕ} (a : Operand)
+      (it : Passed) (value : Value)
+      → as_word this.context this.plan a ≡ some it
+      → read this.context locals a ≡ some value
+      → IsFrame this scope locals memory bytes
+      → ((address : ℕ) → bytes address < 256)
+      → IsInside it × IsInWord memory value (word_for bytes it) × FitsWord value
+  unfolding as_word word_in
+  word_found (copy local) it value found is_read frame are_bytes =
+      let has = frame.has_values local value is_read in
+      let (is, same) = only_if_found _ _ (rw has.is_home at found) in
+      let (inside, holds) = home_in_word has has.home.size are_bytes is refl in
+      rw (← same)
+        (inside, holds, same_kind this.context.declarations value _ (value_is_of this has) ∙ is)
+  word_found {memory} (constant ty bits) it value found is_read _ _ =
+      let (own, is_own, passes) = bind_found _ _ found in
+      let (is, same) = only_if_found _ _ passes in
+      let (is_typed, holds) =
+        constant_holds this.context (Described this) memory ty bits own value context_is_for_x86
+          is_own is is_read in
+      rw (← same) (tt, holds, same_kind this.context.declarations value _ is_typed ∙ is)
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {scope : Scope this} {h : Heap} {from : ℕ} {s : Core} {frames : List Stack.Frame}
+    {thread : Thread} where
+  pub put_runs : {bytes : ℕ → ℕ} (r : Register) (it : Passed)
+      → IsAt this (put r it) from
+      → s.register Rbp ≡ frame_pointer this
+      → IsLaidOut this scope h.memory bytes
+      → IsInside this it
+      → From goal
+          (world_on this frames thread h)
+          (past (put r it) from)
+          (set_register r (word_for this s.bytes it) s)
+      → From goal (world_on this frames thread h) from s
+  unfolding put
+  put_runs r (a_number n) code _ _ _ rest = step (MovAbs r (n % 2 ^ 64)) code tt tt refl rest
+  put_runs r (address_at depth) code has_rbp _ inside rest =
+      let order = is_ordered this in
+      let is_there =
+        effective-below Rbp depth s
+          (omega only (has_rbp, inside, order.has_plan, order.has_frame, order.is_low)) in
+      step (Lea r _) code tt tt refl (rw (is_there, has_rbp) rest)
+  put_runs r (word_at depth) code has_rbp frame inside rest = assume_valid λ valid.
+      let order = is_ordered this in
+      let is_there =
+        effective-below Rbp depth s
+          (omega only (has_rbp, inside, order.has_plan, order.has_frame, order.is_low)) in
+      step (Mov r (Mem _)) code tt
+        (λ a low high.
+          let is_hidden = is_unreachable frame valid.well_formed a (
+            inl (inl (
+              omega only
+                (low, high, is_there, has_rbp, inside, order.has_plan, order.has_frame)))) in
+          grind_qf only is_hidden)
+        refl (rw (is_there, has_rbp) rest)
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {scope : Scope this} {locals : Locals} {h : Heap} {from : ℕ} {s : Core} where
+  pub puts_word :
+      {frames : List Stack.Frame} {thread : Thread} (r : Register) (a : Operand) (it : Passed)
+      (value : Value)
+      → as_word this.context this.plan a ≡ some it
+      → read this.context locals a ≡ some value
+      → IsAt this (put r it) from
+      → s.register Rbp ≡ frame_pointer this
+      → IsFrame this scope locals h.memory s.bytes
+      → ((word : ℕ)
+          → Holds this.context.declarations (encoding_in this h.memory) value (word_bytes word)
+          → From goal
+              (world_on this frames thread h)
+              (past (put r it) from)
+              (set_register r word s))
+      → From goal (world_on this frames thread h) from s
+  puts_word r a it value found is_read code has_rbp frame rest = assume_valid λ valid.
+      let (inside, holds, _) =
+        word_found this a it value found is_read frame valid.well_formed.has_bytes in
+      put_runs r it code has_rbp frame.is_laid_out inside (rest _ holds)
+
+  -- MIR faults unless the value has the local's type. It has to fit a word if it does.
+  pub keeps_typed : (target : Local) (home : Home) (value : Value) (rest : Flow → Computation)
+      → this.plan.home target ≡ some home
+      → IsAt this (keep_result home) from
+      → Ready this scope locals h.memory s
+      → Holds this.context.declarations
+          (encoding_in this h.memory)
+          value
+          (word_bytes (s.register Rax))
+      → (IsOf this.context.declarations value home.type → FitsWord value)
+      → GoesOn this goal scope (past (keep_result home) from) rest
+      → At this goal scope.frames
+          (finish_with this.context (local_types this.f) locals target value >>= rest)
+          h from s
+  unfolding keep_result
+  keeps_typed target home value rest is_home code ready holds fits goes_on =
+      unless_fault _ λ flow gives.
+        let (changed, writes, is_flow) = bind_found _ _ gives in
+        let (ty, listed, passes) = bind_found _ _ writes in
+        let (typed, is_changed) = only_if_found _ _ passes in
+        let same : flow ≡ normally (update locals target value) =
+          sym (some-injective _ _ is_flow) ∙ ap normally (sym is_changed) in
+        let (own, _, is_own, is_concrete, _, _, _, _) =
+          this.is_planned.is_home target home is_home in
+        let is_typed =
+          is_of_type this.context value ty home.type
+            (rw (some-injective _ _ (sym listed ∙ is_own)) is_concrete) typed in
+        let facts = home_facts this target home is_home in
+        let sized = size_of_value this.context.declarations value _ _ is_typed facts.has_size in
+        let small =
+          word_is_small this.context.declarations (context_is_for_x86 this) _ _
+            (sym (same_kind this.context.declarations value _ is_typed) ∙ fits is_typed)
+            facts.has_size in
+        let kept : (new : ℕ → ℕ)
+            → HoldsAt this h.memory new (frame_pointer this - home.depth) value
+            → HasValue this h.memory new target value =
+          λ new now. record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = now;
+          } in
+        rw same (
+          by_size home.size refl code
+            (λ is_empty well_formed.
+              with_value ready.frame well_formed target value s.bytes
+                (kept s.bytes
+                  (holds_moves _ holds λ _ inside. absurd (omega only (inside, sized, is_empty))))
+                λ _. inl refl)
+            λ has_room well_formed.
+              let address = frame_pointer this - home.depth in
+              let new = stored 8 address (s.register Rax) s.bytes in
+              with_value ready.frame well_formed target value new
+                (kept new (
+                  holds_moves _ holds λ i inside.
+                    word_bytes-stored 8 address _ i s.bytes (omega only (inside, sized, small))))
+                λ a.
+                  let cases : ((a < address) ⊎ (address + 8 ≤ a))
+                      ⊎ ((address ≤ a) × (a < address + padded home.size)) =
+                    omega only has_room in
+                  elim cases [
+                    | inl apart ↦ inl (stored_elsewhere 8 address _ s.bytes a apart)
+                    | inr inside ↦ inr (inl inside)
+                  ])
+    where
+      by_size : (room : ℕ)
+          → home.size ≡ room
+          → IsAt this (keep_result home) from
+          → (home.size ≡ 0
+              → IsWellFormed this.host.setting h.memory s.bytes
+              → IsFrame this scope (update locals target value) h.memory s.bytes)
+          → (0 < home.size
+              → IsWellFormed this.host.setting h.memory s.bytes
+              → IsFrame this scope
+                  (update locals target value)
+                  h.memory
+                  (stored 8 (frame_pointer this - home.depth) (s.register Rax) s.bytes))
+          → At this goal scope.frames (rest (normally (update locals target value))) h from s
+      by_size zero is_room _ if_empty _ = assuming λ well_formed _. record {
+        from =
+            same_address (rw is_room (omega only size_of-nothing))
+              (goes_on _ h s (record {
+                registers = ready.registers;
+                frame = if_empty is_room well_formed;
+              })).from;
+      }
+      by_size (suc _) is_room at _ if_not = assuming λ well_formed _.
+          let order = is_ordered this in
+          let facts = home_facts this target home is_home in
+          let is_there =
+            effective-below Rbp home.depth s
+              (omega only (ready.registers.rbp, facts.is_inside, order.is_low)) in
+          let next =
+            goes_on _ h (set_bytes 8 (frame_pointer this - home.depth) (s.register Rax) s) (record {
+              registers = record {
+                rsp = ready.registers.rsp;
+                rbp = ready.registers.rbp;
+                others = ready.registers.others;
+              };
+              frame = if_not (omega only is_room) well_formed;
+            }) in
+          record {
+            from =
+                step (Store Bits64 _ Rax) (rw is_room at at) tt
+                  (λ a low high.
+                    let is_hidden = is_unreachable ready.frame.is_laid_out well_formed a (
+                      inl (inl (
+                        omega only
+                          (low, high, is_there, ready.registers.rbp, facts.is_inside, is_room)))) in
+                    grind_qf only is_hidden)
+                  refl (rw (is_there, ready.registers.rbp) (rw is_room at next.from));
+          }
+
+  pub keeps_result : (target : Local) (home : Home) (value : Value) (rest : Flow → Computation)
+      → this.plan.home target ≡ some home
+      → IsAt this (keep_result home) from
+      → Ready this scope locals h.memory s
+      → Holds this.context.declarations
+          (encoding_in this h.memory)
+          value
+          (word_bytes (s.register Rax))
+      → FitsWord value
+      → GoesOn this goal scope (past (keep_result home) from) rest
+      → At this goal scope.frames
+          (finish_with this.context (local_types this.f) locals target value >>= rest)
+          h from s
+  keeps_result target home value rest is_home code ready holds fits =
+      keeps_typed target home value rest is_home code ready holds λ _. fits

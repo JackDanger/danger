@@ -1,0 +1,438 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Which lines can fit a form, found by comparing conditions.
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Config.{CpuModel-avx10Version, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{
+  DecodeM, DecodeState, TupleType, hasEmbeddedRounding, isRegister, modrm, operand64,
+}
+use X86.Decode.Decoder.{candidates, lines, linesByByte}
+use X86.Decode.Head
+use X86.Decode.Head.{
+  Dialect, Dialect-apx, Dialect-is64Bit, Head, MandatoryPrefix, MandatoryPrefix-rep,
+  eqMandatoryPrefix,
+}
+use X86.Decode.Line.{Line, Variant, WBit-holds, When, When-holds, eqWhen, vex}
+use X86.Decode.Line.WBit.{size32, size64, w0, w1, wig}
+use X86.Decode.Line.When.{
+  amd, apx, avx10Aux, avx10v2, digit, has, hasUnless512, intel, lengthIn, locked, mandatory, memory,
+  noRep, noRex2, not64, only64, register, rex2, rexB, w,
+}
+use X86.Decode.Map.Map0F.{
+  row0F0x, row0F1x, row0F2x, row0F3x, row0F4x, row0F5x, row0F6x, row0F7x, row0F8x, row0F9x, row0FAx,
+  row0FBx, row0FCx, row0FDx, row0FEx, row0FFx,
+}
+use X86.Decode.Map.Map0F38.{
+  row0F380x, row0F381x, row0F382x, row0F383x, row0F384x, row0F385x, row0F386x, row0F387x, row0F388x,
+  row0F389x, row0F38Ax, row0F38Bx, row0F38Cx, row0F38Dx, row0F38Ex, row0F38Fx,
+}
+use X86.Decode.Map.Map0F3A.{
+  row0F3A0x, row0F3A1x, row0F3A2x, row0F3A3x, row0F3A4x, row0F3A5x, row0F3A6x, row0F3A7x, row0F3ACx,
+  row0F3ADx, row0F3AFx,
+}
+use X86.Decode.Map.Map4.{
+  row040x, row041x, row042x, row043x, row044x, row046x, row048x, row04Ax, row04Cx, row04Dx, row04Fx,
+}
+use X86.Decode.Map.Map5.{row051x, row052x, row055x, row056x, row057x, row05Fx}
+use X86.Decode.Map.Map6.{
+  row061x, row062x, row064x, row065x, row068x, row069x, row06Ax, row06Bx, row06Dx,
+}
+use X86.Decode.Map.Map7.{map7Lines}
+use X86.Decode.Map.OneByte.{
+  row0x, row1x, row2x, row3x, row4x, row5x, row6x, row7x, row8x, row9x, rowAx, rowBx, rowCx, rowDx,
+  rowEx, rowFx,
+}
+use X86.Decode.Map.X87Escape.{rowD8, rowD9, rowDA, rowDB, rowDC, rowDD, rowDE, rowDF}
+use X86.Encode.Form.{wAllows}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, divNat, eqBool, eqNat, eqPair, false, modNat,
+  mulNat, ne_of_beq_false, none, ofDiscrete, refl, some, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌==◌, ◌||◌, ◌↔◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, by_cases, eq_of_beq}
+use X86.Proofs.Encode.Address.{monad, run}
+use X86.Proofs.Encode.Feed.{bits}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Encoding, Length-code, Rep, eqEncoding, eqRep}
+use std.Path.{ap, sym, ◌∙◌}
+
+unfoldable pub lengthOf : (h : Head) (m : Byte) → Nat
+lengthOf h m = if h.evexB && Bits.field m 6 2 == 3 then 2 else Bits.toNat h.ll
+
+-- `When.holds`, once ModRM is known.
+unfoldable pub test : (d : Dialect) (h : Head) (m : Byte) → When → Bool
+test d h m (mandatory p) = Head.mandatory h == p
+test d h m noRep = h.rep == Rep.none
+test d h m (w bit) = wAllows d h.w bit
+test d h m rexB = h.b != 0
+test d h m locked = h.lock
+test d h m rex2 = h.rex2
+test d h m noRex2 = ! h.rex2
+test d h m apx = Dialect-apx d
+test d h m (digit n) = Bits.field m 3 3 == n
+test d h m (When.modrm n) = Bits.toNat m == n
+test d h m register = Bits.field m 6 2 == 3
+test d h m memory = ! (Bits.field m 6 2 == 3)
+test d h m only64 = Dialect-is64Bit d
+test d h m not64 = ! Dialect-is64Bit d
+test d h m (lengthIn lengths) = List.contains (List.map Length-code lengths) (lengthOf h m)
+test d h m (has feature) = CpuModel-has d.cpu feature
+test d h m (hasUnless512 feature) = lengthOf h m == 2 || CpuModel-has d.cpu feature
+test d h m avx10v2 = 2 ≤ᵇ CpuModel-avx10Version d.cpu
+test d h m avx10Aux =
+    2 ≤ᵇ CpuModel-avx10Version d.cpu
+    || (CpuModel-has d.cpu Feature.avx10 && CpuModel-has d.cpu Feature.avx10Aux)
+test d h m amd = CpuModel-hasQuirk d.cpu Quirk.amdEncodings
+test d h m intel = ! CpuModel-hasQuirk d.cpu Quirk.amdEncodings
+
+unfoldable pub readsModrm : (evexB : Bool) → When → Bool
+readsModrm evexB (digit _) = true
+readsModrm evexB (When.modrm _) = true
+readsModrm evexB register = true
+readsModrm evexB memory = true
+readsModrm evexB (lengthIn _) = evexB
+readsModrm evexB (hasUnless512 _) = evexB
+readsModrm evexB _ = false
+
+abbrev Tested : (s : DecodeState) (bs : List Byte) (c : When) → Type 0
+Tested s bs c = run (When-holds c) s bs ≡ (
+    if readsModrm s.head.evexB c
+    then Option.map (λ x. ((test x.0.1.dialect x.0.1.head x.0.0 c, x.0.1), x.1)) (run modrm s bs)
+    else some ((test s.dialect s.head (0 # 8) c, s), bs))
+
+pub run_holds : (s : DecodeState) (bs : List Byte) (c : When) → Tested s bs c
+unfolding monad When-holds WBit-holds readsModrm test lengthOf wAllows modrm operand64 isRegister
+    DecodeM.lengthCode hasEmbeddedRounding DecodeM.has DecodeM.amd
+run_holds s bs c = go c s.head.evexB s.head.modrm bs
+  where
+    go : (c : When) (e : Bool) (o : Option Byte) (bs : List Byte)
+        → Tested (record s { head = record (s.head) { evexB = e; modrm = o } }) bs c
+    go (lengthIn _) true (some m) bs = by_cases (Bits.field m 6 2 == 3) (λ e. rw e) λ e. rw e
+    go (lengthIn _) true none (m ∷ bs) = by_cases (Bits.field m 6 2 == 3) (λ e. rw e) λ e. rw e
+    go (hasUnless512 _) true (some m) bs = by_cases (Bits.field m 6 2 == 3) (λ e. rw e) λ e. rw e
+    go (hasUnless512 _) true none (m ∷ bs) = by_cases (Bits.field m 6 2 == 3) (λ e. rw e) λ e. rw e
+    go (w wig) _ _ _ = refl
+    go _ _ none [] = refl
+    go _ _ _ _ = refl
+
+pub test_free : (d : Dialect) (h : Head) (m : Byte) (x : When)
+    → readsModrm h.evexB x ≡ false
+    → test d h (0 # 8) x ≡ test d h m x
+unfolding readsModrm test lengthOf
+test_free d h m (lengthIn _) e = rw e
+test_free d h m x e = grind_qf
+
+pub leb_false : (a b : Nat) → (a ≤ᵇ b) ≡ false ↔ b < a
+leb_false a b = grind_qf
+
+unfoldable pub excludes : (vex : Bool) → When → When → Bool
+excludes vex (mandatory p) (mandatory q) = p != q
+excludes vex (mandatory p) noRep = ! vex && MandatoryPrefix-rep p != Rep.none
+excludes vex (w w0) (w w1) = true
+excludes vex (w w0) (w size64) = true
+excludes vex (w size32) (w size64) = true
+excludes vex (w size64) not64 = true
+excludes vex (digit n) (digit k) = n != k
+excludes vex (When.modrm n) (When.modrm k) = n != k
+excludes vex (When.modrm n) (digit k) = n / 8 % 8 != k
+excludes vex (When.modrm n) memory = n / 64 % 4 == 3
+excludes vex (lengthIn a) (lengthIn b) =
+    List.all (List.map Length-code a) λ x. ! List.contains (List.map Length-code b) x
+excludes vex register memory = true
+excludes vex only64 not64 = true
+excludes vex amd intel = true
+excludes vex rex2 noRex2 = true
+excludes vex _ _ = false
+
+apart : (a b : List Nat) (n : Nat)
+    → (List.all a λ x. ! List.contains b x) ≡ true
+    → List.contains a n ≡ true
+    → List.contains b n ≡ true
+    → ⊥
+apart [] b n e x y = cc
+apart (k ∷ a) b n e x y =
+    by_cases (n == k)
+      (λ q. let z : (! List.contains b n) ≡ true = rw (eq_of_beq n k q) (and_left _ _ e) in cc)
+      λ q. apart a b n (and_right (! List.contains b k) _ e) (rw q at x) y
+
+pub test_excludes : (d : Dialect) (h : Head) (m : Byte) (a b : When) (vex : Bool)
+    → (vex ≡ false → h.rep ≡ Rep.none → MandatoryPrefix-rep h.pp ≡ Rep.none)
+    → excludes vex a b ≡ true
+    → ¬ ((test d h m a ≡ true) × (test d h m b ≡ true))
+unfolding excludes test wAllows Head.mandatory MandatoryPrefix-rep bits
+test_excludes d h m (lengthIn a) (lengthIn b) vex pp e x =
+    apart (List.map Length-code a) (List.map Length-code b) (lengthOf h m) e x.0 x.1
+test_excludes d h m a b vex pp e x = grind_qf
+
+abbrev pub Facts : Type 0
+Facts = List (When × Bool)
+
+unfoldable pub surely : (facts : Facts) (c : When) → Bool
+surely facts c = List.contains facts (c, true)
+
+unfoldable pub never : (vex : Bool) (facts : Facts) (c : When) → Bool
+never vex facts c =
+    List.any facts λ x. if x.1 then excludes vex x.0 c || excludes vex c x.0 else x.0 == c
+
+-- The facts start with these conditions. A quick test for the line that is meant.
+unfoldable pub leads : List When → Facts → Bool
+leads (c ∷ cs) (x ∷ facts) = c == x.0 && leads cs facts
+leads cs _ = List.isEmpty cs
+
+-- How a form uses ModRM: not at all, as part of the opcode, or for an operand.
+pub data Shape : Type 0 where
+  bare fixed operand : Shape
+
+instance abbrev pub eqShape : DecidableEq Shape
+eqShape = ofDiscrete hlevel
+
+unfoldable pub twoSizes : (cs : List When) → Bool
+twoSizes cs = List.contains cs (mandatory MandatoryPrefix.p66) && List.contains cs (w size64)
+
+-- The lines that may fit, up to the first that surely does.
+unfoldable pub possible : (facts : Facts) (vex oneSize : Bool) (shape : Shape)
+    → List (Variant × DecodeM Instr)
+    → Option (List (TupleType × DecodeM Instr))
+possible facts vex oneSize shape [] = none
+possible facts vex oneSize shape ((v, read) ∷ rest) =
+    let later = possible facts vex oneSize shape rest in
+    let reads = List.any v.conditions (readsModrm false) in
+    if shape == bare && reads then none
+    else if ! leads v.conditions facts
+        && (List.any v.conditions (never vex facts) || oneSize && twoSizes v.conditions)
+    then later
+    else if shape == fixed && ! reads then none
+    else if List.all v.conditions (surely facts) then some [ (v.tuple, read) ]
+    else Option.map (λ x. (v.tuple, read) ∷ x) later
+
+-- The lines by rows of 16 opcodes, so that evaluation looks at few of them.
+unfoldable pub opcodeRows : List (Nat × List Line)
+opcodeRows = [
+  (0x0, row0x),
+  (0x1, row1x),
+  (0x2, row2x),
+  (0x3, row3x),
+  (0x4, row4x),
+  (0x5, row5x),
+  (0x6, row6x),
+  (0x7, row7x),
+  (0x8, row8x),
+  (0x9, row9x),
+  (0xA, rowAx),
+  (0xB, rowBx),
+  (0xC, rowCx),
+  (0xD, rowDx),
+  (0xE, rowEx),
+  (0xF, rowFx),
+  (0xD, rowD8),
+  (0xD, rowD9),
+  (0xD, rowDA),
+  (0xD, rowDB),
+  (0xD, rowDC),
+  (0xD, rowDD),
+  (0xD, rowDE),
+  (0xD, rowDF),
+  (0x0F0, row0F0x),
+  (0x0F1, row0F1x),
+  (0x0F2, row0F2x),
+  (0x0F3, row0F3x),
+  (0x0F4, row0F4x),
+  (0x0F5, row0F5x),
+  (0x0F6, row0F6x),
+  (0x0F7, row0F7x),
+  (0x0F8, row0F8x),
+  (0x0F9, row0F9x),
+  (0x0FA, row0FAx),
+  (0x0FB, row0FBx),
+  (0x0FC, row0FCx),
+  (0x0FD, row0FDx),
+  (0x0FE, row0FEx),
+  (0x0FF, row0FFx),
+  (0x0F380, row0F380x),
+  (0x0F381, row0F381x),
+  (0x0F382, row0F382x),
+  (0x0F383, row0F383x),
+  (0x0F384, row0F384x),
+  (0x0F385, row0F385x),
+  (0x0F386, row0F386x),
+  (0x0F387, row0F387x),
+  (0x0F388, row0F388x),
+  (0x0F389, row0F389x),
+  (0x0F38A, row0F38Ax),
+  (0x0F38B, row0F38Bx),
+  (0x0F38C, row0F38Cx),
+  (0x0F38D, row0F38Dx),
+  (0x0F38E, row0F38Ex),
+  (0x0F38F, row0F38Fx),
+  (0x0F3A0, row0F3A0x),
+  (0x0F3A1, row0F3A1x),
+  (0x0F3A2, row0F3A2x),
+  (0x0F3A3, row0F3A3x),
+  (0x0F3A4, row0F3A4x),
+  (0x0F3A5, row0F3A5x),
+  (0x0F3A6, row0F3A6x),
+  (0x0F3A7, row0F3A7x),
+  (0x0F3AC, row0F3ACx),
+  (0x0F3AD, row0F3ADx),
+  (0x0F3AF, row0F3AFx),
+  (0x040, row040x),
+  (0x041, row041x),
+  (0x042, row042x),
+  (0x043, row043x),
+  (0x044, row044x),
+  (0x046, row046x),
+  (0x048, row048x),
+  (0x04A, row04Ax),
+  (0x04C, row04Cx),
+  (0x04D, row04Dx),
+  (0x04F, row04Fx),
+  (0x051, row051x),
+  (0x052, row052x),
+  (0x055, row055x),
+  (0x056, row056x),
+  (0x057, row057x),
+  (0x05F, row05Fx),
+  (0x061, row061x),
+  (0x062, row062x),
+  (0x064, row064x),
+  (0x065, row065x),
+  (0x068, row068x),
+  (0x069, row069x),
+  (0x06A, row06Ax),
+  (0x06B, row06Bx),
+  (0x06D, row06Dx),
+  (0x07F, map7Lines),
+]
+
+pub lines_eq : lines ≡ List.flatMap (λ r. r.1) opcodeRows
+unfolding opcodeRows X86.Proofs.Unfold.all
+lines_eq = refl
+
+abbrev inRow : Nat → Line → Bool
+inRow n l = Nat.ble (16 * n) l.first && Nat.ble (l.first + l.count) (16 * n + 16)
+
+pub in_rows : List.all opcodeRows (λ r. List.all r.1 (inRow r.0)) ≡ true
+unfolding opcodeRows X86.Proofs.Unfold.all
+in_rows = refl
+
+unfoldable pub spans : (key : Nat) (l : Line) → Bool
+spans key l = Nat.ble l.first key && Nat.blt key (l.first + l.count)
+
+unfoldable pub rowsAt : (n : Nat) (rows : List (Nat × List Line)) → List Line
+rowsAt n rows = List.foldr (λ r rest. if Nat.beq r.0 n then r.1 ++ rest else rest) [] rows
+
+module _ (p : Line → Bool) where
+  filter_both : (xs ys zs : List Line)
+      → List.filter p ys ≡ List.filter p zs
+      → List.filter p (xs ++ ys) ≡ List.filter p (xs ++ zs)
+  filter_both [] ys zs e = e
+  filter_both (x ∷ xs) ys zs e = grind_qf (filter_both xs ys zs e)
+
+  filter_none : (xs ys : List Line)
+      → ((l : Line) → l ∈ xs → ¬ (p l ≡ true))
+      → List.filter p ys ≡ List.filter p (xs ++ ys)
+  filter_none [] ys h = refl
+  filter_none (x ∷ xs) ys h = grind_qf (filter_none xs ys λ l m. h l (◌∈◌.tail m), h x ◌∈◌.head)
+
+  filter_less : (q : Line → Bool) (xs : List Line)
+      → ((l : Line) → l ∈ xs → p l ≡ true → q l ≡ true)
+      → List.filter p (List.filter q xs) ≡ List.filter p xs
+  filter_less q [] h = refl
+  filter_less q (x ∷ xs) h = grind_qf (filter_less q xs λ l m. h l (◌∈◌.tail m), h x ◌∈◌.head)
+
+  of_all : {l : Line} {xs : List Line} → l ∈ xs → List.all xs p ≡ true → p l ≡ true
+  of_all ◌∈◌.head h = and_left _ _ h
+  of_all {xs = y ∷ _} (◌∈◌.tail m) h = of_all m (and_right (p y) _ h)
+
+pub filter_rowsAt : (n : Nat) (p : Line → Bool) (rows : List (Nat × List Line))
+    → ((r : Nat × List Line) → r ∈ rows → (l : Line) → l ∈ r.1 → p l ≡ true → r.0 ≡ n)
+    → List.filter p (rowsAt n rows) ≡ List.filter p (List.flatMap (λ r. r.1) rows)
+unfolding rowsAt
+filter_rowsAt n p [] h = refl
+filter_rowsAt n p (r ∷ rows) h =
+    let ih = filter_rowsAt n p rows λ x m. h x (◌∈◌.tail m) in
+    by_cases (r.0 == n) (λ e. rw e (filter_both p r.1 _ _ ih))
+      λ e. rw e (ih ∙ filter_none p r.1 _ λ l m k. ne_of_beq_false r.0 n e (h r ◌∈◌.head l m k))
+
+row_holds : {r : Nat × List Line} {rows : List (Nat × List Line)}
+    → r ∈ rows
+    → List.all rows (λ x. List.all x.1 (inRow x.0)) ≡ true
+    → List.all r.1 (inRow r.0) ≡ true
+row_holds ◌∈◌.head h = and_left _ _ h
+row_holds {rows = y ∷ _} (◌∈◌.tail m) h = row_holds m (and_right (List.all y.1 (inRow y.0)) _ h)
+
+pub row_of : (key : Nat) (r : Nat × List Line) (l : Line)
+    → r ∈ opcodeRows
+    → l ∈ r.1
+    → spans key l ≡ true
+    → (r.0 ≡ key / 16) × (l.first / 16 ≡ key / 16)
+unfolding spans
+row_of key r l m k s = grind_qf (of_all (inRow r.0) k (row_holds m in_rows))
+
+unfoldable pub linesAt : (key : Nat) (e : Encoding) → List (Variant × DecodeM Instr)
+linesAt key e =
+    List.flatMap (λ l. List.map (λ v. (v, l.read)) (List.filter (λ x. x.encoding == e) l.variants))
+      (List.filter (spans key) (rowsAt (key / 16) opcodeRows))
+
+pub rowsAt_eq : (key : Nat)
+    → List.filter (spans key) (rowsAt (key / 16) opcodeRows) ≡ List.filter (spans key) lines
+rowsAt_eq key =
+    filter_rowsAt (key / 16) (spans key) opcodeRows (λ r m l k s. (row_of key r l m k s).0)
+    ∙ ap (List.filter (spans key)) (sym lines_eq)
+
+one_map : List.all lines (λ l. Nat.ble (l.first % 256 + l.count) 256) ≡ true
+unfolding X86.Proofs.Unfold.all
+one_map = refl
+
+same_map :
+    (key : Nat) (l : Line) → l ∈ lines → spans key l ≡ true → (l.first / 256 == key / 256) ≡ true
+unfolding spans
+same_map key l m s = grind_qf (of_all (λ x. Nat.ble (x.first % 256 + x.count) 256) m one_map)
+
+getD_range : {α : Type 0} (f : Nat → α) (x : α) (n a k : Nat)
+    → k < n
+    → List.getD (List.map f (List.range' a n)) k x ≡ f (a + k)
+getD_range f x zero a k h = absurd omega
+getD_range f x (suc n) a zero h = ap f omega
+getD_range f x (suc n) a (suc k) h = getD_range f x n (suc a) k omega ∙ ap f omega
+
+filter_swap : {α : Type 0} (p q r : α → Bool) (l : List α)
+    → ((x : α) → p x ≡ true → q x ≡ r x)
+    → List.filter p (List.filter q l) ≡ List.filter r (List.filter p l)
+filter_swap p q r [] h = refl
+filter_swap p q r (x ∷ l) h = grind_qf (filter_swap p q r l h, h x)
+
+within : (first count key c : Nat)
+    → key % 256 ≡ c
+    → (first / 256 == key / 256) ≡ true
+    → (first % 256 ≤ᵇ 0 + c && 0 + c <ᵇ first % 256 + count)
+      ≡ (Nat.ble first key && Nat.blt key (first + count))
+within first count key c k e = grind_qf
+
+pub candidates_eq : (h : Head)
+    → candidates h (List.getD linesByByte (Bits.toNat h.opcode) [])
+      ≡ linesAt (Head.opcodeKey h) h.encoding
+unfolding candidates linesAt linesByByte spans
+candidates_eq h =
+    let c = Bits.toNat h.opcode in
+    let key = Head.opcodeKey h in
+    let k : key % 256 ≡ c = unfold Head.opcodeKey in omega (BitVec.toNat_lt h.opcode) in
+    let near = λ (l : Line). l.first / 256 == key / 256 in
+    let holds = λ (b : Nat) (l : Line). l.first % 256 ≤ᵇ b && b <ᵇ l.first % 256 + l.count in
+    ap
+      (List.flatMap λ (l : Line).
+        List.map (λ v. (v, l.read)) (List.filter (λ x. x.encoding == h.encoding) l.variants))
+      (ap (List.filter near)
+          (getD_range (λ b. List.filter (holds b) lines) [] 256 0 c (BitVec.toNat_lt h.opcode))
+        ∙ filter_swap near (holds (0 + c)) (spans key) lines (λ l. within l.first l.count key c k)
+        ∙ filter_less (spans key) near lines (same_map key)
+        ∙ sym (rowsAt_eq key))

@@ -1,0 +1,178 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The backend's entry point. [`build`] takes a program's MIR to an executable, through the stages
+//! that a [`Config`] picks.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod config;
+mod exposed;
+mod fallbacks;
+mod generate;
+mod needed;
+mod optimize;
+mod passes;
+mod quick;
+mod recur;
+mod rewrites;
+mod signature;
+mod steps;
+mod units;
+
+ghost { from Rattle.backend.specs.Build use Builds };
+ghost { from Rattle.backend.specs.Internal use BuildsFrom };
+ghost { from RattleLemmas.Results use IfOk };
+
+use base::ItemId;
+use codegen::{BuildError, Unit, Unlinked};
+pub use config::{Config, Generator, GivenUp, Optimizer, Scope};
+use fallback::Fallback;
+pub use fallbacks::take_outgrown;
+use limits::CompilationConfig;
+use link::Rope;
+use mir_library::Bodies;
+use mir_optimizer::Outgrown;
+use o3_worker::Worker;
+use object::Definition;
+use pool::Pool;
+pub use quick::hint_of;
+use runtime::RuntimeConfig;
+pub use specializer::DEFAULT_FUEL;
+use specializer::Policy;
+pub use steps::{
+    compile_crate, compile_crate_noting, executable_from, rewrite_crate, rewrite_crate_by,
+};
+use units::Units;
+
+#[derive(Clone, Copy)]
+pub struct Program<'a> {
+    pub crates: &'a [Unit],
+    /// The same crates, with their hints for inlining. These needn't be trusted.
+    pub hints: &'a [Bodies],
+    /// The code of the functions that have no MIR.
+    pub assembly: &'a [Definition],
+    pub main: ItemId,
+    pub limits: CompilationConfig,
+    pub runtime: RuntimeConfig,
+}
+
+#[derive(Drop)]
+pub struct Built {
+    pub bytes: Rope,
+    /// The same code, which a program that calls foreign code links with another runtime.
+    pub unlinked: Unlinked,
+    /// How many functions the optimizing generator was offered, and how many of them it compiled.
+    pub offered: usize,
+    pub optimized: usize,
+    /// How many of the optimizer's runs were kept. After a misfit there are none.
+    pub rewrites: usize,
+    /// The functions that a pass gave up on.
+    pub fallbacks: Vec<Fallback>,
+    /// The tries that failed before this one.
+    pub retries: Vec<Retry>,
+}
+
+/// A try at the whole build that failed, so that another was made.
+#[derive(Drop)]
+pub struct Retry {
+    pub without: GivenUp,
+    pub error: BuildError,
+}
+
+/// Builds the program. An optimization mustn't fail a build, so a failure is tried again with less,
+/// as far as [`Config`] has something to give up.
+///
+/// The optimizing generator runs on as many threads as there are `workers`, and the MIR optimizer
+/// follows their profile. The others need none, and without them a dev build compiles the library as it
+/// does the rest.
+pub fn build<level l>(
+    program: Program<'_>,
+    mut config: Config,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Built, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result λ it. Builds program it.bytes }
+{
+    if config.optimizes_library() && workers.is_empty() {
+        config.leave_library();
+    }
+    let (mut retries, mut notes, mut outgrown) = (Vec::new(), Vec::new(), Outgrown::none());
+    loop {
+        match run_stages(program, &mut config, &outgrown, workers, pool) {
+            Ok(mut built) => {
+                let mut more = take_outgrown(&mut built.fallbacks, &mut outgrown);
+                if more.is_empty() {
+                    built.fallbacks.append(&mut notes);
+                    built.retries = retries;
+                    return Ok(built);
+                }
+                notes.append(&mut more);
+            }
+            Err(error) => {
+                let Some(without) = config.give_up(&error) else {
+                    return Err(error);
+                };
+                retries.push(Retry { without, error });
+            }
+        }
+    }
+}
+
+fn run_stages<level l>(
+    program: Program<'_>,
+    config: &mut Config,
+    outgrown: &Outgrown,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Built, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result λ it. BuildsFrom program.crates.now program it.bytes }
+{
+    let units = passes::run(config.passes(), program, pool)?;
+
+    let generator = config.generator();
+    if let Generator::Quick(policy) = generator {
+        if config.optimizes_library() {
+            let built = over_library(units, config, policy, program, outgrown, workers, pool)?;
+            return Ok(built);
+        }
+        let built = quick::executable(units.as_slice(), policy, program, &mut Vec::new(), pool)?;
+        return Ok(built);
+    }
+
+    let profile = Worker::profile_of(workers);
+    let optimizer = config.optimizer_mut();
+    let optimized = optimize::run(units, optimizer, program, &profile, outgrown, pool)?;
+    let built = generate::executable(&optimized, *config, program, workers, pool)?;
+    Ok(built)
+}
+
+/// A dev build of the program, once the MIR optimizer has rewritten the library.
+fn over_library<level l>(
+    units: Units<'_>,
+    config: &mut Config,
+    policy: Policy,
+    program: Program<'_>,
+    outgrown: &Outgrown,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Built, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result λ it. BuildsFrom units program it.bytes }
+{
+    let profile = Worker::profile_of(workers);
+    let optimizer = config.optimizer_mut();
+    let optimized = optimize::run(units, optimizer, program, &profile, outgrown, pool)?;
+    let mut built = quick::executable(optimized.units.as_slice(), policy, program, workers, pool)?;
+    built.rewrites = optimized.runs.len();
+    Ok(built)
+}

@@ -1,0 +1,597 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a lone thread's requests do: the history plays no part.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, atomic, await_reply, fence, find_thread_local, plain,
+    remap_pages, wait, wake
+from RattleDenotation.Platform use
+    Buffer, Exchange, OpenCall, SystemCall, SystemRequest, replied, requested
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance, to_block, uninit
+from RattleMachine.History use
+    Access, History, Message, empty_history, join, learn, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.Proofs.Progress use nothing_newer
+from RattleMachine.World use
+    RequestChoice, Sleeper, World, access_at, atomic_answer, before_seq_cst, fill_buffers,
+    may_write, needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads,
+    refusals, send_buffers, sent_numbers, skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use Memory, MemoryChoice, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use own_copy
+from RattleMirOptimizer.Proofs.Lists use snoc_length
+from RattleOneThread.Proofs.Contents use
+    Changes, Current, Grown, Stored, load_is_current, location, memory_changes, own_copy_extends,
+    store_is_seen
+from RattleOneThread.Proofs.Solo use
+    Solo, after_growing, after_keeping, after_learning, after_message, after_record, reads_latest,
+    reads_no_older, recorded, records
+from RattlePruning.Proofs.Machine.Results use when_done
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsAlone : World → Type 0
+IsAlone world = Solo world.memory world.history
+
+abbrev pub bare : World → World
+bare world = record world { history = empty_history }
+
+pub data Exact {A B : Type 0} (R : A → B → Type 0) : Result A → Result B → Type 0 where
+  both_done : (a : A) (b : B) → R a b → Exact R (done a) (done b)
+  both_undefined : Exact R undefined undefined
+  both_impossible : Exact R impossible impossible
+
+abbrev pub Like : World → World → Type 0
+Like a b = (bare a ≡ b) × IsAlone a
+
+abbrev pub LikeWith : {A : Type 0} → A × World → A × World → Type 0
+LikeWith a b = (a.0 ≡ b.0) × Like a.1 b.1
+
+mod _ {B C : Type 0} {R : B → C → Type 0} where
+  -- Both take the same first step.
+  shared : {A : Type 0} (first : Result A) (f : A → Result B) (g : A → Result C)
+      → ((a : A) → first ≡ done a → Exact R (f a) (g a))
+      → Exact R (first >>= f) (first >>= g)
+  shared (done a) _ _ next = next a refl
+  shared undefined _ _ _ = both_undefined
+  shared impossible _ _ _ = both_impossible
+
+  -- Only the first takes this step.
+  alone : {A : Type 0} (first : Result A) (a : A) (f : A → Result B) (s : Result C)
+      → first ≡ done a
+      → Exact R (f a) s
+      → Exact R (first >>= f) s
+  alone _ _ f s is next = subst (λ it. Exact R (it >>= f) s) (sym is) next
+
+  then :
+      {A : Type 0} {r s : Result (A × World)} (f : A × World → Result B) (g : A × World → Result C)
+      → Exact LikeWith r s
+      → ((a : A) (w : World) → IsAlone w → Exact R (f (a, w)) (g (a, bare w)))
+      → Exact R (r >>= f) (s >>= g)
+  then f g (both_done a b (same, (is_bare, solo))) next =
+      subst (λ it. Exact R (f a) (g it)) (λ i. (same i, is_bare i)) (next a.0 a.1 solo)
+  then _ _ both_undefined _ = both_undefined
+  then _ _ both_impossible _ = both_impossible
+
+  then_world : {r s : Result World} (f : World → Result B) (g : World → Result C)
+      → Exact Like r s
+      → ((w : World) → IsAlone w → Exact R (f w) (g (bare w)))
+      → Exact R (r >>= f) (s >>= g)
+  then_world f g (both_done a _ (is_bare, solo)) next =
+      subst (λ it. Exact R (f a) (g it)) is_bare (next a solo)
+  then_world _ _ both_undefined _ = both_undefined
+  then_world _ _ both_impossible _ = both_impossible
+
+abbrev noted : Option Access → History → History
+noted (some new) history = recorded new history
+noted none history = history
+
+notes : (memory : Memory) (history : History) (found : Option Access)
+    → Solo memory history
+    → elim found as (λ _. Result History) [
+      | some new ↦ record_access 0 new history
+      | none ↦ done history
+    ]
+      ≡ done (noted found history)
+notes _ _ (some new) it = records it new
+notes _ _ none _ = refl
+
+noted_anyway : (memory : Memory) (history : History) (found : Option Access)
+    → Solo memory history
+    → Solo memory (noted found history)
+noted_anyway memory _ (some new) it = after_record it memory new λ _ _ _ now. now
+noted_anyway _ _ none it = it
+
+stays_solo : (memory : Memory) (history : History) (o : MemoryOp) (result : MemoryAnswer o × Memory)
+    → Solo memory history
+    → Changes memory o result
+    → Solo result.1 (noted (plain_access o result.0) history)
+stays_solo memory _ (store record { address = address; provenance = to_block id } size _ _) result
+      it changes =
+    after_record it result.1 _ λ at bytes clear. changes.elsewhere at bytes λ own has.
+      subst
+        (λ other.
+          RattleMachine.History.collide at
+            (record { block = other; addresses = range address size })
+          ≡ false)
+        (some-injective id own has) clear
+stays_solo _ _ (store _ _ _ _) result it changes =
+    after_keeping it result.1
+      λ at bytes. changes.elsewhere at bytes λ own never. absurd (none-ne-some own never)
+stays_solo memory history o result it changes =
+    noted_anyway result.1 history (plain_access o result.0) (after_growing it changes)
+
+mod _ (target : Target) where
+  abbrev pub simple_plain :
+      (o : MemoryOp) → MemoryChoice o → World → Result (MemoryAnswer o × World)
+  simple_plain o choice world = do
+    result ← perform_memory target o choice world.memory
+    done (result.0, record world { memory = result.1; trace = refusals o result.0 world.trace })
+
+  pub plain_is_simple : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+      → IsAlone world
+      → Exact LikeWith (perform_plain target 0 o choice world) (simple_plain o choice (bare world))
+  plain_is_simple o choice world it =
+      shared (perform_memory target o choice world.memory) _ _ λ result is.
+        let found = plain_access o result.0 in
+        alone _ (noted found world.history) _ _ (notes world.memory world.history found it) (
+          both_done _ _ (refl, (refl,
+            stays_solo world.memory world.history o result it (
+              when_done (Changes world.memory o) _ result is
+                (memory_changes world.memory target o choice)))))
+
+  abbrev pub finishing :
+      Pointer → (size : ℕ) (current : Bytes) → World → Option Bytes → Result (Bytes × World)
+  finishing _ _ current world none = done (current, world)
+  finishing pointer size current world (some bytes) = do
+    memory ← store_bytes world.memory pointer size size bytes
+    done (current, record world { memory = memory })
+
+  abbrev pub simple_atomic : AtomicOp → Pointer → (size : ℕ) → World → Result (Bytes × World)
+  simple_atomic o pointer size world = do
+    current ← load_bytes world.memory pointer size size
+    _ ← required (access_at pointer size false true)
+    require (not (needs_a_number o) || is_some (read_number target.endianness size current))
+    _ ← cond (may_write o) (store_bytes world.memory pointer size size current) (done world.memory)
+    finishing pointer size current world (written target.endianness o size current)
+
+  mod _ (o : AtomicOp) (address id size : ℕ) (world : World) (it : IsAlone world) where
+    abbrev pointer : Pointer
+    pointer = record { address = address; provenance = to_block id }
+
+    abbrev as_read : Access
+    as_read = record { location = location id pointer size; writes = false; is_atomic = true }
+
+    abbrev as_written : Access
+    as_written = record as_read { writes = true }
+
+    acquiring : (view : ℕ → Bool) (test : Bool)
+        → Solo world.memory (cond test (learn 0 view world.history) world.history)
+          × ((cond test (learn 0 view world.history) world.history).accesses
+              ≡ world.history.accesses)
+    acquiring view true = (after_learning it view, refl)
+    acquiring _ false = (it, refl)
+
+    abbrev ending : (messages : List Message)
+        → Message
+        → History
+        → Bytes
+        → Option Bytes
+        → Result (Bytes × World)
+    ending messages found acquired current change = elim change as (λ _. Result (Bytes × World)) [
+      | none ↦ do
+        history ← record_access 0 as_read acquired
+        done (found.bytes, record world { history = history })
+      | some bytes ↦ do
+        history ← record_access 0 as_written acquired
+        let new : Message = record {
+          access = length world.history.accesses;
+          bytes = overwrite (range 0 size) bytes λ _. uninit;
+          view = history.views 0;
+          is_update = reads o;
+        }
+        memory ← store_bytes world.memory pointer size size bytes
+        done (found.bytes,
+            record world {
+              memory = memory;
+              history = set_messages as_read.location (new ∷ messages) history;
+            })
+    ]
+
+    ends_simply :
+        (messages : List Message) (found : Message) (acquired : History) (current : Bytes)
+        (change : Option Bytes)
+        → Solo world.memory acquired
+        → acquired.accesses ≡ world.history.accesses
+        → Exact LikeWith
+            (ending messages found acquired current change)
+            (finishing pointer size found.bytes (bare world) change)
+    ends_simply _ _ acquired _ none solo _ =
+        alone _ (recorded as_read acquired) _ _ (records solo as_read)
+          (both_done _ _ (refl, (refl, after_record solo world.memory as_read λ _ _ _ now. now)))
+    ends_simply messages _ acquired _ (some bytes) solo same =
+        alone _ (recorded as_written acquired) _ _ (records solo as_written) (
+          shared (store_bytes world.memory pointer size size bytes) _ _ λ memory is.
+            let stored =
+              when_done (Stored world.memory pointer size bytes) _ memory is
+                (store_is_seen world.memory pointer size size bytes) in
+            let later = after_record solo memory as_written λ at old clear.
+              stored.elsewhere at old λ own has.
+                subst
+                  (λ other. RattleMachine.History.collide at (location other pointer size) ≡ false)
+                  (some-injective id own has) clear in
+            let count = snoc_length acquired.accesses as_written in
+            let equal = ap (λ (list : List Access). length list) same in
+            both_done _ _ (refl, (refl,
+              after_message later as_read.location _ messages (omega only (count, equal))
+                (stored.here id refl))))
+
+    latest_is_simple :
+        Exact LikeWith
+          (perform_atomic target 0 o pointer size 0 world)
+          (simple_atomic o pointer size (bare world))
+    latest_is_simple = shared (load_bytes world.memory pointer size size) _ _ λ current is.
+        let now =
+          when_done (Current world.memory as_read.location) _ current is
+            (load_is_current world.memory pointer size size id refl) in
+        let messages = messages_at as_read.location current world.history in
+        let (found, has, same) =
+          reads_latest it as_read.location current (world.history.views 0) now in
+        let acquired = acquiring found.view (reads o) in
+        let Goal = λ (seen : Bytes).
+          Exact LikeWith
+            (require
+                (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes))
+              >>= λ _.
+                  cond (may_write o) (store_bytes world.memory pointer size size current)
+                    (done world.memory)
+                  >>= λ _.
+                      ending messages found
+                        (cond (reads o) (learn 0 found.view world.history) world.history) current
+                        (written target.endianness o size found.bytes))
+            (require (not (needs_a_number o) || is_some (read_number target.endianness size seen))
+              >>= λ _.
+                  cond (may_write o) (store_bytes world.memory pointer size size current)
+                    (done world.memory)
+                  >>= λ _.
+                      finishing pointer size seen (bare world)
+                        (written target.endianness o size seen)) in
+        alone (message_at_age (world.history.views 0) 0 messages) found _ _ has (
+          subst Goal same (
+            shared
+              (require (
+                not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)))
+              _ _
+              λ _ _.
+                shared
+                  (cond (may_write o) (store_bytes world.memory pointer size size current)
+                    (done world.memory))
+                  _ _
+                  λ _ _.
+                    ends_simply messages found _ current
+                      (written target.endianness o size found.bytes) acquired.0 acquired.1))
+
+  pub atomic_is_simple : (o : AtomicOp) (pointer : Pointer) (size : ℕ) (world : World)
+      → IsAlone world
+      → Exact LikeWith
+          (perform_atomic target 0 o pointer size 0 world)
+          (simple_atomic o pointer size (bare world))
+  atomic_is_simple o record { address = address; provenance = to_block id } size world it =
+      latest_is_simple o address id size world it
+  atomic_is_simple _ pointer size world _ =
+      shared (load_bytes world.memory pointer size size) _ _ λ _ _. both_undefined
+
+  abbrev pub simple_wait :
+      Pointer → (expected : ℕ) (has_timeout : Bool) → World → Result (Unit {0} × World)
+  simple_wait pointer expected has_timeout world = do
+    current ← load_bytes world.memory pointer 4 4
+    _ ← required (access_at pointer 4 false true)
+    held ← required (read_number target.endianness 4 current)
+    let sleeper : Sleeper = record {
+      thread = 0;
+      address = pointer.address;
+      has_timeout = has_timeout;
+    }
+    done (tt,
+        record world {
+          sleepers = cond (eqb held expected) (sleeper ∷ world.sleepers) world.sleepers;
+        })
+
+  abbrev pub simple_fill : List Buffer → (received : List (List ℕ)) → World → Result World
+  simple_fill [] received world = assume (eqb (length received) 0) >> done world
+  simple_fill (buffer ∷ rest) received world = do
+    let new = map (λ n. byte n no_provenance) (get_or received 0 [])
+    assume (leb (length new) buffer.size && all is_byte new)
+    old ← load_bytes world.memory buffer.start buffer.size 1
+    let bytes = overwrite (range 0 (length new)) (from_list new) old
+    stored ← simple_plain (store buffer.start buffer.size 1 bytes) tt world
+    simple_fill rest (drop 1 received) stored.1
+
+  abbrev pub simple :
+      (request : Request) → RequestChoice request → World → Result (RequestAnswer request × World)
+  simple (plain o) choice world = simple_plain o choice world
+  simple (remap_pages _ _ _) none world = done (none, world)
+  simple (remap_pages pointer size new_size) (some address) world = do
+    loaded ← simple_plain (load pointer size 1) tt world
+    freed ← simple_plain (unmap_pages pointer size) tt loaded.1
+    mapped ← simple_plain (map_pages new_size) (some address) freed.1
+    moved ← assumed mapped.0
+    stored ← simple_plain (store moved new_size 1 loaded.0) tt mapped.1
+    done (some moved, stored.1)
+  simple (atomic _ o pointer size) _ world = do
+    result ← simple_atomic o pointer size world
+    done (atomic_answer o result.0, result.1)
+  simple (find_thread_local id size align) address world = do
+    found ← own_copy target 0 id size align address world.memory
+    done (found.0, record world { memory = found.1 })
+  simple fence _ world = done (tt, world)
+  simple (wait pointer expected has_timeout) _ world =
+      simple_wait pointer expected has_timeout world
+  simple (wake address count) pick world =
+      perform target 0 (wake address count) pick world >>= λ it. done (it.0, bare it.1)
+  simple (await_reply call) (received, result) world = do
+    filled ← simple_fill call.filled received world
+    let it : Exchange = record { request = call.request; received = received; result = result }
+    assume (fits (signed_word target) result && call.row.allows world.trace it)
+    done (result, record filled { trace = world.trace ++ [ replied 0 it ] })
+
+  -- The choice that passes over nothing.
+  abbrev pub newest : (request : Request) → RequestChoice request → RequestChoice request
+  newest (atomic _ _ _ _) _ = 0
+  newest (wait _ _ _) _ = 0
+  newest _ choice = choice
+
+  skips_nothing : (world : World) (pointer : Pointer) (size : ℕ)
+      → assume (skips_nothing_fenced world pointer size 0) ≡ done tt
+  skips_nothing world pointer size =
+      ap
+        (λ passed.
+          assume (all (λ (newer : Message). not (world.history.fenced newer.access)) passed))
+        (nothing_newer world pointer size)
+
+  same_views : {memory : Memory} {history : History} (other : History)
+      → other.accesses ≡ history.accesses
+      → other.messages ≡ history.messages
+      → other.views ≡ history.views
+      → Solo memory history
+      → Solo memory other
+  same_views {memory} other accesses messages views it = record {
+    sees_all = λ access below.
+        ap (λ own. own 0 access) views
+        ∙ it.sees_all access (subst (λ (list : List Access). access < length list) accesses below);
+    latest = λ at.
+        coe 1 0
+          (i. RattleOneThread.Proofs.Solo.IsLatest memory (length (accesses i)) at (messages i at))
+          (it.latest at);
+  }
+
+  wait_is_simple : (pointer : Pointer) (expected : ℕ) (has_timeout : Bool) (world : World)
+      → IsAlone world
+      → Exact LikeWith
+          (perform target 0 (wait pointer expected has_timeout) 0 world)
+          (simple_wait pointer expected has_timeout (bare world))
+  wait_is_simple record { address = address; provenance = to_block id } expected has_timeout world
+        it =
+      let pointer : Pointer = record { address = address; provenance = to_block id } in
+      let new : Access = record {
+        location = location id pointer 4;
+        writes = false;
+        is_atomic = true;
+      } in
+      let view = join (world.history.views 0) (world.history.woken address) in
+      rw (skips_nothing world pointer 4) (
+        shared (load_bytes world.memory pointer 4 4) _ _ λ current is.
+          let now =
+            when_done (Current world.memory new.location) _ current is
+              (load_is_current world.memory pointer 4 4 id refl) in
+          let (found, has, same) = reads_latest it new.location current view now in
+          let sleeping = λ (held : ℕ).
+            cond (eqb held expected)
+              (record { thread = 0; address = address; has_timeout = has_timeout } ∷ world.sleepers)
+              world.sleepers in
+          rw has (
+            subst
+              (λ seen.
+                Exact (LikeWith {A = Unit {0}})
+                  (required (read_number target.endianness 4 found.bytes) >>= λ held.
+                    record_access 0 new world.history >>= λ history.
+                    done (tt, record world { history = history; sleepers = sleeping held }))
+                  (required (read_number target.endianness 4 seen) >>= λ held.
+                    done (tt, record (bare world) { sleepers = sleeping held })))
+              same
+              (shared (required (read_number target.endianness 4 found.bytes)) _ _ λ _ _.
+                alone _ (recorded new world.history) _ _ (records it new) (
+                  both_done _ _
+                    (refl, (refl, after_record it world.memory new λ _ _ _ own. own))))))
+  wait_is_simple pointer _ _ world _ =
+      rw (skips_nothing world pointer 4)
+        (shared (load_bytes world.memory pointer 4 4) _ _ λ _ _. both_undefined)
+
+  fill_is_simple : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+      → IsAlone world
+      → Exact Like
+          (fill_buffers target 0 buffers received world)
+          (simple_fill buffers received (bare world))
+  fill_is_simple [] received _ it =
+      shared (assume (eqb (length received) 0)) _ _ λ _ _. both_done _ _ (refl, it)
+  fill_is_simple (buffer ∷ rest) received world it =
+      let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+      shared (assume (leb (length new) buffer.size && all is_byte new)) _ _ λ _ _.
+        shared (load_bytes world.memory buffer.start buffer.size 1) _ _ λ old _.
+          then _ _
+            (plain_is_simple
+              (store buffer.start buffer.size 1
+                (overwrite (range 0 (length new)) (from_list new) old))
+              tt world it)
+            λ _ later. fill_is_simple rest (drop 1 received) later
+
+  pub newest_is_simple : (request : Request) (choice : RequestChoice request) (world : World)
+      → IsAlone world
+      → Exact LikeWith
+          (perform target 0 request (newest request choice) world)
+          (simple request choice (bare world))
+  newest_is_simple (plain o) choice world it = plain_is_simple o choice world it
+  newest_is_simple (remap_pages _ _ _) none _ it = both_done _ _ (refl, (refl, it))
+  newest_is_simple (remap_pages pointer size new_size) (some address) world it =
+      then _ _ (plain_is_simple (load pointer size 1) tt world it) λ bytes loaded a.
+        then _ _ (plain_is_simple (unmap_pages pointer size) tt loaded a) λ _ freed b.
+          then _ _ (plain_is_simple (map_pages new_size) (some address) freed b) λ found mapped c.
+            shared (assumed found) _ _ λ moved _.
+              then _ _ (plain_is_simple (store moved new_size 1 bytes) tt mapped c)
+                λ _ _ last. both_done _ _ (refl, (refl, last))
+  newest_is_simple (atomic acquire_release o pointer size) _ world it =
+      then _ _ (atomic_is_simple o pointer size world it)
+        λ _ _ solo. both_done _ _ (refl, (refl, solo))
+  newest_is_simple (atomic seq_cst o pointer size) _ world it =
+      alone _ tt _ _ (skips_nothing world pointer size) (
+        then _ _
+          (atomic_is_simple o pointer size (before_seq_cst target 0 o world) (after_learning it _))
+          λ _ _ solo. both_done _ _ (refl, (refl, same_views _ refl refl refl solo)))
+  newest_is_simple (find_thread_local id size align) address world it =
+      shared (own_copy target 0 id size align address world.memory) _ _ λ found is.
+        both_done _ _ (refl, (refl,
+          after_growing it (
+            when_done (Grown world.memory) _ found is
+              (own_copy_extends world.memory target 0 id size align address))))
+  newest_is_simple fence _ world it =
+      both_done _ _
+        (refl, (refl, same_views _ refl refl refl (after_learning it world.history.fenced)))
+  newest_is_simple (wait pointer expected has_timeout) _ world it =
+      wait_is_simple pointer expected has_timeout world it
+  newest_is_simple (wake _ _) _ _ it = both_done _ _ (refl, (refl, same_views _ refl refl refl it))
+  newest_is_simple (await_reply call) (received, _) world it =
+      then_world _ _ (fill_is_simple call.filled received world it)
+        λ _ last. shared _ _ _ λ _ _. both_done _ _ (refl, (refl, last))
+
+  -- It is ruled out, or faults before it reads anything.
+  pub data Refused {A B : Type 0} : Result A → Result B → Type 0 where
+    ruled_out : (s : Result B) → Refused impossible s
+    both_fault : Refused undefined undefined
+
+  refused_after : {A B C : Type 0} (first : Result A) (f : A → Result B) (g : A → Result C)
+      → ((a : A) → Refused (f a) (g a))
+      → Refused (first >>= f) (first >>= g)
+  refused_after (done a) _ _ next = next a
+  refused_after undefined _ _ _ = both_fault
+  refused_after impossible _ _ _ = ruled_out _
+
+  refused_then :
+      {A B C D : Type 0} {r : Result A} {s : Result B} (f : A → Result C) (g : B → Result D)
+      → Refused r s
+      → Refused (r >>= f) (s >>= g)
+  refused_then _ _ (ruled_out _) = ruled_out _
+  refused_then _ _ both_fault = both_fault
+
+  refused_if : {A B : Type 0} (test : Bool) (f : Unit {0} → Result A) (s : Result B)
+      → Refused (f tt) s
+      → Refused (assume test >>= f) s
+  refused_if true _ _ it = it
+  refused_if false _ s _ = ruled_out s
+
+  too_old : {A B C : Type 0} (first : Result A) (f : A → Result B) (s : Result C)
+      → first ≡ impossible
+      → Refused (first >>= f) s
+  too_old _ f s is = subst (λ it. Refused (it >>= f) s) (sym is) (ruled_out s)
+
+  older_atomic : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → IsAlone world
+      → Refused
+          (perform_atomic target 0 o pointer size (suc age) world)
+          (simple_atomic o pointer size (bare world))
+  older_atomic _ pointer size age world it =
+      refused_after (load_bytes world.memory pointer size size) _ _ λ current.
+        refused_after (required (access_at pointer size false true)) _ _ λ as_read.
+          too_old _ _ _
+            (reads_no_older it as_read.location current (world.history.views 0) age λ _ seen. seen)
+
+  abbrev pub Either : {A : Type 0} → Result (A × World) → Result (A × World) → Type 0
+  Either r s = Exact LikeWith r s ⊎ Refused r s
+
+  pub any_is_simple : (request : Request) (choice : RequestChoice request) (world : World)
+      → IsAlone world
+      → Either (perform target 0 request choice world) (simple request choice (bare world))
+  any_is_simple (atomic acquire_release o pointer size) (suc age) world it =
+      inr (refused_then _ _ (older_atomic o pointer size age world it))
+  any_is_simple (atomic seq_cst o pointer size) (suc age) world it = inr (
+      refused_if (skips_nothing_fenced world pointer size (suc age)) _ _ (
+        refused_then _ _ (
+          older_atomic o pointer size age (before_seq_cst target 0 o world) (after_learning it _))))
+  any_is_simple (atomic order o pointer size) zero world it =
+      inl (newest_is_simple (atomic order o pointer size) 0 world it)
+  any_is_simple (wait pointer _ _) (suc age) world it = inr (
+      refused_if (skips_nothing_fenced world pointer 4 (suc age)) _ _ (
+        refused_after (load_bytes world.memory pointer 4 4) _ _ λ current.
+          refused_after (required (access_at pointer 4 false true)) _ _ λ new. too_old _ _ _ (
+            reads_no_older it new.location current
+              (join (world.history.views 0) (world.history.woken pointer.address)) age
+              λ _ seen. rw seen)))
+  any_is_simple (wait pointer expected has_timeout) zero world it =
+      inl (wait_is_simple pointer expected has_timeout world it)
+  any_is_simple request choice world it = inl (newest_is_simple request choice world it)
+
+  abbrev pub simple_send : (junk : ℕ → ℕ) → List Buffer → World → Result (List (List ℕ) × World)
+  simple_send _ [] world = done ([], world)
+  simple_send junk (buffer ∷ rest) world = do
+    loaded ← simple_plain (load buffer.start buffer.size 1) tt world
+    let numbers = sent_numbers buffer.size loaded.0 λ i. junk (buffer.start.address + i)
+    others ← simple_send junk rest loaded.1
+    done (numbers ∷ others.0, others.1)
+
+  send_is_simple : (junk : ℕ → ℕ) (buffers : List Buffer) (world : World)
+      → IsAlone world
+      → Exact LikeWith
+          (send_buffers target 0 junk buffers world)
+          (simple_send junk buffers (bare world))
+  send_is_simple _ [] _ it = both_done _ _ (refl, (refl, it))
+  send_is_simple junk (buffer ∷ rest) world it =
+      then _ _ (plain_is_simple (load buffer.start buffer.size 1) tt world it) λ _ later solo.
+        then _ _ (send_is_simple junk rest later solo)
+          λ _ _ last. both_done _ _ (refl, (refl, last))
+
+  mod _ (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ) where
+    abbrev pub simple_call : World → Result (OpenCall × World)
+    simple_call world = do
+      row ← required found
+      let load_all = λ (it : Buffer). simple_plain (load it.start it.size 1) tt
+      header ← load_all (row.header operands) world
+      list ← load_all (row.list header.0 operands) header.1
+      footprint ← required (row.footprint header.0 list.0 operands)
+      sent ← simple_send junk footprint.sent list.1
+      require (row.accepts sent.0)
+      let it : SystemRequest = record {
+        name = name;
+        arguments = footprint.arguments;
+        sent = sent.0;
+      }
+      done (record { row = row; request = it; filled = footprint.filled },
+          record sent.1 { trace = world.trace ++ [ requested 0 it ] })
+
+    pub call_is_simple : (world : World)
+        → IsAlone world
+        → Exact LikeWith
+            (start_call target 0 found name operands junk world)
+            (simple_call (bare world))
+    call_is_simple world it = shared (required found) _ _ λ row _.
+        let first = row.header operands in
+        then _ _ (plain_is_simple (load first.start first.size 1) tt world it) λ header middle held.
+          let list = row.list header operands in
+          then _ _ (plain_is_simple (load list.start list.size 1) tt middle held)
+            λ bytes later solo.
+              shared (required (row.footprint header bytes operands)) _ _ λ footprint _.
+                then _ _ (send_is_simple junk footprint.sent later solo) λ sent _ last.
+                  shared (require (row.accepts sent)) _ _ λ _ _. both_done _ _ (refl, (refl, last))

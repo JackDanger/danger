@@ -1,0 +1,494 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `madvise` waits for the thread's stores to land, then discards some or all of the pages.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, Provides, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Stay, Wp, at_return
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Advise use provides_advice
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Discarded use
+    Refills, ends_discard, entry_behind, may_discard, starts_to_discard
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use after_unmapping, by_cases, contains_is
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Movable use
+    fixes_none, in_reach_is_own, still_movable, still_plain
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Opened use opens_within
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Steps use
+    changes_space, has_claimed, new_task, no_change, same_pages, same_tasks, wp_checked
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Unmap use
+    InBounds, PassesChecks, has_a_page, is_part, no_common_page, part, passes_checks, region
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    assigned_own, own_task, wp_bind, wp_chance, wp_demand, wp_fail_if, wp_get, wp_get_modify,
+    wp_modify, wp_pure, wp_request, wp_same, wp_weaken, wp_when
+from Rattle.linux.specs.Lemmas.Follows.Scene use Scene, Sees, Setup, allocator_of
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    IsLayout, IsPlainPage, growth_of, layout_of, layout_with
+from Rattle.linux.specs.Lemmas.Services use by_its_number, register, which_advice
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use discards, whole_pages
+from RattleThreads.Machine use
+    Phase, answered, by_kernel, entered, has_discarded, in_kernel, starts_discard, working
+from RattleThreads.Runs use stays, then_steps
+from X86.Base.Bits use toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+use X86.Base.Table
+from X86.Init use ◌#◌
+from X86.State.Regs use rax, rdi, rdx, rsi
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Errno use EINVAL
+from X86User.Abi.Flags use MADV_DONTNEED
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Choose use choose
+from X86User.Linux.Interface use KernelChoice
+from X86User.Linux.Mm.FileMap use MmState-stillMapsIn
+from X86User.Linux.Mm.Madvise use
+    MmState-discardable, PageTest, madvise, madviseDontneed, never, startDiscard, untilLocked,
+    untilRefused
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use findFrom, misaligned
+from X86User.Linux.Mm.Pages use endDiscard, failAtHole, onPages, spareVdso
+from X86User.Linux.Mm.Remapping use changingSpace
+from X86User.Linux.Monad use
+    M, demand, drain, failIf, forM, getMm, getModifyMm, modifyMm, negErrno, returnZero, syscallArgs,
+    void
+from X86User.Linux.State use FileMap, MmState, PageRange, Scope-alone, State, SyscallArgs, onMm
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use get
+from X86User.Machine.KernelProg use KernelReq, ◌>>=◌, ◌>>◌
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+found_between : (test : ℕ → Bool) (left page : ℕ)
+    → (page ≤ findFrom test page left) × (findFrom test page left ≤ page + left)
+unfolding findFrom
+found_between _ zero _ = (omega, omega)
+found_between test (suc left) page = grind_qf (found_between test left (page + 1))
+
+none_left :
+    (test : FileMap → Bool) (files : List FileMap) → files ≡ [] → List.filter test files ≡ []
+none_left _ _ empty = rw empty
+
+abbrev IsPiece : (piece whole : PageRange) → Type 0
+IsPiece piece whole =
+    0 < piece.count
+    × whole.first ≤ piece.first
+    × piece.first + piece.count ≤ whole.first + whole.count
+
+is_piece : (whole : PageRange) (first last : ℕ → Bool) (other : ℕ)
+    → let stop = min other (PageRange.find whole last) in
+      PageRange.find whole first <ᵇ stop ≡ true
+      → IsPiece (PageRange.span (PageRange.find whole first) stop) whole
+unfolding PageRange.find
+is_piece whole first last _ is_before = grind_qf only (is_before,
+    found_between first whole.count whole.first, found_between last whole.count whole.first)
+
+piece_is_valid : (piece whole : PageRange)
+    → IsPiece piece whole
+    → 0 < whole.first × whole.first + whole.count < 2 ^ 35
+    → PageRange.valid piece ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+piece_is_valid _ _ within bounds = grind_qf only (within, bounds)
+
+mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 0 < toNat size)
+    (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers) (cause : SyscallArgs) where
+  abbrev pages : PageRange
+  pages = part start size is_aligned is_positive
+
+  abbrev within : (address : ℕ) → Bool
+  within = in_range (whole_pages (region start size is_aligned is_positive))
+
+  abbrev at_phase : Phase → (is_drained : Bool) → Stay setup
+  at_phase phase is_drained =
+      record (entering setup id
+        (in_kernel registers (discards (region start size is_aligned is_positive)) phase)) {
+          local.is_drained = is_drained;
+        }
+
+  abbrev Gives : U64 → Stay setup → Type 0
+  Gives = HasResult slot registers (discards (region start size is_aligned is_positive))
+
+  abbrev Fails : (code : ℕ) → Stay setup → Type 0
+  Fails code = Gives (negErrno code)
+
+  first_is_within : (page : ℕ) → PageRange.contains pages page ≡ true → within (page * 4096) ≡ true
+  first_is_within page inside =
+      is_part start size is_aligned is_positive (page * 4096)
+      ∙ ap (PageRange.contains pages) omega
+      ∙ inside
+
+  -- ## As it enters
+
+  mod _ (is_drained : Bool) {now : Scene setup}
+      (sees : Sees slot (at_phase entered is_drained).local now) where
+    is_usable : (address : ℕ)
+        → within address ≡ true
+        → now.process.mapped address && not (in_range now.process.main_stack address) ≡ true
+    is_usable address = (sees.sound id).discarding registers _ address (own_task sees refl)
+
+    claimed : now.process.has_stack ≡ true
+    claimed = has_claimed (at_phase entered is_drained) sees refl refl
+
+    is_plain_at :
+        (address : ℕ) → within address ≡ true → IsPlainPage (layout_of now.kernel) (address / 4096)
+    is_plain_at address inside =
+        let usable = is_usable address inside in
+        let layout = sees.scene.layout in
+        let (entry, found, writable, unguarded, frame) =
+          entry_behind _ (layout.rights AccessKind.write address (grind_qf only usable)) in
+        record {
+          entry = entry;
+          is_there = found;
+          is_writable = writable;
+          has_no_guard = unguarded;
+          is_loose = rw frame (sees.scene.movable.each address (grind_qf only (usable, claimed)),
+              omega only
+                ((layout.present address (grind_qf only usable)).0.2, layout.spare_is_early));
+        }
+
+    is_plain :
+        (page : ℕ) → PageRange.contains pages page ≡ true → IsPlainPage (layout_of now.kernel) page
+    is_plain page inside =
+        subst (IsPlainPage (layout_of now.kernel)) omega
+          (is_plain_at (page * 4096) (first_is_within page inside))
+
+    in_bounds : InBounds start size is_aligned is_positive
+    in_bounds =
+        let some_page = has_a_page start size is_aligned is_positive in
+        let low = λ (page : ℕ) (inside : PageRange.contains pages page ≡ true).
+          sees.scene.layout.is_low page (ap is_some (is_plain page inside).is_there) in
+        ((low pages.first (grind_qf only (contains_is pages pages.first, some_page))).0,
+          omega (some_page,
+            (low (pages.first + pages.count - 1)
+              (grind_qf only (contains_is pages (pages.first + pages.count - 1), some_page))).1))
+
+    is_outside : PageRange.disjoint pages now.kernel.vdso ≡ true
+    is_outside = no_common_page pages now.kernel.vdso λ page inside.
+        let it = is_plain page inside in
+        grind_qf only (sees.scene.layout.has_vdso.has_pages page, it.is_there, it.is_writable)
+
+  -- The pages go out of use, though Linux hasn't touched them yet.
+  gives_up : {now : Scene setup}
+      → Sees slot (at_phase entered true).local now
+      → Becomes slot (at_phase entered true) now now.kernel now.events (at_phase working true).local
+  gives_up {now} sees =
+      let stay = at_phase entered true in
+      let task = (at_phase working true).local.task in
+      let own = λ (address : ℕ) (inside : within address ≡ true).
+        (in_reach_is_own sees.scene.layout sees.scene.leaving address
+          (grind_qf only (is_usable true sees address inside))).0 in
+      changes_space stay sees now.kernel.mm
+        (record (no_change now) {
+          tasks = assigned now.process.tasks id task;
+          mapped = λ address. not (within address) && now.process.mapped address;
+          leaving = λ address. within address || now.process.leaving address;
+          stable = λ other address. not (within address) && now.process.stable other address;
+        })
+        task none
+        (then_steps id sees.scene.is_running
+          (by_kernel (own_task sees refl) (starts_discard (sees.knows.drained refl))) stays)
+        (new_task stay sees task refl refl refl refl) (inl (assigned_own now.process.tasks id task))
+        (refl, refl, refl) (λ _ _ _ found. inl found) (λ _ _ never. absurd (false≢true never)) refl
+        (record {
+          is_layout =
+              after_unmapping sees.scene.layout {part = pages} {entry = Table.get now.kernel.pages}
+                (record { same_vdso = refl; pages = λ _. grind_qf only; exact = λ _ _. refl }) omega
+                within (is_part start size is_aligned is_positive) own (λ _ it. it)
+                (claimed true sees);
+          movable =
+              still_movable sees.scene.layout sees.scene.movable now.reserved.holder _
+                (fixes_none (refl, refl) omega) (λ _ found. grind_qf only found) λ _ held. held;
+          leaving = record {
+            each = λ address left.
+                by_cases (within address)
+                  (λ inside. (grind_qf only (inside, (own address inside).0),
+                    (own address inside).2, claimed true sees,
+                    is_plain_at true sees address inside))
+                  λ outside.
+                    let was = sees.scene.leaving.each address (grind_qf only (left, outside)) in
+                    (grind_qf only was.0, was.1, was.2, was.3);
+          };
+          keeps_memory = record {
+            same_bytes = λ _ _. refl;
+            same_frames = λ _ _ _. refl;
+            new_pages = λ _ off on. absurd (grind_qf only (off, on));
+            fewer_spare = λ _ it. it;
+            less_stable = λ _ _ found. grind_qf only found;
+          };
+          keeps_stable = λ _ _ is_stable found. grind_qf only (is_stable, found);
+          keeps_holders = λ _ _ _ it. it;
+        })
+        tt sees.scene.ledger
+
+  -- ## While it works
+
+  abbrev busy : Stay setup
+  busy = at_phase working true
+
+  -- The middle machine answers as the thread returns.
+  gives_after : (word : U64) → Gives word busy
+  gives_after word =
+      let task = (at_phase (answered (from_bits i64 (toNat word))) true).local.task in
+      (refl,
+        inr (refl,
+          λ now sees. (_,
+            changes_space (at_return busy) sees now.kernel.mm
+              (record (no_change now) { tasks = assigned now.process.tasks id task }) task none
+              (then_steps id sees.scene.is_running
+                (by_kernel (own_task sees refl) (has_discarded _)) stays)
+              (new_task (at_return busy) sees task refl refl refl refl)
+              (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+              (λ _ _ _ found. inl found) (λ never. absurd (true≢false never)) refl
+              (same_pages (at_return busy) sees refl λ _. refl) tt sees.scene.ledger,
+            (refl, refl))))
+
+  mod _ (piece : PageRange) (is_in : IsPiece piece pages) where
+    mod _ {now : Scene setup} (sees : Sees slot busy.local now) where
+      is_within :
+          (address : ℕ) → PageRange.contains piece (address / 4096) ≡ true → within address ≡ true
+      is_within address inside =
+          is_part start size is_aligned is_positive address
+          ∙ grind_qf only (inside, is_in, contains_is piece (address / 4096),
+              contains_is pages (address / 4096))
+
+      is_leaving : (address : ℕ)
+          → PageRange.contains piece (address / 4096) ≡ true
+          → now.process.leaving address ≡ true
+      is_leaving address inside =
+          (sees.sound id).still_leaving registers _ address (own_task sees refl)
+            (is_within address inside)
+
+      piece_is_plain : (page : ℕ)
+          → PageRange.contains piece page ≡ true
+          → IsPlainPage (layout_of now.kernel) page
+      piece_is_plain page inside =
+          let same : page * 4096 / 4096 ≡ page = omega in
+          subst (IsPlainPage (layout_of now.kernel)) same
+            (sees.scene.leaving.each (page * 4096) (is_leaving (page * 4096) (rw same inside))).3
+
+      refills : (mm : MmState)
+          → Refills now.kernel.vdsoMap piece now.kernel.mm mm
+          → Becomes slot busy now (record now.kernel { mm = mm }) now.events busy.local
+      refills mm it =
+          let in_piece = λ (address : ℕ). PageRange.contains piece (address / 4096) in
+          let fixes = fixes_none it.same_fixed it.no_fewer in
+          let same : (λ (address : ℕ). not (in_piece address) && now.process.mapped address)
+              ≡ now.process.mapped =
+            fun_ext λ address. grind_qf only (is_leaving address,
+              λ (left : now.process.leaving address ≡ true).
+                (sees.scene.leaving.each address left).0) in
+          changes_space busy sees mm (no_change now) _ none stays (same_tasks busy sees)
+            sees.knows.task (refl, refl, refl)
+            (opens_within setup.loading (layout_of now.kernel) (layout_with now.kernel.vdsoMap mm)
+              (PageRange.contains piece)
+              (λ page outside. inl (grind_qf only (outside, it.rewrites.pages page)))
+              (λ address inside.
+                (grind_qf only (sees.scene.leaving.each address (is_leaving address inside)).0,
+                  is_within address inside))
+              λ page inside.
+                let plain = it.are_plain page inside in rw (plain.is_there, plain.is_writable))
+            (λ _ _ it. it) it.same_rest.0
+            (record {
+              is_layout =
+                  subst
+                    (λ mapped.
+                      IsLayout setup.loading (layout_with now.kernel.vdsoMap mm) now.reserved mapped
+                        now.process.has_stack (growth_of mm))
+                    same
+                    (after_unmapping sees.scene.layout it.rewrites it.no_fewer in_piece (λ _. refl)
+                      (λ address inside.
+                        (in_reach_is_own sees.scene.layout sees.scene.leaving address
+                          (grind_qf only (is_leaving address inside))).0)
+                      it.none_new (has_claimed busy sees refl refl));
+              movable =
+                  still_movable sees.scene.layout sees.scene.movable now.reserved.holder _ fixes
+                    (λ _ found. grind_qf only found) λ _ held. held;
+              leaving = record {
+                each = λ address left.
+                    let was = sees.scene.leaving.each address left in
+                    (was.0, was.1, was.2,
+                      by_cases (in_piece address) (it.are_plain _) λ outside.
+                        still_plain _ fixes
+                          (grind_qf only (outside, it.rewrites.pages (address / 4096))) was.3);
+              };
+              keeps_memory = record {
+                same_bytes = λ _ _. refl;
+                same_frames = λ _ _ _. refl;
+                new_pages = λ _ off on. absurd (cc only (off, on));
+                fewer_spare = λ _ spare. spare;
+                less_stable = λ _ _ found. found;
+              };
+              keeps_stable = λ _ _ _ found. found;
+              keeps_holders = λ _ _ _ found. found;
+            })
+            tt (rw it.same_rest.1 sees.scene.ledger)
+
+    mod _ {Returns : Unit {0} → Stay setup → Type 0} (next : Returns tt busy) where
+      marks : Wp slot Returns Fails (modifyMm (startDiscard piece)) busy
+      unfolding modifyMm onMm
+      marks = wp_modify _ λ now sees. (_,
+          refills sees _ (
+            starts_to_discard now.kernel.vdsoMap piece now.kernel.mm (piece_is_plain sees)
+              (sees.scene.plain.8, sees.scene.plain.2) is_in.0 sees.scene.movable.stack_is_fixed
+              sees.scene.movable.are_early),
+          next)
+
+      settles :
+          Wp slot Returns Fails
+            (do demand (MmState-discardable (← getModifyMm (endDiscard piece)) piece))
+            busy
+      unfolding getModifyMm onMm
+      settles = wp_bind _ _ (
+          wp_bind _ _ (
+            wp_get_modify _ λ now sees. (_,
+              refills sees _
+                (ends_discard now.kernel.vdsoMap piece now.kernel.mm (piece_is_plain sees)),
+              wp_pure (
+                wp_demand _
+                  (may_discard now.kernel.vdsoMap piece now.kernel.mm (piece_is_plain sees)
+                    sees.scene.plain.8)
+                  next))))
+
+  mod _ {Returns : Unit {0} → Stay setup → Type 0} (next : Returns tt busy) where
+    passes_holes : (mm : MmState) → Wp slot Returns Fails (failAtHole mm pages pages) busy
+    unfolding failAtHole
+    passes_holes _ =
+        wp_when _ _
+          (λ _. wp_bind _ _ (wp_chance _ λ _. wp_fail_if _ _ (λ _. gives_after _) λ _. next))
+          λ _. next
+
+    walks : (may : PageTest) (body : PageRange → M (Unit {0}))
+        → InBounds start size is_aligned is_positive
+        → ((Then : Unit {0} → Stay setup → Type 0) (piece : PageRange)
+            → IsPiece piece pages
+            → Then tt busy
+            → Wp slot Then Fails (body piece) busy)
+        → Wp slot Returns Fails (untilRefused may never body pages) (at_phase entered true)
+    unfolding untilRefused getMm choose get
+    walks _ _ bounds each = wp_bind _ _ (
+        wp_bind _ _ (
+          wp_get_modify _ λ now sees. (_, gives_up sees,
+            wp_pure (
+              wp_bind _ _ (
+                wp_request (KernelReq.choose (KernelChoice.upTo _)) λ _ _.
+                  let rest =
+                    wp_bind _ _
+                      (wp_fail_if _ _ (λ _. gives_after _) λ _. passes_holes now.kernel.mm) in
+                  wp_bind _ _ (
+                    wp_when _ _
+                      (λ is_before.
+                        let piece = is_piece pages _ _ _ is_before in
+                        wp_bind _ _
+                          (wp_demand _ (piece_is_valid _ pages piece bounds) (each _ _ piece rest)))
+                      λ _. rest))))))
+
+    discards_pages : Wp slot Returns Fails (madviseDontneed false pages) (at_phase entered false)
+    unfolding madviseDontneed untilLocked spareVdso getMm drain void forM
+    discards_pages = wp_bind _ _ (
+        wp_bind _ _ (
+          wp_get λ _ first. wp_demand _ (is_outside false first) (
+            wp_bind _ _ (
+              wp_bind _ _ (
+                wp_get λ now sees. wp_pure (
+                  rw (none_left (MmState-stillMapsIn now.kernel.mm pages) _ sees.scene.plain.2) (
+                    wp_bind _ _ (
+                      wp_demand _
+                        (may_discard now.kernel.vdsoMap pages now.kernel.mm (is_plain false sees)
+                          sees.scene.plain.8)
+                        (wp_bind _ _ (
+                          wp_request KernelReq.drain (
+                            wp_bind _ _ (
+                              wp_chance _ λ _.
+                                walks _ _ (in_bounds false sees) λ _ piece is_in rest. wp_bind _ _ (
+                                  marks piece is_in (
+                                    wp_bind _ _ (
+                                      wp_pure (
+                                        wp_bind _ _ (
+                                          marks piece is_in
+                                            (settles piece is_in rest))))))))))))))))))
+
+  abbrev advice : M (Unit {0})
+  advice = do failIf (misaligned start) EINVAL; onPages start size (madviseDontneed false)
+
+  is_advice : (kind : U64)
+      → toNat kind ≡ 4
+      → madvise (allocator_of setup) cause slot start size kind ≡ advice
+  is_advice kind is_known =
+      let same : madvise (allocator_of setup) cause slot start size (MADV_DONTNEED # 64) ≡ advice =
+        unfold x86_user-specs-Proofs-Unfold-all in refl in
+      ap (madvise (allocator_of setup) cause slot start size)
+        (BitVec.ext kind (MADV_DONTNEED # 64) unfold BitVec.toNat BitVec.ofNat in is_known)
+      ∙ same
+
+  passes : {now : Scene setup}
+      → Sees slot (at_phase entered false).local now
+      → PassesChecks start size is_aligned is_positive
+  passes sees = passes_checks start size is_aligned is_positive (in_bounds false sees)
+
+  never_fails : (word : U64)
+      → ¬ (PassesChecks start size is_aligned is_positive)
+      → Gives word (at_phase entered false)
+  never_fails _ never = (refl, inr (refl, λ _ sees. absurd (never (passes sees))))
+
+  follows_advice : Wp slot (λ (_ : Unit {0}). Gives (0 # 64)) Fails advice (at_phase entered false)
+  unfolding onPages
+  follows_advice = wp_bind _ _ (
+      wp_fail_if _ _ (λ fails. never_fails _ λ it. grind_qf only (fails, it.on_boundary))
+        λ _. wp_bind _ _ (
+          wp_fail_if _ _
+            (λ fails. never_fails _ λ it. grind_qf only (fails, it.on_boundary, it.does_not_wrap))
+            λ _. wp_bind _ _ (
+              wp_get λ now sees. rw ((passes sees).is_inside now.kernel) (
+                wp_bind _ _ (
+                  wp_when _ _
+                    (λ _. discards_pages (wp_fail_if _ _ (λ _. gives_after _) λ _. gives_after _))
+                    λ never.
+                      absurd
+                        (grind_qf only (never, has_a_page start size is_aligned is_positive)))))))
+
+  discards_in_space : (kind : U64)
+      → toNat kind ≡ 4
+      → Wp slot Gives Fails
+          (changingSpace (returnZero (madvise (allocator_of setup) cause slot start size kind)))
+          (at_phase entered false)
+  unfolding changingSpace returnZero
+  discards_in_space kind is_known = wp_checked _ _ (
+      wp_bind _ _ (
+        wp_weaken (wp_same advice (is_advice kind is_known) follows_advice)
+          (λ _ _ holds. wp_pure holds) λ _ _ holds. holds))
+
+pub provides_madvise : (setup : Setup) → Provides setup Sysno.madvise
+unfolding doSyscall syscallArgs
+provides_madvise setup slot id registers context service is_context is_number is_service _ =
+    let value = register registers in
+    let number : value rax ≡ 28 = is_number ∙ unfold x86_user-specs-Proofs-Unfold-all in refl in
+    let start = ap toNat (is_context.same_gpr rdi cc cc) in
+    let size = ap toNat (is_context.same_gpr rsi cc cc) in
+    let kind = ap toNat (is_context.same_gpr rdx cc cc) in
+    elim (which_advice value service (by_its_number registers 28 service number is_service)) [
+      | inr advice ↦ provides_advice setup slot id registers context service is_context advice
+      | inl (is_four, fit, same) ↦
+          subst
+            (λ it.
+              Wp slot (HasResult slot registers it)
+                (λ code. HasResult slot registers it (negErrno code))
+                (doSyscall (allocator_of setup) Scope-alone slot context Sysno.madvise)
+                (entering setup id (in_kernel registers it entered)))
+            (ap₂ (λ a b. discards (range a b)) start size ∙ same)
+            (discards_in_space (Table.get context.gpr rdi) (Table.get context.gpr rsi)
+              (grind_qf only (fit, start)) (grind_qf only (fit, size)) setup slot id registers
+              (record { call = Sysno.madvise; args = syscallArgs context })
+              (Table.get context.gpr rdx) (kind ∙ is_four))
+    ]

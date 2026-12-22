@@ -1,0 +1,579 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each statement says of the levels in its types.
+
+use crate::reading::{Action, Callee, Layer, Operand, Source, Target};
+use crate::relating::Relating;
+use crate::solution::{Call, Tree, Unsolved};
+use base::ItemId;
+use body::{CalleeId, Coroutine, Place, Point, Step, Variable};
+use statements::{Arguments, Form, Region, Shape, Value};
+use types::{BoundRef, FunctionRef, Head, ItemRef, KindRef, LangItem, Ty, TypeRef};
+
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Walk<'s, 'a> {
+    it: Relating<'s, 'a>,
+    variables: Vec<Option<Value<'a>>>,
+    places: Vec<Option<Value<'a>>>,
+    result: Option<Value<'a>>,
+    /// Each `dyn` that a call opens, with the parameter that stands for its hidden type.
+    opened: Vec<(Value<'a>, Value<'a>)>,
+}
+
+impl<'s, 'a> Walk<'s, 'a> {
+    pub(crate) fn new(it: Relating<'s, 'a>) -> Self {
+        Walk {
+            it,
+            variables: Vec::new(),
+            places: Vec::new(),
+            result: None,
+            opened: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_solution(self) -> Unsolved {
+        let Walk { it, .. } = self;
+        let Relating { solution, .. } = it;
+        solution
+    }
+
+    /// `item` has the body.
+    pub(crate) fn run(&mut self, item: ItemRef<'a>, coroutine: Option<&Coroutine>) {
+        let body = self.it.body;
+        self.open_objects();
+        for ty in &body.variables {
+            let (value, tree) = self.it.fresh(*ty);
+            self.variables.push(value);
+            self.it.solution.variables.push(tree);
+        }
+        let (result, tree) = self.it.fresh(body.result);
+        (self.result, self.it.solution.result) = (result, tree);
+        self.fit_header(item);
+
+        if let Some(coroutine) = coroutine {
+            let (value, tree) = self.it.fresh(coroutine.poll());
+            self.it.solution.poll = tree;
+            self.equate(&part(&value, 0), &self.result.clone());
+            for (ty, variables) in coroutine.shared() {
+                self.share(*ty, variables);
+            }
+        }
+
+        self.find_places();
+        for _ in 0..body.point_count {
+            self.it.solution.witnesses.push(Tree::BARE);
+        }
+        for _ in &body.callees {
+            self.it.solution.calls.push(Call {
+                levels: Vec::new(),
+                witness: Tree::BARE,
+                terms: Vec::new(),
+            });
+        }
+        for (point, span, action) in &body.actions {
+            self.it.origin = *span;
+            self.act(*point, action);
+        }
+    }
+
+    /// A returned `impl Trait`'s real witness meets the bound that is written.
+    pub(crate) fn keep_promise(&mut self, bound: BoundRef<'a>, real: TypeRef<'a>) {
+        let own = self.it.own.clone();
+        if let Some(witness) = self.evaluate(real, &own)
+            && let Ok(wanted) = self.it.terms.scope.evaluate_bound(bound, &own)
+        {
+            self.require_all(&witness);
+            self.it.show(&witness, &wanted);
+            self.it.meet(None, bound, &own, &witness);
+        }
+    }
+
+    /// Their hidden types and witnesses are the body's last parameters.
+    fn open_objects(&mut self) {
+        loop {
+            let next = self.it.own.values.len();
+            let Some(object) = self.object_opened_as(next) else {
+                return;
+            };
+            let Some(object) = self.it.fresh(object).0 else {
+                return;
+            };
+            if self.it.terms.open(&object, false).is_err() {
+                return;
+            }
+
+            self.it.own = self.it.terms.scope.own();
+            if let Ok(hidden) = self.it.own.value(next) {
+                self.opened.push((hidden, object));
+            }
+        }
+    }
+
+    fn object_opened_as(&self, parameter: usize) -> Option<Ty> {
+        let (items, body) = (self.it.terms.scope.items(), self.it.body);
+        for callee in &body.callees {
+            if let (Target::Function(id), &[hidden, object]) = (
+                callee.target,
+                callee.terms.as_slice(),
+            )
+                && opens(items.find(id)?)
+                && let Head::Parameter(index) = Layer::of(items, body.table(), hidden)?.head.get()
+                && index as usize == parameter
+            {
+                return Some(object);
+            }
+        }
+        None
+    }
+
+    /// The type has each of theirs among its parts, at the levels of the first variable that has it.
+    fn share(&mut self, ty: Ty, variables: &[Variable]) {
+        let (body, (value, tree)) = (self.it.body, self.it.fresh(ty));
+        self.it.solution.shared.push(tree);
+
+        let mut pending = vec![(ty, value)];
+        while let Some((ty, value)) = pending.pop() {
+            let first = variables
+                .iter()
+                .find(|it| body.variables.get(it.index() as usize) == Some(&ty));
+            if let Some(variable) = first {
+                self.equate(&value, &self.variable(*variable));
+            } else if let Some(layer) = Layer::of(self.it.terms.scope.items(), body.table(), ty) {
+                for (index, inner) in layer.children.iter().enumerate() {
+                    pending.push((*inner, part(&value, index)));
+                }
+            }
+        }
+    }
+
+    /// An `async fn`'s body returns its future's output.
+    fn fit_header(&mut self, item: ItemRef<'a>) {
+        let own = self.it.own.clone();
+        let output = match item.kind() {
+            KindRef::Function(function) => {
+                for (index, ty) in function.signature().parameters().enumerate() {
+                    let declared = self.evaluate(ty, &own);
+                    self.equate(&declared, &at(&self.variables, index));
+                }
+                match function.future() {
+                    Some(future) => output_of(future.polls.bound.ty),
+                    None => Some(function.signature().output),
+                }
+            }
+            _ => type_of(item),
+        };
+        if let Some(output) = output {
+            let declared = self.evaluate(output, &own);
+            self.equate(&declared, &self.result.clone());
+        }
+    }
+
+    /// For a value from a header with unknowns, what `fresh` asks of a body's.
+    fn require_all(&mut self, value: &Value<'a>) {
+        let mut walk = value.within();
+        while let Some(part) = walk.next() {
+            self.it.require_bounds_of(part);
+        }
+    }
+
+    fn find_places(&mut self) {
+        let body = self.it.body;
+        for place in &body.places {
+            let Some((parent, step)) = place.from else {
+                self.places.push(self.variable(place.root));
+                let tree = self.it.solution.variable(place.root);
+                self.it.solution.places.push(tree);
+                continue;
+            };
+
+            let (value, tree) = self.it.fresh(place.ty);
+            if self.it.has_levels(place.ty) {
+                let whole = self.place(parent);
+                let found = match step {
+                    Step::Field(index) => self.field(&whole, 0, index),
+                    Step::Payload { variant, index } => self.field(&whole, variant, index),
+                    Step::Deref | Step::Element(_) => part(&whole, 0),
+                };
+                self.equate(&found, &value);
+            }
+            self.places.push(value);
+            self.it.solution.places.push(tree);
+        }
+    }
+
+    // Values
+
+    fn variable(&self, variable: Variable) -> Option<Value<'a>> {
+        at(&self.variables, variable.index() as usize)
+    }
+
+    fn operand(&self, operand: Operand) -> Option<Value<'a>> {
+        self.variable(operand?)
+    }
+
+    fn place(&self, place: Place) -> Option<Value<'a>> {
+        at(&self.places, place.index() as usize)
+    }
+
+    fn field(&mut self, whole: &Option<Value<'a>>, variant: u32, index: u32) -> Option<Value<'a>> {
+        let value = whole.as_ref()?;
+        let Some(data) = value.as_data() else {
+            let is_array = matches!(value.form(), Form::Array(..));
+            return part(whole, if is_array { 0 } else { index as usize });
+        };
+
+        let declared = *data
+            .variants()
+            .get(variant as usize)?
+            .1
+            .get(index as usize)?;
+        self.evaluate(declared, &value.arguments())
+    }
+
+    fn evaluate(&mut self, ty: TypeRef<'a>, at: &Arguments<'a>) -> Option<Value<'a>> {
+        self.it.evaluated(ty, at)
+    }
+
+    fn evaluate_any(&mut self, ty: Option<TypeRef<'a>>, at: &Arguments<'a>) -> Option<Value<'a>> {
+        self.evaluate(ty?, at)
+    }
+
+    /// For a witness of `Future`.
+    fn output_by(&mut self, witness: &Option<Value<'a>>) -> Option<Value<'a>> {
+        self.it.part_of(witness.as_ref()?, 1)
+    }
+
+    fn equate(&mut self, one: &Option<Value<'a>>, other: &Option<Value<'a>>) {
+        if let (Some(one), Some(other)) = (one, other) {
+            self.it.equate(one, other);
+        }
+    }
+
+    /// A witness that the function's code passes or calls.
+    fn witness(&mut self, ty: Ty) -> (Option<Value<'a>>, Tree) {
+        let (value, tree) = self.it.fresh(ty);
+        if let Some(value) = &value {
+            self.it.note_impls(value);
+        }
+        (value, tree)
+    }
+
+    fn witness_at(&mut self, point: Point, ty: Ty) -> Option<Value<'a>> {
+        let (value, tree) = self.witness(ty);
+        if let Some(slot) = self.it.solution.witnesses.get_mut(point.index() as usize) {
+            *slot = tree;
+        }
+        value
+    }
+
+    fn show_for(&mut self, witness: &Option<Value<'a>>, subject: Option<Value<'a>>) {
+        if let (Some(witness), Some(subject)) = (witness, subject) {
+            let mut wanted = Arguments::none();
+            wanted.values.push(subject);
+            self.it.show(witness, &wanted);
+        }
+    }
+
+    // Statements
+
+    fn act(&mut self, point: Point, action: &Action) {
+        match action {
+            Action::Assign(variable, source) => self.assign(point, *variable, source),
+            Action::Call(variable, callee, operands) => {
+                let receiver = operands.first().and_then(|it| self.operand(*it));
+                let mut given = vec![self.variable(*variable)];
+                for operand in operands {
+                    given.push(self.operand(*operand));
+                }
+                let relates = given.iter().flatten().any(|it| has_levels(it));
+                let signature = self.signature(*callee, receiver, relates);
+                for (wanted, given) in signature.iter().zip(given.iter()) {
+                    self.equate(wanted, given);
+                }
+            }
+            Action::Change(place, value, witness) => {
+                self.equate(&self.place(*place), &self.operand(*value));
+                if let Some(witness) = witness {
+                    let witness = self.witness_at(point, *witness);
+                    self.show_for(&witness, self.place(*place));
+                }
+            }
+            Action::Return(value) => self.equate(&self.operand(*value), &self.result.clone()),
+            Action::Await(it) => {
+                let witness = self.witness_at(point, it.witness);
+                self.show_for(&witness, self.variable(it.future));
+                let output = self.output_by(&witness);
+                self.equate(&output, &self.variable(it.destination));
+                self.equate(&output, &part(&self.variable(it.polled), 0));
+            }
+            Action::Ascribe(place, ty) => {
+                if self.it.has_levels(*ty) {
+                    let written = self.it.fresh(*ty).0;
+                    self.equate(&written, &self.place(*place));
+                }
+            }
+        }
+    }
+
+    fn assign(&mut self, point: Point, variable: Variable, source: &Source) {
+        let target = self.variable(variable);
+        match source {
+            Source::Operand(it) => self.equate(&target, &self.operand(*it)),
+            Source::Place(place) => self.equate(&target, &self.place(*place)),
+            Source::Pointer(place) => self.equate(&part(&target, 0), &self.place(*place)),
+            Source::Static(id) => {
+                let declared = self.type_of_static(*id);
+                self.equate(&part(&target, 0), &declared);
+            }
+            Source::Cast(it) => self.cast(&self.operand(*it), &target),
+            Source::Construct(variant, fields) => {
+                for (index, given) in fields.iter().enumerate() {
+                    if let Some(given) = self.operand(*given)
+                        && has_levels(&given)
+                    {
+                        let wanted = self.field(&target, *variant, base::checked::to_u32(index));
+                        self.equate(&wanted, &Some(given));
+                    }
+                }
+            }
+            Source::Repeat(it) => self.equate(&part(&target, 0), &self.operand(*it)),
+            Source::ToSlice(it) => {
+                let array = part(&self.operand(*it), 0);
+                self.equate(&part(&target, 0), &part(&array, 0));
+            }
+            Source::Reborrow(place) => {
+                self.equate(&part(&target, 0), &part(&self.place(*place), 0))
+            }
+            Source::ToTable(witness) => {
+                let witness = self.witness_at(point, *witness);
+                self.fill_table(&target, &witness);
+            }
+            Source::ToPointer(callee) => {
+                for (index, given) in self.signature(*callee, None, true).iter().enumerate() {
+                    self.equate(given, &part(&target, index));
+                }
+            }
+        }
+    }
+
+    fn type_of_static(&mut self, id: ItemId) -> Option<Value<'a>> {
+        let declared = type_of(self.it.terms.scope.items().find(id)?)?;
+        self.evaluate(declared, &Arguments::none())
+    }
+
+    /// One between function types, or between pointers to one type, keeps the levels.
+    fn cast(&mut self, from: &Option<Value<'a>>, to: &Option<Value<'a>>) {
+        let (source, target) = (part(from, 0), part(to, 0));
+        if let (Some(source), Some(target)) = (&source, &target)
+            && is_pointer(from)
+            && is_pointer(to)
+        {
+            if source.is_same_shape(target) {
+                self.it.equate(source, target);
+            }
+        } else {
+            self.equate(from, to);
+        }
+    }
+
+    fn fill_table(&mut self, table: &Option<Value<'a>>, witness: &Option<Value<'a>>) {
+        let (Some(hidden), Some(object), Some(witness)) = (part(table, 0), part(table, 1), witness)
+        else {
+            return;
+        };
+        let mut witnesses = vec![witness.clone()];
+        if matches!(witness.shape(), Shape::Built(Head::DynTable)) {
+            witnesses = statements::take_from(&mut witness.arguments().values, 1);
+        }
+
+        for bound in object.others() {
+            for witness in &witnesses {
+                if let Some((wanted, _)) = bound.as_bound()
+                    && let Some((of, _)) = self.it.shown_by(witness)
+                    && of.id() == wanted.id()
+                {
+                    self.it.meet_object(witness, &hidden, bound);
+                }
+            }
+        }
+    }
+
+    // Calls
+
+    /// The callee's result, and then its parameters, if they are wanted.
+    fn signature(
+        &mut self,
+        id: CalleeId,
+        receiver: Option<Value<'a>>,
+        is_wanted: bool,
+    ) -> Vec<Option<Value<'a>>> {
+        let body = self.it.body;
+        let Some(callee) = body.callees.get(id.index() as usize) else {
+            return Vec::new();
+        };
+        let (mut witness, mut tree) = (None, Tree::BARE);
+        if let Target::Method { witness: ty, .. } = callee.target {
+            (witness, tree) = self.witness(ty);
+        }
+
+        let (mut own, mut terms) = (Vec::new(), Vec::new());
+        for term in &callee.terms {
+            let (value, tree) = self.witness(*term);
+            own.extend(value);
+            terms.push(tree);
+        }
+
+        let (mut levels, mut parts) = (Vec::new(), Vec::new());
+        if let Target::Indirect(pointer) = callee.target {
+            let signature = self.variable(pointer).map(|it| it.arguments().values);
+            parts.extend(signature.unwrap_or(Vec::new()).into_iter().map(Some));
+        } else if let Some((item, mut at)) = self.item_called(callee, witness, receiver) {
+            if let [hidden, object] = own.as_slice()
+                && opens(item)
+                && let Some(opened) = self.opened.iter().find(|it| it.0.is(hidden))
+            {
+                self.it.equate(object, &opened.1);
+            }
+
+            let inherited = at.values.len();
+            at.values.extend_from_slice(&own);
+            at.regions
+                .resize(item.generics().lifetimes().len(), Region::Static);
+            levels = at.levels.clone();
+            if own.len() == terms.len() {
+                self.it.meet_bounds(item, &at, inherited);
+                if is_wanted {
+                    parts = self.types_of(item, &at);
+                }
+            }
+        }
+
+        if let Some(call) = self.it.solution.calls.get_mut(id.index() as usize) {
+            *call = Call {
+                levels,
+                witness: tree,
+                terms,
+            };
+        }
+        parts
+    }
+
+    /// With its levels, and for a method its trait's arguments.
+    fn item_called(
+        &mut self,
+        callee: &Callee,
+        witness: Option<Value<'a>>,
+        receiver: Option<Value<'a>>,
+    ) -> Option<(ItemRef<'a>, Arguments<'a>)> {
+        match callee.target {
+            Target::Function(id) => {
+                let (item, mut at) = (self.it.terms.scope.items().find(id)?, Arguments::none());
+                at.levels = self.levels_of_function(item, callee);
+                Some((item, at))
+            }
+            Target::Method { index, .. } => {
+                let (of, at) = self.it.shown_by(&witness?)?;
+                let written = self.it.written_or_unknown(&callee.levels, at.levels.len());
+                self.it.equate_levels(&written, &at.levels);
+                Some((method(&of.methods(), index)?, at))
+            }
+            Target::DynMethod { trait_id, index } => {
+                let object = part(&receiver, 0)?;
+                let bound = object.others().iter().find(
+                    |it| matches!(it.as_bound(), Some((of, _)) if of.id() == trait_id),
+                )?;
+
+                let mut at = Arguments::none();
+                at.values.push(object.clone());
+                for argument in bound.others() {
+                    if !matches!(argument.form(), Form::Binding(..)) {
+                        at.values.push(argument.clone());
+                    }
+                }
+                at.values.push(bound.clone());
+                at.levels = bound.levels().to_vec();
+                Some((method(&bound.as_bound()?.0.methods(), index)?, at))
+            }
+            Target::Indirect(_) => None,
+        }
+    }
+
+    /// One of the function's own items has its levels.
+    fn levels_of_function(&mut self, item: ItemRef<'a>, callee: &Callee) -> Vec<statements::Level> {
+        let levels = if self.it.shared.own.iter().any(|it| it.id() == item.id()) {
+            self.it.own.levels.clone()
+        } else {
+            let count = item.generics().levels().len();
+            self.it.written_or_unknown(&callee.levels, count)
+        };
+        if !levels.is_empty() {
+            self.it.note_use(item, &levels);
+            self.it.solution.instances.push((item.id(), levels.clone()));
+        }
+        levels
+    }
+
+    fn types_of(&mut self, item: ItemRef<'a>, at: &Arguments<'a>) -> Vec<Option<Value<'a>>> {
+        let mut types = Vec::new();
+        match item.kind() {
+            KindRef::Function(function) => {
+                for ty in function.ty().children() {
+                    types.push(self.evaluate(ty, at));
+                }
+            }
+            _ => types.push(self.evaluate_any(type_of(item), at)),
+        }
+        types
+    }
+}
+
+fn opens(item: ItemRef<'_>) -> bool {
+    matches!(
+        item.lang(),
+        Some(LangItem::OpenRef | LangItem::OpenMut | LangItem::OpenBox)
+    )
+}
+
+fn method<'a>(methods: &[FunctionRef<'a>], index: u32) -> Option<ItemRef<'a>> {
+    Some(methods.get(index as usize)?.item())
+}
+
+/// That of a constant, a static or a thread local.
+fn type_of<'a>(item: ItemRef<'a>) -> Option<TypeRef<'a>> {
+    match item.kind() {
+        KindRef::Const(ty) | KindRef::Static(ty) | KindRef::ThreadLocal(ty) => Some(ty),
+        _ => None,
+    }
+}
+
+/// The `T` of `Future<Output = T>`.
+fn output_of<'a>(bound: TypeRef<'a>) -> Option<TypeRef<'a>> {
+    bound.children().nth(1)?.only_child()
+}
+
+fn at<'a>(values: &[Option<Value<'a>>], index: usize) -> Option<Value<'a>> {
+    values.get(index)?.clone()
+}
+
+fn part<'a>(whole: &Option<Value<'a>>, index: usize) -> Option<Value<'a>> {
+    Some((*whole.as_ref()?.children().as_slice().get(index)?).clone())
+}
+
+fn is_pointer(value: &Option<Value<'_>>) -> bool {
+    matches!(
+        value.as_ref().map(|it| it.shape()),
+        Some(Shape::Built(Head::Pointer { .. } | Head::Reference(_)))
+    )
+}
+
+fn has_levels(value: &Value<'_>) -> bool {
+    let mut walk = value.within();
+    while let Some(part) = walk.next() {
+        if !part.levels().is_empty() {
+            return true;
+        }
+    }
+    false
+}

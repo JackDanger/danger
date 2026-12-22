@@ -1,0 +1,490 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Taking a field out of a struct, enum or array, and building one from its fields.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Images.Building use image_of_fields, in_field, in_tag, is_padding
+from Rattle.o3_rules.specs.Lemmas.Images.Parts use field_image
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use
+    constant_is_typed, found_or, is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Values.Putting use IsDue, Puts, puts_less, putting_rule
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Run, Scope, size_in, size_of, this, types
+from Rattle.o3_tracking.specs.Operands use AreCovered, image_of, operand_type
+pub from Rattle.o3_tracking.specs.Operands use operand_size
+from Rattle.o3_tracking.specs.Statements use DoesStatement
+from Rattle.x64_refinement.specs.Convention use type_size, word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use Shapes
+from Rattle.x64_refinement.specs.Internal.Shapes use AreSound, count_variants, field_at, tag_for
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use
+    field_has_layout, fields_do_not_overlap, tag_is_clear, tag_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use field_fits, has_variant
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Places.Wholes use aggregate_type, has_same_type
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, evaluate, read, scalar_value
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use Range, end_of, overlap
+from RattleLanguage.Options use is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Syntax use Local, Operand, Ty, assign, constant, construct, copy, extract
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_values, next_value, no_values, to_values
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+to_values-from_values : (values : Values) → to_values (from_values values) ≡ values
+to_values-from_values no_values = refl
+to_values-from_values (next_value first rest) = ap (next_value first) (to_values-from_values rest)
+
+-- ## What MIR gives
+
+mod _ (context : Context) (locals : Locals) where
+  abbrev pub IsField : Operand → (variant index : ℕ) → Value → Type 0
+  IsField source variant index value =
+      (ty : Concrete) × (fields : List Value) × (read context locals source
+        ≡ some (aggregate ty variant (to_values fields)))
+      × (get_elem? fields index ≡ some value)
+
+  abbrev pub GivesOnly : (IsGiven : Value → Type 0) → Option Action → Type 0
+  GivesOnly IsGiven action =
+      (action ≡ none) ⊎ ((value : Value) × (action ≡ gives value) × IsGiven value)
+
+  pub extracts : (source : Operand) (variant index : ℕ)
+      → GivesOnly
+          (IsField source variant index)
+          (evaluate context locals (extract source variant index))
+  extracts source variant index = by_whole _ refl
+    where
+      Goal : Type 0
+      Goal =
+          GivesOnly (IsField source variant index)
+            (evaluate context locals (extract source variant index))
+
+      is_variant : eqb variant variant ≡ true
+      is_variant = grind_qf
+
+      by_field : (ty : Concrete) (fields : Values) (field : Option Value)
+          → read context locals source ≡ some (aggregate ty variant fields)
+          → get_elem? (from_values fields) index ≡ field
+          → Goal
+      by_field _ _ none is_whole missing = inl (rw (is_whole, is_variant, missing) refl)
+      by_field ty fields (some value) is_whole found = inr (value,
+          rw (is_whole, is_variant, found) refl, (ty, from_values fields,
+          rw (to_values-from_values fields) is_whole, found))
+
+      by_whole : (found : Option Value) → read context locals source ≡ found → Goal
+      by_whole (some (aggregate ty own fields)) is_whole =
+          by_test (eqb own variant)
+            (λ same.
+              let is_own : own ≡ variant = grind_qf only same in
+              by_field ty fields _ (rw is_own at is_whole) refl)
+            λ differs. inl (rw (is_whole, differs) refl)
+      by_whole _ is_other = inl (rw is_other refl)
+
+  abbrev pub IsBuilt : (variant : ℕ) → List Operand → Value → Type 0
+  IsBuilt variant sources value =
+      (own : Concrete) × (fields : List Value) × (traverse (read context locals) sources
+        ≡ some fields)
+      × (aggregate own variant (to_values fields) ≡ value)
+
+  pub constructs : (ty : Ty) (variant : ℕ) (sources : List Operand)
+      → GivesOnly (IsBuilt variant sources) (evaluate context locals (construct ty variant sources))
+  constructs ty variant sources = by_parts _ _ refl refl
+    where
+      by_parts : (own : Option Concrete) (fields : Option (List Value))
+          → concrete context ty ≡ own
+          → traverse (read context locals) sources ≡ fields
+          → GivesOnly
+              (IsBuilt variant sources)
+              (evaluate context locals (construct ty variant sources))
+      by_parts none _ is_own _ = inl (rw is_own refl)
+      by_parts (some _) none is_own are_read = inl (rw (is_own, are_read) refl)
+      by_parts (some own) (some fields) is_own are_read =
+          inr (_, rw (is_own, are_read) refl, (own, fields, are_read, refl))
+
+  pub read_at : (sources : List Operand) (fields : List Value)
+      → traverse (read context locals) sources ≡ some fields
+      → (length fields ≡ length sources)
+        × ((index : ℕ) (source : Operand)
+            → get_elem? sources index ≡ some source
+            → (value : Value) × (get_elem? fields index ≡ some value)
+              × (read context locals source ≡ some value))
+  read_at [] fields found =
+      (ap length (sym (some-injective [] fields found)), λ _ _ never. absurd (cc only never))
+  read_at (first ∷ rest) fields found =
+      let (value, is_value, more) = bind_found (read context locals first) _ found in
+      let (values, are_values, same) = bind_found (traverse (read context locals) rest) _ more in
+      let (count, each) = read_at rest values are_values in
+      rw (← some-injective (value ∷ values) fields same) (ap suc count,
+        elim [
+          | zero ↦ λ source is_source.
+              (value, refl, rw (← some-injective first source is_source) is_value)
+          | suc index ↦ each index
+        ])
+
+has_no_fields :
+    (context : Context) (ty : Ty) (bits : ℕ) (own : Concrete) (variant : ℕ) (fields : List Value)
+    → context.declarations.target ≡ x86_64
+    → ¬ (scalar_value context ty bits ≡ some (aggregate own variant (to_values fields)))
+unfolding count_variants
+has_no_fields context ty bits own variant fields for_x86 found =
+    let is_typed = constant_is_typed context for_x86 ty bits _ found in
+    by_type own (aggregate_type context ty own variant _ is_typed) (
+      has_variant context.declarations for_x86 own variant fields
+        (is_well_typed context _ ty is_typed))
+  where
+    by_type : (it : Concrete)
+        → concrete context ty ≡ some it
+        → ¬ (variant < count_variants context.declarations it)
+    by_type (scalar _) _ counted = omega only counted
+    by_type (maybe_uninit_of _) _ counted = omega only counted
+    by_type _ is_it _ = cc only (rw is_it at found)
+
+pub is_local :
+    (context : Context) (locals : Locals) (source : Operand) (own : Concrete) (variant : ℕ)
+    (fields : List Value)
+    → context.declarations.target ≡ x86_64
+    → read context locals source ≡ some (aggregate own variant (to_values fields))
+    → (local : Local) × (source ≡ copy local)
+is_local _ _ (copy local) _ _ _ _ _ = (local, refl)
+is_local context _ (constant ty bits) own variant fields for_x86 found =
+    absurd (has_no_fields context ty bits own variant fields for_x86 found)
+
+-- ## Shapes
+
+mod _ {shapes : Shapes} {context : Context} {Describes : ShapeId → Concrete → Type 0}
+    (sound : AreSound shapes context Describes) where
+  describes_aggregate : (ty : Ty) (shape : ShapeId) (own : Concrete) (variant : ℕ) (fields : Values)
+      → shapes.shape ty ≡ some shape
+      → has_type context (aggregate own variant fields) ty ≡ true
+      → Describes shape own
+  describes_aggregate ty shape own variant fields has_shape is_typed =
+      let (other, is_other, describes) = sound.shape ty shape has_shape in
+      subst (Describes shape)
+        (some-injective other own
+          (sym is_other ∙ aggregate_type context ty own variant fields is_typed))
+        describes
+
+  same_offset : (shape : ShapeId) (own field : Concrete) (variant index start offset : ℕ)
+      → Describes shape own
+      → shapes.offset shape variant index ≡ some start
+      → field_at context.declarations own variant index ≡ some (offset, field)
+      → start ≡ offset
+  same_offset shape own _ variant index start _ describes has_start is_at =
+      let (_, is_there, _) = sound.field shape own variant index start describes has_start in
+      cc only (sym is_there ∙ is_at)
+
+-- ## Where the fields go
+
+mod _ (it : Run) (shapes : Shapes) (target : Local) (shape : ShapeId) (variant count : ℕ)
+    (sizes : (index : ℕ) → ℕ) where
+  abbrev pub IsPlace : (index : ℕ) → Range → Type 0
+  IsPlace index place =
+      index < count
+      × (shapes.offset shape variant index ≡ some place.start)
+      × (place.size ≡ sizes index)
+
+  -- The fields and the tag lie apart, within the target.
+  pub record AreArranged : Type 0 where
+    pub field_is_inside :
+        (index : ℕ) (place : Range) → IsPlace index place → end_of place ≤ size_of it target
+    pub fields_are_apart : (i j : ℕ) (first second : Range)
+        → i < j
+        → IsPlace i first
+        → IsPlace j second
+        → overlap first second ≡ false
+    pub tag_is_inside : end_of (shapes.tag shape) ≤ size_of it target
+    pub tag_is_apart : (index number : ℕ) (place : Range)
+        → shapes.tag_of_variant shape variant ≡ some number
+        → IsPlace index place
+        → overlap place (shapes.tag shape) ≡ false
+
+  pub record IsPlaced (images : (index : ℕ) → Mir.Bytes) (now : MirState) (offset found : ℕ)
+      : Type 0 where
+    pub in_field : (index start i : ℕ)
+        → index < count
+        → shapes.offset shape variant index ≡ some start
+        → (i < sizes index) × (offset ≡ start + i)
+        → Stands (this it) now (images index i) found
+    pub in_tag : (number i : ℕ)
+        → shapes.tag_of_variant shape variant ≡ some number
+        → (i < (shapes.tag shape).size) × (offset ≡ (shapes.tag shape).start + i)
+        → found ≡ word_bytes number i
+
+mod _ (it : Run) (scope : Scope) (shapes : Shapes) (Describes : ShapeId → Concrete → Type 0)
+    (sound : AreSound shapes it.context Describes) (target : Local) (shape : ShapeId)
+    (variant : ℕ) where
+  target_size : {known : Known} {now : MirState} {value : Value}
+      → IsDue it scope target known now value
+      → value_size it.context.declarations value ≡ size_of it target
+  target_size {value = value} due =
+      typed_size it.context due.ty value due.is_typed ∙ ap (size_in it.context) (sym due.exists)
+
+  -- No type contains itself.
+  types_differ : (ty : Ty) (own : Concrete) (fields : List Value) (index : ℕ) (field : Value)
+      → has_type it.context (aggregate own variant (to_values fields)) ty ≡ true
+      → get_elem? fields index ≡ some field
+      → ¬ (has_type it.context field ty ≡ true)
+  types_differ ty own fields index field is_typed is_field is_alike =
+      let (_, _, _, _, differs) =
+        field_fits it.context.declarations (is_for_x86 it) own variant fields
+          (is_well_typed it.context _ ty is_typed) index field is_field in
+      differs (has_same_type it.context ty own variant (to_values fields) is_typed field is_alike)
+
+  type_of_target :
+      {known : Known} {now : MirState} {value : Value} (due : IsDue it scope target known now value)
+      → operand_type (types it) (copy target) ≡ due.ty
+  type_of_target due = found_or (types it) target due.ty due.exists
+
+  mod _ (count : ℕ) (sizes : (index : ℕ) → ℕ) where
+    pub record Built (images : (index : ℕ) → Mir.Bytes) (value : Value) : Type 0 where
+      pub image : Mir.Bytes
+      pub is_image : IsImage it.context.declarations value image
+      pub are_arranged : AreArranged it shapes target shape variant count sizes
+      pub stands :
+          ((index : ℕ) → index < count → is_some (shapes.offset shape variant index) ≡ true)
+          → (now : MirState) (offset found : ℕ)
+          → IsPlaced it shapes target shape variant count sizes images now offset found
+          → Stands (this it) now (image offset) found
+
+    pub builds :
+        (own : Concrete) (fields : List Value) (images : (index : ℕ) → Mir.Bytes) (known : Known)
+        (now : MirState)
+        → length fields ≡ count
+        → ((index : ℕ) (value : Value)
+            → get_elem? fields index ≡ some value
+            → IsImage it.context.declarations value (images index)
+              × (value_size it.context.declarations value ≡ sizes index))
+        → (due : IsDue it scope target known now (aggregate own variant (to_values fields)))
+        → shapes.shape due.ty ≡ some shape
+        → Built images (aggregate own variant (to_values fields))
+    builds own fields images _ _ is_count each due has_shape =
+        let declarations = it.context.declarations in
+        let for_x86 = is_for_x86 it in
+        let describes =
+          describes_aggregate sound due.ty shape own variant _ has_shape due.is_typed in
+        let is_typed = is_well_typed it.context _ due.ty due.is_typed in
+        let is_counted = has_variant declarations for_x86 own variant fields is_typed in
+        let tags = sound.tags shape own describes (omega only is_counted) in
+        let number : shapes.tag_of_variant shape variant ≡ tag_for declarations own variant =
+          tags.number variant (omega only (is_counted, tags.count)) in
+        let (whole, is_image, parts) =
+          image_of_fields declarations own variant fields images for_x86 is_typed
+            λ index value found. (each index value found).0 in
+        let size : type_size declarations own ≡ size_of it target = target_size due in
+        let has_layout = ap is_some is_image.has_layout in
+        let field_size : (index start : ℕ) (field : Concrete)
+            → index < count
+            → field_at declarations own variant index ≡ some (start, field)
+            → type_size declarations field ≡ sizes index =
+          λ index start field listed is_at.
+            let value = get_or fields index Value.unit in
+            let is_field : get_elem? fields index ≡ some value =
+              get_elem?-eq-get_or fields Value.unit (omega only (listed, is_count)) in
+            let (_, other, is_other, has_size, _) =
+              field_fits declarations for_x86 own variant fields is_typed index value is_field in
+            let same : field ≡ other = cc only (sym is_at ∙ is_other) in
+            rw same (sym has_size ∙ (each index value is_field).1) in
+        let field_of : (index : ℕ) (place : Range)
+            → IsPlace it shapes target shape variant count sizes index place
+            → (field : Concrete) × (field_at declarations own variant index
+                ≡ some (place.start, field))
+              × (type_size declarations field ≡ place.size) =
+          λ index place (listed, has_start, has_size).
+            let (field, is_at, _) =
+              sound.field shape own variant index place.start describes has_start in
+            (field, is_at, field_size index place.start field listed is_at ∙ sym has_size) in
+        record {
+          image = whole;
+          is_image = is_image;
+          are_arranged = record {
+            field_is_inside = λ index place is_place.
+                let (field, is_at, has_size) = field_of index place is_place in
+                omega only (size, has_size,
+                  (field_has_layout declarations for_x86 own field variant index place.start
+                    has_layout is_at).1);
+            fields_are_apart = λ i j first second is_before is_first is_second.
+                let (a, at_a, size_a) = field_of i first is_first in
+                let (b, at_b, size_b) = field_of j second is_second in
+                rw (size_a, size_b) at
+                  (fields_do_not_overlap declarations for_x86 own variant i j (first.start, a)
+                    (second.start, b) is_before at_a at_b);
+            tag_is_inside =
+                rw (tags.bytes, ← size) (tag_is_inside declarations for_x86 own has_layout);
+            tag_is_apart = λ index n place has_tag is_place.
+                let (field, is_at, has_size) = field_of index place is_place in
+                rw (has_size, ← tags.bytes) at
+                  (tag_is_clear declarations for_x86 own variant index n (place.start, field)
+                    (sym number ∙ has_tag) is_at);
+          };
+          stands = λ has_offsets _ offset found placed. elim (parts offset) [
+            | is_padding padding ↦ rw padding tt
+            | in_field index start i field is_early is_at (inside, is_offset) same ↦
+                let listed : index < count = omega only (is_early, is_count) in
+                let (other, has_other) =
+                  the_value (shapes.offset shape variant index) (has_offsets index listed) in
+                let is_start =
+                  same_offset sound shape own field variant index other start describes has_other
+                    is_at in
+                rw same (
+                  placed.in_field index start i listed (rw is_start at has_other)
+                    (rw (← field_size index start field listed is_at) inside, is_offset))
+            | in_tag n i has_tag within same ↦
+                rw same (placed.in_tag n i (number ∙ has_tag) (rw tags.bytes within), tt)
+          ];
+        }
+
+  mod _ (sources : List Operand) where
+    abbrev pub source_at : (index : ℕ) → Operand
+    source_at index = get_or sources index (copy 0)
+
+    abbrev pub source_size : (index : ℕ) → ℕ
+    source_size index = operand_size it (source_at index)
+
+    abbrev pub AreRead : Known → Type 0
+    AreRead known =
+        (index : ℕ)
+        → index < length sources
+        → (value : Value) × (read it.context known.locals (source_at index) ≡ some value)
+          × ¬ (source_at index ≡ copy target)
+
+    abbrev pub AreInPlace : Known → MirState → (offset found : ℕ) → Type 0
+    AreInPlace known =
+        IsPlaced it shapes target shape variant (length sources) source_size
+          λ index. image_of it.context known (source_at index)
+
+    pub record IsConstructed (known : Known) (value : Value) (image : Mir.Bytes) : Type 0 where
+      pub has_size : value_size it.context.declarations value ≡ size_of it target
+      pub are_read : AreRead known
+      pub are_arranged : AreArranged it shapes target shape variant (length sources) source_size
+      pub stands : (now : MirState) (offset found : ℕ)
+          → AreInPlace known now offset found
+          → Stands (this it) now (image offset) found
+
+    pub constructs_whole :
+        ((own : Ty) → get_elem? (types it) target ≡ some own → shapes.shape own ≡ some shape)
+        → ((index : ℕ)
+            → index < length sources
+            → is_some (shapes.offset shape variant index) ≡ true)
+        → (known : Known) (now : MirState) (value : Value)
+        → IsBuilt it.context known.locals variant sources value
+        → IsDue it scope target known now value
+        → (image : Mir.Bytes) × IsImage it.context.declarations value image
+          × IsConstructed known value image
+    constructs_whole has_shape has_offsets known now _ (own, fields, are_read, is_value) is_due =
+        let due = rw (← is_value) at is_due in
+        let (count, each) = read_at it.context known.locals sources fields are_read in
+        let field_at = λ (index : ℕ) (listed : index < length sources).
+          each index _ (get_elem?-eq-get_or sources (copy 0) listed) in
+        let read_as = λ (index : ℕ) (value : Value).
+          is_read (source_at index) value (is_for_x86 it) due.is_settled in
+        let built =
+          builds (length sources) source_size own fields
+            (λ index. image_of it.context known (source_at index)) known now count
+            (λ index value found.
+              let (other, is_other, is_source) =
+                field_at index (omega only (count, index_in_bounds fields index value found)) in
+              let it_is = read_as index other is_source in
+              rw (← some-injective other value (sym is_other ∙ found)) (it_is.is_image,
+                typed_size it.context (operand_type (types it) (source_at index)) other
+                  it_is.is_typed))
+            due (has_shape due.ty due.exists) in
+        (built.image, rw (← is_value) built.is_image,
+          record {
+            has_size = target_size is_due;
+            are_read = λ index listed.
+                let (value, is_field, is_source) = field_at index listed in
+                (value, is_source,
+                  λ is_target. types_differ due.ty own fields index value due.is_typed is_field (
+                    rw (is_target, type_of_target due) at
+                      (read_as index value is_source).is_typed));
+            are_arranged = built.are_arranged;
+            stands = built.stands has_offsets;
+          })
+
+  -- ## The rules
+
+  mod _ (targets : List ℕ) (are_covered : AreCovered it) (is_free : scope.owned target ≡ none)
+      (closed : it.plan.is_open target ≡ false) where
+    pub extract_rule : {from to : Code} (source : Operand) (index offset : ℕ)
+        → shapes.shape (operand_type (types it) source) ≡ some shape
+        → shapes.offset shape variant index ≡ some offset
+        → ((known : Known) (now : MirState) (whole field : Value)
+            → IsDue it scope target known now field
+            → read it.context known.locals source ≡ some whole
+            → ((local : Local) × (source ≡ copy local)) × ¬ (source ≡ copy target)
+            → offset + size_of it target ≤ operand_size it source
+            → Puts it scope target known now from to
+                λ i. Stands (this it) now (image_of it.context known source (offset + i)))
+        → DoesStatement it scope targets (assign target (extract source variant index)) from to
+    extract_rule source index offset has_shape has_offset puts =
+        putting_rule it scope target
+          (λ locals. evaluate it.context locals (extract source variant index))
+          (λ known. IsField it.context known.locals source variant index) is_free closed are_covered
+          (λ known. extracts it.context known.locals source variant index)
+          λ known now value (ty, fields, is_whole, is_field) due.
+            let whole = aggregate ty variant (to_values fields) in
+            let own = is_read source whole (is_for_x86 it) due.is_settled is_whole in
+            let part =
+              field_image it.context.declarations (is_for_x86 it) ty variant _ _ own.is_image index
+                value (rw (from_values-to_values fields) is_field) in
+            let same : offset ≡ part.offset =
+              same_offset sound shape ty part.type variant index offset part.offset
+                (describes_aggregate sound _ shape ty variant _ has_shape own.is_typed) has_offset
+                part.is_at in
+            let size = target_size due in
+            (tt, part.image, part.is_image,
+              puts_less it scope target _ _
+                (puts known now whole value due is_whole
+                  (is_local it.context known.locals source ty variant fields (is_for_x86 it)
+                      is_whole,
+                    λ is_target.
+                      types_differ due.ty ty fields index value
+                        (rw (is_target, type_of_target due) at own.is_typed) is_field due.is_typed)
+                  (omega only (same, size, part.is_inside,
+                    typed_size it.context (operand_type (types it) source) whole own.is_typed)))
+                λ i found inside.
+                  subst (λ byte. Stands (this it) now byte found)
+                    (rw same (part.is_part i (omega only (inside, size)))))
+
+    pub construct_rule : (sources : List Operand) {from to : Code} (ty : Ty)
+        → ((own : Ty) → get_elem? (types it) target ≡ some own → shapes.shape own ≡ some shape)
+        → ((index : ℕ)
+            → index < length sources
+            → is_some (shapes.offset shape variant index) ≡ true)
+        → ((known : Known) (now : MirState) (whole : Value)
+            → IsDue it scope target known now whole
+            → AreRead sources known
+            → AreArranged it shapes target shape variant (length sources) (source_size sources)
+            → Puts it scope target known now from to (AreInPlace sources known now))
+        → DoesStatement it scope targets (assign target (construct ty variant sources)) from to
+    construct_rule sources ty has_shape has_offsets puts =
+        putting_rule it scope target
+          (λ locals. evaluate it.context locals (construct ty variant sources))
+          (λ known. IsBuilt it.context known.locals variant sources) is_free closed are_covered
+          (λ known. constructs it.context known.locals ty variant sources)
+          λ known now value built due.
+            let (image, is_image, made) =
+              constructs_whole sources has_shape has_offsets known now value built due in
+            (tt, image, is_image,
+              puts_less it scope target _ _
+                (puts known now value due made.are_read made.are_arranged)
+                λ offset found _. made.stands now offset found)

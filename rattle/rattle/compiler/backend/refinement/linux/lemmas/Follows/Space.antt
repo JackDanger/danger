@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel's record of the process's pages.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Clock use Clock
+from Rattle.x86_processor.specs.Instruction use is_code
+from Rattle.x86_processor.specs.Lemmas.User.Matches use HasPages, Pages, has_right
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some, only_if
+from RattleX86Words.Proofs.Words use ofNat-toNat
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Init use eqBits
+from X86.State.Translation use AccessKind
+use X86.Std.List
+from X86User.Abi.Sysno use Sysno, clock_gettime
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use pageOf
+from X86User.Linux.Mm.Pages use
+    MmState-mayGrowTo, MmState-mustFault, MmState-pastEof, MmState-surelyFree,
+    MmState-surelyUnmapped, mappingOf, readWrite
+from X86User.Linux.State use
+    MmState, PageMap, PageMap-space, PageRange, PageState, State, UserPage, UserPage-promised,
+    VdsoMap
+use X86User.Machine.AddressSpace
+from X86User.Machine.AddressSpace use Mapping-allows
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record VdsoLayout : Type 0 where
+  pub pages : PageRange
+  pub entries : List (U64 × Sysno)
+  pub stack : ℕ  -- the bytes that a call may use
+
+-- The parts of the kernel's state that matter to them.
+pub record Layout : Type 0 where
+  pub pages : PageMap
+  pub next_frame : ℕ
+  pub exact : Table.Table ℕ Bool  -- the pages where processors allow no more than their rights
+  pub vdso : VdsoLayout
+  pub immovable : List PageRange
+  pub stack_frames : List PageRange  -- those that were loaded, or are set aside for the stack
+
+abbrev pub layout_with : VdsoMap → MmState → Layout
+layout_with vdso mm = record {
+  pages = mm.pages;
+  next_frame = mm.nextFrame;
+  exact = mm.rightsExact;
+  vdso = record { pages = vdso.vdso; entries = vdso.vdsoEntries; stack = mm.boot.vdsoStack };
+  immovable = mm.immovable;
+  stack_frames = mm.initialFrames ∷ mm.stack.frames;
+}
+
+abbrev pub layout_of : State → Layout
+layout_of kernel = layout_with kernel.vdsoMap kernel.mm
+
+-- The parts that matter until the process has claimed Linux's stack.
+pub record Growth : Type 0 where
+  pub low : ℕ  -- the stack's lowest page
+  pub loaded : PageRange  -- the first frames
+  pub set_aside : List PageRange  -- the frames for the pages that it gains
+  pub maybe_mapped : List PageRange
+  pub remapping : List (U64 × PageRange)
+
+abbrev pub growth_of : MmState → Growth
+growth_of mm = record {
+  low = mm.stack.low;
+  loaded = mm.initialFrames;
+  set_aside = mm.stack.frames;
+  maybe_mapped = mm.maybeMapped;
+  remapping = mm.remapping;
+}
+
+-- Ghost state: the frames of the process's pages, and the pages that `mmap`s under way have set aside.
+pub record Reservations : Type 0 where
+  pub holder : (page : ℕ) → Option ℕ
+  pub frame_of : (page : ℕ) → ℕ
+  pub page_of : (frame : ℕ) → ℕ
+  pub first_spare : ℕ  -- the process has no frame from this one up
+
+pub record Loading : Type 0 where
+  pub image : Image
+  pub is_loaded : (address : ℕ) → Bool
+  pub is_writable : (address : ℕ) → Bool
+  pub stack_limit : ℕ
+  pub stack_room : Range
+  pub clock : Clock
+
+abbrev pub pages_of : Loading → Reservations → (mapped : ℕ → Bool) → Pages
+pages_of loading reserved mapped = record {
+  image = loading.image;
+  is_present = λ address. loading.is_loaded address || mapped address;
+  is_writable = λ address. loading.is_writable address || mapped address;
+  frame_of = reserved.frame_of;
+  is_spare = λ frame.
+      leb reserved.first_spare frame
+      || is_some (reserved.holder (reserved.page_of frame))
+        && eqb (reserved.frame_of (reserved.page_of frame)) frame;
+}
+
+-- Where a page leads, if it promises this kind of access.
+unfoldable pub frame_for : AccessKind → Option UserPage → Option ℕ
+frame_for kind (some entry) = only_if (Mapping-allows (UserPage-promised entry) kind) entry.frame
+frame_for _ none = none
+
+abbrev pub IsPlaced : Reservations → (page : ℕ) → Type 0
+IsPlaced reserved page =
+    0 < page
+    × page + 1 < 2 ^ 35
+    × reserved.frame_of page < reserved.first_spare
+    × (reserved.page_of (reserved.frame_of page) ≡ page)
+
+abbrev pub is_read_only : Option UserPage → Bool
+is_read_only (some entry) = not entry.writable && not entry.executable
+is_read_only none = false
+
+pub record HasVdso (loading : Loading) (layout : Layout) : Type 0 where
+  pub has_room : layout.vdso.stack + 8 ≤ 4096
+  -- So no mapping is placed there, and the model emulates what runs there.
+  pub has_pages : (page : ℕ)
+      → PageRange.contains layout.vdso.pages page ≡ true
+      → (is_read_only (Table.get layout.pages page) ≡ true)
+        × (Table.get layout.exact page ≡ false)
+        × (0 < page × page + 1 < 2 ^ 35)
+  pub has_clock : (address : ℕ)
+      → loading.clock.is_entry address ≡ true
+      → (PageRange.contains layout.vdso.pages (address / 4096) ≡ true)
+        × (List.lookup (ofNat 64 address) layout.vdso.entries ≡ some clock_gettime)
+        × loading.clock.returns_to + 4096 < 2 ^ 47
+
+pub record IsClockEntry (loading : Loading) (kernel : State) (address : U64) : Type 0 where
+  pub is_listed : List.lookup address kernel.vdsoEntries ≡ some clock_gettime
+  pub is_inside : PageRange.contains kernel.vdso (pageOf address) ≡ true
+  pub is_unpromised :
+      AddressSpace.lookup (PageMap-space kernel.pages) AccessKind.execute (toNat address) ≡ none
+  pub never_grows : MmState-mayGrowTo kernel.mm (pageOf address) ≡ false
+  pub is_not_refused : MmState-mustFault kernel.mm AccessKind.execute address ≡ false
+  pub is_not_past_end : MmState-pastEof kernel.mm AccessKind.execute (pageOf address) ≡ false
+  pub has_room : kernel.boot.vdsoStack + 8 ≤ 4096
+  pub can_return : loading.clock.returns_to + 4096 < 2 ^ 47
+
+pub record IsLoading (loading : Loading) : Type 0 where
+  pub writable_is_loaded :
+      (address : ℕ) → loading.is_writable address ≡ true → loading.is_loaded address ≡ true
+  pub image_is_constant : (address : ℕ)
+      → is_code loading.image address ≡ true
+      → (loading.is_loaded address ≡ true) × (loading.is_writable address ≡ false)
+
+abbrev pub stack_page : (frame : ℕ) (executable : Bool) → UserPage
+stack_page frame executable = record {
+  frame = frame;
+  readable = true;
+  writable = true;
+  executable = executable;
+  state = PageState.normal;
+}
+
+-- Linux's stack has grown from `first_low` to `growth.low`, which the process doesn't see yet.
+pub record IsUnclaimed (loading : Loading) (layout : Layout) (reserved : Reservations)
+    (mapped : ℕ → Bool) (growth : Growth) : Type 0 where
+  pub first_low : ℕ
+  pub executable : Bool
+  pub is_mapped : (address : ℕ)
+      → mapped address ≡ in_range loading.stack_room address && leb (first_low * 4096) address
+  pub bounds : growth.low ≤ first_low × first_low + 1 < 2 ^ 35 × 4096 ≤ loading.stack_room.start
+  pub first_page :
+      (frame : ℕ) × (Table.get layout.pages first_low ≡ some (stack_page frame executable))
+      × (PageRange.contains growth.loaded frame ≡ true)
+  pub gained : (page : ℕ)
+      → growth.low ≤ page × page < first_low
+      → Table.get layout.pages page ≡ some (stack_page (reserved.first_spare + page) executable)
+  pub free : (page : ℕ)
+      → loading.stack_room.start / 4096 ≤ page × page < growth.low
+      → Table.get layout.pages page ≡ none
+  pub frames :
+      (growth.set_aside ≡ [ record { first = reserved.first_spare; count = first_low } ])
+      × (layout.next_frame ≡ reserved.first_spare + first_low)
+  pub is_sure : (growth.maybe_mapped ≡ []) × (growth.remapping ≡ [])
+  pub none_held : (page : ℕ) → is_some (reserved.holder page) ≡ false
+
+pub record IsLayout (loading : Loading) (layout : Layout) (reserved : Reservations)
+    (mapped : ℕ → Bool) (has_stack : Bool) (growth : Growth) : Type 0 where
+  pub is_loading : IsLoading loading
+  pub is_apart : (address : ℕ) → mapped address ≡ true → loading.is_loaded address ≡ false
+  pub present : (address : ℕ)
+      → loading.is_loaded address || mapped address ≡ true
+      → IsPlaced reserved (address / 4096) × (is_some (reserved.holder (address / 4096)) ≡ false)
+  pub rights : (kind : AccessKind) (address : ℕ)
+      → has_right (pages_of loading reserved mapped) kind address ≡ true
+      → frame_for kind (Table.get layout.pages (address / 4096))
+        ≡ some (reserved.frame_of (address / 4096))
+  pub held : (page : ℕ)
+      → is_some (reserved.holder page) ≡ true
+      → IsPlaced reserved page
+        × (Table.get layout.pages page
+            ≡ some (mappingOf readWrite (reserved.frame_of page) PageState.inTransition))
+  pub spare_is_early : reserved.first_spare ≤ layout.next_frame
+  pub unclaimed : has_stack ≡ false → IsUnclaimed loading layout reserved mapped growth
+  pub is_low :
+      (page : ℕ) → is_some (Table.get layout.pages page) ≡ true → 0 < page × page + 1 < 2 ^ 35
+  pub has_vdso : HasVdso loading layout
+
+pub writable_is_not_read_only : (found : Option UserPage) {frame : ℕ}
+    → frame_for AccessKind.write found ≡ some frame
+    → is_read_only found ≡ false
+unfolding frame_for UserPage-promised Mapping-allows
+writable_is_not_read_only _ same = grind_qf
+
+pub fresh_is_not_read_only :
+    (frame : ℕ) (state : PageState) → is_read_only (some (mappingOf readWrite frame state)) ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all
+fresh_is_not_read_only _ _ = refl
+
+never_runs : (pages : PageMap) (address : ℕ)
+    → is_read_only (Table.get pages (address / 4096)) ≡ true
+    → AddressSpace.lookup (PageMap-space pages) AccessKind.execute address ≡ none
+unfolding AddressSpace.lookup UserPage-promised Mapping-allows Table.get Table.ofFn
+never_runs _ _ holds = grind_qf
+
+pub clock_entry : {loading : Loading} (kernel : State) (address : U64)
+    → HasVdso loading (layout_of kernel)
+    → loading.clock.is_entry (toNat address) ≡ true
+    → IsClockEntry loading kernel address
+unfolding MmState-pastEof MmState-mayGrowTo MmState-mustFault MmState-surelyFree
+    MmState-surelyUnmapped
+clock_entry kernel address it is_entry =
+    let (inside, listed, can_return) = it.has_clock (toNat address) is_entry in
+    let (read_only, inexact, is_low) = it.has_pages (pageOf address) inside in
+    record {
+      is_listed = rw (ofNat-toNat address) at listed;
+      is_inside = inside;
+      is_unpromised = never_runs kernel.pages (toNat address) read_only;
+      never_grows = grind_qf only read_only;
+      is_not_refused = grind_qf only (read_only, inexact, is_low);
+      is_not_past_end = grind_qf only inexact;
+      has_room = it.has_room;
+      can_return = can_return;
+    }
+
+abbrev pub is_fixed : Layout → (frame : ℕ) → Bool
+is_fixed layout frame = List.any layout.immovable λ frames. PageRange.contains frames frame
+
+abbrev pub StackIsFixed : Layout → Type 0
+StackIsFixed layout =
+    (frame : ℕ)
+    → List.any layout.stack_frames (λ frames. PageRange.contains frames frame) ≡ true
+    → is_fixed layout frame ≡ true
+
+-- `mremap` can move the frames that `mmap` has given or set aside.
+pub record AreMovable (layout : Layout) (reserved : Reservations) (mapped : ℕ → Bool)
+    (has_stack : Bool) (stack : Range) : Type 0 where
+  pub are_early : (frame : ℕ) → is_fixed layout frame ≡ true → frame < layout.next_frame
+  pub stack_is_fixed : StackIsFixed layout
+  pub each : (address : ℕ)
+      → has_stack && mapped address && not (in_range stack address)
+          || is_some (reserved.holder (address / 4096))
+        ≡ true
+      → is_fixed layout (reserved.frame_of (address / 4096)) ≡ false
+
+-- Linux can discard the page or unmap it.
+pub record IsPlainPage (layout : Layout) (page : ℕ) : Type 0 where
+  pub entry : UserPage
+  pub is_there : Table.get layout.pages page ≡ some entry
+  pub is_writable : entry.writable ≡ true
+  pub has_no_guard : ¬ (entry.state ≡ PageState.guarding)
+  pub is_loose : (is_fixed layout entry.frame ≡ false) × entry.frame < layout.next_frame
+
+-- The pages that were discarded are out of use, but still in the table.
+pub record AreLeaving (loading : Loading) (layout : Layout) (reserved : Reservations)
+    (mapped : ℕ → Bool) (has_stack : Bool) (leaving : ℕ → Bool) : Type 0 where
+  pub each : (address : ℕ)
+      → leaving address ≡ true
+      → (loading.is_loaded address || mapped address ≡ false)
+        × (is_some (reserved.holder (address / 4096)) ≡ false)
+        × (has_stack ≡ true)
+        × IsPlainPage layout (address / 4096)
+
+pub lookup_by_frame : (pages : PageMap) (kind : AccessKind) (address frame : ℕ)
+    → frame_for kind (Table.get pages (address / 4096)) ≡ some frame
+    → AddressSpace.lookup (PageMap-space pages) kind address ≡ some (frame * 4096 + address % 4096)
+unfolding frame_for AddressSpace.lookup UserPage-promised Table.get Table.ofFn
+lookup_by_frame _ _ _ _ found = grind_qf
+
+no_frame_no_place : (pages : PageMap) (kind : AccessKind) (address : ℕ)
+    → frame_for kind (Table.get pages (address / 4096)) ≡ none
+    → AddressSpace.lookup (PageMap-space pages) kind address ≡ none
+unfolding frame_for AddressSpace.lookup UserPage-promised Table.get Table.ofFn
+no_frame_no_place _ _ _ missing = grind_qf
+
+-- The frame of a promised place, which no other frame gives.
+pub promised_frame : (old new : PageMap) (kind : AccessKind) (address place : ℕ)
+    → AddressSpace.lookup (PageMap-space new) kind address ≡ some place
+    → (frame : ℕ) × (frame_for kind (Table.get new (address / 4096)) ≡ some frame)
+      × (frame_for kind (Table.get old (address / 4096)) ≡ some frame
+          → AddressSpace.lookup (PageMap-space old) kind address ≡ some place)
+promised_frame old new kind address place found =
+    by_frame (frame_for kind (Table.get new (address / 4096))) refl
+  where
+    by_frame : (it : Option ℕ)
+        → frame_for kind (Table.get new (address / 4096)) ≡ it
+        → (frame : ℕ) × (frame_for kind (Table.get new (address / 4096)) ≡ some frame)
+          × (frame_for kind (Table.get old (address / 4096)) ≡ some frame
+              → AddressSpace.lookup (PageMap-space old) kind address ≡ some place)
+    by_frame (some frame) same = (frame, same,
+        λ was.
+          lookup_by_frame old kind address frame was
+          ∙ sym (lookup_by_frame new kind address frame same)
+          ∙ found)
+    by_frame none same =
+        absurd (none-ne-some place (sym (no_frame_no_place new kind address same) ∙ found))
+
+mod _ {loading : Loading} {layout : Layout} {reserved : Reservations} {mapped : ℕ → Bool}
+    {has_stack : Bool} {growth : Growth}
+    (it : IsLayout loading layout reserved mapped has_stack growth) where
+  pub right_is_present : (kind : AccessKind) (address : ℕ)
+      → has_right (pages_of loading reserved mapped) kind address ≡ true
+      → loading.is_loaded address || mapped address ≡ true
+  right_is_present AccessKind.read _ granted = granted
+  right_is_present AccessKind.write address granted =
+      grind_qf (it.is_loading.writable_is_loaded address)
+  right_is_present AccessKind.execute address granted =
+      grind_qf (it.is_loading.image_is_constant address granted).0
+  right_is_present _ _ never = absurd (false≢true never)
+
+  pub in_task_size :
+      (address : ℕ) → loading.is_loaded address || mapped address ≡ true → address + 4096 < 2 ^ 47
+  in_task_size address found = omega (it.present address found).0.1
+
+  pub layout_has_pages : HasPages (PageMap-space layout.pages) (pages_of loading reserved mapped)
+  layout_has_pages = record {
+    are_valid = record {
+      has_no_aliases = λ a b has_a has_b same.
+          let frames : reserved.frame_of (a / 4096) ≡ reserved.frame_of (b / 4096) = omega in
+          omega
+            (sym (it.present a has_a).0.3 ∙ ap reserved.page_of frames ∙ (it.present b has_b).0.3);
+      in_user_space = λ address found.
+          let placed = (it.present address found).0 in (omega placed.0, omega placed.1);
+      writable_is_present = right_is_present AccessKind.write;
+      none_is_spare = λ address found.
+          let facts = it.present address found in grind_qf only (facts.0.2, facts.0.3, facts.1);
+      image_is_constant = λ address found.
+          let facts = it.is_loading.image_is_constant address (grind_qf only found) in
+          (grind_qf only facts.0, grind_qf only (facts.0, facts.1, it.is_apart address));
+    };
+    looks_up = λ kind address granted.
+        lookup_by_frame layout.pages kind address _ (it.rights kind address granted);
+  }
+
+abbrev pub Reserves : Layout → Reservations → (slot : ℕ) → Option PageRange → Type 0
+Reserves _ _ _ none = Unit
+Reserves _ reserved slot (some part) =
+    (page : ℕ) → PageRange.contains part page ≡ true → reserved.holder page ≡ some slot

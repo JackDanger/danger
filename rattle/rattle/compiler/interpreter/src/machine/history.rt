@@ -1,0 +1,540 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Acquire and release: which accesses each thread has seen, and which writes it may still read.
+//! See `History.antt`.
+//!
+//! The semantics remembers every access. This forgets the ones that can't change whether a later
+//! access races, so it finds exactly the same races.
+
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::language::bytes::{Byte, Range};
+use crate::language::value::BlockId;
+use crate::machine::memory::Location;
+use crate::machine::view::{AccessId, ThreadId, View};
+use crate::outcome::{Fault, require};
+use std::collections::HashMap;
+use std::mem;
+use std::sync::Arc;
+
+/// History is kept by lines of this many bytes, so that an access is compared only with those near
+/// it. An atomic is aligned to its size, so it lies in one line.
+const LINE_SIZE: u64 = 256;
+
+pub(crate) type LineId = (BlockId, u64);
+
+impl Location {
+    fn first_line(self) -> u64 {
+        self.addresses.start / LINE_SIZE
+    }
+
+    fn end_line(self) -> u64 {
+        self.addresses.end().div_ceil(LINE_SIZE)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Access {
+    pub(crate) location: Location,
+    pub(crate) writes: bool,
+    pub(crate) is_atomic: bool,
+}
+
+impl Access {
+    fn is_same_atomic(self, other: Access) -> bool {
+        self.is_atomic && other.is_atomic && self.location == other.location
+    }
+
+    /// Overlapping accesses to a block conflict if one writes, unless both are atomics on the same
+    /// bytes.
+    fn conflicts(self, other: Access) -> bool {
+        self.location.addresses.overlaps(other.location.addresses)
+            && (self.writes || other.writes)
+            && !self.is_same_atomic(other)
+    }
+
+    /// Whether whatever conflicts with `other` also conflicts with this.
+    fn covers(self, other: Access) -> bool {
+        other.location.addresses.is_inside(self.location.addresses)
+            && (self.writes || !other.writes)
+            && (!self.is_atomic || self.is_same_atomic(other))
+    }
+}
+
+/// An atomic write.
+#[derive(Clone, Drop)]
+pub(crate) struct Message {
+    pub(crate) access: AccessId,
+    pub(crate) bytes: Vec<Byte>,
+    /// What a reader acquires.
+    pub(crate) view: View,
+    /// Whether it read the message before it, so that nothing can come between.
+    pub(crate) is_update: bool,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Atomic {
+    pub(crate) addresses: Range,
+    /// The latest comes first.
+    pub(crate) messages: Vec<Message>,
+    ghost has_message: { 0 < length messages },
+}
+
+#[derive(Clone, Default, Drop)]
+pub(crate) struct Line {
+    pub(crate) accesses: Vec<(AccessId, Access)>,
+    pub(crate) atomics: Vec<Atomic>,
+}
+
+impl Line {
+    /// How many accesses and atomic messages the line holds, and the bytes of the messages.
+    fn census(&self) -> (usize, usize, usize) {
+        let messages: usize = self.atomics.iter().map(|atomic| atomic.messages.len()).sum();
+        let bytes: usize = self
+            .atomics
+            .iter()
+            .flat_map(|atomic| atomic.messages.iter())
+            .map(|message| message.bytes.len().saturating_add(message.view.counts.len().saturating_mul(8)))
+            .sum();
+        (self.accesses.len(), messages, bytes)
+    }
+
+    fn record(&mut self, id: AccessId, new: Access, view: &View) -> Result<(), Fault> {
+        for &(old_id, old) in self.accesses.iter() {
+            require(
+                !old.conflicts(new) || view.contains(old_id),
+                Fault::DataRace,
+            )?;
+        }
+
+        // A thread that hasn't seen one of these hasn't seen the new one either.
+        self.accesses
+            .retain(|old| !(view.contains(old.0) && new.covers(old.1)));
+        self.accesses.push((id, new));
+
+        if new.writes && !self.atomics.is_empty() {
+            self.atomics.retain(|atomic| !atomic.addresses.overlaps(new.location.addresses));
+        }
+        Ok(())
+    }
+
+    fn is_prunable(&self, views: &[&View], min_view: &View, takes_latest: bool) -> bool {
+        self.accesses.iter().any(|(id, _)| min_view.contains(*id))
+            || self.atomics.iter().any(|atomic| {
+                kept(&atomic.messages, views, takes_latest) + 1 < atomic.messages.len()
+                    || is_settled(atomic, min_view)
+            })
+    }
+
+    fn prune(&mut self, views: &[&View], min_view: &View, takes_latest: bool) {
+        for atomic in self.atomics.iter_mut() {
+            let keep = kept(&atomic.messages, views, takes_latest);
+            if keep + 1 < atomic.messages.len() {
+                atomic.messages.truncate(keep + 1);
+            }
+        }
+        self.atomics.retain(|atomic| !is_settled(atomic, min_view));
+        self.accesses.retain(|(id, _)| !min_view.contains(*id));
+    }
+
+    fn take_messages(&mut self, addresses: Range) -> Option<Vec<Message>>
+        ensures { IfSome result (λ messages. 0 < length messages) }
+    {
+        let index = self
+            .atomics
+            .iter()
+            .position(|atomic| atomic.addresses == addresses)?;
+        let Atomic {
+            addresses: _,
+            messages,
+        } = self.atomics.swap_remove(index);
+        Some(messages)
+    }
+}
+
+fn kept(messages: &[Message], views: &[&View], takes_latest: bool) -> usize {
+    let last = messages.len().saturating_sub(1);
+    if takes_latest {
+        return 0;
+    }
+    let mut keep = 0;
+    for view in views {
+        let seen = messages
+            .iter()
+            .position(|message| view.contains(message.access))
+            .unwrap_or(last);
+        keep = keep.max(seen);
+    }
+    keep
+}
+
+fn is_settled(atomic: &Atomic, min_view: &View) -> bool {
+    if atomic.messages.len() != 1 {
+        return false;
+    }
+    match atomic.messages.first() {
+        Some(only) => min_view.contains(only.access) && min_view.includes(&only.view),
+        None => false,
+    }
+}
+
+pub(crate) type LinePart = HashMap<LineId, Arc<Line>>;
+
+const HISTORY_PARTS: usize = 16;
+
+/// History lines in CoW parts so that cloning a history copies 16 `Arc`s instead of the whole
+/// table, and a write or prune copies only the part it touches.
+#[derive(Clone, Drop)]
+pub(crate) struct Lines {
+    parts: Vec<Arc<LinePart>>,
+    count: usize,
+}
+
+impl Lines {
+    fn new() -> Self {
+        let mut parts = Vec::with_capacity(HISTORY_PARTS);
+        for _ in 0..HISTORY_PARTS {
+            parts.push(Arc::new(HashMap::new()));
+        }
+        Lines { parts, count: 0 }
+    }
+
+    #[inline]
+    fn part_of(key: LineId) -> usize {
+        ((key.0 as usize) ^ (key.1 as usize)) % HISTORY_PARTS
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn get(&self, key: &LineId) -> Option<&Arc<Line>> {
+        self.parts.get(Self::part_of(*key))?.get(key)
+    }
+
+    fn get_mut(&mut self, key: &LineId) -> Option<&mut Arc<Line>> {
+        let part = self.parts.get_mut(Self::part_of(*key))?;
+        if !part.contains_key(key) {
+            return None;
+        }
+        Arc::make_mut(part).get_mut(key)
+    }
+
+    fn get_or_insert_default(&mut self, key: LineId) -> Option<&mut Arc<Line>> {
+        let part = self.parts.get_mut(Self::part_of(key))?;
+        let map = Arc::make_mut(part);
+        if !map.contains_key(&key) {
+            map.insert(key, Arc::new(Line::default()));
+            self.count = self.count.saturating_add(1);
+        }
+        map.get_mut(&key)
+    }
+
+    fn insert(&mut self, key: LineId, line: Arc<Line>) {
+        if let Some(part) = self.parts.get_mut(Self::part_of(key)) {
+            if Arc::make_mut(part).insert(key, line).is_none() {
+                self.count = self.count.saturating_add(1);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &LineId) -> Option<Arc<Line>> {
+        let part = self.parts.get_mut(Self::part_of(*key))?;
+        if !part.contains_key(key) {
+            return None;
+        }
+        let removed = Arc::make_mut(part).remove(key);
+        if removed.is_some() {
+            self.count = self.count.saturating_sub(1);
+        }
+        removed
+    }
+
+    pub(crate) fn parts(&self) -> &[Arc<LinePart>] {
+        &self.parts
+    }
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct History {
+    /// What the running thread has seen.
+    view: View,
+    /// Every thread sees all that happened before the first spawn, so none of that is recorded.
+    pub(crate) has_spawned: bool,
+    pub(crate) lines: Lines,
+    /// The global view: what any thread had seen at a fence or a `SeqCst` write.
+    pub(crate) fenced: View,
+    /// What any thread had seen when it woke the futex at an address.
+    pub(crate) woken: Arc<HashMap<u64, View>>,
+    /// Whether a predicate is running, which no other thread sees, so its accesses go unrecorded.
+    pub(crate) is_judging: bool,
+}
+
+
+impl History {
+    /// How many lines, accesses and atomic messages the history holds, and the messages' bytes.
+    pub(crate) fn census(&self) -> [usize; 4] {
+        let mut totals = [self.lines.len(), 0, 0, 0];
+        for part in self.lines.parts() {
+            for line in part.values() {
+                let (accesses, messages, bytes) = line.census();
+                totals[1] = totals[1].saturating_add(accesses);
+                totals[2] = totals[2].saturating_add(messages);
+                totals[3] = totals[3].saturating_add(bytes);
+            }
+        }
+        totals
+    }
+}
+impl History {
+    pub(crate) fn new() -> Self {
+        History {
+            view: View::default(),
+            has_spawned: false,
+            lines: Lines::new(),
+            fenced: View::default(),
+            woken: Arc::new(HashMap::new()),
+            is_judging: false,
+        }
+    }
+
+    /// A thread lends its view at the start of its turn, and takes it back at the end.
+    pub(crate) fn swap_view(&mut self, view: &mut View) {
+        mem::swap(&mut self.view, view);
+    }
+
+    pub(crate) fn view(&self) -> View {
+        self.view.clone()
+    }
+
+    pub(crate) fn advance(&mut self, me: ThreadId) -> AccessId {
+        self.view.advance(me)
+    }
+
+    /// The new thread has seen all that its parent has.
+    pub(crate) fn add_thread(&mut self) -> View {
+        self.has_spawned = true;
+        self.view()
+    }
+
+    pub(crate) fn learn(&mut self, view: &View) {
+        self.view.join(view);
+    }
+
+    pub(crate) fn learn_fenced(&mut self) {
+        self.view.join(&self.fenced);
+    }
+
+    /// Acquires the latest write's view for an atomic location without removing or cloning its line.
+    pub(crate) fn learn_latest(&mut self, location: Location) {
+        let key = (location.block, location.first_line());
+        if let Some(line) = self.lines.get(&key)
+            && let Some(atomic) = line
+                .atomics
+                .iter()
+                .find(|atomic| atomic.addresses == location.addresses)
+            && let Some(latest) = atomic.messages.first()
+        {
+            self.view.join(&latest.view);
+        }
+    }
+
+    /// Adds what the running thread has seen to the global view.
+    pub(crate) fn publish(&mut self) {
+        self.fenced.join(&self.view);
+    }
+
+    pub(crate) fn after_fence(&mut self) {
+        self.publish();
+        self.view.join(&self.fenced);
+    }
+
+    pub(crate) fn after_wake(&mut self, address: u64) {
+        let mut view = self.view();
+        if let Some(earlier) = self.woken.get(&address) {
+            view.join(earlier);
+        }
+        Arc::make_mut(&mut self.woken).insert(address, view);
+    }
+
+    /// An access races unless its thread has seen every earlier one that it conflicts with. A write
+    /// replaces the messages that it overlaps.
+    pub(crate) fn record_access(&mut self, me: ThreadId, new: Access) -> Result<AccessId, Fault> {
+        let id = self.view.advance(me);
+        if !self.has_spawned || self.is_judging {
+            return Ok(id);
+        }
+
+        for line in new.location.first_line()..new.location.end_line() {
+            let view = &self.view;
+            if let Some(found) = self.lines.get_or_insert_default((new.location.block, line)) {
+                Arc::make_mut(found).record(id, new, view)?;
+            }
+        }
+        Ok(id)
+    }
+
+    /// A new block's history starts with a write to all of it.
+    pub(crate) fn add_block(&mut self, me: ThreadId, location: Location) {
+        let id = self.view.advance(me);
+        if !self.has_spawned || self.is_judging {
+            return;
+        }
+
+        let write = Access {
+            location,
+            writes: true,
+            is_atomic: false,
+        };
+        for number in location.first_line()..location.end_line() {
+            let line = Line {
+                accesses: vec![(id, write)],
+                atomics: Vec::new(),
+            };
+            self.lines.insert((location.block, number), Arc::new(line));
+        }
+    }
+
+    fn forget_woken(&mut self, addresses: Range) {
+        if self.woken.is_empty() {
+            return;
+        }
+        let has_any = self
+            .woken
+            .keys()
+            .any(|address| addresses.start <= *address && *address < addresses.end());
+        if has_any {
+            Arc::make_mut(&mut self.woken)
+                .retain(|address, _| *address < addresses.start || addresses.end() <= *address);
+        }
+    }
+
+    /// Freeing memory counts as writing it, and any later access faults so its history can go.
+    /// Checking races read-only before removing each line avoids copying shared lines just to drop
+    /// them.
+    pub(crate) fn forget_checked(&mut self, me: ThreadId, freed: Location) -> Result<(), Fault> {
+        if freed.addresses.size > 0 {
+            self.view.advance(me);
+        }
+        if self.has_spawned && !self.is_judging && freed.addresses.size > 0 {
+            let write = Access {
+                location: freed,
+                writes: true,
+                is_atomic: false,
+            };
+            for number in freed.first_line()..freed.end_line() {
+                let key = (freed.block, number);
+                if let Some(line) = self.lines.get(&key) {
+                    for &(old_id, old) in line.accesses.iter() {
+                        require(
+                            !old.conflicts(write) || self.view.contains(old_id),
+                            Fault::DataRace,
+                        )?;
+                    }
+                }
+                self.lines.remove(&key);
+            }
+        } else if self.has_spawned {
+            for number in freed.first_line()..freed.end_line() {
+                self.lines.remove(&(freed.block, number));
+            }
+        }
+        self.forget_woken(freed.addresses);
+        Ok(())
+    }
+
+    /// Removes a location's messages, latest first. If it has none, one holds what is there now.
+    pub(crate) fn take_messages(&mut self, location: Location, current: &[Byte]) -> Vec<Message>
+        ensures { 0 < length result }
+    {
+        let key = (location.block, location.first_line());
+        let holds = self
+            .lines
+            .get(&key)
+            .is_some_and(|line| line.atomics.iter().any(|atomic| atomic.addresses == location.addresses));
+        if holds
+            && let Some(line) = self.lines.get_mut(&key)
+            && let Some(messages) = Arc::make_mut(line).take_messages(location.addresses)
+        {
+            return messages;
+        }
+
+        // Nothing passes over the oldest message, so its access doesn't matter.
+        vec![Message {
+            access: AccessId::default(),
+            bytes: current.to_vec(),
+            view: View::default(),
+            is_update: false
+        }]
+    }
+
+    /// Drops each atomic's messages older than the newest one that every view in `views` has
+    /// seen, or all but the latest when `takes_latest`; an atomic whose one message every view
+    /// has seen and acquired, which `take_messages` makes again from memory; the accesses every
+    /// view has seen; and a line left empty. An access never reads or writes below the newest
+    /// message its thread has seen, and views only grow, a new thread's and a joiner's included,
+    /// so no run can read a dropped message, acquire anything from a dropped atomic, or race with
+    /// a dropped access. Only the parts and lines that change are copied out of the snapshots
+    /// sharing them.
+    pub(crate) fn prune(&mut self, views: &[&View], takes_latest: bool) {
+        if self.lines.is_empty() || views.is_empty() {
+            return;
+        }
+        let min_view = View::meet_all(views);
+        let mut removed = 0usize;
+        for part in self.lines.parts.iter_mut() {
+            if part.is_empty() {
+                continue;
+            }
+            let mut changing = Vec::new();
+            for (key, line) in part.iter() {
+                if line.is_prunable(views, &min_view, takes_latest) {
+                    changing.push(*key);
+                }
+            }
+            if changing.is_empty() {
+                continue;
+            }
+            let map = Arc::make_mut(part);
+            for key in changing {
+                let is_empty = match map.get_mut(&key) {
+                    Some(line) => {
+                        let line = Arc::make_mut(line);
+                        line.prune(views, &min_view, takes_latest);
+                        line.accesses.is_empty() && line.atomics.is_empty()
+                    }
+                    None => false,
+                };
+                if is_empty && map.remove(&key).is_some() {
+                    removed = removed.saturating_add(1);
+                }
+            }
+        }
+        self.lines.count = self.lines.count.saturating_sub(removed);
+    }
+
+    /// Puts back what `take_messages` took.
+    pub(crate) fn restore_messages(&mut self, location: Location, mut messages: Vec<Message>)
+        requires { 0 < length messages }
+    {
+        if self.has_spawned && !self.is_judging {
+            messages.truncate(limits::MAX_ATOMIC_MESSAGES);
+            let atomic = Atomic {
+                addresses: location.addresses,
+                messages,
+            };
+            if let Some(found) = self
+                .lines
+                .get_or_insert_default((location.block, location.first_line()))
+            {
+                Arc::make_mut(found).atomics.push(atomic);
+            }
+        }
+    }
+}

@@ -1,0 +1,322 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Waking some of the threads that wait at an address, in the middle machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes
+from Rattle.linux.specs.Lemmas.Follows.Futex.Queue use
+    Entry, queue_shrinks, queued_sleeps, requeues, with_queue, without_slots, woken_is_awake
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use in_window
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    assigned_other, assigned_own, own_task, seating_keeps
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsSeating, Local, Scene, Sees, Setup, ends_with, is_leaving, one_seat, processor_of, sleeps_on
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Lemmas.User.Kernel use is_drained
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned, no_patch
+from RattleThreads.Kernel use IsEnough, waits, wakes
+from RattleThreads.Machine use
+    Task, answered, asleep, by_kernel, count_below, entered, in_kernel, sleeps_at, wakes_some,
+    woken_up
+from RattleThreads.Runs use stays, then_steps
+from X86.Base.Bits use toNat
+from X86.Init use eqNat, ◌∈◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from X86.Std.List use Pairwise, head, tail
+use X86.Std.Option
+from X86User.Linux.State use ProcessState
+from X86User.Proofs.Basics use
+    any_eq_false, any_of_mem, contains_of_mem, mem_of_any, mem_of_contains
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub sits_in : (seats : ℕ → Option ThreadId) → ThreadId → (slot : ℕ) → Bool
+sits_in seats id slot = Option.any (λ it. eqb it id) (seats slot)
+
+abbrev pub is_among : (seats : ℕ → Option ThreadId) (slots : List ℕ) → ThreadId → Bool
+is_among seats slots id = List.any slots (sits_in seats id)
+
+is_seat : (found : Option ThreadId) (id : ThreadId)
+    → Option.any (λ it. eqb it id) found ≡ true
+    → found ≡ some id
+is_seat none _ never = absurd (false≢true never)
+is_seat (some _) _ same = grind_qf
+
+unless_woken : (is_woken : Bool) (old : Option ℕ) (address : ℕ)
+    → cond is_woken none old ≡ some address
+    → old ≡ some address
+unless_woken true _ address never = absurd (none-ne-some address never)
+unless_woken false _ _ same = same
+
+pub seated_sits : (seats : ℕ → Option ThreadId) (id : ThreadId) (slot : ℕ)
+    → seats slot ≡ some id
+    → sits_in seats id slot ≡ true
+seated_sits _ _ _ seated = rw seated grind_qf
+
+pub among_is_seated : (seats : ℕ → Option ThreadId) (slots : List ℕ) (id : ThreadId)
+    → is_among seats slots id ≡ true
+    → (slot : ℕ) × slot ∈ slots × (seats slot ≡ some id)
+among_is_seated seats slots id holds =
+    let found = mem_of_any (sits_in seats id) slots holds in
+    (found.0, found.1, is_seat (seats found.0) id found.2)
+
+count_more : (first rest : ℕ → Bool) (limit : ℕ)
+    → count_below limit rest ≤ count_below limit λ id. first id || rest id
+count_more _ _ zero = omega
+count_more first rest (suc limit) = grind_qf (count_more first rest limit)
+
+count_new : (first rest : ℕ → Bool) (new : ℕ)
+    → first new ≡ true
+    → rest new ≡ false
+    → (limit : ℕ) → new < limit
+    → count_below limit rest < count_below limit λ id. first id || rest id
+count_new _ _ _ _ _ zero below = absurd omega
+count_new first rest new is_first is_new (suc limit) below =
+    let cases : (new ≡ limit) ⊎ (new < limit) = omega in
+    elim cases [
+      | inl same ↦ grind_qf only (count_more first rest limit, is_first, is_new, same)
+      | inr less ↦ grind_qf only (count_new first rest new is_first is_new limit less)
+    ]
+
+pub count_among : (seats : ℕ → Option ThreadId) (limit : ℕ)
+    → ((a b : ℕ) (id : ThreadId) → seats a ≡ some id → seats b ≡ some id → a ≡ b)
+    → {slots : List ℕ} → Pairwise (λ (a b : ℕ). a ≢ b) slots
+    → ((slot : ℕ) → slot ∈ slots → (id : ThreadId) × (seats slot ≡ some id) × id < limit)
+    → List.length slots ≤ count_below limit (is_among seats slots)
+count_among _ _ _ Pairwise.nil _ = omega
+count_among seats limit one_seat (Pairwise.cons {a} {xs} differs rest) seated =
+    let own = seated a head in
+    let is_new = any_eq_false (sits_in seats own.0) xs λ other member.
+      by_cases (sits_in seats own.0 other)
+        (λ sits.
+          absurd (
+            differs other member (one_seat a other own.0 own.1 (is_seat (seats other) own.0 sits))))
+        λ off. off in
+    omega (count_among seats limit one_seat rest λ slot member. seated slot (tail member),
+      count_new (λ id. sits_in seats id a) (is_among seats xs) own.0
+        (seated_sits seats own.0 a own.1) is_new limit own.2)
+
+mod _ {processor : Processor} where
+  pub sleeps_at_means : (address : ℕ) (task : Task processor)
+      → sleeps_at address task ≡ Option.any (λ it. eqb it address) (sleeps_on task)
+  sleeps_at_means _ (in_kernel _ (waits _ _ _) (asleep _)) = refl
+  sleeps_at_means _ _ = refl
+
+  sleeper_is_plain : (task : Task processor)
+      → is_some (sleeps_on task) ≡ true
+      → (ends_with task ≡ none) × (is_leaving task ≡ false)
+  sleeper_is_plain (in_kernel _ (waits _ _ _) _) _ = (refl, refl)
+  sleeper_is_plain _ never = absurd (false≢true never)
+
+  abbrev pub waking :
+      (is_woken : ThreadId → Bool) (tasks : ThreadId → Task processor) → ThreadId → Task processor
+  waking is_woken tasks id = cond (is_woken id) (woken_up (tasks id)) (tasks id)
+
+  mod _ {seats : ℕ → Option ThreadId} {tasks : ThreadId → Task processor} {task_count : ℕ}
+      {group : ProcessState} (it : IsSeating seats tasks task_count group)
+      (is_woken : ThreadId → Bool)
+      (sleepers : (id : ThreadId)
+        → is_woken id ≡ true
+        → (slot : ℕ) × (seats slot ≡ some id) × (is_some (sleeps_on (tasks id)) ≡ true)) where
+    abbrev first_few : (limit : ℕ) → ThreadId → Task processor
+    first_few limit = waking (λ id. ltb id limit && is_woken id) tasks
+
+    same_tasks : (a b : ThreadId → Task processor)
+        → ((id : ThreadId) → a id ≡ b id)
+        → IsSeating seats a task_count group
+        → IsSeating seats b task_count group
+    same_tasks a b same =
+        let both : a ≡ b = λ i id. same id i in
+        subst (λ new. IsSeating seats new task_count group) both
+
+    seating_wakes_few : (limit : ℕ) → IsSeating seats (first_few limit) task_count group
+    seating_wakes_few zero = same_tasks tasks (first_few 0) (λ id. grind_qf only) it
+    seating_wakes_few (suc limit) =
+        by_cases (is_woken limit)
+          (λ woken.
+            let found = sleepers limit woken in
+            let plain = sleeper_is_plain (tasks limit) found.2 in
+            let same : first_few limit limit ≡ tasks limit = grind_qf only in
+            same_tasks (assigned (first_few limit) limit (woken_up (tasks limit)))
+              (first_few (suc limit)) (λ id. grind_qf only woken)
+              (seating_keeps limit (woken_up (tasks limit)) found.0 (seating_wakes_few limit)
+                found.1 (ap (ends_with {processor = processor}) same ∙ plain.0)
+                (ap (is_leaving {processor = processor}) same ∙ plain.1)))
+          λ skipped.
+            same_tasks (first_few limit) (first_few (suc limit)) (λ id. grind_qf only skipped)
+              (seating_wakes_few limit)
+
+    pub seating_wakes : IsSeating seats (waking is_woken tasks) task_count group
+    seating_wakes =
+        same_tasks (first_few task_count) (waking is_woken tasks)
+          (λ id.
+            by_cases (is_woken id)
+              (λ woken.
+                let found = sleepers id woken in
+                grind_qf only (woken, it.in_bounds found.0 id found.1))
+              λ skipped. grind_qf only skipped)
+          (seating_wakes_few task_count)
+
+abbrev pub WaitsAt : List Entry → (address slot : ℕ) → Type 0
+WaitsAt queue address slot =
+    (entry : Entry) × entry ∈ queue × (entry.0 ≡ slot) × (toNat entry.1.address ≡ address)
+
+pub more_is_enough : (count : Option ℕ) (fewer more : ℕ)
+    → fewer ≤ more
+    → IsEnough count (some fewer)
+    → IsEnough count (some more)
+more_is_enough (some _) _ _ order enough = omega
+more_is_enough none _ _ _ never = never
+
+-- Slots that a wake of `count` threads may pick.
+pub record IsChoice (queue : List Entry) (address : ℕ) (count : Option ℕ) (chosen : List ℕ)
+    : Type 0 where
+  pub all_wait : (slot : ℕ) → slot ∈ chosen → WaitsAt queue address slot
+  pub are_enough :
+      (Pairwise (λ (a b : ℕ). a ≢ b) chosen × IsEnough count (some (List.length chosen)))
+      ⊎ ((slot : ℕ) → WaitsAt queue address slot → slot ∈ chosen)
+
+mod _ {setup : Setup} {slot : ℕ} {local : Local setup} {now : Scene setup}
+    (sees : Sees slot local now) {address : ℕ} {count : Option ℕ} {chosen : List ℕ}
+    (picked : IsChoice now.kernel.futexQueue address count chosen) where
+  chosen_sleeps : (id : ThreadId)
+      → is_among now.seats chosen id ≡ true
+      → sleeps_on (now.process.tasks id) ≡ some address
+  chosen_sleeps id holds =
+      let found = among_is_seated now.seats chosen id holds in
+      let waiter = picked.all_wait found.0 found.1 in
+      queued_sleeps sees.scene.queue waiter.0 id waiter.1 (ap now.seats waiter.2 ∙ found.2)
+      ∙ ap some waiter.3
+
+  chosen_sleeps_at : (id : ThreadId)
+      → is_among now.seats chosen id ≡ true
+      → sleeps_at address (now.process.tasks id) ≡ true
+  chosen_sleeps_at id holds =
+      sleeps_at_means address (now.process.tasks id)
+      ∙ seated_sits (λ _. sleeps_on (now.process.tasks id)) address 0 (chosen_sleeps id holds)
+
+  wakes_enough :
+      IsEnough count (some (count_below now.process.task_count (is_among now.seats chosen)))
+      ⊎ ((id : ThreadId) → is_among now.seats chosen id ≡ sleeps_at address (now.process.tasks id))
+  wakes_enough = elim picked.are_enough [
+    | inl many ↦
+        let bound =
+          count_among now.seats now.process.task_count (one_seat sees.scene.seating) many.0
+            λ other member.
+              let waiter = picked.all_wait other member in
+              let old = sees.scene.queue.has_only waiter.0 waiter.1 in
+              (old.0, ap now.seats (sym waiter.2) ∙ old.1,
+                sees.scene.seating.in_bounds waiter.0.0 old.0 old.1) in
+        inl (
+          more_is_enough count (List.length chosen)
+            (count_below now.process.task_count (is_among now.seats chosen)) bound many.1)
+    | inr every ↦ inr λ id.
+        by_cases (sleeps_at address (now.process.tasks id))
+          (λ here.
+            let sleeping =
+              is_seat (sleeps_on (now.process.tasks id)) address
+                (sym (sleeps_at_means address (now.process.tasks id)) ∙ here) in
+            let found = sees.scene.queue.has_all id address sleeping in
+            let same =
+              some-injective _ _
+                (sym (queued_sleeps sees.scene.queue found.0 id found.1 found.2) ∙ sleeping) in
+            any_of_mem (sits_in now.seats id) (every found.0.0 (found.0, found.1, refl, same))
+              (seated_sits now.seats id found.0.0 found.2)
+            ∙ sym here)
+          λ elsewhere.
+            by_cases (is_among now.seats chosen id)
+              (λ holds. holds ∙ sym (chosen_sleeps_at id holds)) λ off. off ∙ sym elsewhere
+  ]
+
+  mod _ (registers : Registers) (result : ℤ)
+      (is_waker : local.task ≡ in_kernel registers (wakes address count) entered) where
+    abbrev finished : Task (processor_of setup)
+    finished = in_kernel registers (wakes address count) (answered result)
+
+    abbrev tasks_after : ThreadId → Task (processor_of setup)
+    tasks_after = assigned (waking (is_among now.seats chosen) now.process.tasks) local.id finished
+
+    waker_task : now.process.tasks local.id ≡ in_kernel registers (wakes address count) entered
+    waker_task = own_task sees (ap (sleeps_on {processor = processor_of setup}) is_waker) ∙ is_waker
+
+    sleeps_after : (id : ThreadId)
+        → sleeps_on (tasks_after id)
+          ≡ cond (is_among now.seats chosen id) none (sleeps_on (now.process.tasks id))
+    sleeps_after id = grind_qf only (woken_is_awake (now.process.tasks id),
+        ap (sleeps_on {processor = processor_of setup}) waker_task)
+
+    pub wakes_chosen :
+        (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → now.process.memory.buffers local.id ≡ [])
+        → Becomes slot
+            (record { local = local; pins = []; may_have_stored = true; is_returning = false })
+            now
+            (with_queue now.kernel (without_slots chosen now.kernel.futexQueue))
+            now.events
+            (record local {
+              task = in_kernel registers (wakes address count) (answered result);
+              seen = no_patch;
+            })
+    wakes_chosen is_drained =
+        let is_woken = is_among now.seats chosen in
+        let left_alone : waking is_woken now.process.tasks local.id
+            ≡ in_kernel registers (wakes address count) entered =
+          by_cases (is_woken local.id)
+            (λ holds. absurd (
+              none-ne-some _ (
+                ap (sleeps_on {processor = processor_of setup}) (sym waker_task)
+                ∙ chosen_sleeps local.id holds)))
+            λ off.
+              ap (λ b. cond b (woken_up (now.process.tasks local.id)) (now.process.tasks local.id))
+                off
+              ∙ waker_task in
+        requeues sees (without_slots chosen now.kernel.futexQueue) tasks_after finished
+          (then_steps local.id sees.scene.is_running
+            (by_kernel waker_task
+              (wakes_some is_woken result is_drained chosen_sleeps_at wakes_enough))
+            stays)
+          (queue_shrinks sees.scene.queue chosen tasks_after
+            (λ other id seated is_left.
+              by_cases (is_woken id)
+                (λ holds.
+                  let found = among_is_seated now.seats chosen id holds in
+                  absurd (false≢true (
+                    sym is_left
+                    ∙ ap (List.contains chosen)
+                        (one_seat sees.scene.seating other found.0 id seated found.2)
+                    ∙ contains_of_mem found.1)))
+                λ off.
+                  sleeps_after id ∙ ap (λ b. cond b none (sleeps_on (now.process.tasks id))) off)
+            (λ other id seated is_gone.
+              sleeps_after id
+              ∙ ap (λ b. cond b none (sleeps_on (now.process.tasks id)))
+                  (any_of_mem (sits_in now.seats id) (mem_of_contains chosen other is_gone)
+                    (seated_sits now.seats id other seated)))
+            λ id at found.
+              unless_woken (is_woken id) (sleeps_on (now.process.tasks id)) at
+                (sym (sleeps_after id) ∙ found))
+          (seating_keeps local.id finished slot
+            (seating_wakes sees.scene.seating is_woken λ id holds.
+              let found = among_is_seated now.seats chosen id holds in
+              (found.0, found.2, ap is_some (chosen_sleeps id holds)))
+            sees.knows.seat (ap (ends_with {processor = processor_of setup}) left_alone)
+            (ap (is_leaving {processor = processor_of setup}) left_alone))
+          (λ other differ.
+            let same =
+              assigned_other (waking is_woken now.process.tasks) local.id other finished differ in
+            let either =
+              λ (b : Bool). cond b (woken_up (now.process.tasks other)) (now.process.tasks other) in
+            by_cases (is_woken other)
+              (λ holds. inr (ap is_some (chosen_sleeps other holds), same ∙ ap either holds))
+              λ off. inl (same ∙ ap either off))
+          (inl (assigned_own (waking is_woken now.process.tasks) local.id finished))
+          λ at. ap (λ (task : Task (processor_of setup)). in_window task at) is_waker

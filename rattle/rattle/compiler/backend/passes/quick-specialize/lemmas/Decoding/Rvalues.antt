@@ -1,0 +1,765 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rvalues that have rows of their own.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use binary_op_of
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Building use
+    AddsNoLeaf, AddsRow, DoesIf, IsAccess, IsPlainRow, KeepsKnowledge, row_of, state_of
+from Rattle.specializer.specs.Internal.Decoding use
+    Advanced, AreFair, Claim, FindsRow, GivesIfAny, HasTypeAt, IsFairValue, IsFit, IsKnownRow,
+    IsListRead, IsOrderly, IsPointed, IsRead, IsThere, IsVariableType, NamesOwn, ReadsWholePlace,
+    Step
+from Rattle.specializer.specs.Internal.Scoping use AppendsRow
+from Rattle.specializer.specs.Internal.Tables use
+    HasFlags, flags_of, has_folds, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Lemmas.Decoding.Operands use
+    first_is_read, may_read, plain_row, rest_is_read
+from Rattle.specializer.specs.Lemmas.Decoding.Places use gives_up
+from Rattle.specializer.specs.Lemmas.Decoding.Pushing use lists_last, own_type_fits
+from Rattle.specializer.specs.Lemmas.Decoding.Steps use
+    IsPassed, Setup, all_fair, did, knowing, noted, step_then, step_to, still_fair, still_fit
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.types use code-Instruction as Instruction, code-Op as Op
+from Rattle.specializer_rules.specs.Alike use has_place, reads_term
+from Rattle.specializer_rules.specs.Building use
+    Expects, IsWorld, Lasts, Scene, State, World, has_list, is_lasting, is_target
+from Rattle.specializer_rules.specs.Decoded use
+    AreFor, AreRead, Finds, Given, IsAt, IsFound, IsRowFor, Point, ReadsList, ReadsOperand, Runs
+from Rattle.specializer_rules.specs.Decoding use
+    Assigned, Fact, IsSource, IsTypeTerm, place_reads as reads_of_place, rvalue_reads
+from Rattle.specializer_rules.specs.Finished use operands_in
+from Rattle.specializer_rules.specs.Following use Side
+from Rattle.specializer_rules.specs.Lemmas.Building.Lasting use expected
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Giving use forwarded
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Points use
+    at_next, finds_as, finds_here, finds_then, moved, names_then
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Rvalues use emitted, in_step
+from Rattle.specializer_rules.specs.Lemmas.Scoping use CanPass, place_reads, reads_values
+from Rattle.specializer_rules.specs.Moves use Assigned as IsAssigned, Computed, Names
+from Rattle.specializer_rules.specs.Remembering use spares_store
+from Rattle.specializer_rules.specs.Scoping use
+    IfRow, IsBase, IsFree, IsStraight, ReadsValues, is_control
+from Rattle.specializer_rules.specs.Using use IsFairRow, IsOver
+from RattleDenotation.Denotation use Flow
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Declarations
+from RattleLists.Cases use same_some
+from RattleLists.Elements use is_below, or_is
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use slice
+from RattleSpecializer.Meaning use Ready
+from RattleSpecializer.Proofs.Pairs use partner_at
+from RattleSpecializer.Proofs.Spans use in_slice, slice_at
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub CanEmit : Builder → Decoder → Instruction → Type 0
+CanEmit b d row = IsPlainRow b row × IsPassed b d (some (instruction_of row))
+
+abbrev pub FindsRowFor : Mir.Rvalue → (ty : ℕ) → Instruction → Claim
+FindsRowFor own ty row scene source _ old new =
+    (point : Point scene.Index)
+    → IsAt scene source old point
+    → AreRead scene source point (rvalue_reads own)
+    → Finds scene source old new point
+        λ ready facts. IsRowFor scene source ready facts (instruction_of row) ty own
+
+-- All that the row reads has been read.
+abbrev pub Prepared :
+    (old new : Builder) (earlier later : Decoder) → Mir.Rvalue → (ty : ℕ) → Instruction → Type 1
+Prepared old new earlier later own ty row =
+    Step (IsVariableType old ty) (CanEmit new later row) old new earlier later
+      (FindsRowFor own ty row)
+    × (new.is_reachable ≡ old.is_reachable)
+
+pub variable_in_world : {world : World} {state : State} (target ty : ℕ)
+    → Expects world state
+    → HasTypeAt state target ty
+    → get_elem? world.variables target ≡ some ty
+variable_in_world target _ expects (entry, found, is) =
+    expects.variables target entry found ∙ ap some is
+
+pub variable_fits :
+    {declarations : Declarations} {site : ℕ} {old new : Builder} {earlier later : Decoder} (ty : ℕ)
+    → Advanced declarations site old new earlier later
+    → IsVariableType old ty
+    → IsOver (state_of new) ⊎ IsFit new later ty
+variable_fits {new = new} {later = later} _ moved (target, (entry, found, is)) =
+    elim moved.orderly.uses [
+      | inl over ↦ inl over
+      | inr uses ↦
+          let (now, there, same) = moved.advances.lasts.variables target entry found in
+          inr (subst (IsFit new later) (same ∙ is) (uses.variables target now there).0)
+    ]
+
+pub prepared :
+    {old new : Builder} {earlier later : Decoder} {R : Type 0} {P : Claim} (own : Mir.Rvalue)
+    (ty : ℕ) (row : Instruction)
+    → Step Unit R old new earlier later P × (new.is_reachable ≡ old.is_reachable)
+    → ((declarations : Declarations) (site : ℕ)
+        → IsOrderly old earlier declarations site × Advanced declarations site old new earlier later
+        → IsOver (state_of new) ⊎ IsFit new later ty
+        → R
+        → CanEmit new later row)
+    → ((scene : Scene) (source : Side) (watched : Assigned)
+        → Setup new later scene source watched
+        → P scene source watched (state_of old) (state_of new)
+        → FindsRowFor own ty row scene source watched (state_of old) (state_of new))
+    → Prepared old new earlier later own ty row
+prepared _ ty _ (step, alive) can finds =
+    (step_to step (λ _ _ _ _. tt)
+        (λ declarations site facts typed.
+          can declarations site facts (variable_fits ty facts.1 typed))
+        λ scene source watched setup _. finds scene source watched setup,
+      alive)
+
+-- ## Writing the row
+
+mod _ {old middle new : Builder} {earlier later : Decoder} (own : Mir.Rvalue) (ty : ℕ)
+    (row : Instruction) (result : ℕ) (first : Prepared old middle earlier later own ty row) where
+  written : {Q : Type 0} {P : Scene → State → State → Type 1}
+      → DoesIf Q middle new (2 ^ 32) P
+      → AddsRow middle new row result × AddsNoLeaf middle new × AppendsRow middle new row result
+      → KeepsKnowledge middle new
+      → (IsPlainRow middle row → Q)
+      → ((scene : Scene) (is_world : IsWorld scene.world) (source : Side)
+            (is_source : IsSource scene.world source) (point : Point scene.Index)
+            (rest : scene.Index → Flow → Code Flow) (target : ℕ)
+          → get_elem? scene.world.variables target ≡ some ty
+          → IsAt scene source (state_of middle) point
+          → P scene (state_of middle) (state_of new)
+          → Runs scene source rest (Mir.assign target own) point
+            × AreRead scene source point (rvalue_reads own)
+          → IsRowFor scene source point.ready point.facts (instruction_of row) ty own
+          → Names scene
+              (state_of middle)
+              (state_of new)
+              point.ready
+              (Given scene source rest point.P target result)
+              result)
+      → Step
+          (IsVariableType old ty)
+          (IsFairValue new later result)
+          old new earlier later
+          (GivesIfAny own ty (Some result))
+  written does adds keeps needs gives =
+      step_then _
+        (knowing (Lasts (state_of old) (state_of middle)) first.0
+          λ _ _ (_, moved) _ _. moved.advances.lasts)
+        (knowing (Lasts (state_of middle) (state_of new))
+          (did later _ [] [ result ] does adds (inr keeps.variables)
+            (omega only (ap length keeps.trail), ap length keeps.variables))
+          λ _ _ (_, moved) _ _. moved.advances.lasts)
+        (λ _ _ _ _ (plain, passed).
+          ((needs plain, passed, λ _ never. absurd never), λ _ (fair, _). fair result (inl refl)))
+        λ scene source _ setup finds (does_it, lasts) value target is typed point rest here runs
+            are_read.
+          let world = setup.sees.is_world in
+          let serves = setup.serves.is_source in
+          let (reads, earlier_lasts) = finds here.under_way.marked in
+          let one = reads point here are_read in
+          let same : value ≡ result = cc only is in
+          rw same (
+            names_then scene world source serves one (
+              gives scene world source serves _ rest target
+                (variable_in_world target ty
+                  (expected earlier_lasts (expected lasts setup.sees.foresees.expects)) typed)
+                (at_next scene world source serves one (first.1 ∙ here.is_reachable)) does_it
+                (runs, are_read) one.found))
+
+  pub row_emitted :
+      DoesIf (IsPlainRow middle row) middle new (2 ^ 32) (λ scene before now.
+        Computed scene before now (instruction_of row) result
+        × IsAssigned scene before now (instruction_of row) result)
+      → AddsRow middle new row result × AddsNoLeaf middle new × AppendsRow middle new row result
+      → KeepsKnowledge middle new
+      → Step
+          (IsVariableType old ty)
+          (IsFairValue new later result)
+          old new earlier later
+          (GivesIfAny own ty (Some result))
+  row_emitted does adds keeps =
+      written does adds keeps (λ p. p)
+        λ scene world source serves point rest target found here.
+          emitted scene world source serves point rest target ty found _ _ here (instruction_of row)
+            result own
+
+  pub row_loaded : {S : Scene → State → State → Type 1}
+      → DoesIf (HasFlags row × IsAccess row) middle new (2 ^ 32) (λ scene before now.
+        S scene before now
+        × (¬ (row.op ≡ Op.Store) → IsAssigned scene before now (instruction_of row) result))
+      → AddsRow middle new row result × AddsNoLeaf middle new × AppendsRow middle new row result
+      → KeepsKnowledge middle new
+      → IsAccess row
+        × ¬ (row.op ≡ Op.Store)
+        × ¬ (op_of row.op ≡ Theory.construct)
+        × (row.ty ≡ ty)
+        × ((source : Side) → spares_store source.context own ≡ true)
+      → Step
+          (IsVariableType old ty)
+          (IsFairValue new later result)
+          old new earlier later
+          (GivesIfAny own ty (Some result))
+  row_loaded does adds keeps (access, loads, plain, typed, spares) =
+      written does adds keeps (λ p. (p.has_flags, access))
+        λ scene world source serves point rest target found here (_, step) facts is_for.
+          in_step scene world source serves point rest target ty found _ _ here (instruction_of row)
+            result own (step loads) facts (is_for, plain) (typed, spares source)
+
+-- ## What may be written
+
+abbrev pub IsSimple : Theory.Op → Type 0
+IsSimple op =
+    (has_list op ≡ false)
+    × IsStraight op
+    × (is_lasting op ≡ true)
+    × (is_target op ≡ false)
+    × (has_folds (flags_of op) ≡ false)
+
+mod _ (b : Builder) (d : Decoder) (op : Op) (ty first second term : ℕ) where
+  abbrev row : Instruction
+  row = row_of op (flags_of (op_of op)) ty first second term
+
+  simple_row :
+      IsSimple (op_of op)
+      → IsOver (state_of b) ⊎ IsFit b d ty
+      → ((reads_term (op_of op) ≡ true) ⊎ (has_place (op_of op) ≡ true) → IsFit b d term)
+      → ((value : ℕ)
+          → IsIn value (operands_in (tables_of b.store) (instruction_of row))
+          → IsThere b d value)
+      → ReadsValues (IsFree (state_of b).out) (tables_of b.store) (instruction_of row)
+        × (has_place (op_of op) ≡ true → IfRow (IsBase (state_of b).out) first)
+      → CanEmit b d row
+  simple_row (no_list, straight, lasts, no_target, kept) typed fits there (values, base) =
+      (record {
+        has_flags = inl refl;
+        is_lasting = lasts;
+        is_no_target = no_target;
+        lists_last = λ never. absurd (false≢true (sym no_list ∙ never));
+      },
+        λ it is.
+          subst
+            (λ own.
+              (IsOver (state_of b) ⊎ IsFairRow (IsFit b d) (tables_of b.store) own)
+              × IsKnownRow b d own
+              × CanPass (state_of b) own)
+            (same_some is)
+            (elim typed [
+              | inl over ↦ inl over
+              | inr fit ↦
+                  plain_row b d row _ (no_list, refl) (λ _. fit,
+                      elim [
+                        | inl p ↦ fits (inl p)
+                        | inr (inl p) ↦ fits (inr p)
+                        | inr (inr never) ↦
+                            absurd (false≢true (sym straight.0 ∙ ap is_control never))
+                      ])
+                    there
+            ],
+              record {
+                call = λ never. absurd (false≢true (sym no_list ∙ ap has_list never));
+                other = λ never. absurd (false≢true (sym no_list ∙ ap has_list never));
+                address = λ (_, folds) _. absurd (false≢true (sym kept ∙ folds));
+                valued = λ (_, folds). absurd (false≢true (sym kept ∙ folds));
+              },
+              (straight, kept, values, base)))
+
+  pub can_compute : (values : List ℕ)
+      → IsSimple (op_of op)
+        × (has_place (op_of op) ≡ false)
+        × (operands_in (tables_of b.store) (instruction_of row) ≡ values)
+      → IsOver (state_of b) ⊎ IsFit b d ty
+      → (reads_term (op_of op) ≡ true → IsFit b d term)
+      → AreFair b d values
+      → CanEmit b d row
+  can_compute _ (simple, no_place, operands) typed fits fair =
+      let each =
+        λ (value : ℕ) (p : IsIn value (operands_in (tables_of b.store) (instruction_of row))).
+          fair value (subst (IsIn value) operands p) in
+      simple_row simple typed
+        (elim [ inl p ↦ fits p | inr never ↦ absurd (false≢true (sym no_place ∙ never)) ])
+        (λ value p. (each value p).0)
+        (reads_values _ (tables_of b.store) (instruction_of row) λ value p. (each value p).1,
+          λ never. absurd (false≢true (sym no_place ∙ never)))
+
+  pub can_access :
+      IsSimple (op_of op) × (has_place (op_of op) ≡ true)
+      → IsOver (state_of b) ⊎ IsFit b d ty
+      → IsPointed b d true (first, term)
+      → (Theory.reads_b (op_of op) ≡ true → IsFairValue b d second)
+      → CanEmit b d row
+  can_access (simple, place) typed record { fair = base; fits = fits; .. } stored =
+      simple_row simple typed (λ _. fits)
+        (λ value p. elim (place_reads (tables_of b.store) (instruction_of row) value place p) [
+          | inl is ↦ rw is base.0
+          | inr (reads, is) ↦ rw is (stored reads).0
+        ])
+        ((λ never. absurd (false≢true (sym never ∙ place)), λ p. (stored p).1), λ _. base.1)
+
+pub one_fair :
+    (b : Builder) (d : Decoder) (value : ℕ) → IsFairValue b d value → AreFair b d [ value ]
+one_fair _ _ _ fair _ (inl is) = rw is fair
+one_fair _ _ _ _ _ (inr never) = absurd never
+
+pub both_fair : (b : Builder) (d : Decoder) (first second : ℕ)
+    → IsFairValue b d first
+    → IsFairValue b d second
+    → AreFair b d [ first, second ]
+both_fair _ _ _ _ fair _ _ (inl is) = rw is fair
+both_fair b d _ second _ fair value (inr later) = one_fair b d second fair value later
+
+-- ## Each form
+
+abbrev pub HasRead :
+    (old new : Builder) (earlier later : Decoder) → Mir.Operand → (value : ℕ) → Type 1
+HasRead old new earlier later a value =
+    Step Unit (IsRead old new later value) old new earlier later
+      (λ scene source _ before now. ReadsOperand scene source before now a value)
+    × (new.is_reachable ≡ old.is_reachable)
+
+abbrev pub HasTyped : Builder → (earlier later : Decoder) → Mir.Ty → (term : ℕ) → Type 1
+HasTyped b earlier later own term =
+    Step Unit (IsFit b later term) b b earlier later
+      λ scene source _ _ _. IsTypeTerm scene.world source own term × Unit {1}
+
+mod _ {old new : Builder} {earlier later : Decoder} (ty : ℕ) where
+  pub from_operand : (a : Mir.Operand) (value : ℕ)
+      → HasRead old new earlier later a value
+      → Step
+          (IsVariableType old ty)
+          (IsFairValue new later value)
+          old new earlier later
+          (GivesIfAny (Mir.operand a) ty (Some value))
+  from_operand a value (read, alive) =
+      step_to
+        (knowing (Lasts (state_of old) (state_of new)) read
+          λ _ _ (_, moved) _ _. moved.advances.lasts)
+        (λ _ _ _ _. tt) (λ _ _ _ _ (_, fair). fair)
+        λ scene source _ setup _ (reads, lasts) other target is typed point rest here runs are_read.
+          let world = setup.sees.is_world in
+          let serves = setup.serves.is_source in
+          let one = reads point here (may_read scene source point a value are_read) in
+          let same : other ≡ value = cc only is in
+          rw same (
+            names_then scene world source serves one (
+              forwarded scene world source serves _ rest target ty value a
+                (at_next scene world source serves one (alive ∙ here.is_reachable), runs, tt)
+                (variable_in_world target ty (expected lasts setup.sees.foresees.expects) typed)
+                (one.found, are_read)))
+
+  pub from_address : (place : Mir.Place) (to : ℕ × ℕ)
+      → Step Unit
+          (IsPointed new later false to)
+          old new earlier later
+          (ReadsWholePlace place false to (graph_of new.terms))
+      → Step
+          (IsVariableType old ty)
+          (IsFairValue new later to.0)
+          old new earlier later
+          (GivesIfAny (Mir.address_of place) ty (Some to.0))
+  from_address _ to read =
+      step_to read (λ _ _ _ _. tt) (λ _ _ _ _ pointed. pointed.value refl)
+        λ _ _ _ _ _ reads other target is (entry, found, _).
+          let same : other ≡ to.0 = cc only is in
+          rw same (reads.2 refl target (is_below (state_of old).variables target found))
+
+  pub place_prepared : (op : Op) (own : Mir.Rvalue) (place : Mir.Place) (to : ℕ × ℕ)
+      → let row = row_of op (flags_of (op_of op)) ty to.0 0 to.1 in
+        IsSimple (op_of op) × (has_place (op_of op) ≡ true) × (Theory.reads_b (op_of op) ≡ false)
+        → (rvalue_reads own ≡ reads_of_place place)
+          × ((scene : Scene) (source : Side) (ready : Ready) (facts : List Fact)
+              → IsFound scene source place to.0 to.1 ready facts
+              → IsRowFor scene source ready facts (instruction_of row) ty own)
+        → Step Unit
+            (IsPointed new later true to)
+            old new earlier later
+            (ReadsWholePlace place true to (graph_of new.terms))
+          × (new.is_reachable ≡ old.is_reachable)
+        → Prepared old new earlier later own ty row
+  place_prepared op own _ to (simple, place, single) (operands, is_for) read =
+      prepared own ty _ read
+        (λ _ _ _ typed pointed.
+          can_access new later op ty to.0 0 to.1 (simple, place) typed pointed
+            λ never. absurd (false≢true (sym single ∙ never)))
+        λ scene source _ setup reads point here are_read.
+          let one = reads.1 refl point here (rw operands at are_read) in
+          finds_as scene setup.sees.is_world source setup.serves.is_source one
+            (is_for scene source _ _ one.found.0)
+
+  pub unary_prepared :
+      (op : Mir.UnaryOp) (kind : Op) (own : Mir.Ty) (a : Mir.Operand) (row : Instruction)
+      → (op_of kind ≡ Theory.unary op)
+        × (row ≡ row_of kind (flags_of (op_of kind)) ty row.a 0 row.c)
+      → Step Unit
+          (IsRead old new later row.a × IsFit new later row.c)
+          old new earlier later
+          (FindsRow a own row)
+        × (new.is_reachable ≡ old.is_reachable)
+      → Prepared old new earlier later (Mir.unary op own a) ty row
+  unary_prepared op kind own a row (is_unary, is) read =
+      prepared (Mir.unary op own a) ty row read
+        (λ _ _ _ typed ((_, fair), fits). rw is (
+          can_compute new later kind ty row.a 0 row.c [ row.a ]
+            (rw is_unary ((refl, (refl, refl), refl, refl, refl), refl, refl)) typed (λ _. fits)
+            (one_fair new later row.a fair)))
+        λ scene source _ setup reads point here are_read.
+          let one = reads point here are_read in
+          finds_as scene setup.sees.is_world source setup.serves.is_source one
+            (ap (λ (it : Instruction). op_of it.op) is ∙ is_unary,
+              ap (λ (it : Instruction). it.ty) is, one.found.1, one.found.0)
+
+  pub cast_prepared :
+      {between : Decoder} (kind : Op) (own : Mir.Rvalue) (from to : Mir.Ty) (a : Mir.Operand)
+      (term : ℕ) (row : Instruction)
+      → let op = op_of kind in
+        let made = row_of kind (flags_of op) term row.a 0 row.c in
+        (IsSimple op
+            × (has_place op ≡ false)
+            × (operands_in (tables_of new.store) (instruction_of made) ≡ [ row.a ]))
+          × (row ≡ made)
+        → (rvalue_reads own ≡ [ a ])
+          × ((scene : Scene) (source : Side) (ready : Ready) (facts : List Fact)
+              → (op_of row.op ≡ op)
+                × IsTypeTerm scene.world source to row.ty
+                × IsTypeTerm scene.world source from row.c
+                × IsIn (row.a, a) facts
+              → IsRowFor scene source ready facts (instruction_of row) ty own)
+        → HasTyped old earlier between to term
+        → Step Unit
+            (IsRead old new later row.a × IsFit new later row.c)
+            old new between later
+            (FindsRow a from row)
+          × (new.is_reachable ≡ old.is_reachable)
+        → Prepared old new earlier later own ty row
+  cast_prepared kind own from to a term row (simple, is) (operands, is_for) typed (read, alive) =
+      prepared own ty row
+        (step_then
+            {Gives = IsFit new later term × IsFairValue new later row.a × IsFit new later row.c}
+            {S = λ scene source watched before now.
+              (scene.mark ≤ length before.trail → IsTypeTerm scene.world source to term)
+              × FindsRow a from row scene source watched before now}
+            Unit typed read
+            (λ _ _ _ _ fits. (tt,
+              λ moved ((_, fair), also_fits).
+                (still_fit old new moved.advances.own moved.notes term fits, fair, also_fits)))
+            λ _ _ _ _ is_term reads. (λ mark. (is_term mark).0, reads),
+          alive)
+        (λ _ _ _ _ (fits, fair, also_fits). rw is (
+          can_compute new later kind term row.a 0 row.c [ row.a ] simple (inr fits) (λ _. also_fits)
+            (one_fair new later row.a fair)))
+        λ scene source _ setup (is_term, reads) point here are_read.
+          let one = reads point here (rw operands at are_read) in
+          finds_as scene setup.sees.is_world source setup.serves.is_source one (
+            is_for scene source _ _ (ap (λ (it : Instruction). op_of it.op) is,
+              rw (ap (λ (it : Instruction). it.ty) is) (is_term here.under_way.marked), one.found.1,
+              one.found.0))
+
+  pub binary_prepared :
+      {middle : Builder} {x y : Decoder} (op : BinaryOp) (own : Mir.Ty) (a b : Mir.Operand)
+      (left right term : ℕ)
+      → HasRead old middle earlier x a left
+      → HasRead middle new x y b right
+      → HasTyped new y later own term
+      → Prepared old new earlier later
+          (Mir.binary (binary_op_of op) own a b)
+          ty
+          (row_of (Op.Binary op) 11 ty left right term)
+  binary_prepared {middle} {y = y} op own a b left right term (first, alive) (second, still) typed =
+      let both =
+        step_then {Gives = AreFair new y [ left, right ]}
+          {S = λ scene source _ before now.
+            (point : Point scene.Index)
+            → IsAt scene source before point
+            → AreRead scene source point [ a, b ]
+            → Finds scene source before now point
+                λ _ facts. IsIn (left, a) facts × IsIn (right, b) facts}
+          Unit first second
+          (λ _ _ _ _ (_, fair). (tt,
+            λ moved (_, also_fair).
+              both_fair new y left right (still_fair moved left fair) also_fair))
+          λ scene source _ setup reads also_reads point here are_read.
+            let world = setup.sees.is_world in
+            let serves = setup.serves.is_source in
+            let one = reads here.under_way.marked point here (
+              may_read scene source point a left
+                λ m p. first_is_read source.context m a [ b ] (are_read m p)) in
+            let two =
+              also_reads _ (at_next scene world source serves one (alive ∙ here.is_reachable)) (
+                may_read scene source
+                  (moved scene world source serves point one.goes_on.more one.facts) b right
+                  λ m p. rest_is_read source.context m a [ b ] (are_read m p)) in
+            finds_then scene world source serves one two (two.keeps _ one.found, two.found) in
+      prepared (Mir.binary (binary_op_of op) own a b) ty _
+        (step_then {Gives = AreFair new later [ left, right ] × IsFit new later term}
+            {S = λ scene source _ before now.
+              (point : Point scene.Index)
+              → IsAt scene source before point
+              → AreRead scene source point [ a, b ]
+              → Finds scene source before now point λ _ facts.
+                (IsIn (left, a) facts × IsIn (right, b) facts)
+                × IsTypeTerm scene.world source own term}
+            Unit both typed
+            (λ _ _ _ _ fair.
+              (tt, λ now fits. (λ value p. still_fair now value (fair value p), fits)))
+            λ scene source _ setup reads (is_term, _) point here are_read.
+              let one = reads here.under_way.marked point here are_read in
+              finds_as scene setup.sees.is_world source setup.serves.is_source one
+                (one.found, is_term),
+          still ∙ alive)
+        (λ _ _ _ fit (fair, fits).
+          can_compute new later (Op.Binary op) ty left right term [ left, right ]
+            ((refl, (refl, refl), refl, refl, refl), refl, refl) fit (λ _. fits) fair)
+        λ scene source _ setup reads point here are_read.
+          let one = reads point here are_read in
+          finds_as scene setup.sees.is_world source setup.serves.is_source one
+            (refl, refl, one.found.1, one.found.0.0, one.found.0.1)
+
+  pub variant_prepared : (a : Mir.Operand) (value : ℕ)
+      → HasRead old new earlier later a value
+      → Prepared old new earlier later (Mir.variant_of a) ty (row_of Op.VariantOf 9 ty value 0 0)
+  variant_prepared a value read =
+      prepared (Mir.variant_of a) ty _ read
+        (λ _ _ _ fit (_, fair).
+          can_compute new later Op.VariantOf ty value 0 0 [ value ]
+            ((refl, (refl, refl), refl, refl, refl), refl, refl) fit
+            (λ never. absurd (false≢true never)) (one_fair new later value fair))
+        λ scene source _ setup reads point here are_read.
+          let one = reads point here (may_read scene source point a value are_read) in
+          finds_as scene setup.sees.is_world source setup.serves.is_source one
+            (refl, refl, one.found)
+
+pub extract_prepared :
+    {old new : Builder} {earlier between : Decoder} (ty : ℕ) (a : Mir.Operand) (is_supported : Bool)
+    (value variant index key : ℕ)
+    → HasRead old new earlier between a value
+    → (is_supported ≡ true
+        → (between.is_supported ≡ true) × (key / 2 ^ 16 ≡ variant) × (key % 2 ^ 16 ≡ index))
+    → Prepared old new earlier
+        (record between { is_supported = is_supported })
+        (Mir.extract a variant index)
+        ty
+        (row_of Op.Extract 9 ty value key 0)
+extract_prepared {new = new} {between = between} ty a is_supported value variant index key
+      (read, alive) is_key =
+    let later = record between { is_supported = is_supported } in
+    prepared (Mir.extract a variant index) ty _
+      (step_then {Gives = IsFairValue new later value}
+          {S = λ scene source _ before now.
+            scene.mark ≤ length before.trail → ReadsOperand scene source before now a value}
+          Unit read
+          (noted new later (gives_up between is_supported λ p. (is_key p).0) (refl, refl) refl)
+          (λ _ _ _ _ (_, fair). (tt, λ now _. still_fair now value fair)) λ _ _ _ _ reads _. reads,
+        alive)
+      (λ _ _ _ fit fair.
+        can_compute new later Op.Extract ty value key 0 [ value ]
+          ((refl, (refl, refl), refl, refl, refl), refl, refl) fit
+          (λ never. absurd (false≢true never)) (one_fair new later value fair))
+      λ scene source _ setup reads point here are_read.
+        let one =
+          reads here.under_way.marked point here (may_read scene source point a value are_read) in
+        let (_, high, low) = is_key setup.serves.is_supported in
+        finds_as scene setup.sees.is_world source setup.serves.is_source one
+          (refl, refl, one.found, high, low)
+
+mod _ (b : Builder) (ty : ℕ) where
+  pub measure_prepared :
+      {earlier later : Decoder} (op : Op) (own : Mir.Rvalue) (measured : Mir.Ty) (term : ℕ)
+      → let row = row_of op (flags_of (op_of op)) ty 0 0 term in
+        (IsSimple (op_of op)
+          × (has_place (op_of op) ≡ false)
+          × (operands_in (tables_of b.store) (instruction_of row) ≡ []))
+        → ((scene : Scene) (source : Side) (ready : Ready) (facts : List Fact)
+            → IsTypeTerm scene.world source measured term
+            → IsRowFor scene source ready facts (instruction_of row) ty own)
+        → HasTyped b earlier later measured term
+        → Prepared b b earlier later own ty row
+  measure_prepared {later = later} op own _ term simple is_for typed =
+      prepared own ty _ (typed, refl)
+        (λ _ _ _ fit fits.
+          can_compute b later op ty 0 0 term [] simple fit (λ _. fits) λ _ never. absurd never)
+        λ scene source _ setup (is_term, _) point here _.
+          finds_here scene setup.sees.is_world source setup.serves.is_source here
+            (is_for scene source _ _ is_term)
+
+  pub number_prepared : (d : Decoder) (is_supported : Bool) (index term : ℕ)
+      → let later = record d { is_supported = is_supported } in
+        NamesOwn b.terms.own d later (Ty.Term index) term
+        → Prepared b b d later (Mir.const_value index) ty (row_of Op.ConstValue 8 ty 0 0 term)
+  number_prepared d is_supported index term found =
+      let later = record d { is_supported = is_supported } in
+      prepared (Mir.const_value index) ty _
+        (noted b later (gives_up d is_supported λ p. (found p).0) (refl, refl) refl, refl)
+        (λ _ _ _ fit _.
+          can_compute b later Op.ConstValue ty 0 0 term []
+            ((refl, (refl, refl), refl, refl, refl), refl, refl) fit
+            (λ _. own_type_fits b later (Ty.Term index) term λ p. (found p).1)
+            λ _ never. absurd never)
+        λ scene source _ setup _ point here _.
+          let (value, has, own) = setup.serves.own index term (found setup.serves.is_supported).1 in
+          finds_here scene setup.sees.is_world source setup.serves.is_source here
+            (refl, refl, value, has, own)
+
+abbrev pub HasListed :
+    (old new : Builder) (earlier later : Decoder) → List Mir.Operand → (start count : ℕ) → Type 1
+HasListed old new earlier later operands start count =
+    Step Unit (IsListRead old new later start count) old new earlier later
+      (λ scene source _ before now. ReadsList scene source before now operands start count)
+    × (new.is_reachable ≡ old.is_reachable)
+
+mod _ (old new : Builder) (earlier later : Decoder) (ty start count : ℕ) where
+  pub construct_prepared : (own : Mir.Ty) (variant : ℕ) (fields : List Mir.Operand)
+      → HasListed old new earlier later fields start count
+      → (start ≡ length old.store.lists) × (start + count ≡ length new.store.lists)
+      → Prepared old new earlier later
+          (Mir.construct own variant fields)
+          ty
+          (row_of Op.Construct 12 ty start count variant)
+  construct_prepared own variant fields read (first, end) =
+      let row = instruction_of (row_of Op.Construct 12 ty start count variant) in
+      prepared (Mir.construct own variant fields) ty _ read
+        (λ _ _ facts fit (nothing, fair).
+          (record {
+            has_flags = inl refl;
+            is_lasting = refl;
+            is_no_target = refl;
+            lists_last =
+                lists_last row facts nothing
+                  (first, omega only end, λ never. absurd (cc only never));
+          },
+            λ it is.
+              subst
+                (λ made.
+                  (IsOver (state_of new) ⊎ IsFairRow (IsFit new later) (tables_of new.store) made)
+                  × IsKnownRow new later made
+                  × CanPass (state_of new) made)
+                (same_some is)
+                (elim fit [
+                  | inl over ↦ inl over
+                  | inr fits ↦ elim (all_fair new later _ λ value p. (fair value p).0) [
+                    | inl over ↦ inl over
+                    | inr each ↦
+                        inr
+                          (record {
+                            ty = λ _. fits;
+                            term = λ never. absurd (grind_qf only never);
+                            leaf = λ _ _ never _ _. absurd (cc only never);
+                          },
+                            each)
+                  ]
+                ],
+                  record {
+                    call = λ never. absurd (cc only never);
+                    other = λ never. absurd (cc only never);
+                    address = λ (never, _) _. absurd (false≢true never);
+                    valued = λ (never, _). absurd (false≢true never);
+                  },
+                  ((refl, refl), refl,
+                  reads_values _ (tables_of new.store) row λ value p. (fair value p).1,
+                  λ never. absurd (false≢true never)))))
+        λ scene source _ setup reads point here are_read.
+          let one = reads point here are_read in
+          finds_as scene setup.sees.is_world source setup.serves.is_source one
+            (refl, refl, refl, one.found.0, one.found.1)
+
+  mod _ (end : start + count ≡ length new.store.lists) where
+    listed_fair : (index value : ℕ)
+        → get_elem? new.store.lists (start + index) ≡ some value
+        → AreFair new later (slice new.store.lists start count)
+        → IsFairValue new later value
+    listed_fair index value found fair = fair value (
+        rw (← or_is new.store.lists (start + index) 0 found) (
+          in_slice new.store.lists start count (start + index) (omega only)
+            (omega only (end, is_below new.store.lists (start + index) found))))
+
+    listed_fact :
+        {world : World} (facts : List Fact) (operands : List Mir.Operand) (index value : ℕ)
+        → Expects world (state_of new)
+        → get_elem? new.store.lists (start + index) ≡ some value
+        → AreFor facts (slice world.frame.store.lists start count) operands
+        → (a : Mir.Operand) × (get_elem? operands index ≡ some a) × IsIn (value, a) facts
+    listed_fact {world} _ operands index value expects found are_for =
+        let lists = world.frame.store.lists in
+        partner_at _ (slice lists start count) operands index are_for (
+          slice_at lists start count index
+            (omega only (end, is_below new.store.lists (start + index) found))
+          ∙ ap some (or_is lists (start + index) 0 (expects.store.lists _ value found)))
+
+    pub addr_prepared : (operands : List Mir.Operand) (value : ℕ)
+        → HasListed old new earlier later operands start count
+        → get_elem? new.store.lists (start + 0) ≡ some value
+        → Prepared old new earlier later
+            (Mir.intrinsic Mir.addr operands)
+            ty
+            (row_of Op.Addr 9 ty value 0 0)
+    addr_prepared operands value read found =
+        prepared (Mir.intrinsic Mir.addr operands) ty _ read
+          (λ _ _ _ fit (_, fair).
+            can_compute new later Op.Addr ty value 0 0 [ value ]
+              ((refl, (refl, refl), refl, refl, refl), refl, refl) fit
+              (λ never. absurd (false≢true never))
+              (one_fair new later value (listed_fair 0 value found fair)))
+          λ scene source _ setup reads point here are_read.
+            let one = reads point here are_read in
+            finds_as scene setup.sees.is_world source setup.serves.is_source one (
+              is_for scene source one.goes_on.more _ operands
+                (listed_fact _ operands 0 value setup.sees.foresees.expects found one.found.0))
+      where
+        is_for :
+            (scene : Scene) (source : Side) (ready : Ready) (facts : List Fact)
+            (all : List Mir.Operand)
+            → (a : Mir.Operand) × (get_elem? all 0 ≡ some a) × IsIn (value, a) facts
+            → IsRowFor scene source ready facts
+                (instruction_of (row_of Op.Addr 9 ty value 0 0))
+                ty
+                (Mir.intrinsic Mir.addr all)
+        is_for _ _ _ _ [] (a, never, _) = absurd (none-ne-some a never)
+        is_for _ _ _ _ (_ ∷ _) (_, is, listed) = (refl, refl, rw (same_some is) listed)
+
+    pub with_addr_prepared : (operands : List Mir.Operand) (first second : ℕ)
+        → HasListed old new earlier later operands start count
+        → (get_elem? new.store.lists (start + 0) ≡ some first)
+          × (get_elem? new.store.lists (start + 1) ≡ some second)
+        → Prepared old new earlier later
+            (Mir.intrinsic Mir.with_addr operands)
+            ty
+            (row_of Op.WithAddr 11 ty first second 0)
+    with_addr_prepared operands first second read (found, also_found) =
+        prepared (Mir.intrinsic Mir.with_addr operands) ty _ read
+          (λ _ _ _ fit (_, fair).
+            can_compute new later Op.WithAddr ty first second 0 [ first, second ]
+              ((refl, (refl, refl), refl, refl, refl), refl, refl) fit
+              (λ never. absurd (false≢true never))
+              (both_fair new later first second (listed_fair 0 first found fair)
+                (listed_fair 1 second also_found fair)))
+          λ scene source _ setup reads point here are_read.
+            let one = reads point here are_read in
+            let expects = setup.sees.foresees.expects in
+            finds_as scene setup.sees.is_world source setup.serves.is_source one (
+              is_for scene source one.goes_on.more _ operands
+                (listed_fact _ operands 0 first expects found one.found.0)
+                (listed_fact _ operands 1 second expects also_found one.found.0))
+      where
+        is_for :
+            (scene : Scene) (source : Side) (ready : Ready) (facts : List Fact)
+            (all : List Mir.Operand)
+            → (a : Mir.Operand) × (get_elem? all 0 ≡ some a) × IsIn (first, a) facts
+            → (a : Mir.Operand) × (get_elem? all 1 ≡ some a) × IsIn (second, a) facts
+            → IsRowFor scene source ready facts
+                (instruction_of (row_of Op.WithAddr 11 ty first second 0))
+                ty
+                (Mir.intrinsic Mir.with_addr all)
+        is_for _ _ _ _ [] (a, never, _) _ = absurd (none-ne-some a never)
+        is_for _ _ _ _ [ _ ] _ (a, never, _) = absurd (none-ne-some a never)
+        is_for _ _ _ _ (_ ∷ _ ∷ _) (_, is, listed) (_, also_is, also_listed) =
+            (refl, refl, rw (same_some is) listed, rw (same_some also_is) also_listed)

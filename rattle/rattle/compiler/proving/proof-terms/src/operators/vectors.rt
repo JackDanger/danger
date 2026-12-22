@@ -1,0 +1,355 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Vectors and their intrinsics. The checker takes each as a call, whose meaning is in `Lanes.antt`.
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::handles::{Operand, Operands, Variable};
+use crate::ownership::values::{Typed, Value};
+use crate::terms::expr::{Expr, Exprs, Node};
+use crate::terms::forms::lang_of;
+use crate::terms::instances::Type;
+use crate::terms::refusals::Flaw;
+use base::ItemId;
+use types::{Head, LangItem, Scalar};
+
+/// A type `Simd<T, N>`.
+#[derive(Clone, Drop)]
+pub(crate) struct Vector<'a> {
+    id: ItemId,
+    pub(crate) lane: Type<'a>,
+    pub(crate) count: Type<'a>,
+}
+
+/// The logic's `LaneOp`, before the types of its lanes.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneOp<'a> {
+    op: Expr<'a>,
+    takes: Lanes,
+    /// Whether its operands fix all of its result. Arithmetic on floats gives a NaN any bits.
+    is_fixed: bool,
+}
+
+/// Whose lanes' types an operation takes.
+#[derive(Clone, Copy)]
+enum Lanes {
+    First,
+    Result,
+    FirstAndResult,
+    /// The result's, after the operands' count and the indices, which are constants among the operands.
+    Shuffled,
+}
+
+pub(crate) fn as_vector<'a>(ty: &Type<'a>) -> Option<Vector<'a>> {
+    match (ty.head, lang_of(ty.named), ty.parts.as_slice()) {
+        (Head::Named(id), Some(LangItem::Simd), [lane, count, ..]) => Some(Vector {
+            id,
+            lane: lane.clone(),
+            count: count.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// It takes an intrinsic's name.
+pub(super) fn lane_op<'a>(x: &'a Exprs, name: &str) -> Option<LaneOp<'a>> {
+    let name = name.strip_prefix("simd_")?;
+    if let Some(op) = float_arithmetic(x, name) {
+        return Some(LaneOp {
+            op,
+            takes: Lanes::Result,
+            is_fixed: false,
+        });
+    }
+
+    let (op, takes) = match name {
+        "from_array" => (x.library("lanes_from_array"), Lanes::Result),
+        "to_array" => (x.library("lanes_to_array"), Lanes::First),
+        "splat" => (x.library("lanes_splat"), Lanes::Result),
+        "to_bitmask" => (x.library("lanes_to_bitmask"), Lanes::First),
+        "select" => (x.library("lanes_select"), Lanes::FirstAndResult),
+        "select_bits" => (x.library("lanes_select_bits"), Lanes::Result),
+        "shuffle" => (x.library("lanes_shuffle"), Lanes::Shuffled),
+        "swizzle" => (x.library("lanes_swizzle"), Lanes::FirstAndResult),
+        "truncating_cast" => (
+            x.call("lanes_cast", &[x.library("truncating")]),
+            Lanes::FirstAndResult,
+        ),
+        _ if let Some(rest) = name.strip_prefix("fold_") => (
+            x.call("lanes_fold", &[binary(x, rest)?]),
+            Lanes::Result,
+        ),
+        _ if let Some(op) = comparison(x, name) => {
+            (x.call("lanes_compare", &[op]), Lanes::FirstAndResult)
+        }
+        _ if let Some(op) = unary(x, name) => (x.call("lanes_unary", &[op]), Lanes::Result),
+        _ if let Some(op) = shift(x, name) => (x.call("lanes_shift", &[op]), Lanes::Result),
+        _ => (x.call("lanes_binary", &[binary(x, name)?]), Lanes::Result),
+    };
+    Some(LaneOp {
+        op,
+        takes,
+        is_fixed: true,
+    })
+}
+
+fn wrapping<'a>(x: &'a Exprs, op: Expr<'a>) -> Expr<'a> {
+    x.apply(op, &[x.library("mode_wrapping")])
+}
+
+fn strict<'a>(x: &'a Exprs, op: Expr<'a>) -> Expr<'a> {
+    x.apply(op, &[x.library("mode_strict")])
+}
+
+fn any_nan<'a>(x: &'a Exprs, op: Expr<'a>) -> Expr<'a> {
+    x.apply(op, &[x.library("mode_any_nan")])
+}
+
+fn to_whole<'a>(x: &'a Exprs, way: Expr<'a>) -> Expr<'a> {
+    x.apply(any_nan(x, x.library("op_to_whole")), &[way])
+}
+
+fn float_arithmetic<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(if let Some(rest) = name.strip_prefix("fold_") {
+        x.call("lanes_float_fold", &[float_binary(x, rest)?])
+    } else if let Some(op) = float_unary(x, name) {
+        x.call("lanes_float_unary", &[op])
+    } else if name == "mul_add" {
+        x.library("lanes_mul_add")
+    } else {
+        x.call("lanes_float_binary", &[float_binary(x, name)?])
+    })
+}
+
+fn float_unary<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(match name {
+        "sqrt" => any_nan(x, x.library("op_sqrt")),
+        "floor" => to_whole(x, x.library("toward_negative")),
+        "ceil" => to_whole(x, x.library("toward_positive")),
+        "trunc" => to_whole(x, x.library("toward_zero")),
+        "round" => to_whole(x, x.library("ties_away")),
+        _ => return None,
+    })
+}
+
+fn float_binary<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(match name {
+        "add" => any_nan(x, x.library("op_add")),
+        "sub" => any_nan(x, x.library("op_sub")),
+        "mul" => any_nan(x, x.library("op_mul")),
+        "div" => any_nan(x, x.library("op_div")),
+        _ => return None,
+    })
+}
+
+fn unary<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(match name {
+        "not" => x.library("op_not"),
+        "neg" => x.library("op_neg"),
+        "abs" => strict(x, x.library("op_abs")),
+        "wrapping_abs" => wrapping(x, x.library("op_abs")),
+        _ => return None,
+    })
+}
+
+fn shift<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(match name {
+        "shl" => wrapping(x, x.library("op_shl")),
+        "shr" => wrapping(x, x.library("op_shr")),
+        _ => return None,
+    })
+}
+
+fn binary<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(match name {
+        "wrapping_add" => wrapping(x, x.library("op_add")),
+        "wrapping_sub" => wrapping(x, x.library("op_sub")),
+        "wrapping_mul" => wrapping(x, x.library("op_mul")),
+        "saturating_add" => x.call("op_add", &[x.library("mode_saturating")]),
+        "saturating_sub" => x.call("op_sub", &[x.library("mode_saturating")]),
+        "and" => x.library("op_and"),
+        "or" => x.library("op_or"),
+        "xor" => x.library("op_xor"),
+        "carryless_mul" => x.library("op_carryless_mul"),
+        "min" => strict(x, x.library("op_min")),
+        "max" => strict(x, x.library("op_max")),
+        _ => return None,
+    })
+}
+
+fn comparison<'a>(x: &'a Exprs, name: &str) -> Option<Expr<'a>> {
+    Some(match name {
+        "eq" => x.library("op_eq"),
+        "ne" => x.library("op_ne"),
+        "lt" => x.library("op_lt"),
+        "le" => x.library("op_le"),
+        "gt" => x.library("op_gt"),
+        "ge" => x.library("op_ge"),
+        _ => return None,
+    })
+}
+
+/// A scalar stands for itself.
+fn lane_of(ty: &Type<'_>) -> Option<Scalar> {
+    let head = match &as_vector(ty) {
+        Some(vector) => vector.lane.head,
+        None => ty.head,
+    };
+    match head {
+        Head::Scalar(scalar) => Some(scalar),
+        _ => None,
+    }
+}
+
+/// The count of each operand, and the indices, whose number comes before their bytes.
+fn fitting_indices(
+    from: &Type<'_>,
+    to: &Type<'_>,
+    constants: &[Operand<'_>],
+) -> Option<(u64, Vec<u32>)> {
+    let (source, made) = (as_vector(from)?, as_vector(to)?);
+    let (Head::Number(each), Head::Number(count)) = (source.count.head, made.count.head) else {
+        return None;
+    };
+    let (&Operand::Constant(_, written), words) = constants.split_first()? else {
+        return None;
+    };
+    if written != count || source.lane.head != made.lane.head {
+        return None;
+    }
+
+    let mut indices = Vec::new();
+    for position in 0..count as usize {
+        let &Operand::Constant(_, word) = words.get(position / 8)? else {
+            return None;
+        };
+        let index = (word >> (position % 8 * 8)) % 256;
+        if index / 2 >= each {
+            return None;
+        }
+        indices.push(index as u32);
+    }
+    Some((each, indices))
+}
+
+impl<'a> Builder<'a> {
+    /// That the program gives vectors the logic's ownership.
+    pub(crate) fn defines_simd(&self, vector: &Vector<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        let id = x.add(Node::Number(vector.id.to_bits()));
+        x.call("defines_simd", &[self.own_givens(), id, x.refl()])
+    }
+
+    pub(super) fn on_lanes(
+        &mut self,
+        it: LaneOp<'a>,
+        operands: Operands<'a>,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+        name: &str,
+    ) -> Result<Value<'a>, Unsupported> {
+        let (x, mut vector) = (self.exprs, as_vector(ty));
+        let (mut types, mut arguments) = (Vec::new(), Vec::new());
+        let (mut terms, mut paths) = (Vec::new(), Vec::new());
+        let all = self.function.operands(operands);
+        let (it, given) = match (it.takes, all.as_slice()) {
+            (Lanes::Shuffled, &[first, _, ref rest @ ..]) => (
+                self.shuffling(it, first, rest, ty)?,
+                2,
+            ),
+            _ => (it, all.len()),
+        };
+        for &operand in &all.as_slice()[..given] {
+            let from = self.type_as_held(operand);
+            let (argument, value) = self.argument(operand)?;
+            vector = vector.or(as_vector(&from));
+            types.push(from);
+            arguments.push(argument);
+            terms.push(value.typed.term);
+            paths.push(value.typed.path);
+        }
+
+        let vector = self.found(vector, Flaw::IllTyped)?;
+        let (op, count) = (self.at_lanes(it, &types, ty)?, self.constant(&vector.count));
+        let values = Typed {
+            term: x.nested(&terms, x.unit()),
+            path: x.nested(&paths, x.unit()),
+        };
+        let partial = Typed::apply(x, x.call("on_lanes", &[count, op]), &[values]);
+        let (goal, defined) = (format!("{name}-requires"), partial.field(x, "Defined"));
+        let required = match it.takes {
+            Lanes::Shuffled => self.ask_answered(&goal, defined, x.unit()),
+            _ => self.ask_of_operator(&goal, defined),
+        };
+
+        let meaning = x.call(
+            "simd_callee",
+            &[
+                self.defines_simd(&vector),
+                count,
+                self.own_givens(),
+                self.has_slices(),
+                op,
+                x.refl(),
+            ],
+        );
+        let way = x.call("vector_use", &[op]);
+        self.operator_call(way, meaning, &arguments, &types, ty, variable);
+        self.show_pointer_goals(x.lifted(required));
+
+        let computed = partial.field(x, "result");
+        if it.is_fixed {
+            return Ok(self.called_result(ty, computed, variable));
+        }
+        let (model, fact) = (self.assume("result"), x.lowered(self.assume("is")));
+        let entry = self.begin_entry(name);
+        let value = self.add_unknown(entry, "result", ty, model);
+        let seen = Typed::apply(x, x.call("seen_of_lanes", &[count, op]), &[value.typed]);
+        let claim = self.equation(self.value_type(ty), seen, computed);
+        self.add_ensured(entry, &[], claim, fact);
+        self.note_facts(entry, "range", variable, ty, value);
+        Ok(value)
+    }
+
+    fn shuffling(
+        &mut self,
+        it: LaneOp<'a>,
+        first: Operand<'a>,
+        constants: &[Operand<'a>],
+        ty: &Type<'a>,
+    ) -> Result<LaneOp<'a>, Unsupported> {
+        let (x, from) = (self.exprs, self.type_as_held(first));
+        let Some((each, indices)) = fitting_indices(&from, ty, constants) else {
+            return self.unsupported("a shuffle whose indices don't fit its types");
+        };
+        let mut numbers = Vec::new();
+        for &index in &indices {
+            numbers.push(x.number(index));
+        }
+        Ok(LaneOp {
+            op: x.apply(it.op, &[x.add(Node::Number(each)), x.list(&numbers)]),
+            ..it
+        })
+    }
+
+    fn at_lanes(
+        &self,
+        it: LaneOp<'a>,
+        operands: &[Type<'a>],
+        ty: &Type<'a>,
+    ) -> Result<Expr<'a>, Unsupported> {
+        let (x, first) = (self.exprs, self.found(operands.first(), Flaw::IllTyped)?);
+        match (it.takes, lane_of(first), lane_of(ty)) {
+            (Lanes::First, Some(lane), _) | (Lanes::Result | Lanes::Shuffled, _, Some(lane)) => Ok(
+                x.apply(it.op, &[self.scalar_ty(lane)]),
+            ),
+            (Lanes::FirstAndResult, Some(from), Some(to)) => Ok(x.apply(
+                it.op,
+                &[self.scalar_ty(from), self.scalar_ty(to)],
+            )),
+            _ => self.unsupported("an intrinsic on lanes of a generic type"),
+        }
+    }
+}

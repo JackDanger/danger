@@ -1,0 +1,210 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR chooses between a callee and its instance after the call, so the code at the entry decides.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Operations use call
+from RattleFunction.Frames use call_frame, frames_after
+from RattleFunction.Function use
+    BothMoved, CallSite, CallsThen, IsEntry, IsExit, IsOwnEntry, Simulation, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Processor, Setting, program_in
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Simulation use IsCall, IsReturn, Reaches, State, after_step, arrives, by_step
+from RattleInstances.Program use IsAmong, as_callee, instead_of, or_instance, own_tree, picked
+from RattleInstances.Thread use ThreadStep, chooses
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use root-node
+from native.List use drop, get_elem?
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub calling_instead : CallSite → FunctionId → CallSite
+calling_instead site id = record site { callee = as_callee id; way = 1 }
+
+abbrev chosen : CallSite → Callee → (way : ℕ) → CallSite
+chosen site callee way = record site { callee = callee; way = way }
+
+mod _ {processor : Processor} {setting : Setting} where
+  pub simulates_after_step :
+      {start : State processor} {thread : Thread} (Strong Weak : State processor → Type 0)
+      → ThreadStep (program_in setting) start.thread thread
+      → ((now : State processor) → Strong now → Weak now)
+      → Simulation processor setting (after_step processor setting start thread start.memory) Strong
+      → Simulation processor setting start Weak
+  simulates_after_step {start} {thread} Strong Weak moves implies it = record {
+    Invariant = Holds;
+    at_start = inl refl;
+    is_kept = λ now. elim [
+      | inl same ↦
+          subst⁻¹ (λ own. Reaches processor setting (Next own) own) same
+            (by_step moves (goes_on start _ (λ _ moved. (omega only moved.0, moved.1)) it.at_start))
+      | inr holds ↦ goes_on now now (λ _ moved. moved) holds
+    ];
+  }
+    where
+      Holds : State processor → Type 0
+      Holds now = (now ≡ start) ⊎ it.Invariant now
+
+      Next : (now next : State processor) → Type 0
+      Next now next =
+          Weak next
+          ⊎ (BothMoved processor setting now next
+              × (Holds next ⊎ CallsThen processor setting Holds next))
+
+      goes_on : (from now : State processor)
+          → ((next : State processor)
+              → BothMoved processor setting now next
+              → BothMoved processor setting from next)
+          → it.Invariant now
+          → Reaches processor setting (Next from) now
+      goes_on from now earlier holds =
+          reaches_then 0 0
+            (λ next _ _ goal. arrives (elim goal [
+              | inl is_done ↦ inl (implies next is_done)
+              | inr (moved, inl kept) ↦ inr (earlier next moved, inl (inr kept))
+              | inr (moved, inr calls) ↦ inr (earlier next moved,
+                  inr (calls.0, calls.1, λ after left. inr (calls.2 after left)))
+            ]))
+            (it.is_kept now holds) (omega only) (omega only)
+
+mod _ (processor : Processor) (setting : Setting) (site : CallSite) where
+  abbrev pub Runs : CallSite → Type 1
+  Runs own =
+      (first : State processor)
+      → IsOwnEntry processor setting own first
+      → Simulation processor setting first (IsExit processor setting own first)
+
+  -- The other callee's code is called in the same way, and returns in the same way.
+  pub record IsCalledAlike (other : CallSite) : Type 0 where
+    pub calls : (now : State processor)
+        → IsCall processor setting (routine_of site) site.arguments now
+        → IsCall processor setting (routine_of other) site.arguments now
+    pub returns : (first now : State processor) (result : Value)
+        → IsReturn processor setting (routine_of other) site.arguments first result now
+        → IsReturn processor setting (routine_of site) site.arguments first result now
+
+  mod _ (start : State processor) (is_entry : IsEntry processor setting site start) where
+    entered_with : (found : List FunctionId)
+        → setting.image.instance site.callee ≡ found
+        → start.thread ≡ resumed
+            (or_instance
+              (program_in setting)
+              found
+              (call site.callee site.arguments site.result_type))
+            site.callers
+    entered_with _ same =
+        is_entry.has_entered
+        ∙ ap
+            (λ it.
+              resumed
+                (or_instance (program_in setting) it
+                  (call site.callee site.arguments site.result_type))
+                site.callers)
+            same
+
+    choice_simulates :
+        (id : FunctionId) (more : List FunctionId) (choice : ℕ) (callee : Callee) (way : ℕ)
+        → setting.image.instance site.callee ≡ id ∷ more
+        → picked site.callee (id ∷ more) choice ≡ callee
+        → IsCalledAlike (chosen site callee way)
+        → Runs (chosen site callee way)
+        → Simulation processor setting start (IsExit processor setting site start)
+    choice_simulates id more choice callee way declared is_picked alike runs =
+        simulates_after_step _ _ takes exits (runs first enters)
+      where
+        tree_of : Callee → Computation
+        tree_of own = own_tree (program_in setting) (call own site.arguments site.result_type)
+
+        tree : ℕ → Computation
+        tree which = tree_of (picked site.callee (id ∷ more) which)
+
+        first : State processor
+        first =
+            after_step processor setting start (resumed (tree_of callee) site.callers) start.memory
+
+        is_choosing : start.thread ≡ at_node (choose ω tree) site.callers
+        is_choosing =
+            entered_with (id ∷ more) declared
+            ∙ ap (λ n. at_node n site.callers) (root-node (choose ω tree))
+
+        takes : ThreadStep (program_in setting) start.thread first.thread
+        takes =
+            coe 0 1
+              (i.
+                ThreadStep (program_in setting) (sym is_choosing i)
+                  (resumed (tree_of (is_picked i)) site.callers))
+              (chooses ω tree site.callers choice)
+
+        same_frames : first.frames ≡ start.frames
+        same_frames = ap (λ thread. frames_after thread start.frames) is_choosing
+
+        enters : IsOwnEntry processor setting (chosen site callee way) first
+        enters = record {
+          has_entered = refl;
+          is_call = alike.calls first (record {
+            is_at = is_entry.is_call.is_at;
+            in_sync = is_entry.is_call.in_sync;
+            passes = is_entry.is_call.passes;
+            stack_is_free = is_entry.is_call.stack_is_free;
+          });
+          has_frame =
+              subst⁻¹ (λ frames. frames ≡ call_frame ∷ drop 1 frames) same_frames
+                is_entry.has_frame;
+        }
+
+        exits : (now : State processor)
+            → IsExit processor setting (chosen site callee way) first now
+            → IsExit processor setting site start now
+        exits now left =
+            let back = alike.returns first now left.result left.is_return in
+            record {
+              result = left.result;
+              is_returning = left.is_returning;
+              is_return = record {
+                in_sync = back.in_sync;
+                returns = back.returns;
+                memory = back.memory;
+                tables = back.tables;
+              };
+              same_frames = left.same_frames ∙ same_frames;
+            }
+
+    -- MIR can always run the callee itself.
+    pub own_simulates :
+        Runs site → Simulation processor setting start (IsExit processor setting site start)
+    own_simulates runs = by_instance (setting.image.instance site.callee) refl
+      where
+        by_instance : (found : List FunctionId)
+            → setting.image.instance site.callee ≡ found
+            → Simulation processor setting start (IsExit processor setting site start)
+        by_instance [] lacks = runs start (record {
+          has_entered = entered_with [] lacks;
+          is_call = is_entry.is_call;
+          has_frame = is_entry.has_frame;
+        })
+        by_instance (id ∷ more) declared =
+            choice_simulates id more 0 site.callee site.way declared refl
+              (record { calls = λ _ it. it; returns = λ _ _ _ it. it }) runs
+
+    pub instance_simulates : (id : FunctionId)
+        → IsAmong id (setting.image.instance site.callee)
+        → IsCalledAlike (calling_instead site id)
+        → Runs (calling_instead site id)
+        → Simulation processor setting start (IsExit processor setting site start)
+    instance_simulates id (index, is_listed) alike runs = by_instance _ refl is_listed
+      where
+        by_instance : (found : List FunctionId)
+            → setting.image.instance site.callee ≡ found
+            → get_elem? found index ≡ some id
+            → Simulation processor setting start (IsExit processor setting site start)
+        by_instance [] _ never = absurd (none-ne-some id never)
+        by_instance (first ∷ more) declared is_it =
+            choice_simulates first more (suc index) (as_callee id) 1 declared
+              (ap (instead_of site.callee) is_it) alike runs

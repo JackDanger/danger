@@ -1,0 +1,317 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Encoding and decoding don't look at ids.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌/◌, ◌^◌
+from RattleDenotation.Expressions use union_value
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, byte_provenance, digits, from_list, from_offset, in_order,
+    number_bytes, overwrite, read_digits, read_number, read_provenance, same_provenance, to_list
+from RattleLanguage.Floats use float_size, some_nan
+from RattleLanguage.Layout use layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use
+    Layout, Niche, if_outside, is_byte, maybe_uninit_layout, pattern_bytes, pointer_layout,
+    restricted, scalar_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, decode_fields, encode_fields, field_range, read_variant,
+    tag_of_variant, with_tag
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Proofs.EveryLayout use of_every_layout
+from RattleLanguage.Proofs.Layout use shape_is_good
+from RattleLanguage.Proofs.Options use All, all_at
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use Ty, bool, int, non_null, raw_pointer, unit
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    BlockId, Byte, Provenance, Value, Values, aggregate, any_bytes, bool, byte, float, int,
+    maybe_nan, next_value, no_provenance, no_values, ptr, to_bits, to_block, uninit, unit, width
+from RattleMirOptimizer.BlockIds use KeepsApart, in_byte, in_provenance, in_value, in_values
+from RattleMirOptimizer.Proofs.BlockIds.Options use
+    Alike, Moved, both_none, by_test, either_way, equal, if_found, moves_to, same, unmoved, via,
+    ◌>>=◌
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use in_bytes
+from RattleMirOptimizer.Proofs.Copying.Pure use deeper
+from RattleMirOptimizer.Proofs.Renaming use kept_found
+from native.List use get_elem?, length-map
+from std.Bool use cond
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+pub record Blind (f : BlockId → BlockId) (layout : Layout) : Type 0 where
+  pub encodes : (nans : ℕ) (value : Value)
+      → Moved (in_bytes f) (layout.encode nans value) (layout.encode nans (in_value f value))
+  pub decodes :
+      (bytes : Bytes) → Moved (in_value f) (layout.decode bytes) (layout.decode (in_bytes f bytes))
+
+mod _ (f : BlockId → BlockId) where
+  pub overwrite_moves : (r : Range) (new old : Bytes)
+      → overwrite r (in_bytes f new) (in_bytes f old) ≡ in_bytes f (overwrite r new old)
+  overwrite_moves r new old = fun_ext λ i. grind_qf
+
+  number_stays : (b : Byte) → byte_number (in_byte f b) ≡ byte_number b
+  number_stays uninit = refl
+  number_stays _ = refl
+
+  pub digits_stay :
+      (size : ℕ) (bytes : Bytes) → read_digits size (in_bytes f bytes) ≡ read_digits size bytes
+  digits_stay zero _ = refl
+  digits_stay (suc size) bytes = rw (number_stays (bytes 0), digits_stay size λ i. bytes (suc i))
+
+  pub read_number_stays : (order : Endianness) (size : ℕ) (bytes : Bytes)
+      → read_number order size (in_bytes f bytes) ≡ read_number order size bytes
+  read_number_stays little_endian size bytes = digits_stay size bytes
+  read_number_stays big_endian size bytes = digits_stay size (in_order big_endian size bytes)
+
+  digits_move :
+      (n : ℕ) (p : Provenance) (i : ℕ) → digits n (in_provenance f p) i ≡ in_byte f (digits n p i)
+  digits_move _ _ zero = refl
+  digits_move n p (suc i) = digits_move (n / 256) p i
+
+  number_moves : (order : Endianness) (size n : ℕ) (p : Provenance)
+      → number_bytes order size n (in_provenance f p) ≡ in_bytes f (number_bytes order size n p)
+  number_moves little_endian _ n p = fun_ext λ i. digits_move n p i
+  number_moves big_endian size n p = fun_ext λ i. digits_move n p (size - 1 - i)
+
+  from_list_moves :
+      (list : List Byte) (i : ℕ) → from_list (map (in_byte f) list) i ≡ in_byte f (from_list list i)
+  from_list_moves [] _ = refl
+  from_list_moves (_ ∷ _) zero = refl
+  from_list_moves (_ ∷ rest) (suc i) = from_list_moves rest i
+
+  to_list_moves : (size : ℕ) (bytes : Bytes)
+      → to_list size (in_bytes f bytes) ≡ map (in_byte f) (to_list size bytes)
+  to_list_moves zero _ = refl
+  to_list_moves (suc size) bytes =
+      ap (λ rest. in_byte f (bytes 0) ∷ rest) (to_list_moves size λ i. bytes (suc i))
+
+  are_bytes_stays : (list : List Byte) → all is_byte (map (in_byte f) list) ≡ all is_byte list
+  are_bytes_stays [] = refl
+  are_bytes_stays (uninit ∷ rest) = are_bytes_stays rest
+  are_bytes_stays (byte _ _ ∷ rest) = rw (are_bytes_stays rest)
+
+  provenance_moves :
+      (b : Byte) → byte_provenance (in_byte f b) ≡ in_provenance f (byte_provenance b)
+  provenance_moves uninit = refl
+  provenance_moves _ = refl
+
+mod _ (f : BlockId → BlockId) (apart : KeepsApart f) where
+  sameness_stays : (p q : Provenance)
+      → same_provenance (in_provenance f p) (in_provenance f q) ≡ same_provenance p q
+  sameness_stays (to_block a) (to_block b) = apart a b
+  sameness_stays _ no_provenance = refl
+  sameness_stays _ _ = refl
+
+  pub read_provenance_moves : (size : ℕ) (bytes : Bytes)
+      → read_provenance size (in_bytes f bytes) ≡ in_provenance f (read_provenance size bytes)
+  read_provenance_moves size bytes = simp (provenance_moves f, sameness_stays) grind_qf
+
+  mod _ (target : Target) where
+    read_alike : (size : ℕ) (bytes : Bytes)
+        → Moved unmoved
+            (read_number target.endianness size bytes)
+            (read_number target.endianness size (in_bytes f bytes))
+    read_alike size bytes = equal (read_number_stays f target.endianness size bytes)
+
+    number_alike : (size n : ℕ)
+        → let bytes = some (number_bytes target.endianness size n no_provenance) in
+          Moved (in_bytes f) bytes bytes
+    number_alike size n = moves_to (number_moves f target.endianness size n no_provenance)
+
+    pattern_alike : (format : Format) (bits : ℕ)
+        → Moved (in_bytes f) (pattern_bytes target format bits) (pattern_bytes target format bits)
+    pattern_alike format bits = either_way _ (number_alike (float_size format) bits) both_none
+
+    pointer_is_blind : (lowest : ℕ) → Blind f (pointer_layout target lowest)
+    pointer_is_blind lowest = record {
+      encodes = λ _. elim [
+        | ptr p ↦
+            either_way _
+              (moves_to
+                (number_moves f target.endianness (word_bytes target) p.address p.provenance))
+              both_none
+        | _ ↦ both_none
+      ];
+      decodes = λ bytes. do
+        address ← via (read_alike (word_bytes target) bytes)
+        either_way _
+            (moves_to (
+              ap (λ it. ptr (record { address = address; provenance = it }))
+                (read_provenance_moves (word_bytes target) bytes)))
+            both_none;
+    }
+
+    pub scalar_is_blind : (ty : Ty) → elim (scalar_layout target ty) as (λ _. Type 0) [
+      | some layout ↦ Blind f layout
+      | none ↦ Unit
+    ]
+    scalar_is_blind unit = record {
+      encodes = λ _. elim [ unit ↦ moves_to refl | _ ↦ both_none ];
+      decodes = λ _. moves_to refl;
+    }
+    scalar_is_blind bool = record {
+      encodes = λ _. elim [ bool b ↦ number_alike 1 (cond b 1 0) | _ ↦ both_none ];
+      decodes = λ bytes. via (read_alike 1 bytes) >>= λ _. either_way _ (moves_to refl) both_none;
+    }
+    scalar_is_blind (int ty) = record {
+      encodes = λ _. elim [
+        | int _ n ↦ either_way _ (number_alike (width ty / 8) (to_bits ty n)) both_none
+        | _ ↦ both_none
+      ];
+      decodes = λ bytes. via (read_alike (width ty / 8) bytes) >>= λ _. moves_to refl;
+    }
+    scalar_is_blind (Ty.float format) = record {
+      encodes = λ _. elim [
+        | float _ bits ↦ either_way _ (pattern_alike format bits) both_none
+        | _ ↦ both_none
+      ];
+      decodes = λ bytes. via (read_alike (float_size format) bytes) >>= λ _. moves_to refl;
+    }
+    scalar_is_blind (Ty.maybe_nan format) = record {
+      encodes = λ nans. elim [
+        | maybe_nan _ (some bits) ↦
+            either_way _ (either_way _ both_none (pattern_alike format bits)) both_none
+        | maybe_nan _ none ↦ either_way _ (pattern_alike format (some_nan format nans)) both_none
+        | _ ↦ both_none
+      ];
+      decodes = λ bytes. via (read_alike (float_size format) bytes) >>= λ _. moves_to refl;
+    }
+    scalar_is_blind raw_pointer = pointer_is_blind 0
+    scalar_is_blind non_null = pointer_is_blind 1
+    scalar_is_blind _ = tt
+
+    maybe_uninit_is_blind :
+        (ty : Concrete) (inner : Layout) → Blind f (maybe_uninit_layout ty inner)
+    maybe_uninit_is_blind ty inner = record {
+      encodes = λ _. elim [
+        | any_bytes _ list ↦
+            either_way _
+              (by_test (rw (length-map, are_bytes_stays f list))
+                (moves_to (fun_ext (from_list_moves f list))))
+              both_none
+        | _ ↦ both_none
+      ];
+      decodes = λ bytes. moves_to (ap (any_bytes ty) (to_list_moves f inner.size bytes));
+    }
+
+    outside_alike : (gap : Niche) (bytes : Bytes)
+        → Moved
+            (in_bytes f)
+            (if_outside target gap bytes)
+            (if_outside target gap (in_bytes f bytes))
+    outside_alike gap bytes = do
+      _ ← via (read_alike gap.bytes.size (from_offset gap.bytes.start bytes))
+      either_way _ (moves_to refl) both_none
+
+    fields_encode : (nans : ℕ) (fields : List Field) (values : Values)
+        → All (λ (field : Field). Blind f field.layout) fields
+        → Moved
+            (in_bytes f)
+            (encode_fields nans fields values)
+            (encode_fields nans fields (in_values f values))
+    fields_encode _ [] no_values _ = moves_to refl
+    fields_encode nans (field ∷ fields) (next_value value values) each = do
+      first ← via (each.0.encodes (nans / 256 ^ field.offset) value)
+      rest ← via (fields_encode nans fields values each.1)
+      moves_to (overwrite_moves f (field_range field) first rest)
+    fields_encode _ _ _ _ = both_none
+
+    fields_decode : (fields : List Field) (bytes : Bytes)
+        → All (λ (field : Field). Blind f field.layout) fields
+        → Moved (in_values f) (decode_fields fields bytes) (decode_fields fields (in_bytes f bytes))
+    fields_decode [] _ _ = moves_to refl
+    fields_decode (field ∷ fields) bytes each = do
+      _ ← via (each.0.decodes (from_offset field.offset bytes))
+      _ ← via (fields_decode fields bytes each.1)
+      moves_to refl
+
+    tag_alike : (ty : Concrete) (shape : Shape) (variant : ℕ) (bytes : Bytes) (tag : Option ℕ)
+        → Moved
+            (in_bytes f)
+            (with_tag target ty shape variant bytes tag)
+            (with_tag target ty shape variant (in_bytes f bytes) tag)
+    tag_alike _ shape _ bytes (some n) = moves_to (
+        ap (λ it. overwrite shape.tag it (in_bytes f bytes))
+          (number_moves f target.endianness shape.tag.size n no_provenance)
+        ∙ overwrite_moves f shape.tag
+            (number_bytes target.endianness shape.tag.size n no_provenance) bytes)
+    tag_alike _ _ _ _ none = either_way _ (moves_to refl) both_none
+
+    pub variant_alike : (shape : Shape) (bytes : Bytes)
+        → Moved unmoved
+            (read_variant shape target bytes)
+            (read_variant shape target (in_bytes f bytes))
+    variant_alike shape bytes = via (read_alike shape.tag.size bytes) >>= λ _. same
+
+    shape_is_blind : (ty : Concrete) (shape : Shape)
+        → All (All λ (field : Field). Blind f field.layout) shape.variants
+        → Blind f (aggregate_layout target ty shape)
+    shape_is_blind ty shape each = record {
+      encodes = λ nans. elim [
+        | aggregate _ variant values ↦
+            either_way _
+              (for_variant variant λ fields blind. do
+                bytes ← via (fields_encode nans fields values blind)
+                tag_alike ty shape variant bytes (tag_of_variant shape variant))
+              both_none
+        | _ ↦ both_none
+      ];
+      decodes = λ bytes. do
+        variant ← via (variant_alike shape (from_offset shape.tag.start bytes))
+        for_variant variant
+            λ fields blind. via (fields_decode fields bytes blind) >>= λ _. moves_to refl;
+    }
+      where
+        for_variant : {B : Type 0} {R : B → B → Type 0} {k l : List Field → Option B} (variant : ℕ)
+            → ((fields : List Field)
+                → All (λ (field : Field). Blind f field.layout) fields
+                → Alike R (k fields) (l fields))
+            → Alike R
+                (bind (get_elem? shape.variants variant) k)
+                (bind (get_elem? shape.variants variant) l)
+        for_variant variant next =
+            if_found _
+              λ fields found. next fields (all_at _ shape.variants variant fields each found)
+
+  pub layout_is_blind : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+      → layout_of declarations ty ≡ some layout
+      → Blind f layout
+  layout_is_blind declarations = of_every_layout declarations (Blind f) (record {
+    of_scalar = scalar_is_blind declarations.target;
+    of_maybe_uninit = λ ty inner _. maybe_uninit_is_blind declarations.target ty inner;
+    of_shape = λ depth ty shape each found _.
+        shape_is_blind declarations.target ty shape
+          (shape_is_good (Blind f) declarations (layout_within declarations depth) each
+            (λ _ _ blind. record { encodes = blind.encodes; decodes = blind.decodes })
+            (is_proper_within declarations depth) ty shape found).1;
+    of_restricted = λ _ _ bounds plain _ _ blind.
+        let gap = (restricted declarations.target (some bounds) plain).niche in
+        record {
+          encodes = λ nans value.
+              via (blind.encodes nans value) >>= outside_alike declarations.target gap;
+          decodes = λ bytes. via (outside_alike declarations.target gap bytes) >>= blind.decodes;
+        };
+    with_niche = λ _ _ blind. record { encodes = blind.encodes; decodes = blind.decodes };
+  })
+
+  pub union_value_moves :
+      (declarations : Declarations) (ty : Concrete) (variant : ℕ) (values : Values)
+      → Moved
+          (in_value f)
+          (union_value declarations ty variant values)
+          (union_value declarations ty variant (in_values f values))
+  union_value_moves declarations ty variant values = if_found (shape_of declarations ty) λ shape found.
+      let depth = declarations.limits.max_type_depth in
+      let within_blind : (t : Concrete) (l : Layout) → layout_within declarations depth t ≡ some l → Blind f l =
+        λ t l eq. layout_is_blind declarations t l (kept_found (deeper declarations depth t) eq) in
+      let each =
+        (shape_is_good (Blind f) declarations (layout_within declarations depth) within_blind
+          (λ _ _ blind. record { encodes = blind.encodes; decodes = blind.decodes })
+          (is_proper_within declarations depth) ty shape found).1 in
+      if_found (get_elem? shape.variants variant) λ fields at. do
+        bytes ← via (fields_encode declarations.target 0 fields values (all_at _ shape.variants variant fields each at))
+        moves_to (ap (any_bytes ty) (to_list_moves f shape.size bytes))

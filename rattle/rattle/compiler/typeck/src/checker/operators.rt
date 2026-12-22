@@ -1,0 +1,1088 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Places, borrows and the built-in operators. [`super::finish`] checks the operands' types.
+
+mod comparisons;
+mod discriminants;
+mod late_casts;
+mod overloads;
+mod undecided;
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasApplied, HasCast };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasAnyTy, HasExpr, HasKind, HasOperand, HasTy, NamesTrait
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::Checker;
+use super::destructuring::is_destructuring;
+use super::pins::is_shared_pin;
+use super::slices::{Operand, Unsized};
+use super::steps::{Rest, Step, done};
+use crate::{BinaryOp, Error, Expr, ExprKind, UnaryOp};
+use base::Span;
+pub(super) use comparisons::trait_for;
+use discriminants::can_be_cast;
+use syntax::{ArithmeticOp, CompareOp};
+use types::{Access, Head, IntTy, LangItem, Scalar, Ty, UnknownKind};
+
+type Source<'src> = syntax::Expr<'src>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    BuiltIn,
+    /// The same, once the right operand has been read through a `&`.
+    ThroughReference,
+    ByTrait,
+}
+
+/// `left + ..` or `left += ..`
+#[derive(Clone, Copy)]
+pub(super) struct Applied {
+    span: Span,
+    op: BinaryOp,
+    is_assignment: bool,
+    /// The left operand as it was written.
+    written: Expr,
+    /// The same, or the number that it points to.
+    left: Expr,
+}
+
+impl Applied {
+    fn lang(self) -> Option<LangItem>
+        ensures { IfSome result NamesTrait }
+    {
+        if self.is_assignment {
+            self.op.assigning_trait()
+        } else {
+            self.op.plain_trait()
+        }
+    }
+
+    fn is_shift(self) -> bool {
+        matches!(self.op, BinaryOp::Shl | BinaryOp::Shr)
+    }
+}
+
+/// A cast, apart from its operand.
+#[derive(Clone, Copy)]
+pub(super) struct Cast {
+    span: Span,
+    to: Ty,
+    /// The type that the operand takes, if it is a literal.
+    literal: Option<Ty>,
+    expected: Option<Ty>,
+}
+
+impl<'src> Checker<'src> {
+    #[inline]
+    pub(super) fn operator(&mut self, kind: ExprKind, ty: Ty, span: Span) -> Expr
+        requires { HasKind self.old.cx kind × HasTy self.old.cx ty }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let expr = self.cx.add(kind, ty, span);
+        self.cx.keep_operator(expr);
+        expr
+    }
+
+    pub(super) fn dereference(&mut self, span: Span, operand: Expr) -> Operand
+        requires { HasExpr self.old.cx operand }
+        ensures { Grows self.old.cx self.new.cx × HasOperand self.new.cx result }
+    {
+        let ty = self.cx.ty(operand);
+        self.head(ty);
+        if let Some((_, pointee)) = self.cx.as_pointer(ty) {
+            self.require_unsafe(span);
+            return Operand::sized(self.pointee(operand, pointee));
+        }
+        if self.cx.as_slice_ptr(ty).is_some()
+            || self.cx.as_str_ptr(ty).is_some()
+            || self.cx.as_dyn_ptr(ty).is_some()
+            || self.cx.as_custom_dst_ptr(ty).is_some()
+        {
+            self.require_unsafe(span);
+            return Operand::not_sized(operand);
+        }
+
+        if let Some(place) = self.autoderef(operand) {
+            return Operand::sized(place);
+        }
+        if matches!(
+            self.lang_of(ty),
+            Some(LangItem::RefDyn | LangItem::MutDyn | LangItem::PinDyn | LangItem::BoxDyn)
+        ) {
+            return Operand::not_sized(operand);
+        }
+        match self.unsized_target(operand) {
+            Some(place) => Operand::not_sized(place),
+            None => Operand::sized(self.reject_type(span, ty, Error::CannotDereference(ty))),
+        }
+    }
+
+    pub(super) fn written_borrow(
+        &mut self,
+        span: Span,
+        written: syntax::Access,
+        source: Source<'src>,
+        expected: Option<Ty>,
+    ) -> Step
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.foresee_dyn(source, expected);
+
+        let hint = self.expected_pointee(source, expected);
+        match self.leaf(source, hint) {
+            Some(place) => done(self.borrow_after_place(span, written, Operand::sized(place))),
+            None => self.maybe_unsized(source, hint, Unsized::Any, Rest::Borrowed(span, written)),
+        }
+    }
+
+    pub(super) fn borrow_after_place(
+        &mut self,
+        span: Span,
+        written: syntax::Access,
+        place: Operand,
+    ) -> Expr
+        requires { HasOperand self.old.cx place }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let access = access_of(written);
+        let is_custom_dst_field = !place.is_unsized
+            && self.cx.settings().unsized_syntax
+            && access == Access::Unique
+            && matches!(self.cx.kind(place.expr), ExprKind::Field(base, 0) if matches!(self.cx.as_custom_dst_ref(self.cx.ty(base)), Some((true, _, _))));
+        let borrow = match (place.is_unsized || is_custom_dst_field, is_shared_pin(written)) {
+            (false, false) => return self.borrow_at(span, access, place.expr),
+            (false, true) => return self.pin_shared(span, place.expr),
+            (true, true) => self.pin_elements(span, Access::Shared, place.expr),
+            _ if written.is_pinned() && self.cx.as_slice(self.cx.ty(place.expr)).is_some() =>
+                self.pin_elements(span, Access::Unique, place.expr),
+            _ => self.lend(span, place.expr, access),
+        };
+        match borrow {
+            Some(lent) => lent,
+            None => self.reject(span, Error::CannotLend(self.cx.ty(place.expr))),
+        }
+    }
+
+    /// `_` or `&_`
+    fn is_open_target(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        let inner = match (self.cx.head(ty), self.cx.children(ty).first()) {
+            (Head::Reference(_), Some(&pointee)) => pointee,
+            _ => ty,
+        };
+        self.cx.unknown_kind(inner) == Some(types::UnknownKind::Any)
+    }
+
+    /// What `&source` should point to. A block or a branch would coerce to it, so they aren't told
+    /// of a slice.
+    fn expected_pointee(&mut self, source: Source<'src>, expected: Option<Ty>) -> Option<Ty>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        use syntax::ExprKind::{Array, Repeat};
+
+        let whole = expected?;
+        let wanted = self.as_pin_ref(whole).unwrap_or(whole);
+        if let Some((_, pointee)) = self.as_reference(wanted) {
+            return Some(pointee);
+        }
+        if !matches!(source.kind(), Array(_) | Repeat { .. }) {
+            return None;
+        }
+
+        let (_, element) = self.cx.as_slice(wanted)?;
+        let length = self.fresh();
+        let array = self.cx.make(Head::Array, &[], &[element, length]);
+        Some(array)
+    }
+
+    pub(super) fn raw_borrow(&mut self, span: Span, is_mutable: bool, operand: Expr) -> Expr
+        requires { HasExpr self.old.cx operand }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.is_raw_operand = false;
+        self.allow_union_field(operand);
+        let place = self.as_place(operand);
+        let ty = self
+            .cx
+            .make(Head::Pointer { is_mutable }, &[], &[self.cx.ty(place)]);
+        self.cx.add(ExprKind::Address(place), ty, span)
+    }
+
+    /// As in Rust, writing a union's field, or taking its address with `&raw`, needs no `unsafe`.
+    fn allow_union_field(&mut self, place: Expr) {
+        self.union_fields_outside_unsafe.retain(|&it| it != place);
+    }
+
+    pub(super) fn as_place(&mut self, expr: Expr) -> Expr
+        requires { HasExpr self.old.cx expr }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !self.cx.kind(expr).is_place() {
+            return self.reject_type(self.cx.span(expr), self.cx.ty(expr), Error::NotAPlace);
+        }
+        expr
+    }
+
+    pub(super) fn unary(
+        &mut self,
+        span: Span,
+        op: syntax::UnaryOp,
+        source: Source<'src>,
+        expected: Option<Ty>,
+    ) -> Step
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if !matches!(op, syntax::UnaryOp::Neg) {
+            return self.expr(source, None, Rest::Unary(span, UnaryOp::Not));
+        }
+        match source.kind() {
+            syntax::ExprKind::Literal(token) => done(self.literal(span, token, true, expected)),
+            _ => self.expr(source, None, Rest::Unary(span, UnaryOp::Neg)),
+        }
+    }
+
+    pub(super) fn unary_after_operand(&mut self, span: Span, op: UnaryOp, written: Expr) -> Expr
+        requires { HasExpr self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let operand = self.number_behind(written);
+        let ty = self.cx.ty(operand);
+        if !self.is_overloaded(operand) {
+            return self.operator(ExprKind::Unary(op, operand), ty, span);
+        }
+
+        let lang = match op {
+            UnaryOp::Neg => LangItem::Neg,
+            UnaryOp::Not => LangItem::Not,
+        };
+        self.call_trait(span, lang, &[ty], &[operand])
+    }
+
+    pub(super) fn binary(
+        &mut self,
+        span: Span,
+        written: syntax::BinaryOp,
+        left: Source<'src>,
+        right: Source<'src>,
+    ) -> Step
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        match written {
+            syntax::BinaryOp::Arithmetic(it) => match self.leaf(left, None) {
+                Some(value) => self.binary_after_left(span, arithmetic(it), right, value),
+                None => self.expr(left, None, Rest::BinaryLeft(span, arithmetic(it), right)),
+            },
+            syntax::BinaryOp::Compare(it) => self.compare(span, comparison(it), left, right),
+            syntax::BinaryOp::And | syntax::BinaryOp::Or => {
+                let rest = Rest::LazyLeft {
+                    span,
+                    is_and: matches!(written, syntax::BinaryOp::And),
+                    right,
+                };
+                self.coerced(left, self.cx.boolean(), rest)
+            }
+        }
+    }
+
+    pub(super) fn binary_after_left(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        right: Source<'src>,
+        written: Expr,
+    ) -> Step
+        requires { HasExpr self.old.cx written }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let applied = Applied {
+            span,
+            op,
+            is_assignment: false,
+            written,
+            left: self.number_behind(written),
+        };
+        self.right_operand(applied, right)
+    }
+
+    fn binary_after_right(&mut self, applied: Applied, operation: Operation, right: Expr) -> Expr
+        requires { HasApplied self.old.cx applied × HasExpr self.old.cx right }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Applied {
+            span,
+            op,
+            written,
+            left,
+            ..
+        } = applied;
+        if operation == Operation::ByTrait
+            && let Some(lang) = applied.lang()
+        {
+            let given = [self.cx.ty(written), self.cx.ty(right)];
+            return self.trait_call(span, lang, &given, &[written, right]);
+        }
+        self.operator(ExprKind::Binary(op, left, right), self.cx.ty(left), span)
+    }
+
+    pub(super) fn lazy_after_left(
+        &mut self,
+        span: Span,
+        is_and: bool,
+        right: Source<'src>,
+        left: Expr,
+    ) -> Step
+        requires { HasExpr self.old.cx left }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let rest = Rest::LazyRight {
+            span,
+            is_and,
+            left,
+            was_unreachable: self.is_unreachable,
+        };
+        self.coerced(right, self.cx.boolean(), rest)
+    }
+
+    pub(super) fn lazy_after_right(
+        &mut self,
+        span: Span,
+        is_and: bool,
+        left: Expr,
+        was_unreachable: bool,
+        right: Expr,
+    ) -> Expr
+        requires { HasExpr self.old.cx left × HasExpr self.old.cx right }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.is_unreachable = was_unreachable;
+        let kind = if is_and {
+            ExprKind::And(left, right)
+        } else {
+            ExprKind::Or(left, right)
+        };
+        self.cx.add(kind, self.cx.boolean(), span)
+    }
+
+    /// Unless the operator is overloaded, only a shift's amount has a type of its own.
+    fn right_operand(&mut self, applied: Applied, source: Source<'src>) -> Step
+        requires { HasApplied self.old.cx applied }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if self.is_overloaded(applied.left) && !self.is_open_target(self.cx.ty(applied.left)) {
+            let rest = Rest::OverloadedRight(applied);
+            return match self.sole_operand(applied.lang(), applied.left) {
+                Some(ty) => self.coerced(source, ty, rest),
+                None => self.expr(source, None, rest),
+            };
+        }
+
+        // A block or a branch would be coerced to an expected type, and it may give a reference.
+        let expected = match source.kind() {
+            syntax::ExprKind::Literal(_) if !applied.is_shift() => Some(self.cx.ty(applied.left)),
+            _ => None,
+        };
+        match self.leaf(source, expected) {
+            Some(value) => done(self.after_plain_right(applied, value)),
+            None => self.expr(source, expected, Rest::PlainRight(applied)),
+        }
+    }
+
+    /// Where the left operand isn't overloaded.
+    pub(super) fn after_plain_right(&mut self, applied: Applied, written: Expr) -> Expr
+        requires { HasApplied self.old.cx applied × HasExpr self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if self.is_undecided(applied.left, written) {
+            return self.leave_undecided(applied, written);
+        }
+
+        let mut right = self.number_behind(written);
+        if self.is_overloaded(right) {
+            return self.after_right(applied, Operation::ByTrait, right);
+        }
+
+        let operation = built_in(right, written);
+        if !applied.is_shift() {
+            right = self.coerce(right, self.cx.ty(applied.left));
+        }
+        self.after_right(applied, operation, right)
+    }
+
+    pub(super) fn after_right(
+        &mut self,
+        applied: Applied,
+        operation: Operation,
+        right: Expr,
+    ) -> Expr
+        requires { HasApplied self.old.cx applied × HasExpr self.old.cx right }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let result = self.apply_operator(applied, operation, right);
+        if operation == Operation::ByTrait {
+            self.solve();
+        }
+        result
+    }
+
+    fn apply_operator(&mut self, applied: Applied, operation: Operation, right: Expr) -> Expr
+        requires { HasApplied self.old.cx applied × HasExpr self.old.cx right }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if applied.is_assignment {
+            self.assign_after_right(applied, operation, right)
+        } else {
+            self.binary_after_right(applied, operation, right)
+        }
+    }
+
+    pub(super) fn assign(
+        &mut self,
+        span: Span,
+        written: Option<ArithmeticOp>,
+        target: Source<'src>,
+        source: Source<'src>,
+    ) -> Step
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if written.is_none() && is_destructuring(target) {
+            self.expr(source, None, Rest::Destructured(target))
+        } else if let Some(place) = self.leaf(target, None) {
+            self.assign_after_place(span, written, source, place)
+        } else {
+            self.expr(target, None, Rest::AssignedPlace(span, written, source))
+        }
+    }
+
+    pub(super) fn assign_after_place(
+        &mut self,
+        span: Span,
+        written: Option<ArithmeticOp>,
+        source: Source<'src>,
+        target: Expr,
+    ) -> Step
+        requires { HasExpr self.old.cx target }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let place = self.as_place(target);
+        if written.is_none() {
+            self.allow_union_field(place);
+        }
+        let Some(operator) = written else {
+            return self.coerced(source, self.cx.ty(place), Rest::AssignedValue(span, place));
+        };
+
+        let applied = Applied {
+            span,
+            op: arithmetic(operator),
+            is_assignment: true,
+            written: place,
+            left: place,
+        };
+        self.right_operand(applied, source)
+    }
+
+    pub(super) fn assign_after_value(&mut self, span: Span, place: Expr, value: Expr) -> Expr
+        requires { HasExpr self.old.cx place × HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.cx
+            .add(ExprKind::Assign(None, place, value), self.cx.unit(), span)
+    }
+
+    fn assign_after_right(&mut self, applied: Applied, operation: Operation, value: Expr) -> Expr
+        requires { HasApplied self.old.cx applied × HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (span, op, mut place) = (applied.span, applied.op, applied.left);
+        if operation == Operation::ByTrait
+            && let Some(lang) = applied.lang()
+        {
+            let given = [self.cx.ty(place), self.cx.ty(value)];
+            let receiver = self.autoref(Access::Unique, place);
+            return self.trait_call(span, lang, &given, &[receiver, value]);
+        }
+
+        // With a reference on its right, it has a call's order.
+        if operation == Operation::ThroughReference && !self.stays_put(place, value) {
+            let receiver = self.autoref(Access::Unique, place);
+            place = self.pointee(receiver, self.cx.ty(place));
+        }
+        self.operator(
+            ExprKind::Assign(Some(op), place, value),
+            self.cx.unit(),
+            span,
+        )
+    }
+
+    /// Whether it makes no difference that a place is found only after a value.
+    fn stays_put(&self, place: Expr, value: Expr) -> bool
+        requires { HasExpr self.now.cx place × HasExpr self.now.cx value }
+    {
+        let mut whole = place;
+        while let ExprKind::Field(base, _) = self.cx.kind(whole) {
+            whole = base;
+        }
+        match self.cx.kind(whole) {
+            ExprKind::Deref(base) => self.is_path(base) && self.is_path(value),
+            kind => matches!(kind, ExprKind::Variable(_)),
+        }
+    }
+
+    /// Whether finding a place runs no code.
+    fn is_path(&self, place: Expr) -> bool
+        requires { HasExpr self.now.cx place }
+    {
+        let mut kind = self.cx.kind(place);
+        while let ExprKind::Field(base, _)
+        | ExprKind::Deref(base)
+        | ExprKind::Borrow(_, base) = kind
+        {
+            kind = self.cx.kind(base);
+        }
+        matches!(kind, ExprKind::Variable(_))
+    }
+
+    pub(super) fn cast(
+        &mut self,
+        span: Span,
+        source: Source<'src>,
+        written: syntax::Type<'src>,
+        expected: Option<Ty>,
+    ) -> Step
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let to = self.resolve_type(written);
+
+        // A literal takes the type that it is cast to, if that is written.
+        let hint = match self.cx.head(to) {
+            Head::Pointer { .. } => self.scalar(Scalar::Int(IntTy::Usize)),
+            Head::Scalar(Scalar::Char) => self.scalar(Scalar::Int(IntTy::U8)),
+            _ => to,
+        };
+        let cast = Cast {
+            span,
+            to,
+            literal: if is_literal(source) && self.cx.unknown_kind(to).is_none() {
+                Some(hint)
+            } else {
+                None
+            },
+            expected,
+        };
+        let is_closure = matches!(source.kind(), syntax::ExprKind::Closure(_));
+        self.expr(source, is_closure.then_some(to), Rest::Cast(cast))
+    }
+
+    pub(super) fn cast_after_operand(&mut self, cast: Cast, operand: Expr) -> Expr
+        requires { HasCast self.old.cx cast × HasExpr self.old.cx operand }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Cast {
+            span,
+            to,
+            literal,
+            expected,
+        } = cast;
+        let from = self.cx.ty(operand);
+        if let Some(hint) = literal
+            && self.cx.may_unify(from, hint)
+        {
+            self.cx.unify(from, hint);
+        }
+
+        let mut to = to;
+        if let Some((to_mut, pointee)) = self.cx.as_pointer(to)
+            && matches!(self.head(pointee), Head::Unknown(_))
+            && let Some(wide_to) = self.wide_pointer_for_ref(from, to_mut)
+        {
+            to = wide_to;
+        }
+
+        let value = if self.cast_has_to_wait(from, to, expected) {
+            self.cast_later(span, operand, to)
+        } else {
+            self.cast_operand(span, operand, to)
+        };
+
+        // A struct's lifetimes have to meet its bounds, even if they are inferred.
+        if matches!(self.cx.head(to), Head::Named(_)) && !self.cx.lifetimes(to).is_empty() {
+            return self.cx.add(ExprKind::Ascribe(value, to), to, span);
+        }
+
+        // A cast gives a value, even if it changes nothing.
+        let result = self.cx.add(ExprKind::Value(value), to, span);
+        self.with_lifetimes_of(result, to)
+    }
+
+    /// A cast between a raw pointer and an integer of another type goes through `usize`.
+    fn through_address(&mut self, span: Span, operand: Expr, to: Ty) -> Expr
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let number = match (self.cx.head(self.cx.ty(operand)), self.cx.head(to)) {
+            (Head::Pointer { .. } | Head::Function { .. }, other) | (other, Head::Pointer { .. }) => other,
+            _ => return operand,
+        };
+        if matches!(number, Head::Scalar(Scalar::Int(int)) if int != IntTy::Usize)
+            || self.cx.unknown_kind(self.cx.ty(operand)) == Some(UnknownKind::Integer)
+        {
+            let address = self.scalar(Scalar::Int(IntTy::Usize));
+            return self.operator(ExprKind::Cast(operand), address, span);
+        }
+        operand
+    }
+
+    fn cast_operand(&mut self, span: Span, operand: Expr, to: Ty) -> Expr
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if let Some(wide) = self.cast_wide_pointer(span, operand, to) {
+            return wide;
+        }
+        match self.head(self.cx.ty(operand)) {
+            Head::Scalar(Scalar::Unit | Scalar::MaybeNan(_)) => self.coerce(operand, to),
+            Head::Scalar(Scalar::Bool) if self.cx.head(to) == Head::Scalar(Scalar::Bool) => operand,
+            Head::Scalar(_) | Head::Pointer { .. } | Head::Unknown(_) => {
+                if let Some((_, from_pointee)) = self.cx.as_pointer(self.cx.ty(operand))
+                    && self.cx.as_pointer(to).is_some()
+                    && self.cx.unknown_kind(from_pointee) == Some(UnknownKind::Any)
+                {
+                    let inner_expr = match self.cx.kind(operand) {
+                        ExprKind::Value(inner) => inner,
+                        _ => operand,
+                    };
+                    if let ExprKind::Cast(inner) = self.cx.kind(inner_expr)
+                        && let Some((_, inner_pointee)) = self.cx.as_pointer(self.cx.ty(inner))
+                    {
+                        self.cx.unify(from_pointee, inner_pointee);
+                    }
+                }
+                let value = self.through_address(span, operand, to);
+                self.operator(ExprKind::Cast(value), to, span)
+            }
+            Head::Function { .. }
+                if matches!(self.cx.head(to), Head::Scalar(Scalar::Int(_)) | Head::Pointer { .. }) =>
+            {
+                let value = self.through_address(span, operand, to);
+                self.operator(ExprKind::Cast(value), to, span)
+            }
+            Head::Closure(_)
+                if matches!(self.cx.head(to), Head::Scalar(Scalar::Int(_)) | Head::Pointer { .. }) =>
+            {
+                let fn_ty = self.pointer_type(self.cx.ty(operand));
+                let fn_ptr = self.coerce(operand, fn_ty);
+                let value = self.through_address(span, fn_ptr, to);
+                self.operator(ExprKind::Cast(value), to, span)
+            }
+            Head::Named(id)
+                if self.cx.is_lang(id, LangItem::ExternFn)
+                    && matches!(self.cx.head(to), Head::Scalar(Scalar::Int(_)) | Head::Pointer { .. }) =>
+            {
+                if let Some(fn_ty) = self.cx.only_argument(LangItem::ExternFn, self.cx.ty(operand)) {
+                    let helper = base::ItemId::root("core")
+                        .child("ffi")
+                        .child("function")
+                        .child("__extern_fn_as_ptr");
+                    if self.cx.items().find_known(helper).is_some() {
+                        let unit = self.cx.unit();
+                        let unit_ptr = self.cx.make(Head::Pointer { is_mutable: false }, &[], &[unit]);
+                        let callee = crate::Callee::Item(helper, self.cx.add_types(&[fn_ty]));
+                        let operands = self.cx.add_exprs(&[operand]);
+                        let raw = self.cx.add(ExprKind::Call(callee, operands), unit_ptr, span);
+                        let value = self.through_address(span, raw, to);
+                        return self.operator(ExprKind::Cast(value), to, span);
+                    }
+                }
+                self.coerce(operand, to)
+            }
+            Head::Named(id)
+                if matches!(self.cx.head(to), Head::Scalar(Scalar::Int(_)))
+                    && can_be_cast(self.cx.definition(id).1) => {
+                let number = self.discriminant_of(span, id, operand);
+                self.cx.add(ExprKind::Cast(number), to, span)
+            }
+            Head::Reference(_) if let Some(whole) = self.array_pointer(self.cx.ty(operand), to) => {
+                let pointer = self.coerce(operand, whole);
+                self.cx.add(ExprKind::Cast(pointer), to, span)
+            }
+            _ => self.coerce(operand, to),
+        }
+    }
+
+    /// Widens `*const _` / `*mut _` when casting a wide reference (`&[T]`, `&str`, `&dyn D`).
+    fn wide_pointer_for_ref(&mut self, from: Ty, to_mut: bool) -> Option<Ty>
+        requires { HasTy self.old.cx from }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        self.head(from);
+        if let Some((_, elem)) = self.cx.as_slice(from) {
+            let name = if to_mut { "MutSlicePtr" } else { "ConstSlicePtr" };
+            let id = base::ItemId::root("core").child("ptr").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[elem]));
+        }
+        if self.lang_of(from) == Some(LangItem::RefStr) || self.cx.is_mut_str(from) {
+            let name = if to_mut { "MutStrPtr" } else { "ConstStrPtr" };
+            let id = base::ItemId::root("core").child("ptr").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[]));
+        }
+        if let Some((LangItem::RefDyn | LangItem::MutDyn, object)) = self.cx.as_wide(from) {
+            let name = if to_mut { "MutDynPtr" } else { "ConstDynPtr" };
+            let id = base::ItemId::root("core").child("ptr").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[object]));
+        }
+        if let Some((_, dst, elem)) = self.cx.as_custom_dst_ref(from) {
+            let name = if to_mut { "CustomDstMutPtr" } else { "CustomDstConstPtr" };
+            let id = base::ItemId::root("core").child("slice").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[dst, elem]));
+        }
+        None
+    }
+
+    /// Casts involving wide raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*const/mut dyn D`).
+    fn cast_wide_pointer(&mut self, span: Span, operand: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let from = self.cx.ty(operand);
+        self.head(from);
+        self.head(to);
+
+        // First normalize `&[T]` / `&mut [T]` -> `ConstSlicePtr<T>` / `MutSlicePtr<T>` when casting to a wide ptr.
+        if let Some((access, elem)) = self.cx.as_slice(from)
+            && (self.cx.as_slice_ptr(to).is_some()
+                || self.cx.as_str_ptr(to).is_some()
+                || self.cx.as_custom_dst_ptr(to).is_some())
+        {
+            let (is_mut, ptr_name, helper) = match access {
+                Access::Unique => (true, "MutSlicePtr", "__mut_slice_ptr_from_mut"),
+                _ => (false, "ConstSlicePtr", "__slice_ptr_from_ref"),
+            };
+            let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[elem]);
+            let as_ptr = self.call_core_ptr(span, helper, &[elem], operand, ptr_ty)?;
+            return self.cast_from_slice_ptr(span, as_ptr, is_mut, elem, to);
+        }
+
+        if let Some((from_mut, dst, elem)) = self.cx.as_custom_dst_ref(from)
+            && (self.cx.as_custom_dst_ptr(to).is_some()
+                || self.cx.as_slice_ptr(to).is_some()
+                || self.cx.as_str_ptr(to).is_some())
+        {
+            let (ptr_name, helper) = if from_mut {
+                ("CustomDstMutPtr", "__dst_mut_ptr_from_mut")
+            } else {
+                ("CustomDstConstPtr", "__dst_ptr_from_ref")
+            };
+            let ptr_id = base::ItemId::root("core").child("slice").child(ptr_name);
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[dst, elem]);
+            let as_ptr = self.call_core_ptr(span, helper, &[dst, elem], operand, ptr_ty)?;
+            return self.cast_from_custom_dst_ptr(span, as_ptr, from_mut, dst, elem, to);
+        }
+
+        if let Some((from_mut, dst, elem)) = self.cx.as_custom_dst_ptr(from) {
+            return self.cast_from_custom_dst_ptr(span, operand, from_mut, dst, elem, to);
+        }
+
+        if let Some((from_mut, elem)) = self.cx.as_slice_ptr(from) {
+            return self.cast_from_slice_ptr(span, operand, from_mut, elem, to);
+        }
+
+        if self.lang_of(from) == Some(LangItem::RefStr)
+            && (self.cx.as_str_ptr(to).is_some() || self.cx.as_slice_ptr(to).is_some())
+        {
+            let ptr_id = base::ItemId::root("core").child("ptr").child("ConstStrPtr");
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[]);
+            let as_ptr = self.call_core_ptr(span, "__str_ptr_from_ref", &[], operand, ptr_ty)?;
+            return self.cast_from_str_ptr(span, as_ptr, false, to);
+        }
+
+        if let Some(from_mut) = self.cx.as_str_ptr(from) {
+            return self.cast_from_str_ptr(span, operand, from_mut, to);
+        }
+
+        if let Some((lang, object)) = self.cx.as_wide(from)
+            && matches!(lang, LangItem::RefDyn | LangItem::MutDyn)
+            && self.cx.as_dyn_ptr(to).is_some()
+        {
+            let (is_mut, ptr_name, helper) = if lang == LangItem::MutDyn {
+                (true, "MutDynPtr", "__mut_dyn_ptr_from_mut")
+            } else {
+                (false, "ConstDynPtr", "__dyn_ptr_from_ref")
+            };
+            let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[object]);
+            let as_ptr = self.call_core_ptr(span, helper, &[object], operand, ptr_ty)?;
+            return self.cast_from_dyn_ptr(span, as_ptr, is_mut, object, to);
+        }
+
+        if let Some((from_mut, object)) = self.cx.as_dyn_ptr(from) {
+            return self.cast_from_dyn_ptr(span, operand, from_mut, object, to);
+        }
+
+        None
+    }
+
+    fn cast_from_slice_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        elem: Ty,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx elem × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if let Some((to_mut, target)) = self.cx.as_slice_ptr(to) {
+            if self.cx.unknown_kind(target).is_some() {
+                self.expect(span, elem, target);
+            }
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__slice_ptr_cast",
+                (false, true) => "__slice_ptr_cast_mut",
+                (true, false) => "__mut_slice_ptr_cast_const",
+                (true, true) => "__mut_slice_ptr_cast",
+            };
+            return self.call_core_ptr(span, helper, &[elem, target], operand, to);
+        }
+        if let Some(to_mut) = self.cx.as_str_ptr(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__slice_ptr_cast_str",
+                (false, true) => "__slice_ptr_cast_str_mut",
+                (true, false) => "__mut_slice_ptr_cast_str",
+                (true, true) => "__mut_slice_ptr_cast_str_mut",
+            };
+            return self.call_core_ptr(span, helper, &[elem], operand, to);
+        }
+        if self.cx.as_custom_dst_ptr(to).is_some() {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__slice_ptr_as_thin",
+                (false, true) => "__slice_ptr_as_thin_mut",
+                (true, false) => "__mut_slice_ptr_as_thin",
+                (true, true) => "__mut_slice_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[elem, target], operand, to);
+        }
+        None
+    }
+
+    fn cast_from_custom_dst_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        dst: Ty,
+        elem: Ty,
+        to: Ty,
+    ) -> Option<Expr>
+        requires {
+            HasExpr self.old.cx operand
+            × HasTy self.old.cx dst
+            × HasTy self.old.cx elem
+            × HasTy self.old.cx to
+        }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if self.cx.as_custom_dst_ptr(to).is_some()
+            || self.cx.as_slice_ptr(to).is_some()
+            || self.cx.as_str_ptr(to).is_some()
+        {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__dst_ptr_as_thin",
+                (false, true) => "__dst_ptr_as_thin_mut",
+                (true, false) => "__dst_mut_ptr_as_thin",
+                (true, true) => "__dst_mut_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[dst, elem, target], operand, to);
+        }
+        None
+    }
+
+    fn cast_from_str_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if let Some(to_mut) = self.cx.as_str_ptr(to) {
+            return match (from_mut, to_mut) {
+                (false, false) | (true, true) => Some(operand),
+                (false, true) => self.call_core_ptr(span, "__str_ptr_cast_mut", &[], operand, to),
+                (true, false) => self.call_core_ptr(span, "__str_ptr_from_mut_ptr", &[], operand, to),
+            };
+        }
+        if let Some((to_mut, target)) = self.cx.as_slice_ptr(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__str_ptr_cast_slice",
+                (false, true) => "__str_ptr_cast_slice_mut",
+                (true, false) => "__mut_str_ptr_cast_slice",
+                (true, true) => "__mut_str_ptr_cast_slice_mut",
+            };
+            return self.call_core_ptr(span, helper, &[target], operand, to);
+        }
+        if self.cx.as_custom_dst_ptr(to).is_some() {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__str_ptr_as_thin",
+                (false, true) => "__str_ptr_as_thin_mut",
+                (true, false) => "__mut_str_ptr_as_thin",
+                (true, true) => "__mut_str_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[target], operand, to);
+        }
+        None
+    }
+
+    fn cast_from_dyn_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        object: Ty,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx object × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if let Some((to_mut, target)) = self.cx.as_dyn_ptr(to) {
+            self.expect(span, object, target);
+            return match (from_mut, to_mut) {
+                (false, false) | (true, true) => Some(operand),
+                (false, true) => self.call_core_ptr(span, "__dyn_ptr_cast_mut", &[target], operand, to),
+                (true, false) => self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[target], operand, to),
+            };
+        }
+        if self.cx.as_custom_dst_ptr(to).is_some() {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__dyn_ptr_as_thin",
+                (false, true) => "__dyn_ptr_as_thin_mut",
+                (true, false) => "__mut_dyn_ptr_as_thin",
+                (true, true) => "__mut_dyn_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[object, target], operand, to);
+        }
+        None
+    }
+
+    /// A reference to an array is cast to a pointer to its element through a pointer to the array.
+    fn array_pointer(&mut self, from: Ty, to: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx from × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        let (_, array) = self.cx.as_reference(from)?;
+        let (element, _) = self.cx.as_array(array)?;
+        let (is_mutable, target) = self.cx.as_pointer(to)?;
+        if self.cx.may_unify(array, target) || !self.cx.may_unify(element, target) {
+            return None;
+        }
+        self.cx.unify(element, target);
+        Some(self.cx.make(Head::Pointer { is_mutable }, &[], &[array]))
+    }
+}
+
+fn built_in(right: Expr, written: Expr) -> Operation {
+    if right == written {
+        Operation::BuiltIn
+    } else {
+        Operation::ThroughReference
+    }
+}
+
+fn is_literal(source: syntax::Expr) -> bool {
+    let mut inner = source;
+    while let Some(part) = cast_part(inner) {
+        inner = part;
+    }
+    matches!(inner.kind(), syntax::ExprKind::Literal(_))
+}
+
+/// A cast's type reaches through a unary operator or a block, but not into a branch.
+fn cast_part<'src>(source: Source<'src>) -> Option<Source<'src>> {
+    let statements = match source.kind() {
+        syntax::ExprKind::Unary { operand, .. } => return Some(operand),
+        syntax::ExprKind::Block { block, .. }
+        | syntax::ExprKind::Const(block)
+        | syntax::ExprKind::Unsafe(block) => block.statements(),
+        _ => return None,
+    };
+    match statements.get(statements.len().checked_sub(1)?)?.kind() {
+        syntax::StatementKind::Expr {
+            value,
+            has_semicolon: false,
+        } => Some(value),
+        _ => None,
+    }
+}
+
+pub(super) fn access_of(written: syntax::Access) -> Access {
+    if !written.is_mutable() {
+        Access::Shared
+    } else if written.is_pinned() {
+        Access::Pinned
+    } else {
+        Access::Unique
+    }
+}
+
+fn arithmetic(op: ArithmeticOp) -> BinaryOp {
+    match op {
+        ArithmeticOp::Add => BinaryOp::Add,
+        ArithmeticOp::Sub => BinaryOp::Sub,
+        ArithmeticOp::Mul => BinaryOp::Mul,
+        ArithmeticOp::Div => BinaryOp::Div,
+        ArithmeticOp::Rem => BinaryOp::Rem,
+        ArithmeticOp::BitAnd => BinaryOp::BitAnd,
+        ArithmeticOp::BitOr => BinaryOp::BitOr,
+        ArithmeticOp::BitXor => BinaryOp::BitXor,
+        ArithmeticOp::Shl => BinaryOp::Shl,
+        ArithmeticOp::Shr => BinaryOp::Shr,
+    }
+}
+
+fn comparison(op: CompareOp) -> BinaryOp {
+    match op {
+        CompareOp::Eq => BinaryOp::Eq,
+        CompareOp::Ne => BinaryOp::Ne,
+        CompareOp::Lt => BinaryOp::Lt,
+        CompareOp::Le => BinaryOp::Le,
+        CompareOp::Gt => BinaryOp::Gt,
+        CompareOp::Ge => BinaryOp::Ge,
+    }
+}

@@ -1,0 +1,130 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The places that a program names are ones that a back end can meet.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use xmm_number
+from Rattle.assembler.specs.Machine use register_number
+from Rattle.flat_ir.specs.Program use
+    Program, callee_of, names_of, parameter_keys, place_of, result_keys, stack_keys
+from Rattle.o3_interface.specs.Names use
+    AreDistinct, AreOrderly, AreUsable, Place, can_pass, in_register, in_xmm, is_jump, on_stack,
+    stack_words
+from RattleLanguage.Options use all
+from native.Bool use ltb
+from native.List use get_elem?, get_or
+from std.Bool use false, true
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Stack slots
+
+slot_place : (n : ℕ) → place_of (32 + n) ≡ on_stack n
+slot_place n =
+    let late : (ltb (32 + n) 16 ≡ false) × (ltb (32 + n) 32 ≡ false) = grind_qf only in
+    let back : 32 + n - 32 ≡ n = omega only in rw (late.0, late.1, back)
+
+abbrev slots_from : (first count : ℕ) → List Place
+slots_from _ zero = []
+slots_from first (suc count) = on_stack first ∷ slots_from (suc first) count
+
+one_more_slot : (first count : ℕ)
+    → slots_from first count ++ [ on_stack (first + count) ] ≡ slots_from first (suc count)
+one_more_slot first zero = let same : first + 0 ≡ first = omega only in rw same
+one_more_slot first (suc count) =
+    let same : first + suc count ≡ suc first + count = omega only in
+    ap (on_stack first ∷◌) (rw same (one_more_slot (suc first) count))
+
+slots_in_order : (count : ℕ) → map place_of (stack_keys count) ≡ slots_from 0 count
+slots_in_order zero = refl
+slots_in_order (suc count) =
+    let same : count ≡ 0 + count = omega only in
+    map-append place_of (stack_keys count) [ 32 + count ]
+    ∙ rw (slots_in_order count, slot_place count)
+        (ap (λ n. slots_from 0 count ++ [ on_stack n ]) same ∙ one_more_slot 0 count)
+
+words_of_slots : (first count : ℕ) → stack_words (slots_from first (suc count)) ≡ first + suc count
+words_of_slots _ zero = omega only
+words_of_slots first (suc count) = omega only (words_of_slots (suc first) count)
+
+slots_can_pass : (first count : ℕ) → all can_pass (slots_from first count) ≡ true
+slots_can_pass _ zero = refl
+slots_can_pass first (suc count) = slots_can_pass (suc first) count
+
+pub stack_words-parameter_keys :
+    (count : ℕ) → stack_words (map place_of (parameter_keys count)) ≡ count
+stack_words-parameter_keys zero = refl
+stack_words-parameter_keys (suc count) =
+    ap stack_words (slots_in_order (suc count)) ∙ omega only (words_of_slots 0 count)
+
+-- ## Places differ, since each says where it is in its list
+
+abbrev AreAt : (position : Place → ℕ) (first : ℕ) → List Place → Type 0
+AreAt _ _ [] = Unit
+AreAt position first (place ∷ rest) = (position place ≡ first) × AreAt position (suc first) rest
+
+mod _ (position : Place → ℕ) where
+  is_at : (first index : ℕ) (places : List Place) (place : Place)
+      → AreAt position first places
+      → get_elem? places index ≡ some place
+      → position place ≡ first + index
+  is_at _ _ [] _ _ never = absurd (cc only never)
+  is_at _ zero (own ∷ _) place (here, _) found =
+      let same : place ≡ own = cc only found in rw same (omega only here)
+  is_at first (suc index) (_ ∷ rest) place (_, later) found =
+      omega only (is_at (suc first) index rest place later found)
+
+  are_distinct : (places : List Place) → AreAt position 0 places → AreDistinct places
+  are_distinct places are_at i j place first second =
+      omega only (is_at 0 i places place are_at first, is_at 0 j places place are_at second)
+
+abbrev parameter_position : Place → ℕ
+parameter_position (in_register r) =
+    get_or [ 0, 3, 2, 0, 0, 0, 1, 0, 4, 5, 6, 7 ] (register_number r) 0
+parameter_position (in_xmm x) = 8 + xmm_number x
+parameter_position (on_stack n) = 16 + n
+
+slots_are_at : (first count : ℕ) → AreAt parameter_position (16 + first) (slots_from first count)
+slots_are_at _ zero = tt
+slots_are_at first (suc count) =
+    let same : suc (16 + first) ≡ 16 + suc first = omega only in
+    (refl, rw same (slots_are_at (suc first) count))
+
+abbrev result_position : Place → ℕ
+result_position (in_register r) = get_or [ 0, 3, 1, 0, 0, 0, 4, 5, 6, 7 ] (register_number r) 0
+result_position _ = 2
+
+are_usable :
+    (count : ℕ) → AreUsable (map place_of (parameter_keys count)) (map place_of result_keys)
+are_usable count = record {
+  can_pass = ap (all can_pass) (slots_in_order count) ∙ slots_can_pass 0 count;
+  can_return = refl;
+  are_distinct =
+      (are_distinct parameter_position (map place_of (parameter_keys count)) (refl, (refl, (refl,
+          (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl,
+          rw (slots_in_order count) (slots_are_at 0 count))))))))))))))))),
+        are_distinct result_position (map place_of result_keys)
+          (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt)))))))));
+}
+
+pub are_orderly : (program : Program) → AreOrderly (names_of program)
+are_orderly program = record {
+  own = are_usable program.stack_parameters;
+  callees = λ number. usable (number % 4) (number / 4);
+}
+  where
+    usable : (kind rest : ℕ)
+        → is_jump (callee_of program kind rest).action ≡ true
+        → AreUsable (callee_of program kind rest).parameters (callee_of program kind rest).results
+    usable zero zero _ = record {
+      can_pass = refl;
+      can_return = refl;
+      are_distinct = (are_distinct (λ _. 0) (callee_of program 0 0).parameters (refl, tt),
+          are_distinct (λ _. 0) [] tt);
+    }
+    usable zero (suc _) never = absurd (cc only never)
+    usable (suc zero) rest _ = are_usable (rest / 2 ^ 32)
+    usable (suc (suc zero)) rest _ = are_usable (rest / 2)
+    usable (suc (suc (suc _))) _ never = absurd (cc only never)

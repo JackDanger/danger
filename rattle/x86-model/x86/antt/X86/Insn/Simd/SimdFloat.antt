@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Floating-point arithmetic and comparison on vector registers.
+use X86.Arith.Convert.{Format16-toSingle}
+use X86.Arith.FloatArith.{
+  AlternatingOp-inLane, ComplexOp-apply, FloatOp-apply, FloatPredicate-apply, FmaOrder-apply,
+  HorizontalOp-op, Precision-control, Precision-rounding, Rounding-neverFaulting, squareRoot,
+}
+use X86.Arith.FloatCompare.{
+  CompareKind-raises, FloatOrder-extendedFlags, FloatOrder-flags, FloatPredicate-bit,
+  Precision-format,
+}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{FloatFormat, FloatFormat-width, FloatOrder, FloatResult}
+use X86.Arith.Shuffle.{alternateLanes, keepLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.Size.{b32}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.{Choice}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Nat, Option, [], divNat, eqBits, eqNat, max, min, modNat, mulNat, !◌, if◌then◌else◌,
+  ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.Insn.Simd.FloatEnv.{
+  Operands-runEachLane, Operands-runLanes, Operands-runLowest, Operands-runWhole, Packed-run,
+  Scalar-run, Unary-run, computeLanes, raiseSimdExceptions,
+}
+use X86.Insn.Simd.SimdInt.{runTernary}
+use X86.Insn.Simd.VecMemory.{activeAmong, writeMask}
+use X86.Insn.Simd.VecOperand.{readScalar, readSource, readVec}
+use X86.Sem.Registers.{setFlags}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, anyOf, pure, quirk, regs, undefinedResult, void, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{Mxcsr}
+use X86.State.Regs.{KReg, VReg}
+use X86.Std.Empty
+use X86.Std.List
+use X86.Std.Nat
+use X86.Syntax.LaneSize.{IeeePrecision-precision, Precision-lane, SsePrecision-precision}
+use X86.Syntax.Operand.{Encoding, Length, Rounding, ScalarSource, Writemask}
+use X86.Syntax.Operand.Rounding.{mxcsr}
+use X86.Syntax.Simd.{CompareKind, FloatOp, FloatPredicate, Format16, Precision, SimdFloat}
+use X86.Syntax.Simd.SimdFloat.{
+  addsub, cmpPacked, cmpPackedToMask, cmpScalar, cmpScalarToMask, comis, complexPacked,
+  complexScalar, dotPairs, dpp, fmaAlternating, fmaPacked, fmaScalar, horizontal, packed, scalar,
+  sqrtPacked, sqrtScalar, vcomx,
+}
+use X86.Syntax.VecShape.{
+  FloatScalar-rounding, FloatScalar-source, FloatSource-rounding, FloatSource-source, Length-bits,
+  MaskOperands-shape, Packed-operands, Packed-rounding, Scalar-operands, Scalar-rounding,
+  ScalarSource-rounding, ScalarSource-shape, ScalarSource-source, merging,
+}
+
+-- One lanewise operation that reports its own exceptions.
+unfoldable pub reportStage :
+    {n : Nat} (t : FloatFormat)
+    (f : Mxcsr
+      → Bits (FloatFormat-width t)
+      → Bits (FloatFormat-width t)
+      → FloatResult (FloatFormat-width t))
+    (x y : Bits n)
+    → Sem (Bits n)
+reportStage {n} t f x y =
+    computeLanes mxcsr (List.range (n / FloatFormat-width t)) x
+      λ c i. f c (Bits.lane x (FloatFormat-width t) i) (Bits.lane y (FloatFormat-width t) i)
+
+-- Each lane becomes the sum of itself and the lane at distance `d`, the lower one first.
+unfoldable pub addPartners : {n : Nat} (t : FloatFormat) (d : Nat) (x : Bits n) → Sem (Bits n)
+addPartners {n} t d x =
+    reportStage t (λ c. Ieee.binary t c (Ieee.add c.mode))
+      (Bits.ofLanes n (FloatFormat-width t)
+        λ i. Bits.lane x (FloatFormat-width t) (min i (Nat.xor i d)))
+      (Bits.ofLanes n (FloatFormat-width t)
+        λ i. Bits.lane x (FloatFormat-width t) (max i (Nat.xor i d)))
+
+-- A NaN in lane `i` of `sums` may be any NaN of the same 128 bits of `terms`.
+unfoldable pub anyNan :
+    {n : Nat} (t : FloatFormat) (terms : List (Bits n)) (sums : Bits n) (i : Nat)
+    → Sem (Bits (FloatFormat-width t))
+anyNan t terms sums i =
+    let isNan : Bits (FloatFormat-width t) → Bool =
+      λ x. Ieee.isNan (Ieee.unpack t Mxcsr.initial x) in
+    let count = 128 / FloatFormat-width t in
+    let block =
+      List.flatMap
+        (λ x. List.map (Bits.lane x (FloatFormat-width t)) (List.range' (i / count * count) count))
+        terms in
+    let sum = Bits.lane sums (FloatFormat-width t) i in
+    if ! isNan sum then pure sum else do
+      let x =
+          (← undefinedResult ChipResult.dotNan (FloatFormat-width t))
+            (i % count ∷ List.map Bits.toNat block)
+      pure (if isNan x && List.contains block x then x else sum)
+
+-- Every product and sum is rounded, and each stage can fault. SDM 1 12.8.4.
+unfoldable pub innerProduct : {n : Nat} (t : FloatFormat) (x y : Bits n) → Sem (Bits n)
+innerProduct {n} t x y = do
+  products ← reportStage t (λ c. Ieee.binary t c (Ieee.mul t)) x y
+  whenShownIf Choice.vdppsHalvesApart (n == 256)
+      do void (addPartners t 2 (← addPartners t 1 (Bits.lane products 128 (← anyOf 0 [ 1 ]))))
+  pairs ← addPartners t 1 products
+  sums ← if FloatFormat-width t == 64 then pure pairs else addPartners t 2 pairs
+  if (← quirk Quirk.dotProductLowestNan) then pure sums else do
+    lanes ← Sem.mapM (anyNan t [ products, pairs ] sums) (List.range (n / FloatFormat-width t))
+    pure (Bits.ofList n lanes)
+
+-- Add the product of element `i` of two pairs.
+unfoldable pub addProduct : (format : Format16) (a b : Bits 32) (i : Nat) (sum : Bits 32) → Bits 32
+addProduct format a b i sum =
+    let element : Bits 32 → Bits 32 = λ pair. Format16-toSingle (Bits.lane pair 16 i) format in
+    Ieee.flushedMulAdd (element a) (element b) sum
+
+-- Compare the lanes of the low `n` bits.
+unfoldable pub compareToMask :
+    {n : Nat} (q : FloatPredicate) (p : Precision) (encoded : Rounding) (mask : Option Writemask)
+    (dst : KReg) (left : VReg) (right : Sem (Bits n))
+    → Sem Unit
+compareToMask {n} q p encoded mask dst left right = do
+  let w = FloatFormat-width (Precision-format p)
+  x ← readVec n left
+  y ← right
+  lanes ← activeAmong (List.range (n / w)) (merging mask)
+  writeMask dst
+      (← computeLanes (Precision-rounding encoded p) lanes (0 # 64) λ c i.
+        FloatPredicate-bit q (Precision-format p) (Precision-control c p) (Bits.lane x w i)
+          (Bits.lane y w i))
+
+unfoldable pub compareLowest :
+    (kind : CompareKind) (p : Precision) (left : VReg) (right : ScalarSource) → Sem FloatOrder
+compareLowest kind p left right = do
+  let s = ScalarSource-shape (Precision-lane p) right
+  let c = Precision-control (← regs).mxcsr p
+  let a =
+      Ieee.unpack (Precision-format p) c (← readVec (FloatFormat-width (Precision-format p)) left)
+  let b = Ieee.unpack (Precision-format p) c (
+      Bits.zext (FloatFormat-width (Precision-format p))
+        (← readScalar s (ScalarSource-source right)))
+  raiseSimdExceptions (CompareKind-raises kind (Precision-format p) a b)
+      (Precision-rounding (ScalarSource-rounding right) p)
+  pure (Ieee.compare a b)
+
+unfoldable pub run : SimdFloat → Sem Unit
+run (scalar op p v) =
+    Scalar-run v (IeeePrecision-precision p) (FloatOp-apply (IeeePrecision-precision p) op)
+run (packed op p v) = Packed-run v p (FloatOp-apply p op)
+run (sqrtScalar p v) =
+    Scalar-run v (IeeePrecision-precision p) (squareRoot (IeeePrecision-precision p))
+run (sqrtPacked p v) = Unary-run v p (squareRoot p)
+run (fmaScalar op order p v) =
+    Operands-runLowest
+      (Scalar-operands FloatScalar-source (Precision-lane (IeeePrecision-precision p)) v)
+      (Scalar-rounding v) (λ x. x.dst) (IeeePrecision-precision p)
+      (FmaOrder-apply op (IeeePrecision-precision p) order)
+run (fmaPacked op order p v) =  -- VFMADD VFMSUB VFNMADD VFNMSUB
+    Packed-run v p (FmaOrder-apply op p order)
+run (fmaAlternating op order p v) =  -- VFMADDSUB VFMSUBADD
+    Operands-runEachLane
+      (Packed-operands FloatSource-source (Precision-lane (IeeePrecision-precision p)) v)
+      (Packed-rounding v) (IeeePrecision-precision p)
+      λ i. FmaOrder-apply (AlternatingOp-inLane i op) (IeeePrecision-precision p) order
+run (complexScalar op v) =  -- VFMADDCSH VFCMADDCSH VFMULCSH VFCMULCSH
+    Operands-runLowest (Scalar-operands FloatScalar-source b32 v)
+      (Rounding-neverFaulting (Scalar-rounding v)) (λ x. x.left) Precision.single
+      (ComplexOp-apply op)
+run (complexPacked op v) =  -- VFMADDCPH VFCMADDCPH VFMULCPH VFCMULCPH
+    Operands-runLanes (Packed-operands FloatSource-source b32 v)
+      (Rounding-neverFaulting (Packed-rounding v)) Precision.single (ComplexOp-apply op)
+run (addsub p v) =
+    Operands-runEachLane
+      (Packed-operands Empty.«elim» (Precision-lane (SsePrecision-precision p)) v) mxcsr
+      (SsePrecision-precision p)
+      λ i.
+        FloatOp-apply (SsePrecision-precision p) (if i % 2 == 0 then FloatOp.sub else FloatOp.add)
+run (horizontal op p v) =  -- HADDPS HSUBPD and so on
+    let t = Precision-format (SsePrecision-precision p) in
+    Operands-runWhole (Packed-operands Empty.«elim» (Precision-lane (SsePrecision-precision p)) v)
+      λ x y.
+        reportStage t
+          (λ c.
+            FloatOp-apply (SsePrecision-precision p) (HorizontalOp-op op) c
+              (0 # FloatFormat-width t))
+          (alternateLanes (FloatFormat-width t) 0 x y) (alternateLanes (FloatFormat-width t) 1 x y)
+run (dpp p v products results) =
+    let t = Precision-format (SsePrecision-precision p) in
+    Operands-runWhole (Packed-operands Empty.«elim» (Precision-lane (SsePrecision-precision p)) v)
+      λ x y. do
+        let keep = keepLanes (FloatFormat-width t)
+        pure (keep results (← innerProduct t (keep products x) (keep products y)))
+run (dotPairs format v) =  -- VDPPHPS VDPBF16PS
+    runTernary b32 v λ sum a b. addProduct format a b 0 (addProduct format a b 1 sum)
+run (cmpScalar q p v) =
+    Operands-runLowest (Scalar-operands Empty.«elim» (Precision-lane (SsePrecision-precision p)) v)
+      mxcsr (λ x. x.left) (SsePrecision-precision p)
+      (FloatPredicate-apply q (SsePrecision-precision p))
+run (cmpPacked q p v) =
+    Operands-runLanes (Packed-operands Empty.«elim» (Precision-lane (SsePrecision-precision p)) v)
+      mxcsr (SsePrecision-precision p) (FloatPredicate-apply q (SsePrecision-precision p))
+run (cmpScalarToMask q p mask dst left right) =
+    compareToMask q (IeeePrecision-precision p) (FloatScalar-rounding right) mask dst left (
+      readScalar
+        (record {
+          encoding = Encoding.evex;
+          length = Length.v128;
+          lane = Precision-lane (IeeePrecision-precision p);
+          masking = merging mask;
+        })
+        (FloatScalar-source right))
+run (cmpPackedToMask q p v) = compareToMask q p (FloatSource-rounding v.right) v.mask v.dst v.left (
+    readSource (MaskOperands-shape (Precision-lane p) v) (Length-bits v.length)
+      (FloatSource-source v.right))
+run (comis kind p left right) = do  -- COMISS UCOMISD and so on
+  setFlags (FloatOrder-flags (← compareLowest kind p left right))
+run (vcomx kind p left right) = do
+  setFlags (FloatOrder-extendedFlags
+        (← compareLowest kind (IeeePrecision-precision p) left (ScalarSource.evex right)))

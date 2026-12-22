@@ -1,0 +1,347 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Puts specialized copies behind their callees' descriptors. Each has a recipe that makes the descriptor,
+//! and `main`'s thunk follows those before it goes on to the body.
+
+ghost {
+  from Rattle.codegen.specs.Internal.Copies use
+    DefinesCopy, HasCopy, HasPlainMain, IsPresent, IsRecipeFor, IsWithoutThunk, Replaces,
+    StartsCopies, is_thunk, last_name, name_called, without_thunk
+};
+ghost { from Rattle.codegen.specs.Internal.Definitions use Adds, HasEach };
+ghost { from Rattle.codegen.specs.Internal.Sides use IsPlaced };
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Option use some };
+
+pub(crate) mod later;
+pub(crate) mod listed;
+pub(crate) mod present;
+mod spelling;
+pub(crate) mod used;
+mod values;
+
+use crate::Named;
+use crate::compare::Sides;
+use crate::define::define_code;
+use crate::recipe::define_recipe;
+use base::{ItemId, Name};
+use limits::{CompilationConfig, DEFAULT_TYPE_DEPTH, MAX_DESCRIBED_TERMS, MAX_LARGE_DESCRIPTIONS};
+use mir::{Body, FunctionRef, List, PackedFunction, Statement, Term, TermIndex, Ty};
+use object::{Declaration, Definition, Symbol, declaration_of_copy};
+use std::collections::HashSet;
+pub use values::have_values;
+use x64_backend::Refusal;
+
+/// Also gives what the runtime should call, which is `main` itself if no copy is of use.
+#[never_panics]
+pub(crate) fn start(
+    sides: &Sides<'_>,
+    copies: &[Named<PackedFunction>],
+    declared_later: &HashSet<u64>,
+    main: &Declaration,
+    limits: CompilationConfig,
+    mut definitions: Vec<Definition>,
+) -> Result<(Symbol, Vec<Definition>, Vec<ItemId>), Refusal>
+    requires { IsPlaced sides.now }
+    ensures {
+        IfOk result λ it.
+          (starts : StartsCopies sides.now copies.now definitions it.0 it.1)
+          × (starts.ids ≡ it.2)
+    }
+{
+    if !has_plain_main(sides) {
+        return Ok((Symbol::Function(sides.main), definitions, Vec::new()));
+    }
+
+    let declared = recipes_of(sides.main);
+    let ids = define_each(
+        sides,
+        copies,
+        declared_later,
+        limits,
+        &declared,
+        &mut definitions,
+    )?;
+    if ids.is_empty() {
+        return Ok((Symbol::Function(sides.main), definitions, ids));
+    }
+
+    let all = with_thunk(main, sides.main, ids.as_slice(), definitions)?;
+    Ok((Symbol::Thunk(sides.main), all, ids))
+}
+
+#[never_panics]
+fn recipes_of(main: ItemId) -> Declaration {
+    Declaration::new(Symbol::Thunk(main), Name::new("_declare_copy"), Vec::new())
+}
+
+/// Replaces the thunk that `main` was compiled with.
+#[never_panics]
+fn with_thunk(
+    declared: &Declaration,
+    main: ItemId,
+    ids: &[ItemId],
+    definitions: Vec<Definition>,
+) -> Result<Vec<Definition>, Refusal>
+    ensures { IfOk result λ it. Replaces main ids.now definitions it }
+{
+    let code = x64_backend::startup_thunk(main, ids)?;
+    if code.bytes().is_empty() {
+        return Err(Refusal::Unproved);
+    }
+
+    let mut kept = without_thunk(main, definitions);
+    define_code(declared, Symbol::Thunk(main), code, &mut kept);
+    Ok(kept)
+}
+
+#[never_panics]
+fn without_thunk(main: ItemId, definitions: Vec<Definition>) -> Vec<Definition>
+    ensures { IsWithoutThunk main definitions result }
+{
+    let mut kept = Vec::new();
+    for it in definitions {
+        keep_unless_thunk(main, it, &mut kept);
+    }
+    kept
+}
+
+#[never_panics]
+fn keep_unless_thunk(main: ItemId, it: Definition, kept: &mut Vec<Definition>)
+    ensures { kept.new ≡ kept.old ++ without_thunk main [ it ] }
+{
+    if is_thunk(it.symbol(), main) {
+        return;
+    }
+    kept.push(it);
+}
+
+#[never_panics]
+fn is_thunk(symbol: Symbol, main: ItemId) -> bool
+    ensures { result ≡ is_thunk main symbol }
+{
+    match symbol {
+        Symbol::Thunk(id) => id.to_bits() == main.to_bits(),
+        _ => false,
+    }
+}
+
+/// It can't abort before it has its frame, so a full cache may count as that frame's overflow.
+#[never_panics]
+fn has_plain_main(sides: &Sides<'_>) -> bool
+    ensures { IsTrue result → HasPlainMain sides.now }
+{
+    let Some(main) = present::function_with(sides.crates, sides.main) else {
+        return false;
+    };
+    values::have_values(&main.get().generics)
+}
+
+#[never_panics]
+fn define_each(
+    sides: &Sides<'_>,
+    copies: &[Named<PackedFunction>],
+    declared_later: &HashSet<u64>,
+    limits: CompilationConfig,
+    declared: &Declaration,
+    out: &mut Vec<Definition>,
+) -> Result<Vec<ItemId>, Refusal>
+    requires { IsPlaced sides.now }
+    ensures {
+        IfOk result λ ids.
+          Adds out.old out.new
+            (HasEach (HasCopy (IsPresent sides.now) copies.now) ids)
+    }
+{
+    let (mut ids, mut room) = (Vec::new(), Room::new(limits));
+    for copy in copies {
+        let id = declaration_of_copy(copy.id());
+        if !define_one(sides, copy, declared_later, &mut room, id, declared, out)? {
+            continue;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// It passes over a copy that names what the program lacks, since nothing can make that descriptor.
+#[never_panics]
+fn define_one(
+    sides: &Sides<'_>,
+    copy: &Named<PackedFunction>,
+    declared_later: &HashSet<u64>,
+    room: &mut Room,
+    id: ItemId,
+    declared: &Declaration,
+    out: &mut Vec<Definition>,
+) -> Result<bool, Refusal>
+    requires { IsPlaced sides.now }
+    ensures {
+        IfOk result λ is_defined.
+          Adds out.old out.new
+            λ whole. IsTrue is_defined → DefinesCopy (IsPresent sides.now) copy.now id whole
+    }
+{
+    if declared_later.contains(&copy.id().to_bits()) || !room.takes(copy) {
+        return Ok(false);
+    }
+    let Some(recipe) = recipe_for(copy) else {
+        return Ok(false);
+    };
+    if !present::has_all(sides, recipe.references.as_slice()) {
+        return Ok(false);
+    }
+    if !present::is_new(sides, id) {
+        return Ok(false);
+    }
+
+    define_recipe(declared, id, recipe, true, out)?;
+    Ok(true)
+}
+
+/// Its tables are built even if it never runs, so they have to be few, and within the runtime's depth.
+#[never_panics]
+pub(crate) fn is_small(copy: &Named<PackedFunction>, limits: CompilationConfig) -> bool {
+    copy.item().get().generics.terms.len().saturating_add(2) <= most_depth(limits) as usize
+}
+
+#[never_panics]
+fn most_depth(limits: CompilationConfig) -> u32 {
+    limits
+        .max_type_depth()
+        .min(DEFAULT_TYPE_DEPTH)
+        .saturating_mul(2)
+}
+
+/// What is left for the terms of copies that aren't small. Each one's recipe spells all of its own.
+#[derive(Drop)]
+pub struct Room {
+    left: usize,
+    limits: CompilationConfig,
+}
+
+impl Room {
+    #[never_panics]
+    pub fn new(limits: CompilationConfig) -> Self {
+        Room {
+            left: MAX_LARGE_DESCRIPTIONS,
+            limits,
+        }
+    }
+
+    #[never_panics]
+    pub fn takes(&mut self, copy: &Named<PackedFunction>) -> bool {
+        if is_small(copy, self.limits) {
+            return true;
+        }
+        let terms = copy.item().get().generics.terms;
+        let count = terms.len();
+        if count > MAX_DESCRIBED_TERMS.min(self.left)
+            || depth_of(terms).saturating_add(2) > most_depth(self.limits)
+        {
+            return false;
+        }
+        self.left = self.left.saturating_sub(count);
+        true
+    }
+}
+
+/// How deeply the deepest term nests.
+#[never_panics]
+fn depth_of(terms: List<'_, Term<'_>>) -> u32 {
+    let (mut depths, mut deepest) = (Vec::new(), 0);
+    for term in terms {
+        let below = match term {
+            Term::Type(ty)
+            | Term::FixedArray(ty, _)
+            | Term::FixedSimd(ty, _)
+            | Term::MaybeUninit(ty) => match ty {
+                Ty::Term(it) => deepest_of(List::new(&[it]), &depths),
+                _ => 0,
+            },
+            Term::Const(_) => 0,
+            Term::Named(_, more) | Term::Impl(_, more) => deepest_of(more, &depths),
+            Term::Array(a, b) | Term::Simd(a, b) => deepest_of(List::new(&[a, b]), &depths),
+            Term::Part(a, _) => deepest_of(List::new(&[a]), &depths),
+            Term::Apply(a, more) => {
+                deepest_of(List::new(&[a]), &depths).max(deepest_of(more, &depths))
+            }
+        };
+        let depth = below.saturating_add(1);
+        depths.push(depth);
+        deepest = depth.max(deepest);
+    }
+    deepest
+}
+
+/// A term that isn't an earlier one is too deep.
+#[never_panics]
+fn deepest_of(terms: List<'_, TermIndex>, depths: &[u32]) -> u32 {
+    let mut deepest = 0;
+    for term in terms {
+        let depth = depths.get(term as usize).copied().unwrap_or(u32::MAX);
+        deepest = depth.max(deepest);
+    }
+    deepest
+}
+
+#[never_panics]
+fn recipe_for(copy: &Named<PackedFunction>) -> Option<recipes::Written>
+    ensures { IfSome result (IsRecipeFor copy.now) }
+{
+    let mir::Function {
+        generics,
+        entry,
+        body,
+        ..
+    } = copy.item().get();
+    let mir::Entry::Start = entry else {
+        return None;
+    };
+    let Some(FunctionRef::Function(callee, arguments)) = last_name(body) else {
+        return None;
+    };
+    if !values::have_values(&generics) {
+        return None;
+    }
+
+    match recipes::copy_recipe(&generics, callee, arguments, copy.id()) {
+        Ok(written) => Some(written),
+        Err(_) => None,
+    }
+}
+
+#[never_panics]
+fn last_name<'a>(mut body: Body<'a>) -> Option<FunctionRef<'a>>
+    ensures { IfSome result λ name. last_name (body_of body) ≡ some (function_ref_of name) }
+{
+    let Some(first) = body.next() else {
+        return None;
+    };
+    let Some(second) = body.next() else {
+        return callee_of(first);
+    };
+
+    match body.next() {
+        Some(_) => None,
+        None => callee_of(second),
+    }
+}
+
+#[never_panics]
+fn callee_of<'a>(statement: Statement<'a>) -> Option<FunctionRef<'a>>
+    ensures {
+        IfSome result
+          λ name. name_called (statement_of statement) ≡ some (function_ref_of name)
+    }
+{
+    match statement {
+        Statement::Call(_, name, _) => Some(name),
+        _ => None,
+    }
+}

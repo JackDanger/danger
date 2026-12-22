@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routines that read and write a tag. MIR stands still.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Lowered use IsFrom, MirState, Points, held_at, may_read
+from Rattle.o3_rules.specs.Lemmas.Runtime.Routines use
+    IsSentToTable, ResumesWith, by_keeping_routine, by_routine, world
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, Ends, Goes, IsLaidOut, setting
+from Rattle.o3_tracking.specs.Builtins.Copying use after
+from Rattle.o3_tracking.specs.Builtins.Waiting use IsAnswered
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes, Junk, call
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rdx, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Generic use
+    reading_variant, routine_number, with_tag, writing_tag
+from Rattle.x64_refinement.specs.Internal.Shapes use
+    count_variants, tag_bytes, tag_for, variant_with
+from Rattle.x64_refinement.specs.Internal.TableRuntime use IsInCall
+from RattleFunction.Agreement use is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Slots
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Shapes use Shape, tag_of_variant
+from RattleLanguage.Options use any
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLemmas.Memory use can_read, can_write
+use RattleMachine.History
+use RattleTables.Prepared
+from native.Bool use eqb, leb
+from native.List use get_or
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+differs_from : (a b : ℕ) → eqb a b ≡ false → ¬ (a ≡ b)
+differs_from _ _ differs same = grind_qf only (differs, same)
+
+stored_outside : (count address word : ℕ) (old : Bytes) (it : ℕ)
+    → (it < address) ⊎ (address + count ≤ it)
+    → stored count address word old it ≡ old it
+unfolding stored
+stored_outside zero _ _ _ _ _ = refl
+stored_outside (suc count) address word old it outside =
+    let differs : eqb it address ≡ false = grind_qf only outside in
+    rw differs (
+      stored_outside count (address + 1) (word / 256) old it
+        (omega only (outside, differs_from it address differs)))
+
+stored_over : (count address word : ℕ) (old other : Bytes) (it : ℕ)
+    → old it ≡ other it
+    → stored count address word old it ≡ stored count address word other it
+unfolding stored
+stored_over zero _ _ _ _ _ same = same
+stored_over (suc count) address word old other it same =
+    rw (stored_over count (address + 1) (word / 256) old other it same)
+
+tagged_over : (place : Range) (tag : Option ℕ) (old other : Bytes) (it : ℕ)
+    → old it ≡ other it
+    → with_tag place tag old it ≡ with_tag place tag other it
+tagged_over place (some number) = stored_over place.size place.start number
+tagged_over _ none = λ _ _ _ same. same
+
+tagged_outside : (place : Range) (tag : Option ℕ) (old : Bytes) (it : ℕ)
+    → in_range place it ≡ false
+    → with_tag place tag old it ≡ old it
+tagged_outside place (some number) old it outside =
+    stored_outside place.size place.start number old it (grind_qf only outside)
+tagged_outside _ none _ _ _ = refl
+
+-- A variant that has no values may still get a tag.
+abbrev pub IsTagFor : Declarations → Concrete → (variant : ℕ) → Option ℕ → Type 0
+IsTagFor declarations ty variant tag =
+    (tag ≡ tag_for declarations ty variant)
+    ⊎ ((shape : Shape) × (shape_of declarations ty ≡ some shape)
+        × (shape.untagged ≡ none)
+        × (tag_of_variant shape variant ≡ none))
+
+nth : (all same : List ℕ) (index : ℕ) → all ≡ same → get_or all index 0 ≡ get_or same index 0
+nth _ _ index equal = ap (λ it. get_or it index 0) equal
+
+written_is_touched : (touched : List History.Access) (address : ℕ)
+    → any (λ (it : History.Access). it.writes && in_range it.location.addresses address) touched
+      ≡ true
+    → any (λ (it : History.Access). in_range it.location.addresses address) touched ≡ true
+written_is_touched [] _ never = never
+written_is_touched (first ∷ rest) address found =
+    by_test (in_range first.location.addresses address) (λ here. grind_qf only here)
+      λ not_here.
+        let later = written_is_touched rest address (grind_qf only (found, not_here)) in
+        grind_qf only later
+
+pub writable_is_readable : (this : Activation) (now : MirState) (address : ℕ)
+    → is_writable (setting this) now.memory now.touched address ≡ true
+    → may_read this.scene now address ≡ true
+writable_is_readable this now address can =
+    by_test (is_private (setting this) now.memory address) (λ own. grind_qf only own)
+      λ shared.
+        let touched = written_is_touched now.touched address (grind_qf only (can, shared)) in
+        grind_qf only (can, shared, touched)
+
+mod _ (this : Activation) (now : MirState) (address : ℕ) where
+  pub read_is_granted :
+      can_read (held_at this.frame now address) ≡ true
+      → (is_spill this.frame address ≡ false) × (may_read this.scene now address ≡ true)
+  read_is_granted can = (grind_qf only can,
+      by_test (is_writable (setting this) now.memory now.touched address)
+        (writable_is_readable this now address) λ is_not. grind_qf only (can, is_not))
+
+  pub write_is_granted :
+      can_write (held_at this.frame now address) ≡ true
+      → (is_spill this.frame address ≡ false)
+        × (is_writable (setting this) now.memory now.touched address ≡ true)
+  write_is_granted can = (grind_qf only can, grind_qf only can)
+
+mod _ (this : Activation) (points : Points this.mid) (mir : Bool) (now : MirState) (bytes : Bytes)
+    (slots : Slots) (number : ℕ) (words : List ℕ) (next : List ℕ → Junk → this.mid.S) where
+  mod _ (ty : Concrete) (table address : ℕ) where
+    abbrev pub tag_place : Range
+    tag_place =
+        range (address + (tag_bytes (setting this).program.declarations ty).start)
+          (tag_bytes (setting this).program.declarations ty).size
+
+    pub by_reading_variant : (variant : ℕ)
+        → IsSentToTable
+            (this.scene.names.callee number)
+            reading_variant words
+            [ Rdi, Rsi ]
+            [ table, address ]
+        → IsLaidOut this slots now
+        → Agrees this now bytes
+        → IsInCall now.frames
+        → Prepared.IsLaidOut this.scene.host.linking.executable now.tables.view table ty
+        → ((it : ℕ)
+            → tag_place.start ≤ it
+            → it < end_of tag_place
+            → can_read (held_at this.frame now it) ≡ true)
+        → variant_with
+            (setting this).program.declarations
+            ty
+            (load tag_place.size tag_place.start bytes)
+          ≡ some variant
+        → ResumesWith this points mir now bytes slots number words next
+            [ Rax ]
+            (λ _ results. results ≡ [ variant ])
+        → Ends this points mir now bytes (call number words next)
+    by_reading_variant variant is_sent laid_out agrees running ready can found =
+        by_keeping_routine this points mir now bytes slots number words next reading_variant
+          [ Rdi, Rsi ] [ Rax ] _ _ is_sent laid_out agrees
+          λ goal s entered finish.
+            let given = entered.has_words in
+            let has_table : s.register Rdi ≡ table = nth _ _ 0 given in
+            let has_address : s.register Rsi ≡ address = nth _ _ 1 given in
+            this.scene.host.has_table_runtime.reads_variant goal
+              (world this points mir now bytes slots number words next now.tables) _ s ty variant
+              entered.is_called running (rw has_table ready)
+              (rw has_address λ it low high. (read_is_granted this now it (can it low high)).1)
+              (rw has_address (
+                ap (variant_with (setting this).program.declarations ty) (
+                  load_cong tag_place.size tag_place.start tag_place.start bytes s.bytes λ i inside.
+                    ap (λ b. b % 256)
+                      (entered.shows _
+                        (read_is_granted this now _ (can _ (omega only) (omega only inside))).0))
+                ∙ found))
+              λ t is_back facts.
+                finish now.tables t (ap (λ it. [ it ]) facts.1) no_updates is_back facts.0
+
+    pub record HasTagged (variant : ℕ) (new : Bytes) : Type 0 where
+      pub tag : Option ℕ
+      pub is_tag : IsTagFor (setting this).program.declarations ty variant tag
+      pub writes :
+          (it : ℕ) → is_spill this.frame it ≡ false → new it ≡ with_tag tag_place tag bytes it
+      pub are_bytes : AreBytes new
+
+    pub by_writing_tag : (variant : ℕ)
+        → IsSentToTable
+            (this.scene.names.callee number)
+            writing_tag words
+            [ Rdi, Rsi, Rdx ]
+            [ table, address, variant ]
+        → IsLaidOut this slots now
+        → IsInCall now.frames
+        → Prepared.IsLaidOut this.scene.host.linking.executable now.tables.view table ty
+        → variant < count_variants (setting this).program.declarations ty
+        → 0 < tag_place.size
+        → ((it : ℕ)
+            → tag_place.start ≤ it
+            → it < end_of tag_place
+            → can_write (held_at this.frame now it) ≡ true)
+        → ((steps : ℕ) (results : List ℕ) (new : Bytes)
+            → AreWords results × IsAnswered (this.scene.names.callee number) results [] []
+            → HasTagged variant new
+            → Goes this points mir true (after now steps) (IsFrom (next results) new))
+        → Ends this points mir now bytes (call number words next)
+    by_writing_tag variant is_sent laid_out running ready inside has_bytes can rest =
+        by_routine this points mir now bytes slots number words next
+          (Runtime.Table (routine_number writing_tag)) [ Rdi, Rsi, Rdx ] []
+          [ table, address, variant ]
+          (λ later results new.
+            (results ≡ []) × ((steps : ℕ) × (later ≡ after now steps)) × HasTagged variant new)
+          refl is_sent laid_out
+          (λ goal s entered finish.
+            let given = entered.has_words in
+            let has_table : s.register Rdi ≡ table = nth _ _ 0 given in
+            let has_address : s.register Rsi ≡ address = nth _ _ 1 given in
+            let has_variant : s.register Rdx ≡ variant = nth _ _ 2 given in
+            let writes = λ (it : ℕ) (low : tag_place.start ≤ it) (high : it < end_of tag_place).
+              write_is_granted this now it (can it low high) in
+            let room = entered.is_called.has_room in
+            this.scene.host.has_table_runtime.writes_tag goal
+              (world this points mir now bytes slots number words next now.tables) _ s ty
+              entered.is_called running (rw has_table ready) (rw has_variant inside)
+              (rw has_address λ it low high. (writes it low high).1)
+              (rw has_address (
+                by_test
+                  (leb (end_of tag_place) (setting this).stack.start
+                    || leb (s.register Rsp + 8) tag_place.start)
+                  (λ clear. grind_qf only clear)
+                  λ meets.
+                    let shared = max tag_place.start (setting this).stack.start in
+                    let on_stack : in_range (setting this).stack shared ≡ true =
+                      grind_qf only (meets, room) in
+                    absurd (
+                      grind_qf only (meets, room,
+                        entered.is_below shared on_stack
+                          (writes shared (omega only) (grind_qf only (meets, has_bytes))).0))))
+              λ t tag between is_back is_tag scratch has_written.
+                let written : t.bytes ≡ with_tag tag_place tag between =
+                  rw has_address at has_written in
+                finish now.tables t is_back
+                  (λ it above spilled.
+                    ap (λ (all : Bytes). all it) written
+                    ∙ tagged_outside tag_place tag between it (
+                        by_test (in_range tag_place it)
+                          (λ within.
+                            let shown =
+                              (writes it (grind_qf only within) (grind_qf only within)).0 in
+                            absurd (grind_qf only (shown, spilled)))
+                          λ outside. outside)
+                    ∙ elim (scratch it) [
+                      | inl same ↦ same
+                      | inr below ↦ absurd (omega only (below, above))
+                    ])
+                  λ steps still _. (refl, (steps, refl),
+                    record {
+                      tag = tag;
+                      is_tag = rw has_variant at is_tag;
+                      writes = λ it shown.
+                          ap (λ (all : Bytes). all it) written
+                          ∙ tagged_over tag_place tag between bytes it (elim (scratch it) [
+                            | inl same ↦ same ∙ entered.shows it shown
+                            | inr below ↦
+                                let on_stack : in_range (setting this).stack it ≡ true =
+                                  grind_qf only (below, room) in
+                                absurd (omega only (below, entered.is_below it on_stack shown))
+                          ]);
+                      are_bytes = still.has_bytes;
+                    }))
+          λ _ results _ new small answered (has_none, (steps, is_later), tagged).
+            rw is_later (rest steps results new (small, rw has_none at answered) tagged)

@@ -1,0 +1,104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Linux does on each entry that the rules cover.
+
+pub mod Returning
+mod Write
+from RattleX86Process.Proofs.Steps use switchTo_alone
+from RattleX86Thread.Kernel use IsSteady
+from RattleX86Thread.Plan use Handles, Plan, Sight
+from RattleX86Thread.Setup use IsSettled, Outside, Setup, Trace
+from Returning use
+    IsSettled-alone, Stays-enter, Stays-exitToUser, Stays-syscall, decode-callNumber, numbering,
+    requests
+pub from Returning use IsSettled-no_signal
+pub from Write use handles_write
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Init use List, [], id, none, refl, some, true, ◌#◌, ◌≡◌
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Gpr, UserRegs
+from X86.State.Translation use Access, PageFaultCause
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Exit use exitGroup, processEnd
+from X86User.Linux.Interface use ExitStatus
+from X86User.Linux.Kernel use dispatch, enter, fault, pageFault
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Mm.Touch use faultIn
+from X86User.Linux.Monad use syscallArgs, toWord
+from X86User.Linux.Return use syscallReturn
+use X86User.Linux.State
+from X86User.Linux.State use Scope-alone, State, setGroupExit
+from X86User.Linux.Syscalls use doSyscall
+use X86User.Machine.AddressSpace
+from X86User.Machine.Entry use clobber
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use KernelEntry
+use X86User.Machine.KernelProg
+
+pub IsSettled-steady : {state : State} → IsSettled state → IsSteady [] state
+IsSettled-steady settled = (refl, switchTo_alone 0 _ (IsSettled-alone settled))
+
+dispatch-exit_group : (user : UserRegs)
+    → Table.get user.gpr Gpr.rax ≡ 231 # 64
+    → dispatch Allocator.any Scope-alone 0 user
+      ≡ KernelProg.bind
+          (toWord (exitGroup 0 (ExitStatus.exited (Bits.slice (Table.get user.gpr Gpr.rdi) 0 8))))
+          (syscallReturn 0 user)
+unfolding dispatch doSyscall syscallArgs KernelProg.bind exitGroup
+dispatch-exit_group user call =
+    rw (decode-callNumber user Sysno.exit_group call unfold numbering in refl, dispatch)
+
+ends_at_once : (state : State) (status : ExitStatus)
+    → state.isRoot ≡ true
+    → State.alone state ≡ true
+    → state.groupExit ≡ none
+    → let last = processEnd 0 status state in (last.notice ≡ none) × (last.status ≡ some status)
+unfolding processEnd setGroupExit
+ends_at_once _ _ root alone alive = rw (alone, root) (refl, rw alive)
+
+mod _ (setup : Setup) (world : Outside) (plan : Plan) (Seen : Sight) (user : UserRegs)
+    (memory : Contents) (trace : Trace) where
+  abbrev Back : UserRegs → State → Trace → Type 0
+  Back back state later = (state ≡ setup.kernel) × Seen back memory later
+
+  pub handles_interrupt :
+      ((junk : Bits 896) → Seen (clobber user junk) memory trace)
+      → Handles setup world plan Seen KernelEntry.interrupt user memory trace
+  unfolding enter
+  handles_interrupt seen =
+      Stays-enter world memory plan.Ends Back user _ trace KernelEntry.interrupt (
+        Stays-exitToUser world memory plan.Ends Back setup.is_settled [] trace user
+          λ junk. (refl, seen junk))
+
+  pub handles_paging : (address : U64) (access : Access) (cause : PageFaultCause) {place : PAddr}
+      → AddressSpace.lookup (State.space setup.kernel) access.kind (Bits.toNat address) ≡ some place
+      → ((junk : Bits 896) → Seen (clobber user junk) memory trace)
+      → Handles setup world plan Seen
+          (KernelEntry.fault (Exception.pageFault address access cause))
+          user memory trace
+  unfolding enter fault pageFault faultIn requests Allocator.any
+  handles_paging address access cause mapped seen =
+      Stays-enter world memory plan.Ends Back user _ trace
+        (KernelEntry.fault (Exception.pageFault address access cause)) (id,
+          rw mapped (
+            Stays-exitToUser world memory plan.Ends Back setup.is_settled [] trace user
+              λ junk. (refl, seen junk)))
+
+  pub handles_exit :
+      Table.get user.gpr Gpr.rax ≡ 231 # 64
+      → ((args : List U64) → (State.task setup.kernel 0).seccomp 231 args ≡ none)
+      → plan.Ends trace (ExitStatus.exited (Bits.slice (Table.get user.gpr Gpr.rdi) 0 8))
+      → Handles setup world plan Seen KernelEntry.syscall user memory trace
+  unfolding numbering exitGroup requests State.alone
+  handles_exit call passes ends =
+      let settled = setup.is_settled in
+      let (silent, over) =
+        ends_at_once (record setup.kernel { groupExit = none }) _ settled.is_root
+          (IsSettled-alone settled) refl in
+      Stays-syscall world memory plan.Ends Back user _ trace call passes refl (
+        rw (dispatch-exit_group user call, settled.exits_unseen)
+          (id, rw settled.not_exiting (silent, _, over, ends)))

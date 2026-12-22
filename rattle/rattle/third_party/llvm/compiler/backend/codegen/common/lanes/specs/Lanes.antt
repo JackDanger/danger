@@ -1,0 +1,111 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- A vector as the bits of its lanes, which lie in one number or in words.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.lanes_theory.specs.Lane use lane, per
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use as_vector, lane_of, top_bit
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Floats use is_pattern
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Operand, Ty
+from RattleLanguage.Types use Concrete, array_of, scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, bool, fits, float, int, to_bits, to_values
+from RattleLemmas.Words use sign_bit, truncate
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub IsLane : Ty → (bits : ℕ) → Value → Type 0
+IsLane (Ty.int ty) bits value =
+    (n : ℤ) × (value ≡ int ty n) × (fits ty n ≡ true) × (bits ≡ to_bits ty n)
+IsLane (Ty.float format) bits value = (value ≡ float format bits) × (is_pattern format bits ≡ true)
+IsLane _ _ _ = ⊥
+
+abbrev pub Bits : Type 0
+Bits = (index : ℕ) → ℕ
+
+abbrev pub in_number : Width → (number : ℕ) → Bits
+in_number = lane
+
+abbrev pub in_words : Width → (words : ℕ → ℕ) → Bits
+in_words w words index = lane w (words (index / per w)) (index % per w)
+
+-- The top bit of each lane, the first lane's lowest.
+abbrev pub top_bits : Width → (count : ℕ) → Bits → ℕ
+top_bits _ zero _ = 0
+top_bits w (suc count) bits =
+    cond (sign_bit (width w) (bits 0)) 1 0 + 2 * top_bits w count λ index. bits (suc index)
+
+-- What is known of a lane with these bits, such as `IsLane ty`.
+abbrev pub Fact : Type 1
+Fact = (bits : ℕ) → Value → Type 0
+
+abbrev pub IsOfScalars : Fact → Type 0
+IsOfScalars Is = (bits : ℕ) (value : Value) → Is bits value → as_vector value ≡ none
+
+-- What `to_bitmask` takes from a lane.
+abbrev pub flag_of : Value → Option Bool
+flag_of = elim [ bool holds ↦ some holds | other ↦ top_bit other ]
+
+-- In a pair of words, each lane has the bit that it tests.
+abbrev pub bit_picks : Width → (half : ℕ) → ℕ
+bit_picks Width.W8 _ = 0x8040_2010_0804_0201
+bit_picks Width.W16 half = 0x0008_0004_0002_0001 * 16 ^ half
+bit_picks Width.W32 half = 0x0000_0002_0000_0001 * 4 ^ half
+bit_picks Width.W64 half = 2 ^ half
+
+-- The part of a number in which a word's lanes find their bits.
+abbrev pub bits_for : Width → (half n : ℕ) → ℕ
+bits_for Width.W8 half n = n / 256 ^ half % 256
+bits_for w _ n = truncate (width w) n
+
+abbrev pub HasFlag : Width → Fact
+HasFlag w bits value = (flag : Bool) → flag_of value ≡ some flag → flag ≡ sign_bit (width w) bits
+
+abbrev pub HasTop : Width → Fact
+HasTop w bits value = (top : Bool) → top_bit value ≡ some top → top ≡ sign_bit (width w) bits
+
+mod _ (Is : Fact) (count : ℕ) (bits : Bits) where
+  abbrev pub AreLanes : List Value → Type 0
+  AreLanes values =
+      (length values ≡ count)
+      × ((index : ℕ) (value : Value) → get_elem? values index ≡ some value → Is (bits index) value)
+
+  abbrev pub HasLanes : Concrete → Value → Type 0
+  HasLanes whole value =
+      (values : List Value) × (value ≡ aggregate whole 0 (to_values values)) × AreLanes values
+
+mod _ (ty : Ty) (count : ℕ) where
+  abbrev pub IsVectorOf : Fact → Bits → Value → Type 0
+  IsVectorOf Is bits = HasLanes Is count bits (simd_of (scalar ty) count)
+
+  abbrev pub IsArrayOf : Fact → Bits → Value → Type 0
+  IsArrayOf Is bits = HasLanes Is count bits (array_of (scalar ty) count)
+
+  abbrev pub IsVector : Bits → Value → Type 0
+  IsVector = IsVectorOf (IsLane ty)
+
+abbrev pub lane_view : Locals → (count index : ℕ) → Locals
+lane_view locals count index local = bind (locals local) (lane_of count index)
+
+-- What an operand is in each lane: a vector's lane, or a scalar itself.
+abbrev pub Shows : Context → Locals → Fact → (count : ℕ) → Bits → Operand → Type 0
+Shows context locals Is count bits source =
+    (index : ℕ) (value : Value)
+    → index < count
+    → read context (lane_view locals count index) source ≡ some value
+    → Is (bits index) value

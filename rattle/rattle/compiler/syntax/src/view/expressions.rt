@@ -1,0 +1,762 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Views of expressions and statements.
+
+ghost { from Rattle.syntax.specs.Ast use Ast, Sort };
+ghost { from Rattle.syntax.specs.Internal.Roles use are_parts, is_binary_sign, is_unary_sign };
+ghost {
+  from Rattle.syntax.specs.Internal.Subtree use IsPlaced, Plays, can_play, children_of, read_as
+};
+ghost { from Rattle.syntax.specs.Internal.Tree use Role, Shape };
+ghost { from Rattle.syntax.specs.Literals use literal_value };
+ghost { from Rattle.syntax.types use form-Form as Form };
+ghost { from RattleLemmas.Results use result_ok };
+ghost { from std.Option use map as option_map };
+
+use crate::form::Form;
+use crate::literal::{self, Literal, LiteralError};
+use crate::operator::{ArithmeticOp, BinaryOp, UnaryOp};
+use crate::token::TokenKind;
+use crate::view::items::{BodyText, Member};
+use crate::view::patterns::Pattern;
+use crate::view::raw::ItemText;
+use crate::view::signatures::{Clause, Parameter};
+use crate::view::types::{Access, Path, Segment, Type};
+use crate::view::{HasRole, Ident, List, Subtree, Term, View};
+use base::Span;
+
+#[derive(Clone, Copy)]
+pub enum ExprKind<'a> {
+    Literal(LiteralToken<'a>),
+    Path(Path<'a>),
+    Deref(Expr<'a>),
+    Unary { op: UnaryOp, operand: Expr<'a> },
+    Borrow { access: Access, place: Expr<'a> },
+    RawBorrow { is_mutable: bool, place: Expr<'a> },
+    Assign {
+        op: Option<ArithmeticOp>,
+        place: Expr<'a>,
+        value: Expr<'a>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Expr<'a>,
+        right: Expr<'a>,
+    },
+    Range {
+        start: Option<Expr<'a>>,
+        end: Option<Expr<'a>>,
+        is_inclusive: bool,
+    },
+    Cast { operand: Expr<'a>, ty: Type<'a> },
+    Call {
+        callee: Expr<'a>,
+        arguments: List<'a, Expr<'a>>,
+    },
+    MethodCall {
+        receiver: Expr<'a>,
+        method: Segment<'a>,
+        arguments: List<'a, Expr<'a>>,
+    },
+    Field { operand: Expr<'a>, name: Ident<'a> },
+    Index { operand: Expr<'a>, index: Expr<'a> },
+    Try(Expr<'a>),
+    Await(Expr<'a>),
+    Struct {
+        path: Path<'a>,
+        fields: List<'a, FieldValue<'a>>,
+        base: Option<Expr<'a>>,
+    },
+    Tuple(List<'a, Expr<'a>>),
+    Array(List<'a, Expr<'a>>),
+    Repeat { value: Expr<'a>, count: Expr<'a> },
+    Closure(Closure<'a>),
+    /// `name!(a, b)` or `name![a, b]`
+    Macro {
+        path: Path<'a>,
+        arguments: BodyText<'a>,
+    },
+    /// `prove! { antt text }`
+    GhostMacro { path: Path<'a>, text: Term<'a> },
+    /// `load@order place until |value| condition`
+    Load {
+        order: List<'a, Ident<'a>>,
+        place: Expr<'a>,
+        until: Option<Expr<'a>>,
+    },
+    /// `store`, `swap` or `fetch`, with its order and the assignment it makes atomic.
+    Update {
+        word: Ident<'a>,
+        order: List<'a, Ident<'a>>,
+        change: Expr<'a>,
+    },
+    /// `cas@order place: expected => new`, or `cas_weak`
+    Cas {
+        word: Ident<'a>,
+        order: List<'a, Ident<'a>>,
+        place: Expr<'a>,
+        expected: Expr<'a>,
+        new: Expr<'a>,
+    },
+    /// `fence`
+    Fence(Ident<'a>),
+    /// `send to target: message`
+    Send {
+        target: Expr<'a>,
+        message: Expr<'a>,
+    },
+    /// `goto STATE`
+    Goto(Ident<'a>),
+    /// `label NAME`
+    Label(Ident<'a>),
+    /// `start name[index]`
+    Start {
+        name: Ident<'a>,
+        index: Option<Expr<'a>>,
+    },
+    /// `lock guard = place until condition { body }`
+    Lock {
+        guard: Ident<'a>,
+        place: Expr<'a>,
+        until: Option<Expr<'a>>,
+        body: Block<'a>,
+    },
+    /// `choose { name => { .. } }`, whose arms are read as a `match`'s
+    Choose { arms: List<'a, Arm<'a>> },
+    /// `aux { body }`
+    AuxBlock(Block<'a>),
+    /// `receive { arms }`
+    Receive { arms: List<'a, Member<'a>> },
+    /// `forall name in domain { body }`, or `exists`
+    Quantifier {
+        word: Ident<'a>,
+        name: Ident<'a>,
+        domain: Expr<'a>,
+        body: Block<'a>,
+    },
+    /// `aux let pattern: T = value`
+    AuxLet {
+        pattern: Pattern<'a>,
+        ty: Option<Type<'a>>,
+        value: Expr<'a>,
+    },
+    /// A test, as in `if let`. A later pass checks where it stands.
+    Let {
+        pattern: Pattern<'a>,
+        value: Expr<'a>,
+    },
+    Return(Option<Expr<'a>>),
+    Break {
+        label: Option<Ident<'a>>,
+        value: Option<Expr<'a>>,
+    },
+    Continue(Option<Ident<'a>>),
+    Block {
+        label: Option<Ident<'a>>,
+        block: Block<'a>,
+    },
+    Unsafe(Block<'a>),
+    /// `const { .. }`
+    Const(Block<'a>),
+    Async {
+        is_move: bool,
+        clauses: List<'a, Clause<'a>>,
+        block: Block<'a>,
+    },
+    /// It holds the closure that follows `async`.
+    AsyncClosure(Expr<'a>),
+    DoFinally { body: Block<'a>, cleanup: Block<'a> },
+    If {
+        condition: Expr<'a>,
+        body: Block<'a>,
+        otherwise: Option<Expr<'a>>,
+    },
+    Match {
+        scrutinee: Expr<'a>,
+        arms: List<'a, Arm<'a>>,
+    },
+    Loop {
+        label: Option<Ident<'a>>,
+        body: Block<'a>,
+    },
+    While {
+        label: Option<Ident<'a>>,
+        condition: Expr<'a>,
+        body: Block<'a>,
+    },
+    For {
+        label: Option<Ident<'a>>,
+        pattern: Pattern<'a>,
+        iterator: Expr<'a>,
+        body: Block<'a>,
+    },
+}
+
+/// An expression. Parentheses leave no node.
+#[derive(Clone, Copy)]
+pub struct Expr<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node (Role.of Sort.expr) ≡ true },
+}
+
+impl HasRole for Expr<'_> {
+    ghost role = { Role.of Sort.expr };
+}
+
+impl<'a> View<'a> for Expr<'a> {
+    ghost { from Rattle.syntax.specs.Views use expr_of };
+
+    ghost shape = { Shape.syntax Sort.expr };
+
+    ghost denotes = { expr_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Expr { node }
+    }
+}
+
+impl<'a> Expr<'a> {
+    ghost { from Rattle.syntax.specs.Views use expr_kind_of, expr_of };
+
+    #[inline(always)]
+    pub(super) fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result (Role.of Sort.expr) }
+    {
+        self.node
+    }
+
+    pub(super) fn at(node: Subtree<'a>) -> Self
+        requires { Plays node (Role.of Sort.expr) }
+        ensures { result.node ≡ node }
+    {
+        Expr { node }
+    }
+
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    pub fn kind(self) -> ExprKind<'a>
+        ensures { expr_of self ≡ expr_kind_of result }
+    {
+        let node = self.node();
+        match node.form() {
+            Form::Unary => ExprKind::unary(node.child(0).token(), node.get(1)),
+            Form::Borrow => ExprKind::Borrow {
+                access: Access::at(node, 0),
+                place: node.get(2),
+            },
+            Form::RawBorrow => ExprKind::RawBorrow {
+                is_mutable: node.get(0),
+                place: node.get(1),
+            },
+            Form::Binary => ExprKind::binary(node.get(0), node.child(1).token(), node.get(2)),
+            Form::Range => ExprKind::Range {
+                start: node.get(0),
+                end: node.get(2),
+                is_inclusive: node.child(1).is(TokenKind::DotDotEq),
+            },
+            Form::Cast => ExprKind::Cast {
+                operand: node.get(0),
+                ty: node.get(1),
+            },
+            Form::Call => ExprKind::Call {
+                callee: node.get(0),
+                arguments: node.get(1),
+            },
+            Form::MethodCall => ExprKind::MethodCall {
+                receiver: node.get(0),
+                method: node.get(1),
+                arguments: node.get(2),
+            },
+            Form::FieldAccess => ExprKind::Field {
+                operand: node.get(0),
+                name: node.get(1),
+            },
+            Form::Index => ExprKind::Index {
+                operand: node.get(0),
+                index: node.get(1),
+            },
+            Form::Try => ExprKind::Try(node.get(0)),
+            Form::Await => ExprKind::Await(node.get(0)),
+            Form::StructLiteral => ExprKind::Struct {
+                path: node.get(0),
+                fields: node.get(1),
+                base: node.get(2),
+            },
+            Form::Tuple => ExprKind::Tuple(View::of(node)),
+            Form::Array => ExprKind::Array(View::of(node)),
+            Form::Repeat => ExprKind::Repeat {
+                value: node.get(0),
+                count: node.get(1),
+            },
+            Form::Closure => ExprKind::Closure(Closure::of(node)),
+            Form::Macro => ExprKind::Macro {
+                path: node.get(0),
+                arguments: node.get(1),
+            },
+            Form::GhostMacro => ExprKind::GhostMacro {
+                path: node.get(0),
+                text: node.get(1),
+            },
+            Form::Load => ExprKind::Load {
+                order: node.get(0),
+                place: node.get(1),
+                until: node.get(2),
+            },
+            Form::Update => ExprKind::Update {
+                word: node.get(0),
+                order: node.get(1),
+                change: node.get(2),
+            },
+            Form::Cas => ExprKind::Cas {
+                word: node.get(0),
+                order: node.get(1),
+                place: node.get(2),
+                expected: node.get(3),
+                new: node.get(4),
+            },
+            Form::Fence => ExprKind::Fence(node.get(0)),
+            Form::Send => ExprKind::Send {
+                target: node.get(0),
+                message: node.get(1),
+            },
+            Form::Goto => ExprKind::Goto(node.get(0)),
+            Form::Label => ExprKind::Label(node.get(0)),
+            Form::Start => ExprKind::Start {
+                name: node.get(0),
+                index: node.get(1),
+            },
+            Form::Lock => ExprKind::Lock {
+                guard: node.get(0),
+                place: node.get(1),
+                until: node.get(2),
+                body: node.get(3),
+            },
+            Form::Choose => ExprKind::Choose { arms: node.get(0) },
+            Form::AuxBlock => ExprKind::AuxBlock(node.get(0)),
+            Form::Receive => ExprKind::Receive { arms: node.get(0) },
+            Form::Quantifier => ExprKind::Quantifier {
+                word: node.get(0),
+                name: node.get(1),
+                domain: node.get(2),
+                body: node.get(3),
+            },
+            Form::AuxLet => ExprKind::AuxLet {
+                pattern: node.get(0),
+                ty: node.get(1),
+                value: node.get(2),
+            },
+            Form::Let => ExprKind::Let {
+                pattern: node.get(0),
+                value: node.get(1),
+            },
+            Form::Return => ExprKind::Return(node.get(0)),
+            Form::Break => ExprKind::Break {
+                label: node.get(0),
+                value: node.get(1),
+            },
+            Form::Continue => ExprKind::Continue(node.get(0)),
+            Form::Block => ExprKind::Block {
+                label: None,
+                block: View::of(node),
+            },
+            Form::Labeled => ExprKind::Block {
+                label: node.get(0),
+                block: node.get(1),
+            },
+            Form::Unsafe => ExprKind::Unsafe(node.get(0)),
+            Form::ConstBlock => ExprKind::Const(node.get(0)),
+            Form::Async => ExprKind::Async {
+                is_move: node.get(0),
+                clauses: node.get(1),
+                block: node.get(2),
+            },
+            Form::AsyncClosure => ExprKind::AsyncClosure(node.get(0)),
+            Form::DoFinally => ExprKind::DoFinally {
+                body: node.get(0),
+                cleanup: node.get(1),
+            },
+            Form::If => ExprKind::If {
+                condition: node.get(0),
+                body: node.get(1),
+                otherwise: node.get(2),
+            },
+            Form::Match => ExprKind::Match {
+                scrutinee: node.get(0),
+                arms: node.get(1),
+            },
+            Form::Loop => ExprKind::Loop {
+                label: node.get(0),
+                body: node.get(1),
+            },
+            Form::While => ExprKind::While {
+                label: node.get(0),
+                condition: node.get(1),
+                body: node.get(2),
+            },
+            Form::For => ExprKind::For {
+                label: node.get(0),
+                pattern: node.get(1),
+                iterator: node.get(2),
+                body: node.get(3),
+            },
+            _ if node.is_literal() => ExprKind::Literal(View::of(node)),
+            _ => ExprKind::Path(View::of(node)),
+        }
+    }
+}
+
+impl<'a> ExprKind<'a> {
+    ghost { from Rattle.syntax.specs.Views use expr_kind_of, expr_of };
+
+    fn unary(token: TokenKind, operand: Expr<'a>) -> ExprKind<'a>
+        requires { is_unary_sign token ≡ true }
+        ensures { expr_kind_of result ≡ Ast.unary token (expr_of operand) }
+    {
+        match token {
+            TokenKind::Star => ExprKind::Deref(operand),
+            TokenKind::Minus => ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            },
+            TokenKind::Bang => ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn binary(left: Expr<'a>, token: TokenKind, right: Expr<'a>) -> ExprKind<'a>
+        requires { is_binary_sign token ≡ true }
+        ensures {
+            expr_kind_of result ≡ Ast.binary (expr_of left) token (expr_of right)
+        }
+    {
+        match token.assignment_op() {
+            Some(op) => ExprKind::Assign {
+                op,
+                place: left,
+                value: right,
+            },
+            None => ExprKind::Binary {
+                op: token.binary_op(),
+                left,
+                right,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LiteralToken<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node Role.literal ≡ true },
+}
+
+impl HasRole for LiteralToken<'_> {
+    ghost role = { Role.literal };
+}
+
+impl<'a> View<'a> for LiteralToken<'a> {
+    ghost { from Rattle.syntax.specs.Views use literal_token_of };
+
+    ghost shape = { Shape.text };
+
+    ghost denotes = { literal_token_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        LiteralToken { node }
+    }
+}
+
+impl<'a> LiteralToken<'a> {
+    ghost { from Rattle.syntax.specs.Views use literal_of, literal_token_of };
+
+    #[inline(always)]
+    fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result Role.literal }
+    {
+        self.node
+    }
+
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    pub fn value(self) -> Result<Literal<'a>, LiteralError>
+        ensures {
+            option_map literal_of (result_ok result) ≡ literal_value (literal_token_of self)
+        }
+    {
+        literal::read(self.node().text())
+    }
+}
+
+/// `S { x }` reads as `S { x: x }`.
+#[derive(Clone, Copy)]
+pub struct FieldValue<'a> {
+    name: Ident<'a>,
+    value: Expr<'a>,
+}
+
+impl<'a> FieldValue<'a> {
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn value(self) -> Expr<'a>
+        ensures { result ≡ self.value }
+    {
+        self.value
+    }
+}
+
+impl HasRole for FieldValue<'_> {
+    ghost role = { Role.of Sort.field_expr };
+}
+
+impl<'a> View<'a> for FieldValue<'a> {
+    ghost { from Rattle.syntax.specs.Views use field_value_of };
+
+    ghost shape = { Shape.syntax Sort.field_expr };
+
+    ghost denotes = { field_value_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        match node.form() {
+            Form::FieldValue => FieldValue {
+                name: node.get(0),
+                value: node.get(1),
+            },
+            _ => FieldValue {
+                name: View::of(node),
+                value: View::of(node),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Closure<'a> {
+    is_move: bool,
+    parameters: List<'a, Parameter<'a>>,
+    result: Option<Type<'a>>,
+    clauses: List<'a, Clause<'a>>,
+    body: Expr<'a>,
+}
+
+impl<'a> Closure<'a> {
+    ghost { from Rattle.syntax.specs.Views use closure_of };
+
+    pub fn is_move(self) -> bool
+        ensures { result ≡ self.is_move }
+    {
+        self.is_move
+    }
+
+    pub fn parameters(self) -> List<'a, Parameter<'a>>
+        ensures { result ≡ self.parameters }
+    {
+        self.parameters
+    }
+
+    pub fn result(self) -> Option<Type<'a>>
+        ensures { result ≡ self.result }
+    {
+        self.result
+    }
+
+    pub fn clauses(self) -> List<'a, Clause<'a>>
+        ensures { result ≡ self.clauses }
+    {
+        self.clauses
+    }
+
+    pub fn body(self) -> Expr<'a>
+        ensures { result ≡ self.body }
+    {
+        self.body
+    }
+
+    fn of(node: Subtree<'a>) -> Self
+        requires { IsPlaced node × (are_parts Form.Closure (children_of node) ≡ true) }
+        ensures { closure_of result ≡ read_as Form.Closure Sort.expr node }
+    {
+        Closure {
+            is_move: node.get(0),
+            parameters: node.get(1),
+            result: node.get(2),
+            clauses: node.get(3),
+            body: node.get(4),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Arm<'a> {
+    pattern: Pattern<'a>,
+    guard: Option<Expr<'a>>,
+    body: Expr<'a>,
+}
+
+impl<'a> Arm<'a> {
+    pub fn pattern(self) -> Pattern<'a>
+        ensures { result ≡ self.pattern }
+    {
+        self.pattern
+    }
+
+    pub fn guard(self) -> Option<Expr<'a>>
+        ensures { result ≡ self.guard }
+    {
+        self.guard
+    }
+
+    pub fn body(self) -> Expr<'a>
+        ensures { result ≡ self.body }
+    {
+        self.body
+    }
+}
+
+impl HasRole for Arm<'_> {
+    ghost role = { Role.of Sort.arm };
+}
+
+impl<'a> View<'a> for Arm<'a> {
+    ghost { from Rattle.syntax.specs.Views use arm_of };
+
+    ghost shape = { Shape.syntax Sort.arm };
+
+    ghost denotes = { arm_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Arm {
+            pattern: node.get(0),
+            guard: node.get(1),
+            body: node.get(2),
+        }
+    }
+}
+
+/// A block's value is its last statement, if that is an expression with no `;`.
+#[derive(Clone, Copy)]
+pub struct Block<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node (Role.list (Role.of Sort.statement)) ≡ true },
+}
+
+impl HasRole for Block<'_> {
+    ghost role = { Role.list (Role.of Sort.statement) };
+}
+
+impl<'a> View<'a> for Block<'a> {
+    ghost { from Rattle.syntax.specs.Views use block_of };
+
+    ghost shape = { Shape.list (Shape.syntax Sort.statement) };
+
+    ghost denotes = { block_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Block { node }
+    }
+}
+
+impl<'a> Block<'a> {
+    ghost { from Rattle.syntax.specs.Views use block_of, elements };
+
+    #[inline(always)]
+    pub(super) fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result (Role.list (Role.of Sort.statement)) }
+    {
+        self.node
+    }
+
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    pub fn statements(self) -> List<'a, Statement<'a>>
+        ensures { elements (Shape.syntax Sort.statement) result ≡ block_of self }
+    {
+        View::of(self.node())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum StatementKind<'a> {
+    Let {
+        pattern: Pattern<'a>,
+        ty: Option<Type<'a>>,
+        value: Option<Expr<'a>>,
+        otherwise: Option<Block<'a>>,
+    },
+    /// Its text, which is yet to be parsed.
+    Item(ItemText<'a>),
+    Expr {
+        value: Expr<'a>,
+        has_semicolon: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct Statement<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node (Role.of Sort.statement) ≡ true },
+}
+
+impl HasRole for Statement<'_> {
+    ghost role = { Role.of Sort.statement };
+}
+
+impl<'a> View<'a> for Statement<'a> {
+    ghost { from Rattle.syntax.specs.Views use statement_of };
+
+    ghost shape = { Shape.syntax Sort.statement };
+
+    ghost denotes = { statement_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Statement { node }
+    }
+}
+
+impl<'a> Statement<'a> {
+    ghost { from Rattle.syntax.specs.Views use statement_kind_of, statement_of };
+
+    #[inline(always)]
+    fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result (Role.of Sort.statement) }
+    {
+        self.node
+    }
+
+    pub fn kind(self) -> StatementKind<'a>
+        ensures { statement_of self ≡ statement_kind_of result }
+    {
+        let node = self.node();
+        match node.form() {
+            Form::LetStatement => StatementKind::Let {
+                pattern: node.get(0),
+                ty: node.get(1),
+                value: node.get(2),
+                otherwise: node.get(3),
+            },
+            Form::ItemStatement => StatementKind::Item(node.get(0)),
+            Form::Statement => StatementKind::Expr {
+                value: node.get(0),
+                has_semicolon: true,
+            },
+            _ => StatementKind::Expr {
+                value: View::of(node),
+                has_semicolon: false,
+            },
+        }
+    }
+}

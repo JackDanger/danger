@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The states about which the model makes a claim.
+use X86.Base.Address.{Bytes-loc, Contents, overlap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Init.{
+  Bool, List, Nat, Option, eqBits, false, none, some, true, !◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌≡◌, ◌≢◌,
+  ◌⊎◌,
+}
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.Exit.{raise}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{PlatformReq-Ans, Req}
+use X86.Machine.Request.PlatformReq.{clock, random, readMsr}
+use X86.Machine.Request.Req.{
+  any, changeTlb, choice, fence, fetch, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Msr.IntelMsr
+use X86.Sem.Segmentation
+use X86.State.Mode.{Regs-inUserMode}
+use X86.State.Regs.{Regs, UserRegs, XrstorInfo}
+use X86.State.Segment.{ring3}
+use X86.State.Translation.{Access-isShadow, Access-isUser, TlbOp}
+use X86.State.Translation.AccessKind.{execute, write}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Machine.AddressSpace
+use X86User.Machine.AddressSpace.{AddressSpace, Buffer-accessible}
+use X86User.Machine.Closed.{Closed}
+use X86User.Machine.Entry.{
+  NothingPending, SyscallEntry, nullDataSegments, readsBreakpointGate, readsUserCodeEntry,
+}
+use X86User.Machine.Interface.{Interface, SampleSource}
+use X86User.Machine.Kernel
+use X86User.Machine.Kernel.{Kernel, NewImage, Unpromised, eqUnpromised}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{KernelExit, KernelProg}
+use X86User.Machine.KernelProg.KernelProg.{ask, exit}
+use X86User.Machine.KernelProg.KernelReq.{choose, exec, receive}
+use X86User.Machine.Pins
+use X86User.Machine.Pins.{
+  Thread-pinned, UserMachine-accepts, UserMachine-disturbed, UserMachine-racesWith,
+  UserMachine-yields,
+}
+use X86User.Machine.Step.{SampleSource-req, SampleSource-value}
+use X86User.Machine.UserMachine
+use X86User.Machine.UserMachine.{Pins, Thread, Threads-get, UserMachine}
+use X86User.Machine.UserMachine.Thread.{absent, inKernel, running}
+use X86User.Machine.World.{World}
+
+-- The record of the last restore is gone, is from user code, or has at most lost components.
+abbrev pub RestoreKept : (old : Option XrstorInfo) → Option XrstorInfo → Type 0
+RestoreKept old none = Unit
+RestoreKept old (some y) =
+    (y.cpl ≡ ring3)
+    ⊎ ((all : Bits 64) × (old ≡ some (record y { components = all }))
+        × ((k : Nat) → Bits.bit y.components k ≡ true → Bits.bit all k ≡ true))
+
+-- What only the kernel sets is kept, as are the FS and GS bases unless user code may write them.
+-- The data segments are null.
+pub record PrivilegedUnchanged (saved r : Regs) : Type 0 where
+  pub system : r.system ≡ saved.system
+  pub hidden : NothingPending r.hidden × RestoreKept saved.xrstorInfo r.xrstorInfo
+  pub segments : (r.cs ≡ saved.cs) × (r.ss ≡ saved.ss) × (nullDataSegments r.user ≡ true)
+  pub flags :
+      (r.systemFlags.vm ≡ saved.systemFlags.vm)
+      × (r.systemFlags.ie ≡ saved.systemFlags.ie)
+      × (r.systemFlags.iopl ≡ saved.systemFlags.iopl)
+  pub bases : r.cr4.fsgsbase ≡ false → (r.fs.base ≡ saved.fs.base) × (r.gs.base ≡ saved.gs.base)
+
+-- The requests of user code that the model covers. A fetch or write must still have its right.
+-- Supervisor and shadow-stack accesses, enclaves and withdrawing rights to key 0 are left out.
+abbrev pub Req-Modelled : (space : AddressSpace) (r : Regs) → Req → Type 0
+Req-Modelled space r (translate la acc) =
+    (Access-isUser acc
+      && ! Access-isShadow acc
+      && Bits.slice r.pkru 0 2 == 0 # 2
+      && Segmentation.canonical r la)
+    ≡ true
+Req-Modelled space r (fetch loc) = AddressSpace.Permits space execute loc
+Req-Modelled space r (store _ bytes) = AddressSpace.Permits space write (Bytes-loc bytes)
+Req-Modelled space r (rmw _ loc _) = AddressSpace.Permits space write loc
+Req-Modelled space r (persist f) = PrivilegedUnchanged r (f r)
+Req-Modelled space r (changeTlb v) = v ≡ TlbOp.dropFailedWalks
+-- Only ENCLU reads this register in user mode.
+Req-Modelled space r (platform (readMsr index)) = Bits.toNat index ≢ IntelMsr.featureControl
+Req-Modelled space r (platform random) = Unit
+Req-Modelled space r (platform clock) = Unit
+Req-Modelled space r (platform _) = ⊥
+Req-Modelled space r readApic = ⊥
+Req-Modelled space r (writeApic _) = ⊥
+Req-Modelled space r (translatePhysical _ _) = ⊥
+Req-Modelled space r (virt _) = ⊥
+Req-Modelled space r (any _) = Unit
+Req-Modelled space r (choice _) = Unit
+Req-Modelled space r (load _) = Unit
+Req-Modelled space r (fence _) = Unit
+
+-- INT3, INT 3 or IRET reads its table, under a kernel that intercepts this.
+unfoldable pub Req-isEmulatedAccess :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) → Req → Bool
+Req-isEmulatedAccess K x (translate la acc) =
+    (readsBreakpointGate la acc || readsUserCodeEntry la acc)
+    && K.unpromised x acc.kind la == Unpromised.emulated
+Req-isEmulatedAccess K x _ = false
+
+-- An instruction stays in user code, or is SYSCALL.
+abbrev pub CommitsInModel : (saved r : Regs) (user : Bool) → Type 0
+CommitsInModel saved r true = PrivilegedUnchanged saved r
+CommitsInModel saved r false = SyscallEntry saved r
+
+-- The next step of the thread is defined, the kernel uses only bytes within its reach, and each
+-- pinned buffer still has the physical addresses it was pinned with.
+abbrev pub Thread-Modelled :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (i : Nat) → Thread I κ → Type 0
+Thread-Modelled K x i absent = Unit
+Thread-Modelled K x i (Thread.ready _) = Unit
+Thread-Modelled K x i (running _ _ (exit (raise _))) = Unit
+Thread-Modelled K x i (running _ _ (exit _)) = ⊥
+Thread-Modelled K x i (running r _ (ask q _)) =
+    Req-Modelled (K.space x) r q ⊎ (Req-isEmulatedAccess K x q ≡ true)
+Thread-Modelled K x i (running saved _ (ret r)) = CommitsInModel saved r (Regs-inUserMode r)
+Thread-Modelled K x i (inKernel _ (exit (KernelExit.fail _))) = ⊥
+Thread-Modelled K x i (inKernel _ (exit KernelExit.unmodelled)) = ⊥
+Thread-Modelled {I} K x i (inKernel pins (ask (choose c) _)) =
+    ((a : I.Answer c) × (I.allows c a ≡ true)) × (Pins.intact pins (Kernel.reach K x) ≡ true)
+Thread-Modelled {κ} K x i (inKernel pins (ask (exec g _) _)) =
+    ((y : NewImage κ) × K.Loads x i g y) × (Pins.intact pins (Kernel.reach K x) ≡ true)
+Thread-Modelled K x i (inKernel pins rest) =
+    (List.all (KernelProg.ranges rest) (λ y. Buffer-accessible y (Kernel.reach K x))
+      && Pins.intact pins (Kernel.reach K x))
+    ≡ true
+
+-- Each thread is modelled, and none races with the pinned buffers of another.
+pub record UserMachine-Modelled {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ)
+    : Type 0 where
+  pub threads :
+      (i : Nat) → Thread-Modelled K (UserMachine.seenBy K s i).kernel i (Threads-get s.threads i)
+  pub raceFree : (i j : Nat) (junk : Contents)
+      → i ≢ j
+      → List.any (Thread-pinned (Threads-get s.threads i)) (UserMachine-racesWith K s j junk)
+        ≡ false
+
+-- The world can give the replies it calls due, answer instructions, and take the steps it owes.
+pub record Closed-KeepsPromises {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω)
+    (s : Closed I κ ω) : Type 0 where
+  pub replies :
+      (i : Nat) (pins : Pins) (q : I.Request) (admit : I.Reply q → κ → Option κ) (ready : κ → Bool)
+      (k : Option (I.Reply q) → KernelProg I κ UserRegs)
+      → Threads-get s.threads i ≡ inKernel pins (ask (receive q admit ready) k)
+      → ready (UserMachine.seenBy K s.machine i).kernel ≡ false
+      → W.willReply s.world i q ≡ true
+      → (a : I.Reply q) × (x : κ) × (w : ω) × (admit a (UserMachine.seenBy K s.machine i).kernel
+          ≡ some x)
+        × W.Replies s.world i q a w
+  pub samples :
+      (i : Nat) (r : Regs) (d : Bool) (x : SampleSource)
+      (k : PlatformReq-Ans (SampleSource-req x) → Prog Regs)
+      → Threads-get s.threads i ≡ running r d (ask (platform (SampleSource-req x)) k)
+      → (a : PlatformReq-Ans (SampleSource-req x)) × (w : ω) × W.Samples s.world i x
+          (SampleSource-value r x a)
+          w
+  pub acts : (task : Nat)
+      → s.status ≡ none
+      → W.willMove s.world task ≡ true
+      → (a : Option I.Act) × (w : ω) × W.Moves s.world task a w
+        × (Option.all (UserMachine-accepts K s.machine) a ≡ true)
+
+-- The processes are modelled, and the world keeps to its part.
+pub record Closed-Modelled {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω)
+    (s : Closed I κ ω) : Type 0 where
+  pub machine : UserMachine-Modelled K s.machine
+  -- The world writes pinned bytes only under pins that yield.
+  pub worldRaceFree : (i task : Nat) (a : I.Act) (w : ω)
+      → W.Moves s.world task (some a) w
+      → UserMachine-accepts K s.machine a ≡ true
+      → List.any (Thread-pinned (Threads-get s.threads i)) (λ x.
+        ! UserMachine-yields s.machine x
+        && overlap x.loc (Bytes-loc (K.effectOf s.kernel a).writes))
+        ≡ false
+  -- The world cannot leave the model.
+  pub defined : (task : Nat) (a : I.Act) (w : ω)
+      → s.status ≡ none
+      → W.Moves s.world task (some a) w
+      → I.modelled a ≡ true
+  pub describes :
+      (i : Nat) (pins : Pins) (q : I.Request) (admit : I.Reply q → κ → Option κ) (ready : κ → Bool)
+      (k : Option (I.Reply q) → KernelProg I κ UserRegs)
+      → Threads-get s.threads i ≡ inKernel pins (ask (receive q admit ready) k)
+      → W.describes s.world i q ≡ true
+  -- It also describes whatever a call may find after a race.
+  pub describesChange : (i : Nat) (q : I.Request) (input : List Byte)
+      → UserMachine-disturbed s.machine i ≡ some q
+      → W.describes s.world i (I.changed q input) ≡ true
+  pub promises : Closed-KeepsPromises K W s

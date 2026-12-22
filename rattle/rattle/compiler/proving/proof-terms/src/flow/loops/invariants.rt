@@ -1,0 +1,442 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A loop's invariant and its measure.
+
+use super::hidden::may_hide_last_values;
+use super::measured::{is_all_at_hand, may_be_broken};
+use super::{Clause, Settled};
+use crate::Role;
+use crate::builder::{Binding, Builder, State};
+use crate::flow::broken::field_on;
+use crate::flow::joins::unused_name;
+use crate::handles::Place;
+use crate::handles::steps::Join;
+use crate::ownership::values::{Typed, listed_at};
+use crate::terms::expr::{Binder, Braces, Expr, Node, count};
+use crate::terms::forms::Form;
+use crate::terms::instances::Type;
+use crate::terms::refusals::Flaw;
+use crate::walks::Pending;
+use types::{Access, Head};
+
+impl<'a> Builder<'a> {
+    /// Of two with one name, the later keeps it. A loop also reads those that are past their last use.
+    pub(crate) fn named_variables(&self, is_for_loop: bool) -> Vec<(String, Binding<'a>)> {
+        let (mut names, mut found) = (vec![String::from("args")], Vec::new());
+        if is_for_loop && self.does_io() {
+            names.push(String::from("io"));
+        }
+
+        for variable in self.function.all_variables().into_iter().rev() {
+            let name = self.name_for_claims(variable);
+            let binding = match self.state.binding(variable) {
+                Some(it) if it.has_value => Some(it),
+                _ if is_for_loop => self.state.unused_binding(variable),
+                _ => None,
+            };
+            if !name.is_empty()
+                && let Some(it) = binding
+            {
+                found.push((unused_name(name, &mut names), it.clone()));
+            }
+        }
+        found.reverse();
+        found
+    }
+
+    pub(super) fn declare_invariant(&mut self, name: &str, outside: &State<'a>) -> Clause<'a> {
+        let (x, variables) = (self.exprs, self.named_variables(true));
+        let mut initial = Vec::new();
+        let arguments = self.asked.parts.ty(x, self.state.arguments);
+        let mut fields = vec![
+            (x.fresh("this-call"), self.state.this_call.ty),
+            (x.common("args"), arguments),
+        ];
+        for (field, it) in &variables {
+            fields.push((x.fresh(field), self.value_type(&it.ty)));
+            if self.state.unused_binding(it.variable).is_none()
+                && let Some(old) = outside.binding(it.variable)
+                && old.value.typed.term != it.value.typed.term
+            {
+                let binder = x.fresh(&format!("{field}-initial"));
+                fields.push((binder, self.value_type(&it.ty)));
+                initial.push((binder, old.value.typed.term));
+            }
+        }
+        if self.state.machine.is_some() && !variables.iter().any(|it| it.0.as_str() == "target") {
+            fields.push((x.fresh("target"), x.library("Target")));
+        }
+        if self.does_io() {
+            fields.push((x.fresh("io"), x.library("EventsSoFar")));
+        }
+        for (field, _) in &self.own_accounts() {
+            fields.push((x.fresh(field), x.library("Account")));
+        }
+
+        let (mut flags, mut names) = (Vec::new(), Vec::new());
+        for (flag, _) in &self.state.flags {
+            if self.known_flag(flag.place).is_none() {
+                let field = unused_name(
+                    &format!("{}-is_full", self.place_name(flag.place)),
+                    &mut names,
+                );
+                fields.push((x.fresh(&field), x.library("Boolean")));
+                flags.push((field, flag.place));
+            }
+        }
+        let opened = self.opened_structs();
+        for (field, place) in &opened {
+            self.declare_fields(field, *place, outside, &mut fields, &mut initial);
+        }
+        Clause {
+            initial,
+            opened,
+            function: self.declare_given(name, &fields, x.add(Node::OwnUniverse)),
+            variables,
+            settled: None,
+            bound: None,
+            items_left: None,
+            flags,
+        }
+    }
+
+    fn opened_structs(&self) -> Vec<(String, Place<'a>)> {
+        let (mut names, mut found) = (Vec::new(), Vec::new());
+        for it in &self.state.variants {
+            if self.hides_fields(it.place) && self.array_around(it.place).is_none() {
+                let name = format!("fields_of-{}", self.place_name(it.place));
+                found.push((unused_name(&name, &mut names), it.place));
+            }
+        }
+        found
+    }
+
+    /// Lets the invariant read the struct's fields, and those on entry if the loop changes any.
+    fn declare_fields(
+        &mut self,
+        name: &str,
+        place: Place<'a>,
+        outside: &State<'a>,
+        read: &mut Vec<(Binder<'a>, Expr<'a>)>,
+        initial: &mut Vec<(Binder<'a>, Expr<'a>)>,
+    ) {
+        let (x, record) = (self.exprs, self.type_of_fields(place));
+        read.push((x.fresh(name), record));
+
+        let on_entry = self.fields_record(outside, place);
+        if on_entry != self.fields_record(&self.state, place) {
+            let binder = x.fresh(&format!("{name}-initial"));
+            read.push((binder, record));
+            initial.push((binder, on_entry));
+        }
+    }
+
+    fn type_of_fields(&mut self, place: Place<'a>) -> Expr<'a> {
+        let (x, ty, mut fields) = (self.exprs, self.type_of(place), Vec::new());
+        for index in 0..count(self.field_count(place, 0)) {
+            let field = self.field_type(&ty, 0, index);
+            let binder = x.fresh(&self.field_name(place, 0, index));
+            fields.push((binder, self.value_type(&field)));
+        }
+        x.record(Braces::Product, &fields)
+    }
+
+    fn fields_record(&self, state: &State<'a>, place: Place<'a>) -> Expr<'a> {
+        let (x, mut fields) = (self.exprs, Vec::new());
+        for index in 0..count(self.field_count(place, 0)) {
+            let Some(value) = field_on(state, place, index) else {
+                return self.no_term(Flaw::NoField);
+            };
+            fields.push((x.common(&self.field_name(place, 0, index)), value));
+        }
+        x.record(Braces::Value, &fields)
+    }
+
+    pub(super) fn note_measured_parameters(&mut self) {
+        let mut parameters = self.state.parameters.clone();
+        for it in &mut parameters {
+            let ty = self.variable_type(it.variable, &[]);
+            if self.is_measurable(&ty) && self.is_seen_plainly(&ty) {
+                it.measured = Some(ty);
+            }
+        }
+        self.state.parameters = parameters;
+    }
+
+    /// A measure can't depend on a last value. So it sees through a reference, and reads nothing that is lent.
+    pub(super) fn declare_measure(&mut self, name: &str, context: &Join<'a>) -> Clause<'a> {
+        let (x, mut passed, mut variables) = (self.exprs, Vec::new(), Vec::new());
+        let mut may_hide = false;
+        for it in &self.state.parameters {
+            if let Some(ty) = &it.measured {
+                may_hide |= may_hide_last_values(ty);
+                passed.push((
+                    x.fresh(&self.parameter_name(it.variable)),
+                    self.measured_type(ty),
+                ));
+            }
+        }
+
+        let (mut fields, mut is_plain) = (
+            vec![(x.common("args"), x.record(Braces::Product, &passed))],
+            true,
+        );
+        for (field, it) in &self.named_variables(true) {
+            if self.is_measurable(&it.ty)
+                && !self.is_pinned(self.function.places().of(it.variable))
+                && context.has_value(it.variable)
+                && is_all_at_hand(it.variable, context)
+            {
+                // A measure mostly reads only numbers in a struct that is being changed, so `refl` is tried.
+                let has_no_ends = self.is_seen_plainly(&it.ty);
+                is_plain &= has_no_ends || may_be_broken(it.variable, context);
+                may_hide |= !has_no_ends || may_hide_last_values(&it.ty);
+                fields.push((x.fresh(field), self.measured_type(&it.ty)));
+                variables.push((field.clone(), it.clone()));
+            }
+        }
+
+        let mut opened = Vec::new();
+        for (field, place) in self.opened_structs() {
+            let root = self.function.places().root(place);
+            if variables.iter().any(|it| it.1.variable == root) {
+                fields.push((x.fresh(&field), self.type_of_fields(place)));
+                opened.push((field, place));
+            }
+        }
+
+        let function = self.given_measure(name, &fields);
+        let mut measure = Clause {
+            function,
+            variables,
+            flags: Vec::new(),
+            opened,
+            initial: Vec::new(),
+            settled: None,
+            bound: self.declare_bound(name),
+            items_left: None,
+        };
+        if (may_hide || !is_plain) && measure.bound.is_none() {
+            measure.settled = Some(self.ask_settled(name, &measure));
+            if is_plain {
+                let computes = x.function(&["declarations", "ends", "models"], x.refl());
+                self.set_default_answer(self.asked.goals.len().saturating_sub(1), computes);
+            }
+        }
+        measure
+    }
+
+    /// A parameter may hold a `&mut`, so it is a goal that the measure doesn't read one's last value.
+    fn ask_settled(&mut self, name: &str, measure: &Clause<'a>) -> Settled<'a> {
+        let (x, mut fields, mut each) = (self.exprs, Vec::new(), Vec::new());
+        let models = [x.the("models")];
+        fields.push((x.fresh("args"), x.library("Model")));
+        for (field, _) in &measure.variables {
+            fields.push((x.fresh(field), x.library("Model")));
+            each.push(x.field(models[0], field));
+        }
+        let values = self.measured_from(measure, &each);
+        let binders = [
+            (x.common("declarations"), x.library("Declarations")),
+            (x.common("ends"), x.library("Ends")),
+            (x.common("models"), x.record(Braces::Product, &fields)),
+        ];
+
+        let (mut ty, mut body) = (
+            x.library("Natural"),
+            self.measure_of(measure, &values, Some(x.field(x.the("models"), "args")))
+                .term,
+        );
+        if !self.is_generic() {
+            body = x.given("generics", self.no_generics(), body);
+        }
+        for (binder, domain) in binders.iter().rev() {
+            ty = x.pi(*binder, *domain, ty);
+            body = x.lambda(*binder, body);
+        }
+        let size = self.declare_plain(&format!("{name}-size"), Role::Abbreviation, ty, body);
+
+        let at_ends = x.apply(x.apply(size, &[x.the("declarations"), x.ends()]), &models);
+        let at_none = x.call("at_no_ends", &[x.function(&["ends"], at_ends)]);
+        let mut claim = x.call("Equal", &[x.library("Natural"), at_ends, at_none]);
+        for (binder, domain) in binders.iter().rev() {
+            claim = x.pi(*binder, *domain, claim);
+        }
+
+        Settled {
+            size,
+            proof: self.add_goal(&format!("{name}-settled"), claim, None),
+        }
+    }
+
+    fn is_measurable(&self, ty: &Type<'a>) -> bool {
+        !matches!(
+            ty.head,
+            Head::Reference(Access::Owning | Access::OwningPinned)
+        )
+    }
+
+    /// The field of a reference or a slice that has what it points to.
+    fn current_field(&self, ty: &Type<'a>) -> Option<&'static str> {
+        let head = ty.head;
+        match (head, self.slice_access(ty.named)) {
+            (Head::Reference(Access::Shared), _) | (_, Some(false)) => Some("now"),
+            (Head::Reference(_), _) | (_, Some(true)) => Some("old"),
+            _ => None,
+        }
+    }
+
+    fn measured_type(&self, mut ty: &Type<'a>) -> Expr<'a> {
+        loop {
+            match ty.form() {
+                Form::Reference(_, it) => ty = &it.target,
+                Form::Slice { elements, .. } => {
+                    return self
+                        .exprs
+                        .call("ListOf", &[self.value_type(&elements.target)]);
+                }
+                _ => return self.value_type(ty),
+            }
+        }
+    }
+
+    pub(super) fn measured_value(&self, mut ty: &Type<'a>, mut value: Typed<'a>) -> Typed<'a> {
+        while let Some(field) = self.current_field(ty) {
+            value = value.field(self.exprs, field);
+            let Form::Reference(_, it) = ty.form() else {
+                break;
+            };
+            ty = &it.target;
+        }
+        value
+    }
+
+    pub(super) fn measured_model(&self, ty: &Type<'a>, model: Expr<'a>) -> Typed<'a> {
+        self.measured_value(ty, Typed::fixed(self.decode(ty, model)))
+    }
+
+    fn is_seen_plainly(&mut self, mut ty: &Type<'a>) -> bool {
+        loop {
+            match ty.form() {
+                Form::Reference(_, it) => ty = &it.target,
+                Form::Slice { elements, .. } => return self.has_no_last_values(&elements.target),
+                _ => return self.has_no_last_values(ty),
+            }
+        }
+    }
+
+    fn has_no_last_values(&mut self, whole: &Type<'a>) -> bool {
+        let (mut pending, mut has_none) = (Pending::of(whole.clone()), true);
+        let mut seen = Vec::new();
+        while let Some(ty) = pending.next() {
+            if !self.is_first_visit(&ty, &mut seen) {
+                continue;
+            }
+            let (head, mut parts) = (ty.head, ty.parts.clone());
+            has_none &= !matches!(head, Head::Parameter(_) | Head::Part(_));
+            if !ty.lifetimes.is_empty() && self.current_field(&ty) != Some("now") {
+                let variants = self.field_types(&ty);
+                if variants.is_empty()
+                    || self.is_recursive(ty.named)
+                    || self.has_hidden_fields(ty.named)
+                {
+                    has_none = false;
+                    continue;
+                }
+                for fields in &variants {
+                    parts.extend_from_slice(fields);
+                }
+            }
+            pending.enter(parts);
+        }
+        has_none
+    }
+
+    pub(crate) fn declare_given(
+        &mut self,
+        name: &str,
+        fields: &[(Binder<'a>, Expr<'a>)],
+        codomain: Expr<'a>,
+    ) -> Expr<'a> {
+        let (x, record) = (self.exprs, self.exprs.record(Braces::Declared, fields));
+        let read = self.declare_plain(
+            name,
+            Role::Given,
+            x.add(Node::UniverseAboveLevel(0)),
+            record,
+        );
+        self.asked.given_records.push((read, record));
+        self.asked
+            .givens
+            .push((x.fresh(name), x.arrow(read, codomain)));
+        let (modules, function_name) = (self.modules, self.name);
+        let given = x.global(&modules.invariants, function_name);
+        x.field(self.at_generics(given), name)
+    }
+
+    pub(super) fn invariant_now(&self, invariant: &Clause<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        let mut fields = vec![
+            (x.common("this-call"), self.state.this_call.typed.term),
+            (x.common("args"), x.known(self.state.arguments, None)),
+        ];
+        for (field, it) in &invariant.variables {
+            let value = match self.state.unused_binding(it.variable) {
+                Some(last) => last.value,
+                None => self.value_of(&self.state, it.variable),
+            };
+            fields.push((x.common(field), value.typed.term));
+        }
+        fields.extend_from_slice(&invariant.initial);
+        if let Some(machine) = self.state.machine
+            && !invariant
+                .variables
+                .iter()
+                .any(|it| it.0.as_str() == "target")
+        {
+            fields.push((x.common("target"), machine.term));
+        }
+        for (field, place) in &invariant.flags {
+            let flag = self.flag_on(&self.state, *place);
+            fields.push((x.common(field), flag.term));
+        }
+        for (field, place) in &invariant.opened {
+            fields.push((x.common(field), self.fields_record(&self.state, *place)));
+        }
+        if let Some(io) = self.state.io {
+            fields.push((x.common("io"), io.so_far(x)));
+        }
+        for (field, account) in &self.own_accounts() {
+            fields.push((x.common(field), *account));
+        }
+        x.apply(invariant.function, &[x.record(Braces::Value, &fields)])
+    }
+
+    /// With the arguments' models it decodes those, and otherwise it has the goals' `args`.
+    pub(super) fn measure_of(
+        &self,
+        measure: &Clause<'a>,
+        values: &[(String, Typed<'a>)],
+        models: Option<Expr<'a>>,
+    ) -> Typed<'a> {
+        let (x, mut passed) = (self.exprs, Vec::new());
+        if let (Some(_), [counter, end]) = (measure.items_left, values) {
+            return Typed::apply(x, measure.function, &[counter.1, end.1]);
+        }
+
+        for it in &self.state.parameters {
+            if let Some(ty) = &it.measured {
+                let value = match models {
+                    Some(all) => self.measured_model(ty, listed_at(x, all, it.variable.index())),
+                    None => self.measured_value(ty, it.original.typed),
+                };
+                passed.push((self.parameter_name(it.variable), value));
+            }
+        }
+
+        let mut fields = vec![(String::from("args"), Typed::record(x, &passed))];
+        fields.extend_from_slice(values);
+        Typed::apply(x, measure.function, &[Typed::record(x, &fields)])
+    }
+}

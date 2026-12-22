@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's list of sleepers, one thread at a time.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any, without
+from RattleMachine.Machine use awaken, is_asleep
+from RattleMachine.World use Sleeper, World, left_asleep
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use count_below
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- Whether one of a thread's entries passes a test.
+abbrev pub Naps : Type 0
+Naps = (Sleeper → Bool) → Bool
+
+abbrev pub naps_of : ThreadId → List Sleeper → Naps
+naps_of id sleepers test = any (λ (it : Sleeper). eqb it.thread id && test it) sleepers
+
+abbrev pub no_naps : Naps
+no_naps _ = false
+
+mod _ {A : Type 0} where
+  pub any_same :
+      (p q : A → Bool) → ((a : A) → p a ≡ q a) → (list : List A) → any p list ≡ any q list
+  any_same _ _ _ [] = refl
+  any_same p q same (first ∷ rest) = grind_qf only (same first, any_same p q same rest)
+
+  pub any_none : (p : A → Bool) → ((a : A) → p a ≡ false) → (list : List A) → any p list ≡ false
+  any_none _ _ [] = refl
+  any_none p never (first ∷ rest) = grind_qf only (never first, any_none p never rest)
+
+  pub any_without :
+      (p q : A → Bool) (list : List A) → any p (without q list) ≡ any (λ a. not (q a) && p a) list
+  any_without _ _ [] = refl
+  any_without p q (first ∷ rest) = grind_qf only (any_without p q rest)
+
+  pub any_joined :
+      (p : A → Bool) (left right : List A) → any p (left ++ right) ≡ any p left || any p right
+  any_joined _ [] _ = refl
+  any_joined p (first ∷ rest) right = grind_qf only (any_joined p rest right)
+
+  pub any_split : (p q : A → Bool) (list : List A)
+      → any p (without (λ a. not (q a)) list) || any p (without q list) ≡ any p list
+  any_split _ _ [] = refl
+  any_split p q (first ∷ rest) = grind_qf only (any_split p q rest)
+
+  abbrev pub tally : (A → Bool) → List A → ℕ
+  tally _ [] = 0
+  tally p (first ∷ rest) = cond (p first) 1 0 + tally p rest
+
+  abbrev pub except_at : ℕ → A → List A → List A
+  except_at index first rest = take index (first ∷ rest) ++ drop index rest
+
+  -- Removing an element that passes one test leaves all that pass a contrary one.
+  pub can_remove : (good : A → Bool) (first : A) (rest : List A)
+      → 0 < tally good (first ∷ rest)
+      → (index : ℕ) × index ≤ length rest
+        × (suc (tally good (except_at index first rest)) ≡ tally good (first ∷ rest))
+        × ((p : A → Bool)
+            → ((a : A) → good a && p a ≡ false)
+            → any p (except_at index first rest) ≡ any p (first ∷ rest))
+  can_remove good first [] some_good = (0, omega, grind_qf, λ p contrary. grind_qf (contrary first))
+  can_remove good first (second ∷ rest) some_good =
+      by_test (good first)
+        (λ is_good. (0, omega, grind_qf, λ p contrary. grind_qf (contrary first)))
+        λ is_bad.
+          let later = can_remove good second rest grind_qf in
+          (suc later.0, omega later.1, grind_qf only (later.2, is_bad),
+            λ p contrary. grind_qf only (later.3 p contrary))
+
+pub is_awake : (id : ThreadId) (world : World)
+    → naps_of id world.sleepers ≡ no_naps
+    → is_asleep world id ≡ false
+is_awake id world awake =
+    any_same _ (λ (it : Sleeper). eqb it.thread id && true) (λ it. grind_qf) world.sleepers
+    ∙ ap (λ (naps : Naps). naps λ _. true) awake
+
+pub has_no_naps : (id : ThreadId) (test : Sleeper → Bool) (sleepers : List Sleeper)
+    → any (λ (it : Sleeper). eqb it.thread id) sleepers ≡ false
+    → naps_of id sleepers test ≡ false
+has_no_naps _ _ [] _ = refl
+has_no_naps id test (first ∷ rest) awake = grind_qf (has_no_naps id test rest)
+
+pub awakened : (id : ThreadId) (world : World) → naps_of id (awaken id world).sleepers ≡ no_naps
+awakened id world = fun_ext λ test.
+    any_without _ _ world.sleepers
+    ∙ any_none (λ (it : Sleeper). not (eqb it.thread id) && (eqb it.thread id && test it))
+        (λ it. grind_qf) world.sleepers
+
+pub others_sleep_on : (id other : ThreadId) (world : World)
+    → ¬ (other ≡ id)
+    → naps_of other (awaken id world).sleepers ≡ naps_of other world.sleepers
+others_sleep_on id other world differs = fun_ext λ test.
+    any_without _ _ world.sleepers
+    ∙ any_same (λ (it : Sleeper). not (eqb it.thread id) && (eqb it.thread other && test it))
+        (λ it. eqb it.thread other && test it) (λ it. grind_qf) world.sleepers
+
+pub picks_below : (count : ℕ) (pick other : ℕ → ℕ)
+    → ((n : ℕ) → n < count → pick n ≡ other n)
+    → (sleepers : List Sleeper) → left_asleep count pick sleepers ≡ left_asleep count other sleepers
+picks_below zero _ _ _ _ = refl
+picks_below (suc _) _ _ _ [] = refl
+picks_below (suc count) pick other same (first ∷ rest) =
+    picks_below count pick other (λ n below. same n omega) _
+    ∙ ap (λ n. left_asleep count other (except_at (min n (length rest)) first rest))
+        (same count omega)
+
+-- A wake can remove only sleepers that pass a test, if enough of them do, or all.
+pub can_pick : (good : Sleeper → Bool) (count : ℕ) (sleepers : List Sleeper)
+    → count ≤ tally good sleepers ⊎ (any (λ it. not (good it)) sleepers ≡ false)
+    → (pick : ℕ → ℕ) × ((p : Sleeper → Bool)
+        → ((it : Sleeper) → good it && p it ≡ false)
+        → any p (left_asleep count pick sleepers) ≡ any p sleepers)
+can_pick _ zero _ _ = (λ _. 0, λ _ _. refl)
+can_pick _ (suc _) [] _ = (λ _. 0, λ _ _. refl)
+can_pick good (suc count) (first ∷ rest) enough =
+    let one =
+      can_remove good first rest
+        (elim enough [ inl many ↦ omega many | inr every ↦ grind_qf only every ]) in
+    let others = can_pick good count (except_at one.0 first rest) (elim enough [
+      | inl many ↦ inl (omega (many, one.2))
+      | inr every ↦ inr (one.3 (λ it. not (good it)) (λ it. grind_qf only tt) ∙ every)
+    ]) in
+    let pick : ℕ → ℕ = λ n. cond (eqb n count) one.0 (others.0 n) in
+    let index : min (pick count) (length rest) ≡ one.0 = grind_qf only one.1 in
+    (pick,
+      λ p contrary.
+        ap (any p) (
+          picks_below count pick others.0 (λ n below. grind_qf only below) _
+          ∙ ap (λ n. left_asleep count others.0 (except_at n first rest)) index)
+        ∙ others.1 p contrary
+        ∙ one.3 p contrary)
+
+mod _ (is_woken : ThreadId → Bool) where
+  tally_next : (limit : ℕ) (sleepers : List Sleeper)
+      → cond (is_woken limit && any (λ (it : Sleeper). eqb it.thread limit) sleepers) 1 0
+          + tally (λ (it : Sleeper). ltb it.thread limit && is_woken it.thread) sleepers
+        ≤ tally (λ (it : Sleeper). ltb it.thread (suc limit) && is_woken it.thread) sleepers
+  tally_next _ [] = grind_qf
+  tally_next limit (first ∷ rest) = grind_qf (tally_next limit rest)
+
+  tally_all : (limit : ℕ) (sleepers : List Sleeper)
+      → tally (λ (it : Sleeper). ltb it.thread limit && is_woken it.thread) sleepers
+        ≤ tally (λ (it : Sleeper). is_woken it.thread) sleepers
+  tally_all _ [] = omega
+  tally_all limit (first ∷ rest) = grind_qf (tally_all limit rest)
+
+  mod _ (sleepers : List Sleeper)
+      (listed : (id : ThreadId)
+        → is_woken id ≡ true
+        → any (λ (it : Sleeper). eqb it.thread id) sleepers ≡ true) where
+    tally_below : (limit : ℕ)
+        → count_below limit is_woken
+          ≤ tally (λ (it : Sleeper). ltb it.thread limit && is_woken it.thread) sleepers
+    tally_below zero = omega
+    tally_below (suc limit) = grind_qf (tally_below limit, tally_next limit sleepers, listed limit)
+
+    pub enough_are_listed : (limit : ℕ)
+        → count_below limit is_woken ≤ tally (λ (it : Sleeper). is_woken it.thread) sleepers
+    enough_are_listed limit = omega (tally_below limit, tally_all limit sleepers)

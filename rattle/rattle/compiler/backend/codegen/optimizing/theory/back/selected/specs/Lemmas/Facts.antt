@@ -1,0 +1,329 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lines before a point say of the registers there. An earlier line that wrote d, and whose
+-- inputs have not changed since, would write the same word now.
+from Prim.Native.Nat use ℕ
+from Rattle.mid.specs.Graph use Line, call, plain
+from Rattle.mid.specs.Lemmas.Steady use write-space
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, Regs as Words, assign, effect, havoc, nothing, set, write
+from Rattle.mid.types use Inst as MidInst
+from Rattle.selected.specs.Selected use Past, begun, called, did, lost, stored, wrote
+from Rattle.wide_run.specs.Run use Floats, Mem, Space, refill
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use ne_of_Passes-neqb, neither_passes
+from RattleLemmas.Tests use Passes, is_one_of
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where the registers of R agree, and memory too if mem is true, a line does the same.
+abbrev pub Depends : MidInst → (ℕ → Type 0) → Bool → Type 0
+Depends i R mem =
+    (area : ℕ) (ρ ρ' : Words) (m m' : Mem)
+    → ((q : ℕ) → R q → ρ' q ≡ ρ q)
+    → (mem ≡ true → m' ≡ m)
+    → effect area ρ' m' i ≡ effect area ρ m i
+
+-- an effect that leaves every register of R
+abbrev pub Spares : (ℕ → Type 0) → Effect → Type 0
+Spares R nothing = Unit {0}
+Spares R (set d v) = ¬ (R d)
+Spares R (havoc d) = ¬ (R d)
+Spares R (write m) = Unit {0}
+
+-- and memory, if mem is true
+abbrev pub Calm : Bool → Effect → Type 0
+Calm mem nothing = Unit {0}
+Calm mem (set d v) = Unit {0}
+Calm mem (havoc d) = Unit {0}
+Calm mem (write m) = mem ≡ false
+
+-- a line that leaves every register of R, and memory too if mem is true
+abbrev pub Leaves : (ℕ → Type 0) → Bool → Line → Type 0
+Leaves R mem (plain i) =
+    (area : ℕ) (ρ : Words) (m : Mem) (e : Effect)
+    → effect area ρ m i ≡ some e
+    → Spares R e × Calm mem e
+Leaves R mem (call g args results) =
+    (mem ≡ false) × ((r : ℕ) → R r → Passes (not (is_one_of results r)))
+
+-- i sets d whenever it is not stuck
+abbrev pub SetsOnly : MidInst → ℕ → Type 0
+SetsOnly i d =
+    (area : ℕ) (ρ : Words) (m : Mem) (e : Effect)
+    → effect area ρ m i ≡ some e
+    → (v : ℕ) × (e ≡ set d v)
+
+abbrev pub OrIs : (ℕ → Type 0) → ℕ → ℕ → Type 0
+OrIs R d q = R q ⊎ (q ≡ d)
+
+-- the line i wrote d, and the lines since have left what it read, and d
+pub data Since (i : MidInst) (d : ℕ) (R : ℕ → Type 0) (mem : Bool) : List Line → Type 0 where
+  wrote_it : {past : List Line} → Since i d R mem (plain i ∷ past)
+  left_it : {past : List Line} {l : Line}
+      → Since i d R mem past
+      → Leaves (OrIs R d) mem l
+      → Since i d R mem (l ∷ past)
+
+assign_other :
+    (ρ : Words) (rs ws : List ℕ) (q : ℕ) → Passes (not (is_one_of rs q)) → assign ρ rs ws q ≡ ρ q
+assign_other ρ [] ws q n = refl
+assign_other ρ (r ∷ rs) [] q n =
+    let e = neither_passes (eqb r q) (is_one_of rs q) n in
+    assign_other (update ρ r 0) rs [] q e.1
+    ∙ update_other ρ r 0 q λ k. ne_of_Passes-neqb e.0 (sym k)
+assign_other ρ (r ∷ rs) (w ∷ ws) q n =
+    let e = neither_passes (eqb r q) (is_one_of rs q) n in
+    assign_other (update ρ r w) rs ws q e.1
+    ∙ update_other ρ r w q λ k. ne_of_Passes-neqb e.0 (sym k)
+
+-- the register that an effect sets, as a type
+abbrev Sets_it : Effect → ℕ → Type 0
+Sets_it nothing d = ⊥
+Sets_it (set q v) d = q ≡ d
+Sets_it (havoc q) d = ⊥
+Sets_it (write m) d = ⊥
+
+sets_it : (e : Effect) (d : ℕ) → (v : ℕ) × (e ≡ set d v) → Sets_it e d
+sets_it e d s = subst (λ (x : Effect). Sets_it x d) (sym s.1) refl
+
+Calm-write : {m' m : Mem} (mem : Bool) → Calm mem (write m') → mem ≡ true → m' ≡ m
+Calm-write mem c e = absurd (true≢false (sym e ∙ c))
+
+mod _ (i : MidInst) (d : ℕ) (R : ℕ → Type 0) (mem : Bool) (sets : SetsOnly i d) (own : ¬ (R d))
+    (depends : Depends i R mem) where
+  -- a register other than d is written, which the line did not read
+  moved_on : (area : ℕ) (ρ : Words) (m : Mem) (e v : ℕ)
+      → ¬ (OrIs R d e)
+      → effect area ρ m i ≡ some (set d (ρ d))
+      → effect area (update ρ e v) m i ≡ some (set d (update ρ e v d))
+  moved_on area ρ m e v n k =
+      depends area ρ (update ρ e v) m m (λ r h. update_other ρ e v r λ c. n (inl (subst R c h)))
+        (λ u. refl)
+      ∙ k
+      ∙ ap (λ (u : ℕ). some (set d u)) (sym (update_other ρ e v d λ c. n (inr (sym c))))
+
+  -- what the line does now it did then
+  pub Since-fact : {φ : Floats} {area : ℕ} {past : List Line} {ρ : Words} {m : Mem}
+      → Past φ area past ρ m
+      → Since i d R mem past
+      → effect area ρ m i ≡ some (set d (ρ d))
+  Since-fact (did p q) wrote_it = absurd (sets_it nothing d (sets _ _ _ nothing q))
+  Since-fact {area} (wrote {ρ = ρ} {m = m} e v p q) wrote_it =
+      subst
+        (λ (x : ℕ).
+          effect area ρ m i ≡ some (set x v)
+          → effect area (update ρ x v) m i ≡ some (set d (update ρ x v d)))
+        (sym (sets_it (set e v) d (sets _ _ _ _ q)))
+        (λ k.
+          depends area ρ (update ρ d v) m m (λ r h. update_other ρ d v r λ c. own (subst R c h))
+            (λ u. refl)
+          ∙ k
+          ∙ ap (λ (u : ℕ). some (set d u)) (sym (update_same ρ d v)))
+        q
+  Since-fact (lost e v p q h) wrote_it = absurd (sets_it (havoc e) d (sets _ _ _ _ q))
+  Since-fact (stored p q) wrote_it = absurd (sets_it (write _) d (sets _ _ _ _ q))
+  Since-fact (did p q) (left_it s l) = Since-fact p s
+  Since-fact {area} (wrote {ρ = ρ} {m = m} e v p q) (left_it s l) =
+      moved_on area ρ m e v (l area ρ m (set e v) q).0 (Since-fact p s)
+  Since-fact {area} (lost {ρ = ρ} {m = m} e v p q h) (left_it s l) =
+      moved_on area ρ m e v (l area ρ m (havoc e) q).0 (Since-fact p s)
+  Since-fact {area} (stored {ρ = ρ} {m = m} {m' = m'} p q) (left_it s l) =
+      depends area ρ ρ m m' (λ r h. refl) (Calm-write mem (l area ρ m (write m') q).1)
+      ∙ Since-fact p s
+  Since-fact {area} (called {ρ = ρ} {m = m} g args results ws at w p) (left_it s l) =
+      depends area ρ (assign ρ results ws) m (refill m at w)
+        (λ r h. assign_other ρ results ws r (l.1 r (inl h)))
+        (λ e. absurd (true≢false (sym e ∙ l.0)))
+      ∙ Since-fact p s
+      ∙ ap (λ (u : ℕ). some (set d u)) (sym (assign_other ρ results ws d (l.1 d (inr refl))))
+  Since-fact {area = area} (begun ρ m is) x10 = elim x10 [ ]
+
+-- a line whose every run gives a word with some property has left such a word, whatever it read
+mod _ (i : MidInst) (d : ℕ) (sets : SetsOnly i d) (P : ℕ → Type 0)
+    (gives : (area : ℕ) (ρ : Words) (m : Mem) (v : ℕ)
+      → effect area ρ m i ≡ some (set d v)
+      → P v) where
+  pub Since-word : {φ : Floats} {area : ℕ} {past : List Line} {ρ : Words} {m : Mem}
+      → Past φ area past ρ m
+      → Since i d (λ q. ⊥) false past
+      → P (ρ d)
+  Since-word (did p q) wrote_it = absurd (sets_it nothing d (sets _ _ _ nothing q))
+  Since-word {area} (wrote {ρ = ρ} {m = m} e v p q) wrote_it =
+      subst (λ (x : ℕ). effect area ρ m i ≡ some (set x v) → P (update ρ x v d))
+        (sym (sets_it (set e v) d (sets _ _ _ _ q)))
+        (λ k. rw (update_same ρ d v) (gives area ρ m v k)) q
+  Since-word (lost e v p q h) wrote_it = absurd (sets_it (havoc e) d (sets _ _ _ _ q))
+  Since-word (stored p q) wrote_it = absurd (sets_it (write _) d (sets _ _ _ _ q))
+  Since-word (did p q) (left_it s l) = Since-word p s
+  Since-word {area} (wrote {ρ = ρ} {m = m} e v p q) (left_it s l) =
+      rw (update_other ρ e v d λ c. (l area ρ m (set e v) q).0 (inr (sym c))) (Since-word p s)
+  Since-word {area} (lost {ρ = ρ} {m = m} e v p q h) (left_it s l) =
+      rw (update_other ρ e v d λ c. (l area ρ m (havoc e) q).0 (inr (sym c))) (Since-word p s)
+  Since-word (stored p q) (left_it s l) = Since-word p s
+  Since-word (called {ρ = ρ} g args results ws at w p) (left_it s l) =
+      rw (assign_other ρ results ws d (l.1 d (inr refl))) (Since-word p s)
+  Since-word (begun ρ m is) x10 = elim x10 [ ]
+
+-- every element of a list
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each P [] = Unit {0}
+Each P (x ∷ xs) = P x × Each P xs
+
+-- the state at an earlier point
+pub record Before (φ : Floats) (area : ℕ) (past : List Line) (R : ℕ → Type 0) (mem : Bool)
+    (ρ : Words) (m : Mem) : Type 0 where
+  pub regs : Words
+  pub memory : Mem
+  pub happened : Past φ area past regs memory
+  pub agree : (q : ℕ) → R q → ρ q ≡ regs q
+  pub same : mem ≡ true → m ≡ memory
+
+update_agrees : (R : ℕ → Type 0) (ρ : Words) (d v q : ℕ) → ¬ (R d) → R q → update ρ d v q ≡ ρ q
+update_agrees R ρ d v q n r = update_other ρ d v q λ e. n (subst R e r)
+
+mod _ {φ : Floats} where
+  -- one line back: what the line left it was left
+  back_one :
+      {area : ℕ} {past : List Line} {l : Line} {ρ : Words} {m : Mem} (R : ℕ → Type 0) (mem : Bool)
+      → Past φ area (l ∷ past) ρ m
+      → Leaves R mem l
+      → Before φ area past R mem ρ m
+  back_one R mem (did p q) k = record {
+    regs = _;
+    memory = _;
+    happened = p;
+    agree = λ r h. refl;
+    same = λ e. refl;
+  }
+  back_one R mem (wrote {ρ = ρ} {m = m} d v p q) k = record {
+    regs = ρ;
+    memory = m;
+    happened = p;
+    agree = λ r h. update_agrees R ρ d v r (k _ ρ m (set d v) q).0 h;
+    same = λ e. refl;
+  }
+  back_one R mem (lost {ρ = ρ} {m = m} d v p q h₀) k = record {
+    regs = ρ;
+    memory = m;
+    happened = p;
+    agree = λ r h. update_agrees R ρ d v r (k _ ρ m (havoc d) q).0 h;
+    same = λ e. refl;
+  }
+  back_one R mem (stored {ρ = ρ} {m = m} {m' = m'} p q) k = record {
+    regs = ρ;
+    memory = m;
+    happened = p;
+    agree = λ r h. refl;
+    same = λ e. absurd (true≢false (sym e ∙ (k _ ρ m (write m') q).1));
+  }
+  back_one R mem (called {ρ = ρ} {m = m} g args results ws at w p) k = record {
+    regs = ρ;
+    memory = m;
+    happened = p;
+    agree = λ r h. assign_other ρ results ws r (k.1 r h);
+    same = λ e. absurd (true≢false (sym e ∙ k.0));
+  }
+
+  -- any number of lines back
+  pub back_to :
+      {area : ℕ} (later : List Line) {past : List Line} {ρ : Words} {m : Mem} (R : ℕ → Type 0)
+      (mem : Bool)
+      → Past φ area (later ++ past) ρ m
+      → Each (Leaves R mem) later
+      → Before φ area past R mem ρ m
+  back_to [] R mem p k = record {
+    regs = _;
+    memory = _;
+    happened = p;
+    agree = λ r h. refl;
+    same = λ e. refl;
+  }
+  back_to (l ∷ later) R mem p k =
+      let one = back_one R mem p k.0 in
+      let more = back_to later R mem one.happened k.1 in
+      record {
+        regs = more.regs;
+        memory = more.memory;
+        happened = more.happened;
+        agree = λ r h. one.agree r h ∙ more.agree r h;
+        same = λ e. one.same e ∙ more.same e;
+      }
+
+-- the line just before a point set d
+pub record Wrote (φ : Floats) (area : ℕ) (past : List Line) (i : MidInst) (d : ℕ) (ρ : Words)
+    (m : Mem) : Type 0 where
+  pub regs : Words
+  pub memory : Mem
+  pub happened : Past φ area past regs memory
+  pub word : effect area regs memory i ≡ some (set d (ρ d))
+  pub agree : (q : ℕ) → q ≢ d → ρ q ≡ regs q
+  pub same : m ≡ memory
+
+mod _ {φ : Floats} where
+  step_back : {area : ℕ} {past : List Line} {ρ : Words} {m : Mem} (i : MidInst) (d : ℕ)
+      → SetsOnly i d
+      → Past φ area (plain i ∷ past) ρ m
+      → Wrote φ area past i d ρ m
+  step_back i d sets (did p q) = absurd (sets_it nothing d (sets _ _ _ nothing q))
+  step_back {area} {past} i d sets (wrote {ρ = ρ} {m = m} e v p q) =
+      subst (λ (x : ℕ). Wrote φ area past i x (update ρ e v) m)
+        (sets_it (set e v) d (sets _ _ _ _ q))
+        (record {
+          regs = ρ;
+          memory = m;
+          happened = p;
+          word = rw (update_same ρ e v) q;
+          agree = λ r n. update_other ρ e v r n;
+          same = refl;
+        })
+  step_back i d sets (lost e v p q h) = absurd (sets_it (havoc e) d (sets _ _ _ _ q))
+  step_back i d sets (stored p q) = absurd (sets_it (write _) d (sets _ _ _ _ q))
+
+-- where d's word came from
+pub record Found (φ : Floats) (area : ℕ) (past : List Line) (i : MidInst) (d : ℕ) (ρ : Words)
+    : Type 0 where
+  pub regs : Words
+  pub memory : Mem
+  pub happened : Past φ area past regs memory
+  pub word : effect area regs memory i ≡ some (set d (ρ d))
+
+mod _ {φ : Floats} where
+  -- what d holds came from the last line that set d, and the registers of R, but for d, are what
+  -- that line found
+  pub written_at :
+      {area : ℕ} (later : List Line) {past : List Line} {ρ : Words} {m : Mem} (i : MidInst) (d : ℕ)
+      (R : ℕ → Type 0) (mem : Bool)
+      → SetsOnly i d
+      → Past φ area (later ++ (plain i ∷ past)) ρ m
+      → Each (Leaves (OrIs R d) mem) later
+      → (w : Found φ area past i d ρ) × ((q : ℕ) → R q → q ≢ d → ρ q ≡ w.regs q)
+        × (mem ≡ true → m ≡ w.memory)
+  written_at {area} later {past} {ρ} {m} i d R mem sets p k =
+      let b = back_to later (OrIs R d) mem p k in
+      let w = step_back i d sets b.happened in
+      (record {
+        regs = w.regs;
+        memory = w.memory;
+        happened = w.happened;
+        word = rw (b.agree d (inr refl)) w.word;
+      },
+        λ q r n. b.agree q (inl r) ∙ w.agree q n, λ e. b.same e ∙ w.same)
+
+-- ---- what the pass's look-back finds, one register or one address at a time, taken together
+mod _ {φ : Floats} where
+  pub past-floats :
+      {area : ℕ} {past : List Line} {ρ : Regs} {m : Mem} → Past φ area past ρ m → m.space.floats ≡ φ
+  past-floats (begun ρ m is) = is
+  past-floats (did p e) = past-floats p
+  past-floats (wrote d v p e) = past-floats p
+  past-floats (lost d v p e l) = past-floats p
+  past-floats {area} (stored {i = i} {ρ = ρ} {m = m} {m' = m'} p e) =
+      ap (λ (o : Space). o.floats) (write-space m area ρ m' i e) ∙ past-floats p
+  past-floats (called g args results ws at w p) = past-floats p

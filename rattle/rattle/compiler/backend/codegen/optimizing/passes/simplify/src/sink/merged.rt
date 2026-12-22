@@ -1,0 +1,620 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Numbers of 8, 16 or 32 bits that go through like lines come to share a word, which lines on
+//! lanes compute beside them. What reads a number takes it from the word, so the old lines can go.
+
+pub mod check;
+pub mod claims;
+pub mod facts;
+mod low_words;
+pub mod lows;
+mod overflow;
+mod price;
+pub mod rows;
+mod search;
+mod shapes;
+mod shares;
+mod taken;
+mod words;
+mod write;
+
+ghost { from Rattle.mid.specs.Grown use RowsGrew, Sized };
+ghost { from Rattle.mid_func.specs.Filled use Room as Room_ };
+ghost { from Rattle.simplify.specs.Kept use Good };
+
+use crate::analyses::Analyses;
+use crate::edit;
+use crate::edit::Written;
+use facts::{CROSSING, LANES, Plan};
+use ids::{Class, Label, Run};
+use machine::{Float, Size, Width};
+use mid::{BLOCKS, BinOp, Func, INSTS, Inst, LISTS, LaneSet, Operand, REGS, Reg, Term};
+use mid_func::build;
+use mid_func::lanes::shows_vector;
+use mid_func::operand::reg;
+use mid_func::regs::{Regs, edge, edges, reads, term_reads, writes};
+use support::word;
+
+const GROUPS: usize = 4096;
+
+const NONE: u16 = u16::MAX;
+
+/// The fewest lines on narrow numbers in a block of a loop, and in another, for a search.
+const LEAST_LINES: u32 = 8;
+
+const LEAST_ONCE: u32 = 8;
+
+const MOST_ROUNDS: u32 = 16;
+
+#[derive(Clone, Copy)]
+pub struct Group {
+    pub w: Width,
+    pub members: [Reg; LANES],
+    /// Where its word lies among those that are to stand side by side.
+    pub place: u8,
+    pub exact: bool,
+    pub is_dropped: bool,
+    pub is_barred: bool,
+    pub crosses: bool,
+    /// At a root, how many groups of the family cross blocks and wait for room.
+    pub crossing: u16,
+    pub is_kept: bool,
+    /// Its word holds one number in its low bits, and anything above them.
+    pub is_low: bool,
+    /// That number only steps, by what the loop keeps.
+    pub counts: bool,
+    pub parent: u16,
+    pub gain: i64,
+    /// It has a line in a loop, or goes together with a group that has.
+    pub is_in_loop: bool,
+    /// How far down a chain from the last turn it lies, in lanes and one by one.
+    pub deep: u16,
+    pub flat: u16,
+    pub fact: u16,
+    pub word: Reg,
+    pub family: u32,
+    /// The same by 16 bytes for 32, and the rank of the first of such kin that waits.
+    pub kin: u32,
+    pub lead: u32,
+    pub level: u32,
+    pub rank: u32,
+}
+
+impl Group {
+    fn new(w: Width, members: [Reg; LANES], place: u8) -> Group {
+        Group {
+            w,
+            members,
+            place,
+            exact: true,
+            is_dropped: false,
+            is_barred: false,
+            crosses: false,
+            crossing: 0,
+            is_kept: false,
+            is_low: false,
+            counts: false,
+            parent: 0,
+            gain: 0,
+            is_in_loop: false,
+            deep: 0,
+            flat: 0,
+            fact: 0,
+            word: Reg { id: 0 },
+            family: 0,
+            kin: 0,
+            lead: 0,
+            level: 0,
+            rank: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        if self.is_low {
+            1
+        } else {
+            facts::lanes_of(self.w)
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Tables {
+    pub group: [u16; REGS],
+    pub lane: [u8; REGS],
+    pub is_param: [bool; REGS],
+    /// A line that stays in a loop works on the register, or on what it is moved to there.
+    pub is_worked_on: [bool; REGS],
+    /// How many lines write the register, up to 255.
+    pub writers: [u8; REGS],
+    /// How many operands name the register, up to 255, and the last row that does.
+    pub uses: [u8; REGS],
+    pub user: [u32; REGS],
+    pub rows: Run,
+    /// The last row that writes the register in the block in hand, and whether it is the only one.
+    pub row: [u32; REGS],
+    pub is_twice: [bool; REGS],
+    pub stamp: [u32; REGS],
+    pub now: u32,
+    pub groups: [Group; GROUPS],
+    pub ngroups: usize,
+    pub halved: u8,
+    pub dropped: bool,
+    /// Groups found no room, which a further search may take.
+    pub left_some: bool,
+    /// The block at which the next search for low words starts.
+    pub seeded: usize,
+    /// Words may be made of two registers. Integers that are only stored side by side often end
+    /// chains, as the rounds of a hash do, which would wait for that.
+    pub gathers: bool,
+    /// Rows of words are sought.
+    pub has_rows: bool,
+    pub needs: [u64; BLOCKS],
+    pub makes: [u64; BLOCKS],
+    pub nfacts: usize,
+    pub waiting: write::Waiting,
+    pub plan: Plan,
+    pub seen: claims::Seen,
+}
+
+fn dst_of(inst: &Inst) -> Option<Reg> {
+    match edit::written_by(inst) {
+        Written::One { dst } => Some(dst),
+        _ => None,
+    }
+}
+
+fn line(f: &Func, row: u32) -> Inst {
+    if (row as usize) < f.ninsts {
+        f.insts[row as usize % INSTS]
+    } else {
+        Inst::Nop
+    }
+}
+
+fn list_reads(f: &Func, row: u32, list: &mut Regs)
+    requires { Good f.now × Room_ list.old }
+    ensures { Room_ list.new }
+{
+    list.len = 0;
+    if (row as usize) < f.ninsts {
+        reads(f, &f.insts[row as usize], list);
+    }
+}
+
+fn list_writes(f: &Func, row: u32, list: &mut Regs)
+    requires { Good f.now × Room_ list.old }
+    ensures { Room_ list.new }
+{
+    list.len = 0;
+    if (row as usize) < f.ninsts {
+        writes(f, &f.insts[row as usize], list);
+    }
+}
+
+fn list_end(f: &Func, b: usize, list: &mut Regs)
+    requires { Good f.now × (b < f.now.nblocks) × Room_ list.old }
+    ensures { Room_ list.new }
+{
+    term_reads(f, &f.blocks[b].term, list);
+}
+
+fn end_of(rows: Run) -> u32 {
+    rows.first.saturating_add(rows.len)
+}
+
+fn new_reg(out: &mut Func, class: Class) -> Reg
+    requires { Sized out.old }
+    ensures { Sized out.new × RowsGrew out.old out.new }
+{
+    build::fresh(out, class)
+}
+
+fn is_narrow(inst: Inst) -> bool {
+    match inst {
+        Inst::Bin { s: Size::S32, .. } | Inst::FloatBin { f: Float::F32, .. } => true,
+        Inst::Load { w, .. } | Inst::Zext { from: w, .. } => w != Width::W64,
+        _ => false,
+    }
+}
+
+fn works_on_lanes(inst: Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Bin { .. }
+            | Inst::Select { .. }
+            | Inst::FloatBin { f: Float::F32, .. }
+            | Inst::Lanes { w: Width::W32, .. }
+    )
+}
+
+/// Whether the function has no branch, so that its blocks join to one.
+fn is_straight(f: &Func) -> bool
+    requires { Good f.now }
+{
+    for b in 0..f.nblocks {
+        if let Term::Branch { .. } | Term::Switch { .. } = f.blocks[b].term {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether some block has enough lines on narrow numbers, and two words could start the search.
+fn may_merge(f: &Func, a: &Analyses) -> bool
+    requires { Good f.now }
+{
+    let (mut is_dense, mut firsts, mut seconds, mut halves) = (false, 0u32, 0u32, 0u32);
+    let (mut lines, mut works) = (0u32, 0u32);
+    let is_straight = is_straight(f);
+    for b in 0..f.nblocks {
+        // The copies of an unrolled turn are yet to be joined. Each jumps to the block before.
+        let term = f.blocks[b].term;
+        if !is_straight && !matches!(term, Term::Jump { to } if to.id as usize + 1 == b) {
+            (lines, works) = (0, 0);
+        }
+        let insts = f.blocks[b].insts;
+        for row in insts.first..end_of(insts) {
+            let inst = line(f, row);
+            lines = lines.saturating_add(is_narrow(inst) as u32);
+            works = works.saturating_add(works_on_lanes(inst) as u32);
+            halves = halves.saturating_add(shares::lowered(inst).is_some() as u32);
+            if let Inst::Load { w, addr, .. } | Inst::Store { w, addr, .. } = inst
+                && w != Width::W64
+            {
+                firsts = firsts.saturating_add((addr.disp & 7 == 0) as u32);
+                seconds = seconds.saturating_add((addr.disp & 7 == word::bytes(w) as i32) as u32);
+            }
+        }
+        let least = if a.loops.depth[b] == 0 {
+            LEAST_ONCE
+        } else {
+            LEAST_LINES
+        };
+        is_dense |= lines >= least && works >= least / 2;
+    }
+    is_dense && firsts.min(seconds).saturating_add(halves) >= 2
+}
+
+pub fn may_share(f: &Func, a: &Analyses) -> bool
+    requires { Good f.now }
+{
+    may_merge(f, a) || rows::has_row(f)
+}
+
+fn is_loop(f: &Func, b: usize) -> bool
+    requires { Good f.now × (b < f.now.nblocks) }
+{
+    match f.blocks[b].term {
+        Term::Branch { yes, no, .. } => yes.id as usize == b || no.id as usize == b,
+        _ => false,
+    }
+}
+
+/// Whether a loop of one block works on `f32`, and stores one word that it joins of two halves.
+pub fn stores_pairs(f: &Func) -> bool
+    requires { Good f.now }
+{
+    for b in 0..f.nblocks {
+        let insts = f.blocks[b].insts;
+        let (mut singles, mut raised, mut words, mut others) = (0u32, 0u32, 0u32, 0u32);
+        for row in insts.first..end_of(insts) {
+            match line(f, row) {
+                Inst::FloatBin { f: Float::F32, .. } => singles = singles.saturating_add(1),
+                Inst::Bin {
+                    op: BinOp::Shl,
+                    rhs: Operand::Imm { bits: 32 },
+                    ..
+                } => raised = raised.saturating_add(1),
+                Inst::Store { w: Width::W64, .. } => words = words.saturating_add(1),
+                Inst::Store { .. } | Inst::Call { .. } => others = others.saturating_add(1),
+                _ => {}
+            }
+        }
+        if is_loop(f, b) && singles >= 2 && raised == 1 && words == 1 && others == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether each loop of one block that stores has lines on lanes. One that has none was weighed
+/// for cells as it is, or is what is left beside a copy that holds them.
+pub fn stores_are_in_lanes(f: &Func) -> bool
+    requires { Good f.now }
+{
+    for b in 0..f.nblocks {
+        let (mut stores, mut lanes) = (false, false);
+        let insts = f.blocks[b].insts;
+        for row in insts.first..end_of(insts) {
+            stores |= matches!(line(f, row), Inst::Store { .. });
+            lanes |= shows_vector(&line(f, row));
+        }
+        if is_loop(f, b) && stores && !lanes {
+            return false;
+        }
+    }
+    true
+}
+
+impl Tables {
+    fn survey(&mut self, f: &Func)
+        requires { Good f.now }
+    {
+        for r in 0..f.nregs {
+            self.group[r] = NONE;
+            self.is_param[r] = false;
+            self.writers[r] = 0;
+            self.uses[r] = 0;
+            self.stamp[r] = 0;
+        }
+        (self.now, self.ngroups, self.halved) = (0, 0, 0);
+        for k in f.params.first..end_of(f.params) {
+            self.is_param[f.results[k as usize % LISTS].id as usize % REGS] = true;
+        }
+        let mut list = Regs::new();
+        for b in 0..f.nblocks {
+            let insts = f.blocks[b].insts;
+            for row in insts.first..end_of(insts) {
+                list_writes(f, row, &mut list);
+                self.note_writers(&list);
+                list_reads(f, row, &mut list);
+                self.note_uses(&list, row);
+            }
+            list_end(f, b, &mut list);
+            self.note_uses(&list, u32::MAX);
+        }
+    }
+
+    fn note_writers(&mut self, list: &Regs)
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            let id = list.regs[k].id as usize % REGS;
+            self.writers[id] = self.writers[id].saturating_add(1);
+        }
+    }
+
+    fn note_uses(&mut self, list: &Regs, row: u32)
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            let id = list.regs[k].id as usize % REGS;
+            self.uses[id] = self.uses[id].saturating_add(1);
+            self.user[id] = row;
+        }
+    }
+
+    fn enter(&mut self, f: &Func, insts: Run) {
+        self.now = self.now.wrapping_add(1);
+        self.rows = insts;
+        for row in insts.first..end_of(insts) {
+            let inst = line(f, row);
+            if let Some(dst) = dst_of(&inst) {
+                self.note_written(dst, row);
+            }
+            if let Inst::Call { results, .. } = inst {
+                for k in results.first..end_of(results) {
+                    self.note_written(f.results[k as usize % LISTS], row);
+                }
+            }
+        }
+    }
+
+    fn note_written(&mut self, r: Reg, row: u32) {
+        let id = r.id as usize % REGS;
+        self.is_twice[id] = self.stamp[id] == self.now;
+        self.row[id] = row;
+        self.stamp[id] = self.now;
+    }
+
+    /// The one row of the block in hand that writes the register.
+    fn here(&self, r: Reg) -> u32 {
+        let id = r.id as usize % REGS;
+        if self.stamp[id] == self.now && !self.is_twice[id] {
+            self.row[id]
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// The last such row.
+    fn written_at(&self, r: Reg) -> u32 {
+        let id = r.id as usize % REGS;
+        if self.stamp[id] == self.now {
+            self.row[id]
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// The groups among these that the block has not made before the row.
+    fn note_older(&mut self, list: &Regs, row: u32) -> u64
+        requires { Room_ list.now }
+    {
+        let mut older = 0;
+        for k in 0..list.len {
+            let g = self.group_of(reg(list.regs[k]));
+            if g == NONE {
+                continue;
+            }
+            let is_made = match self.span(g) {
+                Some(span) => span.first < row,
+                None => false,
+            };
+            if !is_made {
+                self.groups[g as usize % GROUPS].crosses = true;
+                older |= self.bit_of(g);
+            }
+        }
+        older
+    }
+
+    fn bit_of(&self, g: u16) -> u64 {
+        let group = self.groups[g as usize % GROUPS];
+        if (group.fact as usize) < CROSSING {
+            1u64.wrapping_shl(group.fact as u32)
+        } else {
+            0
+        }
+    }
+
+    fn note_block(&mut self, f: &Func, b: usize, list: &mut Regs)
+        requires { Good f.now × (b < f.now.nblocks) × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        let insts = f.blocks[b].insts;
+        self.enter(f, insts);
+        let (mut needs, mut makes) = (0, 0);
+        for row in insts.first..end_of(insts) {
+            list_reads(f, row, list);
+            needs |= self.note_older(list, row);
+            if let Some(dst) = dst_of(&line(f, row))
+                && self.group_of(reg(dst)) != NONE
+            {
+                makes |= self.bit_of(self.group_of(reg(dst)));
+            }
+        }
+        list_end(f, b, list);
+        self.needs[b] = needs | self.note_older(list, u32::MAX);
+        self.makes[b] = makes;
+    }
+
+    /// Numbers the facts, those first that hold across blocks.
+    fn number(&mut self) -> bool {
+        let (mut crossing, mut local) = (0u16, CROSSING as u16);
+        for g in 0..self.ngroups {
+            let group = self.groups[g % GROUPS];
+            if group.is_dropped {
+                continue;
+            }
+            if group.crosses {
+                self.groups[g % GROUPS].fact = crossing;
+                crossing = crossing.saturating_add(1);
+            } else {
+                self.groups[g % GROUPS].fact = local;
+                local = local.saturating_add(1);
+            }
+        }
+        self.nfacts = local as usize;
+        crossing as usize <= CROSSING
+    }
+
+    fn after(&self, f: &Func, b: usize) -> u64
+        requires { Good f.now × (b < f.now.nblocks) }
+    {
+        let term = &f.blocks[b].term;
+        let mut wanted = 0;
+        for nth in 0..edges(term) {
+            wanted |= self.plan.at[edge(f, term, nth).id as usize % BLOCKS];
+        }
+        wanted
+    }
+
+    fn name_words(&mut self, out: &mut Func, crossing: bool)
+        requires { Sized out.old }
+        ensures { Sized out.new }
+    {
+        for g in 0..self.ngroups {
+            let group = self.groups[g % GROUPS];
+            let class = if group.is_low {
+                Class::Int
+            } else {
+                Class::Float
+            };
+            if !group.is_dropped && group.crosses == crossing {
+                self.groups[g % GROUPS].word = new_reg(out, class);
+                self.state(g);
+            }
+        }
+    }
+
+    fn note_crossing(&mut self, f: &Func)
+        requires { Good f.now }
+    {
+        let mut list = Regs::new();
+        for g in 0..self.ngroups {
+            self.groups[g % GROUPS].fact = NONE;
+        }
+        for b in 0..f.nblocks {
+            self.note_block(f, b, &mut list);
+        }
+    }
+
+    /// Finds the facts that each block needs from those before it.
+    fn spread(&mut self, f: &Func) -> bool
+        requires { Good f.now }
+    {
+        let mut list = Regs::new();
+        if !self.number() {
+            return false;
+        }
+        for b in 0..f.nblocks {
+            self.note_block(f, b, &mut list);
+            self.plan.at[b] = self.needs[b];
+        }
+        for _round in 0..MOST_ROUNDS {
+            let mut changed = false;
+            for back in 0..f.nblocks {
+                let b = f.nblocks - 1 - back;
+                let wanted = self.needs[b] | (self.after(f, b) & !self.makes[b]);
+                changed |= wanted != self.plan.at[b];
+                self.plan.at[b] = wanted;
+            }
+            if !changed {
+                return self.plan.at[0] == 0;
+            }
+        }
+        false
+    }
+}
+
+/// Whether a line works on an `f32`.
+fn has_singles(f: &Func) -> bool {
+    let mut rows = f.insts.iter().take(f.ninsts);
+    rows.any(|line| matches!(*line, Inst::FloatBin { f: Float::F32, .. }))
+}
+
+impl Tables {
+    /// Returns whether some groups pay. Neighbors that are loaded may go to different words, as the
+    /// row of a matrix does, and then only the stores show the way.
+    fn plan(&mut self, f: &Func, a: &Analyses, set: &LaneSet, from_stores: bool) -> bool
+        requires { Good f.now }
+    {
+        self.gathers = !from_stores || has_singles(f);
+        self.find_with_room(f, set, from_stores);
+        if !self.settle(f, a, set) {
+            return false;
+        }
+        self.note_crossing(f);
+        if self.drop_past_room() && !self.settle(f, a, set) {
+            return false;
+        }
+        self.spread(f)
+    }
+}
+
+/// Writes the result to `out`, and returns whether numbers were merged.
+pub fn merge(f: &Func, out: &mut Func, a: &Analyses, set: &LaneSet, t: &mut Tables) -> bool
+    requires { Good f.now × Sized out.old }
+    ensures { Sized out.new }
+{
+    let has_rows = rows::has_row(f);
+    t.has_rows = has_rows;
+    if !has_rows || !t.plan(f, a, set, false) {
+        t.has_rows = false;
+        let only_rows = has_rows && !may_merge(f, a) && !stores_pairs(f);
+        if only_rows || (!t.plan(f, a, set, false) && !t.plan(f, a, set, true)) {
+            return false;
+        }
+    }
+    edit::begin(f, out);
+    edit::name_blocks(f, out);
+    t.name_words(out, true);
+    t.name_words(out, false);
+    for b in 0..f.nblocks {
+        t.write_block(f, out, set, Label { id: b as u32 });
+    }
+    !out.full && t.nfacts < facts::FACTS
+}

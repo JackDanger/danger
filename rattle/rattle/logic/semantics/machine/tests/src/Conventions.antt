@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- C function pointers, and when a type or a table overflows.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Operations use Op, Room, fence, for_frame, for_tables, on_world, reserve
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Body, FunctionRef, Operand, Rvalue, Term, Ty, c_function_pointer, call, const_term, constant,
+    copy, function, function_pointer, generic, indirect, indirect_c, int, intrinsic, isize, named,
+    non_null, return, size_of, skip, stack_overflow, store, system_call, table_overflow,
+    type_overflow, type_term, u32, u8, unit, usize, with_storage, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, int, unit
+from RattleLanguageTests.Layouts use struct
+from RattleMachine.Machine use MayEnd, aborted, faulted, returned, runs_out
+from RattleMachine.Thread use Thread, at_node
+from RattleMachineTests.Build use
+    Ends, at, first_call, fn, generic_fn, long, number, over, program, runs, word, ◌≔◌
+from RattleMachineTests.Run use by_running
+from RattleMachineTests.Script use Script, no_scripts, op_script, scripted_enter
+from RattleMachineTests.SystemCalls use asking, whole_call
+from RattleTrees.Node use op
+from RattleTrees.Tree use pure
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev through : (pointer : Rvalue) (target : Operand → FunctionRef) → Program
+through pointer target =
+    program x86_64 []
+      [ fn [] long [ non_null, long ]
+          λ f n. f ≔ pointer ⨾ call n (target (copy f)) [] ⨾ return (copy n) ⨾ skip,
+        fn [] long [] (return (constant long 7) ⨾ skip) ]
+
+calling_a_c_pointer : Ends (through (c_function_pointer 1) indirect_c) [] (returned (number 7))
+calling_a_c_pointer = runs refl
+
+a_c_pointer_is_not_rattles : Ends (through (c_function_pointer 1) indirect) [] faulted
+a_c_pointer_is_not_rattles = runs refl
+
+a_rattle_pointer_is_not_cs : Ends (through (function_pointer (function 1 [])) indirect_c) [] faulted
+a_rattle_pointer_is_not_cs = runs refl
+
+abbrev converting : (pointer : Rvalue) (target : Operand → FunctionRef) → Program
+converting pointer target =
+    program x86_64 []
+      [ fn [] long [ non_null, long ] λ f n.
+          f ≔ pointer
+          ⨾ f ≔ function_pointer (target (copy f))
+          ⨾ call n (indirect (copy f)) []
+          ⨾ return (copy n)
+          ⨾ skip,
+        fn [] long [] (return (constant long 7) ⨾ skip) ]
+
+a_rattle_pointer_is_copied :
+    Ends (converting (function_pointer (function 1 [])) indirect) [] (returned (number 7))
+a_rattle_pointer_is_copied = runs refl
+
+a_c_pointer_is_not_converted : Ends (converting (c_function_pointer 1) indirect_c) [] faulted
+a_c_pointer_is_not_converted = runs refl
+
+-- Prints "a", and then runs `rest`. Type 0 has no layout.
+abbrev prints_first : (unused : Ty) (rest : Body) → Program
+prints_first unused rest =
+    program x86_64 [ struct [ named 0 ] ]
+      [ fn [] unit [ non_null, isize, unused ] λ buffer count _.
+          with_storage buffer (int u8) (
+            store (at buffer (int u8)) (constant (int u8) 97)
+            ⨾ count ≔ intrinsic (system_call "write") [ constant (int u32) 1, copy buffer, word 1 ]
+            ⨾ skip)
+          ⨾ rest ]
+
+a_local_overflows_at_entry : Ends (prints_first (named 0) skip) [] (aborted type_overflow)
+a_local_overflows_at_entry = runs refl
+
+-- Calls `fn f(_: u8)`, which has these terms and a local with no layout.
+abbrev cannot_start : List Term → (argument result : Ty) → Program
+cannot_start terms argument result =
+    program x86_64 [ struct [ named 0 ] ]
+      [ fn [] unit [ result ] λ answer.
+          call answer (function 1 []) [ constant argument 0 ] ⨾ return (constant unit 0) ⨾ skip,
+        generic_fn (over 0 terms) [ int u8 ] unit [ named 0 ]
+          λ _ _. return (constant unit 0) ⨾ skip ]
+
+a_well_typed_call_aborts : Ends (cannot_start [] (int u8) unit) [] (aborted type_overflow)
+a_well_typed_call_aborts = runs refl
+
+a_wrong_argument_faults_first : Ends (cannot_start [] long unit) [] faulted
+a_wrong_argument_faults_first = runs refl
+
+so_does_a_wrong_result : Ends (cannot_start [] (int u8) long) [] faulted
+so_does_a_wrong_result = runs refl
+
+but_not_before_a_term_with_no_value :
+    Ends (cannot_start [ const_term 0x10000000000000000 ] long unit) [] (aborted type_overflow)
+but_not_before_a_term_with_no_value = runs refl
+
+abbrev overflows_later : Program
+overflows_later = prints_first unit (with_storage 0 (named 0) skip ⨾ skip)
+
+storage_overflows_at_first_use :
+    MayEnd overflows_later
+      (first_call overflows_later [])
+      (aborted type_overflow)
+      (whole_call (asking "write" [ 1, 1 ] [ [ 97 ] ]) [] 1)
+storage_overflows_at_first_use =
+    by_running overflows_later (no_scripts overflows_later) _ []
+      (aborted type_overflow, whole_call (asking "write" [ 1, 1 ] [ [ 97 ] ]) [] 1) refl
+
+abbrev before : Op.Operation → Thread
+before operation = at_node (op (inl operation) λ _. pure Value.unit) []
+
+only_named_operations_run_out :
+    map runs_out
+      [ before (reserve for_frame), before (reserve for_tables), before (on_world fence) ]
+    ≡ [ some stack_overflow, some table_overflow, none ]
+only_named_operations_run_out = refl
+
+abbrev reserved : (count : ℕ) → Script Value → List Room
+reserved (suc count) (op_script (inl (reserve room)) next) = room ∷ reserved count (next tt)
+reserved _ _ = []
+
+-- What a function with these terms reserves, when all it does is take a size.
+abbrev reserved_by : List Term → Ty → List Room
+reserved_by terms ty =
+    let whole =
+      program x86_64 []
+        [ generic_fn (over 0 terms) [] usize [ usize ]
+            λ size. size ≔ size_of ty ⨾ return (copy size) ⨾ skip ] in
+    reserved 9 (scripted_enter whole (no_scripts whole) (first_call whole [])).script
+
+plain_code_reserves_only_its_frame : reserved_by [] usize ≡ [ for_frame ]
+plain_code_reserves_only_its_frame = refl
+
+generic_code_builds_tables_as_it_starts :
+    reserved_by [ type_term usize ] (generic 0) ≡ [ for_frame, for_tables ]
+generic_code_builds_tables_as_it_starts = refl

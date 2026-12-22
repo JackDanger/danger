@@ -1,0 +1,462 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Goals as text, for their author. Nothing reads it back.
+
+mod futures;
+pub(crate) mod known;
+mod locks;
+
+use crate::builder::Builder;
+use crate::handles::{Point, Statement};
+use crate::items::Callable;
+use crate::terms::expr::{Braces, Expr, Field, Node, Word};
+use crate::terms::refusals::Flaw;
+use crate::terms::text::Piece::{Atom, Fixed, Term, Words};
+use crate::terms::text::futures::is_opaque_method;
+use crate::terms::text::known::Printed;
+use crate::walks::Pending;
+use crate::{Goal, Unsupported};
+
+const REORDERED_LOCK: &str = "  -- a join found no common order for this guard and another
+  -- assign the guards in the same order on each branch, and put a branch that takes both first
+";
+
+const EARLY_INVARIANT: &str = "  -- a join or a loop's head can't leave this invariant broken
+  -- if it is mended only later, borrow the element or the variant's fields before the branch or the loop
+";
+
+const NARROW_WORDS: &str =
+    "  -- a `usize` may have 32 bits here, unless the crate has #![targets(\"x86_64-linux\")]\n";
+
+const INFIX: [(&str, &str); 23] = [
+    ("Either", "⊎"),
+    ("Both", "×"),
+    ("Besides", "×"),
+    ("Entails", "→"),
+    ("Less", "<"),
+    ("NaturalLess", "<"),
+    ("NaturalAtMost", "≤"),
+    ("IntegerLess", "<ℤ"),
+    ("IntegerAtMost", "≤ℤ"),
+    ("natural_add", "+"),
+    ("natural_sub", "-"),
+    ("natural_mul", "*"),
+    ("natural_div", "/"),
+    ("natural_rem", "%"),
+    ("natural_power", "^"),
+    ("integer_add", "+ℤ"),
+    ("integer_sub", "-ℤ"),
+    ("integer_mul", "*ℤ"),
+    ("integer_div", "/ℤ"),
+    ("integer_rem", "%ℤ"),
+    ("boolean_and", "&&"),
+    ("boolean_or", "||"),
+    ("cons", "∷"),
+];
+
+/// What an author calls each of these.
+const SPELLINGS: [(&str, &str); 20] = [
+    ("Trivial", "⊤"),
+    ("Never", "⊥"),
+    ("Empty", "⊥"),
+    ("Natural", "ℕ"),
+    ("Integer", "ℤ"),
+    ("Boolean", "Bool"),
+    ("ListOf", "List"),
+    ("empty_list", "[]"),
+    ("list_length", "length"),
+    ("list_with", "set"),
+    ("negation", "not"),
+    ("boolean_eq", "beq"),
+    ("integer_of_natural", "pos"),
+    ("integer_neg", "neg_ℤ"),
+    ("natural_eq", "eqb"),
+    ("natural_lt", "ltb"),
+    ("natural_le", "leb"),
+    ("natural_and", "bit_and"),
+    ("natural_or", "bit_or"),
+    ("natural_xor", "bit_xor"),
+];
+
+#[derive(Drop)]
+enum Piece<'a> {
+    Fixed(&'static str),
+    Words(String),
+    Term(Expr<'a>),
+    /// A term in brackets, if it needs them.
+    Atom(Expr<'a>),
+}
+
+fn spelled(name: &str) -> &str {
+    for (cited, written) in SPELLINGS {
+        if cited == name {
+            return written;
+        }
+    }
+    name
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn given_text(&self) -> String {
+        let (x, mut text) = (self.exprs, self.closures_text());
+        for (name, ty) in &self.asked.givens {
+            text.push_str(&format!(
+                "given {} : {}\n",
+                x.text(name.name),
+                self.text(*ty)
+            ));
+        }
+        for &(name, record) in &self.asked.given_records {
+            text.push_str(&format!("  -- {} is {}\n", self.text(name), self.text(record)));
+        }
+        if !self.asked.givens.is_empty() && self.has_trivial_invariants() {
+            text.push_str("  -- each loop's invariant is ⊤ until Invariants.antt gives these\n");
+        }
+        text.push_str(&self.missing_measures_text());
+        text.push_str(&self.forgotten_text());
+        text
+    }
+
+    /// Each goal comes after the entries that the goal before it lacks, and the names of those that it loses.
+    pub(crate) fn goals_text(&self, goals: &[Goal]) -> String {
+        let mut text = self.given_text();
+        for goal in goals {
+            text.push_str(&goal.known_text);
+            text.push_str(&goal.text);
+        }
+        text.push_str(&self.hands_text());
+        text
+    }
+
+    pub(crate) fn each_goal(&self) -> Result<Vec<Goal>, Unsupported> {
+        let (x, mut goals, mut printed) = (self.exprs, Vec::new(), Printed::new());
+        for goal in &self.asked.goals {
+            let (name, whole) = (goal.binder, goal.claim);
+            let (mut claim, mut known_text) = (whole, String::new());
+            if let Some(record) = &goal.known
+                && let Node::Pi(_, _, inside) = x.node(claim)
+            {
+                known_text = self.changes_text(&mut printed, &record.entries_after(None));
+                claim = inside;
+            }
+
+            let line = self.line_text(goal.point)?;
+            let mut hint = match &goal.known {
+                Some(_) => self.passed_guard_text(&x.text(name.name))?,
+                None => self.bound_text(&x.text(name.name)),
+            };
+            hint.push_str(&self.finite_text(&x.text(name.name)));
+            if self.is_of_reordered_lock(&x.text(name.name)) {
+                hint.push_str(REORDERED_LOCK);
+            }
+            hint.push_str(&goal.advice);
+            if goal.is_early {
+                hint.push_str(EARLY_INVARIANT);
+            }
+            let text = self.text(claim);
+            if !self.knows_wide_words() && mentions(&text, "address_space") {
+                hint.push_str(NARROW_WORDS);
+            }
+            let exported = self.export(self.for_any_generics(whole))?;
+            let by_default = match goal.by_default {
+                Some(it) => Some(self.export(it)?),
+                None => None,
+            };
+            goals.push(Goal {
+                name: x.text(name.name),
+                claim: exported,
+                has_record: claim != whole,
+                by_default,
+                known_text,
+                text: format!("goal {}{line} : {text}\n{hint}", x.text(name.name)),
+            });
+        }
+        Ok(goals)
+    }
+
+    fn passed_guard_text(&self, goal: &str) -> Result<String, Unsupported> {
+        let mut text = String::new();
+        if let Some(call) = self.call_given_guard(goal) {
+            text.push_str("  -- the guard goes to another function");
+            text.push_str(&self.line_text(call)?);
+            text.push_str(", which can't pay the lock's debt\n");
+            text.push_str("  -- if the lock has a level, call `unlock()` on the guard, ");
+            text.push_str("or let it go out of scope\n");
+        }
+        Ok(text)
+    }
+
+    fn is_of_reordered_lock(&self, goal: &str) -> bool {
+        let reordered = &self.resources.lock_tables.reordered;
+        match goal.split_once("-owes_nothing") {
+            Some((lock, _)) => reordered.contains(&String::from(lock)),
+            None => false,
+        }
+    }
+
+    pub(crate) fn line_text(&self, point: Point<'a>) -> Result<String, Unsupported> {
+        // A derived function's statements have no place.
+        let span = self.function.site(point).span();
+        match self.written {
+            Some(it) if span.start() != 0 => {
+                let below = match self.function.statement(point) {
+                    Statement::Return(_) => lines_to_tail(self.found(
+                        it.file.find_snippet(0, span),
+                        Flaw::NoText,
+                    )?),
+                    _ => 0,
+                };
+                Ok(format!(", line {}", it.line_below(span, below)))
+            }
+            _ => Ok(String::new()),
+        }
+    }
+
+    pub(crate) fn text(&self, expr: Expr<'a>) -> String {
+        let (mut text, mut pending) = (String::new(), Pending::of(Term(expr)));
+        while let Some(piece) = pending.next() {
+            match piece {
+                Fixed(words) => text.push_str(words),
+                Words(words) => text.push_str(&words),
+                Term(it) => pending.enter(self.term_pieces(it)),
+                Atom(it) => pending.enter(self.atom_pieces(it)),
+            }
+        }
+        text
+    }
+
+    /// A contract's clause as it is written, and then the value of each parameter that it mentions.
+    fn clause_pieces(&self, expr: Expr<'a>) -> Option<Vec<Piece<'a>>> {
+        let (x, mut head, mut values) = (self.exprs, expr, Vec::new());
+        while self.clause_at(head).is_none() {
+            let Node::Apply(function, argument) = x.node(head) else {
+                return None;
+            };
+            values.push(argument);
+            head = function;
+        }
+
+        let this_call = values.pop()?;
+        values.reverse();
+        let (function, part) = self.clause_at(head)?;
+        if part == x.word("ensures") && function.signature().is_async() {
+            return self.promise_pieces(function, this_call, &values);
+        }
+        self.written_pieces(function, part, this_call, &values)
+    }
+
+    fn written_pieces(
+        &self,
+        function: Callable<'a>,
+        part: Word<'a>,
+        this_call: Expr<'a>,
+        values: &[Expr<'a>],
+    ) -> Option<Vec<Piece<'a>>> {
+        let (x, inherited) = (self.exprs, function.clauses());
+        let own = if is_opaque_method(function) {
+            inherited
+        } else {
+            function.summary()
+        };
+        let wording = own
+            .wordings
+            .iter()
+            .chain(inherited.wordings.iter())
+            .find(|it| x.word(it.part.as_str()) == part)?;
+
+        // A closure's clause names its captures and its parameters, which are inside these values.
+        let is_a_closures = own.parameters.is_empty()
+            && own
+                .wordings
+                .iter()
+                .any(|it| it.part.as_str() != "allowance");
+
+        // An impl's own clause has its names for the parameters, and not its trait's.
+        let is_own = own
+            .wordings
+            .iter()
+            .any(|it| x.word(it.part.as_str()) == part);
+        let names = if is_own && !is_a_closures {
+            &own.parameters
+        } else {
+            &inherited.parameters
+        };
+        let (mut pieces, mut before) = (
+            vec![Words(format!("⟦{}⟧", wording.text.as_str()))],
+            " where",
+        );
+        if this_call != self.state.this_call.typed.term
+            && wording.text.as_str().contains("this-call")
+        {
+            pieces.push(Fixed(" where this-call = "));
+            pieces.push(Term(this_call));
+            before = ",";
+        }
+        for (index, value) in values.iter().enumerate() {
+            let name = match names.get(index) {
+                Some(it) => it.as_str(),
+                None if index.saturating_add(1) == values.len() => "result",
+                // No clause can name the caller's location.
+                None => continue,
+            };
+            if is_a_closures || mentions(wording.text.as_str(), name) {
+                pieces.push(Words(format!("{before} {name} = ")));
+                pieces.push(Term(*value));
+                before = ",";
+            }
+        }
+        Some(pieces)
+    }
+
+    /// The forms that have a shorter reading than their definition.
+    fn special_pieces(&self, expr: Expr<'a>) -> Option<Vec<Piece<'a>>> {
+        let x = self.exprs;
+        let Node::Apply(function, last) = x.node(expr) else {
+            return None;
+        };
+        if let Some((_, left)) = x.split(function, "Unequal") {
+            return Some(vec![
+                Fixed("¬ ("),
+                Term(left),
+                Fixed(" ≡ "),
+                Term(last),
+                Fixed(")"),
+            ]);
+        }
+        if let Node::Apply(typed, mir) = x.node(function)
+            && x.split(typed, "static_value").is_some()
+        {
+            return Some(vec![Fixed("&"), Term(mir)]);
+        }
+        if let Some((_, all)) = x.split(expr, "length_in") {
+            return Some(vec![Fixed("length "), Atom(all)]);
+        }
+        if let Node::Apply(head, index) = x.node(function)
+            && let Some((_, all)) = x.split(head, "IsItem")
+        {
+            return Some(vec![
+                Fixed("get_elem? "),
+                Atom(all),
+                Fixed(" "),
+                Atom(index),
+                Fixed(" ≡ Some "),
+                Atom(last),
+            ]);
+        }
+        if let Some((ty, first)) = x.split(function, "SomeFields")
+            && let (Node::Lambda(fields, is_built), Node::Lambda(_, rest)) = (
+                x.node(first),
+                x.node(last),
+            )
+        {
+            return Some(vec![
+                Words(format!("({} : ", x.text(fields.name))),
+                Term(ty),
+                Fixed(") × "),
+                Atom(is_built),
+                Fixed(" × "),
+                Atom(rest),
+            ]);
+        }
+        self.clause_pieces(expr)
+    }
+
+    fn term_pieces(&self, expr: Expr<'a>) -> Vec<Piece<'a>> {
+        let x = self.exprs;
+        if let Some(pieces) = self.special_pieces(expr) {
+            return pieces;
+        }
+        for (name, symbol) in INFIX {
+            if let Some((left, right)) = x.split(expr, name) {
+                return vec![Atom(left), Words(format!(" {symbol} ")), Atom(right)];
+            }
+        }
+        match x.node(expr) {
+            Node::Apply(function, right) => match x.split(function, "Equal") {
+                Some((_, left)) => vec![Term(left), Fixed(" ≡ "), Term(right)],
+                None => vec![Term(function), Fixed(" "), Atom(right)],
+            },
+            Node::Lambda(binder, body) =>
+                vec![Words(format!("λ {}. ", x.text(binder.name))), Term(body),],
+            Node::Pi(binder, domain, body) if binder.name != x.word("unused") => vec![
+                Words(format!("({} : ", x.text(binder.name))),
+                Term(domain),
+                Fixed(") → "),
+                Term(body),
+            ],
+            Node::Pi(_, domain, body) => vec![Atom(domain), Fixed(" → "), Term(body)],
+            Node::Universe(level) => vec![Words(format!("Type {level}"))],
+            Node::UniverseAboveLevel(steps) => vec![Words(format!("Type (𝓁 + {steps})"))],
+            Node::UniverseOfBody | Node::UniverseAt(_) => vec![Fixed("Type _")],
+            Node::OwnUniverse => vec![Fixed("Type κ")],
+            Node::UniverseAboveBothLevels => vec![Fixed("Type ((κ ⊔ 𝓁) + 1)")],
+            _ => self.atom_pieces(expr),
+        }
+    }
+
+    fn atom_pieces(&self, expr: Expr<'a>) -> Vec<Piece<'a>> {
+        let x = self.exprs;
+        match x.node(expr) {
+            Node::Global(_, name) | Node::GlobalAt(_, name, _) =>
+                vec![Words(String::from(spelled(&x.text(name))))],
+            Node::Bound(binder) => vec![Words(x.text(binder.name))],
+            Node::Number(value) => vec![Words(format!("{value}"))],
+            Node::WideNumber(value) => vec![Words(format!("{}", value.get()))],
+            Node::Pair(first, second) => vec![
+                Fixed("("),
+                Term(first),
+                Fixed(", "),
+                Term(second),
+                Fixed(")"),
+            ],
+            Node::Project(record, name) => vec![Atom(record), Fixed("."), Words(x.text(name))],
+            Node::Record(braces, first) => self.record_pieces(braces, first),
+            Node::Known(entry, Some(part)) => vec![Words(format!(
+                "{}.{}",
+                x.text(entry.binder.name),
+                x.text(part.name)
+            ))],
+            Node::Known(entry, None) => vec![Words(x.text(entry.binder.name))],
+            Node::Apply(..) | Node::Lambda(..) | Node::Pi(..) | Node::Universe(_) =>
+                vec![Fixed("("), Term(expr), Fixed(")"),],
+            _ => vec![Fixed("_")],
+        }
+    }
+
+    fn record_pieces(&self, braces: Braces, first: Option<Field<'a>>) -> Vec<Piece<'a>> {
+        let between = if braces == Braces::Value { "=" } else { ":" };
+        let (x, mut pieces, mut next) = (self.exprs, vec![Fixed("{")], first);
+        while let Some(it) = next {
+            pieces.push(Words(format!(" {} {between} ", x.text(it.binder.name))));
+            pieces.push(Term(it.value));
+            pieces.push(Fixed(";"));
+            next = x.first_field(it.rest);
+        }
+        pieces.push(Fixed(" }"));
+        pieces
+    }
+}
+
+/// Only messages depend on it. A parse doesn't show fields, or what is under an operator.
+pub(crate) fn mentions(text: &str, name: &str) -> bool {
+    let mut word = String::new();
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            word.push(character);
+        } else if word.as_str() == name {
+            return true;
+        } else {
+            word = String::new();
+        }
+    }
+    word.as_str() == name
+}
+
+/// The return at a body's end has the whole body as its place. This finds where the last expression ends.
+fn lines_to_tail(text: &str) -> usize {
+    match text.strip_suffix("}") {
+        Some(open) if open.starts_with("{") => open.trim_end().lines().count().saturating_sub(1),
+        _ => 0,
+    }
+}

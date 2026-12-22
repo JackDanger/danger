@@ -1,0 +1,735 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a call through a descriptor enters a function. It gets one word for each argument, and
+//! passes them on as a direct call would.
+//!
+//! Below the saved `rbp` come the descriptor, the result's address, the arguments' words, the
+//! function's table and six more words. A small result of an open type goes in those last seven. The
+//! direct call's arguments are at the bottom. Most thunks need less, and are `short`.
+
+ghost { from Rattle.assembler.specs.Assembler use Appends, Draft, ForEach, Is, Meets };
+ghost { from Rattle.assembler.specs.Labels use Settles };
+ghost {
+  from Rattle.assembler.types use
+    instruction-Instruction as Instruction, instruction-Register as Register
+};
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET, MAX_TERMS };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from Rattle.x64_backend.specs.Meaning use passing_from };
+ghost { from Rattle.x64_backend.specs.Frames.Slots use slot_from, stack_place, taken_from };
+ghost { from Rattle.x64_backend.specs.Frames.Tables use StartsAs, Suit };
+ghost {
+  from Rattle.x64_backend.specs.Thunks use
+    AreCovered, HasFewParameters, HasTerms, HoldsTerm, IsThunk, Leaves, LoadsBack, MayBuild,
+    OpensFrame, conversion_from, plan_of, returning_from, typed
+};
+ghost { use Rattle.x64_refinement.specs.Convention as convention };
+ghost { from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan, above };
+ghost { from Rattle.x64_refinement.specs.Internal.Generic use SuitsNeeds };
+ghost { use Rattle.x64_refinement.specs.Internal.Thunk as spec };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from std.List use map };
+
+pub mod need;
+mod short;
+
+use crate::call::slots::{Slot, Slots, float_register, result_register, stack_slot, word_register};
+use crate::frame::{Repr, at, at_depth};
+use crate::generic;
+use crate::generic::needs;
+use crate::refusal::Refusal;
+use crate::scratch::{Buffers, Scratch};
+use crate::signature::Passing;
+use crate::thunks::need::{conversion_of, must_instantiate, returning, ways_agree};
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::RelativeOp::{Call, JumpIf};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::Width::Bits64;
+use assembler::{Address, AluOp, Assembler, Condition, Precision, Register, Xmm};
+use base::ItemId;
+use layout::Layouts;
+use limits::{MAX_OFFSET, MAX_TERMS};
+use mir::{Function, TermIndex};
+use object::{Code, Runtime, Symbol};
+use recipes::format::{ARGUMENTS, HEAD, SIZE};
+
+const DESCRIPTOR: Address = Address {
+    base: Rbp,
+    offset: -8,
+};
+
+const RESULT_ADDRESS: Address = Address {
+    base: Rbp,
+    offset: -16,
+};
+
+/// How a word of the direct call is made from the one that the thunk got.
+#[derive(Clone, Copy)]
+pub enum Conversion {
+    Unconverted,
+    FirstWord,
+    SecondWord,
+    /// It goes by address even if this term turns out to be a scalar.
+    SpilledIfScalar(TermIndex),
+}
+
+/// How the direct call's result becomes the thunk's.
+#[derive(Clone, Copy)]
+pub enum Returning {
+    AsItIs,
+    FromFloat,
+    /// It comes by address even if this term turns out to fit seven words.
+    SpilledIfSmall(TermIndex),
+}
+
+/// Gives `None` if the function can be its own thunk, which then has to have the same address.
+pub fn thunk(
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+    scratch: &mut Scratch,
+) -> Result<Option<(Code, bool)>, Refusal>
+    ensures fits { IfOk result λ it. IsThunk it id function.now layouts.now table.now }
+    ensures has_bytes { IfOk result λ thunk. IfSome thunk λ it. 0 < length it.0.bytes }
+{
+    if ways_agree(function, layouts) {
+        return Ok(None);
+    }
+    if !has_few_parameters(function) {
+        return Err(Refusal::LargeFrame);
+    }
+    if let Some(code) = short::thunk(id, function, layouts, scratch) {
+        return Ok(Some((code, false)));
+    }
+
+    // If it does, it needs the function's recipe.
+    let instantiates = must_instantiate(function, layouts);
+    check_slots(function, layouts, table, instantiates)?;
+
+    let code = assemble(id, function, layouts, table, scratch, instantiates)?;
+    Ok(Some((code, instantiates)))
+}
+
+fn check_slots(
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+    instantiates: bool,
+) -> Result<(), Refusal>
+    ensures terms { OnOk result (instantiates ≡ true → HasTerms function.now) }
+    ensures suit { OnOk result (instantiates ≡ true → Suit function.now layouts.now table.now) }
+{
+    if instantiates && !(has_terms(function) && needs::suit(function, layouts, table)) {
+        return Err(Refusal::IllTyped);
+    }
+    Ok(())
+}
+
+/// Whether the frame is within the limit. It has ten words, and four more for each parameter.
+fn has_few_parameters(function: &Function<'_>) -> bool
+    ensures { result ≡ true → HasFewParameters function.now }
+{
+    function.parameters.len() < MAX_OFFSET as usize / 32 - 1
+}
+
+fn has_terms(function: &Function<'_>) -> bool
+    ensures { result ≡ true → HasTerms function.now }
+{
+    function.generics.parameter_count > 0 || function.generics.terms.len() > 0
+}
+
+fn assemble(
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+    scratch: &mut Scratch,
+    instantiates: bool,
+) -> Result<Code, Refusal>
+    requires { HasFewParameters function.now × (instantiates ≡ true → HasTerms function.now) }
+    ensures has_bytes { IfOk result λ it. 0 < length it.bytes }
+    ensures meets {
+        IfOk result λ it. (plan : Plan)
+          → StartsAs plan table.now
+          → MayBuild (plan_of plan function.now layouts.now) instantiates
+          → (instantiates ≡ true → SuitsNeeds (plan_of plan function.now layouts.now))
+          → AreCovered (plan_of plan function.now layouts.now)
+          → Meets it (spec.FullThunk (plan_of plan function.now layouts.now) id instantiates)
+    }
+{
+    let Buffers {
+        mut body,
+        prologue,
+        homes,
+        scopes,
+    } = scratch.take();
+
+    open_frame(&mut body, function);
+    save_words(&mut body, function);
+    find_own_table(&mut body, id, function, table, instantiates)?;
+    save_table(&mut body, function);
+    call_directly(&mut body, id, function, layouts, table)?;
+
+    let Ok(code) = body.finish() else {
+        return Err(Refusal::LargeCode);
+    };
+    scratch.put_back(Buffers {
+        body,
+        prologue,
+        homes,
+        scopes,
+    });
+    Ok(code)
+}
+
+fn frame_word(index: usize) -> Address
+    requires { 8 * index ≤ MAX_OFFSET }
+    ensures { result ≡ spec.frame_word index }
+{
+    at_depth(8 * index as u32)
+}
+
+/// The word that is this far past the arguments'.
+fn own_word(function: &Function<'_>, index: u8) -> Address
+    requires { HasFewParameters function.now }
+    ensures { result ≡ spec.frame_word (length (map ty_of function.now.parameters) + index) }
+{
+    frame_word(count_parameters(function) + index as usize)
+}
+
+fn count_parameters(function: &Function<'_>) -> usize
+    ensures { result ≡ length (map ty_of function.now.parameters) }
+{
+    function.parameters.len()
+}
+
+/// A word that came on the stack stays there.
+fn argument_home(index: usize) -> Address
+    requires { 8 * index ≤ MAX_OFFSET }
+    ensures { result ≡ spec.argument_home index }
+{
+    if index < 6 {
+        return frame_word(3 + index);
+    }
+
+    Address {
+        base: Rbp,
+        offset: (16 + 8 * (index - 6)) as i32,
+    }
+}
+
+fn open_frame(asm: &mut Assembler, function: &Function<'_>)
+    requires { HasFewParameters function.now }
+    ensures appends {
+        Appends asm.old asm.new (OpensFrame (80 + 32 * length (map ty_of function.now.parameters)))
+    }
+    ensures settles { Settles asm.old asm.new }
+{
+    let bottom = frame_word(10 + 4 * count_parameters(function));
+
+    asm.emit(Store(
+        Bits64,
+        Address {
+            base: Rsp,
+            offset: -8,
+        },
+        Rbp,
+    ));
+    asm.emit(Lea(
+        Rbp,
+        Address {
+            base: Rsp,
+            offset: -8,
+        },
+    ));
+    asm.emit(Lea(Rsp, bottom));
+    asm.emit(Alu(AluOp::Cmp, Rsp, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+}
+
+fn save_words(asm: &mut Assembler, function: &Function<'_>)
+    ensures appends {
+        (plan : Plan) → Appends asm.old asm.new (spec.SaveWords (typed plan function.now))
+    }
+    ensures settles { Settles asm.old asm.new }
+{
+    asm.emit(Store(Bits64, DESCRIPTOR, R10));
+    asm.emit(Store(Bits64, RESULT_ADDRESS, R11));
+    save_registers(asm, count_in_registers(function));
+}
+
+fn count_in_registers(function: &Function<'_>) -> u32
+    ensures { result ≡ min (length (map ty_of function.now.parameters)) 6 }
+{
+    let count = count_parameters(function);
+    if count < 6 { count as u32 } else { 6 }
+}
+
+fn save_registers(asm: &mut Assembler, count: u32)
+    requires { count ≤ 6 }
+    ensures appends {
+        Appends asm.old asm.new (
+          ForEach count
+            λ index. StoreWord (spec.frame_word (3 + index)) (convention.word_register index))
+    }
+    ensures settles { Settles asm.old asm.new }
+{
+    for index in 0..count {
+        asm.emit(Store(Bits64, frame_word(3 + index as usize), word_register(index)));
+    }
+}
+
+fn find_own_table(
+    asm: &mut Assembler,
+    id: ItemId,
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    instantiates: bool,
+) -> Result<(), Refusal>
+    requires { instantiates ≡ true → HasTerms function.now }
+    ensures appends {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → MayBuild (typed plan function.now) instantiates
+          → (instantiates ≡ true → SuitsNeeds (typed plan function.now))
+          → Appends asm.old asm.new (spec.FindOwnTable (typed plan function.now) id instantiates))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    if instantiates {
+        return Ok(generic::find_own_table(asm, id, function.generics.parameter_count, table)?);
+    }
+    asm.emit(Mov(Rax, Reg(R10)));
+    Ok(())
+}
+
+fn save_table(asm: &mut Assembler, function: &Function<'_>)
+    requires { HasFewParameters function.now }
+    ensures appends {
+        Appends asm.old asm.new (
+          StoreWord (spec.frame_word (length (map ty_of function.now.parameters) + 3)) Register.Rax)
+    }
+    ensures settles { Settles asm.old asm.new }
+{
+    asm.emit(Store(Bits64, own_word(function, 3), Rax));
+}
+
+fn call_directly(
+    asm: &mut Assembler,
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+) -> Result<(), Refusal>
+    requires { HasFewParameters function.now }
+    ensures returns { OnOk result ((before : Draft) × Appends before asm.new (Is Instruction.Ret)) }
+    ensures code {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → AreCovered (plan_of plan function.now layouts.now)
+          → Appends asm.old asm.new (spec.CallDirectly (plan_of plan function.now layouts.now) id))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    let way = returning(function, layouts);
+
+    forward_all(asm, function, layouts, table)?;
+    asm.emit(Mov(R11, Mem(RESULT_ADDRESS)));
+    place_result(asm, function, table, way)?;
+    asm.emit(Mov(R10, Mem(DESCRIPTOR)));
+    asm.refer(Call, Symbol::Function(id));
+
+    leave(asm, function, way);
+    Ok(())
+}
+
+fn leave(asm: &mut Assembler, function: &Function<'_>, way: Returning)
+    requires { HasFewParameters function.now }
+    ensures returns { (before : Draft) × Appends before asm.new (Is Instruction.Ret) }
+    ensures appends {
+        (plan : Plan)
+        → Appends asm.old asm.new (Leaves (typed plan function.now) (returning_from way))
+    }
+    ensures settles { Settles asm.old asm.new }
+{
+    give_result(asm, function, way);
+    asm.emit(Lea(
+        Rsp,
+        Address {
+            base: Rbp,
+            offset: 8,
+        },
+    ));
+    asm.emit(Mov(
+        Rbp,
+        Mem(Address {
+            base: Rbp,
+            offset: 0,
+        }),
+    ));
+    asm.emit(Ret);
+}
+
+fn forward_all(
+    asm: &mut Assembler,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+) -> Result<(), Refusal>
+    requires { HasFewParameters function.now }
+    ensures appends {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → spec.HaveReprs
+              (plan_of plan function.now layouts.now)
+              (map ty_of function.now.parameters)
+          → Appends asm.old asm.new (
+              spec.ForwardAll
+                (plan_of plan function.now layouts.now)
+                (map ty_of function.now.parameters)
+                0 convention.none_taken))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    let mut slots = Slots::new();
+    let mut index = 0;
+
+    for ty in function.parameters.clone() {
+        let conversion = conversion_of(function, Repr::of(ty, layouts));
+        forward(
+            asm,
+            function,
+            table,
+            &mut slots,
+            index,
+            conversion,
+            Passing::of(Repr::of(ty, layouts)),
+        )?;
+        index += 1;
+    }
+    Ok(())
+}
+
+fn forward(
+    asm: &mut Assembler,
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    slots: &mut Slots,
+    index: usize,
+    conversion: Conversion,
+    passing: Passing,
+) -> Result<(), Refusal>
+    requires {
+        HasFewParameters function.now × (32 * index < MAX_OFFSET) × (slots.old.stack ≤ 2 * index)
+    }
+    ensures stack { OnOk result (slots.new.stack ≤ slots.old.stack + 2) }
+    ensures taken {
+        OnOk result (
+          taken_from slots.new
+          ≡ convention.after_argument (passing_from passing) (taken_from slots.old))
+    }
+    ensures code {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → Appends asm.old asm.new (
+              spec.Forward
+                (typed plan function.now)
+                index
+                (conversion_from conversion)
+                (passing_from passing)
+                (taken_from slots.old)))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    match passing {
+        Passing::Nothing => Ok(()),
+        Passing::ManyWords(_) => Err(Refusal::IllTyped),
+        Passing::TwoWords => {
+            forward_word(
+                asm,
+                function,
+                table,
+                slots,
+                index,
+                Conversion::FirstWord,
+                Passing::Word,
+            )?;
+            forward_word(
+                asm,
+                function,
+                table,
+                slots,
+                index,
+                Conversion::SecondWord,
+                Passing::Word,
+            )?;
+            Ok(())
+        }
+        Passing::Word => forward_word(
+            asm,
+            function,
+            table,
+            slots,
+            index,
+            conversion,
+            Passing::Word,
+        ),
+        Passing::Float => forward_word(
+            asm,
+            function,
+            table,
+            slots,
+            index,
+            conversion,
+            Passing::Float,
+        ),
+        Passing::Address => forward_word(
+            asm,
+            function,
+            table,
+            slots,
+            index,
+            conversion,
+            Passing::Address,
+        ),
+    }
+}
+
+fn forward_word(
+    asm: &mut Assembler,
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    slots: &mut Slots,
+    index: usize,
+    conversion: Conversion,
+    passing: Passing,
+) -> Result<(), Refusal>
+    requires {
+        HasFewParameters function.now
+        × (32 * index < MAX_OFFSET)
+        × (slots.old.stack ≤ 2 * index + 1)
+    }
+    ensures stack { OnOk result (slots.new.stack ≤ slots.old.stack + 1) }
+    ensures taken {
+        OnOk result (
+          taken_from slots.new ≡ convention.take_next (passing_from passing) (taken_from slots.old))
+    }
+    ensures code {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → Appends asm.old asm.new (
+              spec.ForwardWord
+                (typed plan function.now)
+                index
+                (conversion_from conversion)
+                (convention.next_slot (passing_from passing) (taken_from slots.old))))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    let home = argument_home(index);
+
+    asm.emit(Mov(R11, Mem(home)));
+    convert(asm, function, table, home, conversion)?;
+    deliver(asm, slots.next(passing));
+    Ok(())
+}
+
+fn deliver(asm: &mut Assembler, slot: Slot)
+    requires { 8 * stack_place slot < MAX_OFFSET }
+    ensures appends { Appends asm.old asm.new (spec.DeliverR11 (slot_from slot)) }
+    ensures settles { Settles asm.old asm.new }
+{
+    match slot {
+        Slot::Word(index) => asm.emit(Mov(word_register(index), Reg(R11))),
+        Slot::Float(index) => asm.emit(ToXmm(float_register(index), R11)),
+        Slot::Stack(index) => asm.emit(Store(Bits64, stack_slot(Rsp, 0, index), R11)),
+    }
+}
+
+fn convert(
+    asm: &mut Assembler,
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    home: Address,
+    conversion: Conversion,
+) -> Result<(), Refusal>
+    requires { HasFewParameters function.now }
+    ensures appends {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → Appends asm.old asm.new
+              (spec.Convert (typed plan function.now) home (conversion_from conversion)))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    match conversion {
+        Conversion::Unconverted => {}
+        Conversion::FirstWord => asm.emit(Mov(
+            R11,
+            Mem(Address {
+                base: R11,
+                offset: 0,
+            }),
+        )),
+        Conversion::SecondWord => asm.emit(Mov(
+            R11,
+            Mem(Address {
+                base: R11,
+                offset: 8,
+            }),
+        )),
+        Conversion::SpilledIfScalar(term) => spill_if_scalar(asm, function, table, home, term)?,
+    }
+    Ok(())
+}
+
+/// Puts `home` in `r11` if the term is a scalar that fits a word.
+fn spill_if_scalar(
+    asm: &mut Assembler,
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    home: Address,
+    term: TermIndex,
+) -> Result<(), Refusal>
+    requires { HasFewParameters function.now }
+    ensures appends {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → Appends asm.old asm.new
+              (spec.Convert (typed plan function.now) home (spec.spilled_if_scalar term)))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    let word = term_address(function, table, term)?;
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.emit(Mov(Rax, Mem(own_word(function, 3))));
+    asm.emit(Mov(Rax, Mem(word)));
+
+    // Ill-typed MIR may pass a table that has no layout words. A constant table has them.
+    asm.emit(Mov(
+        R10,
+        Mem(Address {
+            base: Rax,
+            offset: HEAD,
+        }),
+    ));
+    asm.emit(Alu(AluOp::Cmp, R10, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_done);
+    generic::skip_unless_scalar(asm, Rax, R10, to_done);
+
+    asm.emit(Mov(
+        R10,
+        Mem(Address {
+            base: Rax,
+            offset: SIZE,
+        }),
+    ));
+    asm.emit(Alu(AluOp::Cmp, R10, Imm(8)));
+    asm.jump(JumpIf(Condition::Above), to_done);
+
+    asm.emit(Lea(R11, home));
+    asm.bind(done);
+    Ok(())
+}
+
+/// A descriptor has its generic arguments before it is started.
+fn term_address(
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    term: TermIndex,
+) -> Result<Address, Refusal>
+    ensures { IfOk result (HoldsTerm function.now table.now term) }
+{
+    if term >= MAX_TERMS {
+        return Err(Refusal::LargeTable);
+    }
+    if term < function.generics.parameter_count {
+        return Ok(argument_word(term));
+    }
+
+    match table.find_term(term) {
+        Some(offset) => Ok(at(Rax, offset)),
+        None => Err(Refusal::IllTyped),
+    }
+}
+
+fn argument_word(index: u32) -> Address
+    requires { index < MAX_TERMS }
+    ensures { result ≡ above Register.Rax (24 + 8 * index) }
+{
+    at(Rax, (ARGUMENTS as u32 + 8 * index) as i32)
+}
+
+fn place_result(
+    asm: &mut Assembler,
+    function: &Function<'_>,
+    table: &recipes::Slots,
+    way: Returning,
+) -> Result<(), Refusal>
+    requires { HasFewParameters function.now }
+    ensures appends {
+        OnOk result (
+          (plan : Plan)
+          → StartsAs plan table.now
+          → Appends asm.old asm.new
+              (spec.PlaceResult (typed plan function.now) (returning_from way)))
+    }
+    ensures settles { OnOk result (Settles asm.old asm.new) }
+{
+    let Returning::SpilledIfSmall(term) = way else {
+        return Ok(());
+    };
+    let word = term_address(function, table, term)?;
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.emit(Mov(Rax, Mem(own_word(function, 3))));
+    asm.emit(Mov(Rax, Mem(word)));
+    asm.emit(Mov(R10, Mem(at(Rax, SIZE))));
+    asm.emit(Alu(AluOp::Cmp, R10, Imm(56)));
+    asm.jump(JumpIf(Condition::Above), to_done);
+
+    asm.emit(Lea(R11, own_word(function, 9)));
+    asm.bind(done);
+    Ok(())
+}
+
+fn give_result(asm: &mut Assembler, function: &Function<'_>, way: Returning)
+    requires { HasFewParameters function.now }
+    ensures appends {
+        (plan : Plan)
+        → Appends asm.old asm.new (spec.GiveResult (typed plan function.now) (returning_from way))
+    }
+    ensures settles { Settles asm.old asm.new }
+{
+    match way {
+        Returning::AsItIs => {}
+        Returning::FromFloat => asm.emit(FromXmm(Precision::Double, Rax, Xmm::Xmm0)),
+        Returning::SpilledIfSmall(_) => load_spilled(asm, count_parameters(function) + 9),
+    }
+}
+
+fn load_spilled(asm: &mut Assembler, lowest: usize)
+    requires { (6 ≤ lowest) × (8 * lowest ≤ MAX_OFFSET) }
+    ensures appends { Appends asm.old asm.new (ForEach 7 (LoadsBack lowest)) }
+    ensures settles { Settles asm.old asm.new }
+{
+    for index in 0..7 {
+        let word = frame_word(lowest - index as usize);
+        asm.emit(Mov(result_register(index), Mem(word)));
+    }
+}

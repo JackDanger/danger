@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of an instruction's parts, laid before `rest`: what `emit` writes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.machine.types use Scale
+from Rattle.parts.types use Operands, Parts, Prefix, Trailer
+from Rattle.x64.types use Mem-Type as Mem, Rm
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Integers use extent
+from RattleLemmas.Widths use of_bool, of_ℤ, w32
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌∷◌
+
+unfoldable pub little : ℕ → ℕ → List ℕ → List ℕ
+little zero v rest = rest
+little (suc n) v rest = v % 256 ∷ little n (v / 256) rest
+
+abbrev pub fields : ℕ → ℕ → ℕ → ℕ
+fields top middle low = top * 64 + middle % 8 * 8 + low % 8
+
+-- the numbers whose high bits REX.R, REX.X and REX.B hold
+abbrev pub mem_numbers : ℕ → Mem → ℕ × ℕ × ℕ
+mem_numbers r (Mem.Base b d) = (r, 0, b.n)
+mem_numbers r (Mem.Indexed b i k d) = (r, i.n, b.n)
+mem_numbers r (Mem.Scaled i k d) = (r, i.n, 0)
+
+abbrev pub rm_numbers : ℕ → Rm → ℕ × ℕ × ℕ
+rm_numbers r (Rm.Reg q) = (r, 0, q.n)
+rm_numbers r (Rm.Mem m) = mem_numbers r m
+
+abbrev pub numbers : Operands → ℕ × ℕ × ℕ
+numbers Operands.None = (0, 0, 0)
+numbers (Operands.InOpcode r) = (0, 0, r)
+numbers (Operands.ModRm r p) = rm_numbers r p
+numbers (Operands.Rip r) = (r, 0, 0)
+numbers Operands.Missing = (0, 0, 0)
+numbers Operands.VexAlone = (0, 0, 0)
+numbers (Operands.Vex r s l p) = rm_numbers r p
+
+abbrev pub high_bits : ℕ × ℕ × ℕ → ℕ
+high_bits n = n.0 / 8 * 4 + n.1 / 8 * 2 + n.2 / 8
+
+abbrev pub rex_bits : Bool → ℕ × ℕ × ℕ → ℕ
+rex_bits wide n = of_bool wide * 8 + high_bits n
+
+abbrev pub has_rex : Bool → Bool → ℕ × ℕ × ℕ → Bool
+has_rex bytes wide n = bytes || ltb 0 (rex_bits wide n)
+
+abbrev pub lay_prefix : Prefix → List ℕ → List ℕ
+lay_prefix Prefix.Bare rest = rest
+lay_prefix Prefix.P66 rest = 0x66 ∷ rest
+lay_prefix Prefix.PF2 rest = 0xf2 ∷ rest
+lay_prefix Prefix.PF3 rest = 0xf3 ∷ rest
+lay_prefix Prefix.Lock rest = 0xf0 ∷ rest
+lay_prefix Prefix.ShortLock rest = 0xf0 ∷ 0x66 ∷ rest
+
+abbrev pub optionally : Bool → ℕ → List ℕ → List ℕ
+optionally true b rest = b ∷ rest
+optionally false b rest = rest
+
+abbrev pub opcode_of : ℕ → Operands → ℕ
+opcode_of o Operands.None = o
+opcode_of o (Operands.InOpcode r) = o + r % 8
+opcode_of o (Operands.ModRm r p) = o
+opcode_of o (Operands.Rip r) = o
+opcode_of o Operands.Missing = o
+opcode_of o Operands.VexAlone = o
+opcode_of o (Operands.Vex r s l p) = o
+
+unfoldable pub lay_head : Prefix → Bool → Bool → ℕ × ℕ × ℕ → ℕ → List ℕ → List ℕ
+lay_head prefix bytes wide n o rest = lay_prefix prefix (
+    optionally (has_rex bytes wide n) (0x40 + rex_bits wide n)
+      (optionally (ltb 255 o) 0x0f (optionally (ltb 0x0fff o) (o / 256) (o % 256 ∷ rest))))
+
+-- the two bits by which VEX names a prefix
+abbrev pub prefix_bits : Prefix → ℕ
+prefix_bits Prefix.Bare = 0
+prefix_bits Prefix.P66 = 1
+prefix_bits Prefix.PF3 = 2
+prefix_bits Prefix.PF2 = 3
+prefix_bits Prefix.Lock = 0
+prefix_bits Prefix.ShortLock = 1
+
+-- whether VEX fits in two bytes: X and B are clear, and so is W, and the map is 1
+abbrev pub is_short_vex : Bool → ℕ × ℕ × ℕ → ℕ → Bool
+is_short_vex wide n o = eqb (o / 256 % 32) 1 && eqb ((7 - high_bits n) % 4) 3 && not wide
+
+-- VEX and the opcode. R, X, B and the second register are inverted, and the opcode's high byte holds the map.
+unfoldable pub lay_vex : Prefix → Bool → ℕ × ℕ × ℕ → ℕ → Bool → ℕ → List ℕ → List ℕ
+lay_vex prefix wide n second long o rest =
+    cond (is_short_vex wide n o)
+      (0xc5
+        ∷ ((7 - high_bits n) / 4 * 128 + (15 - second) * 8 + of_bool long * 4 + prefix_bits prefix)
+        ∷ o % 256
+        ∷ rest)
+      (0xc4
+        ∷ ((7 - high_bits n) * 32 + o / 256 % 32)
+        ∷ (of_bool wide * 128 + (15 - second) * 8 + of_bool long * 4 + prefix_bits prefix)
+        ∷ o % 256
+        ∷ rest)
+
+-- all that stands before ModRM
+abbrev pub lay_start : Prefix → Bool → Bool → Operands → ℕ → List ℕ → List ℕ
+lay_start prefix bytes wide Operands.None o rest =
+    lay_head prefix bytes wide (numbers Operands.None) (opcode_of o Operands.None) rest
+lay_start prefix bytes wide (Operands.InOpcode r) o rest =
+    lay_head prefix bytes wide (numbers (Operands.InOpcode r)) (opcode_of o (Operands.InOpcode r))
+      rest
+lay_start prefix bytes wide (Operands.ModRm r p) o rest =
+    lay_head prefix bytes wide (numbers (Operands.ModRm r p)) (opcode_of o (Operands.ModRm r p))
+      rest
+lay_start prefix bytes wide (Operands.Rip r) o rest =
+    lay_head prefix bytes wide (numbers (Operands.Rip r)) (opcode_of o (Operands.Rip r)) rest
+lay_start prefix bytes wide Operands.Missing o rest =
+    lay_head prefix bytes wide (numbers Operands.Missing) (opcode_of o Operands.Missing) rest
+lay_start prefix bytes wide (Operands.Vex r s l p) o rest =
+    lay_vex prefix wide (rm_numbers r p) s l o rest
+lay_start prefix bytes wide Operands.VexAlone o rest =
+    lay_vex prefix wide (numbers Operands.VexAlone) 0 false o rest
+
+abbrev pub is_zero : ℤ → Bool
+is_zero (pos n) = eqb n 0
+is_zero (negsuc n) = false
+
+abbrev pub fits8 : ℤ → Bool
+fits8 z = ltb (extent z) 128
+
+abbrev pub mode_of : ℕ → ℤ → ℕ
+mode_of base d = cond (is_zero d && not (eqb (base % 8) 5)) 0 (cond (fits8 d) 1 2)
+
+unfoldable pub lay_disp : ℕ → ℤ → List ℕ → List ℕ
+lay_disp zero d rest = rest
+lay_disp (suc zero) d rest = little 1 (of_ℤ w32 d) rest
+lay_disp (suc (suc m)) d rest = little 4 (of_ℤ w32 d) rest
+
+abbrev pub scale_bits : Scale → ℕ
+scale_bits Scale.X1 = 0
+scale_bits Scale.X2 = 1
+scale_bits Scale.X4 = 2
+scale_bits Scale.X8 = 3
+
+abbrev pub lay_mem : ℕ → Mem → List ℕ → List ℕ
+lay_mem r (Mem.Base b d) rest =
+    fields (mode_of b.n d) r b.n
+    ∷ optionally (eqb (b.n % 8) 4) (fields 0 4 b.n) (lay_disp (mode_of b.n d) d rest)
+lay_mem r (Mem.Indexed b i k d) rest =
+    fields (mode_of b.n d) r 4 ∷ fields (scale_bits k) i.n b.n ∷ lay_disp (mode_of b.n d) d rest
+lay_mem r (Mem.Scaled i k d) rest = fields 0 r 4 ∷ fields (scale_bits k) i.n 5 ∷ lay_disp 2 d rest
+
+unfoldable pub lay_rm : ℕ → Rm → List ℕ → List ℕ
+lay_rm r (Rm.Reg q) rest = fields 3 r q.n ∷ rest
+lay_rm r (Rm.Mem m) rest = lay_mem r m rest
+
+abbrev pub lay_operands : Operands → List ℕ → List ℕ
+lay_operands Operands.None rest = rest
+lay_operands (Operands.InOpcode r) rest = rest
+lay_operands (Operands.ModRm r p) rest = lay_rm r p rest
+lay_operands (Operands.Rip r) rest = fields 0 r 5 ∷ rest
+lay_operands Operands.Missing rest = rest
+lay_operands Operands.VexAlone rest = rest
+lay_operands (Operands.Vex r s l p) rest = lay_rm r p rest
+
+abbrev pub lay_tail : Trailer → List ℕ → List ℕ
+lay_tail Trailer.None rest = rest
+lay_tail (Trailer.One v) rest = v ∷ rest
+lay_tail (Trailer.Two v) rest = little 2 v rest
+lay_tail (Trailer.Four v) rest = little 4 v rest
+lay_tail (Trailer.Eight v) rest = little 8 v rest
+
+abbrev pub lay : Parts → List ℕ → List ℕ
+lay p rest =
+    lay_start p.prefix p.force_rex p.rex_w p.operands p.opcode
+      (lay_operands p.operands (lay_tail p.tail rest))
+
+-- eight bytes of constant follow no ModRM byte
+abbrev pub short_after : Operands → Trailer → Bool
+short_after ops Trailer.None = true
+short_after ops (Trailer.One v) = true
+short_after ops (Trailer.Two v) = true
+short_after ops (Trailer.Four v) = true
+short_after Operands.None (Trailer.Eight v) = true
+short_after (Operands.InOpcode r) (Trailer.Eight v) = true
+short_after (Operands.ModRm r q) (Trailer.Eight v) = false
+short_after (Operands.Rip r) (Trailer.Eight v) = true
+short_after Operands.Missing (Trailer.Eight v) = true
+short_after Operands.VexAlone (Trailer.Eight v) = true
+short_after (Operands.Vex r s l q) (Trailer.Eight v) = false
+
+abbrev pub no_tail : Trailer → Bool
+no_tail Trailer.None = true
+no_tail t = false
+
+-- and no constant follows the prefix of two bytes
+abbrev pub short : Prefix → Operands → Trailer → Bool
+short Prefix.ShortLock ops t = no_tail t
+short p ops t = short_after ops t
+
+-- a register in the opcode stays in its last byte
+abbrev pub roomy : ℕ → Operands → Bool
+roomy o Operands.None = true
+roomy o (Operands.InOpcode r) = ltb (o % 256 + 7) 256
+roomy o (Operands.ModRm r p) = true
+roomy o (Operands.Rip r) = true
+roomy o Operands.Missing = true
+roomy o Operands.VexAlone = true
+roomy o (Operands.Vex r s l p) = true

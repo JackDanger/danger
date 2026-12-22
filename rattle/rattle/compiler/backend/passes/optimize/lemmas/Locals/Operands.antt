@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A mapping that keeps types and terms only replaces operands.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use on_operands
+from Rattle.mir_optimizer.specs.Traversal.Writing use new_cond, new_switch
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, GenericArg, Intrinsic, Operand, Place, Rvalue, Statement, arm,
+    bit_cast, cast, deref, known, otherwise, rounding_cast, saturating_cast, skip, switch,
+    truncating_cast, ◌⨾◌
+from RattleMirOptimizer.Copying use are_empty, is_skip
+from RattleMirOptimizer.Matching use
+    Pairs, SameArgument, SameCallee, SameIntrinsic, SamePlace, SameRvalue, next_pair, no_pairs,
+    same_address_of, same_align_from, same_align_of, same_atomic_load, same_atomic_store,
+    same_binary, same_bit_cast, same_black_box, same_c_function_pointer, same_cast,
+    same_choose_bits, same_compare_exchange, same_const_value, same_construct, same_deref,
+    same_element, same_extract, same_fetch, same_field, same_function, same_function_pointer,
+    same_further, same_indirect, same_indirect_c, same_intrinsic, same_is_same, same_known,
+    same_load, same_method, same_mul_add, same_operand, same_part, same_repeat, same_rounding_cast,
+    same_saturating_cast, same_select, same_size_from, same_size_of, same_static_pointer, same_swap,
+    same_table, same_table_pointer, same_thread_local_pointer, same_transmute, same_truncating_cast,
+    same_unaligned, same_unary, same_variant_at, same_variant_of, same_wide, untyped
+from RattleMirOptimizer.Operands use
+    ArgumentBy, CalleeBy, EachBy, IsCond, IsSwitch, PlaceBy, RvalueBy, arm_for, both_empty,
+    both_next, empty_cond, empty_switch, in_address_of, in_align_from, in_align_of, in_binary,
+    in_bit_cast, in_c_function_pointer, in_cast, in_choose_bits, in_const_value, in_construct,
+    in_deref, in_element, in_extract, in_field, in_function, in_function_pointer, in_further,
+    in_indirect, in_indirect_c, in_intrinsic, in_is_same, in_known, in_load, in_method, in_mul_add,
+    in_operand, in_part, in_rounding_cast, in_saturating_cast, in_size_from, in_size_of,
+    in_static_pointer, in_table, in_table_pointer, in_thread_local_pointer, in_truncating_cast,
+    in_unaligned, in_unary, in_variant_at, in_variant_of, written_cond, written_switch
+from RattleMirOptimizer.Proofs.Locals.Numbers use and_true
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst₂, ◌∙◌, ◌≡◌
+
+pub each_of_pairs : {A : Type 0} {P Q : A → A → Type 0}
+    → ((a b : A) → P a b → Q a b)
+    → {old new : List A} → Pairs P old new
+    → EachBy Q old new
+each_of_pairs _ no_pairs = both_empty
+each_of_pairs each (next_pair first rest) = both_next (each _ _ first) (each_of_pairs each rest)
+
+pub each_with_last : {A B : Type 0} {R : A → B → Type 0} (a : A) (b : B)
+    → R a b
+    → {old : List A} {new : List B} → EachBy R old new
+    → EachBy R (old ++ [ a ]) (new ++ [ b ])
+each_with_last a b last both_empty = both_next last both_empty
+each_with_last a b last (both_next first rest) = both_next first (each_with_last a b last rest)
+
+mod _ (P R : Operand → Operand → Type 0) (to : (a b : Operand) → P a b → R a b) where
+  pub operands_by : {old new : List Operand} → Pairs P old new → EachBy R old new
+  operands_by = each_of_pairs to
+
+  pub place_by : {p q : Place} → SamePlace (on_operands P) p q → PlaceBy R p q
+  place_by (same_deref {a} {b} {s} r ty) =
+      subst (λ it. PlaceBy R (deref a s) (deref b it)) ty (in_deref s (to _ _ r))
+  place_by (same_field inner) = in_field _ _ (place_by inner)
+  place_by (same_element inner r) = in_element (place_by inner) (to _ _ r)
+  place_by (same_further inner r) = in_further (place_by inner) (to _ _ r)
+  place_by (same_unaligned inner) = in_unaligned (place_by inner)
+
+  argument_by : (a b : GenericArg) → SameArgument (on_operands P) a b → ArgumentBy R a b
+  argument_by _ _ (same_known {i} term) =
+      subst (λ it. ArgumentBy R (known i) (known it)) term (in_known i)
+  argument_by _ _ (same_table r) = in_table (to _ _ r)
+  argument_by _ _ (same_part r) = in_part _ (to _ _ r)
+
+  pub callee_by : {f g : FunctionRef} → SameCallee (on_operands P) f g → CalleeBy R f g
+  callee_by (same_function each) = in_function _ (each_of_pairs argument_by each)
+  callee_by (same_method witness each) =
+      in_method _ _ (argument_by _ _ witness) (each_of_pairs argument_by each)
+  callee_by (same_indirect r) = in_indirect (to _ _ r)
+  callee_by (same_indirect_c r) = in_indirect_c (to _ _ r)
+
+  same_name : {old new : Intrinsic} → SameIntrinsic (on_operands P) old new → old ≡ new
+  same_name (untyped _) = refl
+  same_name (same_wide ty) = cc only ty
+  same_name (same_select ty) = cc only ty
+  same_name (same_repeat ty) = cc only ty
+  same_name (same_black_box ty) = cc only ty
+  same_name (same_atomic_load ty) = cc only ty
+  same_name (same_atomic_store ty) = cc only ty
+  same_name (same_swap ty) = cc only ty
+  same_name (same_compare_exchange ty) = cc only ty
+  same_name (same_fetch ty) = cc only ty
+  same_name (same_transmute first second) = cc only (first, second)
+
+  pub rvalue_by : {e f : Rvalue} → SameRvalue (on_operands P) e f → RvalueBy R e f
+  rvalue_by (same_operand r) = in_operand (to _ _ r)
+  rvalue_by (same_unary ty r) = rw ty (in_unary _ _ (to _ _ r))
+  rvalue_by (same_binary ty r r') = rw ty (in_binary _ _ (to _ _ r) (to _ _ r'))
+  rvalue_by (same_mul_add ty r r' r'') = rw ty (in_mul_add _ _ (to _ _ r) (to _ _ r') (to _ _ r''))
+  rvalue_by (same_cast {s} {s'} {a} {b} first second r) =
+      subst₂ (λ u v. RvalueBy R (cast s s' a) (cast u v b)) first second (in_cast s s' (to _ _ r))
+  rvalue_by (same_truncating_cast {s} {s'} {a} {b} first second r) =
+      subst₂ (λ u v. RvalueBy R (truncating_cast s s' a) (truncating_cast u v b)) first second
+        (in_truncating_cast s s' (to _ _ r))
+  rvalue_by (same_saturating_cast {s} {s'} {a} {b} first second r) =
+      subst₂ (λ u v. RvalueBy R (saturating_cast s s' a) (saturating_cast u v b)) first second
+        (in_saturating_cast s s' (to _ _ r))
+  rvalue_by (same_bit_cast {s} {s'} {a} {b} first second r) =
+      subst₂ (λ u v. RvalueBy R (bit_cast s s' a) (bit_cast u v b)) first second
+        (in_bit_cast s s' (to _ _ r))
+  rvalue_by (same_rounding_cast {mode} {s} {s'} {a} {b} first second r) =
+      subst₂ (λ u v. RvalueBy R (rounding_cast mode s s' a) (rounding_cast mode u v b)) first second
+        (in_rounding_cast mode s s' (to _ _ r))
+  rvalue_by (same_choose_bits r) = in_choose_bits _ (to _ _ r)
+  rvalue_by (same_construct ty each) = rw ty (in_construct _ _ (operands_by each))
+  rvalue_by (same_extract r) = in_extract _ _ (to _ _ r)
+  rvalue_by (same_variant_of r) = in_variant_of (to _ _ r)
+  rvalue_by (same_load place) = in_load (place_by place)
+  rvalue_by (same_address_of place) = in_address_of (place_by place)
+  rvalue_by (same_variant_at place) = in_variant_at (place_by place)
+  rvalue_by (same_size_of it) = rw it (in_size_of _)
+  rvalue_by (same_align_of it) = rw it (in_align_of _)
+  rvalue_by (same_const_value it) = rw it (in_const_value _)
+  rvalue_by (same_table_pointer it) = rw it (in_table_pointer _)
+  rvalue_by (same_size_from it) = in_size_from (argument_by _ _ it)
+  rvalue_by (same_align_from it) = in_align_from (argument_by _ _ it)
+  rvalue_by (same_is_same first second) =
+      in_is_same (argument_by _ _ first) (argument_by _ _ second)
+  rvalue_by (same_function_pointer callee) = in_function_pointer (callee_by callee)
+  rvalue_by same_c_function_pointer = in_c_function_pointer _
+  rvalue_by same_static_pointer = in_static_pointer _
+  rvalue_by same_thread_local_pointer = in_thread_local_pointer _
+  rvalue_by (same_intrinsic name each) = rw (same_name name) (in_intrinsic _ (operands_by each))
+
+is_skip_lem : (body : Body) → is_skip body ≡ true → body ≡ skip
+is_skip_lem skip _ = refl
+is_skip_lem (_ ⨾ _) h = absurd (std.Bool.false≢true h)
+
+pub new_cond_lem : (test : Operand) (on_true on_false : Body)
+    → IsCond test on_true on_false (new_cond test on_true on_false)
+new_cond_lem _ skip skip = empty_cond refl refl
+new_cond_lem _ _ _ = written_cond
+
+are_empty_lem : (bits : ℕ) (arms : Arms) → are_empty arms ≡ true → arm_for arms bits ≡ skip
+are_empty_lem _ (otherwise body) h = is_skip_lem body h
+are_empty_lem bits (arm _ body rest) h =
+    let both = and_true (is_skip body) (are_empty rest) h in
+    grind_qf only (is_skip_lem body both.0, are_empty_lem bits rest both.1)
+
+pub new_switch_lem : (test : Operand) (arms : Arms) → IsSwitch test arms (new_switch test arms)
+new_switch_lem test arms = by_cases (are_empty arms) refl
+  where
+    by_cases : (it : Bool)
+        → are_empty arms ≡ it
+        → IsSwitch test arms (cond it skip (switch test arms ⨾ skip))
+    by_cases true h = empty_switch λ bits. are_empty_lem bits arms h
+    by_cases false _ = written_switch
+
+pub append_twice : (a b c : Body) → append (append a b) c ≡ append a (append b c)
+append_twice skip _ _ = refl
+append_twice (first ⨾ rest) b c = ap (λ (it : Body). first ⨾ it) (append_twice rest b c)

@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `from_array`, `to_array` and `reinterpret` keep the bytes, at any type.
+
+from Prim.Native.Nat use ℕ
+from Rattle.o3_lanes.specs.Bytes use KeepsBytes
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use
+    below_itself, encoded_as_image, image_has_bytes, image_of_decoded, image_size
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use
+    holds_of_image, image_of_holds, image_of_typed, unless_none, when_true
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Reading.Vectors use CanFollow, CanOperate
+from Rattle.x64_refinement.specs.Convention use Holds
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    array_of_vector, array_size, vector_layout, vector_of_array
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use as_vector, just
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Copying use ignores_nans
+from RattleLanguage.Proofs.Information use BytesBelow
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Ty
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleLanguage.Value use Value, Values, aggregate, has_nan
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.Option use some, some-injective
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) (image : Bytes) where
+  abbrev IsAt : Encoding
+  IsAt it place = it ≡ image place
+
+  same_bytes : (old new : Value)
+      → IsImage declarations old image
+      → Holds declarations IsAt new (λ place. place)
+      → (other : Bytes) × IsImage declarations new other
+        × BytesBelow (value_size declarations new) other image
+  same_bytes _ new it holds =
+      let is_image = image_of_holds holds in
+      (holds.bytes, is_image,
+        λ i inside.
+          rw (holds.each i (omega only (inside, image_size declarations is_image)))
+            (below_itself _ (image_has_bytes declarations it i)))
+
+either_choice :
+    (declarations : Declarations) (ty : Concrete) (layout : Layout) (value : Value) (nans : ℕ)
+    (is_open : Bool)
+    → layout_of declarations ty ≡ some layout
+    → has_nan value ≡ is_open
+    → layout.encode (cond is_open nans 0) value ≡ layout.encode nans value
+either_choice _ _ _ _ _ true _ _ = refl
+either_choice declarations ty layout value nans false found has_none =
+    ignores_nans declarations ty layout found 0 nans value has_none
+
+mod _ (context : Context) (destination : Ty) (image : Bytes) where
+  abbrev declarations : Declarations
+  declarations = context.declarations
+
+  as_a_vector : (lane : Concrete) (count variant : ℕ) (values : Values)
+      → IsImage declarations (aggregate (array_of lane count) variant values) image
+      → KeepsBytes context destination
+          (aggregate (array_of lane count) variant values)
+          image
+          (aggregate (simd_of lane count) 0 values)
+  as_a_vector lane count variant values it typed =
+      let (_, made, _, _, _) = image_of_typed context _ destination typed in
+      let (_, _, same, laid_out) =
+        vector_layout declarations lane count made.layout made.has_layout in
+      let Goal = λ (own : Concrete).
+        IsImage declarations (aggregate (array_of own count) variant values) image
+        → (value_size declarations (aggregate (simd_of own count) 0 values)
+            ≡ value_size declarations (aggregate (array_of own count) variant values))
+          × ((other : Bytes) × IsImage declarations (aggregate (simd_of own count) 0 values) other
+              × BytesBelow (value_size declarations (aggregate (simd_of own count) 0 values)) other
+                  image) in
+      subst⁻¹ Goal same
+        (λ array. (sym (array_size laid_out array.layout array.has_layout),
+          same_bytes declarations image _ _ array
+            (vector_of_array laid_out variant values _ (holds_of_image array λ _ _. refl))))
+        it
+
+  as_an_array : (lane : Concrete) (count variant : ℕ) (values : Values)
+      → IsImage declarations (aggregate (simd_of lane count) variant values) image
+      → KeepsBytes context destination
+          (aggregate (simd_of lane count) variant values)
+          image
+          (aggregate (array_of lane count) 0 values)
+  as_an_array lane count variant values it typed =
+      let (bytes, made, _, _, _) = image_of_typed context _ destination typed in
+      let (_, _, same, laid_out) = vector_layout declarations lane count it.layout it.has_layout in
+      let Goal = λ (own : Concrete).
+        IsImage declarations (aggregate (simd_of own count) variant values) image
+        → IsImage declarations (aggregate (array_of own count) 0 values) bytes
+        → (value_size declarations (aggregate (array_of own count) 0 values)
+            ≡ value_size declarations (aggregate (simd_of own count) variant values))
+          × ((other : Bytes) × IsImage declarations (aggregate (array_of own count) 0 values) other
+              × BytesBelow (value_size declarations (aggregate (array_of own count) 0 values)) other
+                  image) in
+      subst⁻¹ Goal same
+        (λ vector array. (array_size laid_out array.layout array.has_layout,
+          same_bytes declarations image _ _ vector (
+            array_of_vector laid_out variant values _ array.layout array.has_layout
+              (holds_of_image vector λ _ _. refl))))
+        it made
+
+  mod _ (locals : Locals) (source : Operand) where
+    abbrev Keeps : Value → Mir.VectorOp → Type 0
+    Keeps value = CanOperate context locals (KeepsBytes context destination value image) destination
+
+    pub from_array_keeps_bytes : (value : Value)
+        → read context locals source ≡ some value
+        → IsImage declarations value image
+        → Keeps value (Mir.from_array source)
+    from_array_keeps_bytes (aggregate (array_of lane count) variant values) found it =
+        (0, rw found (as_a_vector lane count variant values it))
+    from_array_keeps_bytes _ found _ = (0, rw found tt)
+
+    pub to_array_keeps_bytes : (value : Value)
+        → read context locals source ≡ some value
+        → IsImage declarations value image
+        → Keeps value (Mir.to_array source)
+    to_array_keeps_bytes (aggregate (simd_of lane count) variant values) found it =
+        (0, rw found (as_an_array lane count variant values it))
+    to_array_keeps_bytes _ found _ = (0, rw found tt)
+
+    pub reinterpret_keeps_bytes : (value : Value)
+        → read context locals source ≡ some value
+        → IsImage declarations value image
+        → Keeps value (Mir.reinterpret source)
+    reinterpret_keeps_bytes value found it =
+        let Follows = CanFollow (KeepsBytes context destination value image) in
+        let nans = cond (has_nan value) it.nans 0 in
+        (it.nans,
+          rw found (
+            unless_none Follows tt (as_vector value) _ λ vector _.
+              let from = Mir.simd vector.lane_type (length vector.values) in
+              unless_none Follows tt (type_layout context from) _ λ old has_old.
+                unless_none Follows tt (type_layout context destination) _ λ new has_new.
+                  unless_none Follows tt (bind (old.encode nans value) new.decode) _ λ result made.
+                    when_true Follows tt _ (just result) λ same_size _.
+                      let (old_type, _, old_layout) =
+                        bind_found (concrete context from) _ has_old in
+                      let (new_type, _, new_layout) =
+                        bind_found (concrete context destination) _ has_new in
+                      let (bytes, encodes, decodes) =
+                        bind_found (old.encode nans value) new.decode made in
+                      let (is_image, old_size) =
+                        encoded_as_image declarations old_type old old_layout value nans image it
+                          (rw encodes) in
+                      let same : bytes ≡ image = some-injective _ _ (
+                        sym encodes
+                        ∙ either_choice declarations old_type old value it.nans _ old_layout refl
+                        ∙ is_image) in
+                      let (other, has_other, new_size, below) =
+                        image_of_decoded declarations new_type new new_layout result bytes
+                          (λ i _. rw same (image_has_bytes declarations it i)) decodes in
+                      (grind_qf only (same_size, old_size, new_size), (other, has_other,
+                        rw (new_size, ← same) below))))

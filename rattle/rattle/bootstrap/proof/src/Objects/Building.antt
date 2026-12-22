@@ -1,0 +1,595 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copying values, and putting them together.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, type_of, type_size
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, size_of_layout, value_size
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLanguage.Layout use Layout, if_small, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape
+from RattleLanguage.Options use bind, is_some, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, array_of
+from RattleLanguage.Value use Provenance, Value, aggregate, to_values
+from RattleMemory.Memory use Memory
+from RattleMini.Objects use
+    Object, build, field, fill_array, move, object, set_tag, size, write_fields
+from RattleMini.Words use Command, Word, copy, skip, spread, ◌⨾◌
+from RattleMiniProof.Encodings.Laws use
+    element_at, field_avoids_tag, field_fits, field_has_layout, fields_are_apart, holds_of_fields,
+    tag_is_inside
+from RattleMiniProof.Encodings.Parts use the_value
+from RattleMiniProof.Encodings.Shapes use field_at, tag_bytes, tag_for
+from RattleMiniProof.Machine.Meaning use AllIn, CanRun, after, written
+from RattleMiniProof.Machine.Scene use CanRunIn, Is, Scene, after_in
+from RattleMiniProof.Objects.Addresses use field_found, plus_is
+from RattleMiniProof.Objects.Claims use
+    Always, CanWrite, Changes, IsOf, SameOutside, Writes, with_bytes
+from RattleMiniProof.Objects.Layouts use has_size as size_of_laid_out, is_type_size, size_found
+from RattleMiniProof.Objects.Tagging use array_has_no_tag, set_tag_tags
+from RattleMiniProof.Objects.Typing use field_is_of, size_of_value
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt, mul-add-mod_self_right, mul-div_right, mul-le-mul_right
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (to room : ℕ) (new old : ℕ → ℕ) where
+  written_inside : (i : ℕ) → i < room → written to room new old (to + i) ≡ new i
+  written_inside i inside =
+      let is_in : in_range (range to room) (to + i) ≡ true = grind_qf only inside in
+      rw is_in (ap new omega)
+
+  written_outside : SameOutside to room (written to room new old) old
+  written_outside address outside =
+      let is_out : in_range (range to room) address ≡ false = grind_qf only outside in rw is_out
+
+  written_are_bytes :
+      ((i : ℕ) → new i < 256) → ((a : ℕ) → old a < 256) → (a : ℕ) → written to room new old a < 256
+  written_are_bytes new_bytes old_bytes a =
+      by_test (in_range (range to room) a) (λ is_in. rw is_in (new_bytes (a - to)))
+        λ is_out. rw is_out (old_bytes a)
+
+pub copy_copies : (scene : Scene) (to from : Word) (target source room : ℕ)
+    → Is scene to target
+    → Is scene from source
+    → AllIn scene.rights.may_write target room
+    → AllIn scene.rights.may_read source room
+    → (target ≡ source) ⊎ (target + room ≤ source) ⊎ (source + room ≤ target)
+    → Changes scene (copy room to from) target room
+      × ((i : ℕ)
+          → i < room
+          → after_in scene (copy room to from) (target + i) ≡ scene.bytes (source + i))
+unfolding CanRun after
+copy_copies scene to from target source room is_to is_from may_write may_read apart =
+    let new = λ (i : ℕ). scene.bytes (source + i) in
+    let is_after : after_in scene (copy room to from) ≡ written target room new scene.bytes = λ j.
+      written (is_to.has_value j) room (λ i. scene.bytes (is_from.has_value j + i)) scene.bytes in
+    (record {
+      can_run = (is_to.can_compute, is_from.can_compute, rw is_to.has_value may_write,
+          rw is_from.has_value may_read, rw (is_to.has_value, is_from.has_value) apart);
+      only = λ address outside.
+          (λ j. is_after j address) ∙ written_outside target room new scene.bytes address outside;
+      are_bytes = λ address.
+          subst⁻¹ (λ (bytes : ℕ → ℕ). bytes address < 256) is_after
+            (written_are_bytes target room new scene.bytes (λ i. scene.are_bytes (source + i))
+              scene.are_bytes address);
+    },
+      λ i inside.
+        (λ j. is_after j (target + i)) ∙ written_inside target room new scene.bytes i inside)
+
+mod _ (declarations : Declarations) where
+  pub move_found : (to from : Object) (command : Command)
+      → move declarations to from ≡ some command
+      → (room : ℕ) × (size declarations to.type ≡ some room)
+        × (command ≡ copy room to.address from.address)
+  unfolding move
+  move_found to from _ found =
+      let (room, has_room, same) = bind_found (size declarations to.type) _ found in
+      (room, has_room, cc only same)
+
+  pub move_writes :
+      (Stands : Encoding) (scene : Scene) (to from : Object) (command : Command)
+      (target source room : ℕ) (value : Value)
+      → move declarations to from ≡ some command
+      → size declarations to.type ≡ some room
+      → IsOf declarations value to.type
+      → Is scene to.address target
+      → Is scene from.address source
+      → AllIn scene.rights.may_write target room
+      → AllIn scene.rights.may_read source room
+      → (target ≡ source) ⊎ (target + room ≤ source) ⊎ (source + room ≤ target)
+      → Holds declarations Stands value (bytes_from source scene.bytes)
+      → Writes declarations Stands scene command target room value
+  move_writes Stands scene to from command target source room value found has_room is_typed is_to
+        is_from may_write may_read apart holds =
+      let (own, has_own, same) = move_found to from command found in
+      let is_copy : command ≡ copy room to.address from.address =
+        same ∙ ap (λ n. copy n to.address from.address) (cc only (has_own, has_room)) in
+      let (changes, copies) =
+        copy_copies scene to.address from.address target source room is_to is_from may_write
+          may_read apart in
+      let is_sized = size_of_value declarations value to.type room is_typed has_room in
+      subst⁻¹ (λ it. Writes declarations Stands scene it target room value) is_copy
+        (record {
+          changes = changes;
+          holds = holds_moves _ holds λ i inside. copies i (omega only (inside, is_sized));
+        })
+
+abbrev pub EachWrites : (Claim : (Object → Option Command) → Value → Type 0)
+    → List (Object → Option Command)
+    → List Value
+    → Type 0
+EachWrites _ [] [] = Unit
+EachWrites Claim (write ∷ writers) (value ∷ values) =
+    Claim write value × EachWrites Claim writers values
+EachWrites _ _ _ = ⊥
+
+by_option :
+    {A Goal : Type 0} (it : Option A) → (it ≡ none → Goal) → ((a : A) → it ≡ some a → Goal) → Goal
+by_option none otherwise _ = otherwise refl
+by_option (some a) _ found = found a refl
+
+outside_other : (a a_size b b_size i : ℕ)
+    → overlap (range a a_size) (range b b_size) ≡ false
+    → i < a_size
+    → (a + i < b) ⊎ (b + b_size ≤ a + i)
+outside_other _ _ _ _ _ apart inside = grind_qf only (apart, inside)
+
+in_repeat : (count index : ℕ) (a b : Value)
+    → get_elem? (repeat count a) index ≡ some b
+    → (a ≡ b) × (index < count)
+in_repeat zero _ _ _ found = absurd (cc only found)
+in_repeat (suc _) zero _ _ found = (cc only found, omega only)
+in_repeat (suc count) (suc index) a b found =
+    let (same, is_inside) = in_repeat count index a b found in (same, omega only is_inside)
+
+in_array : (count index room i : ℕ) → index < count → i < room → index * room + i < room * count
+in_array count index room _ early inside =
+    omega only (inside, mul-le-mul_right {m = suc index} {n = count} room early)
+
+array_size : (declarations : Declarations) (element : Concrete) (count : ℕ)
+    → is_some (layout_of declarations (array_of element count)) ≡ true
+    → (stride : ℕ) × (type_size declarations (array_of element count) ≡ count * stride)
+array_size declarations element count has_layout =
+    let ty = array_of element count in
+    let (layout, is_layout) = the_value (layout_of declarations ty) has_layout in
+    let (shape, is_small, is_aggregate) =
+      bind_found (bind (shape_of declarations ty) (if_small declarations)) _ is_layout in
+    let (found, has_shape, passes) =
+      bind_found (shape_of declarations ty) (if_small declarations) is_small in
+    let (inner, _, is_found) =
+      bind_found (layout_within declarations declarations.limits.max_type_depth element) _
+        has_shape in
+    let is_shape : array_shape inner count ≡ found = cc only is_found in
+    let is_built : aggregate_layout declarations.target ty shape ≡ layout = cc only is_aggregate in
+    (inner.size,
+      size_of_layout declarations ty layout is_layout
+        ∙ ap (λ (it : Layout). it.size) (sym is_built)
+        ∙ ap (λ (it : Shape). it.size) (sym (is_shape ∙ (only_if_found _ found passes).1)))
+
+holds_of_empty : (declarations : Declarations) (Stands : Encoding) (value : Value) (actual : ℕ → ℕ)
+    → IsOf declarations value (type_of value)
+    → value_size declarations value ≡ 0
+    → Holds declarations Stands value actual
+holds_of_empty declarations _ value _ is_typed empty =
+    let (bytes, found) =
+      the_value (bind (layout_of declarations (type_of value)) λ layout. layout.encode 0 value)
+        is_typed in
+    let (layout, has_layout, encodes) =
+      bind_found (layout_of declarations (type_of value)) _ found in
+    record {
+      layout = layout;
+      nans = 0;
+      bytes = bytes;
+      has_layout = has_layout;
+      encodes = encodes;
+      each = λ _ inside. absurd (
+          omega only
+            (inside, empty, size_of_layout declarations (type_of value) layout has_layout));
+    }
+
+mod _ (scene : Scene) (first rest : Command)
+    (are_bytes : (a : ℕ) → after_in scene first a < 256) where
+  runs_both :
+      CanRunIn scene first
+      → CanRunIn (with_bytes scene (after_in scene first) are_bytes) rest
+      → CanRunIn scene (first ⨾ rest)
+  unfolding CanRun
+  runs_both can_start can_go_on = (can_start, can_go_on)
+
+  after_both :
+      after_in scene (first ⨾ rest)
+      ≡ after_in (with_bytes scene (after_in scene first) are_bytes) rest
+  unfolding after
+  after_both = refl
+
+skip_changes : (scene : Scene) (start room : ℕ) → Changes scene skip start room
+unfolding CanRun after
+skip_changes scene _ _ = record { can_run = tt; only = λ _ _. refl; are_bytes = scene.are_bytes }
+
+after_skip : (scene : Scene) → after_in scene skip ≡ scene.bytes
+unfolding after
+after_skip _ = refl
+
+spread_spreads : (scene : Scene) (to : Word) (start room count : ℕ)
+    → Is scene to start
+    → 0 < room
+    → 0 < count
+    → AllIn scene.rights.may_write start (room * count)
+    → AllIn scene.rights.may_read start (room * count)
+    → Changes scene (spread to room count) start (room * count)
+      × ((i : ℕ)
+          → i < room * count
+          → after_in scene (spread to room count) (start + i) ≡ scene.bytes (start + i % room))
+unfolding CanRun after
+spread_spreads scene to start room count is_to has_room has_count may_write may_read =
+    let new = λ (i : ℕ). scene.bytes (start + i % room) in
+    let total = room * count in
+    let is_after : after_in scene (spread to room count) ≡ written start total new scene.bytes =
+      λ j.
+        written (is_to.has_value j) total (λ i. scene.bytes (is_to.has_value j + i % room))
+          scene.bytes in
+    (record {
+      can_run = (is_to.can_compute, has_room, has_count, rw is_to.has_value may_write,
+          rw is_to.has_value may_read);
+      only = λ address outside.
+          (λ j. is_after j address) ∙ written_outside start total new scene.bytes address outside;
+      are_bytes = λ address.
+          subst⁻¹ (λ (bytes : ℕ → ℕ). bytes address < 256) is_after
+            (written_are_bytes start total new scene.bytes (λ i. scene.are_bytes (start + i % room))
+              scene.are_bytes address);
+    },
+      λ i inside.
+        (λ j. is_after j (start + i)) ∙ written_inside start total new scene.bytes i inside)
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) (Stands : Encoding)
+    (scene : Scene) (to : Object) (start whole variant : ℕ) (all : List Value)
+    (has_size : size declarations to.type ≡ some whole)
+    (is_there : Always declarations Stands scene start whole λ now. Is now to.address start)
+    (is_low : start + whole < 2 ^ 64)
+    (is_typed : IsOf declarations (aggregate to.type variant (to_values all)) to.type) where
+  abbrev HasField : (bytes : ℕ → ℕ) (index : ℕ) → Type 0
+  HasField bytes index =
+      (value : Value) (a : ℕ × Concrete)
+      → get_elem? all index ≡ some value
+      → field_at declarations to.type variant index ≡ some a
+      → Holds declarations Stands value λ i. bytes (start + (a.0 + i))
+
+  field_size : (index : ℕ) (value : Value) (a : ℕ × Concrete)
+      → get_elem? all index ≡ some value
+      → field_at declarations to.type variant index ≡ some a
+      → value_size declarations value ≡ type_size declarations a.1
+  field_size index value a is_value is_field =
+      let (offset, own, found, is_sized, _) =
+        field_fits declarations is_for_x86 to.type variant all is_typed index value is_value in
+      let same : (offset, own) ≡ a = cc only (sym found ∙ is_field) in
+      is_sized ∙ ap (λ (it : ℕ × Concrete). type_size declarations it.1) same
+
+  record HasWritten (now : Scene) (command : Command) : Type 0 where
+    changes : Changes now command start whole
+    each : (index : ℕ) → HasField (after_in now command) index
+
+  writes_fields :
+      (writers : List (Object → Option Command)) (values : List Value) (index : ℕ)
+      (command : Command) (bytes : ℕ → ℕ) (are_bytes : (a : ℕ) → bytes a < 256)
+      → write_fields declarations to variant index writers ≡ some command
+      → EachWrites (CanWrite declarations Stands scene start whole) writers values
+      → ((more : ℕ) → get_elem? all (index + more) ≡ get_elem? values more)
+      → SameOutside start whole bytes scene.bytes
+      → ((earlier : ℕ) → earlier < index → HasField bytes earlier)
+      → HasWritten (with_bytes scene bytes are_bytes) command
+  unfolding write_fields
+  writes_fields [] [] index command bytes are_bytes found _ are_next _ so_far =
+      let now = with_bytes scene bytes are_bytes in
+      let same : skip ≡ command = cc only found in
+      subst (HasWritten now) same (record {
+        changes = skip_changes now start whole;
+        each = λ other. rw (after_skip now) λ value a is_value is_field.
+            by_test (native.Bool.ltb other index)
+              (λ early. so_far other (grind_qf only early) value a is_value is_field)
+              λ late.
+                let is_later : index + (other - index) ≡ other = grind_qf only late in
+                absurd (
+                  cc only
+                    (sym (are_next (other - index)) ∙ ap (get_elem? all) is_later ∙ is_value));
+      })
+  writes_fields (write ∷ writers) (value ∷ values) index command bytes are_bytes found each are_next
+        outside so_far =
+      let now = with_bytes scene bytes are_bytes in
+      let (first, has_first, more) =
+        bind_found (bind (field declarations to variant index) write) _ found in
+      let (part, has_part, is_first) =
+        bind_found (field declarations to variant index) write has_first in
+      let (others, has_others, is_both) =
+        bind_found (write_fields declarations to variant (suc index) writers) _ more in
+      let same : (first ⨾ others) ≡ command = cc only is_both in
+      let is_value : get_elem? all index ≡ some value =
+        ap (get_elem? all) (omega only) ∙ are_next 0 in
+      let (offset, own, is_field, _, _) =
+        field_fits declarations is_for_x86 to.type variant all is_typed index value is_value in
+      let (has_address, has_type) =
+        field_found declarations is_for_x86 to part variant index (offset, own) has_part is_field in
+      let (_, whole_layout, _) = size_found declarations to.type whole has_size in
+      let (has_layout, is_inside) =
+        field_has_layout declarations is_for_x86 to.type own variant index offset
+          (ap is_some whole_layout) is_field in
+      let (layout, is_layout) = the_value (layout_of declarations own) has_layout in
+      let room = size_of_layout declarations own layout is_layout in
+      let fits : offset + layout.size ≤ whole =
+        omega only (is_inside, room, is_type_size declarations to.type whole has_size) in
+      let wrote =
+        each.0 bytes are_bytes outside part (start + offset) layout.size first is_first
+          (rw has_type (
+            field_is_of declarations is_for_x86 to.type own variant index offset all value is_typed
+              is_value is_field))
+          (rw has_type (size_of_laid_out declarations own layout is_layout))
+          (rw has_address (
+            plus_is now to.address start offset (omega only (fits, is_low))
+              (is_there bytes are_bytes outside)))
+          (omega only fits) in
+      let keeps : SameOutside start whole (after_in now first) bytes =
+        λ a apart. wrote.changes.only a (omega only (apart, fits)) in
+      let later =
+        writes_fields writers values (suc index) others (after_in now first) wrote.changes.are_bytes
+          has_others each.1 (λ n. ap (get_elem? all) (omega only) ∙ are_next (suc n))
+          (λ a apart. keeps a apart ∙ outside a apart)
+          λ earlier early it a is_it is_at.
+            by_test (native.Bool.ltb earlier index)
+              (λ before.
+                let is_before : earlier < index = grind_qf only before in
+                holds_moves _ (so_far earlier is_before it a is_it is_at) λ i inside.
+                  wrote.changes.only (start + (a.0 + i)) (
+                    omega only (room,
+                      outside_other a.0 _ offset _ i
+                        (fields_are_apart declarations is_for_x86 to.type variant all is_typed
+                          earlier index a (offset, own) is_before is_at is_field)
+                        (omega only (inside, field_size earlier it a is_it is_at)))))
+              λ not_before.
+                let is_this : earlier ≡ index = grind_qf only (not_before, early) in
+                let same_value : value ≡ it =
+                  cc only (sym is_value ∙ ap (get_elem? all) (sym is_this) ∙ is_it) in
+                let same_place : (offset, own) ≡ a = cc only (
+                  sym is_field
+                  ∙ ap (field_at declarations to.type variant) (sym is_this)
+                  ∙ is_at) in
+                let same_offset : offset ≡ a.0 = ap (λ (p : ℕ × Concrete). p.0) same_place in
+                subst (λ v. Holds declarations Stands v λ i. after_in now first (start + (a.0 + i)))
+                  same_value
+                  (holds_moves _ wrote.holds
+                    λ i _. ap (after_in now first) (omega only same_offset)) in
+      let both = after_both now first others wrote.changes.are_bytes in
+      subst (HasWritten now) same (record {
+        changes = record {
+          can_run =
+              runs_both now first others wrote.changes.are_bytes wrote.changes.can_run
+                later.changes.can_run;
+          only = λ a apart. (λ j. both j a) ∙ later.changes.only a apart ∙ keeps a apart;
+          are_bytes = λ a. rw both (later.changes.are_bytes a);
+        };
+        each = λ other. rw both (later.each other);
+      })
+  writes_fields [] (_ ∷ _) _ _ _ _ _ never _ _ _ = absurd never
+  writes_fields (_ ∷ _) [] _ _ _ _ _ never _ _ _ = absurd never
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) (scene : Scene) (address : Word)
+    (element : Concrete) (command : Command) (start : ℕ) (write : Object → Option Command)
+    (value : Value) where
+  fills : (count whole : ℕ)
+      → size declarations (array_of element count) ≡ some whole
+      → Always declarations
+          (Encodes Describes memory)
+          scene start whole
+          (λ now. Is now address start)
+      → AllIn scene.rights.may_write start whole
+      → (elim whole as (λ _. Option Command) [
+        | zero ↦ some skip
+        | suc _ ↦ bind (write (object address element)) λ first.
+            bind (size declarations element) λ bytes. some (first ⨾ spread address bytes count)
+      ])
+        ≡ some command
+      → IsOf declarations
+          (aggregate (array_of element count) 0 (to_values (repeat count value)))
+          (array_of element count)
+      → AllIn scene.rights.may_read start whole
+      → CanWrite declarations (Encodes Describes memory) scene start whole write value
+      → Writes declarations
+          (Encodes Describes memory)
+          scene command start whole
+          (aggregate (array_of element count) 0 (to_values (repeat count value)))
+  fills count zero has_size _ _ found is_typed _ _ =
+      let same : skip ≡ command = cc only found in
+      let it = aggregate (array_of element count) 0 (to_values (repeat count value)) in
+      subst (λ c. Writes declarations (Encodes Describes memory) scene c start 0 it) same
+        (record {
+          changes = skip_changes scene start 0;
+          holds =
+              holds_of_empty declarations _ it _ is_typed
+                (is_type_size declarations (array_of element count) 0 has_size);
+        })
+  fills zero (suc n) has_size _ _ _ _ _ _ =
+      let (_, has_layout, _) = size_found declarations (array_of element 0) (suc n) has_size in
+      absurd (
+        omega only ((array_size declarations element 0 (ap is_some has_layout)).1,
+          is_type_size declarations (array_of element 0) (suc n) has_size))
+  fills (suc more) (suc n) has_size is_there may_write found is_typed may_read can_write =
+      let count = suc more in
+      let ty = array_of element count in
+      let values = repeat count value in
+      let (first, is_first, rest) = bind_found (write (object address element)) _ found in
+      let (room, has_room, is_both) = bind_found (size declarations element) _ rest in
+      let same : (first ⨾ spread address room count) ≡ command = cc only is_both in
+      let (_, is_layout, _) = size_found declarations ty (suc n) has_size in
+      let has_layout = ap is_some is_layout in
+      let (stride, has_total) = array_size declarations element count has_layout in
+      let (position, own, is_field, _, _) =
+        field_fits declarations is_for_x86 ty 0 values is_typed 0 value refl in
+      let (is_element, _, has_stride) =
+        element_at declarations is_for_x86 ty element own count 0 position has_layout (inl refl)
+          is_field in
+      let is_count : max count 1 ≡ count = omega only in
+      let divides : type_size declarations ty / max count 1 ≡ count * stride / count =
+        λ i. has_total i / is_count i in
+      let is_room = is_type_size declarations element room has_room in
+      let is_stride : room ≡ stride =
+        sym is_room ∙ sym has_stride ∙ divides ∙ mul-div_right stride {m = count} (omega only) in
+      let total : suc n ≡ room * count =
+        rw is_stride (omega only (has_total, is_type_size declarations ty (suc n) has_size)) in
+      let has_some : 0 < room =
+        by_test (native.Bool.ltb 0 room) (λ is. grind_qf only is)
+          λ is_not.
+            let empty : room ≡ 0 = grind_qf only is_not in
+            absurd (omega only (rw empty at total)) in
+      let is_of : IsOf declarations value element = rw (← is_element) (
+        field_is_of declarations is_for_x86 ty own 0 0 position values value is_typed refl
+          is_field) in
+      let fits : room ≤ suc n = omega only total in
+      let wrote =
+        can_write scene.bytes scene.are_bytes (λ _ _. refl) (object address element) start room
+          first is_first is_of has_room (is_there scene.bytes scene.are_bytes λ _ _. refl)
+          (omega only fits) in
+      let keeps : SameOutside start (suc n) (after_in scene first) scene.bytes =
+        λ a apart. wrote.changes.only a (omega only (apart, fits)) in
+      let next = with_bytes scene (after_in scene first) wrote.changes.are_bytes in
+      let (changes, spreads) =
+        spread_spreads next address start room count
+          (is_there (after_in scene first) wrote.changes.are_bytes keeps) has_some (omega only)
+          (rw (← total) may_write) (rw (← total) may_read) in
+      let both = after_both scene first (spread address room count) wrote.changes.are_bytes in
+      let is_sized = size_of_value declarations value element room is_of has_room in
+      subst
+        (λ c.
+          Writes declarations (Encodes Describes memory) scene c start (suc n)
+            (aggregate ty 0 (to_values values)))
+        same
+        (record {
+          changes = record {
+            can_run =
+                runs_both scene first _ wrote.changes.are_bytes wrote.changes.can_run
+                  changes.can_run;
+            only = λ a apart.
+                (λ j. both j a) ∙ changes.only a (omega only (apart, total)) ∙ keeps a apart;
+            are_bytes = λ a. rw both (changes.are_bytes a);
+          };
+          holds = rw both (
+              holds_of_fields declarations is_for_x86 ty 0 values is_typed Describes memory _
+                (λ i. changes.are_bytes (start + i))
+                (λ index it a is_listed is_at.
+                  let (is_it, early) = in_repeat count index value it is_listed in
+                  let (_, is_placed, _) =
+                    element_at declarations is_for_x86 ty element a.1 count index a.0 has_layout
+                      (inl refl) is_at in
+                  let place : a.0 ≡ index * room = is_placed ∙ ap (λ k. index * k) is_room in
+                  rw (← is_it, place)
+                    (holds_moves _ wrote.holds λ i inside.
+                      let is_byte : i < room = omega only (inside, is_sized) in
+                      spreads (index * room + i) (in_array count index room i early is_byte)
+                      ∙ ap (λ k. after_in scene first (start + k))
+                          (mul-add-mod_self_right index room i ∙ mod-eq_of_lt is_byte)))
+                λ _ _ has_tag _.
+                  absurd (cc only (has_tag, array_has_no_tag declarations element count 0)));
+        })
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) (scene : Scene) (to : Object)
+    (command : Command) (start whole : ℕ) (has_size : size declarations to.type ≡ some whole)
+    (is_there : Always declarations
+      (Encodes Describes memory)
+      scene start whole
+      λ now. Is now to.address start)
+    (is_low : start + whole < 2 ^ 64) (may_write : AllIn scene.rights.may_write start whole) where
+  pub build_writes : (variant : ℕ) (writers : List (Object → Option Command)) (values : List Value)
+      → build declarations variant writers to ≡ some command
+      → IsOf declarations (aggregate to.type variant (to_values values)) to.type
+      → EachWrites
+          (CanWrite declarations (Encodes Describes memory) scene start whole)
+          writers values
+      → Writes declarations
+          (Encodes Describes memory)
+          scene command start whole
+          (aggregate to.type variant (to_values values))
+  unfolding build
+  build_writes variant writers values found is_typed each =
+      let Stands = Encodes Describes memory in
+      let (_, _, rest) = bind_found (size declarations to.type) _ found in
+      let (fields, has_fields, last) =
+        bind_found (write_fields declarations to variant 0 writers) _ rest in
+      let (tag, has_tag, is_both) = bind_found (set_tag declarations to variant) _ last in
+      let same : (fields ⨾ tag) ≡ command = cc only is_both in
+      let wrote =
+        writes_fields declarations is_for_x86 Stands scene to start whole variant values has_size
+          is_there is_low is_typed writers values 0 fields scene.bytes scene.are_bytes has_fields
+          each (λ _. ap (get_elem? values) (omega only)) (λ _ _. refl)
+          λ _ never. absurd (omega only never) in
+      let next = with_bytes scene (after_in scene fields) wrote.changes.are_bytes in
+      let tagged =
+        set_tag_tags declarations is_for_x86 next to.address start whole variant tag
+          (is_there (after_in scene fields) wrote.changes.are_bytes wrote.changes.only) is_low
+          may_write to.type has_size has_tag in
+      let both = after_both scene fields tag wrote.changes.are_bytes in
+      let (_, is_layout, _) = size_found declarations to.type whole has_size in
+      let inside = tag_is_inside declarations is_for_x86 to.type (ap is_some is_layout) in
+      let is_whole = is_type_size declarations to.type whole has_size in
+      subst
+        (λ c.
+          Writes declarations Stands scene c start whole
+            (aggregate to.type variant (to_values values)))
+        same
+        (record {
+          changes = record {
+            can_run =
+                runs_both scene fields tag wrote.changes.are_bytes wrote.changes.can_run
+                  tagged.can_run;
+            only = λ a apart.
+                (λ j. both j a)
+                ∙ tagged.keeps a (inr (omega only (apart, inside, is_whole)))
+                ∙ wrote.changes.only a apart;
+            are_bytes = λ a. rw both (tagged.are_bytes a);
+          };
+          holds = rw both (
+              holds_of_fields declarations is_for_x86 to.type variant values is_typed Describes
+                memory _ (λ i. tagged.are_bytes (start + i))
+                (λ index value a is_value is_field.
+                  holds_moves _ (wrote.each index value a is_value is_field) λ i early.
+                    tagged.keeps (start + (a.0 + i)) (
+                      by_option (tag_for declarations to.type variant) (λ no_tag. inl no_tag)
+                        λ n is_n. inr (
+                          omega only (
+                            outside_other a.0 _ (tag_bytes declarations to.type).start _ i
+                              (field_avoids_tag declarations is_for_x86 to.type variant values
+                                is_typed index n a is_n is_field)
+                              (omega only (early,
+                                field_size declarations is_for_x86 Stands scene to start whole
+                                  variant values has_size is_there is_low is_typed index value a
+                                  is_value is_field))))))
+                tagged.has_tag);
+        })
+
+  pub fill_array_writes :
+      (write : Object → Option Command) (element : Concrete) (count : ℕ) (value : Value)
+      → fill_array declarations write to ≡ some command
+      → to.type ≡ array_of element count
+      → IsOf declarations (aggregate to.type 0 (to_values (repeat count value))) to.type
+      → AllIn scene.rights.may_read start whole
+      → CanWrite declarations (Encodes Describes memory) scene start whole write value
+      → Writes declarations
+          (Encodes Describes memory)
+          scene command start whole
+          (aggregate to.type 0 (to_values (repeat count value)))
+  unfolding fill_array
+  fill_array_writes write element count value found is_array is_typed may_read can_write =
+      let (total, has_total, rest) = bind_found (size declarations to.type) _ found in
+      let same : total ≡ whole = cc only (has_total, has_size) in
+      rw is_array (
+        fills declarations is_for_x86 Describes memory scene to.address element command start write
+          value count whole (rw is_array at has_size) is_there may_write
+          (rw (is_array, same) at rest) (rw is_array at is_typed) may_read can_write)

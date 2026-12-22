@@ -1,0 +1,487 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `compiler/backend/abi/tables` gives what the backends assume of it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass, Chip, Follows, HasCode
+from Rattle.assembler.specs.Lemmas.Running use
+    AfterReserves, From, Goal, IsValidWorld, Runner, World, already, assume_valid, may_read
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_register
+use Rattle.tables.specs.Lemmas.Running.Entrance as Entering
+use Rattle.tables.specs.Lemmas.Running.Matching
+use Rattle.tables.specs.Lemmas.Running.ReadVariant
+use Rattle.tables.specs.Lemmas.Running.Shared as SharedWords
+from Rattle.tables.specs.Lemmas.Running.Words use IsSaved
+use Rattle.tables.specs.Lemmas.Running.WriteTag
+from Rattle.tables.specs.Linking use HasRuntime
+from Rattle.x64_linking.specs.Lemmas.Words use
+    HasLinkedTables, HasSharedWords, reads_word, word_is_off_stack
+from Rattle.x64_refinement.specs.Convention use callee_saved, reserved_stack
+from Rattle.x64_refinement.specs.Instructions use
+    R12, R13, R14, R15, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Generic use
+    TableRoutine, routine_number, with_tag, writing_tag
+from Rattle.x64_refinement.specs.Internal.Shapes use
+    count_variants, tag_bytes, tag_for, variant_with
+from Rattle.x64_refinement.specs.Internal.TableRuntime use
+    AnswersIf, ArePrivate, HasCalled, HasTableRuntime, IsInCall, IsRunningOut, KeepsBytes,
+    WaitsForFrame, WaitsToBuild, WillStop, routine_address, routine_for, table_runner
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use load_of_digits
+from Rattle.x64_refinement.specs.Lemmas.Statics.Theorem use reads_constant_descriptor
+from Rattle.x64_refinement.specs.Linking use Growth, Linking, abi_of
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_outside_mir, is_private
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use Image, Setting, in_cache
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use shape_of
+use RattleLanguage.Layout.Shapes as Semantics
+from RattleLanguage.Options use any, bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Block, Memory
+use RattleTableAssembly.Listings
+from RattleTableAssembly.Reserve use frames_bytes, stack_bytes
+from RattleTableCache.Instance use byte_of, is_filled, is_table_word, stays_filled, word_around
+from RattleTableCache.Proofs use reachable_is_a_cache, updates_grow
+from RattleTableCache.Reads use awaited_word
+use RattleTableRuntime.Meaning
+from RattleTableRuntime.Procedures use max_calls
+use RattleTableRuntime.Proofs.Routines
+from RattleTableRuntime.Proofs.Routines use arguments_for, name_for
+from RattleTableRuntime.Proofs.Rules use Returns
+from RattleTableRuntime.Protocol use Grows, first_tables, word_of
+from RattleTables.Encoding use IsLinked
+from RattleTables.Executable use Executable
+from RattleTables.Queries use IsAnswer, Query, start_query
+from RattleTables.Reads use IsAwaited, first_slot, vtable_part
+from RattleTables.Stored use Tables
+from RattleTables.View use Extends, View
+from native.Bool use eqb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub cache_growth : {executable : Executable} → IsLinked executable → Growth
+cache_growth {executable} is_linked = record {
+  first = first_tables executable;
+  Update = Grows is_linked;
+  extends = λ _ _ update. update.extends;
+  bytes = byte_of executable;
+  is_fixed = is_filled executable;
+  stays_fixed = λ old new address update. stays_filled executable old new address update.extends;
+}
+
+abbrev pub with_cache : (linking : Linking) → IsLinked linking.executable → Linking
+with_cache linking is_linked = record linking { growth = cache_growth is_linked }
+
+pub holds_word : (executable : Executable) (tables : Tables) (address : ℕ)
+    → address % 8 ≡ 0
+    → word_of executable tables address < 2 ^ 64
+    → load 8 address (byte_of executable tables) ≡ word_of executable tables address
+holds_word executable tables address is_aligned fits =
+    load_of_digits 8 _ address (byte_of executable tables) (omega only fits) λ i is_small.
+      let around : word_around (address + i) ≡ address = omega only (is_small, is_aligned) in
+      let position : (address + i) % 8 ≡ i = omega only (is_small, is_aligned) in
+      sym λ j. word_of executable tables (around j) / 256 ^ position j % 256
+
+pub has_shared_words : {executable : Executable} (is_linked : IsLinked executable) (image : Image)
+    → (image.table_space ≡ executable.cache) × (image.cache_words ≡ executable.shortcut_words)
+    → HasSharedWords executable image (cache_growth is_linked)
+has_shared_words {executable} is_linked image same tables bytes address n all holds is_shared
+      filled =
+    let is_later : eqb address executable.cache.start ≡ false = elim is_shared.1 [
+      | inl inside ↦ grind_qf only inside.0
+      | inr inside ↦ grind_qf only (inside, is_linked.is_placed.are_apart, is_linked.cache_fits)
+    ] in
+    let is_inside : (byte : ℕ)
+        → address ≤ byte
+        → byte < address + 8
+        → in_range executable.shortcut_words byte || in_range executable.cache byte ≡ true =
+      λ byte low high. elim is_shared.1 [
+        | inl inside ↦ grind_qf only (inside, low, high)
+        | inr inside ↦ grind_qf only (inside, low, high)
+      ] in
+    let is_word : word_of executable tables address ≡ n = rw (is_later, filled) in
+    (λ byte low high.
+        let around : word_around byte ≡ address = omega only (low, high, is_shared.0) in
+        let is_fixed : is_filled executable tables byte ≡ true =
+          ap (λ it. is_some (tables.view.word it) && is_table_word executable it) around
+          ∙ grind_qf only
+              (ap is_some filled, is_later, is_inside address (omega only) (omega only)) in
+        let is_there : in_cache image byte ≡ true =
+          (λ i. in_range (same.1 i) byte || in_range (same.0 i) byte) ∙ is_inside byte low high in
+        λ i. is_there i && is_fixed i,
+      load_of_digits 8 n address bytes (omega only (all.words address n filled).0) λ i is_small.
+        let around : word_around (address + i) ≡ address = omega only (is_small, is_shared.0) in
+        let position : (address + i) % 8 ≡ i = omega only (is_small, is_shared.0) in
+        sym (
+          holds (address + i) (
+            (λ j. in_range (same.1 j) (address + i) || in_range (same.0 j) (address + i))
+            ∙ is_inside _ (omega only) (omega only is_small))
+          ∙ λ j. (ap (word_of executable tables) around ∙ is_word) j / 256 ^ position j % 256))
+
+is_entered : (query : Query) (routine : TableRoutine)
+    → routine_for query ≡ some routine
+    → get_elem? Listings.entered (routine_number routine) ≡ some (name_for query)
+is_entered query routine found =
+    sym (ap (λ it. bind it λ own. get_elem? Listings.entered (routine_number own)) found)
+    ∙ by_cases query (ap is_some found)
+  where
+    by_cases : (own : Query)
+        → is_some (routine_for own) ≡ true
+        → bind (routine_for own) (λ it. get_elem? Listings.entered (routine_number it))
+          ≡ some (name_for own)
+    by_cases (start_query _ _ _) _ = refl
+    by_cases _ _ = refl
+
+are_first : (query : Query) (a b c d : ℕ)
+    → take (length (arguments_for query a b c d)) [ a, b, c, d ] ≡ arguments_for query a b c d
+are_first (start_query _ _ _) _ _ _ _ = refl
+are_first _ _ _ _ _ = refl
+
+first_of : (count : ℕ) (values : List ℕ)
+    → (length (take count values) ≤ length values)
+      × ((n : ℕ)
+          → n < length (take count values)
+          → Meaning.value_of n values ≡ Meaning.value_of n (take count values))
+first_of zero [] = (omega, λ _ never. absurd (omega only never))
+first_of zero (_ ∷ _) = (omega, λ _ never. absurd (omega only never))
+first_of (suc _) [] = (omega, λ _ never. absurd (omega only never))
+first_of (suc count) (_ ∷ rest) = (omega only (first_of count rest).0,
+    elim [ zero ↦ λ _. refl | suc n ↦ λ inside. (first_of count rest).1 n (omega only inside) ])
+
+still_awaited : {executable : Executable} {old new : View} {address : ℕ}
+    → Extends old new
+    → IsAwaited executable old address
+    → IsAwaited executable new address
+still_awaited grows (first_slot own table needs is_at has_needs has_slots same) =
+    first_slot own table needs (grows.table_at _ _ is_at) has_needs has_slots same
+still_awaited grows (vtable_part own witness impl index is_at has_impl inside same) =
+    vtable_part own witness impl index (grows.table_at _ _ is_at) has_impl inside same
+
+saved_are_kept : (s t : Core)
+    → ((r : Register) → IsSaved r → t.register r ≡ s.register r)
+    → map t.register callee_saved ≡ map s.register callee_saved
+saved_are_kept _ _ kept = λ i. [ kept Rbx refl i, kept Rbp refl i, kept R12 refl i, kept R13 refl i,
+    kept R14 refl i, kept R15 refl i ]
+
+same_tagging : (place : Range) (number : Option ℕ) (bytes : ℕ → ℕ)
+    → WriteTag.with_tag place number bytes ≡ with_tag place number bytes
+same_tagging _ (some _) _ = refl
+same_tagging _ none _ = refl
+
+mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
+    (well_formed : IsWellFormed setting memory bytes) where
+  all_mapped : (allows : ℕ → Bool)
+      → ((a : ℕ)
+          → allows a ≡ true
+          → any (has_byte a) memory || in_range setting.stack a || is_outside_mir setting a ≡ true)
+      → (part : Range) → 0 < part.size
+      → ((a : ℕ) → part.start ≤ a → a < end_of part → allows a ≡ true)
+      → AllPass allows part
+  all_mapped _ is_mapped part has_size each = record {
+    each = each;
+    is_low =
+        omega only
+          (well_formed.is_mapped (end_of part - 1)
+            (is_mapped _ (each _ (omega only has_size) (omega only has_size)))).1;
+  }
+
+  all_private : (part : Range)
+      → 0 < part.size
+      → ArePrivate setting memory part.start (end_of part)
+      → AllPass (is_private setting memory) part
+  all_private = all_mapped _ λ _ holds. grind_qf only holds
+
+  keeps_bytes : (s t : Core) (low : ℕ)
+      → (setting.stack.start ≤ low) × (low ≤ s.register Rsp)
+      → ArePrivate setting memory setting.stack.start (s.register Rsp)
+      → ((a : ℕ)
+          → (a < low) ⊎ (s.register Rsp ≤ a)
+          → in_cache setting.image a ≡ false
+          → t.bytes a ≡ s.bytes a)
+      → KeepsBytes setting memory s t
+  keeps_bytes s t low limits is_free keeps a (inl on_stack) =
+      keeps a (inr on_stack.0) (grind_qf only (well_formed.image_is_apart a, on_stack, limits))
+  keeps_bytes s t low limits is_free keeps a (inr in_block) =
+      keeps a (grind_qf only (is_free a, in_block, limits))
+        (grind_qf only (well_formed.cache_is_apart a, in_block))
+
+any_of_both : (first second : Block → Bool) (memory : Memory)
+    → any (λ it. first it && second it) memory ≡ true
+    → any first memory ≡ true
+any_of_both _ _ [] never = never
+any_of_both first second (_ ∷ rest) holds =
+    let more = any_of_both first second rest in grind_qf only (holds, more)
+
+mod _ (linked : Linked) (chip : Chip) (follows : Follows chip) (given_linking : Linking)
+    (setting : Setting) (has_code : HasCode setting.image linked)
+    (runtime : HasRuntime given_linking.executable linked setting)
+    (same_bytes : given_linking.executable.byte ≡ setting.image.bytes)
+    (given : HasLinkedTables (with_cache given_linking runtime.is_linked) linked setting) where
+  abbrev linking : Linking
+  linking = with_cache given_linking runtime.is_linked
+
+  abbrev our_runner : Runner linked
+  our_runner = table_runner linked chip follows linking setting has_code
+
+  abbrev used : ℕ
+  used = stack_bytes
+
+  is_reserved : used + 8 ≤ reserved_stack setting.program
+  is_reserved = omega only
+
+  abbrev entry_for :
+      Goal our_runner
+      → (w : World our_runner) (builds : Bool) (MayAbort : Type 0)
+      → (builds ≡ true → AfterReserves IsRunningOut w.thread)
+      → (MayAbort → WillStop w.thread)
+      → (s : Core) → IsValidWorld w s.bytes
+      → (running : IsInCall w.frames) (word : ℕ → Option ℕ)
+      → (setting.stack.start + reserved_stack setting.program ≤ s.register Rsp + 8)
+        × (s.register Rsp + 8 ≤ end_of setting.stack)
+      → ArePrivate setting w.memory setting.stack.start (s.register Rsp + 8)
+      → ((address n : ℕ)
+          → word address ≡ some n
+          → (s.register Rsp + 8 ≤ address)
+            × ArePrivate setting w.memory address (address + 8)
+            × (load 8 address s.bytes ≡ n))
+      → Matching.Entry
+  entry_for goal w builds MayAbort if_full if_aborting s valid running word has_room is_free
+        has_word =
+      record {
+        linked = linked;
+        caller = record {
+          executable = linking.executable;
+          is_linked = runtime.is_linked;
+          is_trying = false;
+          scratch_fits = omega only (has_room, is_reserved,
+              (all_private valid.well_formed (range (s.register Rsp) 1) (omega only)
+                λ a low high. is_free a (omega only (low, has_room)) (omega only high)).is_low);
+          word = word;
+          scratch_address = s.register Rsp - used + frames_bytes;
+          MayRunOut = builds ≡ true;
+          MayAbort = MayAbort;
+        };
+        host = record {
+          chip = chip;
+          follows = follows;
+          Passes = (abi_of chip linking).Passes;
+          Returns = (abi_of chip linking).Returns;
+          frame_top = (abi_of chip linking).frame_top;
+          is_lent = (abi_of chip linking).is_lent;
+          IsConstant = linking.IsConstant;
+          setting = setting;
+          has_code = has_code;
+          has_runtime = runtime;
+        };
+        goal = goal;
+        world = w;
+        start = s;
+        may_call = record {
+          is_valid = valid;
+          depth = running.1;
+          is_running = running.2;
+          has_top = omega only (has_room, is_reserved);
+          has_stack = all_private valid.well_formed _ (omega only has_room) λ a is_above is_below.
+              is_free a (omega only (has_room, is_reserved, is_above))
+                (omega only (has_room, is_reserved, is_below));
+          has_word = λ address n found.
+              let it = has_word address n found in
+              (omega only it.0,
+                all_private valid.well_formed (range address 8) (omega only has_room) it.1, it.2);
+          may_abort = if_aborting;
+          may_run_out = if_full;
+        };
+      }
+
+  abbrev plain_entry :
+      Goal our_runner
+      → (w : World our_runner) (back : ℕ) (s : Core) → IsValidWorld w s.bytes
+      → IsInCall w.frames
+      → HasCalled setting w.memory back s
+      → Matching.Entry
+  plain_entry goal w _ s valid running called =
+      entry_for goal w false ⊥ (λ never. absurd (cc only never)) absurd s valid running (λ _. none)
+        called.has_room called.is_free λ _ _ never. absurd (cc only never)
+
+  shared : HasSharedWords linking.executable setting.image linking.growth
+  shared = has_shared_words runtime.is_linked setting.image (runtime.cache, runtime.shortcut_words)
+
+  answers_if : (Waits : Bool → Thread → Thread → Type 0)
+      → ((builds : Bool) (thread later : Thread)
+          → Waits builds thread later
+          → (builds ≡ true → AfterReserves IsRunningOut thread)
+            × (WillStop later → WillStop thread))
+      → AnswersIf linked chip follows linking setting has_code Waits
+  answers_if _ allows goal w back s query routine word called running is_for builds later waits
+        has_word may_ask rest =
+      assume_valid λ valid.
+        let it =
+          entry_for goal w builds (WillStop later) (allows _ _ _ waits).0 (allows _ _ _ waits).1 s
+            valid running word called.has_room called.is_free has_word in
+        let words = [ s.register Rdi, s.register Rsi, s.register Rdx, s.register Rcx ] in
+        let arguments =
+          arguments_for query (s.register Rdi) (s.register Rsi) (s.register Rdx) (s.register Rcx) in
+        let (are_few, agree) =
+          subst
+            (λ (list : List ℕ).
+              (length list ≤ length words)
+              × ((n : ℕ) → n < length list → Meaning.value_of n words ≡ Meaning.value_of n list))
+            (are_first query (s.register Rdi) (s.register Rsi) (s.register Rdx) (s.register Rcx))
+            (first_of (length arguments) words) in
+        Entering.calls_runtime it (routine_number routine) (name_for query) max_calls arguments
+          (λ result after.
+            IsAnswer linking.executable after.tables.view query (s.register Rsi) result)
+          (is_entered query routine is_for) (omega only, are_few) agree
+          (λ scratch_word.
+            Routines.answers it.caller (record { tables = w.tables; scratch_word = scratch_word })
+              (omega only) refl
+              (reachable_is_a_cache runtime.is_linked linking.IsConstant valid.is_reachable) query
+              (s.register Rdi) (s.register Rsi) (s.register Rdx) (s.register Rcx) may_ask _
+              λ _ _ _ holds. holds)
+          back called.goes_back.0 called.goes_back.1
+          λ after t holds returned.
+            rest after.tables t holds returned.has_grown
+              (returned.has_popped, saved_are_kept s t returned.keeps_registers)
+              (keeps_bytes valid.well_formed s t (s.register Rsp - used)
+                (omega only (called.has_room, is_reserved))
+                (λ a is_above is_below. called.is_free a is_above (omega only is_below))
+                λ a outside.
+                  returned.keeps_bytes a (omega only (outside, called.has_room, is_reserved)))
+
+  pub has_table_runtime : HasTableRuntime linked chip follows linking setting has_code
+  unfolding count_variants tag_bytes tag_for variant_with
+  has_table_runtime = record {
+    data_agree = given.has_data;
+    has_constant = λ w bytes origin callee valid is_constant.
+        reads_constant_descriptor linking w bytes origin callee valid
+          (given.has_descriptor origin callee is_constant);
+    has_word = reads_word chip follows linking setting has_code given shared same_bytes;
+    is_off_stack = word_is_off_stack chip follows linking setting has_code given shared same_bytes;
+    answers = answers_if WaitsToBuild λ _ _ _ waits. (waits.may_run_out, waits.may_abort);
+    answers_early =
+        answers_if WaitsForFrame
+          λ _ _ _ waits. (λ _. already (inl waits.0), subst WillStop waits.1);
+    reads_slot =
+        λ goal w base offset has_label from to s into place code has_room is_free running is_shared
+            is_awaited rest.
+          assume_valid λ valid.
+            let it =
+              entry_for goal w false ⊥ (λ never. absurd (cc only never)) absurd
+                (set_register Rsp (s.register Rsp - 8) s) valid running (λ _. none)
+                (omega only has_room)
+                (λ a is_above is_below. is_free a is_above (omega only (is_below, has_room)))
+                λ _ _ never. absurd (cc only never) in
+            let cache =
+              reachable_is_a_cache runtime.is_linked linking.IsConstant valid.is_reachable in
+            let address = effective place s in
+            SharedWords.run_read it (record { base = base; offset = offset; has_label = has_label })
+              into place from to address s w.tables code refl
+              (elim is_shared.1 [ inl inside ↦ inr (omega only inside) | inr inside ↦ inl inside ],
+                is_shared.0)
+              cache
+              λ seen bytes n grown same has_word.
+                let grows = updates_grow runtime.is_linked linking.IsConstant cache grown in
+                rest seen bytes n
+                  (has_word
+                    ∙ (awaited_word runtime.is_linked grows.is_cache address
+                        (still_awaited grows.extends is_awaited)).1)
+                  grown
+                  (keeps_bytes valid.well_formed s (record s { bytes = bytes }) (s.register Rsp)
+                    (omega only has_room) is_free λ a _. same a);
+    reads_variant = λ goal w back s ty variant called running laid_out can_read found rest.
+        assume_valid λ valid.
+          let (shape, has_shape, is_variant) =
+            bind_found (shape_of setting.program.declarations ty) _ found in
+          let is_tag : tag_bytes setting.program.declarations ty ≡ shape.tag = rw has_shape in
+          ReadVariant.reads_variant (plain_entry goal w back s valid running called) back
+            called.goes_back.0 called.goes_back.1 ty shape
+            (ap (λ (it : Program). shape_of it.declarations ty) given.has_data.has_program
+              ∙ has_shape)
+            laid_out variant
+            (λ has_size.
+              all_mapped valid.well_formed (may_read w)
+                (λ a holds.
+                  grind_qf only
+                    (holds, any_of_both (has_byte a) (λ (it : Block). not it.writable) w.memory))
+                _ has_size
+                λ a is_above is_below.
+                  can_read a
+                    (subst⁻¹ (λ (it : Range). s.register Rsi + it.start ≤ a) is_tag is_above)
+                    (subst⁻¹ (λ (it : Range). a < s.register Rsi + it.start + it.size) is_tag
+                      is_below))
+            (ap
+                (λ (it : Range).
+                  Semantics.variant_of_tag shape (load it.size (s.register Rsi + it.start) s.bytes))
+                (sym is_tag)
+              ∙ is_variant)
+            λ t returned has_result.
+              rest t (returned.has_popped, saved_are_kept s t returned.keeps_registers)
+                (keeps_bytes valid.well_formed s t (s.register Rsp - used)
+                    (omega only (called.has_room, is_reserved))
+                    (λ a is_above is_below. called.is_free a is_above (omega only is_below))
+                    λ a outside.
+                      returned.keeps_bytes a (omega only (outside, called.has_room, is_reserved)),
+                  has_result);
+    writes_tag = λ goal w back s ty called running laid_out is_variant can_write is_clear rest.
+        assume_valid λ valid.
+          (elim (shape_of setting.program.declarations ty)
+              as (λ found.
+                shape_of setting.program.declarations ty ≡ found
+                → From goal w (routine_address linked writing_tag) s) [
+                  | none ↦ λ missing.
+                      let has_none : count_variants setting.program.declarations ty ≡ 0 =
+                        rw missing in
+                      absurd (omega only (has_none, is_variant))
+                  | some shape ↦ λ has_shape.
+                      let is_tag : tag_bytes setting.program.declarations ty ≡ shape.tag =
+                        rw has_shape in
+                      let has_count : count_variants setting.program.declarations ty
+                          ≡ length shape.variants =
+                        rw has_shape in
+                      let is_number : tag_for setting.program.declarations ty (s.register Rdx)
+                          ≡ Semantics.tag_of_variant shape (s.register Rdx) =
+                        rw has_shape in
+                      let each =
+                        subst
+                          (λ (it : Range).
+                            (a : ℕ)
+                            → s.register Rsi + it.start ≤ a
+                            → a < s.register Rsi + it.start + it.size
+                            → is_writable setting w.memory w.touched a ≡ true)
+                          is_tag can_write in
+                      WriteTag.writes_tag (plain_entry goal w back s valid running called) back
+                        called.goes_back.0 called.goes_back.1 ty shape
+                        (ap (λ (it : Program). shape_of it.declarations ty)
+                            given.has_data.has_program
+                          ∙ has_shape)
+                        laid_out (subst (s.register Rdx <◌) has_count is_variant)
+                        (λ has_size.
+                          all_mapped valid.well_formed (is_writable setting w.memory w.touched)
+                            (λ _ holds. grind_qf only holds) _ has_size each)
+                        (omega only (is_clear, called.has_room,
+                          ap (λ (it : Range). it.start) is_tag,
+                          ap (λ (it : Range). it.size) is_tag))
+                        λ t tag is_back may_write has_bytes.
+                          rest t tag s.bytes is_back
+                            (elim may_write [
+                              | inl same ↦ inl (same ∙ sym is_number)
+                              | inr (in_front, has_none) ↦
+                                  inr (shape, has_shape, in_front, has_none)
+                            ])
+                            (λ _. inl refl)
+                            (has_bytes
+                              ∙ same_tagging _ tag s.bytes
+                              ∙ sym λ i.
+                                with_tag (range (s.register Rsi + (is_tag i).start) (is_tag i).size)
+                                  tag s.bytes)
+                ])
+            refl;
+  }

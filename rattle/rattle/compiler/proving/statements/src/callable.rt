@@ -1,0 +1,430 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A signature with its clauses.
+
+mod constraints;
+pub(crate) mod sharing;
+
+use crate::data::ignoring;
+use crate::names::{Library, Named, list, logic, quote_bool, quote_index};
+use crate::scope::{Arguments, Region, Shape, Value};
+use crate::terms::{Selection, Terms};
+use crate::{Error, OfFamily, Summaries};
+use antt::Term;
+use base::{ItemId, checked};
+pub use constraints::{Constraint, all_constraints, constraints_of, is_of_owner};
+pub(crate) use constraints::{add_constraints, check_pointers_in_bounds, constraints_from};
+use types::{Access, FunctionRef, Head, ItemRef, LangItem, OwnerRef, TraitRef};
+use walk::Preorder;
+
+/// Whether a function's `total_if` and `allows` take its ghost parameters. A trait's members don't.
+pub fn guarantees_see_ghosts(
+    summaries: &Summaries,
+    function: FunctionRef<'_>,
+) -> Result<bool, Error> {
+    Ok(match declared_method(function) {
+        Some(declared) => {
+            let summary = summaries.required(declared)?;
+            summary.has_guarantees && !summary.ghosts.is_empty()
+        }
+        None => !summaries.required(function.id())?.ghosts.is_empty() && !function.get().is_async(),
+    })
+}
+
+/// For a trait's method or an impl of one, the trait's.
+pub fn declared_method(function: FunctionRef<'_>) -> Option<ItemId> {
+    Some(
+        trait_of_method(function)?
+            .id()
+            .child(function.item().name()),
+    )
+}
+
+/// Whether it is a method that the library supplies, in the trait or in an impl. It always ends, and does nothing.
+pub fn is_supplied(function: FunctionRef<'_>) -> bool {
+    let items = function.item().items().get();
+    declared_method(function).is_some_and(|id| items.is_supplied(id))
+}
+
+pub fn trait_of_method<'a>(function: FunctionRef<'a>) -> Option<TraitRef<'a>> {
+    match &function.owner() {
+        OwnerRef::Module | OwnerRef::Final(_) => None,
+        OwnerRef::Trait(of, _) => Some(*of),
+        OwnerRef::Impl(owner) => owner.trait_of(),
+    }
+}
+
+/// Whether its trait gives a method a `spec`. Nothing else there can say when it ends or panics.
+pub fn has_traits_spec(
+    summaries: &Summaries,
+    function: FunctionRef<'_>,
+) -> Result<bool, Error> {
+    Ok(match declared_method(function) {
+        Some(declared) => summaries.required(declared)?.has_guarantees,
+        None => false,
+    })
+}
+
+/// Whether `f-KEYWORD-as-written` exists. It is the clause at its own level, and `f-KEYWORD` lifts it.
+pub fn is_raised(
+    summaries: &Summaries,
+    function: FunctionRef<'_>,
+    keyword: &str,
+) -> Result<bool, Error> {
+    let item = function.item();
+    if keyword.starts_with("io-") || keyword == "ensures" && crate::is_main(item.get()) {
+        return Ok(true);
+    }
+    if keyword.contains("-")
+        || function.get().is_async() && keyword != "requires"
+        || crate::opaque_type_of(item).is_some() && keyword.ends_with("_if")
+    {
+        return Ok(false);
+    }
+
+    if item.get().constant().is_some() || item.get().is_upcast() {
+        let summary = summaries.required(item.id())?;
+        return Ok(keyword == "ensures" && summary.has_ensures);
+    }
+
+    let written = match declared_method(function) {
+        Some(declared) if !keyword.ends_with("_if") => declared,
+        _ => function.id(),
+    };
+    let summary = summaries.required(written)?;
+    Ok(summary.written.iter().any(|it| it.as_str() == keyword))
+}
+
+pub(crate) fn parameter_count(function: FunctionRef<'_>) -> usize {
+    function.ty().children().len().saturating_sub(1)
+}
+
+/// A default method's `total_if` or `allows`. It may run forever, or do anything.
+pub(crate) fn no_guarantee(method: FunctionRef<'_>, keyword: &str) -> Term {
+    constantly(
+        method,
+        if keyword == "total_if" {
+            "Never"
+        } else {
+            "any_effects"
+        },
+    )
+}
+
+/// A condition on a method's arguments that ignores them.
+pub(crate) fn constantly(method: FunctionRef<'_>, answer: &str) -> Term {
+    for_any_call(method, logic(answer))
+}
+
+pub(crate) fn for_any_call(method: FunctionRef<'_>, claim: Term) -> Term {
+    Term::lambda("_", ignoring(parameter_count(method), claim))
+}
+
+/// A method's arguments are its trait's, and then its own lifetimes.
+pub(crate) fn method_arguments<'a>(method: ItemRef<'a>, mut at: Arguments<'a>) -> Arguments<'a> {
+    for index in 0..method
+        .generics()
+        .lifetimes()
+        .len()
+        .saturating_sub(at.regions.len())
+    {
+        at.regions.push(Region::OfCall(checked::to_u32(index)));
+    }
+    at
+}
+
+impl<'a> Terms<'a> {
+    /// A function's result, and then its parameters.
+    pub fn signature(
+        &mut self,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Vec<Value<'a>>, Error> {
+        let (result, parameters) = self.split_signature(function, at)?;
+        let mut all = vec![result];
+        all.extend_from_slice(&parameters);
+        Ok(all)
+    }
+
+    /// The same, with the two apart.
+    pub(crate) fn split_signature(
+        &mut self,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<(Value<'a>, Vec<Value<'a>>), Error> {
+        let output = self.result(function, at)?;
+        let Arguments { values, .. } = self.scope.evaluate_after(function.ty(), 1, at)?;
+        Ok((output, values))
+    }
+
+    /// What its contract says that a function returns.
+    pub fn result(
+        &mut self,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Value<'a>, Error> {
+        if crate::has_longer_result(function)
+            && let Some((declared, of_trait)) = self.as_declared(function, at)?
+        {
+            return self.scope.evaluate(declared.signature().output, &of_trait);
+        }
+        self.scope.evaluate(function.signature().output, at)
+    }
+
+    /// For a method of a trait's impl, the trait's and its arguments.
+    pub fn as_declared(
+        &mut self,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Option<(FunctionRef<'a>, Arguments<'a>)>, Error> {
+        let OwnerRef::Impl(owner) = function.owner() else {
+            return Ok(None);
+        };
+        let Some((declared, witness)) = self.trait_method(function, at)? else {
+            return Ok(None);
+        };
+
+        let (inherited, (_, mut of_trait)) = (
+            owner.item().generics(),
+            self.scope.bound_of(&witness)?,
+        );
+        for region in at.regions.iter().skip(inherited.lifetimes().len()) {
+            of_trait.regions.push(*region);
+        }
+        for value in at.values.iter().skip(inherited.parameters().len()) {
+            of_trait.values.push(value.clone());
+        }
+        Ok(Some((declared, of_trait)))
+    }
+
+    /// The logic's `Callable` for a function at these arguments.
+    pub fn callable(
+        &mut self,
+        summaries: &Summaries,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+        depth: usize,
+    ) -> Result<Term, Error> {
+        let plain = self.apply_to_clauses(logic("callable"), summaries, function, at, depth)?;
+        self.with_starred_of_trait(plain, summaries, function, at)
+    }
+
+    /// A method has its trait's starred clauses. This goes on with the regions of its signature.
+    fn with_starred_of_trait(
+        &mut self,
+        callable: Term,
+        summaries: &Summaries,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Term, Error> {
+        let Some((declared, witness)) = self.trait_method(function, at)? else {
+            return Ok(callable);
+        };
+        if !summaries.required(declared.id())?.has_starred {
+            return Ok(callable);
+        }
+
+        let of_trait = method_arguments(declared.item(), self.scope.bound_of(&witness)?.1);
+        let mut generics = Named::new();
+        for (name, term) in self.instantiate(declared.item(), &of_trait, Selection::All)? {
+            generics.push(&name, term);
+        }
+
+        let starred = Library::Contracts.cite(declared.item().path(), "starred");
+        let starred = crate::at_levels(starred, &of_trait.levels)
+            .apply(Term::Local(self.declarations))
+            .apply(generics.into_record());
+        Ok(
+            logic("with_starred")
+                .apply(callable)
+                .apply(logic("at_each_call").apply(Term::lambda("κ", starred))),
+        )
+    }
+
+    /// Gives a function all the arguments that `callable` takes.
+    pub(crate) fn apply_to_clauses(
+        &mut self,
+        head: Term,
+        summaries: &Summaries,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+        depth: usize,
+    ) -> Result<Term, Error> {
+        let library = summaries.required(function.id())?.library();
+        let mut clauses = Named::new();
+        let guarantees = guarantees_see_ghosts(summaries, function)?;
+        for (name, sees_ghosts) in [
+            ("requires", true),
+            ("ensures", true),
+            ("total_if", guarantees),
+            ("allows", guarantees),
+        ] {
+            let clause = self.cite(library, function.item(), name, at, Selection::Plain)?;
+            clauses.push(
+                name,
+                if sees_ghosts {
+                    clause.apply(Term::Local(depth.saturating_add(1)))
+                } else {
+                    clause
+                },
+            );
+        }
+
+        let signature = self.apply_to_signature(head, library, function, at, depth)?;
+        Ok(signature.apply(Term::lambda("κ", Term::lambda("ghosts", clauses.into_record()))))
+    }
+
+    /// The same for the scope's item, which is a method's default body.
+    pub(crate) fn default_callable(
+        &mut self,
+        summaries: &Summaries,
+        library: Library,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+        depth: usize,
+    ) -> Result<Term, Error> {
+        let mut clauses = Named::new();
+        let suffix = if crate::relied_defaults(summaries, function).is_empty() {
+            ""
+        } else {
+            crate::BY_DEFAULT
+        };
+        for (name, ending) in [("requires", ""), ("ensures", suffix)] {
+            clauses.push(
+                name,
+                self.cite(
+                    library,
+                    function.item(),
+                    &format!("{name}{ending}"),
+                    at,
+                    Selection::Plain,
+                )?
+                .apply(Term::Local(depth.saturating_add(1))),
+            );
+        }
+        for name in ["total_if", "allows"] {
+            let guarantee = if self.unassumed.is_empty() {
+                no_guarantee(function, name)
+            } else {
+                self.cite(
+                    library,
+                    function.item(),
+                    &format!("{name}{}", crate::BY_DEFAULT),
+                    at,
+                    Selection::Plain,
+                )?
+            };
+            clauses.push(name, guarantee);
+        }
+
+        let signature = self.apply_to_signature(logic("callable"), library, function, at, depth)?;
+        let plain = signature.apply(Term::lambda(
+            "κ",
+            Term::lambda("ghosts", clauses.into_record()),
+        ));
+        self.with_starred_of_trait(plain, summaries, function, at)
+    }
+
+    /// Gives `callable`, or a function like it, all of its arguments but the clauses.
+    pub(crate) fn apply_to_signature(
+        &mut self,
+        head: Term,
+        library: Library,
+        function: FunctionRef<'a>,
+        at: &Arguments<'a>,
+        depth: usize,
+    ) -> Result<Term, Error> {
+        let mut picked = at
+            .regions
+            .iter()
+            .filter(|it| matches!(it, Region::OfCall(_)))
+            .count();
+        // One of a block's that is stated as `'static` keeps its position.
+        if crate::names::block_of(function.item().path()).is_some() {
+            picked = picked.max(crate::late_lifetimes(function.item()).len());
+        }
+        let declared = checked::to_u32(picked);
+        self.regions = (depth, declared);
+
+        let (result_type, parameters) = self.split_signature(function, at)?;
+
+        let mut sources = Vec::new();
+        let mut bound = self.bound_lifetimes(&result_type).max(self.bound_count(at));
+        for parameter in &parameters {
+            sources.push(self.source(parameter)?);
+            bound = bound.max(self.bound_lifetimes(parameter));
+        }
+
+        Ok(
+            head.apply(self.receiver(function, &parameters))
+                .apply(quote_index(declared.saturating_add(bound)))
+                .apply(Term::lambda("κ", self.outlives(function, at)?))
+                .apply(Term::lambda("κ", list(sources)))
+                .apply(Term::lambda("κ", self.source(&result_type)?))
+                .apply(self.cite(library, function.item(), "Ghosts", at, Selection::Plain)?),
+        )
+    }
+
+    fn receiver(&self, function: FunctionRef<'_>, parameters: &[Value<'a>]) -> Term {
+        if is_drop(function) {
+            return logic("in_place").apply(quote_bool(true));
+        }
+        match parameters.first().map(|first| first.shape()) {
+            Some(Shape::Built(Head::Reference(Access::Owning))) => logic("in_place").apply(
+                quote_bool(false),
+            ),
+            Some(Shape::Built(Head::Reference(Access::OwningPinned))) => logic("in_place").apply(
+                quote_bool(true),
+            ),
+            _ => logic("as_a_value"),
+        }
+    }
+
+    /// Each method of a higher-ranked bound takes its lifetimes, up to the last that its arguments mention.
+    fn bound_count(&self, at: &Arguments<'a>) -> u32 {
+        let mut count = 0u32;
+        for region in &at.regions {
+            if let Region::Bound { index, .. } = *region {
+                count = count.max(index.saturating_add(1));
+            }
+        }
+        for ty in &at.values {
+            count = count.max(self.bound_lifetimes(ty));
+        }
+        count
+    }
+
+    /// How many of a higher-ranked bound's lifetimes a type needs.
+    fn bound_lifetimes(&self, ty: &Value<'a>) -> u32 {
+        self.bound_outside(ty, 0)
+    }
+
+    /// A function type and a `dyn`'s bound bind lifetimes of their own. `inner` is how many of those enclose `ty`.
+    pub(crate) fn bound_outside(&self, ty: &Value<'a>, inner: u32) -> u32 {
+        let (mut walk, mut needed) = (Preorder::new((ty, inner)), 0u32);
+        while let Some((ty, outer)) = walk.next() {
+            // A closure's type has its function's witnesses, but not the lifetimes that their bounds bind.
+            if let Shape::Assumed(_) = ty.shape() {
+                continue;
+            }
+
+            let inner = ty.binders_inside(outer);
+            for region in ty.regions() {
+                if let Region::Bound { depth, index } = *region
+                    && depth >= inner
+                {
+                    needed = needed.max(index.saturating_add(1));
+                }
+            }
+            walk.enter_with(ty.children_but_impls().as_slice(), inner);
+        }
+        needed
+    }
+}
+
+/// A drop may be given a pinned value, whatever its own receiver says.
+pub fn is_drop(function: FunctionRef<'_>) -> bool {
+    function.get().receiver().is_some()
+        && trait_of_method(function).is_some_and(|of| of.item().lang() == Some(LangItem::Drop))
+}

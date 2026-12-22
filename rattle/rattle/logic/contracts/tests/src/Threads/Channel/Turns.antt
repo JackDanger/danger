@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Contracts for `Condvar/Code.antt`'s functions, for as many notifications as there are credits for.
+--
+-- Only the next notification is promised. Whoever makes it may promise the one after, at another
+-- level. So two threads can each owe the other one, as long as each waits below what it owes.
+mod Turns {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleAssertions.Shares use half, whole
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContractsTests.Threads.Channel.Log {𝓁} use fblank, fentry, freaches
+from RattleContractsTests.Threads.Condvar.Interface {𝓁} use condvar_wait_id, notify_all_id
+from RattleContractsTests.Threads.Levels.Contracts {𝓁} use
+    LeveledGuard, LeveledMutex, Rank, Ticket, fmay_lock, holding_lock, lock_futex
+from RattleContractsTests.Threads.Levels.Credits {𝓁} use fcredits
+from RattleContractsTests.Threads.Levels.Latch {𝓁} use fwill_show
+from RattleContractsTests.Threads.Sync.LockInterface {𝓁} use a_u32, guard_of, guarding, lock_callee
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee, Pointer, ptr, unit
+from RattleMachine.History use Message, View
+from RattleOwnership.Atom {𝓁} use has_promise, has_room, has_word, is_due
+from RattleOwnership.Formula {𝓁} use
+    Formula, Row, fatom, fatomic, feither, fown, fshared, ftrue, fvariable, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use ffalse, fplace
+from RattleOwnership.Model use Model, nil, number
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use Represents, int_type, non_null_type, unit_type
+from RattleOwnership.Word {𝓁} use fseen
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use frunning
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleSpecs.Termination use returns
+from RattleTriples.Measure use Measure, no_calls
+from RattleTriples.Obligations use Futex, Obligation
+from native.Bool use eqb
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Path use ◌≡◌
+
+pub record Condvar : Type 0 where
+  pub word : Pointer
+  pub start : View
+  -- The level of each notification.
+  pub level : ℕ → ℕ
+  -- A notification costs two credits below this.
+  pub credits : ℕ
+  -- Ghost names. Entry j of `log` is the access that made notification j, and entry j of `promises`
+  -- names its obligation. It can be made once `ceiling` reaches j. `turn` is the count so far.
+  pub log : ℕ
+  pub promises : ℕ
+  pub ceiling : ℕ
+  pub turn : ℕ
+
+abbrev pub futex_for : Condvar → (j : ℕ) → Futex
+futex_for c j = lock_futex (c.level j, c.credits) c.word.address
+
+abbrev pub notice_debt : Condvar → (j name : ℕ) → Obligation
+notice_debt c j name = record { name = name; futex = futex_for c j }
+
+abbrev pub owing_notice : Condvar → (j name : ℕ) → Thread → Thread
+owing_notice c j name t = record t { owes = notice_debt c j name ∷ t.owes }
+
+-- One of two halves, which agree on a number.
+abbrev pub fhalf : (γ n : ℕ) → Formula
+fhalf γ n = fvariable γ (half whole) (number n)
+
+-- This thread has seen that many notifications.
+abbrev pub fcounted : (log : ℕ) → ℕ → Formula
+fcounted log zero = ftrue
+fcounted log (suc j) = fsome ℕ λ access. fentry log j access ⋆ fseen (eqb access)
+
+abbrev pub fnotified : Condvar → (j : ℕ) → Message → Formula
+fnotified c j m =
+    fentry c.log j m.access
+    ⋆ (fsome ℕ λ name. fatom (is_due (notice_debt c j name) (eqb m.access)))
+    ⋆ fwill_show c.credits m
+
+-- Notification j is owed, or will never be.
+abbrev pub fnext : Condvar → (j : ℕ) → Formula
+fnext c j =
+    feither
+      (fsome ℕ λ name.
+        fatom (has_promise (notice_debt c j name) true)
+        ⋆ fentry c.promises j name
+        ⋆ fblank c.promises whole (suc j))
+      (fblank c.promises whole j)
+
+-- A waiter for notification k knows that it was promised, and that the count can't pass `most`. So
+-- it can't miss the change, even though the word wraps.
+abbrev pub fwatching : Condvar → (k name most : ℕ) → Formula
+fwatching c k name most =
+    fcounted c.log k ⋆ fentry c.promises k name ⋆ fblank c.ceiling (half whole) most
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub Counts : Condvar → ℕ → Bytes → Type 0
+  Counts c n = Represents (int_type u32) c.word (a_u32 (n % 4294967296))
+
+  abbrev pub fcounting : Condvar → List Message → (count : ℕ) → Formula
+  fcounting c [] _ = ffalse
+  fcounting c (m ∷ older) zero = ftruth (Counts c 0 m.bytes × (older ≡ []))
+  fcounting c (m ∷ older) (suc n) =
+      fgiven (Counts c (suc n) m.bytes × (m.is_update ≡ true) × (m.view m.access ≡ true))
+        (fnotified c n m ⋆ fcounting c older n)
+
+  abbrev pub fcondvar_state : Condvar → List Message → Formula
+  fcondvar_state c messages = fsome ℕ λ count.
+      fcounting c messages count
+      ⋆ fblank c.log whole count
+      ⋆ fhalf c.turn count
+      ⋆ freaches c.ceiling (count - 1)
+      ⋆ fnext c count
+
+  abbrev pub fcondvar_body : Condvar → Formula
+  fcondvar_body c =
+      fsome (List Message)
+        λ messages. fatom (has_word c.word 4 c.start messages) ⋆ fcondvar_state c messages
+
+  -- A `&'static Condvar`.
+  abbrev pub fcondvar : Condvar → Formula
+  fcondvar c = fseen c.start ⋆ fatomic [] (fcondvar_body c)
+
+  -- fn notify_all(&self). It makes notification j, and promises the next if `again`.
+  abbrev pub notify_spec : Condvar → (again : Bool) → Row
+  notify_spec c again = record {
+    Ghost = Lift {0, 𝓁} (Token × Thread × ℕ × ℕ);
+    claim = λ record { lower = z }. record { thread = z.1.id; fold = returns no_calls };
+    parameters = [ non_null_type ];
+    result = unit_type;
+    pre = λ record { lower = z } arguments.
+        let (τ, t, j, name) = z in
+        fgiven ([ ptr c.word ] ≡ arguments) (
+          frunning τ (owing_notice c j name t) (
+            fcondvar c
+            ⋆ fhalf c.turn j
+            ⋆ fentry c.promises j name
+            ⋆ freaches c.ceiling j
+            ⋆ fcredits c.credits 2));
+    post = λ record { lower = z } _.
+        let j = suc z.2 in
+        fsome ℕ λ name.
+          frunning z.0 (record z.1 { owes = cond again (notice_debt c j name ∷ z.1.owes) z.1.owes })
+            (fhalf c.turn j ⋆ fcounted c.log j ⋆ cond again (fentry c.promises j name) ftrue);
+  }
+
+  -- What the caller of `wait` picks.
+  pub record Waiter (c : Condvar) (level : Rank) : Type 𝓁 where
+    pub mutex : Pointer
+    pub guard : Pointer
+    pub ticket : Ticket
+    pub content : Model
+    pub thread : Thread
+    -- The notification that it waits for, and that one's obligation.
+    pub next : ℕ
+    pub name : ℕ
+    -- Any count that it has seen, for its loop's measure.
+    pub earlier : ℕ
+    pub most : ℕ
+    pub no_lap : most < next + 4294967296
+    -- Apart from this lock, all that it owes is above both levels.
+    pub below : AllFrom (suc level.0) thread.owes × AllFrom (suc (c.level next)) thread.owes
+
+  -- fn wait(&self, mutex: &Mutex<T>, guard: Guard<T>) -> Guard<T>. The lock's invariant keeps the turn.
+  abbrev pub wait_spec : Condvar → (level : Rank) (I T : Name) → Measure → Row
+  wait_spec c level I T waits = record {
+    Ghost = Waiter c level;
+    claim = λ z. record { thread = z.thread.id; fold = returns waits };
+    parameters = [ non_null_type, non_null_type, non_null_type ];
+    result = guard_of (concrete_of T);
+    pre = λ z arguments. fgiven ([ ptr c.word, ptr z.mutex, ptr z.guard ] ≡ arguments) (
+        frunning (halved z.ticket.2) (holding_lock level z.ticket z.thread) (
+          fcondvar c
+          ⋆ fwatching c z.next z.name z.most
+          ⋆ fcounted c.log z.earlier
+          ⋆ fshared (LeveledMutex level I T) [] nil z.mutex
+          ⋆ fmay_lock level
+          ⋆ fplace (LeveledGuard [] level z.ticket I T) (guarding z.content) z.guard
+          ⋆ fhalf c.turn z.next
+          ⋆ fwand (fhalf c.turn z.next) (fown I z.content unit)));
+    post = λ z v. fsome ((y : ℕ × ℕ × Model) × (now : ℕ) × z.earlier ≤ z.next × z.next < now) λ r.
+        let ticket : Ticket = (r.0.0, r.0.1, z.ticket.2) in
+        frunning (halved z.ticket.2) (holding_lock level ticket z.thread) (
+          fatom (has_room (guard_of (concrete_of T)) z.guard)
+          ⋆ fown (LeveledGuard [] level ticket I T) (guarding r.0.2) v
+          ⋆ fown I r.0.2 unit
+          ⋆ fcounted c.log r.1
+          ⋆ fblank c.ceiling (half whole) z.most);
+  }
+
+  pub data TurnsDeclares (waits : Measure) : Callee → Row → Type (𝓁 + 1) where
+    notify_declared : (c : Condvar) (again : Bool)
+        → TurnsDeclares waits
+            (record { id = notify_all_id; generic_args = [] })
+            (notify_spec c again)
+    wait_declared : (c : Condvar) (level : Rank) (I T : Name) (glue : Concrete)
+        → TurnsDeclares waits (lock_callee condvar_wait_id T glue) (wait_spec c level I T waits)
+
+abbrev pub turns_exports : Measure → Exports
+turns_exports waits = record no_exports { specs = one_triple_each (TurnsDeclares waits) }

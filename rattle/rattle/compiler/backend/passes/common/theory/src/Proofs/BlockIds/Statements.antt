@@ -1,0 +1,526 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR doesn't look at ids: renumbering a call's arguments renumbers its whole tree.
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌
+from RattleDenotation.Bulk use
+    Transfer, bulk_transfer, comparing, finally, loading, storing, transfer_of
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Context use
+    Action, Context, as_bits, as_bool, concrete, have_types, type_layout
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, after_scope, and_then, by_tries, check_result, choose_nans,
+    context_of, exiting, finish_with, goes_on, load_constant, normally, of_trait, only_first,
+    or_fault, reserving, returned_value, returning, run_action, run_actions, run_arms, run_body,
+    run_fetch, run_function, run_rvalue, run_statement, run_transfer, with_terms, write
+from RattleDenotation.Expressions use
+    Locals, as_witness, begin_storage, end_storage, needed_align, read, store_action, update
+from RattleDenotation.Operations use
+    AtomicOp, Invocation, abort, atomic, atomic_load, call, end_of_scope, for_frame, for_tables,
+    on_memory, on_world, update_if
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleDenotation.Vectors use becomes_bytes
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use allocate_stack, find_static, free_stack, load, store
+from RattleLanguage.Options use bind, find, is_some
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, BulkOp, Function, Local, Operand, Ordering, Place, Rvalue, Statement, Ty,
+    abort, add, arm, assign, block, bulk, call, compare_bytes, copy_bytes, copy_nonoverlapping,
+    fetch, fill_bytes, intrinsic, local_types, loop, otherwise, read_constant, return, seq, skip,
+    store, sub, switch, type_overflow, u8, unreachable, vector, with_storage, with_witness
+from RattleLanguage.Target use Target, big_endian
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use BlockId, Pointer, Value, byte, has_nan, no_provenance, ptr, unit
+from RattleMirOptimizer.BlockIds use KeepsApart, in_invocation, in_pointer, in_value, map_some
+from RattleMirOptimizer.Proofs.BlockIds.Expressions use
+    Acts, bits_stay, bool_stays, callee_depth_stays, depth_stays, evaluate_moves, for_layout,
+    generic_stays, giving, if_typed, laid_out, nan_stays, number_stays, performing, place_moves,
+    pointer_moves, reading, reading_all, same_choice, same_operation, same_result, target_stays,
+    type_stays, witness_stays
+from RattleMirOptimizer.Proofs.BlockIds.Layouts use read_number_stays
+from RattleMirOptimizer.Proofs.BlockIds.Options use
+    Alike, Moved, as_is, both_none, both_some, by_test, either_way, element_moves, equal, from_path,
+    in_any_case, moved_path, moves_to, same, unmoved, via, ◌>>=◌
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use ForeignCodeIgnoresIds, Renumbers, in_bytes
+from RattleMirOptimizer.Proofs.BlockIds.Trees use
+    either, renumbers_abort, renumbers_bind, renumbers_choose, renumbers_cond, renumbers_fault,
+    renumbers_iterate, renumbers_op, renumbers_or_fault, renumbers_pure, renumbers_reserve
+from RattleMirOptimizer.Proofs.BlockIds.Vectors use AllAct, next_action, no_actions, plan_moves
+from RattleMirOptimizer.Proofs.Copying.Calls use after_prologue
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleTrees.Node use ω
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+use RattleTrees.Tree
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ (f : BlockId → BlockId) where
+  abbrev pub in_locals : Locals → Locals
+  in_locals locals x = map_some (in_value f) (locals x)
+
+  abbrev pub in_flow : Flow → Flow
+  in_flow (normally locals) = normally (in_locals locals)
+  in_flow (exiting depth locals) = exiting depth (in_locals locals)
+  in_flow (returning value) = returning (in_value f value)
+
+  pub local_moves :
+      (locals : Locals) (x : Local) → Moved (in_value f) (locals x) (in_locals locals x)
+  local_moves locals x = from_path (locals x) refl
+
+  acting : {o p : Option Action}
+      → Alike (Acts f) o p
+      → Renumbers f (in_value f) (run_action o) (run_action p)
+  acting both_none = renumbers_fault
+  acting (both_some (same_result {a} {b} e)) = renumbers_pure a b e
+  acting (both_some (same_choice arity each)) =
+      renumbers_choose arity _ _ λ a b e. renumbers_or_fault (each a b e)
+  acting (both_some (same_operation o k l commutes each)) =
+      renumbers_op o (λ a. or_fault (k a)) (λ b. or_fault (l b)) commutes
+        λ a. renumbers_or_fault (each a)
+
+  trying : (target : Target) (order : Ordering) (change : Bytes → Bytes) (p : Pointer) (size : ℕ)
+      → ((old : Bytes) → change (in_bytes f old) ≡ in_bytes f (change old))
+      → Renumbers f
+          (in_bytes f)
+          (by_tries target order change p size)
+          (by_tries target order change (in_pointer f p) size)
+  trying target order change p size commutes =
+      renumbers_bind {g = in_bytes f} _
+        (renumbers_op (inl (on_world (atomic order atomic_load p size))) Tree.pure Tree.pure tt
+          λ _. renumbers_pure _ _ refl)
+        (renumbers_iterate (in_bytes f) (in_bytes f) _ _ λ guess.
+          renumbers_bind _
+            (renumbers_or_fault (equal (read_number_stays f target.endianness size guess)))
+            λ expected.
+              renumbers_bind {g = in_bytes f} _
+                (renumbers_op (inl (on_world (atomic order (update_if expected change) p size)))
+                  Tree.pure Tree.pure commutes λ _. renumbers_pure _ _ refl)
+                λ found.
+                  renumbers_bind _
+                    (renumbers_or_fault (equal (read_number_stays f target.endianness size found)))
+                    λ n. renumbers_pure _ _ (by_success (eqb n expected) found))
+    where
+      by_success : (b : Bool) (found : Bytes)
+          → cond b (inr (in_bytes f found)) (inl (in_bytes f found))
+            ≡ either (in_bytes f) (in_bytes f) (cond b (inr found) (inl found))
+      by_success true _ = refl
+      by_success false _ = refl
+
+  fetching : (target : Target) (how : BinaryOp) {o p : Option Action}
+      → Alike (Acts f) o p
+      → Renumbers f (in_value f) (run_fetch target how o) (run_fetch target how p)
+  fetching target how
+        (both_some (
+          same_operation
+            (inl (on_world (atomic order (AtomicOp.update change) p size)))
+            _ _ commutes each)) =
+      renumbers_bind {g = in_bytes f} _
+        (renumbers_cond {b = target.has_fetch how size} refl
+          (renumbers_op (inl (on_world (atomic order (AtomicOp.update change) p size))) Tree.pure
+            Tree.pure commutes λ _. renumbers_pure _ _ refl)
+          (trying target order change p size commutes))
+        λ old. renumbers_or_fault (each old)
+  fetching _ _ _ = renumbers_fault
+
+  pub rvalue_runs : (target : Target) (e : Rvalue) {o p : Option Action}
+      → Alike (Acts f) o p
+      → Renumbers f (in_value f) (run_rvalue target e o) (run_rvalue target e p)
+  rvalue_runs _ (intrinsic (fetch (add _) _ _) _) it = acting it
+  rvalue_runs _ (intrinsic (fetch (sub _) _ _) _) it = acting it
+  rvalue_runs target (intrinsic (fetch how _ _) _) it = fetching target how it
+  rvalue_runs _ _ it = acting it
+
+  all_acting : {o p : List (Option Action)}
+      → AllAct f o p
+      → Renumbers f (map (in_value f)) (run_actions o) (run_actions p)
+  all_acting no_actions = renumbers_pure [] [] refl
+  all_acting (next_action first rest) =
+      renumbers_bind _ (acting first)
+        λ _. renumbers_bind _ (all_acting rest) λ _. renumbers_pure _ _ refl
+
+  abbrev Transfers : Transfer → Transfer → Type 0
+  Transfers a b = Renumbers f (in_value f) (run_transfer a) (run_transfer b)
+
+  after_loading : (from : Pointer) (size : ℕ) (k l : Bytes → Transfer)
+      → ((bytes : Bytes) → Transfers (k bytes) (l (in_bytes f bytes)))
+      → Transfers (loading from size k) (loading (in_pointer f from) size l)
+  after_loading from size k l each =
+      renumbers_op (inl (on_memory (load from size 1))) (λ bytes. run_transfer (k bytes))
+        (λ bytes. run_transfer (l bytes)) tt each
+
+  storing_moves : (to : Pointer) (size : ℕ) (bytes : Bytes)
+      → Transfers (storing to size bytes) (storing (in_pointer f to) size (in_bytes f bytes))
+  storing_moves to size bytes = acting (
+      performing f (on_memory (store to size 1 bytes)) {k = λ _. some unit} {l = λ _. some unit} tt
+        λ _. moves_to refl)
+
+  copying : (to from : Pointer) (size : ℕ)
+      → Transfers
+          (loading from size (storing to size))
+          (loading (in_pointer f from) size (storing (in_pointer f to) size))
+  copying to from size =
+      after_loading from size (storing to size) (storing (in_pointer f to) size)
+        (storing_moves to size)
+
+  transfer_moves : (operation : BulkOp) (first : Pointer) (second : Value) (size : ℕ)
+      → Alike Transfers
+          (transfer_of operation first second size)
+          (transfer_of operation (in_pointer f first) (in_value f second) size)
+  transfer_moves copy_bytes to (ptr from) size = both_some (copying to from size)
+  transfer_moves copy_nonoverlapping to (ptr from) size =
+      either_way _ (both_some (copying to from size)) both_none
+  transfer_moves fill_bytes to v size =
+      via (number_stays f u8 v) >>= λ n. both_some (storing_moves to size λ _. byte n no_provenance)
+  transfer_moves compare_bytes left (ptr right) size = both_some (
+      after_loading left size (rest right) (rest (in_pointer f right)) λ a.
+        after_loading right size (λ b. finally (comparing size a b))
+          (λ b. finally (comparing size (in_bytes f a) b)) λ b. acting (compares a b))
+    where
+      rest : Pointer → Bytes → Transfer
+      rest p a = loading p size λ b. finally (comparing size a b)
+
+      compares : (a b : Bytes)
+          → Alike (Acts f) (comparing size a b) (comparing size (in_bytes f a) (in_bytes f b))
+      compares a b = do
+        _ ← via (equal (read_number_stays f big_endian size a))
+        _ ← via (equal (read_number_stays f big_endian size b))
+        giving refl
+  transfer_moves _ _ _ _ = both_none
+
+  bulk_moves : (context : Context) (operation : BulkOp) (values : List Value)
+      → Alike Transfers
+          (bulk_transfer context operation values)
+          (bulk_transfer context operation (map (in_value f) values))
+  bulk_moves _ operation [ ptr first, second, size ] =
+      via (number_stays f _ size) >>= transfer_moves operation first second
+  bulk_moves _ _ _ = both_none
+
+  if_alike : {A B : Type 0} {R : A → A → Type 0} {h : B → B} {o p : Option A} {k l : A → Code B}
+      → Alike R o p
+      → ((a b : A) → R a b → Renumbers f h (k a) (l b))
+      → Renumbers f h (Tree.◌>>=◌ (or_fault o) k) (Tree.◌>>=◌ (or_fault p) l)
+  if_alike {k} {l} both_none _ = rw (fault-bind k, fault-bind l) renumbers_fault
+  if_alike {k} {l} (both_some {a} {b} it) next = rw (pure-bind a k, pure-bind b l) (next a b it)
+
+  after_block_moves : (flow : Flow) → after_block (in_flow flow) ≡ in_flow (after_block flow)
+  after_block_moves (exiting zero _) = refl
+  after_block_moves _ = refl
+
+  after_iteration_moves : (flow : Flow)
+      → after_iteration (in_flow flow) ≡ either in_locals in_flow (after_iteration flow)
+  after_iteration_moves (exiting zero _) = refl
+  after_iteration_moves _ = refl
+
+  only_first_moves : (count : ℕ) (locals : Locals)
+      → only_first count (in_locals locals) ≡ in_locals (only_first count locals)
+  only_first_moves count locals = fun_ext λ x. grind_qf
+
+  after_scope_moves : (count : ℕ) (flow : Flow)
+      → after_scope count (in_flow flow) ≡ in_flow (after_scope count flow)
+  after_scope_moves count (normally locals) = ap normally (only_first_moves count locals)
+  after_scope_moves count (exiting depth locals) =
+      ap (exiting depth) (only_first_moves count locals)
+  after_scope_moves _ _ = refl
+
+  update_moves : (locals : Locals) (x : Local) (v : Value)
+      → update (in_locals locals) x (in_value f v) ≡ in_locals (update locals x v)
+  update_moves locals x v = fun_ext λ y.
+      elim (eqb y x)
+        as (λ b.
+          cond b (some (in_value f v)) (in_locals locals y)
+          ≡ map_some (in_value f) (cond b (some v) (locals y))) [ true ↦ refl | false ↦ refl ]
+
+mod _ (f : BlockId → BlockId) (apart : KeepsApart f) where
+  choosing_nans : {o p : Option Value}
+      → Moved (in_value f) o p
+      → (context : Context) → Renumbers f unmoved (choose_nans o) (choose_nans p)
+  choosing_nans both_none _ = renumbers_pure 0 0 refl
+  choosing_nans (both_some {a} it) context =
+      renumbers_cond (ap has_nan it.path ∙ nan_stays f apart context a)
+        (renumbers_choose ω Tree.pure Tree.pure λ a b e. renumbers_pure a b e)
+        (renumbers_pure 0 0 refl)
+
+  mod _ (context : Context) (types : List Ty) (locals : Locals) where
+    operand_moves : (source : Operand)
+        → Moved (in_value f) (read context locals source) (read context (in_locals f locals) source)
+    operand_moves = reading f apart context locals _ (local_moves f locals)
+
+    writing : (x : Local) (v : Value)
+        → Moved
+            (in_locals f)
+            (write context types locals x v)
+            (write context types (in_locals f locals) x (in_value f v))
+    writing x v = do
+      ty ← as_is (get_elem? types x)
+      by_test (type_stays f apart context v ty)
+          (moves_to {a = update locals x v} (update_moves f locals x v))
+
+    finishing_with : (x : Local) (v : Value)
+        → Renumbers f
+            (in_flow f)
+            (finish_with context types locals x v)
+            (finish_with context types (in_locals f locals) x (in_value f v))
+    finishing_with x v = renumbers_or_fault (
+        ◌>>=◌ {k = λ it. some (normally it)} {l = λ it. some (normally it)} (via (writing x v))
+          λ _. moves_to refl)
+
+    finishing : (x : Local) {t u : Code Value}
+        → Renumbers f (in_value f) t u
+        → Renumbers f
+            (in_flow f)
+            (Tree.◌>>=◌ t (finish_with context types locals x))
+            (Tree.◌>>=◌ u (finish_with context types (in_locals f locals) x))
+    finishing x first = renumbers_bind _ first (finishing_with x)
+
+    store_moves : (place : Place) (source : Operand) (nans : ℕ)
+        → Alike
+            (Acts f)
+            (store_action context locals place source nans)
+            (store_action context (in_locals f locals) place source nans)
+    store_moves place source nans =
+        place_moves f apart context locals _ (local_moves f locals) place _ _ λ p ty.
+          laid_out f apart context ty λ layout blind. do
+            bytes ← via (via (operand_moves source) >>= blind.encodes nans)
+            performing f (on_memory (store p layout.size (needed_align place layout.align) bytes))
+                tt λ _. moves_to refl
+
+  mod _ (context : Context) (ty : Ty) where
+    constant_loads : (held : Held)
+        → Renumbers f (in_value f) (load_constant context ty held) (load_constant context ty held)
+    constant_loads (by_table _) = renumbers_pure _ _ refl
+    constant_loads (by_static id) =
+        renumbers_bind {g = in_pointer f} _
+          (renumbers_op (inl (on_memory (find_static id))) Tree.pure Tree.pure tt
+            λ _. renumbers_pure _ _ refl)
+          λ p. acting f (
+            for_layout f apart context ty λ layout blind.
+              performing f (on_memory (load p layout.size layout.align)) {l = layout.decode} tt
+                blind.decodes)
+
+    beginning : Alike (Acts f) (begin_storage context ty) (begin_storage context ty)
+    beginning = do
+      own ← as_is (concrete context ty)
+      laid_out f apart context own λ layout _.
+          performing f (on_memory (allocate_stack layout.size layout.align)) tt λ _. moves_to refl
+
+    ending : (v : Value)
+        → Alike (Acts f) (end_storage context ty v) (end_storage context ty (in_value f v))
+    ending v = do
+      layout ← as_is (type_layout context ty)
+      p ← via (pointer_moves f v)
+      performing f (on_memory (free_stack p layout.size)) tt λ _. moves_to refl
+
+  renumbers_reserve_then : (needed : Bool) {t u : Code Flow} {rest : Locals → Code Flow}
+      → Renumbers f (in_flow f) t u
+      → ((locals : Locals) → Renumbers f (in_flow f) (rest locals) (rest (in_locals f locals)))
+      → Renumbers f
+          (in_flow f)
+          (Tree.◌>>=◌ (reserving needed for_tables t) (and_then rest))
+          (Tree.◌>>=◌ (reserving needed for_tables u) (and_then rest))
+  renumbers_reserve_then needed {rest} first next =
+      renumbers_bind {k = and_then rest} (and_then rest) (renumbers_reserve needed for_tables first)
+        (elim [ normally locals ↦ next locals | _ ↦ renumbers_pure _ _ refl ])
+
+  mutual
+    pub statement_runs : (context : Context) (types : List Ty) (it : Statement) (locals : Locals)
+        → Renumbers f
+            (in_flow f)
+            (run_statement context types it locals)
+            (run_statement context types it (in_locals f locals))
+    statement_runs context types (assign x rvalue) locals = finishing context types locals x (
+        rvalue_runs f context.declarations.target rvalue
+          (evaluate_moves f apart context locals _ (local_moves f locals) rvalue))
+    statement_runs context types (store place source) locals =
+        renumbers_bind _ (choosing_nans (operand_moves context types locals source) context) λ nans.
+          renumbers_bind _ (acting f (store_moves context types locals place source nans))
+            λ _. renumbers_pure _ _ refl
+    statement_runs context types (vector x operation) locals =
+        renumbers_bind _
+          (choosing_nans
+            (in_any_case (becomes_bytes operation) (operand_moves context types locals)) context)
+          λ nans.
+            if_alike f
+              (in_any_case (get_elem? types x)
+                λ ty. plan_moves f apart context locals _ (local_moves f locals) ty nans operation)
+              λ a b plans. renumbers_bind _ (all_acting f plans.lanes) λ values.
+                subst⁻¹
+                  (λ v.
+                    Renumbers f (in_flow f) (finish_with context types locals x (a.result values))
+                      (finish_with context types (in_locals f locals) x v))
+                  (plans.result values) (finishing_with context types locals x (a.result values))
+    statement_runs context types (bulk x operation sources) locals =
+        if_alike f
+          (◌>>=◌ {l = bulk_transfer context operation}
+            (via (reading_all f apart context locals _ (local_moves f locals) sources))
+            (bulk_moves f context operation))
+          λ _ _ it. finishing context types locals x it
+    statement_runs context types (call x name sources) locals =
+        renumbers_bind _
+          (renumbers_cond (callee_depth_stays f apart context locals _ (local_moves f locals) name)
+            (renumbers_abort type_overflow)
+            (renumbers_or_fault
+              (target_stays f apart context locals _ (local_moves f locals) name)))
+          λ callee.
+            renumbers_bind _
+              (renumbers_or_fault
+                (reading_all f apart context locals _ (local_moves f locals) sources))
+              λ values.
+                renumbers_bind _
+                  (renumbers_or_fault (same {o = bind (get_elem? types x) (concrete context)}))
+                  λ result. finishing context types locals x (
+                    renumbers_op (inr (call callee values result)) Tree.pure Tree.pure tt
+                      λ _. renumbers_pure _ _ refl)
+    statement_runs context types (read_constant x source trait index) locals =
+        renumbers_bind _
+          (renumbers_cond (depth_stays f apart context locals _ (local_moves f locals) source)
+            (renumbers_abort type_overflow)
+            (renumbers_or_fault
+              (generic_stays f apart context locals _ (local_moves f locals) source)))
+          λ witness.
+            renumbers_bind _
+              (renumbers_or_fault (same {o = constant_of context.declarations witness trait index}))
+              λ held.
+                renumbers_bind _ (renumbers_or_fault (same {o = get_elem? types x}))
+                  λ ty. finishing context types locals x (constant_loads context ty held)
+    statement_runs context types (with_storage x ty body) locals =
+        renumbers_bind _ (acting f (beginning context ty)) λ v.
+          renumbers_bind _ (renumbers_or_fault (writing context types locals x v)) λ inner.
+            renumbers_bind _ (body_runs context types body inner)
+              λ _. renumbers_bind _ (acting f (ending context ty v)) λ _. renumbers_pure _ _ refl
+    statement_runs context types (with_witness table trait terms variables body) locals =
+        renumbers_bind _
+          (renumbers_or_fault (
+            ◌>>=◌ {l = of_trait context.declarations trait}
+              (via (
+                ◌>>=◌ {l = as_witness} (via (operand_moves context types locals table))
+                  (witness_stays f)))
+              λ _. same))
+          λ witness. renumbers_reserve true _ (
+            renumbers_cond refl
+              (renumbers_reserve true _ (
+                renumbers_bind _
+                  (body_runs (with_terms context witness terms) (types ++ variables) body locals)
+                  λ flow. renumbers_reserve true end_of_scope (
+                    renumbers_pure (after_scope (length types) flow) _
+                      (after_scope_moves f (length types) flow))))
+              (renumbers_abort type_overflow))
+    statement_runs context types (Statement.cond test on_true on_false) locals =
+        renumbers_bind _
+          (renumbers_or_fault
+            (◌>>=◌ {l = as_bool} (via (operand_moves context types locals test)) (bool_stays f)))
+          λ holds.
+            renumbers_cond {b = holds} refl (body_runs context types on_true locals)
+              (body_runs context types on_false locals)
+    statement_runs context types (switch source arms) locals =
+        renumbers_bind _
+          (renumbers_or_fault
+            (◌>>=◌ {l = as_bits} (via (operand_moves context types locals source)) (bits_stay f)))
+          λ bits. arms_run context types arms bits locals
+    statement_runs context types (block body) locals =
+        renumbers_bind _ (body_runs context types body locals)
+          λ flow. renumbers_pure (after_block flow) _ (after_block_moves f flow)
+    statement_runs context types (loop body) locals =
+        renumbers_iterate (in_locals f) (in_flow f) _ _
+          (λ current.
+            renumbers_bind _ (body_runs context types body current)
+              λ flow. renumbers_pure (after_iteration flow) _ (after_iteration_moves f flow))
+          locals
+    statement_runs context types (return source) locals = renumbers_or_fault (
+        ◌>>=◌ {k = λ v. some (returning v)} {l = λ v. some (returning v)}
+          (via (operand_moves context types locals source)) λ _. moves_to refl)
+    statement_runs _ _ (abort kind) _ = renumbers_abort kind
+    statement_runs _ _ unreachable _ = renumbers_fault
+    statement_runs _ _ _ _ = renumbers_pure _ _ refl
+
+    pub body_runs : (context : Context) (types : List Ty) (it : Body) (locals : Locals)
+        → Renumbers f
+            (in_flow f)
+            (run_body context types it locals)
+            (run_body context types it (in_locals f locals))
+    body_runs _ _ skip _ = renumbers_pure _ _ refl
+    body_runs context types (seq first rest) locals =
+        renumbers_reserve_then (is_some (late_method first))
+          (statement_runs context types first locals) λ next. body_runs context types rest next
+
+    arms_run : (context : Context) (types : List Ty) (it : Arms) (bits : ℕ) (locals : Locals)
+        → Renumbers f
+            (in_flow f)
+            (run_arms context types it bits locals)
+            (run_arms context types it bits (in_locals f locals))
+    arms_run context types (arm keys body rest) bits locals =
+        renumbers_cond {b = is_some (find (eqb bits) keys)} refl
+          (body_runs context types body locals) (arms_run context types rest bits locals)
+    arms_run context types (otherwise body) _ locals = body_runs context types body locals
+
+  types_stay : (context : Context) (values : List Value) (types : List Ty)
+      → have_types context (map (in_value f) values) types ≡ have_types context values types
+  types_stay context (v ∷ values) (ty ∷ types) =
+      rw (type_stays f apart context v ty, types_stay context values types)
+  types_stay _ _ _ = refl
+
+  pub function_runs : (context : Context) (it : Function) (arguments : List Value)
+      → Renumbers f
+          (in_value f)
+          (run_function context it arguments)
+          (run_function context it (map (in_value f) arguments))
+  function_runs context it arguments =
+      renumbers_bind _
+        (renumbers_or_fault {g = in_locals f} (
+          by_test (types_stay context arguments it.parameters) (
+            moves_to {a = get_elem? arguments}
+              (fun_ext λ i. moved_path (element_moves (in_value f) arguments i)))))
+        λ locals.
+          renumbers_bind _ (body_runs context (local_types it) it.body locals)
+            λ flow. renumbers_or_fault (result_moves flow)
+    where
+      result_moves : (flow : Flow)
+          → Moved
+              (in_value f)
+              (returned_value context it.result flow)
+              (returned_value context it.result (in_flow f flow))
+      result_moves (returning v) = if_typed f apart context v it.result
+      result_moves _ = both_none
+
+  pub after_prologue_runs :
+      (declarations : Declarations) (it : Function) (generic_args : List Concrete)
+      (arguments : List Value) (result : Concrete)
+      → Renumbers f
+          (in_value f)
+          (after_prologue declarations it generic_args arguments result)
+          (after_prologue declarations it generic_args (map (in_value f) arguments) result)
+  after_prologue_runs declarations it generic_args arguments result =
+      renumbers_bind _ (renumbers_or_fault (same {o = context_of declarations it generic_args}))
+        λ context.
+          renumbers_cond {b = goes_on context it arguments result}
+            {c = goes_on context it (map (in_value f) arguments) result}
+            (rw (types_stay context arguments it.parameters))
+            (renumbers_bind _ (renumbers_or_fault (same {o = check_result context it result}))
+              λ _. function_runs context it arguments)
+            (renumbers_abort type_overflow)
+
+  pub call_ignores_ids : (program : Program)
+      → ForeignCodeIgnoresIds program
+      → (invocation : Invocation)
+      → Renumbers f
+          (in_value f)
+          (enter program invocation)
+          (enter program (in_invocation f invocation))
+  call_ignores_ids program foreign (call callee arguments result) = go (program.functions callee.id)
+    where
+      go : (found : Option Function)
+          → Renumbers f
+              (in_value f)
+              (tree_for program found (call callee arguments result))
+              (tree_for program found (call callee (map (in_value f) arguments) result))
+      go none = renumbers_reserve true for_frame (foreign f apart callee.id arguments result)
+      go (some it) = renumbers_reserve true for_frame (
+          renumbers_reserve (builds_tables it)
+            for_tables
+            (after_prologue_runs program.declarations it callee.generic_args arguments result))

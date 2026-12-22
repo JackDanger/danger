@@ -1,0 +1,230 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A mutex with a level. It has the code of `Sync/LockInterface.antt`'s, and the same client's
+-- invariant I. Whoever locks it owes a wake-up until they unlock it.
+mod Contracts {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleContracts.Forms.PayingDrop {𝓁} use paying_drop
+from RattleContractsTests.Queue.Mir.Ids use guard_drop_id, guard_get_id, mutex_lock_id
+from RattleContractsTests.Support.Effects use MayWait, MayWake
+from RattleContractsTests.Threads.Levels.Credits {𝓁} use fcredit_below
+from RattleContractsTests.Threads.Sync.LockInterface {𝓁} use
+    NoInvariant, get_contract, guard_of, guarding, lock_callee, mutex_of
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Pointer, ptr, unit
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Builtin {𝓁} use Mut, Ref, field_names
+from RattleOwnership.Formula {𝓁} use Formula, Row, falive, fatom, fown, fshared, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Formula.Forms {𝓁} use fplace
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Model use Model, listed, nil, number, pair
+from RattleOwnership.Name {𝓁} use
+    Name, a_model, a_token, args, concrete_of, datum, fixed, item, region
+from RattleOwnership.References use mut
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use non_null_type, unit_type
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use frunning, the_logic
+from RattleSpecs.Forms.Debts use SameDebts
+from RattleSpecs.Forms.Needs use AllFrom, OwesLittle
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract, row_of
+from RattleSpecs.Owing {0, 𝓁} use Owing, owing_spec
+from RattleSpecs.Witness {𝓁} use any_caller
+from RattleTriples.Fold use Fold
+from RattleTriples.Measure use Measure
+from RattleTriples.Obligations use Futex, Obligation
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use subst, sym, ◌≡◌
+
+-- A lock's level, and a bound on the credits that pay for taking it.
+abbrev pub Rank : Type 0
+Rank = ℕ × ℕ
+
+abbrev pub rank_model : Rank → Model
+rank_model r = pair (number r.0) (number r.1)
+
+abbrev pub LeveledMutex : (level : Rank) (I T : Name) → Name
+LeveledMutex level I T =
+    item (mutex_of (concrete_of T)) 700
+      (args (datum (a_model (rank_model level))) (args (fixed I) (fixed T)))
+
+-- A ghost name, the address of the lock's word, and the locker's token. A guard keeps half of that
+-- token, since a mutex that came back to its owner locked would have nobody to wake its sleepers.
+abbrev pub Ticket : Type 0
+Ticket = ℕ × ℕ × Token
+
+abbrev pub lock_futex : (level : Rank) (address : ℕ) → Futex
+lock_futex level address = record {
+  address = address;
+  level = level.0;
+  credits = level.1;
+  place = 0;
+  sole = none;
+}
+
+abbrev pub debt_of : (level : Rank) → Ticket → Obligation
+debt_of level ticket = record { name = ticket.0; futex = lock_futex level ticket.1 }
+
+abbrev pub holding_lock : (level : Rank) → Ticket → Thread → Thread
+holding_lock level ticket t = record t { owes = debt_of level ticket ∷ t.owes }
+
+abbrev pub guard_args : Lifetime → (level : Rank) → Ticket → (I T : Name) → Name
+guard_args κ level ticket I T = field_names [ region κ,
+    datum (a_model (listed [ rank_model level, number ticket.0, number ticket.1 ])),
+    datum (a_token ticket.2), fixed I, fixed T ]
+
+abbrev pub LeveledGuard : Lifetime → (level : Rank) → Ticket → (I T : Name) → Name
+LeveledGuard κ level ticket I T =
+    item (guard_of (concrete_of T)) 701 (guard_args κ level ticket I T)
+
+abbrev pub leveled_lock_id : ℕ
+leveled_lock_id = mutex_lock_id
+
+abbrev pub leveled_get_id : ℕ
+leveled_get_id = guard_get_id
+
+abbrev pub leveled_unlock_id : ℕ
+leveled_unlock_id = guard_drop_id
+
+-- Taking this lock can get ahead of other threads, so each time costs a credit.
+abbrev pub fmay_lock : Rank → Formula
+fmay_lock level = fcredit_below level.1
+
+-- fn lock(&'κ self) -> Guard<'κ, T>. The caller picks the reference, and a token, half of which the
+-- guard keeps. Every lock that the thread holds is higher.
+abbrev pub leveled_lock : (level : Rank) (I T : Name) → Lifetime → Fold → Owing
+leveled_lock level I T κ fold = record {
+  contract = record {
+    parameters = [ non_null_type ];
+    result = guard_of (concrete_of T);
+    Ghost = Pointer × (ρ : Token) × ρ.lifetime ⊑ κ;
+    arguments = λ g. [ ptr g.0 ];
+    fold = λ _. fold;
+    during = λ _. κ;
+    Suits = λ _ t. AllFrom (suc level.0) t.owes;
+    pre = λ g.
+        fown (Ref κ (LeveledMutex level I T)) nil (ptr g.0) ⋆ fmay_lock level ⋆ falive (halved g.1);
+    post = λ _ _. ftrue;
+  };
+  Outcome = ℕ × ℕ × Model;
+  owes = λ g y debts. debt_of level (y.0, y.1, g.1) ∷ debts;
+  post =
+      λ g y v. fown (LeveledGuard κ level (y.0, y.1, g.1) I T) (guarding y.2) v ⋆ fown I y.2 unit;
+}
+
+-- The same for a proof by hand, where the guard keeps half of the caller's own token.
+abbrev pub leveled_lock_spec : (level : Rank) (I T : Name) → Lifetime → Fold → Row
+leveled_lock_spec level I T κ fold = record {
+  Ghost =
+      Lift {0, 𝓁}
+        (Pointer × (τ : Token) × (t : Thread) × τ.lifetime ⊑ κ × AllFrom (suc level.0) t.owes);
+  claim = λ record { lower = z }. record { thread = z.2.id; fold = fold };
+  parameters = [ non_null_type ];
+  result = guard_of (concrete_of T);
+  pre = λ record { lower = z } arguments.
+      fgiven ([ ptr z.0 ] ≡ arguments)
+        (frunning z.1 z.2 (fshared (LeveledMutex level I T) κ nil z.0 ⋆ fmay_lock level));
+  post = λ record { lower = z } v. fsome (ℕ × ℕ × Model) λ y.
+      let ticket : Ticket = (y.0, y.1, z.1) in
+      frunning (halved z.1) (holding_lock level ticket z.2)
+        (fown (LeveledGuard κ level ticket I T) (guarding y.2) v ⋆ fown I y.2 unit);
+}
+
+-- fn get(&'α mut self) -> &'α mut T. The caller picks the reference, its name and the content's model.
+abbrev pub leveled_get_contract :
+    (level : Rank) → Ticket → (I T : Name) (α κ : Lifetime) → Fold → Contract
+leveled_get_contract level ticket I T α κ fold = record (get_contract I T α κ fold) {
+  pre = λ z. fown (Mut α (LeveledGuard κ level ticket I T)) (mut z.1 (guarding z.2)) (ptr z.0);
+}
+
+-- Unlocks a guard in place. The caller picks its address, its content's model and the other debts.
+abbrev pub unlock_owing : (level : Rank) → Ticket → (I T : Name) → Lifetime → Fold → Owing
+unlock_owing level ticket I T κ fold = record {
+  contract = record {
+    parameters = [ non_null_type ];
+    result = unit_type;
+    Ghost = Pointer × Model × List Obligation;
+    arguments = λ g. [ ptr g.0 ];
+    fold = λ _. fold;
+    during = λ _. κ;
+    Suits = λ g t. SameDebts t.owes (debt_of level ticket ∷ g.2);
+    pre = λ g. fplace (LeveledGuard κ level ticket I T) (guarding g.1) g.0 ⋆ fown I g.1 unit;
+    post = λ g _. fatom (has_room (guard_of (concrete_of T)) g.0);
+  };
+  Outcome = Unit {0};
+  owes = λ g _ _. g.2;
+  post = λ _ _ _. falive (halved ticket.2);
+}
+
+-- With no invariant to restore, unlocking is the guard's `Drop`.
+abbrev pub leveled_drop : (level : Rank) → Ticket → Name → Lifetime → Fold → Owing
+leveled_drop level ticket T κ fold =
+    paying_drop (LeveledGuard κ level ticket NoInvariant T) κ
+      (record { needs = λ _. any_caller fold; ends = λ _. [] }) [ debt_of level ticket ]
+      (falive (halved ticket.2))
+
+-- Unlocking for a proof by hand, where the guard is the latest.
+abbrev pub leveled_unlock_spec : (level : Rank) → Ticket → (I T : Name) → Lifetime → Fold → Row
+leveled_unlock_spec level ticket I T κ fold = record {
+  Ghost = Lift {0, 𝓁} (Pointer × Model × Thread × ticket.2.lifetime ⊑ κ);
+  claim = λ record { lower = z }. record { thread = z.2.id; fold = fold };
+  parameters = [ non_null_type ];
+  result = unit_type;
+  pre = λ record { lower = z } arguments. fgiven ([ ptr z.0 ] ≡ arguments) (
+      frunning (halved ticket.2) (holding_lock level ticket z.2)
+        (fplace (LeveledGuard κ level ticket I T) (guarding z.1) z.0 ⋆ fown I z.1 unit));
+  post = λ record { lower = z } _.
+      frunning ticket.2 z.2 (fatom (has_room (guard_of (concrete_of T)) z.0));
+}
+
+-- Each holds for every fold that allows its effects, so total code may call it.
+pub data LeveledDeclares : Callee → Row → Type (𝓁 + 1) where
+  owing_lock_declared :
+      (level : Rank) (I T : Name) (glue : Concrete) (κ : Lifetime) (fold : Fold)
+      ⦃waits : MayWait fold⦄
+      → LeveledDeclares
+          (lock_callee leveled_lock_id T glue)
+          (owing_spec (leveled_lock level I T κ fold))
+  owing_unlock_declared :
+      (level : Rank) (ticket : Ticket) (I T : Name) (glue : Concrete) (κ : Lifetime) (fold : Fold)
+      ⦃wakes : MayWake fold⦄
+      → LeveledDeclares
+          (lock_callee leveled_unlock_id T glue)
+          (owing_spec (unlock_owing level ticket I T κ fold))
+  leveled_drop_declared :
+      (level : Rank) (ticket : Ticket) (T : Name) (glue : Concrete) (κ : Lifetime) (fold : Fold)
+      ⦃wakes : MayWake fold⦄
+      → LeveledDeclares
+          (lock_callee leveled_unlock_id T glue)
+          (owing_spec (leveled_drop level ticket T κ fold))
+  leveled_lock_declared :
+      (level : Rank) (I T : Name) (glue : Concrete) (κ : Lifetime) (fold : Fold)
+      ⦃waits : MayWait fold⦄
+      → LeveledDeclares (lock_callee leveled_lock_id T glue) (leveled_lock_spec level I T κ fold)
+  leveled_get_declared :
+      (level : Rank) (ticket : Ticket) (I T : Name) (glue : Concrete) (α κ : Lifetime) (fold : Fold)
+      → α ⊑ κ
+      → LeveledDeclares
+          (lock_callee leveled_get_id T glue)
+          (row_of (leveled_get_contract level ticket I T α κ fold))
+  leveled_unlock_declared :
+      (level : Rank) (ticket : Ticket) (I T : Name) (glue : Concrete) (κ : Lifetime) (fold : Fold)
+      ⦃wakes : MayWake fold⦄
+      → LeveledDeclares
+          (lock_callee leveled_unlock_id T glue)
+          (leveled_unlock_spec level ticket I T κ fold)
+
+pub owes_above : (measure : Option Measure) (level : ℕ) (O : List Obligation)
+    → OwesLittle measure (suc level) O
+    → AllFrom (suc level) O
+owes_above none level O clear = subst (AllFrom (suc level)) (sym clear) tt
+owes_above (some _) level O above = above
+
+pub from_lower : (level : ℕ) (O : List Obligation) → AllFrom (suc level) O → AllFrom level O
+from_lower level [] h = tt
+from_lower level (o ∷ rest) (this, others) = (omega, from_lower level rest others)

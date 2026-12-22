@@ -1,0 +1,427 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Testing what a check will read, before it starts.
+//!
+//! `marks` is where the result keeps what had been tested, so that `tested` can go on.
+//! Each of these gives `None` if something that it leads to is missing or ill formed.
+
+ghost { from Rattle.body.specs.Internal.Testing use AreStructured };
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.known.specs.Admissible use IsGoodWorld, reach_within };
+ghost { from Rattle.known.specs.Admitting use IsAdmitted };
+ghost { from Rattle.known.specs.Bodies use AllStart, AreReady, bodies_of };
+ghost { from Rattle.known.specs.Calls use IsReached, SeesCallee, SeesMethod, method_id };
+ghost { from Rattle.known.specs.Entries use HasImpl, IsFrom, Names };
+ghost { from Rattle.known.specs.Internal.Accepting use AreAccepted, FindsCallees, present };
+ghost { from Rattle.known.specs.Scopes use reach_by };
+ghost { from Rattle.known.specs.World use IsItem, IsSound, reach_of };
+ghost { from Rattle.types.specs.Internal.LocalIndex use IsIndexOf };
+ghost { from Rattle.types.specs.Internal.Marks use marks_of };
+ghost { from Rattle.types.specs.Internal.Viewing use seen };
+ghost { from Rattle.types.specs.Items use lang_id };
+ghost { from Rattle.types.specs.Checks.Reachable use IsGood, has_passed };
+ghost { from Rattle.types.specs.Checks.Tested use StayMarked };
+ghost { from Rattle.types.specs.Views use world_of };
+ghost { from RattleLemmas.Options use IfSome, IsSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use super::listing::{Listing, Snapshots};
+use super::{Known, Marks};
+use base::ItemId;
+use body::{Callee, Ranged};
+use types::{Item, ItemKind, LocalIndex, Sort, Table, Tested, View, fits_its_trait};
+
+impl<'a> Known<'a> {
+    /// With no items of a function's own.
+    pub fn of_crate(tested: &Tested<'a>, marks: &'a mut Marks) -> Option<Self>
+        ensures {
+            IfSome result λ it.
+              (it.items.now ≡ tested.now.items.now)
+              × (it.marks.now.value ≡ marks_of tested.now)
+              × (it.local.now ≡ [])
+        }
+    {
+        let items = tested.items();
+        if !items.is_closed() {
+            return None;
+        }
+        *marks = tested.marks();
+        Some(Known {
+            items,
+            marks,
+            local: &[],
+            index: LocalIndex::none(),
+            snapshots: &[],
+        })
+    }
+
+    /// The bodies are tested too. Each has to start with `inherited` lifetimes.
+    pub fn of_bodies<'t: 'a>(
+        tested: &mut Tested<'t>,
+        marks: &'a mut Marks,
+        listing: &'a mut Listing,
+        local: &'a [Item],
+        inherited: usize,
+        bodies: &[(ItemId, Ranged<'_>)],
+    ) -> Option<Self>
+        ensures own { IfSome result λ it. AreReady it inherited bodies.now }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        let (index, snapshots) = listing.fill(local);
+        if !reach_bodies(tested, local, index, bodies) {
+            return None;
+        }
+        let known = Known::new(tested, marks, local)?.listed(index, snapshots);
+        if known.has_bodies(known.view(), inherited, bodies, &[]) {
+            Some(known)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn marks_for<'b, 't: 'b>(
+        tested: &mut Tested<'t>,
+        local: &'b [Item],
+        by_id: LocalIndex<'b>,
+        inherited: usize,
+        bodies: &[(ItemId, Ranged<'_>)],
+        may_await: &[bool],
+    ) -> Option<Marks>
+        requires some { 0 < length bodies.now }
+        requires indexed { IsIndexOf by_id local.now }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+        ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+        ensures marks { IfSome result λ it. it.value ≡ marks_of tested.new }
+        ensures admitted {
+            IfSome result
+              λ it. IsAdmitted tested.old.items.now it.value local.now inherited bodies.now
+        }
+        ensures structured {
+            IfSome result λ _.
+              AreStructured
+                (world_of tested.old.items.now local.now)
+                (lang_id tested.old.items.now)
+                bodies.now may_await.now
+        }
+        ensures complete {
+            (good : _)
+            → AreAccepted tested.old.items.now good local.now inherited (bodies_of bodies.now)
+            → AllStart bodies.now
+            → AreStructured
+                (world_of tested.old.items.now local.now)
+                (lang_id tested.old.items.now)
+                bodies.now may_await.now
+            → IsSome result
+        }
+        ensures passed {
+            IfSome result λ it.
+              AreAccepted tested.old.items.now
+                (has_passed tested.old.items.now it.value)
+                local.now inherited
+                (bodies_of bodies.now)
+        }
+    {
+        if !reach_bodies(tested, local, by_id, bodies) || !is_sound(tested, local) {
+            return None;
+        }
+        let marks = tested.marks();
+        let known = Known {
+            items: tested.items(),
+            marks: &marks,
+            local,
+            index: by_id,
+            snapshots: &[],
+        };
+        if known.has_bodies(
+            tested.view(local).indexed(by_id),
+            inherited,
+            bodies,
+            may_await,
+        ) {
+            Some(marks)
+        } else {
+            None
+        }
+    }
+
+    pub fn of_table<'t: 'a>(
+        tested: &mut Tested<'t>,
+        marks: &'a mut Marks,
+        local: &'a [Item],
+        table: &Table,
+    ) -> Option<Self>
+        ensures own { IfSome result λ it. IsFrom tested.old local.now it × Names it table.now }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        if !tested.reach_table(local, table) {
+            return None;
+        }
+        Known::new(tested, marks, local)
+    }
+
+    pub fn of_impl<'t: 'a>(
+        tested: &mut Tested<'t>,
+        marks: &'a mut Marks,
+        id: ItemId,
+    ) -> Option<Self>
+        ensures own { IfSome result λ it. IsFrom tested.old [] it × HasImpl it id }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        let view = View::new(tested.items(), &[]);
+        let item = view.find_a(Sort::Impl, id)?;
+        if !tested.reach(id) || !tested.reach_members(item) || !fits_its_trait(view, item) {
+            return None;
+        }
+        Known::of_crate(tested, marks)
+    }
+
+    /// For an item with no body.
+    pub fn of_item<'t: 'a>(
+        tested: &mut Tested<'t>,
+        marks: &'a mut Marks,
+        id: ItemId,
+    ) -> Option<Self>
+        ensures own { IfSome result λ it. IsFrom tested.old [] it × IsItem (reach_by it) id }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        if !tested.reach(id) {
+            return None;
+        }
+        Known::of_crate(tested, marks)
+    }
+
+    fn new<'t: 'a>(tested: &mut Tested<'t>, marks: &'a mut Marks, local: &'a [Item]) -> Option<Self>
+        ensures own { IfSome result (IsFrom tested.old local.now) }
+        ensures items { tested.new.items.now ≡ tested.old.items.now }
+    {
+        if !is_sound(tested, local) {
+            return None;
+        }
+        *marks = tested.marks();
+        Some(Known {
+            items: tested.items(),
+            marks,
+            local,
+            index: LocalIndex::none(),
+            snapshots: &[],
+        })
+    }
+}
+
+impl<'a> Known<'a> {
+    ghost { from Rattle.known.specs.Snapshots use values_of };
+
+    /// The same, but it reads its own items without a scan.
+    fn listed(self, index: LocalIndex<'a>, snapshots: &'a Snapshots) -> Self
+        requires index { IsIndexOf index self.local.now }
+        requires snapshots { values_of snapshots.now ≡ self.local.now }
+        ensures items { result.items.now ≡ self.items.now }
+        ensures marks { result.marks.now ≡ self.marks.now }
+        ensures local { result.local.now ≡ self.local.now }
+    {
+        Known {
+            items: self.items,
+            marks: self.marks,
+            local: self.local,
+            index,
+            snapshots: std::slice::from_ref(snapshots),
+        }
+    }
+}
+
+pub(super) fn is_sound(tested: &mut Tested<'_>, local: &[Item]) -> bool
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures sound { IsTrue result → IsSound tested.new.items.now (marks_of tested.new) local.now }
+    ensures complete {
+        (good : _) → IsGoodWorld tested.old.items.now good local.now → IsTrue result
+    }
+    ensures passed {
+        IsTrue result
+        → IsGoodWorld tested.old.items.now
+            (has_passed tested.old.items.now (marks_of tested.new))
+            local.now
+    }
+{
+    tested.items().is_closed() && View::is_world(tested, local)
+}
+
+fn reach_bodies<'b, 't: 'b>(
+    tested: &mut Tested<'t>,
+    local: &'b [Item],
+    by_id: LocalIndex<'b>,
+    bodies: &[(ItemId, Ranged<'_>)],
+) -> bool
+    requires { IsIndexOf by_id local.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result
+        → All
+            (λ it.
+              IsReached (reach_of tested.old.items.now (marks_of tested.new) local.now) (read it.1))
+            bodies.now
+    }
+    ensures complete {
+        (good : _)
+        → IsGoodWorld tested.old.items.now good local.now
+        → All
+            (λ it. IsReached (reach_within tested.old.items.now good local.now) (read it.1))
+            bodies.now
+        → IsTrue result
+    }
+    ensures found {
+        IsTrue result
+        → All (λ it. FindsCallees tested.old.items.now local.now (read it.1)) bodies.now
+    }
+{
+    for it in bodies {
+        if !reach_body(tested, local, by_id, it.1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn reach_body<'b, 't: 'b>(
+    tested: &mut Tested<'t>,
+    local: &'b [Item],
+    by_id: LocalIndex<'b>,
+    body: Ranged<'_>,
+) -> bool
+    requires { IsIndexOf by_id local.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result
+        → IsReached
+            (reach_of tested.old.items.now (marks_of tested.new) local.now)
+            (read body)
+    }
+    ensures complete {
+        (good : _)
+        → IsGoodWorld tested.old.items.now good local.now
+        → IsReached (reach_within tested.old.items.now good local.now) (read body)
+        → IsTrue result
+    }
+    ensures found { IsTrue result → FindsCallees tested.old.items.now local.now (read body) }
+{
+    tested.reach_scope(local, by_id, body.table(), body.generics())
+        && reach_callees(tested, local, by_id, body.callees())
+}
+
+fn reach_callees(
+    tested: &mut Tested<'_>,
+    local: &[Item],
+    by_id: LocalIndex<'_>,
+    callees: &[Callee],
+) -> bool
+    requires { IsIndexOf by_id local.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result
+        → All
+            (SeesCallee (reach_of tested.old.items.now (marks_of tested.new) local.now))
+            callees.now
+    }
+    ensures complete {
+        (good : _)
+        → IsGood tested.old.items.now good
+        → All (SeesCallee (reach_within tested.old.items.now good local.now)) callees.now
+        → IsTrue result
+    }
+    ensures found {
+        IsTrue result → All (SeesCallee (present tested.old.items.now local.now)) callees.now
+    }
+{
+    for it in callees {
+        if !reach_callee(tested, local, by_id, *it) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn reach_callee(
+    tested: &mut Tested<'_>,
+    local: &[Item],
+    by_id: LocalIndex<'_>,
+    callee: Callee,
+) -> bool
+    requires { IsIndexOf by_id local.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result
+        → SeesCallee (reach_of tested.old.items.now (marks_of tested.new) local.now) callee
+    }
+    ensures complete {
+        (good : _)
+        → IsGood tested.old.items.now good
+        → SeesCallee (reach_within tested.old.items.now good local.now) callee
+        → IsTrue result
+    }
+    ensures found { IsTrue result → SeesCallee (present tested.old.items.now local.now) callee }
+{
+    match callee {
+        Callee::Function(id, _) => tested.see_indexed(local, by_id, id),
+        Callee::Method {
+            trait_id,
+            index,
+            ..
+        }
+        | Callee::DynMethod {
+            trait_id,
+            index,
+            ..
+        } => reach_method(tested, local, by_id, trait_id, index),
+        Callee::Indirect(_) => true,
+    }
+}
+
+fn reach_method(
+    tested: &mut Tested<'_>,
+    local: &[Item],
+    by_id: LocalIndex<'_>,
+    trait_id: ItemId,
+    index: u32,
+) -> bool
+    requires { IsIndexOf by_id local.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result
+        → SeesMethod (reach_of tested.old.items.now (marks_of tested.new) local.now) trait_id index
+    }
+    ensures complete {
+        (good : _)
+        → IsGood tested.old.items.now good
+        → SeesMethod (reach_within tested.old.items.now good local.now) trait_id index
+        → IsTrue result
+    }
+    ensures found {
+        IsTrue result → SeesMethod (present tested.old.items.now local.now) trait_id index
+    }
+{
+    let method = method_id(tested.view(local), trait_id, index);
+    if !tested.see_indexed(local, by_id, trait_id) {
+        return false;
+    }
+    match method {
+        Some(id) => tested.see_indexed(local, by_id, id),
+        None => true,
+    }
+}
+
+fn method_id(view: View<'_>, trait_id: ItemId, index: u32) -> Option<ItemId>
+    ensures { result ≡ method_id (seen view) trait_id index }
+{
+    match view.find(trait_id)?.kind() {
+        ItemKind::Trait(it) => Some(*it.methods().get(index as usize)?),
+        _ => None,
+    }
+}

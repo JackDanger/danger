@@ -1,0 +1,784 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Proposes storage to promote, split as far as its accesses reach. Its uses are checked afterwards.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of, rvalue_of };
+ghost { from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use IsTyped, PlaceIn };
+ghost {
+  from Rattle.mir_optimizer.specs.Promote.Growing use
+    Adds, AreFieldCounts, AreFieldsOf, CanSplit, HasFieldsFrom, IsCover, IsDescribed, Narrows,
+    StaysRight
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Promote.Plans use
+    ArePartsIn, Has, HasFieldCount, HasLayout, HasLocal, IsPlanned, IsRight, IsSplit, no_span,
+    part_in, plan_of, span_in
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Promote.Proposing use
+    CandidateIn, IsSound, StartsBelow, StaysSound, counting, survey_reading, surveying
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, IsScoped, NamesOnly, PlaceNames
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Terms use IsTypeBelow, KeepsItems, Knows, Learns, count_of
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleMirOptimizer.Promote.Reads use operands_of };
+ghost { from RattlePlans.Code use CanStart };
+ghost { from RattlePlans.Plan use IsFresh, Refines };
+
+use super::plan::{NO_SPAN, NO_VIEW, Part, PartId, Plan, is_composite};
+use super::retests::Retests;
+use super::staying;
+use super::types::{field_count, is_array, is_blank, is_enum, is_small, needs_bytes};
+use super::views::{MOST_FIELDS, MOST_VARIANTS, view};
+use crate::passes::common::is_same_type;
+use crate::reads::add_reads;
+use crate::table::Table;
+use crate::terms::{Terms, array_length, inside_uninit, is_restricted};
+use crate::walk::{Visitor, visit};
+use limits::{MAX_PROMOTED_PARTS, MAX_SEARCHED_FIELDS};
+use mir::{Body, Local, Operand, Place, Projection, Rvalue, Statement, Ty};
+
+#[derive(Clone, Copy)]
+enum Candidate {
+    Unseen,
+    /// Promoted storage is left like this.
+    Unused(Ty),
+    Storage(Ty),
+    /// A `MaybeUninit` that is only cleared so far.
+    Cleared(Ty),
+    /// A `MaybeUninit` that is used at the type which it holds.
+    Covered(Ty, Ty),
+    /// A value that is put together here, or comes from storage that may be promoted.
+    Made,
+    Escaped,
+}
+
+/// A piece of a place.
+#[derive(Clone, Copy)]
+pub enum Step {
+    From(Local),
+    Into(Projection),
+    /// The place has ended, and takes a value from memory, a call or a parameter.
+    Filled,
+    /// The place has ended, and is loaded.
+    Loaded,
+    /// The place has ended, and is stored to.
+    Stored,
+    /// The place has ended, and is lent in an arm that may never run.
+    Lent,
+}
+
+#[derive(Drop)]
+struct Survey {
+    term_count: u32,
+    candidates: Table<Candidate>,
+    steps: Table<Step>,
+    reads: Table<Local>,
+    retests: Retests,
+}
+
+impl Visitor for Survey {
+    ghost visits = { counting };
+
+    ghost needs = { surveying };
+
+    ghost reading = { survey_reading };
+
+    fn statement(&mut self, statement: &Statement<'_>) {
+        self.retests.note(statement);
+        match statement {
+            Statement::WithStorage(pointer, ty, _) => self.declare(*pointer, *ty),
+            Statement::Assign(target, Rvalue::Load(place)) => self.load(*target, place),
+            Statement::Assign(_, Rvalue::VariantAt(place)) => self.access(place),
+            Statement::Assign(_, Rvalue::AddressOf(place)) if self.retests.covers(place.pointer) =>
+                { self.lend(place) }
+            Statement::Store(place, source) => self.store(place, *source),
+            Statement::Assign(target, rvalue) => {
+                let is_made = self.makes(rvalue);
+                self.escape_all(statement);
+                self.assign(*target, is_made);
+            }
+            Statement::Call(target, ..) => {
+                self.escape_all(statement);
+                self.assign(*target, false);
+            }
+            _ => self.escape_all(statement),
+        }
+    }
+}
+
+impl Survey {
+    fn declare(&mut self, pointer: Local, ty: Ty)
+        requires sound { IsSound self.old }
+        requires names { surveying.Allows self.old pointer }
+        requires typed { IsTypeBelow self.old.term_count ty }
+        ensures { StaysSound self.old self.new }
+    {
+        match self.candidates.item(pointer) {
+            Candidate::Unseen => self.candidates.put(pointer, Candidate::Unused(ty)),
+            Candidate::Unused(own)
+            | Candidate::Storage(own)
+            | Candidate::Cleared(own)
+            | Candidate::Covered(own, _)
+                if is_same_type(own, ty) => {}
+            _ => self.candidates.put(pointer, Candidate::Escaped),
+        }
+    }
+
+    fn store(&mut self, place: &Place<'_>, source: Operand)
+        requires sound { IsSound self.old }
+        requires names {
+            PlaceNames (surveying.Allows self.old) (place_of place.now)
+            × IsAllowed (surveying.Allows self.old) (operand_of source)
+        }
+        requires typed { PlaceIn self.old.term_count (place_of place.now) }
+        ensures { StaysSound self.old self.new }
+    {
+        if is_composite(source) && place.projections.len() == 0 && self.clear(place) {
+            return;
+        }
+        let (is_noted, is_made) = (self.is_candidate(place), self.is_made(source));
+        self.access(place);
+        self.end_place(is_noted & !is_made, Step::Filled);
+        self.end_place(is_noted, Step::Stored);
+        self.escape(source);
+    }
+
+    fn load(&mut self, target: Local, place: &Place<'_>)
+        requires sound { IsSound self.old }
+        requires names {
+            surveying.Allows self.old target
+            × PlaceNames (surveying.Allows self.old) (place_of place.now)
+        }
+        requires typed { PlaceIn self.old.term_count (place_of place.now) }
+        ensures { StaysSound self.old self.new }
+    {
+        let is_made = self.is_candidate(place);
+        self.access(place);
+        self.end_place(is_made, Step::Loaded);
+        self.assign(target, is_made);
+    }
+
+    fn lend(&mut self, place: &Place<'_>)
+        requires sound { IsSound self.old }
+        requires names { PlaceNames (surveying.Allows self.old) (place_of place.now) }
+        requires typed { PlaceIn self.old.term_count (place_of place.now) }
+        ensures { StaysSound self.old self.new }
+    {
+        let is_noted = self.is_candidate(place);
+        self.access(place);
+        self.end_place(is_noted, Step::Lent);
+    }
+
+    fn end_place(&mut self, is_noted: bool, end: Step)
+        requires sound { IsSound self.old }
+        requires end { StartsBelow (length self.old.candidates) end }
+        ensures { StaysSound self.old self.new }
+    {
+        if is_noted {
+            self.steps.push(end);
+        }
+    }
+
+    fn assign(&mut self, target: Local, is_made: bool)
+        requires sound { IsSound self.old }
+        requires names { surveying.Allows self.old target }
+        ensures { StaysSound self.old self.new }
+    {
+        if is_made {
+            self.candidates.put(target, Candidate::Made);
+        } else {
+            self.candidates.put(target, Candidate::Escaped);
+        }
+    }
+
+    fn is_candidate(&self, place: &Place<'_>) -> bool
+        requires { PlaceNames (surveying.Allows self.now) (place_of place.now) }
+    {
+        let Operand::Copy(pointer) = place.pointer else {
+            return false;
+        };
+        used_at(self.candidates.item(pointer), place.ty).is_some()
+    }
+
+    fn is_made(&self, operand: Operand) -> bool
+        requires { IsAllowed (surveying.Allows self.now) (operand_of operand) }
+    {
+        match operand {
+            Operand::Copy(local) => matches!(self.candidates.item(local), Candidate::Made),
+            _ => true,
+        }
+    }
+
+    fn makes(&self, rvalue: &Rvalue<'_>) -> bool
+        requires {
+            All (IsAllowed (surveying.Allows self.now)) (operands_of (rvalue_of rvalue.now))
+        }
+    {
+        match rvalue {
+            Rvalue::Operand(source) => self.is_made(*source),
+            Rvalue::Extract(source, _, _) => self.is_made(*source),
+            _ => true,
+        }
+    }
+
+    /// Says whether the place is all of a storage that isn't used at its own type.
+    fn clear(&mut self, place: &Place<'_>) -> bool
+        requires sound { IsSound self.old }
+        requires names { PlaceNames (surveying.Allows self.old) (place_of place.now) }
+        requires typed { PlaceIn self.old.term_count (place_of place.now) }
+        ensures { StaysSound self.old self.new }
+    {
+        let Operand::Copy(pointer) = place.pointer else {
+            return false;
+        };
+        match self.candidates.item(pointer) {
+            Candidate::Unused(ty) if is_same_type(ty, place.ty) => {
+                self.candidates.put(pointer, Candidate::Cleared(place.ty));
+                true
+            }
+            Candidate::Cleared(ty) | Candidate::Covered(ty, _) => is_same_type(ty, place.ty),
+            _ => false,
+        }
+    }
+
+    fn access(&mut self, place: &Place<'_>)
+        requires sound { IsSound self.old }
+        requires names { PlaceNames (surveying.Allows self.old) (place_of place.now) }
+        requires typed { PlaceIn self.old.term_count (place_of place.now) }
+        ensures { StaysSound self.old self.new }
+    {
+        let Operand::Copy(pointer) = place.pointer else {
+            return;
+        };
+        let Some(used) = used_at(self.candidates.item(pointer), place.ty) else {
+            return self.escape(place.pointer);
+        };
+        self.candidates.put(pointer, used);
+        self.steps.push(Step::From(pointer));
+        let mut projections = place.projections.clone();
+        while let Some(projection) = projections.next() {
+            self.steps.push(Step::Into(projection));
+        }
+    }
+
+    #[inline]
+    fn escape(&mut self, operand: Operand)
+        requires sound { IsSound self.old }
+        requires names { IsAllowed (surveying.Allows self.old) (operand_of operand) }
+        ensures { StaysSound self.old self.new }
+    {
+        if let Operand::Copy(local) = operand {
+            self.escape_local(local);
+        }
+    }
+
+    fn escape_all(&mut self, statement: &Statement<'_>)
+        requires sound { IsSound self.old }
+        requires names { NamesOnly (surveying.Allows self.old) (statement_of statement.now) }
+        ensures { StaysSound self.old self.new }
+    {
+        add_reads(statement, &mut self.reads);
+        while let Some(local) = self.reads.pop() {
+            self.escape_local(local);
+        }
+    }
+
+    #[inline]
+    fn escape_local(&mut self, local: Local)
+        requires sound { IsSound self.old }
+        requires names { surveying.Allows self.old local }
+        ensures { StaysSound self.old self.new }
+    {
+        if !matches!(self.candidates.item(local), Candidate::Made) {
+            self.candidates.put(local, Candidate::Escaped);
+        }
+    }
+}
+
+fn used_at(candidate: Candidate, ty: Ty) -> Option<Candidate>
+    ensures {
+        (count : ℕ)
+        → CandidateIn count candidate
+        → IsTypeBelow count ty
+        → IfSome result (CandidateIn count)
+    }
+{
+    match candidate {
+        Candidate::Unused(own) | Candidate::Cleared(own) if !is_same_type(own, ty) => Some(
+            Candidate::Covered(own, ty),
+        ),
+        Candidate::Unused(_) | Candidate::Cleared(_) => Some(Candidate::Storage(ty)),
+        Candidate::Storage(own) | Candidate::Covered(_, own) if is_same_type(own, ty) => Some(
+            candidate,
+        ),
+        _ => None,
+    }
+}
+
+pub fn propose(body: Body<'_>, local_count: u32, terms: &mut Terms<'_>, may_pick: bool) -> Plan
+    requires names { IsScoped local_count (body_of body) }
+    requires typed { IsTyped (count_of terms.old) (body_of body) }
+    ensures planned { Learns terms.old terms.new (IsPlanned result) }
+    ensures roots { length result.roots ≡ local_count }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) result }
+{
+    let mut survey = Survey {
+        term_count: terms.count(),
+        candidates: Table::filled(local_count, Candidate::Unseen),
+        steps: Table::with_room(local_count),
+        reads: Table::new(),
+        retests: Retests::new(),
+    };
+    visit(body.clone(), &mut survey);
+
+    let mut plan = Plan::new(local_count);
+    add_roots(&mut plan, &survey.candidates, terms);
+    staying::find(&mut plan, &survey.steps, terms, may_pick);
+    split_along(&mut plan, &survey.steps, terms);
+    staying::refuse_idle(&mut plan, &survey.steps);
+    split_blanks(&mut plan, terms);
+    view(&mut plan, &survey.steps, &body, terms);
+    refuse_sparse(&mut plan, &survey.steps, terms);
+    plan
+}
+
+fn add_roots(plan: &mut Plan, candidates: &Table<Candidate>, terms: &mut Terms<'_>)
+    requires count { length candidates.now ≡ length plan.old.roots }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    requires candidates { All (CandidateIn (count_of terms.old)) candidates.now }
+    ensures right { StaysRight terms.old terms.new plan.old plan.new }
+    ensures roots { length plan.new.roots ≡ length plan.old.roots }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    for pointer in 0..candidates.len() {
+        add_root(plan, pointer, candidates.item(pointer), terms);
+    }
+}
+
+#[inline]
+fn add_root(plan: &mut Plan, pointer: Local, candidate: Candidate, terms: &mut Terms<'_>)
+    requires pointer { HasLocal plan.old pointer }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    requires candidate { CandidateIn (count_of terms.old) candidate }
+    ensures right { StaysRight terms.old terms.new plan.old plan.new }
+    ensures roots { length plan.new.roots ≡ length plan.old.roots }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let Some((ty, cover)) = promoted_as(candidate, terms) else {
+        return;
+    };
+    if !is_small(ty, terms) {
+        return;
+    }
+    let id = plan.parts.len();
+    let part = whole(ty, id, 0, pointer, terms);
+    plan.add_part(Part { cover, ..part });
+    plan.set_root(pointer, id);
+}
+
+/// The type of the parts, and the `MaybeUninit` of it that the storage is declared as.
+fn promoted_as(candidate: Candidate, terms: &mut Terms<'_>) -> Option<(Ty, Option<Ty>)>
+    requires { CandidateIn (count_of terms.old) candidate }
+    ensures learns { Learns terms.old terms.new λ c. IfSome result λ it. IsCover c it.1 it.0 }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures has { IfSome result λ it. IsTypeBelow (count_of terms.old) it.0 }
+{
+    match candidate {
+        Candidate::Storage(ty) => Some((ty, None)),
+        Candidate::Cleared(ty) => Some((ty, None)),
+        Candidate::Covered(outer, inner) => {
+            let held = inside_uninit(terms, outer)?;
+            if is_same_type(held, inner) & terms.has_layout(outer) {
+                Some((inner, Some(outer)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn whole(ty: Ty, parent: PartId, variant: u32, index: u32, terms: &mut Terms<'_>) -> Part
+    requires { IsTypeBelow (count_of terms.old) ty }
+    ensures learns { Learns terms.old terms.new λ c. HasLayout c ty → IsDescribed c result }
+    ensures whole { (result.ty ≡ ty) × (result.variants ≡ no_span) }
+    ensures placed {
+        (result.parent ≡ parent) × (result.variant ≡ variant) × (result.index ≡ index)
+    }
+    ensures items { KeepsItems terms.old terms.new }
+{
+    Part {
+        ty,
+        cover: None,
+        is_enum: is_enum(ty, terms),
+        is_array: is_array(ty, terms),
+        is_blank: is_blank(ty, terms),
+        parent,
+        variant,
+        index,
+        variants: NO_SPAN,
+        view: NO_VIEW,
+        stays: false,
+        holds: false,
+    }
+}
+
+fn split_along(plan: &mut Plan, steps: &Table<Step>, terms: &mut Terms<'_>)
+    requires steps { All (StartsBelow (length plan.old.roots)) steps.now }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    ensures right { StaysRight terms.old terms.new plan.old plan.new }
+    ensures roots { length plan.new.roots ≡ length plan.old.roots }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let mut reached = None;
+    for index in 0..steps.len() {
+        reached = advance(plan, reached, steps.item(index), terms);
+    }
+}
+
+#[inline]
+fn advance(
+    plan: &mut Plan,
+    reached: Option<PartId>,
+    step: Step,
+    terms: &mut Terms<'_>,
+) -> Option<PartId>
+    requires reached { IfSome reached (Has plan.old) }
+    requires step { StartsBelow (length plan.old.roots) step }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    ensures right { StaysRight terms.old terms.new plan.old plan.new }
+    ensures roots { length plan.new.roots ≡ length plan.old.roots }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures inside { IfSome result (Has plan.new) }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    match step {
+        Step::From(pointer) => plan.root(pointer),
+        Step::Into(Projection::Further(count)) => {
+            let element = reached?;
+            step_or_refuse(plan, element, Projection::Further(count))
+        }
+        Step::Into(projection) => {
+            let id = reached?;
+            if plan.part(id).stays {
+                return None;
+            }
+            split(plan, id, terms);
+            step_or_refuse(plan, id, projection)
+        }
+        _ => None,
+    }
+}
+
+fn step_or_refuse(plan: &mut Plan, id: PartId, projection: Projection) -> Option<PartId>
+    requires { Has plan.old id }
+    ensures narrows { Narrows plan.old plan.new }
+    ensures inside { IfSome result (Has plan.new) }
+{
+    let field = plan.step(id, projection);
+    if field.is_none() {
+        refuse(plan, id);
+    }
+    field
+}
+
+/// How the body names a part.
+#[derive(Clone, Copy)]
+struct Naming {
+    is_named: bool,
+    is_filled: bool,
+    is_loaded: bool,
+}
+
+/// An array that comes from outside and goes on whole, with few elements named, would take a move for
+/// each part, unless it is read out of one local.
+fn refuse_sparse(plan: &mut Plan, steps: &Table<Step>, terms: &Terms<'_>)
+    requires steps { All (StartsBelow (length plan.old.roots)) steps.now }
+    requires typed { ArePartsIn (count_of terms.now) plan.old }
+    ensures { Narrows plan.old plan.new }
+{
+    let namings = namings(plan, steps);
+    for id in 0..plan.parts.len() {
+        let view = plan.part(id).view;
+        let is_apart = !view.is_viewed & !view.is_seen;
+        if is_apart && is_sparse(plan, id, &namings, terms) && moves_whole(plan, id, &namings) {
+            refuse(plan, id);
+        }
+    }
+}
+
+fn namings(plan: &Plan, steps: &Table<Step>) -> Table<Naming>
+    requires { All (StartsBelow (length plan.now.roots)) steps.now }
+    ensures { length result ≡ length plan.now.parts }
+{
+    let unnamed = Naming {
+        is_named: false,
+        is_filled: false,
+        is_loaded: false,
+    };
+    let mut namings = Table::filled(plan.parts.len(), unnamed);
+    let mut reached = None;
+    for index in 0..steps.len() {
+        let step = steps.item(index);
+        reached = follow(plan, reached, step);
+        note(&mut namings, reached, step);
+    }
+    namings
+}
+
+fn note(namings: &mut Table<Naming>, reached: Option<PartId>, step: Step)
+    requires { IfSome reached λ id. id < length namings.old }
+    ensures { length namings.new ≡ length namings.old }
+{
+    let Some(id) = reached else {
+        return;
+    };
+    let old = namings.item(id);
+    let naming = Naming {
+        is_named: true,
+        is_filled: old.is_filled | matches!(step, Step::Filled),
+        is_loaded: old.is_loaded | matches!(step, Step::Loaded),
+    };
+    namings.put(id, naming);
+}
+
+pub fn follow(plan: &Plan, reached: Option<PartId>, step: Step) -> Option<PartId>
+    requires reached { IfSome reached (Has plan.now) }
+    requires step { StartsBelow (length plan.now.roots) step }
+    ensures { IfSome result (Has plan.now) }
+{
+    match step {
+        Step::From(pointer) => plan.root(pointer),
+        Step::Into(projection) => plan.step(reached?, projection),
+        _ => reached,
+    }
+}
+
+fn is_sparse(plan: &Plan, id: PartId, namings: &Table<Naming>, terms: &Terms<'_>) -> bool
+    requires part { Has plan.now id }
+    requires count { length namings.now ≡ length plan.now.parts }
+    requires typed { ArePartsIn (count_of terms.now) plan.now }
+{
+    if plan.variant_count(id) != 1 || array_length(terms, plan.part(id).ty).is_none() {
+        return false;
+    }
+    let (count, mut used) = (plan.field_count(id, 0), 0u32);
+    for index in 0..count {
+        if namings.item(plan.field(id, 0, index)).is_named {
+            used = used.saturating_add(1);
+        }
+    }
+    used.saturating_mul(2) < count
+}
+
+/// Whether the part is both filled and loaded, by itself or with one that holds it.
+fn moves_whole(plan: &Plan, mut id: PartId, namings: &Table<Naming>) -> bool
+    requires part { Has plan.now id }
+    requires count { length namings.now ≡ length plan.now.parts }
+{
+    let (mut is_filled, mut is_loaded) = (false, false);
+    'parents: loop {
+        let naming = namings.item(id);
+        is_filled |= naming.is_filled;
+        is_loaded |= naming.is_loaded;
+        let parent = plan.part(id).parent;
+        if parent >= id {
+            return is_filled & is_loaded;
+        }
+        id = parent;
+    }
+}
+
+/// A struct such as `PhantomData` can be loaded from fresh storage. Split, it needs no first value.
+fn split_blanks(plan: &mut Plan, terms: &mut Terms<'_>)
+    requires { ArePartsIn (count_of terms.old) plan.old }
+    ensures planned { Learns terms.old terms.new λ c. IsRight plan.old c → IsSplit plan.new c }
+    ensures roots { length plan.new.roots ≡ length plan.old.roots }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let mut id = 0;
+    while id < plan.parts.len() {
+        split_if_blank(plan, id, terms);
+        id += 1;
+    }
+}
+
+fn split_if_blank(plan: &mut Plan, id: PartId, terms: &mut Terms<'_>)
+    requires part { Has plan.old id }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    ensures right {
+        Learns terms.old terms.new
+          λ c. IsRight plan.old c → IsRight plan.new c × CanStart (plan_of plan.new) c id
+    }
+    ensures refines { Refines (plan_of plan.old) (plan_of plan.new) id }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let part = plan.part(id);
+    if (plan.variant_count(id) > 0) | is_in_enum(plan, id) | part.is_blank | part.stays {
+        return;
+    }
+    if needs_bytes(part.ty, MAX_SEARCHED_FIELDS, terms) {
+        return;
+    }
+    split(plan, id, terms);
+    if plan.variant_count(id) == 0 {
+        refuse(plan, id);
+    }
+}
+
+pub fn is_in_enum(plan: &Plan, id: PartId) -> bool
+    requires { Has plan.now id }
+    ensures { IsTrue result → IsFresh (plan_of plan.now) id → ⊥ }
+{
+    let mut inner = id;
+    'parents: loop {
+        let parent = plan.part(inner).parent;
+        if parent >= inner {
+            return false;
+        }
+        if plan.variant_count(parent) > 1 {
+            return true;
+        }
+        inner = parent;
+    }
+}
+
+/// Does nothing if the part is split already, or can't be.
+pub fn split(plan: &mut Plan, id: PartId, terms: &mut Terms<'_>)
+    requires part { Has plan.old id }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    ensures right { StaysRight terms.old terms.new plan.old plan.new }
+    ensures refines { Refines (plan_of plan.old) (plan_of plan.new) id }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let part = plan.part(id);
+    if (plan.variant_count(id) > 0) | (plan.parts.len() > MAX_PROMOTED_PARTS) {
+        return;
+    }
+    let counts = field_counts(part, terms);
+    let (parts, start) = (plan.parts.len(), plan.variants.len());
+    for variant in 0..counts.len() {
+        let Some(()) = add_variant(plan, id, variant, counts.item(variant), terms) else {
+            return plan.take_back(parts, start);
+        };
+    }
+    plan.set_variants(id, start);
+}
+
+/// How many fields each variant has. It is empty if the part can't be split.
+fn field_counts(part: Part, terms: &Terms<'_>) -> Table<u32>
+    requires { IsTypeBelow (count_of terms.now) part.ty }
+    ensures splits { Knows terms.now λ c. 0 < length result → CanSplit c part (length result) }
+    ensures counts { Knows terms.now λ c. AreFieldCounts c part result }
+{
+    let Some(count) = terms.variant_count(part.ty) else {
+        return Table::new();
+    };
+    let has_no_tag = (count > 1) & !part.is_enum;
+    if (count > MOST_VARIANTS) | has_no_tag | is_restricted(terms, part.ty) {
+        return Table::new();
+    }
+
+    let (mut counts, mut total) = (Table::new(), 0u32);
+    for variant in 0..count {
+        let _end = count;
+        // The variant exists, so only a count past `u32` is missing.
+        let Some(fields) = field_count(part.ty, variant, terms) else {
+            return Table::new();
+        };
+        total = total.saturating_add(fields);
+        counts.push(fields);
+    }
+    if total > MOST_FIELDS {
+        return Table::new();
+    }
+    counts
+}
+
+/// `None` if a field's type has no value: it is past a limit, or its declaration is ill typed.
+fn add_variant(
+    plan: &mut Plan,
+    id: PartId,
+    variant: u32,
+    count: u32,
+    terms: &mut Terms<'_>,
+) -> Option<()>
+    requires part { Has plan.old id }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    ensures right {
+        Learns terms.old terms.new λ c.
+          HasFieldCount c (part_in plan.old id).ty variant count
+          → IsRight plan.old c
+          → IsRight plan.new c
+            × IfSome result
+                λ _. AreFieldsOf plan.new c id variant (span_in plan.new (length plan.old.variants))
+    }
+    ensures adds { Adds plan.old plan.new }
+    ensures count { IfSome result λ _. length plan.new.variants ≡ suc (length plan.old.variants) }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let start = plan.parts.len();
+    add_fields(plan, id, variant, count, terms)?;
+    plan.add_variant(start);
+    Some(())
+}
+
+fn add_fields(
+    plan: &mut Plan,
+    id: PartId,
+    variant: u32,
+    count: u32,
+    terms: &mut Terms<'_>,
+) -> Option<()>
+    requires part { Has plan.old id }
+    requires typed { ArePartsIn (count_of terms.old) plan.old }
+    ensures right {
+        Learns terms.old terms.new λ c.
+          HasFieldCount c (part_in plan.old id).ty variant count
+          → IsRight plan.old c
+          → IsRight plan.new c
+            × IfSome result λ _. HasFieldsFrom plan.new c id variant (length plan.old.parts) count
+    }
+    ensures adds { Adds plan.old plan.new × (plan.new.variants ≡ plan.old.variants) }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures typed { ArePartsIn (count_of terms.new) plan.new }
+{
+    let ty = plan.part(id).ty;
+    for index in 0..count {
+        let field = terms.field(ty, variant, index)?;
+        plan.add_part(whole(field, id, variant, index, terms));
+    }
+    Some(())
+}
+
+/// Leaves the part's storage in memory.
+pub fn refuse(plan: &mut Plan, id: PartId)
+    requires { Has plan.old id }
+    ensures narrows { Narrows plan.old plan.new }
+    ensures refused { IsFresh (plan_of plan.new) id → ⊥ }
+{
+    let mut inner = id;
+    while plan.part(inner).parent < inner {
+        inner = plan.part(inner).parent;
+    }
+    let pointer = plan.part(inner).index;
+    plan.clear_root(pointer);
+}

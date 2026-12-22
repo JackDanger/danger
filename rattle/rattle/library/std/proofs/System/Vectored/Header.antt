@@ -1,0 +1,384 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A message's header, as the bytes that a system call loads and may overwrite.
+mod Header {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.std.crate.proofs.System.Vectored.Layout use word
+from Rattle.std.crate.proofs.System.Vectored.Opening {𝓁} use later
+from Rattle.std.specs.System.Vectored use listed_start
+from RattleAssertions.Assertion {𝓁} use Resources, ◌-∗◌, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Shares use whole
+from RattleDenotation.Platform use Buffer
+from RattleLanguage.Bytes use
+    Bytes, byte_number, from_offset, read_digits, read_number, read_provenance
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use is_byte, pointer_layout
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape, decode_fields, elements
+from RattleLanguage.Options use bind, is_some, only_if, repeat
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian
+from RattleLanguage.Types use Concrete, array_of
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, Values, aggregate, next_value, no_values, ptr
+from RattleOwnership.Place {𝓁} use points, room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use
+    AreBytes, FieldValues, HasLayout, IsPlace, IsVariant, Represents, field_pointer, layout_for,
+    pointer_of, raw_pointer_type, type_size
+from RattleSep.Ghost {𝓁} use each_mono
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.BufferLists {𝓁} use list_held
+from RattleSep.Operations.Messages {𝓁} use AreOldOrPlain, IsOldOrPlain, refilled
+from RattleSep.Places.Fields {𝓁} use get_field, points_field, set_field
+from RattleSep.Places.Laws {𝓁} use points_place, raw_bytes_of, raw_room
+from RattleSep.Places.Offsets {𝓁} use array_is, element_found
+from RattleSep.Places.Restricted {𝓁} use read_small
+from RattleSep.Places.Typing use
+    aggregate_typed, array_variants, layout_is, raw_pointer_typed, structure_of
+from RattleSep.Typing use field_values
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, ◌>>=◌, ◌>>◌
+from RattleSpecs.SystemCalls use HasAddress, IsHeader, Message, header_at, pointer_in, word_in
+from RattleTriples.Locations use offset_by
+from RattleTriples.Memory {𝓁} use byte_at, bytes_at
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+use std.Option
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Header : Concrete
+Header = array_of raw_pointer_type 7
+
+abbrev values_from : (words : ℕ → Pointer) (index count : ℕ) → Values
+values_from _ _ zero = no_values
+values_from words index (suc count) =
+    next_value (ptr (words index)) (values_from words (suc index) count)
+
+abbrev pub as_header : (words : ℕ → Pointer) → Value
+as_header words = aggregate Header 0 (values_from words 0 7)
+
+abbrev as_fields :
+    (words : ℕ → Pointer) (index count : ℕ) → FieldValues (repeat count raw_pointer_type)
+as_fields _ _ zero = tt
+as_fields words index (suc count) = (ptr (words index), as_fields words (suc index) count)
+
+abbrev pub words_for : (start : Pointer) (size : ℕ) (list : Pointer) (count index : ℕ) → Pointer
+words_for start size list count index =
+    let holding = λ (n : ℕ). record list { address = n } in
+    get_or [ listed_start start size, holding size, list, holding count ] index (holding 0)
+
+abbrev pub address_at : Pointer → (size : ℕ) → Option Buffer
+address_at _ zero = none
+address_at start size = some (record { start = start; size = size })
+
+abbrev pub message_for : (start : Pointer) (size : ℕ) (list : Pointer) → List Buffer → Message
+message_for start size list buffers = record {
+  address = address_at start size;
+  list = list;
+  buffers = buffers;
+}
+
+-- ---- Bytes that a call may have overwritten
+
+abbrev AreRefilled : (old new : Bytes) → Type 0
+AreRefilled old new = (i : ℕ) → IsOldOrPlain (old i) (new i)
+
+byte_stays : (old new : Byte)
+    → IsOldOrPlain old new
+    → (is_some (byte_number old) ≡ true → is_some (byte_number new) ≡ true)
+      × (is_byte old ≡ true → is_byte new ≡ true)
+byte_stays _ _ (inl same) = rw same (λ it. it, λ it. it)
+byte_stays _ _ (inr (_, is_small, same)) = rw same (λ _. refl, λ _. grind_qf only is_small)
+
+both_found : (a b : Option ℕ)
+    → is_some (bind a λ low. bind b λ high. some (low + 256 * high)) ≡ (is_some a && is_some b)
+both_found (some _) (some _) = refl
+both_found _ _ = refl
+
+digits_stay : (size : ℕ) (old new : Bytes)
+    → AreRefilled old new
+    → is_some (read_digits size old) ≡ true
+    → is_some (read_digits size new) ≡ true
+digits_stay zero _ _ _ _ = refl
+digits_stay (suc size) old new refilled_so found =
+    let before = sym (both_found (byte_number (old 0)) (read_digits size (later old))) ∙ found in
+    both_found (byte_number (new 0)) (read_digits size (later new))
+    ∙ grind_qf only (before, (byte_stays (old 0) (new 0) (refilled_so 0)).0,
+        digits_stay size (later old) (later new) λ i. refilled_so (suc i))
+
+number_stays : (order : Endianness) (size : ℕ) (old new : Bytes)
+    → AreRefilled old new
+    → is_some (read_number order size old) ≡ true
+    → is_some (read_number order size new) ≡ true
+number_stays little_endian size old new refilled_so = digits_stay size old new refilled_so
+number_stays big_endian size old new refilled_so =
+    digits_stay size (λ i. old (size - 1 - i)) (λ i. new (size - 1 - i))
+      λ i. refilled_so (size - 1 - i)
+
+abbrev as_pointer : Provenance → Option ℕ → Option Value
+as_pointer origin found =
+    bind found
+      λ address. only_if (leb 0 address) (ptr (record { address = address; provenance = origin }))
+
+any_address : (address : ℕ) → leb 0 address ≡ true
+any_address _ = grind_qf
+
+has_address : (origin : Provenance) (found : Option ℕ) (p : Pointer)
+    → as_pointer origin found ≡ some (ptr p)
+    → found ≡ some p.address
+has_address _ none _ never = absurd (cc only never)
+has_address _ (some address) _ same =
+    ap (λ (it : Option Value). bind it λ v. some (pointer_of v).address)
+      (rw (any_address address) at same)
+
+is_found : (found : Option ℕ) → is_some found ≡ true → found ≡ some (Option.get_or found 0)
+is_found none never = absurd (cc only never)
+is_found (some _) _ = refl
+
+next_start : (size index start : ℕ) → index * size ≡ start → suc index * size ≡ start + size
+next_start _ _ _ same = grind only same
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev target : Target
+  target = S.declarations.target
+
+  abbrev pointer : Layout
+  pointer = pointer_layout target 0
+
+  header_layout :
+      HasLayout Header → aggregate_layout target Header (array_shape pointer 7) ≡ layout_for Header
+  header_layout laid =
+      ap (aggregate_layout target Header) (
+        ap (λ it. array_shape it 7) (sym (layout_is raw_pointer_type pointer refl))
+        ∙ (array_is laid).1)
+      ∙ (structure_of laid (array_variants raw_pointer_type 7)).is
+
+  the_variant : IsVariant Header false 0 (repeat 7 raw_pointer_type)
+  the_variant = record {
+    variants = [ repeat 7 raw_pointer_type ];
+    has_variants = array_variants raw_pointer_type 7;
+    found = refl;
+  }
+
+  header_size : HasLayout Header → 7 * word ≡ type_size Header
+  header_size laid = ap (λ (it : Layout). it.size) (header_layout laid)
+
+  both_decode : {this : Value} {rest : Values} (a : Option Value) (b : Option Values)
+      → (bind a λ x. bind b λ others. some (next_value x others)) ≡ some (next_value this rest)
+      → (a ≡ some this) × (b ≡ some rest)
+  both_decode (some _) (some _) same = (cc only same, cc only same)
+  both_decode (some _) none same = absurd (cc only same)
+  both_decode none _ same = absurd (cc only same)
+
+  fields_decode : {values : Values} (found : Option Values)
+      → (bind found λ it. some (aggregate Header 0 it)) ≡ some (aggregate Header 0 values)
+      → found ≡ some values
+  fields_decode (some _) same = cc only same
+  fields_decode none same = absurd (cc only same)
+
+  mod _ (bytes : Bytes) (words : ℕ → Pointer) where
+    each_decodes : (count index start : ℕ)
+        → index * word ≡ start
+        → decode_fields (elements pointer start count) bytes ≡ some (values_from words index count)
+        → (i : ℕ) → index ≤ i
+        → i < index + count
+        → pointer_in target bytes i ≡ some (ptr (words i))
+    each_decodes zero _ _ _ _ _ above below = absurd (omega only (above, below))
+    each_decodes (suc count) index start is_start found i above below =
+        let (this, rest) =
+          both_decode (pointer.decode (from_offset start bytes))
+            (decode_fields (elements pointer (start + word) count) bytes) found in
+        (elim (eqb index i)
+            as (λ test. eqb index i ≡ test → pointer_in target bytes i ≡ some (ptr (words i))) [
+              | true ↦ λ same.
+                  subst (λ n. pointer_in target bytes n ≡ some (ptr (words n))) {x = index} {y = i}
+                    (grind_qf only same)
+                    (ap (λ n. pointer.decode (from_offset n bytes)) is_start ∙ this)
+              | false ↦ λ differs.
+                  each_decodes count (suc index) (start + word)
+                    (next_start word index start is_start) rest i (grind_qf only (differs, above))
+                    (omega only below)
+            ])
+          refl
+
+    all_decode : (count index start : ℕ)
+        → index * word ≡ start
+        → ((i : ℕ) → i < index + count → pointer_in target bytes i ≡ some (ptr (words i)))
+        → decode_fields (elements pointer start count) bytes ≡ some (values_from words index count)
+    all_decode zero _ _ _ _ = refl
+    all_decode (suc count) index start is_start each =
+        let this =
+          ap (λ n. pointer.decode (from_offset n bytes)) (sym is_start) ∙ each index omega in
+        let rest =
+          all_decode count (suc index) (start + word) (next_start word index start is_start)
+            λ i below. each i (omega only below) in
+        λ k. bind (this k) λ x. bind (rest k) λ others. some (next_value x others)
+
+  mod _ {h : Pointer} {bytes : Bytes} (words : ℕ → Pointer)
+      (stored : Represents Header h (as_header words) bytes) where
+    has_pointer : (i : ℕ) → i < 7 → pointer_in target bytes i ≡ some (ptr (words i))
+    has_pointer i below =
+        each_decodes bytes words 7 0 0 omega
+          (fields_decode (decode_fields (elements pointer 0 7) bytes) (
+            ap (λ (it : Layout). it.decode bytes) (header_layout stored.place.has_layout)
+            ∙ stored.decodes))
+          i omega below
+
+    has_word : (i : ℕ) → i < 7 → word_in target bytes i ≡ some (words i).address
+    has_word i below =
+        has_address (read_provenance word (from_offset (i * word) bytes)) (word_in target bytes i)
+          (words i) (has_pointer i below)
+
+    abbrev words_in : Bytes → (index : ℕ) → Pointer
+    words_in new i = record {
+      address = Option.get_or (word_in target new i) 0;
+      provenance = read_provenance word (from_offset (i * word) new);
+    }
+
+    still_represents :
+        (new : Bytes) → AreRefilled bytes new → Represents Header h (as_header (words_in new)) new
+    still_represents new refilled_so =
+        let laid = stored.place.has_layout in
+        let are_bytes : AreBytes new =
+          λ i. (byte_stays (bytes i) (new i) (refilled_so i)).1 (stored.are_bytes i) in
+        let reads = λ (i : ℕ) (below : i < 7). is_found (word_in target new i) (
+          number_stays target.endianness word (from_offset (i * word) bytes)
+            (from_offset (i * word) new) (λ j. refilled_so (i * word + j))
+            (ap is_some (has_word i below))) in
+        let typed = λ (i : ℕ) (below : i < 7). raw_pointer_typed (words_in new i) (
+          read_small target.endianness word (from_offset (i * word) new) _
+            (λ j. are_bytes (i * word + j)) (reads i below)) in
+        record {
+          place = stored.place;
+          typed = aggregate_typed laid the_variant refl (as_fields (words_in new) 0 7) (typed 0 omega,
+              (typed 1 omega, (typed 2 omega, (typed 3 omega, (typed 4 omega, (typed 5 omega,
+              (typed 6 omega, tt)))))));
+          decodes =
+              ap (λ (it : Layout). it.decode new) (sym (header_layout laid))
+              ∙ ap (λ (found : Option Values). bind found λ it. some (aggregate Header 0 it))
+                  (all_decode new (words_in new) 7 0 0 omega λ i below.
+                    ap (as_pointer (words_in new i).provenance) (reads i below)
+                    ∙ ap (λ test. only_if test (ptr (words_in new i)))
+                        (any_address (words_in new i).address));
+          are_bytes = are_bytes;
+        }
+
+    pub header_back : list_held whole (header_at target h) bytes ⊢ room Header h
+    header_back =
+        along (λ n. bytes_at whole h n bytes) (header_size stored.place.has_layout)
+        ⨾ raw_bytes_of h (type_size Header) bytes (λ i _. stored.are_bytes i)
+        ⨾ raw_room stored.place
+
+    pub header_in :
+        refilled h bytes (7 * word)
+        ⊢ exists λ (new : ℕ → Pointer). points Header whole h (as_header new)
+    unfolding points bytes_at
+    header_in = for_each λ (new : Bytes).
+        for_each λ (is_refilled : AreOldOrPlain (7 * word) bytes new).
+          let mended : Bytes = λ i. cond (ltb i (7 * word)) (new i) (bytes i) in
+          let is_mended : AreRefilled bytes mended = λ i.
+            (elim (ltb i (7 * word))
+                as (λ test.
+                  ltb i (7 * word) ≡ test → IsOldOrPlain (bytes i) (cond test (new i) (bytes i))) [
+                    | true ↦ λ inside. is_refilled i (grind_qf only inside)
+                    | false ↦ λ _. inl refl
+                  ])
+              refl in
+          each_mono (7 * word) (λ i. byte_at whole (offset_by h i) (new i))
+            (λ i. byte_at whole (offset_by h i) (mended i))
+            (λ i below.
+              let inside : ltb i (7 * word) ≡ true = grind_qf only below in
+              along (λ test. byte_at whole (offset_by h i) (cond test (new i) (bytes i)))
+                (sym inside))
+          ⨾ along (λ n. bytes_at whole h n mended) (header_size stored.place.has_layout)
+          ⨾ choosing _ (words_in mended)
+              (choosing _ mended (give (still_represents mended is_mended)))
+
+  pub header_out : (h : Pointer) (v : Value)
+      → points Header whole h v
+        ⊢ exists λ (z : (bytes : Bytes) × Represents Header h v bytes).
+          list_held whole (header_at target h) z.0
+  unfolding points
+  header_out h _ = for_each λ bytes. for_each λ stored.
+      choosing _ (bytes, stored)
+        (along (λ n. bytes_at whole h n bytes) (sym (header_size stored.place.has_layout)))
+
+  pub is_header :
+      {h : Pointer} {bytes : Bytes} (start : Pointer) (size : ℕ) (list : Pointer) (count : ℕ)
+      (buffers : List Buffer)
+      → Represents Header h (as_header (words_for start size list count)) bytes
+      → size ≤ 128
+      → (0 < size → 0 < start.address)
+      → count ≡ length buffers
+      → IsHeader target (message_for start size list buffers) bytes
+  is_header {bytes} start size list count _ stored is_small not_null is_count =
+      let words = words_for start size list count in
+      record {
+        address =
+            (elim size
+                as (λ n.
+                  n ≤ 128
+                  → (0 < n → 0 < start.address)
+                  → pointer_in target bytes 0 ≡ some (ptr (listed_start start n))
+                  → word_in target bytes 0 ≡ some (listed_start start n).address
+                  → word_in target bytes 1 ≡ some n
+                  → HasAddress target bytes (address_at start n)) [
+                    | zero ↦ λ _ _ _ is_null is_empty. (is_null, is_empty)
+                    | suc _ ↦ λ fits is_set has_start _ has_size.
+                        (has_start, has_size, is_set omega, omega, omega only fits)
+                  ])
+              is_small not_null (has_pointer words stored 0 omega) (has_word words stored 0 omega)
+              (has_word words stored 1 omega);
+        list = has_pointer words stored 2 omega;
+        count = has_word words stored 3 omega ∙ ap some is_count;
+        control = has_word words stored 4 omega;
+        control_size = has_word words stored 5 omega;
+      }
+
+  one_word : (h : Pointer) (words : ℕ → Pointer) (index : ℕ)
+      → index < 7
+      → let types = repeat 7 raw_pointer_type in
+        let fields = as_fields words 0 7 in
+        let it = get_field types fields index in
+        let Word = points raw_pointer_type whole (field_pointer Header 0 index h) it in
+        points Header whole h (as_header words)
+        ⊢ Word
+          ∗ (Word
+              -∗ points Header whole h
+                  (aggregate Header 0 (field_values types (set_field types fields index it))))
+  one_word h words index below =
+      points_field whole h the_variant (refl, refl) (as_fields words 0 7) index
+        (element_found raw_pointer_type 7 index below)
+      ⨾ mono itself (picking _ (get_field (repeat 7 raw_pointer_type) (as_fields words 0 7) index))
+
+  abbrev pub LendsWord : Pointer → (words : ℕ → Pointer) (index : ℕ) → Type (𝓁 + 1)
+  LendsWord h words index =
+      let Word =
+        points raw_pointer_type whole (field_pointer Header 0 index h) (ptr (words index)) in
+      let Whole = points Header whole h (as_header words) in Whole ⊢ Word ∗ (Word -∗ Whole)
+
+  pub lends_size : (h : Pointer) (words : ℕ → Pointer) → LendsWord h words 1
+  lends_size h words = one_word h words 1 omega
+
+  pub lends_flags : (h : Pointer) (words : ℕ → Pointer) → LendsWord h words 6
+  lends_flags h words = one_word h words 6 omega
+
+  pub has_places : (h : Pointer) (words : ℕ → Pointer)
+      → points Header whole h (as_header words)
+        ⊢ truth (
+            IsPlace raw_pointer_type (field_pointer Header 0 1 h)
+            × IsPlace raw_pointer_type (field_pointer Header 0 6 h))
+  has_places h words = by do
+    from [ "header" ]
+    at_size ← learn [ "header" ] (lends_size h words ⨾ first _ ⨾ points_place _ _ _ _)
+    at_flags ← learn [ "header" ] (lends_flags h words ⨾ first _ ⨾ points_place _ _ _ _)
+    exact [] (give (at_size, at_flags))

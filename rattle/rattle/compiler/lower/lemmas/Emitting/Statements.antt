@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A statement at its point, and the statements of a body one after another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Lemmas.Bodies use bodies_join, empty_body, first_statement, joined, moves_on
+from Rattle.body.specs.Lemmas.Nesting use Fill, IsBody, contents, contents_are_filled, first_of_body
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Meaning use body_at, numbers, site_at, statement_of, variables_of
+use Rattle.body.specs.Moves
+from Rattle.body.specs.Moves use empties
+from Rattle.body.specs.Storage use Stored, awaits_in, is_body, stored
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Declaration as Declaration, function-Home as Home, function-Node as Node,
+    handle-Body as Body, handle-Extent as Extent, handle-Variable as Variable,
+    handle-Variables as Variables, statement-Await as Await, statement-Statement as Statement
+from Rattle.lower.specs.Internal.Emitting use
+    ArePlainLocals, IsAtPoint, IsNested, MayName, Uses, Writes, flags_after, flags_before
+from Rattle.lower.specs.Internal.Framing use IsAwaited
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, linked, number, tables, typed
+from Rattle.lower.specs.Internal.Walking use IsEntered, lowering, lowering_one
+from Rattle.lower.specs.Known use Known, known_of
+from Rattle.lower.specs.Lemmas.Emitting.Flags use flags_are_stored, have_no_flags
+from Rattle.lower.specs.Lemmas.Emitting.Scenes use declared_in, is_declared, links_nothing
+from Rattle.lower.specs.Lemmas.Lists use either
+from Rattle.lower.specs.Lemmas.Sequences use
+    followed_by, followed_by_assoc, in_order_one, no_flags, plain_scope, skip_first, writes_as,
+    writes_nothing
+from Rattle.lower.specs.Order use statement_uses
+from Rattle.lower.specs.Refusals use Names
+from Rattle.lower.types use emitter-Emitter as Emitter
+from Rattle.types.types use lang-LangItem as LangItem, table-Ty as Ty
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Proofs.Quantifiers use
+    All-cons, All-head, All-nil, All-tail, Contains-append_left, Contains-append_right,
+    Contains-cons, Contains-get_or
+from RattleLemmas.Quantifiers use All, Any, Contains
+from RattleLists.Cases use not_none, same_some
+from RattleLists.Elements use is_below, or_is
+from RattleLists.Ends use is_empty
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+use std.Option as spec
+from std.Option use none as None, some, some as Some
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ## Variables that need neither memory nor a flag
+
+abbrev pub IsPlainLocal : Emitter → Variable → Type 0
+IsPlainLocal it x =
+    ((declared : Declaration) × (get_elem? it.function.function.now.tables.declarations x.field-0
+        ≡ Some declared)
+      × (declared.home ≡ Home.InLocal))
+    × (get_or it.work.flags.first x.field-0 None ≡ None)
+
+mod _ (s : Scene) {it : Emitter} (fits : Fits s it) where
+  in_locals : (xs : List Variable)
+      → All (IsPlainLocal it) xs
+      → All (λ x. Syntax.home_of (typed s) x ≡ some Syntax.in_local) (numbers xs)
+  in_locals [] _ = All-nil _
+  in_locals (x ∷ rest) each =
+      let ((declared, found, home), _) = All-head (IsPlainLocal it) x rest each in
+      All-cons (λ y. Syntax.home_of (typed s) y ≡ some Syntax.in_local) x.field-0 (numbers rest)
+        (rw (is_declared s x.field-0 declared (declared_in x.field-0 declared found fits), home))
+        (in_locals rest (All-tail (IsPlainLocal it) x rest each))
+
+  pub are_plain : (xs : List Variable) → All (IsPlainLocal it) xs → ArePlainLocals s (numbers xs)
+  are_plain xs each = (in_locals xs each,
+      have_no_flags s xs λ index x inside.
+        sym (fits.flags _)
+        ∙ ap (linked (suc (length (tables s).flagged)) it.work.flags.next) (each index x inside).1
+        ∙ links_nothing (suc (length (tables s).flagged)) it.work.flags.next)
+
+-- ## What a statement has from its place in the function
+
+pub in_gathered : {A B : Type 0} (f : A → List B) (entries : List A) (index : ℕ) (entry : A) (b : B)
+    → get_elem? entries index ≡ Some entry
+    → Contains (f entry) b
+    → Contains (flat_map f entries) b
+in_gathered _ [] _ entry _ never _ = absurd (not_none {a = entry} never)
+in_gathered f (first ∷ rest) zero entry b found has =
+    Contains-append_left (f first) (flat_map f rest) b
+      (rw (same_some {a = first} {b = entry} found) has)
+in_gathered f (first ∷ rest) (suc index) entry b found has =
+    Contains-append_right (f first) (flat_map f rest) b (in_gathered f rest index entry b found has)
+
+still_awaited : (first : Node) (rest : List Node) (it : Await × Body)
+    → Contains (awaits_in rest) it
+    → Contains (awaits_in (first ∷ rest)) it
+still_awaited record { statement = Statement.Await its on_cancel; .. } rest it =
+    Contains-cons (its, on_cancel) (awaits_in rest) it
+still_awaited _ _ _ = λ has. has
+
+among_awaits : (nodes : List Node) (point : ℕ) (node : Node) (its : Await) (on_cancel : Body)
+    → get_elem? nodes point ≡ Some node
+    → node.statement ≡ Statement.Await its on_cancel
+    → Contains (awaits_in nodes) (its, on_cancel)
+among_awaits [] _ node _ _ never _ = absurd (not_none {a = node} never)
+among_awaits (first ∷ _) zero node _ _ found is =
+    rw (same_some {a = first} {b = node} found, is) (0, omega only, refl)
+among_awaits (first ∷ rest) (suc point) node its on_cancel found is =
+    still_awaited first rest (its, on_cancel) (among_awaits rest point node its on_cancel found is)
+
+all_filled : (IsWhole : Extent → Type 0) (start end : ℕ) (extents : List Extent)
+    → Fill IsWhole start extents end
+    → All IsWhole extents
+all_filled IsWhole _ _ [] _ = All-nil IsWhole
+all_filled IsWhole _ end (first ∷ rest) (_, whole, others) =
+    All-cons IsWhole first rest whole (all_filled IsWhole first.end end rest others)
+
+mod _ (it : Emitter) (statement : Statement) (at : IsAtPoint it statement) where
+  abbrev f : Function
+  f = it.function.function.now
+
+  pub uses_its_types : Uses it (statement_uses (stored f.tables) statement)
+  uses_its_types index d inside =
+      let (point, node, found, is) = at in
+      inl (
+        Contains-append_right _ _ _ (
+          in_gathered (λ (its : Node). statement_uses (stored f.tables) its.statement)
+            f.tables.nodes point node _ found
+            (rw is (Contains-get_or (statement_uses (stored f.tables) statement) index d inside))))
+
+  is_named : (item : LangItem)
+      → Names (known_of it.items.now it.local_items.all.now) f item statement
+      → (s : Scene) → Fits s it
+      → Any (λ (node : Node). Names s.known s.function item node.statement) s.function.tables.nodes
+  is_named item names s fits =
+      let (point, node, found, is) = at in
+      subst₂
+        (λ (known : Known) (its : Function).
+          Any (λ (other : Node). Names known its item other.statement) its.tables.nodes)
+        fits.known fits.erasure.0 (point, node, is_below _ point {a = node} found,
+          or_is _ point node {a = node} found, rw is names)
+
+  pub may_drop :
+      Names (known_of it.items.now it.local_items.all.now) f LangItem.Drop statement
+      → MayName it LangItem.Drop
+  may_drop = is_named LangItem.Drop
+
+  pub may_free_receiver :
+      Names (known_of it.items.now it.local_items.all.now) f LangItem.DynFree statement
+      → MayName it LangItem.DynFree
+  may_free_receiver = is_named LangItem.DynFree
+
+  pub is_awaited : (its : Await) (on_cancel : Body)
+      → statement ≡ Statement.Await its on_cancel
+      → IsAwaited it its
+  is_awaited its on_cancel same =
+      let (point, node, found, is) = at in
+      (on_cancel, among_awaits f.tables.nodes point node its on_cancel found (is ∙ same))
+
+  fills :
+      (end : ℕ) × Fill (IsBody (stored f.tables)) (at.0 + 1) (contents f.tables.arms statement) end
+  fills =
+      let (point, node, found, is) = at in
+      let (_, filled) = moves_on (λ _. 0) (stored f.tables) f.body f.is_built point node found in
+      (node.end.field-0,
+        (contents_are_filled (stored f.tables) (is_body (stored f.tables)) (point + 1)
+            node.end.field-0 statement).0
+          (rw is at filled))
+
+  -- Each body that the statement contains.
+  pub are_nested :
+      All (λ extent. IsNested it (record { field-0 = extent })) (contents f.tables.arms statement)
+  are_nested = all_filled (IsBody (stored f.tables)) _ _ _ fills.1
+
+-- ## A body's first statement
+
+in_turns : (test : Bool) (clear own fill rest : spec.Option Mir.Body)
+    → Lower.in_order (cond test [ clear, own ] [ own, clear ] ++ [ fill, rest ])
+      ≡ followed_by (cond test clear (some Mir.skip)) (
+          followed_by own
+            (followed_by (Lower.in_order [ cond test (some Mir.skip) clear, fill ]) rest))
+in_turns true clear own fill rest =
+    ap (λ it. followed_by clear (followed_by own it))
+      (ap₂ followed_by (sym (skip_first _ ∙ in_order_one fill)) (in_order_one rest))
+in_turns false clear own fill rest =
+    ap (followed_by own) (
+      ap (followed_by clear) (ap₂ followed_by (sym (in_order_one fill)) (in_order_one rest))
+      ∙ sym (followed_by_assoc clear (Lower.in_order [ fill ]) rest))
+    ∙ sym (skip_first _)
+
+pub scope_joins :
+    (number : Ty → ℕ) (it : Stored) (extent : Extent) (node : Node) (xs : Variables) (inner : Body)
+    → extent.start < extent.end
+    → get_elem? it.nodes extent.start ≡ Some node
+    → node.statement ≡ Statement.Scope xs inner
+    → IsBody it extent
+    → (inner.field-0.start ≡ extent.start + 1)
+      × IsBody it (record extent { start = inner.field-0.start })
+      × (body_at number it (record extent { start = inner.field-0.start })
+          ≡ joined
+              (body_at number it inner.field-0)
+              (body_at number it (record extent { start = node.end.field-0 })))
+scope_joins number it extent node _ inner inside found is whole =
+    let begins = first_of_body it extent node whole inside found in
+    let (starts, own, ends) = rw is at begins.inside in
+    let (both, same) =
+      bodies_join number it inner.field-0.start inner.field-0.end extent.end own
+        (rw ends begins.rest) in
+    (starts, both,
+      same
+        ∙ ap
+            (λ end.
+              joined (body_at number it inner.field-0)
+                (body_at number it (record extent { start = end })))
+            ends)
+
+mod _ (s : Scene) where
+  with_flags : (site : Syntax.Site) (first : Syntax.Statement) (rest : Syntax.Body)
+      → Lower.lower_body (lang s) (typed s) s.convention (Syntax.seq site first rest)
+        ≡ followed_by (flags_before s first) (
+            followed_by (Lower.lower_statement (lang s) (typed s) s.convention first) (
+              followed_by
+                (flags_after s first)
+                (Lower.lower_body (lang s) (typed s) s.convention rest)))
+  with_flags _ first rest =
+      let set = λ (bits : ℕ) (test : Syntax.Place → Bool).
+        Lower.set_flags (lang s) (typed s) s.convention bits
+          (Lower.flags (lang s) (typed s) s.convention test) in
+      in_turns (Lower.is_owning_borrow first) (set 0 (empties first))
+        (Lower.lower_statement (lang s) (typed s) s.convention first) (set 1 (Moves.fills first))
+        (Lower.lower_body (lang s) (typed s) s.convention rest)
+
+  mod _ (extent : Extent) (node : Node) (inside : extent.start < extent.end)
+      (found : get_elem? (tables s).nodes extent.start ≡ Some node) where
+    pub lowers_first :
+        let first = statement_of (number s) (tables s) node.statement in
+        lowering s extent
+        ≡ followed_by (flags_before s first) (
+            followed_by (lowering_one s node.statement) (
+              followed_by
+                (flags_after s first)
+                (lowering s (record extent { start = node.end.field-0 }))))
+    lowers_first =
+        ap (Lower.lower_body (lang s) (typed s) s.convention) (
+          first_statement (number s) (tables s) s.function.body s.function.is_built extent node
+            inside found)
+        ∙ with_flags (site_at (number s) (tables s) extent.start)
+            (statement_of (number s) (tables s) node.statement)
+            (body_at (number s) (tables s) (record extent { start = node.end.field-0 }))
+
+    pub steps_inside : (xs : Variables) (inner : Body)
+        → node.statement ≡ Statement.Scope xs inner
+        → ArePlainLocals s (variables_of (number s) (tables s) xs)
+        → IsBody (tables s) extent
+        → lowering s extent ≡ lowering s (record extent { start = inner.field-0.start })
+    steps_inside xs inner is plain whole =
+        let lowered = Lower.lower_body (lang s) (typed s) s.convention in
+        let read = body_at (number s) (tables s) in
+        ap lowered (
+          first_statement (number s) (tables s) s.function.body s.function.is_built extent node
+            inside found
+          ∙ ap
+              (λ it.
+                Syntax.seq (site_at (number s) (tables s) extent.start)
+                  (statement_of (number s) (tables s) it)
+                  (read (record extent { start = node.end.field-0 })))
+              is)
+        ∙ plain_scope s (site_at (number s) (tables s) extent.start) _ (read inner.field-0)
+            (read (record extent { start = node.end.field-0 })) plain
+        ∙ ap lowered
+            (sym (scope_joins (number s) (tables s) extent node xs inner inside found is whole).2)
+
+  pub lowers_nothing :
+      (extent : Extent) → extent.end ≤ extent.start → lowering s extent ≡ some Mir.skip
+  lowers_nothing extent is_over =
+      ap (Lower.lower_body (lang s) (typed s) s.convention)
+        (empty_body (number s) (tables s) extent is_over)
+
+pub has_no_flags :
+    {A : Type 0} (read stored : List A) → read ≡ stored → length read ≡ 0 → stored ≡ []
+has_no_flags read _ same none = sym same ∙ is_empty read none
+
+mod _ (it : Emitter) (has_none : it.function.function.now.tables.flagged ≡ [])
+    (statement : Scene → Syntax.Statement) where
+  sets_none : (s : Scene) (bits : ℕ) (test : Syntax.Place → Bool)
+      → Fits s it
+      → Lower.set_flags
+          (lang s)
+          (typed s)
+          s.convention bits
+          (Lower.flags (lang s) (typed s) s.convention test)
+        ≡ some Mir.skip
+  sets_none s _ test fits =
+      let none : (tables s).flagged ≡ [] =
+        subst (λ (f : Function). f.tables.flagged ≡ []) fits.erasure.0 has_none in
+      rw (flags_are_stored s test, none)
+
+  pub no_flags_before : Writes it it λ s. flags_before s (statement s)
+  no_flags_before =
+      writes_as
+        (λ s fits.
+          either (λ body. body ≡ some Mir.skip) (Lower.is_owning_borrow (statement s))
+            (sets_none s 0 _ fits) refl)
+        (writes_nothing it)
+
+  pub no_flags_after : Writes it it λ s. flags_after s (statement s)
+  no_flags_after =
+      writes_as
+        (λ s fits.
+          ap₂ (λ first second. Lower.in_order [ first, second ])
+            (either (λ body. body ≡ some Mir.skip) (Lower.is_owning_borrow (statement s)) refl
+              (sets_none s 0 _ fits))
+            (sets_none s 1 _ fits))
+        (writes_nothing it)
+
+mod _ (s : Scene) where
+  abbrev set_where : (bits : ℕ) → (Syntax.Place → Bool) → spec.Option Mir.Body
+  set_where bits test =
+      Lower.set_flags (lang s) (typed s) s.convention bits
+        (Lower.flags (lang s) (typed s) s.convention test)
+
+  sets_no_flag : Lower.in_order [ set_where 0 λ _. false, set_where 1 λ _. false ] ≡ some Mir.skip
+  sets_no_flag =
+      let set = Lower.set_flags (lang s) (typed s) s.convention in
+      ap (λ flags. Lower.in_order [ set 0 flags, set 1 flags ])
+        (no_flags (lang s) (typed s) s.convention _ (typed s).flagged)
+
+  pub no_flags_after_entered : (statement : Statement)
+      → IsEntered statement
+      → flags_after s (statement_of (number s) (tables s) statement) ≡ some Mir.skip
+  no_flags_after_entered (Statement.Scope _ _) _ = sets_no_flag
+  no_flags_after_entered (Statement.Branch _ _ _) _ = sets_no_flag
+  no_flags_after_entered (Statement.Switch _ _ _) _ = sets_no_flag
+  no_flags_after_entered (Statement.Block _) _ = sets_no_flag
+  no_flags_after_entered (Statement.Loop _) _ = sets_no_flag
+  no_flags_after_entered _ never = absurd never

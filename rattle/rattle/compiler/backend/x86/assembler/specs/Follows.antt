@@ -1,0 +1,105 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a processor to do as `Machine.antt` says.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Instructions use
+    Address, Instruction, Load, Locked, LockedOp, Mem, Mov, Register, Store, Width, Xmm
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, byte_count, destination, effective, execute,
+    unknown_flags
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from std.Bool use Bool, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The bytes pass the test, and don't wrap around.
+pub record AllPass (allows : (address : ℕ) → Bool) (part : Range) : Type 0 where
+  pub each : (address : ℕ) → part.start ≤ address → address < end_of part → allows address ≡ true
+  pub is_low : IsUserAddress (end_of part)
+
+abbrev pub range_of : Access → Range
+range_of (reads part) = part
+range_of (writes part) = part
+range_of (updates part) = part
+
+abbrev pub Allows : Rights → Option Access → Type 0
+Allows (plain _ _) none = Unit
+Allows (plain readable _) (some (reads part)) = AllPass readable part
+Allows (plain _ writable) (some (writes part)) = AllPass writable part
+Allows (atomic only) (some made) =
+    (made ≡ only)
+    × ((range_of made).start % (range_of made).size ≡ 0)
+    × IsUserAddress (end_of (range_of made))
+Allows _ _ = ⊥
+
+-- Only these instructions make an atomic access.
+abbrev pub Suits : Rights → Instruction → Type 0
+Suits (plain _ _) _ = Unit
+Suits _ (Mov _ (Mem _)) = Unit
+Suits _ (Load _ _ _) = Unit
+Suits _ (Store _ _ _) = Unit
+Suits _ (Locked _ _ _ _) = Unit
+Suits _ _ = ⊥
+
+-- The linked program's text is the image's code.
+abbrev pub HasCode : Image → Linked → Type 0
+HasCode image linked =
+    (address n : ℕ)
+    → linked.text address ≡ some n
+    → (image.bytes address ≡ some n) × (in_range image.code address ≡ true)
+
+-- A processor without its ABI.
+pub record Chip : Type 1 where
+  pub Registers : Type 0
+  pub program_counter : Registers → ℕ
+  pub MayRun : Image → Rights → Cpu Registers → Type 0
+  pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+  pub register : Registers → Register → ℕ
+  pub xmm : Registers → Xmm → ℕ
+  pub wide : Registers → ℕ
+  pub HasFlags : Registers → Flags → Type 0
+
+mod _ (chip : Chip) where
+  abbrev pub core_of : Cpu chip.Registers → Core
+  core_of cpu = record {
+    register = chip.register cpu.registers;
+    xmm = chip.xmm cpu.registers;
+    wide = chip.wide cpu.registers;
+    flags = unknown_flags;
+    bytes = cpu.bytes;
+  }
+
+  pub record Shows (registers : chip.Registers) (pc : ℕ) (s : Core) : Type 0 where
+    pub is_at : chip.program_counter registers ≡ pc
+    pub register : chip.register registers ≡ s.register
+    pub xmm : chip.xmm registers ≡ s.xmm
+    pub wide : chip.wide registers ≡ s.wide
+    pub flags : chip.HasFlags registers s.flags
+
+  pub record Follows : Type 0 where
+    pub are_words : (registers : chip.Registers) (r : Register) → chip.register registers r < 2 ^ 64
+    pub are_halves : (registers : chip.Registers) (x : Xmm) → chip.xmm registers x < 2 ^ 64
+    pub has_unknown_flags : (registers : chip.Registers) → chip.HasFlags registers unknown_flags
+    pub executes :
+        (image : Image) (at : Placement) (rights : Rights) (i : Instruction) (from to : ℕ)
+        (registers : chip.Registers) (s : Core)
+        → HasCode image at.image
+        → Is i at from to
+        → Shows registers from s
+        → ((address : ℕ) → s.bytes address < 256)
+        → ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+        → CanExecute i to s
+        → Allows rights (access_of i s)
+        → Suits rights i
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image rights cpu
+          × ((after : Cpu chip.Registers)
+              → chip.Step image rights cpu after
+              → (result : ℕ) × MayGive i s result
+                × Shows after.registers (destination i to s) (execute i to result s)
+                × (after.bytes ≡ (execute i to result s).bytes))

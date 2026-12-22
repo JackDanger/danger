@@ -1,0 +1,533 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a stream whose bytes are a function of its state. Then several calls do what they do on a list.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.std.specs.System.Io.Buffers use
+    Consumes, Drains, MakesRoom, Reader, ReadsBuffered, Refilled, Refills, Writer,
+    WritesAllBuffered, WritesBuffered
+from Rattle.std.specs.System.Io.Memory use
+    Appends, AppendsAll, Copies, CopiesFront, Empties, Fills, ShowsFront, Skips, TakesThrough
+from Rattle.std.specs.System.Io.Streams use
+    Answer, Consuming, Done, Giving, Moving, PassesOver, Reading, ReadsExact, ReadsToEnd,
+    ReadsUntil, Received, Sent, Steps, Tries, WritesAll, WritesUpTo, Writing, count_in, lacks,
+    no_step, one_more, through
+from Rattle.std.specs.Lemmas.Streams use all_through, bytes
+from RattleGenerated.Prelude use Err, Ok
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, drop-append_of_le, length, lengths, take, take-append-drop
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Readers
+
+-- A read never fails, and takes nothing only if it has no room or nothing is left.
+abbrev pub Takes : Reading (List ℕ) ℕ
+Takes source old new result rest =
+    (count : ℕ) × (result ≡ Ok count)
+    × count ≤ length old
+    × (source ≡ take count new ++ rest)
+    × (count ≡ 0 → 0 < length old → source ≡ [])
+
+abbrev pub IsSource : {S : Type 0} → Reading S ℕ → (left : S → List ℕ) → Type 0
+IsSource {S} reads left =
+    (before : S) (old new : List ℕ) (result : Answer ℕ) (after : S)
+    → reads before old new result after
+    → Takes (left before) old new result (left after)
+
+pub copies_take : (source old new : List ℕ) (result : Answer ℕ) (rest : List ℕ)
+    → Copies source old new result rest
+    → Takes source old new result rest
+copies_take source old new _ rest it =
+    let front = take (length old) source in
+    let is_front : take (length front) new ≡ front = grind bytes in
+    (length front, grind bytes, grind bytes, grind bytes, grind bytes)
+
+pub front_source : IsSource CopiesFront λ it. it
+front_source _ old new result _ (front, (back, is, ends), copied, rest) =
+    let (count, ok, fits, parts, none) = copies_take front old new result _ copied in
+    (count, ok, fits, grind (bytes, drop-append_of_le count front back), grind bytes)
+
+mod _ {S : Type 0} (reads : Reading S ℕ) (left : S → List ℕ) (known : IsSource reads left) where
+  pub received : {before after : S} {got : List ℕ}
+      → Received reads before got after
+      → left before ≡ got ++ left after
+  received no_step = refl
+  received {after = after} (one_more _ _ middle steps (old, new, result, read, _, more) is) =
+      grind (bytes, received steps, known middle old new result after read)
+
+  pub tried : {before after : S} {result : Answer ℕ}
+      → Tries reads before result after
+      → (count : ℕ) × (result ≡ Ok count) × (count ≡ 0 → (left before ≡ []) × (left after ≡ []))
+  tried {before} {after} {result} (old, new, room, read) =
+      let (count, is, _, parts, ends) = known before old new result after read in
+      (count, is, λ nothing. grind bytes)
+
+  pub fills : (before : S) (old new : List ℕ) (result : Done) (after : S)
+      → ReadsExact reads before old new result after
+      → Fills (left before) old new result (left after)
+  fills _ _ _ (Ok _) _ (steps, fits) = grind (bytes, received steps)
+  fills _ _ _ (Err _) _ (_, _, _, _, inl (failed, _)) = absurd (grind only (tried failed))
+  fills _ _ _ (Err _) _ (_, _, steps, few, inr (ended, is)) =
+      grind (bytes, received steps, tried ended)
+
+  pub empties : (before : S) (old new : List ℕ) (result : Answer ℕ) (after : S)
+      → ReadsToEnd reads before old new result after
+      → Empties (left before) old new result (left after)
+  empties _ _ _ (Ok _) _ (_, _, steps, is, (counts, ended)) =
+      grind (bytes, received steps, tried ended)
+  empties _ _ _ (Err _) _ (_, _, _, _, (failed, _)) = absurd (grind only (tried failed))
+
+  pub refilled : (before : Reader S) (result : Answer (List ℕ)) (after : Reader S)
+      → Refilled reads before result after
+      → (result ≡ Ok after.unread)
+        × (before.unread ++ left before.inner ≡ after.unread ++ left after.inner)
+        × (after.capacity ≡ before.capacity)
+        × (0 < before.capacity → after.unread ≡ [] → left after.inner ≡ [])
+  refilled _ _ _ (inl it) = grind
+  refilled before _ after (inr (old, new, answer, empty, room, same, read, is, gives)) =
+      let (count, ok, _, parts, ends) = known before.inner old new answer after.inner read in
+      grind bytes
+
+  pub buffered_source : IsSource (ReadsBuffered reads) λ it. it.unread ++ left it.inner
+  buffered_source before old new result after (inl (empty, _, read, is)) =
+      let (count, ok, fits, parts, ends) = known before.inner old new result after.inner read in
+      (count, ok, fits, grind bytes, grind bytes)
+  buffered_source before old new result after
+        (inr (needed, inl (shown, middle, filled, (copied, is)))) =
+      let (count, ok, fits, parts, ends) = copies_take shown old new result after.unread copied in
+      let (was, same, _, ended) = refilled before (Ok shown) middle filled in
+      (count, ok, fits, grind bytes, grind bytes)
+  buffered_source before _ _ _ after (inr (_, inr (error, filled, _))) =
+      absurd (grind only (refilled before (Err error) after filled).0)
+
+-- ---- Readers that look ahead
+
+-- The buffer never fails to fill, starts what is left, and is empty only at the end.
+pub record LooksAhead {S : Type 0} (fills : Giving S (RefValue (List ℕ)))
+    (consumes : Consuming S) (left : S → List ℕ) : Type 0 where
+  pub never_fails : (before after : S) (error : ℕ) → ¬ (fills before (Err error) after)
+  pub shows : (before filled after : S) (shown : List ℕ) (count : ℕ)
+      → fills before (Ok (record { now = shown })) filled
+      → consumes filled count after
+      → count ≤ length shown
+      → (hidden : List ℕ) × (left before ≡ shown ++ hidden)
+        × (left after ≡ drop count shown ++ hidden)
+        × (shown ≡ [] → hidden ≡ [])
+
+through_later : (delimiter : ℕ) (front rest : List ℕ)
+    → lacks delimiter front ≡ true
+    → through delimiter (front ++ rest) ≡ front ++ through delimiter rest
+through_later _ [] _ _ = refl
+through_later delimiter (_ ∷ front) rest is = grind only (is, through_later delimiter front rest)
+
+through_here : (delimiter : ℕ) (front rest : List ℕ)
+    → lacks delimiter front ≡ false
+    → through delimiter (front ++ rest) ≡ through delimiter front
+through_here _ [] _ is = absurd (grind only is)
+through_here delimiter (_ ∷ front) rest is = grind only (is, through_here delimiter front rest)
+
+lacks_both : (delimiter : ℕ) (front rest : List ℕ)
+    → lacks delimiter front ≡ true
+    → lacks delimiter (front ++ rest) ≡ lacks delimiter rest
+lacks_both _ [] _ _ = refl
+lacks_both delimiter (_ ∷ front) rest is = grind only (is, lacks_both delimiter front rest)
+
+through_fits : (delimiter : ℕ) (shown : List ℕ) → length (through delimiter shown) ≤ length shown
+through_fits _ [] = omega
+through_fits delimiter (_ ∷ rest) = grind only (through_fits delimiter rest)
+
+drop_both : (front shown hidden part : List ℕ)
+    → length part ≤ length shown
+    → drop (length (front ++ part)) (front ++ (shown ++ hidden))
+      ≡ drop (length part) shown ++ hidden
+drop_both [] shown hidden part fits = drop-append_of_le (length part) shown hidden fits
+drop_both (_ ∷ front) shown hidden part fits = drop_both front shown hidden part fits
+
+mod _ {S : Type 0} {fills : Giving S (RefValue (List ℕ))} {consumes : Consuming S}
+    {left : S → List ℕ} (known : LooksAhead fills consumes left) (delimiter : ℕ) where
+  passed : {before after : S} {got : List ℕ}
+      → Steps (PassesOver fills consumes delimiter) before got after
+      → (left before ≡ got ++ left after) × (lacks delimiter got ≡ true)
+  passed no_step = (refl, refl)
+  passed {after = after}
+        (one_more so_far more middle steps (inl (filled, shown, _, lacking, consumed)) is) =
+      let (hidden, was, now, _) =
+        known.shows middle filled after more (length more) shown consumed omega in
+      let (earlier, none) = passed steps in grind (bytes, lacks_both delimiter so_far more none)
+  passed {after = after} (one_more _ _ middle _ (inr (failed, _)) _) =
+      absurd (known.never_fails middle after 4 failed)
+
+  pub takes_through : (before : S) (old new : List ℕ) (result : Answer ℕ) (after : S)
+      → ReadsUntil fills consumes delimiter before old new result after
+      → TakesThrough delimiter (left before) old new result (left after)
+  takes_through _ _ _ (Err error) after (_, (middle, _, failed, _), _, _) =
+      absurd (known.never_fails middle after error failed)
+  takes_through before _ _ (Ok count) after
+        (got, (front, shown, middle, filled, steps, shows, stops, consumed, is), appends, counts) =
+      let part = through delimiter shown in
+      let (hidden, was, now, ends) =
+        known.shows middle filled after shown (length part) shows consumed
+          (through_fits delimiter shown) in
+      let (earlier, none) = passed steps in
+      let here : through delimiter (shown ++ hidden) ≡ part = elim stops [
+        | inl empty ↦ grind
+        | inr found ↦ through_here delimiter shown hidden found
+      ] in
+      let whole : through delimiter (left before) ≡ got =
+        grind only (earlier, was, is, here, through_later delimiter front (shown ++ hidden) none) in
+      let rest : left after ≡ drop (length got) (left before) =
+        grind only (earlier, was, now, is,
+          drop_both front shown hidden part (through_fits delimiter shown)) in
+      grind only (whole, rest, appends, counts count refl)
+
+pub front_looks_ahead : LooksAhead ShowsFront Skips λ it. it
+front_looks_ahead = record {
+  never_fails = λ _ _ _ never. never;
+  shows = λ _ _ _ shown count ((back, is, ends), same) skipped fits.
+      (back, is, grind only (is, same, skipped, drop-append_of_le count shown back fits), ends);
+}
+
+-- A buffer with no room never fills.
+abbrev pub ahead : {S : Type 0} → (S → List ℕ) → Reader S → List ℕ
+ahead left it = it.unread ++ cond (eqb it.capacity 0) [] (left it.inner)
+
+pub buffered_looks_ahead : {S : Type 0} (reads : Reading S ℕ) (left : S → List ℕ)
+    → IsSource reads left
+    → LooksAhead (Refills reads) Consumes (ahead left)
+buffered_looks_ahead reads left known = record {
+  never_fails = λ before after error filled.
+      grind only (refilled reads left known before (Err error) after filled).0;
+  shows = λ before filled after shown count refill consumed fits.
+      let (is, same, capacity, ends) = refilled reads left known before (Ok shown) filled refill in
+      (cond (eqb filled.capacity 0) [] (left filled.inner), grind bytes, grind, grind);
+}
+
+-- ---- Writers
+
+-- A write never fails, and takes nothing only if it is given nothing.
+abbrev pub Puts : Writing (List ℕ) ℕ
+Puts before given result after =
+    (count : ℕ) × (result ≡ Ok count)
+    × count ≤ length given
+    × (after ≡ before ++ take count given)
+    × (count ≡ 0 → length given ≡ 0)
+
+abbrev pub IsSink : {S : Type 0} → Writing S ℕ → (held : S → List ℕ) → Type 0
+IsSink {S} writes held =
+    (before : S) (given : List ℕ) (result : Answer ℕ) (after : S)
+    → writes before given result after
+    → Puts (held before) given result (held after)
+
+pub appends_put : IsSink Appends λ it. it
+appends_put _ given _ _ it = (length given, it.0, omega, grind bytes, λ is. is)
+
+mod _ {S : Type 0} (writes : Writing S ℕ) (held : S → List ℕ) (known : IsSink writes held) where
+  pub sent : {before after : S} {taken : List ℕ}
+      → Sent writes before taken after
+      → held after ≡ held before ++ taken
+  sent no_step = grind bytes
+  sent {after = after} (one_more _ _ middle steps (given, result, write, _, more) is) =
+      grind (bytes, sent steps, known middle given result after write)
+
+  pub writes_up_to : (left : List ℕ) (before : S) (given : List ℕ) (result : Done) (after : S)
+      → WritesUpTo writes left before given result after
+      → AppendsAll (held before) given result (held after) × (left ≡ [])
+  writes_up_to _ _ _ (Ok _) _ (steps, is) = ((refl, sent steps), is)
+  writes_up_to left _ _ (Err error) after (_, middle, _, _, _, inl (failed, _)) =
+      absurd (grind only (known middle left (Err error) after failed))
+  writes_up_to left _ _ (Err _) after (_, middle, _, _, some, inr (stuck, _)) =
+      absurd (grind only (some, known middle left (Ok 0) after stuck))
+
+  pub appends_all : (before : S) (given : List ℕ) (result : Done) (after : S)
+      → WritesAll writes before given result after
+      → AppendsAll (held before) given result (held after)
+  appends_all before given result after (left, it) =
+      (writes_up_to left before given result after it).0
+
+  pub drains : (before : Writer S) (result : Done) (after : Writer S)
+      → Drains writes before result after
+      → (result ≡ Ok tt)
+        × (held after.inner ≡ held before.inner ++ before.pending)
+        × (after.pending ≡ [])
+  drains before result after it =
+      grind only (writes_up_to after.pending before.inner before.pending result after.inner it.0)
+
+  made_room : (before middle : Writer S) (count : ℕ)
+      → MakesRoom writes count before (Ok tt) middle
+      → (held middle.inner ++ middle.pending ≡ held before.inner ++ before.pending)
+        × (middle.capacity ≤ count → 0 < count → middle.pending ≡ [])
+  made_room _ _ _ (inl stays) = grind bytes
+  made_room before middle _ (inr drained) = grind (bytes, drains before (Ok tt) middle drained.1)
+
+  has_room : (before after : Writer S) (count error : ℕ)
+      → ¬ (MakesRoom writes count before (Err error) after)
+  has_room _ _ _ _ (inl stays) = grind only stays.1.0
+  has_room before after _ error (inr drained) =
+      grind only (drains before (Err error) after drained.1).0
+
+  pub buffered_appends_all : (writes_all : Writing S (Unit {0}))
+      → ((before : S) (given : List ℕ) (result : Done) (after : S)
+          → writes_all before given result after
+          → AppendsAll (held before) given result (held after))
+      → (before : Writer S) (given : List ℕ) (result : Done) (after : Writer S)
+      → WritesAllBuffered writes writes_all before given result after
+      → AppendsAll
+          (held before.inner ++ before.pending)
+          given result
+          (held after.inner ++ after.pending)
+  buffered_appends_all _ all before given result after
+        (inl (_, middle, room, inl (large, (write, is)))) =
+      grind (bytes, made_room before middle (length given) room,
+        all middle.inner given result after.inner write)
+  buffered_appends_all _ _ before given _ _ (inl (_, middle, room, inr (_, ok, is))) =
+      grind (bytes, made_room before middle (length given) room)
+  buffered_appends_all _ _ before given _ after (inr (error, room, _)) =
+      absurd (has_room before after (length given) error room)
+
+  pub buffered_sink : IsSink (WritesBuffered writes) λ it. held it.inner ++ it.pending
+  buffered_sink before given result after (inl (_, middle, room, then)) =
+      let same = made_room before middle (length given) room in
+      elim then [
+        | inl (large, (write, is)) ↦
+            let (count, ok, fits, puts, some) = known middle.inner given result after.inner write in
+            (count, ok, fits, grind bytes, some)
+        | inr (_, ok, is) ↦ (length given, ok, omega, grind bytes, λ is. is)
+      ]
+  buffered_sink before given _ after (inr (error, room, _)) =
+      absurd (has_room before after (length given) error room)
+
+-- ---- What no write changes, such as the last value of a `&mut`
+
+abbrev pub Keeps : {S X : Type 0} → Writing S ℕ → (part : S → X) → Type 0
+Keeps {S} writes part =
+    (before : S) (given : List ℕ) (result : Answer ℕ) (after : S)
+    → writes before given result after
+    → part after ≡ part before
+
+mod _ {S X : Type 0} (writes : Writing S ℕ) (part : S → X) (keeps : Keeps writes part) where
+  pub sent_keeps : {before after : S} {taken : List ℕ}
+      → Sent writes before taken after
+      → part after ≡ part before
+  sent_keeps no_step = refl
+  sent_keeps {after = after} (one_more _ _ middle steps (given, result, write, _, _) _) =
+      keeps middle given result after write ∙ sent_keeps steps
+
+  pub up_to_keeps : (left : List ℕ) (before : S) (given : List ℕ) (result : Done) (after : S)
+      → WritesUpTo writes left before given result after
+      → part after ≡ part before
+  up_to_keeps _ _ _ (Ok _) _ (steps, _) = sent_keeps steps
+  up_to_keeps left _ _ (Err error) after (_, middle, steps, _, _, inl (failed, _)) =
+      keeps middle left (Err error) after failed ∙ sent_keeps steps
+  up_to_keeps left _ _ (Err _) after (_, middle, steps, _, _, inr (stuck, _)) =
+      keeps middle left (Ok 0) after stuck ∙ sent_keeps steps
+
+  room_keeps : (before after : Writer S) (count : ℕ) (result : Done)
+      → MakesRoom writes count before result after
+      → part after.inner ≡ part before.inner
+  room_keeps _ _ _ _ (inl stays) = grind only stays.1.1
+  room_keeps before after _ result (inr drained) =
+      up_to_keeps after.pending before.inner before.pending result after.inner drained.1.0
+
+  pub buffered_keeps : Keeps (WritesBuffered writes) λ it. part it.inner
+  buffered_keeps before given result after (inl (_, middle, room, inl (_, (write, _)))) =
+      keeps middle.inner given result after.inner write
+      ∙ room_keeps before middle (length given) (Ok tt) room
+  buffered_keeps before given _ _ (inl (_, middle, room, inr (_, _, is))) =
+      grind only (is, room_keeps before middle (length given) (Ok tt) room)
+  buffered_keeps before given _ after (inr (error, room, _)) =
+      room_keeps before after (length given) (Err error) room
+
+-- ---- Under a claim
+
+-- A record of what was moved, such as `bytes_out` of a session's calls.
+pub adds_up : {S : Type 0} {step : Moving S} (record_of : S → List ℕ)
+    → ((before : S) (more : List ℕ) (after : S)
+        → step before more after
+        → record_of after ≡ record_of before ++ more)
+    → {before after : S} {moved : List ℕ} → Steps step before moved after
+    → record_of after ≡ record_of before ++ moved
+adds_up _ _ no_step = grind bytes
+adds_up record_of each {after = after} (one_more _ more middle steps last is) =
+    grind (bytes, adds_up record_of each steps, each middle more after last)
+
+-- `Took it bytes` says that a reader has taken just these so far, as a session's calls show.
+abbrev pub IsOnRecord : {S : Type 0} → Reading S ℕ → (Took : S → List ℕ → Type 0) → Type 0
+IsOnRecord {S} reads Took =
+    (before : S) (old new : List ℕ) (result : Answer ℕ) (after : S) (so_far : List ℕ)
+    → reads before old new result after
+    → Took before so_far
+    → Took after (so_far ++ take (count_in result) new)
+
+starts_through : (delimiter : ℕ) (shown : List ℕ)
+    → take (length (through delimiter shown)) shown ≡ through delimiter shown
+starts_through _ [] = refl
+starts_through delimiter (_ ∷ rest) = grind only (starts_through delimiter rest)
+
+has_delimiter : (delimiter : ℕ) (shown : List ℕ)
+    → lacks delimiter shown ≡ false
+    → lacks delimiter (through delimiter shown) ≡ false
+has_delimiter _ [] is = is
+has_delimiter delimiter (_ ∷ rest) is = grind only (is, has_delimiter delimiter rest)
+
+mod _ {S : Type 0} (reads : Reading S ℕ) (Took : S → List ℕ → Type 0)
+    (known : IsOnRecord reads Took) where
+  pub took_all : {before after : S} {got : List ℕ} (so_far : List ℕ)
+      → Received reads before got after
+      → Took before so_far
+      → Took after (so_far ++ got)
+  took_all {before} so_far no_step took = subst (Took before) (grind bytes) took
+  took_all {after = after} so_far
+        (one_more earlier _ middle steps (old, new, result, read, _, more) is) took =
+      subst (Took after) (grind bytes)
+        (known middle old new result after (so_far ++ earlier) read (took_all so_far steps took))
+
+  -- The buffer has passed these bytes on, and holds the rest of what was taken.
+  abbrev pub Passed : Reader S → List ℕ → Type 0
+  Passed it passed = Took it.inner (passed ++ it.unread)
+
+  refill_passes : (before : Reader S) (result : Answer (List ℕ)) (after : Reader S) (passed : List ℕ)
+      → Refilled reads before result after
+      → Passed before passed
+      → Passed after passed
+  refill_passes _ _ _ passed (inl (_, _, same)) took = subst (λ it. Passed it passed) (sym same) took
+  refill_passes before _ after passed (inr (old, new, answer, empty, _, _, read, is, _)) took =
+      subst (Took after.inner) (grind bytes)
+        (known before.inner old new answer after.inner (passed ++ before.unread) read took)
+
+  shows_unread : (before : Reader S) (shown : List ℕ) (after : Reader S)
+      → Refilled reads before (Ok shown) after
+      → (shown ≡ after.unread) × (after.capacity ≡ before.capacity)
+  shows_unread _ _ _ (inl it) = grind
+  shows_unread _ _ _ (inr (_, _, Ok _, _, _, _, _, is, gives)) = grind only (is, gives)
+  shows_unread _ _ _ (inr (_, _, Err _, _, _, _, _, _, gives)) = absurd (cc only gives)
+
+  fails_empty : (before : Reader S) (error : ℕ) (after : Reader S)
+      → Refilled reads before (Err error) after
+      → (after.unread ≡ []) × (after.capacity ≡ before.capacity)
+  fails_empty _ _ _ (inl (_, gives, _)) = absurd (cc only gives)
+  fails_empty _ _ _ (inr (_, _, Ok _, _, _, _, _, _, gives)) = absurd (cc only gives)
+  fails_empty _ _ _ (inr (_, _, Err _, _, _, _, _, is, _)) = grind only is
+
+  shows_end : (before after : Reader S)
+      → 0 < before.capacity
+      → Refilled reads before (Ok []) after
+      → Tries reads before.inner (Ok 0) after.inner
+  shows_end _ _ _ (inl it) = absurd grind
+  shows_end before after room (inr (old, new, Ok count, _, fits, same, read, is, gives)) =
+      let none : count ≡ 0 = grind lengths in
+      (old, new, omega, subst (λ n. reads before.inner old new (Ok n) after.inner) none read)
+  shows_end _ _ _ (inr (_, _, Err _, _, _, _, _, _, gives)) = absurd (cc only gives)
+
+  consume_passes : (before after : Reader S) (count : ℕ) (passed : List ℕ)
+      → Consumes before count after
+      → Passed before passed
+      → Passed after (passed ++ take count before.unread)
+  consume_passes before _ count passed is took =
+      subst (λ it. Passed it (passed ++ take count before.unread)) (sym is)
+        (subst (Took before.inner) (grind bytes) took)
+
+  pub buffered_on_record : IsOnRecord (ReadsBuffered reads) Passed
+  buffered_on_record before old new result after passed (inl (empty, _, read, is)) took =
+      subst (Took after.inner) (grind bytes)
+        (known before.inner old new result after.inner (passed ++ before.unread) read took)
+  buffered_on_record before old new result after passed
+        (inr (_, inl (shown, middle, filled, (copied, is)))) took =
+      let (count, ok, _, parts, _) = copies_take shown old new result after.unread copied in
+      let (unread, _) = shows_unread before shown middle filled in
+      let same : middle.inner ≡ after.inner = grind only is in
+      subst (Took after.inner) (grind bytes)
+        (subst (λ inner. Took inner (passed ++ middle.unread)) same
+          (refill_passes before (Ok shown) middle passed filled took))
+  buffered_on_record before _ _ _ after passed (inr (_, inr (error, filled, failed))) took =
+      subst (Took after.inner) (grind bytes) (refill_passes before (Err error) after passed filled took)
+
+  mod _ (delimiter : ℕ) where
+    passed_over : {before after : Reader S} {got : List ℕ} (passed : List ℕ)
+        → Steps (PassesOver (Refills reads) Consumes delimiter) before got after
+        → Passed before passed
+        → Passed after (passed ++ got)
+          × (lacks delimiter got ≡ true)
+          × (after.capacity ≡ before.capacity)
+    passed_over {before} passed no_step took =
+        (subst (Took before.inner) (grind bytes) took, refl, refl)
+    passed_over {after = after} passed
+          (one_more so_far more middle steps (inl (filled, shown, _, lacking, consumed)) is) took =
+        let (earlier, none, room) = passed_over passed steps took in
+        let (unread, same) = shows_unread middle more filled shown in
+        (subst (Took after.inner) (grind bytes)
+            (consume_passes filled after (length more) (passed ++ so_far) consumed
+              (refill_passes middle (Ok more) filled (passed ++ so_far) shown earlier)),
+          grind only (is, lacking, lacks_both delimiter so_far more none),
+          grind only (room, same, consumed))
+    passed_over {after = after} passed (one_more so_far _ middle steps (inr (failed, empty)) is) took =
+        let (earlier, none, room) = passed_over passed steps took in
+        (subst (Took after.inner) (grind bytes)
+            (refill_passes middle (Err 4) after (passed ++ so_far) failed earlier),
+          grind bytes, (fails_empty middle 4 after failed).1 ∙ room)
+
+    -- The part is the next one of what was taken. Only an error or the end leaves it with no delimiter.
+    pub record PassesThrough (passed old new : List ℕ) (result : Answer ℕ) (after : Reader S)
+        : Type 0 where
+      pub part : List ℕ
+      pub appends : new ≡ old ++ part
+      pub passes : Passed after (passed ++ part)
+      pub stops : part ≡ through delimiter (part ++ after.unread)
+      pub counts : (count : ℕ) → result ≡ Ok count → count ≡ length part
+      pub ends : (count : ℕ)
+          → result ≡ Ok count
+          → lacks delimiter part ≡ true
+          → (last : S) × Tries reads last (Ok 0) after.inner
+
+    pub passes_through : (before : Reader S) (passed old new : List ℕ) (result : Answer ℕ)
+        (after : Reader S)
+        → 0 < before.capacity
+        → ReadsUntil (Refills reads) Consumes delimiter before old new result after
+        → Passed before passed
+        → PassesThrough passed old new result after
+    passes_through _ passed _ _ (Err error) after _
+          (got, (middle, steps, failed, _), appends, counts) took =
+        let (earlier, none, _) = passed_over passed steps took in
+        let (empty, _) = fails_empty middle error after failed in
+        record {
+          part = got;
+          appends = appends;
+          passes = refill_passes middle (Err error) after (passed ++ got) failed earlier;
+          stops = grind (bytes, all_through delimiter got none);
+          counts = counts;
+          ends = λ _ is _. absurd (cc only is);
+        }
+    passes_through _ passed _ _ (Ok _) after room
+          (got, (front, shown, middle, filled, steps, shows, stops, consumed, is), appends, counts)
+          took =
+        let last = through delimiter shown in
+        let (earlier, none, same) = passed_over passed steps took in
+        let (unread, _) = shows_unread middle shown filled shows in
+        let starts = starts_through delimiter shown in
+        let whole : got ++ after.unread ≡ front ++ shown =
+          grind only (is, unread, consumed, starts, append_assoc,
+            take-append-drop (length last) shown) in
+        record {
+          part = got;
+          appends = appends;
+          passes =
+              subst (Took after.inner) (grind only (is, unread, starts, append_assoc))
+                (consume_passes filled after (length last) (passed ++ front) consumed
+                  (refill_passes middle (Ok shown) filled (passed ++ front) shows earlier));
+          stops = grind only (is, whole, through_later delimiter front shown none);
+          counts = counts;
+          ends = λ _ _ lacking. elim stops [
+            | inl empty ↦
+                let inner : filled.inner ≡ after.inner = grind only consumed in
+                (middle.inner, subst (Tries reads middle.inner (Ok 0)) inner (
+                  shows_end middle filled omega
+                    (subst (λ it. Refilled reads middle (Ok it) filled) empty shows)))
+            | inr found ↦ absurd (
+                grind only (is, lacking, lacks_both delimiter front last none,
+                  has_delimiter delimiter shown found))
+          ];
+        }

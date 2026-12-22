@@ -1,0 +1,728 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Two worlds that differ only in what private blocks hold answer every known request alike.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, advise_file, atomic, atomic_store, await_reply, fence,
+    find_thread_local, map_file, plain, remap_pages, wait, wake
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, Footprint, OpenCall, SystemCall, SystemRequest, requested
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use
+    BlockId, Byte, Pointer, Value, byte, fits, no_provenance, to_values, uninit
+from RattleMachine.History use
+    Access, History, Message, after_fence, insert_message, join, learn, message_at_age, messages_at,
+    record_access, same_location, set_messages
+from RattleMachine.World use
+    RequestChoice, World, access_at, atomic_answer, before_seq_cst, fill_buffers, may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, refusals,
+    send_buffers, skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, allocate, block_id, is_stack, mark_read_only,
+    new_block, perform_memory, pointer_into, store_bytes
+from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, KeepsApart, in_byte, in_footprint, map_some
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use
+    bytes_reply, memory_reply, no_reply, pointer_reply, request_reply
+from RattleMirOptimizer.Proofs.Hiding.Fixed use Fixes, fixed_buffers, known_bytes, known_list
+from RattleMirOptimizer.Proofs.Hiding.Known use
+    bytes_within, named_within, overwrite_is_known, pointer_within, values_within
+from RattleMirOptimizer.Proofs.Hiding.Later use
+    Answer, EndsBlock, Later, after_answer, both_store, later_still, unchanged, weaker, with_memory
+from RattleMirOptimizer.Proofs.Hiding.Memories use
+    After, Holds, KeepsPrivate, SameButPrivate, allocating, hidden_allocation, loading,
+    marking_read_only, same_access, same_find, same_operation
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    AreNamed, Known, KnowsAtomic, KnowsBytes, KnowsMemoryOp, KnowsPointer, KnowsReply, KnowsRequest,
+    KnowsValues, ends_storage
+from RattleMirOptimizer.Proofs.Hiding.Tidy use
+    AreKnown, StaysTidy, Tidy, after_same, both_insert, both_note, both_record, current_is_known,
+    found_is_known, place_is_known, plain_bytes, replaced, same_messages, tidy_within, was_assumed,
+    was_found, when_done, written_is_known
+from RattleMirOptimizer.Proofs.Programs.Histories use
+    Mirrors, both_done, mirrors_after, mirrors_bind
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (chip : Target) (me : ℕ) {known : Known} (w : World) (m : Memory)
+    (same : SameButPrivate known w.memory m) (tidy : Tidy known w.history) where
+  hidden_plain : (o : MemoryOp) (choice : MemoryChoice o)
+      → KnowsMemoryOp known o ⊎ (ends_storage o ≡ true)
+      → Mirrors
+          (Answer (memory_reply o) known m)
+          (perform_plain chip me o choice w)
+          (perform_plain chip me o choice (with_memory w m))
+  hidden_plain o choice allowed =
+      mirrors_bind (same_operation chip same o choice allowed) _ _
+        λ a b (equal, more, within, only_new, replied, alike, keeps).
+          mirrors_bind
+            (subst
+              (λ (found : Option Access).
+                Mirrors (StaysTidy known)
+                  (elim (plain_access o a.0) as (λ _. Result History) [
+                    | some new ↦ record_access me new w.history
+                    | none ↦ done w.history
+                  ])
+                  (elim found as (λ _. Result History) [
+                    | some new ↦ record_access me new w.history
+                    | none ↦ done w.history
+                  ]))
+              (ap (plain_access o) equal) (both_note me (plain_access o a.0) w.history tidy))
+            _ _
+            λ _ _ (is, still). both_done _ _ (equal,
+              record {
+                same_rest = λ i. record w {
+                  memory = b.1;
+                  history = sym is i;
+                  trace = refusals o (sym equal i) w.trace;
+                };
+                more = more;
+                within = within;
+                only_new = only_new;
+                same = alike;
+                keeps = keeps;
+                tidy = tidy_within more within still;
+              },
+              subst (λ it. KnowsReply more (memory_reply o it)) (sym equal) replied)
+
+  pub shared_plain :
+      (o : MemoryOp) (choice : MemoryChoice o) (P : MemoryAnswer o → Memory → Memory → Type 0)
+      → Mirrors
+          (λ (a b : MemoryAnswer o × Memory). (a.0 ≡ b.0) × P b.0 a.1 b.1)
+          (perform_memory chip o choice w.memory)
+          (perform_memory chip o choice m)
+      → Mirrors
+          (λ (a b : MemoryAnswer o × World).
+            (a.0 ≡ b.0)
+            × (b.1 ≡ with_memory a.1 b.1.memory)
+            × P b.0 a.1.memory b.1.memory
+            × Tidy known a.1.history)
+          (perform_plain chip me o choice w)
+          (perform_plain chip me o choice (with_memory w m))
+  shared_plain o choice _ first = mirrors_bind first _ _ λ a b (equal, it).
+      mirrors_bind
+        (subst
+          (λ (found : Option Access).
+            Mirrors (StaysTidy known)
+              (elim (plain_access o a.0) as (λ _. Result History) [
+                | some new ↦ record_access me new w.history
+                | none ↦ done w.history
+              ])
+              (elim found as (λ _. Result History) [
+                | some new ↦ record_access me new w.history
+                | none ↦ done w.history
+              ]))
+          (ap (plain_access o) equal) (both_note me (plain_access o a.0) w.history tidy))
+        _ _
+        λ _ _ (is, still). both_done _ _ (equal,
+          λ i. record w {
+            memory = b.1;
+            history = sym is i;
+            trace = refusals o (sym equal i) w.trace;
+          },
+          it, still)
+
+  hidden_atomic : (o : AtomicOp) (pointer : Pointer) (size age : ℕ)
+      → KnowsAtomic known o × KnowsPointer known pointer
+      → Mirrors
+          (Answer bytes_reply known m)
+          (perform_atomic chip me o pointer size age w)
+          (perform_atomic chip me o pointer size age (with_memory w m))
+  hidden_atomic o pointer size age (allowed, named) =
+      after_same {P = KnowsBytes known}
+        (weaker (λ _ _ it. (it.0, subst (KnowsBytes known) (sym it.0) it.1))
+          (loading chip same pointer size size named))
+        _ _
+        λ current is_current.
+          when_done (required (access_at pointer size false true)) _ _ λ as_read has_place.
+            let messages = messages_at as_read.location current w.history in
+            let are_known =
+              current_is_known known as_read.location current w.history is_current
+                (tidy.are_known as_read.location) in
+            when_done (message_at_age (w.history.views me) age messages) _ _ λ found has_message.
+              let is_found =
+                found_is_known known (w.history.views me) age messages found are_known
+                  has_message in
+              let acquired = cond (reads o) (learn me found.view w.history) w.history in
+              let still : Tidy known acquired =
+                elim (reads o)
+                  as (λ b. Tidy known (cond b (learn me found.view w.history) w.history)) [
+                    | true ↦ same_messages _ refl tidy
+                    | false ↦ tidy
+                  ] in
+              mirrors_after
+                (require (
+                  not (needs_a_number o) || is_some (read_number chip.endianness size found.bytes)))
+                _ _
+                λ _.
+                  mirrors_bind {P = λ (_ _ : Memory). Unit {0}}
+                    (elim (may_write o)
+                      as (λ b.
+                        Mirrors (λ (_ _ : Memory). Unit {0})
+                          (cond b (store_bytes w.memory pointer size size current) (done w.memory))
+                          (cond b (store_bytes m pointer size size current) (done m))) [
+                            | true ↦
+                                weaker (λ _ _ _. tt)
+                                  (both_store same chip pointer size size current
+                                    (named, is_current))
+                            | false ↦ both_done _ _ tt
+                          ])
+                    _ _
+                    λ _ _ _.
+                      by_write current is_current as_read
+                        (place_is_known known pointer size as_read named
+                          (was_found _ as_read has_place))
+                        found is_found are_known acquired still _ refl
+    where
+      finish : (current : Bytes) (as_read : Access) (found : Message) (acquired : History)
+          → Memory
+          → Option Bytes
+          → Result (Bytes × World)
+      finish _ as_read found acquired memory none = do
+        history ← record_access me as_read acquired
+        done (found.bytes, record w { memory = memory; history = history })
+      finish current as_read found acquired memory (some bytes) = do
+        let messages = messages_at as_read.location current w.history
+        _ ← insert_message found age messages
+        history ← record_access me (record as_read { writes = true }) acquired
+        let new : Message = record {
+          access = length w.history.accesses;
+          bytes = overwrite (range 0 size) bytes λ _. uninit;
+          view = history.views me;
+          is_update = reads o;
+        }
+        inserted ← insert_message new age messages
+        changed ← store_bytes memory pointer size size (cond (eqb age 0) bytes current)
+        done (found.bytes,
+            record w { memory = changed; history = set_messages as_read.location inserted history })
+
+      by_write : (current : Bytes)
+          → KnowsBytes known current
+          → (as_read : Access) → known.has as_read.location.block ≡ true
+          → (found : Message) → KnowsBytes known found.bytes
+          → AreKnown known (messages_at as_read.location current w.history)
+          → (acquired : History) → Tidy known acquired
+          → (it : Option Bytes) → written chip.endianness o size found.bytes ≡ it
+          → Mirrors
+              (Answer bytes_reply known m)
+              (finish current as_read found acquired w.memory it)
+              (finish current as_read found acquired m it)
+      by_write _ _ as_read _ _ is_found _ acquired still none _ =
+          mirrors_bind (both_record me as_read acquired still) _ _ λ h _ (is, later).
+            subst
+              (λ k.
+                Mirrors (Answer bytes_reply known m) (done (_, record w { history = h }))
+                  (done (_, record w { memory = m; history = k })))
+              is (both_done _ _ (refl, unchanged same w h later, is_found))
+      by_write current is_current as_read has found is_found are_known acquired still (some bytes)
+            wrote =
+          let messages = messages_at as_read.location current w.history in
+          let is_new =
+            written_is_known known chip.endianness o size found.bytes bytes allowed is_found
+              wrote in
+          mirrors_after (insert_message found age messages) _ _ λ _.
+            after_same {P = Tidy known}
+              (both_record me (record as_read { writes = true }) acquired still) _ _
+              λ h later.
+                let new : Message = record {
+                  access = length w.history.accesses;
+                  bytes = overwrite (range 0 size) bytes λ _. uninit;
+                  view = h.views me;
+                  is_update = reads o;
+                } in
+                after_same {P = AreKnown known}
+                  (both_insert known new age messages
+                    (overwrite_is_known known (range 0 size) bytes (λ _. uninit) is_new λ _. tt)
+                    are_known)
+                  _ _
+                  λ inserted are_inserted.
+                    mirrors_bind
+                      (both_store same chip pointer size size (cond (eqb age 0) bytes current)
+                        (named,
+                          elim (eqb age 0) as (λ b. KnowsBytes known (cond b bytes current)) [
+                            | true ↦ is_new
+                            | false ↦ is_current
+                          ]))
+                      _ _
+                      λ _ _ (_, more, within, only_new, _, alike, keeps). both_done _ _ (refl,
+                        record {
+                          same_rest = refl;
+                          more = more;
+                          within = within;
+                          only_new = only_new;
+                          same = alike;
+                          keeps = keeps;
+                          tidy = tidy_within more within (
+                              replaced (λ other. same_location other as_read.location) inserted
+                                are_inserted (λ place p q. absurd (grind_qf only (p, q, has)))
+                                later);
+                        },
+                        bytes_within known more within found.bytes is_found)
+
+  answered :
+      (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (more : Known) (old : Bytes)
+      → KnowsBytes more old
+      → KnowsReply more (request_reply (atomic order o pointer size) (atomic_answer o old))
+  answered _ (atomic_store _) _ _ _ _ _ = tt
+  answered _ _ _ _ _ _ p = p
+
+  hidden_wait : (pointer : Pointer) (expected : ℕ) (has_timeout : Bool) (age : ℕ)
+      → KnowsPointer known pointer
+      → Mirrors
+          (Answer (λ (_ : Unit {0}). no_reply) known m)
+          (perform chip me (wait pointer expected has_timeout) age w)
+          (perform chip me (wait pointer expected has_timeout) age (with_memory w m))
+  hidden_wait pointer expected has_timeout age named =
+      mirrors_after (assume (skips_nothing_fenced w pointer 4 age)) _ _ λ _.
+        after_same {P = λ _. Unit {0}}
+          (weaker (λ _ _ it. (it.0, tt)) (loading chip same pointer 4 4 named)) _ _
+          λ current _. mirrors_after (required (access_at pointer 4 false true)) _ _ λ new.
+            mirrors_after
+              (message_at_age (join (w.history.views me) (w.history.woken pointer.address)) age
+                (messages_at new.location current w.history))
+              _ _
+              λ found.
+                mirrors_after (required (read_number chip.endianness 4 found.bytes)) _ _ λ held.
+                  after_same {P = Tidy known} (both_record me new w.history tidy) _ _ λ h later.
+                    both_done _ _ (refl,
+                      unchanged same
+                        (record w {
+                          sleepers =
+                              cond (eqb held expected)
+                                (record {
+                                  thread = me;
+                                  address = pointer.address;
+                                  has_timeout = has_timeout;
+                                }
+                                  ∷ w.sleepers)
+                                w.sleepers;
+                        })
+                        h later,
+                      tt)
+
+  hidden_copy : (id size align address : ℕ)
+      → Mirrors
+          (After chip same pointer_reply)
+          (own_copy chip me id size align address w.memory)
+          (own_copy chip me id size align address m)
+  hidden_copy id size align address =
+      let (equal, public) = same_find same (is_copy_of id me) (λ _ _. refl) not_on_stack in
+      by_found _ _ equal public
+    where
+      not_on_stack :
+          (b : Block) → is_stack b.kind ≡ true → b.exposed ≡ false → is_copy_of id me b ≡ false
+      not_on_stack b p _ = by_kind b.kind p
+        where
+          by_kind : (kind : BlockKind)
+              → is_stack kind ≡ true
+              → is_copy_of id me (record b { kind = kind }) ≡ false
+          by_kind BlockKind.stack _ = refl
+          by_kind _ never = absurd (false≢true never)
+
+      block : Block
+      block =
+          new_block (BlockKind.thread_local id me) (range address size) λ _. byte 0 no_provenance
+
+      or_new : Memory → Option (BlockId × Block) → Result (Pointer × Memory)
+      or_new memory (some found) = done (pointer_into found.0 found.1.addresses.start, memory)
+      or_new memory none = allocate chip block align memory
+
+      by_found : (a b : Option (BlockId × Block))
+          → a ≡ b
+          → ((it : BlockId × Block) → b ≡ some it → known.has it.0 ≡ true)
+          → Mirrors (After chip same pointer_reply) (or_new w.memory a) (or_new m b)
+      by_found _ b equal public =
+          subst (λ it. Mirrors (After chip same pointer_reply) (or_new w.memory it) (or_new m b))
+            (sym equal) (by_same b public)
+        where
+          by_same : (c : Option (BlockId × Block))
+              → ((it : BlockId × Block) → c ≡ some it → known.has it.0 ≡ true)
+              → Mirrors (After chip same pointer_reply) (or_new w.memory c) (or_new m c)
+          by_same (some it) has =
+              both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, has it refl, same, λ _ _ _ p. p)
+          by_same none _ = allocating chip same block align λ _ _. tt
+
+mod _ (chip : Target) (me : ℕ) where
+  hidden_sent : (junk : ℕ → ℕ) (buffers : List Buffer) (known : Known) (w : World) (m : Memory)
+      → SameButPrivate known w.memory m
+      → Tidy known w.history
+      → AreNamed known buffers
+      → Mirrors
+          (Answer (λ (_ : List (List ℕ)). no_reply) known m)
+          (send_buffers chip me junk buffers w)
+          (send_buffers chip me junk buffers (with_memory w m))
+  hidden_sent _ [] _ w _ same tidy _ = both_done _ _ (refl, unchanged same w w.history tidy, tt)
+  hidden_sent junk (buffer ∷ rest) known w m same tidy named =
+      after_answer bytes_reply
+        (hidden_plain chip me w m same tidy (load buffer.start buffer.size 1) tt (inl named.0)) _ _
+        λ _ w' m' first _.
+          after_answer (λ (_ : List (List ℕ)). no_reply)
+            (hidden_sent junk rest first.more w' m' first.same first.tidy
+              (named_within known first.more first.within rest named.1))
+            _ _ λ _ _ _ second _. both_done _ _ (refl, later_still first second, tt)
+
+  hidden_filled :
+      (buffers : List Buffer) (received : List (List ℕ)) (known : Known) (w : World) (m : Memory)
+      → SameButPrivate known w.memory m
+      → Tidy known w.history
+      → AreNamed known buffers
+      → Mirrors
+          (Later known m)
+          (fill_buffers chip me buffers received w)
+          (fill_buffers chip me buffers received (with_memory w m))
+  hidden_filled [] received _ w _ same tidy _ =
+      mirrors_after (assume (eqb (length received) 0)) _ _
+        λ _. both_done _ _ (unchanged same w w.history tidy)
+  hidden_filled (buffer ∷ rest) received known w m same tidy named =
+      let new = map {B = Byte} (λ n. byte n no_provenance) (get_or received 0 []) in
+      mirrors_after (assume (leb (length new) buffer.size && all is_byte new)) _ _ λ _.
+        after_same {P = KnowsBytes known}
+          (weaker (λ _ _ it. (it.0, subst (KnowsBytes known) (sym it.0) it.1))
+            (loading chip same buffer.start buffer.size 1 named.0))
+          _ _
+          λ old is_old.
+            after_answer (λ (_ : Unit {0}). no_reply)
+              (hidden_plain chip me w m same tidy
+                (store buffer.start buffer.size 1
+                  (overwrite (range 0 (length new)) (from_list new) old))
+                tt
+                (inl (named.0,
+                  overwrite_is_known known (range 0 (length new)) (from_list new) old
+                    (plain_bytes known (get_or received 0 [])) is_old)))
+              (λ it. fill_buffers chip me rest (drop 1 received) it.1)
+              (λ it. fill_buffers chip me rest (drop 1 received) it.1)
+              λ _ w' m' first _.
+                weaker (λ _ _ second. later_still first second)
+                  (hidden_filled rest (drop 1 received) first.more w' m' first.same first.tidy
+                    (named_within known first.more first.within rest named.1))
+
+mod _ (chip : Target) (me : ℕ) {known : Known} (w : World) (m : Memory)
+    (same : SameButPrivate known w.memory m) (tidy : Tidy known w.history) where
+  hidden_remap : (pointer : Pointer) (size new_size address : ℕ)
+      → KnowsPointer known pointer
+      → Mirrors
+          (Answer (memory_reply (map_pages new_size)) known m)
+          (perform chip me (remap_pages pointer size new_size) (some address) w)
+          (perform chip me (remap_pages pointer size new_size) (some address) (with_memory w m))
+  hidden_remap pointer size new_size address named =
+      same_access same pointer size _ _ λ _ _ _ _ _.
+        mirrors_after (require _) _ _ λ _.
+          after_answer bytes_reply
+            (hidden_plain chip me w m same tidy (load pointer size 1) tt (inl named)) _ _
+            λ bytes w1 m1 loaded is_known.
+              after_answer (λ (_ : Unit {0}). no_reply)
+                (hidden_plain chip me w1 m1 loaded.same loaded.tidy (unmap_pages pointer size) tt
+                  (inl (pointer_within known loaded.more loaded.within pointer named)))
+                _ _
+                λ _ w2 m2 freed _.
+                  after_answer (memory_reply (map_pages new_size))
+                    (hidden_plain chip me w2 m2 freed.same freed.tidy (map_pages new_size)
+                      (some address) (inl tt))
+                    _ _
+                    λ found w3 m3 mapped is_new. when_done (assumed found) _ _ λ moved is.
+                      let is_named : KnowsPointer mapped.more moved =
+                        subst (λ it. KnowsReply mapped.more (memory_reply (map_pages new_size) it))
+                          (was_assumed found moved is) is_new in
+                      let since = later_still freed mapped in
+                      after_answer (λ (_ : Unit {0}). no_reply)
+                        (hidden_plain chip me w3 m3 mapped.same mapped.tidy
+                          (store moved new_size 1 bytes) tt
+                          (inl (is_named,
+                            bytes_within loaded.more mapped.more since.within bytes is_known)))
+                        _ _
+                        λ _ _ _ stored _. both_done _ _ (refl,
+                          later_still loaded (later_still since stored),
+                          pointer_within mapped.more stored.more stored.within moved is_named)
+
+  hidden_map_file : (descriptor offset size address : ℕ) (contents : List ℕ)
+      → Mirrors
+          (Answer (memory_reply (map_pages size)) known m)
+          (perform chip me (map_file descriptor offset size) (some (address, contents)) w)
+          (perform chip me (map_file descriptor offset size) (some (address, contents))
+              (with_memory w m))
+  hidden_map_file _ offset size address contents =
+      let bytes = map (λ n. byte n no_provenance) contents in
+      mirrors_after
+        (assume (
+            ltb 0 size
+            && eqb (offset % chip.page_size) 0
+            && eqb (length bytes) size
+            && all is_byte bytes))
+        _ _
+        λ _.
+          after_answer (memory_reply (map_pages size))
+            (hidden_plain chip me w m same tidy (map_pages size) (some address) (inl tt)) _ _
+            λ found w1 m1 mapped is_new. when_done (assumed found) _ _ λ pointer is.
+              let is_named : KnowsPointer mapped.more pointer =
+                subst (λ it. KnowsReply mapped.more (memory_reply (map_pages size) it))
+                  (was_assumed found pointer is) is_new in
+              after_answer (λ (_ : Unit {0}). no_reply)
+                (hidden_plain chip me w1 m1 mapped.same mapped.tidy
+                  (store pointer size 1 (from_list bytes)) tt
+                  (inl (is_named, plain_bytes mapped.more contents)))
+                _ _
+                λ _ w2 m2 stored _.
+                  let both = later_still mapped stored in
+                  let still_named : KnowsPointer both.more pointer =
+                    pointer_within mapped.more stored.more stored.within pointer is_named in
+                  let (alike, keeps) :
+                      SameButPrivate both.more
+                          (mark_read_only (block_id pointer) w2.memory)
+                          (mark_read_only (block_id pointer) m2)
+                      × KeepsPrivate both.more m2 (mark_read_only (block_id pointer) m2) =
+                    elim pointer.provenance
+                        as (λ prov.
+                          KnowsPointer both.more (record pointer { provenance = prov })
+                          → SameButPrivate both.more
+                              (mark_read_only (block_id (record pointer { provenance = prov })) w2.memory)
+                              (mark_read_only (block_id (record pointer { provenance = prov })) m2)
+                            × KeepsPrivate both.more m2
+                              (mark_read_only (block_id (record pointer { provenance = prov })) m2)) [
+                      | RattleLanguage.Value.to_block id ↦
+                          λ known_id. marking_read_only chip stored.same id known_id
+                      | _ ↦ λ _. (stored.same, λ _ _ _ p. p)
+                    ] still_named in
+                  both_done _ _ (refl,
+                    record {
+                      same_rest = λ i. record (both.same_rest i) {
+                        memory = mark_read_only (block_id pointer) m2;
+                      };
+                      more = both.more;
+                      within = both.within;
+                      only_new = both.only_new;
+                      same = alike;
+                      keeps = λ id cs not_known held.
+                          keeps id cs
+                            (both.only_new id (index_in_bounds m id held.0 held.1) ∙ not_known)
+                            (both.keeps id cs not_known held);
+                      tidy = both.tidy;
+                    },
+                    still_named)
+
+  pub hidden_request : (request : Request) (choice : RequestChoice request)
+      → KnowsRequest known request ⊎ EndsBlock request
+      → Mirrors
+          (λ (a b : RequestAnswer request × World).
+            (a.0 ≡ b.0)
+            × (it : Later known m a.1 b.1) × KnowsReply it.more (request_reply request a.0))
+          (perform chip me request choice w)
+          (perform chip me request choice (with_memory w m))
+  hidden_request (plain o) choice allowed = hidden_plain chip me w m same tidy o choice allowed
+  hidden_request (remap_pages _ _ _) none _ =
+      both_done _ _ (refl, unchanged same w w.history tidy, tt)
+  hidden_request (remap_pages pointer size new_size) (some address) (inl named) =
+      hidden_remap pointer size new_size address named
+  hidden_request (map_file _ _ _) none _ =
+      both_done _ _ (refl, unchanged same w w.history tidy, tt)
+  hidden_request (map_file descriptor offset size) (some (address, contents)) _ =
+      hidden_map_file descriptor offset size address contents
+  hidden_request (advise_file pointer size advice) _ _ =
+      same_access same pointer size _ _ λ _ _ _ _ _.
+        mirrors_after (require _) _ _ λ _.
+          both_done _ _ (refl, unchanged same w w.history tidy, tt)
+  hidden_request (atomic acquire_release o pointer size) age (inl allowed) =
+      after_answer bytes_reply (hidden_atomic chip me w m same tidy o pointer size age allowed) _ _
+        λ old _ _ it p.
+          both_done _ _
+            (refl, it, answered chip me w m same tidy acquire_release o pointer size it.more old p)
+  hidden_request (atomic seq_cst o pointer size) age (inl allowed) =
+      mirrors_after (assume (skips_nothing_fenced w pointer size age)) _ _ λ _.
+        after_answer bytes_reply
+          (hidden_atomic chip me (before_seq_cst chip me o w) m same (same_messages _ refl tidy) o
+            pointer size age allowed)
+          _ _
+          λ old _ _ it p. both_done _ _ (refl,
+            record {
+              same_rest = refl;
+              more = it.more;
+              within = it.within;
+              only_new = it.only_new;
+              same = it.same;
+              keeps = it.keeps;
+              tidy = same_messages _ refl it.tidy;
+            },
+            answered chip me w m same tidy seq_cst o pointer size it.more old p)
+  hidden_request (wait pointer expected has_timeout) age (inl named) =
+      hidden_wait chip me w m same tidy pointer expected has_timeout age named
+  hidden_request (find_thread_local id size align) address _ =
+      mirrors_bind (hidden_copy chip me w m same tidy id size align address) _ _
+        λ _ _ (equal, more, within, only_new, replied, alike, keeps). both_done _ _ (equal,
+          record {
+            same_rest = refl;
+            more = more;
+            within = within;
+            only_new = only_new;
+            same = alike;
+            keeps = keeps;
+            tidy = tidy_within more within tidy;
+          },
+          subst (KnowsPointer more) (sym equal) replied)
+  hidden_request fence _ _ =
+      both_done _ _
+        (refl, unchanged same w (after_fence me w.history) (same_messages _ refl tidy), tt)
+  hidden_request (wake address count) pick _ = both_done _ _ (refl,
+      record {
+        same_rest = refl;
+        more = known;
+        within = λ _ p. p;
+        only_new = λ _ _. refl;
+        same = same;
+        keeps = λ _ _ _ p. p;
+        tidy = same_messages _ refl tidy;
+      },
+      tt)
+  hidden_request (await_reply call) (received, result) (inl named) =
+      let whole : Exchange = record {
+        request = call.request;
+        received = received;
+        result = result;
+      } in
+      mirrors_bind (hidden_filled chip me call.filled received known w m same tidy named) _ _
+        λ _ _ it.
+          mirrors_after (assume (fits (signed_word chip) result && call.row.allows w.trace whole)) _
+            _
+            λ _. both_done _ _ (refl,
+              record {
+                same_rest =
+                    λ i. record (it.same_rest i) { trace = w.trace ++ [ Event.replied me whole ] };
+                more = it.more;
+                within = it.within;
+                only_new = it.only_new;
+                same = it.same;
+                keeps = it.keeps;
+                tidy = it.tidy;
+              },
+              tt)
+  hidden_request _ _ (inr never) = absurd never
+
+  pub hidden_block : (size align address : ℕ)
+      → Mirrors
+          (λ (a b : Pointer × World).
+            (a.0 ≡ pointer_into (length m) address)
+            × (b.0 ≡ a.0)
+            × (b.1 ≡ with_memory a.1 b.1.memory)
+            × SameButPrivate known a.1.memory b.1.memory
+            × Holds b.1.memory (length m) (λ _. uninit)
+            × KeepsPrivate known m b.1.memory
+            × Tidy known a.1.history)
+          (perform chip me (plain (allocate_stack size align)) address w)
+          (perform chip me (plain (allocate_stack size align)) address (with_memory w m))
+  hidden_block size align address =
+      mirrors_bind (hidden_allocation chip same size align address) _ _
+        λ a b (is, equal, alike, blank, keeps).
+          mirrors_bind
+            (subst
+              (λ (pointer : Pointer).
+                Mirrors (StaysTidy known)
+                  (elim (access_at a.0 size true false) as (λ _. Result History) [
+                    | some new ↦ record_access me new w.history
+                    | none ↦ done w.history
+                  ])
+                  (elim (access_at pointer size true false) as (λ _. Result History) [
+                    | some new ↦ record_access me new w.history
+                    | none ↦ done w.history
+                  ]))
+              (sym equal) (both_note me (access_at a.0 size true false) w.history tidy))
+            _ _
+            λ _ _ (same_history, still). both_done _ _ (is, equal,
+              λ i. record w { memory = b.1; history = sym same_history i }, alike, blank, keeps,
+              still)
+
+  pub hidden_call :
+      (system_calls : String → Option SystemCall) (name : String) (operands : List Value)
+      (junk : ℕ → ℕ)
+      → CallsIgnoreIds system_calls
+      → KnowsValues known (to_values operands)
+      → Mirrors
+          (λ (a b : OpenCall × World).
+            (a.0 ≡ b.0) × (it : Later known m a.1 b.1) × AreNamed it.more a.0.filled)
+          (start_call chip me (system_calls name) name operands junk w)
+          (start_call chip me (system_calls name) name operands junk (with_memory w m))
+  hidden_call system_calls name operands junk ignore named =
+      when_done (required (system_calls name)) _ _ λ row has_row.
+        let start = row.header operands in
+        let ignores = λ (f : BlockId → BlockId) (apart : KeepsApart f).
+          ignore f apart name row operands (was_found _ row has_row) in
+        let start_is_named = fixed_buffers known [ start ] λ f apart fixes.
+          ap (◌∷ [])
+            (ap row.header (known_list known f fixes operands named) ∙ (ignores f apart).0) in
+        after_answer bytes_reply
+          (hidden_plain chip me w m same tidy (load start.start start.size 1) tt
+            (inl start_is_named.0))
+          _ _
+          λ header middle memory early header_is_known.
+            let list = row.list header operands in
+            let early_named =
+              values_within known early.more early.within (to_values operands) named in
+            let is_named = fixed_buffers early.more [ list ] λ f apart fixes. ap (◌∷ []) (
+              ap₂ row.list (known_bytes early.more f fixes header header_is_known)
+                (known_list early.more f fixes operands early_named)
+              ∙ (ignores f apart).1 header) in
+            after_answer bytes_reply
+              (hidden_plain chip me middle memory early.same early.tidy
+                (load list.start list.size 1) tt (inl is_named.0))
+              _ _
+              λ bytes w' m' first is_known.
+                when_done (required (row.footprint header bytes operands)) _ _
+                  λ footprint has_footprint.
+                    let still_named =
+                      values_within early.more first.more first.within (to_values operands)
+                        early_named in
+                    let still_known =
+                      bytes_within early.more first.more first.within header header_is_known in
+                    let fixed =
+                      λ (f : BlockId → BlockId) (apart : KeepsApart f) (fixes : Fixes first.more f).
+                        some-injective footprint (in_footprint f footprint) (
+                          sym (was_found _ footprint has_footprint)
+                          ∙ ap (λ it. row.footprint it bytes operands)
+                              (known_bytes first.more f fixes header still_known)
+                          ∙ ap₂ (row.footprint λ i. in_byte f (header i))
+                              (known_bytes first.more f fixes bytes is_known)
+                              (known_list first.more f fixes operands still_named)
+                          ∙ (ignores f apart).2 header bytes
+                          ∙ ap (map_some (in_footprint f)) (was_found _ footprint has_footprint)) in
+                    after_answer (λ (_ : List (List ℕ)). no_reply)
+                      (hidden_sent chip me junk footprint.sent first.more w' m' first.same
+                        first.tidy
+                        (fixed_buffers first.more footprint.sent
+                          λ f a b. ap (λ (it : Footprint). it.sent) (fixed f a b)))
+                      _ _
+                      λ sent _ _ second _. mirrors_after (require (row.accepts sent)) _ _ λ _.
+                        let request : SystemRequest = record {
+                          name = name;
+                          arguments = footprint.arguments;
+                          sent = sent;
+                        } in
+                        let both = later_still early (later_still first second) in
+                        both_done _ _ (refl,
+                          record {
+                            same_rest = λ i. record (both.same_rest i) {
+                              trace = w.trace ++ [ requested me request ];
+                            };
+                            more = both.more;
+                            within = both.within;
+                            only_new = both.only_new;
+                            same = both.same;
+                            keeps = both.keeps;
+                            tidy = both.tidy;
+                          },
+                          named_within first.more second.more second.within footprint.filled (
+                            fixed_buffers first.more footprint.filled
+                              λ f a b. ap (λ (it : Footprint). it.filled) (fixed f a b)))

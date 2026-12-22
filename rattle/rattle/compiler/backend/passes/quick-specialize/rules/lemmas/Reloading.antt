@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The old side reads back what both have just stored.
+
+pub mod Typed
+pub mod Parts
+from Prim.Native.Nat use max, min, ℕ
+from Rattle.specializer_rules.specs.Following use Follows, Side
+from Rattle.specializer_rules.specs.Lemmas.Reloading.Parts use
+    has_fields, has_no_shape, remembered_tag
+from Rattle.specializer_rules.specs.Lemmas.Steps use source_finishes
+from Rattle.specializer_rules.specs.Remembering use Remembers
+from RattleDenotation.Context use performs
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, needed_align, offset_by, update, with_place
+from RattleDenotation.Operations use on_memory
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Layout.Shapes use read_variant
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Body, Local, Place, assign, load, skip, u32, variant_at, ◌⨾◌
+from RattleLanguage.Target use int_align
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, int
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at, hides_fault, hides_pure, recalling_load
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets, read_private
+from RattleMirOptimizer.Proofs.Locals.Operands use Next, read_tag
+from RattleMirOptimizer.Proofs.Locals.Running use assign_faults
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, run_single
+from RattleMirOptimizer.Proofs.Promote.Accesses use read_agrees, source_does
+from RattleMirOptimizer.Proofs.Promote.Layouts use layout_is_local
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from std.Bool use Bool, false, true
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (setting : Setting) (new old : Side) (Before : Relation Locals Locals)
+    (After : Relation Flow Flow) where
+  abbrev Rule : (new_body old_body : Body) → Type 1
+  Rule new_body old_body = Follows setting new old Before new_body old_body After
+
+  gets : (now : Secrets) (l m : Locals) (x : Local) (found : Option Value) (value : Value)
+      → found ≡ some value
+      → (Fits old.context old.types x value → After now (normally l) (normally (update m x value)))
+      → Hides setting After now
+          (pure (normally l))
+          (or_fault found >>= finish_with old.context old.types m x)
+  gets _ _ m x _ value is after =
+      let finish = finish_with old.context old.types m x in
+      hides_at refl (ap (λ it. or_fault it >>= finish) is ∙ pure-bind value finish)
+        (source_finishes old m x value λ fit. hides_pure _ _ (after fit))
+
+  pub by_reloading : (x : Local) (place : Place)
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → (pointer : Pointer) × (ty : Concrete) × (value : Value) × ((next : Next)
+              → with_place old.context m place next ≡ next pointer ty)
+            × Remembers old.context.declarations now.known pointer ty value
+            × (Fits old.context old.types x value
+                → After now (normally l) (normally (update m x value))))
+      → Rule skip (assign x (load place) ⨾ skip)
+  by_reloading x place each = record {
+    runs = λ now l m h.
+        let (pointer, ty, value, arrives, it, after) = each now l m h in
+        let size = it.layout.size in
+        let align = needed_align place it.layout.align in
+        let loading = on_memory (RattleLanguage.MemoryOp.load pointer size align) in
+        let finish = finish_with old.context old.types m x in
+        let bytes = read_private it.contents pointer.address size in
+        let loads : evaluate old.context m (load place) ≡ performs loading it.layout.decode =
+          rw (arrives, it.has_layout) in
+        let holds : it.layout.decode (from_offset pointer.address it.contents) ≡ some value =
+          rw it.has_layout at it.holds in
+        hides_at refl (run_single old.context old.types (assign x (load place)) m) (
+          source_does loading it.layout.decode finish loads (
+            recalling_load pointer size align it.contents _ it.recalls (
+              gets now l m x (it.layout.decode bytes) value
+                ((layout_is_local old.context.declarations ty it.layout it.has_layout).same bytes _
+                    (read_agrees it.contents pointer.address size)
+                  ∙ holds)
+                after)));
+  }
+
+  pub by_reloading_variant : (x : Local) (place : Place)
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → (pointer : Pointer) × (ty : Concrete) × (own : Concrete) × (variant : ℕ)
+            × (values : Values) × ((next : Next)
+                → with_place old.context m place next ≡ next pointer ty)
+            × Remembers old.context.declarations now.known pointer ty (aggregate own variant values)
+            × (Fits old.context old.types x (int u32 (pos variant))
+                → After now (normally l) (normally (update m x (int u32 (pos variant))))))
+      → Rule skip (assign x (variant_at place) ⨾ skip)
+  by_reloading_variant x place each = record {
+    runs = λ now l m h.
+        let (pointer, ty, own, variant, values, arrives, it, after) = each now l m h in
+        hides_at refl (run_single old.context old.types (assign x (variant_at place)) m)
+          (by_kind now l m pointer ty own variant values (arrives _) it after _ refl);
+  }
+    where
+      by_kind :
+          (now : Secrets) (l m : Locals) (pointer : Pointer) (ty own : Concrete) (variant : ℕ)
+          (values : Values)
+          → evaluate old.context m (variant_at place)
+            ≡ read_tag old.context (needed_align place) pointer ty
+          → Remembers old.context.declarations now.known pointer ty (aggregate own variant values)
+          → (Fits old.context old.types x (int u32 (pos variant))
+              → After now (normally l) (normally (update m x (int u32 (pos variant)))))
+          → (test : Bool) → has_fields ty ≡ test
+          → Hides setting After now
+              (pure (normally l))
+              (run_statement old.context old.types (assign x (variant_at place)) m)
+      by_kind _ _ m _ ty _ _ _ arrives it _ false plain =
+          hides_at refl
+            (assign_faults old.context old.types m x (variant_at place)
+              (arrives ∙ simp (it.has_layout, has_no_shape old.context.declarations ty plain)))
+            hides_fault
+      by_kind now l m pointer ty _ variant _ arrives it after true composite =
+          let target = old.context.declarations.target in
+          let (shape, has_shape, recalls, reads) =
+            remembered_tag it composite ?tag_keeps_layouts in
+          let at = offset_by pointer shape.tag.start in
+          let align =
+            needed_align place
+              (max 1 (min (int_align target shape.tag.size) target.pointer_align)) in
+          let loading = on_memory (RattleLanguage.MemoryOp.load at shape.tag.size align) in
+          let as_value = λ (n : ℕ). some (Value.int u32 (pos n)) in
+          let result = λ (bytes : Bytes). bind (read_variant shape target bytes) as_value in
+          let loads : read_tag old.context (needed_align place) pointer ty
+              ≡ performs loading result =
+            rw (it.has_layout, has_shape) in
+          source_does loading result (finish_with old.context old.types m x) (arrives ∙ loads) (
+            recalling_load at shape.tag.size align it.contents _ recalls (
+              gets now l m x _ (int u32 (pos variant)) (ap (λ found. bind found as_value) reads)
+                after))

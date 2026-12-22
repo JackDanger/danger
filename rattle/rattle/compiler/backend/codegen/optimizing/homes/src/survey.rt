@@ -1,0 +1,718 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Goes through a body once, and notes its blocks and what it does with large locals.
+
+ghost { from Rattle.o3_homes.specs.Bounds use AreLinks, IsRow, IsSurvey, Keeps, OnlyFlows };
+
+mod control;
+mod storage;
+
+use crate::flow::Flow;
+use crate::rows::{Form, Link, Mention, Relative, Row, STALL, Way, moves, words};
+use crate::{Cut, LARGEST_IN_REGISTERS, Storages};
+use layout::Layouts;
+use mir::{Function, FunctionRef, List, Local, Operand, Rvalue, Statement, Ty, VectorOp};
+
+/// The weight of a statement that runs once in each call.
+const ONCE: u64 = 1024;
+
+/// A larger result comes back through memory.
+const LARGEST_RETURNED: u64 = 56;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Call {
+    pub(crate) point: u64,
+    /// The weight of the calls up to this one.
+    pub(crate) so_far: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Found {
+    pub(crate) rows: Vec<Row>,
+    pub(crate) links: Vec<Link>,
+    pub(crate) flow: Flow,
+    pub(crate) calls: Vec<Call>,
+    /// Where memory may change.
+    pub(crate) louds: Vec<u64>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Survey<'a> {
+    pub(crate) layouts: &'a Layouts<'a>,
+    /// The pointers to storage that nothing names.
+    pub(crate) unread: &'a [bool],
+    /// The spare local that has the bytes of a pointer's storage.
+    pub(crate) roots: &'a [Option<Local>],
+    pub(crate) found: Found,
+    /// Where the current statement reads.
+    pub(crate) point: u64,
+    pub(crate) weight: u64,
+    pub(crate) result_size: u64,
+}
+
+/// A generic callee may give even a small result back through memory.
+fn is_by_types(callee: &FunctionRef<'_>) -> bool {
+    !matches!(callee, FunctionRef::Function(_, generic_args) if generic_args.len() > 0)
+}
+
+pub(crate) fn examine(
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    cuts: &[Cut],
+    storages: &Storages<'_>,
+) -> Found
+    ensures {
+        (length result.rows ≡ length cuts.now) × AreLinks result.links (length cuts.now)
+    }
+{
+    let mut survey = Survey {
+        layouts,
+        unread: storages.unread,
+        roots: storages.roots,
+        found: Found {
+            rows: rows_for(cuts, storages.filled),
+            links: Vec::new(),
+            flow: Flow {
+                starts: Vec::new(),
+                jumps: Vec::new(),
+                meetings: Vec::new(),
+                labels: Vec::new(),
+            },
+            calls: Vec::new(),
+            louds: Vec::new(),
+        },
+        point: 0,
+        weight: ONCE,
+        result_size: size_of(layouts, function.result),
+    };
+
+    survey.start_block();
+    survey.step();
+    for local in 0..function.parameters.len() {
+        survey.parameter(local);
+    }
+    // A local that some path leaves unset is needed from here on, and has no memory to point to.
+    survey.end_loans();
+    control::body(&mut survey, function.body.clone());
+    survey.found
+}
+
+fn rows_for(cuts: &[Cut], filled: &[u64]) -> Vec<Row>
+    ensures { length result ≡ length cuts.now }
+{
+    let mut rows = Vec::new();
+    for &cut in cuts {
+        let storage = filled.get(rows.len()).copied().unwrap_or(0);
+        rows.push(Row::new(cut, storage));
+    }
+    rows
+}
+
+fn size_of(layouts: &Layouts<'_>, ty: Ty) -> u64 {
+    match layouts.shape(ty) {
+        Some(shape) => layouts.layout(shape).size(),
+        None => 0,
+    }
+}
+
+fn field_offset(layouts: &Layouts<'_>, ty: Ty, variant: u32, index: u64) -> Option<u64> {
+    layouts
+        .find_shape(layouts.shape(ty)?)?
+        .offset(variant, index)
+}
+
+/// Whether a field there has a part of the word that the variant's tag starts.
+fn is_beside_tag(layouts: &Layouts<'_>, ty: Ty, variant: u32, offset: Option<u64>) -> bool {
+    match (tag_offset(layouts, ty, variant), offset) {
+        (Some(tag), Some(field)) => tag < field && tag / 8 == field / 8,
+        _ => false,
+    }
+}
+
+fn tag_offset(layouts: &Layouts<'_>, ty: Ty, variant: u32) -> Option<u64> {
+    let shape = layouts.find_shape(layouts.shape(ty)?)?;
+    shape.tag_of_variant(variant)?;
+    Some(shape.tag().offset())
+}
+
+/// As `lowering` has it: the code may change memory that MIR sees, or let another thread do so.
+fn is_loud(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::Assign(_, rvalue) => matches!(
+            rvalue,
+            Rvalue::SizeOf(..)
+                | Rvalue::AlignOf(..)
+                | Rvalue::SizeFrom(..)
+                | Rvalue::AlignFrom(..)
+                | Rvalue::ConstValue(..)
+                | Rvalue::IsSame(..)
+                | Rvalue::FunctionPointer(..)
+                | Rvalue::CFunctionPointer(..)
+                | Rvalue::TablePointer(..)
+                | Rvalue::StaticPointer(..)
+                | Rvalue::ThreadLocalPointer(..)
+                | Rvalue::Intrinsic(..)
+        ),
+        Statement::Return(_) => false,
+        _ => true,
+    }
+}
+
+impl<'a> Survey<'a> {
+    /// Goes to the next statement's points.
+    pub(crate) fn step(&mut self)
+        ensures { self.new.found ≡ self.old.found }
+    {
+        self.point = self.point.saturating_add(2);
+    }
+
+    /// The local's row, if it is large. A local that the function lacks has none.
+    fn row_of(&self, local: Local) -> Option<usize>
+        ensures { IsRow self.now result }
+    {
+        self.row_at(local as usize)
+    }
+
+    fn row_at(&self, row: usize) -> Option<usize>
+        ensures { IsRow self.now result }
+    {
+        let rows = &self.found.rows;
+        if row < rows.len() && rows[row].is_large() && !rows[row].is_storage {
+            Some(row)
+        } else {
+            None
+        }
+    }
+
+    fn row(&self, operand: Operand) -> Option<usize>
+        ensures { IsRow self.now result }
+    {
+        match operand {
+            Operand::Copy(local) => self.row_of(local),
+            _ => None,
+        }
+    }
+
+    /// How many words a value that fits registers has. A constant that is no scalar has none.
+    fn words_of(&self, operand: Operand) -> u64 {
+        match operand {
+            Operand::Copy(local) => match self.found.rows.get(local as usize) {
+                Some(row) => words(row.cut.size),
+                None => 0,
+            },
+            Operand::Constant(Ty::Term(_), _) => 0,
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
+                words(size_of(self.layouts, ty))
+            }
+        }
+    }
+
+    fn link(&mut self, whole: usize, part: usize, offset: u64, way: Way)
+        requires {
+            IsSurvey self.old
+            × (whole < length self.old.found.rows)
+            × (part < length self.old.found.rows)
+        }
+        ensures { Keeps self.old self.new }
+    {
+        let size = self.found.rows[part].cut.size;
+        let gain = self.weight.saturating_mul(size);
+        let source = if way == Way::Out { whole } else { part };
+        let copy = moves(size).saturating_add(self.wait_for(source));
+        self.found.links.push(Link {
+            whole,
+            part,
+            offset,
+            weight: self.weight,
+            gain,
+            way,
+            copy: copy.saturating_mul(self.weight),
+            is_missed: false,
+        });
+    }
+
+    fn write(&mut self, row: usize, relative: Option<Relative>)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let point = self.point.saturating_add(1);
+        let own = &mut self.found.rows[row];
+        own.writes.push(Mention { point, relative });
+        own.uses.written = own.uses.written.saturating_add(self.weight);
+    }
+
+    /// A write that stores its scalars one by one, if the local is in memory.
+    fn fill(&mut self, row: usize, stores: u64)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        self.write(row, None);
+        self.found.rows[row].uses.is_built = true;
+        self.cost(row, stores);
+    }
+
+    fn read(&mut self, row: usize, relative: Option<Relative>)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let point = self.point;
+        let own = &mut self.found.rows[row];
+        own.reads.push(Mention { point, relative });
+        own.uses.read_whole = own.uses.read_whole.saturating_add(self.weight);
+    }
+
+    fn peek(&mut self, row: usize, loads: u64)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let point = self.point;
+        let own = &mut self.found.rows[row];
+        own.reads.push(Mention {
+            point,
+            relative: None,
+        });
+        own.uses.peeks = own.uses.peeks.saturating_add(1);
+        own.uses.peeked = own.uses.peeked.saturating_add(self.weight);
+        self.cost(row, loads);
+    }
+
+    /// The value comes from memory, which costs so much if the local is there too.
+    fn load(&mut self, row: usize, cost: u64)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let uses = &mut self.found.rows[row].uses;
+        uses.loaded = uses.loaded.saturating_add(self.weight);
+        self.cost(row, cost);
+    }
+
+    fn store(&mut self, row: usize, cost: u64)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        self.read(row, None);
+        let uses = &mut self.found.rows[row].uses;
+        uses.stored = uses.stored.saturating_add(self.weight);
+        self.cost(row, cost);
+    }
+
+    fn cost(&mut self, row: usize, in_memory: u64)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let uses = &mut self.found.rows[row].uses;
+        uses.in_memory = uses
+            .in_memory
+            .saturating_add(in_memory.saturating_mul(self.weight));
+    }
+
+    /// Whether a callee wrote it, and the calls since then are rarer than this statement.
+    fn is_fresh(&self, row: usize) -> bool
+        requires { row < length self.now.found.rows }
+    {
+        let uses = &self.found.rows[row].uses;
+        uses.is_filled && self.calls_so_far().saturating_sub(uses.calls_before) < self.weight
+    }
+
+    fn calls_so_far(&self) -> u64 {
+        match self.found.calls.last() {
+            Some(call) => call.so_far,
+            None => 0,
+        }
+    }
+
+    /// What a copy in wide moves would wait for.
+    fn wait_for(&self, row: usize) -> u64
+        requires { row < length self.now.found.rows }
+    {
+        if self.is_fresh(row) { STALL } else { 0 }
+    }
+
+    fn parameter(&mut self, local: usize)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row_at(local) {
+            self.found.rows[row].is_parameter = true;
+            self.write(row, None);
+            self.link(row, row, 0, Way::Received);
+            self.load(row, 0);
+        }
+    }
+
+    fn loud(&mut self)
+        ensures { OnlyFlows self.old self.new }
+    {
+        self.found.louds.push(self.point);
+    }
+
+    /// A point of its own, where loans may turn out to end.
+    pub(crate) fn pause(&mut self) -> u64
+        ensures { OnlyFlows self.old self.new }
+    {
+        self.step();
+        let point = self.point;
+        self.step();
+        point
+    }
+
+    pub(crate) fn end_loans_at(&mut self, point: u64)
+        ensures { OnlyFlows self.old self.new }
+    {
+        self.found.louds.push(point);
+    }
+
+    pub(crate) fn is_named(&self, pointer: Local) -> bool {
+        let is_laid = matches!(self.roots.get(pointer as usize), Some(Some(_)));
+        !is_laid && !matches!(self.unread.get(pointer as usize), Some(true))
+    }
+
+    /// No loan of memory outlasts storage that the code may reach.
+    pub(crate) fn end_loans(&mut self)
+        ensures { OnlyFlows self.old self.new }
+    {
+        self.step();
+        self.loud();
+        self.step();
+    }
+
+    /// It has to be in the frame.
+    fn want(&mut self, operand: Operand)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row(operand) {
+            self.found.rows[row].uses.is_wanted = true;
+        }
+    }
+
+    /// Whether the local is too large for registers, and the value's only field.
+    pub(crate) fn is_wrapped(&self, local: Local, around: &Rvalue<'_>) -> bool {
+        let (Rvalue::Construct(_, _, fields), Some(row)) = (around, self.row_of(local)) else {
+            return false;
+        };
+        let is_only = fields.len() == 1 && fields.clone().next() == Some(Operand::Copy(local));
+        is_only && self.found.rows[row].cut.size > LARGEST_IN_REGISTERS
+    }
+
+    /// The next statement stores what this one writes.
+    pub(crate) fn relay(&mut self, local: Local, is_built: bool, is_wrapped: bool)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row_of(local) {
+            let uses = &mut self.found.rows[row].uses;
+            uses.relayed = uses.relayed.saturating_add(1);
+            uses.is_wrapped |= is_wrapped;
+            uses.built_or_relayed = uses.built_or_relayed.saturating_add(!is_built as usize);
+        }
+    }
+
+    /// A statement that has no body and doesn't exit.
+    pub(crate) fn leaf(&mut self, statement: Statement<'_>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if is_loud(&statement) {
+            self.loud();
+        }
+        match statement {
+            Statement::Assign(local, rvalue) => self.assign(local, rvalue),
+            Statement::Store(place, value) => self.stored_at(&place, value),
+            Statement::Vector(local, op) => self.vector(local, op),
+            Statement::Call(local, callee, arguments) => {
+                self.call(local, is_by_types(&callee), arguments)
+            }
+            Statement::Return(value) => {
+                self.want(value);
+                self.returned(value)
+            }
+            Statement::Bulk(local, ..) | Statement::ReadConstant(local, ..) => {
+                self.pin(Operand::Copy(local))
+            }
+            _ => {}
+        }
+    }
+
+    fn stored(&mut self, value: Operand)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row(value) {
+            self.copy_out(row);
+        }
+    }
+
+    fn copy_out(&mut self, row: usize)
+        requires { IsSurvey self.old × (row < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let size = self.found.rows[row].cut.size;
+        self.store(row, moves(size).saturating_add(self.wait_for(row)));
+        let uses = &mut self.found.rows[row].uses;
+        uses.copied = uses.copied.saturating_add(self.weight);
+    }
+
+    fn returned(&mut self, value: Operand)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row(value) {
+            let size = self.found.rows[row].cut.size;
+            if size <= LARGEST_RETURNED {
+                self.read(row, None);
+                self.cost(row, size.div_ceil(8));
+            } else if size == self.result_size {
+                self.store(row, 0);
+                self.link(row, row, 0, Way::Returned);
+            } else {
+                self.copy_out(row);
+            }
+        }
+    }
+
+    fn call(&mut self, local: Local, is_by_types: bool, arguments: List<'_, Operand>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        for argument in arguments {
+            self.want(argument);
+            if let Some(row) = self.row(argument) {
+                self.store(row, 0);
+            }
+        }
+        let before = self.calls_so_far();
+        self.found.calls.push(Call {
+            point: self.point,
+            so_far: before.saturating_add(self.weight),
+        });
+        if let Some(row) = self.row_of(local) {
+            let size = self.found.rows[row].cut.size;
+            if is_by_types && size <= LARGEST_RETURNED {
+                self.found.rows[row].uses.is_parted = true;
+                return self.fill(row, size.div_ceil(8));
+            }
+            self.write(row, None);
+            let calls = self.calls_so_far();
+            let uses = &mut self.found.rows[row].uses;
+            (uses.is_filled, uses.calls_before, uses.is_parted) = (true, calls, true);
+            self.load(row, 0);
+        }
+    }
+
+    fn pin(&mut self, operand: Operand)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row(operand) {
+            self.found.rows[row].uses.is_pinned = true;
+            self.found.rows[row].uses.is_parted = true;
+        }
+    }
+
+    /// A vector is pinned by its type, but an array that it comes from or goes to isn't.
+    fn vector(&mut self, local: Local, op: VectorOp<'_>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        self.pin(Operand::Copy(local));
+        match op {
+            VectorOp::FromArray(source)
+            | VectorOp::ToBitmask(source)
+            | VectorOp::Reinterpret(source) => self.pin(source),
+            _ => {}
+        }
+    }
+
+    fn assign(&mut self, local: Local, rvalue: Rvalue<'_>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        match rvalue {
+            Rvalue::Operand(source) => self.take(local, source, Some(0)),
+            Rvalue::Extract(source, variant, index) => self.extract(local, source, variant, index),
+            Rvalue::VariantOf(source) => {
+                self.want(source);
+                self.take(local, source, None)
+            }
+            Rvalue::Load(place) => self.loaded_from(local, &place),
+            Rvalue::Construct(ty, variant, fields) => self.construct(local, ty, variant, fields),
+            Rvalue::Intrinsic(_, operands) => self.intrinsic(local, operands),
+            Rvalue::BitCast(_, _, source) | Rvalue::ChooseBits(_, source) => {
+                self.want(source);
+                self.take(local, source, None)
+            }
+            _ => self.compute(local),
+        }
+    }
+
+    fn loaded(&mut self, local: Local)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row_of(local) {
+            self.write(row, None);
+            let uses = &mut self.found.rows[row].uses;
+            uses.loads = uses.loads.saturating_add(1);
+            self.load(row, moves(self.found.rows[row].cut.size));
+        }
+    }
+
+    fn extract(&mut self, local: Local, source: Operand, variant: u32, index: u32)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let offset = match self.row(source) {
+            Some(row) => {
+                let ty = self.found.rows[row].cut.ty;
+                field_offset(self.layouts, ty, variant, index as u64)
+            }
+            None => None,
+        };
+        self.take(local, source, offset);
+    }
+
+    /// The local gets the part of the source that starts at this offset, if that is known.
+    fn take(&mut self, local: Local, source: Operand, offset: Option<u64>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        match (self.row_of(local), self.row(source)) {
+            (Some(to), Some(from)) => self.copy(to, from, offset),
+            (Some(to), None) => self.write(to, None),
+            (None, Some(from)) => self.peek(from, self.words_of(Operand::Copy(local))),
+            (None, None) => {}
+        }
+    }
+
+    fn copy(&mut self, to: usize, from: usize, offset: Option<u64>)
+        requires {
+            IsSurvey self.old
+            × (to < length self.old.found.rows)
+            × (from < length self.old.found.rows)
+        }
+        ensures { Keeps self.old self.new }
+    {
+        self.read(from, None);
+        match offset {
+            Some(offset) if to != from => {
+                self.link(from, to, offset, Way::Out);
+                self.write(to, Some(Relative { row: from, offset }));
+            }
+            _ => self.write(to, None),
+        }
+        self.follow(to, from);
+        let source = self.found.rows[from].uses;
+        if source.is_filled {
+            let uses = &mut self.found.rows[to].uses;
+            (uses.is_filled, uses.calls_before) = (true, source.calls_before);
+        }
+    }
+
+    fn construct(&mut self, local: Local, ty: Ty, variant: u32, fields: List<'_, Operand>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(row) = self.row_of(local) else {
+            return;
+        };
+        let (mut index, mut stores): (u64, u64) = (0, 1);
+        let is_tagged = tag_offset(self.layouts, ty, variant).is_some();
+        for field in fields {
+            if is_tagged {
+                self.want(field);
+            }
+            let offset = field_offset(self.layouts, ty, variant, index);
+            // Others load the tag's word whole, as registers would store it.
+            if is_beside_tag(self.layouts, ty, variant, offset) && self.words_of(field) > 0 {
+                stores = stores.saturating_add(STALL);
+            }
+            stores = stores.saturating_add(self.field(row, field, offset));
+            index = index.saturating_add(1);
+        }
+        let own = &mut self.found.rows[row];
+        own.uses.built_or_relayed = own.uses.built_or_relayed.saturating_add(1);
+        own.uses.is_sparse &= stores < own.cut.pieces;
+        self.fill(row, stores);
+    }
+
+    /// Gives the stores that it takes in memory, apart from those of a link.
+    fn field(&mut self, whole: usize, field: Operand, offset: Option<u64>) -> u64
+        requires { IsSurvey self.old × (whole < length self.old.found.rows) }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(part) = self.row(field) else {
+            if self.shares_word(whole, field, offset) {
+                self.found.rows[whole].uses.is_parted = true;
+            }
+            return self.words_of(field);
+        };
+        match offset {
+            Some(offset) if part != whole => {
+                self.found.rows[whole].uses.has_large_field = true;
+                self.link(whole, part, offset, Way::In);
+                self.read(part, Some(Relative { row: whole, offset }));
+            }
+            _ => self.read(part, None),
+        }
+        0
+    }
+
+    /// Whether the field leaves part of a word to others, before the whole's last word.
+    fn shares_word(&self, whole: usize, field: Operand, offset: Option<u64>) -> bool
+        requires { whole < length self.now.found.rows }
+    {
+        let size = match field {
+            Operand::Copy(local) => match self.found.rows.get(local as usize) {
+                Some(row) => row.cut.size,
+                None => 0,
+            },
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => size_of(self.layouts, ty),
+        };
+        let end = offset.unwrap_or(0).saturating_add(size);
+        size % 8 != 0 && end.saturating_add(7) < self.found.rows[whole].cut.size
+    }
+
+    /// What narrow stores wrote stays in memory.
+    fn follow(&mut self, to: usize, from: usize)
+        requires {
+            IsSurvey self.old
+            × (to < length self.old.found.rows)
+            × (from < length self.old.found.rows)
+        }
+        ensures { Keeps self.old self.new }
+    {
+        if self.found.rows[from].is_narrow {
+            let own = &mut self.found.rows[to];
+            (own.is_narrow, own.form) = (true, Form::Memory);
+        }
+    }
+
+    fn intrinsic(&mut self, local: Local, operands: List<'_, Operand>)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        for operand in operands {
+            self.want(operand);
+            if let Some(row) = self.row(operand) {
+                self.read(row, None);
+                self.cost(row, self.found.rows[row].cut.pieces);
+                if let Some(to) = self.row_of(local) {
+                    self.follow(to, row);
+                }
+            }
+        }
+        self.compute(local);
+    }
+
+    fn compute(&mut self, local: Local)
+        requires { IsSurvey self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(row) = self.row_of(local) {
+            self.fill(row, self.found.rows[row].cut.pieces);
+            self.found.rows[row].uses.is_parted = true;
+        }
+    }
+}

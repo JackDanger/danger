@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The length chooses how the bytes are compared.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use
+    Addr, Cond, Inst, Operand as Word, Reg-Type as Reg, Term, Test-Type as Test
+use Rattle.o3_tracking.specs.Operations
+from Rattle.to_mid.specs.Internal.Builtins.Loops use ComparesBytes, StartsAtZero
+from Rattle.to_mid.specs.Internal.Builtins.Words use
+    CanCompare, ComparesIfLong, ComparesWords, LoadsAt, Orders, bytes_of, int_of
+from Rattle.to_mid.specs.Internal.Code use
+    Binds, EndsWith, Instructions, Nothing, SkipsUnless, Writes
+from Rattle.to_mid.specs.Internal.Moves use AddressesIn, Moves, Nowhere, nothing
+from Rattle.to_mid.specs.Internal.Temporaries use
+    GivesIn, World, address_at, can_load, count, is_earlier
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use when_of_in
+from Rattle.to_mid.specs.Lemmas.Moving.Branching use
+    after_branching, joins, leaves_after, skips_over
+from Rattle.to_mid.specs.Lemmas.Moving.Bulk.Counters use sets
+from Rattle.to_mid.specs.Lemmas.Moving.Loops use moves_own
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use kept_word, moves_less, moves_nothing, moves_then
+from Rattle.to_mid.types use builder-Builder as Builder
+from RattleLemmas.Memory use load_bytes
+from native.Bool use eqb
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+is_as_wide : (size : Size) → Words.bytes_in (int_of size).width ≡ bytes_of size
+is_as_wide Size.S32 = refl
+is_as_wide Size.S64 = refl
+
+pub loads_at :
+    {a b c d : Builder} (pointer offset : Word) (size : Size) (start address : Addr) (result : Word)
+    → AddressesIn a b start (λ _ regs. operand regs pointer)
+    → AddressesIn b c address (λ world regs. address_at world regs start + operand regs offset * 1)
+    → GivesIn c d result
+        (λ world regs.
+          can_load world regs (Words.bytes_in (int_of size).width) (address_at world regs address))
+        (λ world regs.
+          load_bytes world.memory.at
+            (Words.bytes_in (int_of size).width)
+            (address_at world regs address))
+    → LoadsAt a d pointer offset size result
+loads_at pointer offset size start address _ first second loads = when_of_in _ _ λ sample agrees.
+    let last = (rw (is_as_wide size) at loads) sample agrees in
+    let middle = second sample last.0 in
+    let early = first sample middle.0 in
+    (early.0,
+      λ runs may.
+        let one = early.1 runs (grind_qf only) in
+        let two = middle.1 one.0 (grind_qf only) in
+        let is_at : address_at sample.world sample.last address
+            ≡ (operand sample.last pointer + operand sample.last offset) % 2 ^ 64 =
+          omega only (one.1, two.1) in
+        let three = last.1 two.0 (rw is_at may) in (three.0, three.1 ∙ rw is_at refl))
+
+is_long : (size : Size) (total : ℕ)
+    → total < 2 ^ 64
+    → Operations.test Cond.Uge Width.W64 total (bytes_of size) ≡ true
+    → bytes_of size ≤ total
+unfolding compare
+is_long Size.S32 _ small holds = grind_qf only (small, holds)
+is_long Size.S64 _ small holds = grind_qf only (small, holds)
+
+mod _ (left right total : Word) (ordering : Reg) (done : Label) where
+  abbrev Ordered : World → (regs new_regs : Regs) → (ℕ → ℕ) → Type 0
+  Ordered world regs new_regs _ = Orders world regs left right total (new_regs ordering.id)
+
+  records : {a b c : Builder} {Needs : World → Regs → Type 0} (found : Word)
+      → Moves a b nothing Nowhere Needs
+          (λ world regs new_regs _. Orders world regs left right total (operand new_regs found))
+      → Writes b c (Instructions [ Inst.Move ordering found ])
+      → Moves a c (λ _. eqb ordering.id) Nowhere Needs Ordered
+  records found compares set =
+      moves_then _
+        (moves_less _ _ _ _ compares
+          λ _ _ _ needs. (needs, λ _ _. refl, λ _ never. never, λ _ _ _ gave. gave))
+        (sets ordering found set).1
+        λ _ _ _ _ _ _ _ ordered. record {
+          needs = tt;
+          may = λ _ never. never;
+          gives = λ _ _ _ gave. rw gave.1 ordered;
+        }
+
+  pub compares_if_long : {a b c d e f : Builder} (size : Size) (found : Word) (short : Label)
+      → Writes a b
+          (SkipsUnless (Test.Int Cond.Uge Width.W64 total (Word.Imm (bytes_of size))) short)
+      → ComparesWords b c left right total size found
+      → Writes c d (Instructions [ Inst.Move ordering found ])
+      → Writes d e (EndsWith (Term.Jump done))
+      → Writes e f (Binds short)
+      → ComparesIfLong a f left right total ordering done
+  compares_if_long size found _ skips (level, compares) set jumps binds =
+      (omega only (skips.keeps.1, level, set.keeps.1, jumps.keeps.1, binds.keeps.1),
+        skips_over _ _ skips (leaves_after (records found compares set) jumps) binds λ _ _ needs.
+          (λ holds. record {
+            needs = (needs, is_long size _ (omega only needs.0.0) holds);
+            may = λ _ never. never;
+            stays = λ _ _ never. absurd never;
+            leaves = λ _ _ _ ordered. ordered;
+          },
+            λ _. refl))
+
+  pub compares_by_length : {a b c d e f g h i : Builder} (found : Word)
+      → (is_earlier (count a) left ≡ true)
+        × (is_earlier (count a) right ≡ true)
+        × (is_earlier (count a) total ≡ true)
+      → StartsAtZero a b ordering
+      → Writes b c Nothing
+      → ComparesIfLong c d left right total ordering done
+      → ComparesIfLong d e left right total ordering done
+      → ComparesBytes e f left right total found
+      → Writes f g (Instructions [ Inst.Move ordering found ])
+      → Writes g h (EndsWith (Term.Jump done))
+      → Writes h i (Binds done)
+      → ComparesBytes a i left right total (Word.Reg ordering)
+  compares_by_length {a} found early starts labels long middling short set jumps binds =
+      let last = leaves_after (records found short.1 set) jumps in
+      let two =
+        after_branching (λ _ _ _. ⊥) Ordered last middling.1
+          λ _ _ _ needs _ same. rw same (record {
+            needs = needs;
+            may = λ _ never. never;
+            stays = λ _ _ never. never;
+            leaves = λ _ _ _ ordered. ordered;
+          }) in
+      let all =
+        after_branching (λ _ _ _. ⊥) Ordered two long.1
+          λ _ _ _ needs _ same. rw same (record {
+            needs = needs;
+            may = λ _ never. never;
+            stays = λ _ _ never. never;
+            leaves = λ _ _ _ ordered. ordered;
+          }) in
+      let joined =
+        joins all Ordered binds λ _ _ _ _. (λ never. absurd never, λ _ ordered. ordered) in
+      let begun =
+        moves_then (λ world _ _ new. new ≡ world.memory.at)
+          (moves_less (λ _. eqb ordering.id) Nowhere
+            (λ world regs. CanCompare world regs left right total) _ starts.1.1
+            λ _ _ _ _. (tt, λ _ same. same, λ _ never. never, λ _ _ _ gave. gave))
+          (moves_nothing _ Nowhere (λ _ _. Unit) labels)
+          λ _ _ _ _ _ _ _ zeroed. record {
+            needs = tt;
+            may = λ _ never. never;
+            gives = λ _ _ _ stays. stays.1 ∙ zeroed.0;
+          } in
+      let whole = moves_then Ordered begun joined λ _ regs now _ _ needs spares same_bytes.
+        let kept = λ (register : ℕ) (below : register < count a).
+          spares.registers register (inl below) (grind_qf only (below, starts.0)) in
+        let is_left = kept_word (count a) regs now left early.0 kept in
+        let is_right = kept_word (count a) regs now right early.1 kept in
+        let is_total = kept_word (count a) regs now total early.2 kept in
+        rw same_bytes (record {
+          needs = rw (is_left, is_right, is_total) needs;
+          may = λ _ never. never;
+          gives = λ _ _ _ ordered. rw (is_left, is_right, is_total) at ordered;
+        }) in
+      (omega only (starts.1.0, labels.keeps.1, long.0, middling.0, short.0, set.keeps.1,
+          jumps.keeps.1, binds.keeps.1),
+        moves_own nothing whole λ _ _ outside _.
+          grind_qf only (outside, starts.0, labels.grows, joined.advances.registers))

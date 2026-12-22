@@ -1,0 +1,794 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The first step for a crate, which is all that the crates above it wait for.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+ghost { from Rattle.prover.specs.Formats.Contracts use format as format_of_Contracts };
+
+pub(crate) mod futures;
+pub(crate) mod kinds;
+pub(crate) mod names;
+pub(crate) mod owed;
+mod own_types;
+mod passing;
+pub(crate) mod reaching;
+pub(crate) mod reader_laws;
+pub(crate) mod tactics;
+pub(crate) mod unchecked;
+pub(crate) mod unkept;
+
+use crate::closures::returned;
+use crate::code::clashes::check_names;
+use crate::code::define_declaration;
+use crate::constants::scalars;
+use crate::error::ill_formed;
+use crate::generated::solve_all;
+use crate::headers::validating::Validation;
+use crate::headers::{self, Headers};
+use crate::hiding::{Hiding, Private, Taking, split};
+use crate::layouts::closure_headers;
+use crate::layouts::typing::define_headers;
+use crate::prover::FOR_TESTS;
+use crate::select::is_left_out;
+use crate::verdict::owners;
+use crate::{Crate, Error, Layouts, Prover};
+use antt::{File, Interface, Location, Module, Project, StoredInterface};
+use base::{IdVec, ItemId, ItemPath, Name};
+use codegen::{Named, Unit};
+use elaborate::Elaborated;
+use encoding::{DecodeError, Decoder, Encode, Encoder};
+use field_order::SimpleTypes;
+use kinds::OwnKinds;
+use known::{admit_item, view_of_crate};
+use lower::{Context, Lowered};
+use mir::{Declaration, PackedDeclaration};
+use pool::Pool;
+use reaching::Step;
+use resolve::Definitions;
+use statements::{Conjuncts, Library, Stated, Summaries, Summary};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{Item, ItemKind, Items, LangItem, Tested};
+
+/// What other crates' proofs know of a crate. It hardly ever changes with a proof, and with a body only
+/// through the value of a constant or a static, or the real type of an `impl Trait`.
+#[derive(Drop)]
+pub struct Contracts {
+    krate: Name,
+    /// Of the modules that state its types and its contracts.
+    fingerprints: IdVec<(), u64>,
+    /// The MIR of its impls, of its public values, and of its types but for futures and hidden ones.
+    declarations: Unit,
+    summaries: IdVec<(), Named<Summary>>,
+    /// The items that have no statement.
+    unstated: IdVec<(), ItemId>,
+    /// `hiding.rt` describes these three.
+    hidden_types: IdVec<(), ItemId>,
+    hidden_parts: IdVec<(), Name>,
+    taking: IdVec<(), Taking>,
+    definitions: IdVec<(), passing::Owned>,
+    /// In a part that was passed on, each definition's key and name, with a crate that passed it.
+    passers: IdVec<(), Named<Name>>,
+    kinds: OwnKinds,
+    /// Of each struct that has public fields too.
+    private_fields: IdVec<(), Named<IdVec<(), Name>>>,
+    /// For each type that puts an argument in a function pointer, which ones it does.
+    unvarying: IdVec<(), Named<IdVec<(), bool>>>,
+    /// When each type is `Send` and `Sync`.
+    rules: IdVec<(), Named<IdVec<(), u64>>>,
+    /// See [`scalars::named_in`].
+    in_specs: IdVec<(), Name>,
+    /// See [`returned::own_items`].
+    returned: IdVec<(), Item>,
+    /// What moved to each `ForTests` of its `specs/`, since later steps don't have those files.
+    for_tests: IdVec<(), owed::ForTests>,
+    /// See [`crate::headers::accounting::Claimed::of_definitions`].
+    claimed: IdVec<(), Name>,
+    /// Each linked function that has a `spec`, and whether that has only triples.
+    specified: IdVec<(), (ItemId, bool)>,
+}
+
+/// What antt exported of each crate whose contracts a step is given whole.
+pub type Interfaces = BTreeMap<Name, StoredInterface>;
+
+type Checked = (Contracts, Interface, Vec<Contracts>, Layouts);
+
+impl Prover {
+    /// Checks a crate's specs and exported contracts, given those of every crate below it. It also returns
+    /// antt's interface, which completes them, and the part of those below that it passes on.
+    ///
+    /// `from_bodies` is the crate's MIR, which may be left empty if it has no opaque type. `bodies` are its
+    /// functions, and `closures` the types of the closures in it. `whole` may be left empty unless it
+    /// `reads_bodies`.
+    ///
+    /// An unsupported item is left out, with those that need it. It is an error here only if a clause
+    /// names it, and otherwise in the crate's theorem.
+    pub fn check_contracts(
+        &self,
+        source: &Crate<'_>,
+        mut resolved: Definitions,
+        from_bodies: &Unit,
+        bodies: &[Elaborated],
+        closures: &[Item],
+        whole: &Unit,
+        below: &[Contracts],
+        interfaces: &Interfaces,
+        specs: Vec<File>,
+        pool: &Pool,
+    ) -> Result<Checked, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        let krate = source.name;
+        owners::check_crate(&resolved, from_bodies, below)?;
+        check_coverage(&resolved, below)?;
+        let hidden = returned::Hidden::reveal(&mut resolved, below)?;
+        let solved = solve_all(resolved.items(), bodies, pool)?;
+        let (headers, mut stated, mut validation) = headers::state(
+            source, resolved, &hidden, whole, below, &specs, &solved, pool,
+        )?;
+        check_names(&mut stated.contracts)?;
+        let closed = headers::closed_items(&headers.definitions, &headers.earlier)?;
+        let mut private = split(krate, closed, &mut stated, pool);
+        reader_laws::state(closed, &specs, below, &mut stated, &mut private);
+
+        // Only the theorem step reads these, and antt needs the memory.
+        parallel::drop_all(pool, private.definitions.take_definitions());
+        parallel::drop_all(pool, stated.private_contracts.take_definitions());
+        parallel::drop_all(pool, validation.checks.take_definitions());
+
+        let Private {
+            types: hidden_types,
+            parts: hidden_parts,
+            ..
+        } = private;
+        let Stated {
+            mut values,
+            mut contracts,
+            owed: all_owed,
+            declared,
+            derives_on_models,
+            errors,
+            ..
+        } = stated;
+        let Validation {
+            descriptions: mut described,
+            errors: undescribed,
+            kinds,
+            claimed,
+            ..
+        } = validation;
+
+        let in_specs = scalars::named_in(&specs, &headers);
+        scalars::state_for_specs(&in_specs, &headers, &mut values);
+        let fingerprints = fingerprints_of(
+            [&values, &contracts, &described],
+            declared.imports(),
+            pool,
+        );
+        let layouts = header_declarations(&headers, from_bodies, closures)?;
+        let of_closures = closure_headers(headers.definitions.items(), closures)?;
+        let declarations = shown_of(&layouts, &headers, &hidden_types, closures);
+        let mut mir = define_declarations(&declarations);
+
+        let Exported { items, summaries } = exported(&headers, &hidden_types)?;
+        let typing_headers = define_headers(&mut mir, headers.definitions.items(), &items)?;
+
+        let written = owed::Written::new(specs);
+        let debts = owed::Debts::new(all_owed, &written)?;
+        let for_tests = written.for_tests(krate);
+
+        let mut project = self.project_over(below, interfaces, Step::Contracts);
+        declared.withhold_in(&mut project);
+        gather_parts(&mut project, below, krate, "contracts");
+        project.add_module(goals::Library::Mir.path(krate), mir);
+        let values = crate::target::where_needed(krate, values);
+        project.add_module(Library::Values.path(krate), values);
+
+        let library = self.library.as_slice();
+        let passed = passing::pass_on(&mut project, &headers, &declarations, below, library, pool);
+        let mut definitions = Vec::new();
+        passing::list_definitions(&headers, &mut contracts, false, &mut definitions);
+
+        let mut hiding = hiding_of(below);
+        hiding.load(krate, &hidden_parts, &[]);
+        let mut taking = hiding.rewrite_on(&Library::Contracts.path(krate), &mut contracts, pool);
+        written.add_to(&mut project, krate, contracts, pool);
+
+        let mut is_closed = true;
+        for (id, _, error) in &errors {
+            if !is_left_out(&headers, *id, *error) {
+                is_closed = false;
+            }
+        }
+
+        // Otherwise they may cite what is missing, and the theorem step says why.
+        if is_closed && undescribed.is_empty() {
+            passing::list_definitions(&headers, &mut described, true, &mut definitions);
+            let library = descriptions::library(krate);
+            taking.append(&mut hiding.add_on(&mut project, library, described, pool));
+            project.export(&descriptions::library(krate));
+        }
+
+        project.export(&goals::Library::Mir.path(krate));
+        for library in [Library::Values, Library::Specs, Library::Contracts] {
+            project.export(&library.path(krate));
+        }
+        for (library, _) in &for_tests {
+            project.export(&library.child(FOR_TESTS));
+        }
+
+        let unstated = items
+            .into_iter()
+            .filter(|id| headers.unstated.contains(id))
+            .collect();
+        let interface = self
+            .check_on(project, pool)
+            .map_err(|found| crate::target::explain(found, source))
+            .map_err(|found| unkept::explain(tactics::explain(found, source)))
+            .map_err(|found| scalars::explain(found, &headers))
+            .map_err(|found| names::explain(found, headers.definitions.items()))
+            .map_err(|found| {
+                let found = with_causes(debts.explain(found), headers.definitions.items(), &errors);
+                with_models(found, &derives_on_models)
+            })?;
+        let private_fields = own_types::private_fields(&headers, &hidden_types)?;
+        let checked = Contracts {
+            krate: Name::new(krate),
+            fingerprints: IdVec::from_vec(fingerprints),
+            declarations,
+            summaries: IdVec::from_vec(summaries),
+            unstated: IdVec::from_vec(unstated),
+            hidden_types: IdVec::from_vec(hidden_types),
+            hidden_parts: IdVec::from_vec(hidden_parts),
+            taking: IdVec::from_vec(taking),
+            definitions: IdVec::from_vec(definitions),
+            passers: IdVec::new(),
+            kinds,
+            private_fields: IdVec::from_vec(private_fields),
+            unvarying: IdVec::from_vec(own_types::unvarying(&headers)),
+            rules: IdVec::from_vec(own_types::rules(&headers)),
+            in_specs: IdVec::from_vec(in_specs),
+            returned: IdVec::from_vec(returned::own_items(&headers.definitions)),
+            for_tests: IdVec::from_vec(for_tests),
+            claimed: IdVec::from_vec(claimed.of_definitions().to_vec()),
+            specified: IdVec::from_vec(specified(&headers)),
+        };
+        Ok((
+            checked,
+            interface,
+            passed,
+            Layouts::new(krate, layouts, typing_headers, of_closures),
+        ))
+    }
+
+    pub(crate) fn project_over(
+        &self,
+        contracts: &[Contracts],
+        interfaces: &Interfaces,
+        step: Step<'_>,
+    ) -> Project
+        panics_only_if { AnttMayPanic }
+    {
+        let mut project = self.project();
+        for it in contracts {
+            if let Some(interface) = interfaces.get(&it.krate) {
+                project.add_stored(interface, self.reaches_later(&it.krate, step));
+            }
+            for (library, names) in it.for_tests.as_slice() {
+                let mut moved = BTreeSet::new();
+                moved.extend(names.as_slice().to_vec());
+                project.follow_earlier_split(library.clone(), moved);
+            }
+        }
+        project
+    }
+}
+
+#[never_panics]
+fn specified(headers: &Headers) -> Vec<(ItemId, bool)> {
+    let mut all = Vec::new();
+    for item in headers.definitions.items().added() {
+        if item.is_linked()
+            && let Some(conjuncts) = headers.summaries.conjuncts(item.id())
+        {
+            all.push((item.id(), conjuncts == Conjuncts::OnlyTriples));
+        }
+    }
+    all
+}
+
+/// Whether its contracts may depend on what its functions call.
+#[never_panics]
+pub fn reads_bodies(items: &Items, krate: &str, below: &[Contracts]) -> bool {
+    for item in items.all() {
+        if item.krate() == krate
+            && (has_a_bound(item) || items.implemented_by(item.id()).is_some())
+        {
+            return true;
+        }
+    }
+    reaches_thread_locals(items, below)
+}
+
+#[never_panics]
+fn has_a_bound(item: &types::Item) -> bool {
+    let parameters = item.generics().parameters();
+    parameters
+        .iter()
+        .any(|it| matches!(it, types::Parameter::Witness(_)))
+}
+
+#[never_panics]
+fn reaches_thread_locals(items: &Items, below: &[Contracts]) -> bool {
+    for item in items.all() {
+        if matches!(item.kind(), ItemKind::ThreadLocal(_)) || item.stage() > 0 {
+            return true;
+        }
+    }
+    for contracts in below {
+        for it in contracts.summaries.as_slice() {
+            let summary = it.item();
+            if !summary.uses.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl Contracts {
+    #[never_panics]
+    pub fn krate(&self) -> &str {
+        self.krate.as_str()
+    }
+
+    #[never_panics]
+    pub(crate) fn unstated(&self) -> &[ItemId] {
+        self.unstated.as_slice()
+    }
+
+    #[never_panics]
+    pub(crate) fn in_specs(&self) -> &[Name] {
+        self.in_specs.as_slice()
+    }
+
+    #[never_panics]
+    pub(crate) fn returned(&self) -> &[Item] {
+        self.returned.as_slice()
+    }
+
+    /// Notes a linked function's `spec`, which the crate that defines the function has to prove.
+    #[never_panics]
+    pub(crate) fn load_spec(&self, linked: ItemId, summaries: &mut Summaries) {
+        if self.specified.as_slice().contains(&(linked, true)) {
+            summaries.insert_spec(linked, Conjuncts::OnlyTriples);
+        } else if self.specified.as_slice().contains(&(linked, false)) {
+            summaries.insert_spec(linked, Conjuncts::WithOthers);
+        }
+    }
+
+    #[never_panics]
+    pub(crate) fn claimed(&self) -> &[Name] {
+        self.claimed.as_slice()
+    }
+
+    #[never_panics]
+    pub(crate) fn declarations(&self) -> &Unit {
+        &self.declarations
+    }
+
+    #[never_panics]
+    pub(crate) fn kinds(&self) -> &OwnKinds {
+        &self.kinds
+    }
+
+    /// The crate's items that these say anything of. Readers go by id, so no list may be left out.
+    #[never_panics]
+    pub(crate) fn ids(&self) -> Vec<ItemId> {
+        let mut ids = self.kinds.ids();
+        ids.extend(self.declarations.declarations().iter().map(|it| it.id()));
+        ids.extend(self.summaries.as_slice().iter().map(|it| it.id()));
+        ids.extend(self.definitions.as_slice().iter().map(|it| it.id()));
+        ids.extend(self.private_fields.as_slice().iter().map(|it| it.id()));
+        ids.extend(self.unvarying.as_slice().iter().map(|it| it.id()));
+        ids.extend(self.rules.as_slice().iter().map(|it| it.id()));
+        ids.extend(self.returned.as_slice().iter().map(|it| it.id()));
+        ids.extend(self.specified.as_slice().iter().map(|it| it.0));
+        ids.extend_from_slice(self.unstated.as_slice());
+        ids.extend_from_slice(self.hidden_types.as_slice());
+        ids
+    }
+
+    /// Whether these are the contracts that a crate's source states now.
+    pub(crate) fn are_of(
+        &self,
+        krate: &str,
+        stated: &Stated,
+        validation: &Validation,
+        pool: &Pool,
+    ) -> bool
+        panics_only_if { AnttMayPanic }
+    {
+        self.krate() == krate
+            && self.kinds.is_same(&validation.kinds)
+            && self.claimed() == validation.claimed.of_definitions()
+            && self.fingerprints.as_slice()
+                == fingerprints_of(
+                    [&stated.values, &stated.contracts, &validation.descriptions],
+                    stated.declared.imports(),
+                    pool,
+                )
+                .as_slice()
+    }
+
+    /// To any other crate than this one, what a hidden type owns is as unknown as if it had no statement.
+    #[never_panics]
+    pub(crate) fn load(
+        &self,
+        reader: &str,
+        summaries: &mut Summaries,
+        unstated: &mut BTreeSet<ItemId>,
+    ) {
+        for it in self.summaries.as_slice() {
+            summaries.insert(it.id(), it.item().clone());
+        }
+        for id in self.unstated.as_slice() {
+            unstated.insert(*id);
+        }
+        if reader != self.krate() {
+            unstated.extend(self.hidden_types.as_slice().iter().copied());
+            self.kinds.load(summaries);
+            for it in self.private_fields.as_slice() {
+                summaries.insert_private_fields(it.id(), it.item().as_slice().to_vec());
+            }
+            own_types::load_unvarying(self.unvarying.as_slice(), summaries);
+            own_types::load_rules(self.rules.as_slice(), summaries);
+        }
+    }
+}
+
+impl Encode for Contracts {
+    ghost format = { format_of_Contracts };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.krate.encode(out);
+        self.fingerprints.encode(out);
+        self.declarations.encode(out);
+        self.summaries.encode(out);
+        self.unstated.encode(out);
+        self.hidden_types.encode(out);
+        self.hidden_parts.encode(out);
+        self.taking.encode(out);
+        self.definitions.encode(out);
+        self.passers.encode(out);
+        self.kinds.encode(out);
+        self.private_fields.encode(out);
+        self.unvarying.encode(out);
+        self.rules.encode(out);
+        self.in_specs.encode(out);
+        self.returned.encode(out);
+        self.for_tests.encode(out);
+        self.claimed.encode(out);
+        self.specified.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let krate = Name::decode(input)?;
+        let fingerprints = IdVec::decode(input)?;
+        let declarations = Unit::decode(input)?;
+        let summaries = IdVec::decode(input)?;
+        let unstated = IdVec::decode(input)?;
+        let hidden_types = IdVec::decode(input)?;
+        let hidden_parts = IdVec::decode(input)?;
+        let taking = IdVec::decode(input)?;
+        let definitions = IdVec::decode(input)?;
+        let passers = IdVec::decode(input)?;
+        let kinds = OwnKinds::decode(input)?;
+        let private_fields = IdVec::decode(input)?;
+        let unvarying = IdVec::decode(input)?;
+        let rules = IdVec::decode(input)?;
+        let in_specs = IdVec::decode(input)?;
+        let returned = IdVec::decode(input)?;
+        let for_tests = IdVec::decode(input)?;
+        let claimed = IdVec::decode(input)?;
+        let specified = IdVec::decode(input)?;
+        Ok(Contracts {
+            krate,
+            fingerprints,
+            declarations,
+            summaries,
+            unstated,
+            hidden_types,
+            hidden_parts,
+            taking,
+            definitions,
+            passers,
+            kinds,
+            private_fields,
+            unvarying,
+            rules,
+            in_specs,
+            returned,
+            for_tests,
+            claimed,
+            specified,
+        })
+    }
+}
+
+/// Refuses contracts that are older than the dependencies' interfaces, or are of other crates.
+#[never_panics]
+pub(crate) fn check_coverage(
+    definitions: &Definitions,
+    contracts: &[Contracts],
+) -> Result<(), Vec<Error>> {
+    let mut summarized = BTreeSet::new();
+    for it in contracts {
+        for summary in it.summaries.as_slice() {
+            summarized.insert(summary.id());
+        }
+    }
+
+    for library in definitions.items().libraries() {
+        for item in library.items() {
+            if matches!(item.kind(), ItemKind::Function(_) | ItemKind::Trait(_))
+                && !summarized.contains(&item.id())
+            {
+                return Err(vec![Error::MissingContract(Name::new(
+                    item.path().as_str()
+                ))]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each step's modules for this have a name of their own, since the verdict loads every step's.
+pub(crate) fn gather_parts(project: &mut Project, contracts: &[Contracts], krate: &str, step: &str)
+    panics_only_if { AnttMayPanic }
+{
+    let path = ItemPath::root("RattleGathered").child(krate).child(step);
+    for it in contracts {
+        if !it.is_whole() && it.krate() != krate {
+            it.gather(project, &path);
+        }
+    }
+}
+
+#[never_panics]
+pub(crate) fn hiding_of(contracts: &[Contracts]) -> Hiding {
+    let mut hiding = Hiding::new();
+    for it in contracts {
+        hiding.load(it.krate(), it.hidden_parts.as_slice(), it.taking.as_slice());
+    }
+    hiding
+}
+
+/// Where antt misses a definition of an item with no statement, this says why it has none.
+#[never_panics]
+fn with_causes(
+    mut found: Vec<Error>,
+    items: &Items,
+    unstated: &[(ItemId, Location, statements::Error)],
+) -> Vec<Error> {
+    let (mut errors, mut missed) = (Vec::new(), Vec::new());
+    for (id, location, cause) in unstated {
+        if let Some(item) = items.find(*id) {
+            let name = statements::name_of(item.path());
+            if found.iter().any(|error| names(error, name.as_str())) {
+                errors.push(Error::Statement(*location, *cause));
+                missed.push(name);
+            }
+        }
+    }
+
+    for name in &missed {
+        found.retain(|error| {
+            !(matches!(error, Error::Antt(antt::Error::Undefined { .. }))
+                && names(error, name.as_str()))
+        });
+    }
+    errors.append(&mut found);
+    errors
+}
+
+/// Whether antt's message quotes one of this item's definitions, like `types.Point-Value`.
+#[never_panics]
+fn names(error: &Error, item: &str) -> bool {
+    let Error::Antt(
+        antt::Error::Rejected { message, .. } | antt::Error::Undefined { message, .. },
+    ) = error
+    else {
+        return false;
+    };
+
+    for start in ["`", "."] {
+        for end in ["`", "-"] {
+            if message.contains(format!("{start}{item}{end}").as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn with_models(found: Vec<Error>, derives_on_models: &[Location]) -> Vec<Error> {
+    let (mut errors, mut explained) = (Vec::new(), Vec::new());
+    for error in found {
+        if let Error::Antt(
+            antt::Error::Rejected { location, .. } | antt::Error::Undefined { location, .. },
+        ) = &error
+            && derives_on_models.contains(location)
+            && !explained.contains(location)
+        {
+            explained.push(*location);
+            errors.push(Error::Statement(*location, statements::Error::FieldsNotInModel));
+        }
+        errors.push(error);
+    }
+    errors
+}
+
+fn fingerprints_of(modules: [&Module; 3], imports: &[antt::Import], pool: &Pool) -> Vec<u64>
+    panics_only_if { AnttMayPanic }
+{
+    let [values, contracts, described] = modules;
+    let mut words = values.fingerprint_on(imports, pool);
+    words.append(&mut contracts.fingerprint_on(imports, pool));
+    words.append(&mut described.fingerprint_on(imports, pool));
+    words
+}
+
+/// What other crates can reach.
+#[derive(Drop)]
+struct Exported {
+    /// All but the other functions.
+    items: Vec<ItemId>,
+    summaries: Vec<Named<Summary>>,
+}
+
+#[never_panics]
+fn exported(headers: &Headers, hidden_types: &[ItemId]) -> Result<Exported, Vec<Error>> {
+    let all = headers.definitions.items();
+    let (mut items, mut summaries) = (Vec::new(), Vec::new());
+
+    for (id, location) in &headers.locations {
+        if all.in_mir(*id) != *id {
+            continue;
+        }
+        let summary = match all.find(*id).map(|item| item.kind()) {
+            Some(ItemKind::Function(_) | ItemKind::Trait(_)) => Some(
+                headers
+                    .summaries
+                    .required(*id)
+                    .map_err(|error| vec![Error::Statement(*location, error)])?,
+            ),
+            _ => headers
+                .summaries
+                .find(*id)
+                .filter(|it| it.ghosts.is_empty() || !hidden_types.contains(id)),
+        };
+        if summary.is_some_and(|it| !it.is_exported) {
+            if headers.valued.items.contains(id) && all.find(*id).is_some_and(|it| it.is_public()) {
+                items.push(*id);
+            }
+            continue;
+        }
+
+        items.push(*id);
+        if let Some(summary) = summary {
+            summaries.push(Named::new(*id, name_of(all, *id), summary.clone()));
+        }
+    }
+
+    // Its own theorem reads the table of allowances from here.
+    let root = ItemId::root(headers.definitions.krate());
+    if let Some(table) = headers.summaries.find(root) {
+        summaries.push(Named::new(root, name_of(all, root), table.clone()));
+    }
+    Ok(Exported { items, summaries })
+}
+
+/// As the driver lowers it, so that the contracts and the code declare the same type.
+#[never_panics]
+fn in_field_order(
+    items: &Items,
+    id: ItemId,
+    declaration: PackedDeclaration,
+    simple_types: &mut SimpleTypes,
+) -> PackedDeclaration {
+    if let Some(item) = items.find(id)
+        && let Some(orders) = field_order::choose(items, item, simple_types)
+    {
+        return orders.apply(&declaration);
+    }
+    declaration
+}
+
+/// The declarations that need no body, each future's type and the statics of the public values. One that
+/// doesn't lower is an error of the crate's other steps.
+#[never_panics]
+fn header_declarations(
+    headers: &Headers,
+    from_bodies: &Unit,
+    closures: &[Item],
+) -> Result<Unit, Vec<Error>> {
+    let items = headers.definitions.items();
+    let tested = &mut Tested::new(items);
+
+    let (mut scratch, mut lowered) = (lower::Scratch::new(), Lowered::new());
+    for id in headers.locations.keys() {
+        if let Some(item) = items.find(*id)
+            && matches!(item.kind(), ItemKind::Type(_) | ItemKind::Impl(_))
+        {
+            let mut marks = tested.marks();
+            let declared = admit_item(tested, &mut marks, *id).ok_or_else(ill_formed)?;
+            let _ = Context::item(declared, &mut scratch, &mut lowered);
+        }
+    }
+    if items
+        .lang(LangItem::Drop)
+        .is_some_and(|id| headers.locations.contains_key(&id))
+    {
+        let mut marks = tested.marks();
+        let view = view_of_crate(tested, &mut marks).ok_or_else(ill_formed)?;
+        let _ = Context::built_ins(view.built_ins().ok_or_else(ill_formed)?, &mut lowered);
+    }
+
+    let (_, declarations) = lowered.into_parts();
+    let (mut named, mut simple_types) = (Vec::new(), SimpleTypes::new());
+    for (id, declaration) in declarations {
+        let sorted = in_field_order(items, id, declaration, &mut simple_types);
+        named.push(Named::new(id, name_of(items, id), sorted));
+    }
+    for it in from_bodies.declarations() {
+        if (items.find(it.id()).is_some() || closures.iter().any(|closure| closure.id() == it.id()))
+            && !named
+                .iter()
+                .any(|known: &Named<PackedDeclaration>| known.id() == it.id())
+            && matches!(it.item().get(), Declaration::Type(_) | Declaration::Impl(_))
+        {
+            named.push(it.clone());
+        }
+    }
+    named.extend_from_slice(&headers.valued.public);
+    Ok(Unit::new(Vec::new(), named))
+}
+
+/// All but the hidden types, and those of closures and futures.
+#[never_panics]
+fn shown_of(declared: &Unit, headers: &Headers, hidden: &[ItemId], closures: &[Item]) -> Unit {
+    let mut shown = Vec::new();
+    for declaration in declared.declarations() {
+        let id = declaration.id();
+        if !hidden.contains(&id)
+            && !closures.iter().any(|it| it.id() == id)
+            && !statements::is_opaque(headers.definitions.items(), id)
+        {
+            shown.push(declaration.clone());
+        }
+    }
+    Unit::new(Vec::new(), shown)
+}
+
+#[never_panics]
+fn define_declarations(declarations: &Unit) -> Module {
+    let mut generated = Module::new();
+    for declaration in declarations.declarations() {
+        define_declaration(&mut generated, declaration);
+    }
+    generated
+}
+
+/// What lowering makes up has no path.
+#[never_panics]
+fn name_of(items: &Items, id: ItemId) -> Name {
+    match items.find(id) {
+        Some(item) => Name::new(item.path().as_str()),
+        None => Name::new(&format!("generated_{:016x}", id.to_bits())),
+    }
+}

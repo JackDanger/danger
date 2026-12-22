@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Refinement of a tree whose result is about to be checked.
+--
+-- A call checks the type of its result once the callee has freed its storage, and an inlined
+-- `return` checks it before. So the copy of a body may fault where the body returns a bad result.
+
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Operations use Call, Op, Room
+from RattleMirOptimizer.Proofs.Refinement use
+    Either, matches_at, matches_weaken, refines_bind, refines_fault, refines_iterate, refines_pure,
+    then, will_abort_then
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    Code, Matches, Refines, Root, Setting, both_abort, both_call, both_choose, both_perform,
+    both_return, repeats_for_call, source_calls, source_chooses, source_faults, source_frees,
+    source_performs
+from RattleTrees.Node use Choice, choose, fault, fin, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    Follows, again, bind-pure, bind_assoc, fault-bind, follows_unique, iterate_unfold, node-bind,
+    pure-bind, root-bind, root-node, step-bind
+from RattleTrees.Tree use grow_iterate, iterate, node, pure, root, step, ◌>>=◌
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub guard : {B : Type 0} (is_good : B → Bool) → B → Code B
+guard is_good b = cond (is_good b) (pure b) (node fault)
+
+pub record Guarded (setting : Setting) {A B : Type 0} (is_good : B → Bool)
+    (Results : A → B → Type 0) (target : Code A) (source : Code B) : Type 1 where
+  pub out : Refines setting Results target (source >>= guard is_good)
+
+mod _ {B : Type 0} (is_good : B → Bool) where
+  -- What a root can have been, given what it is under the guard.
+  abbrev Was : (plain guarded : Root B) → Type 0
+  Was n (ret b) = n ≡ ret b
+  Was n fault = (n ≡ fault) ⊎ ((b : B) × (is_good b ≡ false) × (n ≡ ret b))
+  Was n (choose arity next) =
+      (old : Choice arity → Code B) × (n ≡ choose arity old)
+      × ((c : Choice arity) → next c ≡ (old c >>= guard is_good))
+  Was n (op o next) =
+      (old : (Op ⊕ Call).Answer o → Code B) × (n ≡ op o old)
+      × ((c : (Op ⊕ Call).Answer o) → next c ≡ (old c >>= guard is_good))
+
+  was_return : (b : B) (test : Bool)
+      → is_good b ≡ test
+      → Was (ret b) (root {E = Op ⊕ Call} (cond test (pure b) (node fault)))
+  was_return b true _ = subst (Was (ret b)) (sym (root-node (ret b))) refl
+  was_return b false p = subst (Was (ret b)) (sym (root-node fault)) (inr (b, p, refl))
+
+  was_root : (n : Root B) → Was n (then n (guard is_good))
+  was_root (ret b) = was_return b (is_good b) refl
+  was_root fault = inl refl
+  was_root (choose _ next) = (next, refl, λ _. refl)
+  was_root (op _ next) = (next, refl, λ _. refl)
+
+  was : (s : Code B) {u : Code B} → u ≡ (s >>= guard is_good) → Was (root s) (root u)
+  was s p = subst (Was (root s)) (sym (ap root p ∙ root-bind s (guard is_good))) (was_root (root s))
+
+from :
+    {setting : Setting} {B C D : Type 0} {Q : C → D → Type 0} {R : Code C → Code D → Type 0}
+    {n : Root C} {old m : Root B} (g : B → Code D)
+    → old ≡ m
+    → Matches setting Q R n (then m g)
+    → Matches setting Q R n (then old g)
+from g p = matches_at refl λ i. then (p i) g
+
+mod _ {setting : Setting} {A B C D : Type 0} (is_good : B → Bool) {Q : A → B → Type 0}
+    {R : Code A → Code B → Type 0} {Q' : C → D → Type 0} {R' : Code C → Code D → Type 0}
+    (f : A → Code C) (g : B → Code D)
+    (good : (a : A) (b : B) → Q a b → Matches setting Q' R' (root (f a)) (root (g b)))
+    (bad : (b : B) → is_good b ≡ false → (n : Root C) → Matches setting Q' R' n (root (g b)))
+    (next : (t : Code A) (s : Code B) → R t (s >>= guard is_good) → R' (t >>= f) (s >>= g)) where
+  unguard : {n : Root A} {m : Root B}
+      → Matches setting Q R n m
+      → (old : Root B) → Was is_good old m
+      → Matches setting Q' R' (then n f) (then old g)
+  unguard (source_faults _) _ (inl p) = from g p (source_faults _)
+  unguard (source_faults _) _ (inr (b, is_bad, p)) = from g p (bad b is_bad _)
+  unguard (both_return a b q) _ p = from g p (good a b q)
+  unguard (both_perform o t _ h) _ (s, p, q) =
+      from g p (both_perform o _ _ λ x e. next (t x) (s x) (subst (R (t x)) (q x) (h x e)))
+  unguard (both_choose i j t _ pick h) _ (s, p, q) =
+      from g p
+        (both_choose i j _ _ pick λ x. next (t x) (s (pick x)) (subst (R (t x)) (q (pick x)) (h x)))
+  unguard (both_call i j t _ r h) _ (s, p, q) =
+      from g p (both_call i j _ _ r λ x. next (t x) (s x) (subst (R (t x)) (q x) (h x)))
+  unguard (source_chooses _ i _ c h) _ (s, p, q) = from g p (
+      source_chooses _ i _ c
+        (matches_at refl (root-bind (s c) g) (unguard h (root (s c)) (was is_good (s c) (q c)))))
+  unguard (source_performs _ o _ optional h) _ (s, p, q) = from g p (
+      source_performs _ o _ optional λ x e.
+        matches_at refl (root-bind (s x) g)
+          (unguard (h x e) (root (s x)) (was is_good (s x) (q x))))
+  unguard (source_calls _ i _ h) _ (s, p, q) =
+      let called = setting.enters i in
+      from g p (
+        source_calls _ i _ (
+          matches_at refl (ap root (sym (bind_assoc called s g)) ∙ root-bind _ g) (
+            unguard h (root (called >>= s)) (
+              was is_good (called >>= s)
+                ((λ k. called >>= λ x. q x k) ∙ sym (bind_assoc called s (guard is_good)))))))
+  unguard (source_frees _ pointer size _ h) _ (s, p, q) = from g p (
+      source_frees _ pointer size _ (
+        matches_at refl (root-bind (s tt) g) (unguard h (root (s tt)) (was is_good (s tt) (q tt)))))
+  unguard (both_abort i t kind _ h) _ (_, p, _) =
+      from g p (both_abort i _ kind _ λ c. will_abort_then (t c) f (h c))
+  unguard (repeats_for_call i t old _ h) _ (s, p, q) =
+      let called = setting.enters old in
+      from g p (
+        repeats_for_call i _ old _ λ x. subst (R' (t x >>= f)) (bind_assoc called s g) (
+          next (t x) (called >>= s) (
+            subst (R (t x))
+              ((λ k. called >>= λ y. q y k) ∙ sym (bind_assoc called s (guard is_good))) (h x))))
+
+mod _ {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} where
+  pub source_is :
+      {t : Code A} {s s' : Code B} → s ≡ s' → Refines setting Q t s' → Refines setting Q t s
+  source_is {t} p = subst (Refines setting Q t) (sym p)
+
+  pub target_is :
+      {t t' : Code A} {s : Code B} → t ≡ t' → Refines setting Q t' s → Refines setting Q t s
+  target_is {s} p = subst (λ it. Refines setting Q it s) (sym p)
+
+mod _ {A B C : Type 0} (body : A → Code (A ⊎ B)) (finish : B → Code C) where
+  follows_body : (next : A ⊎ B → Code C)
+      → ((a : A) → next (inl a) ≡ step (body a >>= next))
+      → ((b : B) → next (inr b) ≡ finish b)
+      → Follows (grow_iterate body) finish λ t. t >>= next
+  follows_body next repeats leaves t = root-bind t next ∙ by_root (root t)
+    where
+      by_root : (n : Root (A ⊎ B))
+          → then n next
+            ≡ graft
+                (λ b. root (finish b))
+                (λ u. u >>= next)
+                (graft (⊎_elim (λ a. choose (fin 0) λ _. body a) ret) (λ u. u) n)
+      by_root (ret (inl a)) = ap root (repeats a) ∙ root-node _
+      by_root (ret (inr b)) = ap root (leaves b)
+      by_root _ = refl
+
+  abbrev pub finishing : A ⊎ B → Code (A ⊎ C)
+  finishing (inl a) = pure (inl a)
+  finishing (inr b) = finish b >>= λ c. pure (inr c)
+
+  iterate-bind : (a : A) → (iterate body a >>= finish) ≡ iterate (λ it. body it >>= finishing) a
+  iterate-bind a =
+      outer a
+      ∙ follows_unique (grow_iterate body) finish _ _
+          (follows_body after (λ it. step-bind _ finish ∙ ap step (outer it))
+            λ b. pure-bind b finish)
+          (follows_body within (λ it. pure-bind (inl it) (again longer) ∙ ap step (inner it))
+            λ b.
+              bind_assoc (finish b) _ (again longer)
+              ∙ (λ i. finish b >>= λ c. pure-bind (inr c) (again longer) i)
+              ∙ bind-pure (finish b))
+          (body a)
+      ∙ sym (inner a)
+    where
+      longer : A → Code (A ⊎ C)
+      longer it = body it >>= finishing
+
+      after : A ⊎ B → Code C
+      after it = again body it >>= finish
+
+      within : A ⊎ B → Code C
+      within it = finishing it >>= again longer
+
+      outer : (it : A) → (iterate body it >>= finish) ≡ (body it >>= after)
+      outer it =
+          (λ i. iterate_unfold body it i >>= finish) ∙ bind_assoc (body it) (again body) finish
+
+      inner : (it : A) → iterate longer it ≡ (body it >>= within)
+      inner it = iterate_unfold longer it ∙ bind_assoc (body it) finishing (again longer)
+
+abbrev pub good_if_left : {A B : Type 0} → (B → Bool) → A ⊎ B → Bool
+good_if_left _ (inl _) = true
+good_if_left is_good (inr b) = is_good b
+
+mod _ {setting : Setting} {A B C D : Type 0} {Q : A → B → Type 0} {Q' : C → D → Type 0} {t : Code A}
+    {s : Code B} {f : A → Code C} {g : B → Code D} where
+  -- The source goes on to fault after a bad result.
+  pub guarded_then_plain : {is_good : B → Bool}
+      → Guarded setting is_good Q t s
+      → ((a : A) (b : B) → Q a b → Refines setting Q' (f a) (g b))
+      → ((b : B) → is_good b ≡ false → (u : Code C) → Refines setting Q' u (g b))
+      → Refines setting Q' (t >>= f) (s >>= g)
+  guarded_then_plain {is_good} first good bad = record {
+    Related = R;
+    start = inl (t, s, first.out.start, refl, refl);
+    matches = matches;
+  }
+    where
+      R : Code C → Code D → Type 0
+      R u v =
+          ((t : Code A) × (s : Code B) × first.out.Related t (s >>= guard is_good)
+            × (u ≡ (t >>= f))
+            × (v ≡ (s >>= g)))
+          ⊎ (((a : A) × (b : B) × (q : Q a b) × (good a b q).Related u v)
+              ⊎ ((b : B) × (p : is_good b ≡ false) × (w : Code C) × (bad b p w).Related u v))
+
+      if_good : (a : A) (b : B) (q : Q a b) (u : Code C) (v : Code D)
+          → (good a b q).Related u v
+          → Matches setting Q' R (root u) (root v)
+      if_good a b q u v r =
+          matches_weaken (λ _ _ it. it) (λ _ _ it. inr (inl (a, b, q, it)))
+            ((good a b q).matches u v r)
+
+      if_bad : (b : B) (p : is_good b ≡ false) (w u : Code C) (v : Code D)
+          → (bad b p w).Related u v
+          → Matches setting Q' R (root u) (root v)
+      if_bad b p w u v r =
+          matches_weaken (λ _ _ it. it) (λ _ _ it. inr (inr (b, p, w, it)))
+            ((bad b p w).matches u v r)
+
+      matches : (u : Code C) (v : Code D) → R u v → Matches setting Q' R (root u) (root v)
+      matches u v (inl (t, s, r, p, q)) =
+          matches_at (ap root p ∙ root-bind t f) (ap root q ∙ root-bind s g) (
+            unguard is_good f g (λ a b q. if_good a b q _ _ (good a b q).start)
+              (λ b p n.
+                matches_at (sym (root-node n)) refl
+                  (if_bad b p (node n) _ _ (bad b p (node n)).start))
+              (λ t s r. inl (t, s, r, refl, refl)) (first.out.matches _ _ r) (root s)
+              (was is_good s refl))
+      matches u v (inr (inl (a, b, q, r))) = if_good a b q u v r
+      matches u v (inr (inr (b, p, w, r))) = if_bad b p w u v r
+
+mod _ {setting : Setting} {A B C D : Type 0} {Q : A → B → Type 0} {Q' : C → D → Type 0} {t : Code A}
+    {s : Code B} {f : A → Code C} {g : B → Code D} {later : D → Bool} where
+  pub guarded_bind : {is_good : B → Bool}
+      → Guarded setting is_good Q t s
+      → ((a : A) (b : B) → Q a b → Guarded setting later Q' (f a) (g b))
+      → ((b : B) → is_good b ≡ false → (u : Code C) → Guarded setting later Q' u (g b))
+      → Guarded setting later Q' (t >>= f) (s >>= g)
+  guarded_bind first good bad = record {
+    out =
+        source_is (bind_assoc s g (guard later))
+          (guarded_then_plain first (λ a b q. (good a b q).out) λ b p u. (bad b p u).out);
+  }
+
+  pub plain_then_guarded :
+      Refines setting Q t s
+      → ((a : A) (b : B) → Q a b → Guarded setting later Q' (f a) (g b))
+      → Guarded setting later Q' (t >>= f) (s >>= g)
+  plain_then_guarded first next = record {
+    out = source_is (bind_assoc s g (guard later)) (refines_bind first λ a b q. (next a b q).out);
+  }
+
+pub reserving-bind : {A B : Type 0} (needed : Bool) (room : Room) (t : Code A) (next : A → Code B)
+    → (reserving needed room t >>= next) ≡ reserving needed room (t >>= next)
+reserving-bind true _ _ next = node-bind _ next
+reserving-bind false _ _ _ = refl
+
+mod _ {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} {is_good : B → Bool} where
+  pub guarded_at : {t t' : Code A} {s s' : Code B}
+      → t ≡ t'
+      → s ≡ s'
+      → Guarded setting is_good Q t' s'
+      → Guarded setting is_good Q t s
+  guarded_at p q h = record { out = target_is p (source_is (λ i. q i >>= guard is_good) h.out) }
+
+  pub guarded_pure : (a : A) (b : B) → Q a b → Guarded setting is_good Q (pure a) (pure b)
+  guarded_pure a b q = record {
+    out =
+        source_is (pure-bind b (guard is_good))
+          (elim (is_good b) as (λ it. Refines setting Q (pure a) (cond it (pure b) (node fault))) [
+            | true ↦ refines_pure a b q
+            | false ↦ refines_fault
+          ]);
+  }
+
+  pub guarded_bad : {t : Code A} (b : B) → is_good b ≡ false → Guarded setting is_good Q t (pure b)
+  guarded_bad b p = record {
+    out =
+        source_is (pure-bind b (guard is_good) ∙ λ i. cond (p i) (pure b) (node fault))
+          refines_fault;
+  }
+
+  pub guarded_fault : {t : Code A} → Guarded setting is_good Q t (node fault)
+  guarded_fault = record { out = source_is (fault-bind (guard is_good)) refines_fault }
+
+  pub guarded_plain :
+      {t : Code A} {s : Code B} → Refines setting Q t s → Guarded setting is_good Q t s
+  guarded_plain {t} {s} h =
+      guarded_at (sym (bind-pure t)) (sym (bind-pure s)) (plain_then_guarded h guarded_pure)
+
+  pub guarded_iterate :
+      {C D : Type 0} {Again : C → D → Type 0} (f : C → Code (C ⊎ A)) (g : D → Code (D ⊎ B))
+      → ((c : C) (d : D)
+          → Again c d
+          → Guarded setting (good_if_left is_good) (Either Again Q) (f c) (g d))
+      → (c : C) (d : D) → Again c d
+      → Guarded setting is_good Q (iterate f c) (iterate g d)
+  guarded_iterate {D} f g body c d q = record {
+    out =
+        source_is
+          (iterate-bind g (guard is_good) d ∙ λ i.
+            iterate (λ it. g it >>= λ result. same result i) d)
+          (refines_iterate f _ (λ c d q. (body c d q).out) c d q);
+  }
+    where
+      same : (result : D ⊎ B)
+          → finishing g (guard is_good) result ≡ guard (good_if_left is_good) result
+      same (inl _) = refl
+      same (inr b) =
+          elim (is_good b)
+            as (λ it.
+              Path (Code (D ⊎ B)) (cond it (pure b) (node fault) >>= λ c. pure (inr c))
+                (cond it (pure (inr b)) (node fault))) [
+                  | true ↦ pure-bind b _
+                  | false ↦ fault-bind _
+                ]

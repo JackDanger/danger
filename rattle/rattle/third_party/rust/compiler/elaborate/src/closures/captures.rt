@@ -1,0 +1,494 @@
+// Modified by Anthropic, 2026-12-14
+
+//! What a closure captures, read off what its draft does with each outer variable.
+//!
+//! It captures only the parts that it uses.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Ends use Holds, place_end, ty_end };
+ghost {
+  from Rattle.elaborate.specs.Internal.Typing use
+    Extends, Fits, HasCapture, HasTrait, HasTy, captures_terms
+};
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::Error;
+use crate::context::Context;
+use crate::draft::{Captured, Draft};
+use crate::place::{Origin, Part, Path, Place, Places, Step, Use};
+use crate::walk::Need;
+use base::{ItemId, Name, SmallVec, Span};
+use limits::TUPLE_WIDTH;
+use types::{Access, FullName, Head, LangItem, Lifetime, Ty};
+use walk::Preorder;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    Value,
+    Borrow(Access),
+    /// A new pointer to what a `&mut` points to.
+    Reborrow(Access),
+}
+
+#[derive(Drop)]
+pub(crate) struct Capture {
+    pub(crate) of: Captured,
+    /// That of the variable.
+    pub(crate) ty: Ty,
+    /// From the variable to the part that is captured.
+    pub(crate) path: Path,
+    /// That part, in the closure's draft.
+    pub(crate) inside: Place,
+    pub(crate) mode: Mode,
+}
+
+#[derive(Drop)]
+pub(crate) struct Captures {
+    /// The nodes of its type, with the captures of each closure in it.
+    pub(crate) size: u32,
+    pub(crate) closure: Ty,
+    pub(crate) path: FullName,
+    pub(crate) body: Span,
+    /// The first of `Fn`, `FnMut` and `FnOnce` that it implements.
+    pub(crate) kind: LangItem,
+    /// Whether they are an `async` block's, which is never called.
+    pub(crate) is_async: bool,
+    /// The body of the `async` closure whose future this is.
+    pub(crate) made_at: Option<Span>,
+    /// Whether it binds no lifetime in its signature's inferred parts, which may be an outer closure's.
+    pub(crate) stops_at_unknowns: bool,
+    pub(crate) is_name: bool,
+    /// Whether it is `FnOnce` because it is `async`.
+    pub(crate) lends: bool,
+    pub(crate) fields: Vec<(Name, Ty)>,
+    /// Where the variable of each field is declared.
+    pub(crate) variables: SmallVec<Span>,
+}
+
+impl Captures {
+    pub fn types(&self) -> SmallVec<Ty>
+        ensures typed { All (λ ty. ty_end ty ≤ captures_terms self.now) result }
+    {
+        let mut types = SmallVec::new();
+        for (_, ty) in &self.fields {
+            types.push(*ty);
+        }
+        types
+    }
+
+    pub fn allows(&self, call_trait: LangItem) -> bool {
+        need_of_kind(self.kind) <= need_of_kind(call_trait)
+    }
+}
+
+pub(crate) fn variables_of(captures: &[Capture]) -> SmallVec<Span> {
+    let mut variables = SmallVec::new();
+    for capture in captures {
+        variables.push(capture.of.local.name);
+    }
+    variables
+}
+
+/// For a closure that has just been found to lack a trait.
+#[cold]
+pub(crate) fn report_unfit(cx: &mut Context<'_>, span: Span, trait_id: ItemId, closure: u32)
+    requires known { HasTrait cx.old.types trait_id }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let error = match cx.types.captures(closure) {
+        Some(it) => why_unfit(
+            it,
+            trait_id,
+            cx.types.item(trait_id).lang(),
+            cx.unfit_capture,
+        ),
+        None => Error::Internal(crate::Flaw::UndraftedClosure),
+    };
+    cx.report(span, error);
+}
+
+fn why_unfit(it: &Captures, trait_id: ItemId, lang: Option<LangItem>, capture: usize) -> Error {
+    match (
+        lang,
+        it.variables.as_slice().get(capture),
+        it.fields.get(capture),
+    ) {
+        (Some(LangItem::Fn | LangItem::FnMut), _, _) if it.lends => Error::AsyncClosureLends,
+        (Some(LangItem::Fn), _, _) if it.kind == LangItem::FnMut => Error::ClosureChanges,
+        (Some(LangItem::Fn | LangItem::FnMut), _, _) => Error::ClosureMoves,
+        (Some(_), Some(&variable), Some(field)) => Error::UnfitCapture {
+            trait_id,
+            variable,
+            ty: field.1,
+        },
+        _ => Error::Unimplemented(trait_id, it.closure),
+    }
+}
+
+pub(crate) fn need_of_kind(kind: LangItem) -> Need {
+    match kind {
+        LangItem::Fn => Need::Read,
+        LangItem::FnMut => Need::Write,
+        _ => Need::Move,
+    }
+}
+
+/// Whether a closure's parameters may have a lifetime that some binder binds.
+pub(crate) fn takes_bound_lifetime(cx: &Context<'_>, closure: Ty) -> bool
+    requires known { HasTy cx.now.types closure }
+{
+    let signature = cx.types.child(closure, 0);
+    if cx.types.is_too_large(signature) {
+        return true;
+    }
+    for index in 1..cx.types.children(signature).len() {
+        if has_bound_lifetime(cx, cx.types.child(signature, index)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_bound_lifetime(cx: &Context<'_>, ty: Ty) -> bool
+    requires known { HasTy cx.now.types ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        if is_any_bound(cx.types.lifetimes(part)) {
+            return true;
+        }
+        walk.enter(cx.types.children(part));
+    }
+    false
+}
+
+fn is_any_bound(lifetimes: &[Lifetime]) -> bool {
+    for lifetime in lifetimes {
+        if matches!(*lifetime, Lifetime::HigherRanked { .. }) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn kind_for(need: Need) -> LangItem {
+    match need {
+        Need::Read => LangItem::Fn,
+        Need::Write => LangItem::FnMut,
+        Need::Move => LangItem::FnOnce,
+    }
+}
+
+/// The most that is done with a place or anything reached from it.
+pub(crate) fn usage(cx: &Context<'_>, places: &Places, place: Place) -> Need
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let (mut most, mut next) = (Need::Read, Some(place));
+    while let Some(part) = next {
+        let counts = part == place || !is_shared_pointee(cx, places, part);
+        if counts && (places.is(part, Use::Moved) || places.is(part, Use::Unpacked)) {
+            return Need::Move;
+        }
+        if counts && (places.is(part, Use::Lent) || places.is(part, Use::Written)) {
+            most = Need::Write;
+        }
+        next = places.next_within(place, part, counts);
+    }
+    most
+}
+
+fn is_shared_pointee(cx: &Context<'_>, places: &Places, place: Place) -> bool
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    matches!(places.origin(place), Origin::Inside(pointer, Step::Deref) if !cx.is_exclusive(places.ty(pointer)))
+}
+
+/// Those of a closure's draft, and the most that it needs of any.
+pub(crate) fn find_captures(
+    cx: &mut Context<'_>,
+    draft: &Draft,
+    is_move: bool,
+    takes_arguments: bool,
+) -> (Need, Vec<Capture>)
+    requires known { Fits cx.old.types draft.now }
+    ensures has { bound result.1 (λ it. place_end it.inside) ≤ draft.now.places }
+    ensures typed {
+        Extends cx.old.types cx.new.types × All (HasCapture cx.new.types) result.1
+    }
+{
+    let (places, mut need, mut found) = (draft.places(), Need::Read, Vec::new());
+    for &it in draft.captured() {
+        need = need.max(usage(cx, places, it.place));
+        let is_taken = is_move || (takes_arguments && is_argument(it));
+        collect_captures(cx, places, it, is_taken, &mut found);
+    }
+    (need, found)
+}
+
+/// In an `async` closure's future, only the closure's arguments have no name.
+pub(crate) fn is_argument(it: Captured) -> bool {
+    it.local.name.len() == 0
+}
+
+/// Adds the smallest parts of a variable that cover what the closure does with it.
+fn collect_captures(
+    cx: &mut Context<'_>,
+    places: &Places,
+    of: Captured,
+    is_move: bool,
+    found: &mut Vec<Capture>,
+)
+    requires places { Holds places.now of.place }
+    requires found { bound found.old (λ it. place_end it.inside) ≤ places.now.count }
+    requires known {
+        (places.now.terms ≤ cx.old.types.terms) × All (HasCapture cx.old.types) found.old
+    }
+    ensures has { bound found.new (λ it. place_end it.inside) ≤ places.now.count }
+    ensures typed {
+        Extends cx.old.types cx.new.types × All (HasCapture cx.new.types) found.new
+    }
+{
+    // Each part waits with the length of the path to its parent.
+    let (mut place, mut path, mut waiting) = (of.place, Vec::new(), Preorder::empty());
+    loop {
+        let is_needed = is_reached(places, place);
+        if is_needed && !places.is_used(place) && can_capture_parts(cx, places, place, is_move) {
+            waiting.enter_with(&parts_in_order(cx, places, place), path.len());
+        } else if is_needed {
+            let mode = match mode_for(cx, places, place, is_move) {
+                Mode::Borrow(Access::Unique) if stays_behind_pin(cx, places, place) => Mode::Borrow(
+                    Access::Pinned,
+                ),
+                mode => mode,
+            };
+            found.push(Capture {
+                of,
+                ty: places.ty(of.place),
+                path: path.to_vec(),
+                inside: place,
+                mode,
+            });
+        }
+
+        let Some(((part, inside), depth)) = waiting.next() else {
+            return;
+        };
+        path.truncate(depth);
+        path.push((part, places.ty(inside)));
+        place = inside;
+    }
+}
+
+fn mode_for(cx: &Context<'_>, places: &Places, place: Place, is_move: bool) -> Mode
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let is_wide = matches!(
+        cx.lang_of(places.ty(place)),
+        Some(LangItem::MutSlice | LangItem::MutDyn | LangItem::PinDyn)
+    );
+    let is_shared = cx.access(places.ty(place)) == Some(Access::Shared)
+        || matches!(
+            cx.lang_of(places.ty(place)),
+            Some(LangItem::RefSlice | LangItem::RefStr | LangItem::RefDyn)
+        );
+    let goes_through = !is_move && is_wide && !places.is_used(place);
+
+    // A variable with no `mut` can't be lent, even if the closure writes only behind it.
+    let is_fixed_pointer = (is_wide || cx.access(places.ty(place)) == Some(Access::Unique))
+        && matches!(places.origin(place), Origin::Variable(local) if !local.is_mutable)
+        && !places.is_changed(place);
+    match usage(cx, places, place) {
+        // A copy of a shared reference is a borrow of what it points to.
+        Need::Read if is_shared && !places.is(place, Use::Shared) => Mode::Value,
+        Need::Read if goes_through => Mode::Reborrow(Access::Shared),
+        Need::Read if !is_move => Mode::Borrow(Access::Shared),
+        Need::Write if goes_through || (!is_move && is_fixed_pointer) => Mode::Reborrow(
+            Access::Unique,
+        ),
+        Need::Write if !is_move => Mode::Borrow(Access::Unique),
+        _ => Mode::Value,
+    }
+}
+
+/// A `&mut` can't be taken of such a value.
+fn stays_behind_pin(cx: &mut Context<'_>, places: &Places, place: Place) -> bool
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.old.types.terms }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    matches!(
+        places.origin(place),
+        Origin::Inside(pointer, Step::Deref) if cx.access(places.ty(pointer)) == Some(Access::Pinned)
+    ) && cx.witness(LangItem::Unpin, places.ty(place)).is_none()
+}
+
+/// What a clause calls a capture: `s-part` for `s.part`. Only all of a variable, or a reborrow of it, has the
+/// variable's own name.
+pub(crate) fn name_for(
+    cx: &Context<'_>,
+    variable: &str,
+    ty: Ty,
+    path: &[(Part, Ty)],
+) -> Option<Name>
+    requires known { HasTy cx.now.types ty × All (λ it. HasTy cx.now.types it.1) path.now }
+{
+    let (mut name, mut whole, mut follows_deref) = (or_unnamed(variable), ty, false);
+    // How many of a long tuple's fields come before the inner tuple that the path has reached.
+    let mut earlier: u32 = 0;
+    for &(step, part) in path {
+        match step {
+            Part::Field { index, .. }
+                if index as usize == TUPLE_WIDTH && cx.types.rest_of_tuple(whole).is_some() => {
+                earlier = earlier.saturating_add(index)
+            }
+            Part::Field { variant, index } => {
+                add_field(cx, &mut name, whole, variant, index.saturating_add(earlier))?;
+                earlier = 0;
+            }
+            Part::Deref if !follows_deref => {}
+            Part::Deref => name.push_str("-inner"),
+        }
+        follows_deref = matches!(step, Part::Deref);
+        whole = part;
+    }
+    if earlier > 0 {
+        name.push_str(&format!("-from-{earlier}"));
+    }
+    Some(Name::from_string(name))
+}
+
+/// Only a closure that nobody wrote captures a variable with no name.
+fn or_unnamed(variable: &str) -> String {
+    String::from(if variable.is_empty() {
+        "this-capture"
+    } else {
+        variable
+    })
+}
+
+fn add_field(
+    cx: &Context<'_>,
+    suffix: &mut String,
+    whole: Ty,
+    variant: u32,
+    index: u32,
+) -> Option<()>
+    requires known { HasTy cx.now.types whole }
+{
+    let Head::Named(id) = cx.types.head(whole) else {
+        suffix.push_str(&format!("-{index}"));
+        return Some(());
+    };
+
+    let definition = cx.types.definition(id);
+    let variant = definition.variants().get(variant as usize)?;
+    if definition.is_enum() {
+        suffix.push_str("-");
+        suffix.push_str(variant.name());
+    }
+    suffix.push_str("-");
+    suffix.push_str(variant.fields().get(index as usize)?.name());
+    Some(())
+}
+
+fn is_reached(places: &Places, place: Place) -> bool
+    requires { Holds places.now place }
+{
+    let mut next = Some(place);
+    while let Some(part) = next {
+        if places.is_used(part) {
+            return true;
+        }
+        next = places.next_within(place, part, true);
+    }
+    false
+}
+
+/// Whether all that a `move` closure would capture of a place is `Copy`.
+fn captures_only_copies(cx: &mut Context<'_>, places: &Places, place: Place) -> bool
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.old.types.terms }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let (mut moved, mut next) = (None, Some(place));
+    while let Some(part) = next {
+        let is_field = matches!(
+            places.step(part),
+            Some(Step::Field(_) | Step::Payload { .. })
+        );
+        let is_needed = is_reached(places, part);
+        if is_needed && part != place && !is_field {
+            return false;
+        }
+        let enters = is_needed && !cx.is_copy(places.ty(part));
+        if enters && places.is_used(part) {
+            // From here on, only what is within this part is visited.
+            moved = Some(part);
+        }
+        next = places.next_within(moved.unwrap_or(place), part, enters);
+    }
+    moved.is_none()
+}
+
+fn can_capture_parts(cx: &mut Context<'_>, places: &Places, whole: Place, is_move: bool) -> bool
+    requires whole { Holds places.now whole }
+    requires known { places.now.terms ≤ cx.old.types.terms }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    // A reference in a shared value may outlast it, but a closure's proof may need the value's invariant.
+    if let Origin::Inside(pointer, Step::Deref) = places.origin(whole)
+        && cx.access(places.ty(pointer)) == Some(Access::Shared)
+    {
+        return false;
+    }
+    for &part in places.children(whole).as_slice() {
+        let is_separable = match places.step(part) {
+            Some(Step::Field(_)) => {
+                // Just the field would be captured, but what is beside it couldn't then be dropped.
+                let is_refused = is_move
+                    && cx.has_hidden_fields(places.ty(whole))
+                    && !captures_only_copies(cx, places, part);
+                if is_refused
+                    && let Origin::Variable(local) = places.origin(places.root(whole))
+                {
+                    cx.report(local.span, Error::MoveBesideHiddenFields);
+                }
+                !is_refused
+            }
+            Some(Step::Payload { .. }) => !is_move || captures_only_copies(cx, places, part),
+            Some(Step::Deref) => !is_move && cx.access(places.ty(whole)).is_some(),
+            _ => false,
+        };
+        if !is_separable && is_reached(places, part) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parts_in_order(cx: &mut Context<'_>, places: &Places, whole: Place) -> Vec<(Part, Place)>
+    requires whole { Holds places.now whole }
+    requires known { places.now.terms ≤ cx.old.types.terms }
+    ensures has { bound result (λ it. place_end it.1) ≤ places.now.count }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let ty = places.ty(whole);
+    if let Some(pointee) = places.find(whole, Step::Deref) {
+        return vec![(Part::Deref, pointee)];
+    }
+    let mut parts = Vec::new();
+    for &(index, _) in cx.drop_order(ty, 0).as_slice() {
+        let step = if cx.is_dropped_whole(ty) {
+            Step::Payload { variant: 0, index }
+        } else {
+            Step::Field(index)
+        };
+        if let Some(part) = places.find(whole, step) {
+            parts.push((Part::Field { variant: 0, index }, part));
+        }
+    }
+    parts
+}

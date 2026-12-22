@@ -1,0 +1,779 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+// Modified by Jack Danger for Danger, 2026
+
+//! Items.
+
+ghost { from Rattle.syntax.specs.Input use size };
+ghost { from Rattle.syntax.specs.Internal.Cursor use position };
+ghost {
+  from Rattle.syntax.specs.Internal.ItemTasks use
+    CanStart, KeepsNested, Lists, Opens, Recovers, gap_before, rule_of
+};
+ghost {
+  from Rattle.syntax.specs.Internal.Productions use
+    attribute, attribute_list, attribute_name, attributes, const_item, declaration,
+    enum_item, extern_crate, extern_item, file, function, ghost_item, ghost_use, impl_item,
+    impl_types, import, imports_up_to, item, item_list, item_list_end, item_or_broken, items_up_to,
+    modifiers, module_item, plain_function, shared_item, skip_head, skip_item, skip_to_item,
+    static_item, struct_item, trait_item, type_alias, typed_value, use_item, visibility
+};
+ghost {
+  from Rattle.syntax.specs.Internal.State use
+    Begins, Continues, IsMark, Nests, Parses, passes, rounds
+};
+ghost { from Rattle.syntax.specs.Internal.Tasks use rank };
+ghost {
+  from Rattle.syntax.specs.Internal.Tests use
+    at_asm, at_extern_crate, at_ghost_use, at_global_import, at_item, at_macro_item,
+    at_modifier_word, at_restriction, at_shared
+};
+
+use crate::error::Error;
+use crate::form::Form;
+use crate::lexer::Lexer;
+use crate::operator::RANGE;
+use crate::parser::danger::{at_danger_global, at_danger_item, at_level_word, danger_item};
+use crate::parser::fields::{fields, variant_list};
+use crate::parser::hints::{at_hinted_call, at_tool};
+use crate::parser::macros::{at_macro_rules, macro_item, macro_rules};
+use crate::parser::signatures::{
+    clause_list, generic_list, optional_bounds, parameter_list, where_clause,
+};
+use crate::parser::tasks::Task;
+use crate::parser::types::{IN_VALUE, at_plain_path, name};
+use crate::parser::{Mark, Parser};
+use crate::pending::Pending;
+use crate::token::TokenKind::{self, *};
+use limits::MAX_FILE_BYTES;
+
+/// What is left to do for the items that have started. Their parts, such as types, go through
+/// `Parser::run` instead.
+#[derive(Drop)]
+pub(crate) enum ItemTask<'src> {
+    Item,
+    Items(TokenKind, u32, bool),
+    ListEnd,
+    Close(Mark, Form),
+    /// The start of an item, to go back to if it has failed.
+    Recover(Mark, Lexer<'src>),
+}
+
+pub(super) fn file(parser: &mut Parser<'_>)
+    ensures { Parses file parser.old parser.new }
+{
+    let start = parser.mark();
+    run(parser, ItemTask::Items(End, MAX_FILE_BYTES, false));
+    parser.close(start, Form::List);
+}
+
+pub(super) fn one_item(parser: &mut Parser<'_>)
+    requires { size parser.old.tokens.rest ≤ size parser.old.tokens.input }
+    ensures { Parses item parser.old parser.new }
+{
+    run(parser, ItemTask::Item);
+}
+
+fn run<'src>(parser: &mut Parser<'src>, first: ItemTask<'src>)
+    requires { CanStart first parser.old }
+    ensures { Parses (rule_of first) parser.old parser.new }
+{
+    let mut tasks = Pending::new();
+    tasks.push(first);
+    while let Some(task) = tasks.pop() {
+        match task {
+            ItemTask::Item => item(parser, &mut tasks, false),
+            ItemTask::Items(closer, limit, in_c) => items(parser, &mut tasks, closer, limit, in_c),
+            ItemTask::ListEnd => item_list_end(parser),
+            ItemTask::Close(start, form) => parser.close(start, form),
+            ItemTask::Recover(start, checkpoint) => recover(parser, start, checkpoint),
+        }
+    }
+}
+
+fn items<'src>(
+    parser: &mut Parser<'src>,
+    tasks: &mut Pending<ItemTask<'src>>,
+    closer: TokenKind,
+    limit: u32,
+    in_c: bool,
+)
+    ensures plans {
+        Lists (items_up_to limit closer) limit parser.old tasks.old parser.new tasks.new
+    }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    if parser.allows(limit) && !parser.at_list_end(closer) {
+        tasks.push(ItemTask::Items(closer, limit - 1, in_c));
+        item_or_broken(parser, tasks, in_c);
+    }
+}
+
+fn item_list<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>, in_c: bool)
+    ensures plans { Opens item_list 3 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    let start = parser.mark();
+    parser.expect(OpenBrace);
+    tasks.push(ItemTask::Close(start, Form::List));
+    tasks.push(ItemTask::ListEnd);
+    tasks.push(ItemTask::Items(CloseBrace, MAX_FILE_BYTES, in_c));
+}
+
+/// A missing `}` is one more broken item. Failing would have the list parsed again.
+fn item_list_end(parser: &mut Parser<'_>)
+    ensures { Parses item_list_end parser.old parser.new }
+{
+    let start = parser.mark();
+    if !parser.eat(CloseBrace) {
+        parser.report(Error::Expected(CloseBrace));
+        parser.close(start, Form::Broken);
+    }
+}
+
+fn item_or_broken<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>, in_c: bool)
+    ensures plans { Opens item_or_broken 6 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    if parser.failure.is_none() {
+        tasks.push(ItemTask::Recover(parser.mark(), parser.tokens.checkpoint()));
+    }
+    item(parser, tasks, in_c);
+}
+
+/// After an error, this goes back to the item's start and skips it.
+fn recover<'src>(parser: &mut Parser<'src>, start: Mark, checkpoint: Lexer<'src>)
+    requires mark { IsMark start parser.old }
+    requires text { checkpoint.input ≡ parser.old.tokens.input }
+    requires place { start.position ≡ position checkpoint }
+    ensures parses { Recovers start.stack_len checkpoint.rest parser.old parser.new }
+    ensures order { Nests (gap_before start.stack_len checkpoint) parser.old parser.new }
+{
+    if let Some(error) = parser.failure {
+        parser.errors.push(error);
+        parser.failure = None;
+        parser.tokens = checkpoint;
+        parser.discard(start);
+        skip_item(parser, parser.unread);
+        parser.close(start, Form::Broken);
+    }
+}
+
+/// Skips a stray `}`. Otherwise it skips past the broken item's `;` or `{`, to the first item that
+/// isn't before the error.
+fn skip_item(parser: &mut Parser<'_>, unread: usize)
+    ensures { Parses (skip_item unread) parser.old parser.new }
+{
+    if !parser.eat(CloseBrace) {
+        skip_head(parser);
+        skip_to_item(parser, unread);
+    }
+}
+
+fn skip_head(parser: &mut Parser<'_>)
+    ensures { Parses skip_head parser.old parser.new }
+{
+    for _ in 0..MAX_FILE_BYTES {
+        if parser.at_list_end(CloseBrace) || parser.at(Semicolon) || parser.at(OpenBrace) {
+            return;
+        }
+        parser.skip();
+    }
+    parser.fail(Error::TooLong);
+}
+
+/// It doesn't stop before the error, so no text is parsed twice.
+fn skip_to_item(parser: &mut Parser<'_>, unread: usize)
+    ensures { Parses (skip_to_item unread) parser.old parser.new }
+{
+    for _ in 0..MAX_FILE_BYTES {
+        if parser.tokens.unread() <= unread && (parser.at_list_end(CloseBrace) || at_item(parser)) {
+            return;
+        }
+        parser.skip_group();
+    }
+    parser.fail(Error::TooLong);
+}
+
+pub(super) fn at_item(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_item parser.now }
+{
+    parser.at(Pound)
+        || parser.at(Pub)
+        || (parser.at(Async) && (parser.second_is(Fn) || parser.second_is(Unsafe)))
+        || (parser.at(Const) && !super::blocks::at_const_block(parser))
+        || parser.at(Final)
+        || (parser.at(Unsafe) && !parser.second_is(OpenBrace) && !parser.second_is(OpenBlock))
+        || parser.at(Fn)
+        || parser.at(Struct)
+        || parser.at(Enum)
+        || parser.at(Trait)
+        || parser.at(Impl)
+        || parser.at(TypeKeyword)
+        || parser.at(Static)
+        || parser.at(Mod)
+        || parser.at(Ghost)
+        || parser.at(Use)
+        || parser.at(Extern)
+        || at_macro_rules(parser)
+        || at_asm(parser)
+        || at_shared(parser)
+        || at_danger_global(parser)
+}
+
+#[inline(always)]
+fn at_shared(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_shared parser.now }
+{
+    parser.at_word("shared") && parser.second_is(Identifier)
+}
+
+#[inline(always)]
+fn at_asm(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_asm parser.now }
+{
+    parser.at_word("asm") && parser.second_is(Fn)
+}
+
+fn item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>, in_c: bool)
+    ensures plans { Opens item 5 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    if parser.at(Pound) && parser.second_is(Bang) {
+        return attribute(parser);
+    }
+    if at_macro_item(parser) {
+        return macro_item(parser);
+    }
+    let start = parser.mark();
+    attribute_list(parser);
+    visibility(parser);
+    modifiers(parser);
+    tasks.push(ItemTask::Close(start, Form::Item));
+    declaration(parser, tasks, in_c);
+}
+
+fn at_macro_item(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_macro_item parser.now }
+{
+    (at_plain_path(parser)
+        && !at_modifier_word(parser)
+        && !at_macro_rules(parser)
+        && !at_shared(parser)
+        && !at_danger_item(parser))
+        || (parser.at(Pound) && at_hinted_call(parser))
+}
+
+pub(super) fn attribute_list(parser: &mut Parser<'_>)
+    ensures { Parses attribute_list parser.old parser.new }
+{
+    let start = parser.mark();
+    attributes(parser);
+    parser.close(start, Form::List);
+}
+
+fn attributes(parser: &mut Parser<'_>)
+    ensures { Parses attributes parser.old parser.new }
+{
+    for _ in 0..MAX_FILE_BYTES {
+        if !parser.at(Pound) {
+            return;
+        }
+        attribute(parser);
+    }
+    parser.fail(Error::TooLong);
+}
+
+fn attribute(parser: &mut Parser<'_>)
+    ensures { Parses attribute parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Pound);
+    parser.optional_token(Bang);
+    parser.expect(OpenBracket);
+
+    // The name may be a `$p:path`.
+    parser.eat(OpenPath);
+    attribute_name(parser);
+    parser.eat(CloseFragment);
+    parser.run(Task::Initializer);
+    if parser.at(OpenParen) {
+        parser.run(Task::ExpressionList(CloseParen))
+    } else {
+        parser.absent()
+    }
+    parser.expect(CloseBracket);
+    parser.close(start, Form::Attribute);
+}
+
+fn attribute_name(parser: &mut Parser<'_>)
+    ensures { Parses attribute_name parser.old parser.new }
+{
+    if parser.at(Unsafe) {
+        parser.keep();
+    } else if at_tool(&parser.tokens) {
+        parser.token(Identifier);
+        parser.skip();
+        parser.expect(Identifier);
+    } else {
+        parser.token(Identifier);
+    }
+}
+
+/// The `(` after `pub` may also start a field's tuple type.
+fn at_restriction(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_restriction parser.now }
+{
+    parser.at(OpenParen)
+        && (parser.second_is(In)
+            || (parser.second_is(Crate) || parser.second_is(SelfValue) || parser.second_is(Super))
+                && parser.third_is(CloseParen))
+}
+
+pub(super) fn visibility(parser: &mut Parser<'_>)
+    ensures { Parses visibility parser.old parser.new }
+{
+    let start = parser.mark();
+    if !parser.at(Pub) {
+        return parser.absent();
+    }
+    parser.keep();
+    if !at_restriction(parser) {
+        return;
+    }
+    parser.skip();
+    parser.eat(In);
+    parser.run(Task::Path(IN_VALUE));
+    parser.expect(CloseParen);
+    parser.close(start, Form::Restricted);
+}
+
+fn at_modifier_word(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_modifier_word parser.now }
+{
+    (parser.at_word("safe") && (parser.second_is(Fn) || parser.second_is(Static))) || at_asm(parser)
+}
+
+fn modifiers(parser: &mut Parser<'_>)
+    ensures { Parses modifiers parser.old parser.new }
+{
+    parser.optional_token(Final);
+    if parser.at(Const)
+        && (parser.second_is(Async)
+            || parser.second_is(Unsafe)
+            || parser.second_is(Extern)
+            || parser.second_is(Fn))
+    {
+        parser.keep()
+    } else {
+        parser.absent()
+    }
+    parser.optional_token(Async);
+    parser.optional_token(Unsafe);
+    if at_modifier_word(parser) {
+        parser.token(Identifier)
+    } else {
+        parser.absent()
+    }
+}
+
+fn declaration<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>, in_c: bool)
+    ensures plans { Opens declaration 4 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    if parser.at(Fn) {
+        plain_function(parser, in_c);
+    } else if parser.at(Struct) {
+        struct_item(parser);
+    } else if parser.at(Enum) {
+        enum_item(parser);
+    } else if parser.at(Trait) {
+        trait_item(parser, tasks);
+    } else if parser.at(Impl) {
+        impl_item(parser, tasks);
+    } else if parser.at(TypeKeyword) {
+        type_alias(parser);
+    } else if parser.at(Const) {
+        const_item(parser);
+    } else if parser.at(Static) {
+        static_item(parser);
+    } else if parser.at(Mod) {
+        module_item(parser, tasks);
+    } else if at_ghost_use(parser) {
+        ghost_use(parser);
+    } else if parser.at(Ghost) {
+        ghost_item(parser);
+    } else if parser.at(Use) {
+        use_item(parser);
+    } else if at_extern_crate(parser) {
+        extern_crate(parser);
+    } else if parser.at(Extern) {
+        extern_item(parser, tasks);
+    } else if at_shared(parser) {
+        shared_item(parser);
+    } else if at_danger_item(parser) {
+        danger_item(parser);
+    } else if at_macro_rules(parser) {
+        macro_rules(parser);
+    } else {
+        parser.fail(Error::ExpectedItem);
+    }
+}
+
+fn plain_function(parser: &mut Parser<'_>, in_c: bool)
+    ensures { Parses plain_function parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.absent();
+    function(parser, start, in_c);
+}
+
+/// All that follows the ABI.
+fn function(parser: &mut Parser<'_>, start: Mark, in_c: bool)
+    requires { IsMark start parser.old }
+    ensures { Continues start (function start.stack_len) parser.old parser.new }
+{
+    parser.expect(Fn);
+    parser.token(Identifier);
+    generic_list(parser);
+    let variadic = parameter_list(parser, in_c);
+    parser.run(Task::ResultType);
+    where_clause(parser);
+    clause_list(parser);
+    if variadic {
+        parser.expect(Semicolon);
+        parser.absent()
+    } else if parser.eat(Semicolon) {
+        parser.absent()
+    } else {
+        parser.braced_code()
+    }
+    parser.close(start, Form::Function);
+}
+
+fn struct_item(parser: &mut Parser<'_>)
+    ensures { Parses struct_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Struct);
+    parser.token(Identifier);
+    generic_list(parser);
+    if parser.at(OpenParen) {
+        fields(parser);
+        where_clause(parser);
+        parser.expect(Semicolon);
+        return parser.close(start, Form::TupleStruct);
+    }
+
+    where_clause(parser);
+    if parser.at(OpenBrace) {
+        fields(parser);
+    } else {
+        fields(parser);
+        parser.expect(Semicolon);
+    }
+    parser.close(start, Form::Struct);
+}
+
+fn enum_item(parser: &mut Parser<'_>)
+    ensures { Parses enum_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Enum);
+    parser.token(Identifier);
+    generic_list(parser);
+    where_clause(parser);
+    variant_list(parser);
+    parser.close(start, Form::Enum);
+}
+
+fn trait_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
+    ensures plans { Opens trait_item 4 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    let start = parser.mark();
+    parser.expect(Trait);
+    parser.token(Identifier);
+    generic_list(parser);
+    optional_bounds(parser);
+    where_clause(parser);
+    tasks.push(ItemTask::Close(start, Form::Trait));
+    item_list(parser, tasks, false);
+}
+
+fn impl_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
+    ensures plans { Opens impl_item 4 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    let start = parser.mark();
+    parser.expect(Impl);
+    generic_list(parser);
+    if parser.at(Bang) || parser.at(Question) {
+        parser.keep()
+    } else {
+        parser.absent()
+    }
+    impl_types(parser);
+    if parser.eat(As) {
+        parser.token(Identifier)
+    } else {
+        parser.absent()
+    }
+    where_clause(parser);
+    tasks.push(ItemTask::Close(start, Form::Impl));
+    item_list(parser, tasks, false);
+}
+
+/// `A for B`, or only a type.
+fn impl_types(parser: &mut Parser<'_>)
+    ensures { Parses impl_types parser.old parser.new }
+{
+    if !at_plain_path(parser) {
+        parser.run(Task::Type);
+        return parser.absent();
+    }
+
+    let start = parser.mark();
+    parser.run(Task::TraitPath);
+    if parser.eat(Bang) {
+        parser.group();
+        parser.close(start, Form::MacroType);
+        parser.absent();
+    } else if parser.eat(For) {
+        parser.run(Task::Type);
+    } else {
+        parser.absent();
+    }
+}
+
+fn type_alias(parser: &mut Parser<'_>)
+    ensures { Parses type_alias parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(TypeKeyword);
+    parser.token(Identifier);
+    generic_list(parser);
+    optional_bounds(parser);
+    where_clause(parser);
+    if parser.eat(Eq) {
+        let ty_start = parser.mark();
+        parser.run(Task::Type);
+        if parser.at(Plus) {
+            parser.run(Task::MoreBounds(limits::MAX_FILE_BYTES));
+            parser.close(ty_start, Form::List);
+            parser.close(ty_start, Form::DynType);
+        }
+    } else {
+        parser.absent()
+    }
+    where_clause(parser);
+    parser.expect(Semicolon);
+    parser.close(start, Form::TypeAlias);
+}
+
+fn const_item(parser: &mut Parser<'_>)
+    ensures { Parses const_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Const);
+    typed_value(parser);
+    parser.close(start, Form::Const);
+}
+
+fn shared_item(parser: &mut Parser<'_>)
+    ensures { Parses shared_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.skip();
+    if parser.at(Underscore) {
+        parser.keep();
+    } else {
+        parser.token(Identifier);
+    }
+    parser.expect(Colon);
+    parser.run(Task::Type);
+    if at_level_word(parser) {
+        parser.skip();
+        parser.run(Task::Binary(RANGE, true));
+    } else {
+        parser.absent();
+    }
+    parser.run(Task::Initializer);
+    parser.expect(Semicolon);
+    parser.close(start, Form::Shared);
+}
+
+fn static_item(parser: &mut Parser<'_>)
+    ensures { Parses static_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Static);
+    parser.optional_token(Mut);
+    typed_value(parser);
+    parser.close(start, Form::Static);
+}
+
+pub(super) fn typed_value(parser: &mut Parser<'_>)
+    ensures { Parses typed_value parser.old parser.new }
+{
+    if parser.at(Underscore) {
+        parser.keep();
+    } else {
+        parser.token(Identifier);
+    }
+    parser.expect(Colon);
+    parser.run(Task::Type);
+    parser.run(Task::Initializer);
+    parser.expect(Semicolon);
+}
+
+fn module_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
+    ensures plans { Opens module_item 4 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    let start = parser.mark();
+    parser.expect(Mod);
+    parser.token(Identifier);
+    tasks.push(ItemTask::Close(start, Form::Module));
+    if parser.eat(Semicolon) {
+        parser.absent()
+    } else {
+        item_list(parser, tasks, false)
+    }
+}
+
+fn at_extern_crate(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_extern_crate parser.now }
+{
+    parser.at(Extern) && parser.second_is(Crate)
+}
+
+fn extern_crate(parser: &mut Parser<'_>)
+    ensures { Parses extern_crate parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.skip();
+    parser.skip();
+    name(parser);
+    if !parser.eat(As) {
+        parser.absent()
+    } else if parser.at(Underscore) {
+        parser.keep()
+    } else {
+        parser.token(Identifier)
+    }
+    parser.expect(Semicolon);
+    parser.close(start, Form::ExternCrate);
+}
+
+fn extern_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
+    ensures plans { Opens extern_item 4 parser.old tasks.old parser.new tasks.new }
+    ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
+{
+    let start = parser.mark();
+    parser.expect(Extern);
+    let in_c = parser.at_word("\"C\"");
+    parser.token(Quoted);
+    if parser.at(Fn) {
+        return function(parser, start, false);
+    }
+    tasks.push(ItemTask::Close(start, Form::Extern));
+    item_list(parser, tasks, in_c);
+}
+
+pub(super) fn ghost_item(parser: &mut Parser<'_>)
+    ensures { Parses ghost_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Ghost);
+    parser.token(Identifier);
+    if parser.eat(Colon) {
+        parser.braced_antt()
+    } else {
+        parser.absent()
+    }
+    if parser.eat(Eq) {
+        parser.braced_antt()
+    } else {
+        parser.absent()
+    }
+    parser.expect(Semicolon);
+    parser.close(start, Form::Ghost);
+}
+
+fn at_ghost_use(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_ghost_use parser.now }
+{
+    parser.at(Ghost) && parser.second_is(OpenBrace)
+}
+
+fn ghost_use(parser: &mut Parser<'_>)
+    ensures { Parses ghost_use parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Ghost);
+    parser.braced_antt();
+    parser.expect(Semicolon);
+    parser.close(start, Form::GhostUse);
+}
+
+fn use_item(parser: &mut Parser<'_>)
+    ensures { Parses use_item parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Use);
+    parser.run(Task::Import);
+    parser.expect(Semicolon);
+    parser.close(start, Form::Use);
+}
+
+fn at_global_import(parser: &Parser<'_>) -> bool
+    ensures passes { result ≡ passes at_global_import parser.now }
+    ensures text { result ≡ true → 0 < size parser.now.tokens.rest }
+{
+    parser.at(ColonColon) || (parser.at(OpenPath) && parser.second_is(ColonColon))
+}
+
+pub(super) fn import(parser: &mut Parser<'_>)
+    ensures { Begins import (rank 0) parser.old parser.new }
+{
+    let start = parser.mark();
+    if parser.at(Star) {
+        return parser.keep();
+    }
+    if parser.eat(OpenBrace) {
+        parser.later(&[Task::CloseAfter(CloseBrace, start, Form::ImportGroup)]);
+        return imports(parser, MAX_FILE_BYTES);
+    }
+
+    if at_global_import(parser) {
+        parser.eat(OpenPath);
+        parser.token(ColonColon);
+        parser.eat(CloseFragment);
+        return parser.later(&[Task::Import, Task::Close(start, Form::ImportPath)]);
+    }
+
+    // A `$p:path` closes after its last name.
+    parser.eat(OpenPath);
+    name(parser);
+    parser.eat(CloseFragment);
+    if parser.eat(ColonColon) {
+        parser.later(&[Task::Import, Task::Close(start, Form::ImportPath)]);
+    } else if parser.eat(As) {
+        if parser.at(Underscore) {
+            parser.keep()
+        } else {
+            parser.token(Identifier)
+        }
+        parser.close(start, Form::ImportAs);
+    }
+}
+
+pub(super) fn imports(parser: &mut Parser<'_>, limit: u32)
+    ensures { Begins (imports_up_to limit) (rounds limit 1 parser.old) parser.old parser.new }
+{
+    if parser.allows(limit) && !parser.at_list_end(CloseBrace) {
+        parser.later(&[Task::Import, Task::MoreImports(limit - 1)]);
+    }
+}

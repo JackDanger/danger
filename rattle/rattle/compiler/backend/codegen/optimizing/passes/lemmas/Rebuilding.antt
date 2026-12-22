@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the rebuilt tables grow, and what they mean once they are written out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use FnId, Run
+from Rattle.mid.specs.Graph use Line, end_of, graph, line_of, plain
+from Rattle.mid.specs.Grown use Sized, block_row, no_block
+from Rattle.mid.specs.Shape use InstRuns, TermRuns
+from Rattle.mid.types use Addr, Block-Type as Block, Func, Inst, Operand, Reg-Type as Reg, Term
+from Rattle.mid_func.specs.Fits use code_of_lem, term_rows
+from Rattle.o3_passes.specs.Internal.Addresses use
+    Passes, Plan, Recomputed, SetsPlanned, all_set, as_it_is, calls, computed, computing, ends,
+    first_set, no_more, sets, skips, stays
+from Rattle.o3_passes.specs.Internal.Rebuilding use
+    Adds, Closes, Completes, HasRest, HasRoom, HasStarted, IsFilledTo, IsWrittenTo, Opens, OpensTo,
+    PassesAll, PassesOne, PassesSome, Rewrites, RewritesLines, SameStart, StartsWith, registers_in
+from Rattle.o3_passes.specs.Internal.Surveying use IsSurveyed, lines_in, plan_of
+from Rattle.o3_passes.specs.Lemmas.Surveying use
+    parameters_are_unplanned, read_are_unplanned, respects
+from Rattle.o3_passes.types use addresses-Rebuilt as Rebuilt, addresses-Written as Written
+from Rattle.simplify.specs.Kept use Good
+from Rattle.simplify.specs.Lemmas.Checking.Carrying use End-low, each-low
+from Rattle.simplify.specs.Lemmas.Editing.Copying use same_rows
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Lines use elem_at
+from RattleLemmas.Proofs.Numbers use below_next
+from native.List use
+    drop, get_elem?, get_or, get_or-append, get_or-append_right, length, length-append, length-take,
+    length-take_of_le, take-length
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+mod _ {A : Type 0} where
+  starts_with_front : (table front back : List A)
+      → StartsWith table (front ++ back)
+      → StartsWith table front × StartsWith (drop (length front) table) back
+  starts_with_front _ [] _ starts = (refl, starts)
+  starts_with_front [] (_ ∷ _) _ never = absurd (cc only never)
+  starts_with_front (_ ∷ table) (_ ∷ front) back starts =
+      let rest = starts_with_front table front back (cc only starts) in
+      (ap₂ ◌∷◌ (cc only starts) rest.0, rest.1)
+
+  rows_of_back : (table front back : List A) (run : Run)
+      → StartsWith table (front ++ back)
+      → run.first ≡ length front
+      → run.len ≡ length back
+      → rows table run ≡ back
+  rows_of_back table front back _ starts first len =
+      rw (first, len) (starts_with_front table front back starts).1
+
+  starts_longer :
+      (table more items : List A) → StartsWith table items → StartsWith (table ++ more) items
+  starts_longer _ _ [] _ = refl
+  starts_longer [] _ (_ ∷ _) never = absurd (cc only never)
+  starts_longer (_ ∷ table) more (_ ∷ items) starts =
+      ap₂ ◌∷◌ (cc only starts) (starts_longer table more items (cc only starts))
+
+  starts_trans : (table middle items : List A)
+      → StartsWith table middle
+      → StartsWith middle items
+      → StartsWith table items
+  starts_trans _ _ [] _ _ = refl
+  starts_trans _ [] (_ ∷ _) _ never = absurd (cc only never)
+  starts_trans [] (_ ∷ _) (_ ∷ _) never _ = absurd (cc only never)
+  starts_trans (_ ∷ table) (_ ∷ middle) (_ ∷ items) one two =
+      ap₂ ◌∷◌ (cc only (one, two)) (starts_trans table middle items (cc only one) (cc only two))
+
+-- ## Growing
+
+pub adds_nothing : (it : Rebuilt) → Adds it it [] []
+adds_nothing _ = record {
+  instructions = sym (append-nil _);
+  operands = sym (append-nil _);
+  registers = omega;
+  blocks = refl;
+}
+
+adds_both : {first second third : Rebuilt} {added more : List Inst} {passed others : List Operand}
+    → Adds first second added passed
+    → Adds second third more others
+    → Adds first third (added ++ more) (passed ++ others)
+adds_both one two = record {
+  instructions = two.instructions ∙ rw (one.instructions, append_assoc);
+  operands = two.operands ∙ rw (one.operands, append_assoc);
+  registers = omega only (one.registers, two.registers);
+  blocks = two.blocks ∙ one.blocks;
+}
+
+completes_earlier :
+    {source whole : Func} {old new : Rebuilt} {added : List Inst} {passed : List Operand}
+    → Adds old new added passed
+    → Completes source new whole
+    → Completes source old whole
+completes_earlier {whole} {added} {passed} adds completes = record {
+  instructions =
+      (starts_with_front whole.insts _ added (rw adds.instructions at completes.instructions)).0;
+  operands = (starts_with_front whole.operands _ passed (rw adds.operands at completes.operands)).0;
+  results = completes.results;
+}
+
+-- ## Arguments
+
+passes_from_lower :
+    {plan : Plan} {fresh : ℕ} {old new : List Operand} {lines : List Line} (lower : ℕ)
+    → lower ≤ fresh
+    → Passes plan fresh old lines new
+    → Passes plan lower old lines new
+passes_from_lower _ _ no_more = no_more
+passes_from_lower lower is_lower (as_it_is it more) =
+    as_it_is it (passes_from_lower lower is_lower more)
+passes_from_lower _ is_lower (computed from to address planned is_fresh more) =
+    computed from to address planned (omega only (is_lower, is_fresh)) more
+
+mod _ (written : List Written) where
+  pub passes_nothing : (it : Rebuilt) → PassesSome written [] [] [] it it
+  passes_nothing it = record { added = []; adds = adds_nothing it; passes = λ _ _ _ _ more. more }
+
+  pub passes_same : (argument : Operand) (it : Rebuilt) → PassesOne written argument argument it it
+  passes_same argument it = record {
+    added = [];
+    adds = adds_nothing it;
+    passes = λ _ _ _ _ more. as_it_is argument more;
+  }
+
+  pub passes_address : (from to : Reg) (address : Addr) (old new : Rebuilt)
+      → plan_of written from.id ≡ some address
+      → to.id ≡ registers_in old
+      → registers_in new ≡ registers_in old + 1
+      → Adds old new [ computing to.id address ] []
+      → PassesOne written (Operand.Reg from) (Operand.Reg to) old new
+  passes_address from to address _ _ planned is_next has_grown adds = record {
+    added = _;
+    adds = adds;
+    passes = λ _ _ _ _ more.
+        computed from to address planned omega (passes_from_lower (suc to.id) omega more);
+  }
+
+  -- One more argument is passed, and listed.
+  pub passes_next :
+      {arguments passed : List Operand} (argument new : Operand) {first second third last : Rebuilt}
+      → PassesSome written arguments passed passed first second
+      → PassesOne written argument new second third
+      → Adds third last [] [ new ]
+      → registers_in last ≡ registers_in third
+      → PassesSome written
+          (arguments ++ [ argument ])
+          (passed ++ [ new ])
+          (passed ++ [ new ])
+          first last
+  passes_next {arguments} {passed} argument new before now listed same = record {
+    added = before.added ++ (now.added ++ []);
+    adds = adds_both before.adds (adds_both now.adds listed);
+    passes = λ whole later others lines more.
+        rw (append_assoc arguments, append_assoc passed, append-nil now.added, map-append,
+            append_assoc (map (line_of whole) before.added))
+          (before.passes whole _ _ _ (now.passes whole later others lines (rw same at more)));
+  }
+
+  -- ## The entry
+
+  pub opens_nothing : (count : ℕ) (it : Rebuilt) → OpensTo written count 0 it it
+  opens_nothing _ it = record { added = []; adds = adds_nothing it; sets = λ _ _ more. more }
+
+  pub opens_past : {count next : ℕ} {old new : Rebuilt}
+      → plan_of written next ≡ none
+      → OpensTo written count next old new
+      → OpensTo written count (next + 1) old new
+  opens_past {next} unplanned before = record {
+    added = before.added;
+    adds = before.adds;
+    sets = λ whole lines more.
+        let same : next + 1 ≡ suc next = omega in
+        before.sets whole lines (skips unplanned (rw same at more));
+  }
+
+  pub opens_with : {count next : ℕ} {old middle new : Rebuilt} (address : Addr)
+      → plan_of written next ≡ some address
+      → OpensTo written count next old middle
+      → Adds middle new [ computing next address ] []
+      → OpensTo written count (next + 1) old new
+  opens_with {next} address planned before adds = record {
+    added = before.added ++ [ computing next address ];
+    adds = adds_both before.adds adds;
+    sets = λ whole lines more.
+        let same : next + 1 ≡ suc next = omega in
+        rw (map-append, append_assoc (map (line_of whole) before.added))
+          (before.sets whole _ (sets address planned (rw same at more)));
+  }
+
+-- ## Lines
+
+mod _ (source : Func) (written : List Written) where
+  pub rewrites_nothing : (it : Rebuilt) → RewritesLines source written [] it it
+  rewrites_nothing it = record {
+    added = [];
+    operands = [];
+    adds = adds_nothing it;
+    recomputes = λ _ _ _ _ more. more;
+  }
+
+  is_plain : (it : Inst)
+      → ((callee : FnId) (arguments results : Run) → ¬ (it ≡ Inst.Call callee arguments results))
+      → (function : Func) → line_of function it ≡ plain it
+  is_plain (Inst.Call callee arguments results) never _ =
+      absurd (never callee arguments results refl)
+  is_plain _ _ _ = refl
+
+  pub copies_line : (it : Inst) (old new : Rebuilt)
+      → ((callee : FnId) (arguments results : Run) → ¬ (it ≡ Inst.Call callee arguments results))
+      → Adds old new [ it ] []
+      → Rewrites source written it old new
+  copies_line it _ _ is_other adds = record {
+    added = [ it ];
+    operands = [];
+    adds = adds;
+    recomputes = λ whole _ _ _ more.
+        rw (is_plain it is_other source, is_plain it is_other whole) (stays it more);
+  }
+
+  pub rewrites_call : (callee : FnId) (arguments results passed : Run) (old middle new : Rebuilt)
+      → InstRuns source (Inst.Call callee arguments results)
+      → source.nregs ≤ registers_in old
+      → PassesAll written (rows source.operands arguments) passed old middle
+      → Adds middle new [ Inst.Call callee passed results ] []
+      → Rewrites source written (Inst.Call callee arguments results) old new
+  rewrites_call callee arguments results passed old _ _ runs is_new it adds = record {
+    added = it.passes.added ++ [ Inst.Call callee passed results ];
+    operands = it.passed ++ [];
+    adds = adds_both it.passes.adds adds;
+    recomputes = λ whole _ _ completes more.
+        let has_passed =
+          rows_of_back whole.operands old.operands it.passed passed
+            (rw it.passes.adds.operands at (completes_earlier adds completes).operands) it.first
+            it.len in
+        let passes =
+          rw (append-nil, append-nil, append-nil) at (it.passes.passes whole [] [] [] no_more) in
+        rw (map-append, append_assoc (map (line_of whole) it.passes.added), has_passed,
+            same_rows source.results whole.results source.nresults results completes.results
+              runs.1.1)
+          (calls callee.id _ _ (passes_from_lower source.nregs is_new passes) more);
+  }
+
+  pub rewrites_next : {lines more : List Line} {first second third : Rebuilt}
+      → RewritesLines source written lines first second
+      → RewritesLines source written more second third
+      → RewritesLines source written (lines ++ more) first third
+  rewrites_next {lines} before now = record {
+    added = before.added ++ now.added;
+    operands = before.operands ++ now.operands;
+    adds = adds_both before.adds now.adds;
+    recomputes = λ whole later others completes rest.
+        rw (append_assoc lines, map-append, append_assoc (map (line_of whole) before.added))
+          (before.recomputes whole _ _ (completes_earlier now.adds completes)
+            (now.recomputes whole later others completes rest));
+  }
+
+  -- ## Blocks
+
+  -- What comes before a block's own lines.
+  pub record Begins (index : ℕ) (old new : Rebuilt) : Type 0 where
+    pub added : List Inst
+    pub adds : Adds old new added []
+    pub sets : (whole : Func)
+        → SetsPlanned
+            (plan_of written)
+            source.nregs
+            (first_set (plan_of written) source.nregs index)
+            (map (line_of whole) added)
+
+  pub begins_entry : {old new : Rebuilt} → Opens written source.nregs old new → Begins 0 old new
+  begins_entry opens = record {
+    added = opens.added;
+    adds = opens.adds;
+    sets = λ whole. rw append-nil at (opens.sets whole [] (all_set omega));
+  }
+
+  pub begins_other : (index : ℕ) (it : Rebuilt) → ¬ (index ≡ 0) → Begins index it it
+  begins_other zero _ never = absurd (never refl)
+  begins_other (suc _) it _ = record {
+    added = [];
+    adds = adds_nothing it;
+    sets = λ _. all_set omega;
+  }
+
+  pub closes : (index : ℕ) (block : Block) {old begun filled new : Rebuilt}
+      → Begins index old begun
+      → RewritesLines source written (lines_in source (block_row source index)) begun filled
+      → block.term ≡ (block_row source index).term
+      → block.insts.first ≡ length old.instructions
+      → (block.insts.first ≤ length filled.instructions
+          → block.insts.first + block.insts.len ≡ length filled.instructions)
+      → new ≡ record filled { blocks = new.blocks }
+      → new.blocks ≡ filled.blocks ++ [ block ]
+      → Closes source written index old new
+  closes index block {old} {filled} {new} begins body same_end first last only_blocks pushed =
+      let adds = adds_both begins.adds body.adds in
+      let size = length-append old.instructions (begins.added ++ body.added) in
+      let len : block.insts.len ≡ length (begins.added ++ body.added) =
+        omega only (first, last, size, ap length adds.instructions) in
+      let instructions = ap (λ (it : Rebuilt). it.instructions) only_blocks in
+      let operands = ap (λ (it : Rebuilt). it.operands) only_blocks in
+      record {
+        block = block;
+        added = _;
+        operands = _;
+        has_block = pushed ∙ rw adds.blocks;
+        adds = record {
+          instructions = instructions ∙ adds.instructions;
+          operands = operands ∙ adds.operands;
+          registers = omega only (adds.registers, ap registers_in only_blocks);
+          blocks = refl;
+        };
+        is_rebuilt = record {
+          end = same_end;
+          lines = λ whole completes.
+              let completes_filled : Completes source filled whole = record {
+                instructions = rw instructions at completes.instructions;
+                operands = rw operands at completes.operands;
+                results = completes.results;
+              } in
+              let has_rows =
+                rows_of_back whole.insts old.instructions _ block.insts
+                  (rw adds.instructions at completes_filled.instructions) first len in
+              record {
+                opening = map (line_of whole) begins.added;
+                lines = map (line_of whole) body.added;
+                is = rw (has_rows, map-append);
+                opens = begins.sets whole;
+                recomputes =
+                    rw (append-nil, append-nil) at
+                      (body.recomputes whole [] [] completes_filled ends);
+              };
+        };
+      }
+
+  pub starts_filling : (it : Rebuilt) → HasStarted source it → IsFilledTo source written 0 it
+  starts_filling _ started = record {
+    blocks = ap length started.blocks;
+    operands = rw started.operands (take-length _);
+    registers = omega only started.registers;
+    each = λ _ never. absurd omega;
+  }
+
+  pub fills_next : (count : ℕ) (old new : Rebuilt)
+      → IsFilledTo source written count old
+      → Closes source written count old new
+      → IsFilledTo source written (count + 1) new
+  fills_next count old new filled closed = record {
+    blocks =
+        omega only
+          (filled.blocks, ap length closed.has_block, length-append old.blocks [ closed.block ]);
+    operands = rw closed.adds.operands (starts_longer _ closed.operands _ filled.operands);
+    registers = omega only (filled.registers, closed.adds.registers);
+    each =
+        below_next _ count
+          (λ index is_earlier.
+            let was = filled.each index is_earlier in
+            rw (closed.has_block,
+                get_or-append old.blocks _ no_block index (omega only (is_earlier, filled.blocks)))
+              (record {
+                end = was.end;
+                lines = λ whole completes. was.lines whole (
+                    completes_earlier closed.adds (record {
+                      instructions = completes.instructions;
+                      operands = completes.operands;
+                      results = completes.results;
+                    }));
+              }))
+          let last : count - length old.blocks ≡ 0 = omega only filled.blocks in
+            let is_last : get_or new.blocks count no_block ≡ closed.block = rw (closed.has_block,
+              get_or-append_right old.blocks _ no_block count (omega only filled.blocks), last) in
+            rw is_last closed.is_rebuilt;
+  }
+
+  same_end : (out : Func) (end : Term)
+      → SameStart source.noperands out.operands source.operands
+      → SameStart source.ncases out.cases source.cases
+      → TermRuns source end
+      → end_of out end ≡ end_of source end
+  same_end out (Term.Switch _ cases _) _ same runs =
+      rw (same_rows source.cases out.cases source.ncases cases same runs)
+  same_end out (Term.Return values) same _ runs =
+      rw (same_rows source.operands out.operands source.noperands values same runs.1)
+  same_end _ _ _ _ _ = refl
+
+  pub is_recomputed : (tables : Rebuilt) (partly out : Func)
+      → Good source
+      → IsSurveyed source written
+      → length written ≡ source.nregs
+      → IsFilledTo source written source.nblocks tables
+      → IsWrittenTo tables partly
+      → HasRest source partly out
+      → Recomputed (graph source) (graph out)
+  unfolding graph
+  is_recomputed tables _ out (sized, shaped) surveyed has_each filled is_written rest =
+      let completes : Completes source tables out = record {
+        instructions = rw rest.instructions is_written.instructions;
+        operands = rw rest.operands is_written.operands;
+        results = rest.results;
+      } in
+      let same_operands : SameStart source.noperands out.operands source.operands =
+        rw
+          (length-take_of_le source.noperands source.operands
+            (omega only (sized.operands, sized.noperands)))
+          at (starts_trans out.operands _ _ completes.operands filled.operands) in
+      let has_blocks : (graph out).blocks
+          ≡ map (λ (it : Block). (lines_in out it, end_of out it.term)) tables.blocks =
+        rw (rest.full, shaped.whole, rest.blocks.0, rest.blocks.1, is_written.blocks) in
+      record {
+        plan = plan_of written;
+        count = source.nregs;
+        area = rest.area;
+        parameters = rw (rest.parameters,
+            same_rows source.results out.results source.nresults source.params rest.results
+              shaped.param_run.1);
+        parameters_are_unplanned = parameters_are_unplanned written _ surveyed.parameters;
+        read_are_unplanned = read_are_unplanned written source.nregs has_each;
+        blocks = λ index code found.
+            let (inside, is) = code_of_lem source shaped.whole index code found in
+            let block = get_or tables.blocks index no_block in
+            let rebuilt = filled.each index inside in
+            let ends_alike : end_of out block.term ≡ end_of source block.term =
+              same_end out block.term same_operands rest.cases
+                (rw rebuilt.end (term_rows source sized shaped index inside)) in
+            (record {
+              lines_are_low = each-low source.nregs code.0 (shaped.lines index code found);
+              end_is_low = End-low source.nregs code.1 (shaped.ends index code found);
+              respects = rw is (respects written _ (surveyed.blocks index inside));
+            },
+              (lines_in out block, end_of source block.term),
+              ap (λ blocks. get_elem? blocks index) has_blocks
+                ∙ elem_at _ tables.blocks index no_block (omega only (inside, filled.blocks))
+                ∙ rw ends_alike,
+              rw (is, ← rebuilt.end) (rebuilt.lines out completes));
+      }
+
+pub starts_with_room :
+    (source : Func) (it : Rebuilt) → Sized source → HasStarted source it → HasRoom it
+starts_with_room source _ sized started = record {
+  instructions = rw started.instructions omega;
+  operands =
+      rw started.operands
+        (omega only (length-take source.noperands source.operands, sized.noperands));
+  registers = omega only (started.registers, sized.nregs);
+}

@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `format_args!` and `derive(Debug)`. `fmt` is the path of that module.
+
+from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.syntax.specs.Tokens use word_end
+from RattleLemmas.Lists use prefix_length
+from RattleReference.Macros.Pieces use first_byte, first_word, max_tokens
+from RattleReference.Macros.Reading use after_token, second
+from RattleReference.Names.Outlines use Segment, traits_of, unqualified
+from RattleReference.Prelude use
+    Bool, List, Option, String, Text, [], accepted, after_prefix, count_from, digits_of, false,
+    find, flat_map, is_empty, length, list_of, map, none, not, numbered, position, same_text, skip,
+    some, spells, suc, take, text, true, unwrap_or, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌,
+    ◌||◌, ◌∷◌, ◌≤◌
+
+-- Puts the parts for the `%`s.
+abbrev fill_in : Text → List Text → Text
+fill_in (first ∷ rest) (part ∷ others) = elim (first == b'%') [
+  | true ↦ part ++ fill_in rest others
+  | false ↦ first ∷ fill_in rest (part ∷ others)
+]
+fill_in rest _ = rest
+
+abbrev write : String → List Text → Text
+write form = fill_in (text form)
+
+abbrev split_at : ℕ → Text → Text × Text
+split_at byte source =
+    let count = prefix_length (λ it. not (it == byte)) source in
+    (take count source, skip (count + 1) source)
+
+-- It reads one part of `[[fill]align][+][#][0][width][.precision]`, and gives a call and the rest.
+abbrev Setting : Type 0
+Setting = Text → Text × Text
+
+infixr 10 ◌then_set◌
+abbrev ◌then_set◌ : Setting → Setting → Setting
+◌then_set◌ first rest spec = let a = first spec in let b = rest a.1 in (a.0 ++ b.0, b.1)
+
+abbrev flag : String → Setting
+flag sign spec = elim (after_prefix sign spec) [
+  | some rest ↦ (text "true,", rest)
+  | none ↦ (text "false,", spec)
+]
+
+abbrev flags : Setting
+flags spec =
+    let it = (flag "+" then_set flag "#" then_set flag "0") spec in
+    (if same_text it.1 spec then [] else write ".flags(%)" [ it.0 ], it.1)
+
+abbrev methods : List (String × String)
+methods = [
+  ("", "display"),
+  ("?", "debug"),
+  ("x", "lower_hex"),
+  ("X", "upper_hex"),
+  ("b", "binary"),
+  ("o", "octal"),
+  ("x?", "in_lower_hex().debug"),
+  ("X?", "in_upper_hex().debug"),
+]
+
+abbrev look_up : List (String × String) → Text → Option Text
+look_up table key = elim (find (λ it. spells it.0 key) table) [
+  | some it ↦ some (text it.1)
+  | none ↦ none
+]
+
+mod _ (fmt : Text) (arguments : List Text) where
+  abbrev numbered_argument : ℕ → Text
+  numbered_argument index = text "_0argument" ++ digits_of index
+
+  -- A reference to what a hole names.
+  abbrev argument : Text → Text
+  argument name =
+      if first_byte name ≤ b'9'
+      then text "_0argument" ++ name
+      else elim (position (λ it. second "=" it && same_text (first_word it) name) arguments) [
+        | some index ↦ numbered_argument index
+        | none ↦ b'&' ∷ name
+      ]
+
+  abbrev alignment : Setting
+  alignment spec =
+      let side = λ (index : ℕ).
+        look_up [ ("<", "Left"), ("^", "Center"), (">", "Right") ] (take 1 (skip index spec)) in
+      let call = λ (fill name : Text). write ".align('%', %::Alignment::%)" [ fill, fmt, name ] in
+      elim (side 1) [
+        | some name ↦ (call (take 1 spec) name, skip 2 spec)
+        | none ↦ elim (side 0) [
+          | some name ↦ (call (text " ") name, skip 1 spec)
+          | none ↦ ([], spec)
+        ]
+      ]
+
+  abbrev count : (sign method : String) → Setting
+  count sign method spec =
+      let start = unwrap_or (after_prefix sign spec) [] in
+      let digits = prefix_length (λ it. b'0' ≤ it && it ≤ b'9') start in
+      let name = word_end start 0 in
+      elim (after_prefix "$" (skip name start)) [
+        | some rest ↦ (write ".%_from(%)" [ text method, argument (take name start) ], rest)
+        | none ↦
+            if digits == 0
+            then ([], spec)
+            else (write ".%(%)" [ text method, take digits start ], skip digits start)
+      ]
+
+  -- It ends one string, and starts the next.
+  abbrev hole : (value spec : Text) → Text
+  hole value spec =
+      let it =
+        (alignment then_set flags then_set count "" "width" then_set count "." "precision") spec in
+      write "\")%.%(%, \"" [ it.0, unwrap_or (look_up methods it.1) [], value ]
+
+  abbrev with_holes : (fuel next : ℕ) → Text → Text
+  with_holes zero _ _ = []
+  with_holes _ _ [] = []
+  with_holes (suc fuel) next (first ∷ rest) = elim (first == b'{' || first == b'}') [
+    | false ↦
+        let escaped : ℕ =
+          if not (first == b'\\') then 0
+          else if first_byte rest == b'u' then length (split_at b'}' rest).0 + 1
+          else 1 in
+        first ∷ take escaped rest ++ with_holes fuel next (skip escaped rest)
+    | true ↦ elim (first_byte rest == first) [
+      | true ↦ first ∷ with_holes fuel next (skip 1 rest)
+      | false ↦
+          let (whole, later) = split_at b'}' rest in
+          let (name, spec) = split_at b':' whole in
+          hole (if is_empty name then numbered_argument next else argument name) spec
+          ++ with_holes fuel (if is_empty name then next + 1 else next) later
+    ]
+  ]
+
+  -- The template is as it is written between its quotes.
+  abbrev pub format_args : (opening closing template : Text) → Text
+  format_args opening closing template =
+      let value = λ (it : Text). if second "=" it then after_token (after_token it) else it in
+      let calls = write "%\"%\")%" [ opening, with_holes max_tokens 0 template, closing ] in
+      if is_empty arguments
+      then calls
+      else write "match (%) { (%) => % }" [ flat_map (λ it. write "&(%)," [ value it ]) arguments,
+          flat_map (λ it. numbered_argument it ++ text ",") (count_from 0 (length arguments)),
+          calls ]
+
+mod _ (fmt : Text) where
+  abbrev debug_arm : (path name : Text) → Ast Sort.fields → Text
+  debug_arm path name fields =
+      let alone = write "return f.write_str(\"%\")" [ name ] in
+      let arm = λ (is_named : Bool) (all : Ast (Sort.many Sort.field_def)).
+        let labels : List Text =
+          flat_map
+            (λ (it : ℕ × Ast Sort.field_def). elim it.1 [
+              | Ast.real_field _ _ _ label _ ↦ [ unwrap_or label (digits_of it.0) ]
+              | _ ↦ []
+            ])
+            (numbered (list_of all)) in
+        let call = λ (it : ℕ × Text). if it.0 == 0 then [] else write "%::derived::next(" [ fmt ] in
+        let rest = λ (it : ℕ × Text).
+          write "%, \"%\", field_%)"
+            [ if it.0 == 0 then write "%::derived::first(f, \"%\"" [ fmt, name ] else text ", f",
+              if is_named then it.1 else [], it.1 ] in
+        let pattern : Text =
+          if is_named
+          then write "{%}" [ flat_map (λ it. write "%: field_%," [ it, it ]) labels ]
+          else write "(%)" [ flat_map (λ it. write "field_%," [ it ]) labels ] in
+        if is_empty labels
+        then write "% % => %," [ path, pattern, alone ]
+        else write "% % => return %::derived::last(%%, f, %)," [ path, pattern, fmt,
+            flat_map call (numbered labels), flat_map rest (numbered labels),
+            text (if is_named then "true" else "false") ] in
+      elim fields [
+        | Ast.named_fields all ↦ arm true all
+        | Ast.tuple_fields all ↦ arm false all
+        | _ ↦ write "% => %," [ path, alone ]
+      ]
+
+  -- Each trait, with a `+` after it. One with arguments is refused.
+  abbrev spelled_bounds : Ast (Sort.many Sort.bound) → Text
+  spelled_bounds bounds =
+      let segment = λ (it : ℕ × Segment).
+        (if it.0 == 0 then [] else text "::")
+        ++ (if is_empty it.1.arguments && is_empty it.1.equations then it.1.name else text "!") in
+      elim (traits_of bounds tt) [
+        | accepted (paths, _) ↦
+            flat_map (λ path. flat_map segment (numbered (unqualified path)) ++ text " + ") paths
+        | _ ↦ text "!"
+      ]
+
+  -- A parameter as the impl declares it, and as its type takes it.
+  abbrev parameter : Ast Sort.generic → Text × Text
+  parameter (Ast.type_parameter _ name bounds _) =
+      (write "%: %%::Debug," [ name, spelled_bounds bounds, fmt ], write "%," [ name ])
+  parameter (Ast.const_parameter _ name _ _) =
+      (write "const %: usize," [ name ], write "%," [ name ])
+  parameter (Ast.lifetime_parameter _ _ _) = ([], text "'_,")
+  parameter (Ast.level_parameter _ _) = ([], [])
+  parameter _ = (text "!", [])
+
+  abbrev debug_impl : (name : Text) → Ast (Sort.many Sort.generic) → (arms : Text) → Text
+  debug_impl name generics arms =
+      let all = map parameter (list_of generics) in
+      write
+        "impl<%> %::Debug for %<%> { fn fmt(&self, f: &mut %::Formatter<'_>) -> %::Result { % } }"
+        [ flat_map (λ it. it.0) all, fmt, name, flat_map (λ it. it.1) all, fmt, fmt,
+          if is_empty arms then text "match *self {}" else write "match self { % }" [ arms ] ]
+
+  abbrev pub derive_debug : Ast Sort.item → Text
+  derive_debug (Ast.declared _ _ _ (Ast.struct_item name generics _ fields)) =
+      debug_impl name generics (debug_arm (text "Self") name fields)
+  derive_debug (Ast.declared _ _ _ (Ast.enum_item name generics _ variants)) =
+      debug_impl name generics (
+        flat_map
+          (elim [
+            | Ast.variant_named _ own fields _ ↦ debug_arm (text "Self::" ++ own) own fields
+            | _ ↦ []
+          ])
+          (list_of variants))
+  derive_debug _ = []

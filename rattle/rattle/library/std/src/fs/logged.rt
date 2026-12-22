@@ -1,0 +1,182 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! This is its own module so that `use std::fs::*` doesn't make `read` and `write` ambiguous.
+
+mod stream;
+
+use crate::fs::Metadata;
+use crate::io;
+pub use crate::fs::directory::Names;
+pub use crate::fs::file::access::AnyAccess;
+pub use crate::fs::file::permits::{AnyPrint, AnyRead, AnyScan, AnyWrite};
+pub use stream::access::Accessor;
+pub use stream::{Printer, Reader, Scanner, Stream, Writer};
+
+/// A file's calls that keep a program's claim. A program with a claim imports this in place of `Read`
+/// and `Write`, which only unconfined code can call.
+pub trait Logged<level l> logic l {
+    ghost allows: { specs.fs.Ends → specs.fs.Model → Type l };
+    ghost file: { Self → specs.fs.OpenFile };
+
+    /// Fills the start of the buffer, and returns how many bytes that was. It is 0 at the end of the file.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        requires not_empty { 0 < length buffer.old }
+        requires allowed {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.fs.IsRead (file self.old).descriptor (length buffer.old))
+        }
+        ensures same_length { length buffer.new ≡ length buffer.old }
+        ensures reads {
+            (call : specs.io.Exchange)
+            × specs.fs.IsRead (file self.old).descriptor (length buffer.old) call
+            × specs.fs.Made (file self.old) call (file self.new)
+            × specs.io.StartsWith buffer.new call
+            × (result ≡ specs.io.decode Ok Err call.result)
+        };
+
+    /// Writes the start of the bytes, and returns how many that was. While some file is mapped it first asks `fstat`,
+    /// and fails with `ETXTBSY` if `fs::map_file` has mapped this one.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        requires not_empty { 0 < length bytes.now }
+        requires allowed {
+            specs.mapped.MayCheck allows (file self.old) (specs.fs.IsWrite (file self.old).descriptor bytes.now)
+        }
+        ensures {
+            specs.mapped.ChecksFirst (file self.old) (file self.new)
+              (λ checked.
+                (call : specs.io.Exchange)
+                × specs.fs.IsWrite (file self.old).descriptor bytes.now call
+                × specs.fs.Made checked call (file self.new)
+                × (result ≡ specs.io.decode Ok Err call.result))
+              result
+        };
+
+    /// The file's size, kind and so on. Call it as `Logged::metadata(&mut file)`, since `File` has an
+    /// unconfined method of this name.
+    fn metadata(&mut self) -> io::Result<Metadata>
+        requires { specs.fs.MayDo allows (file self.old).session (specs.status.IsStatus (file self.old).descriptor) }
+        ensures {
+            (call : specs.io.Exchange)
+            × specs.status.IsStatus (file self.old).descriptor call
+            × specs.fs.Made (file self.old) call (file self.new)
+            × (result ≡ specs.status.answer call)
+        };
+
+    /// Waits until the file is on its device. Like `metadata`, this and the next two are called by their paths.
+    fn sync_all(&mut self) -> io::Result<()>
+        requires {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsSync (file self.old).descriptor)
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsSync (file self.old).descriptor)
+              λ call. result ≡ specs.paths.done (λ error. error) call.result
+        };
+
+    /// Like `sync_all`, less the metadata that reading doesn't need.
+    fn sync_data(&mut self) -> io::Result<()>
+        requires {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsDataSync (file self.old).descriptor)
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsDataSync (file self.old).descriptor)
+              λ call. result ≡ specs.paths.done (λ error. error) call.result
+        };
+
+    /// Cuts the file, or extends it with zeros. Its position stays where it is. Like `write`, it fails with `ETXTBSY`
+    /// if the file is mapped.
+    fn set_len(&mut self, size: usize) -> io::Result<()>
+        requires {
+            specs.mapped.MayCheck allows (file self.old) (specs.control.IsResize (file self.old).descriptor size)
+        }
+        ensures {
+            specs.mapped.ChecksFirst (file self.old) (file self.new)
+              (λ checked.
+                specs.control.Did checked (file self.new) (specs.control.IsResize (file self.old).descriptor size)
+                  λ call. result ≡ specs.paths.done (λ error. error) call.result)
+              result
+        };
+
+    /// This and the next two return the position, from the start of the file.
+    fn seek_to(&mut self, offset: usize) -> io::Result<usize>
+        requires {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsSeek (file self.old).descriptor offset 0)
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsSeek (file self.old).descriptor offset 0)
+              λ call. result ≡ specs.control.position call.result
+        };
+
+    fn seek_to_end(&mut self) -> io::Result<usize>
+        requires {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsSeek (file self.old).descriptor 0 2)
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsSeek (file self.old).descriptor 0 2)
+              λ call. result ≡ specs.control.position call.result
+        };
+
+    fn position(&mut self) -> io::Result<usize>
+        requires {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsSeek (file self.old).descriptor 0 1)
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsSeek (file self.old).descriptor 0 1)
+              λ call. result ≡ specs.control.position call.result
+        };
+
+    /// Like `read`, at an offset. The file's position stays where it is.
+    fn read_at(&mut self, buffer: &mut [u8], offset: usize) -> io::Result<usize>
+        requires {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsReadAt (file self.old).descriptor (length buffer.old) offset)
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsReadAt (file self.old).descriptor (length buffer.old) offset)
+              λ call. specs.linux.AreFilled [ (buffer.old, buffer.new) ] call.received × (result ≡ specs.io.decode Ok Err call.result)
+        }
+        ensures same_length { length buffer.new ≡ length buffer.old }
+        ensures at_most { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.old };
+
+    /// Like `write`, at an offset. But Linux ignores that if the file was opened to append.
+    fn write_at(&mut self, bytes: &[u8], offset: usize) -> io::Result<usize>
+        requires {
+            specs.mapped.MayCheck allows (file self.old)
+              (specs.control.IsWriteAt (file self.old).descriptor bytes.now offset)
+        }
+        ensures {
+            specs.mapped.ChecksFirst (file self.old) (file self.new)
+              (λ checked.
+                specs.control.Did checked (file self.new)
+                  (specs.control.IsWriteAt (file self.old).descriptor bytes.now offset)
+                  λ call. result ≡ specs.io.decode Ok Err call.result)
+              result
+        }
+        ensures at_most { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now };
+
+    /// Fills the start of the buffer with a directory's next entries, which `Names` can read. It returns how many
+    /// bytes that was, which is 0 after the last. `File::open` opens a directory too.
+    fn read_entries(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        requires fits { 0 < length buffer.old × length buffer.old < 2 ^ 32 }
+        requires allowed {
+            specs.fs.MayDo allows (file self.old).session
+              (specs.control.IsListing (file self.old).descriptor (length buffer.old))
+        }
+        ensures {
+            specs.control.Did (file self.old) (file self.new)
+              (specs.control.IsListing (file self.old).descriptor (length buffer.old))
+              λ call. specs.linux.AreFilled [ (buffer.old, buffer.new) ] call.received × (result ≡ specs.io.decode Ok Err call.result)
+        };
+}

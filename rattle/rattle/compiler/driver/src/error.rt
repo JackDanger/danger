@@ -1,0 +1,401 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What can be wrong with a crate.
+
+use crate::checked::name_of;
+use crate::macros::ExpandedBody;
+use base::{ItemId, Name, Span};
+use limits::Limit;
+use std::sync::Arc;
+use types::Items;
+
+#[derive(Clone, Debug, Drop)]
+pub enum Error {
+    Syntax(syntax::Error),
+    Resolve(resolve::Error),
+    LangItem(lang_items::Mismatch),
+    FamilyInLangItem,
+    /// With the name of the other item that the error is about, if there is one.
+    Traits(traits::Error, Option<Name>),
+    /// It is worded at once, since it names types that don't outlive the check.
+    Types(String),
+    Elaborate(elaborate::Error, Option<Name>),
+    /// Elaboration's error of this name, with the variants in words.
+    MissingVariants { names: String, is_nested: bool },
+    /// Elaboration found that a type lacks a trait. It may be that of what a closure captures.
+    Unimplemented {
+        reason: String,
+        captured: Option<Name>,
+    },
+    /// A future or a returned `impl Trait` lacks a marker, because of what this function gives it.
+    Holds {
+        function: Name,
+        reason: String,
+    },
+    /// The same, where a type that it holds may have the marker at only some lifetimes.
+    HoldsAtSomeLifetimes {
+        function: Name,
+        ty: String,
+        marker: Name,
+    },
+    UndecidedMarker,
+    FieldLacksTrait(LackingField),
+    Borrows(borrowck::Error),
+    Lower(lower::Error),
+    /// A bug in the compiler, which no proof rules out.
+    LostTest,
+    /// Ghost code counts as one.
+    ContractInRsFile,
+    DialectInRsFile,
+    /// A constant's body stopped inside these functions, of which the innermost is first.
+    Computing(Stop, Vec<String>),
+    /// Computing a constant reached this limit.
+    Reached(Limit),
+    /// Computing a constant needed a type that has no layout.
+    ConstantTooDeep,
+
+    /// It needs the real type of one of the crate's returned `impl Trait`s, before those are known.
+    RealTypeUnknown,
+    RealTypeNotAny,
+
+    /// The body calls macros, so it has to be expanded first. This is never reported.
+    Unexpanded,
+
+    /// A type or a future holds itself by value.
+    InfiniteType,
+    TypeTooLarge,
+    /// The backend gives no code for the item.
+    Refused(codegen::Refusal),
+    /// The crate doesn't list the target that code is being made for.
+    UnsupportedTarget(resolve::BuildTarget),
+    /// The codegen interfaces lack this item, or one that it holds.
+    Undeclared(Name),
+    /// This item's MIR is different when the crate is built with its tests.
+    ChangedByTests(Name),
+    /// An earlier pass broke this rule, which no contract states yet.
+    Internal(Rule),
+}
+
+/// Why running a constant's body gave no value.
+#[derive(Clone, Debug, Drop)]
+pub enum Stop {
+    Ended(interpreter::Outcome),
+    Aborts,
+    /// It reached a function that isn't a `const fn`.
+    NotComputable,
+    RunsDestructor(Name),
+    /// It made a NaN, and each use runs the body again, where the processor may make another.
+    Unrepeatable,
+}
+
+/// A field whose type lacks a trait that the whole type has.
+#[derive(Clone, Debug, Drop)]
+pub struct LackingField {
+    /// The struct or the variant.
+    pub owner: Name,
+    pub name: Name,
+    pub trait_name: Name,
+    pub variant: u32,
+    /// Among the fields as they are written.
+    pub position: u32,
+    /// Whether the type is a union, whose field has to be `Copy` or a `ManuallyDrop`.
+    pub in_union: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Rule {
+    /// Each id that name resolution gives is an item's.
+    IdsAreItems,
+    /// Each file that it names is among the sources.
+    FilesAreSources,
+    /// Inference is given only types that fit.
+    TypesFit,
+    /// A body that has no error says what each of its hidden types holds.
+    HiddenTypesHaveHoldings,
+    /// What a hidden type holds names only items that exist.
+    HeldTypesAreKnown,
+}
+
+impl Error {
+    pub(crate) fn of_traits(items: &Items, error: traits::Error) -> Self {
+        use traits::Error::{MissingMethod, Overlap, SignatureMismatch, SkippedSupertrait};
+
+        match error {
+            Overlap(id) | MissingMethod(id) | SignatureMismatch(id) | SkippedSupertrait(id) =>
+                Error::Traits(error, Some(name_of(items, &[], id))),
+            traits::Error::UnmetTypeBound(id, Some(needed)) => Error::Types(format!(
+                "`{}` has a bound of `{}`, which doesn't hold here",
+                name_of(items, &[], id).as_str(),
+                name_of(items, &[], needed).as_str()
+            )),
+            traits::Error::UnmetTypeBound(id, None) => Error::Traits(
+                error,
+                Some(name_of(items, &[], id)),
+            ),
+            traits::Error::Mixed(mixing) => Error::Types(typeck::mixed(items, mixing)),
+            _ => Error::Traits(error, None),
+        }
+    }
+
+    /// For one that came as a constant was inside these functions.
+    pub(crate) fn inside(self, calls: &[String]) -> Self {
+        match self {
+            Error::Computing(stop, _) => Error::Computing(stop, calls.to_vec()),
+            other => other,
+        }
+    }
+
+    /// For when its item starts at `to`, and not at `from`.
+    pub(crate) fn moved(&self, from: u32, to: u32) -> Self {
+        self.with_span(moved(self.span(), from, to))
+    }
+
+    /// Whether an earlier pass is at fault, unless the program has another error that explains it.
+    pub(crate) fn is_internal(&self) -> bool {
+        matches!(
+            self,
+            Error::Borrows(borrowck::Error::IllFormed)
+                | Error::Resolve(resolve::Error::Internal)
+                | Error::Traits(traits::Error::Internal, _)
+                | Error::Elaborate(elaborate::Error::Internal(_), _)
+                | Error::Internal(_)
+        )
+    }
+
+    /// Whether a larger limit may avoid it.
+    fn is_at_limit(&self) -> bool {
+        match self {
+            Error::Elaborate(error, _) => error.is_at_limit(),
+            _ => matches!(self, Error::Borrows(borrowck::Error::EndlessType)),
+        }
+    }
+
+    /// Where the borrow is that this conflicts with.
+    pub fn borrow(&self) -> Option<Span> {
+        match self {
+            Error::Borrows(borrowck::Error::Conflict { borrow, .. }) => Some(*borrow),
+            _ => None,
+        }
+    }
+
+    /// Where the value is declared or made that this loses.
+    pub fn lost(&self) -> Option<Span> {
+        match self {
+            Error::Borrows(borrowck::Error::NotConsumed { variable }) => Some(*variable),
+            _ => None,
+        }
+    }
+
+    /// Where the move is that this use comes after.
+    pub fn earlier_move(&self) -> Option<Span> {
+        match self {
+            Error::Borrows(borrowck::Error::UseOfMoved { site }) => Some(*site),
+            _ => None,
+        }
+    }
+
+    /// Only a borrow error has a span of its own. Any other's is empty.
+    pub(crate) fn span(&self) -> Span {
+        use borrowck::Error::*;
+
+        let Error::Borrows(error) = self else {
+            return Span::new(0, 0);
+        };
+        match *error {
+            UseOfUnassigned { variable }
+            | AssignedTwice { variable }
+            | NotConsumed { variable }
+            | MovesPinned { variable }
+            | WritesImmutable { variable }
+            | BorrowsImmutable { variable } => variable,
+            UseOfMoved { site } => site,
+            Conflict { borrow, .. } => borrow,
+            MustOutlive { .. }
+            | NotGeneralEnough
+            | MissingClause
+            | StricterClause
+            | EndlessType
+            | NestedBinder
+            | IllFormed => Span::new(0, 0),
+        }
+    }
+
+    pub(crate) fn with_span(&self, span: Span) -> Self {
+        use borrowck::Error::*;
+
+        let Error::Borrows(error) = self else {
+            return self.clone();
+        };
+        Error::Borrows(match *error {
+            UseOfUnassigned { variable } => UseOfUnassigned { variable: span },
+            UseOfMoved { site } => UseOfMoved { site: span },
+            AssignedTwice { variable } => AssignedTwice { variable: span },
+            NotConsumed { variable } => NotConsumed { variable: span },
+            MovesPinned { variable } => MovesPinned { variable: span },
+            WritesImmutable { variable } => WritesImmutable { variable: span },
+            BorrowsImmutable { variable } => BorrowsImmutable { variable: span },
+            Conflict {
+                attempt,
+                kind,
+                borrow,
+            } => Conflict {
+                attempt,
+                kind,
+                borrow: span,
+            },
+            MustOutlive { .. }
+            | NotGeneralEnough
+            | MissingClause
+            | StricterClause
+            | EndlessType
+            | NestedBinder
+            | IllFormed => *error,
+        })
+    }
+
+    pub(crate) fn of_elaborate(items: &Items, error: elaborate::Error) -> Self {
+        match error {
+            elaborate::Error::Unimplemented(id, _)
+            | elaborate::Error::UnfitCapture { trait_id: id, .. }
+            | elaborate::Error::MissingMethod(id) => Error::Elaborate(
+                error,
+                Some(name_of(items, &[], id)),
+            ),
+            elaborate::Error::MissingLangItem(lang) => Error::Elaborate(
+                error,
+                Some(Name::new(lang.name())),
+            ),
+            elaborate::Error::Mixed(mixing) => Error::Types(typeck::mixed(items, mixing)),
+            elaborate::Error::MissingVariants { missing, is_nested } => Error::MissingVariants {
+                names: missing.words(items),
+                is_nested,
+            },
+            _ => Error::Elaborate(error, None),
+        }
+    }
+}
+
+pub fn moved(span: Span, from: u32, to: u32) -> Span {
+    Span::new(
+        span.start().saturating_sub(from).saturating_add(to),
+        span.len(),
+    )
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Diagnostic {
+    pub(crate) module: ItemId,
+    pub(crate) span: Span,
+    pub(crate) error: Error,
+    pub(crate) name: Option<Name>,
+    pub(crate) imports: Vec<String>,
+    pub(crate) in_macros: Vec<(ItemId, Span)>,
+}
+
+impl Diagnostic {
+    pub(crate) fn new(module: ItemId, span: Span, error: Error) -> Self {
+        Diagnostic {
+            module,
+            span,
+            error,
+            name: None,
+            imports: Vec::new(),
+            in_macros: Vec::new(),
+        }
+    }
+
+    pub fn module(&self) -> ItemId {
+        self.module
+    }
+
+    /// In the module's file.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    pub fn error(&self) -> &Error {
+        &self.error
+    }
+
+    /// The name that the error is at, if it is at just one.
+    pub fn name(&self) -> Option<&str> {
+        Some(self.name.as_ref()?.as_str())
+    }
+
+    /// If that name isn't in scope, the paths of some items that have it.
+    pub fn imports(&self) -> &[String] {
+        &self.imports
+    }
+
+    /// If the crate's macros wrote what is wrong: where, and each call on the way from there to `span`.
+    /// Each comes with its module.
+    pub fn in_macros(&self) -> &[(ItemId, Span)] {
+        &self.in_macros
+    }
+}
+
+/// The errors of one item. Their spans count from its start, so moving it doesn't change them.
+#[derive(Clone, Drop)]
+pub struct Failure {
+    pub(crate) item: ItemId,
+    pub(crate) errors: Vec<(Span, Error)>,
+    /// If there are any, the spans are in the first, and each is an expansion of the next.
+    pub(crate) bodies: Vec<Arc<ExpandedBody>>,
+}
+
+impl Failure {
+    pub fn new(item: ItemId, span: Span, error: Error) -> Self {
+        Failure::of_all(item, vec![(span, error)])
+    }
+
+    pub fn needs_real_type(&self) -> bool {
+        self.errors
+            .iter()
+            .any(|it| matches!(it.1, Error::RealTypeUnknown))
+    }
+
+    pub fn is_unexpanded(&self) -> bool {
+        self.errors.len() == 1 && matches!(self.errors[0].1, Error::Unexpanded)
+    }
+
+    pub(crate) fn is_internal(&self) -> bool {
+        self.errors.iter().any(|(_, error)| error.is_internal())
+    }
+
+    pub(crate) fn is_at_limit(&self) -> bool {
+        self.errors.iter().any(|(_, error)| error.is_at_limit())
+    }
+
+    pub(crate) fn is_undeclared(&self) -> bool {
+        matches!(self.errors.first(), Some((_, Error::Undeclared(_))))
+    }
+
+    pub fn at_item(item: ItemId, error: Error) -> Self {
+        Failure::new(item, Span::new(0, 0), error)
+    }
+
+    /// The passes count from the start of the file, where the item starts at `origin`.
+    pub fn counted_from(&self, origin: u32) -> Self {
+        let mut errors = Vec::new();
+        for (span, error) in &self.errors {
+            errors.push((moved(*span, origin, 0), error.moved(origin, 0)));
+        }
+        Failure {
+            item: self.item,
+            errors,
+            bodies: self.bodies.clone(),
+        }
+    }
+
+    pub fn of_all(item: ItemId, errors: Vec<(Span, Error)>) -> Self
+        ensures { result.errors ≡ errors }
+    {
+        Failure {
+            item,
+            errors,
+            bodies: Vec::new(),
+        }
+    }
+}

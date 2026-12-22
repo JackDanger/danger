@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel's code for a futex wake.
+--
+-- This restates a few lines of the model's `Linux/Futex.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Stay, Wp
+from Rattle.linux.specs.Lemmas.Follows.Futex.Queue use
+    Entry, InOtherSlots, in_filter, is_kept, pairwise_filter, private_key, queued_sleeps,
+    with_queue, without_slots
+from Rattle.linux.specs.Lemmas.Follows.Futex.Wait use is_internal, is_malformed
+from Rattle.linux.specs.Lemmas.Follows.Futex.Waking use
+    IsChoice, WaitsAt, more_is_enough, wakes_chosen
+from Rattle.linux.specs.Lemmas.Follows.Group use AreApart
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    as_last_step, unchanged, wp_bind, wp_chance, wp_copies_stay, wp_demand, wp_fail_if, wp_get,
+    wp_get_modify, wp_if, wp_pure, wp_request, wp_when, ◌◁◌
+from Rattle.linux.specs.Lemmas.Follows.Scene use IsScene, Scene, Setup
+from Rattle.linux.specs.Lemmas.Follows.Signals.Seating use few_sleepers
+from Rattle.linux.specs.Lemmas.Services use least_woken
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use IsEnough, Service, wakes
+from RattleThreads.Machine use Phase, answered, entered, in_kernel
+from RattleX86Words.Proofs.Words use word_arithmetic
+from X86.Base.Bits use toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use eqBits, eqNat, if◌then◌else◌, ◌#◌, ◌&&&◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use by_cases, mem_of_take
+use X86.Std.List
+from X86.Std.List use Pairwise, head, tail
+use X86.Std.Option
+from X86User.Abi.Flags use FUTEX_BITSET_MATCH_ANY
+from X86User.Linux.Futex use
+    FutexKey-malformed, FutexKey-overlaps, State-isInternalFutex, State-piLock, State-selectWaiters,
+    futexWake, lookUpLate, unqueueAt, waiterCount, wakeLate, wakeWaiters
+from X86User.Linux.Monad use drain, getMm, negErrno
+from X86User.Linux.State use State
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq
+from X86User.Proofs.Basics use
+    any_eq_false, contains_of_mem, forall_mem_append, forall_mem_map, length_take_of_le, mem_filter,
+    mem_left, mem_map_of_mem, mem_of_contains, mem_right, ofNat_toNat, take_of_length_le
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev slots_of : List Entry → List ℕ
+slots_of entries = map (λ (entry : Entry). entry.0) entries
+
+slots_are_distinct :
+    {entries : List Entry} → Pairwise InOtherSlots entries → AreApart (slots_of entries)
+slots_are_distinct Pairwise.nil = Pairwise.nil
+slots_are_distinct (Pairwise.cons {a} {xs} first rest) =
+    Pairwise.cons
+      (forall_mem_map (λ (other : ℕ). a.0 ≢ other) (λ (entry : Entry). entry.0) xs first)
+      (slots_are_distinct rest)
+
+first_are_distinct :
+    (count : ℕ) {slots : List ℕ} → AreApart slots → AreApart (List.take count slots)
+first_are_distinct zero _ = Pairwise.nil
+first_are_distinct (suc _) Pairwise.nil = Pairwise.nil
+first_are_distinct (suc count) (Pairwise.cons {xs} first rest) =
+    Pairwise.cons (λ other member. first other (mem_of_take count xs member))
+      (first_are_distinct count rest)
+
+apart_append : {front back : List ℕ}
+    → AreApart front
+    → AreApart back
+    → ((a b : ℕ) → a ∈ front → b ∈ back → a ≢ b)
+    → AreApart (front ++ back)
+apart_append Pairwise.nil others _ = others
+apart_append {back} (Pairwise.cons {a} {xs} first rest) others across =
+    Pairwise.cons (forall_mem_append {P = a ≢◌} xs back first λ b. across a b head)
+      (apart_append rest others λ b c member. across b c (tail member))
+
+-- The order in which the model serves a queue: those that the world named, then the oldest.
+abbrev in_order : (first waiting : List ℕ) → List ℕ
+in_order first waiting =
+    List.filter (List.contains waiting) first
+    ++ List.filter (λ it. not (List.contains first it)) waiting
+
+mod _ (first waiting : List ℕ) where
+  order_is_apart : AreApart first → AreApart waiting → AreApart (in_order first waiting)
+  order_is_apart left right =
+      apart_append (pairwise_filter _ _ left) (pairwise_filter _ _ right) λ a b front back same.
+        grind_qf only
+          (same, contains_of_mem (mem_filter _ first front).0, (mem_filter _ waiting back).1)
+
+  order_adds_none : (it : ℕ) → it ∈ in_order first waiting → it ∈ waiting
+  order_adds_none =
+      let is_late = λ (it : ℕ). not (List.contains first it) in
+      forall_mem_append {P = ◌∈ waiting} (List.filter (List.contains waiting) first)
+        (List.filter is_late waiting)
+        (λ it member.
+          mem_of_contains waiting it (mem_filter (List.contains waiting) first member).1)
+        λ _ member. (mem_filter is_late waiting member).0
+
+  order_drops_none : (it : ℕ) → it ∈ waiting → it ∈ in_order first waiting
+  order_drops_none it member =
+      by_cases (List.contains first it)
+        (λ on. mem_left _ (in_filter _ (mem_of_contains first it on) (contains_of_mem member)))
+        λ off. mem_right _ (in_filter _ member (ap not off))
+
+keeps_all : {A : Type 0} (items : List A) → List.filter (λ _. true) items ≡ items
+keeps_all [] = refl
+keeps_all (first ∷ rest) = ap (first ∷◌) (keeps_all rest)
+
+same_filter : {A : Type 0} (test other : A → Bool) (items : List A)
+    → ((it : A) → it ∈ items → test it ≡ other it)
+    → List.filter test items ≡ List.filter other items
+same_filter _ _ [] _ = refl
+same_filter test other (first ∷ rest) each =
+    grind_qf only (each first head, same_filter test other rest λ it member. each it (tail member))
+
+keys_overlap :
+    (a b : U64) → FutexKey-overlaps (private_key a) (private_key b) ≡ eqb (toNat a) (toNat b)
+unfolding FutexKey-overlaps
+keys_overlap _ _ =
+    let has_mask : (FUTEX_BITSET_MATCH_ANY &&& FUTEX_BITSET_MATCH_ANY == 0 # 32) ≡ false =
+      unfold word_arithmetic in refl in
+    grind_qf only has_mask
+
+abbrev IsUsable : U64 → Type 0
+IsUsable address = (toNat address % 4 ≡ 0) × toNat address + 4096 < 2 ^ 47
+
+not_usable : (kernel : State) (address : U64)
+    → State-isInternalFutex kernel (private_key address) ≡ false
+    → ¬ (IsUsable address)
+not_usable kernel address off usable =
+    grind_qf only (is_internal kernel address, off, usable.0, usable.1)
+
+is_above : (kernel : State) (address : U64)
+    → FutexKey-malformed (private_key address) ≡ false
+    → not (State-isInternalFutex kernel (private_key address)) ≡ true
+    → 2 ^ 47 ≤ toNat address + 4096
+is_above kernel address well_formed outside =
+    grind_qf only (sym (is_malformed address) ∙ well_formed, is_internal kernel address, outside)
+
+mod _ {setup : Setup} {now : Scene setup} (scene : IsScene now) (address : U64) where
+  abbrev is_waiter : Entry → Bool
+  is_waiter entry = FutexKey-overlaps entry.1 (private_key address)
+
+  waiter_means : (entry : Entry)
+      → entry ∈ now.kernel.futexQueue
+      → is_waiter entry ≡ eqb (toNat entry.1.address) (toNat address)
+  waiter_means entry member =
+      let same =
+        (scene.queue.has_only entry member).3 ∙ ap private_key (ofNat_toNat entry.1.address) in
+      ap (λ key. FutexKey-overlaps key (private_key address)) same
+      ∙ keys_overlap entry.1.address address
+
+  waited_is_usable :
+      (slot : ℕ) → WaitsAt now.kernel.futexQueue (toNat address) slot → IsUsable address
+  waited_is_usable _ waiter =
+      let old = scene.queue.has_only waiter.0 waiter.1 in
+      (omega (old.4, waiter.3), omega (old.5, waiter.3))
+
+  picks_none : (count : Option ℕ)
+      → ¬ (IsUsable address)
+      → IsChoice now.kernel.futexQueue (toNat address) count []
+  picks_none _ never = record {
+    all_wait = λ _ member. elim member [ ];
+    are_enough = inr λ slot waiter. absurd (never (waited_is_usable slot waiter));
+  }
+
+  abbrev waiters : List ℕ
+  waiters = slots_of (List.filter is_waiter now.kernel.futexQueue)
+
+  abbrev line : List ℕ
+  line = in_order now.kernel.wakeFirst waiters
+
+  all_wait : (slot : ℕ) → slot ∈ line → WaitsAt now.kernel.futexQueue (toNat address) slot
+  all_wait slot member =
+      let queue = now.kernel.futexQueue in
+      forall_mem_map (WaitsAt queue (toNat address)) (λ (entry : Entry). entry.0)
+        (List.filter is_waiter queue)
+        (λ entry kept.
+          let both = mem_filter is_waiter queue kept in
+          (entry, both.0, refl, grind_qf only (sym (waiter_means entry both.0) ∙ both.1)))
+        slot (order_adds_none now.kernel.wakeFirst waiters slot member)
+
+  picks_first : (least : Option ℕ) (most : ℕ)
+      → IsEnough least (some most) ⊎ (2 ^ 22 ≤ most)
+      → IsChoice now.kernel.futexQueue (toNat address) least (List.take most line)
+  picks_first least most bounds =
+      let apart =
+        order_is_apart now.kernel.wakeFirst waiters scene.group.orders_once (
+          slots_are_distinct (pairwise_filter InOtherSlots is_waiter scene.queue.has_no_repeats)) in
+      let cases : (List.length line ≤ most) ⊎ (most < List.length line) = omega in
+      record {
+        all_wait = λ slot member. all_wait slot (mem_of_take most line member);
+        are_enough = elim cases [
+          | inl few ↦ inr λ slot waiter.
+              let is_kept_in =
+                in_filter is_waiter waiter.1
+                  (waiter_means waiter.0 waiter.1 ∙ grind_qf only waiter.3) in
+              subst (λ slots. slot ∈ slots) (sym (take_of_length_le most line few))
+                (order_drops_none now.kernel.wakeFirst waiters slot (
+                  subst (λ it. it ∈ waiters) waiter.2
+                    (mem_map_of_mem (λ (entry : Entry). entry.0) is_kept_in)))
+          | inr many ↦ inl (first_are_distinct most apart,
+              elim bounds [
+                | inl enough ↦
+                    more_is_enough least most (List.length (List.take most line))
+                      (omega (length_take_of_le most line omega)) enough
+                | inr large ↦ absurd (omega (
+                      few_sleepers scene line apart
+                        λ slot member. let it = all_wait slot member in (it.0, it.1, it.2)))
+              ])
+        ];
+      }
+
+  kernel_picks : (least : Option ℕ) (most : ℕ)
+      → IsEnough least (some most) ⊎ (2 ^ 22 ≤ most)
+      → IsChoice now.kernel.futexQueue
+          (toNat address)
+          least
+          (State-selectWaiters now.kernel (private_key address) most)
+  unfolding State-selectWaiters
+  kernel_picks least most bounds =
+      by_cases (State-isInternalFutex now.kernel (private_key address))
+        (λ on. rw on (picks_first least most bounds))
+        λ off. rw off (picks_none least (not_usable now.kernel address off))
+
+  -- A thread waits at one address only.
+  leave_here : {count : Option ℕ} (chosen : List ℕ)
+      → IsChoice now.kernel.futexQueue (toNat address) count chosen
+      → unqueueAt (private_key address) chosen now.kernel
+        ≡ with_queue now.kernel (without_slots chosen now.kernel.futexQueue)
+  unfolding unqueueAt
+  leave_here chosen picked = ap (with_queue now.kernel) (
+      same_filter (λ entry. not (List.contains chosen entry.0 && is_waiter entry)) (is_kept chosen)
+        now.kernel.futexQueue
+        λ entry member.
+          by_cases (List.contains chosen entry.0)
+            (λ is_chosen.
+              let waiter = picked.all_wait entry.0 (mem_of_contains chosen entry.0 is_chosen) in
+              let old = scene.queue.has_only entry member in
+              let same =
+                some-injective _ _ (
+                  sym old.2
+                  ∙ queued_sleeps scene.queue waiter.0 old.0 waiter.1
+                      (ap now.seats waiter.2 ∙ old.1))
+                ∙ waiter.3 in
+              let is_here : is_waiter entry ≡ true =
+                waiter_means entry member ∙ grind_qf only same in
+              rw (is_chosen, is_here))
+            λ is_left. rw is_left)
+
+  has_no_lock : Option.isSome (State-piLock now.kernel (private_key address)) ≡ false
+  unfolding State-piLock
+  has_no_lock = rw scene.plain.5
+
+  -- Above user space there are no waiters.
+  nothing_there : 2 ^ 47 ≤ toNat address + 4096 → List.any now.kernel.futexQueue is_waiter ≡ false
+  nothing_there is_high = any_eq_false is_waiter now.kernel.futexQueue λ entry member.
+      waiter_means entry member ∙ grind_qf only ((scene.queue.has_only entry member).5, is_high)
+
+mod _ (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers) (address : U64)
+    (count : ℕ) where
+  abbrev pub the_wake : Service
+  the_wake = wakes (toNat address) (least_woken count)
+
+  abbrev waker : Phase → (is_drained : Bool) → Stay setup
+  waker phase is_drained = record (entering setup id (in_kernel registers the_wake phase)) {
+    local.is_drained = is_drained;
+  }
+
+  wakes_nobody :
+      ¬ (IsUsable address)
+      → (result : U64) → HasResult slot registers the_wake result (waker entered false)
+  wakes_nobody never result = (refl,
+      inr (refl,
+        λ now sees.
+          let last = (waker (answered (from_bits i64 (toNat result))) false).local in
+          (last,
+            as_last_step
+              ◁ subst
+                  (λ queue.
+                    Becomes slot (waker entered false) now (with_queue now.kernel queue) now.events
+                      last)
+                  (keeps_all now.kernel.futexQueue)
+                  (wakes_chosen sees (picks_none sees.scene address (least_woken count) never)
+                    registers (from_bits i64 (toNat result)) refl
+                    λ aligned low. absurd (never (aligned, low))),
+            (refl, refl))))
+
+  abbrev most_woken : ℕ
+  most_woken = if 0 <ᵇ count && count <ᵇ 2 ^ 31 then count else 1
+
+  wakes_just : (least : ℕ)
+      → least_woken count ≡ some least
+      → least ≤ most_woken
+      → IsEnough (least_woken count) (some most_woken)
+  wakes_just _ same = subst (λ it. IsEnough it (some most_woken)) (sym same)
+
+  wakes_at_least : IsEnough (least_woken count) (some most_woken) ⊎ (2 ^ 22 ≤ most_woken)
+  wakes_at_least =
+      let cases : (count ≤ 2 ^ 22) ⊎ (2 ^ 31 ≤ count) ⊎ ((2 ^ 22 < count) × (count < 2 ^ 31)) =
+        omega in
+      elim cases [
+        | inl small ↦ inl (wakes_just count (grind_qf only small) (grind_qf only small))
+        | inr (inl huge) ↦ inl (wakes_just 1 (grind_qf only huge) (grind_qf only huge))
+        | inr (inr large) ↦ inr (grind_qf only (large.0, large.1))
+      ]
+
+  wp_wake_waiters : {Fails : ℕ → Stay setup → Type 0}
+      → Wp slot
+          (HasResult slot registers the_wake)
+          Fails
+          (wakeWaiters (private_key address) most_woken)
+          (waker entered false)
+  unfolding wakeWaiters drain
+  wp_wake_waiters = wp_bind _ _ (
+      wp_request KernelReq.drain (
+        wp_bind _ _ (
+          wp_get_modify _ λ now sees.
+            let result =
+              from_bits i64 (toNat (waiterCount now.kernel (private_key address) most_woken)) in
+            let last = (waker (answered result) true).local in
+            let picked =
+              kernel_picks sees.scene address (least_woken count) most_woken wakes_at_least in
+            (last,
+              subst (λ kernel. Becomes slot (waker entered true) now kernel now.events last)
+                (sym (leave_here sees.scene address _ picked))
+                (wakes_chosen sees picked registers result refl λ _ _. sees.knows.drained refl),
+              wp_bind _ _ (
+                wp_when _ _
+                  (λ locked. absurd (false≢true (sym (has_no_lock sees.scene address) ∙ locked)))
+                  λ _.
+                    wp_pure
+                      (refl, inr (refl, λ _ later. (last, unchanged later, (refl, refl)))))))))
+
+  wp_wake_late :
+      2 ^ 47 ≤ toNat address + 4096
+      → Wp slot
+          (HasResult slot registers the_wake)
+          (λ code. HasResult slot registers the_wake (negErrno code))
+          (wakeLate (private_key address) most_woken)
+          (waker entered false)
+  unfolding wakeLate lookUpLate getMm
+  wp_wake_late is_high =
+      let never : ¬ (IsUsable address) = λ usable. omega (usable.1, is_high) in
+      wp_bind _ _ (
+        wp_bind _ _ (
+          wp_copies_stay _ (
+            wp_bind _ _ (
+              wp_chance _ λ _.
+                wp_fail_if _ _ (λ _. wakes_nobody never _)
+                  λ _. wp_bind _ _ (
+                    wp_bind _ _ (
+                      wp_get λ _ _. wp_pure (
+                        wp_bind _ _ (
+                          wp_chance _
+                            (elim [ true ↦ wp_wake_waiters | false ↦ wp_wake_waiters ])))))))))
+
+  pub wp_wake :
+      Wp slot
+        (HasResult slot registers the_wake)
+        (λ code. HasResult slot registers the_wake (negErrno code))
+        (futexWake (private_key address) count)
+        (entering setup id (in_kernel registers the_wake entered))
+  unfolding futexWake
+  wp_wake = wp_bind _ _ (
+      wp_fail_if _ _
+        (λ malformed.
+          wakes_nobody (λ usable. grind_qf only (sym (is_malformed address) ∙ malformed, usable.0))
+            _)
+        λ well_formed. wp_bind _ _ (
+          wp_get λ now sees.
+            wp_if _ _ _ (λ _. wp_wake_waiters)
+              λ outside.
+                let is_high = is_above now.kernel address well_formed (ap not outside) in
+                wp_bind _ _ (
+                  wp_demand _ (ap not (nothing_there sees.scene address is_high))
+                    (wp_wake_late is_high))))

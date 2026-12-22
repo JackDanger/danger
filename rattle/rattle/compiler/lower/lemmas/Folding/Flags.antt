@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A drop flag is set only while the fold holds a value for the root of its place.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Lowering use call_drop, flags, flags_from, if_full, plain, set_flags, single
+from Rattle.body.specs.Moves use is_within, same_place
+from Rattle.body.specs.Syntax use Place, Variable, deref, field, payload, root_of, variable
+from Rattle.lower.specs.Internal.Statics.Folds use Held, held_by
+from Rattle.lower.specs.Lemmas.Folding.Expressions use Yields
+from Rattle.lower.specs.Lemmas.Folding.States use
+    Agrees, Stage, at, context, not_updated, updated, variable_count, watch, with_flags
+from Rattle.lower.specs.Lemmas.Folding.Trees use
+    Gives, Normally, acting, acts_on, after_found, assigns, runs_both, runs_less, runs_nothing,
+    runs_one
+from Rattle.lower.specs.Lemmas.Folding.Values use Goes
+from RattleDenotation.Context use as_bool, has_type
+from RattleDenotation.Denotation use Flow, normally, run_body
+from RattleDenotation.Expressions use Locals, scalar_value, update
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Constant
+from RattleLanguage.Value use Value, bool
+from RattleLists.Cases use
+    both_true, either_true, not_none, same_found, same_or_not, same_some, unless_true
+from RattleLists.Members use at_in
+from RattleLists.Tests use any-append, any_found
+from RattleMemory.Memory use Memory
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_root : (p q : Place) → same_place p q ≡ true → root_of p ≡ root_of q
+same_root (variable _) (variable _) same = grind_qf only same
+same_root (deref p _) (deref q _) same = same_root p q same
+same_root (field p i _) (field q j _) same = same_root p q (both_true (eqb i j) _ same).1
+same_root (payload p _ _ _) (payload q _ _ _) same =
+    same_root p q (both_true _ (same_place p q) same).1
+same_root _ _ never = absurd (false≢true never)
+
+pub root_of_part : (x : Variable) (place : Place)
+    → is_within (same_place (variable x)) place ≡ true
+    → x ≡ root_of place
+root_of_part _ (variable _) same = grind_qf only same
+root_of_part x (field whole _ _) within = root_of_part x whole within
+root_of_part x (deref owner _) within = root_of_part x owner within
+root_of_part _ _ never = absurd (false≢true never)
+
+abbrev pub IsFull : Held → Place → Type 0
+IsFull held place =
+    (it : Constant) × (held_by held (root_of place) ≡ some it)
+    × (is_within (same_place (variable (root_of place))) place ≡ true)
+
+mod _ (s : Stage) where
+  abbrev has : List Variable → Variable → Bool
+  has xs x = any (eqb x) xs
+
+  mod _ (test : Place → Bool) where
+    is_flag : (start : ℕ) (places : List Place) (x : Variable)
+        → has (flags_from s.lang s.f plain start places test) x ≡ true
+        → (index : ℕ) × (place : Place) × (x ≡ start + index)
+          × (get_elem? places index ≡ some place)
+          × (test place ≡ true)
+    is_flag _ [] _ never = absurd (false≢true never)
+    is_flag start (first ∷ rest) x listed =
+        let later = is_flag (start + 1) rest x in
+        let own = cond (test first) [ start ] [] in
+        let others = flags_from s.lang s.f plain (start + 1) rest test in
+        elim (either_true (has own x) (has others x) (sym (any-append _ own others) ∙ listed)) [
+          | inl here ↦ (0, first, grind only here, refl, grind only here)
+          | inr there ↦
+              let (index, place, is, found, passes) = later there in
+              (suc index, place, omega only is, found, passes)
+        ]
+
+    has_flag : (start : ℕ) (places : List Place) (index : ℕ) (place : Place)
+        → get_elem? places index ≡ some place
+        → test place ≡ true
+        → has (flags_from s.lang s.f plain start places test) (start + index) ≡ true
+    has_flag _ [] _ _ never _ = absurd (not_none never)
+    has_flag start (_ ∷ _) zero _ found passes =
+        let same : eqb (start + 0) start ≡ true = grind_qf in
+        rw (same_some found, passes, same) refl
+    has_flag start (first ∷ rest) (suc index) place found passes =
+        let later = has_flag (start + 1) rest index place found passes in
+        let same : start + suc index ≡ start + 1 + index = omega in
+        rw same (any-append _ (cond (test first) [ start ] []) _ ∙ grind_qf only later)
+
+  record HasSet (bits : ℕ) (xs : List Variable) (old new : Locals) : Type 0 where
+    others : (x : Variable) → has xs x ≡ false → new (at s x) ≡ old (at s x)
+    each : (x : Variable) (value : Value)
+        → new (at s x) ≡ some value
+        → ((has xs x ≡ true) × (scalar_value (context s) Mir.bool bits ≡ some value))
+          ⊎ ((has xs x ≡ false) × (old (at s x) ≡ some value))
+
+  sets_first : (bits : ℕ) (x : Variable) (rest : List Variable) (old new : Locals) (set : Value)
+      → scalar_value (context s) Mir.bool bits ≡ some set
+      → HasSet bits rest (update old (at s x) set) new
+      → HasSet bits (x ∷ rest) old new
+  sets_first _ x rest old _ set is later = record {
+    others = λ y unlisted.
+        let differs : ¬ (y ≡ x) = grind_qf only unlisted in
+        later.others y (grind_qf only unlisted)
+        ∙ not_updated old (at s x) (at s y) set (omega only differs);
+    each = λ y value found. elim (later.each y value found) [
+      | inl (listed, its) ↦ inl (grind_qf only listed, its)
+      | inr (unlisted, was) ↦ elim (same_or_not y x) [
+        | inl same ↦ inl (grind_qf only same,
+            is ∙ ap some (same_found (updated old (at s x) set) (rw same at was)))
+        | inr differs ↦ inr (grind_qf only (unlisted, differs),
+            sym (not_updated old (at s x) (at s y) set (omega only differs)) ∙ was)
+      ]
+    ];
+  }
+
+  sets_all : (bits : ℕ) (xs : List Variable) (body : Mir.Body) (locals : Locals) (memory : Memory)
+      → set_flags s.lang s.f plain bits xs ≡ some body
+      → Goes s body locals memory λ new later. (memory ≡ later) × HasSet bits xs locals new
+  sets_all bits [] _ locals memory is =
+      subst
+        (λ it. Goes s it locals memory λ new later. (memory ≡ later) × HasSet bits [] locals new)
+        (same_some is)
+        (runs_nothing _ _ _
+          (refl, record { others = λ _ _. refl; each = λ _ _ was. inr (refl, was) }))
+  sets_all bits (x ∷ rest) _ locals memory is =
+      let Post =
+        λ (new : Locals) (later : Memory). (memory ≡ later) × HasSet bits (x ∷ rest) locals new in
+      let (more, has_more, same) = bind_found (set_flags s.lang s.f plain bits rest) _ is in
+      let others = λ (its : Locals). sets_all bits rest more its memory has_more in
+      subst (λ it. Goes s it locals memory Post) (same_some same)
+        (runs_both _ _ _ {Between = λ its later. Goes s more its later Post}
+          (assigns _ _ _ (at s x) (Mir.operand (Mir.constant Mir.bool bits)) (λ _. refl)
+            (acts_on _ (scalar_value (context s) Mir.bool bits) _ λ set is_set. acting _ _ λ _.
+              runs_less _ _ _ (others (update locals (at s x) set)) (elim [
+                | normally new ↦ λ _ (stays, has_set).
+                    (stays, sets_first bits x rest locals new set is_set has_set)
+                | _ ↦ λ _ never. never
+              ])))
+          λ _ _ goes. goes)
+
+  mod _ {Full : Place → Type 0} {held : Held} {locals : Locals} {memory : Memory}
+      (agrees : Agrees s Full held locals memory) where
+    pub narrowed : {Now : Place → Type 0}
+        → ((flag : ℕ) (place : Place)
+            → get_elem? s.f.flagged flag ≡ some place
+            → Full place
+            → Now place)
+        → Agrees s Now held locals memory
+    narrowed more =
+        with_flags s agrees locals (λ _ _. refl)
+          λ flag place value found is. elim (agrees.flags flag place value found is) [
+            | inl clear ↦ inl clear
+            | inr full ↦ inr (more flag place found full)
+          ]
+
+    sets : {Now : Place → Type 0} (bits : ℕ) (test : Place → Bool) (body : Mir.Body)
+        → set_flags s.lang s.f plain bits (flags s.lang s.f plain test) ≡ some body
+        → ((place : Place) (value : Value)
+            → test place ≡ true
+            → scalar_value (context s) Mir.bool bits ≡ some value
+            → (bool false ≡ value) ⊎ Now place)
+        → ((place : Place) → test place ≡ false → Full place → Now place)
+        → Goes s body locals memory (Agrees s Now held)
+    sets {Now} bits test body is if_set if_not =
+        let xs = flags s.lang s.f plain test in
+        runs_less _ _ _ (sets_all bits xs body locals memory is) (elim [
+          | normally new ↦ λ _ (stays, has_set). subst (Agrees s Now held new) stays (
+              with_flags s agrees new
+                (λ x below.
+                  has_set.others x
+                    (unless_listed x λ index _ at_index _ _. omega only (below, at_index)))
+                λ flag place value found its.
+                  elim (has_set.each (variable_count s + flag) value its) [
+                    | inl (listed, is_set) ↦
+                        let (index, own, at_index, is_own, passes) =
+                          is_flag test _ s.f.flagged _ listed in
+                        let same : index ≡ flag = omega only at_index in
+                        if_set place value (rw (same_found found (rw same at is_own)) passes) is_set
+                    | inr (unlisted, was) ↦ elim (agrees.flags flag place value found was) [
+                      | inl clear ↦ inl clear
+                      | inr full ↦ inr (
+                          if_not place
+                            (unless_true _ λ passes.
+                              false≢true (
+                                sym unlisted ∙ has_flag test _ s.f.flagged flag place found passes))
+                            full)
+                    ]
+                  ])
+          | _ ↦ λ _ never. never
+        ])
+      where
+        unless_listed : (x : Variable)
+            → ((index : ℕ) (place : Place)
+                → x ≡ variable_count s + index
+                → get_elem? s.f.flagged index ≡ some place
+                → ¬ (test place ≡ true))
+            → has (flags s.lang s.f plain test) x ≡ false
+        unless_listed x never = unless_true _ λ listed.
+            let (index, place, at_index, found, passes) = is_flag test _ s.f.flagged x listed in
+            never index place at_index found passes
+
+    pub clears : (test : Place → Bool) (body : Mir.Body)
+        → set_flags s.lang s.f plain 0 (flags s.lang s.f plain test) ≡ some body
+        → Goes s body locals memory (Agrees s (λ place. Full place × (test place ≡ false)) held)
+    clears test body is =
+        let fits = has_type (context s) (bool false) Mir.bool in
+        sets 0 test body is (λ _ _ _ is_set. inl (only_if_found fits (bool false) is_set).1)
+          λ _ fails full. (full, fails)
+
+    pub fills : (test : Place → Bool) (body : Mir.Body)
+        → set_flags s.lang s.f plain 1 (flags s.lang s.f plain test) ≡ some body
+        → Goes s body locals memory (Agrees s (λ place. Full place ⊎ (test place ≡ true)) held)
+    fills test body is = sets 1 test body is (λ _ _ passes _. inr (inr passes)) λ _ _ full. inl full
+
+    mod _ (place : Place) (is_empty : held_by held (root_of place) ≡ none)
+        (is_full : (it : Place) → Full it → IsFull held it) (dropping : Mir.Body) where
+      tests_flag : (flag : Variable)
+          → has (flags s.lang s.f plain (same_place place)) flag ≡ true
+          → Goes s
+              (single (Mir.Statement.cond (Mir.copy (at s flag)) dropping Mir.skip))
+              locals memory
+              (Agrees s Full held)
+      tests_flag flag listed =
+          let (index, own, at_index, found, same) =
+            is_flag (same_place place) _ s.f.flagged flag listed in
+          runs_one _ _ _ _ (
+            after_found _ (bind (locals (at s flag)) as_bool) λ holds is.
+              let (value, has_value, is_bool) = bind_found (locals (at s flag)) as_bool is in
+              elim (agrees.flags index own value found (rw at_index at has_value)) [
+                | inl clear ↦
+                    let fails : false ≡ holds = same_some (rw (← clear) at is_bool) in
+                    rw (← fails) (runs_nothing (watch s) (context s) s.types agrees).gives
+                | inr full ↦ absurd (not_none (
+                      sym is_empty
+                      ∙ ap (held_by held) (same_root place own same)
+                      ∙ (is_full own full).1))
+              ])
+
+      pub skips : (body : Mir.Body)
+          → any (same_place place) s.f.flagged ≡ true
+          → if_full s.lang s.f plain place dropping ≡ some body
+          → Goes s body locals memory (Agrees s Full held)
+      skips body is_flagged is =
+          let (own, listed, same) = any_found (same_place place) s.f.flagged is_flagged in
+          let (index, found) = at_in s.f.flagged listed in
+          subst (λ it. Goes s it locals memory (Agrees s Full held)) (same_some is)
+            (by_flags (flags s.lang s.f plain (same_place place)) refl _
+              (has_flag (same_place place) _ s.f.flagged index own found same))
+        where
+          by_flags : (all : List Variable)
+              → flags s.lang s.f plain (same_place place) ≡ all
+              → (flag : Variable) → has (flags s.lang s.f plain (same_place place)) flag ≡ true
+              → Goes s
+                  (elim (flags s.lang s.f plain (same_place place)) [
+                    | [] ↦ dropping
+                    | flag ∷ _ ↦
+                        single (Mir.Statement.cond (Mir.copy (at s flag)) dropping Mir.skip)
+                  ])
+                  locals memory
+                  (Agrees s Full held)
+          by_flags [] empty _ listed = absurd (false≢true (rw empty at listed))
+          by_flags (first ∷ _) are _ _ =
+              let same : eqb first first ≡ true = grind_qf in
+              rw are (tests_flag first (rw (are, same) refl))

@@ -1,0 +1,736 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Structs, enums, tuples and arrays: their literals and their fields.
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasOpenVariant };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasAnyTy, HasError, HasExpr, HasField, HasItem, HasTy, Makes, error_needs
+};
+ghost { from Rattle.types.specs.Closure.Closed use HasFields };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+ghost { from native.List use get_elem? as slice_get };
+
+mod elements;
+mod offsets;
+mod tuples;
+
+use super::Checker;
+use super::calls::Arguments;
+use super::closures::is_checked_late;
+use super::derefs::Derefs;
+use super::steps::{Rest, Step, done};
+use crate::tree::Filling;
+use crate::{Error, Expr, ExprKind, Missing, Run};
+use base::{SmallVec, Span, checked};
+use resolve::Value;
+use syntax::List;
+use types::{Definition, Field, Form, Head, Item, LangItem, Ty, Variant};
+
+/// A value of a struct or an enum, some of whose fields have been checked.
+#[derive(Clone, Copy)]
+pub(super) struct OpenVariant<'src> {
+    span: Span,
+    ty: Ty,
+    index: u32,
+    item: &'src Item,
+    variant: &'src Variant,
+    /// The position of the next field to check.
+    next: usize,
+    fields: Filling,
+}
+
+/// What is written between the braces of a struct's literal.
+#[derive(Clone, Copy)]
+pub(super) struct Braced<'src> {
+    fields: List<'src, syntax::FieldValue<'src>>,
+    base: Option<syntax::Expr<'src>>,
+}
+
+/// A tuple or an array, some of whose elements have been checked.
+#[derive(Clone, Copy)]
+pub(super) struct Elements<'src> {
+    span: Span,
+    ty: Ty,
+    types: ElementTypes,
+    /// Whether an array's closures have become pointers. Their type is then no expectation.
+    is_joined: bool,
+    /// Whether nothing else shares an array's type, so that a later element may weaken it.
+    is_open: bool,
+    written: Arguments<'src>,
+    next: usize,
+    fields: Filling,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ElementTypes {
+    /// An array's.
+    Shared(Ty),
+    /// A tuple's.
+    Each(Run),
+}
+
+impl<'src> Checker<'src> {
+    /// Resolution should give only constructors that have one.
+    pub(super) fn variant(&self, ty: Ty, index: u32) -> Option<(&'src Item, &'src Variant)>
+        requires { HasTy self.now.cx ty }
+        ensures {
+            IfSome result
+              (λ it. HasItem self.now.cx it.0.now × HasFields it.0.now.table it.1.now.fields)
+        }
+    {
+        let Head::Named(id) = self.cx.head(ty) else {
+            return None;
+        };
+        let (item, definition) = self.cx.definition(id);
+        Some((item, definition.variants().get(index as usize)?))
+    }
+
+    pub(super) fn has_form(&self, ty: Ty, variant: u32, form: Form) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        let Some((_, declared)) = self.variant(ty, variant) else {
+            self.cx.note_flaw();
+            return false;
+        };
+        declared.form() == form && self.is_complete(declared)
+    }
+
+    /// It is false if the variant is `#[non_exhaustive]`, and from another crate.
+    pub(super) fn is_complete(&self, variant: &Variant) -> bool {
+        self.cx.scope().can_see(variant.complete_in())
+    }
+
+    pub(super) fn hides_fields(&self, variant: &Variant) -> bool {
+        variant.has_hidden_fields() || !self.is_complete(variant)
+    }
+
+    /// The error for a variant of which only these fields are written.
+    #[cold]
+    pub(super) fn missing_fields<T>(&self, ty: Ty, index: u32, written: &[(u32, T)]) -> Error
+        requires { HasTy self.now.cx ty }
+        ensures { error_needs result ≡ 0 }
+    {
+        match self.variant(ty, index) {
+            Some((item, variant)) if self.can_see_fields(variant) => Error::MissingFields(
+                Missing::fields(item.id(), index, &left_out(variant, written)),
+            ),
+            _ => Error::HiddenFields,
+        }
+    }
+
+    pub(super) fn can_see_fields(&self, variant: &Variant) -> bool {
+        for field in variant.fields() {
+            if !self.cx.scope().can_see(field.visibility()) {
+                return false;
+            }
+        }
+        !self.hides_fields(variant)
+    }
+
+    /// A program that named a `PinRef`'s field could pin any place.
+    fn can_name(&self, item: &Item, field: &Field) -> bool {
+        self.cx.scope().can_see(field.visibility())
+            && (item.lang() != Some(LangItem::PinRef) || self.cx.is_in_library())
+    }
+
+    /// Reports a field that is private.
+    pub(super) fn field_type(&mut self, span: Span, item: &Item, field: &Field, whole: Ty) -> Ty
+        requires {
+            HasItem self.old.cx item.now × Has item.now.table field.now.ty × HasTy self.old.cx whole
+        }
+        ensures { Makes self.old.cx self.new.cx result }
+    {
+        if !self.can_name(item, field) {
+            self.report(span, Error::PrivateField);
+        }
+        self.instantiate_field(span, item, field, whole)
+    }
+
+    /// The index and the type of the field that is written at this position, in a variant that
+    /// hides none.
+    pub(super) fn field_at(
+        &mut self,
+        span: Span,
+        item: &Item,
+        variant: &Variant,
+        position: usize,
+        whole: Ty,
+    ) -> (u32, Ty)
+        requires {
+            HasItem self.old.cx item.now
+            × HasTy self.old.cx whole
+            × HasFields item.now.table variant.now.fields
+        }
+        ensures { Grows self.old.cx self.new.cx × HasTy self.new.cx result.1 }
+    {
+        let fields = variant.fields();
+        for index in 0..fields.len() {
+            if fields[index].position() as usize == position {
+                return (
+                    checked::to_u32(index),
+                    self.field_type(span, item, &fields[index], whole),
+                );
+            }
+        }
+        self.cx.note_flaw();
+        (0, whole)
+    }
+
+    fn instantiate_field(&mut self, span: Span, item: &Item, field: &Field, whole: Ty) -> Ty
+        requires {
+            HasItem self.old.cx item.now × Has item.now.table field.now.ty × HasTy self.old.cx whole
+        }
+        ensures { Makes self.old.cx self.new.cx result }
+    {
+        let arguments = SmallVec::from_slice(self.cx.children(whole));
+        let ty = self
+            .cx
+            .instantiate_counting(item, field.ty(), arguments.as_slice());
+        self.cx.defer(span);
+        ty
+    }
+
+    pub(super) fn field(&mut self, span: Span, name: syntax::Ident<'src>, written: Expr) -> Expr
+        requires { HasExpr self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let mut base = written;
+        let written_ty = self.cx.ty(base);
+        let mut has_private = false;
+
+        let mut derefs = Derefs::new();
+        loop {
+            let ty = self.cx.ty(base);
+            match self.head(ty) {
+                Head::Tuple => {
+                    if let Ok(index) = name.as_str().parse::<u32>()
+                        && (name.as_str() == "0" || !name.as_str().starts_with("0"))
+                        && let Some(field) = self.field_of_tuple(span, base, index)
+                    {
+                        return field;
+                    }
+                }
+                Head::Named(id) if self.cx.definition(id).1.is_union() => {
+                    let (item, definition) = self.cx.definition(id);
+                    if let Some((index, field)) = union_field_named(definition, name.as_str()) {
+                        if self.can_name(item, field) {
+                            let field_ty = self.instantiate_field(span, item, field, ty);
+                            let read = self.cx.add(ExprKind::Field(base, index), field_ty, span);
+                            if !self.is_unsafe {
+                                self.union_fields_outside_unsafe.push(read);
+                            }
+                            return read;
+                        }
+                        has_private = true;
+                    }
+                }
+                Head::Named(id) => {
+                    if let Some((is_mut, dst, elem)) = self.cx.as_custom_dst_ref(ty)
+                        && let Head::Named(dst_id) = self.cx.head(dst)
+                    {
+                        let (dst_item, dst_def) = self.cx.definition(dst_id);
+                        if let Some(variant) = dst_def.variants().first()
+                            && let Some((_, field)) = field_named(variant, name.as_str())
+                        {
+                            if self.can_name(dst_item, field) {
+                                let slice_lang = if is_mut {
+                                    LangItem::MutSlice
+                                } else {
+                                    LangItem::RefSlice
+                                };
+                                if let Some(slice_ty) = self.wide_type(slice_lang, elem) {
+                                    return self.cx.add(ExprKind::Field(base, 0), slice_ty, span);
+                                }
+                            }
+                            has_private = true;
+                        }
+                    }
+                    let (item, definition) = self.cx.definition(id);
+                    // A future has no variant.
+                    if !definition.is_enum()
+                        && let Some(variant) = definition.variants().first()
+                        && let Some((index, field)) = field_named(variant, name.as_str())
+                    {
+                        if self.can_name(item, field) {
+                            let field_ty = self.instantiate_field(span, item, field, ty);
+                            return self.cx.add(ExprKind::Field(base, index), field_ty, span);
+                        }
+                        has_private = true;
+                    }
+                }
+                _ => {}
+            }
+
+            let Some(next) = self.next_deref(&mut derefs, base) else {
+                break;
+            };
+            base = next;
+        }
+
+        let error = if has_private {
+            Error::PrivateField
+        } else {
+            Error::NoSuchField(written_ty)
+        };
+        self.reject_type(self.at(name.span()), self.cx.ty(base), error)
+    }
+
+    pub(super) fn construct(
+        &mut self,
+        span: Span,
+        ty: Ty,
+        variant: u32,
+        fields: &[(u32, Expr)],
+    ) -> Expr
+        requires { HasTy self.old.cx ty × All (HasField self.old.cx) fields.now }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let run = self.cx.add_fields(fields);
+        self.cx.add(ExprKind::Construct(variant, run), ty, span)
+    }
+
+    /// `ty` is what a constructor's path says.
+    pub(super) fn construct_as_written(
+        &mut self,
+        span: Span,
+        ty: Ty,
+        variant: u32,
+        fields: &[(u32, Expr)],
+    ) -> Expr
+        requires { HasTy self.old.cx ty × All (HasField self.old.cx) fields.now }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let value = self.construct(span, ty, variant, fields);
+        self.with_lifetimes_of(value, ty)
+    }
+
+    /// Inference ignores lifetimes and levels, so this keeps those of a written type.
+    pub(super) fn with_lifetimes_of(&mut self, value: Expr, written: Ty) -> Expr
+        requires { HasExpr self.old.cx value × HasTy self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if self.cx.names_lifetime_or_level(written) {
+            self.cx.add(
+                ExprKind::Ascribe(value, written),
+                written,
+                self.cx.span(value),
+            )
+        } else {
+            value
+        }
+    }
+
+    pub(super) fn struct_literal(
+        &mut self,
+        span: Span,
+        path: syntax::Path<'src>,
+        fields: List<'src, syntax::FieldValue<'src>>,
+        base: Option<syntax::Expr<'src>>,
+        expected: Option<Ty>,
+    ) -> Step
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let (ty, index) = match self.resolve_path(path, true, None) {
+            Some(Value::Constructor(ty, index)) => (ty, index),
+            Some(Value::Item(..) | Value::ConstParameter(_)) => {
+                return done(self.reject(span, Error::WrongConstructor));
+            }
+            None => return done(self.stand_in(span)),
+        };
+        let index = match self.union_variant(ty, fields, base) {
+            Some(Ok(variant)) => variant,
+            Some(Err(error)) => return done(self.reject(span, error)),
+            None => index,
+        };
+        let Some(begun) = self.open_variant(span, ty, index, fields.len()) else {
+            return done(self.reject(span, Error::Internal));
+        };
+        self.anticipate(ty, expected);
+        self.next_named_field(begun, Braced { fields, base })
+    }
+
+    /// A union's literal writes exactly one field, and so makes that field's variant. It is `None` for
+    /// any other type.
+    fn union_variant(
+        &self,
+        ty: Ty,
+        fields: List<'src, syntax::FieldValue<'src>>,
+        base: Option<syntax::Expr<'src>>,
+    ) -> Option<Result<u32, Error>>
+        requires { HasTy self.now.cx ty }
+    {
+        let Head::Named(id) = self.cx.head(ty) else {
+            return None;
+        };
+        let definition = self.cx.definition(id).1;
+        if !definition.is_union() {
+            return None;
+        }
+        if fields.len() != 1 || base.is_some() {
+            return Some(Err(Error::UnionLiteral));
+        }
+        let name = fields.element(0).name();
+        Some(match union_field_named(definition, name.as_str()) {
+            Some((index, _)) => Ok(index),
+            None => Err(Error::NoSuchField(ty)),
+        })
+    }
+
+    /// `written` is how many fields the literal has.
+    fn open_variant(
+        &self,
+        span: Span,
+        ty: Ty,
+        index: u32,
+        written: usize,
+    ) -> Option<OpenVariant<'src>>
+        requires { HasTy self.now.cx ty }
+        ensures { IfSome result (HasOpenVariant self.now.cx) }
+    {
+        let (item, variant) = self.variant(ty, index)?;
+        Some(OpenVariant {
+            span,
+            ty,
+            index,
+            item,
+            variant,
+            next: 0,
+            fields: Filling::new(written),
+        })
+    }
+
+    fn next_named_field(&mut self, begun: OpenVariant<'src>, written: Braced<'src>) -> Step
+        requires { HasOpenVariant self.old.cx begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if begun.next >= written.fields.len() {
+            return self.struct_after_fields(begun, written.base);
+        }
+        let source = written.fields.element(begun.next);
+        let name_span = self.at(source.name().span());
+        let Some((field, declared)) = field_named(begun.variant, source.name().as_str()) else {
+            return done(self.reject(name_span, Error::NoSuchField(begun.ty)));
+        };
+        if mentions(self.cx.fields(begun.fields.run()), field) {
+            return done(self.reject(name_span, Error::RepeatedField));
+        }
+
+        let field_ty = self.field_type(name_span, begun.item, declared, begun.ty);
+        let later = OpenVariant {
+            next: begun.next + 1,
+            ..begun
+        };
+        self.coerced(
+            source.value(),
+            field_ty,
+            Rest::NamedField(later, written, field),
+        )
+    }
+
+    pub(super) fn after_named_field(
+        &mut self,
+        begun: OpenVariant<'src>,
+        written: Braced<'src>,
+        field: (u32, Expr),
+    ) -> Step
+        requires { HasOpenVariant self.old.cx begun × HasField self.old.cx field }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let fields = self.cx.fill_field(begun.fields, field);
+        self.next_named_field(OpenVariant { fields, ..begun }, written)
+    }
+
+    fn struct_after_fields(
+        &mut self,
+        begun: OpenVariant<'src>,
+        base: Option<syntax::Expr<'src>>,
+    ) -> Step
+        requires { HasOpenVariant self.old.cx begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if self.hides_fields(begun.variant)
+            || (base.is_none() && begun.next < begun.variant.fields().len())
+        {
+            let error = self.missing_fields(
+                begun.ty,
+                begun.index,
+                self.cx.fields(begun.fields.run()),
+            );
+            return done(self.reject(begun.span, error));
+        }
+        match base {
+            Some(source) => self.update(begun, source),
+            None => done(self.end_variant(begun)),
+        }
+    }
+
+    fn end_variant(&mut self, begun: OpenVariant<'src>) -> Expr
+        requires { HasOpenVariant self.old.cx begun }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let kind = ExprKind::Construct(begun.index, begun.fields.run());
+        let value = self.cx.add(kind, begun.ty, begun.span);
+        self.with_lifetimes_of(value, begun.ty)
+    }
+
+    /// `Struct { fields, ..base }`
+    fn update(&mut self, begun: OpenVariant<'src>, source: syntax::Expr<'src>) -> Step
+        requires { HasOpenVariant self.old.cx begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let (span, ty) = (begun.span, begun.ty);
+        if matches!(self.cx.head(ty), Head::Named(id) if self.cx.definition(id).1.is_enum()) {
+            return done(self.reject(span, Error::WrongConstructor));
+        }
+        let declared = begun.variant.fields();
+        for index in 0..declared.len() {
+            if !mentions(self.cx.fields(begun.fields.run()), checked::to_u32(index))
+                && !self.cx.scope().can_see(declared[index].visibility())
+            {
+                return done(self.reject(span, Error::PrivateField));
+            }
+        }
+        self.coerced(source, ty, Rest::Base(begun))
+    }
+
+    pub(super) fn update_after_base(&mut self, begun: OpenVariant<'src>, base: Expr) -> Expr
+        requires { HasOpenVariant self.old.cx begun × HasExpr self.old.cx base }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let kind = ExprKind::Update(begun.fields.run(), base);
+        let value = self.cx.add(kind, begun.ty, begun.span);
+        self.with_lifetimes_of(value, begun.ty)
+    }
+
+    /// `Some(x)`
+    pub(super) fn tuple_literal(
+        &mut self,
+        span: Span,
+        path: syntax::Path<'src>,
+        constructor: (Ty, u32),
+        arguments: Arguments<'src>,
+        expected: Option<Ty>,
+    ) -> Step
+        requires { HasTy self.old.cx constructor.0 × HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        match self.open_tuple_variant(span, constructor, arguments.len()) {
+            Ok(begun) => {
+                self.anticipate(begun.ty, expected);
+                self.next_positional_field(begun, path, arguments)
+            }
+            Err(error) => {
+                let stand_in = self.reject(span, error);
+                done(self.as_called(span, path, stand_in))
+            }
+        }
+    }
+
+    fn open_tuple_variant(
+        &self,
+        span: Span,
+        constructor: (Ty, u32),
+        count: usize,
+    ) -> Result<OpenVariant<'src>, Error>
+        requires { HasTy self.now.cx constructor.0 }
+        ensures { IfOk result (HasOpenVariant self.now.cx) × IfErr result (HasError self.now.cx) }
+    {
+        let Some(begun) = self.open_variant(span, constructor.0, constructor.1, count) else {
+            return Err(Error::Internal);
+        };
+        if begun.variant.form() != Form::Tuple {
+            return Err(Error::WrongConstructor);
+        }
+        if self.hides_fields(begun.variant) {
+            return Err(Error::PrivateField);
+        }
+        if count != begun.variant.fields().len() {
+            return Err(Error::WrongArgumentCount {
+                expected: begun.variant.fields().len(),
+                found: count,
+            });
+        }
+        Ok(begun)
+    }
+
+    fn next_positional_field(
+        &mut self,
+        so_far: OpenVariant<'src>,
+        path: syntax::Path<'src>,
+        arguments: Arguments<'src>,
+    ) -> Step
+        requires { HasOpenVariant self.old.cx so_far }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let mut begun = so_far;
+        while is_checked_late(arguments, begun.next) {
+            begun = self.skip_field(begun);
+        }
+        if begun.next >= arguments.len() {
+            return self.next_late_field(begun, path, arguments, 0);
+        }
+
+        let (field, field_ty) = self.field_at(
+            begun.span,
+            begun.item,
+            begun.variant,
+            begun.next,
+            begun.ty,
+        );
+        let later = OpenVariant {
+            next: begun.next + 1,
+            ..begun
+        };
+        self.coerced(
+            arguments.element(begun.next),
+            field_ty,
+            Rest::PositionalField(later, path, arguments, field),
+        )
+    }
+
+    /// Holds the place of a closure that is checked late.
+    fn skip_field(&mut self, begun: OpenVariant<'src>) -> OpenVariant<'src>
+        requires { HasOpenVariant self.old.cx begun }
+        ensures { Grows self.old.cx self.new.cx × HasOpenVariant self.new.cx result }
+    {
+        let (field, ty) = self.field_at(
+            begun.span,
+            begun.item,
+            begun.variant,
+            begun.next,
+            begun.ty,
+        );
+        let placeholder = self.placeholder(begun.span, ty);
+        OpenVariant {
+            next: begun.next.saturating_add(1),
+            fields: self.cx.fill_field(begun.fields, (field, placeholder)),
+            ..begun
+        }
+    }
+
+    fn next_late_field(
+        &mut self,
+        begun: OpenVariant<'src>,
+        path: syntax::Path<'src>,
+        arguments: Arguments<'src>,
+        start: usize,
+    ) -> Step
+        requires { HasOpenVariant self.old.cx begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        for position in start..arguments.len() {
+            if let Some(placeholder) = self.placeholder_at(begun, position)
+                && is_checked_late(arguments, position)
+            {
+                let rest = Rest::LateField(begun, path, arguments, position);
+                return self.coerced(arguments.element(position), self.cx.ty(placeholder), rest);
+            }
+        }
+        let literal = self.end_variant(begun);
+        done(self.as_called(begun.span, path, literal))
+    }
+
+    fn placeholder_at(&self, begun: OpenVariant<'src>, position: usize) -> Option<Expr>
+        requires { HasOpenVariant self.now.cx begun }
+        ensures { IfSome result (HasExpr self.now.cx) }
+    {
+        let &(_, value) = self.cx.fields(begun.fields.run()).get(position)?;
+        if matches!(self.cx.kind(value), ExprKind::Unreachable) {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn after_late_field(
+        &mut self,
+        begun: OpenVariant<'src>,
+        path: syntax::Path<'src>,
+        arguments: Arguments<'src>,
+        position: usize,
+        value: Expr,
+    ) -> Step
+        requires { HasOpenVariant self.old.cx begun × HasExpr self.old.cx value }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if let Some(placeholder) = self.placeholder_at(begun, position) {
+            self.fill_placeholder(placeholder, value);
+        }
+        self.next_late_field(begun, path, arguments, position.saturating_add(1))
+    }
+
+    pub(super) fn after_positional_field(
+        &mut self,
+        begun: OpenVariant<'src>,
+        path: syntax::Path<'src>,
+        arguments: Arguments<'src>,
+        field: (u32, Expr),
+    ) -> Step
+        requires { HasOpenVariant self.old.cx begun × HasField self.old.cx field }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let fields = self.cx.fill_field(begun.fields, field);
+        self.next_positional_field(OpenVariant { fields, ..begun }, path, arguments)
+    }
+
+    fn as_called(&mut self, span: Span, path: syntax::Path<'src>, literal: Expr) -> Expr
+        requires { HasExpr self.old.cx literal }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if self.cx.goes_through_type(path) {
+            self.called(span, literal)
+        } else {
+            literal
+        }
+    }
+}
+
+/// A union's variants are its fields, each alone. Its field's index is its variant's.
+pub(super) fn union_field_named<'a>(definition: &'a Definition, name: &str) -> Option<(u32, &'a Field)> {
+    let variants = definition.variants();
+    for index in 0..variants.len() {
+        if let Some(field) = variants[index].fields().first()
+            && field.name() == name
+        {
+            return Some((checked::to_u32(index), field));
+        }
+    }
+    None
+}
+
+pub(super) fn field_named<'a>(variant: &'a Variant, name: &str) -> Option<(u32, &'a Field)>
+    ensures { IfSome result (λ it. slice_get variant.now.fields it.0 ≡ Some it.1.now) }
+{
+    for index in 0..variant.fields().len() {
+        let field = &variant.fields()[index];
+        if field.name() == name {
+            return Some((checked::to_u32(index), field));
+        }
+    }
+    None
+}
+
+fn left_out<T>(variant: &Variant, written: &[(u32, T)]) -> Vec<u32> {
+    let mut missing = Vec::new();
+    for field in 0..checked::to_u32(variant.fields().len()) {
+        if !mentions(written, field) {
+            missing.push(field);
+        }
+    }
+    missing
+}
+
+pub(super) fn mentions<T>(fields: &[(u32, T)], index: u32) -> bool {
+    for field in fields {
+        if field.0 == index {
+            return true;
+        }
+    }
+    false
+}

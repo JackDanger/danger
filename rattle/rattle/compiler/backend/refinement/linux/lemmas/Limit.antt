@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `main`'s limit says beyond a snapshot: why a process ends, and which calls a filter may ban.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Claim use source_of
+from Rattle.linux.specs.Executable use IsAlwaysNeeded, IsCallFor, NeedsCall
+from Rattle.linux.specs.Lemmas.Claim use is_safe, when_launched
+from Rattle.linux.specs.Lemmas.Traces use either_way, logs_request, names_request
+from Rattle.linux.specs.Settings use config_at, inputs_of, launched
+from RattleBehavior.Behavior use
+    Behavior, Explanation, HangingCalls, IsSafe, MayReach, Shows, Source, StartsIn, Status,
+    as_loaded, is_deadlocked, next_operation
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use last_step, steps_to
+from RattleBehavior.Proofs.Statics use same_steps
+from RattleDenotation.Operations use Builtin, abort, system_call
+from RattleDenotation.Platform use Event, SystemRequest, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Limit use DoesOnly, IsRequestable, KeepsWithin, RequestsOnly
+from RattleGuarantees.Verified use IsCorrectForAllInputs
+from RattleLanguage.Options use any, bind, without
+from RattleLanguage.Syntax use FunctionId, heap_overflow
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMachine.Machine use
+    State, StepBy, Steps, aborted, awaken, calls_platform, exhausts, faulted, halted, halts,
+    is_asleep, misuses_platform, moves, running, schedules, trace_of, wakes_up
+from RattleMachine.Proofs.Progress use progress
+from RattleMachine.Thread use Thread, at_node, chooses
+from RattleMachine.World use Sleeper, World
+from RattleTrees.Node use op
+from X86User.Abi.Elf use File
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Execve.Loaded use Launch, loadable
+from X86User.Machine.Interface use U64
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+-- ## A source that keeps a limit
+
+pub record IsLimited (source : Source) (Allowed : Builtin → Type 0) : Type 0 where
+  pub never_faults : IsSafe source
+  pub does_only : DoesOnly (as_loaded source.config source.program) source.main Allowed
+
+-- A verdict gives one for each launch, and each test that passes all that its limit allows.
+pub is_limited {κ μ} : {program : Program} {main : FunctionId} {claim : Inputs → Claim {κ, μ}}
+    → IsCorrectForAllInputs linux_loader program main claim
+    → (file : File) (launch : Launch) → loadable file launch ≡ true
+    → (locals_size : ℕ) (config : RuntimeConfig) {Allowed : Builtin → Type 0}
+    → (claim (inputs_of launch)).limit ≡ some Allowed
+    → (may : Builtin → Bool) → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → IsLimited (launched launch locals_size (source_of config program main)) λ it. may it ≡ true
+is_limited {program} {main} is_correct file launch loads locals_size config has_limit may passes =
+    let given = config_at launch locals_size config in
+    let source = source_of given program main in
+    let correct = when_launched is_correct file launch loads locals_size config in
+    let within = λ (first : State) (starts : StartsIn source first).
+      subst (KeepsWithin (as_loaded given program) source.main) has_limit
+        (correct first starts).keeps_limit may passes in
+    record {
+      never_faults = is_safe given program main correct;
+      does_only = record {
+        requests = λ trace it. (within it.0 it.2).requests trace it;
+        panics = λ trace it. (within it.0 it.1).panics trace it;
+        runs_out_of_heap = λ trace it. (within it.0 it.1).runs_out_of_heap trace it;
+      };
+    }
+
+abbrev IsNoFault : State → Type 0
+IsNoFault (halted faulted _) = ⊥
+IsNoFault _ = Unit
+
+shows_no_fault : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → IsNoFault state
+shows_no_fault (is_deadlocked {state = halted _ _} never) = absurd never
+shows_no_fault _ = tt
+
+none_left : {A : Type 0} (test : A → Bool) (items : List A) → any test (without test items) ≡ false
+none_left _ [] = refl
+none_left test (_ ∷ rest) = grind_qf (none_left test rest)
+
+mod _ {source : Source} {Allowed : Builtin → Type 0} (limited : IsLimited source Allowed) where
+  abbrev Asks : List Event → Type 0
+  Asks = RequestsOnly source.program.system_calls Allowed
+
+  abbrev IsReached : State → Type 0
+  IsReached last = (first : State) × StartsIn source first × Steps source.program first last
+
+  loaded_steps : {first last : State}
+      → Steps source.program first last
+      → Steps (as_loaded source.config source.program) first last
+  loaded_steps steps =
+      same_steps source.program (as_loaded source.config source.program).statics steps
+
+  asks_only : (last : State) → IsReached last → ∥ Asks (trace_of last) ∥₁
+  asks_only last (first, starts, steps) =
+      limited.does_only.requests _ (first, last, starts, loaded_steps steps, refl)
+
+  -- ## The run that `has_cause` gives
+
+  mod _ {may_hang : HangingCalls} {behavior : Behavior}
+      (why : Explanation source may_hang behavior) where
+    -- Unlike a snapshot's, this trace has a call that exits.
+    pub cause_asks_only : (time : ℕ)
+        → ∥ RequestsOnly source.program.system_calls Allowed (trace_of (why.run.state time)) ∥₁
+    cause_asks_only time = asks_only (why.run.state time) (_, why.starts, steps_to why.run time)
+
+    pub cause_may_lack_heap : (time : ℕ) (trace : List Event)
+        → why.run.state time ≡ halted (aborted heap_overflow) trace
+        → ∥ Allowed (abort heap_overflow) ∥₁
+    cause_may_lack_heap time trace same = limited.does_only.runs_out_of_heap trace (why.run.state 0,
+        why.starts,
+        loaded_steps (subst (Steps source.program (why.run.state 0)) same (steps_to why.run time)))
+
+  -- ## A filter
+
+  -- The limit allows some call by that name. It can't ban any other operation.
+  abbrev pub MayDo : Builtin → Type 0
+  MayDo (system_call name _) = ∥ (
+      (it : SystemRequest) × (it.name ≡ name)
+      × IsRequestable source.program.system_calls Allowed it) ∥₁
+  MayDo _ = Unit
+
+  abbrev NextMayDo : Thread → Type 0
+  NextMayDo (at_node (op (inl operation) _) _) = MayDo operation
+  NextMayDo _ = Unit
+
+  the_last : (trace : List Event) (id : ℕ) (it : SystemRequest)
+      → Asks (trace ++ [ requested id it ])
+      → IsRequestable source.program.system_calls Allowed it
+  the_last [] _ _ asks = asks.0
+  the_last (requested _ _ ∷ rest) id it asks = the_last rest id it asks.1
+  the_last (_ ∷ rest) id it asks = the_last rest id it asks
+
+  -- A thread that is at a call can only make its request or fault.
+  by_its_step : (threads : List Thread) (world : World) (me : ℕ) {thread : Thread} {after : State}
+      → StepBy source.program threads world me thread after
+      → IsReached after
+      → NextMayDo thread
+  by_its_step _ world me (calls_platform name operands _ _ junk it _ same) reached =
+      let target = source.program.declarations.target in
+      let row = source.program.system_calls name in
+      let logs = logs_request target me row name operands junk world same in
+      let asked = world.trace ++ [ requested me it.request ] in
+      let if_logged =
+        λ (last : State) (has_it : asked ≡ trace_of last) (is_reached : IsReached last).
+          subst⁻¹ (λ trace. ∥ Asks trace ∥₁) has_it (asks_only last is_reached) in
+      ∥∥₁_map
+        (either_way (λ last. IsReached last → ∥ Asks asked ∥₁) it.row.exits _ _
+          (if_logged (halted _ _) logs) (if_logged (running _ _) logs) reached)
+        λ asks. (it.request, names_request target me row name operands junk world same,
+          the_last world.trace me it.request asks)
+  by_its_step _ world _ (misuses_platform _ _ _ _ _ _) reached =
+      absurd (
+        ∥∥₁_elim (limited.never_faults faulted world.trace reached) ⊥_prop
+          λ it. shows_no_fault it.2)
+  by_its_step _ _ _ (halts (at_node (op (inl (system_call _ _)) _) _) _ never) _ =
+      absurd (cc only never)
+  by_its_step _ _ _ (exhausts (at_node (op (inl (system_call _ _)) _) _) never) _ =
+      absurd (cc only never)
+  by_its_step _ _ _ (moves (chooses _ _ _ _)) _ = tt
+  by_its_step _ _ _ _ _ = tt
+
+  when_awake : (threads : List Thread) (world : World) (me : ℕ) (thread : Thread)
+      → IsReached (running threads world)
+      → get_elem? threads me ≡ some thread
+      → is_asleep world me ≡ false
+      → NextMayDo thread
+  when_awake threads world me (at_node (op (inl (system_call name operands)) next) callers)
+        (first, starts, steps) found awake =
+      let thread = at_node (op (inl (system_call name operands)) next) callers in
+      let (_, step) = progress source.program threads world me thread grind_qf in
+      by_its_step threads world me step
+        (first, starts, last_step steps (schedules threads world me thread found awake step))
+  when_awake _ _ _ _ _ _ _ = tt
+
+  at_any_time : (threads : List Thread) (world : World) (me : ℕ) (thread : Thread)
+      → IsReached (running threads world)
+      → get_elem? threads me ≡ some thread
+      → (sleeps : Bool) → is_asleep world me ≡ sleeps
+      → NextMayDo thread
+  at_any_time threads world me thread reached found false awake =
+      when_awake threads world me thread reached found awake
+  at_any_time threads world me thread (first, starts, steps) found true asleep =
+      when_awake threads (awaken me world) me thread
+        (first, starts, last_step steps (wakes_up threads world me asleep)) found
+        (none_left (λ (it : Sleeper). eqb it.thread me) world.sleepers)
+
+  of_its_thread : (operation : Builtin) (found : Option Thread)
+      → bind found next_operation ≡ some operation
+      → ((thread : Thread) → found ≡ some thread → NextMayDo thread)
+      → MayDo operation
+  of_its_thread operation (some (at_node (op (inl it) next) callers)) same each =
+      subst MayDo (some-injective it operation same)
+        (each (at_node (op (inl it) next) callers) refl)
+  of_its_thread _ _ never _ = absurd (cc only never)
+
+  pub reaches_only : (operation : Builtin) → MayReach source operation → MayDo operation
+  reaches_only operation it =
+      of_its_thread operation (get_elem? it.threads it.id) it.is_next λ thread found.
+        at_any_time it.threads it.world it.id thread (it.first, it.starts, it.steps) found _ refl
+
+  -- So a filter may ban any call that the limit doesn't name and the runtime doesn't make.
+  pub needs_only : (call : Sysno) (args : List U64)
+      → NeedsCall source call args
+      → IsAlwaysNeeded call args
+        ⊎ ((operation : Builtin) × MayDo operation × IsCallFor operation call args)
+  needs_only _ _ (inl always) = inl always
+  needs_only _ _ (inr (operation, reached, is_for)) =
+      inr (operation, reaches_only operation reached, is_for)

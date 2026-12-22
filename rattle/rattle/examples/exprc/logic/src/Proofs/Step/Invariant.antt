@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds until the instruction is over, and that the model covers it.
+
+from RattleX86Thread.Kernel use IsSteady, kernel_wp
+from RattleX86Thread.Plan use Attempts, Plan, Sight
+from RattleX86Thread.Proofs.Calls use IsSettled-steady
+from RattleX86Thread.Proofs.Memory use allowed_is_modeled
+from RattleX86Thread.Proofs.Step.Alone use is_the_thread, no_race, undisturbed
+from RattleX86Thread.Setup use IsStill, Outside, Process, Setup, Trace, linux
+from RattleX86Thread.Thread use IsAlone, view
+from X86.Base.Address use Contents
+from X86.Init use Bool, Nat, [], eqNat, false, inl, none, refl, true, ◌≡◌
+from X86.Machine.Prog use Exit, Prog
+from X86User.Linux.Interface use interface
+from X86User.Linux.State use State
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelExit, KernelProg, KernelReq, KernelReq-ranges
+from X86User.Machine.Modelled use Closed-Modelled, Thread-Modelled
+from X86User.Machine.Pins use Thread-contested, UserMachine-disturbed, underLoose
+from X86User.Machine.Properties use Closed-blocked
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use Thread, Thread-isAbsent, Threads-get
+from X86User.Proofs.Basics use by_eq
+from X86User.Proofs.Fair use answerExists
+from X86User.Proofs.Reach use Kernel-accessible_reach, Kernel-all_intact_reach
+from std.Bool use false≢true
+from std.Path use ap, sym, ◌∙◌
+
+mod _ (setup : Setup) (world : Outside) (plan : Plan) where
+  abbrev pub Expected : (is_committed : Bool) → Sight
+  Expected false = plan.Before
+  Expected true = plan.After
+
+  -- Once the instruction has committed, only its system call is left.
+  abbrev pub Owes :
+      (is_committed : Bool) → State → Contents → Trace → Thread interface State → Type 0
+  Owes _ _ _ _ Thread.absent = ⊥
+  Owes committed state memory trace (Thread.ready user) =
+      (committed ≡ false) × (state ≡ setup.kernel) × plan.Before user memory trace
+  Owes committed state memory trace (Thread.running start delayed rest) =
+      (committed ≡ false)
+      × (state ≡ setup.kernel)
+      × Attempts setup world plan start delayed rest memory trace
+  Owes committed state memory trace (Thread.inKernel pins rest) =
+      (pins.contested ≡ [])
+      × IsSteady pins.held state
+      × kernel_wp world memory plan.Ends
+          (λ back last later. (last ≡ setup.kernel) × Expected committed back memory later) rest
+          pins.held state trace
+
+  pub record Holds (is_committed : Bool) (process : Process) : Type 0 where
+    pub is_alone : IsAlone setup process
+    pub owes :
+        Owes is_committed process.kernel
+          (view process.mem)
+          process.trace
+          (Threads-get process.threads 0)
+
+  mod _ {committed : Bool} {state : State} {memory : Contents} {trace : Trace} where
+    is_current : (thread : Thread interface State)
+        → Owes committed state memory trace thread
+        → linux.viewOf 0 state ≡ state
+    is_current Thread.absent owes = absurd owes
+    is_current (Thread.inKernel _ _) owes = owes.1.1
+    is_current _ owes = rw owes.1 (IsSettled-steady setup.is_settled).1
+
+    uncontested : (thread : Thread interface State)
+        → Owes committed state memory trace thread
+        → Thread-contested thread ≡ []
+    unfolding Thread-contested underLoose
+    uncontested (Thread.inKernel pins _) owes = ap (underLoose pins) owes.0
+    uncontested _ _ = refl
+
+    thread_is_modeled : (thread : Thread interface State)
+        → Owes committed state memory trace thread
+        → Thread-Modelled linux state 0 thread
+    unfolding KernelProg.ranges KernelReq-ranges
+    thread_is_modeled =
+        let intact = Kernel-all_intact_reach linux state in
+        elim [
+          | Thread.running _ _ (Prog.ret _) ↦ λ owes. owes.2.is_safe.0
+          | Thread.running _ _ (Prog.exit (Exit.raise _)) ↦ λ _. tt
+          | Thread.running _ _ (Prog.exit _) ↦ λ owes. owes.2.is_safe
+          | Thread.running start _ (Prog.ask request _) ↦ λ (_, same, attempt). inl (
+              rw same (
+                allowed_is_modeled setup start (Unit {0}) request attempt.no_protection_key
+                  attempt.is_safe.0))
+          | Thread.inKernel _ (KernelProg.ret _) ↦ λ owes. intact _ owes.1.0
+          | Thread.inKernel _ (KernelProg.exit (KernelExit.thread _)) ↦ λ owes. intact _ owes.1.0
+          | Thread.inKernel _ (KernelProg.exit _) ↦ λ owes. owes.2
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.choose choice) _) ↦
+              λ owes. (answerExists choice, intact _ owes.1.0)
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.pinLoose buffer) _) ↦
+              λ owes. rw (Kernel-accessible_reach linux state buffer owes.2.0) (intact _ owes.1.0)
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.pinRead _) _) ↦ λ owes. absurd owes.2
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.pin _) _) ↦ λ owes. absurd owes.2
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.load _ _) _) ↦ λ owes. absurd owes.2
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.store _ _) _) ↦ λ owes. absurd owes.2
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.rmw _ _) _) ↦ λ owes. absurd owes.2
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.exec _ _) _) ↦ λ owes. absurd owes.2
+          | Thread.inKernel _ (KernelProg.ask _ _) ↦ λ owes. intact _ owes.1.0
+          | _ ↦ λ _. tt
+        ]
+
+mod _ {setup : Setup} {world : Outside} {plan : Plan} {committed : Bool} {process : Process}
+    (holds : Holds setup world plan committed process) where
+  pub Holds-seenBy : UserMachine.seenBy linux process.machine 0 ≡ process.machine
+  unfolding UserMachine.seenBy
+  Holds-seenBy = rw (is_current setup world plan _ holds.owes)
+
+  pub Holds-undisturbed : (index : Nat) → UserMachine-disturbed process.machine index ≡ none
+  Holds-undisturbed = undisturbed holds.is_alone (uncontested setup world plan _ holds.owes)
+
+  pub Holds-owes : {index : Nat} {thread : Thread interface State}
+      → Threads-get process.threads index ≡ thread
+      → Thread-isAbsent thread ≡ false
+      → Owes setup world plan committed process.kernel (view process.mem) process.trace thread
+  Holds-owes now present = rw (← now, is_the_thread holds.is_alone now present) holds.owes
+
+  pub Holds-modeled : IsStill world → Closed-Modelled linux world process
+  unfolding Thread-isAbsent
+  Holds-modeled still = record {
+    machine = record {
+      threads = λ index.
+          by_eq index 0
+            (λ same. rw (same, Holds-seenBy) (thread_is_modeled setup world plan _ holds.owes))
+            λ other. rw (holds.is_alone.no_others index other) tt;
+      raceFree = λ _ _ junk apart. no_race holds.is_alone apart junk;
+    };
+    worldRaceFree = λ _ _ _ _ moves _. absurd (still.never_moves _ _ moves);
+    defined = λ _ _ _ _ moves. absurd (still.never_moves _ _ moves);
+    describes =
+        λ _ _ _ _ _ _ now. rw (is_the_thread holds.is_alone now refl) (Holds-owes now refl).2.1;
+    describesChange = λ index _ _ disturbed. cc (Holds-undisturbed index);
+    promises = record {
+      replies = λ _ _ _ _ _ _ now _ _.
+          let (reply, after, admitted, replies) = (Holds-owes now refl).2.3 in
+          rw (is_the_thread holds.is_alone now refl, Holds-seenBy)
+            (reply, after, tt, admitted, replies);
+      samples = λ _ _ _ _ _ now. absurd (Holds-owes now refl).2.is_safe.0;
+      acts = λ task _ owed. absurd (false≢true (sym (still.owes_nothing task) ∙ owed));
+    };
+  }
+
+  pub Holds-unblocked : Closed-blocked linux world process 0 ≡ false
+  unfolding Closed-blocked
+  Holds-unblocked = by_thread _ refl holds.owes
+    where
+      by_thread : (thread : Thread interface State)
+          → Threads-get process.threads 0 ≡ thread
+          → Owes setup world plan committed process.kernel (view process.mem) process.trace thread
+          → Closed-blocked linux world process 0 ≡ false
+      by_thread Thread.absent _ owes = absurd owes
+      by_thread (Thread.inKernel _ (KernelProg.ask (KernelReq.block _) _)) _ owes = absurd owes.2
+      by_thread (Thread.inKernel _ (KernelProg.ask (KernelReq.receive _ _ _) _)) now owes =
+          rw (now, Holds-seenBy, owes.2.0, owes.2.2)
+      by_thread _ now _ = rw now

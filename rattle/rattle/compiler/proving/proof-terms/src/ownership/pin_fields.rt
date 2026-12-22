@@ -1,0 +1,236 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The fields of a pinned struct or enum that isn't `Unpin`.
+//!
+//! It is a pinned variable, a receiver in place, or the referent of a `&pin mut` in a local. Its
+//! ordinary fields are ordinary places. It and its `pin` fields have steps of their own.
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::handles::{Place, Step, Variable};
+use crate::ownership::pins::Pinning;
+use crate::ownership::values::{Value, field_of};
+use crate::terms::expr::Expr;
+use crate::terms::forms::Form;
+use crate::terms::instances::Type;
+use types::{Access, Head};
+
+impl<'a> Builder<'a> {
+    /// Chooses the `&pin mut` variables that stay so while the function goes behind them.
+    pub(crate) fn find_projecting(&mut self) {
+        for variable in self.function.all_variables() {
+            let whole = self.function.places().of(variable);
+            if self.head_of(whole) != Head::Reference(Access::Pinned)
+                || !self.is_whole_local(whole)
+                || !self.goes_behind(whole)
+            {
+                continue;
+            }
+
+            let ty = self.plain_type(self.function.declaration(variable).ty);
+            if let Form::Reference(_, it) = ty.form()
+                && self.unpin_law(&it.target).is_none()
+            {
+                self.walk.projecting.push(whole);
+            }
+        }
+    }
+
+    pub(crate) fn is_projecting(&self, place: Place<'a>) -> bool {
+        self.walk.projecting.contains(&place)
+    }
+
+    /// The checker has no form for these that doesn't depend on its tables.
+    pub(crate) fn check_none_projects(&self) -> Result<(), Unsupported> {
+        for it in &self.state.variables {
+            if self.is_projecting(self.function.places().of(it.variable)) {
+                return self.unsupported("opening a `dyn` beside the fields of a pinned struct");
+            }
+        }
+        Ok(())
+    }
+
+    fn has_pin_fields(&self, ty: &Type<'a>) -> bool {
+        !self.pin_fields(ty).is_empty() && !self.has_hidden_fields(ty.named)
+    }
+
+    fn is_pinned_whole(&self, place: Place<'a>) -> bool {
+        self.is_pinned(place)
+            || matches!(self.function.places().split(place), Some((parent, _)) if self.is_projecting(parent))
+    }
+
+    pub(crate) fn is_pin_field(&self, place: Place<'a>) -> bool {
+        if let Some((parent, step)) = self.function.places().split(place)
+            && let Some(field) = field_of(step)
+            && self.is_pinned_whole(parent)
+            && let Some(definition) = self.definition(self.named_at(parent))
+        {
+            return definition.pin_fields().contains(&field);
+        }
+        false
+    }
+
+    pub(crate) fn is_pinned_place(&self, place: Place<'a>) -> bool {
+        self.is_pinned_whole(place) || self.is_pin_field(place)
+    }
+
+    /// Before a path goes into a part of the place.
+    pub(crate) fn enter_pinned(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        if self.is_pin_field(place) {
+            return self.unsupported(
+                "a part of a `pin` field (take a `&pin mut` to the field first)",
+            );
+        }
+        if !self.is_pinned_whole(place) {
+            return Ok(());
+        }
+
+        let ty = self.type_of(place);
+        if !self.has_pin_fields(&ty) {
+            return self.unsupported(
+                "a part of this pinned variable (take a `&pin mut` to it first)",
+            );
+        }
+        if self.has_invariant(ty.head) {
+            return self.unsupported("a field of a pinned struct that has an invariant");
+        }
+        self.row(&ty).pinning = Pinning::ShowsPins;
+        Ok(self.note_opened(&ty))
+    }
+
+    /// The `Where` of a place that may be pinned.
+    pub(crate) fn reach_pinned(&mut self, place: Place<'a>) -> Result<Expr<'a>, Unsupported> {
+        if !self.is_pinned_place(place) {
+            return self.reach(place, 0);
+        }
+        if !self.is_pinned(place) && !self.is_pin_field(place) {
+            let ty = self.type_of(place);
+            if self.row(&ty).pinning != Pinning::ShowsPins {
+                self.row(&ty).pinning = Pinning::IsReached;
+            }
+        }
+        self.recall_above(place)?;
+        self.locate_pinned(place)
+    }
+
+    pub(crate) fn locate_pinned(&mut self, place: Place<'a>) -> Result<Expr<'a>, Unsupported> {
+        let mut path = Vec::new();
+        self.project(place, 0, &mut path)?;
+        self.located_by(place, &path)
+    }
+
+    // Steps
+
+    pub(crate) fn borrow_pinned_place(
+        &mut self,
+        variable: Variable<'a>,
+        ty: &Type<'a>,
+        key: Expr<'a>,
+        place: Place<'a>,
+        name: &str,
+    ) -> Result<Value<'a>, Unsupported> {
+        self.discard(variable);
+        self.recall_above(place)?;
+        self.note_lent(place, Access::Pinned, key);
+        let (x, found, kind) = (self.exprs, self.reach_pinned(place)?, self.kind(ty));
+        let step = x.call(
+            "borrow_pinned_place",
+            &[self.local(variable), kind, key, found],
+        );
+        self.step("with_pin", &[step]);
+        self.lent_value(ty, place, name)
+    }
+
+    /// It stays as a moved variable, which an `await` may still save.
+    pub(crate) fn release_pinning(&mut self, variable: Variable<'a>) {
+        let step = self.exprs.call("release_pinning", &[self.local(variable)]);
+        self.step("with_pin", &[step]);
+    }
+
+    /// A call that takes a `pin` field or a pinned variable in place. `callee` is its number and its lifetimes.
+    pub(crate) fn finish_pinned(
+        &mut self,
+        address: Variable<'a>,
+        place: Place<'a>,
+        returned: Variable<'a>,
+        ty: &Type<'a>,
+        callee: [Expr<'a>; 2],
+    ) -> Result<(), Unsupported> {
+        let (x, found, kind) = (self.exprs, self.reach_pinned(place)?, self.kind(ty));
+        let call = x.call("drop_call", &[self.local(address), self.local(returned)]);
+        let call = x.apply(call, &callee);
+        if self.is_pin_field(place) {
+            self.step(
+                "with_pin",
+                &[x.call("finish_pin_field", &[found, call, kind])],
+            );
+        } else if self.is_last_mention(returned) {
+            let step = self.drop_step(place, found, call);
+            self.add_step(step);
+            self.set_value(place, self.value_at(place));
+        } else {
+            return self.unsupported("the result of this `pin self` call (end it with `;`)");
+        }
+        Ok(self.note_moved(place))
+    }
+
+    /// Whether the function has dropped a `pin` field of the variable.
+    pub(crate) fn has_lost_pin_field(&self, variable: Variable<'a>) -> bool {
+        for place in &self.state.maybe_moved {
+            if self.function.places().root(*place) == variable && self.is_pin_field(*place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Gives up what is left of such a variable.
+    pub(crate) fn unpin_emptied(&mut self, variable: Variable<'a>) -> Result<(), Unsupported> {
+        let (x, whole) = (self.exprs, self.function.places().of(variable));
+        let ty = self.binding(variable).ty;
+        let inside = self
+            .function
+            .places()
+            .find(whole, Step::Deref)
+            .unwrap_or(whole);
+        let known = self.emptied_variant(inside)?;
+        for (variant, index) in self.pin_fields(&ty) {
+            if variant == known
+                && !matches!(self.field_place(inside, variant, index), Some(it) if self.may_be_moved(it))
+            {
+                return self.unsupported("a `pin` field that needs no drop, beside one that does");
+            }
+        }
+
+        self.give_up(whole)?;
+        let (number, variant) = (x.number(self.type_number(&ty)), self.show_variant(inside));
+        self.step(
+            "with_pin",
+            &[x.call("unpin_emptied", &[self.local(variable), number, variant])],
+        );
+        self.note_unpinned(whole);
+        Ok(self.note_moved(whole))
+    }
+
+    // The table
+
+    /// A type's `pin` fields, and its `PinFieldLaws`.
+    pub(crate) fn describe_pin_fields(&mut self, ty: &Type<'a>) -> (Expr<'a>, Expr<'a>) {
+        let (x, mut pins) = (self.exprs, Vec::new());
+        for (variant, index) in self.pin_fields(ty) {
+            pins.push(x.pair(x.number(variant), x.number(index)));
+        }
+
+        let about = [
+            self.givens_about(ty),
+            self.description(ty),
+            self.type_name(ty),
+        ];
+        let law = x.apply(x.call("data_pins_fields", &about), &[x.refl(); 4]);
+        (
+            x.list(&pins),
+            x.pair(x.refl(), x.function(&["regions"], law)),
+        )
+    }
+}

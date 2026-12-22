@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a B-tree's `Block` owns: a block of `Global`'s, with slots for some keys and then for as many values.
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.alloc.specs.Heap use block
+from Rattle.core.specs.Sequences.Slice use shared_values_at
+from Rattle.core.specs.Unsafe.Memory use IsAddressable, IsSize, bytes_at, values_at
+use Rattle.core.specs.Unsafe.Slot.Owning as slot
+from Rattle.core.types use slot-Slot-name as Slot
+from Rattle.std.specs.Collections.Nodes.Rows use Columns
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Builtin use freadable
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula use Definition, Formula, feither, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Model use Model, left_of, number_of, right_of, unlisted
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.Values use HasType, first_value, pointer_of, type_align, type_size, values_in
+from RattleTriples.Locations use offset_by
+from native.Bool use eqb, leb
+from native.List use drop, length
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, map
+from std.Logic use ◌⊎◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- ---- Its model has its start, its shortcut, and every slot of each column.
+
+abbrev pub start_in : Model → ℕ
+start_in m = number_of (left_of (left_of m))
+
+abbrev pub shortcut_in : Model → ℕ
+shortcut_in m = number_of (right_of (left_of m))
+
+abbrev pub key_slots : Model → List Model
+key_slots m = unlisted (left_of (right_of m))
+
+abbrev pub value_slots : Model → List Model
+value_slots m = unlisted (right_of (right_of m))
+
+abbrev pub decode : {K V : Type 0} → (Ends → Model → K) → (Ends → Model → V) → Ends → Model → Columns K V
+decode key value ends m = record {
+  start = start_in m;
+  shortcut = shortcut_in m;
+  keys = drop (start_in m) (map (slot.decode key ends) (key_slots m));
+  values = drop (start_in m) (map (slot.decode value ends) (value_slots m));
+}
+
+-- ---- Its layout
+
+abbrev pub padding : (bytes align : ℕ) → ℕ
+padding bytes align = (align - bytes % align) % align
+
+abbrev pub has_shortcut : (key_size value_size : ℕ) → Bool
+has_shortcut key_size value_size =
+    not (eqb key_size value_size) && not (eqb value_size 0) && leb key_size 256 && leb value_size 256
+
+-- An empty block's address.
+abbrev pub nowhere : ℕ
+nowhere = 2 ^ 30
+
+-- Where a block's slices begin, given the address that it has.
+abbrev pub usable : (address capacity align : ℕ) → ℕ
+usable address capacity align = cond (eqb (nowhere % align) 0) address (cond (eqb capacity 0) align address)
+
+abbrev pub first_key : Value → Pointer
+first_key v = pointer_of (first_value (values_in v))
+
+mod _ ⦃D : Declarations⦄ (key value : Concrete) where
+  abbrev pub alignment : ℕ
+  alignment = max (type_align key) (type_align value)
+
+  abbrev pub gap : (capacity : ℕ) → ℕ
+  gap capacity = padding (capacity * type_size key) (type_align value)
+
+  abbrev pub size : (capacity : ℕ) → ℕ
+  size capacity = capacity * type_size key + gap capacity + capacity * type_size value
+
+  -- From the key at the start to its value.
+  abbrev pub distance : (start capacity : ℕ) → ℕ
+  distance start capacity = capacity * type_size key + gap capacity + start * type_size value - start * type_size key
+
+  abbrev pub shortcut : (start capacity : ℕ) → ℕ
+  shortcut start capacity = cond (has_shortcut (type_size key) (type_size value)) (distance start capacity) 0
+
+  abbrev pub IsNear : (capacity : ℕ) → Type 0
+  IsNear capacity = has_shortcut (type_size key) (type_size value) ≡ true → size capacity < 2 ^ 16
+
+  -- Where the keys' column begins.
+  abbrev pub base : (start : ℕ) (first : Pointer) → Pointer
+  base start first = record first { address = first.address - start * type_size key }
+
+  abbrev pub values_after : (base : Pointer) (capacity : ℕ) → Pointer
+  values_after p capacity = offset_by (offset_by p (capacity * type_size key)) (gap capacity)
+
+  pub record IsBase (p : Pointer) (capacity : ℕ) : Type 0 where
+    pub is_small : IsSize (size capacity)
+    pub is_near : IsNear capacity
+    pub not_null : 0 < p.address
+    pub in_space : IsAddressable (offset_by p (size capacity))
+    pub aligned : (nowhere % alignment ≡ 0) ⊎ (0 < capacity) → p.address % alignment ≡ 0
+
+  abbrev pub IsBlock : Model → (first : Pointer) → Type 0
+  IsBlock m first =
+      let capacity = length (key_slots m) in
+      (length (value_slots m) ≡ capacity) × start_in m ≤ capacity × IsBase (base (start_in m) first) capacity
+      × (shortcut_in m ≡ shortcut (start_in m) capacity)
+
+  -- What it owns besides its slots. With no capacity that is nothing, so a static can start with one.
+  abbrev pub remains {𝓁} : (base : Pointer) (capacity : ℕ) → Formula {𝓁}
+  remains p capacity =
+      feither (ftruth (capacity ≡ 0))
+        (bytes_at (offset_by p (capacity * type_size key)) (gap capacity)
+          ⋆ block p (size capacity) alignment)
+
+abbrev pub definition {𝓁} : ⦃D : Declarations⦄ (self : Concrete) (K V : Name {𝓁}) → Definition {𝓁}
+definition self K V =
+    let (key, value) : Concrete × Concrete = (concrete_of K, concrete_of V) in
+    record {
+      owned = λ m v.
+          let p = base key value (start_in m) (first_key v) in
+          let capacity = length (key_slots m) in
+          fgiven (IsBlock key value m (first_key v))
+            (values_at (Slot K) p (key_slots m)
+              ⋆ values_at (Slot V) (values_after key value p capacity) (value_slots m)
+              ⋆ remains key value p capacity);
+      lent = λ κ m place.
+          fsome ((v : Value) × HasType self v × IsBlock key value m (first_key v)) λ z.
+            let p = base key value (start_in m) (first_key z.0) in
+            freadable self κ place z.0
+            ⋆ shared_values_at (Slot K) κ p (key_slots m)
+            ⋆ shared_values_at (Slot V) κ (values_after key value p (length (key_slots m))) (value_slots m);
+      pinned = none;
+    }

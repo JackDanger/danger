@@ -1,0 +1,827 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every item that a crate knows.
+
+mod changes;
+mod found;
+pub mod id_lists;
+pub(crate) mod in_place;
+mod layered;
+mod proved;
+mod settled;
+mod shared;
+pub(crate) mod stamp;
+mod writes;
+
+ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+ghost { from Rattle.types.specs.Layout.Changes use IsClosedExcept, are_none };
+ghost {
+  from Rattle.types.specs.Closure.Closed use HasItsTraits, HasTraits, IsClosed, SuitsLang, sort_at
+};
+ghost { from Rattle.types.specs.Closure.Closing use CanClose };
+ghost { from Rattle.types.specs.Internal.Found use Agrees };
+ghost { from Rattle.types.specs.Internal.Shared use AreSettled };
+ghost { from Rattle.types.specs.Internal.Stamp use IsStamped };
+ghost { from Rattle.types.specs.Internal.Stored use outline_of };
+ghost { from Rattle.types.specs.Items use Inserts, find, in_mir, is_in_table };
+ghost { from Rattle.types.specs.Known use IsIn, table_at };
+ghost {
+  from Rattle.types.specs.Layout.Lookup use Items, at_position, item_at, items_of, position_of
+};
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of };
+ghost { from Rattle.types.specs.Checks.Strict use child_at };
+ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Options use IfSome, IsSome };
+ghost { from RattleLemmas.Results use IfErr, IsOk, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.Option use map as option_map };
+
+use crate::closed::Flaw;
+use crate::library::outline_of;
+use crate::{Head, Item, ItemKind, LangItem, Library, Needs, Owner};
+use base::{ItemId, checked};
+use changes::Changes;
+use found::{Found, Recalled, World};
+use layered::LayeredIndex;
+use limits::EffortConfig;
+use parallel::Job;
+use pool::Pool;
+pub use settled::Pair;
+use shared::Shared;
+use std::marker::Model;
+use std::sync::Arc;
+
+/// Its dependencies' items stay in their libraries, which are all added before any other item.
+#[derive(Drop)]
+pub struct Items {
+    libraries: Vec<Arc<Library>>,
+    shared: Shared,
+    added: Vec<Item>,
+    /// The positions count through `shared` and then `added`.
+    by_id: LayeredIndex,
+    found: Found,
+    /// A lang item's number fits in a byte.
+    by_lang: [Option<ItemId>; 256],
+    changes: Changes,
+    /// This many of the first libraries mention only what is shared.
+    settled: usize,
+    /// How many shards suit other tables of these items.
+    shard_count: usize,
+    /// In a box, since proofs count the fields that a type reaches through references.
+    limits: Box<EffortConfig>,
+    ghost invariant: {
+        (IsTrue changes.are_known
+            → IsClosedExcept
+                (items_of libraries shared added by_id [] by_lang (
+                  are_none changes.are_known changes.written
+                    changes.displaced))
+                changes.written changes.displaced)
+          × AreSettled libraries shared by_id settled
+          × IsStamped changes.are_known changes.stamp (
+              items_of libraries shared added by_id [] by_lang
+                (are_none changes.are_known changes.written changes.displaced))
+          × Agrees found.cells
+              (items_of libraries shared added by_id [] [] false)
+    },
+}
+
+impl Model for Items {
+    ghost Value = { Items };
+
+    ghost Items = {
+        λ libraries shared added by_id found by_lang changes settled shard_count limits. items_of libraries shared added by_id [] by_lang
+            (are_none changes.are_known changes.written changes.displaced)
+    };
+}
+
+/// A change that keeps an item's id and whether it is a lang item.
+pub trait Edit: Send + Drop {
+    fn apply(self, item: &mut Item);
+}
+
+impl Edit for Item {
+    fn apply(self, item: &mut Item) {
+        *item = self;
+    }
+}
+
+/// One thread's share of some edits.
+#[derive(Drop)]
+pub struct Edits<E> {
+    /// Each item is after its index among the added, if it has one.
+    edits: Vec<(Option<usize>, Item, E)>,
+}
+
+impl<E: Edit> Edits<E> {
+    pub fn new() -> Self {
+        Edits { edits: Vec::new() }
+    }
+
+    pub fn push(&mut self, items: &Items, item: &Item, edit: E) {
+        self.edits
+            .push((items.index_if_added(item.id()), item.clone(), edit));
+    }
+}
+
+impl<E: Edit> Job for Edits<E> {
+    type Output = Vec<(Option<usize>, Item)>;
+
+    fn run(self) -> Vec<(Option<usize>, Item)> {
+        let Edits { edits } = self;
+        let mut edited = Vec::with_capacity(edits.len());
+        for (index, mut item, edit) in edits {
+            edit.apply(&mut item);
+            edited.push((index, item));
+        }
+        edited
+    }
+}
+
+impl Items {
+    ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+    ghost { from Rattle.types.specs.Items use find, lang_id };
+    ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+
+    pub fn new() -> Self {
+        Items::with_shards(1, EffortConfig::default())
+    }
+
+    pub fn with_shards(count: usize, limits: EffortConfig) -> Self
+        ensures { length result.added ≡ 0 }
+    {
+        Items {
+            libraries: Vec::new(),
+            shared: Shared::new(),
+            added: Vec::new(),
+            by_id: LayeredIndex::new(),
+            found: Found::none(),
+            by_lang: [None; 256],
+            changes: Changes::new(false),
+            settled: 0,
+            shard_count: count.max(1),
+            limits: Box::new(limits),
+        }
+    }
+
+    /// It shares each item. If these are closed, so is it.
+    pub fn copy(&self) -> Self {
+        let mut by_lang = [None; 256];
+        by_lang.copy_from_slice(&self.by_lang);
+        let libraries = self.libraries.as_slice().to_vec();
+        let shared = self.shared.copy_with_room(0);
+        let added = self.added.as_slice().to_vec();
+        let by_id = self.by_id.copy_with_room(0);
+        let world = World::of(&libraries, &shared, &added, &by_id);
+        Items {
+            found: Found::with_room(added.len(), &world),
+            libraries,
+            shared,
+            added,
+            by_id,
+            by_lang,
+            changes: Changes::new(self.is_closed()),
+            settled: self.settled,
+            shard_count: self.shard_count,
+            limits: Box::new(*self.limits()),
+        }
+    }
+
+    /// Those of the build.
+    #[inline]
+    #[total]
+    pub fn limits(&self) -> &EffortConfig {
+        &self.limits
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shard_count
+    }
+
+    /// It does nothing once the items have been closed, when few are added.
+    pub fn reserve(&mut self, additional: usize) {
+        if !self.changes.are_known {
+            self.by_id.reserve(additional);
+            self.added.reserve(additional);
+            let world = World::of(&self.libraries, &self.shared, &self.added, &self.by_id);
+            self.found = Found::with_room(additional, &world);
+        }
+    }
+
+    pub fn reserve_shared(&mut self, additional: usize)
+        ensures { self.new.added ≡ self.old.added }
+    {
+        self.changes.are_known = false;
+        self.shared.reserve(additional);
+        self.by_id.reserve(additional);
+    }
+
+    /// Says whether each item that an earlier library also has is the same there.
+    pub fn add_library(&mut self, library: &Arc<Library>) -> bool
+        requires { length self.old.added ≡ 0 }
+        ensures { length self.new.added ≡ 0 }
+    {
+        let (number, mut agrees) = (checked::to_u32(self.libraries.len()), true);
+        self.list(library.clone());
+
+        let ids = library.ids();
+        for position in 0..ids.len() {
+            let (id, index) = (ids[position], checked::to_u32(position));
+            match self.position(id) {
+                Some(earlier) => agrees &= self.add_again(id, earlier, library, number, index),
+                None => self.share(id, number, index),
+            }
+        }
+        for &(lang, id) in library.langs() {
+            self.set_lang(lang, Some(id));
+        }
+        agrees
+    }
+
+    /// For an item whose id has a position already. Says whether the item there, if any, is the same.
+    fn add_again(
+        &mut self,
+        id: ItemId,
+        earlier: usize,
+        library: &Library,
+        number: u32,
+        position: u32,
+    ) -> bool
+        ensures { self.new.added ≡ self.old.added }
+    {
+        if let Some((first, index)) = self.shared.get(earlier)
+            && let Some(other) = self.libraries.get(first as usize)
+            && other.packs_like(index as usize, library, position as usize)
+        {
+            return true;
+        }
+        match self.search(id) {
+            Some(copy) => {
+                matches!(library.item(position as usize), Some(item) if copy.is_same(item))
+            }
+            None => {
+                self.share(id, number, position);
+                true
+            }
+        }
+    }
+
+    /// Replaces any item with the same id. Closed items stay so, if any such was of the same kind.
+    pub fn insert(&mut self, item: Item)
+        ensures { Inserts self.old self.new item }
+    {
+        let (id, was_closed) = (item.path().id(), self.is_closed());
+        if let Some(lang) = item.lang()
+            && self.lang(lang) != Some(id)
+        {
+            self.set_lang(lang, Some(id));
+        }
+        self.store(item);
+        if was_closed && self.changes_pass() {
+            self.mark_closed();
+        }
+    }
+
+    fn store(&mut self, item: Item)
+        ensures { Inserts self.old self.new item }
+    {
+        let id = item.id();
+        if let Some(index) = self.index_if_added(id)
+            && index < self.added.len()
+            && self.find(id).is_some()
+        {
+            return self.store_at(index, item);
+        }
+        self.store_last(id, item);
+    }
+
+    fn store_at(&mut self, index: usize, item: Item)
+        requires inside { index < length self.old.added }
+        requires here { position_of self.old item.path.id ≡ Some (length self.old.shared + index) }
+        requires found { IsSome (item_at self.old item.path.id) }
+        ensures { Inserts self.old self.new item }
+    {
+        self.replace(index, item);
+    }
+
+    fn store_last(&mut self, id: ItemId, item: Item)
+        requires { id ≡ item.path.id }
+
+        ensures { Inserts self.old self.new item }
+    {
+        let position = self.shared.len() + self.added.len();
+        self.set_position(id, Some(position));
+        self.push(item);
+    }
+
+    fn set_lang(&mut self, lang: LangItem, id: Option<ItemId>)
+        ensures added { self.new.added ≡ self.old.added }
+        ensures items { (key : ℕ) → item_at self.new key ≡ item_at self.old key }
+    {
+        self.changes.are_known = false;
+        self.by_lang[lang as usize] = id;
+    }
+
+    /// Checks that no item mentions anything that is missing, which the trait solver needs. Once they have
+    /// been closed, it checks only what has changed, unless an item is gone. The error has the first item with a flaw.
+    pub fn close(&mut self) -> Result<(), (ItemId, Flaw)>
+        ensures closed { OnOk result (IsClosed self.new) }
+        ensures checked { OnOk result (IsTrue self.new.is_checked) }
+        ensures complete { CanClose self.old → IsOk result }
+        ensures same { (id : ℕ) → item_at self.new id ≡ item_at self.old id }
+    {
+        self.check_closed()?;
+        self.mark_closed();
+        Ok(())
+    }
+
+    /// It skips the items of each library whose needs are among these, and are met.
+    pub fn close_in_parallel(&mut self, needs: &[&Needs], pool: &Pool) -> Result<(), (ItemId, Flaw)>
+        ensures closed { OnOk result (IsClosed self.new) }
+        ensures checked { OnOk result (IsTrue self.new.is_checked) }
+        ensures complete { CanClose self.old → IsOk result }
+        ensures same { (id : ℕ) → item_at self.new id ≡ item_at self.old id }
+    {
+        self.check_in_parallel(needs, pool)?;
+        self.mark_closed();
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool
+        ensures closed { IsTrue result → IsClosed self.now }
+        ensures value { result ≡ self.now.is_checked }
+    {
+        self.changes.are_none()
+    }
+
+    pub(crate) fn changes_pass(&self) -> bool
+        ensures { IsTrue result → IsClosed self.now }
+    {
+        self.changes.pass(self)
+    }
+
+    /// It gives the item back if its id is taken. It does not read the item, which must not be a lang item.
+    pub fn add_new(&mut self, id: ItemId, item: Item) -> Result<(), Item>
+        requires { id ≡ item.path.id }
+        ensures added { OnOk result ((find self.old id ≡ None) × Inserts self.old self.new item) }
+        ensures taken { IfErr result (λ it. (it ≡ item) × (self.new ≡ self.old)) }
+    {
+        if self.find(id).is_some() {
+            return Err(item);
+        }
+        self.store_last(id, item);
+        Ok(())
+    }
+
+    /// Each item may have one edit.
+    pub fn edit_all<E: Edit>(&mut self, pool: &Pool, tasks: Vec<Edits<E>>)
+        requires apply_never_panics { (call : _) (it : _) (item : _) → E-Edit.apply-allows call it item panic → ⊥ }
+        requires drop_never_panics { (call : _) (it : _) → E-Drop.drop-allows call it panic → ⊥ }
+    {
+        let Some(stand_in) = self.added.first().cloned() else {
+            return;
+        };
+
+        let mut jobs = Vec::new();
+        for task in tasks {
+            if !task.edits.is_empty() {
+                self.let_go(&task, &stand_in);
+                jobs.push(task);
+            }
+        }
+        for edited in parallel::run_all(pool, jobs) {
+            for (index, item) in edited {
+                self.put(index, item);
+            }
+        }
+    }
+
+    /// An edit would otherwise have to copy its item.
+    fn let_go<E>(&mut self, task: &Edits<E>, stand_in: &Item) {
+        for edit in &task.edits {
+            if let Some(index) = edit.0
+                && index < self.added.len()
+            {
+                self.replace(index, stand_in.clone());
+            }
+        }
+    }
+
+    fn put(&mut self, index: Option<usize>, item: Item) {
+        match index {
+            Some(index) if index < self.added.len() => {
+                self.replace(index, item);
+            }
+            _ => self.store_last(item.id(), item),
+        }
+    }
+
+    /// If it was added, the last one that was takes its place.
+    pub fn remove(&mut self, id: ItemId) {
+        if let Some(lang) = self.lang_of(id) {
+            self.set_lang(lang, None);
+        }
+
+        let added = self.index_if_added(id);
+        self.set_position(id, None);
+        if let Some(index) = added
+            && let Some(last) = self.pop()
+            && index < self.added.len()
+        {
+            let (moved, position) = (last.id(), self.shared.len() + index);
+            self.replace(index, last);
+            self.set_position(moved, Some(position));
+        }
+    }
+
+    /// A library's items can't change.
+    pub fn find_mut(&mut self, id: ItemId) -> Option<&mut Item> {
+        let index = self.index_if_added(id)?;
+        if index >= self.added.len() {
+            return None;
+        }
+        self.changes.note(
+            Some(self.shared.len() + index),
+            item_in(self.added.as_slice(), index),
+        );
+        self.found.clear();
+        Some(&mut self.added[index])
+    }
+
+    pub fn libraries(&self) -> &[Arc<Library>]
+        ensures { result.now ≡ self.now.libraries }
+    {
+        &self.libraries
+    }
+
+    /// The crate's own items, and any of another crate's that an edit has since brought.
+    pub fn added(&self) -> &[Item]
+        ensures { result.now ≡ self.now.added }
+    {
+        &self.added
+    }
+
+    /// The id that its code has.
+    pub fn in_mir(&self, id: ItemId) -> ItemId
+        ensures { result ≡ in_mir self.now id }
+    {
+        match self.find(id) {
+            Some(item) => item.defines().unwrap_or(id),
+            None => id,
+        }
+    }
+
+    /// This takes time in proportion to the libraries, so a clean build uses [`Self::added`].
+    pub fn all(&self) -> Vec<&Item> {
+        self.all_from(0)
+    }
+
+    /// It leaves out those of the libraries before this one.
+    pub fn all_from(&self, library: usize) -> Vec<&Item> {
+        let mut all = Vec::new();
+        for position in 0..self.shared.len() + self.added.len() {
+            if !matches!(self.shared.get(position), Some(it) if (it.0 as usize) < library)
+                && let Some(item) = self.at(position)
+                && self.position(item.id()) == Some(position)
+            {
+                all.push(item);
+            }
+        }
+        all
+    }
+
+    /// Like `find`, with what follows if the items are closed.
+    #[inline]
+    pub fn find_known(&self, id: ItemId) -> Option<&Item>
+        ensures sort { IsSome (sort_at self.now id) → IsSome result }
+        ensures kind {
+            IfSome result (λ it.
+              (sort_at self.now id ≡ Some (sort_of it.now.kind))
+              × (table_at self.now id ≡ it.now.table))
+        }
+        ensures known {
+            IfSome result (λ it. (it.now.path.id ≡ id) × (IsClosed self.now → IsIn self.now it.now))
+        }
+        ensures traits { HasTraits self.now → IfSome result (λ it. HasItsTraits self.now it.now) }
+    {
+        self.find(id)
+    }
+
+    #[inline(always)]
+    pub fn find(&self, id: ItemId) -> Option<&Item>
+        ensures { option_copied result ≡ item_at self.now id }
+    {
+        match self.found.recall(id) {
+            Recalled::Item(_, item) => Some(item),
+            Recalled::Vacant(cell) => Some(self.search_once(id, cell)?.1),
+            Recalled::Unknown => self.search(id),
+        }
+    }
+
+    /// The item `name` inside `parent`. If there is none, another item may have its id.
+    pub fn find_child(&self, parent: ItemId, name: &str) -> Option<&Item>
+        ensures known { IfSome result (λ it. IsClosed self.now → IsIn self.now it.now) }
+        ensures found { option_copied result ≡ child_at (item_at self.now) parent name.now }
+        ensures traits { HasTraits self.now → IfSome result (λ it. HasItsTraits self.now it.now) }
+    {
+        let item = self.find(parent.child(name))?;
+        if item.name() == name {
+            Some(item)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn position(&self, id: ItemId) -> Option<usize>
+        ensures { result ≡ position_of self.now id }
+    {
+        self.by_id.get(id)
+    }
+
+    pub(crate) fn position_count(&self) -> usize
+        ensures { result ≡ length self.now.shared + length self.now.added }
+    {
+        self.shared.len() + self.added.len()
+    }
+
+    /// What `find` gives, with its position.
+    #[inline]
+    pub(crate) fn find_listed(&self, id: ItemId) -> Option<(usize, &Item)>
+        ensures found { option_map (λ it. it.1.now) result ≡ item_at self.now id }
+        ensures listed {
+            IfSome result λ it.
+              (position_of self.now id ≡ Some it.0)
+              × IsSome (at_position self.now it.0)
+              × (it.0 < length self.now.shared + length self.now.added)
+        }
+    {
+        match self.found.recall(id) {
+            Recalled::Item(position, item) => Some((position, item)),
+            Recalled::Vacant(cell) => self.search_once(id, cell),
+            Recalled::Unknown => self.search_listed(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn at(&self, position: usize) -> Option<&Item>
+        ensures { option_copied result ≡ at_position self.now position }
+    {
+        if let Some(index) = position.checked_sub(self.shared.len()) {
+            return self.added.get(index);
+        }
+        let (library, index) = self.shared.get(position)?;
+        self.libraries.get(library as usize)?.item(index as usize)
+    }
+
+    #[inline]
+    pub(crate) fn outline_at(&self, position: usize) -> Option<crate::library::needs::Need>
+        ensures { result ≡ option_map outline_of (at_position self.now position) }
+    {
+        match self.shared.get(position) {
+            Some((library, index)) => self
+                .libraries
+                .get(library as usize)?
+                .items
+                .outline(index as usize),
+            None => Some(outline_of(self.added.get(position - self.shared.len())?)),
+        }
+    }
+
+    /// Unlike [`Self::find`], this decodes few of the libraries' items.
+    pub fn path_of(&self, id: ItemId) -> Option<&[u8]> {
+        match self.shared.get(self.position(id)?) {
+            Some((library, index)) => self
+                .libraries
+                .get(library as usize)?
+                .items
+                .path(index as usize),
+            None => Some(self.find(id)?.path().as_str().as_bytes()),
+        }
+    }
+
+    /// Whether it is what [`Self::path_of`] gives, if that gives any. This decodes none.
+    pub fn has_path(&self, id: ItemId, path: &[u8]) -> Option<bool> {
+        match self.shared.get(self.position(id)?) {
+            Some((library, index)) => self
+                .libraries
+                .get(library as usize)?
+                .items
+                .has_path(index as usize, path),
+            None => Some(self.path_of(id)? == path),
+        }
+    }
+
+    fn list(&mut self, library: Arc<Library>)
+        ensures { self.new.added ≡ self.old.added }
+    {
+        self.changes.are_known = false;
+        self.found.clear();
+        self.libraries.push(library);
+    }
+
+    fn share(&mut self, id: ItemId, library: u32, index: u32)
+        requires { item_at self.old id ≡ None }
+        ensures { self.new.added ≡ self.old.added }
+    {
+        self.changes.are_known = false;
+        self.found.clear();
+        self.by_id.set(id, Some(self.shared.len()));
+        self.shared.push((library, index));
+    }
+
+    fn index_if_added(&self, id: ItemId) -> Option<usize>
+        ensures {
+            IfSome result (λ index. position_of self.now id ≡ Some (length self.now.shared + index))
+        }
+    {
+        self.position(id)?.checked_sub(self.shared.len())
+    }
+
+    fn lang_of(&self, id: ItemId) -> Option<LangItem> {
+        self.find(id)?.lang()
+    }
+
+    pub fn lang(&self, lang: LangItem) -> Option<ItemId>
+        ensures { result ≡ lang_id self.now lang }
+    {
+        self.by_lang[lang as usize]
+    }
+
+    /// The same, with what follows if the items are closed.
+    #[inline]
+    pub fn known_lang(&self, lang: LangItem) -> Option<ItemId>
+        ensures { IfSome result (λ id. IsClosed self.now → SuitsLang self.now lang id) }
+    {
+        self.lang(lang)
+    }
+
+    /// The headers that proofs have added for the default methods that an impl leaves out.
+    pub fn inherited_methods(&self, owner: ItemId) -> Vec<ItemId> {
+        let mut inherited = Vec::new();
+        if let Some(trait_id) = self.implemented_by(owner)
+            && let (Some(item), Some(declared)) = (self.find(owner), self.find(trait_id))
+            && let (ItemKind::Impl(it), ItemKind::Trait(of)) = (item.kind(), declared.kind())
+        {
+            for &id in of.methods() {
+                if let Some(method) = self.find(id)
+                    && let Some(own) = self.find_child(owner, method.name())
+                    && !it.members().contains(&own.id())
+                {
+                    inherited.push(own.id());
+                }
+            }
+        }
+        inherited
+    }
+
+    /// Whether it is a trait's method that only the library answers. Its default needs nothing of an impl.
+    pub fn is_supplied(&self, method: ItemId) -> bool {
+        self.is_drop_test(method)
+            || self.is_member(LangItem::Clone, "clone_in_bulk", method)
+            || self.is_member(LangItem::Clone, "fill_in_bulk", method)
+            || self.is_member(LangItem::PartialEq, "eq_in_bulk", method)
+            || self.is_member(LangItem::LoosePartialEq, "eq_in_bulk", method)
+            || self.is_member(LangItem::PartialEq, "contains_in_bulk", method)
+            || self.is_member(LangItem::LoosePartialEq, "contains_in_bulk", method)
+            || self.is_member(LangItem::PartialOrd, "partial_cmp_in_bulk", method)
+            || self.is_member(LangItem::LoosePartialOrd, "partial_cmp_in_bulk", method)
+            || self.is_member(LangItem::Ord, "cmp_in_bulk", method)
+            || self.is_member(LangItem::LooseOrd, "cmp_in_bulk", method)
+    }
+
+    /// The one of those that a derived `Clone` may answer.
+    pub fn is_bulk_clone(&self, method: ItemId) -> bool {
+        self.is_member(LangItem::Clone, "clone_in_bulk", method)
+    }
+
+    /// Whether a derived `Clone` has this member of its own. Only that of a `Copy` type with no parameter does.
+    fn copies_in_bulk(&self, id: ItemId, owner: ItemId) -> bool {
+        matches!(self.find(owner), Some(item) if item.generics().parameters().is_empty()
+            && matches!(item.kind(), ItemKind::Impl(it) if it.origin() == crate::Origin::Derived && it.members().contains(&id)))
+            && self.implemented_by(owner) == self.lang(LangItem::Clone)
+    }
+
+    /// Whether it is the impl that `MaybeUninit` derives. It has `Drop`'s one of those, and says yes.
+    pub fn drops_a_room(&self, owner: ItemId) -> bool {
+        let room = ItemId::root("core")
+            .child("mem")
+            .child("maybe_uninit")
+            .child("MaybeUninit");
+        owner == room.child("impl-Drop")
+    }
+
+    /// `Drop`'s one of those.
+    pub fn is_drop_test(&self, method: ItemId) -> bool {
+        self.is_member(LangItem::Drop, "drops_nothing", method)
+    }
+
+    fn is_member(&self, of: LangItem, name: &str, method: ItemId) -> bool {
+        matches!(self.lang(of), Some(id) if id.child(name) == method)
+    }
+
+    /// Whether this impl derives `Drop` for a generic type of `core`'s, such as `Option`, whose fields are all
+    /// public and each have a parameter's type. It answers that method by them. So does `UnsafeCell`.
+    pub fn answers_by_fields(&self, owner: &Item) -> bool {
+        if let ItemKind::Impl(it) = owner.kind()
+            && it.origin() == crate::Origin::Derived
+            && owner.krate() == "core"
+            && self.implemented_by(owner.id()) == self.lang(LangItem::Drop)
+            && let Some(Head::Named(id)) = owner.self_head()
+            && let Some(ty) = self.find(id)
+            && let ItemKind::Type(definition) = ty.kind()
+            && definition.origin() == crate::Origin::Written
+        {
+            if self.lang(LangItem::UnsafeCell) == Some(id) {
+                return true;
+            }
+
+            // A table starts with its parameters.
+            let parameters = ty.generics().parameters().len();
+            return parameters > 0
+                && definition.variants().iter().all(|variant| {
+                    !variant.has_hidden_fields()
+                        && variant.fields().iter().all(|field| {
+                            field.is_public() && (field.ty().index() as usize) < parameters
+                        })
+                });
+        }
+        false
+    }
+
+    /// Whether it is that method of such an impl.
+    pub fn asks_its_fields(&self, method: ItemId) -> bool {
+        if let Some(function) = self.find(method)
+            && function.name() == "drops_nothing"
+            && let ItemKind::Function(signature) = function.kind()
+            && let Owner::Impl(owner) = signature.owner()
+            && let Some(owner) = self.find(owner)
+        {
+            return self.answers_by_fields(owner);
+        }
+        false
+    }
+
+    /// If this is such a header, the default that its impl's table has in its place.
+    pub fn shared_default(&self, id: ItemId) -> Option<ItemId> {
+        if let ItemKind::Function(signature) = self.find(id)?.kind()
+            && let Owner::Impl(owner) = signature.owner()
+            && let ItemKind::Impl(it) = self.find(owner)?.kind()
+            && !it.members().contains(&id)
+        {
+            return self.inherited_default(id);
+        }
+        None
+    }
+
+    /// The same, or if this is a member that the compiler wrote to call a default, that default.
+    pub fn inherited_default(&self, id: ItemId) -> Option<ItemId> {
+        let function = self.find(id)?;
+        if let ItemKind::Function(signature) = function.kind()
+            && *signature.implementation() == crate::Implementation::Derived
+            && let crate::Owner::Impl(owner) = signature.owner()
+            && let Some(trait_id) = self.implemented_by(owner)
+            && let ItemKind::Function(declared) = self.find_child(trait_id, function.name())?.kind()
+            && declared.has_body()
+            && !self.copies_in_bulk(id, owner)
+            && !self.drops_a_room(owner)
+            && !self.asks_its_fields(id)
+        {
+            return Some(trait_id.child(function.name()));
+        }
+        None
+    }
+
+    /// Whether a member with this owner is a trait's, or a trait impl's.
+    pub fn is_in_table(&self, owner: Owner) -> bool
+        ensures { result ≡ is_in_table self.now owner }
+    {
+        match owner {
+            Owner::Module | Owner::Final(_) => false,
+            Owner::Trait(..) => true,
+            Owner::Impl(id) => match self.find(id) {
+                Some(found) => implements_a_trait(found),
+                None => false,
+            },
+        }
+    }
+}
+
+fn implements_a_trait(item: &Item) -> bool
+    ensures { result ≡ elim item.now.kind [ ItemKind.Impl it ↦ is_some it.implements | _ ↦ false ] }
+{
+    match item.own_kind() {
+        ItemKind::Impl(it) => it.implements().is_some(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn item_in(items: &[Item], index: usize) -> Option<&Item>
+    ensures { option_copied result ≡ slice_get items.now index }
+{
+    items.get(index)
+}

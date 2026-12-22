@@ -1,0 +1,246 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What propagation's stack of events stands for. The newest event comes first.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use rvalue-Operand as MirOperand, rvalue-Projection as Projection
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, StepsName, below
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact as Recorded
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsPlaceBuf use PlaceBuf
+from Rattle.mir_optimizer.types use passes-propagate-facts-Fact as Recorded-variants
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Local, Operand, Place, copy, deref
+from RattleMirOptimizer.Propagate use
+    Fact, Facts, Knows, equals, has_count, has_field, has_lanes, has_numbers, has_variant, ignores,
+    is_address, is_further, is_scaled, points_to
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as Maybe, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- The events, in a function with this many locals.
+pub record History : Type 0 where
+  pub events : List Event
+  pub count : ℕ
+
+abbrev pub onto : {A : Type 0} (items stack : List A) → List A
+onto [] stack = stack
+onto (first ∷ rest) stack = onto rest (first ∷ stack)
+
+abbrev pub newest_first : List Event → List Event
+newest_first events = onto events []
+
+abbrev pub IsAt : List Event → (time : ℕ) → Event → Type 0
+IsAt [] _ _ = ⊥
+IsAt (last ∷ earlier) time event =
+    ((length earlier ≡ time) × (last ≡ event)) ⊎ IsAt earlier time event
+
+abbrev pub assigned_at : List Event → Local → ℕ
+assigned_at [] _ = 0
+assigned_at (last ∷ earlier) x =
+    cond (last.is_assignment && eqb x last.local) (suc (length earlier)) (assigned_at earlier x)
+
+abbrev pub latest_at : List Event → Local → Maybe ℕ
+latest_at [] _ = None
+latest_at (last ∷ earlier) x = cond (eqb x last.local) (Some (length earlier)) (latest_at earlier x)
+
+-- Of the locals below the count.
+abbrev pub IsChained : (count : ℕ) → List Event → Type 0
+IsChained _ [] = ⊤
+IsChained count (last ∷ earlier) =
+    (last.local < count
+      → (last.previous.0 ≡ assigned_at earlier last.local)
+        × (last.previous.1 ≡ latest_at earlier last.local))
+    × IsChained count earlier
+
+mod _ (count : ℕ) where
+  abbrev pub Has : MirOperand → Type 0
+  Has a = IsAllowed (below count) (operand_of a)
+
+  abbrev pub HasEach : List MirOperand → Type 0
+  HasEach all = All (IsAllowed (below count)) (map operand_of all)
+
+  abbrev pub HasPlace : PlaceBuf → Type 0
+  HasPlace place = Has place.pointer × StepsName (below count) place.steps
+
+  -- The function has each local that the fact names.
+  abbrev pub HasNames : Recorded → Type 0
+  HasNames Recorded-variants.Unknown = ⊤
+  HasNames (Recorded-variants.Storage _) = ⊤
+  HasNames (Recorded-variants.Value a) = Has a
+  HasNames (Recorded-variants.AddressOf place) = HasPlace place
+  HasNames (Recorded-variants.Construct _ fields) = HasEach fields
+  HasNames (Recorded-variants.Addr pointer) = pointer < count
+  HasNames (Recorded-variants.Scaled number _ _) = Has number
+  HasNames (Recorded-variants.Further pointer number _ _) = (pointer < count) × Has number
+  HasNames (Recorded-variants.Numbers _) = ⊤
+  HasNames (Recorded-variants.Lanes _) = ⊤
+
+  abbrev pub AreOwn : List Event → Type 0
+  AreOwn = All λ (it : Event). (it.local < count) × HasNames it.fact
+
+pub record AreTimes (events : List Event) (times : List ℕ) (latest : List (Maybe ℕ)) : Type 0 where
+  pub counts : (length latest ≡ length times) × (length events < 2 ^ 32)
+  pub is_chained : IsChained (length times) events
+  pub each : (x : Local)
+      → x < length times
+      → (get_or times x 0 ≡ assigned_at events x) × (get_or latest x None ≡ latest_at events x)
+
+abbrev pub IsLatest : List Event → Operand → (time : ℕ) → Type 0
+IsLatest events a time = (x : Local) × (a ≡ copy x) × (latest_at events x ≡ Some time)
+
+abbrev pub Pushed : (old new : List Event) → Local → (is_assignment : Bool) → Recorded → Type 0
+Pushed old new x is_assignment fact =
+    (previous : (ℕ × Maybe ℕ) × Bool) × (new ≡ record {
+      local = x;
+      is_assignment = is_assignment;
+      fact = fact;
+      previous = previous.0;
+      was_unnamed = previous.1;
+    }
+        ∷ old)
+
+-- ---- The facts
+
+abbrev pub place_at : PlaceBuf → Place
+place_at place = project (deref (operand_of place.pointer) (ty_of place.ty)) place.steps
+
+abbrev pub field_claims : (variant index : ℕ) → List MirOperand → List Fact
+field_claims _ _ [] = []
+field_claims variant index (first ∷ rest) =
+    has_field variant index (operand_of first) ∷ field_claims variant (suc index) rest
+
+abbrev pub claims : Recorded → List Fact
+claims Recorded-variants.Unknown = []
+claims (Recorded-variants.Storage _) = []
+claims (Recorded-variants.Value a) = [ equals (operand_of a) ]
+claims (Recorded-variants.AddressOf place) = [ points_to (place_at place) ]
+claims (Recorded-variants.Construct variant fields) =
+    has_variant variant ∷ has_count (length fields) ∷ field_claims variant 0 fields
+claims (Recorded-variants.Addr pointer) = [ is_address (copy pointer) ]
+claims (Recorded-variants.Scaled count ty wraps) = [ is_scaled (operand_of count) (ty_of ty) wraps ]
+claims (Recorded-variants.Further pointer count ty wraps) =
+    [ is_further (copy pointer) (operand_of count) (ty_of ty) wraps ]
+claims (Recorded-variants.Numbers numbers) = [ has_numbers numbers ]
+claims (Recorded-variants.Lanes lanes) = [ has_lanes (map operand_of lanes) ]
+
+abbrev pub forget : Local → Facts → Facts
+forget _ [] = []
+forget x (first ∷ rest) =
+    let kept = forget x rest in cond (not (eqb first.0 x) && ignores x first.1) (first ∷ kept) kept
+
+abbrev pub forget_all : List Local → Facts → Facts
+forget_all [] facts = facts
+forget_all (x ∷ rest) facts = forget_all rest (forget x facts)
+
+-- Adds the claims that pass a test.
+abbrev pub learn : Local → (Fact → Bool) → List Fact → Facts → Facts
+learn _ _ [] facts = facts
+learn x test (first ∷ rest) facts =
+    let others = learn x test rest facts in cond (test first) ((x, first) ∷ others) others
+
+abbrev pub after_assigning : Local → Recorded → Facts → Facts
+after_assigning x fact facts = learn x (ignores x) (claims fact) (forget x facts)
+
+abbrev pub facts_of : List Event → Facts
+facts_of [] = []
+facts_of (last ∷ earlier) =
+    let facts = facts_of earlier in
+    cond last.is_assignment (after_assigning last.local last.fact facts)
+      (learn last.local (λ _. true) (claims last.fact) facts)
+
+-- ---- Locals that no fact names
+
+abbrev pub other_than : Local → Local → Type 0
+other_than x y = ¬ (y ≡ x)
+
+abbrev pub Avoids : Local → Recorded → Type 0
+Avoids _ Recorded-variants.Unknown = ⊤
+Avoids _ (Recorded-variants.Storage _) = ⊤
+Avoids x (Recorded-variants.Value a) = IsAllowed (other_than x) (operand_of a)
+Avoids x (Recorded-variants.AddressOf place) =
+    IsAllowed (other_than x) (operand_of place.pointer) × StepsName (other_than x) place.steps
+Avoids x (Recorded-variants.Construct _ fields) =
+    All (IsAllowed (other_than x)) (map operand_of fields)
+Avoids x (Recorded-variants.Addr pointer) = other_than x pointer
+Avoids x (Recorded-variants.Scaled number _ _) = IsAllowed (other_than x) (operand_of number)
+Avoids x (Recorded-variants.Further pointer number _ _) =
+    other_than x pointer × IsAllowed (other_than x) (operand_of number)
+Avoids _ (Recorded-variants.Numbers _) = ⊤
+Avoids _ (Recorded-variants.Lanes _) = ⊤
+
+-- No event has named it since it was last forgotten, or ever if it wasn't.
+abbrev pub IsUnnamed : Local → List Event → Type 0
+IsUnnamed _ [] = ⊤
+IsUnnamed x (last ∷ earlier) =
+    (last.local ≡ x → (last.is_assignment ≡ true) × (claims last.fact ≡ []))
+    × (other_than x last.local → Avoids x last.fact × IsUnnamed x earlier)
+
+abbrev pub WereUnnamed : List Event → Type 0
+WereUnnamed [] = ⊤
+WereUnnamed (last ∷ earlier) =
+    (last.was_unnamed ≡ true → IsUnnamed last.local earlier) × WereUnnamed earlier
+
+pub record AreUnnamed (count : ℕ) (events : List Event) (unnamed : List Bool) : Type 0 where
+  pub sized : length unnamed ≡ count
+  pub each : (x : Local) → get_or unnamed x false ≡ true → IsUnnamed x events
+  pub were : WereUnnamed events
+
+pub record Narrows (old new : List Bool) (P : Local → Type 0) : Type 0 where
+  pub same : length new ≡ length old
+  pub each : (x : Local) → get_or new x false ≡ true → (get_or old x false ≡ true) × P x
+
+-- ---- Looking a fact up
+
+abbrev pub KnowsOf : Facts → Operand → Fact → Type 0
+KnowsOf facts a fact = (x : Local) × (a ≡ copy x) × Knows facts x fact
+
+abbrev pub Tells : Facts → Operand → Recorded → Type 0
+Tells facts a fact = elim (claims fact) [ first ∷ _ ↦ KnowsOf facts a first | [] ↦ ⊤ ]
+
+abbrev pub Among : {A : Type 0} → A → List A → Type 0
+Among _ [] = ⊥
+Among a (first ∷ rest) = (first ≡ a) ⊎ Among a rest
+
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every {A} P items = (index : ℕ) (item : A) → get_elem? items index ≡ Some item → P item
+
+-- Each of its claims holds unless it mentions a local that has been assigned since.
+abbrev pub IsRecorded : List Event → Operand → Recorded → (time : ℕ) → Type 0
+IsRecorded events a fact time =
+    (claim : Fact)
+    → Among claim (claims fact)
+    → ((y : Local) → time < assigned_at events y → ignores y claim ≡ true)
+    → KnowsOf (facts_of events) a claim
+
+abbrev pub HasField : Recorded → (variant index : ℕ) → MirOperand → Type 0
+HasField (Recorded-variants.Construct own fields) variant index field =
+    (own ≡ variant) × (get_elem? fields index ≡ Some field)
+HasField _ _ _ _ = ⊥
+
+mod _ (events : List Event) (since : ℕ) where
+  abbrev pub IsUnchanged : MirOperand → Type 0
+  IsUnchanged (MirOperand.Copy x) = assigned_at events x ≤ since
+  IsUnchanged _ = ⊤
+
+  abbrev pub StepIsUnchanged : Projection → Type 0
+  StepIsUnchanged (Projection.Element index) = IsUnchanged index
+  StepIsUnchanged (Projection.Further count) = IsUnchanged count
+  StepIsUnchanged _ = ⊤
+
+  abbrev pub IsFresh : Recorded → Type 0
+  IsFresh (Recorded-variants.Value a) = IsUnchanged a
+  IsFresh (Recorded-variants.AddressOf place) =
+      IsUnchanged place.pointer × Every StepIsUnchanged place.steps
+  IsFresh (Recorded-variants.Addr pointer) = assigned_at events pointer ≤ since
+  IsFresh (Recorded-variants.Scaled count _ _) = IsUnchanged count
+  IsFresh (Recorded-variants.Further pointer count _ _) =
+      (assigned_at events pointer ≤ since) × IsUnchanged count
+  IsFresh _ = ⊤

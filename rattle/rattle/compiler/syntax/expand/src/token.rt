@@ -1,0 +1,466 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Token trees, as one flat list.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES, MAX_IDS };
+ghost { from Rattle.syntax.specs.Input use KeepsToken };
+ghost { from Rattle.syntax.specs.Listing use AreListed };
+ghost { from RattleLemmas.Options use IsSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::Error;
+use crate::trace::Stamp;
+use syntax::{Fragment, Input, Kind, Origin, Token, TokenBuf, TokenKind, Trace};
+
+/// A token of a list, or the rest of one that a fragment took a part of.
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    pub(crate) kind: Kind,
+    /// Where it is in the parser's input.
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// How many bytes of the token come before `start`.
+    pub(crate) taken: usize,
+    pub(crate) index: usize,
+    /// The index of the token after the tree that this one starts.
+    pub(crate) after: usize,
+    ghost in_input: { (taken ≤ start) × (start ≤ end) × (end ≤ MAX_FILE_BYTES) },
+    ghost in_order: { (index < after) × (after ≤ MAX_IDS) },
+}
+
+impl Cursor {
+    #[inline]
+    fn new(kind: Kind, start: usize, len: usize, index: usize) -> Result<Cursor, Error>
+        ensures {
+            IfOk result (λ cursor.
+              (cursor.index ≡ index)
+              × (cursor.after ≡ index + 1)
+              × (cursor.start ≡ start)
+              × (cursor.end ≡ start + len))
+        }
+    {
+        if index >= limits::MAX_IDS as usize {
+            return Err(Error::TooLarge);
+        }
+        Ok(Cursor {
+            kind,
+            start,
+            end: advance(start, len)?,
+            taken: 0,
+            index,
+            after: index + 1,
+        })
+    }
+
+    /// The group that it opens, which is empty if it opens none.
+    #[inline]
+    pub(crate) fn group(self) -> Group
+        ensures { result.close < self.after }
+    {
+        Group {
+            open: self.index,
+            close: self.after - 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn starts_pair(self) -> bool {
+        matches!(self.kind, Kind::Plain(TokenKind::Lt | TokenKind::DotDot))
+            && self.after - self.index > 1
+    }
+
+    pub(crate) fn rest(self, kind: TokenKind, start: usize) -> Cursor
+        requires { (self.start ≤ start) × (start ≤ self.end) }
+        ensures { (result.start ≡ start) × (result.end ≡ self.end) × (result.index ≡ self.index) }
+    {
+        Cursor {
+            kind: Kind::Plain(kind),
+            start,
+            end: self.end,
+            taken: self.taken + (start - self.start),
+            index: self.index,
+            after: self.after,
+        }
+    }
+}
+
+/// No input may be longer than a file.
+fn advance(position: usize, len: usize) -> Result<usize, Error>
+    ensures { IfOk result (λ end. (end ≡ position + len) × (end ≤ MAX_FILE_BYTES)) }
+{
+    match position.checked_add(len) {
+        Some(end) if end <= limits::MAX_FILE_BYTES as usize => Ok(end),
+        _ => Err(Error::TooLarge),
+    }
+}
+
+/// The tokens between two brackets, by the brackets' indices.
+#[derive(Clone, Copy)]
+pub(crate) struct Group {
+    pub(crate) open: usize,
+    pub(crate) close: usize,
+    ghost in_order: { («open» ≤ close) × (close < MAX_IDS) },
+}
+
+impl Group {
+    #[inline]
+    pub(crate) fn holds(self, index: usize) -> bool {
+        self.open < index && index < self.close
+    }
+}
+
+/// A token, and where it starts in its input.
+pub(crate) type Placed = (usize, Token);
+
+#[derive(Drop)]
+pub(crate) struct Tokens {
+    list: Vec<Placed>,
+    cursors: Vec<Cursor>,
+    end: Cursor,
+    /// It takes the place of the tokens' own traces.
+    stamp: Option<Stamp>,
+    ghost in_list: { All (λ cursor. cursor.after ≤ length list) cursors },
+    ghost ends_list: { end.after ≡ length list + 1 },
+}
+
+impl Tokens {
+    ghost { from Rattle.expansion.specs.Cursors use AreCursorsOf, Extends, LieIn, cursor_in };
+
+    pub(crate) fn of(input: Input<'_>) -> Result<Tokens, Error>
+        ensures {
+            IfOk result (λ it. LieIn input.text.now (cursor_in it.cursors it.end))
+        }
+    {
+        let list = read(input)?;
+        let tokens = Tokens::new(list, input.as_str().len())?;
+        Ok(tokens)
+    }
+
+    #[inline]
+    pub(crate) fn new(list: Vec<Placed>, end: usize) -> Result<Tokens, Error>
+        ensures {
+            IfOk result λ it.
+              AreCursorsOf list it.cursors
+              × (length it.cursors ≡ length list)
+              × ((it.end.start ≡ end) × (it.end.end ≡ end) × (it.end.index ≡ length list))
+        }
+    {
+        let cursors = Tokens::cursors_of(&list)?;
+        let end = Cursor::new(Kind::Plain(TokenKind::End), end, 0, list.len())?;
+        Ok(Tokens {
+            list,
+            cursors,
+            end,
+            stamp: None,
+        })
+    }
+
+    pub(crate) fn set_stamp(&mut self, stamp: Stamp)
+        ensures { (self.new.cursors ≡ self.old.cursors) × (self.new.end ≡ self.old.end) }
+    {
+        self.stamp = Some(stamp);
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize
+        ensures { result ≤ MAX_IDS }
+    {
+        self.end.index
+    }
+
+    pub(crate) fn all(&self) -> &[Placed] {
+        &self.list
+    }
+
+    /// Past the last token, this gives `End`.
+    #[inline]
+    pub(crate) fn at(&self, index: usize) -> Cursor
+        ensures {
+            (result.after ≤ length self.now.list + 1)
+            × (result ≡ cursor_in self.now.cursors self.now.end index)
+        }
+    {
+        if index < self.cursors.len() {
+            self.cursors[index]
+        } else {
+            self.end
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&Token>
+        ensures { IsSome result ↔ (index < length self.now.list) }
+    {
+        if index < self.list.len() {
+            Some(&self.list[index].1)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is(&self, index: usize, kind: TokenKind) -> bool {
+        self.at(index).kind == Kind::Plain(kind)
+    }
+
+    #[inline]
+    pub(crate) fn is_dollar(&self, index: usize) -> bool {
+        self.is(index, TokenKind::Unknown) && self.spelling(index) == "$"
+    }
+
+    /// Whether it is the first of two tokens that count as one.
+    #[inline]
+    pub(crate) fn starts_pair(&self, index: usize) -> bool {
+        self.at(index).starts_pair()
+    }
+
+    pub(crate) fn ends_pair(&self, index: usize) -> bool {
+        index > 0 && self.starts_pair(index - 1)
+    }
+
+    /// Call this before writing the token, so that it makes no new pair with what has been written.
+    #[inline(always)]
+    pub(crate) fn keep_apart(&self, index: usize, out: &mut TokenBuf) {
+        let end = match self.at(index).kind {
+            Kind::Plain(TokenKind::Minus) => "<",
+            Kind::Plain(TokenKind::Dot) => "..",
+            _ => return,
+        };
+        if out.input().as_str().ends_with(end) && !self.ends_pair(index) {
+            out.append(Input::source(" "));
+        }
+    }
+
+    /// `End` has an empty one.
+    #[inline]
+    pub(crate) fn spelling(&self, index: usize) -> &str {
+        match self.get(index) {
+            Some(token) => token.spelling(),
+            None => "",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn origin(&self, index: usize) -> Origin {
+        match self.get(index) {
+            Some(token) => token.origin(),
+            None => Origin::Source,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn trace(&self, index: usize) -> Trace {
+        match (self.stamp, self.get(index)) {
+            (Some(stamp), _) => stamp.at(self.at(index).start),
+            (None, Some(token)) => token.trace(),
+            (None, None) => 0,
+        }
+    }
+
+    /// Where the tree that a token starts ends.
+    #[inline]
+    pub(crate) fn tree_end(&self, token: Cursor) -> usize
+        ensures {
+            (result ≡ (cursor_in self.now.cursors self.now.end (token.after - 1)).end)
+            × (token.start ≤ token.end)
+            × (token.index < token.after)
+        }
+    {
+        self.at(token.after - 1).end
+    }
+
+    pub(crate) fn copy(&self, first: usize, after: usize, out: &mut TokenBuf) {
+        for index in first..after.min(self.list.len()) {
+            let token = &self.list[index].1;
+            self.keep_apart(index, out);
+            out.push_traced(token, token.origin(), token.is_joint(), self.trace(index));
+        }
+    }
+
+    fn cursors_of(list: &[Placed]) -> Result<Vec<Cursor>, Error>
+        ensures {
+            IfOk result λ cursors.
+              All (λ cursor. cursor.after ≤ length list.now) cursors
+              × AreCursorsOf list.now cursors
+              × (length cursors ≡ length list.now)
+        }
+    {
+        let mut cursors: Vec<Cursor> = Vec::with_capacity(list.len());
+        let mut open: Vec<usize> = Vec::new();
+        for index in 0..list.len() {
+            let (start, token) = &list[index];
+            let cursor = Cursor::new(token.kind(), *start, token.spelling().len(), index)?;
+            if is_closer(cursor.kind) {
+                let opener = open.pop().ok_or(Error::UnbalancedBrackets)?;
+                Tokens::close(&mut cursors, opener, cursor)?;
+                cursors.push(cursor);
+                continue;
+            }
+
+            if index > 0 && are_pair(&list[index - 1], &list[index]) {
+                Tokens::extend(&mut cursors, index - 1, cursor);
+                cursors.push(cursor);
+                continue;
+            }
+
+            if closer_of(cursor.kind).is_some() {
+                open.push(index);
+            }
+            cursors.push(cursor);
+        }
+
+        if !open.is_empty() {
+            return Err(Error::UnbalancedBrackets);
+        }
+        Ok(cursors)
+    }
+
+    fn close(cursors: &mut Vec<Cursor>, index: usize, closer: Cursor) -> Result<(), Error>
+        requires {
+            (index < length cursors.old)
+            × ((cursor_in cursors.old closer index).index < closer.after)
+        }
+        ensures { Extends closer.after cursors.old cursors.new }
+    {
+        if closer_of(cursors[index].kind) != Some(closer.kind) {
+            return Err(Error::UnbalancedBrackets);
+        }
+        Tokens::extend(cursors, index, closer);
+        Ok(())
+    }
+
+    /// Ends the tree at `index` with a later token.
+    fn extend(cursors: &mut Vec<Cursor>, index: usize, last: Cursor)
+        requires {
+            (index < length cursors.old)
+            × ((cursor_in cursors.old last index).index < last.after)
+        }
+        ensures { Extends last.after cursors.old cursors.new }
+    {
+        let mut first = cursors[index];
+        first.after = last.after;
+        cursors[index] = first;
+    }
+}
+
+/// The lexer lacks `<-` and `...`, so each is a tree of two tokens. Saved tokens all start at 0.
+#[inline]
+fn are_pair(first: &Placed, second: &Placed) -> bool {
+    may_pair(first.1.kind(), second.1.kind())
+        && first.1.is_joint()
+        && second.0.saturating_sub(first.0) <= first.1.spelling().len()
+}
+
+/// For a copy of the list, which loses the spaces that keep tokens from making a pair.
+pub(crate) fn stays_joint(token: &Placed, next: Option<&Placed>) -> bool {
+    match next {
+        Some(next) if may_pair(token.1.kind(), next.1.kind()) => are_pair(token, next),
+        _ => token.1.is_joint(),
+    }
+}
+
+#[inline]
+fn may_pair(first: Kind, second: Kind) -> bool {
+    use TokenKind::{Dot, DotDot, Lt, Minus};
+
+    matches!(
+        (second, first),
+        (Kind::Plain(Minus), Kind::Plain(Lt)) | (Kind::Plain(Dot), Kind::Plain(DotDot))
+    )
+}
+
+pub(crate) fn closer_of(kind: Kind) -> Option<Kind> {
+    match kind {
+        Kind::Plain(TokenKind::OpenParen) => Some(Kind::Plain(TokenKind::CloseParen)),
+        Kind::Plain(TokenKind::OpenBracket) => Some(Kind::Plain(TokenKind::CloseBracket)),
+        Kind::Plain(TokenKind::OpenBrace | TokenKind::OpenBlock) => Some(Kind::Plain(
+            TokenKind::CloseBrace,
+        )),
+        Kind::Open(_) => Some(Kind::Close),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_closer(kind: Kind) -> bool {
+    use TokenKind::{CloseBrace, CloseBracket, CloseParen, End};
+
+    matches!(
+        kind,
+        Kind::Close | Kind::Plain(CloseParen | CloseBracket | CloseBrace | End)
+    )
+}
+
+/// The tokens of an input that has no antt text.
+pub(crate) fn read(input: Input<'_>) -> Result<Vec<Placed>, Error>
+    ensures {
+        IfOk result
+          (λ list. AreListed input.text.now list (length input.text.now))
+    }
+{
+    let text = input.as_str().as_bytes();
+    let list = input
+        .tokens()
+        .ok_or(Error::Syntax(syntax::Error::UnknownCharacter))?;
+    for (start, token) in &list {
+        let end = advance(*start, token.spelling().len())?;
+        if end < text.len()
+            && is_part_of_longer_token(token.kind(), &text[end..])
+            && !input.is_from_macro(*start)
+        {
+            return Err(Error::UnsupportedInput);
+        }
+    }
+    Ok(list)
+}
+
+/// The lexer lacks tokens such as `k"a"`, and would split `....` and `<->` in the wrong place.
+fn is_part_of_longer_token(kind: Kind, rest: &[u8]) -> bool {
+    let (next, second) = (
+        rest.first().copied().unwrap_or(0),
+        rest.get(1).copied().unwrap_or(0),
+    );
+    match kind {
+        Kind::Plain(TokenKind::Identifier) => matches!(next, b'"' | b'\'' | b'#'),
+        Kind::Plain(TokenKind::Quoted) => starts_word(next),
+        // These can end in `r`, where the search for a closing bracket sees a raw string start.
+        Kind::Plain(TokenKind::Number | TokenKind::Lifetime | TokenKind::For | TokenKind::Super) =>
+            matches!(next, b'"' | b'#'),
+        Kind::Plain(TokenKind::DotDot) => next == b'.' && second == b'.',
+        Kind::Plain(TokenKind::Lt) => next == b'-' && matches!(second, b'>' | b'='),
+        _ => false,
+    }
+}
+
+pub(crate) fn push_one(spelling: &str, origin: Origin, out: &mut TokenBuf) -> Result<(), Error>
+    ensures { KeepsToken out.old out.new }
+{
+    let token = Token::first(spelling).ok_or(Error::Syntax(syntax::Error::UnknownCharacter))?;
+    out.push_with(&token, origin, false);
+    Ok(())
+}
+
+pub(crate) fn starts_word(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+pub(crate) fn fragment_named(name: &str) -> Result<Fragment, Error> {
+    Ok(match name {
+        "block" => Fragment::Block,
+        "expr" => Fragment::Expr,
+        "ident" => Fragment::Ident,
+        "item" => Fragment::Item,
+        "lifetime" => Fragment::Lifetime,
+        "literal" => Fragment::Literal,
+        "meta" => Fragment::Meta,
+        "pat" => Fragment::Pat,
+        "pat_param" => Fragment::PatParam,
+        "path" => Fragment::Path,
+        "stmt" => Fragment::Stmt,
+        "tt" => Fragment::Tt,
+        "ty" => Fragment::Ty,
+        "vis" => Fragment::Vis,
+        _ => return Err(Error::MalformedRules),
+    })
+}

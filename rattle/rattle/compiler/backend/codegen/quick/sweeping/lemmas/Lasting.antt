@@ -1,0 +1,562 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the finished sweep says of lives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside, loop_fields
+from Rattle.flat_ir.specs.Program use
+    IsOperand, IsShaped, Program, gives_value, is_loop, is_silent, is_static, op_at, target
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use Homes, IsJustAfter, Outlasts, is_incoming, stays
+from Rattle.flat_machine.specs.Live use
+    IsLiveness, Item, defines, jumps, returns_here, uses, value, variable
+from Rattle.flat_sweeping.specs.Course use IsCourse, left
+from Rattle.flat_sweeping.specs.Lemmas.Holding use value_gives
+from Rattle.flat_sweeping.specs.Lemmas.Leaping use jumps_to_own
+from Rattle.flat_sweeping.specs.Lemmas.Shaped use was_loop
+from Rattle.flat_sweeping.specs.Lemmas.Shaping use first, unless_first
+from Rattle.flat_sweeping.specs.Lemmas.Targets use lands_on
+from Rattle.flat_sweeping.specs.Lemmas.Tidy use loop_was
+from Rattle.flat_sweeping.specs.Lives use
+    IsEnd, Reads, Shares, at_firm, at_itself, gets, is_barrier, is_firm, past_barrier, sets
+from Rattle.flat_sweeping.specs.Midway use Flows, IsGiven, IsMidway
+from Rattle.flat_sweeping.specs.Steps use Fixed, View
+from RattleFunction.Proofs.Blocks use by_test
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+holds_within : (test : ℕ → Bool) (from count : ℕ) → Bool
+holds_within _ _ zero = false
+holds_within test from (suc count) = test from || holds_within test (suc from) count
+
+is_within : (test : ℕ → Bool) (from count at : ℕ)
+    → (from ≤ at) × (at < from + count)
+    → test at ≡ true
+    → holds_within test from count ≡ true
+unfolding holds_within
+is_within _ _ zero _ inside _ = absurd (omega only inside)
+is_within test from (suc count) at inside holds =
+    by_test (eqb at from)
+      (λ here. let same : at ≡ from = grind_qf only here in rw (rw same at holds) refl)
+      λ later.
+        grind_qf only (is_within test (suc from) count at (grind_qf only (inside, later)) holds)
+
+found_within : (test : ℕ → Bool) (from count : ℕ)
+    → holds_within test from count ≡ true
+    → (at : ℕ) × ((from ≤ at) × (at < from + count)) × (test at ≡ true)
+unfolding holds_within
+found_within _ _ zero never = absurd (cc only never)
+found_within test from (suc count) holds =
+    by_test (test from) (λ here. (from, omega only, here))
+      λ later.
+        let (at, inside, found) = found_within test (suc from) count (rw later at holds) in
+        (at, omega only inside, found)
+
+same_set : (number : ℕ) (op : Op)
+    → (elim op.kind [ Kind.Set ↦ eqb op.c number | _ ↦ false ]) ≡ sets number op
+same_set _ record { kind = Kind.Set; .. } = refl
+same_set _ _ = refl
+
+set_kind : (number : ℕ) (op : Op) → sets number op ≡ true → (op.kind ≡ Kind.Set) × (op.c ≡ number)
+set_kind _ record { kind = Kind.Set; .. } is_it = (refl, grind_qf only is_it)
+set_kind _ _ never = absurd (cc only never)
+
+get_kind : (number : ℕ) (op : Op) → gets number op ≡ true → (op.kind ≡ Kind.Get) × (op.c ≡ number)
+get_kind _ record { kind = Kind.Get; .. } is_it = (refl, grind_qf only is_it)
+get_kind _ _ never = absurd (cc only never)
+
+not_static : (kind : Kind) → gives_value kind ≡ true → is_static kind ≡ false
+not_static Kind.Nothing never = absurd (cc only never)
+not_static Kind.Constant never = absurd (cc only never)
+not_static Kind.Frame never = absurd (cc only never)
+not_static _ _ = refl
+
+firm_is_loud :
+    (op : Op) → is_firm op ≡ true → is_silent op || is_incoming op || is_loop op.c op ≡ false
+firm_is_loud record { kind = Kind.Jump; .. } _ = refl
+firm_is_loud record { kind = Kind.Loop; .. } never = absurd (cc only never)
+firm_is_loud _ firm = grind_qf only firm
+
+barrier_is_loud : (op : Op)
+    → is_barrier op ≡ true
+    → (is_silent op || is_incoming op ≡ false) × ¬ (op.kind ≡ Kind.Call)
+barrier_is_loud record { kind = Kind.Loop; .. } _ = (refl, cc only)
+barrier_is_loud record { kind = Kind.Unreachable; .. } _ = (refl, cc only)
+barrier_is_loud record { kind = Kind.Jump; .. } _ = (refl, cc only)
+barrier_is_loud record { kind = Kind.Branch; .. } _ = (refl, cc only)
+barrier_is_loud _ never = absurd (cc only never)
+
+mod _ (fixed : Fixed) (v : View) where
+  abbrev pub life_of : Item → ℕ
+  life_of (value index) = cond (eqb (v.shared index) 0) index (v.shared index)
+  life_of (variable number) = fixed.count + number
+
+  abbrev pub start_of : (life : ℕ) → ℕ
+  start_of life = cond (ltb life fixed.count) life (v.start (life - fixed.count))
+
+  abbrev pub homeless : (is_live : ℕ → Item → Bool) → Homes
+  homeless is_live = record {
+    is_live = is_live;
+    life = life_of;
+    register = λ _. none;
+    slot = λ _. none;
+    source = λ _. none;
+    is_reloaded = λ _ _. false;
+  }
+
+mod _ {old new : Program} {fixed : Fixed} {v : View} (given : IsGiven old fixed)
+    (midway : IsMidway old fixed 1 v) (course : IsCourse old fixed midway.trace new)
+    (shaped : IsShaped new)
+    (same : (position : ℕ) → op_at new position ≡ left fixed v position) where
+  abbrev needs : ℕ → ℕ → Bool
+  needs = midway.trace.needs
+
+  abbrev is_wanted : (index position : ℕ) → Bool
+  is_wanted index position = uses new position (value index) || jumps (op_at new position)
+
+  pub is_live : (position : ℕ) → Item → Bool
+  is_live position (value index) =
+      ltb index position
+      && gives_value (op_at new index).kind
+      && holds_within (is_wanted index) position (suc (v.end index) - position)
+  is_live position (variable number) =
+      ltb 0 position && needs position number && leb (v.start number) position
+
+  abbrev is_unset : (position number : ℕ) → Bool
+  is_unset position number =
+      eqb position 0 || needs position number && ltb position (v.start number)
+
+  record IsAlive (position index : ℕ) : Type 0 where
+    is_earlier : index < position
+    gives : gives_value (op_at new index).kind ≡ true
+    at : ℕ
+    inside : (position ≤ at) × (at ≤ v.end index)
+    is_it : is_wanted index at ≡ true
+
+  is_alive : (position index : ℕ) → is_live position (value index) ≡ true → IsAlive position index
+  unfolding is_live
+  is_alive position index live =
+      let (at, inside, found) =
+        found_within (is_wanted index) position (suc (v.end index) - position)
+          (grind_qf only live) in
+      record {
+        is_earlier = grind_qf only live;
+        gives = grind_qf only live;
+        at = at;
+        inside = omega only inside;
+        is_it = found;
+      }
+
+  lives : (position index : ℕ) → IsAlive position index → is_live position (value index) ≡ true
+  unfolding is_live
+  lives position index alive =
+      let earlier : ltb index position ≡ true = grind_qf only alive.is_earlier in
+      rw (earlier, alive.gives)
+        (is_within (is_wanted index) position _ alive.at (omega only alive.inside) alive.is_it)
+
+  variable_lives : (position number : ℕ)
+      → is_live position (variable number) ≡ true
+      → (0 < position) × (needs position number ≡ true) × (v.start number ≤ position)
+  unfolding is_live
+  variable_lives _ _ live = grind_qf only live
+
+  live_or_unset : (position number : ℕ)
+      → (0 < position → needs position number ≡ true)
+      → (is_live position (variable number) ≡ true) ⊎ (is_unset position number ≡ true)
+  unfolding is_live
+  live_or_unset _ _ needed = grind_qf only needed
+
+  flows : (position : ℕ) → 0 < position → Flows (op_at new) midway.trace position
+  flows position later =
+      subst⁻¹ (λ ops. Flows ops midway.trace position) (fun_ext same)
+        (midway.on_course.flow position later)
+
+  is_later : (position : ℕ) → ¬ ((op_at new position).kind ≡ Kind.Constant) → 0 < position
+  is_later position =
+      unless_first (λ at. ¬ ((op_at new at).kind ≡ Kind.Constant) → 0 < at) position
+        (λ other. absurd (other (rw (first given course) refl))) λ later _. later
+
+  started : (position number : ℕ)
+      → sets number (op_at new position) || gets number (op_at new position) ≡ true
+      → v.start number ≤ position
+  started position number named =
+      midway.variables.have_started position number
+        (is_later position λ never. cc only (rw never at named)) (rw (same position) at named)
+
+  reads : (position index : ℕ)
+      → uses new position (value index) ≡ true
+      → Reads (op_at new position) index × (is_static (op_at new index).kind ≡ false)
+  reads _ index used =
+      let moving : is_static (op_at new index).kind ≡ false = grind_qf only used in
+      ((λ zero_index. cc only (rw (zero_index, first given course) at moving), grind_qf only used),
+        moving)
+
+  needed_back : (position to number : ℕ)
+      → jumps (op_at new position) ≡ true
+      → target new position (op_at new position).c ≡ some to
+      → needs to number ≡ true
+      → (needs position number ≡ true) × ((position < to) ⊎ (v.start number ≤ to))
+  needed_back position to number is_jump found needed =
+      let label = (op_at new position).c in
+      let later = is_later position λ never. cc only (rw never at is_jump) in
+      elim (lands_on new position label to found) [
+        | inl (ahead, is_it) ↦
+            ((flows position later).follows is_jump number
+                ((flows to (omega only ahead)).lands label (inl is_it) number needed),
+              inl ahead)
+        | inr (_, is_it) ↦
+            let kind = (loop_fields label (op_at new to) is_it).0 in
+            let begun = is_later to λ never. cc only (never, kind) in
+            ((flows position later).follows is_jump number
+                ((flows to begun).lands label (inr is_it) number needed),
+              inr (
+                midway.variables.loops_start to number begun
+                  (loop_fields label (op_at old to)
+                    (loop_was given.is_shaped course label to is_it)).0
+                  needed))
+      ]
+
+  pub is_liveness : IsLiveness new is_live
+  is_liveness = record {
+    is_unset = is_unset;
+    are_unset = record {
+      falls = λ position number goes unset.
+          let after : (needs (suc position) number ≡ true) × (suc position < v.start number) =
+            grind_qf only unset in
+          let no_set : sets number (op_at new position) ≡ false =
+            by_test (sets number (op_at new position))
+              (λ is_set. absurd (omega only (after.1, started position number (rw is_set refl))))
+              λ other. other in
+          (by_test (eqb position 0) (λ at_first. rw at_first refl)
+              λ later. elim ((flows position (grind_qf only later)).falls number goes after.0) [
+                | inl never ↦ absurd (cc only (never, no_set))
+                | inr needed ↦ grind_qf only (needed, after.1)
+              ],
+            same_set number (op_at new position) ∙ no_set);
+      follows = λ position to number is_jump found unset.
+          let begun : 0 < to = elim (lands_on new position _ to found) [
+            | inl ahead ↦ omega only ahead.0
+            | inr behind ↦ is_later to λ never. cc only (rw never at behind.1)
+          ] in
+          let there : (needs to number ≡ true) × (to < v.start number) =
+            grind_qf only (unset, begun) in
+          grind_qf only (there, needed_back position to number is_jump found there.0);
+    };
+    has_uses = λ position. elim [
+      | value index ↦ λ used.
+          let (is_read, moving) = reads position index used in
+          let later : 0 < position =
+            unless_first (λ at. Reads (op_at new at) index → 0 < at) position
+              (λ never. absurd (grind_qf only (rw (first given course) at never)))
+              (λ after _. after) is_read in
+          let (a, b, c) = shaped.operands_come_first position later in
+          let operand : IsOperand new position index = elim is_read.1 [
+            | inl is_a ↦ rw is_a at a
+            | inr (inl is_b) ↦ rw is_b at b
+            | inr (inr is_c) ↦ rw is_c at c
+          ] in
+          inl (
+            lives position index (record {
+              is_earlier = operand.0;
+              gives = value_gives _ operand.1 moving;
+              at = position;
+              inside = (omega only,
+                  midway.values.reads_last position index later (rw (same position) at is_read));
+              is_it = rw used refl;
+            }))
+      | variable number ↦
+          λ used. live_or_unset position number λ later. (flows position later).reads number used
+    ];
+    are_earlier = λ position index live. (is_alive position index live).is_earlier;
+    falls = λ position. elim [
+      | value index ↦ λ _ live.
+          let alive = is_alive (suc position) index live in
+          by_test (ltb index position)
+            (λ earlier. inr (inl (
+                lives position index (record {
+                  is_earlier = grind_qf only earlier;
+                  gives = alive.gives;
+                  at = alive.at;
+                  inside = omega only alive.inside;
+                  is_it = alive.is_it;
+                }))))
+            λ later. inr (inr (grind_qf only later))
+      | variable number ↦ λ goes live.
+          by_test (sets number (op_at new position))
+            (λ is_set. inl (same_set number (op_at new position) ∙ is_set))
+            λ other. inr (
+              live_or_unset position number λ later.
+                elim ((flows position later).falls number goes
+                  (variable_lives (suc position) number live).1) [
+                    | inl never ↦ absurd (cc only (never, other))
+                    | inr needed ↦ needed
+                  ])
+    ];
+    follows = λ position to. elim [
+      | value index ↦ λ is_jump found live.
+          let alive = is_alive to index live in
+          let label = (op_at new position).c in
+          by_test (ltb index position)
+            (λ earlier. inl (
+              lives position index (record {
+                is_earlier = grind_qf only earlier;
+                gives = alive.gives;
+                at = position;
+                inside = (omega only,
+                    elim (lands_on new position label to found) [
+                      | inl ahead ↦ omega only (ahead.0, alive.inside)
+                      | inr (_, is_it) ↦
+                          let (end, loop) = shaped.loops_end label to is_it in
+                          omega only
+                            (shaped.jumps_stay_inside label to end position loop
+                                (jumps_to_own (op_at new position) is_jump),
+                              midway.values.span_loops index label to end
+                                (was_loop given course loop)
+                                (alive.is_earlier, omega only alive.inside))
+                    ]);
+                is_it = rw is_jump (grind_qf only);
+              })))
+            λ later. inr (grind_qf only later)
+      | variable number ↦ λ is_jump found live.
+          live_or_unset position number
+            λ _. (needed_back position to number is_jump found (variable_lives to number live).1).0
+    ];
+  }
+
+  variable_start : (number : ℕ) → start_of fixed v (fixed.count + number) ≡ v.start number
+  variable_start number =
+      let past : ltb (fixed.count + number) fixed.count ≡ false = grind_qf only in
+      let index : fixed.count + number - fixed.count ≡ number = omega only in rw (past, index) refl
+
+  value_is_inside : (index : ℕ) → gives_value (op_at new index).kind ≡ true → index < fixed.count
+  value_is_inside index gives = omega only (given.has_count, course.same_length,
+      is_inside new index λ never. cc only (rw never at gives))
+
+  -- A value has a life of its own, or a variable's.
+  whose : (index : ℕ)
+      → (life_of fixed v (value index) ≡ index)
+        ⊎ ((number : ℕ) × (life_of fixed v (value index) ≡ fixed.count + number)
+            × Shares old fixed 1 v midway.trace index number)
+  whose index = elim (midway.values.share index) [
+    | inl unshared ↦ inl (rw unshared refl)
+    | inr (number, is_shared, shares) ↦
+        inr (number, grind_qf only (is_shared, shares.is_done), shares)
+  ]
+
+  own_start : (index : ℕ) → index < fixed.count → start_of fixed v index ≡ index
+  own_start index inside = grind_qf only inside
+
+  pub covers : (position : ℕ) (it : Item)
+      → is_live position it ≡ true
+      → (start_of fixed v (life_of fixed v it) ≤ position) × (position ≤ v.end (life_of fixed v it))
+  covers position (value index) live =
+      let alive = is_alive position index live in
+      elim (whose index) [
+        | inl own ↦
+            rw (own, own_start index (value_is_inside index alive.gives))
+              (omega only (alive.is_earlier, alive.inside))
+        | inr (number, life, shares) ↦
+            rw (life, variable_start number)
+              (omega only (alive.is_earlier, alive.inside, shares.is_inside))
+      ]
+  covers position (variable number) live =
+      let (later, needed, begun) = variable_lives position number live in
+      rw (variable_start number) (begun, midway.variables.needs_last position number later needed)
+
+  -- `more` also has the variables in whose place a value lives across a call.
+  pub crosses : (more : ℕ → Bool)
+      → ((number : ℕ) → v.calls.1 number ≡ true → more number ≡ true)
+      → ((index call : ℕ)
+          → IsIn call v.calls.0
+          → (fixed.count ≤ v.shared index) × (index < fixed.count)
+          → (index < call) × (call < v.end index)
+          → more (v.shared index - fixed.count) ≡ true)
+      → (call number : ℕ) (it : Item) → returns_here (op_at new call) ≡ true
+      → life_of fixed v it ≡ fixed.count + number
+      → (is_live call it ≡ true) × (is_live (suc call) it ≡ true)
+      → more number ≡ true
+  crosses _ _ shared call number (value index) returns life (before, after) =
+      let earlier = (is_alive call index before).is_earlier in
+      let alive = is_alive (suc call) index after in
+      let inside = value_is_inside index alive.gives in
+      let is_shared : v.shared index ≡ fixed.count + number = grind_qf only (life, inside) in
+      let own : number ≡ v.shared index - fixed.count = omega only is_shared in
+      rw own (
+        shared index call
+          ((midway.lists.calls.1 call).1 (omega only earlier, rw (same call) at returns))
+          (omega only is_shared, inside) (earlier, omega only alive.inside))
+  crosses _ includes _ call number (variable other) returns life (before, after) =
+      let own : number ≡ other = omega only life in
+      rw own (
+        includes other (
+          midway.lists.crossed call other
+            ((variable_lives call other before).0, rw (same call) at returns)
+            (variable_lives (suc call) other after).1))
+
+  pub covers_reads : (position number : ℕ)
+      → uses new position (variable number) ≡ true
+      → start_of fixed v (fixed.count + number) ≤ position
+  covers_reads position number used =
+      rw (variable_start number) (started position number (grind_qf only used))
+
+  pub reads_last : (position number : ℕ)
+      → uses new position (variable number) ≡ true
+      → position ≤ v.end (fixed.count + number)
+  reads_last position number used =
+      let later = is_later position λ never. cc only (rw never at used) in
+      midway.variables.needs_last position number later ((flows position later).reads number used)
+
+  pub covers_writes : (position : ℕ) (it : Item)
+      → defines new position it ≡ true
+      → ((start_of fixed v (life_of fixed v it) ≤ position)
+          × (position < v.end (life_of fixed v it)))
+        ⊎ ((life_of fixed v it ≡ position)
+            × (v.end position ≤ position)
+            × (v.register position ≡ 255))
+  covers_writes position (value index) writes =
+      let own : position ≡ index = grind_qf only writes in
+      let gives : gives_value (op_at new index).kind ≡ true = rw (← own) (grind_qf only writes) in
+      let later = is_later index λ never. cc only (rw never at gives) in
+      rw own (elim (whose index) [
+        | inl life ↦
+            rw (life, own_start index (value_is_inside index gives))
+              (elim (midway.values.outlast index later (rw (same index) at gives)) [
+                | inl lasts ↦ inl (omega only, lasts)
+                | inr (ends, hint) ↦ inr (refl, ends, hint)
+              ])
+        | inr (number, life, shares) ↦
+            inl (rw (life, variable_start number) (omega only shares.is_inside))
+      ])
+  covers_writes position (variable number) writes =
+      let is_set = sym (same_set number (op_at new position)) ∙ writes in
+      inl (
+        rw (variable_start number) (started position number (rw is_set refl),
+          (midway.variables.sets_last position number
+            (is_later position λ never. cc only (rw never at is_set))
+            (rw (same position) at is_set)).0))
+
+  mod _ (position : ℕ) (moves : stays new (homeless fixed v is_live) position ≡ false) where
+    -- Nothing else has the variable's place when a value is computed in it.
+    mod _ (number : ℕ) (life : life_of fixed v (value position) ≡ fixed.count + number)
+        (shares : Shares old fixed 1 v midway.trace position number) where
+      no_get : gets number (left fixed v position) ≡ false
+      no_get =
+          by_test (gets number (left fixed v position))
+            (λ is_get.
+              let (kind, own) = get_kind number (op_at new position) (rw (same position) is_get) in
+              absurd (grind_qf only (rw (kind, own, life) at moves)))
+            λ it. it
+
+      is_free : midway.trace.needs (suc position) number ≡ false
+      is_free = elim shares.how [ inl is_get ↦ absurd (cc only (is_get, no_get)) | inr it ↦ it ]
+
+      frees_value : (index : ℕ)
+          → Shares old fixed 1 v midway.trace index number
+          → index < position
+          → ¬ IsAlive (suc position) index
+      frees_value index other earlier alive =
+          let is_shared : v.shared position ≡ fixed.count + number =
+            grind_qf only (life, shares.is_done) in
+          omega only (alive.inside, other.until_placed position earlier (is_shared, no_get))
+
+    pub lives_differ : (written it : Item)
+        → defines new position written ≡ true
+        → Outlasts new (homeless fixed v is_live) position it
+        → ¬ (life_of fixed v it ≡ life_of fixed v written)
+    lives_differ (value index) (value other) writes (live, _) equal =
+        let own : position ≡ index = grind_qf only writes in
+        let before = is_alive position other (grind_qf only live) in
+        let after = is_alive (suc position) other (grind_qf only live) in
+        let inside = value_is_inside position (grind_qf only writes) in
+        let lives_same = rw (← own) at equal in
+        elim (whose position) [
+          | inl mine ↦ elim (whose other) [
+            | inl theirs ↦ omega only (mine, theirs, lives_same, before.is_earlier)
+            | inr (_, theirs, _) ↦ omega only (mine, theirs, lives_same, inside)
+          ]
+          | inr (number, mine, shares) ↦ elim (whose other) [
+            | inl theirs ↦ omega only (mine, theirs, lives_same, before.is_earlier, inside)
+            | inr (second, theirs, also) ↦
+                let numbers : second ≡ number = omega only (mine, theirs, lives_same) in
+                frees_value number mine shares other (rw numbers at also) before.is_earlier after
+          ]
+        ]
+    lives_differ (value index) (variable number) writes (live, _) equal =
+        let own : position ≡ index = grind_qf only writes in
+        let lives_same = rw (← own) at equal in
+        elim (whose position) [
+          | inl mine ↦
+              omega only (mine, lives_same, value_is_inside position (grind_qf only writes))
+          | inr (second, mine, shares) ↦
+              let numbers : second ≡ number = omega only (mine, lives_same) in
+              cc only (rw numbers at (is_free second mine shares),
+                (variable_lives (suc position) number (grind_qf only live)).1)
+        ]
+    lives_differ (variable number) (value other) writes (live, _) equal =
+        let is_set = sym (same_set number (op_at new position)) ∙ writes in
+        let (kind, own) = set_kind number (op_at new position) is_set in
+        let before = is_alive position other (grind_qf only live) in
+        let after = is_alive (suc position) other (grind_qf only live) in
+        elim (whose other) [
+          | inl theirs ↦ omega only (theirs, equal, value_is_inside other before.gives)
+          | inr (second, theirs, shares) ↦
+              let numbers : second ≡ number = omega only (theirs, equal) in
+              elim (shares.until_set position before.is_earlier
+                (rw (numbers, ← same position) is_set)) [
+                  | inl ended ↦ omega only (ended, after.inside)
+                  | inr operand ↦
+                      let is_operand : (op_at new position).a ≡ other =
+                        rw (same position) operand in
+                      grind_qf only
+                        (rw (kind, own, is_operand, not_static _ before.gives, equal) at moves)
+                ]
+        ]
+    lives_differ (variable number) (variable other) writes (_, spared) equal =
+        let numbers : other ≡ number = omega only equal in cc only (writes, rw numbers at spared)
+
+  pub end_elsewhere : (call life : ℕ)
+      → (call ≡ 0) ⊎ ((op_at new call).kind ≡ Kind.Call)
+      → IsJustAfter new (homeless fixed v is_live) call (v.end life)
+      → start_of fixed v life < v.end life
+      → let op = op_at new (v.end life) in is_silent op || is_incoming op || is_loop op.c op ≡ false
+  end_elsewhere call life origin (after, quiet) longer = elim (midway.values.end life) [
+    | inl unused ↦ absurd (omega only (unused, longer))
+    | inr is_end ↦
+        by _ refl (subst⁻¹ (λ ops. IsEnd ops ⊥ 1 life (v.end life)) (fun_ext same) is_end)
+  ]
+    where
+      by : (end : ℕ)
+          → v.end life ≡ end
+          → IsEnd (op_at new) ⊥ 1 life end
+          → let op = op_at new (v.end life) in
+            is_silent op || is_incoming op || is_loop op.c op ≡ false
+      by end is_it (at_firm _ firm) = rw is_it (firm_is_loud (op_at new end) firm)
+      by end is_it (at_itself (_, own) solid) =
+          let inside = is_inside new end λ never. cc only (rw never at solid) in
+          absurd (
+            omega only (own, is_it, longer,
+              own_start life (omega only (own, inside, given.has_count, course.same_length))))
+      by _ _ (past_barrier _ _ (inr (_, never)) _) = absurd never
+      by _ is_it (past_barrier barrier (_, under) (inl (begun, found)) no_call) =
+          let (loud, other) = barrier_is_loud (op_at new barrier) found in
+          absurd (
+            by_test (ltb call barrier)
+              (λ between.
+                cc only (loud, quiet barrier (grind_qf only between) (omega only (under, is_it))))
+              λ earlier. elim origin [
+                | inl start ↦ grind_qf only (start, earlier, begun)
+                | inr is_call ↦
+                    by_test (eqb barrier call)
+                      (λ at_call.
+                        let equal : barrier ≡ call = grind_qf only at_call in
+                        other (rw equal is_call))
+                      λ apart. no_call call (grind_qf only (earlier, apart, after, is_it)) is_call
+              ])
+
+  pub start_late : (number : ℕ) → 0 < start_of fixed v (fixed.count + number)
+  start_late number = rw (variable_start number) (midway.variables.starts number)

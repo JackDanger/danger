@@ -1,0 +1,322 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A switch whose arms only give registers numbers, and meet again, becomes a load for each
+//! register, from a column among the numbers at symbol 0 with a row for each key. The caller lays
+//! the columns (`../../src/switches.rt`), and a search finds them again by what they hold.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod numbers;
+pub mod search;
+
+ghost {
+  from Rattle.columns.specs.Columning use
+    ArmGives, Fitting, Holding, IsGiven, Keeps, PlanLong, Roomy, Rowed, SwitchOf, Turns, Writes,
+    bound_of, column_of, pairs, scale_of
+};
+ghost { from Rattle.columns_theory.specs.Columned use load_of };
+ghost { from Rattle.mid.specs.Graph use graph, otherwise as otherwise_of };
+ghost { from Rattle.mid.specs.Grown use Sized, push_row };
+ghost { from Rattle.mid.specs.Meaning use meaning, target as target_of };
+ghost { from Rattle.mid.specs.Shape use Within };
+ghost { from Rattle.mid.specs.TheConstants use INSTS };
+ghost { from Rattle.simplify.specs.Kept use Good };
+ghost { from Rattle.simplify_theory.specs.Pooled use Lie };
+ghost { from Rattle.wide_run.specs.Run use Refinement };
+
+use crate::numbers::number_at;
+use crate::search::placed;
+use ids::{Class, Label, Run};
+use machine::{Scale, Size, Width};
+use mid::{
+    Addr, BLOCKS, Base, BinOp, Cond, Func, INSTS, Index, Inst, Operand, Otherwise, REGS, Reg, Term,
+    Test,
+};
+use mid_func::build;
+use mid_func::operand::{imm, reg};
+use support::word;
+
+/// How many bytes past symbol 0 the numbers start.
+const FIRST: u32 = simplify::pool::FIRST as u32;
+
+/// The columns lie among the first numbers, up to this many.
+pub const WORDS: usize = simplify::pool::WORDS;
+
+pub const ROWS: usize = 512;
+
+pub const COLUMNS: usize = 4;
+
+#[derive(Clone, Copy)]
+pub struct Column {
+    pub dst: Reg,
+    pub w: Width,
+    /// How many bytes into the numbers it starts.
+    pub start: u32,
+}
+
+/// Row k is for the key `lo + k`.
+#[derive(Clone, Copy)]
+pub struct Plan {
+    pub lo: u64,
+    pub rows: u64,
+    pub join: Label,
+    pub columns: [Column; COLUMNS],
+    pub ncolumns: usize,
+}
+
+/// What a line gives a register.
+#[derive(Clone, Copy)]
+pub struct Given {
+    pub dst: Reg,
+    pub bits: u64,
+}
+
+pub fn given_by(inst: Inst) -> Option<Given>
+    ensures { IsGiven inst result }
+{
+    match inst {
+        Inst::Move {
+            dst,
+            src: Operand::Imm { bits },
+        } => Some(Given { dst, bits }),
+        _ => None,
+    }
+}
+
+fn scale(w: Width) -> Scale
+    ensures { result ≡ scale_of w }
+{
+    match w {
+        Width::W8 => Scale::X1,
+        Width::W16 => Scale::X2,
+        Width::W32 => Scale::X4,
+        Width::W64 => Scale::X8,
+    }
+}
+
+/// Whether row k of the column is among the numbers, and holds what the line gives.
+fn has(numbers: &[u64], c: Column, k: u64, line: Given) -> bool
+    requires { (length numbers.now < 2 ^ 32) × (k < 512) }
+    ensures { result ≡ true → Rowed numbers.now c k line }
+{
+    let size = word::bytes(c.w) as u64;
+    let at = c.start as u64 + size * k;
+    c.dst.id == line.dst.id
+        && at + size <= 8 * numbers.len() as u64
+        && number_at(numbers, at as usize, c.w) == line.bits
+}
+
+/// Whether the block gives what row k of the columns holds, in their order, and goes to the join.
+fn gives(f: &Func, numbers: &[u64], p: &Plan, k: u64, arm: Label) -> bool
+    requires {
+        Good f.now
+        × (arm.id < f.now.nblocks)
+        × PlanLong p.now
+        × (length numbers.now < 2 ^ 32)
+        × (k < 512)
+    }
+    ensures { result ≡ true → ArmGives f.now numbers.now p.now k arm.id }
+{
+    let block = f.blocks[arm.id as usize];
+    let mut nth = 0;
+    for row in block.insts.first..block.insts.first + block.insts.len {
+        let inst = f.insts[row as usize];
+        if let Inst::Nop = inst {
+            continue;
+        }
+        let Some(line) = given_by(inst) else {
+            return false;
+        };
+        if nth == p.ncolumns || !has(numbers, p.columns[nth], k, line) {
+            return false;
+        }
+        nth += 1;
+    }
+    match block.term {
+        Term::Jump { to } => nth == p.ncolumns && to.id == p.join.id,
+        _ => false,
+    }
+}
+
+/// Where the switch goes for the key.
+fn target(f: &Func, cases: Run, otherwise: Otherwise, key: u64) -> Otherwise
+    requires { Sized f.now × Within cases f.now.ncases }
+    ensures {
+        otherwise_of f.now result ≡ target_of (pairs f.now cases) (otherwise_of f.now otherwise) key
+    }
+{
+    for k in 0..cases.len {
+        let case = f.cases[(cases.first + k) as usize];
+        if case.key == key {
+            return Otherwise::Goto { to: case.to };
+        }
+    }
+    otherwise
+}
+
+/// Whether each case has a row, and each row holds what the arm of its key gives.
+pub fn holds(f: &Func, numbers: &[u64], p: &Plan, cases: Run, otherwise: Otherwise) -> bool
+    requires {
+        Good f.now × SwitchOf f.now cases otherwise × PlanLong p.now × (length numbers.now < 2 ^ 32)
+    }
+    ensures { result ≡ true → Holding f.now numbers.now p.now cases otherwise }
+{
+    if p.rows > ROWS as u64 || p.lo > u64::MAX - p.rows {
+        return false;
+    }
+    for k in 0..cases.len {
+        let key = f.cases[(cases.first + k) as usize].key;
+        if key < p.lo || key - p.lo >= p.rows {
+            return false;
+        }
+    }
+    for k in 0..p.rows {
+        if let Otherwise::Goto { to } = target(f, cases, otherwise, p.lo + k) {
+            if !gives(f, numbers, p, k, to) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn has_room(f: &Func) -> bool
+    requires { Sized f.now }
+    ensures { result ≡ true → Roomy f.now }
+{
+    f.nblocks + 2 < BLOCKS && f.nregs + 2 < REGS && f.ninsts + 2 + COLUMNS < INSTS
+}
+
+/// Whether the join is a block, and each column has a register of the function and starts among the
+/// first numbers.
+fn fits(f: &Func, p: &Plan) -> bool
+    requires { Sized f.now × PlanLong p.now }
+    ensures { result ≡ true → Fitting f.now p.now }
+{
+    if p.join.id == 0 || p.join.id as usize >= f.nblocks {
+        return false;
+    }
+    for k in 0..p.ncolumns {
+        let c = p.columns[k];
+        if c.dst.id as usize >= f.nregs || c.start as usize >= 8 * WORDS {
+            return false;
+        }
+    }
+    true
+}
+
+/// The load of the column's row.
+fn push_column(f: &mut Func, c: Column, image: Reg, row: Reg)
+    requires { Sized f.old × (f.old.ninsts + 1 < INSTS) × (c.start < 65536) }
+    ensures { (f.new ≡ push_row f.old (load_of image row (column_of c))) × Sized f.new }
+{
+    let addr = Addr {
+        base: Base::Reg { reg: image },
+        index: Index::Scaled {
+            reg: row,
+            scale: scale(c.w),
+        },
+        disp: (FIRST + c.start) as i32,
+    };
+    build::push(
+        f,
+        Inst::Load {
+            w: c.w,
+            dst: c.dst,
+            addr,
+        },
+    );
+}
+
+/// A key with no row goes the default way, if there is one.
+fn bound(otherwise: Otherwise, row: Reg, rows: u64, loads: Label) -> Term
+    ensures { result ≡ bound_of otherwise row rows loads }
+{
+    match otherwise {
+        Otherwise::Stuck => Term::Jump { to: loads },
+        Otherwise::Goto { to } => Term::Branch {
+            test: Test::Int {
+                cond: Cond::Ult,
+                w: Width::W64,
+                lhs: reg(row),
+                rhs: imm(rows),
+            },
+            yes: loads,
+            no: to,
+        },
+    }
+}
+
+fn write(f: &mut Func, b: Label, p: &Plan, on: Reg, otherwise: Otherwise)
+    requires {
+        Good f.old
+        × Roomy f.old
+        × (b.id < f.old.nblocks)
+        × PlanLong p.now
+        × Fitting f.old p.now
+        × Turns f.old b.id on otherwise
+        × (p.now.lo + p.now.rows < 2 ^ 64)
+    }
+    ensures { Good f.new × Writes f.old f.new b.id p.now on otherwise }
+{
+    let row = build::fresh(f, Class::Int);
+    let image = build::fresh(f, Class::Int);
+    let check = build::label(f);
+    let loads = build::label(f);
+    build::start(f, check);
+    let above = Inst::Bin {
+        op: BinOp::Sub,
+        s: Size::S64,
+        dst: row,
+        lhs: reg(on),
+        rhs: imm(p.lo),
+    };
+    build::push(f, above);
+    build::end(f, check, bound(otherwise, row, p.rows, loads));
+    build::start(f, loads);
+    build::push(f, Inst::Address { dst: image, at: 0 });
+    for k in 0..p.ncolumns {
+        push_column(f, p.columns[k], image, row);
+    }
+    build::end(f, loads, Term::Jump { to: p.join });
+    f.blocks[b.id as usize].term = Term::Jump { to: check };
+}
+
+fn look_up(f: &mut Func, numbers: &[u64], b: Label)
+    requires { Good f.old × (b.id < f.old.nblocks) × (length numbers.now < 2 ^ 32) }
+    ensures {
+        Good f.new × Keeps numbers.now (graph f.old) (graph f.new) × (f.old.nblocks ≤ f.new.nblocks)
+    }
+{
+    let Term::Switch {
+        on,
+        cases,
+        otherwise,
+    } = f.blocks[b.id as usize].term
+    else {
+        return;
+    };
+    let Some(p) = placed(f, numbers, f.blocks[b.id as usize], cases, otherwise) else {
+        return;
+    };
+    if has_room(f) && fits(f, &p) && holds(f, numbers, &p, cases, otherwise) {
+        write(f, b, &p, on, otherwise);
+    }
+}
+
+/// Turns each switch whose columns are among the numbers.
+pub fn look_up_all<level l>(f: &mut Func, numbers: &[u64])
+where
+    l >= 1,
+    logic l
+    requires { Good f.old × (length numbers.now < 2 ^ 32) }
+    ensures {
+        Good f.new × Refinement (Lie numbers.now) (meaning (graph f.old)) (meaning (graph f.new))
+    }
+{
+    for b in 0..f.nblocks {
+        look_up(f, numbers, Label { id: b as u32 });
+    }
+}

@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code stores the whole bytes of each word.
+from RattleGenerated.Prelude use ThisTarget
+mod Bytes {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use min
+from Rattle.blocks.crate.proofs.PutWide.Call {𝓁} use AreShort, At, Call, Kept, Lanes
+from Rattle.blocks.crate.proofs.WideLaws use puts-few
+from Rattle.blocks.specs.Labels use bytes, turn
+from Rattle.blocks.specs.Wide use Piece, append, padded, puts
+from Rattle.common.specs.Lists use at
+from Rattle.format.specs.Bytes use little_endian
+from Rattle.lemmas.specs.Base use
+    Bool, List, [], ap, ap₂, cond, div-one, elements, eq_of_all_below, false, leb, length, lengths,
+    ltb, mod-div, mod-mod-pow, refl, shr-shr, suc, sym, true, zero, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined, lane-lt
+from RattleAssembly.Proofs.Masks use has_bit-with_bits
+from RattleAssembly.Proofs.Running use Contents, run, stored, with_area, within
+from RattleAssembly.Scalar use ones
+from RattleAssembly.State use Registers, joined, lane, size64, size8
+from RattleAssembly.Wide use has_bit, selected, with_bits
+
+-- ---- Bytes of a number
+
+next_byte : (j x : ℕ) → lane size8 (suc j) x ≡ lane size8 j (x / 2 ^ 8)
+unfolding lane
+next_byte j x = rw (shr-shr x 8) (ap (λ n. x / 2 ^ n % 2 ^ 8) omega)
+
+no_byte : (j : ℕ) → lane size8 j 0 ≡ 0
+no_byte zero = lane-first size8 0 0 omega
+no_byte (suc j) = next_byte j 0 ∙ no_byte j
+
+in_word : (k r v : ℕ) → r < 8 → lane size8 (8 * k + r) v ≡ lane size8 r (lane size64 k v)
+unfolding lane
+in_word k r v h =
+    rw (mod-div _ (8 * r) 64 omega, mod-mod-pow _ 8 (64 - 8 * r) omega, shr-shr)
+      (ap (λ n. v / 2 ^ n % 2 ^ 8) omega)
+
+-- ---- The bytes that a mask picks
+
+mod _ (mask v : ℕ) where
+  chosen : (count first : ℕ) → List ℕ
+  chosen zero _ = []
+  chosen (suc count) first =
+      let rest = chosen count (suc first) in
+      cond (has_bit mask first) (lane size8 first v ∷ rest) rest
+
+  compressed : (count first j : ℕ)
+      → lane size8 j (selected size8 count first mask v) ≡ at (chosen count first) j
+  unfolding chosen selected
+  compressed zero first j = no_byte j
+  compressed (suc count) first j = by_bit (has_bit mask first) j (compressed count (suc first))
+    where
+      by_bit : (b : Bool) (j : ℕ) {n : ℕ} {rest : List ℕ}
+          → ((j : ℕ) → lane size8 j n ≡ at rest j)
+          → lane size8 j (cond b (lane size8 first v + 2 ^ 8 * n) n)
+            ≡ at (cond b (lane size8 first v ∷ rest) rest) j
+      by_bit false j later = later j
+      by_bit true zero later = lane-first size8 0 _ omega ∙ omega (lane-lt size8 first v)
+      by_bit true (suc j) later =
+          next_byte j _ ∙ ap (lane size8 j) (omega (lane-lt size8 first v)) ∙ later j
+
+  counted : (count first : ℕ) → ones count (mask / 2 ^ first) ≡ length (chosen count first)
+  unfolding chosen ones
+  counted zero first = refl
+  counted (suc count) first =
+      let half : mask / 2 ^ first / 2 ≡ mask / 2 ^ suc first =
+        shr-shr mask first 1 ∙ ap (λ n. mask / 2 ^ n) omega in
+      rw (half, counted count (suc first)) (grind lengths)
+
+  chosen-add : (a b first : ℕ) → chosen (b + a) first ≡ chosen a first ++ chosen b (first + a)
+  unfolding chosen
+  chosen-add zero b first = ap₂ chosen omega omega
+  chosen-add (suc a) b first =
+      let e : (b + suc a ≡ suc (b + a)) × (first + suc a ≡ suc first + a) = omega in
+      rw (e.0, e.1, chosen-add a b (suc first)) grind_qf
+
+  low_bytes : (count first n w : ℕ)
+      → n ≤ count
+      → ((r : ℕ)
+          → r < count
+          → (has_bit mask (first + r) ≡ ltb r n) × (lane size8 (first + r) v ≡ lane size8 r w))
+      → chosen count first ≡ little_endian n w
+  unfolding chosen
+  low_bytes zero first n w few each = ap (λ n. little_endian n w) {x = 0} omega
+  low_bytes (suc count) first zero w few each =
+      let rest =
+        low_bytes count (suc first) 0 (w / 256) omega
+          λ r h. grind_qf (each (suc r) omega, next_byte r w) in
+      grind_qf (each 0 omega)
+  low_bytes (suc count) first (suc n) w few each =
+      let rest =
+        low_bytes count (suc first) n (w / 256) omega
+          λ r h. grind_qf (each (suc r) omega, next_byte r w) in
+      grind_qf (each 0 omega, lane-first size8 0 w omega)
+
+-- Of c ones, a byte has its top bit if it is whole.
+is_whole : (c r : ℕ)
+    → (c < 64) × (r < 8)
+    → leb 128 (lane size8 r ((2 ^ 64 - 1) / 2 ^ min (64 - c) 64 % 2 ^ 64)) ≡ ltb r (c / 8)
+unfolding lane
+is_whole c r h =
+    let top = λ (c r : ℕ). lane size8 r ((2 ^ 64 - 1) / 2 ^ min (64 - c) 64 % 2 ^ 64) / 128 in
+    let all = eq_of_all_below 512 (λ n. top (n / 8) (n % 8)) (λ n. min 1 (n / 64 - n % 8)) refl in
+    let bit : top c r ≡ min 1 (c / 8 - r) = ap₂ top omega omega ∙ all (8 * c + r) omega ∙ omega in
+    grind_qf
+
+-- ---- The code
+
+abbrev pub HasWords : (word count : ℕ) (pieces : ℕ → Piece) → Registers → Type 0
+HasWords word count pieces s =
+    let all = λ (k : ℕ).
+      let old = puts word count pieces k in
+      append (old.word, old.count) (pieces k).1 (pieces k).0 in
+    Lanes size64 (s.vector 1) (λ k. (all k).0) × Lanes size64 (s.vector 4) λ k. 64 - (all k).1
+
+abbrev marks : Registers → ℕ
+marks s = with_bits 64 λ j. leb 128 (
+    lane size8 j
+      (joined size64 8 λ k. lane size64 k (s.vector 26) / 2 ^ min (lane size64 k (s.vector 4)) 64))
+
+picks : (word count : ℕ) (pieces : ℕ → Piece) (s : Registers)
+    → count < 8
+    → AreShort pieces
+    → HasWords word count pieces s
+    → Lanes size64 (s.vector 26) (λ _. 2 ^ 64 - 1)
+    → (n : ℕ) → n ≤ 8
+    → chosen (marks s) (s.vector 1) (8 * n) 0 ≡ (puts word count pieces n).bytes
+unfolding chosen puts
+picks word count pieces s few short has full zero _ = refl
+picks word count pieces s few short has full (suc n) h =
+    let old = puts-few word count pieces n few λ k l. (short k omega).1 in
+    let most = (short n omega).1 in
+    ap (λ m. chosen (marks s) (s.vector 1) m 0) {y = 8 + 8 * n} omega
+    ∙ chosen-add _ _ (8 * n) 8 0
+    ∙ ap₂ (λ (x y : List ℕ). x ++ y) (picks word count pieces s few short has full n omega)
+        (ap (chosen (marks s) (s.vector 1) 8) {y = 8 * n} omega
+          ∙ low_bytes _ _ 8 (8 * n) _ _ omega λ r low.
+            (has_bit-with_bits 64 _ _ omega
+                ∙ rw
+                    (in_word n r _ low, lane-joined size64 n 8 _ omega, full n omega, has.1 n omega)
+                    (is_whole _ r omega),
+              in_word n r _ low ∙ ap (lane size8 r) (has.0 n omega)))
+
+pub by_bytes :
+    (it : Call) (i place word count word' count' : ℕ) (pieces : ℕ → Piece) (s : Registers)
+    (c : Contents)
+    → let out = (puts word count pieces 8).bytes in
+      Kept it i place word' count' s
+      → (count < 8) × (i + 16 ≤ length it.tokens) × (place + 64 ≤ length it.buffer)
+      → AreShort pieces
+      → HasWords word count pieces s
+      → ((s : Registers) (v : ℕ)
+          → Kept it (i + 16) (place + length out) word' count' s
+          → Lanes size8 v (at (padded out))
+          → At it turn s (with_area 3 (stored size8 place 64 v (c 3)) c))
+      → At it bytes s c
+by_bytes it i place word count word' count' pieces s c now room short has next =
+    let picked = picks word count pieces s room.0 short has now.2.0.1.1.1.1.1.1.1.1.1.1.0 8 omega in
+    let moved = ap (ones 64) (sym (div-one _)) ∙ counted _ (s.vector 1) 64 0 ∙ ap length picked in
+    let few = puts-few word count pieces 8 room.0 λ k h. (short k h).1 in
+    run (
+      within 3 place (omega (now.1, now.3, it.fits)) (
+        next _ _ (now.0, now.1, now.2, omega (now.3, it.fits, moved), now.4)
+          λ j h. compressed _ _ 64 0 j ∙ rw picked (grind (lengths, elements))))

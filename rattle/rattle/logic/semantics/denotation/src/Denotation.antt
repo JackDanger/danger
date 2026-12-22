@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one function means: a tree in which each call is left as an operation.
+--
+-- A value of the wrong type faults, as does reading a local that was never assigned.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Context use
+    Action, Context, as_bits, as_bool, concrete, has_type, have_types, type_layout, usize_value
+from RattleDenotation.Expressions use
+    Locals, as_witness, begin_storage, callee_too_deep, end_storage, evaluate, holds_of, load_from,
+    part_too_deep, read, read_callee, read_generic, store_action, update
+from RattleDenotation.Operations use
+    AtomicOp, Call, Op, Room, abort, atomic, atomic_load, call, end_of_scope, for_frame, for_scope,
+    for_tables, on_memory, on_world, reserve, update_if
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleDenotation.Vectors use becomes_bytes, plan_for
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use find_static, load
+from RattleLanguage.Options use all, bind, find, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    AbortKind, Arms, BinaryOp, Body, Function, Local, Ordering, Rvalue, Statement, Term, TraitId,
+    Ty, abort, add, arm, assign, block, bulk, call, exit, fetch, intrinsic, label, local_types,
+    loop, otherwise, read_constant, return, skip, store, sub, switch, type_overflow, unreachable,
+    vector, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Declarations, add_terms, from_args, instantiate, part_of, same_type, witness_of
+from RattleLanguage.Value use Pointer, Value, has_nan
+from RattleTrees.Node use choose, fault, map_children, op, ω, ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, node, pure, trigger, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+abbrev pub or_fault : {A : Type 0} → Option A → Tree (Op ⊕ Call) A
+or_fault (some a) = pure a
+or_fault none = node fault
+
+abbrev pub aborting : {A : Type 0} → AbortKind → Tree (Op ⊕ Call) A
+aborting kind = node (op (inl (abort kind)) absurd)
+
+abbrev pub reserving : {A : Type 0} (needed : Bool) → Room → Tree (Op ⊕ Call) A → Tree (Op ⊕ Call) A
+reserving true room next = node (op (inl (reserve room)) λ _. next)
+reserving false _ next = next
+
+abbrev pub run_action : Option Action → Tree (Op ⊕ Call) Value
+run_action (some action) = node (map_children or_fault action)
+run_action none = node fault
+
+-- An update, as a load and a loop of compare-exchanges. It need never end while other threads keep
+-- changing the value.
+abbrev pub by_tries :
+    Target → Ordering → (Bytes → Bytes) → Pointer → (size : ℕ) → Tree (Op ⊕ Call) Bytes
+by_tries target order change pointer size =
+    trigger (inl (on_world (atomic order atomic_load pointer size)))
+    >>= iterate {A = Bytes} {B = Bytes} λ guess. do
+      expected ← or_fault (read_number target.endianness size guess)
+      found ← trigger (inl (on_world (atomic order (update_if expected change) pointer size)))
+      n ← or_fault (read_number target.endianness size found)
+      pure (cond (eqb n expected) (inr found) (inl found))
+
+-- A `fetch`'s update is a loop, unless the target has an instruction for it.
+abbrev pub run_fetch : Target → BinaryOp → Option Action → Tree (Op ⊕ Call) Value
+run_fetch target how
+      (some (op (inl (on_world (atomic order (AtomicOp.update change) pointer size))) result)) =
+    cond (target.has_fetch how size)
+      (trigger (inl (on_world (atomic order (AtomicOp.update change) pointer size))))
+      (by_tries target order change pointer size)
+    >>= λ (old : Bytes). or_fault (result old)
+run_fetch _ _ _ = node fault
+
+-- Adding and subtracting are one step on every target.
+abbrev pub run_rvalue : Target → Rvalue → Option Action → Tree (Op ⊕ Call) Value
+run_rvalue _ (intrinsic (fetch (add _) _ _) _) action = run_action action
+run_rvalue _ (intrinsic (fetch (sub _) _ _) _) action = run_action action
+run_rvalue target (intrinsic (fetch how _ _) _) action = run_fetch target how action
+run_rvalue _ _ action = run_action action
+
+-- A value that is about to become bytes needs bits for its NaNs, if it has any without.
+abbrev pub choose_nans : Option Value → Tree (Op ⊕ Call) ℕ
+choose_nans value = cond (holds_of value has_nan) (node (choose ω pure)) (pure 0)
+
+abbrev pub run_transfer : Transfer → Tree (Op ⊕ Call) Value
+run_transfer (loading from size next) =
+    node (op (inl (on_memory (load from size 1))) λ bytes. run_transfer (next bytes))
+run_transfer (finally action) = run_action action
+
+abbrev pub run_actions : List (Option Action) → Tree (Op ⊕ Call) (List Value)
+run_actions [] = pure []
+run_actions (first ∷ rest) = do
+  value ← run_action first
+  values ← run_actions rest
+  pure (value ∷ values)
+
+abbrev pub load_constant : Context → Ty → Held → Tree (Op ⊕ Call) Value
+load_constant context _ (by_table n) = pure (usize_value context n)
+load_constant context ty (by_static id) = trigger (inl (on_memory (find_static id))) >>= λ pointer.
+    run_action (load_from context ty pointer)
+
+-- How control leaves a statement.
+pub data Flow : Type 0 where
+  normally : Locals → Flow
+  exiting : (depth : ℕ) → Locals → Flow
+  returning : Value → Flow
+
+-- Runs `rest` unless control is leaving for somewhere else.
+abbrev pub and_then : (rest : Locals → Tree (Op ⊕ Call) Flow) → Flow → Tree (Op ⊕ Call) Flow
+and_then rest (normally locals) = rest locals
+and_then rest flow = pure flow
+
+abbrev pub after_block : Flow → Flow
+after_block (exiting zero locals) = normally locals
+after_block (exiting (suc depth) locals) = exiting depth locals
+after_block flow = flow
+
+-- A loop either goes round again (`inl`) or is left (`inr`).
+abbrev pub after_iteration : Flow → Locals ⊎ Flow
+after_iteration (normally locals) = inl locals
+after_iteration (exiting zero locals) = inl locals
+after_iteration (exiting (suc depth) locals) = inr (exiting depth locals)
+after_iteration (returning value) = inr (returning value)
+
+abbrev pub of_trait : Declarations → TraitId → (witness : Concrete) → Option Concrete
+of_trait declarations trait (witness_of id arguments) = bind (declarations.impls id) λ impl.
+    bind (instantiate declarations impl.generics (from_args arguments))
+      λ _. only_if (eqb impl.trait trait) (witness_of id arguments)
+of_trait _ _ _ = none
+
+abbrev pub with_terms : Context → (witness : Concrete) → List Term → Context
+with_terms context witness terms = record context {
+  environment =
+      add_terms context.declarations.target
+        (part_of context.declarations context.declarations.limits.max_type_depth) terms
+        (context.environment ++ [ some witness ]);
+}
+
+-- Every term has a value, and every local has a layout.
+abbrev pub can_enter : Context → List Ty → Bool
+can_enter context types =
+    all is_some context.environment && all (λ ty. is_some (type_layout context ty)) types
+
+abbrev pub total_size : Context → List Ty → ℕ
+total_size _ [] = 0
+total_size context (ty ∷ rest) = elim (type_layout context ty) [
+  | some layout ↦ layout.size + total_size context rest
+  | none ↦ 0
+]
+
+abbrev pub only_first : (count : ℕ) → Locals → Locals
+only_first count locals local = cond (ltb local count) (locals local) none
+
+-- A scope's variables lose their values, since next time they may have other types.
+abbrev pub after_scope : (outer_count : ℕ) → Flow → Flow
+after_scope count (normally locals) = normally (only_first count locals)
+after_scope count (exiting depth locals) = exiting depth (only_first count locals)
+after_scope _ flow = flow
+
+mod _ (context : Context) (types : List Ty) where
+  abbrev pub write : Locals → Local → Value → Option Locals
+  write locals target value =
+      bind (get_elem? types target)
+        λ ty. only_if (has_type context value ty) (update locals target value)
+
+  abbrev pub finish_with : Locals → Local → Value → Tree (Op ⊕ Call) Flow
+  finish_with locals target value =
+      or_fault (bind (write locals target value) λ changed. some (normally changed))
+
+abbrev mutual
+  pub run_statement :
+      (context : Context) (types : List Ty) → Statement → Locals → Tree (Op ⊕ Call) Flow
+  run_statement context types (assign target rvalue) locals =
+      run_rvalue context.declarations.target rvalue (evaluate context locals rvalue)
+      >>= finish_with context types locals target
+  run_statement context types (store place source) locals =
+      choose_nans (read context locals source) >>= λ nans.
+      run_action (store_action context locals place source nans) >>= λ _. pure (normally locals)
+  run_statement context types (vector target operation) locals = do
+    nans ← choose_nans (bind (becomes_bytes operation) (read context locals))
+    plan ← or_fault (bind (get_elem? types target) λ ty. plan_for context locals ty nans operation)
+    lanes ← run_actions plan.lanes
+    finish_with context types locals target (plan.result lanes)
+  run_statement context types (bulk target operation sources) locals = do
+    transfer ←
+        or_fault (bind (traverse (read context locals) sources) (bulk_transfer context operation))
+    run_transfer transfer >>= finish_with context types locals target
+  run_statement context types (call target name arguments) locals = do
+    callee ←
+        cond (callee_too_deep context locals name) (aborting type_overflow)
+          (or_fault (read_callee context locals name))
+    values ← or_fault (traverse (read context locals) arguments)
+    result ← or_fault (bind (get_elem? types target) (concrete context))
+    trigger (inr (call callee values result)) >>= finish_with context types locals target
+  run_statement context types (read_constant target source trait index) locals = do
+    witness ←
+        cond (part_too_deep context locals source) (aborting type_overflow)
+          (or_fault (read_generic context locals source))
+    held ← or_fault (constant_of context.declarations witness trait index)
+    ty ← or_fault (get_elem? types target)
+    load_constant context ty held >>= finish_with context types locals target
+  -- The storage is freed however the body is left.
+  run_statement context types (with_storage target ty body) locals = do
+    pointer ← run_action (begin_storage context ty)
+    inner ← or_fault (write context types locals target pointer)
+    flow ← run_body context types body inner
+    run_action (end_storage context ty pointer) >>= λ _. pure flow
+  run_statement context types (with_witness table trait terms variables body) locals = do
+    witness ←
+        or_fault
+          (bind (bind (read context locals table) as_witness) (of_trait context.declarations trait))
+    let inner = with_terms context witness terms
+    reserving true for_tables (
+        cond (can_enter inner (types ++ variables))
+          (reserving true (for_scope (total_size inner variables)) (
+            run_body inner (types ++ variables) body locals >>= λ flow.
+            reserving true end_of_scope (pure (after_scope (length types) flow))))
+          (aborting type_overflow))
+  run_statement context types (Statement.cond condition on_true on_false) locals = do
+    holds ← or_fault (bind (read context locals condition) as_bool)
+    cond holds (run_body context types on_true locals) (run_body context types on_false locals)
+  run_statement context types (switch source arms) locals = do
+    bits ← or_fault (bind (read context locals source) as_bits)
+    run_arms context types arms bits locals
+  run_statement context types (block body) locals =
+      run_body context types body locals >>= λ flow. pure (after_block flow)
+  run_statement context types (loop body) locals =
+      iterate
+        (λ current. run_body context types body current >>= λ flow. pure (after_iteration flow))
+        locals
+  run_statement context types (exit depth) locals = pure (exiting depth locals)
+  run_statement context types (return source) locals =
+      or_fault (bind (read context locals source) λ value. some (returning value))
+  run_statement context types (label _) locals = pure (normally locals)
+  run_statement context types (abort kind) locals = aborting kind
+  run_statement context types unreachable locals = node fault
+
+  pub run_body : (context : Context) (types : List Ty) → Body → Locals → Tree (Op ⊕ Call) Flow
+  run_body context types skip locals = pure (normally locals)
+  run_body context types (first ⨾ rest) locals =
+      reserving (is_some (late_method first)) for_tables (run_statement context types first locals)
+      >>= and_then (run_body context types rest)
+
+  pub run_arms :
+      (context : Context) (types : List Ty) → Arms → (bits : ℕ) → Locals → Tree (Op ⊕ Call) Flow
+  run_arms context types (arm keys body rest) bits locals =
+      cond (is_some (find (eqb bits) keys)) (run_body context types body locals)
+        (run_arms context types rest bits locals)
+  run_arms context types (otherwise body) bits locals = run_body context types body locals
+
+-- A body has to end by returning a value of the right type.
+abbrev pub returned_value : Context → Ty → Flow → Option Value
+returned_value context ty (returning value) = only_if (has_type context value ty) value
+returned_value _ _ _ = none
+
+abbrev pub run_function : Context → Function → (arguments : List Value) → Tree (Op ⊕ Call) Value
+run_function context f arguments = do
+  locals ← or_fault (only_if (have_types context arguments f.parameters) (get_elem? arguments))
+  flow ← run_body context (local_types f) f.body locals
+  or_fault (returned_value context f.result flow)
+
+abbrev pub check_result : Context → Function → (expected : Concrete) → Option (Unit {0})
+check_result context f expected =
+    bind (concrete context f.result) λ own. only_if (same_type own expected) tt
+
+abbrev pub context_of : Declarations → Function → (generic_args : List Concrete) → Option Context
+context_of declarations f generic_args =
+    bind (instantiate declarations f.generics generic_args)
+      λ environment. some (record { declarations = declarations; environment = environment })
+
+-- Every term has a value, and every local has a layout.
+abbrev pub can_start : Context → Function → Bool
+can_start context f = can_enter context (f.result ∷ local_types f)
+
+-- Once the terms have values, an ill-typed call goes on to its fault even if the function can't
+-- start. So compiled code may trust its arguments before it has laid out its locals.
+abbrev pub goes_on : Context → Function → (arguments : List Value) (result : Concrete) → Bool
+goes_on context f arguments result =
+    let is_well_typed =
+      holds_of (concrete context f.result) (λ own. same_type own result)
+      && have_types context arguments f.parameters in
+    can_start context f || all is_some context.environment && not is_well_typed
+
+-- A function first reserves its frame, and then builds its tables if it has any.
+abbrev pub prologue : Function → Tree (Op ⊕ Call) Value → Tree (Op ⊕ Call) Value
+prologue f next = reserving true for_frame (reserving (builds_tables f) for_tables next)
+
+-- A generic function has one tree for each list of generic arguments. So shared and specialized
+-- code have the same specification.
+abbrev pub denotation :
+    Declarations
+    → Function
+    → (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
+    → Tree (Op ⊕ Call) Value
+denotation declarations f generic_args arguments result = prologue f do
+  context ← or_fault (context_of declarations f generic_args)
+  cond (goes_on context f arguments result)
+      (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+      (aborting type_overflow)

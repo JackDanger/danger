@@ -1,0 +1,497 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an expression computes its value.
+
+from Prim.Native.Nat use bit_and, max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Options use only_if
+from RattleTableAssembly.Assembly use
+    Arithmetic, Code, Label, Line, Offset, Register, Source, add, arithmetic, emit, handler,
+    immediate, keep_low, mask, memory_at, move, move_large, multiply, r11, rax, rdx, register, rsp,
+    shift_right, subtract, temporary, ◌▸◌
+from RattleTableAssembly.Compile use
+    Stride, add_index, by_entries, by_slots, by_words, compute, division, home, left_over,
+    power_of_two, simple, small_literal, with_source
+from RattleTableAssembly.Machine use
+    Activation, Calculates, IsFixed, IsReadable, IsWellFormed, Performs, Points, Predicate,
+    Registers, Stack, Supplies, changed
+from RattleTableAssembly.Proofs.Registers use
+    Has, HasFrame, IsAboveZero, IsSmall, above_zero, bit_and_fits, both_true, changed-other,
+    changed-same, clearing, fitting, is_power_of_two, is_scoped, keeping, offset_points, popping,
+    pushing, quotient_fits, remainder_fits, replacing, stepped, still_points
+from RattleTableRuntime.Language use
+    Expression, Operator, built_in, cache_size, cache_start, configured, entry, fixed, literal,
+    masked, maximum, minus, mixed, operation, overflow, past, plus, quotient, remainder, scratch,
+    slots, target, times, type_depth, variable, words
+from RattleTableRuntime.Meaning use
+    Computes, Fitting, HasWord, Memory, Variables, in_cache, in_caller, in_scratch, value_of
+from RattleTableRuntime.Protocol use mix
+from RattleTables.Encoding use HasUnit, Leads
+from RattleTables.Proofs.Numbers use number_fits
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- A division puts the handler back.
+after_division : (now : Registers) (depth result quotient remainder n : ℕ)
+    → let own = temporary depth in
+      let moved = changed now rax (now own) in
+      let divided =
+        changed (changed (changed moved own (moved handler)) rax quotient) rdx remainder in
+      let kept = changed divided rax (divided result) in
+      let restored = changed kept handler (kept own) in
+      divided result ≡ n → changed restored own (restored rax) ≡ changed (changed now rax n) own n
+unfolding changed
+after_division now depth result q r n is_n = fun_ext λ name. grind_qf only is_n
+
+mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables : Variables)
+    (memory : Memory) (stack : Stack)
+    (has_frame : HasFrame it frame count variables memory.scratch_word stack)
+    (well_formed : IsWellFormed it stack memory.tables) where
+  abbrev pub Does : Code → Predicate → Registers → Type 0
+  Does code Next now = Performs it labels code Next now stack memory.tables
+
+  abbrev pub Means : Expression → (ℕ → Type 0) → Type 0
+  Means = Computes it.caller variables memory
+
+  -- From these temporaries, the code leaves one more value on top of those.
+  abbrev pub Leaves : Code → (before after : List ℕ) (Then Also : ℕ → Type 0) → Type 1
+  Leaves code before after Then Also =
+      (Next : Predicate) (now : Registers)
+      → Has it frame now before
+      → ((n : ℕ) (later : Registers)
+          → Then n
+          → Also n
+          → Has it frame later (n ∷ after)
+          → Next later stack memory.tables)
+      → Does code Next now
+
+  abbrev pub IsComputed : Expression → Type 1
+  IsComputed expression =
+      (values : List ℕ) (Then : ℕ → Type 0)
+      → Means expression Then
+      → Leaves (compute expression (length values)) values values Then (IsSmall expression)
+
+  abbrev pub IsSource : Source → Registers → ℕ → Type 1
+  IsSource source now n =
+      (Then : ℕ → Type 0) → Then n → Supplies it source Then now stack memory.tables
+
+  pub variable_source : {now : Registers} {values : List ℕ} (number : ℕ)
+      → number < count
+      → Has it frame now values
+      → IsSource (memory_at rsp (home number)) now (value_of number variables)
+  variable_source number inside has Then holds =
+      let fits = has_frame.fits in
+      let is_frame = (clearing has).each.0 in
+      (frame - 8 * (number + 1), value_of number variables, omega only (fits, inside, is_frame),
+        inl (omega only (fits, inside),
+          has_frame.has_variable number _ inside (omega only (fits, inside))),
+        holds)
+
+  pub variable_fits : (number : ℕ) → number < count → value_of number variables < 2 ^ 64
+  variable_fits number inside =
+      subst (◌< 2 ^ 64)
+        (has_frame.has_variable number (frame - 8 * (number + 1)) inside
+          (omega only (has_frame.fits, inside)))
+        (well_formed.stack_fits _)
+
+  abbrev pub GivesSource : Option Source → Expression → Type 1
+  GivesSource known right =
+      (values : List ℕ) (Then : ℕ → Type 0)
+      → Means right Then
+      → (line : Source → Line) (Next : Predicate) (now : Registers) → Has it frame now values
+      → ((n : ℕ) (later : Registers) (source : Source)
+          → Then n
+          → IsSmall right n
+          → Has it frame later values
+          → IsSource source later n
+          → Does (emit (line source)) Next later)
+      → Does (with_source known (length values) (compute right (length values)) line) Next now
+
+  computed_source : (right : Expression) → IsComputed right → GivesSource none right
+  computed_source right computed values Then means line Next now has done =
+      computed values Then means _ now has λ n later holds small more.
+        done n later (register (temporary (length values))) holds small (popping more)
+          λ Gets gets. subst⁻¹ Gets more.each.0 gets
+
+  pub second_operand : (right : Expression)
+      → is_scoped count right ≡ true
+      → IsComputed right
+      → GivesSource (simple right) right
+  second_operand (variable number) scoped _ =
+      let inside : number < count = grind_qf only scoped in
+      λ values Then means line Next now has done.
+        done _ now (memory_at rsp (home number)) means (variable_fits number inside) has
+          (variable_source number inside has)
+  second_operand (literal n) _ computed = either (ltb n (2 ^ 31)) refl
+    where
+      either : (small : Bool)
+          → ltb n (2 ^ 31) ≡ small
+          → GivesSource (only_if small (immediate n)) (literal n)
+      either false _ = computed_source (literal n) computed
+      either true is_small = λ values Then means line Next now has done.
+          done n now (immediate n) means (grind_qf only is_small) has λ _ gets. gets
+  second_operand right _ computed = computed_source right computed
+
+  by_arithmetic : (operator : Arithmetic) (right : Expression)
+      → is_scoped count right ≡ true
+      → IsComputed right
+      → (a : ℕ) (values : List ℕ) (Given Then Also : ℕ → Type 0) → Means right Given
+      → ((b : ℕ) (Gets : ℕ → Type 0)
+          → Given b
+          → IsSmall right b
+          → ((n : ℕ) → Then n → Also n → Gets n)
+          → Calculates it operator a b Gets)
+      → Leaves
+          (with_source
+            (simple right)
+            (suc (length values))
+            (compute right (suc (length values)))
+            (arithmetic operator (temporary (length values))))
+          (a ∷ values)
+          values Then Also
+  by_arithmetic operator right scoped computed a values Given Then Also means calculates Next now
+        has done =
+      second_operand right scoped computed (a ∷ values) Given means
+        (arithmetic operator (temporary (length values))) Next now has
+        λ b later source given small still supplies.
+          let Gets : ℕ → Type 0 =
+            λ n. Next (changed later (temporary (length values)) n) stack memory.tables in
+          supplies (λ m. Calculates it operator (later (temporary (length values))) m Gets)
+            (subst⁻¹ (λ m. Calculates it operator m b Gets) still.each.0
+              (calculates b Gets given small
+                λ n holds also. done n _ holds also (replacing still refl)))
+
+  by_division : (result : Register) (value : ℕ → ℕ → ℕ)
+      → ((now : Registers) (a b : ℕ)
+          → changed (changed now rax (a / b)) rdx (a % b) result ≡ value a b)
+      → (by_bits : ℕ → Line) (right : Expression) → IsComputed right
+      → (a : ℕ) (values : List ℕ) (Then Also : ℕ → Type 0) → a < 2 ^ 64
+      → ((b : ℕ) → Also (value a b))
+      → Means right (Fitting right λ b. 0 < b × Then (value a b))
+      → Leaves
+          (division none by_bits result (length values) (compute right (suc (length values))))
+          (a ∷ values)
+          values Then Also
+  by_division result value is_result by_bits right computed a values Then Also a_fits also means
+        Next now has done =
+      computed (a ∷ values) _ means _ now has λ b later given small both.
+        let (b_fits, holds) = fitting right (λ m. 0 < m × Then (value a m)) b given small in
+        let own = temporary (length values) in
+        let by = temporary (suc (length values)) in
+        let moved = changed later rax (later own) in
+        let saved = changed moved own (moved handler) in
+        let is_a : saved rax ≡ a =
+          changed-other _ _ _ _ (omega only a_fits) ∙ changed-same _ _ _ _ refl ∙ both.each.1.0 in
+        let is_b : saved by ≡ b =
+          changed-other _ _ _ _ (omega only a_fits)
+          ∙ changed-other _ _ _ _ (omega only a_fits)
+          ∙ both.each.0 in
+        let is_value = is_result saved (saved rax) (saved by) ∙ λ i. value (is_a i) (is_b i) in
+        (omega only (is_a, is_b, a_fits, b_fits, holds.0),
+          subst⁻¹ (λ last. Next last stack memory.tables)
+            (after_division later (length values) result (saved rax / saved by)
+              (saved rax % saved by) (value a b) is_value)
+            (done (value a b) _ holds.1 (also b)
+              (pushing (keeping (popping (popping both)) rax (value a b) (inl refl)) (value a b))))
+
+  operates : (operator : Operator) (left right : Expression)
+      → is_scoped count right ≡ true
+      → IsComputed left
+      → IsComputed right
+      → IsComputed (operation operator left right)
+  operates plus left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given _ more.
+        by_arithmetic add right scoped second a values (λ b. Then (a + b)) Then (λ _. Unit {0})
+          given (λ b _ holds _ gets. gets _ holds tt) Next later more done
+  operates times left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given _ more.
+        by_arithmetic multiply right scoped second a values (λ b. Then (a * b)) Then (λ _. Unit {0})
+          given (λ b _ holds _ gets. gets _ holds tt) Next later more done
+  operates minus left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given small more.
+        let (a_fits, rest) =
+          fitting left (λ a. Means right (Fitting right λ b. b ≤ a × Then (a - b))) a given small in
+        by_arithmetic subtract right scoped second a values _ Then (◌< 2 ^ 64) rest
+          (λ b _ fitted b_small gets.
+            let (b_fits, holds) = fitting right (λ b. b ≤ a × Then (a - b)) b fitted b_small in
+            (holds.0, gets _ holds.1 (omega only a_fits)))
+          Next later more done
+  operates masked left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given small more.
+        let (a_fits, rest) =
+          fitting left (λ a. Means right (Fitting right λ b. Then (bit_and a b))) a given small in
+        by_arithmetic mask right scoped second a values _ Then (◌< 2 ^ 64) rest
+          (λ b _ fitted b_small gets.
+            let (b_fits, holds) = fitting right (λ b. Then (bit_and a b)) b fitted b_small in
+            ((a_fits, b_fits), gets _ holds (bit_and_fits a b a_fits)))
+          Next later more done
+  operates mixed left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given _ more.
+        by_arithmetic add right scoped second a values (λ b. Then (mix a b))
+          (λ n. Then (n * 0x9E3779B97F4A7C15 % 2 ^ 64)) (λ _. Unit {0}) given
+          (λ b _ holds _ gets. gets _ holds tt) _ later more
+          λ n last holds _ summed. (omega,
+            λ junk. done _ _ holds omega (
+              replacing (keeping summed rax junk (inl refl))
+                (ap (λ m. m * 0x9E3779B97F4A7C15 % 2 ^ 64) summed.each.0)))
+  operates maximum left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given small more.
+        let (a_fits, rest) =
+          fitting left (λ a. Means right (Fitting right λ b. Then (max a b))) a given small in
+        second (a ∷ values) _ rest _ later more λ b last fitted b_small both.
+          let (b_fits, holds) = fitting right (λ b. Then (max a b)) b fitted b_small in
+          (omega only (both.each.0, both.each.1.0, a_fits, b_fits),
+            done (max a b) _ holds (omega only (a_fits, b_fits))
+              (replacing (popping both) λ i. max (both.each.1.0 i) (both.each.0 i)))
+  operates quotient left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given small more.
+        let (a_fits, rest) =
+          fitting left (λ a. Means right (Fitting right λ b. 0 < b × Then (a / b))) a given small in
+        either a later a_fits rest more (power_of_two 64 right) refl
+    where
+      either : (a : ℕ) (later : Registers)
+          → a < 2 ^ 64
+          → Means right (Fitting right λ b. 0 < b × Then (a / b))
+          → Has it frame later (a ∷ values)
+          → (bits : Option ℕ) → power_of_two 64 right ≡ bits
+          → Does
+              (division bits
+                (shift_right (temporary (length values)))
+                rax
+                (length values)
+                (compute right (suc (length values))))
+              Next later
+      either a later a_fits rest more none _ =
+          by_division rax (λ m n. m / n)
+            (λ _ _ _. changed-other _ rdx _ rax omega ∙ changed-same _ _ _ _ refl)
+            (shift_right (temporary (length values))) right second a values Then (◌< 2 ^ 64) a_fits
+            (λ b. quotient_fits a b a_fits) rest Next later more done
+      either a later a_fits rest more (some bits) found =
+          let holds =
+            subst (λ e. Means e (Fitting e λ b. 0 < b × Then (a / b)))
+              (is_power_of_two 64 right bits found) rest in
+          (omega only (more.each.0, a_fits),
+            done _ _ holds.1 (quotient_fits a _ a_fits)
+              (replacing more (ap (λ m. m / 2 ^ bits) more.each.0)))
+  operates remainder left right scoped first second values Then means Next now has done =
+      first values _ means _ now has λ a later given small more.
+        let (a_fits, rest) =
+          fitting left (λ a. Means right (Fitting right λ b. 0 < b × Then (a % b))) a given small in
+        either a later a_fits rest more (power_of_two 31 right) refl
+    where
+      either : (a : ℕ) (later : Registers)
+          → a < 2 ^ 64
+          → Means right (Fitting right λ b. 0 < b × Then (a % b))
+          → Has it frame later (a ∷ values)
+          → (bits : Option ℕ) → power_of_two 31 right ≡ bits
+          → Does
+              (division bits
+                (keep_low (temporary (length values)))
+                rdx
+                (length values)
+                (compute right (suc (length values))))
+              Next later
+      either a later a_fits rest more none _ =
+          by_division rdx (λ m n. m % n) (λ _ _ _. changed-same _ _ _ _ refl)
+            (keep_low (temporary (length values))) right second a values Then (◌< 2 ^ 64) a_fits
+            (λ b. remainder_fits a b a_fits) rest Next later more done
+      either a later a_fits rest more (some bits) found =
+          let holds =
+            subst (λ e. Means e (Fitting e λ b. 0 < b × Then (a % b)))
+              (is_power_of_two 31 right bits found) rest in
+          (omega only (more.each.0, a_fits),
+            done _ _ holds.1 (remainder_fits a _ a_fits)
+              (replacing more (ap (λ m. m % 2 ^ bits) more.each.0)))
+
+  -- The offset that is left takes the register to an address of which this holds.
+  abbrev pub PointsTo : Offset → (Then : ℕ → Type 0) → ℕ → Type 0
+  PointsTo offset Then n = (address : ℕ) × Points n offset address × Then address
+
+  abbrev pub AddsIndex : Option ℕ → Stride → Expression → Type 1
+  AddsIndex known stride index =
+      (a : ℕ) (values : List ℕ) (Then : ℕ → Type 0)
+      → ((address : ℕ) → Then address → IsAboveZero stride address)
+      → Means index (λ i. Then (stepped stride a i))
+      → Leaves (add_index known stride (length values) (compute index (suc (length values))))
+          (a ∷ values) values (PointsTo (left_over known stride) Then) λ _. Unit {0}
+
+  adds_computed :
+      (stride : Stride) (index : Expression) → IsComputed index → AddsIndex none stride index
+  adds_computed by_words index computed a values Then positive means Next now has done =
+      computed (a ∷ values) _ means _ now has λ i later holds _ both.
+        let scaled = replacing both (ap (◌* 8) both.each.0) in
+        done (a + i * 8) _ (stepped by_words a i, omega, holds) tt
+          (replacing (popping scaled) λ j. scaled.each.1.0 j + scaled.each.0 j)
+  adds_computed by_entries index computed a values Then positive means Next now has done =
+      computed (a ∷ values) _ means _ now has λ i later holds _ both.
+        let scaled = replacing both (ap (◌* 2) both.each.0) in
+        done (a + i * 2) _ (stepped by_entries a i, omega, holds) tt
+          (replacing (popping scaled) λ j. scaled.each.1.0 j + scaled.each.0 j)
+  adds_computed by_slots index computed a values Then positive means Next now has done =
+      computed (a ∷ values) _ means _ now has λ i later holds _ both.
+        let scaled = replacing both (ap (◌* 8) both.each.0) in
+        let above = positive _ holds in
+        (omega only (above, scaled.each.0, scaled.each.1.0),
+          done (a - i * 8) _ (stepped by_slots a i, omega only above, holds) tt
+            (replacing (popping scaled) λ j. scaled.each.1.0 j - scaled.each.0 j))
+
+  adds_index : (stride : Stride) (index : Expression)
+      → IsComputed index
+      → AddsIndex (small_literal index) stride index
+  adds_index stride (literal n) computed =
+      elim (ltb n (2 ^ 27)) as (λ small. AddsIndex (only_if small n) stride (literal n)) [
+        | false ↦ adds_computed stride (literal n) computed
+        | true ↦ λ a values Then positive means Next now has done.
+            done a now (stepped stride a n, offset_points stride a n (positive _ means), means) tt
+              has
+      ]
+  adds_index stride index computed = adds_computed stride index computed
+
+  pub locates : (stride : Stride) (base index : Expression)
+      → IsComputed base
+      → IsComputed index
+      → (values : List ℕ) (Then : ℕ → Type 0)
+      → ((address : ℕ) → Then address → IsAboveZero stride address)
+      → Means base (λ a. Means index λ i. Then (stepped stride a i))
+      → Leaves
+          (compute base (length values)
+            ▸ add_index
+                (small_literal index)
+                stride
+                (length values)
+                (compute index (suc (length values))))
+          values values
+          (PointsTo (left_over (small_literal index) stride) Then)
+          λ _. Unit {0}
+  locates stride base index first second values Then positive means Next now has done =
+      first values _ means _ now has λ a later given _ more.
+        adds_index stride index second a values Then positive given Next later more done
+
+  word_is_there : (address n : ℕ)
+      → HasWord it.caller memory address n
+      → ((IsReadable it address × (stack address ≡ n)) ⊎ IsFixed it memory.tables address n)
+        × (0 < address × n < 2 ^ 64)
+  word_is_there address n (in_cache found) =
+      (inr (inl found), well_formed.fixed_fits address n (inl found))
+  word_is_there address n (in_caller found) =
+      (inr (inr found), well_formed.fixed_fits address n (inr found))
+  word_is_there address n (in_scratch index inside at found) =
+      let is_n : stack address ≡ n =
+        ap stack at ∙ has_frame.has_scratch index inside.is_below ∙ found in
+      (inl (omega only (inside.is_below, at, has_frame.fits), is_n),
+        omega only (at, has_frame.fits, well_formed.top_fits, is_n, well_formed.stack_fits address))
+
+  loads_word : (stride : Stride) (base index : Expression)
+      → IsComputed base
+      → IsComputed index
+      → (values : List ℕ) (Then : ℕ → Type 0)
+      → Means base
+          (λ a. Means index λ i. (n : ℕ) × HasWord it.caller memory (stepped stride a i) n × Then n)
+      → Leaves
+          (compute base (length values)
+            ▸ add_index
+                (small_literal index)
+                stride
+                (length values)
+                (compute index (suc (length values)))
+            ▸ emit (
+                move
+                  (temporary (length values))
+                  (memory_at (temporary (length values)) (left_over (small_literal index) stride))))
+          values values Then
+          (◌< 2 ^ 64)
+  loads_word stride base index first second values Then means Next now has done =
+      locates stride base index first second values
+        (λ address. (n : ℕ) × HasWord it.caller memory address n × Then n)
+        (λ address found. above_zero stride address (word_is_there address found.0 found.1).1.0)
+        means _ now has
+        λ _ later (address, points, found) _ more.
+          let (there, small) = word_is_there address found.0 found.1 in
+          (address, found.0, still_points _ address more.each.0 points, there,
+            done found.0 _ found.2 small.1 (replacing more refl))
+
+  pub computes :
+      (expression : Expression) → is_scoped count expression ≡ true → IsComputed expression
+  computes (variable number) scoped =
+      let inside : number < count = grind_qf only scoped in
+      λ values Then means Next now has done.
+        variable_source number inside has
+          (λ n. Next (changed now (temporary (length values)) n) stack memory.tables)
+          (done _ _ means (variable_fits number inside) (pushing has _))
+  computes (literal n) _ = λ values Then means Next now has done.
+      (elim (ltb n (2 ^ 31))
+          as (λ small.
+            ltb n (2 ^ 31) ≡ small
+            → Does
+                (emit (
+                  cond small (move (temporary (length values)) (immediate n))
+                    (move_large (temporary (length values)) n)))
+                Next now) [
+                  | true ↦ λ is_small. done n _ means (grind_qf only is_small) (pushing has n)
+                  | false ↦ λ _ fits. done n _ means fits (pushing has n)
+                ])
+        refl
+  computes (operation operator left right) scoped =
+      let (first, second) = both_true _ _ scoped in
+      operates operator left right second (computes left first) (computes right second)
+  computes (fixed words base index) scoped =
+      let (first, second) = both_true _ _ scoped in
+      loads_word by_words base index (computes base first) (computes index second)
+  computes (fixed slots base index) scoped =
+      let (first, second) = both_true _ _ scoped in
+      loads_word by_slots base index (computes base first) (computes index second)
+  computes (entry base index) scoped =
+      let (first, second) = both_true _ _ scoped in
+      λ values Then means Next now has done.
+        locates by_entries base index (computes base first) (computes index second) values
+          (λ address. (n : ℕ) × HasUnit it.caller.executable address n × Then n) (λ _ _. tt) means _
+          now has
+          λ _ later (address, points, found) _ more. (address, found.0,
+            still_points _ address more.each.0 points, found.1,
+            done found.0 _ found.2
+              (omega only
+                (number_fits it.caller.executable it.caller.is_linked.is_placed 2 address found.0
+                  found.1).0)
+              (replacing more refl))
+  computes (target base index) scoped =
+      let (first, second) = both_true _ _ scoped in
+      λ values Then means Next now has done.
+        locates by_entries base index (computes base first) (computes index second) values
+          (λ address. (n : ℕ) × Leads it.caller.executable address (some n) × Then n) (λ _ _. tt)
+          means _ now has
+          λ _ later (address, points, found) _ more. (address, found.0,
+            still_points _ address more.each.0 points, found.1,
+            done found.0 _ found.2
+              (let same : found.0 ≡ found.1.1 = cc only found.1.3 in omega only (same, found.1.4))
+              (replacing more refl))
+  computes scratch _ = λ values Then means Next now has done.
+      let is_bottom = (clearing has).each.1 in
+      done (now r11) _ (subst⁻¹ Then is_bottom means)
+        (omega only (is_bottom, well_formed.top_fits, has_frame.fits)) (pushing has _)
+  computes cache_start _ = λ values Then means Next now has done.
+      done _ _ means (omega only it.caller.is_linked.is_placed.cache_fits) (pushing has _)
+  computes cache_size _ = λ values Then means Next now has done.
+      done _ _ means (omega only it.caller.is_linked.is_placed.cache_fits) (pushing has _)
+  computes (configured type_depth) _ = λ values Then means Next now has done.
+      done _ _ means (omega only it.caller.is_linked.depth_fits) (pushing has _)
+  computes (past base index) scoped =
+      let (first, second) = both_true _ _ scoped in
+      λ values Then means Next now has done.
+        computes base first values _ means _ now has λ a later given _ more.
+          adds_computed by_entries index (computes index second) a values Then (λ _ _. tt) given
+            Next later more
+            λ n last (address, points, holds) _.
+              let same : address ≡ n = omega only points in done n last (subst Then same holds) tt
+  computes built_in _ = λ values Then means Next now has done.
+      done _ _ means
+        (omega only
+          (number_fits it.caller.executable it.caller.is_linked.is_placed 8 _ _
+            it.caller.is_linked.has_zero.0).1)
+        (pushing has _)
+  computes overflow _ = λ values Then means Next now has done.
+      done _ _ means (omega only it.caller.is_linked.overflow_fits) (pushing has _)

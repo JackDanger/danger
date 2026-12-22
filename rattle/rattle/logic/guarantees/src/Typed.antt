@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each crate passes MIR's type checker against some headers, and those agree across the program.
+
+from Prim.Native.Nat use ℕ
+from RattleGuarantees.Crates use CrateCode, all_code, any_trait_id
+from RattleGuarantees.Index use Index, find, insert, no_entries, tagged
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Function, Impl, Static, StaticId, ThreadLocal, Ty, TypeDefinition
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Declarations
+from RattleTypeCheck.Headers use Headers, Kind, Signature, Trait
+from RattleTypeCheck.Items use function_ok, impl_ok, static_ok, thread_local_ok, trait_ok, type_ok
+from native.List use drop, get_or
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- All that the checker knows of another item.
+pub data ItemHeader : Type 0 where
+  type_header : (id : ℕ) → TypeDefinition → List Kind → ItemHeader
+  impl_header : (id : ℕ) → Impl → List Kind → ItemHeader
+  function_header : (id : ℕ) → Signature → ItemHeader
+  trait_header : (id : ℕ) → Trait → ItemHeader
+  static_header : (id : ℕ) → ItemHeader
+  thread_local_header : (id : ℕ) → ThreadLocal → ItemHeader
+
+-- What a crate's code leaves out. The first three lists are in the code's order.
+pub record CrateHeaders : Type 0 where
+  pub type_kinds : List (List Kind)
+  pub impl_kinds : List (List Kind)
+  pub signatures : List Signature
+  pub traits : List (ℕ × Trait)
+  pub imported : List ItemHeader
+
+abbrev pub no_signature : Signature
+no_signature = record {
+  scope = record { generics = record { parameter_count = 0; terms = [] }; kinds = [] };
+  parameters = [];
+  result = Ty.unit;
+}
+
+abbrev pub with_each : {X Y : Type 0}
+    → (ℕ → X → Y → ItemHeader)
+    → (if_missing : Y) → List (ℕ × X)
+    → List Y
+    → List ItemHeader
+with_each _ _ [] _ = []
+with_each header if_missing (one ∷ rest) more =
+    header one.0 one.1 (get_or more 0 if_missing) ∷ with_each header if_missing rest (drop 1 more)
+
+abbrev pub own_headers : CrateCode → CrateHeaders → List ItemHeader
+own_headers code it =
+    with_each type_header [] code.types it.type_kinds
+    ++ with_each impl_header [] code.impls it.impl_kinds
+    ++ map (λ (one : ℕ × Trait). trait_header one.0 one.1) it.traits
+    ++ map (λ (one : Static). static_header one.id) code.statics
+    ++ map (λ (one : ℕ × ThreadLocal). thread_local_header one.0 one.1) code.thread_locals
+    ++ with_each (λ id (_ : Function). function_header id) no_signature code.functions it.signatures
+
+abbrev pub header_key : ItemHeader → ℕ
+header_key (type_header id _ _) = tagged id 0
+header_key (impl_header id _ _) = tagged id 1
+header_key (function_header id _) = tagged id 2
+header_key (trait_header id _) = tagged id 3
+header_key (static_header id) = tagged id 4
+header_key (thread_local_header id _) = tagged id 5
+
+abbrev pub header_index : List ItemHeader → Index ItemHeader
+header_index [] = no_entries
+header_index (one ∷ rest) = insert (header_key one) one (header_index rest)
+
+abbrev pub headers_seen : (seen : Index ItemHeader) → Headers
+headers_seen seen = record {
+  type_kinds =
+      λ id. elim (find seen (tagged id 0)) [ some (type_header _ _ kinds) ↦ kinds | _ ↦ [] ];
+  impl_kinds =
+      λ id. elim (find seen (tagged id 1)) [ some (impl_header _ _ kinds) ↦ kinds | _ ↦ [] ];
+  functions =
+      λ id. elim (find seen (tagged id 2)) [ some (function_header _ it) ↦ some it | _ ↦ none ];
+  traits = λ id. elim (find seen (tagged id 3)) [ some (trait_header _ it) ↦ some it | _ ↦ none ];
+  is_static = λ id. elim (find seen (tagged id 4)) [ some (static_header _) ↦ true | _ ↦ false ];
+}
+
+mod _ (target : Target) (limits : CompilationConfig) (seen : Index ItemHeader) where
+  abbrev pub declarations_seen : Declarations
+  declarations_seen = record {
+    target = target;
+    limits = limits;
+    types = λ id. elim (find seen (tagged id 0)) [ some (type_header _ it _) ↦ some it | _ ↦ none ];
+    impls = λ id. elim (find seen (tagged id 1)) [ some (impl_header _ it _) ↦ some it | _ ↦ none ];
+    any_trait = any_trait_id;
+    thread_locals = λ id. elim (find seen (tagged id 5)) [
+      | some (thread_local_header _ it) ↦ some it
+      | _ ↦ none
+    ];
+  }
+
+  abbrev pub passes_checker : CrateCode → List (ℕ × Trait) → Bool
+  passes_checker code traits =
+      let D = declarations_seen in
+      let H = headers_seen seen in
+      all (λ (one : ℕ × TypeDefinition). type_ok D H one.0 one.1) code.types
+      && all (λ (one : ℕ × Impl). impl_ok D H one.0 one.1) code.impls
+      && all (λ (one : ℕ × Trait). trait_ok D H one.0 one.1) traits
+      && all (static_ok D H) code.statics
+      && all (λ (one : ℕ × ThreadLocal). thread_local_ok D H one.1) code.thread_locals
+      && all (λ (one : ℕ × Function). function_ok D H one.0 one.1) code.functions
+
+-- `refl` proves it.
+abbrev pub CrateIsTyped : Target → CompilationConfig → CrateCode → CrateHeaders → Type 0
+CrateIsTyped target limits code it =
+    passes_checker target limits (header_index (own_headers code it ++ it.imported)) code it.traits
+    ≡ true
+
+pub data AreTyped (target : Target) (limits : CompilationConfig) : List CrateCode → Type 0 where
+  no_crates : AreTyped target limits []
+  next_crate : {rest : List CrateCode} (code : CrateCode) (headers : CrateHeaders)
+      → CrateIsTyped target limits code headers
+      → AreTyped target limits rest
+      → AreTyped target limits (code ∷ rest)
+
+abbrev pub gathered : {target : Target} {limits : CompilationConfig} {crates : List CrateCode}
+    → (CrateCode → CrateHeaders → List ItemHeader)
+    → AreTyped target limits crates
+    → List ItemHeader
+gathered _ no_crates = []
+gathered pick (next_crate code headers _ rest) = pick code headers ++ gathered pick rest
+
+abbrev pub are_distinct : (ids : List ℕ) (earlier : Index (Unit {0})) → Bool
+are_distinct [] _ = true
+are_distinct (id ∷ rest) earlier = elim (find earlier id) [
+  | some _ ↦ false
+  | none ↦ are_distinct rest (insert id tt earlier)
+]
+
+-- A header has all of a type, an impl or a trait, but two of these could differ under one header.
+abbrev pub has_distinct_ids : CrateCode → Bool
+has_distinct_ids code =
+    are_distinct (map (λ (one : ℕ × Function). one.0) code.functions) no_entries
+    && are_distinct (map (λ (one : Static). one.id) code.statics) no_entries
+    && are_distinct (map (λ (one : ℕ × ThreadLocal). one.0) code.thread_locals) no_entries
+
+-- Each header that a crate was checked against is the program's, and stands for just one item. This
+-- reads no body, and `refl` proves it. Code may also name the statics that the loader exports. A
+-- crate that defines one of the loader's passes here, and faults as it loads.
+abbrev pub HeadersAgree :
+    {target : Target} {limits : CompilationConfig} {crates : List CrateCode}
+    (exports : List StaticId)
+    → AreTyped target limits crates
+    → Type 0
+HeadersAgree {crates} exports each =
+    let defined = map static_header exports ++ gathered own_headers each in
+    let used = gathered (λ _ it. it.imported) each ++ defined in
+    let index = header_index defined in
+    let found = map (λ one. find index (header_key one)) used in
+    ◌≡◌ {A = List (Option ItemHeader) × Bool} (found, has_distinct_ids (all_code crates))
+      (map some used, true)
+
+pub record ProgramIsTyped (target : Target) (limits : CompilationConfig) (exports : List StaticId)
+    (crates : List CrateCode) : Type 0 where
+  pub each : AreTyped target limits crates
+  pub agree : HeadersAgree exports each

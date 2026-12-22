@@ -1,0 +1,368 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds what a function does with its storage, which tells what writing out a loop would gain. Any
+//! answer is correct.
+
+ghost { from Rattle.mir.specs.Bodies use statement_of };
+ghost { from Rattle.mir.specs.Meaning use place_of, rvalue_of };
+ghost { from Rattle.mir_optimizer.specs.Propagating.Facts use Every, Has, HasEach };
+ghost {
+  from Rattle.mir_optimizer.specs.Traversal.Scoping use NamesOnly, PlaceNames, RvalueNames, below
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::table::Table;
+use mir::{List, Local, Operand, Place, Rvalue, Statement, VectorOp};
+
+#[derive(Clone, Copy)]
+enum Usage {
+    Unseen,
+    /// Its one store fills it with constants.
+    Table,
+    Changed,
+    /// Its address may reach a call, or memory, so it stays in memory.
+    Lent,
+}
+
+/// Its lists are empty if no storage began.
+#[derive(Drop)]
+pub struct Storages {
+    /// By the storage's pointer.
+    usages: Vec<Usage>,
+    /// The pointers that are stored through two loops or more after their storage began.
+    nested: Vec<bool>,
+    /// The storage whose whole value becomes the lanes of a vector.
+    lanes: Vec<bool>,
+    /// A shuffle takes its indices from a vector, which a loop may have filled in storage.
+    pub may_hold_indices: bool,
+}
+
+impl Storages {
+    pub fn none() -> Self
+        ensures { (result.usages ≡ []) × (result.nested ≡ []) × (result.lanes ≡ []) }
+    {
+        Storages {
+            usages: Vec::new(),
+            nested: Vec::new(),
+            lanes: Vec::new(),
+            may_hold_indices: false,
+        }
+    }
+
+    pub fn is_lent(&self, pointer: Local) -> bool {
+        matches!(self.usages.get(pointer as usize), Some(Usage::Lent))
+    }
+
+    pub fn is_nested(&self, pointer: Local) -> bool {
+        matches!(self.nested.get(pointer as usize), Some(true))
+    }
+
+    pub fn holds_lanes(&self, pointer: Local) -> bool {
+        matches!(self.lanes.get(pointer as usize), Some(true))
+    }
+
+    pub fn is_table(&self, pointer: Operand) -> bool {
+        let Operand::Copy(local) = pointer else {
+            return false;
+        };
+        matches!(self.usages.get(local as usize), Some(Usage::Table))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Noted {
+    /// The storage that the local's last value points into.
+    owner: Option<Local>,
+    /// Its last value is built from constants.
+    is_constant: bool,
+    /// The pointer through which its last value was loaded whole.
+    loaded: Option<Local>,
+    /// How many loops had begun before the storage that it is the pointer of.
+    loops_before: u32,
+}
+
+/// It sees the statements in order.
+#[derive(Drop)]
+pub struct Lending {
+    local_count: u32,
+    /// It is empty until a storage begins.
+    locals: Table<Noted>,
+    /// How many loops have begun.
+    loops: u32,
+    found: Storages,
+    ghost count: { 0 < length locals → length locals ≡ local_count },
+    ghost usages: { length found.usages ≡ length locals },
+    ghost nested: { length found.nested ≡ length locals },
+    ghost lanes: { length found.lanes ≡ length locals },
+    ghost loads: { Every (λ it. IfSome it.loaded (below local_count)) locals },
+    ghost owners: { Every (λ it. IfSome it.owner (below local_count)) locals },
+}
+
+impl Lending {
+    pub fn new(local_count: u32) -> Self
+        ensures { result.local_count ≡ local_count }
+    {
+        Lending {
+            local_count,
+            locals: Table::new(),
+            loops: 0,
+            found: Storages::none(),
+        }
+    }
+
+    pub fn into_found(self) -> Storages {
+        let Lending { found, .. } = self;
+        found
+    }
+
+    pub fn note(&mut self, statement: &Statement<'_>)
+        requires { NamesOnly (below self.old.local_count) (statement_of statement.now) }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        match statement {
+            Statement::WithStorage(pointer, ..) => self.begin(*pointer),
+            Statement::Loop(_) => self.loops = self.loops.saturating_add(1),
+            Statement::Vector(_, VectorOp::ShuffleBy(..)) => self.found.may_hold_indices = true,
+            _ if self.locals.len() > 0 => self.follow(statement),
+            _ => {}
+        }
+    }
+
+    fn begin(&mut self, pointer: Local)
+        requires { pointer < self.old.local_count }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        if self.locals.len() == 0 {
+            self.fill();
+        }
+        let before = self.locals.item(pointer);
+        let begun = Noted {
+            owner: Some(pointer),
+            is_constant: before.is_constant,
+            loaded: before.loaded,
+            loops_before: self.loops,
+        };
+        self.put(pointer, begun);
+    }
+
+    fn fill(&mut self)
+        ensures count { self.new.local_count ≡ self.old.local_count }
+        ensures filled { length self.new.locals ≡ self.old.local_count }
+    {
+        let blank = Noted {
+            owner: None,
+            is_constant: false,
+            loaded: None,
+            loops_before: 0,
+        };
+        self.locals = Table::filled(self.local_count, blank);
+        self.found.usages = vec![Usage::Unseen; self.local_count as usize];
+        self.found.nested = vec![false; self.local_count as usize];
+        self.found.lanes = vec![false; self.local_count as usize];
+    }
+
+    /// Nothing points into storage before one has begun.
+    fn follow(&mut self, statement: &Statement<'_>)
+        requires begun { 0 < length self.old.locals }
+        requires names { NamesOnly (below self.old.local_count) (statement_of statement.now) }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        match statement {
+            Statement::Assign(target, rvalue) => self.assign(*target, rvalue),
+            Statement::Store(place, value) => {
+                self.store(place, *value);
+                self.lend(*value);
+            }
+            Statement::Call(_, _, operands) => self.lend_each(operands.clone()),
+            Statement::Bulk(_, _, operands) => self.lend_each(operands.clone()),
+            Statement::Vector(_, VectorOp::FromArray(array)) => self.make_lanes(*array),
+            _ => {}
+        }
+    }
+
+    fn assign(&mut self, target: Local, rvalue: &Rvalue<'_>)
+        requires begun { 0 < length self.old.locals }
+        requires target { target < self.old.local_count }
+        requires names { RvalueNames (below self.old.local_count) (rvalue_of rvalue.now) }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        let before = self.locals.item(target);
+        let assigned = Noted {
+            owner: self.owner_in(rvalue).or(before.owner),
+            is_constant: self.is_constant(rvalue),
+            loaded: self.loaded_in(rvalue),
+            loops_before: before.loops_before,
+        };
+        self.put(target, assigned);
+    }
+
+    fn put(&mut self, local: Local, it: Noted)
+        requires local { local < length self.old.locals }
+        requires owner { IfSome it.owner (below self.old.local_count) }
+        requires loaded { IfSome it.loaded (below self.old.local_count) }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        self.locals.put(local, it);
+    }
+
+    fn store(&mut self, place: &Place<'_>, value: Operand)
+        requires begun { 0 < length self.old.locals }
+        requires place { PlaceNames (below self.old.local_count) (place_of place.now) }
+        requires value { Has self.old.local_count value }
+        ensures count { self.new.local_count ≡ self.old.local_count }
+        ensures locals { self.new.locals ≡ self.old.locals }
+    {
+        let Some(owner) = self.owner(place.pointer) else {
+            return;
+        };
+        let storage = self.locals.item(owner);
+        if let Operand::Copy(pointer) = place.pointer
+            && self.loops.saturating_sub(storage.loops_before) >= 2
+        {
+            self.found.nested[pointer as usize] = true;
+        }
+        let fills = place.projections.len() == 0 && self.holds_constant(value);
+        self.found.usages[owner as usize] = match self.found.usages[owner as usize] {
+            Usage::Unseen if fills => Usage::Table,
+            Usage::Lent => Usage::Lent,
+            _ => Usage::Changed,
+        };
+    }
+
+    fn holds_constant(&self, operand: Operand) -> bool
+        requires begun { 0 < length self.now.locals }
+        requires names { Has self.now.local_count operand }
+    {
+        match operand {
+            Operand::Copy(local) => self.locals.item(local).is_constant,
+            _ => true,
+        }
+    }
+
+    fn is_constant(&self, rvalue: &Rvalue<'_>) -> bool
+        requires begun { 0 < length self.now.locals }
+        requires names { RvalueNames (below self.now.local_count) (rvalue_of rvalue.now) }
+    {
+        match rvalue {
+            Rvalue::Construct(_, _, parts) => self.hold_constants(parts.clone()),
+            Rvalue::StaticPointer(_) => true,
+            _ => false,
+        }
+    }
+
+    fn hold_constants(&self, mut operands: List<'_, Operand>) -> bool
+        requires begun { 0 < length self.now.locals }
+        requires names { HasEach self.now.local_count operands }
+    {
+        'operands: while let Some(operand) = operands.next() {
+            if !self.holds_constant(operand) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn loaded(&self, operand: Operand) -> Option<Local>
+        requires begun { 0 < length self.now.locals }
+        requires names { Has self.now.local_count operand }
+        ensures { IfSome result (below self.now.local_count) }
+    {
+        match operand {
+            Operand::Copy(local) => self.locals.item(local).loaded,
+            _ => None,
+        }
+    }
+
+    fn loaded_in(&self, rvalue: &Rvalue<'_>) -> Option<Local>
+        requires begun { 0 < length self.now.locals }
+        requires names { RvalueNames (below self.now.local_count) (rvalue_of rvalue.now) }
+        ensures { IfSome result (below self.now.local_count) }
+    {
+        match rvalue {
+            Rvalue::Operand(from) => self.loaded(*from),
+            Rvalue::Load(place) => self.loaded_through(place),
+            _ => None,
+        }
+    }
+
+    fn loaded_through(&self, place: &Place<'_>) -> Option<Local>
+        requires { PlaceNames (below self.now.local_count) (place_of place.now) }
+        ensures { IfSome result (below self.now.local_count) }
+    {
+        match place.pointer {
+            Operand::Copy(pointer) if place.projections.len() == 0 => Some(pointer),
+            _ => None,
+        }
+    }
+
+    fn make_lanes(&mut self, array: Operand)
+        requires begun { 0 < length self.old.locals }
+        requires names { Has self.old.local_count array }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        if let Some(pointer) = self.loaded(array) {
+            self.found.lanes[pointer as usize] = true;
+        }
+    }
+
+    fn lend_each(&mut self, mut operands: List<'_, Operand>)
+        requires begun { 0 < length self.old.locals }
+        requires names { HasEach self.old.local_count operands }
+        ensures { self.new.local_count ≡ self.old.local_count }
+    {
+        'operands: while let Some(operand) = operands.next() {
+            self.lend(operand);
+        }
+    }
+
+    fn lend(&mut self, operand: Operand)
+        requires begun { 0 < length self.old.locals }
+        requires names { Has self.old.local_count operand }
+        ensures count { self.new.local_count ≡ self.old.local_count }
+        ensures locals { self.new.locals ≡ self.old.locals }
+    {
+        if let Some(owner) = self.owner(operand) {
+            self.found.usages[owner as usize] = Usage::Lent;
+        }
+    }
+
+    fn owner(&self, operand: Operand) -> Option<Local>
+        requires begun { 0 < length self.now.locals }
+        requires names { Has self.now.local_count operand }
+        ensures { IfSome result (below self.now.local_count) }
+    {
+        match operand {
+            Operand::Copy(local) => self.locals.item(local).owner,
+            _ => None,
+        }
+    }
+
+    fn owner_in(&self, rvalue: &Rvalue<'_>) -> Option<Local>
+        requires begun { 0 < length self.now.locals }
+        requires names { RvalueNames (below self.now.local_count) (rvalue_of rvalue.now) }
+        ensures { IfSome result (below self.now.local_count) }
+    {
+        match rvalue {
+            Rvalue::Operand(from) => self.owner(*from),
+            Rvalue::Extract(from, ..) => self.owner(*from),
+            Rvalue::AddressOf(place) => self.owner(place.pointer),
+            Rvalue::Construct(_, _, parts) => self.first_owner(parts.clone()),
+            Rvalue::Intrinsic(_, parts) => self.first_owner(parts.clone()),
+            _ => None,
+        }
+    }
+
+    fn first_owner(&self, mut operands: List<'_, Operand>) -> Option<Local>
+        requires begun { 0 < length self.now.locals }
+        requires names { HasEach self.now.local_count operands }
+        ensures { IfSome result (below self.now.local_count) }
+    {
+        'operands: while let Some(operand) = operands.next() {
+            if let Some(owner) = self.owner(operand) {
+                return Some(owner);
+            }
+        }
+        None
+    }
+}

@@ -1,0 +1,575 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Starting and returning, for a function with no wrapper.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Machine use Core
+from Rattle.o3_interface.specs.Boundary use HasOpened, IsBack, entry_words
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Scene, Shows, core, frame_at, processor_of, top, top as o3_interface-specs-Frame-top
+from Rattle.o3_interface.specs.Lowered use MayOpen, MirState, Points, beside, mir_of
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, stack_words, word_at
+from Rattle.o3_rules.specs.Lemmas.Calls use are_words, word_found
+from Rattle.o3_rules.specs.Lemmas.Calls.Many use all_given, registers_bytes
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use agrees_when_shown, in_frame
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Done, Ends, IsLaidOut, Stands, setting, the_start
+from Rattle.o3_tracking.specs.Arguments use ArePassedAt, IsPassedAt, places_for, places_of
+from Rattle.o3_tracking.specs.Arriving use IsInCallers
+from Rattle.o3_tracking.specs.Tracks use Halts
+from Rattle.o3_tracking.specs.Words use
+    AreArguments, Every, Has, IsAboveCallee, IsArgument, IsResult, Passes, Received, Sent,
+    many_bytes, place_for_slot, room_at, the_signature, word_in
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use AreWords, Bytes, ret
+from Rattle.x64_refinement.specs.Convention use
+    CountsAgree, HasArgument, HasArguments, HasDescriptor, IsInCaller, Passing, Signature, Slot,
+    Taken, after_argument, after_arguments, arguments_end, by_address, bytes_from, float_slot,
+    in_float, in_many_words, in_two_words, in_word, next_slot, next_word, none_taken, not_passed,
+    result_bytes, result_place, slot_word, stack_slot, take_next, type_of, word_bytes, word_slot
+from Rattle.x64_refinement.specs.Instructions use R10, R11, Rax, Rdx, Rsp, Xmm0
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, StartsCall
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use tree_for
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use resumed
+use RattleFunction.Processor as Processors
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use
+    Start, frame_at_exit, frame_at_start, grows_reflexive, is_spill as is_below_top, no_slots
+from RattleFunction.Simulation use IsValid, Reaches, State, the_cache
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use at_node
+use RattleTrees.Node
+from RattleTrees.Proofs.Tree use root-node
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, map-append, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Below its arguments' end, a call finds no block of MIR's.
+frame_is_free :
+    (scene : Scene) (f : Function) (site : CallSite) (start : State (processor_of scene))
+    → StartsCall scene.host site start
+    → {any_bytes : Bytes} → IsWellFormed scene.host.setting start.memory any_bytes
+    → (address : ℕ)
+    → address < (processor_of scene).frame_top scene.host.setting
+        (routine_of site)
+        site.arguments start.cpu
+    → in_range scene.host.setting.stack address ≡ true
+    → is_private scene.host.setting start.memory address ≡ true
+frame_is_free scene _ site start starts well_formed address below on_stack =
+    let first : Start scene.host.setting = record {
+      top =
+          (processor_of scene).frame_top scene.host.setting (routine_of site) site.arguments
+            start.cpu;
+      is_lent = λ _. false;
+      memory = start.memory;
+      bytes = start.cpu.bytes;
+      stack_is_free = starts.is_call.stack_is_free;
+    } in
+    is_below_top
+      {Describes = (the_cache (processor_of scene) scene.host.setting).Describes start.tables}
+      (frame_at_start {start = first} starts.is_call.in_sync) well_formed address below on_stack
+      λ _ part never. absurd (none-ne-some part never)
+
+pub may_open : (scene : Scene) (f : Function) (site : CallSite) (start : State (processor_of scene))
+    → StartsCall scene.host site start
+    → IsValid (processor_of scene) scene.host.setting start
+    → scene.host.setting.program.functions site.callee.id ≡ some f
+    → site.way ≡ 0
+    → scene.entry ≡ scene.linked.address (Symbol.Function site.callee.id)
+    → stack_words scene.names.parameters
+      ≡ (after_arguments
+          (signature_in scene.host.linking scene.host.setting
+            (routine_of site)
+            site.arguments).parameters
+          none_taken).stack
+    → MayOpen scene (EndsCall scene.host f site start) start
+may_open scene f site start starts valid has_function is_direct is_entry counted =
+    let passes = starts.is_call.passes in
+    let same_top : top (frame_at scene start.cpu 0)
+        ≡ (processor_of scene).frame_top scene.host.setting (routine_of site) site.arguments
+            start.cpu =
+      ap (λ n. (core scene start.cpu).register Rsp + 8 + 8 * n) counted in
+    let has_entry : scene.host.setting.image.entry (routine_of site)
+        ≡ some (scene.linked.address (Symbol.Function site.callee.id)) =
+      rw is_direct (scene.host.is_linked.entry (routine_of (record site { way = 0 }))) in
+    record {
+      is_at_entry = record {
+        is_at = cc only (has_entry, starts.is_call.is_at, is_entry);
+        is_called = record {
+          can_return = passes.can_return;
+          is_aligned = passes.is_aligned;
+          has_thread_pointer = passes.has_thread_pointer;
+          has_limit = passes.has_limit;
+          is_above_limit = passes.is_above_limit;
+        };
+        is_on_stack = omega only (same_top, passes.has_result_place.is_above);
+      };
+      is_free = λ address inside.
+          frame_is_free scene f site start starts valid.0 address (grind_qf only (inside, same_top))
+            (grind_qf only inside);
+      may_overflow = λ _ _ overflows.
+          let at_reserve =
+            starts.has_entered
+            ∙ ap
+                (λ found.
+                  resumed
+                    (tree_for scene.host.setting.program found
+                      (Invocation.call site.callee site.arguments site.result_type))
+                    site.callers)
+                has_function
+            ∙ ap (λ n. at_node n site.callers) (root-node _) in
+          Reaches.aborts
+            (scene.host.is_linked.entry Processors.overflow ∙ ap some (sym overflows.is_at))
+            (inr (inl (ap runs_out at_reserve)));
+    }
+
+mod _ (this : Activation) (is_direct : this.frame.start ≡ this.start.cpu) where
+  abbrev result_address : ℕ
+  result_address = (core_of this.scene.host.chip this.start.cpu).register R11
+
+  pub record HasBegun (bytes : Bytes) : Type 0 where
+    pub is_laid_out : IsLaidOut this no_slots (mir_of this.scene this.start)
+    pub agrees : Agrees this (mir_of this.scene this.start) bytes
+    pub passes :
+        Passes this
+          (mir_of this.scene this.start)
+          bytes
+          (routine_of this.site)
+          this.site.arguments
+          (Received this.scene.names.parameters (entry_words this.frame))
+          result_address
+    pub are_words : AreWords (entry_words this.frame)
+    pub is_valid : IsWellFormed (setting this) this.start.memory bytes
+    -- What goes by address is above the frame.
+    pub are_passed :
+        let passings =
+          (signature_in this.scene.host.linking
+            (setting this)
+            (routine_of this.site)
+            this.site.arguments).parameters in
+        length passings ≤ length this.site.arguments
+        → ArePassedAt this
+            (mir_of this.scene this.start)
+            bytes
+            (IsInCallers this (mir_of this.scene this.start))
+            passings this.site.arguments
+            (map (word_at (core this.scene this.start.cpu)) (places_of passings none_taken))
+
+  abbrev first : MirState
+  first = mir_of this.scene this.start
+
+  abbrev here : Core
+  here = core this.scene this.start.cpu
+
+  abbrev Got : Place → (ℕ → Type 0) → Type 0
+  Got = Received this.scene.names.parameters (entry_words this.frame)
+
+  received : (place : Place) (Then : ℕ → Type 0) → Then (word_at here place) → Got place Then
+  received place Then it n found =
+      subst Then
+        (ap (λ cpu. word_at (core this.scene cpu) place) (sym is_direct)
+          ∙ word_found (core this.scene this.frame.start) this.scene.names.parameters place n found)
+        it
+
+  mod _ (cpu : CpuOf this.scene) (opened : HasOpened this.frame cpu) (signature : Signature)
+      (same_top : arguments_end (setting this) signature here ≡ top this.frame) where
+    received_in : (slot : Slot) (Then : ℕ → Type 0)
+        → Then (slot_word (setting this) signature here slot)
+        → Got (place_for_slot slot) Then
+    received_in (word_slot _) Then it = received _ Then it
+    received_in (float_slot _) Then it = received _ Then it
+    received_in (stack_slot _) Then it = received _ Then it
+
+    is_above : (part : Range)
+        → IsInCaller
+            (setting this)
+            signature here
+            (Stands this first)
+            (is_private (setting this) first.memory)
+            part
+        → IsAboveCallee this first cpu.bytes part
+    is_above _ it = record { is_above = inr (omega only (it.is_above, same_top)); each = it.each }
+
+    is_argument : (passing : Passing) (value : Value) (taken : Taken)
+        → HasArgument
+            (setting this)
+            signature here
+            (Stands this first)
+            (is_private (setting this) first.memory)
+            passing value taken
+        → IsArgument this first cpu.bytes Got passing value taken
+    is_argument not_passed _ _ _ = tt
+    is_argument in_word value taken it =
+        received_in (next_slot in_word taken)
+          (λ word. Has this first cpu.bytes value (word_bytes word)) it
+    is_argument (in_many_words _) value taken it =
+        received_in (next_slot in_word taken)
+          (λ word. Has this first cpu.bytes value (word_bytes word)) it
+    is_argument in_float value taken it =
+        received_in (next_slot in_float taken)
+          (λ word. Has this first cpu.bytes value (word_bytes word)) it
+    is_argument in_two_words value taken it =
+        received_in (next_word taken)
+          (λ low.
+            Got (place_for_slot (next_word (take_next in_word taken)))
+              λ high. Has this first cpu.bytes value (word_bytes (low + 2 ^ 64 * high)))
+          (received_in (next_word (take_next in_word taken))
+            (λ high. Has this first cpu.bytes value (
+              word_bytes
+                (slot_word (setting this) signature here (next_word taken) + 2 ^ 64 * high)))
+            it)
+    is_argument by_address value taken (in_caller, holds) =
+        let address = slot_word (setting this) signature here (next_word taken) in
+        received_in (next_word taken)
+          (λ at.
+            IsAboveCallee this first cpu.bytes (room_at this first cpu.bytes (type_of value) at)
+            × Has this first cpu.bytes value (bytes_from at cpu.bytes))
+          (is_above _ in_caller,
+            holds_moves (bytes_from address cpu.bytes) holds λ i _.
+              opened.keeps_bytes (address + i) (grind_qf only (in_caller.is_above.0, same_top))
+              ∙ ap (λ (it : CpuOf this.scene). it.bytes (address + i)) is_direct)
+
+    are_arguments : (passings : List Passing) (values : List Value) (taken : Taken)
+        → HasArguments
+            (setting this)
+            signature here
+            (Stands this first)
+            (is_private (setting this) first.memory)
+            passings values taken
+        → AreArguments this first cpu.bytes Got passings values taken
+    are_arguments (passing ∷ others) (value ∷ rest) taken (it, more) =
+        (is_argument passing value taken it,
+          are_arguments others rest (after_argument passing taken) more)
+    are_arguments [] _ _ _ = tt
+    are_arguments (_ ∷ _) [] _ _ = tt
+
+    slot_is_at : (slot : Slot)
+        → slot_word (setting this) signature here slot ≡ word_at here (place_for_slot slot)
+    slot_is_at (word_slot _) = refl
+    slot_is_at (float_slot _) = refl
+    slot_is_at (stack_slot _) = refl
+
+    is_passed : (passing : Passing) (value : Value) (taken : Taken)
+        → (the_start this).top ≡ top this.frame
+        → HasArgument
+            (setting this)
+            signature here
+            (Stands this first)
+            (is_private (setting this) first.memory)
+            passing value taken
+        → IsPassedAt this first cpu.bytes
+            (IsInCallers this first)
+            passing value
+            (map (word_at here) (places_for passing taken))
+    is_passed not_passed _ _ _ _ = refl
+    is_passed in_word _ taken _ it = rw (← slot_is_at (next_slot in_word taken)) it
+    is_passed (in_many_words _) _ taken _ it = rw (← slot_is_at (next_slot in_word taken)) it
+    is_passed in_float _ taken _ it = rw (← slot_is_at (next_slot in_float taken)) it
+    is_passed in_two_words value taken _ it =
+        subst
+          (λ high.
+            Has this first cpu.bytes value
+              (word_bytes (word_at here (place_for_slot (next_word taken)) + 2 ^ 64 * high)))
+          (slot_is_at (next_word (take_next in_word taken)))
+          (subst
+            (λ low. Has this first cpu.bytes value (
+              word_bytes (
+                low
+                + 2 ^ 64
+                  * slot_word (setting this) signature here (next_word (take_next in_word taken)))))
+            (slot_is_at (next_word taken)) it)
+    is_passed by_address value taken at_top (in_caller, holds) =
+        let address = slot_word (setting this) signature here (next_word taken) in
+        subst
+          (λ at.
+            IsInCallers this first (room_at this first cpu.bytes (type_of value) at)
+            × Has this first cpu.bytes value (bytes_from at cpu.bytes))
+          (slot_is_at (next_word taken))
+          (record {
+            is_above = omega only (in_caller.is_above, same_top, at_top);
+            each = in_caller.each;
+          },
+            holds_moves (bytes_from address cpu.bytes) holds λ i _.
+              opened.keeps_bytes (address + i) (grind_qf only (in_caller.is_above.0, same_top))
+              ∙ ap (λ (it : CpuOf this.scene). it.bytes (address + i)) is_direct)
+
+    are_passed : (passings : List Passing) (values : List Value) (taken : Taken)
+        → (the_start this).top ≡ top this.frame
+        → HasArguments
+            (setting this)
+            signature here
+            (Stands this first)
+            (is_private (setting this) first.memory)
+            passings values taken
+        → length passings ≤ length values
+        → ArePassedAt this first cpu.bytes
+            (IsInCallers this first)
+            passings values
+            (map (word_at here) (places_of passings taken))
+    are_passed [] _ _ _ _ _ = refl
+    are_passed (_ ∷ _) [] _ _ _ never = absurd (omega only never)
+    are_passed (passing ∷ others) (value ∷ rest) taken at_top (it, more) enough = (_, _,
+        map-append (word_at here) (places_for passing taken) _,
+        is_passed passing value taken at_top it,
+        are_passed others rest (after_argument passing taken) at_top more (omega only enough))
+
+  has_result_place :
+      (cpu : CpuOf this.scene) (parameters : List Passing) (passing : Passing) (ty : Concrete)
+      → let signature : Signature = record { parameters = parameters; result = passing } in
+        arguments_end (setting this) signature here ≡ top this.frame
+        → IsInCaller
+            (setting this)
+            signature here
+            (Stands this first)
+            (is_private (setting this) first.memory)
+            (result_place (setting this) signature here ty)
+        → passing ≡ by_address
+        → Got (in_register R11) λ address.
+          (address ≡ result_address)
+          × IsAboveCallee this first cpu.bytes (room_at this first cpu.bytes ty address)
+  has_result_place cpu _ by_address ty same_top it _ =
+      received (in_register R11)
+        (λ address.
+          (address ≡ result_address)
+          × IsAboveCallee this first cpu.bytes (room_at this first cpu.bytes ty address))
+        (refl, record { is_above = inr (omega only (it.is_above, same_top)); each = it.each })
+  has_result_place _ _ _ _ _ _ never = absurd (cc only never)
+
+  pub has_begun : (cpu : CpuOf this.scene)
+      → HasOpened this.frame cpu
+      → IsValid
+          (processor_of this.scene)
+          (setting this)
+          (beside this.scene (mir_of this.scene this.start) cpu 0)
+      → (the_start this).top ≡ o3_interface-specs-Frame-top this.frame
+      → CountsAgree (setting this).program this.site.callee
+      → HasBegun cpu.bytes
+  has_begun cpu opened valid same_top counts =
+      let passes = this.starts.is_call.passes in
+      let signature =
+        signature_in this.scene.host.linking (setting this) (routine_of this.site)
+          this.site.arguments in
+      let is_free =
+        frame_is_free this.scene this.function this.site this.start this.starts valid.0 in
+      let kept : (address : ℕ)
+          → in_range (setting this).stack address && ltb address (top this.frame) ≡ false
+          → cpu.bytes address ≡ this.start.cpu.bytes address =
+        λ address outside.
+          opened.keeps_bytes address outside
+          ∙ ap (λ (it : CpuOf this.scene). it.bytes address) is_direct in
+      record {
+        is_laid_out = record {
+          grows = grows_reflexive;
+          blocks = λ _. refl;
+          are_new = λ _ block never. absurd (none-ne-some block never);
+          tables = no_updates;
+          spills_are_private = λ address spilled.
+              is_free address (grind_qf only (spilled, same_top)) (grind_qf only spilled);
+        };
+        agrees = record {
+          agree = λ id block address found has.
+              subst⁻¹ (Stands this first (block.contents address))
+                (kept address (
+                  by_test (in_range (setting this).stack address && ltb address (top this.frame))
+                    (λ inside.
+                      grind_qf only
+                        (is_free address (grind_qf only (inside, same_top)) (grind_qf only inside),
+                          any_at (has_byte address) this.start.memory id block found has))
+                    λ it. it))
+                (this.starts.is_call.in_sync id block address found has);
+          keeps_callers = λ address above _. kept address (grind_qf only (above, same_top));
+          are_bytes = valid.0.has_bytes;
+          has_image = valid.0.has_image;
+          has_tables = λ address inside _. valid.2 address inside;
+        };
+        passes = record {
+          has_arguments =
+              are_arguments cpu opened signature same_top signature.parameters this.site.arguments
+                none_taken passes.has_arguments;
+          has_descriptor = λ _.
+              received (in_register R10) (HasDescriptor this.start.tables.view this.site.callee)
+                (passes.has_descriptor counts);
+          has_result_place =
+              has_result_place cpu signature.parameters signature.result this.site.result_type
+                same_top passes.has_result_place;
+        };
+        are_words = are_words this this.frame.start this.scene.names.parameters;
+        is_valid = valid.0;
+        are_passed =
+            are_passed cpu opened signature same_top signature.parameters this.site.arguments
+              none_taken same_top passes.has_arguments;
+      }
+
+mod _ (this : Activation) where
+  abbrev caller : Core
+  caller = core this.scene this.start.cpu
+
+  abbrev caller_place : ℕ
+  caller_place = caller.register R11
+
+  mod _ (now : MirState) (bytes : Bytes) (words : List ℕ) (cpu : CpuOf this.scene)
+      (shows : Shows this.frame bytes cpu)
+      (has_results : map (word_at (core this.scene cpu)) this.scene.names.results ≡ words)
+      (result : Value) where
+    given : (place : Place) (Then : ℕ → Type 0)
+        → Sent this.scene.names.results words place Then
+        → Then (word_at (core this.scene cpu) place)
+    given place Then (n, found, it) =
+        subst⁻¹ Then
+          (word_found (core this.scene cpu) this.scene.names.results place n
+            (ap (λ all. word_in this.scene.names.results all place) has_results ∙ found))
+          it
+
+    has_result : (parameters : List Passing) (passing : Passing)
+        → (passing ≡ by_address → top this.frame ≤ caller_place)
+        → IsResult this now bytes
+            (Sent this.scene.names.results words)
+            Every passing caller_place result
+        → Has this now bytes result (
+            result_bytes
+              (setting this)
+              (record { parameters = parameters; result = passing })
+              caller
+              (core this.scene cpu))
+    has_result _ by_address above holds =
+        holds_moves (bytes_from caller_place cpu.bytes) holds
+          λ i _. shows (caller_place + i) (grind_qf only (above refl))
+    has_result _ in_float _ it =
+        given (in_xmm Xmm0) (λ word. Has this now bytes result (word_bytes word)) it
+    has_result _ in_word _ it =
+        given (in_register Rax) (λ word. Has this now bytes result (word_bytes word)) it
+    has_result _ in_two_words _ it =
+        given (in_register Rdx)
+          (λ high.
+            Has this now bytes result
+              (word_bytes ((core this.scene cpu).register Rax + 2 ^ 64 * high)))
+          (given (in_register Rax)
+            (λ low.
+              Sent this.scene.names.results words (in_register Rdx)
+                λ high. Has this now bytes result (word_bytes (low + 2 ^ 64 * high)))
+            it)
+    has_result _ (in_many_words count) _ it =
+        holds_moves _
+          (all_given (Sent this.scene.names.results words) (word_at (core this.scene cpu)) given 0
+            count 7 (λ all. Has this now bytes result (many_bytes all)) it)
+          λ i _. sym (registers_bytes (core this.scene cpu).register i)
+    has_result _ not_passed _ it = it ((core this.scene cpu).register Rax)
+
+  result_is_above : (parameters : List Passing) (passing : Passing) (ty : Concrete)
+      → let signature : Signature = record { parameters = parameters; result = passing } in
+        arguments_end (setting this) signature caller
+          ≤ (result_place (setting this) signature caller ty).start
+        → passing ≡ by_address
+        → arguments_end (setting this) signature caller ≤ caller_place
+  result_is_above _ by_address _ above _ = above
+  result_is_above _ _ _ _ never = absurd (cc only never)
+
+  -- The processor is back in the caller.
+  pub has_ended :
+      {now : MirState} {bytes : Bytes} {words : List ℕ} (result : Value) (cpu : CpuOf this.scene)
+      (count : ℕ)
+      → now.thread ≡ at_node (Node.ret result) this.site.callers
+      → now.frames ≡ this.start.frames
+      → IsLaidOut this no_slots now
+      → Agrees this now bytes
+      → IsResult this now bytes
+          (Sent this.scene.names.results words)
+          Every
+          (the_signature this now bytes
+            (routine_of this.site)
+            this.site.arguments
+            (Received [] [])).result
+          caller_place result
+      → ((context : Context)
+          → context_of
+              (setting this).program.declarations
+              this.function this.site.callee.generic_args
+            ≡ some context
+          → has_type context result this.function.result ≡ true)
+      → Shows this.frame bytes cpu
+      → map (word_at (core this.scene cpu)) this.scene.names.results ≡ words
+      → IsBack this.scene this.start.cpu cpu
+      → Done this (beside this.scene now cpu count)
+  has_ended {now} {bytes} {words} result cpu _ is_returning same_frames laid_out agrees given_back
+        is_typed shows has_results back =
+      let signature =
+        signature_in this.scene.host.linking (setting this) (routine_of this.site)
+          this.site.arguments in
+      let left = frame_at_exit (in_frame this laid_out agrees) λ _. refl in
+      (record {
+        result = result;
+        is_returning = is_returning;
+        is_return = record {
+          in_sync = agrees_when_shown this laid_out agrees cpu.bytes shows;
+          returns = record {
+            has_result =
+                has_result now bytes words cpu shows has_results result signature.parameters
+                  signature.result
+                  (λ by_place. omega only (this.is_below,
+                    result_is_above signature.parameters signature.result this.site.result_type
+                      this.starts.is_call.passes.has_result_place.is_above.0 by_place))
+                  given_back;
+            is_back = (back.is_at, back.has_popped);
+            keeps_registers = back.keeps_registers;
+          };
+          memory = record {
+            same_addresses = left.same_addresses;
+            same_stack_blocks = left.same_stack_blocks;
+            same_private_bytes = λ address kept was_private.
+                shows address (grind_qf only (kept, this.is_below))
+                ∙ left.same_private_bytes address kept was_private;
+          };
+          tables = laid_out.tables;
+        };
+        same_frames = same_frames;
+      },
+        is_typed)
+
+  pub by_returning :
+      this.frame.start ≡ this.start.cpu
+      → {points : Points this.mid} {mir : Bool} {now : MirState} {bytes : Bytes} {words : List ℕ}
+        (result : Value)
+      → now.thread ≡ at_node (Node.ret result) this.site.callers
+      → now.frames ≡ this.start.frames
+      → length words ≡ length this.scene.names.results
+      → IsLaidOut this no_slots now
+      → Agrees this now bytes
+      → IsResult this now bytes
+          (Sent this.scene.names.results words)
+          Every
+          (the_signature this now bytes
+            (routine_of this.site)
+            this.site.arguments
+            (Received [] [])).result
+          caller_place result
+      → ((context : Context)
+          → context_of
+              (setting this).program.declarations
+              this.function this.site.callee.generic_args
+            ≡ some context
+          → has_type context result this.function.result ≡ true)
+      → Ends this points mir now bytes (ret words)
+  by_returning is_direct result is_returning same_frames counted laid_out agrees given_back
+        is_typed =
+      Halts.returns counted λ cpu count at_return. Reaches.arrives (
+        has_ended result cpu count is_returning same_frames laid_out agrees given_back is_typed
+          at_return.shows at_return.has_results
+          (subst (λ first. IsBack this.scene first cpu) is_direct at_return.is_back))

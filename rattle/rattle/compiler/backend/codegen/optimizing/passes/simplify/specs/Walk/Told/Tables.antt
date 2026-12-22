@@ -1,0 +1,373 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The scope, what the tables say of a moment, and what every step of the walk keeps.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class, Label
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Line
+from Rattle.mid.specs.Grown use AreOpen, Sized, block_row
+from Rattle.mid.specs.Shape use InstRuns, TermRuns, Within
+pub from Rattle.mid.specs.Shape use TermWords
+from Rattle.mid.specs.TheConstants use BLOCKS, REGS
+from Rattle.mid.types use Addr, Func, Inst, Operand, Reg-Type as Reg, Term, ThreeOp
+from Rattle.mid_flow.specs.Tree use InOrder
+from Rattle.mid_flow.types use dom-Dom as Dom
+from Rattle.simplify.specs.Bounds.Sizes use EdgesSized, PhisSized
+from Rattle.simplify.specs.TheConstants use ssa-roles-PHIS as PHIS, walk-threading-COPIES as COPIES
+from Rattle.simplify.specs.View use Analyzed
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Table use
+    DomAbove, KeysFit, Rows, Sized as TableSized, Spans, Tabled, Tells, fact_of, row
+from Rattle.simplify.specs.Walk.Values use
+    ValuesOk, any_known, home_at, known_at, log_at, name_at, writer_at
+from Rattle.simplify.types use
+    analyses-Analyses as Analyses, link-Link as Link, ssa-roles-Role as Role,
+    ssa-roles-Roles as Roles, walk-state-Tables as Tables, walk-state-Walk as Walk,
+    walk-tables-value_table-Key as Key, walk-tables-value_table-Table as Table,
+    walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Uses use All, inputs, of_test
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use known, mask_of
+from Rattle.walk_theory.specs.Facts use Fact, Stable, is, within
+from Rattle.walk_theory.specs.Walked use TargetFree, writes
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- the scope
+-- a register of the scope, or a word
+abbrev pub Has : (ℕ → Bool) → Operand → Type 0
+Has sc (Operand.Reg d) = Passes (sc d.id)
+Has sc (Operand.Imm n) = n < 2 ^ 64
+
+-- the fact names no register out of the scope
+abbrev pub Speaks : (ℕ → Bool) → Fact → Type 0
+Speaks sc f = (r : ℕ) → ¬ Passes (sc r) → TargetFree r f
+
+-- whether the number is in the list
+abbrev pub among : ℕ → List ℕ → Bool
+among x [] = false
+among x (r ∷ rs) = cond (eqb x r) true (among x rs)
+
+-- whether a line writes the register
+abbrev pub written_by : List Line → ℕ → Bool
+written_by [] x = false
+written_by (l ∷ ys) x = cond (among x (writes l)) true (written_by ys x)
+
+-- the scope with what the lines write
+abbrev pub widen : (ℕ → Bool) → List Line → ℕ → Bool
+widen sc ys x = cond (sc x) true (written_by ys x)
+
+-- ---- what the tables say of a moment
+-- the facts tell what r's writer is, and its inputs are in scope
+abbrev pub Shown : List Fact → (ℕ → Bool) → ℕ → Inst → Type 0
+Shown fs sc r i = Tells fs (is r i) × All (Has sc) (inputs i)
+
+-- the instructions that a rule looks through
+abbrev pub looked : Inst → Bool
+looked (Inst.Move d (Operand.Imm n)) = true
+looked (Inst.Move d (Operand.Reg s)) = false
+looked (Inst.Bin op s d a b) = true
+looked (Inst.Zext w d a) = true
+looked (Inst.Set t d) = true
+looked (Inst.Lea d a) = true
+looked (Inst.Load w d a) = false
+looked Inst.Nop = false
+looked (Inst.Div op s d a b) = false
+looked (Inst.Un op s d a) = true
+looked (Inst.Sext w s d a) = true
+looked (Inst.AssumeFits w d a) = false
+looked (Inst.AssumeIs d a w) = false
+looked (Inst.Select t d a b) = true
+looked (Inst.Store w a v) = false
+looked (Inst.Copy d a n apart) = false
+looked (Inst.Bulk d a n most) = false
+looked (Inst.FloatBin op f d a b) = true
+looked (Inst.Three (ThreeOp.Fma f) d a b c) = false
+looked (Inst.Three (ThreeOp.Sum l) d a b c) = true
+looked (Inst.Three (ThreeOp.Carry l) d a b c) = false
+looked (Inst.Three (ThreeOp.Divide l) d a b c) = true
+looked (Inst.Block op hi d a b f) = false
+looked (Inst.Lanes op f d a b) = true
+looked (Inst.Address d f) = true
+looked (Inst.FloatNeg f d a) = false
+looked (Inst.IntToFloat f s d a) = false
+looked (Inst.FloatToInt f s d a) = false
+looked (Inst.FloatToFloat f d a) = false
+looked (Inst.Call g args results) = false
+looked (Inst.Havoc d) = false
+
+-- What a rule that looks at the writer of r may take from it. A load says only that r fits its
+-- width: what the load gave is a row of the table. A move of a register is left out, since it may
+-- read a phi's register, which is written again.
+pub record Defined (fs : List Fact) (sc : ℕ → Bool) (r : ℕ) (i : Inst) : Type 0 where
+  pub shown : Passes (looked i) → Shown fs sc r i
+  pub fits : (w : Width) (d : Reg) (a : Addr)
+      → i ≡ Inst.Load w d a
+      → Tells fs (within (Operand.Reg record { id = r }) (known 0 (mask_of (width w)) 0))
+
+-- a register that the function has, or a number
+abbrev pub Live : Func → Operand → Type 0
+Live f (Operand.Reg d) = d.id < f.nregs
+Live f (Operand.Imm n) = Unit {0}
+
+-- what narrow_towards reads of a block's end: a branch's test, which is live, and a switch's
+-- register and cases
+abbrev pub TermRead : Func → Term → Type 0
+TermRead f (Term.Jump l) = Unit {0}
+TermRead f (Term.Branch t a b) = All (Live f) (of_test t [])
+TermRead f (Term.Switch r cases o) =
+    (r.id < f.nregs)
+    × (cases.first + cases.len ≤ f.ncases)
+    × (cases.first + cases.len ≤ length f.cases)
+TermRead f (Term.Return v) = Unit {0}
+TermRead f Term.Stuck = Unit {0}
+
+-- What holds always, also where a table is full, so that a reader of the output and the values may
+-- index. The tables hold old data past the counts.
+pub record Readable (out : Func) (v : Values) : Type 0 where
+  pub ok : ValuesOk v
+  pub sized : Sized out
+  pub rows : (i : ℕ) → i < out.ninsts → All (Live out) (inputs (get_or out.insts i Inst.Nop))
+  pub written : (r row : ℕ) → r < out.nregs → writer_at v r ≡ Link.Row row → row < out.ninsts
+  pub runs : (i : ℕ) → i < out.ninsts → InstRuns out (get_or out.insts i Inst.Nop)
+  pub ends : (b : ℕ) → b < out.nblocks → TermRuns out (block_row out b).term
+  pub starts : AreOpen out
+  pub params : Within out.params out.nresults
+
+-- What the output and the values tell: all that a reader of those two may take.
+pub record Knows (fs : List Fact) (sc : ℕ → Bool) (out : Func) (v : Values) : Type 0 where
+  pub regs : (r : ℕ) → Passes (sc r) → r < out.nregs
+  pub speaks : All (Speaks sc) fs
+  pub stable : All Stable fs
+  pub known : (r : ℕ)
+      → Passes (sc r)
+      → Tells fs (within (Operand.Reg record { id = r }) (k_of (known_at v r)))
+  pub written : (r row : ℕ) → Passes (sc r) → writer_at v r ≡ Link.Row row → row < out.ninsts
+  pub defs : (r row : ℕ)
+      → Passes (sc r)
+      → writer_at v r ≡ Link.Row row
+      → Defined fs sc r (get_or out.insts row Inst.Nop)
+
+-- what a load gives fits its width
+abbrev pub RowFits : List Fact → Key → Operand → Type 0
+RowFits fs (Key.Load w a c v) o = Tells fs (within o (known 0 (mask_of (width w)) 0))
+RowFits fs (Key.Pure e) o = Unit {0}
+RowFits fs (Key.Outcome t) o = Unit {0}
+RowFits fs (Key.Divided op s lhs rhs) o = Unit {0}
+RowFits fs (Key.Chosen t y n) o = Unit {0}
+RowFits fs (Key.Lanes op w c a b) o = Unit {0}
+RowFits fs (Key.Moved c a) o = Unit {0}
+
+-- All that the tables tell in block b. Its facts outlast a write to memory: the name of the memory
+-- now is told apart, by the version.
+pub record Told (fs : List Fact) (sc : ℕ → Bool) (out : Func) (v : Values) (t : Table) (d : Dom)
+    (b : Label) : Type 0 where
+  pub knows : Knows fs sc out v
+  pub rows : Rows d t b fs
+  pub spoken : (i : ℕ)
+      → i < t.nentries
+      → DomAbove d (row t i).block b
+      → Speaks sc (fact_of (row t i).key (row t i).value) × Has sc (row t i).value
+  pub logged : (i : ℕ) → i < v.nlog → Passes (sc (log_at v i).reg.id)
+  pub loads : (i : ℕ)
+      → i < t.nentries
+      → DomAbove d (row t i).block b
+      → RowFits fs (row t i).key (row t i).value
+
+-- ---- the walk
+abbrev pub out_of : Walk → Func
+out_of w = w.out.old
+
+abbrev pub tables_of : Walk → Tables
+tables_of w = w.t.old
+
+abbrev pub values_of : Walk → Values
+values_of w = w.t.old.values
+
+abbrev pub table_of : Walk → Table
+table_of w = w.t.old.table
+
+abbrev pub dom_of : Walk → Dom
+dom_of w = w.analyses.now.dom
+
+abbrev pub roles_of : Walk → Roles
+roles_of w = w.roles.old
+
+abbrev pub ToldAt : List Fact → (ℕ → Bool) → Walk → Type 0
+ToldAt fs sc w = Told fs sc (out_of w) (values_of w) (table_of w) (dom_of w) w.block
+
+-- dominates may be asked of the block
+abbrev pub Spanned : Dom → Label → Type 0
+Spanned d b = (b.id < BLOCKS) × (get_or d.first b.id 0 + get_or d.size b.id 0 < 2 ^ 32)
+
+-- a block that the walk reaches: dominates may be asked of it, and loops may be climbed from it
+abbrev pub Placed : Analyses → Label → Type 0
+Placed a l = Spanned a.dom l × InOrder a.graph l.id
+
+-- the home of the register that an operand names
+abbrev pub HomeKnown : Analyses → Values → Operand → Type 0
+HomeKnown a v (Operand.Imm n) = Unit {0}
+HomeKnown a v (Operand.Reg r) = (r.id < REGS) × Placed a (home_at v r.id)
+
+-- the most recent input of the phi with this number
+abbrev pub last_at : List Operand → ℕ → Operand
+last_at last n = get_or last n (Operand.Reg record { id = 0 })
+
+-- the most recent input of each phi is live
+abbrev pub LastLive : Func → Roles → List Operand → Type 0
+LastLive out roles last =
+    (r : ℕ) (b : Label) (h : Reg) (n : ℕ)
+    → r < out.nregs
+    → get_or roles.of r Role.Value ≡ Role.Phi b h n
+    → Live out (last_at last n)
+
+-- the phis among the first k registers have a number for their most recent input
+abbrev pub LastCleared : Roles → List Operand → ℕ → Type 0
+LastCleared roles last k =
+    (r : ℕ) (b : Label) (h : Reg) (n : ℕ)
+    → r < k
+    → get_or roles.of r Role.Value ≡ Role.Phi b h n
+    → last_at last n ≡ Operand.Imm 0
+
+-- What holds always, also where a table is full: what the next read needs in order to index.
+pub record WalkOk (w : Walk) : Type 0 where
+  pub readable : Readable (out_of w) (values_of w)
+  pub source : Sized w.f.now
+  pub table : Tabled (table_of w)
+  pub spans : Spans (dom_of w) (table_of w)
+  pub keys_fit : KeysFit (table_of w)
+  pub analyzed : Analyzed w.analyses.now w.f.now
+  pub block : Placed w.analyses.now w.block
+  pub root : Placed w.analyses.now (record { id = 0 })
+  pub homes : (r : ℕ) → r < (out_of w).nregs → Placed w.analyses.now (home_at (values_of w) r)
+  pub found : (i : ℕ) → i < (table_of w).nentries → Live (out_of w) (row (table_of w) i).value
+  pub roles : length (roles_of w).of ≡ REGS
+  pub version_low : w.version.nth ≤ w.versions
+  pub version-home : Placed w.analyses.now w.version.home
+  pub edges : EdgesSized (tables_of w).edges
+  pub phis : PhisSized (tables_of w).phis
+  pub regs : w.f.now.nregs ≤ (out_of w).nregs
+  pub labels : (out_of w).nblocks ≡ w.f.now.nblocks
+  pub names : (r : ℕ) → r < w.f.now.nregs → (name_at (values_of w) r).id < (out_of w).nregs
+  pub numbers : (r : ℕ) (b : Label) (h : Reg) (n : ℕ)
+      → r < (out_of w).nregs
+      → get_or (roles_of w).of r Role.Value ≡ Role.Phi b h n
+      → n < PHIS
+  pub lasts : LastLive (out_of w) (roles_of w) (tables_of w).phis.last
+
+-- A function grew by rows and registers alone.
+pub record Extended (f f' : Func) : Type 0 where
+  pub rows : f.ninsts ≤ f'.ninsts
+  pub kept : (i : ℕ) → i < f.ninsts → get_or f'.insts i Inst.Nop ≡ get_or f.insts i Inst.Nop
+  pub classes : (r : ℕ) → r < f.nregs → get_or f'.classes r Class.Int ≡ get_or f.classes r Class.Int
+  pub blocks : f'.blocks ≡ f.blocks
+  pub nblocks : f'.nblocks ≡ f.nblocks
+  pub operands : f'.operands ≡ f.operands
+  pub noperands : f'.noperands ≡ f.noperands
+  pub results : f'.results ≡ f.results
+  pub nresults : f'.nresults ≡ f.nresults
+  pub cases : f'.cases ≡ f.cases
+  pub ncases : f'.ncases ≡ f.ncases
+  pub params : f'.params ≡ f.params
+
+-- What no step of a rule touches.
+pub record Fixed (w w' : Walk) : Type 0 where
+  pub source : w'.f ≡ w.f
+  pub analyses : w'.analyses ≡ w.analyses
+  pub stage : w'.stage ≡ w.stage
+  pub block : w'.block ≡ w.block
+  pub version : w'.version ≡ w.version
+  pub versions : w'.versions ≡ w.versions
+  pub out_name : w'.out.new ≡ w.out.new
+  pub roles_name : w'.roles.new ≡ w.roles.new
+  pub t_name : w'.t.new ≡ w.t.new
+  pub phis : (tables_of w').phis ≡ (tables_of w).phis
+  pub edges : (tables_of w').edges ≡ (tables_of w).edges
+  pub threading : (tables_of w').threading ≡ (tables_of w).threading
+  pub depths : (values_of w').log_at_depth ≡ (values_of w).log_at_depth
+
+-- What every step of a rule keeps, full or not. `out_of w'` is whole only where `out_of w` was.
+pub record Stepped (w w' : Walk) : Type 0 where
+  pub fixed : Fixed w w'
+  pub nlog : (values_of w).nlog ≤ (values_of w').nlog
+  pub log : (i : ℕ) → i < (values_of w).nlog → log_at (values_of w') i ≡ log_at (values_of w) i
+  pub entries : (table_of w).nentries ≤ (table_of w').nentries
+  pub kept : (i : ℕ) → i < (table_of w).nentries → row (table_of w') i ≡ row (table_of w) i
+  pub added : (i : ℕ)
+      → (table_of w).nentries ≤ i
+      → i < (table_of w').nentries
+      → (row (table_of w') i).block ≡ w.block
+  pub regs : (out_of w).nregs ≤ (out_of w').nregs
+  pub area : (out_of w').area ≡ (out_of w).area
+  pub names :
+      (out_of w').full ≡ false
+      → (r : ℕ) → r < (out_of w).nregs
+      → name_at (values_of w') r ≡ name_at (values_of w) r
+  pub roles :
+      (out_of w').full ≡ false
+      → (r : ℕ) → r < (out_of w).nregs
+      → get_or (roles_of w').of r Role.Value ≡ get_or (roles_of w).of r Role.Value
+  pub whole : (out_of w').full ≡ false → (out_of w).full ≡ false
+  pub grown : (out_of w').full ≡ false → Extended (out_of w) (out_of w')
+
+-- What the walk needs of its tables alone, before anything is walked.
+pub record TablesOk (t : Tables) : Type 0 where
+  pub values : ValuesOk t.values
+  pub table : TableSized t.table
+  pub edges : EdgesSized t.edges
+  pub phis : PhisSized t.phis
+  pub renamed : t.threading.nrenamed ≡ 0
+  pub saved : t.threading.nsaved ≡ 0
+  pub renamed_rows : length t.threading.renamed ≡ 64
+  pub saved_rows : length t.threading.saved ≡ 64
+  pub copies : length t.threading.list ≡ COPIES
+
+-- What holds of a walk that is about to start, all but what reset makes true.
+pub record Setup (w : Walk) : Type 0 where
+  pub tables : TablesOk (tables_of w)
+  pub out : Sized (out_of w)
+  pub regs : (out_of w).nregs ≡ w.f.now.nregs
+  pub rows : (i : ℕ)
+      → i < (out_of w).ninsts
+      → All (Live (out_of w)) (inputs (get_or (out_of w).insts i Inst.Nop))
+  pub runs :
+      (i : ℕ) → i < (out_of w).ninsts → InstRuns (out_of w) (get_or (out_of w).insts i Inst.Nop)
+  pub ends : (b : ℕ) → b < (out_of w).nblocks → TermRuns (out_of w) (block_row (out_of w) b).term
+  pub starts : AreOpen (out_of w)
+  pub params : Within (out_of w).params (out_of w).nresults
+  pub labels : (out_of w).nblocks ≡ w.f.now.nblocks
+  pub version_low : w.version.nth ≤ w.versions
+  pub version-home : Placed w.analyses.now w.version.home
+  pub numbers : (r : ℕ) (b : Label) (h : Reg) (n : ℕ)
+      → r < (out_of w).nregs
+      → get_or (roles_of w).of r Role.Value ≡ Role.Phi b h n
+      → n < PHIS
+  pub lasts : LastLive (out_of w) (roles_of w) (tables_of w).phis.last
+  pub source : Sized w.f.now
+  pub analyzed : Analyzed w.analyses.now w.f.now
+  pub block : Placed w.analyses.now w.block
+  pub root : Placed w.analyses.now (record { id = 0 })
+  pub roles : length (roles_of w).of ≡ REGS
+
+-- reset: every register of the source knows nothing and has no writer, and no row is left
+pub record Cleared (w w' : Walk) : Type 0 where
+  pub fixed : Fixed w w'
+  pub out : out_of w' ≡ out_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub known : (r : ℕ) → r < w.f.now.nregs → known_at (values_of w') r ≡ any_known
+  pub writer : (r : ℕ) → r < w.f.now.nregs → writer_at (values_of w') r ≡ Link.End
+  pub home : (r : ℕ) → r < w.f.now.nregs → (home_at (values_of w') r).id ≡ 0
+  pub names : (r : ℕ) → r < w.f.now.nregs → (name_at (values_of w') r).id ≡ r
+  pub above : (r : ℕ)
+      → w.f.now.nregs ≤ r
+      → (known_at (values_of w') r ≡ known_at (values_of w) r)
+        × (writer_at (values_of w') r ≡ writer_at (values_of w) r)
+        × (home_at (values_of w') r ≡ home_at (values_of w) r)
+        × (name_at (values_of w') r ≡ name_at (values_of w) r)
+  pub nlog : (values_of w').nlog ≡ 0
+  pub rows : (table_of w').nentries ≡ 0

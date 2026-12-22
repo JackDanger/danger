@@ -1,0 +1,165 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use base::{ItemId, Name};
+use limits::CompilationConfig;
+use mir::GenericArg::Known;
+use mir::ImplConstant::{ConstParameter, Forwarded, InStatic};
+use mir::{
+    BodyBuf, Constant, Declaration, Entry, Function, FunctionRef, Generics, Impl, ImplConstant,
+    IntTy, List, Operand, PackedDeclaration, PackedFunction, Statement, Static, Term, TermBuf, Ty,
+};
+use specializer::{DEFAULT_FUEL, Declared, Defined, Hint, Library, Policy, Session, Shelf};
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+const WIDE: Ty = Ty::Int(IntTy::U128);
+
+type Declarations = Vec<(ItemId, PackedDeclaration)>;
+
+fn id(name: &str) -> ItemId {
+    ItemId::root(name)
+}
+
+fn function(parameter_count: u32, terms: &TermBuf, first: &Statement<'_>) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    body.push(first);
+    body.push(&Statement::Return(Operand::Copy(0)));
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count,
+            terms: terms.as_list(),
+        },
+        parameters: List::empty(),
+        result: Ty::Term(0),
+        variables: List::new(&[Ty::Term(0), Ty::RawPointer]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+/// Returns a constant of `Outer<Inner, 3>`, which has this type.
+fn caller(ty: Ty) -> PackedFunction {
+    let mut terms = TermBuf::new();
+    terms.push(&Term::Type(ty));
+    terms.push(&Term::Impl(id("Inner"), List::empty()));
+    terms.push(&Term::Const(3));
+    terms.push(&Term::Impl(id("Outer"), List::new(&[1, 2])));
+    let callee = FunctionRef::Function(id("reader"), List::new(&[Known(0), Known(3)]));
+    function(0, &terms, &Statement::Call(0, callee, List::empty()))
+}
+
+fn holding(name: &str, ty: Ty, bits: u128, writable: bool) -> (ItemId, PackedDeclaration) {
+    let item = Static {
+        id: id(name),
+        terms: List::empty(),
+        ty,
+        initial: Constant::Scalar(ty, bits),
+        writable,
+    };
+    (id(name), PackedDeclaration::new(&Declaration::Static(item)))
+}
+
+/// It implements the trait of the same name.
+fn implementing(
+    name: &str,
+    parameter_count: u32,
+    constants: &[ImplConstant],
+) -> (ItemId, PackedDeclaration) {
+    let item = Impl {
+        trait_id: id(name),
+        generics: Generics {
+            parameter_count,
+            terms: List::empty(),
+        },
+        parts: List::empty(),
+        constants: List::new(constants),
+        methods: List::empty(),
+    };
+    (id(name), PackedDeclaration::new(&Declaration::Impl(item)))
+}
+
+fn declarations() -> Declarations {
+    let outer = [
+        InStatic(id("FIVE")),
+        Forwarded(0, id("Inner"), 0),
+        ConstParameter(1),
+        InStatic(id("LARGE")),
+        InStatic(id("SIX")),
+    ];
+    vec![
+        holding("FIVE", BYTE, 5, false),
+        holding("SEVEN", BYTE, 7, false),
+        holding("LARGE", WIDE, 1 << 100, false),
+        holding("SIX", BYTE, 6, true),
+        implementing("Inner", 0, &[InStatic(id("SEVEN"))]),
+        implementing("Outer", 2, &outer),
+    ]
+}
+
+fn defined<'a>(name: &'a Name, body: &'a PackedFunction, is_generic: bool) -> Defined<'a> {
+    Defined {
+        name,
+        header: None,
+        body: Some(body),
+        hint: Hint::Unmarked,
+        is_generic,
+    }
+}
+
+/// The number that `main` returns at once, if it does.
+fn folded(index: u32, ty: Ty) -> Option<u64> {
+    let read = Statement::ReadConstant(0, Known(1), id("Outer"), index);
+    let (main, reader) = (caller(ty), function(2, &TermBuf::new(), &read));
+    folded_among(&declarations(), &main, &reader, &Name::new("item"))
+}
+
+fn folded_among<'a>(
+    declarations: &'a [(ItemId, PackedDeclaration)],
+    main: &'a PackedFunction,
+    reader: &'a PackedFunction,
+    name: &'a Name,
+) -> Option<u64> {
+    let mut shelf = Shelf::new();
+    for (own, declaration) in declarations {
+        shelf.declare(*own, Declared { name, declaration });
+    }
+    shelf.define(id("main"), defined(name, main, false));
+    shelf.define(id("reader"), defined(name, reader, true));
+    folded_from(&shelf)
+}
+
+fn folded_from<'s, 'a>(shelf: &'s Shelf<'a>) -> Option<u64> {
+    let library = Library::new(shelf, Vec::new(), CompilationConfig::default());
+    folded_in(&library)
+}
+
+fn folded_in<'a>(library: &'a Library<'a, 'a>) -> Option<u64> {
+    let mut session = Session::new(id("app"), library, Policy::new(DEFAULT_FUEL));
+    let Ok(mut written) = session.function(id("main")) else {
+        return None;
+    };
+    returned(&written.pack())
+}
+
+fn returned(function: &PackedFunction) -> Option<u64> {
+    match function.get().body.next()? {
+        Statement::Return(Operand::Constant(_, bits)) => Some(bits),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_scalar_needs_no_call() {
+    assert_eq!(folded(0, BYTE), Some(5));
+    assert_eq!(folded(1, BYTE), Some(7));
+    assert_eq!(folded(2, Ty::Usize), Some(3));
+}
+
+#[test]
+fn any_other_constant_is_still_read() {
+    assert_eq!(folded(0, Ty::Bool), None);
+    assert_eq!(folded(3, WIDE), None);
+    assert_eq!(folded(4, BYTE), None);
+    assert_eq!(folded(5, BYTE), None);
+}

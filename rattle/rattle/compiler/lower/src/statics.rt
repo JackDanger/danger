@@ -1,0 +1,751 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lowers a static, whose body has to be literals, constructors and addresses with no control flow.
+
+ghost { from Rattle.body.specs.Syntax use statements };
+ghost { from Rattle.lower.specs.Internal.Scene use Scene, typed };
+ghost {
+  from Rattle.lower.specs.Internal.Statics.Evaluating use
+    Declines, Folds, HoldsJust, Sees, first_of as first_of_, length_said
+};
+ghost { from Rattle.lower.specs.Internal.Statics.Folding use KnowsBody };
+ghost {
+  from Rattle.lower.specs.Internal.Statics.Folds use ArePast, IsClosed, IsClosedTerm, IsPast
+};
+ghost { from Rattle.lower.types use statics-Length as Length };
+ghost { from Rattle.mir.specs.Constants use constant_of, constants_of };
+ghost { from Rattle.mir.specs.Meaning use term_of, ty_of };
+ghost { from Rattle.mir.specs.Parts use without_fields };
+ghost { from RattleLanguage.Syntax use Constant as Value };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, IfOk, OnErr };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use replicate };
+ghost { from std.List use map };
+ghost { from std.Option use none, some };
+
+use crate::checked::{exchange, put};
+use crate::constants::without_parameters;
+use crate::erasure::Erasure;
+use crate::{Context, Error, Lowered};
+use base::ItemId;
+use body::{
+    Body, Callee, CalleeId, Home, Operand, Place, Ranged, Rvalue, Statement, Step, Variable,
+};
+use mir::{Constant, ConstantBuf, Declaration, Generics, List, Static, Term, TermBuf, TermIndex};
+use types::{Head, ItemKind, LangItem, Ty};
+
+impl<'a> Context<'a> {
+    ghost { from Rattle.lower.specs.Internal.Erasures.Erasing use known_by };
+    ghost { from Rattle.lower.specs.Internal.Statics.Evaluating use library_of };
+    ghost { from Rattle.lower.specs.Internal.Ready use AdmitsFunction };
+    ghost { from Rattle.lower.specs.Items use Declares };
+    ghost { from Rattle.lower.specs.Lowers use OnlyGrows };
+    ghost { from Rattle.lower.specs.Statics use DeclaresStatic, RefusesStatic };
+    ghost { from RattleLemmas.Results use OnOk };
+
+    pub(crate) fn static_item_in(
+        &self,
+        id: ItemId,
+        initializer: Ranged<'_>,
+        writable: bool,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires { AdmitsFunction self.now initializer.function.now }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures declares {
+            OnOk result (
+              DeclaresStatic
+                (known_by self.now)
+                initializer.function.now id writable out.old out.new)
+        }
+        ensures refuses {
+            IfErr result λ error.
+              Declares out.old out.new []
+              × RefusesStatic (known_by self.now) initializer.function.now error
+        }
+    {
+        let mut erasure = Erasure::empty();
+        erasure.fill_for(self, initializer.function())?;
+        let terms = without_parameters(&erasure.generics());
+        let most = self.items.limits().max_copied_static_bytes;
+        let result = initial_value(initializer, &erasure, &terms, self.constructors(), most)?;
+        let initial = only(&result)?;
+        if names_parameter(&erasure.generics(), &initial) {
+            return Err(Error::GenericStatic);
+        }
+        let ty = erasure.ty(initializer.result());
+        out.declare(
+            id,
+            &Declaration::Static(Static {
+                id,
+                terms: terms.as_list(),
+                ty,
+                initial,
+                writable,
+            }),
+        );
+        Ok(())
+    }
+
+    /// MIR starts a thread local at zero, so that has to be its written value. An enum is refused,
+    /// since its layout decides which variant is zero.
+    pub(crate) fn check_zeros_in(&self, initializer: Ranged<'_>) -> Result<(), Error>
+        requires { AdmitsFunction self.now initializer.function.now }
+    {
+        let mut erasure = Erasure::empty();
+        erasure.fill_for(self, initializer.function())?;
+        let terms = without_parameters(&erasure.generics());
+        let most = self.items.limits().max_copied_static_bytes;
+        let result = initial_value(initializer, &erasure, &terms, self.constructors(), most)?;
+        if is_zero(&only(&result)?) && !self.has_enum(initializer) {
+            Ok(())
+        } else {
+            Err(Error::NotZero)
+        }
+    }
+
+    fn constructors(&self) -> Constructors
+        ensures { result ≡ library_of (known_by self.now) }
+    {
+        Constructors {
+            from_sized: self.items.lang(LangItem::FromSized),
+            ref_dyn: self.items.lang(LangItem::RefDyn),
+            mut_dyn: self.items.lang(LangItem::MutDyn),
+            extern_fn: self.items.lang(LangItem::ExternFnNew),
+        }
+    }
+
+    fn has_enum(&self, function: Ranged<'_>) -> bool {
+        for index in 0..function.variable_count() {
+            let ty = function.declaration(Variable::from_index(index)).ty;
+            if let Head::Named(id) = function.table().head_at(ty)
+                && let Some(item) = self.find(id)
+                && let ItemKind::Type(definition) = item.kind()
+                && definition.is_enum()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_zero(constant: &Constant<'_>) -> bool {
+    for part in constant.parts() {
+        if !matches!(
+            part,
+            Constant::Scalar(_, 0) | Constant::Aggregate(..) | Constant::Repeat(..)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// One static serves all generic arguments.
+fn names_parameter(generics: &Generics<'_>, initial: &Constant<'_>) -> bool
+    ensures closed {
+        let count = generics.now.parameter_count in
+        result ≡ false
+        → All (IsClosedTerm count) (map term_of generics.now.terms)
+          × IsClosed count (constant_of initial.now)
+    }
+    ensures names { IsTrue result → 0 < generics.now.parameter_count }
+{
+    let count = generics.parameter_count;
+    for term in generics.terms.clone() {
+        if term_names_below(count, &term) {
+            return true;
+        }
+    }
+    for part in initial.parts() {
+        if part_names_below(count, &part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn term_names_below(count: TermIndex, term: &Term<'_>) -> bool
+    ensures closed { result ≡ false → IsClosedTerm count (term_of term.now) }
+    ensures names { IsTrue result → 0 < count }
+{
+    match term {
+        Term::Type(ty) | Term::FixedArray(ty, _) | Term::FixedSimd(ty, _) | Term::MaybeUninit(ty) =>
+            is_below(count, *ty),
+        Term::Named(_, indices) | Term::Impl(_, indices) => any_below(count, indices),
+        Term::Const(_) => false,
+        Term::Array(first, second) | Term::Simd(first, second) => *first < count || *second < count,
+        Term::Part(witness, _) => *witness < count,
+        Term::Apply(witness, indices) => *witness < count || any_below(count, indices),
+    }
+}
+
+/// Leaves out its fields.
+fn part_names_below(count: TermIndex, part: &Constant<'_>) -> bool
+    ensures closed { result ≡ false → IsClosed count (without_fields (constant_of part.now)) }
+    ensures names { IsTrue result → 0 < count }
+{
+    match part {
+        Constant::Scalar(ty, _) | Constant::Aggregate(ty, ..) | Constant::Repeat(ty, ..) => {
+            is_below(count, *ty)
+        }
+        Constant::Function(_, indices) => any_below(count, indices),
+        Constant::Table(witness) => *witness < count,
+        Constant::Static(..) => false,
+    }
+}
+
+fn is_below(count: TermIndex, ty: mir::Ty) -> bool
+    ensures closed { result ≡ false → IsPast count (ty_of ty) }
+    ensures names { IsTrue result → 0 < count }
+{
+    matches!(ty, mir::Ty::Term(index) if index < count)
+}
+
+fn any_below(count: TermIndex, indices: &List<'_, TermIndex>) -> bool
+    ensures closed { result ≡ false → ArePast count indices.now }
+    ensures names { IsTrue result → 0 < count }
+{
+    for index in indices.clone() {
+        if index < count {
+            return true;
+        }
+    }
+    false
+}
+
+fn initial_value(
+    function: Ranged<'_>,
+    erasure: &Erasure,
+    terms: &TermBuf,
+    constructors: Constructors,
+    most_copied: usize,
+) -> Result<ConstantBuf, Error>
+    requires { KnowsBody erasure.now function.function.now }
+    ensures folds {
+        IfOk result λ buffer. (s : Scene)
+          → Sees s function.function.now erasure.now constructors
+              (map length_said (map term_of terms.now))
+          → (it : Value) × HoldsJust buffer it
+            × Folds s (replicate (length (typed s).variables) none) (statements (typed s).body) it
+    }
+    ensures declines { IfErr result Declines }
+{
+    let mut values = Vec::new();
+    for _ in 0..function.variable_count() {
+        values.push(ConstantBuf::new());
+    }
+
+    let mut evaluator = Evaluator {
+        function,
+        erasure,
+        constructors,
+        lengths: lengths_in(terms),
+        values,
+        bytes_left: most_copied,
+    };
+    evaluator.run(function.body())?.ok_or(Error::NotConstant)
+}
+
+#[derive(Clone, Copy)]
+enum Length {
+    Unknown,
+    Number(u64),
+    /// Of an array, by this term.
+    Term(TermIndex),
+}
+
+fn lengths_in(terms: &TermBuf) -> Vec<Length>
+    ensures { result ≡ map length_said (map term_of terms.now) }
+{
+    let mut lengths = Vec::new();
+    for term in terms.as_list() {
+        lengths.push(match term {
+            Term::Const(number) => Length::Number(number),
+            Term::Array(_, length) => Length::Term(length),
+            _ => Length::Unknown,
+        });
+    }
+    lengths
+}
+
+/// The library's calls that only put their operands together.
+#[derive(Clone, Copy)]
+struct Constructors {
+    /// Only into one of the next two, since a crate may have its own impl for a `Box<dyn Trait>`.
+    from_sized: Option<ItemId>,
+    ref_dyn: Option<ItemId>,
+    mut_dyn: Option<ItemId>,
+    extern_fn: Option<ItemId>,
+}
+
+#[derive(Drop)]
+struct Evaluator<'f, 'e> {
+    function: Ranged<'f>,
+    erasure: &'e Erasure,
+    constructors: Constructors,
+    /// What each term says of a length.
+    lengths: Vec<Length>,
+    /// For each variable, one constant or none.
+    values: Vec<ConstantBuf>,
+    /// How much more it may copy.
+    bytes_left: usize,
+}
+
+impl<'f, 'e> Evaluator<'f, 'e> {
+    ghost { from Rattle.body.specs.Ranges use HasCallee, HasPlace, HasVariable, points_of };
+    ghost {
+      from Rattle.lower.specs.Internal.Statics.Folding use
+        GoesOn, HasAtMostOne, IsFolding, KnowsCallee, KnowsOperand, KnowsValue, folded
+    };
+    ghost { from Rattle.lower.specs.Internal.Ready use KnowsTerm, KnowsType };
+    ghost { from Rattle.body.specs.Meaning use callee_at, numbers, place_of, rvalue_of };
+    ghost { from Rattle.body.specs.Storage use stored };
+    ghost { from Rattle.body.specs.Syntax use reborrow, to_pointer };
+    ghost { use Rattle.body.specs.Syntax as Typed };
+    ghost {
+      from Rattle.lower.specs.Internal.Statics.Evaluating use
+        AddsCopy, AddsHeld, AddsOne, AddsOperand, AddsOperands, Assigns, Computes, Evaluates, Gives,
+        IsIdle, Repeats, Seen, held_in, operand, statements_between, terms, value_at, value_of
+    };
+    ghost {
+      from Rattle.lower.specs.Internal.Statics.Folds use HasLength, IsNumber, emptied, held_by
+    };
+    ghost { from Rattle.body.specs.Erasure use erase, term_index };
+    ghost { from Rattle.lower.specs.Internal.Scene use lang, number, place as place_in, tables };
+    ghost { from Rattle.lower.specs.Statics use IsConstructor, IsDynReference, constructors_of };
+    ghost { from Rattle.lower.types use statics-Length as Length };
+    ghost { from RattleLemmas.Options use IfSome };
+    ghost { from RattleLemmas.Results use OnOk };
+    ghost { from native.List use get_elem? as slice_get };
+    ghost { from Rattle.types.types use table-Ty as types_Ty_ };
+
+    /// Gives what the body returns, if it does.
+    fn run(&mut self, body: Body) -> Result<Option<ConstantBuf>, Error>
+        requires folding { IsFolding self.old }
+        requires inside { body.field-0.end ≤ points_of (folded self.old) }
+        ensures folds {
+            IfOk result λ found. IfSome found λ buffer.
+              Computes self.old buffer
+                λ s. Folds s (held_in self.old) (statements_between s body.field-0.start body.field-0.end)
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let function = self.function;
+        let mut point = body.start();
+        while point.index() < body.end().index() {
+            match *function.statement(point) {
+                Statement::Assign(variable, rvalue) => self.assign(variable, rvalue)?,
+                Statement::Write(place, value) => {
+                    self.assign(self.whole(place)?, Rvalue::Operand(value))?
+                }
+                Statement::Return(value) => {
+                    return Ok(Some(self.evaluate(function.result(), Rvalue::Operand(value))?));
+                }
+                Statement::Scope(variables, inside) => {
+                    self.start_empty(function.variables(variables));
+                    // What follows the scope starts where its body ends.
+                    point = inside.start();
+                    continue;
+                }
+                Statement::Call(variable, callee, operands)
+                    if self.is_constructor(callee, variable) => {
+                    self.assign(variable, Rvalue::Construct(0, operands))?
+                }
+                Statement::Note(_) => {}
+                Statement::Drop(place, _) if self.has_no_effect(place) => {}
+                _ => return Err(Error::NotConstant),
+            }
+            point = function.end_of(point);
+        }
+        Ok(None)
+    }
+
+    fn start_empty(&mut self, variables: &[Variable])
+        requires folding { IsFolding self.old }
+        requires has { All (HasVariable (folded self.old)) variables.now }
+        ensures goes_on { GoesOn self.old self.new }
+        ensures empties { held_in self.new ≡ emptied (held_in self.old) (numbers variables.now) }
+    {
+        for variable in variables {
+            put(
+                &mut self.values,
+                variable.index() as usize,
+                ConstantBuf::new(),
+            );
+        }
+    }
+
+    /// Whether dropping the place does nothing.
+    fn has_no_effect(&self, place: Place) -> bool
+        requires folding { IsFolding self.now }
+        requires has { HasPlace (folded self.now) place }
+        ensures { IsTrue result → Seen self.now λ s. IsIdle s (held_in self.now) place }
+    {
+        let places = self.function.places();
+        places.flag(place).is_some() && self.value_of(places.root(place)).is_err()
+    }
+
+    fn assign(&mut self, variable: Variable, rvalue: Rvalue) -> Result<(), Error>
+        requires folding { IsFolding self.old }
+        requires has { HasVariable (folded self.old) variable }
+        requires value { KnowsValue self.old.erasure.now (folded self.old) rvalue }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures assigns {
+            OnOk result (
+              Seen self.old λ s.
+                Assigns s
+                  (held_in self.old)
+                  variable.field-0
+                  (rvalue_of (number s) (tables s) variable rvalue)
+                  (held_in self.new))
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let value = self.evaluate(self.function.declaration(variable).ty, rvalue)?;
+        put(&mut self.values, variable.index() as usize, value);
+        Ok(())
+    }
+
+    fn evaluate(&mut self, ty: Ty, rvalue: Rvalue) -> Result<ConstantBuf, Error>
+        requires folding { IsFolding self.old }
+        requires ty { KnowsType self.old.erasure.now ty }
+        requires value { KnowsValue self.old.erasure.now (folded self.old) rvalue }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures short { IfOk result HasAtMostOne }
+        ensures evaluates {
+            IfOk result λ buffer. Computes self.old buffer λ s it.
+              Evaluates s
+                (held_in self.old)
+                (number s ty)
+                (value_at s ty rvalue)
+                it
+                (held_in self.new)
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let (mut result, mut fields) = (ConstantBuf::new(), ConstantBuf::new());
+        match rvalue {
+            Rvalue::Operand(value) => self.add_operand(value, &mut result)?,
+            Rvalue::Read(place) => self.copy_value(self.whole(place)?, &mut result)?,
+            Rvalue::Take(place) => self.move_value(self.whole(place)?, &mut result)?,
+            Rvalue::WideConstant(bits) => {
+                result.push(&Constant::Scalar(self.erasure.ty(ty), bits.get()))
+            }
+            Rvalue::Cast(Operand::Constant(_, address))
+                if matches!(self.erasure.ty(ty), mir::Ty::RawPointer) => {
+                result.push(&Constant::Scalar(mir::Ty::RawPointer, address as u128))
+            }
+            Rvalue::ToTable(witness, _) => {
+                result.push(&Constant::Table(self.erasure.term(witness)))
+            }
+            Rvalue::ToPointer(callee) => return self.function_pointer(callee),
+            Rvalue::Reborrow(place) => return self.reborrow(ty, place),
+            Rvalue::Borrow(_, place) => match self.function.places().split(place) {
+                Some((reference, Step::Deref)) => result.push(&self.value_of(self.whole(
+                    reference,
+                )?)?),
+                _ => return Err(Error::NotConstant),
+            },
+            Rvalue::BorrowStatic(id) => result.push(&Constant::Static(id, 0)),
+            Rvalue::Construct(variant, operands) => {
+                self.add_operands(self.function.operands(operands), &mut fields)?;
+                result.push_aggregate(self.erasure.ty(ty), variant, &mut fields);
+            }
+            Rvalue::ToSlice(start, length) if let Some(count) = self.number_in(length) => {
+                fields.push(&self.operand(start)?);
+                fields.push(&Constant::Scalar(mir::Ty::Usize, count as u128));
+                result.push_aggregate(self.erasure.ty(ty), 0, &mut fields);
+            }
+            Rvalue::Repeat(value, _) => return self.repeat(ty, value),
+            _ => return Err(Error::NotConstant),
+        }
+        Ok(result)
+    }
+
+    fn repeat(&mut self, ty: Ty, value: Operand) -> Result<ConstantBuf, Error>
+        requires folding { IsFolding self.old }
+        requires ty { KnowsType self.old.erasure.now ty }
+        requires known { KnowsOperand self.old.erasure.now (folded self.old) value }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures short { IfOk result HasAtMostOne }
+        ensures repeats {
+            IfOk result λ buffer. Computes self.old buffer λ s it.
+              Repeats s (held_in self.old) (number s ty) (operand s value) it (held_in self.new)
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let Some(count) = self.array_length(ty) else {
+            return Err(Error::NotConstant);
+        };
+
+        let (mut result, mut element) = (ConstantBuf::new(), ConstantBuf::new());
+        if count == 0 {
+            result.push_aggregate(self.erasure.ty(ty), 0, &mut element);
+            return Ok(result);
+        }
+        self.add_operand(value, &mut element)?;
+        result.push_repeat(self.erasure.ty(ty), count, &mut element);
+        Ok(result)
+    }
+
+    /// The two words of a lender that is in a local, at the borrower's type.
+    fn reborrow(&self, ty: Ty, place: Place) -> Result<ConstantBuf, Error>
+        requires folding { IsFolding self.now }
+        requires ty { KnowsType self.now.erasure.now ty }
+        requires has { HasPlace (folded self.now) place }
+        ensures short { IfOk result HasAtMostOne }
+        ensures gives {
+            IfOk result λ buffer.
+              Computes self.now buffer
+                λ s. Gives s (held_in self.now) (number s ty) (reborrow (place_in s place))
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let lender = self.whole(place)?;
+        let Constant::Aggregate(_, 0, mut words) = self.value_of(lender)? else {
+            return Err(Error::NotConstant);
+        };
+        let (Some(first), Some(second), None) = (words.next(), words.next(), words.next()) else {
+            return Err(Error::NotConstant);
+        };
+        if !matches!(self.function.declaration(lender).home, Home::InLocal) {
+            return Err(Error::NotConstant);
+        }
+
+        let (mut result, mut fields) = (ConstantBuf::new(), ConstantBuf::new());
+        fields.push(&first);
+        fields.push(&second);
+        result.push_aggregate(self.erasure.ty(ty), 0, &mut fields);
+        Ok(result)
+    }
+
+    fn number(&self, term: TermIndex) -> Option<u64>
+        ensures {
+            IfSome result λ n. slice_get self.now.lengths term ≡ Some (Length.Number n)
+        }
+    {
+        match *self.lengths.get(term as usize)? {
+            Length::Number(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    fn number_in(&self, length: Ty) -> Option<u64>
+        requires { KnowsTerm self.now.erasure.now length }
+        ensures {
+            IfSome result λ n.
+              Seen self.now
+                λ s. IsNumber (terms s) (term_index (lang s) (typed s).table (number s length)) n
+        }
+    {
+        self.number(self.erasure.term(length))
+    }
+
+    /// MIR counts an array's elements by its type.
+    fn array_length(&self, ty: Ty) -> Option<u64>
+        requires { KnowsType self.now.erasure.now ty }
+        ensures {
+            IfSome result λ count.
+              Seen self.now
+                λ s. HasLength (terms s) (erase (lang s) (typed s).table (number s ty)) count
+        }
+    {
+        let mir::Ty::Term(array) = self.erasure.ty(ty) else {
+            return None;
+        };
+        self.number(self.counted_by(array)?)
+    }
+
+    fn counted_by(&self, array: TermIndex) -> Option<TermIndex>
+        ensures {
+            IfSome result λ it. slice_get self.now.lengths array ≡ Some (Length.Term it)
+        }
+    {
+        match *self.lengths.get(array as usize)? {
+            Length::Term(length) => Some(length),
+            _ => None,
+        }
+    }
+
+    fn is_constructor(&self, callee: CalleeId, to: Variable) -> bool
+        requires callee { HasCallee (folded self.now) callee }
+        requires to { HasVariable (folded self.now) to }
+        ensures {
+            IsTrue result
+            → Seen self.now λ s.
+              IsConstructor
+                (lang s)
+                (constructors_of s.known)
+                (typed s)
+                to.field-0
+                (callee_at (number s) (tables s) callee)
+        }
+    {
+        match self.function.callee(callee) {
+            Callee::Method { trait_id, .. } => {
+                self.constructors.from_sized == Some(trait_id) && self.is_dyn_reference(to)
+            }
+            Callee::Function(id, _) => self.constructors.extern_fn == Some(id),
+            _ => false,
+        }
+    }
+
+    fn is_dyn_reference(&self, variable: Variable) -> bool
+        requires { HasVariable (folded self.now) variable }
+        ensures {
+            IsTrue result
+            → Seen self.now
+                λ s. IsDynReference (lang s) (constructors_of s.known) (typed s) variable.field-0
+        }
+    {
+        let ty = self.function.declaration(variable).ty;
+        let Head::Named(id) = self.function.table().head_at(ty) else {
+            return false;
+        };
+        self.constructors.ref_dyn == Some(id) || self.constructors.mut_dyn == Some(id)
+    }
+
+    fn function_pointer(&self, callee: CalleeId) -> Result<ConstantBuf, Error>
+        requires { KnowsCallee self.now.erasure.now (folded self.now) callee }
+        ensures short { IfOk result HasAtMostOne }
+        ensures gives {
+            IfOk result λ buffer. Computes self.now buffer λ s it. (ty : ℕ)
+              → Gives s
+                  (held_in self.now)
+                  ty
+                  (to_pointer (callee_at (number s) (tables s) callee))
+                  it
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let Callee::Function(id, arguments) = self.function.callee(callee) else {
+            return Err(Error::NotConstant);
+        };
+
+        let mut terms = Vec::new();
+        for &ty in self.function.terms(arguments) {
+            if !self.erasure.is_marker(ty) {
+                terms.push(self.erasure.term(ty));
+            }
+        }
+
+        let mut pointer = ConstantBuf::new();
+        pointer.push(&Constant::Function(id, List::new(&terms)));
+        Ok(pointer)
+    }
+
+    fn add_operands(&mut self, values: &[Operand], out: &mut ConstantBuf) -> Result<(), Error>
+        requires folding { IsFolding self.old }
+        requires known { All (KnowsOperand self.old.erasure.now (folded self.old)) values.now }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures adds { OnOk result (AddsOperands self.old self.new values.now out.old out.new) }
+        ensures declines { IfErr result Declines }
+    {
+        for &value in values {
+            self.add_operand(value, out)?;
+        }
+        Ok(())
+    }
+
+    fn add_operand(&mut self, value: Operand, out: &mut ConstantBuf) -> Result<(), Error>
+        requires folding { IsFolding self.old }
+        requires known { KnowsOperand self.old.erasure.now (folded self.old) value }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures adds { OnOk result (AddsOperand self.old self.new value out.old out.new) }
+        ensures one { OnOk result (AddsOne out.old out.new) }
+        ensures declines { IfErr result Declines }
+    {
+        match value {
+            Operand::Move(variable) => self.move_value(variable, out),
+            Operand::Copy(variable) => self.copy_value(variable, out),
+            Operand::Constant(..) => Ok(out.push(&self.operand(value)?)),
+        }
+    }
+
+    /// Only copies can make the value outgrow its source.
+    fn copy_value(&mut self, variable: Variable, out: &mut ConstantBuf) -> Result<(), Error>
+        requires folding { IsFolding self.old }
+        requires has { HasVariable (folded self.old) variable }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures adds { OnOk result (AddsCopy self.old self.new variable.field-0 out.old out.new) }
+        ensures declines { IfErr result Declines }
+    {
+        let more = self.values[variable.index() as usize].byte_len();
+        if more > self.bytes_left {
+            return Err(Error::StaticTooLarge);
+        }
+        self.bytes_left -= more;
+        out.push(&self.value_of(variable)?);
+        Ok(())
+    }
+
+    fn move_value(&mut self, variable: Variable, out: &mut ConstantBuf) -> Result<(), Error>
+        requires folding { IsFolding self.old }
+        requires has { HasVariable (folded self.old) variable }
+        ensures goes_on { OnOk result (GoesOn self.old self.new) }
+        ensures adds { OnOk result (AddsHeld self.old self.new variable.field-0 out.old out.new) }
+        ensures declines { IfErr result Declines }
+    {
+        self.value_of(variable)?;
+        let index = variable.index() as usize;
+        out.append(&mut exchange(&mut self.values, index, ConstantBuf::new()));
+        Ok(())
+    }
+
+    fn operand(&self, value: Operand) -> Result<Constant<'_>, Error>
+        requires folding { IsFolding self.now }
+        requires known { KnowsOperand self.now.erasure.now (folded self.now) value }
+        ensures value {
+            IfOk result λ it.
+              Seen self.now
+                λ s. value_of s (held_in self.now) (operand s value) ≡ some (constant_of it)
+        }
+        ensures declines { IfErr result Declines }
+    {
+        match value {
+            Operand::Copy(variable) | Operand::Move(variable) => self.value_of(variable),
+            Operand::Constant(ty, bits) => Ok(Constant::Scalar(self.erasure.ty(ty), bits as u128)),
+        }
+    }
+
+    fn value_of(&self, variable: Variable) -> Result<Constant<'_>, Error>
+        requires folding { IsFolding self.now }
+        requires has { HasVariable (folded self.now) variable }
+        ensures value {
+            IfOk result λ it. held_by (held_in self.now) variable.field-0 ≡ some (constant_of it)
+        }
+        ensures empty { OnErr result (held_by (held_in self.now) variable.field-0 ≡ none) }
+        ensures declines { IfErr result Declines }
+    {
+        only(&self.values[variable.index() as usize])
+    }
+
+    fn whole(&self, place: Place) -> Result<Variable, Error>
+        requires { HasPlace (folded self.now) place }
+        ensures has { IfOk result (HasVariable (folded self.now)) }
+        ensures value {
+            IfOk result λ x. (numbering : types_Ty_ → ℕ)
+              → place_of numbering (stored (folded self.now).tables) place ≡ Typed.variable x.field-0
+        }
+        ensures declines { IfErr result Declines }
+    {
+        let places = self.function.places();
+        if places.split(place).is_none() {
+            Ok(places.root(place))
+        } else {
+            Err(Error::NotConstant)
+        }
+    }
+}
+
+fn only(buffer: &ConstantBuf) -> Result<Constant<'_>, Error>
+    ensures value { IfOk result λ it. first_of_ (constants_of buffer.now) ≡ some (constant_of it) }
+    ensures empty { OnErr result (first_of_ (constants_of buffer.now) ≡ none) }
+    ensures declines { IfErr result Declines }
+{
+    buffer.as_constants().next().ok_or(Error::NotConstant)
+}

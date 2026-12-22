@@ -1,0 +1,720 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A source thread catches up with the target's thread, by taking the steps that the target leaves out.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Invocation, Op, abort, call, for_frame, for_tables, on_memory,
+    reserve
+from RattleDenotation.Program use tree_for
+from RattleInstances.Program use
+    IsAmong, Program, bare, enter, instead_of, or_instance, own_tree, picked
+from RattleInstances.Proofs.Program use either_picked
+from RattleInstances.Thread use chooses, returns
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, store
+from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Byte, Callee, Pointer, Value
+from RattleMachine.Thread use Caller, Thread, at_node, new_thread
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Proofs.Declaring use ProgramSetting, for_calls
+from RattleMirOptimizer.Proofs.Discipline.Functions use balanced_entry
+from RattleMirOptimizer.Proofs.Discipline.Trees use
+    NeatRoot, neat_child, neat_fault, neat_pure, neat_root
+from RattleMirOptimizer.Proofs.Hiding.Confined use CallsAreConfined
+from RattleMirOptimizer.Proofs.Hiding.Known use call_within, operation_within, value_within
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    CallHides, Carries, EntersHiding, Grows, Held, IsWithin, Keeps, Known, KnowsCall, KnowsValue,
+    ProgramHides, Recalls, Relation, SameKnown, Secrets, Stored, both_abort, both_act, both_call,
+    both_choose, both_free, both_hide, both_load, both_return, both_store, both_write, fresh,
+    knowing, no_secrets, read_private, repeats_for_call, replaced, replacement, source_acts,
+    source_calls, source_chooses, source_faults, source_frees, source_loads, source_reloads,
+    source_stores, source_stores_nothing, source_takes, source_writes
+from RattleMirOptimizer.Proofs.Programs.Aborting use is_reserving
+from RattleMirOptimizer.Proofs.Programs.Leading use Balanced, Moody, running_in, then-pure
+from RattleMirOptimizer.Proofs.Programs.Moods use
+    Decides, instance_call, moody_after, moody_choice, rests_after
+from RattleMirOptimizer.Proofs.Programs.Threads use
+    Aligned, At, Following, Inside, IsEntering, Leads, Openly, Part, Parts, Secretly, Settled,
+    Share, Stacked, Tracks, arrived, at_bottom, at_its_frame, at_its_pick, at_source, beside_block,
+    both_at, both_knowing, both_return_to, both_with_block, calls_its_own, exactly, faulting,
+    following, freeing, grows_part, in_inlined, in_shared, in_storage, inside, inside_child,
+    inside_pure, loading, never_arrives, none_in_part, optionally, part_itself, part_knowing,
+    part_of_part, reloading, silently, source_is_doomed, source_picks, stacked_after, still_apart,
+    storing, storing_nothing, target_builds, target_picks, to_its_fault, tracking, tracks_more,
+    unknown_in_part, with_block
+from RattleMirOptimizer.Proofs.Refinement use then
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root, callee_of
+from RattleTrees.Node use Choice, choose, fault, op, ret, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-bind, root-node
+from RattleTrees.Tree use pure, root, ◌>>=◌
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (now all : Secrets) where
+  carried_part : (more : Known) (change : Option (Option Stored))
+      → Carries now.known.stored all.known
+      → Carries (replaced change all.known.stored) more
+      → Carries (replaced change now.known.stored) more
+  carried_part _ none carried kept it p = kept it (carried it p)
+  carried_part _ (some _) _ kept it p = kept it p
+
+  recalled_by : (pointer : Pointer) (size : ℕ) (contents : ℕ → Byte)
+      → Carries now.known.stored all.known
+      → Recalls now.known.stored pointer size contents
+      → Recalls all.known.stored pointer size contents
+  recalled_by _ _ _ _ (inl empty) = inl empty
+  recalled_by _ _ _ carried (inr (it, p, same, inside, found)) =
+      inr (it, carried it p, same, inside, found)
+
+mod _ (setting : ProgramSetting) (Excused : Type 0) (target : Program)
+    (is_tame : IsTame setting.source.foreign)
+    (confined : CallsAreConfined (own_tree setting.source)) where
+  -- Both threads have just called.
+  abbrev Entered : (all : Secrets) (tc sc : List Caller) → Type 1
+  Entered all tc sc = Stacked setting Excused all true 0 tc sc pure
+
+  at_entry : {all : Secrets} {tc sc : List Caller} (new old : Invocation)
+      → EntersHiding (for_calls setting) new old (own_tree target new) (own_tree setting.source old)
+      → KnowsCall all.known new × KnowsCall all.known old
+      → Moody Excused (root (own_tree target new))
+        ⊎ ((own_tree target new ≡ own_tree setting.source old) × Unit {1})
+      → Entered all tc sc
+      → Tracks setting Excused all
+          (running_in (own_tree target new) tc)
+          (running_in (own_tree setting.source old) sc)
+  at_entry {all} {tc} {sc} _ old (inr (it, callee)) knows (inl moody) stack =
+      let framed =
+        λ (code : Code Value). root-node {E = Op ⊕ Call} (op (inl (reserve for_frame)) λ _. code) in
+      let built = root-node {E = Op ⊕ Call} (op (inl (reserve for_tables)) λ _. it.rest) in
+      let target_root = ap root it.target_is ∙ framed _ in
+      let source_root = ap root it.source_is ∙ framed it.own in
+      let neat =
+        subst (NeatRoot true 0 false) source_root
+          (balanced_entry (bare setting.source) is_tame old) in
+      coe 1 0
+        (i. Tracks setting Excused all (at_node (target_root i) tc) (at_node (source_root i) sc))
+        (target_builds built (
+          tracking {now = no_secrets all.known} (following (callee all.known knows))
+            (moody_after Excused (inl (reserve for_tables)) _
+              (subst (Moody Excused) built (
+                moody_after Excused (inl (reserve for_frame)) _
+                  (subst (Moody Excused) target_root moody) tt))
+              tt)
+            (record {
+              known = λ _ p. p;
+              own = λ _ contents never. absurd (none-ne-some contents never);
+            },
+              part_itself all, λ _ x _ never _. none-ne-some x never, λ _ p. p)
+            (at_source (root it.own) (then-pure it.own)
+              (neat.now.0, neat_child neat (neat.now.2 tt))
+              (stacked_after (reserve for_frame) false neat.now.0 stack neat.now.1))))
+  at_entry {all} _ old (inl callee) knows (inl moody) stack =
+      tracking {now = no_secrets all.known} (following (callee all.known knows)) moody
+        (record {
+          known = λ _ p. p;
+          own = λ _ contents never. absurd (none-ne-some contents never);
+        },
+          part_itself all, λ _ x _ never _. none-ne-some x never, λ _ p. p)
+        (at_source (root (own_tree setting.source old)) (then-pure (own_tree setting.source old))
+          (false, balanced_entry (bare setting.source) is_tame old) stack)
+  at_entry {all} {tc} {sc} _ old _ knows (inr (same, _)) stack =
+      subst
+        (λ it.
+          Tracks setting Excused all (running_in it tc)
+            (running_in (own_tree setting.source old) sc))
+        (sym same)
+        (exactly (inside (confined old all.known knows.1)) (λ _ p. p, part_itself all)
+          (false, balanced_entry (bare setting.source) is_tame old) stack)
+
+  mod _ (all below : Secrets) (under : Part below all) where
+    -- The thread is at this root itself, and not just after some returns.
+    abbrev Exposes : (tc : List Caller) → Root Value → Thread → Type 1
+    Exposes tc (ret value) s =
+        KnowsValue all.known value → Aligned setting Excused target all (at_node (ret value) tc) s
+    Exposes _ fault _ = ⊥ × Unit {1}
+    Exposes tc (choose arity next) s =
+        (own : Choice arity → Code Value) × (sc : List Caller) × (at_node (choose arity own) sc ≡ s)
+        × ((choice : Choice arity)
+            → At setting Excused below tc (root (next choice)) (running_in (own choice) sc))
+    Exposes tc (op (inl o) next) s =
+        (own : BuiltinAnswer o → Code Value) × (sc : List Caller) × (at_node (op (inl o) own) sc
+          ≡ s)
+        × ((answer : BuiltinAnswer o)
+            → At setting Excused below tc (root (next answer)) (running_in (own answer) sc))
+    Exposes tc (op (inr old) next) s =
+        (own : Caller) × (sc : List Caller) × (at_node (op (inr old) own) sc ≡ s)
+        × At setting Excused below tc (root (own_tree setting.source old >>= next))
+            (running_in (own_tree setting.source old) (own ∷ sc))
+        × ((caller : Caller) (now : Secrets)
+            → Parts now below all
+            → ((more : Known) (value : Value)
+                → Grows now more
+                → KnowsValue more value
+                → Following setting (knowing now more) (root (caller value)) (root (next value))
+                  × Moody Excused (root (caller value)))
+            → Entered all (caller ∷ tc) (own ∷ sc))
+
+    abbrev Continues : (P : Secrets → Thread → Type 1) (tc : List Caller) → Root Value → Type 1
+    Continues P tc m =
+        (s : Thread) → Exposes tc m s → Leads setting.begins setting.source P true all s
+
+    mod _ (P : Secrets → Thread → Type 1) where
+      unless_returning : {is_plain : Bool} {depth : ℕ} {tc sc : List Caller} {k : Caller}
+          → Stacked setting Excused below is_plain depth tc sc k
+          → ((value : Value)
+              → 0 ≡ depth
+              → Continues P tc (root (k value))
+              → Leads setting.begins setting.source P true all (at_node (ret value) sc))
+          → (own : Root Value) → Balanced depth own
+          → Continues P tc (then own k)
+          → Leads setting.begins setting.source P true all (at_node own sc)
+      unless_returning _ returned (ret value) (_, neat) next = returned value neat.now.0 next
+      unless_returning _ _ fault _ _ = faulting _
+      unless_returning {sc} {k} stack _ (choose arity own) (mode, neat) next = next _ (own, sc,
+          refl,
+          λ c. at_source _ (sym (root-bind (own c) k)) (mode, neat_child neat (neat.now c)) stack)
+      unless_returning {sc} {k} stack _ (op (inl o) own) (mode, neat) next = next _ (own, sc, refl,
+          λ a.
+            at_source _ (sym (root-bind (own a) k)) (neat.now.0, neat_child neat (neat.now.2 a))
+              (stacked_after o mode neat.now.0 stack neat.now.1))
+      unless_returning {depth} {sc} {k} stack _ (op (inr old) own) (_, neat) next =
+          let callee = own_tree setting.source old in
+          let later : (value : Value) → Balanced depth (root (own value)) =
+            λ a. (neat.now.0, neat_child neat (neat.now.2 a)) in
+          next _ (own, sc, refl,
+            at_source (root callee) (sym (root-bind callee λ value. own value >>= k))
+              (false, balanced_entry (bare setting.source) is_tame old)
+              (in_inlined own later stack),
+            λ caller now share follows.
+              in_shared caller own now
+                (inl λ more a grows known.
+                  (subst (Following setting (knowing now more) (root (caller a)))
+                      (root-bind (own a) k) (follows more a grows known).0,
+                    (follows more a grows known).1))
+                share later stack)
+
+      after_return : {is_plain : Bool} {depth : ℕ} {tc sc : List Caller} {k : Caller}
+          → Stacked setting Excused below is_plain depth tc sc k
+          → (value : Value) → 0 ≡ depth
+          → Continues P tc (root (k value))
+          → Leads setting.begins setting.source P true all (at_node (ret value) sc)
+      after_return at_bottom value _ next =
+          subst (Continues P []) (root-node (ret value)) next (at_node (ret value) [])
+            λ known. (refl, known, tt)
+      after_return (in_storage _) _ never _ = absurd (omega only never)
+      after_return (in_inlined {tc} {sc} {k} own later stack) value _ next =
+          silently (returns value own sc) (
+            unless_returning stack (after_return stack) (root (own value)) (later value)
+              (subst (Continues P tc) (root-bind (own value) k) next))
+      after_return (in_shared {tc} {sc} caller own now how (a, b, apart) later stack) value _ next =
+          subst (Continues P (caller ∷ tc)) (root-node (ret value)) next
+            (at_node (ret value) (own ∷ sc))
+            λ known. (own, sc, refl,
+              both_return_to caller own now value how
+                (part_of_part a under, part_of_part b under, apart) known (later value) stack)
+
+      exposing : {tc : List Caller} {s : Thread} (m : Root Value)
+          → At setting Excused below tc m s
+          → Continues P tc m
+          → Leads setting.begins setting.source P true all s
+      exposing {tc} _ (at_source own same neat stack) next =
+          unless_returning stack (after_return stack) own neat
+            (subst (Continues P tc) (sym same) next)
+
+      from_here : {own s : Thread}
+          → own ≡ s
+          → Leads setting.begins setting.source P true all own
+          → Leads setting.begins setting.source P true all s
+      from_here is = subst (λ it. Leads setting.begins setting.source P true all it) is
+
+      by_calling : (old : Invocation) (own : Caller) (sc : List Caller)
+          → Leads setting.begins setting.source P true all
+              (running_in (own_tree setting.source old) (own ∷ sc))
+          → Leads setting.begins setting.source P true all (at_node (op (inr old) own) sc)
+      by_calling old own sc later = calls_its_own setting.source old own sc later
+
+  abbrev Caught : Root Value → List Caller → Secrets → Thread → Type 1
+  Caught n tc all = Settled setting Excused target all (at_node n tc)
+
+  with_frame : (rest : Code Value) (callers : List Caller)
+      → (next : Unit {0} → Code Value) × (at_node (op (inl (reserve for_frame)) next) callers
+          ≡ running_in (reserving true for_frame rest) callers)
+  with_frame rest callers = (λ _. rest,
+      λ i.
+        at_node (sym (root-node {E = Op ⊕ Call} (op (inl (reserve for_frame)) λ _. rest)) i)
+          callers)
+
+  reserves_first : (program : Program) (it : Invocation) (callers : List Caller)
+      → (next : Unit {0} → Code Value) × (at_node (op (inl (reserve for_frame)) next) callers
+          ≡ running_in (own_tree program it) callers)
+  reserves_first program (call callee values result) callers =
+      by_function (program.functions callee.id)
+    where
+      by_function : (found : Option Function)
+          → (next : Unit {0} → Code Value) × (at_node (op (inl (reserve for_frame)) next) callers
+              ≡ running_in (tree_for (bare program) found (call callee values result)) callers)
+      by_function (some _) = with_frame _ callers
+      by_function none = with_frame _ callers
+
+  abbrev choices : Program → List FunctionId → Callee → List Value → Concrete → ℕ → Code Value
+  choices program all callee values result choice =
+      own_tree program (call (picked callee all choice) values result)
+
+  picks_first :
+      (program : Program) (id : FunctionId) (more : List FunctionId) (callee : Callee)
+      (values : List Value) (result : Concrete) (callers : List Caller)
+      → at_node (choose ω (choices program (id ∷ more) callee values result)) callers
+        ≡ running_in (or_instance program (id ∷ more) (call callee values result)) callers
+  picks_first program id more callee values result callers = λ i.
+      at_node (sym (root-node (choose ω (choices program (id ∷ more) callee values result))) i)
+        callers
+
+  is_entering : (declared : List FunctionId) (old : Invocation) (sc : List Caller)
+      → IsEntering (running_in (or_instance setting.source declared old) sc)
+  is_entering [] old sc =
+      let (next, is) = reserves_first setting.source old sc in
+      subst IsEntering is (at_its_frame next sc)
+  is_entering (id ∷ more) (call callee values result) sc =
+      subst IsEntering (picks_first setting.source id more callee values result sc)
+        (at_its_pick _ _ sc)
+
+  picks_its_own : {all : Secrets} {t : Thread} {sc : List Caller} (old : Invocation)
+      → Tracks setting Excused all t (running_in (own_tree setting.source old) sc)
+      → Tracks setting Excused all t (running_in (enter setting.source old) sc)
+  picks_its_own {all} {t} {sc} (call callee values result) it =
+      by_instance (setting.source.instance callee)
+    where
+      by_instance : (declared : List FunctionId)
+          → Tracks setting Excused all t
+              (running_in (or_instance setting.source declared (call callee values result)) sc)
+      by_instance [] = it
+      by_instance (id ∷ more) =
+          subst (Tracks setting Excused all t)
+            (picks_first setting.source id more callee values result sc) (source_picks 0 it)
+
+  picks_instance :
+      {all : Secrets} {t : Thread} {sc : List Caller} (id : FunctionId) (old : Invocation)
+      (declared : List FunctionId)
+      → IsAmong id declared
+      → Tracks setting Excused all t
+          (running_in (own_tree setting.source (instance_call id old)) sc)
+      → Tracks setting Excused all t (running_in (or_instance setting.source declared old) sc)
+  picks_instance id _ [] never _ = absurd (none-ne-some id never.1)
+  picks_instance {all} {t} {sc} _ (call callee values result) (first ∷ more) (index, is_listed) it =
+      subst (Tracks setting Excused all t)
+        (picks_first setting.source first more callee values result sc)
+        (source_picks (suc index) (
+          subst⁻¹
+            (λ found. Tracks setting Excused all t (
+              running_in (own_tree setting.source (call (instead_of callee found) values result))
+                sc))
+            is_listed it))
+
+  mod _ (hides : ProgramHides (for_calls setting) (bare target))
+      (decides : Decides setting Excused target) where
+    own_trees : {all : Secrets} {tc sc : List Caller} (new old : Invocation)
+        → (new ≡ old) ⊎ setting.leeway.Replaces new old
+        → KnowsCall all.known new × KnowsCall all.known old
+        → Entered all tc sc
+        → Tracks setting Excused all
+            (running_in (own_tree target new) tc)
+            (running_in (own_tree setting.source old) sc)
+    own_trees new old how knows stack =
+        let callee : CallHides (for_calls setting) (bare target) new old = elim how [
+          | inl same ↦
+              subst (CallHides (for_calls setting) (bare target) new) same (hides.same_calls new)
+          | inr replaced ↦ hides.replaced_calls new old replaced
+        ] in
+        elim callee [
+          | inl doomed ↦ source_is_doomed doomed
+          | inr (_, it) ↦ at_entry new old it knows (decides.0 new old how) stack
+        ]
+
+    mod _ {all : Secrets} {tc sc : List Caller} (callee source : Callee) (values given : List Value)
+        (result wanted : Concrete)
+        (how : (call callee values result ≡ call source given wanted)
+          ⊎ setting.leeway.Replaces (call callee values result) (call source given wanted))
+        (knows : KnowsCall all.known (call callee values result)
+          × KnowsCall all.known (call source given wanted))
+        (stack : Entered all tc sc) where
+      abbrev new : Invocation
+      new = call callee values result
+
+      abbrev old : Invocation
+      old = call source given wanted
+
+      abbrev Follows : Thread → Type 1
+      Follows t = Tracks setting Excused all t (running_in (enter setting.source old) sc)
+
+      itself : Follows (running_in (own_tree target new) tc)
+      itself = picks_its_own old (own_trees new old how knows stack)
+
+      its_instance : (id : FunctionId)
+          → IsAmong id (target.instance callee)
+          → Follows (running_in (own_tree target (instance_call id new)) tc)
+      its_instance id declared = elim (decides.1 new old id how declared) [
+        | inl replaced ↦
+            picks_its_own old (own_trees (instance_call id new) old (inr replaced) knows stack)
+        | inr (same, also) ↦
+            subst
+              (Tracks setting Excused all (running_in (own_tree target (instance_call id new)) tc))
+              (λ i. running_in (enter setting.source (same i)) sc)
+              (picks_instance id new (setting.source.instance callee) also (
+                own_trees (instance_call id new) (instance_call id new) (inl refl)
+                  (knows.0, knows.0) stack))
+      ]
+
+      by_instance : (declared : List FunctionId)
+          → target.instance callee ≡ declared
+          → Follows (running_in (or_instance target declared new) tc)
+      by_instance [] _ = itself
+      by_instance (first ∷ more) declared =
+          subst Follows (picks_first target first more callee values result tc) (
+            target_picks (is_entering (setting.source.instance source) old sc)
+              (λ choice. ap is_reserving (
+                sym
+                  (reserves_first target (call (picked callee (first ∷ more) choice) values result)
+                    tc).1))
+              (either_picked
+                (λ own. Follows (running_in (own_tree target (call own values result)) tc)) callee
+                (first ∷ more) itself
+                λ id is_listed. its_instance id (subst⁻¹ (IsAmong id) declared is_listed)))
+
+    after_calls : {all : Secrets} {tc sc : List Caller} (new old : Invocation)
+        → (new ≡ old) ⊎ setting.leeway.Replaces new old
+        → KnowsCall all.known new × KnowsCall all.known old
+        → Entered all tc sc
+        → Tracks setting Excused all
+            (running_in (enter target new) tc)
+            (running_in (enter setting.source old) sc)
+    after_calls (call callee values result) (call source given wanted) how knows stack =
+        by_instance callee source values given result wanted how knows stack _ refl
+
+    mod _ (R : Relation (Code Value) (Code Value))
+        (closed : (later : Secrets) (t s : Code Value)
+          → R later t s
+          → Keeps (for_calls setting) SameKnown R later (root t) (root s))
+        (below : Secrets) (tc : List Caller) where
+      related :
+          {now : Secrets} {t s : Code Value} → R now t s → Following setting now (root t) (root s)
+      related r = record { R = R; closed = closed; now = closed _ _ _ r }
+
+      shared_more : {now all : Secrets} (more : Known)
+          → Grows all more
+          → Share now below all
+          → Share (knowing now more) below (knowing all more)
+      shared_more {all} more grows (a, b, apart, _) =
+          (both_knowing more a, part_of_part b (part_knowing all more grows), apart, λ _ p. p)
+
+      both_calling : {now all : Secrets} (new old : Invocation) (t next : Caller) {s : Thread}
+          → (new ≡ old) ⊎ setting.leeway.Replaces new old
+          → CallHides (for_calls setting) (bare target) new old
+          → KnowsCall now.known new × KnowsCall now.known old
+          → ((more : Known) (value : Value)
+              → Grows now more
+              → KnowsValue more value
+              → R (knowing now more) (t value) (next value))
+          → Moody Excused (op (inr new) t)
+          → Share now below all
+          → At setting Excused below tc (op (inr old) next) s
+          → Leads setting.begins setting.source (Caught (op (inr new) t) tc) true all s
+      both_calling {all} _ old _ next _ (inl doomed) _ _ _ share here =
+          exposing all below share.1 _ (op (inr old) next) here λ _ (own, sc, is, _, _).
+            from_here all below share.1 _ is
+              (by_calling all below share.1 _ old own sc (to_its_fault doomed _))
+      both_calling {now} {all} new old t next how (inr (stands, _)) knows r moody share here =
+          exposing all below share.1 _ (op (inr old) next) here λ s (own, sc, is, _, shares).
+            arrived all s (record {
+              aligned = (old, own, sc, is, stands,
+                  after_calls new old how
+                    (call_within now.known all.known share.0.known new knows.0,
+                      call_within now.known all.known share.0.known old knows.1)
+                    (shares t now (share.0, share.1, share.2)
+                      λ more a grows known.
+                        (related (r more a grows known), moody_after Excused (inr new) t moody a)));
+            })
+
+      performing :
+          {all : Secrets} (o : Builtin) (t next : BuiltinAnswer o → Code Value) {s : Thread}
+          → Moody Excused (op (inl o) t)
+          → Part below all
+          → At setting Excused below tc (op (inl o) next) s
+          → ((own : BuiltinAnswer o → Code Value) (sc : List Caller)
+              → ((answer : BuiltinAnswer o)
+                  → At setting Excused below tc (root (next answer)) (running_in (own answer) sc))
+              → Openly setting Excused target all o t own tc sc
+                ⊎ Secretly setting Excused target all o t own tc sc)
+          → Leads setting.begins setting.source (Caught (op (inl o) t) tc) true all s
+      performing {all} o t next moody under here how =
+          exposing all below under _ (op (inl o) next) here λ s (own, sc, is, later).
+            arrived all s (record {
+              aligned = both_at setting Excused target all o t tc s (own, sc, is, how own sc later,
+                  λ waits a. rests_after Excused o t tc (running_in (own a) sc) moody waits a);
+            })
+
+      catch_up : {now : Secrets} {n m : Root Value}
+          → Keeps (for_calls setting) SameKnown R now n m
+          → Moody Excused n
+          → (all : Secrets) → Share now below all
+          → {s : Thread} → At setting Excused below tc m s
+          → Leads setting.begins setting.source (Caught n tc) true all s
+      catch_up (source_faults _ _) _ all share here =
+          exposing all below share.1 _ fault here λ _ never. absurd never.0
+      catch_up (both_return now a b (equal, known)) _ all share here =
+          exposing all below share.1 _ (ret b) here λ s it. arrived all s (record {
+            aligned =
+                subst (λ value. Aligned setting Excused target all (at_node (ret value) tc) s)
+                  (sym equal)
+                  (it (
+                    subst (KnowsValue all.known) equal
+                      (value_within now.known all.known share.0.known a known)));
+          })
+      catch_up (both_act now (inl o) t next knows r) moody all share here =
+          performing o t next moody share.1 here λ _ _ later.
+            inl (inl (operation_within now.known all.known share.0.known (inl o) knows),
+              λ more a grows known kept y.
+                tracking
+                  (related (
+                    r more a (grows_part share.0 grows) known
+                      (carried_part now all more (replacement (inl o)) share.3 kept) y))
+                  (moody_after Excused (inl o) t moody a) (shared_more more grows share) (later a))
+      catch_up (both_free _ pointer size t next r) moody all share here =
+          let o = on_memory (free_stack pointer size) in
+          performing o t next moody share.1 here λ _ _ later. inl (inr refl,
+            λ more _ grows _ kept _.
+              tracks_more (part_knowing all more grows) kept
+                (tracking (related r) (moody_after Excused (inl o) t moody tt) share (later tt)))
+      catch_up (both_hide now size align t next r) moody all (a, b, apart, carried) here =
+          let o = on_memory (allocate_stack size align) in
+          performing o t next moody b here λ _ _ later. inr λ id address unknown free fits.
+            let absent = λ (held : Held) (p : below.own id ≡ some held).
+              none-ne-some held (sym free ∙ b.own id held p) in
+            tracking
+              (related (r id address (unknown_in_part id a unknown) (none_in_part id a free) fits))
+              (moody_after Excused (inl o) t moody (pointer_into id address))
+              (both_with_block id fresh a, beside_block id fresh b absent,
+                still_apart now.own below.own id fresh apart absent, carried)
+              (later (pointer_into id address))
+      catch_up (both_load _ id held address size align t next p agrees r) moody all share here =
+          let o = on_memory (load (pointer_into id address) size align) in
+          let bytes = read_private held.source address size in
+          performing o t next moody share.1 here λ _ _ later. inr (id, held, refl,
+            share.0.own id held p, agrees,
+            λ y.
+              tracking (related (r y)) (moody_after Excused (inl o) t moody bytes) share
+                (later bytes))
+      catch_up (both_store now id held address size align bytes t next p _ r) moody all
+            (a, b, apart, carried) here =
+          let o = on_memory (store (pointer_into id address) size align bytes) in
+          let changed = both_write (range address size) bytes held in
+          let absent = λ (x : Held) (q : below.own id ≡ some x). apart id held x p q in
+          performing o t next moody b here λ _ _ later. inr (id, held, refl, a.own id held p,
+            tracking (related r) (moody_after Excused (inl o) t moody tt)
+              (both_with_block id changed a, beside_block id changed b absent,
+                still_apart now.own below.own id changed apart absent, carried)
+              (later tt))
+      catch_up (both_act _ (inr it) t next knows r) moody _ share here =
+          both_calling it it t next (inl refl) (hides.same_calls it) (knows, knows)
+            (λ more a grows known.
+              r more a grows known (λ x never. absurd (none-ne-some x never)) tt)
+            moody share here
+      catch_up (both_call _ new old t next replaces knows r) moody _ share here =
+          both_calling new old t next (inr replaces) (hides.replaced_calls new old replaces) knows r
+            moody share here
+      catch_up (both_choose _ i more t next pick r) moody all share here =
+          exposing all below share.1 _ (choose more next) here λ s (own, sc, is, later).
+            arrived all s (record {
+              aligned = inl (more, own, sc, is,
+                  λ c. (pick c,
+                    tracking (related (r c)) (moody_choice Excused i t moody c) share
+                      (later (pick c))));
+            })
+      catch_up (repeats_for_call _ i t old next r) moody all share here =
+          exposing all below share.1 _ (op (inr old) next) here λ s (own, sc, is, later, _).
+            arrived all s (record {
+              aligned = inr (
+                  inl (old, own, sc, is,
+                    λ c.
+                      picks_its_own old
+                        (tracking (related (r c)) (moody_choice Excused i t moody c) share later)));
+            })
+      catch_up (both_abort _ _ _ kind next aborts) _ all share here =
+          exposing all below share.1 _ (op (inl (abort kind)) next) here λ s (own, sc, is, _).
+            arrived all s (record { aligned = inr (inr (inl (kind, own, sc, is, aborts, tt))) })
+      catch_up (source_chooses _ _ arity next choice h) moody all share here =
+          exposing all below share.1 _ (choose arity next) here λ _ (own, sc, is, later).
+            from_here all below share.1 _ is
+              (silently (chooses arity own sc choice) (catch_up h moody all share (later choice)))
+      catch_up (source_acts now _ o next optional knows h) moody all share here =
+          exposing all below share.1 _ (op (inl o) next) here λ _ (own, sc, is, later).
+            from_here all below share.1 _ is (
+              optionally o own sc optional
+                (operation_within now.known all.known share.0.known (inl o) knows)
+                λ more a grows known kept y.
+                  catch_up
+                    (h more a (grows_part share.0 grows) known (λ x p. kept x (share.3 x p)) y)
+                    moody (knowing all more) (shared_more more grows share) (later a))
+      catch_up (source_calls _ _ old next h) moody all share here =
+          exposing all below share.1 _ (op (inr old) next) here λ _ (own, sc, is, later, _).
+            from_here all below share.1 _ is
+              (by_calling all below share.1 _ old own sc (catch_up h moody all share later))
+      catch_up (source_loads _ _ id contents address size align next p h) moody all share here =
+          exposing all below share.1 _
+            (op (inl (on_memory (load (pointer_into id address) size align))) next) here
+            λ _ (own, sc, is, later). from_here all below share.1 _ is (
+              loading id contents address size align own sc (share.0.own id contents p) λ y.
+                catch_up (h y) moody all share (later (read_private contents.source address size)))
+      catch_up (source_stores now _ id contents address size align bytes next p h) moody all
+            (a, b, apart, carried) here =
+          let changed = source_writes (range address size) bytes contents in
+          let absent = λ (held : Held) (q : below.own id ≡ some held). apart id contents held p q in
+          exposing all below b _
+            (op (inl (on_memory (store (pointer_into id address) size align bytes))) next) here
+            λ _ (own, sc, is, later). from_here all below b _ is (
+              storing id contents address size align bytes own sc (a.own id contents p) (
+                catch_up h moody (with_block all id changed) (both_with_block id changed a,
+                    beside_block id changed b absent,
+                    still_apart now.own below.own id changed apart absent, carried)
+                  (later tt)))
+      catch_up (source_reloads now _ pointer size align contents next p h) moody all share here =
+          exposing all below share.1 _ (op (inl (on_memory (load pointer size align))) next) here
+            λ _ (own, sc, is, later). from_here all below share.1 _ is (
+              reloading pointer size align contents own sc
+                (recalled_by now all pointer size contents share.3 p)
+                λ y.
+                  catch_up (h y) moody all share
+                    (later (read_private contents pointer.address size)))
+      catch_up (source_stores_nothing _ _ pointer align bytes next h) moody all share here =
+          exposing all below share.1 _ (op (inl (on_memory (store pointer 0 align bytes))) next)
+            here
+            λ _ (own, sc, is, later).
+              from_here all below share.1 _ is
+                (storing_nothing pointer align bytes own sc (catch_up h moody all share (later tt)))
+      catch_up (source_takes _ _ _ _ _ never _) _ _ _ _ = absurd never
+      catch_up (source_frees _ _ pointer size next h) _ all share here =
+          exposing all below share.1 _ (op (inl (on_memory (free_stack pointer size))) next) here
+            λ _ (own, sc, is, later). from_here all below share.1 _ is (
+              freeing pointer size own sc (
+                never_arrives (catch_up h (inr (0, false, faulty)) all share (later tt))
+                  λ _ _ it. it.aligned.0))
+        where
+          faulty : NeatRoot false 0 false fault
+          faulty =
+              subst (NeatRoot false 0 false) (root-node fault)
+                (neat_root {final = false} neat_fault)
+
+    exact_return :
+        {all below : Secrets} {is_plain : Bool} {depth : ℕ} {tc sc : List Caller} {k : Caller}
+        → Stacked setting Excused below is_plain depth tc sc k
+        → Part below all
+        → is_plain ≡ true
+        → 0 ≡ depth
+        → (value : Value) → KnowsValue all.known value
+        → Aligned setting Excused target all (at_node (ret value) tc) (at_node (ret value) sc)
+    exact_return at_bottom _ _ _ _ known = (refl, known, tt)
+    exact_return (in_storage _) _ _ never _ _ = absurd (omega only never)
+    exact_return (in_inlined _ _ _) _ never _ _ _ = absurd (false≢true never)
+    exact_return (in_shared {sc} caller own now how (a, b, apart) later stack) under _ _ value
+          known =
+        (own, sc, refl,
+          both_return_to caller own now value how
+            (part_of_part a under, part_of_part b under, apart) known (later value) stack)
+
+    -- The two threads are at the same node.
+    already_there :
+        {known : Known} {all below : Secrets} {depth : ℕ} {tc sc : List Caller} {k : Caller}
+        (n : Root Value)
+        → Inside known n
+        → IsWithin known all.known × Part below all
+        → Balanced depth n
+        → Stacked setting Excused below true depth tc sc k
+        → Leads setting.begins setting.source (Caught n tc) true all (at_node n sc)
+    already_there {known} {all} (ret value) it (within, under) (_, neat) stack =
+        arrived _ _ (record {
+          aligned =
+              exact_return stack under refl neat.now.0 value
+                (value_within known all.known within value it.now);
+        })
+    already_there fault _ _ _ _ = faulting _
+    already_there {sc} (choose arity next) it parts (mode, neat) stack = arrived _ _ (record {
+      aligned = inl (arity, next, sc, refl,
+          λ c. (c,
+            exactly (inside_child it (it.now c)) parts (mode, neat_child neat (neat.now c)) stack));
+    })
+    already_there {known} {all} {tc} {sc} (op (inl o) next) it (within, under) (mode, neat) stack =
+        let after = stacked_after o mode neat.now.0 stack neat.now.1 in
+        arrived _ _ (record {
+          aligned = both_at setting Excused target all o next tc _ (next, sc, refl,
+              inl (inl (operation_within known all.known within (inl o) it.now.0),
+                λ more a grows answered _ _.
+                  exactly
+                    (inside_child it
+                      (it.now.1 more a (λ id p. grows.keeps id (within id p)) answered))
+                    (λ _ p. p, part_of_part under (part_knowing all more grows))
+                    (neat.now.0, neat_child neat (neat.now.2 a)) after),
+              λ _ _. inr (inr refl));
+        })
+    already_there {known} {all} {below} {sc} (op (inr one) next) it (within, under) (_, neat)
+          stack =
+        let knows = call_within known all.known within one it.now.0 in
+        elim (hides.same_calls one) [
+          | inl doomed ↦ by_calling all below under _ one next sc (to_its_fault doomed _)
+          | inr (stands, _) ↦ arrived _ _ (record {
+            aligned = (one, next, sc, refl, stands,
+                after_calls one one (inl refl) (knows, knows)
+                  (in_shared next next (no_secrets known)
+                    (inr (refl, refl,
+                      λ more a wider answered. inside_child it (it.now.1 more a wider answered)))
+                    (record {
+                      known = within;
+                      own = λ _ contents never. absurd (none-ne-some contents never);
+                    },
+                      under, λ _ x _ never _. none-ne-some x never)
+                    (λ a. (neat.now.0, neat_child neat (neat.now.2 a))) stack));
+          })
+        ]
+
+    pub leads_on : {all : Secrets} {t s : Thread}
+        → Tracks setting Excused all t s
+        → Leads setting.begins setting.source (λ it. Settled setting Excused target it t) true all s
+    leads_on {all} (tracking {below} {tc} it moody share here) =
+        catch_up it.R it.closed below tc it.now moody all share here
+    leads_on (exactly {n} it parts neat stack) = already_there n it parts neat stack
+    leads_on (target_picks waits frames each) =
+        arrived _ _ (record { aligned = inr (inr (inr (waits, frames, each))) })
+    leads_on {all} (target_builds {later} {own} {sc} is it) = arrived _ _ (record {
+      aligned = inr (later, is, (own, sc, refl,
+          inl (inl tt, λ more _ grows _ kept _. tracks_more (part_knowing all more grows) kept it),
+          λ never. absurd (cc only never)));
+    })
+    leads_on (source_picks {arity} {next} {sc} choice it) =
+        silently (chooses arity next sc choice) (leads_on it)
+    leads_on (source_is_doomed doomed) = to_its_fault doomed _
+
+    pub first_call : (known : Known) (main : Invocation)
+        → KnowsCall known main
+        → setting.leeway.Stands (callee_of main) (callee_of main)
+          × EntersHiding
+              (for_calls setting)
+              main main
+              (own_tree target main)
+              (own_tree setting.source main)
+        → Settled setting Excused target (no_secrets known) (new_thread main) (new_thread main)
+    first_call known main knows (stands, _) =
+        let all = no_secrets known in
+        record {
+          aligned = (main, pure, [], refl, stands,
+              after_calls main main (inl refl) (knows, knows)
+                (in_shared {lower = all} pure pure all
+                  (inr (refl, refl, λ more value _ answered. inside_pure more value answered))
+                  (part_itself all, part_itself all, λ _ x _ never _. none-ne-some x never)
+                  (λ value. (false, neat_root (neat_pure value))) at_bottom));
+        }

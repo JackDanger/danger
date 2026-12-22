@@ -1,0 +1,390 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules of `Implements`, as steps of the pass.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.mir.specs.Bodies use Body as Packed, body_of
+from Rattle.mir_optimizer.specs.Control.Blocks use Exits, IsInnermost, Pops, points_of
+from Rattle.mir_optimizer.specs.Control.Points use
+    Adds, IsScope, IsShortcut, IsStart, IsTop, Knows, Reading, at_id, at_start, only
+from Rattle.mir_optimizer.specs.Control.Progress use
+    ClosesBlock, Emits, Opens, State, depth_of, state
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Taming use leaf_deeper, leaf_is_tame, tame_append
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use writes_around, writes_both, writes_nothing
+from Rattle.mir_optimizer.specs.Lemmas.Control.Points use grows_twice, same_points, still
+from Rattle.mir_optimizer.specs.Traversal.Taming use IsTame
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsLeaf
+from Rattle.mir_optimizer.specs.Traversal.Writing use Closes, after_writing
+from Rattle.mir_optimizer.specs.Types.Control.PassesControl use Control
+from Rattle.mir_optimizer.specs.Types.Control.PassesControlBlocks use Blocks
+from Rattle.mir_optimizer.types use
+    passes-control-points-Around as Around, passes-control-points-Points as Points,
+    writer-Writer as Writer
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Syntax use Body, Statement, Ty, block, exit, loop, skip, with_storage, ◌⨾◌
+from RattleLists.Ends use same_ends
+from RattleMirOptimizer.Control use
+    Implements, IsAt, Point, adds_block, allocates, at_end, copies, drops_block, ends,
+    ends_function, falls, is_straight, joins, jumps, loops, moves_on, push, start_of, takes_first
+from RattleMirOptimizer.Proofs.Bodies use append-skip
+from native.List use length, length-append
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Whatever implements the second point implements the first.
+abbrev pub LeadsTo : (storages : ℕ) (from to : Point) → Type 0
+LeadsTo n from to =
+    (end : Point) (blocks : ℕ → Point) (body : Body)
+    → Implements n end blocks to body
+    → Implements n end blocks from body
+
+pub same_point : (n : ℕ) {from to : Point} → from ≡ to → LeadsTo n from to
+same_point n same end blocks body = subst (λ it. Implements n end blocks it body) (sym same)
+
+mod _ {n : ℕ} {from : Reading → Point} where
+  pub nothing : {it : State} → Emits it it n from from true
+  nothing {it} = record {
+    written = skip;
+    writes = writes_nothing it.out;
+    grows = same_points;
+    marks = λ _ _ covers. covers;
+    stays = refl;
+    tame = tt;
+    does = λ _ _ blocks _ end is. same_point n (sym (is refl)) end blocks skip falls;
+  }
+
+  mod _ {a b : State} {fall : Reading → Point} {goes_on : Bool} where
+    pub and_then : {c : State} {last : Reading → Point} {ends_open : Bool}
+        → Emits a b n from fall goes_on
+        → Emits b c n fall last ends_open
+        → Emits a c n from last ends_open
+    and_then first second = record {
+      written = append first.written second.written;
+      writes = writes_both a.out first.written second.written first.writes second.writes;
+      grows = grows_twice first.grows second.grows;
+      marks =
+          λ reading blocks covers. first.marks reading blocks (second.marks reading blocks covers);
+      stays = second.stays ∙ first.stays;
+      tame =
+          tame_append (depth_of a) first.written second.written first.tame
+            (subst (λ ids. IsTame (length ids) second.written) first.stays second.tame);
+      does = λ reading fits blocks covers end is.
+          joins (fall reading) first.written second.written
+            (first.does reading (second.grows.keeps reading fits) blocks
+              (second.marks reading blocks covers) _ λ _. refl)
+            (second.does reading fits blocks covers end is);
+    }
+
+    pub stops : {last : Reading → Point}
+        → Emits a b n from fall goes_on
+        → goes_on ≡ false
+        → Emits a b n from last false
+    stops it never = record {
+      written = it.written;
+      writes = it.writes;
+      grows = it.grows;
+      marks = it.marks;
+      stays = it.stays;
+      tame = it.tame;
+      does = λ reading fits blocks covers end _.
+          it.does reading fits blocks covers end λ does. absurd (false≢true (sym never ∙ does));
+    }
+
+    -- Points were added first, and what is known of them shows that other points will do.
+    pub after_adding : {points : Points} {P : Reading → Type 0} {start last : Reading → Point}
+        → Adds points a.points P
+        → Emits a b n from fall goes_on
+        → ((reading : Reading) → P reading → LeadsTo n (start reading) (from reading))
+        → ((reading : Reading) → P reading → LeadsTo n (fall reading) (last reading))
+        → Emits (record a { points = points }) b n start last goes_on
+    after_adding {last} adds it starts finishes = record {
+      written = it.written;
+      writes = it.writes;
+      grows = grows_twice adds.grows it.grows;
+      marks = it.marks;
+      stays = it.stays;
+      tame = it.tame;
+      does = λ reading fits blocks covers end is.
+          let known = adds.knows.of reading (it.grows.keeps reading fits) in
+          starts reading known end blocks it.written (
+            by_end reading blocks end (finishes reading known) goes_on
+              (it.does reading fits blocks covers) is);
+    }
+      where
+        by_end : (reading : Reading) (blocks : ℕ → Point) (end : Point)
+            → LeadsTo n (fall reading) (last reading)
+            → (is_open : Bool)
+            → ((own : Point)
+                → (is_open ≡ true → own ≡ fall reading)
+                → Implements n own blocks (from reading) it.written)
+            → (is_open ≡ true → end ≡ last reading)
+            → Implements n end blocks (from reading) it.written
+        by_end _ _ end _ false does _ = does end λ never. absurd (false≢true never)
+        by_end reading blocks end leads true does is =
+            subst (Implements n end blocks (from reading)) (append-skip it.written) (
+              joins (fall reading) it.written skip (does _ λ _. refl)
+                (leads end blocks skip (same_point n (sym (is refl)) end blocks skip falls)))
+
+    pub with_points : {points : Points} {P : Reading → Type 0} {start : Reading → Point}
+        → Adds points a.points P
+        → Emits a b n from fall goes_on
+        → ((reading : Reading) → P reading → LeadsTo n (start reading) (from reading))
+        → Emits (record a { points = points }) b n start fall goes_on
+    with_points adds it starts = after_adding adds it starts λ _ _ _ _ _ it. it
+
+    pub by_knowing : {P : Reading → Type 0} {start : Reading → Point}
+        → Knows a.points P
+        → Emits a b n from fall goes_on
+        → ((reading : Reading) → P reading → LeadsTo n (start reading) (from reading))
+        → Emits a b n start fall goes_on
+    by_knowing knows it starts =
+        with_points (record { grows = same_points; knows = knows }) it starts
+
+pub one_statement :
+    {n : ℕ} {from fall : Reading → Point} {goes_on : Bool} {a : State} {out : Body} (it : Statement)
+    → out ≡ after_writing (it ⨾ skip) a.out
+    → IsLeaf 0 it
+    → ((reading : Reading) (blocks : ℕ → Point) (end : Point)
+        → (goes_on ≡ true → end ≡ fall reading)
+        → Implements n end blocks (from reading) (it ⨾ skip))
+    → Emits a (record a { out = out }) n from fall goes_on
+one_statement {a} it writes leaf does = record {
+  written = it ⨾ skip;
+  writes = writes;
+  grows = same_points;
+  marks = λ _ _ covers. covers;
+  stays = refl;
+  tame = (leaf_is_tame it (depth_of a) (leaf_deeper it (omega only) leaf), tt);
+  does = λ reading _ blocks _. does reading blocks;
+}
+
+mod _ (around : Around) where
+  pub with_body : {a b : State} {fall : Reading → Point} {goes_on : Bool} (old new : Body)
+      → old ≡ new
+      → Emits a b around.storages (at_start around new) fall goes_on
+      → Emits a b around.storages (at_start around old) fall goes_on
+  with_body {a} {b} {fall} {goes_on} _ _ same =
+      subst (λ it. Emits a b around.storages (at_start around it) fall goes_on) (sym same)
+
+  pub straight : {a : State} {out : Body} (it : Statement) (rest : Body)
+      → out ≡ after_writing (it ⨾ skip) a.out
+      → IsLeaf 0 it
+      → is_straight it ≡ true
+      → Emits a
+          (record a { out = out })
+          around.storages
+          (at_start around (it ⨾ rest))
+          (at_start around rest)
+          true
+  straight it rest writes leaf is_one = one_statement it writes leaf λ reading blocks end is.
+      subst
+        (λ own.
+          Implements around.storages own blocks (at_start around (it ⨾ rest) reading) (it ⨾ skip))
+        (sym (is refl)) (takes_first (IsAt.at_start rest) (copies it is_one))
+
+  pub ending : {a : State} {out : Body} {fall : Reading → Point} (it : Statement) (rest : Body)
+      → out ≡ after_writing (it ⨾ skip) a.out
+      → IsLeaf 0 it
+      → ends_function it ≡ true
+      → Emits a (record a { out = out }) around.storages (at_start around (it ⨾ rest)) fall false
+  ending it rest writes leaf is_one =
+      one_statement it writes leaf λ _ _ _ _. takes_first (IsAt.at_start rest) (ends it is_one)
+
+  pub is_at : (id : ℕ) (body : Body) (reading : Reading)
+      → IsStart id around body reading
+      → IsShortcut id around body reading
+  is_at _ body reading same =
+      subst (IsAt around.storages (at_id around.next reading) (reading around.scope) body)
+        (sym same) (IsAt.at_start body)
+
+  pub before_point : (id : ℕ) (first : Statement) (rest : Body) (reading : Reading)
+      → IsStart id around rest reading
+      → LeadsTo around.storages
+          (at_start around (first ⨾ rest) reading)
+          (only (record around { next = id }) first reading)
+  before_point id _ rest reading same _ _ _ inner = takes_first (is_at id rest reading same) inner
+
+  pub end_leads : (id : ℕ) (reading : Reading)
+      → IsStart id around skip reading
+      → LeadsTo around.storages (at_id id reading) (at_id around.next reading)
+  end_leads _ _ same end blocks body inner =
+      same_point around.storages same end blocks body (moves_on at_end inner)
+
+  pub into_block : (scope : ℕ) (body : Body) (reading : Reading)
+      → IsScope scope around.next around.scope reading
+      → LeadsTo around.storages
+          (only around (block body) reading)
+          (at_start (record around { scope = scope }) body reading)
+  into_block _ body reading same end blocks new inner = drops_block (
+      subst
+        (λ it.
+          Implements around.storages end blocks
+            (start_of around.storages body (at_id around.next reading) it) new)
+        same inner)
+
+pub jump :
+    {n : ℕ} {fall : Reading → Point} {a : State} {out : Body} (marked : Blocks) (id depth : ℕ)
+    → Exits a.blocks marked id depth
+    → out ≡ after_writing (exit depth ⨾ skip) a.out
+    → Emits a (record a { blocks = marked; out = out }) n (at_id id) fall false
+jump {n} _ _ depth exited writes = record {
+  written = exit depth ⨾ skip;
+  writes = writes;
+  grows = same_points;
+  marks = exited.marks;
+  stays = exited.stays;
+  tame = (exited.within, tt);
+  does = λ reading _ blocks covers end _.
+      same_point n (sym (exited.leads reading blocks covers)) end blocks _ (jumps depth);
+}
+
+pub is_innermost :
+    {first inside last : State} {id n : ℕ} {from fall : Reading → Point} {goes_on : Bool}
+    → Opens first inside id
+    → Emits inside last n from fall goes_on
+    → IsInnermost last.blocks id
+is_innermost {first} opens it = (points_of first.blocks, it.stays ∙ opens.leads)
+
+same_blocks :
+    {first inside last : State} {id n : ℕ} {from fall : Reading → Point} {goes_on : Bool}
+    (outer : Blocks)
+    → Opens first inside id
+    → Emits inside last n from fall goes_on
+    → points_of last.blocks ≡ points_of outer ++ [ id ]
+    → points_of outer ≡ points_of first.blocks
+same_blocks {id} _ opens it popped = (same_ends _ _ id id (sym popped ∙ it.stays ∙ opens.leads)).0
+
+tame_inside : {first inside last : State} {id n : ℕ} {from fall : Reading → Point} {goes_on : Bool}
+    → Opens first inside id
+    → (it : Emits inside last n from fall goes_on) → IsTame (suc (depth_of first)) it.written
+tame_inside {first} {id} opens it =
+    subst (λ depth. IsTame depth it.written)
+      (omega only (ap length opens.leads, length-append (points_of first.blocks) [ id ])) it.tame
+
+pub closes_block :
+    (control : Control) (old new : Writer) (around : Packed) (outer : Blocks) (id : ℕ)
+    (goes_on has_exit : Bool)
+    → Closes old new around block
+    → Pops control.blocks outer id has_exit
+    → points_of control.blocks ≡ points_of outer ++ [ id ]
+    → ClosesBlock
+        (state control old)
+        (state (record control { blocks = outer }) new)
+        (body_of around)
+        id goes_on
+        (has_exit || goes_on)
+closes_block _ _ _ _ outer _ goes_on has_exit closes popped fewer _ _ _ _ (opens, same) it =
+    record {
+      stays = same_blocks outer opens it fewer;
+      tame = (tame_inside opens it, tt);
+      written = block it.written ⨾ skip;
+      writes =
+          writes_around (λ body. block body ⨾ skip) it.written (opens.opens, same) it.writes closes;
+      grows = grows_twice opens.grows it.grows;
+      marks = λ reading blocks covers.
+          opens.pushes reading _ blocks
+            (it.marks reading _ (popped reading _ blocks covers λ _. refl));
+      does = λ reading fits blocks covers end is. adds_block (
+          it.does reading fits _
+            (popped reading end blocks covers λ exited. is (grind_qf only exited)) end
+            λ falls_off. is (grind_qf only falls_off));
+    }
+
+pub closes_loop :
+    {first inside : State} {points : Points} {fall : Reading → Point} {goes_on : Bool}
+    (around : Around) (body : Body) (top scope : ℕ) (control : Control) (old new : Writer)
+    (kept : Packed) (outer : Blocks) (has_exit : Bool)
+    → Adds points first.points
+        (λ reading. IsTop top around body reading × IsScope scope top around.scope reading)
+    → Opens first inside top × (body_of kept ≡ first.out)
+    → Emits inside
+        (state control old)
+        around.storages
+        (at_start (record around { next = top; scope = scope }) body)
+        (at_id top)
+        goes_on
+    → Pops control.blocks outer top has_exit
+    → points_of control.blocks ≡ points_of outer ++ [ top ]
+    → Closes old new kept loop
+    → Emits
+        (record first { points = points })
+        (state (record control { blocks = outer }) new)
+        around.storages
+        (only around (loop body))
+        fall false
+closes_loop around body top _ _ _ _ _ outer _ adds (opens, same) it popped fewer closes = record {
+  stays = same_blocks outer opens it fewer;
+  tame = (tame_inside opens it, tt);
+  written = loop it.written ⨾ skip;
+  writes = writes_around (λ body. loop body ⨾ skip) it.written (opens.opens, same) it.writes closes;
+  grows = grows_twice adds.grows (grows_twice opens.grows it.grows);
+  marks = λ reading blocks covers.
+      opens.pushes reading _ blocks (it.marks reading _ (popped reading _ blocks covers λ _. refl));
+  does = λ reading fits blocks covers _ _.
+      let (is_top, is_scope) =
+        (still adds.knows (grows_twice opens.grows it.grows)).of reading fits in
+      let own = at_id top reading in
+      let n = around.storages in
+      loops (
+        subst
+          (λ p.
+            Implements n p (push p blocks) (start_of n body p (push p (reading around.scope)))
+              it.written)
+          is_top
+          (subst
+            (λ inner. Implements n own (push own blocks) (start_of n body own inner) it.written)
+            is_scope
+            (it.does reading fits _ (popped reading own blocks covers λ _. refl) own λ _. refl)));
+}
+
+pub closes_storage :
+    {inside : State} {points : Points} {out : Body} {goes_on : Bool} (around : Around) (pointer : ℕ)
+    (ty : Ty) (body : Body) (id storages : ℕ) (control : Control) (old new : Writer) (kept : Packed)
+    → Adds points inside.points (IsStart id around skip)
+    → storages ≡ suc around.storages
+    → (inside.out ≡ skip) × (body_of kept ≡ out)
+    → Emits inside
+        (state control old)
+        storages
+        (at_start (record around { next = id; storages = storages }) body)
+        (at_id id)
+        goes_on
+    → Closes old new kept (with_storage pointer ty)
+    → Emits
+        (record inside { points = points; out = out })
+        (state control new)
+        around.storages
+        (only around (with_storage pointer ty body))
+        (at_id around.next)
+        goes_on
+closes_storage {inside} {out} {goes_on} around pointer ty body id _ control _ new _ adds deeper
+      opens it closes =
+    after_adding adds whole (before_point around id (with_storage pointer ty body) skip)
+      (end_leads around id)
+  where
+    whole :
+        Emits
+          (record inside { out = out })
+          (state control new)
+          around.storages
+          (only (record around { next = id }) (with_storage pointer ty body))
+          (at_id id)
+          goes_on
+    whole = record {
+      written = with_storage pointer ty it.written ⨾ skip;
+      writes =
+          writes_around (λ inner. with_storage pointer ty inner ⨾ skip) it.written opens it.writes
+            closes;
+      grows = it.grows;
+      marks = it.marks;
+      stays = it.stays;
+      tame = (it.tame, tt);
+      does = λ reading fits blocks covers end is. allocates pointer ty (
+          subst
+            (λ n.
+              Implements n end blocks (start_of n body (at_id id reading) (reading around.scope))
+                it.written)
+            deeper (it.does reading fits blocks covers end is));
+    }

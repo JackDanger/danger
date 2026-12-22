@@ -1,0 +1,863 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Gathers a crate's functions into its theorem.
+
+mod batches;
+mod facts;
+pub(crate) mod items;
+pub(crate) mod pointer_methods;
+pub(crate) mod routines;
+mod rules;
+mod schemes;
+pub(crate) mod slices;
+pub(crate) mod stubs;
+mod tables;
+
+use crate::code::own_declaration;
+use crate::instances::{Leveled, Own};
+use crate::layers::Divided;
+use crate::layouts::typing::{Defined, typed};
+use crate::select::{Provable, Selected};
+use crate::verdict::staged::{by_refl, check_in_parts, last_part, list_type, staged};
+use crate::{Contracts, Error};
+use antt::{Module, Term};
+use base::{ItemId, ItemPath, Name};
+use batches::{Batches, define_proofs, proofs};
+use codegen::Unit;
+use goals::{
+    Callee, Declared, Group, Groups, Instance, Library, Offer, Opaque, Plan, Planned, Reach, Use,
+    Uses, at_levels, linking, push_if_new, with_number,
+};
+use items::{COMMON_USES, Needs, Whole, define_items};
+use mir::Declaration;
+use quote::{quote_id, quote_index};
+use schemes::{at_shown, each_instance};
+use statements::{Named, list, logic, name_of, part_name};
+use std::collections::{BTreeMap, BTreeSet};
+pub use tables::table;
+use types::{Item, LangItem};
+
+/// Finding this many uses takes well under half of the steps that antt allows.
+const USES_IN_A_PART: usize = 60_000;
+
+/// Each part builds the crate's index again, which is most of its time and memory. So a crate has three
+/// parts, unless it has more full ones or is small.
+const USUAL_LAST_PART: usize = 2;
+
+const SHARED_CHECKS: &str = "shared_checks";
+
+/// About how many offers a function exports.
+const EXPORTS_OF_A_FUNCTION: usize = 2;
+
+/// Defines the crate's `code`, `own : CrateHeaders`, which imports none, and their `table`.
+#[never_panics]
+pub fn code_module(code: Term, headers: Term, header_table: Term) -> Module {
+    let mut generated = Module::new();
+    generated.take_level();
+    generated.define("code", linking("CrateCode"), code, None);
+    generated.define("own", typed("CrateHeaders"), headers, None);
+    generated.define(
+        "table",
+        staged("Headers", "HeaderTable"),
+        header_table,
+        None,
+    );
+    generated
+}
+
+/// The logic's `CrateCode`. It is what the program's theorem is about, so it lists exactly `mir`.
+#[never_panics]
+pub fn code_of(krate: &str, contracts: &[Contracts], mir: &Unit) -> Term {
+    let (mut types, mut impls, mut statics) = (Vec::new(), Vec::new(), Vec::new());
+    let mut locals = Vec::new();
+    for it in mir.declarations() {
+        let (id, term) = (
+            quote_id(it.id()),
+            own_declaration(krate, contracts, it).mir(),
+        );
+        match it.item().get() {
+            Declaration::Type(_) => types.push(Term::pair(id, term)),
+            Declaration::Impl(_) => impls.push(Term::pair(id, term)),
+            Declaration::Static(_) => statics.push(term),
+            Declaration::ThreadLocal(_) => locals.push(Term::pair(id, term)),
+        }
+    }
+
+    let mut functions = Vec::new();
+    for it in mir.functions() {
+        let term = stubs::cite_mir(krate, it);
+        functions.push(Term::pair(quote_id(it.id()), term));
+    }
+
+    Named::new()
+        .with("types", list(types))
+        .with("impls", list(impls))
+        .with("functions", list(functions))
+        .with("statics", list(statics))
+        .with("thread_locals", list(locals))
+        .into_record()
+}
+
+/// `theorem : CrateIsProved contents imports exports`, whatever the imported opaque types hide, and for
+/// some hidden parts of its own.
+///
+/// Given a sliced crate's headers, this also defines and returns its items.
+#[never_panics]
+pub fn layer_theorem(
+    plan: &Plan<'_>,
+    layer: &Divided<'_, '_>,
+    of_crate: &[Opaque],
+    contracts: &[Contracts],
+    sliced: Option<&[Defined]>,
+) -> Result<(Module, Leveled, Vec<Needs>), Error> {
+    let (selected, place) = (&layer.selected, layer.place);
+    let (mir, library) = (&selected.mir, place.path(Library::Gathered));
+    let own = |name: &str| place.cite(Library::Gathered, name);
+    let statement = |head: &str| {
+        linking(head)
+            .apply(own("contents"))
+            .apply(own("imports"))
+            .apply(own("exports"))
+    };
+
+    let mut generated = statements::module_for_any_target();
+    let mut opaque = of_crate.to_vec();
+    opaque.retain(|it| mir.declaration(it.id()).is_some());
+    let schemes = schemes::define(plan, selected, &opaque, &mut generated);
+    let plain = schemes::asked_by_others(plan, selected);
+    let instances = Own::find(plan, library.clone(), schemes, &plain)?;
+    let opaque = &each_instance(plan, &opaque, &instances);
+    let (imported, uses) = imports(plan, layer, of_crate, &instances);
+    generated.define(
+        "imports",
+        plan.for_any(&imported, linking("Uses")),
+        uses,
+        None,
+    );
+
+    let mut kept = kept_for_instances(plan, selected);
+    kept.extend(layer.kept.iter().copied());
+
+    // An exported closure may hold an imported opaque type, and an impl may extend one's.
+    let mut exported = opaque.clone();
+    exported.extend_from_slice(&imported);
+
+    // A closure may hold one of a lower layer's.
+    let mut held = opaque.clone();
+    for it in &imported {
+        if plan.is_own(it.id()) {
+            held.push(it.clone());
+        }
+    }
+    generated.define(
+        "export_table",
+        plan.for_any(
+            &exported,
+            quote::cite("RattleGenerated", "Tables", "Table").apply(linking("Use")),
+        ),
+        export_table(plan, selected, &instances, &kept),
+        None,
+    );
+    generated.define(
+        "exports",
+        plan.for_any(&exported, linking("Uses")),
+        quote::cite("RattleGenerated", "Tables", "entries").apply(own("export_table")),
+        None,
+    );
+
+    let described = list(
+        selected
+            .statics
+            .iter()
+            .map(|it| plan.static_item(it))
+            .collect(),
+    );
+    let contents = linking("contents_of")
+        .apply(place.cite(Library::Code, "code"))
+        .apply(described)
+        .apply(with_meanings(
+            mir,
+            &instances,
+            "type_rules_among",
+            rules::stated(plan, mir),
+        ))
+        .apply(provided(plan, mir, &instances));
+    generated.define(
+        "contents",
+        plan.for_any(&held, linking("Contents")),
+        contents,
+        None,
+    );
+
+    let mut ids = list(ids_in(mir).into_iter().map(|id| quote_id(id)).collect());
+    let meanings = instances.meanings(mir);
+    if !meanings.is_empty() {
+        let meanings = list(meanings.into_iter().map(|it| it.1).collect());
+        ids = goals::instances("ids_with").apply(meanings).apply(ids);
+    }
+    generated.define(
+        "ids",
+        plan.for_any(&held, list_type(linking("ℕ"))),
+        ids,
+        None,
+    );
+    let has_them = has_ids(&library);
+    by_refl(&mut generated, "has_ids", plan.for_any(&held, has_them));
+
+    for (function, method) in &selected.pointer_methods {
+        pointer_methods::define(plan, function, *method, &mut generated);
+    }
+
+    // An item with a built-in type's id would make the theorem empty.
+    let are_free = quote::cite("RattleGenerated", "Guards", "NoneIsReserved").apply(own("ids"));
+    by_refl(
+        &mut generated,
+        "no_id_is_reserved",
+        plan.for_any(&held, are_free),
+    );
+
+    rules::define_proofs(plan, mir, &mut generated);
+    let batches = Batches {
+        library: &library,
+        opaque,
+        imported: &imported,
+    };
+    define_proofs(plan, batches, selected, &instances, &mut generated);
+
+    let common = plan.with_groups(Vec::new(), Vec::new());
+    generated.define(COMMON_USES, linking("Uses"), common, None);
+    let shared = at_all_picked(plan, &library, opaque, in_parts(&library, "SharedChecks"));
+    check_shared(&mut generated, plan.for_any(&imported, shared));
+
+    let last = last_part_of_uses(count_uses(plan, selected, &instances));
+    let mut parts = Vec::new();
+    for index in 0..=last {
+        let part = in_parts(&library, "PartChecks")
+            .apply(Term::Number(last))
+            .apply(Term::Number(index));
+        parts.push(plan.for_any(&imported, at_all_picked(plan, &library, opaque, part)));
+    }
+    let parts = check_in_parts(&mut generated, &library, parts, None);
+
+    let summary = step_summary(plan, selected);
+    generated.define("step_summary", linking("StepSummary"), summary, None);
+    let has_steps = linking("HasStepSummary")
+        .apply(own("proofs"))
+        .apply(own("step_summary"));
+    by_refl(
+        &mut generated,
+        "has_steps",
+        plan.for_any(&imported, at_all_picked(plan, &library, opaque, has_steps)),
+    );
+
+    let mut claim = statement("CrateWithSteps").apply(own("step_summary"));
+    let mut proof = statement("crate_with_steps")
+        .apply(own("proofs"))
+        .apply(own("step_summary"))
+        .apply(
+            in_parts(&library, "checks_in_parts")
+                .apply(Term::Number(last))
+                .apply(own(SHARED_CHECKS))
+                .apply(parts),
+        )
+        .apply(own("has_steps"));
+
+    // Each type binds one variable in the proof, and a hidden one binds two in the claim. One with further
+    // levels isn't hidden, so that the verdict's instances agree with the theorem's on it.
+    let mut depth = opaque.len();
+    depth = depth.saturating_add(opaque.iter().filter(|it| it.levels().is_empty()).count());
+    for (index, it) in opaque.iter().enumerate().rev() {
+        if !it.levels().is_empty() {
+            depth = depth.saturating_sub(1);
+            (claim, proof) = (at_shown(&library, it, claim), at_shown(&library, it, proof));
+            continue;
+        }
+
+        depth = depth.saturating_sub(2);
+        let given = Term::LetInstance(Box::new(Term::Local(depth)), Box::new(claim));
+        claim = linking("Hiding")
+            .apply(it.hidden())
+            .apply(Term::lambda("_", given));
+        proof = at_picked(
+            plan,
+            it,
+            Named::new()
+                .with("hidden", Term::Local(index))
+                .with("theorem", proof)
+                .into_record(),
+        );
+    }
+
+    generated.define_opaque("theorem", plan.for_any(&imported, claim), proof, None);
+
+    let mut each = Vec::new();
+    if let Some(headers) = sliced {
+        let whole = Whole {
+            instances: &instances,
+            kept: &kept,
+            opaque,
+            imported: &imported,
+        };
+        each = define_items(plan, contracts, whole, selected, headers, &mut generated);
+    }
+    Ok((generated, instances.into_leveled(), each))
+}
+
+#[never_panics]
+fn in_parts(library: &ItemPath, head: &str) -> Term {
+    let mut term = linking(head);
+    for name in ["contents", "imports", "exports", "proofs", COMMON_USES] {
+        term = term.apply(Term::global(library, name));
+    }
+    term
+}
+
+/// Both of the logic's `SharedChecks` are in one definition, so that antt builds their index once.
+#[never_panics]
+fn check_shared(generated: &mut Module, statement: Term) {
+    let both = Term::pair(linking("refl"), linking("refl"));
+    generated.define_opaque(SHARED_CHECKS, statement, both, None);
+}
+
+#[never_panics]
+fn provided(plan: &Plan<'_>, mir: &Unit, instances: &Own) -> Term {
+    let declared = plan.uses_term(declared_uses(plan, mir), own_groups(plan, mir));
+    with_meanings(mir, instances, "uses_of", declared)
+}
+
+#[never_panics]
+fn has_ids(library: &ItemPath) -> Term {
+    quote::cite("RattleGenerated", "Guards", "HasIds")
+        .apply(Term::global(library, "contents"))
+        .apply(Term::global(library, "ids"))
+}
+
+/// Each of the crate's hidden parts, for the verdict.
+#[never_panics]
+pub fn define_parts(krate: &str, parts: &[Name], laws: &[Name], generated: &mut Module) {
+    for part in parts {
+        let hidden = Term::global(
+            &statements::Library::Contracts.path(krate),
+            &format!("{}-Hidden", part.as_str()),
+        );
+        let library = if laws.contains(part) {
+            Library::Theorems
+        } else {
+            Library::Private
+        };
+        generated.define(
+            part.as_str(),
+            hidden,
+            library.cite(krate, part.as_str()),
+            None,
+        );
+    }
+}
+
+#[never_panics]
+fn last_part_of_uses(uses: usize) -> u64 {
+    let most = (uses / USES_IN_A_PART).max(USUAL_LAST_PART);
+    last_part(uses, USES_IN_A_PART).min(most as u64)
+}
+
+#[never_panics]
+fn count_uses(plan: &Plan<'_>, selected: &Selected<'_, '_>, instances: &Own) -> usize {
+    let mut count: usize = 0;
+    for it in &selected.functions {
+        let each = it
+            .function
+            .uses()
+            .len()
+            .saturating_add(EXPORTS_OF_A_FUNCTION);
+        count = count.saturating_add(each.saturating_mul(
+            instances.of(plan, it.function.id()).len(),
+        ));
+    }
+    count
+}
+
+#[never_panics]
+fn at_all_picked(plan: &Plan<'_>, library: &ItemPath, opaque: &[Opaque], mut body: Term) -> Term {
+    for it in opaque.iter().rev() {
+        body = if it.levels().is_empty() {
+            at_picked(plan, it, body)
+        } else {
+            at_shown(library, it, body)
+        };
+    }
+    body
+}
+
+/// Binds the hidden parts that the author picked for one of the crate's opaque types.
+#[never_panics]
+pub fn at_picked(plan: &Plan<'_>, opaque: &Opaque, body: Term) -> Term {
+    let picked = Library::Theorems.cite(plan.krate(), &opaque.name());
+    Term::LetInstance(Box::new(picked), Box::new(body))
+}
+
+/// Those whose first value is a goal, since they aren't read-only.
+#[never_panics]
+pub fn described_statics(plan: &Plan<'_>, selected: &Selected<'_, '_>) -> Vec<Declared> {
+    let mut described = selected.statics.clone();
+    described.retain(|it| !is_plainly_read_only(plan, it));
+    described
+}
+
+/// Those whose proof of `Copy` or of its facts has uses.
+#[never_panics]
+fn types_with_laws(plan: &Plan<'_>, selected: &Selected<'_, '_>) -> Vec<ItemId> {
+    let mut types = Vec::new();
+    for it in selected.mir.declarations() {
+        if plan.ownership(it.id()).is_none() {
+            continue;
+        }
+        if plan.has_facts(it.id()) {
+            types.push(it.id());
+        }
+        for marker in plan.markers_of(it.id()) {
+            if plan.has_law(marker.id()) {
+                types.push(it.id());
+            }
+        }
+    }
+    types
+}
+
+/// A list, and then this part of what the types with further levels mean.
+#[never_panics]
+fn with_meanings(mir: &Unit, instances: &Own, part: &str, first: Term) -> Term {
+    let all = instances.meanings(mir);
+    if all.is_empty() {
+        return first;
+    }
+    let more = goals::instances(part).apply(list(all.into_iter().map(|it| it.1).collect()));
+    linking("joined").apply(list(vec![first, more]))
+}
+
+/// The opaque types that they mention, and the imports.
+#[never_panics]
+fn imports(
+    plan: &Plan<'_>,
+    layer: &Divided<'_, '_>,
+    of_crate: &[Opaque],
+    instances: &Own,
+) -> (Vec<Opaque>, Term) {
+    let selected = &layer.selected;
+    let (mut all, mut with_levels) = (BTreeMap::new(), Vec::new());
+    let mut others = BTreeMap::<Group, Term>::new();
+    for it in &selected.functions {
+        for instance in instances.of(plan, it.function.id()) {
+            all.extend(plan.linked_uses(it.function, instance));
+            others.extend(plan.of_the_host(it.function));
+            others.extend(stubs::imports(plan, &selected.mir, it.function));
+            others.extend(plan.inherited_body(it.function, instance));
+            others.extend(plan.meanings(it.function.asked(), Some(instance)));
+            for opaque in plan.opaque_asked_by(it.function, Some(instance)) {
+                if layer.imports(plan, opaque.id()) {
+                    push_if_new(&mut with_levels, opaque);
+                }
+            }
+        }
+    }
+    for it in described_statics(plan, selected) {
+        all.extend(plan.static_uses(it.id()));
+        others.extend(plan.static_host(it.id()));
+        let asked = plan.asked_beside(it.id());
+        others.extend(plan.meanings(&asked, Some(Instance::LOGIC)));
+    }
+    all.extend(facts::used_for_statics(plan, &selected.mir));
+    for ty in types_with_laws(plan, selected) {
+        all.extend(plan.law_uses(ty));
+        let asked = plan.asked_beside(ty);
+        for instance in instances.of(plan, ty) {
+            others.extend(plan.meanings(&asked, Some(instance)));
+        }
+    }
+    for it in &rules::with_rules(plan, &selected.mir) {
+        for instance in instances.of(plan, it.id()) {
+            others.extend(plan.rules_beside(it.id(), Some(instance)));
+        }
+    }
+
+    // Grouped by crate, since the verdict first tries the crate that had the previous import.
+    let mut uses: Uses = all.into_iter().collect();
+    uses.sort_by_key(|(it, _)| plan.items().find(it.id()).map(|item| item.krate()));
+    let mut groups = plan.groups(&uses);
+    groups.extend(others.into_iter());
+    uses.retain(|(it, _)| layer.imports(plan, it.id()));
+    groups.retain(|(it, _)| it.item().is_none_or(|id| layer.imports(plan, id)));
+
+    let imported: Vec<Use> = uses.iter().map(|it| it.0).collect();
+    let mut opaque = plan.opaque_in(&imported);
+    for it in of_crate {
+        if layer.imports(plan, it.id()) && plan.level_count(it.id()) == 0 {
+            push_if_new(&mut opaque, it.clone());
+        }
+    }
+
+    // A method's contract mentions what its supertraits' impls return, even if it uses none of them.
+    for it in &selected.functions {
+        for other in plan.results_under(it.function.id()) {
+            if layer.imports(plan, other.id()) {
+                push_if_new(&mut opaque, other);
+            }
+        }
+    }
+    opaque.append(&mut with_levels);
+    (opaque, plan.uses_term(uses, groups))
+}
+
+#[never_panics]
+fn ids_in(mir: &Unit) -> BTreeSet<ItemId> {
+    let mut ids = BTreeSet::new();
+    ids.extend(mir.declarations().iter().map(|it| it.id()));
+    ids.extend(mir.functions().iter().map(|it| it.id()));
+    ids
+}
+
+/// The verdict may add instances, which find these among the exports.
+#[never_panics]
+fn kept_for_instances(plan: &Plan<'_>, selected: &Selected<'_, '_>) -> BTreeSet<ItemId> {
+    let mut kept = BTreeSet::new();
+    for it in &selected.functions {
+        if plan.level_count(it.function.id()) > 0 {
+            kept.extend(it.function.uses().iter().map(|it| it.id()));
+        }
+    }
+    kept
+}
+
+/// If a function shares a declaration's id, its list has that one's uses too.
+#[never_panics]
+fn export_table(
+    plan: &Plan<'_>,
+    selected: &Selected<'_, '_>,
+    instances: &Own,
+    kept: &BTreeSet<ItemId>,
+) -> Term {
+    let mut lists = BTreeMap::new();
+    for it in selected.mir.declarations() {
+        let uses = facts::exported_by(plan, it.id());
+        lists.insert(it.id(), with_own_groups(plan, uses));
+    }
+
+    for it in &selected.functions {
+        let id = it.function.id();
+        let all = instances.of(plan, id);
+        if it.callee.is_exported() || kept.contains(&id) {
+            lists.insert(id, exports_of(plan, it, &all, kept.contains(&id)));
+        }
+    }
+    for (ty, meaning) in instances.meanings(&selected.mir) {
+        if let Some(others) = lists.remove(&ty) {
+            let both = vec![Term::project(meaning, "uses"), others];
+            lists.insert(ty, linking("joined").apply(list(both)));
+        }
+    }
+    for (function, _) in &selected.pointer_methods {
+        lists.insert(function.id(), at_each_reach(plan, function.id()));
+    }
+    table(lists.into_iter().collect())
+}
+
+#[never_panics]
+fn at_each_reach(plan: &Plan<'_>, function: ItemId) -> Term {
+    let mut uses = plan.uses_of(function, Reach::Partial);
+    uses.append(&mut plan.uses_of(function, Reach::Lower));
+    with_own_groups(plan, uses)
+}
+
+#[never_panics]
+fn exports_of(
+    plan: &Plan<'_>,
+    provable: &Provable<'_, '_>,
+    instances: &[Instance],
+    is_kept: bool,
+) -> Term {
+    let (function, mut uses) = (provable.function, Vec::new());
+    for instance in instances {
+        for reach in [Reach::Partial, Reach::Lower] {
+            uses.append(&mut plan.uses_of_instance(function, *instance, reach));
+        }
+        if is_kept && function.is_recursive() {
+            uses.append(&mut plan.uses_of_instance(function, *instance, Reach::Cycle));
+        }
+    }
+
+    let mut all = with_own_groups(plan, uses);
+    for instance in instances {
+        if let types::Owner::Trait(..) = provable.callee.function.get().owner() {
+            for reach in [Reach::Partial, Reach::Lower] {
+                for (_, offer) in plan.uses_of_instance(function, *instance, reach) {
+                    all = quote::cons(linking("with_body").apply(offer), all);
+                }
+            }
+        }
+        if let Some(specified) = plan.specified(&provable.callee) {
+            let levels = instance.levels(plan.level_count(function.id()));
+            let spec = linking("spec_use").apply(at_levels(specified, &levels));
+            all = quote::cons(with_number(instance.number(), spec), all);
+        }
+    }
+    all
+}
+
+#[never_panics]
+fn with_own_groups(plan: &Plan<'_>, uses: Uses) -> Term {
+    let mut groups = plan.groups(&uses);
+    groups.retain(|(it, _)| plan.is_own_group(*it));
+    plan.uses_term(uses, groups)
+}
+
+#[never_panics]
+fn declared_uses(plan: &Plan<'_>, mir: &Unit) -> Uses {
+    let mut uses = Vec::new();
+    for it in mir.declarations() {
+        uses.append(&mut plan.uses_of(it.id(), Reach::Partial));
+    }
+    uses
+}
+
+#[never_panics]
+fn own_groups(plan: &Plan<'_>, mir: &Unit) -> Groups {
+    let mut groups = plan.groups(&declared_uses(plan, mir));
+    groups.retain(|(it, _)| plan.is_own_group(*it));
+    groups
+}
+
+#[never_panics]
+fn marker_proofs(plan: &Plan<'_>, mir: &Unit, depth: usize) -> Term {
+    let mut lists = Vec::new();
+    for (group, _) in own_groups(plan, mir) {
+        if let Group::Marker(id, _) = group {
+            lists.extend(marker_proof(plan, id, depth));
+        }
+    }
+    linking("joined").apply(list(lists))
+}
+
+/// As a list.
+#[never_panics]
+fn marker_proof(plan: &Plan<'_>, id: ItemId, depth: usize) -> Option<Term> {
+    match plan.with_law(id) {
+        Some(item) => Some(list(vec![law_proof(plan, item, depth)])),
+        None => plan.marker_proofs(id),
+    }
+}
+
+#[never_panics]
+fn law_proof(plan: &Plan<'_>, item: &Item, depth: usize) -> Term {
+    let path = item.path();
+    logic("by_copy_goal")
+        .apply(Library::Goals.cite(plan.krate(), &part_name(path, "uses")))
+        .apply(statements::Library::Contracts.cite(path, "law"))
+        .apply(at_each_setting(Library::Theorems.cite(plan.krate(), &name_of(path)), depth))
+}
+
+/// A function's `spec` follows from its goal and from its conjuncts that aren't triples.
+#[never_panics]
+fn spec_proof(
+    plan: &Plan<'_>,
+    function: &Planned,
+    specified: Term,
+    callee: &Callee<'_>,
+    depth: usize,
+) -> Term {
+    let (summary, is_locking) = (callee.summary, callee.is_locking());
+    let offer = if summary.is_releasing_drop() {
+        Offer::Releasing
+    } else {
+        Offer::Plain
+    };
+    let mut proof = linking(if is_locking {
+        "ranked_changing_spec"
+    } else {
+        "ranked_spec"
+    })
+    .apply(quote_index(function.rank()))
+    .apply(function.cite(Library::Goals, "uses"))
+    .apply(function.cite(Library::Src, ""))
+    .apply(specified);
+    if !is_locking {
+        proof = proof.apply(function.size(Offer::Plain));
+    }
+    proof
+        .apply(at_each_setting(
+            Library::Theorems.cite(plan.krate(), &function.goal_name(offer)),
+            depth,
+        ))
+        .apply(at_each_setting(
+            Library::Theorems.cite(plan.krate(), &format!("{}-spec", function.name())),
+            depth,
+        ))
+}
+
+#[never_panics]
+fn is_plainly_read_only(plan: &Plan<'_>, it: &Declared) -> bool {
+    plan.read_only(it.id()).is_some() && !plan.held.contains_key(&it.id())
+}
+
+#[never_panics]
+fn static_proof(plan: &Plan<'_>, declared: &Declared, depth: usize) -> Term {
+    if is_plainly_read_only(plan, declared) {
+        return linking("proved_read_only").apply(declared.mir());
+    }
+
+    let (krate, name) = (plan.krate(), declared.name());
+    linking("proved_static")
+        .apply(Library::Goals.cite(krate, &format!("{name}-uses")))
+        .apply(plan.static_item(declared))
+        .apply(at_each_setting(Library::Theorems.cite(krate, name), depth))
+}
+
+/// `λ R S. theorem ⦃R⦄ ⦃S⦄`, under `depth` variables.
+#[never_panics]
+fn at_each_setting(mut theorem: Term, depth: usize) -> Term {
+    for level in [depth.saturating_add(1), depth] {
+        theorem = Term::LetInstance(Box::new(Term::Local(level)), Box::new(theorem));
+    }
+    Term::lambda("R", Term::lambda("S", theorem))
+}
+
+/// A `RankedFunction` for each offer, and one for the `spec`.
+#[never_panics]
+fn ranked_proofs(plan: &Plan<'_>, provable: &Provable<'_, '_>, depth: usize) -> Vec<Term> {
+    let (function, callee, mut all) = (provable.function, &provable.callee, Vec::new());
+    for offer in callee.offers() {
+        let (rank, uses) = (
+            quote_index(function.rank()),
+            function.cite(Library::Goals, "uses"),
+        );
+        let ranked = if callee.is_shared_default() {
+            linking("by_inherited_goal")
+                .apply(rank)
+                .apply(linking("inherited_index").apply(quote_id(function.id())))
+                .apply(uses)
+                .apply(function.cite(Library::Goals, "default"))
+                .apply(callee.contract(offer))
+                .apply(function.size(offer))
+        } else {
+            linking("ranked")
+                .apply(rank)
+                .apply(uses)
+                .apply(function.cite(Library::Src, ""))
+                .apply(callee.claim(offer, function.size(offer)))
+        };
+        let theorem = Library::Theorems.cite(plan.krate(), &function.goal_name(offer));
+        let mut proof = ranked.apply(at_each_setting(theorem, depth));
+        if offer == Offer::Plain && is_step(callee) {
+            proof = with_step(plan.krate(), function, proof);
+        }
+        if plan.is_table_reader(function.id()) {
+            proof = linking("given_constants")
+                .apply(proof)
+                .apply(linking("refl"));
+        }
+        all.push(proof);
+    }
+    if let Some(specified) = plan.specified(callee) {
+        all.push(spec_proof(plan, function, specified, callee, depth));
+    }
+    all
+}
+
+/// The step ids and sorted declared function ids of `selected`'s `CrateProofs`.
+#[never_panics]
+fn step_summary(plan: &Plan<'_>, selected: &Selected<'_, '_>) -> Term {
+    let (mut steps, mut declared, mut pointer_ids) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for (function, _) in &selected.pointer_methods {
+        declared.insert(function.id());
+        pointer_ids.insert(function.id());
+    }
+    for it in &selected.functions {
+        let id = it.function.id();
+        declared.insert(plan.items().shared_default(id).unwrap_or(id));
+        if !stubs::has_stub(plan.items(), &selected.mir, id)
+            && plan.level_count(id) == 0
+            && is_step(&it.callee)
+            && plan.specified(&it.callee).is_none()
+            && !pointer_ids.contains(&id)
+        {
+            let offers = it.callee.offers();
+            let mut only_plain = !offers.is_empty();
+            for offer in offers {
+                if offer != Offer::Plain {
+                    only_plain = false;
+                }
+            }
+            if only_plain {
+                steps.push(quote_id(id));
+            }
+        }
+    }
+    let declared = declared.into_iter().map(|id| quote_id(id)).collect();
+    Named::new()
+        .with("steps", list(steps))
+        .with("declared", list(declared))
+        .into_record()
+}
+
+/// Whether its plain offer is a step's, which its crate's checks prove under `Step-{id}`.
+#[never_panics]
+fn is_step(callee: &Callee<'_>) -> bool {
+    !callee.is_shared_default() && callee.item().lang() == Some(LangItem::WithAddrInbounds)
+}
+
+/// The step's `RankedFunction`, which also says that each row of its offer keeps it inside its block.
+#[never_panics]
+fn with_step(krate: &str, function: &Planned, ranked: Term) -> Term {
+    let checks = descriptions::library(krate).child("checks");
+    let claim = Term::global(&checks, &format!("Step-{}", function.id().to_bits()));
+    let steps = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("Staged")
+        .child("Steps");
+    linking("with_step")
+        .apply(ranked)
+        .apply(function.size(Offer::Plain))
+        .apply(Term::global(&steps, "facts_of").apply(claim))
+        .apply(linking("refl"))
+}
+
+/// The logic's `CrateProofs`, from its lists of functions.
+#[never_panics]
+fn crate_proofs(
+    plan: &Plan<'_>,
+    library: &ItemPath,
+    selected: &Selected<'_, '_>,
+    instances: &Own,
+    depth: usize,
+    (functions, more_specs, height): (Term, Term, u32),
+) -> Term {
+    let mir = &selected.mir;
+    let copies = marker_proofs(plan, mir, depth);
+    Named::new()
+        .with("functions", functions)
+        .with("more_specs", more_specs)
+        .with("copies", with_meanings(mir, instances, "copies_of", copies))
+        .with(
+            "statics",
+            list(
+                selected
+                    .statics
+                    .iter()
+                    .map(|it| static_proof(plan, it, depth))
+                    .collect(),
+            ),
+        )
+        .with("weakenings", quote::nil())
+        .with(
+            "rules",
+            with_meanings(
+                mir,
+                instances,
+                "rules_among",
+                rules::proved(plan, library, mir),
+            ),
+        )
+        .with("laws", facts::proved(plan, mir, depth))
+        .with("height", quote_index(height))
+        .into_record()
+}

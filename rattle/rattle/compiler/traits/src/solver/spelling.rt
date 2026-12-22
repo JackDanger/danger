@@ -1,0 +1,394 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The witness that tells one type from all others, for `Any`.
+//!
+//! `core` has one `impl<T, const HASH: usize, A: Arguments, N: Template> Spelled for T`. `N` has the
+//! letters of `T`'s name, `A` lists what fills its holes, and `HASH` is a hash of `N`.
+//!
+//! MIR's type has the witnesses that it holds. Generic code clones a tuple or an array by its `Copy`
+//! or by its parts, and the library's may drop one by its `Copy`. A type that may hold such a
+//! witness has more than one id, and isn't `Any`.
+
+mod template;
+
+ghost { from Rattle.traits.specs.Assumptions use HasAsked, HasFound };
+ghost { from Rattle.traits.specs.Solving use Continues, IsReady };
+ghost { from Rattle.types.specs.Known use AddsNode, AddsNothing, IsTrait };
+ghost { from Rattle.types.specs.Ranges use AddsGoals, HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from Rattle.types.types use head-Head as Head };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::{Asked, Found, Solver};
+use crate::bounds::impl_witness;
+use crate::impls::{candidate, of_trait};
+use base::{ItemId, SmallVec};
+use template::Template;
+use types::proved::Inference;
+use types::{Goal, Head, ItemKind, LangItem, Parameter, Ty, UnknownKind};
+use walk::Seen;
+
+/// That of a returned `impl Trait`, until it is revealed. No template has it.
+pub(crate) const HIDDEN_HASH: u64 = 1 << 32;
+
+/// A proof takes a const argument of up to 32 bits in any position.
+const BYTES_IN_WORD: usize = 4;
+
+const BYTES_IN_LETTERS: usize = 4 * BYTES_IN_WORD;
+
+/// The word at `index` in the `Letters` that starts at this byte. Zeros follow the text.
+fn word_at(text: &[u8], start: usize, index: usize) -> u64 {
+    let first = start.saturating_add(index.saturating_mul(BYTES_IN_WORD));
+    let mut word = 0u64;
+    for offset in 0..BYTES_IN_WORD {
+        let byte = text.get(first.saturating_add(offset)).copied().unwrap_or(0);
+        word = word.wrapping_mul(256) | byte as u64;
+    }
+    word
+}
+
+/// `Letters<A, B, C, D, rest>`
+fn with_letters(
+    inference: &mut Inference,
+    letters: ItemId,
+    text: &[u8],
+    start: usize,
+    rest: Ty,
+) -> Ty
+    requires { Has inference.old.table rest }
+    ensures keeps { AddsNode inference.old.table inference.new.table (Head.Named letters) 5 }
+    ensures has { Has inference.new.table result }
+{
+    let a = inference.leaf(Head::Number(word_at(text, start, 0)));
+    let b = inference.leaf(Head::Number(word_at(text, start, 1)));
+    let c = inference.leaf(Head::Number(word_at(text, start, 2)));
+    let d = inference.leaf(Head::Number(word_at(text, start, 3)));
+    inference.make(Head::Named(letters), &[], &[a, b, c, d, rest])
+}
+
+/// `(T, rest)` for a type, and `([(); N], (), rest)` for a number.
+fn with_argument(inference: &mut Inference, argument: Ty, is_number: bool, rest: Ty) -> Ty
+    requires argument { Has inference.old.table argument }
+    requires rest { Has inference.old.table rest }
+    ensures keeps { AddsNothing inference.old.table inference.new.table }
+    ensures has { Has inference.new.table result }
+{
+    if !is_number {
+        return inference.tuple(&[argument, rest]);
+    }
+    let unit = inference.tuple(&[]);
+    let array = inference.make(Head::Array, &[], &[unit, argument]);
+    inference.tuple(&[array, unit, rest])
+}
+
+/// The first is outermost.
+fn list_of(inference: &mut Inference, arguments: &[Ty], are_numbers: &[bool]) -> Ty
+    requires { HasAll inference.old.table arguments.now }
+    ensures keeps { AddsNothing inference.old.table inference.new.table }
+    ensures has { Has inference.new.table result }
+{
+    let mut list = inference.tuple(&[]);
+    for done in 0..arguments.len() {
+        let index = arguments.len() - 1 - done;
+        let is_number = matches!(are_numbers.get(index), Some(true));
+        list = with_argument(inference, arguments[index], is_number, list);
+    }
+    list
+}
+
+/// Whether all code writes a type's witnesses alike.
+#[derive(Clone, Copy)]
+enum Held {
+    Fixed,
+    Varying,
+    Unknown,
+}
+
+/// Whether it is a tuple or an array, or may be one.
+fn may_have_parts(head: Head) -> bool {
+    matches!(
+        head,
+        Head::Tuple | Head::Array | Head::MaybeUninit | Head::Parameter(_) | Head::Part(_)
+    )
+}
+
+impl Solver<'_> {
+    pub(super) fn spell(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        next: &mut Vec<Goal>,
+    ) -> Found
+        requires ready { IsReady self.now inference.old }
+        requires asked { HasAsked inference.old.table asked.now }
+        requires is_trait { IsTrait self.now.items.now asked.now.trait_id }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has { HasFound inference.new.table result }
+    {
+        let head = inference.head(asked.self_ty);
+        if matches!(head, Head::Unknown(_)) {
+            return Found::Unsure;
+        }
+        let listed = self.impls.blanket(asked.trait_id);
+        let blanket = of_trait(self.items, listed, asked.trait_id, 1);
+        let Some(&id) = blanket.as_slice().first() else {
+            return Found::Nothing;
+        };
+        let Some((item, _)) = candidate(self.items, id, asked.trait_id) else {
+            return Found::Nothing;
+        };
+
+        let is_hidden = matches!(head, Head::Named(id) if self.items.is_returned(id));
+        match self.held_witnesses(inference, asked.self_ty) {
+            Held::Unknown if !is_hidden => return Found::Unsure,
+            Held::Varying if !is_hidden => return Found::Nothing,
+            _ => {}
+        }
+
+        let Some(arguments) = self.spelled_arguments(inference, asked.self_ty, is_hidden) else {
+            return Found::Nothing;
+        };
+        if arguments.len() != item.generics().parameters().len() {
+            inference.note_flaw();
+            return Found::Nothing;
+        }
+        inference.require_bounds(item, arguments.as_slice(), next);
+        Found::Witness(impl_witness(inference, item, arguments.as_slice()))
+    }
+
+    /// `T`, `HASH`, `A`, `N` and a witness for each of the last two.
+    fn spelled_arguments(
+        &self,
+        inference: &mut Inference,
+        ty: Ty,
+        is_hidden: bool,
+    ) -> Option<SmallVec<Ty>>
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table ty }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures has { IfSome result (HasAll inference.new.table) }
+    {
+        let mut name = Template::new();
+        let (arguments, hash) = if is_hidden {
+            (SmallVec::new(), HIDDEN_HASH)
+        } else {
+            let arguments = template::write(self.items, inference, ty, &mut name)?;
+            (arguments, ItemId::root(name.text.as_str()).to_bits() >> 32)
+        };
+
+        let list = list_of(
+            inference,
+            arguments.as_slice(),
+            name.takes_number.as_slice(),
+        );
+        let letters = self.letters_of(inference, name.text.as_str().as_bytes())?;
+        let hash = inference.leaf(Head::Number(hash));
+        let for_list = inference.fresh(UnknownKind::Any);
+        let for_letters = inference.fresh(UnknownKind::Any);
+        Some(SmallVec::from_slice(&[ty, hash, list, letters, for_list, for_letters]))
+    }
+
+    /// The first are outermost.
+    fn letters_of(&self, inference: &mut Inference, text: &[u8]) -> Option<Ty>
+        requires { IsReady self.now inference.old }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures has { IfSome result (Has inference.new.table) }
+    {
+        let letters = self.items.known_lang(LangItem::Letters)?;
+        let count = text.len().saturating_add(BYTES_IN_LETTERS - 1) / BYTES_IN_LETTERS;
+        let mut list = inference.tuple(&[]);
+        for done in 0..count {
+            let start = (count - 1 - done).saturating_mul(BYTES_IN_LETTERS);
+            list = with_letters(inference, letters, text, start, list);
+        }
+        Some(list)
+    }
+
+    /// It gives `None` if `NotGeneric`'s impl may apply.
+    pub(super) fn refuse_generic(&self, inference: &Inference, ty: Ty) -> Option<Found>
+        requires ready { IsReady self.now inference.now }
+        requires has { Has inference.now.table ty }
+        ensures { (found : _) → result ≡ Some found → HasFound inference.now.table found }
+    {
+        match inference.head(ty) {
+            Head::Unknown(_) => Some(Found::Unsure),
+            Head::Named(id) if self.items.is_returned(id) => Some(Found::Nothing),
+            Head::Named(_) if self.type_arguments(inference, ty).is_empty() => None,
+            _ => Some(Found::Nothing),
+        }
+    }
+
+    /// It gives `None` if `IsEnum`'s impl may apply.
+    pub(super) fn refuse_unless_enum(&self, head: Head) -> Option<Found>
+        ensures { (table : _) (found : _) → result ≡ Some found → HasFound table found }
+    {
+        match head {
+            Head::Unknown(_) => Some(Found::Unsure),
+            Head::Named(id) if self.is_enum(id) => None,
+            _ => Some(Found::Nothing),
+        }
+    }
+
+    fn is_enum(&self, id: ItemId) -> bool {
+        match self.items.find(id) {
+            Some(item) => matches!(item.kind(), ItemKind::Type(it) if it.is_enum()),
+            None => false,
+        }
+    }
+
+    /// Its type arguments are spelled in turn, so only its witnesses are read.
+    fn held_witnesses(&self, inference: &Inference, ty: Ty) -> Held
+        requires { Has inference.now.table ty }
+    {
+        let (mut pending, mut seen, mut held) = (Vec::new(), Seen::new(), Held::Fixed);
+        self.add_parts(inference, ty, false, &mut pending);
+        while let Some((part, is_witness)) = pending.pop() {
+            if is_witness && self.may_vary(inference, part) {
+                return Held::Varying;
+            }
+            if is_witness && matches!(inference.head(part), Head::Unknown(_)) {
+                held = Held::Unknown;
+            }
+            if seen.is_new(inference.resolve(part)) {
+                self.add_parts(inference, part, true, &mut pending);
+            }
+        }
+        held
+    }
+
+    /// Each comes with whether it is a witness.
+    fn add_parts(
+        &self,
+        inference: &Inference,
+        whole: Ty,
+        adds_types: bool,
+        pending: &mut Vec<(Ty, bool)>,
+    )
+        requires whole { Has inference.now.table whole }
+        requires pending { All (λ it. Has inference.now.table it.0) pending.old }
+        ensures { All (λ it. Has inference.now.table it.0) pending.new }
+    {
+        let (head, parts) = inference.node(whole);
+        for index in 0..parts.len() {
+            let is_witness = self.takes_witness_at(head, index);
+            if is_witness || adds_types {
+                pending.push((parts[index], is_witness));
+            }
+        }
+    }
+
+    fn takes_witness_at(&self, head: Head, index: usize) -> bool {
+        match head {
+            Head::Named(id) | Head::Impl(id) => match self.items.find(id) {
+                Some(item) => matches!(
+                    item.generics().parameters().get(index),
+                    Some(Parameter::Witness(_))
+                ),
+                None => false,
+            },
+            Head::BuiltIn(_) => index > 0,
+            Head::Part(_) | Head::Apply(_) => index == 0,
+            _ => false,
+        }
+    }
+
+    /// A caller picks a parameter, and a function's body what a returned type's impl forwards to.
+    fn may_vary(&self, inference: &Inference, witness: Ty) -> bool
+        requires { Has inference.now.table witness }
+    {
+        let (head, parts) = inference.node(witness);
+        let first = match parts {
+            &[ty, ..] => Some(inference.head(ty)),
+            [] => None,
+        };
+        let (shown, subject) = match head {
+            Head::Parameter(_) | Head::Part(_) | Head::Apply(_) => return true,
+            Head::Impl(id) if self.items.is_returned_impl(id) => return true,
+            Head::Impl(id) => (self.items.implemented_by(id), self.subject_of(id, first)),
+            Head::BuiltIn(trait_id) => (Some(trait_id), first),
+            _ => return false,
+        };
+        let (Some(trait_id), Some(of)) = (shown, subject) else {
+            return false;
+        };
+        if self.items.lang(LangItem::Drop) == Some(trait_id)
+            && matches!(of, Head::Tuple | Head::Array)
+        {
+            return self.drops_by_copy(inference, witness);
+        }
+        let lang = |it| self.items.lang(it) == Some(trait_id);
+        (lang(LangItem::Drop) || lang(LangItem::Clone))
+            && (may_have_parts(of)
+                || (self.goes_by_copy(head, parts.len()) && self.lists_impl_for(trait_id, of)))
+    }
+
+    fn lists_impl_for(&self, trait_id: ItemId, head: Head) -> bool {
+        let listed = self.impls.for_head(trait_id, head);
+        listed
+            .iter()
+            .any(|id| self.items.implemented_by(*id) == Some(trait_id))
+    }
+
+    /// For a tuple or an array. One that goes by its parts is the same everywhere.
+    fn drops_by_copy(&self, inference: &Inference, witness: Ty) -> bool
+        requires { Has inference.now.table witness }
+    {
+        match inference.node(witness) {
+            (Head::Impl(id), _) => self.items.lang(LangItem::DropForCopy) == Some(id),
+            (_, &[_, by]) =>
+                matches!(inference.head(by), Head::BuiltIn(id) if self.items.lang(LangItem::Copy) == Some(id)),
+            _ => false,
+        }
+    }
+
+    /// A `T: Copy` has this witness even where the argument has an impl of its own.
+    fn goes_by_copy(&self, witness: Head, part_count: usize) -> bool {
+        match witness {
+            Head::Impl(id) => {
+                self.items.lang(LangItem::DropForCopy) == Some(id)
+                    || self.items.lang(LangItem::CloneForCopy) == Some(id)
+            }
+            _ => part_count > 1,
+        }
+    }
+
+    /// An impl for any type has that type first.
+    fn subject_of(&self, id: ItemId, first: Option<Head>) -> Option<Head> {
+        match self.items.find(id)?.self_head()? {
+            Head::Parameter(_) => first,
+            head => Some(head),
+        }
+    }
+
+    /// MIR's type keeps the constants and witnesses.
+    fn type_arguments(&self, inference: &Inference, ty: Ty) -> SmallVec<Ty>
+        requires { Has inference.now.table ty }
+        ensures { HasAll inference.now.table result }
+    {
+        let (head, children) = (inference.head(ty), inference.children(ty));
+        let mut types = SmallVec::new();
+        for index in 0..children.len() {
+            if self.takes_type_at(head, index) {
+                types.push(children[index]);
+            }
+        }
+        types
+    }
+
+    fn takes_type_at(&self, head: Head, index: usize) -> bool {
+        match head {
+            Head::Named(id) => match self.items.find(id) {
+                Some(item) => matches!(
+                    item.generics().parameters().get(index),
+                    Some(Parameter::Type(_))
+                ),
+                None => true,
+            },
+            Head::Array => index == 0,
+            _ => true,
+        }
+    }
+}

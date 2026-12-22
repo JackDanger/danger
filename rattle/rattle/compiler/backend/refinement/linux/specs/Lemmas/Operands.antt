@@ -1,0 +1,530 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a system call's registers stand for, by its row in the table.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.linux.specs.Executable use are_clear
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use of_member
+from RattleCallTable.Abi.Sysno use Sysno
+from RattleCallTable.Linux.External.Signature use Extent
+from RattleDenotation.Platform use SystemCall
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use all, bind, find, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleLinux.Calls use command_index
+from RattleLinux.Proofs use
+    Indirect, Row, as_computed, call_of, call_table, indirect_call, indirect_calls, indirect_row,
+    kinds_of, last_calls, open_, rows
+from RattleLinux.SystemCalls use
+    address_at, command_of, exit_group, has_command, has_no_address, is_joined, lacks_address,
+    linux_calls, may_start, may_take, name_for, padded, passes_test, report, same_name, starts_with
+from RattleLinux.Translation use
+    Form, Kind, any_bytes, ends_at_first_zero, has_forms, keeps_apart, may_be_null, may_lend,
+    size_of
+from RattleLists.Cases use both_true, both_true as and_right, by_test as by_bool
+from RattleThreads.Kernel use Service, Transfer, bytes_in, finds_transfer, sent_from
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, ltb
+use native.List as Lists
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], drop, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, transport, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+pub data Operand (Word : Type 0) : Type 0 where
+  narrow wide : Word → Operand Word
+  a_path : (start : Word) (size : ℕ) → Operand Word
+  sending filling : (start : Word) → Extent → (is_counted : Bool) (count : ℕ) → Operand Word
+  updating : (start : Word) → Extent → Form → (count : ℕ) → Operand Word
+
+-- A buffer that the call may fill.
+pub record Room (Word : Type 0) : Type 0 where
+  pub start : Word
+  pub size : ℕ
+  -- How much the call fills if it gives this result.
+  pub least : (result : ℕ) → ℕ
+
+-- Only the low half of a narrow argument counts.
+abbrev pub counts_by : List Kind → (low whole : ℕ → ℕ) (index : ℕ) → ℕ
+counts_by kinds low whole i = elim (get_or kinds i Kind.unknown) [
+  | Kind.narrow ↦ low i
+  | _ ↦ whole i
+]
+
+abbrev pub counts_in : List Kind → (word : ℕ → ℕ) (index : ℕ) → ℕ
+counts_in kinds word = counts_by kinds (λ i. word i % 2 ^ 32) word
+
+abbrev pub count_for : (counts : ℕ → ℕ) → Extent → ℕ
+count_for counts extent = elim extent [ Extent.items index _ ↦ counts index | _ ↦ 0 ]
+
+-- Up to and with the first zero, if that is among the next `left` bytes.
+unfoldable pub path_size : (bytes : ℕ → ℕ) (left start : ℕ) → ℕ
+path_size _ zero _ = 0
+path_size bytes (suc left) start =
+    cond (eqb (bytes start) 0) 1 (suc (path_size bytes left (suc start)))
+
+pub path_has_bytes : (bytes : ℕ → ℕ) (start size : ℕ)
+    → ends_at_first_zero (bytes_in bytes start size) ≡ true
+    → ltb 0 size ≡ true
+path_has_bytes _ _ zero never = never
+path_has_bytes _ _ (suc _) _ = grind_qf
+
+mod _ {Word : Type 0} where
+  abbrev pub kind_in : Operand Word → Kind
+  kind_in (narrow _) = Kind.narrow
+  kind_in (wide _) = Kind.wide
+  kind_in (a_path _ _) = Kind.path
+  kind_in (sending _ extent is_counted _) = Kind.input extent is_counted
+  kind_in (filling _ extent is_counted _) = Kind.output extent is_counted
+  kind_in (updating _ extent form _) = Kind.updated extent form
+
+  abbrev pub word_of : Operand Word → Word
+  word_of (narrow word) = word
+  word_of (wide word) = word
+  word_of (a_path start _) = start
+  word_of (sending start _ _ _) = start
+  word_of (filling start _ _ _) = start
+  word_of (updating start _ _ _) = start
+
+  abbrev pub room_for : (start : Word) → Extent → (is_counted : Bool) (count : ℕ) → Room Word
+  room_for start extent is_counted count = record {
+    start = start;
+    size = size_of extent count;
+    least = λ result. cond is_counted (min (size_of extent result) (size_of extent count)) 0;
+  }
+
+  mod _ (number : Word → ℕ) where
+    mod _ (word : ℕ → Word) (bytes counts : ℕ → ℕ) where
+      abbrev pub operand_at : (index : ℕ) → Kind → Operand Word
+      operand_at i Kind.narrow = narrow (word i)
+      operand_at i Kind.path = a_path (word i) (path_size bytes 4096 (number (word i)))
+      operand_at i (Kind.input extent is_counted) =
+          sending (word i) extent is_counted (count_for counts extent)
+      operand_at i (Kind.output extent is_counted) =
+          filling (word i) extent is_counted (count_for counts extent)
+      operand_at i (Kind.updated extent form) =
+          updating (word i) extent form (count_for counts extent)
+      operand_at i _ = wide (word i)
+
+      abbrev pub operands_from : (index : ℕ) → List Kind → List (Operand Word)
+      operands_from _ [] = []
+      operands_from i (first ∷ rest) = operand_at i first ∷ operands_from (suc i) rest
+
+    abbrev pub is_absent : Operand Word → Bool
+    is_absent (sending start _ false _) = eqb (number start) 0
+    is_absent (filling start _ false _) = eqb (number start) 0
+    is_absent (updating start _ any_bytes _) = eqb (number start) 0
+    is_absent _ = false
+
+    -- A null pointer is only a number.
+    abbrev pub resolved : Operand Word → Operand Word
+    resolved it = cond (is_absent it) (wide (word_of it)) it
+
+    -- This computes, for each way that the pointers can be null.
+    abbrev pub by_nulls : {A : Type 0} → (List (Operand Word) → A) → List (Operand Word) → A
+    by_nulls f [] = f []
+    by_nulls {A} f (first ∷ rest) = elim (is_absent first) as (λ _. A) [
+      | true ↦ by_nulls (λ later. f (wide (word_of first) ∷ later)) rest
+      | false ↦ by_nulls (λ later. f (first ∷ later)) rest
+    ]
+
+    pub as_resolved : {A : Type 0} (f : List (Operand Word) → A) (operands : List (Operand Word))
+        → by_nulls f operands ≡ f (map resolved operands)
+    as_resolved _ [] = refl
+    as_resolved f (first ∷ rest) =
+        by_bool (is_absent first)
+          (λ is_so. rw is_so (as_resolved (λ later. f (wide (word_of first) ∷ later)) rest))
+          λ is_not. rw is_not (as_resolved (λ later. f (first ∷ later)) rest)
+
+    abbrev pub arguments_of : List (Operand Word) → List ℕ
+    arguments_of [] = []
+    arguments_of (narrow word ∷ rest) = number word % 2 ^ 32 ∷ arguments_of rest
+    arguments_of (wide word ∷ rest) = number word ∷ arguments_of rest
+    arguments_of (sending _ _ is_counted _ ∷ rest) =
+        cond is_counted (arguments_of rest) (1 ∷ arguments_of rest)
+    arguments_of (filling _ _ is_counted _ ∷ rest) =
+        cond is_counted (arguments_of rest) (1 ∷ arguments_of rest)
+    arguments_of (updating _ extent form _ ∷ rest) =
+        cond (may_be_null (Kind.updated extent form)) (1 ∷ arguments_of rest) (arguments_of rest)
+    arguments_of (_ ∷ rest) = arguments_of rest
+
+    abbrev pub sent_by : List (Operand Word) → List Range
+    sent_by [] = []
+    sent_by (a_path start size ∷ rest) = range (number start) size ∷ sent_by rest
+    sent_by (sending start extent _ count ∷ rest) =
+        range (number start) (size_of extent count) ∷ sent_by rest
+    sent_by (updating start extent _ count ∷ rest) =
+        range (number start) (size_of extent count) ∷ sent_by rest
+    sent_by (_ ∷ rest) = sent_by rest
+
+    abbrev pub rooms_of : List (Operand Word) → List (Room Word)
+    rooms_of [] = []
+    rooms_of (filling start extent is_counted count ∷ rest) =
+        room_for start extent is_counted count ∷ rooms_of rest
+    rooms_of (updating start extent _ count ∷ rest) =
+        room_for start extent false count ∷ rooms_of rest
+    rooms_of (_ ∷ rest) = rooms_of rest
+
+    abbrev pub span : Room Word → Range
+    span room = range (number room.start) room.size
+
+    abbrev pub is_lendable : Operand Word → Bool
+    is_lendable (a_path _ size) = ltb 0 size
+    is_lendable (sending start extent _ count) =
+        may_lend extent (number start) (size_of extent count)
+    is_lendable (filling start extent _ count) =
+        may_lend extent (number start) (size_of extent count)
+    is_lendable (updating start extent _ count) =
+        may_lend extent (number start) (size_of extent count)
+    is_lendable _ = true
+
+    abbrev pub transfer_with : String → List (Operand Word) → Transfer
+    transfer_with name operands = record {
+      name = name;
+      arguments = arguments_of operands;
+      sent = sent_by operands;
+      unshown = 0;
+      filled = map span (rooms_of operands);
+      lent = none;
+    }
+
+    abbrev pub if_valid : Row → (bytes : ℕ → ℕ) → List (Operand Word) → Option Transfer
+    if_valid row bytes operands =
+        let it = transfer_with row.name operands in
+        only_if (all is_lendable operands && (call_of row).accepts (sent_from bytes it)) it
+
+    mod _ (row : Row) (word : ℕ → Word) (bytes : ℕ → ℕ) where
+      abbrev pub as_passed : List (Operand Word)
+      as_passed =
+          operands_from word bytes (counts_in (kinds_of row) λ i. number (word i)) 0 (kinds_of row)
+
+      abbrev pub operands_of : List (Operand Word)
+      operands_of = map resolved as_passed
+
+      abbrev pub find_transfer : Option Transfer
+      find_transfer = if_valid row bytes operands_of
+
+abbrev pub itself : ℕ → ℕ
+itself n = n
+
+abbrev pub is_apart : Row → (word : ℕ → ℕ) → Bool
+is_apart row word =
+    is_joined row.call word
+    && keeps_apart (kinds_of row)
+        (map (span itself) (rooms_of itself (operands_of itself row word λ _. 0)))
+
+abbrev pub may_ask : Row → (word : ℕ → ℕ) → Bool
+may_ask row word =
+    is_apart row word
+    && may_take (row.name, row.call) (arguments_of itself (operands_of itself row word λ _. 0))
+
+abbrev pub is_clear : Row → (word : ℕ → ℕ) → Bool
+is_clear row word = are_clear (kinds_of row) (map word [ 0, 1, 2, 3, 4, 5 ])
+
+abbrev pub service_for : Row → (word : ℕ → ℕ) → Option Service
+service_for row word =
+    only_if (is_clear row word && may_ask row word) (finds_transfer (find_transfer itself row word))
+
+pub has_its_forms : (row : Row) (sent : List (List ℕ))
+    → (call_of row).accepts sent ≡ true
+    → has_forms (kinds_of row) sent ≡ true
+has_its_forms row sent = λ e'. (and_right (may_start row.call (command_of row.name) sent) _ e').1
+
+pub was_joined : {A : Type 0} (test : Bool) (it : Option A) (found : A)
+    → cond test it none ≡ some found
+    → (test ≡ true) × (it ≡ some found)
+was_joined true _ _ same = (refl, same)
+was_joined false _ found never = absurd (none-ne-some found never)
+
+mod _ (operands : List Value) (word : ℕ → ℕ)
+    (holds : (i : ℕ) (p : Pointer)
+      → i < 6
+      → Lists.get_elem? operands i ≡ some (ptr p)
+      → word i ≡ p.address) where
+  has_address : (i : ℕ) (found : Option Value)
+      → i < 6
+      → Lists.get_elem? operands i ≡ found
+      → 0 < address_at operands i
+      → word i ≡ address_at operands i
+  has_address i (some (ptr p)) is_low same _ = rw same (holds i p is_low same)
+  has_address _ _ _ same never = absurd (omega only (rw same at never))
+
+  pub stays_joined :
+      (call : Sysno) → is_joined call (address_at operands) ≡ true → is_joined call word ≡ true
+  stays_joined Sysno.msgsnd joined =
+      grind_qf only (joined, has_address 1 _ omega refl, has_address 4 _ omega refl)
+  stays_joined Sysno.msgrcv joined =
+      grind_qf only (joined, has_address 1 _ omega refl, has_address 5 _ omega refl)
+  stays_joined _ _ = refl
+
+pub was_asked : (row : Row) (word : ℕ → ℕ) (service : Service)
+    → service_for row word ≡ some service
+    → (may_ask row word ≡ true)
+      × (finds_transfer (find_transfer itself row word) ≡ service)
+      × (is_clear row word ≡ true)
+was_asked row word service found =
+    let (both, same) = only_if_found (is_clear row word && may_ask row word) _ found in
+    ((and_right (is_clear row word) _ both).1, same, (both_true _ (may_ask row word) both).0)
+
+pub is_transfer_of : (row : Row) (word : ℕ → ℕ) (service : Service)
+    → service_for row word ≡ some service
+    → finds_transfer (find_transfer itself row word) ≡ service
+is_transfer_of row word service found = (was_asked row word service found).1
+
+pub has_its_name : (row : Row) (word bytes : ℕ → ℕ) (it : Transfer)
+    → find_transfer itself row word bytes ≡ some it
+    → row.name ≡ it.name
+has_its_name row word bytes it found =
+    let operands = operands_of itself row word bytes in
+    let own = transfer_with itself row.name operands in
+    λ i.
+      ((only_if_found
+          (all (is_lendable itself) operands && (call_of row).accepts (sent_from bytes own)) own
+          found).1
+        i).name
+
+-- ## The rows
+
+pub same_member : {A B : Type 0} (f g : A → B) {it : A} (items : List A)
+    → it ∈ items
+    → map f items ≡ map g items
+    → f it ≡ g it
+same_member f _ {it} _ ◌∈◌.head same = ap (λ (all : List _). get_or all 0 (f it)) same
+same_member f g (_ ∷ rest) (◌∈◌.tail member) same = same_member f g rest member (ap (drop 1) same)
+
+pub for_rows : {A : Type 0} {row : Row}
+    → row ∈ rows
+    → (f g : Row → A) → map f rows ≡ map g rows
+    → f row ≡ g row
+for_rows member f g = same_member f g rows member
+
+-- ## Rows that share a number
+
+with_start : (start whole : List ℕ)
+    → starts_with start whole ≡ true
+    → (rest : List ℕ) × (whole ≡ start ++ rest)
+with_start [] whole _ = (whole, refl)
+with_start (first ∷ start) (n ∷ whole) starts =
+    let same : n ≡ first = grind_qf only starts in
+    let later = with_start start whole (grind_qf only starts) in (later.0, λ i. same i ∷ later.1 i)
+with_start _ [] never = cc only never
+
+-- The first `count` items of a list, and then these.
+abbrev pub with_tail : (count : ℕ) (whole tail : List ℕ) → List ℕ
+with_tail zero _ tail = tail
+with_tail (suc count) (first ∷ rest) tail = first ∷ with_tail count rest tail
+with_tail _ [] _ = []
+
+pub with_command : (index : ℕ) (command whole : List ℕ)
+    → starts_with command (Lists.drop index whole) ≡ true
+    → (rest : List ℕ) × (whole ≡ with_tail index whole (command ++ rest))
+with_command zero command whole starts = with_start command whole starts
+with_command (suc index) command (first ∷ rest) starts =
+    let later = with_command index command rest starts in (later.0, λ i. first ∷ later.1 i)
+with_command _ _ [] _ = ([], refl)
+
+abbrev pub has_two_rows : (number : ℕ) → Bool
+has_two_rows number = eqb number 45 || eqb number 288
+
+abbrev pub sees_null : (number : ℕ) (registers : List ℕ) → Bool
+sees_null number registers =
+    has_two_rows number && eqb (get_or registers (cond (eqb number 45) 4 1) 0) 0
+
+abbrev pub wants_null : Row → Bool
+wants_null row = has_two_rows row.number && has_no_address (row.name, row.call)
+
+abbrev pub has_its_address : Row → (registers : List ℕ) → Bool
+has_its_address row registers =
+    cond (wants_null row) (sees_null row.number registers) (not (sees_null row.number registers))
+
+same_bool : (seen wanted : Bool) → cond wanted seen (not seen) ≡ true → seen ≡ wanted
+same_bool _ _ holds = grind_qf only holds
+
+pub has_own_name : {row : Row} (arguments registers : List ℕ)
+    → row ∈ rows
+    → has_its_address row registers ≡ true
+    → has_command (row.name, row.call) arguments ≡ true
+    → name_for row.number arguments (lacks_address row.number registers) ≡ some row.name
+unfolding call_table
+has_own_name {row} arguments registers member agrees starts =
+    let (rest, is_split) =
+      with_command (command_index row.call) (command_of row.name) (padded arguments) starts in
+    let is_wanted = same_bool (sees_null row.number registers) (wants_null row) agrees in
+    for_rows member (λ it. name_for it.number arguments (lacks_address it.number registers))
+      (λ it. name_for it.number arguments (sees_null it.number registers)) refl
+    ∙ (λ i. name_for row.number (is_split i) (is_wanted i))
+    ∙ for_rows member
+        (λ it.
+          name_for it.number
+            (with_tail (command_index it.call) (padded arguments) (command_of it.name ++ rest))
+            (wants_null it))
+        (λ it. some it.name) refl
+
+abbrev paired_among : List Row → List Row
+paired_among [] = []
+paired_among (first ∷ rest) =
+    cond (has_two_rows first.number) (first ∷ paired_among rest) (paired_among rest)
+
+abbrev pub paired_row : (index : ℕ) → Row
+paired_row index = get_or (paired_among rows) index open_
+
+pub for_pairs : {row : Row} (test : Row → Bool)
+    → row ∈ rows
+    → all test rows ≡ all test (map paired_row [ 0, 1, 2, 3 ])
+    → (test (paired_row 0) ≡ true)
+      × (test (paired_row 1) ≡ true)
+      × (test (paired_row 2) ≡ true)
+      × (test (paired_row 3) ≡ true)
+    → test row ≡ true
+for_pairs test member same (a, b, c, d) =
+    of_member test rows member (same ∙ λ i. a i && (b i && (c i && (d i && true))))
+
+pub if_passed : {holds passed : Bool} → holds || not passed ≡ true → passed ≡ true → holds ≡ true
+if_passed either passes = grind_qf only (either, passes)
+
+pub was_addressed : {row : Row} (word : ℕ → ℕ)
+    → row ∈ rows
+    → may_ask row word ≡ true
+    → has_its_address row (map word [ 0, 1, 2, 3, 4, 5 ]) ≡ true
+was_addressed {row} word member asks =
+    let operands = λ (it : Row). as_passed itself it word λ _. 0 in
+    let passes = λ (it : Row) (own : List (Operand ℕ)).
+      passes_test (it.name, it.call) (padded (arguments_of itself own)) in
+    let agrees = λ (it : Row). has_its_address it (map word [ 0, 1, 2, 3, 4, 5 ]) in
+    let test = λ (it : Row). agrees it || not (by_nulls itself (passes it) (operands it)) in
+    let own = arguments_of itself (operands_of itself row word λ _. 0) in
+    if_passed {holds = agrees row}
+      (for_pairs test member refl
+        (grind_qf only tt, grind_qf only tt, grind_qf only tt, grind_qf only tt))
+      (as_resolved itself (passes row) (operands row)
+        ∙ (and_right (has_command (row.name, row.call) own) _
+            ((and_right (is_apart row word) _ asks).1)).1)
+
+abbrev pub is_commanded : (lows : List ℕ) → Row → Bool
+is_commanded lows it = starts_with (command_of it.name) (Lists.drop (command_index it.call) lows)
+
+mod _ (word : ℕ → ℕ) where
+  abbrev pub lows_in : List ℕ
+  lows_in = map (λ i. word i % 2 ^ 32) [ 0, 1, 2 ]
+
+  abbrev pub is_chosen_by : (number : ℕ) (lows : List ℕ) (is_null : Bool) → Row → Bool
+  is_chosen_by number lows is_null it =
+      eqb it.number number && ((not (wants_null it) || is_null) && is_commanded lows it)
+
+  abbrev pub is_chosen : (number : ℕ) (lows : List ℕ) → Row → Bool
+  is_chosen number lows =
+      is_chosen_by number lows (sees_null number (map word [ 0, 1, 2, 3, 4, 5 ]))
+
+  abbrev pub service_among : List Row → (number : ℕ) → Option Service
+  service_among among number =
+      bind (find (is_chosen number lows_in) among) λ it. service_for it word
+
+  pub by_some_row : (among : List Row) (number : ℕ) (service : Service)
+      → service_among among number ≡ some service
+      → (it : Row) × (it ∈ among) × (it.number ≡ number) × (service_for it word ≡ some service)
+  by_some_row [] _ service never = absurd (none-ne-some service never)
+  by_some_row (first ∷ rest) number service found =
+      let by_test = λ (test : Bool).
+        bind (cond test (some first) (find (is_chosen number lows_in) rest))
+          λ it. service_for it word in
+      by_bool (is_chosen number lows_in first)
+        (λ chosen. (first, ◌∈◌.head,
+          grind_qf only ((both_true (eqb first.number number) _ chosen).0),
+          ap by_test (sym chosen) ∙ found))
+        λ passed.
+          let later = by_some_row rest number service (ap by_test (sym passed) ∙ found) in
+          (later.0, ◌∈◌.tail later.1, later.2, later.3)
+
+  pub by_its_row : {row : Row} (service : Service)
+      → row ∈ rows
+      → service_for row word ≡ some service
+      → service_among rows row.number ≡ some service
+  by_its_row {row} service member found =
+      let arguments = λ (it : Row). arguments_of itself (operands_of itself it word λ _. 0) in
+      let passes = (and_right (is_apart row word) _ (was_asked row word service found).0).1 in
+      let starts =
+        for_rows member (is_commanded lows_in) (λ it. has_command (it.name, it.call) (arguments it))
+          refl
+        ∙ (both_true _ (passes_test (row.name, row.call) (padded (arguments row))) passes).0 in
+      let (rest, is_split) =
+        with_command (command_index row.call) (command_of row.name) lows_in starts in
+      let is_wanted =
+        same_bool (sees_null row.number (map word [ 0, 1, 2, 3, 4, 5 ])) (wants_null row)
+          (was_addressed word member (was_asked row word service found).0) in
+      let is_it =
+        (λ i. find (is_chosen_by row.number (is_split i) (is_wanted i)) rows)
+        ∙ for_rows member
+            (λ it.
+              find
+                (is_chosen_by it.number
+                  (with_tail (command_index it.call) lows_in (command_of it.name ++ rest))
+                  (wants_null it))
+                rows)
+            (λ it. some it) refl in
+      ap (λ (chosen : Option Row). bind chosen λ it. service_for it word) is_it ∙ found
+
+abbrev pub service_by : (number : ℕ) (word : ℕ → ℕ) → Option Service
+service_by number word = service_among word rows number
+
+-- ## Every call
+
+pub data IsListed (among : List Row) : String → SystemCall → Type 0 where
+  is_a_row : {row : Row} → row ∈ among → IsListed among row.name (call_of row)
+  is_indirect : (it : Indirect) → IsListed among (indirect_row it).name (indirect_call it)
+  is_the_exit : IsListed among "exit_group" exit_group
+  is_the_report : IsListed among "report" report
+
+one_later : {rest : List Row} {name : String} {call : SystemCall} (first : Row)
+    → IsListed rest name call
+    → IsListed (first ∷ rest) name call
+one_later _ (is_a_row member) = is_a_row (◌∈◌.tail member)
+one_later _ (is_indirect it) = is_indirect it
+one_later _ is_the_exit = is_the_exit
+one_later _ is_the_report = is_the_report
+
+mod _ (name : String) (call : SystemCall) where
+  is_named : (own : String) → same_name own name ≡ true → own ≡ name
+  is_named own same = path_by_compare own name (grind_qf only same)
+
+  abbrev Finds : List (String × SystemCall) → Type 0
+  Finds calls =
+      bind (find (λ (it : String × SystemCall). same_name it.0 name) calls) (λ it. some it.1)
+      ≡ some call
+
+  first_or_later : {among : List Row} (own : String) (first : SystemCall)
+      → IsListed among own first
+      → (rest : List (String × SystemCall)) → (Finds rest → IsListed among name call)
+      → Finds ((own, first) ∷ rest)
+      → IsListed among name call
+  first_or_later {among} own first is_listed _ later is_found =
+      by_bool (same_name own name)
+        (λ same.
+          transport
+            (λ i.
+              IsListed among (is_named own same i)
+                (some-injective first call (rw same at is_found) i))
+            is_listed)
+        λ differs. later (rw differs at is_found)
+
+  search_last : (among : List Indirect) → Finds (last_calls among) → IsListed [] name call
+  search_last [] = first_or_later _ _ is_the_exit [] λ never. absurd (none-ne-some call never)
+  search_last (first ∷ rest) =
+      first_or_later _ _ (is_indirect first) (last_calls rest) (search_last rest)
+
+  abbrev calls_of : List Row → List (String × SystemCall)
+  calls_of among = map (λ (it : Row). (it.name, call_of it)) among ++ last_calls indirect_calls
+
+  search : (among : List Row) → Finds (calls_of among) → IsListed among name call
+  search [] = search_last indirect_calls
+  search (first ∷ rest) =
+      first_or_later first.name (call_of first) (is_a_row ◌∈◌.head) (calls_of rest)
+        λ is_later. one_later first (search rest is_later)
+
+  pub which_row : linux_calls name ≡ some call → IsListed rows name call
+  which_row found =
+      first_or_later _ _ is_the_report (calls_of rows) (search rows) (as_computed name ∙ found)

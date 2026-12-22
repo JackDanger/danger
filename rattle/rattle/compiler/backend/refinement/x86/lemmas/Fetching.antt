@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An attempt begins by translating the instruction pointer, and ends if that faults.
+
+from Prim.Native.Nat use ◌<◌, ◌^◌
+from RattleX86Execution.Proofs.Addresses use
+    Yields-checkLass, Yields-linearAddress, Yields-programAccess, wrap-b64
+from RattleX86Execution.Proofs.Yields use Yields-regs, bind_of_Yields
+from RattleX86Execution.User use IsFlat, IsUserState, Yields, user_access
+from RattleX86Instructions.Proofs.Checks use Yields-beforeFetch, Yields-dialectOf
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+use X86.Cycle
+from X86.Decode.Decoder use decode
+use X86.Decode.Head
+use X86.Decode.Parser
+from X86.Decode.Unmodelled use unlessOmitted
+use X86.Fetch
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Access as PageAccess, AccessKind, PageFaultCause, Translation
+from std.List use []
+from std.Path use ap, refl, subst⁻¹, ◌≡◌
+
+abbrev pub code_read : PageAccess
+code_read = user_access AccessKind.execute
+
+abbrev pub IsFetching : {A : Type 0} (rip : Bits 64) → Prog A → Type 0
+IsFetching rip (Prog.ask (Req.translate address access) next) =
+    (address ≡ rip)
+    × (access ≡ code_read)
+    × ((cause : PageFaultCause) → IsFetching rip (next (Translation.pageFault cause)))
+IsFetching rip (Prog.exit (Exit.raise fault)) =
+    (cause : PageFaultCause) × (fault ≡ Exception.pageFault rip code_read cause)
+IsFetching _ _ = ⊥
+
+still_fetching : {A B : Type 0} (rip : Bits 64) (rest : A → Prog B) (first : Prog A)
+    → IsFetching rip first
+    → IsFetching rip (Prog.bind first rest)
+unfolding Prog.bind
+still_fetching rip rest (Prog.ask (Req.translate _ _) next) it =
+    (it.0, it.1, λ cause. still_fetching rip rest (next (Translation.pageFault cause)) (it.2 cause))
+still_fetching _ _ (Prog.exit (Exit.raise _)) it = it
+still_fetching _ _ _ never = absurd never
+
+mod _ (cpu : CpuModel) (r : Regs) (usual : IsUserState r) (is_low : toNat r.rip < 2 ^ 47) where
+  abbrev given : Sem.Env
+  given = record { cpu = cpu; start = r }
+
+  record Fetches {A : Type 0} (step : Sem A) : Type 0 where
+    holds : IsFetching r.rip (step given r)
+
+  at_first :
+      {A B : Type 0} {first : Sem A} (rest : A → Sem B) → Fetches first → Fetches (◌>>=◌ first rest)
+  unfolding ◌>>=◌
+  at_first {first} rest it = record {
+    holds = still_fetching r.rip (λ result. rest result.0 given result.1) (first given r) it.holds;
+  }
+
+  after : {A B : Type 0} {first : Sem A} {result : A}
+      → Yields given r first result
+      → (rest : A → Sem B) → Fetches (rest result)
+      → Fetches (◌>>=◌ first rest)
+  after gives rest it = record {
+    holds = subst⁻¹ (IsFetching r.rip) (bind_of_Yields gives rest) it.holds;
+  }
+
+  translates : Fetches (Sem.lift (Physical.translate r.rip code_read))
+  unfolding Sem.lift Physical.translate Prog.request Prog.bind
+  translates = record {
+    holds = (wrap-b64 r.rip, refl,
+        λ cause.
+          (cause, ap (λ address. Exception.pageFault address code_read cause) (wrap-b64 r.rip)));
+  }
+
+  wants_byte : Fetches (Fetch.nextByte [])
+  unfolding Fetch.nextByte Access.locateCode
+  wants_byte = after Yields-regs _ (
+      at_first _ (
+        after (Yields-linearAddress usual IsFlat.cs r.rip 1 AccessKind.execute omega) _ (
+          after (Yields-checkLass usual _ r.rip 1 AccessKind.execute omega) _
+            (after (Yields-programAccess usual AccessKind.execute) _ translates))))
+
+  pub starts_by_fetching : IsFetching r.rip (Sem.run Cycle.instructionCycle cpu r)
+  unfolding Cycle.instructionCycle Cycle.cycleWithin Cycle.cycleWith Sem.run Fetch.fetch decode
+      Head.maxLength Head.parse Parser.byte Parser.bind Parser.upTo unlessOmitted
+  starts_by_fetching =
+      let cycle : Fetches Cycle.instructionCycle = after Yields-regs _ (
+        after (Yields-beforeFetch usual) _
+          (after (Yields-dialectOf usual) _ (at_first _ (at_first _ wants_byte)))) in
+      still_fetching r.rip _ _ cycle.holds

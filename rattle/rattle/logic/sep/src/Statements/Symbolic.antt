@@ -1,0 +1,459 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Evaluation on what a proof knows of a function's locals. It computes at unknown generic
+-- arguments, so each step of `Statements/Steps.antt` is checked by `refl`.
+from Prim.Native.Nat use zero, ℕ, ◌^◌
+from RattleDenotation.Expressions use method_of
+from RattleDenotation.Intrinsics use as_c_callee, as_callee
+from RattleIntegers.Integer use pos
+from RattleLanguage.Floats use forget_nan, is_pattern
+from RattleLanguage.Operators use
+    binary_value, cast_value, exact, int_binary, is_shift, saturated_value, truncated_value,
+    unary_value
+from RattleLanguage.Layout use has_overlaid_fields, is_overlaid
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, FunctionRef, GenericArg, IntTy, Operand, Place, Rvalue, Statement, Ty,
+    TypeDefinition, addr, arm, assign, binary, bit_cast, block, bool, bulk, call, cast, choose_bits,
+    const_value, constant, construct, copy, deref, element_of, eq, extract, field_of, from_table,
+    function, further, ge, gt, i8, indirect, indirect_c, int, intrinsic, isize, known, le, loop, lt,
+    method, mul_add, ne, non_null, operand, otherwise, raw_pointer, rounding_cast, saturating_cast,
+    seq, skip, switch, table_part, three_way, truncating_cast, u32, unary, unit, usize, variant_of,
+    vector, with_addr, with_storage
+from RattleLanguage.Target use address_space, signed_word, unsigned_word
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, array_of, as_const, concrete_type, instance_of, lookup,
+    part_of, scalar
+from RattleLanguage.Value use
+    Callee, Pointer, Value, aggregate, bool, eqb_IntTy, from_bits, from_values, int, no_provenance,
+    ptr, to_values, unit, width
+from RattleOwnership.Values use
+    HasType, IsValidTarget, a_usize, bool_type, field_pointer, int_type, integer_of, number_of,
+    or_else, pointer_of, raw_pointer_type, unit_type
+pub from RattleOwnership.Values use IsAnyWitness, as_any
+from RattleSep.Places.Variants use pack_of
+from RattleSep.Statements.Known use Known, known_part, variants_in
+from RattleSep.Statements.Offsets use further_pointer, is_word
+from RattleSep.Statements.Scalars use bool_of, isize_type, usize_type
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Typed : Type 0
+Typed = Concrete × Value
+
+-- Some locals, each with its value and a type that the value has. The first entry for a local counts.
+abbrev pub Assigned : Type 0
+Assigned = List (ℕ × Typed)
+
+abbrev pub local_value : Assigned → ℕ → Option Typed
+local_value [] x = none
+local_value (entry ∷ rest) x = elim (eqb x entry.0) [
+  | true ↦ some entry.1
+  | false ↦ local_value rest x
+]
+
+pub data Kind : Type 0 where
+  an_int : IntTy → Kind
+  a_bool a_pointer no_scalar : Kind
+
+abbrev pub kind_of : Concrete → Kind
+kind_of (scalar (int t)) = an_int t
+kind_of (scalar bool) = a_bool
+kind_of (scalar raw_pointer) = a_pointer
+kind_of (scalar non_null) = a_pointer
+kind_of _ = no_scalar
+
+abbrev pub is_pointer : Kind → Bool
+is_pointer a_pointer = true
+is_pointer _ = false
+
+-- The same value, with its constructor showing.
+abbrev pub shown : Kind → Value → Value
+shown (an_int t) v = int t (integer_of v)
+shown a_bool v = bool (bool_of v)
+shown a_pointer v = ptr (pointer_of v)
+shown no_scalar v = v
+
+abbrev pub shown_value : Typed → Value
+shown_value a = shown (kind_of a.0) a.1
+
+abbrev pub is_comparison : BinaryOp → Bool
+is_comparison eq = true
+is_comparison ne = true
+is_comparison lt = true
+is_comparison le = true
+is_comparison gt = true
+is_comparison ge = true
+is_comparison _ = false
+
+abbrev pub result_type : BinaryOp → IntTy → Concrete
+result_type three_way _ = int_type i8
+result_type o t = cond (is_comparison o) bool_type (int_type t)
+
+-- What an expression with no effect asks of its operands' types, its own type, and its value if it is defined.
+abbrev pub Outcome : Type 0
+Outcome = (List Concrete × Concrete) × Option Value
+
+abbrev pub unary_outcome : RattleLanguage.Syntax.UnaryOp → Concrete → Value → Kind → Option Outcome
+unary_outcome o c v (an_int t) = some (([ c ], int_type t), unary_value o (int t (integer_of v)))
+unary_outcome o c v a_bool = some (([ c ], bool_type), unary_value o (bool (bool_of v)))
+unary_outcome o c v _ = none
+
+abbrev pub binary_outcome :
+    BinaryOp → (c right : Concrete) (a b : Value) → Kind → Kind → Option Outcome
+binary_outcome o c right a b (an_int t) (an_int _) = some (([ c, cond (is_shift o) right c ],
+      result_type o t),
+    int_binary o t (integer_of a) (integer_of b))
+binary_outcome o c right a b a_bool a_bool =
+    some (([ c, c ], bool_type), binary_value o (bool (bool_of a)) (bool (bool_of b)))
+binary_outcome o c right a b _ _ = none
+
+abbrev pub cast_outcome :
+    (Ty → Value → Option Value) → (from : Concrete) → Value → (to : Concrete) → Option Outcome
+cast_outcome convert from v (scalar (int t)) = some (([ from ], int_type t), convert (int t) v)
+cast_outcome convert from v _ = none
+
+abbrev pub field_of_value : (variant index : ℕ) → Value → Option Value
+field_of_value k i (aggregate _ own fields) =
+    cond (eqb own k) (get_elem? (from_values fields) i) none
+field_of_value k i _ = none
+
+abbrev pub variant_of_value : Value → Option Value
+variant_of_value (aggregate _ k _) = exact u32 (pos k)
+variant_of_value _ = none
+
+abbrev pub operands_of : Rvalue → List Operand
+operands_of (operand a) = [ a ]
+operands_of (unary _ _ a) = [ a ]
+operands_of (binary _ _ a b) = [ a, b ]
+operands_of (cast _ _ a) = [ a ]
+operands_of (truncating_cast _ _ a) = [ a ]
+operands_of (saturating_cast _ _ a) = [ a ]
+operands_of (mul_add _ _ a b c) = [ a, b, c ]
+operands_of (rounding_cast _ _ _ a) = [ a ]
+operands_of (bit_cast _ _ a) = [ a ]
+operands_of (choose_bits _ a) = [ a ]
+operands_of (construct _ _ fields) = fields
+operands_of (extract a _ _) = [ a ]
+operands_of (variant_of a) = [ a ]
+operands_of (intrinsic _ sources) = sources
+operands_of _ = []
+
+abbrev pub types_of : List Typed → List Concrete
+types_of [] = []
+types_of (a ∷ rest) = a.0 ∷ types_of rest
+
+abbrev pub values_of : List Typed → List Value
+values_of [] = []
+values_of (a ∷ rest) = a.1 ∷ values_of rest
+
+abbrev pub shown_values : List Typed → List Value
+shown_values [] = []
+shown_values (a ∷ rest) = shown_value a ∷ shown_values rest
+
+abbrev pub base_of : Place → Place
+base_of (field_of place _ _) = base_of place
+base_of (element_of place _) = base_of place
+base_of other = other
+
+abbrev pub chosen_arm : (bits : ℕ) → Arms → Body
+chosen_arm bits (arm keys body rest) =
+    cond (is_some (find (eqb bits) keys)) body (chosen_arm bits rest)
+chosen_arm bits (otherwise body) = body
+
+abbrev mutual
+  pub assigns : ℕ → Statement → Bool
+  assigns x (assign target _) = eqb x target
+  assigns x (vector target _) = eqb x target
+  assigns x (bulk target _ _) = eqb x target
+  assigns x (call target _ _) = eqb x target
+  assigns x (with_storage target _ body) = eqb x target || body_assigns x body
+  assigns x (Statement.with_witness _ _ _ _ body) = body_assigns x body
+  assigns x (Statement.cond _ a b) = body_assigns x a || body_assigns x b
+  assigns x (switch _ arms) = arms_assign x arms
+  assigns x (block body) = body_assigns x body
+  assigns x (loop body) = body_assigns x body
+  assigns x _ = false
+
+  pub body_assigns : ℕ → Body → Bool
+  body_assigns x skip = false
+  body_assigns x (seq first rest) = assigns x first || body_assigns x rest
+
+  pub arms_assign : ℕ → Arms → Bool
+  arms_assign x (arm _ body rest) = body_assigns x body || arms_assign x rest
+  arms_assign x (otherwise body) = body_assigns x body
+
+-- The locals that a statement leaves alone.
+abbrev pub untouched_by : Statement → Assigned → Assigned
+untouched_by s [] = []
+untouched_by s (entry ∷ rest) =
+    let others = untouched_by s rest in cond (assigns entry.0 s) others (entry ∷ others)
+
+-- What a call names, before it is resolved to a function.
+pub data CallTarget : Type 0 where
+  a_function : Callee → CallTarget
+  a_method : (witness : Concrete) (trait index : ℕ) (more : List Concrete) → CallTarget
+  a_part_method : (witness : Concrete) (part trait index : ℕ) (more : List Concrete) → CallTarget
+  a_function_pointer a_c_pointer : Value → CallTarget
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub AllTyped : List Concrete → List Value → Type 0
+  AllTyped [] [] = Unit {0}
+  AllTyped (c ∷ types) (v ∷ values) = HasType c v × AllTyped types values
+  AllTyped _ _ = ⊥
+
+  -- A type such as `NonZero`, not all of whose fields' values are valid. `restricting` builds one.
+  -- A union or a packed type is one too, since their fields are not laid out as their types are.
+  abbrev pub is_restricted : Known → Concrete → Bool
+  is_restricted K (instance_of id _) = elim (K.types id) [
+    | some definition ↦
+        is_some definition.repr.valid || is_overlaid definition.repr || is_some definition.repr.pack
+    | none ↦ true
+  ]
+  is_restricted K _ = false
+
+  abbrev pub field_types : Known → Concrete → (variant : ℕ) → Option (List Concrete)
+  field_types K c k =
+      cond (is_restricted K c) none (bind (variants_in K c) λ variants. get_elem? variants k)
+
+  pub plain_if_some : {A : Type 0} (b : Bool) (o : Option A) (a : A)
+      → cond b none o ≡ some a
+      → b ≡ false
+  plain_if_some true _ _ never = absurd (cc only never)
+  plain_if_some false _ _ _ = refl
+
+  -- A type that isn't restricted is no union.
+  pub unrestricted_flat : (K : Known) (c : Concrete)
+      → is_restricted K c ≡ false
+      → has_overlaid_fields D c ≡ false
+  unrestricted_flat K (instance_of id arguments) plain =
+      let restriction = λ (o : Option TypeDefinition). elim o as (λ _. Bool) [
+        | some definition ↦
+            is_some definition.repr.valid
+            || is_overlaid definition.repr
+            || is_some definition.repr.pack
+        | none ↦ true
+      ] in
+      (elim (K.types id)
+          as (λ o. K.types id ≡ o → has_overlaid_fields D (instance_of id arguments) ≡ false) [
+            | none ↦ λ known. absurd (cc only (ap restriction (sym known) ∙ plain))
+            | some definition ↦ λ known.
+                let flat :
+                    (is_some definition.repr.valid
+                      || is_overlaid definition.repr
+                      || is_some definition.repr.pack)
+                    ≡ false = ap restriction (sym known) ∙ plain in
+                ap
+                    (λ (o : Option TypeDefinition). elim o as (λ _. Bool) [
+                      | some d ↦ is_overlaid d.repr
+                      | none ↦ false
+                    ])
+                    (K.has_types id definition known)
+                  ∙ grind_qf only flat
+          ])
+        refl
+  unrestricted_flat _ _ _ = refl
+
+  -- A type that isn't restricted is not packed.
+  pub unrestricted_unpacked : (K : Known) (c : Concrete)
+      → is_restricted K c ≡ false
+      → pack_of c ≡ none
+  unrestricted_unpacked K (instance_of id arguments) plain =
+      let restriction = λ (o : Option TypeDefinition). elim o as (λ _. Bool) [
+        | some definition ↦
+            is_some definition.repr.valid
+            || is_overlaid definition.repr
+            || is_some definition.repr.pack
+        | none ↦ true
+      ] in
+      (elim (K.types id)
+          as (λ o. K.types id ≡ o → pack_of (instance_of id arguments) ≡ none) [
+            | none ↦ λ known. absurd (cc only (ap restriction (sym known) ∙ plain))
+            | some definition ↦ λ known.
+                let unpacked :
+                    (is_some definition.repr.valid
+                      || is_overlaid definition.repr
+                      || is_some definition.repr.pack)
+                    ≡ false = ap restriction (sym known) ∙ plain in
+                ap
+                    (λ (o : Option TypeDefinition). elim o as (λ _. Option ℕ) [
+                      | some d ↦ d.repr.pack
+                      | none ↦ none
+                    ])
+                    (K.has_types id definition known)
+                  ∙ no_pack definition.repr.pack (grind_qf only unpacked)
+          ])
+        refl
+    where
+      no_pack : (pack : Option ℕ) → is_some pack ≡ false → pack ≡ none
+      no_pack none _ = refl
+      no_pack (some _) e = absurd (cc only e)
+  unrestricted_unpacked _ _ _ = refl
+
+  -- A type whose fields are known is no union.
+  pub known_flat : (K : Known) (c : Concrete) (k : ℕ) (types : List Concrete)
+      → field_types K c k ≡ some types
+      → has_overlaid_fields D c ≡ false
+  known_flat K c _ types are = unrestricted_flat K c (plain_if_some (is_restricted K c) _ types are)
+
+  -- A type whose fields are known is not packed.
+  pub known_unpacked : (K : Known) (c : Concrete) (k : ℕ) (types : List Concrete)
+      → field_types K c k ≡ some types
+      → pack_of c ≡ none
+  known_unpacked K c _ types are =
+      unrestricted_unpacked K c (plain_if_some (is_restricted K c) _ types are)
+
+  abbrev pub field_type : Known → Concrete → (variant index : ℕ) → Option Concrete
+  field_type K c k i = bind (field_types K c k) λ types. get_elem? types i
+
+  pub data Resolves (K : Known) : CallTarget → Callee → Type 0 where
+    directly : {f : Callee} → Resolves K (a_function f) f
+    by_impl : {w : Concrete} {trait i : ℕ} {more : List Concrete} {f : Callee}
+        → method_of (known_part K) w trait i more ≡ some f
+        → Resolves K (a_method w trait i more) f
+    by_witness : {w : Concrete} {trait i : ℕ} {more : List Concrete} {f : Callee}
+        → method_of D w trait i more ≡ some f
+        → Resolves K (a_method w trait i more) f
+    by_part : {w inner : Concrete} {part trait i : ℕ} {more : List Concrete} {f : Callee}
+        → part_of D D.limits.max_type_depth w part ≡ some inner
+        → method_of D inner trait i more ≡ some f
+        → Resolves K (a_part_method w part trait i more) f
+    by_pointer :
+        {v : Value} {f : Callee} → as_callee v ≡ some f → Resolves K (a_function_pointer v) f
+    by_c_pointer : {v : Value} {f : Callee} → as_c_callee v ≡ some f → Resolves K (a_c_pointer v) f
+
+  abbrev pub int_constant_in : IntTy → (bits : ℕ) → Option Typed
+  int_constant_in t bits = only_if (ltb bits (2 ^ width t)) (int_type t, int t (from_bits t bits))
+
+  -- A word-sized constant computes on an unknown target if it means the same on all of them. Any
+  -- other needs a known pointer size, which `at_pointer_size` gives.
+  abbrev pub constant_in : Ty → (bits : ℕ) → Option Typed
+  constant_in unit zero = some (unit_type, unit)
+  constant_in bool bits = only_if (ltb bits 2) (bool_type, bool (eqb bits 1))
+  constant_in (int t) bits = int_constant_in t bits
+  constant_in (Ty.float format) bits =
+      only_if (is_pattern format bits) (scalar (Ty.float format), Value.float format bits)
+  constant_in (Ty.maybe_nan format) bits =
+      only_if (is_pattern format bits) (scalar (Ty.maybe_nan format), forget_nan format bits)
+  constant_in usize bits =
+      cond (ltb bits (2 ^ 32)) (some (usize_type, a_usize bits))
+        (int_constant_in (unsigned_word D.target) bits)
+  constant_in isize bits =
+      cond (ltb bits (2 ^ 31)) (some (isize_type, int (signed_word D.target) (pos bits)))
+        (int_constant_in (signed_word D.target) bits)
+  constant_in raw_pointer bits =
+      only_if (ltb bits (2 ^ 32) || ltb bits (address_space D.target))
+        (raw_pointer_type, ptr (record { address = bits; provenance = no_provenance }))
+  constant_in _ _ = none
+
+  abbrev pub operand_in : Assigned → Operand → Option Typed
+  operand_in L (copy x) = local_value L x
+  operand_in L (constant ty bits) = constant_in ty bits
+
+  -- What stays the same throughout one call.
+  pub record Frame : Type 0 where
+    pub valid : IsValidTarget D.target
+    pub known : Known
+    pub environment : Environment
+    pub locals : List Ty
+    pub result : Concrete
+
+  mod _ (F : Frame) where
+    abbrev pub type_in : Ty → Option Concrete
+    type_in = concrete_type D.target F.environment
+
+    abbrev pub local_type : ℕ → Option Concrete
+    local_type x = bind (get_elem? F.locals x) type_in
+
+    abbrev pub with_types : List (ℕ × Value) → Assigned
+    with_types [] = []
+    with_types (entry ∷ rest) =
+        (entry.0, (or_else unit_type (local_type entry.0), entry.1)) ∷ with_types rest
+
+    abbrev pub outcome_of : Rvalue → List Typed → Option Outcome
+    outcome_of (operand _) [ a ] = some (([ a.0 ], a.0), some a.1)
+    outcome_of (unary o ty _) [ a ] = bind (type_in ty) λ c. unary_outcome o c a.1 (kind_of a.0)
+    outcome_of (binary o ty _ _) [ a, b ] =
+        bind (type_in ty) λ c. binary_outcome o c b.0 a.1 b.1 (kind_of a.0) (kind_of b.0)
+    outcome_of (cast from to _) [ a ] =
+        bind (type_in from) λ c. bind (type_in to) (cast_outcome cast_value c (shown_value a))
+    outcome_of (truncating_cast from to _) [ a ] =
+        bind (type_in from) λ c. bind (type_in to) (cast_outcome truncated_value c (shown_value a))
+    outcome_of (saturating_cast from to _) [ a ] =
+        bind (type_in from) λ c. bind (type_in to) (cast_outcome saturated_value c (shown_value a))
+    outcome_of (construct ty k _) fields = bind (type_in ty) λ c.
+        bind (field_types F.known c k)
+          λ types. some ((types, c), some (aggregate c k (to_values (values_of fields))))
+    outcome_of (extract _ k i) [ a ] =
+        bind (field_type F.known a.0 k i) λ c. some (([ a.0 ], c), field_of_value k i a.1)
+    outcome_of (variant_of _) [ a ] = some (([ a.0 ], int_type u32), variant_of_value a.1)
+    outcome_of (const_value i) [] =
+        bind (bind (lookup F.environment i) as_const)
+          λ n. some (([], usize_type), exact (unsigned_word D.target) (pos n))
+    outcome_of (intrinsic addr _) [ a ] =
+        only_if (is_pointer (kind_of a.0))
+          (([ a.0 ], usize_type), some (a_usize (pointer_of a.1).address))
+    outcome_of (intrinsic with_addr _) [ a, b ] = only_if (is_pointer (kind_of a.0)) (([ a.0,
+            usize_type ],
+          raw_pointer_type),
+        some (ptr (record { address = number_of b.1; provenance = (pointer_of a.1).provenance })))
+    outcome_of _ _ = none
+
+    -- The types that an assignment has, and then its outcome.
+    abbrev pub assignment : Assigned → ℕ → Rvalue → Option ((List Concrete × Concrete) × Outcome)
+    assignment L x r = bind (local_type x) λ c.
+        bind (traverse (operand_in L) (operands_of r))
+          λ found. bind (outcome_of r found) λ outcome. some ((types_of found, c), outcome)
+
+    abbrev pub element_in :
+        Pointer → (ok : Bool) → Value → Kind → Concrete → Option ((Concrete × Pointer) × Bool)
+    element_in p ok v (an_int t) (array_of c n) = some ((c,
+          field_pointer (array_of c n) 0 (number_of v) p),
+        ok && (eqb_IntTy t (unsigned_word D.target) && ltb (number_of v) n))
+    element_in p ok v _ _ = none
+
+    abbrev pub further_in :
+        Pointer → (ok : Bool) → Value → Kind → Concrete → Option ((Concrete × Pointer) × Bool)
+    further_in p ok v (an_int t) c = some ((c, further_pointer c (integer_of v) p), ok && is_word t)
+    further_in p ok v _ _ = none
+
+    -- A place's type and address, and whether its indices are in bounds.
+    abbrev pub place_in : Assigned → Place → Option ((Concrete × Pointer) × Bool)
+    place_in L (deref source ty) =
+        bind (operand_in L source)
+          λ a. bind (type_in ty) λ c. only_if (is_pointer (kind_of a.0)) ((c, pointer_of a.1), true)
+    place_in L (field_of place k i) = bind (place_in L place) λ outer.
+        bind (field_type F.known outer.0.0 k i)
+          λ c. some ((c, field_pointer outer.0.0 k i outer.0.1), outer.1)
+    place_in L (element_of place source) = bind (place_in L place) λ outer.
+        bind (operand_in L source) λ a. element_in outer.0.1 outer.1 a.1 (kind_of a.0) outer.0.0
+    place_in L (further place source) = bind (place_in L place) λ outer.
+        bind (operand_in L source) λ a. further_in outer.0.1 outer.1 a.1 (kind_of a.0) outer.0.0
+    place_in L _ = none
+
+    -- `table` is a local that points to a table, with that table's witness.
+    abbrev pub generic_in : (table : Option (ℕ × Concrete)) → GenericArg → Option Concrete
+    generic_in table (known i) = lookup F.environment i
+    generic_in (some table) (from_table (copy x)) = only_if (eqb x table.0) table.1
+    generic_in _ _ = none
+
+    abbrev pub target_in :
+        Assigned → (table : Option (ℕ × Concrete)) → FunctionRef → Option CallTarget
+    target_in L table (function id arguments) =
+        bind (traverse (generic_in none) arguments)
+          λ found. some (a_function (record { id = id; generic_args = found }))
+    target_in L table (method (table_part p k) trait i arguments) =
+        bind (generic_in table (from_table p)) λ w.
+          bind (traverse (generic_in none) arguments) λ more. some (a_part_method w k trait i more)
+    target_in L table (method source trait i arguments) =
+        bind (generic_in table source)
+          λ w. bind (traverse (generic_in none) arguments) λ more. some (a_method w trait i more)
+    target_in L table (indirect source) =
+        bind (operand_in L source) λ a. some (a_function_pointer a.1)
+    target_in L table (indirect_c source) = bind (operand_in L source) λ a. some (a_c_pointer a.1)

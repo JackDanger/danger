@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory still matches when code is fetched early, and when pages and threads come and go.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.x86_processor.specs.Lemmas.User.Matches use
+    AreValid, BufferMatches, IsCurrent, IsStoreFor, MemoryMatches, Pages, both_empty, leftover,
+    place_of, same_store
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    copies_match, fewer_copies_match, image_is_unqueued, view_has_image
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use any, is_some
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Store
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Runs use is_buffered
+from RattleX86Process.Proofs.Memory use AllPrefetched-addPrefetched
+from RattleX86Process.Proofs.Rules use nil_of_isEmpty
+from X86.Base.Address use Bytes-loc, PAddr, byteAfter
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqBits, eqNat, ◌∈◌
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, Memory, addPrefetched, eqAgent, setPrefetched, view
+from X86.Proofs.Bytes use Unqueued, codeView_free
+use X86.Std.List as L
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {pages : Pages} (valid : AreValid pages) {seat : ℕ → Option ThreadId} {real : Memory ℕ}
+    {middle : Buffered} (matches : MemoryMatches pages seat real middle) where
+  -- ## Code fetched early
+
+  is_current : (agent : Agent ℕ) (it : PAddr) → IsCurrent pages (it, Table.get (view real agent) it)
+  is_current agent _ address byte found here =
+      sym (ap (λ a. toNat (Table.get (view real agent) a)) here)
+      ∙ view_has_image valid matches agent address byte found
+
+  pub prefetch_matches :
+      (agent : Agent ℕ) (it : PAddr) → MemoryMatches pages seat (addPrefetched real agent it) middle
+  unfolding addPrefetched setPrefetched
+  prefetch_matches agent it = copies_match valid matches _ (
+      AllPrefetched-addPrefetched (IsCurrent pages) real matches.copies agent it
+        (λ address byte found here.
+          ap toNat (
+            codeView_free real agent it (
+              subst (Unqueued real agent) here
+                (image_is_unqueued valid matches agent address (ap is_some found))))
+          ∙ is_current agent it address byte found here)
+        (is_current agent))
+
+  pub forget_matches :
+      (agent : Agent ℕ) → MemoryMatches pages seat (setPrefetched real agent []) middle
+  forget_matches agent = fewer_copies_match valid matches agent [] λ _ listed. elim listed [ ]
+
+  -- ## Threads
+
+  -- A slot can change hands once its buffer is empty, and go to a thread with an empty one.
+  pub seats_match : (new_seat : ℕ → Option ThreadId)
+      → ((a b : ℕ) (id : ThreadId) → new_seat a ≡ some id → new_seat b ≡ some id → a ≡ b)
+      → ((slot : ℕ)
+          → (new_seat slot ≡ seat slot)
+            ⊎ ((Table.get real.buffer (Agent.processor slot) ≡ [])
+                × ((id : ThreadId) → new_seat slot ≡ some id → middle.buffers id ≡ [])))
+      → MemoryMatches pages new_seat real middle
+  seats_match new_seat one_each changes = record {
+    ram = matches.ram;
+    has_image = matches.has_image;
+    copies = matches.copies;
+    one_seat = one_each;
+    buffers = λ slot id seated. elim (changes slot) [
+      | inl same ↦ matches.buffers slot id (sym same ∙ seated)
+      | inr (empty, also_empty) ↦ rw (empty, also_empty id seated) both_empty
+    ];
+    drained = λ slot id seated. elim (changes slot) [
+      | inl same ↦ matches.drained slot id (sym same ∙ seated)
+      | inr (_, also_empty) ↦ λ _. also_empty id seated
+    ];
+    free_slots = λ slot free. elim (changes slot) [
+      | inl same ↦ matches.free_slots slot (sym same ∙ free)
+      | inr (empty, _) ↦ empty
+    ];
+    devices = matches.devices;
+    unseated = λ id nowhere. by_test (L.isEmpty (middle.buffers id)) (nil_of_isEmpty _) λ busy.
+        matches.unseated id λ slot seated. elim (changes slot) [
+          | inl same ↦ nowhere slot (same ∙ seated)
+          | inr (empty, _) ↦
+              false≢true (sym busy ∙ ap L.isEmpty (matches.drained slot id seated empty))
+        ];
+    spare_frames = matches.spare_frames;
+  }
+
+  -- ## Pages
+
+  mod _ (new : Pages) (new_ram : ℕ → ℕ) where
+    abbrev IsKept : (address : ℕ) → Type 0
+    IsKept address =
+        pages.is_present address ≡ true
+        → (new.is_present address ≡ true)
+          × (new.is_writable address ≡ true)
+          × (place_of new address ≡ place_of pages address)
+
+    store_is_kept : {entry : BufferEntry} {it : Store}
+        → IsStoreFor pages entry it
+        → ((address : ℕ) → is_some (it.patch address) ≡ true → IsKept address)
+        → IsStoreFor new entry it
+    store_is_kept {entry} {it} right if_present =
+        let kept = λ (address : ℕ) (written : is_some (it.patch address) ≡ true).
+          if_present address written (right.patch.is_present address written) in
+        record {
+          patch = record {
+            is_present = λ address written. (kept address written).0;
+            has_all = λ it listed.
+                let found = right.patch.has_all it listed in
+                (found.0, (kept found.0 found.2).2 ∙ found.1, found.2);
+            has_only = λ address byte written.
+                subst⁻¹
+                  (λ it.
+                    it ∈ Bytes-loc (BufferEntry-bytes entry)
+                    × ((old : Byte) → toNat (byteAfter it old (BufferEntry-bytes entry)) ≡ byte))
+                  (kept address (ap is_some written)).2 (right.patch.has_only address byte written);
+          };
+          is_writable = λ address written. (kept address written).1;
+          is_ordered = right.is_ordered;
+          is_unordered = right.is_unordered;
+        }
+
+    buffer_is_kept : {entries : List BufferEntry} {queue : List Store}
+        → BufferMatches pages entries queue
+        → ((address : ℕ)
+            → any (λ (it : Store). is_some (it.patch address)) queue ≡ true
+            → IsKept address)
+        → BufferMatches new entries queue
+    buffer_is_kept both_empty _ = both_empty
+    buffer_is_kept (same_store first rest) kept =
+        same_store (store_is_kept first λ address written. kept address (rw written))
+          (buffer_is_kept rest λ address later. kept address (grind_qf only later))
+    buffer_is_kept (leftover rest) kept = leftover (buffer_is_kept rest kept)
+
+    -- Pages may be removed unless they hold a buffered byte, and added from spare frames.
+    pub pages_match :
+        AreValid new
+        → new.image ≡ pages.image
+        → ((address : ℕ) → pages.is_present address ≡ true → new_ram address ≡ middle.ram address)
+        → ((address : ℕ)
+            → pages.is_present address ≡ true
+            → new.is_present address ≡ true
+            → new.frame_of (address / 4096) ≡ pages.frame_of (address / 4096))
+        → ((address : ℕ)
+            → pages.is_present address ≡ false
+            → new.is_present address ≡ true
+            → (pages.is_spare (new.frame_of (address / 4096)) ≡ true) × (new_ram address ≡ 0))
+        → ((frame : ℕ) → new.is_spare frame ≡ true → pages.is_spare frame ≡ true)
+        → ((id : ThreadId) (address : ℕ)
+            → is_buffered middle id address ≡ true
+            → new.is_writable address ≡ true)
+        → MemoryMatches new seat real (record middle { ram = new_ram })
+    pages_match new_valid same_image same_bytes same_frames added fewer_spare in_buffer =
+        let same_place =
+          λ (address : ℕ) (was : pages.is_present address ≡ true)
+              (still : new.is_present address ≡ true).
+            ap (λ (frame : ℕ). frame * 4096 + address % 4096) (same_frames address was still) in
+        record {
+          ram = λ address present.
+              by_test (pages.is_present address)
+                (λ was.
+                  ap (λ it. toNat (Table.get real.contents it)) (same_place address was present)
+                  ∙ matches.ram address was
+                  ∙ sym (same_bytes address was))
+                λ was_not.
+                  let frame : place_of new address / 4096 ≡ new.frame_of (address / 4096) = omega in
+                  let fresh = added address was_not present in
+                  matches.spare_frames (place_of new address) (ap pages.is_spare frame ∙ fresh.0)
+                  ∙ sym fresh.1;
+          has_image = λ address byte found.
+              let old = sym (ap (λ (it : Image). code_bytes it address) same_image) ∙ found in
+              same_bytes address (valid.image_is_constant address (ap is_some old)).0
+              ∙ matches.has_image address byte old;
+          copies = λ agent it held copy inside address byte found here.
+              let old = sym (ap (λ (own : Image). code_bytes own address) same_image) ∙ found in
+              matches.copies agent it held copy inside address byte old (
+                sym (
+                  same_place address (valid.image_is_constant address (ap is_some old)).0
+                    (new_valid.image_is_constant address (ap is_some found)).0)
+                ∙ here);
+          one_seat = matches.one_seat;
+          buffers = λ slot id seated.
+              buffer_is_kept (matches.buffers slot id seated) λ address buffered was.
+                let still = new_valid.writable_is_present address (in_buffer id address buffered) in
+                (still, in_buffer id address buffered, same_place address was still);
+          drained = matches.drained;
+          free_slots = matches.free_slots;
+          devices = matches.devices;
+          unseated = matches.unseated;
+          spare_frames = λ it spare. matches.spare_frames it (fewer_spare _ spare);
+        }

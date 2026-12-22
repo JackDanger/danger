@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Integer operators. `Numbers.antt` says how operands and results are given.
+
+pub mod Terms
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits8, Width
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, UnaryOp, WideOp, abs, add, bit_and, bit_nand, bit_or, bit_xor,
+    count_ones, div, eq, ge, gt, i128, i16, i32, i64, i8, le, leading_zeros, lt, max, min, mul, ne,
+    neg, overflowing_add, overflowing_mul, overflowing_sub, rem, reverse_bits, rotate_left,
+    rotate_right, saturating, shl, shr, sub, swap_bytes, three_way, trailing_zeros, u128, u16, u32,
+    u64, u8, widening_mul
+from RattleLanguage.Value use is_signed, max_value, min_value, to_bits, unsigned_of, width
+from RattleMini.Arithmetic.Terms use
+    all_ones, are_equal, both, by_halves, differ, difference, each, either, is_before, minus,
+    opposite, pair, pick, picked, plus, product, product_is_long, shifted_left, shifted_right, sum
+from RattleMini.Numbers use Number, literal, of_word
+use RattleMini.Words as Words
+from RattleMini.Words use
+    Word, divide, is_below, is_equal, is_less, long_quotient, long_remainder, number, remainder,
+    shift_left, shift_right, shift_right_signed, sign_extend_from, zero_extend
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- It takes both words.
+abbrev pub is_long : IntTy → Bool
+is_long u128 = true
+is_long i128 = true
+is_long _ = false
+
+abbrev pub is_word : IntTy → Bool
+is_word u64 = true
+is_word i64 = true
+is_word _ = false
+
+abbrev pub with_sign : Word → Number
+with_sign word = pair word (Words.binary shift_right_signed word (number 63))
+
+abbrev pub zero_extended : Width → Number → Number
+zero_extended w a = of_word (Words.unary (zero_extend w) a.low)
+
+abbrev pub sign_extended : Width → Number → Number
+sign_extended w a = with_sign (Words.unary (sign_extend_from w) a.low)
+
+-- Makes an operand of a result.
+unfoldable pub extended : IntTy → Number → Number
+extended u8 a = zero_extended Bits8 a
+extended u16 a = zero_extended Bits16 a
+extended u32 a = zero_extended Bits32 a
+extended i8 a = sign_extended Bits8 a
+extended i16 a = sign_extended Bits16 a
+extended i32 a = sign_extended Bits32 a
+extended i64 a = with_sign a.low
+extended u128 a = a
+extended i128 a = a
+extended _ a = of_word a.low
+
+-- The sum of `count` groups of this many bits, in the opposite order.
+unfoldable pub reversed : (bits total : ℕ) → Word → (count : ℕ) → Word
+reversed _ _ _ zero = number 0
+reversed bits total a (suc i) =
+    let group = both (Words.binary shift_right a (number (i * bits))) (number (2 ^ bits - 1)) in
+    plus (Words.binary shift_left group (number ((total - suc i) * bits))) (reversed bits total a i)
+
+mod _ (ty : IntTy) where
+  abbrev pub by_length : {A : Type 0} (short long : Unit {0} → A) → A
+  by_length short long = elim (is_long ty) [ true ↦ long tt | false ↦ short tt ]
+
+  abbrev pub if_signed : {A : Type 0} (signed unsigned : A) → A
+  if_signed signed unsigned = elim (is_signed ty) [ true ↦ signed | false ↦ unsigned ]
+
+  unfoldable pub is_negative : Number → Word
+  is_negative a =
+      if_signed (Words.binary is_less (by_length (λ _. a.low) λ _. a.high) (number 0)) (number 0)
+
+  unfoldable pub equal : Number → Number → Word
+  equal a b = by_length (λ _. Words.binary is_equal a.low b.low) λ _. are_equal a b
+
+  unfoldable pub less : Number → Number → Word
+  less a b =
+      by_length (λ _. Words.binary (if_signed is_less is_below) a.low b.low)
+        λ _. is_before (is_signed ty) a b
+
+  unfoldable pub negated_if : (test : Word) → Number → Number
+  negated_if test a = picked test (difference (literal 0) a) a
+
+  unfoldable pub magnitude : Number → Number
+  magnitude a = negated_if (is_negative a) a
+
+  unfoldable pub signs_differ : Number → Number → Word
+  signs_differ a b = differ (is_negative a) (is_negative b)
+
+  unfoldable pub quotient : Number → Number → Number
+  quotient a b = negated_if (signs_differ a b) (
+      by_length (λ _. of_word (Words.binary divide (magnitude a).low (magnitude b).low))
+        λ _. by_halves long_quotient (magnitude a) (magnitude b))
+
+  unfoldable pub rest : Number → Number → Number
+  rest a b = negated_if (is_negative a) (
+      by_length (λ _. of_word (Words.binary remainder (magnitude a).low (magnitude b).low))
+        λ _. by_halves long_remainder (magnitude a) (magnitude b))
+
+  -- Whether a sum, difference or product of numbers of a short type is outside it.
+  unfoldable pub is_outside : Number → Word
+  is_outside exact = opposite (elim (is_word ty) [
+    | true ↦ Words.binary is_equal exact.high (extended ty exact).high
+    | false ↦ Words.binary is_equal exact.low (extended ty exact).low
+  ])
+
+  unfoldable pub add_overflows : Number → Number → Word
+  add_overflows a b =
+      by_length (λ _. is_outside (sum a b)) λ _. differ (less (sum a b) a) (is_negative b)
+
+  unfoldable pub sub_overflows : Number → Number → Word
+  sub_overflows a b =
+      by_length (λ _. is_outside (difference a b))
+        λ _. differ (less a (difference a b)) (is_negative b)
+
+  -- The largest magnitude of a number with this sign.
+  unfoldable pub largest : (is_below_zero : Word) → Number
+  largest is_below_zero =
+      picked is_below_zero (literal (to_bits ty (min_value ty)))
+        (literal (to_bits ty (max_value ty)))
+
+  unfoldable pub mul_overflows : Number → Number → Word
+  mul_overflows a b =
+      by_length (λ _. is_outside (product a b))
+        λ _.
+          either (product_is_long (magnitude a) (magnitude b))
+            (is_before false (largest (signs_differ a b)) (product (magnitude a) (magnitude b)))
+
+  unfoldable pub saturate : (overflows downward : Word) → Number → Number
+  saturate overflows downward result = picked overflows (largest downward) result
+
+  unfoldable pub amount_of : Number → Word
+  amount_of b = both b.low (number (width ty - 1))
+
+  unfoldable pub moved_left : Number → (amount : Word) → Number
+  moved_left a amount =
+      by_length (λ _. of_word (Words.binary shift_left a.low amount)) λ _. shifted_left a amount
+
+  unfoldable pub moved_right : (keeps_sign : Bool) → Number → (amount : Word) → Number
+  moved_right keeps_sign a amount =
+      let op : Words.Binary = elim keeps_sign [ true ↦ shift_right_signed | false ↦ shift_right ] in
+      by_length (λ _. of_word (Words.binary op a.low amount)) λ _. shifted_right keeps_sign a amount
+
+  unfoldable pub rotated : Number → (to_the_left to_the_right : Word) → Number
+  rotated a to_the_left to_the_right =
+      each either (moved_left a to_the_left)
+        (moved_right false (extended (unsigned_of ty) a) to_the_right)
+
+  abbrev pub opposite_amount : Number → Word
+  opposite_amount b = amount_of (of_word (minus (number 0) b.low))
+
+  abbrev pub complement : Number → Number
+  complement a = each differ a (pair all_ones all_ones)
+
+  unfoldable pub subtracted : Mode → Number → Number → Number
+  subtracted saturating a b =
+      saturate (sub_overflows a b) (opposite (is_negative b)) (difference a b)
+  subtracted _ a b = difference a b
+
+  -- Only the least number divided by -1 overflows.
+  unfoldable pub div_overflows : Number → Number → Word
+  div_overflows a b =
+      if_signed
+        (both (equal a (extended ty (literal (to_bits ty (min_value ty)))))
+          (equal b (pair all_ones all_ones)))
+        (number 0)
+
+  abbrev pub compared : BinaryOp → Number → Number → Option Word
+  compared eq a b = some (equal a b)
+  compared ne a b = some (opposite (equal a b))
+  compared lt a b = some (less a b)
+  compared le a b = some (opposite (less b a))
+  compared gt a b = some (less b a)
+  compared ge a b = some (opposite (less a b))
+  compared three_way a b = some (minus (less b a) (less a b))
+  compared _ _ _ = none
+
+  abbrev pub binary : BinaryOp → Number → Number → Option Number
+  binary (add saturating) a b = some (saturate (add_overflows a b) (is_negative b) (sum a b))
+  binary (add _) a b = some (sum a b)
+  binary (sub mode) a b = some (subtracted mode a b)
+  binary (mul saturating) a b = some (saturate (mul_overflows a b) (signs_differ a b) (product a b))
+  binary (mul _) a b = some (product a b)
+  binary (div saturating) a b = some (saturate (div_overflows a b) (number 0) (quotient a b))
+  binary (div _) a b = some (quotient a b)
+  binary (rem _) a b = some (rest a b)
+  binary (min _) a b = some (picked (less b a) b a)
+  binary (max _) a b = some (picked (less a b) b a)
+  binary bit_and a b = some (each both a b)
+  binary bit_or a b = some (each either a b)
+  binary bit_xor a b = some (each differ a b)
+  binary bit_nand a b = some (complement (each both a b))
+  binary (shl _) a b = some (moved_left a (amount_of b))
+  binary (shr _) a b = some (moved_right (is_signed ty) a (amount_of b))
+  binary rotate_left a b = some (rotated a (amount_of b) (opposite_amount b))
+  binary rotate_right a b = some (rotated a (opposite_amount b) (amount_of b))
+  binary op a b = elim (compared op a b) [ some word ↦ some (of_word word) | none ↦ none ]
+
+  abbrev pub own_bits : Number → Word
+  own_bits a = (extended (unsigned_of ty) a).low
+
+  unfoldable pub zeros_above : Number → Word
+  zeros_above a =
+      by_length (λ _. minus (Words.unary Words.leading_zeros (own_bits a)) (number (64 - width ty)))
+        λ _.
+          pick a.high (Words.unary Words.leading_zeros a.high)
+            (plus (Words.unary Words.leading_zeros a.low) (number 64))
+
+  -- A bit just past the number stops the count. In a whole word that bit wraps to zero.
+  unfoldable pub zeros_below : Number → Word
+  zeros_below a =
+      by_length
+        (λ _. Words.unary Words.trailing_zeros (either a.low (number (2 ^ width ty % 2 ^ 64))))
+        λ _.
+          pick a.low (Words.unary Words.trailing_zeros a.low)
+            (plus (Words.unary Words.trailing_zeros a.high) (number 64))
+
+  unfoldable pub ones : Number → Word
+  ones a =
+      by_length (λ _. Words.unary Words.count_ones (own_bits a))
+        λ _. plus (Words.unary Words.count_ones a.low) (Words.unary Words.count_ones a.high)
+
+  -- The type has `count` groups of bits, and a word has `in_word`.
+  unfoldable pub reverse : (bits count in_word : ℕ) → Number → Number
+  reverse bits count in_word a =
+      by_length (λ _. of_word (reversed bits count a.low count))
+        λ _. pair (reversed bits in_word a.high in_word) (reversed bits in_word a.low in_word)
+
+  abbrev pub unary : UnaryOp → Number → Option Number
+  unary neg a = some (difference (literal 0) a)
+  unary UnaryOp.not a = some (complement a)
+  unary (abs mode) a = some (picked (is_negative a) (subtracted mode (literal 0) a) a)
+  unary leading_zeros a = some (of_word (zeros_above a))
+  unary trailing_zeros a = some (of_word (zeros_below a))
+  unary count_ones a = some (of_word (ones a))
+  unary swap_bytes a = some (reverse 8 (width ty / 8) 8 a)
+  unary reverse_bits a = some (reverse 1 (width ty) 64 a)
+  unary _ _ = none
+
+  abbrev pub with_flag : Number → Word → Option (Number × Number)
+  with_flag result flag = some (result, of_word flag)
+
+  unfoldable pub high_half : Number → Word
+  high_half exact = elim (is_word ty) [
+    | true ↦ exact.high
+    | false ↦ Words.binary shift_right exact.low (number (width ty))
+  ]
+
+  abbrev pub halves : Number → Option (Number × Number)
+  halves exact = by_length (λ _. some (exact, of_word (high_half exact))) λ _. none
+
+  -- With a carry, at most one of the two steps overflows, or they undo each other.
+  unfoldable pub carry_overflows :
+      (step : Number → Number → Number) (overflows : Number → Number → Word) (a b c : Number) → Word
+  carry_overflows step overflows a b c =
+      by_length (λ _. is_outside (step (step a b) c))
+        λ _. differ (overflows a b) (overflows (step a b) c)
+
+  abbrev pub wide : WideOp → List Number → Option (Number × Number)
+  wide overflowing_add [ a, b ] = with_flag (sum a b) (add_overflows a b)
+  wide overflowing_sub [ a, b ] = with_flag (difference a b) (sub_overflows a b)
+  wide overflowing_mul [ a, b ] = with_flag (product a b) (mul_overflows a b)
+  wide overflowing_add [ a, b, c ] =
+      with_flag (sum (sum a b) c) (carry_overflows sum add_overflows a b c)
+  wide overflowing_sub [ a, b, c ] =
+      with_flag (difference (difference a b) c) (carry_overflows difference sub_overflows a b c)
+  wide widening_mul [ a, b ] = halves (product a b)
+  wide widening_mul [ a, b, c, d ] = halves (sum (sum (product a b) c) d)
+  wide _ _ = none
+
+  -- The other half moves in two steps, since it may move by a whole word.
+  unfoldable pub funneled : (to_the_left : Bool) (high low amount : Number) → Word
+  funneled true high low amount = either (Words.binary shift_left high.low amount.low) (
+      Words.binary shift_right (Words.binary shift_right (own_bits low) (number 1))
+        (minus (number (width ty - 1)) amount.low))
+  funneled false high low amount = either (Words.binary shift_right (own_bits low) amount.low) (
+      Words.binary shift_left (Words.binary shift_left high.low (number 1))
+        (minus (number (width ty - 1)) amount.low))
+
+  abbrev pub funnel : (to_the_left : Bool) (high low amount : Number) → Option Number
+  funnel to_the_left high low amount =
+      by_length (λ _. some (of_word (funneled to_the_left high low amount))) λ _. none
+
+unfoldable pub saturating_cast : (from to : IntTy) → Number → Number
+saturating_cast from to a =
+    let kept = extended to a in
+    saturate to
+      (either (opposite (are_equal a kept)) (differ (is_negative from a) (is_negative to kept)))
+      (is_negative from a) a
+
+-- ---- Booleans, which are 0 or 1
+
+unfoldable pub bool_not : Number → Number
+bool_not a = of_word (opposite a.low)
+
+abbrev pub bool_binary : BinaryOp → Number → Number → Option Number
+bool_binary bit_and a b = some (of_word (both a.low b.low))
+bool_binary bit_or a b = some (of_word (either a.low b.low))
+bool_binary bit_xor a b = some (of_word (differ a.low b.low))
+bool_binary bit_nand a b = some (of_word (opposite (both a.low b.low)))
+bool_binary three_way _ _ = none
+bool_binary op a b = elim (compared u8 op a b) [ some word ↦ some (of_word word) | none ↦ none ]

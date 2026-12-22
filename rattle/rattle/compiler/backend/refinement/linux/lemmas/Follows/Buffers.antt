@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas about the buffers that kernel code pins, reads and fills.
+--
+-- `pinned_for_write` starts as the model's `UserMachine-mem_lent` does.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use
+    Guards, HasHeardBlock, MayStore, Stay, StoresIn, WasGiven, any_buffer, is_storing, lent_stack,
+    range_of, stored
+from Rattle.linux.specs.Lemmas.Follows.Frame use numbers_length
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    HasPins, IsThread, RealThread, in_range_of, paging, working
+from Rattle.linux.specs.Lemmas.Follows.Rules use assigned_keeps, assigned_other, own_task
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Knows, Local, Scene, Sees, Setup, ends_with, pages_in, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use same_length
+from Rattle.linux.specs.Observe use LinuxEvent, numbers
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.User.Kernel use
+    Buffers, Throughout, first_piece, no_more, place_is_listed, places
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Thread use IsBetween, before_instruction, before_retry
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use Status
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, CanAct, Holds, IsWithin, Patch, Store, stores
+from RattleThreads.Kernel use ends_process, filled_with, waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    ProcessStep, Task, abandoned, asleep, by_kernel, clobbers, clobbers_early, copies, copying,
+    entered, in_kernel, other_step, uses_stack, with_action, with_task, withdrawn
+from RattleThreads.Runs use ProcessSteps, is_being_filled, is_waiting_on, stays, then_steps
+from X86.Base.Bits use Byte, toNat
+from X86.Init use eqBits, eqNat, ◌==◌, ◌∈◌
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind, eqAccessKind
+use X86.Std.List
+from X86User.Abi.Flags use has
+from X86User.Linux.Interface use Notice
+from X86User.Linux.Monad use M
+from X86User.Machine.AddressSpace use Buffer
+use X86User.Machine.Interface
+from X86User.Machine.Interface use U64
+from X86User.Machine.Pins use Thread-contested, Thread-pinned, Thread-pinnedForWrite, underLoose
+from X86User.Machine.UserMachine use Pin, Pins, Thread
+from X86User.Proofs.Basics use mem_filter, mem_flatMap
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsExpected : {setup : Setup} → Scene setup → Option LinuxEvent → Type 0
+IsExpected now (some (Interface.notice _ (Notice.sigprocmask _ _))) = HasHeardBlock now
+IsExpected now (some (Interface.reply _ asked found)) = WasGiven now.world asked found
+IsExpected _ _ = Unit
+
+pub between_is_awake :
+    {chip : Host} {abi : Abi} {host : Middle.Host (x86 chip abi)} {frame_of : ℕ → ℕ}
+    {mapped stable : ℕ → Bool} {context : UserRegs} {task : Task (x86 chip abi)}
+    → IsBetween chip abi host frame_of mapped stable context task
+    → sleeps_on task ≡ none
+between_is_awake (before_instruction _ _) = refl
+between_is_awake (before_retry _ _ _ _) = refl
+
+waiting_is_awake : {processor : Processor} (task : Task processor) (address : ℕ)
+    → is_waiting_on task address ≡ true
+    → sleeps_on task ≡ none
+waiting_is_awake (in_kernel _ (waits _ _ _) (asleep _)) _ never = absurd (false≢true never)
+waiting_is_awake _ _ _ = refl
+
+mod _ {setup : Setup} {slot : ℕ} {local : Local setup} {now : Scene setup}
+    (seeing : Sees slot local now) (start : ℕ)
+    (waiting : is_waiting_on local.task ≡ in_range (range start 4)) where
+  pub waits_on_word : Throughout start 4 (is_waiting_on (now.process.tasks local.id))
+  waits_on_word address low high =
+      let here =
+        ap (λ (test : ℕ → Bool). test address) waiting ∙ in_range_of start 4 address low high in
+      ap (λ task. is_waiting_on task address)
+        (own_task seeing (waiting_is_awake local.task address here))
+      ∙ here
+
+  pub waits_on_present : Throughout start 4 (pages_in now).is_present
+  waits_on_present address low high =
+      ((seeing.sound local.id).futex address (waits_on_word address low high)).is_mapped
+
+pub same_task :
+    {processor : Processor} (process : Middle.Process processor) (id : ThreadId)
+    (task : Task processor)
+    → process.tasks id ≡ task
+    → with_task process id task ≡ process
+same_task process id task same =
+    let each = assigned_keeps (λ it. it) process.tasks id task (sym same) in
+    λ i. record process { tasks = λ other. each other i }
+
+mod _ {processor : Processor} (host : Middle.Host processor) (id : ThreadId) where
+  in_any_buffer : (task : Task processor) (process : Middle.Process processor) (piece : Store)
+      → is_storing task ≡ true
+      → process.tasks id ≡ task
+      → CanAct process.memory id (stores piece)
+      → IsWithin piece.patch (is_being_filled task)
+      → ProcessStep host process id other_step
+          (with_task (with_action process id (stores piece)) id task)
+  in_any_buffer (in_kernel _ _ (copying _ _)) _ piece _ same can within =
+      by_kernel same (copies piece can within)
+  in_any_buffer (in_kernel _ _ abandoned) _ piece _ same can within =
+      by_kernel same (clobbers piece can within)
+  in_any_buffer (in_kernel _ _ withdrawn) _ piece _ same can within =
+      by_kernel same (clobbers_early piece can within)
+  in_any_buffer _ _ _ never _ _ _ = absurd (false≢true never)
+
+  one_piece :
+      {task : Task processor} {area : ℕ → Bool} (process : Middle.Process processor) (piece : Store)
+      → StoresIn task area
+      → process.tasks id ≡ task
+      → CanAct process.memory id (stores piece)
+      → IsWithin piece.patch area
+      → ProcessStep host process id other_step
+          (with_task (with_action process id (stores piece)) id task)
+  one_piece {task} process piece (any_buffer storing) = in_any_buffer task process piece storing
+  one_piece _ piece lent_stack = λ same can within. by_kernel same (uses_stack piece can within)
+
+  pub all_pieces :
+      (process : Middle.Process processor) (task : Task processor) {area : ℕ → Bool}
+      {before after : Buffered}
+      → process.ended ≡ none
+      → StoresIn task area
+      → process.tasks id ≡ task
+      → Buffers id area before after
+      → (labels : List Middle.Label) × ProcessSteps host
+          (record process { memory = before })
+          labels
+          (record process { memory = after })
+        × (after.ram ≡ before.ram)
+        × ((other : ThreadId) → other ≢ id → after.buffers other ≡ before.buffers other)
+  all_pieces _ _ _ _ _ no_more = ([], stays, refl, λ _ _. refl)
+  all_pieces process task {before} alive storing same (first_piece piece can within more) =
+      let rest = all_pieces process task alive storing same more in
+      let first : Middle.Process processor = record process { memory = before } in
+      (other_step ∷ rest.0,
+        then_steps id alive
+          (subst (ProcessStep host first id other_step)
+            (same_task (with_action first id (stores piece)) id task same)
+            (one_piece first piece storing same can within))
+          rest.1,
+        rest.2,
+        λ other differ. rest.3 other differ ∙ assigned_other before.buffers id other _ differ)
+
+pub ends_process_step :
+    {processor : Processor} (host : Middle.Host processor) (process : Middle.Process processor)
+    (id : ThreadId) (task : Task processor) (status : Status)
+    → process.tasks id ≡ task
+    → ends_with task ≡ some status
+    → (later : Middle.Process processor) × ProcessStep host process id other_step later
+      × (later.ended ≡ some status)
+      × (later.trace ≡ process.trace)
+      × (later.ledger ≡ process.ledger)
+ends_process_step _ _ _ (in_kernel _ (ends_process _) entered) _ same found =
+    (_, by_kernel same Middle.KernelStep.ends, found, refl, refl)
+ends_process_step _ _ _ _ status _ never = absurd (none-ne-some status never)
+
+pub stored_holds : (start : U64) (bytes : List Byte) (old : Patch) (view : ℕ → ℕ) (address n : ℕ)
+    → Holds view old
+    → stored start bytes old address ≡ some n
+    → filled_with [ range (toNat start) (List.length bytes) ] [ numbers bytes ] view address ≡ n
+stored_holds start bytes old view address n holds found =
+    ap
+      (λ size.
+        cond (in_range (range (toNat start) size) address)
+          (get_or (numbers bytes) (address - toNat start) 0) (view address))
+      (numbers_length bytes)
+    ∙ either (in_range (range (toNat start) (length bytes)) address) found
+  where
+    either : (inside : Bool)
+        → cond inside (some (get_or (numbers bytes) (address - toNat start) 0)) (old address)
+          ≡ some n
+        → cond inside (get_or (numbers bytes) (address - toNat start) 0) (view address) ≡ n
+    either true same = some-injective _ _ same
+    either false same = holds address n same
+
+pub guards_for_write : (setup : Setup) (task : Task (processor_of setup)) (buffer : Buffer)
+    → Guards setup task buffer
+    → (buffer.kind == AccessKind.write) ≡ true
+    → (address : ℕ) → in_range (range_of buffer) address ≡ true
+    → is_being_filled task address ≡ true
+guards_for_write _ _ _ guards writes address inside = elim (guards.1 address inside) [
+  | inl it ↦
+      absurd (false≢true (ap (λ (kind : AccessKind). kind == AccessKind.write) (sym it.0) ∙ writes))
+  | inr it ↦ it.1
+]
+
+pub pinned_for_write : {setup : Setup} {pages : Pages} {stay : Stay setup} {pins : Pins}
+    → HasPins pages stay pins
+    → (rest : M UserRegs) (it : ℕ) → it ∈ Thread-pinnedForWrite (Thread.inKernel pins rest)
+    → (address : ℕ) × (place_of pages address ≡ it)
+      × (is_being_filled stay.local.task address ≡ true)
+unfolding Thread-pinnedForWrite Thread-pinned
+pinned_for_write {setup} {pages} {stay} {pins} has _ it member =
+    let (one, listed, inside) = mem_flatMap (λ (x : Pin). x.loc) _ member in
+    let parts = mem_filter (λ (x : Pin). x.buffer.kind == AccessKind.write) pins.held listed in
+    let (held, place) = has.held one parts.0 in
+    let found =
+      place_is_listed pages (toNat one.buffer.start) one.buffer.size it
+        (subst (λ items. it ∈ items) place inside) in
+    (found.0, found.1,
+      guards_for_write setup stay.local.task one.buffer (has.guarded one.buffer held) parts.1
+        found.0 (in_range_of _ _ _ found.2 found.3))
+
+pub thread_fills :
+    {setup : Setup} (now : Scene setup) (slot : ℕ) (thread : RealThread) (has_retired : Bool)
+    → IsThread now slot thread has_retired
+    → (it : ℕ) → it ∈ Thread-pinnedForWrite thread
+    → (local : Local setup) × Knows slot local now
+      × (address : ℕ) × (place_of (pages_in now) address ≡ it)
+      × (is_being_filled local.task address ≡ true)
+unfolding Thread-pinnedForWrite Thread-pinned
+thread_fills _ _ (Thread.inKernel _ rest) _ (_, working _ _ inside _) it member =
+    let found = pinned_for_write inside.has_pins rest it member in
+    (_, inside.knows, found.0, found.1, found.2)
+thread_fills _ _ (Thread.inKernel _ rest) _ (_, paging _ _ _ _ _ inside _ _) it member =
+    let found = pinned_for_write inside.has_pins rest it member in
+    (_, inside.knows, found.0, found.1, found.2)
+thread_fills _ _ _ _ _ _ member = elim member [ ]
+
+pub is_uncontested :
+    {setup : Setup} (now : Scene setup) (slot : ℕ) (thread : RealThread) (has_retired : Bool)
+    → IsThread now slot thread has_retired
+    → Thread-contested thread ≡ []
+unfolding Thread-contested underLoose
+is_uncontested _ _ (Thread.inKernel pins _) _ (_, working _ _ inside _) =
+    ap (underLoose pins) inside.has_pins.uncontested
+is_uncontested _ _ (Thread.inKernel pins _) _ (_, paging _ _ _ _ _ inside _ _) =
+    ap (underLoose pins) inside.has_pins.uncontested
+is_uncontested _ _ _ _ _ = refl
+
+pub in_larger_area : {id : ThreadId} {small large : ℕ → Bool} {before after : Buffered}
+    → ((address : ℕ) → small address ≡ true → large address ≡ true)
+    → Buffers id small before after
+    → Buffers id large before after
+in_larger_area _ no_more = no_more
+in_larger_area within (first_piece piece can inside more) =
+    first_piece piece can (λ address here. within address (inside address here))
+      (in_larger_area within more)
+
+pub area_is_filled : {processor : Processor} {task : Task processor} {area : ℕ → Bool}
+    → StoresIn task area
+    → (address : ℕ) → area address ≡ true
+    → is_being_filled task address ≡ true
+area_is_filled (any_buffer _) _ inside = inside
+area_is_filled lent_stack _ inside = rw inside
+
+-- Where the pieces of a store may fall.
+pub record StoreArea {setup : Setup} (pages : Pages) (stay : Stay setup) (pins : Pins)
+    (buffer : Buffer) : Type 0 where
+  pub area : (address : ℕ) → Bool
+  pub is_allowed : StoresIn stay.local.task area
+  pub has_buffer : (address : ℕ) → in_range (range_of buffer) address ≡ true → area address ≡ true
+  pub has_pieces : (rest : M UserRegs) (it : ℕ)
+      → it ∈ Thread-pinnedForWrite (Thread.inKernel pins rest)
+      → it ∈ places pages (toNat buffer.start) buffer.size ++ pins.written
+      → (address : ℕ) × (place_of pages address ≡ it) × (area address ≡ true)
+
+pub store_area : {setup : Setup} {pages : Pages} {stay : Stay setup} {pins : Pins} (buffer : Buffer)
+    → HasPins pages stay pins
+    → ((address : ℕ)
+        → in_range (range_of buffer) address ≡ true
+        → is_being_filled stay.local.task address ≡ true)
+    → MayStore stay buffer
+    → StoreArea pages stay pins buffer
+store_area _ has filled (inl storing) = record {
+  area = _;
+  is_allowed = any_buffer storing;
+  has_buffer = filled;
+  has_pieces = λ rest it member _. pinned_for_write has rest it member;
+}
+store_area {pages} buffer has _ (inr (is_first, area, is_allowed, within)) = record {
+  area = area;
+  is_allowed = is_allowed;
+  has_buffer = within;
+  has_pieces = λ _ it _ member.
+      let own = places pages (toNat buffer.start) buffer.size in
+      let (address, is_at, low, high) = place_is_listed pages (toNat buffer.start) buffer.size it (
+        subst (λ (all : List ℕ). it ∈ all) (ap (own ++◌) (has.is_first is_first) ∙ append-nil own)
+          member) in
+      (address, is_at, within address (in_range_of _ _ _ low high));
+}
+
+pub stored_is_within : (start : U64) (bytes : List Byte) (old : Patch) (area : ℕ → Bool)
+    → IsWithin old area
+    → ((address : ℕ)
+        → in_range (range (toNat start) (List.length bytes)) address ≡ true
+        → area address ≡ true)
+    → IsWithin (stored start bytes old) area
+stored_is_within _ bytes _ _ before new address known =
+    grind_qf only (known, before address, new address, same_length bytes)

@@ -1,0 +1,788 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of a function's frame between its statements.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.x64_refinement.specs.Convention use
+    by_address, bytes_from, next_word, padded, reserved_stack, slot_word, type_size
+from Rattle.x64_refinement.specs.Instructions use R11, R12, R13, R14, R15, Rbp, Rbx, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use IsScalar, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsHoused, IsMate, Plan, Repr, Scalar, SparesAreClosed, all_types, depth_after, fixed_repr,
+    has_home, home_size, homes_depth, is_kept, is_lent, is_placed, is_pooled,
+    is_scalar as is_scalar_repr, local_repr, local_ty, locals_depth, may_lend, no_repr, open_repr,
+    own_signature, rank, repr_of, scalar_repr, type_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Instance use IsInstance
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from Rattle.x64_refinement.specs.Internal.Prologue use taken_by
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, DescribedIn, HoldsIn, PublicIn, Shared, byte_count-bounds, entry_core,
+    frame_base, runner_of, stack_limit, the_context, the_declarations
+pub from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Housing use
+    away_facts, away_is_lent, away_is_placed, far_passing, housed_as, housed_is_unlent, housed_repr,
+    is_unlent, kept_as, kept_is_housed, lent_facts, lent_has_none, names_result, no_result_local,
+    open_is_unlent, placed_facts, placed_has_none, placed_is_unkept, placed_is_unlent,
+    placed_is_unread, repr_cases, result_facts, result_local, same_passing, source_cases,
+    type_repr-as, unplaced_repr
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, scalar_size, value_size
+from Rattle.x64_refinement.specs.Linking use abi_of, signature_in
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use is_private
+from RattleFunction.Cache use Updates
+from RattleFunction.Function use routine_of
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start
+from RattleFunction.Simulation use the_cache
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Local, TermIndex, Ty, local_types
+from RattleLanguage.Types use Concrete, lookup
+from RattleLanguage.Value use BlockId, Value
+from RattleLists.Elements use still_at
+from RattleMemory.Memory use Block
+from RattleTables.View use Extends, View
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub arguments_top : ℕ
+  arguments_top =
+      (abi_of this.host.chip this.host.linking).frame_top this.host.setting (routine_of this.site)
+        this.site.arguments this.start.cpu
+
+  abbrev pub the_start : Start this.host.setting
+  the_start = record {
+    top = arguments_top;
+    is_lent =
+        (abi_of this.host.chip this.host.linking).is_lent this.host.setting (routine_of this.site)
+          this.site.arguments this.start.cpu;
+    memory = this.start.memory;
+    bytes = this.start.cpu.bytes;
+    stack_is_free = this.is_entry.is_call.stack_is_free;
+  }
+
+  abbrev pub home_address : Local → ℕ
+  home_address local = frame_base this - depth_after this.plan (suc local)
+
+  -- An open local's buffer is padded to whole words, and has at least one.
+  unfoldable pub buffer_size : Local → ℕ
+  buffer_size local = elim (local_repr this.plan local) [
+    | open_repr term ↦ elim (lookup this.environment term) [
+      | some ty ↦ padded (type_size (the_declarations this) ty + 1)
+      | none ↦ 0
+    ]
+    | _ ↦ 0
+  ]
+
+  -- An open vector has as much room again below its buffer.
+  unfoldable pub room_size : Local → ℕ
+  room_size local = cond (has_lane_spare this.plan local) (buffer_size local) 0
+
+  pub record CanHold (local : Local) (value : Value) : Type 0 where
+    pub exists : local < length (all_types this.plan)
+    pub is_own : this.lends ≡ false → local < length (local_types this.plan.f)
+    pub is_typed : has_type (the_context this) value (local_ty this.plan local) ≡ true
+
+  -- What the prologue or a `with_witness` has set up. From `bottom` up are the buffers, and then the
+  -- fixed part.
+  pub record Places : Type 0 where
+    pub bottom : ℕ
+    pub buffer : Local → ℕ
+    pub word : Local → ℕ  -- in the home of an open local
+    pub is_between : (address : ℕ) → Bool  -- for what was taken before a scope added its buffers
+    pub own_table : ℕ
+    pub seen : View
+    pub has_started : can_start (the_context this) this.plan.f ≡ true
+    pub has_result : concrete (the_context this) this.plan.f.result ≡ some this.site.result_type
+    pub has_signature :
+        signature_in this.host.linking this.host.setting (routine_of this.site) this.site.arguments
+        ≡ own_signature this.plan
+    pub has_reprs : (local : Local) → ¬ (type_repr this.plan local ≡ no_repr)
+    pub spares_are_closed : SparesAreClosed this.plan
+    pub is_ordered :
+        (stack_limit this ≤ bottom) × (bottom + this.plan.greatest_depth ≤ frame_base this)
+    pub has_locals :
+        (locals_depth this.plan ≤ this.plan.greatest_depth) × (this.plan.greatest_depth ≤ 2 ^ 31)
+    pub has_buffer : (local : Local)
+        → local < length (local_types this.plan.f)
+        → (bottom + room_size local ≤ buffer local)
+          × (buffer local + buffer_size local + this.plan.greatest_depth ≤ frame_base this)
+    pub are_disjoint : (a b : Local)
+        → a < b
+        → b < length (local_types this.plan.f)
+        → (buffer b + buffer_size b + room_size a ≤ buffer a)
+          ⊎ (buffer a + buffer_size a + room_size b ≤ buffer b)
+    pub finds_alone : (local : Local) (term : TermIndex)
+        → local_repr this.plan local ≡ open_repr term
+        → is_pooled this.plan local ≡ false
+        → word local ≡ buffer local
+    pub finds_pooled : (local first second : Local)
+        → is_pooled this.plan local ≡ true
+        → IsMate this.plan local first 0 × IsMate this.plan local second 1
+        → word second + rank this.plan local * word first ≡ buffer local
+    pub are_whole : (local : Local) (address : ℕ)
+        → local < length (local_types this.plan.f)
+        → (buffer local ≤ address + room_size local) × (address < buffer local + buffer_size local)
+        → is_between address ≡ false
+
+  pub record IsInRoom (places : Places) (address : ℕ) : Type 0 where
+    pub owner : Local
+    pub exists : owner < length (local_types this.plan.f)
+    pub is_inside :
+        (places.buffer owner ≤ address + room_size owner) × (address < places.buffer owner)
+
+-- What the enclosing statements have taken: the fixed part down to `depth`, and the stack down to
+-- `bottom`. They hold MIR's blocks there, and bytes of their own that mustn't change.
+abbrev pub result_part : {linked : Linked} → Activation linked → Range
+result_part this =
+    range ((entry_core this).register R11)
+      (padded (type_size (the_declarations this) this.site.result_type))
+
+-- The caller has lent a place for the result.
+pub record HasResultPart {linked : Linked} (this : Activation linked) : Type 0 where
+  pub is_by_address : (own_signature this.plan).result ≡ by_address
+  pub is_above :
+      (arguments_top this ≤ (result_part this).start)
+      × (end_of (result_part this) ≤ end_of this.host.setting.stack)
+  pub is_lent : (a : ℕ)
+      → ((result_part this).start ≤ a) × (a < end_of (result_part this))
+      → (is_private this.host.setting this.start.memory a ≡ true)
+        × ((the_start this).is_lent a ≡ true)
+  pub has_no_loans : may_lend this.plan ≡ false
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- Where the caller has a parameter that came by address.
+  unfoldable pub loan_at : Local → ℕ
+  loan_at local =
+      slot_word this.host.setting (own_signature this.plan) (entry_core this)
+        (next_word (taken_by this.plan local))
+
+  abbrev pub IsCallers : (address : ℕ) → Type 0
+  IsCallers address =
+      ((arguments_top this ≤ address) × (address < end_of this.host.setting.stack))
+      × (is_private this.host.setting this.start.memory address ≡ true)
+
+  pub record IsOnLoan (shared : Shared) (bytes : ℕ → ℕ) (local : Local) (value : Value)
+      : Type 0 where
+    pub points : load 8 (home_address this local) bytes ≡ loan_at local
+    pub is_above :
+        (arguments_top this ≤ loan_at local)
+        × (loan_at local + padded (value_size (the_declarations this) value)
+            ≤ end_of this.host.setting.stack)
+    pub is_callers : (a : ℕ)
+        → (loan_at local ≤ a)
+          × (a < loan_at local + padded (value_size (the_declarations this) value))
+        → IsCallers a
+    pub holds : HoldsIn this shared value (bytes_from (loan_at local) bytes)
+
+pub record Scope {linked : Linked} (this : Activation linked) : Type 0 where
+  pub places : Places this
+  pub depth : ℕ
+  pub bottom : ℕ
+  pub blocks : Slots
+  pub pinned : (address : ℕ) → Option ℕ
+  pub since : Option Shared  -- what pinned bytes may have been read against
+  pub rooms : Option (ℕ → ℕ)  -- the bytes that a statement on vectors keeps in the rooms
+  pub outcome : Option Local  -- the local whose value is in the caller's place for the result
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  abbrev pub IsTaken : (start end : ℕ) → Type 0
+  IsTaken start end =
+      ((frame_base this ≤ start + scope.depth) × (end + homes_depth this.plan ≤ frame_base this))
+      ⊎ ((scope.bottom ≤ start) × (end + this.plan.greatest_depth ≤ frame_base this))
+
+  abbrev pub IsAmongBuffers : (address : ℕ) → Type 0
+  IsAmongBuffers address =
+      (scope.places.bottom ≤ address)
+      × (address + this.plan.greatest_depth < frame_base this)
+      × (scope.places.is_between address ≡ false)
+
+  -- The enclosing statements hold nothing here.
+  pub record IsVacant (address : ℕ) : Type 0 where
+    pub no_pin : (n : ℕ) → ¬ (scope.pinned address ≡ some n)
+    pub no_block : (id : BlockId) (part : Block)
+        → scope.blocks id ≡ some part
+        → ¬ (in_range part.addresses address ≡ true)
+
+  pub record IsScope : Type 0 where
+    pub has_depth : (homes_depth this.plan ≤ scope.depth) × (scope.depth ≤ this.plan.greatest_depth)
+    pub has_bottom :
+        (stack_limit this ≤ scope.bottom)
+        × (scope.bottom ≤ scope.places.bottom)
+        × (scope.bottom % 16 ≡ 0)
+    pub has_blocks : (id : BlockId) (part : Block)
+        → scope.blocks id ≡ some part
+        → IsTaken part.addresses.start (end_of part.addresses)
+    pub has_pinned : (address n : ℕ)
+        → scope.pinned address ≡ some n
+        → IsTaken address (address + 1)
+          × ((id : BlockId) (part : Block)
+              → scope.blocks id ≡ some part
+              → in_range part.addresses address ≡ false)
+    pub spares_buffers : (address : ℕ) → IsAmongBuffers address → IsVacant address
+    pub has_outcome : (local : Local)
+        → scope.outcome ≡ some local
+        → (is_placed this.plan local ≡ true)
+          × ((value : Value)
+              → has_type (the_context this) value (local_ty this.plan local) ≡ true
+              → value_size (the_declarations this) value ≤ (result_part this).size)
+          × HasResultPart this
+
+  -- A statement may write here.
+  abbrev pub IsScratch : (address : ℕ) → Type 0
+  IsScratch address =
+      ((this.host.setting.stack.start ≤ address) × (address < scope.bottom))
+      ⊎ ((frame_base this ≤ address + this.plan.greatest_depth)
+          × (address + scope.depth < frame_base this))
+
+  -- The function keeps something here.
+  abbrev pub IsOwn : (address : ℕ) → Type 0
+  IsOwn address =
+      ((frame_base this ≤ address + locals_depth this.plan) × (address < arguments_top this))
+      ⊎ IsAmongBuffers address
+      ⊎ ((n : ℕ) × (scope.pinned address ≡ some n))
+      ⊎ ((local : Local) × (scope.outcome ≡ some local)
+          × (((result_part this).start ≤ address) × (address < end_of (result_part this))))
+      ⊎ ((local : Local) × (is_lent this.plan local ≡ true) × IsCallers this address)
+
+  -- Where a local's value is, with its padding.
+  unfoldable pub local_place : Local → Range
+  local_place local = elim (local_repr this.plan local) [
+    | open_repr _ ↦ range (scope.places.buffer local) (buffer_size this local)
+    | other ↦ range (home_address this local) (home_size other)
+  ]
+
+  -- Where a callee puts a result for this local.
+  unfoldable pub destination : Local → Range
+  destination local =
+      cond (elim scope.outcome [ some own ↦ eqb own local | none ↦ false ]) (result_part this)
+        (local_place local)
+
+  pub record HasValue (shared : Shared) (bytes : ℕ → ℕ) (local : Local) (value : Value)
+      : Type 0 where
+    pub can_hold : CanHold this local value
+    pub holds :
+        is_kept this.plan local ≡ true
+        → HoldsIn this shared value (bytes_from (local_place local).start bytes)
+    pub is_extended :
+        IsScalar (local_repr this.plan local)
+        → is_kept this.plan local ≡ true
+        → Represents (PublicIn this shared) (load 8 (home_address this local) bytes) value
+    pub is_out :
+        scope.outcome ≡ some local
+        → HoldsIn this shared value (bytes_from (result_part this).start bytes)
+    pub is_away : is_lent this.plan local ≡ true → IsOnLoan this shared bytes local value
+
+  pub record IsFrame (locals : Locals) (shared : Shared) (bytes : ℕ → ℕ) : Type 0 where
+    pub is_scope : IsScope
+    pub in_frame :
+        InFrame (the_start this) (DescribedIn this shared.tables) scope.blocks shared.memory bytes
+    pub has_tables :
+        Updates
+          (the_cache (the_processor (runner_of this.host)) this.host.setting)
+          (λ _. true)
+          this.start.tables shared.tables
+    pub has_seen : Extends scope.places.seen shared.tables.view
+    pub has_return_address :
+        load 8 (frame_base this + 8) bytes ≡ load 8 (frame_base this + 8) this.start.cpu.bytes
+    pub saves_rbp : load 8 (frame_base this) bytes ≡ (entry_core this).register Rbp
+    pub has_own_table :
+        this.plan.instantiates ≡ true
+        → (load 8 (frame_base this - 8) bytes ≡ scope.places.own_table)
+          × IsInstance this.host.linking.executable shared.tables.view scope.places.own_table
+              this.plan
+              (the_context this)
+    pub has_result_address :
+        (own_signature this.plan).result ≡ by_address
+        → load 8 (frame_base this - 16) bytes ≡ (entry_core this).register R11
+    pub has_buffers : (local : Local) (term : TermIndex)
+        → local_repr this.plan local ≡ open_repr term
+        → load 8 (home_address this local) bytes ≡ scope.places.word local
+    pub has_pinned : (address n : ℕ) → scope.pinned address ≡ some n → bytes address ≡ n
+    pub has_advanced : (old : Shared) → scope.since ≡ some old → Advances this old shared
+    pub keeps_rooms :
+        this.lends ≡ true
+        → (old : ℕ → ℕ) → scope.rooms ≡ some old
+        → (address : ℕ) → IsInRoom this scope.places address
+        → bytes address ≡ old address
+    pub has_values : (local : Local) (value : Value)
+        → locals local ≡ some value
+        → HasValue shared bytes local value
+
+-- The part of a core that computing a scalar leaves alone.
+pub record Kept : Type 0 where
+  pub bytes : ℕ → ℕ
+  pub rsp : ℕ
+  pub rbp : ℕ
+  pub others : List ℕ
+
+abbrev pub kept : Core → Kept
+kept s = record {
+  bytes = s.bytes;
+  rsp = s.register Rsp;
+  rbp = s.register Rbp;
+  others = map s.register [ Rbx, R12, R13, R14, R15 ];
+}
+
+abbrev pub without : Locals → Local → Locals
+without locals target local = cond (eqb local target) none (locals local)
+
+-- Between statements `rsp` is the scope's bottom. It is lower while a call is set up, and once MIR
+-- has left a scope that the code is still in.
+pub record Ready {linked : Linked} {this : Activation linked} (scope : Scope this) (rsp : ℕ)
+    (locals : Locals) (shared : Shared) (k : Kept) : Type 0 where
+  pub frame : IsFrame scope locals shared k.bytes
+  pub has_rsp : (k.rsp ≡ rsp) × (stack_limit this ≤ rsp) × (rsp ≤ scope.bottom)
+  pub has_rbp : k.rbp ≡ frame_base this
+  pub keeps_others : k.others ≡ (kept (entry_core this)).others
+
+pub in_range_of : (part : Range) (address : ℕ)
+    → (part.start ≤ address) × (address < end_of part)
+    → in_range part address ≡ true
+in_range_of _ _ inside = grind_qf only inside
+
+pub of_in_range : (part : Range) (address : ℕ)
+    → in_range part address ≡ true
+    → (part.start ≤ address) × (address < end_of part)
+of_in_range _ _ inside = grind_qf only inside
+
+-- The facts that place a frame inside the stack.
+pub bounds : {linked : Linked} (this : Activation linked)
+    → (this.host.setting.stack.start + reserved_stack this.host.setting.program ≤ stack_limit this)
+      × (frame_base this + 8 ≡ (entry_core this).register Rsp)
+      × (frame_base this + 16 ≤ arguments_top this)
+      × (arguments_top this ≤ end_of this.host.setting.stack)
+      × (end_of this.host.setting.stack < 2 ^ 47)
+      × (frame_base this % 16 ≡ 0)
+bounds this =
+    let passes = this.is_entry.is_call.passes in
+    let last = end_of this.host.setting.stack - 1 in
+    let is_inside : in_range this.host.setting.stack last ≡ true =
+      grind_qf only (passes.has_limit, passes.is_above_limit, passes.has_result_place.is_above) in
+    omega only (passes.is_aligned, passes.has_limit, passes.is_above_limit,
+      passes.has_result_place.is_above, this.is_valid.is_mapped last (grind_qf only is_inside))
+
+-- ## Where the locals are
+
+mod _ (plan : Plan) where
+  pub depth_after-suc : (local : Local)
+      → depth_after plan (suc local) ≡ depth_after plan local + home_size (local_repr plan local)
+  unfolding depth_after
+  depth_after-suc _ = refl
+
+  pub depth_after-zero : depth_after plan 0 ≡ 16
+  unfolding depth_after
+  depth_after-zero = refl
+
+  pub depth_grows : (a b : ℕ) → a ≤ b → depth_after plan a ≤ depth_after plan b
+  depth_grows a zero is_less = grind_qf only is_less
+  depth_grows a (suc b) is_less =
+      by_equality a (suc b) (λ same. omega only (ap (depth_after plan) same))
+        λ differ. omega only (depth_grows a b (omega only (is_less, differ)), depth_after-suc b)
+
+  pub own_exists :
+      (local : Local) → local < length (local_types plan.f) → local < length (all_types plan)
+  own_exists _ is_own = omega only (is_own, length-append (local_types plan.f) plan.spare)
+
+  -- One of MIR's locals has MIR's type.
+  pub own_type : (local : Local) (ty : Ty)
+      → get_elem? (local_types plan.f) local ≡ some ty
+      → local_ty plan local ≡ ty
+  own_type local ty found = rw (still_at (local_types plan.f) plan.spare local found)
+
+  pub missing_local :
+      (local : Local) → (local < length (all_types plan)) ⊎ (local_repr plan local ≡ unit_repr)
+  missing_local local =
+      (elim (get_elem? (all_types plan) local)
+          as (λ found.
+            get_elem? (all_types plan) local ≡ found
+            → (local < length (all_types plan)) ⊎ (local_repr plan local ≡ unit_repr)) [
+              | some ty ↦ λ is_found. inl (index_in_bounds _ local ty is_found)
+              | none ↦ λ is_missing.
+                  let is_unit : type_repr plan local ≡ unit_repr =
+                    ap
+                      (λ (found : Option Ty).
+                        repr_of plan.shapes (elim found [ some ty ↦ ty | none ↦ Ty.unit ]))
+                      is_missing in
+                  inr (elim (repr_cases plan local) [
+                    | inl it ↦ it.1 ∙ is_unit
+                    | inr it ↦ absurd ((away_facts plan local it.0).2 is_unit)
+                  ])
+            ])
+        refl
+
+  depth_is_bounded : (count : ℕ) → depth_after plan count ≤ locals_depth plan
+  depth_is_bounded zero = depth_grows 0 _ (omega only)
+  depth_is_bounded (suc local) = elim (missing_local local) [
+    | inl exists ↦ depth_grows (suc local) _ exists
+    | inr is_unit ↦ omega only (depth_is_bounded local, depth_after-suc local, ap home_size is_unit)
+  ]
+
+  pub home_bounds : (local : Local)
+      → (16 ≤ depth_after plan local)
+        × (depth_after plan (suc local)
+            ≡ depth_after plan local + home_size (local_repr plan local))
+        × (depth_after plan (suc local) ≤ locals_depth plan)
+  home_bounds local = (omega only (depth_after-zero, depth_grows 0 local (omega only)),
+      depth_after-suc local, depth_is_bounded (suc local))
+
+  pub homes_are_apart : (a b : Local)
+      → ¬ (a ≡ b)
+      → (depth_after plan (suc a) ≤ depth_after plan b)
+        ⊎ (depth_after plan (suc b) ≤ depth_after plan a)
+  homes_are_apart a b differ =
+      by_test (ltb a b) (λ is_less. inl (depth_grows (suc a) b (grind_qf only is_less)))
+        λ is_not. inr (depth_grows (suc b) a (grind_qf only (is_not, differ)))
+
+abbrev pub is_open : Repr → Bool
+is_open (open_repr _) = true
+is_open _ = false
+
+pub typed_repr : {linked : Linked} (this : Activation linked) (local : Local) (value : Value)
+    → has_type (the_context this) value (local_ty this.plan local) ≡ true
+    → HasRepr this (local_repr this.plan local) value
+typed_repr this local value is_typed = elim (repr_cases this.plan local) [
+  | inl it ↦ rw it.1 (repr_of_type this (local_ty this.plan local) value is_typed)
+  | inr it ↦ rw it.1 tt
+]
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  pub local_place-cases : (local : Local)
+      → local_place scope local
+        ≡ cond
+            (is_open (local_repr this.plan local))
+            (range (scope.places.buffer local) (buffer_size this local))
+            (range (home_address this local) (home_size (local_repr this.plan local)))
+  unfolding local_place
+  local_place-cases local = by_repr (local_repr this.plan local)
+    where
+      by_repr : (repr : Repr)
+          → ◌≡◌ {A = Range}
+              (elim repr [
+                | open_repr _ ↦ range (scope.places.buffer local) (buffer_size this local)
+                | other ↦ range (home_address this local) (home_size other)
+              ])
+              (cond
+                (is_open repr)
+                (range (scope.places.buffer local) (buffer_size this local))
+                (range (home_address this local) (home_size repr)))
+      by_repr (open_repr _) = refl
+      by_repr _ = refl
+
+  pub home_is_place : (local : Local)
+      → is_lent this.plan local ≡ true
+      → (a : ℕ) → (home_address this local ≤ a) × (a < home_address this local + 8)
+      → in_range (local_place scope local) a ≡ true
+  home_is_place local lent a inside =
+      rw (local_place-cases local, lent_has_none this.plan local lent)
+        (in_range_of (range (home_address this local) 8) a inside)
+
+  pub open_exists : (local : Local)
+      → is_open (local_repr this.plan local) ≡ true
+      → local < length (local_types this.plan.f)
+  open_exists local is_buffer = by_repr (local_repr this.plan local) refl is_buffer
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → is_open repr ≡ true
+          → local < length (local_types this.plan.f)
+      by_repr (open_repr term) same _ = scope.places.spares_are_closed local term same
+      by_repr _ _ never = absurd (cc only never)
+
+  abbrev IsInHome : Local → (address : ℕ) → Type 0
+  IsInHome local address =
+      (frame_base this ≤ address + depth_after this.plan (suc local))
+      × (address + depth_after this.plan local < frame_base this)
+
+  abbrev IsInBuffer : Local → (address : ℕ) → Type 0
+  IsInBuffer local address =
+      (scope.places.buffer local ≤ address)
+      × (address < scope.places.buffer local + buffer_size this local)
+      × (scope.places.bottom ≤ address)
+      × (address + this.plan.greatest_depth < frame_base this)
+
+  which_place : (local : Local) (address : ℕ)
+      → in_range (local_place scope local) address ≡ true
+      → ((is_open (local_repr this.plan local) ≡ false) × IsInHome local address)
+        ⊎ ((is_open (local_repr this.plan local) ≡ true) × IsInBuffer local address)
+  which_place local address inside =
+      by_test (is_open (local_repr this.plan local))
+        (λ is_buffer.
+          let in_buffer = rw (local_place-cases local, is_buffer) at inside in
+          inr (is_buffer,
+            grind_qf only (in_buffer, scope.places.has_buffer local (open_exists local is_buffer))))
+        λ is_home.
+          let in_home = rw (local_place-cases local, is_home) at inside in
+          inl (is_home,
+            grind_qf only (in_home, home_bounds this.plan local, scope.places.has_locals,
+              scope.places.is_ordered))
+
+  among_buffers : (local : Local) (address : ℕ)
+      → is_open (local_repr this.plan local) ≡ true
+      → IsInBuffer local address
+      → IsAmongBuffers scope address
+  among_buffers local address is_buffer inside = (inside.2, inside.3,
+      scope.places.are_whole local address (open_exists local is_buffer)
+        (omega only inside.0, inside.1))
+
+  pub untaken_is_vacant :
+      IsScope scope
+      → (address : ℕ)
+      → ((address + scope.depth < frame_base this)
+          ⊎ (frame_base this ≤ address + homes_depth this.plan))
+        × ((address < scope.bottom) ⊎ (frame_base this ≤ address + this.plan.greatest_depth))
+      → IsVacant scope address
+  untaken_is_vacant is_scope address is_apart = record {
+    no_pin = λ n is_pinned. omega only (is_apart, (is_scope.has_pinned address n is_pinned).0);
+    no_block = λ id part is_block inside.
+        omega only (is_apart, is_scope.has_blocks id part is_block,
+          of_in_range part.addresses address inside);
+  }
+
+  pub local_is_vacant :
+      IsScope scope
+      → (local : Local) (address : ℕ) → in_range (local_place scope local) address ≡ true
+      → IsVacant scope address
+  local_is_vacant is_scope local address inside = elim (which_place local address inside) [
+    | inl (_, in_home) ↦
+        untaken_is_vacant is_scope address
+          (omega only (in_home, home_bounds this.plan local, scope.places.has_locals))
+    | inr (is_buffer, in_buffer) ↦
+        is_scope.spares_buffers address (among_buffers local address is_buffer in_buffer)
+  ]
+
+  pub local_is_own : (local : Local) (address : ℕ)
+      → in_range (local_place scope local) address ≡ true
+      → IsOwn scope address
+        × (address + 16 < frame_base this)
+        × ((frame_base this ≤ address + locals_depth this.plan)
+            ⊎ ((scope.places.bottom ≤ address)
+                × (address + this.plan.greatest_depth < frame_base this)))
+  local_is_own local address inside =
+      let homes = home_bounds this.plan local in
+      elim (which_place local address inside) [
+        | inl (_, in_home) ↦ (inl (omega only (in_home, homes, bounds this)),
+            omega only (in_home, homes), inl (omega only (in_home, homes)))
+        | inr (is_buffer, in_buffer) ↦ (inr (inl (among_buffers local address is_buffer in_buffer)),
+            omega only (in_buffer, homes, scope.places.has_locals), inr (omega only in_buffer))
+      ]
+
+  -- The same, for one of the first `count` locals.
+  pub local_is_early : (local count address : ℕ)
+      → local < count
+      → in_range (local_place scope local) address ≡ true
+      → (frame_base this ≤ address + depth_after this.plan count)
+        ⊎ (address + this.plan.greatest_depth < frame_base this)
+  local_is_early local count address is_early inside = elim (which_place local address inside) [
+    | inl (_, in_home) ↦
+        inl (omega only (in_home, depth_grows this.plan (suc local) count is_early))
+    | inr (_, in_buffer) ↦ inr in_buffer.3
+  ]
+
+  -- Only a local that isn't open has its value in its home.
+  pub whose_home : (owner local : Local) (address : ℕ)
+      → IsInHome owner address
+      → in_range (local_place scope local) address ≡ true
+      → (owner ≡ local) × (is_open (local_repr this.plan local) ≡ false)
+  whose_home owner local address in_owner inside = elim (which_place local address inside) [
+    | inl (is_home, in_home) ↦
+        (by_equality owner local (λ same. same)
+            λ differ.
+              absurd (omega only (in_owner, in_home, homes_are_apart this.plan owner local differ)),
+          is_home)
+    | inr (_, in_buffer) ↦
+        absurd
+          (omega only (in_owner, in_buffer, home_bounds this.plan owner, scope.places.has_locals))
+  ]
+
+  pub whose_place : (a b : Local) (address : ℕ)
+      → in_range (local_place scope a) address ≡ true
+      → in_range (local_place scope b) address ≡ true
+      → a ≡ b
+  whose_place a b address in_a in_b = elim (which_place a address in_a) [
+    | inl (_, in_home) ↦ (whose_home a b address in_home in_b).0
+    | inr (a_is_open, in_first) ↦ elim (which_place b address in_b) [
+      | inl (_, in_home) ↦ sym (whose_home b a address in_home in_a).0
+      | inr (b_is_open, in_second) ↦
+          by_test (ltb a b)
+            (λ is_less. absurd (
+              omega only (in_first, in_second,
+                scope.places.are_disjoint a b (grind_qf only is_less) (open_exists b b_is_open))))
+            λ is_not.
+              by_equality a b (λ same. same)
+                λ differ. absurd (
+                  omega only (in_first, in_second,
+                    scope.places.are_disjoint b a (grind_qf only (is_not, differ))
+                      (open_exists a a_is_open)))
+    ]
+  ]
+
+  pub room_is_low : (address : ℕ)
+      → IsInRoom this scope.places address
+      → (scope.places.bottom ≤ address) × (address + this.plan.greatest_depth < frame_base this)
+  room_is_low _ it = omega only (it.is_inside, scope.places.has_buffer it.owner it.exists)
+
+  pub room_is_among :
+      (address : ℕ) → IsInRoom this scope.places address → IsAmongBuffers scope address
+  room_is_among address it =
+      let (is_above, is_below) = room_is_low address it in
+      (is_above, is_below,
+        scope.places.are_whole it.owner address it.exists
+          (it.is_inside.0, omega only it.is_inside.1))
+
+  pub room_is_apart : (local : Local) (address : ℕ)
+      → IsInRoom this scope.places address
+      → ¬ (in_range (local_place scope local) address ≡ true)
+  room_is_apart local address it inside =
+      let owner = it.owner in
+      let in_room = it.is_inside in
+      elim (which_place local address inside) [
+        | inl (_, in_home) ↦
+            omega only (in_home, room_is_low address it, home_bounds this.plan local,
+              scope.places.has_locals)
+        | inr (is_buffer, in_buffer) ↦
+            by_test (ltb local owner)
+              (λ is_less. omega only (in_room, in_buffer,
+                scope.places.are_disjoint local owner (grind_qf only is_less) it.exists))
+              λ is_not.
+                by_equality owner local
+                  (λ same. omega only (in_room, in_buffer, ap scope.places.buffer same))
+                  λ differ. omega only (in_room, in_buffer,
+                    scope.places.are_disjoint owner local (grind_qf only (is_not, differ))
+                      (open_exists local is_buffer))
+      ]
+
+  place_size : (local : Local) (repr : Repr)
+      → local_repr this.plan local ≡ repr
+      → (local_place scope local).size
+        ≡ (cond
+            (is_open repr)
+            (range (scope.places.buffer local) (buffer_size this local))
+            (range (home_address this local) (home_size repr))).size
+  place_size local _ same =
+      ap (λ (part : Range). part.size)
+        (local_place-cases local
+          ∙ ap
+              (λ repr.
+                cond (is_open repr) (range (scope.places.buffer local) (buffer_size this local))
+                  (range (home_address this local) (home_size repr)))
+              same)
+
+  buffer_size-open : (local : Local) (term : TermIndex) (ty : Concrete)
+      → local_repr this.plan local ≡ open_repr term
+      → lookup this.environment term ≡ some ty
+      → buffer_size this local ≡ padded (type_size (the_declarations this) ty + 1)
+  unfolding buffer_size
+  buffer_size-open _ _ _ is_buffer is_term = rw (is_buffer, is_term)
+
+  pub held_repr : (local : Local) (value : Value)
+      → CanHold this local value
+      → HasRepr this (local_repr this.plan local) value
+  held_repr local value can_hold = typed_repr this local value can_hold.is_typed
+
+  pub stays_in : {A : Type 0} {local : Local}
+      → IsScope scope
+      → IsHoused this.plan local
+      → scope.outcome ≡ some local
+      → A
+  stays_in {local} is_scope is_housed is_out =
+      absurd (is_housed (placed_has_none this.plan local (is_scope.has_outcome local is_out).0))
+
+  pub destination_cases : (local : Local)
+      → ((scope.outcome ≡ some local) × (destination scope local ≡ result_part this))
+        ⊎ (¬ (scope.outcome ≡ some local) × (destination scope local ≡ local_place scope local))
+  unfolding destination
+  destination_cases local = by_outcome scope.outcome
+    where
+      by_outcome : (outcome : Option Local)
+          → let place =
+              cond
+                (elim outcome [ some own ↦ eqb own local | none ↦ false ])
+                (result_part this)
+                (local_place scope local) in
+            ((outcome ≡ some local) × (place ≡ result_part this))
+            ⊎ (¬ (outcome ≡ some local) × (place ≡ local_place scope local))
+      by_outcome none = inr (λ never. cc only never, refl)
+      by_outcome (some own) =
+          by_test (eqb own local) (λ same. inl (ap some (grind_qf only same), rw same))
+            λ differs. inr (λ same. grind_qf only (same, differs), rw differs)
+
+  pub own_destination : (local : Local)
+      → IsScope scope
+      → IsHoused this.plan local
+      → destination scope local ≡ local_place scope local
+  own_destination local is_scope is_housed = elim (destination_cases local) [
+    | inl it ↦ stays_in is_scope is_housed it.0
+    | inr it ↦ it.1
+  ]
+
+  pub lent_destination :
+      (local : Local) → scope.outcome ≡ some local → destination scope local ≡ result_part this
+  lent_destination local is_out = elim (destination_cases local) [
+    | inl it ↦ it.1
+    | inr it ↦ absurd (it.0 is_out)
+  ]
+
+  pub kept_for : (local : Local) (value : Value)
+      → CanHold this local value
+      → IsHoused this.plan local
+      → ((kind : Scalar) → ¬ (HasRepr this (scalar_repr kind) value))
+      → is_kept this.plan local ≡ true
+  kept_for local value can_hold is_housed differs =
+      let by_repr : (repr : Repr)
+          → HasRepr this repr value
+          → ¬ (repr ≡ no_repr)
+          → has_home repr && not (is_scalar_repr repr) ≡ true =
+        elim [
+          | scalar_repr kind ↦ λ has_repr _. absurd (differs kind has_repr)
+          | no_repr ↦ λ _ never. absurd (never refl)
+          | _ ↦ λ _ _. refl
+        ] in
+      kept_as this.plan local _ refl (by_repr _ (held_repr local value can_hold) is_housed)
+
+  pub value_fits : (local : Local) (value : Value)
+      → CanHold this local value
+      → IsHoused this.plan local
+      → value_size (the_declarations this) value ≤ (local_place scope local).size
+  value_fits local value can_hold is_housed =
+      by_repr (local_repr this.plan local) is_housed (held_repr local value can_hold) refl
+    where
+      by_repr : (repr : Repr)
+          → ¬ (repr ≡ no_repr)
+          → HasRepr this repr value
+          → local_repr this.plan local ≡ repr
+          → value_size (the_declarations this) value ≤ (local_place scope local).size
+      by_repr no_repr has_repr _ _ = absurd (has_repr refl)
+      by_repr unit_repr _ is_unit _ = omega only (ap (value_size (the_declarations this)) is_unit)
+      by_repr (scalar_repr kind) _ is_scalar same = omega only (place_size local _ same,
+          scalar_size (the_declarations this) this.host.is_linked.is_for_x86 (λ _. Unit) [] value
+            kind is_scalar,
+          byte_count-bounds (scalar_width kind))
+      by_repr (fixed_repr _ _) _ (_, has_size, _, _, _) same =
+          omega only (place_size local _ same, has_size)
+      by_repr (open_repr term) _ (ty, is_term, has_size, _, _) same =
+          omega only
+            (place_size local _ same, has_size, buffer_size-open local term ty same is_term)
+
+  pub scalar_place : (local : Local)
+      → IsScalar (local_repr this.plan local)
+      → local_place scope local ≡ range (home_address this local) 8
+  scalar_place local is_scalar =
+      local_place-cases local
+      ∙ ap
+          (λ repr.
+            cond (is_open repr) (range (scope.places.buffer local) (buffer_size this local))
+              (range (home_address this local) (home_size repr)))
+          is_scalar

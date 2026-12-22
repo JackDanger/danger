@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs of lines that are written one after another: fresh registers from dst on, and words stored
+-- at rising addresses.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Lemmas.Bulk.Wide use load-effect
+from Rattle.expand_theory.specs.Lemmas.Effects use bound
+from Rattle.lower_theory.specs.Rules use Below, Computes, after, straight
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Line, call as mid-specs-Graph-call, plain
+from Rattle.mid.specs.Meaning use Regs, address, base_of, effect, index_of, operand, set
+from Rattle.mid.types use Addr, Inst, Operand
+from Rattle.simplify_theory.specs.Lemmas.Uses use Same, same_address
+from Rattle.simplify_theory.specs.Uses use All, OfReg, of_addr
+from Rattle.vector_theory.specs.Lemmas.Memory use store_words
+from Rattle.wide_run.specs.Run use Mem, perm_of, store
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use allowed, can_read, load_bytes, update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes-ltb, false_unless_Passes, lt_of_Passes-ltb, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use of_ℤ, w64
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- f 0, f 1, up to f (n - 1)
+abbrev pub up_to : ℕ → (ℕ → Line) → List Line
+up_to zero f = []
+up_to (suc n) f = up_to n f ++ [ f n ]
+
+-- lines that run to their end go on with the lines after them
+pub straight-append : (area : ℕ) (xs ys : List Line) (ρ ρ₁ : Regs) (m m₁ : Mem)
+    → straight area xs ρ m ≡ some (ρ₁, m₁)
+    → straight area (xs ++ ys) ρ m ≡ straight area ys ρ₁ m₁
+unfolding straight
+straight-append area [] ys ρ ρ₁ m m₁ p =
+    let same = some-injective _ _ p in
+    let regs : ρ ≡ ρ₁ = ap (λ (r : Regs × Mem). r.0) same in
+    let mem : m ≡ m₁ = ap (λ (r : Regs × Mem). r.1) same in rw (regs, mem) refl
+straight-append area (plain i ∷ xs) ys ρ ρ₁ m m₁ p =
+    let (r, first, others) = bound (effect area ρ m i >>= after ρ m) _ _ p in
+    rw first (straight-append area xs ys r.0 ρ₁ r.1 m₁ others)
+straight-append area (mid-specs-Graph-call g args results ∷ xs) ys ρ ρ₁ m m₁ p =
+    absurd (std.Option.none-ne-some _ p)
+
+pub one_set : (area : ℕ) (i : Inst) (ρ : Regs) (m : Mem) (d v : ℕ)
+    → effect area ρ m i ≡ some (set d v)
+    → straight area [ plain i ] ρ m ≡ some (update ρ d v, m)
+unfolding straight
+one_set area i ρ m d v p = rw p refl
+
+pub fresh_lines : (area t dst n : ℕ) (inst : ℕ → Inst) (val : ℕ → ℕ) (ρ : Regs) (m : Mem)
+    → t ≤ dst
+    → ((q : ℕ) (ρ' : Regs)
+        → q < n
+        → Below t ρ ρ'
+        → effect area ρ' m (inst q) ≡ some (set (dst + q) (val q)))
+    → Computes area t
+        (up_to n λ q. plain (inst q))
+        ρ m
+        λ ρ'. ((q : ℕ) → q < n → ρ' (dst + q) ≡ val q) × Below dst ρ ρ'
+unfolding straight
+fresh_lines area t dst zero inst val ρ m low sets =
+    (ρ, refl, λ r small. refl, (λ q small. absurd omega, λ r small. refl))
+fresh_lines area t dst (suc n) inst val ρ m low sets =
+    let (ρ₁, ran, kept, (given, lower)) =
+      fresh_lines area t dst n inst val ρ m low λ q ρ' small. sets q ρ' omega in
+    let d = dst + n in
+    let ρ₂ = update ρ₁ d (val n) in
+    (ρ₂,
+      straight-append area (up_to n λ q. plain (inst q)) [ plain (inst n) ] ρ ρ₁ m m ran
+        ∙ one_set area (inst n) ρ₁ m d (val n) (sets n ρ₁ omega kept),
+      λ r small. update_other ρ₁ d (val n) r (λ is. omega) ∙ kept r small,
+      (λ q small. elim (dec_lt q n) [
+        | yes before ↦ update_other ρ₁ d (val n) (dst + q) (λ is. omega) ∙ given q before
+        | no last ↦ let same : q ≡ n = omega in rw same (update_same ρ₁ d (val n))
+      ],
+      λ r small. update_other ρ₁ d (val n) r (λ is. omega) ∙ lower r small))
+
+pub one_store : (area : ℕ) (ρ : Regs) (m m' : Mem) (a : Addr) (v : Operand) (x : ℕ)
+    → address area ρ a ≡ x
+    → x + 8 < 2 ^ 64
+    → store m 8 x (operand ρ v) ≡ some m'
+    → straight area [ plain (Inst.Store Width.W64 a v) ] ρ m ≡ some (ρ, m')
+unfolding straight effect
+one_store area ρ m m' a v x at fits stored =
+    rw (at, true_of_Passes _ (Passes-ltb _ _ fits), stored) refl
+
+pub nothing_stored :
+    (area : ℕ) (ρ : Regs) (m m' : Mem) → some m ≡ some m' → straight area [] ρ m ≡ some (ρ, m')
+unfolding straight
+nothing_stored area ρ m m' e = rw (some-injective _ _ e) refl
+
+-- The lines store the operands at rising addresses: together they are store_words.
+pub Stored-lines : (area : ℕ) (at : ℕ → Addr) (v : ℕ → Operand) (base n : ℕ) (ρ : Regs) (m m' : Mem)
+    → ((q : ℕ) → q < n → address area ρ (at q) ≡ base + 8 * q)
+    → base + 8 * n < 2 ^ 64
+    → store_words m base (λ q. operand ρ (v q)) n ≡ some m'
+    → straight area (up_to n λ q. plain (Inst.Store Width.W64 (at q) (v q))) ρ m ≡ some (ρ, m')
+Stored-lines area at v base zero ρ m m' places fits stored = nothing_stored area ρ m m' stored
+Stored-lines area at v base (suc n) ρ m m' places fits stored =
+    let (m₁, first, last) = bound (store_words m base (λ q. operand ρ (v q)) n) _ m' stored in
+    straight-append area (up_to n λ q. plain (Inst.Store Width.W64 (at q) (v q)))
+      [ plain (Inst.Store Width.W64 (at n) (v n)) ] ρ ρ m m₁
+      (Stored-lines area at v base n ρ m m₁ (λ q small. places q omega) omega first)
+    ∙ one_store area ρ m₁ m' (at n) (v n) (base + 8 * n) (places n omega) omega last
+
+-- a displacement that fits a word, if it is negative
+abbrev pub InWord : ℤ → Type 0
+InWord (pos n) = Unit {0}
+InWord (negsuc n) = n < 2 ^ 64
+
+moved_disp : (d : ℤ) (x a : ℕ)
+    → InWord d
+    → (a + of_ℤ w64 (d +ℤ pos x)) % 2 ^ 64 ≡ ((a + of_ℤ w64 d) % 2 ^ 64 + x) % 2 ^ 64
+moved_disp (pos n) x a small = omega
+moved_disp (negsuc n) x a small = elim (dec_lt x (suc n)) [
+  | yes below ↦ let is : leb (suc n) x ≡ false = grind_qf only below in rw is omega
+  | no above ↦ let is : leb (suc n) x ≡ true = grind_qf only above in rw is omega
+]
+
+-- the address of the word q from a'
+abbrev pub word_at : Addr → ℕ → Addr
+word_at a' q = record { base = a'.base; index = a'.index; disp = a'.disp +ℤ pos (8 * q) }
+
+pub word_address : (area : ℕ) (ρ : Regs) (a' : Addr) (q : ℕ)
+    → InWord a'.disp
+    → address area ρ (word_at a' q) ≡ (address area ρ a' + 8 * q) % 2 ^ 64
+unfolding address
+word_address area ρ a' q small =
+    moved_disp a'.disp (8 * q) (base_of area ρ a'.base + index_of area ρ a'.index) small
+
+pub stored_at : (area : ℕ) (a' : Addr) (v : ℕ → Operand) (base n : ℕ) (ρ : Regs) (m m' : Mem)
+    → InWord a'.disp
+    → address area ρ a' ≡ base
+    → base + 8 * n < 2 ^ 64
+    → store_words m base (λ q. operand ρ (v q)) n ≡ some m'
+    → straight area (up_to n λ q. plain (Inst.Store Width.W64 (word_at a' q) (v q))) ρ m
+      ≡ some (ρ, m')
+stored_at area a' v base n ρ m m' small at fits stored =
+    Stored-lines area (word_at a') v base n ρ m m'
+      (λ q low. word_address area ρ a' q small ∙ rw at omega) fits stored
+
+-- The lines load the words from a' on into fresh registers.
+pub loaded_lines : (area t dst n : ℕ) (a' : Addr) (base : ℕ) (ρ : Regs) (m : Mem)
+    → t ≤ dst
+    → InWord a'.disp
+    → All (OfReg λ r. r < t) (of_addr a' [])
+    → address area ρ a' ≡ base
+    → base + 8 * n < 2 ^ 64
+    → ((q : ℕ) → q < n → Passes (allowed can_read (perm_of m) 8 (base + 8 * q)))
+    → Computes area t
+        (up_to n λ q. plain (Inst.Load Width.W64 (record { id = dst + q }) (word_at a' q)))
+        ρ m
+        λ ρ'. ((q : ℕ) → q < n → ρ' (dst + q) ≡ load_bytes m.at 8 (base + 8 * q)) × Below dst ρ ρ'
+loaded_lines area t dst n a' base ρ m low small reads at fits can =
+    fresh_lines area t dst n (λ q. Inst.Load Width.W64 (record { id = dst + q }) (word_at a' q))
+      (λ q. load_bytes m.at 8 (base + 8 * q)) ρ m low
+      λ q ρ' early below.
+        let same : (o : Operand) → OfReg (λ r. r < t) o → Same area ρ' ρ o = elim [
+          | Operand.Reg r ↦ below r.id
+          | Operand.Imm c ↦ λ u. refl
+        ] in
+        let place : address area ρ' a' ≡ address area ρ a' =
+          same_address area ρ' ρ a' (same _ reads.0) (same _ reads.1.0) in
+        let spot : address area ρ' (word_at a' q) ≡ base + 8 * q =
+          word_address area ρ' a' q small ∙ rw (place, at) omega in
+        load-effect area ρ' m Width.W64 (record { id = dst + q }) (word_at a' q) (base + 8 * q) spot
+          omega (can q early)

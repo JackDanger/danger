@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Conversions of vectors.
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use format
+from Rattle.machine.types use Float, Vreg
+from Rattle.x64.specs.Floats use across, converted, doubled, ints_to, to_ints, wide
+from Rattle.x64.specs.Meaning use longer, meaning
+from Rattle.x64.specs.Operand use Form, addr, at128, at256, encoding, lanes, unary, vreg
+from Rattle.x64.specs.Packed use packed_val
+from Rattle.x64.specs.Places use Src, xm_of, ym
+from Rattle.x64.specs.State use Core, address, isa
+from Rattle.x64.types use
+    Coding, Mem-Type as Address, Op-Type as Op, Xm, vector-Long as Long,
+    vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use addr_is_64_bit
+from Rattle.x64_performs.specs.Lemmas.Vectors.Forms use view
+from Rattle.x64_performs.specs.Lemmas.Vectors.Scalars use Row, ends, tv
+from Rattle.x64_theory.specs.Lemmas.FloatLanes use lanes_ofNat
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Instructions use gives, perform, read, reading2, to_vec, to_whole, vec, whole
+from RattleLemmas.Lanes use join_lanes, lanewise
+from RattleLemmas.Processor use load, set_whole
+from RattleLemmas.Proofs.Instructions.Running use move_ran, reading2_ran
+from RattleLemmas.Widths use w128, w32
+from RattleLists.Cases use same_some
+from RattleX86Arithmetic.Blocks use blockwise
+from RattleX86Arithmetic.Proofs.Blocks use IsBlockwise-zipLanes
+from RattleX86Execution.Environment use CanFault, Environment, Wp
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-when_false
+from RattleX86Execution.Representation use Represents
+from RattleX86Execution.User use IsEnabled
+from RattleX86Floats.Formats use default_controls
+from RattleX86Floats.Proofs.Conversions use
+    toNat-converted_float, toNat-converted_fromInt, toNat-converted_toInt
+from RattleX86Instructions.Operands use IsAddress
+from RattleX86Instructions.Proofs.Addresses use Represents-IsAddress
+from RattleX86Instructions.Proofs.Vectors.Floats use Wp-Unary-convert
+from RattleX86Instructions.Proofs.Vectors.Memory use Wp-loadUnmasked
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-readVec_low, Wp-readVec_wide
+from RattleX86Instructions.Proofs.Vectors.Shapes use
+    IsAccessSize-Length, max_bits_at_least, set_whole-eq-set_vec
+from RattleX86Instructions.Vectors use ReadsValue, as_encoded, max_bits, unmasked_operands
+from RattleX86Words.Proofs.Lanes use ofLanes_congr
+from RattleX86Words.Proofs.Sizes use Length-bits_bounds, lanes_fill
+from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-lt_of_le, toNat-mod
+from X86.Arith.Convert use Conversion-apply, Conversion-reporting
+from X86.Arith.Lanes use zipLanes
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toNat
+use X86.Base.Size as Z
+use X86.Insn.Instr
+use X86.Insn.Simd.SimdConvert
+from X86.Insn.Simd.SimdConvert use Unary-convert
+use X86.Insn.Simd.SimdFloat as Insn
+from X86.Insn.Simd.VecMemory use loadVec
+from X86.Insn.Simd.VecOperand use readSource
+from X86.State.Mxcsr use Mxcsr, initial
+from X86.State.Regs use Regs
+from X86.Std.BitVec use ext, toNat_ofNat
+from X86.Syntax.LaneSize use Conversion-source, Conversion-target
+use X86.Syntax.Operand as O
+from X86.Syntax.Simd use Conversion
+from X86.Syntax.VecShape use
+    FloatSource-rounding, FloatSource-source, Length-bits, Shape-whole, Unary-operands,
+    Unary-rounding, VecMem-source, VexLength-length
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- SSE wants its memory aligned, so there the source is a register.
+abbrev pub Source : O.Encoding → Xm → Type 0
+Source e (Xm.Xmm x) = x.n < 16
+Source O.Encoding.legacy (Xm.Mem a) = ⊥
+Source e (Xm.Mem a) = IsAddress isa a (addr a)
+
+abbrev pub Wide : Coding → Type 0
+Wide Coding.Plain = ⊥
+Wide _ = Unit {0}
+
+room : (k : Coding) → Wide k → 256 ≤ max_bits (encoding k)
+room Coding.Plain w = absurd w
+room _ w = omega
+
+shapes : Unit {0}
+unfolding Unary-operands VecMem-source FloatSource-source Unary-rounding FloatSource-rounding
+    VexLength-length
+shapes = tt
+
+abbrev Spells : O.Unary O.FloatSource → O.Encoding → O.Length → Z.Size → Vreg → Xm → Type 0
+Spells v e l s d p =
+    Unary-operands FloatSource-source s v ≡ unmasked_operands e l s (vreg d) (vreg d) (lanes p)
+
+ops128 : (k : Coding) (s : Z.Size) (d : Vreg) (p : Xm)
+    → Spells (unary (at128 k) d p) (encoding k) O.Length.v128 s d p
+unfolding shapes
+ops128 Coding.Plain s d (Xm.Xmm y) = refl
+ops128 Coding.Plain s d (Xm.Mem a) = refl
+ops128 _ s d (Xm.Xmm y) = refl
+ops128 _ s d (Xm.Mem a) = refl
+
+ops256 : (k : Coding) (s : Z.Size) (d : Vreg) (p : Xm)
+    → Wide k
+    → Spells (unary at256 d p) (encoding k) O.Length.v256 s d p
+unfolding shapes
+ops256 Coding.Plain s d p w = absurd w
+ops256 _ s d (Xm.Xmm y) w = refl
+ops256 _ s d (Xm.Mem a) w = refl
+
+by_mxcsr : (f : Form) (d : Vreg) (p : Xm)
+    → Unary-rounding FloatSource-rounding (unary f d p) ≡ O.Rounding.mxcsr
+unfolding shapes
+by_mxcsr Form.legacy d p = refl
+by_mxcsr (Form.vex l) d p = refl
+
+abbrev from : Conversion → ℕ
+from k = Z.bits (Conversion-source k)
+
+abbrev to : Conversion → ℕ
+to k = Z.bits (Conversion-target k)
+
+abbrev count : O.Length → Conversion → ℕ
+count l k = Length-bits l / max (from k) (to k)
+
+record Fit (l : O.Length) (k : Conversion) : Type 0 where
+  loud : Conversion-reporting O.Rounding.mxcsr k ≡ O.Rounding.mxcsr
+  wide : eqb (to k) 16 ≡ false
+  whole : count l k * to k / to k ≡ count l k
+  inside : count l k * to k ≤ Length-bits l
+  steady : (M : Mxcsr) (x : Bits (from k))
+      → (Conversion-apply (default_controls M) (to k) x k).value
+        ≡ (Conversion-apply initial (to k) x k).value
+
+sizes : Unit {0}
+unfolding Conversion-source Conversion-target Conversion-reporting
+sizes = tt
+
+fit_from : (f : Format) (l : O.Length) → Fit l (ints_to f)
+unfolding sizes initial
+fit_from binary32 l = record {
+  loud = refl;
+  wide = refl;
+  whole = grind_qf;
+  inside = grind_qf;
+  steady = λ M x. ext _ _ (
+      toNat-converted_fromInt M (format Float.F32) _ w32 x
+      ∙ sym (toNat-converted_fromInt initial (format Float.F32) _ w32 x));
+}
+fit_from binary64 l = record {
+  loud = refl;
+  wide = refl;
+  whole = grind_qf;
+  inside = grind_qf;
+  steady = λ M x. ext _ _ (
+      toNat-converted_fromInt M (format Float.F64) _ w32 x
+      ∙ sym (toNat-converted_fromInt initial (format Float.F64) _ w32 x));
+}
+
+fit_to : (f : Format) (l : O.Length) → Fit l (to_ints f)
+unfolding sizes initial
+fit_to binary32 l = record {
+  loud = refl;
+  wide = refl;
+  whole = grind_qf;
+  inside = grind_qf;
+  steady = λ M x. ext _ _ (
+      toNat-converted_toInt M (format Float.F32) _ w32 x
+      ∙ sym (toNat-converted_toInt initial (format Float.F32) _ w32 x));
+}
+fit_to binary64 l = record {
+  loud = refl;
+  wide = refl;
+  whole = grind_qf;
+  inside = grind_qf;
+  steady = λ M x. ext _ _ (
+      toNat-converted_toInt M (format Float.F64) _ w32 x
+      ∙ sym (toNat-converted_toInt initial (format Float.F64) _ w32 x));
+}
+
+fit_across : (f : Format) (l : O.Length) → Fit l (across f)
+unfolding sizes initial
+fit_across binary32 l = record {
+  loud = refl;
+  wide = refl;
+  whole = grind_qf;
+  inside = grind_qf;
+  steady = λ M x. ext _ _ (
+      toNat-converted_float M (format Float.F32) x
+      ∙ sym (toNat-converted_float initial (format Float.F32) x));
+}
+fit_across binary64 l = record {
+  loud = refl;
+  wide = refl;
+  whole = grind_qf;
+  inside = grind_qf;
+  steady = λ M x. ext _ _ (
+      toNat-converted_float M (format Float.F64) x
+      ∙ sym (toNat-converted_float initial (format Float.F64) x));
+}
+
+value : {l : O.Length} {k : Conversion}
+    → Fit l k
+    → (n b : ℕ) (M : Mxcsr) (w : Bits (n * from k)) → toNat w ≡ b % 2 ^ (n * from k)
+    → toNat (
+        ofLanes
+          (n * to k)
+          (to k)
+          λ i. (Conversion-apply (default_controls M) (to k) (lane w (from k) i) k).value)
+      ≡ converted k n b
+unfolding converted
+value {k} fit n b M w e =
+    let is : w ≡ ofNat (n * from k) b = ext _ _ (e ∙ sym (toNat_ofNat (n * from k) b)) in
+    rw is (ap toNat (ofLanes_congr (n * to k) (to k) _ _ λ i _. fit.steady M _))
+
+small : (k : Conversion) (n b : ℕ) → n * to k ≤ 128 → converted k n b < 2 ^ 128
+unfolding converted
+small k n b l = toNat-lt_of_le _ 128 l
+
+-- ---- from 32 bits to 32, block by block
+
+abbrev each32 : (Bits 32 → Bits 32) → ℕ → ℕ → ℕ
+each32 f n b = toNat (ofLanes n 32 λ i. f (lane (ofNat n b) 32 i))
+
+blocks : (f : Bits 32 → Bits 32) (l : O.Length) (a b : ℕ)
+    → let n = Length-bits l in
+      each32 f n b ≡ blockwise l (λ _. each32 f 128) (toNat (ofNat n a)) (toNat (ofNat n b))
+unfolding zipLanes
+blocks f l a b =
+    let w = ofNat (Length-bits l) in
+    IsBlockwise-zipLanes Z.Size.b32 (λ _. f) (λ _. each32 f 128) (λ x y. rw (ofNat-toNat y)) l (w a)
+      (w a) (w b)
+
+mod _ (k : Conversion) (p : Conversion-source k ≡ Z.Size.b32)
+    (q : Conversion-target k ≡ Z.Size.b32) where
+  blocks256 : (a b : ℕ) → converted k 8 b ≡ lanewise 32 w128 (λ _. converted k 4) a b
+  unfolding converted
+  blocks256 a b =
+      let f : Bits 32 → Bits 32 = λ x. (Conversion-apply initial 32 x k).value in
+      rw (p, q)
+        (blocks f O.Length.v256 a b
+          ∙ ap₂ (λ (x y : List ℕ). join_lanes w128 (pair_up (λ _. each32 f 128) x y))
+              (lanes_ofNat 32 w128 a) (lanes_ofNat 32 w128 b))
+
+abbrev Gets :
+    Environment → Core → ℕ → Regs → Contents → O.Encoding → O.Length → Z.Size → ℕ → Xm → ℕ → Type 0
+Gets E c pc r m e l s n p b =
+    ReadsValue E r m (readSource (Shape-whole e l s) n (lanes p)) (b % 2 ^ n)
+
+mod _ {E : Environment} {c : Core} {pc : ℕ} {r : Regs} {m : Contents} where
+  loads : (e : O.Encoding) (l : O.Length) (s : Z.Size) (n : O.Length) (a : Address) {b : ℕ}
+      → Represents view E c pc r m
+      → CanFault E m
+      → Source e (Xm.Mem a)
+      → load c (Length-bits n / 8) (address c.gpr a) ≡ some b
+      → Gets E c pc r m e l s (Length-bits n) (Xm.Mem a) b
+  unfolding readSource loadVec
+  loads O.Encoding.legacy l s n a h fr t z = absurd t
+  loads e l s n a h fr t z =
+      let fit = Length-bits_bounds n in
+      Wp-bind (
+        Wp-when_false _ refl (
+          Wp-loadUnmasked _ (Length-bits n / 8) h fr (Represents-IsAddress h t)
+            (λ _. addr_is_64_bit a) (lanes_fill n Z.Size.b8) (omega fit.0) (IsAccessSize-Length n) z
+            λ u x. (sym (toNat-mod u) ∙ ap (λ (v : ℕ). v % 2 ^ Length-bits n) x, refl, refl)))
+
+  mod _ (e : O.Encoding) (l : O.Length) (s : Z.Size) where
+    reads64 : (y : Vreg) {b : ℕ}
+        → Represents view E c pc r m
+        → CanFault E m
+        → y.n < 16
+        → read c (vec y.n) ≡ some b
+        → Gets E c pc r m e l s 64 (Xm.Xmm y) b
+    unfolding readSource
+    reads64 y h fr t z =
+        Wp-readVec_low h (tv y t) omega
+          λ u x. (x ∙ ap (λ (v : ℕ). v % 2 ^ 64) (same_some z), refl, refl)
+
+    reads128 : (p : Xm) {b : ℕ}
+        → Represents view E c pc r m
+        → CanFault E m
+        → Source e p
+        → read c (xm_of w128 p) ≡ some b
+        → Gets E c pc r m e l s 128 p b
+    unfolding readSource
+    reads128 (Xm.Xmm y) h fr t z =
+        Wp-readVec_low h (tv y t) omega
+          λ u x. (x ∙ ap (λ (v : ℕ). v % 2 ^ 128) (same_some z), refl, refl)
+    reads128 (Xm.Mem a) h fr t z = loads e l s O.Length.v128 a h fr t z
+
+    reads256 : (p : Xm) {b : ℕ}
+        → Represents view E c pc r m
+        → CanFault E m
+        → Source e p
+        → read c (ym p) ≡ some b
+        → Gets E c pc r m e l s 256 p b
+    unfolding readSource
+    reads256 (Xm.Xmm y) h fr t z =
+        Wp-readVec_wide h (tv y t) omega
+          λ u x. (sym (toNat-mod u) ∙ ap (λ (v : ℕ). v % 2 ^ 256) (x ∙ same_some z), refl, refl)
+    reads256 (Xm.Mem a) h fr t z = loads e l s O.Length.v256 a h fr t z
+
+  mod _ (e : O.Encoding) (l : O.Length) (k : Conversion) (v : O.Unary O.FloatSource)
+      (d : Vreg) where
+    converts : (p : Xm) (b : ℕ)
+        → Spells v e l (Conversion-target k) d p
+        → Unary-rounding FloatSource-rounding v ≡ O.Rounding.mxcsr
+        → Fit l k
+        → Length-bits l ≤ max_bits e
+        → Represents view E c pc r m
+        → CanFault E m
+        → d.n < 16
+        → Gets E c pc r m e l (Conversion-source k) (count l k * from k) p b
+        → Wp E (Unary-convert v k) r m λ _ r' m'.
+          Represents view E (as_encoded e c (set_whole c d.n (converted k (count l k) b))) pc r' m'
+    converts p b eo er fit le h fr td g =
+        Wp-Unary-convert e l k v (lanes p) _ _ eo er fit.loud fit.wide fit.whole (omega fit.inside)
+          h fr (tv d td) g (value fit (count l k) b)
+
+    spread : (x y : Src) (p : Xm) (g : ℕ → ℕ → ℕ) {d' : Core}
+        → Spells v e l (Conversion-target k) d p
+        → Unary-rounding FloatSource-rounding v ≡ O.Rounding.mxcsr
+        → Fit l k
+        → Length-bits l ≤ max_bits e
+        → ((a b : ℕ) → converted k (count l k) b ≡ g a b)
+        → Represents view E c pc r m
+        → CanFault E m
+        → d.n < 16
+        → ((b : ℕ)
+            → read c y ≡ some b
+            → Gets E c pc r m e l (Conversion-source k) (count l k * from k) p b)
+        → perform (reading2 x y [ to_whole d.n ] λ a b f. gives (g a b) f) c ≡ some d'
+        → Wp E (Unary-convert v k) r m λ _ r' m'. Represents view E (as_encoded e c d') pc r' m'
+    spread x y p g eo er fit le is h fr td get z =
+        reading2_ran x y [ to_whole d.n ] (λ a b f. gives (g a b) f) c z
+          λ a b ea eb ez.
+            ends e c (ap (λ (u : ℕ). some (set_whole c d.n u)) (is a b) ∙ ez)
+              (converts p b eo er fit le h fr td (get b eb))
+
+  short : (j : Coding) (k : Conversion) (d x : Vreg) (p : Xm) {d' : Core}
+      → Fit O.Length.v128 k
+      → let e = encoding j in
+        let n = count O.Length.v128 k in
+        Represents view E c pc r m
+        → CanFault E m
+        → d.n < 16
+        → ((b : ℕ)
+            → read c (xm_of w128 p) ≡ some b
+            → Gets E c pc r m e O.Length.v128 (Conversion-source k) (n * from k) p b)
+        → perform
+            (reading2 (vec x.n) (xm_of w128 p) [ to_vec d.n ] λ a b f. gives (converted k n b) f)
+            c
+          ≡ some d'
+        → Wp E
+            (Unary-convert (unary (at128 j) d p) k)
+            r m
+            λ _ r' m'. Represents view E (as_encoded e c d') pc r' m'
+  short j k d x p fit h fr td get z =
+      let e = encoding j in
+      let n = count O.Length.v128 k in
+      reading2_ran (vec x.n) (xm_of w128 p) [ to_vec d.n ] (λ a b f. gives (converted k n b) f) c z
+        λ a b ea eb ez.
+          ends e c (ap some (set_whole-eq-set_vec c d.n _ (small k n b fit.inside)) ∙ ez) (
+            converts e O.Length.v128 k _ d p b (ops128 j _ d p) (by_mxcsr (at128 j) d p) fit
+              (max_bits_at_least e) h fr td (get b eb))
+
+rows : Unit {0}
+unfolding meaning longer packed_val Instr.exec SimdConvert.run Insn.run sizes
+rows = tt
+
+pub cvtdq2ps : (k : Coding) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Vector (Whole.Packed PackedOp.Cvtdq2ps) d x p)
+unfolding rows
+cvtdq2ps k d x p td tp E on c pc r m d' h fr z =
+    short k _ d x p (fit_from binary32 O.Length.v128) h fr td (λ b. reads128 _ _ _ p h fr tp) z
+
+pub cvttps2dq : (k : Coding) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Vector (Whole.Packed PackedOp.Cvttps2dq) d x p)
+unfolding rows
+cvttps2dq k d x p td tp E on c pc r m d' h fr z =
+    short k _ d x p (fit_to binary32 O.Length.v128) h fr td (λ b. reads128 _ _ _ p h fr tp) z
+
+pub cvtpd2ps : (k : Coding) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Vector (Whole.Packed PackedOp.Cvtpd2ps) d x p)
+unfolding rows
+cvtpd2ps k d x p td tp E on c pc r m d' h fr z =
+    short k _ d x p (fit_across binary32 O.Length.v128) h fr td (λ b. reads128 _ _ _ p h fr tp) z
+
+pub cvttpd2dq : (k : Coding) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Vector (Whole.Packed PackedOp.Cvttpd2dq) d x p)
+unfolding rows
+cvttpd2dq k d x p td tp E on c pc r m d' h fr z =
+    short k _ d x p (fit_to binary64 O.Length.v128) h fr td (λ b. reads128 _ _ _ p h fr tp) z
+
+pub cvtps2pd : (k : Coding) (d x y : Vreg)
+    → d.n < 16
+    → y.n < 16
+    → Row k (Op.Vector (Whole.Packed PackedOp.Cvtps2pd) d x (Xm.Xmm y))
+unfolding rows
+cvtps2pd k d x y td tp E on c pc r m d' h fr z =
+    short k _ d x (Xm.Xmm y) (fit_across binary64 O.Length.v128) h fr td
+      (λ b. reads64 _ _ _ y h fr tp) z
+
+pub cvtdq2pd : (k : Coding) (d x y : Vreg)
+    → d.n < 16
+    → y.n < 16
+    → Row k (Op.Vector (Whole.Packed PackedOp.Cvtdq2pd) d x (Xm.Xmm y))
+unfolding rows
+cvtdq2pd k d x y td tp E on c pc r m d' h fr z =
+    short k _ d x (Xm.Xmm y) (fit_from binary64 O.Length.v128) h fr td
+      (λ b. reads64 _ _ _ y h fr tp) z
+
+pub long_cvtdq2ps : (k : Coding) (d x : Vreg) (p : Xm)
+    → Wide k
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Long (Long.Vector (Whole.Packed PackedOp.Cvtdq2ps) d x p))
+unfolding rows
+long_cvtdq2ps k d x p w td tp E on c pc r m d' h fr z =
+    let fit = fit_from binary32 O.Length.v256 in
+    spread (encoding k) O.Length.v256 _ _ d (whole x.n 32) (ym p) p _ (ops256 k _ d p w)
+      (by_mxcsr at256 d p) fit (room k w) (blocks256 _ refl refl) h fr td
+      (λ b. reads256 _ _ _ p h fr tp) z
+
+pub long_cvttps2dq : (k : Coding) (d x : Vreg) (p : Xm)
+    → Wide k
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Long (Long.Vector (Whole.Packed PackedOp.Cvttps2dq) d x p))
+unfolding rows
+long_cvttps2dq k d x p w td tp E on c pc r m d' h fr z =
+    let fit = fit_to binary32 O.Length.v256 in
+    spread (encoding k) O.Length.v256 _ _ d (whole x.n 32) (ym p) p _ (ops256 k _ d p w)
+      (by_mxcsr at256 d p) fit (room k w) (blocks256 _ refl refl) h fr td
+      (λ b. reads256 _ _ _ p h fr tp) z
+
+pub widen_floats : (k : Coding) (ints : Bool) (d : Vreg) (p : Xm)
+    → Wide k
+    → d.n < 16
+    → Source (encoding k) p
+    → Row k (Op.Long (Long.WidenFloats ints d p))
+unfolding rows
+widen_floats k true d p w td tp E on c pc r m d' h fr z =
+    move_ran (xm_of w128 p) (to_whole d.n) (doubled true) c z λ b eb ez. ends (encoding k) c ez (
+      converts (encoding k) O.Length.v256 _ _ d p b (ops256 k _ d p w) (by_mxcsr at256 d p)
+        (fit_from binary64 O.Length.v256) (room k w) h fr td (reads128 _ _ _ p h fr tp eb))
+widen_floats k false d p w td tp E on c pc r m d' h fr z =
+    move_ran (xm_of w128 p) (to_whole d.n) (doubled false) c z λ b eb ez. ends (encoding k) c ez (
+      converts (encoding k) O.Length.v256 _ _ d p b (ops256 k _ d p w) (by_mxcsr at256 d p)
+        (fit_across binary64 O.Length.v256) (room k w) h fr td (reads128 _ _ _ p h fr tp eb))

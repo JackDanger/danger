@@ -1,0 +1,651 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- A plan's tag words and discriminants say what its shape does.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout.Rules use
+    Case, Plan, best_plan, has_no_values, largest, last_best, present, smallest, tag_size,
+    takes_no_room, with_no_tag, with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape, index_of_tag, tag_of_variant, variant_of_tag
+from RattleLanguage.Options use all, bind, is_some, only_if, pair_up, without
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Repr
+from RattleLanguage.Target use x86_64
+from RattleTableRuntime.Layouts.Plans use no_tag, plan_word, tag_in_front, tag_in_niche
+from RattleTableRuntime.Proofs.Shapes.Arrangements use
+    fixed_tag_size, offsets_by, shape_by_plan, tag_by_plan, tag_count_is
+from RattleTableRuntime.Proofs.Shapes.Cases use first_align
+from RattleTableRuntime.Proofs.Shapes.Drafts use IsDraft, Words
+from RattleTableRuntime.Proofs.Shapes.Enums use
+    better_of, is_empty, magnitude_of, narrowest_for, niche_plan, tag_size_is
+from RattleTableRuntime.Proofs.Shapes.Most use at_most_most, most
+from RattleTableRuntime.Proofs.Shapes.Variants use Enum, IsWordFor
+from RattleTableRuntime.Scratch use untagged_slot
+from RattleTableRuntime.TypeWords use IsFirstTag, IsPacked
+from RattleTables.Format use no_variant
+from RattleTables.Metadata use
+    AreTagWords, HasDiscriminants, IsWidth, digit_of, discriminant_word, extended
+from RattleTables.Proofs.Lists use inspect, is_inside
+from RattleTables.Table use or_zero
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub paired_count : {A B C : Type 0} (f : A → B → C) (left : List A) (right : List B)
+    → length (pair_up f left right) ≤ length right
+paired_count f (_ ∷ left) (_ ∷ right) = omega only (paired_count f left right)
+paired_count _ _ _ = omega
+
+abbrev pub IsCount : (size count : ℕ) → Type 0
+IsCount size count =
+    ((size ≡ 0) × (count ≡ 1))
+    ⊎ ((size ≡ 1) × (count ≡ 2 ^ 8))
+    ⊎ ((size ≡ 2) × (count ≡ 2 ^ 16))
+    ⊎ ((size ≡ 4) × (count ≡ 2 ^ 32))
+    ⊎ ((size ≡ 8) × (count ≡ 2 ^ 64))
+
+pub is_count : (size : ℕ) → IsWidth size → IsCount size (256 ^ size)
+is_count size =
+    let raised : (n : ℕ) → size ≡ n → (size ≡ n) × (256 ^ size ≡ 256 ^ n) =
+      λ _ same. (same, λ j. 256 ^ same j) in
+    elim [
+      | inl same ↦ inl (raised 0 same)
+      | inr (inl same) ↦ inr (inl (raised 1 same))
+      | inr (inr (inl same)) ↦ inr (inr (inl (raised 2 same)))
+      | inr (inr (inr (inl same))) ↦ inr (inr (inr (inl (raised 4 same))))
+      | inr (inr (inr (inr same))) ↦ inr (inr (inr (inr (raised 8 same))))
+    ]
+
+-- A claim about how many numbers a tag has holds of each width.
+by_count : (Claim : ℕ → Type 0) (size : ℕ)
+    → IsWidth size
+    → 0 < size
+    → Claim (2 ^ 8) × Claim (2 ^ 16) × Claim (2 ^ 32) × Claim (2 ^ 64)
+    → Claim (256 ^ size)
+by_count Claim size is_width positive each = elim (is_count size is_width) [
+  | inl same ↦ absurd (omega only (same.0, positive))
+  | inr (inl same) ↦ subst⁻¹ Claim same.1 each.0
+  | inr (inr (inl same)) ↦ subst⁻¹ Claim same.1 each.1
+  | inr (inr (inr (inl same))) ↦ subst⁻¹ Claim same.1 each.2
+  | inr (inr (inr (inr same))) ↦ subst⁻¹ Claim same.1 each.3
+]
+
+abbrev tag_at : List (Option ℕ) → ℕ → Option ℕ
+tag_at tags v = bind (get_elem? tags v) λ own. own
+
+found_variant : (n variant : ℕ) (otherwise : Option ℕ) (tags : List (Option ℕ)) (first : ℕ)
+    → index_of_tag n first tags otherwise ≡ some variant
+    → ((v : ℕ) × (variant ≡ first + v) × v < length tags × (tag_at tags v ≡ some n))
+      ⊎ ((otherwise ≡ some variant) × ((v : ℕ) → ¬ (tag_at tags v ≡ some n)))
+found_variant _ _ _ [] _ found = inr (found, λ _ wrong. cc only wrong)
+found_variant n variant otherwise (own ∷ rest) first found =
+    by_tag (found_variant n variant otherwise rest (first + 1)) own found
+  where
+    Later : Type 0
+    Later =
+        ((v : ℕ) × (variant ≡ first + 1 + v) × v < length rest × (tag_at rest v ≡ some n))
+        ⊎ ((otherwise ≡ some variant) × ((v : ℕ) → ¬ (tag_at rest v ≡ some n)))
+
+    later : (one : Option ℕ)
+        → ¬ (one ≡ some n)
+        → Later
+        → ((v : ℕ) × (variant ≡ first + v)
+            × v < length (one ∷ rest)
+            × (tag_at (one ∷ rest) v ≡ some n))
+          ⊎ ((otherwise ≡ some variant) × ((v : ℕ) → ¬ (tag_at (one ∷ rest) v ≡ some n)))
+    later _ differs further = elim further [
+      | inl (v, sum, inside, same) ↦ inl (suc v, omega only sum, omega only inside, same)
+      | inr (same, absent) ↦ inr (same, elim [ zero ↦ differs | suc v ↦ absent v ])
+    ]
+
+    by_tag :
+        (index_of_tag n (first + 1) rest otherwise ≡ some variant → Later)
+        → (one : Option ℕ) → index_of_tag n first (one ∷ rest) otherwise ≡ some variant
+        → ((v : ℕ) × (variant ≡ first + v)
+            × v < length (one ∷ rest)
+            × (tag_at (one ∷ rest) v ≡ some n))
+          ⊎ ((otherwise ≡ some variant) × ((v : ℕ) → ¬ (tag_at (one ∷ rest) v ≡ some n)))
+    by_tag again none holds = later none (λ wrong. cc only wrong) (again holds)
+    by_tag again (some m) holds = elim (ℕ_discrete m n) [
+      | yes same ↦ inl (0, grind_qf only (same, holds), omega only same, λ j. some (same j))
+      | no other ↦
+          later (some m) (λ same. other (cc only same)) (again (grind_qf only (other, holds)))
+    ]
+
+fewer_without :
+    {A : Type 0} (test : A → Bool) (list : List A) → length (without test list) ≤ length list
+fewer_without _ [] = omega
+fewer_without test (first ∷ rest) =
+    let shorter = fewer_without test rest in
+    elim (test first)
+      as (λ b.
+        length (cond b (without test rest) (first ∷ without test rest)) ≤ length (first ∷ rest)) [
+          | true ↦ omega only shorter
+          | false ↦ omega only shorter
+        ]
+
+mod _ (cases : List Case) where
+  abbrev plain : Plan
+  plain = with_tag_in_front x86_64 cases (tag_size x86_64 cases)
+
+  abbrev IsPlain : Plan → Type 0
+  IsPlain plan = plan.untagged ≡ none → plan.tag.size ≡ tag_size x86_64 cases
+
+  either :
+      (other : Plan) → ¬ (other.untagged ≡ none) → (wins : Bool) → IsPlain (cond wins other plain)
+  either _ has_host true lacks = absurd (has_host lacks)
+  either _ _ false _ = refl
+
+  if_it_fits : (other : Plan)
+      → ¬ (other.untagged ≡ none)
+      → (works : Bool) → IsPlain (better_of plain (only_if works other))
+  if_it_fits other has_host true = either other has_host (
+      ltb other.size plain.size
+      || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size)
+  if_it_fits _ _ false = λ _. refl
+
+  abbrev guests : Case → List ℕ
+  guests host =
+      map (λ (case : Case). case.index)
+        (without (λ (case : Case). eqb case.index host.index) (present cases))
+
+  abbrev plan_in : Case → Plan
+  plan_in host =
+      let lowest = smallest (λ n. n) (length cases) (guests host) in
+      niche_plan cases host lowest (largest (λ n. n) (guests host) + 1 - lowest)
+
+  abbrev works_in : Case → Bool
+  works_in host =
+      leb (largest (λ n. n) (guests host) + 1 - smallest (λ n. n) (length cases) (guests host))
+        host.niche.numbers.size
+      && all (λ (case : Case). leb ((plan_in host).start case + case.size) (plan_in host).size)
+          cases
+
+  by_host : (found : Option Case)
+      → IsPlain (better_of plain (bind found λ host. only_if (works_in host) (plan_in host)))
+  by_host none = λ _. refl
+  by_host (some host) =
+      if_it_fits (plan_in host) (λ wrong. none-ne-some host.index (sym wrong)) (works_in host)
+
+  by_present : (b : Bool)
+      → leb (length (present cases)) 1 ≡ b
+      → let plan =
+          cond b (with_no_tag x86_64 cases) (better_of plain (with_tag_in_niche x86_64 cases)) in
+        plan.untagged ≡ none
+        → 0 < plan.tag.size
+        → (plan.tag.size ≡ tag_size x86_64 cases) × 1 < length cases
+  by_present true _ _ positive = absurd (omega only positive)
+  by_present false several lacks _ = (by_host (last_best (λ (case : Case). case.size) cases) lacks,
+      grind_qf only (several,
+        fewer_without (λ (case : Case). has_no_values case && all takes_no_room case.extents)
+          cases))
+
+  -- If the rules choose a tag in front, it has the size that they choose.
+  pub chosen_width :
+      let plan = best_plan x86_64 cases in
+      plan.untagged ≡ none
+      → 0 < plan.tag.size
+      → (plan.tag.size ≡ tag_size x86_64 cases) × 1 < length cases
+  chosen_width = by_present (leb (length (present cases)) 1) refl
+
+-- A tag holds the low bytes of a discriminant's word.
+low_bytes : (number : ℤ) (n size : ℕ)
+    → IsWordFor number n
+    → IsWidth size
+    → 0 < size
+    → n % 256 ^ size ≡ modulo number (256 ^ size)
+low_bytes (pos m) n size is_word _ _ =
+    let same : n ≡ m = grind_qf only is_word in λ j. same j % 256 ^ size
+low_bytes (negsuc m) n size is_word is_width positive =
+    let same : n + m + 1 ≡ 2 ^ 64 = grind_qf only is_word in
+    by_count (λ count. n % count ≡ count - suc (m % count)) size is_width positive
+      (omega only same, omega only same, omega only same, omega only same)
+
+-- Extending it gives the word back, if it fits.
+extends_back : (bottom n size : ℕ)
+    → IsWidth size
+    → 0 < size
+    → n < 2 ^ 64
+      × (((bottom ≡ 0) × n < 256 ^ size)
+          ⊎ (0 < bottom × (n < 256 ^ size / 2 ⊎ 2 ^ 64 ≤ n + 256 ^ size / 2)))
+    → extended (ltb 0 bottom) size (n % 256 ^ size) ≡ n
+extends_back bottom n size is_width positive =
+    by_count
+      (λ count.
+        n < 2 ^ 64
+          × (((bottom ≡ 0) × n < count) ⊎ (0 < bottom × (n < count / 2 ⊎ 2 ^ 64 ≤ n + count / 2)))
+        → cond (ltb 0 bottom && leb (count / 2) (n % count)) (n % count + 2 ^ 64 - count)
+            (n % count)
+          ≡ n)
+      size is_width positive (λ fits. grind_qf only fits, λ fits. grind_qf only fits,
+        λ fits. grind_qf only fits, λ fits. grind_qf only fits)
+
+-- Each variant's discriminant is the `repr`'s, and no two are the same.
+pub record HasRepr (repr : Repr) (enum : Enum) : Type 0 where
+  pub is_word :
+      (v : ℕ) → v < enum.count → IsWordFor (enum.at v).discriminant (discriminant_word repr v)
+  pub differ : (earlier v : ℕ)
+      → earlier < v × v < enum.count
+      → let count = 256 ^ cond (is_some repr.tag) (fixed_tag_size repr.tag) 8 in
+        ¬ (modulo (enum.at earlier).discriminant count ≡ modulo (enum.at v).discriminant count)
+
+mod _ (enum : Enum) (plan : Plan) (layouts : List (List Layout)) (words : Words)
+    (is_draft : IsDraft enum.count words plan)
+    (are_few : (length layouts ≡ enum.count) × enum.count < no_variant) where
+  abbrev shape : Shape
+  shape = shape_by_plan plan enum.cases layouts
+
+  pub as_many : length shape.variants ≤ enum.count
+  as_many = omega only (are_few,
+      paired_count
+        (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+        (map (offsets_by plan) enum.cases) layouts)
+
+  decoded : (n v : ℕ)
+      → variant_of_tag shape n ≡ some v
+      → (v < enum.count × (plan.tag_of (enum.at v) ≡ some n))
+        ⊎ ((plan.untagged ≡ some v)
+            × ((other : ℕ) → other < enum.count → ¬ (plan.tag_of (enum.at other) ≡ some n)))
+  decoded n v found = elim (found_variant n v plan.untagged shape.tags 0 found) [
+    | inl (own, sum, inside, has_tag) ↦
+        let same : v ≡ own = omega only sum in
+        let within : v < enum.count = omega only (sum, inside, tag_count_is enum plan layouts) in
+        inl (within,
+          sym (tag_by_plan enum plan layouts v within) ∙ ap (tag_of_variant shape) same ∙ has_tag)
+    | inr (same, absent) ↦ inr (same,
+        λ other inside has_tag. absent other (tag_by_plan enum plan layouts other inside ∙ has_tag))
+  ]
+
+  first_is_zero :
+      (n : ℕ) → IsFirstTag shape n → (plan.untagged ≡ none) ⊎ (plan.tag.size ≡ 0) → n ≡ 0
+  first_is_zero _ (inl plain) _ = plain.1
+  first_is_zero _ (inr tagged) plain = absurd (grind_qf only (tagged.0, tagged.1, plain))
+
+  mod _ (kind : words plan_word ≡ no_tag) where
+    pub has_no_bytes : plan.tag.size ≡ 0
+    has_no_bytes = sym is_draft.tag.1 ∙ (is_draft.are_among.if_none kind).0
+
+    pub only_variant : (n v : ℕ) → variant_of_tag shape n ≡ some v → words untagged_slot ≡ v
+    only_variant n v found = elim (decoded n v found) [
+      | inl (_, has_tag) ↦
+          absurd (none-ne-some n (sym (is_draft.directs.with_none kind (enum.at v)) ∙ has_tag))
+      | inr (same, _) ↦ is_draft.tag.2 ∙ ap or_zero same
+    ]
+
+    pub untagged_words : IsFirstTag shape 0 × IsPacked shape (words untagged_slot * 2 ^ 32)
+    untagged_words =
+        let low : words untagged_slot < no_variant =
+          omega only (are_few, (is_draft.are_among.if_none kind).1) in
+        (inl (inr has_no_bytes, refl),
+          record {
+            if_zero = grind_qf only (has_no_bytes, is_draft.tag.2);
+            are_words = λ first _. record {
+              decodes = λ n v _ found.
+                  (by_host (words untagged_slot) ((n + 2 ^ 64 - first) % 256 ^ plan.tag.size) v 0
+                    low).0
+                  ∙ only_variant n v found;
+              encodes = λ v inside. inl (
+                  (by_host (words untagged_slot) 0 v _ low).1
+                  ∙ sym (
+                      tag_by_plan enum plan layouts v (omega only (inside, as_many))
+                      ∙ is_draft.directs.with_none kind (enum.at v)));
+              skips = λ v same. omega only (low, is_draft.tag.2, ap or_zero same);
+            };
+          })
+      where
+        by_host : (host steps v n : ℕ)
+            → host < no_variant
+            → let packed = host * 2 ^ 32 in
+              (cond
+                  (ltb steps (digit_of packed 16 16))
+                  (digit_of packed 0 16 + steps)
+                  (digit_of packed 32 16)
+                ≡ host)
+              × (only_if
+                    (in_range (range (digit_of packed 0 16) (digit_of packed 16 16)) v
+                      && not (eqb v (digit_of packed 32 16)))
+                    n
+                  ≡ none)
+        by_host host steps v n low = grind_qf only low
+
+  mod _ (kind : tag_in_niche ≤ words plan_word) where
+    abbrev packed : ℕ
+    packed = words untagged_slot * 2 ^ 32 + words 14 * 2 ^ 16 + words 13
+
+    abbrev tag_for : (size v : ℕ) → Option ℕ
+    tag_for size v =
+        only_if (in_range (range (words 13) (words 14)) v && not (eqb v (words untagged_slot)))
+          ((words 15 + (v - words 13)) % 256 ^ size)
+
+    has_tag_for : (v : ℕ) → plan.tag_of (enum.at v) ≡ tag_for plan.tag.size v
+    has_tag_for v = (is_draft.directs.with_niche kind).2 (enum.at v) ∙ λ j.
+        tag_for (is_draft.tag.1 j) (enum.is_enum.has_index v j)
+
+    pub niche_words : IsFirstTag shape (words 15) × IsPacked shape packed
+    niche_words =
+        let all_among = is_draft.are_among.if_niche kind in
+        let has_host = all_among.0 in
+        let among : words untagged_slot < enum.count
+            × 0 < words 14
+            × words 13 + words 14 ≤ enum.count
+            × ¬ (words 13 ≡ words untagged_slot) =
+          (all_among.1, all_among.2, all_among.3, all_among.4) in
+        let count = 256 ^ plan.tag.size in
+        let is_width = subst IsWidth is_draft.tag.1 is_draft.directs.is_width in
+        let low : words 15 < count × words 14 < count =
+          subst (λ size. words 15 < 256 ^ size × words 14 < 256 ^ size) is_draft.tag.1
+            ((is_draft.directs.with_niche kind).0.1, (is_draft.directs.with_niche kind).0.2) in
+        let positive : 0 < plan.tag.size = omega only (low, among, is_count _ is_width) in
+        let digits : (digit_of packed 0 16 ≡ words 13)
+            × (digit_of packed 16 16 ≡ words 14)
+            × (digit_of packed 32 16 ≡ words untagged_slot) =
+          omega only (among, are_few) in
+        let own : (v : ℕ) → v < enum.count → tag_of_variant shape v ≡ tag_for plan.tag.size v =
+          λ v inside. tag_by_plan enum plan layouts v inside ∙ has_tag_for v in
+        let unmoved : words 15 + (words 13 - words 13) ≡ words 15 = omega only low in
+        let at_lowest : tag_of_variant shape (words 13) ≡ some (words 15) =
+          own (words 13) (omega only among)
+          ∙ grind_qf only (among, ap (λ n. n % count) unmoved ∙ mod-eq_of_lt low.0) in
+        let before : (v : ℕ) → v < words 13 → tag_of_variant shape v ≡ none =
+          λ v lower. own v (omega only (among, lower)) ∙ grind_qf only lower in
+        (inr (ap is_some has_host, positive, words 13, at_lowest, before),
+          record {
+            if_zero = grind_qf only (among, positive);
+            are_words = λ first is_first.
+                let same : first ≡ words 15 = elim is_first [
+                  | inl plain ↦ absurd (grind_qf only (plain.0, has_host, positive))
+                  | inr (_, _, lowest, has_first, earlier) ↦ elim (dec_lt lowest (words 13)) [
+                    | yes lower ↦
+                        absurd (none-ne-some first (sym (before lowest lower) ∙ has_first))
+                    | no not_lower ↦ elim (dec_lt (words 13) lowest) [
+                      | yes higher ↦
+                          absurd
+                            (none-ne-some (words 15) (sym (earlier (words 13) higher) ∙ at_lowest))
+                      | no not_higher ↦
+                          let alike : lowest ≡ words 13 = omega only (not_lower, not_higher) in
+                          some-injective first (words 15)
+                            (sym has_first ∙ ap (tag_of_variant shape) alike ∙ at_lowest)
+                    ]
+                  ]
+                ] in
+                subst⁻¹ (λ n. AreTagWords plan.tag.size n packed shape) same
+                  (record {
+                    decodes = λ n v fits found.
+                        let steps = (n + 2 ^ 64 - words 15) % count in
+                        elim (decoded n v found) [
+                          | inl (_, has_tag) ↦ grind_qf only (digits, sym (has_tag_for v) ∙ has_tag,
+                              low,
+                              undoes plan.tag.size (words 15) n (v - words 13) is_width positive
+                                (low.0, fits))
+                          | inr (is_host, absent) ↦ elim (dec_lt steps (words 14)) [
+                            | yes near ↦
+                                let other = words 13 + steps in
+                                grind_qf only (digits, near, low, sym has_host ∙ is_host,
+                                  has_tag_for other, absent other (omega only (among, near)),
+                                  undoes plan.tag.size (words 15) n (other - words 13) is_width
+                                    positive (low.0, fits))
+                            | no far ↦ grind_qf only (digits, far, sym has_host ∙ is_host)
+                          ]
+                        ];
+                    encodes = λ v inside. inl (
+                        (λ j.
+                          only_if
+                            (in_range (range (digits.0 j) (digits.1 j)) v
+                              && not (eqb v (digits.2 j)))
+                            ((words 15 + (v - digits.0 j)) % count))
+                        ∙ sym (own v (omega only (inside, as_many))));
+                    skips = λ v is_host.
+                        some-injective v (words untagged_slot) (sym is_host ∙ has_host)
+                        ∙ sym digits.2;
+                  });
+          })
+      where
+        undoes : (size first n moved : ℕ)
+            → IsWidth size
+            → 0 < size
+            → first < 256 ^ size × n < 256 ^ size
+            → 256 ^ size ≤ moved
+              ⊎ (eqb ((first + moved) % 256 ^ size) n
+                  ≡ eqb ((n + 2 ^ 64 - first) % 256 ^ size) moved)
+        undoes size first n moved is_width positive =
+            by_count
+              (λ count.
+                first < count × n < count
+                → count ≤ moved
+                  ⊎ (eqb ((first + moved) % count) n ≡ eqb ((n + 2 ^ 64 - first) % count) moved))
+              size is_width positive (λ low. grind_qf only low, λ low. grind_qf only low,
+                λ low. grind_qf only low, λ low. grind_qf only low)
+
+  mod _ (kind : words plan_word ≡ tag_in_front) (repr : Repr) (has_repr : HasRepr repr enum)
+      (has_width : plan.tag.size ≡ cond
+          (is_some repr.tag)
+          (fixed_tag_size repr.tag)
+          (tag_size x86_64 enum.cases)) where
+    abbrev bottom : ℕ
+    bottom = most (magnitude_of enum.at 1) enum.count
+
+    is_front : IsWidth plan.tag.size × 0 < plan.tag.size
+    is_front = (subst IsWidth is_draft.tag.1 is_draft.directs.is_width,
+        omega only (is_draft.tag.1, (is_draft.are_among.if_front kind).1))
+
+    front_tag_is : (v n : ℕ)
+        → v < enum.count
+        → plan.tag_of (enum.at v) ≡ some n
+        → (is_empty enum.at v ≡ false) × (discriminant_word repr v % 256 ^ plan.tag.size ≡ n)
+    front_tag_is v n inside has_tag =
+        let own : only_if (not (is_empty enum.at v))
+              (modulo (enum.at v).discriminant (256 ^ plan.tag.size))
+            ≡ some n =
+          (λ j.
+            only_if (not (is_empty enum.at v))
+              (modulo (enum.at v).discriminant (256 ^ sym is_draft.tag.1 j)))
+          ∙ sym (is_draft.directs.with_front kind (enum.at v))
+          ∙ has_tag in
+        by_test (is_empty enum.at v) _ _ own (
+          low_bytes (enum.at v).discriminant _ plan.tag.size (has_repr.is_word v inside) is_front.0
+            is_front.1)
+      where
+        by_test : (empty : Bool) (a b : ℕ)
+            → only_if (not empty) a ≡ some n
+            → b ≡ a
+            → (empty ≡ false) × (b ≡ n)
+        by_test _ _ _ found same = grind_qf only (found, same)
+
+    tagged_variant : (n v : ℕ)
+        → variant_of_tag shape n ≡ some v
+        → v < enum.count
+          × (is_empty enum.at v ≡ false)
+          × (discriminant_word repr v % 256 ^ plan.tag.size ≡ n)
+    tagged_variant n v found = elim (decoded n v found) [
+      | inl (inside, has_tag) ↦ let own = front_tag_is v n inside has_tag in (inside, own.0, own.1)
+      | inr (same, _) ↦ absurd (none-ne-some v (sym (is_draft.are_among.if_front kind).0 ∙ same))
+    ]
+
+    tells_apart : (n v other : ℕ)
+        → variant_of_tag shape n ≡ some v
+        → other < enum.count
+        → cond
+            (is_some repr.tag)
+            (eqb (discriminant_word repr other % 256 ^ plan.tag.size) n)
+            (eqb (discriminant_word repr other) (extended (ltb 0 bottom) plan.tag.size n))
+          ≡ eqb other v
+    tells_apart n v other found is_variant =
+        let (inside, inhabited, has_tag) = tagged_variant n v found in
+        by_repr n v other (is_variant, inside) inhabited has_tag (is_some repr.tag) has_width
+          has_repr.differ
+      where
+        fits_chosen : (above under low top n size count wide : ℕ) (empty : Bool)
+            → empty ≡ false
+            → n < 2 ^ 64
+              × (above ≡ cond (ltb n (2 ^ 63)) n 0)
+              × (under ≡ cond (ltb n (2 ^ 63)) 0 (2 ^ 64 - n))
+            → cond empty 0 under ≤ low × cond empty 0 above ≤ top
+            → IsCount size count
+            → size ≡ cond
+                (leb wide 16)
+                (max (narrowest_for low top) (min wide 8))
+                (narrowest_for low top)
+            → n < 2 ^ 64
+              × (((low ≡ 0) × n < count) ⊎ (0 < low × (n < count / 2 ⊎ 2 ^ 64 ≤ n + count / 2)))
+        fits_chosen _ _ _ _ _ _ _ _ _ inhabited is_word at_most counted chosen =
+            grind_qf only (inhabited, is_word, at_most, counted, chosen)
+
+        either_order : (f : ℕ → ℕ)
+            → ((a b : ℕ) → a < b × b < enum.count → ¬ (f a ≡ f b))
+            → (a b : ℕ) → a < enum.count × b < enum.count
+            → ¬ (a ≡ b)
+            → ¬ (f a ≡ f b)
+        either_order _ differ a b inside unequal same = elim (dec_lt a b) [
+          | yes less ↦ differ a b (less, inside.1) same
+          | no more ↦ differ b a (omega only (more, unequal), inside.0) (sym same)
+        ]
+
+        alike : (other v a b n : ℕ)
+            → b ≡ n
+            → (other ≡ v → a ≡ b)
+            → (¬ (other ≡ v) → ¬ (a ≡ b))
+            → eqb a n ≡ eqb other v
+        alike other v _ _ _ same if_same if_other = elim (ℕ_discrete other v) [
+          | yes equal ↦ grind_qf only (equal, same, if_same equal)
+          | no unequal ↦ grind_qf only (unequal, same, if_other unequal)
+        ]
+
+        by_repr : (n v other : ℕ)
+            → other < enum.count × v < enum.count
+            → is_empty enum.at v ≡ false
+            → discriminant_word repr v % 256 ^ plan.tag.size ≡ n
+            → (given : Bool)
+            → plan.tag.size ≡ cond given (fixed_tag_size repr.tag) (tag_size x86_64 enum.cases)
+            → ((earlier later : ℕ)
+                → earlier < later × later < enum.count
+                → let count = 256 ^ cond given (fixed_tag_size repr.tag) 8 in
+                  ¬ (
+                    modulo (enum.at earlier).discriminant count
+                    ≡ modulo (enum.at later).discriminant count))
+            → cond given
+                (eqb (discriminant_word repr other % 256 ^ plan.tag.size) n)
+                (eqb (discriminant_word repr other) (extended (ltb 0 bottom) plan.tag.size n))
+              ≡ eqb other v
+        by_repr n v other inside _ has_tag true is_fixed differ =
+            let bytes = λ (i : ℕ) (within : i < enum.count).
+              low_bytes (enum.at i).discriminant _ plan.tag.size (has_repr.is_word i within)
+                is_front.0 is_front.1
+              ∙ ap (λ size. modulo (enum.at i).discriminant (256 ^ size)) is_fixed in
+            alike other v _ _ n has_tag (ap λ i. discriminant_word repr i % 256 ^ plan.tag.size)
+              λ unequal same.
+                either_order (λ i. modulo (enum.at i).discriminant (256 ^ fixed_tag_size repr.tag))
+                  differ other v inside unequal
+                  (sym (bytes other (omega only inside)) ∙ same ∙ bytes v inside.1)
+        by_repr n v other inside inhabited has_tag false is_chosen differ =
+            alike other v _ (discriminant_word repr v) _
+              (sym (
+                  extends_back bottom (discriminant_word repr v) plan.tag.size is_front.0 is_front.1
+                    (fits_chosen _ _ bottom (most (magnitude_of enum.at 0) enum.count) _
+                      plan.tag.size _ (32 - most (λ i. 32 - first_align (enum.at i)) enum.count)
+                      (is_empty enum.at v) inhabited (has_repr.is_word v inside.1)
+                      (at_most_most (magnitude_of enum.at 1) enum.count v inside.1,
+                        at_most_most (magnitude_of enum.at 0) enum.count v inside.1)
+                      (is_count _ is_front.0) (is_chosen ∙ tag_size_is enum.is_enum)))
+                ∙ ap (extended (ltb 0 bottom) plan.tag.size) has_tag)
+              (ap (discriminant_word repr))
+              λ unequal same.
+                either_order (λ i. modulo (enum.at i).discriminant (256 ^ 8)) differ other v inside
+                  unequal
+                  (sym (whole other (omega only inside))
+                    ∙ ap (λ word. word % 256 ^ 8) same
+                    ∙ whole v inside.1)
+          where
+            whole : (i : ℕ)
+                → i < enum.count
+                → discriminant_word repr i % 256 ^ 8 ≡ modulo (enum.at i).discriminant (256 ^ 8)
+            whole i within =
+                low_bytes (enum.at i).discriminant _ 8 (has_repr.is_word i within)
+                  (inr (inr (inr (inr refl)))) (omega only within)
+
+    pub has_own_discriminants : HasDiscriminants repr shape (ltb 0 bottom)
+    has_own_discriminants = record {
+      is_in_front = ((is_draft.are_among.if_front kind).0, is_front.1);
+      decodes = λ n v other found is_variant.
+          tells_apart n v other found (omega only (is_variant, as_many));
+      encodes = λ v n has_tag.
+          let (own, is_at, _) = bind_found (get_elem? shape.tags v) (λ one. one) has_tag in
+          let inside : v < enum.count =
+            omega only (is_inside shape.tags v is_at, tag_count_is enum plan layouts) in
+          (front_tag_is v n inside (sym (tag_by_plan enum plan layouts v inside) ∙ has_tag)).1;
+    }
+
+    pub front_words :
+        ((v : ℕ) → v < enum.count → discriminant_word repr v ≡ v)
+        → IsFirstTag shape 0 × IsPacked shape (no_variant * 2 ^ 32 + enum.count * 2 ^ 16)
+    front_words are_indices =
+        let lacks = (is_draft.are_among.if_front kind).0 in
+        let own = no_variant * 2 ^ 32 + enum.count * 2 ^ 16 in
+        let count = 256 ^ plan.tag.size in
+        let digits : (digit_of own 0 16 ≡ 0)
+            × (digit_of own 16 16 ≡ enum.count)
+            × (digit_of own 32 16 ≡ no_variant) =
+          omega only are_few in
+        (inl (inl lacks, refl),
+          record {
+            if_zero = grind_qf only is_front.1;
+            are_words = λ first is_first.
+                subst⁻¹ (λ n. AreTagWords plan.tag.size n own shape)
+                  (first_is_zero first is_first (inl lacks))
+                  (record {
+                    decodes = λ n v fits found.
+                        let (inside, _, has_tag) = tagged_variant n v found in
+                        let rule = by_index n v (fits,
+                          ap (λ word. word % count) (sym (are_indices v inside)) ∙ has_tag) in
+                        let same : n ≡ v =
+                          is_own n v _ _ _ count (is_some repr.tag) (ltb 0 bottom)
+                            (are_indices v inside) (are_indices n (omega only (rule.0, inside)))
+                            (ap (λ word. word % count) (are_indices n (omega only (rule.0, inside)))
+                              ∙ mod-eq_of_lt fits)
+                            (omega only (inside, are_few, is_count _ is_front.0))
+                            (tells_apart n v n found (omega only (rule.0, inside)))
+                            (tells_apart n v v found inside) in
+                        grind_qf only (digits, same, inside, rule.1);
+                    encodes = λ v within.
+                        let inside : v < enum.count = omega only (within, as_many) in
+                        elim (inspect (tag_of_variant shape v)) [
+                          | inl absent ↦ inr (lacks, absent)
+                          | inr (n, has_tag) ↦
+                              let same : 0 + (v - digit_of own 0 16) ≡ discriminant_word repr v =
+                                omega only (digits, are_indices v inside) in
+                              inl (
+                                grind_qf only (digits, inside, are_few, has_tag,
+                                  ap (λ word. word % count) same
+                                    ∙ has_own_discriminants.encodes v n has_tag))
+                        ];
+                    skips = λ v wrong. absurd (none-ne-some v (sym lacks ∙ wrong));
+                  });
+          })
+      where
+        by_index : (n v : ℕ)
+            → n < 256 ^ plan.tag.size × (v % 256 ^ plan.tag.size ≡ n)
+            → n ≤ v × ((n + 2 ^ 64 - 0) % 256 ^ plan.tag.size ≡ n)
+        by_index n v =
+            by_count (λ count. n < count × (v % count ≡ n) → n ≤ v × ((n + 2 ^ 64 - 0) % count ≡ n))
+              plan.tag.size is_front.0 is_front.1 (λ known. omega only known,
+                λ known. omega only known, λ known. omega only known, λ known. omega only known)
+
+        is_own : (n v word other low count : ℕ) (given signed : Bool)
+            → word ≡ v
+            → other ≡ n
+            → low ≡ n
+            → v < no_variant × (count ≤ 2 ^ 32 ⊎ (count ≡ 2 ^ 64))
+            → let wide : ℕ = cond (signed && leb (count / 2) n) (n + 2 ^ 64 - count) n in
+              cond given (eqb low n) (eqb other wide) ≡ eqb n v
+              → cond given (eqb (word % count) n) (eqb word wide) ≡ eqb v v
+              → n ≡ v
+        is_own _ _ _ _ _ _ true _ _ _ same _ first _ = grind_qf only (same, first)
+        is_own _ _ _ _ _ _ false _ same _ _ small _ second = grind_qf only (same, small, second)

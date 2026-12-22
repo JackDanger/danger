@@ -1,0 +1,617 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value is found while loans end, and then lent, moved, or left where the next statement puts it.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, word
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_rules.specs.Lemmas.Reading.Aiming use IsAimed
+from Rattle.flat_rules.specs.Lemmas.Reading.Finding use is_ready
+from Rattle.flat_rules.specs.Lemmas.Reading.Giving use
+    Offers, at_failing, at_once, choosing, failing, faults, same_update
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use IsReady
+from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use
+    flat_obeys, has_without, settled_after_write, settled_with_fewer
+from Rattle.flat_rules.specs.Lemmas.Reading.Operations use making
+from Rattle.flat_rules.specs.Lemmas.Reading.Places use
+    HasType, IgnoresSteps, Puts, StaysThere, stores_known, unless_ill_typed
+from Rattle.flat_rules.specs.Lemmas.Reading.Setting use
+    IsNewTo, aimed_by, has_with_aim, has_with_loan, has_with_value, lent_to, settled_with_aim,
+    settled_with_loan, was_held
+from Rattle.flat_rules.specs.Lemmas.Reading.Showing use avoids_all, shows_after_moves
+use Rattle.flat_rules.specs.Reading.Data
+from Rattle.flat_rules.specs.Reading.Data use Datum, Form, Holds, Regs, memory, scalar
+from Rattle.flat_rules.specs.Reading.Ends use Returns
+from Rattle.flat_rules.specs.Reading.Evaluating use Obtains, Secures, Where, Yields
+use Rattle.flat_rules.specs.Reading.Known
+from Rattle.flat_rules.specs.Reading.Known use
+    Code, HasLocals, IsLent, IsSettled, Run, computed, locals_in, reader_of, size_of, stored, this
+from Rattle.flat_rules.specs.Reading.Moving use Changes, Facts, IsWithin, Made, Travels
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_refinement.specs.Lemmas.Stretches use ≼_refl
+from Rattle.o3_rules.specs.Lemmas.Reading.Finishing use finish_rule
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, at_fault, at_valid, by_silent_step, is_now, knowing, later_again, still_settled,
+    still_shows
+from Rattle.o3_rules.specs.Lemmas.Reading.Values.Accesses use IsStored
+from Rattle.o3_tracking.specs.Builtins.Copying use after
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending, with_loans, with_value, without
+from Rattle.o3_tracking.specs.Operands use image_of
+from Rattle.o3_tracking.specs.Places use Found, Locates, Overflows
+from Rattle.o3_tracking.specs.Reading.Reader use IsLater, Shows, types
+from Rattle.o3_tracking.specs.Reading.Statements use At, Passes, run_reserved
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreApartFrom, AreHidden, Loan, Loans
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use Flow, and_then, finish_with, normally, or_fault, run_action
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleInstances.Thread use chooses
+use RattleLanguage.Bytes as Mir
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Local, Place, Ty, assign, copy
+from RattleLanguage.Value use Value, uninit
+from RattleLists.Cases use by_test
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.View use same_view
+from RattleTables.Table use IsIn
+from RattleTrees.Node use Choice, choose, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Running : Type 0
+Running = Locals → Tree (Op ⊕ Call) Flow
+
+abbrev Giving : Type 1
+Giving = (address : ℕ) → Mir.Bytes → MirState → Facts
+
+pub shows_made :
+    (it : Run) {made : Made} {known : Known} {now : MirState} {bound : ℕ} {old new : Regs}
+    {bytes later : Bytes}
+    → IsReady it made known now
+    → Changes it made (making bound) old bytes new later
+    → Shows (reader_of it) known now old bytes
+    → Shows (reader_of it) known now new later
+shows_made it {known} {bound} ready changes =
+    shows_after_moves it ready changes
+      (avoids_all it known (making bound)
+        (λ _ never. never, λ _. (λ _ never. never, λ _ _ never. absurd never)))
+      λ _ _ never. absurd never
+
+-- The target has no home to be written.
+still_has :
+    (it : Run) (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes) (target : Local)
+    (value : Value) (image : Mir.Bytes)
+    → AreApartFrom known.loans target × ((place : Datum) → ¬ (it.home target ≡ stored place))
+    → HasLocals it known now regs bytes
+    → HasLocals it (with_value known target value image) now regs bytes
+still_has it known now regs bytes target value image (apart, is_computed) has =
+    has_with_value it known now regs bytes value image target apart
+      (λ place is_stored. absurd (is_computed place is_stored))
+      (has_without it known now target regs bytes has)
+
+-- The code waits while MIR makes its choice.
+at_offer :
+    (it : Run) {scope : Scope} {points : Points (this it).mid} {known : Known} {now : MirState}
+    {code : Code it} {Good : Value → Type 1} (action : Option Action) (next : Value → Computation)
+    → IsSettled it scope known now
+    → Offers Good action
+    → ((value : Value) (later : MirState)
+        → Good value
+        → IsLater (reader_of it) known now known later × IsSettled it scope known later
+        → At (reader_of it) points (next value) later code (Shows (reader_of it) known later))
+    → At
+        (reader_of it)
+        points
+        (run_action action >>= next)
+        now code
+        (Shows (reader_of it) known now)
+at_offer _ _ next _ faults _ = as_tree (fault-bind next) at_fault
+at_offer _ _ next settled (at_once value good) rest =
+    as_tree (pure-bind value next) (rest value _ good (is_now, settled))
+at_offer it {known = known} _ next settled (failing arity options choice missing) _ =
+    at_failing it {known = known} arity options choice next settled.steady.is_laid_out missing
+at_offer it {points} {known} {now} {code} _ next settled
+      (choosing arity options choice value found good) rest =
+    let onward = λ (chosen : Choice arity). or_fault (options chosen) >>= next in
+    let waiting = choose arity onward in
+    let chosen : onward choice ≡ next value =
+      ap (λ own. or_fault own >>= next) found ∙ pure-bind value next in
+    as_tree (node-bind (choose arity λ own. or_fault (options own)) next) (record {
+      goes = λ is_running.
+          (by_silent_step {it = reader_of it} {points = points} {now = now} {tree = node waiting}
+              {code = code} {Holds = Shows (reader_of it) known now} (onward choice)
+              settled.steady.is_laid_out
+              (rw (root-node waiting) (chooses arity onward it.call.site.callers choice))
+              λ later stepped. as_tree chosen (
+                knowing _ (still_shows now later stepped.memory stepped.tables (reader_of it)) (
+                  rest value later good
+                    (record {
+                      slots = λ _. inl refl;
+                      frames = refl;
+                      memory = rw stepped.memory grows_reflexive;
+                      tables = rw stepped.tables (same_view now.tables.view);
+                    },
+                      still_settled now later stepped.memory stepped.tables (reader_of it)
+                        (stepped.frames ∙ rw (is_running, root-node waiting) refl)
+                        stepped.holds_more settled)))).goes
+            is_running;
+    })
+
+pub obtains_secured :
+    (it : Run) (lost : Local) {scope : Scope} {target : Local} {from to : Code it} {run : Running}
+    {IsWhere : Where} {Gives : Giving}
+    → Secures it scope scope.loans target
+        (λ known. without (with_loans known scope.loans) lost)
+        from to run IsWhere Gives
+    → Obtains it scope target (λ known. without known lost) from to run IsWhere Gives
+obtains_secured it lost {scope} {target} {to} {Gives} secures = record {
+  runs = λ points rest known now settled continues.
+      secures.runs points rest known now settled λ value ty address image later exists typed found.
+        subst
+          (λ loans.
+            let less = without (with_loans known loans) lost in
+            IsLater (reader_of it) known now less later
+            → IsSettled it scope less later
+            → At (reader_of it) points
+                (finish_with it.context (types (reader_of it)) known.locals target value >>= rest)
+                later to
+                λ regs bytes.
+                  Shows (reader_of it) less later regs bytes × Gives address image later regs bytes)
+          settled.steady.has_loans (continues value ty address image later exists typed found);
+}
+
+mod _ (it : Run) (lost : Local) {scope : Scope} {left : Loans} {target : Local} {from to : Code it}
+    {run : Running} {IsWhere : Where} {Gives : Giving} where
+  pub yields_secured :
+      Secures it scope left target
+        (λ known. without (with_loans known left) lost)
+        from to run IsWhere Gives
+      → Yields it scope left target lost from to run IsWhere Gives
+  yields_secured secures = record {
+    runs = λ points rest known now settled continues.
+        secures.runs points rest known now settled (continues known refl);
+  }
+
+  pub yields_after :
+      AreAmong left scope.loans
+      → Obtains it scope target (λ known. without known lost) from to run IsWhere Gives
+      → Yields it scope left target lost from to run IsWhere Gives
+  yields_after among obtains = record {
+    runs = λ points rest known now settled continues.
+        obtains.runs points rest known now settled
+          λ value ty address image later exists typed found is_later still.
+            let less = without known lost in
+            let listed : AreAmong left less.loans = rw still.steady.has_loans among in
+            knowing _
+              (λ regs bytes ((agrees, has), given). ((agrees,
+                  (flat_obeys {it = it}).has_with_fewer less later left regs bytes listed has),
+                given))
+              (continues known refl value ty address image later exists typed found
+                (record {
+                  slots = is_later.slots;
+                  frames = is_later.frames;
+                  memory = is_later.memory;
+                  tables = is_later.tables;
+                })
+                (settled_with_fewer it scope less later left listed still));
+  }
+
+  pub yields_from_fewer : (fewer : Loans)
+      → AreAmong fewer scope.loans
+      → Yields it
+          (lending scope fewer)
+          left target lost from to run
+          (λ known. IsWhere (with_loans known scope.loans))
+          Gives
+      → Yields it scope left target lost from to run IsWhere Gives
+  yields_from_fewer fewer among yields = record {
+    runs = λ points rest known now settled continues.
+        let listed : AreAmong fewer known.loans = rw settled.steady.has_loans among in
+        knowing _
+          (λ regs bytes (agrees, has).
+            (agrees, (flat_obeys {it = it}).has_with_fewer known now fewer regs bytes listed has))
+          (yields.runs points rest (with_loans known fewer) now
+            (settled_with_fewer it scope known now fewer listed settled)
+            λ other same value ty address image later exists typed found is_later.
+              continues (with_loans other scope.loans) same value ty address image later exists
+                typed found
+                (record {
+                  slots = is_later.slots;
+                  frames = is_later.frames;
+                  memory = is_later.memory;
+                  tables = is_later.tables;
+                }));
+  }
+
+  pub yields_less : {IsThere : Where} {Has : Giving}
+      → Yields it scope left target lost from to run IsThere Has
+      → ((known : Known) (address : ℕ) (now : MirState)
+          → IsSettled it (lending scope left) (without (with_loans known left) lost) now
+          → IsThere known address now
+          → IsWhere known address now)
+      → ((address : ℕ) (image : Mir.Bytes) (now : MirState) (regs : Regs) (bytes : Bytes)
+          → Has address image now regs bytes
+          → Gives address image now regs bytes)
+      → Yields it scope left target lost from to run IsWhere Gives
+  yields_less yields there has = record {
+    runs = λ points rest known now settled continues.
+        yields.runs points rest known now settled
+          λ other same value ty address image later exists typed (is_image, is_where) is_later
+              still.
+            knowing _
+              (λ regs bytes (shows, given). (shows, has address image later regs bytes given))
+              (continues other same value ty address image later exists typed
+                (is_image, there other address later still is_where) is_later still);
+  }
+
+  -- The code goes on to move the value.
+  pub yields_moved : {middle : Code it} {IsThere : Where} {Has : Giving} (more : Made) (bound : ℕ)
+      → IsWithin it more (lending scope left)
+      → StaysThere it IsWhere × IgnoresSteps it Gives
+      → Yields it scope left target lost from middle run IsThere Has
+      → ((known : Known) (address : ℕ) (image : Mir.Bytes) (now : MirState)
+          → IsThere known address now
+          → (other : ℕ) × IsWhere known other now
+            × Travels it more middle to
+                (without (with_loans known left) lost)
+                now
+                (making bound)
+                (Has address image now)
+                λ _ _. Gives other image now)
+      → Yields it scope left target lost from to run IsWhere Gives
+  yields_moved more bound within (stays, ignores) yields moves = record {
+    runs = λ points rest known now settled continues.
+        yields.runs points rest known now settled
+          λ own same value ty address image later exists typed (is_image, is_there) is_later still.
+            let less = without (with_loans own left) lost in
+            let (other, is_where, moving) = moves own address image later is_there in
+            let Then : Facts = λ regs bytes.
+              Shows (reader_of it) less later regs bytes × Gives other image later regs bytes in
+            at_valid still.steady.is_laid_out λ any_bytes valid.
+              moving.runs (lending scope left) any_bytes _ Then points _ within still valid
+                (λ _ _ (shows, found). (shows.0.are_bytes, found))
+                (λ _ _ _ _ (shows, _) changes given.
+                  (shows_made it (is_ready it within still valid) changes shows, given))
+                (λ steps.
+                  let last = after later steps in
+                  knowing Then
+                    (λ regs bytes (shows, given).
+                      (still_shows later last refl refl (reader_of it) regs bytes shows,
+                        ignores other image later steps regs bytes shows.1.has_base given))
+                    (continues own same value ty other image last exists typed
+                      (is_image, stays own other later last (refl, ≼_refl _) is_where)
+                      (record {
+                        slots = is_later.slots;
+                        frames = is_later.frames;
+                        memory = is_later.memory;
+                        tables = is_later.tables;
+                      })
+                      (still_settled later last refl refl (reader_of it) refl (≼_refl _) still)))
+                later.steps;
+  }
+
+mod _ (it : Run) {scope : Scope} {targets : List ℕ} {from to : Code it} where
+  pub lending_rule :
+      {left : Loans} {run : Running} {IsWhere : Where} {Gives : Giving} (loan : Loan)
+      (place : Datum)
+      → (scope.owned loan.local ≡ none) × IsNewTo it left loan.local
+      → it.home loan.local ≡ computed place
+      → Yields it scope left loan.local loan.local from to run IsWhere Gives
+      → ((known : Known) (value : Value) (ty : Ty) (address : ℕ) (image : Mir.Bytes)
+            (now : MirState)
+          → HasType it loan.local value ty × IsImage it.context.declarations value image
+          → IsWhere known address now
+          → IsLent it
+              (lent_to (without (with_loans known left) loan.local) loan value image address)
+              now loan
+            × ((form : Form) (at i : ℕ)
+                → place ≡ scalar form at
+                → i < size_of it loan.local
+                → ¬ (image i ≡ uninit)))
+      → ((address : ℕ) (image : Mir.Bytes) (now : MirState) (regs : Regs) (bytes : Bytes)
+          → Gives address image now regs bytes
+          → Holds
+              (this it)
+              it.program it.placement now regs bytes place address
+              (size_of it loan.local)
+              image)
+      → Passes (reader_of it) scope targets (λ _. loan ∷ left) run from to
+  lending_rule {left} loan place (is_free, is_new) is_home yields lies holds = record {
+    runs = λ points rest known now settled continues.
+        yields.runs points rest known now settled
+          λ other same value ty address image later exists typed (is_image, is_where) is_later
+              still.
+            let less = without (with_loans other left) loan.local in
+            let next = lent_to less loan value image address in
+            let (is_lent, is_whole) =
+              lies other value ty address image later ((exists, typed), is_image) is_where in
+            let flow = normally (update known.locals loan.local value) in
+            as_tree (rw (exists, typed) (pure-bind flow rest)) (
+              knowing _
+                (λ regs bytes ((agrees, has), given). (agrees,
+                  has_with_loan it less later regs bytes value image loan place address is_new
+                    is_home is_whole
+                    (was_held it later regs bytes address _ image place
+                      (holds address image later regs bytes given))
+                    has))
+                (continues flow to next later
+                  (record {
+                    slots = is_later.slots;
+                    frames = is_later.frames;
+                    memory = is_later.memory;
+                    tables = is_later.tables;
+                  })
+                  (settled_with_loan it (lending scope left) less later loan value image address ty
+                    is_free (exists, typed, is_image) is_new.is_first is_lent still)
+                  (rw (← same) (sym (same_update it other loan.local value)), refl)));
+  }
+
+  -- MIR runs nothing for an address that is folded.
+  pub aiming_rule :
+      {run : Running} {middle : Code it} {remaining : Flow → Loans} (made : Made) (loan : Loan)
+      (pointer : ℕ)
+      → IsWithin it made scope
+      → (it.home loan.local ≡ computed (memory pointer)) × (size_of it loan.local ≡ 0)
+      → ((other : Loan) → IsIn other scope.loans → ¬ (other.local ≡ loan.local))
+      → ((other : Loan) (place : Place)
+          → IsIn other (loan ∷ scope.loans)
+          → it.aims other.local place
+          → ¬ (IsIn loan.local (locals_in place)))
+      → ((known : Known) (now : MirState)
+          → IsSettled it scope known now
+          → (address : ℕ) × Travels it made from middle known now
+              (making 0)
+              (Shows (reader_of it) known now)
+              λ _ _ regs bytes.
+                Data.Points
+                  (this it)
+                  it.program it.placement now regs bytes
+                  (word it.program it.placement regs.state pointer)
+                  none address
+                × ((place : Place) (found : Found)
+                    → it.aims loan.local place
+                    → Locates it.context known.locals place found
+                    → IsAimed it now regs bytes pointer found.0))
+      → Passes (reader_of it) (lending scope (loan ∷ scope.loans)) targets remaining run middle to
+      → Passes (reader_of it) scope targets remaining run from to
+  aiming_rule made loan pointer within (is_home, is_empty) is_first is_unread aims passes = record {
+    runs = λ points rest known now settled continues.
+        let (address, moving) = aims known now settled in
+        let first = rw (← settled.steady.has_loans) at is_first in
+        let next = aimed_by it known loan address in
+        let Then = Shows (reader_of it) next now in
+        at_valid settled.steady.is_laid_out λ any_bytes valid.
+          moving.runs scope any_bytes _ Then points _ within settled valid
+            (λ _ _ shows. (shows.0.are_bytes, shows))
+            (λ _ _ regs bytes shows changes (points_there, is_aimed).
+              let (agrees, has) = shows_made it (is_ready it within settled valid) changes shows in
+              (agrees,
+                has_with_aim it known now loan address first is_empty pointer regs bytes is_home
+                  (rw settled.steady.has_loans is_unread) points_there is_aimed has))
+            (λ steps.
+              let later = after now steps in
+              knowing Then (still_shows now later refl refl (reader_of it)) (
+                passes.runs points rest next later
+                  (still_settled now later refl refl (reader_of it) refl (≼_refl _)
+                    (settled_with_aim it known now loan address first is_empty scope settled))
+                  λ flow code last final is_last. continues flow code last final (record {
+                    slots = is_last.slots;
+                    frames = is_last.frames;
+                    memory = is_last.memory;
+                    tables = is_last.tables;
+                  })))
+            now.steps;
+  }
+
+  -- ## The value is built where the next statement puts it
+
+  mod _ {left : Loans} (target : Local) (is_free : scope.owned target ≡ none)
+      (is_apart : AreApartFrom scope.loans target)
+      (is_computed : (place : Datum) → ¬ (it.home target ≡ stored place)) where
+    pub set_in_place : {run : Running} {IsWhere : Where} (variable pointer : ℕ)
+        → (scope.owned variable ≡ none) × AreApartFrom left variable × AreAmong left scope.loans
+        → it.home variable ≡ stored (memory pointer)
+        → Yields it scope left target variable from to run IsWhere (λ address image now regs bytes.
+          Holds
+            (this it)
+            it.program it.placement now regs bytes
+            (memory pointer)
+            address
+            (size_of it variable)
+            image)
+        → Passes
+            (reader_of it)
+            scope targets
+            (λ _. left)
+            (λ locals.
+              run locals
+              >>= and_then
+                  (run_reserved (reader_of it) (assign variable (Syntax.operand (copy target)))))
+            from to
+    set_in_place {run} variable pointer (unowned, apart, among) is_home yields = record {
+      runs = λ points rest known now settled continues.
+          let second =
+            run_reserved (reader_of it) (assign variable (Syntax.operand (copy target))) in
+          let next : Flow → Computation = λ flow. and_then second flow >>= rest in
+          as_tree (bind_assoc (run known.locals) (and_then second) rest) (
+            yields.runs points next known now settled
+              λ other alike value ty address image later exists typed (is_image, _) is_later still.
+                let less = without (with_loans other left) variable in
+                let first = with_value less target value image in
+                let updated = update known.locals target value in
+                let finish = finish_with it.context (types (reader_of it)) in
+                let is_it : eqb target target ≡ true = grind_qf only in
+                let same : update updated variable value ≡ update first.locals variable value =
+                  fun_ext
+                    λ local. by_test (eqb local variable) (λ is. rw is) λ is. rw (is, alike) in
+                let reads : second updated ≡ finish first.locals variable value =
+                  rw (is_it, pure-bind value (finish updated variable), same) refl in
+                let written : (finish known.locals target value >>= next)
+                    ≡ next (normally updated) =
+                  rw (exists, typed) (pure-bind (normally updated) next) in
+                as_tree (written ∙ ap (λ tree. tree >>= rest) reads) (
+                  knowing _
+                    (λ regs bytes ((agrees, has), holds). (agrees,
+                      has_with_value it first later regs bytes value image variable apart
+                        (λ place is_stored.
+                          let equal : place ≡ memory pointer = cc only (is_home, is_stored) in
+                          (address,
+                            rw equal (
+                              was_held it later regs bytes address _ image (memory pointer) holds)))
+                        (has_without it first later variable regs bytes (
+                          still_has it less later regs bytes target value image
+                            (λ loan listed. is_apart loan (among loan listed), is_computed) has))))
+                    (finish_rule (reader_of it) (lending scope left) targets variable value image
+                      unowned is_image
+                      (record {
+                        slots = is_later.slots;
+                        frames = is_later.frames;
+                        memory = is_later.memory;
+                        tables = is_later.tables;
+                      })
+                      (settled_after_write it (lending scope left) less later target value image ty
+                        is_free exists typed is_image still)
+                      continues)));
+    }
+
+    pub return_in_place :
+        {run : Running} {Gives : Giving} {remaining : Flow → Loans} (more : Made) (last : ℕ)
+        → IsWithin it more (lending scope left) × AreAmong left scope.loans
+        → Yields it scope left target target from
+            (some more.position)
+            run
+            (λ _ address _. address ≡ it.result_address)
+            Gives
+        → ((known : Known) (now : MirState) (value : Value) (ty : Ty) (image : Mir.Bytes)
+            → HasType it target value ty × IsImage it.context.declarations value image
+            → Returns it more last known now value (Gives it.result_address image now))
+        → ((value : Value) → AreAmong (remaining (Flow.returning value)) left)
+        → Passes
+            (reader_of it)
+            scope targets remaining
+            (λ locals.
+              run locals >>= and_then (run_reserved (reader_of it) (Syntax.return (copy target))))
+            from to
+    return_in_place {run} {Gives} {remaining} _ last (within, _) yields returns few = record {
+      runs = λ points rest known now settled continues.
+          let second = run_reserved (reader_of it) (Syntax.return (copy target)) in
+          let next : Flow → Computation = λ flow. and_then second flow >>= rest in
+          as_tree (bind_assoc (run known.locals) (and_then second) rest) (
+            yields.runs points next known now settled
+              λ other _ value ty address image later exists typed (is_image, is_there) is_later
+                  still.
+                let less = without (with_loans other left) target in
+                let flow = Flow.returning value in
+                let updated = update known.locals target value in
+                let is_it : eqb target target ≡ true = grind_qf only in
+                let reads : (second updated >>= rest) ≡ rest flow =
+                  rw is_it (pure-bind flow rest) in
+                let Then : Facts = λ regs bytes.
+                  (steps : ℕ) → Known.Gives it (after later steps) (some last) value regs bytes in
+                as_tree (rw (exists, typed) (pure-bind (normally updated) next) ∙ reads) (
+                  at_valid still.steady.is_laid_out λ any_bytes valid.
+                    (returns less later value ty image ((exists, typed), is_image)).runs
+                      (lending scope left) any_bytes _ Then points _ within still valid
+                      (λ _ _ (shows, given). (shows.0.are_bytes, (shows, rw is_there at given)))
+                      (λ _ _ _ _ _ _ gives. gives)
+                      (λ steps.
+                        let final = after later steps in
+                        knowing Then (λ _ _ gives _. gives steps)
+                          (continues flow (some last) (with_loans less (remaining flow)) final
+                            (record {
+                              slots = is_later.slots;
+                              frames = is_later.frames;
+                              memory = is_later.memory;
+                              tables = is_later.tables;
+                            })
+                            (settled_with_fewer it (lending scope left) less final (remaining flow)
+                              (few value)
+                              (still_settled later final refl refl (reader_of it) refl (≼_refl _)
+                                still))
+                            tt))
+                      later.steps));
+    }
+
+    -- MIR gets ahead: the code writes the value once the store has been made.
+    pub store_in_place :
+        {middle : Code it} (made more : Made) (bound : ℕ) (aim : State → Option Word)
+        (place : Place) (action : Locals → Option Action)
+        → IsWithin it made scope × IsWithin it more scope
+        → made.objects ≤ length it.program.objects
+        → AreAmong left scope.loans × AreHidden left
+        → ((known : Known) (now : MirState)
+            → IsSettled it scope known now
+            → ¬ (Overflows it.context known.locals place))
+        → ((known : Known) (now : MirState)
+            → IsSettled it scope known now
+            → Offers
+                (λ value. (ty : Ty)
+                  → HasType it target value ty
+                  → (image : Mir.Bytes) × IsImage it.context.declarations value image
+                    × ((later : MirState) (found : Found) (size : ℕ)
+                        → let next = with_value known target value image in
+                          IsSettled it scope next later
+                          → IsStored (reader_of it) next place (copy target) found size
+                          → Puts it made more scope from middle to bound aim left next later found.0
+                              size image))
+                (action known.locals))
+        → Passes
+            (reader_of it)
+            scope targets
+            (λ _. left)
+            (λ locals.
+              (run_action (action locals)
+                >>= finish_with it.context (types (reader_of it)) locals target)
+              >>= and_then (run_reserved (reader_of it) (Syntax.store place (copy target))))
+            from to
+    store_in_place {middle} made more bound aim place action within has_room fewer is_laid_out
+          offers =
+        record {
+          runs = λ points rest known now settled continues.
+              let finish = finish_with it.context (types (reader_of it)) known.locals target in
+              let second = run_reserved (reader_of it) (Syntax.store place (copy target)) in
+              let next : Flow → Computation = λ flow. and_then second flow >>= rest in
+              let apart : AreApartFrom known.loans target = rw settled.steady.has_loans is_apart in
+              as_tree
+                (bind_assoc _ (and_then second) rest
+                  ∙ bind_assoc (run_action (action known.locals)) finish next)
+                (at_offer it (action known.locals) (λ value. finish value >>= next) settled
+                  (offers known now settled)
+                  λ value later builds (is_later, still).
+                    unless_ill_typed it known.locals target value next λ ty typed.
+                      let (image, is_image, puts) = builds ty typed in
+                      let written = with_value known target value image in
+                      let is_it : eqb target target ≡ true = grind_qf only in
+                      let has_image : image_of it.context written (copy target) ≡ image =
+                        rw is_it in
+                      as_tree (rw (typed.0, typed.1) (pure-bind (normally written.locals) next)) (
+                        knowing _
+                          (λ regs bytes (agrees, has). (agrees,
+                            still_has it known later regs bytes target value image
+                              (apart, is_computed) has))
+                          (stores_known it made more scope from middle to bound aim left targets
+                            place (copy target) within has_room fewer is_laid_out points rest
+                            written later
+                            (λ final found size ready is_stored.
+                              rw has_image (puts final found size ready is_stored))
+                            (settled_after_write it scope known later target value image ty is_free
+                              typed.0 typed.1 is_image still)
+                            λ flow code last final is_last. continues flow code last final (
+                              later_again is_later (record {
+                                slots = is_last.slots;
+                                frames = is_last.frames;
+                                memory = is_last.memory;
+                                tables = is_last.tables;
+                              })))));
+        }

@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An item's terms, one at a time. Impls and traits name terms that no entry of their table has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.body.specs.Erasure use applied_to, erase_term, intern, is_marker_parameter
+use Rattle.body.specs.Types
+from Rattle.lower.specs.Known use Known, bind
+from Rattle.lower.specs.Lang use lang_of
+from Rattle.lower.specs.Order use entries_below, is_parameter, listing_of, terms_among, visit
+from Rattle.lower.specs.Terms use Listing, is_marker, number, table_of, term_of
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.types use table-Ty as Ty
+from RattleLanguage.Options use find
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use flat_map
+from native.Bool use eqb
+from native.List use drop, length
+from std.Bool use cond, false, true
+from std.List use List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Option use Option, map as option_map, none as None, some as Some
+
+abbrev pub count_to : ℕ → List ℕ
+count_to zero = []
+count_to (suc count) = count_to count ++ [ count ]
+
+abbrev pub all_found : {A : Type 0} → List (Option A) → Option (List A)
+all_found [] = Some []
+all_found (first ∷ rest) = bind first λ a. option_map (λ others. a ∷ others) (all_found rest)
+
+pub record Made : Type 0 where
+  pub passed : ℕ  -- how many parameters MIR has
+  pub seen : List Ty
+  pub numbers : List (Types.Ty × Mir.TermIndex)
+  pub terms : List Mir.Term
+  pub spare : ℕ
+
+abbrev pub generics_in : Made → Mir.Generics
+generics_in it = record { parameter_count = it.passed; terms = it.terms }
+
+abbrev pub Making : Type 0 → Type 0
+Making A = Made → A × Made
+
+mod _ {A B : Type 0} where
+  infixl 10 ◌>>=◌
+  abbrev pub ◌>>=◌ : Making A → (A → Making B) → Making B
+  first >>= rest = λ it. rest (first it).0 (first it).1
+
+abbrev pub pure : {A : Type 0} → A → Making A
+pure a = λ it. (a, it)
+
+abbrev pub each : {A B : Type 0} → List A → (A → Making B) → Making (List B)
+each [] _ = pure []
+each (first ∷ rest) step = step first >>= λ b. each rest step >>= λ others. pure (b ∷ others)
+
+abbrev pub make : Mir.Term → Making Mir.TermIndex
+make term it = let next = intern term it.terms in (it.passed + next.0, record it { terms = next.1 })
+
+-- The parameters, as terms.
+abbrev pub parameters : Making (List Mir.TermIndex)
+parameters it = (count_to it.passed, it)
+
+-- A type with no number is past the terms, where `spare` moves it.
+abbrev pub number_in : Made → Types.Ty → Mir.TermIndex
+number_in it ty = elim (find (λ (row : ℕ × ℕ). eqb row.0 ty) it.numbers) [
+  | Some row ↦ row.1
+  | None ↦ it.passed + length it.terms + it.spare
+]
+
+abbrev pub give : Types.Ty → Mir.TermIndex → Making Mir.TermIndex
+give ty index it = (index, record it { numbers = (ty, index) ∷ it.numbers })
+
+mod _ (known : Known) (item : Header) where
+  abbrev pub every_entry : Listing
+  every_entry = listing_of known item.generics item.table [] []
+
+  abbrev pub typed : Types.Table
+  typed = table_of known item.generics item.table every_entry
+
+  abbrev pub typed_as : Ty → Types.Ty
+  typed_as = number known item.generics item.table every_entry
+
+  abbrev pub pass : (index next : ℕ) → List Types.Parameter → List (ℕ × ℕ)
+  pass _ _ [] = []
+  pass index next (first ∷ rest) = elim (is_marker_parameter first) [
+    | true ↦ pass (index + 1) next rest
+    | false ↦ (index, next) ∷ pass (index + 1) (next + 1) rest
+  ]
+
+  -- MIR has the parameters from this one on. The others are to be given terms.
+  abbrev pub passing_from : (first spare : ℕ) → Made
+  passing_from first spare =
+      let numbers = pass first 0 (drop first typed.parameters) in
+      record { passed = length numbers; seen = []; numbers = numbers; terms = []; spare = spare }
+
+  -- As `erase_next` in `Erasure.antt`.
+  abbrev pub add_entry : Made → Ty → Made
+  add_entry it ty =
+      let lang = lang_of known item.table in
+      let term = term_of known item.generics item.table every_entry ty in
+      let apply : Mir.TermIndex → Making Mir.TermIndex = λ first.
+        elim (applied_to lang typed term) [
+          | [] ↦ pure first
+          | own ↦ make (Mir.apply_term first (map (number_in it) own))
+        ] in
+      ((make (erase_term lang typed (number_in it) term) >>= apply >>= give (typed_as ty)) it).1
+
+  -- The entry's term, after those that it reads.
+  abbrev pub reach : Ty → Making Mir.TermIndex
+  reach ty it =
+      let seen = visit known item.generics item.table it.seen ty in
+      let new = terms_among known item.generics item.table (drop (length it.seen) seen) in
+      let later = foldl add_entry (record it { seen = seen }) new in
+      (number_in later (typed_as ty), later)
+
+  -- A marker has no term.
+  abbrev pub reach_term : Ty → Making (List Mir.TermIndex)
+  reach_term ty = do
+    index ← reach ty
+    pure (cond (is_marker known item.generics item.table ty) [] [ index ])
+
+  abbrev pub reach_terms : List Ty → Making (List Mir.TermIndex)
+  reach_terms types = each types reach_term >>= λ found. pure (flat_map (λ it. it) found)
+
+  abbrev pub reach_all : Making (List Mir.TermIndex)
+  reach_all = each (entries_below (length item.table.entries)) reach
+
+  -- This entry has this term, whatever it reads.
+  abbrev pub seat : Ty → Mir.TermIndex → Making Mir.TermIndex
+  seat ty index it = give (typed_as ty) index (record it { seen = ty ∷ it.seen })
+
+  abbrev pub term_in : Made → Ty → Mir.TermIndex
+  term_in it ty = number_in it (typed_as ty)
+
+  -- As `erase` in `Erasure.antt`.
+  abbrev pub type_in : Made → Ty → Mir.Ty
+  type_in it ty =
+      let term = term_of known item.generics item.table every_entry ty in
+      elim (erase_term (lang_of known item.table) typed (number_in it) term) [
+        | Mir.type_term (Mir.maybe_uninit _) ↦ Mir.generic (term_in it ty)
+        | Mir.type_term plain ↦
+            cond (is_parameter known item.generics item.table ty) (Mir.generic (term_in it ty))
+              plain
+        | _ ↦ Mir.generic (term_in it ty)
+      ]

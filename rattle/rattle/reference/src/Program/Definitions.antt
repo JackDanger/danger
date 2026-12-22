@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each item becomes in MIR. `define_function` takes a body through the parts.
+
+from Rattle.body.specs.Checking use is_well_formed, is_well_formed_coroutine
+from Rattle.body.specs.Coroutines use lower_coroutine
+from Rattle.body.specs.Erasure use LangItems, erase, erase_table, term_index
+from Rattle.body.specs.Lowering use lower_function
+use Rattle.body.specs.Syntax as Code
+from Rattle.syntax.specs.Literals use Value, literal_value
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use from_bits, width
+from RattleReference.Checks.Constants use check_constant
+from RattleReference.Checks.Impls use check_item
+from RattleReference.Elaboration.Bodies use Bodies, Elaborated, asynchronous, elaborate, plain
+from RattleReference.Encoding.BuiltIn use
+    Definition, data_type, impl_by, of_code, of_impl, of_static, of_thread_local, of_type,
+    uninitialized
+from RattleReference.Encoding.Constants use is_constant, promoted_locals, promoted_static, static_of
+from RattleReference.Encoding.Lang use lang_items
+from RattleReference.Encoding.Numbering use has_table, methods, table_parts
+from RattleReference.Encoding.Tables use empty_table, entry
+from RattleReference.Names.Bindings use primitive_types
+from RattleReference.Names.Crates use add_body
+from RattleReference.Names.Externs use defined_by
+from RattleReference.Names.Items use
+    Id, Item, Items, Variant, a_constant, a_data_type, a_function, a_static, an_impl, attribute,
+    derived, is_lang, lang, missing, written
+from RattleReference.Names.Queries use has_written_body, member, trait_of
+from RattleReference.Prelude use
+    Bool, List, Option, Result, String, Text, [], any, count_from, false, filter, filter_map, find,
+    flat_map, internal_error, is_empty, length, map, max, none, pure, skip, some, spells,
+    starting_from, take, true, try_flat_map, try_map, unwrap, unwrap_or, when, ℕ, if◌then◌else◌,
+    ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌
+from RattleReference.Traits use Closure, ParamEnv, param_env
+from RattleReference.Types use Bound, Ty, fuel, has_head, leaf, of_closure, of_scalar, parts
+from RattleReference.Typing.Bodies use type_body
+from RattleReference.Typing.Tree use TypedFunction
+from RattleTypeCheck.Scalars use on_target
+
+abbrev largest_alignment : (attributes : List (Text × Text)) → ℕ
+largest_alignment [] = 1
+largest_alignment ((name, token) ∷ rest) =
+    let written : ℕ = elim (literal_value token) [
+      | some (Value.integer n _) ↦ if spells "align" name then n else 1
+      | _ ↦ 1
+    ] in
+    max written (largest_alignment rest)
+
+mod _ (env : ParamEnv) (owner : Item) where
+  abbrev items : Items
+  items = env.items
+
+  abbrev core : LangItems
+  core = lang_items items
+
+  abbrev lowered : {A : Type 0} (is_well_formed : Bool) → Option A → Result A
+  lowered true (some result) = pure result
+  lowered _ _ = internal_error "elaboration wrote a body that isn't well formed"
+
+  -- This check of elaboration takes quadratic time, so stage 0 leaves it out for a long function.
+  abbrev passes : Code.Function → Bool
+  passes f = elim (env.is_known_valid && 500 < length f.variables) [
+    | true ↦ true
+    | false ↦ is_well_formed core f false
+  ]
+
+  abbrev lower : Code.Function → Result Mir.Function
+  lower f = lowered (passes f) (lower_function core f)
+
+  abbrev lower_closure : List Closure → Ty × Code.Function → Result (List Definition)
+  lower_closure known (τ, f) = do
+    code ← lower f
+    own ←
+        unwrap "not a closure" (find (λ (other : Closure). has_head (of_closure other.id) τ) known)
+    pure (
+        flat_map
+          (λ trait.
+            impl_by own.id trait code.generics [ term_index core f.table f.result ] [ code ])
+          own.traits)
+
+  -- An `async fn` only builds a frame, whose type has the function's id.
+  abbrev lower_own : Elaborated → Result (List Definition)
+  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower f) ]
+  lower_own (asynchronous body) = do
+    machine ← lowered (is_well_formed_coroutine core body) (lower_coroutine core body)
+    let implement = λ (trait : String). impl_by owner.id (lang items trait) machine.poll.generics
+    let output = term_index core body.function.table body.function.result
+    pure (
+        [ of_type owner.id machine.frame, of_code owner.id machine.create ]
+        ++ implement "future" [ output ] [ machine.poll, machine.finish ]
+        ++ implement "drop" [] (filter_map (λ drop. drop) [ machine.drop ]))
+
+  abbrev lower_all : Bodies → Result (List Definition)
+  lower_all bodies = do
+    own ← lower_own bodies.own
+    pure (own ++ (← try_flat_map bodies.closures (lower_closure bodies.env.closures)))
+
+  abbrev promoted_statics : TypedFunction → Result (List Definition)
+  promoted_statics tree = do
+    locals ← try_flat_map tree.promoted (promoted_locals env owner.id)
+    pure (
+        map of_static (filter_map (promoted_static env owner.id) tree.promoted)
+        ++ map (λ it. of_thread_local it.0 it.1) locals)
+
+  abbrev define_static : Result (List Definition)
+  define_static = do
+    tree ← type_body env owner.id
+    pure (of_static (← static_of env owner.id owner.id tree.body) ∷ (← promoted_statics tree))
+
+  abbrev define_function : Result (List Definition)
+  define_function = do
+    tree ← type_body env owner.id
+    bodies ← elaborate env owner (some tree)
+    pure ((← lower_all bodies) ++ (← promoted_statics tree))
+
+  -- A method that an impl leaves out is its trait's.
+  abbrev define_impl : Bound → Result (List Definition)
+  define_impl bound = do
+    let trait = (trait_of items bound).id
+    let wanted = table_parts items bound
+    (found, table) ←
+        starting_from (empty_table items owner.id)
+          (try_map (wanted ++ parts bound ++ [ bound ]) (entry env owner.id))
+    let terms = map (term_index core table) found
+    let function_for : Item → Id × List ℕ = λ method. elim (member items owner.id method.name) [
+      | some own ↦ (own.id, count_from 0 (length table.parameters))
+      | none ↦ (method.id, skip (length wanted) terms)
+    ]
+    pure
+        [ of_impl owner.id (record {
+          trait = trait;
+          generics = erase_table core table;
+          parts = take (length wanted) terms;
+          constants = [];
+          methods = map function_for (methods items trait);
+        }) ]
+
+  -- As in `#[repr(u32)]`. Fields are always in their written order, as `repr(C)` asks.
+  abbrev repr_of : List Variant → Mir.Repr
+  repr_of variants =
+      let is_asked = λ (name : String).
+        any (λ (it : Text × Text). spells "repr" it.0 && spells name it.1) owner.attributes in
+      let tag : Mir.Ty = elim (find (λ it. is_asked it.0) primitive_types) [
+        | some (_, leaf (of_scalar it)) ↦ on_target x86_64 it
+        | _ ↦ Mir.unit
+      ] in
+      let is_never_zero = any (λ (it : Text × Text). spells "never_zero" it.0) owner.attributes in
+      let plain = record Mir.default_repr {
+        align = largest_alignment owner.attributes;
+        valid = if is_never_zero then some (1, 0xFFFFFFFFFFFFFFFF) else none;
+      } in
+      elim tag [
+        | Mir.int it ↦ record plain {
+          tag = some it;
+          discriminants =
+              map (λ (own : Variant). from_bits it (own.discriminant % 2 ^ width it)) variants;
+        }
+        | _ ↦ plain
+      ]
+
+  abbrev define_plain_type : List Variant → Result (List Definition)
+  define_plain_type variants = do
+    (fields, table) ←
+        starting_from (empty_table items owner.id) (
+          try_map variants λ variant. try_map variant.fields λ field. entry env owner.id field.type)
+    pure
+        [ of_type owner.id (record {
+          generics = erase_table core table;
+          variants = map (map (erase core table)) fields;
+          repr = repr_of variants;
+          hides_niche = false;
+        }) ]
+
+  abbrev define_in : Result (List Definition)
+  define_in = elim owner.kind [
+    | a_data_type _ variants ↦
+        if is_empty owner.generics.parameters
+        then define_plain_type variants
+        else pure
+            [ data_type owner.id (repr_of variants)
+                (map (λ variant. length variant.fields) variants) (is_lang "unsafe_cell" owner) ]
+    | an_impl impl ↦
+        try_flat_map (filter (has_table items) (filter_map (λ bound. bound) [ impl.implements ]))
+          define_impl
+    | a_function f ↦ elim f.body [
+      | missing ↦
+          let name = unwrap_or (attribute owner "intrinsic") [] in
+          if spells "uninit" name then pure [ of_code owner.id uninitialized ] else pure []
+      | derived ↦ elaborate env owner none >>= lower_all
+      | written _ ↦ define_function
+    ]
+    | a_constant _ none ↦ pure []
+    | a_constant _ _ ↦ define_function
+    | a_static τ none ↦ do
+      (type, table) ← starting_from (empty_table items owner.id) (entry env owner.id τ)
+      let terms = (erase_table core table).terms
+      pure [ of_thread_local owner.id (record { terms = terms; type = erase core table type }) ]
+    | a_static _ _ ↦ define_static
+    | _ ↦ pure []
+  ]
+
+abbrev with_body :
+    (looks_for_rivals is_known_valid : Bool) → Items → Item → Result (List Definition)
+with_body looks_for_rivals is_known_valid outer owner = do
+  (items, inner) ← add_body outer owner
+  try_flat_map (owner ∷ inner) λ it. do
+    env ← param_env items it.generics
+    define_in (record env { looks_for_rivals = looks_for_rivals; is_known_valid = is_known_valid })
+        it
+
+abbrev pub translate : Items → Item → Result (List Definition)
+translate = with_body false true
+
+-- This is `translate` with the checks that only refuse. Core relies on its assumptions winning.
+abbrev pub define : Items → Item → Result (List Definition)
+define items owner = do
+  check_item items owner
+  when (is_constant owner && has_written_body owner) (check_constant items fuel [] owner)
+  with_body (0 < owner.crate) false items owner

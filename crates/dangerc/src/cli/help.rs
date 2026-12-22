@@ -1,0 +1,330 @@
+//! Short, command-specific help. These pages also work without Cargo, a
+//! manifest, a cache directory, or access to the build host.
+
+const OVERVIEW: &str = "Compile Rust, Go and Rattle programs and check concurrent Danger models.
+
+Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
+
+Start here
+  new        Create a Cargo project, a Rattle program (--rattle), or a .dg model (--model)
+  demo       See two workers lose an update, with the failing schedule
+  example    Browse bundled models or save one to edit
+  doctor     Inspect the project and its compiler setup
+  toolchain  Install or inspect the prebuilt Rattle + LLVM toolchain
+
+Work on a project
+  build, b   Compile a Cargo or Go project, or a .rs, .go, .rt or .dg file
+  run, r     Build and run a program, passing arguments after --
+  check, c   Type-check Rust or model-check Go and .dg concurrency
+  test, t    Run Rust/Go tests or compare model results with expect lines
+  emit       Write the Rust or Go (--go) generated from a .dg model
+  cargo      Pass commands and options directly to Cargo
+
+More tools
+  fmt, clippy, doc, tree, add, clean and other common Cargo commands
+  completions  Generate tab completion for your shell
+
+Try it
+  danger demo
+  danger build --release
+  danger check main.go
+  danger example counter -o counter.dg
+  danger check counter.dg --variant racy
+
+Use danger help <COMMAND> for options or danger help backends for setup.
+Use danger --version to see the installed version and platform.";
+
+const BUILD: &str = "Compile a project or a single file.
+
+Usage: danger build [PATH] [OPTIONS]
+
+PATH defaults to the current project. Pass a directory, Cargo.toml,
+or a .rs, .rt or .dg file. Cargo builds keep the usual target directory.
+Single-file builds print the path of the artifact. A .rs file builds
+on its own. A standalone lib.rs or --lib builds a Rust library (.rlib).
+Pass the project directory to include Cargo dependencies. A Rattle
+directory uses src/main.rt first, then src/lib.rt. Use --lib to select
+the library. Rattle library builds check the crate without linking.
+
+Backends  --backend NAME
+  rustc       Local Rust compiler (default for Cargo, .rs and .dg)
+  go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
+  rattle      Rattle native code for Linux or Apple Silicon (default for .rt)
+  rattle-o3   Optimized Rattle code (default for .rt --release)
+  llvm        Rattle MIR through LLVM for x86-64 or ARM64 Linux
+
+Cargo uses rustc even when a target starts in a .dg file. If Cargo.toml
+declares [package.metadata.danger.rattle], choose rattle, rattle-o3 or
+llvm to use the port's features and local dependencies.
+
+Common options
+  -r, --release              Enable release settings
+  -o, --output PATH          Set the output file for a Danger build
+  -v, --verbose              Show build stages and timings
+      --edition YEAR         Set the Rust edition of a .rs file (default 2021)
+      --variant NAME         Select a .dg variant (repeatable)
+      --target-cpu CPU       Select a CPU for rustc or LLVM
+
+Cargo projects
+  -p, --package NAME         Select a workspace member
+      --bin NAME             Build one executable
+      --lib                  Build the library
+  -F, --features LIST        Enable package features
+      --no-default-features  Disable default features
+      --all-features         Enable all package features
+      --locked               Require an up-to-date Cargo.lock
+      --offline              Keep Cargo offline
+      --frozen               Combine --locked and --offline
+      --manifest-path PATH   Choose a Cargo.toml
+  Ordinary Rust builds support all cargo build options, including
+  --workspace, --locked, --offline, --target TRIPLE and --target-dir DIR.
+  Run danger cargo build --help for all options in your Cargo version.
+  --offline controls Cargo. Rattle still uses the configured build host.
+
+Rattle and LLVM
+      --rattle-deps          Include local libraries listed in BUILD.bazel
+      --target ARCH          x86_64 or aarch64 (Rattle or LLVM)
+      --verdict              Require a safety verdict (--lib checks crates)
+      --trust-deps           With --verdict, allow unproved dependencies
+      --unproved             Explicitly skip the safety proof
+  Local Rattle builds default to the host architecture. AArch64 needs a
+  target-aware Rattle compiler and supports --unproved builds only.
+  Standalone x86-64 release builds with these backends request proofs
+  by default. Cargo needs --verdict. If any dependency is trusted, the
+  root crate must prove but the executable has no whole-program verdict.
+  See danger help backends for setup.
+
+Examples
+  danger +stable build --release --locked -p server
+  danger build tool.rs -o bin/tool
+  danger build src/main.rt --backend rattle
+  danger build --backend llvm --target aarch64 --release";
+
+const RUN: &str = "Build and run a program.
+
+Usage: danger run [PATH] [OPTIONS] [-- PROGRAM_ARGS...]
+
+In a Cargo project, use the same flags as cargo run. PATH can also be a
+.rs, .dg or .rt file or a Rattle directory containing src/main.rt.
+The first program argument starts the argument list, as with Cargo.
+Use -- before flags or paths that look like source files or projects.
+
+  -r, --release          Enable release settings
+      --bin NAME         Select a Cargo executable
+  -p, --package NAME     Select a workspace member
+      --variant NAME     Select a Danger variant
+      --backend NAME     rustc, rattle, rattle-o3 or llvm
+      --target ARCH      x86_64 or aarch64 for Rattle or LLVM
+      --rattle-deps      Include local libraries listed in BUILD.bazel
+      --on-host          Run on the configured Rattle build host without
+                         downloading. Uses a temporary directory, no stdin.
+
+  danger run --bin server serve --port 8080
+  danger run hello.rs -- Alice
+  danger run counter.dg --release
+  danger run src/main.rt --on-host
+
+See danger help build for build options. Rattle and LLVM produce Linux
+executables. See danger help backends for running on another platform.";
+
+const CHECK: &str = "Type-check Rust or explore the schedules of a concurrent program.
+
+Usage: danger check [PATH] [OPTIONS] [-- EXPLORER_OPTIONS...]
+
+  Rust          Run cargo check or type-check a standalone .rs file
+  Go            Exhaustively check goroutines, channels, mutexes, WaitGroups & races
+  Danger .dg    Explore one model locally, including its invariants
+  Rattle .rt    Explore a program or type-check a library with Rattle
+  Mixed Cargo   Explore the default case of every .dg model in src/
+                Cargo-only options such as --locked select cargo check.
+  Mixed Go      Check both .dg models and Go concurrency (use --go for Go only)
+
+Model options
+  --cargo           Force cargo check, even in a mixed project
+  --go              Force Go checking, even in a mixed project
+  --lib             Type-check a library (automatic for lib.rs and lib.rt)
+  --edition YEAR    Rust edition of a standalone .rs file (default 2021)
+  --variant NAME    Enable a declared variant (repeatable)
+  --model NAME      Choose a named set of .dg model parameters
+  --prove           Require Z3 induction for each selected .dg invariant
+                    before exploration. Unsupported cases fail the check.
+  --spec NAME       Check a .dg specification on its own
+  --module PATH     Select one model by path or unique short name
+  --rattle-deps     Include local libraries listed in BUILD.bazel
+  --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
+  --fine            Explore smaller steps
+  --max-states N    Optional state limit. By default explore until the search finishes.
+  --no-liveness     Skip liveness checks for a model
+  --json            Emit one result for a model, Cargo or standalone type check
+  -v, --verbose     Show compiler timings
+
+Examples
+  danger check --workspace --all-targets --json
+  danger check lib.rs --json
+  danger check --explorer mir --bin server --max-states 50000
+  danger check counter.dg --variant racy
+  danger check src/main.rt -- --preemptions 2
+  danger check --module work_queue --spec WorkAccounting
+  danger check --module queue --explorer local
+
+Without a configured Rattle host, each Cargo model runs locally in
+isolation. Cargo targets, features and in-crate checks require MIR.
+A unique --variant, --spec or --model selects its module automatically.
+
+Use danger check --message-format=json for Cargo’s message stream.
+A Rust type check alone gives no concurrency verdict. Use danger test
+to compare the results of several variants with their expect lines.";
+
+const TEST: &str = "Run Rust tests or check the expected results of a model.
+
+Usage: danger test [PATH] [OPTIONS] [-- TEST_OPTIONS...]
+
+In mixed projects, Rust filters and Cargo-only flags select cargo test.
+Use --module to request a specific model. A standalone .rs file
+uses rustc --test. A .dg test checks every expect line. Finding a declared
+violation counts as a successful test. Use danger check for its trace.
+
+Model options
+  --cargo           Force cargo test, even in a mixed project
+  --go              Force `go test` (with `.dg` overlay), even in a mixed project
+  --list            Show expected verdicts and replay commands without
+                    compiling or contacting a build host
+  --quick           Skip expectations marked #[slow]
+  --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
+  --module PATH     Select a model in a Cargo project
+  --fine            Use smaller steps in MIR. Local tests run both modes.
+  --max-states N    Optional per-search state limit. No limit by default.
+  --no-liveness     Skip liveness checks for a model
+  --json            Emit one JSON object with all results and counts
+  -v, --verbose     Show compiler and test timings
+
+  danger test --workspace
+  danger test my_test -- --nocapture
+  danger test -- --list         List Rust tests
+  danger test counter.dg --list --json
+  danger test counter.dg
+  danger test --module work_queue
+  danger test --explorer local  Check self-contained .dg modules in src/";
+
+const BACKENDS: &str = "Choose a compiler with danger build --backend NAME.
+
+  rustc       Installed Cargo and rustc. Works on the host platform.
+  go          Installed Go toolchain. Supports `go build -overlay` and GOOS/GOARCH.
+  rattle      Native builds for Linux or Apple Silicon.
+  rattle-o3   Rattle native builds with -O3.
+  llvm        Rattle MIR through mir-llvm for x86-64 or ARM64 Linux.
+
+The standard installer includes the CLI, checker runtime and examples.
+Cargo uses your Rust toolchain. The local .dg checker needs no Rattle.
+
+Rattle defaults to the local architecture or x86_64 for a remote host.
+AArch64 needs a Rattle compiler with --target support. On macOS it emits
+an Apple Silicon executable. On Linux it emits a Linux ARM64 executable.
+Use --unproved for AArch64. Rattle proofs currently require x86_64.
+
+Rattle setup (choose one)
+  Prebuilt Danger Rattle + LLVM toolchain (macOS ARM64 or Linux x86-64)
+    danger toolchain install
+  Built checkout on Linux
+    export RATTLE_SOURCES=/path/to/rattle
+    export RATTLE=\"$RATTLE_SOURCES/build/rattle\"
+  Prebuilt Danger toolchain with bin/rattle
+    export DANGER_TOOLCHAIN=/path/to/toolchain
+  Configured Linux host
+    export DANGER_BUILD_HOST='ssh HOST bash -s'
+
+Only use a host you trust. Builds send sources and, for Cargo, prepared
+dependencies. The shell reads a script on stdin. Diagnostic output belongs
+on stderr. A build host does not automatically run your executable.
+For a remote Rattle build, use danger run --on-host to run it there.
+To run a Linux binary locally with a wrapper, set DANGER_RUNNER to the
+wrapper executable. It receives the binary path and program arguments.
+
+A .rt file or a directory with src/main.rt or src/lib.rt selects Rattle.
+When both are present, --lib selects src/lib.rt. Cargo.toml takes priority
+in the same directory. Select a .rt file explicitly to use Rattle there.
+With --rattle-deps, Danger also sends referenced sources of local
+libraries declared in BUILD.bazel. It reads literal Rattle rules under
+MODULE.bazel without running Bazel. Use Bazel for dynamic targets or
+multi-crate proofs. Release x86-64 builds need explicit --unproved here.
+
+Ordinary Cargo projects use rustc. The Rattle backends support a subset
+of Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
+For .dg through MIR or mixed Cargo builds, use the Danger fork.
+LLVM also needs mir-llvm, clang and lld. Proofs require a matching kit.
+
+Use danger doctor for local paths or danger doctor --probe to contact
+the configured host without sending project files. See danger help build
+for proof flags.";
+
+pub(super) fn page(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "" | "help" => OVERVIEW,
+        "new" => "Create a Rust or Rattle project, or add a standalone .dg model.
+
+Usage: danger new [OPTIONS] PATH
+
+  --rattle        Use Rattle instead of Cargo
+  --model [NAME]  Create a standalone .dg concurrency model (default: handoff)
+  --lib           Create a library (src/lib.rs or src/lib.rt)
+  --bin           Create an application (src/main.rs or src/main.rt, default)
+
+Rust projects accept all cargo new options. Use danger init for an
+existing directory. See danger help backends for Rattle setup.
+
+  danger new my-app
+  danger new --lib my-library
+  danger new --rattle my-worker
+  danger new --rattle --lib my-library
+  danger new --model handoff",
+        "init" => "Start a project or add a concurrency model in an existing directory.
+
+Usage: danger init [OPTIONS] [PATH]
+
+The default is cargo init in the current directory. Add --rattle to
+create src/main.rt or --rattle --lib to create src/lib.rt. Add --model
+[NAME] inside any Cargo project to create a self-contained src/NAME.dg
+model that runs locally without Rattle. Danger keeps existing files intact.
+
+  danger init --lib
+  danger init --rattle
+  danger init --model handoff",
+        "cargo" => "Pass arguments directly to your installed Cargo.
+
+Usage: danger cargo <COMMAND> [OPTIONS]
+
+Use Cargo plugins, aliases and workspace commands with their usual
+arguments. This form skips model discovery and Danger option parsing.
+
+  danger cargo build --help
+  danger cargo test --workspace -- --ignored
+  danger +nightly cargo rustc -- --emit=mir
+
+Common Cargo commands also work directly, including add, bench,
+clean, clippy, doc, fetch, fix, fmt, init, metadata, new, remove,
+rustc, tree and update. Use danger help build for compiler selection.",
+        "build" => BUILD,
+        "run" => RUN,
+        "check" => CHECK,
+        "test" => TEST,
+        "backends" => BACKENDS,
+        "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
+        "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
+        "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks the runtime and tools for the current project. Rattle projects\nrequire Rattle. For Cargo, use --backend rattle to require that compiler\nor --backend rustc for Rust. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
+        "emit" => "Write the native Rust or Go (--go) program and model checker.\n\nUsage: danger emit FILE.dg [--go] [--model NAME] [--variant NAME] [-o PATH]\n\nPrints the generated crate directory (Rust) or .go file path (--go).\nDANGER_TARGET_DIR selects the cache root.\n\n  danger emit counter.dg\n  danger emit --go handoff.dg",
+        "completions" => r#"Print a shell completion script. This command leaves your profile unchanged.
+
+Usage: danger completions <bash|zsh|fish|powershell>
+
+Enable for the current shell
+  Bash          source <(danger completions bash)
+  Zsh           autoload -Uz compinit && compinit
+                source <(danger completions zsh)
+  Fish          danger completions fish | source
+  PowerShell    danger completions powershell | Out-String | Invoke-Expression
+
+Homebrew installs Bash, Zsh and Fish completions with the formula."#,
+        "version" => "Usage: danger --version\n\nPrint the installed release and platform.",
+        _ => return None,
+    })
+}

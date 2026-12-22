@@ -1,0 +1,387 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The table of parts that the pass works from, and what it checks of a body.
+--
+-- These follow the code step by step. `Proofs` shows that together they give `IsPromotion`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Options use any, bind, is_some, only_if, repeat
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Statement, Ty, TypeDefinition, TypeId, assign, constant, copy,
+    default_repr, deref, element_of, field_of, further, generic, load, store, u32, usize,
+    variant_at, with_storage
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Promote.Parts use NewLocals, blank_value, field_type
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub PartId : Type 0
+PartId = ℕ
+
+-- A part's local is `locals + id`. A root is its own parent, and has its pointer for an index.
+pub record Plan : Type 0 where
+  pub locals : ℕ  -- how many there were before
+  pub size : ℕ
+  pub root : (pointer : Local) → Option PartId
+  pub type : PartId → Ty
+  pub cover : PartId → Option Ty  -- the `maybe_uninit` of it that its storage is written as
+  pub has_variants : PartId → Bool  -- whether `variant_at` may read it
+  pub is_array : PartId → Bool
+  pub is_blank : PartId → Bool  -- whether fresh storage holds a value of its type
+  pub parent : PartId → PartId
+  pub variant : PartId → ℕ
+  pub index : PartId → ℕ
+  pub variants : PartId → ℕ  -- none unless it is split
+  pub first_field : PartId → (variant : ℕ) → PartId
+  pub fields : PartId → (variant : ℕ) → ℕ
+  pub is_viewed : PartId → Bool  -- whether one local holds it all, though it is split
+  pub is_seen : PartId → Bool  -- whether it is read out of such a local
+  pub needs_bytes : PartId → Bool
+  pub stays : PartId → Bool  -- whether it is an array that stays in the storage
+  pub holds : PartId → Bool  -- whether it or a part of it stays
+
+-- What is fixed before parts are split for fresh storage.
+pub record Head : Type 0 where
+  pub type : Ty
+  pub cover : Option Ty
+  pub has_variants : Bool
+  pub is_array : Bool
+  pub is_blank : Bool
+  pub parent : PartId
+  pub variant : ℕ
+  pub index : ℕ
+  pub stays : Bool
+
+pub data Use : Type 0 where
+  loads reads_variant : (target : Local) → PartId → Use
+  stores : PartId → Operand → Use
+  clears begins : PartId → Use
+
+-- The variants that parts are known to have.
+abbrev pub Tests : Type 0
+Tests = PartId → (variant : ℕ) → Bool
+
+abbrev pub with_test : Option (PartId × ℕ) → Tests → Tests
+with_test none tests = tests
+with_test (some it) tests = λ id variant. tests id variant || eqb it.0 id && eqb it.1 variant
+
+abbrev pub HasTag : Declarations → Concrete → Type 0
+HasTag declarations ty = holds_of (shape_of declarations ty) (λ shape. ltb 0 shape.tag.size) ≡ true
+
+abbrev pub IsNamed : Context → Ty → TypeDefinition → Type 0
+IsNamed context ty definition =
+    (id : TypeId) × (arguments : GenericArgs) × (concrete context ty
+      ≡ some (instance_of id arguments))
+    × (context.declarations.types id ≡ some definition)
+
+-- An array counts as a struct with a field for each element. Only their number is read from this.
+abbrev pub as_struct : (count : ℕ) → TypeDefinition
+as_struct count = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ repeat count Ty.unit ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev pub IsArray : Context → Ty → (count : ℕ) → Type 0
+IsArray context ty count =
+    (element : Concrete) × (concrete context ty ≡ some (array_of element count))
+
+abbrev pub IsDefinedAs : Context → Ty → TypeDefinition → Type 0
+IsDefinedAs context ty definition =
+    IsNamed context ty definition
+    ⊎ ((count : ℕ) × IsArray context ty count × (definition ≡ as_struct count))
+
+abbrev pub IsEnum : Context → Ty → Type 0
+IsEnum context ty =
+    (definition : TypeDefinition) × IsDefinedAs context ty definition
+    × (1 < length definition.variants)
+    × (length definition.variants ≤ 2 ^ 32)
+    × ((own : Concrete) → concrete context ty ≡ some own → HasTag context.declarations own)
+
+abbrev pub Covers : Context → (outer inner : Ty) → Type 0
+Covers context outer inner =
+    (is_some (type_layout context outer) ≡ true)
+    × ((own : Concrete)
+        → concrete context inner ≡ some own
+        → concrete context outer ≡ some (maybe_uninit_of own))
+
+pub record NeedsBytes (context : Context) (ty : Ty) : Type 0 where
+  pub faults : (own : Concrete) (value : Value)
+      → concrete context ty ≡ some own
+      → blank_value context.declarations own ≡ some value
+      → ⊥
+
+abbrev pub has_only_fields : Place → Bool
+has_only_fields (deref _ _) = true
+has_only_fields (field_of place _ _) = has_only_fields place
+has_only_fields _ = false
+
+-- It is a constant of a composite type, as the uninitialized one is.
+abbrev pub is_composite : Operand → Bool
+is_composite (constant (generic _) _) = true
+is_composite _ = false
+
+abbrev pub known_count : Operand → Option ℕ
+known_count (constant usize count) = some count
+known_count _ = none
+
+mod _ (plan : Plan) where
+  abbrev pub field : (variant index : ℕ) → PartId → Option PartId
+  field variant index id =
+      only_if (ltb variant (plan.variants id) && ltb index (plan.fields id variant))
+        (plan.first_field id variant + index)
+
+  -- The variants whose fields have locals of their own.
+  abbrev pub pieces : PartId → ℕ
+  pieces id = cond (plan.is_viewed id) 0 (plan.variants id)
+
+  abbrev pub is_element : PartId → Bool
+  is_element id =
+      ltb (plan.parent id) id
+      && plan.is_array (plan.parent id)
+      && eqb (plan.variants (plan.parent id)) 1
+
+  -- The element that is a known number of elements past this one.
+  abbrev pub sibling : PartId → (more : ℕ) → Option PartId
+  sibling id more =
+      cond (is_element id && ltb (plan.index id + more) (2 ^ 32))
+        (field 0 (plan.index id + more) (plan.parent id)) none
+
+  abbrev pub further_on : (count : Operand) → PartId → Option PartId
+  further_on count id = bind (known_count count) (sibling id)
+
+  abbrev pub part_at : Place → Option PartId
+  part_at (deref (copy pointer) _) = plan.root pointer
+  part_at (field_of place variant index) = bind (part_at place) (field variant index)
+  part_at (further place count) = bind (part_at place) (further_on count)
+  part_at _ = none
+
+  abbrev pub moved : PartId → Option PartId
+  moved id = cond (plan.stays id) none (some id)
+
+  -- The part at the place, if locals hold it.
+  abbrev pub moved_at : Place → Option PartId
+  moved_at place = bind (part_at place) moved
+
+  abbrev pub is_kept : Operand → Bool
+  is_kept (copy local) = ltb local plan.locals && not (is_some (plan.root local))
+  is_kept (constant _ _) = true
+
+  abbrev pub field_within : (variant index : ℕ) → PartId → Option PartId
+  field_within variant index id = cond (plan.stays id) (some id) (field variant index id)
+
+  abbrev pub element_within : (index : Operand) → PartId → Option PartId
+  element_within index id = cond (plan.stays id && is_kept index) (some id) none
+
+  -- The part at the place, or the array that stays around it.
+  abbrev pub staying_at : Place → Option PartId
+  staying_at (deref (copy pointer) _) = plan.root pointer
+  staying_at (field_of place variant index) = bind (staying_at place) (field_within variant index)
+  staying_at (element_of place index) = bind (staying_at place) (element_within index)
+  staying_at _ = none
+
+  abbrev pub is_cleared : Operand → PartId → Bool
+  is_cleared source id = is_composite source && is_some (plan.cover id)
+
+  abbrev pub written : Operand → PartId → Use
+  written source id = cond (is_cleared source id) (clears id) (stores id source)
+
+  abbrev pub use_in : Statement → Option Use
+  use_in (assign target (load place)) = bind (moved_at place) λ id. some (loads target id)
+  use_in (assign target (variant_at place)) =
+      bind (moved_at place) λ id. some (reads_variant target id)
+  use_in (store place source) = bind (moved_at place) λ id. some (written source id)
+  use_in (with_storage pointer _ _) = bind (plan.root pointer) λ id. some (begins id)
+  use_in _ = none
+
+  abbrev pub IsRootType : Local → Ty → Type 0
+  IsRootType pointer ty = (id : PartId) → plan.root pointer ≡ some id → ty ≡ plan.type id
+
+  abbrev pub StartsAtRoot : Place → Type 0
+  StartsAtRoot (deref (copy pointer) ty) = IsRootType pointer ty
+  StartsAtRoot (field_of place _ _) = StartsAtRoot place
+  StartsAtRoot (further place _) = StartsAtRoot place
+  StartsAtRoot (element_of place _) = StartsAtRoot place
+  StartsAtRoot _ = Unit
+
+  abbrev pub Reads : Place → Type 0
+  Reads place =
+      StartsAtRoot place
+      × ((id : PartId)
+          → moved_at place ≡ some id
+          → plan.is_seen id ≡ true
+          → has_only_fields place ≡ true)
+
+  abbrev pub Writes : Place → Operand → PartId → (is_cleared : Bool) → Type 0
+  Writes place _ _ false = StartsAtRoot place
+  Writes place source id true =
+      (pointer : Local) × (ty : Ty) × (place ≡ deref (copy pointer) ty)
+      × (source ≡ constant ty 0)
+      × (plan.cover id ≡ some ty)
+
+  -- It names promoted storage only at the storage's own type, but to begin or clear it.
+  abbrev pub NamesRoots : Statement → Type 0
+  NamesRoots (assign _ (load place)) = Reads place
+  NamesRoots (assign _ (variant_at place)) = Reads place
+  NamesRoots (store place source) =
+      (id : PartId) → moved_at place ≡ some id → Writes place source id (is_cleared source id)
+  NamesRoots (with_storage pointer ty _) =
+      (id : PartId) → plan.root pointer ≡ some id → (ty ≡ plan.type id) ⊎ (plan.cover id ≡ some ty)
+  NamesRoots _ = Unit
+
+  pub data Under (outer : PartId) : PartId → Type 0 where
+    itself : (inner : PartId) → inner ≡ outer → Under outer inner
+    by_parent : (inner : PartId)
+        → plan.parent inner < inner
+        → Under outer (plan.parent inner)
+        → Under outer inner
+
+  -- The part is in promoted storage and in no enum, so it can be loaded from fresh storage.
+  pub data IsFresh : PartId → Type 0 where
+    fresh_root :
+        (id : PartId) → id ≤ plan.parent id → plan.root (plan.index id) ≡ some id → IsFresh id
+    fresh_field : (id : PartId)
+        → plan.parent id < id
+        → plan.variants (plan.parent id) ≡ 1
+        → IsFresh (plan.parent id)
+        → IsFresh id
+
+  abbrev pub head_of : PartId → Head
+  head_of id = record {
+    type = plan.type id;
+    cover = plan.cover id;
+    has_variants = plan.has_variants id;
+    is_array = plan.is_array id;
+    is_blank = plan.is_blank id;
+    parent = plan.parent id;
+    variant = plan.variant id;
+    index = plan.index id;
+    stays = plan.stays id;
+  }
+
+  -- What stays is an array with no local, and only structs hold it, which are marked.
+  abbrev pub IsOrderly : PartId → Type 0
+  IsOrderly id =
+      (plan.stays id ≡ true
+        → (plan.is_array id ≡ true)
+          × (plan.variants id ≡ 0)
+          × (plan.is_viewed id ≡ false)
+          × (plan.holds id ≡ true))
+      × (plan.holds id ≡ true → plan.variants id ≤ 1)
+      × (plan.parent id < id → plan.holds id ≡ true → plan.holds (plan.parent id) ≡ true)
+
+  -- A split enum's local holds its variant.
+  abbrev pub local_type : PartId → Ty
+  local_type id = cond (eqb (pieces id) 0) (plan.type id) (Ty.int u32)
+
+  abbrev pub RootIsRight : Local → Type 0
+  RootIsRight pointer =
+      (id : PartId)
+      → plan.root pointer ≡ some id
+      → (id < plan.size) × (plan.parent id ≡ id) × (plan.index id ≡ pointer)
+
+  mod _ (context : Context) where
+    abbrev pub FieldIsRight : PartId → (variant index : ℕ) → Type 0
+    FieldIsRight id variant index =
+        let own = plan.first_field id variant + index in
+        (id < own)
+        × (own < plan.size)
+        × (plan.parent own ≡ id)
+        × (plan.variant own ≡ variant)
+        × (plan.index own ≡ index)
+        × ((whole inner : Concrete)
+            → concrete context (plan.type id) ≡ some whole
+            → field_type context.declarations whole variant index ≡ some inner
+            → concrete context (plan.type own) ≡ some inner)
+
+    abbrev pub VariantIsRight : PartId → (variant : ℕ) → Type 0
+    VariantIsRight id variant =
+        (definition : TypeDefinition) × IsDefinedAs context (plan.type id) definition
+        × (plan.fields id variant ≡ length (get_or definition.variants variant []))
+        × ((index : ℕ) → index < plan.fields id variant → FieldIsRight id variant index)
+
+    pub record SplitIsRight (id : PartId) : Type 0 where
+      pub definition : TypeDefinition
+      pub is_defined : IsDefinedAs context (plan.type id) definition
+      pub is_plain : definition.repr.valid ≡ none
+      pub count : plan.variants id ≡ length definition.variants
+      pub has_tag : 1 < plan.variants id → IsEnum context (plan.type id)
+      pub each : (variant : ℕ) → variant < plan.variants id → VariantIsRight id variant
+
+    abbrev pub PartIsRight : PartId → Type 0
+    PartIsRight id =
+        (is_some (type_layout context (plan.type id)) ≡ true)
+        × (0 < plan.variants id → SplitIsRight id)
+        × (plan.has_variants id ≡ true → IsEnum context (plan.type id))
+        × ((ty : Ty) → plan.cover id ≡ some ty → Covers context ty (plan.type id))
+        × (plan.is_array id ≡ true → (count : ℕ) × IsArray context (plan.type id) count)
+
+-- The new plan has the old one's parts, though it may split them otherwise.
+abbrev pub Extends : (old new : Plan) → Type 0
+Extends old new =
+    (old.size ≤ new.size) × ((id : PartId) → id < old.size → head_of new id ≡ head_of old id)
+
+-- The new plan promotes no other storage, and the parts before `first` keep their variants.
+pub record Refines (old new : Plan) (first : PartId) : Type 0 where
+  pub locals : new.locals ≡ old.locals
+  pub roots :
+      (pointer : Local) (id : PartId) → new.root pointer ≡ some id → old.root pointer ≡ some id
+  pub parts : Extends old new
+  pub variants : (id : PartId) → id < first → id < old.size → new.variants id ≡ old.variants id
+
+-- The plan describes the types truly, and the new function has a local for each part.
+pub record IsReady (plan : Plan) (frame : NewLocals) : Type 0 where
+  pub parts : (id : PartId) → id < plan.size → PartIsRight plan frame.context id
+  pub roots : (pointer : Local) → RootIsRight plan pointer
+  pub locals : (id : PartId)
+      → id < plan.size
+      → get_elem? frame.types (plan.locals + id) ≡ some (local_type plan id)
+  pub scratch : frame.scratch ≡ plan.locals + plan.size
+  pub solid : (id : PartId)
+      → id < plan.size
+      → plan.needs_bytes id ≡ true
+      → NeedsBytes frame.context (plan.type id)
+  pub orderly : (id : PartId) → id < plan.size → IsOrderly plan id
+
+-- The part's storage is in scope, and each enum on the way is known to have the right variant.
+pub data IsReachable (plan : Plan) (scope : List Local) (tests : Tests) : PartId → Type 0 where
+  in_scope : (id : PartId)
+      → id ≤ plan.parent id
+      → any (eqb (plan.index id)) scope ≡ true
+      → IsReachable plan scope tests id
+  in_parent : (id : PartId)
+      → plan.parent id < id
+      → plan.is_viewed (plan.parent id) ≡ false
+      → (1 < plan.variants (plan.parent id) → tests (plan.parent id) (plan.variant id) ≡ true)
+      → IsReachable plan scope tests (plan.parent id)
+      → IsReachable plan scope tests id
+
+-- The same of a part that one local holds, or of a part of it.
+pub data IsSeen (plan : Plan) (scope : List Local) (tests : Tests) : PartId → Type 0 where
+  seen_whole : (id : PartId)
+      → plan.is_viewed id ≡ true
+      → IsReachable plan scope tests id
+      → IsSeen plan scope tests id
+  seen_inside : (id : PartId)
+      → plan.is_viewed id ≡ false
+      → plan.parent id < id
+      → (1 < plan.variants (plan.parent id) → tests (plan.parent id) (plan.variant id) ≡ true)
+      → IsSeen plan scope tests (plan.parent id)
+      → IsSeen plan scope tests id
+
+abbrev pub CanRead : Plan → (scope : List Local) → Tests → PartId → Type 0
+CanRead plan scope tests id =
+    (plan.is_seen id ≡ false → IsReachable plan scope tests id)
+    × (plan.is_seen id ≡ true → IsSeen plan scope tests id)

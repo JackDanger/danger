@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An `asm fn`'s parameters, as the proof of its code sees them.
+mod Shapes {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleAssembly.Body use Argument, Body, Kind, Left, Value, count_of, size_of
+from RattleLanguage.Types use Concrete
+from RattleOwnership.Builtin {𝓁} use Mut, Ref, Scalar, name_at, only_fixed
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, left_of, right_of, unlisted
+from RattleOwnership.Name {𝓁} use Name, arg_0, arg_1, args, elastic, nothing, region_of
+from RattleOwnership.References use MutValue, RefValue, decode_mut, decode_mut_slice
+from RattleOwnership.Slice {𝓁} use MutSlice, RefSlice
+from RattleRoutines.Tree use Parameter, Routine
+from RattleSwapping.Scalars {𝓁} use ty_of, value_of
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+
+pub data Shape : Type 0 where
+  value_shape shared_shape unique_shape shared_slice_shape unique_slice_shape : Kind → Shape
+
+abbrev pub kind_in : Shape → Kind
+kind_in (value_shape kind) = kind
+kind_in (shared_shape kind) = kind
+kind_in (unique_shape kind) = kind
+kind_in (shared_slice_shape kind) = kind
+kind_in (unique_slice_shape kind) = kind
+
+abbrev pub parameter_of : Shape → Parameter
+parameter_of (value_shape _) = Parameter.by_value
+parameter_of (shared_shape kind) = Parameter.reference (size_of kind) (count_of kind) false
+parameter_of (unique_shape kind) = Parameter.reference (size_of kind) (count_of kind) true
+parameter_of (shared_slice_shape kind) = Parameter.slice (size_of kind) (count_of kind) false
+parameter_of (unique_slice_shape kind) = Parameter.slice (size_of kind) (count_of kind) true
+
+abbrev pub routine_of : List Shape → Body → Routine
+routine_of shapes body = record { parameters = map parameter_of shapes; code = body.code }
+
+abbrev pub Seen : Shape → Type 0
+Seen (value_shape kind) = Value kind
+Seen (shared_shape kind) = RefValue (Value kind)
+Seen (unique_shape kind) = MutValue (Value kind)
+Seen (shared_slice_shape kind) = RefValue (List (Value kind))
+Seen (unique_slice_shape kind) = MutValue (List (Value kind))
+
+abbrev pub AllSeen : List Shape → Type 0
+AllSeen [] = Unit {0}
+AllSeen (shape ∷ rest) = Seen shape × AllSeen rest
+
+abbrev pub as_seen : (shape : Shape) → Ends → Model → Seen shape
+as_seen (value_shape kind) _ m = value_of kind m
+as_seen (shared_shape kind) _ m = record { now = value_of kind m }
+as_seen (unique_shape kind) π m = decode_mut (λ _. value_of kind) π m
+as_seen (shared_slice_shape kind) _ m = record { now = map (value_of kind) (unlisted m) }
+as_seen (unique_slice_shape kind) π m = decode_mut_slice (λ _. value_of kind) π m
+
+abbrev pub all_seen : (shapes : List Shape) → Ends → Model → AllSeen shapes
+all_seen [] _ _ = tt
+all_seen (shape ∷ rest) π m = (as_seen shape π (left_of m), all_seen rest π (right_of m))
+
+abbrev pub arguments_of : (shapes : List Shape) → AllSeen shapes → List Argument
+arguments_of [] _ = []
+arguments_of (value_shape kind ∷ rest) xs = Argument.by_value kind xs.0 ∷ arguments_of rest xs.1
+arguments_of (shared_shape kind ∷ rest) xs = Argument.shared kind xs.0.now ∷ arguments_of rest xs.1
+arguments_of (unique_shape kind ∷ rest) xs = Argument.unique kind xs.0.old ∷ arguments_of rest xs.1
+arguments_of (shared_slice_shape kind ∷ rest) xs =
+    Argument.shared_slice kind xs.0.now ∷ arguments_of rest xs.1
+arguments_of (unique_slice_shape kind ∷ rest) xs =
+    Argument.unique_slice kind xs.0.old ∷ arguments_of rest xs.1
+
+abbrev pub with_left :
+    (shapes : List Shape) (xs : AllSeen shapes) → Left (arguments_of shapes xs) → AllSeen shapes
+with_left [] _ _ = tt
+with_left (unique_shape _ ∷ rest) xs left =
+    (record xs.0 { new = left.0 }, with_left rest xs.1 left.1)
+with_left (unique_slice_shape _ ∷ rest) xs left =
+    (record xs.0 { new = left.0 }, with_left rest xs.1 left.1)
+with_left (_ ∷ rest) xs left = (xs.0, with_left rest xs.1 left)
+
+abbrev pub ForAll {ℓ} : (shapes : List Shape) → (AllSeen shapes → Type ℓ) → Type ℓ
+ForAll [] P = P tt
+ForAll (shape ∷ rest) P = (x : Seen shape) → ForAll rest λ xs. P (x, xs)
+
+pub for_these {ℓ} : (shapes : List Shape) (P : AllSeen shapes → Type ℓ)
+    → ForAll shapes P
+    → (xs : AllSeen shapes) → P xs
+for_these [] _ holds _ = holds
+for_these (_ ∷ rest) P each xs = for_these rest (λ others. P (xs.0, others)) (each xs.0) xs.1
+
+-- The type that has the shape's kind.
+abbrev pub inner_name : Shape → Name → Name
+inner_name shape given =
+    let parts = elim given as (λ _. Name) [ elastic _ _ it ↦ it | _ ↦ nothing ] in
+    elim shape [
+      | value_shape _ ↦ given
+      | shared_shape _ ↦ arg_1 parts
+      | unique_shape _ ↦ only_fixed (arg_1 parts)
+      | shared_slice_shape _ ↦ arg_1 (arg_1 parts)
+      | unique_slice_shape _ ↦ only_fixed (arg_1 (arg_1 parts))
+    ]
+
+-- The name has its own lifetime and referent, and a slice its own type.
+abbrev pub name_for : Shape → Concrete → Name → Name
+name_for shape type given =
+    let parts = elim given as (λ _. Name) [ elastic _ _ it ↦ it | _ ↦ nothing ] in
+    let T = inner_name shape given in
+    let lifetime = λ (index : ℕ). region_of (name_at parts index) in
+    elim shape [
+      | value_shape kind ↦ Scalar (ty_of kind)
+      | shared_shape _ ↦ Ref (lifetime 0) T
+      | unique_shape _ ↦ Mut (lifetime 0) T
+      | shared_slice_shape _ ↦ RefSlice type (lifetime 1) T
+      | unique_slice_shape _ ↦ MutSlice type (lifetime 1) T
+    ]
+
+abbrev pub lifetime_for : Shape → Name → Lifetime
+lifetime_for shape given =
+    let parts = elim given as (λ _. Name) [ elastic _ _ it ↦ it | _ ↦ nothing ] in
+    elim shape [
+      | value_shape _ ↦ []
+      | shared_shape _ ↦ region_of (name_at parts 0)
+      | unique_shape _ ↦ region_of (name_at parts 0)
+      | _ ↦ region_of (name_at parts 1)
+    ]
+
+abbrev pub names_for : List Shape → (types : ℕ → Concrete) → Name → Name
+names_for [] _ _ = nothing
+names_for (shape ∷ rest) types given =
+    args (name_for shape (types 0) (arg_0 given))
+      (names_for rest (λ i. types (suc i)) (arg_1 given))
+
+abbrev pub lifetimes_for : List Shape → Name → List Lifetime
+lifetimes_for [] _ = []
+lifetimes_for (shape ∷ rest) given =
+    lifetime_for shape (arg_0 given) ∷ lifetimes_for rest (arg_1 given)

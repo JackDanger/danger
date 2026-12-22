@@ -1,0 +1,276 @@
+-- ===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- What the code for an operator with two results writes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Calls use ForEach
+from Rattle.flat.specs.Internal.Data use
+    Goes, IsThere, KeepsLists, Lowers, NoVariable, Runs, word_at
+from Rattle.flat.specs.Internal.Invoking use HoldEach
+from Rattle.flat.specs.Internal.Operating use HoldsNumber, IsListed, datum
+from Rattle.flat.specs.Internal.Operating.Halves use sign_of
+from Rattle.flat.specs.Internal.Operating.Intrinsics use AreGiven, WritesIf
+from Rattle.flat.specs.Internal.Operating.Vectors use two_words
+from Rattle.flat.specs.Internal.Scalars use IsNew, IsWordOf, type_for
+from Rattle.flat.specs.Internal.Types use IsType, is_float, is_scalar
+from Rattle.flat.specs.Ready use IsFormOf
+from Rattle.flat.types use
+    data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer, data-Type as Data-Type,
+    scalars-steps-Step as Step
+from Rattle.flat_rules.specs.Reading.Known use Run
+from Rattle.flat_rules.specs.Reading.Moving use nothing
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Shape use at_field, offsets_in
+from Rattle.layout.specs.Soundness use field_type
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.limits.specs.TheConstants use MAX_FIXED_VALUE_BYTES
+from Rattle.mid.types use BinOp
+from Rattle.mir.specs.Meaning use wide_op_of
+from Rattle.mir.specs.Types.OperatorIntrinsic use Intrinsic
+from Rattle.mir.types use
+    operator-Intrinsic as Intrinsic-variants, operator-WideOp as WideOp, ty-Ty as Ty
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.x64_backend.types use signature-Passing as Passing
+from Rattle.x64_refinement.specs.Convention use type_of
+from Rattle.x64_refinement.specs.Internal.Frame use a_bool
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at, tag_bytes
+from Rattle.x64_refinement.specs.Internal.Value.Typing use IsWellTyped
+from Rattle.x64_refinement.specs.Internal.Value.Wide use long
+from RattleLanguage.Bytes use Bytes, digits
+from RattleLanguage.Operators use wide_values
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value, Values, aggregate, no_provenance
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option as Maybe, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## The programs
+
+abbrev pub narrow_sum : List Step
+narrow_sum = [ Step.Apply BinOp.Add 0 1, Step.Wrap 2, Step.Test 5 2 3 ]
+
+abbrev pub narrow_difference : List Step
+narrow_difference = [ Step.Apply BinOp.Sub 0 1, Step.Wrap 2, Step.Test 5 2 3 ]
+
+abbrev pub unsigned_sum : List Step
+unsigned_sum = [ Step.Apply BinOp.Add 0 1, Step.Test 2 2 0 ]
+
+abbrev pub unsigned_difference : List Step
+unsigned_difference = [ Step.Apply BinOp.Sub 0 1, Step.Test 2 0 1 ]
+
+abbrev pub signed_sum : List Step
+signed_sum = [ Step.Apply BinOp.Add 0 1, Step.Test 12 2 0, Step.Number 0, Step.Test 12 1 4,
+    Step.Again 2, Step.Test 5 3 5 ]
+
+abbrev pub signed_difference : List Step
+signed_difference = [ Step.Apply BinOp.Sub 0 1, Step.Test 12 0 2, Step.Number 0, Step.Test 12 1 4,
+    Step.Again 2, Step.Test 5 3 5 ]
+
+abbrev pub carrying_sum : List Step
+carrying_sum = [ Step.Apply BinOp.Add 0 1, Step.Test 2 3 0, Step.Apply BinOp.Add 3 2,
+    Step.Test 2 5 3, Step.Again 5, Step.Apply BinOp.Add 4 6 ]
+
+abbrev pub borrowing_difference : List Step
+borrowing_difference = [ Step.Apply BinOp.Sub 0 1, Step.Test 2 0 1, Step.Apply BinOp.Sub 3 2,
+    Step.Test 2 3 2, Step.Again 5, Step.Apply BinOp.Add 4 6 ]
+
+abbrev pub narrow_halves : List Step
+narrow_halves = [ Step.Apply BinOp.Mul 0 1, Step.Apply BinOp.Add 4 2, Step.Apply BinOp.Add 5 3,
+    Step.Bits, Step.Wrap 6, Step.Apply BinOp.Shr 6 7 ]
+
+abbrev pub whole_halves : List Step
+whole_halves = [ Step.Apply BinOp.MulHigh 0 1, Step.Apply BinOp.Mul 0 1, Step.Apply BinOp.Add 5 2,
+    Step.Test 2 6 2, Step.Apply BinOp.Add 6 3, Step.Test 2 8 3, Step.Apply BinOp.Add 4 7,
+    Step.Again 8, Step.Apply BinOp.Add 10 9 ]
+
+abbrev pub narrow_product : List Step
+narrow_product = [ Step.Apply BinOp.Mul 0 1, Step.Wrap 2, Step.Test 5 2 3 ]
+
+abbrev pub unsigned_product : List Step
+unsigned_product =
+    [ Step.Apply BinOp.MulHigh 0 1, Step.Number 0, Step.Apply BinOp.Mul 0 1, Step.Test 5 2 3 ]
+
+abbrev pub signed_product : List Step
+signed_product = [ Step.Apply BinOp.MulHighSigned 0 1, Step.Apply BinOp.Mul 0 1, Step.Number 63,
+    Step.Apply BinOp.Sar 3 4, Step.Again 3, Step.Test 5 2 5 ]
+
+abbrev pub by_type : Form → (size : ℕ) (narrow unsigned signed : List Step) → Maybe (List Step)
+by_type Form.Unsigned size narrow unsigned _ = Some (cond (leb size 4) narrow unsigned)
+by_type Form.Signed size narrow _ signed = Some (cond (leb size 4) narrow signed)
+by_type _ _ _ _ _ = None
+
+abbrev pub if_unsigned : Form → List Step → Maybe (List Step)
+if_unsigned Form.Unsigned steps = Some steps
+if_unsigned _ _ = None
+
+abbrev pub with_carry : Data-Type → (count : ℕ) → List Step → Maybe (List Step)
+with_carry ty count steps = cond (eqb count 3 && eqb ty.size 8) (if_unsigned ty.form steps) None
+
+abbrev pub program_for : WideOp → Data-Type → (count : ℕ) → Maybe (List Step)
+program_for WideOp.OverflowingAdd ty count =
+    cond (eqb count 2) (by_type ty.form ty.size narrow_sum unsigned_sum signed_sum)
+      (with_carry ty count carrying_sum)
+program_for WideOp.OverflowingSub ty count =
+    cond (eqb count 2)
+      (by_type ty.form ty.size narrow_difference unsigned_difference signed_difference)
+      (with_carry ty count borrowing_difference)
+program_for WideOp.OverflowingMul ty count =
+    cond (eqb count 2) (by_type ty.form ty.size narrow_product unsigned_product signed_product) None
+program_for WideOp.WideningMul ty count =
+    cond (eqb count 4) (if_unsigned ty.form (cond (leb ty.size 4) narrow_halves whole_halves)) None
+program_for _ _ _ = None
+
+abbrev pub first_type : WideOp → Data-Type → Data-Type
+first_type WideOp.WideningMul ty = record { form = Form.Unsigned; size = ty.size }
+first_type WideOp.WideningCarrylessMul ty = record { form = Form.Unsigned; size = ty.size }
+first_type _ ty = ty
+
+abbrev pub second_type : WideOp → Data-Type → Data-Type
+second_type WideOp.WideningMul ty = ty
+second_type WideOp.WideningCarrylessMul ty = ty
+second_type _ _ = type_for a_bool
+
+-- ## On numbers
+
+abbrev pub AreWordsOf : List ℕ → List Value → Type 0
+AreWordsOf [] [] = Unit
+AreWordsOf (n ∷ rest) (value ∷ values) = IsWordOf n value × AreWordsOf rest values
+AreWordsOf _ _ = ⊥
+
+abbrev pub IsResult : Data-Type → ℕ → Value → Type 0
+IsResult ty n value = IsNew ty value × IsWordOf (n % 2 ^ 64) value
+
+-- ## The struct
+
+abbrev pub IsAt : Shape → (index offset : ℕ) → Type 0
+IsAt shape index offset =
+    (bytes : ℕ) × (at_field (offsets_in shape.parts) 0 index ≡ some bytes)
+    × (offset ≡ bytes % 2 ^ 32)
+
+abbrev pub IsPair : Shape → ℕ × ℕ → Type 0
+IsPair shape places = (shape.tag.size ≡ 0) × IsAt shape 0 places.0 × IsAt shape 1 places.1
+
+abbrev pub IsFirstSign : Layouts → ShapeId → (signed : Bool) → Type 0
+IsFirstSign layouts shape signed =
+    (field : ShapeId) × ((answers_of layouts).field shape 0 0 ≡ Some field)
+    × (ty : Ty) × ((answers_of layouts).kind field ≡ Kind.Scalar ty)
+    × (sign_of ty ≡ Some signed)
+
+mod _ (declarations : Declarations) (own : Concrete) where
+  -- If the type isn't too large.
+  abbrev pub LiesAt : (index offset : ℕ) → Type 0
+  LiesAt index offset =
+      (start : ℕ) (field : Concrete)
+      → field_at declarations own 0 index ≡ some (start, field)
+      → start ≤ MAX_FIXED_VALUE_BYTES
+      → offset ≡ start
+
+  abbrev pub HasPlaces : ℕ × ℕ → Type 0
+  HasPlaces places = ((tag_bytes declarations own).size ≡ 0) × LiesAt 0 places.0 × LiesAt 1 places.1
+
+  abbrev pub HasFirstSign : Maybe Bool → Type 0
+  HasFirstSign sign =
+      (signed : Bool)
+      → sign ≡ Some signed
+      → field_type declarations own 0 0 ≡ some (scalar (Mir.int (long signed)))
+
+abbrev pub IsOfSign : Maybe Bool → Value → Type 0
+IsOfSign sign value =
+    (signed : Bool) → sign ≡ Some signed → type_of value ≡ scalar (Mir.int (long signed))
+
+abbrev pub IsPlaced : ℕ × ℕ → (sign : Maybe Bool) → Run → Value → Type 0
+IsPlaced places sign it value =
+    (own : Concrete) (variant : ℕ) (fields : Values)
+    → value ≡ aggregate own variant fields
+    → IsWellTyped it.context.declarations value
+      × HasPlaces it.context.declarations own places
+      × HasFirstSign it.context.declarations own sign
+
+-- The value's bytes are those of the number.
+pub record IsHeld (it : Run) (ty : Data-Type) (n : ℕ) (value : Value) : Type 0 where
+  pub image : Bytes
+  pub is_image : IsImage it.context.declarations value image
+  pub form : IsFormOf it.context.declarations (type_of value) ty
+  pub bytes : (i : ℕ) → i < ty.size → image i ≡ digits n no_provenance i
+
+-- ## On code
+
+abbrev pub IsOfFirst : Lowerer → Data-Type → Type 0
+IsOfFirst l ty =
+    0 < length l.arguments
+    → (way : Passing) × (at : ℕ) × (get_elem? l.arguments 0 ≡ some (datum ty at, way))
+
+-- So many of the arguments are these words.
+abbrev pub AreTaken : List (Datum × Passing) → (words : List ℕ) (count : ℕ) → Type 0
+AreTaken arguments words count =
+    (length words ≡ count)
+    × ForEach arguments λ index own _.
+      index < count
+      → (get_elem? words index ≡ some own.at)
+        × (is_scalar own.ty.form ≡ true)
+        × (is_float own.ty.form ≡ false)
+
+pub record AreTwoLongs (l : Lowerer) (x y : ℕ × ℕ) : Type 0 where
+  pub first : Datum
+  pub second : Datum
+  pub count : length l.arguments ≡ 2
+  pub are_listed : IsListed l.arguments 0 first × IsListed l.arguments 1 second
+  pub are_long : (first.ty ≡ two_words) × (second.ty ≡ two_words)
+  pub words :
+      (x ≡ (word_at l first 0, word_at l first 1)) × (y ≡ (word_at l second 0, word_at l second 1))
+
+abbrev pub IsField : Lowerer → Datum → Type 0
+IsField l held = (IsThere l held × IsType held.ty) × ¬ (held.ty.form ≡ Form.Memory)
+
+mod _ (old new : Lowerer) where
+  pub record TakesWords (words : List ℕ) : Type 0 where
+    pub keeps : new ≡ record old { arguments = []; is_supported = new.is_supported }
+    pub was_supported : new.is_supported ≡ true → old.is_supported ≡ true
+    pub are_words : new.is_supported ≡ true → AreTaken old.arguments words (length old.arguments)
+
+  -- The first result has this sign, if one is given.
+  pub record HasTwo (operator : WideOp) (sign : Maybe Bool) (first second : Datum) : Type 1 where
+    pub lists : KeepsLists (record old { arguments = [] }) new
+    pub are_there : IsField new first × IsField new second
+    pub runs :
+        Runs
+          (record old { arguments = [] })
+          new NoVariable
+          λ it known now. (given : AreGiven it old) (fields : List Value)
+            → wide_values (wide_op_of operator) given.values ≡ some fields
+            → (one : Value) × (other : Value) × (fields ≡ [ one, other ])
+              × (IsOfSign sign one
+                  → (low : ℕ) × (last : ℕ) × (IsHeld it first.ty low one
+                      × IsHeld it second.ty last other)
+                    × Goes old new it known now nothing
+                        (HoldEach it now old given.address given.image)
+                        λ regs bytes.
+                          HoldsNumber it now new first low regs bytes
+                          × HoldsNumber it now new second last regs bytes)
+
+  abbrev pub FindsTwo : WideOp → (sign : Maybe Bool) (first second : Datum) → Type 1
+  FindsTwo operator sign first second = Lowers old new (
+      ForEach old.arguments (λ _ own _. IsType own.ty × IsThere old own)
+      → HasTwo operator sign first second)
+
+  abbrev pub WritesPair :
+      WideOp → Data-Type → (places : ℕ × ℕ) (sign : Maybe Bool) (result : Datum) → Type 1
+  WritesPair operator ty places sign result =
+      (pair : Ty)
+      → WritesIf old new (Intrinsic-variants.Wide operator pair)
+          (record { form = Form.Words; size = 0 }) result (old.fields ≡ []) (IsPlaced places sign)
+          ty

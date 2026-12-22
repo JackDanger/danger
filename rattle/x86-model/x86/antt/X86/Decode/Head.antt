@@ -1,0 +1,314 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Prefixes and the opcode byte. SDM 2A 2.1 to 2.3 and 2.7, APM 3 ch. 1, APX 3.1.2.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.{CpuModel-hidesFma4}
+use X86.Decode.Parser.{Parser, byte, pure, require, ◌>>=◌, ◌>>◌}
+use X86.Decode.Parser.Parser.{invalid, mayReject, tooLong, unmodelled}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, divNat, eqBits, eqNat, false, mulNat, none,
+  ofDiscrete, some, suc, true, zero, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌==◌,
+  ◌||◌, ◌∷◌,
+}
+use X86.State.Mode
+use X86.State.Mode.{Mode}
+use X86.State.Regs.{Seg}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.Std.List
+use X86.Syntax.Operand.{Encoding, Rep, eqRep}
+
+-- What the meaning of bytes depends on.
+pub record Dialect : Type 0 where
+  pub cpu : CpuModel
+  pub mode : Mode
+  -- CR4 and XCR0 enable APX. APX 3.1.4.2.1.
+  pub apxEnabled : Bool
+  -- 64-bit code obeys every segment prefix.
+  pub allSegments : Bool
+
+unfoldable pub Dialect-is64Bit : (d : Dialect) → Bool
+Dialect-is64Bit d = Mode.is64Bit d.mode
+
+unfoldable pub Dialect-apx : (d : Dialect) → Bool
+Dialect-apx d = d.apxEnabled && Dialect-is64Bit d && CpuModel-has d.cpu Feature.apx
+
+-- A prefix that selects among the instructions of an opcode.
+pub data MandatoryPrefix : Type 0 where
+  np p66 pF3 pF2 : MandatoryPrefix
+
+instance abbrev pub eqMandatoryPrefix : DecidableEq MandatoryPrefix
+eqMandatoryPrefix = ofDiscrete hlevel
+
+unfoldable pub MandatoryPrefix-ofBits : (x : Bits 2) → MandatoryPrefix
+MandatoryPrefix-ofBits x = List.getD [ np, p66, pF3 ] (Bits.toNat x) pF2
+
+pub record Head : Type 0 where
+  pub lock : Bool
+  pub prefix66 : Bool
+  pub prefix67 : Bool
+  pub prefix3E : Bool
+  pub rep : Rep
+  pub seg : Option Seg
+  pub encoding : Encoding
+  -- REX, or a prefix of APX that stands in for it.
+  pub rex : Bool
+  pub rex2 : Bool
+  pub w : Bool
+  -- Parts of register numbers, each already in its place.
+  pub r : Nat
+  pub x : Nat
+  pub b : Nat
+  pub x4 : Nat
+  pub vvvv : Nat
+  pub v4 : Nat
+  -- The prefix that VEX or EVEX stands in for.
+  pub pp : MandatoryPrefix
+  pub ll : Bits 2
+  pub aaa : Bits 3
+  pub z : Bool
+  -- Broadcast from memory, or rounding control on registers.
+  pub evexB : Bool
+  pub nd : Bool
+  -- Maps 1 to 3 are the escapes 0F, 0F 38 and 0F 3A.
+  pub map : Nat
+  pub opcode : Byte
+  -- The ModRM byte, once read.
+  pub modrm : Option Byte
+
+unfoldable pub empty : Head
+empty = record {
+  lock = false;
+  prefix66 = false;
+  prefix67 = false;
+  prefix3E = false;
+  rep = Rep.none;
+  seg = none;
+  encoding = Encoding.legacy;
+  rex = false;
+  rex2 = false;
+  w = false;
+  r = 0;
+  x = 0;
+  b = 0;
+  x4 = 0;
+  vvvv = 0;
+  v4 = 0;
+  pp = np;
+  ll = 0 # 2;
+  aaa = 0 # 3;
+  z = false;
+  evexB = false;
+  nd = false;
+  map = 0;
+  opcode = 0 # 8;
+  modrm = none;
+}
+
+-- ## The three fields of a ModRM byte
+
+abbrev pub modOf : (m : Byte) → Nat
+modOf m = Bits.field m 6 2
+
+abbrev pub regOf : (m : Byte) → Nat
+regOf m = Bits.field m 3 3
+
+abbrev pub rmOf : (m : Byte) → Nat
+rmOf m = Bits.field m 0 3
+
+-- ## Prefixes
+
+-- The opcode with its escape bytes, or its map number: `0x0F38F9`, `0x05AE`.
+unfoldable pub opcodeKey : (h : Head) → Nat
+opcodeKey h = 256 * List.getD [ 0, 0x0F, 0x0F38, 0x0F3A ] h.map h.map + Bits.toNat h.opcode
+
+unfoldable pub mandatory : (h : Head) → MandatoryPrefix
+mandatory h = elim h.rep [
+  | Rep.rep ↦ pF3
+  | Rep.repne ↦ pF2
+  | Rep.none ↦ if h.prefix66 then p66 else h.pp
+]
+
+unfoldable pub withRex : (h : Head) (c : Byte) → Head
+withRex h c = record h {
+  rex = Bits.bit c 6;
+  w = Bits.bit c 3;
+  r = 8 * Bits.field c 2 1;
+  x = 8 * Bits.field c 1 1;
+  b = 8 * Bits.field c 0 1;
+}
+
+-- A REX prefix counts only directly before the opcode, so any other prefix clears it.
+unfoldable pub withPrefix : (d : Dialect) (h : Head) (c : Byte) → Option Head
+withPrefix d h c =
+    let plain = withRex h (0 # 8) in
+    let legacySeg : Seg → Head =
+      λ s. if Dialect-is64Bit d && ! d.allSegments then plain else record plain { seg = some s } in
+    if Dialect-is64Bit d && Bits.field c 4 4 == 4
+    then some (withRex h c)
+    else List.lookup c [
+      (0xF0 # 8, record plain { lock = true }),
+      (0xF2 # 8, record plain { rep = Rep.repne }),
+      (0xF3 # 8, record plain { rep = Rep.rep }),
+      (0x66 # 8, record plain { prefix66 = true }),
+      (0x67 # 8, record plain { prefix67 = true }),
+      (0x64 # 8, record plain { seg = some fs }),
+      (0x65 # 8, record plain { seg = some gs }),
+      (0x26 # 8, legacySeg es),
+      (0x2E # 8, legacySeg cs),
+      (0x36 # 8, legacySeg ss),
+      (0x3E # 8, record (legacySeg ds) { prefix3E = true }),
+    ]
+
+-- After REX2 the byte 0F and six rows of 16 opcodes are reserved, except for JMPABS.
+unfoldable pub allowsRex2 : (h : Head) → Bool
+allowsRex2 h =
+    let reservedRows : List Nat = [ 0x4, 0x7, 0xA, 0xE, 0x0F3, 0x0F8 ] in
+    opcodeKey h == 0xA1 || (h.opcode != 0x0F # 8 && ! List.contains reservedRows (opcodeKey h / 16))
+
+unfoldable pub rex2From : (h : Head) → Parser Head
+rex2From h = do
+  require (! h.rex)
+  p ← byte
+  let low = withRex h p
+  let full = record low {
+    rex = true;
+    rex2 = true;
+    map = Bits.field p 7 1;
+    r = low.r + 16 * Bits.field p 6 1;
+    x4 = 16 * Bits.field p 5 1;
+    b = low.b + 16 * Bits.field p 4 1;
+    opcode = (← byte);
+  }
+  require (allowsRex2 full)
+  pure full
+
+unfoldable pub inverted : (c : Byte) (lo len : Nat) → Nat
+inverted c lo len = Bits.field (~~~ c) lo len
+
+unfoldable pub vex2 : (h : Head) (p : Byte) → Parser Head
+vex2 h p = do
+  pure (record h {
+    encoding = Encoding.vex;
+    map = 1;
+    r = 8 * inverted p 7 1;
+    vvvv = inverted p 3 4;
+    ll = Bits.zext 2 (Bits.slice p 2 1);
+    pp = MandatoryPrefix-ofBits (Bits.slice p 0 2);
+    opcode = (← byte);
+  })
+
+-- The fields three-byte VEX and EVEX share.
+unfoldable pub withPayload : (d : Dialect) (h : Head) (p q : Byte) → Head
+withPayload d h p q = record h {
+  r = 8 * inverted p 7 1;
+  x = 8 * inverted p 6 1;
+  b = if Dialect-is64Bit d then 8 * inverted p 5 1 else 0;
+  w = Bits.bit q 7;
+  vvvv = inverted q 3 4;
+  pp = MandatoryPrefix-ofBits (Bits.slice q 0 2);
+}
+
+-- The maps that VEX, or EVEX without APX, may name.
+unfoldable pub vectorMaps : List Nat
+vectorMaps = [ 1, 2, 3, 5, 6, 7 ]
+
+unfoldable pub vex3 : (d : Dialect) (h : Head) (p : Byte) → Parser Head
+vex3 d h p = do
+  require (List.contains vectorMaps (Bits.field p 0 5))
+  q ← byte
+  pure (record (withPayload d h p q) {
+    encoding = Encoding.vex;
+    map = Bits.field p 0 5;
+    ll = Bits.zext 2 (Bits.slice q 2 1);
+    opcode = (← byte);
+  })
+
+unfoldable pub MandatoryPrefix-rep : MandatoryPrefix → Rep
+MandatoryPrefix-rep pF3 = Rep.rep
+MandatoryPrefix-rep pF2 = Rep.repne
+MandatoryPrefix-rep np = Rep.none
+MandatoryPrefix-rep p66 = Rep.none
+
+-- Map 4 holds legacy instructions, for which EVEX stands in for REX and the other prefixes.
+unfoldable pub asLegacy : (h : Head) → Head
+asLegacy h = record h {
+  rex = true;
+  prefix66 = h.pp == p66;
+  rep = MandatoryPrefix-rep h.pp;
+  nd = h.evexB;
+  evexB = false;
+}
+
+unfoldable pub evex : (d : Dialect) (h : Head) (p : Byte) → Parser Head
+evex d h p = do
+  require (
+      Dialect-apx d
+      || (CpuModel-has d.cpu Feature.avx512f && List.contains vectorMaps (Bits.field p 0 4)))
+  q ← byte
+  z ← byte
+  let base = withPayload d h p q
+  require (Dialect-apx d || Bits.bit q 2)
+  let full = record base {
+    encoding = Encoding.evex;
+    map = Bits.field p 0 3;
+    r = if Dialect-is64Bit d then base.r + 16 * inverted p 4 1 else 0;
+    x4 = 16 * inverted q 2 1;
+    b = base.b + 16 * Bits.field p 3 1;
+    v4 = 16 * inverted z 3 1;
+    z = Bits.bit z 7;
+    ll = Bits.slice z 5 2;
+    evexB = Bits.bit z 4;
+    aaa = Bits.slice z 0 3;
+    opcode = (← byte);
+  }
+  pure (if full.map == 4 then asLegacy full else full)
+
+-- Processors that hide FMA4 run some instructions of VEX map 3 despite an invalid prefix.
+unfoldable pub rejectPrefix : (cpu : CpuModel) (c p : Byte) → Parser Unit
+rejectPrefix cpu c p =
+    if CpuModel-hidesFma4 cpu && c == 0xC4 # 8 && Bits.field p 0 5 == 3 then unmodelled else invalid
+
+unfoldable pub vexOrEvex : (d : Dialect) (h : Head) (c p : Byte) → Parser Head
+vexOrEvex d h c p = do
+  if h.rex || h.prefix66 || h.lock || h.rep != Rep.none then rejectPrefix d.cpu c p else pure tt
+  if c == 0xC5 # 8 then vex2 h p else if c == 0xC4 # 8 then vex3 d h p else evex d h p
+
+-- C4, C5 and 62 start VEX or EVEX. Outside 64-bit mode they are LES, LDS and BOUND, unless the
+-- next byte starts with 11. In a mode without VEX, only CLWB may then run.
+unfoldable pub vector : (d : Dialect) (h : Head) (c : Byte) → Parser Head
+vector d h c = do
+  p ← byte
+  if Dialect-is64Bit d || (Mode.hasVex d.mode && modOf p == 3) then vexOrEvex d h c p
+      else if modOf p == 3
+      then mayReject Choice.clwbUnderVex
+          (do v ← vexOrEvex d h c p; require (opcodeKey v == 0x0FAE && v.pp == p66); pure v)
+      else pure (record h { opcode = c; modrm = some p })
+
+unfoldable pub escape : (h : Head) → Parser Head
+escape h = do
+  c ← byte
+  if c == 0x38 # 8 then do pure (record h { map = 2; opcode = (← byte) })
+   else if c == 0x3A # 8 then do pure (record h { map = 3; opcode = (← byte) })
+    else pure (record h { map = 1; opcode = c })
+
+unfoldable pub opcodeFrom : (d : Dialect) (h : Head) (c : Byte) → Parser Head
+opcodeFrom d h c =
+    if c == 0xC4 # 8 || c == 0xC5 # 8 || c == 0x62 # 8 then vector d h c
+    else if c == 0xD5 # 8 && Dialect-apx d then rex2From h
+    else if c == 0x0F # 8 then escape h
+    else pure (record h { opcode = c })
+
+-- The most bytes an instruction may have.
+unfoldable pub maxLength : Nat
+maxLength = 15
+
+unfoldable pub parse : (d : Dialect) (left : Nat) → Head → Parser Head
+parse d zero _ = tooLong
+parse d (suc left) h = do
+  c ← byte
+  elim (withPrefix d h c) [ some h' ↦ parse d left h' | none ↦ opcodeFrom d h c ]

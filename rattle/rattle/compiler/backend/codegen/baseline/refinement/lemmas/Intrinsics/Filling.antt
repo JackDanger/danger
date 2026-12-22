@@ -1,0 +1,405 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that copies an intrinsic's two results from temporaries into the fields of a local.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, stored_writes
+from Rattle.assembler.specs.Machine use
+    Core, bit, byte_count, effective, exchanged, is_known, load, set_bytes, set_register, stored,
+    test, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Bits64, Bits8, NotEqual, Rax, Rbp, Rdi, Rdx, Rsi, Width
+from Rattle.x64_refinement.specs.Internal.Frame use deeper, plus
+from Rattle.x64_refinement.specs.Internal.Long use WrapLongAndTest, four_words, widened
+from Rattle.x64_refinement.specs.Internal.Place use WriteVariant
+from Rattle.x64_refinement.specs.Internal.Wide use CopyWord, FillField, FillFromPair, FillSecond
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanWrite, Heap, HoldsIn, assuming, at_address, at_core, frame_base, go,
+    the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use load-two_words
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase, effective-plus, same_effective
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, Kept, Ready, Scope, kept, local_place, without
+from Rattle.x64_refinement.specs.Lemmas.Operands use found_is_housed
+use Rattle.x64_refinement.specs.Lemmas.Places.Constructs
+from Rattle.x64_refinement.specs.Lemmas.Places.Constructs use stored_or_same
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use int_field_fits
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use base_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    HasPair, HasSlots, Place, deeper_bound, load_stored, pair_at, pair_loads, pair_writes, part_of,
+    room_of, run_load, run_load_pair, run_on_slot, run_store, run_store_pair, spills_of, with_pair
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Temporaries use IsWidened, start_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use Spills, run_sign_of, still_ready
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use run_set_bit
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.TwoResults use is_in_two_words
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, value_size, word_bytes-load, word_bytes-stored
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use IntTy, Local
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, aggregate, fits, int, to_values
+from RattleMachine.Thread use Computation
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) (s : Core) where
+  run_copy_word : (w : Width) (into : Address) {out_of : Address} {p size : ℕ} (index q number : ℕ)
+      → CopyWord w into out_of index at from to
+      → Place this h Rbp (frame_base this) out_of p size
+      → s.register Rbp ≡ frame_base this
+      → (index * 8 + 8 ≤ size) × (q + index * 8 < 2 ^ 47)
+      → load 8 (p + index * 8) s.bytes ≡ number
+      → HasBase Rdi into
+      → effective into s ≡ q
+      → CanWrite this h (q + index * 8) (byte_count w)
+      → At aim tree h to
+          (set_bytes (byte_count w) (q + index * 8) number (set_register Rax number s))
+      → At aim tree h from s
+  run_copy_word w into {p} index q number code place has_rbp limits loads has_base is_at can_write
+        rest =
+      let t = set_register Rax number s in
+      let is_there : effective (plus into (index * 8)) t ≡ q + index * 8 =
+        effective-plus Rdi into (index * 8) t has_base
+        ∙ ap (λ n. wrap (n + index * 8)) (same_effective Rdi into s t has_base refl refl ∙ is_at)
+        ∙ omega only limits in
+      run_load (part_of place (index * 8) (p + index * 8) 8 (refl, limits.0)) has_rbp number
+        code.first (omega only) loads
+        (go code.rest tt (subst⁻¹ (λ a. CanWrite this h a (byte_count w)) is_there can_write) refl
+          (at_core (ap (λ a. set_bytes (byte_count w) a number t) (sym is_there)) rest))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (is_running : IsRunning this aim.frames) (target : Local)
+    (ty : Concrete) (first second : Value)
+    (can_hold : CanHold this target (aggregate ty 0 (to_values [ first, second ]))) where
+  abbrev values : List Value
+  values = [ first, second ]
+
+  abbrev IsBuilding : Core → Type 0
+  IsBuilding s = Ready scope scope.bottom (without locals target) h.shared (kept s)
+
+  abbrev HasFields : (count : ℕ) (bytes : ℕ → ℕ) → Type 0
+  HasFields = Constructs.HasFields at aim tree h scope locals is_running target ty 0 values can_hold
+
+  abbrev KeepsTemporaries : (old new : ℕ → ℕ) → Type 0
+  KeepsTemporaries =
+      Constructs.KeepsTemporaries at aim tree h scope locals is_running target ty 0 values can_hold
+
+  abbrev AreTemporaries : (start size : ℕ) → Type 0
+  AreTemporaries start size =
+      (frame_base this ≤ start + this.plan.greatest_depth)
+      × (start + size + scope.depth ≤ frame_base this)
+
+  kept_word : (old new : ℕ → ℕ) (address : ℕ)
+      → KeepsTemporaries old new
+      → AreTemporaries address 8
+      → load 8 address new ≡ load 8 address old
+  kept_word old new address keeps inside =
+      load_cong 8 address address old new
+        λ i is_byte. ap (λ n. n % 256) (keeps (address + i) (omega only (inside, is_byte)))
+
+  -- The low bytes of the number are the value.
+  abbrev pub Spells : (number size : ℕ) → Value → Type 0
+  Spells number size value =
+      HoldsIn this h.shared value (word_bytes number)
+      × (value_size (the_declarations this) value ≡ size)
+
+  mod _ (from to : ℕ) (s : Core) (index : ℕ) (value : Value) {source : Address} {p room : ℕ}
+      (place : Place this h Rbp (frame_base this) source p room)
+      (is_value : get_elem? values index ≡ some value) (ready : IsBuilding s)
+      (so_far : HasFields index s.bytes)
+      (rest : (t : Core)
+        → IsBuilding t
+        → HasFields (suc index) t.bytes
+        → KeepsTemporaries s.bytes t.bytes
+        → At aim tree h to t) where
+    run_fill_word : (w : Width) (number : ℕ)
+        → FillField this.plan target index source w 1 at from to
+        → (8 ≤ room) × AreTemporaries p 8
+        → load 8 p s.bytes ≡ number
+        → Spells number (byte_count w) value
+        → At aim tree h from s
+    run_fill_word w number code limits loads spells =
+        Constructs.run_fill_field at aim tree h scope locals is_running target ty 0 values can_hold
+          from to s (λ into. ForEach 1 (CopyWord w into source)) index value code is_value ready
+          so_far
+          (λ into _ offset size t copies now keeps points (has_size, does_fit) written.
+            assuming λ well_formed _.
+              let q = (local_place scope target).start + offset in
+              let (can_write, is_low, _) =
+                Constructs.part_is_writable at aim tree h scope locals is_running target ty 0 values
+                  can_hold t offset size (found_is_housed code.first) now well_formed does_fit in
+              let is_size : size ≡ byte_count w = sym has_size ∙ spells.1 in
+              let is_start : q + 0 * 8 ≡ q = omega only in
+              at_address copies.first (
+                run_copy_word at to t w into 0 q number copies.rest place now.has_rbp
+                  (omega only (limits, is_low))
+                  (ap (λ a. load 8 a t.bytes) {y = p} (omega only)
+                    ∙ kept_word s.bytes t.bytes p keeps limits.1
+                    ∙ loads)
+                  (base_of points) (points.is_at ∙ omega only is_low)
+                  (λ a low high. can_write a (omega only low) (omega only (high, is_size)))
+                  (written _ (refl,
+                      λ a.
+                        omega only
+                          (stored_or_same (byte_count w) (q + 0 * 8) number t.bytes a, is_size))
+                    (holds_moves _ spells.0 λ i inside.
+                      ap (λ a. stored (byte_count w) a number t.bytes (q + i)) is_start
+                      ∙ word_bytes-stored (byte_count w) q number i t.bytes
+                          (omega only (inside, spells.1))))))
+          rest
+
+    run_fill_pair : (low high : ℕ)
+        → FillField this.plan target index source Bits64 2 at from to
+        → (16 ≤ room) × AreTemporaries p 16
+        → HasPair p low high s.bytes
+        → (low < 2 ^ 64) × (high < 2 ^ 64)
+        → Spells (low + 2 ^ 64 * high) 16 value
+        → At aim tree h from s
+    run_fill_pair low high code limits has are_words spells =
+        Constructs.run_fill_field at aim tree h scope locals is_running target ty 0 values can_hold
+          from to s (λ into. ForEach 2 (CopyWord Bits64 into source)) index value code is_value
+          ready so_far
+          (λ into _ offset size t copies now keeps points (has_size, does_fit) written.
+            assuming λ well_formed _.
+              let q = (local_place scope target).start + offset in
+              let (can_write, is_low, is_inside) =
+                Constructs.part_is_writable at aim tree h scope locals is_running target ty 0 values
+                  can_hold t offset size (found_is_housed code.first) now well_formed does_fit in
+              let is_size : size ≡ 16 = sym has_size ∙ spells.1 in
+              let is_at : effective into t ≡ q = points.is_at ∙ omega only is_low in
+              let u = set_bytes 8 (q + 0 * 8) low (set_register Rax low t) in
+              let last = stored 8 (q + 1 * 8) high u.bytes in
+              let still_keeps : KeepsTemporaries s.bytes u.bytes = λ a is_temporary.
+                omega only (keeps a is_temporary, stored_or_same 8 (q + 0 * 8) low t.bytes a,
+                  Constructs.temporary_is_outside at aim tree h scope locals is_running target ty 0
+                    values can_hold t now a is_temporary,
+                  is_inside, is_size) in
+              let is_pair : last ≡ with_pair q low high t.bytes =
+                ap (λ a. stored 8 (q + 8) high (stored 8 a low t.bytes)) {x = q + 0 * 8}
+                  (omega only) in
+              let loaded = pair_loads q low high t.bytes are_words in
+              let both : load 16 q last ≡ low + 2 ^ 64 * high =
+                ap (load 16 q) is_pair
+                ∙ omega only (load-two_words q (with_pair q low high t.bytes), loaded.first,
+                    loaded.second) in
+              at_address copies.first.first (
+                run_copy_word at _ t Bits64 into 0 q low copies.first.rest place now.has_rbp
+                  (omega only (limits, is_low))
+                  (ap (λ a. load 8 a t.bytes) {y = p} (omega only)
+                    ∙ kept_word s.bytes t.bytes p keeps (omega only limits)
+                    ∙ has.first)
+                  (base_of points) is_at
+                  (λ a above below. can_write a (omega only above) (omega only (below, is_size)))
+                  (run_copy_word at to u Bits64 into 1 q high copies.rest place now.has_rbp
+                    (omega only (limits, is_low, is_size))
+                    (kept_word s.bytes u.bytes (p + 8) still_keeps (omega only limits) ∙ has.second)
+                    (base_of points)
+                    (same_effective Rdi into t u (base_of points) refl refl ∙ is_at)
+                    (λ a above below. can_write a (omega only above) (omega only (below, is_size)))
+                    (assuming λ now_formed _.
+                      written _ (refl,
+                          λ a. omega only (stored_or_same 8 (q + 0 * 8) low t.bytes a,
+                            stored_or_same 8 (q + 1 * 8) high u.bytes a, is_size))
+                        (holds_moves _ spells.0 λ i inside.
+                          omega only (word_bytes-load 16 q i last (omega only (inside, spells.1)),
+                            ap (λ it. word_bytes it i) both, now_formed.has_bytes (q + i)))))))
+          rest
+
+  -- The goal is reached once both fields are written.
+  abbrev pub Filled : (to : ℕ) → Type 0
+  Filled to = (t : Core) → IsBuilding t → HasFields 2 t.bytes → At aim tree h to t
+
+  pub run_finish : (from to : ℕ)
+      → WriteVariant this.plan target 0 at from to
+      → ((t : Core)
+          → Ready scope scope.bottom
+              (update locals target (aggregate ty 0 (to_values values)))
+              h.shared
+              (kept t)
+          → At aim tree h to t)
+      → Filled from
+  run_finish from to code rest t ready fields =
+      Constructs.run_write_variant at aim tree h scope locals is_running target ty 0 values can_hold
+        from to 2 t code ready fields
+        (λ more. ap (get_elem? values) {y = suc (suc more)} (omega only)) rest
+
+  pub result_fits : (index : ℕ) (own : IntTy) (n : ℤ)
+      → get_elem? values index ≡ some (int own n)
+      → fits own n ≡ true
+  result_fits =
+      int_field_fits (the_declarations this) this.host.is_linked.is_for_x86 ty 0 values
+        (Constructs.is_typed at aim tree h scope locals is_running target ty 0 values can_hold)
+
+  pub run_fill_from_pair : (from to : ℕ) (s : Core) (low high : Width)
+      → FillFromPair this.plan scope.depth target low high at from to
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → Spells (s.register Rax) (byte_count low) first
+      → Spells (s.register Rdx) (byte_count high) second
+      → Filled to
+      → At aim tree h from s
+  run_fill_from_pair _ to s low high code ready is_first is_second rest =
+      assuming λ well_formed words.
+        let room = room_of ready well_formed scope.depth (omega only) in
+        let down = deeper scope.depth 16 8 in
+        let p = frame_base this - down in
+        let depths : (scope.depth + 16 ≤ down) × (down ≤ this.plan.greatest_depth) =
+          (deeper_bound scope.depth 16, code.first.fact) in
+        let place = room.place down 16 depths in
+        let t = record s { bytes = with_pair p (s.register Rax) (s.register Rdx) s.bytes } in
+        let has = pair_loads p _ _ s.bytes (words.register Rax, words.register Rdx) in
+        let still =
+          still_ready {written = []} {s = s} {t = t} well_formed (omega only)
+            (spills_of this scope.depth
+              (record { keeps = refl; others = λ _ _. refl; writes = pair_writes p _ _ s.bytes })
+              (omega only (depths, room.is_inside)))
+            ready in
+        at_address code.first.code (
+          run_store_pair place ready.has_rbp (omega only) code.rest.first (
+            assuming λ now_formed _.
+              let (building, no_fields) =
+                Constructs.starts_building at aim tree h scope locals is_running target ty 0 values
+                  can_hold t still now_formed in
+              run_fill_word _ _ t 0 first place refl building no_fields
+                (λ u now fields keeps.
+                  run_fill_word _ to u 1 second (part_of place 8 (p + 8) 8 (omega only)) refl now
+                    fields (λ last built all _. rest last built all) high _ code.rest.rest.rest
+                    (omega only (depths, room.is_inside))
+                    (kept_word t.bytes u.bytes (p + 8) keeps (omega only (depths, room.is_inside))
+                      ∙ has.second)
+                    is_second)
+                low _ code.rest.rest.first (omega only (depths, room.is_inside)) has.first
+                is_first))
+
+  abbrev pub SpellsSecond : ℤ → (tests signed : Bool) → Type 0
+  SpellsSecond n true signed = Spells (bit (not (is_in_two_words signed n))) 1 second
+  SpellsSecond n false _ = Spells (word n 2 + 2 ^ 64 * word n 3) 16 second
+
+  mod _ (n : ℤ) (depth : ℕ) (is_deep : scope.depth ≤ depth) where
+    run_test_long : (from to : ℕ) (s : Core) (signed : Bool)
+        → WrapLongAndTest (four_words depth) signed at from to
+        → IsBuilding s
+        → IsWidened this depth n s.bytes
+        → ((t : Core)
+            → kept t ≡ kept s
+            → t.flags ≡ exchanged (is_in_two_words signed n)
+            → At aim tree h to t)
+        → At aim tree h from s
+    run_test_long _ _ _ signed code ready is_widened rest = assuming λ well_formed _.
+        let room = room_of ready well_formed depth is_deep in
+        let start = start_of this depth in
+        let place = room.place (widened depth) 32 (deeper_bound depth 32, is_widened.has_room) in
+        let has : HasSlots start 4 (word n) _ = record { each = is_widened.each } in
+        let mixes = code.rest.rest.rest in
+        run_load_pair place ready.has_rbp (omega only) _ _ code.first refl
+          (pair_at has 0 _ (omega only))
+          (run_sign_of at _ Rsi Rdx signed code.rest.first λ _. go code.rest.rest.first tt tt refl (
+            run_on_slot (part_of place 16 (start + 16) 8 (omega only)) ready.has_rbp (word n 2)
+              mixes.first (omega only) (has.each 2 (omega only)) tt
+              (run_on_slot (part_of place 24 (start + 24) 8 (omega only)) ready.has_rbp (word n 3)
+                mixes.rest.first (omega only) (has.each 3 (omega only)) tt
+                (go mixes.rest.rest tt tt refl (rest _ refl refl)))))
+
+    run_fill_second : (from to later : ℕ) (s : Core) (tests signed : Bool)
+        → FillSecond this.plan tests later target (four_words depth) signed at from to
+        → scope.depth ≤ later
+        → IsBuilding s
+        → HasFields 1 s.bytes
+        → IsWidened this depth n s.bytes
+        → SpellsSecond n tests signed
+        → Filled to
+        → At aim tree h from s
+    run_fill_second from to _ s false _ code _ ready fields is_widened spells rest =
+        assuming λ well_formed _.
+          let room = room_of ready well_formed depth is_deep in
+          let start = start_of this depth in
+          let depths : (depth + 32 ≤ widened depth) × (widened depth ≤ this.plan.greatest_depth) =
+            (deeper_bound depth 32, is_widened.has_room) in
+          let has : HasSlots start 4 (word n) s.bytes = record { each = is_widened.each } in
+          run_fill_pair from to s 1 second
+            (part_of (room.place (widened depth) 32 depths) 16 (start + 16) 16 (omega only)) refl
+            ready fields (λ last built all _. rest last built all) _ _ code
+            (omega only (depths, room.is_inside, is_deep)) (pair_at has 2 _ (omega only))
+            (word-lt (2 ^ 64) (omega only) n 2, word-lt (2 ^ 64) (omega only) n 3) spells
+    run_fill_second from to later s true signed code is_later ready fields is_widened spells rest =
+        run_test_long from _ s signed code.first ready is_widened λ t keeps has_flags.
+          run_set_bit code.rest.first (ap (is_known NotEqual) has_flags) λ u still_keeps has_bit.
+            assuming λ well_formed words.
+              let same = still_keeps ∙ keeps in
+              let now =
+                subst⁻¹ (Ready scope scope.bottom (without locals target) h.shared) same ready in
+              let room = room_of now well_formed later is_later in
+              let down = deeper later 8 8 in
+              let p = frame_base this - down in
+              let depths : (later + 8 ≤ down) × (down ≤ this.plan.greatest_depth) =
+                (deeper_bound later 8, code.rest.rest.first.fact) in
+              let place = room.place down 8 depths in
+              let v = set_bytes 8 p (u.register Rax) u in
+              let spills : Spills this scope.depth [] u v =
+                spills_of this scope.depth
+                  (record {
+                    keeps = refl;
+                    others = λ _ _. refl;
+                    writes = stored_writes 8 p (u.register Rax) u.bytes;
+                  })
+                  (omega only (depths, room.is_inside, is_later)) in
+              run_store place now.has_rbp code.rest.rest.first.code (omega only) (
+                run_fill_word _ to v 1 second place refl
+                  (still_ready well_formed (omega only) spills now)
+                  (Constructs.fields_past_temporaries at aim tree h scope locals is_running target
+                    ty 0 values can_hold 1 u v.bytes (found_is_housed code.rest.rest.rest.first) now
+                    (subst⁻¹ (λ (k : Kept). HasFields 1 k.bytes) same fields) spills.bytes)
+                  (λ last built all _. rest last built all) Bits8 _ code.rest.rest.rest
+                  (omega only (depths, room.is_inside, is_later))
+                  (load_stored p _ u.bytes (words.register Rax)
+                    ∙ has_bit
+                    ∙ ap (λ flags. bit (test NotEqual flags)) has_flags)
+                  spells)
+
+    pub run_fill_from_four : (from to later : ℕ) (s : Core) (tests signed : Bool)
+        → (FillField this.plan target 0 (four_words depth) Bits64 2
+              ▹ FillSecond this.plan tests later target (four_words depth) signed)
+            at from to
+        → scope.depth ≤ later
+        → Ready scope scope.bottom locals h.shared (kept s)
+        → IsWidened this depth n s.bytes
+        → Spells (word n 0 + 2 ^ 64 * word n 1) 16 first
+        → SpellsSecond n tests signed
+        → Filled to
+        → At aim tree h from s
+    run_fill_from_four from to later s tests signed code is_later ready is_widened is_first
+          is_second rest =
+        assuming λ well_formed _.
+          let room = room_of ready well_formed depth is_deep in
+          let start = start_of this depth in
+          let depths : (depth + 32 ≤ widened depth) × (widened depth ≤ this.plan.greatest_depth) =
+            (deeper_bound depth 32, is_widened.has_room) in
+          let has : HasSlots start 4 (word n) s.bytes = record { each = is_widened.each } in
+          let (building, no_fields) =
+            Constructs.starts_building at aim tree h scope locals is_running target ty 0 values
+              can_hold s ready well_formed in
+          run_fill_pair from _ s 0 first (room.place (widened depth) 32 depths) refl building
+            no_fields
+            (λ t now fields keeps.
+              run_fill_second _ to later t tests signed code.rest is_later now fields
+                (record {
+                  has_room = is_widened.has_room;
+                  each = λ i is_inside.
+                      kept_word s.bytes t.bytes _ keeps
+                        (omega only (depths, room.is_inside, is_deep, is_inside))
+                      ∙ is_widened.each i is_inside;
+                })
+                is_second rest)
+            _ _ code.first (omega only (depths, room.is_inside, is_deep))
+            (pair_at has 0 _ (omega only))
+            (word-lt (2 ^ 64) (omega only) n 0, word-lt (2 ^ 64) (omega only) n 1) is_first

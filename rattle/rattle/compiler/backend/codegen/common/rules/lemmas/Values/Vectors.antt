@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A vector's image has the numbers of its lanes, one after another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.o3_rules.specs.Lemmas.Images.Building use image_of_fields, in_field, in_tag, is_padding
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use image_of_encoded, image_size
+from Rattle.o3_rules.specs.Lemmas.Values.Computing use valid_of_image
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use IsValid
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_number, number_of_image
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsScalar, Spells, provenance_of
+pub from Rattle.o3_tracking.specs.Numbers use IsOfLanes
+from Rattle.x64_refinement.specs.Convention use type_of, word_bytes
+from Rattle.x64_refinement.specs.Internal.Shapes use tag_for
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    IsLaidOutAs, encoded_vector, vector_of, whole_layout
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use element_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use size_of_layout
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Layout.Shapes use tag_of_variant
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use Ty, non_null, raw_pointer
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use
+    Value, Values, aggregate, byte, from_values, no_provenance, to_values, uninit
+from RattleLists.Elements use at_below
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- One answer for each item makes a function of the position.
+pub answer_each :
+    {A B : Type 0} (items : List A) (IsFor : (index : ℕ) → A → B → Type 0) (otherwise : B)
+    → ((index : ℕ) (item : A) → get_elem? items index ≡ some item → (it : B) × IsFor index item it)
+    → (answer : ℕ → B) × ((index : ℕ) (item : A)
+        → get_elem? items index ≡ some item
+        → IsFor index item (answer index))
+answer_each [] _ otherwise _ = (λ _. otherwise, λ _ _ never. absurd (cc only never))
+answer_each (first ∷ rest) IsFor otherwise each =
+    let (own, is_own) = each 0 first refl in
+    let (later, are_later) =
+      answer_each rest (λ index. IsFor (suc index)) otherwise λ index. each (suc index) in
+    (elim [ zero ↦ own | suc index ↦ later index ],
+      elim [
+        | zero ↦ λ item found.
+            let same : first ≡ item = cc only found in subst (λ it. IsFor 0 it own) same is_own
+        | suc index ↦ are_later index
+      ])
+
+pub scalar_of_encoded : (target : Target) (ty : Ty) (nans : ℕ) (value : Value) (bytes : Bytes)
+    → bind (scalar_layout target ty) (λ (it : Layout). it.encode nans value) ≡ some bytes
+    → IsScalar value
+scalar_of_encoded _ Ty.unit _ (Value.any_bytes _ _) _ never = cc only never
+scalar_of_encoded _ _ _ (Value.any_bytes _ _) _ never = cc only never
+scalar_of_encoded _ Ty.unit _ (Value.aggregate _ _ _) _ never = cc only never
+scalar_of_encoded _ _ _ (Value.aggregate _ _ _) _ never = cc only never
+scalar_of_encoded _ _ _ _ _ _ = tt
+
+abbrev pub IsOfType : Ty → Value → Type 0
+IsOfType ty value =
+    (type_of value ≡ scalar ty)
+    ⊎ ((type_of value ≡ scalar raw_pointer) × (scalar ty ≡ scalar non_null))
+
+mod _ {declarations : Declarations} (is_for_x86 : declarations.target ≡ x86_64) {lane : Ty}
+    {count : ℕ} {layout : Layout} (laid_out : IsLaidOutAs declarations lane count layout) where
+  pub record HasLanes (value : Value) (image : Bytes) : Type 0 where
+    pub values : Values
+    pub is_vector : value ≡ aggregate (vector_of lane count) 0 values
+    pub is_counted : length (from_values values) ≡ count
+    pub bits : (index : ℕ) → ℕ
+    pub each : (index : ℕ) (own : Value)
+        → get_elem? (from_values values) index ≡ some own
+        → Spells (bits index) own layout.size (λ i. image (index * layout.size + i))
+          × IsValid own
+          × IsOfType lane own
+
+  is_whole : {value : Value} {image : Bytes} (it : IsImage declarations value image)
+      → type_of value ≡ vector_of lane count
+      → (whole_layout laid_out).encode it.nans value ≡ some image
+  is_whole {value} {image} it typed =
+      let found : some it.layout ≡ some (whole_layout laid_out) =
+        sym it.has_layout ∙ ap (layout_of declarations) typed ∙ laid_out.has_whole in
+      let same : it.layout ≡ whole_layout laid_out = cc only found in
+      subst (λ (own : Layout). own.encode it.nans value ≡ some image) same it.encodes
+
+  pub lanes_of_image : (value : Value) (image : Bytes)
+      → IsImage declarations value image
+      → type_of value ≡ vector_of lane count
+      → HasLanes value image
+  lanes_of_image value image it typed =
+      let lanes = encoded_vector laid_out it.nans value image (is_whole it typed) in
+      let (bits, each) =
+        answer_each (from_values lanes.values)
+          (λ index own n.
+            Spells n own layout.size (λ i. image (index * layout.size + i))
+            × IsValid own
+            × IsOfType lane own)
+          0
+          λ index own found.
+            let nans = it.nans / 256 ^ (index * layout.size) in
+            let (part, encodes, is_part) = lanes.each index own found in
+            let (is_image, has_size) =
+              image_of_encoded declarations (scalar lane) layout laid_out.has_lane own _ part
+                encodes in
+            let size = sym (image_size declarations is_image) ∙ has_size in
+            let is_scalar = scalar_of_encoded declarations.target lane _ own part (
+              ap (λ found. bind found λ (one : Layout). one.encode nans own) laid_out.has_lane
+              ∙ encodes) in
+            let (n, spells) = number_of_image declarations is_for_x86 own part is_image is_scalar in
+            (n,
+              (record {
+                is_number = spells.is_number;
+                is_small = rw (← size) spells.is_small;
+                each = λ i inside. is_part i inside ∙ spells.each i (omega only (inside, size));
+              },
+              valid_of_image declarations is_for_x86 own part is_image,
+              (own_layout declarations (scalar lane) layout nans own part laid_out.has_lane
+                encodes).4)) in
+      record {
+        values = lanes.values;
+        is_vector = lanes.is_vector;
+        is_counted = lanes.is_counted;
+        bits = bits;
+        each = each;
+      }
+
+  pub image_of_lanes : (values : List Value) (bits : ℕ → ℕ) (other : Bytes)
+      → IsImage declarations (aggregate (vector_of lane count) 0 (to_values values)) other
+      → is_some
+          ((whole_layout laid_out).encode 0 (aggregate (vector_of lane count) 0 (to_values values)))
+        ≡ true
+      → ((index : ℕ) (own : Value)
+          → get_elem? values index ≡ some own
+          → IsNumberOf (bits index) own × (provenance_of own ≡ no_provenance))
+      → (image : Bytes) × IsImage declarations
+          (aggregate (vector_of lane count) 0 (to_values values))
+          image
+        × IsOfLanes count layout.size bits image
+        × ((index : ℕ) (own : Value)
+            → get_elem? values index ≡ some own
+            → bits index < 256 ^ layout.size)
+  unfolding tag_for
+  image_of_lanes values bits other it is_typed each =
+      let ty = vector_of lane count in
+      let lanes =
+        encoded_vector laid_out it.nans (aggregate ty 0 (to_values values)) other
+          (is_whole it refl) in
+      let alike : to_values values ≡ lanes.values = cc only lanes.is_vector in
+      let listed : values ≡ from_values lanes.values =
+        sym (from_values-to_values values) ∙ ap from_values alike in
+      let counted : length values ≡ count = ap length listed ∙ lanes.is_counted in
+      let (images, are_images) =
+        answer_each values
+          (λ index own (image : Bytes).
+            IsImage declarations own image × Spells (bits index) own layout.size image)
+          (λ _. uninit)
+          λ index own found.
+            let (part, encodes, _) = lanes.each index own (rw (← listed) found) in
+            let (is_image, has_size) =
+              image_of_encoded declarations (scalar lane) layout laid_out.has_lane own _ part
+                encodes in
+            let size = sym (image_size declarations is_image) ∙ has_size in
+            let (image, is_own, spells) =
+              image_of_number declarations is_for_x86 (bits index) own part is_image
+                (each index own found).0 in
+            (image, (is_own, subst (λ n. Spells (bits index) own n image) size spells)) in
+      let (whole, is_image, parts) =
+        image_of_fields declarations ty 0 values images is_for_x86 (rw laid_out.has_whole is_typed)
+          λ index own found. (are_images index own found).0 in
+      let lane_size = size_of_layout declarations (scalar lane) layout laid_out.has_lane in
+      (whole, is_image,
+        λ offset _. elim (parts offset) [
+          | is_padding unset ↦ inl unset
+          | in_tag _ _ has_tag _ _ ↦ absurd (
+              cc only (
+                sym has_tag
+                ∙ ap (λ found. bind found λ own. tag_of_variant own 0) laid_out.has_shape))
+          | in_field index start i own listed_here is_at (inside, place) same ↦
+              let (is_lane, starts, _) =
+                element_at declarations is_for_x86 ty (scalar lane) own count index start
+                  (ap is_some laid_out.has_whole) (inr refl) is_at in
+              let within : i < layout.size = rw (is_lane, lane_size) at inside in
+              let (value, found) = at_below values index listed_here in
+              inr (index, i, omega only (listed_here, counted), within,
+                place ∙ ap (λ n. n + i) (starts ∙ ap (λ n. index * n) lane_size),
+                same
+                  ∙ (are_images index value found).1.each i within
+                  ∙ ap (byte (word_bytes (bits index) i)) (each index value found).1)
+        ],
+        λ index own found. (are_images index own found).1.is_small)

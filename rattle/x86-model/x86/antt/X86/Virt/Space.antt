@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- How entries and exits switch address spaces.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Choice.Choice.{
+  entryKeepsBuffer, exitKeepsBuffer, guestSwitchKeepsPrefetch, pdptesPassStores,
+  switchLosesRegisters,
+}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqNat, mulNat, some, subBits, subNat, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.ControlReg
+use X86.Machine.Guest.GuestWalk.{Lookup-site}
+use X86.Machine.Guest.TlbFlush
+use X86.Machine.Memory.Fence.{drain}
+use X86.Machine.Request.{VirtReq}
+use X86.Machine.Request.Req.{changeTlb, virt}
+use X86.Sem.Access.{discardPrefetch, fence}
+use X86.Sem.PageRoot.{dropPdptes}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, ask, commit, pure, regs, showsIf, startRegs, unlessShown, when, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.GuestSpace.{GuestSpace, HostPaging, HostPaging-sameMode, blank as GuestSpace-blank}
+use X86.State.Interrupt.{Exception}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{
+  GuestAccessKind, Lookup, NestedFault, PageFaultCause, TlbFlush, TlbOp, eqGuestAccessKind,
+  eqNestedFaultCause,
+}
+use X86.State.Translation.NestedFaultCause.{misplaced, notPresent, permissions}
+use X86.State.Translation.TlbOp.{flush, newControls, settle, vmEntry}
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{Virt-persistVirt, Virt-setVirt}
+use X86.Virt.ControlMemory.{Virt-lease, Virt-misusedIf, Virt-occupy, Virt-storePhysical}
+
+unfoldable pub Regs-hostPaging : (r : Regs) → HostPaging
+Regs-hostPaging r = record {
+  lma = r.efer.lma;
+  la57 = r.cr4.la57;
+  pae = r.cr4.pae;
+  pse = r.cr4.pse;
+  nxe = r.efer.nxe;
+  cd = r.cr0.cd;
+  pat = r.pat;
+}
+
+-- The log of dirty pages has 512 entries and is filled downwards. SDM 3C 31.3.6,
+-- APM 2 15.25.15.
+unfoldable pub logRoom : (index : Bits 64) → Nat
+logRoom index = if Bits.toNat index <ᵇ 512 then Bits.toNat index + 1 else 0
+
+unfoldable pub Virt-changeTlb : (v : TlbOp) → Sem Unit
+Virt-changeTlb v = ask (changeTlb v)
+
+-- Before an entry or exit, with whether long mode is on after it.
+unfoldable pub Virt-leaveLongModeUnless : (long : Bool) → Sem Unit
+Virt-leaveLongModeUnless long = do
+  whenShownIf switchLosesRegisters ((← regs).efer.lma && ! long)
+      (Sem.forM ControlReg.forgetRegisters (List.range' 8 24))
+
+unfoldable pub Virt-flushEach : (flushes : List TlbFlush) → Sem Unit
+Virt-flushEach flushes = Sem.forM (λ f. Virt-changeTlb (flush f)) flushes
+
+-- The flushes come before the walker sees the new registers.
+unfoldable pub Virt-switchTo : (s : GuestSpace) (flushes : List TlbFlush) → Sem Unit
+Virt-switchTo s flushes = do
+  Virt-flushEach flushes
+  Virt-setVirt λ v. record v { space = s }
+  commit
+  unlessShown guestSwitchKeepsPrefetch discardPrefetch
+
+-- Older stores reach memory first.
+unfoldable pub Virt-flush : (f : TlbFlush) → Sem Unit
+Virt-flush f = do fence drain; Virt-changeTlb (flush f)
+
+-- Take over what is cached for the new space.
+unfoldable pub Virt-adoptCached : Sem Unit
+Virt-adoptCached = do Virt-changeTlb vmEntry; Virt-misusedIf (← ask (virt VirtReq.unflushed))
+
+unfoldable pub Virt-enterSpace : (s : GuestSpace) → Sem Unit
+Virt-enterSpace s = do
+  unlessShown entryKeepsBuffer (fence drain)
+  Virt-switchTo s (if s.asid == 0 # 32 then [ TlbFlush.withoutVpids ] else [])
+  Virt-adoptCached
+
+-- An exit for a nested fault starts with this.
+unfoldable pub Virt-noteNestedFault : Exception → Sem Unit
+Virt-noteNestedFault (Exception.pageFault la acc (PageFaultCause.nested f)) = do
+  Virt-misusedIf (f.cause == misplaced)
+  let a = f.target.address
+  let q =
+      if f.target.purpose == GuestAccessKind.direct
+      then Lookup.physical a acc.kind
+      else Lookup.linear la acc
+  let site = Lookup-site q (Regs-paging (← regs)) a
+  when (f.cause == notPresent || f.cause == permissions)
+      (Virt-setVirt λ v. record v { space.refused = some site })
+Virt-noteNestedFault _ = pure tt
+
+unfoldable pub Virt-settleNestedFault : (r : Regs) → Sem Unit
+Virt-settleNestedFault r =
+    Sem.forM (λ site. Virt-changeTlb (settle site)) (List.ofOption r.virt.space.refused)
+
+-- The host's own translations may date from before the entry. An exit that flushes waits for
+-- older stores. An exit to PAE paging and an entry that fails need not.
+unfoldable pub Virt-leaveSpace : (refused : Option GuestSpace) → Sem Unit
+Virt-leaveSpace refused = do
+  let left = Option.or (Paging.space (Regs-paging (← startRegs))) refused
+  now ← regs
+  Virt-misusedIf (
+      now.cr0.pg
+      && Option.any (λ s. s.asid != 0 # 32 && ! HostPaging-sameMode s.host (Regs-hostPaging now))
+          left)
+  let shared = if Option.any (λ x. x.asid == 0 # 32) left then [ TlbFlush.withoutVpids ] else []
+  when (Virt.inGuest (← startRegs).virt) do
+    early ← showsIf pdptesPassStores (Paging.usesPae (Regs-paging now))
+    when (! early && ! (← showsIf exitKeepsBuffer (List.isEmpty shared))) (fence drain)
+  Virt-switchTo GuestSpace-blank shared
+  Virt-settleNestedFault now
+  dropPdptes
+  when (Paging.usesPae (Regs-paging (← regs))) (Virt-flushEach shared)
+  Virt-changeTlb newControls
+
+-- The processor may fill the free entries at any time.
+unfoldable pub Virt-openLog : (page index : Bits 64) → Sem Unit
+Virt-openLog page index = do
+  let free = 8 * logRoom index
+  when (free != 0) (Virt-occupy (Bits.toNat page) free)
+  when (free != pageBytes) (Virt-lease (Bits.toNat page + free) (pageBytes - free))
+
+-- No flag is set from here on. Returns the new index.
+unfoldable pub Virt-closeLog : (page index : Bits 64) → Sem (Bits 64)
+Virt-closeLog page index = do
+  Virt-persistVirt λ v. record v { space.logRoom = some 0 }
+  pages ← ask (virt VirtReq.logged)
+  Sem.forM
+      (λ x. Virt-storePhysical (Bits.toNat page + 8 * (Bits.toNat index - x.1)) (Bits.ofNat 64 x.0))
+      (List.zipIdx (List.reverse pages))
+  pure ((index - Bits.ofNat 64 (List.length pages)) &&& 0xFFFF # 64)
+
+unfoldable pub NestedFault-physical : (f : NestedFault) → Bits 64
+NestedFault-physical f = Bits.ofNat 64 f.target.address

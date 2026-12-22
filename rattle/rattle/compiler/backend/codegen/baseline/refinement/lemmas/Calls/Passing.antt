@@ -1,0 +1,462 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that passes all of a call's arguments, in either way.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Slot, Taken, after_argument, after_arguments, by_address, in_float, in_many_words,
+    in_two_words, in_word, next_slot, next_word, not_passed, padded, take_next, take_slot,
+    word_bytes
+from Rattle.x64_refinement.specs.Internal.Call use
+    Deliver, Pass, PassEach, PassPart, Suits, WordOfAs, address_depth, carrier, pass_depth,
+    word_depth
+from Rattle.x64_refinement.specs.Internal.Codegen use operand_repr, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsHoused, Plan, Repr, Scalar, ShapeId, a_bool, fixed_repr, is_long, repr_of, scalar_repr
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, HoldsIn, assuming, at_address, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use
+    HasLoaded, IsWord, PointsAt, Reads, after_flags, holds_loaded, in_local, load-two_words,
+    only_sets, run_address_of, run_local_word, run_scalar_word
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use
+    IsNext, IsReadyFor, Keeps, Making, carrier_is_free, float_is_next, keeps_reflexive, keeps_then,
+    kept_word, outgoing, run_deliver, takes_a_word, takes_two, takes_two_each, word_is_next
+from Rattle.x64_refinement.specs.Lemmas.Constants use
+    both_words, holds_constant, long_constant_fits, word_fits
+from Rattle.x64_refinement.specs.Lemmas.Copies use by_when
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept_as, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    local_place-as, place_has_room, repr_of_operand, run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+use RattleDenotation.Expressions
+from RattleLanguage.Bytes use Range, is_inside
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Operand, constant, copy
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) where
+  -- `HasArgument`, as the caller sees it before the call.
+  abbrev pub Passed : Passing → Value → Taken → Core → Type 0
+  Passed not_passed _ _ _ = Unit
+  Passed in_two_words value taken s = HoldsIn this m.heap.shared value (
+      word_bytes (
+        outgoing m s (next_word taken)
+        + 2 ^ 64 * outgoing m s (next_word (take_next in_word taken))))
+  Passed by_address value taken s = PointsAt m value (outgoing m s (next_word taken)) s.bytes
+  Passed passing value taken s =
+      HoldsIn this m.heap.shared value (word_bytes (outgoing m s (next_slot passing taken)))
+
+  abbrev pub AllPassed : List Passing → List Value → Taken → Core → Type 0
+  AllPassed (passing ∷ others) (value ∷ rest) taken s =
+      Passed passing value taken s × AllPassed others rest (after_argument passing taken) s
+  AllPassed _ _ _ _ = Unit
+
+  -- The fact holds from `t` on, for as long as what it rests on is kept.
+  pub record Settles (depth deep : ℕ) (taken more : Taken) (Fact : Core → Type 0) (s t : Core)
+      : Type 0 where
+    pub ready : IsReadyFor m t
+    pub keeps : Keeps m depth taken s t
+    pub fact : (u : Core) → Keeps m deep more t u → Fact u
+
+  abbrev pub HasRoomFor : Taken → Type 0
+  HasRoomFor taken = m.rsp + 8 * taken.stack ≤ m.scope.bottom
+
+  abbrev pub ReadsAll : List Operand → List Value → Type 0
+  ReadsAll [] [] = Unit
+  ReadsAll (source ∷ others) (value ∷ rest) = Reads m source value × ReadsAll others rest
+  ReadsAll _ _ = ⊥
+
+  pub reads_all : (sources : List Operand) (values : List Value)
+      → traverse (Expressions.read (the_context this) m.locals) sources ≡ some values
+      → ReadsAll sources values
+  reads_all [] [] _ = tt
+  reads_all [] _ finds = cc only finds
+  reads_all (source ∷ others) values finds =
+      let (value, is_read, later) =
+        bind_found (Expressions.read (the_context this) m.locals source) _ finds in
+      let (rest, are_read, are_all) =
+        bind_found (traverse (Expressions.read (the_context this) m.locals) others) _ later in
+      let same : (value ∷ rest) ≡ values = cc only are_all in
+      subst (ReadsAll (source ∷ others)) same (is_read, reads_all others rest are_read)
+
+mod _ (plan : Plan) (depth : ℕ) where
+  address_is_deeper : (source : Operand) → depth ≤ address_depth plan depth source
+  address_is_deeper (copy _) = omega only
+  address_is_deeper (constant _ _) = omega only
+
+  pass_is_deeper :
+      (passing : Passing) (source : Operand) → depth ≤ pass_depth plan depth passing source
+  pass_is_deeper by_address source = address_is_deeper source
+  pass_is_deeper _ _ = omega only
+
+  pub word_is_deeper : (repr : Repr) (source : Operand) → depth ≤ word_depth plan repr depth source
+  word_is_deeper (scalar_repr _) _ = omega only
+  word_is_deeper _ source = address_is_deeper source
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) where
+  pub deliver_loaded :
+      (depth deep : ℕ) (taken : Taken) (slot : Slot) (Means : ℕ → (ℕ → ℕ) → Type 0) {s t : Core}
+      → Deliver slot at from to
+      → IsNext taken slot
+      → HasRoomFor m (take_slot slot taken)
+      → depth ≤ deep
+      → HasLoaded m depth deep taken (carrier slot) Means s t
+      → ((u : Core)
+          → Settles m depth deep taken
+              (take_slot slot taken)
+              (λ v. Means (outgoing m v slot) v.bytes)
+              s u
+          → At aim tree m.heap to u)
+      → At aim tree m.heap from t
+  deliver_loaded depth deep taken slot Means {t = t} code is_next has_room is_deeper loaded rest =
+      run_deliver at m to t loaded.ready deep taken slot code is_next has_room
+        λ u ready keeps is_delivered. rest u (record {
+          ready = ready;
+          keeps = keeps_then 0 loaded.keeps keeps is_deeper (omega only);
+          fact = λ v later.
+              subst⁻¹ (λ word. Means word v.bytes)
+                (kept_word m taken slot is_next later ∙ is_delivered)
+                (loaded.means v.bytes
+                  λ a is_settled. later.bytes a (inl is_settled) ∙ keeps.bytes a (inl is_settled));
+        })
+
+-- Eight bytes of an operand. A constant's are any at all, unless it has 128 bits.
+abbrev IsPart : {linked : Linked} {this : Activation linked}
+    → Making this
+    → Operand
+    → (offset word : ℕ) (bytes : ℕ → ℕ) → Type 0
+IsPart m (copy local) offset word bytes =
+    word ≡ load 8 ((local_place m.scope local).start + offset) bytes
+IsPart {this} _ (constant ty bits) offset word _ =
+    is_long this.plan.shapes (repr_of this.plan.shapes ty) ≡ true → word ≡ word_at bits offset
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) (depth : ℕ)
+    (is_deep : m.scope.depth ≤ depth) (taken : Taken) where
+  run_part : (slot : Slot) (source : Operand) (size : ℕ) (shape : ShapeId) (offset : ℕ)
+      → PassPart this.plan slot source offset at from to
+      → operand_repr this.plan source ≡ fixed_repr size shape
+      → ((value : Value) × Reads m source value × HasRepr this (fixed_repr size shape) value)
+      → offset + 8 ≤ padded size
+      → IsNext taken slot
+      → HasRoomFor m (take_slot slot taken)
+      → ((t : Core)
+          → Settles m depth depth taken
+              (take_slot slot taken)
+              (λ v. IsPart m source offset (outgoing m v slot) v.bytes)
+              s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_part slot (copy local) size shape offset code is_repr _ is_inside is_next has_room rest =
+      let free = carrier_is_free taken slot is_next in
+      let fits : padded size ≤ (local_place m.scope local).size =
+        omega only (ap (λ (it : Range). it.size) (local_place-as m.scope local _ is_repr)) in
+      let address = (local_place m.scope local).start + offset in
+      run_local_word at m code.middle s ready free local size shape offset
+        (subst
+          (λ repr. WordOfAs this.plan repr (carrier slot) (copy local) offset at from code.middle)
+          is_repr code.first)
+        is_repr is_inside
+        λ flags.
+          deliver_loaded at m to depth depth taken slot (IsPart m (copy local) offset) code.rest
+            is_next has_room (omega only)
+            (after_flags flags (
+              only_sets ready free (load 8 address s.bytes) λ new same. sym (
+                load_cong 8 address address s.bytes new λ i is_byte.
+                  ap (λ n. n % 256)
+                    (same (address + i) (
+                      omega only
+                        ((in_local m s ready local (padded size) fits (address + i)
+                            (omega only (is_byte, is_inside))).1,
+                          is_deep))))))
+            rest
+  run_part slot (constant ty bits) size shape offset code is_repr (value, is_read, has_repr) _
+        is_next has_room rest =
+      let deliver = λ (t : Core).
+        deliver_loaded at m to depth depth taken slot (IsPart m (constant ty bits) offset) {s = s}
+          {t = t} code.rest is_next has_room (omega only) in
+      by_when (is_long this.plan.shapes (fixed_repr size shape)) _ at from code.middle
+        (subst
+          (λ repr.
+            WordOfAs this.plan repr (carrier slot) (constant ty bits) offset at from code.middle)
+          is_repr code.first)
+        (λ is_not is_empty. at_address is_empty (
+          deliver s
+            (record {
+              ready = ready;
+              keeps = keeps_reflexive;
+              means = λ _ _ is. absurd (cc only (is_not, rw is_repr at is));
+            })
+            rest))
+        λ is loads.
+          let (is_small, _) =
+            long_constant_fits this m.heap.shared ty bits value is_read s.bytes has_repr is in
+          run_load_word at _ (carrier slot) (word_at bits offset) loads
+            (word_fits bits offset is_small)
+            (deliver _
+              (only_sets ready (carrier_is_free taken slot is_next) (word_at bits offset)
+                λ _ _ _. refl)
+              rest)
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) (s : Core)
+    (ready : IsReadyFor m s) (depth : ℕ) (is_deep : m.scope.depth ≤ depth) (taken : Taken)
+    (are_bytes : (a : ℕ) → s.bytes a < 256) (u : Core) (keeps : Keeps m depth taken s u)
+    (value : Value) {size : ℕ} {shape : ShapeId}
+    (has_repr : HasRepr this (fixed_repr size shape) value) where
+  same_words : (local : Local) (count : ℕ)
+      → Reads m (copy local) value
+      → IsHoused this.plan local
+      → count ≤ padded (value_size (the_declarations this) value)
+      → load count (local_place m.scope local).start u.bytes
+        ≡ load count (local_place m.scope local).start s.bytes
+  same_words local count is_read is_housed is_inside =
+      let fits =
+        (place_has_room ready.frame local value
+          (ready.frame.has_values local value is_read).can_hold is_housed).0 in
+      load_cong count _ _ s.bytes u.bytes λ i is_byte.
+        ap (λ n. n % 256)
+          (keeps.bytes _ (
+            inl (
+              omega only
+                ((in_local m s ready local _ fits ((local_place m.scope local).start + i)
+                    (omega only (is_byte, is_inside))).1,
+                  is_deep))))
+
+  one_part : (source : Operand) (word : ℕ)
+      → operand_repr this.plan source ≡ fixed_repr size shape
+      → Reads m source value
+      → (0 < value_size (the_declarations this) value)
+        × (value_size (the_declarations this) value ≤ 8)
+      → IsPart m source 0 word u.bytes
+      → HoldsIn this m.heap.shared value (word_bytes word)
+  one_part (constant ty bits) _ _ is_read has_size _ =
+      let fits = long_constant_fits this m.heap.shared ty bits value is_read s.bytes has_repr in
+      (holds_constant this m.heap.shared ty bits value is_read _ has_repr
+        λ is. absurd (omega only (has_size, has_repr.1, (fits is).1))).0
+  one_part (copy local) word is_repr is_read has_size is_part =
+      subst⁻¹ (λ it. HoldsIn this m.heap.shared value (word_bytes it))
+        (is_part
+          ∙ ap (λ a. load 8 a u.bytes) (omega only)
+          ∙ same_words local 8 is_read (λ never. cc only (is_repr, never)) (omega only has_size))
+        (holds_loaded 8 _ s.bytes are_bytes has_size.1 (
+          (ready.frame.has_values local value is_read).holds
+            (kept_as this.plan local _ is_repr refl)))
+
+  two_parts : (source : Operand) (low high : ℕ)
+      → operand_repr this.plan source ≡ fixed_repr size shape
+      → Reads m source value
+      → (8 < value_size (the_declarations this) value)
+        × (value_size (the_declarations this) value ≤ 16)
+      → IsPart m source 0 low u.bytes
+      → IsPart m source 8 high u.bytes
+      → HoldsIn this m.heap.shared value (word_bytes (low + 2 ^ 64 * high))
+  two_parts (constant ty bits) _ _ is_repr is_read _ is_low is_high =
+      (holds_constant this m.heap.shared ty bits value is_read _ has_repr λ is _ _.
+        let wide = ap (is_long this.plan.shapes) is_repr ∙ is in
+        rw (is_low wide, is_high wide, both_words bits)).0
+  two_parts (copy local) low high is_repr is_read has_size is_low is_high =
+      let start = (local_place m.scope local).start in
+      let is_first : low ≡ load 8 start u.bytes =
+        is_low ∙ ap (λ a. load 8 a u.bytes) (omega only) in
+      let both : low + 2 ^ 64 * high ≡ load 16 start s.bytes = omega only (is_first, is_high,
+        load-two_words start u.bytes,
+        same_words local 16 is_read (λ never. cc only (is_repr, never)) (omega only has_size)) in
+      subst⁻¹ (λ it. HoldsIn this m.heap.shared value (word_bytes it)) both
+        (holds_loaded 16 start s.bytes are_bytes has_size.1 (
+          (ready.frame.has_values local value is_read).holds
+            (kept_as this.plan local _ is_repr refl)))
+
+-- What a type that goes in registers can be.
+pub float_repr : (repr : Repr) → Suits in_float repr → (kind : Scalar) × (repr ≡ scalar_repr kind)
+float_repr (scalar_repr kind) _ = (kind, refl)
+float_repr _ suits = absurd (grind_qf only suits)
+
+pub word_repr : (repr : Repr)
+    → Suits in_word repr
+    → ((kind : Scalar) × (repr ≡ scalar_repr kind))
+      ⊎ ((size : ℕ) × (shape : ShapeId) × (repr ≡ fixed_repr size shape) × (padded size ≡ 8))
+word_repr (scalar_repr kind) _ = inl (kind, refl)
+word_repr (fixed_repr size shape) suits = inr (size, shape, refl, grind_qf only suits)
+word_repr _ suits = absurd (grind_qf only suits)
+
+pub two_words_repr : (repr : Repr)
+    → Suits in_two_words repr
+    → (size : ℕ) × (shape : ShapeId) × (repr ≡ fixed_repr size shape) × (padded size ≡ 16)
+two_words_repr (fixed_repr size shape) suits = (size, shape, refl, grind_qf only suits)
+two_words_repr (scalar_repr a_bool) suits = absurd (grind_qf only suits)
+two_words_repr _ suits = absurd (grind_qf only suits)
+
+pub settles_both :
+    {linked : Linked} {this : Activation linked} (m : Making this) {depth deep : ℕ} {taken : Taken}
+    {s t u : Core} (passing : Passing) (others : List Passing) (value : Value) (values : List Value)
+    → Settles m depth deep taken (after_argument passing taken) (Passed m passing value taken) s t
+    → Settles m deep this.plan.greatest_depth
+        (after_argument passing taken)
+        (after_arguments (passing ∷ others) taken)
+        (AllPassed m others values (after_argument passing taken))
+        t u
+    → depth ≤ deep
+    → Settles m depth this.plan.greatest_depth taken
+        (after_arguments (passing ∷ others) taken)
+        (AllPassed m (passing ∷ others) (value ∷ values) taken)
+        s u
+settles_both m {deep = deep} {taken = taken} {u = u} passing others value values first second
+      is_deeper =
+    record {
+      ready = second.ready;
+      keeps = keeps_then 2 first.keeps second.keeps is_deeper (takes_two passing taken);
+      fact = λ v later.
+          let as_deep : Keeps m deep (after_arguments (passing ∷ others) taken) u v = record {
+            r10 = later.r10;
+            words = later.words;
+            floats = later.floats;
+            bytes = λ a is_kept. later.bytes a (omega only is_kept);
+          } in
+          (first.fact v (
+              keeps_then _ second.keeps as_deep (omega only)
+                (takes_two_each others (after_argument passing taken))),
+            second.fact v later);
+    }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) (depth : ℕ)
+    (is_deep : m.scope.depth ≤ depth) (taken : Taken) (source : Operand) (value : Value)
+    (is_read : Reads m source value) where
+  pass_scalar : (slot : Slot) (kind : Scalar)
+      → PassPart this.plan slot source 0 at from to
+      → operand_repr this.plan source ≡ scalar_repr kind
+      → IsNext taken slot
+      → HasRoomFor m (take_slot slot taken)
+      → ((t : Core)
+          → Settles m depth depth taken
+              (take_slot slot taken)
+              (λ v. IsWord m value (outgoing m v slot) v.bytes)
+              s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  pass_scalar slot kind code is_repr is_next has_room rest =
+      run_scalar_word at m code.middle s ready (carrier_is_free taken slot is_next) depth value
+        source
+        (subst (λ repr. WordOfAs this.plan repr (carrier slot) source 0 at from code.middle) is_repr
+          code.first)
+        is_read
+        λ t loaded.
+          deliver_loaded at m to depth depth taken slot (IsWord m value) code.rest is_next has_room
+            (omega only) loaded rest
+
+  run_pass : (passing : Passing)
+      → Pass this.plan depth taken passing source at from to
+      → Suits passing (operand_repr this.plan source)
+      → HasRoomFor m (after_argument passing taken)
+      → ((t : Core)
+          → Settles m depth
+              (pass_depth this.plan depth passing source)
+              taken
+              (after_argument passing taken)
+              (Passed m passing value taken)
+              s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_pass not_passed code _ _ rest =
+      at_address code (rest s (record { ready = ready; keeps = keeps_reflexive; fact = λ _ _. tt }))
+  run_pass (in_many_words _) code _ _ _ = absurd code
+  run_pass by_address code _ has_room rest =
+      run_address_of at m code.middle s ready (carrier_is_free taken _ (word_is_next taken)) depth
+        value source code.first is_read (is_deep, omega only (has_room, (takes_a_word taken).2))
+        λ t loaded.
+          deliver_loaded at m to depth _ taken (next_word taken) (PointsAt m value) code.rest
+            (word_is_next taken) has_room (address_is_deeper this.plan depth source) loaded rest
+  run_pass in_float code suits has_room rest =
+      let (kind, is_repr) = float_repr (operand_repr this.plan source) suits in
+      pass_scalar (next_slot in_float taken) kind code is_repr (float_is_next taken) has_room rest
+  run_pass in_word code suits has_room rest =
+      elim (word_repr (operand_repr this.plan source) suits) [
+        | inl (kind, is_repr) ↦
+            pass_scalar (next_word taken) kind code is_repr (word_is_next taken) has_room rest
+        | inr (size, shape, is_repr, has_size) ↦ assuming λ well_formed _.
+            let has_repr =
+              subst (λ repr. HasRepr this repr value) is_repr
+                (repr_of_operand ready.frame source value is_read) in
+            run_part at m to s ready depth is_deep taken (next_word taken) source size shape 0 code
+              is_repr (value, is_read, has_repr) (omega only has_size) (word_is_next taken) has_room
+              λ t part. rest t (record {
+                ready = part.ready;
+                keeps = part.keeps;
+                fact = λ u later.
+                    one_part m s ready depth is_deep taken well_formed.has_bytes u
+                      (keeps_then 1 part.keeps later (omega only) (takes_a_word taken)) value
+                      has_repr source _ is_repr is_read (omega only (has_size, has_repr.1))
+                      (part.fact u later);
+              })
+      ]
+  run_pass in_two_words code suits has_room rest = assuming λ well_formed _.
+      let (size, shape, is_repr, has_size) = two_words_repr (operand_repr this.plan source) suits in
+      let has_repr =
+        subst (λ repr. HasRepr this repr value) is_repr
+          (repr_of_operand ready.frame source value is_read) in
+      let middle = take_next in_word taken in
+      run_part at m code.middle s ready depth is_deep taken (next_word taken) source size shape 0
+        code.first is_repr (value, is_read, has_repr) (omega only has_size) (word_is_next taken)
+        (omega only (has_room, (takes_a_word middle).2))
+        λ t low.
+          run_part at m to t low.ready depth is_deep middle (next_word middle) source size shape 8
+            code.rest is_repr (value, is_read, has_repr) (omega only has_size) (word_is_next middle)
+            has_room
+            λ u high. rest u (record {
+              ready = high.ready;
+              keeps = keeps_then 1 low.keeps high.keeps (omega only) (takes_a_word taken);
+              fact = λ v later.
+                  let after_low =
+                    keeps_then 1 high.keeps later (omega only) (takes_a_word middle) in
+                  two_parts m s ready depth is_deep taken well_formed.has_bytes v
+                    (keeps_then 1 low.keeps after_low (omega only) (takes_a_word taken)) value
+                    has_repr source _ _ is_repr is_read (omega only (has_size, has_repr.1))
+                    (low.fact v after_low) (high.fact v later);
+            })
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) (to : ℕ) where
+  -- No temporary is taken after the last argument, so from then on the whole frame is kept.
+  pub run_pass_each :
+      (passings : List Passing) (sources : List Operand) (values : List Value) (depth : ℕ)
+      (taken : Taken) {from : ℕ} (s : Core)
+      → PassEach this.plan depth taken passings sources at from to
+      → IsReadyFor m s
+      → m.scope.depth ≤ depth
+      → ReadsAll m sources values
+      → HasRoomFor m (after_arguments passings taken)
+      → ((t : Core)
+          → Settles m depth this.plan.greatest_depth taken
+              (after_arguments passings taken)
+              (AllPassed m passings values taken)
+              s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_pass_each [] [] _ _ _ s code ready _ _ _ rest =
+      at_address code (rest s (record { ready = ready; keeps = keeps_reflexive; fact = λ _ _. tt }))
+  run_pass_each (passing ∷ others) (source ∷ sources) (value ∷ values) depth taken s code ready
+        is_deep are_read has_room rest =
+      let more = after_argument passing taken in
+      let is_deeper = pass_is_deeper this.plan depth passing source in
+      run_pass at m code.middle s ready depth is_deep taken source value are_read.0 passing
+        code.first.code code.first.fact (omega only (has_room, (takes_two_each others more).2))
+        λ t first.
+          run_pass_each others sources values _ more t code.rest first.ready
+            (omega only (is_deep, is_deeper)) are_read.1 has_room
+            λ u later. rest u (settles_both m passing others value values first later is_deeper)
+  run_pass_each (_ ∷ _) (_ ∷ _) [] _ _ _ _ _ _ are_read _ _ = absurd are_read
+  run_pass_each _ _ _ _ _ _ code _ _ _ _ _ = absurd code

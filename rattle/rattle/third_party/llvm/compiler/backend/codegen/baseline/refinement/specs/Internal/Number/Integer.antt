@@ -1,0 +1,202 @@
+-- ===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- The code that `src/number/integer.rt` emits.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Nothing, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use bit, bit_count
+from Rattle.x64_refinement.specs.Instructions use
+    Adc, Add, Alu, AluOp, And, Below, Bits, Cmov, Cmp, Condition, Equal, Imm, Jump, Less, Lzcnt,
+    Mov, MovAbs, Mul, NotEqual, Or, Popcnt, R11, R8, Rax, Rcx, Rdi, Rdx, Reg, Register, Rsi, Sar,
+    Shift, ShiftImm, ShiftOp, Shl, Shr, Source, Sub, Tzcnt, Xor
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Extend, JumpWhen, LoadWord, Never, ZeroExtendTo, has_sign, scalar_width, small
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar
+from Rattle.x64_refinement.specs.Internal.Number.Float use Mask, SetBit
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Syntax use
+    BinaryOp, Mode, UnaryOp, abs, bit_deposit, bit_extract, carryless_mul, count_ones,
+    leading_zeros, reverse_bits, rotate_left, rotate_right, saturating, shl, shr, swap_bytes,
+    trailing_zeros
+from std.Bool use Bool, cond, false, true
+
+abbrev pub all_ones : Source
+all_ones = Imm (negsuc 0)
+
+abbrev pub bits_in : Scalar → ℕ
+bits_in kind = bit_count (scalar_width kind)
+
+abbrev pub largest : Scalar → ℕ
+largest kind = 2 ^ (bits_in kind - bit (has_sign kind)) - 1
+
+abbrev pub smallest : Scalar → ℕ
+smallest kind = cond (has_sign kind) (2 ^ 64 - 1 - largest kind) 0
+
+abbrev pub less : (signed : Bool) → Condition
+less signed = cond signed Less Below
+
+abbrev pub rightward : (signed : Bool) → ShiftOp
+rightward signed = cond signed Sar Shr
+
+-- ## Exact arithmetic, in `rdx:rax`
+
+abbrev pub SignOf : (to from : Register) (signed : Bool) → Fragment
+SignOf to from true = Is (Mov to (Reg from)) ▹ Is (ShiftImm Sar to 63)
+SignOf to _ false = Is (Mov to (small 0))
+
+abbrev pub AddExactly : (low high : AluOp) (signed : Bool) → Fragment
+AddExactly low high signed =
+    SignOf Rsi Rcx signed ▹ Is (Alu low Rax (Reg Rcx)) ▹ Is (Alu high Rdx (Reg Rsi))
+
+abbrev pub TakeBackSign : (factor other : Register) → Fragment
+TakeBackSign factor other =
+    SignOf Rsi factor true ▹ Is (Alu And Rsi (Reg other)) ▹ Is (Alu Sub Rdx (Reg Rsi))
+
+abbrev pub ExactProduct : (signed : Bool) → Fragment
+ExactProduct signed =
+    Is (Mov Rdi (Reg Rax))
+    ▹ Is (Mul Rcx)
+    ▹ When signed (TakeBackSign Rdi Rcx ▹ TakeBackSign Rcx Rdi)
+
+abbrev pub WrapAndTest : Scalar → Fragment
+WrapAndTest kind =
+    Is (Mov Rdi (Reg Rax))
+    ▹ Extend kind
+    ▹ SignOf Rsi Rax (has_sign kind)
+    ▹ Is (Alu Xor Rdi (Reg Rax))
+    ▹ Is (Alu Xor Rsi (Reg Rdx))
+    ▹ Is (Alu Or Rsi (Reg Rdi))
+
+abbrev pub ChooseLimit : Scalar → (signed : Bool) → Fragment
+ChooseLimit kind true =
+    LoadWord Rsi (smallest kind) ▹ Is (Alu Cmp Rdx (small 0)) ▹ Is (Cmov Less Rcx Rsi)
+ChooseLimit _ false = Is (Bits Popcnt Rdx Rdx)
+
+abbrev pub Narrow : Mode → Scalar → (signed : Bool) → Fragment
+Narrow saturating kind signed =
+    LoadWord Rcx (largest kind)
+    ▹ ChooseLimit kind signed
+    ▹ WrapAndTest kind
+    ▹ Is (Cmov NotEqual Rax Rcx)
+Narrow _ kind _ = Extend kind
+
+abbrev pub Ordering : (signed : Bool) → Fragment
+Ordering signed = SetBit NotEqual ▹ Is (Mov Rcx all_ones) ▹ Is (Cmov (less signed) Rax Rcx)
+
+-- ## Moving bits
+
+abbrev pub SwapGroups : (word : Register) (bits low_groups : ℕ) → Fragment
+SwapGroups word bits low_groups =
+    Is (MovAbs Rsi low_groups)
+    ▹ Is (Mov Rcx (Reg word))
+    ▹ Is (ShiftImm Shr Rcx bits)
+    ▹ Is (Alu And Rcx (Reg Rsi))
+    ▹ Is (Alu And word (Reg Rsi))
+    ▹ Is (ShiftImm Shl word bits)
+    ▹ Is (Alu Or word (Reg Rcx))
+
+abbrev pub ReverseInBytes : UnaryOp → (word : Register) → Fragment
+ReverseInBytes reverse_bits word =
+    SwapGroups word 4 0x0F0F_0F0F_0F0F_0F0F
+    ▹ SwapGroups word 2 0x3333_3333_3333_3333
+    ▹ SwapGroups word 1 0x5555_5555_5555_5555
+ReverseInBytes _ _ = Nothing
+
+abbrev pub Reverse : UnaryOp → (word : Register) → Fragment
+Reverse operator word =
+    SwapGroups word 32 0x0000_0000_FFFF_FFFF
+    ▹ SwapGroups word 16 0x0000_FFFF_0000_FFFF
+    ▹ SwapGroups word 8 0x00FF_00FF_00FF_00FF
+    ▹ ReverseInBytes operator word
+
+abbrev pub FunnelBy :
+    Scalar → (forward : ShiftOp) (kept : Register) (back : ShiftOp) (other : Register) → Fragment
+FunnelBy kind forward kept back other =
+    ZeroExtendTo (scalar_width kind)
+    ▹ Is (Shift forward kept)
+    ▹ Is (Alu Xor Rcx (small (bits_in kind - 1)))
+    ▹ Is (ShiftImm back other 1)
+    ▹ Is (Shift back other)
+    ▹ Is (Alu Or Rax (Reg Rdx))
+
+abbrev pub Funnel : (to_the_left : Bool) → Scalar → Fragment
+Funnel true kind = FunnelBy kind Shl Rdx Shr Rax
+Funnel false kind = FunnelBy kind Shr Rax Shl Rdx
+
+abbrev pub MoveByMask : (deposits : Bool) → Fragment
+MoveByMask deposits = WithLabel λ start. WithLabel λ next. WithLabel λ finished.
+    Is (Mov Rdi (Reg Rax))
+    ▹ Is (Mov Rax (small 0))
+    ▹ Is (Mov Rdx (small 1))
+    ▹ Binds start
+    ▹ JumpWhen Rcx Equal (small 0) finished
+    ▹ Is (Mov Rsi (small 0))
+    ▹ Is (Alu Sub Rsi (Reg Rcx))
+    ▹ Is (Alu And Rsi (Reg Rcx))
+    ▹ Is (Alu Xor Rcx (Reg Rsi))
+    ▹ Is (Mov R11 (Reg Rdi))
+    ▹ Is (Alu And R11 (Reg (cond deposits Rdx Rsi)))
+    ▹ JumpWhen R11 Equal (small 0) next
+    ▹ Is (Alu Or Rax (Reg (cond deposits Rsi Rdx)))
+    ▹ Binds next
+    ▹ Is (Alu Add Rdx (Reg Rdx))
+    ▹ RefersToLabel Jump start
+    ▹ Binds finished
+
+abbrev pub CarrylessProduct : Fragment
+CarrylessProduct = WithLabel λ start.
+    Is (Mov Rdi (Reg Rax))
+    ▹ Is (Mov Rax (small 0))
+    ▹ Is (Mov Rdx (small 0))
+    ▹ Is (Mov R8 (small 64))
+    ▹ Binds start
+    ▹ Is (Alu Add Rax (Reg Rax))
+    ▹ Is (Alu Adc Rdx (Reg Rdx))
+    ▹ SignOf Rsi Rcx true
+    ▹ Is (Alu And Rsi (Reg Rdi))
+    ▹ Is (Alu Xor Rax (Reg Rsi))
+    ▹ Is (Alu Add Rcx (Reg Rcx))
+    ▹ Is (Alu Sub R8 (small 1))
+    ▹ JumpWhen R8 NotEqual (small 0) start
+
+abbrev pub LimitAmount : Scalar → Fragment
+LimitAmount kind = Is (Alu And Rcx (small (bits_in kind - 1)))
+
+abbrev pub Rotate : (to_the_left : Bool) → Scalar → Fragment
+Rotate to_the_left kind = LimitAmount kind ▹ Is (Mov Rdx (Reg Rax)) ▹ Funnel to_the_left kind
+
+-- The `match` in `move_bits`.
+abbrev pub MoveBits : BinaryOp → Scalar → Fragment
+MoveBits (shl _) kind = LimitAmount kind ▹ Is (Shift Shl Rax)
+MoveBits (shr _) kind = LimitAmount kind ▹ Is (Shift (rightward (has_sign kind)) Rax)
+MoveBits rotate_left kind = Rotate true kind
+MoveBits rotate_right kind = Rotate false kind
+MoveBits bit_deposit _ = MoveByMask true
+MoveBits carryless_mul _ = CarrylessProduct
+MoveBits bit_extract kind = ZeroExtendTo (scalar_width kind) ▹ MoveByMask false
+MoveBits _ _ = Never
+
+abbrev pub ReverseIn : UnaryOp → Scalar → Fragment
+ReverseIn operator kind =
+    Reverse operator Rax ▹ Is (ShiftImm (rightward (has_sign kind)) Rax (64 - bits_in kind))
+
+abbrev pub IntegerUnary : UnaryOp → Scalar → Fragment
+IntegerUnary (abs mode) kind =
+    SignOf Rcx Rax true ▹ Is (Alu Or Rcx (small 1)) ▹ ExactProduct true ▹ Narrow mode kind true
+IntegerUnary leading_zeros kind =
+    ZeroExtendTo (scalar_width kind)
+    ▹ Is (Bits Lzcnt Rax Rax)
+    ▹ Is (Alu Sub Rax (small (64 - bits_in kind)))
+IntegerUnary trailing_zeros kind = Mask Or Rax (2 ^ 64 - 2 ^ bits_in kind) ▹ Is (Bits Tzcnt Rax Rax)
+IntegerUnary count_ones kind = ZeroExtendTo (scalar_width kind) ▹ Is (Bits Popcnt Rax Rax)
+IntegerUnary swap_bytes kind = ReverseIn swap_bytes kind
+IntegerUnary reverse_bits kind = ReverseIn reverse_bits kind
+IntegerUnary _ _ = Never

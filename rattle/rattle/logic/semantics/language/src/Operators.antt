@@ -1,0 +1,318 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operators compute. `none` is undefined behavior, which a function's proof rules out.
+--
+-- A strict operator is undefined if an integer overflows, is divided by zero, or is shifted by a
+-- negative amount or by its width or more. So is a plain cast that would change the number.
+-- `Floats.antt` says what happens at a NaN.
+
+use Prim.Native.Nat
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use of_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use in_float, of_int, rounded, to_signed, whole
+from RattleIeee.Float use Float, canonical_nan, canonicalize, is_sign_negative, with_sign
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, magnitude, modulo, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌,
+    ◌-ℤ◌, ◌/ℤ◌
+from RattleLanguage.Bits use
+    bit_at, bits_reversed, bytes_swapped, carryless_product, count_places, deposited, extracted,
+    rotated_right
+from RattleLanguage.Floats use
+    FloatTy, as_float, as_float_type, common_type, float_result, float_value, forget_nan, is_pattern
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Ty, UnaryOp, WideOp, abs, add, any_nan, bit_and, bit_deposit,
+    bit_extract, bit_nand, bit_or, bit_xor, bool, canonical, carryless_mul, copy_sign, count_ones,
+    div, eq, ge, gt, i8, int, le, leading_zeros, lt, max, maximum, min, minimum, mul, ne, neg,
+    overflowing_add, overflowing_mul, overflowing_sub, raw_pointer, rem, reverse_bits, rotate_left,
+    rotate_right, saturating, shl, shr, sqrt, strict, sub, swap_bytes, three_way, to_whole,
+    trailing_zeros, unit, widening_carryless_mul, widening_mul, wrapping
+from RattleLanguage.Value use
+    Value, bits_type, bool, eqb_Format, eqb_IntTy, fits, float, from_bits, int, is_signed,
+    max_value, min_value, no_provenance, ptr, to_bits, unit, unsigned_of, width
+from native.Bool use eqb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, xor, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- An exact result, which has to fit its type.
+abbrev pub exact : IntTy → ℤ → Option Value
+exact ty n = only_if (fits ty n) (int ty n)
+
+-- A result that is truncated to its type's width.
+abbrev pub wrap : IntTy → ℤ → ℤ
+wrap ty n = from_bits ty (to_bits ty n)
+
+abbrev pub clamp : IntTy → ℤ → ℤ
+clamp ty n = cond (fits ty n) n (cond (ltb_ℤ n (pos 0)) (min_value ty) (max_value ty))
+
+abbrev pub int_result : Mode → IntTy → ℤ → Option Value
+int_result strict ty n = exact ty n
+int_result wrapping ty n = some (int ty (wrap ty n))
+int_result saturating ty n = some (int ty (clamp ty n))
+int_result any_nan _ _ = none
+
+abbrev pub bitwise : (ℕ → ℕ → ℕ) → IntTy → ℤ → ℤ → ℤ
+bitwise f ty a b = from_bits ty (f (to_bits ty a) (to_bits ty b))
+
+-- Both `MIN / -1` and `MIN % -1` overflow.
+abbrev pub quotient : Mode → IntTy → ℤ → ℤ → Option Value
+quotient mode ty a b = cond (eqb_ℤ b (pos 0)) none (int_result mode ty (a /ℤ b))
+
+abbrev pub shift : Mode → IntTy → (amount : ℤ) → (ℕ → ℤ) → Option Value
+shift strict ty (pos amount) f = only_if (ltb amount (width ty)) (int ty (f amount))
+shift wrapping ty amount f = some (int ty (f (modulo amount (width ty))))
+shift _ _ _ _ = none
+
+abbrev pub rotated : IntTy → ℤ → (to_the_right : ℤ) → Value
+rotated ty a amount =
+    int ty (from_bits ty (rotated_right (width ty) (to_bits ty a) (modulo amount (width ty))))
+
+abbrev pub ordering : ℤ → ℤ → ℤ
+ordering a b = cond (ltb_ℤ a b) (negsuc 0) (pos (cond (ltb_ℤ b a) 1 0))
+
+abbrev pub comparison : BinaryOp → ℤ → ℤ → Option Value
+comparison eq a b = some (bool (eqb_ℤ a b))
+comparison ne a b = some (bool (not (eqb_ℤ a b)))
+comparison lt a b = some (bool (ltb_ℤ a b))
+comparison le a b = some (bool (leb_ℤ a b))
+comparison gt a b = some (bool (ltb_ℤ b a))
+comparison ge a b = some (bool (leb_ℤ b a))
+comparison three_way a b = some (int i8 (ordering a b))
+comparison _ _ _ = none
+
+abbrev pub int_binary : BinaryOp → IntTy → ℤ → ℤ → Option Value
+int_binary (add mode) ty a b = int_result mode ty (a +ℤ b)
+int_binary (sub mode) ty a b = int_result mode ty (a -ℤ b)
+int_binary (mul mode) ty a b = int_result mode ty (a *ℤ b)
+int_binary (div mode) ty a b = quotient mode ty a b
+int_binary (rem mode) ty a b = bind (quotient mode ty a b) λ _. some (int ty (a %ℤ b))
+int_binary (min strict) ty a b = some (int ty (cond (ltb_ℤ b a) b a))
+int_binary (max strict) ty a b = some (int ty (cond (ltb_ℤ a b) b a))
+int_binary bit_and ty a b = some (int ty (bitwise Nat.bit_and ty a b))
+int_binary bit_or ty a b = some (int ty (bitwise Nat.bit_or ty a b))
+int_binary bit_xor ty a b = some (int ty (bitwise Nat.bit_xor ty a b))
+int_binary bit_nand ty a b =
+    some (int ty (bitwise (λ x y. 2 ^ width ty - 1 - Nat.bit_and x y) ty a b))
+int_binary (shl mode) ty a b = shift mode ty b λ amount. wrap ty (a *ℤ pos (2 ^ amount))
+int_binary (shr mode) ty a b = shift mode ty b λ amount. floor_div a (2 ^ amount)
+int_binary rotate_left ty a b = some (rotated ty a (neg_ℤ b))
+int_binary rotate_right ty a b = some (rotated ty a b)
+int_binary bit_deposit ty a b = some (int ty (bitwise (deposited (width ty)) ty a b))
+int_binary bit_extract ty a b = some (int ty (bitwise (extracted (width ty)) ty a b))
+int_binary carryless_mul ty a b = some (int ty (bitwise (carryless_product (width ty)) ty a b))
+int_binary op _ a b = comparison op a b
+
+abbrev pub bool_binary : BinaryOp → Bool → Bool → Option Bool
+bool_binary bit_and a b = some (a && b)
+bool_binary bit_or a b = some (a || b)
+bool_binary bit_xor a b = some (xor a b)
+bool_binary bit_nand a b = some (not (a && b))
+bool_binary eq a b = some (beq a b)
+bool_binary ne a b = some (xor a b)
+bool_binary lt a b = some (not a && b)
+bool_binary le a b = some (not a || b)
+bool_binary gt a b = some (a && not b)
+bool_binary ge a b = some (a || not b)
+bool_binary _ a b = none
+
+abbrev pub extreme : (wants_least : Bool) → Float → Float → Float
+extreme wants_least x y =
+    let is_less = Compare.lt x y || Compare.eq x y && is_sign_negative x in
+    cond (RattleIeee.Float.is_nan x || RattleIeee.Float.is_nan y) canonical_nan
+      (cond (beq is_less wants_least) x y)
+
+abbrev pub float_binary : BinaryOp → FloatTy → Float → Float → Option Value
+float_binary (add mode) ty x y = float_result mode ty (Arithmetic.add ty.format x y)
+float_binary (sub mode) ty x y = float_result mode ty (Arithmetic.sub ty.format x y)
+float_binary (mul mode) ty x y = float_result mode ty (Arithmetic.mul ty.format x y)
+float_binary (div mode) ty x y = float_result mode ty (Arithmetic.div ty.format x y)
+float_binary (rem mode) ty x y = float_result mode ty (Arithmetic.rem ty.format x y)
+float_binary (min mode) ty x y =
+    float_result mode ty (cond (RattleIeee.Float.is_nan x || Compare.lt y x) y x)
+float_binary (max mode) ty x y =
+    float_result mode ty (cond (RattleIeee.Float.is_nan x || Compare.lt x y) y x)
+float_binary (minimum mode) ty x y = float_result mode ty (extreme true x y)
+float_binary (maximum mode) ty x y = float_result mode ty (extreme false x y)
+float_binary eq _ x y = some (bool (Compare.eq x y))
+float_binary ne _ x y = some (bool (Compare.ne x y))
+float_binary lt _ x y = some (bool (Compare.lt x y))
+float_binary le _ x y = some (bool (Compare.le x y))
+float_binary gt _ x y = some (bool (Compare.lt y x))
+float_binary ge _ x y = some (bool (Compare.le y x))
+float_binary _ _ _ _ = none
+
+abbrev pub is_shift : BinaryOp → Bool
+is_shift (shl _) = true
+is_shift (shr _) = true
+is_shift rotate_left = true
+is_shift rotate_right = true
+is_shift _ = false
+
+abbrev pub binary_value : BinaryOp → Value → Value → Option Value
+binary_value op (int ty a) (int right_ty b) =
+    cond (is_shift op || eqb_IntTy ty right_ty) (int_binary op ty a b) none
+binary_value op (bool a) (bool b) = bind (bool_binary op a b) λ c. some (bool c)
+binary_value op (ptr a) (ptr b) = comparison op (pos a.address) (pos b.address)
+-- Only a `float` always has a sign to give.
+binary_value copy_sign a (float format bits) = bind (as_float a) λ (ty, x).
+    only_if (eqb_Format ty.format format)
+      (float_value ty (with_sign (is_sign_negative (of_bits format bits)) x))
+binary_value op a b = bind (as_float a) λ (left, x).
+    bind (as_float b) λ (right, y). bind (common_type left right) λ ty. float_binary op ty x y
+
+abbrev pub mul_add_value : Mode → (a b c : Value) → Option Value
+mul_add_value mode a b c = do
+  x ← as_float a
+  y ← as_float b
+  z ← as_float c
+  ty ← bind (common_type x.0 y.0) (common_type z.0)
+  float_result mode ty (Arithmetic.mul_add ty.format x.1 y.1 z.1)
+
+abbrev pub float_unary : UnaryOp → FloatTy → Float → Option Value
+float_unary neg ty x = some (float_value ty (RattleIeee.Float.neg x))
+float_unary (abs strict) ty x = some (float_value ty (with_sign false x))
+float_unary canonical ty x =
+    some (float_value (record ty { is_maybe_nan = false }) (canonicalize x))
+float_unary (sqrt mode) ty x = float_result mode ty (Arithmetic.sqrt ty.format x)
+float_unary (to_whole mode way) ty x = float_result mode ty (Arithmetic.to_whole way ty.format x)
+float_unary UnaryOp.is_nan _ x = some (bool (RattleIeee.Float.is_nan x))
+float_unary _ _ _ = none
+
+abbrev pub count_bits : IntTy → ℤ → ((bits place : ℕ) → Bool) → Option Value
+count_bits ty a test = some (int ty (pos (count_places (width ty) (test (to_bits ty a)))))
+
+abbrev pub unary_value : UnaryOp → Value → Option Value
+unary_value neg (int ty a) = exact ty (neg_ℤ a)
+unary_value (abs mode) (int ty a) =
+    cond (is_signed ty) (int_result mode ty (pos (magnitude a))) none
+unary_value UnaryOp.not (int ty a) = some (int ty (from_bits ty (2 ^ width ty - 1 - to_bits ty a)))
+unary_value leading_zeros (int ty a) = count_bits ty a λ bits place. eqb (bits / 2 ^ place) 0
+unary_value trailing_zeros (int ty a) = count_bits ty a λ bits place. eqb (bits % 2 ^ (place + 1)) 0
+unary_value count_ones (int ty a) = count_bits ty a bit_at
+unary_value swap_bytes (int ty a) =
+    some (int ty (from_bits ty (bytes_swapped (width ty) (to_bits ty a))))
+unary_value reverse_bits (int ty a) =
+    some (int ty (from_bits ty (bits_reversed (width ty) (to_bits ty a))))
+unary_value UnaryOp.not (bool a) = some (bool (not a))
+unary_value op a = bind (as_float a) λ (ty, x). float_unary op ty x
+
+abbrev pub as_integer : IntTy → Value → Option ℤ
+as_integer ty (int own n) = only_if (eqb_IntTy own ty) n
+as_integer _ _ = none
+
+abbrev pub carry_in : List Value → Option ℤ
+carry_in [] = some (pos 0)
+carry_in [ bool carry ] = some (pos (cond carry 1 0))
+carry_in _ = none
+
+abbrev pub with_overflow : IntTy → ℤ → Option (List Value)
+with_overflow ty n = some [ int ty (wrap ty n), bool (not (fits ty n)) ]
+
+-- The low half, which is unsigned, and then the high one.
+abbrev pub halves : IntTy → ℤ → Option (List Value)
+halves ty n =
+    some [ int (unsigned_of ty) (pos (to_bits ty n)), int ty (floor_div n (2 ^ width ty)) ]
+
+-- A sum or a difference may take a carry too, and a widening product two more numbers to add.
+abbrev pub int_wide : WideOp → IntTy → (a b : ℤ) (more : List Value) → Option (List Value)
+int_wide overflowing_add ty a b more = bind (carry_in more) λ c. with_overflow ty (a +ℤ b +ℤ c)
+int_wide overflowing_sub ty a b more = bind (carry_in more) λ c. with_overflow ty (a -ℤ b -ℤ c)
+int_wide overflowing_mul ty a b [] = with_overflow ty (a *ℤ b)
+int_wide widening_mul ty a b [] = halves ty (a *ℤ b)
+int_wide widening_mul ty a b [ third, fourth ] =
+    bind (as_integer ty third) λ c. bind (as_integer ty fourth) λ d. halves ty (a *ℤ b +ℤ c +ℤ d)
+int_wide widening_carryless_mul ty a b [] =
+    halves ty (pos (carryless_product (2 * width ty) (to_bits ty a) (to_bits ty b)))
+int_wide _ _ _ _ _ = none
+
+abbrev pub wide_values : WideOp → List Value → Option (List Value)
+wide_values op (int ty a ∷ second ∷ more) = bind (as_integer ty second) λ b. int_wide op ty a b more
+wide_values _ _ = none
+
+-- Shifts `high` and `low` as one number, by less than the width of one. A shift to the left gives
+-- the high half, and one to the right the low half.
+abbrev pub funnel_value : (to_the_left : Bool) → List Value → Option Value
+funnel_value to_the_left [ int ty high, second, int _ amount ] = bind (as_integer ty second) λ low.
+    let both = to_bits ty high * 2 ^ width ty + to_bits ty low in
+    shift strict ty amount λ n. wrap ty (pos (both / 2 ^ cond to_the_left (width ty - n) n))
+funnel_value _ _ = none
+
+abbrev pub binary_mode : BinaryOp → Mode
+binary_mode (add mode) = mode
+binary_mode (sub mode) = mode
+binary_mode (mul mode) = mode
+binary_mode (div mode) = mode
+binary_mode (rem mode) = mode
+binary_mode (min mode) = mode
+binary_mode (max mode) = mode
+binary_mode (minimum mode) = mode
+binary_mode (maximum mode) = mode
+binary_mode _ = strict
+
+abbrev pub unary_mode : UnaryOp → Mode
+unary_mode (sqrt mode) = mode
+unary_mode (to_whole mode _) = mode
+unary_mode _ = strict
+
+-- ---- Casts. Each takes the type to cast to, with `usize` and `isize` resolved.
+
+-- Loses nothing, so it takes no NaN. Between a float and an integer the number is whole, isn't -0,
+-- and is at most 2 ^ 24 or 2 ^ 53 in magnitude.
+abbrev pub cast_value : Ty → Value → Option Value
+cast_value (Ty.int ty) (int _ a) = exact ty a
+cast_value (Ty.int ty) (bool a) = some (int ty (pos (cond a 1 0)))
+cast_value (Ty.int ty) value =
+    bind (as_float value) λ (from, x). cond (whole from.format x) (exact ty (to_signed 64 x)) none
+cast_value to (int _ a) =
+    bind (as_float_type to)
+      λ ty. cond (in_float ty.format a) (float_result strict ty (of_int ty.format a)) none
+cast_value to value = bind (as_float_type to) λ ty.
+    bind (as_float value)
+      λ (_, x). cond (Compare.eq (rounded ty.format x) x) (float_result strict ty x) none
+
+-- Keeps an integer's low bits, or drops a float's fraction. What is left of a float has to fit.
+abbrev pub truncated_value : Ty → Value → Option Value
+truncated_value (Ty.int ty) (int _ a) = some (int ty (wrap ty a))
+truncated_value to (bool a) = cast_value to (bool a)
+truncated_value (Ty.int ty) value =
+    bind (as_float value)
+      λ (_, x). cond (RattleIeee.Float.is_nan x) none (exact ty (to_signed (width ty + 1) x))
+truncated_value _ _ = none
+
+-- Drops a float's fraction, and stops at the ends of the range. A NaN gives 0.
+abbrev pub saturated_value : Ty → Value → Option Value
+saturated_value (Ty.int ty) (int _ a) = int_result saturating ty a
+saturated_value (Ty.int ty) value =
+    bind (as_float value) λ (_, x). int_result saturating ty (to_signed (width ty) x)
+saturated_value _ _ = none
+
+-- From an integer or a float to the nearest float. This is how any `float` becomes a `maybe_nan`.
+abbrev pub rounded_value : Mode → Ty → Value → Option Value
+rounded_value any_nan (Ty.maybe_nan _) _ = none
+rounded_value mode to (int _ a) =
+    bind (as_float_type to) λ ty. float_result mode ty (of_int ty.format a)
+rounded_value mode to value =
+    bind (as_float_type to)
+      λ ty. bind (as_float value) λ (_, x). float_result mode ty (rounded ty.format x)
+
+-- Between a `float` and its bits.
+abbrev pub reinterpreted_value : Ty → Value → Option Value
+reinterpreted_value (Ty.int ty) (float format bits) =
+    only_if (eqb_IntTy ty (bits_type format)) (int ty (pos bits))
+reinterpreted_value (Ty.float format) (int ty (pos bits)) =
+    only_if (eqb_IntTy ty (bits_type format)) (float format bits)
+reinterpreted_value _ _ = none
+
+abbrev pub constant_value : Ty → (bits : ℕ) → Option Value
+constant_value unit bits = only_if (eqb bits 0) unit
+constant_value bool bits = only_if (ltb bits 2) (bool (eqb bits 1))
+constant_value (int ty) bits = only_if (ltb bits (2 ^ width ty)) (int ty (from_bits ty bits))
+constant_value (Ty.float format) bits = only_if (is_pattern format bits) (float format bits)
+constant_value (Ty.maybe_nan format) bits =
+    only_if (is_pattern format bits) (forget_nan format bits)
+constant_value raw_pointer bits = some (ptr (record { address = bits; provenance = no_provenance }))
+constant_value _ bits = none

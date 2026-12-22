@@ -1,0 +1,528 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Checked arithmetic, which is written in place.
+//!
+//! An operator is a scope that is named for its method, and whose last statement sets the result. The
+//! proof generator takes it as one step, and relies on these exact statements.
+//!
+//! | Source | On | Aborts if |
+//! |---|---|---|
+//! | `a + b` | Unsigned | `a > !b` |
+//! | `a - b` | Unsigned | `a < b` |
+//! | `a + b` | Signed | `(wrapping_add(a, b) < a) != (b < 0)` |
+//! | `a - b` | Signed | `(wrapping_sub(a, b) > a) != (b < 0)` |
+//! | `a * b` | Integers | `overflowing_mul(a, b).1` |
+//! | `a / b`, `%` | Integers | `b == 0`, or `b` is -1 and `a` is the least value |
+//! | `a << b`, `>>` | Integers | `b` is at least the width of `a` |
+//! | `a + b` and so on | Floats | Never: it works on `MaybeNan`, and then chooses the bits |
+//!
+//! A literal divisor or amount that passes its check gets none.
+//!
+//! An operator that wraps, as Rust's are in a crate without debug assertions, has no check and no
+//! scope. `+`, `-` and `*` give the wrapped result, `<<` and `>>` take the amount modulo the width,
+//! and `/` and `%` keep their checks.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Emitting use CanEmit, Continues };
+ghost {
+  from Rattle.elaborate.specs.Internal.Output use
+    WroteOperand, WroteRvalue, WroteVariable, operand_terms, operand_variables
+};
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, HasTy, HasTys };
+
+use crate::context::Context;
+use crate::emit::Emitter;
+use crate::op::{Number, Operator};
+use base::{ItemId, SmallVec};
+use body::{BinaryOp, Callee, Operand, Rvalue, Site, Statement, Step, UnaryOp, Variable};
+use types::{Head, IntTy, LangItem, Scalar, Ty};
+
+/// The left one and the right one.
+type Operands = (Operand, Operand);
+
+/// A word has this many bits on every target, and may have more.
+const LEAST_WORD_WIDTH: u64 = 32;
+
+/// In the order of `core::panicking::failed_operator`. All but the last two are overflows.
+#[derive(Clone, Copy)]
+enum Reason {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    Neg,
+    DivByZero,
+    RemByZero,
+}
+
+impl Emitter {
+    #[inline(never)]
+    pub(crate) fn assign_checked(
+        &mut self,
+        cx: &mut Context<'_>,
+        site: Site,
+        destination: Variable,
+        ty: Ty,
+        operator: Operator,
+        both: Operands,
+    )
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires destination { WroteVariable self.old.builder destination }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        if operator.wraps
+            && let Number::Int(int) = operator.on
+            && !matches!(operator.op, BinaryOp::Div | BinaryOp::Rem)
+        {
+            let value = self.wrapped(cx, ty, int, operator.op, both);
+            self.builder.push(site, Statement::Assign(destination, value));
+            return;
+        }
+        self.borrow_file_for_operation(cx);
+        let (op, start) = (operator.op, self.in_scope.len());
+        let scope = self.builder.named(self.span, operator.lang.name());
+        self.builder.begin_scope(scope);
+        match operator.on {
+            Number::Int(int) => {
+                let value = self.on_integers(cx, ty, int, operator, both);
+                self.builder
+                    .push(site, Statement::Assign(destination, value));
+            }
+            Number::Float(float) => {
+                let loose = cx.types.leaf(Head::Scalar(Scalar::MaybeNan(float)));
+                let value = self.on_floats(cx, ty, loose, op, both);
+                self.call_intrinsic(
+                    cx,
+                    site,
+                    destination,
+                    LangItem::ChooseBits,
+                    &[loose, ty],
+                    &[value],
+                );
+            }
+        }
+        self.end_scope(start);
+    }
+
+    /// Gives the result as a `loose`, which may be a NaN.
+    fn on_floats(
+        &mut self,
+        cx: &mut Context<'_>,
+        ty: Ty,
+        loose: Ty,
+        op: BinaryOp,
+        both: Operands,
+    ) -> Operand
+        requires types { HasTy cx.old.types ty × HasTy cx.old.types loose }
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        let left = self.result_of(cx, loose, LangItem::RoundingCast, &[ty, loose], &[both.0]);
+        let right = self.result_of(cx, loose, LangItem::RoundingCast, &[ty, loose], &[both.1]);
+        self.computed(cx, loose, Rvalue::Binary(op, left, right))
+    }
+
+    /// Writes the check, and gives the result.
+    fn on_integers(
+        &mut self,
+        cx: &mut Context<'_>,
+        ty: Ty,
+        int: IntTy,
+        operator: Operator,
+        both: Operands,
+    ) -> Rvalue
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        let (op, why) = (operator.op, overflow_of(operator.lang));
+        match op {
+            BinaryOp::Add | BinaryOp::Sub if int.is_signed() => {
+                return self.signed_sum(cx, why, ty, op, both);
+            }
+            BinaryOp::Mul => return self.product(cx, Some(why), ty, both),
+            BinaryOp::Add => {
+                let room = self.computed(cx, ty, Rvalue::Unary(UnaryOp::Not, copied(both.1)));
+                self.abort_if(cx, why, BinaryOp::Gt, copied(both.0), room);
+            }
+            BinaryOp::Sub => self.abort_if(cx, why, BinaryOp::Lt, copied(both.0), copied(both.1)),
+            BinaryOp::Div | BinaryOp::Rem => self.check_division(cx, why, ty, int, both),
+            BinaryOp::Shl | BinaryOp::Shr => self.check_amount(cx, why, int, both.1),
+            _ => {}
+        }
+        Rvalue::Binary(op, both.0, both.1)
+    }
+
+    /// The result of an operator that wraps, which is not a division.
+    fn wrapped(&mut self, cx: &mut Context<'_>, ty: Ty, int: IntTy, op: BinaryOp, both: Operands) -> Rvalue
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        match op {
+            BinaryOp::Add => Rvalue::Operand(self.result_of(cx, ty, LangItem::WrappingAdd, &[ty], &[both.0, both.1])),
+            BinaryOp::Sub => Rvalue::Operand(self.result_of(cx, ty, LangItem::WrappingSub, &[ty], &[both.0, both.1])),
+            BinaryOp::Mul => self.product(cx, None, ty, both),
+            BinaryOp::Shl | BinaryOp::Shr => {
+                let amount = self.within_width(cx, int, both.1);
+                Rvalue::Binary(op, both.0, amount)
+            }
+            _ => Rvalue::Binary(op, both.0, both.1),
+        }
+    }
+
+    /// A `u64` amount modulo the width of `int`, which is a power of two.
+    fn within_width(&mut self, cx: &mut Context<'_>, int: IntTy, amount: Operand) -> Operand
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote { WroteOperand self.old.builder amount }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        let ty = cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U64)));
+        let largest = match width_of(int) {
+            Some(bits) => Operand::Constant(self.ty(cx, ty), bits - 1),
+            None => {
+                let width = self.word_width(cx, ty);
+                let one = Operand::Constant(self.ty(cx, ty), 1);
+                self.computed(cx, ty, Rvalue::Binary(BinaryOp::Sub, width, one))
+            }
+        };
+        self.computed(cx, ty, Rvalue::Binary(BinaryOp::BitAnd, amount, largest))
+    }
+
+    /// Or a difference.
+    fn signed_sum(
+        &mut self,
+        cx: &mut Context<'_>,
+        why: Reason,
+        ty: Ty,
+        op: BinaryOp,
+        both: Operands,
+    ) -> Rvalue
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        let (lang, backward) = match op {
+            BinaryOp::Add => (LangItem::WrappingAdd, BinaryOp::Lt),
+            _ => (LangItem::WrappingSub, BinaryOp::Gt),
+        };
+        let zero = Operand::Constant(self.ty(cx, ty), 0);
+        let wrapped = self.result_of(cx, ty, lang, &[ty], &[copied(both.0), copied(both.1)]);
+        let went_back = self.truth(cx, backward, copied(wrapped), both.0);
+        let is_negative = self.truth(cx, BinaryOp::Lt, both.1, zero);
+        self.abort_if(cx, why, BinaryOp::Ne, went_back, is_negative);
+        Rvalue::Operand(wrapped)
+    }
+
+    /// Aborts on an overflow if there is a reason to give.
+    fn product(&mut self, cx: &mut Context<'_>, why: Option<Reason>, ty: Ty, both: Operands) -> Rvalue
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        let (site, boolean) = (Site::at(self.span), cx.types.boolean());
+        let pair_ty = cx.tuple(&[ty, boolean]);
+        let (variable, lang) = (self.temporary(cx, pair_ty), LangItem::OverflowingMul);
+        self.call_intrinsic(cx, site, variable, lang, &[ty, pair_ty], &[both.0, both.1]);
+
+        let (first, second) = (self.ty(cx, ty), self.ty(cx, boolean));
+        let pair = self.builder.place_of(variable);
+        let wrapped = self.builder.step(pair, Step::Field(0), first);
+        let flag = self.builder.step(pair, Step::Field(1), second);
+        if let Some(why) = why {
+            let overflows = self.computed(cx, boolean, Rvalue::Read(flag));
+            self.abort_on(cx, why, overflows);
+        }
+        Rvalue::Read(wrapped)
+    }
+
+    fn check_division(
+        &mut self,
+        cx: &mut Context<'_>,
+        why: Reason,
+        ty: Ty,
+        int: IntTy,
+        both: Operands,
+    )
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires wrote {
+            WroteOperand self.old.builder both.0 × WroteOperand self.old.builder both.1
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        if let Operand::Constant(_, bits) = both.1
+            && bits != 0
+            && !(int.is_signed() && bits as u128 & int.mask() == int.mask())
+        {
+            return;
+        }
+        let (dividend, divisor) = (copied(both.0), copied(both.1));
+        let zero = Operand::Constant(self.ty(cx, ty), 0);
+        let by_zero = match why {
+            Reason::Div => Reason::DivByZero,
+            _ => Reason::RemByZero,
+        };
+        self.abort_if(cx, by_zero, BinaryOp::Eq, divisor, zero);
+        if !int.is_signed() {
+            return;
+        }
+
+        let flipped = self.computed(cx, ty, Rvalue::Unary(UnaryOp::Not, divisor));
+        let is_minus_one = self.truth(cx, BinaryOp::Eq, flipped, zero);
+        let one = Operand::Constant(self.ty(cx, ty), 1);
+        let before = self.result_of(cx, ty, LangItem::WrappingSub, &[ty], &[dividend, one]);
+        let is_least = self.truth(cx, BinaryOp::Gt, before, dividend);
+        self.abort_if(cx, why, BinaryOp::BitAnd, is_minus_one, is_least);
+    }
+
+    /// The amount is a `u64`.
+    fn check_amount(&mut self, cx: &mut Context<'_>, why: Reason, int: IntTy, amount: Operand)
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote { WroteOperand self.old.builder amount }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let known = width_of(int);
+        if let Operand::Constant(_, bits) = amount
+            && bits < known.unwrap_or(LEAST_WORD_WIDTH)
+        {
+            return;
+        }
+        let ty = cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U64)));
+        let width = match known {
+            Some(bits) => Operand::Constant(self.ty(cx, ty), bits),
+            None => self.word_width(cx, ty),
+        };
+        self.abort_if(cx, why, BinaryOp::Ge, copied(amount), width);
+    }
+
+    fn word_width(&mut self, cx: &mut Context<'_>, ty: Ty) -> Operand
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        let word = cx.types.index();
+        let zero = Operand::Constant(self.ty(cx, word), 0);
+        let count = self.result_of(cx, word, LangItem::LeadingZeros, &[word], &[zero]);
+        self.result_of(cx, ty, LangItem::TruncatingCast, &[word, ty], &[count])
+    }
+
+    fn abort_if(
+        &mut self,
+        cx: &mut Context<'_>,
+        why: Reason,
+        op: BinaryOp,
+        left: Operand,
+        right: Operand,
+    )
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote {
+            WroteOperand self.old.builder left × WroteOperand self.old.builder right
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let condition = self.truth(cx, op, left, right);
+        self.abort_on(cx, why, condition);
+    }
+
+    fn abort_on(&mut self, cx: &mut Context<'_>, why: Reason, condition: Operand)
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote { WroteOperand self.old.builder condition }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let never = cx.types.leaf(Head::Never);
+        let byte = cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U8)));
+        let reason = Operand::Constant(self.ty(cx, byte), why as u64);
+        let location = self.parts_of_location(cx);
+        self.builder.begin_branch(Site::at(self.span), condition);
+        match location {
+            Some((file, number)) => {
+                let (site, result) = (Site::at(self.span), self.temporary(cx, never));
+                let failure = cx.memory.located_failure;
+                self.call_function(cx, site, result, failure, &[], &[reason, file, number]);
+            }
+            None => {
+                self.result_of(cx, never, LangItem::FailedOperator, &[], &[reason]);
+            }
+        }
+        self.push(Statement::Unreachable);
+        self.builder.end();
+    }
+
+    fn truth(
+        &mut self,
+        cx: &mut Context<'_>,
+        op: BinaryOp,
+        left: Operand,
+        right: Operand,
+    ) -> Operand
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote {
+            WroteOperand self.old.builder left × WroteOperand self.old.builder right
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        let boolean = cx.types.boolean();
+        self.computed(cx, boolean, Rvalue::Binary(op, left, right))
+    }
+
+    fn computed(&mut self, cx: &mut Context<'_>, ty: Ty, value: Rvalue) -> Operand
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types ty }
+        requires wrote { WroteRvalue self.old.builder value }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        let temporary = self.temporary(cx, ty);
+        self.push(Statement::Assign(temporary, value));
+        Operand::Move(temporary)
+    }
+
+    fn result_of(
+        &mut self,
+        cx: &mut Context<'_>,
+        ty: Ty,
+        lang: LangItem,
+        types: &[Ty],
+        operands: &[Operand],
+    ) -> Operand
+        requires types { HasTy cx.old.types ty × HasTys cx.old.types types.now }
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote {
+            (bound operands.now operand_variables ≤ self.old.builder.variables)
+            × (bound operands.now operand_terms ≤ self.old.builder.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        let (site, temporary) = (Site::at(self.span), self.temporary(cx, ty));
+        self.call_intrinsic(cx, site, temporary, lang, types, operands);
+        Operand::Move(temporary)
+    }
+
+    fn call_intrinsic(
+        &mut self,
+        cx: &mut Context<'_>,
+        site: Site,
+        destination: Variable,
+        lang: LangItem,
+        types: &[Ty],
+        operands: &[Operand],
+    )
+        requires known { CanEmit self.old cx.old.types × HasTys cx.old.types types.now }
+        requires destination { WroteVariable self.old.builder destination }
+        requires wrote {
+            (bound operands.now operand_variables ≤ self.old.builder.variables)
+            × (bound operands.now operand_terms ≤ self.old.builder.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        if let Some(id) = cx.required(self.span, lang) {
+            self.call_function(cx, site, destination, id, types, operands);
+        }
+    }
+
+    fn call_function(
+        &mut self,
+        cx: &mut Context<'_>,
+        site: Site,
+        destination: Variable,
+        id: ItemId,
+        types: &[Ty],
+        operands: &[Operand],
+    )
+        requires known { CanEmit self.old cx.old.types × HasTys cx.old.types types.now }
+        requires destination { WroteVariable self.old.builder destination }
+        requires wrote {
+            (bound operands.now operand_variables ≤ self.old.builder.variables)
+            × (bound operands.now operand_terms ≤ self.old.builder.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let mut terms = SmallVec::new();
+        for &ty in types {
+            terms.push(self.ty(cx, ty));
+        }
+        let arguments = self.builder.arguments(&[], terms.as_slice());
+        let callee = self.builder.callee(Callee::Function(id, arguments));
+        let given = self.builder.operands(operands);
+        self.builder
+            .push(site, Statement::Call(destination, callee, given));
+    }
+}
+
+fn overflow_of(lang: LangItem) -> Reason {
+    match lang {
+        LangItem::Add => Reason::Add,
+        LangItem::Sub => Reason::Sub,
+        LangItem::Mul => Reason::Mul,
+        LangItem::Div => Reason::Div,
+        LangItem::Rem => Reason::Rem,
+        LangItem::Shl => Reason::Shl,
+        LangItem::Shr => Reason::Shr,
+        _ => Reason::Neg,
+    }
+}
+
+/// In bits, unless it depends on the target.
+fn width_of(int: IntTy) -> Option<u64> {
+    match int {
+        IntTy::U8 | IntTy::I8 => Some(8),
+        IntTy::U16 | IntTy::I16 => Some(16),
+        IntTy::U32 | IntTy::I32 => Some(32),
+        IntTy::U64 | IntTy::I64 => Some(64),
+        IntTy::U128 | IntTy::I128 => Some(128),
+        IntTy::Usize | IntTy::Isize => None,
+    }
+}
+
+/// For any use but the last.
+fn copied(operand: Operand) -> Operand
+    ensures variables { operand_variables result ≡ operand_variables operand }
+    ensures terms { operand_terms result ≡ operand_terms operand }
+{
+    match operand {
+        Operand::Move(variable) => Operand::Copy(variable),
+        other => other,
+    }
+}

@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `main` sleeps until WORD is set, beside a worker that sleeps on the same word.
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Support.Twins use deadlocks, finds_deadlock
+from RattleContractsTests.Threads.Servers.Twins use with_a_word
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Body, Function, Intrinsic, Statement, Ty, acquire_release, constant, copy, function,
+    function_pointer, int, intrinsic, loop, non_null, return, skip, static_pointer, u32, u64, ◌⨾◌
+from RattleMachineTests.Build use first_call, fn, ◌≔◌
+from RattleSep.Conclusion use Guarantee, Guarantees
+from RattleSep.Outside use usual_outside
+from RattleTriples.Fold use may_deadlock
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+--     fn main() { spawn(worker); spawn(other); wait(&WORD, 0) }
+abbrev main : Function
+main = fn [] Ty.unit [ non_null, non_null, Ty.bool, Ty.unit ] λ word entry spawned done.
+    let start = λ (id : ℕ) (rest : Body).
+      entry ≔ function_pointer (function id [])
+      ⨾ spawned ≔ intrinsic Intrinsic.spawn [ copy entry, copy word, constant (int u64) 0 ]
+      ⨾ Statement.cond (copy spawned) skip (return (constant Ty.unit 0) ⨾ skip)
+      ⨾ rest in
+    word ≔ static_pointer 0
+    ⨾ start 1 (
+        start 2 (
+          done ≔ intrinsic Intrinsic.wait [ copy word, constant (Ty.int u32) 0 ]
+          ⨾ return (copy done)
+          ⨾ skip))
+
+abbrev in_turn : List (ℕ × ℕ)
+in_turn = [ (0, 30), (1, 30), (2, 30), (1, 30) ]
+
+abbrev strands_main : Program → Bool
+strands_main it = finds_deadlock it (first_call it []) usual_outside in_turn
+
+abbrev NeverEnds : Program → Type 1
+NeverEnds it =
+    (g : Guarantee)
+    → usual_outside ≡ g.outside
+    → may_deadlock g.fold ≡ false
+    → ¬ (Guarantees it (first_call it []) g)
+
+stranded : (it : Program) → strands_main it ≡ true → NeverEnds it
+stranded it found g is =
+    deadlocks it (first_call it []) g in_turn
+      (subst (λ outside. finds_deadlock it (first_call it []) outside in_turn ≡ true) is found)
+
+-- ---- A wake of one may pick the worker over the thread that is owed it.
+
+--     fn worker(word: &AtomicU32) { loop { wait(word, word.load()) } }
+abbrev worker : Function
+worker = fn [ non_null ] Ty.unit [ Ty.int u32, Ty.unit ] λ word was done.
+    loop (
+      was ≔ intrinsic (Intrinsic.atomic_load acquire_release (Ty.int u32)) [ copy word ]
+      ⨾ done ≔ intrinsic Intrinsic.wait [ copy word, copy was ]
+      ⨾ skip)
+    ⨾ skip
+
+--     fn other(word: &AtomicU32) { word.store(1); wake(word, count) }
+abbrev waker : (count : Option ℕ) → Function
+waker count = fn [ non_null ] Ty.unit [ Ty.unit ] λ word done.
+    done ≔ intrinsic (Intrinsic.atomic_store acquire_release (Ty.int u32))
+        [ copy word, constant (Ty.int u32) 1 ]
+    ⨾ done ≔ intrinsic Intrinsic.wake
+        (copy word ∷ elim count [ some n ↦ [ constant (Ty.int u32) n ] | none ↦ [] ])
+    ⨾ return (copy done)
+    ⨾ skip
+
+abbrev waking : (count : Option ℕ) → Program
+waking count = with_a_word [ main, worker, waker count ]
+
+pub the_worker_takes_the_wake : NeverEnds (waking (some 1))
+the_worker_takes_the_wake = stranded (waking (some 1)) refl
+
+waking_all_reaches_main : strands_main (waking none) ≡ false
+waking_all_reaches_main = refl
+
+-- ---- Nobody sets the word.
+
+--     fn worker(word: &AtomicU32) { loop { wait(word, 0) } }
+--     fn other(_: &AtomicU32) {}
+abbrev abandoned : Program
+abandoned = with_a_word [ main,
+    fn [ non_null ] Ty.unit [ Ty.unit ] λ word done.
+      loop (done ≔ intrinsic Intrinsic.wait [ copy word, constant (Ty.int u32) 0 ] ⨾ skip) ⨾ skip,
+    fn [ non_null ] Ty.unit [] λ _. return (constant Ty.unit 0) ⨾ skip ]
+
+pub both_sleep_on : NeverEnds abandoned
+both_sleep_on = stranded abandoned refl

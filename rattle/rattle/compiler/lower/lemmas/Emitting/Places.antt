@@ -1,0 +1,634 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How the stored places read in a scene, and the steps that find one.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.body.specs.Erasure use is_packed, is_slice
+from Rattle.body.specs.Lemmas.Built use is_some_and
+from Rattle.body.specs.Lemmas.Paths use of_step, of_variable, root_is_stored
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use in_field, in_memory, in_variable, single, ◌+++◌, ◌≔◌
+from Rattle.body.specs.Meaning use home_of, step_from
+from Rattle.body.specs.Storage use Stored, stored
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Tags.FunctionHome use the_tag
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types use term_at
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.Ranged use Ranged
+from Rattle.body.types use
+    function-Declaration as Declaration, function-Home as Home, handle-Variable as Variable,
+    place-Entry as Entry, place-Place as Place, place-Places as Places, place-Step as Step
+from Rattle.lower.specs.Internal.Emitting use
+    Finds, Stays, Uses, Writes, is_lang_type, is_packed_type, location_of
+from Rattle.lower.specs.Internal.Placing use IsMemory, field_of, has_odd_elements, words_into
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, place, tables, typed
+from Rattle.lower.specs.Known use Known, known_of
+from Rattle.lower.specs.Lemmas.Emitting.Locations use project_more
+from Rattle.lower.specs.Lemmas.Emitting.Scenes use is_declared, type_of_variable, used_is_checked
+from Rattle.lower.specs.Lemmas.Erasing.Terms use
+    is_scalar_term, packs_agree, scalars_agree, slices_agree
+from Rattle.lower.specs.Lemmas.Machines use place_is_used
+from Rattle.lower.specs.Lemmas.Sequences use
+    append_skip, appends_then, followed_by, keeps_then, keeps_work, kept_fits
+from Rattle.lower.specs.Lowers use listing
+from Rattle.lower.specs.Order use function_uses, is_scalar
+from Rattle.lower.specs.Terms use head
+from Rattle.lower.types use emitter-Emitter as Emitter, emitter-places-Location as Location
+from Rattle.mir.specs.Meaning use project, ty_of
+from Rattle.mir.types use
+    rvalue-Operand as Operand, rvalue-Projection as Projection, ty-Ty as mir-Ty
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.types use
+    head-Head as Head, head-Scalar as Scalar, lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IsSomeAnd, option_eq
+from RattleLemmas.Proofs.Lists.Appending use length-push
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil
+from RattleLemmas.Quantifiers use Contains
+from RattleLists.Cases use same_some
+from native.Bool use eqb, eqb as nat_eq
+from native.List use get_elem?, length, take, take-append_of_le, take_of_length-le
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌||◌
+from std.List use List, List as Vec, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Found : Type 0
+Found = Mir.Body × Lower.Location
+
+-- ## Steps
+
+pub finds_as : {old new : Emitter} (found : Location) {was spec : Scene → Option Found}
+    → ((s : Scene) → Fits s old → spec s ≡ was s)
+    → Finds old new found was
+    → Finds old new found spec
+finds_as _ same finds = (finds.0,
+    λ s fits. let (more, is_more, adds) = finds.1 s fits in (more, same s fits ∙ is_more, adds))
+
+pub finds_at_once : {old new : Emitter} (found : Location) {spec : Scene → Option Found}
+    → Stays old new
+    → ((s : Scene) → Fits s old → spec s ≡ some (Mir.skip, location_of new found))
+    → Finds old new found spec
+finds_at_once _ stays gives =
+    (stays.0, λ s fits. (Mir.skip, gives s fits, stays.1 ∙ sym (append_skip _)))
+
+abbrev pub leads_to : Option Mir.Body → Option Found → Option Found
+leads_to first rest = bind first λ before. bind rest λ (it : Found). some (before +++ it.0, it.1)
+
+pub finds_after :
+    {a b c : Emitter} (found : Location) (first : Scene → Option Mir.Body)
+    (rest : Scene → Option Found)
+    → Writes a b first
+    → Finds b c found rest
+    → Finds a c found λ s. leads_to (first s) (rest s)
+finds_after _ _ rest writes finds = (keeps_then writes.0 finds.0,
+    λ s fits.
+      let (own, is_own, adds_own) = writes.1 s fits in
+      let (more, is_more, adds_more) = finds.1 s (kept_fits writes.0 s fits) in
+      (own +++ more, ap (λ it. leads_to it (rest s)) is_own ∙ ap (leads_to (some own)) is_more,
+        appends_then own more writes.0 finds.0 adds_own adds_more))
+
+abbrev pub using : Option Found → (Lower.Location → Option Mir.Body) → Option Mir.Body
+using found act = bind found λ (it : Found). bind (act it.1) λ after. some (it.0 +++ after)
+
+pub uses_found :
+    {a b c : Emitter} (found : Location) (spec : Scene → Option Found)
+    (act : Scene → Lower.Location → Option Mir.Body)
+    → Finds a b found spec
+    → Writes b c (λ s. act s (location_of b found))
+    → Writes a c λ s. using (spec s) (act s)
+uses_found _ _ act finds writes = (keeps_then finds.0 writes.0,
+    λ s fits.
+      let (own, is_own, adds_own) = finds.1 s fits in
+      let (more, is_more, adds_more) = writes.1 s (kept_fits finds.0 s fits) in
+      (own +++ more, ap (λ it. using it (act s)) is_own ∙ ap (followed_by (some own)) is_more,
+        appends_then own more finds.0 writes.0 adds_own adds_more))
+
+pub without_last : {A : Type 0} (items : List A) (last : A) (count : ℕ)
+    → count ≡ length (items ++ [ last ])
+    → take (count - 1) (items ++ [ last ]) ≡ items
+without_last items last count is_all =
+    let same : count - 1 ≡ length items = omega only (is_all, length-push items last) in
+    rw same (take-append_of_le (length items) items [ last ] omega ∙ take_of_length-le items omega)
+
+-- Only a location in memory reads the projections.
+pub same_location : (old new : Emitter) (whole : Location)
+    → ((pointer : ℕ) (ty : mir-Ty)
+        → whole ≡ Location.Memory pointer ty
+        → new.work.projections ≡ old.work.projections)
+    → location_of new whole ≡ location_of old whole
+same_location _ _ (Location.Memory pointer ty) same = rw (same pointer ty refl)
+same_location _ _ _ _ = refl
+
+pub memory_is_found : (it : Emitter) (found : Location) (before more : Mir.Body) (at : Mir.Place)
+    → ◌≡◌ {A = Option Found} (some (before, in_memory at)) (some (more, location_of it found))
+    → IsMemory found
+memory_is_found _ (Location.Memory _ _) _ _ _ _ = tt
+memory_is_found _ _ _ _ _ never = cc only never
+
+pub memory_has_address : (s : Scene) (it : Emitter) (found : Location) (to ty : ℕ) (next : Found)
+    → Lower.by_address (lang s) (typed s) s.convention to ty (Mir.skip, location_of it found)
+      ≡ some next
+    → IsMemory found
+memory_has_address _ _ (Location.Memory _ _) _ _ _ _ = tt
+memory_has_address _ _ _ _ _ _ never = cc only never
+
+abbrev pub projected : Projection → Found → Option Found
+projected step (before, in_memory at) = some (before, in_memory (project at [ step ]))
+projected _ _ = none
+
+projects :
+    (it : Emitter) (longer : Vec Projection) (found : Location) (step : Projection)
+    (before : Mir.Body)
+    → longer ≡ it.work.projections ++ [ step ]
+    → IsMemory found
+    → projected step (before, location_of it found)
+      ≡ some (before, location_of (record it { work.projections = longer }) found)
+projects it _ (Location.Memory _ _) step _ pushed _ =
+    rw (pushed, project_more _ it.work.projections [ step ])
+projects _ _ _ _ _ _ never = absurd never
+
+pub finds_projected :
+    {old : Emitter} (new : Emitter) (longer : Vec Projection) (found : Location) (step : Projection)
+    (spec : Scene → Option Found)
+    → longer ≡ new.work.projections ++ [ step ]
+    → ((s : Scene) → Fits s old → IsMemory found)
+    → Finds old new found spec
+    → Finds old (record new { work.projections = longer }) found λ s. bind (spec s) (projected step)
+finds_projected new longer found step _ pushed memory finds =
+    (keeps_then finds.0 (keeps_work new _ refl),
+      λ s fits.
+        let (more, is_more, adds) = finds.1 s fits in
+        (more,
+          ap (λ it. bind it (projected step)) is_more
+            ∙ projects new longer found step more pushed (memory s fits),
+          adds))
+
+-- ## Fields of packed structs
+
+pub memory_is : (whole : Location)
+    → IsMemory whole
+    → (pointer : ℕ) × (ty : mir-Ty) × (whole ≡ Location.Memory pointer ty)
+memory_is (Location.Memory pointer ty) _ = (pointer, ty, refl)
+memory_is (Location.Variable _) never = absurd never
+memory_is (Location.Field _ _ _) never = absurd never
+
+pub field_keeps_memory : (whole : Location) (variant index : ℕ)
+    → IsMemory whole
+    → IsMemory (field_of whole variant index)
+field_keeps_memory (Location.Memory _ _) _ _ _ = tt
+field_keeps_memory (Location.Variable _) _ _ never = absurd never
+field_keeps_memory (Location.Field _ _ _) _ _ never = absurd never
+
+mod _ (s : Scene) (it : Emitter) where
+  abbrev pub select_at : (variant index : ℕ) → Location → Option Found
+  select_at variant index whole =
+      Lower.select (lang s) (typed s) s.convention variant index (Mir.skip, location_of it whole)
+
+  abbrev pub select_in_at : (packed : Bool) (variant index : ℕ) → Location → Option Found
+  select_in_at packed variant index whole =
+      Lower.select_in (lang s) (typed s) s.convention packed variant index
+        (Mir.skip, location_of it whole)
+
+  pub select_in_unaligned : (whole : Location) (packed : Bool) (variant index : ℕ)
+      → packed ≡ true
+      → IsMemory whole
+      → select_in_at packed variant index whole
+        ≡ bind (select_at variant index whole) (projected Projection.Unaligned)
+  select_in_unaligned (Location.Memory _ _) true _ _ _ _ = refl
+  select_in_unaligned (Location.Memory _ _) false _ _ never _ = absurd (true≢false (sym never))
+  select_in_unaligned (Location.Variable _) _ _ _ _ never = absurd never
+  select_in_unaligned (Location.Field _ _ _) _ _ _ _ never = absurd never
+
+  pub select_in_aligned : (whole : Location) (packed : Bool) (variant index : ℕ)
+      → (IsMemory whole → packed ≡ false)
+      → select_in_at packed variant index whole ≡ select_at variant index whole
+  select_in_aligned (Location.Memory _ _) true _ _ unpacked = absurd (true≢false (unpacked tt))
+  select_in_aligned (Location.Memory _ _) false _ _ _ = refl
+  select_in_aligned (Location.Variable _) true _ _ _ = refl
+  select_in_aligned (Location.Variable _) false _ _ _ = refl
+  select_in_aligned (Location.Field _ _ _) true _ _ _ = refl
+  select_in_aligned (Location.Field _ _ _) false _ _ _ = refl
+
+mod _ {old : Emitter} (whole found : Location) (variant index : ℕ) (packed : Scene → Bool) where
+  abbrev pub selects : Scene → Option Found
+  selects s =
+      Lower.select (lang s) (typed s) s.convention variant index (Mir.skip, location_of old whole)
+
+  abbrev pub selects_in : Scene → Option Found
+  selects_in s =
+      Lower.select_in (lang s) (typed s) s.convention (packed s) variant index
+        (Mir.skip, location_of old whole)
+
+  -- `select_in` when the whole is packed and in memory: what `select` found, then `Unaligned`.
+  pub finds_unaligned : (mid : Emitter) (longer : Vec Projection)
+      → longer ≡ mid.work.projections ++ [ Projection.Unaligned ]
+      → IsMemory whole
+      → ((s : Scene) → Fits s old → packed s ≡ true)
+      → found ≡ field_of whole variant index
+      → Finds old mid found selects
+      → Finds old (record mid { work.projections = longer }) found selects_in
+  finds_unaligned mid longer pushed memory is_packed form selected =
+      finds_as found
+        (λ s fits.
+          select_in_unaligned s old whole (packed s) variant index (is_packed s fits) memory)
+        (finds_projected mid longer found Projection.Unaligned selects pushed
+          (λ _ _. rw form (field_keeps_memory whole variant index memory)) selected)
+
+  -- `select_in` otherwise: what `select` found.
+  pub finds_aligned : {new : Emitter}
+      → ((s : Scene) → Fits s old → IsMemory whole → packed s ≡ false)
+      → Finds old new found selects
+      → Finds old new found selects_in
+  finds_aligned unpacked selected =
+      finds_as found
+        (λ s fits. select_in_aligned s old whole (packed s) variant index (unpacked s fits))
+        selected
+
+pub follows_by_loading : (s : Scene) (it : Emitter) (source : Location) (pointer pointee to : ℕ)
+    → ((local : ℕ) → source ≡ Location.Variable local → ⊥)
+    → to ≡ elim (Lower.mir_ty (lang s) (typed s) s.convention pointer) [
+      | Mir.raw_pointer ↦ Lower.raw_local (lang s) (typed s) s.convention
+      | _ ↦ Lower.cursor_local (lang s) (typed s) s.convention
+    ]
+    → Lower.follow (lang s) (typed s) s.convention pointer pointee (Mir.skip, location_of it source)
+      ≡ leads_to
+          (Lower.load_into (lang s) (typed s) s.convention to (location_of it source))
+          (some (Mir.skip, Lower.behind (lang s) (typed s) s.convention to pointee))
+follows_by_loading _ _ (Location.Variable local) _ _ _ never _ = absurd (never local refl)
+follows_by_loading _ _ _ _ _ _ _ same = rw same
+
+pub unless_raw : {A : Type 0} (ty : mir-Ty) (raw other : A)
+    → (ty ≡ mir-Ty.RawPointer → ⊥)
+    → other ≡ elim (ty_of ty) [ Mir.raw_pointer ↦ raw | _ ↦ other ]
+unless_raw mir-Ty.RawPointer _ _ never = absurd (never refl)
+unless_raw _ _ _ _ = refl
+
+-- ## Elements
+
+abbrev pub is_element : Step → Bool
+is_element (Step.Element _) = true
+is_element _ = false
+
+pub is_no_element :
+    (step : Step) → ((index : Variable) → step ≡ Step.Element index → ⊥) → false ≡ is_element step
+is_no_element (Step.Element index) never = absurd (never index refl)
+is_no_element _ _ = refl
+
+pub odd_by_step :
+    (number : Ty → ℕ) (it : Stored) (base : Syntax.Place) (step : Step) (ty : ℕ) (test : Bool)
+    → test ≡ is_element step
+    → has_odd_elements (step_from number it base step ty)
+      ≡ cond test (not (has_odd_elements base)) (has_odd_elements base)
+odd_by_step _ _ _ (Step.Element _) _ _ same = rw same
+odd_by_step _ _ _ _ _ _ same = rw same
+
+mod _ (s : Scene) where
+  abbrev scratch : ℕ → ℕ
+  scratch = Lower.scratch (lang s) (typed s) s.convention
+
+  takes_turns : (is_odd : Bool)
+      → cond (eqb (cond is_odd (scratch 7) (scratch 6)) (scratch 6)) (scratch 7) (scratch 6)
+        ≡ cond (not is_odd) (scratch 7) (scratch 6)
+  takes_turns true = grind_qf only
+  takes_turns false = grind_qf only
+
+  pub element_local_is : (at : Syntax.Place)
+      → Lower.element_local (lang s) (typed s) s.convention at
+        ≡ cond (has_odd_elements at) (scratch 7) (scratch 6)
+  element_local_is (Syntax.variable _) = refl
+  element_local_is (Syntax.element base _ _) =
+      ap (λ it. cond (eqb it (scratch 6)) (scratch 7) (scratch 6)) (element_local_is base)
+      ∙ takes_turns (has_odd_elements base)
+  element_local_is (Syntax.deref base _) = element_local_is base
+  element_local_is (Syntax.field base _ _) = element_local_is base
+  element_local_is (Syntax.payload base _ _ _) = element_local_is base
+
+  -- ## Two words
+
+  abbrev pub subtract : (count : ℕ) → Mir.Operand → Mir.Body
+  subtract count amount = count ≔ Mir.binary (Mir.sub Mir.strict) Mir.usize (Mir.copy count) amount
+
+  pub words_in_turn : (second : ℕ) (whole : Lower.Location)
+      → let word = λ (index to : ℕ).
+        using
+          (Lower.select (lang s) (typed s) s.convention 0 index (Mir.skip, whole))
+          (Lower.load_into (lang s) (typed s) s.convention to) in
+        words_into s second whole
+        ≡ followed_by (word 1 second) (word 0 (Lower.cursor_local (lang s) (typed s) s.convention))
+  words_in_turn _ (in_variable _) = refl
+  words_in_turn _ (in_field _ _ _) = refl
+  words_in_turn _ (in_memory _) = refl
+
+  pub slice_by_words : (index ty : ℕ) (whole : Lower.Location)
+      → let count = Lower.count_local (lang s) (typed s) s.convention in
+        let position = Lower.local_of (lang s) (typed s) s.convention index in
+        Lower.in_slice (lang s) (typed s) s.convention index ty (Mir.skip, whole)
+        ≡ bind
+            (leads_to
+              (followed_by (words_into s count whole) (
+                some (
+                  subtract count (Mir.copy position)
+                  +++ subtract count (Mir.constant Mir.usize 1))))
+              (some (Mir.skip,
+                Lower.behind
+                  (lang s)
+                  (typed s)
+                  s.convention
+                  (Lower.cursor_local (lang s) (typed s) s.convention)
+                  ty)))
+            (projected (Projection.Further (Operand.Copy position)))
+  slice_by_words _ _ (in_variable _) = refl
+  slice_by_words _ _ (in_field _ _ _) = refl
+  slice_by_words _ _ (in_memory _) = refl
+
+  pub array_by_projection : (index : ℕ) (found : Found)
+      → Lower.in_array (lang s) (typed s) s.convention index found
+        ≡ projected
+            (Projection.Element (Operand.Copy
+                (Lower.local_of (lang s) (typed s) s.convention index)))
+            found
+  array_by_projection _ (_, in_memory _) = refl
+  array_by_projection _ _ = refl
+
+  pub copies_found : (to ty second : ℕ) (found : Option Found)
+      → cond
+          (is_slice (lang s) (typed s).table ty)
+          (Lower.count_local (lang s) (typed s) s.convention)
+          (Lower.table_local (lang s) (typed s) s.convention)
+        ≡ second
+      → bind found (Lower.copy_words (lang s) (typed s) s.convention to ty)
+        ≡ using found λ whole. followed_by (words_into s second whole) (
+            some (
+              to ≔ Mir.construct
+                (Lower.mir_ty (lang s) (typed s) s.convention ty)
+                0
+                [ Mir.copy (Lower.cursor_local (lang s) (typed s) s.convention), Mir.copy second ]))
+  copies_found _ _ _ none _ = refl
+  copies_found _ _ _ (some (_, in_variable _)) same = rw (← same)
+  copies_found _ _ _ (some (_, in_field _ _ _)) _ = refl
+  copies_found _ _ _ (some (_, in_memory _)) same = rw (← same)
+
+-- ## Variables and places
+
+pub by_home : {A : Type 0} (home : Home) (test : Bool) (in_local other : A)
+    → test ≡ nat_eq (the_tag home) 0
+    → elim (home_of home) [ Syntax.in_local ↦ in_local | _ ↦ other ] ≡ cond test in_local other
+by_home Home.InLocal _ _ _ same = rw same
+by_home _ _ _ _ same = rw same
+
+type_of_step : (s : Scene) (base : Syntax.Place) (step : Step) (ty : ℕ)
+    → Syntax.type_of (typed s) (step_from (number s) (tables s) base step ty) ≡ some ty
+type_of_step _ _ Step.Deref _ = refl
+type_of_step _ _ _ _ = refl
+
+mod _ (s : Scene) where
+  mod _ (at : Place) (entry : Entry)
+      (found : get_elem? (tables s).places at.field-0 ≡ Some entry) where
+    pub is_variable :
+        entry.from ≡ None
+        → (place s at ≡ Syntax.variable entry.root.field-0)
+          × ((declared : Declaration) × (get_elem? (tables s).declarations entry.root.field-0
+                ≡ Some declared)
+              × (declared.ty ≡ entry.ty))
+    is_variable =
+        of_variable (number s) (tables s) s.function.body s.function.is_built at entry found
+
+    pub is_step : (parent : Place) (step : Step)
+        → entry.from ≡ Some (parent, step)
+        → place s at ≡ step_from (number s) (tables s) (place s parent) step (number s entry.ty)
+    is_step parent step from =
+        (of_step (number s) (tables s) s.function.body s.function.is_built at parent step entry
+          found from).1
+
+    type_of_entry : Syntax.type_of (typed s) (place s at) ≡ some (number s entry.ty)
+    type_of_entry = by_origin entry.from refl
+      where
+        by_origin : (from : _)
+            → entry.from ≡ from
+            → Syntax.type_of (typed s) (place s at) ≡ some (number s entry.ty)
+        by_origin None from =
+            let (same, (declared, is_listed, has_type)) = is_variable from in
+            ap (Syntax.type_of (typed s)) same
+            ∙ type_of_variable s entry.root.field-0 declared is_listed
+            ∙ ap (λ ty. some (number s ty)) has_type
+        by_origin (Some (parent, step)) from =
+            ap (Syntax.type_of (typed s)) (is_step parent step from)
+            ∙ type_of_step s (place s parent) step _
+
+-- What `Places`' readers say of an entry.
+abbrev pub Says : Places → Place → (Entry → Type 0) → Type 0
+Says places at = IsSomeAnd (get_elem? places.entries at.field-0)
+
+pub same_places :
+    {a b : Ranged} → a ≡ b → a.function.now.tables.places ≡ b.function.now.tables.places
+same_places = ap λ (it : Ranged). it.function.now.tables.places
+
+mod _ (it : Emitter) (places : Places)
+    (are_its : places ≡ it.function.function.now.tables.places) where
+  pub entry_of : (at : Place) (Holds : Entry → Type 0)
+      → Says places at Holds
+      → (entry : Entry) × (get_elem? (stored it.function.function.now.tables).places at.field-0
+          ≡ Some entry)
+        × Holds entry
+  entry_of at Holds says =
+      is_some_and _ Holds (subst (λ (its : Places). Says its at Holds) are_its says)
+
+  pub place_is_among_uses :
+      (at : Place) (ty : Ty) → Says places at (λ entry. ty ≡ entry.ty) → Uses it [ ty ]
+  place_is_among_uses at ty says =
+      let f = it.function.function.now in
+      let IsUsed = λ (own : Ty). Contains (function_uses f) own ⊎ (is_scalar f.table own ≡ true) in
+      let (entry, found, same) = entry_of at _ says in
+      All-cons IsUsed ty [] (subst IsUsed (sym same) (place_is_used f at.field-0 entry found))
+        (All-nil IsUsed)
+
+  mod _ (s : Scene) (fits : Fits s it) where
+    pub entry_in : (at : Place) (Holds : Entry → Type 0)
+        → Says places at Holds
+        → (entry : Entry) × (get_elem? (tables s).places at.field-0 ≡ Some entry) × Holds entry
+    entry_in at Holds says =
+        let (entry, found, holds) = entry_of at Holds says in
+        (entry,
+          subst (λ (f : Function). get_elem? (stored f.tables).places at.field-0 ≡ Some entry)
+            fits.erasure.0 found,
+          holds)
+
+    pub type_of_place : (at : Place) (ty : Ty)
+        → Says places at (λ entry. ty ≡ entry.ty)
+        → Syntax.type_of (typed s) (place s at) ≡ some (number s ty)
+    type_of_place at _ says =
+        let (entry, found, same) = entry_in at _ says in
+        type_of_entry s at entry found ∙ ap (λ own. some (number s own)) (sym same)
+
+    pub place_by_step : (at parent : Place) (step : Step) (ty : Ty)
+        → Says places at (λ entry. ty ≡ entry.ty)
+        → Says places at (λ entry. Some (parent, step) ≡ entry.from)
+        → place s at ≡ step_from (number s) (tables s) (place s parent) step (number s ty)
+    place_by_step at parent step _ has_type has_parent =
+        let (entry, found, same) = entry_in at _ has_type in
+        let (other, also, from) = entry_in at _ has_parent in
+        rw same (
+          is_step s at entry found parent step
+            (rw (same_some {a = entry} {b = other} (sym found ∙ also)) (sym from)))
+
+    pub locates_variable : (at : Place) (root : Variable) (ty : Ty) (declared : Declaration)
+        → Says places at (λ entry. ty ≡ entry.ty)
+        → Says places at (λ entry. None ≡ entry.from)
+        → Says places at (λ entry. root ≡ entry.root)
+        → get_elem? it.function.function.now.tables.declarations root.field-0 ≡ Some declared
+        → let local = it.first_variable + root.field-0 in
+          Lower.locate (lang s) (typed s) s.convention (place s at) ≡ elim (home_of declared.home) [
+            | Syntax.in_local ↦ some (Mir.skip, in_variable local)
+            | _ ↦ some (Mir.skip, Lower.behind (lang s) (typed s) s.convention local (number s ty))
+          ]
+    locates_variable at root ty declared has_type has_none has_root is_listed =
+        let (entry, found, same) = entry_in at _ has_type in
+        let (other, also, from) = entry_in at _ has_none in
+        let (third, too, is_root) = entry_in at _ has_root in
+        let roots : entry.root ≡ root =
+          rw (same_some {a = entry} {b = third} (sym found ∙ too)) (sym is_root) in
+        let (reads, (own, is_own, own_type)) =
+          is_variable s at entry found
+            (rw (same_some {a = entry} {b = other} (sym found ∙ also)) (sym from)) in
+        let there =
+          subst
+            (λ (f : Function).
+              get_elem? (stored f.tables).declarations root.field-0 ≡ Some declared)
+            fits.erasure.0 is_listed in
+        let types : declared.ty ≡ ty =
+          ap (λ (its : Declaration). its.ty)
+            (same_some {a = declared} {b = own} (sym there ∙ rw roots at is_own))
+          ∙ own_type
+          ∙ sym same in
+        rw (reads, roots, is_declared s root.field-0 declared there, types, fits.first_variable)
+
+    pub root_of_place : (at : Place) (root : _)
+        → Says places at (λ entry. root ≡ entry.root)
+        → Syntax.root_of (place s at) ≡ root.field-0
+    root_of_place at _ says =
+        let (entry, found, same) = entry_in at _ says in
+        root_is_stored (number s) (tables s) s.function.body s.function.is_built at entry found
+        ∙ rw same
+
+-- ## Types that are used
+
+pub is_same_id : (found : prelude-Option ℕ) (id : ℕ)
+    → option_eq eqb found (Some id) ≡ elim found [ Some its ↦ eqb its id | None ↦ false ]
+is_same_id None _ = refl
+is_same_id (Some _) _ = refl
+
+pub is_no_scalar : (its : Head)
+    → ((it : Scalar) → its ≡ Head.Scalar it → ⊥)
+    → elim its [ Head.Scalar _ ↦ true | _ ↦ false ] ≡ false
+is_no_scalar (Head.Scalar it) never = absurd (never it refl)
+is_no_scalar _ _ = refl
+
+mod _ {s : Scene} {it : Emitter} (fits : Fits s it) (ty : Ty) (uses : Uses it [ ty ]) where
+  same_table : it.function.function.now.table ≡ s.function.table
+  same_table = ap (λ (f : Function). f.table) fits.erasure.0
+
+  pub slice_is :
+      let is =
+        is_lang_type
+          (known_of it.items.now it.local_items.all.now)
+          it.function.function.now.table ty in
+      (is LangItem.RefSlice || is LangItem.MutSlice)
+      ≡ is_slice (lang s) (typed s).table (number s ty)
+  unfolding typed
+  slice_is =
+      let either = λ (known : Known) (table : Table).
+        is_lang_type known table ty LangItem.RefSlice
+        || is_lang_type known table ty LangItem.MutSlice in
+      ap (λ known. either known it.function.function.now.table) fits.known
+      ∙ ap (either s.known) same_table
+      ∙ sym (
+          slices_agree s.known s.function.generics s.function.table
+            (listing s.known s.function s.uses s.spare) fits.erasure.1.lists_all ty
+            (used_is_checked fits ty uses).0 (used_is_checked fits ty uses).1)
+
+  pub packed_is :
+      is_packed_type
+        (known_of it.items.now it.local_items.all.now)
+        it.function.function.now.table ty
+      ≡ is_packed (lang s) (typed s).table (number s ty)
+  unfolding typed
+  packed_is =
+      ap (λ known. is_packed_type known it.function.function.now.table ty) fits.known
+      ∙ ap (λ (table : Table). is_packed_type s.known table ty) same_table
+      ∙ sym (
+          packs_agree s.known s.function.generics s.function.table
+            (listing s.known s.function s.uses s.spare) fits.erasure.1.lists_all ty
+            (used_is_checked fits ty uses).0)
+
+  pub scalar_is :
+      is_scalar_term (term_at (typed s).table (number s ty))
+      ≡ elim (head it.function.function.now.table ty) [ Head.Scalar _ ↦ true | _ ↦ false ]
+  unfolding typed
+  scalar_is =
+      scalars_agree s.known s.function.generics s.function.table
+        (listing s.known s.function s.uses s.spare) fits.erasure.1.lists_all ty
+        (used_is_checked fits ty uses).0
+      ∙ rw same_table
+
+-- ## Replacing
+
+pub replace_fails : (s : Scene) (at : Syntax.Place) (value : Syntax.Operand) (witness : ℕ)
+    → Lower.call_drop (lang s) (typed s) s.convention at witness ≡ none
+    → Lower.lower_statement (lang s) (typed s) s.convention (Syntax.replace at value witness) ≡ none
+replace_fails s at value witness fails = by_type (Syntax.type_of (typed s) at) refl
+  where
+    by_type : (ty : Option ℕ)
+        → Syntax.type_of (typed s) at ≡ ty
+        → Lower.lower_statement (lang s) (typed s) s.convention (Syntax.replace at value witness)
+          ≡ none
+    by_type none found = rw found
+    by_type (some _) found = rw (found, fails)
+
+-- ## Switches
+
+mod _ (s : Scene) (at : Syntax.Place) (ty : ℕ) (has_type : Syntax.type_of (typed s) at ≡ some ty)
+    (arms : Mir.Arms) where
+  abbrev switch : Option Mir.Body
+  switch = Lower.switch_on (lang s) (typed s) s.convention at arms
+
+  pub switches_on_local :
+      is_scalar_term (term_at (typed s).table ty) ≡ true
+      → switch ≡ some (single (
+            Mir.switch
+              (Mir.copy (Lower.local_of (lang s) (typed s) s.convention (Syntax.root_of at)))
+              arms))
+  switches_on_local = by_term (term_at (typed s).table ty) refl
+    where
+      by_term : (term : Option Types.Term)
+          → term_at (typed s).table ty ≡ term
+          → is_scalar_term term ≡ true
+          → switch ≡ some (single (
+                Mir.switch
+                  (Mir.copy (Lower.local_of (lang s) (typed s) s.convention (Syntax.root_of at)))
+                  arms))
+      by_term (some (Types.scalar _)) found _ = rw (has_type, found)
+      by_term _ _ never = absurd (cc only never)
+
+  abbrev on_tag : Option Mir.Body
+  on_tag =
+      let tag = Lower.tag_local (lang s) (typed s) s.convention in
+      Lower.in_order
+        [ Lower.with_place (lang s) (typed s) s.convention at
+            (Lower.tag_into (lang s) (typed s) s.convention tag),
+          some (single (Mir.switch (Mir.copy tag) arms)) ]
+
+  pub switches_on_tag : is_scalar_term (term_at (typed s).table ty) ≡ false → switch ≡ on_tag
+  switches_on_tag = by_term (term_at (typed s).table ty) refl
+    where
+      by_term : (term : Option Types.Term)
+          → term_at (typed s).table ty ≡ term
+          → is_scalar_term term ≡ false
+          → switch ≡ on_tag
+      by_term (some (Types.scalar _)) _ never = absurd (cc only never)
+      by_term _ found _ = rw (has_type, found)

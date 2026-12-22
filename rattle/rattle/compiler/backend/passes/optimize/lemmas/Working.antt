@@ -1,0 +1,390 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From each pass's contract to a step between drafts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as Packed, body_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_optimizer.specs.Copies use
+    AreDefined, Holds, IsFinished, IsSpecialized, context_in, itself
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use scoped_more
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Typing use typed_more
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use writes_inside
+from Rattle.mir_optimizer.specs.Lemmas.Lists use both_true, mapped_at
+from Rattle.mir_optimizer.specs.Terms use AreLaidOut, Fits, IsClosed, KeepsItems, Known
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use HasTypes
+from Rattle.mir_optimizer.specs.Traversal.Scoping use below
+from Rattle.mir_optimizer.specs.Traversal.Writing use after_writing
+from Rattle.mir_optimizer.specs.Types.Draft use Draft
+from Rattle.mir_optimizer.specs.Waves.Working use
+    Derives, IsDerived, IsDraft, IsReady, Offering, nothing, with_declarations
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Body, Function, Local, Ty, local_types, skip
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleMirOptimizer.Copying use
+    Copies, CopiesAt, Host, Instances, IsPlaced, Starts, guest_of, host_of, local_type, names,
+    shifted, to_caller
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from RattleMirOptimizer.Operands use have_layouts, with_body
+from RattleMirOptimizer.Optimized use Pass, after_copying, after_pass, offering, or_else
+from RattleMirOptimizer.Proofs.Locals.WithBody use still_starts
+from RattleMirOptimizer.Proofs.Optimized.Passes use pass_starts
+from RattleMirOptimizer.Renaming use Renaming, SameType, new_context, old_context
+from native.List use get_elem?, get_elem? as slice_get, length, length-append, length-map
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use none, none-ne-some, some, some as Some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The body that is kept is the one that a pass wrote.
+pub is_kept : (written : Body) {kept own b : Body}
+    → b ≡ skip
+    → own ≡ after_writing written b
+    → kept ≡ own
+    → kept ≡ written
+is_kept written opens wrote p = p ∙ writes_inside written opens wrote
+
+-- ## Steps
+
+pub derives_itself : {Offers : Offering} {declarations : Declarations} {f : Function}
+    → Derives Offers declarations f f
+derives_itself = record { derives = λ _ _ _ _ derived. derived }
+
+mod _ {Offers : Offering} {declarations : Declarations} {first last : Function} where
+  pub derives_then : {middle : Function}
+      → Derives Offers declarations first middle
+      → Derives Offers declarations middle last
+      → Derives Offers declarations first last
+  derives_then earlier later = record {
+    derives = λ program instances callee offered derived.
+        later.derives program instances callee offered
+          (earlier.derives program instances callee offered derived);
+  }
+
+  pub offer_more : Derives nothing declarations first last → Derives Offers declarations first last
+  offer_more it = record {
+    derives = λ program instances callee offered. it.derives program instances callee (record {
+      functions = offered.functions;
+      has_offers = λ _ _ never. absurd never;
+      are_derived = offered.are_derived;
+    });
+  }
+
+each_itself :
+    {A : Type 0} (R : A → A → Type 0) → ((a : A) → R a a) → (list : List A) → Pairs R list list
+each_itself _ _ [] = no_pairs
+each_itself R same (a ∷ rest) = next_pair (same a) (each_itself R same rest)
+
+keeps_first : (types more : List Ty) (x : Local)
+    → x < length types
+    → get_elem? types x ≡ get_elem? (types ++ more) x
+keeps_first [] _ _ below = absurd omega
+keeps_first (_ ∷ _) _ zero _ = refl
+keeps_first (_ ∷ types) more (suc x) below = keeps_first types more x omega
+
+mod _ (Offers : Offering) (c : Context) where
+  pub record IsStep (old new : Function) : Type 0 where
+    pub starts : Starts c.declarations new [] c.environment
+    pub derives : Derives Offers c.declarations old new
+
+  -- In any program that has the functions on offer.
+  abbrev pub InHosts : (Holds : Program → Instances → Type 0) → Type 0
+  InHosts Holds =
+      (program : Program) (instances : Instances)
+      → AreDefined program Offers
+      → Holds (with_declarations program c.declarations) instances
+
+  pub derives_by_copying : {old new : Function}
+      → InHosts (λ program instances. CopiesAt program instances old [] new [])
+      → Derives Offers c.declarations old new
+  derives_by_copying copies = record {
+    derives = λ program instances _ offered derived.
+        after_copying offered.functions (λ _. none) derived offered.are_derived
+          (λ _ f never. absurd (none-ne-some f never))
+          (copies (offering program offered.functions λ _. none) instances
+            λ id f is_offered. ap (λ it. or_else it none) (offered.has_offers id f is_offered));
+  }
+
+mod _ {Offers : Offering} {c : Context} {f : Function}
+    (starts : Starts c.declarations f [] c.environment) where
+  pub by_a_pass : {new : Function} → Pass c f new → IsStep Offers c f new
+  by_a_pass pass = record {
+    starts = pass_starts pass starts;
+    derives = record { derives = λ _ _ _ _ derived. after_pass c.environment derived starts pass };
+  }
+
+  -- Inlining or sweeping.
+  pub by_copying : (more : List Ty) (body : Body)
+      → have_layouts c more ≡ true
+      → InHosts Offers c (λ program instances.
+        (is_dead : Local → Bool) × Copies
+          (host_of program instances (with_body f more body) c.environment)
+          (guest_of f c.environment some is_dead 0 to_caller)
+          0 f.body body)
+      → IsStep Offers c f (with_body f more body)
+  by_copying more body have copies =
+      let new = with_body f more body in
+      let again = still_starts c more body have starts in
+      record {
+        starts = again;
+        derives = derives_by_copying Offers c λ program instances defined.
+            let (is_dead, copy) = copies program instances defined in
+            record {
+              old_terms = c.environment;
+              new_terms = c.environment;
+              local = some;
+              is_dead = is_dead;
+              old_starts = starts;
+              new_starts = again;
+              keeps_parameters = λ _ _. refl;
+              parts = (each_itself _ (λ _. refl) f.parameters, refl,
+                  record {
+                    in_range = λ _ _ _. omega;
+                    apart = λ x x' _ q r. some-injective x x' (q ∙ sym r);
+                    typed = λ x y declared same.
+                        ap (λ it. bind it (concrete c))
+                          (keeps_first (local_types f) more x declared ∙ λ i.
+                            get_elem? (append_assoc f.parameters f.variables more i)
+                              (some-injective x y same i));
+                  },
+                  copy);
+            };
+      }
+
+mod _ (Offers : Offering) (c : Context) (old new : Draft) (before after : Packed)
+    (header : (new.parameter_count ≡ old.parameter_count) × (new.result ≡ old.result)) where
+  pub stays :
+      new.locals ≡ old.locals
+      → body_of after ≡ body_of before
+      → (first : Function) → IsDerived Offers c first old before
+      → IsDerived Offers c first new after
+  stays locals body _ (f, it, derives, starts) = (f,
+      record {
+        locals = ap (map ty_of) locals ∙ it.locals;
+        parameters = it.parameters ∙ sym header.0;
+        result = ap ty_of header.1 ∙ it.result;
+        body = body ∙ it.body;
+      },
+      derives, starts)
+
+  pub advances : (code : Body)
+      → body_of after ≡ code
+      → ((f : Function)
+          → IsDraft f old (body_of before)
+          → Starts c.declarations f [] c.environment
+          → (more : List Ty) × (map ty_of new.locals ≡ map ty_of old.locals ++ more)
+            × IsStep Offers c f (with_body f more code))
+      → (first : Function) → IsDerived Offers c first old before
+      → IsDerived Offers c first new after
+  advances code body steps _ (f, it, derives, starts) =
+      let (more, locals, step) = steps f it starts in
+      (with_body f more code,
+        record {
+          locals = locals ∙ (λ i. it.locals i ++ more) ∙ append_assoc f.parameters f.variables more;
+          parameters = it.parameters ∙ sym header.0;
+          result = ap ty_of header.1 ∙ it.result;
+          body = body;
+        },
+        derives_then derives step.derives, step.starts)
+
+-- ## Copies
+
+pub has_locals : (host : Host) (terms : Known) (locals : List Written)
+    → Fits (context_in host) terms
+    → map ty_of locals ≡ host.types
+    → Holds host terms locals
+has_locals _ _ locals fits p = record {
+  terms = fits;
+  locals = record {
+    each = λ x _ q. (λ i. get_elem? (sym p i) x) ∙ mapped_at ty_of locals x q;
+    laid = λ laid. rw (← p) laid;
+  };
+}
+
+pub more_locals : (old : List Written) (types : List Ty)
+    → ((x : Local) (ty : Written) → slice_get old x ≡ Some ty → get_elem? types x ≡ some (ty_of ty))
+    → (more : List Ty) × (types ≡ map ty_of old ++ more)
+more_locals [] types _ = (types, refl)
+more_locals (ty ∷ _) [] h = absurd (none-ne-some (ty_of ty) (h 0 ty refl))
+more_locals (ty ∷ old) (own ∷ types) h =
+    let (more, p) = more_locals old types λ x. h (suc x) in
+    (more, λ i. some-injective own (ty_of ty) (h 0 ty refl) i ∷ p i)
+
+pub as_guest :
+    (host : Host) (f : Function) {draft : Draft} {own : Body} (is_dead : Local → Bool)
+    {old new code : Body}
+    → IsDraft f draft own
+    → old ≡ own
+    → code ≡ new
+    → Copies host (itself host draft.locals is_dead) 0 old new
+    → Copies host (guest_of f host.terms some is_dead 0 to_caller) 0 f.body code
+as_guest host f is_dead it p q =
+    std.Path.subst₃
+      (λ types.
+        Copies host (record (guest_of f host.terms some is_dead 0 to_caller) { types = types }) 0)
+      it.locals (p ∙ it.body) (sym q)
+
+split_at : (count : ℕ) (types : List Ty)
+    → count ≤ length types
+    → (first : List Ty) × (rest : List Ty) × (types ≡ first ++ rest) × (length first ≡ count)
+split_at zero types _ = ([], types, refl, refl)
+split_at (suc _) [] h = absurd omega
+split_at (suc count) (ty ∷ types) h =
+    let (first, rest, p, q) = split_at count types omega in
+    (ty ∷ first, rest, λ i. ty ∷ p i, λ i. suc (q i))
+
+pub first_draft : (c : Context) (draft : Draft) (body : Body)
+    → IsClosed c
+    → draft.parameter_count ≤ length draft.locals
+    → AreLaidOut c (draft.result ∷ draft.locals)
+    → (f : Function) × IsDraft f draft body × Starts c.declarations f [] c.environment
+first_draft c draft body (generics, has_terms, exist) few layouts =
+    let (parameters, variables, locals, count) =
+      split_at draft.parameter_count (map ty_of draft.locals)
+        (omega (length-map draft.locals ty_of)) in
+    (record {
+      generics = generics;
+      parameters = parameters;
+      result = ty_of draft.result;
+      variables = variables;
+      body = body;
+    },
+      record { locals = locals; parameters = count; result = refl; body = refl },
+      record {
+        has_terms = has_terms;
+        has_layouts =
+            λ i. exist i && ((λ k. have_layouts c (ty_of draft.result ∷ sym locals k)) ∙ layouts) i;
+      })
+
+pub draft_is_laid : (c : Context) {f : Function} {draft : Draft} {body : Body}
+    → IsDraft f draft body
+    → Starts c.declarations f [] c.environment
+    → AreLaidOut c (draft.result ∷ draft.locals)
+draft_is_laid c it starts =
+    (λ i. have_layouts c (it.result i ∷ it.locals i)) ∙ (both_true _ _ starts.has_layouts).1
+
+pub locals_are_laid : (c : Context) {f : Function} {draft : Draft} {body : Body}
+    → IsDraft f draft body
+    → Starts c.declarations f [] c.environment
+    → AreLaidOut c draft.locals
+locals_are_laid c it starts = (both_true _ _ (draft_is_laid c it starts)).1
+
+each_same : (r : Renaming) (olds news old_rest new_rest : List Ty)
+    → length olds ≡ length news
+    → ((x : Local)
+        → x < length olds
+        → local_type (old_context r) (olds ++ old_rest) x
+          ≡ local_type (new_context r) (news ++ new_rest) x)
+    → Pairs (SameType r) olds news
+each_same _ [] [] _ _ _ _ = no_pairs
+each_same r (_ ∷ olds) (_ ∷ news) old_rest new_rest count h =
+    next_pair (h 0 omega) (each_same r olds news old_rest new_rest omega λ x below. h (suc x) omega)
+each_same _ _ _ _ _ count _ = absurd omega
+
+copies_function :
+    (program : Program) (instances : Instances) (old new : Function) {arguments : List Concrete}
+    (old_terms new_terms : Environment) (local : Local → std.Option.Option Local)
+    → Starts program.declarations old arguments old_terms
+    → Starts program.declarations new [] new_terms
+    → length old.parameters ≡ length new.parameters
+    → ((x : Local) → x < length old.parameters → local x ≡ some x)
+    → let host = host_of program instances new new_terms in
+      let guest = guest_of old old_terms local (λ _. false) 0 to_caller in
+      SameType (names host guest) old.result new.result
+        × IsPlaced host guest
+        × Copies host guest 0 old.body new.body
+      → CopiesAt program instances old arguments new []
+copies_function program instances old new old_terms new_terms local old_starts new_starts count
+      keeps (result, placed, copies) =
+    record {
+      old_terms = old_terms;
+      new_terms = new_terms;
+      local = local;
+      is_dead = λ _. false;
+      old_starts = old_starts;
+      new_starts = new_starts;
+      keeps_parameters = keeps;
+      parts =
+          (each_same
+              (names (host_of program instances new new_terms)
+                (guest_of old old_terms local (λ _. false) 0 to_caller))
+              old.parameters new.parameters old.variables new.variables count
+              λ x below.
+                placed.typed x x (omega (length-append old.parameters old.variables))
+                  (keeps x below),
+            result, placed, copies);
+    }
+
+pub specialized_copy :
+    (host : Host) (old first : Function) {arguments : List Concrete} {draft : Draft} {body : Body}
+    → IsDraft first draft body
+    → Starts host.program.declarations first [] host.terms
+    → IsSpecialized (record host { types = map ty_of draft.locals }) old arguments draft body
+    → CopiesAt host.program host.instances old arguments first []
+specialized_copy host old first is_draft starts it =
+    let guest = shifted old it.terms 0 to_caller in
+    copies_function host.program host.instances old first it.terms host.terms guest.local
+      it.is_entered.starts starts (sym (is_draft.parameters ∙ it.parameters)) (λ x _. ap some omega)
+      (std.Path.subst₃
+        (λ types result body.
+          let own = record host { types = types } in
+          SameType (names own guest) old.result result
+          × IsPlaced own guest
+          × Copies own guest 0 old.body body)
+        is_draft.locals is_draft.result is_draft.body
+        (it.result, it.is_entered.is_placed to_caller, it.body))
+
+pub finished_copy :
+    (program : Program) (instances : Instances) (values : Environment) (f last : Function)
+    {draft : Draft} {body : Body}
+    → IsDraft f draft body
+    → Starts program.declarations f [] values
+    → IsFinished program instances values draft body last
+    → CopiesAt program instances f [] last []
+finished_copy program instances values f last is_draft starts it =
+    let host = host_of program instances last it.terms in
+    copies_function program instances f last values it.terms it.local starts it.starts
+      (is_draft.parameters ∙ sym it.parameters.0)
+      (λ x below. it.parameters.1 x (omega is_draft.parameters))
+      (std.Path.subst₃
+        (λ types result body.
+          let guest = record (guest_of f values it.local (λ _. false) 0 to_caller) {
+            types = types;
+          } in
+          SameType (names host guest) result last.result
+          × IsPlaced host guest
+          × Copies host guest 0 body last.body)
+        is_draft.locals is_draft.result is_draft.body it.parts)
+
+-- For what holds whatever the program is.
+abbrev pub any_host : Context → Host
+any_host c = record {
+  program = record {
+    declarations = c.declarations;
+    functions = λ _. none;
+    statics = [];
+    system_calls = λ _. none;
+    foreign = no_foreign_code;
+  };
+  instances = λ _. none;
+  terms = c.environment;
+  types = [];
+}
+
+-- The body is as it was, and the draft may have more locals.
+pub still_ready : (old new : Draft) (body : Packed)
+    → new.parameter_count ≡ old.parameter_count
+    → length old.locals ≤ length new.locals
+    → KeepsItems old.terms new.terms
+    → HasTypes new
+    → IsReady old body
+    → IsReady new body
+still_ready old _ body same more grows types (parameters, scoped, tame, typed) =
+    (omega only (same, more, parameters),
+      scoped_more {P = below (length old.locals)} (λ _ h. omega only (h, more)) (body_of body)
+        scoped,
+      tame, (types, typed_more grows.1 (body_of body) typed.1))

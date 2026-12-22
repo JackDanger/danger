@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where code reads a local's value: in the frame, or where the caller has it.
+
+from Prim.Native.Nat use max, min, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-own, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, Flags, effective, load, set_flags, set_register
+from Rattle.x64_refinement.specs.Convention use bytes_from, padded
+from Rattle.x64_refinement.specs.Instructions use Address, Mem, Mov, Rbp, Rdi, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CopyLoan, FindSource, Write, WriteAny, WriteAs, source_address
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, Scalar, above, fixed_repr, home, home_size, is_fixed, is_kept, is_lent, local_repr,
+    local_ty, locals_depth, no_repr, open_repr, scalar_repr, source_repr, type_repr
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanWrite, Heap, HoldsIn, Shared, at_address, at_core, frame_base, go,
+    the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Copies use
+    CanCallCopy, HasBase, HasCopied, IsClearOfCalls, OnlyWrites, run_copy_fixed, same_effective
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsOwn, IsScratch, Ready, Scope, away_facts, bounds, in_range_of, is_unlent, kept,
+    kept_as, kept_for, kept_is_housed, lent_has_none, loan_at, local_is_own, local_place,
+    source_cases
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, effective-home, found_is_housed, local_place-as, place_has_room,
+    place_is_inside, places_are_apart, written_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from Rattle.x64_refinement.specs.Lemmas.Transfers use
+    can_call_with, home_is_readable, operand_bytes, own_table_of, run_copy_open, run_write
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of
+from RattleLanguage.Syntax use Local, Operand, constant, copy
+from RattleLanguage.Value use Value, has_nan
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from std.Bool use cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  unfoldable pub source_start : Local → ℕ
+  source_start local =
+      cond (is_lent this.plan local) (loan_at this local) (local_place scope local).start
+
+  pub lent_start :
+      (local : Local) → is_lent this.plan local ≡ true → source_start local ≡ loan_at this local
+  unfolding source_start
+  lent_start _ lent = rw lent
+
+  pub own_start : (local : Local)
+      → is_lent this.plan local ≡ false
+      → source_start local ≡ (local_place scope local).start
+  unfolding source_start
+  own_start _ unlent = rw unlent
+
+  abbrev pub source_bytes : Operand → (bytes : ℕ → ℕ) → ℕ → ℕ
+  source_bytes (copy local) bytes = bytes_from (source_start local) bytes
+  source_bytes source bytes = operand_bytes scope source bytes
+
+  pub record IsSource (shared : Shared) (bytes : ℕ → ℕ) (local : Local) (value : Value)
+      : Type 0 where
+    pub holds : HoldsIn this shared value (bytes_from (source_start local) bytes)
+    pub is_inside :
+        (scope.places.bottom ≤ source_start local)
+        × (source_start local + padded (value_size (the_declarations this) value)
+            ≤ end_of this.host.setting.stack)
+    pub is_own : (a : ℕ)
+        → (source_start local ≤ a)
+          × (a < source_start local + padded (value_size (the_declarations this) value))
+        → IsOwn scope a
+          × ((frame_base this ≤ a + locals_depth this.plan)
+              ⊎ ((scope.places.bottom ≤ a) × (a + this.plan.greatest_depth < frame_base this)))
+    pub is_apart : (other : Local)
+        → ¬ (other ≡ local)
+        → min
+            (end_of (local_place scope other))
+            (source_start local + padded (value_size (the_declarations this) value))
+          ≤ max (local_place scope other).start (source_start local)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) (local : Local)
+    (value : Value) (is_set : locals local ≡ some value) where
+  pub lent_source : is_lent this.plan local ≡ true → IsSource scope shared bytes local value
+  lent_source lent =
+      let loan = (frame.has_values local value is_set).is_away lent in
+      let same = lent_start scope local lent in
+      record {
+        holds = rw same loan.holds;
+        is_inside = omega only (same, loan.is_above, scope.places.is_ordered, bounds this);
+        is_own = λ a inside.
+            let theirs = loan.is_callers a (rw same at inside) in
+            (inr (inr (inr (inr (local, lent, theirs)))), inl (omega only (theirs.0, bounds this)));
+        is_apart =
+            λ other _. omega only (same, loan.is_above, place_is_inside scope other, bounds this);
+      }
+
+  pub kept_source : is_kept this.plan local ≡ true → IsSource scope shared bytes local value
+  kept_source is_there =
+      let held = frame.has_values local value is_set in
+      let is_housed = kept_is_housed this.plan local is_there in
+      let same = own_start scope local (is_unlent this.plan is_housed) in
+      let room = place_has_room frame local value held.can_hold is_housed in
+      record {
+        holds = rw same (held.holds is_there);
+        is_inside = omega only (same, room, bounds this);
+        is_own = λ a inside.
+            let (is_ours, _, region) =
+              local_is_own scope local a
+                (in_range_of (local_place scope local) a (omega only (inside, same, room))) in
+            (is_ours, region);
+        is_apart = λ other differs.
+            grind_qf only (same, room.0, places_are_apart frame other local differs);
+      }
+
+  pub either_source :
+      (is_kept this.plan local || is_lent this.plan local) ≡ true
+      → IsSource scope shared bytes local value
+  either_source is_there =
+      by_test (is_lent this.plan local) lent_source
+        λ unlent. kept_source (grind_qf only (is_there, unlent))
+
+  pub written_source : {at : Placement} {target : Address} {from to : ℕ}
+      → WriteAny this.plan target (copy local) at from to
+      → IsSource scope shared bytes local value
+  written_source {at} {target} {from} {to} code =
+      by_test (is_lent this.plan local) lent_source
+        λ unlent. kept_source (by_repr _ refl (rw unlent at code))
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → WriteAs this.plan repr target (copy local) at from to
+          → is_kept this.plan local ≡ true
+      by_repr (scalar_repr _) _ parts = parts.first.fact.1
+      by_repr no_repr _ never = absurd never
+      by_repr repr is_repr _ = kept_as this.plan local _ is_repr refl
+
+  -- An aggregate that the code can find.
+  pub found_source : {at : Placement} {scratch : Register} {from to : ℕ}
+      → FindSource this.plan scratch local at from to
+      → ((kind : Scalar) → ¬ (HasRepr this (scalar_repr kind) value))
+      → IsSource scope shared bytes local value
+  found_source code differs = by_test (is_lent this.plan local) lent_source λ unlent. kept_source (
+      kept_for scope local value (frame.has_values local value is_set).can_hold
+        (found_is_housed (rw unlent at code)) differs)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {memory : Memory}
+    (ready : Ready scope rsp locals (record h.shared { memory = memory }) (kept s))
+    (is_hidden : (address : ℕ)
+      → IsOwn scope address ⊎ IsScratch scope address
+      → is_private this.host.setting h.shared.memory address ≡ true) where
+  pub run_load_loan : (r : Register) (local : Local) (value : Value)
+      → Is (Mov r (Mem (home this.plan local))) at from to
+      → is_lent this.plan local ≡ true
+      → locals local ≡ some value
+      → At aim tree h to (set_register r (source_start scope local) s)
+      → At aim tree h from s
+  run_load_loan r local value code lent is_set rest =
+      let loan = (ready.frame.has_values local value is_set).is_away lent in
+      go code tt
+        (home_is_readable h memory s ready is_hidden local
+          (ap home_size (lent_has_none this.plan local lent)))
+        refl
+        (at_core
+          (ap (λ word. set_register r word s)
+            (lent_start scope local lent
+              ∙ sym (
+                  ap (λ a. load 8 a s.bytes) (effective-home scope local s ready.has_rbp)
+                  ∙ loan.points)))
+          rest)
+
+  pub run_find_fixed : (scratch : Register) (local : Local) (value : Value)
+      → FindSource this.plan scratch local at from to
+      → is_fixed (source_repr this.plan local) ≡ true
+      → locals local ≡ some value
+      → ((junk : ℕ)
+          → effective (source_address this.plan scratch local) (set_register scratch junk s)
+            ≡ source_start scope local
+          → At aim tree h to (set_register scratch junk s))
+      → At aim tree h from s
+  run_find_fixed scratch local value code fixed is_set rest = elim (source_cases this.plan local) [
+    | inl (lent, _) ↦
+        let start = source_start scope local in
+        run_load_loan scratch local value (rw lent at code) lent is_set (
+          rest start (
+            rw lent (
+              omega only (set_register-same scratch start s,
+                (lent_source ready.frame local value is_set lent).is_inside, bounds this))))
+    | inr (unlent, same) ↦ by_repr _ refl (rw same at fixed) unlent
+  ]
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → is_fixed repr ≡ true
+          → is_lent this.plan local ≡ false
+          → At aim tree h from s
+      by_repr (fixed_repr _ _) is_repr _ unlent = at_address (rw (unlent, is_repr) at code) (
+          at_core (set_register-own scratch s) (
+            rest (s.register scratch) (
+              rw (unlent, is_repr)
+                (ap (effective (home this.plan local)) (set_register-own scratch s)
+                  ∙ effective-home scope local s ready.has_rbp
+                  ∙ sym (ap (λ (it : Range). it.start) (local_place-as scope local _ is_repr))
+                  ∙ sym (own_start scope local unlent)))))
+      by_repr _ _ never _ = absurd (cc only never)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s))
+    (is_hidden : (address : ℕ)
+      → IsOwn scope address ⊎ IsScratch scope address
+      → is_private this.host.setting h.shared.memory address ≡ true) where
+  pub run_find_source : (scratch : Register) (local : Local) (value : Value)
+      → FindSource this.plan scratch local at from to
+      → ¬ (scratch ≡ Rbp)
+      → locals local ≡ some value
+      → ((junk : ℕ) (flags : Flags)
+          → effective (source_address this.plan scratch local) (set_register scratch junk s)
+            ≡ source_start scope local
+          → At aim tree h to (set_register scratch junk (set_flags flags s)))
+      → At aim tree h from s
+  run_find_source scratch local value code is_other is_set rest =
+      by_test (is_lent this.plan local)
+        (λ lent.
+          let start = source_start scope local in
+          run_load_loan at to {memory = h.shared.memory} ready is_hidden scratch local value
+            (rw lent at code) lent is_set
+            (rest start s.flags (
+              rw lent (
+                omega only (set_register-same scratch start s,
+                  (lent_source ready.frame local value is_set lent).is_inside, bounds this)))))
+        λ unlent.
+          run_find_local at to ready scratch local (rw unlent at code) is_other λ junk flags is_at.
+            rest junk flags (rw unlent is_at ∙ sym (own_start scope local unlent))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {memory : Memory}
+    (ready : Ready scope rsp locals (record h.shared { memory = memory }) (kept s))
+    (target : Address) (value : Value)
+    (is_hidden : (address : ℕ)
+      → IsOwn scope address ⊎ IsScratch scope address
+      → is_private this.host.setting h.shared.memory address ≡ true)
+    (target_base : HasBase Rdi target)
+    (can_write : CanWrite this h (effective target s) (value_size (the_declarations this) value))
+    (is_clear : IsClearOfCalls
+      (effective target s)
+      (value_size (the_declarations this) value)
+      rsp) where
+  abbrev shared : Shared
+  shared = record h.shared { memory = memory }
+
+  abbrev size : ℕ
+  size = value_size (the_declarations this) value
+
+  abbrev InOrder : Local → Type 0
+  InOrder local =
+      (effective target s ≤ source_start scope local)
+      ⊎ (source_start scope local + size ≤ effective target s)
+
+  abbrev Written : Operand → Type 0
+  Written source =
+      (t : Core)
+      → OnlyWrites (effective target s) size s t
+      → HoldsIn this shared value (bytes_from (effective target s) t.bytes)
+      → ((i : ℕ)
+          → i < size
+          → has_nan value ≡ true
+          → t.bytes (effective target s + i) ≡ source_bytes scope source s.bytes i)
+      → At aim tree h to t
+
+  mod _ (local : Local) (pc : ℕ) (lent : is_lent this.plan local ≡ true)
+      (is_set : locals local ≡ some value) (in_order : InOrder local)
+      (rest : Written (copy local)) where
+    abbrev start : ℕ
+    start = source_start scope local
+
+    abbrev now : Core
+    now = set_register Rsi start s
+
+    it : IsSource scope shared s.bytes local value
+    it = lent_source ready.frame local value is_set lent
+
+    is_target : effective target now ≡ effective target s
+    is_target = same_effective Rdi target s now target_base refl refl
+
+    is_source : effective (above Rsi 0) now ≡ start
+    is_source = omega only (it.is_inside, bounds this)
+
+    copied : (t : Core) → HasCopied (effective target s) start size s t → At aim tree h to t
+    copied t (only_writes, same) =
+        rest t only_writes (holds_moves _ it.holds same) λ i inside _. same i inside
+
+    can_copy : CanCallCopy this h (effective target s) start size (s.register Rsp)
+    can_copy =
+        can_call_with h memory s ready is_hidden
+          (can_read_private this h start size
+              λ a low high. is_hidden a (inl (it.is_own a (omega only (low, high))).0),
+            can_write)
+          (is_clear,
+            inr (inr
+                (omega only (ready.has_rsp, ready.frame.is_scope.has_bottom.1, it.is_inside.0))))
+
+    run_copy_loan : (repr : Repr)
+        → type_repr this.plan local ≡ repr
+        → HasRepr this repr value
+        → CopyLoan this.plan repr target at pc to
+        → At aim tree h pc now
+    run_copy_loan (fixed_repr _ _) _ fixed copying =
+        run_copy_fixed at to {s = now} target (above Rsi 0) size (rw fixed.1 copying) target_base
+          (inl refl, omega only) (rw (is_target, is_source) in_order)
+          (rw (is_target, is_source) can_copy) (rw (is_target, is_source) copied)
+    run_copy_loan (open_repr term) is_open has_term copying =
+        run_copy_open at to {s = now} target (above Rsi 0) local term value copying
+          (own_table_of h memory now ready is_hidden)
+          ((away_facts this.plan local (grind_qf only lent)).1, is_open) has_term target_base
+          (inl refl, omega only) (rw (is_target, is_source) can_copy)
+          (rw (is_target, is_source) copied)
+    run_copy_loan _ _ _ never = absurd never
+
+  pub run_write_any : (source : Operand)
+      → WriteAny this.plan target source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → ((local : Local) → source ≡ copy local → InOrder local)
+      → Written source
+      → At aim tree h from s
+  run_write_any (copy local) code is_set in_order rest =
+      by_test (is_lent this.plan local)
+        (λ lent.
+          let parts = rw lent at code in
+          run_load_loan at parts.middle ready is_hidden Rsi local value parts.first lent is_set (
+            run_copy_loan local parts.middle lent is_set (in_order local refl) rest _ refl
+              (repr_of_type this (local_ty this.plan local) value
+                (ready.frame.has_values local value is_set).can_hold.is_typed)
+              parts.rest))
+        λ unlent.
+          let same = own_start scope local unlent in
+          run_write at to ready target (copy local) value (rw unlent at code) is_set is_hidden
+            target_base can_write is_clear
+            (λ other is_other.
+              let is_it : other ≡ local = cc only is_other in
+              rw (is_it, ← same) (in_order local refl))
+            (rw same at rest)
+  run_write_any (constant ty bits) code is_set _ rest =
+      run_write at to ready target (constant ty bits) value code is_set is_hidden target_base
+        can_write is_clear (λ _ never. absurd (cc only never)) rest
+
+-- Code that writes a local from the frame serves too.
+pub written_alike :
+    {linked : Linked} {this : Activation linked} (scope : Scope this) {at : Placement}
+    {target : Address} {from to : ℕ} (source : Operand)
+    → Write this.plan target source at from to
+    → WriteAny this.plan target source at from to
+      × ((bytes : ℕ → ℕ) → source_bytes scope source bytes ≡ operand_bytes scope source bytes)
+written_alike {this} scope (copy local) code =
+    let unlent = is_unlent this.plan (written_is_housed code local refl) in
+    (rw unlent code, λ bytes. ap (λ start. bytes_from start bytes) (own_start scope local unlent))
+written_alike _ (constant _ _) code = (code, λ _. refl)

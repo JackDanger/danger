@@ -1,0 +1,468 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Paths, which are places as the rules see them. Equal ones have the same handle.
+
+ghost { from Rattle.body.specs.Ranges use HasPlace };
+ghost { from Rattle.derivation.specs.Handles.Reader use body_in };
+ghost { from Rattle.derivation.specs.Handles.Sizes use IsOf, PathCount, PathsGrow };
+ghost {
+  from Rattle.derivation.specs.Handles.Tables use
+    HasPath, HasRoute, IsPathEntry, IsPathTable, projection_needs
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::source::{Reader, is_owning};
+use crate::step::Reason;
+use base::{Id, IdVec};
+use body::{Place, Variable};
+use std::marker::Model;
+use types::{Access, ProofView};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Path(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    /// Follows a reference.
+    Behind(Access),
+    InVariant(u32),
+    InField(u32),
+    AtIndex(Variable),
+    /// Goes from a value whose type has an invariant to its fields.
+    UnderInvariant,
+}
+
+/// How far the rules can follow a place.
+#[derive(Clone, Copy)]
+pub(crate) enum Route {
+    Exact(Path),
+    /// It is somewhere in this value, whose type defines its own ownership.
+    Inside(Path),
+    /// It is behind a pointer that the rules know nothing of.
+    Unknown(Reason),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    pub(crate) root: Variable,
+    /// The place that it is, but for its indices. A variant or an invariant counts as the value that has
+    /// it, and what a slice points to as the slice.
+    pub(crate) place: Place,
+    /// Its parent and the step from that, unless it is a variable.
+    pub(crate) from: Option<(Path, Projection)>,
+    last_child: Option<Path>,
+    earlier_sibling: Option<Path>,
+    /// The one path that stands for all that differ only in their indices.
+    pub(crate) shape: Path,
+
+    /// How many references it follows that don't own what they point to.
+    borrows: u32,
+    pub(crate) is_read_only: bool,
+    pub(crate) has_index: bool,
+}
+
+/// A path's number is greater than its parent's.
+#[derive(Drop)]
+pub struct Paths {
+    entries: IdVec<Entry, Entry>,
+    routes: IdVec<Place, Route>,
+    variable_count: u32,
+    place_count: u32,
+    ghost invariant: {
+        let count : PathCount = record {
+            variables = variable_count;
+            places = place_count;
+            routes = length routes;
+            len = length entries;
+          } in
+          (count.variables ≤ count.len)
+          × IsPathTable count entries
+          × All (HasRoute count) routes
+    },
+}
+
+impl Model for Paths {
+    ghost Value = { PathCount };
+
+    ghost Paths = {
+        λ entries routes variable_count place_count. record {
+          variables = variable_count;
+          places = place_count;
+          routes = length routes;
+          len = length entries;
+        }
+    };
+}
+
+impl Paths {
+    pub fn len(&self) -> u32
+        ensures len { result ≡ self.now.len }
+        ensures variables { self.now.variables ≤ result }
+    {
+        self.entries.len()
+    }
+
+    /// There is none for a place that needs a proof by hand.
+    pub(crate) fn of(&self, place: Place) -> Option<Path>
+        requires { place.field-0 < self.now.routes }
+        ensures { IfSome result (HasPath self.now) }
+    {
+        match self.route(place) {
+            Route::Exact(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn at(&self, path: Path) -> &Entry
+        requires { HasPath self.now path }
+        ensures { IsPathEntry self.now path.field-0 result.now }
+    {
+        self.entries.at(Id::new(path.0))
+    }
+
+    /// The first paths are the variables.
+    #[inline]
+    pub(crate) fn whole(&self, variable: Variable) -> Path
+        requires { variable.field-0 < self.now.variables }
+        ensures { HasPath self.now result }
+    {
+        self.entries.at(Id::new(variable.index())).shape
+    }
+
+    /// Whether `inner` is `outer` or is reached from it, if their indices are equal.
+    #[inline]
+    pub(crate) fn may_contain(&self, outer: Path, inner: Path) -> bool
+        requires outer { HasPath self.now outer }
+        requires inner { HasPath self.now inner }
+    {
+        let (wanted, mut path) = (self.at(outer).shape, self.at(inner).shape);
+        while path.0 > wanted.0 {
+            match self.at(path).from {
+                Some((parent, _)) => path = parent,
+                None => return false,
+            }
+        }
+        path == wanted
+    }
+
+    pub(crate) fn must_contain(&self, outer: Path, inner: Path) -> bool
+        requires outer { HasPath self.now outer }
+        requires inner { HasPath self.now inner }
+    {
+        !self.at(outer).has_index && self.may_contain(outer, inner)
+    }
+
+    pub(crate) fn strictly_contains(&self, outer: Path, inner: Path) -> bool
+        requires outer { HasPath self.now outer }
+        requires inner { HasPath self.now inner }
+    {
+        self.at(outer).shape != self.at(inner).shape && self.may_contain(outer, inner)
+    }
+
+    /// For a path that `outer` contains. Overwriting `outer` leaves such a place alone.
+    pub(crate) fn is_behind_reference_in(&self, outer: Path, inner: Path) -> bool
+        requires outer { HasPath self.now outer }
+        requires inner { HasPath self.now inner }
+    {
+        self.at(inner).borrows > self.at(outer).borrows
+    }
+
+    pub(crate) fn is_borrowed(&self, path: Path) -> bool
+        requires { HasPath self.now path }
+    {
+        self.at(path).borrows > 0
+    }
+
+    /// The path up to its first variant or index.
+    pub(crate) fn unconditional_prefix(&self, path: Path) -> Path
+        requires { HasPath self.now path }
+        ensures { HasPath self.now result }
+    {
+        self.known_prefix(path, &[])
+    }
+
+    /// The path up to the first variant or element that isn't one of these.
+    pub(crate) fn known_prefix(&self, path: Path, existing: &[Path]) -> Path
+        requires { HasPath self.now path }
+        ensures { HasPath self.now result }
+    {
+        let (mut prefix, mut rest) = (path, path);
+        while let Some((parent, projection)) = self.at(rest).from {
+            let is_conditional = matches!(
+                projection,
+                Projection::InVariant(_) | Projection::AtIndex(_)
+            );
+            if is_conditional && !existing.contains(&rest) {
+                prefix = parent;
+            }
+            rest = parent;
+        }
+        prefix
+    }
+
+    pub(crate) fn is_indexed_by(&self, variable: Variable, path: Path) -> bool
+        requires { HasPath self.now path }
+    {
+        let mut rest = path;
+        while let Some((parent, projection)) = self.at(rest).from {
+            if projection == Projection::AtIndex(variable) {
+                return true;
+            }
+            rest = parent;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn route(&self, place: Place) -> Route
+        requires { place.field-0 < self.now.routes }
+        ensures { HasRoute self.now result }
+    {
+        *self.routes.at(Id::new(place.index()))
+    }
+}
+
+// Making paths
+
+impl Paths {
+    pub(crate) fn new(source: &Reader<'_>) -> Self
+        ensures body { IsOf (body_in source.now) result }
+        ensures routes { result.routes ≡ result.places }
+    {
+        let variable_count = source.function().variable_count();
+        let count = source.function().places().len();
+        let mut entries = IdVec::with_capacity(count as usize + 8);
+        for index in 0..variable_count {
+            entries.push(Entry {
+                root: Variable::from_index(index),
+                place: source.whole(Variable::from_index(index)),
+                from: None,
+                last_child: None,
+                earlier_sibling: None,
+                shape: Path(index),
+                borrows: 0,
+                is_read_only: false,
+                has_index: false,
+            });
+        }
+
+        let mut paths = Paths {
+            variable_count: entries.len(),
+            place_count: count,
+            entries,
+            routes: IdVec::with_capacity(count as usize),
+        };
+        for index in 0..count {
+            let route = paths.find_route(source, Place::from_index(index));
+            if let Route::Exact(path) = route {
+                let shape = paths.at(path).shape;
+                if !paths.has_own_place(shape) {
+                    paths.set_place(shape, Place::from_index(index));
+                }
+                if !paths.has_own_place(path) {
+                    paths.set_place(path, Place::from_index(index));
+                }
+            }
+            paths.add_route(route);
+        }
+        paths
+    }
+
+    fn add_route(&mut self, route: Route)
+        requires { HasRoute self.old route }
+        ensures { self.new ≡ record self.old { routes = self.old.routes + 1 } }
+    {
+        self.routes.push(route);
+    }
+
+    fn set(&mut self, path: Path, entry: Entry)
+        requires path { HasPath self.old path }
+        requires entry { IsPathEntry self.old path.field-0 entry }
+        ensures { self.new ≡ self.old }
+    {
+        *self.entries.at_mut(Id::new(path.0)) = entry;
+    }
+
+    fn push(&mut self, entry: Entry) -> Path
+        requires { IsPathEntry (record self.old { len = self.old.len + 1 }) self.old.len entry }
+        ensures grows { PathsGrow self.old self.new }
+        ensures path { HasPath self.new result }
+    {
+        Path(self.entries.push(entry).index())
+    }
+
+    fn has_own_place(&self, path: Path) -> bool
+        requires { HasPath self.now path }
+    {
+        match self.at(path).from {
+            Some((parent, _)) => self.at(parent).place != self.at(path).place,
+            None => true,
+        }
+    }
+
+    fn set_place(&mut self, path: Path, place: Place)
+        requires path { HasPath self.old path }
+        requires place { place.field-0 < self.old.places }
+        ensures { self.new ≡ self.old }
+    {
+        let entry = *self.at(path);
+        self.set(path, Entry { place, ..entry });
+    }
+
+    fn find_route(&mut self, source: &Reader<'_>, place: Place) -> Route
+        requires body { IsOf (body_in source.now) self.old }
+        requires place { HasPlace (body_in source.now) place }
+        requires earlier { place.field-0 ≤ self.old.routes }
+        ensures grows { PathsGrow self.old self.new }
+        ensures route { HasRoute self.new result }
+    {
+        let Some((parent, step)) = source.function().places().split(place) else {
+            return Route::Exact(self.whole(source.function().places().root(place)));
+        };
+
+        let (outer, last) = match step {
+            body::Step::Deref => return self.behind(source, parent),
+            body::Step::Field(index) => (
+                self.fields_of(source, parent, 0),
+                Projection::InField(index),
+            ),
+            body::Step::Payload { variant, index } => (
+                self.fields_of(source, parent, variant),
+                Projection::InField(index),
+            ),
+            body::Step::Element(index) => match source.access_of(parent) {
+                Some(_) => (self.behind(source, parent), Projection::AtIndex(index)),
+                None => (self.route(parent), Projection::AtIndex(index)),
+            },
+        };
+        self.extend(outer, last)
+    }
+
+    pub(crate) fn behind(&mut self, source: &Reader<'_>, pointer: Place) -> Route
+        requires place { HasPlace (body_in source.now) pointer }
+        requires route { pointer.field-0 < self.old.routes }
+        ensures grows { PathsGrow self.old self.new }
+        ensures route { HasRoute self.new result }
+    {
+        match (self.route(pointer), source.access_of(pointer)) {
+            (Route::Exact(path), Some(access)) => Route::Exact(self.project(
+                path,
+                Projection::Behind(access),
+            )),
+            (Route::Inside(_), Some(_)) => Route::Unknown(Reason::CustomOwnership),
+            (Route::Unknown(reason), _) => Route::Unknown(reason),
+            (_, None) => Route::Unknown(Reason::RawPointer),
+        }
+    }
+
+    /// The parent of a variant's fields.
+    pub(crate) fn fields_of(&mut self, source: &Reader<'_>, whole: Place, variant: u32) -> Route
+        requires place { HasPlace (body_in source.now) whole }
+        requires route { whole.field-0 < self.old.routes }
+        ensures grows { PathsGrow self.old self.new }
+        ensures route { HasRoute self.new result }
+    {
+        let outer = self.route(whole);
+        let inner = match (outer, source.meaning_of(whole)) {
+            (Route::Exact(path), ProofView::Custom) => Route::Inside(path),
+            (_, ProofView::Modeled) => self.extend(outer, Projection::UnderInvariant),
+            _ => outer,
+        };
+        if source.variant_count(whole).unwrap_or(1) == 1 {
+            inner
+        } else {
+            self.extend(inner, Projection::InVariant(variant))
+        }
+    }
+
+    fn extend(&mut self, route: Route, projection: Projection) -> Route
+        requires route { HasRoute self.old route }
+        requires projection { projection_needs projection ≤ self.old.variables }
+        ensures grows { PathsGrow self.old self.new }
+        ensures route { HasRoute self.new result }
+    {
+        match route {
+            Route::Exact(path) => Route::Exact(self.project(path, projection)),
+            _ => route,
+        }
+    }
+
+    fn project(&mut self, parent: Path, projection: Projection) -> Path
+        requires parent { HasPath self.old parent }
+        requires projection { projection_needs projection ≤ self.old.variables }
+        ensures grows { PathsGrow self.old self.new }
+        ensures path { HasPath self.new result }
+    {
+        if let Some(child) = self.find_child(parent, projection) {
+            return child;
+        }
+        let shape = self.at(parent).shape;
+        if shape == parent {
+            return self.add_child(parent, projection, None);
+        }
+
+        let similar = match self.find_child(shape, projection) {
+            Some(child) => child,
+            None => self.add_child(shape, projection, None),
+        };
+        self.add_child(parent, projection, Some(similar))
+    }
+
+    fn find_child(&self, parent: Path, projection: Projection) -> Option<Path>
+        requires { HasPath self.now parent }
+        ensures { IfSome result (HasPath self.now) }
+    {
+        let mut next = self.at(parent).last_child;
+        while let Some(child) = next {
+            let sibling = *self.at(child);
+            if let Some((_, known)) = sibling.from
+                && known == projection
+            {
+                return Some(child);
+            }
+            next = sibling.earlier_sibling;
+        }
+        None
+    }
+
+    /// `similar` is the same child of the parent's shape, unless the parent is that shape.
+    fn add_child(&mut self, parent: Path, projection: Projection, similar: Option<Path>) -> Path
+        requires parent { HasPath self.old parent }
+        requires projection { projection_needs projection ≤ self.old.variables }
+        requires similar { IfSome similar (HasPath self.old) }
+        ensures grows { PathsGrow self.old self.new }
+        ensures path { HasPath self.new result }
+    {
+        let above = *self.at(parent);
+        let is_index = matches!(projection, Projection::AtIndex(_));
+        let itself = Path(self.len());
+        let shape = match (similar, above.last_child) {
+            (Some(it), _) => self.at(it).shape,
+            (None, Some(other_element)) if is_index => self.at(other_element).shape,
+            _ => itself,
+        };
+        let is_borrow = matches!(projection, Projection::Behind(access) if !is_owning(access));
+        let path = self.push(Entry {
+            root: above.root,
+            place: above.place,
+            from: Some((parent, projection)),
+            last_child: None,
+            earlier_sibling: above.last_child,
+            shape,
+            borrows: above.borrows + is_borrow as u32,
+            is_read_only: above.is_read_only || projection == Projection::Behind(Access::Shared),
+            has_index: above.has_index || is_index,
+        });
+        self.set(
+            parent,
+            Entry {
+                last_child: Some(path),
+                ..above
+            },
+        );
+        path
+    }
+}

@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `promote.rt` notes before it chooses.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Cells use Peeks, before, is_halved
+from Rattle.flat.specs.Internal.Promoting use IsAccess, keeps_whole
+from Rattle.flat.specs.View use number_of, program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, promote-Accesses as Accesses, promote-Promoter as Promoter
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use IsShaped, kind_at, op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Rebuilt use HasWord, may_be_dropped, missing
+from Rattle.limits.specs.TheConstants use MAX_FLAT_PROMOTED_BYTES
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub unused : Accesses
+unused = record {
+  is_used = false;
+  escapes = false;
+  halved = 0;
+  singles = 0;
+  doubles = 0;
+  by_parts = false;
+  is_peeked = false;
+  is_loaded = false;
+  stores = 0;
+  first = missing;
+}
+
+abbrev pub access_of : List Accesses → (object : ℕ) → Accesses
+access_of accesses object = get_or accesses object unused
+
+abbrev pub size_of : Builder → (object : ℕ) → ℕ
+size_of b object = (get_or b.objects object (record { size = 0; align = 0; outer = 0 })).size
+
+abbrev pub words_of : Builder → (object : ℕ) → ℕ
+words_of b object = (size_of b object + 7) / 8
+
+pub record Raises (old new : List ℕ) (index level : ℕ) : Type 0 where
+  pub is_set : new ≡ set old index (max (get_or old index 0) level)
+
+abbrev pub Halves : (old new offset width : ℕ) → Type 0
+Halves old new offset width =
+    (size : ℕ)
+    → (offset + width ≤ size) × (size ≤ MAX_FLAT_PROMOTED_BYTES)
+    → old < 2 ^ ((size + 7) / 8)
+    → new < 2 ^ ((size + 7) / 8)
+
+abbrev pub KeepsWidths : (old new : Accesses) → Type 0
+KeepsWidths old new = old.by_parts ≡ true → new.by_parts ≡ true
+
+abbrev pub HasWidth : Accesses → (offset width : ℕ) (Else : Type 0) → Type 0
+HasWidth it offset width Else = it.by_parts ≡ false → (width ≡ 16) × (offset % 16 ≡ 0) ⊎ Else
+
+abbrev pub NotesWidth : (old new : Accesses) (offset width : ℕ) (Else : Type 0) → Type 0
+NotesWidth old new offset width Else = KeepsWidths old new × HasWidth new offset width Else
+
+-- One object's entry has changed, and has lost nothing.
+pub record Notes (b : Builder) (old new : List Accesses) (object : ℕ) : Type 0 where
+  pub entry : Accesses
+  pub exists : object < length old
+  pub is_set : new ≡ set old object entry
+  pub escapes : (access_of old object).escapes ≡ true → entry.escapes ≡ true
+  pub first : entry.first ≡ (access_of old object).first
+  pub halved :
+      (access_of old object).halved < 2 ^ words_of b object → entry.halved < 2 ^ words_of b object
+  pub widths : KeepsWidths (access_of old object) entry
+
+abbrev pub IsValue : (marks : List ℕ) (index : ℕ) → Type 0
+IsValue marks index = (index ≡ 0) ⊎ (2 ≤ get_or marks index 0)
+
+mod _ (b : Builder) where
+  abbrev pub offset_of : Op → ℕ
+  offset_of op = (widened (op_at (program_of b) op.a).d + widened op.d) % 2 ^ 64
+
+  abbrev pub object_of : Op → ℕ
+  object_of op = (op_at (program_of b) op.a).c
+
+  abbrev pub IsTame : List Accesses → (object : ℕ) → Type 0
+  IsTame accesses object =
+      ((access_of accesses object).escapes ≡ true) ⊎ (size_of b object ≤ MAX_FLAT_PROMOTED_BYTES)
+
+  abbrev pub IsNoted : List Accesses → Op → Type 0
+  IsNoted accesses op =
+      ((access_of accesses (object_of op)).escapes ≡ true)
+      ⊎ ((offset_of op + op.width ≤ size_of b (object_of op))
+          × (size_of b (object_of op) ≤ MAX_FLAT_PROMOTED_BYTES)
+          × HasWidth (access_of accesses (object_of op)) (offset_of op) op.width
+              (Peeks op (offset_of op)))
+
+  abbrev pub IsBased : Op → Type 0
+  IsBased op = IsAccess op × (op.b ≡ 0) × (kind_at (program_of b) op.a ≡ Kind.Frame)
+
+  abbrev pub IsUnread : Op → Type 0
+  IsUnread op = (op.kind ≡ Kind.Set) × (number_of b op.c ≡ missing)
+
+  -- The objects that the operation names have entries.
+  pub record HasEntries (accesses : List Accesses) (op : Op) : Type 0 where
+    pub all_objects : length accesses ≡ length b.objects
+    pub own : op.kind ≡ Kind.Frame → op.c < length b.objects
+    pub base : kind_at (program_of b) op.a ≡ Kind.Frame → object_of op < length b.objects
+
+  abbrev pub NotesAccess : (old new : List Accesses) → Op → Type 0
+  NotesAccess old new op =
+      (it : Notes b old new (object_of op)) × (it.entry.is_used ≡ (access_of old
+          (object_of op)).is_used)
+      × IsNoted new op
+
+  -- What becomes of the entries, and how the first operand is used.
+  abbrev pub NotesUse : (old new : List Accesses) → Op → (mark result : ℕ) → Type 0
+  NotesUse old new op mark result =
+      ((op.kind ≡ Kind.Frame)
+        × (result ≡ 3)
+        × (it : Notes b old new op.c) × (it.entry.is_used ≡ true)
+        × (2 ≤ mark → it.entry.escapes ≡ true))
+      ⊎ (IsBased op × (result ≡ 1) × NotesAccess old new op)
+      ⊎ (¬ (op.kind ≡ Kind.Frame) × (result ≡ 3) × (new ≡ old))
+
+  abbrev pub IsNeeded : (old new : List ℕ) → Op → (position mark : ℕ) → Bool → Type 0
+  IsNeeded old new op position mark result =
+      ((result ≡ false)
+        × (new ≡ old)
+        × (IsUnread op ⊎ ((mark ≡ 0) × ((may_be_dropped op.kind ≡ true) ⊎ (op.kind ≡ Kind.Frame)))))
+      ⊎ ((result ≡ true)
+          × (((op.kind ≡ Kind.Set) × ¬ (number_of b op.c ≡ missing) × Raises old new op.c position)
+              ⊎ (¬ (op.kind ≡ Kind.Set) × (new ≡ old) × (op.kind ≡ Kind.Frame → ¬ (mark ≡ 0)))))
+
+  mod _ (marks : List ℕ) where
+    abbrev pub IsDropped : (position : ℕ) → Type 0
+    IsDropped position =
+        get_or marks position 0 ≡ 0
+        → (may_be_dropped (kind_at (program_of b) position) ≡ true)
+          ⊎ IsUnread (op_at (program_of b) position)
+          ⊎ (kind_at (program_of b) position ≡ Kind.Frame)
+
+    abbrev pub IsSeenSet : (last_sets : List ℕ) (position : ℕ) → Type 0
+    IsSeenSet last_sets position =
+        let op = op_at (program_of b) position in
+        ¬ (get_or marks position 0 ≡ 0) × (op.kind ≡ Kind.Set)
+        → ¬ (number_of b op.c ≡ missing) × (position ≤ get_or last_sets op.c 0)
+
+    abbrev pub IsSeenFrame : List Accesses → (position : ℕ) → Type 0
+    IsSeenFrame accesses position =
+        let it = access_of accesses (op_at (program_of b) position).c in
+        ¬ (get_or marks position 0 ≡ 0) × (kind_at (program_of b) position ≡ Kind.Frame)
+        → (it.is_used ≡ true) × (2 ≤ get_or marks position 0 → it.escapes ≡ true)
+
+  abbrev pub HasOperands : (marks : List ℕ) → List Accesses → (position : ℕ) → Type 0
+  HasOperands marks accesses position =
+      let op = op_at (program_of b) position in
+      ¬ (get_or marks position 0 ≡ 0)
+      → (IsValue marks op.a ⊎ (IsBased op × ¬ (get_or marks op.a 0 ≡ 0) × IsNoted accesses op))
+        × IsValue marks op.b
+        × IsValue marks (third op)
+
+  mod _ (marks : List ℕ) (accesses : List Accesses) (last_sets : List ℕ) where
+    abbrev mark : ℕ → ℕ
+    mark index = get_or marks index 0
+
+    -- The operations from this position on have been seen.
+    pub record IsMarked (from : ℕ) : Type 0 where
+      pub all_ops : length marks ≡ length b.ops
+      pub all_objects : length accesses ≡ length b.objects
+      pub all_variables : length last_sets ≡ length b.variables
+      pub words : (index : ℕ) → index < from → ¬ (mark index ≡ 0) → HasWord (program_of b) index
+      pub pending : (index : ℕ)
+          → (0 < index) × (index < from)
+          → ¬ (mark index ≡ 0) × (kind_at (program_of b) index ≡ Kind.Frame)
+          → (2 ≤ mark index) ⊎ IsTame accesses (op_at (program_of b) index).c
+      pub tame : (object : ℕ) → (access_of accesses object).is_used ≡ true → IsTame accesses object
+      pub fresh : (object : ℕ)
+          → ((access_of accesses object).first ≡ missing)
+            × ((access_of accesses object).halved < 2 ^ words_of b object)
+      pub dropped :
+          (position : ℕ) → (from ≤ position) × (position < length b.ops) → IsDropped marks position
+      pub operands : (position : ℕ) → from ≤ position → HasOperands marks accesses position
+      pub sets : (position : ℕ) → from ≤ position → IsSeenSet marks last_sets position
+      pub frames : (position : ℕ) → from ≤ position → IsSeenFrame marks accesses position
+
+  abbrev pub HasMarked : Promoter → (from : ℕ) → Type 0
+  HasMarked p from = IsShaped (program_of b) → IsMarked p.values p.accesses p.last_sets from
+
+-- An entry for each operation, object and variable.
+abbrev pub HasTables : Builder → Promoter → Type 0
+HasTables b p =
+    (length p.values ≡ length b.ops)
+    × (length p.accesses ≡ length b.objects)
+    × (length p.last_sets ≡ length b.variables)
+
+-- ## Choosing
+
+pub record AddsVariables (old new : Builder) : Type 0 where
+  pub keeps : new ≡ record old { variables = new.variables }
+  pub are_more : length old.variables ≤ length new.variables
+  pub fit : length old.variables < 2 ^ 32 → length new.variables < 2 ^ 32
+  pub same : (variable : ℕ)
+      → variable < length old.variables
+      → get_elem? new.variables variable ≡ get_elem? old.variables variable
+  pub numbers : (variable : ℕ) → number_of new variable ≡ number_of old variable
+
+abbrev pub AddsFloats : (old new : Builder) → Type 0
+AddsFloats old new =
+    (variable : ℕ)
+    → (length old.variables ≤ variable) × (variable < length new.variables)
+    → (program_of new).is_float variable ≡ true
+
+abbrev pub AddsWord : (old new : Builder) (halved word : ℕ) → Type 0
+AddsWord old new halved word =
+    AddsVariables old new
+    × (length new.variables ≡ length old.variables + cond (is_halved halved (word % 32)) 2 1)
+
+abbrev pub AddsCells : (old new : Builder) (halved words : ℕ) → Type 0
+AddsCells old new halved words =
+    AddsVariables old new
+    × (words ≤ 32 → length new.variables ≡ length old.variables + before halved words)
+
+mod _ (old new : Builder) (noted chosen : List Accesses) where
+  abbrev pub end_of : (object : ℕ) → ℕ
+  end_of object =
+      (access_of chosen object).first
+      + before (access_of chosen object).halved (words_of old object)
+
+  abbrev pub IsPromoted : (object : ℕ) → Type 0
+  IsPromoted object = ¬ ((access_of chosen object).first ≡ missing)
+
+  pub record HasVariables (object next : ℕ) : Type 0 where
+    pub is_early : object < next
+    pub is_used : (access_of noted object).is_used ≡ true
+    pub stays : (access_of noted object).escapes ≡ false
+    pub are_new : length old.variables ≤ (access_of chosen object).first
+    pub exist : end_of object ≤ length new.variables
+    pub are_floats :
+        keeps_whole (access_of noted object) ≡ true
+        → (variable : ℕ) → ((access_of chosen object).first ≤ variable) × (variable < end_of object)
+        → (program_of new).is_float variable ≡ true
+
+  -- The objects below this one have their variables.
+  pub record IsChoosing (next : ℕ) : Type 0 where
+    pub all_objects : length chosen ≡ length noted
+    pub same : (object : ℕ)
+        → access_of chosen object
+          ≡ record (access_of noted object) { first = (access_of chosen object).first }
+    pub are_few : length old.variables < 2 ^ 32 → length new.variables < 2 ^ 32
+    pub promoted : (object : ℕ) → IsPromoted object → HasVariables object next
+    pub apart : (object later : ℕ)
+        → object < later
+        → IsPromoted object × IsPromoted later
+        → end_of object ≤ (access_of chosen later).first
+
+-- What `choose` needs of the marks.
+abbrev pub AreFresh : Builder → List Accesses → Type 0
+AreFresh b accesses =
+    (object : ℕ)
+    → ((access_of accesses object).first ≡ missing)
+      × ((access_of accesses object).halved < 2 ^ words_of b object)
+      × ((access_of accesses object).is_used ≡ true → IsTame b accesses object)
+
+abbrev pub HasChosen : (p q : Promoter) (old new : Builder) (promotes : Bool) (next : ℕ) → Type 0
+HasChosen p q old new promotes next =
+    (q ≡ record p { accesses = q.accesses })
+    × AddsVariables old new
+    × (promotes ≡ false → new ≡ old)
+    × (AreFresh old p.accesses → IsChoosing old new p.accesses q.accesses next)

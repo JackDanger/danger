@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Fairness is a premise on infinite runs; neither manual promises it.
+use X86.Base.Table
+use X86.Config.Profile
+use X86.Init.{
+  Bool, Fin, List, Nat, addNat, eqFin, false, true, !◌, if◌then◌else◌, ◌&&◌, ◌+◌, ◌==◌, ◌||◌, ◌∈◌,
+  ◌≡◌, ◌≤◌, ◌⊎◌,
+}
+use X86.Machine.Accept.{Accept, Accepted}
+use X86.Machine.Accept.Accepted.{deliver, diverted, ignoredInit, init, sipi, user}
+use X86.Machine.Guest.Arrival.Arrival.{
+  doorbell, init, interrupt, nmi, owed, preemption, sipi, user, virtualNmi,
+}
+use X86.Machine.Guest.Route.{Regs-waitsDeeply}
+use X86.Machine.Label.{Label}
+use X86.Machine.Label.Label.{processor, shootdown, tick, timer}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory.{Agent, BufferEntry, BufferEntry-isWrite, Memory, StoreKind}
+use X86.Machine.Platform.{PendingShootdown}
+use X86.Machine.Processor.{EntryPoint, Processor, ProcessorEvent, Status, Status-accepts}
+use X86.Machine.Processor.ProcessorEvent.{
+  commit, early, evict, interrupt, memory, platform, raise, receive, speculative, tau,
+}
+use X86.Machine.Processor.Status.{ready, running, stopped}
+use X86.Machine.Prog.Exit.{raise, stuck}
+use X86.Machine.Prog.Prog.{exit}
+use X86.Machine.Wake.{
+  Apic-promises, MonitorTriggered, Processor-maskedPending, Processor-wakeDue, Status-isWaiting,
+}
+use X86.State.Apic.{Apic, ApicSignal, TimerKind}
+use X86.State.Interrupt.{Interrupt, isNmi as Interrupt-isNmi}
+use X86.State.Regs.{InterruptShadow, eqInterruptShadow}
+use X86.State.Virt
+use X86.Std.List
+
+-- ## Which processors owe a step
+
+unfoldable pub ProcessorEvent-executes : ProcessorEvent → Bool
+ProcessorEvent-executes (speculative _) = false
+ProcessorEvent-executes evict = false
+ProcessorEvent-executes (receive _) = false
+ProcessorEvent-executes tau = true
+ProcessorEvent-executes (memory _) = true
+ProcessorEvent-executes (platform _ _) = true
+ProcessorEvent-executes (commit _ _) = true
+ProcessorEvent-executes (raise _) = true
+ProcessorEvent-executes (interrupt _) = true
+ProcessorEvent-executes (early _) = true
+
+unfoldable pub Status-runnable : Status → Bool
+Status-runnable (running _ (exit (stuck _))) = false
+Status-runnable (stopped _) = false
+Status-runnable (running _ _) = true
+Status-runnable ready = true
+
+-- Between two computations, or with no promise of getting there: stuck, or faulting while it
+-- delivers a fault.
+unfoldable pub Status-atRest : Status → Bool
+Status-atRest ready = true
+Status-atRest (stopped _) = true
+Status-atRest (running _ (exit (stuck _))) = true
+Status-atRest (running (EntryPoint.exception _) (exit (raise _))) = true
+Status-atRest (running _ _) = false
+
+-- The buffer without its non-temporal stores, which may stay until something waits for them.
+unfoldable pub Memory-ordered : {π : Type 0} (m : Memory π) (a : Agent π) → List BufferEntry
+Memory-ordered m a =
+    List.filter (λ e. ! BufferEntry-isWrite StoreKind.nonTemporal e) (Table.get m.buffer a)
+
+-- ## Which interrupt is owed
+
+-- Fairness may demand that the event is taken.
+unfoldable pub Processor-promises : (c : Processor) → Accepted → Bool
+Processor-promises c (deliver (Interrupt.external vector)) = Apic-promises c.apic vector
+Processor-promises c (diverted interrupt) =
+    c.regs.interruptShadow == InterruptShadow.none && Processor-maskedPending c
+Processor-promises c (diverted nmi) = c.regs.interruptShadow == InterruptShadow.none
+Processor-promises c (diverted doorbell) =
+    Virt.inSvmGuest c.regs.virt
+    || (c.regs.interruptShadow == InterruptShadow.none && Processor-maskedPending c)
+Processor-promises c (diverted preemption) = ! Regs-waitsDeeply c.regs
+Processor-promises c _ = true
+
+-- A promised interrupt can be taken now, under every profile.
+abbrev pub Processor-CanAccept : (c : Processor) (e : Accepted) → Type 0
+Processor-CanAccept c e =
+    (Status-accepts c.status e ≡ true)
+    × (Processor-promises c e ≡ true)
+    × (a : Apic) × Accept Profile.strict c.regs c.apic e a
+
+-- The kinds of interrupt, most urgent first. Those that stay in a guest come after those that
+-- its host may wait for, and a notification still precedes user interrupts. An exit may leave its
+-- event pending, so it has a rank of its own. SDM 3A 7.9 and 9.4.2, 3C 28.2, APM 2 8.5.
+unfoldable pub Accepted-rank : Accepted → Nat
+Accepted-rank init = 0
+Accepted-rank ignoredInit = 0
+Accepted-rank (diverted init) = 1
+Accepted-rank (sipi _) = 2
+Accepted-rank (diverted sipi) = 2
+Accepted-rank (diverted preemption) = 3
+Accepted-rank (deliver e) = if Interrupt-isNmi e then 4 else 6
+Accepted-rank (diverted nmi) = 5
+Accepted-rank (diverted interrupt) = 7
+Accepted-rank (diverted virtualNmi) = 8
+Accepted-rank (diverted owed) = 9
+Accepted-rank (diverted doorbell) = 10
+Accepted-rank user = 11
+Accepted-rank (diverted user) = 11
+
+-- `e` can be taken now, and nothing more urgent can.
+abbrev pub Processor-MostUrgent : (c : Processor) (e : Accepted) → Type 0
+Processor-MostUrgent c e =
+    Processor-CanAccept c e
+    × ((other : Accepted) → Processor-CanAccept c other → Accepted-rank e ≤ Accepted-rank other)
+
+-- Some interrupt is most urgent, and all that are so are of this kind.
+abbrev pub Processor-MostUrgentIs : (c : Processor) (kind : Accepted → Bool) → Type 0
+Processor-MostUrgentIs c kind =
+    ((e : Accepted) × Processor-MostUrgent c e)
+    × ((e : Accepted) → Processor-MostUrgent c e → kind e ≡ true)
+
+-- Processor `i`, in state `c`, takes an interrupt of this kind in its turn.
+abbrev pub Processor-Takes :
+    {n : Nat} (c : Processor) (i : Fin n) (kind : Accepted → Bool) (l : Label n) → Type 0
+Processor-Takes c i kind l =
+    (e : Accepted) × (kind e ≡ true) × Processor-CanAccept c e × (l ≡ processor i (interrupt e))
+
+-- ## Fair runs
+
+-- `P` holds again and again.
+abbrev pub Often : (P : Nat → Type 0) → Type 0
+Often P = (t : Nat) → (u : Nat) × (t ≤ u) × P u
+
+-- Processors that can run do run; `ordered` stores, messages, shootdowns, clocks and timers
+-- advance; promised wake-ups and interrupts arrive. Stated for the machine states and labels of a
+-- run, which may be a run of a larger system.
+pub record Fair {n : Nat} (state : Nat → X86Machine n) (label : Nat → Label n) : Type 0 where
+  pub executes : (i : Fin n)
+      → Often λ u.
+        (Status-runnable (Table.get (state u).processors i).status ≡ false)
+        ⊎ ((e : ProcessorEvent) × (label u ≡ processor i e) × (ProcessorEvent-executes e ≡ true))
+  -- The oldest `ordered` entry leaves, or there is none.
+  pub drains : (a : Agent (Fin n))
+      → Often
+          λ u. Memory-ordered (state (u + 1)).mem a ≡ List.drop 1 (Memory-ordered (state u).mem a)
+  pub receives : (i : Fin n) (m : ApicSignal)
+      → Often λ u. ¬ ((i, m) ∈ (state u).platform.inFlight) ⊎ (label u ≡ processor i (receive m))
+  pub shootdowns : (x : PendingShootdown n)
+      → Often λ u. ¬ (x ∈ (state u).platform.shootdowns) ⊎ (label u ≡ shootdown x)
+  pub ticks : (i : Fin n) → Often λ u. label u ≡ tick i
+  pub timers : (i : Fin n) (which : TimerKind) → Often λ u. label u ≡ timer i which
+  pub wakesOnStore : (t : Nat) (i : Fin n)
+      → MonitorTriggered state label i t
+      → (u : Nat) × (t ≤ u) × (Status-isWaiting (Table.get (state u).processors i).status ≡ false)
+  pub wakesOnInterrupt :
+      (i : Fin n) → Often λ u. Processor-wakeDue (Table.get (state u).processors i) ≡ false
+  -- A kind is taken if from some time on it is most urgent whenever the processor rests.
+  pub interrupts : (i : Fin n) (kind : Accepted → Bool)
+      → Often λ u.
+        ((Status-atRest (Table.get (state u).processors i).status ≡ true)
+          × ¬ Processor-MostUrgentIs (Table.get (state u).processors i) kind)
+        ⊎ Processor-Takes (Table.get (state u).processors i) i kind (label u)

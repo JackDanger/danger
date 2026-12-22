@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rows of `word.rt` and `queue.rt`. None costs its caller a credit.
+mod Rows {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.core.specs.Unsafe.Allocating {𝓁} use MayAllocate
+from Rattle.os.specs.Lock.Promising use InOrder, MayBlock, MayTake, fowes, owing
+from Rattle.os.specs.Lock.Queue use IsNode, Node, QueueLock, fheld, fqueue_lock, fstake, released
+from Rattle.os.specs.Lock.Signal use Signal, SignalNames, all_of, debt_of, fsetter, fwaiter
+from Rattle.os.specs.Lock.Statuses use Status, is_mark
+from Rattle.os.specs.Lock.Word use
+    Claimer, Terms, Turn, Word, abandon_row, attempt_row, barge_row, claim_row, demand_row,
+    fshared_word, give_row, stand_by_row, try_lock_row
+from RattleDescriptions.Calls use Asked
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, ptr
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Formula {𝓁} use Formula, Row, falive, fatom, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use int_type, raw_pointer_type, unit_type
+from RattleTriples.Fold use Fold
+from RattleTriples.Locations use offset_by
+from RattleTriples.Obligations use News, Obligation
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ◌≡◌
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub on_pointers : Fold → (me : ℕ) → List Pointer → (pre post : Formula) → Row
+  on_pointers fold me pointers pre post = record {
+    Ghost = Unit {𝓁};
+    claim = λ _. record { thread = me; fold = fold };
+    parameters = map (λ _. raw_pointer_type) pointers;
+    result = unit_type;
+    pre = λ _ arguments. fgiven (map ptr pointers ≡ arguments) pre;
+    post = λ _ _. post;
+  }
+
+  abbrev pub fflag_room : Pointer → Formula
+  fflag_room p = fatom (has_room (int_type u32) p)
+
+  mod _ (fold : Fold) (me : ℕ) (O : List Obligation) where
+    abbrev pub await_row : Signal → SignalNames → Formula → Row
+    await_row s g P =
+        on_pointers fold me [ s.flag ] (fowes me O ⋆ fwaiter s g P)
+          (fowes me O ⋆ P ⋆ falive (all_of g.atom))
+
+    abbrev pub signal_row : Signal → SignalNames → Formula → Row
+    signal_row s g P =
+        on_pointers fold me [ s.flag ] (fowes me (owing s.level (debt_of s) O) ⋆ fsetter s g P ⋆ P)
+          (fowes me O)
+
+    mod _ (l : QueueLock) (guarded : (place : ℕ) → Formula) (τ : Token) (p : Pointer) where
+      abbrev pub enqueue_row : (stake : ℕ) → Row
+      enqueue_row stake =
+          on_pointers fold me [ l.tail, p ]
+            (fowes me O ⋆ fqueue_lock l guarded ⋆ falive τ ⋆ fflag_room p ⋆ fstake l stake)
+            (fsome (ℕ × (n : Node) × (stake ≡ n.stake)) λ z.
+              falive τ
+              ⋆ fowes me (owing l.level (debt_of (released l p z.1)) O)
+              ⋆ fheld l guarded p z.0 z.1
+              ⋆ guarded z.1.place)
+
+      abbrev pub dequeue_row : (link : ℕ) → Node → Row
+      dequeue_row link n =
+          on_pointers fold me [ l.tail, p ]
+            (fowes me (owing l.level (debt_of (released l p n)) O)
+              ⋆ fqueue_lock l guarded
+              ⋆ falive τ
+              ⋆ fflag_room (offset_by p 4)
+              ⋆ fheld l guarded p link n
+              ⋆ guarded (n.place + 3))
+            (falive τ ⋆ fowes me O ⋆ fstake l n.stake ⋆ fflag_room p ⋆ fflag_room (offset_by p 4))
+
+  pub record MayQueue (fold : Fold) (l : QueueLock) (τ : Token) (p : Pointer) : Type 0 where
+    pub is_node : IsNode p
+    pub lasts : τ.lifetime ⊑ l.lifetime
+    pub may_block : MayBlock l.level fold
+
+mod _ ⦃D : Declarations⦄ (asked : Asked) where
+  pub data TriesLock : Row → Type (𝓁 + 1) where
+    to_try : (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (ticket : ℕ) → TriesLock (try_lock_row w T asked.needs.fold me O κ τ ticket)
+
+  pub data Barges : Row → Type (𝓁 + 1) where
+    to_barge : (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (tries ticket : ℕ) → Barges (barge_row w T asked.needs.fold me O κ τ tries ticket)
+
+  pub data StandsBy : Row → Type (𝓁 + 1) where
+    to_stand_by : ⦃free : MayAllocate asked.wanted.may⦄
+        (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (seat : Word) (U : Terms {𝓁}) (tries ticket : ℕ)
+        → StandsBy (
+            stand_by_row w T asked.needs.fold me O κ τ seat.pointer (fshared_word seat U κ) tries
+              ticket)
+
+  pub data Gives : Row → Type (𝓁 + 1) where
+    to_give : ⦃free : MayAllocate asked.wanted.may⦄ (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (d : Turn) → Gives (give_row w T asked.needs.fold me O κ τ d)
+    to_abandon : ⦃free : MayAllocate asked.wanted.may⦄ (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (d : Turn) → Gives (abandon_row w T asked.needs.fold me O κ τ d)
+
+  pub data Attempts : Row → Type (𝓁 + 1) where
+    to_attempt : ⦃free : MayAllocate asked.wanted.may⦄ (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (news : News) (c : Claimer) (mark : Status) (place ticket : ℕ) → true ≡ is_mark mark
+        → MayBlock w.level asked.needs.fold
+        → InOrder w.level c.bound O
+        → Attempts (attempt_row w T asked.needs.fold me O κ τ news c mark place ticket)
+
+  pub data Demands : Row → Type (𝓁 + 1) where
+    to_demand : ⦃free : MayAllocate asked.wanted.may⦄ (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (bound place ticket : ℕ) → MayBlock w.level asked.needs.fold
+        → InOrder w.level bound O
+        → Demands (demand_row w T asked.needs.fold me O κ τ bound place ticket)
+
+  pub data Claims : Row → Type (𝓁 + 1) where
+    to_claim : ⦃free : MayAllocate asked.wanted.may⦄ (w : Word) (T : Terms {𝓁}) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (patience bound place ticket : ℕ) → MayBlock w.level asked.needs.fold
+        → InOrder w.level bound O
+        → Claims (claim_row w T asked.needs.fold me O κ τ patience bound place ticket)
+
+  pub data Awaits : Row → Type (𝓁 + 1) where
+    to_await : ⦃free : MayAllocate asked.wanted.may⦄ (me : ℕ) (O : List Obligation) (s : Signal) (g : SignalNames) (P : Formula)
+        → MayBlock s.level asked.needs.fold
+        → InOrder s.level s.place O
+        → Awaits (await_row asked.needs.fold me O s g P)
+
+  pub data Signals : Row → Type (𝓁 + 1) where
+    to_signal : ⦃free : MayAllocate asked.wanted.may⦄ (me : ℕ) (O : List Obligation) (s : Signal) (g : SignalNames) (P : Formula)
+        → Signals (signal_row asked.needs.fold me O s g P)
+
+  pub data Enqueues : Row → Type (𝓁 + 1) where
+    to_enqueue :
+        ⦃free : MayAllocate asked.wanted.may⦄ (me : ℕ) (O : List Obligation) (l : QueueLock) (guarded : ℕ → Formula) (τ : Token)
+        (p : Pointer) (stake : ℕ)
+        → MayQueue asked.needs.fold l τ p
+        → MayTake l.level O
+        → Enqueues (enqueue_row asked.needs.fold me O l guarded τ p stake)
+
+  -- The thread may still owe a promise at its node's third place.
+  pub data Dequeues : Row → Type (𝓁 + 1) where
+    to_dequeue :
+        ⦃free : MayAllocate asked.wanted.may⦄ (me : ℕ) (O : List Obligation) (l : QueueLock) (guarded : ℕ → Formula) (τ : Token)
+        (p : Pointer) (link : ℕ) (n : Node)
+        → MayQueue asked.needs.fold l τ p
+        → InOrder l.level (suc n.place) O
+        → Dequeues (dequeue_row asked.needs.fold me O l guarded τ p link n)

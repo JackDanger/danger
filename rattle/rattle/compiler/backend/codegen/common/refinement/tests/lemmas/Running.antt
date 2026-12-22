@@ -1,0 +1,241 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running the assembler's instructions under `Runs`.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Is, JumpsFar, Placement, RefersTo, RefersToAddress, from_far, from_near
+from Rattle.assembler.specs.Encoding use InRange, encode
+from Rattle.assembler.specs.Follows use AllPass, Allows, Shows
+from Rattle.assembler.specs.Lemmas.Appends use displace-distance, split_text
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Lemmas.Running use loads_target, set_register-own, starts_low
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked, displace
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, destination, execute, is_known, load, set_register, test
+from Rattle.o3_interface.specs.Boundary use IsAtEntry, IsCalled, pc, return_address
+from Rattle.o3_interface.specs.Emitted use Runs, assumes, executes
+from Rattle.o3_interface.specs.Frame use
+    AreMapped, CpuOf, Frame, GrantsSpills, IsSane, Scene, core, is_spill
+from Rattle.object.specs.Code use distance
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Instructions use Condition, Instruction, Jump, JumpIf, Rax, Rsp
+from RattleFunction.Processor use plain
+from RattleLanguage.Bytes use range
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, map, ◌++◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub placed : (linked : Linked) → Placement
+placed linked = record { image = linked; base = 0; offset = λ _. 0; has_label = λ _. omega }
+
+pub first_instruction : (linked : Linked) (from : ℕ) (i : Instruction) (rest : List ℕ)
+    → InRange i
+    → HasText linked.text from (encode i ++ rest)
+    → Is i (placed linked) from (from + length (encode i))
+      × HasText linked.text (from + length (encode i)) rest
+first_instruction _ _ i rest in_range text =
+    let parts = split_text (encode i) rest text in
+    (record { has_text = parts.0; ends = refl; in_range = in_range }, parts.1)
+
+pub shows_itself : (scene : Scene) (cpu : CpuOf scene)
+    → Shows scene.host.chip cpu.registers (pc scene cpu) (core scene cpu)
+shows_itself scene cpu = record {
+  is_at = refl;
+  register = refl;
+  xmm = refl;
+  wide = refl;
+  flags = scene.host.follows.has_unknown_flags _;
+}
+
+pub image_has_bytes : (scene : Scene) (bytes : ℕ → ℕ)
+    → IsSane scene.host.setting bytes
+    → (address n : ℕ) → scene.host.setting.image.bytes address ≡ some n
+    → n < 256
+image_has_bytes _ _ sane address n found =
+    subst (λ it. it < 256) (sane.has_image address n found) (sane.has_bytes address)
+
+abbrev pub cpu_with : (scene : Scene) → scene.host.chip.Registers → (ℕ → ℕ) → CpuOf scene
+cpu_with _ registers bytes = record { registers = registers; bytes = bytes }
+
+mod _ (scene : Scene) (readable writable : ℕ → Bool) (Goal : ℕ → CpuOf scene → Type 0) where
+  pub record From (count at : ℕ) (s : Core) : Type 0 where
+    pub reaches : (registers : scene.host.chip.Registers)
+        → Shows scene.host.chip registers at s
+        → Runs scene readable writable Goal count (cpu_with scene registers s.bytes)
+
+  pub run : {count from to : ℕ} {s : Core} (i : Instruction)
+      → Is i (placed scene.linked) from to
+      → (IsSane scene.host.setting s.bytes × AreMapped readable writable
+          → CanExecute i to s × Allows (plain readable writable) (access_of i s))
+      → ((result : ℕ)
+          → MayGive i s result
+          → From (suc count) (destination i to s) (execute i to result s))
+      → From count from s
+  run {count} {from} {to} {s} i code can rest = record {
+    reaches = λ registers shows. assumes λ sane mapped.
+        let (may_run, goes) =
+          scene.host.follows.executes scene.host.setting.image (placed scene.linked)
+            (plain readable writable) i from to registers s scene.host.is_linked.has_code code shows
+            sane.has_bytes (image_has_bytes scene s.bytes sane) (can (sane, mapped)).0
+            (can (sane, mapped)).1 tt in
+        executes may_run λ cpu went.
+          let (result, may_give, now_shows, has_bytes) = goes cpu went in
+          subst⁻¹
+            (λ bytes.
+              Runs scene readable writable Goal (suc count) (cpu_with scene cpu.registers bytes))
+            has_bytes ((rest result may_give).reaches cpu.registers now_shows);
+  }
+
+  pub at_address :
+      {count at other : ℕ} {s : Core} → other ≡ at → From count other s → From count at s
+  at_address {count} {s} same rest = subst (λ it. From count it s) same rest
+
+  pub run_jump : {count from to target : ℕ} {s : Core}
+      → RefersTo Jump target (placed scene.linked) from to
+      → IsUserAddress target
+      → From (suc count) target s
+      → From count from s
+  run_jump (offset, code, lands) is_low rest =
+      run _ code (λ _. (subst⁻¹ IsUserAddress lands is_low, tt)) λ _ _. at_address (sym lands) rest
+
+  pub run_branch : {count from to target : ℕ} {s : Core} {c : Condition}
+      → RefersTo (JumpIf c) target (placed scene.linked) from to
+      → IsUserAddress target
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → From (suc count) target s)
+      → (test c s.flags ≡ false → From (suc count) to s)
+      → From count from s
+  run_branch {count} {to} {s} {c} (offset, code, lands) is_low known taken not_taken =
+      run _ code (λ _. ((subst⁻¹ IsUserAddress lands is_low, known), tt))
+        λ _ _.
+          (elim (test c s.flags)
+              as (λ b. test c s.flags ≡ b → From (suc count) (cond b (displace to offset) to) s) [
+                | true ↦ λ holds. at_address (sym lands) (taken holds)
+                | false ↦ not_taken
+              ])
+            refl
+
+  -- A stub on the way overwrites `rax`.
+  abbrev pub FromSymbol : (target : ℕ) → Core → Type 0
+  FromSymbol target s = (more junk : ℕ) → From (suc more) target (set_register Rax junk s)
+
+  mod _ {count from to target : ℕ} {s : Core} (is_low : IsUserAddress target) where
+    run_stub :
+        JumpsFar target (placed scene.linked) from to → FromSymbol target s → From count from s
+    run_stub far rest =
+        let load = far.first in
+        run _ load.code.first (λ _. (tt, tt))
+          λ _ _.
+            run _ load.code.rest.first (λ _. (tt, tt))
+              λ _ _.
+                run _ load.code.rest.rest.first (λ _. (tt, tt))
+                  λ _ _.
+                    run _ load.code.rest.rest.rest (λ _. (tt, tt))
+                      λ _ _.
+                        subst (From _ far.middle) (loads_target load s)
+                          (run _ far.rest (λ _. (is_low, tt)) λ _ _. rest _ target)
+
+  at_once : {count target : ℕ} {s : Core} → FromSymbol target s → From (suc count) target s
+  at_once {count} {target} {s} rest =
+      subst (From (suc count) target) (set_register-own Rax s) (rest count _)
+
+  mod _ {count from to target : ℕ} {s : Core} where
+    pub run_jump_out :
+        RefersToAddress Jump target (placed scene.linked) from to
+        → IsUserAddress target
+        → FromSymbol target s
+        → From count from s
+    run_jump_out (from_near near) is_low rest = run_jump near is_low (at_once rest)
+    run_jump_out (from_far far) is_low rest =
+        run_jump far.leaves (starts_low far.goes_on.first) (run_stub is_low far.goes_on rest)
+
+    pub run_branch_out : {c : Condition}
+        → RefersToAddress (JumpIf c) target (placed scene.linked) from to
+        → IsUserAddress target
+        → is_known c s.flags ≡ true
+        → FromSymbol target s
+        → (test c s.flags ≡ false → From (suc count) to s)
+        → From count from s
+    run_branch_out (from_near near) is_low known taken =
+        run_branch near is_low known λ _. at_once taken
+    run_branch_out (from_far far) is_low known taken =
+        run_branch far.leaves (starts_low far.goes_on.first) known
+          λ _. run_stub is_low far.goes_on taken
+
+pub same_return : (scene : Scene) (start cpu : CpuOf scene)
+    → (core scene cpu).register Rsp ≡ (core scene start).register Rsp
+    → ((address : ℕ)
+        → (core scene start).register Rsp ≤ address
+        → address < (core scene start).register Rsp + 8
+        → cpu.bytes address ≡ start.bytes address)
+    → return_address (core scene cpu) ≡ return_address (core scene start)
+same_return scene start cpu rsp kept =
+    let at = (core scene start).register Rsp in
+    ap (λ it. load 8 it cpu.bytes) rsp
+    ∙ load_cong 8 at at start.bytes cpu.bytes
+        λ i inside. ap (λ n. n % 256) (kept (at + i) omega (omega only inside))
+
+-- A tail call starts as the function did.
+pub is_called_again : (scene : Scene) (start cpu : CpuOf scene)
+    → IsCalled scene.host.setting (core scene start)
+    → (core scene cpu).register Rsp ≡ (core scene start).register Rsp
+    → map (core scene cpu).register callee_saved ≡ map (core scene start).register callee_saved
+    → ((address : ℕ)
+        → (core scene start).register Rsp ≤ address
+        → address < (core scene start).register Rsp + 8
+        → cpu.bytes address ≡ start.bytes address)
+    → IsCalled scene.host.setting (core scene cpu)
+is_called_again scene start cpu called rsp saved kept =
+    let r14 = ap (λ it. get_or it 4 0) saved in
+    let r15 = ap (λ it. get_or it 5 0) saved in
+    record {
+      can_return = subst⁻¹ IsUserAddress (same_return scene start cpu rsp kept) called.can_return;
+      is_aligned = omega only (rsp, called.is_aligned);
+      has_thread_pointer = r14 ∙ called.has_thread_pointer;
+      has_limit = omega only (r15, called.has_limit);
+      is_above_limit = omega only (r15, rsp, called.is_above_limit);
+    }
+
+-- A relocation's target is where its instruction leads.
+pub lands_at : (linked : Linked) (next : ℕ) (symbol : Symbol)
+    → linked.end < linked.start + 2 ^ 31
+    → (linked.start ≤ next) × (next ≤ linked.end)
+    → displace next (distance next (linked.address symbol)) ≡ linked.address symbol
+lands_at linked next symbol is_small inside =
+    let from_zero : 0 + next ≡ next = omega in
+    ap (λ it. displace it (distance next (linked.address symbol))) (sym from_zero)
+    ∙ displace-distance 0 next (linked.address symbol)
+        (omega only (inside, linked.has_symbol symbol, is_small, linked.in_user_space))
+    ∙ omega
+
+mod _ {scene : Scene} (frame : Frame scene) where
+  -- With no area, the return address is a spill.
+  pub return_is_spill :
+      IsAtEntry frame
+      → scene.area ≡ 0
+      → (address : ℕ) → (core scene frame.start).register Rsp ≤ address
+      → address < (core scene frame.start).register Rsp + 8
+      → is_spill frame address ≡ true
+  return_is_spill entry no_area address above below = grind_qf only (no_area, above, below,
+      entry.is_on_stack, entry.is_called.has_limit, entry.is_called.is_above_limit)
+
+  pub may_read_return : (readable writable : ℕ → Bool) (bytes : ℕ → ℕ)
+      → IsAtEntry frame
+      → scene.area ≡ 0
+      → GrantsSpills frame readable writable
+      → IsSane scene.host.setting bytes
+      → AllPass readable (range ((core scene frame.start).register Rsp) 8)
+  may_read_return _ _ _ entry no_area grants sane =
+      let rsp = (core scene frame.start).register Rsp in
+      record {
+        each = λ address above below.
+            grind_qf only (grants address (return_is_spill entry no_area address above below));
+        is_low = omega only (
+            sane.stack_is_mapped rsp
+              (grind_qf only (return_is_spill entry no_area rsp omega omega)));
+      }

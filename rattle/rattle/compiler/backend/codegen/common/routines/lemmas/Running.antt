@@ -1,0 +1,735 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The tree's machine and the processor run side by side, from the first instruction to the return.
+
+from Prim use cc, grind_qf, omega, rw
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+use Rattle.assembler.specs.Encoding
+from Rattle.assembler.specs.Follows use AllPass, Chip, Follows, Shows, core_of
+from Rattle.assembler.specs.Lemmas.Running use after_a_step, after_an_instruction
+from Rattle.assembler.specs.Loaded use Linked
+use Rattle.assembler.specs.Machine
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use Goal, Runner, World, may_read, state_of, the_processor
+from Rattle.x64_refinement.specs.Convention use Holds, Signature, arguments_end, direct_signature
+from Rattle.x64_refinement.specs.Host use Host, StartsCall, runner_of
+from Rattle.x64_refinement.specs.Instructions use
+    R12, R13, R14, R15, Rax, Rbp, Rbx, Rdx, Register, Ret, Rsp, Xmm, Xmm0
+from Rattle.x64_routines.specs.Lemmas.Arguments use ArePublic, IsChosen
+from Rattle.x64_routines.specs.Lemmas.Numbers use Same, same_load
+from Rattle.x64_routines.specs.Lemmas.Places use
+    DescribedAt, Goes, HasRead, HasWritten, IsAlike, IsBehind, IsRead, IsWritten, each_holds,
+    either, goes_wrong, run_writing, spans, when_well_formed, world
+from Rattle.x64_routines.specs.Lemmas.Results use has_result
+from Rattle.x64_routines.specs.Lemmas.Steps use
+    OnlyWrites, both_writes, rights_in, takes_alike, when_some
+from Rattle.x64_routines.specs.Obeys use AreBytes, HasReturn, Leads, Obeys, ours
+use RattleAssembly.Calls
+from RattleAssembly.Calls use
+    Area, Entry, areas_of, frame, low, on_stack, registers_at, saved, word_at
+use RattleAssembly.Machine as Asm
+from RattleAssembly.Machine use Instruction, after_label, jump, jump_if, label, perform
+use RattleAssembly.Operations
+from RattleAssembly.Operations use step_of
+use RattleAssembly.State as Regs
+from RattleAssembly.State use Registers, lane
+from RattleDenotation.Operations use Call, Op
+use RattleFunction.Agreement
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, has_byte, is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use BothMoved, CallSite, CallsThen, IsExit
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use Cpu, Image, Setting, plain
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use byte_is_in_range, private_unless_owned, stack_is_low
+from RattleFunction.Proofs.Moves use lies_on_cases
+from RattleFunction.Simulation use Reaches, State, arrives, by_instruction, by_step
+from RattleInstances.Thread use chooses
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use all, any, pair_up
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, byte
+from RattleLemmas.Proofs.Tests use or_of_right
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMemory.Memory use Memory
+from RattleRoutines.Tree use
+    Piece, Place, Running, advance, as_passed, contains, extent, in_memory, in_register, leaving,
+    or_fault, passes, places_in, result_in, round, take, word_count
+from RattleTrees.Node use Node, choose, fault, fin, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, root-node
+from RattleTrees.Tree use iterate, node, pure, root, ◌>>=◌
+from native.Bool use eqb, leb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub is_within : (part : Range) (address : ℕ)
+    → (part.start ≤ address) × address < end_of part
+    → in_range part address ≡ true
+is_within _ _ inside = grind_qf only inside
+
+is_past_start : (part : Range) (address : ℕ) → in_range part address ≡ true → part.start ≤ address
+is_past_start _ _ inside = grind_qf only inside
+
+is_contained : (it : Area) (address : ℕ) → contains address it ≡ true → Calls.Contains it address
+is_contained _ _ inside = grind_qf only inside
+
+is_at_least : (a b : ℕ) (rest : Bool) → leb a b && rest ≡ true → a ≤ b
+is_at_least _ _ _ holds = grind_qf only holds
+
+is_on_stack : (is_mirs is_stack is_outside : Bool)
+    → is_stack ≡ true
+    → is_mirs || is_stack || is_outside ≡ true
+is_on_stack _ _ _ holds = grind_qf only holds
+
+pub not_both : (setting : Setting) (memory : Memory) (address : ℕ)
+    → is_private setting memory address ≡ true
+    → ¬ (any (has_byte address) memory ≡ true)
+not_both setting _ address is_hidden has =
+    cc only (ap not (sym has) ∙ (each_holds (in_range setting.stack address) _ is_hidden).1)
+
+written_is_read :
+    (places : List Place) (address : ℕ) → IsWritten places address → IsRead places address
+written_is_read [] _ never = never
+written_is_read (it ∷ rest) address is_written =
+    either (spans address it && it.is_writable) _ is_written
+      (λ both.
+        ap (λ b. b || any (spans address) rest)
+          (each_holds (spans address it) it.is_writable both).0)
+      λ later. or_of_right (spans address it) _ (written_is_read rest address later)
+
+mod _ {linked : Linked} {runner : Runner linked} (w : World runner) (address : ℕ) where
+  reads_private : is_private runner.setting w.memory address ≡ true → may_read w address ≡ true
+  reads_private is_hidden = rw is_hidden refl
+
+  reads_touched :
+      any (has_byte address) w.memory ≡ true → HasRead w.touched address → may_read w address ≡ true
+  reads_touched has was_read =
+      by_test (is_private runner.setting w.memory address) reads_private
+        λ is_open. rw (is_open, has, was_read) refl
+
+are_equal : (a b : Registers)
+    → all (λ it. it) (pair_up eqb (saved a) (saved b)) ≡ true
+    → (a.general Regs.rsp ≡ b.general Regs.rsp)
+      × (a.general Regs.rbx ≡ b.general Regs.rbx)
+      × (a.general Regs.rbp ≡ b.general Regs.rbp)
+      × (a.general Regs.r12 ≡ b.general Regs.r12)
+      × (a.general Regs.r13 ≡ b.general Regs.r13)
+      × (a.general Regs.r14 ≡ b.general Regs.r14)
+      × (a.general Regs.r15 ≡ b.general Regs.r15)
+are_equal _ _ holds = grind_qf only holds
+
+pub unless_none : {A : Type 0} (Then : Option A → Type 0) (option : Option A)
+    → Then none
+    → ((it : A) → option ≡ some it → Then (some it))
+    → Then option
+unless_none _ none if_none _ = if_none
+unless_none _ (some it) _ if_some = if_some it refl
+
+abbrev pub running : List Instruction → Registers → Asm.Memory → Running
+running rest s m = record { rest = rest; registers = s; memory = m }
+
+in_areas :
+    (entry : Entry) (address : ℕ) (keep : (is_inside is_writable : Bool) → Bool)
+    (pieces : List Piece) (words floats : ℕ)
+    → passes entry pieces words floats ≡ true
+    → any
+        (λ (it : Area). keep (contains address it) it.is_writable)
+        (areas_of entry (as_passed pieces) words)
+      ≡ true
+    → (any (λ (it : Place). keep (spans address it) it.is_writable) (places_in pieces) ≡ true)
+      ⊎ (keep (contains address (frame entry)) true ≡ true)
+      ⊎ (keep (contains address (on_stack entry (word_count pieces words))) false ≡ true)
+in_areas entry address keep [] words _ _ found =
+    either (keep (contains address (frame entry)) true) _ found (λ holds. inr (inl holds))
+      λ later.
+        either (keep (contains address (on_stack entry words)) false) false later
+          (λ holds. inr (inr holds)) λ never. absurd (cc only never)
+in_areas entry address keep (in_register (Calls.word size n) ∷ rest) words floats passed found =
+    in_areas entry address keep rest (words + 1) floats
+      (each_holds (eqb (low size (word_at entry words)) n) _ passed).1 found
+in_areas entry address keep (in_register (Calls.float size n) ∷ rest) words floats passed found =
+    in_areas entry address keep rest words (floats + 1)
+      (each_holds (eqb (lane size 0 (entry.vector floats)) n) _ passed).1 found
+in_areas entry address keep (in_memory it ∷ rest) words floats passed found =
+    let (is_passed, others) = each_holds (eqb (word_at entry words) it.start.address) _ passed in
+    let is_at : word_at entry words ≡ it.start.address = grind_qf only is_passed in
+    let own = λ (b : Bool).
+      Calls.area_at (areas_of entry (as_passed [ in_memory (record it { is_writable = b }) ]) words)
+        0 in
+    let same_right : (b : Bool) → b ≡ (own b).is_writable = elim [ true ↦ refl | false ↦ refl ] in
+    let later =
+      any (λ (other : Place). keep (spans address other) other.is_writable) (places_in rest) in
+    either (keep (contains address (own it.is_writable)) (own it.is_writable).is_writable) _ found
+      (λ holds. inl (
+        ap (λ b. b || later)
+          ((λ i.
+              keep (in_range (range (sym is_at i) (extent it)) address)
+                (same_right it.is_writable i))
+            ∙ holds)))
+      λ holds. elim (in_areas entry address keep rest (words + 1) floats others holds) [
+        | inl is_later ↦ inl (or_of_right (keep (spans address it) it.is_writable) later is_later)
+        | inr is_stack ↦ inr is_stack
+      ]
+
+runs_ret : (chip : Chip) (image : Image) (readable writable : ℕ → Bool) (cpu : Cpu chip.Registers)
+    → Follows chip
+    → HasReturn image (chip.program_counter cpu.registers)
+    → AreBytes image
+    → ((address : ℕ) → cpu.bytes address < 256)
+    → let rsp = chip.register cpu.registers Rsp in
+      Machine.load 8 rsp cpu.bytes < 2 ^ 47
+      → AllPass readable (range rsp 8)
+      → Leads chip image readable writable cpu
+          (λ real.
+            Shows chip real
+              (Machine.load 8 rsp cpu.bytes)
+              (Machine.set_register Rsp (rsp + 8) (core_of chip cpu)))
+          cpu.bytes
+unfolding Encoding.encode Encoding.head Encoding.rex_prefix Encoding.opcode_bytes
+runs_ret chip image readable writable cpu follows has_ret are_bytes has_bytes can_return reads =
+    let pc = chip.program_counter cpu.registers in
+    let at : Placement = record {
+      image = record {
+        text = λ address. cond (eqb address pc) (some 0xc3) none;
+        address = λ _. 0;
+        start = 0;
+        end = 0;
+        has_symbol = λ _. omega only;
+        in_user_space = omega only;
+      };
+      base = 0;
+      offset = λ _. 0;
+      has_label = λ _. omega only;
+    } in
+    let (may_run, goes) =
+      follows.executes image at (plain readable writable) Ret pc (pc + 1) cpu.registers
+        (core_of chip cpu)
+        (λ address n found.
+          let it = when_some (eqb address pc) (some 0xc3) found in
+          let is_pc : pc ≡ address = grind_qf only it.0 in
+          subst (λ a. (image.bytes a ≡ some n) × (in_range image.code a ≡ true)) is_pc
+            (has_ret.0 ∙ it.1, has_ret.1))
+        (record {
+          has_text = record {
+            in_user_space = has_ret.2;
+            byte = λ i inside.
+                let is_first : i ≡ 0 = omega only inside in
+                subst⁻¹ (λ k. at.image.text (pc + k) ≡ some (get_or [ 0xc3 ] k 0)) is_first
+                  (grind_qf only);
+          };
+          ends = refl;
+          in_range = tt;
+        })
+        (record {
+          is_at = refl;
+          register = refl;
+          xmm = refl;
+          wide = refl;
+          flags = follows.has_unknown_flags _;
+        })
+        has_bytes are_bytes can_return reads tt in
+    (may_run, λ after went. let it = goes after went in (it.2, it.3))
+
+abbrev pub direct_site : FunctionId → List Value → Concrete → List Caller → CallSite
+direct_site id arguments result callers = record {
+  callee = record { id = id; generic_args = [] };
+  arguments = arguments;
+  result_type = result;
+  way = 0;
+  callers = callers;
+}
+
+-- One direct call.
+pub record Called {linked : Linked} (host : Host linked) : Type 0 where
+  pub id : FunctionId
+  pub arguments : List Value
+  pub result : Concrete
+  pub callers : List Caller
+  pub start : State (the_processor (runner_of host))
+  pub is_entry : StartsCall host (direct_site id arguments result callers) start
+
+mod _ {linked : Linked} {host : Host linked} (this : Called host) where
+  abbrev pub site_of : CallSite
+  site_of = direct_site this.id this.arguments this.result this.callers
+
+  abbrev pub first_core : Core
+  first_core = core_of host.chip this.start.cpu
+
+  abbrev pub the_signature : Signature
+  the_signature = direct_signature host.setting.program.declarations this.arguments this.result
+
+  abbrev pub top_of : ℕ
+  top_of = arguments_end host.setting the_signature first_core
+
+  -- The code needs no stack check, since its frame fits in the room below the limit.
+  pub has_room :
+      (host.setting.stack.start + 1024 ≤ first_core.register Rsp)
+      × (top_of ≤ end_of host.setting.stack)
+  has_room =
+      let it = this.is_entry.is_call.passes in
+      omega only (it.has_limit, it.is_above_limit, it.has_result_place.is_above)
+
+  pub is_free :
+      IsWellFormed host.setting this.start.memory this.start.cpu.bytes
+      → (address : ℕ) → (first_core.register Rsp ≤ address + 1024) × address < top_of
+      → (is_private host.setting this.start.memory address ≡ true) × address < 2 ^ 47
+  is_free was_valid address inside =
+      let bounded : (host.setting.stack.start ≤ address) × address < end_of host.setting.stack =
+        omega only (inside, has_room) in
+      let on_the_stack = is_within host.setting.stack address bounded in
+      let is_low =
+        (stack_is_low host.setting this.start.memory this.start.cpu.bytes address was_valid
+          on_the_stack).1 in
+      (private_unless_owned host.setting this.start.memory this.start.cpu.bytes address was_valid
+          on_the_stack
+          λ id part found has.
+            omega only
+              (lies_on_cases top_of (end_of host.setting.stack) part.addresses has_room.1
+                  (this.is_entry.is_call.stack_is_free id part found),
+                is_past_start part.addresses address (byte_is_in_range part address has), inside,
+                is_low),
+        is_low)
+
+  -- MIR has chosen the processor's state, and has touched the arguments' bytes.
+  pub record Ready : Type 0 where
+    pub pieces : List Piece
+    pub entry : Entry
+    pub memory : Memory
+    pub touched : List History.Access
+    pub was_valid : IsWellFormed host.setting this.start.memory this.start.cpu.bytes
+    pub chosen : IsChosen entry first_core
+    pub alike : IsAlike host.setting this.start.memory memory
+    pub agree : Agree (DescribedAt host site_of this.start) memory this.start.cpu.bytes
+    pub are_public :
+        ArePublic (DescribedAt host site_of this.start) this.start.memory (places_in pieces)
+    pub are_passed : passes entry pieces 0 0 ≡ true
+    pub has_top : top_of ≡ first_core.register Rsp + 8 + 8 * (word_count pieces 0 - 6)
+    pub has_read : (address : ℕ)
+        → IsRead (places_in pieces) address
+        → (any (has_byte address) this.start.memory ≡ true) × HasRead touched address
+    pub has_written :
+        (address : ℕ) → IsWritten (places_in pieces) address → HasWritten touched address
+
+mod _ {linked : Linked} {host : Host linked} (this : Called host) (ready : Ready this) where
+  abbrev pub the_areas : List Area
+  the_areas = areas_of ready.entry (as_passed ready.pieces) 0
+
+  abbrev readable : (address : ℕ) → Bool
+  readable = may_read (world host (site_of this) this.start (node fault) ready.memory ready.touched)
+
+  abbrev writable : (address : ℕ) → Bool
+  writable = is_writable host.setting ready.memory ready.touched
+
+  still_private : (memory : Memory)
+      → IsAlike host.setting this.start.memory memory
+      → (address : ℕ) → ((first_core this).register Rsp ≤ address + 1024) × address < top_of this
+      → (is_private host.setting memory address ≡ true) × address < 2 ^ 47
+  still_private _ alike address inside =
+      let was = is_free this ready.was_valid address inside in
+      (ap (λ b. in_range host.setting.stack address && not b) (alike.same_bytes address) ∙ was.0,
+        was.1)
+
+  is_mirs : (address : ℕ)
+      → IsRead (places_in ready.pieces) address
+      → (any (has_byte address) ready.memory ≡ true) × address < 2 ^ 47
+  is_mirs address is_read =
+      let has = (ready.has_read address is_read).0 in
+      (ready.alike.same_bytes address ∙ has,
+        omega only (
+          ready.was_valid.is_mapped address (
+            ap
+              (λ b.
+                b
+                || in_range host.setting.stack address
+                || Agreement.is_outside_mir host.setting address)
+              has)))
+
+  can_read : (address : ℕ)
+      → (rights_in the_areas).Reads address
+      → (readable address ≡ true) × address < 2 ^ 47
+  can_read address reads =
+      let if_stack : ((first_core this).register Rsp ≤ address + 1024) × address < top_of this
+          → (readable address ≡ true) × address < 2 ^ 47 =
+        λ inside.
+          let it = still_private ready.memory ready.alike address inside in
+          (reads_private
+              (world host (site_of this) this.start (node fault) ready.memory ready.touched) address
+              it.0,
+            it.1) in
+      elim (in_areas ready.entry address (λ inside _. inside) ready.pieces 0 0 ready.are_passed
+        reads) [
+          | inl is_read ↦
+              let it = is_mirs address is_read in
+              (reads_touched
+                  (world host (site_of this) this.start (node fault) ready.memory ready.touched)
+                  address it.0 (ready.has_read address is_read).1,
+                it.1)
+          | inr (inl inside) ↦ if_stack (
+              omega only (is_contained (frame ready.entry) address inside, ready.chosen.general Rsp,
+                has_room this, ready.has_top))
+          | inr (inr inside) ↦ if_stack (
+              omega only
+                (is_contained (on_stack ready.entry (word_count ready.pieces 0)) address inside,
+                  ready.chosen.general Rsp, ready.has_top))
+        ]
+
+  where_it_writes : (address : ℕ)
+      → (rights_in the_areas).Writes address
+      → IsWritten (places_in ready.pieces) address
+        ⊎ (((first_core this).register Rsp ≤ address + 1024)
+            × address < (first_core this).register Rsp)
+  where_it_writes address writes =
+      elim (in_areas ready.entry address (λ inside may. inside && may) ready.pieces 0 0
+        ready.are_passed writes) [
+          | inl is_written ↦ inl is_written
+          | inr (inl inside) ↦ inr (
+              omega only
+                (is_contained (frame ready.entry) address
+                    (each_holds (contains address (frame ready.entry)) true inside).0,
+                  ready.chosen.general Rsp, has_room this))
+          | inr (inr never) ↦ absurd (
+              cc only
+                (each_holds (contains address (on_stack ready.entry (word_count ready.pieces 0)))
+                  false never).1)
+        ]
+
+  can_write : (address : ℕ)
+      → (rights_in the_areas).Writes address
+      → (writable address ≡ true) × address < 2 ^ 63
+  can_write address writes = elim (where_it_writes address writes) [
+    | inl is_written ↦
+        let it = is_mirs address (written_is_read _ address is_written) in
+        (or_of_right (is_private host.setting ready.memory address) _
+            λ i. it.0 i && ready.has_written address is_written i,
+          omega only it.1)
+    | inr inside ↦
+        let it = still_private ready.memory ready.alike address (omega only inside) in
+        (rw it.0 refl, omega only it.1)
+  ]
+
+  -- So the return address and the callers' frames are as they were.
+  is_kept : (bytes : ℕ → ℕ)
+      → OnlyWrites the_areas this.start.cpu.bytes bytes
+      → (address : ℕ) → (first_core this).register Rsp ≤ address
+      → is_private host.setting this.start.memory address ≡ true
+      → bytes address ≡ this.start.cpu.bytes address
+  is_kept _ changes address is_above is_hidden = elim (changes address) [
+    | inl same ↦ same
+    | inr writes ↦ elim (where_it_writes address writes) [
+      | inl is_written ↦ absurd (
+          not_both host.setting this.start.memory address is_hidden
+            (ready.has_read address (written_is_read _ address is_written)).0)
+      | inr is_below ↦ absurd (omega only (is_below, is_above))
+    ]
+  ]
+
+  is_behind : (bytes : ℕ → ℕ)
+      → OnlyWrites the_areas this.start.cpu.bytes bytes
+      → IsBehind
+          (DescribedAt host (site_of this) this.start)
+          (IsWritten (places_in ready.pieces))
+          ready.memory bytes
+  is_behind _ changes id block address found has = elim (changes address) [
+    | inl same ↦ inl (
+        subst⁻¹
+          (Encodes (DescribedAt host (site_of this) this.start) ready.memory
+            (block.contents address))
+          same (ready.agree id block address found has))
+    | inr writes ↦ elim (where_it_writes address writes) [
+      | inl is_written ↦ inr is_written
+      | inr inside ↦ absurd (
+          not_both host.setting ready.memory address
+            (still_private ready.memory ready.alike address (omega only inside)).0
+            (any_at (has_byte address) ready.memory id block found has))
+    ]
+  ]
+
+mod _ {linked : Linked} {host : Host linked} (this : Called host) (code : List Instruction)
+    {first : ℕ} (obeys : Obeys host.chip host.setting.image first code) where
+  abbrev pub ending : Ready this → Registers × Asm.Memory → Computation
+  ending ready = leaving code ready.pieces this.result ready.entry
+
+  abbrev pub looping : Ready this → Running → Computation
+  looping ready now = iterate (round code (the_areas this ready)) now >>= ending ready
+
+  abbrev pub Tracks : Ready this → Running → Cpu host.chip.Registers → Type 0
+  Tracks ready now cpu =
+      obeys.Before now.rest now.registers cpu.registers
+      × Same now.memory cpu.bytes
+      × OnlyWrites (the_areas this ready) this.start.cpu.bytes cpu.bytes
+
+  pub data Invariant : State (the_processor (runner_of host)) → Type 0 where
+    at_first : Invariant this.start
+    at_round :
+        (ready : Ready this) (now : Running) (cpu : Cpu host.chip.Registers)
+        (steps instructions : ℕ)
+        → Tracks ready now cpu
+        → Invariant (
+            state_of
+              (world host (site_of this) this.start (looping ready now) ready.memory ready.touched)
+              cpu.registers cpu.bytes steps instructions)
+
+  abbrev pub goal_from : State (the_processor (runner_of host)) → Goal (runner_of host)
+  goal_from origin = record {
+    Holds = λ next.
+        IsExit (the_processor (runner_of host)) host.setting (site_of this) this.start next
+        ⊎ (BothMoved (the_processor (runner_of host)) host.setting origin next
+            × (Invariant next
+                ⊎ CallsThen (the_processor (runner_of host)) host.setting Invariant next));
+    steps = origin.steps;
+    instructions = origin.instructions;
+  }
+
+  mod _ (origin : State (the_processor (runner_of host))) (ready : Ready this) where
+    abbrev GoesTo : Goal (runner_of host) → Cpu host.chip.Registers → Computation → Type 0
+    GoesTo goal cpu tree =
+        Goes host (site_of this) this.start goal cpu tree ready.memory ready.touched
+
+    are_bytes : AreBytes host.setting.image
+    are_bytes address n found =
+        omega only (ready.was_valid.has_image address n found, ready.was_valid.has_bytes address)
+
+    abbrev after_round : Running ⊎ (Registers × Asm.Memory) → Computation
+    after_round outcome = again (round code (the_areas this ready)) outcome >>= ending ready
+
+    run_return :
+        (rest : List Instruction) (s : Registers) (m : Asm.Memory) (cpu : Cpu host.chip.Registers)
+        → Tracks ready (record { rest = Asm.ret ∷ rest; registers = s; memory = m }) cpu
+        → GoesTo (goal_from origin) cpu (ending ready (s, m))
+    run_return rest s m cpu (before, same, changes) =
+        let site = site_of this in
+        let goal = goal_from origin in
+        let is_saved = all (λ it. it) (pair_up eqb (saved s) (saved (registers_at ready.entry))) in
+        run_writing host site this.start goal cpu m _ (places_in ready.pieces) ready.memory
+          ready.touched same ready.alike ready.are_public (is_behind this ready cpu.bytes changes)
+          λ memory touched alike agree _ _.
+            unless_none
+              (λ found. Goes host site this.start goal cpu (or_fault found) memory touched)
+              (cond is_saved (result_in this.result s) none)
+              (goes_wrong host site this.start goal cpu memory touched)
+              λ value found.
+                let (are_saved, has_value) = when_some is_saved (result_in this.result s) found in
+                let general = obeys.general _ s cpu.registers before in
+                let kept =
+                  λ (r : Register) (own : s.general (ours r) ≡ ready.entry.general (ours r)).
+                    general r ∙ own ∙ sym (ready.chosen.general r) in
+                let each = are_equal s (registers_at ready.entry) are_saved in
+                let core = core_of host.chip cpu in
+                let rsp = (first_core this).register Rsp in
+                let same_rsp : core.register Rsp ≡ rsp = kept Rsp each.0 in
+                let is_back : Machine.load 8 (core.register Rsp) cpu.bytes
+                    ≡ Machine.load 8 rsp this.start.cpu.bytes =
+                  ap (λ a. Machine.load 8 a cpu.bytes) same_rsp
+                  ∙ same_load 8 rsp this.start.cpu.bytes cpu.bytes λ a above below.
+                    is_kept this ready cpu.bytes changes a above
+                      (is_free this ready.was_valid a (omega only (above, below))).0 in
+                let w = world host site this.start (pure value) memory touched in
+                when_well_formed host site this.start goal cpu _ memory touched λ well_formed.
+                  let leads =
+                    runs_ret host.chip host.setting.image (may_read w)
+                      (is_writable host.setting memory touched) cpu host.follows
+                      (obeys.returns rest s cpu.registers are_bytes before) are_bytes
+                      well_formed.has_bytes
+                      (subst⁻¹ (λ a. a < 2 ^ 47) is_back this.is_entry.is_call.passes.can_return)
+                      (record {
+                        each = λ a above below.
+                            reads_private w a
+                              (still_private this ready memory alike a
+                                (omega only (above, below, same_rsp))).0;
+                        is_low = omega only (same_rsp,
+                            ready.was_valid.is_mapped rsp (
+                              is_on_stack (any (has_byte rsp) this.start.memory) _ _
+                                (is_within host.setting.stack rsp (omega only (has_room this)))));
+                      }) in
+                  record {
+                    reaches = λ steps instructions _. by_instruction leads.0 λ after went.
+                        let registers = after.registers in
+                        let (shows, has_bytes) = leads.1 after went in
+                        let last =
+                          core_of host.chip (record { registers = registers; bytes = cpu.bytes }) in
+                        let now =
+                          λ (r : Register). ap (λ (whole : Register → ℕ). whole r) shows.register in
+                        arrives (
+                          subst⁻¹
+                            (λ bytes.
+                              goal.Holds (state_of w registers bytes steps (suc instructions)))
+                            has_bytes
+                            (inl (record {
+                              result = value;
+                              is_returning =
+                                  ap (λ it. at_node it this.callers) (root-node (Node.ret value));
+                              same_frames = refl;
+                              is_return = record {
+                                in_sync = agree;
+                                tables = no_updates;
+                                memory = record {
+                                  same_addresses = alike.grows.keeps;
+                                  same_stack_blocks = alike.same_parts;
+                                  same_private_bytes = λ a keeps.
+                                      is_kept this ready cpu.bytes changes a
+                                        (omega only (is_at_least (top_of this) a _ keeps));
+                                };
+                                returns = record {
+                                  has_result =
+                                      has_result host.setting host.is_linked.is_for_x86
+                                        (the_signature this).parameters (first_core this) last s
+                                        (now Rax ∙ general Rax, now Rdx ∙ general Rdx)
+                                        (ap (λ (whole : Xmm → ℕ). whole Xmm0) shows.xmm
+                                          ∙ obeys.vector _ s cpu.registers before 0 omega)
+                                        (DescribedAt host site this.start) memory this.result value
+                                        has_value;
+                                  is_back =
+                                      (shows.is_at ∙ is_back, now Rsp ∙ ap (λ a. a + 8) same_rsp);
+                                  keeps_registers = λ i. [ (now Rbx ∙ kept Rbx each.1) i,
+                                      (now Rbp ∙ kept Rbp each.2) i, (now R12 ∙ kept R12 each.3) i,
+                                      (now R13 ∙ kept R13 each.4) i, (now R14 ∙ kept R14 each.5) i,
+                                      (now R15 ∙ kept R15 each.6) i ];
+                                };
+                              };
+                            })));
+                  }
+
+    next_round : (goal : Goal (runner_of host)) (cpu : Cpu host.chip.Registers) (next : Running)
+        → GoesTo (after_a_step goal) cpu (looping ready next)
+        → GoesTo goal cpu (after_round (inl next))
+    next_round goal cpu next rest = record {
+      reaches = λ steps instructions counts.
+          let silent : Node (Op ⊕ Call) Value Computation =
+            choose (fin 0) λ _. looping ready next in
+          let is_silent : root (after_round (inl next)) ≡ silent =
+            ap root (
+              node-bind (choose (fin 0) λ _. iterate (round code (the_areas this ready)) next)
+                (ending ready))
+            ∙ root-node silent in
+          subst⁻¹
+            (λ it. Reaches (the_processor (runner_of host)) host.setting goal.Holds (
+              state_of
+                (record (world host (site_of this) this.start (node fault) ready.memory
+                  ready.touched) { thread = at_node it this.callers })
+                cpu.registers cpu.bytes steps instructions))
+            is_silent
+            (by_step (chooses (fin 0) (λ _. looping ready next) this.callers (0, omega only))
+              (rest.reaches (suc steps) instructions (omega only counts)));
+    }
+
+    run_instruction : (cpu : Cpu host.chip.Registers) (next : Running) (bytes : ℕ → ℕ)
+        → Leads host.chip host.setting.image
+            (readable this ready)
+            (writable this ready)
+            cpu
+            (obeys.Before next.rest next.registers)
+            bytes
+        → Same next.memory bytes × OnlyWrites (the_areas this ready) this.start.cpu.bytes bytes
+        → GoesTo (goal_from origin) cpu (after_round (inl next))
+    run_instruction _ next _ leads tracks = record {
+      reaches = λ steps instructions counts. by_instruction leads.0 λ after went.
+          let (before, has_bytes) = leads.1 after went in
+          let still =
+            subst⁻¹
+              (λ bytes.
+                Same next.memory bytes
+                × OnlyWrites (the_areas this ready) this.start.cpu.bytes bytes)
+              has_bytes tracks in
+          (next_round (after_an_instruction (goal_from origin)) after next (record {
+            reaches = λ more_steps more_instructions moved. arrives (
+                inr (omega only moved,
+                  inl (
+                    at_round ready next after more_steps more_instructions
+                      (before, still.0, still.1))));
+          })).reaches
+            steps (suc instructions) (omega only counts);
+    }
+
+    by_advance : (cpu : Cpu host.chip.Registers) (now : Running)
+        → ((outcome : Running ⊎ (Registers × Asm.Memory))
+            → advance code (the_areas this ready) now.rest now.registers now.memory ≡ some outcome
+            → GoesTo (goal_from origin) cpu (after_round outcome))
+        → GoesTo (goal_from origin) cpu (looping ready now)
+    by_advance cpu now rest =
+        let body = round code (the_areas this ready) in
+        let Going = GoesTo (goal_from origin) cpu in
+        subst⁻¹ Going
+          (ap (λ tree. tree >>= ending ready) (iterate_unfold body now)
+            ∙ bind_assoc (body now) (again body) (ending ready))
+          (unless_none (λ found. Going (or_fault found >>= after_round))
+            (advance code (the_areas this ready) now.rest now.registers now.memory)
+            (subst⁻¹ Going (fault-bind after_round)
+              (goes_wrong host (site_of this) this.start _ cpu ready.memory ready.touched))
+            λ outcome found. subst⁻¹ Going (pure-bind outcome after_round) (rest outcome found))
+
+    -- A label is no instruction, so this goes past any labels.
+    pub run_round :
+        (cpu : Cpu host.chip.Registers) (s : Registers) (m : Asm.Memory) (left : List Instruction)
+        → Tracks ready (record { rest = left; registers = s; memory = m }) cpu
+        → GoesTo
+            (goal_from origin)
+            cpu
+            (looping ready (record { rest = left; registers = s; memory = m }))
+    run_round cpu _ _ [] _ = by_advance cpu _ λ outcome never. absurd (none-ne-some outcome never)
+    run_round cpu s m (instruction ∷ rest) (before, same, changes) = by_advance cpu _ λ outcome.
+        let areas = the_areas this ready in
+        let at_part = λ (part : List Instruction). running part s m in
+        let as_outcome =
+          λ (own : Running ⊎ (Registers × Asm.Memory)) (found : some own ≡ some outcome).
+            subst (λ it. GoesTo (goal_from origin) cpu (after_round it))
+              (some-injective own outcome found) in
+        elim instruction
+            as (λ it.
+              obeys.Before (it ∷ rest) s cpu.registers
+              → advance code areas (it ∷ rest) s m ≡ some outcome
+              → GoesTo (goal_from origin) cpu (after_round outcome)) [
+                | label n ↦ λ is_before found. as_outcome (inl (at_part rest)) found (
+                    next_round _ cpu (at_part rest) (record {
+                      reaches = λ steps instructions counts.
+                          (run_round cpu s m rest
+                              (obeys.skips n rest s cpu.registers are_bytes is_before, same,
+                                changes)).reaches
+                            steps instructions (omega only counts);
+                    }))
+                | jump n ↦ λ is_before found.
+                    as_outcome (inl (at_part (after_label n code))) found (
+                      run_instruction cpu (at_part (after_label n code)) cpu.bytes
+                        (obeys.jumps _ _ cpu rest s n are_bytes is_before) (same, changes))
+                | jump_if c n ↦ λ is_before found.
+                    let (is_taken, is_known, is_next) =
+                      bind_found (Operations.test c s.flags) _ found in
+                    let next = at_part (cond is_taken (after_label n code) rest) in
+                    as_outcome (inl next) is_next (
+                      run_instruction cpu next cpu.bytes
+                        (obeys.branches _ _ cpu rest s c n is_taken are_bytes is_before is_known)
+                        (same, changes))
+                | Asm.ret ↦ λ is_before found. as_outcome (inr (s, m)) found (
+                    subst⁻¹ (GoesTo (goal_from origin) cpu) (pure-bind (s, m) (ending ready))
+                      (run_return rest s m cpu (is_before, same, changes)))
+                | perform it ↦ λ is_before found.
+                    when_well_formed host (site_of this) this.start _ cpu _ ready.memory
+                      ready.touched
+                      λ well_formed.
+                        let (last, took, is_next) =
+                          bind_found (take code areas (step_of it s) m) _ found in
+                        let (bytes, takes, still_same, new_changes) =
+                          takes_alike code areas (λ a reads. (can_read this ready a reads).1)
+                            (step_of it s) m cpu.bytes last same took in
+                        let next = running rest last.0 last.1 in
+                        as_outcome (inl next) is_next (
+                          run_instruction cpu next bytes
+                            (obeys.performs _ _ cpu rest s it (rights_in areas) last.0 bytes
+                              are_bytes is_before well_formed.has_bytes
+                              (λ a reads.
+                                let can = can_read this ready a reads in (can.0, omega only can.1))
+                              (can_write this ready) takes)
+                            (still_same,
+                              both_writes areas this.start.cpu.bytes cpu.bytes bytes changes
+                                new_changes))
+              ]
+          before

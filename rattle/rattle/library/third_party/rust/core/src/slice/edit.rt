@@ -1,0 +1,131 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Reordering and overwriting the elements of a slice.
+
+use super::MutSlice;
+use super::copying::copy_all;
+use crate::slice::slots::{LEAST_IN_BULK, clones_in_bulk, fill_over};
+use crate::{intrinsics, mem};
+
+impl<'a, T> MutSlice<'a, T> {
+    #[inline]
+    #[track_caller]
+    pub fn swap(self, one: usize, other: usize)
+        ensures { specs.slice.Swaps self one other }
+        panics_only_if { length self.old ≤ one ⊎ length self.old ≤ other }
+    {
+        if self.len() <= one || self.len() <= other {
+            crate::panicking::abort("index out of bounds");
+        }
+        if mem::size_of::<T>() <= mem::MAX_HELD {
+            swap_unchecked(self, one, other)
+        } else {
+            swap_large(self, one, other)
+        }
+    }
+
+    pub fn reverse(self)
+        ensures { self.new ≡ specs.slice.reverse self.old }
+    {
+        let len = self.len();
+        self.swap_ends(len)
+    }
+
+    #[inline]
+    fn swap_ends(self, len: usize)
+        requires { len ≡ length self.old }
+        ensures { self.new ≡ specs.slice.reverse self.old }
+    {
+        let half = len / 2;
+        let (front, back) = self.split_at_mut(len - half);
+        let mut low = 0;
+        while low < half {
+            mem::swap(&mut front[low], &mut back[half - 1 - low]);
+            low += 1;
+        }
+    }
+
+    #[track_caller]
+    pub fn copy_from_slice(self, source: &[T])
+    where
+        T: Copy,
+        ensures { self.new ≡ source.now }
+        panics_only_if { ¬ (length self.old ≡ length source.now) }
+    {
+        let len = source.len();
+        if self.len() != len {
+            crate::panicking::abort("the slices' lengths differ");
+        }
+        if len > 0 {
+            copy_all(self, source);
+        }
+    }
+
+    pub fn fill(self, value: T)
+    where
+        T: Clone + Drop,
+        ensures {
+            specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+                (specs.slice.replicate (length self.old) value) self.new
+        }
+    {
+        if LEAST_IN_BULK <= self.len() && clones_in_bulk::<T>() {
+            fill_over(self, &value)
+        } else {
+            fill_each(self, value)
+        }
+    }
+}
+
+fn fill_each<T: Clone + Drop>(items: &mut [T], value: T)
+    ensures {
+        specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+            (specs.slice.replicate (length items.old) value) items.new
+    }
+{
+    let len = items.len();
+    if len == 0 {
+        return;
+    }
+
+    let last = len - 1;
+    let mut index = 0;
+    while index < last {
+        items[index] = T::clone(&value);
+        index += 1;
+    }
+    items[last] = value;
+}
+
+/// The two may be the same place, so it reads both before it writes either.
+#[inline]
+pub(super) fn swap_unchecked<T>(items: &mut [T], one: usize, other: usize)
+    requires { one < length items.old × other < length items.old }
+    ensures { specs.slice.Swaps items one other }
+{
+    let MutSlice { start, len: _ } = items;
+    let size = intrinsics::size_of::<T>();
+    unsafe {
+        let start: *const T = intrinsics::retype(start);
+        let address = intrinsics::addr(start);
+
+        let here = intrinsics::with_addr(start, address + one * size);
+        let there = intrinsics::with_addr(start, address + other * size);
+        let first = intrinsics::load(here);
+        intrinsics::store(here, intrinsics::load(there));
+        intrinsics::store(there, first);
+    }
+}
+
+/// It holds neither value whole, so it takes the same stack whatever their size.
+fn swap_large<T>(items: &mut [T], one: usize, other: usize)
+    requires { one < length items.old × other < length items.old }
+    ensures { specs.slice.Swaps items one other }
+{
+    let (low, high) = if one < other { (one, other) } else { (other, one) };
+    if low == high {
+        return;
+    }
+    let (front, back) = items.split_at_mut(high);
+    mem::swap(&mut front[low], &mut back[0]);
+}

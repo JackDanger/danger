@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A temporary is dropped at the end of the innermost temporary scope, unless a `let` extends it.
+-- Each of these is a temporary scope:
+--
+--   a statement, and a `let` up to its `else`;
+--   a block's last expression, and the body of a function, a closure, a loop or an arm;
+--   a condition that isn't a `let`, and a branch of an `if`, so each side of `&&` and `||` too;
+--   an `if let` or a `while let` up to the end of its first block;
+--   a `match` arm, with its guard.
+
+from Rattle.body.specs.Syntax use Variable
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, a_scope, store, temporary_scope, variable_scope
+from RattleReference.Elaboration.Jumps use in_new
+from RattleReference.Elaboration.Places use Place, Use
+from RattleReference.Elaboration.Uses use copy_or_move
+from RattleReference.Prelude use
+    List, Option, filter_map, get, get_or, is_some, none, some, try_map, unwrap_or, if◌then◌else◌,
+    ◌>>=◌
+from RattleReference.Types use Ty
+from RattleReference.Typing.Tree use Expr, type_of
+
+-- In `let r = (&f().0, 1)`, the tuple and the borrow are extending. So `f().0` and `f()` are
+-- extended, to the scope of `r`.
+pub record Position : Type 0 where
+  pub extending : Option DropScope
+  pub extended : Option DropScope
+  pub own_scope : Option DropScope  -- if the expression is itself a temporary scope
+
+abbrev pub ordinary : Position
+ordinary = record { extending = none; extended = none; own_scope = none }
+
+-- This is the rule.
+abbrev pub temporary : Position → Ty → (value : Variable) → Build Place
+temporary position τ value = do
+  let scopes : List DropScope =
+      filter_map (elim [ a_scope temporary_scope it ↦ some it | _ ↦ none ]) (← get).enclosing
+  store (unwrap_or position.extended (get_or scopes 0 0)) τ value
+
+-- Of a constructor, a cast, a block, an `if` or a `match`.
+abbrev pub of_operand : Position → Position
+of_operand outer = record ordinary { extending = outer.extending }
+
+-- Of a field, an element or a `*`.
+abbrev pub of_base : Position → Position
+of_base outer = record ordinary { extended = outer.extended }
+
+abbrev pub of_borrowed : Position → Position
+of_borrowed outer = record (of_operand outer) {
+  extended = if is_some outer.extending then outer.extending else outer.extended;
+}
+
+-- Operands wait in their expression's scope, which drops them if a later one jumps away. So
+-- `f(a(), t().n, return);` drops `a()` first, but as a block's last expression it drops `t()`
+-- first.
+abbrev pub with_operands : Position → (DropScope → Build Variable) → Build Variable
+with_operands position inner = elim position.own_scope [
+  | some it ↦ inner it
+  | none ↦ in_new variable_scope inner
+]
+
+-- How to elaborate a smaller expression. `Expressions` ties the knot.
+pub record Elaborator : Type 0 where
+  pub value : Position → Expr → Build Variable
+  pub place : Position → Use → Expr → Build Place
+
+mod _ ⦃inner : Elaborator⦄ where
+  abbrev pub as_value : Position → Expr → Build Variable
+  as_value = inner.value
+
+  -- The use picks among `Deref`, `DerefMut` and `DerefMove`.
+  abbrev pub as_place : Position → Use → Expr → Build Place
+  as_place = inner.place
+
+  abbrev pub as_operand : DropScope → Position → Expr → Build Place
+  as_operand scope position operand = as_value position operand >>= store scope (type_of operand)
+
+  abbrev pub as_operands : DropScope → Position → List Expr → Build (List Variable)
+  as_operands scope position operands = do
+    try_map (← try_map operands (as_operand scope position)) copy_or_move
+
+  abbrev pub as_temporary_scope : Position → Expr → Build Variable
+  as_temporary_scope outer value =
+      in_new temporary_scope
+        λ scope. as_value (record (of_operand outer) { own_scope = some scope }) value

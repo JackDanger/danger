@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Dropping a loop that does nothing keeps what a function does: the source goes round alone until
+-- it leaves, and the target waits at a jump to the exit.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Rattle.idle_theory.specs.Escapes use Escapes, gets_stuck, goes_on, is_missing, run
+from Rattle.idle_theory.specs.Idled use Becomes, Idled, Quiet
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use Effect, Regs, assign, effect, havoc, meaning, nothing, set, write
+from Rattle.mid.types use Inst, Operand
+from Rattle.simplify_theory.specs.Blocks use Assert, From, Leaves, mem_after, next, regs_after
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    Simulates-refines, end_returns, go_both, go_left, source_does, source_goes, step_both,
+    step_call, step_left
+from Rattle.simplify_theory.specs.Lemmas.Uses use
+    All-map, Same, changed, effect_writes, same_effect, same_next, same_words
+from Rattle.simplify_theory.specs.Match use now
+from Rattle.simplify_theory.specs.Swept use Needed
+from Rattle.simplify_theory.specs.Uses use All, end_inputs, inputs, line_inputs
+from Rattle.wide_run.specs.Run use Mem, ◌⊑◌
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other
+from RattleLemmas.Tests use Passes
+from native.Decide use ℕ_discrete
+from native.List use get_elem?
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ⊎_elim
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (G G' : Graph) (H : Idled G G') where
+  abbrev needed : ℕ → Bool
+  needed = H.needed
+
+  abbrev Agree : Regs → Regs → Type 0
+  Agree ρ ρ' = (r : ℕ) → Passes (needed r) → ρ r ≡ ρ' r
+
+  same_inputs : (area : ℕ) (ρ ρ' : Regs) (read : List Operand)
+      → Agree ρ ρ'
+      → Needed needed read
+      → All (Same area ρ ρ') read
+  same_inputs area ρ ρ' read h =
+      All-map _ (Same area ρ ρ') read (elim [ Operand.Reg r ↦ h r.id | Operand.Imm n ↦ λ u. refl ])
+
+  Agree-update : (ρ ρ' : Regs) (d v : ℕ) → Agree ρ ρ' → Agree (update ρ d v) (update ρ' d v)
+  unfolding update
+  Agree-update ρ ρ' d v h r t = rw (h r t)
+
+  Agree-after :
+      (ρ ρ' : Regs) (n : ℕ) (e : Effect) → Agree ρ ρ' → Agree (regs_after ρ n e) (regs_after ρ' n e)
+  Agree-after ρ ρ' n nothing h = h
+  Agree-after ρ ρ' n (set d v) h = Agree-update ρ ρ' d v h
+  Agree-after ρ ρ' n (havoc d) h = Agree-update ρ ρ' d _ h
+  Agree-after ρ ρ' n (write m) h = h
+
+  Agree-assign :
+      (ρ ρ' : Regs) (rs ws : List ℕ) → Agree ρ ρ' → Agree (assign ρ rs ws) (assign ρ' rs ws)
+  Agree-assign ρ ρ' [] ws h = h
+  Agree-assign ρ ρ' (r ∷ rs) [] h =
+      Agree-assign (update ρ r 0) (update ρ' r 0) rs [] (Agree-update ρ ρ' r 0 h)
+  Agree-assign ρ ρ' (r ∷ rs) (w ∷ ws) h =
+      Agree-assign (update ρ r w) (update ρ' r w) rs ws (Agree-update ρ ρ' r w h)
+
+  unneeded : (ρ ρ' : Regs) (d v : ℕ) → needed d ≡ false → Agree ρ ρ' → Agree (update ρ d v) ρ'
+  unneeded ρ ρ' d v spare h r t =
+      update_other ρ d v r (λ e. subst Passes spare (rw (← e) t)) ∙ h r t
+
+  -- an effect that writes a register that is not needed
+  idle : (ρ ρ' : Regs) (m : Mem) (d : ℕ) (e : Effect)
+      → changed e ≡ some d
+      → needed d ≡ false
+      → Agree ρ ρ'
+      → (mem_after m e ≡ m) × Agree (regs_after ρ 0 e) ρ'
+  idle ρ ρ' m d nothing p q h = (refl, h)
+  idle ρ ρ' m d (set r v) p q h = (refl, unneeded ρ ρ' r v (rw (some-injective r d p) q) h)
+  idle ρ ρ' m d (havoc r) p q h = (refl, unneeded ρ ρ' r _ (rw (some-injective r d p) q) h)
+  idle ρ ρ' m d (write m') p q h = absurd (none-ne-some d p)
+
+  abbrev At : ℕ → ℕ → Assert
+  At b b' area ρ ρ' m = (b' ≡ b) × Agree ρ ρ'
+
+  mod _ (area : ℕ) where
+    jumps : (e : End) (ρ ρ' : Regs) (m : Mem)
+        → Leaves e
+        → Needed needed (end_inputs e)
+        → Agree ρ ρ'
+        → From G G' At ([], e) ([], e) area ρ ρ' m
+    jumps e ρ ρ' m l used h = source_goes G G' At area ρ ρ' m e _ l λ b c p q.
+        let (c', q', r) = H.blocks b c q in
+        go_both G G' At area ρ ρ' m e e b b c c' p q
+          (sym (same_next area ρ ρ' e (same_inputs area ρ ρ' (end_inputs e) h used)) ∙ p) q'
+          (refl, h)
+
+    ends : (e : End) (ρ ρ' : Regs) (m : Mem)
+        → Needed needed (end_inputs e)
+        → Agree ρ ρ'
+        → From G G' At ([], e) ([], e) area ρ ρ' m
+    ends (jump l) ρ ρ' m = jumps (jump l) ρ ρ' m tt
+    ends (branch t a b) ρ ρ' m = jumps (branch t a b) ρ ρ' m tt
+    ends (switch r cases o) ρ ρ' m = jumps (switch r cases o) ρ ρ' m tt
+    ends (return vs) ρ ρ' m = λ used h.
+        end_returns G G' At area ρ ρ' m vs vs
+          (sym (same_words area ρ ρ' vs (same_inputs area ρ ρ' vs h used)))
+    ends stuck ρ ρ' m = jumps stuck ρ ρ' m tt
+
+    -- a block that stays
+    stays : (e : End)
+        → Needed needed (end_inputs e)
+        → (xs : List Line) → All (λ x. Needed needed (line_inputs x)) xs
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → From G G' At (xs, e) (xs, e) area ρ ρ' m
+    stays e used [] read ρ ρ' m h = ends e ρ ρ' m used h
+    stays e used (plain i ∷ xs) read ρ ρ' m h =
+        source_does G G' At area ρ ρ' m i (xs, e) _
+          λ x p.
+            step_both G G' At area ρ ρ' m i i (xs, e) (xs, e) x x p
+              (sym (same_effect area ρ ρ' m i (same_inputs area ρ ρ' (inputs i) h read.0)) ∙ p) refl
+              λ n. (n, stays e used xs read.1 _ _ _ (Agree-after ρ ρ' n x h))
+    stays e used (call g args results ∷ xs) read ρ ρ' m h =
+        step_call G G' At area ρ ρ' m g args args results results (xs, e) (xs, e)
+          (sym (same_words area ρ ρ' args (same_inputs area ρ ρ' args h read.0)))
+          λ ws at w words bytes. stays e used xs read.1 _ _ _ (Agree-assign ρ ρ' results ws h)
+
+    -- The target waits at a jump to the exit.
+    mod _ (to : ℕ) (ρ' : Regs) (m : Mem) where
+      abbrev Waits : Code → Regs → Type 0
+      Waits c ρ = From G G' At c ([], jump to) area ρ ρ' m
+
+      quiet_line : (i : Inst) (c : Code) (ρ : Regs)
+          → Quiet needed H.exit (plain i)
+          → Agree ρ ρ'
+          → ((x : Effect)
+              → effect area ρ m i ≡ some x
+              → Agree (regs_after ρ 0 x) ρ'
+              → Waits c (regs_after ρ 0 x))
+          → Waits (plain i ∷ c.0, c.1) ρ
+      unfolding effect
+      quiet_line i c ρ (inl nop) h then = rw nop (
+          step_left G G' At area ρ ρ' m Inst.Nop c ([], jump to) nothing 0 refl refl
+            (then nothing (rw nop refl) h))
+      quiet_line i c ρ (inr sets) h then = source_does G G' At area ρ ρ' m i c _ λ x p.
+          let (same, h') = idle ρ ρ' m sets.0 x (effect_writes area ρ m i x p ∙ sets.1) sets.2 h in
+          step_left G G' At area ρ ρ' m i c _ x 0 p same (then x p h')
+
+      -- the source runs the lines of an idle block alone
+      idles : (e : End) (xs : List Line)
+          → All (Quiet needed H.exit) xs
+          → (ρ : Regs) → Agree ρ ρ'
+          → ((after : Regs) → run area m xs ρ ≡ some after → Agree after ρ' → Waits ([], e) after)
+          → Waits (xs, e) ρ
+      idles e [] _ ρ h then = then ρ refl h
+      idles e (call g args results ∷ xs) quiet _ _ _ = absurd quiet.0
+      idles e (plain i ∷ xs) quiet ρ h then =
+          quiet_line i (xs, e) ρ quiet.0 h
+            λ x p h'. idles e xs quiet.1 _ h' λ after ran.
+              then after (ap (λ o. o >>= λ y. run area m xs (regs_after ρ 0 y)) p ∙ ran)
+
+      exits : (e : End) (ρ : Regs) (c : Code)
+          → next e ρ ≡ some to
+          → get_elem? G.blocks to ≡ some c
+          → Agree ρ ρ'
+          → Waits ([], e) ρ
+      exits e ρ c p q h =
+          let (c', q', _) = H.blocks to c q in
+          go_both G G' At area ρ ρ' m e (jump to) to to c c' p q refl q' (refl, h)
+
+      is_idle : (b : ℕ) (c : Code)
+          → get_elem? G.blocks b ≡ some c
+          → H.exit b ≡ some to
+          → (c' : Code) × Becomes needed H.exit c c' (some to)
+      is_idle b c found is =
+          let (c', _, r) = H.blocks b c found in (c', subst (Becomes needed H.exit c c') is r)
+
+      goes_round : {b : ℕ} {ρ : Regs}
+          → Escapes area m G to b ρ
+          → (c : Code) → get_elem? G.blocks b ≡ some c
+          → H.exit b ≡ some to
+          → Agree ρ ρ'
+          → Waits c ρ
+      goes_round (is_missing missing) c found _ _ = absurd (none-ne-some c (sym missing ∙ found))
+      goes_round {b} {ρ} (gets_stuck c₀ found₀ halts) c found is h =
+          let same : c₀ ≡ c = some-injective _ _ (sym found₀ ∙ found) in
+          idles c.1 c.0 (is_idle b c found is).1.1 ρ h
+            λ after ran _. absurd (none-ne-some after (sym (rw same at halts) ∙ ran))
+      goes_round {b} {ρ} (goes_on c₀ after₀ found₀ ran₀ onward) c found is h =
+          let same : c₀ ≡ c = some-injective _ _ (sym found₀ ∙ found) in
+          let r = (is_idle b c found is).1 in
+          idles c.1 c.0 r.1 ρ h λ after ran h'.
+            let regs : after₀ ≡ after = some-injective _ _ (sym (rw same at ran₀) ∙ ran) in
+            source_goes G G' At area after ρ' m c.1 _ r.2 λ l d p q. elim (ℕ_discrete l to) [
+              | yes out ↦ exits c.1 after d (rw (← out) p) (rw (← out) q) h'
+              | no stay ↦ go_left G G' At area after ρ' m c.1 l d _ p q (
+                  subst (Waits d) regs (
+                    goes_round (onward l (rw (same, regs) p) stay) d q
+                      (⊎_elim (λ out. absurd (stay out)) (λ again. again) (r.3 after l p))
+                      (rw regs h')))
+            ]
+
+    -- the block b, against what the same block became
+    becomes : (b : ℕ) (c c' : Code)
+        → get_elem? G.blocks b ≡ some c
+        → (o : Option ℕ) → H.exit b ≡ o
+        → Becomes needed H.exit c c' o
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → From G G' At c c' area ρ ρ' m
+    becomes b c c' q none is r ρ ρ' m h = rw r.0 (stays c.1 r.2 c.0 r.1 ρ ρ' m h)
+    becomes b c c' q (some to) is r ρ ρ' m h =
+        rw r.0 (goes_round to ρ' m (H.ends b to c q is area m ρ) c q is h)
+
+  pub idled_refines : meaning G ⊑ meaning G'
+  idled_refines = Simulates-refines G G' At record {
+    area = H.area;
+    entry = λ base ws m z words bytes. now z (
+        ends base (jump 0) _ _ m tt
+          λ r t. ap (λ ps. assign (λ q. z q % 2 ^ 64) ps ws r) (sym H.params));
+    blocks = λ b b' c c' p p'. record {
+      run = λ area ρ ρ' m at.
+          let (c₁, p₁, r) = H.blocks b c p in
+          let is : c₁ ≡ c' = some-injective c₁ c' (sym p₁ ∙ rw (← at.0) p') in
+          subst (λ d. From G G' At c d area ρ ρ' m) is (becomes area b c c₁ p _ refl r ρ ρ' m at.1);
+    };
+  }

@@ -1,0 +1,393 @@
+-- ===- LowerSwitch.cpp - Eliminate Switch instructions --------------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- The nodes of a switch's tree: a test against a key, and a test of a span.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Choosing use
+    Chooses, Covered, Decides, Inside, Leads, OneSpan, Rebased, Rising, Stays, Tests, cases_of,
+    else_of, key_at, to_at
+from Rattle.expand_theory.specs.Lemmas.Parked use patched
+from Rattle.expand_theory.specs.Lemmas.Running use lines_none
+from Rattle.expand_theory.specs.Lemmas.Steps use prefix-closed
+from Rattle.expand_theory.specs.Lemmas.Switches.Cases use
+    Lacks, cases_later, cut_left, cut_right, run
+from Rattle.expand_theory.specs.Lemmas.Switches.Picking use
+    Picks-branch_at, Picks-weaken, against, number_of, picks_at_one, picks_at_weaken, tested
+from Rattle.expand_theory.specs.Lemmas.Switches.Spans use InSpan, Rising-le, span_leads
+from Rattle.expand_theory.specs.Lemmas.Switches.Switch use picks_line
+from Rattle.expand_theory.specs.Lemmas.Switches.Tree use Legs-one, Legs-two, node_of
+from Rattle.expand_theory.specs.Running use Into
+from Rattle.ids.types use Label, Run
+from Rattle.lower_build.specs.Emits use Whole
+from Rattle.lower_build.specs.Lemmas.Pushes use prefix_then
+from Rattle.lower_build.specs.Written use Prefix
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Graph use branch, plain
+from Rattle.mid.specs.Grown use closed
+from Rattle.mid.specs.Meaning use Regs, effect, set, target, test
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use
+    BinOp, Cond, Func, Inst, Operand, Otherwise, Reg-Type as Reg, Term, Test-Type as Test
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use
+    Passes-eqb_self, eq_of_Passes-eqb, le_of_Passes-leb, le_of_Passes-not-ltb, lt_of_Passes-ltb,
+    lt_of_Passes-not-leb, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Words use truncate
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, true, true≢false
+from std.List use [], append-nil, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub yes_lt : (m n : ℕ) → ltb m n ≡ true → m < n
+yes_lt m n e = lt_of_Passes-ltb m n (rw e tt)
+
+pub no_lt : (m n : ℕ) → ltb m n ≡ false → n ≤ m
+no_lt m n e = le_of_Passes-not-ltb m n (rw e tt)
+
+pub tested_ult : (on : Reg) (k : ℕ) (ρ : Regs)
+    → k < 2 ^ 64
+    → test ρ (against Cond.Ult on k) ≡ ltb (number_of on ρ) k
+unfolding compare
+tested_ult on k ρ small = tested Cond.Ult on k ρ small
+
+-- ---- a test against a key: the rows below the key and the rows from it on
+pub Chooses-split :
+    (o g₁ g₂ g₃ o' : Func) (h : ℕ) (on : Reg) (ot : Otherwise) (r : Run) (lo hi middle : ℕ)
+    (low high : Label)
+    → r.first + r.len ≤ length o.cases
+    → Rising o r
+    → r.first < middle
+    → middle < r.first + r.len
+    → key_at o middle < 2 ^ 64
+    → (Whole g₁ → g₁ ≡ closed o h Term.Stuck)
+    → Leads g₁ g₂ on.id ot (run r.first (middle - r.first)) lo (key_at o middle - 1) low.id
+    → Stays g₁ g₂ g₁.nblocks
+    → Leads g₂ g₃ on.id ot (run middle (r.first + r.len - middle)) (key_at o middle) hi high.id
+    → Stays g₂ g₃ g₂.nblocks
+    → (o' ≡ patched g₃ h (Term.Branch (against Cond.Ult on (key_at o middle)) low high))
+    → Chooses o o' h on.id ot r lo hi
+Chooses-split o g₁ g₂ g₃ o' h on ot r lo hi middle low high room rising far near small parking leg₁
+      stays₁ leg₂ stays₂ at whole =
+    let w₃ : Whole g₃ = rw at at whole in
+    let y₂ = leg₂ w₃ in
+    let y₁ = leg₁ y₂.0 in
+    let at₁ = parking y₁.0 in
+    let prefix₁ : Prefix o g₁ = rw at₁ (prefix-closed o h Term.Stuck) in
+    let prefix₂ : Prefix o g₂ = prefix_then prefix₁ y₁.1 in
+    let p = key_at o middle in
+    let t = against Cond.Ult on p in
+    let d = else_of ot in
+    let cs = cases_of o r in
+    let below = run r.first (middle - r.first) in
+    let above = run middle (r.first + r.len - middle) in
+    let regs : o.nregs ≤ g₁.nregs = rw at₁ omega in
+    let same₁ : cases_of g₁ below ≡ cases_of o below =
+      cases_later o g₁ below prefix₁ (omega rising.0) in
+    let same₂ : cases_of g₂ above ≡ cases_of o above =
+      cases_later o g₂ above prefix₂ (omega rising.0) in
+    let less : (ρ : Regs) → test ρ t ≡ true → number_of on ρ < p =
+      λ ρ e. yes_lt _ _ (sym (tested_ult on p ρ small) ∙ e) in
+    let more : (ρ : Regs) → test ρ t ≡ false → p ≤ number_of on ρ =
+      λ ρ e. no_lt _ _ (sym (tested_ult on p ρ small) ∙ e) in
+    let legs =
+      Legs-two o.nregs g₁ g₂ g₃ on.id ot below above lo (p - 1) low.id p hi high.id cs
+        (Inside on.id lo hi) ([], branch t low.id high.id) (λ x. regs) leg₁ leg₂
+        λ old G G' yes_picks no_picks.
+          Picks-branch_at old G G' d on.id cs (Inside on.id lo hi) t low.id high.id
+            (picks_at_weaken old G G' d on.id (cases_of g₁ below) cs (Inside on.id lo (p - 1)) _
+              low.id (λ ρ k. let b = less ρ k.1 in (k.0.0, omega))
+              (λ ρ l k picked.
+                let b = less ρ k.1 in
+                rw same₁ (
+                  sym (
+                    cut_left o r middle (number_of on ρ) d omega omega room λ i u v e.
+                      let le = Rising-le o r.first r.len middle i rising omega u omega in omega)
+                  ∙ picked))
+              yes_picks)
+            (picks_at_weaken old G G' d on.id (cases_of g₂ above) cs (Inside on.id p hi) _ high.id
+              (λ ρ k. let b = more ρ k.1 in (b, k.0.1))
+              (λ ρ l k picked.
+                let b = more ρ k.1 in
+                rw same₂ (
+                  sym (
+                    cut_right o r middle (number_of on ρ) d omega omega room
+                      λ i u v e. let lt = rising.1 i middle u omega omega in omega)
+                  ∙ picked))
+              no_picks) in
+    let stays : Stays g₁ g₃ g₁.nblocks = λ w x l other.
+      let y = leg₂ w in
+      let z = leg₁ y.0 in
+      let bigger = z.1.counts.4 in stays₂ w x omega (λ e. omega) ∙ stays₁ y.0 x l other in
+    node_of o o g₁ g₃ o' h on.id cs d (Inside on.id lo hi) [] (Term.Branch t low high)
+      (branch t low.id high.id) (lines_none o) parking legs stays at (λ f q. refl) whole
+
+pub Stays-two : (g₁ g₂ g₃ : Func)
+    → Stays g₁ g₂ g₁.nblocks
+    → Stays g₂ g₃ g₂.nblocks
+    → (Whole g₃ → Whole g₂)
+    → (Whole g₃ → g₁.nblocks ≤ g₂.nblocks)
+    → Stays g₁ g₃ g₁.nblocks
+Stays-two g₁ g₂ g₃ first second back more whole x l other =
+    let bigger = more whole in second whole x omega (λ e. omega) ∙ first (back whole) x l other
+
+-- ---- a test of a span: the first rows, then the rest
+in_span : (o : Func) (ot : Otherwise) (first n x : ℕ)
+    → key_at o first ≤ x
+    → x ≤ key_at o (first + n - 1)
+    → InSpan o ot first n x
+in_span o Otherwise.Stuck first n x a b = tt
+in_span o (Otherwise.Goto g) first n x a b = (a, b)
+
+pub Chooses-span :
+    (o g g₁ g₂ o' : Func) (h : ℕ) (on : Reg) (ot : Otherwise) (r : Run) (lo hi e least : ℕ)
+    (t : Test) (to high : Label)
+    → r.first + r.len ≤ length o.cases
+    → Rising o r
+    → r.first < e
+    → e ≤ r.first + r.len
+    → OneSpan o ot r.first e
+    → to.id ≡ to_at o r.first
+    → Tests o g on (key_at o r.first) (key_at o (e - 1)) lo hi t
+    → (Whole g₁ → g₁ ≡ closed g h Term.Stuck)
+    → Leads g₁ g₂ on.id ot (run e (r.first + r.len - e)) least hi high.id
+    → Stays g₁ g₂ g₁.nblocks
+    → ((x : ℕ) → lo ≤ x → (x < key_at o r.first) ⊎ (key_at o (e - 1) < x) → least ≤ x)
+    → (o' ≡ patched g₂ h (Term.Branch t to high))
+    → Chooses o o' h on.id ot r lo hi
+Chooses-span o g g₁ g₂ o' h on ot r lo hi e least t to high room rising far near span to_is tests
+      parking leg stays from_least at whole =
+    let w₂ : Whole g₂ = rw at at whole in
+    let y = leg w₂ in
+    let at₁ = parking y.0 in
+    let wg : Whole g = rw at₁ at y.0 in
+    let lines = tests.1 in
+    let x₀ = lines.0 wg in
+    let ls = tests.0 in
+    let first = r.first in
+    let n = e - first in
+    let klo = key_at o first in
+    let khi = key_at o (e - 1) in
+    let d = else_of ot in
+    let cs = cases_of o r in
+    let In = Inside on.id lo hi in
+    let rest = run e (first + r.len - e) in
+    let end_is = branch t to.id high.id in
+    let prefix₁ : Prefix o g₁ = prefix_then x₀.1 (rw at₁ (prefix-closed g h Term.Stuck)) in
+    let regs : o.nregs ≤ g₁.nregs = rw at₁ (omega x₀.2) in
+    let same : cases_of g₁ rest ≡ cases_of o rest =
+      cases_later o g₁ rest prefix₁ (omega rising.0) in
+    let sum : first + n ≡ e = omega in
+    let part : Rising o (run first n) = (omega rising.0, λ i j u v w. rising.1 i j u v omega) in
+    let legs =
+      Legs-one o.nregs g₁ g₂ on.id ot rest least hi high.id cs In (ls, end_is) (λ x. regs) leg
+        λ old G G' below known at_high. rw (append-nil ls) at (
+          tests.2 wg old G G' cs d ([], end_is) below known
+            (Picks-branch_at old G G' d on.id cs (λ ρ. In ρ × Decides t klo khi on ρ) t to.id
+              high.id
+              (picks_at_one old G G' d on.id cs _ to.id λ ρ l k picked.
+                let (a, b) = k.0.1.0 k.1 in
+                let lacks : Lacks o e (first + r.len - e) (number_of on ρ) =
+                  λ i u v same_key. let less = rising.1 (e - 1) i omega omega omega in omega in
+                let truncate =
+                  sym (cut_left o r e (number_of on ρ) d omega near room lacks) ∙ picked in
+                span_leads o ot first n (number_of on ρ) l omega part omega (rw sum span)
+                  (in_span o ot first n (number_of on ρ) a
+                    (rw (ap (λ (k : ℕ). key_at o (k - 1)) (sym sum)) at b))
+                  truncate
+                ∙ sym to_is)
+              (picks_at_weaken old G G' d on.id (cases_of g₁ rest) cs (Inside on.id least hi) _
+                high.id (λ ρ k. (from_least (number_of on ρ) k.0.0.0 (k.0.1.1 k.1), k.0.0.1))
+                (λ ρ l k picked.
+                  let outside = k.0.1.1 k.1 in
+                  let lacks : Lacks o first n (number_of on ρ) = λ i u v same_key.
+                    let low = Rising-le o first r.len first i rising omega u omega in
+                    let top = Rising-le o first r.len i (e - 1) rising u omega omega in
+                    elim outside [ inl below ↦ omega | inr above ↦ omega ] in
+                  rw same (sym (cut_right o r e (number_of on ρ) d omega near room lacks) ∙ picked))
+                at_high))) in
+    node_of o g g₁ g₂ o' h on.id cs d In ls (Term.Branch t to high) end_is lines parking legs stays
+      at (λ f q. refl) whole
+
+-- each number of a run that covers what is left is what its first row leads to
+pub Covered-one : (o : Func) (ot : Otherwise) (r : Run) (lo hi : ℕ)
+    → r.first + r.len ≤ length o.cases
+    → Rising o r
+    → 0 < r.len
+    → OneSpan o ot r.first (r.first + r.len)
+    → Covered o ot r lo hi
+    → (x l : ℕ) → lo ≤ x
+    → x ≤ hi
+    → target (cases_of o r) (else_of ot) x ≡ some l
+    → l ≡ to_at o r.first
+Covered-one o Otherwise.Stuck r lo hi room rising some_rows span covered x l a b picked =
+    span_leads o Otherwise.Stuck r.first r.len x l room rising some_rows span tt picked
+Covered-one o (Otherwise.Goto g) r lo hi room rising some_rows span covered x l a b picked =
+    span_leads o (Otherwise.Goto g) r.first r.len x l room rising some_rows span
+      (omega covered.0, omega covered.1) picked
+
+-- ---- a test that decides a span
+pub Tests-plain : (o : Func) (on : Reg) (slo shi lo hi : ℕ) (t : Test)
+    → ((ρ : Regs) → Inside on.id lo hi ρ → Decides t slo shi on ρ)
+    → Tests o o on slo shi lo hi t
+Tests-plain o on slo shi lo hi t dec = ([], lines_none o,
+    λ whole old G G' cs d c below known picks.
+      Picks-weaken old G G' d on.id cs cs _ (Inside on.id lo hi) c (λ ρ k. (k, dec ρ k))
+        (λ ρ l k p. p) picks)
+
+truth : (b : Bool) → b ≡ true → Passes b
+truth b e = rw e tt
+
+no_le : (m n : ℕ) → leb m n ≡ false → n < m
+no_le m n e = lt_of_Passes-not-leb m n (rw e tt)
+
+pub tested_eq : (on : Reg) (k : ℕ) (ρ : Regs)
+    → k < 2 ^ 64
+    → test ρ (against Cond.Eq on k) ≡ eqb (number_of on ρ) k
+unfolding compare
+tested_eq on k ρ small = tested Cond.Eq on k ρ small
+
+pub tested_ule : (on : Reg) (k : ℕ) (ρ : Regs)
+    → k < 2 ^ 64
+    → test ρ (against Cond.Ule on k) ≡ leb (number_of on ρ) k
+unfolding compare
+tested_ule on k ρ small = tested Cond.Ule on k ρ small
+
+pub tested_uge : (on : Reg) (k : ℕ) (ρ : Regs)
+    → k < 2 ^ 64
+    → test ρ (against Cond.Uge on k) ≡ leb k (number_of on ρ)
+unfolding compare
+tested_uge on k ρ small = tested Cond.Uge on k ρ small
+
+pub tested_ugt : (on : Reg) (k : ℕ) (ρ : Regs)
+    → k < 2 ^ 64
+    → test ρ (against Cond.Ugt on k) ≡ ltb k (number_of on ρ)
+unfolding compare
+tested_ugt on k ρ small = tested Cond.Ugt on k ρ small
+
+-- the number is the key
+pub Decides-eq :
+    (on : Reg) (k : ℕ) (ρ : Regs) → k < 2 ^ 64 → Decides (against Cond.Eq on k) k k on ρ
+Decides-eq on k ρ small =
+    (λ t.
+        let same =
+          eq_of_Passes-eqb (number_of on ρ) k (truth _ (sym (tested_eq on k ρ small) ∙ t)) in
+        (omega, omega),
+      λ f. elim (dec_lt (number_of on ρ) k) [
+        | yes below ↦ inl below
+        | no not_below ↦ elim (ℕ_discrete (number_of on ρ) k) [
+          | yes same ↦
+              let is_true : eqb (number_of on ρ) k ≡ true =
+                rw same (true_of_Passes (eqb k k) (Passes-eqb_self k)) in
+              absurd (true≢false (sym is_true ∙ sym (tested_eq on k ρ small) ∙ f))
+          | no other ↦ inr omega
+        ]
+      ])
+
+-- nothing is left below the span
+pub Decides-ule : (on : Reg) (slo shi lo hi : ℕ) (ρ : Regs)
+    → shi < 2 ^ 64
+    → slo ≤ lo
+    → Inside on.id lo hi ρ
+    → Decides (against Cond.Ule on shi) slo shi on ρ
+Decides-ule on slo shi lo hi ρ small low known =
+    (λ t.
+        let up =
+          le_of_Passes-leb (number_of on ρ) shi (truth _ (sym (tested_ule on shi ρ small) ∙ t)) in
+        (omega known.0, up),
+      λ f. inr (no_le (number_of on ρ) shi (sym (tested_ule on shi ρ small) ∙ f)))
+
+-- nothing is left above the span
+pub Decides-uge : (on : Reg) (slo shi lo hi : ℕ) (ρ : Regs)
+    → slo < 2 ^ 64
+    → hi ≤ shi
+    → Inside on.id lo hi ρ
+    → Decides (against Cond.Uge on slo) slo shi on ρ
+Decides-uge on slo shi lo hi ρ small high known =
+    (λ t.
+        let down =
+          le_of_Passes-leb slo (number_of on ρ) (truth _ (sym (tested_uge on slo ρ small) ∙ t)) in
+        (down, omega known.1),
+      λ f. inl (no_le slo (number_of on ρ) (sym (tested_uge on slo ρ small) ∙ f)))
+
+-- the number less the span's first, as one comparison
+pub Tests-Rebased : (o o' : Func) (on index : Reg) (slo shi lo hi : ℕ)
+    → slo ≤ shi
+    → shi < 2 ^ 64
+    → Rebased o o' on slo index
+    → Tests o o' on slo shi lo hi (against Cond.Ule index (shi - slo))
+Tests-Rebased o o' on index slo shi lo hi order small rebased = (rebased.0, rebased.1,
+    λ whole old G G' cs d c below known picks. rebased.2 whole old G G' cs d c lo hi below known (
+      Picks-weaken old G G' d on.id cs cs _ _ c
+        (λ ρ k. (k.0,
+          (λ t.
+            let up =
+              le_of_Passes-leb (number_of index ρ) (shi - slo)
+                (truth _ (sym (tested_ule index (shi - slo) ρ omega) ∙ t)) in
+            let word : number_of on ρ < 2 ^ 64 = omega in let val = k.1 in (omega, omega),
+          λ f.
+            let far =
+              no_le (number_of index ρ) (shi - slo)
+                (sym (tested_ule index (shi - slo) ρ omega) ∙ f) in
+            let word : number_of on ρ < 2 ^ 64 = omega in
+            let val = k.1 in
+            elim (dec_lt (number_of on ρ) slo) [ yes low ↦ inl low | no not_low ↦ inr omega ])))
+        (λ ρ l k p. p) picks))
+
+-- ---- the number less a constant
+pub Rebased-same : (o : Func) (on : Reg) → Rebased o o on 0 on
+Rebased-same o on = ([], lines_none o,
+    λ whole old G G' cs d c lo hi below known picks.
+      Picks-weaken old G G' d on.id cs cs _ (Inside on.id lo hi) c (λ ρ k. (k, omega))
+        (λ ρ l k p. p) picks)
+
+abbrev sub_line : Reg → Reg → ℕ → Inst
+sub_line r on least = Inst.Bin BinOp.Sub Size.S64 r (Operand.Reg on) (Operand.Imm least)
+
+abbrev sub_value : Reg → ℕ → Regs → ℕ
+sub_value on least ρ =
+    bin BinOp.Sub (size Size.S64) (truncate (size Size.S64) (ρ on.id))
+      (truncate (size Size.S64) least)
+
+sub_effect : (r on : Reg) (least area : ℕ) (ρ : Regs) (m : Mem)
+    → effect area ρ m (sub_line r on least) ≡ some (set r.id (sub_value on least ρ))
+unfolding effect
+sub_effect r on least area ρ m = refl
+
+sub_word : (on : Reg) (least : ℕ) (ρ : Regs)
+    → least < 2 ^ 64
+    → sub_value on least ρ % 2 ^ 64 ≡ (number_of on ρ + 2 ^ 64 - least) % 2 ^ 64
+unfolding bin
+sub_word on least ρ small = let e : least % 2 ^ 64 ≡ least = omega in rw e omega
+
+pub Rebased-line : (o o' : Func) (on r : Reg) (least : ℕ)
+    → least < 2 ^ 64
+    → Into o o' (sub_line r on least) r
+    → Rebased o o' on least r
+Rebased-line o o' on r least small into = ([ plain (sub_line r on least) ], into.0,
+    λ whole old G G' cs d c lo hi below known picks.
+      let (far, held) = into.1 whole in
+      let new : Passes (old r.id) → ⊥ = λ t. let near = below r.id t in omega in
+      let other : on.id ≢ r.id = λ e. let near = below on.id known in omega in
+      picks_line old G G' cs d on.id (Inside on.id lo hi) (sub_line r on least) r.id
+        (sub_value on least) c new other (λ area ρ m. sub_effect r on least area ρ m)
+        (Picks-weaken old G G' d on.id cs cs _ _ c
+          (λ ρ (ρ₀, k, is).
+            let same_on : ρ on.id ≡ ρ₀ on.id =
+              rw is (update_other ρ₀ r.id (sub_value on least ρ₀) on.id other) in
+            let at_r : ρ r.id ≡ sub_value on least ρ₀ =
+              rw is (update_same ρ₀ r.id (sub_value on least ρ₀)) in
+            (rw same_on k, rw (at_r, same_on) (sub_word on least ρ₀ small)))
+          (λ ρ l k p. p) picks))

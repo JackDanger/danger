@@ -1,0 +1,158 @@
+# The Danger CLI
+
+Run `danger` to see commands for the nearest project. Use `danger help build` for compiler selection, `danger help check` for model options, or `danger doctor` to inspect the tools and directories in use. Help works without Cargo, a network connection, or a project.
+
+## Which command runs?
+
+| Input | `danger build` and `danger run` | `danger check` | `danger test` |
+|---|---|---|---|
+| Rust package or workspace | Cargo | `cargo check` | `cargo test` |
+| Standalone `.rs` | rustc | rustc type check | `rustc --test` and the test binary |
+| Standalone `.dg` | Generate native Rust and compile it | Local model checker | Compare expectations in coarse and fine modes |
+| Rattle program or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |
+| Rattle library (`lib.rt` or `--lib`) | Compile without linking. Only programs can run. | Type-check the library | Use a program to explore schedules |
+| Cargo package containing model declarations in `src/*.dg` or subdirectories | Select a [fork backend](backends.md) to compile mixed sources | Check all default models | Compare all model expectations and specifications |
+
+With no path, Danger looks for the nearest `Cargo.toml`, `src/main.rt` or `src/lib.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
+
+### Start a project
+
+Run `danger new my-app` to create a Cargo application or `danger init --lib` in an existing Rust library directory. Both use Cargo's normal options. Inside any existing Cargo project, run `danger init --model handoff` to add a self-contained `src/handoff.dg` concurrency model that runs locally without Rattle (see [examples/cargo_companion](../examples/cargo_companion)). For Rattle, run `danger new --rattle my-worker` or `danger init --rattle`. These write `src/main.rt` without overwriting a file. From that directory, `danger doctor --probe` checks the toolchain, `danger run` executes it natively on Apple Silicon or x86-64 Linux, and `danger check` explores it. For a remote Linux host, use `danger run --on-host` with a [trusted Linux build host](backends.md#build-from-another-machine). On Apple Silicon macOS or Linux x86-64, install the prebuilt Rattle + LLVM toolchain in one command with `danger toolchain install`.
+
+Create a Rattle library with `danger new --rattle --lib math`. In an existing Rattle project, `danger init --rattle --lib` adds `src/lib.rt`. With both entry points present, the default is `src/main.rt`. Use `--lib` to select `src/lib.rt`.
+
+```sh
+danger check math
+danger build math --lib --verdict
+danger build helpers.rs --lib --backend rattle
+```
+
+A Rattle library build checks the crate on the configured host. It does not produce an executable or a Rust `.rlib`. A library check has no schedule to explore. Use an executable that calls your library to check schedules. The optional `--verdict` requires matching proof tools and checks the library’s contracts, theorem and MIR typing. It gives no verdict about programs using the library. Standalone Rattle release builds on x86-64 request these proofs by default.
+
+The short commands `b`, `c`, `r` and `t` mean build, check, run and test. You can select a Rust toolchain with `danger +stable build` or `danger +nightly test`. This uses rustup for that invocation only. Common Cargo commands such as `danger fmt --check`, `danger clippy --all-targets` and `danger tree` pass through to Cargo.
+
+Use `danger cargo COMMAND` for an exact Cargo invocation, including project-specific aliases and plugins. For example, `danger cargo build --help` prints the complete option list from your installed Cargo. `danger build --help` covers Danger's inputs and backend options.
+
+### Rust projects
+
+Cargo commands keep your flags, environment, diagnostics and exit status. A bare `danger check` also explains the scope on standard error. Use `--cargo` or the usual Cargo flags for unmodified Cargo output. In `danger run serve --help` both `serve` and `--help` go to your program. Use `--` when the first argument is a flag, source filename or project path, for example `danger run -- input.rs`. Tests use `--` to separate harness options.
+
+```sh
+danger build --release --locked --workspace
+danger build --manifest-path tools/Cargo.toml --bin worker
+danger check --all-targets --message-format=json
+danger test -p worker queue::tests -- --nocapture
+danger run --bin worker -- --help
+```
+
+In a mixed package, use `danger check --cargo` or `danger test --cargo` to select Cargo explicitly. Cargo-only flags such as `--workspace` and `--locked`, and Rust test filters, also select Cargo. For a workspace member, `-p NAME` discovers models in the selected package. Use `-p NAME --module MODULE` to choose one. Multiple package selections and workspace-wide checks go to Cargo. With an explicit model option, Danger reports incompatible flags.
+
+For alternate Cargo builds and MIR checks, `--locked` requires an up-to-date lockfile, `--offline` keeps Cargo offline and `--frozen` combines them. Select features with `-F`, `--no-default-features` or `--all-features`. For example, `danger build --backend rattle --locked --all-features` uses Cargo’s source cache and stages the crates the compiler needs. A configured remote backend still connects to its build host.
+
+```sh
+danger check lib.rs --edition 2024
+danger build --lib helpers.rs -o libhelpers.rlib
+danger run hello.rs -- 'two words'
+danger build hello.rs --release -o bin/hello
+danger test hello.rs -- --list
+```
+
+Single `.rs` files default to Rust 2021. `danger check lib.rs` checks a library automatically. `danger build lib.rs` writes an `.rlib` and prints its path. Add `--lib` to check or build a library with another filename using rustc. Use `--edition 2024` for Rust 2024 with rustc, a Rattle backend or the MIR explorer. Cargo reads each crate’s edition from its manifest. For a crate with dependencies, pass the package directory so Cargo resolves the dependency graph. Select a backend explicitly with `danger build --backend NAME` or `danger run --backend NAME`. See [backend setup](backends.md) before sending sources to a build host.
+
+## Check a model
+
+```sh
+danger example
+danger example counter -o counter.dg
+danger test counter.dg --list
+danger test counter.dg
+danger check counter.dg --variant racy
+```
+
+`danger example` refuses to overwrite a file. `danger demo --source` prints the same counter. Its `model` block sets two increments per worker for exploration. The native program uses the full `ROUNDS` parameter.
+
+- `check` runs one case. Repeat `--variant NAME` to combine variants. Use `--fine` for smaller steps, `--model NAME` for a named parameter set, or `--spec NAME` to explore an abstract specification by itself.
+- `test` reads the file’s `expect` lines. An expected violation matches only if the checker finds the specified failure. The local checker tests both step sizes and checks each eligible specification separately. MIR tests use one mode per run. Set `--fine` to select that mode.
+- `--quick` skips slow expectations. The local checker defers [experimental unwind cases](unwinding.md). A skipped or deferred case has no verdict. With the in-tree Rattle compiler, use `danger test examples/unwind_linear.dg --explorer mir` to run them. Add `--fine` for the second scheduling mode.
+- Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish.
+- `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
+
+### Model modules in a Rust package
+
+Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.
+
+With a standard installation, `danger check` checks the default case of each discovered model under `src/` locally, using Rust. Each file runs in isolation. `danger test` compares every declared case with its expected outcome. An intentionally broken default fails `check` even if `test` expects that failure. To run Cargo alone, use `danger check --cargo` or `danger test --cargo`.
+
+From [gzippy’s Danger branch](https://github.com/JackDanger/gzippy/tree/danger), try the following commands.
+
+```sh
+danger check
+danger test --list
+danger test
+danger check --module priority_dispatch
+danger check --variant reverse_priority
+```
+
+The last command deliberately fails and prints a counterexample. `--module` accepts a full module path, source path or unique short name. A unique `--variant`, `--model` or `--spec` also selects the module. If the selection is ambiguous, use `--module` to choose.
+
+When you configure a Rattle toolchain or build host, Danger uses its MIR explorer by default. This checks modules in the parent crate and can send sources to that host. It requires the [Danger fork](rattle-fork.md). Use it for cross-module calls, Cargo dependencies and Danger operations inside ordinary Rust functions. Specify `--explorer local` for isolated models or `--explorer mir` to require the in-crate check. Danger never retries a failed MIR run with a weaker local check.
+
+You can preview the [mixed example](../examples/mixed_cargo) without setting up a host. The other commands require the fork.
+
+```sh
+danger test examples/mixed_cargo --list
+danger check examples/mixed_cargo --module work_queue --spec WorkAccounting
+danger test examples/mixed_cargo
+danger run examples/mixed_cargo --backend llvm --on-host
+```
+
+For an ordinary Rust executable, request MIR explicitly with `danger check --explorer mir --bin NAME`. The explorer starts at `main`. A Rust type check alone gives no schedule verdict.
+
+## Consume results from an agent or CI
+
+For a 1-page `.dg` syntax cheat sheet and copy-paste Claude Code / Codex workflow, see [agent-quickstart.md](agent-quickstart.md).
+
+Run `danger check --json` for one result on standard output. The report format leaves the choice of checker unchanged. Use `danger check --cargo --json` to type-check Rust in a mixed package. For Cargo’s own stream of structured messages, use `danger check --message-format=json` instead.
+
+`danger check --workspace --all-targets --json` checks a whole Cargo workspace. It keeps Cargo’s exit code, usually 101 for a compiler error, and captures its output in `stdout` and `stderr`. A successful type check reports `type_checked`. It gives no schedule verdict.
+
+Model commands with `--json` also write one object. Capture standard error separately for setup diagnostics. The following example uses `jq` to require every expected verdict, including slow cases.
+
+```sh
+danger test counter.dg --json > results.json &&
+  jq -e '.complete and .failed == 0 and .passed > 0' results.json
+```
+
+| Request | Fields to inspect |
+|---|---|
+| `test --list --json` | `planned`, `skipped`, `deferred` and `cases[]`. No checks run. |
+| `test --json` | `passed`, `failed`, `skipped`, `deferred`, `complete` and `results[]`. Each result includes `expected`, `matched`, `outcome`, `verdict`, `states`, `elapsed_ms` and `replay`. |
+| Several models, `check --json` | `kind: "model_checks"`, `explorer`, `passed`, `failed`, `complete` and `results[]`. Each result has a module, mode, state count and replay arguments. Only a clean sweep reports an aggregate `pass`. Inspect each result for failures, incomplete searches or errors. |
+| One model, `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
+| Cargo `check --json` | `kind: "type_check"`, `compiler: "cargo"` and `input` naming the manifest. `library` is true for `--lib` and null otherwise because Cargo can select many targets. Both `verdict` and `states` are null. |
+| Standalone type check, e.g. `danger check lib.rs --json` or `danger check math --lib --json` | `kind: "type_check"`, `compiler`, `library`, `outcome`, `exit_code`, `stdout` and `stderr`. Success is `type_checked`. Both `verdict` and `states` are null. |
+| `doctor --json` | The CLI version, `ok` and `checks[]`. Use `--backend NAME` to require a particular compiler. |
+
+Compiler locations from a Rattle host refer to local files. If preprocessing changed a file, the diagnostic points to the prepared copy so the line and column still match.
+
+For model commands `version: 1` identifies the report format. A `replay` array is a complete argument vector for `danger check`. Pass it directly to a subprocess from the same directory. To request JSON as well, insert `--json` before the first `--` separator or at the end if there is none. For example, this replays the first deliberately broken counter case.
+
+```python
+import json
+import subprocess
+
+with open("results.json") as report:
+    results = json.load(report)["results"]
+case = next(item for item in results if item["variants"] == ["racy"])
+subprocess.run(case["replay"], check=False)
+```
+
+`test` exits zero when all executed cases match, including an expected counterexample. `complete` means every planned expectation got a verdict and none were skipped or deferred. Check both `complete` and `failed`. A valid result can still disagree with its expectation.
+
+Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete search and 3 on a refusal. Command or setup errors can also return 2. The MIR explorer can return 1 for either a failure or an incomplete search. Use `outcome` to distinguish `pass`, `fail`, `incomplete`, `refused` and `error`. A null verdict establishes nothing.
+
+## Locate generated files
+
+MIR test suites use one build-host session per model. Each expectation gets a fresh compiler process and output directory. In JSON, `elapsed_ms` measures the individual case on the host and excludes the shared connection and setup time. If a session ends early or a result is missing, the command exits with an error.
+
+`danger emit counter.dg` prints the directory containing `counter.rs` and `src/check.rs`. Use the printed path because it is keyed by the source file. `danger doctor` shows the current runtime and cache. `DANGER_TARGET_DIR` moves Danger’s generated sources and checkers. `CARGO_TARGET_DIR` and `--target-dir` control ordinary Cargo outputs. Use `-v` for build timings. Set `NO_COLOR=1` to suppress terminal colors.

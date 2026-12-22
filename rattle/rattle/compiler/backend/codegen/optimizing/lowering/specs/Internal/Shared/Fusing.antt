@@ -1,0 +1,130 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code does that builds a value where the next statement stores it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr
+from Rattle.mir.specs.Meaning use operand_of, place_of
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_tracking.specs.Admitting use place_is_closed
+from Rattle.o3_tracking.specs.Assigning use IsAssembly, IsInField, IsInTag
+from Rattle.o3_tracking.specs.Known use Run, size_of
+from Rattle.o3_tracking.specs.Shared.Overwriting use HasWritten, IsKept, Overwrites, Store
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Deed, taken_by
+from Rattle.to_mid.specs.Internal.Control.Walking use WalksLeaves
+from Rattle.to_mid.specs.Internal.Shared.Closing use Closes
+from Rattle.to_mid.specs.Internal.Shared.Copies use Delivering
+from Rattle.to_mid.specs.Internal.Shared.Open use is_fixed
+pub from Rattle.to_mid.specs.Internal.Shared.Routing use IsOther
+from Rattle.to_mid.specs.Internal.Shared.Steps use Steps
+from Rattle.to_mid.specs.Internal.Shared.Tables.Parts use AddressesField
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use IsAt, cache_in
+from Rattle.to_mid.specs.Internal.Statements use loans_in
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, loans-Source as Source,
+    shared-Shared as Shared, shared-place-Located as Located
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+mod _ (whole : Located) (variant : ℕ) (sources : List Mir.Operand) where
+  -- MIR has stored, and the code writes more of the value.
+  abbrev pub CatchesUp :
+      Builder → (Adds : (it : Run) → Store it → (target : ℕ) → Concrete → (at : ℕ) → Type 0) → Deed
+  CatchesUp old Adds it _ from to =
+      (stored : Store it) (target : ℕ) (ty : Concrete) (Kept : Regs → Type 0) (WasDone : ℕ → Type 0)
+      → ((regs : Regs)
+          → Kept regs
+          → IsAt (cache_in it stored.before.tables) regs whole stored.start ty)
+      → IsKept stored (taken_by old) Kept
+      → stored.size ≡ size_of it target
+      → IsAssembly it stored.known target stored.whole ty variant sources
+      → Overwrites stored Kept (taken_by old) from to (HasWritten stored Kept WasDone)
+          λ at. WasDone at ⊎ Adds it stored target ty at
+
+  abbrev pub InFields : (Chosen : (index : ℕ) → Type 0) (it : Run)
+      → Store it
+      → (target : ℕ) → Concrete
+      → (at : ℕ) → Type 0
+  InFields Chosen it stored target ty =
+      IsInField it stored.known target stored.whole ty variant sources Chosen
+
+  abbrev pub InTag : (it : Run) → Store it → (target : ℕ) → Concrete → (at : ℕ) → Type 0
+  InTag it stored target ty = IsInTag it stored.known target stored.whole ty variant
+
+  pub record WritesClosed (old new : Lowering) (shared : Shared) (Chosen : (index : ℕ) → Type 0)
+      : Type 1 where
+    pub steps : Steps old new shared shared (CatchesUp old.out (InFields Chosen))
+    pub same_loans : loans_in new ≡ loans_in old
+
+abbrev pub WritesOneClosed :
+    (old new : Lowering) → Shared → Located → (variant index : ℕ) → Mir.Operand → Type 1
+WritesOneClosed old new shared whole variant index source =
+    (sources : List Mir.Operand)
+    → get_elem? sources index ≡ some source
+    → WritesClosed whole variant sources old new shared λ chosen. chosen ≡ index
+
+abbrev pub IsFieldAt : List Mir.Operand → prelude-Option (ℕ × Operand) → Type 0
+IsFieldAt sources (Some (index, source)) = get_elem? sources index ≡ some (operand_of source)
+IsFieldAt _ None = Unit
+
+abbrev pub WritesOthers : (old new : Lowering)
+    → Shared
+    → Located
+    → (variant : ℕ) → List Mir.Operand
+    → prelude-Option (ℕ × Operand)
+    → Type 1
+WritesOthers old new shared whole variant sources open_field =
+    WritesClosed whole variant sources old new shared (IsOther open_field)
+
+-- The code finds the field's place, and delivers it there.
+pub record DeliversField (old new : Lowering) (before after : Shared) (whole : Located)
+    (variant index : ℕ) (source : Operand) : Type 1 where
+  pub found : Builder
+  pub slots : Slots
+  pub place : Addr
+  pub finds : AddressesField old.out found old.slots slots whole variant index place
+  pub delivers :
+      Delivering
+        (record old { out = found; slots = slots })
+        new before after place Source.Memory source
+
+abbrev pub WritesOpen : (old new : Lowering) (before after : Shared)
+    → Located
+    → (variant : ℕ) → prelude-Option (ℕ × Operand)
+    → Type 1
+WritesOpen old new before after whole variant (Some (index, source)) =
+    DeliversField old new before after whole variant index source
+WritesOpen old new before after _ _ None = (new ≡ old) × (after ≡ before) × Unit {1}
+
+abbrev pub MayFuse : Lowering → Shared → (local : ℕ) → Mir.Place → Type 1
+MayFuse pass shared local place =
+    (is_fixed shared local ≡ false)
+    × Closes pass shared true λ is_open. place_is_closed is_open place
+
+abbrev pub FindsStore :
+    Lowering → Shared → (local : ℕ) (rest later : Mir.Body) → prelude-Option Place → Type 1
+FindsStore pass shared local rest later (Some place) =
+    (rest ≡ Mir.◌⨾◌ (Mir.store (place_of place) (Mir.copy local)) later)
+    × MayFuse pass shared local (place_of place)
+FindsStore _ _ _ rest later None = (later ≡ rest) × Unit {1}
+
+abbrev pub BuildsAndStores : (old new : Lowering) (before after : Shared) (local variant : ℕ)
+    → List Mir.Operand
+    → Mir.Place
+    → Type 1
+BuildsAndStores old new before after local variant sources place =
+    (stated : Mir.Ty) (later : Mir.Body)
+    → before.is_generic ≡ true
+    → MayFuse old before local place
+    → WalksLeaves old new before after (Mir.assign local (Mir.construct stated variant sources))
+        (Mir.◌⨾◌ (Mir.store place (Mir.copy local)) later) later

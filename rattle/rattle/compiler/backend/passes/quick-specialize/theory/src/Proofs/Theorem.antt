@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A specialized program refines its source.
+--
+-- This follows the MIR optimizer's `Proofs/Optimized.antt`.
+
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Invocation, call, for_frame, for_tables
+from RattleDenotation.Program use Program, tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleInstances.Declaring use declaring, plain, plain_source
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee, with_functions
+from RattleMirOptimizer.Proofs.Copying use setting_of
+from RattleMirOptimizer.Proofs.Declaring use MayStandIn
+from RattleMirOptimizer.Proofs.Hiding.Calls use any_tables, target_is
+from RattleMirOptimizer.Proofs.Hiding.Relation use CallHides, EntersHiding, ProgramHides
+from RattleMirOptimizer.Proofs.Needs use NeedsNoMore
+from RattleMirOptimizer.Proofs.Optimized use may_call
+from RattleMirOptimizer.Proofs.Optimized.Derived use Improves, faults_on_arguments, unchanged_call
+from RattleMirOptimizer.Proofs.Optimized.Latitude use leeway_for
+from RattleMirOptimizer.Proofs.Programs.Hidden use
+    hidden_is_explained, hidden_is_needed, hidden_is_safe
+from RattleMirOptimizer.Proofs.Programs.Theorem use source_of
+from RattleMirOptimizer.Proofs.Programs.Untouched use hiding_stands_in
+from RattleMirOptimizer.Proofs.Refinement use doomed_later, doomed_now
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    IsDoomed, Leeway, ProgramSetting, Setting, callee_of
+from RattleSpecializer.Proofs.Widening use improves_wider
+from RattleSpecializer.Specialized use AreSpecialized, DeclaresAmong, SpecializingComposes
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use root
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {source : Program} {functions : Functions} (it : AreSpecialized source functions) where
+  abbrev target : Program
+  target = with_functions source functions
+
+  abbrev leeway : Leeway
+  leeway = leeway_for source functions it.instances it.changed []
+
+  abbrev whole : ProgramSetting
+  whole = record { source = source; leeway = leeway; begins = none }
+
+  abbrev setting : Setting
+  setting = setting_of source leeway
+
+  improves : (id : FunctionId) (listed : IsIn id it.changed)
+      → Improves source leeway (origin (it.instances id) id) (it.versions id listed).0
+  improves id listed = improves_wider (λ _ _ h. h) (it.versions id listed).2
+
+  -- A changed function refines its origin.
+  changed_call : (id : FunctionId)
+      → IsIn id it.changed
+      → (values : List Value) (result : Concrete)
+      → CallHides setting target
+          (call (plain_callee id) values result)
+          (call (origin (it.instances id) id) values result)
+  changed_call id listed values result =
+      let (new, is_new, _) = it.versions id listed in
+      let callee = origin (it.instances id) id in
+      let better = improves id listed in
+      let own = call (plain_callee id) values result in
+      let old = call callee values result in
+      inr (inr (id, listed, refl, refl),
+        coe 1 0
+          (i.
+            EntersHiding setting own old (tree_for source (is_new i) own)
+              (tree_for source (better.is_old i) old))
+          (any_tables own old (builds_tables new) (builds_tables better.old) (λ _ knows. knows)
+            (better.refines values result)))
+
+  -- The source can't call an instance, or give generic arguments to a function that takes none.
+  same_call : (id : FunctionId)
+      → IsIn id it.changed
+      → (instance : Option Callee) → it.instances id ≡ instance
+      → (arguments : List Concrete) (values : List Value) (result : Concrete)
+      → let invocation = call (record { id = id; generic_args = arguments }) values result in
+        CallHides setting target invocation invocation
+  same_call id _ (some callee) p arguments values result = inl (
+      subst
+        (λ f. IsDoomed (root (
+            tree_for source f (call (record { id = id; generic_args = arguments }) values result))))
+        (sym (it.are_instances.are_new id callee p))
+        (doomed_later true for_frame (
+          doomed_now {code = source.foreign id values result}
+            λ i. it.are_instances.are_unused id callee p i values result)).out)
+  same_call id listed none p [] values result =
+      subst
+        (λ instance.
+          CallHides setting target (call (plain_callee id) values result)
+            (call (origin instance id) values result))
+        p (changed_call id listed values result)
+  same_call id listed none p (first ∷ rest) values result =
+      let better =
+        subst (λ instance. Improves source leeway (origin instance id) (it.versions id listed).0) p
+          (improves id listed) in
+      inl (
+        subst
+          (λ f. IsDoomed (root (
+              tree_for source f
+                (call (record { id = id; generic_args = first ∷ rest }) values result))))
+          (sym better.is_old)
+          (doomed_later true for_frame (
+            doomed_later (builds_tables better.old) for_tables
+              (doomed_now (faults_on_arguments better.old_starts first rest values result)))).out)
+
+  specialized_refines : ProgramHides setting target
+  specialized_refines = record {
+    same_calls = elim [
+      | call callee values result ↦ elim (it.others callee.id) [
+        | inl listed ↦ same_call callee.id listed _ refl callee.generic_args values result
+        | inr (_, same) ↦ inr (inl (refl, inl same),
+            inl λ known knows.
+              (target_is (λ i. tree_for source (same i) (call callee values result))
+                  (unchanged_call source it.instances leeway (λ _ _ h. h) it.are_instances.is_tame
+                    callee values result)).from
+                known knows.0)
+      ]
+    ];
+    replaced_calls = λ _ _ (id, callee, values, result, p, new, old). elim (it.others id) [
+      | inl listed ↦ coe 1 0 (i. CallHides setting target (new i) (old i)) (
+          subst
+            (λ instance.
+              CallHides setting target (call (plain_callee id) values result)
+                (call (origin instance id) values result))
+            p (changed_call id listed values result))
+      | inr never ↦ absurd (none-ne-some callee (sym never.0 ∙ p))
+    ];
+  }
+
+pub specializing_composes : SpecializingComposes
+specializing_composes config _ functions main it no_ids ignore_ids safe =
+    (hidden_is_safe (whole it) functions config it.are_instances.is_tame ignore_ids
+        (specialized_refines it) main no_ids safe,
+      λ _ _ allowed. ∥∥₁_map allowed (
+        hidden_is_explained (whole it) functions config it.are_instances.is_tame ignore_ids
+          (specialized_refines it) main no_ids safe))
+
+pub specializing_needs_no_more :
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → AreSpecialized source functions
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → NeedsNoMore
+        (source_of (with_functions source functions) main config)
+        (source_of source main config)
+specializing_needs_no_more config _ functions main it no_ids ignore_ids =
+    hidden_is_needed (whole it) functions config it.are_instances.is_tame ignore_ids
+      (specialized_refines it) main no_ids
+
+-- The same, where tables and pointers may lead to the instances.
+pub declaring_stands_in :
+    (config : RuntimeConfig) (source : Program) (functions : Functions)
+    (declared : Callee → List FunctionId) (main : Invocation) (it : AreSpecialized source functions)
+    → DeclaresAmong it.instances declared
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → MayStandIn
+        (declaring (source_of (with_functions source functions) main config) declared)
+        (plain_source (source_of source main config))
+declaring_stands_in config source functions declared main it among no_ids ignore_ids =
+    hiding_stands_in (record { source = plain source; leeway = leeway it; begins = none })
+      (record { functions = functions; instance = declared }) config main it.are_instances.is_tame
+      ignore_ids no_ids (specialized_refines it)
+      λ new old id how is_declared.
+        let stands = among (callee_of new) id is_declared in
+        inl (
+          may_call it.instances new old id how stands
+            (it.are_instances.of_the_source id (callee_of new) stands))

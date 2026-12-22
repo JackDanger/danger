@@ -1,0 +1,475 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Applying an edit to one file's plain functions, without resolving the crate again.
+//!
+//! A plain function is in a module or an inherent impl, isn't `async`, `const` or a test, has no item in
+//! its body and returns no `impl Trait`. No header depends on one, unless it is imported.
+//!
+//! `file` handles more kinds of edit, at more cost, and `dependencies` those to other crates.
+
+mod added;
+pub(crate) mod changes;
+mod dependencies;
+mod dependents;
+mod difference;
+mod file;
+mod moved;
+
+ghost { from Rattle.resolve.specs.Terms use HasItem };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::collect::blocks::body_with_items;
+use crate::collect::{Declared, FileId, Kind, Source, check_attributes, visibility};
+use crate::definitions::Home;
+use crate::inferred::with_implied_lifetimes;
+use crate::names::{Binding, Namespace, Target};
+use crate::resolver::interfaces::is_in_doubt;
+use crate::{Changes, Definitions, Error, Location, attributes, headers};
+use base::{ItemId, Name, Span};
+use std::collections::{HashMap, HashSet};
+use syntax::ItemKind as Written;
+use types::proved::Inference;
+use types::{FullName, Item, ItemKind};
+
+impl Definitions {
+    /// `located` has the id and span of each [`Location`] in `old`, which resolved with no errors.
+    /// This returns those in `new`, in no particular order and with `file` 0.
+    ///
+    /// If the edit does anything else, or has an error, this changes nothing and returns `None`.
+    pub fn update_functions<'s>(
+        &mut self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        new: Source<'s>,
+    ) -> Option<(Changes, Vec<Location<'s>>)> {
+        let edit = Edit::plan(self, old, located, new)?;
+        let mut changes = Changes::none();
+        changes.is_of_functions = true;
+
+        for &id in &edit.removed {
+            changes.add(id);
+            changes.show_with(id);
+            self.remove_function(id);
+        }
+        for (item, home) in edit.defined {
+            changes.add_item(&item);
+            changes.show_with(item.id());
+            if item.is_public() {
+                changes.show_with(home.owner.unwrap_or(home.module));
+            }
+            self.replace_function(item, home);
+        }
+        for item in edit.impls {
+            self.items_mut().insert(item);
+        }
+        Some((changes, edit.locations))
+    }
+
+    fn replace_function(&mut self, item: Item, home: Home) {
+        self.remove_function(item.id());
+        if home.owner.is_none() {
+            self.names_mut().bind(binding_of(&item, home));
+        }
+        self.insert(item, Some(home));
+    }
+}
+
+fn binding_of(function: &Item, home: Home) -> Binding {
+    Binding {
+        parent: home.module,
+        name: Name::new(function.name()),
+        namespace: Namespace::Values,
+        target: Target::Item(function.id()),
+        visibility: function.visibility(),
+    }
+}
+
+fn collides(definitions: &Definitions, function: &Item, home: Home) -> bool {
+    definitions.paths.collides(function)
+        || (home.owner.is_none() && definitions.names().collides(&binding_of(function, home)))
+}
+
+#[derive(Drop)]
+struct Edit<'s> {
+    removed: Vec<ItemId>,
+    defined: Vec<(Item, Home)>,
+    /// Each inherent impl, with its members now.
+    impls: Vec<Item>,
+    locations: Vec<Location<'s>>,
+}
+
+impl<'s> Edit<'s> {
+    fn plan(
+        definitions: &Definitions,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        new: Source<'s>,
+    ) -> Option<Edit<'s>> {
+        let (before, after) = (Contents::of(old)?, Contents::of(new)?);
+        if before.has_extern_block() || after.has_extern_block() || definitions.changes_claim(new) {
+            return None;
+        }
+
+        if definitions.depends_on_macros(old) || definitions.depends_on_macros(new) {
+            return None;
+        }
+
+        if !definitions.places.is_empty() && before.function_order() != after.function_order() {
+            return None;
+        }
+        if before.crate_wide_functions() != after.crate_wide_functions() {
+            return None;
+        }
+
+        let by_start = before.match_others(&after)?;
+        let mut edit = Edit {
+            removed: Vec::new(),
+            defined: Vec::new(),
+            impls: Vec::new(),
+            locations: Vec::new(),
+        };
+
+        let (mut old_functions, mut ids) = (HashSet::new(), HashMap::new());
+        let mut impls = HashMap::new();
+        for &(id, span) in located {
+            let Some(&index) = by_start.get(&span.start()) else {
+                old_functions.insert(id);
+                ids.entry(span.start()).or_insert(Vec::new()).push(id);
+                continue;
+            };
+
+            let origin = after.others.get(index)?.origin;
+            let item = origin.item();
+            edit.locations.push(Location {
+                id,
+                file: 0,
+                source: new.module(),
+                item,
+                origin,
+            });
+            if let Written::Impl(it) = item.kind()
+                && it.trait_path().is_none()
+                && !new.needs_expanding(item)
+            {
+                impls.insert(Some(index), id);
+                edit.impls.push(with_members(
+                    definitions.items().find(id)?,
+                    headers::member_ids(id, it.members()).ok()?,
+                ));
+            }
+        }
+
+        let known = before.ids_by_header(&ids);
+        let mut types = Inference::new();
+        let mut present = HashSet::new();
+        for function in &after.functions {
+            if let Some(&same) = known.get(&function.key()) {
+                edit.keep(same, new.module(), function, &mut present)?;
+                continue;
+            }
+            let owner = impls.get(&function.parent).copied();
+            let entry = declare(definitions, new.at(0), function, owner)?;
+            // A macro may have written a function of the same name.
+            let id = entry.path.id();
+            if !present.insert(id) || (definitions.is_local(id) && !old_functions.contains(&id)) {
+                return None;
+            }
+            types.clear();
+            edit.resolve(definitions, &mut types, &entry)?;
+        }
+
+        for &id in old_functions.iter() {
+            if !present.contains(&id) {
+                check_unimported(
+                    definitions,
+                    definitions.home(id)?,
+                    definitions.items().find(id)?.name(),
+                )?;
+                edit.removed.push(id);
+            }
+        }
+        Some(edit)
+    }
+
+    /// A header that is written as it was means what it did.
+    fn keep(
+        &mut self,
+        ids: &[ItemId],
+        source: ItemId,
+        function: &Entry<'s>,
+        present: &mut HashSet<ItemId>,
+    ) -> Option<()> {
+        for &id in ids {
+            present.insert(id).then_some(())?;
+            self.locations.push(Location {
+                id,
+                file: 0,
+                source,
+                item: function.item,
+                origin: function.origin,
+            });
+        }
+        Some(())
+    }
+
+    fn resolve(
+        &mut self,
+        definitions: &Definitions,
+        types: &mut Inference,
+        entry: &Declared<'s>,
+    ) -> Option<()>
+        requires { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    {
+        let Written::Function(written) = entry.item.kind() else {
+            return None;
+        };
+        if !definitions.items().have_traits() {
+            return None;
+        }
+        let (declared, unwritten) = headers::function(definitions, types, entry, written).ok()?;
+        let (item, _for_future) = with_implied_lifetimes(definitions, declared, unwritten).ok()?;
+        if types.take_flaw() || types.has_given_up() {
+            return None;
+        }
+        self.locations.push(Location {
+            id: item.id(),
+            file: 0,
+            source: entry.file.source,
+            item: entry.item,
+            origin: entry.origin,
+        });
+
+        match definitions.items().find(item.id()) {
+            Some(earlier) if *earlier == item => return Some(()),
+            Some(earlier)
+                if earlier.path() != item.path()
+                    || !matches!(earlier.kind(), ItemKind::Function(it) if !it.is_async()) => {
+                return None;
+            }
+            Some(earlier) if earlier.visibility() == item.visibility() => {}
+            None if collides(definitions, &item, entry.home) => return None,
+            None if hides_a_name(definitions, entry.home, item.name()) => return None,
+            _ => check_unimported(definitions, entry.home, item.name())?,
+        }
+        if definitions.depends_on_reach || is_in_doubt(definitions, &item, entry.home) {
+            return None;
+        }
+        self.defined.push((item, entry.home));
+        Some(())
+    }
+}
+
+fn with_members(header: &Item, members: Vec<ItemId>) -> Item {
+    let mut item = header.clone();
+    item.set_members(members);
+    item
+}
+
+fn declare<'s>(
+    definitions: &Definitions,
+    file: FileId,
+    function: &Entry<'s>,
+    owner: Option<ItemId>,
+) -> Option<Declared<'s>>
+    ensures { IfSome result (λ it. IfSome it.home.owner (HasItem definitions.now.items)) }
+{
+    let (names, item, module) = (definitions.names(), function.item, function.module);
+    let Written::Function(written) = item.kind() else {
+        return None;
+    };
+    check_attributes(item).ok()?;
+
+    let name = written.name().as_str();
+    let path = match (owner, names.path_of(module)) {
+        (Some(id), _) => definitions.items().find_known(id)?.path().child(name),
+        (None, _) if names.get(module, name, Namespace::Types).is_some() => return None,
+        (None, Some(path)) => path.child(name),
+        (None, None) => FullName::root(definitions.krate()).child(name),
+    };
+    let visibility = visibility(names, module, item.visibility()).ok()?;
+    Some(Declared {
+        item,
+        origin: function.origin,
+        kind: Kind::Function,
+        path,
+        visibility,
+        home: Home { module, owner },
+        file,
+        foreign: None,
+    })
+}
+
+fn hides_a_name(definitions: &Definitions, home: Home, name: &str) -> bool
+    requires { IfSome home.owner (HasItem definitions.now.items) }
+{
+    match home.owner {
+        Some(owner) => definitions.is_member_elsewhere(definitions.items().present(owner), name),
+        None => {
+            definitions
+                .names()
+                .first(home.module, name, Namespace::Values)
+                != Err(Error::UnknownName)
+        }
+    }
+}
+
+/// A function that shares a type's name may have another path, and isn't handled either.
+fn check_unimported(definitions: &Definitions, home: Home, name: &str) -> Option<()> {
+    let names = definitions.names();
+    let is_shared = name.contains("-") || names.get(home.module, name, Namespace::Types).is_some();
+    if home.owner.is_none() && (is_shared || names.may_be_imported(home.module, name)) {
+        None
+    } else {
+        Some(())
+    }
+}
+
+/// A file's items and their members.
+#[derive(Drop)]
+struct Contents<'s> {
+    functions: Vec<Entry<'s>>,
+    others: Vec<Entry<'s>>,
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'s> {
+    item: syntax::Item<'s>,
+    origin: syntax::ItemIn<'s>,
+    module: ItemId,
+    /// An index into the other items.
+    parent: Option<usize>,
+    /// Its text, up to its body or its first member.
+    header: &'s str,
+}
+
+impl<'s> Entry<'s> {
+    fn key(&self) -> Key<'s> {
+        let has_body = matches!(self.item.kind(), Written::Function(it) if it.body().is_some());
+        (self.module, self.parent, self.header, has_body)
+    }
+}
+
+type Key<'s> = (ItemId, Option<usize>, &'s str, bool);
+
+impl<'s> Contents<'s> {
+    /// `ids` has each function's, by where it starts. For `main`, it also has the default allocator's.
+    fn ids_by_header<'a>(
+        &self,
+        ids: &'a HashMap<u32, Vec<ItemId>>,
+    ) -> HashMap<Key<'s>, &'a [ItemId]> {
+        let mut found = HashMap::with_capacity(self.functions.len());
+        for entry in &self.functions {
+            if let Some(all) = ids.get(&entry.item.span().start()) {
+                found.insert(entry.key(), all.as_slice());
+            }
+        }
+        found
+    }
+
+    fn of(source: Source<'s>) -> Option<Self> {
+        let mut contents = Contents {
+            functions: Vec::new(),
+            others: Vec::new(),
+        };
+        contents.add_all(source)?;
+        Some(contents)
+    }
+
+    fn add_all(&mut self, source: Source<'s>) -> Option<()> {
+        let mut walk = crate::collect::nested::Nested::new(
+            source.items(),
+            (source.module(), None, true),
+        );
+        while let Some(origin) = walk.next() {
+            let item = origin.item();
+            let &(module, parent, may_be_plain) = walk.context();
+            let mut entry = Entry {
+                item,
+                origin,
+                module,
+                parent,
+                header: "",
+            };
+            let (body, members, inner, is_plain_inside) = match item.kind() {
+                _ if source.needs_expanding(item) || body_with_items(item).is_some() => {
+                    (None, None, module, false)
+                }
+                Written::Function(it)
+                    if may_be_plain
+                        && !headers::returns_impl_trait(it)
+                        && !item.is_async()
+                        && !item.is_const()
+                        && attributes::find(item.attributes(), "lang").is_none()
+                        && attributes::find(item.attributes(), "test").is_none() => {
+                    let body = it.body().map(|body| body.span());
+                    entry.header = text_before(source.text(), item.span(), body)?;
+                    self.functions.push(entry);
+                    continue;
+                }
+                // A constant's value may depend on this body.
+                Written::Function(_) if item.is_const() => (None, None, module, false),
+                Written::Function(it) => (it.body().map(|body| body.span()), None, module, false),
+                Written::Module { name, items } => (None, items, module.child(name.as_str()), true),
+                Written::Impl(it) => (None, Some(it.members()), module, it.trait_path().is_none()),
+                Written::Trait(it) => (None, Some(it.members()), module, false),
+                _ => (None, None, module, false),
+            };
+
+            let inside = match members {
+                Some(list) if !list.is_empty() => Some(list.element(0).span()),
+                _ => body,
+            };
+            entry.header = text_before(source.text(), item.span(), inside)?;
+
+            let position = self.others.len();
+            self.others.push(entry);
+            if members.is_some() {
+                walk.enter(origin.members(), (inner, Some(position), is_plain_inside));
+            }
+        }
+        Some(())
+    }
+
+    /// Each function's name, with its parent and the number of other items before it.
+    fn function_order(&self) -> Vec<(String, Option<usize>, usize)> {
+        let (mut order, mut passed) = (Vec::new(), 0);
+        for entry in &self.functions {
+            while passed < self.others.len()
+                && self.others[passed].item.span().start() < entry.item.span().start()
+            {
+                passed += 1;
+            }
+            if let Written::Function(it) = entry.item.kind() {
+                order.push((String::from(it.name().as_str()), entry.parent, passed));
+            }
+        }
+        order
+    }
+
+    /// If the other items are all the same, this gives the index of each by where it starts here.
+    fn match_others(&self, after: &Contents<'_>) -> Option<HashMap<u32, usize>> {
+        if self.others.len() != after.others.len() {
+            return None;
+        }
+
+        let mut by_start = HashMap::new();
+        for index in 0..self.others.len() {
+            let (old, new) = (
+                self.others.get(index).copied().unwrap(),
+                after.others.get(index).copied().unwrap(),
+            );
+            if old.header != new.header || old.parent != new.parent {
+                return None;
+            }
+            by_start.insert(old.item.span().start(), index);
+        }
+        Some(by_start)
+    }
+}
+
+fn text_before(text: &str, whole: Span, inside: Option<Span>) -> Option<&str> {
+    let start = whole.start() as usize;
+    let end = inside.map_or(start + whole.len() as usize, |span| span.start() as usize);
+    Some(text.get(start..end)?.trim_end())
+}

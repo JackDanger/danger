@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each piece of a store gives some bytes their final values. So a byte that is right stays right,
+-- and it doesn't matter in what order the pieces land, or how often.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLists.Cases use by_test
+from RattleX86Execution.Environment use
+    CanFaultAfterStores, Environment, HasBytes, IsMapped, Permits, place_of, places_of
+from RattleX86Execution.Pieces use
+    Covers, IsPiece, Span, also, in_range, nothing, place_from, whole_span
+from RattleX86Execution.Proofs.Places use Permits-IsMapped, Permits_at, places_of_from_start
+from RattleX86Execution.Proofs.Sharing use
+    Becomes_refl, Becomes_trans, SharedWp-Finds, SharedWp_in_order, SharedWp_weaken
+from RattleX86Execution.Proofs.Tearing use Finds-linearPieces, Finds-mayRepeat, Finds-split
+from RattleX86Execution.Sharing use
+    Becomes, HasByte, SharedWp, StoresAll, approaching, asks, returns
+from RattleX86Execution.Trees use IsOrdered
+from RattleX86Execution.User use user_access
+from RattleX86Words.Lists use Every
+from RattleX86Words.Proofs.Equality use get-set_of_ne
+from RattleX86Words.Proofs.Lanes use lane-shr
+from RattleX86Words.Proofs.Lists use Every-map, range'_bounds
+from RattleX86Words.Proofs.Numbers use two-pow-bytes
+from RattleX86Words.Proofs.Words use toNat-lane
+from X86.Base.Address use Contents, Contents-write, Loc-place, PAddr
+from X86.Base.Bits use Bits, Byte, lane, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, eqNat, true, ◌>>>◌, ◌≢◌
+from X86.Machine.Memory use StoreKind
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Basics use get_set_same
+from X86.Proofs.Bytes use Loc-place_loc
+from X86.Sem.Physical use Atomicity, Piece, mayRepeat, store, storeLinear, storePiece, storePieces
+from X86.State.Translation use AccessKind
+from X86.Std.List use map, range', zipIdxFrom
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub toNat-lane-store_bytes :
+    (bytes : ℕ → ℕ) (size address : ℕ) {width : ℕ} (value : Bits width) (index : ℕ)
+    → index < size
+    → toNat (lane value 8 index) ≡ store_bytes bytes size address (toNat value) (address + index)
+toNat-lane-store_bytes bytes size address value index inside =
+    rw (store_bytes_inside bytes size address (toNat value) index inside, toNat-lane,
+      two-pow-bytes index)
+
+-- The bytes that aren't written were right from the start.
+pub HasBytes-store_bytes :
+    {env : Environment} {bytes : ℕ → ℕ} {old new : Contents} (is_written : ℕ → Bool)
+    (size address value : ℕ)
+    → let goal = store_bytes bytes size address value in
+      HasBytes env bytes old
+      → Becomes (approaching env is_written goal) old new
+      → ((index : ℕ) → index < size → HasByte env goal (address + index) new)
+      → HasBytes env goal new
+HasBytes-store_bytes {bytes} _ size address value had_bytes step stored = record {
+  out = λ it is_mapped.
+      by_test (in_range address size it)
+        (λ inside. grind_qf only (inside, stored (it - address) (grind_qf only inside)))
+        λ outside. step.out.1 it is_mapped (
+          had_bytes.out it is_mapped
+          ∙ sym (store_bytes_outside bytes size address value it (grind_qf only outside)));
+}
+
+mod _ {env : Environment} (is_written : ℕ → Bool) (goal : ℕ → ℕ) {address size : ℕ}
+    (permitted : Permits env AccessKind.write address size)
+    (is_listed : (index : ℕ) → index < size → is_written (address + index) ≡ true) where
+  abbrev Approaches : Contents → Contents → Type 0
+  Approaches = Becomes (approaching env is_written goal)
+
+  abbrev HasStored : (wanted : ℕ → Bool) → Contents → Type 0
+  HasStored wanted memory =
+      (index : ℕ) → index < size → wanted index ≡ true → HasByte env goal (address + index) memory
+
+  stays_stored : {old new : Contents}
+      → Approaches old new
+      → (index : ℕ) → index < size
+      → HasByte env goal (address + index) old
+      → HasByte env goal (address + index) new
+  stays_stored step index inside = step.out.1 _ (Permits-IsMapped permitted index inside)
+
+  -- ## One request
+
+  -- A writable byte has no alias, so setting it leaves every other address alone.
+  Approaches-set : (memory : Contents) (index : ℕ) (byte : Byte)
+      → index < size
+      → toNat byte ≡ goal (address + index)
+      → Approaches memory (Table.set memory (place_from env address index) byte)
+  Approaches-set memory index byte inside is_final =
+      let place = place_from env address index in
+      let is_unchanged = λ (it : ℕ) (is_mapped : IsMapped env it) (differs : address + index ≢ it).
+        get-set_of_ne memory place (place_of env it) byte λ alias.
+          differs (env.no_aliases _ it (Permits_at permitted index inside) is_mapped (sym alias)) in
+      record {
+        out =
+            (record {
+              out = λ it is_mapped unlisted.
+                  is_unchanged it is_mapped
+                    λ same. grind_qf only (same, unlisted, is_listed index inside);
+            },
+              λ it is_mapped was_right.
+                by_equality (address + index) it
+                  (λ same. rw (← same, get_set_same memory place byte) is_final)
+                  λ differs. rw (is_unchanged it is_mapped differs) was_right);
+      }
+
+  writes_in_turn : (byte_at : ℕ → Byte) (count first label : ℕ) (memory : Contents)
+      → first + count ≤ size
+      → ((i : ℕ) → i < count → toNat (byte_at (label + i)) ≡ goal (address + (first + i)))
+      → let new = Contents-write memory (
+          map
+            (λ (it : PAddr × ℕ). (it.0, byte_at it.1))
+            (zipIdxFrom (map (place_from env address) (range' first count)) label)) in
+        Approaches memory new × HasStored (in_range first count) new
+  unfolding Contents-write
+  writes_in_turn _ zero _ _ memory _ _ =
+      (Becomes_refl memory, λ _ _ never. absurd (grind_qf only never))
+  writes_in_turn byte_at (suc count) first label memory inside are_final =
+      let place = place_from env address first in
+      let is_final : toNat (byte_at label) ≡ goal (address + first) =
+        grind_qf only (are_final 0 omega) in
+      let rest =
+        writes_in_turn byte_at count (suc first) (suc label)
+          (Table.set memory place (byte_at label)) omega
+          λ i later. grind_qf only (are_final (suc i) omega) in
+      (Becomes_trans (Approaches-set memory first (byte_at label) omega is_final) rest.0,
+        λ index in_operand in_piece.
+          by_equality index first
+            (λ same. rw same (
+              stays_stored rest.0 first omega
+                (rw (get_set_same memory place (byte_at label)) is_final)))
+            λ differs. rest.1 index in_operand (grind_qf only (differs, in_piece)))
+
+  pub Contents-write-places_of : {width : ℕ} (value : Bits width) (memory : Contents)
+      → ((index : ℕ) → index < size → toNat (lane value 8 index) ≡ goal (address + index))
+      → let new = Contents-write memory (Loc-place (places_of env address size) value) in
+        Becomes (approaching env is_written goal) memory new
+        × ((index : ℕ) → index < size → HasByte env goal (address + index) new)
+  unfolding Loc-place
+  Contents-write-places_of value memory are_final =
+      let written =
+        writes_in_turn (lane value 8) size 0 0 memory omega
+          λ index inside. grind_qf only (are_final index inside) in
+      rw places_of_from_start
+        (written.0, λ index inside. written.1 index inside (grind_qf only inside))
+
+  -- ## A torn store
+
+  mod _ (kind : StoreKind) (is_ordered : IsOrdered kind) {width : ℕ} (value : Bits width)
+      (are_final : (index : ℕ) → index < size → toNat (lane value 8 index) ≡ goal (address + index))
+      {now : Contents} where
+    abbrev Stores : Prog Unit → (wanted : ℕ → Bool) → Type 0
+    Stores tree wanted =
+        SharedWp env (approaching env is_written goal) (λ _. HasStored wanted) tree now
+
+    Stores-storePiece : (piece : Piece) (span : Span size)
+        → IsPiece (place_from env address) size piece span
+        → Stores (storePiece kind value piece) (in_range span.first span.count)
+    unfolding storePiece Prog.request Loc-place
+    Stores-storePiece _ (record { first = first; count = count; is_inside = inside }) is_piece =
+        let places = map (place_from env address) (range' first count) in
+        let is_writable : Every places env.space.IsWritable =
+          Every-map _ _ (range' first count) λ index listed.
+            env.writable _
+              (Permits_at permitted index (omega (range'_bounds first count listed).1)) in
+        let written = λ (memory : Contents).
+          writes_in_turn (lane (value >>> (8 * first)) 8) count first 0 memory inside
+            λ i in_piece. rw lane-shr (grind_qf only (are_final (first + i) omega)) in
+        rw is_piece (
+          asks (is_ordered, rw (Loc-place_loc places (value >>> (8 * first))) is_writable)
+            (λ memory. (written memory).0)
+            λ later _ _ _. returns λ _ step index in_operand in_piece.
+              stays_stored step index in_operand ((written later).1 index in_operand in_piece))
+
+    mod _ {A : Type 0} {StandsFor : A → Span size → Type 0} (store_item : A → Prog Unit)
+        (stores : (item : A) (span : Span size)
+          → StandsFor item span
+          → Stores (store_item item) (in_range span.first span.count)) where
+      Stores-forM : {items : List A} {wanted : ℕ → Bool}
+          → Covers size StandsFor items wanted
+          → Stores (Prog.forM store_item items) wanted
+      unfolding Prog.forM
+      Stores-forM (nothing none) =
+          returns λ _ _ index _ never. absurd (grind_qf only (never, none index))
+      Stores-forM (also span stands rest union) =
+          SharedWp_in_order (stores _ span stands) (λ _. Stores-forM rest)
+            λ _ _ _ own others index inside is_wanted.
+              by_test (in_range span.first span.count index) (own index inside)
+                λ elsewhere. others index inside (grind_qf only (is_wanted, elsewhere, union index))
+
+      stores_whole_operand : {items : List A}
+          → Covers size StandsFor items (in_range 0 size)
+          → StoresAll env is_written goal address size
+              (Prog.bind (mayRepeat width items) (Prog.forM store_item))
+              now
+      stores_whole_operand covers = SharedWp-Finds (Finds-mayRepeat covers width) λ _ repeated.
+          SharedWp_weaken (Stores-forM repeated)
+            λ _ _ _ stored index inside. stored index inside (grind_qf only inside)
+
+    mod _ (cpu : CpuModel) (atomicity : Atomicity) where
+      pub StoresAll-store :
+          StoresAll env is_written goal address size
+            (store cpu atomicity kind (places_of env address size) value)
+            now
+      unfolding store storePieces
+      StoresAll-store = rw places_of_from_start (
+          SharedWp-Finds (Finds-split cpu atomicity true (place_from env address) (whole_span size))
+            λ _. stores_whole_operand (storePiece kind value) Stores-storePiece)
+
+      pub StoresAll-storeLinear : (linear : Bits 64)
+          → width / 8 ≡ size
+          → toNat linear ≡ address
+          → 0 < size
+          → size ≤ 4096
+          → CanFaultAfterStores env is_written now
+          → StoresAll env is_written goal address size
+              (storeLinear cpu atomicity kind (user_access AccessKind.write) linear value)
+              now
+      unfolding storeLinear
+      StoresAll-storeLinear linear has_size is_at not_empty fits_page can_fault = rw has_size (
+          SharedWp-Finds
+            (Finds-linearPieces cpu atomicity true
+              (λ later step. (can_fault.out later step.out.0).can_page) linear is_at permitted
+              not_empty fits_page _)
+            λ _.
+              stores_whole_operand _
+                λ _ span finds. SharedWp-Finds finds λ piece. Stores-storePiece piece span)

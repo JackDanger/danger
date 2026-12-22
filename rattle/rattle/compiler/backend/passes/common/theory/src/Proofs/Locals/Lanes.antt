@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is known of a vector's lanes.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Context use Action, Context, concrete, gives
+from RattleDenotation.Expressions use Locals, read, scalar_value
+from RattleDenotation.Vectors use as_index, lane_of
+from RattleIntegers.Integer use difference, pos
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Rvalue, Ty, constant, int, isize, usize, works_on_lanes
+from RattleLanguage.Target use signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, scalar, simd_of
+from RattleLanguage.Value use Value, Values, aggregate, fits, from_values, to_values, width
+from RattleMirOptimizer.Operands use EachBy, both_empty, both_next
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_constant
+from RattleMirOptimizer.Proofs.Locals.Operands use rvalue_at_most
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_equal, at_most_first, at_most_none, at_most_trans
+from RattleMirOptimizer.Proofs.Locals.Rebuilding use reads_fields
+from RattleMirOptimizer.Proofs.Locals.Simplify use
+    Holds, TrueOf, from_values-to_values, traverse_at, traverse_finds, traverse_length, true_lanes,
+    true_numbers
+from RattleMirOptimizer.Proofs.Locals.Vectors use read_in_lane
+from RattleMirOptimizer.Proofs.Vectors use lane_action
+from RattleMirOptimizer.Propagate use
+    Facts, FoldsInLane, HasIndices, InLane, IsBuilt, IsNumber, Replaced, has_lanes, has_numbers,
+    in_every_lane, in_known_lane, is_whole, small
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+small_fits :
+    (ty : IntTy) (bits : ℕ) → bits < 128 → (bits < 2 ^ width ty) × (fits ty (pos bits) ≡ true)
+small_fits IntTy.u8 bits h =
+    (omega only h, (fits_iff IntTy.u8 (pos bits)).1 (omega only h, omega only h))
+small_fits ty bits h = (omega only h, (fits_iff ty (pos bits)).1 (omega only h, omega only h))
+
+mod _ (context : Context) where
+  small_constant : (ty : Ty) (own : IntTy) (bits : ℕ)
+      → concrete context ty ≡ some (scalar (int own))
+      → bits < 128
+      → bind (scalar_value context ty bits) as_index ≡ some bits
+  small_constant ty own bits is_int is_small =
+      let (inside, is_positive) = small_fits own bits is_small in
+      ap (λ (it : Option Value). bind it as_index) (int_constant context ty own is_int bits inside)
+      ∙ ap (λ it. as_index (Value.int own (cond it (pos bits) (difference bits (2 ^ width own)))))
+          is_positive
+
+  whole_constant : (ty : Ty) (bits : ℕ)
+      → is_whole ty ≡ true
+      → bits < 128
+      → bind (scalar_value context ty bits) as_index ≡ some bits
+  whole_constant (int own) bits _ = small_constant (int own) own bits refl
+  whole_constant usize bits _ =
+      small_constant usize (unsigned_word context.declarations.target) bits refl
+  whole_constant isize bits _ =
+      small_constant isize (signed_word context.declarations.target) bits refl
+  whole_constant _ _ never = absurd (false≢true never)
+
+mod _ (context : Context) (locals : Locals) where
+  read_numbers : {fields : List Operand} {numbers : List ℕ}
+      → EachBy IsNumber fields numbers
+      → (values : List Value) → traverse (read context locals) fields ≡ some values
+      → traverse as_index values ≡ some numbers
+  read_numbers both_empty values found =
+      ap (traverse as_index) (sym (some-injective [] values found))
+  read_numbers (both_next {old = rest} (small ty bits is_whole is_small) others) values found =
+      let (first, has_first, more) = bind_found (scalar_value context ty bits) _ found in
+      let (later, has_later, same) = bind_found (traverse (read context locals) rest) _ more in
+      ap (traverse as_index) (sym (some-injective (first ∷ later) values same))
+      ∙ ap₂
+          (λ (number : Option ℕ) (after : Option (List ℕ)).
+            bind {B = List ℕ} number λ n. bind after λ it. some (n ∷ it))
+          (sym (ap (λ (it : Option Value). bind it as_index) has_first)
+            ∙ whole_constant context ty bits is_whole is_small)
+          (read_numbers others later has_later)
+
+mod _ (context : Context) (locals : Locals) where
+  -- Whatever has the same fields as the local has its numbers.
+  pub built_numbers :
+      {facts : Facts} {x : Local} {variant : ℕ} {fields : List Operand} {numbers : List ℕ}
+      (ty other : Concrete) (own tag : ℕ) (values : Values)
+      → Holds context facts locals
+      → IsBuilt facts x variant fields
+      → EachBy IsNumber fields numbers
+      → locals x ≡ some (aggregate ty own values)
+      → TrueOf context locals (aggregate other tag values) (has_numbers numbers)
+  built_numbers ty other own tag values holds built are_numbers has_value =
+      true_numbers other tag values refl (
+        read_numbers context locals are_numbers (from_values values)
+          (reads_fields context locals (aggregate ty own values) holds has_value built))
+
+  known_lane : {value : Value} {numbers : List ℕ}
+      → TrueOf context locals value (has_numbers numbers)
+      → (count lane : ℕ)
+      → AtMost
+          (bind (lane_of count lane value) as_index)
+          (cond (eqb (length numbers) count) (get_elem? numbers lane) none)
+  known_lane {numbers} (true_numbers ty variant fields same found) count lane =
+      subst (λ it. AtMost (bind (lane_of count lane it) as_index) wanted) same (by_type ty)
+    where
+      wanted : Option ℕ
+      wanted = cond (eqb (length numbers) count) (get_elem? numbers lane) none
+
+      by_test : (test : Bool)
+          → bind (cond test (get_elem? (from_values fields) lane) none) as_index
+            ≡ cond test (get_elem? numbers lane) none
+      by_test true = traverse_at as_index (from_values fields) numbers lane found
+      by_test false = refl
+
+      by_type : (own : Concrete)
+          → AtMost (bind (lane_of count lane (aggregate own variant fields)) as_index) wanted
+      by_type (simd_of (scalar _) _) = at_most_equal (
+          by_test (eqb (length (from_values fields)) count)
+          ∙ ap (λ it. cond (eqb it count) (get_elem? numbers lane) none)
+              (sym (traverse_length as_index (from_values fields) numbers found)))
+      by_type _ = at_most_none
+
+  lane_numbers : {value : Value} {lanes : List Operand} {numbers : List ℕ}
+      → TrueOf context locals value (has_lanes lanes)
+      → EachBy IsNumber lanes numbers
+      → TrueOf context locals value (has_numbers numbers)
+  lane_numbers (true_lanes _ _ values same found) are_numbers =
+      true_numbers _ 0 (to_values values) same (
+        ap (traverse as_index) (from_values-to_values values)
+        ∙ read_numbers context (λ _. none) are_numbers values found)
+
+  pub known_index : {facts : Facts} {x : Local} {numbers : List ℕ}
+      → Holds context facts locals
+      → HasIndices facts x numbers
+      → (count lane : ℕ)
+      → AtMost
+          (bind (bind (locals x) (lane_of count lane)) as_index)
+          (cond (eqb (length numbers) count) (get_elem? numbers lane) none)
+  known_index {x} holds (inl knows) count lane =
+      let (_, has_value, is_true) = holds.each x _ knows in
+      rw has_value (known_lane is_true count lane)
+  known_index {x} holds (inr (_, knows, are_numbers)) count lane =
+      let (_, has_value, is_true) = holds.each x _ knows in
+      rw has_value (known_lane (lane_numbers is_true are_numbers) count lane)
+
+  constant_in_lane : {value : Value} {lanes : List Operand} (count lane : ℕ) (a : Operand)
+      → TrueOf context locals value (has_lanes lanes)
+      → get_elem? lanes lane ≡ some a
+      → AtMost (lane_of count lane value) (read context (λ _. none) a)
+  constant_in_lane {lanes} count lane a (true_lanes _ _ values same found) listed =
+      let (_, is_read, is_there) = traverse_finds _ lanes values lane a found listed in
+      let here = ap (λ it. get_elem? it lane) (from_values-to_values values) ∙ is_there in
+      subst (λ it. AtMost (lane_of count lane it) (read context (λ _. none) a)) same
+        (by_test (eqb (length (from_values (to_values values))) count) (here ∙ sym is_read))
+    where
+      by_test :
+          (test : Bool) {less more : Option Value} → less ≡ more → AtMost (cond test less none) more
+      by_test true same = at_most_equal same
+      by_test false _ = at_most_none
+
+  reads_in_lane : {facts : Facts} {a b : Operand} (count lane : ℕ)
+      → Holds context facts locals
+      → InLane facts lane a b
+      → AtMost (bind (read context locals a) (lane_of count lane)) (read context (λ _. none) b)
+  reads_in_lane count lane _ (in_every_lane ty bits) =
+      at_most_equal (read_in_lane context locals count lane (constant ty bits))
+  reads_in_lane count lane holds (in_known_lane x _ a knows listed) =
+      let (_, has_value, is_true) = holds.each x _ knows in
+      rw has_value (constant_in_lane count lane a is_true listed)
+
+  -- `old` holds what the locals of the old function do.
+  pub folds_in_lane :
+      {facts : Facts} {locals_types : List Ty} {e : Rvalue} {a : Operand} (old : Locals)
+      (count lane : ℕ)
+      → Holds context facts locals
+      → ((b c : Operand)
+          → Replaced locals_types facts b c
+          → AtMost (read context old b) (read context locals c))
+      → FoldsInLane facts lane context locals_types e a
+      → AtMost (lane_action context old e count lane) (bind (read context (λ _. none) a) gives)
+  folds_in_lane {e} old count lane holds reads (_, related, folds) = if_so (works_on_lanes e) (
+      at_most_trans
+        (rvalue_at_most context _ (λ _. none)
+          (λ b c (it, replaced, is_in). rw (← read_in_lane context old count lane b) (
+            at_most_trans (at_most_first (lane_of count lane) (reads b it replaced))
+              (reads_in_lane count lane holds is_in)))
+          related)
+        (record { keeps = folds.always λ _. none }))
+    where
+      if_so : (test : Bool) {less more : Option Action}
+          → AtMost less more
+          → AtMost (cond test less none) more
+      if_so true h = h
+      if_so false _ = at_most_none
+
+pub index_in_lane : (context : Context) (ty own : Ty) (lane : ℕ)
+    → concrete context ty ≡ some (scalar own)
+    → lane < 128
+    → AtMost
+        (elim own as (λ _. Option Action) [
+          | Ty.int it ↦ gives (Value.int it (pos lane))
+          | _ ↦ none
+        ])
+        (bind (scalar_value context ty lane) gives)
+index_in_lane context ty (int own) lane is_int is_small =
+    let (inside, is_positive) = small_fits own lane is_small in
+    at_most_equal (sym (
+      ap (λ (it : Option Value). bind it gives) (int_constant context ty own is_int lane inside)
+      ∙ ap (λ it. gives (Value.int own (cond it (pos lane) (difference lane (2 ^ width own)))))
+          is_positive))
+index_in_lane _ _ _ _ _ _ = at_most_none

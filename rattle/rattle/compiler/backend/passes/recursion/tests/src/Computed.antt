@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pass as a function, which turns every call that a plan lets it.
+
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionId, FunctionRef, Local, Operand, Statement, arm, block, call,
+    loop, otherwise, return, skip, switch, ◌⨾◌
+from RattleRecursion.Moves use Move
+from RattleRecursion.Owed use Join, elsewhere
+from RattleRecursion.Recurred use IsTurned
+from RattleRecursion.Turning use
+    Scope, Turns, TurnsArms, TurnsStatement, after, at_end, at_last_call, at_return, before,
+    calls_in_body, can_join, every_inside, in_arm, in_block, in_cond, in_loop, in_otherwise,
+    in_switch, in_turn, inside, may_stay, outermost, restart, returning, starting, stays
+from native.Bool use ltb
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+pub record Plan : Type 0 where
+  pub join : Option Join
+  pub moves : (arguments : List Operand) → List Move
+
+mod _ (plan : Plan) (id : FunctionId) (f : Function) where
+  abbrev pub or_else : Option Body → Option Body → Option Body
+  or_else (some body) _ = some body
+  or_else none other = other
+
+  abbrev mutual
+    pub turn_body : Scope → Body → Option Body
+    turn_body _ skip = some skip
+    turn_body _ (return source ⨾ _) = some (returning plan.join source)
+    turn_body scope (call destination callee arguments ⨾ rest) =
+        let it = call destination callee arguments in
+        or_else
+          (restart plan.join id f scope destination callee arguments (plan.moves arguments) rest)
+          (bind (turn_body (after plan.join id f scope it) rest)
+            λ others. only_if (may_stay plan.join id f it) (it ⨾ others))
+    turn_body scope (first ⨾ rest) = do
+      it ← turn_statement (before plan.join id f scope rest) first
+      others ← turn_body (after plan.join id f scope first) rest
+      some (it ⨾ others)
+
+    pub turn_statement : Scope → Statement → Option Statement
+    turn_statement scope (Statement.cond test on_true on_false) = do
+      if_true ← turn_body scope on_true
+      if_false ← turn_body scope on_false
+      some (Statement.cond test if_true if_false)
+    turn_statement scope (switch test arms) =
+        bind (turn_arms scope arms) λ it. some (switch test it)
+    turn_statement scope (block body) =
+        bind (turn_body (inside plan.join id f scope scope.next) body) λ it. some (block it)
+    turn_statement scope (loop body) =
+        bind (turn_body (inside plan.join id f scope elsewhere) body) λ it. some (loop it)
+    turn_statement _ it =
+        only_if (may_stay plan.join id f it && every_inside (may_stay plan.join id f) it) it
+
+    pub turn_arms : Scope → Arms → Option Arms
+    turn_arms scope (arm keys body rest) = do
+      it ← turn_body scope body
+      others ← turn_arms scope rest
+      some (arm keys it others)
+    turn_arms scope (otherwise body) = bind (turn_body scope body) λ it. some (otherwise it)
+
+  abbrev pub turned : Option Function
+  turned = bind (turn_body outermost f.body) λ body.
+      only_if (can_join f plan.join && ltb (calls_in_body body) (calls_in_body f.body))
+        (record f { body = starting plan.join (loop body ⨾ skip) })
+
+  in_order : (scope : Scope) (first : Statement) (rest new : Body)
+      → ((it : Statement)
+          → turn_statement (before plan.join id f scope rest) first ≡ some it
+          → TurnsStatement plan.join id f (before plan.join id f scope rest) first it)
+      → ((it : Body)
+          → turn_body (after plan.join id f scope first) rest ≡ some it
+          → Turns plan.join id f (after plan.join id f scope first) rest it)
+      → bind (turn_statement (before plan.join id f scope rest) first) (λ it.
+        bind (turn_body (after plan.join id f scope first) rest) λ others. some (it ⨾ others))
+        ≡ some new
+      → Turns plan.join id f scope (first ⨾ rest) new
+  in_order scope first rest new of_first of_rest found =
+      let (it, p, later) = bind_found _ _ found in
+      let (others, q, same) = bind_found _ _ later in
+      subst (Turns plan.join id f scope (first ⨾ rest)) (some-injective (it ⨾ others) new same)
+        (in_turn (of_first it p) (of_rest others q))
+
+  at_call :
+      (scope : Scope) (destination : Local) (callee : FunctionRef) (arguments : List Operand)
+      (rest new : Body) (restarted : Option Body)
+      → restart plan.join id f scope destination callee arguments (plan.moves arguments) rest
+        ≡ restarted
+      → let it = call destination callee arguments in
+        ((others : Body)
+          → turn_body (after plan.join id f scope it) rest ≡ some others
+          → Turns plan.join id f (after plan.join id f scope it) rest others)
+        → or_else restarted (
+            bind
+              (turn_body (after plan.join id f scope it) rest)
+              λ others. only_if (may_stay plan.join id f it) (it ⨾ others))
+          ≡ some new
+        → Turns plan.join id f scope (it ⨾ rest) new
+  at_call _ destination callee arguments rest new (some _) p _ same =
+      at_last_call destination callee arguments (plan.moves arguments) rest new (p ∙ same)
+  at_call scope destination callee arguments rest new none _ of_rest found =
+      let it = call destination callee arguments in
+      let (others, q, kept) = bind_found _ _ found in
+      let (may, same) = only_if_found (may_stay plan.join id f it) (it ⨾ others) kept in
+      subst (Turns plan.join id f scope (it ⨾ rest)) same
+        (in_turn (stays it λ i. may i && true) (of_rest others q))
+
+  mutual
+    pub turns_of : (scope : Scope) (old new : Body)
+        → turn_body scope old ≡ some new
+        → Turns plan.join id f scope old new
+    turns_of scope skip new same =
+        subst (Turns plan.join id f scope skip) (some-injective skip new same) at_end
+    turns_of scope (return source ⨾ rest) new same =
+        subst (Turns plan.join id f scope (return source ⨾ rest)) (some-injective _ new same)
+          (at_return source rest)
+    turns_of scope (call destination callee arguments ⨾ rest) new found =
+        at_call scope destination callee arguments rest new _ refl
+          (turns_of (after plan.join id f scope (call destination callee arguments)) rest) found
+    turns_of scope (first ⨾ rest) new found =
+        in_order scope first rest new (statement_turns_of (before plan.join id f scope rest) first)
+          (turns_of (after plan.join id f scope first) rest) found
+
+    statement_turns_of : (scope : Scope) (old new : Statement)
+        → turn_statement scope old ≡ some new
+        → TurnsStatement plan.join id f scope old new
+    statement_turns_of scope (Statement.cond test a b) new found =
+        let (a', p, later) = bind_found _ _ found in
+        let (b', q, same) = bind_found _ _ later in
+        subst (TurnsStatement plan.join id f scope (Statement.cond test a b))
+          (some-injective _ new same) (in_cond test (turns_of scope a a' p) (turns_of scope b b' q))
+    statement_turns_of scope (switch test arms) new found =
+        let (it, p, same) = bind_found _ _ found in
+        subst (TurnsStatement plan.join id f scope (switch test arms)) (some-injective _ new same)
+          (in_switch test (arms_turn_of scope arms it p))
+    statement_turns_of scope (block body) new found =
+        let (it, p, same) = bind_found _ _ found in
+        subst (TurnsStatement plan.join id f scope (block body)) (some-injective _ new same)
+          (in_block (turns_of (inside plan.join id f scope scope.next) body it p))
+    statement_turns_of scope (loop body) new found =
+        let (it, p, same) = bind_found _ _ found in
+        subst (TurnsStatement plan.join id f scope (loop body)) (some-injective _ new same)
+          (in_loop (turns_of (inside plan.join id f scope elsewhere) body it p))
+    statement_turns_of scope it new found =
+        let (may, same) =
+          only_if_found (may_stay plan.join id f it && every_inside (may_stay plan.join id f) it) it
+            found in
+        subst (TurnsStatement plan.join id f scope it) same (stays it may)
+
+    arms_turn_of : (scope : Scope) (old new : Arms)
+        → turn_arms scope old ≡ some new
+        → TurnsArms plan.join id f scope old new
+    arms_turn_of scope (arm keys body rest) new found =
+        let (it, p, later) = bind_found _ _ found in
+        let (others, q, same) = bind_found _ _ later in
+        subst (TurnsArms plan.join id f scope (arm keys body rest)) (some-injective _ new same)
+          (in_arm keys (turns_of scope body it p) (arms_turn_of scope rest others q))
+    arms_turn_of scope (otherwise body) new found =
+        let (it, p, same) = bind_found _ _ found in
+        subst (TurnsArms plan.join id f scope (otherwise body)) (some-injective _ new same)
+          (in_otherwise (turns_of scope body it p))
+
+  pub is_turned : (new : Function) → turned ≡ some new → IsTurned id f new
+  is_turned new found =
+      let (round, p, later) = bind_found _ _ found in
+      let fewer = ltb (calls_in_body round) (calls_in_body f.body) in
+      let (tests, same) = only_if_found (can_join f plan.join && fewer) _ later in
+      let (joins, _) = both (can_join f plan.join) fewer tests in
+      record {
+        join = plan.join;
+        round = round;
+        turns = turns_of outermost f.body round p;
+        joins = joins;
+        is_loop = same;
+      }
+    where
+      both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+      both a b p = grind_qf

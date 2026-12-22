@@ -1,0 +1,96 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The thread between two instructions.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleLemmas.Memory use can_read
+from RattleX86Execution.Environment use to_physical
+from RattleX86Process.Memory use AllPrefetched
+from RattleX86Thread.Setup use IsUsed, Outside, Process, Setup, Trace, linux
+from X86.Base.Address use Bytes-loc, Contents, PAddr
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Init use [], false, none, some, true, ◌#◌, ◌∈◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from X86.Isa use x86Isa
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, BufferEntry, BufferEntry-bytes, Memory, eqAgent
+use X86.State.Mxcsr
+from X86.State.Regs use UserRegs
+use X86.State.Segment
+from X86.State.Segment use CodeSize
+from X86.State.Translation use AccessKind
+from X86User.Linux.Interface use ExitStatus
+from X86User.Machine.Entry use nullDataSegments
+from X86User.Machine.Modelled use Closed-Modelled
+from X86User.Machine.Properties use Run, Run-Fair
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Machine.UserMachine use Thread, Threads-get
+
+-- ## Memory
+
+abbrev pub view : Memory ℕ → Contents
+view memory = Memory.view memory (Agent.processor 0)
+
+-- Only the thread has buffered stores. They miss its code, so what was prefetched is right.
+pub record IsPrivate (setup : Setup) (memory : Memory ℕ) : Type 0 where
+  pub others_drained :
+      (agent : Agent ℕ) → agent ≢ Agent.processor 0 → Memory.drained memory agent ≡ true
+  pub stores_data : (entry : BufferEntry)
+      → entry ∈ Table.get memory.buffer (Agent.processor 0)
+      → (place : PAddr) → place ∈ Bytes-loc (BufferEntry-bytes entry)
+      → IsUsed setup AccessKind.write place
+  pub copies_are_right :
+      AllPrefetched
+        (λ byte. IsUsed setup AccessKind.execute byte.0 → byte.1 ≡ Table.get (view memory) byte.0)
+        memory.prefetched
+
+-- Physical memory has these bytes at the program's addresses.
+abbrev pub Shows : Setup → Contents → (bytes : ℕ → ℕ) → Type 0
+Shows setup memory bytes =
+    (address : ℕ)
+    → can_read (setup.permissions address) ≡ true
+    → Bits.toNat (Table.get memory (to_physical setup.frame_of address)) ≡ bytes address
+
+-- ## The thread
+
+-- Settings that a program starts with, and keeps.
+pub record IsPlain (user : UserRegs) : Type 0 where
+  pub is_64_bit : Segment.codeSize user.cs ≡ CodeSize.code64
+  pub null_segments : nullDataSegments user ≡ true
+  pub copies_forward : user.flags.df ≡ false
+  pub no_single_step : user.systemFlags.tf ≡ false
+  pub no_alignment_check : user.systemFlags.ac ≡ false
+  pub no_protection_key : Bits.slice user.pkru 0 2 ≡ 0 # 2
+  pub has_default_floats : record user.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
+
+pub record IsAlone (setup : Setup) (process : Process) : Type 0 where
+  pub is_running : process.status ≡ none
+  pub no_others : (thread : ℕ) → thread ≢ 0 → Threads-get process.threads thread ≡ Thread.absent
+  pub memory : IsPrivate setup process.mem
+
+-- The thread is about to run an instruction, with these registers and these bytes in memory.
+pub record IsReady (setup : Setup) (process : Process) (user : UserRegs) (bytes : ℕ → ℕ)
+    : Type 0 where
+  pub is_alone : IsAlone setup process
+  pub kernel : process.kernel ≡ setup.kernel
+  pub thread : Threads-get process.threads 0 ≡ Thread.ready user
+  pub is_plain : IsPlain user
+  pub shows : Shows setup (view process.mem) bytes
+
+abbrev pub HasEnded : (Ends : Trace → ExitStatus → Type 0) → Process → Type 0
+HasEnded Ends process =
+    (process.threads ≡ [])
+    × (status : ExitStatus) × (process.status ≡ some status)
+    × Ends process.trace status
+
+-- ## Runs
+
+-- Every fair run gets to the goal. Until a run does, it neither exits nor leaves the model.
+abbrev pub Reaches : UserConfig → Outside → Process → (Goal : Process → Type 0) → Type 0
+Reaches config world start Goal =
+    (run : Run x86Isa config linux world start)
+    → (Run-Fair run → (t : ℕ) × Goal (run.state t))
+      × ((t : ℕ)
+          → ((u : ℕ) × (u ≤ t) × Goal (run.state u))
+            ⊎ (((run.state t).status ≡ none) × Closed-Modelled linux world (run.state t)))

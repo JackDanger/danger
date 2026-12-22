@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A rule for each of the model's basic actions. `Wp-f` is the rule for its `f`.
+--
+-- A rule's last premise is what is left to prove, so a proof reads in the order that the
+-- instruction runs.
+
+from Prim.Native.Nat use ℕ
+from RattleX86Execution.Environment use
+    CanEnter, CanFault, CanFaultAfterStores, Environment, ForAnyFlags, IsPaging, Post, Wp,
+    context_of, with_AtFault
+from RattleX86Execution.Proofs.Trees use
+    TreeWp-anyUpTo, TreeWp-attempt, TreeWp-bind, TreeWp-raise, TreeWp-request, TreeWp-ret,
+    TreeWp_weaken, TreeWp_weaken_both
+from RattleX86Execution.Proofs.Yields use Yields-when_false
+from RattleX86Execution.Trees use Allows, IsAnswer, TreeWp, memory_after
+from RattleX86Execution.User use Yields, with_flags, with_gpr
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.ChipResult use ChipResult
+from X86.Config.Choice use Choice
+from X86.Config.Config use CpuModel
+from X86.Config.Quirk use Quirk, liftedBy
+from X86.Init use
+    Bool, List, Option, [], false, inl, inr, none, refl, some, true, if◌then◌else◌, ◌∷◌, ◌≡◌, ◌⊎◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use ExecUnit
+from X86.Machine.Memory use Fence
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+use X86.Sem.Access
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Control use Flag, Flags, Flags-set
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Gpr, Regs
+
+pub CanFault_of_stores : {env : Environment} {is_written : ℕ → Bool} {memory : Contents}
+    → CanFaultAfterStores env is_written memory
+    → CanFault env memory
+CanFault_of_stores {memory} after_any = after_any.out memory (record { out = λ _ _ _. refl })
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} where
+  -- ## Sequencing
+
+  mod _ {A : Type 0} {Then : Post A} where
+    pub Wp_weaken : {action : Sem A} {Old : Post A}
+        → Wp env action regs memory Old
+        → ((result : A) (after : Regs) (last : Contents)
+            → Old result after last
+            → Then result after last)
+        → Wp env action regs memory Then
+    Wp_weaken holds implies = record { out = TreeWp_weaken holds.out λ it. implies it.0 it.1 }
+
+    pub Wp_of_same_tree : {action other : Sem A}
+        → action (context_of env) regs ≡ other (context_of env) regs
+        → Wp env other regs memory Then
+        → Wp env action regs memory Then
+    Wp_of_same_tree same holds = record { out = rw same holds.out }
+
+    pub Wp-Yields : {action : Sem A} {result : A}
+        → Yields (context_of env) regs action result
+        → Then result regs memory
+        → Wp env action regs memory Then
+    Wp-Yields yields rest = record { out = rw yields.out (TreeWp-ret rest) }
+
+    pub Wp-pure : (result : A) → Then result regs memory → Wp env (Sem.pure result) regs memory Then
+    unfolding Sem.pure
+    Wp-pure _ rest = record { out = TreeWp-ret rest }
+
+    pub Wp-bind : {B : Type 0} {first : Sem B} {second : B → Sem A}
+        → Wp env first regs memory (λ result after last. Wp env (second result) after last Then)
+        → Wp env (◌>>=◌ first second) regs memory Then
+    unfolding ◌>>=◌
+    Wp-bind holds = record { out = TreeWp-bind (TreeWp_weaken holds.out λ _ _ rest. rest.out) }
+
+    pub Wp-if : (test : Bool) {yes no : Sem A}
+        → (test ≡ true → Wp env yes regs memory Then)
+        → (test ≡ false → Wp env no regs memory Then)
+        → Wp env (if test then yes else no) regs memory Then
+    Wp-if true on_true _ = on_true refl
+    Wp-if false _ on_false = on_false refl
+
+    pub Wp-lift : {tree : Prog A}
+        → TreeWp env.space
+            (λ fault last. IsPaging env last fault)
+            tree memory
+            (λ result. Then result regs)
+        → Wp env (Sem.lift tree) regs memory Then
+    unfolding Sem.lift
+    Wp-lift holds = record { out = TreeWp-bind (TreeWp_weaken holds λ _ _ rest. TreeWp-ret rest) }
+
+    pub Wp-raise :
+        {fault : Exception} → IsPaging env memory fault → Wp env (Sem.raise fault) regs memory Then
+    unfolding Sem.raise
+    Wp-raise is_paging = Wp-lift (TreeWp-raise is_paging)
+
+  -- ## Reading the state
+
+  mod _ where
+    unfolding Sem.regs Sem.cpu Sem.startRegs Sem.detach Registers.gpr
+
+    pub Wp-regs : {Then : Post Regs} → Then regs regs memory → Wp env Sem.regs regs memory Then
+    Wp-regs = Wp-Yields (record { out = refl })
+
+    pub Wp-startRegs :
+        {Then : Post Regs} → Then env.start regs memory → Wp env Sem.startRegs regs memory Then
+    Wp-startRegs = Wp-Yields (record { out = refl })
+
+    pub Wp-cpu : {Then : Post CpuModel} → Then env.cpu regs memory → Wp env Sem.cpu regs memory Then
+    Wp-cpu = Wp-Yields (record { out = refl })
+
+    pub Wp-detach : {A : Type 0} (action : Sem A) {Then : Post (Prog A)}
+        → Then (Prog.bind (action (context_of env) regs) λ it. Prog.ret it.0) regs memory
+        → Wp env (Sem.detach action) regs memory Then
+    Wp-detach _ = Wp-Yields (record { out = refl })
+
+    pub Wp-gpr : (register : Gpr) {Then : Post (Bits 64)}
+        → Then (Table.get regs.gpr register) regs memory
+        → Wp env (Registers.gpr register) regs memory Then
+    Wp-gpr _ rest = Wp-bind (Wp-regs (Wp-pure _ rest))
+
+  -- ## Asking the machine
+
+  pub Wp-ask : (request : Req) {Then : Post (Req-Ans request)}
+      → Allows env.space request
+      → ((answer : Req-Ans request)
+          → IsAnswer env.space memory request answer
+          → Then answer regs (memory_after request memory))
+      → Wp env (Sem.ask request) regs memory Then
+  unfolding Sem.ask
+  Wp-ask request allowed rest = Wp-lift (TreeWp-request request allowed rest)
+
+  mod _ {Then : Post Bool} where
+    pub Wp-anyBool :
+        ((answer : Bool) → Then answer regs memory) → Wp env Sem.anyBool regs memory Then
+    unfolding Sem.anyBool Prog.anyBool
+    Wp-anyBool rest = Wp-lift (TreeWp-bind (TreeWp-anyUpTo 1 λ _ _. TreeWp-ret (rest _)))
+
+    pub Wp-shows : (choice : Choice)
+        → ((answer : Bool) → Then answer regs memory)
+        → Wp env (Sem.shows choice) regs memory Then
+    unfolding Sem.shows Sem.ask Prog.shows
+    Wp-shows choice rest = Wp-ask (Req.choice choice) tt λ answer _. rest answer
+
+  mod _ {Then : Post Bool} where
+    pub Wp-usually : (choice : Choice) (usual : Bool)
+        → ((answer : Bool) → Then answer regs memory)
+        → Wp env (Sem.usually choice usual) regs memory Then
+    unfolding Sem.usually
+    Wp-usually choice _ rest = Wp-bind (Wp-shows choice λ _. Wp-pure _ (rest _))
+
+    pub Wp-quirk : (quirk : Quirk)
+        → ((answer : Bool) → Then answer regs memory)
+        → Wp env (Sem.quirk quirk) regs memory Then
+    unfolding Sem.quirk
+    Wp-quirk quirk rest = by_lifting (liftedBy quirk) refl
+      where
+        by_lifting : (choice : Option Choice)
+            → liftedBy quirk ≡ choice
+            → Wp env (Sem.quirk quirk) regs memory Then
+        by_lifting none found = rw found (Wp-bind (Wp-cpu (Wp-pure _ (rest _))))
+        by_lifting (some choice) found = rw found (Wp-bind (Wp-cpu (Wp-usually choice _ rest)))
+
+-- ## Actions with no result
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} {Then : Post Unit} where
+  pub Wp-void : {A : Type 0} {action : Sem A}
+      → Wp env action regs memory (λ _. Then tt)
+      → Wp env (Sem.void action) regs memory Then
+  unfolding Sem.void
+  Wp-void holds = Wp-bind (Wp_weaken holds λ _ _ _. Wp-pure tt)
+
+  pub Wp-when : (test : Bool) {action : Sem Unit}
+      → (test ≡ true → Wp env action regs memory Then)
+      → (test ≡ false → Then tt regs memory)
+      → Wp env (Sem.when test action) regs memory Then
+  unfolding Sem.when
+  Wp-when test runs skips = Wp-if test runs λ fails. Wp-pure tt (skips fails)
+
+  pub Wp-when_false : {test : Bool} (action : Sem Unit)
+      → test ≡ false
+      → Then tt regs memory
+      → Wp env (Sem.when test action) regs memory Then
+  Wp-when_false action fails = Wp-Yields (Yields-when_false fails action)
+
+  pub Wp-raiseIf : {test : Bool} (fault : Exception)
+      → test ≡ false
+      → Then tt regs memory
+      → Wp env (Sem.raiseIf test fault) regs memory Then
+  unfolding Sem.raiseIf
+  Wp-raiseIf fault = Wp-when_false (Sem.raise fault)
+
+  mod _ {action : Sem Unit} (runs : Wp env action regs memory Then)
+      (skips : Then tt regs memory) where
+    unfolding Sem.maybe Sem.whenShown Sem.unlessShown
+
+    pub Wp-when_either : (test : Bool) → Wp env (Sem.when test action) regs memory Then
+    Wp-when_either test = Wp-when test (λ _. runs) λ _. skips
+
+    pub Wp-maybe : Wp env (Sem.maybe action) regs memory Then
+    Wp-maybe = Wp-bind (Wp-anyBool Wp-when_either)
+
+    pub Wp-whenShown : (choice : Choice) → Wp env (Sem.whenShown choice action) regs memory Then
+    Wp-whenShown choice = Wp-bind (Wp-shows choice Wp-when_either)
+
+    pub Wp-unlessShown : (choice : Choice) → Wp env (Sem.unlessShown choice action) regs memory Then
+    Wp-unlessShown choice = Wp-bind (Wp-shows choice λ _. Wp-when_either _)
+
+  pub Wp-fence :
+      (fence : Fence) → Then tt regs memory → Wp env (Access.fence fence) regs memory Then
+  unfolding Access.fence
+  Wp-fence fence rest = Wp-ask (Req.fence fence) tt λ _ _. rest
+
+  -- ## Changing registers
+
+  pub Wp-modifyRegs : (change : Regs → Regs)
+      → Then tt (change regs) memory
+      → Wp env (Sem.modifyRegs change) regs memory Then
+  unfolding Sem.modifyRegs
+  Wp-modifyRegs _ rest = record { out = TreeWp-ret rest }
+
+  pub Wp-persist : (change : Regs → Regs)
+      → env.space.IsHarmless change
+      → Then tt (change regs) memory
+      → Wp env (Sem.persist change) regs memory Then
+  unfolding Sem.persist
+  Wp-persist change is_harmless rest =
+      Wp-bind (Wp-ask (Req.persist change) is_harmless λ _ _. Wp-modifyRegs change rest)
+
+  pub Wp-setGpr : (register : Gpr) (value : Bits 64)
+      → Then tt (with_gpr regs register value) memory
+      → Wp env (Registers.setGpr register value) regs memory Then
+  unfolding Registers.setGpr
+  Wp-setGpr register value = Wp-modifyRegs λ it. with_gpr it register value
+
+  pub Wp-setFlags : (change : Flags → Flags)
+      → Then tt (with_flags regs (change regs.flags)) memory
+      → Wp env (Registers.setFlags change) regs memory Then
+  unfolding Registers.setFlags
+  Wp-setFlags change = Wp-modifyRegs λ it. with_flags it (change it.flags)
+
+  pub Wp-setFlag : (flag : Flag) (value : Bool)
+      → Then tt (with_flags regs (Flags-set regs.flags value flag)) memory
+      → Wp env (Registers.setFlag flag value) regs memory Then
+  unfolding Registers.setFlag
+  Wp-setFlag flag value = Wp-setFlags λ flags. Flags-set flags value flag
+
+-- The action gives the flag some value.
+abbrev Clobbers : Environment → Sem Unit → Flag → Type 1
+Clobbers env action flag =
+    (regs : Regs) (memory : Contents) (Then : Post Unit)
+    → ForAnyFlags [ flag ] regs (λ after. Then tt after memory)
+    → Wp env action regs memory Then
+
+mod _ {env : Environment} {memory : Contents} {Then : Post Unit} where
+  Wp-forM_of_Clobbers : {action : Flag → Sem Unit} (flags : List Flag) {regs : Regs}
+      → ForAnyFlags flags regs (λ after. Then tt after memory)
+      → ((flag : Flag) → Clobbers env (action flag) flag)
+      → Wp env (Sem.forM action flags) regs memory Then
+  unfolding Sem.forM
+  Wp-forM_of_Clobbers [] rest _ = Wp-pure tt rest
+  Wp-forM_of_Clobbers (flag ∷ others) rest clobbers =
+      Wp-bind (clobbers flag _ _ _ λ value. Wp-forM_of_Clobbers others (rest value) clobbers)
+
+  pub Wp-undefine :
+      (result : ChipResult) {n : ℕ} (operands : List (Bits n)) (flags : List Flag) {regs : Regs}
+      → ForAnyFlags flags regs (λ after. Then tt after memory)
+      → Wp env (Registers.undefine result operands flags) regs memory Then
+  unfolding Registers.undefine
+  Wp-undefine _ _ flags rest = Wp-bind (
+      Wp-shows _ (elim [
+        | true ↦
+            Wp-forM_of_Clobbers flags rest
+              λ flag _ _ _ any. Wp-bind (Wp-anyBool λ value. Wp-setFlag flag value (any value))
+        | false ↦ Wp-bind (Wp-startRegs (Wp-bind (Wp-cpu
+              (Wp-forM_of_Clobbers flags rest λ flag _ _ _ any. Wp-setFlag flag _ (any _)))))
+      ]))
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} where
+  pub CanEnter-general : CanEnter env regs memory ExecUnit.general
+  unfolding ExecUnit.enter
+  CanEnter-general _ = Wp-pure tt
+
+  -- ## Catching a fault
+  -- The inner action runs with its own `AtFault`.
+
+  mod _ {A : Type 0} {action : Sem A} (AtFault : Contents → Type 0) where
+    pub Wp-attempt : {Then : Post (Exception ⊎ A)}
+        → Wp (with_AtFault env AtFault) action regs memory (λ result _. Then (inr result) regs)
+        → ((fault : Exception) (last : Contents)
+            → IsPaging (with_AtFault env AtFault) last fault
+            → Then (inl fault) regs last)
+        → Wp env (Sem.attempt action) regs memory Then
+    unfolding Sem.attempt
+    Wp-attempt returns faults = Wp-bind (
+        Wp-detach action (
+          Wp-lift (
+            TreeWp-attempt _
+              (TreeWp-bind (TreeWp_weaken_both returns.out faults λ _ _ rest. TreeWp-ret rest)))))
+
+-- The handler starts from the old registers.
+pub Wp-onFault :
+    {env : Environment} {regs : Regs} {memory : Contents} {A : Type 0} {action : Sem A}
+    (AtFault : Contents → Type 0) (handler : Exception → Sem A) {Then : Post A}
+    → Wp (with_AtFault env AtFault) action regs memory Then
+    → ((fault : Exception) (last : Contents)
+        → IsPaging (with_AtFault env AtFault) last fault
+        → Wp env (handler fault) regs last Then)
+    → Wp env (Sem.onFault action handler) regs memory Then
+unfolding Sem.onFault
+Wp-onFault AtFault _ returns faults = Wp-bind (
+    Wp-attempt AtFault
+      (Wp-bind (
+        Wp_weaken returns λ result _ _ rest.
+          Wp-bind (Wp-regs (Wp-pure _ (Wp-bind (Wp-modifyRegs _ (Wp-pure result rest)))))))
+      faults)

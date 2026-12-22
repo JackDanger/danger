@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `labels.rt` writes. `lemmas/Cutting.antt` says how that runs.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.mir.specs.Walks use all_in_body
+from Rattle.resume.specs.Pieces use Pending, added, jump, nested, placed, with_plain
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Statement, abort, arm, block, copy, label, loop, otherwise, skip,
+    switch, user_abort, ◌⨾◌
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub record State : Type 0 where
+  pub pieces : List Body
+  -- Each label's number and piece, in order.
+  pub labels : List (ℕ × ℕ)
+
+-- How some code starts, once it has been cut.
+pub record Cut : Type 0 where
+  pub state : State
+  pub code : Pending
+  pub arms : List (List ℕ × Pending)
+
+abbrev pub starting : State → Pending → Cut
+starting state code = record { state = state; code = code; arms = [] }
+
+abbrev pub after_plain : Body → (exits : List ℕ) (next : Pending) → State → Cut
+after_plain plain exits next it = starting it (with_plain it.pieces plain exits next)
+
+-- With a piece that starts as it does.
+abbrev pub settled : Cut → State × ℕ
+settled it = let new = added it.state.pieces it.code in (record it.state { pieces = new.0 }, new.1)
+
+abbrev pub is_label : Statement → Bool
+is_label (label _) = true
+is_label _ = false
+
+abbrev pub has_label : Statement → Bool
+has_label it = any is_label (all_in_body (it ⨾ skip) [])
+
+mod _ (pieces : List Body) where
+  abbrev pub branch : Operand → (on_true on_false : Pending) → Pending
+  branch test on_true on_false =
+      (Statement.cond test (placed pieces on_true) (placed pieces on_false) ⨾ skip, length pieces)
+
+  abbrev pub placed_arms : List (List ℕ × Pending) → (last : Body) → Arms
+  placed_arms [] last = otherwise last
+  placed_arms (first ∷ later) last = arm first.0 (placed pieces first.1) (placed_arms later last)
+
+  abbrev pub switched : Operand → List (List ℕ × Pending) → (last : Pending) → Pending
+  switched test arms last =
+      (switch test (placed_arms arms (placed pieces last)) ⨾ skip, length pieces)
+
+  abbrev pub to_labels : List (ℕ × ℕ) → Arms
+  to_labels [] = otherwise (abort user_abort ⨾ skip)
+  to_labels (first ∷ later) = arm [ first.0 ] (placed pieces (jump first.1)) (to_labels later)
+
+  abbrev pub on_tag : Local → List (ℕ × ℕ) → Body
+  on_tag tag labels = switch (copy tag) (to_labels labels) ⨾ skip
+
+abbrev pub branching : Operand → (on_true : Cut) (on_false : Pending) → Cut
+branching test it on_false = starting it.state (branch it.state.pieces test it.code on_false)
+
+abbrev pub switching : Operand → Cut → Cut
+switching test it = starting it.state (switched it.state.pieces test it.arms it.code)
+
+abbrev pub with_arm :
+    (keys : List ℕ) → Cut → (last : Pending) (later : List (List ℕ × Pending)) → Cut
+with_arm keys it last later = record {
+  state = it.state;
+  code = last;
+  arms = (keys, it.code) ∷ later;
+}
+
+abbrev mutual
+  -- `plain` comes before the body, and has no label.
+  pub cut : (plain : Body) → Body → (exits : List ℕ) (next : ℕ) → State → Cut
+  cut plain skip exits next old = after_plain plain exits (jump next) old
+  cut plain (first ⨾ rest) exits next old =
+      let later = settled (cut skip rest exits next old) in
+      let own = cut_statement first exits later.1 later.0 in
+      cond (has_label first) (after_plain plain exits own.code own.state)
+        (cut (append plain (first ⨾ skip)) rest exits next old)
+
+  pub cut_statement : Statement → (exits : List ℕ) (next : ℕ) → State → Cut
+  cut_statement (label n) _ next old =
+      starting (record old { labels = (n, next) ∷ old.labels }) (jump next)
+  cut_statement (block body) exits next old =
+      let it = cut skip body (next ∷ exits) next old in starting it.state it.code
+  cut_statement (loop body) exits next old =
+      let top = settled (after_plain (loop body ⨾ skip) exits (jump next) old) in
+      starting (cut skip body (top.1 ∷ exits) top.1 top.0).state (jump top.1)
+  cut_statement (Statement.cond test on_true on_false) exits next old =
+      let later = cut skip on_false exits next old in
+      branching test (cut skip on_true exits next later.state) later.code
+  cut_statement (switch test arms) exits next old = switching test (cut_arms arms exits next old)
+  cut_statement other exits next old = after_plain (other ⨾ skip) exits (jump next) old
+
+  pub cut_arms : Arms → (exits : List ℕ) (next : ℕ) → State → Cut
+  cut_arms (otherwise body) exits next old = cut skip body exits next old
+  cut_arms (arm keys body rest) exits next old =
+      let later = cut_arms rest exits next old in
+      with_arm keys (cut skip body exits next later.state) later.code later.arms
+
+abbrev pub AreBelow : (count : ℕ) → List (ℕ × ℕ) → Type 0
+AreBelow _ [] = Unit
+AreBelow count (first ∷ later) = (first.0 < count) × AreBelow count later
+
+abbrev pub Dispatches : (tag : Local) (count : ℕ) (written code : Body) → Type 0
+Dispatches tag count written code =
+    let it = (cut skip written [] 0 (record { pieces = []; labels = [] })).state in
+    AreBelow count it.labels × (code ≡ nested (on_tag it.pieces tag it.labels) it.pieces)

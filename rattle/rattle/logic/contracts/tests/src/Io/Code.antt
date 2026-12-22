@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An echo server, in MIR. It has a library crate, a foreign event loop and a thread that logs.
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Syntax use
+    Function, Intrinsic, Operand, Statement, abort, add, addr, binary, bool, c_function_pointer,
+    call, cast, constant, copy, deref, eq, function, function_pointer, ge, gt, indirect_c, int,
+    intrinsic, isize, loop, lt, non_null, operand, raw_pointer, return, skip, spawn, store, strict,
+    sub, u32, u64, u8, unit, user_abort, usize, with_addr, with_storage, ◌⨾◌
+from RattleMachineTests.Build use fn, word, ◌≔◌
+from std.List use [], ◌∷◌
+
+abbrev pub main_id : ℕ
+main_id = 0
+
+abbrev pub write_all_id : ℕ
+write_all_id = 1
+
+-- It has no MIR.
+--     extern fn run_loop(callback: extern "C" fn());
+abbrev pub run_loop_id : ℕ
+run_loop_id = 2
+
+abbrev pub echo_once_id : ℕ
+echo_once_id = 3
+
+abbrev pub logger_id : ℕ
+logger_id = 4
+
+abbrev nothing : Operand
+nothing = constant unit 0
+
+--     unsafe fn write_all(file: u32, start: *const u8, size: usize) {
+--         let mut sent = 0;
+--         while sent < size {
+--             let count = sys::write(file, start.add(sent), size - sent);
+--             if count >= 0 { sent += count as usize }
+--         }
+--     }
+abbrev pub write_all : Function
+write_all =
+    fn [ int u32, raw_pointer, usize ] unit [ usize, bool, usize, raw_pointer, usize, isize ]
+      λ file start size sent test address rest left count.
+        let advance =
+          left ≔ cast isize usize (copy count)
+          ⨾ sent ≔ binary (add strict) usize (copy sent) (copy left)
+          ⨾ skip in
+        sent ≔ operand (word 0)
+        ⨾ loop (
+            test ≔ binary lt usize (copy sent) (copy size)
+            ⨾ Statement.cond (copy test) skip (return nothing ⨾ skip)
+            ⨾ address ≔ intrinsic addr [ copy start ]
+            ⨾ address ≔ binary (add strict) usize (copy address) (copy sent)
+            ⨾ rest ≔ intrinsic with_addr [ copy start, copy address ]
+            ⨾ left ≔ binary (sub strict) usize (copy size) (copy sent)
+            ⨾ count ≔ intrinsic (Intrinsic.system_call "write") [ copy file, copy rest, copy left ]
+            ⨾ test ≔ binary ge isize (copy count) (constant isize 0)
+            ⨾ Statement.cond (copy test) advance skip
+            ⨾ skip)
+        ⨾ skip
+
+--     extern "C" fn echo_once() {
+--         let mut buffer = MaybeUninit::<u64>::uninit();
+--         let count = sys::read(0, buffer.as_mut_ptr().cast(), 8);
+--         if count == 0 { exit(0) }
+--         if count > 0 { write_all(1, buffer.as_ptr().cast(), count as usize) }
+--     }
+abbrev pub echo_once : Function
+echo_once = fn [] unit [ raw_pointer, isize, bool, usize, unit ] λ buffer count test size result.
+    let leave =
+      count ≔ intrinsic (Intrinsic.system_call "exit_group") [ constant (int u8) 0 ] ⨾ skip in
+    let answer =
+      size ≔ cast isize usize (copy count)
+      ⨾ call result (function write_all_id []) [ constant (int u32) 1, copy buffer, copy size ]
+      ⨾ skip in
+    with_storage buffer (int u64) (
+      count ≔ intrinsic (Intrinsic.system_call "read") [ constant (int u32) 0, copy buffer, word 8 ]
+      ⨾ test ≔ binary eq isize (copy count) (constant isize 0)
+      ⨾ Statement.cond (copy test) leave skip
+      ⨾ test ≔ binary gt isize (copy count) (constant isize 0)
+      ⨾ Statement.cond (copy test) answer skip
+      ⨾ skip)
+    ⨾ return nothing
+    ⨾ skip
+
+--     fn logger(_: *const ()) { let dot = b'.'; loop { sys::write(file, &dot, 1); } }
+abbrev pub logger_to : (file : ℕ) → Function
+logger_to file = fn [ raw_pointer ] unit [ raw_pointer, isize ] λ _ dot count.
+    with_storage dot (int u8) (
+      store (deref (copy dot) (int u8)) (constant (int u8) 46)
+      ⨾ loop (
+          count ≔ intrinsic (Intrinsic.system_call "write")
+              [ constant (int u32) file, copy dot, word 1 ]
+          ⨾ skip)
+      ⨾ skip)
+    ⨾ skip
+
+--     fn main() { sys::spawn(logger, ptr::null()); run_loop(echo_once); abort() }
+abbrev pub server_main : Function
+server_main = fn [] (int u8) [ non_null, bool, unit ] λ entry started result.
+    entry ≔ function_pointer (function logger_id [])
+    ⨾ started ≔ intrinsic spawn [ copy entry, constant raw_pointer 0, constant (int u64) 0 ]
+    ⨾ entry ≔ c_function_pointer echo_once_id
+    ⨾ call result (function run_loop_id []) [ copy entry ]
+    ⨾ abort user_abort
+    ⨾ skip
+
+-- The event loop in MIR, since the tests can't run foreign code.
+--     fn run_loop(callback: extern "C" fn()) { loop { callback() } }
+abbrev pub native_loop : Function
+native_loop =
+    fn [ non_null ] unit [ unit ]
+      λ callback result. loop (call result (indirect_c (copy callback)) [] ⨾ skip) ⨾ skip
+
+-- A twin.
+--     fn main() { sys::write(file, &b'?', 1); abort() }
+abbrev pub aborts_after_writing : (file : ℕ) → Function
+aborts_after_writing file = fn [] (int u8) [ raw_pointer, isize ] λ wrong count.
+    with_storage wrong (int u8) (
+      store (deref (copy wrong) (int u8)) (constant (int u8) 63)
+      ⨾ count ≔ intrinsic (Intrinsic.system_call "write")
+          [ constant (int u32) file, copy wrong, word 1 ]
+      ⨾ abort user_abort
+      ⨾ skip)
+    ⨾ skip
+
+abbrev pub writes_and_aborts : Function
+writes_and_aborts = aborts_after_writing 1

@@ -1,0 +1,85 @@
+name: Publish Homebrew formula
+on:
+  workflow_run:
+    workflows: ["Publish native Danger"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Test the latest stable release without updating the tap
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  formula:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Render from the latest published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --json tagName -q .tagName)
+          gh release download "$tag" --pattern SHA256SUMS
+          python3 scripts/homebrew-formula.py "$tag" SHA256SUMS > danger.rb
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Exercise the unqualified install in a temporary runner tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          brew tap-new jackdanger/tap
+          cp danger.rb "$(brew --repository jackdanger/tap)/Formula/danger.rb"
+          brew trust --formula jackdanger/tap/danger
+          brew audit --strict --formula jackdanger/tap/danger
+          brew install danger
+          brew test jackdanger/tap/danger
+          brew linkage --test jackdanger/tap/danger
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: danger.rb
+          if-no-files-found: error
+      - name: Discard stale runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh release view --json tagName -q .tagName)" = "$TAG"
+      - name: Update only Formula/danger.rb
+        env:
+          GH_TOKEN: ${{ secrets.FORMULA_PR_TOKEN }}
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          set -euo pipefail
+          repo=repos/JackDanger/homebrew-tap
+          gh api "$repo" --jq '.permissions.push' | grep -qx true
+          path="$repo/contents/Formula/danger.rb"
+          sha=$(gh api "$repo/contents/Formula" --jq '.[] | select(.name == "danger.rb") | .sha')
+          if [[ "$sha" == "$(git hash-object danger.rb)" || "$PREVIEW" == true ]]; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          update=(-f branch=main)
+          if [[ -n "$sha" ]]; then update+=(-f "sha=$sha"); fi
+          trap 'echo "::error::Check FORMULA_PR_TOKEN has Contents write access to JackDanger/homebrew-tap. Granting access only to JackDanger/danger cannot update this formula."' ERR
+          gh api --method PUT "$path" -f "message=danger ${TAG#v}" \
+            -f "content=$(base64 < danger.rb | tr -d '\n')" "${update[@]}" --jq .commit.html_url

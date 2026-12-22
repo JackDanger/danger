@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of propagation is given and does.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.mir.specs.Bodies use Body as Packed, body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.mir_optimizer.specs.Propagating.Facts use History
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use room, seen, types_of
+from Rattle.mir_optimizer.specs.Propagating.Propagation use
+    AddsAmong, AreAmong, ArmsDone, Assumes, Foresees, Forgets, IsReady, KeepsScope, NotesOf,
+    Records, State, StaysReady, Steps, arms_left, facts_at, is_cond, state
+from Rattle.mir_optimizer.specs.Terms use KeepsItems, Known
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Propagating use Holding, IsClosed
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use IsTyped, StaysTyped
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsScoped, Lists, below
+from Rattle.mir_optimizer.specs.Traversal.Taming use IsTame, StaysTame
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsBranchOf, Wrote, first_arm, other_arms
+from Rattle.mir_optimizer.specs.Traversal.Writing use arm_bodies, text, texts
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateBodiesArms use Arms
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateBodiesClosing use Closing
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateBodiesPropagation use Propagation
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagatePropagator use Propagator
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateRvaluesKnowledge use Knowledge
+from Rattle.mir_optimizer.types use
+    passes-propagate-bodies-Closing as Closing-variants, passes-propagate-bodies-Outside as Outside,
+    passes-propagate-facts-Fact as Fact-variants, walk-Branch as Branch, writer-Writer as Writer
+from Rattle.stack.specs.Machine use Contract
+from Rattle.stack.types use step-Step as Step
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Body, Local, Statement, block, copy, loop, skip, with_storage, ◌⨾◌
+from RattleLemmas.Options use IfSome
+from RattleMirOptimizer.Propagate use Replaced
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option as Maybe, none as None, some as Some
+from std.Path use ◌≡◌
+
+pub record Run : Type 0 where
+  pub self : Propagator
+  pub terms : Known
+  pub out : Writer
+
+abbrev pub at : Propagator → Known → Writer → Run
+at self terms out = record { self = self; terms = terms; out = out }
+
+abbrev pub state_at : Run → State
+state_at it = state it.self it.terms
+
+pub record Ready (self : Propagator) (terms : Known) (code : Body) : Type 0 where
+  pub ready : IsReady self
+  pub names : IsScoped (room self.knowledge) code
+  pub tame : IsTame (length self.is_exited) code
+  pub typed : Holding terms self λ count. IsTyped count code
+
+pub record Did (old : Run) (code : Body) (new : Run) (goes_on : Bool) : Type 0 where
+  pub learns : Wrote old.out new.out (Steps (state_at old) (state_at new) goes_on code)
+  pub items : KeepsItems old.terms new.terms
+  pub scope : KeepsScope old.self new.self old.out new.out
+  pub tame : StaysTame old.out new.out (length old.self.is_exited)
+  pub notes : NotesOf old.self new.self code
+  pub typed : Holding new.terms new.self (StaysTyped old.out new.out)
+
+-- Doing `rest` from `now` finishes `code`.
+abbrev pub Finishes : (first : Run) (code : Body) (now : Run) (rest : Body) → Type 0
+Finishes first code now rest =
+    (new : Run) (goes_on : Bool) → Did now rest new goes_on → Did first code new goes_on
+
+-- So does going on from where `statement` has ended, with `rest` if control gets there.
+pub record Joins (first : Run) (code : Body) (before : Run) (statement : Statement) (rest : Body)
+    : Type 0 where
+  pub goes_on : (now : Run) → Did before (statement ⨾ skip) now true → Finishes first code now rest
+  pub stops : (now : Run) → Did before (statement ⨾ skip) now false → Did first code now false
+
+pub record IsOutside (self : Propagator) (old new : Writer) (it : Outside) : Type 0 where
+  pub inner : text new ≡ skip
+  pub outer : it.body ≡ old.body
+  pub mark : it.mark ≡ length self.knowledge.facts.events
+  pub assignments : it.assignments ≡ length self.assigned
+
+abbrev pub in_target : Propagator → Propagator
+in_target it = record it { is_exited = it.is_exited ++ [ false ] }
+
+abbrev pub at_head : Propagator → History → Propagator
+at_head it facts = record it { knowledge.facts = facts; scratch.last_computed = None }
+
+-- A branch that began at `first` has written the arms in `done`.
+pub record HasArms (first : Run) (whole : Statement) (it : Arms) (now : Run) : Type 0 where
+  pub branch : IsBranchOf whole it.original
+  pub replaced :
+      Replaced
+        (types_of (state_at first).knowledge)
+        (facts_at (state_at first))
+        (operand_of it.original.test)
+        (copy it.test.0)
+  pub tested : it.test.0 < room first.self.knowledge
+  pub kind : it.test.1 ≡ is_cond it.original
+  pub done : List Arm
+  pub all : done ++ arms_left it.left ≡ arms_left it.original
+  pub same : now.out.body ≡ first.out.body
+  pub count : length it.written ≡ length done
+  pub learns : ArmsDone (state_at first) (state_at now) it.test it.join done (texts it.written)
+  pub items : KeepsItems first.terms now.terms
+  pub ready : StaysReady first.self now.self
+  pub left : All (IsScoped (room first.self.knowledge)) (arm_bodies it.left)
+  pub joined : Lists (below (room first.self.knowledge)) it.join.assigned
+  pub closed : IfSome it.join.only IsClosed
+  pub scope : All (IsScoped (room first.self.knowledge)) (texts it.written)
+  pub tame_left : All (IsTame (length first.self.is_exited)) (arm_bodies it.left)
+  pub tame : All (IsTame (length first.self.is_exited)) (texts it.written)
+  pub notes : (targets : List Local)
+      → All (Foresees targets) (arm_bodies it.original)
+      → AddsAmong targets first.self.assigned now.self.assigned
+        × All (Foresees targets) (arm_bodies it.left)
+  pub typed :
+      Holding now.terms now.self
+        λ count. All (IsTyped count) (arm_bodies it.left) × All (IsTyped count) (texts it.written)
+
+abbrev pub InArm :
+    (first : Run) (code : Body) → Outside → Maybe Operand → Arms → (now : Run) → Bool → Type 0
+InArm first code outside value arms now goes_on = record {
+  whole : Statement;
+  same : whole ⨾ skip ≡ code;
+  before : Run;
+  earlier : Branch;
+  so_far : HasArms first whole (record arms { left = earlier }) before;
+  arm : Arm;
+  is_first : Some arm ≡ first_arm earlier;
+  others : arms.left ≡ other_arms earlier;
+  opened : Writer;
+  opens : IsOutside before.self before.out opened outside;
+  assumed : Knowledge;
+  assumes : Assumes (seen before.self.knowledge) (seen assumed) arms.test arm.keys value;
+  closed : IfSome value IsClosed;
+  same_room : room assumed ≡ room before.self.knowledge;
+  did :
+      Did (at (record before.self { knowledge = assumed }) before.terms opened) (body_of arm.body)
+        now goes_on;
+}
+
+-- What has happened since `code` began at `first`, now that a body inside it has ended.
+abbrev pub Was : (first : Run) (code : Body) → Closing → (now : Run) → Bool → Type 0
+Was first code Closing-variants.Nothing now goes_on = Did first code now goes_on
+Was first code (Closing-variants.Storage outer pointer ty) now goes_on = record {
+  inner : Body;
+  same : with_storage pointer (ty_of ty) inner ⨾ skip ≡ code;
+  ready : Ready first.self first.terms (with_storage pointer (ty_of ty) inner ⨾ skip);
+  recorded : Propagator;
+  records :
+      Records pointer (Fact-variants.Storage ty) (state_at first) (state recorded first.terms);
+  stays : StaysReady first.self recorded;
+  assigned : recorded.assigned ≡ first.self.assigned ++ [ pointer ];
+  depth : recorded.is_exited ≡ first.self.is_exited;
+  opened : Writer;
+  opens : (text opened ≡ skip) × (outer ≡ first.out.body);
+  did : Did (at recorded first.terms opened) inner now goes_on;
+}
+Was first code (Closing-variants.Block outside) now goes_on = record {
+  inner : Body;
+  same : block inner ⨾ skip ≡ code;
+  opened : Writer;
+  opens : IsOutside first.self first.out opened outside;
+  did : Did (at (in_target first.self) first.terms opened) inner now goes_on;
+}
+Was first code (Closing-variants.Loop outside targets) now goes_on = record {
+  inner : Body;
+  same : loop inner ⨾ skip ≡ code;
+  names : Lists (below (room first.self.knowledge)) targets;
+  all : Foresees targets inner;
+  only : (others : List Local) → Foresees others inner → AreAmong others targets;
+  facts : History;
+  forgets : Forgets first.self.knowledge.facts.events facts.events targets;
+  opened : Writer;
+  opens : IsOutside (at_head first.self facts) first.out opened outside;
+  did : Did (at (in_target (at_head first.self facts)) first.terms opened) inner now goes_on;
+}
+Was first code (Closing-variants.Arm outside value arms) now goes_on =
+    InArm first code outside value arms now goes_on
+
+-- The code has been done once the step has run to its end.
+abbrev pub Ends : (first : Run) (code : Body) (now : Run) → Step Packed Closing Bool → Type 0
+Ends first code now (Step.Done goes_on) = Did first code now goes_on
+Ends first code now (Step.Tail next) =
+    Ready now.self now.terms (body_of next) × Finishes first code now (body_of next)
+Ends first code now (Step.Call inner closing) =
+    Ready now.self now.terms (body_of inner)
+    × ((new : Run) (goes_on : Bool)
+        → Did now (body_of inner) new goes_on
+        → Was first code closing new goes_on)
+
+-- The code has reached `statement`, and a body inside that has ended.
+pub record IsWithin (first : Run) (code : Body) (frame : Closing × Packed) (now : Run)
+    (goes_on : Bool) : Type 0 where
+  pub before : Run
+  pub statement : Statement
+  pub ready : Ready before.self before.terms (statement ⨾ body_of frame.1)
+  pub joins : Joins first code before statement (body_of frame.1)
+  pub was : Was before (statement ⨾ skip) frame.0 now goes_on
+
+abbrev pub steps : Contract {0} Run Packed (Closing × Packed) Bool
+steps = record {
+  Pre = λ now body. Ready now.self now.terms (body_of body);
+  Post = λ old body. Did old (body_of body);
+  Awaits = λ frame old body middle inner.
+      (new : Run) (goes_on : Bool)
+      → Did middle (body_of inner) new goes_on
+      → IsWithin old (body_of body) frame new goes_on;
+}
+
+abbrev pub with_rest : Step Packed Closing Bool → Packed → Step Packed (Closing × Packed) Bool
+with_rest (Step.Done true) rest = Step.Tail rest
+with_rest (Step.Done false) _ = Step.Done false
+with_rest (Step.Tail inner) rest = Step.Call inner (Closing-variants.Nothing, rest)
+with_rest (Step.Call inner closing) rest = Step.Call inner (closing, rest)
+
+abbrev pub run_of : Propagation → Run
+run_of it = at it.propagator.old it.terms.old it.out.old
+
+abbrev pub names_of : Propagation → Propagator × Known × Writer
+names_of it = (it.propagator.new, it.terms.new, it.out.new)
+
+-- ---- Steps that leave the terms alone
+
+abbrev pub CanOpen : Propagator → Statement → Type 0
+CanOpen self it = (terms : Known) × Ready self terms (it ⨾ skip)
+
+mod _ (old : Propagator) (before : Writer) where
+  abbrev pub Opens : Statement → Propagator → Writer → Step Packed Closing Bool → Type 0
+  Opens it new after step =
+      (terms : Known)
+      → Ready old terms (it ⨾ skip)
+      → Ends (at old terms before) (it ⨾ skip) (at new terms after) step
+
+  abbrev pub CanResume : Closing → Bool → Type 0
+  CanResume closing goes_on =
+      (terms : Known) × (first : Run) × (code : Body) × Was first code closing (at old terms before)
+        goes_on
+
+  abbrev pub Resumes : Closing → Bool → Propagator → Writer → Step Packed Closing Bool → Type 0
+  Resumes closing goes_on new after step =
+      (terms : Known) (first : Run) (code : Body)
+      → Was first code closing (at old terms before) goes_on
+      → Ends first code (at new terms after) step
+
+  abbrev pub CanGoOn : Arms → Type 0
+  CanGoOn arms =
+      (terms : Known) × (first : Run) × (whole : Statement) × HasArms first whole arms
+        (at old terms before)
+
+  abbrev pub AfterArms : Arms → Propagator → Writer → Step Packed Closing Bool → Type 0
+  AfterArms arms new after step =
+      (terms : Known) (first : Run) (whole : Statement)
+      → HasArms first whole arms (at old terms before)
+      → Ends first (whole ⨾ skip) (at new terms after) step
+
+  abbrev pub AddsTo : Outside → Maybe Operand → Arms → Bool → Propagator → Writer → Arms → Type 0
+  AddsTo outside value arms goes_on new after next =
+      (terms : Known) (first : Run) (code : Body)
+      (was : InArm first code outside value arms (at old terms before) goes_on)
+      → HasArms first was.whole next (at new terms after)

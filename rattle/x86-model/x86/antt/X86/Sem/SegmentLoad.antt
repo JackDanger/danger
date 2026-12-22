@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The ways a segment register changes. A load reads the 8-byte descriptor that its selector names,
+-- checks it, marks it accessed and keeps its fields. SDM 3A 3.4.5 and 6.6, APM 2 4.7 and 4.8.
+use X86.Base.Address.{Loc, Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  descriptorCheckedWhole, droppedSegmentKeepsBase, errorCodeFree, markKeepsBuffer, markLocksBus,
+  nullLdtrRefused, nullSelectorKeepsBase, refusedProbeFaults, systemChecksReorder, tableIndexWraps,
+  taskCheckedWhole, upperHalvesLost, upperRspDropped, upperRspFree,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.Quirk.{
+  farTransferEndsMonitor, narrowEntryClearsRsp, nullSelectorBaseLoose, nullStackIgnoresRpl,
+  straddlingEntryUnnamed, taskSlotUnnamed,
+}
+use X86.Init.{
+  Bool, Nat, Option, [], addBits, addNat, divNat, eqBits, eqNat, false, mulNat, none, some, true,
+  !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌/◌, ◌==◌, ◌>>>◌, ◌||◌,
+}
+use X86.Machine.Memory.{Fence}
+use X86.Sem.Access.{baseCheck, fence, implicitRmw, load, locateLinear}
+use X86.Sem.BusLock.{
+  checkSplitLock, crossesLine, detectsBusLocks, lockingBus, noteBusLock, reportBusLock,
+}
+use X86.Sem.Registers.{setMonitored, usuallyKeepUpperHalves}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, cpu, maybe, modifyRegs, onFault, pure, quirk, raise, raiseIf, regs, shows,
+  showsBare, showsIf, unlessShown, usually, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{clearUpperRsp, jump, stackBits}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor, Selector-table}
+use X86.State.Interrupt.{
+  ErrorCode, ErrorIndex, Exception, Exception-protectionIndex, Exception-withoutIndex,
+}
+use X86.State.Interrupt.ErrorIndex.{segment}
+use X86.State.Interrupt.Exception.{generalProtection, invalidTss, segmentNotPresent, stackFault}
+use X86.State.Mode.{Regs-in64BitMode, Regs-inUserMode, Regs-systemWidth}
+use X86.State.Regs
+use X86.State.Regs.{Gpr, Regs, Seg}
+use X86.State.Segment
+use X86.State.Segment.{
+  Segment, Selector, Selector-isNull, Selector-null, Selector-toBits, SystemTable, eqCodeSize,
+  ring0,
+}
+use X86.State.Segment.CodeSize.{code32}
+use X86.State.Segment.SegmentKind.{unusable}
+use X86.State.Translation.{AccessKind, Privilege}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.State.Virt
+use X86.Std.List
+
+-- Whether the fault for a table entry at a refused address usually names nothing.
+unfoldable pub namesNothing : (startsCanonical : Bool) → Exception → Sem Bool
+namesNothing startsCanonical (invalidTss _) = quirk taskSlotUnnamed
+namesNothing startsCanonical _ = do pure (startsCanonical && (← quirk straddlingEntryUnnamed))
+
+-- Bytes of a system table; `outside` is raised if they pass its limit. A refused address
+-- raises it too, or a protection fault that names nothing.
+unfoldable pub SystemTable-locate :
+    (t : SystemTable) (offset size : Nat) (kind : AccessKind) (outside : Exception) → Sem Loc
+SystemTable-locate t offset size kind outside = do
+  r ← regs
+  let width = Regs-systemWidth r
+  let start = Size32Up-wrap width (t.base + Bits.ofNat 64 offset)
+  let refused : Sem Unit = do
+    unnamed ← usually errorCodeFree (← namesNothing (Segmentation.canonical r start) outside)
+    raise (if unnamed then Exception-withoutIndex outside else outside)
+  raiseIf (Bits.toNat t.limit + 1 <ᵇ offset + size) outside
+  whenShownIf (baseCheck width) (! Segmentation.canonicalBase r t.base) refused
+  locateLinear r start size (record { kind = kind; privilege = Privilege.implicit; width = width })
+      refused
+
+unfoldable pub SystemTable-read :
+    (t : SystemTable) (n offset : Nat) (outside : Exception) → Sem (Bits n)
+SystemTable-read t n offset outside = do load n (← SystemTable-locate t offset (n / 8) read outside)
+
+-- The 8 bytes `k` entries after the one `s` names. After INIT the local table has a null
+-- selector but is not empty, and may be used. SDM 3A 12.1.1, APM 2 14.1.3.
+unfoldable pub readDescriptor : (s : Selector) (k : Nat) (external : Bool) → Sem Descriptor
+readDescriptor s k external = do
+  r ← regs
+  let missing = generalProtection (record { index = segment s; external = external })
+  raiseIf (Selector-isNull s) missing
+  whenShownIf nullLdtrRefused (s.isLocal && Selector-isNull r.ldtr.selector) (raise missing)
+  let index = Bits.toNat s.index + k
+  wraps ← showsIf tableIndexWraps (index == 8192)
+  pure (record {
+    bits = (← SystemTable-read (Selector-table s r) 64 (if wraps then 0 else 8 * index) missing);
+  })
+
+-- `none` in place of a protection fault. One that names nothing may be raised.
+unfoldable pub findDescriptor : (s : Selector) (k : Nat) → Sem (Option Descriptor)
+findDescriptor s k =
+    onFault (do pure (some (← readDescriptor s k false)))
+      λ e. elim (Exception-protectionIndex e) [
+        | none ↦ raise e
+        | some ErrorIndex.none ↦ do whenShown refusedProbeFaults (raise e); pure none
+        | some _ ↦ pure none
+      ]
+
+unfoldable pub markDescriptor : {n : Nat} (loc : Loc) (f : Bits n → Bits n) → Sem (Bits n)
+markDescriptor loc f = do unlessShown markKeepsBuffer (fence Fence.drain); implicitRmw loc f
+
+-- Mark one bit of the type unless the descriptor is `spared`, and return `known` with the bytes
+-- that the write replaced. The whole descriptor may be written, as one lock. SDM 3A 11.1.2.1.
+unfoldable pub markType :
+    (s : Selector) (external : Bool) (bit : Nat) (v : Bool) (known : Bits 64)
+    (spared : Bits 64 → Bool)
+    → Sem (Bits 64)
+markType s external bit v known spared = do
+  let mark : Bits 64 → Bits 64 = λ d. if spared d then d else Bits.setBit d (40 + bit) v
+  let outside = generalProtection (record { index = segment s; external = external })
+  let table = Selector-table s (← regs)
+  let start = 8 * Bits.toNat s.index
+  let split = crossesLine (Bits.toNat table.base + start) 8
+  let place : Nat → Nat → Sem Loc = λ offset size.
+      let loc = SystemTable-locate table (start + offset) size write outside in
+      if split then lockingBus loc else loc
+  let markByte : Sem (Bits 64) = do
+    typeByte ← place 5 1
+    when split reportBusLock
+    old ← markDescriptor typeByte λ (b : Byte). Bits.slice (mark (Bits.splice known 40 b)) 40 8
+    pure (Bits.splice known 40 old)
+  let checked = if bit == 0 then shows descriptorCheckedWhole else showsBare taskCheckedWhole
+  if ! (← checked) then markByte else do
+    when split (maybe checkSplitLock)
+    whole ← place 0 8
+    when (crossesLine (List.headD whole 0) 8) do
+      checkSplitLock
+      whenShownIf markLocksBus (← detectsBusLocks) (noteBusLock (List.headD whole 0) 8)
+    if (← anyBool) then markByte else markDescriptor whole mark
+
+-- Returns whether the task was busy.
+unfoldable pub markBusy : (s : Selector) (busy : Bool) → Sem Bool
+markBusy s busy = do pure (Bits.bit (← markType s false 1 busy (0 # 64) λ _. false) 41)
+
+-- Accept a segment that is `valid`; `absent` is raised if it is not present. A descriptor that
+-- changed before its mark may be used, and checked, as it was at the mark, and left unmarked if it
+-- is refused.
+unfoldable pub admitSegment :
+    (s : Selector) (external : Bool) (valid : Segment → Bool) (absent : ErrorCode → Exception)
+    (d : Descriptor)
+    → Sem Segment
+admitSegment s external valid absent d = do
+  let code : ErrorCode = record { index = segment s; external = external }
+  let checked : Descriptor → Sem Segment = λ x. do
+    raiseIf (Descriptor.isSystem x || ! valid (Descriptor.segment x s)) (generalProtection code)
+    raiseIf (! Descriptor.present x) (absent code)
+    pure (Descriptor.segment x s)
+  first ← checked d
+  let refused : Descriptor → Bool =
+      λ x. Descriptor.isSystem x || ! valid (Descriptor.segment x s) || ! Descriptor.present x
+  spares ← showsIf systemChecksReorder (! Descriptor.accessed d)
+  marked ←
+      if Descriptor.accessed d
+      then pure d.bits
+      else markType s external 0 true d.bits λ x. spares && refused (record { bits = x })
+  if spares || (← showsIf systemChecksReorder (marked != d.bits))
+      then checked (record { bits = marked })
+      else pure first
+
+unfoldable pub loadSegment :
+    (s : Selector) (external : Bool) (valid : Segment → Bool) (absent : ErrorCode → Exception)
+    → Sem Segment
+loadSegment s external valid absent = do
+  admitSegment s external valid absent (← readDescriptor s 0 external)
+
+-- In the 8086 modes a selector is an address divided by 16. The limit and type stay.
+-- SDM 3B 23.1.1, APM 2 4.1.
+unfoldable pub realSegment : (seg : Seg) (s : Selector) → Sem Segment
+realSegment seg s = do
+  pure (record (Regs.segment (← regs) seg) {
+    selector = s;
+    base = Bits.zext 64 (Selector-toBits s +++ 0 # 4);
+  })
+
+-- For the current level and mode. Only privileged 64-bit code may have a null stack segment.
+unfoldable pub loadStack : (s : Selector) → Sem Segment
+loadStack s = do
+  r ← regs
+  let nullAllowed = Regs-in64BitMode r && ! Regs-inUserMode r
+  if Selector-isNull s && nullAllowed && (s.rpl == r.cpl || (← quirk nullStackIgnoresRpl))
+      then pure (record (Segment.null r.cpl) { selector = s })
+      else loadSegment s false (λ d. Segment.writable d && d.dpl == r.cpl && s.rpl == r.cpl)
+          stackFault
+
+-- The base after a null selector is loaded over `old`: `usual`, or on AMD without
+-- `nullSelectorClearsBase`, `old` or 0 as `d` decides. APM 2 4.5.1 and 4.5.3.
+unfoldable pub nullBase : (d : Choice) (old usual : Bits 64) → Sem (Bits 64)
+nullBase d old usual = do
+  let loose =
+      (← quirk nullSelectorBaseLoose) && ! CpuModel-has (← cpu) Feature.nullSelectorClearsBase
+  if loose
+      then do pure (if (← shows d) then old else 0 # 64)
+      else pure usual
+
+unfoldable pub loadData : (seg : Seg) (s : Selector) → Sem Segment
+loadData seg s = do
+  let cpl = (← regs).cpl
+  if Selector-isNull s
+      then do
+        base ← nullBase nullSelectorKeepsBase (Regs.segment (← regs) seg).base (0 # 64)
+        pure (record (Segment.null s.rpl) { base = base })
+      else loadSegment s false (λ d. Segment.readable d && Segment.usableAt d cpl) segmentNotPresent
+
+unfoldable pub setSegment : (seg : Seg) (s : Segment) → Sem Unit
+setSegment seg s = modifyRegs λ r. Regs.setSegment r seg s
+
+unfoldable pub swapGs : Sem Unit
+swapGs = modifyRegs λ r. record r { gs.base = r.kernelGsBase; kernelGsBase = r.gs.base }
+
+-- Make a segment null as a side effect of a transfer. It usually keeps its base.
+unfoldable pub dropSegment : (seg : Seg) → Sem Unit
+dropSegment seg = do
+  let s = Regs.segment (← regs) seg
+  base ← nullBase droppedSegmentKeepsBase s.base s.base
+  setSegment seg (record s { selector = Selector-null ring0; kind = unusable; base = base })
+
+-- A selector in a wider slot, with any bits above it.
+unfoldable pub padded : (s : Selector) → Sem (Bits 64)
+padded s = do pure ((← anyBits 48) +++ Selector-toBits s)
+
+unfoldable pub noteFarTransfer : Sem Unit
+noteFarTransfer = do when (← quirk farTransferEndsMonitor) (setMonitored [])
+
+unfoldable pub jumpReal : (cs : Selector) (rip : Bits 64) → Sem Unit
+jumpReal cs rip = do noteFarTransfer; setSegment Seg.cs (← realSegment Seg.cs cs); jump rip
+
+-- An exit from narrower code may clear the upper half of RSP.
+unfoldable pub mayDropUpperRsp : Sem Unit
+mayDropUpperRsp = do
+  r ← regs
+  whenShownIf upperRspDropped (! Regs-in64BitMode r && Table.get r.gpr Gpr.rsp >>> 32 != 0 # 64)
+      clearUpperRsp
+
+-- Load CS, which selects the mode. Entering 64-bit code may clear the upper half of RSP.
+-- In a guest it need not, as an entry may have loaded that half.
+unfoldable pub selectCode : (cs : Segment) (cpl : Bits 2) → Sem Unit
+selectCode cs cpl = do
+  old ← regs
+  let from32 = Segment.codeSize old.cs == code32 && stackBits old == 32
+  let clear = if Virt.inGuest old.virt then maybe clearUpperRsp else clearUpperRsp
+  noteFarTransfer
+  modifyRegs λ r. record r { cs = record cs { selector.rpl = cpl }; cpl = cpl }
+  when
+      (! Regs-in64BitMode old
+        && Regs-in64BitMode (← regs)
+        && Table.get old.gpr Gpr.rsp >>> 32 != 0 # 64)
+      do
+        if from32 || (← quirk narrowEntryClearsRsp)
+            then unlessShown upperRspFree clear
+            else whenShown upperRspDropped clearUpperRsp
+
+-- Entering 64-bit code from narrower code leaves the upper halves of RAX to RDI undefined,
+-- though processors keep them. SDM 1 3.4.1.1, APM 1 3.1.2.4.
+unfoldable pub widenFrom : (old : Regs) → Sem Unit
+widenFrom old = do
+  when (! Regs-in64BitMode old && Regs-in64BitMode (← regs))
+      (usuallyKeepUpperHalves upperHalvesLost)
+
+unfoldable pub setCode : (cs : Segment) (cpl : Bits 2) → Sem Unit
+setCode cs cpl = do old ← regs; selectCode cs cpl; widenFrom old

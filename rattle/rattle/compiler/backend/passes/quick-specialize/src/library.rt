@@ -1,0 +1,584 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The MIR that the specializer may look into. It borrows that, and writes each coroutine again.
+
+ghost { from Rattle.layout.specs.Types.Item use Item };
+ghost { from Rattle.specializer.specs.Keys use AllAre, HasEither };
+ghost { from Rattle.specializer.specs.Library use IsItemFor };
+ghost { from Rattle.std_lemmas.specs.Maps use ContainsKey, get };
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Options use IsNone };
+ghost { from native.Bool use eqb as nat_eq };
+
+use base::{ItemId, Name};
+use layout::{Item, Items};
+use limits::CompilationConfig;
+use mir::{Declaration, PackedDeclaration, PackedFunction};
+use resume::Coroutine;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hint {
+    Unmarked,
+    Inline,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Copy)]
+pub struct Defined<'a> {
+    pub name: &'a Name,
+    /// What the linker compares, if it compares anything.
+    pub header: Option<&'a PackedFunction>,
+    pub body: Option<&'a PackedFunction>,
+    pub hint: Hint,
+    pub is_generic: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Declared<'a> {
+    pub name: &'a Name,
+    pub declaration: &'a PackedDeclaration,
+}
+
+/// The items that are compiled together: one crate, or a whole program.
+#[derive(Drop)]
+pub struct Shelf<'a> {
+    ids: Vec<ItemId>,
+    statics: Vec<ItemId>,
+    thread_locals: Vec<ItemId>,
+    items: HashMap<ItemId, Item>,
+    functions: HashMap<ItemId, Defined<'a>>,
+    coroutines: HashMap<ItemId, Coroutine<'a>>,
+    declarations: HashMap<ItemId, Declared<'a>>,
+    /// An id that two items have.
+    clash: Option<ItemId>,
+    ghost plain: {
+        (id : ℕ) (item : Item) → get nat_eq items id ≡ Some item → (item.id ≡ id) × IsNone item.root
+    },
+    ghost listed: { AllAre (HasEither functions declarations) ids },
+    ghost stored: {
+        AllAre (ContainsKey nat_eq declarations) statics
+        × AllAre (ContainsKey nat_eq declarations) thread_locals
+    },
+}
+
+/// Some items for a shelf, which any thread can gather.
+#[derive(Drop)]
+pub struct Loan<'a> {
+    functions: Vec<(ItemId, Defined<'a>)>,
+    coroutines: Vec<(ItemId, Coroutine<'a>)>,
+    declarations: Vec<(ItemId, Declared<'a>, Kind)>,
+    laid_out: usize,
+}
+
+/// What a shelf keeps of a declaration, besides its name.
+#[derive(Drop)]
+enum Kind {
+    /// A type or an impl, with the copy that the shelf's item will own.
+    LaidOut(PackedDeclaration),
+    Static,
+    ThreadLocal,
+}
+
+#[never_panics]
+fn kind_of(declared: Declared<'_>) -> Kind {
+    match declared.declaration.get() {
+        Declaration::Static(_) => Kind::Static,
+        Declaration::ThreadLocal(_) => Kind::ThreadLocal,
+        _ => Kind::LaidOut(declared.declaration.clone()),
+    }
+}
+
+impl<'a> Loan<'a> {
+    #[never_panics]
+    pub fn new() -> Self {
+        Loan {
+            functions: Vec::new(),
+            coroutines: Vec::new(),
+            declarations: Vec::new(),
+            laid_out: 0,
+        }
+    }
+
+    #[never_panics]
+    pub fn define(&mut self, id: ItemId, function: Defined<'a>) {
+        if let Some(coroutine) = coroutine_of(function.body) {
+            self.coroutines.push((id, coroutine));
+        }
+        self.functions.push((id, function));
+    }
+
+    #[never_panics]
+    pub fn declare(&mut self, id: ItemId, declared: Declared<'a>) {
+        let kind = kind_of(declared);
+        if let Kind::LaidOut(_) = &kind {
+            self.laid_out = self.laid_out.saturating_add(1);
+        }
+        self.declarations.push((id, declared, kind));
+    }
+}
+
+impl<'a> Shelf<'a> {
+    ghost { from Rattle.specializer.specs.Library use IsShelf };
+    ghost { from Rattle.specializer.specs.Shelves use IsFoundAs, item_on };
+
+    #[never_panics]
+    pub fn new() -> Self
+        ensures { IsShelf result }
+    {
+        Shelf {
+            ids: Vec::new(),
+            statics: Vec::new(),
+            thread_locals: Vec::new(),
+            items: HashMap::new(),
+            functions: HashMap::new(),
+            coroutines: HashMap::new(),
+            declarations: HashMap::new(),
+            clash: None,
+        }
+    }
+
+    #[never_panics]
+    pub fn define(&mut self, id: ItemId, function: Defined<'a>)
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        if let Some(coroutine) = coroutine_of(function.body) {
+            self.coroutines.insert(id, coroutine);
+        }
+        self.add_function(id, function);
+    }
+
+    #[never_panics]
+    fn add_function(&mut self, id: ItemId, function: Defined<'a>)
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        self.ids.push(id);
+        let is_taken = self.functions.insert(id, function).is_some();
+        self.clash = self.clash.or(is_taken.then_some(id));
+    }
+
+    #[never_panics]
+    pub fn declare(&mut self, id: ItemId, declared: Declared<'a>)
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        self.add_declaration(id, declared, kind_of(declared));
+    }
+
+    #[never_panics]
+    fn add_declaration(&mut self, id: ItemId, declared: Declared<'a>, kind: Kind)
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        self.ids.push(id);
+        note_storage(&mut self.statics, &mut self.thread_locals, id, &kind);
+        add_item(&mut self.items, id, kind);
+        let is_taken = self.declarations.insert(id, declared).is_some();
+        self.clash = self.clash.or(is_taken.then_some(id));
+    }
+
+    #[never_panics]
+    pub fn extend(&mut self, loans: Vec<Loan<'a>>)
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        self.make_room(&loans);
+        for loan in loans {
+            self.add_loan(loan);
+        }
+    }
+
+    #[total]
+    fn item(&self, id: ItemId) -> Option<&Item>
+        ensures { IsFoundAs result (item_on self.now id) }
+    {
+        self.items.get(&id)
+    }
+
+    #[never_panics]
+    fn make_room(&mut self, loans: &[Loan<'a>])
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        let (mut functions, mut declarations, mut items) = (0usize, 0usize, 0usize);
+        for loan in loans {
+            functions = functions.saturating_add(loan.functions.len());
+            declarations = declarations.saturating_add(loan.declarations.len());
+            items = items.saturating_add(loan.laid_out);
+        }
+        self.functions.reserve(functions);
+        self.declarations.reserve(declarations);
+        self.items.reserve(items);
+    }
+
+    #[never_panics]
+    fn add_loan(&mut self, loan: Loan<'a>)
+        ensures { IsShelf self.old → IsShelf self.new }
+    {
+        let Loan {
+            functions,
+            coroutines,
+            declarations,
+            ..
+        } = loan;
+        'functions: for (id, function) in functions {
+            self.add_function(id, function);
+        }
+        'coroutines: for (id, coroutine) in coroutines {
+            self.coroutines.insert(id, coroutine);
+        }
+        'declarations: for (id, declared, kind) in declarations {
+            self.add_declaration(id, declared, kind);
+        }
+    }
+}
+
+#[never_panics]
+fn coroutine_of<'a>(body: Option<&'a PackedFunction>) -> Option<Coroutine<'a>> {
+    Coroutine::new(body?)
+}
+
+#[never_panics]
+fn note_storage<level l>(
+    statics: &mut Vec<ItemId>,
+    thread_locals: &mut Vec<ItemId>,
+    id: ItemId,
+    kind: &Kind,
+)
+where
+    l >= 1,
+    logic l
+    ensures {
+        (P : ℕ → Type 0)
+        → P id
+        → (AllAre P statics.old → AllAre P statics.new)
+          × (AllAre P thread_locals.old → AllAre P thread_locals.new)
+    }
+{
+    match kind {
+        Kind::Static => statics.push(id),
+        Kind::ThreadLocal => thread_locals.push(id),
+        Kind::LaidOut(_) => {}
+    }
+}
+
+#[never_panics]
+fn add_item<level l>(items: &mut HashMap<ItemId, Item>, id: ItemId, kind: Kind)
+where
+    l >= 1,
+    logic l
+    ensures plain {
+        ((key : ℕ) (it : Item) → get nat_eq items.old key ≡ Some it → (it.id ≡ key) × IsNone it.root)
+        → (key : ℕ) (it : Item) → get nat_eq items.new key ≡ Some it → (it.id ≡ key) × IsNone it.root
+    }
+    ensures each {
+        ((key : ℕ) (it : Item) → get nat_eq items.old key ≡ Some it → IsItemFor key it)
+        → (key : ℕ) (it : Item) → get nat_eq items.new key ≡ Some it → IsItemFor key it
+    }
+{
+    let Kind::LaidOut(copy) = kind else {
+        return;
+    };
+    items.insert(id, Item::from_packed(id, copy));
+}
+
+#[never_panics]
+fn add_storage(shelf: &Shelf<'_>, out: &mut Vec<ItemId>)
+    ensures {
+        out.new ≡ (out.old ++ shelf.now.statics) ++ shelf.now.thread_locals
+    }
+{
+    out.extend_from_slice(shelf.statics.as_slice());
+    out.extend_from_slice(shelf.thread_locals.as_slice());
+}
+
+#[derive(Drop)]
+pub struct Library<'s, 'a> {
+    own: &'s Shelf<'a>,
+    below: Vec<&'s Shelf<'a>>,
+    limits: CompilationConfig,
+}
+
+/// The declarations that a specializer has been lent so far.
+#[derive(Drop)]
+pub struct Lent<'s> {
+    limits: CompilationConfig,
+    items: HashMap<ItemId, &'s Item>,
+}
+
+impl<'s> Lent<'s> {
+    ghost { from Rattle.layout.specs.Internal.Memos use Has };
+    ghost { from Rattle.specializer.specs.Library use Lends };
+    ghost { from RattleLemmas.Options use IfSome };
+    ghost { from RattleLanguage.Target use x86_64 };
+    ghost { from RattleLanguage.Types use Declarations };
+
+    #[never_panics]
+    pub(crate) fn new(limits: CompilationConfig) -> Self
+        ensures {
+            (declarations : Declarations)
+            → declarations.target ≡ x86_64
+            → declarations.limits ≡ limits
+            → Lends result declarations
+        }
+    {
+        Lent {
+            limits,
+            items: HashMap::with_capacity(64),
+        }
+    }
+
+    #[never_panics]
+    pub(crate) fn add(&mut self, id: ItemId, item: &'s Item)
+        ensures {
+            (declarations : Declarations)
+            → (item.now.id ≡ id) × Has declarations item.now
+            → Lends self.old declarations
+            → Lends self.new declarations
+        }
+    {
+        self.items.insert(id, item);
+    }
+
+    #[inline]
+    #[total]
+    pub fn item(&self, id: ItemId) -> Option<&'s Item>
+        ensures {
+            (declarations : Declarations)
+            → Lends self.now declarations
+            → IfSome result λ it. (it.now.id ≡ id) × Has declarations it.now
+        }
+    {
+        Some(*self.items.get(&id)?)
+    }
+
+    #[inline]
+    #[total]
+    pub fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+}
+
+impl<'s, 'a> Library<'s, 'a> {
+    ghost { from Rattle.specializer.specs.Library use IsItemFor, IsLibrary, IsShelf };
+    ghost {
+      from Rattle.specializer.specs.Shelves use
+        AllAre, DeclaresOwn, DefinesOwn, IsFoundAs, IsOwn, item_in
+    };
+    ghost { from RattleLemmas.Options use IfSome, IsSome };
+    ghost { from RattleUsable.Conditions use Each };
+
+    /// Of the shelves below, only the generic and the inline bodies are looked into.
+    #[never_panics]
+    pub fn new(own: &'s Shelf<'a>, below: Vec<&'s Shelf<'a>>, limits: CompilationConfig) -> Self
+        ensures {
+            IsShelf own.now → Each (λ it. IsShelf it.now) below → IsLibrary result
+        }
+    {
+        Library { own, below, limits }
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
+    /// Adds the statics and the thread locals.
+    #[never_panics]
+    pub fn add_own_storage(&self, out: &mut Vec<ItemId>)
+        ensures { AllAre (IsOwn self.now) out.old → AllAre (IsOwn self.now) out.new }
+    {
+        add_storage(self.own, out);
+    }
+
+    #[never_panics]
+    pub fn add_storage_below(&self, out: &mut Vec<ItemId>) {
+        for index in 0..self.below.len() {
+            add_storage(self.below[index], out);
+        }
+    }
+
+    /// Adds the types, impls and statics that a session may be lent from below.
+    #[never_panics]
+    pub fn add_lendable_below(&self, out: &mut Vec<ItemId>) {
+        for index in 0..self.below.len() {
+            out.extend(self.below[index].items.keys().copied());
+            out.extend_from_slice(self.below[index].statics.as_slice());
+        }
+    }
+
+    /// An id that two items have, on any shelves. Only one of them is lent.
+    #[never_panics]
+    pub fn clash(&self) -> Option<ItemId> {
+        let mut found = self.clash_from(self.own, 0);
+        for index in 0..self.below.len() {
+            found = found.or(self.clash_from(self.below[index], index + 1));
+        }
+        found
+    }
+
+    /// Compares the shelf with itself, and with those below from `first` on.
+    #[never_panics]
+    fn clash_from(&self, shelf: &Shelf<'_>, first: usize) -> Option<ItemId> {
+        let mut found = shelf.clash.or(clash_of_kinds(shelf));
+        for index in first..self.below.len() {
+            found = found.or(clash_between(shelf, self.below[index]));
+        }
+        found
+    }
+
+    #[never_panics]
+    pub fn own_ids(&self) -> &'s [ItemId]
+        ensures { AllAre (IsOwn self.now) result.now }
+    {
+        let own = self.own;
+        own.ids.as_slice()
+    }
+
+    #[never_panics]
+    pub fn is_own(&self, id: ItemId) -> bool {
+        is_on(self.own, id)
+    }
+
+    #[never_panics]
+    pub fn own_function(&self, id: ItemId) -> Option<Defined<'a>>
+        ensures { IsSome result ↔ DefinesOwn self.now id }
+    {
+        Some(*self.own.functions.get(&id)?)
+    }
+
+    #[never_panics]
+    pub fn function(&self, id: ItemId) -> Option<Defined<'a>>
+        ensures { DefinesOwn self.now id → IsSome result }
+    {
+        if let Some(found) = self.own_function(id) {
+            return Some(found);
+        }
+        for index in 0..self.below.len() {
+            if let Some(found) = visible(self.below[index], id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[never_panics]
+    pub(crate) fn coroutine(&self, id: ItemId) -> Option<&'s Coroutine<'a>> {
+        if let Some(found) = coroutine_on(self.own, id) {
+            return Some(found);
+        }
+        for index in 0..self.below.len() {
+            if let Some(found) = coroutine_on(self.below[index], id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[never_panics]
+    pub fn declaration(&self, id: ItemId) -> Option<Declared<'a>>
+        ensures { DeclaresOwn self.now id → IsSome result }
+    {
+        if let Some(found) = declared_on(self.own, id) {
+            return Some(found);
+        }
+        for index in 0..self.below.len() {
+            if let Some(found) = declared_on(self.below[index], id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[total]
+    pub fn item(&self, id: ItemId) -> Option<&'s Item>
+        ensures is_plain { IfSome result λ it. IsItemFor id it.now }
+        ensures plain { IsLibrary self.now → IfSome result λ it. IsItemFor id it.now }
+        ensures first { IsFoundAs result (item_in self.now id) }
+    {
+        let own: &'s Shelf<'a> = self.own;
+        if let Some(found) = own.item(id) {
+            return Some(found);
+        }
+        for index in 0..self.below.len() {
+            let shelf: &'s Shelf<'a> = self.below[index];
+            if let Some(found) = shelf.item(id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+#[never_panics]
+fn is_on(shelf: &Shelf<'_>, id: ItemId) -> bool {
+    shelf.functions.contains_key(&id) || shelf.declarations.contains_key(&id)
+}
+
+#[never_panics]
+fn clash_of_kinds(shelf: &Shelf<'_>) -> Option<ItemId> {
+    for id in &shelf.ids {
+        if shelf.declarations.contains_key(id) && shelf.functions.contains_key(id) {
+            return Some(*id);
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn clash_between(one: &Shelf<'_>, other: &Shelf<'_>) -> Option<ItemId> {
+    if one.ids.len() <= other.ids.len() {
+        first_on(other, one.ids.as_slice())
+    } else {
+        first_on(one, other.ids.as_slice())
+    }
+}
+
+#[never_panics]
+fn first_on(shelf: &Shelf<'_>, ids: &[ItemId]) -> Option<ItemId> {
+    for id in ids {
+        if is_on(shelf, *id) {
+            return Some(*id);
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn coroutine_on<'s, 'a>(shelf: &'s Shelf<'a>, id: ItemId) -> Option<&'s Coroutine<'a>> {
+    shelf.coroutines.get(&id)
+}
+
+#[never_panics]
+fn declared_on<'a>(shelf: &Shelf<'a>, id: ItemId) -> Option<Declared<'a>>
+    ensures { is_some result ≡ is_some (get nat_eq shelf.now.declarations id) }
+{
+    Some(*shelf.declarations.get(&id)?)
+}
+
+#[never_panics]
+fn visible<'a>(shelf: &Shelf<'a>, id: ItemId) -> Option<Defined<'a>> {
+    let found = *shelf.functions.get(&id)?;
+    if found.is_generic || matches!(found.hint, Hint::Inline | Hint::Always) {
+        return Some(found);
+    }
+    Some(Defined {
+        body: None,
+        ..found
+    })
+}
+
+impl<'l, 's, 'a> Items<'s> for &'l Library<'s, 'a> {
+    #[total]
+    fn get(&mut self, id: ItemId) -> Option<&'s Item> {
+        let library: &'l Library<'s, 'a> = *self;
+        library.item(id)
+    }
+
+    #[total]
+    fn limits(&self) -> CompilationConfig {
+        self.limits
+    }
+}

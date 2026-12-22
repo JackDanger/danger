@@ -1,0 +1,224 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program follows another step for step, by what is known of the other's state and memory.
+
+from Prim.Native.Nat use ℕ
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, act, calls, copies, goes, halts, meaning, move, or_stuck, perform, reads, returns,
+    writes
+from Rattle.flat_ir.specs.Program use Placement, Program
+from Rattle.flat_rules.specs.Lemmas.Lockstep use stores_or_not, written
+from Rattle.flat_rules.specs.Lemmas.Sound use After
+from Rattle.flat_rules.specs.Lockstep use Again, Together
+use Rattle.wide_run.specs.Lemmas.Trailing
+from Rattle.wide_run.specs.Lemmas.Trailing use
+    Trails, Trails-refines, both_call, both_return, opens_now, source_arrives, target_steps
+from Rattle.wide_run.specs.Run use AreBytes, Around, Bytes, Junk, Mem, go, load, refill, store, ◌⊑◌
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Proofs.Memory use store_bytes-lt
+from std.Bool use false
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- Whatever memory comes to hold.
+abbrev pub Anyhow : (State → Mem → Type 0) → Mem → State → Type 0
+Anyhow Knows m later = (at : Bytes) (world : Around) → Knows later (refill m at world)
+
+-- It holds again after the move.
+abbrev pub Lasts : (State → Mem → Type 0) → Mem → Move → Type 0
+Lasts Knows m (goes next) = (junk : Junk) → Knows (next junk) m
+Lasts Knows m (reads size address next) =
+    (bits : ℕ) (later : State)
+    → load m size address ≡ some bits
+    → next bits ≡ some later
+    → Knows later m
+Lasts Knows m (writes size address bits later) = Knows later (written m size address bits)
+Lasts Knows m (copies _ _ _ later) = Anyhow Knows m later
+Lasts Knows m (calls _ _ next) = (results : List ℕ) → Anyhow Knows m (next results)
+Lasts _ _ _ = Unit {0}
+
+pub joined : {First : State → Type 0} {One Other Then : State → Mem → Type 0} (m : Mem) (own : Move)
+    → ((later : State) (n : Mem) → First later → One later n → Other later n → Then later n)
+    → After own First
+    → Lasts One m own
+    → Lasts Other m own
+    → Lasts Then m own
+joined _ (goes _) so a b c = λ junk. so _ _ (a junk) (b junk) (c junk)
+joined _ (reads _ _ _) so a b c = λ bits later found next.
+    so _ _ (a bits later next) (b bits later found next) (c bits later found next)
+joined _ (writes _ _ _ _) so a b c = so _ _ a b c
+joined _ (copies _ _ _ _) so a b c = λ at world. so _ _ a (b at world) (c at world)
+joined _ (calls _ _ _) so a b c =
+    λ results at world. so _ _ (a results) (b results at world) (c results at world)
+joined _ halts _ _ _ _ = tt
+joined _ (returns _) _ _ _ _ = tt
+
+pub both_last : (One Other : State → Mem → Type 0) (m : Mem) (own : Move)
+    → Lasts One m own
+    → Lasts Other m own
+    → Lasts (λ later n. One later n × Other later n) m own
+both_last _ _ _ (goes _) a b = λ junk. (a junk, b junk)
+both_last _ _ _ (reads _ _ _) a b =
+    λ bits later found next. (a bits later found next, b bits later found next)
+both_last _ _ _ (writes _ _ _ _) a b = (a, b)
+both_last _ _ _ (copies _ _ _ _) a b = λ at world. (a at world, b at world)
+both_last _ _ _ (calls _ _ _) a b = λ results at world. (a results at world, b results at world)
+both_last _ _ _ halts _ _ = tt
+both_last _ _ _ (returns _) _ _ = tt
+
+pub only_if_so : {Is : Type 0} {Then : State → Mem → Type 0} (m : Mem) (own : Move)
+    → Lasts Then m own
+    → Lasts (λ later n. Is → Then later n) m own
+only_if_so _ (goes _) lasts = λ junk _. lasts junk
+only_if_so _ (reads _ _ _) lasts = λ bits later found next _. lasts bits later found next
+only_if_so _ (writes _ _ _ _) lasts = λ _. lasts
+only_if_so _ (copies _ _ _ _) lasts = λ at world _. lasts at world
+only_if_so _ (calls _ _ _) lasts = λ results at world _. lasts results at world
+only_if_so _ halts _ = tt
+only_if_so _ (returns _) _ = tt
+
+mod _ (old new : Program) (placement : Placement)
+    (Near : (symbol : ℕ → ℕ) (rank : ℕ) (source target : State) → Type 0)
+    (Knows : State → Mem → Type 0) where
+  abbrev Both : State → State → Mem → Type 0
+  Both source target m = Again old new placement m.space.symbol (Near m.space.symbol) source target
+
+  abbrev Alike : State → Mem → State → Mem → Type 0
+  Alike source m target n = (m ≡ n) × AreBytes m.at × Knows source m × Both source target m
+
+  abbrev Keeps : State → State → Mem → Type 0
+  Keeps source target m =
+      Trails (meaning old placement) (meaning new placement) Alike false source m target m
+
+  -- The target reads what the source has read before.
+  abbrev pub ReadsAgain : (source target : State) → Mem → Type 0
+  ReadsAgain source target m =
+      (next later : State) × (move old placement source m.space.symbol ≡ goes λ _. next)
+      × (act new placement target m ≡ go (λ _. later) m)
+      × Both next later m
+
+  mod _ (source target : State) (m : Mem) (are_bytes : AreBytes m.at) where
+    both_step : (next later : State) (after : Mem)
+        → act old placement source m ≡ go (λ _. next) after
+        → act new placement target m ≡ go (λ _. later) after
+        → AreBytes after.at × Knows next after × Both next later after
+        → Keeps source target m
+    both_step _ _ after mine theirs both =
+        target_steps _ after theirs
+          λ junk. source_arrives _ after mine junk (refl, both.0, both.1, both.2)
+
+    both_write : (size address bits : ℕ) (next later : State)
+        → act old placement source m ≡ perform (writes size address bits next) m
+        → act new placement target m ≡ perform (writes size address bits later) m
+        → Knows next (written m size address bits) × Both next later m
+        → Keeps source target m
+    both_write size address bits next later mine theirs both =
+        elim (stores_or_not m size address bits) [
+          | inl refused ↦ Trailing.source_halts (rw refused at mine)
+          | inr done ↦
+              both_step next later _ (rw done at mine) (rw done at theirs)
+                (store_bytes-lt m.at size address bits are_bytes, both.0, both.1)
+        ]
+
+    both_read : (next later : ℕ → Option State) (found : Option ℕ)
+        → act old placement source m ≡ or_stuck (found >>= next >>= λ it. some (go (λ _. it) m))
+        → act new placement target m ≡ or_stuck (found >>= later >>= λ it. some (go (λ _. it) m))
+        → ((bits : ℕ) (s : State) → found ≡ some bits → next bits ≡ some s → Knows s m)
+        → ((bits : ℕ) (s : State)
+            → next bits ≡ some s
+            → (t : State) × (later bits ≡ some t) × Both s t m)
+        → Keeps source target m
+    both_read _ _ none mine _ _ _ = Trailing.source_halts mine
+    both_read next later (some bits) mine theirs lasts both = by_next (next bits) refl
+      where
+        by_next : (found : Option State) → next bits ≡ found → Keeps source target m
+        by_next none missing = Trailing.source_halts (rw missing at mine)
+        by_next (some s) found =
+            let (t, also, again) = both bits s found in
+            both_step s t m (rw found at mine) (rw also at theirs)
+              (are_bytes, lasts bits s refl found, again)
+
+    both_copy : (size to : ℕ) (next later : State) (found : Option ℕ)
+        → act old placement source m
+          ≡ or_stuck (found >>= store m size to >>= λ after. some (go (λ _. next) after))
+        → act new placement target m
+          ≡ or_stuck (found >>= store m size to >>= λ after. some (go (λ _. later) after))
+        → Anyhow Knows m next × Both next later m
+        → Keeps source target m
+    both_copy _ _ _ _ none mine _ _ = Trailing.source_halts mine
+    both_copy size to next later (some bits) mine theirs both =
+        both_write size to bits next later mine theirs (both.0 _ _, both.1)
+
+    together : (mine theirs : Move)
+        → act old placement source m ≡ perform mine m
+        → act new placement target m ≡ perform theirs m
+        → Lasts Knows m mine
+        → Together old new placement m.space.symbol (Near m.space.symbol) mine theirs
+        → Keeps source target m
+    together (goes next) (goes later) mine theirs lasts both =
+        target_steps later m theirs
+          λ junk. source_arrives next m mine (both junk).0 (refl, are_bytes, lasts _, (both junk).1)
+    together (reads size address next) (reads _ _ later) mine theirs lasts (own, at, both) =
+        both_read next later (load m size address) mine (rw (← own, ← at) at theirs) lasts both
+    together (writes size address bits next) (writes _ _ _ later) mine theirs lasts
+          (own, at, word, both) =
+        both_write size address bits next later mine (rw (← own, ← at, ← word) at theirs)
+          (lasts, both)
+    together (copies size from to next) (copies _ _ _ later) mine theirs lasts
+          (own, first, at, both) =
+        both_copy size to next later (load m size from) mine (rw (← own, ← first, ← at) at theirs)
+          (lasts, both)
+    together (calls number words _) (calls _ _ _) mine theirs lasts (own, sent, both) =
+        both_call number words _ _ mine (rw (← own, ← sent) at theirs)
+          λ results _ _ junk are_words bytes _.
+            opens_now junk (refl, bytes, lasts results _ _, both results are_words)
+    together (returns words) (returns _) mine theirs _ sent =
+        both_return words mine (rw (← sent) at theirs)
+    together _ _ _ _ _ never = absurd never
+
+  abbrev pub Watches : Type 0
+  Watches =
+      (source target : State) (m : Mem)
+      → AreBytes m.at
+      → Knows source m
+      → Both source target m
+      → (move old placement source m.space.symbol ≡ halts)
+        ⊎ Lasts Knows m (move old placement source m.space.symbol)
+          × (Together old new placement m.space.symbol (Near m.space.symbol)
+                (move old placement source m.space.symbol)
+                (move new placement target m.space.symbol)
+              ⊎ ReadsAgain source target m)
+
+  onward :
+      Watches
+      → (source : State) (m : Mem) (target : State) (n : Mem) → Alike source m target n
+      → Trails (meaning old placement) (meaning new placement) Alike false source m target n
+  onward watches source m target _ (same, bytes, knows, both) =
+      subst (Trails (meaning old placement) (meaning new placement) Alike false source m target)
+        same
+        (elim (watches source target m bytes knows both) [
+          | inl stops ↦ Trailing.source_halts (ap (λ it. perform it m) stops)
+          | inr (lasts, inl moves) ↦ together source target m bytes _ _ refl refl lasts moves
+          | inr (lasts, inr (next, later, mine, theirs, again)) ↦
+              both_step source target m bytes next later m (ap (λ it. perform it m) mine) theirs
+                (bytes, subst (Lasts Knows m) mine lasts λ _. 0, again)
+        ])
+
+  pub by_watching :
+      ((base : ℕ) (words : List ℕ) (junk : Junk) (m : Mem)
+        → Knows ((meaning old placement).enter base words junk) m
+          × Both
+              ((meaning old placement).enter base words junk)
+              ((meaning new placement).enter base words junk)
+              m)
+      → Watches
+      → meaning old placement ⊑ meaning new placement
+  unfolding ◌⊑◌
+  by_watching starts watches =
+      Trails-refines (meaning old placement) (meaning new placement) Alike (onward watches) _ refl
+        λ base words m _ junk _ _ fresh.
+          opens_now junk
+            (refl, fresh.bytes, (starts base words junk _).0, (starts base words junk m).1)

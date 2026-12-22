@@ -1,0 +1,218 @@
+-- Modified by Anthropic, 2026-12-14
+-- Modified by Jack Danger for Danger, 2026
+
+-- Memory is a list of blocks, which the machine places wherever it likes. A pointer can access only
+-- the block that its provenance names, even if another block has its address.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, to_block, uninit
+from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
+from native.Bool use all_below, eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub ThreadId : Type 0
+ThreadId = ℕ
+
+pub data BlockKind : Type 0 where
+  stack pages : BlockKind
+  static : StaticId → BlockKind
+  thread_local : StaticId → (owner : ThreadId) → BlockKind
+
+abbrev pub is_stack : BlockKind → Bool
+is_stack stack = true
+is_stack _ = false
+
+abbrev pub is_pages : BlockKind → Bool
+is_pages pages = true
+is_pages _ = false
+
+abbrev pub is_thread_local : BlockKind → Bool
+is_thread_local (thread_local _ _) = true
+is_thread_local _ = false
+
+pub record Block : Type 0 where
+  pub kind : BlockKind
+  pub addresses : Range
+  pub contents : (address : ℕ) → Byte
+  pub holes : List Range  -- the parts of a mapping that have been unmapped
+  pub live : Bool
+  pub exposed : Bool
+  pub writable : Bool
+
+-- A block's id is its position. A freed block stays in the list, so that its id isn't reused.
+abbrev pub Memory : Type 0
+Memory = List Block
+
+abbrev pub new_block : BlockKind → Range → (contents : ℕ → Byte) → Block
+new_block kind addresses contents = record {
+  kind = kind;
+  addresses = addresses;
+  contents = contents;
+  holes = [];
+  live = true;
+  exposed = false;
+  writable = true;
+}
+
+abbrev pub has_address : Block → ℕ → Bool
+has_address block address =
+    block.live
+    && in_range block.addresses address
+    && not (any (λ hole. in_range hole address) block.holes)
+
+abbrev pub is_clear_of : Range → Block → Bool
+is_clear_of new old = elim (old.live && overlap old.addresses new) [
+  | true ↦ all_below new.size λ i. not (has_address old (new.start + i))
+  | false ↦ true
+]
+
+abbrev pub pointer_into : BlockId → (address : ℕ) → Pointer
+pointer_into id address = record { address = address; provenance = to_block id }
+
+-- A block may go anywhere that is aligned, not null and clear of the live blocks.
+--
+-- With no such place, a stack allocation can only abort. So a pass that removes one has to assume
+-- that the address space never fills up.
+abbrev pub allocate : Target → Block → (align : ℕ) → Memory → Result (Pointer × Memory)
+allocate target new align memory = do
+  assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+  assume (ltb (end_of new.addresses) (address_space target))
+  assume (all (is_clear_of new.addresses) memory)
+  done (pointer_into (length memory) new.addresses.start, memory ++ [ new ])
+
+abbrev pub block_id : Pointer → Option BlockId
+block_id pointer = elim pointer.provenance [ to_block id ↦ some id | _ ↦ none ]
+
+mod _ (memory : Memory) (pointer : Pointer) where
+  -- The block that `size` bytes at the pointer are in.
+  abbrev pub access : (size : ℕ) → Result (BlockId × Block)
+  access size = do
+    id ← required (block_id pointer)
+    block ← required (get_elem? memory id)
+    require (block.live && is_inside (range pointer.address size) block.addresses)
+    require (not (any (overlap (range pointer.address size)) block.holes))
+    done (id, block)
+
+  -- An access of no bytes only has to be aligned.
+  abbrev pub load_bytes : (size align : ℕ) → Result Bytes
+  load_bytes size align =
+      require (eqb (pointer.address % align) 0)
+      >> cond (eqb size 0) (done λ _. uninit) do
+        found ← access size
+        done (overwrite (range 0 size) (from_offset pointer.address found.1.contents) λ _. uninit)
+
+  abbrev pub write_block : (size : ℕ) → Bytes → BlockId × Block → Result Memory
+  write_block size bytes (id, block) =
+      require block.writable
+      >> done (
+          set memory id (record block {
+            contents = overwrite (range pointer.address size) bytes block.contents;
+          }))
+
+  abbrev pub store_bytes : (size align : ℕ) → Bytes → Result Memory
+  store_bytes size align bytes =
+      require (eqb (pointer.address % align) 0)
+      >> cond (eqb size 0) (done memory) (access size >>= write_block size bytes)
+
+  -- Only a whole block can be freed, and only in the way that it was allocated.
+  abbrev pub deallocate : (size : ℕ) (may_free : BlockKind → Bool) → Result Memory
+  deallocate size may_free = do
+    found ← access size
+    let (id, block) = found
+    require (eqb size block.addresses.size && may_free block.kind)
+    done (set memory id (record block { live = false }))
+
+  -- Any run of a mapping's pages can be unmapped, and its last page may be short.
+  abbrev pub unmap : (page_size size : ℕ) → Result Memory
+  unmap page_size size = do
+    found ← access size
+    let (id, block) = found
+    let hole = range pointer.address size
+    let ends_a_page = eqb (size % page_size) 0 || eqb (end_of hole) (end_of block.addresses)
+    require (is_pages block.kind && eqb (hole.start % page_size) 0 && ends_a_page)
+    done (
+        set memory id (record block {
+          holes = hole ∷ block.holes;
+          live = block.live && ltb size block.addresses.size;
+        }))
+
+abbrev pub mark_exposed : Option BlockId → Memory → Memory
+mark_exposed none memory = memory
+mark_exposed (some id) memory = elim (get_elem? memory id) [
+  | some block ↦ set memory id (record block { exposed = true })
+  | none ↦ memory
+]
+
+abbrev pub mark_read_only : Option BlockId → Memory → Memory
+mark_read_only none memory = memory
+mark_read_only (some id) memory = elim (get_elem? memory id) [
+  | some block ↦ set memory id (record block { writable = false })
+  | none ↦ memory
+]
+
+abbrev pub exposes : (address : ℕ) → Block → Bool
+exposes address block = block.exposed && has_address block address
+
+abbrev pub holds_static : StaticId → Block → Bool
+holds_static id block = elim block.kind [ static own ↦ eqb own id | _ ↦ false ]
+
+-- The first block from id `first` on that passes a test.
+abbrev pub find_block : (Block → Bool) → (first : BlockId) → Memory → Option (BlockId × Block)
+find_block test id [] = none
+find_block test id (block ∷ rest) =
+    let later = find_block test (id + 1) rest in cond (test block) (some (id, block)) later
+
+-- A cast from an address gets the provenance of the exposed block that it is inside, or else none.
+-- So it never faults. To get a pointer past a block's end, cast one inside it and then move that.
+abbrev pub cast_pointer : (address : ℕ) → Option (BlockId × Block) → Pointer
+cast_pointer address (some found) = pointer_into found.0 address
+cast_pointer address none = record { address = address; provenance = no_provenance }
+
+-- What the machine chooses at each operation: an address, or `none` to run out of memory.
+abbrev pub MemoryChoice : MemoryOp → Type 0
+MemoryChoice (allocate_stack _ _) = ℕ
+MemoryChoice (map_pages _) = Option ℕ
+MemoryChoice _ = Unit
+
+abbrev pub perform_memory :
+    Target → (o : MemoryOp) → MemoryChoice o → Memory → Result (MemoryAnswer o × Memory)
+perform_memory _ (load pointer size align) _ memory = do
+  bytes ← load_bytes memory pointer size align
+  done (bytes, memory)
+perform_memory _ (store pointer size align bytes) _ memory = do
+  changed ← store_bytes memory pointer size align bytes
+  done (tt, changed)
+perform_memory target (allocate_stack size align) address memory =
+    allocate target (new_block stack (range address size) λ _. uninit) align memory
+perform_memory _ (free_stack pointer size) _ memory = do
+  changed ← deallocate memory pointer size is_stack
+  done (tt, changed)
+perform_memory _ (free_thread_local pointer size) _ memory = do
+  changed ← deallocate memory pointer size is_thread_local
+  done (tt, changed)
+perform_memory _ (map_pages _) none memory = done (none, memory)
+perform_memory target (map_pages size) (some address) memory = do
+  mapped ←
+      allocate target (new_block pages (range address size) λ _. byte 0 no_provenance)
+        target.page_size memory
+  done (some mapped.0, mapped.1)
+perform_memory target (unmap_pages pointer size) _ memory = do
+  changed ← unmap memory pointer target.page_size size
+  done (tt, changed)
+perform_memory _ (expose pointer) _ memory = done (tt, mark_exposed (block_id pointer) memory)
+perform_memory _ (find_exposed address) _ memory =
+    done (cast_pointer address (find_block (exposes address) 0 memory), memory)
+perform_memory _ (find_static id) _ memory = do
+  found ← required (find_block (holds_static id) 0 memory)
+  done (pointer_into found.0 found.1.addresses.start, memory)

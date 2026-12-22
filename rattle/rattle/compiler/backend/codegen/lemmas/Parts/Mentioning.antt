@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lists of what a function's scopes name.
+
+from Prim use grind_qf
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.codegen.specs.Internal.Scopes use
+    Mention, arms_mentions, head_mentions, mentions_by, mentions_in, mentions_of, statement_mentions
+from Rattle.codegen.specs.Lemmas.Lists use in_back, in_either, in_front
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Items use enter, function_of, written_function_of
+from Rattle.mir.specs.Meaning use term_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.specs.Walks use Tagged, in_arms, in_body
+from Rattle.mir.types use item-Declaration as Kinds, item-Entry as Entry-variants
+from RattleDenotation.Coroutine use
+    append, entries, first_of, from_label, inside, inside_arms, or_abort
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Statement, skip, ◌⨾◌
+from RattleTables.Table use IsIn, gather
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, append-nil, append_assoc, map, ◌++◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub mentions_by_body : (tag : Bool) (body : Body) (after : Tagged Bool)
+    → mentions_by (in_body tag body after) ≡ mentions_in tag body ++ mentions_by after
+mentions_by_body _ skip _ = refl
+mentions_by_body tag (_ ⨾ rest) after = rw (mentions_by_body tag rest after, append_assoc)
+
+pub mentions_by_arms : (tag : Bool) (arms : Arms) (after : Tagged Bool)
+    → mentions_by (in_arms tag arms after) ≡ arms_mentions tag arms ++ mentions_by after
+mentions_by_arms tag (Mir.arm _ body rest) after =
+    rw (mentions_by_body tag body, mentions_by_arms tag rest after, append_assoc)
+mentions_by_arms tag (Mir.otherwise body) after = mentions_by_body tag body after
+
+-- ## What a coroutine resumes names no more than its body
+
+mod _ (name : Mention) where
+  abbrev IsInFound : Option Body → Type 0
+  IsInFound found = IsIn name (mentions_in false (or_abort found))
+
+  in_appended : (first second : Body)
+      → IsIn name (mentions_in false (append first second))
+      → IsIn name (mentions_in false first ++ mentions_in false second)
+  in_appended skip _ found = found
+  in_appended (head ⨾ rest) second found =
+      rw
+        (append_assoc (statement_mentions false head) (mentions_in false rest)
+          (mentions_in false second))
+        (elim (in_either name (statement_mentions false head) _ found) [
+          | inl here ↦ in_front name _ _ here
+          | inr later ↦ in_back name _ _ (in_appended rest second later)
+        ])
+
+  in_first : (first second : Option Body) (early late : List Mention)
+      → (IsInFound first → IsIn name early)
+      → (IsInFound second → IsIn name late)
+      → IsInFound (first_of first second)
+      → IsIn name (early ++ late)
+  in_first (some _) _ early late from_first _ found = in_front name early late (from_first found)
+  in_first none _ early late _ from_second found = in_back name early late (from_second found)
+
+  in_wrapped : (part : Option Body) (wrap : Body → Body) (names : List Mention)
+      → ((body : Body)
+          → (IsIn name (mentions_in false body) → IsIn name names)
+          → IsIn name (mentions_in false (wrap body))
+          → IsIn name names)
+      → (IsInFound part → IsIn name names)
+      → IsInFound (bind part λ it. some (wrap it))
+      → IsIn name names
+  in_wrapped (some body) _ _ keeps from_part = keeps body from_part
+  in_wrapped none _ _ _ _ = absurd
+
+  in_twice : (names : List Mention) → IsIn name (names ++ names) → IsIn name names
+  in_twice names found = elim (in_either name names names found) [ inl it ↦ it | inr it ↦ it ]
+
+  mod _ (number : ℕ) where
+    mutual
+      in_from_label :
+          (body : Body) → IsInFound (from_label number body) → IsIn name (mentions_in false body)
+      in_from_label skip found = absurd found
+      in_from_label (first ⨾ rest) found =
+          let all = statement_mentions false first ++ mentions_in false rest in
+          in_twice all (
+            in_first (bind (inside number first) λ part. some (append part rest))
+              (from_label number rest) all all
+              (in_wrapped (inside number first) (λ part. append part rest) all
+                (λ part from_part it.
+                  elim (in_either name (mentions_in false part) _ (in_appended part rest it)) [
+                    | inl here ↦ from_part here
+                    | inr later ↦ in_back name _ _ later
+                  ])
+                λ it. in_front name _ _ (in_inside first it))
+              (λ it. in_back name _ _ (in_from_label rest it)) found)
+
+      in_inside :
+          (it : Statement) → IsInFound (inside number it) → IsIn name (statement_mentions false it)
+      in_inside (Mir.label own) found = absurd (grind_qf only found)
+      in_inside (Mir.block body) found =
+          in_wrapped (from_label number body) (λ part. Mir.block part ⨾ skip) _
+            (λ part from_part it. from_part (rw (append-nil (mentions_in false part)) at it))
+            (in_from_label body) found
+      in_inside (Mir.loop body) found =
+          in_wrapped (from_label number body) (λ part. Mir.block part ⨾ Mir.loop body ⨾ skip) _
+            (λ part from_part it. elim (in_either name (mentions_in false part) _ it) [
+              | inl here ↦ from_part here
+              | inr later ↦ rw (append-nil (mentions_in false body)) at later
+            ])
+            (in_from_label body) found
+      in_inside (Mir.cond _ on_true on_false) found =
+          in_first (from_label number on_true) (from_label number on_false) _ _
+            (in_from_label on_true) (in_from_label on_false) found
+      in_inside (Mir.switch _ arms) found = in_inside_arms arms found
+      in_inside _ found = absurd found
+
+      in_inside_arms :
+          (arms : Arms) → IsInFound (inside_arms number arms) → IsIn name (arms_mentions false arms)
+      in_inside_arms (Mir.arm _ body rest) found =
+          in_first (from_label number body) (inside_arms number rest) _ _ (in_from_label body)
+            (in_inside_arms rest) found
+      in_inside_arms (Mir.otherwise body) found = in_from_label body found
+
+  in_entries : (body : Body) (count : ℕ)
+      → IsIn name (arms_mentions false (entries body count))
+      → IsIn name (mentions_in false body)
+  in_entries _ zero found = absurd found
+  in_entries body (suc number) found = elim (in_either name _ _ found) [
+    | inl here ↦ in_from_label number body here
+    | inr later ↦ in_entries body number later
+  ]
+
+  in_entered : (entry : Entry) (f : Mir.Function)
+      → IsIn name (mentions_in false (enter entry f).body)
+      → IsIn name (mentions_in false f.body)
+  in_entered Entry-variants.Start _ found = found
+  in_entered (Entry-variants.Resume _ _ count) f found =
+      in_entries f.body count
+        (rw (append-nil (arms_mentions false (entries f.body count))) at found)
+
+pub is_mentioned : (it : Function) (name : Mention)
+    → IsIn name (mentions_in false (function_of it).body)
+    → IsIn name (mentions_of it)
+is_mentioned it name found = by_test (eqb (length (mentions_in false (body_of it.body))) 0)
+  where
+    by_test : (test : Bool)
+        → let own = mentions_in false (body_of it.body) in
+          IsIn name (cond test own (own ++ gather head_mentions (map term_of it.generics.terms)))
+    by_test true = in_entered name it.entry (written_function_of it) found
+    by_test false = in_front name _ _ (in_entered name it.entry (written_function_of it) found)

@@ -1,0 +1,270 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Makes a proved program's executable. [`executable`] ensures that its bytes are built from the
+//! verdict's crates, and [`write_built`] writes only such bytes. Two things are trusted: that what antt
+//! accepted (`WasChecked`) makes those `IsVerified`, or `IsVerifiedWith` routines whose bytes are
+//! `IsAssembled`, if its axioms hold; and the steps around that call.
+
+ghost { from Rattle.assembled.specs.Assembled use IsBuiltWithRoutines };
+ghost { from Rattle.backend.specs.Build use Builds };
+ghost { from Rattle.sparse_file.specs.Writing use MayWrite, Writes };
+ghost { from Rattle.codegen.specs.Program use IsBuiltFrom, code_of };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from std.List use map };
+
+use crate::ids::Ids;
+use crate::{bodies, config, notes};
+use backend::{Built, Config, Program, Retry};
+use cli::arguments::{Arguments, Arm64Cpu, CrateType, Target, effective_soname};
+use cli::{disk, messages, mir_file};
+use codegen::BuildError;
+use object::Rope;
+use pool::Pool;
+use prover::Verdict;
+use runtime::RuntimeConfig;
+use std::fs::File;
+use std::io;
+
+#[never_panics]
+#[unconfined]
+pub fn write_executable(
+    arguments: &Arguments<'_>,
+    verdict: &Verdict,
+    ids: Ids,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<(), String> {
+    let arm64_os = match arguments.target {
+        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+        Target::X86_64Linux => None,
+    };
+    if let Some(os) = arm64_os {
+        ids.with_own()?;
+        let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+        let program = Program {
+            crates: verdict.crates(),
+            hints: &hints,
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: config,
+        };
+        let image = arm64_image(os, arguments, program, &[], pool)?;
+        return disk::write_executable_bytes(arguments.output, &image);
+    }
+    let bytes = executable(arguments, verdict, config, pool)?;
+    ids.with_own()?;
+
+    let (mut file, partial) = disk::begin_executable(arguments.output)?;
+    let outcome = write_built(&mut file, &bytes, verdict, config).map_err(|error| disk::cannot(
+        "write",
+        arguments.output,
+        &error,
+    ));
+    disk::end_executable(arguments.output, file, &partial, outcome)
+}
+
+/// Both builds and verdicts lower the same MIR for ARM64, on macOS and Linux. The verdict
+/// is about the source MIR. This native code generator is outside that proof.
+#[never_panics]
+#[unconfined]
+pub fn arm64_image(
+    os: arm64_macos::Arm64Os,
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    dylibs: &[&str],
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    arm64_image_with_crossings(os, arguments, program, &[], dylibs, pool)
+}
+
+#[never_panics]
+#[unconfined]
+pub fn arm64_image_with_crossings(
+    os: arm64_macos::Arm64Os,
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    extra_crossings: &[&arm64_macos::Crossing],
+    dylibs: &[&str],
+    _pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let cpu = arm64_cpu(arguments, os);
+    let output_kind = match arguments.crate_type {
+        CrateType::Bin => arm64_macos::Arm64OutputKind::Executable,
+        CrateType::Cdylib => arm64_macos::Arm64OutputKind::SharedLib,
+        CrateType::Staticlib => arm64_macos::Arm64OutputKind::StaticLib,
+    };
+    arm64_macos::compile_with_options(
+        os,
+        cpu,
+        output_kind,
+        program.crates,
+        program.crates,
+        extra_crossings,
+        arguments.crate_name,
+        dylibs,
+        arguments.dynamic_linker,
+        effective_soname(arguments),
+        program.limits,
+    )
+}
+
+/// The CPU that `--cpu` names, or else the usual one for `os`.
+#[never_panics]
+pub fn arm64_cpu(arguments: &Arguments<'_>, os: arm64_macos::Arm64Os) -> arm64_macos::Arm64Cpu {
+    match arguments.cpu {
+        Some(Arm64Cpu::Armv80A) => arm64_macos::Arm64Cpu::Armv80A,
+        Some(Arm64Cpu::Armv81Lse) => arm64_macos::Arm64Cpu::Armv81Lse,
+        None => os.default_cpu(),
+    }
+}
+
+/// The last `requires` is for a verdict with an `asm fn`.
+#[never_panics]
+fn write_built<level l>(
+    file: &mut File,
+    bytes: &Rope,
+    verdict: &Verdict,
+    sizes: RuntimeConfig,
+) -> io::Result<()>
+where
+    l >= 1,
+    logic l
+    requires allowed { MayWrite File-ghosts.allows file.old }
+    requires alone {
+        let it = verdict.now in
+        let config = record sizes { uses_avx512 = it.uses_avx512 } in
+        IsBuiltFrom it.limits config (map code_of it.crates) it.main bytes.now
+    }
+    requires with_routines {
+        let it = verdict.now in
+        IsBuiltWithRoutines it.assembly
+          (λ own. own)
+          it.limits
+          (record sizes { uses_avx512 = it.uses_avx512 })
+          (map code_of it.crates)
+          it.main
+          bytes.now
+    }
+    ensures { IfOk result λ _. Writes file.old [] file.new bytes.now }
+{
+    sparse_file::write_rope(file, bytes)
+}
+
+/// For another backend. It is trusted that the file has the verdict's crates, `main`, limits and steps,
+/// and that the program's `steps`, which antt checked (`WasChecked.steps_stated`), says `KeepsAllSteps` of
+/// the steps it lists.
+#[never_panics]
+#[unconfined]
+pub fn write_mir(arguments: &Arguments<'_>, verdict: Verdict, ids: Ids) -> Result<(), String> {
+    if !verdict.assembly().is_empty() {
+        return Err(String::from("error: a file of MIR can't hold an `asm fn`'s machine code"));
+    }
+
+    let (main, limits) = (verdict.main(), verdict.limits());
+    let hints = bodies::read_all(&arguments.bodies, limits)?;
+    let steps = verdict.steps().to_vec();
+    let file = mir_file::to_bytes(verdict.into_crates(), &hints, main, limits, steps);
+    ids.with_own()?;
+    disk::write(arguments.output, &file)
+}
+
+/// The second clause is for a verdict with an `asm fn`.
+#[never_panics]
+#[unconfined]
+fn executable<level l>(
+    arguments: &Arguments<'_>,
+    verdict: &Verdict,
+    sizes: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, String>
+where
+    l >= 1,
+    logic l
+    ensures alone {
+        let it = verdict.now in
+        let config = record sizes { uses_avx512 = it.uses_avx512 } in
+        IfOk result (IsBuiltFrom it.limits config (map code_of it.crates) it.main)
+    }
+    ensures with_routines {
+        let it = verdict.now in
+        IfOk result (
+          IsBuiltWithRoutines it.assembly
+            (λ own. own)
+            it.limits
+            (record sizes { uses_avx512 = it.uses_avx512 })
+            (map code_of it.crates)
+            it.main)
+    }
+{
+    let Some(assembly) = assembled::definitions_of(verdict.assembly()) else {
+        return Err(String::from("error: an `asm fn` has no machine code"));
+    };
+    let config = sizes.with_avx512(verdict.uses_avx512());
+    let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+
+    // This compiles the proved MIR itself, so it trusts no object.
+    let program = Program {
+        crates: verdict.crates(),
+        hints: hints.as_slice(),
+        assembly: assembly.as_slice(),
+        main: verdict.main(),
+        limits: verdict.limits(),
+        runtime: config,
+    };
+    let built = build(arguments, program, config::of_whole_build(arguments), pool)?;
+    Ok(built.bytes)
+}
+
+/// Builds the program, and prints the build's notes.
+#[never_panics]
+#[unconfined]
+pub fn build<level l>(
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    config: Config,
+    pool: &Pool,
+) -> Result<Built, String>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result λ it. Builds program it.bytes }
+{
+    let mut workers = config::workers(arguments, config, pool)?;
+    let built = worded(
+        arguments,
+        backend::build(program, config, &mut workers, pool),
+    )?;
+    if arguments.refuses_fallback {
+        check_optimized(&built.retries)?;
+    }
+
+    notes::of_build(&built, arguments.wants_notes())?;
+    Ok(built)
+}
+
+/// Fails if the build gave up an optimization.
+#[never_panics]
+fn check_optimized(retries: &[Retry]) -> Result<(), String> {
+    let Some(first) = retries.first() else {
+        return Ok(());
+    };
+    let cause = messages::build_error(&first.error, "main");
+    Err(format!("error: the first try failed, and `--no-fallback` allows no other: {cause}"))
+}
+
+#[never_panics]
+pub fn worded<T>(arguments: &Arguments<'_>, outcome: Result<T, BuildError>) -> Result<T, String>
+    ensures { IfOk result λ value. outcome ≡ Ok value }
+{
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!(
+            "error: {}",
+            messages::build_error(&error, &format!("{}::main", arguments.crate_name))
+        )),
+    }
+}

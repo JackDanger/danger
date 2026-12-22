@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the rule for the sum of a word's bytes finds: lanes of 16 bits added up, words of bytes, and
+-- the distances between bytes.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use result, total
+from Rattle.lanes_theory.specs.Lemmas.Folds.ByteSums use byte_sum, word_sum
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, Cond, LaneOp, Operand, VectorOp
+from Rattle.simplify.specs.Walk.Told use
+    Both, Has, Holding, Live, Stepped, ToldAt, Valued, WalkOk, Word, out_of
+from Rattle.simplify.specs.Walk.Told.Units use Anywhere, Defined, Under_scope, Wherever
+from Rattle.simplify.types use
+    walk-lanes-Line as Line, walk-lanes-widths-totals-Bytes as Bytes, walk-state-Dest as Dest,
+    walk-state-Walk as Walk
+from Rattle.walk_theory.specs.Facts use Fact
+from RattleLemmas.Widths use w16
+from RattleLemmas.Words use truncate
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond
+from std.List use List
+from std.Option use Option, Option as Maybe, none, some
+from std.Path use ◌≡◌
+
+-- the line adds lanes of 16 bits
+abbrev pub SumOf : Walk → Operand → Option Line → Type 0
+SumOf w a Option.none = Unit {0}
+SumOf w a (Option.some l) =
+    Defined w a (Option.some l) × (l.op ≡ LaneOp.Each BinOp.Add) × (l.w ≡ Width.W16)
+
+-- a is o with its own lanes from bit n on added to it
+abbrev pub Unfolded : Walk → Operand → ℕ → Option Operand → Type 0
+Unfolded w a n Option.none = Unit {0}
+Unfolded w a n (Option.some o) =
+    Under_scope w a o
+    × Wherever w (Holding a) λ area ρ m.
+      operand ρ a
+      ≡ result m.space.floats (LaneOp.Each BinOp.Add) Width.W16 (operand ρ o)
+          (result m.space.floats (LaneOp.Vector VectorOp.Shr) Width.W64 (operand ρ o) n)
+
+-- the line chooses among bytes
+abbrev pub ChosenBy : Walk → Cond → Operand → Option Line → Type 0
+ChosenBy w k a Option.none = Unit {0}
+ChosenBy w k a (Option.some l) =
+    Defined w a (Option.some l) × (l.op ≡ LaneOp.Choose k) × (l.w ≡ Width.W8)
+
+-- a holds the distances between the bytes of the two operands of the line
+abbrev pub Apart : Walk → Operand → Option Line → Type 0
+Apart w a Option.none = Unit {0}
+Apart w a (Option.some l) =
+    Under_scope w a l.lhs
+    × Under_scope w a l.rhs
+    × Wherever w (Holding a) λ area ρ m.
+      byte_sum (operand ρ a)
+      ≡ result m.space.floats (LaneOp.Vector VectorOp.SumAbs) Width.W8 (operand ρ l.lhs)
+          (operand ρ l.rhs)
+
+-- what an index past the end of a list of operands reads
+abbrev pub no_operand : Operand
+no_operand = Operand.Reg record { id = 0 }
+
+-- the sum of the bytes of the first n words of the list
+abbrev pub bytes_of : List Operand → ℕ → Regs → ℕ
+bytes_of ws n ρ = total n λ k. byte_sum (operand ρ (get_or ws k no_operand))
+
+-- the line that adds two words
+abbrev pub add_line : Operand → Operand → Line
+add_line a b = record { op = LaneOp.Each BinOp.Add; w = Width.W64; lhs = a; rhs = b }
+
+-- o is in scope wherever P is told
+abbrev pub Within : Walk → (List Fact → (ℕ → Bool) → Type 0) → Operand → Type 0
+Within w P o =
+    Live (out_of w) o × ((fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w → P fs sc → Has sc o)
+
+-- the words of b are in scope, and the sum of their bytes is that of the two operands' lanes, cut
+-- to 16 bits
+pub record Listed (w : Walk) (low high : Operand) (b : Bytes) : Type 0 where
+  pub some_left : 0 < b.len
+  pub few : b.len ≤ 8
+  pub size : length b.words ≡ 8
+  pub each : (k : ℕ) → k < b.len → Within w (Both low high) (get_or b.words k no_operand)
+  pub sum : Wherever w (Both low high) λ area ρ m.
+      truncate w16 (word_sum (operand ρ low) (operand ρ high))
+      ≡ truncate w16 (bytes_of b.words b.len ρ)
+
+-- What the walk down the sums has found: the words of f, and what is left in a and b.
+pub record Listing (w : Walk) (low high a b : Operand) (f : Bytes) : Type 0 where
+  pub few : f.len ≤ 8
+  pub size : length f.words ≡ 8
+  pub left : Within w (Both low high) a
+  pub right : Within w (Both low high) b
+  pub each : (k : ℕ) → k < f.len → Within w (Both low high) (get_or f.words k no_operand)
+  pub sum : Wherever w (Both low high) λ area ρ m.
+      truncate w16 (word_sum (operand ρ low) (operand ρ high))
+      ≡ truncate w16 (word_sum (operand ρ a) (operand ρ b) + bytes_of f.words f.len ρ)
+
+-- the word v, where z holds 0
+abbrev pub when_zero : Operand → Regs → ℕ → Maybe ℕ
+when_zero z ρ v = cond (eqb (operand ρ z) 0) (some v) none
+
+-- the total of a word of bytes
+abbrev pub total_word : Operand → Operand → Word
+total_word a z area ρ m = when_zero z ρ (byte_sum (operand ρ a))
+
+-- the lines from w to w' may stand before any rule that gives q from Q: together they give p from P
+pub record Before (w w' : Walk) (P Q : List Fact → (ℕ → Bool) → Type 0) (p q : Word) : Type 0 where
+  pub ok : WalkOk w'
+  pub stepped : Stepped w w'
+  pub next :
+      (w'' : Walk) (dest : Dest) (r : Operand) → Valued w' w'' dest Q q r → Valued w w'' dest P p r
+
+-- a has the word of o
+abbrev pub MovedFrom : Walk → Operand → Option Operand → Type 0
+MovedFrom w a Option.none = Unit {0}
+MovedFrom w a (Option.some o) =
+    Under_scope w a o
+    × Wherever w (Holding a) (λ area ρ m. operand ρ a ≡ operand ρ o)
+    × Anywhere w (Holding a) λ area ρ m. operand ρ a ≡ operand ρ o
+
+-- the first words of f are in scope
+abbrev pub Words : Bytes → List Fact → (ℕ → Bool) → Type 0
+Words f fs sc = (k : ℕ) → k < f.len → Has sc (get_or f.words k no_operand)
+
+-- the sum of their bytes, cut to 16 bits
+abbrev pub words_word : Bytes → Word
+words_word f area ρ m = some (truncate w16 (bytes_of f.words f.len ρ))
+
+abbrev pub low_word : Operand → Word
+low_word o area ρ m = some (truncate w16 (operand ρ o))
+
+-- what the rule for the low 16 bits of a leaves
+abbrev pub BytesTotal : Walk → Walk → Dest → Operand → Option Operand → Type 0
+BytesTotal w w' dest a Option.none = w' ≡ w
+BytesTotal w w' dest a (Option.some r) = Valued w w' dest (Holding a) (low_word a) r

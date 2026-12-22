@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A filled word of a table is in memory, whether it is the cache's or the executable's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use Chip, Follows, HasCode
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use IsValidWorld, World, may_read
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use is_fixed
+from Rattle.x64_refinement.specs.Internal.Statics use IsConstantDescriptor
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasTableData, table_runner
+from Rattle.x64_refinement.specs.Linking use Growth, Linking
+from RattleFunction.Processor use Image, Setting, in_cache
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Callee, to_function
+from RattleTables.Executable use Executable, IsPlaced, IsSharedWord, number_at
+from RattleTables.Proofs.Lists use value_in
+from RattleTables.Reads use AreTables
+from RattleTables.Stored use Tables
+from std.Bool use true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use bind, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (executable : Executable) where
+  at_start : (address : ℕ) → executable.byte (address + 0) ≡ executable.byte address
+  at_start address = ap executable.byte {x = address + 0} {y = address} (omega only)
+
+  number_has_bytes : (size address n : ℕ)
+      → number_at executable size address ≡ some n
+      → (i : ℕ) → i < size
+      → is_some (executable.byte (address + i)) ≡ true
+  number_has_bytes zero _ _ _ _ never = absurd (omega only never)
+  number_has_bytes (suc _) address _ found zero _ =
+      ap is_some (at_start address ∙ (bind_found (executable.byte address) _ found).1)
+  number_has_bytes (suc size) address _ found (suc i) inside =
+      let (_, _, rest) = bind_found (executable.byte address) _ found in
+      let (high, is_high, _) = bind_found (number_at executable size (address + 1)) _ rest in
+      let same : address + suc i ≡ address + 1 + i = omega only in
+      ap (λ a. is_some (executable.byte a)) same
+      ∙ number_has_bytes size (address + 1) high is_high i (omega only inside)
+
+  mod _ (placed : IsPlaced executable) (bytes : ℕ → ℕ)
+      (holds : (address n : ℕ) → executable.byte address ≡ some n → bytes address ≡ n) where
+    pub number_is_loaded : (size address : ℕ)
+        → ((i : ℕ) → i < size → is_some (executable.byte (address + i)) ≡ true)
+        → number_at executable size address ≡ some (load size address bytes)
+    unfolding load bind
+    number_is_loaded zero _ _ = refl
+    number_is_loaded (suc size) address present =
+        let (low, is_low) =
+          value_in (executable.byte address)
+            (ap is_some (sym (at_start address)) ∙ present 0 (omega only)) in
+        let is_high = number_is_loaded size (address + 1) λ i inside.
+          let same : address + 1 + i ≡ address + suc i = omega only in
+          ap (λ a. is_some (executable.byte a)) same ∙ present (suc i) (omega only inside) in
+        let is_whole : low + 256 * load size (address + 1) bytes ≡ load (suc size) address bytes =
+          omega only (holds address low is_low, (placed.bytes_fit address low is_low).2) in
+        (λ j. bind (is_low j) λ first. bind (is_high j) λ high. some (first + 256 * high))
+        ∙ ap some is_whole
+
+mod _ (executable : Executable) (image : Image) (growth : Growth) where
+  abbrev pub HoldsCache : Tables → (bytes : ℕ → ℕ) → Type 0
+  HoldsCache tables bytes =
+      (address : ℕ) → in_cache image address ≡ true → bytes address ≡ growth.bytes tables address
+
+  abbrev pub HasSharedWords : Type 0
+  HasSharedWords =
+      (tables : Tables) (bytes : ℕ → ℕ) (address n : ℕ)
+      → AreTables executable tables.view
+      → HoldsCache tables bytes
+      → IsSharedWord executable address
+      → tables.view.word address ≡ some n
+      → ((byte : ℕ)
+          → address ≤ byte
+          → byte < address + 8
+          → in_cache image byte && growth.is_fixed tables byte ≡ true)
+        × (load 8 address bytes ≡ n)
+
+  pub filled_word :
+      HasSharedWords
+      → executable.byte ≡ image.bytes
+      → (tables : Tables) (bytes : ℕ → ℕ) (address n : ℕ) → AreTables executable tables.view
+      → HoldsCache tables bytes
+      → ((byte own : ℕ) → image.bytes byte ≡ some own → bytes byte ≡ own)
+      → tables.view.word address ≡ some n
+      → ((0 < address) × (address + 8 ≤ 2 ^ 47))
+        × ((byte : ℕ)
+            → address ≤ byte
+            → byte < address + 8
+            → is_some (image.bytes byte) || in_cache image byte && growth.is_fixed tables byte
+              ≡ true)
+        × (load 8 address bytes ≡ n)
+  filled_word shared same tables bytes address n all holds has_image is_filled =
+      elim (all.words address n is_filled).1 [
+        | inl is_shared ↦
+            let (is_fixed, has_word) =
+              shared tables bytes address n all holds is_shared is_filled in
+            (elim is_shared.1 [
+              | inl inside ↦ omega only (inside, all.is_placed.cache_fits)
+              | inr inside ↦ omega only (inside, all.is_placed.words_fit)
+            ],
+              λ byte low high. grind_qf only (is_fixed byte low high), has_word)
+        | inr found ↦
+            let present = number_has_bytes executable 8 address n found in
+            let fits = λ (i : ℕ) (inside : i < 8).
+              let it = value_in (executable.byte (address + i)) (present i inside) in
+              all.is_placed.bytes_fit (address + i) it.0 it.1 in
+            (omega only ((fits 0 (omega only)).0, (fits 7 (omega only)).1),
+              λ byte low high.
+                let is_at : byte ≡ address + (byte - address) = omega only low in
+                let is_there : is_some (image.bytes byte) ≡ true =
+                  (λ j. is_some (sym same j (is_at j)))
+                  ∙ present (byte - address) (omega only high) in
+                grind_qf only is_there,
+              some-injective _ _ (
+                sym (
+                  number_is_loaded executable all.is_placed bytes
+                    (λ byte own is_own. has_image byte own ((λ j. sym same j byte) ∙ is_own)) 8
+                    address present)
+                ∙ found))
+      ]
+
+-- What the table runtime's proof takes from the linker's.
+pub record HasLinkedTables (linking : Linking) (linked : Linked) (setting : Setting) : Type 0 where
+  pub has_data : HasTableData linking linked setting
+  pub has_descriptor : (origin : ℕ) (callee : Callee)
+      → linking.IsConstant (to_function origin callee)
+      → IsConstantDescriptor linked setting.image (origin - 8) callee
+
+mod _ {linked : Linked} (chip : Chip) (follows : Follows chip) (linking : Linking)
+    (setting : Setting) (has_code : HasCode setting.image linked)
+    (given : HasLinkedTables linking linked setting)
+    (shared : HasSharedWords linking.executable setting.image linking.growth)
+    (same : linking.executable.byte ≡ setting.image.bytes)
+    (w : World (table_runner linked chip follows linking setting has_code)) (bytes : ℕ → ℕ)
+    (address n : ℕ) (valid : IsValidWorld w bytes)
+    (is_filled : w.tables.view.word address ≡ some n) where
+  pub reads_word :
+      ((0 < address) × (address < 2 ^ 47))
+      × ((byte : ℕ) → address ≤ byte → byte < address + 8 → may_read w byte ≡ true)
+      × (load 8 address bytes ≡ n)
+  reads_word =
+      let (is_low, is_there, has_word) =
+        filled_word linking.executable setting.image linking.growth shared same w.tables bytes
+          address n (given.has_data.are_tables _ valid.is_reachable) valid.holds_tables
+          valid.well_formed.has_image is_filled in
+      (omega only is_low, λ byte low high. grind_qf only (is_there byte low high), has_word)
+
+  pub word_is_off_stack :
+      0 < setting.stack.size
+      → (address + 8 ≤ setting.stack.start) ⊎ (end_of setting.stack ≤ address)
+  word_is_off_stack has_stack =
+      let (_, is_there, _) =
+        filled_word linking.executable setting.image linking.growth shared same w.tables bytes
+          address n (given.has_data.are_tables _ valid.is_reachable) valid.holds_tables
+          valid.well_formed.has_image is_filled in
+      grind_qf only (has_stack, is_there address, valid.well_formed.image_is_apart address,
+        is_there setting.stack.start, valid.well_formed.image_is_apart setting.stack.start)

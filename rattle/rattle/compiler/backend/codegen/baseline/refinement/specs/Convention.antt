@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calling convention, which is the same at every optimization level.
+--
+-- A function has two ways in. Way 0 is a direct call, where the types say how values are passed. Way 1
+-- is through a descriptor, where the two ends may know different things, so each argument takes one
+-- word, and the result's size alone says how it comes back.
+--
+-- `r10` points at the generic arguments' tables, and `r11` at the place for a result that goes by
+-- address. `r14` is the distance to this thread's thread locals, and `r15` is the stack's limit. In a
+-- register, the bits above a value's own are arbitrary.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, load, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp, Xmm,
+    Xmm0, Xmm1, Xmm2, Xmm3, Xmm4, Xmm5, Xmm6, Xmm7
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Encoding, Routine, Setting, function
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Syntax use Function, FunctionId, Ty, i128, raw_pointer, u128
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Callee, Value, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+from RattleTables.Table use descriptor
+from RattleTables.View use View
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ## Values
+
+abbrev pub type_of : Value → Concrete
+type_of unit = scalar Ty.unit
+type_of (bool _) = scalar Ty.bool
+type_of (int ty _) = scalar (Ty.int ty)
+type_of (float format _) = scalar (Ty.float format)
+type_of (maybe_nan format _) = scalar (Ty.maybe_nan format)
+type_of (ptr _) = scalar raw_pointer
+type_of (any_bytes ty _) = maybe_uninit_of ty
+type_of (aggregate ty _ _) = ty
+
+abbrev pub type_size : Declarations → Concrete → ℕ
+type_size declarations ty = elim (layout_of declarations ty) [
+  | some layout ↦ layout.size
+  | none ↦ 0
+]
+
+-- `actual i` is the machine's copy of the value's byte `i`.
+pub record Holds (declarations : Declarations) (Stands : Encoding) (value : Value) (actual : ℕ → ℕ)
+    : Type 0 where
+  pub layout : Layout
+  pub nans : ℕ
+  pub bytes : Bytes
+  pub has_layout : layout_of declarations (type_of value) ≡ some layout
+  pub encodes : layout.encode nans value ≡ some bytes
+  pub each : (i : ℕ) → i < layout.size → Stands (bytes i) (actual i)
+
+abbrev pub word_bytes : (word i : ℕ) → ℕ
+word_bytes word i = word / 256 ^ i % 256
+
+abbrev pub bytes_from : (address : ℕ) (bytes : ℕ → ℕ) (i : ℕ) → ℕ
+bytes_from address bytes i = bytes (address + i)
+
+abbrev pub padded : (size : ℕ) → ℕ
+padded size = (size + 7) / 8 * 8
+
+-- ## Signatures
+
+pub data Passing : Type 0 where
+  not_passed in_word in_two_words in_float by_address : Passing
+  in_many_words : (count : ℕ) → Passing  -- for results only
+
+pub record Signature : Type 0 where
+  pub parameters : List Passing
+  pub result : Passing
+
+abbrev pub passing_by_size : (size : ℕ) → Passing
+passing_by_size size =
+    cond (eqb size 0) not_passed
+      (cond (leb size 8) in_word (cond (leb size 16) in_two_words by_address))
+
+abbrev pub direct_passing : Declarations → Concrete → Passing
+direct_passing _ (scalar (Ty.float _)) = in_float
+direct_passing _ (scalar (Ty.maybe_nan _)) = in_float
+direct_passing declarations ty = passing_by_size (type_size declarations ty)
+
+abbrev pub returning_by_size : (size : ℕ) → Passing
+returning_by_size size =
+    cond (leb size 16) (passing_by_size size)
+      (cond (leb size 56) (in_many_words ((size + 7) / 8)) by_address)
+
+abbrev pub direct_returning : Declarations → Concrete → Passing
+direct_returning _ (scalar (Ty.float _)) = in_float
+direct_returning _ (scalar (Ty.maybe_nan _)) = in_float
+direct_returning declarations ty = returning_by_size (type_size declarations ty)
+
+abbrev pub word_passing : Concrete → Passing
+word_passing (scalar (Ty.int u128)) = by_address
+word_passing (scalar (Ty.int i128)) = by_address
+word_passing (scalar _) = in_word
+word_passing _ = by_address
+
+abbrev pub signature_by :
+    (Concrete → Passing) → (arguments : List Value) (result : Concrete) → Signature
+signature_by passing arguments result = record {
+  parameters = map (λ value. passing (type_of value)) arguments;
+  result = passing result;
+}
+
+abbrev pub direct_signature :
+    Declarations → (arguments : List Value) (returned : Concrete) → Signature
+direct_signature declarations arguments returned =
+    record (signature_by (direct_passing declarations) arguments returned) {
+      result = direct_returning declarations returned;
+    }
+
+abbrev pub descriptor_signature :
+    Declarations → (arguments : List Value) (returned : Concrete) → Signature
+descriptor_signature declarations arguments returned =
+    record (signature_by word_passing arguments returned) {
+      result = returning_by_size (type_size declarations returned);
+    }
+
+-- A generic function passes a value by address if its layout depends on a parameter, so its
+-- signature is `declared`. The linker's routines take and give words. Without `by_size`, as in the
+-- bootstrap's backend, a result too takes one word through a descriptor.
+abbrev pub signature_of :
+    Declarations
+    → (by_size : Bool) (declared : FunctionId → Signature) → Routine
+    → (arguments : List Value) → Signature
+signature_of declarations _ declared (function callee result zero) arguments =
+    cond (eqb (length callee.generic_args) 0) (direct_signature declarations arguments result)
+      (declared callee.id)
+signature_of declarations by_size _ (function _ result (suc _)) arguments =
+    record (signature_by word_passing arguments result) {
+      result =
+          cond by_size (descriptor_signature declarations arguments result).result
+            (word_passing result);
+    }
+signature_of _ _ _ _ arguments = signature_by word_passing arguments (scalar Ty.unit)
+
+-- ## Where the arguments' words go
+
+abbrev pub word_register : ℕ → Register
+word_register index = get_or [ Rdi, Rsi, Rdx, Rcx, R8 ] index R9
+
+abbrev pub result_register : ℕ → Register
+result_register index = get_or [ Rax, Rdx, Rcx, Rsi, Rdi, R8 ] index R9
+
+abbrev pub float_register : ℕ → Xmm
+float_register index = get_or [ Xmm0, Xmm1, Xmm2, Xmm3, Xmm4, Xmm5, Xmm6 ] index Xmm7
+
+pub data Slot : Type 0 where
+  word_slot float_slot stack_slot : (index : ℕ) → Slot
+
+-- How many slots of each kind are taken.
+pub record Taken : Type 0 where
+  pub words : ℕ
+  pub floats : ℕ
+  pub stack : ℕ
+
+abbrev pub none_taken : Taken
+none_taken = record { words = 0; floats = 0; stack = 0 }
+
+abbrev pub next_word : Taken → Slot
+next_word taken = cond (ltb taken.words 6) (word_slot taken.words) (stack_slot taken.stack)
+
+abbrev pub next_slot : Passing → Taken → Slot
+next_slot in_float taken = cond (ltb taken.floats 8) (float_slot taken.floats) (next_word taken)
+next_slot _ taken = next_word taken
+
+abbrev pub take_slot : Slot → Taken → Taken
+take_slot (word_slot _) taken = record taken { words = taken.words + 1 }
+take_slot (float_slot _) taken = record taken { floats = taken.floats + 1 }
+take_slot (stack_slot _) taken = record taken { stack = taken.stack + 1 }
+
+abbrev pub take_next : Passing → Taken → Taken
+take_next passing taken = take_slot (next_slot passing taken) taken
+
+abbrev pub after_argument : Passing → Taken → Taken
+after_argument not_passed taken = taken
+after_argument in_two_words taken = take_next in_word (take_next in_word taken)
+after_argument passing taken = take_next passing taken
+
+abbrev pub after_arguments : List Passing → Taken → Taken
+after_arguments [] taken = taken
+after_arguments (first ∷ rest) taken = after_arguments rest (after_argument first taken)
+
+-- ## Calls
+
+-- The stack that lies below the limit, for the routines that don't check it.
+abbrev pub reserved_stack : Program → ℕ
+reserved_stack _ = 4112
+
+abbrev pub callee_saved : List Register
+callee_saved = [ Rbx, Rbp, R12, R13, R14, R15 ]
+
+-- Otherwise the callee faults once it has its frame.
+abbrev pub CountsAgree : Program → Callee → Type 0
+CountsAgree program callee =
+    (f : Function)
+    → program.functions callee.id ≡ some f
+    → length callee.generic_args ≡ f.generics.parameter_count
+
+-- A generic function gets its descriptor, however it is called.
+abbrev pub HasDescriptor : View → Callee → (address : ℕ) → Type 0
+HasDescriptor view callee address =
+    0 < length callee.generic_args → view.table_at address ≡ some (descriptor callee)
+
+-- One call, which starts with the core `start`.
+mod _ (setting : Setting) (signature : Signature) (start : Core) where
+  abbrev pub return_address : ℕ
+  return_address = load 8 (start.register Rsp) start.bytes
+
+  abbrev pub slot_word : Slot → ℕ
+  slot_word (word_slot index) = start.register (word_register index)
+  slot_word (float_slot index) = start.xmm (float_register index)
+  slot_word (stack_slot index) = load 8 (start.register Rsp + 8 + 8 * index) start.bytes
+
+  -- The callee may overwrite the words that are passed on the stack, but not what they point to.
+  abbrev pub arguments_end : ℕ
+  arguments_end =
+      start.register Rsp + 8 + 8 * (after_arguments signature.parameters none_taken).stack
+
+  -- Where a value that goes by address is. It needs no alignment, but is padded to whole words.
+  abbrev pub place_for : Concrete → (address : ℕ) → Range
+  place_for ty address = range address (padded (type_size setting.program.declarations ty))
+
+  abbrev pub result_place : (result : Concrete) → Range
+  result_place result = elim signature.result [
+    | by_address ↦ place_for result (start.register R11)
+    | _ ↦ range arguments_end 0
+  ]
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) where
+    -- These bytes are in a caller's frame, where MIR can't reach them.
+    pub record IsInCaller (part : Range) : Type 0 where
+      pub is_above : (arguments_end ≤ part.start) × (end_of part ≤ end_of setting.stack)
+      pub each : (address : ℕ) → in_range part address ≡ true → is_private address ≡ true
+
+    -- An argument may share its place with the result, so the callee has to read it first.
+    abbrev pub HasArgument : Passing → Value → Taken → Type 0
+    HasArgument not_passed _ _ = Unit
+    HasArgument in_two_words value taken = Holds setting.program.declarations Stands value (
+        word_bytes
+          (slot_word (next_word taken) + 2 ^ 64 * slot_word (next_word (take_next in_word taken))))
+    HasArgument by_address value taken =
+        let address = slot_word (next_word taken) in
+        IsInCaller (place_for (type_of value) address)
+        × Holds setting.program.declarations Stands value (bytes_from address start.bytes)
+    HasArgument passing value taken =
+        Holds setting.program.declarations Stands value
+          (word_bytes (slot_word (next_slot passing taken)))
+
+    abbrev pub HasArguments : List Passing → List Value → Taken → Type 0
+    HasArguments (passing ∷ others) (value ∷ rest) taken =
+        HasArgument passing value taken × HasArguments others rest (after_argument passing taken)
+    HasArguments _ _ _ = Unit
+
+    pub record IsStart (view : View) (callee : Callee) (arguments : List Value) (result : Concrete)
+        : Type 0 where
+      pub has_arguments : HasArguments signature.parameters arguments none_taken
+      pub has_descriptor :
+          CountsAgree setting.program callee → HasDescriptor view callee (start.register R10)
+      pub has_result_place : IsInCaller (result_place result)
+      pub can_return : IsUserAddress return_address
+      pub is_aligned : start.register Rsp % 16 ≡ 8
+      pub has_thread_pointer : start.register R14 ≡ wrap setting.thread_pointer
+      pub has_limit : start.register R15 ≡ setting.stack.start + reserved_stack setting.program
+      pub is_above_limit : start.register R15 ≤ start.register Rsp + 8
+
+  -- The bytes that a result comes back in.
+  abbrev pub result_bytes : Core → ℕ → ℕ
+  result_bytes s = elim signature.result [
+    | by_address ↦ bytes_from (start.register R11) s.bytes
+    | in_float ↦ word_bytes (s.xmm Xmm0)
+    | in_two_words ↦ word_bytes (s.register Rax + 2 ^ 64 * s.register Rdx)
+    | in_many_words _ ↦ λ index. word_bytes (s.register (result_register (index / 8))) (index % 8)
+    | _ ↦ word_bytes (s.register Rax)
+  ]
+
+  pub record HasReturned (Stands : Encoding) (result : Value) (pc : ℕ) (s : Core) : Type 0 where
+    pub has_result : Holds setting.program.declarations Stands result (result_bytes s)
+    pub is_back : (pc ≡ return_address) × (s.register Rsp ≡ start.register Rsp + 8)
+    pub keeps_registers : map s.register callee_saved ≡ map start.register callee_saved

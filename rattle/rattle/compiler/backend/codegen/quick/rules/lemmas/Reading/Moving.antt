@@ -1,0 +1,621 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How code that runs by itself is put together.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use State, only, perform, step
+from Rattle.flat_ir.specs.Program use further, op_at
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Op
+from Rattle.flat_rules.specs.Lemmas.Knowing use AreQuiet, adds_informed, still_informed
+from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use flat_obeys
+from Rattle.flat_rules.specs.Lemmas.Reading.Objects use around_still, inside_is_shared
+from Rattle.flat_rules.specs.Lemmas.Sound use still_sound
+use Rattle.flat_rules.specs.Lemmas.Stepping
+from Rattle.flat_rules.specs.Lemmas.Stepping use Makes, move_makes
+from Rattle.flat_rules.specs.Lemmas.Steps use arrived, by_going, moves, runs, steps_then
+from Rattle.flat_rules.specs.Reading.Data use
+    Datum, IsEarlier, Regs, blank, memory, scalar, vector, words
+from Rattle.flat_rules.specs.Reading.Known use
+    Code, Is, IsHere, IsInside, IsNoLater, IsSettled, Mark, Run, base, reader_of, this
+from Rattle.flat_rules.specs.Reading.Moving use
+    Allowed, Changes, Facts, IsFurther, IsNew, IsWithin, Made, Moves, Travels, mark_at, nothing
+from Rattle.flat_rules.specs.Running use IsAt, Runs, Steps, moves_on
+from Rattle.flat_stages.specs.Building use
+    GivesIn, IsMore, IsQuiet, Slides, falls_through, stays, steps
+from Rattle.o3_interface.specs.Frame use space
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.o3_interface.specs.Lowered use EveryStep, MirState, Points, held_at
+from Rattle.o3_rules.specs.Lemmas.Machine.Loops use knowing_more
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use by_steps
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Known use Known, Scope
+use Rattle.o3_tracking.specs.Reading.Statements
+from Rattle.o3_tracking.specs.Reading.Statements use At
+from Rattle.o3_tracking.specs.Tracks use Tracks
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleFunction.Agreement use IsWellFormed
+from RattleLanguage.Bytes use range
+from RattleMachine.Thread use Computation
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Run) where
+  abbrev pub symbol : ℕ → ℕ
+  symbol = (space it.call.frame).symbol
+
+  abbrev pub in_state : Regs → State → Regs
+  in_state regs later = record regs { state = later }
+
+  pub is_here : {position : ℕ} (regs : Regs) {now : State}
+      → Is it (some position) regs now
+      → IsHere it position regs.state
+  is_here _ (other, same, equal, here) = rw (some-injective _ other same, ← equal) here
+
+  pub knowing_here :
+      {points : Points (this it).mid} {tree : Computation} {now : MirState} {position : ℕ}
+      {Holds : Facts} (More : Facts)
+      → ((regs : Regs) (bytes : Bytes)
+          → IsHere it position regs.state
+          → More regs bytes
+          → Holds regs bytes)
+      → At (reader_of it) points tree now (some position) Holds
+      → At (reader_of it) points tree now (some position) More
+  knowing_here {position} More implies at = record {
+    goes = λ is_running.
+        knowing_more it.call.frame (this it).mid _
+          (Statements.IsAt (reader_of it) (some position) More)
+          (λ _ bytes (regs, is, more). (regs, is, implies regs bytes (is_here regs is) more))
+          (at.goes is_running);
+  }
+
+  -- ## One step
+
+  mod _ {position : ℕ} {now : State} (here : IsHere it position now) where
+    pub is_at : (op : Op) → get_elem? it.program.ops position ≡ some op → IsAt it.program now op
+    is_at _ found = record {
+      has_op = rw here.position found;
+      may_run = rw here.is_quiet.has_nothing.0;
+    }
+
+    pub here_after : (later : State)
+        → Stepping.Changes it.program it.placement symbol now later
+        → (later.position ≡ suc now.position)
+          × (falls_through (op_at it.program now.position) ≡ true)
+        → later.base ≡ now.base
+        → IsQuiet it.program it.placement symbol later
+        → IsHere it (suc position) later
+    here_after later changes next base quiet = record {
+      position = next.0 ∙ rw here.position;
+      base = base ∙ here.base;
+      is_quiet = quiet;
+      is_sound =
+          still_sound it.program it.placement symbol it.is_shaped now here.is_sound later changes;
+      is_informed =
+          still_informed it.program it.placement symbol it.is_shaped now here.is_sound
+            here.is_informed later changes (inr next);
+    }
+
+    -- The operation touches no memory, and the next one follows.
+    pub falling :
+        {held : Held} {Next : State → Bytes → Type 0} {bytes : Bytes} (op : Op) (later : State)
+        → get_elem? it.program.ops position ≡ some op
+        → step it.program it.placement now symbol op ≡ some (only it.program it.placement now later)
+        → (later.position ≡ suc now.position) × (falls_through op ≡ true) × (later.base ≡ now.base)
+        → IsQuiet it.program it.placement symbol later
+        → (IsHere it (suc position) later → Next later bytes)
+        → Steps it.call.frame it.program it.placement held Next now bytes
+    falling op later found stepped (next, falls, base) quiet rest =
+        let at = is_at op found in
+        let moved = moves it.program it.placement now symbol op at here.is_quiet.goes_on stepped in
+        let changes =
+          subst (Makes it.program it.placement symbol now) moved
+            (move_makes it.program it.placement symbol now) λ _. 0 in
+        by_going it.is_running op at later stepped (
+          arrived it.is_running (
+            rest (
+              here_after later changes
+                (next, rw (op_found it.program now.position op at.has_op) falls) base quiet)))
+
+  -- ## What may change
+
+  mod _ (made : Made) where
+    -- The second allows what the first does, unless it is new.
+    pub record Covers (less more : Allowed) : Type 0 where
+      pub variables : (variable : ℕ)
+          → less.Variable variable
+          → more.Variable variable ⊎ (made.variables ≤ variable)
+      pub hidden : (object offset : ℕ)
+          → less.Hidden object offset
+          → more.Hidden object offset ⊎ IsNew it made more.objects object
+      pub objects : less.objects ≤ more.objects
+      pub addresses : (address : ℕ)
+          → less.Address address
+          → more.Address address
+            ⊎ ((object : ℕ) × IsNew it made more.objects object
+                × IsInside it (range address 1) object)
+
+    pub covers_itself : (allowed : Allowed) → Covers allowed allowed
+    covers_itself _ = record {
+      variables = λ _ own. inl own;
+      hidden = λ _ _ own. inl own;
+      objects = omega only;
+      addresses = λ _ own. inl own;
+    }
+
+    pub covers_nothing : (allowed : Allowed) → Covers nothing allowed
+    covers_nothing _ = record {
+      variables = λ _ never. absurd never;
+      hidden = λ _ _ never. absurd never;
+      objects = omega only;
+      addresses = λ _ never. absurd never;
+    }
+
+    pub no_further : IsFurther it made made
+    no_further = record {
+      counts = omega only;
+      scope = inl refl;
+      inner = λ begins. (begins, inl refl);
+    }
+
+    pub further_still : {middle last : Made}
+        → IsFurther it made middle
+        → IsFurther it middle last
+        → IsFurther it made last
+    further_still first second = record {
+      counts = omega only (first.counts, second.counts);
+      scope = elim second.scope [
+        | inl same ↦ rw same first.scope
+        | inr inner ↦ elim first.scope [
+          | inl same ↦ inr (rw (← same) inner)
+          | inr outer ↦ inr (further outer inner)
+        ]
+      ];
+      inner = λ begins.
+          let (began, late) = second.inner begins in
+          let (earlier, early) = first.inner began in
+          (earlier,
+            elim late [
+              | inl same ↦ rw same early
+              | inr (differs, inside) ↦ elim early [
+                | inl same ↦ inr (rw (← same) (differs, inside))
+                | inr (is_open, outer) ↦ inr (is_open, further outer inside)
+              ]
+            ]);
+    }
+
+    pub unchanged : (allowed : Allowed) (regs : Regs) (bytes : Bytes)
+        → regs.state.base ≡ base it
+        → Changes it made allowed regs bytes regs bytes
+    unchanged _ _ _ has_base = record {
+      values = λ _ _. refl;
+      variables = λ _ _. inl refl;
+      hidden = λ _ _. inl refl;
+      same = (refl, refl);
+      has_base = has_base;
+      memory = λ _ _. inl refl;
+      are_bytes = λ own. own;
+    }
+
+    mod _ {more : Made} (onward : IsFurther it made more) where
+      pub still_new : (bound larger object : ℕ)
+          → bound ≤ larger
+          → IsNew it more bound object
+          → IsNew it made larger object
+      still_new _ _ _ grows (late, inl lasts) = (omega only (late, grows, onward.counts), inl lasts)
+      still_new _ _ _ grows (late, inr (inl inside)) = (omega only (late, grows, onward.counts),
+          inr (inl (elim onward.scope [
+            | inl same ↦ rw (← same) inside
+            | inr outer ↦ further outer inside
+          ])))
+      still_new _ _ _ grows (late, inr (inr (begins, differs, inside))) =
+          let (began, how) = onward.inner begins in
+          (omega only (late, grows, onward.counts),
+            inr (inr (elim how [
+              | inl same ↦ (began, rw (← same) differs, rw (← same) inside)
+              | inr (is_open, outer) ↦ (began, is_open, further outer inside)
+            ])))
+
+      pub marks_further : IsNoLater it (mark_at made) (mark_at more)
+      marks_further = record {
+        objects = omega only onward.counts;
+        inner = λ begins.
+            let (began, how) = onward.inner begins in
+            (began,
+              inr (elim how [
+                | inl same ↦ inl (sym same)
+                | inr (is_open, inside) ↦ inr (is_open, inr (inr inside))
+              ]));
+      }
+
+      pub still_no_later :
+          {mark : Mark} → IsNoLater it mark (mark_at made) → IsNoLater it mark (mark_at more)
+      still_no_later {mark} order = record {
+        objects = omega only (order.objects, onward.counts);
+        inner = λ begins.
+            let (began, how) = onward.inner begins in
+            let (earlier, before) = order.inner began in
+            (earlier,
+              elim before [
+                | inl none_is ↦ inl none_is
+                | inr (inl same) ↦ rw same (marks_further.inner begins).1
+                | inr (inr (is_open, around)) ↦ inr (
+                    inr (is_open,
+                      elim how [
+                        | inl same ↦ rw same around
+                        | inr (differs, inside) ↦
+                            around_still it mark.inner made.inner more.inner around
+                              (differs, inr (inr inside))
+                      ]))
+              ]);
+      }
+
+      pub still_within : {scope : Scope} → IsWithin it made scope → IsWithin it more scope
+      still_within within = record {
+        depth = omega only (within.depth, onward.counts);
+        storages = λ object listed.
+            let (early, place) = within.storages object listed in
+            (early,
+              elim onward.scope [
+                | inl same ↦ rw same place
+                | inr inner ↦
+                    inr (elim place [ inl same ↦ rw same inner | inr outer ↦ further outer inner ])
+              ]);
+        roots =
+            (elim onward.scope [
+              | inl same ↦ rw same within.roots.0
+              | inr inner ↦ inr (elim within.roots.0 [
+                | inl top ↦ rw (← top) inner
+                | inr outer ↦ further outer inner
+              ])
+            ],
+              λ begins.
+                let (began, how) = onward.inner begins in
+                elim how [
+                  | inl same ↦ rw same (within.roots.1 began)
+                  | inr inward ↦ inr (inr (inside_is_shared it _ _ (within.roots.1 began) inward))
+                ]);
+        variables =
+            λ local variable used. omega only (within.variables local variable used, onward.counts);
+        rooms = λ object local owned. omega only (within.rooms object local owned, onward.counts);
+        loans = λ loan place listed is_home.
+            let (earlier, before) = within.loans loan place listed is_home in
+            (still_earlier place _ earlier, still_no_later before);
+        pins = λ value is_pin. omega only (within.pins value is_pin, onward.counts);
+      }
+        where
+          still_earlier : (place : Datum) (size : ℕ)
+              → IsEarlier place size made.position
+              → IsEarlier place size more.position
+          still_earlier (scalar _ _) _ early = omega only (early, onward.counts)
+          still_earlier (vector _) _ early = omega only (early, onward.counts)
+          still_earlier (words _) _ early =
+              λ index inside. omega only (early index inside, onward.counts)
+          still_earlier (memory _) _ early = omega only (early, onward.counts)
+          still_earlier blank _ _ = tt
+
+      pub changes_then : {first second allowed : Allowed} {a b c : Regs} {x y z : Bytes}
+          → Covers first allowed × Covers second allowed
+          → Changes it made first a x b y
+          → Changes it more second b y c z
+          → Changes it made allowed a x c z
+      changes_then (covers, also) early late = record {
+        values = λ index below.
+            late.values index (omega only (below, onward.counts)) ∙ early.values index below;
+        variables = λ variable below.
+            elim (late.variables variable (omega only (below, onward.counts))) [
+              | inl same ↦ elim (early.variables variable below) [
+                | inl again ↦ inl (same ∙ again)
+                | inr may ↦ elim (covers.variables variable may) [
+                  | inl own ↦ inr own
+                  | inr new ↦ absurd (omega only (new, below))
+                ]
+              ]
+              | inr may ↦ elim (also.variables variable may) [
+                | inl own ↦ inr own
+                | inr new ↦ absurd (omega only (new, below))
+              ]
+            ];
+        hidden = λ object offset. elim (late.hidden object offset) [
+          | inl same ↦ elim (early.hidden object offset) [
+            | inl again ↦ inl (same ∙ again)
+            | inr (inl may) ↦ inr (covers.hidden object offset may)
+            | inr (inr new) ↦ inr (inr (omega only (new.0, covers.objects), new.1))
+          ]
+          | inr (inl may) ↦ inr (also.hidden object offset may)
+          | inr (inr new) ↦ inr (inr (still_new _ _ object also.objects new))
+        ];
+        same = (late.same.0 ∙ early.same.0, late.same.1 ∙ early.same.1);
+        has_base = early.has_base;
+        memory = λ address seen. elim (late.memory address seen) [
+          | inl same ↦ elim (early.memory address seen) [
+            | inl again ↦ inl (same ∙ again)
+            | inr (inl may) ↦ inr (covers.addresses address may)
+            | inr (inr (object, new, inside)) ↦
+                inr (inr (object, (omega only (new.0, covers.objects), new.1), inside))
+          ]
+          | inr (inl may) ↦ inr (also.addresses address may)
+          | inr (inr (object, new, inside)) ↦
+              inr (inr (object, still_new _ _ object also.objects new, inside))
+        ];
+        are_bytes = λ own. late.are_bytes (early.are_bytes own);
+      }
+
+  -- ## Moves
+
+  -- What the code may take for granted.
+  pub record IsReady (made : Made) (known : Known) (now : MirState) : Type 0 where
+    pub scope : Scope
+    pub any_bytes : Bytes
+    pub is_within : IsWithin it made scope
+    pub is_settled : IsSettled it scope known now
+    pub well_formed : IsWellFormed (setting it.call) now.memory any_bytes
+
+  pub still_ready : {made more : Made} {known : Known} {now : MirState}
+      → IsFurther it made more
+      → IsReady made known now
+      → IsReady more known now
+  still_ready {made} onward ready = record {
+    scope = ready.scope;
+    any_bytes = ready.any_bytes;
+    is_within = still_within made onward ready.is_within;
+    is_settled = ready.is_settled;
+    well_formed = ready.well_formed;
+  }
+
+  abbrev pub Arrives :
+      Made
+      → Code it
+      → Allowed
+      → (Gives : Regs → Bytes → Facts) → Regs
+      → Bytes
+      → State
+      → Bytes
+      → Type 0
+  Arrives made to allowed Gives regs bytes later new =
+      (next : Regs) × Is it to next later
+      × Changes it made allowed regs bytes next new
+      × Gives regs bytes next new
+
+  mod _ {made : Made} {known : Known} {now : MirState} {allowed : Allowed} {Needs : Facts}
+      {Gives : Regs → Bytes → Facts} where
+    pub moves_never : {from : ℕ} {to : Code it}
+        → ((regs : Regs) (bytes : Bytes) → ¬ (Needs regs bytes))
+        → Travels it made (some from) to known now allowed Needs Gives
+    moves_never never = record {
+      runs = λ _ _ _ _ _ _ _ _ _ needs _ _ _. record {
+        goes = λ _.
+            Tracks.by_stopping
+              λ _ bytes (regs, _, first). absurd (never regs bytes (needs regs bytes first).1);
+      };
+    }
+
+    pub moves_learning : {from : ℕ} {to : Code it} (test : Bool)
+        → ((regs : Regs) (bytes : Bytes) → Needs regs bytes → test ≡ true)
+        → (test ≡ true → Travels it made (some from) to known now allowed Needs Gives)
+        → Travels it made (some from) to known now allowed Needs Gives
+    moves_learning true _ moving = moving refl
+    moves_learning false says _ = moves_never λ regs bytes needed. cc only (says regs bytes needed)
+
+    pub moves_when_ready : {from to : Code it}
+        → (IsReady made known now → Travels it made from to known now allowed Needs Gives)
+        → Travels it made from to known now allowed Needs Gives
+    moves_when_ready moving = record {
+      runs = λ scope any_bytes First Then points tree within settled valid.
+          (moving (record {
+            scope = scope;
+            any_bytes = any_bytes;
+            is_within = within;
+            is_settled = settled;
+            well_formed = valid;
+          })).runs
+            scope any_bytes First Then points tree within settled valid;
+    }
+
+    pub moves_to : {from to same : Code it}
+        → to ≡ same
+        → Travels it made from same known now allowed Needs Gives
+        → Travels it made from to known now allowed Needs Gives
+    moves_to {from} equal =
+        subst⁻¹ (λ code. Travels it made from code known now allowed Needs Gives) equal
+
+    pub moves_nothing : {position : ℕ}
+        → ((regs : Regs) (bytes : Bytes)
+            → IsHere it position regs.state
+            → AreBytes bytes × Needs regs bytes
+            → Gives regs bytes regs bytes)
+        → Travels it made (some position) (some position) known now allowed Needs Gives
+    moves_nothing gives = record {
+      runs = λ _ _ First _ _ _ _ _ _ needs then rest count.
+          knowing_here First
+            (λ regs bytes here first.
+              then regs bytes regs bytes first (unchanged made allowed regs bytes here.base)
+                (gives regs bytes here (needs regs bytes first)))
+            (rest count);
+    }
+
+    pub moves_by_steps : {from : ℕ} {to : Code it}
+        → ((regs : Regs) (bytes : Bytes)
+            → IsHere it from regs.state
+            → AreBytes bytes × Needs regs bytes
+            → Steps it.call.frame it.program it.placement
+                (held_at it.call.frame now)
+                (Arrives made to allowed Gives regs bytes)
+                regs.state bytes)
+        → Travels it made (some from) to known now allowed Needs Gives
+    moves_by_steps stepping = record {
+      runs = λ _ _ _ _ _ _ _ _ _ needs then rest count.
+          by_steps
+            (λ regs bytes is first.
+              steps_then it.is_running
+                (λ _ new (next, is_next, changes, gives).
+                  arrived it.is_running
+                    (next, is_next, then regs bytes next new first changes gives))
+                (stepping regs bytes (is_here regs is) (needs regs bytes first)))
+            (rest count);
+    }
+
+    pub moves_less :
+        {from to : Code it} {fewer : Allowed} {Asks : Facts} {Offers : Regs → Bytes → Facts}
+        → Covers made fewer allowed
+        → ((regs : Regs) (bytes : Bytes) → AreBytes bytes → Needs regs bytes → Asks regs bytes)
+        → ((regs : Regs) (bytes : Bytes) (next : Regs) (new : Bytes)
+            → AreBytes bytes × Needs regs bytes
+            → Changes it made fewer regs bytes next new
+            → Offers regs bytes next new
+            → Gives regs bytes next new)
+        → Travels it made from to known now fewer Asks Offers
+        → Travels it made from to known now allowed Needs Gives
+    moves_less covers asks gives moving = record {
+      runs = λ scope any_bytes First Then points tree within settled valid needs then.
+          moving.runs scope any_bytes First Then points tree within settled valid
+            (λ regs bytes first.
+              let (are_bytes, needed) = needs regs bytes first in
+              (are_bytes, asks regs bytes are_bytes needed))
+            λ regs bytes next new first changes offers.
+              then regs bytes next new first
+                (changes_then made (no_further made) (covers_nothing made allowed, covers)
+                  (unchanged made nothing regs bytes changes.has_base) changes)
+                (gives regs bytes next new (needs regs bytes first) changes offers);
+    }
+
+    pub moves_then :
+        (more : Made) {from middle to : Code it} {first second : Allowed} {Between : Facts}
+        {Gave Adds : Regs → Bytes → Facts}
+        → IsFurther it made more
+        → Covers made first allowed × Covers made second allowed
+        → Travels it made from middle known now first Needs Gave
+        → ((regs : Regs) (bytes : Bytes) (next : Regs) (new : Bytes)
+            → AreBytes bytes × Needs regs bytes
+            → Changes it made first regs bytes next new
+            → Gave regs bytes next new
+            → Between next new)
+        → Travels it more middle to known now second Between Adds
+        → ((regs : Regs) (bytes : Bytes) (half : Regs) (between : Bytes) (next : Regs) (new : Bytes)
+            → AreBytes bytes × Needs regs bytes
+            → Changes it made first regs bytes half between × Gave regs bytes half between
+            → Changes it more second half between next new × Adds half between next new
+            → Gives regs bytes next new)
+        → Travels it made from to known now allowed Needs Gives
+    moves_then _ {first} {Gave} onward covers early between late gives = record {
+      runs = λ scope any_bytes First Then points tree within settled valid needs then rest.
+          let Middle : Facts = λ next new.
+            (regs : Regs) × (bytes : Bytes) × First regs bytes
+            × Changes it made first regs bytes next new
+            × Gave regs bytes next new in
+          early.runs scope any_bytes First Middle points tree within settled valid needs
+            (λ regs bytes _ _ was changes gave. (regs, bytes, was, changes, gave))
+            (late.runs scope any_bytes Middle Then points tree (still_within made onward within)
+              settled valid
+              (λ next new (regs, bytes, was, changes, gave).
+                let needed = needs regs bytes was in
+                (changes.are_bytes needed.0, between regs bytes next new needed changes gave))
+              (λ middle held next new (regs, bytes, was, changes, gave) again adds.
+                then regs bytes next new was (changes_then made onward covers changes again) (
+                  gives regs bytes middle held next new (needs regs bytes was) (changes, gave)
+                    (again, adds)))
+              rest);
+    }
+
+  -- ## What the folds add
+
+  slides : {held : Held} {Next : State → Bytes → Type 0} {now later : State} {bytes : Bytes}
+      → Slides it.program it.placement symbol now later
+      → Next later bytes
+      → Runs it.call.frame it.program it.placement held Next now bytes
+  slides stays next = arrived it.is_running next
+  slides {held} {Next} {bytes} (steps moved rest) next = runs it.is_running (
+      moves_on (
+        subst⁻¹
+          (λ own.
+            EveryStep (Runs it.call.frame it.program it.placement held Next)
+              (perform own (memory_of (space it.call.frame) held bytes)))
+          moved λ _. slides rest next))
+
+  slides_on : {held : Held} {Next : State → Bytes → Type 0} {now later : State} {bytes : Bytes}
+      → ¬ (later.position ≡ now.position)
+      → Slides it.program it.placement symbol now later
+      → Next later bytes
+      → Steps it.call.frame it.program it.placement held Next now bytes
+  slides_on differs stays _ = absurd (differs refl)
+  slides_on {held} {Next} {bytes} _ (steps moved rest) next = moves_on (
+      subst⁻¹
+        (λ own.
+          EveryStep (Runs it.call.frame it.program it.placement held Next)
+            (perform own (memory_of (space it.call.frame) held bytes)))
+        moved λ _. slides rest next)
+
+  -- It reads only values below the bound.
+  abbrev pub ReadsBelow : (bound : ℕ) → (State → Option Word) → Type 0
+  ReadsBelow bound read =
+      (old new : State)
+      → new.base ≡ old.base
+      → ((index : ℕ) → index < bound → new.values index ≡ old.values index)
+      → read new ≡ read old
+
+  abbrev pub Wants : (State → Option Word) → Facts
+  Wants wanted regs _ = (word : Word) × (wanted regs.state ≡ some word)
+
+  abbrev pub Gets : (given wanted : State → Option Word) → Regs → Bytes → Facts
+  Gets given wanted old bytes new now =
+      (now ≡ bytes)
+      × ((word : Word)
+          → wanted old.state ≡ some word
+          → (found : Word) × (given new.state ≡ some found) × IsMore word found)
+
+  pub moves_giving :
+      {made : Made} {known : Known} {now : MirState} (to : ℕ) (given wanted : State → Option Word)
+      → GivesIn it.program it.placement symbol made.position to given wanted
+      → (made.position ≤ to) × AreQuiet it.program made.position to
+      → ReadsBelow to given
+      → Moves it made (some to) known now nothing (Wants wanted) (Gets given wanted)
+  moves_giving {made} {known} {now} to given wanted gives (onward, quiet) reads =
+      by (eqb to made.position) refl
+    where
+      by : (test : Bool)
+          → eqb to made.position ≡ test
+          → Moves it made (some to) known now nothing (Wants wanted) (Gets given wanted)
+      by true is_same =
+          let same : to ≡ made.position = grind_qf only is_same in
+          moves_to (ap some same) (
+            moves_nothing λ regs _ here _. (refl,
+              λ word wants.
+                let (later, _, _, adds, _, found, has, more) =
+                  gives regs.state word (here.position, here.is_quiet, here.is_sound) wants in
+                (found,
+                  sym (
+                      reads regs.state later adds.frame.0
+                        λ index below. adds.values index (omega only (below, same, here.position)))
+                    ∙ has,
+                  more)))
+      by false differs = moves_by_steps λ regs bytes here (_, (word, wants)).
+          let (later, slid, arrives, adds, sound, found, has, more) =
+            gives regs.state word (here.position, here.is_quiet, here.is_sound) wants in
+          slides_on (λ same. grind_qf only (same, arrives, here.position, differs)) slid
+            (in_state regs later, (to, refl, refl,
+                record {
+                  position = arrives;
+                  base = adds.frame.0 ∙ here.base;
+                  is_quiet = adds.is_quiet;
+                  is_sound = sound;
+                  is_informed =
+                      adds_informed it.program it.placement symbol it.is_shaped regs.state later
+                        here.is_informed adds (rw (arrives, here.position) (onward, quiet));
+                }),
+              record {
+                values = λ index below. adds.values index (rw here.position below);
+                variables = λ variable _. inl λ i. adds.variables.0 i variable;
+                hidden = λ object offset. inl λ i. adds.variables.1 i object offset;
+                same = (adds.frame.0, refl);
+                has_base = here.base;
+                memory = λ _ _. inl refl;
+                are_bytes = λ own. own;
+              },
+              (refl,
+              λ other also. (found, has, rw (← some-injective word other (sym wants ∙ also)) more)))

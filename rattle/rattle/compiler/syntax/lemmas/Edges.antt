@@ -1,0 +1,302 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lexer stops only between two characters.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Text use Text
+from Rattle.core.specs.Text.Char use is_ascii_digit, is_ascii_whitespace
+from Rattle.std_lemmas.specs.Comparisons use starts_with
+from Rattle.syntax.specs.Input use Input, drop_bytes, front, joined, size, upcoming
+from Rattle.syntax.specs.Internal.Cursor use CanRead, IsEdge
+from Rattle.syntax.specs.Internal.Entries use is_spelled, is_spelling
+from Rattle.syntax.specs.Internal.Roles use is_word_text
+from Rattle.syntax.specs.Lemmas.Lists use prefix_len_le, slice_index-drop
+from Rattle.syntax.specs.Lemmas.Pieces use joined-drop, size-joined
+from Rattle.syntax.specs.Lemmas.Spelling use byte_in_front, drop_spelled, first_byte
+from Rattle.syntax.specs.Lemmas.Tokens use
+    IsBracedLen, block_ends, by_raw, by_test, number_ends, quoted_facts, raw_name_facts,
+    slice_index-cons, slice_index-later, slice_index-take, word_end_facts, word_is_ascii
+from Rattle.syntax.specs.Lookahead use at, same_kind
+from Rattle.syntax.specs.Positions use is_edge
+from Rattle.syntax.specs.Tokens use
+    after_trivia, closed_block_len, find_prefix, first_token, is_quote, is_wide, is_word_byte,
+    number_len, punctuation, punctuation_token, quoted, skip_trivia, starts_block, starts_comment,
+    starts_prefixed, starts_raw, starts_raw_name, wide_len, word_end
+from Rattle.syntax.types use Unknown, token-TokenKind as TokenKind
+from RattleLanguage.Options use all as list_all
+from RattleLemmas.Lists use get_or_zero, prefix_length
+from RattleLemmas.Tests use ◌==◌
+from native.Bool use eqb, ltb
+from native.List use drop, length, length-drop, length-take, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, get_or
+from std.Path use refl, ◌≡◌
+
+abbrev pub CanCut : Text → ℕ → Type 0
+CanCut text len = (len ≤ length text) × (is_edge text len ≡ true)
+
+pub sealed_edge : (text : Text) (index : ℕ) → IsEdge text index → is_edge text index ≡ true
+unfolding is_edge
+sealed_edge text index edge = grind_qf
+
+pub opened_edge : (text : Text) (index : ℕ) → is_edge text index ≡ true → IsEdge text index
+unfolding is_edge
+opened_edge text index edge = grind_qf
+
+pub ends_are_edges : (text : Text) → is_edge text 0 && is_edge text (length text) ≡ true
+unfolding is_edge
+ends_are_edges text = grind_qf
+
+pub edge_later : (text : Text) (start len : ℕ)
+    → is_edge text start ≡ true
+    → is_edge (drop start text) len ≡ true
+    → is_edge text (start + len) ≡ true
+unfolding is_edge
+edge_later text start len first second = grind_qf (length-drop start text,
+    slice_index-later text start len, slice_index-later text start (len - 1))
+
+pub edge_of_part : (text : Text) (start end index : ℕ)
+    → (start ≤ end) × IsEdge text start × IsEdge text end
+    → IsEdge (take (end - start) (drop start text)) index
+    → IsEdge text (start + index) × (start + index ≤ end)
+edge_of_part text start end index ends edge =
+    let rest = drop start text in
+    grind_qf (length-take (end - start) rest, length-drop start text,
+      slice_index-take rest (end - start) index, slice_index-take rest (end - start) (index - 1),
+      slice_index-later text start index, slice_index-later text start (index - 1))
+
+pub in_part : (text : Text) (start end index : ℕ)
+    → start ≤ end
+    → is_edge text start ≡ true
+    → is_edge text end ≡ true
+    → IsEdge text start
+      × IsEdge text end
+      × (IsEdge (take (end - start) (drop start text)) index
+          → (is_edge text (start + index) ≡ true) × (start + index ≤ end))
+in_part text start end index ordered first last =
+    let one = opened_edge text start first in
+    let other = opened_edge text end last in
+    (one, other,
+      λ edge.
+        let found = edge_of_part text start end index (ordered, one, other) edge in
+        (sealed_edge _ _ found.0, found.1))
+
+-- This many bytes are none, or end in ASCII.
+abbrev EndsInAscii : Text → ℕ → Type 0
+EndsInAscii text len = (len ≤ length text) × (0 < len → get_or_zero text (len - 1) < 128)
+
+after_ascii : (text : Text) (len : ℕ) → EndsInAscii text len → CanCut text len
+unfolding is_edge
+after_ascii text len ends = grind_qf
+
+pub byte_edge : (text : Text) → 0 < length text → get_or_zero text 0 < 128 → CanCut text 1
+byte_edge text nonempty ascii = after_ascii text 1 grind_qf
+
+word_edge : (text : Text) → CanCut text (word_end text 0)
+word_edge text = after_ascii text _ (grind_qf (word_end_facts text 0))
+
+pub front_word_edge : (input : Input) → CanCut (joined input) (word_end (front input) 0)
+front_word_edge input =
+    after_ascii _ _ (
+      grind_qf (word_end_facts (front input) 0, byte_in_front (word_end (front input) 0 - 1) input))
+
+pub braced_edge :
+    (text : Text) (found : Option ℕ) → IsBracedLen text found → CanCut text (get_or found 0)
+braced_edge text found braced = after_ascii text _ grind_qf
+
+-- Tokens
+
+prefix_stops : (test : ℕ → Bool) (text : Text)
+    → prefix_length test text < length text
+    → test (get_or_zero text (prefix_length test text)) ≡ false
+prefix_stops test [] inside = grind_qf
+prefix_stops test (first ∷ rest) inside =
+    grind_qf
+      (prefix_stops test rest, slice_index-cons first rest (prefix_length test (first ∷ rest)))
+
+wide_edge : (text : Text) → CanCut text (wide_len text)
+unfolding is_edge is_wide wide_len
+wide_edge text = grind_qf (prefix_stops is_wide text, prefix_len_le is_wide text)
+
+same_start : (text prefix : Text) (index : ℕ)
+    → starts_with eqb text prefix ≡ true
+    → index < length prefix
+    → (index < length text) × (get_or_zero text index ≡ get_or_zero prefix index)
+same_start text [] index starts inside = grind_qf
+same_start [] (_ ∷ _) index starts inside = grind_qf
+same_start (_ ∷ _) (_ ∷ _) zero starts inside = grind_qf
+same_start (_ ∷ rest) (_ ∷ others) (suc index) starts inside =
+    let later = same_start rest others index grind_qf omega in (omega later.0, later.1)
+
+abbrev ends_in_ascii : Text × TokenKind → Bool
+ends_in_ascii entry = ltb (get_or_zero entry.0 (length entry.0 - 1)) 128
+
+sign_ends : (table : List (Text × TokenKind)) (text : Text)
+    → list_all ends_in_ascii table ≡ true
+    → EndsInAscii text 1
+    → EndsInAscii text (find_prefix table text).1
+sign_ends [] text all first = first
+sign_ends ((spelling, _) ∷ others) text all first =
+    grind_qf (same_start text spelling (length spelling - 1), sign_ends others text grind_qf first)
+
+sign_edge : (text : Text) → EndsInAscii text 1 → CanCut text (punctuation_token text).1
+unfolding punctuation_token
+sign_edge text first = after_ascii text _ (sign_ends punctuation text refl first)
+
+abbrev pub CanCutToken : Text → TokenKind × ℕ → Type 0
+CanCutToken text found = CanCut text found.1
+
+pub token_edge : (text : Text) → CanCutToken text (first_token text)
+unfolding first_token
+token_edge text =
+    let first = get_or_zero text 0 in
+    let rest = drop 1 text in
+    let Reads = CanCutToken text in
+    by_test Reads (length text == 0) (λ _. grind_qf (ends_are_edges text))
+      λ nonempty.
+        by_test Reads (not (is_word_byte first))
+          (λ _.
+            by_test Reads (is_quote first)
+              (λ starts. after_ascii text (quoted text).1 (grind_qf (quoted_facts text starts).0))
+              λ _.
+                by_test Reads (starts_block text) (λ _. grind_qf (ends_are_edges text))
+                  λ _.
+                    by_test Reads (ltb first 0x80) (λ ascii. sign_edge text grind_qf)
+                      λ _. wide_edge text)
+          λ is_word.
+            by_test Reads (is_ascii_digit first)
+              (λ _. after_ascii text (number_len text) (grind_qf (number_ends text)))
+              λ _.
+                by_test Reads (starts_raw text)
+                  (by_raw Reads text (λ len ends _. after_ascii text len (grind_qf only ends))
+                    λ _. grind_qf (ends_are_edges text))
+                  λ _.
+                    by_test Reads (starts_prefixed text)
+                      (λ starts. after_ascii text (1 + (quoted rest).1) (
+                        grind_qf (quoted_facts rest, length-drop 1 text, slice_index-drop text 1,
+                          slice_index-later text 1 ((quoted rest).1 - 1))))
+                      λ _.
+                        by_test Reads (starts_raw_name text)
+                          (λ starts.
+                            after_ascii text (word_end text 2)
+                              (grind_qf (raw_name_facts text starts)))
+                          λ _. word_edge text
+
+pub known_is_ascii : (text : Text) → (first_token text).0 ≢ Unknown → get_or_zero text 0 < 128
+unfolding first_token
+known_is_ascii [] known = grind_qf
+known_is_ascii (first ∷ _) known = grind_qf (word_is_ascii first)
+
+-- What lies between tokens
+
+-- `rest` is the text from one of its edges on.
+abbrev pub IsRest : (text rest : Text) → Type 0
+IsRest text rest = (len : ℕ) × (rest ≡ drop len text) × CanCut text len
+
+abbrev IsSkipped : (in_comment : Bool) (text rest : Text) → Type 0
+IsSkipped in_comment text rest =
+    (len : ℕ) × (rest ≡ drop len text)
+    × (len ≤ length text)
+    × (len < length text
+        → (len ≡ 0 → in_comment ≡ false) × (0 < len → get_or_zero text (len - 1) < 128))
+
+one_more_skipped : (before after : Bool) (first : ℕ) (text rest : Text)
+    → (after ≡ false → first < 128)
+    → IsSkipped after text rest
+    → IsSkipped before (first ∷ text) rest
+one_more_skipped before after first text rest ascii (len, same, inside, ends) =
+    (suc len, same, omega, grind_qf (slice_index-cons first text len))
+
+trivia_is_skipped : (ignored : ℕ) (in_comment : Bool) (text : Text)
+    → (0 < ignored → get_or_zero text (ignored - 1) < 128)
+    → IsSkipped (ltb 0 ignored || in_comment) text (after_trivia ignored in_comment text)
+unfolding after_trivia
+trivia_is_skipped ignored in_comment [] ends = (0, refl, omega, grind_qf)
+trivia_is_skipped (suc ignored) in_comment (first ∷ text) ends =
+    let last = slice_index-cons first text (suc ignored - 1) in
+    one_more_skipped _ (ltb 0 ignored || in_comment) first text _ (grind_qf last)
+      (trivia_is_skipped ignored in_comment text (grind_qf last))
+trivia_is_skipped zero true (first ∷ text) ends =
+    one_more_skipped true (not (first == b'\n')) first text _ grind_qf
+      (trivia_is_skipped 0 (not (first == b'\n')) text λ never. omega)
+trivia_is_skipped zero false (first ∷ text) ends =
+    let Skipped = IsSkipped false (first ∷ text) in
+    let len = closed_block_len (first ∷ text) in
+    by_test Skipped (is_ascii_whitespace first)
+      (λ is_space.
+        one_more_skipped false false first text _ grind_qf
+          (trivia_is_skipped 0 false text λ never. omega))
+      λ _.
+        by_test Skipped (starts_comment b'/' (first ∷ text))
+          (λ _.
+            one_more_skipped false true first text _ grind_qf
+              (trivia_is_skipped 0 true text λ never. omega))
+          λ _.
+            by_test Skipped (ltb 0 len)
+              (λ closed.
+                let ascii = block_ends (first ∷ text) (grind_qf only closed) in
+                let last = slice_index-cons first text (len - 1) in
+                one_more_skipped false (ltb 0 (len - 1) || false) first text _
+                  (grind_qf (ascii, last))
+                  (trivia_is_skipped (len - 1) false text (grind_qf (ascii, last))))
+              λ _. (0, refl, omega, grind_qf)
+
+pub trivia_is_rest : (text : Text) → IsRest text (skip_trivia false text)
+unfolding is_edge skip_trivia
+trivia_is_rest text =
+    let (len, same, inside, ends) = trivia_is_skipped 0 false text λ never. omega in
+    (len, same, grind_qf)
+
+pub rest_edge : (text rest : Text) → IsRest text rest → CanCut text (length text - length rest)
+rest_edge text rest (len, same, edge) = grind_qf (length-drop len text)
+
+pub next_token_edges : (text : Text) (start : ℕ)
+    → skip_trivia false text ≡ drop start text
+    → start ≤ length text
+    → IsEdge text start × IsEdge text (start + (first_token (drop start text)).1)
+next_token_edges text start skips inside =
+    let edge : is_edge text start ≡ true =
+      grind_qf (rest_edge text _ (trivia_is_rest text), length-drop start text) in
+    (opened_edge _ _ edge,
+      opened_edge _ _ (edge_later text start _ edge (token_edge (drop start text)).1))
+
+-- Among pieces
+
+pub scanned_edges : (text : Text) (position limit skipped : ℕ)
+    → position ≤ limit
+    → is_edge text position ≡ true
+    → is_edge text limit ≡ true
+    → let source = take (limit - position) (drop position text) in
+      skip_trivia false source ≡ drop skipped source
+      → skipped ≤ length source
+      → (is_edge text (position + skipped) ≡ true)
+        × (is_edge text (position + (skipped + (first_token (drop skipped source)).1)) ≡ true)
+scanned_edges text position limit skipped ordered first last skips inside =
+    let ends : (position ≤ limit) × IsEdge text position × IsEdge text limit =
+      (ordered, opened_edge text position first, opened_edge text limit last) in
+    let (start, end) = next_token_edges _ skipped skips inside in
+    (sealed_edge _ _ (edge_of_part text position limit _ ends start).0,
+      sealed_edge _ _ (edge_of_part text position limit _ ends end).0)
+
+known_starts_in_ascii : (input : Input)
+    → is_spelled input ≡ true
+    → at Unknown input ≡ false
+    → get_or_zero (front input) 0 < 128
+unfolding front is_spelled is_spelling is_word_text same_kind upcoming
+known_starts_in_ascii [] spelled known = grind_qf
+known_starts_in_ascii (piece ∷ _) spelled known =
+    grind (known_is_ascii (piece.first ∷ piece.others))
+
+pub can_read : (whole : Input) (start read len : ℕ)
+    → is_spelled whole ≡ true
+    → size (drop_bytes start whole) + start ≡ size whole
+    → is_edge (joined whole) start ≡ true
+    → CanRead (record { input = whole; rest = drop_bytes start whole; read = read }) len
+    → is_edge (joined whole) (start + len) ≡ true
+can_read whole start read len spelled sized edge can =
+    let rest = drop_bytes start whole in
+    grind_qf (edge_later (joined whole) start len, joined-drop start whole, byte_edge (joined rest),
+      size-joined rest, first_byte rest,
+      known_starts_in_ascii rest (drop_spelled start whole spelled))

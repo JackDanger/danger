@@ -1,0 +1,538 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Many short texts in one buffer, which repeat each other's parts and can each be read alone.
+//!
+//! A text is a list of pieces. A piece whose first byte is under 128 has its bytes after that. One
+//! from 224 on has the number of a phrase, for which the buffer starts with a length and a place.
+//! Any other says how many bytes to copy, and from how far back in the buffer.
+
+ghost {
+  from Rattle.encoding.specs.Spliced use
+    Adds, IsPart, IsPhrase, Matches, Repeats, after_piece, between, byte_at, distance_at, len_of,
+    phrase_at, piece_at, unspliced
+};
+ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from std.Option use map as option_map };
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+const LONGEST_LITERAL: usize = 128;
+
+const LONGEST_COPY: usize = 99;
+
+const FIRST_OF_PHRASES: usize = 224;
+
+const MOST_PHRASES: usize = 8192;
+
+/// A phrase that fewer use takes more room than it saves.
+const FEWEST_USES: usize = 3;
+
+/// A shorter one would save nothing.
+const SHORTEST_COPY: usize = 6;
+
+const FARTHEST_COPY: usize = 0xff_ffff;
+
+/// How many earlier places with the same four bytes a writer tries.
+const WAYS: usize = 32;
+
+/// Appends the text whose pieces are from `start` to `end`.
+pub fn unsplice(before: Vec<u8>, bytes: &[u8], start: usize, end: usize) -> Option<Vec<u8>>
+    ensures { result ≡ option_map (λ text. before ++ text) (unspliced bytes.now start end) }
+{
+    if bytes.len() < end {
+        return None;
+    }
+    let (mut text, mut position) = (before, start);
+    let most = end.saturating_sub(start);
+    for _piece in 0..most {
+        if end <= position {
+            return Some(text);
+        }
+        let next = after_piece(bytes, position);
+        if end < next {
+            return None;
+        }
+        text.extend_from_slice(piece_at(bytes, position)?);
+        position = next;
+    }
+    Some(text)
+}
+
+#[inline]
+fn piece_at(bytes: &[u8], position: usize) -> Option<&[u8]>
+    requires { after_piece bytes.now position ≤ length bytes.now }
+    ensures { option_copied result ≡ piece_at bytes.now position }
+{
+    let first = byte_at(bytes, position);
+    if first < 128 {
+        return between(bytes, position + 1, position + first + 2);
+    }
+    if first >= FIRST_OF_PHRASES {
+        return phrase_at(
+            bytes,
+            (first - FIRST_OF_PHRASES) * 0x100 + byte_at(bytes, position + 1),
+        );
+    }
+    let distance = distance_at(bytes, position);
+    if position < distance {
+        return None;
+    }
+    let from = position - distance;
+    between(bytes, from, from + first - 124)
+}
+
+#[inline]
+fn phrase_at(bytes: &[u8], number: usize) -> Option<&[u8]>
+    requires { number < 8192 }
+    ensures { option_copied result ≡ phrase_at bytes.now number }
+{
+    if bytes.len() < number * 4 + 4 {
+        return None;
+    }
+    let from = distance_at(bytes, number * 4);
+    between(bytes, from, from + byte_at(bytes, number * 4))
+}
+
+#[inline]
+fn after_piece(bytes: &[u8], position: usize) -> usize
+    requires { position < length bytes.now }
+    ensures value { result ≡ after_piece bytes.now position }
+    ensures later { position < result }
+{
+    let first = byte_at(bytes, position);
+    if first < 128 {
+        position + first + 2
+    } else if first >= FIRST_OF_PHRASES {
+        position + 2
+    } else {
+        position + 4
+    }
+}
+
+#[inline]
+fn distance_at(bytes: &[u8], position: usize) -> usize
+    requires { position + 4 ≤ length bytes.now }
+    ensures value { result ≡ distance_at bytes.now position }
+    ensures small { result < 2 ^ 24 }
+{
+    byte_at(bytes, position + 1)
+        + byte_at(bytes, position + 2) * 0x100
+        + byte_at(bytes, position + 3) * 0x1_0000
+}
+
+#[inline]
+fn byte_at(bytes: &[u8], position: usize) -> usize
+    requires { position < length bytes.now }
+    ensures value { result ≡ byte_at bytes.now position }
+    ensures small { result < 256 }
+{
+    bytes[position] as usize
+}
+
+#[inline]
+fn between(bytes: &[u8], start: usize, end: usize) -> Option<&[u8]>
+    ensures { option_copied result ≡ between bytes.now start end }
+{
+    if start > end || end > bytes.len() {
+        return None;
+    }
+    Some(bytes.split_at(end).0.split_at(start).1)
+}
+
+#[derive(Drop)]
+pub struct Splicer {
+    bytes: Vec<u8>,
+    /// For each hash of four bytes, one more than the last few places that have it.
+    places: Vec<usize>,
+    /// For each hash of four bytes, the phrases that start so.
+    phrases: HashMap<usize, Vec<usize>>,
+}
+
+impl Splicer {
+    pub fn new() -> Self
+        ensures { result.bytes ≡ [] }
+    {
+        Splicer {
+            bytes: Vec::new(),
+            places: vec![0; 0x1_0000 * WAYS],
+            phrases: HashMap::new(),
+        }
+    }
+
+    /// It starts with the phrases that these repeat most.
+    pub fn for_texts(texts: &[Vec<u8>]) -> Self {
+        let first = Splicer::with_phrases(&Splicer::new().most_repeated(texts));
+        Splicer::with_phrases(&first.most_repeated(texts))
+    }
+
+    /// The longest come first.
+    fn most_repeated(mut self, texts: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut uses: HashMap<Vec<u8>, usize> = HashMap::new();
+        for text in texts {
+            let start = self.len();
+            self.add(text);
+            count_repeats(&self.bytes, start, &mut uses);
+        }
+        let mut most: Vec<(usize, Vec<u8>)> = uses.into_iter().map(|it| (it.1, it.0)).collect();
+        most.retain(|it| it.0 >= FEWEST_USES);
+        most.sort_unstable();
+        let kept = most.into_iter().rev().take(MOST_PHRASES);
+        let mut phrases: Vec<Vec<u8>> = kept.map(|it| it.1).collect();
+        phrases.sort_by_key(|it| Reverse(it.len()));
+        phrases
+    }
+
+    fn with_phrases(phrases: &[Vec<u8>]) -> Self {
+        let (mut out, mut text) = (Splicer::new(), Splicer::new());
+        let table = phrases.len().saturating_mul(4);
+        for (number, phrase) in phrases.iter().enumerate() {
+            let place = table.saturating_add(text.place_of(phrase));
+            out.push((phrase.len() % 0x100) as u8);
+            out.push_all(place.to_le_bytes().split_at(3).0);
+            if let Some(first) = first_way(phrase) {
+                out.phrases.entry(first).or_default().push(number);
+            }
+        }
+        out.push_all(&text.bytes);
+        out.note_all(&text.bytes);
+        out
+    }
+
+    /// Adds these bytes as they are, unless it has them.
+    fn place_of(&mut self, phrase: &[u8]) -> usize {
+        if let Some(known) = self.longest_repeat(phrase, 0)
+            && known.len == phrase.len()
+        {
+            return known.from;
+        }
+        let place = self.len();
+        self.push_all(phrase);
+        self.note_all(phrase);
+        place
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.bytes }
+    {
+        self.bytes.len()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures { result ≡ self.bytes }
+    {
+        let Splicer { bytes, .. } = self;
+        bytes
+    }
+
+    /// A byte that is no part of any text.
+    pub fn push(&mut self, byte: u8)
+        ensures { self.new.bytes ≡ self.old.bytes ++ [ byte ] }
+    {
+        self.bytes.push(byte);
+    }
+
+    pub fn push_all(&mut self, bytes: &[u8])
+        ensures { self.new.bytes ≡ self.old.bytes ++ bytes.now }
+    {
+        self.bytes.extend_from_copies(bytes);
+    }
+
+    /// A text that repeats little is written whole, so that later ones find long parts to copy.
+    pub fn add(&mut self, text: &[u8])
+        ensures { Adds self.old.bytes self.new.bytes text.now }
+    {
+        if self.phrases.is_empty() && self.savings_on(text) < text.len() / 2 {
+            return self.add_literal(text);
+        }
+
+        let (mut written, mut at) = (0, 0);
+        while at < text.len() {
+            let Some(part) = self.part_to_take(&text[at..], at - written) else {
+                at += 1;
+                continue;
+            };
+            self.add_after(&text[written..at], part, &text[at..]);
+            at += part.len();
+            written = at;
+        }
+        self.add_literal(&text[written..]);
+    }
+
+    /// Adds these bytes, and then the part that the rest starts with.
+    fn add_after(&mut self, literal: &[u8], part: Part, _rest: &[u8])
+        requires { IsPart self.old.bytes _rest.now (length literal.now) part }
+        ensures {
+            Adds self.old.bytes self.new.bytes (literal.now ++ take (len_of part) _rest.now)
+        }
+    {
+        self.add_literal(literal);
+        match part {
+            Part::Phrase(phrase) => self.add_phrase(&phrase, _rest),
+            Part::Repeat(copy) => self.add_copy(&copy),
+        }
+    }
+
+    /// It is `None` if the next byte starts a better one.
+    fn part_to_take(&self, text: &[u8], pending: usize) -> Option<Part>
+        ensures { IfSome result (IsPart self.now.bytes text.now pending) }
+    {
+        let part = self.best_part(text, pending)?;
+        let (_, later) = text.split_first()?;
+        match self.best_part(later, pending.saturating_add(1)) {
+            Some(next) if next.savings() > part.savings().saturating_add(1) => None,
+            _ => Some(part),
+        }
+    }
+
+    fn best_part(&self, text: &[u8], pending: usize) -> Option<Part>
+        ensures { IfSome result (IsPart self.now.bytes text.now pending) }
+    {
+        match (
+            self.longest_phrase(text),
+            self.longest_repeat(text, pending),
+        ) {
+            (Some(phrase), Some(copy)) if copy.len > phrase.len.saturating_add(2) => {
+                Some(Part::Repeat(copy))
+            }
+            (Some(phrase), _) => Some(Part::Phrase(phrase)),
+            (None, Some(copy)) => Some(Part::Repeat(copy)),
+            (None, None) => None,
+        }
+    }
+
+    fn longest_phrase(&self, text: &[u8]) -> Option<Phrase>
+        ensures {
+            IfSome result λ it. (6 ≤ it.len) × IsPhrase self.now.bytes text.now it.number it.len
+        }
+    {
+        for &number in self.phrases.get(&first_way(text)?)? {
+            if number < MOST_PHRASES
+                && let Some(phrase) = phrase_at(&self.bytes, number)
+                && phrase.len() >= SHORTEST_COPY
+                && common_len(text, phrase) == phrase.len()
+            {
+                let len = phrase.len();
+                return Some(Phrase { number, len });
+            }
+        }
+        None
+    }
+
+    fn add_phrase(&mut self, phrase: &Phrase, _text: &[u8])
+        requires { IsPhrase self.old.bytes _text.now phrase.now.number phrase.now.len }
+        ensures { Adds self.old.bytes self.new.bytes (take phrase.now.len _text.now) }
+    {
+        self.bytes.extend_from_copies(&[
+            (FIRST_OF_PHRASES + phrase.number / 0x100) as u8,
+            (phrase.number % 0x100) as u8,
+        ]);
+    }
+
+    fn savings_on(&self, text: &[u8]) -> usize {
+        let (mut saved, mut at) = (0usize, 0);
+        while at < text.len() {
+            match self.longest_repeat(&text[at..], at) {
+                Some(copy) => {
+                    saved = saved.saturating_add(copy.len - 5);
+                    at += copy.len;
+                }
+                None => at += 1,
+            }
+        }
+        saved
+    }
+
+    /// For a text that comes after this many more literal bytes.
+    fn longest_repeat(&self, text: &[u8], pending: usize) -> Option<Repeat>
+        ensures {
+            IfSome result λ it.
+              (6 ≤ it.len) × Repeats self.now.bytes text.now pending it.from it.len
+        }
+    {
+        let first = first_way(text)?;
+        // Their pieces take at most twice their length.
+        let here = self.len().saturating_add(pending.saturating_mul(2));
+
+        let mut best = Repeat { from: 0, len: 0 };
+        for &place in self.places.get(first..first + WAYS)? {
+            if let Some(from) = place.checked_sub(1)
+                && here.saturating_sub(from) <= FARTHEST_COPY
+            {
+                let len = self.common_len_at(from, text);
+                if len > best.len {
+                    best = Repeat { from, len };
+                }
+            }
+        }
+        if best.len < SHORTEST_COPY {
+            return None;
+        }
+        Some(best)
+    }
+
+    fn common_len_at(&self, from: usize, text: &[u8]) -> usize
+        ensures { 0 < result → Matches self.now.bytes text.now from result }
+    {
+        if from > self.len() {
+            return 0;
+        }
+        common_len(text, self.bytes.as_slice().split_at(from).1)
+    }
+
+    fn add_copy(&mut self, copy: &Repeat)
+        requires size { (6 ≤ copy.now.len) × (copy.now.len ≤ 99) }
+        requires inside { copy.now.from + copy.now.len ≤ length self.old.bytes }
+        requires near {
+            length self.old.bytes < 2 ^ 64 → length self.old.bytes - copy.now.from ≤ 0xff_ffff
+        }
+        ensures {
+            Adds self.old.bytes self.new.bytes
+              (take copy.now.len (drop copy.now.from self.old.bytes))
+        }
+    {
+        let distance = self.len() - copy.from;
+        self.bytes.extend_from_copies(&[
+            (copy.len + 124) as u8,
+            (distance % 0x100) as u8,
+            (distance / 0x100 % 0x100) as u8,
+            (distance / 0x1_0000) as u8,
+        ]);
+    }
+
+    /// Adds a text that copies nothing, and that no later one copies from.
+    pub fn add_plain(&mut self, text: &[u8])
+        ensures { Adds self.old.bytes self.new.bytes text.now }
+    {
+        let mut start = 0;
+        while start < text.len() {
+            let end = start + (text.len() - start).min(LONGEST_LITERAL);
+            self.add_piece(&text[start..end]);
+            start = end;
+        }
+    }
+
+    fn add_literal(&mut self, text: &[u8])
+        ensures adds { Adds self.old.bytes self.new.bytes text.now }
+        ensures size { length self.new.bytes ≤ length self.old.bytes + length text.now * 2 }
+    {
+        let mut start = 0;
+        'pieces: while start < text.len() {
+            let end = start + (text.len() - start).min(LONGEST_LITERAL);
+            let piece = &text[start..end];
+            self.add_piece(piece);
+            self.note_all(piece);
+            start = end;
+        }
+    }
+
+    fn add_piece(&mut self, piece: &[u8])
+        requires { (0 < length piece.now) × (length piece.now ≤ 128) }
+        ensures adds { Adds self.old.bytes self.new.bytes piece.now }
+        ensures size { length self.new.bytes ≡ length self.old.bytes + length piece.now + 1 }
+    {
+        self.bytes.push((piece.len() - 1) as u8);
+        self.bytes.extend_from_copies(piece);
+    }
+
+    /// For the bytes that were added last.
+    fn note_all(&mut self, piece: &[u8])
+        ensures { self.new.bytes ≡ self.old.bytes }
+    {
+        let start = self.len().saturating_sub(piece.len());
+        for offset in 0..piece.len() {
+            if let Some(first) = piece.get(offset..).and_then(first_way) {
+                self.note(first, start.saturating_add(offset));
+            }
+        }
+    }
+
+    fn note(&mut self, first: usize, place: usize)
+        ensures { self.new.bytes ≡ self.old.bytes }
+    {
+        let mut newer = place.saturating_add(1);
+        for way in 0..WAYS {
+            if let Some(older) = self.places.get_mut(first.saturating_add(way)) {
+                std::mem::swap(older, &mut newer);
+            }
+        }
+    }
+}
+
+/// A part of a text that the buffer has already.
+#[derive(Clone, Copy)]
+struct Repeat {
+    from: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Phrase {
+    number: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Part {
+    Phrase(Phrase),
+    Repeat(Repeat),
+}
+
+impl Part {
+    fn len(&self) -> usize
+        ensures { result ≡ len_of self.now }
+    {
+        match self {
+            Part::Phrase(it) => it.len,
+            Part::Repeat(it) => it.len,
+        }
+    }
+
+    fn savings(&self) -> usize {
+        match self {
+            Part::Phrase(it) => it.len.saturating_sub(2),
+            Part::Repeat(it) => it.len.saturating_sub(4),
+        }
+    }
+}
+
+/// Counts the pieces from `start` on that aren't written out.
+fn count_repeats(bytes: &[u8], start: usize, uses: &mut HashMap<Vec<u8>, usize>) {
+    let mut position = start;
+    while position < bytes.len() {
+        let next = after_piece(bytes, position);
+        if next <= bytes.len()
+            && bytes[position] >= 128
+            && let Some(piece) = piece_at(bytes, position)
+        {
+            let count = uses.entry(piece.to_vec()).or_default();
+            *count = count.saturating_add(1);
+        }
+        position = next;
+    }
+}
+
+/// Where the places for the first four bytes start.
+fn first_way(text: &[u8]) -> Option<usize>
+    ensures { IfSome result (λ it. it < 0x20_0000) }
+{
+    let (first, _) = text.split_first_chunk::<4>()?;
+    let word = u32::from_le_bytes(*first) as u64;
+    let hash = crate::checksum::mix(0, word) / 0x1_0000_0000_0000;
+    Some(hash as usize * WAYS)
+}
+
+fn common_len(these: &[u8], those: &[u8]) -> usize
+    ensures size { (result ≤ 99) × (result ≤ length these.now) × (result ≤ length those.now) }
+    ensures same { take result those.now ≡ take result these.now }
+{
+    let most = these.len().min(those.len()).min(LONGEST_COPY);
+    for len in 0..most {
+        if these[len] != those[len] {
+            return len;
+        }
+    }
+    most
+}

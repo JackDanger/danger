@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A guest's accesses to its APIC page go to the backing page instead. APM 2 15.29.3.
+use X86.Base.Address.{Bytes-loc, Loc, pageBytes}
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Option, [], addNat, eqNat, false, modNat, mulNat, none, some, true, if◌then◌else◌,
+  ◌!=◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Guest.NestedEntry.{NestedFault-reachesApic}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.Exit.{stuck}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Machine.Request.{Req, Req-Ans, VirtReq}
+use X86.Machine.Request.Req.{load, rmw, store, translate, virt}
+use X86.Sem.Breakpoint.{watchingAccesses}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, cpu, detach, lift, modifyRegs, pure, regs, ◌>>=◌, ◌>>◌}
+use X86.State.Translation.{PageFaultCause, Translation}
+use X86.State.Translation.Translation.{ok, pageFault}
+use X86.Std.List
+use X86.Virt.VirtualApic.{Virt-ApicUse, Virt-apicWindow, VirtualApic}
+
+unfoldable pub Virt-toWindow : Translation → Translation
+Virt-toWindow (pageFault (PageFaultCause.nested f)) =
+    if NestedFault-reachesApic f
+    then ok (Virt-apicWindow + f.target.address % pageBytes)
+    else pageFault (PageFaultCause.nested f)
+Virt-toWindow a = a
+
+-- The place is in the window, but no register starts there. APM 2 16.3.2.
+unfoldable pub Virt-offRegister : Translation → Bool
+Virt-offRegister (ok a) = Virt-apicWindow ≤ᵇ a && (a % 16 != 0 || a % pageBytes == 0)
+Virt-offRegister _ = false
+
+unfoldable pub Virt-fromWindow : (page : VirtualApic) (loc : Loc) → Loc
+Virt-fromWindow page loc = List.map (λ x. x % pageBytes + page) loc
+
+unfoldable pub Virt-windowUse :
+    {α : Type 0} (loc : Loc) (reads writes : Bool) (t : Prog α) → Option (Virt-ApicUse × Prog α)
+Virt-windowUse loc reads writes t =
+    if List.all loc (◌<ᵇ Virt-apicWindow)
+    then none
+    else some
+        (record {
+          offset = List.headD loc 0 % pageBytes;
+          size = List.length loc;
+          reads = reads;
+          writes = writes;
+          locks = reads && writes;
+        },
+          if List.all loc (Virt-apicWindow ≤ᵇ◌) then t else Prog.exit (stuck system))
+
+-- The request, moved to `page`, if it names the window. A load may have been read ahead.
+unfoldable pub Virt-inWindow :
+    (page : VirtualApic) (q : Req) → Option (Virt-ApicUse × Prog (Req-Ans q))
+Virt-inWindow page (load loc) = Virt-windowUse loc true false (
+    Prog.ask (virt (VirtReq.isRam (List.headD (Virt-fromWindow page loc) 0)))
+      λ _. Prog.ask (load (Virt-fromWindow page loc)) λ v. Prog.ret (Bits.zext _ v))
+Virt-inWindow page (store kind bytes) =
+    Virt-windowUse (Bytes-loc bytes) false true
+      (Prog.request (store kind (List.map (λ x. (x.0 % pageBytes + page, x.1)) bytes)))
+Virt-inWindow page (rmw who loc f) = Virt-windowUse loc true true (
+    Prog.ask (rmw who (Virt-fromWindow page loc) λ x. Bits.zext _ (f (Bits.zext _ x)))
+      λ v. Prog.ret (Bits.zext _ v))
+Virt-inWindow page _ = none
+
+-- Each access is put to `admit`. A fault after a write is not modelled.
+unfoldable pub Virt-redirected :
+    {α : Type 0} (page : VirtualApic) (admit : Virt-ApicUse → Prog Unit) (uses : List Virt-ApicUse)
+    → Prog α
+    → Prog (α × List Virt-ApicUse)
+Virt-redirected page admit uses (Prog.ret a) = Prog.ret (a, uses)
+Virt-redirected page admit uses (Prog.exit x) =
+    Prog.exit (if List.any uses (λ y. y.writes) then stuck system else x)
+Virt-redirected page admit uses (Prog.ask (translate la acc) k) = Prog.ask (translate la acc) λ a.
+    elim (Virt-offRegister (Virt-toWindow a)) [
+      | true ↦ Prog.exit (stuck system)
+      | false ↦ Virt-redirected page admit uses (k (Virt-toWindow a))
+    ]
+Virt-redirected page admit uses (Prog.ask q k) = elim (Virt-inWindow page q) [
+  | some x ↦
+      Prog.bind (admit x.0)
+        λ _. Prog.bind x.1 λ a. Virt-redirected page admit (uses ++ [ x.0 ]) (k a)
+  | none ↦ Prog.ask q λ a. Virt-redirected page admit uses (k a)
+]
+
+-- Run an instruction whose accesses to the controller go to `page`, and return them.
+unfoldable pub Virt-throughApicPage :
+    (page : VirtualApic) (admit : Virt-ApicUse → Sem Unit) (m : Sem Unit) → Sem (List Virt-ApicUse)
+Virt-throughApicPage page admit m = do
+  prog ← detach do watchingAccesses Choice.debugTrapsInexact m; regs
+  c ← cpu
+  r ← regs
+  let ask : Virt-ApicUse → Prog Unit = λ x. Prog.bind (Sem.run (admit x) c r) λ _. Prog.ret tt
+  x ← lift (Virt-redirected page ask [] prog)
+  modifyRegs λ _. x.0
+  pure x.1

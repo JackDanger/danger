@@ -1,0 +1,277 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A line that names a label or a symbol is an instruction that holds the distance to it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_emission.specs.Lemmas.Encoding.Small use
+    AreSmall, are_bytes, little_is_small, no_more, one_more
+from Rattle.flat_emission.specs.Lemmas.Forms use AreBytes, usual_is_spelled
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Internal.Spelling use IsSpelling, prefix_of, stands_alone
+from Rattle.flat_machine.specs.Lines use
+    Line, LineBehaves, address_of, branch, branch_to, call_to, calls_through, effect, entry,
+    exchanges, jump, jump_to, measured, plain, pops, pushes, spreads, trap
+from Rattle.o3_bytes.specs.Behaves use From, HasConstant
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.object.specs.Code use distance
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.parts.specs.Lay use lay_head, little
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.parts.specs.Table use cond_code
+from Rattle.x64.specs.Exec use distance as signed, exec
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.specs.Valid use FitRel
+from Rattle.x64.types use Cond, Inst, Rel
+from Rattle.x86_processor.specs.Instruction use Host
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Processor use at
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w8
+from RattleLemmas.Words use displace
+from native.Decide use dec_le
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Has : Host → Image → (start : ℕ) → List ℕ → Type 0
+Has host image start bytes =
+    (i : ℕ) → i < length bytes → HasConstant host image (start + i) (get_or bytes i 0)
+
+-- ## Distances
+
+record Reach (from to : ℕ) : Type 0 where
+  value : ℤ
+  lands : displace from value ≡ to
+  is_near :
+      (from < to + 2 ^ 31) × (to < from + 2 ^ 31)
+      → FitsSigned w32 value × (of_ℤ w32 value ≡ distance from to)
+  is_short :
+      (from ≤ to + 128) × (to < from + 128)
+      → FitsSigned w8 value × (of_ℤ w8 value ≡ distance from to % 256)
+
+reach : (from to : ℕ) → (from < 2 ^ 47) × (to < 2 ^ 47) → Reach from to
+reach from to low = elim (dec_le from to) [
+  | yes ahead ↦ record {
+    value = pos (to - from);
+    lands = omega;
+    is_near = λ near. (record { fits = omega }, omega);
+    is_short = λ short. (record { fits = omega }, omega);
+  }
+  | no behind ↦ record {
+    value = negsuc (from - to - 1);
+    lands = omega;
+    is_near = λ near. (record { fits = omega }, omega);
+    is_short = λ short. (record { fits = omega }, omega);
+  }
+]
+
+-- ## Instructions
+
+abbrev completed : Line → Rel → Inst
+completed (jump _) by = Inst.Jmp by
+completed (entry _) by = Inst.Jmp by
+completed (jump_to _) by = Inst.Jmp by
+completed (branch condition _) by = Inst.Jcc condition by
+completed (branch_to condition _) by = Inst.Jcc condition by
+completed (call_to _) by = Inst.Call (signed by)
+completed (address_of number _) by = Inst.LeaRip (register number) (signed by)
+completed _ _ = Inst.Ud2
+
+-- The bytes with a distance of four bytes.
+abbrev pub near_form : Line → (bits : ℕ) → List ℕ
+near_form (jump _) bits = 0xE9 ∷ little 4 bits []
+near_form (entry _) bits = 0xE9 ∷ little 4 bits []
+near_form (branch condition _) bits = 0x0F ∷ (0x80 + cond_code condition) ∷ little 4 bits []
+near_form (branch_to condition _) bits = 0x0F ∷ (0x80 + cond_code condition) ∷ little 4 bits []
+near_form line bits = prefix_of line ++ little 4 bits []
+
+abbrev pub is_local : Line → Bool
+is_local (jump _) = true
+is_local (branch _ _) = true
+is_local _ = false
+
+abbrev pub short_form : Line → (bits : ℕ) → List ℕ
+short_form (branch condition _) bits = [ 0x70 + cond_code condition, bits ]
+short_form _ bits = [ 0xEB, bits ]
+
+code_is_small : (condition : Cond) → cond_code condition < 16
+code_is_small Cond.O = omega only
+code_is_small _ = omega only
+
+short_is_laid : (line : Line) (value : ℤ)
+    → is_local line ≡ true
+    → bytes_of (completed line (Rel.Short value)) ≡ short_form line (of_ℤ w8 value)
+unfolding lay_head
+short_is_laid (jump _) _ _ = refl
+short_is_laid (branch condition _) _ _ = grind_qf only (code_is_small condition)
+short_is_laid _ _ local = absurd cc
+
+abbrev HasRegister : Line → Type 0
+HasRegister (address_of number _) = number < 16
+HasRegister _ = Unit
+
+near_bytes : (line : Line) (bits : ℕ) → HasRegister line → AreSmall (near_form line bits)
+near_bytes (branch condition _) bits _ =
+    one_more (omega only) (one_more (omega only (code_is_small condition)) (little_is_small 4 bits))
+near_bytes (branch_to condition _) bits _ =
+    one_more (omega only) (one_more (omega only (code_is_small condition)) (little_is_small 4 bits))
+near_bytes (address_of _ _) bits small =
+    one_more (omega only small)
+      (one_more (omega only) (one_more (omega only) (little_is_small 4 bits)))
+near_bytes (jump _) bits _ = one_more (omega only) (little_is_small 4 bits)
+near_bytes (entry _) bits _ = one_more (omega only) (little_is_small 4 bits)
+near_bytes (jump_to _) bits _ = one_more (omega only) (little_is_small 4 bits)
+near_bytes (call_to _) bits _ = one_more (omega only) (little_is_small 4 bits)
+near_bytes _ bits _ = little_is_small 4 bits
+
+short_bytes : (line : Line) (bits : ℕ) → bits < 256 → AreSmall (short_form line bits)
+short_bytes (branch condition _) _ small =
+    one_more (omega only (code_is_small condition)) (one_more small no_more)
+short_bytes _ _ small = one_more (omega only) (one_more small no_more)
+
+either : (taken : Option Bool) (target next : ℕ) (core : Core)
+    → ◌≡◌ {A = Option State}
+        (taken >>= λ it. cond it (some (at target core)) (some (at next core)))
+        (taken >>= λ it. some (at (cond it target next) core))
+either (some true) _ _ _ = refl
+either _ _ _ _ = refl
+
+mod _ (label : ℕ → ℕ) (place : Symbol → ℕ) where
+  abbrev pub Names : Line → (target : ℕ) → Type 0
+  Names (jump to) target = label to ≡ target
+  Names (entry to) target = label to ≡ target
+  Names (branch _ to) target = label to ≡ target
+  Names (jump_to it) target = place it ≡ target
+  Names (branch_to _ it) target = place it ≡ target
+  Names (call_to it) target = place it ≡ target
+  Names (address_of number it) target = (place it ≡ target) × (number < 16)
+  Names _ _ = ⊥
+
+  has_register : (line : Line) (target : ℕ) → Names line target → HasRegister line
+  has_register (address_of _ _) _ names = names.1
+  has_register _ _ _ = tt
+
+  has_effect : (line : Line) (by : Rel) (next target : ℕ) (core : Core)
+      → Names line target
+      → displace next (signed by) ≡ target
+      → target < 2 ^ 47
+      → exec (completed line by) next core ≡ effect label place line next core
+  unfolding exec
+  has_effect (branch _ _) _ next target core names lands low =
+      rw (names, lands, ltb_of_lt target (2 ^ 47) low) (either _ target next core)
+  has_effect (branch_to _ _) _ next target core names lands low =
+      rw (names, lands, ltb_of_lt target (2 ^ 47) low) (either _ target next core)
+  has_effect (jump _) _ _ target _ names lands low =
+      rw (names, lands, ltb_of_lt target (2 ^ 47) low)
+  has_effect (entry _) _ _ target _ names lands low =
+      rw (names, lands, ltb_of_lt target (2 ^ 47) low)
+  has_effect (jump_to _) _ _ target _ names lands low =
+      rw (names, lands, ltb_of_lt target (2 ^ 47) low)
+  has_effect (call_to _) _ _ target _ names lands low =
+      rw (names, lands, ltb_of_lt target (2 ^ 47) low)
+  has_effect (address_of _ _) _ _ _ _ names lands _ = rw (names.0, lands)
+  has_effect _ _ _ _ _ names _ _ = absurd names
+
+  is_spelled : (line : Line) (by : Rel) (target : ℕ)
+      → Names line target
+      → FitsSigned w32 (signed by) × FitRel by
+      → AreBytes (bytes_of (completed line by))
+      → IsSpelling (plain (completed line by)) (bytes_of (completed line by))
+  is_spelled (jump _) _ _ _ fits = usual_is_spelled _ fits.1 (grind_qf only) tt λ same. cc
+  is_spelled (entry _) _ _ _ fits = usual_is_spelled _ fits.1 (grind_qf only) tt λ same. cc
+  is_spelled (jump_to _) _ _ _ fits = usual_is_spelled _ fits.1 (grind_qf only) tt λ same. cc
+  is_spelled (branch _ _) _ _ _ fits = usual_is_spelled _ fits.1 (grind_qf only) tt λ same. cc
+  is_spelled (branch_to _ _) _ _ _ fits = usual_is_spelled _ fits.1 (grind_qf only) tt λ same. cc
+  is_spelled (call_to _) _ _ _ fits = usual_is_spelled _ fits.0 tt tt λ same. cc
+  is_spelled (address_of _ _) _ _ names fits = usual_is_spelled _ fits.0 names.1 tt λ same. cc
+  is_spelled _ _ _ names _ = absurd names
+
+  near_is_laid : (line : Line) (value : ℤ) (target : ℕ)
+      → Names line target
+      → bytes_of (completed line (Rel.Near value)) ≡ near_form line (of_ℤ w32 value)
+  unfolding lay_head
+  near_is_laid (jump _) _ _ _ = refl
+  near_is_laid (entry _) _ _ _ = refl
+  near_is_laid (jump_to _) _ _ _ = refl
+  near_is_laid (call_to _) _ _ _ = refl
+  near_is_laid (branch condition _) _ _ _ = grind_qf only (code_is_small condition)
+  near_is_laid (branch_to condition _) _ _ _ = grind_qf only (code_is_small condition)
+  near_is_laid (address_of _ _) _ _ names = grind_qf only names
+  near_is_laid _ _ _ names = absurd names
+
+  mod _ (host : Host) (image : Image) (version : IsVersion3 host) (start next target : ℕ)
+      (are_low : (next < 2 ^ 47) × (target < 2 ^ 47)) (line : Line)
+      (names : Names line target) where
+    goes_by : (by : Rel) (bytes : List ℕ)
+        → FitsSigned w32 (signed by) × FitRel by
+        → displace next (signed by) ≡ target
+        → bytes_of (completed line by) ≡ bytes
+        → AreSmall bytes
+        → Has host image start bytes
+        → start + length bytes ≡ next
+        → From host image start (effect label place line next)
+    goes_by by bytes fits lands laid small has ends readable writable core cpu after wf shown ran =
+        let spelled : IsSpelling (plain (completed line by)) bytes =
+          rw (← laid) (is_spelled line by target names fits (rw laid (are_bytes small))) in
+        (spelled.behaves host image start version (rw ends are_low.0) has).0 readable writable core
+          cpu after wf shown
+          (rw ends (has_effect line by next target _ names lands are_low.1 ∙ ran))
+
+    pub goes_near :
+        (next < target + 2 ^ 31) × (target < next + 2 ^ 31)
+        → let bytes = near_form line (distance next target) in
+          Has host image start bytes
+          → start + length bytes ≡ next
+          → From host image start (effect label place line next)
+    goes_near near =
+        let it = reach next target are_low in
+        let (fits, same) = it.is_near near in
+        goes_by (Rel.Near it.value) _ (fits, fits) it.lands
+          (near_is_laid line it.value target names ∙ ap (near_form line) same)
+          (near_bytes line _ (has_register line target names))
+
+    pub goes_short :
+        (next ≤ target + 128) × (target < next + 128)
+        → is_local line ≡ true
+        → let bytes = short_form line (distance next target % 256) in
+          Has host image start bytes
+          → start + length bytes ≡ next
+          → From host image start (effect label place line next)
+    goes_short short local =
+        let it = reach next target are_low in
+        let (fits, same) = it.is_short short in
+        goes_by (Rel.Short it.value) _ (record { fits = omega only fits.fits }, fits) it.lands
+          (short_is_laid line it.value local ∙ ap (short_form line) same)
+          (short_bytes line _ (omega only))
+
+-- ## Lines
+
+mod _ (label : ℕ → ℕ) (place : Symbol → ℕ) (IsAhead : ℕ → Type 0) (host : Host) (image : Image)
+    (version : IsVersion3 host) (start next : ℕ) (is_low : next < 2 ^ 47) where
+  alone_is_same : (line : Line)
+      → stands_alone line ≡ true
+      → LineBehaves (λ _. 0) (λ _. 0) (λ _. ⊥) host image start next line
+      → LineBehaves label place IsAhead host image start next line
+  alone_is_same (plain _) _ behaves = behaves
+  alone_is_same (measured _ _) _ behaves = behaves
+  alone_is_same (pushes _) _ behaves = behaves
+  alone_is_same (pops _) _ behaves = behaves
+  alone_is_same (exchanges _ _) _ behaves = behaves
+  alone_is_same (spreads _ _ _) _ behaves = behaves
+  alone_is_same (calls_through _) _ behaves = behaves
+  alone_is_same trap _ behaves = behaves
+  alone_is_same _ alone _ = absurd (cc only alone)
+
+  pub spelling_behaves : (line : Line) (bytes : List ℕ)
+      → IsSpelling line bytes
+      → Has host image start bytes
+      → start + length bytes ≡ next
+      → LineBehaves label place IsAhead host image start next line
+  spelling_behaves line _ spelled has ends =
+      alone_is_same line spelled.is_alone
+        (rw (← ends) (spelled.behaves host image start version (rw ends is_low) has))

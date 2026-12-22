@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `measure`'s code computes its twin.
+from RattleGenerated.Prelude use ThisTarget
+mod Measure {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_xor
+use Rattle.deflate.crate.assembly as assembly
+from Rattle.deflate.crate.proofs.Stages {𝓁} use in_stages, stage
+from Rattle.deflate.specs.Labels use turn
+from Rattle.deflate.specs.WidePlan use differ, key, measure, swapped, word
+from Rattle.deflate.types use wide_plan-PICKS
+from Rattle.lemmas.specs.Base use
+    List, [], ap, ap₂, cond, eq_of_all_below, eqb, get_or, length, ltb, mod-eq_of_lt, none, refl,
+    split, suc, sym, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.Vectors.Bytes use by_bytes, byte_of, joined-wrapped, of_bytes
+from Rattle.lemmas.specs.Vectors.Zeros use zeros-le
+from RattleAssembly.Body use
+    AreValid, Argument, Body, Implements, array, passed, shared, shared_slice, unique, unsigned
+from RattleAssembly.Calls use Entry, registers_at, saved
+from RattleAssembly.Proofs.Filling use IsFilled, fills, get_or-tabulated, length-tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lt, lane-joined, lane-lt
+from RattleAssembly.Proofs.Running use Contents, From, begin, job, within
+from RattleAssembly.Scalar use leading_zeros
+from RattleAssembly.State use
+    Registers, joined, lane, r8, rcx, rdi, rdx, size16, size32, size64, size8
+from RattleAssembly.Vector use in_blocks, look_up
+from RattleAssembly.Wide use lane_of_two
+from native.Bits use bit_xor-lt-two-pow
+
+abbrev body : Body
+body = assembly.wide_plan-measure-body {𝓁}
+
+-- ---- the three parts of `picks`
+
+abbrev Slides : (indices : ℕ) → Type 0
+Slides indices = (j : ℕ) → j < 64 → lane size8 j indices % 64 ≡ j / 16 + j % 16
+
+abbrev Turns : (indices : ℕ) → Type 0
+Turns indices =
+    (j : ℕ)
+    → j < 64
+    → lane size8 (j / 16 * 16 + j % 16) indices ≡ cond (ltb (j % 16) 8) (j % 16) (23 - j % 16)
+
+abbrev Packs : (indices : ℕ) → Type 0
+Packs indices =
+    (j : ℕ)
+    → j < 32
+    → lane size8 j indices % 128 ≡ cond (ltb (j % 4) 2) 1 (j / 4 * 16 + 8 * (3 - j % 4))
+
+-- ---- vectors of four blocks
+
+-- The first n blocks have these lower (0) and upper (1) words.
+abbrev Blocks : (n vector : ℕ) (words : (block half : ℕ) → ℕ) → Type 0
+Blocks n vector words = (b h : ℕ) → b < n → h < 2 → lane size64 (2 * b + h) vector ≡ words b h
+
+abbrev by_half : (half lower upper : ℕ) → ℕ
+by_half zero lower _ = lower
+by_half (suc _) _ upper = upper
+
+mod _ (x at : ℕ → ℕ) where
+  abbrev around : (block half : ℕ) → ℕ
+  around b h = word x (at b + 8 * h)
+
+  abbrev block : ℕ → ℕ
+  block b = joined size8 16 λ j. x (at b + j)
+
+  half : (b h : ℕ) → h < 2 → lane size64 h (block b) ≡ around b h
+  half b h is_in = of_bytes size64 h 2 _ is_in ∙ joined-cong size8 8 _ _ λ j _. ap x omega
+
+  first : Blocks 1 (block 0) around
+  first zero h _ is_in = ap (λ k. lane size64 k (block 0)) omega ∙ half 0 h is_in
+  first (suc b) h never _ = absurd omega
+
+  inserted : (v n : ℕ)
+      → n < 4
+      → Blocks n v around
+      → Blocks
+          (n + 1)
+          (joined size64 8
+            λ k. cond (eqb (k / 2) n) (lane size64 (k % 2) (block n)) (lane size64 k v))
+          around
+  inserted v n few earlier b h is_in is_half =
+      let which : (2 * b + h) / 2 ≡ b = omega in
+      let part : (2 * b + h) % 2 ≡ h = omega in
+      let fits : around b h < 2 ^ 64 = joined-lt size8 8 _ in
+      lane-joined size64 _ 8 _ omega
+      ∙ rw (which, part)
+          (split n b (λ last. let same : n ≡ b = omega in rw (same, half b h is_half) grind_qf)
+            λ before. rw (earlier b h before is_half) grind_qf)
+
+slid : {indices : ℕ} (x : ℕ → ℕ) (i skip : ℕ)
+    → Slides indices
+    → Blocks 4
+        (joined size8 64
+          λ j. lane size8 (lane size8 j indices % 64) (joined size8 64 λ k. x (i + skip + k)))
+        (around x λ b. i + b + skip)
+slid x i skip slides b h is_in is_half =
+    of_bytes size64 _ 8 _ omega
+    ∙ joined-wrapped size8 8 _ _ λ j is_byte.
+      rw (slides (8 * (2 * b + h) + j) omega)
+        (lane-joined size8 _ 64 _ omega ∙ ap (λ k. x k % 256) omega)
+
+compared : {u v : ℕ} {f g : ℕ → ℕ → ℕ}
+    → Blocks 4 u f
+    → Blocks 4 v g
+    → Blocks 4
+        (joined size64 8 λ k. bit_xor (lane size64 k u) (lane size64 k v))
+        λ b h. bit_xor (f b h) (g b h)
+compared p q b h is_in is_half =
+    lane-joined size64 _ 8 _ omega
+    ∙ mod-eq_of_lt (bit_xor-lt-two-pow 64 _ _ (lane-lt size64 _ _) (lane-lt size64 _ _))
+    ∙ ap₂ bit_xor (p b h is_in is_half) (q b h is_in is_half)
+
+turned : {v indices : ℕ} {f : ℕ → ℕ → ℕ}
+    → Turns indices
+    → Blocks 4 v f
+    → Blocks 4
+        (joined size8 64 (in_blocks look_up v indices))
+        λ b h. by_half h (f b 0) (swapped (f b 1))
+turned {v} turns p b zero is_in _ =
+    of_bytes size64 _ 8 _ omega
+    ∙ joined-cong size8 8 _ _ (λ j is_byte. rw (turns (8 * (2 * b + 0) + j) omega) grind_qf)
+    ∙ by_bytes size64 (2 * b + 0) v
+    ∙ p b 0 is_in omega
+turned {v} turns p b (suc h) is_in is_half =
+    of_bytes size64 _ 8 _ omega
+    ∙ joined-cong size8 8 _ _ λ j is_byte.
+      rw (turns (8 * (2 * b + suc h) + j) omega, ← p b 1 is_in omega,
+          ← byte_of size64 _ (7 - j) v omega)
+        grind_qf
+
+counted : {v : ℕ} {f : ℕ → ℕ → ℕ}
+    → Blocks 4 v f
+    → Blocks 4
+        (joined size64 8 λ k. leading_zeros 64 (lane size64 k v))
+        λ b h. leading_zeros 64 (f b h)
+counted p b h is_in is_half =
+    lane-joined size64 _ 8 _ omega ∙ rw (p b h is_in is_half) (mod-eq_of_lt (omega (zeros-le 64 _)))
+
+-- ---- eight keys from two vectors of counts
+
+mod _ {low high indices : ℕ} (f : ℕ → ℕ → ℕ) (i : ℕ) (small : (b h : ℕ) → f b h ≤ 64)
+    (p : Blocks 4 low λ b. f (i + 0 + b)) (q : Blocks 4 high λ b. f (i + 4 + b)) where
+  count : (b h j at : ℕ)
+      → (b < 8) × (h < 2) × (j < 8) × (at ≡ 16 * b + 8 * h + j)
+      → lane_of_two size8 at low high ≡ lane size8 j (f (i + b) h)
+  count b h j at place =
+      split 4 b (λ later. grind_qf (byte_of size64 (2 * (b - 4) + h) j high, q (b - 4) h))
+        λ sooner. grind_qf (byte_of size64 (2 * b + h) j low, p b h)
+
+  packed :
+      Packs indices
+      → (k : ℕ) → k < 8
+      → lane size32 k (joined size8 64 λ j. lane_of_two size8 (lane size8 j indices % 128) low high)
+        ≡ 0x1_0000 * f (i + k) 1 + 0x100_0000 * f (i + k) 0
+  packed packs k is_in =
+      let at = λ (j : ℕ). lane size8 (4 * k + j) indices % 128 in
+      of_bytes size32 k 16 _ omega
+      ∙ unfold joined in
+        rw (count 0 0 1 (at 0) (grind_qf (packs (4 * k + 0))),
+            count 0 0 1 (at 1) (grind_qf (packs (4 * k + 1))),
+            count k 1 0 (at 2) (grind_qf (packs (4 * k + 2))),
+            count k 0 0 (at 3) (grind_qf (packs (4 * k + 3))))
+          unfold lane in omega (small (i + 0) 0, small (i + k) 0, small (i + k) 1)
+
+fits : {n a b : ℕ} → n < 2 ^ 16 → a ≤ 64 → b ≤ 64 → n + 0x1_0000 * a + 0x100_0000 * b < 2 ^ 32
+fits is_near few_a few_b = omega
+
+keyed : {v a b : ℕ} (near : ℕ → ℕ) (i k : ℕ)
+    → k < 8
+    → near (i + k) < 2 ^ 16
+    → a ≤ 64
+    → b ≤ 64
+    → lane size32 k v ≡ 0x1_0000 * a + 0x100_0000 * b
+    → let nears = joined size32 8 λ j. lane size16 j (joined size16 8 λ n. near (i + n)) in
+      lane size32 k (joined size32 8 λ j. lane size32 j v + lane size32 j nears)
+      ≡ near (i + k) + 0x1_0000 * a + 0x100_0000 * b
+keyed near i k h is_near few_a few_b counts =
+    lane-joined size32 k 8 _ h
+    ∙ rw (counts, lane-joined size32 k 8 _ h, lane-joined size16 k 8 _ h) omega
+
+abbrev bits : Contents → (j h : ℕ) → ℕ
+bits c j h = by_half h (differ (c 0) (c 1) j 0) (swapped (differ (c 0) (c 1) j 8))
+
+mod _ (window nears picks keys : List ℕ) where
+  abbrev pub arguments : List Argument
+  arguments = [ shared_slice (unsigned size8) window, shared (array (unsigned size16) 4096) nears,
+      shared (array (unsigned size8) 160) picks, unique (array (unsigned size32) 4096) keys ]
+
+  record Progress (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi + i)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+        × (s.general rcx ≡ i)
+    constants : Slides (s.vector 4) × Turns (s.vector 5) × Packs (s.vector 6)
+    are_near : (j : ℕ) → j < 4096 → c 1 j < 2 ^ 16
+    wanted : (j : ℕ) → j < 4096 → key (c 0) (c 1) j ≡ get_or (measure window nears) j 0
+    filled : IsFilled i (λ j. get_or keys j 0) (key (c 0) (c 1)) (c 3)
+
+  -- Both vectors of counts are made.
+  abbrev Halfway : Entry → (i : ℕ) → Registers → Contents → Type 0
+  Halfway entry i s c =
+      let Counts = λ (v at : ℕ). Blocks 4 v λ b h. leading_zeros 64 (bits c (at + b) h) in
+      Progress entry i s c × Counts (s.vector 1) (i + 0) × Counts (s.vector 2) (i + 4)
+
+  by_places : (entry : Entry)
+      → (4096 + 65536 + 16 ≤ length window)
+        × entry.general rdi + length window < 2 ^ 64
+        × entry.general rdx + 2 * 4096 < 2 ^ 64
+        × entry.general r8 + 4 * 4096 < 2 ^ 64
+      → (left i : ℕ) (s : Registers) (c : Contents) → (i + 8 * left ≡ 4096) × (i < 4096)
+      → Progress entry i s c
+      → From (job body.code (passed arguments (measure window nears, tt)) none entry) turn s c
+  by_places entry bounds zero i s c count now = absurd omega
+  by_places entry bounds (suc left) i s c count now =
+      let registers = now.registers in
+      let link = λ (four b : ℕ). i + four + b + c 1 (i + four + b) in
+      let small = λ (four b : ℕ). now.are_near (i + four + b) in
+      let counts = λ (four : ℕ).
+        let more = inserted (c 0) (link four) in
+        counted (
+          turned now.constants.1 (
+            compared (more _ 3 omega (more _ 2 omega (more _ 1 omega (first (c 0) (link four)))))
+              (slid (c 0) (i + four) 0x8000 now.constants.0))) in
+      in_stages (
+        stage 24 (Halfway entry i)
+          (within 1 (i + 0 + 0) omega (
+            within 0 (link 0 0) (omega (small 0 0)) (
+              within 1 (i + 0 + 1) omega (
+                within 0 (link 0 1) (omega (small 0 1)) (
+                  within 1 (i + 0 + 2) omega (
+                    within 0 (link 0 2) (omega (small 0 2)) (
+                      within 1 (i + 0 + 3) omega (
+                        within 0 (link 0 3) (omega (small 0 3)) (
+                          within 0 (i + 0 + 0x8000) omega (
+                            within 1 (i + 4 + 0) omega (
+                              within 0 (link 4 0) (omega (small 4 0)) (
+                                within 1 (i + 4 + 1) omega (
+                                  within 0 (link 4 1) (omega (small 4 1)) (
+                                    within 1 (i + 4 + 2) omega (
+                                      within 0 (link 4 2) (omega (small 4 2)) (
+                                        within 1 (i + 4 + 3) omega (
+                                          within 0 (link 4 3) (omega (small 4 3)) (
+                                            within 0 (i + 4 + 0x8000) omega
+                                              (record {
+                                                kept = now.kept;
+                                                registers = now.registers;
+                                                constants = now.constants;
+                                                are_near = now.are_near;
+                                                wanted = now.wanted;
+                                                filled = now.filled;
+                                              },
+                                                counts 0, counts 4)))))))))))))))))))
+          λ s c (now, low, high).
+            let registers = now.registers in
+            let few = λ (j h : ℕ). zeros-le 64 (bits c j h) in
+            let filled = fills now.filled λ k h.
+              keyed (c 1) i k h (now.are_near _ omega) (few _ 1) (few _ 0) (
+                packed (λ j h. leading_zeros 64 (bits c j h)) i few low high now.constants.2 k h) in
+            record {
+              met = within 1 i omega (
+                  within 3 i omega
+                    (λ has_more. by_places entry bounds left (i + 8) _ _ grind_qf (record {
+                      kept = now.kept;
+                      registers = omega;
+                      constants = now.constants;
+                      are_near = now.are_near;
+                      wanted = now.wanted;
+                      filled = filled;
+                    }),
+                      λ is_done.
+                        (now.kept, tt, (λ j h. filled.below j grind_qf ∙ now.wanted j h, tt))));
+            })
+
+  implements :
+      4096 + 65536 + 16 ≤ length window
+      → picks ≡ wide_plan-PICKS
+      → AreValid arguments
+      → Implements body arguments none λ _ left. left.0 ≡ measure window nears
+  implements inside are_picks valid = record {
+    result = tt;
+    left = (measure window nears, tt);
+    is_valid = (tt,
+        ((length-tabulated _ _,
+          λ i h.
+            rw (get_or-tabulated 4096 _ i h)
+              (fits (valid.1.0.1 i h) (zeros-le _ _) (zeros-le _ _))),
+        tt));
+    is_allowed = refl;
+    is_only = λ _ _ _ same. (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        within 2 0 omega (
+          within 2 64 omega (
+            within 2 128 omega (
+              by_places entry omega 512 0 _ _ omega (record {
+                kept = refl;
+                registers = omega;
+                constants = rw are_picks (eq_of_all_below 64 _ _ unfold lane joined in refl,
+                    eq_of_all_below 64 _ _ unfold lane joined in refl,
+                    eq_of_all_below 32 _ _ unfold lane joined in refl);
+                are_near = valid.1.0.1;
+                wanted = λ j h. sym (get_or-tabulated 4096 _ j h);
+                filled = unfilled;
+              }))));
+  }
+
+pub wide_plan-measure-asm-by_hand : assembly.wide_plan-measure {𝓁}
+wide_plan-measure-asm-by_hand _ window nears picks keys valid requires =
+    implements window.now nears.now picks.now keys.old requires.window requires.picks valid

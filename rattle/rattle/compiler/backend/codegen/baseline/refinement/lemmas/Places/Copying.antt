@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that writes an operand into a local.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_flags, set_register
+from Rattle.x64_refinement.specs.Convention use bytes_from
+from Rattle.x64_refinement.specs.Instructions use Rax, Rbp, Rdi
+from Rattle.x64_refinement.specs.Internal.Codegen use local_address
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, above, all_types, below, depth_after, home, is_kept, is_lent, local_repr,
+    locals_depth, open_repr, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Value use Copy, CopyAs, WriteLocal
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, HoldsIn, Shared, assuming, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    is_unreachable, with_local_written, with_locals, with_value
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, HasValue, Kept, Ready, Scope, bounds, housed_is_unlent, is_unlent, kept, local_place,
+    stays_in, without
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    found_is_housed, place_has_room, place_is_inside, place_is_own, run_load_scalar,
+    run_store_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Places.Sources use
+    own_start, run_write_any, source_bytes, source_start, written_source
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap
+from RattleLanguage.Syntax use Local, Operand
+from RattleLanguage.Value use Value, has_nan
+from RattleMachine.Thread use Computation
+from native.List use length
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+lies_within : (part : Range) (address : ℕ)
+    → (part.start ≤ address) × (address < end_of part)
+    → in_range part address ≡ true
+lies_within part address inside = grind_qf only inside
+
+home_base : (depth : ℕ) → depth < 2 ^ 32 → HasBase Rdi (below Rbp depth)
+home_base zero _ = (inr refl, omega only)
+home_base (suc _) is_small = (inr refl, omega only is_small)
+
+local_base : (plan : Plan) (local : Local)
+    → depth_after plan (suc local) < 2 ^ 32
+    → HasBase Rdi (local_address plan Rdi local)
+local_base plan local is_small =
+    elim (local_repr plan local)
+      as (λ repr. HasBase Rdi (elim repr [ open_repr _ ↦ above Rdi 0 | _ ↦ home plan local ])) [
+        | open_repr _ ↦ (inl refl, omega only)
+        | _ ↦ home_base (depth_after plan (suc local)) is_small
+      ]
+
+grows_deeper :
+    (plan : Plan) (count more : ℕ) → depth_after plan count ≤ depth_after plan (count + more)
+unfolding depth_after
+grows_deeper plan count zero =
+    let same : count + 0 ≡ count = omega in omega only (ap (depth_after plan) same)
+grows_deeper plan count (suc more) =
+    let same : count + suc more ≡ suc (count + more) = omega in
+    omega only (grows_deeper plan count more, ap (depth_after plan) same)
+
+is_in_frame : (plan : Plan) (local : Local)
+    → local < length (all_types plan)
+    → depth_after plan (suc local) ≤ locals_depth plan
+is_in_frame plan local exists =
+    let more = length (all_types plan) - suc local in
+    let same : suc local + more ≡ length (all_types plan) = omega only exists in
+    omega only (grows_deeper plan (suc local) more, ap (depth_after plan) same)
+
+-- The frame doesn't hold this local.
+pub forgets_key :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {shared : Shared} {k : Kept}
+    → Ready scope rsp locals shared k
+    → (local : Local) (value : Value) → is_kept this.plan local ≡ false
+    → ¬ (scope.outcome ≡ some local) × ¬ (is_lent this.plan local ≡ true)
+    → CanHold this local value
+    → Ready scope rsp (update locals local value) shared k
+forgets_key {locals = locals} ready local value is_key is_in can_hold = record {
+  frame =
+      with_value locals local value
+        (with_locals ready.frame _
+          λ other it is_set. ready.frame.has_values other it (grind_qf only is_set))
+        (record {
+          can_hold = can_hold;
+          holds = λ is_there. absurd (cc only (is_key, is_there));
+          is_extended = λ _ is_there. absurd (cc only (is_key, is_there));
+          is_out = λ is_out. absurd (is_in.0 is_out);
+          is_away = λ lent. absurd (is_in.1 lent);
+        });
+  has_rsp = ready.has_rsp;
+  has_rbp = ready.has_rbp;
+  keeps_others = ready.keeps_others;
+}
+
+pub now_set :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {shared : Shared}
+    {k : Kept} (locals : Locals) (local : Local) (value : Value)
+    → Ready scope rsp (without locals local) shared k
+    → HasValue scope shared k.bytes local value
+    → Ready scope rsp (update locals local value) shared k
+now_set locals local value ready has_value = record {
+  frame = with_value locals local value ready.frame has_value;
+  has_rsp = ready.has_rsp;
+  has_rbp = ready.has_rbp;
+  keeps_others = ready.keeps_others;
+}
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (local : Local) (source : Operand)
+    (value : Value) where
+  -- The value need not have the local's type.
+  pub run_write_local :
+      WriteLocal this.plan local source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → local < length (all_types this.plan)
+      → value_size (the_declarations this) value ≤ (local_place scope local).size
+      → ((t : Core)
+          → Ready scope scope.bottom (without locals local) h.shared (kept t)
+          → HoldsIn this h.shared value (bytes_from (local_place scope local).start t.bytes)
+          → ((i : ℕ)
+              → i < value_size (the_declarations this) value
+              → has_nan value ≡ true
+              → t.bytes ((local_place scope local).start + i) ≡ source_bytes scope source s.bytes i)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write_local code is_read exists has_room rest = assuming λ well_formed _.
+      let place = local_place scope local in
+      let size = value_size (the_declarations this) value in
+      run_find_local at _ ready Rdi local code.first (λ same. cc only same)
+        λ junk flags is_place.
+          run_write_any at to {s = set_register Rdi junk (set_flags flags s)}
+            {memory = h.shared.memory} ready (local_address this.plan Rdi local) value
+            (is_unreachable ready.frame well_formed)
+            (local_base this.plan local
+              (omega only (is_in_frame this.plan local exists, scope.places.has_locals)))
+            (λ a low high. grind_qf only (
+              is_unreachable ready.frame well_formed a (
+                inl (
+                  place_is_own ready.frame local a
+                    (lies_within place a (omega only (low, high, is_place, has_room)))))))
+            (omega only
+              (is_place, (place_is_inside scope local).0, ready.frame.is_scope.has_bottom))
+            source code.rest is_read
+            (λ other is_copy.
+              by_equality other local
+                (λ same. inl (
+                  omega only (is_place, ap (source_start scope) same,
+                    own_start scope local (is_unlent this.plan (found_is_housed code.first)))))
+                λ differs.
+                  let it =
+                    written_source ready.frame other value
+                      (ap (Expressions.read (the_context this) locals) (sym is_copy) ∙ is_read)
+                      (rw is_copy at code.rest) in
+                  omega only (is_place, has_room, it.is_apart local λ same. differs (sym same)))
+            λ t (same_registers, changes) holds same_bytes.
+              let written = with_local_written ready.frame well_formed local t.bytes λ a.
+                elim (changes a) [
+                  | inl same ↦ inl same
+                  | inr (inl inside) ↦
+                      inr (inr (lies_within place a (omega only (inside, is_place, has_room))))
+                  | inr (inr is_pushed) ↦
+                      inr (inl (inl (omega only (is_pushed, ready.has_rsp, (bounds this).0))))
+                ] in
+              rest t
+                (subst⁻¹ (Ready scope scope.bottom (without locals local) h.shared) same_registers
+                  (record {
+                    frame = written;
+                    has_rsp = ready.has_rsp;
+                    has_rbp = ready.has_rbp;
+                    keeps_others = ready.keeps_others;
+                  }))
+                (subst (λ start. HoldsIn this h.shared value (bytes_from start t.bytes)) is_place
+                  holds)
+                λ i inside has_some.
+                  ap (λ start. t.bytes (start + i)) (sym is_place) ∙ same_bytes i inside has_some
+
+  pub run_copy :
+      Copy this.plan local source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → CanHold this local value
+      → ((t : Core)
+          → Ready scope scope.bottom (update locals local value) h.shared (kept t)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_copy code is_read can_hold rest = by_repr (local_repr this.plan local) refl code
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → CopyAs this.plan repr local source at from to
+          → At aim tree h from s
+      by_repr (scalar_repr _) _ own =
+          run_load_scalar at _ ready Rax source value own.first is_read λ word represents.
+            run_store_scalar at to {s = set_register Rax word s} ready local value own.rest can_hold
+              represents λ _. rest _
+      by_repr _ has_repr own =
+          run_write_local own is_read can_hold.exists
+            (omega only
+              (place_has_room ready.frame local value can_hold (found_is_housed own.first)).0)
+            λ t written holds _. rest t (
+              now_set locals local value written (record {
+                can_hold = can_hold;
+                holds = λ _. holds;
+                is_extended = λ is_scalar _. absurd (cc only (has_repr, is_scalar));
+                is_out = stays_in scope ready.frame.is_scope (found_is_housed own.first);
+                is_away = housed_is_unlent this.plan (found_is_housed own.first);
+              }))

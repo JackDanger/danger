@@ -1,0 +1,782 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The types of one body, while some are still unknown.
+//!
+//! A witness is inferred like a type, by the trait solver.
+
+pub mod answers;
+mod changes;
+pub mod checked_inference;
+mod generalized;
+mod instances;
+mod plain;
+mod sizes;
+pub mod trail;
+mod tuples;
+pub mod unknowns;
+
+ghost { from Rattle.types.specs.Arity use Cover, NoneLacksChildren, least_made };
+ghost { from Rattle.types.specs.Closure.Closed use HasGenerics, Knows };
+ghost {
+  from Rattle.types.specs.Known use
+    AddsFrom, AddsHead, AddsNode, AddsNothing, AreEnough, Keeps, Mentions, MentionsWith, WhereKnown
+};
+ghost { from Rattle.types.specs.Ranges use AddsGoals, HasAll, HasBoth, HasSlots, count };
+ghost { from Rattle.types.specs.Table use Has, HasAny, entries_needed };
+ghost { from Rattle.types.specs.Unify use Always, AreEqual, Inference, Narrows };
+ghost { from Rattle.types.types use table-Ty as Ty };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from native.List use get_or as slice_index_or };
+
+use crate::closed::arity::least_made;
+use crate::inference::unknowns::{Unknowns, either_is_error, have_same_form, unknown_at};
+use crate::{
+    Access, Copies, FloatTy, Head, IntTy, Item, Level, Lifetime, Parameter, Scalar, Table, Ty,
+    UnknownKind,
+};
+use answers::Answers;
+use base::{ItemId, SmallVec};
+pub(crate) use instances::any_is_bound;
+use limits::Limit;
+use std::cell::Cell;
+use std::marker::Model;
+use walk::{Postorder, Preorder, Seen, Step};
+
+/// What the trait solver has yet to find.
+#[derive(Clone, Copy, Debug)]
+pub enum Goal {
+    Holds {
+        bound: Ty,
+        witness: Ty,
+    },
+    /// `ty` is this part of the witness.
+    Part {
+        witness: Ty,
+        index: u32,
+        ty: Ty,
+    },
+}
+
+/// What a walk over the whole of a type finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Survey {
+    Known,
+    HasUnknown,
+    /// Types share their children, so a few entries can spell a type that is too large to walk.
+    TooLarge,
+}
+
+#[derive(Clone, Copy)]
+pub struct Checkpoint {
+    types: u32,
+    unknowns: u32,
+    shared: u64,
+}
+
+#[derive(Drop)]
+pub struct Inference {
+    table: Table,
+    unknowns: Unknowns,
+    answers: Answers,
+    /// Each scalar's entry, once it has one.
+    scalars: [Option<Ty>; Scalar::COUNT],
+    /// The same for the first few parameters, and for `Error`.
+    parameters: Vec<Ty>,
+    error: Option<Ty>,
+    spare_goals: Vec<Goal>,
+    has_named_impls: bool,
+    /// What a level is where none is written: the logic's in a header, and to be inferred in a body.
+    bare_level: Option<Level>,
+    /// Whether any type was made with a lifetime of a `for<..>`.
+    has_bound_lifetimes: bool,
+    /// By index, as far as `find_plain` got.
+    measures: Vec<Option<plain::Measure>>,
+    /// How many types sharing has saved.
+    shared: u64,
+    is_flawed: Cell<bool>,
+    reached: Cell<Option<Limit>>,
+    is_cut_short: Cell<bool>,
+    ghost invariant: {
+        HasSlots table unknowns
+          × All (HasAny table) scalars
+          × HasAll table parameters
+          × HasAny table error
+          × (spare_goals ≡ [])
+          × NoneLacksChildren table
+    },
+}
+
+impl Model for Inference {
+    ghost Value = { Inference };
+
+    ghost Inference = {
+        λ table unknowns answers scalars parameters error spare_goals has_named_impls bare_level has_bound_lifetimes measures shared is_flawed reached is_cut_short. record { table = table; slots = unknowns }
+    };
+}
+
+impl Inference {
+    pub fn new() -> Self
+        ensures { (items : _) → Knows items result.table }
+    {
+        Inference {
+            table: Table::new(),
+            unknowns: Unknowns::new(),
+            answers: Answers::new(),
+            scalars: [None; Scalar::COUNT],
+            parameters: Vec::new(),
+            error: None,
+            spare_goals: Vec::new(),
+            has_named_impls: false,
+            bare_level: Some(Level::LOGIC),
+            has_bound_lifetimes: false,
+            measures: Vec::new(),
+            shared: 0,
+            is_flawed: Cell::new(false),
+            reached: Cell::new(None),
+            is_cut_short: Cell::new(false),
+        }
+    }
+
+    /// For a case that only a compiler bug can reach, in code that can't return an error.
+    pub fn note_flaw(&self) {
+        self.is_flawed.set(true);
+    }
+
+    /// If one was noted since the last call, the pass has to refuse. `clear` keeps it.
+    pub fn take_flaw(&self) -> bool {
+        self.is_flawed.replace(false)
+    }
+
+    /// For a search that stops at the search depth. Its caller can go on with any answer.
+    #[cold]
+    pub fn give_up(&self) {
+        self.give_up_at(Limit::SearchDepth);
+    }
+
+    /// The same, for any limit.
+    #[cold]
+    pub fn give_up_at(&self, limit: Limit) {
+        self.reached.set(self.reached.get().or(Some(limit)));
+    }
+
+    /// Whether a search has stopped at a limit since `clear`. The pass then has to refuse the item,
+    /// or its output would depend on the limit.
+    #[inline]
+    pub fn has_given_up(&self) -> bool {
+        self.reached.get().is_some()
+    }
+
+    /// The first at which it gave up.
+    #[inline]
+    pub fn limit_reached(&self) -> Option<Limit> {
+        self.reached.get()
+    }
+
+    /// Whether a limit left part of the current search undecided. The search gives up only if that
+    /// part matters.
+    pub fn is_cut_short(&self) -> bool {
+        self.is_cut_short.get()
+    }
+
+    /// Returns the old value.
+    pub fn set_cut_short(&self, is_cut_short: bool) -> bool {
+        self.is_cut_short.replace(is_cut_short)
+    }
+
+    /// Forgets every type, and keeps the memory for the next body.
+    pub fn clear(&mut self)
+        ensures { (items : _) → Knows items self.new.table }
+    {
+        self.table.clear();
+        self.unknowns.truncate(0, 0);
+        self.answers.rewind(0);
+        self.scalars = [None; Scalar::COUNT];
+        self.parameters.clear();
+        self.error = None;
+        self.has_named_impls = false;
+        self.bare_level = Some(Level::LOGIC);
+        self.has_bound_lifetimes = false;
+        self.measures.clear();
+        self.shared = 0;
+        self.reached.set(None);
+        self.is_cut_short.set(false);
+    }
+
+    /// Whether the trait solver has used one. If not, a body needs none of their checks.
+    pub fn has_named_impls(&self) -> bool {
+        self.has_named_impls
+    }
+
+    pub fn note_named_impl(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        self.has_named_impls = true;
+    }
+
+    /// What a type's level is where it has no argument for it.
+    pub fn bare_level(&self) -> Option<Level> {
+        self.bare_level
+    }
+
+    /// From here on, that is to be inferred, as in a body.
+    pub fn infer_bare_levels(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        self.bare_level = None;
+    }
+
+    pub fn checkpoint(&self) -> Checkpoint
+        ensures { result.types ≡ count self.now.table }
+    {
+        Checkpoint {
+            types: self.table.len(),
+            unknowns: self.unknowns.len(),
+            shared: self.shared,
+        }
+    }
+
+    /// Forgets the types and unknowns made since, and unsets any older unknown that was set to one.
+    pub fn rewind(&mut self, to: Checkpoint)
+        ensures known { WhereKnown self.old.table (λ items. Knows items self.new.table) }
+        ensures count { to.types ≤ count self.old.table → count self.new.table ≡ to.types }
+    {
+        let types = to.types.min(self.table.len());
+        self.table.truncate(types);
+        self.unknowns.truncate(to.unknowns, types);
+        self.answers.rewind(types);
+        forget_from(types, &mut self.scalars);
+        let kept = count_below(types, self.parameters.as_slice());
+        self.parameters.truncate(kept);
+        self.error = if_below(types, self.error);
+        self.measures.truncate(types as usize);
+        self.shared = self.shared.min(to.shared);
+    }
+
+    /// Lends the trait solver an empty list whose memory is reused.
+    pub fn take_goals(&mut self) -> Vec<Goal>
+        ensures same { self.new ≡ self.old }
+        ensures empty { result ≡ [] }
+    {
+        std::mem::replace(&mut self.spare_goals, Vec::new())
+    }
+
+    #[inline(always)]
+    pub fn return_goals(&mut self, goals: Vec<Goal>)
+        ensures { self.new ≡ self.old }
+    {
+        self.spare_goals = goals;
+        self.spare_goals.clear();
+    }
+
+    // Making types
+
+    /// An `Error` has to come from `leaf`, so that `has_error` looks for it.
+    #[inline(never)]
+    pub fn make(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
+        requires { HasAll self.old.table children.now }
+        ensures known { AddsNode self.old.table self.new.table head (length children.now) }
+        ensures has { Has self.new.table result }
+    {
+        self.push(head, lifetimes, children)
+    }
+
+    /// The same, with levels. It leaves them out if each is the bare level.
+    pub fn make_with_levels(
+        &mut self,
+        head: Head,
+        lifetimes: &[Lifetime],
+        levels: &[Option<Level>],
+        children: &[Ty],
+    ) -> Ty
+        requires { HasAll self.old.table children.now }
+        ensures known { AddsNode self.old.table self.new.table head (length children.now) }
+        ensures has { Has self.new.table result }
+    {
+        if children.len() < least_made(head)
+            || any_is_saturated(lifetimes)
+            || head.as_unknown().is_some()
+            || are_all(levels, self.bare_level)
+        {
+            return self.push(head, lifetimes, children);
+        }
+        self.has_bound_lifetimes |= any_is_bound(lifetimes);
+        self.table
+            .push_with_levels(head, lifetimes, levels, children)
+    }
+
+    /// A type with the levels of another.
+    pub fn remake(&mut self, like: Ty, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
+        requires { Has self.old.table like × HasAll self.old.table children.now }
+        ensures known { AddsNode self.old.table self.new.table head (length children.now) }
+        ensures has { Has self.new.table result }
+    {
+        let levels = SmallVec::from_slice(self.levels(like));
+        self.make_with_levels(head, lifetimes, levels.as_slice(), children)
+    }
+
+    /// It is a flaw if there are too few children, or the head is an unknown that `fresh` didn't make.
+    #[inline(always)]
+    fn push(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
+        requires { HasAll self.old.table children.now }
+        ensures known { AddsNode self.old.table self.new.table head (length children.now) }
+        ensures has { Has self.new.table result }
+    {
+        if children.len() < least_made(head) || any_is_saturated(lifetimes) {
+            return self.flawed();
+        }
+        if let Some(unknown) = head.as_unknown()
+            && unknown >= self.unknowns.len()
+        {
+            return self.flawed();
+        }
+        self.has_bound_lifetimes |= any_is_bound(lifetimes);
+        self.table.push(head, lifetimes, children)
+    }
+
+    /// A copy of a type with other children. `head` is what `node` gave for it.
+    pub fn with_children(&mut self, ty: Ty, head: Head, children: &[Ty]) -> Ty
+        requires { Has self.old.table ty × HasAll self.old.table children.now }
+        ensures known { AddsNode self.old.table self.new.table head (length children.now) }
+        ensures has { Has self.new.table result }
+    {
+        let lifetimes = SmallVec::from_slice(self.lifetimes(ty));
+        self.remake(ty, head, lifetimes.as_slice(), children)
+    }
+
+    /// Notes a flaw, and stands in for the type that it hid.
+    #[cold]
+    fn flawed(&mut self) -> Ty
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures has { Has self.new.table result }
+    {
+        self.note_flaw();
+        let ty = self.table.push(Head::Error, &[], &[]);
+        self.error = Some(ty);
+        ty
+    }
+
+    /// It is a flaw if a part has no witness.
+    #[inline(always)]
+    fn argument(&mut self, arguments: &[Ty], index: usize) -> Ty
+        requires { HasAll self.old.table arguments.now }
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures has { Has self.new.table result }
+    {
+        if index < arguments.len() {
+            arguments[index]
+        } else {
+            self.flawed()
+        }
+    }
+
+    /// A bound with no `for<..>`. It is a flaw if there are too few arguments.
+    #[inline(never)]
+    pub fn bound(&mut self, items: &crate::Items, trait_id: ItemId, arguments: &[Ty]) -> Ty
+        requires { HasAll self.old.table arguments.now }
+        ensures keeps { Keeps items.now self.old self.new }
+        ensures has { Has self.new.table result }
+    {
+        let head = Head::Bound {
+            trait_id,
+            binds: 0,
+            has_self: true,
+        };
+        let counted = items.counted(self, head, arguments.len());
+        self.push(counted, &[], arguments)
+    }
+
+    pub fn table(&self) -> &Table
+        ensures { result.now ≡ self.now.table }
+    {
+        &self.table
+    }
+
+    /// How many types have been made.
+    #[inline]
+    pub fn count(&self) -> u32
+        ensures { result ≡ length self.now.table.entries }
+    {
+        self.table.len()
+    }
+
+    #[inline(always)]
+    pub fn leaf(&mut self, head: Head) -> Ty
+        ensures known { AddsHead self.old.table self.new.table head }
+        ensures has { Has self.new.table result }
+    {
+        match self.known_leaf(head) {
+            Some(ty) => ty,
+            None => self.new_leaf(head),
+        }
+    }
+
+    #[inline(always)]
+    fn known_leaf(&self, head: Head) -> Option<Ty>
+        ensures { HasAny self.now.table result }
+    {
+        match head {
+            Head::Scalar(scalar) => self.scalars[scalar.index()],
+            Head::Parameter(index) => self.parameters.get(index as usize).copied(),
+            Head::Error => self.error,
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn new_leaf(&mut self, head: Head) -> Ty
+        ensures known { AddsHead self.old.table self.new.table head }
+        ensures has { Has self.new.table result }
+    {
+        let ty = self.push(head, &[], &[]);
+        match head {
+            Head::Scalar(scalar) => self.scalars[scalar.index()] = Some(ty),
+            Head::Parameter(index) if index as usize == self.parameters.len() => {
+                self.parameters.push(ty)
+            }
+            Head::Error => self.error = Some(ty),
+            _ => {}
+        }
+        ty
+    }
+
+    #[inline(never)]
+    pub fn reference(&mut self, access: Access, pointee: Ty) -> Ty
+        requires { Has self.old.table pointee }
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures has { Has self.new.table result }
+    {
+        self.table
+            .push(Head::Reference(access), &[Lifetime::Inferred], &[pointee])
+    }
+
+    pub fn raw_pointer(&mut self, is_mutable: bool, pointee: Ty) -> Ty
+        requires { Has self.old.table pointee }
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures has { Has self.new.table result }
+    {
+        self.table.push(Head::Pointer { is_mutable }, &[], &[pointee])
+    }
+
+    #[inline(never)]
+    pub fn fresh(&mut self, kind: UnknownKind) -> Ty
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures has { Has self.new.table result }
+    {
+        self.unknowns.push(&mut self.table, kind, &[])
+    }
+
+    /// An unknown for each of an item's parameters.
+    pub fn fresh_arguments(&mut self, item: &Item) -> SmallVec<Ty>
+        ensures length { length result ≡ length item.now.generics.parameters }
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures has { HasAll self.new.table result }
+    {
+        let mut arguments = SmallVec::new();
+        for _ in item.generics().parameters() {
+            arguments.push(self.fresh(UnknownKind::Any));
+        }
+        arguments
+    }
+
+    /// Adds a goal for each of an item's bounds.
+    pub fn require_bounds(&mut self, item: &Item, arguments: &[Ty], goals: &mut Vec<Goal>)
+        requires generics { HasGenerics item.now }
+        requires count { Cover item.now.table arguments.now }
+        requires enough { AreEnough item.now arguments.now }
+        requires arguments { HasAll self.old.table arguments.now }
+        ensures known { AddsFrom self.old.table self.new.table item.now.table }
+        ensures goals { AddsGoals self.new.table goals.old goals.new }
+    {
+        self.require_bounds_from(item, 0, arguments, goals);
+    }
+
+    /// The same, from its parameter `first` on.
+    pub fn require_bounds_from(
+        &mut self,
+        item: &Item,
+        first: usize,
+        arguments: &[Ty],
+        goals: &mut Vec<Goal>,
+    )
+        requires generics { HasGenerics item.now }
+        requires count { Cover item.now.table arguments.now }
+        requires enough { AreEnough item.now arguments.now }
+        requires arguments { HasAll self.old.table arguments.now }
+        ensures known { AddsFrom self.old.table self.new.table item.now.table }
+        ensures goals { AddsGoals self.new.table goals.old goals.new }
+    {
+        let parameters = item.generics().parameters();
+        for index in first..parameters.len() {
+            if let Parameter::Witness(declared) = &parameters[index] {
+                let bound = self.instantiate(item.table(), *declared, arguments, goals);
+                goals.push(Goal::Holds {
+                    bound,
+                    witness: arguments[index],
+                });
+            }
+        }
+        self.require_outliving_types(item, arguments, goals);
+    }
+
+    /// The borrow checker reads the value of each associated type that has to outlive something.
+    pub fn require_outliving_types(&mut self, item: &Item, arguments: &[Ty], goals: &mut Vec<Goal>)
+        requires generics { HasGenerics item.now }
+        requires count { Cover item.now.table arguments.now }
+        requires arguments { HasAll self.old.table arguments.now }
+        ensures known { AddsFrom self.old.table self.new.table item.now.table }
+        ensures goals { AddsGoals self.new.table goals.old goals.new }
+    {
+        for outlives in item.generics().outlives() {
+            if let crate::Outlives::Type(ty, _) = outlives {
+                self.instantiate(item.table(), *ty, arguments, goals);
+            }
+        }
+    }
+
+    // Reading types. These see through an unknown that has been found.
+
+    #[inline]
+    pub fn resolve(&self, ty: Ty) -> Ty
+        requires { Has self.now.table ty }
+        ensures equal { Always self.now.table self.now.slots (AreEqual result ty) }
+        ensures has { Has self.now.table result }
+    {
+        self.unknowns.resolve(&self.table, ty)
+    }
+
+    #[inline]
+    pub fn head(&self, ty: Ty) -> Head
+        requires { Has self.now.table ty }
+        ensures { Mentions self.now.table result }
+    {
+        self.table.head_at(self.resolve(ty))
+    }
+
+    #[inline]
+    pub fn children(&self, ty: Ty) -> &[Ty]
+        requires { Has self.now.table ty }
+        ensures { HasAll self.now.table result.now }
+    {
+        self.table.children_at(self.resolve(ty))
+    }
+
+    /// Its head, and at least the children that go with that.
+    #[inline]
+    pub fn node(&self, ty: Ty) -> (Head, &[Ty])
+        requires { Has self.now.table ty }
+        ensures has { HasAll self.now.table result.1.now }
+        ensures enough { least_made result.0 ≤ length result.1.now }
+        ensures known { MentionsWith self.now.table result.0 (length result.1.now) }
+    {
+        let resolved = self.resolve(ty);
+        let children = self.table.children_at(resolved);
+        (self.table.head_for(resolved, children), children)
+    }
+
+    /// It is a flaw if there is none. The first type then stands in, since a walk ends there.
+    pub fn child(&self, ty: Ty, index: usize) -> Ty
+        requires { Has self.now.table ty }
+        ensures { Has self.now.table result }
+    {
+        let children = self.children(ty);
+        if index < children.len() {
+            return children[index];
+        }
+        self.note_flaw();
+        Ty::from_index(0)
+    }
+
+    pub fn lifetimes(&self, ty: Ty) -> &[Lifetime]
+        requires { Has self.now.table ty }
+    {
+        self.table.lifetimes_at(self.resolve(ty))
+    }
+
+    pub fn levels(&self, ty: Ty) -> &[Option<Level>]
+        requires { Has self.now.table ty }
+    {
+        self.table.levels(self.resolve(ty))
+    }
+
+    /// It is `None` once the type's head is known.
+    #[inline]
+    pub fn unknown_kind(&self, ty: Ty) -> Option<UnknownKind>
+        requires { Has self.now.table ty }
+    {
+        let unknown = unknown_at(&self.table, self.unknowns.resolve(&self.table, ty))?;
+        Some(self.unknowns.kind(unknown))
+    }
+
+    #[inline]
+    pub fn has_error(&self, ty: Ty) -> bool
+        requires { Has self.now.table ty }
+    {
+        self.error.is_some() && self.contains(ty, Head::Error)
+    }
+
+    pub fn contains(&self, ty: Ty, head: Head) -> bool
+        requires { Has self.now.table ty }
+    {
+        self.any_part(ty, |part| self.head(part) == head)
+    }
+
+    /// Whether every unknown has been found.
+    pub fn is_settled(&self) -> bool {
+        self.unknowns.is_settled()
+    }
+
+    #[inline]
+    pub fn has_unknown(&self, ty: Ty) -> bool
+        requires { Has self.now.table ty }
+    {
+        let resolved = self.resolve(ty);
+        let children = self.table.children_at(resolved);
+        unknown_at(&self.table, resolved).is_some()
+            || (!children.is_empty()
+                && self.unknowns.settled_size(resolved) == 0
+                && self.unknowns.any_has_open(&self.table, children))
+    }
+
+    /// Copies a type to the end of another table. A large one keeps sharing its parts.
+    pub fn copy_into(&self, table: &mut Table, ty: Ty) -> Ty
+        requires { Has self.now.table ty }
+        ensures known { AddsFrom table.old table.new self.now.table }
+        ensures has { Has table.new result }
+    {
+        let (mut walk, mut copies) = (Postorder::new(ty), Copies::new());
+        loop {
+            match walk.step() {
+                Step::Enter(part) => {
+                    let resolved = self.resolve(part);
+                    match copies.find(resolved) {
+                        Some(copy) => walk.finish(copy),
+                        None => walk.open(resolved, self.table.children_at(resolved)),
+                    }
+                }
+                Step::Leave(part) => {
+                    let children = walk.results();
+                    let copy = table.push_with_levels(
+                        self.table.head_for(part, children),
+                        self.table.lifetimes_at(part),
+                        self.table.levels(part),
+                        children,
+                    );
+                    copies.note(part, copy);
+                    walk.finish(copy);
+                }
+                Step::Done => return walk.result(),
+            }
+        }
+    }
+
+    // Unifying
+
+    /// Makes two types equal. If they can't be, some of their unknowns may have been set anyway.
+    pub fn unify(&mut self, left: Ty, right: Ty) -> bool
+        requires { HasBoth self.old.table left right }
+        ensures table { self.new.table ≡ self.old.table }
+        ensures solutions {
+            Narrows self.old.table self.old.slots self.new.slots result (AreEqual left right)
+        }
+    {
+        self.unknowns.unify(&self.table, left, right)
+    }
+
+    /// Whether `unify` could succeed. It looks at each unknown alone, so it may say yes wrongly.
+    pub fn may_unify(&self, left: Ty, right: Ty) -> bool
+        requires { HasBoth self.now.table left right }
+    {
+        let (mut pairs, mut seen) = (Preorder::new((left, right)), Seen::new());
+        while let Some((first, second)) = pairs.next() {
+            let (a, b) = (self.resolve(first), self.resolve(second));
+            if either_is_error(&self.table, a, b) || !seen.is_new((a, b)) {
+                continue;
+            }
+
+            let may = match (self.unknown_kind(a), self.unknown_kind(b)) {
+                (Some(kind), Some(other)) => kind.meet(other).is_some(),
+                (Some(kind), None) => kind.admits(self.table.head_at(b)),
+                (None, Some(kind)) => kind.admits(self.table.head_at(a)),
+                (None, None) if have_same_form(&self.table, a, b) => {
+                    pairs.enter_pairs(self.table.children_at(a), self.table.children_at(b));
+                    true
+                }
+                (None, None) => false,
+            };
+            if !may {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Makes each unknown integer an `i32`, and each unknown float an `f64`.
+    pub fn default_numbers(&mut self)
+        ensures { AddsNothing self.old.table self.new.table }
+    {
+        let integer = self.leaf(Head::Scalar(Scalar::Int(IntTy::I32)));
+        let float = self.leaf(Head::Scalar(Scalar::Float(FloatTy::Binary64)));
+        self.unknowns.default_numbers(&self.table, integer, float);
+    }
+}
+
+fn are_all(levels: &[Option<Level>], level: Option<Level>) -> bool {
+    for &it in levels {
+        if it != level {
+            return false;
+        }
+    }
+    true
+}
+
+fn if_below(limit: u32, ty: Option<Ty>) -> Option<Ty>
+    ensures { entries_needed result ≤ limit }
+{
+    match ty {
+        Some(it) if it.index() < limit => Some(it),
+        _ => None,
+    }
+}
+
+fn forget_from(limit: u32, types: &mut [Option<Ty>])
+    ensures { All (λ ty. entries_needed ty ≤ limit) types.new }
+{
+    for index in 0..types.len() {
+        types[index] = if_below(limit, types[index]);
+    }
+}
+
+fn count_below(limit: u32, types: &[Ty]) -> usize
+    ensures {
+        (k : _) (default : Ty) → k < result → (slice_index_or types.now k default).index < limit
+    }
+{
+    for index in 0..types.len() {
+        if types[index].index() >= limit {
+            return index;
+        }
+    }
+    types.len()
+}
+
+#[inline]
+fn is_saturated(lifetime: Lifetime) -> bool {
+    match lifetime {
+        Lifetime::HigherRanked { depth, .. } => depth == u32::MAX,
+        Lifetime::Declared(index) => index == u32::MAX,
+        _ => false,
+    }
+}
+
+/// A sum of depths or indices saturates, which is a flaw once a type has it.
+#[inline]
+fn any_is_saturated(lifetimes: &[Lifetime]) -> bool {
+    for &lifetime in lifetimes {
+        if is_saturated(lifetime) {
+            return true;
+        }
+    }
+    false
+}

@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one tree, the target, may replace another, the source. Every pass is proved to keep this.
+--
+-- The target makes the source's operations in order, and some of its choices. It may leave out
+-- reads, calls and requests for room, but takes no step of its own. A silent step may stand for a
+-- call that it leaves out, or come just before an abort.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Invocation, Op, Room, abort, for_frame, for_tables, on_memory,
+    on_world, plain, reserve
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, find_static, free_stack, load
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use Callee, Pointer, Value
+from RattleMirOptimizer.Proofs.Refinement.Expected use Begins, Expectation, Expecting
+from RattleTrees.Node use Arity, Choice, Node, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use Tree, root, ◌>>=◌
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub Code : Type 0 → Type 0
+Code A = Tree (Op ⊕ Call) A
+
+abbrev pub Root : Type 0 → Type 0
+Root A = Node (Op ⊕ Call) A (Code A)
+
+pub record Leeway : Type 1 where
+  -- The target may make the first call where the source makes the second.
+  pub Replaces : Invocation → Invocation → Type 0
+  -- It may be in the first function where the source is in the second.
+  pub Stands : Callee → Callee → Type 0
+
+pub record Setting : Type 1 where
+  pub enters : Invocation → Code Value  -- what a call runs in the source
+  pub Offers : Invocation → Code Value → Type 0  -- what else it may be taken to run
+  pub leeway : Leeway
+  pub Expects : Expectation  -- what holds of each answer that the source gets
+
+-- The setting in which one whole program replaces another.
+pub record ProgramSetting : Type 1 where
+  pub source : Program
+  pub leeway : Leeway
+  pub begins : Begins
+
+abbrev pub for_calls : ProgramSetting → Setting
+for_calls it = record {
+  enters = enter it.source;
+  Offers = λ _ _. ⊥;
+  leeway = it.leeway;
+  Expects = Expecting it.begins it.source.declarations it.source.statics;
+}
+
+abbrev pub meets : Expectation → (o : (Op ⊕ Call).Operation) → (Op ⊕ Call).Answer o → Type 0
+meets Expects (inl (on_world (plain (load pointer size align)))) answer =
+    Expects (load pointer size align) answer
+meets Expects (inl (on_world (plain (find_static id)))) answer = Expects (find_static id) answer
+meets Expects (inl (on_world (plain (allocate_stack size align)))) answer =
+    Expects (allocate_stack size align) answer
+meets _ _ _ = Unit
+
+abbrev pub ExpectsMore : (more less : Setting) → Type 0
+ExpectsMore more less =
+    (o : MemoryOp) (answer : MemoryAnswer o) → more.Expects o answer → less.Expects o answer
+
+pub meets_less : (more less : Setting)
+    → ExpectsMore more less
+    → (o : (Op ⊕ Call).Operation) (answer : (Op ⊕ Call).Answer o) → meets more.Expects o answer
+    → meets less.Expects o answer
+meets_less _ _ weaker (inl (on_world (plain (load pointer size align)))) answer it =
+    weaker (load pointer size align) answer it
+meets_less _ _ weaker (inl (on_world (plain (find_static id)))) answer it =
+    weaker (find_static id) answer it
+meets_less _ _ weaker (inl (on_world (plain (allocate_stack size align)))) answer it =
+    weaker (allocate_stack size align) answer it
+meets_less _ _ _ _ _ it = it
+
+abbrev pub is_optional : Builtin → Bool
+is_optional (reserve for_frame) = true
+is_optional (reserve for_tables) = true
+is_optional (on_world (plain (load _ _ _))) = true
+is_optional (on_world (plain (find_static _))) = true
+is_optional _ = false
+
+-- The tree aborts, after at most some choices.
+pub data WillAbort {A : Type 0} (kind : AbortKind) : Root A → Type 0 where
+  aborts_now : (next : ⊥ → Code A) → WillAbort kind (op (inl (abort kind)) next)
+  aborts_later : (arity : Arity) (next : Choice arity → Code A)
+      → ((choice : Choice arity) → WillAbort kind (root (next choice)))
+      → WillAbort kind (choose arity next)
+
+-- After finitely many steps of one tree alone, both take a step together, and end up in `Next`.
+pub data Matches (setting : Setting) {A B : Type 0} (Results : A → B → Type 0)
+    (Next : Code A → Code B → Type 0) : Root A → Root B → Type 0 where
+  source_faults : (target : Root A) → Matches setting Results Next target fault
+  both_return : (a : A) (b : B) → Results a b → Matches setting Results Next (ret a) (ret b)
+  both_perform :
+      (o : (Op ⊕ Call).Operation) (target : (Op ⊕ Call).Answer o → Code A)
+      (source : (Op ⊕ Call).Answer o → Code B)
+      → ((answer : (Op ⊕ Call).Answer o)
+          → meets setting.Expects o answer
+          → Next (target answer) (source answer))
+      → Matches setting Results Next (op o target) (op o source)
+  both_choose :
+      (fewer more : Arity) (target : Choice fewer → Code A) (source : Choice more → Code B)
+      (pick : Choice fewer → Choice more)
+      → ((choice : Choice fewer) → Next (target choice) (source (pick choice)))
+      → Matches setting Results Next (choose fewer target) (choose more source)
+  both_call : (new old : Invocation) (target : Value → Code A) (source : Value → Code B)
+      → setting.leeway.Replaces new old
+      → ((value : Value) → Next (target value) (source value))
+      → Matches setting Results Next (op (inr new) target) (op (inr old) source)
+  -- The target goes round a loop where the source calls.
+  repeats_for_call :
+      (arity : Arity) (target : Choice arity → Code A) (old : Invocation) (source : Value → Code B)
+      → ((choice : Choice arity) → Next (target choice) (setting.enters old >>= source))
+      → Matches setting Results Next (choose arity target) (op (inr old) source)
+  -- The target may choose bits for a NaN that the source never gets to store.
+  both_abort :
+      (arity : Arity) (target : Choice arity → Code A) (kind : AbortKind) (source : ⊥ → Code B)
+      → ((choice : Choice arity) → WillAbort kind (root (target choice)))
+      → Matches setting Results Next (choose arity target) (op (inl (abort kind)) source)
+  source_chooses :
+      (target : Root A) (arity : Arity) (source : Choice arity → Code B) (choice : Choice arity)
+      → Matches setting Results Next target (root (source choice))
+      → Matches setting Results Next target (choose arity source)
+  source_performs : (target : Root A) (o : Builtin) (source : BuiltinAnswer o → Code B)
+      → is_optional o ≡ true
+      → ((answer : BuiltinAnswer o)
+          → meets setting.Expects (inl o) answer
+          → Matches setting Results Next target (root (source answer)))
+      → Matches setting Results Next target (op (inl o) source)
+  source_calls : (target : Root A) (invocation : Invocation) (source : Value → Code B)
+      → Matches setting Results Next target (root (setting.enters invocation >>= source))
+      → Matches setting Results Next target (op (inr invocation) source)
+  -- The source is sure to fault after this.
+  source_frees : (target : Root A) (pointer : Pointer) (size : ℕ) (source : Unit {0} → Code B)
+      → Matches setting Results Next fault (root (source tt))
+      → Matches setting Results Next target (op (inl (on_memory (free_stack pointer size))) source)
+
+-- The trees match forever. So if the target runs forever, the source can too.
+pub record Refines (setting : Setting) {A B : Type 0} (Results : A → B → Type 0) (target : Code A)
+    (source : Code B) : Type 1 where
+  pub Related : Code A → Code B → Type 0
+  pub start : Related target source
+  pub matches :
+      (t : Code A) (s : Code B) → Related t s → Matches setting Results Related (root t) (root s)
+
+abbrev pub Same : {A : Type 0} → A → A → Type 0
+Same a b = a ≡ b
+
+-- The tree faults, after at most some requests for room.
+pub data IsDoomed : Root Value → Type 0 where
+  faults_now : IsDoomed fault
+  faults_later : (room : Room) (next : Unit {0} → Code Value)
+      → IsDoomed (root (next tt))
+      → IsDoomed (op (inl (reserve room)) next)
+
+abbrev pub callee_of : Invocation → Callee
+callee_of (Invocation.call callee _ _) = callee
+
+-- Both reserve a frame, and then the target builds tables.
+pub record BuildsFirst (target source : Code Value) : Type 0 where
+  pub rest : Code Value
+  pub own : Code Value
+  pub target_is : target ≡ reserving true for_frame (reserving true for_tables rest)
+  pub source_is : source ≡ reserving true for_frame own
+
+abbrev pub EntersRefining : Setting → (target source : Code Value) → Type 1
+EntersRefining setting target source =
+    Refines setting Same target source
+    ⊎ ((it : BuildsFirst target source) × Refines setting Same it.rest it.own)
+
+abbrev pub CallRefines : Setting → (target : Program) (new old : Invocation) → Type 1
+CallRefines setting target new old =
+    IsDoomed (root (setting.enters old))
+    ⊎ (setting.leeway.Stands (callee_of new) (callee_of old)
+        × EntersRefining setting (enter target new) (setting.enters old))
+
+-- Each call in the target program refines the same call in the source, and any that it replaces.
+pub record ProgramRefines (setting : Setting) (target : Program) : Type 1 where
+  pub same_calls : (invocation : Invocation) → CallRefines setting target invocation invocation
+  pub replaced_calls :
+      (new old : Invocation) → setting.leeway.Replaces new old → CallRefines setting target new old

@@ -1,0 +1,574 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a rule is, and those for arguments, places and whole variables.
+mod Rules {𝓁} where
+pub mod ByHand
+pub mod Cases
+pub mod Damage
+pub mod Dyns
+pub mod Elementwise
+pub mod Flags
+pub mod Joins
+pub mod Keyed
+pub mod Wide
+pub mod StepRules
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleChecker.Lowering {𝓁} use Location, at_place, held_in, sets_local
+from RattleChecker.Operators {𝓁} use is_a_char, is_literal, model_of_bits, same_scalar
+from RattleChecker.Places {𝓁} use
+    Access, Spot, accessed, binding_of, changed_within, changing, field_kind, forgetting, has_field,
+    is_alive, is_bound, is_free, is_memory, is_named, is_present, is_spare, is_writable, marking,
+    may_access, reading, root_spot, same_guard, setting, settling, sharing, spot_of, whole_variable,
+    with_each_case
+from RattleChecker.Places.Pinned {𝓁} use may_visit
+from RattleChecker.Rules.Cases {𝓁} use split_unless
+from RattleChecker.Rules.Damage {𝓁} use all_marks, no_marks
+from RattleChecker.Rules.Keyed use in_each_list
+from RattleChecker.Steps {𝓁} use
+    Argument, Binding, Case, DropCall, Field, Projection, Release, Seen, State, Variable, Where,
+    WholePart, a_case, behind_shared, binding, copy_of, in_local, literal, loaded, move_of, state,
+    under_loan
+from RattleChecker.Tables {𝓁} use
+    CalleeInfo, Kind, Region, Starring, Tables, all_regions, applied_to, callee, entered_positions,
+    entered_region, field_scheme, field_schemes, has_a_local, has_places, holds_address,
+    holds_value, info, is_a_dyn_reference, is_a_pin_mut, is_a_slice, is_an_array, is_data,
+    is_erased_to, is_in_place, is_subtype, is_within, kind, referent_kind, region_for, same_kind,
+    same_region
+from RattleChecker.Tests use Test, always, equal, for_every, is, isn't, nth, passes, ◌&◌
+from RattleDescriptions.Heads use Variance, covariant
+use RattleLanguage.Syntax as Mir
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first, second
+from RattleTyping.Context.Reserves {𝓁} use tally
+from RattleTyping.Loans {𝓁} use
+    Key, Loans, a_break, a_guard, a_move, a_reader, a_writer, after_end, any_of, behind, below,
+    clean, forever, has, has_key, in_variant, left, lent_to, loans_fit, marks, moved_out, right,
+    with_below, with_variant, without_key
+from RattleTyping.Rules.Elements.Indices {𝓁} use element_loans
+from RattleTyping.Rules.Escapes {𝓁} use is_guarded_by
+from RattleTyping.Rules.Lifetimes {𝓁} use may_end
+from RattleTyping.Rules.Marks {𝓁} use flagged, guarded, with_broken
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+pub record Rule : Type 0 where
+  pub test : Test
+  pub after : State
+
+abbrev pub rule : Test → State → Rule
+rule test after = record { test = test; after = after }
+
+abbrev pub and_then : Rule → (State → Rule) → Rule
+and_then first second = let it = second first.after in rule (first.test & it.test) it.after
+
+-- Keys stay sorted, so that every way into a join lists them alike.
+abbrev pub with_key : Key → List Key → List Key
+with_key new [] = [ new ]
+with_key new (key ∷ rest) = cond (ltb new key) (key ∷ with_key new rest) (new ∷ key ∷ rest)
+
+-- The code of the path leaves the argument's local alone.
+abbrev pub is_spared : List Projection → Argument → Test
+is_spared path (copy_of x) = isn't (sets_local path x)
+is_spared path (move_of x) = isn't (sets_local path x)
+is_spared _ (literal _ _) = always
+
+abbrev pub mentions : Key → List Region → Bool
+mentions _ [] = false
+mentions key (region ∷ rest) = has_key region key || mentions key rest
+
+-- A variable in memory is emptied if it has to take other lifetimes.
+abbrev pub retype_rule : (is_wanted : Bool) → Variable → Kind → State → Rule
+retype_rule false _ _ s = rule always s
+retype_rule true x it s =
+    let b = binding_of s.variables x in
+    rule
+      (is (is_bound s.variables x)
+        & is b.is_in_memory
+        & equal b.kind.type it.type
+        & for_every (λ (c : Case). is_writable c.loans) b.cases)
+      (setting x (with_each_case (λ _. moved_out) (record b { kind = kind b.kind.type it.regions }))
+        s)
+
+abbrev pub needs_retyping : Variable → Kind → State → Bool
+needs_retyping x it s =
+    let b = binding_of s.variables x in b.is_in_memory && not (passes (same_kind b.kind it))
+
+abbrev fits_some_case : Loans → List Case → Bool
+fits_some_case _ [] = false
+fits_some_case L (it ∷ rest) = loans_fit L it.loans || fits_some_case L rest
+
+-- A variable in memory that is stated otherwise can only arrive empty.
+abbrev pub needs_emptying : Variable → (stated : Binding) → State → Bool
+needs_emptying x stated s =
+    let all_fit =
+      for_every (λ (c : Case). is (fits_some_case c.loans stated.cases))
+        (binding_of s.variables x).cases in
+    stated.is_in_memory && (needs_retyping x stated.kind s || not (passes all_fit))
+
+abbrev pub retype_all : (stated : List (Variable × Binding)) → State → Rule
+retype_all [] s = rule always s
+retype_all (y ∷ rest) s =
+    and_then (retype_rule (needs_emptying y.0 y.1 s) y.0 y.1.kind s) (retype_all rest)
+
+-- The variables in memory whose types still have a key, with no lifetimes.
+abbrev pub outdated_by : Key → List (Variable × Binding) → List (Variable × Binding)
+outdated_by _ [] = []
+outdated_by key (y ∷ rest) =
+    let later = outdated_by key rest in
+    cond (y.1.is_in_memory && mentions key y.1.kind.regions)
+      ((y.0, binding (kind y.1.kind.type []) true []) ∷ later) later
+
+abbrev pub renamed : (old new : Key) → Region → Region
+renamed old new = map λ key. cond (eqb key old) new key
+
+abbrev pub in_each_covariant : Key → List Variance → List Region → List Region
+in_each_covariant _ [] regions = regions
+in_each_covariant key (how ∷ rest) regions =
+    let first = nth [] regions 0 in
+    let others : List Region = elim regions [ [] ↦ [] | _ ∷ later ↦ later ] in
+    (elim how as (λ _. Region) [ covariant ↦ key ∷ first | _ ↦ first ])
+    ∷ in_each_covariant key rest others
+
+abbrev pub has_no_guard : Key → Binding → Test
+has_no_guard key b = for_every (λ (c : Case). isn't (is_guarded_by key c.loans)) b.cases
+
+abbrev pub is_whole : Where → Bool
+is_whole w = elim w.path [ [] ↦ true | _ ∷ _ ↦ false ]
+
+abbrev pub overwriting : (is_release : Bool) → Access
+overwriting false = changing is_writable clean
+overwriting true =
+    changing (λ L. is_present L & isn't (any_of false [ a_writer, a_reader, a_move ] L)) clean
+
+abbrev pub is_only : List Kind → Kind → Test
+is_only [ only_one ] it = same_kind only_one it
+is_only _ _ = is false
+
+abbrev pub lending_access : (is_mut : Bool) → Key → Access
+lending_access true key = changing is_free (lent_to key)
+lending_access false key = sharing key
+
+-- An access to all of a `&mut [T]`'s elements, as one to the slice.
+abbrev pub behind_slice : Access → Access
+behind_slice access = record {
+  purpose = access.purpose;
+  has_code = access.has_code;
+  allows = λ L.
+      let K = in_variant 0 L in
+      is_present L
+      & is_present K
+      & access.allows (below behind K)
+      & is (
+          has a_guard (marks K)
+          || not (any_of true [ a_move, a_break ] (access.change (below behind K))));
+  change = λ L.
+      let K = in_variant 0 L in
+      with_variant 0 (with_below behind (access.change (below behind K)) K) L;
+  is_shallow = none;
+}
+
+abbrev pub passing_slice : (is_mut : Bool) → Variable → Argument
+passing_slice true = move_of
+passing_slice false = copy_of
+
+abbrev pub each_changed : (Loans → Loans) → List (Variable × Binding) → List (Variable × Binding)
+each_changed change = map λ (y : Variable × Binding). (y.0, changed_within no_marks change y.1)
+
+abbrev pub without_loans_of : Key → (change : Loans → Loans) → State → State
+without_loans_of key change s = record s {
+  alive = without_key key s.alive;
+  variables = in_each_list (each_changed change) s.variables;
+}
+
+-- The loans of a type's variants hang off a chain to the right, as do those of a variant's fields.
+abbrev pub for_each_part : {A : Type 0} → (A → Loans → Test) → List A → Loans → Test
+for_each_part _ [] _ = always
+for_each_part test (it ∷ rest) L = test it (below left L) & for_each_part test rest (below right L)
+
+abbrev pub end_rule : Key → State → Rule
+end_rule key s = rule (is (may_end key s.guards)) (without_loans_of key (after_end key) s)
+
+mod _ (P : Tables) where
+  abbrev pub access_rule : Access → Where → (Spot → Test) → State → Rule
+  access_rule access w test s =
+      rule (may_visit P s access w & test (spot_of P s w)) (accessed access w s)
+
+  -- The local has just been set.
+  abbrev pub define_rule : Variable → Kind → State → Rule
+  define_rule x it s =
+      rule (holds_value P x it.type) (setting x (binding it false [ a_case [] clean ]) s)
+
+  abbrev pub is_in_a_local : Variable → (type : ℕ) → State → Test
+  is_in_a_local x type s =
+      let b = binding_of s.variables x in
+      holds_value P x type
+      & is (is_bound s.variables x)
+      & isn't b.is_in_memory
+      & equal b.kind.type type
+
+  abbrev pub is_literal_of : (type : ℕ) → Mir.Ty → (bits : ℕ) → Test
+  is_literal_of type ty bits =
+      is_erased_to P type ty
+      & is (is_literal P.has_wide_words ty bits)
+      & is (cond (info P type).is_char (is_a_char (model_of_bits ty bits)) true)
+
+  abbrev pub argument_rule : Argument → (wanted : Kind) → State → Rule
+  argument_rule (copy_of x) wanted s =
+      access_rule reading (in_local x [])
+        (λ t. is (info P t.kind.type).is_copy & is_subtype P t.kind wanted) s
+  argument_rule (literal ty bits) wanted s = rule (is_literal_of wanted.type ty bits) s
+  argument_rule (move_of x) wanted s =
+      let it =
+        access_rule (changing is_free moved_out) (in_local x []) (λ t. is_subtype P t.kind wanted)
+          s in
+      rule it.test (forgetting x it.after)
+
+  -- Its local has a value of this type. A `return` reads it before any storage ends.
+  abbrev pub is_at_hand : Argument → (type : ℕ) → State → Test
+  is_at_hand (copy_of x) type s = is_in_a_local x type s
+  is_at_hand (move_of x) type s = is_in_a_local x type s
+  is_at_hand (literal ty bits) type _ = is_literal_of type ty bits
+
+  -- The last is evaluated first.
+  abbrev pub arguments_rule : List Argument → (wanted : List Kind) → State → Rule
+  arguments_rule [] [] s = rule always s
+  arguments_rule (a ∷ others) (it ∷ rest) s =
+      and_then (arguments_rule others rest s) (argument_rule a it)
+  arguments_rule _ _ s = rule (is false) s
+
+  abbrev pub variable_as_scalar : Argument → Variable → Mir.Ty → State → Rule
+  variable_as_scalar a x ty s =
+      let it = (binding_of s.variables x).kind in
+      and_then (rule (is_erased_to P it.type ty) s) (argument_rule a it)
+
+  -- An operand's type needn't be in the table, if it is a literal.
+  abbrev pub scalar_rule : Argument → Mir.Ty → State → Rule
+  scalar_rule (literal own bits) ty s =
+      rule (is (same_scalar own ty) & is (is_literal P.has_wide_words own bits)) s
+  scalar_rule (copy_of x) ty s = variable_as_scalar (copy_of x) x ty s
+  scalar_rule (move_of x) ty s = variable_as_scalar (move_of x) x ty s
+
+  abbrev pub scalars_rule : List Argument → List Mir.Ty → State → Rule
+  scalars_rule [ a ] [ ty ] s = scalar_rule a ty s
+  scalars_rule [ a, b ] [ ty, other ] s = and_then (scalar_rule b other s) (scalar_rule a ty)
+  scalars_rule _ _ s = rule (is false) s
+
+  abbrev pub may_construct : (has_goal : Bool) (type variant : ℕ) → Test
+  may_construct has_goal type k =
+      let it = info P type in
+      is (is_data it)
+      & is (ltb k (length it.variants))
+      & cond has_goal always (is (not it.has_invariant))
+
+  abbrev pub has_tag : (counts : List ℕ) → Spot → Test
+  has_tag counts t =
+      let it = info P t.kind.type in
+      is (is_data it)
+      & same_region (map length it.variants) counts
+      & is (leb (length it.variants) (2 ^ 32))
+
+  -- A measure reads variables that aren't lent mutably, even if their invariants are broken.
+  abbrev pub measure_rule : List Variable → State → Rule
+  measure_rule [] s = rule always s
+  measure_rule (x ∷ rest) s =
+      and_then (access_rule settling (whole_variable x s) (λ _. always) s) (measure_rule rest)
+
+  abbrev pub is_loaded_into : Variable → Location → Test
+  is_loaded_into x (held_in y) = equal y x
+  is_loaded_into _ (at_place _) = always
+
+  -- A loan for the region is over once the key has ended.
+  abbrev pub ends_with : State → Key → Region → Test
+  ends_with s key region = is (
+      eqb key forever
+      || (not (leb key P.lifetime_count) && (has_key s.alive key && has_key region key)))
+
+  abbrev pub may_lend : State → Key → (reference : Kind) → Spot → Test
+  may_lend s key it t =
+      let region = nth [] it.regions 0 in
+      is (is_memory t.location)
+      & is (info P it.type).is_mut
+      & same_kind t.kind (referent_kind P it)
+      & is_within P region t.behind
+      & ends_with s key region
+
+  abbrev pub is_pinning : (reference : Kind) → Test
+  is_pinning it =
+      is (is_a_pin_mut (info P it.type).pinning) & is (info P (referent_kind P it).type).has_mir
+
+  abbrev pub may_load_pointer : State → (cursor : ℕ) → Location → Test
+  may_load_pointer _ cursor (held_in y) = equal y cursor
+  may_load_pointer s cursor (at_place _) = holds_address P cursor & is_spare P s cursor
+
+  abbrev pub may_reborrow_pinned : State → Key → (reference : Kind) → Spot → Test
+  may_reborrow_pinned s key it t =
+      let region = nth [] it.regions 0 in
+      let own = nth [] t.kind.regions 0 in
+      (is (is_a_pin_mut (info P t.kind.type).pinning)
+        & same_kind (referent_kind P t.kind) (referent_kind P it))
+      & (is_alive P s own & is_within P region own)
+      & is_within P region t.behind
+      & ends_with s key region
+
+  abbrev pub is_fixed : List Region → ℕ × Key → Test
+  is_fixed regions it =
+      is (leb it.1 P.lifetime_count || has_key P.fixed_keys it.1)
+      & same_region (region_for regions it.0) [ it.1 ]
+
+  abbrev pub fits_bounds : CalleeInfo → List Region → Test
+  fits_bounds f regions =
+      for_every (λ (b : ℕ × ℕ). is_within P (region_for regions b.0) (region_for regions b.1))
+        f.bounds
+      & for_every (is_fixed regions) f.fixed
+
+  abbrev pub may_call : State → CalleeInfo → List Region → (destination : Kind) → Test
+  may_call s f regions it =
+      for_every (is_alive P s) regions
+      & fits_bounds f regions
+      & is_subtype P (applied_to regions f.result) it
+
+  abbrev pub may_store : Where → Kind → Argument → Spot → Test
+  may_store w it a t = is (is_memory t.location) & same_kind it t.kind & is_spared w.path a
+
+  abbrev pub may_release : (variable reference : Kind) → Test
+  may_release whole it =
+      is (info P it.type).is_mut & is_within P (entered_region P whole) (nth [] it.regions 0)
+
+  -- The first region has this index.
+  abbrev pub are_lasting : State → (dangling : List ℕ) (index : ℕ) → List Region → Test
+  are_lasting _ _ _ [] = always
+  are_lasting s dangling i (it ∷ rest) =
+      cond (has_key dangling (suc i)) always (is_alive P s it) & are_lasting s dangling (suc i) rest
+
+  abbrev pub may_drop : State → DropCall → Spot → Test
+  may_drop s it t =
+      let f = callee P it.callee in
+      (is (is_memory t.location)
+        & is (is_in_place f.receiver)
+        & is_only (map (applied_to it.regions) f.parameters) t.kind)
+      & (holds_address P it.address & is_spare P s it.address)
+      & (holds_value P it.result f.result.type
+          & is_spare P s it.result
+          & isn't (eqb it.address it.result))
+      & are_lasting s f.dangling 0 it.regions
+      & fits_bounds f it.regions
+
+  abbrev pub may_refill : Where → (stored : Kind) → Argument → DropCall → Spot → Test
+  may_refill w stored a it t =
+      same_kind stored t.kind
+      & is_spared w.path a
+      & is_spared [ loaded it.result, loaded it.address ] a
+      & is (info P stored.type).has_mir
+
+  abbrev pub isn't_ghost : Variable → Option Starring → Test
+  isn't_ghost _ none = always
+  isn't_ghost x (some it) = isn't (eqb it.variable x)
+
+  -- ---- Shared places
+
+  abbrev pub refers_to : (reference referent : Kind) (within : Region) → Test
+  refers_to it referent within =
+      is (info P it.type).is_shared
+      & same_kind referent (referent_kind P it)
+      & is_within P (nth [] it.regions 0) within
+
+  abbrev pub may_share : State → Key → (reference : Kind) → Spot → Test
+  may_share s key it t =
+      let region = nth [] it.regions 0 in
+      is (is_memory t.location)
+      & refers_to it t.kind t.behind
+      & is_alive P s region
+      & ends_with s key region
+
+  abbrev pub kind_of_fields : List Field → Kind → Kind
+  kind_of_fields [] it = it
+  kind_of_fields (f ∷ rest) it = kind_of_fields rest (field_kind P f it)
+
+  abbrev pub has_fields : List Field → Kind → Test
+  has_fields [] _ = always
+  has_fields (f ∷ rest) it = has_field P f it.type & has_fields rest (field_kind P f it)
+
+  abbrev pub own_region : State → Variable → Region
+  own_region s x = nth [] (binding_of s.variables x).kind.regions 0
+
+  abbrev pub seen_kind : State → Seen → Kind
+  seen_kind s (behind_shared x _ fields) =
+      kind_of_fields fields (referent_kind P (binding_of s.variables x).kind)
+  seen_kind s (under_loan _ w) = (spot_of P s w).kind
+
+  abbrev pub seen_rule : Seen → State → Rule
+  seen_rule (behind_shared x type fields) s =
+      access_rule reading (in_local x [])
+        (λ t.
+          let it = info P t.kind.type in
+          (is it.is_shared & is it.is_copy)
+          & is_alive P s (own_region s x)
+          & is_named P (referent_kind P t.kind).type type
+          & has_fields fields (referent_kind P t.kind))
+        s
+  seen_rule (under_loan key w) s =
+      access_rule (sharing key) w
+        (λ t. is (is_memory t.location) & is (has_key s.alive key) & is_alive P s t.behind) s
+
+  abbrev pub from_seen : Variable → Kind → Seen → (Kind → Test) → State → Rule
+  from_seen x it seen test s =
+      let first = seen_rule seen s in
+      and_then (rule (first.test & test (seen_kind s seen)) first.after) (define_rule x it)
+
+  -- ---- Invariants and guards
+
+  abbrev pub breaking : Access
+  breaking = record (marking (λ _. always) (with_broken true)) {
+    is_shallow = some (λ _ _. refl, λ _ _. (refl, refl));
+  }
+
+  abbrev pub showing_invariant : (is_goal : Bool) → Access
+  showing_invariant is_goal =
+      record (marking (λ L. is_present L & is (is_goal || not (has a_break (marks L))))
+        (with_broken false)) { is_shallow = some (λ _ _. refl, λ _ _. (refl, refl)) }
+
+  abbrev pub has_fields_as : (type : ℕ) → Spot → Test
+  has_fields_as type t = equal t.kind.type type & is (is_data (info P t.kind.type))
+
+  abbrev pub sealing : Access
+  sealing =
+      marking
+        (λ L. is_present L & isn't (any_of true [ a_move, a_break, a_guard ] (with_broken false L)))
+        λ _. lent_to forever
+
+  abbrev pub is_data_field : (type : ℕ) → ℕ × ℕ → Test
+  is_data_field type it =
+      is (ltb it.0 (length (field_schemes P type 0)))
+      & equal (field_scheme P type 0 it.0).type it.1
+      & is (is_data (info P it.1))
+
+  abbrev pub may_seal : (type : ℕ) → List (ℕ × ℕ) → Spot → Test
+  may_seal type fields t =
+      has_fields_as type t
+      & is (is_memory t.location)
+      & equal (length (info P type).variants) 1
+      & for_every (is_data_field type) fields
+
+  -- The spot is a `&mut`'s value, which the variable's skeleton goes behind.
+  abbrev pub is_open_mut : State → Where → Spot → Test
+  is_open_mut s w t =
+      isn't (is_memory t.location)
+      & is (info P t.kind.type).is_mut
+      & is_within P (entered_region P (root_spot P s w).kind) (nth [] t.kind.regions 0)
+
+  abbrev pub guarding : List Key → Access
+  guarding keys =
+      record (marking (λ L. is_present L & isn't (has a_guard (marks L))) (guarded (some keys))) {
+        is_shallow = some (λ _ _. refl, λ _ _. (refl, refl));
+      }
+
+  abbrev pub unguarding : List Key → Access
+  unguarding keys =
+      marking
+        (λ L.
+          is_present L
+          & same_guard (marks L).exact.guard (some keys)
+          & isn't (any_of true [ a_move, a_break ] (below behind L)))
+        (guarded none)
+
+  abbrev pub may_take_guard : State → List Key → Spot → Test
+  may_take_guard s keys t =
+      for_every (λ key. is (has_key s.alive key)) keys
+      & is (ltb (tally s.guards).total P.most_guards)
+      & is_alive P (state keys []) (t.behind ++ nth [] t.kind.regions 0)
+
+  -- ---- Whole variables
+
+  abbrev pub is_a_variable's : State → (local : ℕ) → Test
+  is_a_variable's s x =
+      let b = binding_of s.variables x in
+      is (is_bound s.variables x) & is (has_a_local P b.is_in_memory b.kind.type)
+
+  abbrev pub is_planted : State → Variable → Test
+  is_planted s x =
+      let b = binding_of s.variables x in
+      is (is_bound s.variables x) & is (has_places P b.is_in_memory b.kind.type)
+
+  abbrev pub has_release : (type law : ℕ) → Kind → Test
+  has_release type law it = equal it.type type & is (ltb law (length (info P it.type).released))
+
+  abbrev pub may_release_part : (alias : Key) → WholePart → Spot → Test
+  may_release_part alias it t =
+      has_release it.type it.law t.kind
+      & for_every (λ position. is (has_key (region_for t.kind.regions position) alias))
+          (nth [] (info P t.kind.type).released it.law)
+
+  abbrev pub release_rule : Variable → (alias : Key) → List WholePart → State → Rule
+  release_rule _ _ [] s = rule always s
+  release_rule x alias (it ∷ rest) s =
+      let w = record (whole_variable x s) { path = it.path } in
+      and_then (access_rule (changing is_free clean) w (may_release_part alias it) s)
+        (release_rule x alias rest)
+
+  abbrev pub releases_rule : List Release → State → Rule
+  releases_rule [] s = rule always s
+  releases_rule (it ∷ rest) s =
+      and_then (release_rule it.variable it.alias it.parts s) (releases_rule rest)
+
+  abbrev pub whole_or_moved : Loans → Loans
+  whole_or_moved L = cond (has a_move (marks L)) moved_out clean
+
+  abbrev pub is_whole_or_moved : Loans → Test
+  is_whole_or_moved L = cond (has a_move (marks L)) (is_writable L) (is_free L)
+
+  -- ---- Going behind fewer `&mut`s. Only a part whose form may change has to be whole or moved.
+
+  abbrev pub is_at_rest : Loans → Test
+  is_at_rest L = is_whole_or_moved L & isn't (any_of true [ a_guard ] L)
+
+  abbrev pub outlasts_both : (before after : Region) → List Region → Test
+  outlasts_both before after = for_every λ it. is_within P before it & is_within P after it
+
+  abbrev pub may_replant_inside : (part : Kind → Loans → Test) → Kind → Loans → Test
+  may_replant_inside part it L =
+      let type = info P it.type in
+      cond (is_data type)
+        (for_each_part (for_each_part λ field. part (applied_to it.regions field)) type.variants L)
+        (isn't type.is_mut
+          & isn't (is_a_slice true type.sequence)
+          & isn't (is_a_dyn_reference true type.sequence)
+          & cond (is_an_array type.sequence) (part (referent_kind P it) (element_loans L)) always)
+
+  abbrev pub may_replant : (before after : Region) (depth : ℕ) → Kind → Loans → Test
+  may_replant _ _ zero _ _ = is false
+  may_replant before after (suc depth) it L = cond (passes (is_at_rest L)) always (
+      cond (passes (outlasts_both before after it.regions)) always
+        (may_replant_inside (may_replant before after depth) it L))
+
+  -- The same, for any setting of the drop flags.
+  abbrev pub may_always_replant : (before after : Region) (depth : ℕ) → Kind → Loans → Test
+  may_always_replant _ _ zero _ _ = is false
+  may_always_replant before after (suc depth) it L =
+      cond (passes (is_at_rest (flagged true L))) always (
+        cond (passes (outlasts_both before after it.regions)) always
+          (may_replant_inside (may_always_replant before after depth) it L))
+
+  abbrev pub replant_rule : Variable → List Region → State → Rule
+  replant_rule x regions s =
+      let b = binding_of s.variables x in
+      let new = kind b.kind.type regions in
+      let before = entered_region P b.kind in
+      let after = all_regions b.kind.regions (entered_positions P new) in
+      let keeps_ties = passes (
+        for_every (λ (c : Case). may_always_replant before after P.longest_path b.kind c.loans)
+          b.cases) in
+      let all = split_unless keeps_ties b.cases in
+      rule
+        (is (is_bound s.variables x)
+          & is b.is_in_memory
+          & is (has_places P true b.kind.type)
+          & is_alive P s before
+          & for_every (λ (c : Case). may_replant before after P.longest_path b.kind c.loans) all)
+        (setting x
+          (changed_within (cond keeps_ties no_marks all_marks) (λ L. L)
+            (binding new b.is_in_memory all))
+          s)

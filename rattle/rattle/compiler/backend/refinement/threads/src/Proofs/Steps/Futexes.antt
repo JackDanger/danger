@@ -1,0 +1,566 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Waiting and waking.
+--
+-- MIR's thread may stay asleep after the kernel has answered. It wakes when the code resumes.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Operations use Request, wait, wake
+from RattleDenotation.Sha256 use next
+from RattleFunction.Agreement use is_private
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use any, is_some, without
+from RattleLanguage.Target use x86_64
+from RattleMachine.History use after_wake
+from RattleMachine.World use Sleeper, World, left_asleep, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Build use setting_of
+from RattleThreads.Kernel use IsEnough, Service, kernel_reads, waits, wakes, yields
+from RattleThreads.Machine use
+    Process, Task, abandoned, absent, answered, asking, asleep, copying, count_below, entered,
+    executing, holding, in_kernel, ready, sleeps_at, with_task, withdrawn, woken_up, word_at,
+    working
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Protocol use for_wait, for_wake, for_yield, is_ahead
+from RattleThreads.Proofs.SharingLaws use Local, renewed, with_local
+from RattleThreads.Proofs.Steps.Invariant use
+    Behaves, Books, Core, Delay, Ghost, IsLeaving, IsLiving, IsPoised, IsServed, Premises, Slice,
+    is_plain_answer, leaving, living, local_of, scene_of, slice_of, unborn, unranked, whole_of
+from RattleThreads.Proofs.Steps.Moves use
+    Followed, Moves, advance_renewed, as_moves, behaves_alike, behaves_anew, defined_of, followed,
+    same_calls_of, same_refusals_of, still_owes, sync_of
+from RattleThreads.Proofs.Steps.Owing use owed_by
+from RattleThreads.Proofs.Steps.Serving use
+    Answers, Offers, changes_task, is_living, is_served, performing, plainly_answered, poised,
+    private_when_synchronized
+from RattleThreads.Proofs.Steps.Sleepers use
+    Naps, any_joined, any_none, any_same, any_split, can_pick, enough_are_listed, except_at,
+    naps_of, no_naps, tally
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+none_but_one : (p : Sleeper → Bool) (index : ℕ) (first : Sleeper) (rest : List Sleeper)
+    → any p (first ∷ rest) ≡ false
+    → any p (except_at index first rest) ≡ false
+none_but_one p zero first rest none_pass = grind_qf
+none_but_one p (suc zero) first [] none_pass = none_pass
+none_but_one p (suc (suc _)) first [] none_pass = none_pass
+none_but_one p (suc index) first (second ∷ rest) none_pass =
+    grind_qf only (none_pass, none_but_one p index second rest (grind_qf only none_pass))
+
+none_left : (p : Sleeper → Bool) (count : ℕ) (pick : ℕ → ℕ) (sleepers : List Sleeper)
+    → any p sleepers ≡ false
+    → any p (left_asleep count pick sleepers) ≡ false
+none_left _ zero _ _ none_pass = none_pass
+none_left _ (suc _) _ [] _ = refl
+none_left p (suc count) pick (first ∷ rest) none_pass =
+    none_left p count pick _ (none_but_one p (min (pick count) (length rest)) first rest none_pass)
+
+abbrev left_by : (count : Option ℕ) (pick : ℕ → ℕ) → List Sleeper → List Sleeper
+left_by (some count) pick sleepers = left_asleep count pick sleepers
+left_by none _ _ = []
+
+none_left_by : (p : Sleeper → Bool) (count : Option ℕ) (pick : ℕ → ℕ) (sleepers : List Sleeper)
+    → any p sleepers ≡ false
+    → any p (left_by count pick sleepers) ≡ false
+none_left_by p (some count) pick sleepers none_pass = none_left p count pick sleepers none_pass
+none_left_by _ none _ _ _ = refl
+
+can_leave : (good : Sleeper → Bool) (count : Option ℕ) (sleepers : List Sleeper)
+    → IsEnough count (some (tally good sleepers)) ⊎ ((it : Sleeper) → good it ≡ true)
+    → (pick : ℕ → ℕ) × ((p : Sleeper → Bool)
+        → ((it : Sleeper) → good it && p it ≡ false)
+        → any p (left_by count pick sleepers) ≡ any p sleepers)
+can_leave good (some count) sleepers (inl many) = can_pick good count sleepers (inl many)
+can_leave good (some count) sleepers (inr every) =
+    can_pick good count sleepers
+      (inr (any_none (λ it. not (good it)) (λ it. ap not (every it)) sleepers))
+can_leave _ none _ (inl never) = absurd never
+can_leave good none sleepers (inr every) =
+    (λ _. 0, λ p contrary. sym (any_none p (λ it. grind_qf only (every it, contrary it)) sleepers))
+
+enough_twice : (a b : Option ℕ) (c : ℕ) → IsEnough a b → IsEnough b (some c) → IsEnough a (some c)
+enough_twice (some a) (some b) c first second = omega (first, second)
+enough_twice none (some _) _ never _ = never
+enough_twice _ none _ _ never = absurd never
+
+tally_grows : (p q : Sleeper → Bool) (sleepers : List Sleeper)
+    → tally p sleepers ≤ tally (λ it. p it || q it) sleepers
+tally_grows _ _ [] = omega
+tally_grows p q (first ∷ rest) = grind_qf (tally_grows p q rest)
+
+mod _ (address : ℕ) where
+  abbrev waiting_here : List Sleeper → List Sleeper
+  waiting_here = without λ (it : Sleeper). not (eqb it.address address)
+
+  abbrev still_waiting : (count : Option ℕ) (pick : ℕ → ℕ) → List Sleeper → List Sleeper
+  still_waiting count pick sleepers =
+      left_by count pick (waiting_here sleepers)
+      ++ without (λ (it : Sleeper). eqb it.address address) sleepers
+
+  performs_wake : (id : ThreadId) (count : Option ℕ) (pick : ℕ → ℕ) (world : World)
+      → perform x86_64 id (wake address count) pick world
+        ≡ done (tt,
+            record world {
+              history = after_wake id address world.history;
+              sleepers = still_waiting count pick world.sleepers;
+            })
+  performs_wake _ (some _) _ _ = refl
+  performs_wake _ none _ _ = refl
+
+  naps_here : (id : ThreadId) (test : Sleeper → Bool) (sleepers : List Sleeper)
+      → naps_of id (waiting_here sleepers) test
+        ≡ naps_of id sleepers λ it. eqb it.address address && test it
+  naps_here _ _ [] = refl
+  naps_here id test (first ∷ rest) = grind_qf only (naps_here id test rest)
+
+  naps_stay : (id : ThreadId) (count : Option ℕ) (pick : ℕ → ℕ) (sleepers : List Sleeper)
+      → ((test : Sleeper → Bool)
+          → naps_of id (left_by count pick (waiting_here sleepers)) test
+            ≡ naps_of id (waiting_here sleepers) test)
+      → naps_of id (still_waiting count pick sleepers) ≡ naps_of id sleepers
+  naps_stay id count pick sleepers same = fun_ext λ test.
+      let p = λ (it : Sleeper). eqb it.thread id && test it in
+      let is_here = λ (it : Sleeper). eqb it.address address in
+      any_joined p (left_by count pick (waiting_here sleepers)) (without is_here sleepers)
+      ∙ ap (λ it. it || any p (without is_here sleepers)) (same test)
+      ∙ any_split p is_here sleepers
+
+mod _ {processor : Processor} where
+  abbrev IsSleeping : Task processor → Type 0
+  IsSleeping (in_kernel _ _ (asleep _)) = Unit
+  IsSleeping _ = ⊥
+
+  sleeps_nowhere :
+      (task : Task processor) → ¬ IsSleeping task → (address : ℕ) → sleeps_at address task ≡ false
+  sleeps_nowhere (in_kernel _ (waits _ _ _) (asleep _)) awake _ = absurd (awake tt)
+  sleeps_nowhere _ _ _ = refl
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId)
+    (delay : Delay given.protocol.Rank) (stable : ℕ → Bool) (slice : Slice processor) where
+  -- What a thread's invariant says of its entries among MIR's sleepers.
+  data Dozes (task : Task processor) : Type 0 where
+    has_none : ¬ IsSleeping task → slice.naps ≡ no_naps → Dozes task
+    has_any :
+        ¬ IsSleeping task
+        → ((naps : Naps) → Behaves given id task delay stable (record slice { naps = naps }))
+        → Dozes task
+    has_one : (address : ℕ) (has_timeout : Bool)
+        → ((other : ℕ) → sleeps_at other task ≡ eqb address other)
+        → slice.naps ≡ (λ test.
+          test (record { thread = id; address = address; has_timeout = has_timeout }))
+        → ((naps : Naps)
+            → Behaves given id (woken_up task) delay stable (record slice { naps = naps }))
+        → Dozes task
+
+  pub gives_result :
+      {registers : processor.Registers} {IsResult : ℤ → Type 0}
+      (it : IsServed given id delay slice registers IsResult) (result : ℤ)
+      → IsResult result
+      → (naps : Naps) → (is_ahead it.spare ≡ true → naps ≡ no_naps)
+      → IsServed given id delay (record slice { naps = naps }) registers λ it. it ≡ result
+  gives_result {IsResult} it _ is_result _ awake = record {
+    region = it.region;
+    spare = it.spare;
+    now = it.now;
+    is_in = record {
+      thread = it.is_in.thread;
+      own = it.is_in.own;
+      frames = it.is_in.frames;
+      has_spare = it.is_in.has_spare;
+    };
+    awake = awake;
+    goes_on = λ found same. it.goes_on found (subst IsResult (sym same) is_result);
+  }
+
+  stays_up : (task : Task processor) → IsLeaving given task → ¬ IsSleeping task
+  stays_up (in_kernel _ _ (asleep _)) never = λ _. never
+  stays_up _ _ = λ never. never
+
+  living_dozes : (task : Task processor) → IsLiving given id delay slice stable task → Dozes task
+  living_dozes (ready _) it = has_none (λ never. never) it.awake
+  living_dozes (executing _ _) it = has_none (λ never. never) it.awake
+  living_dozes (in_kernel _ _ entered) it = has_none (λ never. never) it.awake
+  living_dozes (in_kernel _ _ working) (inl it) = has_none (λ never. never) it.2.awake
+  living_dozes (in_kernel _ _ working) (inr it) = has_none (λ never. never) it.4
+  living_dozes (in_kernel _ _ (holding _)) it = has_none (λ never. never) it.2.awake
+  living_dozes (in_kernel _ _ (asking _)) it = has_none (λ never. never) it.awake
+  living_dozes (in_kernel _ _ (copying _ _)) it = has_none (λ never. never) it.awake
+  living_dozes (in_kernel _ _ (answered _)) it =
+      by_test (is_ahead it.spare) (λ ahead. has_none (λ never. never) (it.awake ahead))
+        λ level.
+          has_any (λ never. never)
+            λ naps. living (record {
+              region = it.region;
+              spare = it.spare;
+              now = it.now;
+              held = it.held;
+              is_in = record {
+                thread = it.is_in.thread;
+                own = it.is_in.own;
+                frames = it.is_in.frames;
+                has_spare = it.is_in.has_spare;
+              };
+              awake = λ ahead. absurd (false≢true (sym level ∙ ahead));
+              goes_on = it.goes_on;
+              lets_go = it.lets_go;
+              has_got = it.has_got;
+              is_no_claim = it.is_no_claim;
+            })
+  living_dozes (in_kernel registers service (asleep may_retry)) it =
+      has_one it.0 (is_some it.2)
+        (λ other i.
+          sleeps_at {processor = processor} other (in_kernel registers (it.3 i) (asleep may_retry)))
+        it.4
+        λ naps. living (
+          plainly_answered given id service (pos 0) (ap (λ it. is_plain_answer it (pos 0)) it.3) (
+            gives_result it.5 (pos 0) tt naps λ ahead. absurd (false≢true
+                (ap (λ (own : Naps). own λ _. true) (sym (it.5.awake ahead) ∙ it.4)))))
+  living_dozes (in_kernel _ _ withdrawn) it = has_none (λ never. never) it.1.2.awake
+  living_dozes (in_kernel _ _ abandoned) it = has_none (λ never. never) it.1.awake
+  living_dozes absent never = absurd never
+
+  dozes : (task : Task processor) → Behaves given id task delay stable slice → Dozes task
+  dozes task (living it) = living_dozes task it
+  dozes task (leaving _ _ _ awake it) = has_none (stays_up task it) awake
+  dozes task (unborn _ _ _ awake is_absent _) = has_none (subst IsSleeping is_absent) awake
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {now : Process processor}
+    {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  mod _ (address : ℕ) (count : Option ℕ) (is_woken : ThreadId → Bool)
+      (were_asleep : (other : ThreadId)
+        → is_woken other ≡ true
+        → sleeps_at address (now.tasks other) ≡ true)
+      (enough : IsEnough count (some (count_below now.task_count is_woken))
+        ⊎ ((other : ThreadId) → is_woken other ≡ sleeps_at address (now.tasks other))) where
+    abbrev may_remove : Sleeper → Bool
+    may_remove it = is_woken it.thread || not (sleeps_at address (now.tasks it.thread))
+
+    dozing : (other : ThreadId)
+        → Dozes given other
+            (delays other)
+            (now.stable other)
+            (slice_of ghost other)
+            (now.tasks other)
+    dozing other =
+        dozes given other (delays other) (now.stable other) (slice_of ghost other) (now.tasks other)
+          (core.behaves other)
+
+    woken_are_listed : (other : ThreadId)
+        → is_woken other ≡ true
+        → any (λ (it : Sleeper). eqb it.thread other) (waiting_here address ghost.world.sleepers)
+          ≡ true
+    woken_are_listed other woken = elim (dozing other) [
+      | has_none awake _ ↦ absurd (false≢true
+            (sym (sleeps_nowhere (now.tasks other) awake address) ∙ were_asleep other woken))
+      | has_any awake _ ↦ absurd (false≢true
+            (sym (sleeps_nowhere (now.tasks other) awake address) ∙ were_asleep other woken))
+      | has_one own _ where_at naps _ ↦
+          let is_here : eqb own address && true ≡ true =
+            ap (λ it. it && true) (sym (where_at address) ∙ were_asleep other woken) in
+          any_same (λ (it : Sleeper). eqb it.thread other) (λ it. eqb it.thread other && true)
+            (λ it. grind_qf only tt) (waiting_here address ghost.world.sleepers)
+          ∙ naps_here address other (λ _. true) ghost.world.sleepers
+          ∙ ap (λ (it : Naps). it λ sleeper. eqb sleeper.address address && true) naps
+          ∙ is_here
+    ]
+
+    -- MIR's wake can remove only sleepers that the kernel has woken, now or earlier.
+    wakes_alike :
+        (pick : ℕ → ℕ) × ((other : ThreadId)
+          → Behaves given other
+              (cond (is_woken other) (woken_up (now.tasks other)) (now.tasks other))
+              (delays other)
+              (now.stable other)
+              (record (slice_of ghost other) {
+                naps = naps_of other (still_waiting address count pick ghost.world.sleepers);
+              }))
+    wakes_alike =
+        let here = waiting_here address ghost.world.sleepers in
+        let picked = can_leave may_remove count here (elim enough [
+          | inl many ↦ inl (
+              enough_twice count (some (count_below now.task_count is_woken))
+                (tally may_remove here) many
+                (omega (enough_are_listed is_woken here woken_are_listed now.task_count,
+                  tally_grows (λ it. is_woken it.thread)
+                    (λ it. not (sleeps_at address (now.tasks it.thread))) here)))
+          | inr every ↦ inr λ it. grind_qf only (every it.thread)
+        ]) in
+        (picked.0,
+          λ other.
+            let naps = naps_of other (still_waiting address count picked.0 ghost.world.sleepers) in
+            let Goal = λ (woken : Bool).
+              Behaves given other (cond woken (woken_up (now.tasks other)) (now.tasks other))
+                (delays other) (now.stable other) (record (slice_of ghost other) { naps = naps }) in
+            let unchanged : ((test : Sleeper → Bool)
+                  → naps_of other (left_by count picked.0 here) test ≡ naps_of other here test)
+                → Goal false =
+              λ same.
+                subst
+                  (λ it.
+                    Behaves given other (now.tasks other) (delays other) (now.stable other)
+                      (record (slice_of ghost other) { naps = it }))
+                  (sym (naps_stay address other count picked.0 ghost.world.sleepers same))
+                  (core.behaves other) in
+            let elsewhere : ((test : Sleeper → Bool)
+                  → naps_of other ghost.world.sleepers (λ it. eqb it.address address && test it)
+                    ≡ false)
+                → Goal false =
+              λ absent_here. unchanged λ test.
+                let has_no = naps_here address other test ghost.world.sleepers ∙ absent_here test in
+                none_left_by (λ it. eqb it.thread other && test it) count picked.0 here has_no
+                ∙ sym has_no in
+            let not_woken : ¬ IsSleeping (now.tasks other) → Goal false → Goal (is_woken other) =
+              λ awake holds.
+                by_test (is_woken other)
+                  (λ woken. absurd (false≢true (
+                      sym (sleeps_nowhere (now.tasks other) awake address)
+                      ∙ were_asleep other woken)))
+                  λ left. subst Goal (sym left) holds in
+            elim (dozing other) [
+              | has_none awake no_entries ↦
+                  not_woken awake
+                    (elsewhere λ test i. no_entries i λ it. eqb it.address address && test it)
+              | has_any awake holds ↦ not_woken awake (holds naps)
+              | has_one own _ where_at entry holds ↦
+                  by_test (is_woken other) (λ woken. subst Goal (sym woken) (holds naps))
+                    λ left. subst Goal (sym left) (
+                      by_test (eqb own address)
+                        (λ is_here. unchanged λ test.
+                          picked.1 (λ it. eqb it.thread other && test it)
+                            λ it.
+                              by_equality it.thread other
+                                (λ same.
+                                  let kept : may_remove it ≡ false =
+                                    ap
+                                      (λ thread.
+                                        is_woken thread
+                                        || not (sleeps_at address (now.tasks thread)))
+                                      same
+                                    ∙ ap₂ (λ a b. a || not b) left (where_at address ∙ is_here) in
+                                  ap (λ a. a && (eqb it.thread other && test it)) kept)
+                                λ differs. grind_qf only differs)
+                        λ is_elsewhere. elsewhere λ test.
+                          ap
+                            (λ (it : Naps).
+                              it λ sleeper. eqb sleeper.address address && test sleeper)
+                            entry
+                          ∙ grind_qf only is_elsewhere)
+            ])
+
+  pub follows_waking :
+      {registers : processor.Registers} {service : Service} {may_retry : Bool} (result : ℤ)
+      → now.tasks id ≡ in_kernel registers service (asleep may_retry)
+      → Followed given id tags delays ghost false
+          (with_task now id (in_kernel registers service (answered result)))
+          tags
+  follows_waking {registers} {service} result is_task =
+      let it = is_living given id core is_task λ never. never in
+      changes_task given id core (in_kernel registers service (answered result)) (
+        plainly_answered given id service result (ap (λ it. is_plain_answer it result) it.3) (
+          gives_result given id (delays id) (now.stable id) (slice_of ghost id) it.5 result tt
+            (slice_of ghost id).naps it.5.awake))
+
+  mod _ {registers : processor.Registers}
+      (it : IsPoised given id (delays id) (slice_of ghost id) registers) where
+    -- MIR's wait, after which the task is asleep or has its answer.
+    record HasWaited (address expected : ℕ) (timeout : Option Range) : Type 0 where
+      later : Ghost processor
+      so_far : Moves given id tags true ghost later
+      books : Books given now.task_count now.trace now.ledger later
+      shared : given.Shared (whole_of (scene_of now tags) later)
+      served : IsServed given id unranked (slice_of later id) registers λ _. Unit
+      keeps_timeout :
+          (own : Local processor) × (later.locals id ≡ some own)
+          × ((place : ℕ)
+              → kernel_reads (waits address expected timeout) place ≡ true
+              → is_private (setting_of given.build own.region) own.memory place ≡ true)
+      if_equal :
+          now.memory.buffers id ≡ []
+          → word_at now.memory.ram address ≡ expected
+          → (slice_of later id).naps ≡ λ test.
+              test (record { thread = id; address = address; has_timeout = is_some timeout })
+
+    has_waited : {address expected : ℕ} {timeout : Option Range}
+        → Offers given id core it (waits address expected timeout)
+        → HasWaited address expected timeout
+    has_waited
+          (for_wait pointer expected timeout next callers is_at in_sync no_region is_shared
+            is_own_timeout continues) =
+        let inside = poised given id core it in
+        let request : Request = wait pointer expected (is_some timeout) in
+        let sleeper : Sleeper = record {
+          thread = id;
+          address = pointer.address;
+          has_timeout = is_some timeout;
+        } in
+        let made =
+          (sync_of given id inside in_sync).on_wait pointer expected (is_some timeout) is_shared
+            (defined_of given id inside it.awake request next callers is_at) in
+        let does = performing given id core request tt next callers tt made.0 made.1 in
+        let renewal =
+          advance_renewed given id inside it.awake (scene_of now tags) it.spare
+            (λ _. resumed (next tt) callers ≡ resumed (next tt) callers) is_at does.0 refl
+            (same_calls_of given id core.books does.1) (same_refusals_of given id core.books does.1)
+            (made.4.0, made.4.1, refl) in
+        record {
+          later = renewal.advanced.later;
+          so_far =
+              as_moves given id inside renewal.advanced (λ _ same. same)
+                λ other differs. elim does.2 [
+                  | inl one_more ↦
+                      ap (naps_of other) one_more ∙ fun_ext λ test. grind_qf only differs
+                  | inr same ↦ ap (naps_of other) same
+                ];
+          books = renewal.advanced.is_inside.books;
+          shared = renewal.advanced.is_inside.shared;
+          served =
+              is_served given id core it (λ _ thread. thread ≡ resumed (next tt) callers) renewal
+                (λ _. Unit) (λ ahead. absurd (false≢true (ap is_ahead (sym no_region) ∙ ahead)))
+                λ result _. continues result;
+          keeps_timeout = (local_of it.region it.spare renewal.seen,
+              renewal.advanced.is_inside.is_in.own,
+              λ place is_read.
+                private_when_synchronized renewal.synced place (is_own_timeout place is_read));
+          if_equal = λ drained is_expected.
+              ap (λ (world : World). naps_of id world.sleepers) renewal.advanced.has_world
+              ∙ ap (naps_of id) (made.3 drained is_expected)
+              ∙ fun_ext λ test. grind_qf only (ap (λ (naps : Naps). naps test) it.awake);
+        }
+
+    pub follows_sleep : {address expected : ℕ} {timeout : Option Range}
+        → Offers given id core it (waits address expected timeout)
+        → now.memory.buffers id ≡ []
+        → word_at now.memory.ram address ≡ expected
+        → Followed given id tags delays ghost false
+            (with_task now id (in_kernel registers (waits address expected timeout) (asleep true)))
+            tags
+    follows_sleep {address} {expected} {timeout} offer drained is_expected =
+        let waited = has_waited offer in
+        followed given id core false now tags
+          (in_kernel registers (waits address expected timeout) (asleep true)) unranked
+          waited.so_far waited.books waited.shared (λ _ _. (refl, refl)) (λ _ away. away)
+          (living (address, expected, timeout, refl, waited.if_equal drained is_expected,
+            waited.served, waited.keeps_timeout))
+          (inl refl)
+
+    ends_at_once : {address expected : ℕ} {timeout : Option Range}
+        → HasWaited address expected timeout
+        → (service : Service) (result : ℤ) → is_plain_answer service result ≡ true
+        → Answers given id core it now service result
+    ends_at_once waited service result is_plain =
+        let slice = slice_of waited.later id in
+        followed given id core false now tags (in_kernel registers service (answered result))
+          unranked waited.so_far waited.books waited.shared (λ _ _. (refl, refl)) (λ _ away. away)
+          (living (
+            plainly_answered given id service result is_plain (
+              gives_result given id unranked (now.stable id) slice waited.served result tt
+                slice.naps waited.served.awake)))
+          (inl refl)
+
+    pub follows_no_sleep : {address expected : ℕ} {timeout : Option Range}
+        → Offers given id core it (waits address expected timeout)
+        → (result : ℤ) → Answers given id core it now (waits address expected timeout) result
+    follows_no_sleep {address} {expected} {timeout} offer result =
+        ends_at_once (has_waited offer) (waits address expected timeout) result refl
+
+    -- MIR moves as it does for a wait whose timeout takes no bytes.
+    pub follows_yield :
+        Offers given id core it yields → (result : ℤ) → Answers given id core it now yields result
+    follows_yield
+          (for_yield pointer expected next callers is_at in_sync no_region is_shared continues)
+          result =
+        ends_at_once
+          (has_waited (
+            for_wait pointer expected (some (range 0 0)) next callers is_at in_sync no_region
+              is_shared (λ _ never. absurd (grind_qf only never)) continues))
+          yields result refl
+
+    pub follows_wake : {address : ℕ} {asked_for : Option ℕ}
+        → Offers given id core it (wakes address asked_for)
+        → (is_woken : ThreadId → Bool) (result : ℤ)
+        → (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → now.memory.buffers id ≡ [])
+        → ((other : ThreadId) → is_woken other ≡ true → sleeps_at address (now.tasks other) ≡ true)
+        → IsEnough asked_for (some (count_below now.task_count is_woken))
+          ⊎ ((other : ThreadId) → is_woken other ≡ sleeps_at address (now.tasks other))
+        → Answers given id core it
+            (record now {
+              tasks = λ other. cond (is_woken other) (woken_up (now.tasks other)) (now.tasks other);
+            })
+            (wakes address asked_for)
+            result
+    follows_wake
+          (for_wake address count asked_for next callers is_at in_sync no_region at_least continues)
+          is_woken result drained were_asleep enough =
+        let inside = poised given id core it in
+        let picked = wakes_alike address count is_woken were_asleep (elim enough [
+          | inl many ↦
+              inl (enough_twice count asked_for (count_below now.task_count is_woken) at_least many)
+          | inr every ↦ inr every
+        ]) in
+        let published = record ghost.world {
+          history = after_wake id address ghost.world.history;
+        } in
+        let world = record published {
+          sleepers = still_waiting address count picked.0 ghost.world.sleepers;
+        } in
+        let does = performing given id core (wake address count) tt next callers tt world (picked.0,
+          performs_wake address id count picked.0 ghost.world,
+          λ _ write never. absurd (none-ne-some write never)) in
+        let once = (sync_of given id inside in_sync).on_wake address drained in
+        let shared =
+          given.laws.ignores
+            (with_local given.build
+              (whole_of (scene_of now tags) (record ghost { world = published })) id
+              (renewed given.build once.0))
+            world.sleepers world.trace once.1 in
+        let renewal =
+          advance_renewed given id inside it.awake (scene_of now tags) it.spare
+            (λ _. resumed (next tt) callers ≡ resumed (next tt) callers) is_at does.0 refl
+            (same_calls_of given id core.books does.1) (same_refusals_of given id core.books does.1)
+            (once.0, shared, refl) in
+        record {
+          later = renewal.advanced.later;
+          delay = unranked;
+          moved = true;
+          leads = renewal.advanced.leads;
+          core = record {
+            books = renewal.advanced.is_inside.books;
+            shared = renewal.advanced.is_inside.shared;
+            owes =
+                still_owes given id core now.mapped now.leaving renewal.advanced.later.spares
+                  (λ other differs.
+                    ap (λ (it : Slice processor). it.spare) (renewal.advanced.others other differs))
+                  (λ _ found.
+                    ap owed_by (it.is_in.has_spare ∙ sym renewal.advanced.is_inside.is_in.has_spare)
+                    ∙ found)
+                  λ _ away. away;
+            behaves =
+                behaves_anew given id
+                  (λ other. cond (is_woken other) (woken_up (now.tasks other)) (now.tasks other))
+                  delays now.stable renewal.advanced.later
+                  (in_kernel registers (wakes address asked_for) (answered result)) unranked
+                  (living (
+                    plainly_answered given id (wakes address asked_for) result refl (
+                      is_served given id core it (λ _ thread. thread ≡ resumed (next tt) callers)
+                        renewal (λ found. found ≡ result)
+                        (λ ahead. absurd (false≢true (ap is_ahead (sym no_region) ∙ ahead)))
+                        λ found _. continues found)))
+                  λ other differs.
+                    behaves_alike given id other refl refl refl
+                      (renewal.advanced.others other differs) (picked.1 other);
+          };
+          gets_on = inl refl;
+        }

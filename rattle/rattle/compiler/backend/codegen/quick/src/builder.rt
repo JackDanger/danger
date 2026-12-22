@@ -1,0 +1,717 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds a function's operations, and simplifies each as it comes.
+//!
+//! The builder knows what a variable holds wherever one `Set` or `Get` comes on every way there,
+//! so most variables need no `Get` at all.
+
+ghost { from Rattle.flat.specs.Adding use Has };
+ghost {
+  from Rattle.flat.specs.Internal.Existing use
+    GivesExisting, IsIndexed, LabelExists, MayAdd, RoomsAreNested, ScopeExists, StaysIndexed,
+    ValueExists, VariableExists
+};
+ghost {
+  from Rattle.flat.specs.Internal.Fine use AreCompared, AreFine, IsConstant, IsSide, Refines
+};
+ghost {
+  from Rattle.flat.specs.Internal.Flow use
+    Closes, Enters, HasFlow, Ignores, JumpsTo, KeepsFlow, Leaves, Opens, Restarted, finished
+};
+ghost {
+  from Rattle.flat.specs.Internal.Log use
+    ForgetsBelow, IsEntry, IsFirstAfter, Learns, Numbers, PlacesLabel, RenewsFrom, RenewsOne,
+    Restores, Rewinds, was_read
+};
+ghost { from Rattle.flat.specs.Internal.Shape use has_label };
+ghost {
+  from Rattle.flat.specs.Open use
+    AddsLabel, AddsObject, AddsSymbol, AddsVariable, Aims, BindsHere, EndsLoop, Gets, IsAimedAt,
+    IsClear, IsSmall, Jumps, Pushes, Restarts, Sets, StartsLoop, Stops, count, unknown
+};
+ghost { from Rattle.flat.specs.Parts use Branches };
+ghost { from Rattle.flat.specs.View use number_of, program_of };
+ghost { from Rattle.flat_ir.specs.Program use is_jump_to, op_at };
+ghost { from Rattle.flat_ir.types use Kind };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+
+use crate::fold::{self, bytes};
+use crate::table::Table;
+use flat_ir::*;
+use limits::{MAX_CHANGES_KEPT, MAX_IDS, MAX_OFFSET};
+use object::Symbol;
+
+#[derive(Clone, Copy)]
+pub struct Knowledge {
+    pub value: Value,
+    /// It doesn't hold in a loop that starts after this.
+    pub since: u32,
+    /// The position of the variable's latest change.
+    pub changed: u32,
+    pub is_float: bool,
+    /// Its number among the variables that have a `Get`.
+    pub number: u32,
+}
+
+/// What a variable held before a change.
+#[derive(Clone, Copy)]
+struct Change {
+    variable: Variable,
+    position: u32,
+    /// It is known to have held the value between these.
+    from: u32,
+    until: u32,
+    value: Value,
+    since: u32,
+    changed: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    /// The first jump to it, or a loop's own position.
+    pub first: u32,
+    pub jumps: u32,
+}
+
+/// No jump goes to it yet.
+pub const UNAIMED: Target = Target {
+    first: NONE,
+    jumps: 0,
+};
+
+/// A chain of `Select`s gives the number just when the test holds.
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub chain: Value,
+    pub number: u32,
+    pub test: Value,
+}
+
+#[derive(Drop)]
+pub struct Builder {
+    pub(crate) ops: Table<Op>,
+    pub(crate) variables: Table<Knowledge>,
+    pub(crate) targets: Table<Target>,
+    pub(crate) objects: Table<Room>,
+    pub(crate) symbols: Table<Symbol>,
+    pub(crate) read_count: u32,
+    pub(crate) latest_loop: u32,
+    pub is_reached: bool,
+    /// How many of the function's words come on the stack.
+    pub stack_parameters: u32,
+    /// The innermost object whose scope is open.
+    pub scope: Object,
+    changes: Table<Change>,
+    /// By chain, and then by number from the highest.
+    pub(crate) links: Table<Link>,
+}
+
+impl Builder {
+    /// Whether the numbers fit. Operations and variables share the table of lives.
+    pub fn is_small(&self) -> bool
+        ensures { IsTrue result → IsSmall self.now }
+    {
+        let most = self.ops.len().max(self.variables.len());
+        most.max(self.targets.len()).max(self.objects.len()) <= MAX_IDS / 2
+            && self.stack_parameters <= MAX_OFFSET / 8
+    }
+
+    pub fn new() -> Builder {
+        Builder {
+            ops: Table::new(),
+            variables: Table::new(),
+            targets: Table::new(),
+            objects: Table::new(),
+            symbols: Table::new(),
+            read_count: 0,
+            latest_loop: 0,
+            is_reached: true,
+            stack_parameters: 0,
+            scope: NONE,
+            changes: Table::new(),
+            links: Table::new(),
+        }
+    }
+
+    /// Starts a function with zero and one, which `fold::constant` shares.
+    pub fn clear(&mut self)
+        ensures meaning { IsClear self.new }
+        ensures exists { IsIndexed self.new }
+        ensures flows { HasFlow self.new finished }
+    {
+        self.variables.clear();
+        self.targets.clear();
+        self.objects.clear();
+        self.symbols.clear();
+        self.scope = NONE;
+        self.stack_parameters = 0;
+        self.restart();
+        self.push(fold::byte_constant(0));
+        self.push(fold::byte_constant(1));
+    }
+
+    /// Drops the operations, and keeps everything that they name.
+    pub(crate) fn restart(&mut self)
+        requires { RoomsAreNested self.old.objects × ScopeExists self.old self.old.scope }
+        ensures meaning { Restarts self.old self.new }
+        ensures exists { IsIndexed self.new }
+        ensures flows { Restarted self.new }
+    {
+        self.ops.clear();
+        self.ops.push(Op {
+            class: 0,
+            ..marker(Kind::Constant, 0, 0)
+        });
+        self.changes.clear();
+        self.links.clear();
+        self.read_count = 0;
+        self.latest_loop = 0;
+        self.is_reached = true;
+
+        self.forget_values();
+        self.targets.fill(self.targets.len(), UNAIMED);
+    }
+
+    /// For the passes that change operations in place.
+    pub(crate) fn forget_links(&mut self)
+        requires { IsIndexed self.old }
+        ensures keeps { self.new ≡ record self.old { links = [] } }
+        ensures exists { IsIndexed self.new }
+    {
+        self.links.clear();
+    }
+
+    fn forget_values(&mut self)
+        ensures { ForgetsBelow self.old self.new (length self.old.variables) }
+    {
+        for index in 0..self.variables.len() {
+            let is_float = self.variables.item(index).is_float;
+            self.variables.put(index, unknown(is_float));
+        }
+    }
+
+    #[inline(always)]
+    pub fn position(&self) -> u32
+        ensures { result ≡ count self.now }
+    {
+        self.ops.len()
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, op: Op) -> Value
+        requires { IsIndexed self.old × MayAdd self.old op }
+        ensures value { result ≡ count self.old }
+        ensures pushes { Pushes self.old self.new [ op ] }
+        ensures fits { length self.new.ops < 2 ^ 32 }
+        ensures keeps { self.new ≡ record self.old { ops = self.new.ops } }
+        ensures exists { GivesExisting self.old self.new result }
+        ensures flows { has_label op.kind ≡ false → KeepsFlow self.old self.new }
+    {
+        let position = self.position();
+        self.ops.push(op);
+        position
+    }
+
+    #[inline(always)]
+    pub fn at(&self, value: Value) -> Op
+        requires { IsIndexed self.now × ValueExists self.now value }
+        ensures op { result ≡ op_at (program_of self.now) value }
+        ensures exists { MayAdd self.now result }
+    {
+        by_fields(&self.ops, value)
+    }
+
+    /// For the passes that change operations in place.
+    #[inline(always)]
+    pub(crate) fn op(&self, position: u32) -> Op
+        requires { ValueExists self.now position }
+        ensures { result ≡ op_at (program_of self.now) position }
+    {
+        by_fields(&self.ops, position)
+    }
+
+    #[inline(always)]
+    pub(crate) fn entry(&self, variable: Variable) -> Knowledge
+        requires { VariableExists self.now variable }
+        ensures number { result.number ≡ number_of self.now variable }
+        ensures side { result.is_float ≡ (program_of self.now).is_float variable }
+    {
+        self.variables.item(variable)
+    }
+
+    #[inline(always)]
+    pub(crate) fn known(&self, variable: Variable) -> Knowledge
+        requires { IsIndexed self.now × VariableExists self.now variable }
+        ensures number { result.number ≡ number_of self.now variable }
+        ensures side { result.is_float ≡ (program_of self.now).is_float variable }
+        ensures entry { IsEntry self.now variable result }
+        ensures exists { ValueExists self.now result.value }
+    {
+        self.variables.item(variable)
+    }
+
+    #[inline(always)]
+    pub fn variable(&mut self, is_float: bool) -> Variable
+        requires { IsIndexed self.old }
+        ensures meaning { AddsVariable self.old self.new is_float result }
+        ensures exists { StaysIndexed self.old self.new × VariableExists self.new result }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        self.variables.push(unknown(is_float));
+        self.variables.len() - 1
+    }
+
+    /// The object lasts until `scope` is set back.
+    pub fn object(&mut self, size: u32, align: u32) -> Value
+        requires { IsIndexed self.old }
+        ensures meaning { AddsObject self.old self.new size align result }
+        ensures exists { GivesExisting self.old self.new result }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        self.objects.push(Room {
+            size,
+            align,
+            outer: self.scope,
+        });
+        self.scope = self.objects.len() - 1;
+        self.push(Op {
+            x: 1,
+            ..marker(Kind::Frame, self.scope, 0)
+        })
+    }
+
+    pub fn name(&mut self, symbol: Symbol) -> u32
+        requires { IsIndexed self.old }
+        ensures meaning { AddsSymbol self.old self.new symbol result }
+        ensures exists { StaysIndexed self.old self.new × (result < length self.new.symbols) }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        self.symbols.push(symbol);
+        self.symbols.len() - 1
+    }
+
+    #[inline(always)]
+    pub fn get(&mut self, variable: Variable) -> Value
+        requires { IsIndexed self.old × VariableExists self.old variable }
+        ensures meaning { Gets self.old self.new variable result false }
+        ensures exists { GivesExisting self.old self.new result }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        let known = self.known(variable);
+        if known.since > self.latest_loop {
+            known.value
+        } else {
+            self.read(variable, false)
+        }
+    }
+
+    /// `is_final` promises that no `Set` of the variable comes later.
+    pub(crate) fn read(&mut self, variable: Variable, is_final: bool) -> Value
+        requires { IsIndexed self.old × VariableExists self.old variable }
+        ensures meaning { Gets self.old self.new variable result is_final }
+        ensures exists { GivesExisting self.old self.new result }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        let known = self.known(variable);
+        if known.since > self.latest_loop {
+            return known.value;
+        }
+        let op = Op {
+            class: if known.is_float { FLOAT } else { 8 },
+            ..marker(Kind::Get, variable, 0)
+        };
+        self.number(variable);
+        let value = self.position();
+        self.ops.push(op);
+        self.learn(variable, value, is_final);
+        value
+    }
+
+    #[inline(always)]
+    fn number(&mut self, variable: Variable)
+        requires { (variable < length self.old.variables) × (self.old.read_count + 1 < 2 ^ 32) }
+        ensures numbers { Numbers self.old self.new variable }
+        ensures same_length { length self.new.variables ≡ length self.old.variables }
+    {
+        let known = self.variables.item(variable);
+        if known.number == NONE {
+            let number = self.read_count;
+            self.variables.put(variable, Knowledge { number, ..known });
+            self.read_count = number + 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, variable: Variable, value: Value, is_final: bool)
+        requires {
+            IsIndexed self.old × VariableExists self.old variable × ValueExists self.old value
+        }
+        ensures meaning { Sets self.old self.new variable value is_final }
+        ensures fine {
+            AreFine self.old
+            → variable < length self.old.variables
+            → IsSide self.old ((program_of self.old).is_float variable) value
+            → Refines self.old self.new
+        }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        self.push(Op {
+            a: value,
+            ..marker(Kind::Set, variable, 0)
+        });
+        self.learn(variable, value, is_final);
+    }
+
+    #[inline(always)]
+    fn learn(&mut self, variable: Variable, value: Value, is_final: bool)
+        requires {
+            IsIndexed self.old × VariableExists self.old variable × ValueExists self.old value
+        }
+        ensures meaning { Learns self.old self.new variable value is_final }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        let position = self.position() - 1;
+        let old = self.variables.item(variable);
+        self.changes.push(Change {
+            variable,
+            position,
+            from: old.changed,
+            until: position,
+            value: old.value,
+            since: old.since,
+            changed: old.changed,
+        });
+
+        let since = if is_final { NONE } else { position };
+        self.variables.put(
+            variable,
+            Knowledge {
+                value,
+                since,
+                changed: position,
+                ..old
+            },
+        );
+    }
+
+    /// Goes back to what was known at a position. If runs from later on come here too, whatever
+    /// they have changed is unknown instead.
+    fn rewind(&mut self, start: u32, position: u32, is_only_way: bool)
+        requires { IsIndexed self.old × IsFirstAfter self.old position start }
+        ensures meaning { Rewinds self.old self.new position is_only_way }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { KeepsFlow self.old self.new }
+    {
+        let (now, mut kept) = (self.position(), start);
+        for index in start..self.changes.len() {
+            let change = self.changes.item(index);
+            if change.changed > position {
+                continue;
+            }
+            let still_holds = is_only_way
+                && change.from <= position
+                && position <= change.until
+                && !self.was_read(change);
+            if !still_holds & (kept - start >= MAX_CHANGES_KEPT) {
+                self.restore(Change { since: 0, ..change }, false);
+                continue;
+            }
+            self.restore(change, still_holds);
+
+            // A later label must still see that the variable has changed on some way.
+            if change.since != 0 {
+                self.changes.put(
+                    kept,
+                    Change {
+                        position: now,
+                        ..change
+                    },
+                );
+                kept += 1;
+            }
+        }
+        self.changes.truncate(kept);
+    }
+
+    /// The value came from the variable. To read it again is as good, and needs no register over
+    /// the code between.
+    #[inline(always)]
+    fn was_read(&self, change: Change) -> bool
+        requires { IsIndexed self.now × ValueExists self.now change.value }
+        ensures { result ≡ was_read self.now change }
+    {
+        let op = self.at(change.value);
+        matches!(op.kind, Kind::Get) && op.c == change.variable
+    }
+
+    /// Finds the first change after the position. Those that undo no knowledge keep what is known
+    /// now, for the label of a jump that goes over this one.
+    fn renew_after(&mut self, position: u32) -> u32
+        requires { IsIndexed self.old }
+        ensures renews { RenewsFrom self.old self.new result }
+        ensures finds { IsFirstAfter self.new position result }
+        ensures exists { StaysIndexed self.old self.new }
+    {
+        let mut start = self.changes.len();
+        while start > 0 && self.changes.item(start - 1).position > position {
+            start -= 1;
+            self.renew(start, position);
+        }
+        start
+    }
+
+    #[inline(always)]
+    fn renew(&mut self, index: u32, position: u32)
+        requires { IsIndexed self.old × (index < length self.old.changes) }
+        ensures renews { RenewsOne self.old self.new index }
+        ensures exists { StaysIndexed self.old self.new }
+    {
+        let change = self.changes.item(index);
+        if change.since == 0 && change.changed <= position {
+            let latest = self.known(change.variable);
+            let renewed = Change {
+                from: latest.changed,
+                until: self.position() - 1,
+                value: latest.value,
+                since: latest.since,
+                ..change
+            };
+            self.changes.put(index, renewed);
+        }
+    }
+
+    #[inline(always)]
+    fn restore(&mut self, change: Change, still_holds: bool)
+        requires {
+            IsIndexed self.old
+            × VariableExists self.old change.variable
+            × ValueExists self.old change.value
+        }
+        ensures meaning { Restores self.old self.new change still_holds }
+        ensures exists { StaysIndexed self.old self.new }
+    {
+        let changed = if change.since != 0 {
+            self.position()
+        } else {
+            change.changed
+        };
+        self.variables.put(
+            change.variable,
+            Knowledge {
+                value: change.value,
+                since: if still_holds { change.since } else { 0 },
+                changed,
+                ..self.known(change.variable)
+            },
+        );
+    }
+
+    pub fn label(&mut self) -> Label
+        requires { IsIndexed self.old }
+        ensures meaning { AddsLabel self.old self.new result }
+        ensures exists { StaysIndexed self.old self.new × LabelExists self.new result }
+        ensures flows { KeepsFlow self.old self.new × Opens self.old self.new result }
+    {
+        self.targets.push(UNAIMED);
+        self.targets.len() - 1
+    }
+
+    pub fn bind(&mut self, label: Label)
+        requires { IsIndexed self.old × LabelExists self.old label }
+        ensures meaning { BindsHere self.old self.new label }
+        ensures reached { IsAimedAt self.old label → IsTrue self.new.is_reached }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { Closes self.old self.new label × Ignores self.old self.new label }
+    {
+        let target = self.targets.item(label);
+        let end = self.position() - 1;
+        let last = self.at(end);
+        if !is_jump(last, label) {
+            if target.jumps > 0 {
+                let is_only_way = is_only_jump(target, self.is_reached);
+                self.place_label(label, target, is_only_way);
+            }
+            return;
+        }
+
+        let kind = Kind::Nothing;
+        self.ops.put(end, Op { kind, ..last });
+        self.is_reached = true;
+        if target.jumps != 1 {
+            self.place_label(label, target, false);
+        }
+    }
+
+    fn place_label(&mut self, label: Label, target: Target, is_only_way: bool)
+        requires { IsIndexed self.old × LabelExists self.old label }
+        ensures meaning { PlacesLabel self.old self.new label target is_only_way }
+        ensures reached { IsTrue self.new.is_reached }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { Closes self.old self.new label }
+    {
+        let start = self.renew_after(target.first);
+        self.rewind(start, target.first, is_only_way);
+        self.push(marker(Kind::Label, label, 0));
+        self.is_reached = true;
+    }
+
+    pub fn start_loop(&mut self, label: Label)
+        requires { IsIndexed self.old × LabelExists self.old label }
+        ensures meaning { StartsLoop self.old self.new label }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { Enters self.old self.new label }
+    {
+        let first = self.push(marker(Kind::Loop, label, 0));
+        let target = self.targets.item(label);
+        self.targets.put(label, Target { first, ..target });
+        self.latest_loop = first;
+        self.is_reached = true;
+    }
+
+    /// Comes after the loop's last jump.
+    pub fn end_loop(&mut self, label: Label)
+        requires { IsIndexed self.old × LabelExists self.old label }
+        ensures meaning { EndsLoop self.old self.new label }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { Leaves self.old self.new label }
+    {
+        self.push(marker(Kind::EndLoop, label, 0));
+    }
+
+    #[inline(always)]
+    fn aim(&mut self, op: Op)
+        requires { IsIndexed self.old × MayAdd self.old op × LabelExists self.old op.c }
+        ensures meaning { Aims self.old self.new op }
+        ensures counts { IsAimedAt self.new op.c }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { is_jump_to op.c op ≡ true → JumpsTo self.old self.new op.c }
+    {
+        let position = self.push(op);
+        let target = self.targets.item(op.c);
+        self.targets.put(
+            op.c,
+            Target {
+                first: target.first.min(position),
+                jumps: target.jumps + 1,
+            },
+        );
+    }
+
+    pub fn jump(&mut self, label: Label)
+        requires { IsIndexed self.old × LabelExists self.old label }
+        ensures meaning { Jumps self.old self.new label }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { JumpsTo self.old self.new label }
+    {
+        if self.is_reached {
+            self.aim(marker(Kind::Jump, label, 0));
+            self.is_reached = false;
+        }
+    }
+
+    pub fn branch(&mut self, condition: u8, width: u8, left: Value, right: Value, label: Label)
+        requires {
+            IsIndexed self.old
+            × ValueExists self.old left
+            × ValueExists self.old right
+            × LabelExists self.old label
+        }
+        ensures meaning {
+            Has self.old left
+            → Has self.old right
+            → Branches self.old self.new condition width left right label
+        }
+        ensures fine {
+            AreFine self.old
+            → AreCompared self.old condition width left right
+            → Refines self.old self.new
+        }
+        ensures aims {
+            ¬ (IsConstant self.old left)
+            → IsTrue self.old.is_reached
+            → IsTrue self.new.is_reached × (count self.new ≡ count self.old + 1)
+        }
+        ensures counts {
+            ¬ (IsConstant self.old left) → IsTrue self.old.is_reached → IsAimedAt self.new label
+        }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { JumpsTo self.old self.new label }
+    {
+        if !self.is_reached {
+            return;
+        }
+        let test = bytes::test(self, condition, width, left, right);
+
+        match test.kind {
+            Kind::Constant if test.c != 0 => self.jump(label),
+            Kind::Constant => {}
+            _ => self.aim(Op {
+                kind: Kind::Branch,
+                c: label,
+                ..test
+            }),
+        }
+    }
+
+    /// Ends a run, by a `Return`, an `Unreachable` or a call for good.
+    pub fn stop(&mut self, op: Op)
+        requires { IsIndexed self.old × MayAdd self.old op }
+        ensures meaning { Stops self.old self.new op }
+        ensures adds { Pushes self.old self.new [ op ] × (self.new.targets ≡ self.old.targets) }
+        ensures exists { StaysIndexed self.old self.new }
+        ensures flows { has_label op.kind ≡ false → KeepsFlow self.old self.new }
+    {
+        self.push(op);
+        self.is_reached = false;
+    }
+}
+
+#[inline(always)]
+fn is_jump(op: Op, label: Label) -> bool
+    ensures { IsTrue result → (op.kind ≡ Kind.Jump) × (op.c ≡ label) }
+{
+    matches!(op.kind, Kind::Jump) && op.c == label
+}
+
+#[inline(always)]
+fn is_only_jump(target: Target, is_reached: bool) -> bool
+    ensures { IsTrue result → (target.jumps ≡ 1) × (is_reached ≡ false) }
+{
+    target.jumps == 1 && !is_reached
+}
+
+#[inline(always)]
+fn unknown(is_float: bool) -> Knowledge
+    ensures { result ≡ unknown is_float }
+{
+    Knowledge {
+        value: ANY,
+        since: 0,
+        changed: 0,
+        is_float,
+        number: NONE,
+    }
+}
+
+/// The optimizer then loads only the fields that are used.
+#[inline(always)]
+fn by_fields(ops: &Table<Op>, position: u32) -> Op
+    requires { position < length ops.now }
+    ensures { slice_get ops.now position ≡ Some result }
+{
+    let op = ops.lend(position);
+    Op {
+        kind: op.kind,
+        width: op.width,
+        x: op.x,
+        class: op.class,
+        a: op.a,
+        b: op.b,
+        c: op.c,
+        d: op.d,
+    }
+}

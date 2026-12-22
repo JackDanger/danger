@@ -1,0 +1,214 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `F: FnMut(A) + Unconditional`, which adds the law `F-FnMut-unconditional` that `pre` always holds.
+
+use crate::names::Named;
+use crate::scope::{Scope, Sort, Value};
+use crate::terms::Terms;
+use crate::writing::{After, Draft, Wanted, draft};
+use crate::{Error, if_stated};
+use antt::Term;
+use types::{Access, Head, LangItem, Origin};
+
+/// A witness that a call is passed on to.
+#[derive(Clone, Drop)]
+pub struct Forwarded<'a> {
+    witness: Value<'a>,
+    /// These lead from the call's receiver to the witness's closure.
+    fields: Vec<&'static str>,
+}
+
+impl Forwarded<'_> {
+    /// The law for the call's receiver, from the witness's own.
+    pub(crate) fn law(&self, own: Term) -> Term {
+        if self.fields.is_empty() {
+            return own;
+        }
+
+        let mut closure = Term::Innermost(1);
+        for field in &self.fields {
+            closure = Term::project(closure, field);
+        }
+        under_law(
+            own.apply(Term::Innermost(2))
+                .apply(closure)
+                .apply(Term::Innermost(0)),
+        )
+    }
+}
+
+impl<'a> Scope<'a> {
+    /// The types that the item bounds by this trait.
+    pub(crate) fn bounded_by(&mut self, marker: LangItem) -> Result<Vec<Value<'a>>, Error> {
+        let mut marked = Vec::new();
+        for witness in self.assumed() {
+            if self.lang_of(&witness)? == Some(marker) {
+                marked.push(self.part(&witness, 0)?);
+            }
+        }
+        Ok(marked)
+    }
+
+    pub(crate) fn add_unconditional_laws(&mut self) -> Result<(), Error> {
+        let marked = self.bounded_by(LangItem::Unconditional)?;
+        if marked.is_empty() {
+            return Ok(());
+        }
+
+        for slot in &self.slots_of(Sort::Members) {
+            let witness = self.follow(&slot.path, &self.own())?;
+            if self.is_callable(&witness)? && self.part(&witness, 0)?.is_among(&marked) {
+                let name = format!("{}-unconditional", slot.name);
+                self.add_slot(&name, Sort::Unconditional, &slot.path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether it is a witness of `Fn`, `FnMut` or `FnOnce`.
+    pub fn is_callable(&mut self, witness: &Value<'a>) -> Result<bool, Error> {
+        Ok(matches!(
+            self.lang_of(witness)?,
+            Some(LangItem::Fn | LangItem::FnMut | LangItem::FnOnce | LangItem::DynFnOnce)
+        ))
+    }
+
+    /// For an impl that only passes a call on, the witness that gets it. There is also the field of the
+    /// receiver that has the closure, if the receiver is a reference. This goes by the impl's header, so
+    /// a struct's or an enum's may have some other `pre`.
+    pub fn forwards_to(
+        &mut self,
+        witness: &Value<'a>,
+    ) -> Result<Option<(Value<'a>, Option<&'static str>)>, Error> {
+        let Some(implementation) = witness.as_impl() else {
+            return Ok(None);
+        };
+        let Some(of) = self.stated_trait(witness)? else {
+            return Ok(None);
+        };
+        if let Head::Named(_) = implementation.self_ty().head()
+            && implementation.get().origin() == Origin::Written
+        {
+            let Some(inner) = self.wrapped(witness)? else {
+                return Ok(None);
+            };
+            return Ok(Some((inner, None)));
+        }
+        if implementation.item().krate() != of.item().krate() {
+            return Ok(None);
+        }
+
+        let field = match implementation.self_ty().head() {
+            Head::Parameter(_) => None,
+            Head::Reference(Access::Shared) => Some("now"),
+            Head::Reference(Access::Unique) => Some("old"),
+            _ => return Ok(None),
+        };
+        for argument in &witness.arguments().values {
+            if self.is_callable(argument)? {
+                return Ok(Some((argument.clone(), field)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An impl's one closure bound, unless it has an `Unconditional` one. Then it needs no `pre` to call it.
+    fn wrapped(&mut self, witness: &Value<'a>) -> Result<Option<Value<'a>>, Error> {
+        let mut found = None;
+        for argument in &witness.arguments().values {
+            if self.lang_of(argument)? == Some(LangItem::Unconditional) {
+                return Ok(None);
+            }
+            if self.is_callable(argument)? {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(argument.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    fn lang_of(&mut self, witness: &Value<'a>) -> Result<Option<LangItem>, Error> {
+        Ok(self.stated_trait(witness)?.and_then(|of| of.item().lang()))
+    }
+}
+
+impl<'a> Terms<'a> {
+    /// Its first argument only puts it in the universe that a header needs.
+    pub(crate) fn type_of_unconditional(&mut self, witness: &Value<'a>) -> Result<Term, Error> {
+        if let Some(of) = self.scope.as_clone(witness)? {
+            return self.type_of_exact(of, witness);
+        }
+
+        let (_, at) = self.scope.bound_of(witness)?;
+        let binders = Named::new()
+            .with("_", Term::UniverseAboveLevel(0))
+            .with("_", self.value_type(&at.values[0])?)
+            .with("_", self.value_type(&at.value(1)?)?);
+
+        let pre = Term::project(self.members(witness)?, "pre");
+        Ok(binders.into_pis(pre.apply(Term::Innermost(1)).apply(Term::Innermost(0))))
+    }
+
+    /// The law of one of the item's own bounds.
+    pub fn own_unconditional(&mut self, witness: &Value<'a>) -> Result<Option<Term>, Error> {
+        let own = self.scope.own();
+        for slot in &self.scope.slots_of(Sort::Unconditional) {
+            let Some(bound) = if_stated(self.scope.follow(&slot.path, &own))? else {
+                return Ok(None);
+            };
+            if bound.is(witness) {
+                return Ok(Some(self.variable(slot)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A proof of the law, which antt refuses if the witness has a precondition.
+    pub fn unconditional(&mut self, witness: &Value<'a>) -> Result<Term, Error> {
+        let whole = self.draft_unconditional(witness)?;
+        self.write(whole)
+    }
+
+    /// The same, as a part of another term.
+    pub(crate) fn draft_unconditional(&mut self, witness: &Value<'a>) -> Result<Draft<'a>, Error> {
+        self.draft_forwarded(&Forwarded {
+            witness: witness.clone(),
+            fields: Vec::new(),
+        })
+    }
+
+    pub(crate) fn draft_forwarded(&mut self, call: &Forwarded<'a>) -> Result<Draft<'a>, Error> {
+        match self.own_unconditional(&call.witness)? {
+            Some(law) => Ok(draft(law).then(After::OrForwarded(call.clone()))),
+            None => self.draft_further(call),
+        }
+    }
+
+    /// The proof for a witness with no law to cite.
+    pub(crate) fn draft_further(&mut self, call: &Forwarded<'a>) -> Result<Draft<'a>, Error> {
+        if let Some(of) = self.scope.as_clone(&call.witness)? {
+            return Ok(super::exact_clones::draft_exact(of, &call.witness));
+        }
+
+        let Some((witness, field)) = self.scope.forwards_to(&call.witness)? else {
+            return Ok(draft(trivial()));
+        };
+
+        let mut fields = call.fields.clone();
+        if let Some(field) = field {
+            fields.push(field);
+        }
+        Ok(Draft::Wanted(Wanted::Unconditional(Forwarded { witness, fields })))
+    }
+}
+
+fn trivial() -> Term {
+    under_law(Named::new().into_record())
+}
+
+fn under_law(proof: Term) -> Term {
+    Term::lambda("_", Term::lambda("_", Term::lambda("_", proof)))
+}

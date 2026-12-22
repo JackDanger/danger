@@ -1,0 +1,603 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A large value may stay in the memory that it is loaded from, until that may change. Its local's
+//! register points to it, as an open local's does.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
+ghost { from Rattle.mir.specs.Bodies use statement_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of, rvalue_of };
+ghost { from Rattle.mir.types use rvalue-Operand as Operand };
+ghost { from Rattle.o3_tracking.specs.Admitting use is_loud };
+ghost { from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreHidden };
+ghost { from Rattle.o3_tracking.specs.Shared.Open use own_loan };
+ghost { from Rattle.o3_tracking.specs.Shared.Spots use memory_loan };
+ghost {
+  from Rattle.to_mid.specs.Internal.Control.Lending use
+    AreCarried, BuildsLent, DeliversLent, FillsIn, FindsLent, HasNoTag, IsCarried, TakesPart,
+    TakesThere, UsesLent
+};
+ghost { from Rattle.to_mid.specs.Internal.Control.Overlays use AreGone };
+ghost {
+  from Rattle.to_mid.specs.Internal.Control.Usages use
+    AreReadFrom, AreSizedFrom, CanBuild, IsBuilt, IsUsage, Parts, WritesNoneLent, named_by_usage,
+    place_is_read, statement_for
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    HasAddress, HasFrame, IsSet as IsSet_, Knows, Stays, borrowers, greatest, named_by,
+    named_by_leaf, named_by_place, named_by_rvalue
+};
+ghost { from Rattle.to_mid.specs.Internal.Places use is_based, offset_of };
+ghost { from Rattle.to_mid.specs.Internal.Shaped use IsSized, is_direct };
+ghost { from Rattle.to_mid.specs.Internal.Shared.Lending use loan_of, loans_of };
+ghost { from Rattle.to_mid.specs.Internal.Slots use fixed, is_bare_in, is_lent_in, is_spare_in };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsFalse, IsTrue };
+ghost { from RattleTables.Table use IsIn };
+ghost { from native.List use get_elem? as get_elem__ };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use super::{find, is_set, is_special, laid};
+use crate::builder::word;
+use crate::function::Lowering;
+use crate::loans::{Loan, Source as Lender};
+use crate::place::address::{find_offset, has_fields};
+use crate::place::pieces::home_class;
+use crate::place::{access, address};
+use crate::shared::{Shared, closed, copy, place};
+use crate::value::{Source, Value};
+use crate::{Declined, loans, pair, value};
+use ids::Class;
+use layout::{Layouts, ShapeId};
+use mid::{Addr, Reg};
+use mir::{List, Local, Operand, Place, Rvalue, Statement, Ty};
+use o3_homes::Spot;
+
+/// A statement that names such a local.
+#[derive(Drop)]
+pub(super) enum Usage<'a> {
+    Load(Local, Place<'a>),
+    Copy(Local, Local),
+    Extract(Local, Local, u32, u32),
+    Store(Place<'a>, Local),
+}
+
+/// A variant's fields, of which the one at this index is lent.
+#[derive(Drop)]
+pub(super) struct Built<'a> {
+    variant: u32,
+    fields: List<'a, Operand>,
+    index: u64,
+    lent: Local,
+}
+
+/// The locals whose registers are to hold addresses.
+pub(crate) fn wanted(layouts: &Layouts<'_>, types: &[Ty], spots: &[Spot]) -> Vec<bool>
+    requires { length spots.now ≡ length types.now }
+{
+    let mut lent = Vec::new();
+    for local in 0..types.len() {
+        lent.push(matches!(spots[local], Spot::Lent) && takes_integers(layouts, types[local]));
+    }
+    lent
+}
+
+fn takes_integers(layouts: &Layouts<'_>, ty: Ty) -> bool {
+    match layouts.shape(ty) {
+        Some(shape) => matches!(home_class(layouts, shape), Class::Int),
+        None => false,
+    }
+}
+
+pub(crate) fn is_lent(pass: &Lowering<'_>, local: Local) -> bool
+    ensures { result ≡ is_lent_in (fixed pass.now) local }
+{
+    (is_set(&pass.lent, local) | is_bare(pass, local))
+        && !is_set(&pass.unread, local)
+        && find(pass, local).is_none()
+        && (local as usize) < pass.homes.len()
+}
+
+pub(super) fn is_bare(pass: &Lowering<'_>, local: Local) -> bool
+    ensures { result ≡ is_bare_in (fixed pass.now) local }
+{
+    if local as usize >= pass.homes.len() {
+        return false;
+    }
+    let home = pass.homes[local as usize];
+    matches!(home.source, Source::Pieces(run) if run.len == 0) && home.size > 16
+}
+
+pub(super) fn loan_of(local: Local) -> Loan
+    ensures { loan_of result ≡ memory_loan local }
+{
+    Loan {
+        local,
+        source: Lender::Memory,
+        is_whole: false,
+    }
+}
+
+/// The loans of such locals and of spare ones, which leave the pass with any other loan of memory.
+pub(super) fn take_loans(pass: &mut Lowering<'_>) -> Vec<Loan>
+    requires { IsSet_ pass.old }
+    ensures value { Parts pass.old pass.new (loans_of result) }
+    ensures named { borrowers result ≤ length pass.old.types }
+    ensures exists { Stays pass.old pass.new }
+{
+    let lent = carried(pass);
+    loans::forget(&mut pass.loans, Lender::Memory);
+    pass.loans = plain(pass);
+    lent
+}
+
+fn carried(pass: &Lowering<'_>) -> Vec<Loan>
+    ensures value {
+        AreAmong (loans_of result) (loans_of pass.now.loans)
+        × AreCarried (fixed pass.now) (is_spare_in (fixed pass.now)) (loans_of result)
+    }
+    ensures named { borrowers result ≤ borrowers pass.now.loans }
+{
+    let mut lent = Vec::new();
+    for &loan in pass.loans.as_slice() {
+        if is_carried(pass, loan) {
+            lent.push(loan);
+        }
+    }
+    lent
+}
+
+fn plain(pass: &Lowering<'_>) -> Vec<Loan>
+    ensures value {
+        AreAmong (loans_of result) (loans_of pass.now.loans)
+        × ((loan : _)
+            → IsIn loan (loans_of result)
+            → is_spare_in (fixed pass.now) loan.local ≡ false)
+    }
+    ensures named { borrowers result ≤ borrowers pass.now.loans }
+{
+    let mut plain = Vec::new();
+    for &loan in pass.loans.as_slice() {
+        if !laid::is_spare(pass, loan.local) {
+            plain.push(loan);
+        }
+    }
+    plain
+}
+
+fn is_carried(pass: &Lowering<'_>, loan: Loan) -> bool
+    ensures {
+        IsTrue result → IsCarried (fixed pass.now) (is_spare_in (fixed pass.now)) (loan_of loan)
+    }
+{
+    if is_of_memory(pass, loan) {
+        return true;
+    }
+    is_of_spare(pass, loan)
+}
+
+fn is_of_spare(pass: &Lowering<'_>, loan: Loan) -> bool
+    ensures {
+        IsTrue result
+        → (loan_of loan ≡ own_loan loan.local) × (is_spare_in (fixed pass.now) loan.local ≡ true)
+    }
+{
+    loan.source.is_same(Lender::Buffer(loan.local))
+        & loan.is_whole
+        & laid::is_spare(pass, loan.local)
+}
+
+fn is_of_memory(pass: &Lowering<'_>, loan: Loan) -> bool
+    ensures {
+        IsTrue result
+        → (loan_of loan ≡ memory_loan loan.local) × (is_lent_in (fixed pass.now) loan.local ≡ true)
+    }
+{
+    matches!(loan.source, Lender::Memory) && !loan.is_whole && is_lent(pass, loan.local)
+}
+
+/// None outlasts a statement that may change memory.
+pub(super) fn keep_if_quiet(lent: &mut Vec<Loan>, statement: &Statement<'_>)
+    ensures value {
+        AreAmong (loans_of lent.new) (loans_of lent.old)
+        × (is_loud (statement_of statement.now) ≡ true → AreHidden (loans_of lent.new))
+    }
+    ensures named { borrowers lent.new ≤ borrowers lent.old }
+{
+    if loans::is_loud(statement) {
+        loans::forget(lent, Lender::Memory);
+    }
+}
+
+pub(super) fn usage<'a>(
+    pass: &Lowering<'_>,
+    shared: &Shared,
+    statement: &Statement<'a>,
+) -> Option<Usage<'a>>
+    requires {
+        HasFrame pass.now shared.now
+        × Knows pass.now (named_by_leaf statement.now)
+        × (shared.now.is_generic ≡ false)
+    }
+    ensures value {
+        IfSome result λ usage.
+          (statement_of statement.now ≡ statement_for usage)
+          × IsUsage pass.now usage
+          × (is_direct statement.now ≡ true)
+          × ((is_gone : _) → AreGone pass.now is_gone → place_is_read is_gone usage ≡ true)
+    }
+    ensures named { IfSome result λ usage. named_by_usage usage ≤ named_by_leaf statement.now }
+{
+    match statement {
+        Statement::Assign(local, Rvalue::Load(from))
+            if is_lent(pass, *local) && closed::place(pass, shared, from) => {
+            Some(Usage::Load(*local, copy_of(from)))
+        }
+        Statement::Assign(local, Rvalue::Operand(Operand::Copy(source)))
+            if is_lent(pass, *source) => { Some(Usage::Copy(*local, *source)) }
+        Statement::Assign(local, Rvalue::Extract(Operand::Copy(source), variant, index))
+            if is_lent(pass, *source) => { Some(Usage::Extract(*local, *source, *variant, *index)) }
+        Statement::Store(to, Operand::Copy(source))
+            if is_lent(pass, *source) && closed::place(pass, shared, to) => {
+            Some(Usage::Store(copy_of(to), *source))
+        }
+        _ => None,
+    }
+}
+
+fn copy_of<'a>(place: &Place<'a>) -> Place<'a>
+    ensures { result ≡ place.now }
+{
+    Place {
+        pointer: place.pointer,
+        ty: place.ty,
+        projections: place.projections.clone(),
+    }
+}
+
+/// Whether the statement assigns such a local.
+pub(super) fn is_written(pass: &Lowering<'_>, statement: &Statement<'_>) -> bool
+    ensures { IsFalse result → WritesNoneLent pass.now (statement_of statement.now) }
+{
+    match statement {
+        Statement::Assign(local, _)
+        | Statement::Vector(local, _)
+        | Statement::Bulk(local, _, _)
+        | Statement::Call(local, _, _)
+        | Statement::ReadConstant(local, _, _, _)
+        | Statement::WithStorage(local, _, _) => is_special(pass, *local),
+        _ => false,
+    }
+}
+
+pub(super) fn lower<level l>(pass: &mut Lowering<'_>, lent: &mut Vec<Loan>, usage: Usage<'_>)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by_usage usage) × IsUsage pass.old usage }
+    ensures value {
+        UsesLent pass.old pass.new
+          (loans_of lent.old)
+          (loans_of lent.new)
+          (statement_for usage)
+    }
+    ensures exists { Stays pass.old pass.new }
+    ensures named {
+        borrowers lent.new ≤ max (borrowers lent.old) (named_by_usage usage)
+    }
+{
+    match usage {
+        Usage::Load(local, from) => {
+            let from = place::address(pass, from, true);
+            point(pass, lent, local, from);
+        }
+        Usage::Copy(local, source) => take(pass, lent, local, source, 0),
+        Usage::Extract(local, source, variant, index) => {
+            let shape = pass.shape_of(Operand::Copy(source));
+            match find_offset(pass.layouts, shape, variant, index as u64) {
+                Some(offset) => take(pass, lent, local, source, offset),
+                None => pass.out.declined = Some(Declined::IllTyped),
+            }
+        }
+        Usage::Store(to, source) => {
+            let to = place::address(pass, to, true);
+            deliver(pass, lent, to, source);
+            loans::forget(lent, Lender::Memory);
+        }
+    }
+}
+
+fn point<level l>(pass: &mut Lowering<'_>, lent: &mut Vec<Loan>, local: Local, value: Addr)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × HasAddress pass.old.out value × Knows pass.old (suc local) }
+    ensures value {
+        is_lent_in (fixed pass.old) local ≡ true
+        → TakesThere pass.old pass.new
+            (loans_of lent.old)
+            (loans_of lent.new)
+            local value
+    }
+    ensures exists { Stays pass.old pass.new }
+    ensures named { borrowers lent.new ≤ max (borrowers lent.old) (suc local) }
+{
+    copy::move_address(&mut pass.out, Reg { id: local }, value);
+    loans::lend(lent, loan_of(local));
+}
+
+/// Where the value is.
+fn start<level l>(pass: &mut Lowering<'_>, lent: &[Loan], local: Local) -> Addr
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (suc local) }
+    ensures value { FindsLent pass.old pass.new (loans_of lent.now) local result }
+    ensures based { is_based result ≡ true }
+    ensures exists { Stays pass.old pass.new × HasAddress pass.new.out result }
+{
+    if let Some(loan) = loans::find(lent, local)
+        && is_of_memory(pass, loan)
+    {
+        return address::at(&mut pass.out, word(Reg { id: local }));
+    }
+    address::nowhere(&mut pass.out, Declined::Borrow)
+}
+
+fn take<level l>(
+    pass: &mut Lowering<'_>,
+    lent: &mut Vec<Loan>,
+    local: Local,
+    source: Local,
+    offset: u64,
+)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (suc local) × Knows pass.old (suc source) }
+    ensures value {
+        TakesPart pass.old pass.new
+          (loans_of lent.old)
+          (loans_of lent.new)
+          local source offset
+    }
+    ensures exists { Stays pass.old pass.new }
+    ensures named { borrowers lent.new ≤ max (borrowers lent.old) (suc local) }
+{
+    let whole = start(pass, lent, source);
+    let from = address::advance(&mut pass.out, whole, offset);
+    if is_lent(pass, local) {
+        point(pass, lent, local, from);
+    } else {
+        access::load_any(pass, local, from);
+    }
+}
+
+/// The bytes may lie where they go.
+fn deliver<level l>(pass: &mut Lowering<'_>, lent: &[Loan], to: Addr, source: Local)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × HasAddress pass.old.out to × Knows pass.old (suc source) }
+    ensures value {
+        is_based to ≡ true
+        → is_lent_in (fixed pass.old) source ≡ true
+        → DeliversLent pass.old pass.new (loans_of lent.now) to source
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let from = start(pass, lent, source);
+    let there = Value::new(Source::Memory(from), pass.home(source).size);
+    value::write(&mut pass.out, to, there);
+}
+
+/// The fields, if one is lent and the code can read the others.
+pub(super) fn built<'a>(
+    pass: &Lowering<'_>,
+    shared: &Shared,
+    rvalue: &Rvalue<'a>,
+    to: &Place<'_>,
+) -> Option<Built<'a>>
+    requires {
+        HasFrame pass.now shared.now
+        × Knows pass.now (named_by_rvalue rvalue.now)
+        × Knows pass.now (named_by_place to.now)
+        × (shared.now.is_generic ≡ false)
+    }
+    ensures value { IfSome result (CanBuild pass.now (rvalue_of rvalue.now) (place_of to.now)) }
+    ensures named {
+        IfSome result
+          λ built. Knows pass.now (suc built.lent) × Knows pass.now (greatest named_by built.fields)
+    }
+{
+    let Rvalue::Construct(_, variant, fields) = rvalue else {
+        return None;
+    };
+    let (index, lent) = find_lent(pass, fields.clone())?;
+    if are_closed_but(pass, shared, fields.clone(), index) && closed::place(pass, shared, to) {
+        Some(Built {
+            variant: *variant,
+            fields: fields.clone(),
+            index,
+            lent,
+        })
+    } else {
+        None
+    }
+}
+
+fn find_lent(pass: &Lowering<'_>, mut fields: List<'_, Operand>) -> Option<(u64, Local)>
+    ensures {
+        IfSome result λ found.
+          (get_elem__ fields found.0 ≡ some (Operand.Copy found.1))
+          × (is_lent_in (fixed pass.now) found.1 ≡ true)
+          × (suc found.1 ≤ greatest named_by fields)
+    }
+{
+    for index in 0..fields.len() as u64 {
+        let field = fields.next()?;
+        if let Operand::Copy(local) = field
+            && is_lent(pass, local)
+        {
+            return Some((index, local));
+        }
+    }
+    None
+}
+
+fn are_closed_but(
+    pass: &Lowering<'_>,
+    shared: &Shared,
+    mut fields: List<'_, Operand>,
+    lent: u64,
+) -> bool
+    requires {
+        HasFrame pass.now shared.now
+        × Knows pass.now (greatest named_by fields)
+        × (shared.now.is_generic ≡ false)
+    }
+    ensures { IsTrue result → AreReadFrom pass.now lent 0 fields }
+{
+    for index in 0..fields.len() as u64 {
+        let Some(field) = fields.next() else {
+            return false;
+        };
+        if index != lent && !closed::operand(pass, shared, field) {
+            return false;
+        }
+    }
+    match fields.next() {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// The lent field goes first, since it may lie where another goes.
+pub(super) fn build<level l>(
+    pass: &mut Lowering<'_>,
+    lent: &mut Vec<Loan>,
+    local: Local,
+    built: Built<'_>,
+    to: Place<'_>,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (suc built.lent)
+        × Knows pass.old (greatest named_by built.fields)
+        × Knows pass.old (named_by_place to)
+    }
+    requires built { IsBuilt pass.old built }
+    ensures value {
+        BuildsLent pass.old pass.new
+          (loans_of lent.old)
+          (loans_of lent.new)
+          local built.variant built.index
+          (map operand_of built.fields)
+          (place_of to)
+    }
+    ensures exists { Stays pass.old pass.new }
+    ensures named { borrowers lent.new ≤ borrowers lent.old }
+{
+    let shape = pair::shape_for(pass.layouts, pass.local_type(local));
+    let Some(offset) = untagged_offset(pass.layouts, shape, built.variant, built.index) else {
+        return pass.out.declined = Some(Declined::Borrow);
+    };
+
+    let whole = place::address(pass, to, true);
+    let first = address::advance(&mut pass.out, whole, offset);
+    deliver(pass, lent, first, built.lent);
+    write_others(pass, shape, built.variant, whole, built.fields, built.index);
+    loans::forget(lent, Lender::Memory);
+}
+
+/// Only if no tag goes with the fields.
+fn untagged_offset(layouts: &Layouts<'_>, shape: ShapeId, variant: u32, index: u64) -> Option<u64>
+    requires { IsCurrent layouts.now shape }
+    ensures {
+        IfSome result λ offset.
+          (offset_of layouts.now shape variant index ≡ some offset)
+          × HasNoTag layouts.now shape variant
+    }
+{
+    if !has_fields(layouts, shape, variant, 0)
+        || layouts.known_shape(shape).tag_of_variant(variant).is_some()
+    {
+        return None;
+    }
+    find_offset(layouts, shape, variant, index)
+}
+
+fn write_others<level l>(
+    pass: &mut Lowering<'_>,
+    shape: ShapeId,
+    variant: u32,
+    whole: Addr,
+    mut fields: List<'_, Operand>,
+    lent: u64,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × IsCurrent pass.old.layouts.now shape
+        × HasAddress pass.old.out whole
+        × Knows pass.old (greatest named_by fields)
+    }
+    requires sized { AreSizedFrom pass.old.layouts.now lent 0 fields }
+    ensures value {
+        FillsIn pass.old pass.new shape variant whole
+          (map operand_of fields)
+          λ index. ¬ (index ≡ lent)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    for index in 0..fields.len() as u64 {
+        let Some(field) = fields.next() else {
+            unreachable!()
+        };
+        if index != lent {
+            write_closed(pass, shape, variant, whole, index, field);
+        }
+    }
+}
+
+fn write_closed<level l>(
+    pass: &mut Lowering<'_>,
+    shape: ShapeId,
+    variant: u32,
+    whole: Addr,
+    index: u64,
+    field: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × IsCurrent pass.old.layouts.now shape
+        × HasAddress pass.old.out whole
+        × Knows pass.old (named_by field)
+        × IsSized pass.old field
+    }
+    ensures value {
+        (sources : _)
+        → get_elem__ sources index ≡ some (operand_of field)
+        → FillsIn pass.old pass.new shape variant whole sources λ chosen. chosen ≡ index
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(offset) = find_offset(pass.layouts, shape, variant, index) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    let to = address::advance(&mut pass.out, whole, offset);
+    let value = pass.value(field);
+    value::write(&mut pass.out, to, value);
+}

@@ -1,0 +1,789 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds words that neighboring lines work on side by side, and gives each two of them the halves
+//! of one vector register. The function is in SSA form. This ends superword vectorization.
+
+mod across;
+mod blocks;
+mod copied;
+mod fills;
+mod joints;
+pub mod kinds;
+mod lined;
+mod merged;
+pub mod moves;
+mod params;
+mod phis;
+mod spread;
+mod straddles;
+mod taken;
+mod write;
+
+ghost { from Rattle.equation_func.specs.Views use StateOk };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Shape use Within as Within_ };
+ghost { from Rattle.mid.specs.TheConstants use REGS };
+ghost { from Rattle.mid_flow.specs.Sets use LiveSized };
+ghost { from Rattle.mid_func.specs.Filled use Room as Room_ };
+ghost { from Rattle.simplify.specs.Kept use Good };
+ghost { from Rattle.simplify.specs.View use Analyzed };
+
+use crate::analyses::Analyses;
+use crate::edit;
+use crate::edit::Written;
+use crate::ssa::roles::{PHIS, Roles};
+use crate::steps::keep::Renamed;
+use copied::Place;
+use equation_func::Tables as Equations;
+use ids::Label;
+use joints::{Joint, joint_of, make_one_word};
+use kinds::{is_float, packs};
+use machine::Width;
+use merged::Flow;
+use mid::{Addr, Base, Func, INSTS, Index, Inst, LaneOp, LaneSet, Operand, REGS, Reg};
+use mid_flow::loops::Loops;
+use mid_func::regs::Regs;
+use mid_func::{lanes, operand, regs};
+
+/// Where a register's word goes. `low` is the new register of the low half, and the next is that of
+/// the high half.
+#[derive(Clone, Copy)]
+pub enum Seat {
+    Own,
+    Low { low: Reg },
+    High { low: Reg },
+    /// It keeps its register, and is copied to both halves.
+    Both { low: Reg },
+}
+
+/// How a register is written.
+#[derive(Clone, Copy)]
+pub enum Source {
+    /// By no one row, as a phi register is.
+    Other,
+    Row { row: u32, block: Label },
+    /// By the move from a phi register.
+    Phi { phi: Reg, block: Label },
+    /// By the caller.
+    Param,
+}
+
+/// What is known of a register.
+#[derive(Clone, Copy)]
+pub struct Word {
+    pub seat: Seat,
+    pub source: Source,
+    /// A line that takes no half of a register reads it.
+    pub is_plain: bool,
+    /// The most loops round a line that writes it.
+    pub depth: u8,
+    /// The loops round the deepest line that could take a copy.
+    pub copied_at: Option<u8>,
+    /// A line on lanes that the machine has, a move or a store reads it.
+    pub is_lanes: bool,
+    /// A store reads it, or a move to a general register.
+    pub leaves_lanes: bool,
+    /// It is the low half of a new pair, and no word sits in it.
+    pub is_idle: bool,
+    /// How many stores read it, up to 255.
+    pub stores: u8,
+    /// The register that the first pair of stores puts above it, and how many do.
+    pub above: Option<u32>,
+    pub pairs: u8,
+    /// The loops round the deepest call that takes it.
+    pub lent_at: Option<u8>,
+    /// How many moves and narrow stores read it, up to 255.
+    pub mixes: u8,
+    pub flow: Flow,
+}
+
+const UNSEEN: Word = Word {
+    seat: Seat::Own,
+    source: Source::Other,
+    is_plain: false,
+    depth: 0,
+    copied_at: None,
+    is_lanes: false,
+    leaves_lanes: false,
+    is_idle: false,
+    stores: 0,
+    above: None,
+    pairs: 0,
+    lent_at: None,
+    mixes: 0,
+    flow: merged::STILL,
+};
+
+/// Whether there is such a line in this many loops or more.
+fn reaches(deepest: Option<u8>, depth: u8) -> bool {
+    match deepest {
+        Some(most) => most >= depth,
+        None => false,
+    }
+}
+
+#[derive(Drop)]
+pub struct Tables {
+    pub words: [Word; REGS],
+    /// Phi registers have got seats, so their inputs want seats too.
+    pub has_new_phis: bool,
+    pub built: [Built; MAX_BUILT],
+    pub nbuilt: usize,
+    /// The next new register, which is even.
+    pub next: u32,
+    /// Some line works on lanes, or stores a word that a move brought to a vector register.
+    pub any: bool,
+    /// Nothing works on lanes, so only the words that are copied get seats.
+    pub copies_only: bool,
+    pub scans: u32,
+    /// Runs of stores of one number.
+    pub fills: fills::Fills,
+}
+
+/// Two words that keep their registers, and are copied to the halves of `low` once the later,
+/// `last`, is written.
+#[derive(Clone, Copy)]
+pub struct Built {
+    pub words: Wanted,
+    pub low: Reg,
+    pub last: Reg,
+    pub numbers: moves::Numbers,
+}
+
+/// The table is read at every line that writes a register, so it is small.
+const MAX_BUILT: usize = 64;
+
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    pub low: Reg,
+    pub high: Reg,
+}
+
+fn line(f: &Func, row: u32) -> Inst {
+    if (row as usize) < INSTS && (row as usize) < f.ninsts {
+        f.insts[row as usize]
+    } else {
+        Inst::Nop
+    }
+}
+
+fn is_phi(roles: &Roles, r: Reg) -> bool {
+    (r.id as usize) < REGS && roles.is_phi(r)
+}
+
+/// The first row from `from` on that is not a `Nop`, or the end.
+fn next_line(f: &Func, from: u32, end: u32) -> u32
+    ensures { (result ≤ end) × (from ≤ end → from ≤ result) }
+{
+    for row in from..end {
+        match line(f, row) {
+            Inst::Nop => {}
+            _ => return row,
+        }
+    }
+    end
+}
+
+impl Tables {
+    fn word(&self, r: Reg) -> Word {
+        if (r.id as usize) < REGS {
+            self.words[r.id as usize]
+        } else {
+            UNSEEN
+        }
+    }
+
+    fn seat(&self, r: Reg) -> Seat {
+        self.word(r).seat
+    }
+
+    fn set_seat(&mut self, r: Reg, seat: Seat) {
+        if (r.id as usize) < REGS {
+            self.words[r.id as usize].seat = seat;
+        }
+    }
+
+    fn set_source(&mut self, r: Reg, source: Source) {
+        if (r.id as usize) < REGS {
+            self.words[r.id as usize].source = source;
+        }
+    }
+
+    fn set_plain(&mut self, r: Reg) {
+        if (r.id as usize) < REGS {
+            self.words[r.id as usize].is_plain = true;
+        }
+    }
+
+    fn note_stored(&mut self, a: Operand) {
+        if let Operand::Reg { reg } = a {
+            if (reg.id as usize) < REGS && self.words[reg.id as usize].stores < 255 {
+                self.words[reg.id as usize].stores += 1;
+            }
+        }
+    }
+
+    fn set_mixed(&mut self, a: Operand) {
+        if let Operand::Reg { reg } = a {
+            if (reg.id as usize) < REGS {
+                let word = &mut self.words[reg.id as usize];
+                word.mixes = word.mixes.saturating_add(1);
+            }
+        }
+    }
+
+    fn set_leaving(&mut self, a: Operand) {
+        if let Operand::Reg { reg } = a {
+            if (reg.id as usize) < REGS {
+                self.words[reg.id as usize].leaves_lanes = true;
+            }
+        }
+    }
+
+    fn note_plain(&mut self, list: &Regs)
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            self.set_plain(list.regs[k]);
+        }
+    }
+
+    fn note_address(&mut self, addr: Addr) {
+        if let Base::Reg { reg } = addr.base {
+            self.set_plain(reg);
+        }
+        if let Index::Scaled { reg, .. } = addr.index {
+            self.set_plain(reg);
+        }
+    }
+
+    fn note_lanes(&mut self, a: Operand) {
+        if let Operand::Reg { reg } = a {
+            if (reg.id as usize) < REGS {
+                self.words[reg.id as usize].is_lanes = true;
+            }
+        }
+    }
+
+    /// Whether a move brought the word to a vector register.
+    fn is_moved(&self, f: &Func, a: Operand) -> bool {
+        if let Operand::Reg { reg } = a {
+            if let Source::Row { row, .. } = self.word(reg).source {
+                if let Inst::Move { .. } = line(f, row) {
+                    return is_float(f, reg);
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns whether what the line reads may be halves of registers.
+    fn note_line(
+        &mut self,
+        f: &Func,
+        roles: &Roles,
+        set: &LaneSet,
+        block: Label,
+        row: u32,
+    ) -> bool {
+        match line(f, row) {
+            Inst::Lanes {
+                op,
+                w,
+                dst,
+                lhs,
+                rhs,
+            } if lanes::has(set, op, w) => {
+                self.set_source(dst, Source::Row { row, block });
+                self.note_lanes(lhs);
+                self.note_lanes(rhs);
+                self.any = true;
+            }
+            Inst::Move { dst, src } => {
+                let source = match src {
+                    _ if is_phi(roles, dst) => Source::Other,
+                    Operand::Reg { reg } if is_phi(roles, reg) => Source::Phi { phi: reg, block },
+                    _ => Source::Row { row, block },
+                };
+                self.set_source(dst, source);
+                if is_phi(roles, dst) {
+                    self.note_input(dst, src);
+                }
+                self.note_lanes(src);
+                self.set_mixed(src);
+                if !is_float(f, dst) {
+                    self.set_leaving(src);
+                }
+            }
+            Inst::Store { w, addr, src } => {
+                self.set_leaving(src);
+                self.note_address(addr);
+                self.note_lanes(src);
+                self.any |= w == Width::W64 && self.is_moved(f, src);
+                self.note_stored(src);
+                if w != Width::W64 {
+                    self.set_mixed(src);
+                }
+            }
+            Inst::Lanes { dst, .. } => {
+                self.set_plain(dst);
+                return false;
+            }
+            Inst::Load { dst, .. } => {
+                self.set_source(dst, Source::Row { row, block });
+                return false;
+            }
+            Inst::FloatBin { dst, .. } => {
+                self.set_source(dst, Source::Row { row, block });
+                return false;
+            }
+            Inst::Block { dst, a, b, c, .. } => {
+                self.set_source(dst, Source::Row { row, block });
+                self.note_both(a);
+                self.note_both(b);
+                self.note_both(c);
+                self.any = true;
+            }
+            other => return self.note_taken(f, other),
+        }
+        true
+    }
+
+    fn note_copied(&mut self, list: &Regs, depth: u8)
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            let id = list.regs[k].id as usize;
+            if id < REGS && !reaches(self.words[id].copied_at, depth) {
+                self.words[id].copied_at = Some(depth);
+            }
+        }
+    }
+
+    fn note_write(&mut self, inst: &Inst, depth: u8) {
+        self.note_computed(inst);
+        if let Written::One { dst } = edit::written_by(inst) {
+            let id = dst.id as usize;
+            if id < REGS && self.words[id].depth < depth {
+                self.words[id].depth = depth;
+            }
+        }
+    }
+
+    fn survey_block(
+        &mut self,
+        f: &Func,
+        roles: &Roles,
+        set: &LaneSet,
+        b: Label,
+        depth: u8,
+        list: &mut Regs,
+    )
+        requires { Good f.now × (b.id < f.now.nblocks) × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        let insts = f.blocks[b.id as usize].insts;
+        for row in insts.first..insts.first + insts.len {
+            self.note_write(&f.insts[row as usize], depth);
+            self.any |= fills::fills_four(f, insts, row);
+            if !self.note_line(f, roles, set, b, row) {
+                regs::reads(f, &f.insts[row as usize], list);
+                // A float line may take a copy of a word, and any other reader keeps it in its
+                // place.
+                if let Inst::FloatBin { .. } = f.insts[row as usize] {
+                    self.note_copied(list, depth);
+                } else {
+                    self.note_plain(list);
+                }
+                if let Inst::Call { .. } = line(f, row) {
+                    self.fills.calls_in_loop |= depth > 0;
+                    self.note_lent(list, depth);
+                }
+            }
+        }
+        // So may a terminator that reads floats.
+        regs::term_reads(f, &f.blocks[b.id as usize].term, list);
+        if list.len > 0 && is_float(f, list.regs[0]) {
+            self.note_copied(list, depth);
+        } else {
+            self.note_plain(list);
+        }
+    }
+
+    fn survey(&mut self, f: &Func, loops: &Loops, roles: &Roles, set: &LaneSet, list: &mut Regs)
+        requires { Good f.now × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        for r in 0..f.nregs {
+            self.words[r] = UNSEEN;
+        }
+        self.note_params(f);
+        self.any = false;
+        self.scans = 0;
+        self.fills.calls_in_loop = false;
+        for b in 0..f.nblocks {
+            let block = Label { id: b as u32 };
+            self.survey_block(f, roles, set, block, loops.depth[b], list);
+            self.note_pairs(f, f.blocks[b].insts);
+        }
+        self.copies_only = !self.any;
+        for b in 0..f.nblocks {
+            self.any = self.any || self.has_copy(f, f.blocks[b].insts);
+            self.any = self.any || self.has_merge(f, roles, f.blocks[b].insts);
+            self.note_spread(f, f.blocks[b].insts, loops.depth[b]);
+        }
+    }
+
+    /// Two phis that join take two pairs, so four registers must be left.
+    fn has_room(&self) -> bool {
+        (self.next as usize) < REGS - 4
+    }
+
+    fn is_free(&self, f: &Func, r: Reg) -> bool {
+        let Seat::Own = self.seat(r) else {
+            return false;
+        };
+        is_float(f, r) && self.has_room()
+    }
+
+    /// Whether the register may give up its own place for a half. A word that a plain line reads
+    /// stays, unless all such lines lie outside a loop that writes it: each then takes a copy,
+    /// which costs less than the loop saves.
+    fn may_move(&self, f: &Func, r: Reg) -> bool {
+        let word = self.word(r);
+        self.is_free(f, r) && !word.is_plain && !reaches(word.copied_at, word.depth)
+    }
+
+    /// The same, of what the operation gives. One on floats has paid for the copies, as
+    /// `sink::packs` counts them.
+    fn may_take(&self, f: &Func, op: LaneOp, r: Reg) -> bool {
+        self.may_move(f, r)
+            || (matches!(op, LaneOp::Float { .. }) && self.is_free(f, r) && !self.word(r).is_plain)
+    }
+
+    /// Whether only lines on lanes and moves to vector registers read the word.
+    fn only_enters(&self, r: Reg) -> bool {
+        let word = self.word(r);
+        let Seat::Own = word.seat else {
+            return false;
+        };
+        self.has_room() && !word.is_plain && !word.leaves_lanes && word.copied_at.is_none()
+    }
+
+    fn new_pair(&mut self) -> Reg {
+        let low = Reg { id: self.next };
+        if (self.next as usize) < REGS {
+            self.words[self.next as usize].is_idle = false;
+            self.next += 2;
+        }
+        low
+    }
+
+    fn join(&mut self, a: Reg, b: Reg) {
+        let low = self.new_pair();
+        self.set_seat(a, Seat::Low { low });
+        self.set_seat(b, Seat::High { low });
+    }
+
+    fn seat_alone(&mut self, r: Reg) {
+        let low = self.new_pair();
+        self.set_seat(r, Seat::High { low });
+        if (low.id as usize) < REGS {
+            self.words[low.id as usize].is_idle = true;
+        }
+    }
+
+    fn is_high(&self, a: Operand) -> bool {
+        if let Operand::Reg { reg } = a {
+            if let Seat::High { .. } = self.seat(reg) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn are_mates(&self, a: Reg, b: Reg) -> bool {
+        if let Seat::Low { low } = self.seat(a) {
+            if let Seat::High { low: other } = self.seat(b) {
+                return low.id == other.id;
+            }
+        }
+        false
+    }
+
+    /// Whether the word is in its own register.
+    fn stays(&self, r: Reg) -> bool {
+        match self.seat(r) {
+            Seat::Own | Seat::Both { .. } => true,
+            Seat::Low { .. } | Seat::High { .. } => false,
+        }
+    }
+
+    fn push_built(&mut self, built: Built) {
+        if self.nbuilt < MAX_BUILT {
+            self.built[self.nbuilt] = built;
+            self.nbuilt += 1;
+        }
+    }
+
+    /// How many pairs the new registers fill, counting those below the first new one.
+    fn pairs_end(&self) -> u32
+        ensures { result ≤ REGS / 2 }
+    {
+        if (self.next as usize) < REGS {
+            self.next / 2
+        } else {
+            (REGS / 2) as u32
+        }
+    }
+
+    fn built_len(&self) -> usize
+        ensures { result ≤ 64 }
+    {
+        if self.nbuilt < MAX_BUILT {
+            self.nbuilt
+        } else {
+            MAX_BUILT
+        }
+    }
+
+    fn built_of(&self, x: Reg, y: Reg) -> Option<Reg> {
+        for k in 0..self.built_len() {
+            let words = self.built[k].words;
+            if words.low.id == x.id && words.high.id == y.id {
+                return Some(self.built[k].low);
+            }
+        }
+        None
+    }
+
+    /// Plans a copy to a new pair of two words that stay in their registers, sit in like halves of
+    /// two or the other way round in one, where both are written in one block.
+    fn build(&mut self, f: &Func, x: Reg, y: Reg) {
+        if let (Source::Param, Source::Param) = (self.word(x).source, self.word(y).source) {
+            return self.build_params(f, x, y);
+        }
+        let Source::Row { row, block } = self.word(x).source else {
+            return;
+        };
+        let Source::Row {
+            row: other,
+            block: same,
+        } = self.word(y).source
+        else {
+            return;
+        };
+        let has_room = self.nbuilt < MAX_BUILT && self.has_room();
+        let sit = self.are_across(x, y) || self.are_mates(y, x);
+        let stay = (self.stays(x) && self.stays(y) || sit) && is_float(f, x) && is_float(f, y);
+        if let None = self.built_of(x, y) {
+            if has_room && stay && block.id == same.id {
+                let built = Built {
+                    words: Wanted { low: x, high: y },
+                    low: self.new_pair(),
+                    last: self.pair_end(f, row.max(other), if row < other { y } else { x }),
+                    numbers: moves::numbers(line(f, row), line(f, other)),
+                };
+                self.push_built(built);
+                self.set_plain(x);
+                self.set_plain(y);
+            }
+        }
+    }
+
+    /// Whether the two words are, or may yet be, in one register.
+    fn may_meet(&self, a: Operand, b: Operand) -> bool {
+        if let Operand::Reg { reg: x } = a {
+            if let Operand::Reg { reg: y } = b {
+                let free = self.stays(x) && self.stays(y);
+                let are_mates = self.are_mates(x, y) || self.are_mates(y, x);
+                return x.id == y.id || free || are_mates || self.are_across(x, y);
+            }
+        }
+        true
+    }
+
+    /// The two words are read together.
+    fn want(&mut self, f: &Func, a: Operand, b: Operand) {
+        let Operand::Reg { reg: x } = a else {
+            return;
+        };
+        let Operand::Reg { reg: y } = b else {
+            return;
+        };
+        if x.id == y.id {
+            if self.is_free(f, x) {
+                let low = self.new_pair();
+                self.set_seat(x, Seat::Both { low });
+            }
+            return;
+        }
+        if self.may_move(f, x) && self.may_move(f, y) {
+            self.seat_phis(f, x, y);
+        }
+        self.build(f, x, y);
+    }
+
+    /// A line may read the two words of one register.
+    fn want_sides(&mut self, f: &Func, inst: Inst) {
+        if let Inst::Lanes { op, lhs, rhs, .. } = inst {
+            if packs(op) && !operand::same(lhs, rhs) {
+                self.want(f, lhs, rhs);
+            }
+        }
+    }
+
+    fn pair_loads(
+        &mut self,
+        f: &Func,
+        loops: &Loops,
+        roles: &Roles,
+        at: Place,
+        first: Inst,
+        second: Inst,
+    ) -> bool
+        requires { Good f.now × Within_ at.rows f.now.ninsts }
+    {
+        let Inst::Load { dst, addr, .. } = first else {
+            return false;
+        };
+        let Inst::Load { dst: high, .. } = second else {
+            return false;
+        };
+        let used = self.word(dst).is_lanes && self.word(high).is_lanes;
+        let moves = used && !self.copies_only && self.may_move(f, dst) && self.may_move(f, high);
+        let enter = used && !self.copies_only && self.only_enters(dst) && self.only_enters(high);
+        let is_used = (moves || enter) && !self.may_wait(f, loops, at, addr, dst);
+        if is_used || (self.has_room() && self.suit_copy(f, loops, at, addr, dst, high)) {
+            self.join(dst, high);
+            return true;
+        }
+        self.seat_merged(roles, dst, high)
+    }
+
+    fn pair_lines(
+        &mut self,
+        f: &Func,
+        loops: &Loops,
+        roles: &Roles,
+        at: Place,
+        first: Inst,
+        second: Inst,
+    ) -> bool
+        requires { Good f.now × Within_ at.rows f.now.ninsts }
+    {
+        let how = joint_of(first, second);
+        match how {
+            Joint::Apart => self.pair_moves(f, first, second),
+            Joint::Loads => self.pair_loads(f, loops, roles, at, first, second),
+            Joint::Blocks => self.pair_blocks(f, first, second),
+            Joint::Stores => {
+                if let Inst::Store { src, .. } = first {
+                    if let Inst::Store { src: high, .. } = second {
+                        if !self.copies_only || self.is_high(src) {
+                            self.want(f, src, high);
+                        }
+                        return self.may_meet(src, high);
+                    }
+                }
+                false
+            }
+            _ => self.pair_lanes(f, how, first, second),
+        }
+    }
+
+    fn pair_rows(
+        &mut self,
+        f: &Func,
+        loops: &Loops,
+        roles: &Roles,
+        at: Place,
+        row: u32,
+        next: u32,
+    ) -> bool
+        requires { Good f.now × Within_ at.rows f.now.ninsts }
+    {
+        let (first, second) = (line(f, row), line(f, next));
+        self.want_kept(f, at, row);
+        let end = at.rows.first + at.rows.len;
+        let after = next_line(f, next.saturating_add(1), end);
+        let third = if after < end {
+            line(f, after)
+        } else {
+            Inst::Nop
+        };
+        !make_one_word(first, second, third) && self.pair_lines(f, loops, roles, at, first, second)
+    }
+
+    fn search_block(&mut self, f: &Func, loops: &Loops, roles: &Roles, at: Place)
+        requires { Good f.now × Within_ at.rows f.now.ninsts }
+    {
+        let insts = at.rows;
+        let end = insts.first + insts.len;
+        let mut row = next_line(f, insts.first, end);
+        while row < end {
+            let next = next_line(f, row + 1, end);
+            if next < end && self.pair_rows(f, loops, roles, at, row, next) {
+                row = next_line(f, next + 1, end);
+            } else {
+                self.want_sides(f, line(f, row));
+                row = next;
+            }
+        }
+    }
+}
+
+/// Writes `f` to `out` with the words paired, and proposes the equations between the two.
+pub fn pair(
+    f: &Func,
+    out: &mut Func,
+    a: &mut Analyses,
+    roles: &Roles,
+    set: &LaneSet,
+    t: &mut Tables,
+    eq: &mut Equations,
+) -> Renamed
+    requires {
+        Good f.now
+        × Sized out.old
+        × LiveSized a.old.live
+        × StateOk eq.old.state
+        × Analyzed a.old f.now
+    }
+    ensures { Sized out.new × StateOk eq.new.state × LiveSized a.new.live × Analyzed a.new f.now }
+{
+    let mut list = Regs::new();
+    t.survey(f, &a.loops, roles, set, &mut list);
+    t.next = (f.nregs + f.nregs % 2) as u32;
+    if !t.find_fills(f) && !t.any {
+        return Renamed::Nothing;
+    }
+    t.has_new_phis = false;
+    t.nbuilt = 0;
+    t.scans = 0;
+    t.note_flows(f, a, roles);
+    for i in 0..a.graph.norder {
+        let b = a.graph.order[i].id as usize;
+        let (rows, depth) = (f.blocks[b].insts, a.loops.depth[b]);
+        t.search_block(f, &a.loops, roles, Place { rows, depth });
+        t.seat_crossings(f, &a.loops, roles, Place { rows, depth });
+    }
+    // Each round but the last seats two more phis.
+    for counter in 0..PHIS {
+        if !t.has_new_phis {
+            break;
+        }
+        t.has_new_phis = false;
+        t.want_inputs(f, roles);
+    }
+    a.live.note_uses(&a.graph, f);
+    check_rename::begin(eq, f.nblocks);
+    write::propose_kept(t, &mut a.live, eq);
+    a.live.settle_entries(&a.graph, f);
+    if a.live.entries.full {
+        return Renamed::NoRoom;
+    }
+    write::function(f, out, a, t, eq, &mut list);
+    Renamed::All
+}

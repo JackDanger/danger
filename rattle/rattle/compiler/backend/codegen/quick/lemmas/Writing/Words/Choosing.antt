@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moves that keep the flags, and the choice between two words.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Calculated use
+    CanWeigh, IsHeld, IsTestOf, MayFollow, Replaces, TakesFlag, left_place, right_place
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, ComputesWith, From, Has, Reaches, Spares, Symbols, operand_for, scratch, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use instruction, mem_of, rm_of
+from Rattle.flat.specs.Internal.Writing.Moving use FetchesQuietly, OffersQuietly, offered
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use
+    IsWordOperand, SetsQuietly, finds_word, moves_if, moves_quietly, takes_address_quietly,
+    takes_constant_quietly
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    IsApart, reaches_less, reaches_now, reaches_then, register_fits, spares_less, spares_now,
+    spares_then, still_readable, word_kept, word_register
+from Rattle.flat.specs.Lemmas.Writing.Lines.Sides use IsWordPlace, word_is_offered
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use after, has_number, has_word
+from Rattle.flat.specs.Lemmas.Writing.Words.Offered use held_is_apart
+from Rattle.flat.specs.Lemmas.Writing.Words.Weighing use flags_decide
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Lemmas.Equations use pick_result
+from Rattle.flat_ir.specs.Meaning use left_number, number, picks, right_number
+from Rattle.flat_ir.specs.Operators use is_width, widened, width_of, words_test
+from Rattle.flat_ir.specs.Program use Program, is_valid
+from Rattle.flat_ir.types use Kind, Op as Flat-Op
+from Rattle.flat_machine.specs.Internal.Selected use condition_of, register
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Ops use compare
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Op-Type as Op
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Widths use bits, of_bool, w64, w8
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (to : ℕ) where
+  is_fetched :
+      {place : Symbols} {lines : List Line} {core : Core} {word : ℕ} (from : Place) (fits : _)
+      → Reaches place lines core (SetsQuietly place core fits to word)
+      → word ≡ word_at core from
+      → Reaches place lines core λ new.
+        Spares [ to ] core new
+        × (register_word new to ≡ word_at core from)
+        × (new.flags ≡ core.flags)
+  is_fetched _ _ ran same =
+      reaches_less ran λ _ (sets, flags). (sets.spares, sets.has ∙ same, flags)
+
+  pub stays_quietly : FetchesQuietly to (Place.Register to) []
+  stays_quietly _ _ _ fits _ = reaches_now (spares_now [ to ] fits, refl, refl)
+
+  mod _ (is_word : to < 16) where
+    pub gets_word : (from : Place)
+        → IsWordOperand from
+        → FetchesQuietly to from
+            [ instruction (Op.Mov Size.S64 (register to) (rm_of (operand_for from))) ]
+    gets_word from is_operand place core _ fits can =
+        is_fetched from fits
+          (moves_quietly place core fits to is_word _
+            (finds_word core w64 from omega fits is_operand can))
+          refl
+
+    pub gets_address : (offset : ℕ)
+        → offset < 2 ^ 32
+        → FetchesQuietly to
+            (Place.Frame offset)
+            [ instruction
+                (Op.Lea Size.S64 (register to) (mem_of (operand_for (Place.Slot offset)))) ]
+    gets_address offset small place core _ fits _ =
+        is_fetched (Place.Frame offset) fits (takes_address_quietly place core fits to is_word _)
+          (rw (mod-eq_of_lt small))
+
+    pub gets_constant : (word : ℕ)
+        → word < 2 ^ 64
+        → FetchesQuietly to (Place.Constant word) [ instruction (Op.Const (register to) word) ]
+    gets_constant word small place core _ fits _ =
+        is_fetched (Place.Constant word) fits
+          (takes_constant_quietly place core fits to is_word word) (mod-eq_of_lt small)
+
+pub is_offered :
+    (from : Place) (spare : ℕ) → offered from spare ≡ from → OffersQuietly from spare []
+is_offered _ spare same _ _ _ fits can =
+    rw same (reaches_now (spares_now [ spare ] fits, can, refl, refl))
+
+pub needs_register : (from : Place) (spare : ℕ)
+    → ((own : ℕ) → ¬ (from ≡ Place.Register own))
+    → ((slot : ℕ) → ¬ (from ≡ Place.Slot slot))
+    → IsHeld from × (offered from spare ≡ Place.Register spare)
+needs_register (Place.Register own) _ never _ = absurd (never own refl)
+needs_register (Place.Slot slot) _ _ never = absurd (never slot refl)
+needs_register _ _ _ _ = (tt, refl)
+
+pub offers_fetched : (from : Place) (spare : ℕ) (lines : List Line)
+    → offered from spare ≡ Place.Register spare
+    → FetchesQuietly spare from lines
+    → OffersQuietly from spare lines
+offers_fetched _ _ _ same fetches place core are_low fits can = rw same (
+    reaches_less (fetches place core are_low fits can)
+      λ _ (spares, has, flags). (spares, tt, has, flags))
+
+decides : (n : ℕ) → words_test 5 w8 n 0 ≡ some (not (eqb n 0))
+unfolding compare
+decides _ = ap some (grind_qf only)
+
+pub both_apart : (place : Place) → IsHeld place → IsApart [ 0, 11 ] place
+both_apart (Place.Register _) held = grind_qf only held
+both_apart (Place.Constant _) _ = tt
+both_apart _ _ = λ is. omega only is
+
+is_place : (place : Place) → IsHeld place → IsWordPlace place
+is_place (Place.Register _) held = held
+is_place _ _ = tt
+
+either : (Is : Place → Type 0) (test : Bool) (one other : Place)
+    → Is one
+    → Is other
+    → Is (cond test one other)
+either _ true _ _ is _ = is
+either _ false _ _ _ is = is
+
+pub can_weigh : (op : Flat-Op) (first second third : Place)
+    → (op.kind ≡ Kind.Select) × (is_valid op ≡ true)
+    → ¬ (op.x ≡ 0)
+    → IsHeld first × IsHeld second × IsHeld third
+    → CanWeigh (left_place op first second third) (right_place op first second third) op.width
+can_weigh op first second third (kind, valid) compares (a, b, c) =
+    let fields = rw kind at valid in
+    let form = λ (n : ℕ). eqb (op.x / 16) n in
+    let outer = λ (n : ℕ). either IsHeld (form n) first third a c in
+    (grind_qf only (fields, compares),
+      (either IsHeld (form 2) second (cond (form 4) first third) b (outer 4),
+        either IsHeld (form 1) (Place.Constant (widened op.d))
+          (cond (form 3) second (cond (form 5) first third)) tt
+          (either IsHeld (form 3) second (cond (form 5) first third) b (outer 5))),
+      λ byte.
+        let is : eqb (op.x / 16) 1 ≡ true = grind_qf only (fields, compares, byte) in
+        (widened op.d, rw is))
+
+small_number : (bytes n : ℕ) → is_width bytes ≡ true → n % 256 ^ bytes < 2 ^ bits (width_of bytes)
+small_number bytes _ sized =
+    let cases : (bytes ≡ 1) ⊎ (bytes ≡ 2) ⊎ (bytes ≡ 4) ⊎ (bytes ≡ 8) = grind_qf only sized in
+    elim cases [
+      | inl is ↦ rw is (omega only)
+      | inr (inl is) ↦ rw is (omega only)
+      | inr (inr (inl is)) ↦ rw is (omega only)
+      | inr (inr (inr is)) ↦ rw is (omega only)
+    ]
+
+mod _ (core : Core) (width : ℕ) where
+  abbrev Shows : Place → Option ℕ → Type 0
+  Shows place found =
+      CanRead core place × ((n : ℕ) → found ≡ some n → n ≡ word_at core place % 256 ^ width)
+
+  one_of : (test : Bool) {a b : Place} {x y : Option ℕ}
+      → Shows a x
+      → Shows b y
+      → Shows (cond test a b) (cond test x y)
+  one_of true is _ = is
+  one_of false _ is = is
+
+mod _ (program : Program) (op : Flat-Op) (first second third : Place) where
+  is_decided : (condition : ℕ) (lines : List Line)
+      → IsTestOf op first second third condition lines
+      → (answer : Bool)
+      → From program op first second
+          (λ placement now _ core.
+            Has program placement now core op.c third
+            × (picks program placement now op ≡ some answer))
+          (λ _ _ old new.
+            Spares [ 0, 11 ] old new × (holds (condition_of condition) new.flags ≡ some answer))
+          lines
+  is_decided _ _ (inl (by_flag, condition, weighs)) answer placement now place core are_low fits
+        (_, _, (has_c, found)) =
+      after (number program placement now 1 op.c) _ (rw by_flag at found) λ n is_n same.
+        let byte = has_number has_c 1 n (omega only) is_n in
+        reaches_less (weighs place core are_low fits (has_c.can_read, tt)) λ _ (spared, flags).
+          (spared,
+            rw (condition, flags, ← byte)
+              (flags_decide w8 n 0 (omega only byte) (omega only) 5 _ (decides n ∙ same)))
+  is_decided _ _ (inr (compares, condition, weighs)) answer placement now place core are_low fits
+        (has_a, has_b, (has_c, found)) =
+      let other : eqb op.x 0 ≡ false = grind_qf only compares in
+      after (only_if (is_width op.width) tt) _ (rw other at found) λ _ sized rest.
+        after (left_number program placement now op) _ rest λ x is_x more.
+          after (right_number program placement now op) _ more λ y is_y last.
+            let is_sized = (only_if_found _ tt sized).0 in
+            let short : op.width ≤ 8 = grind_qf only is_sized in
+            let at = number program placement now op.width in
+            let a : Shows core op.width first (at op.a) =
+              (has_a.can_read, λ (n : ℕ). has_number has_a op.width n short) in
+            let b : Shows core op.width second (at op.b) =
+              (has_b.can_read, λ (n : ℕ). has_number has_b op.width n short) in
+            let c : Shows core op.width third (at op.c) =
+              (has_c.can_read, λ (n : ℕ). has_number has_c op.width n short) in
+            let d : Shows core op.width (Place.Constant (widened op.d))
+                (some (widened op.d % 256 ^ op.width)) =
+              (tt, λ _ is. sym (some-injective _ _ is)) in
+            let form = λ (n : ℕ). eqb (op.x / 16) n in
+            let left = one_of core op.width (form 2) b (one_of core op.width (form 4) a c) in
+            let right =
+              one_of core op.width (form 1) d
+                (one_of core op.width (form 3) b (one_of core op.width (form 5) a c)) in
+            reaches_less (weighs place core are_low fits (left.0, right.0)) λ _ (spared, flags).
+              (spared,
+                rw (condition, flags)
+                  (flags_decide _ _ _ (small_number op.width _ is_sized)
+                    (small_number op.width _ is_sized) (op.x % 16) answer
+                    (sym (
+                        ap₂ (words_test (op.x % 16) (width_of op.width)) (left.1 x is_x)
+                          (right.1 y is_y))
+                      ∙ last)))
+
+  pub selects :
+      (to condition other : ℕ) (turn : Bool → Bool) (start last : Place)
+      (testing replacing : List Line)
+      → (op.kind ≡ Kind.Select) × (op.class ≡ 8) × (to < 16)
+      → IsHeld first × IsHeld second
+      → (cond (turn true) last start ≡ first) × (cond (turn false) last start ≡ second)
+      → ((core : Core)
+          → CanRead core first × CanRead core second
+          → CanRead core start × CanRead core last)
+      → ((flags : Flags) (answer : Bool)
+          → holds (condition_of condition) flags ≡ some answer
+          → holds (condition_of other) flags ≡ some (turn answer))
+      → IsTestOf op first second third condition testing
+      → Replaces other to start last replacing
+      → ComputesWith program op first second third to to (testing ++ replacing)
+  selects to condition _ turn _ _ testing _ (kind, class, small) (one, other) (if_so, if_not) both
+        turns weighs replaces =
+      (omega only small, refl,
+        λ symbol it placement now place core are_low fits (has_a, has_b, (has_c, found)).
+          after (picks program placement now op) _
+            (sym (pick_result program placement now symbol op kind) ∙ found)
+            λ answer is_answer found.
+              reaches_then
+                (is_decided condition testing weighs answer placement now place core are_low fits
+                  (has_a, has_b, (has_c, is_answer)))
+                λ tested (spared, knows).
+                  let kept = λ (from : Place) (held : IsHeld from).
+                    word_kept spared from (both_apart from held) in
+                  let reads = still_readable spared.0 λ is. omega only is in
+                  reaches_less
+                    (replaces (turn answer) place tested are_low spared.0.fits
+                      (both tested (reads first has_a.can_read, reads second has_b.can_read),
+                        turns tested.flags answer knows))
+                    λ new (spares, has). record {
+                      spares =
+                          spares_then (spares_less _ spared λ _ is. grind_qf only is) spares
+                            λ _ is. grind_qf only is;
+                      spells = rw has (
+                          by_test answer
+                            (λ set.
+                              rw (set, if_so, kept first one)
+                                (has_word has_a it (rw set at found)).0)
+                            λ unset.
+                              rw (unset, if_not, kept second other)
+                                (has_word has_b it (rw unset at found)).0);
+                      fits = rw class (register_fits new to spares.0.fits);
+                    })
+
+  pub takes_answer : (to condition other : ℕ) (turn : Bool → Bool) (testing taking : List Line)
+      → (op.kind ≡ Kind.Select) × (op.class ≡ 8) × (to < 16)
+      → (first ≡ Place.Constant (of_bool (turn true)))
+        × (second ≡ Place.Constant (of_bool (turn false)))
+      → ((flags : Flags) (answer : Bool)
+          → holds (condition_of condition) flags ≡ some answer
+          → holds (condition_of other) flags ≡ some (turn answer))
+      → IsTestOf op first second third condition testing
+      → TakesFlag other to taking
+      → ComputesWith program op first second third to to (testing ++ taking)
+  takes_answer to condition _ turn testing _ (kind, class, small) (one, other) turns weighs takes =
+      (omega only small, grind_qf only small,
+        λ symbol it placement now place core are_low fits (has_a, has_b, (has_c, found)).
+          after (picks program placement now op) _
+            (sym (pick_result program placement now symbol op kind) ∙ found)
+            λ answer is_answer found.
+              reaches_then
+                (is_decided condition testing weighs answer placement now place core are_low fits
+                  (has_a, has_b, (has_c, is_answer)))
+                λ tested (spared, knows).
+                  reaches_less
+                    (takes (turn answer) place tested are_low spared.0.fits
+                      (turns tested.flags answer knows))
+                    λ new (spares, has). record {
+                      spares =
+                          spares_then (spares_less _ spared λ _ is. grind_qf only is) spares
+                            λ _ is. grind_qf only is;
+                      spells = rw has (
+                          by_test answer
+                            (λ set. rw set (rw one at (has_word has_a it (rw set at found)).0))
+                            λ unset.
+                              rw unset (rw other at (has_word has_b it (rw unset at found)).0));
+                      fits = rw class (register_fits new to spares.0.fits);
+                    })
+
+follows : {old new : Core} (to : ℕ) (first second : Place)
+    → Spares [ to ] old new
+    → register_word new to ≡ word_at old first
+    → ¬ (to ≡ 4) × IsHeld second
+    → MayFollow to first second
+    → word_at new second ≡ word_at old second
+follows to _ second moved _ (not_rsp, held) (inl apart) =
+    word_kept moved second (held_is_apart second to held (inr (inr (not_rsp, apart))))
+follows to _ (Place.Register own) moved has (not_rsp, held) (inr is_in) =
+    by_test (eqb own to)
+      (λ same. let is_it : own ≡ to = grind_qf only same in rw is_it (rw is_in at has))
+      λ other. word_kept moved (Place.Register own) (
+        held_is_apart (Place.Register own) to held
+          (inr (inr (not_rsp, λ same. grind_qf only (same, other)))))
+follows to _ second moved _ (not_rsp, held) (inr _) =
+    word_kept moved second
+      (held_is_apart second to held (inr (inr (not_rsp, λ never. cc only never))))
+
+pub replaces : (condition to : ℕ) (first second : Place) (fetching offering : List Line)
+    → (to < 16) × ¬ (to ≡ 4) × ¬ (to ≡ 11)
+    → (IsHeld first × IsHeld second) × MayFollow to first second
+    → FetchesQuietly to first fetching
+    → OffersQuietly second 11 offering
+    → Replaces condition to first second (
+        fetching
+        ++ (offering
+            ++ [ instruction (
+                  Op.Cmov
+                    (condition_of condition)
+                    Size.S64
+                    (register to)
+                    (rm_of (operand_for (offered second 11)))) ]))
+replaces condition to first second _ _ (is_word, not_rsp, not_spare) ((_, other), may) fetches
+      offers answer place core are_low fits ((can_first, can_second), knows) =
+    reaches_then (fetches place core are_low fits can_first) λ fetched (moved, has, same).
+      reaches_then
+        (offers place fetched are_low moved.0.fits
+          (still_readable moved.0 (λ is. omega only (is, not_rsp)) second can_second))
+        λ ready (spent, can, is_there, still).
+          let stays = follows to first second moved has (not_rsp, other) may in
+          let start : ready.gpr to ≡ word_at core first =
+            sym (word_register ready to is_word)
+            ∙ spent.0.registers to (omega only is_word) (λ is. omega only (is, not_spare))
+            ∙ has in
+          reaches_less
+            (moves_if place ready spent.0.fits to is_word (condition_of condition) answer _
+              (rw (still, same) knows)
+              (finds_word ready w64 _ omega spent.0.fits
+                (word_is_offered 11 (omega only) second (is_place second other)) can))
+            λ new sets.
+              (spares_then
+                  (spares_then (spares_less _ moved λ _ is. grind_qf only is) spent
+                    λ _ is. grind_qf only is)
+                  sets.spares λ _ is. grind_qf only is,
+                rw (sets.has, is_there ∙ stays, start) (by_test answer (λ is. rw is) λ is. rw is))

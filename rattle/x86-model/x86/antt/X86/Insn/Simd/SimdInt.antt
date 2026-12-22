@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Integer arithmetic and logic on lanes.
+use X86.Arith.Lanes.{blockBits, mapLanes, zipLanes, zipLanes3}
+use X86.Arith.Packed.{
+  BitSum-multiplyAdd, LogicOp-packedOp, Overflow-add, PackedOp-apply, PackedUnaryOp-apply,
+  PairwiseOp-op, PmaddOp-apply, Sign-times, SlidingSumOp-apply, byteDistance, dotProduct,
+  minimumWord, pairwise, product52, shiftLanes,
+}
+use X86.Arith.Scalar.{Direction-shiftIn, ShiftOp-apply}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{
+  Size, Size16Down-size, Size16Up, Size16Up-bits, Size16Up-size, Size32Up-size, bits as Size-bits,
+}
+use X86.Base.Size.Size.{b16, b32, b64}
+use X86.Config.Choice.{Choice}
+use X86.Init.{addBits, addNat, id, modNat, if◌then◌else◌, ◌%◌, ◌+++◌, ◌+◌}
+use X86.Insn.Simd.MmxOperand.{OrMmx-run}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-faultSuppression, Shape-noFaultSuppression, runAt, runOnLowHalf,
+}
+use X86.Sem.Sem.{Sem, pure, shows, ◌>>=◌}
+use X86.Std.Empty
+use X86.Syntax.LaneSize.{PairwiseOp-lane, PmaddOp-lane, Precision-lane, SsePrecision-precision}
+use X86.Syntax.Operand.{Length, Masking, OrMmx, Packed, VecMem, VecSource}
+use X86.Syntax.Simd.{Shifted, SimdInt}
+use X86.Syntax.Simd.SimdInt.{
+  binary, doubleShift, doubleShiftImm, floatLogic, horizontal, phminposuw, pmadd, psadbw, shift,
+  shiftImm, slidingSum, unary, vbmac, vpdp, vpmadd52, vpternlog,
+}
+use X86.Syntax.VecShape.{
+  Half-index, Packed-operands, Shape, Shifted-embed, Unary-operands, Unmasked-operands,
+  VecMem-source,
+}
+
+-- Inactive words of memory are not read, except under `wordShiftReadsAll`.
+unfoldable pub Shifted-source : Shifted → Size16Up → Sem (Shape → Shape)
+Shifted-source (Shifted.evex _ (Masking.merge _) _ (VecSource.mem _)) Size16Up.b16 = do
+  pure (
+      if (← shows Choice.wordShiftReadsAll)
+      then Shape-noFaultSuppression
+      else Shape-faultSuppression)
+Shifted-source (Shifted.evex _ (Masking.zero _) _ (VecSource.mem _)) Size16Up.b16 = do
+  pure (
+      if (← shows Choice.wordShiftReadsAll)
+      then Shape-noFaultSuppression
+      else Shape-faultSuppression)
+Shifted-source _ _ = pure Shape-faultSuppression
+
+-- A shift count is 128 bits at every vector length, and is read whatever the mask.
+unfoldable pub Shape-mem128 : (s : Shape) → Shape
+Shape-mem128 s = record (Shape-noFaultSuppression s) { length = Length.v128 }
+
+-- `f` takes a lane of the old destination and of each source.
+unfoldable pub runTernary :
+    (lane : Size) (v : Packed VecSource)
+    (f : (old left right : Bits (Size-bits lane)) → Bits (Size-bits lane))
+    → Sem Unit
+runTernary lane v f =
+    Operands-run (Packed-operands id lane v) Shape-faultSuppression
+      λ _. zipLanes3 (Size-bits lane) f
+
+unfoldable pub run : SimdInt → Sem Unit
+run (binary op lane v) =
+    OrMmx-run (Packed-operands id lane) Shape-faultSuppression
+      (λ _ _. zipLanes (Size-bits lane) λ a b. PackedOp-apply a b op) v
+run (floatLogic op p v) =
+    Operands-run (Packed-operands id (Precision-lane (SsePrecision-precision p)) v)
+      Shape-faultSuppression
+      λ _ _.
+        zipLanes (Size-bits (Precision-lane (SsePrecision-precision p)))
+          λ a b. PackedOp-apply a b (LogicOp-packedOp op)
+run (unary op lane v) =
+    OrMmx-run (Unary-operands id lane) Shape-faultSuppression
+      (λ _ _ _. mapLanes (Size-bits lane) λ a. PackedUnaryOp-apply a op) v
+run (horizontal pair v) =
+    OrMmx-run (Packed-operands Empty.«elim» (PairwiseOp-lane pair)) Shape-faultSuppression
+      (λ n _. zipLanes (blockBits n) (
+        pairwise (Size-bits (PairwiseOp-lane pair)) λ a b. PackedOp-apply a b (PairwiseOp-op pair)))
+      v
+run (shift op lane (OrMmx.vec (Packed.legacy dst (VecMem.mem a)))) =  -- PSLLW PSRLD PSRAW and so on
+    runOnLowHalf dst a (shiftLanes op (Size16Up-size lane))
+run (shift op lane v) =
+    OrMmx-run (Packed-operands VecMem-source (Size16Up-size lane)) Shape-mem128
+      (λ _ _. shiftLanes op (Size16Up-size lane)) v
+run (shiftImm op lane v count) = do  -- the same by an immediate, VPROLD VPRORQ
+  OrMmx-run (Unary-operands id (Size16Up-size lane)) (← Shifted-source v lane)
+      (λ _ _ _. mapLanes (Size16Up-bits lane) λ a. ShiftOp-apply a (Bits.toNat count) op)
+      (Shifted-embed v)
+run (doubleShift direction lane v) =  -- VPSHLDV VPSHRDV
+    runTernary (Size16Up-size lane) v
+      λ a b count. Direction-shiftIn a b (Bits.toNat count % Size16Up-bits lane) direction
+run (doubleShiftImm direction lane v count) =  -- VPSHLD VPSHRD
+    runTernary (Size16Up-size lane) v
+      λ _ a b. Direction-shiftIn a b (Bits.toNat count % Size16Up-bits lane) direction
+run (pmadd op v) =
+    OrMmx-run (Packed-operands VecMem-source (PmaddOp-lane op)) Shape-noFaultSuppression
+      (λ _ _. zipLanes (Size-bits (PmaddOp-lane op)) λ a b. PmaddOp-apply a b op) v
+run (psadbw v) =
+    OrMmx-run Unmasked-operands Shape-faultSuppression (λ _ _. zipLanes 64 (byteDistance 64)) v
+run (slidingSum op v control) =
+    Operands-run (Packed-operands VecMem-source b16 v) Shape-noFaultSuppression λ n _ x y.
+      Bits.ofLanes n 128
+        λ i. SlidingSumOp-apply control i (Bits.lane x 128 i) (Bits.lane y 128 i) op
+run (vpdp element left right overflow v) = runTernary b32 v λ old a b.
+    Overflow-add (Sign-times left right) old
+      (dotProduct (Size-bits (Size16Down-size element)) left right a b) overflow
+run (vpmadd52 half v) =
+    runTernary b64 v λ old a b. old + Bits.zext 64 (Bits.lane (product52 a b) 52 (Half-index half))
+run (vbmac sum v) =
+    Operands-run (Unmasked-operands v) Shape-faultSuppression
+      λ _. zipLanes3 256 (BitSum-multiplyAdd sum)
+run (vpternlog lane v table) =
+    runTernary (Size32Up-size lane) v
+      (zipLanes3 1 λ a b c. Bits.slice table (Bits.toNat (a +++ b +++ c)) 1)
+run (phminposuw encoding dst src) = runAt encoding Length.v128 dst dst src λ _ _. minimumWord

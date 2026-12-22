@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When each buffered store is going to land. One that never does is due after the run is over.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleFunction.Processor use Processor
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Machine use Host, Label, Process, landing
+from RattleThreads.Proofs.Endless.Flatten use Eventually, forwards, never_falls
+from RattleThreads.Proofs.Endless.Timeline use
+    ChangesCount, IsOver, Move, Summary, Timeline, assigned_other, assigned_same, buffered_count,
+    is_marked, same_or_not, summary_of
+from RattleThreads.Proofs.Foresight use
+    MayAppend, Retags, Tag, Tags, adds_tag, drops_tag, keeps_tags
+from RattleThreads.Runs use is_landing_of
+from native.List use get_elem?, length, length-append
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub old_or_last : {A : Type 0} (items : List A) (last : A) (i : ℕ) (item : A)
+    → get_elem? (items ++ [ last ]) i ≡ some item
+    → (get_elem? items i ≡ some item) ⊎ ((i ≡ length items) × (last ≡ item))
+old_or_last [] last zero item found = inr (refl, some-injective last item found)
+old_or_last [] _ (suc _) item found = absurd (none-ne-some item found)
+old_or_last (_ ∷ _) _ zero _ found = inl found
+old_or_last (_ ∷ rest) last (suc i) item found = elim (old_or_last rest last i item found) [
+  | inl old ↦ inl old
+  | inr (index, same) ↦ inr (ap suc index, same)
+]
+
+pub by_assigned :
+    {A : Type 0} (P : ThreadId → A → Type 0) (table : ThreadId → A) (id : ThreadId) (new : A)
+    → P id new
+    → ((other : ThreadId) → ¬ (other ≡ id) → P other (table other))
+    → (other : ThreadId) → P other (assigned table id new other)
+by_assigned P table id new own others other = elim (same_or_not other id) [
+  | inl same ↦
+      subst (λ it. P it (assigned table id new it)) (sym same)
+        (subst (P id) (sym (assigned_same table id new)) own)
+  | inr differs ↦
+      subst (P other) (sym (assigned_other table id new other differs)) (others other differs)
+]
+
+landings : ThreadId → Option Label → ℕ
+landings id mark = cond (is_marked (is_landing_of id) mark) 1 0
+
+mod _ where
+  unfolding landings
+
+  no_landing : (id : ThreadId) → landings id none ≡ 0
+  no_landing _ = refl
+
+  one_landing : (id : ThreadId) (mark : Option Label)
+      → is_marked (is_landing_of id) mark ≡ true
+      → landings id mark ≡ 1
+  one_landing _ _ does = ap (λ it. cond it 1 0) does
+
+  at_most_one : (id : ThreadId) (mark : Option Label) → landings id mark ≤ 1
+  at_most_one id mark = elim (is_marked (is_landing_of id) mark) as (λ it. cond it 1 0 ≤ 1) [
+    | true ↦ omega
+    | false ↦ omega
+  ]
+
+  same_lander :
+      (a b : ThreadId) (mark : Option Label) → 0 < landings a mark → 0 < landings b mark → a ≡ b
+  same_lander a b (some (landing own)) first second = grind
+  same_lander _ _ _ never _ = absurd omega
+
+  abbrev Lands : ThreadId → Label → (before after : ℕ) → Type 0
+  Lands id label before after =
+      ((other : ThreadId) → ¬ (other ≡ id) → landings other (some label) ≡ 0)
+      × (((landings id (some label) ≡ 0) × ((after ≡ before) ⊎ (after ≡ suc before)))
+          ⊎ ((landings id (some label) ≡ 1) × (suc after ≡ before)))
+
+  landings_of : (id : ThreadId) (label : Label) (before after : ℕ)
+      → ChangesCount id label before after
+      → Lands id label before after
+  landings_of id (landing own) _ _ (same, fewer) = (λ other differs. grind, inr (grind, fewer))
+  landings_of _ _ _ _ changes = (λ _ _. refl, inl (refl, changes))
+
+mod _ {processor : Processor} (host : Host processor) (line : Timeline host) where
+  landed : ThreadId → (time : ℕ) → ℕ
+  landed _ zero = 0
+  landed id (suc time) = landings id (line.mark time) + landed id time
+
+  none_landed : (id : ThreadId) → landed id 0 ≡ 0
+  unfolding landed
+  none_landed _ = refl
+
+  landed_after : (id : ThreadId) (time : ℕ) (mark : Option Label)
+      → line.mark time ≡ mark
+      → landed id (suc time) ≡ landings id mark + landed id time
+  unfolding landed
+  landed_after id time _ same = ap (λ it. landings id it + landed id time) same
+
+  landed_rises : (id : ThreadId) (a b : ℕ) → a ≤ b → landed id a ≤ landed id b
+  landed_rises id =
+      never_falls (landed id) λ time. omega (landed_after id time (line.mark time) refl)
+
+  landed_order : (id : ThreadId) (a b : ℕ) → landed id a < landed id b → a < b
+  landed_order id a b fewer =
+      let cases : a < b ⊎ b ≤ a = omega in
+      elim cases [ inl earlier ↦ earlier | inr later ↦ omega (landed_rises id b a later) ]
+
+  none_once_over :
+      (id : ThreadId) (end time : ℕ) → IsOver line.mark end → landed id time ≤ landed id end
+  none_once_over id end time is_over =
+      let later =
+        forwards (λ it. landed id it ≤ landed id end) end omega
+          (λ it ordered so_far. omega (landed_after id it none (is_over it ordered), no_landing id))
+          (end + time) omega in
+      omega (landed_rises id time (end + time) omega)
+
+  abbrev count : ThreadId → (time : ℕ) → ℕ
+  count id time = buffered_count (line.state time) id
+
+  only_landing_removes :
+      (now : Process processor) (mark : Option Label) (after : Process processor) (id : ThreadId)
+      → Move host now mark after
+      → buffered_count now id ≤ landings id mark + buffered_count after id
+  only_landing_removes now none after id same =
+      omega (ap (λ (it : Process processor). buffered_count it id) same)
+  only_landing_removes now (some label) after id (actor, _, step) =
+      let facts = summary_of host now actor step in
+      elim (same_or_not id actor) [
+        | inr differs ↦ omega (facts.other_counts id differs)
+        | inl same ↦
+            subst (λ it. buffered_count now it ≤ landings it (some label) + buffered_count after it)
+              (sym same)
+              (elim (landings_of actor label (buffered_count now actor) (buffered_count after actor)
+                facts.own_count).1 [
+                  | inl (_, inl kept) ↦ omega
+                  | inl (_, inr more) ↦ omega
+                  | inr (one, fewer) ↦ omega
+                ])
+      ]
+
+  issued_rises :
+      (id : ThreadId) (a b : ℕ) → a ≤ b → landed id a + count id a ≤ landed id b + count id b
+  issued_rises id =
+      never_falls (λ time. landed id time + count id time)
+        λ time. omega (landed_after id time (line.mark time) refl,
+          only_landing_removes (line.state time) (line.mark time) (line.state (suc time)) id
+            (line.move time))
+
+  all_land : (id : ThreadId) (now n : ℕ)
+      → n ≤ landed id now + count id now
+      → Eventually (λ time. IsOver line.mark time ⊎ n ≤ landed id time) now
+  all_land id now zero _ = (now, omega, inr omega)
+  all_land id now (suc n) issued =
+      let (time, ordered, so_far) = all_land id now n omega in
+      let (later, after, why) = line.drains id time in
+      elim so_far [
+        | inl is_over ↦ (time, ordered, inl is_over)
+        | inr enough ↦ elim why [
+          | inl is_over ↦ (later, omega, inl is_over)
+          | inr (inl does) ↦ (suc later, omega,
+              inr (
+                omega (landed_rises id time later after,
+                  landed_after id later (line.mark later) refl,
+                  one_landing id (line.mark later) does)))
+          | inr (inr is_empty) ↦ (later, omega, inr (omega (issued_rises id now later omega)))
+        ]
+      ]
+
+  landing_time : (id : ThreadId) (n time : ℕ)
+      → n < landed id time
+      → (due : ℕ) × landed id due ≤ n × n < landed id (suc due)
+  landing_time id n zero has_landed = absurd (omega (none_landed id))
+  landing_time id n (suc time) has_landed =
+      let cases : n < landed id time ⊎ landed id time ≤ n = omega in
+      elim cases [
+        | inl earlier ↦ landing_time id n time earlier
+        | inr not_yet ↦ (time, not_yet, has_landed)
+      ]
+
+  -- Of the thread's store number `n`.
+  abbrev IsDue : ThreadId → (n due : ℕ) → Type 0
+  IsDue id n due = landed id due ≤ n × (IsOver line.mark due ⊎ n < landed id (suc due))
+
+  find_due : (id : ThreadId) (now n bound : ℕ)
+      → n < landed id now + count id now
+      → (due : ℕ) × IsDue id n due × (bound ≤ due ⊎ n < landed id (suc due))
+  find_due id now n bound issued =
+      let found = all_land id now (suc n) omega in
+      let cases : n < landed id found.0 ⊎ landed id found.0 ≤ n = omega in
+      elim cases [
+        | inl has_landed ↦
+            let (due, before, after) = landing_time id n found.0 has_landed in
+            (due, (before, inr after), inr after)
+        | inr not_yet ↦ elim found.2 [
+          | inr enough ↦ absurd omega
+          | inl is_over ↦ (found.0 + bound,
+              (omega (none_once_over id found.0 (found.0 + bound) is_over),
+                inl λ later ordered. is_over later omega),
+              inl omega)
+        ]
+      ]
+
+  -- The first store does land, and if both are one thread's it is the later.
+  dues_differ : (id other : ThreadId) (n due m theirs : ℕ)
+      → landed id due ≤ n
+      → n < landed id (suc due)
+      → IsDue other m theirs
+      → (other ≡ id → m < n)
+      → ¬ (theirs ≡ due) × (other ≡ id → theirs < due)
+  dues_differ id other n due m theirs before after is_due older =
+      let exact = landed_after id due (line.mark due) refl in
+      let single = at_most_one id (line.mark due) in
+      let ordered : other ≡ id → theirs < due = λ same.
+        landed_order id theirs due
+          (omega (older same, subst (λ it. landed it theirs ≤ m) same is_due.0)) in
+      (λ equal.
+          let moved = subst (IsDue other m) equal is_due in
+          elim moved.1 [
+            | inl is_over ↦ omega (none_once_over id due (suc due) is_over)
+            | inr also ↦ omega (ordered (
+                  same_lander other id (line.mark due)
+                    (omega (moved.0, landed_after other due (line.mark due) refl)) omega))
+          ],
+        ordered)
+
+  abbrev AreDue : (time bound : ℕ) → ThreadId → List Tag → Type 0
+  AreDue time bound id own =
+      (length own ≡ count id time)
+      × ((i : ℕ) (tag : Tag)
+          → get_elem? own i ≡ some tag
+          → tag.due < bound × IsDue id (landed id time + i) tag.due)
+
+  pub record HasDues (time bound : ℕ) (tags : Tags) : Type 0 where
+    each : (id : ThreadId) → AreDue time bound id (tags id)
+
+  pub no_dues : ((id : ThreadId) → (line.state 0).memory.buffers id ≡ []) → HasDues 0 0 λ _. []
+  no_dues is_empty = record {
+    each = λ id. (sym (ap length (is_empty id)), λ _ tag found. absurd (none-ne-some tag found));
+  }
+
+  mod _ (time bound : ℕ) (tags : Tags) (dues : HasDues time bound tags) where
+    pub due_is_below :
+        (id : ThreadId) (i : ℕ) (tag : Tag) → get_elem? (tags id) i ≡ some tag → tag.due < bound
+    due_is_below id i tag found = ((dues.each id).1 i tag found).0
+
+    pub not_yet_due : (label : Label)
+        → line.mark time ≡ some label
+        → (id : ThreadId) (i : ℕ) (tag : Tag) → get_elem? (tags id) i ≡ some tag
+        → time ≤ tag.due
+    not_yet_due label is_step id i tag found = elim ((dues.each id).1 i tag found).1.1 [
+      | inr lands_then ↦ omega (landed_order id time (suc tag.due) omega)
+      | inl is_over ↦
+          let cases : time ≤ tag.due ⊎ tag.due ≤ time = omega in
+          elim cases [
+            | inl holds ↦ holds
+            | inr past ↦ absurd (none-ne-some label (sym (is_over time past) ∙ is_step))
+          ]
+    ]
+
+    still_due : (id : ThreadId) (i j larger : ℕ) (tag : Tag)
+        → get_elem? (tags id) i ≡ some tag
+        → bound ≤ larger
+        → landed id time + i ≡ landed id (suc time) + j
+        → tag.due < larger × IsDue id (landed id (suc time) + j) tag.due
+    still_due id i j larger tag found grown same =
+        let old = (dues.each id).1 i tag found in
+        (omega old.0, subst (λ n. IsDue id n tag.due) same old.1)
+
+    unchanged : (id : ThreadId) (larger : ℕ)
+        → bound ≤ larger
+        → landed id (suc time) ≡ landed id time
+        → count id (suc time) ≡ count id time
+        → AreDue (suc time) larger id (tags id)
+    unchanged id larger grown same kept =
+        ((dues.each id).0 ∙ sym kept, λ i tag found. still_due id i i larger tag found grown omega)
+
+    pub paused_dues :
+        line.mark time ≡ none
+        → line.state time ≡ line.state (suc time)
+        → HasDues (suc time) bound tags
+    paused_dues is_pause same = record {
+      each = λ id.
+          unchanged id bound omega (omega (landed_after id time none is_pause, no_landing id))
+            (ap (λ (it : Process processor). buffered_count it id) (sym same));
+    }
+
+    mod _ (id : ThreadId) (label : Label) (stamp : ℕ) (is_step : line.mark time ≡ some label)
+        (facts : Summary (line.state time) id label (line.state (suc time))) where
+      abbrev Retagged : Type 0
+      Retagged =
+          (larger : ℕ) × (new : Tags) × Retags tags id stamp (count id time) (count id (suc time))
+            new
+          × HasDues (suc time) larger new
+
+      others_unchanged : (larger : ℕ)
+          → bound ≤ larger
+          → (other : ThreadId) → ¬ (other ≡ id)
+          → AreDue (suc time) larger other (tags other)
+      others_unchanged larger grown other differs =
+          unchanged other larger grown
+            (omega (landed_after other time (some label) is_step,
+              (landings_of id label (count id time) (count id (suc time)) facts.own_count).0 other
+                differs))
+            (facts.other_counts other differs)
+
+      keeping :
+          landed id (suc time) ≡ landed id time → count id (suc time) ≡ count id time → Retagged
+      keeping same kept = (bound, tags, keeps_tags kept,
+          record {
+            each = λ other. elim (same_or_not other id) [
+              | inl is_own ↦
+                  subst (λ it. AreDue (suc time) bound it (tags it)) (sym is_own)
+                    (unchanged id bound omega same kept)
+              | inr differs ↦ others_unchanged bound omega other differs
+            ];
+          })
+
+      adding :
+          landed id (suc time) ≡ landed id time
+          → count id (suc time) ≡ suc (count id time)
+          → Retagged
+      adding same more =
+          let size = (dues.each id).0 in
+          let n = landed id time + count id time in
+          let (due, is_due, kind) = find_due id (suc time) n bound omega in
+          let new : Tag = record { due = due; stamp = stamp } in
+          let may_append : MayAppend tags id due = λ other i tag found.
+            let old = (dues.each other).1 i tag found in
+            elim kind [
+              | inl last ↦ (λ equal. omega old.0, λ _. omega old.0)
+              | inr lands_then ↦
+                  dues_differ id other n due (landed other time + i) tag.due is_due.0 lands_then
+                    old.1
+                    λ is_own.
+                      subst (λ it. landed other time + i < landed it time + count it time) is_own
+                        (omega (index_in_bounds (tags other) i tag found, (dues.each other).0))
+            ] in
+          let own : AreDue (suc time) (bound + suc due) id (tags id ++ [ new ]) =
+            (omega (length-append (tags id) [ new ]),
+              λ i tag found. elim (old_or_last (tags id) new i tag found) [
+                | inl old ↦ still_due id i i (bound + suc due) tag old omega omega
+                | inr (index, is_new) ↦
+                    let number : n ≡ landed id (suc time) + i = omega in
+                    subst
+                      (λ (it : Tag).
+                        it.due < bound + suc due × IsDue id (landed id (suc time) + i) it.due)
+                      is_new (omega, subst (λ it. IsDue id it due) number is_due)
+              ]) in
+          (bound + suc due, assigned tags id (tags id ++ [ new ]), adds_tag more due may_append,
+            record {
+              each =
+                  by_assigned (AreDue (suc time) (bound + suc due)) tags id (tags id ++ [ new ]) own
+                    (others_unchanged (bound + suc due) omega);
+            })
+
+      dropping :
+          landed id (suc time) ≡ suc (landed id time)
+          → suc (count id (suc time)) ≡ count id time
+          → (own : List Tag) → tags id ≡ own
+          → Retagged
+      dropping _ fewer [] is_own =
+          let size : 0 ≡ count id time = ap length (sym is_own) ∙ (dues.each id).0 in absurd omega
+      dropping more fewer (first ∷ rest) is_own =
+          let size : suc (length rest) ≡ count id time =
+            ap length (sym is_own) ∙ (dues.each id).0 in
+          let at : (i : ℕ) → get_elem? (tags id) i ≡ get_elem? (first ∷ rest) i =
+            λ i. ap (λ (it : List Tag). get_elem? it i) is_own in
+          let is_now =
+            landed_order id first.due (suc time) (omega ((dues.each id).1 0 first (at 0)).1.0) in
+          (bound, assigned tags id rest,
+            drops_tag fewer first rest is_own
+              λ other i tag found. omega (not_yet_due label is_step other i tag found),
+            record {
+              each =
+                  by_assigned (AreDue (suc time) bound) tags id rest (omega,
+                      λ i tag found.
+                        still_due id (suc i) i bound tag (at (suc i) ∙ found) omega omega)
+                    (others_unchanged bound omega);
+            })
+
+      pub next_dues :
+          (larger : ℕ) × (new : Tags) × Retags tags id stamp
+            (buffered_count (line.state time) id)
+            (buffered_count (line.state (suc time)) id)
+            new
+          × HasDues (suc time) larger new
+      next_dues =
+          let exact = landed_after id time (some label) is_step in
+          elim (landings_of id label (count id time) (count id (suc time)) facts.own_count).1 [
+            | inl (nothing, inl kept) ↦ keeping omega kept
+            | inl (nothing, inr more) ↦ adding omega more
+            | inr (one, fewer) ↦ dropping omega fewer (tags id) refl
+          ]

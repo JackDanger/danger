@@ -1,0 +1,447 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A search that finds a small program's `IsShaped` by evaluation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Program use
+    AreBetween, IsOperand, IsShaped, Program, find_target, gives_value, has_right_sides,
+    has_true_class, is_jump_to, is_label, is_loop, is_loop_end, is_silent, is_valid, key_of,
+    kind_at, nothing, object_size, op_at, target, third
+from Rattle.flat_ir.types use Kind, Op, Room
+from Rattle.flat_tests.specs.Samples use aborting, promoted, storing_forever, subtracting, swapped
+from RattleLanguage.Options use is_some, ◌>>=◌
+from RattleLanguage.Proofs.Options use index_in_bounds
+from native.Decide use dec_le, dec_lt, ℕ_discrete
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Searching for proofs
+
+mod _ {A : Type 0} where
+  abbrev decided : Dec A → Option A
+  decided (yes it) = some it
+  decided (no _) = none
+
+  abbrev refuted : Dec A → Option (¬ A)
+  refuted (yes _) = none
+  refuted (no never) = some never
+
+  abbrev which : (option : Option A) → Option ((it : A) × (option ≡ some it))
+  which none = none
+  which (some it) = some (it, refl)
+
+  abbrev if_some : {P : A → Type 0} (option : Option A)
+      → ((it : A) → Option (P it))
+      → Option ((it : A) → option ≡ some it → P it)
+  if_some none _ = some λ it never. absurd (none-ne-some it never)
+  if_some {P} (some own) each =
+      each own >>= λ holds. some λ it same. subst P (some-injective own it same) holds
+
+  found : (option : Option A) → is_some option ≡ true → A
+  found (some it) _ = it
+  found none never = absurd (false≢true never)
+
+mod _ {A B : Type 0} where
+  abbrev assuming : Dec A → Option B → Option (A → B)
+  assuming (yes _) then = then >>= λ it. some λ _. it
+  assuming (no never) _ = some λ it. absurd (never it)
+
+  abbrev both : Option A → Option B → Option (A × B)
+  both first second = first >>= λ a. second >>= λ b. some (a, b)
+
+  abbrev either : Option A → Option B → Option (A ⊎ B)
+  either (some it) _ = some (inl it)
+  either none second = second >>= λ it. some (inr it)
+
+abbrev is_set : (test : Bool) → Dec (test ≡ true)
+is_set true = yes refl
+is_set false = no false≢true
+
+abbrev passes : (test : Bool) → Option (test ≡ true)
+passes test = decided (is_set test)
+
+abbrev below : (low high : ℕ) → Option (low < high)
+below low high = decided (dec_lt low high)
+
+abbrev equal : (left right : ℕ) → Option (left ≡ right)
+equal left right = decided (ℕ_discrete left right)
+
+mod _ {P : ℕ → Type 0} where
+  one_more : (count : ℕ) → ((i : ℕ) → i < count → P i) → P count → (i : ℕ) → i < suc count → P i
+  one_more count earlier last i inside = elim (dec_lt i count) [
+    | yes early ↦ earlier i early
+    | no late ↦ subst P (omega only (inside, late)) last
+  ]
+
+  abbrev every : (count : ℕ) → ((i : ℕ) → Option (P i)) → Option ((i : ℕ) → i < count → P i)
+  every zero _ = some λ _ never. absurd (omega only never)
+  every (suc count) each =
+      each count >>= λ last. every count each >>= λ earlier. some (one_more count earlier last)
+
+  abbrev any_below : (count : ℕ) → ((i : ℕ) → Option (P i)) → Option ((i : ℕ) × P i)
+  any_below zero _ = none
+  any_below (suc count) each = elim (each count) [
+    | some it ↦ some (count, it)
+    | none ↦ any_below count each
+  ]
+
+-- ## Operations
+
+same_kind : Discrete Kind
+same_kind = hlevel
+
+abbrev is_nothing : Kind → Bool
+is_nothing Kind.Nothing = true
+is_nothing _ = false
+
+past_the_end : {A : Type 0} (list : List A) (default : A) (index : ℕ)
+    → length list ≤ index
+    → get_or list index default ≡ default
+past_the_end [] _ _ _ = refl
+past_the_end (_ ∷ _) _ zero never = absurd (omega only never)
+past_the_end (_ ∷ rest) default (suc index) late = past_the_end rest default index (omega only late)
+
+-- Only an operation's own label passes.
+record IsByLabel (test : (label : ℕ) → Op → Bool) : Type 0 where
+  own : (label : ℕ) (op : Op) → test label op ≡ true → label ≡ op.c
+  not_nothing : (label : ℕ) → test label nothing ≡ false
+
+abbrev binds : (label : ℕ) → Op → Bool
+binds label op = is_label label op || is_loop label op
+
+loops : IsByLabel is_loop
+loops = record { own = λ _ _ passed. grind_qf only passed; not_nothing = λ _. refl }
+
+loop_ends : IsByLabel is_loop_end
+loop_ends = record { own = λ _ _ passed. grind_qf only passed; not_nothing = λ _. refl }
+
+labels : IsByLabel is_label
+labels = record { own = λ _ _ passed. grind_qf only passed; not_nothing = λ _. refl }
+
+jumps : IsByLabel is_jump_to
+jumps = record { own = λ _ _ passed. grind_qf only passed; not_nothing = λ _. refl }
+
+binders : IsByLabel binds
+binders = record { own = λ _ _ passed. grind_qf only passed; not_nothing = λ _. refl }
+
+in_either : (first second : Bool) → (first ≡ true) ⊎ (second ≡ true) → first || second ≡ true
+in_either _ _ one = grind_qf only one
+
+mod _ (program : Program) where
+  abbrev count : ℕ
+  count = length program.ops
+
+  beyond : (P : ℕ → Op → Type 0)
+      → ((position : ℕ) → P position nothing)
+      → ((position : ℕ) → position < count → P position (op_at program position))
+      → (position : ℕ) → P position (op_at program position)
+  beyond P outside inside position = elim (dec_lt position count) [
+    | yes early ↦ inside position early
+    | no late ↦
+        subst⁻¹ (P position) (past_the_end program.ops nothing position (omega only late))
+          (outside position)
+  ]
+
+  abbrev everywhere : (P : ℕ → Op → Type 0)
+      → ((position : ℕ) → P position nothing)
+      → ((position : ℕ) (op : Op) → Option (P position op))
+      → Option ((position : ℕ) → P position (op_at program position))
+  everywhere P outside each =
+      every count (λ position. each position (op_at program position)) >>= λ inside.
+      some (beyond P outside inside)
+
+  abbrev of_kind : {P : ℕ → Type 0} (kind : Kind)
+      → is_nothing kind ≡ false
+      → ((position : ℕ) → Option (P position))
+      → Option ((position : ℕ) → kind_at program position ≡ kind → P position)
+  of_kind {P} kind differs each =
+      everywhere (λ position op. op.kind ≡ kind → P position)
+        (λ _ same. absurd (false≢true (sym differs ∙ ap is_nothing (sym same))))
+        λ position op. assuming (same_kind op.kind kind) (each position)
+
+  mod _ {test : ℕ → Op → Bool} (by_label : IsByLabel test) where
+    abbrev with_label : {P : ℕ → Type 0} (label : ℕ)
+        → ((position : ℕ) → Option (P position))
+        → Option ((position : ℕ) → test label (op_at program position) ≡ true → P position)
+    with_label {P} label each =
+        everywhere (λ position op. test label op ≡ true → P position)
+          (λ _ passed. absurd (false≢true (sym (by_label.not_nothing label) ∙ passed)))
+          λ position op. assuming (is_set (test label op)) (each position)
+
+    any_label : (P : ℕ → ℕ → Type 0)
+        → ((position : ℕ)
+            → let op = op_at program position in test op.c op ≡ true → P op.c position)
+        → (label position : ℕ) → test label (op_at program position) ≡ true
+        → P label position
+    any_label P each label position passed =
+        let op = op_at program position in
+        let same = by_label.own label op passed in
+        subst⁻¹ (λ it. P it position) same
+          (each position (subst (λ it. test it op ≡ true) same passed))
+
+    abbrev labeled : {P : ℕ → ℕ → Type 0}
+        → ((label position : ℕ) → Option (P label position))
+        → Option
+            ((label position : ℕ) → test label (op_at program position) ≡ true → P label position)
+    labeled {P} each =
+        everywhere (λ position op. test op.c op ≡ true → P op.c position)
+          (λ _ passed. absurd (false≢true (sym (by_label.not_nothing 0) ∙ passed)))
+          (λ position op. assuming (is_set (test op.c op)) (each op.c position))
+        >>= λ all. some (any_label P all)
+
+  abbrev each_room : {P : ℕ → Room → Type 0}
+      → ((object : ℕ) (room : Room) → Option (P object room))
+      → Option (
+          (object : ℕ) (room : Room) → get_elem? program.objects object ≡ some room → P object room)
+  each_room each =
+      every (length program.objects)
+        (λ object. if_some (get_elem? program.objects object) (each object))
+      >>= λ all. some λ object room is_there.
+        all object (index_in_bounds program.objects object room is_there) room is_there
+
+  abbrev has_kind : (position : ℕ) (kind : Kind) → Option (kind_at program position ≡ kind)
+  has_kind position kind = decided (same_kind (kind_at program position) kind)
+
+  abbrev operand : (position index : ℕ) → Option (IsOperand program position index)
+  operand position index = both (below index position) (
+      either (passes (gives_value (kind_at program index)))
+        (either (has_kind index Kind.Constant) (has_kind index Kind.Frame)))
+
+  abbrev between : (kind : Kind) (from to : ℕ) → Option (AreBetween program kind from to)
+  between kind from to =
+      every to (λ it.
+        assuming (dec_lt from it)
+          (either (passes (is_silent (op_at program it))) (has_kind it kind)))
+      >>= λ all. some λ it above inside. all it inside above
+
+  abbrev meets_constant : (position : ℕ)
+      → Option (
+          (op_at program position).width ≡ 1
+          → kind_at program (op_at program position).b ≡ Kind.Constant)
+  meets_constant position =
+      assuming (ℕ_discrete (op_at program position).width 1)
+        (has_kind (op_at program position).b Kind.Constant)
+
+  mod _
+      (starts : get_elem? program.ops 0
+        ≡ some (record nothing { kind = Kind.Constant; class = 0 })) where
+    any_is_operand : (position : ℕ) → 0 < position → IsOperand program position 0
+    any_is_operand _ inside = (inside, inr (inl (first_kind program.ops starts)))
+      where
+        first_kind : (ops : List Op)
+            → get_elem? ops 0 ≡ some (record nothing { kind = Kind.Constant; class = 0 })
+            → (get_or ops 0 nothing).kind ≡ Kind.Constant
+        first_kind [] never = absurd (none-ne-some _ never)
+        first_kind (first ∷ _) same = ap (λ (op : Op). op.kind) (some-injective first _ same)
+
+    -- It asks more of keys than it has to: all outgoing words have different ones.
+    abbrev shape : Option (IsShaped program)
+    shape =
+        both (below count (2 ^ 31))
+          (both (below (length program.objects) (2 ^ 31)) (below program.stack_parameters (2 ^ 28)))
+        >>= λ is_small.
+            everywhere
+              (λ position op.
+                0 < position
+                → IsOperand program position op.a
+                  × IsOperand program position op.b
+                  × IsOperand program position (third op))
+              (λ position inside. let any = any_is_operand position inside in (any, any, any))
+              (λ position op. assuming (dec_lt 0 position) (
+                operand position op.a >>= λ a.
+                operand position op.b >>= λ b. operand position (third op) >>= λ c. some (a, b, c)))
+            >>= λ operands.
+                everywhere (λ _ op. is_valid op ≡ true) (λ _. refl) (λ _ op. passes (is_valid op))
+                >>= λ are_valid.
+                    everywhere (λ _ op. has_true_class program op ≡ true) (λ _. refl)
+                      (λ _ op. passes (has_true_class program op))
+                    >>= λ classes_are_true.
+                        everywhere (λ _ op. has_right_sides program op ≡ true) (λ _. refl)
+                          (λ _ op. passes (has_right_sides program op))
+                        >>= λ sides_are_right.
+                            of_kind Kind.Compare refl meets_constant >>= λ compares.
+                            of_kind Kind.Branch refl meets_constant >>= λ branches.
+                            of_kind Kind.Frame refl (λ position.
+                              let op = op_at program position in
+                              both (below op.c (length program.objects))
+                                (decided (dec_le op.d (object_size program.objects op.c))))
+                            >>= λ frames.
+                                of_kind Kind.Incoming refl (λ position. any_below position λ from.
+                                  both (below from position) (
+                                    both (between Kind.Incoming from position)
+                                      (either (equal from 0) (has_kind from Kind.Call))))
+                                >>= λ come_first.
+                                    of_kind Kind.Outgoing refl (λ position. any_below count λ to.
+                                      both (below position to) (
+                                        both (between Kind.Outgoing position to) (
+                                          either (has_kind to Kind.Call)
+                                            (has_kind to Kind.Return))))
+                                    >>= λ go_last.
+                                        of_kind Kind.Outgoing refl (λ first.
+                                          of_kind Kind.Outgoing refl λ second.
+                                            assuming (dec_lt first second) (
+                                              refuted (
+                                                ℕ_discrete (key_of (op_at program first))
+                                                  (key_of (op_at program second)))))
+                                        >>= λ keys_differ.
+                                            labeled jumps
+                                              (λ label from. which (target program from label))
+                                            >>= λ jumps_land.
+                                                labeled loops (λ outer start.
+                                                  with_label loop_ends outer λ end.
+                                                    labeled jumps λ label from.
+                                                      with_label labels label λ to.
+                                                        assuming (dec_lt start to) (
+                                                          assuming (dec_lt to end)
+                                                            (below start from)))
+                                                >>= λ one_way_in.
+                                                    labeled binders (λ label first.
+                                                      with_label binders label (equal first))
+                                                    >>= λ binds_once.
+                                                        labeled loops (λ label _.
+                                                          any_below count λ end.
+                                                            passes
+                                                            (is_loop_end label (op_at program end)))
+                                                        >>= λ loops_end.
+                                                            labeled loop_ends (λ label end.
+                                                            both
+                                                            (any_below count λ start.
+                                                            both
+                                                            (passes
+                                                            (is_loop label (op_at program start)))
+                                                            (below start end))
+                                                            (with_label loop_ends label
+                                                            λ other. equal other end))
+                                                            >>= λ ends_once.
+                                                            labeled loops (λ outer start.
+                                                            with_label loop_ends outer λ end.
+                                                            labeled loops λ inner inner_start.
+                                                            with_label loop_ends inner λ inner_end.
+                                                            assuming (dec_lt start inner_start) (
+                                                            either (below end inner_start)
+                                                            (below inner_end end)))
+                                                            >>= λ loops_nest.
+                                                            labeled loops (λ label start.
+                                                            with_label loop_ends label λ end.
+                                                            with_label jumps label λ from.
+                                                            both (below start from)
+                                                            (below from end))
+                                                            >>= λ stay_inside.
+                                                            labeled jumps (λ label from.
+                                                            with_label labels label (below from))
+                                                            >>= λ go_forward.
+                                                            each_room (λ object room.
+                                                            either (below room.outer object) (
+                                                            decided
+                                                            (dec_le (2 ^ 32 - 3) room.outer)))
+                                                            >>= λ scopes.
+                                                            each_room (λ _ room.
+                                                            both
+                                                            (both (below 0 room.align)
+                                                            (equal (64 % room.align) 0))
+                                                            (both
+                                                            (decided (dec_le room.size (2 ^ 25)))
+                                                            (assuming
+                                                            (ℕ_discrete room.outer (2 ^ 32 - 2))
+                                                            (both (decided (dec_le room.align 8))
+                                                            (equal (room.size % 8) 0)))))
+                                                            >>= λ aligned. some (record {
+                                                            is_small = (is_small.0, is_small.1.0,
+                                                            is_small.1.1);
+                                                            starts_with_any = starts;
+                                                            operands_come_first = operands;
+                                                            are_valid =
+                                                            λ position _. are_valid position;
+                                                            bytes_meet_constants = λ position.
+                                                            elim [
+                                                              | inl it ↦ compares position it
+                                                              | inr it ↦ branches position it
+                                                            ];
+                                                            classes_are_true = classes_are_true;
+                                                            sides_are_right = sides_are_right;
+                                                            frames_exist = λ position is_it.
+                                                            (frames position is_it).0;
+                                                            frames_point_inside = λ position is_it.
+                                                            (frames position is_it).1;
+                                                            words_come_first = λ position is_it.
+                                                            let (from, it) =
+                                                            come_first position is_it in
+                                                            (from, it.0, it.1.0, it.1.1);
+                                                            words_go_last = λ position is_it.
+                                                            let (to, it) = go_last position is_it in
+                                                            (to, it.0, it.1.0, it.1.1);
+                                                            keys_differ =
+                                                            λ first second order are _.
+                                                            keys_differ first are.0 second are.1
+                                                            order;
+                                                            jumps_land = jumps_land;
+                                                            loops_have_one_way_in =
+                                                            λ outer start end label from to loop
+                                                            jumps_to is_label inside.
+                                                            one_way_in outer start loop.starts end
+                                                            loop.ends label from jumps_to to
+                                                            is_label inside.0 inside.1;
+                                                            binds_once =
+                                                            λ label first second one other.
+                                                            binds_once label first
+                                                            (in_either _ _ one) second
+                                                            (in_either _ _ other);
+                                                            loops_end = λ label start is_start.
+                                                            let (end, is_end) =
+                                                            loops_end label start is_start in
+                                                            (end,
+                                                            record {
+                                                            starts = is_start;
+                                                            ends = is_end;
+                                                            });
+                                                            ends_once = λ label end is_end.
+                                                            let ((start, it), alone) =
+                                                            ends_once label end is_end in
+                                                            (start,
+                                                            record { starts = it.0; ends = is_end },
+                                                            it.1, alone);
+                                                            loops_nest =
+                                                            λ outer inner start end inner_start
+                                                            inner_end loop other.
+                                                            loops_nest outer start loop.starts end
+                                                            loop.ends inner inner_start other.starts
+                                                            inner_end other.ends;
+                                                            jumps_stay_inside =
+                                                            λ label start end from loop.
+                                                            stay_inside label start loop.starts end
+                                                            loop.ends from;
+                                                            jumps_go_forward =
+                                                            λ label from to jumps_to.
+                                                            go_forward label from jumps_to to;
+                                                            scopes_come_first = scopes;
+                                                            are_aligned = λ object room is_there.
+                                                            let it = aligned object room is_there in
+                                                            (it.0.0, it.0.1, it.1.0, it.1.1);
+                                                            })
+
+-- ## The samples
+
+pub subtracting_is_shaped : IsShaped subtracting
+unfolding dec_le dec_lt find_target same_kind ℕ_discrete
+subtracting_is_shaped = found (shape subtracting refl) refl
+
+pub storing_forever_is_shaped : IsShaped storing_forever
+unfolding dec_le dec_lt find_target same_kind ℕ_discrete
+storing_forever_is_shaped = found (shape storing_forever refl) refl
+
+pub promoted_is_shaped : IsShaped promoted
+unfolding dec_le dec_lt find_target same_kind ℕ_discrete
+promoted_is_shaped = found (shape promoted refl) refl
+
+pub swapped_is_shaped : IsShaped swapped
+unfolding dec_le dec_lt find_target same_kind ℕ_discrete
+swapped_is_shaped = found (shape swapped refl) refl
+
+pub aborting_is_shaped : IsShaped aborting
+unfolding dec_le dec_lt find_target same_kind ℕ_discrete
+aborting_is_shaped = found (shape aborting refl) refl

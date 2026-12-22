@@ -1,0 +1,149 @@
+// Copyright 2018 Developers of the Rand project.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! The source of every choice that the semantics leaves open.
+
+/// A SplitMix64 generator, and an oracle for the choices that an exploration enumerates.
+///
+/// With a script, `pick` replays it and then takes the first of each choice, and records how many
+/// there were, so the explorer can enumerate the rest. Other choices, such as addresses, stay
+/// with the generator, and so are the same each time a script is replayed.
+#[derive(Drop)]
+pub(crate) struct Choices {
+    state: u64,
+    pub(crate) has_one_nan: bool,
+    pub(crate) has_chosen_nan: bool,
+    pub(crate) is_opaque_step: bool,
+    pub(crate) script: Option<Script>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Script {
+    pub(crate) picks: Vec<u32>,
+    /// How many of a choice there were, for each pick made so far.
+    pub(crate) counts: Vec<u32>,
+    /// Whether an atomic read takes the latest write, as under sequential consistency.
+    pub(crate) is_sequential: bool,
+    /// Whether a predicate is being judged, so every pick is the first and nothing is recorded.
+    pub(crate) is_judging: bool,
+    /// Whether a pick in the script was out of range.
+    pub(crate) has_diverged: bool,
+    /// How many picks had been made when an atomic access last took a write older than the latest.
+    pub(crate) last_stale: Option<usize>,
+}
+
+impl Clone for Choices {
+    fn clone(&self) -> Self {
+        Choices {
+            state: self.state,
+            has_one_nan: self.has_one_nan,
+            has_chosen_nan: self.has_chosen_nan,
+            is_opaque_step: self.is_opaque_step,
+            script: self.script.clone(),
+        }
+    }
+}
+
+impl Choices {
+    pub(crate) fn new(seed: u64, has_one_nan: bool) -> Self {
+        Choices {
+            state: seed,
+            has_one_nan,
+            has_chosen_nan: false,
+            is_opaque_step: false,
+            script: None,
+        }
+    }
+
+    pub(crate) fn is_scripted(&self) -> bool {
+        self.script.is_some()
+    }
+
+    /// Whether an atomic read must take the latest write.
+    pub(crate) fn takes_latest(&self) -> bool {
+        match &self.script {
+            Some(script) => script.is_sequential || script.is_judging || self.is_opaque_step,
+            None => false,
+        }
+    }
+
+    pub(crate) fn picks_made(&self) -> usize {
+        match &self.script {
+            Some(script) => script.counts.len(),
+            None => 0,
+        }
+    }
+
+    /// A choice that an exploration enumerates. Without a script, it is random.
+    pub(crate) fn pick(&mut self, count: usize) -> usize
+        requires { 0 < count }
+        ensures { result < count }
+    {
+        self.pick_or_record(count, false)
+    }
+
+    /// The thread that takes the next step. It is recorded even with no other, so that a script
+    /// says where each step starts.
+    pub(crate) fn pick_thread(&mut self, count: usize) -> usize
+        requires { 0 < count }
+        ensures { result < count }
+    {
+        self.pick_or_record(count, true)
+    }
+
+    fn pick_or_record(&mut self, count: usize, is_recorded: bool) -> usize
+        requires { 0 < count }
+        ensures { result < count }
+    {
+        let Some(script) = &mut self.script else {
+            return self.below(count);
+        };
+        if script.is_judging || count == 1 && !is_recorded {
+            return 0;
+        }
+        let made = script.counts.len();
+        let wanted = match script.picks.get(made) {
+            Some(&pick) => pick as usize,
+            None => {
+                script.picks.push(0);
+                0
+            }
+        };
+        script.counts.push(count as u32);
+        if wanted < count {
+            wanted
+        } else {
+            script.has_diverged = true;
+            0
+        }
+    }
+
+    pub(crate) fn bits(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    pub(crate) fn below(&mut self, count: usize) -> usize
+        requires { 0 < count }
+        ensures { result < count }
+    {
+        self.bits() as usize % count
+    }
+
+    pub(crate) fn one_in(&mut self, count: usize) -> bool
+        requires { 0 < count }
+    {
+        self.below(count) == 0
+    }
+}

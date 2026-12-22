@@ -1,0 +1,492 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR allocates, loads and stores a block in the shadow, where the machine makes no access.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, changed, hidden_offset, mark_of
+from Rattle.flat_ir.specs.Program use Placement, Program, address_of
+use Rattle.flat_ir.specs.Words as Flat
+from Rattle.flat_ir.specs.Words use Word, unknown_byte
+from Rattle.flat_ir.types use Room
+from Rattle.flat_rules.specs.Holding use AreHidden, Hiding, Stands
+from Rattle.flat_rules.specs.Lemmas.Accesses use StandsFor, still_stands
+from Rattle.flat_rules.specs.Lemmas.Idling use HasIdled
+from Rattle.flat_rules.specs.Running use IsRunning
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points, SpillsArePrivate, held_at
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use IsLive
+from Rattle.o3_rules.specs.Lemmas.Machine.Moving use
+    by_local, holds_more, is_constant, laid_out_after, moved, same_in_place
+from Rattle.o3_rules.specs.Lemmas.Machine.Storage use HasChanged, top_is_low
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Describes, Goes, IsInFrame, IsLaidOut, IsUnderFrame, setting
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_own, is_private, is_real, own_part
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use MayFollow, at_builtin, resumed
+from RattleFunction.Proofs.Blocks use
+    PointsInto, by_equality, by_test, load_is_possible, load_reads, set_changes, store_is_possible,
+    store_writes
+from RattleFunction.Proofs.Frame use
+    Grows, Slots, change_agrees, change_grows, or_else, own_found, same_place, stack_is_low,
+    with_slot, with_slot_elsewhere, with_slot_here
+from RattleFunction.Proofs.Moves use loaded_byte, mapped_done
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use from_offset, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use only_if
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use access_at
+from RattleMemory.Memory use Block, Memory, block_id, load_bytes, new_block, stack, store_bytes
+from RattleMemory.Result use done
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from native.Nat use dvd-add, dvd_of_mod-eq-zero, dvd_trans, mod-eq-zero_of_dvd
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Where an object is
+
+aligned_sum : (base offset align most : ℕ)
+    → base % most ≡ 0
+    → most % align ≡ 0
+    → offset % align ≡ 0
+    → (base + offset) % align ≡ 0
+aligned_sum _ _ align most whole divides part = mod-eq-zero_of_dvd align (
+    dvd-add align
+      (dvd_trans align (dvd_of_mod-eq-zero align divides) (dvd_of_mod-eq-zero most whole))
+      (dvd_of_mod-eq-zero align part))
+
+mod _ {call : Activation} {program : Program} {placement : Placement}
+    (running : IsRunning call program placement) (object : ℕ) (room : Room)
+    (found : get_elem? program.objects object ≡ some room) where
+  pub object_is_aligned :
+      64 % room.align ≡ 0 → address_of placement call.frame.base object % room.align ≡ 0
+  object_is_aligned divides =
+      let is_placement = running.is_placement in
+      let inside = is_placement.inside object room found in
+      let part = is_placement.aligned object room found in
+      by_test (placement.is_hidden object)
+        (λ hidden. aligned_sum _ _ room.align 64 (rw hidden (omega only)) divides part)
+        λ shown.
+          aligned_sum _ _ room.align 16
+            (rw shown (call.is_placed.is_aligned (grind_qf only (inside, shown, running.has_area))))
+            (is_placement.narrow object room found shown) part
+
+  mod _ {memory : Memory} {any_bytes : Bytes}
+      (well_formed : IsWellFormed (setting call) memory any_bytes) where
+    base_is_low : call.frame.base + placement.area < 2 ^ 47
+    base_is_low =
+        omega only
+          (top_is_low call well_formed, call.is_below, call.is_placed.is_inside, running.has_area)
+
+    abbrev pub Holds : (start size : ℕ) → Type 0
+    Holds start size =
+        let first = address_of placement call.frame.base object in
+        (first ≤ start) × (start + size ≤ first + room.size)
+
+    pub part_is_placed : (start size : ℕ)
+        → Holds start size
+        → IsInFrame call (range start size) ⊎ IsUnderFrame call (range start size)
+    part_is_placed _ _ fits =
+        let inside = running.is_placement.inside object room found in
+        by_test (placement.is_hidden object)
+          (λ hidden.
+            let ends : placement.offset object + room.size ≤ 2 ^ 15 * (placement.area + 1) =
+              grind_qf only (inside, hidden) in
+            inr (
+              grind_qf only
+                (ends, rw hidden at fits, base_is_low, call.is_placed.is_inside, running.has_area)))
+          λ shown.
+            let ends : (placement.offset object + room.size ≤ placement.area)
+                × (0 < placement.area) =
+              grind_qf only (inside, shown) in
+            inl (inl (grind_qf only (ends, rw shown at fits, running.has_area)))
+
+    pub object_is_placed : (size : ℕ)
+        → size ≤ room.size
+        → let part = range (address_of placement call.frame.base object) size in
+          IsInFrame call part ⊎ IsUnderFrame call part
+    object_is_placed size fits = part_is_placed _ size (omega only, omega only fits)
+
+    -- A function that may call keeps its objects where a callee leaves them alone.
+    pub part_is_in_frame : (start size : ℕ)
+        → Holds start size
+        → placement.may_call ≡ true
+        → IsInFrame call (range start size)
+    part_is_in_frame _ _ fits may_call =
+        let inside = running.is_placement.inside object room found in
+        by_test (placement.is_hidden object)
+          (λ hidden.
+            let ends : (placement.offset object + room.size ≤ 2 ^ 15 * placement.area)
+                × (0 < placement.area) =
+              grind_qf only (inside, hidden, may_call) in
+            inl (grind_qf only (ends, rw hidden at fits, base_is_low, running.has_area)))
+          λ shown.
+            let ends : (placement.offset object + room.size ≤ placement.area)
+                × (0 < placement.area) =
+              grind_qf only (inside, shown) in
+            inl (grind_qf only (ends, rw shown at fits, running.has_area))
+
+    pub object_is_word :
+        let start = address_of placement call.frame.base object in
+        (0 < start)
+        × (start + room.size < 2 ^ 64)
+        × (placement.is_hidden object ≡ false → start + room.size < 2 ^ 47)
+    object_is_word =
+        let inside = running.is_placement.inside object room found in
+        let is_positive =
+          (stack_is_low (setting call) memory any_bytes call.frame.base well_formed
+            (grind_qf only (call.is_placed.is_inside, call.is_at_entry.is_on_stack))).0 in
+        by_test (placement.is_hidden object)
+          (λ hidden.
+            let ends : placement.offset object + room.size ≤ 2 ^ 15 * (placement.area + 1) =
+              grind_qf only (inside, hidden) in
+            rw hidden (omega only, omega only (ends, base_is_low),
+              λ never. absurd (false≢true (sym never))))
+          λ shown.
+            let ends : placement.offset object + room.size ≤ placement.area =
+              grind_qf only (inside, shown) in
+            rw shown (omega only is_positive, omega only (ends, base_is_low),
+              λ _. omega only (ends, base_is_low))
+
+pub hidden_is_high : (placement : Placement) (base object : ℕ)
+    → placement.is_hidden object ≡ true
+    → 2 ^ 63 ≤ address_of placement base object
+hidden_is_high _ _ _ hidden = rw hidden (omega only)
+
+pub hidden_offset_is :
+    (program : Program) (placement : Placement) (now : State) (pointer start width object : ℕ)
+    (room : Room)
+    → let first = address_of placement now.base object in
+      mark_of program placement now pointer ≡ some object
+      → get_elem? program.objects object ≡ some room
+      → placement.is_hidden object ≡ true
+      → (first ≤ start) × (start + width ≤ first + room.size)
+      → hidden_offset program placement now pointer start width ≡ some (object, start - first)
+hidden_offset_is _ placement now _ start width object room marked found hidden inside =
+    let first = address_of placement now.base object in
+    let reaches : placement.is_hidden object
+          && leb first start
+          && leb (start + width) (first + room.size)
+        ≡ true =
+      grind_qf only (hidden, inside) in
+    rw (marked, found) (ap (λ test. only_if test (object, start - first)) reaches)
+
+-- ## MIR's side
+
+mod _ (this : Activation) {slots : Slots} {now : MirState} (laid_out : IsLaidOut this slots now)
+    (id : BlockId) (part : Block) (is_slot : slots id ≡ some part)
+    (is_hidden : is_real part ≡ false) where
+  -- This follows `hidden_block` in `RattleFunction.Proofs.Moves`.
+  slot_is_block :
+      (get_elem? now.memory id ≡ some part) × (part.live && is_own (setting this) part ≡ true)
+  slot_is_block =
+      let (own, found, is_live, erased) = own_found (setting this) now.memory id part (
+        laid_out.blocks id
+        ∙ ap (λ it. or_else it (own_part (setting this) this.start.memory id)) is_slot) in
+      let not_real : is_real own ≡ false =
+        ap (λ it. is_real (record part { addresses = it }))
+          (same_place (setting this) (is_real own) own part erased).0
+        ∙ is_hidden in
+      let same : own ≡ part =
+        ap (λ it. cond it (record own { contents = λ _. uninit; exposed = false }) own)
+          (sym not_real)
+        ∙ erased in
+      (found ∙ ap some same,
+        ap (λ (it : Block). it.live && is_own (setting this) it) (sym same) ∙ is_live)
+
+  mod _ (pointer : Pointer) (has_id : block_id pointer ≡ some id) where
+    pub may_follow_hidden : MayFollow (setting this) now.memory pointer
+    may_follow_hidden other is_it =
+        let same : other ≡ id = some-injective other id (sym is_it ∙ has_id) in
+        rw (same, slot_is_block.0) (grind_qf only slot_is_block.1)
+
+    is_reached : (size : ℕ) (other : BlockId) (block : Block)
+        → PointsInto now.memory pointer size (other, block)
+        → (other ≡ id)
+          × (block ≡ part)
+          × (is_inside (range pointer.address size) part.addresses ≡ true)
+    is_reached size other block points =
+        let same_id : other ≡ id = some-injective other id (sym points.0 ∙ has_id) in
+        let same : block ≡ part =
+          some-injective block part
+            (sym points.1 ∙ ap (get_elem? now.memory) same_id ∙ slot_is_block.0) in
+        (same_id, same, rw (← same) (grind_qf only points.2))
+
+    abbrev pub written : (size : ℕ) → Mir.Bytes → Block
+    written size stored = record part {
+      contents = overwrite (range pointer.address size) stored part.contents;
+    }
+
+    pub record HasWritten (size : ℕ) (stored : Mir.Bytes) (thread : Thread) (later : MirState)
+        : Type 0 where
+      pub is_inside : is_inside (range pointer.address size) part.addresses ≡ true
+      pub is_live : IsLive later.memory pointer size
+      pub changed :
+          HasChanged this now later thread (with_slot slots id (some (written size stored)))
+      pub same_private : (address : ℕ)
+          → is_private (setting this) later.memory address
+            ≡ is_private (setting this) now.memory address
+
+    has_written : (size : ℕ) (stored : Mir.Bytes) (thread : Thread)
+        → PointsInto now.memory pointer size (id, part)
+        → HasWritten size stored thread (
+            moved now thread
+              (set now.memory id (written size stored))
+              (access_at pointer size true false))
+    has_written size stored thread points =
+        let new = written size stored in
+        let after = set now.memory id new in
+        let access = access_at pointer size true false in
+        let (found, is_live) = slot_is_block in
+        let changes = set_changes now.memory id part new found in
+        let grows : Grows (setting this) now.memory after = change_grows changes λ other also.
+          let equal = some-injective part other (sym found ∙ also) in
+          (λ i. (equal i).kind, λ i. (equal i).addresses) in
+        let same_bytes =
+          λ (address : ℕ). same_in_place (has_byte address) changes part found refl refl in
+        let same_private = λ (address : ℕ).
+          ap (λ taken. in_range (setting this).stack address && not taken) (same_bytes address) in
+        record {
+          is_inside = grind_qf only points.2;
+          is_live = λ _. (id, new, (has_id, changes.here, points.2, points.3));
+          changed = record {
+            thread = refl;
+            holds_more = holds_more this now thread after access λ address. inl (same_bytes address,
+                same_in_place (is_constant address) changes part found refl refl);
+            frames = refl;
+            tables = refl;
+            is_laid_out =
+                laid_out_after this laid_out (moved now thread after access) changes
+                  (with_slot slots id (some new)) refl grows
+                  (λ address spilled.
+                    same_private address ∙ laid_out.spills_are_private address spilled)
+                  (with_slot_elsewhere slots id (some new))
+                  ((λ i. only_if (is_live i) (
+                      cond (is_hidden i) (record part { contents = λ _. uninit; exposed = false })
+                        new))
+                    ∙ ap (λ it. or_else it (own_part (setting this) this.start.memory id))
+                        (sym (with_slot_here slots id (some new))))
+                  λ other is_other.
+                    let same =
+                      some-injective new other
+                        (sym (with_slot_here slots id (some new)) ∙ is_other) in
+                    rw (← same) (laid_out.are_new id part is_slot);
+            memory = grows;
+            agrees = λ bytes agrees. record {
+              agree =
+                  change_agrees changes (Describes this now) bytes bytes grows agrees.agree
+                    (λ address has. absurd (grind_qf only (has, is_hidden))) λ _ _ _ _ _ _. refl;
+              keeps_callers = agrees.keeps_callers;
+              are_bytes = agrees.are_bytes;
+              has_image = agrees.has_image;
+              has_tables = agrees.has_tables;
+            };
+          };
+          same_private = same_private;
+        }
+
+    mod _ {points : Points this.mid} {mir mid : Bool} {Holds : this.mid.S → Bytes → Type 0}
+        (size align : ℕ) (callers : List Caller) (has_bytes : 0 < size) where
+      pub by_hidden_load : (next : Mir.Bytes → Computation)
+          → now.thread ≡ at_builtin (on_memory (load pointer size align)) next callers
+          → ((loaded : Mir.Bytes) (later : MirState)
+              → HasIdled this now later (resumed (next loaded) callers)
+              → (is_inside (range pointer.address size) part.addresses ≡ true)
+                × IsLive now.memory pointer size
+              → ((i : ℕ) → i < size → loaded i ≡ part.contents (pointer.address + i))
+              → Goes this points true mid later Holds)
+          → Goes this points mir mid now Holds
+      by_hidden_load next is_at rest =
+          let Next : MirState → Type 0 = λ later.
+            (loaded : Mir.Bytes) × HasIdled this now later (resumed (next loaded) callers)
+            × ((is_inside (range pointer.address size) part.addresses ≡ true)
+                × IsLive now.memory pointer size)
+            × ((i : ℕ) → i < size → loaded i ≡ part.contents (pointer.address + i)) in
+          by_local this (load pointer size align) next callers tt Next is_at
+            (λ _ _. (may_follow_hidden, λ _. load_is_possible now.memory pointer size align,
+              λ _ answer memory performed.
+                let (loaded, went, same) =
+                  mapped_done (load_bytes now.memory pointer size align) (λ it. (it, now.memory))
+                    (answer, memory) performed in
+                let (other, block, reached, gives) =
+                  load_reads now.memory pointer size align loaded has_bytes went in
+                let (_, same_block, inside) = is_reached size other block reached in
+                let access = access_at pointer size false false in
+                let more =
+                  holds_more this now (resumed (next loaded) callers) now.memory access
+                    λ _. inl (refl, refl) in
+                subst
+                  (λ (it : Mir.Bytes × Memory).
+                    let later = moved now (resumed (next it.0) callers) it.1 access in
+                    Next later
+                    × held_at this.frame now ≼ held_at this.frame later
+                    × SpillsArePrivate this.frame it.1)
+                  same ((loaded,
+                      record {
+                        thread = refl;
+                        holds_more = more;
+                        memory = refl;
+                        frames = ap (λ thread. frames_after thread now.frames) is_at;
+                        tables = refl;
+                      },
+                      (inside, λ _. (other, block, reached)),
+                      λ i early.
+                        (λ j. sym gives j i)
+                        ∙ loaded_byte size (from_offset pointer.address block.contents) i early
+                        ∙ λ j. (same_block j).contents (pointer.address + i)),
+                    more, laid_out.spills_are_private)))
+            λ later (loaded, idled, inside, each). rest loaded later idled inside each
+
+      pub by_hidden_store : (stored : Mir.Bytes) (next : Unit {0} → Computation)
+          → now.thread ≡ at_builtin (on_memory (store pointer size align stored)) next callers
+          → ((later : MirState)
+              → HasWritten size stored (resumed (next tt) callers) later
+              → Goes this points true mid later Holds)
+          → Goes this points mir mid now Holds
+      by_hidden_store stored next is_at =
+          let thread = resumed (next tt) callers in
+          by_local this (store pointer size align stored) next callers tt
+            (HasWritten size stored thread) is_at
+            λ _ _. (may_follow_hidden, λ _. store_is_possible now.memory pointer size align stored,
+              λ _ answer memory performed.
+                let (_, went, same) =
+                  mapped_done (store_bytes now.memory pointer size align stored) (λ it. (tt, it))
+                    (answer, memory) performed in
+                let (other, block, reached, gives) =
+                  store_writes now.memory pointer size align stored memory has_bytes
+                    (went ∙ ap (λ (pair : Unit {0} × Memory). done pair.1) same) in
+                let (same_id, same_block, _) = is_reached size other block reached in
+                let is_after : set now.memory id (written size stored) ≡ memory =
+                  rw (same_id, same_block) at gives in
+                let it =
+                  subst
+                    (λ after.
+                      HasWritten size stored thread
+                        (moved now thread after (access_at pointer size true false)))
+                    is_after
+                    (has_written size stored thread (rw (same_id, same_block) at reached)) in
+                (it, it.changed.holds_more, it.changed.is_laid_out.spills_are_private))
+
+-- ## The program's side
+
+-- No other live block is this object.
+abbrev pub IsAlone : Hiding → Slots → BlockId → (object : ℕ) → Type 0
+IsAlone hiding slots id object =
+    (other : BlockId) (part : Block)
+    → slots other ≡ some part
+    → hiding other ≡ some object
+    → other ≡ id
+
+mod _ (this : Activation) (hiding : Hiding) (now : MirState) (placement : Placement) (slots : Slots)
+    (s : State) (are_hidden : AreHidden this hiding now placement slots s) where
+  pub still_hidden : (later : MirState)
+      → Grows (setting this) now.memory later.memory
+      → later.tables ≡ now.tables
+      → AreHidden this hiding later placement slots s
+  still_hidden later grows tables id block object is_slot hides =
+      let (hidden, starts, each) = are_hidden id block object is_slot hides in
+      (hidden, starts,
+        λ i inside. still_stands this hiding now later _ _ grows tables (each i inside))
+
+  pub hidden_after_freeing :
+      (id : BlockId) → AreHidden this hiding now placement (with_slot slots id none) s
+  hidden_after_freeing id other block object is_slot =
+      by_equality other id
+        (λ same. absurd (cc only (with_slot_here slots id none, rw same at is_slot)))
+        λ differs.
+          are_hidden other block object
+            (sym (with_slot_elsewhere slots id none other differs) ∙ is_slot)
+
+  mod _ (id : BlockId) (object : ℕ) (hides : hiding id ≡ some object) where
+    -- One block and its object change together.
+    hidden_after_change : (new : Block) (contents : ℕ → Flat.Byte)
+        → IsAlone hiding slots id object
+        → placement.is_hidden object ≡ true
+        → new.addresses.start ≡ address_of placement s.base object
+        → ((i : ℕ)
+            → i < new.addresses.size
+            → Stands this hiding now (new.contents (new.addresses.start + i)) (contents i))
+        → AreHidden this hiding now placement
+            (with_slot slots id (some new))
+            (record s { hidden = changed s.hidden object contents })
+    hidden_after_change new contents alone hidden starts each other block own is_slot hides_other =
+        by_equality other id
+          (λ same.
+            let same_block : block ≡ new =
+              some-injective block new (
+                sym is_slot
+                ∙ ap (with_slot slots id (some new)) same
+                ∙ with_slot_here slots id _) in
+            let same_object : own ≡ object =
+              some-injective own object (sym hides_other ∙ ap hiding same ∙ hides) in
+            let test : eqb object object ≡ true = grind_qf only in
+            rw (same_block, same_object, test) (hidden, starts, each))
+          λ differs.
+            let was_slot = sym (with_slot_elsewhere slots id (some new) other differs) ∙ is_slot in
+            let test : eqb own object ≡ false =
+              by_test (eqb own object)
+                (λ equal.
+                  let same : own ≡ object = grind_qf only equal in
+                  absurd (differs (alone other block was_slot (hides_other ∙ ap some same))))
+                λ it. it in
+            rw test (are_hidden other block own was_slot hides_other)
+
+    pub hidden_after_allocating : (size : ℕ)
+        → IsAlone hiding slots id object
+        → placement.is_hidden object ≡ true
+        → AreHidden this hiding now placement
+            (with_slot slots id (
+              some (new_block stack (range (address_of placement s.base object) size) λ _. uninit)))
+            (record s { hidden = changed s.hidden object λ _. unknown_byte })
+    hidden_after_allocating _ alone hidden = hidden_after_change _ _ alone hidden refl λ _ _. tt
+
+    mod _ (part : Block) (is_slot : slots id ≡ some part) (start offset size : ℕ)
+        (has_offset : start ≡ address_of placement s.base object + offset) where
+      pub hidden_after_store : (stored : Mir.Bytes) (it : Word)
+          → IsAlone hiding slots id object
+          → StandsFor this hiding now size stored it
+          → AreHidden this hiding now placement
+              (with_slot slots id (
+                some
+                  (record part { contents = overwrite (range start size) stored part.contents })))
+              (record s {
+                hidden = changed s.hidden object λ other.
+                    cond
+                      (leb offset other && ltb other (offset + size))
+                      (it (other - offset))
+                      (s.hidden object other);
+              })
+      hidden_after_store stored it alone stands =
+          let (hidden, starts, each) = are_hidden id part object is_slot hides in
+          hidden_after_change _ _ alone hidden starts λ i inside.
+            by_test (leb offset i && ltb i (offset + size))
+              (λ written_here.
+                let is_in : in_range (range start size) (part.addresses.start + i) ≡ true =
+                  grind_qf only (written_here, starts, has_offset) in
+                let back : (part.addresses.start + i - start ≡ i - offset) × (i - offset < size) =
+                  grind_qf only (written_here, starts, has_offset) in
+                rw (written_here, is_in, back.0) (stands (i - offset) back.1))
+              λ elsewhere.
+                let is_out : in_range (range start size) (part.addresses.start + i) ≡ false =
+                  grind_qf only (elsewhere, starts, has_offset) in
+                rw (elsewhere, is_out) (each i inside)
+
+      pub loaded_from_hidden : (loaded : Mir.Bytes)
+          → is_inside (range start size) part.addresses ≡ true
+          → ((i : ℕ) → i < size → loaded i ≡ part.contents (start + i))
+          → StandsFor this hiding now size loaded λ i. s.hidden object (offset + i)
+      loaded_from_hidden loaded inside same i early =
+          let (_, starts, each) = are_hidden id part object is_slot hides in
+          let place : (start + i ≡ part.addresses.start + (offset + i))
+              × (offset + i < part.addresses.size) =
+            grind_qf only (inside, early, starts, has_offset) in
+          subst⁻¹ (λ b. Stands this hiding now b (s.hidden object (offset + i)))
+            (same i early ∙ ap part.contents place.0) (each (offset + i) place.1)

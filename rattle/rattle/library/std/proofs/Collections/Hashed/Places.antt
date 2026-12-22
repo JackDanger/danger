@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What reading, writing or emptying the slot of a key does to the look-ups.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Traits.Cmp use IsEquivalence
+from Rattle.std.specs.Collections.Hashed use
+    Assigns, Gives, Inserts, IsMap, IsSameMap, Lends, Map, Passes, Renews, Set, lookup, lookup_key
+from Rattle.std.specs.Collections.RawMap use
+    HasEntry, IsValid, Raw, Takes, Writes, entries, index_of
+from Rattle.std.specs.Lemmas.Distinct use IsClass, exchanges, overwrites, present, removes
+from Rattle.std.specs.Lemmas.Hashed use by_option
+from RattleOwnership.References use MutValue
+from native.List use get_elem?, set
+from std.Bool use Bool, true
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ◌∙◌, ◌≡◌
+
+mod _ {K V : Type 0} where
+  abbrev pub IsAt : Raw K V → (test : K → Bool) (slot : ℕ) → Type 0
+  IsAt raw test slot = Passes (entries raw) test (index_of raw slot)
+
+  pub passes : (raw : Raw K V) (test : K → Bool) (slot : ℕ) (entry : K × V)
+      → HasEntry raw slot entry
+      → IsAt raw test slot
+      → test entry.0 ≡ true
+  passes _ _ _ _ at (_, found, e) = cc only (at, found, e)
+
+  pub still_at : {slot : ℕ} {key : K} {before after : V} {old new : Raw K V} (test : K → Bool)
+      → Writes slot (key, before) (key, after) old new
+      → IsAt old test slot
+      → IsAt new test slot
+  still_at {slot} {key} {before} {after} {old} test it at = ((key, after),
+      (λ i. get_elem? (it.sets i) (it.stays i))
+        ∙ at_set_same (entries old) (index_of old slot) _ (at_bound (entries old) _ it.was_at),
+      passes old test slot (key, before) it.was_at at)
+
+mod _ {K V : Type 0} {eq : K → K → Bool} {hash : K → ℕ → Type 0} where
+  mod _ (laws : IsEquivalence eq) {old : Raw K V} (valid : IsValid eq hash old) (test : K → Bool)
+      (class : IsClass eq test) where
+    pub read : (slot : ℕ) (entry : K × V)
+        → HasEntry old slot entry
+        → IsAt old test slot
+        → (lookup (entries old) test ≡ some entry.1)
+          × (lookup_key (entries old) test ≡ some entry.0)
+    read slot entry has at =
+        present laws _ entry valid.is_map class has (passes old test slot entry has at)
+
+    pub written : {slot : ℕ} {key : K} {before after : V} {new : Raw K V}
+        → Writes slot (key, before) (key, after) old new
+        → IsAt old test slot
+        → Lends eq hash test
+            (entries old)
+            (entries new)
+            (some (record { old = before; new = after }))
+    written {slot} {key} {before} {after} it at =
+        overwrites laws _ key before after valid.is_map class (passes old test slot _ it.was_at at)
+          it.was_at it.sets
+
+    pub taken : {slot : ℕ} {entry : K × V} {new : Raw K V}
+        → Takes slot entry old new
+        → IsAt old test slot
+        → (lookup_key (entries old) test ≡ some entry.0)
+          × (lookup (entries old) test ≡ some entry.1)
+          × Assigns eq hash test none (entries old) (entries new)
+    taken {slot} {entry} it at =
+        removes laws entry valid.is_map class (passes old test slot _ it.was_at at) it.moves
+
+  pub to_gives : (key : K) (old new : Map K V) (value : MutValue V)
+      → Lends eq hash (eq key) old new (some value)
+      → Gives eq hash key (λ _. ⊥) old new value
+  to_gives _ _ _ _ (had, assigns) = record {
+    if_present = λ _ e. cc only (had, e);
+    if_absent = λ e. cc only (had, e);
+    assigns = assigns;
+    stores = λ e. absurd (cc only (had, e));
+  }
+
+  pub from_gives : {key : K} {old new : Map K V} {value : MutValue V}
+      → Gives eq hash key (λ _. ⊥) old new value
+      → Lends eq hash (eq key) old new (some value)
+  from_gives {key} {old} it =
+      (elim (by_option (lookup old (eq key))) [
+        | inl e ↦ absurd (it.if_absent e)
+        | inr (had, e) ↦ cc only (e, it.if_present had e)
+      ],
+        it.assigns)
+
+  pub moved_first : {old now new : Map K V} (entry : K × V)
+      → IsSameMap eq hash old now
+      → Inserts eq hash entry now new
+      → Inserts eq hash entry old new
+  moved_first entry same (added, stores) =
+      (record {
+        was_map = same.was_map;
+        is_map = added.is_map;
+        count = grind only (added.count, same.count, same.lookups entry.0);
+        lookups = λ key. grind only (added.lookups key, same.lookups key);
+        keys = λ key both. added.keys key (grind only (both, same.lookups key)) ∙ same.keys key;
+      },
+        λ e. stores (same.lookups entry.0 ∙ e))
+
+  pub then_lent :
+      IsEquivalence eq
+      → (key : K) (start : V) (old now new : Map K V) (value : MutValue V)
+      → lookup old (eq key) ≡ none
+      → Inserts eq hash (key, start) old now
+      → Lends eq hash (eq key) now new (some value)
+      → Gives eq hash key (λ it. it ≡ start) old new value
+  then_lent laws key _ _ _ _ _ is_new (added, stores) (had, lent) = record {
+    if_present = λ _ e. absurd (cc only (e, is_new));
+    if_absent = λ _. grind only (had, added.lookups key, laws.refl key);
+    assigns = record {
+      was_map = added.was_map;
+      is_map = lent.is_map;
+      count = grind only (added.count, lent.count, had);
+      lookups = λ other. grind only (added.lookups other, lent.lookups other);
+      keys = λ other both.
+          lent.keys other (grind only (added.lookups other, lent.lookups other))
+          ∙ added.keys other (grind only (both, added.lookups other, lent.lookups other));
+    };
+    stores = λ e other same.
+        lent.keys other (grind only (added.lookups other, lent.lookups other))
+        ∙ stores e other same;
+  }
+
+mod _ {K : Type 0} {eq : K → K → Bool} {hash : K → ℕ → Type 0} (laws : IsEquivalence eq) (key : K)
+    (old new : Set K) where
+  pub renews_absent :
+      lookup old (eq key) ≡ none → Inserts eq hash (key, tt) old new → Renews eq hash key old new
+  renews_absent is_new (added, stores) = record {
+    was_set = added.was_map;
+    is_set = added.is_map;
+    count = added.count;
+    members = λ other. grind only (added.lookups other, laws.symm key other);
+    keys = λ other.
+        grind only
+          (added.lookups other, added.keys other, stores is_new other, laws.symm key other);
+  }
+
+  pub renews_present : (index : ℕ) (own : K × Unit {0})
+      → IsMap eq hash old
+      → HasAt old index own
+      → new ≡ set old index (key, tt)
+      → eq key own.0 ≡ true
+      → Renews eq hash key old new
+  renews_present index own valid found sets equal =
+      let (is_map, size, each) = exchanges laws index own (key, tt) valid found sets equal in
+      record {
+        was_set = valid;
+        is_set = is_map;
+        count = grind only (size, (present laws index own valid (laws.congr key) found equal).0);
+        members = λ other. grind only (each other).0;
+        keys = λ other. (each other).1;
+      }

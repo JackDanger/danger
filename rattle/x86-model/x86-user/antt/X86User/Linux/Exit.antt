@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The end of a thread or process.
+use X86.Base.Bits
+use X86.Init.{
+  Bool, Nat, [], eqBits, eqNat, false, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌++◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Translation.{AccessKind}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Linux.Children.{State-familyWithout}
+use X86User.Linux.Futex.{FutexKey-shared, State-isInternalFutex, State-validKey}
+use X86User.Linux.Interface.{Chance, ExitStatus, Notice, Request, interface}
+use X86User.Linux.Mm.FileMap.{MmState-writesFiles, pruneCache}
+use X86User.Linux.Mm.Pages.{MmState-mustFault, MmState-sharedAt}
+use X86User.Linux.Mm.Stack.{growToRefused}
+use X86User.Linux.Monad.{M, askEvenIfDying, chance, drain, notify, store32, when}
+use X86User.Linux.Robust.{exitRobustList, releasePiLocks, wakeOne}
+use X86User.Linux.State
+use X86User.Linux.State.{KernelTask, State, ThreadGroup-dying, setGroupExit, updateTask}
+use X86User.Machine.AddressSpace.{Buffer-word32}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, getModifyState, request}
+use X86User.Machine.KernelProg.{ThreadEnd, pure, ◌>>=◌, ◌>>◌}
+use X86User.Machine.KernelProg.KernelExit.{thread}
+use X86User.Machine.KernelProg.KernelProg.{exit}
+use X86User.Machine.KernelProg.KernelReq.{unpin}
+
+unfoldable pub setTidAddress : (i : Nat) (a : U64) → M U64
+setTidAddress i a = do
+  pure (State.task (← getModifyState (updateTask i λ t. record t { clearChildTid = a })) i).tid
+
+-- The last mask is kept, unless a call that waits under another mask was cut short or the thread
+-- was told to end.
+unfoldable pub removeTask : (i : Nat) (x : State) → State
+removeTask i x =
+    let id = (State.task x i).tid in
+    let stack = (State.task x i).altStack.size in
+    let last =
+      List.map
+        (λ (t : KernelTask). (t.tid,
+          if Option.isNone t.savedMask && ! ThreadGroup-dying x.group
+            then some t.blocked
+            else none))
+        (List.filter (λ t. t.thread == i) x.tasks) in
+    record x {
+      tasks = List.filter (λ t. t.thread != i) x.tasks;
+      picked = none;
+      ending =
+          List.filter (λ t. t.thread == i) x.tasks ++ List.filter (λ t. t.thread != i) x.ending;
+      lastMasks = last ++ List.filter (λ y. y.0 != id) x.lastMasks;
+      lastStacks = stack ∷ List.filter (λ y. y != stack) x.lastStacks;
+      pending = List.filter (λ g. g.processDirected || g.target != id) x.pending;
+    }
+
+unfoldable pub unpinAndDrain : M Unit
+unpinAndDrain = do request (unpin λ _. false); drain
+
+-- The last user of the space may leave alone the word to clear, which shows if it is shared. A
+-- dying process counts as leaving a private word, unless it `endsLate` or `vfork` made it. With
+-- no other thread and no shared mapping no one can see the store, so a bad word is passed over.
+unfoldable pub leavesWord : (x : State) (t : KernelTask) → M Bool
+leavesWord x t =
+    let key = FutexKey-shared t.clearChildTid in
+    let last =
+      List.all (x.current ∷ x.sharers) λ y. ThreadGroup-dying y.group || List.isEmpty y.tasks in
+    let prompt = ThreadGroup-dying x.group && ! x.endsLate && ! x.inVfork in
+    let unseen =
+      List.isEmpty x.sharers
+      && List.all x.tasks (λ y. y.thread == t.thread)
+      && ! List.any x.files λ v. v.shared in
+    if last && MmState-sharedAt x.mm (Bits.toNat key.address) 4
+    then chance Chance.lastUser
+    else pure ((prompt && State-isInternalFutex x key) || (unseen && ! State-validKey x key))
+
+-- What Linux does to memory at the end of a thread. It ignores a fault on the word to clear. In a
+-- `dying` process no waiter returns with a lock.
+unfoldable pub releaseThreadMemory : (t : KernelTask) (dying : Bool) → M Unit
+releaseThreadMemory t dying = do
+  exitRobustList t
+  when (! dying) (releasePiLocks t.thread)
+  when (t.clearChildTid != 0 # 64) do
+    x ← get
+    when (! (← leavesWord x t)) do
+      growToRefused x.mm [ Buffer-word32 t.clearChildTid AccessKind.write ]
+      when
+          (! MmState-mustFault x.mm AccessKind.write t.clearChildTid
+            || Bits.field t.clearChildTid 0 2 != 0)
+          (store32 t.clearChildTid (0 # 32))
+      wakeOne (FutexKey-shared t.clearChildTid)
+
+-- The state without the current process, unless it is the last.
+unfoldable pub dropProcess : (x : State) → State
+dropProcess x = Option.getD (Option.map pruneCache (State.focus x (State.spacesLeft x) λ _. true)) x
+
+-- A process ends with its last thread, and the run with the last process.
+unfoldable pub threadEnd : (i : Nat) (status : ExitStatus) (x : State) → ThreadEnd interface State
+threadEnd i status x =
+    let y = removeTask i x in
+    let left = record y {
+      threads = List.filter (◌!= i) x.threads;
+      family = State-familyWithout x i;
+    } in
+    let final = Option.getD x.groupExit status in
+    let root = if x.isRoot then some final else x.rootStatus in
+    if ! List.isEmpty left.threads
+    then record { state = left; notice = some Notice.threadExited; status = none }
+    else record {
+      state = record (dropProcess left) { rootStatus = root };
+      notice = some (Notice.finished final);
+      status = if State.alone x then root else none;
+    }
+
+-- If the first process is alone, the run ends without waiting for its other threads.
+unfoldable pub processEnd : (i : Nat) (status : ExitStatus) (x : State) → ThreadEnd interface State
+processEnd i status x =
+    let ending = setGroupExit status x in
+    if x.isRoot && State.alone x
+    then record { state = x; notice = none; status = ending.groupExit }
+    else threadEnd i status ending
+
+-- The world takes a last look at what was stored in files.
+unfoldable pub syncFiles : M Unit
+syncFiles = do when (MmState-writesFiles (← get).mm) (askEvenIfDying Request.syncAtExit)
+
+unfoldable pub syncAndExit : {α : Type 0} (i : Nat) (status : ExitStatus) → M α
+syncAndExit i status = do syncFiles; exit (thread (processEnd i status))
+
+unfoldable pub exitThread : {α : Type 0} (i : Nat) (status : ExitStatus) → M α
+exitThread i status = do
+  unpinAndDrain
+  x ← getModifyState (removeTask i)
+  releaseThreadMemory (State.task x i) (ThreadGroup-dying x.group)
+  if List.isEmpty (removeTask i x).tasks
+      then syncAndExit i status
+      else exit (thread (threadEnd i status))
+
+-- Files may be written, other processes are left, or the end of a thread in `tasks` touches memory
+-- or may cut a call.
+unfoldable pub State-exitObservable : (x : State) → Bool
+State-exitObservable x =
+    MmState-writesFiles x.mm
+    || ! State.alone x
+    || List.any x.tasks λ t. t.clearChildTid != 0 # 64 || t.robustList != 0 # 64 || t.exposed
+
+-- The world may hear of the end before any thread does.
+unfoldable pub endProcess : {α : Type 0} (i : Nat) (status : ExitStatus) → M α
+endProcess i status = do
+  unpinAndDrain
+  when (← chance Chance.endHeard) (notify (Notice.ending (some status)))
+  x ← getModifyState λ y. if ThreadGroup-dying y.group then y else setGroupExit status y
+  if ThreadGroup-dying x.group
+      then exitThread i status
+      else do releaseThreadMemory (State.task x i) true; syncAndExit i status
+
+-- If `exitObservable`, threads end one by one, each when it would next leave the kernel. The first
+-- caller ends the process, unless it is already dying.
+unfoldable pub exitGroup : {α : Type 0} (i : Nat) (status : ExitStatus) → M α
+exitGroup i status = do
+  x ← get
+  if ThreadGroup-dying x.group then exitThread i status
+      else if State-exitObservable x then endProcess i status
+      else exit (thread λ y. processEnd i status (record y { groupExit = none }))

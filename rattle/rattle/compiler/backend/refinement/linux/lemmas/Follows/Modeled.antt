@@ -1,0 +1,790 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model describes every state that is tied, and both machines look the same there.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Executable use Subscription, hear, outside, will_reply
+from Rattle.linux.specs.Lemmas.Follows.Buffers use
+    guards_for_write, thread_fills, waits_on_present, waits_on_word
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never
+from Rattle.linux.specs.Lemmas.Follows.Follows use
+    Folds, Guards, IsPending, Stay, asked_by, is_steady
+from Rattle.linux.specs.Lemmas.Follows.Frame use
+    all_sound, all_unfiltered, all_waiters, being_filled, has_bytes, reach_has_pages, real_of,
+    sees_itself
+from Rattle.linux.specs.Lemmas.Follows.Promises use may_come
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    AllSound, InKernel, IsInside, IsThread, IsUser, Purpose, RealThread, Returning, StaysSound,
+    Tied, filled_is_pinned, guarded_has_right, guarded_is_steady, guarded_now, in_range_of,
+    only_writer, paging, scene_has_pages, steady_may_read, working
+from Rattle.linux.specs.Lemmas.Follows.Rules use own_task
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Scene, Sees, Setup, allocator_of, host_of, linux_of, one_seat, pages_in, processor_of,
+    sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Arrival use races_with_none, writes_nothing
+from Rattle.linux.specs.Lemmas.Follows.UserSteps use in_user_now, user_is_tied
+use Rattle.linux.specs.Observe as Real
+from Rattle.linux.specs.Observe use LinuxEvent, observe, request_of, status_of
+from Rattle.x86_processor.specs.Lemmas.User.Kernel use
+    Throughout, avoids_unbuffered, buffer_is_placed, place_is_listed, places
+from Rattle.x86_processor.specs.Lemmas.User.Matches use MemoryMatches, has_right, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Modeled use Uses, thread_is_modeled, uses_soundly
+from RattleBehavior.Behavior use HangingCalls, Status
+from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
+from RattleDenotation.Platform use SystemRequest
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use Service, transfers
+from RattleThreads.Machine use Task, asking, asleep, in_kernel
+from RattleThreads.Runs use
+    HasStatus, LooksLike, MayRead, MayWrite, is_being_filled, is_stuck, may_stay
+from RattleX86Process.Replies use AllAnswerable, HasReply, IsAnswerable, IsLoose, Proceeds
+from X86.Base.Address use Contents, overlap
+from X86.Base.Bits use toNat
+from X86.Init use eqBits, eqList, eqNat, if◌then◌else◌, ◌==◌, ◌∈◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, Memory
+from X86.Machine.Request use PlatformReq-Ans
+from X86.Proofs.Basics use and_left, and_right, by_cases, by_option
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind, eqAccessKind
+use X86.Std.List
+from X86User.Linux.Interface use Request, Request-Reply, interface
+from X86User.Linux.Kernel use pageFault
+from X86User.Linux.Mm.Stack use growingStack, stillHeld, unreachedBuffers
+from X86User.Linux.Mm.Touch use touchingBuffers
+from X86User.Linux.Monad use M, forM, when
+from X86User.Linux.State use State, switchTo
+from X86User.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-accessible, Buffer-forStore, Buffer-word32
+from X86User.Machine.Interface use SampleSource, reply
+use X86User.Machine.Kernel
+from X86User.Machine.KernelOps use get, getModifyState, request
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelExit, KernelReq, KernelReq-ranges, ask, exit
+from X86User.Machine.Modelled use Closed-Modelled, Thread-Modelled
+use X86User.Machine.Pins
+from X86User.Machine.Pins use
+    Buffer-pin, KernelProg-uses, Pin-intact, Pin-isLooseInput, Thread-accesses, Thread-pinned,
+    Thread-pinnedForWrite, Thread-updates, UserMachine-contests, UserMachine-racesWith,
+    UserMachine-yields
+from X86User.Machine.Step use SampleSource-req
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use Pin, Pins, Thread, Threads-get, UserMachine, seenBy
+from X86User.Proofs.Basics use
+    all_of_forall, any_eq_false, mem_append, mem_filter, mem_flatMap, mem_map, mem_of_contains,
+    mem_singleton, not_contains
+from X86User.Proofs.Fair use answerExists
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {setup : Setup} where
+  -- Who may touch the bytes of a buffer that the kernel uses.
+  pub record UsesSoundly (now : Scene setup) (id : ThreadId) (buffer : Buffer) : Type 0 where
+    pub rights : Throughout (toNat buffer.start) buffer.size (has_right (pages_in now) buffer.kind)
+    pub each : (address : ℕ)
+        → toNat buffer.start ≤ address
+        → address < toNat buffer.start + buffer.size
+        → MayRead (host_of setup) now.process id address
+          × (buffer.kind ≡ AccessKind.write → MayWrite (host_of setup) now.process id address)
+
+  -- What the next request of kernel code promises.
+  abbrev pub Waits : Scene setup → ThreadId → M UserRegs → Type 0
+  Waits now id (ask (KernelReq.block is_over) _) =
+      is_over now.kernel ≡ false
+      → (now.kernel.groupExit ≡ none) × (is_stuck (now.process.tasks id) ≡ true)
+  Waits now id (ask (KernelReq.receive asked admit is_over) _) =
+      IsPending (now.process.tasks id) is_over asked admit
+      × (is_over now.kernel ≡ false → now.kernel.groupExit ≡ none)
+  Waits _ _ (ask (KernelReq.exec _ _) _) = ⊥
+  Waits _ _ (ask (KernelReq.rmw _ _) _) = ⊥
+  Waits _ _ (exit (KernelExit.thread _)) = Unit
+  Waits _ _ (exit _) = ⊥
+  Waits _ _ _ = Unit
+
+  pub record IsWorking (now : Scene setup) (slot : ℕ) (pins : Pins) (rest : M UserRegs)
+      : Type 0 where
+    pub id : ThreadId
+    pub seat : now.seats slot ≡ some id
+    pub held : (it : Pin)
+        → it ∈ pins.held
+        → (it.loc ≡ places (pages_in now) (toNat it.buffer.start) it.buffer.size)
+          × Guards setup (now.process.tasks id) it.buffer
+          × UsesSoundly now id it.buffer
+    pub ranges : (buffer : Buffer) → buffer ∈ KernelProg.ranges rest → UsesSoundly now id buffer
+    pub waits : Waits now id rest
+
+pending_is_awake : {processor : Processor} (task : Task processor)
+    → is_some (asked_by task) ≡ true
+    → sleeps_on task ≡ none
+pending_is_awake (in_kernel _ (Service.waits _ _ _) (asleep _)) never = absurd (false≢true never)
+pending_is_awake _ _ = refl
+
+mod _ {setup : Setup} {slot : ℕ} (stay : Stay setup) {now : Scene setup}
+    (sees : Sees slot stay.local now) where
+  guarded_is_sound :
+      (buffer : Buffer) → Guards setup stay.local.task buffer → UsesSoundly now stay.local.id buffer
+  guarded_is_sound buffer guards = record {
+    rights = guarded_has_right sees.knows sees.sound buffer guards;
+    each = λ address low high.
+        (steady_may_read now stay.local.id address
+            (guarded_is_steady sees.knows buffer guards address low high) sees.scene sees.sound,
+          λ writes. (sees.sound stay.local.id).fills address (
+            guards_for_write setup (now.process.tasks stay.local.id) buffer
+              (guarded_now sees.knows buffer guards)
+              (ap (λ (kind : AccessKind). kind == AccessKind.write) writes) address
+              (in_range_of _ _ _ low high)));
+  }
+
+  only_range : (buffer : Buffer)
+      → UsesSoundly now stay.local.id buffer
+      → (other : Buffer) → other ∈ [ buffer ]
+      → UsesSoundly now stay.local.id other
+  only_range _ holds _ member =
+      subst (UsesSoundly now stay.local.id) (sym (mem_singleton member)) holds
+
+  ranges_are_sound : (Returns : UserRegs → Stay setup → Type 0) (rest : M UserRegs)
+      → Folds slot Returns Never rest stay
+      → (buffer : Buffer) → buffer ∈ KernelProg.ranges rest
+      → UsesSoundly now stay.local.id buffer
+  unfolding KernelProg.ranges KernelReq-ranges
+  ranges_are_sound _ (ask (KernelReq.pinRead buffer) _) follows =
+      only_range buffer (guarded_is_sound buffer follows.0)
+  ranges_are_sound _ (ask (KernelReq.pin buffer) _) follows =
+      only_range buffer (guarded_is_sound buffer follows.0)
+  ranges_are_sound _ (ask (KernelReq.pinLoose buffer) _) follows =
+      only_range buffer (guarded_is_sound buffer follows.0)
+  ranges_are_sound _ (ask (KernelReq.store start bytes) _) follows =
+      only_range _ (guarded_is_sound (Buffer-forStore start bytes) follows.0)
+  ranges_are_sound _ (ask (KernelReq.load start _) _) follows =
+      only_range (Buffer-word32 start AccessKind.read) (record {
+        rights = waits_on_present sees (toNat start) follows.1;
+        each = λ address low high.
+            ((sees.sound stay.local.id).futex address
+                (waits_on_word sees (toNat start) follows.1 address low high),
+              λ never.
+                absurd (false≢true (ap (λ (kind : AccessKind). kind == AccessKind.write) never)));
+      })
+  ranges_are_sound _ (ask (KernelReq.rmw _ _) _) never = absurd never
+  ranges_are_sound _ _ _ = λ _ member. elim member [ ]
+
+  pending_now :
+      (is_over : State → Bool) (asked : Request)
+      (admit : Request-Reply asked → State → Option State)
+      → IsPending stay.local.task is_over asked admit
+      → IsPending (now.process.tasks stay.local.id) is_over asked admit
+  pending_now _ (Request.syscall _ _ _) _ pending = λ is_traced kernel goes_on.
+      let same = pending is_traced kernel goes_on in
+      ap (asked_by {processor = processor_of setup})
+        (own_task sees (pending_is_awake stay.local.task (ap is_some same)))
+      ∙ same
+  pending_now _ _ _ pending = pending
+
+  next_waits : (Returns : UserRegs → Stay setup → Type 0) (rest : M UserRegs)
+      → Folds slot Returns Never rest stay
+      → Waits now stay.local.id rest
+  next_waits _ (ask (KernelReq.block _) _) follows = (follows now sees).0
+  next_waits _ (ask (KernelReq.receive asked admit is_over) _) follows =
+      (pending_now is_over asked admit follows.0, (follows.1 now sees).0)
+  next_waits _ (ask (KernelReq.exec _ _) _) never = never
+  next_waits _ (ask (KernelReq.rmw _ _) _) never = never
+  next_waits _ (exit (KernelExit.thread _)) _ = tt
+  next_waits _ (exit _) never = never
+  next_waits _ _ _ = tt
+
+mod _ {setup : Setup} {now : Scene setup} (scene : IsScene now) (safe : StaysSound now)
+    {memory : Memory ℕ} (matches : MemoryMatches (pages_in now) now.seats memory now.process.memory)
+    {slot : ℕ} {pins : Pins} where
+  from_inside : {purpose : Purpose setup} {stay : Stay setup}
+      → IsInside now slot purpose stay pins
+      → (rest : M UserRegs)
+      → (Sees slot stay.local now
+          → ((buffer : Buffer)
+              → buffer ∈ KernelProg.ranges rest
+              → UsesSoundly now stay.local.id buffer)
+            × Waits now stay.local.id rest)
+      → IsWorking now slot pins rest
+  from_inside {stay} inside _ more =
+      let sees : Sees slot stay.local now = record {
+        scene = scene;
+        knows = inside.knows;
+        sound = all_sound scene safe;
+        stays_sound = λ labels later steps alive. (safe labels later steps alive).0;
+        unfiltered = all_unfiltered scene safe;
+        waiters = all_waiters scene safe;
+        code = matches.has_image;
+        bytes = has_bytes matches;
+      } in
+      record {
+        id = stay.local.id;
+        seat = inside.knows.seat;
+        held = λ it member.
+            let (listed, place) = inside.has_pins.held it member in
+            let guards = inside.has_pins.guarded it.buffer listed in
+            (place, guarded_now inside.knows it.buffer guards,
+              guarded_is_sound stay sees it.buffer guards);
+        ranges = (more sees).0;
+        waits = (more sees).1;
+      }
+
+  pub is_working : {rest : M UserRegs} → InKernel now slot pins rest → IsWorking now slot pins rest
+  is_working {rest} (working purpose stay inside follows) = from_inside inside rest λ sees.
+      (ranges_are_sound stay sees (Returning slot purpose) rest follows.holds,
+        next_waits stay sees (Returning slot purpose) rest follows.holds)
+  is_working (paging _ context _ address access inside _ same) =
+      subst (IsWorking now slot pins) (sym same) (
+        from_inside inside
+          (touchingBuffers (allocator_of setup)
+            (pageFault (allocator_of setup) slot context address access))
+          λ _.
+            unfold pageFault get getModifyState request KernelProg.bind KernelProg.ranges
+              touchingBuffers growingStack unreachedBuffers stillHeld forM KernelReq-ranges when in
+            (λ _ member. elim member [ ], tt))
+
+abbrev IsAnswered : M UserRegs → Type 0
+IsAnswered (ask it _) = HasReply (λ _. Unit) it
+IsAnswered _ = Unit
+
+when_asking : {rest : M UserRegs} → IsAnswerable rest → IsAnswered rest
+when_asking (Proceeds.asks here _) = here
+when_asking _ = tt
+
+no_overlap : (a b : List ℕ) → ((it : ℕ) → it ∈ a → ¬ (it ∈ b)) → overlap a b ≡ false
+unfolding overlap
+no_overlap a b apart =
+    any_eq_false (List.contains b) a λ it member. not_contains b it (apart it member)
+
+used_is_ranged : (rest : M UserRegs) (buffer : Buffer)
+    → buffer ∈ KernelProg-uses rest
+    → buffer ∈ KernelProg.ranges rest
+unfolding KernelProg-uses
+used_is_ranged (ask (KernelReq.pinLoose _) _) _ never = elim never [ ]
+used_is_ranged _ _ member = member
+
+each_is_stuck : (kernel : State) (threads : List RealThread) (slot : ℕ)
+    → List.all threads (Real.is_stuck kernel) ≡ true
+    → Real.is_stuck kernel (Threads-get threads slot) ≡ true
+unfolding Threads-get
+each_is_stuck _ [] _ _ = refl
+each_is_stuck kernel (first ∷ _) zero all = and_left (Real.is_stuck kernel first) _ all
+each_is_stuck kernel (first ∷ rest) (suc slot) all =
+    each_is_stuck kernel rest slot (and_right (Real.is_stuck kernel first) _ all)
+
+stuck_may_stay : {processor : Processor} (may_hang : HangingCalls) (task : Task processor)
+    → is_stuck task ≡ true
+    → may_stay may_hang task ≡ true
+stuck_may_stay _ (in_kernel _ (transfers _) (asking _)) never = absurd (false≢true never)
+stuck_may_stay _ _ stuck = stuck
+
+hanging_may_stay :
+    {processor : Processor} (may_hang : HangingCalls) (task : Task processor)
+    (event : SystemRequest)
+    → asked_by task ≡ some event
+    → may_hang event.name event.arguments ≡ true
+    → may_stay may_hang task ≡ true
+hanging_may_stay may_hang (in_kernel _ (transfers _) (asking _)) _ same hangs =
+    ap (λ (it : SystemRequest). may_hang it.name it.arguments) (some-injective _ _ same) ∙ hangs
+hanging_may_stay _ _ event never _ = absurd (none-ne-some event never)
+
+unanswered_may_stay :
+    {processor : Processor} (may_hang : HangingCalls) (task : Task processor) (asked : Request)
+    (is_over : State → Bool) {admit : Request-Reply asked → State → Option State}
+    → IsPending task is_over asked admit
+    → (kernel : State) → is_over kernel ≡ false
+    → will_reply may_hang asked ≡ false
+    → may_stay may_hang task ≡ true
+unanswered_may_stay may_hang task (Request.syscall name args _) _ pending kernel goes_on silent =
+    let (is_traced, hangs) = negated _ _ silent in
+    hanging_may_stay may_hang task (request_of name args) (pending is_traced kernel goes_on) hangs
+  where
+    negated : (a b : Bool) → a || not b ≡ false → (a ≡ false) × (b ≡ true)
+    negated _ _ it = grind_qf
+unanswered_may_stay _ _ _ _ _ _ _ never = absurd (true≢false never)
+
+abbrev pub is_blocked : HangingCalls → State → RealThread → Bool
+is_blocked _ _ Thread.absent = true
+is_blocked _ kernel (Thread.inKernel _ (ask (KernelReq.block is_over) _)) = not (is_over kernel)
+is_blocked may_hang kernel (Thread.inKernel _ (ask (KernelReq.receive asked _ is_over) _)) =
+    not (is_over kernel) && not (will_reply may_hang asked)
+is_blocked _ _ _ = false
+
+stuck_is_blocked : (kernel : State) (thread : RealThread)
+    → Real.is_stuck kernel thread ≡ true
+    → is_blocked (λ _ _. false) kernel thread ≡ true
+stuck_is_blocked _ Thread.absent _ = refl
+stuck_is_blocked _ (Thread.inKernel _ (ask (KernelReq.block _) _)) stuck = stuck
+stuck_is_blocked _ _ never = absurd (false≢true never)
+
+has_member : (items : List ℕ) → items ≢ [] → (it : ℕ) × (List.contains items it ≡ true)
+has_member [] never = absurd (never refl)
+has_member (first ∷ _) _ = (first, grind_qf)
+
+pub some_seat : {setup : Setup} {now : Scene setup}
+    → IsScene now
+    → (slot : ℕ) × (id : ThreadId) × (now.seats slot ≡ some id)
+some_seat {now} scene =
+    let (slot, listed) = has_member now.kernel.threads scene.seating.has_thread in
+    by_option (now.seats slot)
+      (λ free. absurd (true≢false (sym listed ∙ scene.seating.are_threads slot ∙ ap is_some free)))
+      λ id seated. (slot, id, seated)
+
+neither : (a b : Bool) → not a && not b ≡ true → (a ≡ false) × (b ≡ false)
+neither _ _ it = grind_qf
+
+none_of_three : (a b c d e f : Bool)
+    → b ≡ true
+    → d ≡ false
+    → (e ≡ true → f ≡ false)
+    → (not a && not b) || (not c && d) || (e && f) ≡ false
+none_of_three _ _ _ _ _ _ first second third = grind_qf
+
+not_both : (a b c d e : Bool)
+    → (b ≡ true → (c ≡ true) × (e ≡ false))
+    → a && b && (not c || (d && e)) ≡ false
+not_both _ _ _ _ _ it = grind_qf
+
+is_off : (a : Bool) → not a ≡ true → a ≡ false
+is_off _ it = grind_qf
+
+mod _ {setup : Setup} {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup}
+    {retired : ℕ → Bool} (tied : Tied threads memory now retired) (safe : StaysSound now) where
+  abbrev real : UserMachine interface State
+  real = real_of threads memory now
+
+  abbrev the_space : AddressSpace
+  the_space = Kernel.reach (linux_of setup) now.kernel
+
+  sound : AllSound now
+  sound = all_sound tied.scene safe
+
+  mod _ {slot : ℕ} {pins : Pins} where
+    pins_are_intact :
+        {rest : M UserRegs} → IsWorking now slot pins rest → Pins.intact pins the_space ≡ true
+    unfolding Pin-intact
+    pins_are_intact it = all_of_forall _ pins.held λ one member.
+        let (place, _, uses) = it.held one member in
+        let (same, accessible) =
+          buffer_is_placed (reach_has_pages tied.scene) one.buffer uses.rights in
+        rw (accessible, same ∙ sym place) ((eqList ⦃i = eqNat⦄).beq_self one.loc)
+
+    all_accessible : (rest : M UserRegs)
+        → IsWorking now slot pins rest
+        → List.all (KernelProg.ranges rest) (λ buffer. Buffer-accessible buffer the_space)
+            && Pins.intact pins the_space
+          ≡ true
+    all_accessible rest it =
+        let first =
+          all_of_forall (λ buffer. Buffer-accessible buffer the_space) (KernelProg.ranges rest)
+            λ buffer member.
+              (buffer_is_placed (reach_has_pages tied.scene) buffer
+                (it.ranges buffer member).rights).1 in
+        λ i. first i && pins_are_intact it i
+
+    kernel_is_modeled : (rest : M UserRegs)
+        → IsWorking now slot pins rest
+        → Thread-Modelled (linux_of setup) now.kernel slot (Thread.inKernel pins rest)
+    kernel_is_modeled (exit (KernelExit.fail _)) it = it.waits
+    kernel_is_modeled (exit KernelExit.unmodelled) it = it.waits
+    kernel_is_modeled (ask (KernelReq.choose what) _) it = (answerExists what, pins_are_intact it)
+    kernel_is_modeled (ask (KernelReq.exec _ _) _) it = absurd it.waits
+    kernel_is_modeled rest it = all_accessible rest it
+
+  mod _ (slot : ℕ) (has_retired : Bool) where
+    user_is_modeled : (thread : RealThread)
+        → IsUser now slot thread has_retired
+        → Thread-Modelled (linux_of setup) now.kernel slot thread
+    user_is_modeled thread (id, task, knows, mode) =
+        thread_is_modeled (user_is_tied tied safe slot id knows.seat) thread
+          (in_user_now tied safe slot id task knows mode)
+
+    each_is_modeled : (thread : RealThread)
+        → IsThread now slot thread has_retired
+        → Thread-Modelled (linux_of setup) now.kernel slot thread
+    each_is_modeled Thread.absent _ = tt
+    each_is_modeled (Thread.inKernel _ rest) it =
+        kernel_is_modeled rest (is_working tied.scene safe tied.matches it.1)
+    each_is_modeled thread it = user_is_modeled thread it
+
+    -- The thread is about to use this place, which no other has pinned against it.
+    abbrev IsCalm : Contents → AccessKind → ℕ → Type 0
+    IsCalm seen kind it =
+        (id : ThreadId) × (now.seats slot ≡ some id)
+        × (address : ℕ) × (place_of (pages_in now) address ≡ it)
+        × (((pages_in now).is_present address ≡ true)
+            × ((other : ThreadId)
+                → is_being_filled (now.process.tasks other) address ≡ true
+                → (pages_in now).is_writable address ≡ true
+                → other ≡ id)
+            × (kind ≡ AccessKind.write
+                → seen ≡ Memory.view memory (Agent.processor slot)
+                → MayWrite (host_of setup) now.process id address))
+
+    user_is_calm : (thread : RealThread)
+        → IsUser now slot thread has_retired
+        → (seen : Contents) (kind : AccessKind) (it : ℕ) → Uses the_space seen thread kind it
+        → IsCalm seen kind it
+    user_is_calm thread (id, task, knows, mode) seen kind it member =
+        let found =
+          uses_soundly (user_is_tied tied safe slot id knows.seat) thread
+            (in_user_now tied safe slot id task knows mode) the_space seen kind it member in
+        (id, knows.seat, found.0, found.1, found.2)
+
+    updates_nothing : (pins : Pins) (rest : M UserRegs)
+        → IsWorking now slot pins rest
+        → (seen : Contents) (it : ℕ)
+        → ¬ (it ∈ Thread-updates the_space seen (Thread.inKernel pins rest))
+    unfolding Thread-updates
+    updates_nothing _ (ask (KernelReq.rmw _ _) _) work _ _ _ = work.waits
+    updates_nothing _ _ _ _ _ member = elim member [ ]
+
+    kernel_is_calm : (pins : Pins) (rest : M UserRegs)
+        → IsWorking now slot pins rest
+        → (seen : Contents) (kind : AccessKind) (it : ℕ)
+        → Uses the_space seen (Thread.inKernel pins rest) kind it
+        → IsCalm seen kind it
+    unfolding Thread-accesses Buffer-pin
+    kernel_is_calm pins rest work seen _ it (inl member) =
+        absurd (updates_nothing pins rest work seen it member)
+    kernel_is_calm pins rest work _ kind it (inr member) =
+        let next = map (λ buffer. Buffer-pin buffer the_space) (KernelProg-uses rest) in
+        let counts = λ (x : Pin). not (Pin-isLooseInput x) in
+        let all = next ++ List.filter counts pins.held in
+        let (one, chosen, inside) =
+          mem_flatMap (λ (x : Pin). x.loc) (List.filter (λ (x : Pin). x.buffer.kind == kind) all)
+            member in
+        let (listed, same_kind) = mem_filter (λ (x : Pin). x.buffer.kind == kind) all chosen in
+        let IsPlaced = λ (x : Pin).
+          (x.loc ≡ places (pages_in now) (toNat x.buffer.start) x.buffer.size)
+          × UsesSoundly now work.id x.buffer in
+        let placed : IsPlaced one = elim (mem_append next _ listed) [
+          | inl soon ↦
+              let (buffer, used, same) =
+                mem_map (λ buffer. Buffer-pin buffer the_space) (KernelProg-uses rest) soon in
+              let uses = work.ranges buffer (used_is_ranged rest buffer used) in
+              subst IsPlaced same
+                ((buffer_is_placed (reach_has_pages tied.scene) buffer uses.rights).0, uses)
+          | inr counted ↦
+              let held = work.held one (mem_filter counts pins.held counted).0 in (held.0, held.2)
+        ] in
+        let (address, same, low, high) =
+          place_is_listed (pages_in now) (toNat one.buffer.start) one.buffer.size it
+            (subst (λ items. it ∈ items) placed.0 inside) in
+        let (reads, writes) = placed.1.each address low high in
+        (work.id, work.seat, address, same, (reads.is_mapped,
+          λ other filled _. reads.no_race other filled,
+          λ is_write _. writes (eqAccessKind.eq_of_beq _ _ same_kind ∙ is_write)))
+
+    each_is_calm : (thread : RealThread)
+        → IsThread now slot thread has_retired
+        → (seen : Contents) (kind : AccessKind) (it : ℕ) → Uses the_space seen thread kind it
+        → IsCalm seen kind it
+    each_is_calm Thread.absent _ =
+        unfold Thread-accesses Thread-updates in
+        λ _ _ _ used. elim used [ inl member ↦ elim member [ ] | inr member ↦ elim member [ ] ]
+    each_is_calm (Thread.inKernel pins rest) it =
+        kernel_is_calm pins rest (is_working tied.scene safe tied.matches it.1)
+    each_is_calm thread it = user_is_calm thread it
+
+    fills_calmly : (thread : RealThread)
+        → IsThread now slot thread has_retired
+        → (seen : Contents) (it : ℕ) → it ∈ Thread-pinnedForWrite thread
+        → IsCalm seen AccessKind.write it
+    fills_calmly thread is_thread _ it member =
+        let (local, knows, address, same, filled) =
+          thread_fills now slot thread has_retired is_thread it member in
+        let really = being_filled knows address filled in
+        let reads =
+          (sound local.id).pins address
+            (filled_is_pinned (now.process.tasks local.id) address really) in
+        (local.id, knows.seat, address, same, (reads.is_mapped,
+          λ other fills _. reads.no_race other fills, λ _ _. (sound local.id).fills address really))
+
+    -- A thread that can't run isn't there, or may stay as it is in a process that isn't ending.
+    pub when_blocked : (may_hang : HangingCalls) (thread : RealThread)
+        → IsThread now slot thread has_retired
+        → is_blocked may_hang now.kernel thread ≡ true
+        → (now.seats slot ≡ none)
+          ⊎ ((id : ThreadId) × (now.seats slot ≡ some id)
+              × (now.kernel.groupExit ≡ none)
+              × (may_stay may_hang (now.process.tasks id) ≡ true))
+    when_blocked _ Thread.absent it _ = inl it.1
+    when_blocked may_hang (Thread.inKernel _ (ask (KernelReq.block is_over) _)) it blocked =
+        let work = is_working tied.scene safe tied.matches it.1 in
+        let (alive, stuck) = work.waits (is_off (is_over now.kernel) blocked) in
+        inr (work.id, work.seat, alive, stuck_may_stay may_hang (now.process.tasks work.id) stuck)
+    when_blocked may_hang (Thread.inKernel _ (ask (KernelReq.receive asked _ is_over) _)) it
+          blocked =
+        let work = is_working tied.scene safe tied.matches it.1 in
+        let (goes_on, silent) = neither (is_over now.kernel) (will_reply may_hang asked) blocked in
+        inr (work.id, work.seat, work.waits.1 goes_on,
+          unanswered_may_stay may_hang (now.process.tasks work.id) asked is_over work.waits.0
+            now.kernel goes_on silent)
+    when_blocked _ _ _ never = absurd (false≢true never)
+
+    when_stuck : (thread : RealThread)
+        → IsThread now slot thread has_retired
+        → Real.is_stuck now.kernel thread ≡ true
+        → (id : ThreadId) → now.seats slot ≡ some id
+        → is_stuck (now.process.tasks id) ≡ true
+    when_stuck Thread.absent it _ id seated = absurd (none-ne-some id (sym it.1 ∙ seated))
+    when_stuck (Thread.inKernel _ (ask (KernelReq.block is_over) _)) it blocked id seated =
+        let work = is_working tied.scene safe tied.matches it.1 in
+        ap (λ who. is_stuck (now.process.tasks who))
+          (some-injective id work.id (sym seated ∙ work.seat))
+        ∙ (work.waits (is_off (is_over now.kernel) blocked)).1
+    when_stuck _ _ never _ _ = absurd (false≢true never)
+
+  mod _ (slot other : ℕ) (differ : slot ≢ other) where
+    abbrev their_space : AddressSpace
+    their_space =
+        UserMachine.reach (linux_of setup) (UserMachine.seenBy (linux_of setup) real other)
+
+    abbrev their_view : Contents
+    their_view = Memory.view memory (Agent.processor other)
+
+    uses_calmly : (seen : Contents) (kind : AccessKind) (it : ℕ)
+        → Uses their_space seen (Threads-get threads other) kind it
+        → IsCalm other (retired other) seen kind it
+    unfolding UserMachine.reach
+    uses_calmly seen kind it used =
+        each_is_calm other (retired other) (Threads-get threads other) (tied.each other) seen kind
+          it
+          (subst
+            (λ (seeing : UserMachine interface State).
+              Uses (Kernel.reach (linux_of setup) seeing.kernel) seen (Threads-get threads other)
+                kind it)
+            (sees_itself threads memory tied.scene other) used)
+
+    mod _ {pins : Pins} {rest : M UserRegs} (work : IsWorking now slot pins rest) (one : Pin)
+        (member : one ∈ pins.held) where
+      abbrev start : ℕ
+      start = toNat one.buffer.start
+
+      apart : (id : ThreadId) → now.seats other ≡ some id → work.id ≢ id
+      apart id seated same =
+          differ (one_seat tied.scene.seating slot other id (work.seat ∙ ap some same) seated)
+
+      present : Throughout start one.buffer.size (pages_in now).is_present
+      present address low high = ((work.held one member).2.each address low high).0.is_mapped
+
+      steady : Throughout start one.buffer.size (is_steady setup (now.process.tasks work.id))
+      steady address low high =
+          elim ((work.held one member).1.1 address (in_range_of _ _ _ low high)) [
+            | inl it ↦ it.1
+            | inr it ↦ rw (filled_is_pinned (now.process.tasks work.id) address it.1)
+          ]
+
+      listed : (it : ℕ)
+          → it ∈ one.loc
+          → (address : ℕ) × (place_of (pages_in now) address ≡ it)
+            × start ≤ address
+            × address < start + one.buffer.size
+      listed it mine =
+          place_is_listed (pages_in now) start one.buffer.size it
+            (subst (λ items. it ∈ items) (work.held one member).0 mine)
+
+      avoided : (first size : ℕ)
+          → start ≤ first
+          → first + size ≤ start + one.buffer.size
+          → Memory.avoids memory (Agent.processor other) (places (pages_in now) first size) ≡ true
+      avoided first size above below =
+          avoids_unbuffered (scene_has_pages tied.scene).are_valid tied.matches other first size
+            (λ address low high. present address omega omega)
+            λ id address seated low high held. apart id seated (
+              only_writer now work.id address (steady address omega omega) tied.scene id
+                ((sound id).buffer address held))
+
+      misses : (seen : Contents) (kind : AccessKind)
+          → ((one.buffer.kind == AccessKind.write) ≡ true)
+            ⊎ ((kind ≡ AccessKind.write) × (seen ≡ their_view))
+          → (it : ℕ) → it ∈ one.loc
+          → ¬ (IsCalm other (retired other) seen kind it)
+      misses _ _ why it mine (id, seated, used, there, calmly) =
+          let (address, here, low, high) = listed it mine in
+          let same =
+            (scene_has_pages tied.scene).are_valid.has_no_aliases address used
+              (present address low high) calmly.0 (here ∙ sym there) in
+          let above : start ≤ used = subst (λ n. start ≤ n) same low in
+          let below : used < start + one.buffer.size =
+            subst (λ n. n < start + one.buffer.size) same high in
+          apart id seated (elim why [
+            | inl writes ↦
+                let filled =
+                  guards_for_write setup (now.process.tasks work.id) one.buffer
+                    (work.held one member).1 writes used (in_range_of _ _ _ above below) in
+                calmly.1 work.id filled ((sound work.id).fills used filled).is_mapped
+            | inr both ↦
+                only_writer now work.id used (steady used above below) tied.scene id
+                  (calmly.2 both.0 both.1)
+          ])
+
+      no_race :
+          (junk : Contents) → UserMachine-racesWith (linux_of setup) real other junk one ≡ false
+      unfolding UserMachine-racesWith
+      no_race junk =
+          let writes = one.buffer.kind == AccessKind.write in
+          let seen = if writes then junk else their_view in
+          let unused =
+            λ (kind : AccessKind)
+                (why : (writes ≡ true) ⊎ ((kind ≡ AccessKind.write) × (seen ≡ their_view))).
+              let updates = Thread-updates their_space seen (Threads-get threads other) in
+              no_overlap one.loc
+                (updates ++ Thread-accesses their_space (Threads-get threads other) kind)
+                λ it mine theirs.
+                  misses seen kind why it mine
+                    (uses_calmly seen kind it (mem_append updates _ theirs)) in
+          none_of_three (UserMachine-yields real one) _ one.loose _ writes _
+            (ap (Memory.avoids memory (Agent.processor other)) (work.held one member).0
+              ∙ avoided start one.buffer.size omega omega)
+            (unused AccessKind.write (
+              by_cases writes inl
+                λ reads. inr (refl, ap (λ test. if test then junk else their_view) reads)))
+            λ fills. unused AccessKind.read (inl fills)
+
+      no_contest : (it : ℕ) → UserMachine-contests (linux_of setup) real other it one ≡ false
+      unfolding UserMachine-contests
+      no_contest it =
+          let thread = Threads-get threads other in
+          let updates = Thread-updates their_space their_view thread in
+          not_both one.loose (List.contains one.loc it) _ (Pin-isLooseInput one) _ λ contained.
+            let mine = mem_of_contains one.loc it contained in
+            let (address, here, low, high) = listed it mine in
+            (ap (λ place. Memory.avoids memory (Agent.processor other) [ place ]) (sym here)
+                ∙ avoided address 1 low omega,
+              not_contains (updates ++ Thread-pinnedForWrite thread) it λ theirs.
+                misses their_view AccessKind.write (inr (refl, refl)) it mine
+                  (elim (mem_append updates _ theirs) [
+                    | inl updated ↦ uses_calmly their_view AccessKind.write it (inl updated)
+                    | inr filled ↦
+                        fills_calmly other (retired other) thread (tied.each other) their_view it
+                          filled
+                  ]))
+
+    no_pin_is : (test : Pin → Bool)
+        → ((pins : Pins) (rest : M UserRegs)
+            → IsWorking now slot pins rest
+            → (one : Pin) → one ∈ pins.held
+            → test one ≡ false)
+        → (thread : RealThread) → IsThread now slot thread (retired slot)
+        → List.any (Thread-pinned thread) test ≡ false
+    unfolding Thread-pinned
+    no_pin_is test each (Thread.inKernel pins _) it =
+        any_eq_false test pins.held (each _ _ (is_working tied.scene safe tied.matches it.1))
+    no_pin_is _ _ _ _ = refl
+
+    none_races : (junk : Contents)
+        → List.any
+            (Thread-pinned (Threads-get threads slot))
+            (UserMachine-racesWith (linux_of setup) real other junk)
+          ≡ false
+    none_races junk =
+        no_pin_is _ (λ _ _ work one member. no_race work one member junk) (Threads-get threads slot)
+          (tied.each slot)
+
+    pub none_contests : (it : ℕ)
+        → List.any
+            (Thread-pinned (Threads-get threads slot))
+            (UserMachine-contests (linux_of setup) (real_of threads memory now) other it)
+          ≡ false
+    none_contests it =
+        no_pin_is _ (λ _ _ work one member. no_contest work one member it)
+          (Threads-get threads slot) (tied.each slot)
+
+  any_sample : (source : SampleSource) → PlatformReq-Ans (SampleSource-req source)
+  any_sample SampleSource.tsc = 0
+  any_sample SampleSource.random = none
+
+  pub tied_is_loose : (slot : ℕ) → IsLoose (switchTo slot now.kernel)
+  unfolding seenBy
+  tied_is_loose slot =
+      let it = tied.scene.plain.9 in
+      subst IsLoose (sym λ i. (sees_itself threads memory tied.scene slot i).kernel) (record {
+        gives_any_fd = it.0;
+        has_no_fd_limit = λ i. (tied.table.has_table i).1;
+        may_refuse = it.1;
+        forgets_ids = it.2;
+        has_no_parent = it.3;
+        has_valid_pid = it.4;
+      })
+
+  pub tied_is_modeled : (may_hang : HangingCalls) (world : Subscription) (events : List LinuxEvent)
+      → AllAnswerable (real_of threads memory now)
+      → Closed-Modelled
+          (linux_of setup)
+          (outside may_hang)
+          (record { machine = real_of threads memory now; world = world; trace = events })
+  unfolding seenBy
+  tied_is_modeled _ world _ answerable = record {
+    machine = record {
+      threads = λ slot.
+          subst
+            (λ (it : UserMachine interface State).
+              Thread-Modelled (linux_of setup) it.kernel slot (Threads-get threads slot))
+            (sym (sees_itself threads memory tied.scene slot))
+            (each_is_modeled slot (retired slot) (Threads-get threads slot) (tied.each slot));
+      raceFree = λ slot other junk differ. none_races slot other differ junk;
+    };
+    worldRaceFree = λ _ _ action _ moves _. races_with_none world action _ _ moves.0;
+    defined = λ _ action _ _ moves. (writes_nothing world action now.kernel moves.0).1;
+    describes = λ _ _ _ _ _ _ _. refl;
+    describesChange = λ _ _ _ _. refl;
+    promises = record {
+      replies = λ slot pins asked admit is_over _ is_here goes_on _.
+          let (found, after, admitted, quiet) =
+            when_asking (answerable slot pins _ is_here) _ (tied_is_loose slot) goes_on in
+          let work =
+            is_working tied.scene safe tied.matches
+              (subst (λ it. IsThread now slot it (retired slot)) is_here (tied.each slot)).1 in
+          let (given, last, fits, may, grants) =
+            may_come world (now.process.tasks work.id) is_over asked admit _ work.waits.0 found
+              after admitted quiet in
+          (given, last, hear world (reply slot asked given), fits, (may, refl, grants));
+      samples = λ _ _ _ source _ _. (any_sample source, world, refl);
+      acts = λ _ _ never. absurd (false≢true never);
+    };
+  }
+
+  has_status : (all_stuck : Bool)
+      → List.all threads (Real.is_stuck now.kernel) ≡ all_stuck
+      → HasStatus now.process (status_of none all_stuck)
+  has_status false _ = tied.scene.is_running
+  has_status true stuck =
+      let each = λ (slot : ℕ). each_is_stuck now.kernel threads slot stuck in
+      let (slot, first, seated) = some_seat tied.scene in
+      let alive : now.kernel.groupExit ≡ none =
+        elim (when_blocked slot (retired slot) (λ _ _. false) (Threads-get threads slot)
+          (tied.each slot) (stuck_is_blocked now.kernel (Threads-get threads slot) (each slot))) [
+            | inl free ↦ absurd (none-ne-some first (sym free ∙ seated))
+            | inr it ↦ it.2
+          ] in
+      (tied.scene.is_running,
+        λ id. elim (tied.scene.seating.all_seated alive id) [
+          | inl gone ↦ ap (is_stuck {processor = processor_of setup}) gone
+          | inr (place, found) ↦
+              when_stuck place (retired place) (Threads-get threads place) (tied.each place)
+                (each place) id found
+        ])
+
+  pub tied_looks_like :
+      LooksLike now.process (observe false (real_of threads memory now) now.events)
+  tied_looks_like = record {
+    status =
+        subst
+          (λ test. HasStatus now.process (
+            cond test (status_of none (List.all threads (Real.is_stuck now.kernel)))
+              Status.crashed))
+          (sym λ i. tied.scene.ordinary i && tied.scene.ledger.are_plain i) (has_status _ refl);
+    trace = tied.scene.trace;
+    asked = elim [
+      | mapped_bytes ↦ tied.scene.ledger.bytes
+      | unmappings ↦ tied.scene.ledger.unmaps
+      | new_threads ↦ tied.scene.ledger.threads
+    ];
+    refused_maps = tied.scene.ledger.refused_maps;
+    refused_threads = tied.scene.ledger.refused_threads;
+  }

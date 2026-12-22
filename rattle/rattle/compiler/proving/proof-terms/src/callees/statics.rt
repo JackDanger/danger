@@ -1,0 +1,713 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A borrow of a read-only static, such as a string's, is checked like a call with no arguments.
+//!
+//! The checker reads the value from the static's MIR, so a proof doesn't grow with an array. It is given
+//! a reader, which follows the static's type.
+
+mod aggregates;
+mod cells;
+mod code;
+mod described;
+mod first_pointers;
+mod lent;
+mod literals;
+mod named;
+mod objects;
+mod private;
+mod scalars;
+mod shared;
+mod tables;
+mod targets;
+mod validity;
+mod values;
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::certificate::tables::CalleeRow;
+use crate::handles::Variable;
+use crate::ownership::values::{Typed, Value};
+use crate::terms::expr::{Expr, Node};
+use crate::terms::forms::Form;
+use crate::terms::instances::Type;
+use crate::terms::refusals::Flaw;
+use crate::walks::{Fold, Visit};
+use base::ItemId;
+use goals::Declared;
+use mir::{Constant, Declaration, Static};
+use objects::{Hiding, Objects};
+use std::collections::BTreeMap;
+use targets::{Target, Targets};
+use types::{Access, Head};
+use values::{Claims, Valid};
+
+const NOT_PLAIN: &str =
+    "a constant or a static with another crate's hidden type, a cell, a raw pointer or a `dyn` in it";
+
+const NOT_ALLOWED: &str =
+    "a constant or a static that holds an integer which its type doesn't allow";
+
+const LACKS_A_LAW: &str =
+    "a static that holds a reference beside a `Vec`, a `String` or another collection";
+
+const NOT_WHOLE: &str = "a constant or a static that points to only a part of another";
+
+const NOT_READ_ONLY: &str =
+    "a pointer to a static that Invariants.antt describes, or whose value another crate doesn't show";
+
+/// The checker's `ConstantReader`, and a proof that what it accepts can be shared as a type.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    reader: Expr<'a>,
+    law: Expr<'a>,
+}
+
+/// Of a private field's type we have only a term for its name.
+#[derive(Clone, Drop)]
+enum Known<'a> {
+    Type(Type<'a>),
+    Name(Expr<'a>),
+}
+
+/// What needs a reader.
+#[derive(Drop)]
+enum Values<'a> {
+    Of(Known<'a>, Vec<Constant<'a>>),
+    /// All that a static holds: its value, or a slice's elements.
+    InTarget(&'a Declared, Type<'a>, Vec<Constant<'a>>),
+    /// Those of each field.
+    Variant(Vec<(Known<'a>, Vec<Constant<'a>>)>),
+}
+
+impl<'a> Values<'a> {
+    fn of_each(fields: Vec<(Known<'a>, Vec<Constant<'a>>)>) -> Vec<Self> {
+        let mut each = Vec::new();
+        for field in fields {
+            let (ty, values) = field;
+            each.push(Values::Of(ty, values));
+        }
+        each
+    }
+}
+
+/// What waits for the readings of its parts.
+#[derive(Drop)]
+enum Reader<'a> {
+    /// With their element's name and their length.
+    Arrays(Expr<'a>, u64),
+    Variant,
+    /// With the proof that it is declared, and the values that it may have if it has an invariant.
+    Data(Expr<'a>, Option<Valid<'a>>),
+    /// With the static that is being read.
+    References(Pointers<'a>, &'a Declared),
+    Slices(Pointers<'a>, &'a Declared),
+    Objects(Objects<'a>, Hiding<'a>),
+    Target(Target<'a>),
+}
+
+/// Values of a type that points to statics, which are read one after another.
+#[derive(Drop)]
+struct Pointers<'a> {
+    ty: Type<'a>,
+    /// What a reference points to, or a slice's element.
+    target: Type<'a>,
+    /// The next to read is last.
+    unread: Vec<Constant<'a>>,
+    targets: BTreeMap<ItemId, (&'a Declared, Reading<'a>)>,
+}
+
+impl<'a> Pointers<'a> {
+    fn new(ty: &Type<'a>, target: &Type<'a>, mut unread: Vec<Constant<'a>>) -> Self {
+        unread.reverse();
+        Pointers {
+            ty: ty.clone(),
+            target: target.clone(),
+            unread,
+            targets: BTreeMap::new(),
+        }
+    }
+}
+
+type Next<'a> = Visit<Values<'a>, Reader<'a>, Reading<'a>>;
+
+#[derive(Drop)]
+struct Readers<'a> {
+    fold: Fold<Values<'a>, Reader<'a>, Reading<'a>>,
+    /// The statics that lead to the current values.
+    above: Vec<ItemId>,
+    targets: Targets<'a>,
+    claims: Claims<'a>,
+    has_targets: bool,
+    /// Whether the law needs more of the function than its uses, or the reader needs the declarations.
+    is_particular: bool,
+    reads_by_name: bool,
+    element_count: u64,
+    /// Whether a struct of one integer is in it. Only antt can run its crate's test.
+    tests_integers: bool,
+}
+
+/// A whole static's reading. Its law has `valid` free.
+#[derive(Drop)]
+struct Read<'a> {
+    declared: &'a Declared,
+    reading: Reading<'a>,
+    walk: Readers<'a>,
+}
+
+impl<'a> Readers<'a> {
+    fn leave_static(
+        &mut self,
+        it: &'a Declared,
+        pointers: &mut Pointers<'a>,
+        read: Vec<Reading<'a>>,
+    ) {
+        self.has_targets = true;
+        self.above.pop();
+        for reading in read {
+            pointers.targets.insert(it.id(), (it, reading));
+        }
+    }
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn borrow_static(
+        &mut self,
+        id: ItemId,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+    ) -> Result<Value<'a>, Unsupported> {
+        if self.plan.read_only(id).is_none()
+            && let Some(declared) = self.plan.declared(id)
+        {
+            if self.plan.has_cells(id) {
+                return self.borrow_cells(declared, ty, variable);
+            }
+            if self.plan.lent.contains(&id) {
+                return Ok(self.borrow_lent(declared, ty, variable));
+            }
+            if self.plan.is_own(id) && !self.plan.is_too_large(id) {
+                return self.borrow_described(declared, ty, variable);
+            }
+        }
+
+        let (x, reference) = (self.exprs, self.at_static(ty));
+        let referent = &self.borrowed(&reference)?.target;
+        let (declared, shown) = match self.show_static(id, referent) {
+            Err(_) if self.plan.lacks_a_law(id) => return self.unsupported(LACKS_A_LAW),
+            shown => shown?,
+        };
+        let mir = self.import(&declared.mir(), &[]);
+
+        self.begin_callee();
+        let (rule, mut proofs) = shown.as_callee(x);
+        let named = [self.own_givens(), self.type_name(referent)];
+        if shown.lends.is_none()
+            && self.has_one_entry()
+            && let Some(is_available) = proofs.first_mut()
+        {
+            let claim = ("RattleChecker.Proofs.Constants", "IsAvailable");
+            let about = [named[0], mir, x.call("concrete_of", &[named[1]])];
+            *is_available = self.found_once(claim, &about, *is_available);
+        }
+        let read = x.apply(x.call(rule, &named), &[mir, shown.reader, shown.claim]);
+        let meaning = x.apply(read, &proofs);
+        self.static_step(mir, meaning, ty, variable);
+        self.show_pointer_goals(shown.valid);
+
+        let mut known = None;
+        if !shown.has_tables {
+            known = self
+                .value_of_static(id)
+                .or(self.promoted_value(id, referent));
+        }
+        if known.is_none() && shown.reads_by_name && !shown.has_tables {
+            known = self.value_by_model(id, referent);
+        }
+
+        // Goals see a `dyn` at the call's `ends`, so its value has no closed term. Nor can they cite such a reader.
+        if shown.has_tables || (known.is_none() && shown.reads_by_name) {
+            let (model, _) = (self.assume("borrowed"), self.assume("is_read"));
+            let entry = self.begin_entry(declared.name());
+            return Ok(self.add_unknown(entry, "", ty, model));
+        }
+
+        let decodes = match known {
+            Some(it) if shown.lends.is_some() => self.decodes_once(
+                declared,
+                referent,
+                shown.reader,
+                it,
+            ),
+            _ => None,
+        };
+        let (value, is_read) = self.value_borrowed(declared, &reference, known, shown.reader)?;
+        if known.is_none()
+            && self.asked.reading.is_some()
+            && let Some(plain) = self.plain_value(id, referent)
+        {
+            let written = [self.value_type(&reference), x.value(&[("now", plain)])];
+            self.write_in_post(value.typed.term, x.call("as_typed", &written));
+        }
+
+        let Some(decodes) = decodes else {
+            return Ok(value);
+        };
+        let path = x.on(x.apply(decodes, &[x.ends(), value.model, is_read]));
+        let typed = Typed {
+            term: value.typed.term,
+            path: x.value(&[("now", path)]),
+        };
+        Ok(Value { typed, ..value })
+    }
+
+    /// With the equation between its model and the static's.
+    fn value_borrowed(
+        &mut self,
+        declared: &Declared,
+        reference: &Type<'a>,
+        known: Option<Expr<'a>>,
+        reader: Expr<'a>,
+    ) -> Result<(Value<'a>, Expr<'a>), Unsupported> {
+        let (x, mir) = (self.exprs, self.import(&declared.mir(), &[]));
+        let Some(target) = self.state.machine else {
+            return self.unsupported("a static in a function whose goals have no target");
+        };
+        let (source, target) = (
+            self.source_anywhere(reference),
+            self.with_known_size(target),
+        );
+
+        let (model, is_read) = (self.assume("borrowed"), x.lowered(self.assume("is_read")));
+        let typed = Typed {
+            term: match known {
+                Some(value) => x.value(&[("now", value)]),
+                None => x.call("static_value", &[source, target.term, mir, reader]),
+            },
+            path: x.call(
+                "decode_on",
+                &[
+                    source,
+                    x.the("declarations"),
+                    target.path,
+                    x.ends(),
+                    x.on(is_read),
+                ],
+            ),
+        };
+        Ok((Value { model, typed }, is_read))
+    }
+
+    /// The name of a lemma in `allocators.rt`'s module, which says that the static can be borrowed, and its arguments.
+    pub(crate) fn lending_static(
+        &mut self,
+        id: ItemId,
+        ty: &Type<'a>,
+    ) -> Result<(&'static str, Vec<Expr<'a>>), Unsupported> {
+        let (x, givens) = (self.exprs, self.own_givens());
+        if self.plan.read_only(id).is_none()
+            && let Some(declared) = self.plan.declared(id)
+        {
+            if self.plan.has_cells(id) {
+                return Ok(("cells_lends", self.lending_cells(declared, ty)?));
+            }
+            let item = self.import(&self.plan.static_item(declared), &[]);
+            return Ok(("described_lends", vec![givens, item, x.refl()]));
+        }
+
+        let reference = self.at_static(ty);
+        let referent = &self.borrowed(&reference)?.target;
+        let (declared, shown) = self.show_static(id, referent)?;
+        let (name, mir) = (self.type_name(referent), self.import(&declared.mir(), &[]));
+        let mut arguments = vec![givens, name, mir, shown.reader, shown.claim];
+        arguments.extend([shown.valid, x.refl(), shown.law, shown.is_accepted]);
+        Ok(("read_only_lends", arguments))
+    }
+
+    fn static_step(
+        &mut self,
+        mir: Expr<'a>,
+        meaning: Expr<'a>,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+    ) {
+        let (x, reference) = (self.exprs, self.at_static(ty));
+        let info = x.call(
+            "static_info",
+            &[x.field(mir, "id"), self.scheme(&reference)],
+        );
+        let number = self.callee_number(CalleeRow { info, meaning });
+        self.setting_step(
+            "call",
+            variable,
+            ty,
+            &[x.number(number), x.list(&[]), x.list(&[])],
+        );
+    }
+
+    pub(crate) fn uses_a_static(&self) -> bool {
+        self.planned
+            .uses()
+            .iter()
+            .any(|it| matches!(it, goals::Use::ReadOnly(_)))
+    }
+
+    /// The function for a computed constant only loads its static.
+    pub(crate) fn prove_constant(&mut self) -> Result<(), Unsupported> {
+        let (x, id) = (self.exprs, lower::value_id(self.own.id()));
+        let result = self.plain_type(self.function.result());
+        let ty = self.at_static(&result);
+        let (declared, shown) = self.own_constant(id, &ty)?;
+        self.declare_goals();
+
+        let (mut promised, mut ensured) = (x.library("Trivial"), x.unit());
+        if let Some(value) = self.value_of_constant(self.own) {
+            let declarations = x.the("declarations");
+            let target = self.with_known_size(Typed::fixed(x.field(declarations, "target")));
+            let model = x.call(
+                "static_model",
+                &[self.import(&declared.mir(), &[]), shown.reader],
+            );
+            let result = self.decode(&ty, x.the("model"));
+            promised = x.raised(x.call("Equal", &[self.value_type(&ty), result, value]));
+            ensured = x.lifted(x.along(x.call(
+                "decode_on",
+                &[
+                    self.source_anywhere(&ty),
+                    declarations,
+                    target.path,
+                    x.ends(),
+                    model,
+                ],
+            )));
+        }
+
+        let certificate = x.value(&[
+            ("held_in", self.import(&declared.mir(), &[])),
+            ("reader", shown.reader),
+            ("is_available", x.refl()),
+            ("IsValid", shown.claim),
+            ("is_valid", shown.valid),
+            ("owns", shown.law),
+            ("is_accepted", shown.is_accepted),
+            ("Ensures", x.function(&["model", "ends"], promised)),
+            ("fits", x.constantly(x.constantly(x.refl()))),
+            ("ensures", x.function(&["ends"], ensured)),
+        ]);
+        let entry = [x.the("entry")];
+        Ok(self.declare_lemma(
+            x.call("ConstantCertificate", &entry),
+            x.call("by_constant", &entry),
+            certificate,
+        ))
+    }
+
+    fn read_static(&mut self, id: ItemId, ty: &Type<'a>) -> Result<Read<'a>, Unsupported> {
+        let mut walk = Readers {
+            fold: Fold::new(),
+            above: Vec::new(),
+            targets: Targets::new(),
+            claims: Claims::new(),
+            has_targets: false,
+            is_particular: false,
+            reads_by_name: false,
+            element_count: 0,
+            tests_integers: false,
+        };
+        let (declared, initial) = self.enter_static(id, &mut walk.above)?;
+        let mut visit = Visit::Enter(Values::Of(Known::Type(ty.clone()), vec![initial]));
+        loop {
+            visit = match visit {
+                Visit::Enter(Values::Of(known, constants)) => match known {
+                    Known::Name(name) => {
+                        (walk.is_particular, walk.reads_by_name) = (true, true);
+                        self.read_by_name(&mut walk, name, constants)?
+                    }
+                    Known::Type(ty) => self.read_constants(&mut walk, ty, constants)?,
+                },
+                Visit::Enter(Values::InTarget(declared, ty, constants)) => {
+                    let target = Target {
+                        declared,
+                        ty: self.type_name(&ty),
+                    };
+                    match self.earlier_reading(&mut walk.targets, target, &constants) {
+                        Some(reading) => walk.fold.value(reading),
+                        None => walk.fold.after(
+                            vec![Values::Of(Known::Type(ty), constants)],
+                            Reader::Target(target),
+                        ),
+                    }
+                }
+                Visit::Enter(Values::Variant(fields)) => walk
+                    .fold
+                    .after(Values::of_each(fields), Reader::Variant),
+                Visit::Leave(Reader::Arrays(element, length), each) => walk
+                    .fold
+                    .value(self.array_reading(element, length, &each)),
+                Visit::Leave(Reader::Variant, fields) => walk.fold.value(self.listed(&fields)),
+                Visit::Leave(Reader::Data(is_declared, valid), variants) => walk
+                    .fold
+                    .value(self.data_reading(is_declared, valid, &variants)),
+                Visit::Leave(Reader::References(mut pointers, it), read) => {
+                    walk.leave_static(it, &mut pointers, read);
+                    self.read_references(&mut walk, pointers)?
+                }
+                Visit::Leave(Reader::Slices(mut pointers, it), read) => {
+                    walk.leave_static(it, &mut pointers, read);
+                    self.read_slices(&mut walk, pointers)?
+                }
+                Visit::Leave(Reader::Objects(mut objects, it), read) => {
+                    self.add_hider(&mut walk, &mut objects, &it, &read)?;
+                    self.read_objects(&mut walk, objects)?
+                }
+                Visit::Leave(Reader::Target(target), mut read) => {
+                    let reading = self.found(read.pop(), Flaw::IllTyped)?;
+                    walk.targets.add(target, reading);
+                    walk.fold.value(reading)
+                }
+                Visit::Done(reading) => {
+                    if walk.tests_integers && self.doubt.is_none() {
+                        self.doubt = Some(NOT_ALLOWED);
+                    }
+                    return Ok(Read {
+                        declared,
+                        reading: walk.targets.with_lets(self.exprs, reading),
+                        walk,
+                    });
+                }
+            };
+        }
+    }
+
+    /// Gives its first value, and adds it to `above`.
+    fn enter_static(
+        &self,
+        id: ItemId,
+        above: &mut Vec<ItemId>,
+    ) -> Result<(&'a Declared, Constant<'a>), Unsupported> {
+        if self.plan.is_too_large(id) {
+            return self.unsupported("so long a string, constant or static");
+        }
+        if above.contains(&id) {
+            return self.unsupported("a static that points to itself");
+        }
+        let Some(it) = self.plan.read_only(id) else {
+            return self.unsupported(NOT_READ_ONLY);
+        };
+        let Declaration::Static(Static { initial, .. }) = it.mir().get() else {
+            return self.unsupported(NOT_READ_ONLY);
+        };
+
+        above.push(id);
+        Ok((it.declared(), initial))
+    }
+
+    /// One reader for all of these values of a type. A variant that none of them has needs no support.
+    fn read_constants(
+        &mut self,
+        walk: &mut Readers<'a>,
+        ty: Type<'a>,
+        constants: Vec<Constant<'a>>,
+    ) -> Result<Next<'a>, Unsupported> {
+        let (x, head) = (self.exprs, ty.head);
+        match head {
+            Head::Scalar(scalar) => Ok(walk.fold.value(self.read_scalars(scalar, &constants)?)),
+            _ if constants.is_empty() => Ok(
+                walk.fold.value(Reading {
+                    reader: x.library("no_reader"),
+                    law: x.call("reads_nothing", &[self.type_name(&ty)]),
+                }),
+            ),
+            _
+                if let Form::Array { element, length } = ty.form()
+                    && let Head::Number(length) = length.head => self.read_arrays(
+                walk,
+                Known::Type(element.clone()),
+                length,
+                constants,
+            ),
+            Head::Function { .. } => {
+                walk.has_targets = true;
+                walk.is_particular = true;
+                let within = self.static_within(walk)?;
+                let reading = self.read_code(&mut walk.claims, within, &ty, &constants)?;
+                Ok(walk.fold.value(reading))
+            }
+            _ if let Form::Reference(Access::Shared, it) = ty.form() => self.read_references(
+                walk,
+                Pointers::new(&ty, &it.target, constants),
+            ),
+            _
+                if let Form::Slice {
+                    is_mut: false,
+                    elements,
+                } = ty.form() => self.read_slices(
+                walk,
+                Pointers::new(&ty, &elements.target, constants),
+            ),
+            _
+                if let Form::Object {
+                    is_mut: false,
+                    object,
+                } = ty.form() => self.read_objects(
+                walk,
+                Objects::new(&ty, &object.target, constants),
+            ),
+            Head::Named(id) if let Some(allows) = self.plan.values().integers_of(id) => {
+                let reading = self.read_integers(&ty, &allows, &constants)?;
+                walk.tests_integers = true;
+                Ok(walk.fold.value(reading))
+            }
+            _ if self.is_declared_here(&ty) => self.read_data(walk, ty, constants),
+            _ => self.unsupported(NOT_PLAIN),
+        }
+    }
+
+    /// Goes on with the next target, if there is one.
+    fn read_references(
+        &self,
+        walk: &mut Readers<'a>,
+        mut pointers: Pointers<'a>,
+    ) -> Result<Next<'a>, Unsupported> {
+        let (x, referent) = (self.exprs, pointers.target.clone());
+        while let Some(constant) = pointers.unread.pop() {
+            let Constant::Static(id, 0) = constant else {
+                return self.unsupported(NOT_WHOLE);
+            };
+            if !pointers.targets.contains_key(&id) {
+                let (declared, initial) = self.enter_static(id, &mut walk.above)?;
+                return Ok(
+                    walk.fold.after(
+                        vec![Values::InTarget(declared, referent, vec![initial])],
+                        Reader::References(pointers, declared),
+                    ),
+                );
+            }
+        }
+
+        let all = self.list_targets(&pointers.targets)?;
+        Ok(
+            walk.fold.value(Reading {
+                reader: x.call("reference_reader", &[all.reader]),
+                law: x.call(
+                    "reads_reference",
+                    &[
+                        self.own_givens(),
+                        self.type_name(&referent),
+                        all.reader,
+                        all.law,
+                    ],
+                ),
+            }),
+        )
+    }
+
+    /// Goes on with the next slice, if there is one.
+    fn read_slices(
+        &self,
+        walk: &mut Readers<'a>,
+        mut pointers: Pointers<'a>,
+    ) -> Result<Next<'a>, Unsupported> {
+        let (x, element) = (self.exprs, pointers.target.clone());
+        if let Some(constant) = pointers.unread.pop() {
+            let Some((id, length)) = start_and_length(constant) else {
+                return self.unsupported(NOT_WHOLE);
+            };
+            let (declared, array) = self.enter_static(id, &mut walk.above)?;
+            let elements = self.array_parts(array, length)?;
+            return Ok(
+                walk.fold.after(
+                    vec![Values::InTarget(declared, element, elements)],
+                    Reader::Slices(pointers, declared),
+                ),
+            );
+        }
+
+        let (all, concrete) = (
+            self.list_targets(&pointers.targets)?,
+            x.call("concrete_of", &[self.type_name(&pointers.ty)]),
+        );
+        let named = [
+            self.own_givens(),
+            self.has_slices(),
+            self.too_many_to_list(),
+            concrete,
+            self.type_name(&element),
+        ];
+        Ok(
+            walk.fold.value(Reading {
+                reader: x.call("slice_reader", &[self.too_many_to_list(), all.reader]),
+                law: x.apply(x.call("reads_slice", &named), &[all.reader, all.law]),
+            }),
+        )
+    }
+
+    /// The checker's `Targets`, which is a search tree, with their laws. There is at least one.
+    fn list_targets(
+        &self,
+        targets: &BTreeMap<ItemId, (&'a Declared, Reading<'a>)>,
+    ) -> Result<Reading<'a>, Unsupported> {
+        let (x, mut trees) = (self.exprs, Vec::new());
+        for (declared, reading) in targets.values() {
+            let leaf = Reading {
+                reader: x.call(
+                    "one_target",
+                    &[self.import(&declared.mir(), &[]), reading.reader],
+                ),
+                law: x.pair(x.refl(), reading.law),
+            };
+            trees.push((declared.id(), leaf));
+        }
+
+        while trees.len() > 1 {
+            let mut lower = std::mem::take(&mut trees).into_iter();
+            while let Some((first, mut tree)) = lower.next() {
+                if let Some((least, high)) = lower.next() {
+                    let least = x.add(Node::Number(least.to_bits()));
+                    tree = Reading {
+                        reader: x.call("targets_from", &[least, tree.reader, high.reader]),
+                        law: x.pair(tree.law, high.law),
+                    };
+                }
+                trees.push((first, tree));
+            }
+        }
+        match trees.pop() {
+            Some((_, tree)) => Ok(tree),
+            None => Err(self.flawed(Flaw::IllTyped)),
+        }
+    }
+}
+
+fn unzipped<'a>(readings: &[Reading<'a>]) -> (Vec<Expr<'a>>, Vec<Expr<'a>>) {
+    let (mut readers, mut laws) = (Vec::new(), Vec::new());
+    for reading in readings {
+        readers.push(reading.reader);
+        laws.push(reading.law);
+    }
+    (readers, laws)
+}
+
+/// An aggregate's variant and fields.
+fn parts_of<'a>(constant: Constant<'a>) -> Option<(u32, Vec<Constant<'a>>)> {
+    let Constant::Aggregate(_, variant, fields) = constant else {
+        return None;
+    };
+
+    let mut parts = Vec::new();
+    for field in fields {
+        parts.push(field);
+    }
+    Some((variant, parts))
+}
+
+fn start_and_length(slice: Constant<'_>) -> Option<(ItemId, u64)> {
+    let (_, mut words) = parts_of(slice)?;
+    match (words.pop()?, words.pop()?) {
+        (Constant::Scalar(_, length), Constant::Static(id, 0)) => Some((
+            id,
+            u64::try_from(length).ok()?,
+        )),
+        _ => None,
+    }
+}

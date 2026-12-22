@@ -1,0 +1,682 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Points a function's calls at what its fuel has bought. Any choice gives correct code.
+//!
+//! An instance is *whole* if all that it reaches is bought too. Any other calls some shared code,
+//! and is named by the targets of its calls as well. Either way its name settles its code, so
+//! buyers that make the same choices share one copy. Only a cycle has no such name, and is private
+//! to the purchase that bought it. So is the instance that a shared purchase starts from.
+
+ghost { from Rattle.specializer.specs.Internal.Core use core_of };
+ghost { from Rattle.specializer.specs.Internal.Graph use Adds, Changes, Goes };
+ghost { from Rattle.specializer.specs.Internal.Ids use ArePurchases, AreShares, JoinBelow };
+ghost { from Rattle.specializer.specs.Internal.Links use AddsEdge, IsReadyToWalk, Resets };
+ghost { from Rattle.specializer.specs.Internal.Ready use ServesOpen };
+ghost {
+  from Rattle.specializer.specs.Internal.Results use
+    AddsAlike, AddsTerms, CanFinish, IsHeldIn, IsIndexed, IsInstanceOf, IsNameFor, IsTarget,
+    Retargets, Surveys, Went, Wraps
+};
+ghost { from Rattle.specializer.specs.Internal.Terms.Ids use AreBelow };
+ghost { from Rattle.specializer.specs.Internal.Terms.Steps use IsBefore };
+ghost { from Rattle.specializer.specs.Internal.Terms.Table use HasRecord };
+ghost { from Rattle.specializer.specs.Lending use LendsMore };
+ghost { from Rattle.specializer.specs.Valid.Lender use IsValidLender };
+
+mod choices;
+
+use crate::graph::{BLANK, Edge, Graph, Origin, Plan, Record, RecordId, UNPLANNED};
+use crate::lender::Lender;
+use crate::policy::ledger::{Ledger, Purchase, Share};
+use crate::policy::survey::Survey;
+use crate::policy::{exposed, fuel};
+use crate::table::{NONE, Span, Table};
+use crate::terms::{Kind, TermId, Terms, own};
+use crate::{Specializer, graph};
+pub use choices::Choices;
+
+/// Does nothing where the calls have been found, as a copy's buyer has.
+#[never_panics]
+pub(crate) fn choose_targets<'s, level l>(
+    s: &mut Specializer<'s>,
+    lender: &mut Lender<'_, 's, '_>,
+    root: RecordId,
+)
+where
+    l >= 1,
+    logic l
+    requires { (root < length s.old.graph.records) × ServesOpen lender.old (core_of s.old) }
+    ensures goes { Goes lender.new s.old s.new λ _. ⊤ }
+    ensures more { length s.old.graph.records ≤ length s.new.graph.records }
+    ensures lends { LendsMore lender.old lender.new }
+    ensures valid { IsValidLender lender.new }
+    ensures ready {
+        CanFinish (core_of s.old) root → IsReadyToWalk s.new.b.terms s.new.graph.records root
+    }
+{
+    if s.graph.records.item(root).is_usable {
+        return;
+    }
+    graph::find_calls(s, lender, root);
+    exposed::add_buyer(&mut s.graph, root);
+    // No call of it has been found.
+    if !s.graph.records.item(root).is_usable {
+        return;
+    }
+    if !fuel::affords(s, lender, root) {
+        make_purchases(s, lender, root);
+    }
+}
+
+/// A purchase waits for those that it leaves something to. Their classes are lower, so this ends.
+#[never_panics]
+fn make_purchases<'s, level l>(
+    s: &mut Specializer<'s>,
+    lender: &mut Lender<'_, 's, '_>,
+    root: RecordId,
+)
+where
+    l >= 1,
+    logic l
+    requires { (root < length s.old.graph.records) × ServesOpen lender.old (core_of s.old) }
+    ensures went { Went lender.old lender.new (core_of s.old) (core_of s.new) }
+    ensures valid { IsValidLender lender.new }
+{
+    let mut waiting = vec![Purchase {
+        buyer: root,
+        class: NONE,
+    }];
+    while let Some(purchase) = waiting.pop() {
+        if is_due(&mut s.graph, purchase) {
+            make_purchase(s, lender, purchase, &mut waiting);
+        }
+    }
+}
+
+#[never_panics]
+fn is_due(g: &mut Graph<'_>, purchase: Purchase) -> bool
+    requires { purchase.buyer < length g.old.records }
+    ensures { Surveys g.old g.new }
+{
+    g.survey.cover(g.records.len());
+    !g.survey.is_bought(purchase.buyer, purchase.class)
+}
+
+#[never_panics]
+fn make_purchase<'s, level l>(
+    s: &mut Specializer<'s>,
+    lender: &mut Lender<'_, 's, '_>,
+    purchase: Purchase,
+    waiting: &mut Vec<Purchase>,
+)
+where
+    l >= 1,
+    logic l
+    requires serves {
+        (purchase.buyer < length s.old.graph.records) × ServesOpen lender.old (core_of s.old)
+    }
+    requires waiting { ArePurchases waiting.old (length s.old.graph.records) }
+    ensures went { Went lender.old lender.new (core_of s.old) (core_of s.new) }
+    ensures valid { IsValidLender lender.new }
+    ensures waiting { ArePurchases waiting.new (length s.new.graph.records) }
+{
+    let knows_cycles = fuel::buy(s, lender, purchase);
+    if wait_for_others(&mut s.graph, &s.ledger, purchase, waiting) {
+        return;
+    }
+    point_calls(
+        &mut s.b.terms,
+        &mut s.graph,
+        &mut s.chosen,
+        &s.ledger,
+        purchase,
+        knows_cycles,
+    );
+}
+
+/// Says whether it has to wait. It is then made again, after them.
+#[never_panics]
+fn wait_for_others(
+    g: &mut Graph<'_>,
+    ledger: &Ledger,
+    purchase: Purchase,
+    waiting: &mut Vec<Purchase>,
+) -> bool
+    requires purchase { purchase.buyer < length g.old.records }
+    requires shares { AreShares ledger.now.shares (length g.old.records) }
+    requires waiting { ArePurchases waiting.old (length g.old.records) }
+    ensures surveys { Surveys g.old g.new }
+    ensures waiting { ArePurchases waiting.new (length g.old.records) }
+{
+    g.survey.cover(g.records.len());
+    let waits = add_unmade(&g.survey, ledger, purchase, waiting);
+    if !waits {
+        g.survey.note_bought(purchase.buyer, purchase.class);
+    }
+    waits
+}
+
+#[never_panics]
+fn add_unmade(
+    survey: &Survey,
+    ledger: &Ledger,
+    purchase: Purchase,
+    waiting: &mut Vec<Purchase>,
+) -> bool
+    requires purchase { purchase.buyer < length survey.now.marks }
+    requires shares { AreShares ledger.now.shares (length survey.now.marks) }
+    requires waiting { ArePurchases waiting.old (length survey.now.marks) }
+    ensures { ArePurchases waiting.new (length survey.now.marks) }
+{
+    let mut waits = false;
+    for share in ledger.shares.as_slice() {
+        if !survey.is_bought(share.purchase.buyer, share.purchase.class) {
+            if !waits {
+                waiting.push(purchase);
+            }
+            waiting.push(share.purchase);
+            waits = true;
+        }
+    }
+    waits
+}
+
+#[never_panics]
+fn point_calls<level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'_>,
+    chosen: &mut Choices,
+    ledger: &Ledger,
+    purchase: Purchase,
+    knows_cycles: bool,
+)
+where
+    l >= 1,
+    logic l
+    requires buyer { (purchase.buyer < length g.old.records) × IsHeldIn terms.old g.old }
+    requires bought { AreBelow ledger.now.bought (length g.old.records) }
+    requires shares { AreShares ledger.now.shares (length g.old.records) }
+    requires marks { length g.old.survey.marks ≡ length g.old.records }
+    ensures changes { Changes terms.old terms.new g.old g.new λ _ _. ⊤ }
+    ensures more { length g.old.records ≤ length g.new.records }
+{
+    buy(&mut g.bought, ledger);
+    find_callers(g, ledger, chosen);
+    order_choices(&g.survey, chosen, purchase, knows_cycles);
+    take_shares(terms, g, ledger);
+    make_copies(terms, g, chosen, purchase);
+    forget(&mut g.bought, ledger);
+}
+
+/// Other functions find what a shared purchase starts from by its name, so those copies are private.
+#[never_panics]
+fn order_choices(survey: &Survey, chosen: &mut Choices, purchase: Purchase, knows_cycles: bool)
+    requires { length chosen.old.choices ≡ length survey.now.marks }
+    ensures { length chosen.new.choices ≡ length chosen.old.choices }
+{
+    chosen.find_partial();
+    if purchase.class != NONE {
+        for index in 0..chosen.partial.len() {
+            let id = chosen.partial.item(index);
+            if survey.leader_if(knows_cycles, id) == purchase.buyer {
+                chosen.hold(id);
+            }
+        }
+    }
+    chosen.find_ready();
+}
+
+#[never_panics]
+fn make_copies<level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'_>,
+    chosen: &mut Choices,
+    purchase: Purchase,
+)
+where
+    l >= 1,
+    logic l
+    requires buyer { (purchase.buyer < length g.old.records) × IsHeldIn terms.old g.old }
+    requires choices { length chosen.old.choices ≤ length g.old.records }
+    ensures changes { Changes terms.old terms.new g.old g.new Adds }
+    ensures more { length g.old.records ≤ length g.new.records }
+{
+    make_partial_copies(terms, g, chosen);
+    make_private_copies(terms, g, chosen, purchase);
+    if purchase.class == NONE {
+        retarget(terms, g, purchase.buyer);
+    }
+}
+
+/// What another purchase didn't buy stays shared.
+#[never_panics]
+fn take_shares<level l>(terms: &mut Terms<'_>, g: &mut Graph<'_>, ledger: &Ledger)
+where
+    l >= 1,
+    logic l
+    requires held { IsHeldIn terms.old g.old }
+    requires shares { AreShares ledger.now.shares (length g.old.records) }
+    ensures changes { Changes terms.old terms.new g.old g.new Adds }
+    ensures records { g.new.records ≡ g.old.records }
+{
+    for share in ledger.shares.as_slice() {
+        take_share(terms, g, *share);
+    }
+}
+
+#[never_panics]
+fn take_share<level l>(terms: &mut Terms<'_>, g: &mut Graph<'_>, share: Share)
+where
+    l >= 1,
+    logic l
+    requires held { IsHeldIn terms.old g.old }
+    requires share {
+        (share.instance < length g.old.records) × (share.purchase.buyer < length g.old.records)
+    }
+    ensures changes { Changes terms.old terms.new g.old g.new Adds }
+    ensures records { g.new.records ≡ g.old.records }
+{
+    let owner = name_purchase(terms, g, share.purchase);
+    let term = name_private(terms, g, share.instance, owner);
+    let copy = terms.look(term).memo;
+    if copy != NONE {
+        g.bought.put(share.instance, copy);
+    }
+}
+
+#[never_panics]
+fn name_purchase<level l>(terms: &mut Terms<'_>, g: &Graph<'_>, purchase: Purchase) -> TermId
+where
+    l >= 1,
+    logic l
+    requires { (purchase.buyer < length g.now.records) × IsHeldIn terms.old g.now }
+    ensures changes { Changes terms.old terms.new g.now g.now Adds }
+    ensures is_term { result < length terms.new.nodes }
+{
+    let buyer = g.records.item(purchase.buyer).term;
+    if purchase.class == NONE {
+        return buyer;
+    }
+    let name = [buyer, own::constant(terms, purchase.class as u64)];
+    terms.wrap(Kind::Private, &name)
+}
+
+#[never_panics]
+fn name_private<level l>(
+    terms: &mut Terms<'_>,
+    g: &Graph<'_>,
+    id: RecordId,
+    owner: TermId,
+) -> TermId
+where
+    l >= 1,
+    logic l
+    requires records { (id < length g.now.records) × IsHeldIn terms.old g.now }
+    requires owner { owner < length terms.old.nodes }
+    ensures changes {
+        Changes terms.old terms.new g.now g.now λ old new. Adds old new × IsNameFor new id result
+    }
+    ensures more { length terms.old.nodes ≤ length terms.new.nodes }
+    ensures is_term { result < length terms.new.nodes }
+{
+    let name = [copied_term(g, id), owner];
+    terms.wrap(Kind::Private, &name)
+}
+
+#[never_panics]
+fn buy(bought: &mut Table<RecordId>, ledger: &Ledger)
+    requires { AreBelow ledger.now.bought (length bought.old) }
+    ensures resets { Resets bought.old bought.new }
+    ensures count { length bought.new ≡ length bought.old }
+{
+    for id in ledger.bought.as_slice() {
+        bought.put(*id, *id);
+    }
+}
+
+#[never_panics]
+fn forget(bought: &mut Table<RecordId>, ledger: &Ledger)
+    requires bought { AreBelow ledger.now.bought (length bought.old) }
+    requires shares { AreShares ledger.now.shares (length bought.old) }
+    ensures resets { Resets bought.old bought.new }
+    ensures count { length bought.new ≡ length bought.old }
+{
+    for id in ledger.bought.as_slice() {
+        bought.put(*id, NONE);
+    }
+    for share in ledger.shares.as_slice() {
+        bought.put(share.instance, NONE);
+    }
+}
+
+#[never_panics]
+fn make_partial_copies<level l>(terms: &mut Terms<'_>, g: &mut Graph<'_>, chosen: &mut Choices)
+where
+    l >= 1,
+    logic l
+    requires held { IsHeldIn terms.old g.old }
+    requires choices { length chosen.old.choices ≤ length g.old.records }
+    ensures changes { Changes terms.old terms.new g.old g.new Adds }
+    ensures more { length g.old.records ≤ length g.new.records }
+    ensures choices { length chosen.new.choices ≡ length chosen.old.choices }
+{
+    while let Some(id) = chosen.next_pending() {
+        let copy = partial_copy(terms, g, &mut chosen.name, id);
+        g.bought.put(id, copy);
+        chosen.decide(id, false);
+    }
+}
+
+#[never_panics]
+fn find_callers(g: &Graph<'_>, ledger: &Ledger, chosen: &mut Choices)
+    requires { AreBelow ledger.now.bought (length g.now.records) }
+    ensures { length chosen.new.choices ≡ length g.now.records }
+{
+    chosen.start(g.records.len());
+    for caller in ledger.bought.as_slice() {
+        note_calls(g, chosen, *caller);
+    }
+}
+
+#[never_panics]
+fn note_calls(g: &Graph<'_>, chosen: &mut Choices, caller: RecordId)
+    requires caller { caller < length g.now.records }
+    requires choices { length chosen.old.choices ≡ length g.now.records }
+    ensures { length chosen.new.choices ≡ length g.now.records }
+{
+    let edges = g.plan(caller).edges;
+    for index in edges.start..g.edges.end_of(edges) {
+        let edge = g.edge(index);
+        if g.plan(edge.callee).price > 0 {
+            chosen.note_call(caller, edge.callee, g.bought.item(edge.callee) != NONE);
+        }
+    }
+}
+
+/// All its callees have their targets.
+#[never_panics]
+fn partial_copy<level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'_>,
+    name: &mut Table<TermId>,
+    id: RecordId,
+) -> RecordId
+where
+    l >= 1,
+    logic l
+    requires { (id < length g.old.records) × IsHeldIn terms.old g.old }
+    ensures changes { Changes terms.old terms.new g.old g.new (AddsAlike id result) }
+    ensures more { length g.old.records ≤ length g.new.records }
+{
+    name.truncate(0);
+    name.push(copied_term(g, id));
+    add_targets(terms, g, name, id);
+
+    let term = terms.wrap(Kind::Partial, name.as_slice());
+    let known = terms.look(term).memo;
+    if known != NONE {
+        return known;
+    }
+    let copy = add_copy(terms, g, id, term, None);
+    retarget(terms, g, copy);
+    copy
+}
+
+#[never_panics]
+fn add_targets<level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'_>,
+    name: &mut Table<TermId>,
+    id: RecordId,
+)
+where
+    l >= 1,
+    logic l
+    requires { (id < length g.old.records) × IsHeldIn terms.old g.old }
+    ensures adds { IsBefore name.old name.new }
+    ensures steps { Changes terms.old terms.new g.old g.new (AddsTerms name.old name.new) }
+    ensures more { length g.old.records ≤ length g.new.records }
+{
+    let edges = g.plan(id).edges;
+    for index in edges.start..g.edges.end_of(edges) {
+        let edge = g.edge(index);
+        let target = chosen_target(terms, g, edge.callee);
+        name.push(g.records.item(target).term);
+    }
+}
+
+/// What is left is in a cycle, calls one, or is held.
+#[never_panics]
+fn make_private_copies<level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'_>,
+    chosen: &mut Choices,
+    purchase: Purchase,
+)
+where
+    l >= 1,
+    logic l
+    requires buyer { (purchase.buyer < length g.old.records) × IsHeldIn terms.old g.old }
+    requires choices { length chosen.old.choices ≤ length g.old.records }
+    ensures changes { Changes terms.old terms.new g.old g.new Adds }
+    ensures more { length g.old.records ≤ length g.new.records }
+{
+    let buyer = origin_if_usable(terms, g, purchase.buyer);
+    let owner = name_purchase(terms, g, purchase);
+    chosen.copies.clear();
+    'copies: for index in 0..chosen.partial.len() {
+        let Some(id) = chosen.take_undecided(index) else {
+            continue;
+        };
+        let copy = private_copy(terms, g, id, owner, buyer);
+        g.bought.put(id, copy);
+        chosen.copies.push(copy);
+    }
+    'targets: while let Some(copy) = chosen.copies.pop() {
+        retarget(terms, g, copy);
+    }
+}
+
+/// A buyer that can't be copied has no calls, and so has bought nothing that is compiled.
+#[never_panics]
+fn origin_if_usable<'a, level l>(
+    terms: &Terms<'_>,
+    g: &Graph<'a>,
+    id: RecordId,
+) -> Option<Origin<'a>>
+where
+    l >= 1,
+    logic l
+    requires { (id < length g.now.records) × IsHeldIn terms.now g.now }
+{
+    if g.records.item(id).is_usable {
+        Some(graph::origin_of(terms, g, id))
+    } else {
+        None
+    }
+}
+
+#[never_panics]
+fn private_copy<'a, level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'a>,
+    id: RecordId,
+    owner: TermId,
+    buyer: Option<Origin<'a>>,
+) -> RecordId
+where
+    l >= 1,
+    logic l
+    requires records { (id < length g.old.records) × IsHeldIn terms.old g.old }
+    requires owner { owner < length terms.old.nodes }
+    ensures changes { Changes terms.old terms.new g.old g.new (AddsAlike id result) }
+    ensures more { length g.old.records ≤ length g.new.records }
+    ensures terms { length terms.old.nodes ≤ length terms.new.nodes }
+{
+    let term = name_private(terms, g, id, owner);
+    let known = terms.look(term).memo;
+    if known != NONE {
+        return known;
+    }
+    add_copy(terms, g, id, term, buyer)
+}
+
+/// What the name of a copy starts with.
+#[never_panics]
+fn copied_term(g: &Graph<'_>, id: RecordId) -> TermId
+    requires { id < length g.now.records }
+    ensures { IsInstanceOf g.now id result }
+{
+    g.records.item(id).instance
+}
+
+#[never_panics]
+fn add_copy<'a, level l>(
+    terms: &mut Terms<'_>,
+    g: &mut Graph<'a>,
+    id: RecordId,
+    term: TermId,
+    buyer: Option<Origin<'a>>,
+) -> RecordId
+where
+    l >= 1,
+    logic l
+    requires { (id < length g.old.records) × (term < length terms.old.nodes) }
+    ensures wraps { Wraps terms.old terms.new g.old g.new id term result }
+    ensures more { length g.old.records ≤ length g.new.records }
+    ensures is_record { result < length g.new.records }
+{
+    let source = g.records.item(id);
+    let is_usable = source.is_usable & !source.is_fixed;
+    let record = Record {
+        term,
+        instance: source.instance,
+        is_copied: is_usable,
+        is_explored: true,
+        is_usable,
+        values: source.values,
+        ..BLANK
+    };
+    let Plan {
+        is_small,
+        has_guard,
+        takes_nothing,
+        edges,
+        ..
+    } = g.plan(id);
+    let plan = Plan {
+        is_small,
+        has_guard,
+        takes_nothing,
+        edges: copy_edges(&mut g.edges, edges),
+        ..UNPLANNED
+    };
+    graph::add_record(terms, g, record, plan, buyer)
+}
+
+#[never_panics]
+fn copy_edges(edges: &mut Table<Edge>, span: Span) -> Span
+    requires { span.start + span.len ≤ length edges.old }
+    ensures more { length edges.old ≤ length edges.new }
+    ensures inside { result.start + result.len ≤ length edges.new }
+    ensures adds { AddsEdge edges.old edges.new }
+    ensures ends { (count : ℕ) → JoinBelow edges.old count → JoinBelow edges.new count }
+    ensures before { IsBefore edges.old edges.new }
+{
+    let first = edges.len();
+    for index in span.start..edges.end_of(span) {
+        let edge = edges.item(index);
+        edges.push(edge);
+    }
+    edges.since(first)
+}
+
+#[never_panics]
+fn retarget<level l>(terms: &mut Terms<'_>, g: &mut Graph<'_>, caller: RecordId)
+where
+    l >= 1,
+    logic l
+    requires { (caller < length g.old.records) × IsHeldIn terms.old g.old }
+    ensures changes { Changes terms.old terms.new g.old g.new Adds }
+    ensures more { length g.old.records ≤ length g.new.records }
+{
+    let edges = g.plan(caller).edges;
+    for index in edges.start..g.edges.end_of(edges) {
+        let edge = g.edge(index);
+        let target = chosen_target(terms, g, edge.callee);
+        g.edges.put(index, Edge { target, ..edge });
+    }
+}
+
+#[never_panics]
+fn chosen_target<level l>(terms: &mut Terms<'_>, g: &mut Graph<'_>, callee: RecordId) -> RecordId
+where
+    l >= 1,
+    logic l
+    requires { (callee < length g.old.records) × IsHeldIn terms.old g.old }
+    ensures changes { Changes terms.old terms.new g.old g.new (AddsAlike callee result) }
+    ensures more { length g.old.records ≤ length g.new.records }
+    ensures is_record { result < length g.new.records }
+    ensures edges { g.new.edges ≡ g.old.edges }
+{
+    if g.plan(callee).price == 0 {
+        return callee;
+    }
+    let chosen = g.bought.item(callee);
+    if chosen != NONE {
+        return chosen;
+    }
+    shared_code(terms, g, callee)
+}
+
+#[never_panics]
+fn shared_code<level l>(terms: &mut Terms<'_>, g: &mut Graph<'_>, id: RecordId) -> RecordId
+where
+    l >= 1,
+    logic l
+    requires { (id < length g.old.records) × IsHeldIn terms.old g.old }
+    ensures changes { Changes terms.old terms.new g.old g.new (AddsAlike id result) }
+    ensures more { length g.old.records ≤ length g.new.records }
+    ensures is_record { result < length g.new.records }
+    ensures edges { g.new.edges ≡ g.old.edges }
+{
+    let name = [copied_term(g, id)];
+    let term = terms.wrap(Kind::Shared, &name);
+    let known = terms.look(term).memo;
+    if known != NONE {
+        return known;
+    }
+    let record = Record {
+        term,
+        instance: g.records.item(id).instance,
+        ..BLANK
+    };
+    graph::add_record(terms, g, record, UNPLANNED, None)
+}
+
+/// Makes `target_of` answer for this caller. Says whether any call has another target.
+#[never_panics]
+pub(crate) fn link_targets(g: &mut Graph<'_>, caller: RecordId) -> bool
+    requires { caller < length g.old.records }
+    ensures retargets { Retargets g.old g.new }
+    ensures records { g.new.records ≡ g.old.records }
+{
+    let (edges, mut differs) = (g.plan(caller).edges, false);
+    for index in edges.start..g.edges.end_of(edges) {
+        let edge = g.edge(index);
+        g.targets.put(edge.callee, edge.target);
+        differs |= edge.target != edge.callee;
+    }
+    differs
+}
+
+#[inline]
+#[never_panics]
+pub(crate) fn target_of(terms: &Terms<'_>, g: &Graph<'_>, callee: TermId) -> TermId
+    requires { IsIndexed terms.now g.now × HasRecord terms.now callee }
+    ensures { IsTarget terms.now g.now callee result }
+{
+    let id = terms.look(callee).memo;
+    g.records.item(g.targets.item(id)).term
+}

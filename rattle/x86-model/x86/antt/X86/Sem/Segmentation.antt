@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Every memory operand is an offset into one of six segments. Segmentation checks the offset and
+-- adds the segment's base, giving a linear (virtual) address. In 64-bit mode all bases but those of
+-- FS and GS count as zero, and unused top address bits must repeat the sign ("canonical"). A data
+-- address may first lose a tag kept in those bits, and the sign may separate user from kernel
+-- addresses. SDM 3A 3.4, 4.3, 4.4, 6.3 and 6.4, APM 2 4.5, 4.12 and 5.10.
+use X86.Base.Address.{Size32Up-wrap, canonicalAt}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  basedLimitWraps, largestLimitWraps, lastByteChecked, nullSsRaisesGp, taggedSsRaisesGp,
+}
+use X86.Init.{
+  Bool, Nat, [], addBits, addNat, eqBits, eqNat, false, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌,
+  ◌&&◌, ◌+◌, ◌-◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog, pure, ◌>>=◌}
+use X86.Machine.Prog.Exit.{raise}
+use X86.Machine.Prog.Prog.{exit, ret}
+use X86.Machine.Walk.{guardsUserPages}
+use X86.State.Control.{Cr4-linearBits}
+use X86.State.Interrupt.{ErrorCode-zero, Exception}
+use X86.State.Mode.{
+  Mode, Regs-addressWidth, Regs-ignoresTags, Regs-in64BitMode, Regs-in8086Mode, Regs-mode,
+  Regs-paging, Regs-tagStart,
+}
+use X86.State.Regs
+use X86.State.Regs.{Regs, Seg, eqSeg}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.State.Segment
+use X86.State.Segment.{Segment}
+use X86.State.Translation.{Access, Access-isFetch, Access-isUser, AccessKind, eqAccessKind}
+use X86.State.Translation.AccessKind.{execute, read, shadowRead, shadowWrite, write}
+use X86.Std.List
+
+unfoldable pub Segment-allows : (s : Segment) → AccessKind → Bool
+Segment-allows s read = Segment.readable s
+Segment-allows s shadowRead = Segment.readable s
+Segment-allows s write = Segment.writable s
+Segment-allows s shadowWrite = Segment.writable s
+Segment-allows s execute = true
+
+-- The address fits the width that CR4.LA57 selects.
+unfoldable pub canonical : (r : Regs) (la : Bits 64) → Bool
+canonical r la = canonicalAt (Cr4-linearBits r.cr4) la
+
+abbrev pub lastByte : (la : Bits 64) (size : Nat) → Bits 64
+lastByte la size = la + Bits.ofNat 64 (size - 1)
+
+unfoldable pub canonicalRange : (r : Regs) (la : Bits 64) (size : Nat) → Bool
+canonicalRange r la size = canonical r la && canonical r (lastByte la size)
+
+-- CR4.LA57 widens a base only in long mode.
+unfoldable pub canonicalBase : (r : Regs) (base : Bits 64) → Bool
+canonicalBase r base = if r.efer.lma then canonical r base else canonicalAt 48 base
+
+-- The bit below the tag is copied over it. Intel keeps bit 63; AMD's tag is the top seven bits.
+unfoldable pub untag : (r : Regs) (la : Bits 64) → Bits 64
+untag r la =
+    if r.efer.uaie
+    then Bits.sext 64 (Bits.slice la 0 57)
+    else Bits.setBit (Bits.sext 64 (Bits.slice la 0 (Regs-tagStart r la))) 63 (Bits.msb la)
+
+unfoldable pub tagged : (r : Regs) (la : Bits 64) → Bool
+tagged r la = Regs-ignoresTags r && untag r la != la
+
+-- CR4.LASS gives the lower half of the addresses to user code and the upper half to the kernel.
+unfoldable pub wrongHalf : (r : Regs) (acc : Access) (la : Bits 64) → Bool
+wrongHalf r acc la =
+    if Access-isUser acc
+    then Bits.msb la
+    else ! Bits.msb la && (Access-isFetch acc || guardsUserPages (Regs-paging r) acc)
+
+unfoldable pub lassViolation : (r : Regs) (acc : Access) (la : Bits 64) (size : Nat) → Bool
+lassViolation r acc la size =
+    r.cr4.lass && r.efer.lma && List.any [ la, lastByte la size ] (wrongHalf r acc)
+
+unfoldable pub fault : Seg → Exception
+fault ss = Exception.stackFault ErrorCode-zero
+fault _ = Exception.generalProtection ErrorCode-zero
+
+abbrev pub refuse : (seg : Seg) → Prog (Bits 64)
+refuse seg = exit (raise (fault seg))
+
+-- Under `d` the fault is #GP even for SS.
+abbrev pub refuseUnder : (d : Choice) (seg : Seg) → Prog (Bits 64)
+refuseUnder d seg = do refuse (if (← Prog.shows d) then ds else seg)
+
+unfoldable pub longModeBase : (r : Regs) → Seg → Bits 64
+longModeBase r fs = r.fs.base
+longModeBase r gs = r.gs.base
+longModeBase r _ = 0 # 64
+
+-- The linear address of `offset`, before any check.
+unfoldable pub start : (r : Regs) (seg : Seg) (offset : Bits 64) → Bits 64
+start r seg offset =
+    Size32Up-wrap (Regs-addressWidth r)
+      ((if Regs-in64BitMode r then longModeBase r seg else (Regs.segment r seg).base) + offset)
+
+abbrev pub instructionStart : (r : Regs) → Bits 64
+instructionStart r = start r cs r.rip
+
+-- Base and offset are negative, and the last byte is not.
+unfoldable pub wrapsUp : (base offset : Bits 64) (size : Nat) → Bool
+wrapsUp base offset size =
+    Bits.msb base && Bits.msb offset && ! Bits.msb (lastByte (base + offset) size)
+
+unfoldable pub checked : (r : Regs) (seg : Seg) (la : Bits 64) (size : Nat) → Prog (Bits 64)
+checked r seg la size = if canonicalRange r la size then ret la else refuse seg
+
+-- A data address under Intel's tags. The address of the last byte may be untagged and checked on
+-- its own. An access that wraps to address zero may fault (Intel erratum SRF41).
+unfoldable pub checkedData : (r : Regs) (seg : Seg) (la : Bits 64) (size : Nat) → Prog (Bits 64)
+checkedData r seg la size = do
+  first ← checked r seg (untag r la) size
+  let last = lastByte la size
+  refused ←
+      if canonical r (untag r last) && Bits.ule la last
+      then pure false
+      else Prog.shows lastByteChecked
+  if refused then refuse seg else pure first
+
+-- A data address under AMD's tags, which only DS and ES accept. SS may raise #GP instead of #SS.
+-- APM 2 5.10.2, AMD erratum 1453.
+unfoldable pub checkedUpper : (r : Regs) (seg : Seg) (la : Bits 64) (size : Nat) → Prog (Bits 64)
+checkedUpper r seg la size = do
+  let valid : Bool = List.all [ la, lastByte la size ] λ x. canonical r (untag r x)
+  if canonicalRange r la size || ! valid then checked r seg la size
+      else if seg == ds || seg == es
+      then do
+        refused ←
+            if canonicalRange r (untag r la) size then pure false else Prog.shows lastByteChecked
+        if refused then refuse seg else pure (untag r la)
+      else refuseUnder taggedSsRaisesGp seg
+
+-- In 64-bit mode.
+unfoldable pub flat :
+    (r : Regs) (seg : Seg) (offset : Bits 64) (size : Nat) (kind : AccessKind) → Prog (Bits 64)
+flat r seg offset size kind =
+    let la = start r seg offset in
+    if kind == execute || ! Regs-ignoresTags r then checked r seg la size
+    else if r.efer.uaie then checkedUpper r seg la size
+    else checkedData r seg la size
+
+-- Outside 64-bit mode. The 8086 modes read any code segment, and write code through CS.
+unfoldable pub segmented :
+    (r : Regs) (seg : Seg) (offset : Bits 64) (size : Nat) (kind : AccessKind) → Prog (Bits 64)
+segmented r seg offset size kind = do
+  let s = Regs.segment r seg
+  let inside = Segment.contains s (Bits.toNat offset) (Bits.toNat offset + (size - 1))
+  let loose = ! inside && Segment.contains s 0 (2 ^ 32 - 1)
+  let based = Bits.field s.base 0 32 != 0 && kind != execute
+  excused ← Prog.showsIf (if based then basedLimitWraps else largestLimitWraps) loose
+  let allowed =
+      Segment-allows s kind
+      || (Regs-in8086Mode r && Segment.isCode s && (seg == cs || kind == read))
+  if allowed && (inside || excused) then pure (start r seg offset)
+      else if seg != ss || Segment.readable s then refuse seg
+      else refuseUnder nullSsRaisesGp seg
+
+-- The linear address of the `size` bytes at `offset` in `seg`.
+unfoldable pub linear :
+    (r : Regs) (seg : Seg) (offset : Bits 64) (size : Nat) (kind : AccessKind) → Prog (Bits 64)
+linear r seg offset size kind = elim (Regs-mode r) [
+  | Mode.long64 ↦ flat r seg offset size kind
+  | _ ↦ segmented r seg offset size kind
+]

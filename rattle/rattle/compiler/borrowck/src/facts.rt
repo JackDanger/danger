@@ -1,0 +1,551 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the analyses know of a body: its steps, its places and its loans.
+
+pub mod graph;
+pub mod places;
+
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.borrowck.specs.Ids.Body use AreOf, body_of };
+ghost {
+  from Rattle.borrowck.specs.Ids.Facts use
+    Counts, FactsAdvance, FactsExtend, FactsGrow, HasAccess, HasJump, HasLabel, HasLoan, HasLocal,
+    HasPlace, HasStep, IsAccess, IsControl, IsJump, IsLabel, IsLoan, IsLocal, IsPlace, IsStep,
+    KeepAll
+};
+ghost { from Rattle.borrowck.specs.Ids.InFacts use HasItsIds, counts };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::context::Context;
+use crate::facts::graph::{Access, Action, Control, Jump, Label, Step};
+use crate::facts::places::{Local, Place, Projection};
+use crate::ids::{AccessId, JumpId, LabelId, LoanId, LocalId, PlaceId, StepId, key};
+use crate::loans::Loan;
+use crate::range::IdRange;
+use crate::regions::{Instance, Regions};
+use crate::tables::table::Table;
+use base::{Id, Span};
+use body::{Point, Ranged, Variable};
+use std::marker::Model;
+
+/// Where a statement is among the steps, and the generic arguments if it is a call.
+#[derive(Clone, Copy)]
+pub struct Trace {
+    pub before: StepId,
+    pub during: StepId,
+    pub after: StepId,
+    pub callee: Instance,
+}
+
+#[derive(Drop)]
+pub struct Facts {
+    /// They are in written order, so a scope is a range of them and only a loop jumps backwards. The
+    /// last row is the step that is being built.
+    steps: Table<key::Step, Step>,
+    accesses: Table<key::Access, Access>,
+    labels: Table<key::Label, Label>,
+    jumps: Table<key::Jump, Jump>,
+
+    locals: Table<key::Local, Local>,
+    places: Table<key::Place, Place>,
+    /// A hash table of the places by parent and projection. Each bucket has the last of its places.
+    buckets: Table<key::Row, Option<PlaceId>>,
+    loans: Table<key::Loan, Loan>,
+    /// A place's regions and a loan's origin are below these.
+    region_count: u32,
+    origin_count: u32,
+    /// A step's point is below this.
+    point_count: u32,
+
+    /// A variable has no local if it holds no loan and can't be lent.
+    bindings: Table<Variable, Option<LocalId>>,
+    /// For each of the body's places that has been met.
+    known: Table<body::Place, Option<PlaceId>>,
+
+    /// The first access of the step that is being built.
+    pending: AccessId,
+    innermost: Option<LocalId>,
+    /// Where the enclosing blocks and loops exit to, outermost first.
+    targets: Table<key::Row, LabelId>,
+    ghost invariant: {
+        HasItsIds (record { steps = steps; accesses = accesses; labels = labels; jumps = jumps; locals = locals; places = places; buckets = buckets; loans = loans; region_count = region_count; origin_count = origin_count; point_count = point_count; bindings = bindings; known = known; pending = pending; innermost = innermost; targets = targets; })
+    },
+}
+
+impl Model for Facts {
+    ghost Value = { Counts };
+
+    ghost Facts = {
+        λ steps accesses labels jumps locals places buckets loans region_count origin_count point_count bindings known pending innermost targets. counts (record { steps = steps; accesses = accesses; labels = labels; jumps = jumps; locals = locals; places = places; buckets = buckets; loans = loans; region_count = region_count; origin_count = origin_count; point_count = point_count; bindings = bindings; known = known; pending = pending; innermost = innermost; targets = targets; })
+    };
+}
+
+impl Facts {
+    pub fn new() -> Self {
+        let mut steps = Table::new();
+        steps.push(Step::unbuilt(Point::from_index(0)));
+        let mut buckets = Table::new();
+        buckets.push(None);
+        Facts {
+            steps,
+            accesses: Table::new(),
+            labels: Table::new(),
+            jumps: Table::new(),
+            locals: Table::new(),
+            places: Table::new(),
+            buckets,
+            loans: Table::new(),
+            region_count: 0,
+            origin_count: 0,
+            point_count: 1,
+            bindings: Table::new(),
+            known: Table::new(),
+            pending: Id::new(0),
+            innermost: None,
+            targets: Table::new(),
+        }
+    }
+
+    pub fn start(&mut self, function: Ranged<'_>)
+        ensures regions { self.new.regions ≡ 0 }
+        ensures origins { self.new.origins ≡ 0 }
+        ensures body { AreOf (read function) self.new }
+        ensures targets { self.new.targets ≡ 0 }
+        ensures steps { self.new.steps ≡ 0 }
+    {
+        let (variable_count, place_count) = (function.variable_count(), function.places().len());
+        let point_count = function.on_cancel().end().index();
+        self.steps.clear();
+        self.point_count = point_count;
+        self.steps.push(Step::unbuilt(Point::from_index(0)));
+        self.accesses.clear();
+        self.labels.clear();
+        self.jumps.clear();
+
+        self.locals.clear();
+        self.places.clear();
+        // Each of the body's places adds at most two to the buckets.
+        self.buckets.refill(place_count.max(1), None);
+        self.loans.clear();
+        self.region_count = 0;
+        self.origin_count = 0;
+        self.bindings.refill(variable_count, None);
+        self.known.refill(place_count, None);
+
+        self.pending = Id::new(0);
+        self.innermost = None;
+        self.targets.clear();
+    }
+
+    // Reading
+
+    /// The step that is being built.
+    #[inline]
+    pub fn next_step(&self) -> StepId
+        ensures { result ≡ self.now.steps }
+    {
+        Id::new(self.steps.len() - 1)
+    }
+
+    /// The id after this step's.
+    #[inline]
+    pub fn following(&self, step: StepId) -> StepId
+        requires { HasStep self.now step }
+    {
+        // The step has a row, so the count of rows is greater.
+        let _ = self.steps.len();
+        Id::new(step.index() + 1)
+    }
+
+    #[inline]
+    pub fn next_local(&self) -> LocalId
+        ensures { result ≡ self.now.locals }
+    {
+        self.locals.next_id()
+    }
+
+    pub fn label_count(&self) -> u32
+        ensures { result ≡ self.now.labels }
+    {
+        self.labels.len()
+    }
+
+    pub fn loan_count(&self) -> u32
+        ensures { result ≡ self.now.loans }
+    {
+        self.loans.len()
+    }
+
+    pub fn variable_count(&self) -> u32
+        ensures { result ≡ self.now.variables }
+    {
+        self.bindings.len()
+    }
+
+    #[inline]
+    pub fn step(&self, id: StepId) -> Step
+        requires { HasStep self.now id }
+        ensures { IsStep self.now result }
+    {
+        self.steps.get(id)
+    }
+
+    #[inline]
+    pub fn access(&self, id: AccessId) -> Access
+        requires { HasAccess self.now id }
+        ensures { IsAccess self.now result }
+    {
+        self.accesses.get(id)
+    }
+
+    #[inline]
+    pub fn label(&self, id: LabelId) -> Label
+        requires { HasLabel self.now id }
+        ensures { IsLabel self.now result }
+    {
+        self.labels.get(id)
+    }
+
+    #[inline]
+    pub fn jump(&self, id: JumpId) -> Jump
+        requires { HasJump self.now id }
+        ensures { IsJump self.now result }
+    {
+        self.jumps.get(id)
+    }
+
+    #[inline]
+    pub fn local(&self, id: LocalId) -> Local
+        requires { HasLocal self.now id }
+        ensures { IsLocal self.now result }
+    {
+        self.locals.get(id)
+    }
+
+    #[inline]
+    pub fn place(&self, id: PlaceId) -> Place
+        requires { HasPlace self.now id }
+        ensures { IsPlace self.now result }
+    {
+        self.places.get(id)
+    }
+
+    #[inline]
+    pub fn loan(&self, id: LoanId) -> Loan
+        requires { HasLoan self.now id }
+        ensures { IsLoan self.now result }
+    {
+        self.loans.get(id)
+    }
+
+    #[inline]
+    pub fn innermost(&self) -> Option<LocalId>
+        ensures { IfSome result (HasLocal self.now) }
+    {
+        self.innermost
+    }
+
+    #[inline]
+    pub fn has_pending_access(&self) -> bool {
+        self.pending != self.accesses.next_id()
+    }
+
+    #[inline]
+    pub fn local_of(&self, variable: Variable) -> Option<LocalId>
+        requires { variable.field-0 < self.now.variables }
+        ensures { IfSome result (HasLocal self.now) }
+    {
+        self.bindings.get(Id::new(variable.index()))
+    }
+
+    #[inline]
+    pub fn known_place(&self, source: body::Place) -> Option<PlaceId>
+        requires { source.field-0 < self.now.sources }
+        ensures { IfSome result (HasPlace self.now) }
+    {
+        self.known.get(Id::new(source.index()))
+    }
+
+    #[inline]
+    pub fn last_in_bucket(&self, hash: u32) -> Option<PlaceId>
+        ensures { IfSome result (HasPlace self.now) }
+    {
+        self.buckets.get(Id::new(hash % self.buckets.len()))
+    }
+
+    #[inline]
+    pub fn set_last_in_bucket(&mut self, hash: u32, place: PlaceId)
+        requires { HasPlace self.old place }
+        ensures { FactsGrow self.old self.new }
+    {
+        let bucket = Id::new(hash % self.buckets.len());
+        self.buckets.set(bucket, Some(place));
+    }
+
+    #[inline]
+    pub fn bind(&mut self, variable: Variable, local: LocalId)
+        requires variable { variable.field-0 < self.old.variables }
+        requires local { HasLocal self.old local }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.bindings.set(Id::new(variable.index()), Some(local));
+    }
+
+    #[inline]
+    pub fn remember(&mut self, source: body::Place, place: PlaceId)
+        requires source { source.field-0 < self.old.sources }
+        requires place { HasPlace self.old place }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.known.set(Id::new(source.index()), Some(place));
+    }
+
+    pub fn target(&self, depth: u32) -> LabelId
+        requires { depth < self.now.targets }
+        ensures { HasLabel self.now result }
+    {
+        self.targets.get(Id::new(self.targets.len() - 1 - depth))
+    }
+
+    /// What is found after the walk has no step, so it goes to the one that writes the parameters.
+    pub fn span_of(&self, context: &Context<'_>, step: StepId) -> Span
+        requires body { AreOf (body_of context.now) self.now }
+        requires step { HasStep self.now step }
+    {
+        let blamed = if step == self.next_step() {
+            Id::new(0)
+        } else {
+            step
+        };
+        context.function.site(self.step(blamed).point).span()
+    }
+
+    // Building
+
+    #[inline]
+    pub fn allow(&mut self, regions: u32, origins: u32)
+        requires { (self.old.regions ≤ regions) × (self.old.origins ≤ origins) }
+        ensures extends { FactsExtend self.old self.new }
+        ensures counts { (self.new.regions ≡ regions) × (self.new.origins ≡ origins) }
+        ensures steps { self.new.steps ≡ self.old.steps }
+    {
+        self.region_count = regions;
+        self.origin_count = origins;
+    }
+
+    #[inline]
+    pub fn set_innermost(&mut self, local: Option<LocalId>)
+        requires { IfSome local (HasLocal self.old) }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.innermost = local;
+    }
+
+    pub fn push_target(&mut self, label: LabelId)
+        requires { HasLabel self.old label }
+        ensures keeps { KeepAll self.old self.new }
+        ensures targets { self.new.targets ≡ self.old.targets + 1 }
+    {
+        self.targets.push(label);
+    }
+
+    pub fn pop_target(&mut self)
+        ensures keeps { KeepAll self.old self.new }
+        ensures targets { self.new.targets ≡ self.old.targets - 1 }
+    {
+        self.targets.pop();
+    }
+
+    #[inline(always)]
+    pub fn add_access(&mut self, action: Action, place: PlaceId)
+        requires { HasPlace self.old place }
+        ensures { FactsGrow self.old self.new }
+    {
+        let id = self.place(place).local;
+        let access = self.push_access(Access {
+            action,
+            place,
+            local: id,
+            step: self.next_step(),
+            earlier: self.local(id).last_access,
+        });
+        let local = Local {
+            last_access: Some(access),
+            ..self.local(id)
+        };
+        self.set_local(id, local);
+    }
+
+    #[inline]
+    fn push_access(&mut self, access: Access) -> AccessId
+        requires { IsAccess self.old access }
+        ensures grows { FactsGrow self.old self.new }
+        ensures valid { HasAccess self.new result }
+    {
+        self.accesses.push(access)
+    }
+
+    /// A label that a later step will place.
+    pub fn new_label(&mut self) -> LabelId
+        ensures grows { FactsGrow self.old self.new }
+        ensures valid { HasLabel self.new result }
+    {
+        let (innermost, first_inner) = (self.innermost, self.locals.next_id());
+        self.labels.push(Label {
+            step: Id::new(0),
+            innermost,
+            first_inner,
+            last_jump: None,
+        })
+    }
+
+    /// Makes a step of the accesses since the last one.
+    #[inline(always)]
+    pub fn add_step(&mut self, point: Point, control: Control)
+        requires point { point.field-0 < self.old.points }
+        requires control { IsControl self.old control }
+        ensures advances { FactsAdvance self.old self.new }
+        ensures begun { 0 < self.new.steps }
+    {
+        let step = self.push_step(point, control);
+        match control {
+            Control::Label(id) => {
+                let label = self.label(id);
+                self.set_label(id, Label { step, ..label });
+            }
+            Control::Fork(id) | Control::Goto(id) => self.add_jump(step, id),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn push_step(&mut self, point: Point, control: Control) -> StepId
+        requires point { point.field-0 < self.old.points }
+        requires control { IsControl self.old control }
+        ensures advances { FactsAdvance self.old self.new }
+        ensures valid { HasStep self.new result }
+        ensures begun { 0 < self.new.steps }
+    {
+        let (id, accesses) = (self.next_step(), self.accesses.since(self.pending));
+        self.pending = self.accesses.next_id();
+        self.steps.set(
+            id,
+            Step {
+                point,
+                accesses,
+                control,
+            },
+        );
+        self.steps.push(Step::unbuilt(point));
+        id
+    }
+
+    #[inline]
+    fn add_jump(&mut self, from: StepId, id: LabelId)
+        requires { HasLabel self.old id }
+        ensures { FactsGrow self.old self.new }
+    {
+        let jump = self.push_jump(Jump {
+            from,
+            earlier: self.label(id).last_jump,
+        });
+        let label = Label {
+            last_jump: Some(jump),
+            ..self.label(id)
+        };
+        self.set_label(id, label);
+    }
+
+    #[inline]
+    fn push_jump(&mut self, jump: Jump) -> JumpId
+        requires { IsJump self.old jump }
+        ensures grows { FactsGrow self.old self.new }
+        ensures valid { HasJump self.new result }
+    {
+        self.jumps.push(jump)
+    }
+
+    #[inline]
+    fn set_label(&mut self, id: LabelId, label: Label)
+        requires id { HasLabel self.old id }
+        requires label { IsLabel self.old label }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.labels.set(id, label);
+    }
+
+    #[inline]
+    pub fn add_local(
+        &mut self,
+        source: body::Place,
+        regions: Regions,
+        declaration: &body::Declaration,
+    ) -> LocalId
+        requires source { source.field-0 < self.old.sources }
+        requires regions { regions.end ≤ self.old.regions }
+        ensures grows { FactsGrow self.old self.new }
+        ensures valid { HasLocal self.new result }
+    {
+        let (is_mutable, declared_at) = (declaration.is_mutable, declaration.site.span());
+        let (local, root, first_step) = (
+            self.locals.next_id(),
+            self.places.next_id(),
+            self.next_step(),
+        );
+        let (outer, scope) = (self.innermost, IdRange::new(first_step, first_step));
+
+        self.places.push(Place {
+            source,
+            local,
+            parent: root,
+            projection: Projection::Root,
+            earlier_in_bucket: None,
+            regions,
+            is_mutable,
+            is_aliased: false,
+        });
+        self.locals.push(Local {
+            declared_at,
+            root,
+            outer,
+            scope,
+            last_access: None,
+        })
+    }
+
+    #[inline]
+    pub fn set_local(&mut self, id: LocalId, local: Local)
+        requires id { HasLocal self.old id }
+        requires local { IsLocal self.old local }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.locals.set(id, local);
+    }
+
+    #[inline]
+    pub fn push_place(&mut self, place: Place) -> PlaceId
+        requires { IsPlace self.old place }
+        ensures grows { FactsGrow self.old self.new }
+        ensures valid { HasPlace self.new result }
+    {
+        self.places.push(place)
+    }
+
+    #[inline]
+    pub fn set_place(&mut self, id: PlaceId, place: Place)
+        requires id { HasPlace self.old id }
+        requires place { IsPlace self.old place }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.places.set(id, place);
+    }
+
+    #[inline]
+    pub fn push_loan(&mut self, loan: Loan)
+        requires { IsLoan self.old loan }
+        ensures { FactsGrow self.old self.new }
+    {
+        self.loans.push(loan);
+    }
+}

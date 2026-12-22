@@ -1,0 +1,1100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What each reader yields can be written with the prefixes that were read.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Size.{Size16To32, Size16Up, eqSize16To32, eqSize16Up}
+use X86.Config.Choice.{Choice}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{
+  DecodeM, DecodeState, ModrmAddress, PrefixField, TupleType, eqPrefixField, usualSeg,
+}
+use X86.Decode.Field as DecField
+use X86.Decode.Head
+use X86.Decode.Head.{Dialect, Head}
+use X86.Decode.Line.{Variant, WBit, When}
+use X86.Encode.Address as EncAddress
+use X86.Encode.Address.{RmBytes, Writing}
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Operands.{
+  Need, Operands, RegField, RegField-fits as Operands-RegField-fits,
+  RegField-needsRex as Operands-RegField-needsRex, RegField-number as Operands-RegField-number,
+  RmField, RmField-base as Operands-RmField-base, RmField-baseNumber as Operands-RmField-baseNumber,
+  RmField-indexNumber as Operands-RmField-indexNumber,
+  RmField-isMemory as Operands-RmField-isMemory, RmField-isRegister as Operands-RmField-isRegister,
+  RmField-register as Operands-RmField-register,
+  RmField-vectorIndex as Operands-RmField-vectorIndex, blank as Operands-blank,
+  merge as Operands-merge,
+}
+use X86.Encode.Prefixes
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, eqBits, eqBool, eqNat, eqOption, false, inl,
+  inr, modNat, none, ofDiscrete, refl, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌,
+  ◌+◌, ◌<◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, by_option, eq_of_beq, or_true}
+use X86.Proofs.Encode.Address
+use X86.Proofs.Encode.Address.{monad, run, run_bind, run_modrm}
+use X86.Proofs.Encode.Feed.{bits, length_append, none_ne, of_bind, some_inj}
+use X86.Proofs.Encode.Head.{long_of_apx}
+use X86.Proofs.Encode.Parsed.{Parsed, headLength}
+use X86.Proofs.Encode.Select.{lengthOf, linesAt, test}
+use X86.Proofs.Encode.Slots
+use X86.Proofs.Encode.Slots.{
+  Only, Only-blank, Only-merge, Only-widen, RmField-bare, Slot, Slots, align, all_has, blank_merge,
+  eqSlot, follows, has_seq, merge_blank, seq, widens, widens_has,
+}
+use X86.State.Mode
+use X86.State.Regs.{Seg}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Encoding, Length, Length-code, Rep, eqEncoding}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+-- A head that was read, the variant it selected, and the next byte.
+pub record Seen : Type 0 where
+  pub d : Dialect
+  pub h : Head
+  pub v : Variant
+  pub m : Byte
+  pub parsed : Parsed d h
+  pub high : Head.Dialect-is64Bit d ≡ false → h.v4 ≡ 0
+  pub encoding : v.encoding ≡ h.encoding
+  pub holds : (c : When) → c ∈ v.conditions → test d h m c ≡ true
+  pub scale : DecodeM.dispScale h v.tuple ∈ Address.scales
+  pub first :
+      (read : DecodeM Instr) × List.find?
+          (λ x. List.all x.0.conditions (test d h m))
+          (linesAt (Head.opcodeKey h) h.encoding)
+        ≡ some (v, read)
+
+pub data Stage : Type 0 where
+  start : Stage
+  modrm : Stage
+  address : Stage
+  bare : Stage
+
+instance abbrev pub eqStage : DecidableEq Stage
+eqStage = ofDiscrete hlevel
+
+-- How far reading is, and the bytes needed for the address and constants so far.
+pub record Spot : Type 0 where
+  pub stage : Stage
+  pub spent : Nat
+
+unfoldable pub Spot-sawModrm : (p : Spot) → Spot
+Spot-sawModrm p = record p {
+  stage = if p.stage == Stage.address then Stage.address else Stage.modrm;
+}
+
+unfoldable pub Spot-sawRm : (p : Spot) (n : Nat) → Spot
+Spot-sawRm p n = record { stage = Stage.address; spent = p.spent + n }
+
+unfoldable pub Spot-sawImm : (p : Spot) (n : Nat) → Spot
+Spot-sawImm p n = record {
+  stage = if p.stage == Stage.start then Stage.bare else p.stage;
+  spent = p.spent + n;
+}
+
+unfoldable pub Spot-hasModrm : (p : Spot) → Bool
+Spot-hasModrm p = p.stage == Stage.modrm || p.stage == Stage.address
+
+pub record At (d : Dialect) (h : Head) (m : Byte) (t : TupleType) (p : Spot) (s : DecodeState)
+    (bs : List Byte) : Type 0 where
+  pub dialect : s.dialect ≡ d
+  pub head : s.head ≡ (record h { modrm = s.head.modrm })
+  pub tuple : s.tuple ≡ t
+  pub fresh : p.stage ≢ Stage.address → s.address ≡ none
+  pub modrm :
+      s.head.modrm ≡ some m
+      ⊎ s.head.modrm ≡ none
+        × (Spot-hasModrm p ≡ false × (p.stage ≡ Stage.start → Option.getD (List.head? bs) m ≡ m))
+  pub room :
+      headLength h + Prefixes.flag (Option.isSome s.head.modrm) + p.spent + List.length bs
+      ≤ Head.maxLength
+
+pub record Yields {α : Type 0} (w : Seen) (m : DecodeM α) (p : Spot) (Q : α → Spot → Type 0)
+    : Type 0 where
+  pub out : (s : DecodeState) (bs : List Byte) (a : α) (s' : DecodeState) (bs' : List Byte)
+      → At w.d w.h w.m w.v.tuple p s bs
+      → run m s bs ≡ some ((a, s'), bs')
+      → (q : Spot) × (At w.d w.h w.m w.v.tuple q s' bs' × Q a q)
+
+-- A reader that takes no bytes.
+pub Yields-of :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {m : DecodeM α}
+    (f : DecodeState → α × DecodeState)
+    (r : (s : DecodeState) (bs : List Byte) → run m s bs ≡ some (f s, bs))
+    (k : (s : DecodeState) (bs : List Byte)
+      → At w.d w.h w.m w.v.tuple p s bs
+      → At w.d w.h w.m w.v.tuple p (f s).1 bs × Q (f s).0 p)
+    → Yields w m p Q
+Yields-of {α} {w} {p} {Q} f r k = record {
+  out = λ s bs a s' bs' t e. (p,
+      subst {A = (α × DecodeState) × List Byte}
+        (λ x. At w.d w.h w.m w.v.tuple p x.0.1 x.1 × Q x.0.0 p) (some_inj (sym (r s bs) ∙ e))
+        (k s bs t));
+}
+
+pub Yields-none :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {m : DecodeM α}
+    (r : (s : DecodeState) (bs : List Byte) → run m s bs ≡ none)
+    → Yields w m p Q
+Yields-none r = record { out = λ s bs a s' bs' t e. none_ne (sym (r s bs) ∙ e) }
+
+run_unread : (s : DecodeState) (bs : List Byte)
+    → s.head.modrm ≡ none
+    → run DecodeM.modrm s bs
+      ≡ Option.map
+          (λ b. ((b, record s { head = record (s.head) { modrm = some b } }), List.drop 1 bs))
+          (List.head? bs)
+unfolding monad DecodeM.modrm
+run_unread s [] e = rw e
+run_unread s (b ∷ bs) e = rw e
+
+pub At-read :
+    {d : Dialect} {h : Head} {m : Byte} {t : TupleType} {p : Spot} {s : DecodeState}
+    {bs : List Byte} {a : Byte} {s' : DecodeState} {bs' : List Byte} (x : At d h m t p s bs)
+    (n : p.stage ≢ Stage.bare) (e : run DecodeM.modrm s bs ≡ some ((a, s'), bs'))
+    → a ≡ m × At d h m t (Spot-sawModrm p) s' bs'
+unfolding Spot-sawModrm Spot-hasModrm Prefixes.flag
+At-read {d} {h} {m} {t} {p} {s} {bs} {a} {s'} {bs'} x n e =
+    let P : (Byte × DecodeState) × List Byte → Type 0 =
+      λ z. z.0.0 ≡ m × At d h m t (Spot-sawModrm p) z.0.1 z.1 in
+    let f : (Spot-sawModrm p).stage ≢ Stage.address → s.address ≡ none = λ c. x.fresh grind_qf in
+    elim x.modrm [
+      | inl k ↦ subst P (some_inj (sym (run_modrm s bs m k) ∙ e)) (refl,
+          record {
+            dialect = x.dialect;
+            head = x.head;
+            tuple = x.tuple;
+            fresh = f;
+            modrm = inl k;
+            room = x.room;
+          })
+      | inr k ↦
+          by_option (List.head? bs) (λ c. none_ne (sym (rw c at (run_unread s bs k.0)) ∙ e))
+            λ b c.
+              let q : b ≡ m = rw c at (k.1.1 (grind_qf k.1.0)) in
+              subst P (some_inj (sym (rw c at (run_unread s bs k.0)) ∙ e)) (q,
+                record {
+                  dialect = x.dialect;
+                  head = λ i. record (x.head i) { modrm = some b };
+                  tuple = x.tuple;
+                  fresh = f;
+                  modrm = inl (ap some q);
+                  room = grind_qf (x.room, k.0);
+                })
+    ]
+
+pub Yields-bind :
+    {α β : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {m : DecodeM β} (k : β → DecodeM α)
+    (x : Yields w m p λ a q. Yields w (k a) q Q)
+    → Yields w (DecodeM.◌>>=◌ m k) p Q
+Yields-bind {m} k x = record {
+  out = λ s bs a s' bs' t e.
+      let (y, c) =
+        of_bind (run m s bs) (λ x. run (k x.0.0) x.0.1 x.1) (sym (run_bind s bs m k) ∙ e) in
+      let z = x.out s bs y.0.0 y.0.1 y.1 t c.0 in z.1.1.out y.0.1 y.1 a s' bs' z.1.0 c.1;
+}
+
+pub Yields-pure : {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} (a : α) (k : Q a p)
+    → Yields w (DecodeM.pure a) p Q
+Yields-pure a k = Yields-of (λ s. (a, s)) (λ s bs. Address.run_pure s bs a) λ _ _ t. (t, k)
+
+pub Yields-map :
+    {α β : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {m : DecodeM β} (g : β → α)
+    (x : Yields w m p λ a q. Q (g a) q)
+    → Yields w (DecodeM.◌>>=◌ m λ x1. DecodeM.pure (g x1)) p Q
+Yields-map g x = Yields-bind _ (record {
+  out = λ s bs a s' bs' t e.
+      let y = x.out s bs a s' bs' t e in (y.0, (y.1.0, Yields-pure (g a) y.1.1));
+})
+
+pub Yields-invalid :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} → Yields w DecodeM.invalid p Q
+Yields-invalid = Yields-none Address.run_invalid
+
+pub Yields-ite :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {b : Bool} {x y : DecodeM α}
+    (yes' : b ≡ true → Yields w x p Q) (no' : b ≡ false → Yields w y p Q)
+    → Yields w (if b then x else y) p Q
+Yields-ite {b = false} _ no' = no' refl
+Yields-ite {b = true} yes' _ = yes' refl
+
+pub Yields-state :
+    {w : Seen} {p : Spot} {Q : DecodeState → Spot → Type 0}
+    (k : (o : Option Byte) (a : Option ModrmAddress) (u : List PrefixField)
+      → Q
+          (record {
+            dialect = w.d;
+            head = record w.h { modrm = o };
+            tuple = w.v.tuple;
+            address = a;
+            unused = u;
+          })
+          p)
+    → Yields w DecodeM.state p Q
+Yields-state {p} {Q} k =
+    Yields-of (λ s. (s, s)) Address.run_state
+      λ s _ t. (t,
+        subst (λ x. Q x p)
+          (sym λ i. record s { dialect = t.dialect i; head = t.head i; tuple = t.tuple i })
+          (k s.head.modrm s.address s.unused))
+
+pub Yields-head :
+    {w : Seen} {p : Spot} {Q : Head → Spot → Type 0}
+    (k : (o : Option Byte) → Q (record w.h { modrm = o }) p)
+    → Yields w DecodeM.head p Q
+unfolding DecodeM.head
+Yields-head k = Yields-map _ (Yields-state λ o1 _ _. k o1)
+
+pub Yields-dialect :
+    {w : Seen} {p : Spot} {Q : Dialect → Spot → Type 0} (k : Q w.d p) → Yields w DecodeM.dialect p Q
+unfolding DecodeM.dialect
+Yields-dialect k = Yields-map _ (Yields-state λ _ _ _. k)
+
+pub Yields-long :
+    {w : Seen} {p : Spot} {Q : Bool → Spot → Type 0} (k : Q (Head.Dialect-is64Bit w.d) p)
+    → Yields w DecodeM.in64BitMode p Q
+unfolding Head.Dialect-is64Bit DecodeM.in64BitMode
+Yields-long k = Yields-map Head.Dialect-is64Bit (Yields-dialect k)
+
+pub Yields-require :
+    {w : Seen} {p : Spot} {b : Bool} {Q : Unit → Spot → Type 0} (k : b ≡ true → Q tt p)
+    → Yields w (DecodeM.require b) p Q
+unfolding DecodeM.require
+Yields-require k = Yields-ite (λ e. Yields-pure tt (k e)) λ _. Yields-invalid
+
+pub Yields-consume : {w : Seen} {p : Spot} (g : PrefixField) {Q : Unit → Spot → Type 0} (k : Q tt p)
+    → Yields w (DecodeM.consume g) p Q
+unfolding DecodeM.consume
+Yields-consume g k =
+    Yields-of (λ s. (tt, record s { unused = List.filter (◌!= g) s.unused }))
+      (λ s bs. Address.run_change s bs _) λ _ _ t. (assumption t, k)
+
+pub Yields-modrm :
+    {w : Seen} {p : Spot} {Q : Byte → Spot → Type 0} (n : p.stage ≢ Stage.bare)
+    (k : Q w.m (Spot-sawModrm p))
+    → Yields w DecodeM.modrm p Q
+Yields-modrm {p} {Q} n k = record {
+  out = λ _ _ _ _ _ t e.
+      let x = At-read t n e in
+      (Spot-sawModrm p, (x.1, subst (λ a. Q a (Spot-sawModrm p)) (sym x.0) k));
+}
+
+pub Yields-saw : (p : Spot) → (Spot-sawModrm p).stage ≢ Stage.bare
+unfolding Spot-sawModrm
+Yields-saw p = grind_qf
+
+pub Yields-isRegister :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {x y : DecodeM α}
+    (n : p.stage ≢ Stage.bare)
+    (yes' : Bits.field w.m 6 2 == 3 ≡ true → Yields w x (Spot-sawModrm p) Q)
+    (no' : Bits.field w.m 6 2 == 3 ≡ false → Yields w y (Spot-sawModrm p) Q)
+    → Yields w (DecodeM.◌>>=◌ DecodeM.isRegister λ x1. if x1 then x else y) p Q
+unfolding Bits.field Spot-sawModrm DecodeM.isRegister
+Yields-isRegister {x} {y} n yes' no' =
+    Yields-bind _ (Yields-map _ (Yields-modrm n (Yields-ite yes' no')))
+
+-- ModRM may be read, and no address was.
+abbrev pub Yields-Early : (p : Spot) → Type 0
+Yields-Early p = p.stage == Stage.start || p.stage == Stage.modrm ≡ true
+
+pub Yields-Early-open : (p : Spot) (e : Yields-Early p) → p.stage ≢ Stage.bare
+Yields-Early-open p e = grind_qf
+
+pub Yields-Early-saw : (p : Spot) (e : Yields-Early p) → Yields-Early (Spot-sawModrm p)
+unfolding Spot-sawModrm
+Yields-Early-saw p e = grind_qf
+
+pub Yields-narrow : (w : Seen) (l : Head.Dialect-is64Bit w.d ≡ false) → w.h.x4 ≡ 0
+unfolding Prefixes.headValid Prefixes.escapeValid
+Yields-narrow w l =
+    grind_qf (w.parsed.valid, long_of_apx w.d, w.parsed.tidy.legacy, w.parsed.tidy.rex2)
+
+pub Yields-mono :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {m : DecodeM α}
+    {R : α → Spot → Type 0} (x : Yields w m p R) (k : (a : α) (q : Spot) → R a q → Q a q)
+    → Yields w m p Q
+Yields-mono x k = record {
+  out = λ s bs a s' bs' t e. let y = x.out s bs a s' bs' t e in (y.0, (y.1.0, k a y.0 y.1.1));
+}
+
+pub Yields-At-take :
+    {p : Spot} {d : Dialect} {h : Head} {m : Byte} {t : TupleType} {s : DecodeState}
+    {bs bs' : List Byte} (n : Nat) (x : At d h m t p s bs)
+    (e : List.length bs ≡ n + List.length bs')
+    → At d h m t (Spot-sawImm p n) s bs'
+unfolding Spot-sawImm Spot-hasModrm
+Yields-At-take n x e = record {
+  dialect = x.dialect;
+  head = x.head;
+  tuple = x.tuple;
+  fresh = λ c. x.fresh grind_qf;
+  modrm = grind_qf x.modrm;
+  room = omega x.room;
+}
+
+abbrev pub RegOk : (w : Seen) (r : RegField) → Type 0
+RegOk w r =
+    Operands-RegField-fits w.d w.h r ≡ true × Address.Within (Operands-RegField-number r) w.h.r
+
+abbrev pub VvvvOk : (w : Seen) (r : RegField) → Type 0
+VvvvOk w r =
+    Operands-RegField-fits w.d w.h r ≡ true
+    × (Prefixes.bit4 (Operands-RegField-number r) ≤ Prefixes.bit4 w.h.v4
+        × ((w.h.encoding ≡ Encoding.legacy → Operands-RegField-number r % 16 ≡ 0)
+            × ((Head.Dialect-is64Bit w.d ≡ false → Operands-RegField-number r % 16 < 8)
+                × Operands-RegField-needsRex r ≡ false)))
+
+unfoldable pub rmBytes :
+    (long : Bool) (size : Size16Up) (how : Bool → Writing) (a : RmField) → Option RmBytes
+rmBytes _ _ _ (RmField.inOpcode r) =
+    some (record { modBits = 3; rm = Operands-RegField-number r % 8; rest = [] })
+rmBytes _ _ _ (RmField.reg r1) =
+    some (record { modBits = 3; rm = Operands-RegField-number r1 % 8; rest = [] })
+rmBytes long size how (RmField.mem origin disp sib) =
+    EncAddress.addressBytes long size (how sib) disp origin
+rmBytes _ _ how (RmField.vsib base index scale disp1) =
+    EncAddress.withSib (how true) scale index disp1 base
+
+-- The operand fits in `n` bytes. Unless it is loose, it does so with the ModRM bits that were
+-- read, too.
+pub record RmOk (w : Seen) (loose : Bool) (size : Size16Up) (x : RmField) (n : Nat) : Type 0 where
+  pub fits : Operands-RegField-fits w.d w.h (Operands-RmField-register x) ≡ true
+  pub base : Address.Within (Operands-RmField-baseNumber x) w.h.b
+  pub index : Address.Within (Operands-RmField-indexNumber x) (w.h.x + w.h.x4)
+  pub vector : (r : RegField) → Operands-RmField-vectorIndex x ≡ some r → VvvvOk w r
+  pub short :
+      (rb : RmBytes) × (rmBytes
+            (Head.Dialect-is64Bit w.d)
+            size
+            (λ x1. record { dispUnit = DecodeM.dispScale w.h w.v.tuple; least = 0; sib = x1 })
+            x
+          ≡ some rb
+        × List.length rb.rest ≤ n)
+  pub kind :
+      loose ≡ false
+      → RmField-bare x ≡ false
+      → Bits.field w.m 6 2 == 3 ≡ Operands-RmField-isRegister x
+  pub exact :
+      loose ≡ false
+      → RmField-bare x ≡ false
+      → (rb1 : RmBytes) × (rmBytes
+              (Head.Dialect-is64Bit w.d)
+              size
+              (λ x2. record {
+                dispUnit = DecodeM.dispScale w.h w.v.tuple;
+                least = Bits.field w.m 6 2;
+                sib = x2 || Bits.field w.m 0 3 == 4;
+              })
+              x
+            ≡ some rb1
+          × (List.length rb1.rest ≤ n
+              × (rb1.modBits ≡ Bits.field w.m 6 2 × rb1.rm ≡ Bits.field w.m 0 3)))
+
+-- Conditions that stay true when prefixes are dropped.
+unfoldable pub lasting : (a : When) → Bool
+lasting (When.w WBit.size32) = true
+lasting (When.w _) = false
+lasting When.apx = true
+lasting When.only64 = true
+lasting When.not64 = true
+lasting (When.has _) = true
+lasting When.amd = true
+lasting When.intel = true
+lasting _ = false
+
+abbrev pub Granted : (w : Seen) (T : Slots) (a : Need) → Type 0
+Granted w _ (Need.holds c) = lasting c ≡ true × test w.d w.h w.m c ≡ true
+Granted w _ (Need.fails c1) =
+    lasting c1 ≡ true × (c1 ≢ When.w WBit.size32 × test w.d w.h w.m c1 ≡ false)
+Granted w _ (Need.either c2 d) =
+    lasting c2 ≡ true
+    × (lasting d ≡ true × (test w.d w.h w.m c2 ≡ true ⊎ test w.d w.h w.m d ≡ true))
+Granted w _ (Need.encoding e) = w.h.encoding ≡ e
+Granted w _ (Need.notEncoding e1) = w.h.encoding ≢ e1
+Granted w _ Need.mmx = Form.isMmx w.h ≡ true
+Granted w T Need.notMmx = Form.isMmx w.h ≡ false × List.contains T Slot.split ≡ true
+Granted w _ Need.noRounding = ¬ (w.h.evexB ≡ true × Bits.field w.m 6 2 ≡ 3)
+Granted w _ Need.tracked = ¬ (w.h.prefix3E ≡ true × Option.getD w.h.seg Seg.ds ≡ Seg.ds)
+Granted _ _ Need.impossible = ⊥
+
+-- The operands can be written with the prefixes that were read and `n` more bytes.
+pub record Ok (w : Seen) (T : Slots) (o : Operands) (n : Nat) : Type 0 where
+  pub size : (s : Size16To32)
+      → o.size ≡ some s
+      → (s == Size16To32.b16) != (Mode.codeSize w.d.mode == Size16Up.b16) ≡ true
+      → w.h.prefix66 ≡ true
+  pub addr :
+      (s1 : Size16Up) → o.addressSize ≡ some s1 → s1 ≢ Mode.codeSize w.d.mode → w.h.prefix67 ≡ true
+  pub seg : (s2 : Seg)
+      → o.seg ≡ some s2
+      → s2 ≡ Option.getD w.h.seg (usualSeg (Option.bind o.rm λ x. Operands-RmField-base x))
+  pub rep : (r : Rep) → o.rep ≡ some r → r ≢ Rep.none → w.h.rep ≢ Rep.none
+  pub low : o.low ≡ Bits.toNat w.h.opcode % align T
+  pub reg : (r1 : RegField) → o.reg ≡ some r1 → RegOk w r1
+  pub vvvv : (r2 : RegField) → o.vvvv ≡ some r2 → VvvvOk w r2
+  pub rm :
+      (k : Nat) × (k + List.length o.imm ≤ n
+        × ((x1 : RmField)
+            → o.rm ≡ some x1
+            → RmOk w
+                (List.contains T Slot.loose)
+                (Option.getD o.addressSize (Mode.codeSize w.d.mode))
+                x1 k))
+  pub length : (l : Length) → o.length ≡ some l → Length-code l ≡ lengthOf w.h w.m
+  pub rounding : Option.isSome o.rounding ≡ true → w.h.evexB ≡ true × Bits.field w.m 6 2 ≡ 3
+  pub mask : (Option.getD o.mask (0 # 3) ≢ 0 # 3 ⊎ o.zeroing ≡ true) → w.h.encoding ≡ Encoding.evex
+  pub wide : o.w ≡ true → w.h.w ≡ true
+  pub lock : o.lock ≡ true → w.h.lock ≡ true
+  pub noTrack : o.noTrack ≡ true → w.h.prefix3E ≡ true × Option.getD w.h.seg Seg.ds ≡ Seg.ds
+  pub broadcast :
+      List.contains T Slot.broadcast ≡ true
+      → o.broadcast ≡ Option.any (λ x2. Operands-RmField-isMemory x2) o.rm
+          && (w.h.evexB && Option.isSome (DecodeM.broadcastBytes w.v.tuple))
+  pub nd : o.nd ≡ true → w.h.nd ≡ true
+  pub recorded :
+      (x3 : Bits 11) → o.recorded ≡ some x3 → x3 ≡ BitVec.append (Bits.zext 3 w.h.opcode) w.m
+  pub needs : (x4 : Need) → x4 ∈ o.needs → Granted w T x4
+
+-- What the line must ensure.
+pub record Allows (w : Seen) (T : Slots) (p : Spot) : Type 0 where
+  pub length : List.contains T Slot.length ≡ true → lengthOf w.h w.m < 3
+  pub vexOnly : List.contains T Slot.vexOnly ≡ true → w.h.encoding ≢ Encoding.evex
+  pub modrm : List.contains T Slot.modrm ≡ true → p.stage ≢ Stage.bare
+  pub early : List.contains T Slot.rm ≡ true → List.contains T Slot.modrm ≡ true → Yields-Early p
+  pub isReg : List.contains T Slot.isReg ≡ true → Bits.field w.m 6 2 ≡ 3
+
+pub record Leaves (T : Slots) (p q : Spot) : Type 0 where
+  pub modrm : List.contains T Slot.immFirst ≡ false → p.stage ≢ Stage.bare → q.stage ≢ Stage.bare
+  pub early :
+      List.contains T Slot.immFirst ≡ false
+      → List.contains T Slot.operand ≡ false
+      → Yields-Early p
+      → Yields-Early q
+  pub seen : Spot-hasModrm p || List.contains T Slot.operand ≡ true → Spot-hasModrm q ≡ true
+
+abbrev pub Arrives :
+    {α : Type 0} (w : Seen) (T : Slots) (R : α → Operands → Type 0) (p : Spot) (a : α) (q : Spot)
+    → Type 0
+Arrives w T R p a q =
+    (o : Operands) × ((n : Nat) × (R a o
+        × (Only T o × (Ok w T o n × (p.spent + n ≤ q.spent × Leaves T p q)))))
+
+-- Whatever the reader yields is related by `R` to operands that can be written.
+pub record Gets {α : Type 0} (w : Seen) (T : Slots) (m : DecodeM α) (R : α → Operands → Type 0)
+    : Type 0 where
+  pub out : (p : Spot) → Allows w T p → Yields w m p (Arrives w T R p)
+
+pub record Undoes {α : Type 0} (w : Seen) (T : Slots) (m : DecodeM α) (write : α → Operands)
+    : Type 0 where
+  pub gets : Gets w T m λ a o. o ≡ write a
+
+-- Operands that can be written in `n` bytes after ModRM.
+pub record Gives (w : Seen) (T : Slots) (o : Operands) (n : Nat) : Type 0 where
+  pub only : Only T o
+  pub ok : Ok w T o n
+
+not_both : (T U : Slots)
+    → follows T U ≡ true
+    → (s : Slot) → List.contains Slots.fieldSlots s ≡ true
+    → ! (List.contains T s && List.contains U s) ≡ true
+unfolding follows
+not_both T U k s = all_has _ (λ t. ! (List.contains T t && List.contains U t)) s (and_left _ _ k)
+
+not_never : (w : Seen) (T : Slots) (x : Need) → Granted w T x → Slots.Need-never x ≡ false
+unfolding Slots.Need-never
+not_never w T Need.impossible g = absurd g
+not_never w T _ g = refl
+
+pub possible : (w : Seen) (T : Slots) (xs : List Need)
+    → ((x : Need) → x ∈ xs → Granted w T x)
+    → List.any xs Slots.Need-never ≡ false
+possible w T [] g = refl
+possible w T (x ∷ xs) g =
+    rw (not_never w T x (g x ◌∈◌.head)) (possible w T xs λ y m. g y (◌∈◌.tail m))
+
+-- An operand in memory comes with its slots.
+memory_of : {w : Seen} {T : Slots} {a : Operands} {n : Nat} (x : Ok w T a n) (l : Only T a)
+    → Option.any (λ r. Operands-RmField-isMemory r) a.rm ≡ true
+    → List.contains T Slot.memory ≡ true
+      × List.contains T Slot.seg ≡ true
+      × List.contains T Slot.addr ≡ true
+unfolding Slots.marked Slots.wellFormed Slots.implies
+memory_of {w} {T} {a} x l e =
+    let m = rw (possible w T a.needs x.needs) at l.marked in
+    let c : List.contains T Slot.memory ≡ true = grind_qf in grind_qf l.formed
+
+formed : (T : Slots)
+    → Slots.wellFormed T ≡ true
+    → (List.contains T Slot.operand ≡ true
+        → List.contains T Slot.rm ≡ true × List.contains T Slot.modrm ≡ true)
+      × (List.contains T Slot.broadcast ≡ true → List.contains T Slot.rm ≡ true)
+      × (List.contains T Slot.low8 || List.contains T Slot.low16 ≡ true
+          → List.contains T Slot.low ≡ true)
+unfolding Slots.wellFormed Slots.implies
+formed T k = grind_qf
+
+no_base : (o : Option RmField)
+    → ¬ (Option.any (λ r. Operands-RmField-isMemory r) o ≡ true)
+    → Option.bind o (λ r. Operands-RmField-base r) ≡ none
+unfolding Operands-RmField-isMemory Operands-RmField-base
+no_base r e = grind_qf
+
+resize : (l : Bool) (s s' : Size16Up) (h : Bool → Writing) (x : RmField)
+    → (Operands-RmField-isMemory x ≡ true → s ≡ s')
+    → rmBytes l s' h x ≡ rmBytes l s h x
+unfolding Operands-RmField-isMemory rmBytes
+resize l s s' h (RmField.mem _ _ _) e = rw (e refl)
+resize l s s' h _ e = refl
+
+RmOk-move :
+    {w : Seen} {l l' : Bool} {s s' : Size16Up} {x : RmField} {n n' : Nat} (r : RmOk w l s x n)
+    → (l' ≡ false → l ≡ false)
+    → (Operands-RmField-isMemory x ≡ true → s ≡ s')
+    → n ≤ n'
+    → RmOk w l' s' x n'
+RmOk-move {s} {s'} {x} r f e k = record {
+  fits = r.fits;
+  base = r.base;
+  index = r.index;
+  vector = r.vector;
+  short = (r.short.0, (resize _ s s' _ x e ∙ r.short.1.0, omega r.short.1.1));
+  kind = λ a. r.kind (f a);
+  exact = λ a b.
+      let y = r.exact (f a) b in (y.0, (resize _ s s' _ x e ∙ y.1.0, (omega y.1.1.0, y.1.1.1)));
+}
+
+pub RmOk-mono :
+    {w : Seen} {n : Nat} {a b : Bool} {s : Size16Up} {x : RmField} (h : RmOk w a s x n)
+    (l : b ≡ false → a ≡ false)
+    → RmOk w b s x n
+RmOk-mono h l = RmOk-move h l (λ _. refl) omega
+
+pub RmOk-resize :
+    {w : Seen} {n : Nat} {a : Bool} {s t : Size16Up} {x : RmField} (h : RmOk w a s x n)
+    (e : Operands-RmField-isMemory x ≡ false)
+    → RmOk w a t x n
+RmOk-resize h e = RmOk-move h (λ c. c) (λ c. cc) omega
+
+Granted-move : (w : Seen) (T U : Slots)
+    → (List.contains T Slot.split ≡ true → List.contains U Slot.split ≡ true)
+    → (x : Need) → Granted w T x
+    → Granted w U x
+Granted-move w T U f Need.notMmx g = (g.0, f g.1)
+Granted-move w T U f _ g = g
+
+forall_append : {α : Type 0} {P : α → Type 0} (xs ys : List α)
+    → ((x : α) → x ∈ xs → P x)
+    → ((x : α) → x ∈ ys → P x)
+    → (x : α) → x ∈ xs ++ ys
+    → P x
+forall_append [] ys f g x m = g x m
+forall_append (_ ∷ xs) ys f g x ◌∈◌.head = f x ◌∈◌.head
+forall_append (_ ∷ xs) ys f g x (◌∈◌.tail m) = forall_append xs ys (λ y k. f y (◌∈◌.tail k)) g x m
+
+either : {α : Type 0} {P : α → Type 0} {a b : Option α}
+    → ((x : α) → a ≡ some x → P x)
+    → ((x : α) → b ≡ some x → P x)
+    → (x : α) → Option.or a b ≡ some x
+    → P x
+either {a = some _} f g = f
+either {a = none} f g = g
+
+pub both : {a b : Bool} {P : Type 0} → (a ≡ true → P) → (b ≡ true → P) → a || b ≡ true → P
+both {a = true} f g = f
+both {a = false} f g = g
+
+-- What a slot that is left out says of its field.
+kept : {T : Slots} {a : Operands} (l : Only T a)
+    → (List.contains T Slot.seg ≡ false → a.seg ≡ none)
+      × (List.contains T Slot.addr ≡ false → a.addressSize ≡ none)
+      × (List.contains T Slot.rm ≡ false → a.rm ≡ none)
+      × (List.contains T Slot.broadcast ≡ false → a.broadcast ≡ false)
+unfolding Slots.fields Slots.keep
+kept l = (λ e. sym (rw e at (ap (λ o. o.seg) l.within)),
+    λ e. sym (rw e at (ap (λ o. o.addressSize) l.within)),
+    λ e. sym (rw e at (ap (λ o. o.rm) l.within)),
+    λ e. sym (rw e at (ap (λ o. o.broadcast) l.within)))
+
+Ok-merge :
+    {w : Seen} {T U : Slots} {a b : Operands} {n k : Nat} (x : Ok w T a n) (y : Ok w U b k)
+    (l : Only T a) (l' : Only U b) (ok : follows T U ≡ true)
+    → Ok w (seq T U) (Operands-merge a b) (n + k)
+unfolding Operands-merge align Slots.fieldSlots
+Ok-merge {w} {T} {U} {a} {b} {n} {k} x y l l' ok =
+    let seg = not_both T U ok Slot.seg refl in
+    let loose = has_seq T U Slot.loose in
+    let split = has_seq T U Slot.split in
+    record {
+      size = either x.size y.size;
+      addr = either x.addr y.addr;
+      seg =
+          either
+            (λ s e.
+              x.seg s e
+              ∙ ap (λ o. Option.getD w.h.seg (usualSeg o))
+                  (grind_qf (no_base b.rm λ m. grind_qf (seg, (memory_of y l' m).1, (kept l).0))))
+            λ s e.
+              y.seg s e
+              ∙ ap (λ o. Option.getD w.h.seg (usualSeg o))
+                  (grind_qf (no_base a.rm λ m. grind_qf (seg, (memory_of x l m).1, (kept l').0),
+                    not_both T U ok Slot.rm refl, (kept l).2, (kept l').2));
+      rep = either x.rep y.rep;
+      low =
+          rw (has_seq T U Slot.low, has_seq T U Slot.low8, has_seq T U Slot.low16)
+            (grind_qf (x.low, y.low, (formed T l.formed).2, (formed U l'.formed).2,
+              not_both T U ok Slot.low refl));
+      reg = either x.reg y.reg;
+      vvvv = either x.vvvv y.vvvv;
+      rm = (x.rm.0 + y.rm.0, (omega (x.rm.1.0, y.rm.1.0, length_append a.imm b.imm),
+          either
+            (λ r e.
+              RmOk-move (x.rm.1.1 r e) (grind_qf loose)
+                (λ m.
+                  grind_qf
+                    ((memory_of x l (rw e m)).2, not_both T U ok Slot.addr refl, (kept l').1))
+                omega)
+            λ r e.
+              RmOk-move (y.rm.1.1 r e) (grind_qf loose)
+                (λ m.
+                  grind_qf
+                    ((memory_of y l' (rw e m)).2, not_both T U ok Slot.addr refl, (kept l).1))
+                omega));
+      length = either x.length y.length;
+      rounding = grind_qf (x.rounding, y.rounding);
+      mask = grind_qf (x.mask, y.mask);
+      wide = both x.wide y.wide;
+      lock = both x.lock y.lock;
+      noTrack = both x.noTrack y.noTrack;
+      broadcast = rw (has_seq T U Slot.broadcast) (
+          grind_qf (x.broadcast, y.broadcast, (formed T l.formed).1, (formed U l'.formed).1,
+            not_both T U ok Slot.rm refl, (kept l).2, (kept l).3, (kept l').2, (kept l').3));
+      nd = both x.nd y.nd;
+      recorded = either x.recorded y.recorded;
+      needs =
+          forall_append a.needs b.needs
+            (λ c m. Granted-move w T (seq T U) (grind_qf split) c (x.needs c m))
+            λ c m. Granted-move w U (seq T U) (grind_qf split) c (y.needs c m);
+    }
+
+pub Gives-merge :
+    {w : Seen} {T U : Slots} {o o' : Operands} {n k : Nat} (g : Gives w T o n) (h : Gives w U o' k)
+    (ok : follows T U ≡ true)
+    → Gives w (seq T U) (Operands-merge o o') (n + k)
+Gives-merge g h ok = record {
+  only = Only-merge g.only h.only ok;
+  ok = Ok-merge g.ok h.ok g.only h.only ok;
+}
+
+pub Ok-start : {w : Seen} {T : Slots} {n l : Nat} (e : l ≡ Bits.toNat w.h.opcode % align T)
+    → Ok w T (record Operands-blank { low = l }) n
+unfolding Operands-blank
+Ok-start e = record {
+  size = λ _. none_ne;
+  addr = λ _. none_ne;
+  seg = λ _. none_ne;
+  rep = λ _. none_ne;
+  low = e;
+  reg = λ _. none_ne;
+  vvvv = λ _. none_ne;
+  rm = (0, (omega, λ _. none_ne));
+  length = λ _. none_ne;
+  rounding = grind_qf;
+  mask = grind_qf;
+  wide = grind_qf;
+  lock = grind_qf;
+  noTrack = grind_qf;
+  broadcast = λ _. refl;
+  nd = grind_qf;
+  recorded = λ _. none_ne;
+  needs = λ _ m. elim m [ ];
+}
+
+pub Ok-blank : {w : Seen} {T : Slots} {n : Nat} (e : align T ≡ 1) → Ok w T Operands-blank n
+unfolding Operands-blank
+Ok-blank e = Ok-start (rw e omega)
+
+pub Gives-blank : {w : Seen} → Gives w [] Operands-blank 0
+unfolding align
+Gives-blank = record { only = Only-blank; ok = Ok-blank refl }
+
+pub all_one : {α : Type 0} (P : α → Type 0) {a : α} → P a → (x : α) → x ∈ [ a ] → P x
+all_one P g x ◌∈◌.head = g
+all_one P g x (◌∈◌.tail m) = elim m [ ]
+
+pub Gives-need :
+    {w : Seen} (c : Need) (g : Granted w [] c) (e : Slots.marked [] (EncField.needing c) ≡ true)
+    → Gives w [] (EncField.needing c) 0
+unfolding EncField.needing Operands-blank align Slots.wellFormed Slots.implies Slots.fields
+    Slots.keep
+Gives-need {w} c g e =
+    let x : Ok w [] Operands-blank 0 = Ok-blank refl in
+    record {
+      only = record { formed = refl; within = refl; marked = rw (e, or_true) };
+      ok = assumption (x, all_one (Granted w []) g);
+    }
+
+pub evexOnly : (w : Seen) (e : w.h.encoding ≢ Encoding.evex)
+    → w.h.aaa ≡ 0 # 3 × (w.h.z ≡ false × (w.h.evexB ≡ false × Bits.toNat w.h.ll < 2))
+unfolding Prefixes.headValid Prefixes.escapeValid Prefixes.noEvexFields bits
+evexOnly w e = grind_qf (w.parsed.valid, eq_of_beq w.h.aaa (0 # 3),
+    λ (c : w.h.ll == 0 # 2 ≡ true). ap Bits.toNat (eq_of_beq w.h.ll (0 # 2) c))
+
+widens_back : (e : Option Encoding) (T U : Slots)
+    → widens e T U ≡ true
+    → Slots.wellFormed U ≡ true
+      × (List.contains U Slot.operand ≡ true → List.contains T Slot.operand ≡ true)
+      × align T ≡ align U
+      × (List.contains U Slot.broadcast ≡ true
+          → List.contains T Slot.broadcast ≡ false
+          → List.contains T Slot.memory ≡ true
+          → Option.any (λ x. x != Encoding.evex) e ≡ true)
+unfolding widens align
+widens_back e T U k =
+    let f = λ (s : Slot). widens_has e T U s k in
+    (grind_qf, grind_qf, grind_qf (f Slot.low, f Slot.low8, f Slot.low16), grind_qf)
+
+Ok-widen :
+    {w : Seen} {T : Slots} {o : Operands} {n : Nat} (U : Slots) (e : Option Encoding)
+    (x : Ok w T o n) (l : Only T o) (k : widens e T U ≡ true)
+    (c : Option.getD e w.h.encoding ≡ w.h.encoding)
+    → Ok w U o n
+Ok-widen {w} {T} {o} U e x l k c =
+    let f = λ (s : Slot). widens_has e T U s k in
+    let g = widens_back e T U k in
+    record {
+      size = x.size;
+      addr = x.addr;
+      seg = x.seg;
+      rep = x.rep;
+      low = rw (← g.2) x.low;
+      reg = x.reg;
+      vvvv = x.vvvv;
+      rm = (x.rm.0, (x.rm.1.0,
+          λ r q. RmOk-move (x.rm.1.1 r q) (grind_qf (f Slot.loose)) (λ _. refl) omega));
+      length = x.length;
+      rounding = x.rounding;
+      mask = x.mask;
+      wide = x.wide;
+      lock = x.lock;
+      noTrack = x.noTrack;
+      broadcast = grind_qf (g.3, x.broadcast, (kept l).3, memory_of x l,
+          λ (v : w.h.encoding ≢ Encoding.evex). (evexOnly w v).1.1.0);
+      nd = x.nd;
+      recorded = x.recorded;
+      needs = λ y m. Granted-move w T U (grind_qf (f Slot.split)) y (x.needs y m);
+    }
+
+named : {a : Encoding} (e : Option Encoding)
+    → ((x : Encoding) → e ≡ some x → a ≡ x)
+    → Option.getD e a ≡ a
+named none l = refl
+named (some x) l = sym (l x refl)
+
+pub Allows-widen :
+    {w : Seen} {p : Spot} {T U : Slots} {e : Option Encoding} (j : widens e T U ≡ true)
+    (l : (x : Encoding) → e ≡ some x → w.h.encoding ≡ x) (a : Allows w U p)
+    → Allows w T p
+Allows-widen {T} {U} {e} j l a =
+    let f = λ (s : Slot). widens_has e T U s j in
+    record {
+      length = λ s. a.length (grind_qf (f Slot.length));
+      vexOnly = grind_qf (f Slot.vexOnly, a.vexOnly, named e l);
+      modrm = λ s. a.modrm (grind_qf (f Slot.modrm));
+      early = λ s t. a.early (grind_qf (f Slot.rm)) (grind_qf (f Slot.modrm));
+      isReg = λ s. a.isReg (grind_qf (f Slot.isReg));
+    }
+
+pub Gives-widen :
+    {w : Seen} {T U : Slots} {o : Operands} {n : Nat} {e : Option Encoding}
+    (j : widens e T U ≡ true) (l : (x : Encoding) → e ≡ some x → w.h.encoding ≡ x)
+    (g : Gives w T o n) (c : e ≡ some Encoding.legacy → List.any o.needs Slots.Need-legacy ≡ true)
+    → Gives w U o n
+Gives-widen {U} {e} j l g c = record {
+  only = Only-widen g.only j c;
+  ok = Ok-widen U e g.ok g.only j (named e l);
+}
+
+pub Leaves-widen :
+    {p : Spot} {T U : Slots} {q : Spot} (e : Option Encoding) (j : widens e T U ≡ true)
+    (a : Leaves T p q)
+    → Leaves U p q
+Leaves-widen {T} {U} e j a =
+    let f = λ (s : Slot). widens_has e T U s j in
+    record {
+      modrm = λ s. a.modrm (grind_qf (f Slot.immFirst));
+      early = λ s t. a.early (grind_qf (f Slot.immFirst)) (grind_qf (f Slot.operand));
+      seen = λ s. a.seen (grind_qf ((widens_back e T U j).1));
+    }
+
+pub Allows-left :
+    {w : Seen} {p : Spot} {T : Slots} (U : Slots) (a : Allows w (seq T U) p) → Allows w T p
+Allows-left {T} U a =
+    let f = has_seq T U in
+    record {
+      length = λ s. a.length (rw (f, s));
+      vexOnly = λ s. a.vexOnly (rw (f, s));
+      modrm = λ s. a.modrm (rw (f, s));
+      early = λ s t. a.early (rw (f, s)) (rw (f, t));
+      isReg = λ s. a.isReg (rw (f, s));
+    }
+
+first : (T U : Slots)
+    → follows T U ≡ true
+    → ! (List.contains T Slot.immFirst && List.contains U Slot.modrm) ≡ true
+unfolding follows
+first T U = and_right _ _
+
+pub Allows-right :
+    {w : Seen} {p : Spot} {T U : Slots} {q : Spot} (a : Allows w (seq T U) p) (l : Leaves T p q)
+    (f : Slots.wellFormed T ≡ true) (ok : follows T U ≡ true)
+    → Allows w U q
+unfolding Slots.fieldSlots
+Allows-right {T} {U} a l f ok =
+    let c = has_seq T U in
+    let i = first T U ok in
+    record {
+      length = λ s. a.length (rw (c, s, or_true));
+      vexOnly = λ s. a.vexOnly (rw (c, s, or_true));
+      modrm = λ s. l.modrm (grind_qf i) (a.modrm (rw (c, s, or_true)));
+      early = λ s t.
+          l.early (grind_qf i) (grind_qf ((formed T f).0, not_both T U ok Slot.rm refl))
+            (a.early (rw (c, s, or_true)) (rw (c, t, or_true)));
+      isReg = λ s. a.isReg (rw (c, s, or_true));
+    }
+
+pub Allows-saw : {w : Seen} {p : Spot} {T : Slots} (a : Allows w T p) → Allows w T (Spot-sawModrm p)
+Allows-saw {p} a = record {
+  length = a.length;
+  vexOnly = a.vexOnly;
+  modrm = λ _. Yields-saw p;
+  early = λ s u. Yields-Early-saw p (a.early s u);
+  isReg = a.isReg;
+}
+
+pub Leaves-trans : {p : Spot} {T U : Slots} {q r : Spot} (a : Leaves T p q) (b : Leaves U q r)
+    → Leaves (seq T U) p r
+unfolding Spot-hasModrm
+Leaves-trans {T} {U} a b =
+    let f = has_seq T U in
+    record {
+      modrm = grind_qf (f Slot.immFirst, a.modrm, b.modrm, a.seen, b.seen);
+      early = grind_qf (f Slot.immFirst, f Slot.operand, a.early, b.early);
+      seen = grind_qf (f Slot.operand, a.seen, b.seen);
+    }
+
+pub Leaves-same : {p : Spot} {T : Slots} (e : List.contains T Slot.operand ≡ false) → Leaves T p p
+Leaves-same e = grind_qf
+
+pub Leaves-saw : {p : Spot} {T : Slots} → Leaves T p (Spot-sawModrm p)
+unfolding Spot-sawModrm Spot-hasModrm
+Leaves-saw = grind_qf
+
+pub Leaves-later :
+    {p : Spot} {T : Slots} {q : Spot} (a : Leaves T (Spot-sawModrm p) q) → Leaves T p q
+Leaves-later {p} {T} a = record {
+  modrm = λ s _. a.modrm s (Yields-saw p);
+  early = λ s u e. a.early s u (Yields-Early-saw p e);
+  seen = λ s. a.seen (rw ((Leaves-saw {T = T}).seen s));
+}
+
+pub Arrives-same :
+    {α : Type 0} {w : Seen} (p : Spot) {T : Slots} (R : α → Operands → Type 0) {o : Operands}
+    (a : α) (r : R a o) (g : Gives w T o 0) (e : List.contains T Slot.operand ≡ false)
+    → Arrives w T R p a p
+Arrives-same p R a r g e = (_, (0, (r, (g.only, (g.ok, (omega, Leaves-same e))))))
+
+pub Arrives-saw :
+    {α : Type 0} {w : Seen} (p : Spot) {T : Slots} (R : α → Operands → Type 0) {o : Operands}
+    (a : α) (r : R a o) (g : Gives w T o 0)
+    → Arrives w T R p a (Spot-sawModrm p)
+unfolding Spot-sawModrm
+Arrives-saw p R a r g = (_, (0, (r, (g.only, (g.ok, (omega, Leaves-saw))))))
+
+pub Arrives-later :
+    {α : Type 0} {w : Seen} (p : Spot) {T : Slots} (R : α → Operands → Type 0) {q : Spot} (a : α)
+    → Arrives w T R (Spot-sawModrm p) a q
+    → Arrives w T R p a q
+unfolding Spot-sawModrm
+Arrives-later p R a =
+    λ (o, (n, (r, (l, (y, (le, z)))))). (o, (n, (r, (l, (y, (le, Leaves-later z))))))
+
+pub Gets-pure : {α : Type 0} {w : Seen} {R : α → Operands → Type 0} (a : α) (h : R a Operands-blank)
+    → Gets w [] (DecodeM.pure a) R
+Gets-pure {R} a h = record { out = λ p _. Yields-pure a (Arrives-same p R a h Gives-blank refl) }
+
+pub Gets-bind :
+    {α β : Type 0} {w : Seen} {T U : Slots} {R : α → Operands → Type 0} {m : DecodeM β}
+    (k : β → DecodeM α) (h : Gets w T m λ a o. Gets w U (k a) λ b o'. R b (Operands-merge o o'))
+    (ok : follows T U ≡ true)
+    → Gets w (seq T U) (DecodeM.◌>>=◌ m k) R
+Gets-bind {U} k h ok = record {
+  out = λ p a. Yields-bind k (
+      Yields-mono (h.out p (Allows-left U a)) λ _ q (o, (n, (r, (b, (c, (d, e)))))).
+        Yields-mono (r.out q (Allows-right a e b.formed ok))
+          λ _ _ (o', (n', (r', (b', (c', (d', e')))))). (_, (n + n', (r', (Only-merge b b' ok,
+            (Ok-merge c c' b b' ok, (omega, Leaves-trans e e')))))));
+}
+
+pub Gets-mono :
+    {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {R Q : α → Operands → Type 0}
+    (h : Gets w T m Q) (k : (a : α) (o : Operands) → Q a o → R a o)
+    → Gets w T m R
+Gets-mono h k = record {
+  out = λ p x. Yields-mono (h.out p x) λ a q y. (y.0, (y.1.0, (k a y.0 y.1.1.0, y.1.1.1)));
+}
+
+pub Gets-undoes :
+    {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {R : α → Operands → Type 0}
+    {write : α → Operands} (h : Undoes w T m write) (r : (a : α) → R a (write a))
+    → Gets w T m R
+Gets-undoes {R} h r = Gets-mono h.gets λ a o e. subst (R a) (sym e) (r a)
+
+pub Gets-step :
+    {α β : Type 0} {w : Seen} {T U : Slots} {R : α → Operands → Type 0} {m : DecodeM β}
+    (k : β → DecodeM α) {write : β → Operands} (h : Undoes w T m write)
+    (r : (a : β) → Gets w U (k a) λ b o. R b (Operands-merge (write a) o)) (ok : follows T U ≡ true)
+    → Gets w (seq T U) (DecodeM.◌>>=◌ m k) R
+Gets-step {w} {U} {R} k h r = Gets-bind k (Gets-undoes h r)
+
+-- A reader for which nothing is written.
+pub Gets-skip :
+    {α β : Type 0} {w : Seen} {T U : Slots} {R : α → Operands → Type 0} {m : DecodeM β}
+    (k : β → DecodeM α) (h : Gets w T m λ a o. o ≡ Operands-blank × Gets w U (k a) R)
+    (ok : follows T U ≡ true)
+    → Gets w (seq T U) (DecodeM.◌>>=◌ m k) R
+Gets-skip {R} k h =
+    Gets-bind k (Gets-mono h λ a o e. Gets-mono e.1 λ b o' r. rw (e.0, blank_merge o') r)
+
+pub Gets-map :
+    {α β : Type 0} {w : Seen} {T : Slots} {R : α → Operands → Type 0} {m : DecodeM β} (g : β → α)
+    (h : Gets w T m λ a. R (g a))
+    → Gets w T (DecodeM.◌>>=◌ m λ x. DecodeM.pure (g x)) R
+Gets-map g h = record { out = λ p a. Yields-map g (h.out p a) }
+
+pub Gets-last :
+    {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {R : α → Operands → Type 0}
+    (h : Gets w T m λ a o. R a (Operands-merge o Operands-blank))
+    → Gets w T m R
+Gets-last {R} h = Gets-mono h λ a o r. subst (R a) (merge_blank o) r
+
+pub Gets-widenIn :
+    {α : Type 0} {w : Seen} {T U : Slots} {m : DecodeM α} {R : α → Operands → Type 0}
+    {e : Option Encoding}
+    (h : Gets w T m
+      λ a o. R a o × (e ≡ some Encoding.legacy → List.any o.needs Slots.Need-legacy ≡ true))
+    (l : (x : Encoding) → e ≡ some x → w.h.encoding ≡ x) (k : widens e T U ≡ true)
+    → Gets w U m R
+Gets-widenIn {e} h l k = record {
+  out = λ p a. Yields-mono (h.out p (Allows-widen k l a)) λ _ q (o, (n, (r, (b, (c, (d, z)))))).
+      let g = Gives-widen k l (record { only = b; ok = c }) r.1 in
+      (o, (n, (r.0, (g.only, (g.ok, (d, Leaves-widen e k z))))));
+}
+
+pub Gets-widen :
+    {α : Type 0} {w : Seen} {T U : Slots} {m : DecodeM α} {R : α → Operands → Type 0}
+    (h : Gets w T m R) (k : widens none T U ≡ true)
+    → Gets w U m R
+Gets-widen h k = Gets-widenIn (Gets-mono h λ _ _ r. (r, none_ne)) (λ _. none_ne) k
+
+-- A part for which nothing more is read.
+pub Gets-add :
+    {α : Type 0} {w : Seen} {T U : Slots} {m : DecodeM α} {R : α → Operands → Type 0} {o : Operands}
+    (g : Gives w T o 0) (h : Gets w U m λ a o'. R a (Operands-merge o o'))
+    (ok : ! List.contains T Slot.operand && follows T U ≡ true)
+    → Gets w (seq T U) m R
+unfolding monad
+Gets-add {w} {U} {m} {R} g h ok =
+    Gets-bind {m = DecodeM.pure tt} (λ _. m)
+      (record {
+        out = λ p _.
+            Yields-pure tt (
+              Arrives-same p (λ _ o. Gets w U m λ a o'. R a (Operands-merge o o')) tt h g grind_qf);
+      })
+      (and_right _ _ ok)
+
+pub Gets-invalid :
+    {α : Type 0} {w : Seen} {T : Slots} {R : α → Operands → Type 0} → Gets w T DecodeM.invalid R
+Gets-invalid = record { out = λ _ _. Yields-invalid }
+
+pub Gets-unmodelled :
+    {α : Type 0} {w : Seen} {T : Slots} {R : α → Operands → Type 0} → Gets w T DecodeM.unmodelled R
+unfolding monad DecodeM.unmodelled
+Gets-unmodelled = record { out = λ _ _. Yields-none λ _ _. refl }
+
+pub Gets-mayReject :
+    {α : Type 0} {w : Seen} {T : Slots} {R : α → Operands → Type 0} (d : Choice)
+    (k : Unit → DecodeM α)
+    → Gets w T (DecodeM.◌>>=◌ (DecodeM.mayReject d) k) R
+unfolding monad
+Gets-mayReject d k = record { out = λ _ _. Yields-none λ _ _. refl }
+
+pub Gets-reserved :
+    {α : Type 0} {w : Seen} {T : Slots} {R : α → Operands → Type 0} (d : Choice)
+    (k : Unit → DecodeM α)
+    → Gets w T (DecodeM.◌>>=◌ (DecodeM.reservedIf d true) k) R
+unfolding monad DecodeM.reservedIf
+Gets-reserved d k = record { out = λ _ _. Yields-none λ _ _. refl }
+
+pub Gets-head :
+    {α : Type 0} {w : Seen} {T : Slots} {R : α → Operands → Type 0} (k : Head → DecodeM α)
+    (h : (c : Option Byte) → Gets w T (k (record w.h { modrm = c })) R)
+    → Gets w T (DecodeM.◌>>=◌ DecodeM.head k) R
+Gets-head k h = record { out = λ p a. Yields-bind k (Yields-head λ c. (h c).out p a) }
+
+pub Gets-branch :
+    {α : Type 0} {w : Seen} {T U : Slots} {m : DecodeM α} {R : α → Operands → Type 0} {e : Encoding}
+    (h : Gets w T m λ a o. R a (Operands-merge (EncField.encoding e) o)) (c : w.h.encoding ≡ e)
+    (k : widens (some e) T U ≡ true)
+    → Gets w U m R
+unfolding EncField.encoding EncField.needing seq follows Slots.fieldSlots Operands-merge
+    Operands-blank Slots.marked Slots.lows Slots.Need-legacy Slots.Need-steady
+Gets-branch {T} {e} h c k =
+    Gets-widenIn {T = seq [] T} {e = some e}
+      (Gets-add (Gives-need (Need.encoding e) c refl)
+        (Gets-mono h λ _ _ x. (x, λ t. rw (some_inj t))) refl)
+      (λ _ l. c ∙ some_inj l) k
+
+pub Gets-byEncoding :
+    {α : Type 0} {w : Seen} {U : Slots} {x y z : DecodeM α} {R : α → Operands → Type 0}
+    {T₁ T₂ T₃ : Slots}
+    (a : Gets w T₁ x λ a1 o. R a1 (Operands-merge (EncField.encoding Encoding.legacy) o))
+    (b : Gets w T₂ y λ a2 o1. R a2 (Operands-merge (EncField.encoding Encoding.vex) o1))
+    (c : Gets w T₃ z λ a3 o2. R a3 (Operands-merge (EncField.encoding Encoding.evex) o2))
+    (k : widens (some Encoding.legacy) T₁ U
+        && widens (some Encoding.vex) T₂ U
+        && widens (some Encoding.evex) T₃ U
+      ≡ true)
+    → Gets w U (DecField.byEncoding x y z) R
+unfolding DecField.byEncoding
+Gets-byEncoding {w} {U} {x} {y} {z} {R} a b c k = Gets-head _ λ _. go w.h.encoding refl
+  where
+    go : (e : Encoding)
+        → w.h.encoding ≡ e
+        → Gets w U (elim e [ Encoding.legacy ↦ x | Encoding.vex ↦ y | Encoding.evex ↦ z ]) R
+    go Encoding.legacy e = Gets-branch a e grind_qf
+    go Encoding.vex e = Gets-branch b e grind_qf
+    go Encoding.evex e = Gets-branch c e grind_qf
+
+-- `r` may use that the operand is a register.
+pub Gets-isRegister :
+    {α : Type 0} {w : Seen} {T U V' : Slots} {x y : DecodeM α} {R : α → Operands → Type 0}
+    (r : Bits.field w.m 6 2 ≡ 3 → Gets w T x R) (a : Gets w U y R)
+    (k : widens none T V' && widens none U V' && List.contains V' Slot.modrm ≡ true)
+    → Gets w V' (DecodeM.◌>>=◌ DecodeM.isRegister λ x1. if x1 then x else y) R
+Gets-isRegister {V'} {R} r a k = record {
+  out = λ p c.
+      Yields-isRegister (c.modrm grind_qf)
+        (λ e.
+          Yields-mono ((Gets-widen {U = V'} (r (eq_of_beq _ _ e)) grind_qf).out _ (Allows-saw c))
+            λ a _. Arrives-later p R a)
+        λ _.
+          Yields-mono ((Gets-widen {U = V'} a grind_qf).out _ (Allows-saw c))
+            λ a _. Arrives-later p R a;
+}

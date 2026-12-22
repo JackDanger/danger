@@ -1,0 +1,392 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The functions of the vDSO, the library that Linux maps into a process. Each counts as a stay in
+-- the kernel, from its first instruction to its return.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, eqList, eqNat, false, max, min,
+  modNat, mulNat, none, some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌,
+  ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.Xsave.Fields.{extendedGpr}
+use X86.State.Control.{Flags, Flags-ofBits}
+use X86.State.Regs.{Gpr, UserRegs, VReg, eqGpr}
+use X86.State.Regs.Gpr.{
+  r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp,
+}
+use X86.State.Translation.AccessKind.{write}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Commands.{MAX_RW_COUNT}
+use X86User.Abi.Errno.{EINTR}
+use X86User.Abi.Flags.{CLOCK_AUX_LAST, MAP_ANONYMOUS, MAP_DROPPABLE}
+use X86User.Abi.Sysno
+use X86User.Abi.Sysno.{Sysno, eqSysno}
+use X86User.Abi.Sysno.Sysno.{clock_getres, clock_gettime, getcpu, getrandom, gettimeofday, time}
+use X86User.Linux.Choose.{choose}
+use X86User.Linux.External.Marshal.{
+  Marshalled-value, Param-marshal, Result-allows, Signature-filled, askUninterruptibly,
+  disjointFrom, external, outputs, pinOutputs, pinReadBuffer,
+}
+use X86User.Linux.External.Signature
+use X86User.Linux.External.Signature.{Param, Param-truncate, Result}
+use X86User.Linux.Interface.{KernelChoice, Notice}
+use X86User.Linux.Interface.Chance.{insideVdso, partialWrite}
+use X86User.Linux.Mm.Freed.{
+  MmState-freedUnder, MmState-lazyFree, borrowFreed, fillingFreed, returnFreed, reuseFreed,
+}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{pageOf}
+use X86User.Linux.Mm.Pages.{MmState-mustFault, MmState-sharedAt, State-isUserAddress, readWrite}
+use X86User.Linux.Mm.Stack.{MmState-unreached}
+use X86User.Linux.Mm.UserCopy.{splitByPage}
+use X86User.Linux.Monad.{
+  M, anyBits, boundedChance, chance, copyOut, copyOutAny, demand, ensuring, forM, getMm, mapM,
+  modifyState, notify, ofWord, onFail, orUnmodelled, pin, pinRead, returnZero, toWord, u64At, void,
+  when,
+}
+use X86User.Linux.Return.{deliverSignal, returnLive, unlessGroupExit}
+use X86User.Linux.Rseq.{pinRseqArea, rseqAreaBytes}
+use X86User.Linux.Signal.Fault.{signalPageFault}
+use X86User.Linux.Signal.Frame.{insertSaved, redZone, sigcontextGprs, sigcontextWords}
+use X86User.Linux.Signal.Pending.{State-signalPending}
+use X86User.Linux.State
+use X86User.Linux.State.{KernelTask, MmState, PageState, State, UserPage, eqPageState}
+use X86User.Machine.AddressSpace.{Buffer}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, getModifyState, request, store}
+use X86User.Machine.KernelProg.{KernelReq, pure, ◌>>=◌, ◌>>◌}
+
+-- The upper half of the result is lost.
+unfoldable pub asInt : (c : M U64) → M U64
+asInt c = do result ← toWord c; pure ((← anyBits 32) +++ Bits.slice result 0 32)
+
+unfoldable pub returnWritten : (pages : List Nat) → M Unit
+returnWritten pages = forM (returnFreed λ _. true) pages
+
+-- A failure comes from a system call, which does not return in a dying process.
+unfoldable pub returning : (i : Nat) (taken : List Nat) (c : M U64) → M U64
+returning i taken c = onFail (ensuring c (returnWritten taken)) λ _. void (unlessGroupExit i)
+
+-- ## Random bytes
+
+-- The size of a seed, the state that `getrandom` keeps in memory of the process.
+unfoldable pub seedBytes : Nat
+seedBytes = 144
+
+-- A call for random bytes, which has the size of a seed in R8.
+unfoldable pub drawsRandom : (u : UserRegs) (call : Sysno) → Bool
+drawsRandom u call = call == getrandom && Bits.toNat (Table.get u.gpr r8) == seedBytes
+
+-- All ones in R8 asks for the size of a seed, and the rights and flags with which to map it.
+unfoldable pub describeSeed : (u : UserRegs) → M U64
+describeSeed u = do
+  let r = Table.get u.gpr
+  let told : List U64 = [ Bits.ofNat 64 seedBytes, readWrite, MAP_DROPPABLE ||| MAP_ANONYMOUS ]
+  demand (r rdi == 0 # 64 && r rsi == 0 # 64 && Bits.field (r rdx) 0 32 == 0 && ~~~ r r8 == 0 # 64)
+  returnZero (
+      copyOut (r rcx)
+        (List.flatMap (λ x. List.take 4 (Bits.toBytes x)) told ++ Bits.toBytes (0 # 416)))
+
+-- The place of a seed that lies within a droppable page.
+unfoldable pub State-seed : (x : State) (a : Nat) → Option Nat
+State-seed x a =
+    let holds : UserPage → Bool =
+      λ m. m.state == PageState.droppable && m.writable && a % pageBytes + seedBytes ≤ᵇ pageBytes in
+    Option.map (λ m. m.frame * pageBytes + a % pageBytes)
+      (Option.filter holds (Table.get x.pages (a / pageBytes)))
+
+-- The seed overlaps no other and serves one thread at a time.
+unfoldable pub withSeed : (u : UserRegs) (c : M U64) → M U64
+withSeed u c = do
+  let a = Table.get u.gpr rcx
+  place ← orUnmodelled (State-seed (← get) (Bits.toNat a))
+  let mark : Option Nat → State → State =
+      λ user x. record x { seeds = (place, user) ∷ List.filter (λ s. s.0 != place) x.seeds }
+  demand (
+      List.all (← getModifyState (mark (some (Bits.toNat a)))).seeds λ s.
+        if s.0 == place
+        then Option.isNone s.1
+        else PageRange.disjoint (record { first = s.0; count = seedBytes })
+            (record { first = place; count = seedBytes }))
+  ensuring c (modifyState (mark none))
+
+-- More may be written than the result says.
+unfoldable pub drawRandom : (a size flags : U64) → M U64
+drawRandom a size flags = do
+  room ←
+      Param-marshal [ a, size ] a (record { start = a; size = Bits.toNat size; kind = write })
+        (Param.outReceived 1)
+  let args = [ room, Marshalled-value size, Marshalled-value (Param-truncate flags Param.int) ]
+  let row = Signature.lockless getrandom (Result.cutWith [ EINTR ] (Result.sameOrPages 1)) []
+  reply ← fillingFreed (← getMm) (outputs args) (Signature-filled row args) do
+    pinOutputs args
+    askUninterruptibly getrandom (λ result. Result-allows [ a, size ] result row.result) args
+  ofWord reply.result
+
+-- Drawing uses XMM0 to XMM9.
+unfoldable pub loseVectors : (u : UserRegs) (call : Sysno) → M UserRegs
+loseVectors u call =
+    if drawsRandom u call
+    then do
+      lost ← anyBits 1280
+      let low : VReg → Bits 512 =
+          λ v. Bits.splice (Table.get u.vec v) 0 (Bits.slice lost (128 * Bits.toNat v) 128)
+      pure (record u {
+        vec = Table.ofFn λ v. if Bits.toNat v <ᵇ 10 then low v else Table.get u.vec v;
+      })
+    else pure u
+
+-- ## Calls
+
+-- The buffers that a function fills. Null is no buffer, but for `clock_gettime`.
+unfoldable pub vdsoBuffers : (u : UserRegs) (call : Sysno) → Option (List Buffer)
+vdsoBuffers u call =
+    let given : List (Gpr × Nat) → Option (List Buffer) = λ sizes. some (
+      List.filter (λ (b : Buffer). b.start != 0 # 64)
+        (List.map (λ x. record { start = Table.get u.gpr x.0; size = x.1; kind = write }) sizes)) in
+    elim call [
+      | gettimeofday ↦ given [ (rdi, 16), (rsi, 8) ]
+      | time ↦ given [ (rdi, 8) ]
+      | clock_gettime ↦ some [ record { start = Table.get u.gpr rsi; size = 16; kind = write } ]
+      | clock_getres ↦ given [ (rsi, 16) ]
+      | getcpu ↦ given [ (rdi, 4), (rsi, 4) ]
+      | getrandom ↦
+          given
+            [ if drawsRandom u getrandom
+                then (rdi, Bits.toNat (Table.get u.gpr rsi))
+                else (rcx, 64) ]
+      | _ ↦ none
+    ]
+
+unfoldable pub vdsoBody : (i : Nat) (u : UserRegs) (call : Sysno) (taken : List Nat) → M U64
+vdsoBody i u call taken =
+    let r = Table.get u.gpr in
+    let ask = returning i taken (external i call [ r rdi, r rsi ]) in
+    elim call [
+      | time ↦ ask
+      | getcpu ↦ ask
+      | getrandom ↦
+          if drawsRandom u getrandom
+          then returning i taken (withSeed u (drawRandom (r rdi) (r rsi) (r rdx)))
+          else describeSeed u
+      | _ ↦ asInt ask
+    ]
+
+unfoldable pub clobberRegs : (u : UserRegs) → List Gpr → M UserRegs
+clobberRegs u [] = pure u
+clobberRegs u (g ∷ rest) = do clobberRegs (record u { gpr = Table.set u.gpr g (← anyBits 64) }) rest
+
+unfoldable pub apxGprs : List Gpr
+apxGprs = List.map extendedGpr (List.range 16)
+
+unfoldable pub anyFlags : M Flags
+anyFlags = do pure (record (Flags-ofBits (← anyBits 64)) { df = false })
+
+-- The arithmetic flags and the registers that a callee need not keep are lost. This is user code,
+-- so it returns even in a dying process.
+unfoldable pub vdsoReturn : (i : Nat) (u : UserRegs) (rip result : U64) → M UserRegs
+vdsoReturn i u rip result = do
+  let gpr = Table.set (Table.set u.gpr rsp (Table.get u.gpr rsp + 8 # 64)) rax result
+  v ←
+      clobberRegs (record u { rip = rip; gpr = gpr; flags = (← anyFlags) })
+        ([ rcx, rdx, rsi, rdi, r8, r9, r10, r11 ] ++ apxGprs)
+  returnLive i v (← get)
+
+-- The parts that lie in other pages.
+unfoldable pub outsidePages : (pages : List Nat) (buffers : List Buffer) → List Buffer
+outsidePages pages buffers =
+    if List.isEmpty pages
+    then buffers
+    else List.filter (λ r. ! List.contains pages (pageOf r.start))
+        (List.flatMap splitByPage buffers)
+
+-- What a stopped function needs to go on: its registers `v`, its buffers outside the pages that it
+-- `spared`, and its stack within the `room` below that of its caller `u`. The first words are
+-- `room`, the number of those pages, and the pages.
+unfoldable pub vdsoSnapshot :
+    (u v : UserRegs) (room : Nat) (spared : List Nat) (x : State) → M (List Byte)
+vdsoSnapshot u v room spared x = do
+  let top = Bits.toNat (Table.get u.gpr rsp) + 8
+  let low = max (Bits.toNat (Table.get v.gpr rsp) - Bits.toNat redZone) (top - 8 - room)
+  let steady = record v { systemFlags.rf = false }
+  let buffers =
+      outsidePages spared
+        (Option.getD (Option.bind (List.lookup u.rip x.vdsoEntries) (vdsoBuffers u)) [])
+  bytes ←
+      mapM pinReadBuffer
+        (record { start = Bits.ofNat 64 low; size = top - low; kind = write } ∷ buffers)
+  let words =
+      (List.map (Bits.ofNat 64) (room ∷ List.length spared ∷ spared) ++ sigcontextWords steady)
+      ++ List.map (Table.get v.gpr) apxGprs
+  pure (List.flatMap Bits.toBytes words ++ List.flatten bytes)
+
+unfoldable pub calleeSaved : List Gpr
+calleeSaved = [ rbx, rbp, r12, r13, r14, r15 ]
+
+-- If the stack is aligned, each value that the caller `u` gets back is in a register of `v` or in
+-- a word of the stack `used` so far, or else none has moved.
+unfoldable pub keepCalleeSaved : (u v : UserRegs) (used : List Byte) → UserRegs
+keepCalleeSaved u v used =
+    let words : List U64 =
+      List.map (λ k. u64At used (List.length used % 8 + 8 * k))
+        (List.range (List.length used / 8)) in
+    let found : Gpr → Bool =
+      λ g. List.contains (List.map (Table.get v.gpr) sigcontextGprs ++ words) (Table.get u.gpr g) in
+    if Bits.field (Table.get u.gpr rsp) 0 3 != 0 || List.all calleeSaved found
+    then v
+    else record v { gpr = List.foldl (λ t g. Table.set t g (Table.get u.gpr g)) v.gpr calleeSaved }
+
+-- A signal finds the thread anywhere in the pages of the vDSO, with the buffers half written and
+-- almost anything in the general registers but RSP. The trace shows that the call has begun. At an
+-- entry point it has not, and the signal finds the registers of the caller.
+unfoldable pub interruptVdso :
+    (u : UserRegs) (call : Sysno) (buffers : List Buffer) (room : Nat) (spared : List Nat)
+    (x : State) (signal : UserRegs → M UserRegs)
+    → M UserRegs
+interruptVdso u call buffers room spared x signal = do
+  depth ← choose (KernelChoice.upTo x.boot.vdsoStack)
+  let sp = Table.get u.gpr rsp - Bits.ofNat 64 depth
+  let rip =
+      PageRange.address x.vdso
+      + Bits.ofNat 64 (← choose (KernelChoice.upTo (x.vdso.count * pageBytes - 1)))
+  let inside = record u { rip = rip; gpr = Table.set u.gpr rsp sp; flags = (← anyFlags) }
+  if Option.isSome (List.lookup rip x.vdsoEntries) then signal u else do
+    notify (Notice.vdsoInterrupted call)
+    when (drawsRandom u call) (void (withSeed u (pure (0 # 64))))
+    forM (λ b. copyOutAny b.start b.size) (outsidePages spared buffers)
+    any ← clobberRegs inside (List.dropLast sigcontextGprs ++ apxGprs)
+    let used = min depth room
+    let v = keepCalleeSaved u any (← pinRead (Table.get u.gpr rsp - Bits.ofNat 64 used) used)
+    bytes ← vdsoSnapshot u v room spared x
+    modifyState λ y. record y {
+      interruptedVdso =
+          insertSaved (record { address = sp; bytes = bytes; regs = u }) y.interruptedVdso;
+    }
+    signal v
+
+-- A function that has kept to `room` bytes above a freed page may now write that page, from `low`
+-- up. The result is the new room.
+unfoldable pub growVdsoStack : (low : U64) (room most : Nat) → M Nat
+growVdsoStack low room most = if room == most then pure room else do
+  if (← chance partialWrite)
+      then do reuseFreed (pageOf low); copyOutAny low (most - room); pure most
+      else pure room
+
+-- Borrow some of these pages, which then count as written. The result is the others.
+unfoldable pub takeFreed : (pages : List Nat) (left : Nat) → M (List Nat)
+takeFreed pages zero = pure pages
+takeFreed pages (suc left) = do
+  let page = List.getD pages (← choose (KernelChoice.index (List.length pages - 1))) 0
+  forM borrowFreed (List.filter (◌== page) pages)
+  takeFreed (List.filter (◌!= page) pages) left
+
+unfoldable pub spareFreed : (pages : List Nat) → M (List Nat)
+spareFreed pages =
+    if List.isEmpty pages
+    then pure []
+    else do takeFreed pages (← choose (KernelChoice.upTo (List.length pages)))
+
+-- The freed pages under buffers that can be filled to their end.
+unfoldable pub MmState-freedToFill : (x : MmState) (buffers : List Buffer) → List Nat
+MmState-freedToFill x buffers =
+    List.flatMap (MmState-freedUnder x) (List.filter (λ b. b.size ≤ᵇ MAX_RW_COUNT) buffers)
+
+-- A function other than `time` and `getcpu` may make the call that it stands for, which filters
+-- must pass whatever its arguments. A clock up to `CLOCK_AUX_LAST` is passed on as it is.
+unfoldable pub demandUnfiltered : (call : Sysno) (first : U64) (t : KernelTask) → M Unit
+demandUnfiltered call first t = do
+  any ← mapM (λ _. anyBits 64) (List.range 6)
+  let clock =
+      List.contains [ clock_gettime, clock_getres ] call && Bits.toNat first ≤ᵇ CLOCK_AUX_LAST
+  let args = if clock then first ∷ List.drop 1 any else any
+  demand (List.contains [ time, getcpu ] call || Option.isNone (t.seccomp (Sysno.number call) args))
+
+-- The buffers avoid the function's stack and the `rseq` area. Both are private, and apart.
+unfoldable pub MmState-vdsoApart :
+    (x : MmState) (stack : Buffer) (area : U64) (buffers : List Buffer) → Bool
+MmState-vdsoApart x stack area buffers =
+    let avoid : U64 → Nat → Bool = λ start size.
+      ! MmState-sharedAt x (Bits.toNat start) size && List.all buffers (disjointFrom start size) in
+    avoid stack.start stack.size
+    && avoid area rseqAreaBytes
+    && disjointFrom area rseqAreaBytes stack
+
+-- Freed pages may lie under the stack or else, but for `describeSeed`, under buffers. In a dying
+-- process, a function returns only if it writes the latter. A signal does not stop it every time.
+-- One that asks for time and zone may use more stack between the two. If the lower page of its
+-- stack refuses, and goes on doing so, it keeps to the upper one or faults. It may reach new stack
+-- late.
+unfoldable pub enterVdso : (i : Nat) (caller : UserRegs) (x : State) → M UserRegs
+enterVdso i caller x = do
+  call ← orUnmodelled (List.lookup caller.rip x.vdsoEntries)
+  u ← loseVectors caller call
+  buffers ← orUnmodelled (vdsoBuffers u call)
+  let stack : Buffer = record {
+    start = Table.get u.gpr rsp - Bits.ofNat 64 x.boot.vdsoStack;
+    size = x.boot.vdsoStack + 8;
+    kind = write;
+  }
+  let area = (State.task x i).rseq
+  demand (
+      MmState-vdsoApart x.mm stack area buffers
+      && ! (u.flags.df || u.systemFlags.tf || u.systemFlags.ac))
+  let pages = MmState-freedToFill x.mm buffers
+  let freed =
+      MmState-lazyFree x.mm (pageOf stack.start)
+      && List.isEmpty pages
+      && ! (call == gettimeofday && List.length buffers == 2)
+  let refused = MmState-mustFault x.mm write stack.start && ! MmState-unreached x.mm stack
+  let above = if freed || refused then Bits.field (Table.get u.gpr rsp) 0 12 else x.boot.vdsoStack
+  let most = if refused then above else x.boot.vdsoStack
+  let start = Table.get u.gpr rsp - Bits.ofNat 64 above
+  let rip =
+      u64At
+        (← request (KernelReq.pinRead (record { start = start; size = above + 8; kind = write })))
+        above
+  demand (State-isUserAddress x rip)
+  forM (λ b. pin b.start b.size) (outsidePages pages buffers)
+  when (area != 0 # 64) (pinRseqArea i area (State.task x i).rseqLen)
+  spared ← spareFreed pages
+  let taken = List.filter (λ p. ! List.contains spared p) pages
+  store start (← choose (KernelChoice.bytes above))
+  room ← growVdsoStack stack.start above most
+  y ← get
+  demand (! refused || MmState-mustFault y.mm write stack.start)
+  demandUnfiltered call (Table.get u.gpr rdi) (State.task y i)
+  if (← boundedChance i call insideVdso) && State-signalPending y i
+      then do returnWritten taken; interruptVdso u call buffers room spared y (deliverSignal i)
+      else do
+        if refused && (← chance partialWrite)
+            then do
+              let la =
+                  stack.start
+                  + Bits.ofNat 64 (← choose (KernelChoice.upTo (x.boot.vdsoStack - above - 1)))
+              returnWritten taken
+              interruptVdso u call buffers room spared y λ v. signalPageFault i v la write y.mm
+            else do
+              result ← toWord (vdsoBody i u call taken)
+              when (! List.isEmpty spared) (void (unlessGroupExit i))
+              void (growVdsoStack stack.start room most)
+              when (MmState-unreached x.mm stack)
+                  do store start (← choose (KernelChoice.bytes above))
+              when refused do demand (MmState-mustFault (← get).mm write stack.start)
+              vdsoReturn i u rip result
+
+-- The thread must enter a function or go on with a stopped one, which counts as calling it again,
+-- once.
+unfoldable pub runVdso : (i : Nat) (v : UserRegs) (x : State) → M UserRegs
+runVdso i v x = do
+  if Option.isSome (List.lookup v.rip x.vdsoEntries) then enterVdso i v x else do
+    s ← orUnmodelled (List.find? (λ y. y.address == Table.get v.gpr rsp) x.interruptedVdso)
+    let word : Nat → Nat = λ k. Bits.toNat (u64At s.bytes (8 * k))
+    demand
+        ((← vdsoSnapshot s.regs v (word 0) (List.map word (List.range' 2 (word 1))) x) == s.bytes)
+    modifyState λ y. record y {
+      interruptedVdso = List.filter (λ z. z.address != s.address) y.interruptedVdso;
+    }
+    enterVdso i (record v { rip = s.regs.rip; gpr = s.regs.gpr }) x

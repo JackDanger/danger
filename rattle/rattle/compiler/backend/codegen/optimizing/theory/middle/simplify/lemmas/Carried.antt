@@ -1,0 +1,616 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moving a load to the blocks before it keeps what a function does. Where the source's load would
+-- be stuck, the target's is stuck first, and the source gets there or is stuck sooner.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, address, assign, base_of, effect, havoc, meaning, nothing, operand, set, test, to,
+    write
+from Rattle.mid.specs.Shape use Successor
+from Rattle.mid.types use Addr, Base, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify_theory.specs.Blocks use Assert, From, Leaves, mem_after, next, regs_after
+from Rattle.simplify_theory.specs.Carried use
+    Carried, Carries, Low, Plan, Reads, Still, Unplanned, choice, distant, fill, fork, head, stays
+from Rattle.simplify_theory.specs.Dropped use Clear
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    Simulates-refines, end_returns, go_both, go_left, source_does, source_goes, step_both,
+    step_call, step_doomed, step_right
+from Rattle.simplify_theory.specs.Lemmas.Uses use
+    All-map, Same, changed, effect_writes, same_address, same_effect, same_next, same_test,
+    same_words
+from Rattle.simplify_theory.specs.Match use now
+from Rattle.simplify_theory.specs.Uses use All, OfReg, base, end_inputs, inputs, of_addr
+from Rattle.wide_run.specs.Run use Mem, load, perm_of, refill, store, ◌⊑◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Memory use allowed, can_write, store_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes_apart, update_other, update_same
+from RattleLemmas.Proofs.Tests use lt_of_Passes-ltb
+from RattleLemmas.Widths use bytes, of_ℤ, w64
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what a load reads, whatever register it writes
+abbrev read : ℕ → Regs → Mem → Width → Addr → Option ℕ
+read area ρ m w a =
+    only_if (ltb (address area ρ a + bytes (width w)) (2 ^ 64)) (address area ρ a) >>= λ p.
+    load m (bytes (width w)) p
+
+read-load : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (x : Reg) (a : Addr)
+    → effect area ρ m (Inst.Load w x a) ≡ (read area ρ m w a >>= to area ρ x)
+unfolding effect
+read-load area ρ m w x a = by (ltb (address area ρ a + bytes (width w)) (2 ^ 64))
+  where
+    by : (t : Bool)
+        → (only_if t (address area ρ a) >>= λ p. load m (bytes (width w)) p >>= to area ρ x)
+          ≡ ((only_if t (address area ρ a) >>= λ p. load m (bytes (width w)) p) >>= to area ρ x)
+    by true = refl
+    by false = refl
+
+Load-Gives : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (x : Reg) (a : Addr) (e : Effect)
+    → effect area ρ m (Inst.Load w x a) ≡ some e
+    → (v : ℕ) × (e ≡ set x.id v) × (read area ρ m w a ≡ some v)
+Load-Gives area ρ m w x a e p = by (read area ρ m w a) refl (sym (read-load area ρ m w x a) ∙ p)
+  where
+    by : (o : Option ℕ)
+        → read area ρ m w a ≡ o
+        → (o >>= to area ρ x) ≡ some e
+        → (v : ℕ) × (e ≡ set x.id v) × (read area ρ m w a ≡ some v)
+    by none q s = absurd (none-ne-some e s)
+    by (some v) q s = (v, sym (some-injective _ e s), q)
+
+Load-set : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (x : Reg) (a : Addr) (v : ℕ)
+    → read area ρ m w a ≡ some v
+    → effect area ρ m (Inst.Load w x a) ≡ some (set x.id v)
+Load-set area ρ m w x a v p = read-load area ρ m w x a ∙ ap (λ o. o >>= to area ρ x) p
+
+Load-stuck : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (x : Reg) (a : Addr)
+    → read area ρ m w a ≡ none
+    → effect area ρ m (Inst.Load w x a) ≡ none
+Load-stuck area ρ m w x a p = read-load area ρ m w x a ∙ ap (λ o. o >>= to area ρ x) p
+
+same_read : (area : ℕ) (ρ ρ' : Regs) (m : Mem) (w : Width) (a : Addr)
+    → All (Same area ρ ρ') (of_addr a [])
+    → read area ρ m w a ≡ read area ρ' m w a
+same_read area ρ ρ' m w a h = rw (same_address area ρ ρ' a h.0 h.1.0) refl
+
+-- a register that holds an address's distance from its base reaches what the address reaches
+at_distance : (area : ℕ) (ρ ρ' : Regs) (a : Addr) (r : Reg)
+    → Same area ρ ρ' (base a.base)
+    → a.index ≡ Index.None
+    → ρ' r.id ≡ of_ℤ w64 a.disp
+    → address area ρ a ≡ address area ρ' (distant a.base r)
+unfolding address
+at_distance area ρ ρ' a r same plain_one held =
+    let bases : base_of area ρ a.base ≡ base_of area ρ' a.base = by a.base same in
+    rw (plain_one, bases, held) omega
+  where
+    by : (b : Base) → Same area ρ ρ' (base b) → base_of area ρ b ≡ base_of area ρ' b
+    by (Base.Reg q) e = e
+    by Base.Area e = refl
+
+-- a write to a register that the address does not read
+kept_read : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (r u : ℕ)
+    → All (OfReg λ q. ¬ (q ≡ r)) (of_addr a [])
+    → read area (update ρ r u) m w a ≡ read area ρ m w a
+kept_read area ρ m w a r u free = same_read area (update ρ r u) ρ m w a (
+    All-map (OfReg λ q. ¬ (q ≡ r)) (Same area (update ρ r u) ρ) (of_addr a [])
+      (elim [ Operand.Reg q ↦ λ n. update_other ρ r u q.id n | Operand.Imm k ↦ λ t. refl ]) free)
+
+-- a store of other bytes leaves what a load reads
+past_store : (area : ℕ) (ρ : Regs) (m : Mem) (w x : Width) (a b : Addr) (u : ℕ)
+    → Clear x b w a
+    → address area ρ b + bytes (width x) < 2 ^ 64
+    → read area ρ (refill m (store_bytes m.at (bytes (width x)) (address area ρ b) u) m.world) w a
+      ≡ read area ρ m w a
+unfolding load
+past_store area ρ m w x a b u clear fits =
+    by (ltb (address area ρ a + bytes (width w)) (2 ^ 64)) refl
+  where
+    by : (t : Bool)
+        → ltb (address area ρ a + bytes (width w)) (2 ^ 64) ≡ t
+        → read area ρ
+            (refill m (store_bytes m.at (bytes (width x)) (address area ρ b) u) m.world)
+            w a
+          ≡ read area ρ m w a
+    by false e = rw e refl
+    by true e =
+        let apart : (address area ρ a + bytes (width w) ≤ address area ρ b)
+            ⊎ (address area ρ b + bytes (width x) ≤ address area ρ a) =
+          elim (clear area ρ fits (lt_of_Passes-ltb _ _ (rw e tt))) [
+            | inl p ↦ inr p
+            | inr p ↦ inl p
+          ] in
+        rw (e,
+            load_bytes-store_bytes_apart m.at (bytes (width x)) (address area ρ b) u
+              (bytes (width w)) (address area ρ a) apart)
+          refl
+
+stored : (area : ℕ) (ρ : Regs) (m : Mem) (x : Width) (b : Addr) (v : Operand) (e : Effect)
+    → effect area ρ m (Inst.Store x b v) ≡ some e
+    → (address area ρ b + bytes (width x) < 2 ^ 64)
+      × (e ≡ write (
+            refill m (store_bytes m.at (bytes (width x)) (address area ρ b) (operand ρ v)) m.world))
+unfolding effect store
+stored area ρ m x b v e p =
+    by (ltb (address area ρ b + bytes (width x)) (2 ^ 64))
+      (allowed can_write (perm_of m) (bytes (width x)) (address area ρ b)) refl refl
+  where
+    by : (t u : Bool)
+        → ltb (address area ρ b + bytes (width x)) (2 ^ 64) ≡ t
+        → allowed can_write (perm_of m) (bytes (width x)) (address area ρ b) ≡ u
+        → (address area ρ b + bytes (width x) < 2 ^ 64)
+          × (e ≡ write (
+                refill m
+                  (store_bytes m.at (bytes (width x)) (address area ρ b) (operand ρ v))
+                  m.world))
+    by false u low may = absurd (none-ne-some e (rw low at p))
+    by true false low may = absurd (none-ne-some e (rw (low, may) at p))
+    by true true low may =
+        (lt_of_Passes-ltb _ _ (rw low tt), sym (some-injective _ e (rw (low, may) at p)))
+
+-- what a line that is still does
+Still-effect :
+    (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (i : Inst) (x : Effect) (k : ℕ)
+    → Still w a (plain i)
+    → effect area ρ m i ≡ some x
+    → read area (regs_after ρ k x) (mem_after m x) w a ≡ read area ρ m w a
+unfolding effect
+Still-effect area ρ m w a i x k (inl nop) p =
+    let is : some nothing ≡ some x = subst (λ (j : Inst). effect area ρ m j ≡ some x) nop p in
+    subst (λ (y : Effect). read area (regs_after ρ k y) (mem_after m y) w a ≡ read area ρ m w a)
+      (some-injective _ x is) refl
+Still-effect area ρ m w a i x k (inr (inl q)) p = by x (effect_writes area ρ m i x p ∙ q.1)
+  where
+    by : (x₁ : Effect)
+        → changed x₁ ≡ some q.0
+        → read area (regs_after ρ k x₁) (mem_after m x₁) w a ≡ read area ρ m w a
+    by nothing c = absurd (none-ne-some q.0 c)
+    by (set r v) c = rw (some-injective r q.0 c) (kept_read area ρ m w a q.0 v q.2)
+    by (havoc r) c = rw (some-injective r q.0 c) (kept_read area ρ m w a q.0 _ q.2)
+    by (write m') c = absurd (none-ne-some q.0 c)
+Still-effect area ρ m w a i x k (inr (inr q)) p =
+    let s =
+      stored area ρ m q.0 q.1 q.2 x (subst (λ (j : Inst). effect area ρ m j ≡ some x) q.3 p) in
+    subst (λ (y : Effect). read area (regs_after ρ k y) (mem_after m y) w a ≡ read area ρ m w a)
+      (sym s.1) (past_store area ρ m w q.0 a q.1 (operand ρ q.2) q.4 s.0)
+
+pub next-Successor : (e : End) (ρ : Regs) (l : ℕ) → next e ρ ≡ some l → Successor e l
+next-Successor (jump l') ρ l p = sym (some-injective l' l p)
+next-Successor (branch t a b) ρ l p = by (test ρ t) refl
+  where
+    by : (q : Bool) → test ρ t ≡ q → Successor (branch t a b) l
+    by true e =
+        inl (sym (some-injective a l (subst (λ (q : Bool). some (cond q a b) ≡ some l) e p)))
+    by false e =
+        inr (sym (some-injective b l (subst (λ (q : Bool). some (cond q a b) ≡ some l) e p)))
+next-Successor (switch r cases o) ρ l p = (ρ r % 2 ^ 64, p)
+next-Successor (return vs) ρ l p = absurd (none-ne-some l p)
+next-Successor stuck ρ l p = absurd (none-ne-some l p)
+
+all_left : {A : Type 0} (P : A → Type 0) (xs ys : List A) → All P (xs ++ ys) → All P ys
+all_left P [] ys h = h
+all_left P (x ∷ xs) ys h = all_left P xs ys h.1
+
+All-first : {A : Type 0} (P : A → Type 0) (xs ys : List A) → All P (xs ++ ys) → All P xs
+All-first P [] ys h = tt
+All-first P (x ∷ xs) ys h = (h.0, All-first P xs ys h.1)
+
+-- the target's register d stands, where the line writes below n
+pub high_after : (n : ℕ) (ρ' : Regs) (k : ℕ) (x : Effect) (d : ℕ)
+    → n ≤ d
+    → ((r : ℕ) → changed x ≡ some r → r < n)
+    → regs_after ρ' k x d ≡ ρ' d
+high_after n ρ' k nothing d high low = refl
+high_after n ρ' k (set r v) d high low = update_other ρ' r v d λ e. let less = low r refl in omega
+high_after n ρ' k (havoc r) d high low = update_other ρ' r _ d λ e. let less = low r refl in omega
+high_after n ρ' k (write m) d high low = refl
+
+mod _ (G G' : Graph) (H : Carried G G') where
+  abbrev n₀ : ℕ
+  n₀ = H.n
+
+  abbrev plan₀ : Plan
+  plan₀ = H.plan
+
+  abbrev Agree : Regs → Regs → Type 0
+  Agree ρ ρ' = (r : ℕ) → r < n₀ → ρ r ≡ ρ' r
+
+  -- any word that the load gives in the source is in the target's register d
+  abbrev Holds : ℕ → Regs → Regs → Mem → Width → Addr → Reg → Type 0
+  Holds area ρ ρ' m w a d = (v : ℕ) → read area ρ m w a ≡ some v → ρ' d.id ≡ v
+
+  abbrev At : ℕ → ℕ → Assert
+  At b b' area ρ ρ' m =
+      (b' ≡ b)
+      × Agree ρ ρ'
+      × ((w : Width) (a : Addr) (d : Reg) → plan₀ b ≡ some (w, a, d) → Holds area ρ ρ' m w a d)
+
+  same_Reads : (area : ℕ) (ρ ρ' : Regs) (read₁ : List Operand)
+      → Agree ρ ρ'
+      → Reads n₀ read₁
+      → All (Same area ρ ρ') read₁
+  same_Reads area ρ ρ' read₁ h =
+      All-map _ (Same area ρ ρ') read₁ (elim [ Operand.Reg r ↦ h r.id | Operand.Imm k ↦ λ u. refl ])
+
+  Agree-update : (ρ ρ' : Regs) (d v : ℕ) → Agree ρ ρ' → Agree (update ρ d v) (update ρ' d v)
+  unfolding update
+  Agree-update ρ ρ' d v h r l = rw (h r l)
+
+  Agree-after :
+      (ρ ρ' : Regs) (k : ℕ) (e : Effect) → Agree ρ ρ' → Agree (regs_after ρ k e) (regs_after ρ' k e)
+  Agree-after ρ ρ' k nothing h = h
+  Agree-after ρ ρ' k (set d v) h = Agree-update ρ ρ' d v h
+  Agree-after ρ ρ' k (havoc d) h = Agree-update ρ ρ' d _ h
+  Agree-after ρ ρ' k (write m) h = h
+
+  Agree-assign :
+      (ρ ρ' : Regs) (rs ws : List ℕ) → Agree ρ ρ' → Agree (assign ρ rs ws) (assign ρ' rs ws)
+  Agree-assign ρ ρ' [] ws h = h
+  Agree-assign ρ ρ' (r ∷ rs) [] h =
+      Agree-assign (update ρ r 0) (update ρ' r 0) rs [] (Agree-update ρ ρ' r 0 h)
+  Agree-assign ρ ρ' (r ∷ rs) (w ∷ ws) h =
+      Agree-assign (update ρ r w) (update ρ' r w) rs ws (Agree-update ρ ρ' r w h)
+
+  -- a block that loses this load
+  record Headed (w : Width) (a : Addr) (d : Reg) (c : Code) : Type 0 where
+    pub pre : List Line
+    pub post : List Line
+    pub e : End
+    pub x : Reg
+    pub is : c ≡ (pre ++ plain (Inst.Load w x a) ∷ post, e)
+    pub still : All (Still w a) pre
+    pub high : n₀ ≤ d.id
+
+  headed : (l : ℕ) (c c' : Code) (w : Width) (a : Addr) (d : Reg)
+      → Carries n₀ plan₀ l c c'
+      → plan₀ l ≡ some (w, a, d)
+      → Headed w a d c
+  headed l _ _ w a d (stays xs e none_here clear) planned =
+      absurd (none-ne-some _ (sym none_here ∙ planned))
+  headed l _ _ w a d (head pre post e w₁ x a₁ d₁ planned₁ high still clear) planned =
+      let one : (w₁, a₁, d₁) ≡ (w, a, d) = some-injective _ _ (sym planned₁ ∙ planned) in
+      let e₀ : w₁ ≡ w = ap (λ (t : Width × Addr × Reg). t.0) one in
+      let e₁ : a₁ ≡ a = ap (λ (t : Width × Addr × Reg). t.1) one in
+      let e₂ : d₁ ≡ d = ap (λ (t : Width × Addr × Reg). t.2) one in
+      record {
+        pre = pre;
+        post = post;
+        e = e;
+        x = x;
+        is = rw (e₀, e₁) refl;
+        still = rw (← e₀, ← e₁) still;
+        high = rw (← e₂) high;
+      }
+  headed l _ _ w a d (fill h w₁ a₁ d₁ none_here planned₁) planned =
+      absurd (none-ne-some _ (sym none_here ∙ planned))
+  headed l _ _ w a d (fork xs t y z w₁ a₁ d₁ none_here to_y to_z) planned =
+      absurd (none-ne-some _ (sym none_here ∙ planned))
+  headed l _ _ w a d
+        (choice xs t y z w₁ a₁ a₂ d₁ r none_here to_y to_z plain_yes plain_no bases high) planned =
+      absurd (none-ne-some _ (sym none_here ∙ planned))
+
+  mod _ (area : ℕ) where
+    jumps : (e : End) (ρ ρ' : Regs) (m : Mem)
+        → Leaves e
+        → Reads n₀ (end_inputs e)
+        → Unplanned n₀ plan₀ e
+        → Agree ρ ρ'
+        → From G G' At ([], e) ([], e) area ρ ρ' m
+    jumps e ρ ρ' m leaving used clear h = source_goes G G' At area ρ ρ' m e _ leaving λ b c p q.
+        let found = H.blocks b c q in
+        go_both G G' At area ρ ρ' m e e b b c found.0 p q
+          (sym (same_next area ρ ρ' e (same_Reads area ρ ρ' (end_inputs e) h used)) ∙ p) found.1
+          (refl, h,
+            λ w a d planned.
+              let none_here = clear b (next-Successor e ρ b p) in
+              absurd (none-ne-some _ (sym none_here ∙ planned)))
+
+    ends : (e : End) (ρ ρ' : Regs) (m : Mem)
+        → Reads n₀ (end_inputs e)
+        → Unplanned n₀ plan₀ e
+        → Agree ρ ρ'
+        → From G G' At ([], e) ([], e) area ρ ρ' m
+    ends (jump l) ρ ρ' m = jumps (jump l) ρ ρ' m tt
+    ends (branch t a b) ρ ρ' m = jumps (branch t a b) ρ ρ' m tt
+    ends (switch r cases o) ρ ρ' m = jumps (switch r cases o) ρ ρ' m tt
+    ends (return vs) ρ ρ' m = λ used clear h.
+        end_returns G G' At area ρ ρ' m vs vs
+          (sym (same_words area ρ ρ' vs (same_Reads area ρ ρ' vs h used)))
+    ends stuck ρ ρ' m = jumps stuck ρ ρ' m tt
+
+    -- the same lines on both sides
+    lines : (e : End)
+        → Reads n₀ (end_inputs e)
+        → Unplanned n₀ plan₀ e
+        → (xs : List Line) → All (Low n₀) xs
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → From G G' At (xs, e) (xs, e) area ρ ρ' m
+    lines e used clear [] low ρ ρ' m h = ends e ρ ρ' m used clear h
+    lines e used clear (plain i ∷ xs) low ρ ρ' m h =
+        source_does G G' At area ρ ρ' m i (xs, e) _
+          λ x p.
+            step_both G G' At area ρ ρ' m i i (xs, e) (xs, e) x x p
+              (sym (same_effect area ρ ρ' m i (same_Reads area ρ ρ' (inputs i) h low.0.0)) ∙ p) refl
+              λ k. (k, lines e used clear xs low.1 _ _ _ (Agree-after ρ ρ' k x h))
+    lines e used clear (call g args results ∷ xs) low ρ ρ' m h =
+        step_call G G' At area ρ ρ' m g args args results results (xs, e) (xs, e)
+          (sym (same_words area ρ ρ' args (same_Reads area ρ ρ' args h low.0)))
+          λ ws at z words bytes₁. lines e used clear xs low.1 _ _ _ (Agree-assign ρ ρ' results ws h)
+
+    -- the same lines on both sides, and then more lines on the target's
+    along : (e e' : End) (ys xs : List Line)
+        → All (Low n₀) xs
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → ((ρ₁ ρ₁' : Regs) (m₁ : Mem) → Agree ρ₁ ρ₁' → From G G' At ([], e) (ys, e') area ρ₁ ρ₁' m₁)
+        → From G G' At (xs, e) (xs ++ ys, e') area ρ ρ' m
+    along e e' ys [] low ρ ρ' m h k = k ρ ρ' m h
+    along e e' ys (plain i ∷ xs) low ρ ρ' m h k =
+        source_does G G' At area ρ ρ' m i (xs, e) _
+          λ x p.
+            step_both G G' At area ρ ρ' m i i (xs, e) (xs ++ ys, e') x x p
+              (sym (same_effect area ρ ρ' m i (same_Reads area ρ ρ' (inputs i) h low.0.0)) ∙ p) refl
+              λ j. (j, along e e' ys xs low.1 _ _ _ (Agree-after ρ ρ' j x h) k)
+    along e e' ys (call g args results ∷ xs) low ρ ρ' m h k =
+        step_call G G' At area ρ ρ' m g args args results results (xs, e) (xs ++ ys, e')
+          (sym (same_words area ρ ρ' args (same_Reads area ρ ρ' args h low.0)))
+          λ ws at z words bytes₁. along e e' ys xs low.1 _ _ _ (Agree-assign ρ ρ' results ws h) k
+
+    -- the lines before the load, on both sides
+    before : (w : Width) (a : Addr) (d : Reg) (c c' : Code)
+        → n₀ ≤ d.id
+        → (xs : List Line) → All (Low n₀) xs
+        → All (Still w a) xs
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → Holds area ρ ρ' m w a d
+        → ((ρ₁ ρ₁' : Regs) (m₁ : Mem)
+            → Agree ρ₁ ρ₁'
+            → Holds area ρ₁ ρ₁' m₁ w a d
+            → From G G' At c c' area ρ₁ ρ₁' m₁)
+        → From G G' At (xs ++ c.0, c.1) (xs ++ c'.0, c'.1) area ρ ρ' m
+    before w a d c c' high [] low still ρ ρ' m h held k = k ρ ρ' m h held
+    before w a d c c' high (plain i ∷ xs) low still ρ ρ' m h held k =
+        source_does G G' At area ρ ρ' m i (xs ++ c.0, c.1) _
+          λ x p.
+            step_both G G' At area ρ ρ' m i i (xs ++ c.0, c.1) (xs ++ c'.0, c'.1) x x p
+              (sym (same_effect area ρ ρ' m i (same_Reads area ρ ρ' (inputs i) h low.0.0)) ∙ p) refl
+              λ j.
+                let q = Still-effect area ρ m w a i x j still.0 p in
+                let wrote : (r : ℕ) → changed x ≡ some r → r < n₀ =
+                  λ r c₁. low.0.1 r (sym (effect_writes area ρ m i x p) ∙ c₁) in
+                let held' : Holds area (regs_after ρ j x) (regs_after ρ' j x) (mem_after m x) w a
+                    d =
+                  λ v e₁. high_after n₀ ρ' j x d.id high wrote ∙ held v (sym q ∙ e₁) in
+                (j,
+                  before w a d c c' high xs low.1 still.1 _ _ (mem_after m x)
+                    (Agree-after ρ ρ' j x h) held' k)
+    before w a d c c' high (call g args results ∷ xs) low still ρ ρ' m h held k = absurd still.0
+
+    -- where the load is stuck, the source gets there or is stuck sooner
+    toward :
+        (w : Width) (x : Reg) (a : Addr) (post : List Line) (e : End) (c' : Code) (xs : List Line)
+        → All (Still w a) xs
+        → (ρ ρ' : Regs) (m : Mem) → read area ρ m w a ≡ none
+        → From G G' At (xs ++ plain (Inst.Load w x a) ∷ post, e) c' area ρ ρ' m
+    toward w x a post e c' [] still ρ ρ' m none_here =
+        source_does G G' At area ρ ρ' m (Inst.Load w x a) (post, e) c'
+          λ y p. absurd (none-ne-some y (sym (Load-stuck area ρ m w x a none_here) ∙ p))
+    toward w x a post e c' (plain i ∷ xs) still ρ ρ' m none_here =
+        source_does G G' At area ρ ρ' m i (xs ++ plain (Inst.Load w x a) ∷ post, e) c'
+          λ y p.
+            let q = Still-effect area ρ m w a i y 0 still.0 p in
+            step_doomed G G' At area ρ ρ' m i (xs ++ plain (Inst.Load w x a) ∷ post, e) c' y 0 p
+              (toward w x a post e ([], stuck) xs still.1 _ ρ' (mem_after m y) (q ∙ none_here))
+    toward w x a post e c' (call g args results ∷ xs) still ρ ρ' m none_here = absurd still.0
+
+    -- the head: the target's move gives what the source's load gives
+    taken : (w : Width) (x : Reg) (a : Addr) (d : Reg) (post : List Line) (e : End)
+        → Reads n₀ (end_inputs e)
+        → Unplanned n₀ plan₀ e
+        → All (Low n₀) post
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → Holds area ρ ρ' m w a d
+        → From G G' At
+            (plain (Inst.Load w x a) ∷ post, e)
+            (plain (Inst.Move x (Operand.Reg d)) ∷ post, e)
+            area ρ ρ' m
+    unfolding effect
+    taken w x a d post e used clear low ρ ρ' m h held =
+        source_does G G' At area ρ ρ' m (Inst.Load w x a) (post, e) _
+          λ y p.
+            let q = Load-Gives area ρ m w x a y p in
+            let is : ρ' d.id ≡ q.0 = held q.0 q.2 in
+            step_both G G' At area ρ ρ' m (Inst.Load w x a) (Inst.Move x (Operand.Reg d)) (post, e)
+              (post, e) y (set x.id (ρ' d.id)) p refl (rw q.1 refl)
+              λ k. (k,
+                rw q.1 (lines e used clear post low _ _ m (rw is (Agree-update ρ ρ' x.id q.0 h))))
+
+    -- a block that loads in place of the head that it goes to, which loses its load: what the
+    -- source's load there reads, the target's reads here
+    loads : (e : End) (w : Width) (a' : Addr) (d : Reg) (ρ ρ' : Regs) (m : Mem)
+        → Leaves e
+        → Reads n₀ (end_inputs e)
+        → Agree ρ ρ'
+        → ((l : ℕ)
+            → next e ρ ≡ some l
+            → (a : Addr) × (plan₀ l ≡ some (w, a, d))
+              × (Reads n₀ (of_addr a []) → read area ρ m w a ≡ read area ρ' m w a'))
+        → From G G' At ([], e) ([ plain (Inst.Load w d a') ], e) area ρ ρ' m
+    loads e w a' d ρ ρ' m leaving used agree arm =
+        source_goes G G' At area ρ ρ' m e _ leaving λ l c p q.
+          let picked = arm l p in
+          let found = H.blocks l c q in
+          let hd = headed l c found.0 w picked.0 d found.2 picked.1 in
+          let low = rw hd.is at (H.low l c q).0 in
+          let reads_a : Reads n₀ (of_addr picked.0 []) = (all_left (Low n₀) hd.pre _ low).0.0 in
+          by l c p q found picked.0 picked.1 hd (picked.2 reads_a) (read area ρ' m w a') refl
+      where
+        by : (l : ℕ) (c : Code)
+            → next e ρ ≡ some l
+            → get_elem? G.blocks l ≡ some c
+            → (found : (c' : Code) × (get_elem? G'.blocks l ≡ some c') × Carries n₀ plan₀ l c c')
+              (a : Addr)
+            → plan₀ l ≡ some (w, a, d)
+            → Headed w a d c
+            → read area ρ m w a ≡ read area ρ' m w a'
+            → (o : Option ℕ) → read area ρ' m w a' ≡ o
+            → From G G' At ([], e) ([ plain (Inst.Load w d a') ], e) area ρ ρ' m
+        by l c p q found a planned hd same_r none r =
+            go_left G G' At area ρ ρ' m e l c _ p q
+              (rw hd.is (toward w hd.x a hd.post hd.e _ hd.pre hd.still ρ ρ' m (same_r ∙ r)))
+        by l c p q found a planned hd same_r (some v) r =
+            step_right G G' At area ρ ρ' m (Inst.Load w d a') ([], e) ([], e) (set d.id v)
+              (Load-set area ρ' m w d a' v r) refl
+              λ k.
+                let agree₁ : Agree ρ (update ρ' d.id v) = λ x low.
+                  agree x low ∙ sym (update_other ρ' d.id v x λ e₁. let high = hd.high in omega) in
+                go_both G G' At area ρ (update ρ' d.id v) m e e l l c found.0 p q
+                  (sym (
+                      same_next area ρ (update ρ' d.id v) e
+                        (same_Reads area ρ (update ρ' d.id v) (end_inputs e) agree₁ used))
+                    ∙ p)
+                  found.1 (refl, agree₁,
+                    λ w₂ a₂ d₂ planned₂ v₂ e₂.
+                      let one : (w, a, d) ≡ (w₂, a₂, d₂) =
+                        some-injective _ _ (sym planned ∙ planned₂) in
+                      let on_w : w ≡ w₂ = ap (λ (t : Width × Addr × Reg). t.0) one in
+                      let on_a : a ≡ a₂ = ap (λ (t : Width × Addr × Reg). t.1) one in
+                      let on_d : d ≡ d₂ = ap (λ (t : Width × Addr × Reg). t.2) one in
+                      let seen : read area ρ m w a ≡ some v₂ = rw (on_w, on_a) e₂ in
+                      let both : some v ≡ some v₂ = sym (same_r ∙ r) ∙ seen in
+                      rw (← on_d, update_same ρ' d.id v) (some-injective v v₂ both))
+
+    filled : (h : ℕ) (w : Width) (a : Addr) (d : Reg)
+        → plan₀ h ≡ some (w, a, d)
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → From G G' At ([], jump h) ([ plain (Inst.Load w d a) ], jump h) area ρ ρ' m
+    filled h w a d planned ρ ρ' m agree = loads (jump h) w a d ρ ρ' m tt tt agree λ l p. (a,
+        rw (← some-injective h l p) planned,
+        λ reads. same_read area ρ ρ' m w a (same_Reads area ρ ρ' (of_addr a []) agree reads))
+
+    -- both arms lose their loads from one address
+    forked : (t : Test) (y z : ℕ) (w : Width) (a : Addr) (d : Reg)
+        → plan₀ y ≡ some (w, a, d)
+        → plan₀ z ≡ some (w, a, d)
+        → Reads n₀ (end_inputs (branch t y z))
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → From G G' At ([], branch t y z) ([ plain (Inst.Load w d a) ], branch t y z) area ρ ρ' m
+    forked t y z w a d to_y to_z used ρ ρ' m agree =
+        loads (branch t y z) w a d ρ ρ' m tt used agree λ l p. (a,
+          by (test ρ t) l (some-injective _ l p),
+          λ reads. same_read area ρ ρ' m w a (same_Reads area ρ ρ' (of_addr a []) agree reads))
+      where
+        by : (q : Bool) (l : ℕ) → cond q y z ≡ l → plan₀ l ≡ some (w, a, d)
+        by true l p = rw (← p) to_y
+        by false l p = rw (← p) to_z
+
+    -- the arms lose their loads from two distances from one base, and the target picks the distance
+    -- first
+    chosen : (t : Test) (y z : ℕ) (w : Width) (a a₂ : Addr) (d r : Reg)
+        → plan₀ y ≡ some (w, a, d)
+        → plan₀ z ≡ some (w, a₂, d)
+        → a.index ≡ Index.None
+        → a₂.index ≡ Index.None
+        → a₂.base ≡ a.base
+        → n₀ ≤ r.id
+        → Reads n₀ (end_inputs (branch t y z))
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → From G G' At
+            ([], branch t y z)
+            ([ plain (
+                  Inst.Select t r (Operand.Imm (of_ℤ w64 a.disp)) (Operand.Imm (of_ℤ w64 a₂.disp))),
+                plain (Inst.Load w d (distant a.base r)) ],
+              branch t y z)
+            area ρ ρ' m
+    unfolding effect
+    chosen t y z w a a₂ d r to_y to_z plain_yes plain_no bases high used ρ ρ' m agree =
+        step_right G G' At area ρ ρ' m
+          (Inst.Select t r (Operand.Imm (of_ℤ w64 a.disp)) (Operand.Imm (of_ℤ w64 a₂.disp)))
+          ([], branch t y z) ([ plain (Inst.Load w d (distant a.base r)) ], branch t y z)
+          (set r.id v) refl refl
+          λ k.
+            loads (branch t y z) w (distant a.base r) d ρ (update ρ' r.id v) m tt used agree₁
+              λ l p. by (test ρ t) refl l (some-injective _ l p)
+      where
+        v : ℕ
+        v = cond (test ρ' t) (of_ℤ w64 a.disp) (of_ℤ w64 a₂.disp)
+
+        agree₁ : Agree ρ (update ρ' r.id v)
+        agree₁ = λ x low. agree x low ∙ sym (update_other ρ' r.id v x λ e₁. omega)
+
+        tested : test ρ' t ≡ test ρ t
+        tested =
+            let h = same_Reads area ρ ρ' (end_inputs (branch t y z)) agree used in
+            sym (same_test area ρ ρ' t h.0 h.1.0)
+
+        by : (q : Bool)
+            → test ρ t ≡ q
+            → (l : ℕ) → cond q y z ≡ l
+            → (a₀ : Addr) × (plan₀ l ≡ some (w, a₀, d))
+              × (Reads n₀ (of_addr a₀ [])
+                  → read area ρ m w a₀ ≡ read area (update ρ' r.id v) m w (distant a.base r))
+        by true e l p =
+            let held : update ρ' r.id v r.id ≡ of_ℤ w64 a.disp =
+              update_same ρ' r.id v ∙ rw (tested, e) refl in
+            (a, rw (← p) to_y,
+              λ reads.
+                rw
+                  (at_distance area ρ (update ρ' r.id v) a r
+                    (same_Reads area ρ (update ρ' r.id v) (of_addr a []) agree₁ reads).0 plain_yes
+                    held)
+                  refl)
+        by false e l p =
+            let held : update ρ' r.id v r.id ≡ of_ℤ w64 a₂.disp =
+              update_same ρ' r.id v ∙ rw (tested, e) refl in
+            (a₂, rw (← p) to_z,
+              λ reads.
+                rw (← bases,
+                    at_distance area ρ (update ρ' r.id v) a₂ r
+                      (same_Reads area ρ (update ρ' r.id v) (of_addr a₂ []) agree₁ reads).0 plain_no
+                      held)
+                  refl)
+
+    run : (b : ℕ) (c c' : Code)
+        → Carries n₀ plan₀ b c c'
+        → All (Low n₀) c.0 × Reads n₀ (end_inputs c.1)
+        → (ρ ρ' : Regs) (m : Mem) → At b b area ρ ρ' m
+        → From G G' At c c' area ρ ρ' m
+    run b _ _ (stays xs e none_here clear) low ρ ρ' m at = lines e low.1 clear xs low.0 ρ ρ' m at.1
+    run b _ _ (head pre post e w x a d planned high still clear) low ρ ρ' m at =
+        before w a d (plain (Inst.Load w x a) ∷ post, e)
+          (plain (Inst.Move x (Operand.Reg d)) ∷ post, e) high pre (All-first (Low n₀) pre _ low.0)
+          still ρ ρ' m at.1 (at.2 w a d planned)
+          λ ρ₁ ρ₁' m₁ h₁ held₁.
+            taken w x a d post e low.1 clear (all_left (Low n₀) pre _ low.0).1 ρ₁ ρ₁' m₁ h₁ held₁
+    run b _ _ (fill h w a d none_here planned) low ρ ρ' m at = filled h w a d planned ρ ρ' m at.1
+    run b _ _ (fork xs t y z w a d none_here to_y to_z) low ρ ρ' m at =
+        along (branch t y z) (branch t y z) [ plain (Inst.Load w d a) ] xs low.0 ρ ρ' m at.1
+          (forked t y z w a d to_y to_z low.1)
+    run b _ _ (choice xs t y z w a a₂ d r none_here to_y to_z plain_yes plain_no bases high) low ρ
+          ρ' m at =
+        along (branch t y z) (branch t y z) _ xs low.0 ρ ρ' m at.1
+          (chosen t y z w a a₂ d r to_y to_z plain_yes plain_no bases high low.1)
+
+  pub carried_refines : meaning G ⊑ meaning G'
+  carried_refines = Simulates-refines G G' At record {
+    area = H.area;
+    entry = λ base ws m z words bytes. now z (
+        ends base (jump 0) _ _ m tt (λ l s. rw s H.first)
+          λ r low. ap (λ ps. assign (λ q. z q % 2 ^ 64) ps ws r) (sym H.params));
+    blocks = λ b b' c c' p p'. record {
+      run = λ area ρ ρ' m at.
+          let found = H.blocks b c p in
+          let is : found.0 ≡ c' = some-injective _ c' (sym found.1 ∙ rw (← at.0) p') in
+          subst (λ d. From G G' At c d area ρ ρ' m) is
+            (run area b c found.0 found.2 (H.low b c p) ρ ρ' m (refl, at.1, at.2));
+    };
+  }

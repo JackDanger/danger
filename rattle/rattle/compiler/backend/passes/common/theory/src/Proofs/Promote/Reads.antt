@@ -1,0 +1,108 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An expression depends only on the locals that it reads.
+
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, evaluate, part_too_deep, read, read_callee, read_generic, read_known,
+    read_pointee, with_field, with_place
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Operand, Place, Rvalue, address_of, align_from, binary, bit_cast, cast,
+    choose_bits, construct, deref, element_of, extract, field_of, from_table, function,
+    function_pointer, further, indirect_c, intrinsic, is_same, known, load, method, mul_add,
+    operand, rounding_cast, saturating_cast, size_from, table_part, truncating_cast, unaligned,
+    unary, variant_at, variant_of
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer
+from RattleMirOptimizer.Promote.Reads use
+    callee_operands, operands_of, place_operands, table_operands
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use fun_ext, refl, ◌≡◌
+
+mod _ (context : Context) (new old : Locals) where
+  abbrev pub ReadAlike : List Operand → Type 0
+  ReadAlike = All λ source. read context new source ≡ read context old source
+
+  pub both_alike : (a b : List Operand) → ReadAlike (a ++ b) → ReadAlike a × ReadAlike b
+  both_alike [] _ same = (tt, same)
+  both_alike (_ ∷ a) b same = let it = both_alike a b same.1 in ((same.0, it.0), it.1)
+
+  pub all_alike : (sources : List Operand)
+      → ReadAlike sources
+      → traverse (read context new) sources ≡ traverse (read context old) sources
+  all_alike [] _ = refl
+  all_alike (_ ∷ rest) same = rw (all_alike rest same.1, same.0)
+
+  pub place_alike : (place : Place) (next : Pointer → Concrete → Option Action)
+      → ReadAlike (place_operands place)
+      → with_place context new place next ≡ with_place context old place next
+  place_alike (deref _ _) _ same = rw same.0
+  place_alike (field_of place variant index) next same =
+      place_alike place (with_field context old variant index next) same
+  place_alike (unaligned place) next same = place_alike place next same
+  place_alike (element_of place _) _ same =
+      let inner = λ (next : Pointer → Concrete → Option Action). place_alike place next same.1 in
+      simp (same.0, inner)
+  place_alike (further place _) _ same =
+      let inner = λ (next : Pointer → Concrete → Option Action). place_alike place next same.1 in
+      simp (same.0, inner)
+
+  pub table_alike : (table : GenericArg)
+      → ReadAlike (table_operands table)
+      → (read_generic context new table ≡ read_generic context old table)
+        × (part_too_deep context new table ≡ part_too_deep context old table)
+  table_alike (known _) _ = (refl, refl)
+  table_alike (from_table _) same = (rw same.0, refl)
+  table_alike (table_part _ _) same = (rw same.0, rw same.0)
+
+  known_alike : read_known context new ≡ read_known context old
+  known_alike = fun_ext (elim [ known _ ↦ refl | _ ↦ refl ])
+
+  pub callee_alike : (callee : FunctionRef)
+      → ReadAlike (callee_operands callee)
+      → (read_callee context new callee ≡ read_callee context old callee)
+        × (callee_too_deep context new callee ≡ callee_too_deep context old callee)
+  callee_alike (function _ _) _ = (rw known_alike, refl)
+  callee_alike (method table _ _ _) same =
+      let (reads, depth) = table_alike table same in (rw (known_alike, reads), rw (depth, reads))
+  callee_alike _ same = (rw same.0, refl)
+
+  pointee_alike : (callee : FunctionRef)
+      → ReadAlike (callee_operands callee)
+      → read_pointee context new callee ≡ read_pointee context old callee
+  pointee_alike (indirect_c _) _ = refl
+  pointee_alike callee same = (callee_alike callee same).0
+
+  pub rvalue_alike : (rvalue : Rvalue)
+      → ReadAlike (operands_of rvalue)
+      → evaluate context new rvalue ≡ evaluate context old rvalue
+  rvalue_alike (operand _) same = rw same.0
+  rvalue_alike (unary _ _ _) same = rw same.0
+  rvalue_alike (binary _ _ _ _) same = simp (same.0, same.1.0)
+  rvalue_alike (mul_add _ _ _ _ _) same = simp (same.0, same.1.0, same.1.1.0)
+  rvalue_alike (cast _ _ _) same = rw same.0
+  rvalue_alike (truncating_cast _ _ _) same = rw same.0
+  rvalue_alike (saturating_cast _ _ _) same = rw same.0
+  rvalue_alike (bit_cast _ _ _) same = rw same.0
+  rvalue_alike (rounding_cast _ _ _ _) same = rw same.0
+  rvalue_alike (choose_bits _ _) same = rw same.0
+  rvalue_alike (construct _ _ sources) same = rw (all_alike sources same)
+  rvalue_alike (extract _ _ _) same = rw same.0
+  rvalue_alike (variant_of _) same = rw same.0
+  rvalue_alike (load place) same = place_alike place _ same
+  rvalue_alike (address_of place) same = place_alike place _ same
+  rvalue_alike (variant_at place) same = place_alike place _ same
+  rvalue_alike (size_from table) same = rw ((table_alike table same).0, (table_alike table same).1)
+  rvalue_alike (align_from table) same = rw ((table_alike table same).0, (table_alike table same).1)
+  rvalue_alike (is_same a b) same =
+      let (left, right) = both_alike (table_operands a) (table_operands b) same in
+      simp ((table_alike a left).0, (table_alike a left).1, (table_alike b right).0,
+        (table_alike b right).1)
+  rvalue_alike (function_pointer callee) same =
+      rw ((callee_alike callee same).1, pointee_alike callee same)
+  rvalue_alike (intrinsic _ sources) same = rw (all_alike sources same)
+  rvalue_alike _ _ = refl

@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions on `Terms` ensure.
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_EVALUATION_DEPTH
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.mir.types use ty-Term as Term-variants, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Terms.Ids use AreBelow
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    Graph, closed, has_record, is_type, is_value, meant, nothing, scalars, value_in
+from Rattle.specializer.specs.Internal.Terms.Table use
+    IsBounded, IsOutput, IsSpan, IsTable, graph_of, head_of, no_index, output_values, value_of
+pub from Rattle.specializer.specs.Internal.Terms.Table use HasKind
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.specs.Types.TermsFieldsShapes use Shapes
+from Rattle.specializer.specs.Types.TermsOutput use Output
+from Rattle.specializer.types use
+    table-Span as Span, terms-Kind as Kind, terms-Node as Node, terms-effort-Meter as Meter,
+    terms-fields-Shape as Shape
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, Declarations, concrete_type
+from RattleSpecializer.Meaning use is_simple
+from RattleTables.Table use IsIn
+from native.List use drop, get_elem?, get_elem? as slice_get, length, set
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some, some as Some
+from std.Path use ◌≡◌
+
+pub record IsBefore {A : Type 0} (old new : List A) : Type 0 where
+  pub more : List A
+  pub is : new ≡ old ++ more
+
+pub record Lasts (old new : Node) : Type 0 where
+  pub kind : new.kind ≡ old.kind
+  pub payload : new.payload ≡ old.payload
+  pub arguments : new.arguments ≡ old.arguments
+  pub is_open : new.is_open ≡ old.is_open
+  pub hash : new.hash ≡ old.hash
+  pub depth : new.depth ≡ old.depth
+
+abbrev pub KeepsRecord : (old new : Node) → Type 0
+KeepsRecord old new = has_record old.kind ≡ true → new.memo ≡ old.memo
+
+-- A type keeps its shape.
+pub record ShapesLast (old new : Shapes) : Type 0 where
+  pub entries : (number : ℕ) (shape : Shape)
+      → get_elem? old.all number ≡ some shape
+      → (later : Shape) × (get_elem? new.all number ≡ some later)
+        × (later.owner ≡ shape.owner)
+        × (later.bound.height ≡ shape.bound.height)
+  pub numbers : (term number : ℕ)
+      → get_elem? old.numbers term ≡ some (Some number)
+      → get_elem? new.numbers term ≡ some (Some number)
+
+pub record Grows (old new : Terms) : Type 0 where
+  pub graph : IsBefore (graph_of old) (graph_of new)
+  pub arguments : IsBefore old.arguments new.arguments
+  pub items : IsBefore old.items new.items
+  pub variants : IsBefore old.variants new.variants
+  pub shapes : ShapesLast old.shapes new.shapes
+  pub nodes : (term : ℕ) (node : Node)
+      → get_elem? old.nodes term ≡ some node
+      → (later : Node) × (get_elem? new.nodes term ≡ some later)
+        × Lasts node later
+        × KeepsRecord node later
+  -- A new term has no record yet.
+  pub new_nodes : (term : ℕ) (node : Node)
+      → get_elem? new.nodes term ≡ some node
+      → has_record node.kind ≡ true
+      → (term < length old.nodes) ⊎ (node.memo ≡ no_index)
+
+pub record Steps (old new : Terms) (P : Declarations → Type 0) : Type 0 where
+  pub at : (declarations : Declarations)
+      → IsTable declarations old
+      → IsTable declarations new × Grows old new × P declarations
+
+pub record StepsWhen (Premise : Type 0) (old new : Terms) (P : Declarations → Type 0) : Type 0 where
+  pub at : (declarations : Declarations)
+      → IsTable declarations old
+      → Premise
+      → IsTable declarations new × Grows old new × P declarations
+
+-- In the environment of a term of the table.
+abbrev pub StepsIn : (stamp : ℕ) (old new : Terms) → (Declarations → Type 0) → Type 0
+StepsIn stamp old = StepsWhen (stamp < length old.nodes) old
+
+abbrev pub HasValue : Terms → (term : ℕ) → Type 0
+HasValue terms term = is_some (value_of terms term) ≡ true
+
+-- Some declarations suit it.
+abbrev pub HasTable : Terms → Type 0
+HasTable terms = (declarations : Declarations) × IsTable declarations terms
+
+-- An evaluation that is here began deep enough to stay within the limit.
+pub record IsDeep (terms : Terms) (depth : ℕ) : Type 0 where
+  pub declarations : Declarations
+  pub table : IsTable declarations terms
+  pub reaches : MAX_EVALUATION_DEPTH ≤ depth + declarations.limits.max_type_depth
+
+abbrev pub CanWrite : Terms → (term : ℕ) → Type 0
+CanWrite terms term =
+    (declarations : Declarations) × IsTable declarations terms × HasValue terms term
+
+abbrev pub CanWriteSpan : Terms → Span → Type 0
+CanWriteSpan terms span =
+    IsSpan span terms.arguments
+    × ((position term : ℕ)
+        → (span.start ≤ position) × (position < span.start + span.len)
+        → slice_get terms.arguments position ≡ Some term
+        → CanWrite terms term)
+
+-- What is being read and what is being written stay as they are.
+pub record Leaves (old new : Terms) : Type 0 where
+  pub own : new.own ≡ old.own
+  pub output : new.output ≡ old.output
+
+abbrev pub IfFound : (term : ℕ) → Type 0 → Type 0
+IfFound term P = ¬ (term ≡ no_index) → P
+
+pub record IsNode (terms : Terms) (term : ℕ) (kind : Kind) (payload : ℕ) (arguments : List ℕ)
+    : Type 0 where
+  pub node : Node
+  pub is_there : get_elem? terms.nodes term ≡ some node
+  pub has_kind : node.kind ≡ kind
+  pub has_payload : node.payload ≡ payload
+  pub has_arguments : (head_of terms node).arguments ≡ arguments
+
+-- How deeply parts have to be allowed to nest, for what was evaluated at `depth`.
+abbrev pub Covers : Meter → (depth nesting : ℕ) → Type 0
+Covers meter depth nesting =
+    (depth ≡ 0 → 128 ≤ nesting) × (0 < depth → meter.deepest < depth + nesting)
+
+abbrev pub Deepens : (old new : Meter) → Type 0
+Deepens old new = (old.deepest ≤ new.deepest) × (new.deepest ≤ max old.deepest 127)
+
+-- The count of steps starts again at depth 0.
+abbrev pub Counts : (depth : ℕ) (old new : Meter) → Type 0
+Counts depth old new = (0 < depth → old.steps ≤ new.steps) × (new.steps ≤ max old.steps (2 ^ 14))
+
+abbrev pub IsOwnType : (own : List ℕ) → Ty → (term : ℕ) → Type 0
+IsOwnType own (Ty.Term index) term = get_elem? own index ≡ some term
+IsOwnType _ ty term = get_elem? scalars term ≡ some (ty_of ty)
+
+-- MIR may name a term that the item doesn't have.
+abbrev pub IsPicked : (own : List ℕ) (index term : ℕ) → Type 0
+IsPicked own index term =
+    (get_elem? own index ≡ some term) ⊎ ((length own ≤ index) × (term ≡ nothing))
+
+abbrev pub IsPickedType : (own : List ℕ) → Ty → (term : ℕ) → Type 0
+IsPickedType own (Ty.Term index) term = IsPicked own index term
+IsPickedType _ ty term = get_elem? scalars term ≡ some (ty_of ty)
+
+-- It means something, and has a layout if it is a type.
+pub record IsUsable (declarations : Declarations) (graph : Graph) (term : ℕ) : Type 0 where
+  pub means : is_some (meant closed graph term) ≡ true
+  pub as_type :
+      HasKind graph term (λ kind. is_type kind ≡ true)
+      → (ty : Concrete) × (value_in closed graph term ≡ some ty)
+        × (is_some (layout_of declarations ty) ≡ true)
+
+abbrev pub IsBoundedType : Graph → Shapes → (term : ℕ) → Type 0
+IsBoundedType graph shapes term =
+    HasKind graph term (λ kind. is_type kind ≡ true) → IsBounded graph shapes term
+
+abbrev pub CanUse : Declarations → Terms → (term : ℕ) → Type 0
+CanUse declarations terms term =
+    IsUsable declarations (graph_of terms) term × IsBoundedType (graph_of terms) terms.shapes term
+
+pub record IsWrittenType (declarations : Declarations) (graph : Graph) (output : Output) (term : ℕ)
+    (ty : Mir.Ty) : Type 0 where
+  pub value : Concrete
+  pub has_value : value_in closed graph term ≡ some value
+  pub is_there :
+      concrete_type declarations.target (output_values declarations output) ty ≡ some value
+  pub is_simple : is_simple ty ≡ true
+
+abbrev pub IsLookedUp : Terms → (term : ℕ) → Node → Type 0
+IsLookedUp terms term node = term < length terms.nodes → get_elem? terms.nodes term ≡ some node
+
+pub record SetsRecord (old new : Terms) (term number : ℕ) : Type 0 where
+  pub node : Node
+  pub was : get_elem? old.nodes term ≡ some node
+  pub nodes : new.nodes ≡ set old.nodes term (record node { memo = number })
+  pub same : (new.arguments ≡ old.arguments) × (new.items ≡ old.items) × (new.shapes ≡ old.shapes)
+  pub table : (declarations : Declarations)
+      → has_record node.kind ≡ true
+      → IsTable declarations old
+      → IsTable declarations new
+  pub graph : graph_of new ≡ graph_of old
+
+-- What was written stays where it is.
+pub record Writes (old new : Terms) : Type 0 where
+  pub output : IsBefore old.output.terms new.output.terms
+  pub nodes : new.nodes ≡ old.nodes
+  pub arguments : new.arguments ≡ old.arguments
+  pub items : new.items ≡ old.items
+  pub shapes : new.shapes ≡ old.shapes
+  pub own : new.own ≡ old.own
+  pub pending : new.pending ≡ old.pending
+
+-- Only the output has changed.
+pub record OnlyOutput (old new : Terms) : Type 0 where
+  pub is : new ≡ record old { output = new.output }
+
+pub record Clears (old new : Output) : Type 0 where
+  pub is_empty : new.terms ≡ []
+  pub each : (term index : ℕ)
+      → get_elem? new.indices term ≡ some index
+      → (index ≡ no_index) ⊎ ((get_elem? old.indices term ≡ some index) × ¬ (IsIn term old.written))
+
+pub record Notes (old new : Output) (term index : ℕ) : Type 0 where
+  pub terms : new.terms ≡ old.terms
+  pub written : new.written ≡ old.written ++ [ term ]
+  pub each : (other found : ℕ)
+      → get_elem? new.indices other ≡ some found
+      → (found ≡ no_index)
+        ⊎ (((other ≡ term) × (found ≡ index)) ⊎ (get_elem? old.indices other ≡ some found))
+
+abbrev pub applied_term : Kind → (id : ℕ) (arguments : List ℕ) → Term
+applied_term Kind.Named = Term-variants.Named
+applied_term _ = Term-variants.Impl
+
+abbrev pub HasOutput : Declarations → Terms → Type 0
+HasOutput declarations terms = IsOutput declarations (graph_of terms) terms.output
+
+-- What writing a term ensures, if the output was right and the term has a value.
+abbrev pub WritesAs : (old new : Terms) (term : ℕ) → (Declarations → Type 0) → Type 0
+WritesAs old new term P = Steps old new λ declarations.
+    HasOutput declarations old → HasValue old term → HasOutput declarations new × P declarations
+
+abbrev pub KeepsOutput : (old new : Terms) → Type 0
+KeepsOutput old new =
+    Steps old new λ declarations. HasOutput declarations old → HasOutput declarations new
+
+abbrev pub IsCountedIfValue : Kind → Type 0
+IsCountedIfValue kind = is_value kind ≡ true → (kind ≡ Kind.Array) ⊎ (kind ≡ Kind.Simd)
+
+-- No table gets shorter.
+abbrev pub HasMore : (old new : Terms) → Type 0
+HasMore old new =
+    (length old.nodes ≤ length new.nodes)
+    × (length old.arguments ≤ length new.arguments)
+    × (length old.items ≤ length new.items)
+    × (length old.variants ≤ length new.variants)
+    × (length old.shapes.all ≤ length new.shapes.all)
+    × (length old.shapes.numbers ≤ length new.shapes.numbers)
+
+abbrev pub IsTermIfFound : Terms → (term : ℕ) → Type 0
+IsTermIfFound terms term = IfFound term (term < length terms.nodes)
+
+abbrev pub AreTermsFrom : Terms → (start : ℕ) → Type 0
+AreTermsFrom terms start = AreBelow (drop start terms.pending) (length terms.nodes)
+
+abbrev pub arity : Kind → ℕ
+arity Kind.MaybeUninit = 1
+arity Kind.Array = 2
+arity Kind.Simd = 2
+arity _ = 0

@@ -1,0 +1,430 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is still known once storage is allocated or freed.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Machine.Spares use owned_differs, spare_stays
+from Rattle.o3_rules.specs.Lemmas.Machine.Storage use
+    AreFree, HasAllocated, HasChanged, HasFreed, KeepsBytes
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use keeps_held, still_lent
+from Rattle.o3_rules.specs.Lemmas.Reading.Scopes use
+    AreOld, ClosesIf, left_slot, still_result, which_slot
+from Rattle.o3_rules.specs.Lemmas.Writing use still_at_home, still_stands
+from Rattle.o3_tracking.specs.Activation use IsInFrame, setting, the_start
+from Rattle.o3_tracking.specs.Homes use spot_of
+from Rattle.o3_tracking.specs.Known use
+    IsKept, IsSettled, IsTaken, Known, Mirrors, Opens, Run, Scope, Shows, is_spot_of, lending,
+    room_of, this
+from Rattle.o3_tracking.specs.Reading.Storage use closed, opened
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden, Loans
+from Rattle.o3_tracking.specs.Statements use Gives, Left, reader_of
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Denotation use Flow, exiting, normally, returning
+from RattleFunction.Agreement use block_is, has_byte, is_visible
+from RattleFunction.Frames use storage_frame
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Slots, byte_is_in_range, with_slot
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Value use BlockId, Value, uninit
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Block, new_block, stack
+from RattleTables.Proofs.View use same_view
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, false≢true, true
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev AreAlike : (known other : Known) → Type 0
+AreAlike known other =
+    (other.locals ≡ known.locals)
+    × (other.images ≡ known.images)
+    × (other.loans ≡ known.loans)
+    × (other.lent_at ≡ known.lent_at)
+
+pub shows_after_change :
+    (it : Run) (known other : Known) (now later : MirState) (thread : Thread) (slots : Slots)
+    → HasChanged (this it) now later thread slots
+    → AreAlike known other
+    → (regs : Regs) (bytes : Bytes) → Shows it known now regs bytes
+    → Shows it other later regs bytes
+shows_after_change it known _ now later _ _ changed (locals, images, loans, lent_at) regs bytes
+      (agrees, has) =
+    (changed.agrees bytes agrees,
+      record {
+        values = λ local value found. rw images (
+            still_at_home it now later regs bytes _ _ _ changed.memory
+              (rw changed.tables (same_view now.tables.view))
+              (has.values local value (rw (← locals) found)));
+        pins = has.pins;
+        keeps = has.keeps;
+        lent = λ loan listed.
+            let old = has.lent loan (rw (← loans) listed) in
+            record {
+              points = λ value register own found is_it.
+                  rw lent_at (old.points value register own (rw (← locals) found) is_it);
+              has_image = λ i inside.
+                  rw (images, lent_at)
+                    (still_stands it now later changed.memory
+                      (rw changed.tables (same_view now.tables.view)) _ _ (old.has_image i inside));
+            };
+      })
+
+-- The inner scope has ceded no more than this part.
+abbrev pub CedesOnly : Run → (outer inner : Scope) → Range → Type 0
+CedesOnly it outer inner part =
+    (address : ℕ)
+    → IsKept it outer address
+    → IsKept it inner address
+      ⊎ (((0 < part.start) × (part.start < 2 ^ 63)) × (in_range part address ≡ true))
+
+abbrev pub OwnsMore : (outer inner : Scope) → Type 0
+OwnsMore outer inner =
+    (local : Local) → is_some (outer.owned local) ≡ true → is_some (inner.owned local) ≡ true
+
+-- What lets the loans outlast a block.
+abbrev pub Lasting : Run → Range → Loans → (now later : MirState) → Type 0
+Lasting it part loans now later =
+    (AreHidden loans ⊎ KeepsBytes now later) × AreFree (this it) later part
+
+settled_after_freeing :
+    (it : Run) (part : Range) (outer inner : Scope) (first known : Known)
+    (start now later : MirState) (id : BlockId) (thread : Thread) (loans : Loans)
+    → OwnsMore outer inner
+    → CedesOnly it outer inner part
+    → IsSettled it outer first start
+    → IsSettled it (lending inner loans) known now
+    → HasFreed (this it) known.slots now id thread later
+    → later.frames ≡ start.frames
+    → AreOld first known id
+    → Lasting it part loans now later
+    → IsSettled it (lending outer loans) (closed known id first.frames) later
+settled_after_freeing it _ _ inner first known _ now later id _ _ spared cedes before settled freed
+      frames are_old (hidden, free) =
+    let changed = freed.changed in
+    let stays = freed.stays in
+    record {
+      is_placed = settled.is_placed;
+      is_laid_out = changed.is_laid_out;
+      are_in_frame = λ other part found.
+          settled.are_in_frame other part (left_slot known.slots id other part found).0;
+      has_frames = frames ∙ before.has_frames;
+      has_call = (before.has_call.0, rw frames before.has_call.1);
+      has_depth = before.has_depth;
+      homes_are_taken = before.homes_are_taken;
+      spots_are_taken = before.spots_are_taken;
+      spots_are_hidden = λ local address is_spot. elim [
+        | inl kept ↦ elim (cedes address kept) [
+          | inl still ↦ stays address (settled.spots_are_hidden local address is_spot (inl still))
+          | inr (real, inside) ↦ free real address inside
+        ]
+        | inr shown ↦ stays address (settled.spots_are_hidden local address is_spot (inr shown))
+      ];
+      slots_are_taken = λ other part found.
+          let left = left_slot known.slots id other part found in
+          let (old, was, same) = are_old other part left.1 left.0 in
+          rw same (before.slots_are_taken other old was);
+      slots_are_apart = λ other part address found.
+          settled.slots_are_apart other part address (left_slot known.slots id other part found).0;
+      result_is_own = λ address is_result.
+          let own = settled.result_is_own address is_result in
+          record {
+            is_hidden = stays address own.is_hidden;
+            is_seen = own.is_seen;
+            is_ours = own.is_ours;
+          };
+      values = λ local value found.
+          let old = settled.values local value found in
+          record {
+            ty = old.ty;
+            exists = old.exists;
+            is_typed = old.is_typed;
+            has_image = old.has_image;
+          };
+      spares = λ local pointer is_it.
+          let was = before.spares local pointer is_it in
+          let old = settled.spares local pointer is_it in
+          let kept =
+            spare_stays old inner (closed known id first.frames) later changed.memory
+              (λ _ is_owned. (is_owned, refl, refl)) (λ own. own)
+              (λ other part _ found. (left_slot known.slots id other part found).0) (λ _ _. refl)
+              λ listed. (listed, refl) in
+          record {
+            is_owned = was.is_owned;
+            is_unset = kept.is_unset;
+            mirrors = λ is_open. kept.mirrors (spared pointer is_open);
+          };
+      has_table = λ register planned. rw changed.tables (settled.has_table register planned);
+      given_is_laid_out = before.given_is_laid_out;
+      has_loans = settled.has_loans;
+      lent = λ loan listed.
+          let old =
+            still_lent it known now later
+              (elim hidden [
+                | inl none_seen ↦ inl (rw settled.has_loans none_seen)
+                | inr keeps ↦ keeps_held it known now later changed.holds_more keeps
+              ])
+              (λ address _. stays address) settled.lent loan listed in
+          record { is_open = old.is_open; is_word = old.is_word; lies = old.lies };
+    }
+
+still_gives :
+    (it : Run) (now later : MirState) (thread : Thread) (slots : Slots) (code : Code)
+    (value : Value)
+    → HasChanged (this it) now later thread slots
+    → (regs : Regs) (bytes : Bytes) → Gives it now code value regs bytes
+    → Gives it later code value regs bytes
+still_gives it now later _ _ _ value changed regs bytes gives = record {
+  agrees = changed.agrees bytes gives.agrees;
+  keeps = gives.keeps;
+  operands = gives.operands;
+  returns = gives.returns;
+  count = gives.count;
+  is_result = still_result (this it) changed bytes _ _ value it.result_passing gives.is_result;
+}
+
+still_left :
+    (it : Run) (flow : Flow) (known other : Known) (now later : MirState) (thread : Thread)
+    (slots : Slots) (code : Code)
+    → HasChanged (this it) now later thread slots
+    → AreAlike known other
+    → (regs : Regs) (bytes : Bytes) → Left it flow known now code regs bytes
+    → Left it flow other later code regs bytes
+still_left it (normally _) known other now later thread slots _ changed same =
+    shows_after_change it known other now later thread slots changed same
+still_left it (exiting _ _) known other now later thread slots _ changed same =
+    shows_after_change it known other now later thread slots changed same
+still_left it (returning value) _ _ now later thread slots code changed _ =
+    λ regs bytes gives is_typed.
+      still_gives it now later thread slots code value changed regs bytes (gives is_typed)
+
+pub closes : (it : Run) (part : Range) (outer inner : Scope)
+    → OwnsMore outer inner
+    → CedesOnly it outer inner part
+    → ClosesIf (reader_of it) (Lasting it part) outer inner
+closes it part outer inner spared cedes = record {
+  settled = λ first known start now later id thread loans _ _.
+      settled_after_freeing it part outer inner first known start now later id thread loans spared
+        cedes;
+  left = λ known now later _ thread _ flow code freed.
+      still_left it flow known _ now later thread _ code freed.changed (refl, refl, refl, refl);
+}
+
+-- A block that is there isn't the new one.
+pub is_other : (it : Run) (now : MirState) (id other : BlockId)
+    → get_elem? now.memory id ≡ none
+    → block_is (is_visible (setting it.call)) now.memory other ≡ true
+    → eqb other id ≡ false
+is_other _ _ id other fresh visible =
+    by_test (eqb other id)
+      (λ test.
+        let same : other ≡ id = grind_qf only test in
+        absurd (false≢true (rw (same, fresh) at visible)))
+      λ differs. differs
+
+pub is_older : (it : Run) (known : Known) (now : MirState) (id other : BlockId) (new block : Block)
+    → get_elem? now.memory id ≡ none
+    → block_is (is_visible (setting it.call)) now.memory other ≡ true
+    → with_slot known.slots id (some new) other ≡ some block
+    → known.slots other ≡ some block
+is_older _ known _ id other new block fresh visible found =
+    elim (which_slot known.slots id other new block found) [
+      | inl (same, _) ↦ absurd (false≢true (rw (same, fresh) at visible))
+      | inr (old, _) ↦ old
+    ]
+
+pub in_frame_is_below : (it : Run) (part : Range) (address : ℕ)
+    → IsInFrame (this it) part
+    → in_range part address ≡ true
+    → part.start < 2 ^ 63
+    → ¬ ((the_start it.call).top ≤ address)
+in_frame_is_below it _ _ in_frame inside real above =
+    let placed = it.call.is_placed.is_inside in
+    let below = it.call.is_below in
+    elim in_frame [
+      | inl (_, lies) ↦ grind_qf only (lies, inside, real, above, placed, below)
+      | inr lies ↦ grind_qf only (lies, inside, real, above, below)
+    ]
+
+mod _ (it : Run) (scope inner : Scope) (pointer : Local) (ty : Ty) (size align address : ℕ)
+    (opens : Opens it scope inner pointer ty (range address size)) (known : Known)
+    (now later : MirState) (id : BlockId) where
+  abbrev block : Block
+  block = new_block stack (range address size) λ _. uninit
+
+  misses_spot : (local : Local) (at : ℕ) (found : Option ℕ)
+      → spot_of (it.plan.home local) ≡ found
+      → IsSettled it scope known now
+      → is_spot_of it local at ≡ true
+      → ¬ (has_byte at block ≡ true)
+  misses_spot _ _ none found _ is_spot _ = false≢true (rw found at is_spot)
+  misses_spot local at (some start) found settled is_spot has =
+      let inside = rw found at is_spot in
+      let within = byte_is_in_range block at has in
+      elim (settled.spots_are_taken local start found) [
+        | inl (_, low, high) ↦
+            let deep : 0 < scope.depth = grind_qf only (inside, low, high) in
+            grind_qf only (inside, within,
+              opens.is_new (range start (room_of it local)) (inl (low, high, deep)))
+        | inr (above, _) ↦
+            in_frame_is_below it (range address size) at opens.is_in_frame within
+              (grind_qf only has) (grind_qf only (above, inside))
+      ]
+
+  pub settled_after_allocating : (name : ℕ) (thread : Thread)
+      → IsSettled it scope known now
+      → HasAllocated (this it) known.slots now size address thread id later
+      → later.frames ≡ storage_frame size align ∷ now.frames
+      → IsSettled it
+          (record inner { owned = scope.owned })
+          (opened known pointer size align address name id)
+          later
+  settled_after_allocating _ _ settled allocated frames = record {
+    is_placed = settled.is_placed;
+    is_laid_out = allocated.changed.is_laid_out;
+    are_in_frame = λ other part found. elim (which_slot known.slots id other block part found) [
+      | inl (_, same) ↦
+          subst (λ (b : Block). IsInFrame (this it) b.addresses) same opens.is_in_frame
+      | inr (old, _) ↦ settled.are_in_frame other part old
+    ];
+    has_frames = frames ∙ ap (λ all. storage_frame size align ∷ all) settled.has_frames;
+    has_call = (suc settled.has_call.0, rw frames settled.has_call.1);
+    has_depth = opens.has_depth.1;
+    homes_are_taken = λ local offset is_home.
+        omega only (settled.homes_are_taken local offset is_home, opens.has_depth.0);
+    spots_are_taken = λ local start found.
+        omega only (settled.spots_are_taken local start found, opens.has_depth.0);
+    spots_are_hidden = λ local at is_spot kept.
+        let outside : has_byte at block ≡ false =
+          by_test (has_byte at block)
+            (λ has. absurd (misses_spot local at _ refl settled is_spot has)) λ lacks. lacks in
+        allocated.hidden at ∙ rw (settled.spots_are_hidden local at is_spot kept, outside) refl;
+    slots_are_taken = λ other part found. elim (which_slot known.slots id other block part found) [
+      | inl (_, same) ↦ subst (λ (b : Block). IsTaken it inner b.addresses) same opens.is_taken
+      | inr (old, _) ↦ opens.grows part.addresses (settled.slots_are_taken other part old)
+    ];
+    slots_are_apart = λ other part at found has.
+        elim (which_slot known.slots id other block part found) [
+          | inl (_, same) ↦
+              opens.is_apart at (byte_is_in_range block at (ap (has_byte at) same ∙ has))
+          | inr (old, _) ↦ settled.slots_are_apart other part at old has
+        ];
+    result_is_own = λ at is_result.
+        let own = settled.result_is_own at is_result in
+        let outside : has_byte at block ≡ false =
+          by_test (has_byte at block)
+            (λ has. absurd ((opens.is_apart at (byte_is_in_range block at has)).2 is_result))
+            λ lacks. lacks in
+        record {
+          is_hidden = allocated.hidden at ∙ rw (own.is_hidden, outside) refl;
+          is_seen = own.is_seen;
+          is_ours = own.is_ours;
+        };
+    values = λ local value found.
+        let old = settled.values local value found in
+        record {
+          ty = old.ty;
+          exists = old.exists;
+          is_typed = old.is_typed;
+          has_image = old.has_image;
+        };
+    spares = λ local own is_it.
+        spare_stays (settled.spares local own is_it) _ _ later allocated.changed.memory
+          (λ other is_owned.
+            (is_owned, refl, rw (owned_differs scope pointer other opens.was_free is_owned) refl))
+          (λ is_open. is_open)
+          (λ other part. is_older it known now id other block part allocated.is_fresh)
+          (λ other visible. rw (is_other it now id other allocated.is_fresh visible) refl)
+          λ listed. (listed, refl);
+    has_table =
+        λ register planned. rw allocated.changed.tables (settled.has_table register planned);
+    given_is_laid_out = opens.given_is_laid_out;
+    has_loans = settled.has_loans ∙ sym opens.same_loans;
+    lent = λ loan listed.
+        let old =
+          still_lent it known now later
+            (keeps_held it known now later allocated.changed.holds_more allocated.stay)
+            (λ at lies hidden.
+              let outside : has_byte at block ≡ false =
+                by_test (has_byte at block)
+                  (λ has. absurd (elim lies [
+                    | inl above ↦
+                        in_frame_is_below it (range address size) at opens.is_in_frame
+                          (byte_is_in_range block at has) (grind_qf only has) above
+                    | inr (lender, _, is_spot) ↦ misses_spot lender at _ refl settled is_spot has
+                  ]))
+                  λ lacks. lacks in
+              allocated.hidden at ∙ rw (hidden, outside) refl)
+            settled.lent loan listed in
+        record { is_open = old.is_open; is_word = old.is_word; lies = old.lies };
+  }
+
+-- The inner scope owns more.
+pub now_owns :
+    (it : Run) (inner : Scope) (owned : Local → Option Ty) (known : Known) (now : MirState)
+    → ((local : Local) → is_some (owned local) ≡ true → is_some (inner.owned local) ≡ true)
+    → ((spare pointer : Local)
+        → it.plan.mirrors spare ≡ some pointer
+        → is_some (inner.owned pointer) ≡ true
+        → (is_some (owned pointer) ≡ true) ⊎ Mirrors it known now pointer spare)
+    → IsSettled it (record inner { owned = owned }) known now
+    → IsSettled it inner known now
+now_owns it inner _ known now more mirrors settled = record {
+  is_placed = settled.is_placed;
+  is_laid_out = settled.is_laid_out;
+  are_in_frame = settled.are_in_frame;
+  has_frames = settled.has_frames;
+  has_call = settled.has_call;
+  has_depth = settled.has_depth;
+  homes_are_taken = settled.homes_are_taken;
+  spots_are_taken = settled.spots_are_taken;
+  spots_are_hidden = λ local at is_spot. elim [
+    | inl kept ↦
+        settled.spots_are_hidden local at is_spot
+          (inl λ pointer part cedes is_owned. kept pointer part cedes (more pointer is_owned))
+    | inr shown ↦ settled.spots_are_hidden local at is_spot (inr shown)
+  ];
+  slots_are_taken = settled.slots_are_taken;
+  slots_are_apart = settled.slots_are_apart;
+  result_is_own = settled.result_is_own;
+  values = settled.values;
+  spares = λ local pointer is_it.
+      let old = settled.spares local pointer is_it in
+      record {
+        is_owned = more local old.is_owned;
+        is_unset = old.is_unset;
+        mirrors = λ is_open. elim (mirrors local pointer is_it is_open) [
+          | inl was ↦ old.mirrors was
+          | inr new ↦ new
+        ];
+      };
+  has_table = settled.has_table;
+  given_is_laid_out = settled.given_is_laid_out;
+  has_loans = settled.has_loans;
+  lent = settled.lent;
+}
+
+pub cedes_nothing : (it : Run) {outer inner : Scope} {pointer : Local} {ty : Ty} {part : Range}
+    → Opens it outer inner pointer ty part
+    → CedesOnly it outer inner part
+cedes_nothing _ opens _ kept = inl λ other part cedes is_owned. elim (opens.owned other) [
+  | inl same ↦ kept other part cedes (rw same at is_owned)
+  | inr (same, _) ↦ absurd (cc only (rw same at cedes, opens.takes_no_spot))
+]
+
+pub still_owned : (it : Run) {outer inner : Scope} {pointer : Local} {ty : Ty} {part : Range}
+    → Opens it outer inner pointer ty part
+    → (local : Local) → is_some (outer.owned local) ≡ true
+    → is_some (inner.owned local) ≡ true
+still_owned _ opens local is_owned = elim (opens.owned local) [
+  | inl same ↦ rw same is_owned
+  | inr (_, is_it) ↦ rw is_it refl
+]

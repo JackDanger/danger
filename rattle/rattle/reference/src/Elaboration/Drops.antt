@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Dropping what is left of a place. Each piece has a flag that says whether it is full, so nothing
+-- here follows control flow.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Types use owning
+from RattleReference.Elaboration.Builder use
+    Build, Steps, all_items, compute, emit, entry_of, moves_near, to_body
+from RattleReference.Elaboration.Fields use
+    code_place, fields_at, has_trait, needs_unpacking, variant_count
+from RattleReference.Elaboration.Places use
+    Place, Use, deref_place, is_owned, is_owning, is_strict_prefix, route, same_place, type_at,
+    unpacking
+from RattleReference.Names.Items use Generic, Item, held_fuel, item
+from RattleReference.Names.Queries use declaration_of, has_written_drop, lang_bound
+from RattleReference.Prelude use
+    Bool, List, [], any, count_from, distinct, done, false, filter_map, flat_map, for_each, get,
+    map, modify, no_fuel, none, not, only_if, pure, skip, suc, take, try_filter, try_flat_map,
+    try_map, undecided, when, without, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌,
+    ◌∷◌
+from RattleReference.Types use
+    Head, Ty, fold, has_parameter, leaf, of_parameter, of_pointer, of_projection, of_reference,
+    reference_ty, shape
+
+abbrev pub needs_drop : Ty → Build Bool
+needs_drop (reference_ty _ _) = pure false
+needs_drop τ = do pure (not (← has_trait "copy" τ) && (← has_trait "drop" τ))
+
+-- It has no `drop` to run, so what is left of it is dropped field by field. The borrow checker sees
+-- to it that no linear field is left, as in the `Err(_)` arm for a `Result<Linear, Box<u8>>`.
+abbrev pub is_dropped_by_fields : Ty → Build Bool
+is_dropped_by_fields τ = do pure (not ((← has_trait "drop" τ) || has_written_drop (← all_items) τ))
+
+abbrev variants_unpacked : Place → List (Place × Use) → List ℕ
+variants_unpacked place = filter_map λ (used, how). elim how [
+  | unpacking variant ↦ only_if (same_place place used) variant
+  | _ ↦ none
+]
+
+-- Parts that are each either whole or empty, in the order that they are dropped.
+abbrev pub pieces : (fuel : ℕ) → Place → Build (List Place)
+pieces zero _ = no_fuel
+pieces (suc fuel) place = do
+  let τ = type_at place
+  moves ← moves_near place
+  let of_fields = λ (variant : ℕ). fields_at place variant >>= λ it. try_flat_map it (pieces fuel)
+  let pointee = pieces fuel (deref_place place)
+  let every_field = try_flat_map (count_from 0 (← variant_count τ)) of_fields
+  let whole_or_unpacked : Build (List Place) = do
+    pure (place ∷ (← try_flat_map (distinct ◌==◌ (variants_unpacked place moves)) of_fields))
+  let is_partly_moved = any (λ it. is_strict_prefix place it.0) moves
+  if is_owning τ then pointee
+      else if (← is_dropped_by_fields τ) then every_field
+      else if (← needs_unpacking τ) then whole_or_unpacked
+      else if is_partly_moved then every_field
+      else pure [ place ]
+
+abbrev pub droppable : List Place → Build (List Place)
+droppable places = try_filter places λ it. needs_drop (type_at it)
+
+-- Gives what it drops.
+abbrev pub emit_drops : List Place → Build (List Code.Place)
+emit_drops places = do
+  try_map (← droppable places) λ place. do
+    found ← code_place place
+    emit (Code.drop found (← entry_of (lang_bound (← all_items) "drop" [ type_at place ])))
+    pure found
+
+abbrev is_const_parameter : Item → Ty → Bool
+is_const_parameter owner (leaf (of_parameter number)) =
+    any (λ (it : Generic). it.is_const) (take 1 (skip number owner.generics.parameters))
+is_const_parameter _ _ = false
+
+-- The parameters and associated types that a type is made of.
+abbrev opaque_parts : Ty → List Ty
+opaque_parts τ = (fold step τ).1
+  where
+    step : Head → List (Ty × List Ty) → Ty × List Ty
+    step top below =
+        let whole = shape top (map (λ it. it.0) below) in
+        (whole,
+          elim top [
+            | of_parameter _ ↦ [ whole ]
+            | of_projection _ ↦ [ whole ]
+            | of_reference _ ↦ []
+            | of_pointer _ ↦ []
+            | _ ↦ flat_map (λ it. it.1) below
+          ])
+
+-- In the dialect each of those can be dropped. If one can't here, a bound is missing, and going on
+-- would skip a destructor.
+abbrev pub check_no_leak : Ty → Steps
+check_no_leak τ = when (has_parameter τ) do
+  items ← all_items
+  let owner = item items (← get).owner
+  when (owner.is_rust && (declaration_of items owner).is_rust && not (← has_trait "drop" τ)) do
+    let types = without (λ it. is_const_parameter owner it) (opaque_parts τ)
+    for_each types
+        λ it. do when (not (← has_trait "drop" it)) (undecided "a generic value has no drop")
+
+abbrev may_hold_drops : Ty → Build Bool
+may_hold_drops (reference_ty access τ) = pure (is_owning (reference_ty access τ))
+may_hold_drops τ = do pure (not (← has_trait "copy" τ))
+
+abbrev pub drop_place : Place → Steps
+drop_place place = do
+  when (← may_hold_drops (type_at place)) do
+    check_no_leak (type_at place)
+    dropped ← pieces (held_fuel (← all_items)) place >>= emit_drops
+    modify λ it. record it { output.flagged = dropped ++ it.output.flagged }
+
+-- A `match` may be the last use of a linear enum, so it sets the flags of that variant's fields.
+abbrev pub expose_fields : Place → Steps
+expose_fields place = do
+  items ← all_items
+  let in_written_drop = any (λ it. has_written_drop items (type_at it.0)) (route place)
+  when (is_owned place && not in_written_drop && (← is_dropped_by_fields (type_at place))) do
+    found ← code_place place
+    for_each (count_from 0 (← variant_count (type_at place))) λ variant.
+        let unpack = to_body [ Code.unpack found variant ] in
+        emit (Code.switch found (Code.arm [ variant ] unpack (Code.otherwise Code.skip)))
+
+-- Moving it after all clears them again.
+abbrev pub forget_fields : Place → Steps
+forget_fields place = do
+  when (not (← has_trait "drop" (type_at place))) do
+    for_each (← pieces (held_fuel (← all_items)) place >>= droppable) λ piece. do
+      compute (reference_ty owning (type_at piece)) (Code.borrow owning (← code_place piece))
+      done

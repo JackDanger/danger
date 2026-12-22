@@ -1,0 +1,226 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Keeps all the steps of a build in one logic, since another could change what a name means.
+//!
+//! A build declares its logic as a list of libraries with their hashes. Each step compares the folders that
+//! it is given with that list, holds antt to those bytes, and puts the list in the files that it writes. The list has to start with the
+//! libraries that this compiler was built with, which define MIR and what a verdict or a contract is stated
+//! with. The rest has proofs, or is the build's own. Their order counts, since a library sees those before it.
+//!
+//! A step adds the axioms that it accepts to its list, so a step that reads its files has to accept them too.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+#![total(derives)]
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+/// A string names a library, or the file that `LeftOut` is about.
+#[derive(Drop)]
+pub enum Error {
+    NotAsDeclared(String),
+    LeftOut(String),
+    NotAsBuilt(String),
+    GivenTwice(String),
+    TooFewLibraries,
+}
+
+/// What a file was made with, and this logic lacks.
+#[derive(Drop)]
+pub enum Lacks {
+    Library,
+    Axiom(String),
+}
+
+/// A list that the step's folders match, with a line for each library and then each axiom.
+#[derive(Drop)]
+pub struct KnownLogic {
+    list: Vec<u8>,
+}
+
+/// A library's files as they were hashed, for `antt::Project::hold_folder`.
+#[derive(Drop)]
+pub struct Files {
+    pub paths: String,
+    pub bytes: Vec<u8>,
+}
+
+impl KnownLogic {
+    /// `libraries` has each one's name and folder, and the result each one's files.
+    #[unconfined]
+    pub fn new(declared: &str, libraries: &[(&str, &str)]) -> Result<(Self, Vec<Files>), Error>
+        panics_only_if { AnttMayPanic }
+    {
+        let built = logic_hashes::HASHES.as_bytes();
+        let (mut lines, mut list, mut files) = (declared.lines(), Vec::new(), Vec::new());
+
+        for &(name, folder) in libraries {
+            if is_given_twice(libraries, name) {
+                return Err(Error::GivenTwice(String::from(name)));
+            }
+
+            let line = lines.next().unwrap_or("");
+            files.push(read_line(name, folder, line)?);
+            list.extend_from_slice(line.as_bytes());
+            list.push(b'\n');
+            if !built.starts_with(&list) && !list.starts_with(built) {
+                return Err(Error::NotAsBuilt(String::from(name)));
+            }
+        }
+
+        if lines.next().is_some() || !list.starts_with(built) {
+            return Err(Error::TooFewLibraries);
+        }
+        Ok((KnownLogic { list }, files))
+    }
+
+    #[never_panics]
+    pub fn accept_axiom(&mut self, name: &str) {
+        self.list
+            .extend_from_slice(format!("axiom: {name}\n").as_bytes());
+    }
+
+    /// Returns the bytes of a step's file: the list, a zero byte, and the contents.
+    #[never_panics]
+    pub fn stamp(&self, contents: &[u8]) -> Vec<u8> {
+        let mut file = self.list.clone();
+        file.push(0);
+        file.extend_from_slice(contents);
+        file
+    }
+
+    /// Whether a file's list starts with this one. These libraries don't see the ones that follow.
+    #[never_panics]
+    pub fn is_within(&self, file: &[u8]) -> bool {
+        file.starts_with(&self.list)
+    }
+
+    /// Whether this list starts with a file's.
+    #[never_panics]
+    pub fn adds_to(&self, file: &[u8]) -> bool {
+        matches!(split(file), Some((list, _)) if self.list.starts_with(list.as_bytes()))
+    }
+
+    /// Returns a file's contents, unless it was made with an axiom or a library that this logic lacks or
+    /// changes, or with libraries in another order. A library imports others only by name, so this may have more.
+    #[never_panics]
+    pub fn contents_of<'a>(&self, file: &'a [u8]) -> Result<&'a [u8], Lacks> {
+        let (Some((list, contents)), Ok(own)) = (split(file), std::str::from_utf8(&self.list))
+        else {
+            return Err(Lacks::Library);
+        };
+
+        let mut later = own.lines();
+        for line in list.lines() {
+            match line.strip_prefix("axiom: ") {
+                Some(name) if !own.lines().any(|it| it == line) => {
+                    return Err(Lacks::Axiom(String::from(name)));
+                }
+                None if !later.any(|it| it == line) => return Err(Lacks::Library),
+                _ => {}
+            }
+        }
+        Ok(contents)
+    }
+}
+
+/// A file's list and its contents.
+#[never_panics]
+fn split(file: &[u8]) -> Option<(&str, &[u8])> {
+    let end = file.iter().position(|byte| *byte == 0)?;
+    let list = std::str::from_utf8(file.get(..end)?).ok()?;
+    Some((list, file.get(end.checked_add(1)?..)?))
+}
+
+fn is_given_twice(libraries: &[(&str, &str)], name: &str) -> bool {
+    let mut is_given = false;
+    for library in libraries {
+        if library.0 == name {
+            if is_given {
+                return true;
+            }
+            is_given = true;
+        }
+    }
+    false
+}
+
+/// antt could read a file that the hash leaves out, one of its own binary files or a project file.
+#[never_panics]
+#[unconfined]
+fn check_all_listed(folder: &str, files: &[&str]) -> Result<(), Error> {
+    let mut listed = files.to_vec();
+    listed.sort_unstable();
+    let mut pending = vec![String::new()];
+    while let Some(within) = pending.pop() {
+        let inside = format!("{folder}/{within}");
+        let Ok(entries) = std::fs::read_dir(&inside) else {
+            return Err(Error::LeftOut(inside));
+        };
+        for entry in entries {
+            let Ok(Ok(name)) = entry.map(|it| it.file_name().into_string()) else {
+                return Err(Error::LeftOut(inside));
+            };
+            let (path, whole) = (format!("{within}{name}"), format!("{inside}{name}"));
+            let Ok(kind) = std::fs::metadata(&whole) else {
+                return Err(Error::LeftOut(whole));
+            };
+            if kind.is_dir() {
+                pending.push(format!("{path}/"));
+            } else if name == "antt-project.json"
+                || path.ends_with("antt")
+                    && !(path.ends_with(".antt") && listed.binary_search(&path.as_str()).is_ok())
+            {
+                return Err(Error::LeftOut(whole));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A line is `NAME HASH PATH..`, and the hash is of those files with a zero byte after each.
+#[unconfined]
+fn read_line(name: &str, folder: &str, line: &str) -> Result<Files, Error>
+    panics_only_if { AnttMayPanic }
+{
+    let differs = Err(Error::NotAsDeclared(String::from(name)));
+    let mut words = line.split(" ");
+    let (Some(known), Some(hash)) = (words.next(), words.next()) else {
+        return differs;
+    };
+    if known != name {
+        return differs;
+    }
+
+    let files: Vec<&str> = words.collect();
+    check_all_listed(folder, &files)?;
+
+    let mut all = Vec::new();
+    for file in &files {
+        // antt could read an unlisted `X.antt` in place of `X/Lib.antt`.
+        if let Some(parent) = file.strip_suffix("/Lib.antt")
+            && std::fs::metadata(&format!("{folder}/{parent}.antt")).is_ok()
+        {
+            return differs;
+        }
+
+        let Ok(bytes) = std::fs::read(&format!("{folder}/{file}")) else {
+            return differs;
+        };
+
+        // With a zero inside a file, text could move to its neighbor and keep the hash.
+        if bytes.contains(&0) {
+            return differs;
+        }
+        all.extend_from_slice(&bytes);
+        all.push(0);
+    }
+    if !antt::has_hash(&all, hash) {
+        return differs;
+    }
+    Ok(Files {
+        paths: files.join(" "),
+        bytes: all,
+    })
+}

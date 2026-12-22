@@ -1,0 +1,347 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a call's item to the callee's first instruction.
+
+pub mod Words
+pub mod Lines
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use FnId
+from Rattle.o3_emission.specs.Internal.Setup use
+    AreMatched, Setup, ShownAt, address_at, base, body_rsp, entry_rsp, frame, layout, scene
+from Rattle.o3_emission.specs.Internal.Tracks use Called, HasReserved, Jumped, Room, Tracks, Unmade
+from Rattle.o3_emission.specs.Lemmas.Calls.Handing.Lines use CanPush, transfers
+from Rattle.o3_emission.specs.Lemmas.Calls.Handing.Words use
+    IsHanded, pushed, pushed_fits, pushed_rsp, pushed_saved, pushed_word, sent, word_in_register
+from Rattle.o3_emission.specs.Lemmas.Geometry use
+    area_is_below, is_spill_at, opened_is_below, top_is
+from Rattle.o3_emission.specs.Lemmas.Positions use AreAt, item_is_at
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_emission.specs.Lemmas.Saved use map_each, spares_rsp, still_reserved
+from Rattle.o3_emission.specs.Lemmas.Showing use
+    shown_register, shown_return_address, shown_saved, shown_words, shows_own_core
+from Rattle.o3_emission.specs.Rewritten use AreSent, Matches, calling, where_of
+from Rattle.o3_interface.specs.Boundary use
+    AtCall, HasJumped, IsAt, IsCalled, IsReadyFor, destination, return_address
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use GrantsSpills, core as core_in, is_spill, limit_of
+from Rattle.o3_interface.specs.Names use
+    Action, Callee, atomic, barrier, is_jump, stack_words, thread_offset, to_descriptor, to_pointer,
+    to_symbol
+from Rattle.wide_low.specs.Meaning use word_in
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use
+    Each, InRegister, Item_at, Passes, Sends, Spares, Travels
+from Rattle.x64_refinement.specs.Instructions use R14, R15, Rsp
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, store_bytes_outside
+from native.List use length
+from std.Bool use Bool, false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub are_sent : (action : Action) (callee : Callee) (places : Places)
+    → is_jump action ≡ true
+    → Matches action callee places
+    → AreSent callee places
+are_sent (to_symbol _) _ _ _ matches = matches
+are_sent to_descriptor _ _ _ matches = matches
+are_sent to_pointer _ _ _ matches = matches
+are_sent (atomic _ _) _ _ never _ = cc
+are_sent thread_offset _ _ never _ = cc
+are_sent barrier _ _ never _ = cc
+
+mod _ (it : Setup) where
+  is_at_jump :
+      (callee : Callee) (words : List ℕ) (action : Action) (bytes : Bytes) (cpu : Cpu Registers)
+      → is_jump action ≡ true
+      → HasJumped (frame it) callee words bytes cpu
+      → IsAt (frame it) callee words action bytes cpu
+  is_at_jump _ _ (to_symbol _) _ _ _ jumped = jumped
+  is_at_jump _ _ to_descriptor _ _ _ jumped = jumped
+  is_at_jump _ _ to_pointer _ _ _ jumped = jumped
+  is_at_jump _ _ (atomic _ _) _ _ never _ = cc
+  is_at_jump _ _ thread_offset _ _ never _ = cc
+  is_at_jump _ _ barrier _ _ never _ = cc
+
+  is_called : {address : ℕ} {core : Core} {cpu : Cpu Registers}
+      → Room it
+      → ShownAt it address core cpu
+      → IsWellFormed core
+      → HasReserved it core
+      → load_bytes core.mem 8 (core.gpr rsp) < 2 ^ 47
+      → core.gpr rsp % 16 ≡ 8
+      → limit_of it.x86.setting ≤ core.gpr rsp + 8
+      → IsCalled it.x86.setting (core_in (scene it) cpu)
+  is_called room shown fits reserved low aligned above =
+      let entered = room.entered.is_called in
+      let limit = shown_register it shown R15 ∙ reserved.1 in
+      let has_rsp = shown_register it shown Rsp in
+      record {
+        can_return = rw (shown_return_address it shown fits.2) low;
+        is_aligned = rw has_rsp aligned;
+        has_thread_pointer = shown_register it shown R14 ∙ reserved.0 ∙ entered.has_thread_pointer;
+        has_limit = rw limit entered.has_limit;
+        is_above_limit = omega only (limit, has_rsp, above, entered.has_limit);
+      }
+
+  pub below_area_is_spill :
+      Room it
+      → (address : ℕ) → body_rsp it ≤ address + 8
+      → address < base it
+      → is_spill (frame it) address ≡ true
+  below_area_is_spill room address above below =
+      is_spill_at it room address (omega only (above, room.is_deep))
+        (omega only (below, area_is_below it room, opened_is_below it room, top_is it)) (inl below)
+
+mod _ (it : Setup) (callee : FnId) (registers : Regs) (first : ℕ → ℕ) (bytes : Bytes) (core : Core)
+    (cpu : Cpu Registers) (readable writable : ℕ → Bool)
+    (jumps : is_jump (it.names.callee callee.id).action ≡ true)
+    (matched : AreMatched it [ Inst.Call callee ])
+    (grants : GrantsSpills (frame it) readable writable) where
+  abbrev named : Callee
+  named = it.names.callee callee.id
+
+  abbrev pub words : List ℕ
+  words = map (word_in registers registers.outs) (it.places callee.id).params
+
+  abbrev pub IsReady : Type 0
+  IsReady = IsReadyFor (frame it) named words named.action readable bytes
+
+  abbrev pub IsAtCallee : (count : ℕ) → Cpu Registers → Type 0
+  IsAtCallee count before = 0 < count × AtCall (frame it) named words bytes before
+
+  sent_so : AreSent named (it.places callee.id)
+  sent_so = are_sent named.action named _ jumps matched.0.0
+
+  each_seen : (Fact : Where → Type 0)
+      → Each Fact (it.places callee.id).params
+      → Each Fact (map where_of named.parameters)
+  each_seen Fact = subst (Each Fact) sent_so.parameters
+
+  is_handed : (Fact : Where → Type 0)
+      → IsWellFormed core
+      → ((place : Where) → Fact place → sent core place ≡ word_in registers registers.outs place)
+      → Each Fact (it.places callee.id).params
+      → IsHanded core (map where_of named.parameters) words core
+  is_handed Fact fits same each = record {
+    fits = fits;
+    has_rsp = refl;
+    saved = refl;
+    has_bytes = refl;
+    has_words = ap (map (sent core)) (sym sent_so.parameters) ∙ map_each Fact _ _ _ same each;
+  }
+
+  mod _ (sends : Sends (layout it) (it.places callee.id))
+      (tracks : Tracks it registers first bytes core)
+      (above_limit : limit_of it.x86.setting ≤ body_rsp it) where
+    sent_by_call : (place : Where)
+        → Travels (layout it).outgoing place
+        → sent core place ≡ word_in registers registers.outs place
+    sent_by_call (gpr number) real = tracks.agrees.gprs number real.0
+    sent_by_call (vec number) real = ap (◌% 2 ^ 64) (tracks.agrees.xmms number real)
+    sent_by_call (stack index) real = sym (tracks.agrees.outs index real)
+
+    granted : (address : ℕ)
+        → body_rsp it ≤ address + 8
+        → address < base it
+        → (readable address ≡ true) × (writable address ≡ true)
+    granted address above below =
+        grind_qf only (grants address (below_area_is_spill it tracks.room address above below))
+
+    may_push : CanPush it readable writable (core.gpr rsp)
+    may_push =
+        let deep : 8 ≤ core.gpr rsp = omega only (tracks.has_rsp, tracks.room.is_deep) in
+        (deep,
+          λ k small.
+            (granted _ (omega only (deep, tracks.has_rsp))
+              (omega only (deep, small, tracks.has_rsp))).1)
+
+    has_bytes :
+        (address : ℕ) → is_spill (frame it) address ≡ false → core.mem address ≡ bytes address
+    has_bytes address outside = tracks.agrees.usable address (rw outside tt)
+
+    mod _ (line : ℕ) (handed : Core) (before : Cpu Registers)
+        (is_handed : IsHanded core (map where_of named.parameters) words handed)
+        (there : ShownAt it
+          (destination (frame it) named words named.action bytes)
+          (pushed (it.address line) handed)
+          before) where
+      abbrev back : ℕ
+      back = it.address line
+
+      at_body : handed.gpr rsp ≡ body_rsp it
+      at_body = is_handed.has_rsp ∙ tracks.has_rsp
+
+      below_body : (pushed back handed).gpr rsp + 8 ≡ body_rsp it
+      below_body = omega only (pushed_rsp back handed, at_body, tracks.room.is_deep)
+
+      has_back : load_bytes (pushed back handed).mem 8 ((pushed back handed).gpr rsp) ≡ back
+      has_back =
+          rw (pushed_rsp back handed)
+            (load_bytes-store_bytes handed.mem 8 _ back (omega only (it.behaves.are_low _).0))
+
+      still_saved : map (pushed back handed).gpr callee_saved ≡ map core.gpr callee_saved
+      still_saved = pushed_saved back handed ∙ is_handed.saved
+
+      keeps_bytes : (address : ℕ)
+          → (address + 8 < body_rsp it) ⊎ (body_rsp it ≤ address)
+          → before.bytes address ≡ core.mem address
+      keeps_bytes address apart =
+          there.bytes address
+          ∙ store_bytes_outside handed.mem 8 _ back address
+              (omega only (apart, at_body, below_body))
+          ∙ ap (λ (memory : Bytes). memory address) is_handed.has_bytes
+
+      called : Called it back core before
+      called = record {
+        has_rsp = ap (◌+ 8) (there.gpr rsp omega) ∙ below_body;
+        returns_to =
+            shown_return_address it there (pushed_fits back handed is_handed.fits).2 ∙ has_back;
+        saved = shown_saved it there ∙ still_saved;
+        keeps_bytes = λ address above. keeps_bytes address (inr above);
+      }
+
+      at_call : AtCall (frame it) named words bytes before
+      at_call =
+          let room = tracks.room in
+          let fits = pushed_fits back handed is_handed.fits in
+          let few : stack_words named.parameters ≤ (layout it).outgoing =
+            omega only (sent_so.words, sends.words) in
+          let has_rsp = called.has_rsp in
+          (λ address outside.
+              let apart : (address + 8 < body_rsp it) ⊎ (body_rsp it ≤ address) =
+                grind_qf only (outside, below_area_is_spill it room address) in
+              keeps_bytes address apart ∙ has_bytes address outside,
+            is_at_jump it named words named.action bytes before jumps record {
+              is_at = there.rip;
+              is_called =
+                  is_called it room there fits
+                    (still_reserved it core (pushed back handed) still_saved tracks.reserved)
+                    (rw has_back (it.behaves.are_low _).0)
+                    (omega only (below_body, room.has_top, room.is_aligned, sends.aligned))
+                    (rw below_body above_limit);
+              has_words =
+                  shown_words it there fits.2 named.parameters
+                  ∙ map_each (Spares rsp) _ _ _
+                      (pushed_word back handed (omega only (at_body, room.is_deep)))
+                      (each_seen (Spares rsp) (spares_rsp _ _ sends.params))
+                  ∙ is_handed.has_words;
+              is_below =
+                  (omega only
+                      (has_rsp, few, area_is_below it room, opened_is_below it room, top_is it),
+                    λ _ _. omega only (has_rsp, few));
+            })
+
+    pub calls : (line : ℕ)
+        → let lines = calling it.names it.rewritten.pauses false callee.id in
+          AreAt it line lines
+          → ShownAt it (it.address line) core cpu
+          → IsReady
+          → Runs
+              (scene it)
+              readable writable
+              (λ count before.
+                IsAtCallee count before × Called it (it.address (line + length lines)) core before)
+              0 cpu
+    calls _ lines shown ready =
+        runs_then
+          (transfers it readable writable core words named bytes false (λ _. may_push) has_bytes _ _
+            _ _ 0 cpu jumps ready (each_seen (Spares rax) (sends.free (matched.0.1 ∙ ap not jumps)))
+            refl lines (core,
+              is_handed (Travels (layout it).outgoing) tracks.agrees.fits sent_by_call sends.params,
+              shown))
+          λ _ before _ (moved, handed, is_handed, there). Runs.arrives ((moved,
+              at_call _ handed before is_handed there),
+            called _ handed before is_handed there)
+
+  mod _ (passes : Passes (layout it) (it.places callee.id))
+      (unmade : Unmade it registers first bytes core) where
+    sent_by_jump : (place : Where)
+        → InRegister place
+        → sent core place ≡ word_in registers registers.outs place
+    sent_by_jump (gpr number) real = unmade.gprs number real.0 real.1
+    sent_by_jump (vec number) real = ap (◌% 2 ^ 64) (unmade.xmms number real)
+    sent_by_jump (stack _) never = absurd never
+
+    mod _ (handed : Core) (before : Cpu Registers)
+        (is_handed : IsHanded core (map where_of named.parameters) words handed)
+        (there : ShownAt it
+          (destination (frame it) named words named.action bytes)
+          handed before) where
+      at_entry : handed.gpr rsp ≡ entry_rsp it
+      at_entry = is_handed.has_rsp ∙ unmade.has_rsp
+
+      same_back :
+          load_bytes handed.mem 8 (handed.gpr rsp) ≡ return_address (core_in (scene it) it.start)
+      same_back =
+          rw (at_entry, is_handed.has_bytes)
+            (unmade.has_return_address
+              ∙ sym
+                  (shown_return_address it (shows_own_core it it.start) unmade.room.sane.has_bytes))
+
+      at_last_call : AtCall (frame it) named words bytes before
+      at_last_call =
+          let room = unmade.room in
+          let entered = room.entered.is_called in
+          let has_rsp = there.gpr rsp omega ∙ at_entry in
+          (λ address outside.
+              there.bytes address
+              ∙ ap (λ (memory : Bytes). memory address) is_handed.has_bytes
+              ∙ unmade.has_bytes address outside,
+            is_at_jump it named words named.action bytes before jumps record {
+              is_at = there.rip;
+              is_called =
+                  is_called it room there is_handed.fits
+                    (still_reserved it core handed is_handed.saved unmade.reserved)
+                    (rw same_back entered.can_return) (rw at_entry entered.is_aligned)
+                    (omega only (at_entry, entered.has_limit, entered.is_above_limit));
+              has_words =
+                  shown_words it there is_handed.fits.2 named.parameters
+                  ∙ map_each InRegister _ _ _ (word_in_register handed)
+                      (each_seen InRegister passes.params)
+                  ∙ is_handed.has_words;
+              is_below = (omega only (has_rsp, sent_so.words, passes.words),
+                  λ some_area stays. elim passes.area [
+                    | inl empty ↦ omega only (some_area, empty, it.laid.area)
+                    | inr leaves ↦ absurd (cc only (matched.0.2 leaves, stays))
+                  ]);
+            })
+
+  pub jumps_last : (i : ℕ)
+      → Item_at it.items i (Item.Tail callee)
+      → ShownAt it (address_at it i) core cpu
+      → Passes (layout it) (it.places callee.id)
+      → Unmade it registers first bytes core
+      → IsReady
+      → Runs
+          (scene it)
+          readable writable
+          (λ count before. IsAtCallee count before × Jumped it core before)
+          0 cpu
+  jumps_last i item shown passes unmade ready =
+      runs_then
+        (transfers it readable writable core words named bytes true (λ never. cc) unmade.has_bytes _
+          _ _ _ 0 cpu jumps ready (each_seen (Spares rax) passes.free) refl (item_is_at it i _ item)
+          (core, is_handed InRegister unmade.fits (sent_by_jump passes unmade) passes.params,
+            shown))
+        λ _ before _ (moved, handed, is_handed, there). Runs.arrives ((moved,
+            at_last_call passes unmade handed before is_handed there),
+          record {
+            has_rsp = there.gpr rsp omega ∙ at_entry passes unmade handed before is_handed there;
+            saved = shown_saved it there ∙ is_handed.saved;
+            returns_to =
+                shown_return_address it there is_handed.fits.2
+                ∙ same_back passes unmade handed before is_handed there;
+          })

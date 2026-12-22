@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Places, stores and stack storage.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Action, as_pointer, as_usize
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, load_from, offset_by, read, store_action, with_field,
+    with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place, Ty
+from RattleLanguage.Types use Concrete, Environment, array_of, simd_of
+from RattleLanguage.Value use Pointer, Value
+from RattlePruning.Names use in_operand, in_place, in_type
+from RattlePruning.Proofs.Code.Contexts use type_layouts_agree, with_layouts_agree
+from RattlePruning.Proofs.Code.Encoding use encodes
+from RattlePruning.Proofs.Code.Layouts use same_shape
+from RattlePruning.Proofs.Code.Operands use pointer_is_live, reads_agree
+from RattlePruning.Proofs.Code.Types use concrete_is_live, variants_agree
+from RattlePruning.Proofs.Live use
+    Agree, LiveAction, LiveLocals, LiveNames, LivePointer, LiveTerms, LiveType, LiveValue, Scene,
+    new_context, old_context
+from RattlePruning.Proofs.Options use
+    agree_bind, agree_none, agree_same, agree_some, every_left, every_right, holds_at, whatever
+from native.List use get_elem?
+from std.Option use Option
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) where
+  pub loads_agree : (ty : Ty) (pointer : Pointer)
+      → LivePointer scene pointer
+      → LiveNames scene (in_type ty)
+      → Agree
+          (LiveAction scene)
+          (load_from (new_context scene terms) ty pointer)
+          (load_from (old_context scene terms) ty pointer)
+  loads_agree ty _ at names =
+      agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms ty names)
+        λ _ it. agree_some _ (at, it.decodes)
+
+  pub beginnings_agree : (ty : Ty)
+      → LiveNames scene (in_type ty)
+      → Agree
+          (LiveAction scene)
+          (begin_storage (new_context scene terms) ty)
+          (begin_storage (old_context scene terms) ty)
+  beginnings_agree ty names =
+      agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms names) λ own live.
+        with_layouts_agree scene terms live_terms own _ _ live λ _ _. agree_some _ (tt, λ _ it. it)
+
+  pub ends_agree : (ty : Ty) (pointer : Value)
+      → LiveValue scene pointer
+      → LiveNames scene (in_type ty)
+      → Agree
+          (LiveAction scene)
+          (end_storage (new_context scene terms) ty pointer)
+          (end_storage (old_context scene terms) ty pointer)
+  ends_agree ty pointer live names =
+      agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms ty names) λ _ _.
+        agree_bind _ _ _ _ (pointer_is_live scene pointer live) λ _ at. agree_some _ (at, λ _ _. tt)
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) (locals : Locals)
+    (live_locals : LiveLocals scene locals) where
+  reads : (source : Operand)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveValue scene)
+          (read (new_context scene terms) locals source)
+          (read (old_context scene terms) locals source)
+  reads = reads_agree scene terms live_terms locals live_locals
+
+  abbrev GoOn : (f g : Pointer → Concrete → Option Action) → Type 0
+  GoOn f g =
+      (pointer : Pointer) (ty : Concrete)
+      → LivePointer scene pointer
+      → LiveType scene ty
+      → Agree (LiveAction scene) (f pointer ty) (g pointer ty)
+
+  fields_agree : (variant index : ℕ) (f g : Pointer → Concrete → Option Action)
+      → GoOn f g
+      → GoOn
+          (with_field (new_context scene terms) locals variant index f)
+          (with_field (old_context scene terms) locals variant index g)
+  fields_agree variant index _ _ next pointer ty at live =
+      with_layouts_agree scene terms live_terms ty _ _ live λ _ _.
+        agree_bind _ _ _ _ (agree_same (same_shape scene ty live)) λ shape _.
+          agree_bind _ _ _ _
+            (whatever (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index))
+            λ field _. agree_bind _ _ _ _ (variants_agree scene ty live) λ variants all.
+              agree_bind _ _ _ _
+                (agree_bind _ _ _ _ (holds_at variants variant all) λ types. holds_at types index)
+                λ own. next (offset_by pointer field.offset) own at
+
+  pub places_agree : (place : Place) (f g : Pointer → Concrete → Option Action)
+      → LiveNames scene (in_place place)
+      → ((pointer : Pointer) (ty : Concrete)
+          → LivePointer scene pointer
+          → LiveType scene ty
+          → Agree (LiveAction scene) (f pointer ty) (g pointer ty))
+      → Agree
+          (LiveAction scene)
+          (with_place (new_context scene terms) locals place f)
+          (with_place (old_context scene terms) locals place g)
+  places_agree (Mir.deref source ty) _ _ names next =
+      agree_bind _ _ _ _
+        (agree_bind _ _ _ _ (reads source (every_left _ _ names)) (pointer_is_live scene))
+        λ pointer at.
+          agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms (every_right _ _ names))
+            λ own. next pointer own at
+  places_agree (Mir.field_of place variant index) f g names next =
+      places_agree place _ _ names (fields_agree variant index f g next)
+  places_agree (Mir.further place source) _ _ names next =
+      agree_bind _ _ _ _
+        (agree_bind _ _ _ _ (reads source (every_right _ _ names))
+          λ value _. whatever (as_word (old_context scene terms) value))
+        λ count _. places_agree place _ _ (every_left _ _ names) λ pointer ty at live.
+          with_layouts_agree scene terms live_terms ty _ _ live λ layout _.
+            next (moved_by (old_context scene terms) pointer (count *ℤ pos layout.size)) ty at live
+  places_agree (Mir.unaligned place) f g names next = places_agree place f g names next
+  places_agree (Mir.element_of place source) f g names next =
+      agree_bind _ _ _ _
+        (agree_bind _ _ _ _ (reads source (every_right _ _ names))
+          λ value _. whatever (as_usize (old_context scene terms) value))
+        λ index _. places_agree place _ _ (every_left _ _ names) λ pointer. elim [
+          | array_of element count ↦ fields_agree 0 index f g next pointer (array_of element count)
+          | simd_of lane count ↦ fields_agree 0 index f g next pointer (simd_of lane count)
+          | _ ↦ λ _ _. agree_none
+        ]
+
+  pub stores_agree : (place : Place) (source : Operand) (nans : ℕ)
+      → LiveNames scene (in_place place)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveAction scene)
+          (store_action (new_context scene terms) locals place source nans)
+          (store_action (old_context scene terms) locals place source nans)
+  stores_agree place source nans at names = places_agree place _ _ at λ _ ty to live.
+      with_layouts_agree scene terms live_terms ty _ _ live λ _ it.
+        agree_bind _ _ _ _ (agree_bind _ _ _ _ (reads source names) (encodes scene it nans))
+          λ _ bytes. agree_some _ ((to, bytes), λ _ _. tt)

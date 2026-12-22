@@ -1,0 +1,423 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every function of a loaded program implements its MIR, on every thread.
+
+from Prim use cc
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.assembler.specs.Follows use Chip, Follows, HasCode
+from Rattle.assembler.specs.Lemmas.Running use processor_of, symbol_is_low
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.o3_interface.specs.Compiled use IsVersion3, X86
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use HasDescriptors
+from Rattle.runtime_theory.specs.Lemmas.Memory.File use image_has_code
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, items, linked_of, local_has_offset
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Compiled use build_for
+from Rattle.x64_linking.specs.Foreign use HoldsForeign
+from Rattle.x64_linking.specs.Lemmas.Loads use is_item, is_loaded, label_is_at
+from Rattle.x64_linking.specs.Lemmas.Optimized.Ways use direct_code_implements
+from Rattle.x64_linking.specs.Lemmas.Statics use has_descriptor
+from Rattle.x64_linking.specs.Lemmas.Tables use image_in, linking_for, setting_at, symbols_in
+from Rattle.x64_linking.specs.Lemmas.Words use HasLinkedTables, HasSharedWords, filled_word
+from Rattle.x64_linking.specs.Objects use Choices, FitsBackend, HoldsCode, HoldsFunction
+from Rattle.x64_refinement.specs.Host use HasSteps
+from Rattle.x64_refinement.specs.Internal.Planned use context_in
+from Rattle.x64_refinement.specs.Internal.Statics use AreUnique, IsConstantDescriptor
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasTableRuntime
+from Rattle.x64_refinement.specs.Lemmas.Activation use Host
+from Rattle.x64_refinement.specs.Lemmas.Control.Exits use past_the_end
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use load_of_digits
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Entered use HasOwnSymbols, IsPlanned
+from Rattle.x64_refinement.specs.Lemmas.Theorem use HasThunk, absent_implements, compiled_implements
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Instances use with_instances
+from Rattle.x64_refinement.specs.Linking use
+    Growth, IsLinked, Linking, abi_of, cache_of, interface_of, way_symbol
+use Rattle.x86_processor.specs.Instruction as Processor
+use RattleBehavior.Behavior
+from RattleDenotation.Context use type_layout
+from RattleFunction.Cache use Updates
+from RattleFunction.Function use Implements, ImplementsOwn
+from RattleFunction.Processor use in_cache
+use RattleLanguage.Options
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Types use Environment
+from RattleLemmas.Proofs.Tests use or_of_left
+from RattleTables.Executable use IsSharedWord
+from RattleTables.Proofs.Lists use inspect
+from RattleTables.Reads use AreTables, IsAwaited
+from RattleTables.Requests use Needs
+from RattleTables.Stored use Tables
+from RattleTables.Table use descriptor, function_item, or_zero, uncallable
+from RattleThreads.Build use Region
+from native.List use length
+from std.Bool use true
+from std.Logic use inl, inr
+from std.Option use Option, bind, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : Space)
+    (growth : Growth) where
+  -- What the table runtime's proof gives.
+  pub record ServesTables : Type 1 where
+    pub are_tables : (tables : Tables)
+        → let linking = linking_for source choices mapped space growth in
+          Updates (cache_of linking) (λ _. true) growth.first tables
+          → AreTables linking.executable tables.view
+    pub are_unique : (tables : Tables)
+        → Updates
+            (cache_of (linking_for source choices mapped space growth))
+            (λ _. true)
+            growth.first tables
+        → AreUnique tables.view
+    pub starts_zeroed : (address : ℕ)
+        → in_cache (image_in choices mapped space) address ≡ true
+        → growth.bytes growth.first address ≡ 0
+    pub awaited_word : (tables : Tables) (address : ℕ)
+        → let linking = linking_for source choices mapped space growth in
+          Updates (cache_of linking) (λ _. true) growth.first tables
+          → IsAwaited linking.executable tables.view address
+          → IsSharedWord linking.executable address
+            × (load 8 address (growth.bytes tables) ≡ or_zero (tables.view.word address))
+    pub are_bytes : (tables : Tables) (address : ℕ) → growth.bytes tables address < 256
+    pub has_words :
+        HasSharedWords
+          (linking_for source choices mapped space growth).executable
+          (image_in choices mapped space)
+          growth
+    pub has_runtime :
+        (chip : Chip) (follows : Follows chip) (region : Region)
+        (has_code : HasCode (image_in choices mapped space) (linked_of mapped))
+        → let linking = linking_for source choices mapped space growth in
+          let setting = setting_at source choices mapped space region in
+          HasLinkedTables linking (linked_of mapped) setting
+          → HasTableRuntime (linked_of mapped) chip follows linking setting has_code
+
+mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : Space)
+    (growth : Growth) (serves : ServesTables source choices mapped space growth)
+    (holds : HoldsCode source.program choices (items mapped)) (fits : FitsBackend source) where
+  abbrev linking : Linking
+  linking = linking_for source choices mapped space growth
+
+  is_linked : (region : Region)
+      → IsLinked linking (linked_of mapped) (setting_at source choices mapped space region)
+  unfolding bind
+  is_linked region = record {
+    has_code = image_has_code mapped space (symbols_in choices mapped);
+    entry = λ _. refl;
+    static_address = λ _. refl;
+    thread_local_offset = λ id item environment layout exists has_environment has_layout.
+        let (own, is_own, defined) = holds.thread_local id item exists in
+        let laid_out =
+          λ (terms : Environment). type_layout (context_in source.program terms) item.type in
+        let same : own ≡ layout = some-injective _ _ (
+          sym (rw exists at is_own)
+          ∙ ap (λ found. Options.bind found laid_out) has_environment
+          ∙ has_layout) in
+        let it = rw same at defined in
+        local_has_offset mapped space (symbols_in choices mapped) id layout.size layout.align
+          (is_item mapped it) it.has_symbol it.has_contents;
+    has_instances = λ _. refl;
+    c_pointers = λ _ _. (λ same. same, λ same. same);
+    is_not_null = omega only mapped.program.has_bounds.is_above_null;
+    is_for_x86 = fits.is_for_x86;
+  }
+
+  pub has_tables : (region : Region)
+      → HasLinkedTables linking (linked_of mapped) (setting_at source choices mapped space region)
+  has_tables _ = record {
+    has_data = record {
+      are_tables = serves.are_tables;
+      has_program = refl;
+      has_overflow = refl;
+      has_cache = refl;
+      has_shortcut_words = refl;
+      has_bytes = refl;
+      filled_word = λ tables address n is_reachable is_shared is_filled.
+          let (is_fixed, has_word) =
+            serves.has_words tables (growth.bytes tables) address n
+              (serves.are_tables tables is_reachable) (λ _ _. refl) is_shared is_filled in
+          (λ byte low high. grind_qf only (is_fixed byte low high), has_word);
+      are_bytes = serves.are_bytes;
+      awaited_is_shared =
+          λ tables address is_reachable it. (serves.awaited_word tables address is_reachable it).0;
+      awaited_word =
+          λ tables address is_reachable it. (serves.awaited_word tables address is_reachable it).1;
+      has_statics = λ _ _ found. sym (some-injective _ _ found);
+      only_thunks = λ id _ found. sym (only_if_found (choices.tables.has_thunk id) _ found).1;
+      listed_have_thunks = λ id _ found. (only_if_found (choices.tables.has_thunk id) _ found).0;
+      constants_have_thunks = λ _ callee it. holds.tables.descriptor callee.id it.2;
+      has_pointer = λ caller id f local exists is_named.
+          (refl, refl, holds.has_named caller id f local exists is_named);
+    };
+    has_descriptor = λ origin callee (is_at, is_plain, exists).
+        let it =
+          has_descriptor source choices mapped space callee.id
+            (holds.descriptor callee.id exists) in
+        let same : origin - 8 ≡ address_of mapped (Symbols.Descriptors callee.id) =
+          omega only is_at in
+        subst⁻¹
+          (λ start.
+            IsConstantDescriptor (linked_of mapped) (image_in choices mapped space) start callee)
+          same (record { is_plain = is_plain; is_mapped = it.is_mapped; has_thunk = it.has_thunk });
+  }
+
+  mod _ (host : Processor.Host) where
+    abbrev host_at : Follows (x86_chip host) → (region : Region) → Host (linked_of mapped)
+    host_at follows region = record {
+      chip = x86_chip host;
+      follows = follows;
+      linking = linking;
+      setting = setting_at source choices mapped space region;
+      is_linked = is_linked region;
+      has_copy_routine =
+          holds.copy_routine.2 (linked_of mapped) _ (is_loaded mapped holds.copy_routine.1);
+      has_fill_routine =
+          holds.fill_routine.2 (linked_of mapped) _ (is_loaded mapped holds.fill_routine.1);
+      has_compare_routine =
+          holds.compare_routine.2 (linked_of mapped) _ (is_loaded mapped holds.compare_routine.1);
+      has_remainder_routine =
+          holds.remainder_routine.2 (linked_of mapped) _
+            (is_loaded mapped holds.remainder_routine.1);
+      has_table_runtime =
+          serves.has_runtime (x86_chip host) follows region (is_linked region).has_code
+            (has_tables region);
+    }
+
+    abbrev x86_at : IsVersion3 host → Follows (x86_chip host) → Region → X86 (linked_of mapped)
+    x86_at is_version_3 follows region = record {
+      machine = host;
+      is_version_3 = is_version_3;
+      follows = follows;
+      linking = linking;
+      setting = setting_at source choices mapped space region;
+      is_linked = is_linked region;
+      has_copy_routine = (host_at follows region).has_copy_routine;
+      has_fill_routine = (host_at follows region).has_fill_routine;
+      has_compare_routine = (host_at follows region).has_compare_routine;
+      has_remainder_routine = (host_at follows region).has_remainder_routine;
+      has_table_runtime = (host_at follows region).has_table_runtime;
+    }
+
+    mod _ (is_version_3 : IsVersion3 host) (follows : Follows (x86_chip host)) (region : Region)
+        (id : FunctionId) (it : HoldsFunction source.program choices (items mapped) id) where
+      abbrev x86 : X86 (linked_of mapped)
+      x86 = x86_at is_version_3 follows region
+
+      has_symbols : HasOwnSymbols (host_at follows region) id it.plan.f
+      has_symbols =
+          let defined = λ (steps : HasSteps (host_at follows region) id). it.has_tables (
+            subst (λ (needs : Needs). 0 < needs.slot_count)
+              (some-injective steps.0 it.plan.needs (sym steps.1 ∙ it.has_needs)) steps.2) in
+          record {
+            recipe = λ steps.
+                ap (λ found. only_if found (address_of mapped (Symbols.Recipe id)))
+                  (defined steps).0;
+            shortcut = λ steps is_plain.
+                ap (λ found. only_if found (address_of mapped (Symbols.Shortcut id)))
+                  ((defined steps).1 is_plain);
+          }
+
+      is_planned : IsPlanned (host_at follows region) id it.plan
+      is_planned =
+          let planned = it.is_planned in
+          record {
+            Describes = planned.Describes;
+            has_function = planned.has_function;
+            has_values = planned.has_values;
+            has_shapes = planned.has_shapes;
+            has_system_calls = planned.has_system_calls;
+            has_needs = it.has_needs;
+            has_scopes = (it.is_outermost,
+                λ scope needs found.
+                  let (has_needs, has_recipe) = it.has_scopes scope needs found in
+                  (has_needs,
+                    ap (λ exists. only_if exists (address_of mapped (Symbols.Recipe scope)))
+                      has_recipe));
+            has_symbols = λ _. has_symbols;
+            is_declared = planned.is_declared;
+            has_signatures = planned.has_signatures;
+          }
+
+      has_thunk : choices.tables.has_thunk id ≡ true → HasThunk (host_at follows region) id it.plan
+      has_thunk exists =
+          let thunk = it.thunk exists in
+          record {
+            instantiates = thunk.instantiates;
+            has_code = elim thunk.code [
+              | inr startup ↦
+                  let loaded =
+                    startup.meets (linked_of mapped) _ (is_loaded mapped startup.it.is_defined) in
+                  record {
+                    offset = loaded.offset;
+                    has_label = loaded.has_label;
+                    to = loaded.to;
+                    meets = inr (choices.tables.startup, startup.is_like_main,
+                        λ item listed.
+                          let (needs, has_needs, fills) = startup.fills item listed in
+                          let has_globals = holds.tables.startup item listed in
+                          record {
+                            needs = needs;
+                            has_needs = has_needs;
+                            fills = fills;
+                            has_recipe =
+                                ap
+                                  (λ found. only_if found (address_of mapped (Symbols.Recipe item)))
+                                  (holds.tables.globals _ has_globals);
+                            has_globals =
+                                ap
+                                  (λ found.
+                                    only_if found (address_of mapped (Symbols.Shortcut item)))
+                                  has_globals;
+                          },
+                        loaded.meets);
+                  }
+              | inl (inl own) ↦
+                  let loaded = own.1 (linked_of mapped) _ (is_loaded mapped own.0.is_defined) in
+                  record {
+                    offset = loaded.offset;
+                    has_label = loaded.has_label;
+                    to = loaded.to;
+                    meets = inl loaded.meets;
+                  }
+              | inl (inr label) ↦ record {
+                offset = λ _. 0;
+                has_label = λ _. omega only ((linked_of mapped).has_symbol (Symbols.Thunk id));
+                to = 0;
+                meets = inl (inl
+                      (record { fact = label.1; code = label_is_at mapped it.body label.0 }));
+              }
+            ];
+            has_symbols = λ _. has_symbols;
+          }
+
+      implements :
+          ImplementsOwn
+            (processor_of (x86_chip host) (abi_of (x86_chip host) linking))
+            (setting_at source choices mapped space region)
+            id
+      implements = elim it.runs [
+        | inl meets ↦ compiled_implements (host_at follows region) id it.plan (record {
+          planned = is_planned;
+          has_code = meets (linked_of mapped) _ (is_loaded mapped it.body.is_defined);
+          thunk = has_thunk;
+        })
+        | inr (has_shapes, when_linked) ↦
+            direct_code_implements (host_at follows region) id it.plan is_planned has_shapes
+              has_thunk
+              (when_linked.runs (linked_of mapped) x86 refl refl refl it.has_needs
+                (λ _. has_symbols) (is_loaded mapped it.body.is_defined))
+      ]
+
+    pub all_implement :
+        HoldsForeign host.uses_avx512 source.program.foreign (items mapped)
+        → IsVersion3 host
+        → Follows (x86_chip host)
+        → (region : Region) (id : FunctionId)
+        → Implements
+            (processor_of (x86_chip host) (abi_of (x86_chip host) linking))
+            (setting_at source choices mapped space region)
+            id
+    all_implement foreign is_version_3 follows region =
+        with_instances (host_at follows region) λ id. by_cases id (source.program.functions id) refl
+      where
+        by_cases : (id : FunctionId) (found : Option Function)
+            → source.program.functions id ≡ found
+            → ImplementsOwn
+                (processor_of (x86_chip host) (abi_of (x86_chip host) linking))
+                (setting_at source choices mapped space region)
+                id
+        by_cases id none is_absent = elim (foreign.each id) [
+          | inl faults ↦
+              absent_implements _ (setting_at source choices mapped space region) id is_absent
+                faults
+          | inr (it, own) ↦
+              own.runs (linked_of mapped) (x86_at is_version_3 follows region) refl is_absent refl
+                (λ has_thunk.
+                  cc only (ap is_some (sym is_absent) ∙ holds.thunks_have_code id has_thunk))
+                (elim (inspect (choices.tables.needs (function_item id))) [
+                  | inl lacks ↦ lacks
+                  | inr (needs, found) ↦
+                      absurd (cc only (is_absent, (holds.needs_fit id needs found).1))
+                ])
+                (is_loaded mapped it.is_defined)
+        ]
+        by_cases id (some _) exists =
+            implements is_version_3 follows region id (holds.function id (ap is_some exists))
+
+    pub has_descriptors :
+        HasDescriptors
+          (x86_chip host)
+          (interface_of linking)
+          (linked_of mapped)
+          (build_for source host mapped space linking)
+    has_descriptors region known bytes origin callee is_reachable holds_tables has_image
+          (inl can_call) =
+        let agree = (has_tables region).has_data in
+        let all = agree.are_tables _ is_reachable in
+        let reads = λ (code : ℕ).
+          filled_word linking.executable (image_in choices mapped space) growth serves.has_words
+            refl known.tables bytes (origin - 8) code all holds_tables has_image.1 in
+        elim can_call [
+          | inl is_descriptor ↦
+              let it = all.tables origin (descriptor callee) is_descriptor in
+              let (code, is_code, is_filled) = it.2.code in
+              let (_, is_readable, has_word) = reads code is_filled in
+              record {
+                way = is_code.choice;
+                symbol = Symbols.Thunk is_code.id;
+                has_symbol =
+                    ap (way_symbol choices.tables.has_thunk) is_code.is_chosen
+                    ∙ ap (λ found. only_if found (Symbols.Thunk is_code.id))
+                        (agree.listed_have_thunks is_code.id code is_code.is_at);
+                has_code = has_word ∙ agree.only_thunks is_code.id code is_code.is_at;
+                has_room = omega only it.0;
+                is_readable = record { each = is_readable; is_low = omega only (it.0, it.1) };
+                is_in_cache = λ _ _. is_descriptor;
+              }
+          | inr (is_uncallable, needs, has_needs, differ) ↦
+              let it = all.tables origin uncallable is_uncallable in
+              let (_, is_readable, has_word) = reads _ it.2.1 in
+              let (f, exists, same) = holds.needs_fit callee.id needs has_needs in
+              record {
+                way = suc (length (mapped.instances callee));
+                symbol = Symbols.Runtime Runtime.Overflow;
+                has_symbol = rw (past_the_end (mapped.instances callee)) refl;
+                has_code = has_word;
+                has_room = omega only it.0;
+                is_readable = record { each = is_readable; is_low = omega only (it.0, it.1) };
+                is_in_cache =
+                    λ counts. absurd (differ (counts f exists ∙ λ i. (sym same i).parameter_count));
+              }
+        ]
+    has_descriptors region _ bytes origin callee _ _ has_image (inr is_constant) =
+        let constant = (has_tables region).has_descriptor origin callee is_constant in
+        let start = origin - 8 in
+        record {
+          way = 0;
+          symbol = Symbols.Thunk callee.id;
+          has_symbol =
+              ap (λ found. only_if found (Symbols.Thunk callee.id))
+                (holds.tables.descriptor callee.id is_constant.2);
+          has_code =
+              load_of_digits 8 _ start bytes
+                (omega only (symbol_is_low (linked_of mapped) (Symbols.Thunk callee.id)))
+                λ i inside. sym (has_image.1 _ _ (constant.has_thunk i inside));
+          has_room = omega only constant.is_mapped;
+          is_in_cache =
+              λ _ is_generic. absurd (omega only (is_generic, ap length constant.is_plain));
+          is_readable = record {
+            each = λ address low high.
+                let is_byte : start + (address - start) ≡ address = omega only low in
+                or_of_left _ _ (
+                  ap is_some (
+                    ap (image_in choices mapped space).bytes (sym is_byte)
+                    ∙ constant.has_thunk (address - start) (omega only (low, high))));
+            is_low = omega only constant.is_mapped;
+          };
+        }

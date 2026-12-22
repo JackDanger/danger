@@ -1,0 +1,857 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Finding a crate's items and giving them their names.
+
+pub(crate) mod blocks;
+mod checks;
+mod crates;
+mod foreign;
+mod impl_name;
+pub(crate) mod nested;
+pub(crate) mod options;
+mod source;
+pub(crate) mod tests;
+mod tree;
+
+pub(crate) use self::foreign::{Foreign, check_marks, is_identifier};
+use crate::attributes::{
+    check_ghost_use, check_on_crate, check_on_module, defined_path, find, is_non_exhaustive,
+    refuse_inner, string,
+};
+use crate::collect::nested::Nested;
+use crate::collect::options::{Extension, is_option, written_dialect};
+use crate::definitions::Home;
+use crate::error::{Outcome, at};
+use crate::headers::push_families;
+use crate::macros::bodies::early_bodies;
+use crate::macros::{Defined, Site, SiteKind, is_built_in, macro_derives};
+use crate::names::{Binding, Bindings, NAMESPACES, Names, Namespace, Target};
+use crate::{Definitions, Diagnostic, Error, Feature};
+use base::{ItemId, Name, checked};
+pub(crate) use checks::check_attributes;
+use expansion::{Home as MacroHome, Macro, Writers};
+use impl_name::impl_name;
+pub(crate) use source::FileId;
+pub use source::{Source, Unread};
+use std::collections::{BTreeMap, HashMap};
+use syntax::{Fields, Ident, Item, ItemKind, Origin, SegmentArguments};
+pub(crate) use tree::{Collected, Files, Submodule, Tree, by_module};
+use types::{FullName, Visibility};
+
+/// An item whose header is yet to be resolved.
+#[derive(Clone, Drop)]
+pub(crate) struct Declared<'s> {
+    pub(crate) item: Item<'s>,
+    /// The same item, with its file.
+    pub(crate) origin: syntax::ItemIn<'s>,
+    pub(crate) kind: Kind,
+    pub(crate) path: FullName,
+    pub(crate) visibility: Visibility,
+    pub(crate) home: Home,
+    pub(crate) file: FileId,
+    pub(crate) foreign: Option<Box<Foreign>>,
+}
+
+impl<'s> Declared<'s> {
+    pub(crate) fn foreign(&self) -> Option<&Foreign> {
+        let boxed = self.foreign.as_ref()?;
+        Some(&**boxed)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Function,
+    Type,
+    Trait,
+    Impl,
+    /// Only a [`Declared`] has this. It becomes no item.
+    NegativeImpl,
+    Static,
+    Other,
+}
+
+impl Kind {
+    pub(crate) fn of(written: &ItemKind<'_>) -> Kind {
+        match written {
+            ItemKind::Function(_) => Kind::Function,
+            ItemKind::Struct(_) | ItemKind::Enum(_) => Kind::Type,
+            ItemKind::Trait(_) => Kind::Trait,
+            ItemKind::Impl(_) => Kind::Impl,
+            ItemKind::Static { .. } => Kind::Static,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// The items of a `mod name { .. }`, and the module's path.
+type Inline<'s> = (Vec<syntax::ItemIn<'s>>, FullName);
+
+/// Collects one file. Two items can clash only within a module, so it needs no other file's names.
+#[derive(Drop)]
+pub(crate) struct Collector<'a, 's> {
+    /// The index of each module's source.
+    files: &'a Files<'s>,
+    pub(crate) file: FileId,
+    source: ItemId,
+    has_calls: bool,
+    is_tested: bool,
+    extension: Extension,
+    is_rs_root: bool,
+    has_implicitly_unsafe_externs: bool,
+    is_expansion: bool,
+    input: syntax::Input<'s>,
+    /// The names of the files before it, and of the dependencies.
+    outer: &'a Names,
+    writers: &'a Writers,
+    /// The items in constant expressions that are yet to be hoisted.
+    in_constants: BTreeMap<u32, base::Span>,
+    /// The file's own, and the modules around it.
+    pub(crate) names: Names,
+    path_counts: HashMap<String, u32>,
+    pub(crate) found: Collected<'s>,
+}
+
+impl<'a, 's> Collector<'a, 's> {
+    /// `outer` has the crate's modules down to this one. An expansion shares its module with other
+    /// sources, so it goes on from their `path_counts`.
+    pub(crate) fn run(
+        files: &'a Files<'s>,
+        outer: &'a Definitions,
+        module: &Submodule<'s>,
+        mut path_counts: HashMap<String, u32>,
+    ) -> (Collected<'s>, Bindings) {
+        let source = module.source;
+        let items = source.items();
+        path_counts.reserve(items.len());
+        let mut collector = Collector {
+            files,
+            file: module.file,
+            source: source.module,
+            has_calls: source.has_calls,
+            is_tested: source.is_tested(outer),
+            extension: source.extension,
+            is_rs_root: source.extension == Extension::Rs && source.module == outer.names().root(),
+            has_implicitly_unsafe_externs: source.has_implicitly_unsafe_externs(outer),
+            is_expansion: source.is_expansion,
+            input: source.file.input(),
+            outer: outer.names(),
+            writers: &outer.writers,
+            in_constants: blocks::items_in_constants(source.file),
+            names: outer.names().around(module.path.id()),
+            path_counts,
+            found: Collected::new(module.order.clone(), items.len()),
+        };
+        collector.collect_items(&module.path, items);
+
+        let Collector {
+            mut names,
+            mut found,
+            path_counts,
+            in_constants,
+            ..
+        } = collector;
+        found.path_counts = path_counts;
+
+        // Some constants are never read, such as one in an attribute. The parser only skipped the
+        // item, so a malformed one could then hide others.
+        if let Some((_, &span)) = in_constants.first_key_value() {
+            found.errors.push(Diagnostic::new(
+                module.file,
+                span,
+                Error::Unsupported(Feature::ItemInConstant),
+            ));
+        }
+        found.end_stretch();
+        (found, names.take_bindings())
+    }
+
+    fn collect_items(&mut self, module: &FullName, items: Vec<syntax::ItemIn<'s>>) {
+        let mut walk = Nested::new(items, module.clone());
+        while let Some(item) = walk.next() {
+            match self.collect(walk.context(), item) {
+                Ok(Some((inner, path))) => walk.enter(inner, path),
+                Ok(None) => {}
+                Err((span, error)) => self
+                    .found
+                    .errors
+                    .push(Diagnostic::new(self.file, span, error)),
+            }
+        }
+    }
+
+    fn collect(
+        &mut self,
+        module: &FullName,
+        origin: syntax::ItemIn<'s>,
+    ) -> Outcome<Option<Inline<'s>>> {
+        let item = origin.item();
+        if self.add_sites(module, item)? {
+            return Ok(None);
+        }
+
+        if let ItemKind::Extern { abi, .. } = item.kind() {
+            self.collect_extern(module, item, abi, &origin.members())?;
+            return Ok(None);
+        }
+
+        check_attributes(item)?;
+        let visibility = visibility(&self.names, module.id(), item.visibility())?;
+        let ItemKind::Module { name, items } = item.kind() else {
+            self.collect_plain(module, origin, visibility)?;
+            return Ok(None);
+        };
+
+        self.check_module(item, items.is_none())?;
+        if items.is_none() && self.is_expansion {
+            self.check_file_is_read(module.id(), item, name)?;
+        }
+        if items.is_none() && self.is_left_out(module.id().child(name.as_str())) {
+            let path = module.child(name.as_str());
+            if self.found.left_out.iter().any(|it| it.0 == path) {
+                return Err((name.span(), Error::DuplicateName));
+            }
+            self.found.left_out.push((path, module.id()));
+            return Ok(None);
+        }
+        let path = self.declare_module(module, item, name, visibility)?;
+        match items {
+            Some(_) => {
+                if self.is_expansion {
+                    self.found.expanded.push(path.id());
+                }
+                Ok(Some((origin.members(), path)))
+            }
+            None => {
+                at(name.span(), self.add_submodule(path, name.span().start()))?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn check_module(&self, item: Item<'s>, has_file: bool) -> Outcome<()> {
+        // The driver validates literal paths for both .rs and .dg before
+        // resolution. Contract-bearing .rt sources have no path override.
+        let (attributes, has_paths) = (
+            item.attributes(),
+            self.extension != Extension::Rt || (self.is_expansion && has_file),
+        );
+        for index in 0..attributes.len() {
+            if !has_paths || attributes.element(index).name().as_str() != "path" {
+                check_on_module(attributes.element(index))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// If it isn't, this asks for it, unless a macro's rules have chosen it.
+    fn check_file_is_read(
+        &mut self,
+        parent: ItemId,
+        item: Item<'s>,
+        name: Ident<'s>,
+    ) -> Outcome<()> {
+        // No file's text has such a module, so none says where its files are.
+        if self.found.expanded.contains(&parent) || self.outer.is_expanded(parent) {
+            return Err((name.span(), Error::MissingModuleFile));
+        }
+
+        let path = string(item.attributes(), "path")?;
+        let written = find(item.attributes(), "path").and_then(|it| it.value());
+        let is_path_chosen = matches!(
+            written,
+            Some(it) if self.input.origin_at(it.span().start()) != Origin::Source
+        );
+        // A dependency's macro may take the caller's literal name and
+        // path, but it may not choose a new file in a .dg/.rt caller's crate.
+        let may_ask = self.extension == Extension::Rs
+            || self.is_expansion
+            || (name.origin() == Origin::Source && !is_path_chosen);
+
+        // An earlier version of the crate may have asked.
+        if let Some((_, file)) = self.files.get(&parent.child(name.as_str()))
+            && file.named == path
+            && (may_ask || !file.is_asked)
+        {
+            return Ok(());
+        }
+        if may_ask {
+            let owner = self.names.named_module(parent);
+            self.found.unread.push(Unread {
+                owner,
+                parent,
+                name: String::from(name.as_str()),
+                path: path.map(String::from),
+            });
+        }
+        Err((name.span(), Error::MissingModuleFile))
+    }
+
+    fn declare_module(
+        &mut self,
+        module: &FullName,
+        item: Item<'s>,
+        name: Ident<'s>,
+        visibility: Visibility,
+    ) -> Outcome<FullName> {
+        let path = module.child(name.as_str());
+        bind(
+            &mut self.names,
+            module.id(),
+            name,
+            &[Namespace::Types],
+            Target::Module(path.id()),
+            visibility,
+        )?;
+        if self.names.has_other_module(&path) {
+            return Err((name.span(), Error::IdCollision));
+        }
+        self.names.add_module(&path, module.id());
+        self.found.modules.push((path.clone(), module.id()));
+        if let Some(attribute) = crate::attributes::find_only(item.attributes(), "macro_use")? {
+            self.open_macros(path.id(), attribute)?;
+        }
+        if string(item.attributes(), "lang")?.is_some() {
+            at(name.span(), self.set_prelude(item, path.id()))?;
+            self.found.prelude = Some((path.id(), name.span()));
+        }
+        Ok(path)
+    }
+
+    /// For an item that is neither a module nor an `extern` block.
+    fn collect_plain(
+        &mut self,
+        module: &FullName,
+        origin: syntax::ItemIn<'s>,
+        visibility: Visibility,
+    ) -> Outcome<()> {
+        let item = origin.item();
+        let file = self.file;
+        let home = Home {
+            module: module.id(),
+            owner: None,
+        };
+
+        let written = item.kind();
+        let defines = defined_path(item).is_some();
+        let (name, namespaces): (Ident<'s>, &[Namespace]) = match written {
+            ItemKind::Function(it) if defines => (it.name(), &[]),
+            ItemKind::TypeAlias { name, .. } if defines => (name, &[]),
+            ItemKind::Function(it) => (it.name(), &[Namespace::Values]),
+            ItemKind::Const { name, .. } if name.as_str() == "_" => (name, &[]),
+            ItemKind::Static { name, .. } if name.as_str() == "_" => {
+                return Err((name.span(), Error::MisplacedItem));
+            }
+            ItemKind::Const { name, .. } | ItemKind::Static { name, .. } => {
+                (name, &[Namespace::Values])
+            }
+            ItemKind::Struct(it) => (it.name(), &[Namespace::Types]),
+            ItemKind::Enum(it) => (it.name(), &[Namespace::Types]),
+            ItemKind::Trait(it) => (it.name(), &[Namespace::Types]),
+            ItemKind::TypeAlias { name, .. } => (name, &[Namespace::Types]),
+
+            ItemKind::Impl(it) => {
+                let path = self.fresh_path(module, &impl_name(it));
+                self.hoist_from(module.id(), &path, item);
+                self.declare(Declared {
+                    item,
+                    origin,
+                    kind: Kind::of(&written),
+                    path,
+                    visibility: Visibility::Public,
+                    home,
+                    file,
+                    foreign: None,
+                });
+                return Ok(());
+            }
+            ItemKind::MacroRules { name, rules } => {
+                return self.define_macro(module, item, name, rules.input());
+            }
+            ItemKind::ExternCrate { name, alias } => {
+                return self.collect_crate(
+                    module.id(),
+                    item,
+                    name,
+                    alias.unwrap_or(name),
+                    visibility,
+                );
+            }
+            ItemKind::Use(import) => return self.collect_import(module.id(), visibility, import),
+            ItemKind::InnerAttribute(attribute) if attribute.name().as_str() == "dialect" => {
+                return self.set_dialect(module.id(), attribute);
+            }
+            ItemKind::InnerAttribute(attribute) if attribute.name().as_str() == "macro_use" => {
+                return self.open_macros(module.id(), attribute);
+            }
+            ItemKind::InnerAttribute(attribute) if module.id() == self.names.root() => {
+                return if is_option(attribute) {
+                    Ok(())
+                } else {
+                    check_on_crate(attribute, self.is_rs_root)
+                };
+            }
+            ItemKind::InnerAttribute(attribute) => return refuse_inner(attribute),
+            ItemKind::Ghost { name, .. } => return Err((name.span(), Error::MisplacedItem)),
+            ItemKind::Shared { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::SharedState)));
+            }
+            ItemKind::Aux { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::AuxState)));
+            }
+            ItemKind::Param { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::ModelParam)));
+            }
+            ItemKind::VariantFlag { name } => {
+                return Err((name.span(), Error::Unsupported(Feature::VariantFlag)));
+            }
+            ItemKind::Invariant { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::StateInvariant)));
+            }
+            ItemKind::Transition { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::StateTransition)));
+            }
+            ItemKind::Proc { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::Process)));
+            }
+            ItemKind::Property { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::TemporalProperty)));
+            }
+            ItemKind::Fair { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::Fairness)));
+            }
+            ItemKind::Refines { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::Refinement)));
+            }
+            ItemKind::Model { .. } => {
+                return Err((item.span(), Error::Unsupported(Feature::ModelBlock)));
+            }
+            ItemKind::Machine { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::StateMachine)));
+            }
+            ItemKind::StateVar { .. }
+            | ItemKind::State { .. }
+            | ItemKind::Entry { .. }
+            | ItemKind::Handler { .. }
+            | ItemKind::Defer { .. }
+            | ItemKind::Timeout { .. }
+            | ItemKind::ReceiveArm { .. }
+            | ItemKind::ReceiveTimeout { .. } => {
+                return Err((item.span(), Error::Unsupported(Feature::StateMachine)));
+            }
+            ItemKind::Spec { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::Specification)));
+            }
+            ItemKind::Action { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::Specification)));
+            }
+            ItemKind::Monitor { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::Monitor)));
+            }
+            ItemKind::Expect { verdict, .. } => {
+                return Err((verdict.span(), Error::Unsupported(Feature::Expectation)));
+            }
+            ItemKind::GhostUse(_) if self.names.is_block(module.id()) => {
+                return Err((item.span(), Error::MisplacedItem));
+            }
+            ItemKind::GhostUse(_) => return check_ghost_use(item),
+            ItemKind::Broken | ItemKind::Macro { .. } => return Ok(()),
+            ItemKind::Extern { .. } | ItemKind::Module { .. } => return Ok(()),
+        };
+
+        let own_name = if name.as_str() == "_" {
+            "unnamed-constant"
+        } else if defines {
+            "unnamed-definition"
+        } else {
+            name.as_str()
+        };
+        let path = self.path_for(module, item, own_name);
+        self.hoist_from(module.id(), &path, item);
+        bind(
+            &mut self.names,
+            module.id(),
+            name,
+            namespaces,
+            Target::Item(path.id()),
+            visibility,
+        )?;
+        if let ItemKind::Struct(it) = written
+            && let Some(reach) = constructor_visibility(
+                &self.names,
+                module.id(),
+                complete_within(&self.names, item, visibility),
+                it.fields(),
+            )
+        {
+            bind(
+                &mut self.names,
+                module.id(),
+                name,
+                &[Namespace::Values],
+                Target::Item(path.id()),
+                reach,
+            )?;
+        }
+
+        let visibility = if find(item.attributes(), "test").is_some() {
+            at(name.span(), tests::export(&mut self.names, path.id(), item))?;
+            Visibility::Public
+        } else {
+            visibility
+        };
+
+        // It is declared first, since a variant's name may be taken only because of a collision.
+        let id = path.id();
+        self.declare(Declared {
+            item,
+            origin,
+            kind: Kind::of(&written),
+            path,
+            visibility,
+            home,
+            file,
+            foreign: None,
+        });
+        if let ItemKind::Enum(it) = written {
+            for index in 0..it.variants().len() {
+                let variant = it.variants().element(index);
+                bind(
+                    &mut self.names,
+                    id,
+                    variant.name(),
+                    namespaces_of(variant.fields()),
+                    Target::Variant(id, checked::to_u32(index)),
+                    visibility,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn declare(&mut self, mut entry: Declared<'s>) {
+        if matches!(entry.kind, Kind::Trait | Kind::Impl) {
+            push_families(&entry, &mut self.found.declared);
+        }
+        if matches!(entry.item.kind(), ItemKind::Impl(it) if it.polarity() == syntax::Polarity::Negative)
+        {
+            entry.kind = Kind::NegativeImpl;
+        }
+        self.found.declared.push(entry);
+    }
+
+    /// Says whether an expansion will take the item's place.
+    fn add_sites(&mut self, module: &FullName, item: Item<'s>) -> Outcome<bool> {
+        if (self.has_calls && !item.calls().is_empty())
+            || !early_bodies(self.writers, item).is_empty()
+        {
+            self.settle_items_in(item.span());
+            self.add_site(module, item, SiteKind::Calls);
+            return Ok(true);
+        }
+        for path in macro_derives(item)? {
+            self.add_site(module, item, SiteKind::Derive(path));
+        }
+        if self.is_tested {
+            return Ok(false);
+        }
+        if find(item.attributes(), "global_allocator").is_some() {
+            self.add_site(module, item, SiteKind::Allocator { by_layout: self.extension == Extension::Rs });
+        }
+        if module.id() == self.names.root() && may_be_run(item) && defined_path(item).is_none() {
+            self.add_site(module, item, SiteKind::Program);
+        }
+        Ok(false)
+    }
+
+    fn add_site(&mut self, module: &FullName, item: Item<'s>, kind: SiteKind<'s>) {
+        self.found.sites.push(Site {
+            file: self.file,
+            source: self.source,
+            module: module.clone(),
+            item,
+            span: item.span(),
+            input: item.written(),
+            kind,
+        });
+    }
+
+    fn define_macro(
+        &mut self,
+        module: &FullName,
+        item: Item<'s>,
+        name: Ident<'s>,
+        written: syntax::Input<'_>,
+    ) -> Outcome<()> {
+        let attributes = item.attributes();
+        for index in 0..attributes.len() {
+            check_on_module(attributes.element(index))?;
+        }
+        if is_built_in(name.as_str()) {
+            return Err((name.span(), Error::DuplicateName));
+        }
+
+        let path = self.fresh_path(module, &format!("{}!", name.as_str()));
+        let is_rooted = is_rooted(item)?;
+        if is_rooted && self.names.is_block(module.id()) {
+            return Err((name.span(), Error::MisplacedAttribute));
+        }
+        let mut rules = at(
+            name.span(),
+            Macro::new(self.names.root(), written, is_rooted).map_err(Error::Macro),
+        )?;
+        rules.set_home(MacroHome::new(self.source, name.as_str(), written));
+        crate::macros::helpers::declare(item, &mut rules)?;
+
+        let is_exported = find(item.attributes(), "macro_export").is_some();
+        self.found.macros.push(Defined {
+            module: module.id(),
+            path,
+            name,
+            rules,
+            is_exported,
+        });
+        Ok(())
+    }
+
+    fn is_left_out(&self, module: ItemId) -> bool {
+        matches!(self.files.get(&module), Some(found) if found.1.is_left_out)
+    }
+
+    fn add_submodule(&mut self, path: FullName, offset: u32) -> Result<(), Error> {
+        let (file, source) = *self.files.get(&path.id()).ok_or(Error::MissingModuleFile)?;
+        let order = self.found.end_stretch();
+        self.found.submodules.push(Submodule {
+            path,
+            file,
+            offset,
+            source,
+            order,
+        });
+        Ok(())
+    }
+
+    fn open_macros(&mut self, module: ItemId, attribute: syntax::Attribute<'s>) -> Outcome<()> {
+        if attribute.value().is_some() || !attribute.arguments().is_empty() {
+            return Err((attribute.name().span(), Error::MalformedAttribute));
+        }
+        // A body's calls look for its macros only among its own items.
+        if matches!(self.names.parent(module), Some(outer) if self.names.is_block(outer)) {
+            return Err((attribute.name().span(), Error::MisplacedAttribute));
+        }
+        self.found.open.push(module);
+        Ok(())
+    }
+
+    fn set_dialect(&mut self, module: ItemId, attribute: syntax::Attribute<'s>) -> Outcome<()> {
+        if self.found.dialects.iter().any(|it| it.0 == module) {
+            return Err((attribute.name().span(), Error::RepeatedDialect));
+        }
+        self.found
+            .dialects
+            .push((module, written_dialect(attribute)?));
+        Ok(())
+    }
+
+    fn set_prelude(&mut self, item: Item<'_>, module: ItemId) -> Result<(), Error> {
+        if string(item.attributes(), "lang") != Ok(Some("prelude")) {
+            return Err(Error::UnknownLangItem);
+        }
+        if self.names.prelude().is_some() {
+            return Err(Error::DuplicateLangItem);
+        }
+
+        self.names.set_prelude(module);
+        Ok(())
+    }
+
+    /// A function may have a type's name, but not its path. A program starts at the path `main`, so any
+    /// other item of that name in the root gets `item-1::main`.
+    fn path_for(&mut self, module: &FullName, item: Item<'s>, name: &str) -> FullName {
+        if name != "main" || module.id() != self.names.root() || is_named_main(item) {
+            return self.fresh_path(module, name);
+        }
+        let parent = module.counted(1);
+        self.found.counts.push(parent.clone());
+        self.fresh_path(&parent, name)
+    }
+
+    /// A second item with one name gets `item-2::name`, and so on, so that its path still ends in its name.
+    /// A name with a dash, as most impls have, gets `name-2`.
+    fn fresh_path(&mut self, module: &FullName, name: &str) -> FullName {
+        let first = module.child(name);
+        let Some(mut count) = self.path_counts.insert(String::from(first.as_str()), 1) else {
+            return first;
+        };
+        loop {
+            count = checked::to_u32(count as usize + 1);
+            let path = if name.contains("-") {
+                module.child(&format!("{name}-{count}"))
+            } else {
+                let parent = module.counted(count);
+                self.found.counts.push(parent.clone());
+                parent.child(name)
+            };
+
+            // An impl's own name may end in a number.
+            let text = String::from(path.as_str());
+            if !self.path_counts.contains_key(&text) {
+                self.path_counts.insert(text, 1);
+                self.path_counts.insert(String::from(first.as_str()), count);
+                return path;
+            }
+        }
+    }
+}
+
+pub(crate) fn bind(
+    names: &mut Names,
+    parent: ItemId,
+    name: Ident<'_>,
+    namespaces: &[Namespace],
+    target: Target,
+    visibility: Visibility,
+) -> Outcome<()> {
+    for &namespace in namespaces {
+        if !names.bind(Binding {
+            parent,
+            name: Name::new(name.as_str()),
+            namespace,
+            target,
+            visibility,
+        }) {
+            let error = match names.get(parent, name.as_str(), namespace) {
+                Some(_) => Error::DuplicateName,
+                None => Error::IdCollision,
+            };
+            return Err((name.span(), error));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a macro says `#[macro_export(local_inner_macros)]`.
+fn is_rooted(item: Item<'_>) -> Outcome<bool> {
+    let Some(export) = crate::attributes::find_only(item.attributes(), "macro_export")? else {
+        return Ok(false);
+    };
+    let arguments = export.arguments();
+    let is_rooted = arguments.len() == 1
+        && crate::attributes::is_word(arguments.element(0), "local_inner_macros");
+    if export.value().is_some() || !(is_rooted || arguments.is_empty()) {
+        return Err((export.name().span(), Error::MalformedAttribute));
+    }
+    Ok(is_rooted)
+}
+
+pub(crate) fn is_named_main(item: Item<'_>) -> bool {
+    matches!(item.kind(), ItemKind::Function(it) if it.name().as_str() == "main")
+}
+
+/// A library's `main` may have parameters.
+fn may_be_run(item: Item<'_>) -> bool {
+    is_named_main(item)
+        && matches!(item.kind(), ItemKind::Function(it) if it.parameters().is_empty())
+}
+
+pub(crate) fn visibility(
+    names: &Names,
+    module: ItemId,
+    written: syntax::Visibility<'_>,
+) -> Outcome<Visibility> {
+    let module = names.named_module(module);
+    match written {
+        syntax::Visibility::Public => Ok(Visibility::Public),
+        syntax::Visibility::Private => Ok(Visibility::Within(module)),
+        syntax::Visibility::Restricted(path) => {
+            let within = enclosing_module(names, module, path);
+            Ok(Visibility::Within(within.ok_or((path.span(), Error::InvalidVisibility))?))
+        }
+    }
+}
+
+/// The module that a visibility names, which has to be this one or one around it.
+fn enclosing_module(names: &Names, module: ItemId, path: syntax::Path<'_>) -> Option<ItemId> {
+    let segments = path.segments();
+    if path.qualifier().is_some() {
+        return None;
+    }
+    let (mut found, mut may_climb) = (module, true);
+    for index in 0..segments.len() {
+        let segment = segments.element(index);
+        if !matches!(segment.arguments(), SegmentArguments::None) {
+            return None;
+        }
+        let name = segment.name().as_str();
+        found = match name {
+            "crate" if index == 0 => names.root(),
+            "self" if index == 0 => module,
+            "super" if may_climb => names.named_parent(found)?,
+            _ if index == 0 => return None,
+            _ => toward(names, found, module, name)?,
+        };
+        may_climb = name == "self" || name == "super";
+    }
+    Some(found)
+}
+
+/// The child of `outer` that holds `inner`, if it has this name.
+fn toward(names: &Names, outer: ItemId, inner: ItemId, name: &str) -> Option<ItemId> {
+    let mut current = inner;
+    loop {
+        let parent = names.named_parent(current)?;
+        if parent == outer {
+            return if names.path_of(current)?.last() == name {
+                Some(current)
+            } else {
+                None
+            };
+        }
+        current = parent;
+    }
+}
+
+/// A struct's visibility, but no wider than its crate if it is `#[non_exhaustive]`.
+fn complete_within(names: &Names, item: Item<'_>, visibility: Visibility) -> Visibility {
+    if visibility == Visibility::Public && is_non_exhaustive(item.attributes()) {
+        Visibility::Within(names.root())
+    } else {
+        visibility
+    }
+}
+
+/// A constructor is as visible as its struct and each field. A struct with braces has none.
+fn constructor_visibility(
+    names: &Names,
+    module: ItemId,
+    of_struct: Visibility,
+    fields: Fields<'_>,
+) -> Option<Visibility> {
+    let list = match fields {
+        Fields::Named(_) => return None,
+        Fields::Unit => return Some(of_struct),
+        Fields::Tuple(list) => list,
+    };
+
+    let mut least = of_struct;
+    for index in 0..list.len() {
+        if let Ok(Visibility::Within(inner)) = visibility(
+            names,
+            module,
+            list.element(index).visibility(),
+        )
+            && names.can_see(inner, least)
+        {
+            least = Visibility::Within(inner);
+        }
+    }
+    Some(least)
+}
+
+fn namespaces_of(fields: Fields<'_>) -> &'static [Namespace] {
+    match fields {
+        Fields::Named(_) => &[Namespace::Types],
+        Fields::Unit | Fields::Tuple(_) => &NAMESPACES,
+    }
+}

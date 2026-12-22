@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The history of a program that has only thread 0.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use all
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, learn, message_at_age, messages_at,
+    record_access, same_location, sees_conflicts, set_messages
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done, impossible, require, ◌>>=◌
+from RattleMirOptimizer.Proofs.Lists use snoc_length
+from RattleOneThread.Proofs.Contents use Current, Extends, by_test, still_current
+from native.Bool use eqb
+from native.List use length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsLatest : Memory → (count : ℕ) → Location → List Message → Type 0
+IsLatest _ _ _ [] = Unit
+IsLatest memory count at (first ∷ _) = first.access < count × Current memory at first.bytes
+
+pub record Solo (memory : Memory) (history : History) : Type 0 where
+  pub sees_all : (access : ℕ) → access < length history.accesses → history.views 0 access ≡ true
+  -- The latest message has been seen, and is what memory holds.
+  pub latest : (at : Location) → IsLatest memory (length history.accesses) at (history.messages at)
+
+latest_later : (old new : Memory) (count more : ℕ) (at : Location) (list : List Message)
+    → count ≤ more
+    → ((bytes : Bytes) → Current old at bytes → Current new at bytes)
+    → IsLatest old count at list
+    → IsLatest new more at list
+latest_later _ _ _ _ _ [] _ _ _ = tt
+latest_later _ _ _ _ _ (first ∷ _) longer keeps (early, now) =
+    (omega only (longer, early), keeps first.bytes now)
+
+abbrev pub recorded : Access → History → History
+recorded new history = learn 0 (eqb (length history.accesses)) (record history {
+  accesses = history.accesses ++ [ new ];
+  messages = λ other. cond (new.writes && collide other new.location) [] (history.messages other);
+})
+
+all_seen : (view : View) (new : Access) (first : ℕ) (list : List Access)
+    → ((i : ℕ) → i < first + length list → view i ≡ true)
+    → sees_conflicts view new first list ≡ true
+all_seen _ _ _ [] _ = refl
+all_seen view new first (old ∷ rest) sees =
+    let count : length (old ∷ rest) ≡ suc (length rest) = refl in
+    let here = sees first (omega only count) in
+    let later = all_seen view new (first + 1) rest λ i below. sees i (omega only (count, below)) in
+    rw (here, later) (grind_qf only here)
+
+mod _ {memory : Memory} {history : History} (it : Solo memory history) where
+  pub records : (new : Access) → record_access 0 new history ≡ done (recorded new history)
+  records new =
+      ap (λ test. require test >>= λ _. done (recorded new history))
+        (all_seen (history.views 0) new 0 history.accesses
+          λ i below. it.sees_all i (omega only below))
+
+  pub after_record : (later : Memory) (new : Access)
+      → ((at : Location) (bytes : Bytes)
+          → new.writes && collide at new.location ≡ false
+          → Current memory at bytes
+          → Current later at bytes)
+      → Solo later (recorded new history)
+  after_record later new keeps =
+      let count = snoc_length history.accesses new in
+      record {
+        sees_all = λ access below.
+            by_test (eqb (length history.accesses) access) (λ is. rw is)
+              λ is_not.
+                let earlier = it.sees_all access (grind_qf only (count, below, is_not)) in
+                rw (is_not, earlier);
+        latest = λ at.
+            let Goal = λ (test : Bool).
+              IsLatest later (length (history.accesses ++ [ new ])) at
+                (cond test [] (history.messages at)) in
+            by_test (new.writes && collide at new.location) (λ is. subst Goal (sym is) tt)
+              λ is_not. subst Goal (sym is_not) (
+                latest_later memory later _ _ at (history.messages at) (omega only count)
+                  (λ bytes. keeps at bytes is_not) (it.latest at));
+      }
+
+  pub after_learning : (view : View) → Solo memory (learn 0 view history)
+  after_learning view = record {
+    sees_all = λ access below.
+        let seen = it.sees_all access below in
+        let more : view access || history.views 0 access ≡ true = grind_qf only seen in more;
+    latest = it.latest;
+  }
+
+  pub after_growing : {later : Memory} → Extends memory later → Solo later history
+  after_growing {later} extends = record {
+    sees_all = it.sees_all;
+    latest = λ at.
+        latest_later memory later _ _ at (history.messages at) omega (λ _. still_current extends)
+          (it.latest at);
+  }
+
+  pub after_keeping : (later : Memory)
+      → ((at : Location) (bytes : Bytes) → Current memory at bytes → Current later at bytes)
+      → Solo later history
+  after_keeping later keeps = record {
+    sees_all = it.sees_all;
+    latest = λ at.
+        latest_later memory later _ _ at (history.messages at) omega (keeps at) (it.latest at);
+  }
+
+  pub after_message : (at : Location) (new : Message) (rest : List Message)
+      → new.access < length history.accesses
+      → Current memory at new.bytes
+      → Solo memory (set_messages at (new ∷ rest) history)
+  after_message at new rest made now = record {
+    sees_all = it.sees_all;
+    latest = λ other.
+        let Goal = λ (test : Bool).
+          IsLatest memory (length history.accesses) other
+            (cond test (new ∷ rest) (history.messages other)) in
+        by_test (same_location other at)
+          (λ is.
+            let block : at.block ≡ other.block = grind_qf only is in
+            let start : at.addresses.start ≡ other.addresses.start = grind_qf only is in
+            let size : at.addresses.size ≡ other.addresses.size = grind_qf only is in
+            let same : at ≡ other = λ i. record {
+              block = block i;
+              addresses = record { start = start i; size = size i };
+            } in
+            subst Goal (sym is) (made, subst (λ own. Current memory own new.bytes) same now))
+          λ is_not. subst Goal (sym is_not) (it.latest other);
+  }
+
+  mod _ (at : Location) (current : Bytes) where
+    abbrev listed : List Message → List Message
+    listed list = messages_at at current (record history { messages = λ _. list })
+
+    pub reads_latest : (view : View)
+        → Current memory at current
+        → (found : Message) × (message_at_age view 0 (messages_at at current history) ≡ done found)
+          × (found.bytes ≡ current)
+    reads_latest view now = by_list (history.messages at) (it.latest at)
+      where
+        by_list : (list : List Message)
+            → IsLatest memory (length history.accesses) at list
+            → (found : Message) × (message_at_age view 0 (listed list) ≡ done found)
+              × (found.bytes ≡ current)
+        by_list [] _ = (_, refl, refl)
+        by_list (first ∷ _) latest = (first, refl, latest.1.is_seen ∙ sym now.is_seen)
+
+    pub reads_no_older : (view : View) (age : ℕ)
+        → ((access : ℕ) → history.views 0 access ≡ true → view access ≡ true)
+        → message_at_age view (suc age) (messages_at at current history) ≡ impossible
+    reads_no_older view age wider = by_list (history.messages at) (it.latest at)
+      where
+        by_list : (list : List Message)
+            → IsLatest memory (length history.accesses) at list
+            → message_at_age view (suc age) (listed list) ≡ impossible
+        by_list [] _ =
+            let test =
+              all (λ (newer : Message). not (view newer.access)) (take (suc age) (listed [])) in
+            by_test test (λ holds. rw holds) λ fails. rw fails
+        by_list (first ∷ _) latest =
+            let seen = wider first.access (it.sees_all first.access latest.0) in rw seen

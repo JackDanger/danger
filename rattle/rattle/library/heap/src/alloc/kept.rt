@@ -1,0 +1,193 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Freed blocks that had pages of their own stay mapped here, so that a later request finds its pages ready.
+//!
+//! Each doubling of size up to 64 MiB has slots of its own. Those below 8 MiB have 16, since many threads may each
+//! hold one block. Larger ones have fewer, so about 400 MiB at most stays resident, or twice that if they shrank.
+
+use core::marker::Owns;
+use core::operations::{addr, load, swap, unmap_pages, with_addr};
+use super::{END, header_of, lent};
+use crate::{shared, vacant};
+
+const SLOTS: usize = 85;
+
+/// The first slots are for every size below this.
+const FIRST_LIMIT: usize = 524288;
+
+/// A block that suits, among those kept for sizes like `like`, or null.
+pub fn take(size: usize, like: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align }
+    ensures* { specs.kept.taken result size align }
+{
+    let end = end_slot(like);
+    let mut slot = first_slot(like);
+    while slot < end {
+        unsafe {
+            let block = replace(slot, 0 as *mut u8);
+            if suits(block, size, align) {
+                return block;
+            }
+            unmap(replace(slot, block));
+        }
+        slot += 1;
+    }
+    0 as *mut u8
+}
+
+/// For a block that is growing. The more room it gets, the less it is copied.
+pub fn take_roomy(size: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align }
+    ensures* { specs.kept.taken result size align }
+{
+    let loan = lent::reserve();
+    if loan == lent::NO_LOAN {
+        return take(size, size, align);
+    }
+    let mut like = lent::room_for(size);
+    while like > size {
+        let block = take(size, like, align);
+        if unsafe { addr(block) } != 0 {
+            lent::settle(loan, unsafe { addr(block) });
+            return block;
+        }
+        like /= 2;
+    }
+    lent::settle(loan, 0);
+    take(size, size, align)
+}
+
+pub fn has(size: usize) -> bool {
+    let block = take(size, size, 1);
+    unsafe { keep(block, size) };
+    unsafe { addr(block) != 0 }
+}
+
+/// Keeps a block that held `size` bytes. If the slots for that size are full, it unmaps the oldest.
+pub unsafe fn keep(mut block: *mut u8, size: usize)
+    requires* { specs.kept.unused block }
+{
+    lent::repay(unsafe { addr(block) });
+    let like = kept_like(size, unsafe { room_of(block) });
+    let end = end_slot(like);
+    let mut slot = first_slot(like);
+    while slot < end && unsafe { addr(block) } != 0 {
+        block = unsafe { replace(slot, block) };
+        slot += 1;
+    }
+    unsafe { unmap(block) }
+}
+
+/// Unmaps every kept block, and the empty segments that the heaps keep.
+pub fn release() {
+    let mut slot = 0;
+    while slot < SLOTS {
+        unsafe { unmap(replace(slot, 0 as *mut u8)) };
+        slot += 1;
+    }
+    unsafe { vacant::clear(shared::spares()) };
+}
+
+/// A block that held less than half of its room goes with those that would fill it.
+fn kept_like(size: usize, room: usize) -> usize {
+    if room / 2 > size {
+        room - room / 64
+    } else {
+        size
+    }
+}
+
+unsafe fn room_of(block: *mut u8) -> usize
+    requires* { specs.kept.unused block }
+    ensures* { specs.kept.unused block }
+{
+    let address = unsafe { addr(block) };
+    if address == 0 {
+        return 0;
+    }
+    let header = header_of(address);
+    let end = unsafe { load(with_addr(block, header + END) as *const *mut u8) };
+    let end = unsafe { addr(end) };
+    end - address
+}
+
+fn first_slot(size: usize) -> usize
+    ensures { result ≤ specs.kept.slots }
+{
+    slots_below(size / FIRST_LIMIT)
+}
+
+/// The first slot of the next doubling.
+fn end_slot(size: usize) -> usize
+    ensures { result ≤ specs.kept.slots }
+{
+    slots_below(size / FIRST_LIMIT * 2 + 1)
+}
+
+fn slots_below(units: usize) -> usize
+    ensures { result ≤ specs.kept.slots }
+{
+    match units {
+        0 => 0,
+        1 => 16,
+        2..4 => 32,
+        4..8 => 48,
+        8..16 => 64,
+        16..32 => 80,
+        32..64 => 82,
+        64..128 => 84,
+        _ => SLOTS,
+    }
+}
+
+unsafe fn suits(block: *mut u8, size: usize, align: usize) -> bool
+    requires { specs.IsAlignment align }
+    requires* { specs.kept.unused block }
+    ensures* { specs.kept.tested result-mir block size align }
+{
+    let address = unsafe { addr(block) };
+    if address == 0 || address & (align - 1) != 0 {
+        return false;
+    }
+    let header = header_of(address);
+    let end = unsafe { load(with_addr(block, header + END) as *const *mut u8) };
+    size <= unsafe { addr(end) } - address
+}
+
+unsafe fn unmap(block: *mut u8)
+    requires* { specs.kept.unused block }
+{
+    if unsafe { addr(block) } == 0 {
+        return;
+    }
+    let header = header_of(unsafe { addr(block) });
+    unsafe {
+        let start = load(with_addr(block, header) as *const *mut u8);
+        let end = load(with_addr(block, header + END) as *const *mut u8);
+        unmap_pages(start, addr(end) - addr(start));
+    }
+}
+
+/// Swaps `block` with what the slot holds. A slot past the last holds nothing.
+unsafe fn replace(slot: usize, block: *mut u8) -> *mut u8
+    requires* { specs.kept.unused block }
+    ensures* { specs.kept.unused result }
+{
+    if slot >= SLOTS {
+        return block;
+    }
+    unsafe { swap(&raw const KEPT.0[slot] as *mut *mut u8, block) }
+}
+
+struct Kept([*mut u8; SLOTS]);
+
+unsafe impl Owns for Kept {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.kept.all_kept Self-mir };
+}
+
+unsafe impl Sync for Kept {}
+
+static KEPT: Kept = Kept([0 as *mut u8; SLOTS]);

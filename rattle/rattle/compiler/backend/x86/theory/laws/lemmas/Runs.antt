@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the vector rows leave in a state, as operations on lanes of numbers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Vreg, Width
+from Rattle.x64.specs.Meaning use lane_of, longer, meaning
+from Rattle.x64.specs.Mixes use by_top, mixed
+from Rattle.x64.specs.Places use Src, xm_of
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use
+    Op-Type as Op, Xm, vector-Lane as Lane, vector-Long as Long, vector-Mix as Mix
+from Rattle.x64_theory.specs.Lemmas.FloatLanes use doubled_is, fused_lanes_is
+from Rattle.x64_theory.specs.Lemmas.Floats use on_three
+from Rattle.x64_theory.specs.Lemmas.Packed use grown_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use
+    broadcast_law, extract_long_law, insert_long_law, lane_all, pshufd_law, shuffled, signs_law,
+    vpermq_law
+from RattleIeee.Float use binary32, binary64
+from RattleLemmas.Floats use convert, from_int
+from RattleLemmas.Instructions use move, perform, to_whole
+from RattleLemmas.Lanes use join_lanes, lanes, lanewise3, map_lanes, sign_mask
+from RattleLemmas.Processor use get_whole, set_gpr, set_vec, set_whole
+from RattleLemmas.Widths use Width as W, bits, bytes, w128, w32, w64, w8
+from RattleLemmas.Words use replace_low, sign_extend, twice
+from X86.Syntax.Operand use Length
+from native.Nat use mod-lt, one-le-pow
+from std.Bool use Bool, cond
+from std.List use map
+from std.Option use some
+from std.Path use ap, fun_ext, refl, ◌≡◌
+
+abbrev pub fmas : ℕ → Mix → ℕ → ℕ → ℕ → ℕ
+fmas n Mix.Singles = lanewise3 n w32 (on_three binary32)
+fmas n Mix.Doubles = lanewise3 n w64 (on_three binary64)
+fmas n Mix.Tops = lanewise3 n w8 by_top
+
+pub mixed_is : (n : ℕ) (t : Mix) (a b c : ℕ) → n % 8 ≡ 0 → mixed n t a b c ≡ fmas n t a b c
+mixed_is n Mix.Singles a b c h = fused_lanes_is n binary32 a b c h
+mixed_is n Mix.Doubles a b c h = fused_lanes_is n binary64 a b c h
+mixed_is n Mix.Tops a b c h = refl
+
+abbrev pub grown_lanes : ℕ → Bool → W → W → ℕ → ℕ
+grown_lanes n s w v a = join_lanes v (map (cond s (sign_extend w v) λ x. x) (lanes n w a))
+
+pub doubles : (w : Width) → bits (width w) ≤ bits (twice (width w))
+doubles Width.W8 = omega
+doubles _ = omega
+
+mod _ (c : Core) where
+  abbrev pub Whole : Op → ℕ → ℕ → Type 0
+  Whole o d v = perform (meaning o) c ≡ some (set_whole c d v)
+
+  abbrev pub Low : Op → ℕ → ℕ → Type 0
+  Low o d v = perform (meaning o) c ≡ some (set_vec c d v)
+
+  abbrev pub Word : Op → ℕ → ℕ → Type 0
+  Word o d v = perform (meaning o) c ≡ some (set_gpr c d v)
+
+  abbrev pub Moves : Op → Src → ℕ → (ℕ → ℕ) → Type 0
+  Moves o p d g = perform (meaning o) c ≡ perform (move p (to_whole d) g) c
+
+  wide-lt : (x n : ℕ) → get_whole c x n < 256 ^ n
+  wide-lt x n = mod-lt _ (one-le-pow n 256 omega)
+
+  pub pshufd-runs : (d x : Vreg) (k : ℕ) → Low (Op.Pshufd d x k) d.n (shuffled 16 k w32 (c.vec x.n))
+  unfolding perform meaning
+  pshufd-runs d x k = ap (λ (v : ℕ). some (set_vec c d.n v)) (pshufd_law k _)
+
+  pub fma-runs : (t : Mix) (d x y : Vreg)
+      → Low (Op.MixLanes t d x (Xm.Xmm y)) d.n (fmas 16 t (c.vec x.n) (c.vec y.n) (c.vec d.n))
+  unfolding perform meaning
+  fma-runs t d x y = ap (λ (v : ℕ). some (set_vec c d.n v)) (mixed_is 16 t _ _ _ refl)
+
+  pub long-pshufd : (d x : Vreg) (k : ℕ)
+      → Whole
+          (Op.Long (Long.Pshufd d x k))
+          d.n
+          (map_lanes 32 w128 (shuffled 16 k w32) (get_whole c x.n 32))
+  unfolding perform meaning longer
+  long-pshufd d x k =
+      ap (λ (v : ℕ). some (set_whole c d.n v))
+        (ap (λ (g : ℕ → ℕ). map_lanes 32 w128 g (get_whole c x.n 32)) (fun_ext (pshufd_law k)))
+
+  pub long-fma : (t : Mix) (d x y : Vreg)
+      → Whole
+          (Op.Long (Long.Mix t d x (Xm.Xmm y)))
+          d.n
+          (fmas 32 t (get_whole c x.n 32) (get_whole c y.n 32) (get_whole c d.n 32))
+  unfolding perform meaning longer
+  long-fma t d x y = ap (λ (v : ℕ). some (set_whole c d.n v)) (mixed_is 32 t _ _ _ refl)
+
+  pub long-grow : (s : Bool) (u v : Width) (d x : Vreg)
+      → bits (width u) ≤ bits (width v)
+      → Whole
+          (Op.Long (Long.Grow s u v d x))
+          d.n
+          (grown_lanes (32 * bytes (width u) / bytes (width v)) s (width u) (width v) (c.vec x.n))
+  unfolding perform meaning longer
+  long-grow s u v d x h =
+      ap (λ (v : ℕ). some (set_whole c d.n v)) (grown_law _ s (width u) (width v) _ h)
+
+  pub long-widen : (s : Bool) (w : Width) (d : Vreg) (p : Xm)
+      → Moves
+          (Op.Long (Long.Widen s w d p))
+          (xm_of w128 p)
+          d.n
+          (grown_lanes 16 s (width w) (twice (width w)))
+  unfolding meaning longer
+  long-widen s w d p =
+      ap (λ (g : ℕ → ℕ). perform (move (xm_of w128 p) (to_whole d.n) g) c)
+        (fun_ext λ a. grown_law 16 s (width w) (twice (width w)) a (doubles w))
+
+  pub long-broadcast : (w : Width) (d : Vreg) (p : Lane)
+      → Moves (Op.Long (Long.Broadcast w d p)) (lane_of (width w) p) d.n (lane_all 32 (width w))
+  unfolding meaning longer
+  long-broadcast w d p =
+      ap (λ (g : ℕ → ℕ). perform (move (lane_of (width w) p) (to_whole d.n) g) c)
+        (fun_ext (broadcast_law Length.v256 (width w)))
+
+  pub long-insert : (d x y : Vreg) (up : Bool)
+      → c.vec y.n < 2 ^ 128
+      → Whole (Op.Long (Long.Insert d x y up)) d.n (
+          cond up
+            (get_whole c x.n 32 % 2 ^ 128 + 2 ^ 128 * c.vec y.n)
+            (replace_low w128 (get_whole c x.n 32) (c.vec y.n)))
+  unfolding perform meaning longer
+  long-insert d x y up h =
+      ap (λ (v : ℕ). some (set_whole c d.n v)) (insert_long_law up _ _ (wide-lt x.n 32) h)
+
+  pub long-extract :
+      (d x : Vreg) → Low (Op.Long (Long.Extract d x)) d.n (get_whole c x.n 32 / 2 ^ 128)
+  unfolding perform meaning longer
+  long-extract d x = ap (λ (v : ℕ). some (set_vec c d.n v)) (extract_long_law _ (wide-lt x.n 32))
+
+  pub long-signs : (w : Width) (d : Reg) (x : Vreg)
+      → Word (Op.Long (Long.Signs w d x)) d.n (sign_mask 32 (width w) (get_whole c x.n 32))
+  unfolding perform meaning longer
+  long-signs w d x = ap (λ (v : ℕ). some (set_gpr c d.n v)) (signs_law Length.v256 (width w) _)
+
+  pub long-vpermq : (d x : Vreg) (k : ℕ)
+      → Whole (Op.Long (Long.Vpermq d x k)) d.n (shuffled 32 k w64 (get_whole c x.n 32))
+  unfolding perform meaning longer
+  long-vpermq d x k = ap (λ (v : ℕ). some (set_whole c d.n v)) (vpermq_law k _)
+
+  pub long-floats : (ints : Bool) (d x : Vreg)
+      → Whole (Op.Long (Long.WidenFloats ints d (Xm.Xmm x))) d.n (
+          join_lanes w64
+            (map (cond ints (from_int binary64 w32) (convert binary64)) (lanes 16 w32 (c.vec x.n))))
+  unfolding perform meaning longer
+  long-floats ints d x = ap (λ (v : ℕ). some (set_whole c d.n v)) (doubled_is ints _)

@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The foreign code that a program may have and still be optimized.
+--
+-- It computes with numbers, and reaches memory only through its arguments. So it makes no call, and
+-- can't tell one block from another or keep a pointer.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌
+from RattleDenotation.Denotation use aborting
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleDenotation.Program use no_foreign_code
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Syntax use AbortKind, FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, aggregate, any_bytes, byte, no_provenance, ptr, to_block, unit
+from RattleTrees.Node use choose, fault, op, ω, ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, node, pure, ◌>>=◌
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- An access has the provenance of the argument with that index.
+pub data Script : Type 0 where
+  returns : Value → Script
+  faults : Script
+  aborts : AbortKind → Script
+  chooses : (ℕ → Script) → Script
+  loads : (argument address size : ℕ) → ((ℕ → Option ℕ) → Script) → Script
+  stores : (argument address size : ℕ) (numbers : ℕ → ℕ) → Script → Script
+  -- It goes on with the first number that passes, if there is one.
+  counts : (passes : ℕ → Bool) → (ℕ → Script) → Script
+
+abbrev pub is_plain : Value → Bool
+is_plain (ptr it) = elim it.provenance [ no_provenance ↦ true | _ ↦ false ]
+is_plain (any_bytes _ _) = false
+is_plain (aggregate _ _ _) = false
+is_plain _ = true
+
+abbrev pub provenance_in : Value → Provenance
+provenance_in (ptr it) = it.provenance
+provenance_in _ = no_provenance
+
+abbrev pub provenances : List Value → (argument : ℕ) → Provenance
+provenances arguments k = provenance_in (get_or arguments k unit)
+
+abbrev pub number_in : Byte → Option ℕ
+number_in (byte n _) = some n
+number_in _ = none
+
+abbrev pub counting : (ℕ → Bool) → ℕ → Tree (Op ⊕ Call) (ℕ ⊎ ℕ)
+counting passes n = pure (cond (passes n) (inr n) (inl (suc n)))
+
+abbrev pub pointer_at : Provenance → (address : ℕ) → Pointer
+pointer_at provenance address = record { address = address; provenance = provenance }
+
+abbrev pub run : ((argument : ℕ) → Provenance) → Script → Tree (Op ⊕ Call) Value
+run _ (returns value) = cond (is_plain value) (pure value) (node fault)
+run _ faults = node fault
+run _ (aborts kind) = aborting kind
+run from (chooses next) = node (choose ω λ n. run from (next n))
+run from (loads k address size next) = node (
+    op (inl (on_memory (load (pointer_at (from k) address) size 1)))
+      λ found. run from (next λ i. number_in (found i)))
+run from (stores k address size numbers next) = node (
+    op
+      (inl (on_memory
+          (store (pointer_at (from k) address) size 1 λ i. byte (numbers i % 256) no_provenance)))
+      λ _. run from next)
+run from (counts passes next) = iterate (counting passes) 0 >>= λ n. run from (next n)
+
+-- What a script is told of an argument. Its index takes the place of its provenance.
+abbrev pub seen : (argument : ℕ) → Value → Value
+seen k (ptr it) = ptr (pointer_at (to_block k) it.address)
+seen _ other = cond (is_plain other) other unit
+
+abbrev pub all_seen : (first : ℕ) → List Value → List Value
+all_seen _ [] = []
+all_seen first (it ∷ rest) = seen first it ∷ all_seen (first + 1) rest
+
+abbrev pub Foreign : Type 0
+Foreign = FunctionId → (arguments : List Value) (result : Concrete) → Tree (Op ⊕ Call) Value
+
+pub record IsTame (foreign : Foreign) : Type 0 where
+  pub script : FunctionId → List Value → Concrete → Script
+  pub follows : (id : FunctionId) (arguments : List Value) (result : Concrete)
+      → foreign id arguments result
+        ≡ run (provenances arguments) (script id (all_seen 0 arguments) result)
+
+abbrev pub no_code_is_tame : IsTame no_foreign_code
+no_code_is_tame = record { script = λ _ _ _. faults; follows = λ _ _ _. refl }

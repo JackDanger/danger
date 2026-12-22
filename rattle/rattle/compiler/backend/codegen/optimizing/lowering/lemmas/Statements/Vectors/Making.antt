@@ -1,0 +1,388 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation on vectors that reads three operands, and makes lanes, words or one scalar.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_lanes.specs.Lanes use IsVectorOf
+from Rattle.o3_lanes.specs.Lemmas.Numbers use byte_in_words
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use image_size
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use bytes_grow
+from Rattle.o3_rules.specs.Lemmas.Values.Lanes use
+    follows_less, lacks_lanes, lacks_whole, read_or_lack, reads_lanes, reads_whole
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_number, image_of_typed
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use found_or, typed_size
+from Rattle.o3_rules.specs.Lemmas.Values.Vectors use IsOfLanes
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Run, size_in, size_of, types
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, provenance_of
+from Rattle.o3_tracking.specs.Operations use bytes_in
+from Rattle.o3_tracking.specs.Reading.Vectors use CanOperate, inputs_of, needs_nans
+from Rattle.to_mid.specs.Internal.Moves use Part
+from Rattle.to_mid.specs.Internal.Statements use Fits, LowersStatement
+from Rattle.to_mid.specs.Internal.Temporaries use World, floats_of
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    AreParts, Bits, Inputs, IsLanesAt, IsPart, IsSideOf, MakesLanes, MakesWords, ShowAll, Yields,
+    YieldsWord, in_words
+from Rattle.to_mid.specs.Internal.Words.Ways use SetsParts, SetsScalar
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use then_when
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use computing_advances
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Parts use lowers_parts
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Sides use
+    AreSeen, IsShown, fits_word, side_is_seen
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Types use
+    IsVectorType, image_of_numbers, vector_size, vector_type
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, vector-Lanes as Lanes,
+    vector-Side as Side
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Renaming use LackOne
+from RattleDenotation.Context use has_type
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Vectors use plan_for
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use Ty, VectorOp, vector
+from RattleLanguage.Value use Value, byte, no_provenance
+from native.List use get_elem?, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub operates_less :
+    (it : Run) (locals : Locals) (ty : Ty) (operation : VectorOp) (Holds Less : Value → Type 0)
+    → ((value : Value) → Holds value → Less value)
+    → CanOperate it.context locals Holds ty operation
+    → CanOperate it.context locals Less ty operation
+operates_less it locals ty operation _ _ less (nans, follows) = (nans,
+    follows_less
+      (plan_for it.context locals ty (cond (needs_nans it.context locals operation) nans 0)
+        operation)
+      less follows)
+
+places : (w : Width) (total words offset : ℕ)
+    → words * 8 ≡ total * bytes_in w
+    → offset < words * 8
+    → offset < total * bytes_in w × (offset / 8 < words) × (offset ≡ offset / 8 * 8 + offset % 8)
+places _ _ _ _ same inside = omega only (same, inside)
+
+of_words : (w : Width) (total many : ℕ) (bits words : Bits) (image : Bytes)
+    → many * 8 ≡ total * bytes_in w
+    → ((index : ℕ) → index < total → in_words w words index ≡ bits index)
+    → IsOfLanes total (bytes_in w) bits image
+    → IsOfLanes many 8 words image
+of_words w total many _ words _ same each is_of offset inside =
+    let (within, listed, split) = places w total many offset same inside in
+    elim (is_of offset within) [
+      | inl blank ↦ inl blank
+      | inr (index, i, is_lane, is_byte, place, spelled) ↦ inr (offset / 8, offset % 8, listed,
+          omega only, split,
+          spelled
+            ∙ ap (λ n. byte n no_provenance)
+                (ap (λ n. word_bytes n i) (sym (each index is_lane))
+                  ∙ byte_in_words w words index i is_byte
+                  ∙ ap (λ at. word_bytes (words (at / 8)) (at % 8)) (sym place)))
+    ]
+
+mod _ (old new : Lowering) (middle : Builder) (local : ℕ) (operation : VectorOp) (a b c : Operand)
+    (first second third : Side)
+    (reads : inputs_of local operation ≡ [ operand_of a, operand_of b, operand_of c ])
+    (sides : IsSideOf old a first × IsSideOf old b second × IsSideOf old c third) where
+  abbrev pub Seen : Run → Known → Inputs → Type 0
+  Seen it known = AreSeen it.context known.locals a b c first second third
+
+  -- The local's type, in a call of the function.
+  pub record IsTarget (it : Run) (graph : Graph) (ty : Ty) : Type 1 where
+    pub fits : Fits it graph old
+    pub is_shut : it.plan.is_open local ≡ false
+    pub exists : get_elem? (types it) local ≡ some ty
+
+  mod _ (parts : List Part) (size : ℕ) (Has Gives : World → Regs → Inputs → Type 0)
+      (Result : Run → Ty → Inputs → Value → Type 0) where
+    pub record IsMadeOf (it : Run) (inputs : Inputs) (value : Value) : Type 0 where
+      pub image : Bytes
+      pub is_image : IsImage it.context.declarations value image
+      pub is_whole : length parts * size ≡ size_of it local
+      pub computes : (world : World) (regs : Regs)
+          → floats_of world ≡ it.call.scene.floats
+          → ShowAll world regs first second third inputs
+          → Has world regs inputs
+            × (Gives world regs inputs
+                → (words : Bits) × AreParts world regs old.out size words parts
+                  × IsOfLanes (length parts) size words image)
+
+    abbrev Good : Run → Graph → Known → Value → Type 0
+    Good it graph known value =
+        (inputs : Inputs) × (ty : Ty) × (get_elem? (types it) local ≡ some ty)
+        × Result it ty inputs value
+        × (IsShown old it graph known first inputs.first
+            × IsShown old it graph known second inputs.second
+            × IsShown old it graph known third inputs.third)
+
+    pub lowers_sides :
+        Yields old.out middle Has Gives
+        → SetsParts (record old { out = middle }) new local parts
+        → ((it : Run) (graph : Graph) (known : Known) (ty : Ty) (Holds : Value → Type 0)
+            → IsTarget it graph ty
+            → LackOne it.context known.locals (inputs_of local operation)
+            → CanOperate it.context known.locals Holds ty operation)
+        → ((it : Run) (graph : Graph) (known : Known) (ty : Ty) (inputs : Inputs)
+            → IsTarget it graph ty
+            → Seen it known inputs
+            → CanOperate it.context known.locals (Result it ty inputs) ty operation)
+        → ((it : Run) (graph : Graph) (ty : Ty) (inputs : Inputs) (value : Value)
+            → IsTarget it graph ty
+            → has_type it.context value ty ≡ true
+            → Result it ty inputs value
+            → IsMadeOf it inputs value)
+        → LowersStatement old new (vector local operation)
+    lowers_sides yields (home, is_home, same, assigns) lacking operates makes =
+        lowers_parts old (record old { out = middle }) new local operation home size parts _ _ Good
+          (refl, same) is_home yields assigns
+          (λ it graph known _ ty (ready, fits) (is_shut, closed) settled exists.
+            let target : IsTarget it graph ty = record {
+              fits = fits;
+              is_shut = is_shut;
+              exists = exists;
+            } in
+            let are_closed : (is_closed it.plan.is_open (operand_of a) ≡ true)
+                × (is_closed it.plan.is_open (operand_of b) ≡ true)
+                × (is_closed it.plan.is_open (operand_of c) ≡ true) =
+              grind_qf only (rw reads at closed) in
+            elim (read_or_lack it.context known.locals
+              [ operand_of a, operand_of b, operand_of c ]) [
+                | inr lack ↦ lacking it graph known ty (Good it graph known) target (rw reads lack)
+                | inl ((x, has_x), ((y, has_y), ((z, has_z), _))) ↦
+                    let (p, sees_p, shows_p) =
+                      side_is_seen ready fits settled a first x are_closed.0 sides.0 has_x in
+                    let (q, sees_q, shows_q) =
+                      side_is_seen ready fits settled b second y are_closed.1 sides.1 has_y in
+                    let (r, sees_r, shows_r) =
+                      side_is_seen ready fits settled c third z are_closed.2 sides.2 has_z in
+                    let inputs : Inputs = record { first = p; second = q; third = r } in
+                    operates_less it known.locals ty operation (Result it ty inputs)
+                      (Good it graph known)
+                      (λ _ result. (inputs, ty, exists, result, (shows_p, shows_q, shows_r)))
+                      (operates it graph known ty inputs target (record {
+                        values = (x, y, z);
+                        are_read = (has_x, has_y, has_z);
+                        first = sees_p;
+                        second = sees_q;
+                        third = sees_r;
+                      }))
+              ])
+          λ it graph scope _ now value (_, fits) (is_shut, _) due
+              (inputs, ty, exists, result, shown).
+            let is_type : due.ty ≡ ty = cc only (due.exists, exists) in
+            let made =
+              makes it graph ty inputs value
+                (record { fits = fits; is_shut = is_shut; exists = exists })
+                (rw (← is_type) due.is_typed) result in
+            record {
+              image = made.image;
+              is_image = made.is_image;
+              is_whole = made.is_whole;
+              computes = λ pieces regs bytes has_pieces shows.
+                  let at = λ (side : Side) (bits : Bits) (own : IsShown old it graph _ side bits).
+                    own scope now _ pieces regs bytes due.is_settled due.is_valid has_pieces
+                      shows in
+                  let (has, then) =
+                    made.computes _ regs refl (at _ _ shown.0, at _ _ shown.1, at _ _ shown.2) in
+                  ((inputs, has), λ gives. then (gives inputs has));
+            }
+
+  -- ## A vector
+
+  mod _ (made : Lanes) (parts : List Part) (is_made : IsLanesAt old (Operand.Copy local) made)
+      (sets : SetsParts (record old { out = middle }) new local parts)
+      (Has : World → Regs → Inputs → Type 0) (Needs : Floats → Inputs → Type 0)
+      (bits : Floats → Inputs → Bits)
+      (has : (world : World) (regs : Regs) (inputs : Inputs)
+        → ShowAll world regs first second third inputs
+        → Needs (floats_of world) inputs
+        → Has world regs inputs)
+      (is_built : reads_lanes operation ≡ true)
+      (operates : (it : Run) (graph : Graph) (known : Known) (ty : Ty) (inputs : Inputs)
+        → Fits it graph old
+        → (own : IsVectorType it.context ty made) → Seen it known inputs
+        → CanOperate it.context known.locals
+            (λ value.
+              Needs it.call.scene.floats inputs
+              × IsVectorOf own.lane made.count IsNumberOf (bits it.call.scene.floats inputs) value)
+            ty operation) where
+    type_of_target : (it : Run) (graph : Graph) (ty : Ty)
+        → IsTarget it graph ty
+        → IsVectorType it.context ty made
+    type_of_target it _ ty target =
+        let (written, is_type, is_lanes) = is_made in
+        subst (λ own. IsVectorType it.context own made)
+          (sym is_type
+            ∙ found_or _ local ty (target.fits.has_types local ty target.is_shut target.exists))
+          (vector_type target.fits written made is_lanes)
+
+    abbrev IsResult : Run → Ty → Inputs → Value → Type 0
+    IsResult it ty inputs value =
+        (own : IsVectorType it.context ty made) × Needs it.call.scene.floats inputs
+        × IsVectorOf own.lane made.count IsNumberOf (bits it.call.scene.floats inputs) value
+
+    by_parts : (size : ℕ) (Given Gives : World → Regs → Inputs → Type 0)
+        → Yields old.out middle Given Gives
+        → length parts * size ≡ made.count * bytes_in made.width
+        → ((world : World) (regs : Regs) (inputs : Inputs) (image : Bytes)
+            → Has world regs inputs
+            → ((index : ℕ) → index < made.count → bits (floats_of world) inputs index < 2 ^ 64)
+            → IsOfLanes made.count (bytes_in made.width) (bits (floats_of world) inputs) image
+            → Given world regs inputs
+              × (Gives world regs inputs
+                  → (words : Bits) × AreParts world regs old.out size words parts
+                    × IsOfLanes (length parts) size words image))
+        → LowersStatement old new (vector local operation)
+    by_parts size Given Gives yields whole computes =
+        lowers_sides parts size Given Gives IsResult yields sets
+          (λ it graph known ty Holds target.
+            let own = type_of_target it graph ty target in
+            lacks_lanes it.context known.locals Holds local ty own.lane made.count own.is_vector
+              own.laid_out.has_lanes operation is_built)
+          (λ it graph known ty inputs target seen.
+            let own = type_of_target it graph ty target in
+            operates_less it known.locals ty operation
+              (λ value.
+                Needs it.call.scene.floats inputs
+                × IsVectorOf own.lane made.count IsNumberOf (bits it.call.scene.floats inputs)
+                    value)
+              (IsResult it ty inputs) (λ _ (needs, is_vector). (own, needs, is_vector))
+              (operates it graph known ty inputs target.fits own seen))
+          λ it _ ty inputs value target is_typed (own, needs, is_vector).
+            let spelled = image_of_numbers (is_for_x86 it) own _ value is_typed is_vector in
+            record {
+              image = spelled.image;
+              is_image = spelled.is_image;
+              is_whole =
+                  whole
+                  ∙ sym (vector_size (is_for_x86 it) own)
+                  ∙ ap (size_in it.context) (sym target.exists);
+              computes = λ world regs same shows.
+                  computes world regs inputs spelled.image
+                    (has world regs inputs shows (rw same needs))
+                    (λ index inside.
+                      rw same (fits_word made.width _ (spelled.are_small index inside)))
+                    (rw same spelled.is_of_lanes);
+            }
+
+    pub lowers_lanes :
+        MakesLanes old.out middle made parts Has (λ world. bits (floats_of world))
+        → LowersStatement old new (vector local operation)
+    lowers_lanes (counted, yields) =
+        by_parts (bytes_in made.width) _ _ yields (rw counted refl) λ _ _ _ _ given small is_of.
+          ((given, small), λ are_parts. (_, are_parts, rw counted is_of))
+
+    pub lowers_words :
+        MakesWords old.out middle made parts Has (λ world. bits (floats_of world))
+        → LowersStatement old new (vector local operation)
+    lowers_words (counted, yields) = by_parts 8 _ _ yields counted λ _ _ _ image given _ is_of.
+        (given,
+          λ (words, are_parts, each).
+            (words, are_parts, of_words made.width made.count _ _ words image counted each is_of))
+
+    pub lowers_either :
+        MakesWords old.out middle made parts Has (λ world. bits (floats_of world))
+          ⊎ MakesLanes old.out middle made parts Has (λ world. bits (floats_of world))
+        → LowersStatement old new (vector local operation)
+    lowers_either (inl words) = lowers_words words
+    lowers_either (inr lanes) = lowers_lanes lanes
+
+-- ## A scalar
+
+mod _ (old new : Lowering) (middle : Builder) (local : ℕ) (operation : VectorOp) (a b c : Operand)
+    (first second third : Side)
+    (reads : inputs_of local operation ≡ [ operand_of a, operand_of b, operand_of c ])
+    (sides : IsSideOf old a first × IsSideOf old b second × IsSideOf old c third) where
+  pub lowers_scalar :
+      (word : Word) (Has : World → Regs → Inputs → Type 0) (Needs : Floats → Inputs → Type 0)
+      (number : Floats → Inputs → ℕ)
+      → YieldsWord old.out middle word Has (λ world. number (floats_of world))
+      → SetsScalar (record old { out = middle }) new local word
+      → ((world : World) (regs : Regs) (inputs : Inputs)
+          → ShowAll world regs first second third inputs
+          → Needs (floats_of world) inputs
+          → Has world regs inputs)
+      → reads_whole operation ≡ true
+      → ((it : Run) (graph : Graph) (known : Known) (ty : Ty) (inputs : Inputs)
+          → Fits it graph old
+          → AreSeen it.context known.locals a b c first second third inputs
+          → CanOperate it.context known.locals
+              (λ value.
+                Needs it.call.scene.floats inputs
+                × IsNumberOf (number it.call.scene.floats inputs) value
+                × (provenance_of value ≡ no_provenance))
+              ty operation)
+      → LowersStatement old new (vector local operation)
+  lowers_scalar word Has Needs number yields (between, part, sets, short, makes) has is_whole
+        operates =
+      let size = sets.0.size in
+      let grows = (computing_advances yields).0.registers in
+      lowers_sides old new between local operation a b c first second third reads sides [ part ]
+        size Has
+        (λ world regs inputs.
+          number (floats_of world) inputs < 2 ^ 64
+          → IsPart world regs middle 0 size (number (floats_of world) inputs) part)
+        (λ it _ inputs value.
+          Needs it.call.scene.floats inputs
+          × IsNumberOf (number it.call.scene.floats inputs) value
+          × (provenance_of value ≡ no_provenance))
+        (then_when _ _ yields makes (λ _ _ given. (given, λ _. tt))
+          λ _ _ found is_part inputs given. rw (← found inputs given) is_part)
+        sets
+        (λ it _ known ty Holds _.
+          lacks_whole it.context known.locals Holds local ty operation is_whole)
+        (λ it graph known ty inputs target. operates it graph known ty inputs target.fits)
+        λ it _ ty inputs value target is_typed (needs, is_number, plain).
+          let program = it.context.declarations in
+          let n = number it.call.scene.floats inputs in
+          let (other, is_other, _, _, _) = image_of_typed it.context value ty is_typed in
+          let (image, is_image, spells) =
+            image_of_number program (is_for_x86 it) n value other is_other is_number in
+          let is_size : size ≡ size_of it local =
+            (target.fits.has_homes local _ target.is_shut sets.1).0 in
+          let own_size : is_other.layout.size ≡ size =
+            sym (image_size program is_other)
+            ∙ typed_size it.context ty value is_typed
+            ∙ ap (size_in it.context) (sym target.exists)
+            ∙ sym is_size in
+          let small : n < 2 ^ 64 =
+            omega only (rw own_size at spells.is_small, bytes_grow size 8 short) in
+          record {
+            image = image;
+            is_image = is_image;
+            is_whole = omega only is_size;
+            computes = λ world regs same shows. (has world regs inputs shows (rw same needs),
+                λ is_part.
+                  let found = rw same at is_part small in
+                  (λ _. n,
+                    elim [
+                      | zero ↦ λ own listed.
+                          let is_it : part ≡ own = cc only listed in
+                          rw (← is_it) (record {
+                            is_at = omega only found.is_at;
+                            is_readable = found.is_readable;
+                            in_registers = found.in_registers;
+                            is_new = λ i piece is_piece.
+                                omega only (grows, found.is_new i piece is_piece);
+                            bytes = found.bytes;
+                          })
+                      | suc _ ↦ λ _ never. absurd (cc only never)
+                    ],
+                    λ offset inside. inr (0, offset, omega only, omega only inside, omega only,
+                      spells.each offset (omega only (inside, own_size))
+                        ∙ ap (byte (word_bytes n offset)) plain)));
+          }

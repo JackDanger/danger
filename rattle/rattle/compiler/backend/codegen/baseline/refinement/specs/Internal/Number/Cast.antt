@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/number/cast.rt` emits.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Given, Is, Label, RefersToLabel, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use bit
+from Rattle.x64_refinement.specs.Instructions use
+    AboveOrEqual, Add, Alu, AluOp, And, Below, BelowOrEqual, Cmov, Cmp, Condition, JumpIf, Lzcnt,
+    Mov, Or, Parity, R8, R9, Rax, Rcx, Rdx, Reg, Rsi, Set, ShiftImm, Shl, Shr, Sub, Tzcnt, Xor
+from Rattle.x64_refinement.specs.Internal.Call use WordOf
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Extend, IsScalar, LoadScalar, LoadWord, as_scalar, has_sign, is_scalar, operand_repr, small,
+    word_at
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, a_float, is_long, is_signed_long, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Long use
+    CountZeros, LoadLong, LoadPair, LongShift, NarrowLong, Widen, four_words, is_signed_operand,
+    widened
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    CompareFloats, FloatToSigned, Mask, SignedToFloat, exponent_bias, fraction_bits,
+    infinity_pattern, sign_pattern
+from Rattle.x64_refinement.specs.Internal.Number.Integer use Narrow, SignOf, bits_in
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use ConvertScalar
+from RattleIeee.Float use Format
+from RattleLanguage.Syntax use Operand, saturating, shl, shr, strict
+from std.Bool use Bool, cond, true, ◌||◌
+from std.Path use ◌≡◌
+
+abbrev pub Excess : (over : ℕ) → Fragment
+Excess over = Is (Mov Rdx (small 0)) ▹ Is (Alu Sub Rcx (small over)) ▹ Is (Cmov Below Rcx Rdx)
+
+abbrev pub Scale : AluOp → Format → Fragment
+Scale operator format =
+    Is (Mov Rdx (Reg Rcx))
+    ▹ Is (ShiftImm Shl Rdx (fraction_bits format))
+    ▹ Is (Alu operator Rax (Reg Rdx))
+
+abbrev pub GiveIf : Format → Condition → (bound number : ℕ) → Label → Fragment
+GiveIf format condition bound number finished =
+    LoadWord Rax (word_at number 0)
+    ▹ LoadWord Rdx (word_at number 8)
+    ▹ LoadWord Rcx bound
+    ▹ CompareFloats format Rsi Rcx
+    ▹ RefersToLabel (JumpIf condition) finished
+
+-- The ends of an integer type's range, in 128 bits, and the floats at which they are reached.
+mod _ (width : ℕ) (signed : Bool) where
+  abbrev pub largest_long : ℕ
+  largest_long = (2 ^ 128 - 1) / 2 ^ (128 - (width - bit signed))
+
+  abbrev pub smallest_long : ℕ
+  smallest_long = cond signed (2 ^ 128 - 1 - largest_long) 0
+
+  abbrev pub upper_bound : Format → ℕ
+  upper_bound format = (exponent_bias format + (width - bit signed)) * 2 ^ fraction_bits format
+
+  abbrev pub lower_bound : Format → ℕ
+  lower_bound format = cond signed (bit_or (sign_pattern format) (upper_bound format)) 0
+
+mod _ (plan : Plan) where
+  abbrev pub FloatToLong : (depth : ℕ) → Format → Fragment
+  FloatToLong depth format =
+      Is (Mov Rcx (Reg Rax))
+      ▹ Mask And Rcx (infinity_pattern format)
+      ▹ Is (ShiftImm Shr Rcx (fraction_bits format))
+      ▹ Excess (exponent_bias format + 62)
+      ▹ Scale Sub format
+      ▹ FloatToSigned format
+      ▹ SignOf Rdx Rax true
+      ▹ LongShift plan depth (shl strict) true
+
+  abbrev pub LongToFloat : (depth : ℕ) (signed : Bool) → Format → Fragment
+  LongToFloat depth signed format =
+      Widen plan depth signed
+      ▹ CountZeros Tzcnt Rax Rdx
+      ▹ Is (Mov R9 (Reg Rax))
+      ▹ LoadPair (four_words depth)
+      ▹ SignOf Rcx Rdx signed
+      ▹ Is (Alu Xor Rax (Reg Rcx))
+      ▹ Is (Alu Xor Rdx (Reg Rcx))
+      ▹ CountZeros Lzcnt Rdx Rax
+      ▹ Is (Mov Rcx (small 128))
+      ▹ Is (Alu Sub Rcx (Reg Rax))
+      ▹ Excess 63
+      ▹ Is (Mov R8 (Reg Rcx))
+      ▹ LoadPair (four_words depth)
+      ▹ LongShift plan (widened depth) (shr strict) signed
+      ▹ Is (Mov Rcx (small 0))
+      ▹ Is (Alu Cmp R9 (Reg R8))
+      ▹ Is (Set Below Rcx)
+      ▹ Is (Alu Or Rax (Reg Rcx))
+      ▹ SignedToFloat format
+      ▹ Is (Mov Rcx (Reg R8))
+      ▹ Scale Add format
+
+  abbrev pub CastInteger : (depth : ℕ) → Operand → (to : Repr) → Fragment
+  CastInteger depth source (scalar_repr (a_float format)) =
+      LoadLong plan Rax Rdx source ▹ LongToFloat depth (is_signed_operand plan source) format
+  CastInteger _ source (scalar_repr kind) = WordOf plan Rax source 0 ▹ Extend kind
+  CastInteger _ source to = Given (is_long plan.shapes to ≡ true) (LoadLong plan Rax Rdx source)
+
+  abbrev pub LongCastFrom : (depth : ℕ) (from : Repr) → Operand → (to : Repr) → Fragment
+  LongCastFrom depth (scalar_repr (a_float format)) source _ =
+      LoadScalar plan Rax source ▹ FloatToLong depth format
+  LongCastFrom depth _ source to = CastInteger depth source to
+
+  abbrev pub LongCast : (depth : ℕ) → Operand → (to : Repr) → Fragment
+  LongCast depth source = LongCastFrom depth (operand_repr plan source) source
+
+  abbrev pub width_of : Repr → ℕ
+  width_of to = cond (is_long plan.shapes to) 128 (bits_in (as_scalar to))
+
+  abbrev pub sign_of : Repr → Bool
+  sign_of to =
+      cond (is_long plan.shapes to) (is_signed_long plan.shapes to) (has_sign (as_scalar to))
+
+  abbrev pub ConvertInRange : (depth : ℕ) → Format → (to : Repr) → Fragment
+  ConvertInRange _ format (scalar_repr kind) = ConvertScalar (a_float format) kind
+  ConvertInRange depth format _ = FloatToLong depth format
+
+  abbrev pub SaturateFloat : (depth : ℕ) → Format → Operand → (to : Repr) → Fragment
+  SaturateFloat depth format source to = Given (is_long plan.shapes to || is_scalar to ≡ true) (
+      WithLabel λ finished.
+        LoadScalar plan Rsi source
+        ▹ GiveIf format Parity 0 0 finished
+        ▹ GiveIf format AboveOrEqual (upper_bound (width_of to) (sign_of to) format)
+            (largest_long (width_of to) (sign_of to)) finished
+        ▹ GiveIf format BelowOrEqual (lower_bound (width_of to) (sign_of to) format)
+            (smallest_long (width_of to) (sign_of to)) finished
+        ▹ Is (Mov Rax (Reg Rsi))
+        ▹ ConvertInRange depth format to
+        ▹ Binds finished)
+
+  abbrev pub SaturatePair : (depth : ℕ) (read_signed : Bool) (to : Repr) → Fragment
+  SaturatePair depth read_signed to =
+      cond (is_long plan.shapes to)
+        (Widen plan depth read_signed
+          ▹ NarrowLong (four_words depth) saturating (is_signed_long plan.shapes to) read_signed)
+        (Given (IsScalar to) (Narrow saturating (as_scalar to) read_signed))
+
+  abbrev pub SaturateInteger : (depth : ℕ) → Operand → (to : Repr) → Fragment
+  SaturateInteger depth source to =
+      LoadLong plan Rax Rdx source ▹ SaturatePair depth (is_signed_operand plan source) to
+
+  abbrev pub SaturatingCastFrom : (depth : ℕ) (from : Repr) → Operand → (to : Repr) → Fragment
+  SaturatingCastFrom depth (scalar_repr (a_float format)) source to =
+      SaturateFloat depth format source to
+  SaturatingCastFrom depth _ source to = SaturateInteger depth source to
+
+  abbrev pub SaturatingCast : (depth : ℕ) → Operand → (to : Repr) → Fragment
+  SaturatingCast depth source = SaturatingCastFrom depth (operand_repr plan source) source

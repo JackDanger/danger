@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loop of `Rewriter::run`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.lower.specs.Internal.Rewriting use
+    Begins, CanClose, CanTake, Ends, IsBetweenSteps, Job, KeepsJob, Steps, body_in, closed,
+    continued, job_with, resumed, unwound
+from Rattle.lower.specs.Internal.Scoping use Covers
+from Rattle.lower.specs.Lemmas.Enclosing.Rewriting use unwound_fails, unwound_push
+from Rattle.lower.specs.Lemmas.Lists use All-split
+from Rattle.lower.specs.Lemmas.Sequences use append_skip, skip_first
+from Rattle.lower.types use
+    openings-Around as Around, openings-Next as Next, openings-Rewriter as Rewriter
+from Rattle.mir.specs.Bodies use Body, body_of
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use skip
+from RattleLemmas.Proofs.Quantifiers use All-head, All-nil, All-push
+from RattleLemmas.Quantifiers use All
+from std.Bool use Bool
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Frames : Type 0
+Frames = List (Around × Body × Body)
+
+mod _ (opens : ℕ → Bool) (generic : Mir.Function) (start : Rewriter) where
+  abbrev job : Job
+  job = job_with opens start generic
+
+  abbrev pub wanted : Option Mir.Body
+  wanted = body_in job start.numbering generic.body
+
+  abbrev CanCloseFrame : Around × Body × Body → Type 0
+  CanCloseFrame frame = CanClose generic frame.0
+
+  pub record HasStepped (it : Rewriter) (frames : Frames) (next : Next) (rest : Mir.Body)
+      : Type 0 where
+    pub outcome : (unwound job frames (resumed job it next rest)).1 ≡ wanted
+    pub keeps : KeepsJob start it
+    pub covers : Covers generic it.numbering
+    pub can_take : CanTake generic it next
+    pub can_close : All CanCloseFrame frames
+
+  pub record IsWalking (it : Rewriter) (frames : Frames) (rest : Mir.Body) : Type 0 where
+    pub stepped : HasStepped it frames Next.Continue rest
+    pub ready : IsBetweenSteps generic it
+
+  same_job : (it : Rewriter) → KeepsJob start it → job_with opens it generic ≡ job
+  same_job it keeps = rw (keeps.openings, keeps.cursor, keeps.table)
+
+  keeps_twice : {a b : Rewriter} → KeepsJob start a → KeepsJob a b → KeepsJob start b
+  keeps_twice first second = record {
+    openings = second.openings ∙ first.openings;
+    cursor = second.cursor ∙ first.cursor;
+    table = second.table ∙ first.table;
+  }
+
+  pub sets_out :
+      IsBetweenSteps generic start → body_of start.out ≡ skip → IsWalking start [] generic.body
+  sets_out ready is_empty = record {
+    stepped = record {
+      outcome = rw is_empty (skip_first wanted);
+      keeps = record { openings = refl; cursor = refl; table = refl };
+      covers = ready.covers;
+      can_take = ready.first;
+      can_close = All-nil _;
+    };
+    ready = ready;
+  }
+
+  mod _ {old : Rewriter} {frames : Frames} where
+    pub fails_to_begin : {whole : Mir.Body}
+        → IsWalking old frames whole
+        → body_in (job_with opens old generic) old.numbering whole ≡ none
+        → wanted ≡ none
+    fails_to_begin {whole} walking fails =
+        let here : body_in job old.numbering whole ≡ none =
+          subst (λ its. body_in its old.numbering whole ≡ none) (same_job old walking.stepped.keeps)
+            fails in
+        sym walking.stepped.outcome ∙ unwound_fails job frames _ (rw here)
+
+    pub has_begun : {whole rest : Mir.Body} {new : Rewriter} {next : Next}
+        → IsWalking old frames whole
+        → Begins (job_with opens old generic) old new whole (Some next) rest
+        → HasStepped new frames next rest
+    has_begun {whole} {rest} {new} {next} walking begins =
+        let steps =
+          subst (λ its. Begins its old new whole (Some next) rest)
+            (same_job old walking.stepped.keeps) begins in
+        record {
+          outcome = ap (λ its. (unwound job frames its).1) steps.resumes ∙ walking.stepped.outcome;
+          keeps = keeps_twice walking.stepped.keeps steps.keeps;
+          covers = steps.covers;
+          can_take = steps.can_take;
+          can_close = walking.stepped.can_close;
+        }
+
+    pub has_ended : (around : Around) (before after : Body) {new : Rewriter} {next : Next}
+        → IsWalking old (frames ++ [ (around, before, after) ]) skip
+        → Ends (record old { out = before }) new around (body_of old.out) next
+        → HasStepped new frames next (body_of after)
+    has_ended around before after {new} {next} walking ends =
+        let (outer, last) = All-split CanCloseFrame frames _ walking.stepped.can_close in
+        let ready : IsBetweenSteps generic (record old { out = before }) = record {
+          covers = walking.ready.covers;
+          names = walking.ready.names;
+          first = walking.ready.first;
+        } in
+        let steps =
+          subst
+            (λ its.
+              Steps its (record old { out = before }) new next (body_of after)
+                (closed its around (body_of before) (body_of after)
+                  (old.numbering, some (body_of old.out))))
+            (same_job old walking.stepped.keeps)
+            (ends opens generic (body_of after) ready
+              (All-head CanCloseFrame (around, before, after) [] last)) in
+        let ended : continued job old.numbering (body_of old.out) skip
+            ≡ (old.numbering, some (body_of old.out)) =
+          rw append_skip in
+        record {
+          outcome =
+              ap (λ its. (unwound job frames its).1) steps.resumes
+              ∙ ap (λ its. its.1) (sym (unwound_push job frames around before after _))
+              ∙ ap (λ its. (unwound job (frames ++ [ (around, before, after) ]) its).1) (sym ended)
+              ∙ walking.stepped.outcome;
+          keeps = keeps_twice walking.stepped.keeps (record {
+            openings = steps.keeps.openings;
+            cursor = steps.keeps.cursor;
+            table = steps.keeps.table;
+          });
+          covers = steps.covers;
+          can_take = steps.can_take;
+          can_close = outer;
+        }
+
+    pub continues : {rest : Mir.Body}
+        → IsBetweenSteps generic start
+        → HasStepped old frames Next.Continue rest
+        → IsWalking old frames rest
+    continues ready stepped = record {
+      stepped = stepped;
+      ready = record {
+        covers = stepped.covers;
+        names = rw stepped.keeps.openings ready.names;
+        first = stepped.can_take;
+      };
+    }
+
+    pub descends : {around : Around} {body : Body} (rest empty : Body)
+        → IsBetweenSteps generic start
+        → HasStepped old frames (Next.Enter around body) (body_of rest)
+        → body_of empty ≡ skip
+        → IsWalking
+            (record old { out = old.first; first = empty })
+            (frames ++ [ (around, old.out, rest) ])
+            (body_of body)
+    descends {around} rest _ ready stepped is_empty = record {
+      stepped = record {
+        outcome =
+            ap (λ its. its.1) (unwound_push job frames around old.out rest _) ∙ stepped.outcome;
+        keeps = record {
+          openings = stepped.keeps.openings;
+          cursor = stepped.keeps.cursor;
+          table = stepped.keeps.table;
+        };
+        covers = stepped.covers;
+        can_take = is_empty;
+        can_close = All-push CanCloseFrame frames _ stepped.can_close stepped.can_take;
+      };
+      ready = record {
+        covers = stepped.covers;
+        names = rw stepped.keeps.openings ready.names;
+        first = is_empty;
+      };
+    }
+
+  pub arrives : {it : Rewriter} → IsWalking it [] skip → wanted ≡ some (body_of it.out)
+  arrives walking = sym walking.stepped.outcome ∙ ap some (append_skip _)

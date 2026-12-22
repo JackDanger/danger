@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for the least and the greatest of two floats leaves one of them, or a NaN.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Instructions use Cmp, Rax, Rcx, Register
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    ByOrder, TakeRightIf, nan_pattern, sign_pattern
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap, go
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use run_compare_floats, run_mask
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, sign-of_bits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use IsResult, by_seen, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithWord
+from RattleIeee.Bits use of_bits
+use RattleIeee.Compare
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, fin, inf, is_nan, nan
+from RattleLanguage.Operators use extreme
+from RattleMachine.Thread use Computation
+from native.Bool use leb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use refl, subst, ◌≡◌
+
+-- ## Floats
+
+-- `min` and `max`, which differ in the test.
+abbrev pub right_if : (test : Float → Float → Bool) (x y : Float) → Float
+right_if test x y = cond (is_nan x || test x y) y x
+
+eq_comm : (x y : Float) → Compare.eq x y ≡ Compare.eq y x
+eq_comm (fin _ _ _) (fin _ _ _) = grind_qf
+eq_comm (inf s) (inf t) = grind_qf
+eq_comm (nan _ _ _) (nan _ _ _) = refl
+eq_comm (nan _ _ _) _ = refl
+eq_comm _ (nan _ _ _) = refl
+eq_comm _ _ = refl
+
+least_ignores : (x y : Float)
+    → (canonicalize (right_if (λ a b. Compare.lt b a) (canonicalize x) y)
+        ≡ canonicalize (right_if (λ a b. Compare.lt b a) x y))
+      × (canonicalize (right_if (λ a b. Compare.lt b a) x (canonicalize y))
+          ≡ canonicalize (right_if (λ a b. Compare.lt b a) x y))
+least_ignores (nan _ _ _) (nan _ _ _) = (refl, refl)
+least_ignores (nan _ _ _) _ = (refl, refl)
+least_ignores _ (nan _ _ _) = (refl, refl)
+least_ignores _ _ = (refl, refl)
+
+greatest_ignores : (x y : Float)
+    → (canonicalize (right_if Compare.lt (canonicalize x) y)
+        ≡ canonicalize (right_if Compare.lt x y))
+      × (canonicalize (right_if Compare.lt x (canonicalize y))
+          ≡ canonicalize (right_if Compare.lt x y))
+greatest_ignores (nan _ _ _) (nan _ _ _) = (refl, refl)
+greatest_ignores (nan _ _ _) _ = (refl, refl)
+greatest_ignores _ (nan _ _ _) = (refl, refl)
+greatest_ignores _ _ = (refl, refl)
+
+extreme_ignores : (x y : Float) (wants_least : Bool)
+    → (extreme wants_least (canonicalize x) y ≡ extreme wants_least x y)
+      × (extreme wants_least x (canonicalize y) ≡ extreme wants_least x y)
+extreme_ignores (nan _ _ _) (nan _ _ _) _ = (refl, refl)
+extreme_ignores _ (nan _ _ _) _ = (refl, refl)
+extreme_ignores _ _ _ = (refl, refl)
+
+pub least-seen : (a b : Bool) (x y : Float)
+    → canonicalize (right_if (λ c d. Compare.lt d c) (seen a x) (seen b y))
+      ≡ canonicalize (right_if (λ c d. Compare.lt d c) x y)
+least-seen = by_seen (λ x y. canonicalize (right_if (λ c d. Compare.lt d c) x y)) least_ignores
+
+pub greatest-seen : (a b : Bool) (x y : Float)
+    → canonicalize (right_if Compare.lt (seen a x) (seen b y))
+      ≡ canonicalize (right_if Compare.lt x y)
+greatest-seen = by_seen (λ x y. canonicalize (right_if Compare.lt x y)) greatest_ignores
+
+pub extreme-seen : (wants_least a b : Bool) (x y : Float)
+    → extreme wants_least (seen a x) (seen b y) ≡ extreme wants_least x y
+extreme-seen wants_least = by_seen (extreme wants_least) λ x y. extreme_ignores x y wants_least
+
+-- ## Words
+
+either : (format : Format) (b : Bool) (u v : ℕ) (x y : Float)
+    → IsResult format u x
+    → IsResult format v y
+    → IsResult format (cond b u v) (cond b x y)
+either _ true _ _ _ _ first _ = first
+either _ false _ _ _ _ _ second = second
+
+itself : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → IsResult format word (of_bits format word)
+itself _ _ is_small = record { is_small = is_small; is = refl }
+
+is_canonical : (format : Format)
+    → IsResult format (nan_pattern format) canonical_nan
+      × (nan_pattern format < 2 ^ 64)
+      × (sign_pattern format < 2 ^ 64)
+is_canonical binary32 = (record { is_small = omega only; is = refl }, omega only, omega only)
+is_canonical binary64 = (record { is_small = omega only; is = refl }, omega only, omega only)
+
+-- The first move chooses by `test`, and the second looks at what was chosen.
+chooses_twice : (f : ℕ → Bool) (test : Bool) (x y : ℕ)
+    → cond (f (cond test y x) || f (cond test y x)) y (cond test y x) ≡ cond (f x || test) y x
+chooses_twice f true x y = grind_qf
+chooses_twice f false x y = grind_qf
+
+-- The moves of `by_order`, from the first to the last.
+chooses_in_turn : (wants_least negative left_nan right_nan equal less : Bool) (x y other : ℕ)
+    → cond
+        (not (right_nan || left_nan))
+        (cond less (cond wants_least x y) (
+          cond
+            (not (right_nan || left_nan || equal))
+            (cond wants_least y x)
+            (cond negative (cond wants_least x y) (cond wants_least y x))))
+        other
+      ≡ cond (left_nan || right_nan) other (cond (beq (less || equal && negative) wants_least) x y)
+chooses_in_turn _ _ _ _ _ _ _ _ _ = grind_qf
+
+mod _ (format : Format) (wants_least : Bool) (left right : ℕ) where
+  abbrev chosen : (equal negative : Bool) → ℕ
+  chosen equal negative =
+      let x = of_bits format left in
+      let y = of_bits format right in
+      cond (is_nan x || is_nan y) (nan_pattern format)
+        (cond (beq (Compare.lt x y || equal && negative) wants_least) left right)
+
+  is_extreme :
+      IsPattern format left
+      → IsPattern format right
+      → IsResult format
+          (chosen
+            (Compare.eq (of_bits format right) (of_bits format left))
+            (leb (sign_pattern format) left))
+          (extreme wants_least (of_bits format left) (of_bits format right))
+  is_extreme has_left has_right =
+      subst
+        (λ (tests : Bool × Bool).
+          IsResult format (chosen tests.0 tests.1)
+            (extreme wants_least (of_bits format left) (of_bits format right)))
+        (λ i. (eq_comm (of_bits format left) (of_bits format right) i, sign-of_bits format left i))
+        (either format _ _ _ _ _ (is_canonical format).0
+          (either format _ _ _ _ _ (itself format _ has_left) (itself format _ has_right)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) (has_left : IsPattern format (s.register Rax))
+    (has_right : IsPattern format (s.register Rcx)) where
+  pub run_take_right_if : (greater less : Register)
+      → TakeRightIf format greater less at from to
+      → IsPattern format (s.register greater)
+      → IsPattern format (s.register less)
+      → ((word : ℕ)
+          → IsResult format word (
+              right_if
+                (λ _ _.
+                  Compare.lt
+                    (of_bits format (s.register less))
+                    (of_bits format (s.register greater)))
+                (of_bits format (s.register Rax))
+                (of_bits format (s.register Rcx)))
+          → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_take_right_if greater less code has_greater has_less rest =
+      let test =
+        Compare.lt (of_bits format (s.register less)) (of_bits format (s.register greater)) in
+      let left = itself format _ has_left in
+      let right = itself format _ has_right in
+      run_compare_floats at code.middle format greater less code.first has_greater has_less λ _.
+        go code.rest.first refl tt refl (
+          run_compare_floats at code.rest.rest.middle format Rax Rax code.rest.rest.first
+            (either format test _ _ _ _ right left).is_small
+            (either format test _ _ _ _ right left).is_small
+            λ _. go code.rest.rest.rest refl tt refl (
+              rest _
+                (either format (is_nan (of_bits format (s.register Rax)) || test) _ _ _ _ right
+                  left)
+                _ refl
+                (chooses_twice (λ word. is_nan (of_bits format word)) test (s.register Rax)
+                  (s.register Rcx))))
+
+  -- The registers are constants in each case, so that the machine's state computes.
+  run_steps : (wants_least : Bool)
+      → ByOrder format (cond wants_least Rax Rcx) (cond wants_least Rcx Rax) at from to
+      → WithWord aim tree h to s (
+          chosen format wants_least
+            (s.register Rax)
+            (s.register Rcx)
+            (Compare.eq (of_bits format (s.register Rcx)) (of_bits format (s.register Rax)))
+            (leb (sign_pattern format) (s.register Rax)))
+      → At aim tree h from s
+  run_steps true code rest =
+      let x = of_bits format (s.register Rax) in
+      let y = of_bits format (s.register Rcx) in
+      let tail = code.rest.rest.rest in
+      go code.first tt tt refl (
+        run_mask at _ Cmp Rax _ code.rest.first (is_canonical format).2 (λ _ _. tt)
+          λ _. go code.rest.rest.first refl tt refl (
+            run_compare_floats at _ format Rcx Rax tail.first has_right has_left λ _.
+              go tail.rest.first refl tt refl (
+                go tail.rest.rest.first refl tt refl (
+                  run_load_word at _ Rax _ tail.rest.rest.rest.first (is_canonical format).1 (
+                    go tail.rest.rest.rest.rest refl tt refl (
+                      rest _ refl (
+                        chooses_in_turn true (leb (sign_pattern format) (s.register Rax)) (is_nan x)
+                          (is_nan y) (Compare.eq y x) (Compare.lt x y) _ _ _)))))))
+  run_steps false code rest =
+      let x = of_bits format (s.register Rax) in
+      let y = of_bits format (s.register Rcx) in
+      let tail = code.rest.rest.rest in
+      go code.first tt tt refl (
+        run_mask at _ Cmp Rax _ code.rest.first (is_canonical format).2 (λ _ _. tt)
+          λ _. go code.rest.rest.first refl tt refl (
+            run_compare_floats at _ format Rcx Rax tail.first has_right has_left λ _.
+              go tail.rest.first refl tt refl (
+                go tail.rest.rest.first refl tt refl (
+                  run_load_word at _ Rax _ tail.rest.rest.rest.first (is_canonical format).1 (
+                    go tail.rest.rest.rest.rest refl tt refl (
+                      rest _ refl (
+                        chooses_in_turn false (leb (sign_pattern format) (s.register Rax))
+                          (is_nan x) (is_nan y) (Compare.eq y x) (Compare.lt x y) _ _ _)))))))
+
+  pub run_by_order : (wants_least : Bool)
+      → ByOrder format (cond wants_least Rax Rcx) (cond wants_least Rcx Rax) at from to
+      → ((word : ℕ)
+          → IsResult format word (
+              extreme wants_least
+                (of_bits format (s.register Rax))
+                (of_bits format (s.register Rcx)))
+          → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_by_order wants_least code rest =
+      run_steps wants_least code (rest _ (is_extreme format wants_least _ _ has_left has_right))

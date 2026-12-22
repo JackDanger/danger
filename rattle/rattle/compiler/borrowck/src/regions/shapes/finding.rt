@@ -1,0 +1,415 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The shape of a type, from those of its parts.
+
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows, IsShape };
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use Serves };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Machine use Leads };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Outcomes use some_regions, some_shape };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Types use IsOpaque, IsOwnType, IsPart };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::context::Scope;
+use crate::families::Clauses;
+use crate::origins::Holder;
+use crate::regions::shapes::{Entry, Position, Role, Shape, add_family_arguments, take_lifetimes};
+use crate::regions::terms::{Frame, Next, OnRegions, OnShape, Task, Term, Value, is_for_machine};
+use crate::regions::{Region, Regions, Relations};
+use crate::signature::at_home;
+use base::SmallVec;
+use stack::{Stack, Step};
+use types::{DropUse, Head, Table, Ty, Variance};
+
+pub fn find_shape<'a>(relations: &mut Relations, scope: &Scope<'a>, ty: Ty) -> Next<'a>
+    requires { IsOwnType scope.now relations.old.tables ty }
+    ensures { Leads scope.now (some_shape relations.old.tables) relations.new.tables result }
+{
+    if let Some(shape) = leaf_shape(relations, scope, ty) {
+        return Step::Done(Value::Shape(shape));
+    }
+    if !is_opaque(scope, ty) {
+        return compound_shape(relations, scope, ty, 0);
+    }
+    let (home, instance) = at_home(relations, scope);
+    let outer = relations.families.enter(Clauses::Ignored);
+    Step::Call(
+        Task::Regions(Term { home, ty, instance }),
+        Frame::Regions(OnRegions::Opaque(ty, outer)),
+    )
+}
+
+/// The same without the machine, which is faster. It stops at the first associated type, `for<..>`
+/// bound or type parameter with several regions, and [`find_shape`] goes on from the shapes that
+/// it recorded.
+pub fn plain_shape(relations: &mut Relations, scope: &Scope<'_>, whole: Ty) -> Option<Shape>
+    requires { IsOwnType scope.now relations.old.tables whole }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result (IsShape relations.new.tables) }
+{
+    let leaf = leaf_shape(relations, scope, whole);
+    if leaf.is_some() {
+        return leaf;
+    }
+    let (mut ty, mut next, mut outer) = (whole, 0, Stack::new());
+    'parts: while is_plain(scope, ty) {
+        let parts = scope.table.children_at(ty);
+        if let Some((part, after)) = first_unknown(relations, scope, parts, next) {
+            if has_known_parts(relations, scope, part) {
+                shape_from_parts(relations, scope, part);
+                next = after;
+            } else {
+                outer.push((ty, after));
+                (ty, next) = (part, 0);
+            }
+            continue;
+        }
+        let shape = shape_from_parts(relations, scope, ty);
+        let Some((around, after)) = outer.pop() else {
+            return Some(shape);
+        };
+        (ty, next) = (around, after);
+    }
+    None
+}
+
+#[inline]
+fn has_known_parts(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> bool
+    requires { IsOwnType scope.now relations.old.tables ty }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    is_plain(scope, ty) && first_unknown(relations, scope, scope.table.children_at(ty), 0).is_none()
+}
+
+#[inline]
+fn is_plain(scope: &Scope<'_>, ty: Ty) -> bool
+    requires { Has scope.now.table.now ty }
+{
+    !is_opaque(scope, ty) && !is_for_machine(scope.table.head_at(ty))
+}
+
+#[inline]
+fn is_opaque(scope: &Scope<'_>, ty: Ty) -> bool
+    requires { Has scope.now.table.now ty }
+{
+    matches!(scope.table.head_at(ty), Head::Parameter(_) | Head::Part(_))
+}
+
+/// The shape of a type that has one already, or has no parts to read and at most one region.
+#[inline]
+fn leaf_shape(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Option<Shape>
+    requires { IsOwnType scope.now relations.old.tables ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result (IsShape relations.new.tables) }
+{
+    let known = relations.known_shape(scope, ty);
+    if known.is_some() {
+        return known;
+    }
+    let (home, instance) = at_home(relations, scope);
+    let regions = relations.leaf_regions(scope, &Term { home, ty, instance })?;
+    if regions.len() > 1 {
+        return None;
+    }
+    let shape = fixed_shape(relations, regions);
+    relations.tables.set_entry(ty, Entry::Type(shape));
+    Some(shape)
+}
+
+fn found<'a>(relations: &mut Relations, scope: &Scope<'a>, ty: Ty, shape: Shape) -> Next<'a>
+    requires { IsShape relations.old.tables shape }
+    ensures { Leads scope.now (some_shape relations.old.tables) relations.new.tables result }
+{
+    relations.tables.set_entry(ty, Entry::Type(shape));
+    Step::Done(Value::Shape(shape))
+}
+
+/// The parts before `next` have been given their shapes.
+pub fn compound_shape<'a>(
+    relations: &mut Relations,
+    scope: &Scope<'a>,
+    ty: Ty,
+    next: usize,
+) -> Next<'a>
+    requires { IsOwnType scope.now relations.old.tables ty }
+    ensures { Leads scope.now (some_shape relations.old.tables) relations.new.tables result }
+{
+    let parts = scope.table.children_at(ty);
+    if let Some((part, next)) = first_unknown(relations, scope, parts, next) {
+        return Step::Call(Task::Shape(part), Frame::Shape(OnShape::Part(ty, next)));
+    }
+    Step::Done(Value::Shape(shape_from_parts(relations, scope, ty)))
+}
+
+#[inline]
+fn shape_from_parts(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Shape
+    requires { Has scope.now.table.now ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IsShape relations.new.tables result }
+{
+    let shape = if is_closed(relations, scope, ty) {
+        Shape::closed()
+    } else if let &[part] = scope.table.children_at(ty) {
+        let shape = relations.known_shape(scope, part);
+        relations
+            .tables
+            .around(scope, ty, shape.unwrap_or(Shape::closed()))
+    } else {
+        let mut shapes = SmallVec::new();
+        add_known_shapes(relations, scope, scope.table.children_at(ty), &mut shapes);
+        relations.tables.compound(scope, ty, shapes.as_slice())
+    };
+    relations.tables.set_entry(ty, Entry::Type(shape));
+    shape
+}
+
+#[inline]
+fn is_closed(relations: &Relations, scope: &Scope<'_>, ty: Ty) -> bool
+    requires { Has scope.now.table.now ty }
+{
+    for &part in scope.table.children_at(ty) {
+        if let Some(shape) = relations.known_shape(scope, part)
+            && shape.len() > 0
+        {
+            return false;
+        }
+    }
+    scope.table.lifetimes_at(ty).is_empty()
+}
+
+/// The first type from `start` on whose shape has to be found, and the position after it. It
+/// records the shapes of the types before that one.
+#[inline]
+fn first_unknown(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    types: &[Ty],
+    start: usize,
+) -> Option<(Ty, usize)>
+    requires serves { Serves scope.now relations.old.tables }
+    requires types { All (Has scope.now.table.now) types.now }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures has { IfSome result λ it. Has scope.now.table.now it.0 }
+{
+    for index in start..types.len() {
+        if leaf_shape(relations, scope, types[index]).is_none() {
+            return Some((types[index], index + 1));
+        }
+    }
+    None
+}
+
+/// Each type has been given a shape. A witness's may since have been replaced by its evidence, but
+/// it is empty.
+#[inline]
+fn add_known_shapes(
+    relations: &Relations,
+    scope: &Scope<'_>,
+    types: &[Ty],
+    shapes: &mut SmallVec<Shape>,
+)
+    requires types { All (Has scope.now.table.now) types.now }
+    requires empty { length shapes.old ≡ 0 }
+    ensures valid { All (IsShape relations.now.tables) shapes.new }
+    ensures count { length shapes.new ≡ length types.now }
+{
+    for ty in types {
+        shapes.push(match relations.known_shape(scope, *ty) {
+            Some(shape) => shape,
+            None => Shape::closed(),
+        });
+    }
+}
+
+pub fn after_opaque<'a>(
+    relations: &mut Relations,
+    scope: &Scope<'a>,
+    ty: Ty,
+    outer: Clauses,
+    regions: Regions,
+) -> Next<'a>
+    requires ty { IsOwnType scope.now relations.old.tables ty }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    ensures { Leads scope.now (some_shape relations.old.tables) relations.new.tables result }
+{
+    relations.families.clauses = outer;
+    if is_value_of_impl(scope.table, ty) {
+        let shape = value_shape(relations, regions);
+        return found(relations, scope, ty, shape);
+    }
+    if regions.len() > 1 {
+        let next = 0;
+        return Opaque { ty, regions, next }.applied_shape(relations, scope);
+    }
+    let shape = fixed_shape(relations, regions);
+    found(relations, scope, ty, shape)
+}
+
+fn fixed_shape(relations: &mut Relations, regions: Regions) -> Shape
+    requires { regions.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IsShape relations.new.tables result }
+{
+    let role = Role::held(Variance::Covariant, DropUse::Uses);
+    let (start, mut has_applied) = (relations.tables.next_position(), false);
+    for pushed in 0..regions.len() {
+        let fixed = Some(
+            relations
+                .tables
+                .region(regions.at(regions.len() - 1 - pushed)),
+        );
+        has_applied |= matches!(fixed, Some(Region::Applied { .. }));
+        relations.tables.push_position(Position {
+            fixed,
+            role,
+            binders: 0,
+            pointee: 0,
+        });
+    }
+    Shape::without_bounds(relations.tables.positions_since(start), false, has_applied)
+}
+
+/// Whether an impl gives this associated type, through parts of its own. A signature keeps such a type
+/// as it is written, while the body has its value.
+pub fn is_value_of_impl(table: &Table, ty: Ty) -> bool
+    requires { Has table.now ty }
+{
+    let mut inner = ty;
+    while let (Head::Part(_) | Head::Apply(_), &[whole, ..]) = (
+        table.head_at(inner),
+        table.children_at(inner),
+    ) {
+        inner = whole;
+    }
+    matches!(table.head_at(inner), Head::Impl(_))
+}
+
+/// Another item writes the value, so how it varies isn't read, and it is taken not to.
+fn value_shape(relations: &mut Relations, regions: Regions) -> Shape
+    requires { regions.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IsShape relations.new.tables result }
+{
+    let role = Role::held(Variance::Invariant, DropUse::Uses);
+    let has_lifetimes = !regions.is_empty();
+    let (start, mut has_applied) = (relations.tables.next_position(), false);
+    for pushed in 0..regions.len() {
+        let region = relations
+            .tables
+            .region(regions.at(regions.len() - 1 - pushed));
+        has_applied |= matches!(region, Region::Applied { .. });
+        let fixed = match region {
+            Region::Origin(it) if !matches!(relations.tables.holder(it), Holder::Caller) => None,
+            _ => Some(region),
+        };
+        relations.tables.push_position(Position {
+            fixed,
+            role,
+            binders: 0,
+            pointee: 0,
+        });
+    }
+    let positions = relations.tables.positions_since(start);
+    Shape::without_bounds(positions, has_lifetimes, has_applied)
+}
+
+/// A type parameter or an associated type that has several regions.
+#[derive(Clone, Copy)]
+pub struct Opaque {
+    ty: Ty,
+    regions: Regions,
+    /// The arguments of its families before this one have been given their shapes.
+    next: usize,
+}
+
+impl Opaque {
+    /// A generic associated type whose value isn't known is invariant in its arguments. It may
+    /// ignore them, so they imply no bounds.
+    #[cold]
+    pub fn applied_shape<'a>(self, relations: &mut Relations, scope: &Scope<'a>) -> Next<'a>
+        requires { IsOpaque scope.now relations.old.tables self }
+        ensures { Leads scope.now (some_shape relations.old.tables) relations.new.tables result }
+    {
+        let (mut lifetimes, mut types) = (SmallVec::new(), SmallVec::new());
+        add_family_arguments(scope, self.ty, &mut lifetimes, &mut types);
+        if let Some((ty, next)) = first_unknown(relations, scope, types.as_slice(), self.next) {
+            let rest = Opaque { next, ..self };
+            return Step::Call(Task::Shape(ty), Frame::Shape(OnShape::FamilyArgument(rest)));
+        }
+
+        let mut shapes = SmallVec::new();
+        add_known_shapes(relations, scope, types.as_slice(), &mut shapes);
+        let mut has_lifetimes = !lifetimes.is_empty();
+        for shape in shapes.as_slice() {
+            has_lifetimes |= shape.has_lifetimes;
+        }
+        let first = relations.tables.region(self.regions.start());
+        let positions = relations
+            .tables
+            .push_applied(first, lifetimes.as_slice(), shapes.as_slice());
+        if matches!(first, Region::Applied { .. }) && positions.len() == self.regions.len() {
+            let shape = Shape::without_bounds(positions, has_lifetimes, true);
+            return found(relations, scope, self.ty, shape);
+        }
+        let shape = fixed_shape(relations, self.regions);
+        found(relations, scope, self.ty, shape)
+    }
+}
+
+/// One part of an entry, whose regions come after those of the earlier parts.
+#[derive(Clone, Copy)]
+pub struct Part {
+    whole: Ty,
+    index: usize,
+    next: usize,
+    /// The regions of the parts from the next on.
+    rest: Regions,
+}
+
+impl Part {
+    #[inline]
+    pub fn new(
+        relations: &mut Relations,
+        scope: &Scope<'_>,
+        whole: Ty,
+        regions: Regions,
+        index: usize,
+    ) -> Self
+        requires whole { IsOwnType scope.now relations.old.tables whole }
+        requires regions { regions.end ≤ relations.old.tables.regions }
+        requires index { index < length (node_at scope.now.table.now whole).children }
+        ensures grows { Grows relations.old.tables relations.new.tables }
+        ensures valid { IsPart scope.now relations.new.tables result }
+    {
+        let mut rest = regions;
+        take_lifetimes(relations, scope, whole, &mut rest);
+        Part {
+            whole,
+            index,
+            next: 0,
+            rest,
+        }
+    }
+
+    pub fn find<'a>(self, relations: &mut Relations, scope: &Scope<'a>) -> Next<'a>
+        requires { IsPart scope.now relations.old.tables self }
+        ensures { Leads scope.now (some_regions relations.old.tables) relations.new.tables result }
+    {
+        let (parts, mut next, mut rest) = (
+            scope.table.children_at(self.whole),
+            self.next,
+            self.rest,
+        );
+        while let Some(shape) = relations.known_shape(scope, parts[next]) {
+            let regions = relations.cut(&mut rest, shape.len());
+            if next == self.index {
+                return Step::Done(Value::Regions(regions));
+            }
+            next += 1;
+        }
+        let at = Part { next, rest, ..self };
+        Step::Call(Task::Shape(parts[next]), Frame::Shape(OnShape::Skipped(at)))
+    }
+}

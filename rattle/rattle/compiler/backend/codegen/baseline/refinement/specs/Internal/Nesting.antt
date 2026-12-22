@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of `src/statement.rt` that enters and leaves a scope.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Given, Is, Label, Nothing, RefersToLabel, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Alu, And, Imm, Jump, Lea, Mem, Mov, Rax, Rbp, Rcx, Rdx, Reg, Rsp, Sub
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    LoadWord, LowerStack, Never, Spill, Using, size_in
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, ShapeId, Shapes, below, deeper, fixed_repr, minus, open_repr, repr_of, scalar_repr,
+    unit_repr
+from Rattle.x64_refinement.specs.Internal.Generic use LayOut, ScaleByAlign
+from RattleDenotation.Coroutine use from_label, inside
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Body, Statement, TermIndex, Ty, generic
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record ExitTarget : Type 0 where
+  pub label : Label
+  pub allocations : ℕ
+
+-- What the statements around this one have set up.
+pub record Nesting : Type 0 where
+  pub depth : ℕ
+  pub targets : List ExitTarget  -- the innermost is first
+  pub allocations : List ℕ  -- the depth of each saved `rsp`, and the innermost is last
+  pub resume_points : (number : ℕ) → Option Label  -- for MIR's labels that are still to come
+
+abbrev pub with_target : Label → Nesting → Nesting
+with_target label nesting = record nesting {
+  targets = record { label = label; allocations = length nesting.allocations } ∷ nesting.targets;
+}
+
+abbrev pub without_resume_points : Nesting → Nesting
+without_resume_points nesting = record nesting { resume_points = λ _. none }
+
+-- Only the first label with a number is a resume point.
+abbrev pub past : (search : ℕ → Option Body) → Nesting → Nesting
+past search nesting = record nesting {
+  resume_points = λ number. cond (is_some (search number)) none (nesting.resume_points number);
+}
+
+abbrev pub past_statement : Statement → Nesting → Nesting
+past_statement statement = past λ number. inside number statement
+
+abbrev pub past_body : Body → Nesting → Nesting
+past_body body = past λ number. from_label number body
+
+abbrev pub ResumeHere : (point : Option Label) → Fragment
+ResumeHere (some label) = Binds label
+ResumeHere none = Nothing
+
+abbrev pub RestoreRsp : (depth : Option ℕ) → Fragment
+RestoreRsp (some depth) = Is (Mov Rsp (Mem (below Rbp depth)))
+RestoreRsp none = Nothing
+
+abbrev pub ExitCode : Nesting → (count : ℕ) → Fragment
+ExitCode nesting count at from to =
+    (target : ExitTarget) × (get_elem? nesting.targets count ≡ some target)
+    × (RestoreRsp (get_elem? nesting.allocations target.allocations)
+          ▹ RefersToLabel Jump target.label)
+        at from to
+
+-- Where a `with_storage` puts its block.
+pub data Placing : Type 0 where
+  in_fixed_part : (size align : ℕ) → Placing
+  below_rsp : TermIndex → Placing
+  nowhere : Placing
+
+abbrev pub placing_for : Shapes → Repr → Ty → Placing
+placing_for _ unit_repr _ = in_fixed_part 8 8
+placing_for _ (scalar_repr _) _ = in_fixed_part 8 8
+placing_for shapes (fixed_repr size shape) (generic term) =
+    cond (ltb 16 (shapes.align shape)) (below_rsp term)
+      (cond (ltb (2 ^ 16) size) (below_rsp term) (in_fixed_part size (shapes.align shape)))
+placing_for _ (fixed_repr _ _) _ = in_fixed_part 16 16
+placing_for _ (open_repr term) _ = below_rsp term
+placing_for _ _ _ = nowhere
+
+abbrev pub placing_of : Shapes → Ty → Placing
+placing_of shapes ty = placing_for shapes (repr_of shapes ty) ty
+
+-- Leaves a type's size in `rax`, and the mask that aligns it in `rdx`.
+abbrev pub LoadExtent : Plan → Option ShapeId → TermIndex → Fragment
+LoadExtent plan (some shape) _ =
+    Given ((plan.shapes.size shape < 2 ^ 64) × (plan.shapes.align shape < 2 ^ 64)) (
+      LoadWord Rdx (2 ^ 64 - 1 - (plan.shapes.align shape - 1))
+      ▹ LoadWord Rax (plan.shapes.size shape))
+LoadExtent plan none term =
+    LayOut plan term
+    ▹ Is (Mov Rdx (Imm (minus 1)))
+    ▹ ScaleByAlign
+    ▹ Is (Mov Rax (Mem (size_in Rax)))
+
+-- Leaves the block's address in `rax`.
+abbrev pub BeginStorage : Plan → (depth : ℕ) → Placing → Fragment
+BeginStorage plan depth (in_fixed_part size align) =
+    Using plan (deeper depth size align) (Is (Lea Rax (below Rbp (deeper depth size align))))
+BeginStorage plan depth (below_rsp term) =
+    Spill plan depth Rsp
+    ▹ LoadExtent plan (plan.shapes.shape (generic term)) term
+    ▹ Is (Mov Rcx (Reg Rsp))
+    ▹ Is (Alu Sub Rcx (Reg Rax))
+    ▹ Is (Alu And Rcx (Reg Rdx))
+    ▹ Is (Alu And Rcx (Imm (minus 16)))
+    ▹ LowerStack Rcx
+    ▹ Is (Mov Rax (Reg Rsp))
+BeginStorage _ _ nowhere = Never
+
+abbrev pub saved_depth : (depth : ℕ) → Placing → Option ℕ
+saved_depth depth (below_rsp _) = some (deeper depth 8 8)
+saved_depth _ _ = none
+
+abbrev pub with_placing : Placing → Nesting → Nesting
+with_placing (in_fixed_part size align) nesting = record nesting {
+  depth = deeper nesting.depth size align;
+}
+with_placing (below_rsp _) nesting = record nesting {
+  depth = deeper nesting.depth 8 8;
+  allocations = nesting.allocations ++ [ deeper nesting.depth 8 8 ];
+}
+with_placing nowhere nesting = nesting

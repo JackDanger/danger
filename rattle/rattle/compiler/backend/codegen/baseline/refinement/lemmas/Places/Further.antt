@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that moves a place by a number of values of its type.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-same
+from Rattle.assembler.specs.Machine use
+    Core, add_with, compute, set_register, source_access, source_word, wrap
+from Rattle.x64_refinement.specs.Instructions use Address, Rcx, Rdx, Reg, Source
+from Rattle.x64_refinement.specs.Internal.Codegen use immediate, is_immediate, word_source
+from Rattle.x64_refinement.specs.Internal.Place use FurtherCode, Known, StepBy, known_shape
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayAccess, PublicIn, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Offsets use moved_address
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar, run_prepare_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use size_is_small
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use
+    IsBase, IsKnownAs, PointsAt, base_is_apart
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use to_bits-mul
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, size_of_layout
+from RattleDenotation.Context use Context
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Operand, u64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Provenance, Value, int
+from RattleMachine.Thread use Computation
+from native.Nat use mul-mod-mod
+from std.Bool use Bool, cond, false, true
+from std.Option use none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub scaled-to_word : (a : ℤ) (size : ℕ) → wrap (to_word a * size) ≡ to_word (a *ℤ pos size)
+scaled-to_word a size = sym (to_bits-mul u64 a (pos size) ∙ mul-mod-mod (to_word a) size (2 ^ 64))
+
+pub count_word :
+    (context : Context) (Public : Provenance → Type 0) (word : ℕ) (count : ℤ) (value : Value)
+    → Represents Public word value
+    → as_word context value ≡ some count
+    → word ≡ to_word count
+count_word _ _ _ _ (int _ n) represents is_count =
+    represents.1 ∙ ap to_word (only_if_found _ n is_count).1
+count_word _ _ _ _ _ _ is_count = absurd (cc only is_count)
+
+ignores_rcx : (size word : ℕ) (s : Core) (is_small : Bool)
+    → let it = cond is_small (immediate size) (Reg Rdx) in
+      (source_word it (set_register Rcx word s) ≡ source_word it s)
+      × (source_access it (set_register Rcx word s) ≡ none)
+ignores_rcx _ _ _ true = (refl, refl)
+ignores_rcx _ _ _ false = (refl, refl)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (to : ℕ) (scope : Scope this) (rsp : ℕ) (locals : Locals) (address : Address)
+    (is_base : IsBase address.base) (pointer : Pointer) (source : Operand) (count : ℤ)
+    (ty : Concrete) (layout : Layout)
+    (has_count : bind
+        (Expressions.read (the_context this) locals source)
+        (as_word (the_context this))
+      ≡ some count)
+    (has_layout : layout_of (the_declarations this) ty ≡ some layout) where
+  abbrev pub Moves : (from : ℕ) → Core → Type 0
+  Moves from s =
+      Ready scope rsp locals h.shared (kept s)
+      → PointsAt address.base address pointer.address s
+      → ((t : Core)
+          → Ready scope rsp locals h.shared (kept t)
+          → PointsAt address.base address
+              (moved_by (the_context this) pointer (count *ℤ pos layout.size)).address t
+          → At aim tree h to t)
+      → At aim tree h from s
+
+  run_step_by : (size : Source) (from : ℕ) (s : Core)
+      → StepBy this.plan address.base source size at from to
+      → ((word : ℕ)
+          → (source_word size (set_register Rcx word s) ≡ layout.size)
+            × MayAccess this h (source_access size (set_register Rcx word s)))
+      → Moves from s
+  run_step_by size _ s code has_size ready points rest =
+      let apart = base_is_apart address.base is_base in
+      let bytes = count *ℤ pos layout.size in
+      let (value, has_value, converts) =
+        bind_found (Expressions.read (the_context this) locals source) _ has_count in
+      run_load_scalar at code.middle ready Rcx source value code.first has_value λ word represents.
+        let product = wrap (word * source_word size (set_register Rcx word s)) in
+        let is_count =
+          count_word (the_context this) (PublicIn this h.shared) word count value represents
+            converts in
+        let is_scaled : product ≡ wrap (to_word count * layout.size) =
+          λ i. wrap (is_count i * (has_size word).0 i) in
+        let t = compute Rcx product (set_register Rcx word s) in
+        let has_base : t.register address.base ≡ s.register address.base =
+          apart.from_rcx product (set_register Rcx word s) ∙ apart.from_rcx word s in
+        let total = wrap (t.register address.base + product + 0) in
+        let is_total : total ≡ wrap (s.register address.base + to_word bytes + 0) =
+          λ i. wrap (has_base i + (is_scaled ∙ scaled-to_word count layout.size) i + 0) in
+        go code.rest.first tt (has_size word).1 refl (
+          go code.rest.rest tt tt refl (
+            rest (add_with address.base product 0 t)
+              (subst⁻¹ (Ready scope rsp locals h.shared) (apart.from_frame total t) ready)
+              (record {
+                has_base = points.has_base;
+                is_near = points.is_near;
+                is_at = omega only (set_register-same address.base total t ∙ is_total, points.is_at,
+                    moved_address (the_context this) this.host.is_linked.is_for_x86 pointer bytes);
+              })))
+
+  pub run_further : (whole : Known) (from : ℕ) (s : Core)
+      → FurtherCode this.plan address.base whole source at from to
+      → IsKnownAs this whole ty
+      → Moves from s
+  run_further (known_shape shape) _ s code describes ready points rest =
+      let size = this.plan.shapes.size shape in
+      let (own, has_own, has_size, _) = this.has_shapes.layout shape ty describes in
+      let is_sized = size_of_layout (the_declarations this) ty own has_own ∙ has_size in
+      run_prepare_word at code.middle size Rdx code.first
+        (omega only
+          (is_sized, size_is_small (the_declarations this) this.host.is_linked.is_for_x86 ty))
+        λ junk (has_word, _).
+          run_step_by (word_source size Rdx) code.middle (set_register Rdx junk s) code.rest
+            (λ word.
+              let (same, no_access) =
+                ignores_rcx size word (set_register Rdx junk s) (is_immediate size) in
+              (same
+                  ∙ has_word
+                  ∙ sym is_sized
+                  ∙ size_of_layout (the_declarations this) ty layout has_layout,
+                subst⁻¹ (MayAccess this h) no_access tt))
+            ready
+            (record {
+              has_base = points.has_base;
+              is_near = points.is_near;
+              is_at =
+                  omega only ((base_is_apart address.base is_base).from_rdx junk s, points.is_at);
+            })
+            rest
+  run_further _ _ _ never _ _ _ _ = absurd never

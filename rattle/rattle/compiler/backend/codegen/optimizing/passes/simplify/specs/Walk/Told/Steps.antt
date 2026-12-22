@@ -1,0 +1,328 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a helper does to the tables, and what a rule that gives a value ensures.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.mid.specs.Graph use Line, line_of, plain
+from Rattle.mid.specs.Grown use Reached, fresh_row, push_row
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.specs.TheConstants use INSTS, REGS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Table use Grows, Tabled, Tells, inst_of, row
+from Rattle.simplify.specs.Walk.Told.Tables use
+    Fixed, Has, Live, Stepped, ToldAt, WalkOk, out_of, roles_of, table_of, values_of, widen,
+    written_by
+from Rattle.simplify.specs.Walk.Values use
+    History, Narrowed, Reset, Same, Wrote, home_at, known_at, log_at, writer_at
+from Rattle.simplify.types use
+    ssa-roles-Role as Role, values-known-Known as Known, walk-state-Dest as Dest,
+    walk-state-Walk as Walk, walk-tables-value_table-Expr as Expr,
+    walk-tables-value_table-Key as Key, walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Uses use All, inputs, shape
+from Rattle.walk_theory.specs.Defined use source_names
+from Rattle.walk_theory.specs.Facts use
+    AllHold, Fact, Meets, Names, Stable, current, is, never, value_of
+from Rattle.walk_theory.specs.Leaves use After, Under
+from Rattle.walk_theory.specs.Walked use NameFree, Wordy, writes
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Tests use Passes
+from native.List use get_or, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- ---- what each helper of state.rt does
+-- narrow: the values alone change
+abbrev pub Narrows : Walk → Walk → Operand → Known → Type 0
+Narrows w w' o k =
+    Fixed w w'
+    × (out_of w' ≡ out_of w)
+    × (table_of w' ≡ table_of w)
+    × (roles_of w' ≡ roles_of w)
+    × Narrowed (values_of w) (values_of w') o k
+
+-- What narrowing leaves, however many times: the log grows, and what was known at each length
+-- stands.
+pub record Logged (w w' : Walk) : Type 0 where
+  pub fixed : Fixed w w'
+  pub out : out_of w' ≡ out_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub table : table_of w' ≡ table_of w
+  pub same : Same (values_of w) (values_of w')
+  pub more : (values_of w).nlog ≤ (values_of w').nlog
+  pub kept : (i : ℕ) → i < (values_of w).nlog → log_at (values_of w') i ≡ log_at (values_of w) i
+  pub told : (h : ℕ → ℕ → Known)
+      → History (values_of w) h
+      → (h' : ℕ → ℕ → Known) × History (values_of w') h'
+        × ((i r : ℕ) → i ≤ (values_of w).nlog → r < REGS → h' i r ≡ h i r)
+
+-- remember: the table alone changes, and a row that it adds is in this block
+abbrev pub Noted : Walk → Walk → Key → Operand → Type 0
+Noted w w' key value =
+    Fixed w w'
+    × (out_of w' ≡ out_of w)
+    × (values_of w' ≡ values_of w)
+    × (roles_of w' ≡ roles_of w)
+    × Tabled (table_of w')
+    × Grows (table_of w) (table_of w') key value w.block
+
+-- define: the row goes to the output, and the values say so, where there was room
+pub record Pushed (w w' : Walk) (inst : Inst) (dst : Reg) (k : Known) : Type 0 where
+  pub fixed : Fixed w w'
+  pub table : table_of w' ≡ table_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub regs : (out_of w').nregs ≡ (out_of w).nregs
+  pub area : (out_of w').area ≡ (out_of w).area
+  pub row :
+      (out_of w').full ≡ false
+      → (out_of w' ≡ push_row (out_of w) inst) × ((out_of w).ninsts < INSTS)
+  pub wrote :
+      (out_of w').full ≡ false → Wrote (values_of w) (values_of w') dst (out_of w).ninsts k w.block
+  pub stays : (out_of w').full ≡ true → values_of w' ≡ values_of w
+
+-- target: a new register of the class Int, which knows nothing
+pub record Freshened (w w' : Walk) (r : Reg) : Type 0 where
+  pub fixed : Fixed w w'
+  pub table : table_of w' ≡ table_of w
+  pub reached : Reached (out_of w) (out_of w') r
+  pub class : Class
+  pub row :
+      (out_of w').full ≡ false
+      → (out_of w' ≡ fresh_row (out_of w) class) × (r.id ≡ (out_of w).nregs)
+  pub reset : Reset (values_of w) (values_of w') r
+  pub role : (out_of w).nregs < REGS → (roles_of w').of ≡ set (roles_of w).of r.id Role.Value
+  pub same_roles : REGS ≤ (out_of w).nregs → (roles_of w').of ≡ (roles_of w).of
+
+abbrev pub Targeted : Walk → Walk → Dest → Reg → Type 0
+Targeted w w' (Dest.Reg d) r = (r ≡ d) × (w' ≡ w)
+Targeted w w' Dest.Fresh r = Freshened w w' r
+
+-- ---- a value
+-- the word that a rule is to leave in an operand, where it goes on: what an instruction gives, or
+-- what a function of the registers reads
+abbrev pub Word : Type 0
+Word = ℕ → Regs → Mem → Option ℕ
+
+abbrev pub word_of : (Regs → ℕ) → Word
+word_of f area ρ m = some (f ρ)
+
+abbrev pub inst_word : Inst → Word
+inst_word i area ρ m = value_of area ρ m i
+
+-- Under the facts, where p gives a word, the lines run and leave it in the operand, and gs hold.
+abbrev pub Gets : List Fact → Word → List Line → Operand → List Fact → Type 0
+Gets fs p ys o gs =
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under fs area ρ ρ' ε m
+    → (v : ℕ) → p area ρ' m ≡ some v
+    → After area m ys ρ' λ ρ₁. (operand ρ₁ o ≡ v) × AllHold area ρ ρ₁ ε m gs
+
+-- the word of an operand
+abbrev pub operand_word : Operand → Word
+operand_word o = word_of λ ρ. operand ρ o
+
+-- the word of an expression: the register that it goes to is not part of it
+abbrev pub no_reg : Reg
+no_reg = record { id = 0 }
+
+abbrev pub expr_word : Expr → Word
+expr_word e = inst_word (inst_of e no_reg)
+
+-- what the facts say of a word
+abbrev pub Bound : List Fact → Word → Known → Type 0
+Bound fs p k =
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under fs area ρ ρ' ε m
+    → (v : ℕ) → p area ρ' m ≡ some v
+    → Meets (k_of k) v
+
+-- the premises of a rule for an operand, and for an expression with what is known of it
+abbrev pub Holding : Operand → List Fact → (ℕ → Bool) → Type 0
+Holding o fs sc = Has sc o
+
+abbrev pub Both : Operand → Operand → List Fact → (ℕ → Bool) → Type 0
+Both a b fs sc = Has sc a × Has sc b
+
+abbrev pub Worded : Expr → Known → List Fact → (ℕ → Bool) → Type 0
+Worded e k fs sc = All (Has sc) (inputs (inst_of e no_reg)) × Bound fs (expr_word e) k
+
+-- the register that a rule was given is a register of the function
+abbrev pub Aimed : Func → Dest → Type 0
+Aimed out (Dest.Reg d) = d.id < out.nregs
+Aimed out Dest.Fresh = Unit {0}
+
+-- the register that a rule may write, besides new ones
+abbrev pub Open : (ℕ → Bool) → Func → Dest → Type 0
+Open sc out (Dest.Reg d) = ¬ Passes (sc d.id) × (d.id < out.nregs)
+Open sc out Dest.Fresh = Unit {0}
+
+-- a register that a rule was given is written only if the rule gives it back
+abbrev pub Landed : (ℕ → Bool) → Dest → Operand → Type 0
+Landed sc (Dest.Reg d) r = Passes (sc d.id) → r ≡ Operand.Reg d
+Landed sc Dest.Fresh r = Unit {0}
+
+-- the lines are the rows that the function gained
+abbrev pub Appended : Func → Func → List Line → Type 0
+Appended f f' ys =
+    (f.ninsts + length ys ≡ f'.ninsts)
+    × ((i : ℕ)
+        → i < length ys
+        → (get_or ys i (plain Inst.Nop) ≡ plain (get_or f'.insts (f.ninsts + i) Inst.Nop))
+          × ((g : Func)
+              → line_of g (get_or f'.insts (f.ninsts + i) Inst.Nop)
+                ≡ plain (get_or f'.insts (f.ninsts + i) Inst.Nop)))
+
+-- a rule writes the register that it was given, and registers that are new
+abbrev pub Its : Dest → ℕ → ℕ → Type 0
+Its (Dest.Reg d) n r = (r ≡ d.id) ⊎ (n ≤ r)
+Its Dest.Fresh n r = n ≤ r
+
+-- no two lines write one register
+abbrev pub Once : List Line → Type 0
+Once [] = Unit {0}
+Once (l ∷ ys) = All (λ r. ¬ Passes (written_by ys r)) (writes l) × Once ys
+
+-- what was known at each length of the log is still what it was, for the registers of the scope
+abbrev pub Remembers : (ℕ → Bool) → Values → Values → Type 0
+Remembers sc v v' =
+    (h : ℕ → ℕ → Known)
+    → History v h
+    → (h' : ℕ → ℕ → Known) × History v' h'
+      × ((i r : ℕ) → i ≤ v.nlog → Passes (sc r) → h' i r ≡ h i r)
+
+-- What a rule did, for facts fs and a scope that were told at w: it wrote the lines, and the scope
+-- grows by what they write.
+pub record Gave (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (dest : Dest) (p : Word)
+    (r : Operand) : Type 0 where
+  pub lines : List Line
+  pub facts : List Fact
+  pub appended : Appended (out_of w) (out_of w') lines
+  pub wordy : All Wordy lines
+  pub new : All (λ l. All (Its dest (out_of w).nregs) (writes l)) lines
+  pub once : Once lines
+  pub gets : Gets (current w.version.nth ∷ fs) p lines r facts
+  pub stable : All Stable facts
+  pub told : ToldAt (facts ++ fs) (widen sc lines) w'
+  pub result : Has (widen sc lines) r
+  pub landed : Landed (written_by lines) dest r
+  pub history : Remembers sc (values_of w) (values_of w')
+  pub stays : (x : ℕ)
+      → Passes (sc x)
+      → (writer_at (values_of w') x ≡ writer_at (values_of w) x)
+        × (home_at (values_of w') x ≡ home_at (values_of w) x)
+  pub clean : (x : ℕ)
+      → ¬ Passes (widen sc lines x)
+      → (known_at (values_of w') x ≡ known_at (values_of w) x)
+        × (writer_at (values_of w') x ≡ writer_at (values_of w) x)
+        × (home_at (values_of w') x ≡ home_at (values_of w) x)
+  pub homes : (x : ℕ) → Passes (written_by lines x) → home_at (values_of w') x ≡ w.block
+  pub roles : (x : ℕ)
+      → (out_of w).nregs ≤ x
+      → Passes (written_by lines x)
+      → get_or (roles_of w').of x Role.Value ≡ Role.Value
+  pub named : All (λ f. (x : ℕ) → w.versions < x → NameFree x f) facts
+  pub sourceless : All (λ f. source_names f ≡ []) facts
+
+-- What an outcome of a test teaches: facts that hold where the test has it, and the tables that say
+-- so.
+pub record Taught (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (P : Regs → Type 0) : Type 0 where
+  pub facts : List Fact
+  pub stable : All Stable facts
+  pub sourceless : All (λ f. source_names f ≡ []) facts
+  pub real : All (λ f. ¬ (f ≡ never)) facts
+  pub named : All (λ f. (x : ℕ) → NameFree x f) facts
+  pub given : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → Under fs area ρ ρ' ε m
+      → P ρ'
+      → AllHold area ρ ρ' ε m facts
+  pub told : ToldAt (facts ++ fs) sc w'
+  pub history : Remembers sc (values_of w) (values_of w')
+  pub stays : (x : ℕ)
+      → Passes (sc x)
+      → (writer_at (values_of w') x ≡ writer_at (values_of w) x)
+        × (home_at (values_of w') x ≡ home_at (values_of w) x)
+  pub clean : (x : ℕ)
+      → ¬ Passes (sc x)
+      → (known_at (values_of w') x ≡ known_at (values_of w) x)
+        × (writer_at (values_of w') x ≡ writer_at (values_of w) x)
+        × (home_at (values_of w') x ≡ home_at (values_of w) x)
+
+abbrev pub Narrowing : List Fact → (ℕ → Bool) → Walk → Walk → Test → Bool → Type 0
+Narrowing fs sc w w' t outcome = Taught fs sc w w' λ ρ. test ρ t ≡ outcome
+
+-- lines that give no word of their own: they run, and their facts hold
+abbrev pub no_word : Word
+no_word = word_of λ ρ. 0
+
+abbrev pub Held : List Fact → (ℕ → Bool) → Walk → Walk → Type 0
+Held fs sc w w' = Gave fs sc w w' Dest.Fresh no_word (Operand.Imm 0)
+
+-- The clause of a function that takes w and returns an operand: what holds always, and what it gave
+-- where nothing ran out, for any facts told at w that meet P.
+pub record Valued (w w' : Walk) (dest : Dest) (P : List Fact → (ℕ → Bool) → Type 0) (p : Word)
+    (r : Operand) : Type 0 where
+  pub ok : WalkOk w'
+  pub stepped : Stepped w w'
+  pub indexes : Live (out_of w') r
+  pub gave :
+      (out_of w').full ≡ false
+      → (fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w
+      → Open sc (out_of w) dest
+      → P fs sc
+      → Gave fs sc w w' dest p r
+
+-- A register for an expression: it says so under the facts of its rule, so that a later rule may
+-- read it at any state they hold at.
+pub record Registered (w w' : Walk) (dest : Dest) (e : Expr) (k : Known) (r : Reg) : Type 0 where
+  pub valued : Valued w w' dest (Worded e k) (expr_word e) (Operand.Reg r)
+  pub says :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (op : Open sc (out_of w) dest) (pre : Worded e k fs sc)
+      → Tells ((valued.gave whole fs sc told op pre).facts ++ fs) (is r.id (inst_of e r))
+
+-- A value of an expression: where the expression gives a word, the operand reads it under the facts
+-- of the rule.
+pub record ValueOf (w w' : Walk) (dest : Dest) (e : Expr) (k : Known) (r : Operand) : Type 0 where
+  pub valued : Valued w w' dest (Worded e k) (expr_word e) r
+  pub says :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (op : Open sc (out_of w) dest) (pre : Worded e k fs sc) (area : ℕ) (ρ ρ' : Regs) (ε : Names)
+      (m : Mem)
+      → Under ((valued.gave whole fs sc told op pre).facts ++ fs) area ρ ρ' ε m
+      → (v : ℕ) → expr_word e area ρ' m ≡ some v
+      → operand ρ' r ≡ v
+
+-- An operand in a register, or as it stands: the two read the same under the facts of the rule.
+pub record HeldIn (w w' : Walk) (dest : Dest) (o r : Operand) : Type 0 where
+  pub valued : Valued w w' dest (Holding o) (operand_word o) r
+  pub says :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (op : Open sc (out_of w) dest) (pre : Has sc o) (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → Under ((valued.gave whole fs sc told op pre).facts ++ fs) area ρ ρ' ε m
+      → operand ρ' o ≡ operand ρ' r
+
+-- An expression whose numbers are held where they must be. The lines run, and under their facts the
+-- two read the same.
+pub record HeldExpr (w w' : Walk) (e e' : Expr) : Type 0 where
+  pub ok : WalkOk w'
+  pub stepped : Stepped w w'
+  pub indexes : All (Live (out_of w')) (inputs (inst_of e' no_reg))
+  pub alike : (d : Reg) → shape (inst_of e d) ≡ shape (inst_of e' d)
+  pub held : (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool)
+      → ToldAt fs sc w
+      → All (Has sc) (inputs (inst_of e no_reg))
+      → Held fs sc w w'
+  pub has :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (pre : All (Has sc) (inputs (inst_of e no_reg)))
+      → All (Has (widen sc (held whole fs sc told pre).lines)) (inputs (inst_of e' no_reg))
+  pub same :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (pre : All (Has sc) (inputs (inst_of e no_reg))) (d : Reg) (area : ℕ) (ρ ρ' : Regs)
+      (ε : Names) (m : Mem)
+      → Under ((held whole fs sc told pre).facts ++ fs) area ρ ρ' ε m
+      → map (operand ρ') (inputs (inst_of e d)) ≡ map (operand ρ') (inputs (inst_of e' d))

@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Cells whose value is a `dyn`. U is the cell, T its value, C the cell at the `dyn`, and O its `Outer`.
+mod Tail {𝓁} where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Fields use field_at
+from RattleDescriptions.Rows {𝓁} use OneRowEach, Rows
+from RattleLanguage.Layout.Rules use round_up
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, instance_of, next_arg
+from RattleLanguage.Value use Pointer, Value, ptr, to_values
+from RattleOwnership.Builtin {𝓁} use freadable
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, fas_free, fbelow, flaw, fshared, fsome_name, ftrue, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use fplace
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name, a_witness, args, concrete_of, datum, elastic, fixed, item
+from RattleOwnership.Needs use Needs
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleOwnership.References use reference
+from RattleOwnership.Values use
+    HasLayout, IsPlace, IsValidTarget, a_usize, type_align, type_size, usize_type
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract
+from RattleSpecs.Forms.Picking use contract, row_of
+from RattleSpecs.Objects {𝓁} use SizedTable, Words, ftable, wide_pointer
+from RattleSpecs.Witness {𝓁} use froom
+from RattleTriples.Locations use offset_by
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub type_with : (cell value : Concrete) → Concrete
+type_with (instance_of id (next_arg _ rest)) c = instance_of id (next_arg c rest)
+type_with _ c = c
+
+abbrev pub arguments_with : (arguments : Name) → Concrete → (T : Name) → Name
+arguments_with (args (fixed (args _ ghosts)) (args _ rest)) c T =
+    args (fixed (args (datum (a_witness c)) ghosts)) (args (fixed T) rest)
+arguments_with other _ _ = other
+
+-- The cell with T as its first argument, in which it is invariant. `()` stands for no cell at all.
+abbrev pub filled : (C T : Name) → Name
+filled (item (instance_of declared arguments) id a) T =
+    let c = type_with (instance_of declared arguments) (concrete_of T) in
+    item c id (arguments_with a c T)
+filled (elastic (instance_of declared arguments) id a) T =
+    let c = type_with (instance_of declared arguments) (concrete_of T) in
+    elastic c id (arguments_with a c T)
+filled _ T = T
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub tail_offset : (C O c : Concrete) → ℕ
+  tail_offset C O c =
+      round_up (type_size O) (type_align c) + round_up (type_size C - type_size O) (type_align c)
+
+  pub record IsAlignedFor (C u c : Concrete) : Type 0 where
+    pub valid_target : IsValidTarget D.target
+    pub has_layout : HasLayout c
+    pub align : round_up (type_align C) (type_align c) ≡ type_align u
+
+  pub record EndsIn (C O u c : Concrete) : Type 0 where
+    pub outer : type_size O ≤ type_size C
+    pub size : round_up (tail_offset C O c + type_size c) (type_align u) ≡ type_size u
+
+  -- The cell u is laid out as the code expects.
+  abbrev pub MayEndIn : (C O u c : Concrete) → Type 0
+  MayEndIn C O u c =
+      IsValidTarget D.target
+      → HasLayout u
+      → HasLayout C
+      → IsAlignedFor C u c × (HasLayout O → EndsIn C O u c)
+
+  -- Dropping the value is all that it takes to drop the cell.
+  abbrev pub fopened : (U T C O : Name) → Pointer → Formula
+  fopened U T C O p =
+      let value = offset_by p (tail_offset (concrete_of C) (concrete_of O) (concrete_of T)) in
+      fsome Model λ m. fplace T m value ⋆ fwand (froom T value) (froom U p)
+
+  abbrev pub AreLaidOut : (C O : Name) → Type 0
+  AreLaidOut C O = HasLayout (concrete_of C) × HasLayout (concrete_of O)
+
+  abbrev pub Placed : (C O : Name) → Type 0
+  Placed C O = Model × Pointer × AreLaidOut C O
+
+  abbrev pub ftail : (U T C O : Name) → Formula
+  ftail U T C O =
+      fgiven (MayEndIn (concrete_of C) (concrete_of O) (concrete_of U) (concrete_of T))
+        (fbelow U (filled C T) ⋆ flaw (Placed C O) (λ z. fplace U z.0 z.1) λ z. fopened U T C O z.1)
+
+  abbrev pub fmarked_alike : (U T K C O : Name) → Formula
+  fmarked_alike U T K C O =
+      flaw (Unit {0}) (λ _. fas_free K T ftrue) λ _. fas_free (args C O) U ftrue
+
+  abbrev pub definition : (U T K C O : Name) → Definition
+  definition U T K C O = record {
+    owned = λ _ _. ftail U T C O ⋆ fmarked_alike U T K C O;
+    lent = λ _ _ _. ftrue;
+    pinned = none;
+  }
+
+  -- ---- A reference shares the cell at some type, and has that type's table.
+
+  abbrev pub fshared_cell : (K C : Name) → Lifetime → Pointer → (table : Value) → Formula
+  fshared_cell K C κ p table =
+      fsome_name (λ T. Model × Model × SizedTable (concrete_of T) table)
+        λ z. ftable z.0 K z.1.0 table ⋆ fshared (filled C z.0) κ z.1.1 p
+
+  abbrev pub ref_definition : (Self : Concrete) (K C : Name) → Lifetime → Definition
+  ref_definition Self K C κ =
+      let owned = λ (v : Value). fsome (Words Self v) λ z. fshared_cell K C κ z.address z.table in
+      record {
+        owned = λ _. owned;
+        lent = λ β _ p. fsome Value λ v. freadable Self β p v ⋆ owned v;
+        pinned = none;
+      }
+
+-- ---- Rows. They own nothing, so their callers keep what the values own.
+
+abbrev pub Only : (Needs → Contract) → Rows
+Only it asked = OneRowEach (Unit {0}) λ _. row_of (it asked.needs)
+
+abbrev pub gives : (parameters : List Concrete) (result : Concrete) (Ghost : Type 0)
+    → (Ghost → List Value)
+    → (Ghost → Value → Type 0)
+    → Needs
+    → Contract
+gives parameters result Ghost arguments IsResult needs =
+    contract parameters result Ghost arguments (λ _. needs) (λ _. []) (λ _. ftrue)
+      λ g returned. ftruth (IsResult g returned)
+
+abbrev pub makes : (Self : Name) → Needs → Contract
+makes Self = gives [] (concrete_of Self) (Unit {0}) (λ _. []) λ _ _. Unit {0}
+
+abbrev pub reads_word : (index : ℕ) (Self : Name) → Needs → Contract
+reads_word index Self =
+    gives [ concrete_of Self ] reference (Pointer × Value)
+      (λ g. [ wide_pointer (concrete_of Self) g.0 g.1 ])
+      λ g v. v ≡ field_at index (to_values [ ptr g.0, g.1 ])
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub IsModest : ℕ → Type 0
+  IsModest n = n < address_space D.target / 2
+
+  abbrev pub rounds : Needs → Contract
+  rounds =
+      gives [ usize_type, usize_type ] usize_type
+        ((n align : ℕ) × IsAlignment align × IsModest n × IsModest align)
+        (λ g. [ a_usize g.0, a_usize g.1 ]) λ g v. v ≡ a_usize (round_up g.0 g.1)
+
+  -- A table, and the type that it is for.
+  pub record Found : Type 0 where
+    pub table : Value
+    pub type : Concrete
+    pub is : SizedTable type table
+
+  abbrev pub field_after : Concrete → Pointer → (before : ℕ) → Pointer
+  field_after c p before = offset_by p (round_up before (type_align c))
+
+  -- The field starts within some place.
+  pub record IsWithin (c : Concrete) (p : Pointer) (before : ℕ) : Type 0 where
+    pub valid_target : IsValidTarget D.target
+    pub has_layout : HasLayout c
+    pub bounds :
+        0 < p.address × IsModest before × (field_after c p before).address < address_space D.target
+
+  abbrev pub finds_field : Needs → Contract
+  finds_field =
+      gives [ reference, reference, usize_type ] reference
+        ((it : Found) × (p : Pointer) × (before : ℕ) × IsWithin it.type p before)
+        (λ g. [ g.0.table, ptr g.1, a_usize g.2 ]) λ g v. v ≡ ptr (field_after g.0.type g.1 g.2)
+
+  abbrev pub finds_value : (C O : Name) → Needs → Contract
+  finds_value C O =
+      gives [ reference, reference ] reference
+        ((it : Found) × (p : Pointer) × (u : Concrete) × IsPlace u p
+          × MayEndIn (concrete_of C) (concrete_of O) u it.type)
+        (λ g. [ g.0.table, ptr g.1 ])
+        λ g v.
+          (v ≡ ptr (offset_by g.1 (tail_offset (concrete_of C) (concrete_of O) g.0.type)))
+          × AreLaidOut C O
+
+  abbrev pub finds_alignment : (C : Name) → Needs → Contract
+  finds_alignment C =
+      gives [ reference ] usize_type
+        ((it : Found) × (u : Concrete) × (HasLayout (concrete_of C)
+            → IsAlignedFor (concrete_of C) u it.type))
+        (λ g. [ g.0.table ]) λ g v. v ≡ a_usize (type_align g.1)
+
+  abbrev pub finds_size : (C O : Name) → Needs → Contract
+  finds_size C O =
+      gives [ reference ] usize_type
+        ((it : Found) × (u : Concrete) × IsValidTarget D.target
+          × HasLayout u
+          × MayEndIn (concrete_of C) (concrete_of O) u it.type)
+        (λ g. [ g.0.table ]) λ g v. v ≡ a_usize (type_size g.1)

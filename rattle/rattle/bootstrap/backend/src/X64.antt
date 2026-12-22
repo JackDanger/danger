@@ -1,0 +1,323 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code for words. It uses the registers that `is_working` lists, and temporaries below `rsp`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Address, Alu, And, Below, Bits, Bits64, Bits8, Cmp, Condition,
+    Div, Equal, GreaterOrEqual, Imm, Imul, Instruction, Lea, LeaWide, Less, Load, Lzcnt, Mem, Mov,
+    MovAbs, Mul, NotEqual, Or, Popcnt, R10, R14, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Reg, Register,
+    Rsi, Rsp, Sar, Sbb, Set, Shift, ShiftImm, ShiftOp, Shl, Shr, SignExtend, Source, Store, Sub,
+    Tzcnt, Xor, ZeroExtend
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleMini.Code use
+    Code, above as over, assemble, below as under, emit, given, invalid, jump, jump_back, jump_if,
+    jump_if_size, jump_size, mention, size_of, ◌++◌
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
+    count_ones, divide, high, is_below, is_equal, is_less, leading_zeros, load, long_quotient,
+    long_remainder, low, multiply, multiply_high, number, or, remainder, shift_left, shift_right,
+    shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
+    zero_extend
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub is_working : Register → Bool
+is_working Rax = true
+is_working Rcx = true
+is_working Rdx = true
+is_working Rsi = true
+is_working Rdi = true
+is_working R8 = true
+is_working R9 = true
+is_working R10 = true
+is_working _ = false
+
+abbrev pub small : ℕ → Source
+small n = Imm (pos n)
+
+-- ---- Temporaries
+
+abbrev pub temporary : (depth : ℕ) → Address
+temporary depth = under Rsp (8 * depth + 8)
+
+unfoldable pub spill : (depth : ℕ) → Code
+spill depth =
+    given (leb (8 * depth + 8) temporary_bytes) (emit (Store Bits64 (temporary depth) Rax))
+
+unfoldable pub reload : Register → (depth : ℕ) → Code
+reload r depth = emit (Mov r (Mem (temporary depth)))
+
+-- ---- Operands that need no code
+
+unfoldable pub small_number : Word → Option ℕ
+small_number (number n) = only_if (ltb n (2 ^ 31)) n
+small_number _ = none
+
+-- What this adds to its first operand.
+unfoldable pub displacement : Binary → Word → Option ℕ
+displacement add b = small_number b
+displacement _ _ = none
+
+unfoldable pub depth_of : Word → Option ℕ
+depth_of (below offset) = some offset
+depth_of _ = none
+
+unfoldable pub frame_address : Word → Option Address
+frame_address (below offset) = some (under Rbp offset)
+frame_address (above offset) = some (over Rbp offset)
+frame_address (binary op a b) =
+    bind (depth_of a)
+      λ offset. bind (displacement op b) λ n. only_if (leb n offset) (under Rbp (offset - n))
+frame_address _ = none
+
+unfoldable pub source : Word → Option Source
+source (load Bits64 address) = bind (frame_address address) λ it. some (Mem it)
+source word = bind (small_number word) λ n. some (small n)
+
+-- ---- Operators
+
+unfoldable pub unary_instruction : Unary → Register → Instruction
+unary_instruction (zero_extend w) r = ZeroExtend r w
+unary_instruction (sign_extend_from w) r = SignExtend r w
+unary_instruction leading_zeros r = Bits Lzcnt r r
+unary_instruction trailing_zeros r = Bits Tzcnt r r
+unary_instruction count_ones r = Bits Popcnt r r
+
+abbrev pub flag : Condition → Register → Source → Code
+flag condition r from = assemble [ Alu Cmp r from, Set condition r, ZeroExtend r Bits8 ]
+
+-- For an operator that takes its second operand from anywhere.
+unfoldable pub with_source : Binary → Option (Register → Source → Code)
+with_source add = some λ r from. emit (Alu Add r from)
+with_source subtract = some λ r from. emit (Alu Sub r from)
+with_source multiply = some λ r from. emit (Imul r from)
+with_source and = some λ r from. emit (Alu And r from)
+with_source or = some λ r from. emit (Alu Or r from)
+with_source xor = some λ r from. emit (Alu Xor r from)
+with_source is_equal = some (flag Equal)
+with_source is_below = some (flag Below)
+with_source is_less = some (flag Less)
+with_source _ = none
+
+unfoldable pub shift_of : Binary → Option ShiftOp
+shift_of shift_left = some Shl
+shift_of shift_right = some Shr
+shift_of shift_right_signed = some Sar
+shift_of _ = none
+
+-- Applies the operator to a register, and changes no other.
+unfoldable pub direct : Binary → (b : Word) → Option (Register → Code)
+direct op b = elim (with_source op) [
+  | some code ↦ bind (source b) λ from. some λ r. code r from
+  | none ↦
+      bind (shift_of op) λ way. bind (small_number b) λ n. some λ r. emit (ShiftImm way r (n % 64))
+]
+
+-- The operands are in `rax` and `rcx`.
+unfoldable pub on_registers : Binary → Code
+on_registers multiply_high = assemble [ Mul Rcx, Mov Rax (Reg Rdx) ]
+on_registers divide = assemble [ MovAbs Rdx 0, Div Rcx ]
+on_registers remainder = assemble [ MovAbs Rdx 0, Div Rcx, Mov Rax (Reg Rdx) ]
+on_registers shift_left = emit (Shift Shl Rax)
+on_registers shift_right = emit (Shift Shr Rax)
+on_registers shift_right_signed = emit (Shift Sar Rax)
+on_registers op = elim (with_source op) [ some code ↦ code Rax (Reg Rcx) | none ↦ invalid ]
+
+-- The condition under which a test gives zero.
+unfoldable pub fails_if : Binary → Option Condition
+fails_if is_equal = some NotEqual
+fails_if is_below = some AboveOrEqual
+fails_if is_less = some GreaterOrEqual
+fails_if _ = none
+
+-- ---- Loops
+
+-- Runs the body until the register is zero. The code before the test can't change it.
+unfoldable pub until_zero : Register → (body : Code) → Code
+until_zero r body =
+    let test = emit (Alu Cmp r (small 0)) in
+    test
+    ++ jump_if Equal (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+abbrev pub double : Code
+double =
+    assemble
+      [ Alu Add Rax (Reg Rax), Alu Adc Rdx (Reg Rdx), Alu Adc Rsi (Reg Rsi), Alu Adc Rdi (Reg Rdi) ]
+
+abbrev pub compare_long : Code
+compare_long = assemble [ Mov R10 (Reg Rdi), Alu Cmp Rsi (Reg Rcx), Alu Sbb R10 (Reg R8) ]
+
+abbrev pub take_divisor : Code
+take_divisor = assemble [ Alu Sub Rsi (Reg Rcx), Alu Sbb Rdi (Reg R8), Alu Add Rax (small 1) ]
+
+unfoldable pub division_step : Code
+division_step =
+    double
+    ++ compare_long
+    ++ jump_if Below (size_of take_divisor)
+    ++ take_divisor
+    ++ emit (Alu Sub R9 (small 1))
+
+-- Divides `rdx:rax` by `r8:rcx`, a bit at a time. The remainder is in `rdi:rsi`.
+unfoldable pub long_division : Code
+long_division =
+    assemble [ MovAbs Rsi 0, MovAbs Rdi 0, MovAbs R9 128 ] ++ until_zero R9 division_step
+
+abbrev pub in_half : Half → (low_word high_word : Register) → Code
+in_half low r _ = emit (Mov Rax (Reg r))
+in_half high _ r = emit (Mov Rax (Reg r))
+
+abbrev pub next_byte : Code
+next_byte =
+    assemble [ MovAbs Rax 0, Alu Add Rdi (small 1), Alu Add Rsi (small 1), Alu Sub Rcx (small 1) ]
+
+unfoldable pub comparison_step : Code
+comparison_step =
+    let unless_above = jump_if Above (size_of next_byte + jump_size) ++ next_byte in
+    let unless_below = emit (MovAbs Rax 1) ++ unless_above in
+    assemble [ Load Rdx Bits8 (over Rdi 0), Load R8 Bits8 (over Rsi 0), Alu Cmp Rdx (Reg R8),
+      MovAbs Rax (2 ^ 64 - 1) ]
+    ++ jump_if Below (size_of unless_below + jump_size)
+    ++ unless_below
+
+abbrev pub next_word : Code
+next_word = assemble [ Alu Add Rdi (small 8), Alu Add Rsi (small 8), Alu Sub Rcx (small 8) ]
+
+unfoldable pub skip_equal_words : Code
+skip_equal_words =
+    let test = emit (Alu Cmp Rcx (small 8)) in
+    let body =
+      assemble [ Mov Rdx (Mem (over Rdi 0)), Alu Cmp Rdx (Mem (over Rsi 0)) ]
+      ++ jump_if NotEqual (size_of next_word + jump_size)
+      ++ next_word in
+    test
+    ++ jump_if Below (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+-- Compares `rcx` bytes at `rax` and `rsi`.
+unfoldable pub comparison : Code
+comparison =
+    assemble [ Mov Rdi (Reg Rax), MovAbs Rax 0 ]
+    ++ skip_equal_words
+    ++ until_zero Rcx comparison_step
+
+-- ---- Words
+
+-- It can be computed in one register.
+unfoldable pub is_chain : Word → Bool
+is_chain (load _ address) = is_chain address
+is_chain (unary _ a) = is_chain a
+is_chain (binary op a b) = is_some (direct op b) && is_chain a
+is_chain (choose _ _ _) = false
+is_chain (long_quotient _ _ _ _ _) = false
+is_chain (long_remainder _ _ _ _ _) = false
+is_chain (compare_bytes _ _ _) = false
+is_chain _ = true
+
+abbrev pub Target : Type 0
+Target = Register → (depth : ℕ) → Code
+
+-- Puts the first in `rax`, and the second in `rcx`.
+unfoldable pub operands : (first second : Target) (second_is_chain : Bool) (depth : ℕ) → Code
+operands first second true depth = first Rax depth ++ second Rcx depth
+operands first second false depth =
+    (second Rax depth ++ spill depth) ++ first Rax (depth + 1) ++ reload Rcx depth
+
+unfoldable pub long_operands : (a b c d : Target) (depth : ℕ) → Code
+long_operands a b c d depth =
+    (d Rax depth ++ spill depth)
+    ++ (c Rax (depth + 1) ++ spill (depth + 1))
+    ++ (b Rax (depth + 2) ++ spill (depth + 2))
+    ++ a Rax (depth + 3)
+    ++ reload R8 depth
+    ++ reload Rcx (depth + 1)
+    ++ reload Rdx (depth + 2)
+
+unfoldable pub comparing : (first second : Target) → Word → (depth : ℕ) → Code
+comparing first second b depth = elim (source b) [
+  | some from ↦ first Rax depth ++ emit (Alu Cmp Rax from)
+  | none ↦ operands first second (is_chain b) depth ++ emit (Alu Cmp Rax (Reg Rcx))
+]
+
+unfoldable pub skipping : Option (Code × Condition) → Target → (depth distance : ℕ) → Code
+skipping (some compared) _ _ distance = compared.0 ++ jump_if compared.1 distance
+skipping none test depth distance =
+    test Rax depth ++ emit (Alu Cmp Rax (small 0)) ++ jump_if Equal distance
+
+mod _ (places : Places) where
+  unfoldable pub item_address : Register → Item → Code
+  item_address r item = mention item ++ elim (places item) [
+    | some offset ↦
+        given (ltb offset (2 ^ 31))
+          (assemble [ Mov r (Mem (under Rbp image_depth)), LeaWide r offset ])
+    | none ↦ invalid
+  ]
+
+  unfoldable mutual
+    -- The register has to be `rax`, unless the word is a chain.
+    pub into : Word → Target
+    into (number n) r _ = emit (MovAbs r (n % 2 ^ 64))
+    into (below offset) r _ = emit (Lea r (under Rbp offset))
+    into (above offset) r _ = emit (Lea r (over Rbp offset))
+    into (address_of item) r _ = item_address r item
+    into thread_pointer r _ = emit (Mov r (Reg R14))
+    into (load w address) r depth = elim (frame_address address) [
+      | some it ↦ emit (Load r w it)
+      | none ↦ elim (based address r depth) [
+        | some it ↦ it.0 ++ emit (Load r w (over r it.1))
+        | none ↦ into address r depth ++ emit (Load r w (over r 0))
+      ]
+    ]
+    into (unary op a) r depth = into a r depth ++ emit (unary_instruction op r)
+    into (binary op a b) r depth = elim (direct op b) [
+      | some code ↦ into a r depth ++ code r
+      | none ↦ operands (into a) (into b) (is_chain b) depth ++ on_registers op
+    ]
+    into (choose test a b) _ depth =
+        let first = into a Rax depth in
+        let second = into b Rax depth in
+        skipping (compared test depth) (into test) depth (size_of first + jump_size)
+        ++ first
+        ++ jump (size_of second)
+        ++ second
+    into (long_quotient half a b c d) _ depth =
+        long_operands (into a) (into b) (into c) (into d) depth
+        ++ long_division
+        ++ in_half half Rax Rdx
+    into (long_remainder half a b c d) _ depth =
+        long_operands (into a) (into b) (into c) (into d) depth
+        ++ long_division
+        ++ in_half half Rsi Rdi
+    into (compare_bytes left right count) _ depth =
+        (into right Rax depth ++ spill depth)
+        ++ operands (into left) (into count) (is_chain count) (depth + 1)
+        ++ reload Rsi depth
+        ++ comparison
+
+    -- Code for all of an address but a displacement.
+    pub based : Word → Register → (depth : ℕ) → Option (Code × ℕ)
+    based (binary op a b) r depth = bind (displacement op b) λ n. some (into a r depth, n)
+    based _ _ _ = none
+
+    -- Code that sets the flags, and the condition under which the word is zero.
+    pub compared : Word → (depth : ℕ) → Option (Code × Condition)
+    compared (binary op a b) depth =
+        bind (fails_if op) λ condition. some (comparing (into a) (into b) b depth, condition)
+    compared _ _ = none
+
+  abbrev pub word_code : Word → (depth : ℕ) → Code
+  word_code word = into word Rax
+
+  -- Jumps this far past its end if the word is zero.
+  abbrev pub jump_if_zero : Word → (depth distance : ℕ) → Code
+  jump_if_zero test depth = skipping (compared test depth) (into test) depth

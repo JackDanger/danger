@@ -1,0 +1,514 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions on values of any type write.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use Has, reached
+use Rattle.flat.specs.Internal.Fine
+from Rattle.flat.specs.Internal.Fine use AimsFrom, AreFine, HasSide, IsIdle, IsSide, RefinesFrom
+from Rattle.flat.specs.Internal.Types use IsType, is_float, is_scalar
+from Rattle.flat.specs.Open use
+    AreValues, Builds, IsClear as IsEmpty, IsEnd, IsOpen, IsStart, Pushes, count, marker
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, builder-Knowledge as Knowledge, data-Datum as Written-Datum,
+    data-Form as Form, data-Lowerer as Lowerer, data-Type as Kept, fold-Address as Address
+from Rattle.flat_ir.specs.Meaning use number, word
+from Rattle.flat_ir.specs.Program use
+    Encloses, Program, is_loop, is_loop_end, lasting, op_at, shared
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_rules.specs.Holding use Stands
+from Rattle.flat_rules.specs.Knowing use IsAvailable, is_set_of
+use Rattle.flat_rules.specs.Reading.Data
+from Rattle.flat_rules.specs.Reading.Data use Datum, blank, memory, scalar, vector, words
+from Rattle.flat_rules.specs.Reading.Known use
+    Mark, Run, lasting_among, size_of, start_of, stored, this
+from Rattle.flat_rules.specs.Reading.Moving use
+    Allowed, Facts, Made, Moves, behind, home_of, nothing
+from Rattle.limits.specs.TheConstants use MAX_FIXED_VALUE_BYTES
+from Rattle.mir.types use operator-BulkOp as BulkOp
+from Rattle.o3_interface.specs.Frame use space
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.x64_refinement.specs.Convention use padded
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Options use only_if
+from RattleLanguage.Value use byte, no_provenance, uninit
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub kept_as : Form → (at : ℕ) (each : ℕ → ℕ) → Datum
+kept_as Form.Signed at _ = scalar Data.sign at
+kept_as Form.Float at _ = scalar Data.float at
+kept_as Form.Words at each = cond (eqb at (2 ^ 32 - 1)) blank (words each)
+kept_as Form.Memory at _ = cond (eqb at (2 ^ 32 - 1)) blank (memory at)
+kept_as _ at _ = scalar Data.zeros at
+
+abbrev pub datum_of : Lowerer → Written-Datum → Datum
+datum_of l it = kept_as it.ty.form it.at λ index. get_or l.words (it.at + index) 0
+
+abbrev pub variable_of : Written-Datum → Datum
+variable_of it = kept_as it.ty.form it.at λ index. it.at + index
+
+abbrev pub made_of : Lowerer → Made
+made_of l = record {
+  position = count l.b;
+  variables = length l.b.variables;
+  objects = length l.b.objects;
+  scope = l.b.scope;
+  inner = l.inner;
+  rooms = l.b.objects;
+}
+
+-- It keeps the rooms that have been made since `inner` was set.
+abbrev pub mark_for : Lowerer → Mark
+mark_for l =
+    cond (ltb l.inner shared)
+      (record { objects = suc l.inner; inner = l.inner; rooms = []; shares = false })
+      (lasting_among (length l.b.objects))
+
+abbrev pub code_of : Lowerer → Option ℕ
+code_of l = cond l.b.is_reached (some (count l.b)) none
+
+abbrev pub word_at : Lowerer → Written-Datum → (index : ℕ) → ℕ
+word_at l it index = cond (eqb it.at (2 ^ 32 - 1)) 0 (get_or l.words (it.at + index) 0)
+
+abbrev pub IsWord : Lowerer → (value : ℕ) → Type 0
+IsWord l = IsSide l.b false
+
+abbrev pub EachValue :
+    (Holds : (is_float : Bool) (value : ℕ) → Type 0) → Lowerer → Written-Datum → Datum → Type 0
+EachValue Holds _ _ (scalar form at) = Holds (Data.is_float form) at
+EachValue Holds _ _ (vector at) = Holds true at
+EachValue Holds l it (words at) =
+    (index : ℕ)
+    → 8 * index < it.ty.size
+    → (it.at + index < length l.words) × (it.at + index < 2 ^ 32) × Holds false (at index)
+EachValue Holds _ _ (memory at) = Holds false at
+EachValue _ _ _ blank = Unit
+
+abbrev pub HasValues : Lowerer → Written-Datum → Datum → Type 0
+HasValues l = EachValue (IsSide l.b) l
+
+-- Some earlier code has made it.
+abbrev pub WasThere : Lowerer → Written-Datum → Type 0
+WasThere l it = EachValue (HasSide l.b) l it (datum_of l it)
+
+-- Every way to this position has made it.
+abbrev pub IsThereAt : Lowerer → Written-Datum → (position : ℕ) → Type 0
+IsThereAt l it position =
+    EachValue (λ _ value. (whole : Program) → IsEnd l.b whole → IsAvailable whole value position) l
+      it (datum_of l it)
+
+-- Later code may read it.
+abbrev pub IsThere : Lowerer → Written-Datum → Type 0
+IsThere l it = HasValues l it (datum_of l it)
+
+-- The operation that gives this pointer makes an object.
+pub record IsRoomIn (outer : ℕ) (b : Builder) (pointer object size : ℕ) : Type 0 where
+  pub has : IsSide b false pointer
+  pub op : get_elem? b.ops pointer ≡ some (record (marker Kind.Frame object) { x = 1 })
+  pub room :
+      get_elem? b.objects object ≡ some (record { size = padded size; align = 8; outer = outer })
+
+abbrev pub IsRoom : Builder → (pointer object size : ℕ) → Type 0
+IsRoom = IsRoomIn lasting
+
+abbrev pub IsAtOrAround : Builder → (object inner : ℕ) → Type 0
+IsAtOrAround b object inner = (object ≡ inner) ⊎ Encloses b.objects object inner
+
+-- A room that `room` has made, and that is still open.
+pub record IsMade (old new : Lowerer) (pointer object size : ℕ) : Type 0 where
+  pub is_room : IsRoomIn old.inner new.b pointer object size
+  pub is_open :
+      ((old.inner ≡ lasting) × (new.inner ≡ lasting))
+      ⊎ (¬ (old.inner ≡ lasting) × IsAtOrAround new.b object new.inner)
+
+-- Its room exists, or its variables do.
+pub record IsVariable (l : Lowerer) (it : Written-Datum) : Type 0 where
+  pub is_type : IsType it.ty
+  pub room : it.ty.form ≡ Form.Memory → (object : ℕ) × IsRoom l.b it.at object it.ty.size
+  pub variables :
+      ¬ (it.ty.form ≡ Form.Memory)
+      → (index : ℕ) → 8 * index < it.ty.size
+      → (known : Knowledge) × (get_elem? l.b.variables (it.at + index) ≡ some known)
+        × (known.is_float ≡ is_float it.ty.form)
+        × (it.at + index < 2 ^ 32)
+
+abbrev pub IsAddress : Lowerer → Address → Type 0
+IsAddress l = Fine.IsAddress l.b
+
+pub record IsEndOf (l : Lowerer) (whole : Program) : Type 0 where
+  pub is_end : IsEnd l.b whole
+  pub few_words : length l.words + 1 < 2 ^ 32
+  pub few_variables : length l.b.variables < 2 ^ 31
+
+-- Its room, if it has one, is there for all later code.
+abbrev pub IsLasting : Lowerer → Written-Datum → Type 0
+IsLasting l it = it.ty.form ≡ Form.Memory → Fine.IsLasting l.b it.at
+
+-- What code leaves of the lowerer, if it binds only labels from `fresh` on.
+pub record ExtendsFrom (old new : Lowerer) (fresh : ℕ) : Type 0 where
+  pub words : IsStart old.words new.words
+  pub values : (index : ℕ) → Has old.b index → Has new.b index
+  pub refines : AreFine old.b → RefinesFrom old.b new.b fresh
+  pub idles : IsIdle old.b → IsIdle new.b
+  pub ops : count old.b ≤ count new.b
+  pub variables : length old.b.variables ≤ length new.b.variables
+  pub targets : length old.b.targets ≤ length new.b.targets
+  pub objects : length old.b.objects ≤ length new.b.objects
+  pub numbers : (new.b.scope ≡ old.b.scope) × (new.b.stack_parameters ≡ old.b.stack_parameters)
+  pub result : (new.result ≡ old.result) × (new.result_address ≡ old.result_address)
+  pub rooms : IsStart old.b.objects new.b.objects
+  pub inner :
+      (new.inner ≡ old.inner)
+      ⊎ (¬ (old.inner ≡ lasting) × Encloses new.b.objects old.inner new.inner)
+
+abbrev pub Extends : (old new : Lowerer) → Type 0
+Extends old new = ExtendsFrom old new (length old.b.targets)
+
+-- The new operations set only new variables and those named, and end the loops that they start.
+pub record Appends (old new : Builder) (MaySet : (variable : ℕ) → Type 0) : Type 0 where
+  pub ops : IsStart old.ops new.ops
+  pub sets : (variable position : ℕ)
+      → count old ≤ position
+      → is_set_of variable (op_at (program_of new) position) ≡ true
+      → MaySet variable ⊎ (length old.variables ≤ variable)
+  pub loops_close : (label start : ℕ)
+      → count old ≤ start
+      → is_loop label (op_at (program_of new) start) ≡ true
+      → (end : ℕ) × (is_loop_end label (op_at (program_of new) end) ≡ true) × (start < end)
+
+abbrev pub NoVariable : (variable : ℕ) → Type 0
+NoVariable _ = ⊥
+
+-- It binds labels from `fresh` on, and jumps to labels from `least` on.
+pub record WritesAiming (old new : Lowerer) (MaySet : (variable : ℕ) → Type 0) (Deed : Run → Type 1)
+    (fresh least : ℕ) : Type 1 where
+  pub extends : ExtendsFrom old new fresh
+  pub appends : Appends old.b new.b MaySet
+  pub aims : AimsFrom old.b new.b least
+  pub builds : Builds old.b new.b (λ _. Unit) λ _. Unit
+  pub does : (it : Run) → IsEndOf new it.program → IsOpen old.b it.program → Deed it
+
+-- It uses only labels of its own.
+abbrev pub Writes :
+    (old new : Lowerer) (MaySet : (variable : ℕ) → Type 0) (Deed : Run → Type 1) → Type 1
+Writes old new MaySet Deed =
+    WritesAiming old new MaySet Deed (length old.b.targets) (length old.b.targets)
+
+-- The innermost scope is that of an object, or of the function.
+abbrev pub IsScoped : Builder → Type 0
+IsScoped b = ((b.scope < length b.objects) × (b.scope < lasting)) ⊎ (b.scope ≡ 2 ^ 32 - 1)
+
+-- What the builder's functions take for granted, and keep.
+abbrev pub IsFit : Builder → Type 0
+IsFit b = AreValues b × AreFine b
+
+-- What a function ensures, unless it or one before it declined.
+pub record Lowers (old new : Lowerer) (Claim : Type 1) : Type 1 where
+  pub was_supported : new.is_supported ≡ true → old.is_supported ≡ true
+  pub claim : new.is_supported ≡ true → IsFit old.b → Claim
+
+mod _ (it : Run) (now : MirState) where
+  abbrev pub Holds : Lowerer → Written-Datum → (address : ℕ) → Mir.Bytes → Facts
+  Holds l value address image regs bytes =
+      Data.Holds (this it) it.program it.placement now regs bytes (datum_of l value) address
+        value.ty.size image
+
+  abbrev pub Stores : Written-Datum → (address : ℕ) → Mir.Bytes → Facts
+  Stores variable address image regs bytes =
+      Data.Stores (this it) it.program it.placement now regs bytes (variable_of variable) address
+        variable.ty.size image
+
+  abbrev pub Leads : Address → (mark : Option ℕ) (address : ℕ) → Facts
+  Leads place mark address regs bytes =
+      Data.Points (this it) it.program it.placement now regs bytes
+        (reached place it.program it.placement (space it.call.frame).symbol regs.state) mark address
+
+  abbrev pub Points : (pointer : ℕ) (mark : Option ℕ) (address : ℕ) → Facts
+  Points pointer mark address regs bytes =
+      Data.Points (this it) it.program it.placement now regs bytes
+        (word it.program it.placement regs.state pointer) mark address
+
+  abbrev pub IsUnder : (mark : Option ℕ) (address size : ℕ) → Mir.Bytes → Facts
+  IsUnder mark address size image regs bytes =
+      Data.IsUnder (this it) it.program it.placement now regs bytes mark address size image
+
+  abbrev pub MayPut : (mark : Option ℕ) (address size : ℕ) → Facts
+  MayPut mark address size regs bytes =
+      Data.MayPut (this it) it.program it.placement now regs bytes mark address size
+
+  -- All eight bytes of the value are known.
+  abbrev pub IsNumber : (value n : ℕ) → Facts
+  IsNumber value n regs _ = number it.program it.placement regs.state 8 value ≡ some n
+
+  -- The word's low bytes are these.
+  abbrev pub Spells : (value count : ℕ) → Mir.Bytes → Facts
+  Spells value count image regs _ =
+      (own : Word) × (word it.program it.placement regs.state value ≡ some own)
+      × ((i : ℕ) → (i < count) × (i < 8) → Stands (this it) regs.hiding now (image i) (own i))
+
+  abbrev pub mark_of_object : (object : ℕ) → Option ℕ
+  mark_of_object object = only_if (it.placement.is_hidden object) object
+
+  -- The code may write these bytes through the pointer.
+  abbrev pub IsFree : (pointer : ℕ) (mark : Option ℕ) (address size : ℕ) → Facts
+  IsFree pointer mark address size regs bytes =
+      Points pointer mark address regs bytes × MayPut mark address size regs bytes
+
+-- Even after a decline.
+abbrev pub SameLists : (old new : Lowerer) → Type 0
+SameLists old new = (new.fields ≡ old.fields) × (new.arguments ≡ old.arguments)
+
+abbrev pub making : (bound : ℕ) → Allowed
+making bound = record nothing { objects = bound }
+
+abbrev pub AreApart : (first size second other : ℕ) → Type 0
+AreApart first size second other = (first + size ≤ second) ⊎ (second + other ≤ first)
+
+-- One of the builder's variables that keep its words.
+abbrev pub IsPartOf : (variable : Written-Datum) (own : ℕ) → Type 0
+IsPartOf variable own =
+    ¬ (variable.ty.form ≡ Form.Memory)
+    × (variable.at ≤ own)
+    × (8 * (own - variable.at) < variable.ty.size)
+
+-- A scalar's bytes are all initialized.
+abbrev pub IsWhole : Form → (size : ℕ) → Mir.Bytes → Type 0
+IsWhole Form.Words _ _ = Unit
+IsWhole Form.Memory _ _ = Unit
+IsWhole _ size image = (i : ℕ) → i < size → ¬ (image i ≡ uninit)
+
+-- A value in memory is where it is going, or elsewhere.
+abbrev pub IsClear : Written-Datum → (source target size : ℕ) → Type 0
+IsClear value source target size =
+    value.ty.form ≡ Form.Memory
+    → ((source ≡ target) × (value.ty.size ≡ size))
+      ⊎ (source + value.ty.size ≤ target)
+      ⊎ (target + size ≤ source)
+
+mod _ (old new : Lowerer) where
+  -- It adds code that runs straight through.
+  pub record Runs (MaySet : (variable : ℕ) → Type 0) (Deed : (it : Run) → Known → MirState → Type 1)
+      : Type 1 where
+    pub writes : Writes old new MaySet λ it. (known : Known) (now : MirState) → Deed it known now
+    pub same_reach : new.b.is_reached ≡ old.b.is_reached
+
+  abbrev pub Goes : (it : Run) → Known → MirState → Allowed → (Needs Gives : Facts) → Type 1
+  Goes it known now allowed Needs Gives =
+      Moves it (made_of old) (some (count new.b)) known now allowed Needs λ _ _. Gives
+
+  pub record KeepsLists : Type 0 where
+    pub fields : new.fields ≡ old.fields
+    pub arguments : new.arguments ≡ old.arguments
+    pub outgoing : new.outgoing ≡ old.outgoing
+
+  -- The result has these bytes, if the code has what it needs.
+  pub record Finds (result : Written-Datum) (Asked : Type 0)
+      (Needs : (it : Run) → MirState → Asked → Facts) (address : Asked → ℕ)
+      (image : Asked → Mir.Bytes) : Type 1 where
+    pub runs : Runs NoVariable λ it known now. (asked : Asked)
+        → Goes it known now nothing
+            (Needs it now asked)
+            (Holds it now new result (address asked) (image asked))
+    pub is_there : IsThere new result
+
+  abbrev pub Gets : (variable result : Written-Datum) → Type 1
+  Gets variable result = Lowers old new (
+      IsVariable old variable
+      → KeepsLists
+        × (result.ty ≡ variable.ty)
+        × (variable.ty.form ≡ Form.Memory → result ≡ variable)
+        × Finds result (ℕ × Mir.Bytes) (λ it now asked. Stores it now variable asked.0 asked.1)
+            (λ asked. asked.0) λ asked. asked.1)
+
+  abbrev pub HasLoaded : Kept → (from : Address) (result : Written-Datum) → Type 1
+  HasLoaded ty from result =
+      KeepsLists
+      × (result.ty ≡ ty)
+      × Finds result (ℕ × Mir.Bytes)
+          (λ it now asked regs bytes.
+            ((mark : Option ℕ) × Leads it now from mark asked.0 regs bytes
+              × IsUnder it now mark asked.0 ty.size asked.1 regs bytes)
+            × IsWhole ty.form ty.size asked.1)
+          (λ asked. asked.0) λ asked. asked.1
+
+  abbrev pub Loads : Kept → (from : Address) (result : Written-Datum) → Type 1
+  Loads ty from result = Lowers old new (IsType ty × IsAddress old from → HasLoaded ty from result)
+
+  -- However many they are.
+  abbrev pub LoadsWords : (size : ℕ) (from : Address) (first : ℕ) → Type 1
+  LoadsWords size from first =
+      let ty : Kept = record { form = Form.Words; size = size } in
+      (new.is_supported ≡ old.is_supported)
+      × (IsFit old.b
+          → IsAddress old from
+          → (new.b.objects ≡ old.b.objects) × HasLoaded ty from (record { ty = ty; at = first }))
+
+  abbrev pub LoadsWord : (from : Address) (result : ℕ) → Type 1
+  LoadsWord from result =
+      AreFine old.b
+      → IsAddress old from
+      → (new.b.objects ≡ old.b.objects)
+        × IsWord new result
+        × Runs NoVariable λ it known now.
+          (asked : ℕ × Mir.Bytes)
+          → Goes it known now nothing
+              (λ regs bytes.
+                (mark : Option ℕ) × Leads it now from mark asked.0 regs bytes
+                × IsUnder it now mark asked.0 8 asked.1 regs bytes)
+              (Spells it now result 8 asked.1)
+
+  abbrev pub HasStored : (to : Address) (value : Written-Datum) → Type 1
+  HasStored to value =
+      KeepsLists
+      × Runs NoVariable λ it known now.
+        (mark : Option ℕ) (target source : ℕ) (image : Mir.Bytes)
+        → IsClear value source target value.ty.size
+        → Goes it known now (behind it mark target value.ty.size)
+            (λ regs bytes.
+              Leads it now to mark target regs bytes
+              × MayPut it now mark target value.ty.size regs bytes
+              × Holds it now old value source image regs bytes)
+            (IsUnder it now mark target value.ty.size image)
+
+  abbrev pub StoresAt : (to : Address) (value : Written-Datum) → Type 1
+  StoresAt to value =
+      Lowers old new (IsAddress old to × IsThere old value × IsType value.ty → HasStored to value)
+
+  abbrev pub StoresWords : (to : Address) (value : Written-Datum) → Type 1
+  StoresWords to value =
+      (new.is_supported ≡ old.is_supported)
+      × (IsFit old.b
+          → IsAddress old to × IsThere old value
+          → (new.b.objects ≡ old.b.objects) × HasStored to value)
+
+  -- All is read before anything is written.
+  abbrev pub MovesAll : (to from : Address) (size : ℕ) → Type 1
+  MovesAll to from size = Runs NoVariable λ it known now.
+      (mark : Option ℕ) (target source : ℕ) (image : Mir.Bytes)
+      → Goes it known now (behind it mark target size)
+          (λ regs bytes.
+            (Leads it now to mark target regs bytes × MayPut it now mark target size regs bytes)
+            × ((other : Option ℕ) × Leads it now from other source regs bytes
+                × IsUnder it now other source size image regs bytes))
+          (IsUnder it now mark target size image)
+
+  abbrev pub MovesPiece : (to from : Address) (size : ℕ) → Type 1
+  MovesPiece to from size =
+      (new.is_supported ≡ old.is_supported)
+      × (IsFit old.b
+          → IsAddress old to × IsAddress old from
+          → KeepsLists × (new.b.objects ≡ old.b.objects) × MovesAll to from size)
+
+  abbrev pub CopiesWhere : (Fit : (target source size : ℕ) → Type 0) (to from count : ℕ) (it : Run)
+      → Known
+      → MirState
+      → Type 1
+  CopiesWhere Fit to from count it known now =
+      (mark : Option ℕ) (target source size : ℕ) (image : Mir.Bytes)
+      → Fit target source size
+      → Goes it known now (behind it mark target size)
+          (λ regs bytes.
+            IsFree it now to mark target size regs bytes
+            × ((other : Option ℕ) × Points it now from other source regs bytes
+                × IsUnder it now other source size image regs bytes)
+            × IsNumber it now count size regs bytes)
+          (IsUnder it now mark target size image)
+
+  abbrev pub Transfer : BulkOp → (to second count : ℕ) (it : Run) → Known → MirState → Type 1
+  Transfer BulkOp.CopyNonoverlapping =
+      CopiesWhere λ target source size. (source ≡ target) ⊎ AreApart source size target size
+  Transfer BulkOp.CopyBytes = CopiesWhere λ _ _ _. Unit
+  Transfer BulkOp.FillBytes = λ to word count it known now.
+      (mark : Option ℕ) (target n size : ℕ)
+      → n < 256
+      → Goes it known now (behind it mark target size)
+          (λ regs bytes.
+            IsFree it now to mark target size regs bytes
+            × IsNumber it now word n regs bytes
+            × IsNumber it now count size regs bytes)
+          (IsUnder it now mark target size λ _. byte n no_provenance)
+  Transfer BulkOp.CompareBytes = λ _ _ _ _ _ _. ⊥ × Unit {1}
+
+  abbrev pub Transfers : BulkOp → (to second count : ℕ) → Type 1
+  Transfers op to second count = Lowers old new (
+      IsWord old to × IsWord old second × IsWord old count
+      → KeepsLists × Runs NoVariable (Transfer op to second count))
+
+  abbrev pub Copies : (to from count : ℕ) → Type 1
+  Copies = Transfers BulkOp.CopyNonoverlapping
+
+  -- They make no object.
+  abbrev pub StoresInPlace : (to : Address) (value : Written-Datum) → Type 0
+  StoresInPlace to value =
+      IsFit old.b
+      → IsAddress old to × IsThere old value × IsType value.ty
+      → new.b.objects ≡ old.b.objects
+
+  abbrev pub CopiesInPlace : (to from count : ℕ) → Type 0
+  CopiesInPlace to from count =
+      IsWord old to × IsWord old from × IsWord old count → new.b.objects ≡ old.b.objects
+
+  abbrev pub object_of : (it : Run) (variable : Written-Datum) → ℕ
+  object_of it variable = (op_at it.program variable.at).c
+
+  abbrev pub Sets : (variable value : Written-Datum) → Type 1
+  Sets variable value = Lowers old new (
+      IsVariable old variable × IsThere old value
+      → KeepsLists
+        × (value.ty ≡ variable.ty)
+        × (is_scalar variable.ty.form ≡ true
+            → Pushes old.b new.b [ record (marker Kind.Set variable.at) { a = value.at } ])
+        × Runs (IsPartOf variable) λ it known now.
+          (local source : ℕ) (image : Mir.Bytes)
+          → (it.home local ≡ stored (variable_of variable)) × (size_of it local ≡ variable.ty.size)
+          → IsClear value source (start_of it (object_of it variable)) value.ty.size
+          → Goes it known now (home_of it local 0) (Holds it now old value source image)
+              (Stores it now variable (start_of it (object_of it variable)) image))
+
+  -- It adds an object, and nothing else.
+  pub record AddsRoom (outer size result : ℕ) : Type 1 where
+    pub keeps : new ≡ record old { b.ops = new.b.ops; b.objects = new.b.objects; inner = new.inner }
+    pub inner : new.inner ≡ cond (eqb outer lasting) old.inner (length old.b.objects)
+    pub is_next : (result ≡ count old.b) × (length new.b.objects ≡ length old.b.objects + 1)
+    pub pushes : Pushes old.b new.b [ record (marker Kind.Frame (length old.b.objects)) { x = 1 } ]
+    pub is_room : IsRoomIn outer new.b result (length old.b.objects) size
+    pub runs : Runs NoVariable λ it known now.
+        let object = length old.b.objects in
+        Goes it known now
+          (making (object + 1))
+          (λ _ _. Unit)
+          (IsFree it now result (mark_of_object it now object) (start_of it object) (padded size))
+
+  abbrev pub Makes : (outer size result : ℕ) → Type 1
+  Makes outer size result = Lowers old new (size ≤ MAX_FIXED_VALUE_BYTES → AddsRoom outer size result)
+
+  pub record AddsVariables (ty : Kept) (first : ℕ) : Type 0 where
+    pub keeps : new ≡ record old { b.variables = new.b.variables }
+    pub is_next : first ≡ length old.b.variables
+    pub adds : length new.b.variables ≡ first + (ty.size + 7) / 8
+
+  abbrev pub Declares : Kept → (result : Written-Datum) → Type 1
+  Declares ty result = Lowers old new (
+      IsType ty
+      → KeepsLists
+        × (result.ty ≡ ty)
+        × IsVariable new result
+        × (ty.form ≡ Form.Memory → AddsRoom lasting ty.size result.at)
+        × (¬ (ty.form ≡ Form.Memory) → AddsVariables ty result.at)
+        × Runs NoVariable λ it known now.
+          Goes it known now (making (length new.b.objects)) (λ _ _. Unit) λ _ _. Unit)
+
+pub record IsCleared (l : Lowerer) : Type 0 where
+  pub builder : IsEmpty l.b
+  pub lists : (l.words ≡ []) × (l.fields ≡ []) × (l.arguments ≡ [])
+  pub flags : (l.result_address ≡ 0) × (l.is_supported ≡ true) × (l.inner ≡ lasting)

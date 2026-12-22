@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR's type checker is told of a trait. Parameter 0 is its witness, and the source's
+-- parameters before that one are parts of it.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from Rattle.limits.specs.TheConstants use MAX_TERMS
+from Rattle.lower.specs.Items use HasTerms, LacksTerms, whole_table
+from Rattle.lower.specs.Known use Known, bind, known_of, trait_in
+from Rattle.lower.specs.Layout use declared_slot, family_parts, outer_slot, trait_parts
+from Rattle.lower.specs.Making use
+    Made, Making, all_found, count_to, each, generics_in, give, make, passing_from, pure, reach_all,
+    seat, term_in, type_in, ◌>>=◌
+from Rattle.lower.specs.Order use entries_below
+from Rattle.lower.specs.Refusals use ExplainsTerms
+from Rattle.lower.specs.Terms use
+    child, children, head, is_marker, is_marker_trait, parameter_at, parameter_shows
+from Rattle.lower.specs.Typing use
+    kinds_for, of_trait, part_count, part_for_argument, typing_of, witness_of
+from Rattle.lower.types use context-Error as Error, headers-Header as code-Header
+from Rattle.types.specs.Checks.Kinds use World
+from Rattle.types.specs.Items use find
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.specs.Types.Items use Items
+from Rattle.types.specs.Views use world_of
+from Rattle.types.types use
+    head-Head as Head, item-ItemKind as ItemKind, item-Part as Part, item-Trait as Trait,
+    item-parameters-Parameter as Parameter, table-Ty as Ty
+from RattleLanguage.Options use without
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use filter_map, flat_map
+from RattleLemmas.Options use IsSomeAnd
+from RattleLemmas.Quantifiers use All, Any
+use RattleTypeCheck.Headers as Check
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, map as option_map, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub give_part : (whole parameter slot : ℕ) → Making ℕ
+give_part whole parameter slot = make (Mir.part_term whole slot) >>= give parameter
+
+-- A trait's arguments, as parts of its witness.
+abbrev pub give_argument : (whole declared index : ℕ) → Making ℕ
+give_argument whole declared index = give_part whole index (part_for_argument declared index)
+
+abbrev pub give_own : (own : List ℕ) (slot : ℕ) → Making ℕ
+give_own own slot = give_part 0 (get_or own slot 0) slot
+
+mod _ (known : Known) (item : Header) where
+  abbrev pub is_marker_in : (index : ℕ) → Bool
+  is_marker_in index = is_marker_trait known (
+      bind (get_elem? item.generics.parameters index)
+        (parameter_shows known item.generics item.table))
+
+  -- The positions of a family's own parameters that MIR passes.
+  abbrev pub own_below : (end : ℕ) → List ℕ
+  own_below end = without is_marker_in (drop item.generics.inherited (count_to end))
+
+  abbrev pub own_arguments : List ℕ
+  own_arguments = own_below (length item.generics.parameters - 1)
+
+  -- An entry that is a part of this parameter and has a term, with its index.
+  abbrev pub part_of : (parameter : ℕ) → Ty → Option (Ty × ℕ)
+  part_of parameter ty = elim (head item.table ty) [
+    | Head.Part index ↦
+        bind (parameter_at known item.generics item.table (child item.table ty 0)) λ its.
+          cond
+            (eqb (length (children item.table ty)) 1
+              && eqb its parameter
+              && not (is_marker known item.generics item.table ty))
+            (Some (ty, index)) None
+    | _ ↦ None
+  ]
+
+  abbrev pub seat_declared : (own : List ℕ) → Ty × ℕ → Making ℕ
+  seat_declared own it = make (Mir.part_term 0 (declared_slot own it.1)) >>= seat known item it.0
+
+  abbrev pub seat_below : (own : List ℕ) (witness end : ℕ) → Making (List ℕ)
+  seat_below own witness end =
+      each (filter_map (part_of witness) (entries_below end)) (seat_declared own)
+
+  -- `spare` would renumber a type that has no term, so a header names none.
+  mod _ (spare : ℕ) where
+    -- A trait's terms, or those of one of its methods.
+    abbrev pub in_trait : (inherited declared : ℕ) → Made
+    in_trait inherited declared =
+        let action = (do
+          _ ← each (count_to (inherited - 1)) (give_argument 0 declared)
+          reach_all known item) in
+        (action (passing_from known item (inherited - 1) spare)).1
+
+    -- `declared` is how many parts the outer trait declares.
+    abbrev pub in_family : (declared : ℕ) → Made
+    in_family declared =
+        let last = length item.generics.parameters - 1 in
+        let action = (do
+          around ← give_part 0 (item.generics.inherited - 1) (outer_slot own_arguments)
+          _ ← each (count_to (item.generics.inherited - 1)) (give_argument around declared)
+          _ ← each (count_to (length own_arguments)) (give_own own_arguments)
+          _ ← seat_below own_arguments last (length item.table.entries)
+          reach_all known item) in
+        (action (passing_from known item last spare)).1
+
+-- `world` has the traits.
+mod _ (world : World) (known : Known) (spare : ℕ) where
+  -- A family with no argument is a witness already. Its outer witness is the trait's own.
+  abbrev pub family_kind : (family : Header) → Check.Kind
+  family_kind family =
+      let own = own_arguments known family in
+      let fixed : List Check.FixedPart = [ record { path = [ outer_slot own ]; term = 0 } ] in
+      cond (eqb (length own) 0) (Check.a_witness family.path.id fixed)
+        (Check.a_family family.path.id (length own) fixed)
+
+  mod _ (item : Header) (made : Made) where
+    abbrev pub kinds : List Parameter → List Check.Kind
+    kinds = flat_map (kinds_for world known item.table (term_in known item made))
+
+    abbrev pub part_kind : Part → Option Check.Kind
+    part_kind (Part.«Type» _) = Some Check.a_type
+    part_kind (Part.Family id) = option_map family_kind (world id)
+    part_kind (Part.Witness bound) = Some (elim (trait_in item.table bound) [
+      | Some trait ↦
+          cond (known.is_marker trait) Check.a_type
+            (witness_of world known item.table (term_in known item made) trait bound)
+      | None ↦ Check.a_type
+    ])
+
+  abbrev pub method_of : (trait inherited declared : ℕ) (method : Header) → Option Check.Signature
+  method_of trait inherited declared method = elim method.kind [
+    | ItemKind.Function it ↦
+        let made = in_trait known method spare inherited declared in
+        let types = map (type_in known method made) (children method.table it.ty) in
+        Some (record {
+          scope = record {
+            generics = generics_in made;
+            kinds =
+                Check.a_witness trait []
+                ∷ kinds method made (drop inherited method.generics.parameters);
+          };
+          parameters = drop 1 types;
+          result = get_or types 0 Mir.unit;
+        })
+    | _ ↦ None
+  ]
+
+  abbrev pub plain_trait : (functions : World) (item : Header) → Trait → Option Check.Trait
+  plain_trait functions item it =
+      let inherited = length item.generics.parameters in
+      let made = in_trait known item spare inherited (length it.parts) in
+      bind (all_found (map (part_kind item made) it.parts)) λ declared.
+        bind
+          (all_found (
+            map (λ id. bind (functions id) (method_of item.path.id inherited (length it.parts)))
+              it.methods))
+          λ methods. Some (record {
+            generics = generics_in made;
+            parts =
+                trait_parts declared
+                  (kinds item made (take (inherited - 1) item.generics.parameters));
+            methods = methods;
+          })
+
+  abbrev pub family_trait : (item : Header) → Trait → Option Check.Trait
+  family_trait item it =
+      let all = item.generics.parameters in
+      bind
+        (bind (get_elem? all (item.generics.inherited - 1))
+          (parameter_shows known item.generics item.table))
+        λ outer.
+          let made = in_family known item spare (part_count world outer) in
+          let own = drop item.generics.inherited (take (length all - 1) all) in
+          bind (all_found (map (part_kind item made) it.parts)) λ declared. Some (record {
+            generics = generics_in made;
+            parts = family_parts (kinds item made own) (Check.a_witness outer []) declared;
+            methods = [];
+          })
+
+-- ## What lowering gives
+
+mod _ (known : Known) (item : Header) (first : ℕ) where
+  -- MIR has the parameters from `first` on, and a term for every entry.
+  abbrev pub LacksSeats : Error → Type 0
+  LacksSeats Error.TooManyGenerics = MAX_TERMS < (passing_from known item first 0).passed
+  LacksSeats error =
+      ExplainsTerms known item.generics item.table (entries_below (length item.table.entries)) error
+
+  abbrev pub HasSeats : Type 0
+  HasSeats = (error : Error) → ¬ LacksSeats error
+
+abbrev pub ByForm : (inherits is_marker : Bool) (family marker plain : Type 0) → Type 0
+ByForm true _ family _ _ = family
+ByForm false true _ marker _ = marker
+ByForm false false _ _ plain = plain
+
+-- Only a family inherits parameters.
+mod _ (items : Items) (local : List Header) (item : Header) (it : Trait) where
+  abbrev known : Known
+  known = known_of items local
+
+  abbrev seen : World
+  seen = world_of items local
+
+  abbrev witness : ℕ
+  witness = length item.generics.parameters - 1
+
+  abbrev Is : Option code-Header → (header : (spare : ℕ) → Option Check.Trait) → Type 0
+  Is result header =
+      (spare : ℕ)
+      → IsSomeAnd (header spare) λ its. option_map typing_of result ≡ Some (of_trait its)
+
+  abbrev pub GivesTraitTyping : Option code-Header → Type 0
+  GivesTraitTyping result =
+      ByForm (ltb 0 item.generics.inherited) it.is_marker
+        (HasSeats known item witness
+          × Is result λ spare. family_trait (find items) known spare item it)
+        (HasTerms known item (whole_table known item) × (result ≡ None))
+        (HasTerms known item (whole_table known item)
+          × All (λ id. IsSomeAnd (seen id) λ method. HasSeats known method witness) it.methods
+          × Is result λ spare. plain_trait (find items) known spare seen item it)
+
+  abbrev pub RefusesTraitTyping : Error → Type 0
+  RefusesTraitTyping error =
+      ByForm (ltb 0 item.generics.inherited) it.is_marker (LacksSeats known item witness error)
+        (LacksTerms known item (whole_table known item) error)
+        (LacksTerms known item (whole_table known item) error
+          ⊎ Any (λ id. IsSomeAnd (seen id) λ method. LacksSeats known method witness error)
+              it.methods)

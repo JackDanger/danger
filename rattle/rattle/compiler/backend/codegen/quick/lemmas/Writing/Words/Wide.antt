@@ -1,0 +1,426 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The high half of a product, and divisions.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Calculated use IsHeld
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, Computes, ComputesWith, Fetches, LeavesLowHalf, Reaches, Runs, Spares, Symbols,
+    operand_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsSize, instruction, rm_of, size_of, wide_of
+from Rattle.flat.specs.Internal.Writing.Moving use Offers, offered
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use
+    Finds, divides, finds_register, multiplies_signed, multiplies_wide, spreads_sign
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    IsApart, gpr_kept, reaches_less, reaches_then, register_fits, spares_less, spares_then,
+    still_readable, word_kept
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use after, has_number, spells_plain
+from Rattle.flat.specs.Lemmas.Writing.Words.Offered use
+    after_offer, by_size, held_is_apart, held_is_word, is_moved
+from Rattle.flat.specs.Lemmas.Writing.Words.Results use by_division, by_high_half, computes_by
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Lemmas.Equations use divide_long_result
+from Rattle.flat_ir.specs.Lemmas.Numbers use among_cases
+from Rattle.flat_ir.specs.Meaning use number
+from Rattle.flat_ir.specs.Operators use division_of, width_of
+from Rattle.flat_ir.specs.Program use Program
+from Rattle.flat_ir.types use Kind, Op as Flat-Op
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Ops use bin, div, high_op
+from Rattle.mid.types use BinOp, DivOp
+from Rattle.walk_rules.specs.Lemmas.Masks use signed_high_comm
+from Rattle.x64.specs.Places use rm
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use spread_val
+from Rattle.x64.specs.Wide use divided, high_half
+from Rattle.x64.types use Op-Type as Op, Rm, WideOp
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Signed use high_signed
+from Rattle.x64_theory.specs.Lemmas.Product use high_half_eq, low_half_eq
+from Rattle.x64_theory.specs.Lemmas.Quotient use divided_signed, divided_unsigned
+from Rattle.x64_theory.specs.Lemmas.Unary use spread_is
+from RattleLanguage.Options use only_if, ◌>>=◌ as Number->>=
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Widths use bits, w128, w32, w64
+from RattleLemmas.Words use divide, divide_signed, low_part as low, sign_extend, truncate
+from RattleX86Words.Proofs.Words use ofNat-mod
+from X86.Syntax.General use Sign
+from native.Bool use eqb, ltb
+from native.Nat use div-lt_iff_lt-mul, mod-eq_of_lt, mul-mod, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+held_is_off : (place : Place) → IsHeld place → IsApart [ 0, 11 ] place
+held_is_off (Place.Register _) held = grind_qf only held
+held_is_off (Place.Constant _) _ = tt
+held_is_off _ _ = λ is. omega only is
+
+offer_is_apart : (place : Place) → IsHeld place → IsApart [ 0 ] (offered place 11)
+offer_is_apart (Place.Register own) held = held_is_apart (Place.Register own) 0 held (inl refl)
+offer_is_apart (Place.Slot _) _ = λ is. omega only is
+offer_is_apart _ _ = (omega only, λ is. omega only is)
+
+high_is :
+    (a b : ℕ) → a % 2 ^ 64 * (b % 2 ^ 64) / 2 ^ 64 ≡ bin BinOp.MulHigh w64 (a % 2 ^ 64) (b % 2 ^ 64)
+unfolding bin
+high_is _ _ = refl
+
+high_of_low :
+    (a b : ℕ) → high_half Sign.signed 64 a b ≡ high_half Sign.signed 64 (a % 2 ^ 64) (b % 2 ^ 64)
+unfolding high_half
+high_of_low a b = rw (ofNat-mod 64 a, ofNat-mod 64 b)
+
+-- The two halves, with the factors in the other order.
+both_halves : (is_signed : Bool) (place : Symbols) (core : Core)
+    → IsWellFormed core
+    → (from : Rm) {word : ℕ} → Finds core w64 (rm w64 from) word
+    → let (x, y) : ℕ × ℕ = (word % 2 ^ 64, core.gpr 0 % 2 ^ 64) in
+      Reaches place
+        [ instruction (Op.Wide (wide_of (cond is_signed 5 4)) Size.S64 from) ]
+        core
+        λ new.
+          Spares [ 0, 2 ] core new
+          × (new.gpr 0 ≡ x * y % 2 ^ 64)
+          × (new.gpr 2 ≡ bin (high_op is_signed) w64 x y)
+both_halves false place core fits from {word} finds =
+    reaches_less (multiplies_wide place core fits Size.S64 from finds) λ _ (last, low, high). (last,
+      low
+        ∙ low_half_eq Sign.unsigned 64 _ _
+        ∙ mul-mod _ _ (2 ^ 64)
+        ∙ rw (mul_comm (core.gpr 0 % 2 ^ 64)) refl,
+      high ∙ high_half_eq 64 _ _ ∙ rw (mul_comm (core.gpr 0 % 2 ^ 64)) (high_is _ _))
+both_halves true place core fits from {word} finds =
+    reaches_less (multiplies_signed place core fits Size.S64 from finds) λ _ (last, low, high).
+      (last,
+        low
+          ∙ low_half_eq Sign.signed 64 _ _
+          ∙ mul-mod _ _ (2 ^ 64)
+          ∙ rw (mul_comm (core.gpr 0 % 2 ^ 64)) refl,
+        high
+          ∙ high_of_low (core.gpr 0) word
+          ∙ high_signed Size.S64 (core.gpr 0 % 2 ^ 64) (word % 2 ^ 64) (omega only) (omega only)
+          ∙ signed_high_comm Size.S64 (core.gpr 0) word)
+
+mod _ (is_signed : Bool) (left right : Place) (first second : List Line)
+    (held : IsHeld left × IsHeld right) (offers : Offers left 11 first)
+    (fetches : Fetches 0 right second) where
+  abbrev lines : List Line
+  lines =
+      first
+      ++ (second
+          ++ [ instruction (
+                Op.Wide (wide_of (cond is_signed 5 4)) Size.S64
+                  (rm_of (operand_for (offered left 11)))) ])
+
+  multiplies :
+      Runs
+        (λ _ core. CanRead core left × CanRead core right)
+        (λ _ old new.
+          let (x, y) : ℕ × ℕ = (word_at old left % 2 ^ 64, word_at old right % 2 ^ 64) in
+          Spares [ 0, 2, 11 ] old new
+          × (new.gpr 0 ≡ x * y % 2 ^ 64)
+          × (new.gpr 2 ≡ bin (high_op is_signed) w64 x y))
+        lines
+  multiplies place core are_low fits may =
+      after_offer 11 (omega only) left offers (held_is_word left held.0) (are_low, fits, may.0)
+        λ middle got.
+          let still = still_readable got.spares.0 (λ is. omega only is) right may.1 in
+          reaches_then (fetches place middle are_low got.spares.0.fits still) λ later (spares, has).
+            let fetched : later.gpr 0 ≡ word_at core right =
+              has (is_moved 0 (omega only) right)
+              ∙ word_kept got.spares right (held_is_apart right 11 held.1 (inr (inl refl))) in
+            reaches_less
+              (both_halves is_signed place later spares.0.fits _ (
+                got.finds_later w64 0 later (omega only) spares
+                  (offer_is_apart left held.0, omega only)))
+              λ _ (last, low, high).
+                (spares_then
+                    (spares_then (spares_less [ 0, 2, 11 ] got.spares λ _ is. omega only is) spares
+                      λ _ is. omega only is)
+                    last λ _ is. omega only is,
+                  rw fetched at low, rw fetched at high)
+
+  pub computes_high : (program : Program) (op : Flat-Op) (to : ℕ)
+      → (op.kind ≡ Kind.MultiplyHigh) × (to < 16)
+      → eqb op.x 1 ≡ is_signed
+      → Computes program op left right to 2 lines × LeavesLowHalf left right lines
+  computes_high program op to (kind, is_word) sign =
+      (computes_by {changed = [ 0, 2, 11 ]} to 2 (λ _ _. Unit)
+          (λ x y n. n ≡ bin (high_op (eqb op.x 1)) w64 (x % 2 ^ 64) (y % 2 ^ 64))
+          (λ place core are_low fits may.
+            reaches_less (multiplies place core are_low fits (may.0, may.1))
+              λ _ (spares, _, high). (spares, rw sign high))
+          (omega only, is_word) (λ _ is. rw kind (omega only is))
+          λ step. (tt, by_high_half program op left right step kind),
+        λ place core are_low fits may.
+          reaches_less (multiplies place core are_low fits may) λ _ (_, low, _). low)
+
+-- ## Divisions
+
+abbrev above : (how low_half : ℕ) → ℕ
+above how low_half = cond (eqb (bit_and how 1) 0) 0 (spread_val w64 low_half)
+
+abbrev pub SetsHigh : (how : ℕ) → List Line → Type 0
+SetsHigh how =
+    Runs (λ _ _. Unit)
+      λ _ old new.
+        Spares [ 2 ] old new
+        × (new.gpr 2 ≡ cond (eqb (bit_and how 1) 0) 0 (spread_val w64 (old.gpr 0)))
+
+pub zero_is_high : (how : ℕ) (lines : List Line)
+    → bit_and how 1 ≡ 0
+    → Fetches 2 (Place.Constant 0) lines
+    → SetsHigh how lines
+zero_is_high _ _ unsigned fetches place core are_low fits _ =
+    reaches_less (fetches place core are_low fits tt)
+      λ _ (spares, has). (spares, rw unsigned (has (omega only)))
+
+pub sign_is_high :
+    (how : ℕ) → ¬ (bit_and how 1 ≡ 0) → SetsHigh how [ instruction (Op.Cdq Size.S64) ]
+sign_is_high how signed place core _ fits _ =
+    let other : eqb (bit_and how 1) 0 ≡ false = grind_qf only signed in
+    reaches_less (spreads_sign place core fits Size.S64) λ _ sets. (sets.spares, rw other sets.has)
+
+pair_found : (found : Option (ℕ × ℕ)) (pick : ℕ × ℕ → ℕ) (bits : ℕ)
+    → Number->>= found (λ it. some (pick it)) ≡ some bits
+    → (it : ℕ × ℕ) × (found ≡ some it) × (pick it ≡ bits)
+pair_found (some it) _ _ same = (it, refl, some-injective _ _ same)
+pair_found none _ _ never = absurd (cc only never)
+
+unsigned_pair : (x y bytes : ℕ)
+    → IsSize bytes
+    → let w = size (size_of bytes) in
+      divided Sign.unsigned (bits w) (low w 0) (low w x) (low w y)
+      ≡ divide (width_of bytes) (x % 256 ^ bytes) (y % 256 ^ bytes)
+unsigned_pair x y =
+    by_size
+      (λ bytes.
+        let w = size (size_of bytes) in
+        divided Sign.unsigned (bits w) (low w 0) (low w x) (low w y)
+        ≡ divide (width_of bytes) (x % 256 ^ bytes) (y % 256 ^ bytes))
+      (divided_unsigned w32 _ _ _ ∙ ap₂ (divide w32) (omega only) (omega only))
+      (divided_unsigned w64 _ _ _ ∙ ap₂ (divide w64) (omega only) refl)
+
+signed_pair : (x y : ℕ) (it : ℕ × ℕ)
+    → x < 2 ^ 64
+    → divide_signed w64 (sign_extend w64 w128 (x % 2 ^ 64)) (y % 2 ^ 64) ≡ some it
+    → divided Sign.signed 64 (spread_val w64 x) x y ≡ some it
+signed_pair x y it small found =
+    let pair : truncate w64 (spread_val w64 x) * 2 ^ 64 + truncate w64 x
+        ≡ sign_extend w64 w128 (x % 2 ^ 64) =
+      rw (spread_is w64 x small, mod-eq_of_lt small) (grind_qf only small) in
+    divided_signed w64 refl _ x y it (rw pair found)
+
+abbrev MayDivide : (how bytes x y : ℕ) → Type 0
+MayDivide how bytes x y =
+    (operator : DivOp) × (bits : ℕ) × (division_of how ≡ some operator)
+    × (div operator (width_of bytes) (x % 256 ^ bytes) (y % 256 ^ bytes) ≡ some bits)
+    × (eqb bytes 8 || eqb (how % 2) 0 ≡ true)
+
+abbrev IsQuotient : (how bytes x y n : ℕ) → Type 0
+IsQuotient how bytes x y n =
+    (operator : DivOp) (bits : ℕ)
+    → division_of how ≡ some operator
+    → div operator (width_of bytes) (x % 256 ^ bytes) (y % 256 ^ bytes) ≡ some bits
+    → n ≡ bits
+
+abbrev Divides : (bytes x y how : ℕ) → Type 0
+Divides bytes x y how =
+    let w = size (size_of bytes) in
+    let op = wide_of (bit_and how 1 + 6) in
+    MayDivide how bytes x y
+    → (sign : Sign) × (quotient : ℕ) × (remainder : ℕ) × (((op ≡ WideOp.Div)
+          × (sign ≡ Sign.unsigned))
+        ⊎ ((op ≡ WideOp.Idiv) × (sign ≡ Sign.signed)))
+      × (divided sign (bits w) (low w (above how x)) (low w x) (low w y)
+          ≡ some (quotient, remainder))
+      × IsQuotient how bytes x y (cond (eqb (bit_and how 2) 0) quotient remainder)
+
+mod _ (bytes x y : ℕ) (is_size : IsSize bytes) (small : x < 2 ^ 64) where
+  unfolding div
+
+  unsigned_quotient : Divides bytes x y 0
+  unsigned_quotient (_, n, is, found, _) =
+      let (it, pair, _) = pair_found _ (λ r. r.0) n (rw (← some-injective _ _ is) at found) in
+      (Sign.unsigned, it.0, it.1, inl (refl, refl), unsigned_pair x y bytes is_size ∙ pair,
+        λ _ _ same again. some-injective _ _ (rw (← some-injective _ _ same, pair) at again))
+
+  unsigned_remainder : Divides bytes x y 2
+  unsigned_remainder (_, n, is, found, _) =
+      let (it, pair, _) = pair_found _ (λ r. r.1) n (rw (← some-injective _ _ is) at found) in
+      (Sign.unsigned, it.0, it.1, inl (refl, refl), unsigned_pair x y bytes is_size ∙ pair,
+        λ _ _ same again. some-injective _ _ (rw (← some-injective _ _ same, pair) at again))
+
+  signed_quotient : Divides 8 x y 1
+  signed_quotient (_, n, is, found, _) =
+      let (it, pair, _) = pair_found _ (λ r. r.0) n (rw (← some-injective _ _ is) at found) in
+      (Sign.signed, it.0, it.1, inr (refl, refl), signed_pair x y it small pair,
+        λ _ _ same again. some-injective _ _ (rw (← some-injective _ _ same, pair) at again))
+
+  signed_remainder : Divides 8 x y 3
+  signed_remainder (_, n, is, found, _) =
+      let (it, pair, _) = pair_found _ (λ r. r.1) n (rw (← some-injective _ _ is) at found) in
+      (Sign.signed, it.0, it.1, inr (refl, refl), signed_pair x y it small pair,
+        λ _ _ same again. some-injective _ _ (rw (← some-injective _ _ same, pair) at again))
+
+  only_wide : (how : ℕ) → how % 2 ≡ 1 → Divides 8 x y how → Divides bytes x y how
+  only_wide how odd wide (operator, n, is, found, either) =
+      let eight : 8 ≡ bytes = grind_qf only (odd, either) in
+      subst (λ b. Divides b x y how) eight wide (operator, n, is, found, either)
+
+  any_division : (how : ℕ) → how ≤ 3 → Divides bytes x y how
+  any_division how few =
+      among_cases (Divides bytes x y) [ 0, 1, 2, 3 ] (unsigned_quotient,
+          (only_wide 1 refl signed_quotient, (unsigned_remainder,
+          (only_wide 3 refl signed_remainder, tt))))
+        how (grind_qf only few)
+
+pub computes_division :
+    (program : Program) (op : Flat-Op) (left right : Place) (to : ℕ)
+    (first second third : List Line)
+    → (op.kind ≡ Kind.Divide) × ((op.x ≤ 3) × IsSize op.width) × (to < 16) × IsHeld left
+    → Fetches 11 right first × Fetches 0 left second × SetsHigh op.x third
+    → Computes program op left right to (cond (eqb (bit_and op.x 2) 0) 0 2) (
+        ((first ++ second) ++ third)
+        ++ [ instruction
+              (Op.Wide (wide_of (bit_and op.x 1 + 6)) (size_of op.width) (Rm.Reg (register 11))) ])
+computes_division program op left right to _ _ _ (kind, (few, is_size), is_word, held)
+      (one, other, high) =
+    computes_by {changed = [ 0, 2, 11 ]} to _ (MayDivide op.x op.width) (IsQuotient op.x op.width)
+      (λ place core are_low fits (reads_left, reads_right, may).
+        let x = word_at core left in
+        let y = word_at core right in
+        reaches_then
+          {Midway = λ new.
+            Spares [ 0, 2, 11 ] core new
+            × (new.gpr 11 ≡ y)
+            × (new.gpr 0 ≡ x)
+            × (new.gpr 2 ≡ above op.x x)}
+          (reaches_then
+            {Midway = λ new. Spares [ 0, 2, 11 ] core new × (new.gpr 11 ≡ y) × (new.gpr 0 ≡ x)}
+            (reaches_then (one place core are_low fits reads_right) λ middle (spares, has).
+              let still = still_readable spares.0 (λ is. omega only is) left reads_left in
+              reaches_less (other place middle are_low spares.0.fits still) λ _ (more, got).
+                (spares_then (spares_less [ 0, 2, 11 ] spares λ _ is. omega only is) more
+                    λ _ is. omega only is,
+                  gpr_kept more.0 11 (omega only) (λ is. omega only is)
+                    ∙ has (is_moved 11 (omega only) right),
+                  got (is_moved 0 (omega only) left)
+                    ∙ word_kept spares left (held_is_apart left 11 held (inr (inl refl)))))
+            λ middle (spares, divisor, dividend).
+              reaches_less (high place middle are_low spares.0.fits tt) λ _ (more, got).
+                (spares_then spares more λ _ is. omega only is,
+                  gpr_kept more.0 11 (omega only) (λ is. omega only is) ∙ divisor,
+                  gpr_kept more.0 0 (omega only) (λ is. omega only is) ∙ dividend,
+                  rw dividend at got))
+          λ ready (spares, divisor, dividend, upper).
+            let (sign, quotient, remainder, which, found, is_it) =
+              any_division op.width x y is_size (rw (← dividend) (spares.0.fits.0 0)) op.x few
+                may in
+            reaches_less
+              (divides place ready spares.0.fits _ sign _ _ {quotient = quotient}
+                {remainder = remainder} which (finds_register ready _ 11)
+                (rw (divisor, dividend, upper) found))
+              λ new (last, in_rax, in_rdx). (spares_then spares last λ _ is. omega only is,
+                subst (IsQuotient op.x op.width x y) (grind_qf only (in_rax, in_rdx)) is_it))
+      (grind_qf only, is_word) (λ _ is. rw kind (omega only is))
+      λ step.
+        let (operator, bits, is_operator, found, may, result) =
+          by_division program op left right step kind in
+        ((operator, bits, is_operator, found, may),
+          λ n fits gives.
+            let same = gives operator bits is_operator found in rw same (result (rw same at fits)))
+
+long_pair : (high low by : ℕ)
+    → high % 256 ^ 8 < by % 256 ^ 8
+    → let whole = high % 256 ^ 8 * 2 ^ 64 + low % 256 ^ 8 in
+      divided Sign.unsigned 64 high low by ≡ some (whole / (by % 256 ^ 8), whole % (by % 256 ^ 8))
+unfolding divide
+long_pair high low by range =
+    let whole = high % 256 ^ 8 * 2 ^ 64 + low % 256 ^ 8 in
+    let word = by % 256 ^ 8 in
+    let small : whole / word < 2 ^ 64 =
+      (div-lt_iff_lt-mul {k = word} (omega only range)).1 (omega only range) in
+    let fits : ltb 0 word && ltb (whole / word) (2 ^ 64) ≡ true = grind_qf only (range, small) in
+    divided_unsigned w64 high low by ∙ rw fits
+
+pub computes_long_division :
+    (program : Program) (op : Flat-Op) (left right last : Place) (to : ℕ)
+    (first second third : List Line)
+    → ((op.kind ≡ Kind.DivideLong) × (op.class ≡ 8)) × (to < 16) × (IsHeld left × IsHeld last)
+    → Fetches 11 right first × Fetches 0 left second × Fetches 2 last third
+    → ComputesWith program op left right last to 0 (
+        ((first ++ second) ++ third)
+        ++ [ instruction (Op.Wide (wide_of 6) (size_of 8) (Rm.Reg (register 11))) ])
+computes_long_division program op left right last to _ _ _ ((kind, class), is_word, held)
+      (one, other, high) =
+    (omega only, grind_qf only is_word,
+      λ symbol it placement now place core are_low fits (has_a, has_b, (has_c, found)).
+        after (number program placement now 8 op.a) _
+          (sym (divide_long_result program placement now symbol op kind) ∙ found)
+          λ x is_x found. after (number program placement now 8 op.b) _ found λ y is_y found.
+            after (number program placement now 8 op.c) _ found λ z is_z found.
+              after (only_if (ltb z y) tt) _ found λ _ may found.
+                let is_under = (only_if_found _ tt may).0 in
+                let same = some-injective _ it found in
+                let in_x = has_number has_a 8 x (omega only) is_x in
+                let in_y = has_number has_b 8 y (omega only) is_y in
+                let in_z = has_number has_c 8 z (omega only) is_z in
+                reaches_then
+                  {Midway = λ new.
+                    Spares [ 0, 2, 11 ] core new
+                    × (new.gpr 11 ≡ word_at core right)
+                    × (new.gpr 0 ≡ word_at core left)
+                    × (new.gpr 2 ≡ word_at core last)}
+                  (reaches_then
+                    {Midway = λ new.
+                      Spares [ 0, 11 ] core new
+                      × (new.gpr 11 ≡ word_at core right)
+                      × (new.gpr 0 ≡ word_at core left)}
+                    (reaches_then (one place core are_low fits has_b.can_read)
+                      λ middle (spares, has).
+                        let still =
+                          still_readable spares.0 (λ is. omega only is) left has_a.can_read in
+                        reaches_less (other place middle are_low spares.0.fits still)
+                          λ _ (more, got).
+                            (spares_then (spares_less [ 0, 11 ] spares λ _ is. omega only is) more
+                                λ _ is. omega only is,
+                              gpr_kept more.0 11 (omega only) (λ is. omega only is)
+                                ∙ has (is_moved 11 (omega only) right),
+                              got (is_moved 0 (omega only) left)
+                                ∙ word_kept spares left
+                                    (held_is_apart left 11 held.0 (inr (inl refl)))))
+                    λ middle (spares, divisor, dividend).
+                      let still =
+                        still_readable spares.0 (λ is. omega only is) last has_c.can_read in
+                      reaches_less (high place middle are_low spares.0.fits still) λ _ (more, got).
+                        (spares_then (spares_less [ 0, 2, 11 ] spares λ _ is. omega only is) more
+                            λ _ is. omega only is,
+                          gpr_kept more.0 11 (omega only) (λ is. omega only is) ∙ divisor,
+                          gpr_kept more.0 0 (omega only) (λ is. omega only is) ∙ dividend,
+                          got (is_moved 2 (omega only) last)
+                            ∙ word_kept spares last (held_is_off last held.1)))
+                  λ ready (spares, divisor, dividend, upper).
+                    let range : z < y = grind_qf only is_under in
+                    reaches_less
+                      (divides place ready spares.0.fits _ Sign.unsigned _ _
+                        {quotient = (z * 2 ^ 64 + x) / y} {remainder = (z * 2 ^ 64 + x) % y}
+                        (inl (refl, refl)) (finds_register ready _ 11)
+                        (rw (divisor, dividend, upper, in_x, in_y, in_z)
+                          (long_pair _ _ _ (rw (in_z, in_y) at range))))
+                      λ new (sets, in_rax, _).
+                        let small = register_fits new 0 sets.0.fits in
+                        record {
+                          spares =
+                              spares_less _ (spares_then spares sets λ _ is. omega only is)
+                                λ _ is. rw kind (omega only is);
+                          spells = rw (← same) (spells_plain _ _ (rw in_rax refl));
+                          fits = rw class small;
+                        })

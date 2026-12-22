@@ -1,0 +1,173 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A live call enters alike trees.
+
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use
+    Flow, aborting, check_result, denotation, goes_on, or_fault, returned_value, returning,
+    run_function
+from RattleDenotation.Expressions use holds_of
+from RattleDenotation.Operations use Invocation, call, for_frame, for_tables
+from RattleDenotation.Program use enter, tree_for
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use Function, local_types, type_overflow
+from RattleLanguage.Types use Concrete, Environment, same_type
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattlePruning.Names use in_function, in_type
+from RattlePruning.Proofs.Alike use Alike
+from RattlePruning.Proofs.Code.Bodies use alike_body
+from RattlePruning.Proofs.Code.Contexts use same_can_enter, same_has_type, same_have_types
+from RattlePruning.Proofs.Code.Foreign use alike_script, provenances_are_live
+from RattlePruning.Proofs.Code.Simple use LiveFlow
+from RattlePruning.Proofs.Code.Trees use
+    alike_abort, alike_at, alike_bind, alike_cond, alike_fault, alike_or_fault, alike_reserving
+from RattlePruning.Proofs.Code.Types use instances_agree
+from RattlePruning.Proofs.Live use
+    Agree, Chosen, Every, IfSome, LiveCall, LiveNames, LiveTerms, LiveType, LiveValue, Scene,
+    from_function, new, new_context, old, old_context, target
+from RattlePruning.Proofs.Options use
+    agree_none, agree_only_if, every_at, every_gathered, every_left, every_right, gathered_every,
+    if_found, whatever
+from RattlePruning.Selections use by_body
+from RattleTables.Table use gather
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.Bool use cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- What a call does once its terms have been computed.
+abbrev after_terms : Function → List Value → (result : Concrete) → Context → Code Value
+after_terms f arguments result context =
+    cond (goes_on context f arguments result)
+      (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+      (aborting type_overflow)
+
+mod _ (scene : Scene) (f : Function) (chosen : Chosen scene (by_body f.body))
+    (names : LiveNames scene (in_function f)) (arguments : List Value)
+    (live_arguments : Every (LiveValue scene) arguments) (result : Concrete) where
+  all_types : LiveNames scene (gather in_type (f.result ∷ local_types f))
+  all_types = every_right _ _ (every_left _ _ names)
+
+  locals : LiveNames scene (gather in_type (local_types f))
+  locals = every_right _ _ all_types
+
+  parameters : LiveNames scene (gather in_type f.parameters)
+  parameters =
+      gathered_every in_type f.parameters
+        (every_left f.parameters f.variables (every_gathered in_type (local_types f) locals))
+
+  mod _ (terms : Environment) (live : LiveTerms scene terms) where
+    results_agree : (flow : Flow)
+        → LiveFlow scene flow
+        → Agree
+            (LiveValue scene)
+            (returned_value (new_context scene terms) f.result flow)
+            (returned_value (old_context scene terms) f.result flow)
+    results_agree (returning value) it =
+        agree_only_if _ _ value
+          (same_has_type scene terms live value f.result (every_left _ _ all_types)) it
+    results_agree _ _ = agree_none
+
+    alike_run :
+        Alike scene
+          (LiveValue scene)
+          (run_function (new_context scene terms) f arguments)
+          (run_function (old_context scene terms) f arguments)
+    alike_run =
+        alike_bind _ _ _ _
+          (alike_or_fault _ _ (
+            agree_only_if _ _ (get_elem? arguments)
+              (same_have_types scene terms live arguments f.parameters parameters)
+              λ local. every_at arguments local live_arguments))
+          λ first held.
+            alike_bind _ _ _ _
+              (alike_body scene f.body terms (local_types f) first live locals held chosen
+                (every_right _ _ names))
+              λ flow it. alike_or_fault _ _ (results_agree flow it)
+
+    same_goes_on :
+        goes_on (new_context scene terms) f arguments result
+        ≡ goes_on (old_context scene terms) f arguments result
+    same_goes_on = λ i.
+        same_can_enter scene terms live (f.result ∷ local_types f) all_types i
+        || all is_some terms
+          && not (
+              holds_of (concrete (old_context scene terms) f.result) (λ own. same_type own result)
+              && same_have_types scene terms live arguments f.parameters parameters i)
+
+    alike_after_terms :
+        Alike scene
+          (LiveValue scene)
+          (after_terms f arguments result (new_context scene terms))
+          (after_terms f arguments result (old_context scene terms))
+    alike_after_terms =
+        alike_cond _ _ _ _ _ _ same_goes_on
+          (alike_bind _ _ _ _
+            (alike_or_fault _ _ (whatever (check_result (old_context scene terms) f result)))
+            λ _ _. alike_run)
+          (alike_abort type_overflow)
+
+  abbrev starting : (Environment → Context) → Option Environment → Code Value
+  starting context found =
+      or_fault (bind found λ terms. some (context terms)) >>= after_terms f arguments result
+
+  alike_start : (a b : Option Environment)
+      → Agree (LiveTerms scene) a b
+      → Alike scene
+          (LiveValue scene)
+          (starting (new_context scene) a)
+          (starting (old_context scene) b)
+  alike_start _ (some terms) it =
+      alike_at (ap (starting (new_context scene)) it.same ∙ pure-bind _ _) (pure-bind _ _)
+        (alike_after_terms terms it.holds)
+  alike_start _ none it =
+      alike_at (ap (starting (new_context scene)) it.same ∙ fault-bind _) (fault-bind _) alike_fault
+
+  alike_function : (generic_args : List Concrete)
+      → Every (LiveType scene) generic_args
+      → Alike scene
+          (LiveValue scene)
+          (denotation (new scene) f generic_args arguments result)
+          (denotation (old scene) f generic_args arguments result)
+  alike_function generic_args live = alike_reserving true for_frame for_frame _ _ refl tt (
+      alike_reserving _ for_tables for_tables _ _ refl tt (
+        alike_start _ _ (
+          instances_agree scene f.generics generic_args (every_left _ _ (every_left _ _ names))
+            live)))
+
+mod _ (scene : Scene) (callee : Callee) (arguments : List Value) (result : Concrete)
+    (live : LiveCall scene (call callee arguments result)) where
+  alike_tree : (found : Option Function)
+      → IfSome (λ f. Chosen scene (by_body f.body) × LiveNames scene (in_function f)) found
+      → Alike scene
+          (LiveValue scene)
+          (tree_for (target scene) found (call callee arguments result))
+          (tree_for scene.source found (call callee arguments result))
+  alike_tree (some f) own =
+      alike_function scene f own.0 own.1 arguments live.1 result callee.generic_args live.0.1
+  alike_tree none _ =
+      let follows = scene.is_tame.follows callee.id arguments result in
+      alike_reserving true for_frame for_frame _ _ refl tt (
+        alike_at follows follows
+          (alike_script scene _ _ (provenances_are_live scene arguments live.1)))
+
+pub alike_call : (scene : Scene) (invocation : Invocation)
+    → LiveCall scene invocation
+    → Alike scene
+        (LiveValue scene)
+        (enter (target scene) invocation)
+        (enter scene.source invocation)
+alike_call scene (call callee arguments result) live =
+    alike_at
+      (ap (λ found. tree_for (target scene) found (call callee arguments result))
+        (scene.keeps callee.id live.0.0).function)
+      refl
+      (alike_tree scene callee arguments result live (scene.source.functions callee.id) (
+        if_found (λ f. Chosen scene (by_body f.body) × LiveNames scene (in_function f)) _
+          λ f found. (record { at = λ it. scene.covers.of_call callee.id f it live.0.0 found },
+            record { at = λ _ listed. from_function scene callee.id f live.0.0 found listed })))

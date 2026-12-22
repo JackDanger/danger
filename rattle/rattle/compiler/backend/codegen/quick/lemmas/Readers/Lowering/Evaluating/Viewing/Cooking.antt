@@ -1,0 +1,389 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR computes in a lane, before the NaNs get their bits.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌-◌, ◌<◌
+from Rattle.flat.specs.Internal.Operating.Slow use
+    Cooks, IsRecipe, casts, chooses, copies, folded, on_one, on_two, reinterprets, rounds,
+    saturates, truncates
+from Rattle.flat.specs.Internal.Scalars use IsTypeOf, type_for
+from Rattle.flat.types use
+    data-Form as Form, data-Type as Written-Type, lanes-tasks-Recipe as Recipe
+from Rattle.mir.specs.Meaning use binary_op_of, unary_op_of
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use IsPlain, plain_binary
+from Rattle.o3_rules.specs.Lemmas.Values.Lanes use
+    AreLanes, each_gives_less, gives_less, lanes_can_give
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use gives_bits
+from Rattle.o3_tracking.specs.Numbers use CanGive, IsNumberOf, provenance_of
+from Rattle.o3_tracking.specs.Reading.Vectors use CanFollow, CanGiveEach
+from Rattle.x64_refinement.specs.Lemmas.Values use scalar_of
+from RattleDenotation.Context use Action, Context, concrete, has_type
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read, read_as
+from RattleDenotation.Vectors use build, fold_from, for_lanes
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, mul_add_value, reinterpreted_value, rounded_value,
+    saturated_value, truncated_value, unary_mode, unary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, no_provenance, to_values
+from RattleLists.Cases use by_test
+from RattleLists.Elements use at_below
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Giving a value
+
+pub gives_alike : (mode : Mir.Mode) (value : Value)
+    → CanGive (λ given. scalar_of given ≡ scalar_of value) (gives_in mode value)
+gives_alike Mir.any_nan (Value.maybe_nan _ (some _)) = refl
+gives_alike Mir.any_nan (Value.maybe_nan _ none) = (0, refl)
+gives_alike Mir.any_nan _ = tt
+gives_alike _ _ = refl
+
+abbrev pub IsPlainNumber : ℕ → Value → Type 0
+IsPlainNumber n value = IsNumberOf n value × (provenance_of value ≡ no_provenance)
+
+pub gives_number : (mode : Mir.Mode) (value : Value) (n : ℕ)
+    → IsNumberOf n value
+    → CanGive
+        (λ given.
+          IsNumberOf n given
+          × (provenance_of value ≡ no_provenance → provenance_of given ≡ no_provenance))
+        (gives_in mode value)
+gives_number Mir.any_nan (Value.maybe_nan format (some bits)) n is =
+    ((gives_bits true n (Value.maybe_nan format (some bits)) (refl, is)).1, λ _. refl)
+gives_number Mir.any_nan (Value.maybe_nan format none) n is =
+    let (choice, gives) = gives_bits true n (Value.maybe_nan format none) (refl, is) in
+    (choice, (gives.1, λ _. refl))
+gives_number Mir.any_nan _ _ _ = tt
+gives_number _ _ _ is = (is, λ plain. plain)
+
+-- ## Types
+
+same_form : (a b : Form) → (a ≡ b) ⊎ ¬ (a ≡ b)
+same_form Form.Bool Form.Bool = inl refl
+same_form Form.Signed Form.Signed = inl refl
+same_form Form.Unsigned Form.Unsigned = inl refl
+same_form Form.Float Form.Float = inl refl
+same_form Form.Words Form.Words = inl refl
+same_form Form.Memory Form.Memory = inl refl
+same_form _ _ = inr λ never. cc only never
+
+same_type : (a b : Written-Type) → (a ≡ b) ⊎ ¬ (a ≡ b)
+same_type a b = elim (same_form a.form b.form) [
+  | inl form ↦
+      by_test (eqb a.size b.size)
+        (λ size.
+          let is : a.size ≡ b.size = grind_qf only size in
+          inl λ i. record { form = form i; size = is i })
+        λ size. inr λ same. grind_qf only (size, ap (λ (it : Written-Type). it.size) same)
+  | inr other ↦ inr λ same. other (ap (λ (it : Written-Type). it.form) same)
+]
+
+pub typed_or_not : (ty : Written-Type) (value : Value) → IsTypeOf ty value ⊎ ¬ (IsTypeOf ty value)
+typed_or_not ty value = by_kind (scalar_of value) refl
+  where
+    by_kind :
+        (found : Option _) → scalar_of value ≡ found → IsTypeOf ty value ⊎ ¬ (IsTypeOf ty value)
+    by_kind none missing = inr λ (_, never, _). cc only (missing, never)
+    by_kind (some kind) found = elim (same_type ty (type_for kind)) [
+      | inl same ↦ inl (kind, found, same)
+      | inr other ↦ inr λ (own, is_own, same).
+          let alike : own ≡ kind = cc only (found, is_own) in other (same ∙ ap type_for alike)
+    ]
+
+-- ## One lane
+
+abbrev is_flag : Option Value → Bool
+is_flag (some (Value.bool _)) = true
+is_flag _ = false
+
+no_cast_flag : (to : Mir.Ty) (a : Value) → is_flag (cast_value to a) ≡ false
+no_cast_flag to a = grind_qf
+
+no_rounded_flag :
+    (mode : Mir.Mode) (to : Mir.Ty) (a : Value) → is_flag (rounded_value mode to a) ≡ false
+no_rounded_flag mode to a = grind_qf
+
+no_truncated_flag : (to : Mir.Ty) (a : Value) → is_flag (truncated_value to a) ≡ false
+no_truncated_flag to a = grind_qf
+
+no_saturated_flag : (to : Mir.Ty) (a : Value) → is_flag (saturated_value to a) ≡ false
+no_saturated_flag to a = grind_qf
+
+no_reinterpreted_flag : (to : Mir.Ty) (a : Value) → is_flag (reinterpreted_value to a) ≡ false
+no_reinterpreted_flag to a = grind_qf
+
+abbrev pub IsTypedOrFlag : Written-Type → Value → Type 0
+IsTypedOrFlag ty value = IsTypeOf ty value ⊎ ((holds : Bool) × (value ≡ Value.bool holds))
+
+is_typed : (ty : Written-Type) (made : Option Value) (value : Value)
+    → is_flag made ≡ false
+    → made ≡ some value
+    → IsTypedOrFlag ty value
+    → IsTypeOf ty value
+is_typed _ _ _ _ _ (inl typed) = typed
+is_typed _ _ _ never found (inr (_, is)) = absurd (cc only (rw (found, is) at never))
+
+or_none : {A B : Type 0} (Goal : Option B → Type 0) (option : Option A) (next : A → Option B)
+    → Goal none
+    → ((a : A) → option ≡ some a → Goal (next a))
+    → Goal (bind option next)
+or_none _ none _ missing _ = missing
+or_none _ (some a) _ _ found = found a refl
+
+mod _ (context : Context) (locals : Locals) where
+  pub record Raw (recipe : Recipe) (sources : List Mir.Operand) (action : Option Action)
+      : Type 0 where
+    pub value : Value
+    pub mode : Mir.Mode
+    pub is_given : action ≡ gives_in mode value
+    pub a : Mir.Operand
+    pub b : Mir.Operand
+    pub are_sources :
+        (get_elem? sources 0 ≡ some a) × (get_elem? sources (min 1 (length sources - 1)) ≡ some b)
+    pub x : Value
+    pub y : Value
+    pub are_read : (read context locals a ≡ some x) × (read context locals b ≡ some y)
+    pub cooks : (ty : Written-Type) → IsTypedOrFlag ty value → Cooks recipe ty x y value
+
+  abbrev Ends : Recipe → List Mir.Operand → Option Action → Type 0
+  Ends recipe sources action = (action ≡ none) ⊎ Raw recipe sources action
+
+  read_so : (ty : Mir.Ty) (source : Mir.Operand) (value : Value)
+      → read_as context locals ty source ≡ some value
+      → read context locals source ≡ some value
+  read_so ty source _ found =
+      let (own, is_read, checked) = bind_found (read context locals source) _ found in
+      is_read ∙ ap some (only_if_found (has_type context own ty) own checked).1
+
+  of_one : (recipe : Recipe) (a : Mir.Operand) (mode : Mir.Mode) (x value : Value)
+      → read context locals a ≡ some x
+      → ((ty : Written-Type) → IsTypedOrFlag ty value → Cooks recipe ty x x value)
+      → Ends recipe [ a ] (gives_in mode value)
+  of_one _ a mode x value is_read cooks = inr (record {
+    value = value;
+    mode = mode;
+    is_given = refl;
+    a = a;
+    b = a;
+    are_sources = (refl, refl);
+    x = x;
+    y = x;
+    are_read = (is_read, is_read);
+    cooks = cooks;
+  })
+
+  of_cast :
+      (recipe : Recipe) (convert : Mir.Ty → Value → Option Value) (mode : Mir.Mode)
+      (from to : Mir.Ty) (a : Mir.Operand)
+      → ((own : Mir.Ty) (x value : Value)
+          → convert own x ≡ some value
+          → (ty : Written-Type) → IsTypedOrFlag ty value
+          → Cooks recipe ty x x value)
+      → Ends recipe [ a ] (bind (cast_by context locals convert from to a) (gives_in mode))
+  of_cast recipe convert mode from to a cooks =
+      or_none (Ends recipe [ a ]) (cast_by context locals convert from to a) _ (inl refl)
+        λ value found.
+          let (x, is_read, converted) = bind_found (read_as context locals from a) _ found in
+          let pick : Concrete → Option Value = elim [ scalar own ↦ convert own x | _ ↦ none ] in
+          let (whole, _, made) = bind_found (concrete context to) pick converted in
+          let by_type : (it : Concrete)
+              → pick it ≡ some value
+              → (own : Mir.Ty) × (convert own x ≡ some value) =
+            elim [ scalar own ↦ λ is. (own, is) | _ ↦ λ never. absurd (cc only never) ] in
+          let (own, is) = by_type whole made in
+          of_one recipe a mode x value (read_so from a x is_read) (cooks own x value is)
+
+  pub raw_or_none : {rvalue : Mir.Rvalue} {recipe : Recipe} {sources : List Mir.Operand}
+      → IsRecipe rvalue recipe sources
+      → (evaluate context locals rvalue ≡ none)
+        ⊎ Raw recipe sources (evaluate context locals rvalue)
+  raw_or_none (copies a) =
+      or_none (Ends Recipe.Copies [ a ]) (read context locals a) _ (inl refl)
+        λ x is_read. of_one Recipe.Copies a Mir.strict x x is_read λ _ _. refl
+  raw_or_none (chooses format a) =
+      or_none (Ends Recipe.Copies [ a ]) (read_as context locals (Mir.Ty.maybe_nan format) a) _
+        (inl refl)
+        λ x is_read.
+          of_one Recipe.Copies a Mir.any_nan x x (read_so (Mir.Ty.maybe_nan format) a x is_read)
+            λ _ _. refl
+  raw_or_none (on_one operator ty a) =
+      let own = unary_op_of operator in
+      or_none (Ends (Recipe.Unary operator) [ a ])
+        (bind (read_as context locals ty a) (unary_value own)) _ (inl refl)
+        λ value found.
+          let (x, is_read, made) = bind_found (read_as context locals ty a) _ found in
+          of_one (Recipe.Unary operator) a (unary_mode own) x value (read_so ty a x is_read)
+            λ _ _. made
+  raw_or_none (on_two operator ty a b) =
+      let own = binary_op_of operator in
+      let Goal = Ends (Recipe.Binary operator) [ a, b ] in
+      or_none Goal (read_as context locals ty a) _ (inl refl) λ x first.
+        or_none Goal (read context locals b) _ (inl refl) λ y second.
+          or_none Goal (binary_value own x y) _ (inl refl) λ value made. inr (record {
+            value = value;
+            mode = binary_mode own;
+            is_given = refl;
+            a = a;
+            b = b;
+            are_sources = (refl, refl);
+            x = x;
+            y = y;
+            are_read = (read_so ty a x first, second);
+            cooks = λ _ _. made;
+          })
+  raw_or_none (casts from to a) =
+      of_cast Recipe.Converts cast_value Mir.strict from to a
+        λ own x value is ty typed. (is_typed ty _ value (no_cast_flag own x) is typed, own, inl is)
+  raw_or_none (rounds mode from to a) =
+      of_cast Recipe.Converts (rounded_value mode) mode from to a λ own x value is ty typed.
+        (is_typed ty _ value (no_rounded_flag mode own x) is typed, own, inr (mode, is))
+  raw_or_none (truncates from to a) =
+      of_cast Recipe.Truncates truncated_value Mir.strict from to a
+        λ own x value is ty typed. (is_typed ty _ value (no_truncated_flag own x) is typed, own, is)
+  raw_or_none (saturates from to a) =
+      of_cast Recipe.Saturates saturated_value Mir.strict from to a
+        λ own x value is ty typed. (is_typed ty _ value (no_saturated_flag own x) is typed, own, is)
+  raw_or_none (reinterprets from to a) =
+      of_cast Recipe.Reinterprets reinterpreted_value Mir.strict from to a
+        λ own x value is ty typed.
+          (is_typed ty _ value (no_reinterpreted_flag own x) is typed, own, is)
+
+  abbrev pub RawFusing : Mir.Mode → (a b c : Mir.Operand) → Option Action → Type 0
+  RawFusing mode a b c action =
+      (x y z value : Value)
+      × ((read context locals a ≡ some x)
+          × (read context locals b ≡ some y)
+          × (read context locals c ≡ some z))
+      × (mul_add_value mode x y z ≡ some value)
+      × (action ≡ gives_in mode value)
+
+  pub fused_or_none : (mode : Mir.Mode) (ty : Mir.Ty) (a b c : Mir.Operand)
+      → let action = evaluate context locals (Mir.mul_add mode ty a b c) in
+        (action ≡ none) ⊎ RawFusing mode a b c action
+  fused_or_none mode ty a b c =
+      let Goal = λ (action : Option Action). (action ≡ none) ⊎ RawFusing mode a b c action in
+      or_none Goal (read_as context locals ty a) _ (inl refl) λ x first.
+        or_none Goal (read context locals b) _ (inl refl) λ y second.
+          or_none Goal (read context locals c) _ (inl refl) λ z third.
+            or_none Goal (mul_add_value mode x y z) _ (inl refl) λ value made.
+              inr (x, y, z, value, (read_so ty a x first, second, third), made, refl)
+
+-- ## All lanes
+
+pub bad_or_all : (count : ℕ) (Bad : ℕ → Type 0) (Good : ℕ → Value → Type 0)
+    → ((index : ℕ) → index < count → Bad index ⊎ ((value : Value) × Good index value))
+    → ((index : ℕ) × (index < count) × Bad index)
+      ⊎ ((values : ℕ → Value) × ((index : ℕ) → index < count → Good index (values index)))
+bad_or_all zero _ _ _ = inr (λ _. Value.unit, λ _ never. absurd (omega only never))
+bad_or_all (suc count) Bad Good each = elim (each 0 (omega only)) [
+  | inl bad ↦ inl (0, omega only, bad)
+  | inr (first, good) ↦
+      elim (bad_or_all count (λ index. Bad (suc index)) (λ index. Good (suc index))
+        λ index inside. each (suc index) (omega only inside)) [
+          | inl (index, inside, bad) ↦ inl (suc index, omega only inside, bad)
+          | inr (rest, others) ↦ inr (elim [ zero ↦ first | suc index ↦ rest index ],
+              elim [ zero ↦ λ _. good | suc index ↦ λ inside. others index (omega only inside) ])
+        ]
+]
+
+abbrev IsBad : (Fits : Value → Type 0) (bad index : ℕ) → Value → Type 0
+IsBad Fits bad index value = index ≡ bad → ¬ (Fits value)
+
+-- A lane that faults or has another type leaves no vector of the destination's type.
+pub spoils :
+    (context : Context) (locals : Locals) (destination lane : Mir.Ty) (count bad : ℕ)
+    (Fits : Value → Type 0) (action : (lane_type : Mir.Ty) (count index : ℕ) → Option Action)
+    → concrete context destination ≡ some (simd_of (scalar lane) count)
+    → ((values : List Value)
+        → has_type context
+            (aggregate (simd_of (scalar lane) count) 0 (to_values values))
+            destination
+          ≡ true
+        → (index : ℕ) (value : Value) → get_elem? values index ≡ some value
+        → Fits value)
+    → bad < count
+    → CanGive (λ value. ¬ (Fits value)) (action lane count bad)
+    → ((index : ℕ) → index < count → CanGive (λ _. Unit) (action lane count index))
+    → CanFollow
+        (λ value. ¬ (has_type context value destination ≡ true))
+        (build context locals destination 0 action)
+spoils context locals destination lane count bad Fits action is_vector typed inside misfits each =
+    following (λ value. ¬ (has_type context value destination ≡ true))
+      (λ values (counted, lanes) is_typed.
+        let (value, found) = at_below values bad (omega only (inside, counted)) in
+        lanes bad value found refl (typed values is_typed bad value found))
+      (lanes_can_give count (action lane count) (IsBad Fits bad) λ index within.
+        by_test (eqb index bad)
+          (λ same.
+            let is : index ≡ bad = grind_qf only same in
+            rw is (gives_less (action lane count bad) (λ _ misfit _. misfit) misfits))
+          λ other.
+            gives_less (action lane count index) (λ _ _ same. absurd (grind_qf only (other, same)))
+              (each index within))
+  where
+    following : (Holds : Value → Type 0)
+        → ((values : List Value)
+            → AreLanes count (IsBad Fits bad) values
+            → Holds (aggregate (simd_of (scalar lane) count) 0 (to_values values)))
+        → CanGiveEach (for_lanes count (action lane count)) (AreLanes count (IsBad Fits bad))
+        → CanFollow Holds (build context locals destination 0 action)
+    following _ holds gives =
+        rw is_vector (each_gives_less (for_lanes count (action lane count)) holds gives)
+
+-- ## Folds
+
+folded_later : (operator : Mir.BinaryOp) (start : Value) (values : ℕ → Value) (count : ℕ)
+    → folded operator start values (suc count)
+      ≡ bind
+          (binary_value operator start (values 0))
+          λ next. folded operator next (λ index. values (suc index)) count
+folded_later operator start values zero =
+    elim (binary_value operator start (values 0)) as (λ it. it ≡ bind it some) [
+      | some _ ↦ refl
+      | none ↦ refl
+    ]
+folded_later operator start values (suc count) =
+    rw (folded_later operator start values count)
+      (elim (binary_value operator start (values 0))
+        as (λ it.
+          bind (bind it λ next. folded operator next (λ index. values (suc index)) count)
+            (λ so_far. binary_value operator so_far (values (suc count)))
+          ≡ bind it λ next. folded operator next (λ index. values (suc index)) (suc count)) [
+            | some _ ↦ refl
+            | none ↦ refl
+          ])
+
+pub folds_alike :
+    (operator : Mir.BinaryOp) (start : Value) (listed : List Value) (values : ℕ → Value)
+    → ((index : ℕ) (own : Value) → get_elem? listed index ≡ some own → values index ≡ own)
+    → folded operator start values (length listed) ≡ fold_from operator start listed
+folds_alike _ _ [] _ _ = refl
+folds_alike operator start (first ∷ rest) values each =
+    rw (folded_later operator start values (length rest), each 0 first refl)
+      λ i. bind (binary_value operator start first) λ next.
+        folds_alike operator next rest (λ index. values (suc index)) (λ index. each (suc index)) i
+
+has_no_provenance : (value : Value) → IsPlain (some value) → provenance_of value ≡ no_provenance
+has_no_provenance (Value.ptr _) never = absurd (cc only never)
+has_no_provenance _ _ = refl
+
+pub folds_plainly : (operator : Mir.BinaryOp) (start total : Value) (listed : List Value)
+    → provenance_of start ≡ no_provenance
+    → fold_from operator start listed ≡ some total
+    → provenance_of total ≡ no_provenance
+folds_plainly _ start total [] plain found =
+    let same : start ≡ total = cc only found in rw (← same) plain
+folds_plainly operator start total (first ∷ rest) _ found =
+    let (next, made, later) = bind_found (binary_value operator start first) _ found in
+    folds_plainly operator next total rest
+      (has_no_provenance next (subst IsPlain made (plain_binary operator start first))) later

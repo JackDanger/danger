@@ -1,0 +1,239 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pass checks of a body before it rewrites it.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Place, Statement, Ty, abort, arm, assign, block, bulk, call,
+    constant, copy, exit, label, load, loop, otherwise, return, skip, store, switch, unreachable,
+    variant_at, vector, with_storage, ◌⨾◌
+from RattleMirOptimizer.Promote.Parts use arm_for
+from RattleMirOptimizer.Promote.Reads use
+    callee_operands, operands_of, place_operands, vector_operands
+from RattlePlans.Plan use
+    CanRead, IsReachable, NamesRoots, PartId, Plan, StartsAtRoot, Tests, Under, Use, begins, clears,
+    loads, reads_variant, staying_at, stores, use_in, with_test
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Fewer : (fewer more : Tests) → Type 0
+Fewer fewer more = (id variant : ℕ) → fewer id variant ≡ true → more id variant ≡ true
+
+-- The local that it assigns too, but nothing of the statements inside it.
+abbrev pub mentioned : Statement → List Operand
+mentioned (assign target rvalue) = copy target ∷ operands_of rvalue
+mentioned (store place source) = source ∷ place_operands place
+mentioned (vector target operation) = copy target ∷ vector_operands operation
+mentioned (bulk target _ sources) = copy target ∷ sources
+mentioned (call target callee arguments) = copy target ∷ (callee_operands callee ++ arguments)
+mentioned (with_storage pointer _ _) = [ copy pointer ]
+mentioned (Statement.cond test _ _) = [ test ]
+mentioned (switch test _) = [ test ]
+mentioned (return source) = [ source ]
+mentioned _ = []
+
+abbrev pub is_jump : Statement → Bool
+is_jump (exit _) = true
+is_jump (return _) = true
+is_jump (abort _) = true
+is_jump unreachable = true
+is_jump _ = false
+
+abbrev pub is_simple : Statement → Bool
+is_simple (assign _ _) = true
+is_simple (store _ _) = true
+is_simple (vector _ _) = true
+is_simple (bulk _ _ _) = true
+is_simple (call _ _ _) = true
+is_simple (label _) = true
+is_simple _ = false
+
+mod _ (P : Statement → Type 0) where
+  abbrev mutual
+    pub Throughout : Body → Type 0
+    Throughout skip = Unit
+    Throughout (first ⨾ rest) = P first × Inside first × Throughout rest
+
+    pub Inside : Statement → Type 0
+    Inside (block body) = Throughout body
+    Inside (loop body) = Throughout body
+    Inside (with_storage _ _ body) = Throughout body
+    Inside (Statement.cond _ on_true on_false) = Throughout on_true × Throughout on_false
+    Inside (switch _ arms) = InAllArms arms
+    Inside _ = Unit
+
+    pub InAllArms : Arms → Type 0
+    InAllArms (arm _ body rest) = Throughout body × InAllArms rest
+    InAllArms (otherwise body) = Throughout body
+
+mod _ (plan : Plan) where
+  abbrev pub IsKept : Operand → Type 0
+  IsKept (copy local) = (local < plan.locals) × (plan.root local ≡ none)
+  IsKept (constant _ _) = Unit
+
+  abbrev pub AllKept : List Operand → Type 0
+  AllKept = All IsKept
+
+  abbrev pub UseSpares : (tested : PartId) → Option Use → Type 0
+  UseSpares tested (some (stores id _)) = Under plan id tested → ⊥
+  UseSpares tested (some (clears id)) = Under plan id tested → ⊥
+  UseSpares tested (some (begins id)) = Under plan id tested → ⊥
+  UseSpares _ _ = Unit
+
+  abbrev pub Spares : (tested : PartId) → Statement → Type 0
+  Spares tested statement = UseSpares tested (use_in plan statement)
+
+  -- Nothing in the statement overwrites a part that has been tested.
+  abbrev pub Outlast : Tests → Statement → Type 0
+  Outlast tests statement =
+      (id variant : ℕ)
+      → tests id variant ≡ true
+      → Spares id statement × Inside (Spares id) statement
+
+  -- The place is within an array that stays.
+  abbrev pub IsWithin : List Local → Tests → Place → Type 0
+  IsWithin scope tests place =
+      (id : PartId) × (staying_at plan place ≡ some id)
+      × (plan.stays id ≡ true)
+      × StartsAtRoot plan place
+      × IsReachable plan scope tests id
+
+  abbrev pub OrWithin : List Local → Tests → Statement → Operand → Place → Type 0
+  OrWithin scope tests statement other place =
+      AllKept (mentioned statement) ⊎ (IsKept other × IsWithin scope tests place)
+
+  -- The statement can stay as it is.
+  abbrev pub IsLeftSafe : List Local → Tests → Statement → Type 0
+  IsLeftSafe scope tests (assign target (load place)) =
+      OrWithin scope tests (assign target (load place)) (copy target) place
+  IsLeftSafe scope tests (assign target (variant_at place)) =
+      OrWithin scope tests (assign target (variant_at place)) (copy target) place
+  IsLeftSafe scope tests (store place source) =
+      OrWithin scope tests (store place source) source place
+  IsLeftSafe _ _ statement = AllKept (mentioned statement)
+
+  abbrev pub UseIsSafe : List Local → Tests → Statement → Option Use → Type 0
+  UseIsSafe scope tests statement none = IsLeftSafe scope tests statement
+  UseIsSafe scope tests _ (some (loads target id)) =
+      IsKept (copy target)
+      × CanRead plan scope tests id
+      × (plan.is_seen id ≡ true → plan.needs_bytes id ≡ true)
+      × (plan.holds id ≡ false)
+  UseIsSafe scope tests _ (some (reads_variant target id)) =
+      IsKept (copy target) × CanRead plan scope tests id × (plan.has_variants id ≡ true)
+  UseIsSafe scope tests _ (some (stores id source)) =
+      IsKept source × IsReachable plan scope tests id
+  UseIsSafe scope tests _ (some (clears id)) =
+      IsReachable plan scope tests id × (plan.holds id ≡ false)
+  UseIsSafe scope _ _ (some (begins id)) = any (eqb (plan.index id)) scope ≡ false
+
+  -- This says nothing of the statements inside it.
+  abbrev pub IsSafe : List Local → Tests → Statement → Type 0
+  IsSafe scope tests statement =
+      NamesRoots plan statement × UseIsSafe scope tests statement (use_in plan statement)
+
+  abbrev pub tag_read : Option Use → Option (Local × PartId)
+  tag_read (some (reads_variant target id)) = some (target, id)
+  tag_read _ = none
+
+  -- The switch is on the variant that has just been read, so these bits mean that it is this one.
+  abbrev pub IsJustified :
+      Option (Local × PartId) → Operand → (bits : ℕ) → Option (PartId × ℕ) → Type 0
+  IsJustified _ _ _ none = Unit
+  IsJustified previous source bits (some test) =
+      (local : Local) × (previous ≡ some (local, test.0))
+      × (source ≡ copy local)
+      × (0 < plan.variants test.0)
+      × (bits < plan.variants test.0 → bits ≡ test.1)
+
+  abbrev pub scope_in : Local → Option PartId → List Local → List Local
+  scope_in pointer (some _) scope = pointer ∷ scope
+  scope_in _ none scope = scope
+
+mutual
+  -- The flag says whether control may reach the body's end.
+  pub data Checks (plan : Plan)
+      : List Local → Tests → (previous : Option (Local × PartId)) → Body → Bool → Type 0 where
+    checked_end : {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)}
+        → Checks plan scope tests previous skip true
+    checked_jump :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)} (last : Statement)
+        (rest : Body)
+        → is_jump last ≡ true
+        → IsSafe plan scope tests last
+        → Checks plan scope tests previous (last ⨾ rest) false
+    checked_next :
+        {scope : List Local} {tests later : Tests} {previous : Option (Local × PartId)}
+        {first : Statement} {rest : Body} {more : Option (PartId × ℕ)} {goes_on : Bool}
+        → IsSafe plan scope tests first
+        → ChecksInside plan scope tests previous first more
+        → Fewer later (with_test more tests)
+        → Outlast plan later first
+        → Checks plan scope later (tag_read plan (use_in plan first)) rest goes_on
+        → Checks plan scope tests previous (first ⨾ rest) goes_on
+
+  -- It ends with a test that has passed if control goes on.
+  pub data ChecksInside (plan : Plan)
+      : List Local
+        → Tests
+        → Option (Local × PartId)
+        → Statement
+        → Option (PartId × ℕ)
+        → Type 0 where
+    checked_leaf :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)} (leaf : Statement)
+        → is_simple leaf ≡ true
+        → ChecksInside plan scope tests previous leaf none
+    checked_storage :
+        {scope : List Local} {tests fewer : Tests} {previous : Option (Local × PartId)}
+        {body : Body} {goes_on : Bool} (pointer : Local) (ty : Ty)
+        → Fewer fewer tests
+        → Outlast plan fewer (with_storage pointer ty skip)
+        → Checks plan (scope_in plan pointer (plan.root pointer) scope) fewer none body goes_on
+        → ChecksInside plan scope tests previous (with_storage pointer ty body) none
+    checked_block :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)} {body : Body}
+        {goes_on : Bool}
+        → Checks plan scope tests none body goes_on
+        → ChecksInside plan scope tests previous (block body) none
+    checked_loop :
+        {scope : List Local} {tests fewer : Tests} {previous : Option (Local × PartId)}
+        {body : Body} {goes_on : Bool}
+        → Fewer fewer tests
+        → Outlast plan fewer (loop body)
+        → Checks plan scope fewer none body goes_on
+        → ChecksInside plan scope tests previous (loop body) none
+    checked_cond :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)} {a b : Body}
+        {x y : Bool} (test : Operand)
+        → Checks plan scope tests none a x
+        → Checks plan scope tests none b y
+        → ChecksInside plan scope tests previous (Statement.cond test a b) none
+    -- The variant that has just been read is known, so one arm runs.
+    checked_again :
+        {scope : List Local} {tests : Tests} {goes_on : Bool} (local : Local) (id : PartId)
+        (arms : Arms) (found : ℕ)
+        → 1 < plan.variants id
+        → tests id found ≡ true
+        → Checks plan scope tests none (arm_for arms found) goes_on
+        → ChecksInside plan scope tests (some (local, id)) (switch (copy local) arms) none
+    checked_switch :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)} (source : Operand)
+        (arms : Arms) (passed : ℕ → Option (PartId × ℕ)) (goes_on : ℕ → Bool)
+        (more : Option (PartId × ℕ))
+        → ((bits : ℕ)
+            → Checks plan scope
+                (with_test (passed bits) tests)
+                none
+                (arm_for arms bits)
+                (goes_on bits))
+        → ((bits : ℕ) → IsJustified plan previous source bits (passed bits))
+        → ((bits : ℕ) → goes_on bits ≡ true → IsJustified plan previous source bits more)
+        → ChecksInside plan scope tests previous (switch source arms) more

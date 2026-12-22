@@ -1,0 +1,317 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The services that the runtime's routines ask of Linux, by the registers that name them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.linux.specs.Executable use are_clear, name_or_report
+from Rattle.linux.specs.Lemmas.Listed use list_service
+from Rattle.linux.specs.Lemmas.Operands use
+    arguments_of, for_rows, is_apart, itself, may_ask, operands_of, service_by
+from Rattle.linux.specs.Observe use are_map_flags, is_page_advice
+pub from Rattle.linux.specs.Observe use thread_flags
+from Rattle.x86_processor.specs.Instruction use Registers, has_byte, is_kernel_entry
+from Rattle.x86_processor.specs.Lemmas.SameCode use same_byte
+from RattleBehavior.Behavior use Status, exited, overflowed, panicked
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind, find, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.Proofs use Row, indirect_calls, indirect_row, rows
+from RattleLinux.SystemCalls use has_command, kinds_named, padded, passes_test
+from RattleLists.Cases use both_true, both_true as and_right
+from RattleThreads.Kernel use
+    Service, advises, claims_stack, discards, ends_process, ends_thread, finds_transfer, maps,
+    memory_size, reads_size, remaps, sets_up, stack_limit, starts_thread, transfers, unmaps, waits,
+    wakes, yields
+from RattleThreads.Machine use code_bytes
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Init use ◌∈◌
+from X86.State.Regs use Gpr, eqGpr, r10, r11, r8, r9, rax, rcx, rdi, rdx, rsi, rsp
+from X86User.Abi.Sysno use Sysno, number
+from X86User.Linux.External.Marshal use argNat
+from X86User.Machine.Interface use U64
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub register : Registers → Gpr → ℕ
+register registers name = toNat (Table.get registers.gpr name)
+
+-- Linux has at most 2^22 threads.
+abbrev pub least_woken : (count : ℕ) → Option ℕ
+least_woken count = cond (leb count (2 ^ 22)) (some count) (cond (ltb count (2 ^ 31)) none (some 1))
+
+abbrev pub argument_register : (index : ℕ) → Gpr
+argument_register index = get_or [ rdi, rsi, rdx, r10, r8 ] index r9
+
+abbrev pub may_discard : (value : Gpr → ℕ) → Bool
+may_discard value = eqb (value rdi % 4096) 0 && ltb 0 (value rsi)
+
+abbrev pub may_advise : (value : Gpr → ℕ) → Bool
+may_advise value =
+    eqb (value rdi % 4096) 0
+    && leb 4096 (value rdi)
+    && ltb 0 (value rsi)
+    && is_page_advice (value rdx)
+
+abbrev pub advice_service : (value : Gpr → ℕ) → Option Service
+advice_service value =
+    cond (eqb (value rdx) 4)
+      (only_if (may_discard value) (discards (range (value rdi) (value rsi))))
+      (only_if (may_advise value) (advises (range (value rdi) (value rsi))))
+
+pub which_advice : (value : Gpr → ℕ) (service : Service)
+    → advice_service value ≡ some service
+    → (value rdx ≡ 4)
+        × (may_discard value ≡ true)
+        × (discards (range (value rdi) (value rsi)) ≡ service)
+      ⊎ (may_advise value ≡ true) × (advises (range (value rdi) (value rsi)) ≡ service)
+which_advice value service found = by (eqb (value rdx) 4) refl
+  where
+    by : (test : Bool)
+        → eqb (value rdx) 4 ≡ test
+        → (value rdx ≡ 4)
+            × (may_discard value ≡ true)
+            × (discards (range (value rdi) (value rsi)) ≡ service)
+          ⊎ (may_advise value ≡ true) × (advises (range (value rdi) (value rsi)) ≡ service)
+    by true is =
+        let (fit, same) = only_if_found (may_discard value) _ (rw is at found) in
+        inl (grind_qf only is, fit, same)
+    by false is = inr (only_if_found (may_advise value) _ (rw is at found))
+
+-- The calls that the runtime makes for its own purposes.
+abbrev pub own_services : (value : Gpr → ℕ) → List (ℕ × Option Service)
+own_services value = [
+  -- mmap, anywhere, of private zeros that can be read and written
+  (9,
+      only_if
+        (eqb (value rdi) 0
+          && ltb 0 (value rsi)
+          && eqb (value rdx) 3
+          && are_map_flags (value r10)
+          && eqb (value r9) 0)
+        (maps (value rsi))),
+  (11,
+      only_if (eqb (value rdi % 4096) 0 && ltb 0 (value rsi))
+        (unmaps (range (value rdi) (value rsi)))),
+  -- rt_sigaction, for SIGPIPE
+  (13,
+      only_if (eqb (value rdi) 13 && ltb 0 (value rsi) && eqb (value rdx) 0 && eqb (value r10) 8)
+        (sets_up (range (value rsi) 32))),
+  (24, some yields),
+  -- mremap, to grow pages that may move
+  (25,
+      only_if
+        (ltb 0 (value rsi)
+          && leb (value rsi) (value rdx)
+          && leb (value rdx + 8192) (2 ^ 47)
+          && eqb (value r10) 1)
+        (remaps (range (value rdi) (value rsi)) (value rdx))),
+  -- madvise, with MADV_DONTNEED, or with MADV_HUGEPAGE or MADV_NOHUGEPAGE
+  (28, advice_service value),
+  (56, only_if (eqb (value rdi) thread_flags && ltb 0 (value rsi)) starts_thread),
+  (60, some ends_thread),
+  -- getrlimit, for RLIMIT_STACK
+  (97, only_if (eqb (value rdi) 3 && ltb 0 (value rsi)) (reads_size stack_limit (value rsi))),
+  -- sysinfo
+  (99, only_if (ltb 0 (value rdi)) (reads_size memory_size (value rdi))),
+  -- futex, with FUTEX_WAIT_PRIVATE or FUTEX_WAKE_PRIVATE
+  (202,
+      cond (eqb (value rsi) 128)
+        (some (
+          waits (value rdi) (value rdx % 2 ^ 32)
+            (only_if (ltb 0 (value r10)) (range (value r10) 16))))
+        (only_if (eqb (value rsi) 129) (wakes (value rdi) (least_woken (value rdx % 2 ^ 32))))),
+  (231, some (ends_process (exited (value rdi % 256)))),
+]
+
+abbrev pub list_services : (value : Gpr → ℕ) → List (ℕ × Option Service)
+list_services value =
+    map (λ it. ((indirect_row it).number, list_service it λ i. value (argument_register i)))
+      indirect_calls
+
+-- The runtime claims its stack by `rt_sigprocmask`, with an operation that doesn't exist.
+abbrev pub is_probe : (value : Gpr → ℕ) (number : ℕ) → Bool
+is_probe value number = eqb number 14 && eqb (value rdi) 3
+
+abbrev pub probe_service : (value : Gpr → ℕ) → Option Service
+probe_service value =
+    only_if
+      (eqb (value rdi) 3
+        && ltb 0 (value rsi)
+        && eqb (value rsi % 8) 0
+        && eqb (value r10) 8
+        && eqb (value rdx) 0)
+      (claims_stack (value rsi))
+
+abbrev pub row_service : (value : Gpr → ℕ) (number : ℕ) (probes : Bool) → Option Service
+row_service value number probes =
+    cond probes (probe_service value) (service_by number λ i. value (argument_register i))
+
+pub row_is_no_probe : {row : Row} (value : Gpr → ℕ)
+    → row ∈ rows
+    → may_ask row (λ i. value (argument_register i)) ≡ true
+    → is_probe value row.number ≡ false
+row_is_no_probe {row} value member asks =
+    let word = λ (i : ℕ). value (argument_register i) in
+    let arguments = λ (it : Row). arguments_of itself (operands_of itself it word λ _. 0) in
+    let starts = λ (it : Row). has_command (it.name, it.call) (arguments it) in
+    by_command (eqb row.number 14) (starts row)
+      (for_rows member (λ it. eqb it.number 14 && starts it)
+        (λ it. eqb it.number 14 && (eqb (value rdi % 2 ^ 32) 0 && true)) refl)
+      ((both_true _ (passes_test (row.name, row.call) (padded (arguments row)))
+        ((and_right (is_apart row word) _ asks).1)).0)
+  where
+    by_command : (is_it starts : Bool)
+        → (is_it && starts) ≡ (is_it && (eqb (value rdi % 2 ^ 32) 0 && true))
+        → starts ≡ true
+        → is_it && eqb (value rdi) 3 ≡ false
+    by_command _ _ same holds = grind_qf only (same, holds)
+
+abbrev pub services : (value : Gpr → ℕ) → List (ℕ × Option Service)
+services value =
+    own_services value
+    ++ list_services value
+    ++ map (λ (row : Row). (row.number, row_service value row.number (is_probe value row.number)))
+        rows
+
+abbrev pub service_of_call : Registers → Option Service
+service_of_call registers =
+    bind
+      (find (λ (row : ℕ × Option Service). eqb row.0 (register registers rax))
+        (services (register registers)))
+      λ row. row.1
+
+-- `rw` would search every row for the number.
+pub by_its_number : (registers : Registers) (wanted : ℕ) (service : Service)
+    → register registers rax ≡ wanted
+    → service_of_call registers ≡ some service
+    → bind
+        (find (λ (row : ℕ × Option Service). eqb row.0 wanted) (services (register registers)))
+        (λ row. row.1)
+      ≡ some service
+by_its_number registers _ service = subst λ own.
+    bind (find (λ (row : ℕ × Option Service). eqb row.0 own) (services (register registers)))
+      (λ row. row.1)
+    ≡ some service
+
+abbrev pub IsCallOf : (args : List U64) → Service → Sysno → Type 0
+IsCallOf _ (maps _) call = call ≡ Sysno.mmap
+IsCallOf _ (unmaps _) call = call ≡ Sysno.munmap
+IsCallOf _ (remaps _ _) call = call ≡ Sysno.mremap
+IsCallOf args (advises _) call = (call ≡ Sysno.madvise) × (is_page_advice (argNat args 2) ≡ true)
+IsCallOf args (discards _) call = (call ≡ Sysno.madvise) × (argNat args 2 ≡ 4)
+IsCallOf _ starts_thread call = call ≡ Sysno.clone
+IsCallOf _ ends_thread call = call ≡ Sysno.exit
+IsCallOf _ (ends_process _) call = call ≡ Sysno.exit_group
+IsCallOf _ (waits _ _ _) call = call ≡ Sysno.futex
+IsCallOf _ (wakes _ _) call = call ≡ Sysno.futex
+IsCallOf _ yields call = call ≡ Sysno.sched_yield
+IsCallOf args (transfers it) call =
+    (name_or_report (number call) args ≡ some it.name)
+    × (are_clear (kinds_named it.name) (map toNat args) ≡ true)
+IsCallOf _ (finds_transfer _) _ = ⊥
+IsCallOf _ (sets_up _) call = call ≡ Sysno.rt_sigaction
+IsCallOf _ (reads_size stack_limit _) call = call ≡ Sysno.getrlimit
+IsCallOf _ (reads_size memory_size _) call = call ≡ Sysno.sysinfo
+IsCallOf args (claims_stack _) call = (call ≡ Sysno.rt_sigprocmask) × (argNat args 0 ≡ 3)
+
+abbrev pub has_code : Image → (start : ℕ) → List ℕ → Bool
+has_code _ _ [] = true
+has_code image start (first ∷ rest) = has_byte image start first && has_code image (start + 1) rest
+
+-- The new action lies among the code, and its handler is SIG_IGN.
+abbrev pub has_settings : Image → Service → Bool
+has_settings image (sets_up settings) = has_code image settings.start [ 1, 0, 0, 0, 0, 0, 0, 0 ]
+has_settings _ _ = true
+
+abbrev pub checked_call : Image → Registers → Option Service
+checked_call image registers =
+    bind (service_of_call registers) λ service. only_if (has_settings image service) service
+
+abbrev pub trap_status : (is_panic : Bool) → Status
+trap_status true = panicked
+trap_status false = overflowed
+
+-- The next instruction is `syscall`, `ud2`, or `int3` before a `ud2`.
+abbrev pub service_with : Image → Registers → (call : Option Service) → Option Service
+service_with image registers call =
+    let ends_in = has_byte image (toNat registers.rip + 1) in
+    cond (has_byte image (toNat registers.rip) 0x0f)
+      (cond (ends_in 0x05) call (only_if (ends_in 0x0b) (ends_process panicked)))
+      (only_if (has_byte image (toNat registers.rip) 0xcc && ends_in 0x0f)
+        (ends_process overflowed))
+
+unfoldable pub service_at : Image → Registers → Option Service
+service_at image registers = service_with image registers (checked_call image registers)
+
+pub no_service : (image : Image) (registers : Registers)
+    → is_kernel_entry image (toNat registers.rip) ≡ false
+    → service_at image registers ≡ none
+unfolding service_at
+no_service image registers is_plain = with_any (checked_call image registers)
+  where
+    -- This keeps the table of calls out of the search.
+    with_any : (call : Option Service) → service_with image registers call ≡ none
+    with_any _ = grind_qf only is_plain
+
+mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
+  same_code : (start : ℕ) (bytes : List ℕ) → has_code new start bytes ≡ has_code old start bytes
+  same_code _ [] = refl
+  same_code start (first ∷ rest) =
+      rw (same_byte old new same start first, same_code (start + 1) rest)
+
+  same_settings : (service : Service) → has_settings new service ≡ has_settings old service
+  same_settings (sets_up settings) = same_code settings.start [ 1, 0, 0, 0, 0, 0, 0, 0 ]
+  same_settings _ = refl
+
+  same_service : (registers : Registers) → service_at new registers ≡ service_at old registers
+  unfolding service_at
+  same_service registers =
+      let calls : checked_call new registers ≡ checked_call old registers =
+        λ i. bind (service_of_call registers) λ it. only_if (same_settings it i) it in
+      let starts = same_byte old new same (toNat registers.rip) in
+      let ends = same_byte old new same (toNat registers.rip + 1) in
+      λ i.
+        cond (starts 0x0f i)
+          (cond (ends 0x05 i) (calls i) (only_if (ends 0x0b i) (ends_process panicked)))
+          (only_if (starts 0xcc i && ends 0x0f i) (ends_process overflowed))
+
+  pub same_services : service_at new ≡ service_at old
+  same_services = λ i registers. same_service registers i
+
+pub record Resumes (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
+  pub is_next : toNat after.rip ≡ toNat before.rip + 2
+  pub has_result : from_bits i64 (register after rax) ≡ result
+  pub keeps_others : (name : Gpr)
+      → ¬ (name ≡ rax)
+      → ¬ (name ≡ rcx)
+      → ¬ (name ≡ r11)
+      → Table.get after.gpr name ≡ Table.get before.gpr name
+  pub keeps_vectors : (after.vec ≡ before.vec) × (after.mask ≡ before.mask)
+
+-- The child starts on the stack that `rsi` names, as if the call had given zero.
+abbrev pub Forks : (parent child : Registers) → Type 0
+Forks parent child =
+    Resumes (record parent { gpr = Table.set parent.gpr rsp (Table.get parent.gpr rsi) }) (pos 0)
+      child
+
+pub advice_is_its_call : (args : List U64) (value : Gpr → ℕ) (service : Service)
+    → argNat args 2 ≡ value rdx
+    → advice_service value ≡ some service
+    → IsCallOf args service Sysno.madvise
+advice_is_its_call args value service third found = elim (which_advice value service found) [
+  | inl (is_four, _, same) ↦
+      subst (λ it. IsCallOf args it Sysno.madvise) same (refl, rw third is_four)
+  | inr (fit, same) ↦
+      subst (λ it. IsCallOf args it Sysno.madvise) same (refl, grind_qf only (fit, third))
+]

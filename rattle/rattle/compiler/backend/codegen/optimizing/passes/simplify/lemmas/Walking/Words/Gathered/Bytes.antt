@@ -1,0 +1,282 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of words, and the byte that a writer copied.
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.types use BinOp, Func, Inst, Operand, Reg-Type as Reg, UnOp
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use
+    Resolved-tells, def_Live, def_Shown, is_Makes
+from Rattle.simplify.specs.Rules.Gathering use
+    Always, ApartIn, Before, Copies, IsZero, ShiftedFrom, SideOf, Standing, or_of
+from Rattle.simplify.specs.Walk.Told use Has, Knows, Live, Readable, looked
+from Rattle.simplify.specs.Walk.Values use DefIs, Resolved
+from Rattle.simplify.types use walk-bytes-Byte as Byte, walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Uses use All, inputs
+from Rattle.walk_rules.specs.Lemmas.Arms.Bytes use add_apart
+from Rattle.walk_rules.specs.Lemmas.Arms.Kit use On
+from Rattle.walk_rules.specs.Lemmas.Bits use and_is, bits', or_is
+from Rattle.walk_rules.specs.Lemmas.Gives use Makes, Makes-Bin, Makes-Un, Makes-zext
+from Rattle.walk_rules.specs.Lemmas.Shifts use count-number, shl_is, shr_is
+from Rattle.walk_rules.specs.Words use at, low
+from Rattle.walk_theory.specs.Facts use Fact
+from Rattle.walk_theory.specs.Lemmas.Octets use
+    and_kept, byte, byte-swapped, byte_cut, or_byte, or_byte_l, or_byte_r, power_256, rol-byte,
+    shl-byte, shr-byte
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes
+from RattleLemmas.Words use rotate_left_within, shift_left, shift_right, truncate
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.Nat use mod-lt, zero-div
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the bytes of words
+pub size-bytes : (s : Size) → bits (size s) ≡ 8 * bytes (size s)
+size-bytes Size.S32 = refl
+size-bytes Size.S64 = refl
+
+pub size_small : (s : Size) → bytes (size s) ≤ 8
+size_small Size.S32 = omega
+size_small Size.S64 = omega
+
+pub width_above : (wd : Width) → 0 < bytes (width wd)
+width_above Width.W8 = omega
+width_above Width.W16 = omega
+width_above Width.W32 = omega
+width_above Width.W64 = omega
+
+pub cut-byte : (s : Size) (x j : ℕ) → j < bytes (size s) → byte (truncate (size s) x) j ≡ byte x j
+cut-byte Size.S32 x j l = byte_cut x 4 j l
+cut-byte Size.S64 x j l = byte_cut x 8 j l
+
+pub width-byte :
+    (wd : Width) (x j : ℕ) → j < bytes (width wd) → byte (truncate (width wd) x) j ≡ byte x j
+width-byte Width.W8 x j l = byte_cut x 1 j l
+width-byte Width.W16 x j l = byte_cut x 2 j l
+width-byte Width.W32 x j l = byte_cut x 4 j l
+width-byte Width.W64 x j l = byte_cut x 8 j l
+
+pub byte_full : (z nth : ℕ) → bit_and (z / 2 ^ (8 * nth)) 255 ≡ 255 → byte z nth ≡ 255
+byte_full z nth full =
+    let low_byte : bit_and (z / 2 ^ (8 * nth)) 255 ≡ z / 2 ^ (8 * nth) % 256 =
+      bit_and-two-pow-sub-one 8 (z / 2 ^ (8 * nth)) in
+    rw (power_256 nth) (sym low_byte ∙ full)
+
+-- a byte that what is known clears
+pub zero-byte :
+    (a z nth : ℕ) → bit_and (z / 2 ^ (8 * nth)) 255 ≡ 255 → bit_and a z ≡ 0 → byte a nth ≡ 0
+zero-byte a z nth full clear_bits =
+    sym (and_kept a z nth (byte_full z nth full))
+    ∙ ap (λ (x : ℕ). byte x nth) clear_bits
+    ∙ ap (λ (q : ℕ). q % 256) (zero-div (256 ^ nth))
+
+-- ---- an operation with a number
+pub moved_and : (s : Size) (n nth : ℕ)
+    → nth < bytes (size s)
+    → byte n nth ≡ 255
+    → (x : ℕ) → byte (at s BinOp.And x n) nth ≡ byte x nth
+moved_and s n nth below full x =
+    rw (and_is s x n)
+      (and_kept (low s x) (low s n) nth (cut-byte s n nth below ∙ full) ∙ cut-byte s x nth below)
+
+pub moved_shl : (s : Size) (by nth : ℕ)
+    → 8 * by < bits' s
+    → by ≤ nth
+    → nth < bytes (size s)
+    → (x : ℕ) → byte (at s BinOp.Shl x (8 * by)) nth ≡ byte x (nth - by)
+moved_shl s by nth small order below x =
+    let word : at s BinOp.Shl x (8 * by) ≡ shift_left (size s) (low s x) (8 * by) =
+      rw (shl_is s x (8 * by), count-number s (8 * by) small) refl in
+    ap (λ (v : ℕ). byte v nth) word
+    ∙ shl-byte (size s) (bytes (size s)) by nth (low s x) (size-bytes s) order below
+    ∙ cut-byte s x (nth - by) omega
+
+pub moved_Shr : (s : Size) (by nth : ℕ)
+    → 8 * by < bits' s
+    → nth + by < bytes (size s)
+    → (x : ℕ) → byte (at s BinOp.Shr x (8 * by)) nth ≡ byte x (nth + by)
+moved_Shr s by nth small below x =
+    let word : at s BinOp.Shr x (8 * by) ≡ shift_right (size s) (low s x) (8 * by) =
+      rw (shr_is s x (8 * by), count-number s (8 * by) small) refl in
+    let turned : by + nth ≡ nth + by = omega in
+    ap (λ (v : ℕ). byte v nth) word
+    ∙ shr-byte (size s) by nth (low s x)
+    ∙ ap (byte (low s x)) turned
+    ∙ cut-byte s x (nth + by) below
+
+pub moved_rol : (s : Size) (by nth : ℕ)
+    → 8 * by < bits' s
+    → by < bytes (size s)
+    → nth < bytes (size s)
+    → (x : ℕ)
+    → byte (at s BinOp.Rol x (8 * by)) nth ≡ byte x ((nth + bytes (size s) - by) % bytes (size s))
+unfolding bin
+moved_rol s by nth small turn below x =
+    let n = bytes (size s) in
+    let word : at s BinOp.Rol x (8 * by) ≡ rotate_left_within (size s) (low s x) (8 * by) =
+      ap (rotate_left_within (size s) (low s x)) (count-number s (8 * by) small) in
+    let fits : low s x < 2 ^ bits (size s) = mod-lt x (two-pow-pos (bits (size s))) in
+    ap (λ (v : ℕ). byte v nth) word
+    ∙ rol-byte (size s) n by nth (low s x) (size-bytes s) fits turn below
+    ∙ cut-byte s x ((nth + n - by) % n) (mod-lt _ omega)
+
+-- ---- what a writer says
+pub writer_word :
+    (fs : List Fact) (sc : ℕ → Bool) (out : Func) (v : Values) (o : Operand) (i : Inst) (d : ℕ)
+    (f : Regs → ℕ)
+    → Knows fs sc out v
+    → Has sc o
+    → DefIs i out v o
+    → Passes (looked i)
+    → Makes i d f
+    → All (Has sc) (inputs i) × Always fs λ ρ. operand ρ o ≡ f ρ
+writer_word fs sc out v (Operand.Imm n) i d f k h e l make =
+    absurd (subst (λ (j : Inst). Passes (looked j)) e l)
+writer_word fs sc out v (Operand.Reg q) i d f k h e l make =
+    let sh = def_Shown fs sc out v q i k h e l in
+    (sh.1, λ area ρ ρ' ε m under. is_Makes area ρ ρ' ε m q.id d i f make (sh.0 area ρ ρ' ε m under))
+
+-- ---- the side of an or that holds a byte
+pub side_left : (out : Func) (v : Values) (a b : Operand) (nth : ℕ)
+    → Live out a
+    → nth < 8
+    → IsZero v b nth
+    → SideOf out v a b nth (Option.some (record { word = a; nth = nth }))
+side_left out v a b nth live small empty = ((live, small),
+    λ fs sc k h. (h.0,
+      λ area ρ ρ' ε m under.
+        or_byte_l (operand ρ' a) (operand ρ' b) nth (empty out fs sc k h.1 area ρ ρ' ε m under)))
+
+pub side_right : (out : Func) (v : Values) (a b : Operand) (nth : ℕ)
+    → Live out b
+    → nth < 8
+    → IsZero v a nth
+    → SideOf out v a b nth (Option.some (record { word = b; nth = nth }))
+side_right out v a b nth live small empty = ((live, small),
+    λ fs sc k h. (h.1,
+      λ area ρ ρ' ε m under.
+        or_byte_r (operand ρ' a) (operand ρ' b) nth (empty out fs sc k h.0 area ρ ρ' ε m under)))
+
+-- ---- the byte that a writer copied
+pub Before-zext : (out : Func) (v : Values) (b : Byte) (from : Width) (dst src : Reg)
+    → Readable out v
+    → Standing out b
+    → DefIs (Inst.Zext from dst src) out v b.word
+    → b.nth < bytes (width from)
+    → Before out v b (Option.some (record { word = Operand.Reg src; nth = b.nth }))
+Before-zext out v b from dst src ok st e below =
+    let live = def_Live out v _ b.word ok st.0 e in
+    ((live.0, st.1),
+      λ fs sc k h.
+        let ww = writer_word fs sc out v b.word _ dst.id _ k h e tt (Makes-zext from dst src) in
+        (ww.0.0,
+          λ area ρ ρ' ε m under.
+            ap (λ (x : ℕ). byte x b.nth) (ww.1 area ρ ρ' ε m under)
+            ∙ width-byte from (ρ' src.id) b.nth below))
+
+pub Before-swap : (out : Func) (v : Values) (b : Byte) (s : Size) (dst src : Reg)
+    → Readable out v
+    → Standing out b
+    → DefIs (Inst.Un UnOp.SwapBytes s dst src) out v b.word
+    → b.nth < bytes (size s)
+    → Before out v b
+        (Option.some (record { word = Operand.Reg src; nth = bytes (size s) - 1 - b.nth }))
+unfolding un
+Before-swap out v b s dst src ok st e below =
+    let n = bytes (size s) in
+    let live = def_Live out v _ b.word ok st.0 e in
+    let most = size_small s in
+    ((live.0, omega),
+      λ fs sc k h.
+        let ww =
+          writer_word fs sc out v b.word _ dst.id _ k h e tt (Makes-Un UnOp.SwapBytes s dst src) in
+        (ww.0.0,
+          λ area ρ ρ' ε m under.
+            let x = ρ' src.id in
+            ap (λ (y : ℕ). byte y b.nth) (ww.1 area ρ ρ' ε m under)
+            ∙ byte-swapped n (low s x) b.nth below
+            ∙ cut-byte s x (n - 1 - b.nth) omega))
+
+-- the word of a sum or an or is, at this byte, the or of the two
+abbrev pub SameByte : Func → Values → BinOp → Size → Operand → Operand → ℕ → Type 0
+SameByte out v op s lhs rhs nth =
+    (fs : List Fact) (sc : ℕ → Bool)
+    → Knows fs sc out v
+    → Has sc lhs
+    → Has sc rhs
+    → Always fs λ ρ. byte (On s op lhs rhs ρ) nth ≡ byte (or_of lhs rhs ρ) nth
+
+pub same_or : (out : Func) (v : Values) (s : Size) (lhs rhs : Operand) (nth : ℕ)
+    → nth < bytes (size s)
+    → SameByte out v BinOp.Or s lhs rhs nth
+same_or out v s lhs rhs nth below fs sc k p q area ρ ρ' ε m under =
+    let x = operand ρ' lhs in
+    let y = operand ρ' rhs in
+    rw (or_is s x y) (
+      or_byte (low s x) (low s y) nth
+      ∙ ap₂ bit_or (cut-byte s x nth below) (cut-byte s y nth below)
+      ∙ sym (or_byte x y nth))
+
+pub same_add : (out : Func) (v : Values) (s : Size) (lhs rhs : Operand) (nth : ℕ)
+    → ApartIn out v s lhs rhs
+    → SameByte out v BinOp.Add s lhs rhs nth
+same_add out v s lhs rhs nth apart fs sc k p q area ρ ρ' ε m under =
+    let fit = apart fs sc k p q area ρ ρ' ε m under in
+    ap (λ (y : ℕ). byte y nth) (add_apart s (operand ρ' lhs) (operand ρ' rhs) fit.0 fit.1 fit.2)
+
+pub Before-side :
+    (out : Func) (v : Values) (b : Byte) (op : BinOp) (s : Size) (dst : Reg) (lhs rhs : Operand)
+    (r : Option Byte)
+    → DefIs (Inst.Bin op s dst lhs rhs) out v b.word
+    → SameByte out v op s lhs rhs b.nth
+    → SideOf out v lhs rhs b.nth r
+    → Before out v b r
+Before-side out v b op s dst lhs rhs Option.none e same side = tt
+Before-side out v b op s dst lhs rhs (Option.some x) e same side = (side.0,
+    λ fs sc k h.
+      let ww = writer_word fs sc out v b.word _ dst.id _ k h e tt (Makes-Bin op s dst lhs rhs) in
+      let got = side.1 fs sc k (ww.0.0, ww.0.1.0) in
+      (got.0,
+        λ area ρ ρ' ε m under.
+          ap (λ (y : ℕ). byte y b.nth) (ww.1 area ρ ρ' ε m under)
+          ∙ same fs sc k ww.0.0 ww.0.1.0 area ρ ρ' ε m under
+          ∙ got.1 area ρ ρ' ε m under))
+
+pub Before-shifted :
+    (out : Func) (v : Values) (b : Byte) (op : BinOp) (s : Size) (dst : Reg) (lhs rhs by : Operand)
+    (r : Option Byte)
+    → Readable out v
+    → Standing out b
+    → DefIs (Inst.Bin op s dst lhs rhs) out v b.word
+    → Resolved by v rhs
+    → ShiftedFrom op s lhs by b.nth r
+    → Before out v b r
+Before-shifted out v b op s dst lhs rhs by Option.none ok st e found shifted = tt
+Before-shifted out v b op s dst lhs rhs by (Option.some x) ok st e found shifted =
+    let live = def_Live out v _ b.word ok st.0 e in
+    let is = shifted.0 in
+    ((rw is live.0, shifted.1),
+      λ fs sc k h.
+        let ww = writer_word fs sc out v b.word _ dst.id _ k h e tt (Makes-Bin op s dst lhs rhs) in
+        (rw is ww.0.0,
+          λ area ρ ρ' ε m under.
+            let told = (Resolved-tells fs sc out v rhs by k ww.0.1.0 found).1 area ρ ρ' ε m under in
+            ap (λ (y : ℕ). byte y b.nth) (ww.1 area ρ ρ' ε m under)
+            ∙ ap (λ (y : ℕ). byte (at s op (operand ρ' lhs) y) b.nth) told
+            ∙ shifted.2 ρ'))
+
+pub Copies-then : (out : Func) (v : Values) (b b' b'' : Byte)
+    → Copies out v b b'
+    → Copies out v b' b''
+    → Copies out v b b''
+Copies-then out v b b' b'' p q = (q.0,
+    λ fs sc k h.
+      let x = p.1 fs sc k h in
+      let y = q.1 fs sc k x.0 in
+      (y.0, λ area ρ ρ' ε m under. x.1 area ρ ρ' ε m under ∙ y.1 area ρ ρ' ε m under))

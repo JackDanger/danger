@@ -1,0 +1,469 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A build that runs again when it is asked or a file changes, and redoes only what the edits reach.
+//!
+//! Each one gives a fresh build's errors, or a program that behaves like a fresh build's. That is only
+//! tested, so no step that leads to a verdict takes anything from it. `docs/REFERENCE.md` has exceptions.
+
+use super::crates::Crate;
+use super::executable::Executable;
+use super::kept::Kept;
+use super::round::{self, Bases};
+use super::specialized::Export;
+use base::{ItemId, Name};
+use cli::arguments::{Arguments, Target};
+use cli::{disk, messages};
+use codegen::Unit;
+use driver::Scratches;
+use limits::{
+    WATCH_GLANCE_FILES, WATCH_GLANCE_MILLISECONDS, WATCH_LONGEST_LOOK_MILLISECONDS,
+    WATCH_PAUSE_MILLISECONDS, WATCH_PAUSE_PER_LOOK,
+};
+use mir::PackedFunction;
+use pool::Pool;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[never_panics]
+#[unconfined]
+pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Result<(), String> {
+    let arm64 = match arguments.target {
+        Target::Arm64Macos => Some(Arm64State::new(arm64_macos::Arm64Os::Macos, arguments)),
+        Target::Arm64Linux => Some(Arm64State::new(arm64_macos::Arm64Os::Linux, arguments)),
+        Target::X86_64Linux => None,
+    };
+    let mut build = Build {
+        crates: Vec::new(),
+        bases: Bases::new(),
+        offered: Vec::new(),
+        executable: Executable::new(arguments.output),
+        edited: Vec::new(),
+        arm64,
+    };
+    let scratches = Scratches::new();
+    for it in listed {
+        let kept = Kept::new(it, arguments, scratches.share());
+        build.crates.push(Some(kept));
+    }
+
+    let outcome = build.serve(arguments, listed, pool);
+    let cleaned = build.executable.clean_up();
+
+    // The process is about to exit, so freeing this would only waste time.
+    std::mem::forget(build);
+    outcome.and(cleaned)
+}
+
+/// Persistent ARM64 incremental backend + incremental ID collision checker.
+#[derive(Drop)]
+struct Arm64State {
+    backend: arm64_macos::Arm64Incremental,
+    checked_units: Vec<Arc<Unit>>,
+    checked_foreign: Vec<Name>,
+    id_names: HashMap<ItemId, (usize, Name)>,
+    id_funcs: HashMap<ItemId, (usize, PackedFunction)>,
+    crate_name_ids: Vec<Vec<ItemId>>,
+    crate_func_ids: Vec<Vec<ItemId>>,
+    ids_dirty: bool,
+}
+
+impl Arm64State {
+    #[never_panics]
+    fn new(os: arm64_macos::Arm64Os, arguments: &Arguments<'_>) -> Self {
+        let cpu = crate::proved::arm64_cpu(arguments, os);
+        Arm64State {
+            backend: arm64_macos::Arm64Incremental::new(os, cpu, arguments.limits),
+            checked_units: Vec::new(),
+            checked_foreign: Vec::new(),
+            id_names: HashMap::new(),
+            id_funcs: HashMap::new(),
+            crate_name_ids: Vec::new(),
+            crate_func_ids: Vec::new(),
+            ids_dirty: true,
+        }
+    }
+
+    #[never_panics]
+    fn check_all_ids(
+        &mut self,
+        units: &[Arc<Unit>],
+        foreign_by_crate: &[Vec<Name>],
+        main_crate: &str,
+    ) -> Result<(), String> {
+        let mut foreign = Vec::new();
+        for names in foreign_by_crate {
+            foreign.extend(names.iter().cloned());
+        }
+
+        // If any non-leaf crate changed or we need a full sync, validate all crates cleanly.
+        let non_leaf_changed = !self.ids_dirty
+            && units.len() == self.checked_units.len()
+            && units.len() > 1
+            && (0..units.len().saturating_sub(1)).any(|idx| {
+                !matches!(
+                    (self.checked_units.get(idx), units.get(idx)),
+                    (Some(old), Some(new)) if Arc::ptr_eq(old, new)
+                )
+            });
+
+        if self.ids_dirty || units.len() != self.checked_units.len() || non_leaf_changed {
+            self.ids_dirty = true;
+            self.id_names.clear();
+            self.id_funcs.clear();
+            self.crate_name_ids.clear();
+            self.crate_func_ids.clear();
+            self.checked_units.clear();
+            let main_id = ItemId::root(main_crate).child("main");
+            self.id_names.insert(
+                main_id,
+                (usize::MAX, Name::from_string(format!("{main_crate}::main"))),
+            );
+            for (idx, unit) in units.iter().enumerate() {
+                crate::foreign::check_ids(unit, &foreign)?;
+                let (mut owned_names, mut owned_funcs) = (Vec::new(), Vec::new());
+                self.check_and_add_unit(idx, unit, &mut owned_names, &mut owned_funcs)?;
+                self.crate_name_ids.push(owned_names);
+                self.crate_func_ids.push(owned_funcs);
+                self.checked_units.push(Arc::clone(unit));
+            }
+            self.checked_foreign = foreign;
+            self.ids_dirty = false;
+            return Ok(());
+        }
+
+        let foreign_changed = foreign != self.checked_foreign;
+        for (idx, unit) in units.iter().enumerate() {
+            let is_same = matches!(self.checked_units.get(idx), Some(old) if Arc::ptr_eq(old, unit));
+            if !is_same {
+                if let Some(old_names) = self.crate_name_ids.get(idx) {
+                    for &id in old_names {
+                        if matches!(self.id_names.get(&id), Some((owner, _)) if *owner == idx) {
+                            self.id_names.remove(&id);
+                        }
+                    }
+                }
+                if let Some(old_funcs) = self.crate_func_ids.get(idx) {
+                    for &id in old_funcs {
+                        if matches!(self.id_funcs.get(&id), Some((owner, _)) if *owner == idx) {
+                            self.id_funcs.remove(&id);
+                        }
+                    }
+                }
+                if let Err(err) = crate::foreign::check_ids(unit, &foreign) {
+                    self.ids_dirty = true;
+                    return Err(err);
+                }
+                let (mut owned_names, mut owned_funcs) = (Vec::new(), Vec::new());
+                if let Err(err) = self.check_and_add_unit(idx, unit, &mut owned_names, &mut owned_funcs) {
+                    self.ids_dirty = true;
+                    return Err(err);
+                }
+                if let Some(slot) = self.crate_name_ids.get_mut(idx) {
+                    *slot = owned_names;
+                }
+                if let Some(slot) = self.crate_func_ids.get_mut(idx) {
+                    *slot = owned_funcs;
+                }
+                if let Some(slot) = self.checked_units.get_mut(idx) {
+                    *slot = Arc::clone(unit);
+                }
+            } else if foreign_changed {
+                if let Err(err) = crate::foreign::check_ids(unit, &foreign) {
+                    self.ids_dirty = true;
+                    return Err(err);
+                }
+            }
+        }
+        self.checked_foreign = foreign;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_and_add_unit(
+        &mut self,
+        idx: usize,
+        unit: &Unit,
+        owned_names: &mut Vec<ItemId>,
+        owned_funcs: &mut Vec<ItemId>,
+    ) -> Result<(), String> {
+        for it in unit.functions() {
+            let id = it.id();
+            if let Some((_, other_name)) = self.id_names.get(&id) {
+                if other_name != it.name() {
+                    return Err(format!("error: {}", messages::collision(other_name, it.name())));
+                }
+            } else {
+                self.id_names.insert(id, (idx, it.name().clone()));
+                owned_names.push(id);
+            }
+            if let Some((_, other_pf)) = self.id_funcs.get(&id) {
+                if !other_pf.is_same(it.item()) {
+                    return Err(format!("error: `{}` is defined twice", it.name().as_str()));
+                }
+            } else {
+                self.id_funcs.insert(id, (idx, it.item().clone()));
+                owned_funcs.push(id);
+            }
+        }
+        for it in unit.declarations() {
+            let id = it.id();
+            if let Some((_, other_name)) = self.id_names.get(&id) {
+                if other_name != it.name() {
+                    return Err(format!("error: {}", messages::collision(other_name, it.name())));
+                }
+            } else {
+                self.id_names.insert(id, (idx, it.name().clone()));
+                owned_names.push(id);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct Build {
+    /// One for each listed crate. It is missing only while some thread has it.
+    crates: Vec<Option<Kept>>,
+    bases: Bases,
+    /// What the crates exported when they were last specialized.
+    offered: Vec<Export>,
+    executable: Executable,
+    /// The files that were edited last, which are likely to be again: each one's crate and position.
+    edited: Vec<(usize, usize)>,
+    /// Present only for `--target arm64-macos | aarch64-linux`.
+    arm64: Option<Arm64State>,
+}
+
+impl Build {
+    #[never_panics]
+    #[unconfined]
+    fn serve(
+        &mut self,
+        arguments: &Arguments<'_>,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        // A build skips the dependents of a crate that fails, and those would then look new.
+        if arguments.watches {
+            self.take_changes(listed, pool);
+        }
+
+        loop {
+            let outcome = self.rebuild(arguments, listed, pool);
+            match self.answer_and_wait(&outcome, arguments.watches, listed, pool) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return outcome.map_err(|_| String::from("error: the last build failed"));
+                }
+                Err(error) => return Err(format!("error: can't use a standard stream: {error}")),
+            }
+        }
+    }
+
+    /// Gives `false` once the input has ended.
+    #[never_panics]
+    #[unconfined]
+    fn answer_and_wait(
+        &mut self,
+        outcome: &Result<(), String>,
+        watches: bool,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> io::Result<bool> {
+        answer(outcome)?;
+        if !watches {
+            return wait_for_line();
+        }
+
+        self.wait_for_change(listed, pool);
+        Ok(true)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn wait_for_change(&mut self, listed: &[Crate<'_>], pool: &Pool) {
+        // On one thread, a look's time is all that it costs.
+        let alone = pool.alone();
+        loop {
+            let start = milliseconds();
+            round::look(listed, &mut self.crates, &alone);
+            if self.take_changes(listed, pool) {
+                return;
+            }
+            if self.pause(pause_after(milliseconds().saturating_sub(start)))
+                && self.take_changes(listed, pool)
+            {
+                return;
+            }
+        }
+    }
+
+    /// It ends early, and says so, if a file that was edited lately has other times.
+    #[never_panics]
+    #[unconfined]
+    fn pause(&mut self, milliseconds: u64) -> bool {
+        for _glance in 0..milliseconds / WATCH_GLANCE_MILLISECONDS {
+            let _ = thread::try_sleep(Duration::from_millis(WATCH_GLANCE_MILLISECONDS));
+            for &(position, file) in &self.edited {
+                if let Some(Some(kept)) = self.crates.get_mut(position)
+                    && kept.sources.glance_at(file)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reads what a look has found.
+    #[never_panics]
+    #[unconfined]
+    fn take_changes(&mut self, listed: &[Crate<'_>], pool: &Pool) -> bool {
+        let mut has_changed = false;
+        for it in listed {
+            if let Some(Some(kept)) = self.crates.get_mut(it.position) {
+                has_changed |= kept.look_for_changes(it, pool);
+                if let Some(file) = kept.sources.take_edited() {
+                    remember(&mut self.edited, (it.position, file));
+                }
+            }
+        }
+        has_changed
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn rebuild(
+        &mut self,
+        arguments: &Arguments<'_>,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        if self.arm64.is_some() {
+            return self.rebuild_arm64(arguments, listed, pool);
+        }
+
+        self.executable.set_aside()?;
+
+        let objects = round::run(
+            listed,
+            &mut self.crates,
+            &mut self.bases,
+            &mut self.offered,
+            arguments,
+            pool,
+        )?;
+        let outcome = self.executable.link(objects, arguments, pool);
+        if outcome.is_err() && self.forget_patched() {
+            let objects = round::run(
+                listed,
+                &mut self.crates,
+                &mut self.bases,
+                &mut self.offered,
+                arguments,
+                pool,
+            )?;
+            self.executable.link(objects, arguments, pool)?;
+        } else {
+            outcome?;
+        }
+        super::note_unproved()
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn rebuild_arm64(
+        &mut self,
+        arguments: &Arguments<'_>,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        // Remove any previous executable first so a failed round never leaves a stale binary.
+        disk::remove_old(arguments.output)?;
+
+        let (units, foreign_by_crate) = round::run_arm64(
+            listed,
+            &mut self.crates,
+            &mut self.bases,
+            pool,
+        )?;
+        let Some(state) = &mut self.arm64 else {
+            return Err(String::from("error: internal missing arm64 incremental state"));
+        };
+        state.check_all_ids(&units, &foreign_by_crate, arguments.crate_name)?;
+        let image = state
+            .backend
+            .compile(
+                &units,
+                arguments.crate_name,
+                &arguments.images,
+                arguments.dynamic_linker,
+            )?;
+        disk::write_executable_bytes(arguments.output, &image)?;
+        super::note_unproved()
+    }
+
+    /// Copies that nothing wants any more may be to blame for a failed link.
+    #[never_panics]
+    fn forget_patched(&mut self) -> bool {
+        let mut has_any = false;
+        for kept in self.crates.iter_mut().flatten() {
+            has_any |= kept.forget_object_if_patched();
+        }
+        has_any
+    }
+}
+
+#[never_panics]
+fn remember(edited: &mut Vec<(usize, usize)>, file: (usize, usize)) {
+    edited.retain(|it| *it != file);
+    edited.insert(0, file);
+    edited.truncate(WATCH_GLANCE_FILES);
+}
+
+/// Unlike `Instant::now`, this can't abort. But the time of day may jump.
+#[never_panics]
+#[unconfined]
+fn milliseconds() -> u64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(time) => u64::try_from(time.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[never_panics]
+fn pause_after(look: u64) -> u64 {
+    let counted = look.min(WATCH_LONGEST_LOOK_MILLISECONDS);
+    let pause = counted.saturating_mul(WATCH_PAUSE_PER_LOOK);
+    pause.max(WATCH_PAUSE_MILLISECONDS)
+}
+
+#[never_panics]
+#[unconfined]
+fn answer(outcome: &Result<(), String>) -> io::Result<()> {
+    match outcome {
+        Ok(()) => io::stdout().write_all("ok\n".as_bytes())?,
+        Err(report) => {
+            io::stderr().write_all(format!("{report}\n").as_bytes())?;
+            io::stdout().write_all("failed\n".as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+#[unconfined]
+fn wait_for_line() -> io::Result<bool> {
+    let mut byte = [0u8];
+    while byte[0] != b'\n' {
+        if io::stdin().read(&mut byte)? == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

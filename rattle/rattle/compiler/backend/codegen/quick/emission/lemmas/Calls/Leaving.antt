@@ -1,0 +1,289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The epilogue restores the saved registers and returns.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq
+from Rattle.flat_emission.specs.Internal use Call, IsOpen, body_rsp, entry_core, frame, scene
+from Rattle.flat_emission.specs.Lemmas.Keys use
+    keyed_alike, map_among, result_travels, results_are_keyed, saved_is_kept, sent_is_keyed
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, back_is_at, front_is_at, head_is_at, leads_by_line, leads_by_moving, leads_from_same,
+    processor
+from Rattle.flat_emission.specs.Lemmas.Processor use
+    Leads, leads_sooner, popped, pops_word, shown_saved, shown_words
+from Rattle.flat_emission.specs.Lemmas.Seeing use Matches, is_spill_at, top_is, top_is_low
+from Rattle.flat_ir.specs.Program use result_keys
+from Rattle.flat_machine.specs.Allocated use is_kept
+from Rattle.flat_machine.specs.Internal.Selected use epilogue, moving_rsp, reversed, sent_word
+from Rattle.flat_machine.specs.Lines use Line as TheLine, plain, pops
+from Rattle.o3_interface.specs.Boundary use AtReturn
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use GrantsSpills
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use AluOp, Inst
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use IsWellFormed, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Widths use w64
+from RattleTables.Table use IsIn
+from X86.Std.BitVec use toNat_lt
+from native.Bool use ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-append, length-map
+from std.Bool use Bool, false, true
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pops_each : (list : List ℕ) → length {A = TheLine} (map pops (reversed list)) ≡ length list
+pops_each [] = refl
+pops_each (first ∷ rest) = omega only (pops_each rest, length-map (reversed rest) pops,
+    length-map (reversed rest ++ [ first ]) pops, length-append (reversed rest) [ first ])
+
+mod _ (it : Call) (core : Core) (opened : IsOpen it core) where
+  abbrev entry_rsp : ℕ
+  entry_rsp = (entry_core it).gpr 4
+
+  abbrev saved : ℕ
+  saved = length it.setup.layout.saved
+
+  -- The registers of this list have what the caller left in them.
+  record Restoring (pointer : ℕ) (list : List ℕ) (now : Core) : Type 0 where
+    fits : IsWellFormed now
+    has_rsp : now.gpr 4 ≡ pointer
+    bytes : now.mem ≡ core.mem
+    xmms : now.vec ≡ core.vec
+    restored : (number : ℕ)
+        → ¬ (number ≡ 4)
+        → IsIn number list
+        → now.gpr number ≡ (entry_core it).gpr number
+    others : (number : ℕ)
+        → ¬ (number ≡ 4)
+        → (now.gpr number ≡ core.gpr number)
+          ⊎ ((is_kept number ≡ true) × (now.gpr number ≡ (entry_core it).gpr number))
+
+  after_pop : {pointer : ℕ} {list : List ℕ} {now : Core} (register : ℕ)
+      → Restoring pointer list now
+      → is_kept register ≡ true
+      → pointer + 8 < 2 ^ 64
+      → Restoring
+          (pointer + 8)
+          (register ∷ list)
+          (set_gpr (popped now) register ((entry_core it).gpr register))
+  after_pop {pointer} {list} {now} register restoring kept small =
+      let word = (entry_core it).gpr register in
+      let is_set = update_same (popped now).gpr register word in
+      let others = update_other (popped now).gpr register word in
+      let not_rsp = update_other now.gpr 4 (now.gpr 4 + 8) in
+      record {
+        fits =
+            IsWellFormed-set_gpr (popped now) register word
+              (IsWellFormed-set_gpr now 4 _ restoring.fits (omega only (small, restoring.has_rsp)))
+              (toNat_lt _);
+        has_rsp =
+            others 4 (grind_qf only kept)
+            ∙ update_same now.gpr 4 (now.gpr 4 + 8)
+            ∙ ap (◌+ 8) restoring.has_rsp;
+        bytes = restoring.bytes;
+        xmms = restoring.xmms;
+        restored = λ number other listed. elim (ℕ_discrete number register) [
+          | yes same ↦ rw same is_set
+          | no differs ↦ elim listed [
+            | inl same ↦ absurd (differs same)
+            | inr earlier ↦
+                others number differs
+                ∙ not_rsp number other
+                ∙ restoring.restored number other earlier
+          ]
+        ];
+        others = λ number other. elim (ℕ_discrete number register) [
+          | yes same ↦ rw same (inr (kept, is_set))
+          | no differs ↦
+              rw (others number differs, not_rsp number other) (restoring.others number other)
+        ];
+      }
+
+  mod _ (readable writable : ℕ → Bool) (grants : GrantsSpills (frame it) readable writable) where
+    -- A saved register, or the return address.
+    may_pop : (now : Core)
+        → body_rsp it + it.setup.layout.size ≤ now.gpr 4
+        → now.gpr 4 ≤ entry_rsp
+        → (k : ℕ) → k < 8
+        → readable (now.gpr 4 + k) ≡ true
+    may_pop now above below k small =
+        let holds = it.setup.is_allocated.is_laid_out.holds_area in
+        grind_qf only (
+          grants (now.gpr 4 + k) (
+            is_spill_at it opened (now.gpr 4 + k) (omega only above)
+              (omega only (below, small, top_is it)) (inr (omega only (above, holds)))))
+
+    entry_is_low : entry_rsp + 8 < 2 ^ 47
+    entry_is_low = omega only (top_is it, top_is_low it opened)
+
+    mod _ (Goal : ℕ → Cpu Registers → Type 0) where
+      abbrev LeadsOn : (count address : ℕ) → Core → Type 0
+      LeadsOn = Leads (processor it) readable writable Goal
+
+      -- The list is what is saved from `index` on.
+      restoring_leads : (list : List ℕ) (index line count : ℕ) (now : Core)
+          → index + length list ≡ saved
+          → ((i : ℕ) → get_elem? list i ≡ get_elem? it.setup.layout.saved (index + i))
+          → AreAt it line (map pops (reversed list))
+          → Restoring (entry_rsp - 8 * saved) [] now
+          → ((after : Core)
+              → Restoring (entry_rsp - 8 * index) list after
+              → LeadsOn count (it.behaves.address (line + length list)) after)
+          → LeadsOn count (it.behaves.address line) now
+      restoring_leads [] index _ _ now all _ _ restoring rest =
+          let same : saved ≡ index = omega only all in
+          leads_from_same it omega (rest now (rw same at restoring))
+      restoring_leads (first ∷ more) index line count now all suffix listed restoring rest =
+          let popping = map pops (reversed more) in
+          let split = subst (AreAt it line) (map-append pops (reversed more) [ first ]) listed in
+          let found : get_elem? it.setup.layout.saved index ≡ some first =
+            ap (get_elem? it.setup.layout.saved) omega ∙ sym (suffix 0) in
+          restoring_leads more (suc index) line count now (omega only all)
+            (λ i. suffix (suc i) ∙ ap (get_elem? it.setup.layout.saved) omega)
+            (front_is_at it line popping [ pops first ] split) restoring
+            λ later popped_more.
+              let has_rsp = popped_more.has_rsp in
+              let word : load_bytes later.mem 8 (later.gpr 4) ≡ (entry_core it).gpr first =
+                rw popped_more.bytes (
+                  ap (load_bytes core.mem 8) (omega only has_rsp)
+                  ∙ opened.has_saved index first found) in
+              let up : entry_rsp - 8 * suc index + 8 ≡ entry_rsp - 8 * index =
+                omega only (all, opened.has_rsp) in
+              leads_by_line it (pops first) (it.behaves.address (suc (line + length more)))
+                (set_gpr (popped later) first ((entry_core it).gpr first)) refl
+                (ap (get_elem? it.lines) (omega only (pops_each more))
+                  ∙ head_is_at it _ (pops first) []
+                      (back_is_at it line popping [ pops first ] split))
+                popped_more.fits
+                (rw
+                  (pops_word (processor it) readable writable later
+                      (omega only (has_rsp, entry_is_low))
+                      (may_pop later (omega only (has_rsp, all, opened.has_rsp))
+                        (omega only has_rsp)),
+                    word))
+                (leads_sooner omega (
+                  leads_from_same it omega (
+                    rest _ (
+                      rw up at (
+                        after_pop first popped_more (saved_is_kept it.setup index first found)
+                          (omega only entry_is_low))))))
+
+    mod _ (bytes : Bytes) (matches : Matches it bytes core) where
+      abbrev Returned : ℕ → Cpu Registers → Type 0
+      Returned _ = AtReturn (frame it) (map (sent_word it.setup core) result_keys) bytes
+
+      returning_leads : (line count : ℕ) (now : Core)
+          → get_elem? it.lines line ≡ some (plain Inst.Ret)
+          → Restoring entry_rsp it.setup.layout.saved now
+          → Leads (processor it) readable writable Returned count (it.behaves.address line) now
+      unfolding exec
+      returning_leads line count now found restoring =
+          let back = load_bytes now.mem 8 (now.gpr 4) in
+          let is_back : back ≡ load 8 entry_rsp it.start.bytes =
+            rw (restoring.has_rsp, restoring.bytes) opened.has_return_address
+            ∙ load-eq it.start.bytes opened.sane.has_bytes 8 _ in
+          let is_low : ltb back (2 ^ 47) ≡ true =
+            grind_qf only (is_back, opened.entered.is_called.can_return) in
+          let others = update_other now.gpr 4 (now.gpr 4 + 8) in
+          let is_restored : (number : ℕ)
+              → IsIn number [ 3, 5, 12, 13 ]
+              → (popped now).gpr number ≡ (entry_core it).gpr number =
+            λ number kept.
+              let other : ¬ (number ≡ 4) = omega only kept in
+              others number other ∙ elim (opened.keeps_others number kept) [
+                | inl listed ↦ restoring.restored number other listed
+                | inr same ↦ elim (restoring.others number other) [
+                  | inl still ↦ still ∙ same
+                  | inr (_, again) ↦ again
+                ]
+              ] in
+          let stays : (number : ℕ)
+              → ¬ (number ≡ 4)
+              → is_kept number ≡ false
+              → (popped now).gpr number ≡ core.gpr number =
+            λ number other scratch. others number other ∙ elim (restoring.others number other) [
+              | inl still ↦ still
+              | inr (kept, _) ↦ absurd (cc only (kept, scratch))
+            ] in
+          leads_by_line it (plain Inst.Ret) back (popped now) refl found restoring.fits
+            (rw
+              (pops_word (processor it) readable writable now
+                  (omega only (restoring.has_rsp, entry_is_low))
+                  (may_pop now (omega only (restoring.has_rsp, opened.has_rsp))
+                    (omega only restoring.has_rsp)),
+                is_low))
+            record {
+              out = λ _ cpu _ shown. Runs.arrives (record {
+                shows = λ address outside.
+                    shown.bytes address ∙ rw restoring.bytes (matches address outside);
+                is_back = record {
+                  is_at = shown.rip ∙ is_back;
+                  has_popped =
+                      shown.gpr 4 omega ∙ update_same now.gpr 4 _ ∙ ap (◌+ 8) restoring.has_rsp;
+                  keeps_registers =
+                      shown_saved (processor it) shown
+                      ∙ map_among (popped now).gpr (entry_core it).gpr callee_saved λ number among.
+                        grind_qf only (among, is_restored number, stays 14 omega refl,
+                          stays 15 omega refl, opened.reserved);
+                };
+                has_results =
+                    shown_words (processor it) shown restoring.fits.2 (scene it).names.results
+                    ∙ results_are_keyed (popped now) 0
+                    ∙ map_among _ _ result_keys λ key among.
+                      keyed_alike (popped now) core 0 (core.gpr 4) 0 key
+                        (λ passed. stays key (grind_qf only passed) (grind_qf only passed))
+                        restoring.xmms (λ _ never. absurd (omega only never))
+                        (result_travels key among)
+                      ∙ sym (sent_is_keyed it.setup core key);
+              });
+            }
+
+      pub leaving_leads : (line count : ℕ)
+          → IsWellFormed core
+          → AreAt it line (epilogue it.setup)
+          → Leads (processor it) readable writable Returned count (it.behaves.address line) core
+      leaving_leads line count fits listed =
+          let size = it.setup.layout.size in
+          let moving = moving_rsp AluOp.Add size in
+          let popping = map pops (reversed it.setup.layout.saved) in
+          let front = front_is_at it line (moving ++ popping) [ plain Inst.Ret ] listed in
+          let small = it.setup.is_allocated.is_laid_out.is_small in
+          leads_by_moving it AluOp.Add size (entry_rsp - 8 * saved) (λ _. refl, λ _. refl)
+            (front_is_at it line moving popping front) fits
+            (add_is w64 _ _ ∙ omega only (opened.has_rsp, small, entry_is_low))
+            (λ none. omega only (none, opened.has_rsp))
+            λ raised bumped.
+              restoring_leads Returned it.setup.layout.saved 0 (line + length moving) count raised
+                omega (λ _. ap (get_elem? it.setup.layout.saved) omega)
+                (back_is_at it line moving popping front)
+                (record {
+                  fits = bumped.fits;
+                  has_rsp = bumped.has_rsp;
+                  bytes = bumped.bytes;
+                  xmms = bumped.xmms;
+                  restored = λ _ _ never. absurd never;
+                  others = λ number other. inl (bumped.gprs number other);
+                })
+                λ last restoring.
+                  let whole : entry_rsp - 8 * 0 ≡ entry_rsp = omega in
+                  returning_leads _ count last
+                    (ap (get_elem? it.lines)
+                        (omega only (length-append moving popping, pops_each it.setup.layout.saved))
+                      ∙ head_is_at it _ (plain Inst.Ret) []
+                          (back_is_at it line (moving ++ popping) [ plain Inst.Ret ] listed))
+                    (rw whole at restoring)

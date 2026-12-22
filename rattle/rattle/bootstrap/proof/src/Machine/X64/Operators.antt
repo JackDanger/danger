@@ -1,0 +1,277 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of each operator.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Add, Alu, And, Below, Bits, Bits8, Cmp, Condition, Div, Equal, Imul, Less, Lzcnt, Mov, MovAbs,
+    Mul, Or, Popcnt, Rax, Rcx, Rdx, Reg, Register, Sar, Set, Shift, ShiftImm, ShiftOp, Shl, Shr,
+    SignExtend, Source, Sub, Tzcnt, Xor, ZeroExtend
+from Rattle.assembler.specs.Lemmas.Running use Goal, Runner, World, same_address, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, bit, compared, is_known, negate, register_number, set_flags, set_register, signed_shr,
+    source_access, source_word, test, unknown_flags, wrap
+from RattleLanguage.Proofs.Options use bind_found
+from RattleMini.Code use Code, emit
+from RattleMini.Words use
+    Binary, Unary, Word, add, and, count_ones, divide, is_below, is_equal, is_less, leading_zeros,
+    multiply, multiply_high, or, remainder, shift_left, shift_right, shift_right_signed,
+    sign_extend_from, subtract, trailing_zeros, xor, zero_extend
+from RattleMini.X64 use
+    direct, fails_if, flag, is_working, on_registers, shift_of, small_number, source,
+    unary_instruction, with_source
+from RattleMiniProof.Machine.Meaning use CanApply, CanCompute, apply, apply_unary, value
+from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Machine.Processor use IsAt, SameBut, Station
+from RattleMiniProof.Machine.X64.Operands use
+    Sets, is_small_number, register_is_working, sets, sets_as, sets_twice, source_is
+from RattleMiniProof.Machine.X64.Runs use Runs
+from RattleMiniProof.Machine.X64.Steps use MayAccess, step, step_any
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub fails_if_zero : (op : Binary) (c : Condition) (a b : ℕ)
+    → fails_if op ≡ some c
+    → (is_known c (compared a b) ≡ true) × (test c (compared a b) ≡ eqb (apply op a b) 0)
+unfolding fails_if
+fails_if_zero is_equal _ a b found = rw (← some-injective _ _ found) (refl, grind_qf)
+fails_if_zero is_below _ a b found = rw (← some-injective _ _ found) (refl, grind_qf)
+fails_if_zero is_less _ a b found = rw (← some-injective _ _ found) (refl, grind_qf)
+fails_if_zero _ _ _ _ found = absurd (cc only found)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner} {from : ℕ}
+    (s : Core) where
+  pub unary_runs : (op : Unary) (r : Register)
+      → At linked.text (emit (unary_instruction op r)) from
+      → Runs goal {w = w}
+          (emit (unary_instruction op r))
+          from s
+          (Sets r (apply_unary op (s.register r)) s)
+  unfolding unary_instruction
+  unary_runs (zero_extend width) r code rest =
+      step (ZeroExtend r width) code tt tt refl (rest _ (sets r _ s.flags s))
+  unary_runs (sign_extend_from width) r code rest =
+      step (SignExtend r width) code tt tt refl (rest _ (sets r _ s.flags s))
+  unary_runs leading_zeros r code rest =
+      step_any (Bits Lzcnt r r) code tt tt
+        λ result is. rest _ (sets_as (sets r result unknown_flags s) is)
+  unary_runs trailing_zeros r code rest =
+      step_any (Bits Tzcnt r r) code tt tt
+        λ result is. rest _ (sets_as (sets r result unknown_flags s) is)
+  unary_runs count_ones r code rest =
+      step_any (Bits Popcnt r r) code tt tt
+        λ result is. rest _ (sets_as (sets r result unknown_flags s) is)
+
+  flag_runs : (c : Condition) (r : Register) (operand : Source)
+      → is_known c (compared (s.register r) (source_word operand s)) ≡ true
+      → At linked.text (flag c r operand) from
+      → MayAccess w (source_access operand s)
+      → Runs goal {w = w}
+          (flag c r operand)
+          from s
+          (Sets r (bit (test c (compared (s.register r) (source_word operand s)))) s)
+  flag_runs c r operand known code may rest =
+      let flags = compared (s.register r) (source_word operand s) in
+      let word = s.register r / 256 * 256 + bit (test c flags) in
+      let set = set_register r word (set_flags flags s) in
+      let is_bit : set.register r % 2 ^ 8 ≡ bit (test c flags) =
+        ap (◌% 2 ^ 8) (set_register-same r word (set_flags flags s)) ∙ grind_qf in
+      step (Alu Cmp r operand) (first_of code) tt may refl (
+        step (Set c r) (first_of (rest_of code)) known tt refl (
+          step (ZeroExtend r Bits8) (first_of (rest_of (rest_of code))) tt tt refl (
+            same_address
+              (past-join _ _ from
+                ∙ past-join _ _ _
+                ∙ past-join _ _ _
+                ∙ ap (_ +◌) size_of-nothing
+                ∙ omega only)
+              (rest _ (sets_as (sets_twice (sets r word flags s) (sets r _ flags set)) is_bit)))))
+
+  abbrev Applies : Binary → Register → Source → (Register → Source → Code) → Type 0
+  Applies op r operand code =
+      At linked.text (code r operand) from
+      → MayAccess w (source_access operand s)
+      → Runs goal {w = w} (code r operand) from s
+          (Sets r (apply op (s.register r) (source_word operand s)) s)
+
+  pub with_source_runs :
+      (op : Binary) (code : Register → Source → Code) (r : Register) (operand : Source)
+      → with_source op ≡ some code
+      → At linked.text (code r operand) from
+      → MayAccess w (source_access operand s)
+      → Runs goal {w = w}
+          (code r operand)
+          from s
+          (Sets r (apply op (s.register r) (source_word operand s)) s)
+  unfolding with_source
+  with_source_runs add _ r operand found =
+      subst (Applies add r operand) (some-injective _ _ found) λ placed may rest.
+        step (Alu Add r operand) placed tt may refl
+          (rest _ (sets_as (sets r _ _ s) (ap wrap (omega only))))
+  with_source_runs subtract _ r operand found =
+      subst (Applies subtract r operand) (some-injective _ _ found) λ placed may rest.
+        step (Alu Sub r operand) placed tt may refl
+          (rest _ (sets_as (sets r _ _ s) (ap (λ n. wrap (s.register r + negate n)) (omega only))))
+  with_source_runs multiply _ r operand found =
+      subst (Applies multiply r operand) (some-injective _ _ found)
+        λ placed may rest. step (Imul r operand) placed tt may refl (rest _ (sets r _ _ s))
+  with_source_runs and _ r operand found =
+      subst (Applies and r operand) (some-injective _ _ found)
+        λ placed may rest. step (Alu And r operand) placed tt may refl (rest _ (sets r _ _ s))
+  with_source_runs or _ r operand found =
+      subst (Applies or r operand) (some-injective _ _ found)
+        λ placed may rest. step (Alu Or r operand) placed tt may refl (rest _ (sets r _ _ s))
+  with_source_runs xor _ r operand found =
+      subst (Applies xor r operand) (some-injective _ _ found)
+        λ placed may rest. step (Alu Xor r operand) placed tt may refl (rest _ (sets r _ _ s))
+  with_source_runs is_equal _ r operand found =
+      subst (Applies is_equal r operand) (some-injective _ _ found) (flag_runs Equal r operand refl)
+  with_source_runs is_below _ r operand found =
+      subst (Applies is_below r operand) (some-injective _ _ found) (flag_runs Below r operand refl)
+  with_source_runs is_less _ r operand found =
+      subst (Applies is_less r operand) (some-injective _ _ found) (flag_runs Less r operand refl)
+  with_source_runs _ _ _ _ found = absurd (cc only found)
+
+  twice : (n : ℕ) → n % 64 % 64 ≡ n % 64
+  twice _ = omega only
+
+  abbrev Shifts : Binary → Register → (n : ℕ) → ShiftOp → Type 0
+  Shifts op r n way =
+      At linked.text (emit (ShiftImm way r (n % 64))) from
+      → Runs goal {w = w} (emit (ShiftImm way r (n % 64))) from s
+          (Sets r (apply op (s.register r) n) s)
+
+  shift_runs : (op : Binary) (way : ShiftOp) (r : Register) (n : ℕ)
+      → shift_of op ≡ some way
+      → Shifts op r n way
+  unfolding shift_of
+  shift_runs shift_left _ r n found =
+      subst (Shifts shift_left r n) (some-injective _ _ found) λ placed rest.
+        step (ShiftImm Shl r (n % 64)) placed tt tt refl (
+          rest _
+            (sets_as (sets r _ unknown_flags s) (ap (λ k. wrap (s.register r * 2 ^ k)) (twice n))))
+  shift_runs shift_right _ r n found =
+      subst (Shifts shift_right r n) (some-injective _ _ found) λ placed rest.
+        step (ShiftImm Shr r (n % 64)) placed tt tt refl
+          (rest _ (sets_as (sets r _ unknown_flags s) (ap (λ k. s.register r / 2 ^ k) (twice n))))
+  shift_runs shift_right_signed _ r n found =
+      subst (Shifts shift_right_signed r n) (some-injective _ _ found) λ placed rest.
+        step (ShiftImm Sar r (n % 64)) placed tt tt refl
+          (rest _ (sets_as (sets r _ unknown_flags s) (ap (signed_shr (s.register r)) (twice n))))
+  shift_runs _ _ _ _ found = absurd (cc only found)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) {bytes : ℕ → ℕ} {from : ℕ} {s : Core}
+    (at : IsAt station.frame station.stack bytes s) where
+  abbrev Directly : Binary → Word → Register → (Register → Code) → Type 0
+  Directly op b r code =
+      At linked.text (code r) from
+      → Runs goal {w = w} (code r) from s
+          (Sets r (apply op (s.register r) (value station.frame bytes b)) s)
+
+  pub direct_runs : (op : Binary) (b : Word) (code : Register → Code) (r : Register)
+      → direct op b ≡ some code
+      → CanCompute station.frame station.rights bytes b
+      → At linked.text (code r) from
+      → Runs goal {w = w}
+          (code r)
+          from s
+          (Sets r (apply op (s.register r) (value station.frame bytes b)) s)
+  unfolding direct value
+  direct_runs op b code r found can = by_kind (with_source op) refl
+    where
+      by_kind :
+          (kind : Option (Register → Source → Code)) → with_source op ≡ kind → Directly op b r code
+      by_kind (some own) is_kind =
+          let (operand, is_source, same) = bind_found (source b) _ (rw is_kind at found) in
+          let (has, may) = source_is station at b operand is_source can in
+          subst (Directly op b r) (some-injective _ _ same)
+            λ placed. rw (← has) (with_source_runs goal s op own r operand is_kind placed may)
+      by_kind none is_kind =
+          let (way, is_shift, rest) = bind_found (shift_of op) _ (rw is_kind at found) in
+          let (n, is_number, same) = bind_found (small_number b) _ rest in
+          let (is_it, is_small) = is_small_number b n is_number in
+          let wraps : n % 2 ^ 64 ≡ n = omega only is_small in
+          let has : value station.frame bytes b ≡ n =
+            ap (value station.frame bytes) is_it ∙ wraps in
+          subst (Directly op b r) (some-injective _ _ same)
+            λ placed. rw has (shift_runs goal s op way r n is_shift placed)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner} {from : ℕ}
+    (s : Core) where
+  abbrev pub Gives : (n : ℕ) → Core → Type 0
+  Gives n t = (t.register Rax ≡ n) × SameBut is_working s t × (t.bytes ≡ s.bytes)
+
+  only_rax : {n : ℕ} {t : Core} → Sets Rax n s t → Gives n t
+  only_rax it = (it.has,
+      λ other is_kept. it.others other (register_is_working Rax other refl is_kept), it.bytes)
+
+  abbrev IsOther : Register → Type 0
+  IsOther other = (eqb (register_number other) 0 ≡ false) × (eqb (register_number other) 2 ≡ false)
+
+  is_other : (other : Register) → is_working other ≡ false → IsOther other
+  is_other other is_kept =
+      (register_is_working Rax other refl is_kept, register_is_working Rdx other refl is_kept)
+
+  pub on_registers_runs : (op : Binary)
+      → CanApply op (s.register Rcx)
+      → s.register Rcx < 2 ^ 64
+      → At linked.text (on_registers op) from
+      → Runs goal {w = w}
+          (on_registers op)
+          from s
+          (Gives (apply op (s.register Rax) (s.register Rcx)))
+  unfolding on_registers with_source
+  on_registers_runs multiply_high _ _ placed rest = step (Mul Rcx) (first_of placed) tt tt refl (
+      step (Mov Rax (Reg Rdx)) (first_of (rest_of placed)) tt tt refl (
+        same_address (past-join _ _ from ∙ past-join _ _ _ ∙ ap (_ +◌) size_of-nothing ∙ omega only)
+          (rest _ (refl, λ other is_kept. grind_qf only (is_other other is_kept), refl))))
+  on_registers_runs divide can _ placed rest =
+      let same : (0 * 2 ^ 64 + s.register Rax) / s.register Rcx ≡ s.register Rax / s.register Rcx =
+        ap (◌/ s.register Rcx) (omega only) in
+      step (MovAbs Rdx 0) (first_of placed) tt tt refl (
+        step (Div Rcx) (first_of (rest_of placed)) can tt refl (
+          same_address
+            (past-join _ _ from ∙ past-join _ _ _ ∙ ap (_ +◌) size_of-nothing ∙ omega only)
+            (rest _ (same, λ other is_kept. grind_qf only (is_other other is_kept), refl))))
+  on_registers_runs remainder can _ placed rest =
+      let same : (0 * 2 ^ 64 + s.register Rax) % s.register Rcx ≡ s.register Rax % s.register Rcx =
+        ap (◌% s.register Rcx) (omega only) in
+      step (MovAbs Rdx 0) (first_of placed) tt tt refl (
+        step (Div Rcx) (first_of (rest_of placed)) can tt refl (
+          step (Mov Rax (Reg Rdx)) (first_of (rest_of (rest_of placed))) tt tt refl (
+            same_address
+              (past-join _ _ from
+                ∙ past-join _ _ _
+                ∙ past-join _ _ _
+                ∙ ap (_ +◌) size_of-nothing
+                ∙ omega only)
+              (rest _ (same, λ other is_kept. grind_qf only (is_other other is_kept), refl)))))
+  on_registers_runs shift_left _ _ placed rest =
+      step (Shift Shl Rax) placed tt tt refl (rest _ (only_rax (sets Rax _ unknown_flags s)))
+  on_registers_runs shift_right _ _ placed rest =
+      step (Shift Shr Rax) placed tt tt refl (rest _ (only_rax (sets Rax _ unknown_flags s)))
+  on_registers_runs shift_right_signed _ _ placed rest =
+      step (Shift Sar Rax) placed tt tt refl (rest _ (only_rax (sets Rax _ unknown_flags s)))
+  on_registers_runs add _ _ placed rest =
+      with_source_runs goal s add _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs subtract _ _ placed rest =
+      with_source_runs goal s subtract _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs multiply _ _ placed rest =
+      with_source_runs goal s multiply _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs and _ _ placed rest =
+      with_source_runs goal s and _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs or _ _ placed rest =
+      with_source_runs goal s or _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs xor _ _ placed rest =
+      with_source_runs goal s xor _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs is_equal _ _ placed rest =
+      with_source_runs goal s is_equal _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs is_below _ _ placed rest =
+      with_source_runs goal s is_below _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)
+  on_registers_runs is_less _ _ placed rest =
+      with_source_runs goal s is_less _ Rax (Reg Rcx) refl placed tt λ t it. rest t (only_rax it)

@@ -1,0 +1,691 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Text that can grow.
+
+mod decoding;
+mod drain;
+mod editing;
+mod from_str;
+mod splicing;
+mod unproved;
+
+pub use decoding::FromUtf16Error;
+pub use drain::Drain;
+pub use from_str::{Join, StrExt};
+
+use crate::vec::Vec;
+use core::cmp::Ordering;
+use core::convert::Infallible;
+use core::hash::{Hash, Hasher};
+use core::marker::Model;
+use core::ops::{Add, AddAssign, DerefStr};
+use core::option::ToTarget;
+use core::str::pattern::{AnyText, Pattern};
+use core::str::{self, FromStr, Utf8Error};
+
+/// A contract sees the list of its bytes. They are always UTF-8, which `as_bytes` ensures.
+#[derive(Drop)]
+pub struct String {
+    bytes: Vec<u8>,
+    ghost is_utf8: { specs.str.is_utf8 bytes ≡ true },
+}
+
+impl Model for String {
+    ghost Value = { List ℕ };
+    ghost String = { λ bytes. bytes };
+    ghost facts = { λ text. 2 * length text < specs.str.address_space target };
+}
+
+impl Clone for String {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { specs.clone.always };
+
+    #[inline]
+    fn clone(&self) -> String {
+        let mut copy = String::with_capacity(self.len());
+        copy.push_str(self.as_str());
+        copy
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct FromUtf8Error {
+    bytes: Vec<u8>,
+    error: Utf8Error,
+}
+
+impl FromUtf8Error {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now.bytes }
+    {
+        self.bytes.as_slice()
+    }
+
+    #[inline]
+    pub fn utf8_error(&self) -> Utf8Error {
+        self.error
+    }
+}
+
+impl String {
+    #[inline]
+    pub const fn new() -> String
+        ensures { result ≡ [] }
+    {
+        String { bytes: Vec::new() }
+    }
+
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> String
+        ensures { result ≡ [] }
+    {
+        String { bytes: Vec::with_capacity(capacity) }
+    }
+
+    pub fn from_utf8(bytes: Vec<u8>) -> Result<String, FromUtf8Error>
+        ensures { elim result [ Ok text ↦ specs.utf8.IsUtf8 bytes × (text ≡ bytes) | Err _ ↦ ¬ (specs.utf8.IsUtf8 bytes) ] }
+        ensures keeps { (error : _) → result ≡ Err error → error.bytes ≡ bytes }
+    {
+        match str::from_utf8(bytes.as_slice()) {
+            Ok(_) => Ok(String { bytes }),
+            Err(error) => Err(FromUtf8Error { bytes, error }),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_valid(bytes: Vec<u8>) -> String
+        requires { specs.str.is_utf8 bytes ≡ true }
+        ensures { result ≡ bytes }
+    {
+        String { bytes }
+    }
+
+    #[inline]
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures { result ≡ self }
+    {
+        self.bytes
+    }
+
+    #[inline]
+    pub(crate) fn into_valid(self) -> Vec<u8>
+        ensures { result ≡ self }
+        ensures { specs.str.is_utf8 result ≡ true }
+    {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8]
+        ensures same { result.now ≡ self.now }
+        ensures is_utf8 { specs.utf8.IsUtf8 self.now }
+    {
+        self.bytes.as_slice()
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ self.now }
+        ensures is_utf8 { specs.str.is_utf8 self.now ≡ true }
+    {
+        unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.bytes.len() == 0
+    }
+
+    #[inline]
+    pub fn push_str(&mut self, text: &str)
+        ensures { self.new ≡ self.old ++ text.now }
+        ensures is_utf8 { specs.utf8.IsUtf8 text.now }
+    {
+        Vec::extend_from_bytes(&mut self.bytes, text.as_bytes())
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, character: char)
+        ensures { self.new ≡ self.old ++ specs.utf8.encode character }
+    {
+        if (character as u32) < 0x80 {
+            return self.bytes.push(character as u8);
+        }
+        let whole = core::mem::replace(self, String::new());
+        *self = whole.with_wide(character);
+    }
+
+    /// It takes the string by value, so nothing points to the caller's, which can stay in registers.
+    #[inline(never)]
+    fn with_wide(mut self, character: char) -> String
+        requires { 0x80 ≤ character }
+        ensures { result ≡ self ++ specs.utf8.encode character }
+    {
+        self.push_wide(character);
+        self
+    }
+
+    /// It writes in place, since bytes that were just put in a buffer are slow to copy out.
+    #[inline]
+    fn push_wide(&mut self, character: char)
+        requires { 0x80 ≤ character }
+        ensures { self.new ≡ self.old ++ specs.utf8.encode character }
+    {
+        let code = character as u32;
+        if code < 0x800 {
+            self.bytes.push((0xc0 + code / 0x40) as u8);
+        } else {
+            if code < 0x1_0000 {
+                self.bytes.push((0xe0 + code / 0x1000) as u8);
+            } else {
+                self.bytes.push((0xf0 + code / 0x4_0000) as u8);
+                self.bytes.push(last_bits(code / 0x1000));
+            }
+            self.bytes.push(last_bits(code / 0x40));
+        }
+        self.bytes.push(last_bits(code));
+    }
+
+    pub fn pop(&mut self) -> Option<char>
+        ensures { specs.utf8.Takes specs.utf8.IsLast self.old result self.new }
+    {
+        let mut chars = self.as_str().chars();
+        let last = chars.next_back();
+        let len = chars.as_str().as_bytes().len();
+        self.bytes.truncate(len);
+        last
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ [] }
+    {
+        self.bytes.truncate(0)
+    }
+}
+
+#[inline]
+fn last_bits(bits: u32) -> u8
+    ensures { result ≡ specs.utf8.last_bits bits }
+{
+    (0x80 + bits % 0x40) as u8
+}
+
+impl String {
+    #[inline]
+    pub fn truncate(&mut self, len: usize)
+        ensures { self.new ≡ take len self.old }
+        panics_only_if { len < length self.old × ¬ (specs.str.IsBoundary self.old len) }
+    {
+        if len < self.len() {
+            self.as_str().split_at(len);
+            self.bytes.truncate(len);
+        }
+    }
+
+    pub fn split_off(&mut self, position: usize) -> String
+        ensures fits { specs.str.IsBoundary self.old position }
+        ensures front { self.new ≡ take position self.old }
+        ensures rest { result ≡ drop position self.old }
+        panics_only_if { ¬ (specs.str.IsBoundary self.old position) }
+    {
+        let rest = String::from(self.as_str().split_at(position).1);
+        self.bytes.truncate(position);
+        rest
+    }
+
+    pub fn insert_str(&mut self, position: usize, text: &str)
+        ensures { self.new ≡ (take position self.old ++ text.now) ++ drop position self.old }
+        panics_only_if { ¬ (specs.str.IsBoundary self.old position) }
+    {
+        self.as_str().split_at(position);
+        self.replace_between(position, position, text);
+    }
+
+    pub fn insert(&mut self, position: usize, character: char)
+        ensures { self.new ≡ (take position self.old ++ specs.utf8.encode character) ++ drop position self.old }
+        panics_only_if { ¬ (specs.str.IsBoundary self.old position) }
+    {
+        self.insert_str(position, character.encode_utf8(&mut [0; 4]))
+    }
+
+    pub fn remove(&mut self, position: usize) -> char
+        ensures {
+            (rest : List ℕ)
+            × specs.utf8.IsFirst (drop position self.old) result rest
+            × (self.new ≡ take position self.old ++ rest)
+        }
+        panics_only_if { ¬ (specs.str.IsBoundary self.old position) ⊎ (position ≡ length self.old) }
+    {
+        let (removed, end) = splicing::char_range(self.as_str(), position);
+        self.replace_between(position, end, "");
+        removed
+    }
+
+    fn replace_between(&mut self, start: usize, end: usize, text: &str)
+        requires { specs.str.IsRange self.old start end }
+        ensures spliced { self.new ≡ (take start self.old ++ text.now) ++ drop end self.old }
+        ensures replaced { self.new ≡ specs.str.replaced self.old start end text.now }
+    {
+        splicing::splice(&mut self.bytes, start, end, text.as_bytes())
+    }
+}
+
+impl DerefStr for String {
+    ghost has_text = { λ it text. text ≡ it };
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Default for String {
+    ghost is_default = { λ it. it ≡ [] };
+
+    #[inline]
+    fn default() -> String {
+        String::new()
+    }
+}
+
+impl Pattern for &String {
+    type Match = AnyText;
+
+    ghost prefix_gives = { λ needle. specs.pattern.StartsWith needle.now };
+    ghost suffix_gives = { λ needle. specs.pattern.EndsWith needle.now };
+
+    #[inline]
+    fn prefix_len(&mut self, text: &str) -> Option<usize> {
+        self.as_str().prefix_len(text)
+    }
+
+    #[inline]
+    fn suffix_len(&mut self, text: &str) -> Option<usize> {
+        self.as_str().suffix_len(text)
+    }
+
+    #[inline]
+    fn as_char(&self) -> Option<char> {
+        None
+    }
+
+    #[inline]
+    fn as_text(&self) -> &str {
+        self.as_str()
+    }
+}
+
+// ---- Conversions
+
+impl From<&str> for String {
+    ghost from_gives = { λ text owned. owned ≡ text.now };
+
+    #[inline]
+    fn from(text: &str) -> String {
+        let mut owned = String::with_capacity(text.len());
+        owned.push_str(text);
+        owned
+    }
+}
+
+impl From<&String> for String {
+    ghost from_gives = { λ text owned. owned ≡ text.now };
+
+    #[inline]
+    fn from(text: &String) -> String {
+        String::from(text.as_str())
+    }
+}
+
+impl From<char> for String {
+    ghost from_gives = { λ character owned. owned ≡ specs.utf8.encode character };
+
+    #[inline]
+    fn from(character: char) -> String {
+        String::from(character.encode_utf8(&mut [0; 4]))
+    }
+}
+
+impl FromStr for String {
+    type Err = Infallible;
+
+    ghost from_str_gives = { λ text result. result ≡ Ok text };
+
+    fn from_str(text: &str) -> Result<String, Infallible> {
+        Ok(String::from(text))
+    }
+}
+
+impl TryFrom<Vec<u8>> for String {
+    type Error = FromUtf8Error;
+
+    ghost try_from_gives = {
+        λ bytes result. elim result [ Ok text ↦ specs.utf8.IsUtf8 bytes × (text ≡ bytes) | Err _ ↦ ¬ (specs.utf8.IsUtf8 bytes) ]
+    };
+
+    #[inline]
+    fn try_from(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+        String::from_utf8(bytes)
+    }
+}
+
+impl AsStr for String {
+    ghost as_ref_gives = { λ it text. text ≡ it };
+
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsSlice<u8> for String {
+    ghost as_ref_gives = { λ it bytes. bytes ≡ it };
+
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+// ---- Comparisons
+
+impl PartialEq for String {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for String {}
+
+impl Hash for String {
+    ghost hash = { specs.hash.text };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialOrd for String {
+    #[inline]
+    fn partial_cmp(&self, other: &String) -> Option<Ordering> {
+        self.as_str().partial_cmp(&other.as_str())
+    }
+}
+
+impl Ord for String {
+    #[inline]
+    fn cmp(&self, other: &String) -> Ordering {
+        self.as_str().cmp(&other.as_str())
+    }
+}
+
+// ---- Appending
+
+impl Add<&str> for String {
+    type Output = String;
+
+    ghost gives = { λ start text result. result ≡ start ++ text.now };
+
+    #[inline]
+    fn add(mut self, text: &str) -> String {
+        self.push_str(text);
+        self
+    }
+}
+
+impl AddAssign<&str> for String {
+    ghost gives = { λ start text after. after ≡ start ++ text.now };
+
+    #[inline]
+    fn add_assign(&mut self, text: &str) {
+        self.push_str(text)
+    }
+}
+
+impl Extend<char> for String {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ specs.utf8.encode item };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = char> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push(item);
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut String, item: char) {
+        collection.push(item);
+    }
+}
+
+impl<'a> Extend<&'a char> for String {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ specs.utf8.encode item.now };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = &'a char> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push(*item);
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut String, item: &'a char) {
+        collection.push(*item);
+    }
+}
+
+impl<'a> Extend<&'a str> for String {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ item.now };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = &'a str> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push_str(item);
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut String, item: &'a str) {
+        collection.push_str(item);
+    }
+}
+
+impl Extend<String> for String {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ item };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = String> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push_str(item.as_str());
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut String, item: String) {
+        collection.push_str(item.as_str());
+    }
+}
+
+impl FromIterator<char> for String {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { λ before item. specs.str.Appends before (specs.utf8.encode item) };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> String
+    where
+        I: IntoIterator<Item = char> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = String::new();
+        collected.extend(items);
+        collected
+    }
+
+    #[inline]
+    fn start_collecting() -> Option<String> {
+        Some(String::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut String, item: char, more: usize) -> bool {
+        if more != 0 {
+            collected.reserve(more.saturating_add(1));
+        }
+        collected.push(item);
+        true
+    }
+}
+
+impl<'a> FromIterator<&'a char> for String {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { λ before item. specs.str.Appends before (specs.utf8.encode item.now) };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> String
+    where
+        I: IntoIterator<Item = &'a char> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = String::new();
+        collected.extend(items);
+        collected
+    }
+
+    #[inline]
+    fn start_collecting() -> Option<String> {
+        Some(String::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut String, item: &'a char, more: usize) -> bool {
+        if more != 0 {
+            collected.reserve(more.saturating_add(1));
+        }
+        collected.push(*item);
+        true
+    }
+}
+
+impl<'a> FromIterator<&'a str> for String {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { λ before item. specs.str.Appends before item.now };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> String
+    where
+        I: IntoIterator<Item = &'a str> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = String::new();
+        collected.extend(items);
+        collected
+    }
+
+    #[inline]
+    fn start_collecting() -> Option<String> {
+        Some(String::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut String, item: &'a str, _more: usize) -> bool {
+        collected.push_str(item);
+        true
+    }
+}
+
+impl FromIterator<String> for String {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { λ before item. specs.str.Appends before item };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> String
+    where
+        I: IntoIterator<Item = String> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = String::new();
+        collected.extend(items);
+        collected
+    }
+
+    #[inline]
+    fn start_collecting() -> Option<String> {
+        Some(String::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut String, item: String, _more: usize) -> bool {
+        collected.push_str(item.as_str());
+        true
+    }
+}
+
+#[default_in_dyn]
+pub trait ToString {
+    ghost to_string_gives: { Self → List ℕ → Type 0 } = { λ _ _. ⊤ };
+
+    fn to_string(&self) -> String
+        ensures { to_string_gives self.now result };
+}
+
+impl<T: crate::fmt::Display> ToString for T {
+    ghost to_string_gives = { λ value. specs.fmt.Fits (T-Display.shows value) };
+
+    fn to_string(&self) -> String
+        total_if { specs.ending.Ends (T-Display.fmt-total_if this-call) }
+        panics_only_if {
+            specs.ending.Panics (T-Display.fmt-allows this-call)
+            ⊎ (specs.fmt.is_stated (T-Display.shows self.now) ≡ false)
+        }
+    {
+        crate::fmt::spell(self)
+    }
+}
+
+impl<'a> ToTarget for &'a String {
+    type Target = &'a str;
+
+    ghost to_target_gives = { λ it target. target.now ≡ it.now };
+
+    #[inline]
+    fn to_target(it: &'a String) -> &'a str {
+        it.as_str()
+    }
+}

@@ -1,0 +1,248 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading a word of the cache.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+use Rattle.assembler.specs.Machine
+from Rattle.o3_interface.specs.Lowered use MirState, memory_at
+from Rattle.o3_interface.specs.Names use atomic, atomic_load, is_jump
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Words use Claim, FindsSure, executable
+from Rattle.o3_rules.specs.Lemmas.Reading.Calling use keeps_waiting
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use Sees
+from Rattle.o3_rules.specs.Lemmas.Runtime.Tables use by_reading_cache, load_le-load
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, setting
+from Rattle.o3_tracking.specs.Known use Known, Scope
+pub from Rattle.o3_tracking.specs.Reading.Builtins.Finding use
+    LoadsFilled, LoadsLow, MayHold, ReadsCache
+from Rattle.o3_tracking.specs.Reading.Calling use AreWhole, GetsLow, IsCall, SendsFirst, callee_at
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use IsSteady, Reader, Taken, steady
+from Rattle.wide_run.specs.Run use Bytes, load, perm_of
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasTableData
+from RattleDenotation.Context use Context
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame, call_frame
+from RattleFunction.Processor use in_cache
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Proofs.Memory use allowed_of_each
+from RattleLemmas.Words use displace
+from RattleMachine.Thread use Computation
+from RattleTables.Executable use Executable, IsPlaced, IsSharedWord, number_at
+from RattleTables.Proofs.Lists use value_in
+from RattleTables.Reads use AreTables, IsAwaited
+from RattleTables.Table use or_zero, slot_at
+from RattleTables.View use View
+from native.List use get_elem?, get_or
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub is_placed : (it : Reader) → IsPlaced (executable it)
+is_placed it = (it.call.scene.host.has_table_runtime.data_agree.are_tables _ no_updates).is_placed
+
+-- The thread uses the cache on behalf of this call.
+pub is_running :
+    {call : Activation} {context : Context} {scope : Scope} {known : Known} {now : MirState}
+    → IsSteady call context scope known now
+    → (index : ℕ) × (get_elem? now.frames index ≡ some call_frame)
+is_running {call} settled = (settled.has_call.0,
+    settled.has_call.1 ∙ ap (λ (frames : List Frame). get_elem? frames 0) call.starts.has_frame)
+
+pub past_slot : (table slot distance : ℕ)
+    → distance + 1 ≡ 8 * (slot + 1)
+    → 0 < slot_at table slot
+    → table < 2 ^ 64
+    → displace table (negsuc distance) ≡ slot_at table slot
+past_slot _ _ _ is_distance is_inside is_word = omega
+
+-- ## A word that is filled
+
+abbrev known_of :
+    (this : Activation) → HasTableData this.scene.host.linking this.scene.linked (setting this)
+known_of this = this.scene.host.has_table_runtime.data_agree
+
+-- Mid has this byte, which never changes.
+abbrev pub IsFixed : Activation → MirState → (address : ℕ) → Type 0
+IsFixed this now address =
+    ((in_cache (setting this).image address ≡ true)
+      × (this.scene.host.linking.growth.is_fixed now.tables address ≡ true))
+    ⊎ (is_some ((setting this).image.bytes address) ≡ true)
+
+has_bytes : (linked : Executable) (size at n : ℕ)
+    → number_at linked size at ≡ some n
+    → (i : ℕ) → i < size
+    → is_some (linked.byte (at + i)) ≡ true
+has_bytes _ zero _ _ _ _ never = absurd (omega only never)
+has_bytes linked (suc _) at _ found zero _ =
+    let here : at + 0 ≡ at = omega only in
+    rw here (ap is_some (bind_found (linked.byte at) _ found).1)
+has_bytes linked (suc size) at _ found (suc i) small =
+    let (_, _, later) = bind_found (linked.byte at) _ found in
+    let (high, has_high, _) = bind_found (number_at linked size (at + 1)) _ later in
+    let next : at + suc i ≡ at + 1 + i = omega only in
+    rw next (has_bytes linked size (at + 1) high has_high i (omega only small))
+
+constant_number : (this : Activation) {now : MirState} {bytes : Bytes} (size at n : ℕ)
+    → IsPlaced this.scene.host.linking.executable
+    → Agrees this now bytes
+    → number_at this.scene.host.linking.executable size at ≡ some n
+    → Machine.load size at bytes ≡ n
+unfolding Machine.load
+constant_number _ zero _ _ _ _ found = cc only found
+constant_number this {bytes = bytes} (suc size) at n placed agrees found =
+    let linked = this.scene.host.linking.executable in
+    let (low, has_low, later) = bind_found (linked.byte at) _ found in
+    let (high, has_high, same) = bind_found (number_at linked size (at + 1)) _ later in
+    let is_high = constant_number this size (at + 1) high placed agrees has_high in
+    let is_low = agrees.has_image at low (rw (← (known_of this).has_bytes) has_low) in
+    let is_sum : low + 256 * high ≡ n = cc only same in
+    omega only (is_high, is_low, is_sum, placed.bytes_fit at low has_low)
+
+word_is_placed : {linked : Executable} {view : View}
+    → AreTables linked view
+    → (at n : ℕ) → view.word at ≡ some n
+    → (0 < at) × (at + 8 ≤ 2 ^ 47) × n < 2 ^ 64
+word_is_placed {linked} cache at n found =
+    let placed = cache.is_placed in
+    let (is_word, place) = cache.words at n found in
+    elim place [
+      | inl is_shared ↦ omega only (is_word, is_shared.1, placed.cache_fits, placed.words_fit)
+      | inr is_constant ↦
+          let each = has_bytes linked 8 at n is_constant in
+          let (first, has_first) = value_in (linked.byte (at + 0)) (each 0 (omega only)) in
+          let (last, has_last) = value_in (linked.byte (at + 7)) (each 7 (omega only)) in
+          omega only (is_word, placed.bytes_fit _ first has_first, placed.bytes_fit _ last has_last)
+    ]
+
+pub word_is_inside : {linked : Executable} {view : View}
+    → AreTables linked view
+    → (at n : ℕ) → view.word at ≡ some n
+    → 0 < at
+word_is_inside cache at n found = (word_is_placed cache at n found).0
+
+pub word_is_low : {this : Activation} {now : MirState} (at n : ℕ)
+    → Sees this now
+    → now.tables.view.word at ≡ some n
+    → (0 < at) × (at + 8 ≤ 2 ^ 47) × n < 2 ^ 64
+word_is_low at n sees = word_is_placed sees.are_tables at n
+
+pub awaited_is_low : {this : Activation} {now : MirState} (at : ℕ)
+    → Sees this now
+    → IsAwaited this.scene.host.linking.executable now.tables.view at
+    → at < 2 ^ 47
+awaited_is_low {this} {now} at sees awaited =
+    let placed = sees.are_tables.is_placed in
+    omega only (((known_of this).awaited_is_shared now.tables at sees.is_reachable awaited).1,
+      placed.cache_fits, placed.words_fit)
+
+shared_is_cached : (this : Activation) (at : ℕ)
+    → IsSharedWord this.scene.host.linking.executable at
+    → (i : ℕ) → i < 8
+    → in_cache (setting this).image (at + i) ≡ true
+shared_is_cached this _ is_shared _ small =
+    rw (← (known_of this).has_cache, ← (known_of this).has_shortcut_words)
+      (grind_qf only (is_shared.1, small))
+
+pub word_is_fixed : (this : Activation) {now : MirState} (at n : ℕ)
+    → Sees this now
+    → now.tables.view.word at ≡ some n
+    → (i : ℕ) → i < 8
+    → IsFixed this now (at + i)
+word_is_fixed this {now} at n sees found i small = elim (sees.are_tables.words at n found).1 [
+  | inl is_shared ↦ inl (shared_is_cached this at is_shared i small,
+      ((known_of this).filled_word now.tables at n sees.is_reachable is_shared found).0 (at + i)
+        (omega only) (omega only small))
+  | inr is_constant ↦ inr (
+      rw (← (known_of this).has_bytes)
+        (has_bytes this.scene.host.linking.executable 8 at n is_constant i small))
+]
+
+pub filled_is_cached : (this : Activation) {now : MirState} {bytes : Bytes} (at n : ℕ)
+    → Sees this now
+    → Agrees this now bytes
+    → now.tables.view.word at ≡ some n
+    → load_bytes bytes 8 at ≡ n
+filled_is_cached this {now} {bytes} at n sees agrees found =
+    load_le-load 8 at bytes agrees.are_bytes ∙ elim (sees.are_tables.words at n found).1 [
+      | inl is_shared ↦
+          let (is_fixed, has_word) =
+            (known_of this).filled_word now.tables at n sees.is_reachable is_shared found in
+          load_cong 8 at at (this.scene.host.linking.growth.bytes now.tables) bytes (λ i small.
+            ap (λ b. b % 256)
+              (agrees.has_tables (at + i) (shared_is_cached this at is_shared i small)
+                (is_fixed (at + i) (omega only) (omega only small))))
+          ∙ has_word
+      | inr is_constant ↦ constant_number this 8 at n sees.are_tables.is_placed agrees is_constant
+    ]
+
+pub filled_is_loaded : (this : Activation) {now : MirState} {bytes : Bytes} (at n : ℕ)
+    → Sees this now
+    → Agrees this now bytes
+    → now.tables.view.word at ≡ some n
+    → ((0 < at) × (at + 8 ≤ 2 ^ 47) × n < 2 ^ 64)
+      × ((i : ℕ) → i < 8 → can_read (perm_of (memory_at this.frame now bytes) (at + i)) ≡ true)
+      × (load (memory_at this.frame now bytes) 8 at ≡ some n)
+unfolding load
+filled_is_loaded this {now} {bytes} at n sees agrees found =
+    let fixed = word_is_fixed this at n sees found in
+    let same = filled_is_cached this at n sees agrees found in
+    let is_low = word_is_low at n sees found in
+    let readable : (i : ℕ)
+        → i < 8
+        → can_read (perm_of (memory_at this.frame now bytes) (at + i)) ≡ true =
+      λ i small. elim (fixed i small) [
+        | inl cached ↦ grind_qf only (cached, is_low.1, small,
+            sees.well_formed.image_is_apart (at + i) (grind_qf only cached))
+        | inr constant ↦ grind_qf only (constant, is_low.1, small,
+            sees.well_formed.image_is_apart (at + i) (grind_qf only constant))
+      ] in
+    let may : allowed can_read (perm_of (memory_at this.frame now bytes)) 8 at ≡ true =
+      let each =
+        allowed_of_each can_read (perm_of (memory_at this.frame now bytes)) 8 at
+          λ i small. rw (readable i small) tt in
+      grind_qf only each in
+    (is_low, readable, rw may (ap some same))
+
+-- ## A word that another thread may be filling
+
+pub reads_cache :
+    {it : Reader} ⦃laws : Obeys it⦄ {taken : Taken} {from to : it.Code} {known : Known}
+    {now : MirState} {tree : Computation} (number : ℕ) (pointer result : it.Word) (at : ℕ)
+    (Holds : Claim)
+    → (callee_at it number).action ≡ atomic atomic_load 8
+    → IsCall it taken from to number
+        (AreWhole it [ pointer ])
+        (SendsFirst it [ pointer ])
+        (GetsLow it 8 result)
+    → FindsSure it taken from to known now tree
+        (λ regs _. (it.operand regs pointer ≡ at) × MayHold it now.tables.view at Holds)
+        result Holds
+reads_cache {it} ⦃laws⦄ {known} {now} {tree} number pointer _ at Holds is_action is_call = record {
+  finds =
+      is_call.finds known now tree _ _ _ _ _
+        (λ _ _ _ (is_at, may). (laws.whole_if_small _ (omega only (is_at, may.is_low)), tt))
+        λ points _ regs bytes words next calling (is_at, may) (_, is_sent) resumed.
+          let settled = steady it calling.settled in
+          let address : get_or words 0 0 ≡ at = ap (λ all. get_or all 0 0) is_sent ∙ is_at in
+          by_reading_cache it.call points false now bytes known.slots number words next is_action
+            settled.is_laid_out calling.shows.0
+            (it.call.site.callee, (is_running settled).0, (is_running settled).1)
+            (rw address may.is_awaited)
+            λ later results new waits (are_tables, has_results) are_words passed keeps.
+              let n = or_zero (later.tables.view.word at) in
+              let same : get_or results 0 0 ≡ n = rw (has_results, address) in
+              resumed.resume false (λ _. false) n results later new (λ _. refl)
+                (waits.thread ∙ calling.is_running) passed
+                (keeps_waiting it.call known now later calling.valid (waits.memory, waits.touched),
+                  inr keeps)
+                (are_words, λ jumps. absurd (false≢true (sym (ap is_jump is_action) ∙ jumps)))
+                (may.holds later.tables.view are_tables passed.tables)
+                λ _ got. omega only (got, same, are_words 0);
+}

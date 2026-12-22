@@ -1,0 +1,275 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The types of operands, places and expressions. Most have a type that they must go into.
+
+from Prim.Native.Nat use zero, ℕ
+from RattleLanguage.Layout use scalar_layout
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, constant_value, mul_add_value, reinterpreted_value,
+    rounded_value, saturated_value, truncated_value, unary_mode, unary_value, wide_values
+from RattleLanguage.Options use all, any, bind, is_some, only_if, repeat, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionRef, GenericArg, Intrinsic, Local, Mode, Operand, Place, Rvalue, Ty, WideOp,
+    addr, address_of, align_from, align_of, any_nan, atomic_load, atomic_store, binary, bit_cast,
+    black_box, bool, c_function_pointer, can_fetch, cast, choose_bits, compare_exchange,
+    const_value, constant, construct, copy, deref, distance, element_of, expose_provenance, extract,
+    fence, fetch, field_of, float, from_table, function, function_pointer, funnel_shl, funnel_shr,
+    further, int, intrinsic, is_same, isize, known, load, map_pages, maybe_nan, method, mul_add,
+    non_null, offset, operand, prefetch, raw_pointer, remap_pages, map_file, advise_file, rounding_cast, saturating_cast,
+    size_from, size_of, spawn, spin_loop, static_pointer, strict, swap, system_call, table_part,
+    table_pointer, thread_local_pointer, transmute, truncating_cast, u32, u64, unaligned, unary,
+    unit, unmap_pages, usize, variant_at, variant_of, wait, wake, wide, with_addr,
+    with_exposed_provenance
+from RattleLanguage.Target use has_intrinsic
+from RattleLanguage.Value use Value
+from RattleTypeCheck.Headers use Signature, a_constant, a_type
+from RattleTypeCheck.Kinds use are_arguments, checked_type, has_kind, is_witness, trait_of
+from RattleTypeCheck.OpenTerms use
+    Open, Site, Terms, array_of, holds_of, in_table, maybe_uninit_of, number, pairwise, same,
+    scalar, simd_of, term_at, variants_of
+from RattleTypeCheck.Scalars use
+    computes, goes_into, is_integer, is_pointer, on_target, type_of, with_bits
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub pointer : Open
+pointer = scalar non_null
+
+abbrev pub word : Open
+word = scalar usize
+
+abbrev pub signed_word : Open
+signed_word = scalar isize
+
+abbrev pub result_in : Mode → Option Value → Option Ty
+result_in any_nan value = bind (bind value type_of) with_bits
+result_in _ value = bind value type_of
+
+abbrev pub binary_has : BinaryOp → (operands : List Open) (result : Open) → Bool
+binary_has operator operands result =
+    computes operands result λ _. elim [
+      | [ a, b ] ↦ result_in (binary_mode operator) (binary_value operator a b)
+      | _ ↦ none
+    ]
+
+abbrev pub element_type : Open → Option Open
+element_type (array_of element _) = some element
+element_type (simd_of lane _) = some lane
+element_type _ = none
+
+mod _ (site : Site) where
+  abbrev pub fields_of : Open → (variant : ℕ) → Option (List Open)
+  fields_of (array_of element (number count)) zero = some (repeat count element)
+  fields_of (simd_of lane (number count)) zero = some (repeat count lane)
+  fields_of ty variant = bind (variants_of site ty) λ variants. get_elem? variants variant
+
+  abbrev pub field_type : (variant index : ℕ) → Open → Option Open
+  field_type zero index (array_of element (number count)) = only_if (ltb index count) element
+  field_type variant index ty = bind (fields_of ty variant) λ fields. get_elem? fields index
+
+  abbrev pub scalar_size : Open → ℕ
+  scalar_size (scalar ty) =
+      let target = site.declarations.target in
+      elim (scalar_layout target (on_target target ty)) [ some layout ↦ layout.size | none ↦ 0 ]
+  scalar_size _ = 0
+
+  abbrev pub instance : Signature → List Open → Option (Signature × List Open)
+  instance it arguments =
+      only_if (are_arguments site it.scope.generics it.scope.kinds arguments) (it, arguments)
+
+mod _ (site : Site) (terms : Terms) (local_type : Local → Option Open) where
+  abbrev pub operand_type : Operand → Option Open
+  operand_type (copy local) = local_type local
+  operand_type (constant ty bits) = bind (checked_type site terms ty) (elim [
+    | scalar own ↦
+        only_if (is_some (constant_value (on_target site.declarations.target own) bits))
+          (scalar own)
+    | maybe_uninit_of inner ↦ only_if (eqb bits 0) (maybe_uninit_of inner)
+    | _ ↦ none
+  ])
+
+  abbrev pub operand_has : Operand → Open → Bool
+  operand_has source wanted = holds_of (operand_type source) λ own. goes_into own wanted
+
+  abbrev pub place_type : Place → Option Open
+  place_type (deref source ty) = cond (operand_has source pointer) (checked_type site terms ty) none
+  place_type (field_of place variant index) =
+      bind (place_type place) (field_type site variant index)
+  place_type (element_of place index) =
+      cond (operand_has index word) (bind (place_type place) element_type) none
+  place_type (further place count) =
+      cond (any (operand_has count) [ word, signed_word ]) (place_type place) none
+  place_type (unaligned place) = place_type place
+
+  abbrev pub known_term : GenericArg → Option Open
+  known_term (known index) = term_at terms index
+  known_term _ = none
+
+  -- A term that passes the test, or a table. What a table holds is for a proof to say.
+  abbrev pub term_or_table : (Open → Bool) → GenericArg → Bool
+  term_or_table test (known index) = holds_of (term_at terms index) test
+  term_or_table _ (from_table source) = operand_has source pointer
+  term_or_table _ (table_part source _) = operand_has source pointer
+
+  abbrev pub is_any : Open → Bool
+  is_any it = holds_of (trait_of site it) (eqb site.declarations.any_trait)
+
+  -- A function's or a method's signature, with its generic arguments.
+  abbrev pub callee_of : FunctionRef → Option (Signature × List Open)
+  callee_of (function id arguments) = do
+    it ← site.headers.functions id
+    bind (traverse known_term arguments) (instance site it)
+  callee_of (method source id index arguments) = do
+    trait ← site.headers.traits id
+    it ← get_elem? trait.methods index
+    more ← traverse known_term arguments
+    let witness : Open = elim (known_term source) [ some own ↦ own | none ↦ in_table id ]
+    cond (term_or_table (is_witness site) source) (instance site it (witness ∷ more)) none
+  callee_of _ = none
+
+  abbrev pub atomic_type : Ty → Option Open
+  atomic_type ty = bind (checked_type site terms ty) λ it.
+      only_if
+        ((is_integer it || is_pointer it || same it (scalar bool))
+          && leb (scalar_size site it) site.declarations.target.max_atomic_size)
+        it
+
+  abbrev pub wide_has : WideOp → (given : List Open) (pair : Open) → Bool
+  wide_has op given pair =
+      let field = λ (index : ℕ) (ty : Open).
+        computes given ty
+          λ _ values. bind (bind (wide_values op values) λ both. get_elem? both index) type_of in
+      elim (variants_of site pair) [
+        | some [ [ first, second ] ] ↦ field 0 first && field 1 second
+        | _ ↦ false
+      ]
+
+  abbrev pub may_share_a_size : Open → Open → Bool
+  may_share_a_size (scalar a) (scalar b) =
+      eqb (scalar_size site (scalar a)) (scalar_size site (scalar b))
+  may_share_a_size _ _ = true
+
+  abbrev pub funnel_type : (given : List Open) → Option (List Open × Open)
+  funnel_type [ high, _, amount ] =
+      only_if (is_integer high && is_integer amount) ([ high, high, amount ], high)
+  funnel_type _ = none
+
+  -- The types of an intrinsic's operands and result.
+  abbrev pub intrinsic_type : Intrinsic → (given : List Open) → Option (List Open × Open)
+  intrinsic_type (wide op pair) given =
+      bind (checked_type site terms pair) λ it. only_if (wide_has op given it) (given, it)
+  intrinsic_type funnel_shl given = funnel_type given
+  intrinsic_type funnel_shr given = funnel_type given
+  intrinsic_type (Intrinsic.select ty) _ =
+      bind (checked_type site terms ty) λ it. some ([ scalar bool, it, it ], it)
+  intrinsic_type (Intrinsic.repeat ty) _ =
+      bind (checked_type site terms ty)
+        (elim [ array_of element count ↦ some ([ element ], array_of element count) | _ ↦ none ])
+  intrinsic_type (black_box ty) _ = bind (checked_type site terms ty) λ it. some ([ it ], it)
+  intrinsic_type (transmute from to) _ = bind (checked_type site terms from) λ old.
+      bind (checked_type site terms to) λ new. only_if (may_share_a_size old new) ([ old ], new)
+  intrinsic_type prefetch _ = some ([ pointer ], scalar unit)
+  intrinsic_type spin_loop _ = some ([], scalar unit)
+  intrinsic_type offset _ = some ([ pointer, signed_word ], pointer)
+  intrinsic_type distance _ = some ([ pointer, pointer ], signed_word)
+  intrinsic_type addr _ = some ([ pointer ], word)
+  intrinsic_type with_addr _ = some ([ pointer, word ], pointer)
+  intrinsic_type expose_provenance _ = some ([ pointer ], word)
+  intrinsic_type with_exposed_provenance _ = some ([ word ], pointer)
+  intrinsic_type map_pages _ = some ([ word ], pointer)
+  intrinsic_type unmap_pages _ = some ([ pointer, word ], scalar unit)
+  intrinsic_type remap_pages _ = some ([ pointer, word, word ], pointer)
+  intrinsic_type map_file _ = some ([ word, word, word ], pointer)
+  intrinsic_type advise_file _ = some ([ pointer, word, word ], scalar unit)
+  intrinsic_type (atomic_load _ ty) _ = bind (atomic_type ty) λ it. some ([ pointer ], it)
+  intrinsic_type (atomic_store _ ty) _ =
+      bind (atomic_type ty) λ it. some ([ pointer, it ], scalar unit)
+  intrinsic_type (swap _ ty) _ = bind (atomic_type ty) λ it. some ([ pointer, it ], it)
+  intrinsic_type (compare_exchange _ ty) _ =
+      bind (atomic_type ty) λ it. some ([ pointer, it, it ], it)
+  intrinsic_type (fetch operator _ ty) _ = bind (atomic_type ty) λ it.
+      let amount = cond (same it (scalar raw_pointer)) word it in
+      only_if (can_fetch operator && binary_has operator [ amount, amount ] amount)
+        ([ pointer, amount ], it)
+  intrinsic_type fence _ = some ([], scalar unit)
+  intrinsic_type spawn _ = some ([ pointer, pointer, scalar (int u64) ], scalar bool)
+  intrinsic_type wait [ _, _ ] = some ([ pointer, scalar (int u32) ], scalar unit)
+  intrinsic_type wait _ = some ([ pointer, scalar (int u32), scalar (int u64) ], scalar unit)
+  intrinsic_type wake [ _ ] = some ([ pointer ], scalar unit)
+  intrinsic_type wake _ = some ([ pointer, scalar (int u32) ], scalar unit)
+  intrinsic_type (system_call _) given =
+      only_if (all (λ it. is_integer it || is_pointer it) given) (given, scalar isize)
+
+  -- An operator's operands. The first has the type that the operator carries.
+  abbrev pub operator_inputs : Ty → (first : Operand) (rest : List Operand) → Option (List Open)
+  operator_inputs ty first rest =
+      cond (holds_of (checked_type site terms ty) (operand_has first))
+        (traverse operand_type (first ∷ rest)) none
+
+  mod _ (wanted : Open) where
+    abbrev pub gives : Open → Bool
+    gives own = goes_into own wanted
+
+    abbrev pub casts : Mode → (Ty → Value → Option Value) → (from to : Ty) → Operand → Bool
+    casts mode convert from to source =
+        holds_of (checked_type site terms to) gives
+        && holds_of (operator_inputs from source []) λ inputs.
+          computes inputs wanted λ ty. elim [ [ a ] ↦ result_in mode (convert ty a) | _ ↦ none ]
+
+    abbrev pub rvalue_has : Rvalue → Bool
+    rvalue_has (operand source) = operand_has source wanted
+    rvalue_has (unary operator ty source) = holds_of (operator_inputs ty source []) λ inputs.
+        computes inputs wanted
+          λ _. elim [ [ a ] ↦ result_in (unary_mode operator) (unary_value operator a) | _ ↦ none ]
+    rvalue_has (binary operator ty left right) =
+        holds_of (operator_inputs ty left [ right ]) λ inputs. binary_has operator inputs wanted
+    rvalue_has (mul_add mode ty left right addend) =
+        holds_of (operator_inputs ty left [ right, addend ]) λ inputs.
+          computes inputs wanted
+            λ _. elim [ [ a, b, c ] ↦ result_in mode (mul_add_value mode a b c) | _ ↦ none ]
+    rvalue_has (cast from to source) = casts strict cast_value from to source
+    rvalue_has (truncating_cast from to source) = casts strict truncated_value from to source
+    rvalue_has (saturating_cast from to source) = casts strict saturated_value from to source
+    rvalue_has (bit_cast from to source) = casts strict reinterpreted_value from to source
+    rvalue_has (rounding_cast mode from to source) = casts mode (rounded_value mode) from to source
+    rvalue_has (choose_bits format source) =
+        operand_has source (scalar (maybe_nan format)) && gives (scalar (float format))
+    rvalue_has (construct ty variant sources) =
+        holds_of (checked_type site terms ty)
+          λ own. gives own && holds_of (fields_of site own variant) (pairwise operand_has sources)
+    rvalue_has (extract source variant index) =
+        holds_of (bind (operand_type source) (field_type site variant index)) gives
+    rvalue_has (variant_of source) =
+        is_some (bind (operand_type source) (variants_of site)) && gives (scalar (int u32))
+    rvalue_has (load place) = holds_of (place_type place) gives
+    rvalue_has (address_of place) = is_some (place_type place) && gives pointer
+    rvalue_has (variant_at place) =
+        is_some (bind (place_type place) (variants_of site)) && gives (scalar (int u32))
+    rvalue_has (size_of ty) = is_some (checked_type site terms ty) && gives word
+    rvalue_has (align_of ty) = is_some (checked_type site terms ty) && gives word
+    rvalue_has (size_from source) =
+        term_or_table (λ it. has_kind site [] it a_type) source && gives word
+    rvalue_has (align_from source) =
+        term_or_table (λ it. has_kind site [] it a_type) source && gives word
+    rvalue_has (const_value index) =
+        holds_of (term_at terms index) (λ it. has_kind site [] it a_constant) && gives word
+    rvalue_has (is_same left right) =
+        all (term_or_table is_any) [ left, right ] && gives (scalar bool)
+    rvalue_has (function_pointer target) = is_some (callee_of target) && gives pointer
+    rvalue_has (c_function_pointer id) = is_some (callee_of (function id [])) && gives pointer
+    rvalue_has (table_pointer index) =
+        holds_of (term_at terms index) (is_witness site) && gives pointer
+    rvalue_has (static_pointer id) = site.headers.is_static id && gives pointer
+    rvalue_has (thread_local_pointer id) =
+        site.declarations.target.has_thread_locals
+        && is_some (site.declarations.thread_locals id)
+        && gives pointer
+    rvalue_has (intrinsic name sources) =
+        has_intrinsic site.declarations.target name
+        && holds_of (traverse operand_type sources) λ given.
+          holds_of (intrinsic_type name given) λ it. pairwise goes_into given it.0 && gives it.1

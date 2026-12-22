@@ -1,0 +1,257 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two additions to the toy's calling convention: a thread pointer, and a result in memory.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleDenotation.Operations use
+    Call, Invocation, Op, find_thread_local, for_frame, on_world, reserve
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use CallSite, Implements, IsEntry, IsExit
+from RattleFunction.Operations use finds_thread_local, number, resumed
+from RattleFunction.Processor use Processor, Setting, function, program_in
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Proofs.Frame use InFrame, Start, frame_at_exit, frame_at_start, no_slots
+from RattleFunction.Simulation use
+    Reaches, State, Synchronizes, after_instruction, after_step, arrives, by_finding,
+    by_instruction, by_step, plain_rights, synchronizes
+from RattleFunctionTests.Goes use HasTree, IsPlacedAt
+from RattleFunctionTests.Slots use frame_after_spill
+from RattleFunctionTests.Toy use
+    PointsToCode, constant, digit, execute, get, move, r0, r2, reference, restored, return, sp, toy,
+    write_memory, write_word
+from RattleFunctionTests.Trees use private_is_writable
+from RattleInstances.Program use enter
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use FunctionId, u8
+from RattleLanguage.Value use Callee, Pointer, Provenance, Value, ptr
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use has_address
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The third register has the address of the first thread local.
+abbrev with_thread_pointer : Processor
+with_thread_pointer = record (toy [ move r0 r2, return ]) {
+  Passes = λ setting _ _ _ _ _ cpu. (setting.thread_pointer + 0) % 2 ^ 64 ≡ get r2 cpu;
+}
+
+-- The result is one byte, which the caller lends at the stack pointer.
+abbrev with_lent_result : Processor
+with_lent_result = record (toy [ constant r0 7, write_memory 1 sp r0, return ]) {
+  Passes = λ _ _ _ is_free _ _ cpu. (i : ℕ) → i < 1 → is_free (get sp cpu + i) ≡ true;
+  Returns = λ _ _ _ _ start result cpu.
+      (word : ℕ) × (restored start.registers.saved word ≡ cpu.registers)
+      × (number u8 (cpu.bytes (get sp start + 0)) ≡ result);
+  is_lent = λ _ _ _ start. in_range (range (get sp start) 1);
+}
+
+mod _ (processor : Processor) (setting : Setting) (top : Node (Op ⊕ Call) Value Computation) where
+  abbrev RunsToExit :
+      CallSite → (start : State processor) (registers : processor.Registers) → Type 0
+  RunsToExit site start registers =
+      Reaches processor setting (IsExit processor setting site start) (record start {
+        thread = at_node top site.callers;
+        steps = suc start.steps;
+        cpu.registers = registers;
+      })
+
+  -- A function with no loop or call.
+  straight_line :
+      IsPlacedAt setting 0 0
+      → HasTree setting 0 (λ _. node top)
+      → ((site : CallSite) (start : State processor)
+          → IsEntry processor setting site start
+          → 0 ≡ processor.program_counter start.cpu.registers
+          → RunsToExit site start start.cpu.registers)
+      → Implements processor setting 0
+  straight_line is_placed has_tree proof site start same_id is_entry =
+      let with_id : FunctionId → Callee = λ id. record site.callee { id = id } in
+      let first : Node (Op ⊕ Call) Value Computation = op (inl (reserve for_frame)) λ _. node top in
+      let same_thread : start.thread ≡ at_node first site.callers =
+        is_entry.has_entered
+        ∙ ap (λ own. at_node own site.callers)
+            (ap root (
+                ap
+                  (λ id.
+                    enter (program_in setting)
+                      (Invocation.call (with_id id) site.arguments site.result_type))
+                  same_id
+                ∙ has_tree site.callee.generic_args site.arguments site.result_type)
+              ∙ root-node first) in
+      let same_pc = some-injective 0 (processor.program_counter start.cpu.registers) (
+        sym (
+          ap (λ id. setting.image.entry (function (with_id id) site.result_type site.way)) same_id
+          ∙ is_placed site.callee.generic_args site.result_type site.way)
+        ∙ is_entry.is_call.is_at) in
+      record {
+        Invariant = Reaches processor setting (IsExit processor setting site start);
+        at_start =
+            subst⁻¹
+              (λ thread.
+                Reaches processor setting (IsExit processor setting site start)
+                  (record start { thread = thread }))
+              same_thread
+              (by_step
+                (subst
+                  (λ own.
+                    ThreadStep (program_in setting) (at_node first site.callers)
+                      (at_node own site.callers))
+                  (root-node top) (reserves for_frame (λ _. node top) site.callers))
+                (proof site start is_entry same_pc));
+        is_kept =
+            λ _ reaches. reaches_then 0 0 (λ _ _ _ exits. arrives (inl exits)) reaches omega omega;
+      }
+
+local_step :
+    {setting : Setting} {Goal : State with_thread_pointer → Type 0}
+    {now : State with_thread_pointer}
+    → with_thread_pointer.MayRun setting.image
+        (plain_rights with_thread_pointer setting now)
+        now.cpu
+    → Reaches with_thread_pointer setting Goal
+        (after_instruction with_thread_pointer setting now (execute [ move r0 r2, return ] now.cpu))
+    → Reaches with_thread_pointer setting Goal now
+local_step {setting} {Goal} {now} may_run rest = by_instruction may_run λ _ same.
+    subst
+      (λ cpu.
+        Reaches with_thread_pointer setting Goal
+          (after_instruction with_thread_pointer setting now cpu))
+      same rest
+
+lent_step :
+    {setting : Setting} {Goal : State with_lent_result → Type 0} {now : State with_lent_result}
+    → with_lent_result.MayRun setting.image (plain_rights with_lent_result setting now) now.cpu
+    → Reaches with_lent_result setting Goal (
+        after_instruction with_lent_result setting now
+          (execute [ constant r0 7, write_memory 1 sp r0, return ] now.cpu))
+    → Reaches with_lent_result setting Goal now
+lent_step {setting} {Goal} {now} may_run rest = by_instruction may_run λ _ same.
+    subst
+      (λ cpu.
+        Reaches with_lent_result setting Goal (after_instruction with_lent_result setting now cpu))
+      same rest
+
+abbrev first_local : Node (Op ⊕ Call) Value Computation
+first_local = op (inl (on_world (find_thread_local 0 8 8))) λ pointer. pure (ptr pointer)
+
+mod _ {setting : Setting} (is_placed : IsPlacedAt setting 0 0) where
+  returns_local :
+      (site : CallSite) (start : State with_thread_pointer) {later : State with_thread_pointer}
+      (provenance : Provenance)
+      → (setting.thread_pointer + 0) % 2 ^ 64 ≡ get r2 start.cpu
+      → Synchronizes with_thread_pointer setting
+          (record start {
+            thread = at_node first_local site.callers;
+            steps = suc start.steps;
+            cpu.registers.now.pc = 0;
+          })
+          later
+      → IsPublic (PointsToCode setting.image) later.memory provenance
+      → Reaches with_thread_pointer setting (IsExit with_thread_pointer setting site start) (
+          after_step with_thread_pointer setting later
+            (resumed
+              (pure (ptr (record {
+                address = (setting.thread_pointer + 0) % 2 ^ 64;
+                provenance = provenance;
+              })))
+              site.callers)
+            later.memory)
+  returns_local site start provenance has_address (synchronizes becomes _ agree _) is_public =
+      let found : Pointer = record {
+        address = (setting.thread_pointer + 0) % 2 ^ 64;
+        provenance = provenance;
+      } in
+      local_step tt (
+        local_step tt (
+          arrives (record {
+            result = ptr found;
+            is_returning = ap (λ own. at_node own site.callers) (root-node (ret (ptr found)));
+            is_return = record {
+              in_sync = agree;
+              returns = (found.address, reference found (refl, is_public),
+                  ap (restored start.cpu.registers.saved) has_address);
+              memory = record {
+                same_addresses = becomes.same_addresses;
+                same_stack_blocks = becomes.same_stack_blocks;
+                same_private_bytes = λ address _. becomes.same_private_bytes address refl;
+              };
+              tables = no_updates;
+            };
+            same_frames = refl;
+          })))
+
+  pub a_thread_local :
+      HasTree setting 0 (λ _. node first_local)
+      → setting.image.thread_local_offset 0 8 8 ≡ some 0
+      → Implements with_thread_pointer setting 0
+  a_thread_local has_tree has_offset =
+      straight_line with_thread_pointer setting first_local is_placed has_tree
+        λ site start is_entry same_pc.
+          subst
+            (λ pc.
+              RunsToExit with_thread_pointer setting first_local site start
+                (record start.cpu.registers { now.pc = pc }))
+            same_pc
+            (by_finding (finds_thread_local has_offset) is_entry.is_call.in_sync
+              λ _ provenance. returns_local site start provenance is_entry.is_call.passes)
+
+  pub a_lent_result :
+      HasTree setting 0 (λ _. pure (number u8 7)) → Implements with_lent_result setting 0
+  a_lent_result has_tree =
+      straight_line with_lent_result setting (ret (number u8 7)) is_placed has_tree
+        λ site start is_entry same_pc.
+          let place = get sp start.cpu in
+          let bytes = write_word start.cpu.bytes place 1 7 in
+          let is_lent : (i : ℕ) → i < 1 → in_range (range place 1) (place + i) ≡ true =
+            λ _ less. grind_qf only less in
+          let is_free = λ (i : ℕ) (less : i < 1). is_entry.is_call.passes i less in
+          let found : Start setting = record {
+            top = place;
+            is_lent = in_range (range place 1);
+            memory = start.memory;
+            bytes = start.cpu.bytes;
+            stack_is_free = is_entry.is_call.stack_is_free;
+          } in
+          let at_first : InFrame found (PointsToCode setting.image) no_slots start.memory
+              start.cpu.bytes =
+            frame_at_start is_entry.is_call.in_sync in
+          let kept =
+            frame_after_spill at_first (place + 0) bytes (inr (is_lent 0 omega)) (is_free 0 omega)
+              λ other differs.
+                let outside : in_range (range place 1) other ≡ false = grind_qf only differs in
+                ap (λ test. cond test (digit 7 (other - place)) (start.cpu.bytes other)) outside in
+          let offset : place + 0 - place ≡ 0 = omega in
+          subst
+            (λ pc.
+              RunsToExit with_lent_result setting (ret (number u8 7)) site start
+                (record start.cpu.registers { now.pc = pc }))
+            same_pc
+            (lent_step tt (
+              lent_step
+                (λ i less.
+                  private_is_writable setting start.memory start.touched (place + i)
+                    (is_free i less))
+                (lent_step tt (
+                  arrives (record {
+                    result = number u8 7;
+                    is_returning = refl;
+                    is_return = record {
+                      in_sync = kept.agree;
+                      returns = (7, refl,
+                          λ i. number u8 (
+                            cond (is_lent 0 omega i) (digit 7 (offset i))
+                              (start.cpu.bytes (place + 0))));
+                      memory = frame_at_exit kept λ _. refl;
+                      tables = no_updates;
+                    };
+                    same_frames = refl;
+                  })))))

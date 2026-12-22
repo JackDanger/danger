@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copy in pieces: what the bytes are when part of the range has moved.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from native.Decide use dec_lt
+from native.Nat use add-zero, div-div-eq-div-mul, mul_comm, pow-suc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- the byte that a load reads at place k of its number
+pub load_digit :
+    (m : Bytes) → AreBytes m → (n a k : ℕ) → k < n → load_bytes m n a / 256 ^ k % 256 ≡ m (a + k)
+unfolding load_bytes
+load_digit m bytes zero a k l = absurd omega
+load_digit m bytes (suc n) a zero l = let first = bytes a in rw (add-zero a) omega
+load_digit m bytes (suc n) a (suc k) l =
+    let rest = load_bytes m n (suc a) in
+    let first = bytes a in
+    let down : (m a + 256 * rest) / 256 ≡ rest = omega in
+    let sum : a + suc k ≡ suc a + k = omega in
+    ap (λ (x : ℕ). (m a + 256 * rest) / x % 256) (pow-suc 256 k ∙ mul_comm (256 ^ k) 256)
+    ∙ ap (λ (x : ℕ). x % 256) (sym (div-div-eq-div-mul (m a + 256 * rest) 256 (256 ^ k)))
+    ∙ ap (λ (x : ℕ). x / 256 ^ k % 256) down
+    ∙ load_digit m bytes n (suc a) k omega
+    ∙ ap m (sym sum)
+
+-- the range from lo up to hi has moved, of the copy from `from` to `to`, and the rest is as it was
+pub record Partly (at b : Bytes) (to from lo hi : ℕ) : Type 0 where
+  pub moved : (x : ℕ) → to + lo ≤ x → x < to + hi → b x ≡ at (from + (x - to))
+  pub others : (x : ℕ) → (x < to + lo) ⊎ (to + hi ≤ x) → b x ≡ at x
+
+mod _ (at b : Bytes) (to from lo hi p s : ℕ) (bytes : AreBytes b)
+    (h : Partly at b to from lo hi) where
+  abbrev after : Bytes
+  after = store_bytes b s (to + p) (load_bytes b s (from + p))
+
+  -- a byte of the piece, whose source has not moved
+  piece_byte :
+      ((k : ℕ) → k < s → (from + p + k < to + lo) ⊎ (to + hi ≤ from + p + k))
+      → (x : ℕ) → to + p ≤ x
+      → x < to + p + s
+      → after x ≡ at (from + (x - to))
+  piece_byte unread x low high =
+      let k = x - (to + p) in
+      let place : to + p + k ≡ x = omega in
+      let source : from + p + k ≡ from + (x - to) = omega in
+      ap after (sym place)
+      ∙ store_bytes_inside b s (to + p) _ k omega
+      ∙ load_digit b bytes s (from + p) k omega
+      ∙ h.others _ (unread k omega)
+      ∙ ap at source
+
+  -- the piece lies just above what has moved
+  pub move_up :
+      p ≡ hi
+      → lo ≤ hi
+      → ((k : ℕ) → k < s → (from + p + k < to + lo) ⊎ (to + hi ≤ from + p + k))
+      → Partly at after to from lo (hi + s)
+  move_up is ordered unread = record {
+    moved = λ x low high. elim (dec_lt x (to + p)) [
+      | yes below ↦ store_bytes_outside b s (to + p) _ x (inl below) ∙ h.moved x low omega
+      | no above ↦ piece_byte unread x omega omega
+    ];
+    others = λ x out. elim out [
+      | inl below ↦ store_bytes_outside b s (to + p) _ x (inl omega) ∙ h.others x (inl below)
+      | inr above ↦ store_bytes_outside b s (to + p) _ x (inr omega) ∙ h.others x (inr omega)
+    ];
+  }
+
+  -- the piece lies just below what has moved
+  pub move_down :
+      p + s ≡ lo
+      → lo ≤ hi
+      → ((k : ℕ) → k < s → (from + p + k < to + lo) ⊎ (to + hi ≤ from + p + k))
+      → Partly at after to from p hi
+  move_down is ordered unread = record {
+    moved = λ x low high. elim (dec_lt x (to + lo)) [
+      | yes below ↦ piece_byte unread x low omega
+      | no above ↦ store_bytes_outside b s (to + p) _ x (inr omega) ∙ h.moved x omega high
+    ];
+    others = λ x out. elim out [
+      | inl below ↦ store_bytes_outside b s (to + p) _ x (inl below) ∙ h.others x (inl omega)
+      | inr above ↦ store_bytes_outside b s (to + p) _ x (inr omega) ∙ h.others x (inr above)
+    ];
+  }
+
+-- the piece lies just above what has moved, and takes what was read before anything moved
+pub put_up : (at b : Bytes) (to from hi s : ℕ)
+    → AreBytes at
+    → Partly at b to from 0 hi
+    → Partly at (store_bytes b s (to + hi) (load_bytes at s (from + hi))) to from 0 (hi + s)
+put_up at b to from hi s bytes h = record {
+  moved = λ x low high. elim (dec_lt x (to + hi)) [
+    | yes below ↦ store_bytes_outside b s (to + hi) _ x (inl below) ∙ h.moved x low below
+    | no above ↦
+        let k = x - (to + hi) in
+        let place : to + hi + k ≡ x = omega in
+        let source : from + hi + k ≡ from + (x - to) = omega in
+        ap (store_bytes b s (to + hi) (load_bytes at s (from + hi))) (sym place)
+        ∙ store_bytes_inside b s (to + hi) _ k omega
+        ∙ load_digit at bytes s (from + hi) k omega
+        ∙ ap at source
+  ];
+  others = λ x out. elim out [
+    | inl below ↦ store_bytes_outside b s (to + hi) _ x (inl omega) ∙ h.others x (inl below)
+    | inr above ↦ store_bytes_outside b s (to + hi) _ x (inr omega) ∙ h.others x (inr omega)
+  ];
+}
+
+-- nothing has moved
+pub at_rest : (at : Bytes) (to from lo : ℕ) → Partly at at to from lo lo
+at_rest at to from lo = record { moved = λ x low high. absurd omega; others = λ x out. refl }
+
+-- all of it has moved
+pub all_moved : (at b : Bytes) (to from n : ℕ)
+    → AreBytes at
+    → Partly at b to from 0 n
+    → b ≡ store_bytes at n to (load_bytes at n from)
+all_moved at b to from n bytes h = fun_ext λ x. elim (dec_lt x to) [
+  | yes below ↦ h.others x (inl omega) ∙ sym (store_bytes_outside at n to _ x (inl below))
+  | no above ↦ elim (dec_lt x (to + n)) [
+    | yes inside ↦
+        let k = x - to in
+        let place : to + k ≡ x = omega in
+        h.moved x omega inside
+        ∙ sym (
+            ap (store_bytes at n to (load_bytes at n from)) (sym place)
+            ∙ store_bytes_inside at n to _ k omega
+            ∙ load_digit at bytes n from k omega)
+    | no outside ↦ h.others x (inr omega) ∙ sym (store_bytes_outside at n to _ x (inr omega))
+  ]
+]

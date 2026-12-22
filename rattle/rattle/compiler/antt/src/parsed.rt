@@ -1,0 +1,163 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A term's outer forms, by antt's parser. Layout, comments, parentheses, level arguments and the names
+//! of binders leave no trace.
+
+ghost { from Rattle.antt.specs.Formats.ParsedNode use format as format_of_Node };
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+use crate::facade;
+use base::Name;
+use encoding::{DecodeError, Decoder, Encode, Encoder};
+
+/// How a part is stored. The facade says what the fields are.
+#[derive(Clone, Drop)]
+pub struct Node {
+    kind: u32,
+    name: Name,
+    first: u32,
+    count: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    nodes: &'a [Node],
+    number: u32,
+}
+
+#[derive(Drop)]
+pub enum Form<'a> {
+    /// A name that the term doesn't bind, and its arguments, if it has any.
+    Applied(&'a str, Vec<Part<'a>>),
+    /// With the number of binders outside its own.
+    Variable(u32),
+    /// These two have one binder each, and the part is under it.
+    Lambda(Part<'a>),
+    Pi(Part<'a>),
+    Product(Part<'a>, Part<'a>),
+    /// What is matched, and each case's pattern and body.
+    Cases(Part<'a>, Vec<(Part<'a>, Part<'a>)>),
+    /// This includes whatever has another operator, and a text that doesn't parse.
+    Other,
+}
+
+pub fn parse(text: &str) -> Vec<Node>
+    total_if { bounds-end }
+    panics_only_if { AnttMayPanic }
+{
+    let (found, mut nodes) = (facade::parsed(text), Vec::new());
+    for part in 0..facade::part_count(&found) {
+        nodes.push(Node {
+            kind: facade::part_kind(&found, part),
+            name: Name::new(facade::part_name(&found, part)),
+            first: facade::first_child(&found, part),
+            count: facade::child_count(&found, part),
+        });
+    }
+    nodes
+}
+
+impl<'a> Part<'a> {
+    /// It takes what `parse` gave.
+    pub fn whole(nodes: &'a [Node]) -> Self {
+        Part { nodes, number: 0 }
+    }
+
+    pub fn form(self) -> Form<'a> {
+        let Some(node) = self.nodes.get(self.number as usize) else {
+            return Form::Other;
+        };
+        match node.kind {
+            1 => Form::Applied(node.name.as_str(), self.arguments(node)),
+            2 => Form::Variable(node.first),
+            3 => Form::Lambda(self.child(node, 0)),
+            4 => Form::Pi(self.child(node, 0)),
+            5 => Form::Product(self.child(node, 0), self.child(node, 1)),
+            6 => Form::Cases(self.child(node, 0), self.cases(node)),
+            _ => Form::Other,
+        }
+    }
+
+    /// The name that it applies, and to how many arguments.
+    pub fn head(self) -> Option<(&'a str, usize)> {
+        match self.form() {
+            Form::Applied(name, arguments) => Some((name, arguments.len())),
+            _ => None,
+        }
+    }
+
+    pub fn is_name(self, name: &str) -> bool {
+        matches!(self.head(), Some((head, 0)) if head == name)
+    }
+
+    /// Its first argument, if it applies this name.
+    pub fn argument_of(self, name: &str) -> Option<Self> {
+        let Form::Applied(head, arguments) = self.form() else {
+            return None;
+        };
+        if head != name {
+            return None;
+        }
+        Some(*arguments.first()?)
+    }
+
+    /// What is under any λs, and the number of their binders.
+    #[partial]
+    #[never_panics]
+    pub fn body(self) -> (Self, usize) {
+        let (mut body, mut count) = (self, 0usize);
+        while let Form::Lambda(inner) = body.form() {
+            body = inner;
+            count = count.saturating_add(1);
+        }
+        (body, count)
+    }
+
+    fn child(self, node: &Node, index: u32) -> Self {
+        Part {
+            nodes: self.nodes,
+            number: node.first.saturating_add(index),
+        }
+    }
+
+    fn arguments(self, node: &Node) -> Vec<Part<'a>> {
+        let mut all = Vec::new();
+        for index in 0..node.count {
+            all.push(self.child(node, index));
+        }
+        all
+    }
+
+    fn cases(self, node: &Node) -> Vec<(Part<'a>, Part<'a>)> {
+        let mut all = Vec::new();
+        for index in 0..node.count {
+            if index % 2 == 1 {
+                let body = self.child(node, index.saturating_add(1));
+                all.push((self.child(node, index), body));
+            }
+        }
+        all
+    }
+}
+
+impl Encode for Node {
+    ghost format = { format_of_Node };
+
+    fn encode(&self, out: &mut Encoder) {
+        self.kind.encode(out);
+        self.name.encode(out);
+        self.first.encode(out);
+        self.count.encode(out);
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Node {
+            kind: u32::decode(input)?,
+            name: Name::decode(input)?,
+            first: u32::decode(input)?,
+            count: u32::decode(input)?,
+        })
+    }
+}

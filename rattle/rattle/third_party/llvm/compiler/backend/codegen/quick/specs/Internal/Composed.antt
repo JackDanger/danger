@@ -1,0 +1,411 @@
+-- ===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- The programs of `src/scalars/composed.rt`, and what running one gives.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Adding use Has, IsBits
+from Rattle.flat.specs.Internal.Fine use IsSide, IsWide
+from Rattle.flat.specs.Internal.Scalars use
+    Fact, Reaches, combined, shifted, type_for, widened, word_is
+from Rattle.flat.specs.Internal.Types use is_float, is_signed as has_sign
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Form as Form, data-Type as Data-Type,
+    scalars-composed-At as At, scalars-composed-Number as Number, scalars-composed-Step as Step
+from Rattle.flat_ir.specs.Operators use is_wide, is_width, width_of
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.types use BinOp, UnOp
+from Rattle.mir.specs.Meaning use binary_op_of
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, operator-Mode as Mode
+from Rattle.x64_refinement.specs.Internal.Frame use an_int
+from Rattle.x64_refinement.specs.Internal.Value.Words use IsWordSized
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Operators use as_integer, int_binary, is_shift, wrap
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Syntax use IntTy, i64, u64, u8
+from RattleLanguage.Value use Value, fits, is_signed, max_value, min_value, unsigned_of, width
+from RattleLemmas.Widths use w64
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, Option as Maybe, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## The programs
+
+abbrev pub least_of_two : List Step
+least_of_two = [ Step.Apply (BinaryOp.Min Mode.Strict) At.Own 0 1 ]
+
+abbrev pub greatest_of_two : List Step
+greatest_of_two = [ Step.Apply (BinaryOp.Max Mode.Strict) At.Own 0 1 ]
+
+abbrev pub not_both : List Step
+not_both = [ Step.Apply BinaryOp.BitAnd At.Own 0 1, Step.Constant Number.Ones,
+    Step.Apply (BinaryOp.Sub Mode.Strict) At.Own 3 2 ]
+
+abbrev pub unsigned_sum : List Step
+unsigned_sum = [ Step.Constant Number.Largest, Step.Apply (BinaryOp.Sub Mode.Strict) At.Own 2 0,
+    Step.Apply (BinaryOp.Min Mode.Strict) At.Own 1 3,
+    Step.Apply (BinaryOp.Add Mode.Strict) At.Own 0 4 ]
+
+abbrev pub unsigned_difference : List Step
+unsigned_difference = [ Step.Apply (BinaryOp.Min Mode.Strict) At.Own 0 1,
+    Step.Apply (BinaryOp.Sub Mode.Strict) At.Own 0 2 ]
+
+-- What follows the wrapped result, and two numbers that are both negative if it overflowed.
+abbrev pub or_limit : List Step
+or_limit = [ Step.Apply BinaryOp.BitAnd At.Own 3 4, Step.Constant Number.LastBit,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 5 6,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 0 6, Step.Constant Number.Largest,
+    Step.Apply BinaryOp.BitXor At.Own 8 9, Step.Apply BinaryOp.BitXor At.Own 2 10,
+    Step.Apply BinaryOp.BitAnd At.Own 11 7, Step.Apply BinaryOp.BitXor At.Own 2 12 ]
+
+abbrev pub signed_sum : List Step
+signed_sum =
+    Step.Apply (BinaryOp.Add Mode.Wrapping) At.Own 0 1
+    ∷ Step.Apply BinaryOp.BitXor At.Own 2 0
+    ∷ Step.Apply BinaryOp.BitXor At.Own 2 1
+    ∷ or_limit
+
+abbrev pub signed_difference : List Step
+signed_difference =
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 0 1
+    ∷ Step.Apply BinaryOp.BitXor At.Own 0 1
+    ∷ Step.Apply BinaryOp.BitXor At.Own 0 2
+    ∷ or_limit
+
+abbrev pub narrow_sum : List Step
+narrow_sum = [ Step.Apply (BinaryOp.Add Mode.Strict) At.Wide 0 1, Step.Constant Number.Least,
+    Step.Apply (BinaryOp.Max Mode.Strict) At.Wide 2 3, Step.Constant Number.Largest,
+    Step.Apply (BinaryOp.Min Mode.Strict) At.Wide 4 5 ]
+
+abbrev pub narrow_difference : List Step
+narrow_difference = [ Step.Apply (BinaryOp.Sub Mode.Strict) At.Wide 0 1, Step.Constant Number.Least,
+    Step.Apply (BinaryOp.Max Mode.Strict) At.Wide 2 3, Step.Constant Number.Largest,
+    Step.Apply (BinaryOp.Min Mode.Strict) At.Wide 4 5 ]
+
+abbrev pub narrow_product : List Step
+narrow_product = [ Step.Apply (BinaryOp.Mul Mode.Strict) At.Wide 0 1, Step.Constant Number.Least,
+    Step.Apply (BinaryOp.Max Mode.Strict) At.Wide 2 3, Step.Constant Number.Largest,
+    Step.Apply (BinaryOp.Min Mode.Strict) At.Wide 4 5 ]
+
+abbrev pub unsigned_product : List Step
+unsigned_product = [ Step.High 0 1, Step.Apply (BinaryOp.Mul Mode.Wrapping) At.Own 0 1,
+    Step.Constant Number.Zero, Step.Apply BinaryOp.Gt At.Own 2 4,
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 4 5, Step.Apply BinaryOp.BitOr At.Own 3 6 ]
+
+abbrev pub signed_product : List Step
+signed_product = [ Step.High 0 1, Step.Wrap At.Own 2, Step.Constant Number.LastBit,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 0 4, Step.Apply BinaryOp.BitAnd At.Own 1 5,
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 3 6,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 1 4, Step.Apply BinaryOp.BitAnd At.Own 0 8,
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 7 9,
+    Step.Apply (BinaryOp.Mul Mode.Wrapping) At.Own 0 1,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 11 4, Step.Apply BinaryOp.Ne At.Own 10 12,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 10 4, Step.Constant Number.Largest,
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 15 14,
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 16 11,
+    Step.Apply (BinaryOp.Mul Mode.Wrapping) At.Own 17 13,
+    Step.Apply (BinaryOp.Add Mode.Wrapping) At.Own 11 18 ]
+
+abbrev pub wrapping_left : List Step
+wrapping_left = [ Step.Wrap At.Byte 1, Step.Constant Number.LastBit,
+    Step.Apply BinaryOp.BitAnd At.Byte 2 3, Step.Apply (BinaryOp.Shl Mode.Strict) At.Own 0 4 ]
+
+abbrev pub wrapping_right : List Step
+wrapping_right = [ Step.Wrap At.Byte 1, Step.Constant Number.LastBit,
+    Step.Apply BinaryOp.BitAnd At.Byte 2 3, Step.Apply (BinaryOp.Shr Mode.Strict) At.Own 0 4 ]
+
+abbrev pub round_to_left : List Step
+round_to_left = [ Step.Wrap At.Bits 0, Step.Wrap At.Byte 1, Step.Constant Number.LastBit,
+    Step.Apply BinaryOp.BitAnd At.Byte 3 4, Step.Apply (BinaryOp.Sub Mode.Strict) At.Byte 4 5,
+    Step.Apply (BinaryOp.Shl Mode.Strict) At.Bits 2 5, Step.Constant Number.One,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Bits 2 8,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Bits 9 6, Step.Apply BinaryOp.BitOr At.Bits 10 7,
+    Step.Wrap At.Own 11 ]
+
+abbrev pub round_to_right : List Step
+round_to_right = [ Step.Wrap At.Bits 0, Step.Wrap At.Byte 1, Step.Constant Number.LastBit,
+    Step.Apply BinaryOp.BitAnd At.Byte 3 4, Step.Apply (BinaryOp.Sub Mode.Strict) At.Byte 4 5,
+    Step.Apply (BinaryOp.Shr Mode.Strict) At.Bits 2 5, Step.Constant Number.One,
+    Step.Apply (BinaryOp.Shl Mode.Strict) At.Bits 2 8,
+    Step.Apply (BinaryOp.Shl Mode.Strict) At.Bits 9 6, Step.Apply BinaryOp.BitOr At.Bits 7 10,
+    Step.Wrap At.Own 11 ]
+
+abbrev pub wrapping_size : List Step
+wrapping_size = [ Step.Constant Number.Zero, Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Own 2 0,
+    Step.Apply (BinaryOp.Max Mode.Strict) At.Own 0 3 ]
+
+abbrev pub saturating_size : List Step
+saturating_size = [ Step.Constant Number.Zero, Step.Constant Number.Largest,
+    Step.Apply (BinaryOp.Sub Mode.Strict) At.Own 2 3,
+    Step.Apply (BinaryOp.Max Mode.Strict) At.Own 0 4,
+    Step.Apply (BinaryOp.Sub Mode.Strict) At.Own 2 5,
+    Step.Apply (BinaryOp.Max Mode.Strict) At.Own 5 6 ]
+
+abbrev pub in_order : List Step
+in_order = [ Step.Apply BinaryOp.Gt At.Own 0 1, Step.Apply BinaryOp.Lt At.Own 0 1,
+    Step.Apply (BinaryOp.Sub Mode.Wrapping) At.Wide 2 3 ]
+
+abbrev pub bytes_turned : List Step
+bytes_turned = [ Step.Turn 0, Step.Wrap At.Own 2 ]
+
+abbrev pub bits_turned : List Step
+bits_turned =
+    [ Step.Exchange 1 0, Step.Exchange 2 2, Step.Exchange 4 3, Step.Turn 4, Step.Wrap At.Own 5 ]
+
+abbrev pub for_either : BinaryOp → Maybe (List Step)
+for_either (BinaryOp.Min Mode.Strict) = Some least_of_two
+for_either (BinaryOp.Max Mode.Strict) = Some greatest_of_two
+for_either BinaryOp.BitNand = Some not_both
+for_either (BinaryOp.Shl Mode.Wrapping) = Some wrapping_left
+for_either (BinaryOp.Shr Mode.Wrapping) = Some wrapping_right
+for_either BinaryOp.RotateLeft = Some round_to_left
+for_either BinaryOp.RotateRight = Some round_to_right
+for_either _ = None
+
+abbrev pub for_signed : BinaryOp → (is_narrow : Bool) → Maybe (List Step)
+for_signed (BinaryOp.Add Mode.Saturating) is_narrow = Some (cond is_narrow narrow_sum signed_sum)
+for_signed (BinaryOp.Sub Mode.Saturating) is_narrow =
+    Some (cond is_narrow narrow_difference signed_difference)
+for_signed (BinaryOp.Mul Mode.Saturating) is_narrow =
+    Some (cond is_narrow narrow_product signed_product)
+for_signed operator _ = for_either operator
+
+abbrev pub for_unsigned : BinaryOp → (is_narrow : Bool) → Maybe (List Step)
+for_unsigned (BinaryOp.Add Mode.Saturating) _ = Some unsigned_sum
+for_unsigned (BinaryOp.Sub Mode.Saturating) _ = Some unsigned_difference
+for_unsigned (BinaryOp.Mul Mode.Saturating) is_narrow =
+    Some (cond is_narrow narrow_product unsigned_product)
+for_unsigned operator _ = for_either operator
+
+abbrev pub program_for : BinaryOp → Data-Type → Maybe (List Step)
+program_for operator ty = elim ty.form [
+  | Form.Signed ↦ for_signed operator (leb ty.size 4)
+  | Form.Unsigned ↦ for_unsigned operator (leb ty.size 4)
+  | _ ↦ None
+]
+
+abbrev pub absolute_for : Mode → List Step
+absolute_for Mode.Saturating = saturating_size
+absolute_for _ = wrapping_size
+
+abbrev pub reads_below : (count : ℕ) → Step → Bool
+reads_below count (Step.Constant _) = ltb 0 count
+reads_below count (Step.Wrap _ from) = ltb from count
+reads_below count (Step.Apply _ _ left right) = ltb left count && ltb right count
+reads_below count (Step.Exchange _ from) = ltb from count
+reads_below count (Step.Turn from) = ltb from count
+reads_below count (Step.High left right) = ltb left count && ltb right count
+
+abbrev pub are_in_order : (count : ℕ) → List Step → Bool
+are_in_order _ [] = true
+are_in_order count (first ∷ rest) = reads_below count first && are_in_order (count + 1) rest
+
+-- ## On types
+
+abbrev pub type_at : Data-Type → At → Data-Type
+type_at ty At.Own = ty
+type_at ty At.Bits = record { form = Form.Unsigned; size = ty.size }
+type_at ty At.Wide = record { form = cond (has_sign ty.form) Form.Signed Form.Unsigned; size = 8 }
+type_at _ At.Byte = record { form = Form.Unsigned; size = 1 }
+
+abbrev pub word_for : Data-Type → Number → ℕ
+word_for _ Number.Zero = 0
+word_for _ Number.One = 1
+word_for ty Number.Ones = cond (has_sign ty.form) (2 ^ 64 - 1) (256 ^ min ty.size 8 - 1)
+word_for ty Number.Largest = (256 ^ min ty.size 8 - 1) / cond (has_sign ty.form) 2 1
+word_for ty Number.Least = cond (has_sign ty.form) (2 ^ 64 - 1 - (256 ^ min ty.size 8 - 1) / 2) 0
+word_for ty Number.LastBit = min ty.size 8 * 8 - 1
+
+abbrev pub is_extreme : BinaryOp → Bool
+is_extreme (BinaryOp.Min Mode.Strict) = true
+is_extreme (BinaryOp.Max Mode.Strict) = true
+is_extreme _ = false
+
+abbrev pub condition_for : BinaryOp → (is_signed : Bool) → ℕ
+condition_for (BinaryOp.Min _) signed = cond signed 15 7
+condition_for _ signed = cond signed 12 2
+
+-- ## On words
+
+abbrev pub low_groups : (bits : ℕ) → ℕ
+low_groups bits = cond (eqb bits 1) 0x5555_5555_5555_5555 (
+    cond (eqb bits 2) 0x3333_3333_3333_3333
+      (cond (eqb bits 4) 0x0F0F_0F0F_0F0F_0F0F 0x00FF_00FF_00FF_00FF))
+
+abbrev pub crossed : (bits mask x : ℕ) → ℕ
+crossed bits mask x =
+    let low = combined 8 (bin BinOp.Shr w64 (x % 256 ^ 8) bits) mask BinOp.And in
+    let high = bin BinOp.Shl w64 (combined 8 x mask BinOp.And % 256 ^ 8) bits in
+    combined 8 low high BinOp.Or
+
+unfoldable pub exchanged : (bytes bits x : ℕ) → ℕ
+exchanged bytes bits x =
+    cond (ltb bits (8 * bytes)) (crossed bits (low_groups bits % 256 ^ bytes) x) x
+
+unfoldable pub bytes_reversed : (bytes x : ℕ) → ℕ
+bytes_reversed bytes x =
+    cond (is_wide bytes) (un UnOp.SwapBytes (width_of bytes) (x % 256 ^ bytes))
+      (exchanged bytes 8 x)
+
+-- How far a rotation of `total` bits by `count` turns them to the left.
+abbrev pub turn_for : BinaryOp → (total count : ℕ) → ℕ
+turn_for BinaryOp.RotateLeft total count = count % total
+turn_for BinaryOp.RotateRight total count = (total - count % total) % total
+turn_for _ _ _ = 0
+
+abbrev pub turned : (bytes x turn : ℕ) → ℕ
+turned bytes x turn = bin BinOp.Rol (width_of bytes) (x % 256 ^ bytes) turn
+
+abbrev pub turns : BinaryOp → Bool
+turns BinaryOp.RotateLeft = true
+turns BinaryOp.RotateRight = true
+turns _ = false
+
+abbrev pub both_ways : (bytes x up down : ℕ) → ℕ
+both_ways bytes x up down =
+    combined bytes (shifted bytes x up BinOp.Shl) (shifted bytes x down BinOp.Shr) BinOp.Or
+
+abbrev pub opposite : ℕ → ℕ
+opposite count = combined 8 0 count BinOp.Sub
+
+abbrev pub ways : BinaryOp → (count other : ℕ) → ℕ × ℕ
+ways BinaryOp.RotateLeft count other = (count, other)
+ways _ count other = (other, count)
+
+abbrev pub turned_by : BinaryOp → (bytes x count : ℕ) → ℕ
+turned_by operator bytes x count =
+    let (up, down) = ways operator count (opposite count) in both_ways bytes x up down
+
+-- ## On integers
+
+abbrev pub as_number : IntTy → Value → Option ℤ
+as_number _ (Value.bool answer) = some (pos (cond answer 1 0))
+as_number ty value = as_integer ty value
+
+unfoldable pub applied : BinaryOp → IntTy → (m n : ℤ) → Option ℤ
+applied operator ty m n =
+    let meant = binary_op_of operator in
+    only_if (fits ty m && fits (cond (is_shift meant) u8 ty) n) tt >>= λ _.
+    int_binary meant ty m n >>= as_number ty
+
+mod _ (own : IntTy) where
+  abbrev pub int_at : At → IntTy
+  int_at At.Own = own
+  int_at At.Bits = unsigned_of own
+  int_at At.Wide = cond (is_signed own) i64 u64
+  int_at At.Byte = u8
+
+  abbrev pub number_of : Number → ℤ
+  number_of Number.Zero = pos 0
+  number_of Number.One = pos 1
+  number_of Number.Ones = cond (is_signed own) (negsuc 0) (max_value own)
+  number_of Number.Largest = max_value own
+  number_of Number.Least = min_value own
+  number_of Number.LastBit = pos (width own - 1)
+
+  abbrev pub step_value : List ℤ → Step → Option ℤ
+  step_value _ (Step.Constant number) = some (number_of number)
+  step_value earlier (Step.Wrap at from) = get_elem? earlier from >>= λ n. some (wrap (int_at at) n)
+  step_value earlier (Step.Apply operator at left right) =
+      get_elem? earlier left >>= λ m. get_elem? earlier right >>= applied operator (int_at at) m
+  step_value earlier (Step.Exchange bits from) = get_elem? earlier from >>= λ n.
+      some (pos (exchanged (width own / 8) bits (modulo n (2 ^ 64))))
+  step_value earlier (Step.Turn from) = get_elem? earlier from >>= λ n.
+      some (pos (bytes_reversed (width own / 8) (modulo n (2 ^ 64))))
+  step_value earlier (Step.High left right) = get_elem? earlier left >>= λ m.
+      get_elem? earlier right >>= λ n. some (pos (modulo m (2 ^ 64) * modulo n (2 ^ 64) / 2 ^ 64))
+
+  abbrev pub evaluate : (earlier : List ℤ) (last : ℤ) → List Step → Option ℤ
+  evaluate _ last [] = some last
+  evaluate earlier _ (first ∷ rest) =
+      step_value earlier first >>= λ n. evaluate (earlier ++ [ n ]) n rest
+
+-- ## On code
+
+abbrev pub integer_is : (value : ℕ) → ℤ → Fact
+integer_is value n = word_is value (modulo n (2 ^ 64))
+
+abbrev pub known : (values : List ℕ) → List ℤ → List Fact
+known (value ∷ values) (n ∷ rest) = integer_is value n ∷ known values rest
+known _ _ = []
+
+abbrev pub IsInteger : Data-Type → IntTy → Type 0
+IsInteger ty own = (ty ≡ type_for (an_int own)) × IsWordSized own
+
+abbrev pub AreHeld : Builder → List ℕ → Type 0
+AreHeld b values = (index value : ℕ) → get_elem? values index ≡ some value → Has b value
+
+abbrev pub AreAllWords : Builder → List ℕ → Type 0
+AreAllWords b values =
+    (index value : ℕ) → get_elem? values index ≡ some value → IsSide b false value
+
+abbrev pub Exchanges : (old new : Builder) (result bytes bits value : ℕ) → Type 0
+Exchanges old new result bytes bits value =
+    (x : ℕ)
+    → x < 2 ^ 64
+    → Reaches old new [ word_is value x ] (word_is result (exchanged bytes bits x % 2 ^ 64))
+
+abbrev pub TurnsBytes : (old new : Builder) (result bytes value : ℕ) → Type 0
+TurnsBytes old new result bytes value =
+    (x : ℕ)
+    → (x < 2 ^ 64) × (is_width bytes ≡ true)
+    → Reaches old new [ word_is value x ] (word_is result (bytes_reversed bytes x % 2 ^ 64))
+
+pub record IsTurn (b : Builder) (operator : BinaryOp) (bytes count turn : ℕ) : Type 0 where
+  pub bits : ℕ
+  pub is_constant : IsBits b count bits
+  pub is_wide : IsWide bytes
+  pub is_turn : turn ≡ turn_for operator (8 * bytes) bits
+  pub is_short : turn < 8 * bytes
+
+abbrev pub ShiftsBothWays : (old new : Builder) (result bytes value up down : ℕ) → Type 0
+ShiftsBothWays old new result bytes value up down =
+    is_wide bytes ≡ true
+    → (x y z : ℕ)
+    → Reaches old new [ word_is value x, word_is up y, word_is down z ]
+        (word_is result (both_ways bytes x y z))
+
+mod _ (old new : Builder) (result : ℕ) (ty : Data-Type) where
+  abbrev pub RotatesBy : BinaryOp → (value count : ℕ) → Type 0
+  RotatesBy operator value count =
+      IsWide ty.size × (is_float ty.form ≡ false)
+      → (x y : ℕ)
+      → Reaches old new [ word_is value x, word_is count y ]
+          (word_is result (widened ty (turned_by operator ty.size x y)))
+
+  abbrev pub Rotates : (value turn : ℕ) → Type 0
+  Rotates value turn =
+      IsWide ty.size × (is_float ty.form ≡ false)
+      → (x : ℕ)
+      → Reaches old new [ word_is value x ] (word_is result (widened ty (turned ty.size x turn)))
+
+  abbrev pub OnIntegers : BinaryOp → (left right : ℕ) → Type 0
+  OnIntegers operator left right =
+      (own : IntTy) (m n z : ℤ)
+      → IsInteger ty own
+      → applied operator own m n ≡ some z
+      → Reaches old new [ integer_is left m, integer_is right n ] (integer_is result z)
+
+  abbrev pub DoesStep : Step → (values : List ℕ) → Type 0
+  DoesStep step values =
+      (own : IntTy) (earlier : List ℤ) (z : ℤ)
+      → IsInteger ty own
+      → step_value own earlier step ≡ some z
+      → Reaches old new (known values earlier) (integer_is result z)
+
+  abbrev pub RunsSteps : List Step → (values : List ℕ) (last : ℕ) → Type 0
+  RunsSteps steps values last =
+      (own : IntTy) (earlier : List ℤ) (n z : ℤ)
+      → IsInteger ty own
+      → length earlier ≡ length values
+      → evaluate own earlier n steps ≡ some z
+      → Reaches old new (integer_is last n ∷ known values earlier) (integer_is result z)

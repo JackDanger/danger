@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each kind of statement, from what the function that lowers it ensures.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.body.specs.Lemmas.Nesting use bodies_of
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Meaning use body_at, callee_of, numbers, operand_of
+from Rattle.body.specs.Storage use stored, within
+use Rattle.body.specs.Syntax
+from Rattle.body.types use
+    handle-Arm as Arm, handle-Arms as Arms, handle-Body as Body, handle-CalleeId as CalleeId,
+    handle-Extent as Extent, handle-Operands as Operands, handle-Variable as Variable,
+    handle-Variables as Variables, place-Place as Place, statement-Callee as Callee,
+    statement-Operand as Operand, statement-Statement as Statement, walk-Walk as Walk
+from Rattle.lower.specs.Internal.Emitting use
+    Emits, IsAtPoint, IsNested, MayName, Uses, Writes, lower_call
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, tables, typed
+from Rattle.lower.specs.Internal.Walking use AreNested, Begins, Defers, Enters, lowering_one
+from Rattle.lower.specs.Known use known_of
+from Rattle.lower.specs.Lemmas.Emitting.Statements use are_nested, may_free_receiver, uses_its_types
+from Rattle.lower.specs.Lemmas.Emitting.Walking use defers_as, defers_part
+from Rattle.lower.specs.Lemmas.Sequences use emits_as, writes_as
+from Rattle.lower.specs.Order use uses_of
+from Rattle.lower.specs.Refusals use FreesReceiver
+from Rattle.lower.types use
+    context-Error as Error, emitter-Emitter as Emitter, emitter-Open as Open, emitter-Part as Part
+from Rattle.types.types use lang-LangItem as LangItem
+from RattleGenerated.Prelude use Ok, Result
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-head, All-nil, All-tail
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLists.Elements use is_below, or_is
+from native.List use get_elem?
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, some, some as Some
+from std.Path use refl, ◌≡◌
+
+abbrev pub lowering_in : Statement → Scene → Option Mir.Body
+lowering_in statement s = lowering_one s statement
+
+abbrev IsNestedAt : Emitter → Extent → Type 0
+IsNestedAt it extent = IsNested it (record { field-0 = extent })
+
+arms_are_nested : (it : Emitter) (arms : List Arm) (last : Body)
+    → All (IsNestedAt it) (bodies_of arms last)
+    → All (λ (arm : Arm). IsNested it arm.body) arms × IsNested it last
+arms_are_nested it [] last each = (All-nil _, All-head (IsNestedAt it) last.field-0 [] each)
+arms_are_nested it (first ∷ rest) last each =
+    let later = bodies_of rest last in
+    let (others, its) =
+      arms_are_nested it rest last (All-tail (IsNestedAt it) first.body.field-0 later each) in
+    (All-cons (λ (arm : Arm). IsNested it arm.body) first rest
+        (All-head (IsNestedAt it) first.body.field-0 later each) others,
+      its)
+
+mod _ (it new : Emitter) (result : Result (Unit {0}) Error) where
+  pub emits_call :
+      (x : Variable) (id : CalleeId) (handle : Operands) (to : ℕ) (callee : Callee)
+      (operands : List Operand)
+      → let f = it.function.function.now in
+        IsAtPoint it (Statement.Call x id handle)
+        → to ≡ it.first_variable + x.field-0
+        → get_elem? f.tables.callees id.field-0 ≡ Some callee
+        → operands ≡ within f.tables.operands handle.field-0
+        → ((FreesReceiver (known_of it.items.now it.local_items.all.now) f callee operands
+              → MayName it LangItem.DynFree)
+            → Uses it (uses_of (stored f.tables) callee)
+            → Contains f.tables.callees callee
+            → Emits it new result λ s.
+              lower_call s to
+                (callee_of (number s) (tables s) callee)
+                (map (operand_of (number s) (tables s)) operands))
+        → Emits it new result (lowering_in (Statement.Call x id handle))
+  emits_call x id handle to callee operands at local found its_operands emits =
+      let statement = Statement.Call x id handle in
+      let callees = it.function.function.now.tables.callees in
+      emits_as it new _ (lowering_in statement) result
+        (λ s fits.
+          rw (local, its_operands, fits.first_variable, fits.erasure.0, rw fits.erasure.0 at found)
+            refl)
+        (emits (λ frees. may_free_receiver it statement at (rw (found, ← its_operands) frees))
+          (rw found at (uses_its_types it statement at)) (id.field-0,
+            is_below callees id.field-0 {a = callee} found,
+            or_is callees id.field-0 callee {a = callee} found))
+
+pub writes_return : (it new : Emitter) (value : Operand) (lowered : Mir.Operand)
+    → ((s : Scene)
+        → Fits s it
+        → lowered ≡ Lower.lower_operand
+            (lang s)
+            (typed s)
+            s.convention
+            (operand_of (number s) (tables s) value))
+    → Writes it new (λ s. some (s.convention.on_return lowered))
+    → Writes it new (lowering_in (Statement.Return value))
+writes_return _ _ _ lowered is_value =
+    writes_as {was = λ s. some (s.convention.on_return lowered)}
+      λ s fits. rw (← is_value s fits) refl
+
+-- ## Statements with bodies
+
+mod _ (it new : Emitter) (before after : Walk Open) where
+  pub begins_scope : (handle : Variables) (body : Body) (variables : List Variable)
+      → IsAtPoint it (Statement.Scope handle body)
+      → variables ≡ within it.function.function.now.tables.variables handle.field-0
+      → (IsNested it body
+          → Defers it new before after λ s.
+            Lower.lower_statement
+              (lang s)
+              (typed s)
+              s.convention
+              (Syntax.scope (numbers variables) (body_at (number s) (tables s) body.field-0)))
+      → Begins it new before after (Statement.Scope handle body) (Ok tt)
+  begins_scope handle body variables at its_variables defers =
+      let statement = Statement.Scope handle body in
+      inr (tt,
+        defers_as before after it new _ (lowering_in statement)
+          (λ s fits. rw (its_variables, fits.erasure.0) refl)
+          (defers (are_nested it statement at 0 body.field-0 omega)))
+
+  pub begins_branch : (condition : Operand) (on_true on_false : Body)
+      → IsAtPoint it (Statement.Branch condition on_true on_false)
+      → Enters it new before after on_true (Part.OnTrue condition on_false)
+      → Begins it new before after (Statement.Branch condition on_true on_false) (Ok tt)
+  begins_branch _ on_true on_false at enters = inr (tt,
+      defers_part enters (are_nested it _ at 0 on_true.field-0 omega)
+        (are_nested it _ at 1 on_false.field-0 omega))
+
+  pub begins_switch : (place : Place) (arms : Arms) (otherwise : Body)
+      → IsAtPoint it (Statement.Switch place arms otherwise)
+      → (AreNested it.function.function.now arms otherwise
+          → Defers it new before after (lowering_in (Statement.Switch place arms otherwise)))
+      → Begins it new before after (Statement.Switch place arms otherwise) (Ok tt)
+  begins_switch _ _ otherwise at defers =
+      inr (tt, defers (arms_are_nested it _ otherwise (are_nested it _ at)))
+
+  pub begins_block : (body : Body)
+      → IsAtPoint it (Statement.Block body)
+      → Enters it new before after body Part.Block
+      → Begins it new before after (Statement.Block body) (Ok tt)
+  begins_block body at enters =
+      inr (tt, defers_part enters (are_nested it _ at 0 body.field-0 omega) tt)
+
+  pub begins_loop : (body : Body)
+      → IsAtPoint it (Statement.Loop body)
+      → Enters it new before after body Part.Loop
+      → Begins it new before after (Statement.Loop body) (Ok tt)
+  begins_loop body at enters =
+      inr (tt, defers_part enters (are_nested it _ at 0 body.field-0 omega) tt)

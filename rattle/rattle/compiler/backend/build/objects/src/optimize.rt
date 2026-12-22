@@ -1,0 +1,110 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiles a crate with O3's passes.
+
+use crate::declaring::to_declare;
+use crate::{Compiled, object_of};
+use backend::{GivenUp, Retry, compile_crate_noting, rewrite_crate_by, take_outgrown};
+use base::ItemId;
+use codegen::{BuildError, check_compiled};
+use limits::CompilationConfig;
+use mir_library::Bodies;
+use mir_optimizer::{Budget, Outgrown};
+use o3_worker::Worker;
+use pool::Pool;
+
+/// A copy that may never run mustn't fail the build, so this tries again with fewer, and then none.
+pub(crate) fn compile(
+    crate_id: ItemId,
+    crates: &[Bodies],
+    budget: Budget,
+    limits: CompilationConfig,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    let error = match attempt(crate_id, crates, budget, limits, workers, pool) {
+        Ok(compiled) => return Ok(compiled),
+        Err(error) => error,
+    };
+
+    let smaller = Budget {
+        specializes_pointers: false,
+        ..budget
+    };
+    if let Ok(mut compiled) = attempt(crate_id, crates, smaller, limits, workers, pool) {
+        compiled.retries.push(Retry {
+            without: GivenUp::ExposedCopies,
+            error,
+        });
+        return Ok(compiled);
+    }
+
+    let shared = Budget {
+        specializing_fuel: 0,
+        specializing_percent: 0,
+        free_copies: 0,
+        ..smaller
+    };
+    let mut compiled = attempt(crate_id, crates, shared, limits, workers, pool)?;
+    compiled.retries.push(Retry {
+        without: GivenUp::Copies,
+        error,
+    });
+    Ok(compiled)
+}
+
+/// Again while functions turn out to have grown too much.
+fn attempt(
+    crate_id: ItemId,
+    crates: &[Bodies],
+    budget: Budget,
+    limits: CompilationConfig,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    let (mut notes, mut outgrown) = (Vec::new(), Outgrown::none());
+    loop {
+        let mut compiled = attempt_once(crate_id, crates, budget, &outgrown, limits, workers, pool)?;
+        let mut more = take_outgrown(&mut compiled.fallbacks, &mut outgrown);
+        if more.is_empty() {
+            compiled.fallbacks.append(&mut notes);
+            return Ok(compiled);
+        }
+        notes.append(&mut more);
+    }
+}
+
+fn attempt_once(
+    crate_id: ItemId,
+    crates: &[Bodies],
+    budget: Budget,
+    outgrown: &Outgrown,
+    limits: CompilationConfig,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    let (own, below) = crates.split_first().ok_or(BuildError::NoMain)?;
+    let profile = Worker::profile_of(workers);
+    let rewrite = rewrite_crate_by(crate_id, crates, limits, budget, &profile, outgrown, pool);
+    let rewrite = rewrite.ok_or(BuildError::NoMain)?;
+
+    let mut fallbacks = Vec::new();
+    let pieces = compile_crate_noting(crates, &rewrite, true, &mut fallbacks, workers, pool)?;
+    let pieces = pieces.into_vec();
+    for piece in &pieces {
+        check_compiled(piece)?;
+    }
+
+    Ok(Compiled {
+        object: object_of(
+            &pieces,
+            &to_declare(&pieces, rewrite.exposed(), crates),
+            own,
+            below,
+            limits,
+        )?,
+        fallbacks,
+        retries: Vec::new(),
+    })
+}

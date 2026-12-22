@@ -1,0 +1,72 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- An executable version of the rules for reads that pass a page walk.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile.{Profile}
+use X86.Exec.GuestPaging.{
+  GuestDirtyOracle, GuestDirtyOracle-isNested, GuestFillOracle, GuestTlb-fill, GuestTlb-setDirty,
+}
+use X86.Exec.Paging.{FillOracle, Tlb-fill, guardThen}
+use X86.Init.{Bool, List, Nat, Option, addNat, false, modNat, !◌, ◌%◌, ◌&&◌, ◌+◌}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel-entryBytes}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{Bytes-from, Bytes-read, Mmu-sources, ReadAhead}
+use X86.Machine.Tlb
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{Access, Lookup}
+use X86.Std.List
+use X86.Std.Option.{pure, ◌>>=◌}
+
+pub data ReadAheadOracle : Type 0 where
+  watch : (entry : Nat) (e : PageEntry) → ReadAheadOracle
+  fill : (e : PageEntry) (a : FillOracle) → ReadAheadOracle
+  guestFill : (e : PageEntry) (a : GuestFillOracle) → ReadAheadOracle
+  dirty : (e : PageEntry) (a : GuestDirtyOracle) → ReadAheadOracle
+  read : (target : Nat) (la : Bits 64) (values : List Byte) (missed : Nat) (code : Bool)
+      → ReadAheadOracle
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (waiting : Bits 64)
+    (acc : Access) (m : Mmu) (old : Option ReadAhead) where
+  unfoldable pub ReadAhead-step : ReadAheadOracle → Option (MemEvent × Mmu × ReadAhead)
+  ReadAhead-step (watch k e) = do
+    x ← List.get? (Mmu.entries cpu r m waiting acc) k
+    pure (Tlb.read false (List.range' x.0 (PageLevel-entryBytes x.1)) e, m,
+        ReadAhead.see x.0 (PageEntry.trim e x.1) old)
+  ReadAhead-step (fill e a) = do
+    x ← old
+    y ← Tlb-fill p cpu r m.tlb e a
+    guardThen (! r.inGuest) (y.0, record m { tlb = y.1 }, ReadAhead.note x y.0)
+  ReadAhead-step (guestFill e a) = do
+    x ← old
+    y ← GuestTlb-fill p cpu r m.guestTlb e a
+    guardThen r.inGuest (y.0, record m { guestTlb = y.1 }, ReadAhead.note x y.0)
+  ReadAhead-step (dirty e a) = do
+    x ← old
+    y ← GuestTlb-setDirty p cpu r m.guestTlb e (Lookup.linear waiting acc) a
+    guardThen (r.inGuest && GuestDirtyOracle-isNested a)
+        (y.0, record m { guestTlb = y.1 }, ReadAhead.note x y.0)
+  ReadAhead-step (read k la values missed code) = do
+    x ← old
+    a ← List.get? (Mmu-sources m isRam r la) k
+    let inPage =
+        ! List.isEmpty values && Bits.toNat la % pageBytes + List.length values ≤ᵇ pageBytes
+    guardThen inPage (Bytes-read (Bytes-from a.1 values) code, m,
+        ReadAhead.push x
+          (record {
+            walks = a.0;
+            la = la;
+            user = false;
+            claimed = false;
+            code = code;
+            bytes = Bytes-from a.1 values;
+          })
+          missed)

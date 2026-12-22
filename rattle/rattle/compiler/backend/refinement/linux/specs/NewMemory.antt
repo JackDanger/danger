@@ -1,0 +1,104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for threads to use new memory only after the call that gives it has returned.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌
+from X86.Base.Address use Bytes-loc, Loc
+from X86.Base.Bits use toNat
+from X86.Init use ◌∈◌
+from X86.Isa use x86Isa
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind
+from X86User.Linux.Interface use interface
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use AddressSpace, Buffer, lookup
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Closed, Label
+from X86User.Machine.Kernel use Kernel
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelProg, KernelReq
+from X86User.Machine.Properties use Reachable
+from X86User.Machine.Step use Activity
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Machine.UserMachine use Pin, Thread, Threads-get, seenBy, space
+from X86User.Machine.World use World
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Some access to the page is promised now, and wasn't, or led elsewhere.
+abbrev pub IsOpened : (before after : AddressSpace) (page : ℕ) → Type 0
+IsOpened before after page =
+    (kind : AccessKind) × (address : ℕ) × (place : ℕ) × (address / 4096 ≡ page)
+    × (lookup after kind address ≡ some place)
+    × ¬ (lookup before kind address ≡ some place)
+
+abbrev pub IsInKernel : Thread interface State → Type 0
+IsInKernel (Thread.inKernel _ _) = Unit
+IsInKernel _ = ⊥
+
+mod _ (space : AddressSpace) (page : ℕ) where
+  -- Each byte is promised at an address in another page.
+  abbrev pub AreOutside : AccessKind → Loc → Type 0
+  AreOutside kind places =
+      (place : ℕ)
+      → place ∈ places
+      → (address : ℕ) × (lookup space kind address ≡ some place) × ¬ (address / 4096 ≡ page)
+
+  abbrev pub InstructionAvoids : Prog Regs → Type 0
+  InstructionAvoids (Prog.exit (Exit.raise (Exception.pageFault address _ _))) =
+      ¬ (toNat address / 4096 ≡ page)
+  InstructionAvoids (Prog.ask (Req.translate address _) _) = ¬ (toNat address / 4096 ≡ page)
+  InstructionAvoids (Prog.ask (Req.fetch places) _) = AreOutside AccessKind.execute places
+  InstructionAvoids (Prog.ask (Req.load places) _) = AreOutside AccessKind.read places
+  InstructionAvoids (Prog.ask (Req.store _ bytes) _) = AreOutside AccessKind.write (Bytes-loc bytes)
+  InstructionAvoids (Prog.ask (Req.rmw _ places _) _) = AreOutside AccessKind.write places
+  InstructionAvoids _ = Unit
+
+  abbrev pub BufferAvoids : Buffer → Type 0
+  BufferAvoids it = (offset : ℕ) → offset < it.size → ¬ ((toNat it.start + offset) / 4096 ≡ page)
+
+  abbrev pub PeekAvoids : {A : Type 0} → KernelProg interface State A → Type 0
+  PeekAvoids (KernelProg.ask (KernelReq.peek it) _) = BufferAvoids it
+  PeekAvoids _ = Unit
+
+  -- Neither its next step nor what the kernel has pinned for it uses the page. Linux's look-up for
+  -- a wake and its probe of the first stack aren't uses.
+  abbrev pub Avoids : Thread interface State → Type 0
+  Avoids (Thread.running _ _ rest) = InstructionAvoids rest
+  Avoids (Thread.inKernel pins rest) =
+      ((it : Pin) → it ∈ pins.held → BufferAvoids it.buffer)
+      × ((it : Buffer) → it ∈ KernelProg.ranges rest → BufferAvoids it)
+      × PeekAvoids rest
+  Avoids _ = Unit
+
+mod _ {Data : Type 0} (host : UserConfig) (linux : Kernel interface State)
+    (world : World interface Data) (start : Closed interface State Data) where
+  abbrev pub space_of : (slot : ℕ) → Closed interface State Data → AddressSpace
+  space_of slot now = space linux (seenBy linux now.machine slot)
+
+  -- The kernel has opened the page for this thread, in a call or at a fault, and hasn't returned.
+  pub data IsNew (slot page : ℕ) : Closed interface State Data → Type 0 where
+    opens : {before now : Closed interface State Data} {label : Label}
+        → Reachable x86Isa host linux world start before
+        → Closed.Step x86Isa host linux world before label now
+        → label.activity ≡ Activity.progress slot
+        → IsInKernel (Threads-get before.threads slot)
+        → IsOpened (space_of slot before) (space_of slot now) page
+        → IsInKernel (Threads-get now.threads slot)
+        → IsNew slot page now
+    stays : {before now : Closed interface State Data} {label : Label}
+        → IsNew slot page before
+        → Closed.Step x86Isa host linux world before label now
+        → IsInKernel (Threads-get now.threads slot)
+        → IsNew slot page now
+
+  abbrev pub WaitsForReturn : Type 0
+  WaitsForReturn =
+      (now : Closed interface State Data) (slot other page : ℕ)
+      → ¬ (other ≡ slot)
+      → IsNew other page now
+      → Avoids (space_of slot now) page (Threads-get now.threads slot)

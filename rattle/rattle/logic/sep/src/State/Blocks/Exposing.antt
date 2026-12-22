@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Exposing a block, and finding an exposed or static one.
+mod Exposing {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Ghost {𝓁} use variable
+from RattleAssertions.Quantifiers use exists, for_any, truth
+from RattleAssertions.Shares use Share
+from RattleGuarantees.Steps use StaysInside
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.MemoryOp use expose, find_exposed, find_static
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, to_block
+from RattleMachine.History use History, View
+from RattleMachine.World use World, perform_plain
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, ThreadId, block_id, cast_pointer, exposes, find_block, has_address,
+    holds_static, mark_exposed, pages, pointer_into, stack, static
+from RattleMemory.Result use done, required, ◌>>=◌ as and_with
+from RattleSep.Obtaining use learn
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.State.Accessing {𝓁} use Found, find_bytes, get_set, shapes_with, succeeds, unnoticed
+from RattleSep.State.Allocating {𝓁} use heap_apart, heap_together, same_labels
+from RattleSep.State.Blocks {𝓁} use layout_apart, layout_expose, layout_exposed
+from RattleSep.State.Bytes {𝓁} use state_contains
+from RattleSep.State.Spans {𝓁} use span_open
+from RattleSep.State.Steps {𝓁} use heap_step, plain_done
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, along, assoc, assoc', at_join, at_mono, at_split, emp_objective, first, forget,
+    from_view, itself, mono, same, second, to_view, ◌⨾◌
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use at_exists, choosing, for_all, for_each, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use located, offset_by
+from RattleTriples.Memory {𝓁} use Machine, byte_at, bytes_at, exposed
+from RattleTriples.State {𝓁} use heap_state
+from RattleTriples.State.Blocks {𝓁} use
+    is_exposed, label_by, label_of, lasting_state, layout_state, occupies
+from RattleTriples.State.Bytes {𝓁} use
+    Contents, bytes_state, contents_of, shape, shape_of, shapes, stored_in
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes from a pointer on are in its block, which is live and has their addresses.
+pub record Owns (memory : Memory) (p : Pointer) (size : ℕ) : Type 0 where
+  pub id : BlockId
+  pub block : Block
+  pub into : block_id p ≡ some id
+  pub got : get_elem? memory id ≡ some block
+  pub live : block.live ≡ true
+  pub mapped : (x : ℕ) → p.address ≤ x → x < p.address + size → has_address block x ≡ true
+
+abbrev OneByte : Memory → Share → Pointer → (start : ℕ) → Byte → Type 0
+OneByte memory q p start x =
+    (b : BlockId) × (block_id p ≡ some b) × Found memory q b start 1 λ _. x
+
+first_byte : {memory : Memory} {q : Share} {p : Pointer} {x : Byte}
+    → OneByte memory q p (p.address + 0) x
+    → Owns memory p 1
+first_byte (b, into, found) = record {
+  id = b;
+  block = found.it;
+  into = into;
+  got = found.got;
+  live = grind only found.usable;
+  mapped = λ a low high. found.mapped a grind;
+}
+
+grown : {memory : Memory} {q : Share} {p : Pointer} {size : ℕ} {x : Byte}
+    → Owns memory p size
+    → OneByte memory q p (p.address + size) x
+    → Owns memory p (suc size)
+grown {memory} {q} {p} {size} {x} most (b, into, found) =
+    let both = sym most.into ∙ into in
+    let same_id : most.id ≡ b = cc in
+    let found_too = sym most.got ∙ ap (get_elem? memory) same_id ∙ found.got in
+    let same_block : most.block ≡ found.it = cc in
+    record {
+      id = most.id;
+      block = most.block;
+      into = most.into;
+      got = most.got;
+      live = most.live;
+      mapped = λ a low high. elim (ℕ_discrete a (p.address + size)) [
+        | yes e ↦
+            subst (λ (it : Block). has_address it a ≡ true) (sym same_block)
+              (found.mapped a (grind only e))
+        | no differ ↦ most.mapped a low omega
+      ];
+    }
+
+abbrev pub FirstBlock : (Block → Bool) → (n : BlockId) → Memory → Type 0
+FirstBlock test n memory =
+    (k : ℕ) × (it : Block) × (find_block test n memory ≡ some (k + n, it))
+    × (get_elem? memory k ≡ some it)
+    × (test it ≡ true)
+
+pub finds_one : (test : Block → Bool) (x : Block)
+    → test x ≡ true
+    → (memory : Memory) (n j : ℕ) → get_elem? memory j ≡ some x
+    → FirstBlock test n memory
+finds_one test x passes [] n j e = absurd (cc only e)
+finds_one test x passes (it ∷ rest) n j e =
+    by_test (λ i. finds_one test x passes rest (n + 1) i) (test it) refl j e
+  where
+    by_test :
+        ((i : ℕ) → get_elem? rest i ≡ some x → FirstBlock test (n + 1) rest)
+        → (t : Bool) → test it ≡ t
+        → (i : ℕ) → get_elem? (it ∷ rest) i ≡ some x
+        → (k : ℕ) × (found : Block) × (cond t (some (n, it)) (find_block test (n + 1) rest)
+            ≡ some (k + n, found))
+          × (get_elem? (it ∷ rest) k ≡ some found)
+          × (test found ≡ true)
+    by_test _ true is _ _ = let sum : n ≡ 0 + n = omega in (0, it, λ i. some (sum i, it), refl, is)
+    by_test _ false is zero got = absurd (cc only (is, got, passes))
+    by_test in_rest false _ (suc i) got =
+        let later = in_rest i got in
+        let sum : later.0 + (n + 1) ≡ suc later.0 + n = omega in
+        (suc later.0, later.1,
+          later.2 ∙ ap {B = Option (BlockId × Block)} (λ k. some (k, later.1)) sum, later.3,
+          later.4)
+
+pub pointer_in : {b : BlockId} (p : Pointer) → block_id p ≡ some b → pointer_into b p.address ≡ p
+pointer_in {b} p = by_provenance p.provenance
+  where
+    by_provenance : (from_where : Provenance)
+        → block_id (record p { provenance = from_where }) ≡ some b
+        → pointer_into b p.address ≡ record p { provenance = from_where }
+    by_provenance (to_block id) e =
+        let is : b ≡ id = cc only e in ap (λ k. pointer_into k p.address) is
+    by_provenance _ e = absurd (cc only e)
+
+pub static_label : (id : StaticId) (it : Block)
+    → holds_static id it ≡ true
+    → label_of (some it) ≡ some (static id, it.addresses)
+static_label id it = by_kind it.kind
+  where
+    by_kind : (kind : BlockKind)
+        → holds_static id (record it { kind = kind }) ≡ true
+        → label_by kind it.addresses ≡ some (static id, it.addresses)
+    by_kind (static own) e =
+        let is : own ≡ id = grind only e in λ i. some (static (is i), it.addresses)
+    by_kind _ e = absurd (cc only e)
+
+labeled_static : (id : StaticId) (r : Range) (o : Option Block)
+    → label_of (shape_of o) ≡ some (static id, r)
+    → (it : Block) × (o ≡ some it) × (holds_static id it ≡ true)
+labeled_static id r none e = absurd (cc only e)
+labeled_static id r (some it) e = (it, refl, by_kind it.kind e)
+  where
+    by_kind : (kind : BlockKind)
+        → label_by kind it.addresses ≡ some (static id, r)
+        → holds_static id (record it { kind = kind }) ≡ true
+    by_kind stack h = absurd (cc only h)
+    by_kind pages h = absurd (cc only h)
+    by_kind kind h =
+        let both : ◌≡◌ {A = BlockKind × Range} (kind, it.addresses) (static id, r) = cc only h in
+        let here : eqb id id ≡ true = grind in
+        ap (λ (z : BlockKind × Range). holds_static id (record it { kind = z.0 })) both ∙ here
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  pub owned_block : (memory : Memory) (h : History) (q : Share) (p : Pointer) (x : Byte) (V : View)
+      → heap_state memory h ∗ byte_at q p x at V
+        ⊢ truth ((b : BlockId) × (block_id p ≡ some b) × Found memory q b p.address 1 λ _. x)
+  unfolding heap_state byte_at
+  owned_block memory h q p x V = by do
+    from [ "heap", "byte" ]
+    z ← obtain "byte" (at_exists _ _ _)
+    has ← learn [ "heap", "byte" ] (
+        mono (first _) (at_mono _ (first _) ⨾ span_open _ _ _ _ ⨾ first _)
+        ⨾ state_contains _ _ q (located z.0 p.address 1) λ _. x)
+    exact [] (give (z.0, z.1, find_bytes memory q z.0 p.address 1 (λ _. x) omega has))
+
+  -- Bytes owned at a view lie in one live block, the one their pointer names.
+  pub owned_bytes : (memory : Memory) (h : History) (q : Share) (p : Pointer) (k : ℕ) (xs : Bytes)
+      (V : View)
+      → heap_state memory h ∗ bytes_at q p (suc k) xs at V ⊢ truth (Owns memory p (suc k))
+  unfolding bytes_at
+  owned_bytes memory h q p zero xs V =
+      mono itself (at_mono V (first _))
+      ⨾ owned_block memory h q (offset_by p 0) (xs 0) V
+      ⨾ for_each λ one. forget ⨾ give (first_byte one)
+  owned_bytes memory h q p (suc k) xs V = by do
+    from [ "heap", "bytes" ]
+    have [ "bytes" ] [ "last", "rest" ] (at_split _ _ _)
+    most ← learn [ "heap", "rest" ] (owned_bytes memory h q p k xs V)
+    last ← learn [ "heap", "last" ] (owned_block memory h q (offset_by p (suc k)) (xs (suc k)) V)
+    exact [] (give (grown most last))
+
+  -- So a step to the end of bytes owned at a pointer stays inside its block.
+  pub owned_step : (target : Target) (memory : Memory) (h : History) (q : Share) (p : Pointer)
+      (k : ℕ) (xs : Bytes) (V : View)
+      → 2 * suc k < address_space target
+      → heap_state memory h ∗ bytes_at q p (suc k) xs at V
+        ⊢ truth (StaysInside target memory p (p.address + suc k))
+  owned_step target memory h q p k xs V small =
+      owned_bytes memory h q p k xs V
+      ⨾ for_each λ o. forget ⨾ give (record {
+          id = o.id;
+          block = o.block;
+          into = o.into;
+          found = o.got;
+          live = o.live;
+          forward = omega;
+          mapped = o.mapped;
+          small = omega;
+        })
+
+  abbrev exposed_if_there : Memory → Option BlockId → Assertion
+  exposed_if_there memory o =
+      for_any λ (z : (b : BlockId) × (it : Block) × (o ≡ some b) × (get_elem? memory b ≡ some it)).
+        exists λ q. variable M.exposures z.0 q true
+
+  marks_exposed : (memory : Memory) (h : History) (o : Option BlockId)
+      → Update emp
+          (heap_state memory h)
+          (heap_state (mark_exposed o memory) h ∗ exposed_if_there memory o)
+  marks_exposed memory h none =
+      entailed (alone ⨾ mono itself (for_all λ z. let clash = z.2 in absurd (cc only clash)))
+  marks_exposed memory h (some b) = by_block (get_elem? memory b) refl
+    where
+      by_block : (o : Option Block)
+          → get_elem? memory b ≡ o
+          → Update emp (heap_state memory h) (
+              heap_state
+                (elim o as (λ _. Memory) [
+                  | some it ↦ set memory b (record it { exposed = true })
+                  | none ↦ memory
+                ])
+                h
+              ∗ exposed_if_there memory (some b))
+      by_block none got = entailed (
+          alone
+          ⨾ mono itself
+              (for_all λ z. let is = z.2 in let there = z.3 in absurd (cc only (got, is, there))))
+      by_block (some old) got = by do
+        begin [ "heap" ]
+        let it : Block = record old { exposed = true }
+        let later = set memory b it
+        let changed = λ (j : ℕ). get_set it memory b j old got
+        let kept : ◌≡◌ {A = Contents} (contents_of memory) (contents_of later) =
+            unnoticed stored_in (get_elem? memory) b it (ap stored_in got) ∙ λ i j.
+            stored_in (sym (changed j) i)
+        have [ "heap" ] [ "bytes", "layout", "lasting" ] (heap_apart _ _ ⨾ assoc _ _ _)
+        update [ "layout" ] [ "layout", "known" ]
+            (layout_expose (shapes memory) b (shape old) (ap shape_of got))
+        have [ "bytes", "layout", "lasting" ] [ "heap" ] (
+            mono (along (λ c. bytes_state c h) kept) (
+              mono (along layout_state (shapes_with memory later b it changed)) (
+                along lasting_state
+                  (same_labels memory later b it changed (ap (λ y. label_of (shape_of y)) got))))
+            ⨾ assoc' _ _ _
+            ⨾ heap_together later h)
+        finish [ "heap", "known" ] (
+            mono itself (
+              for_all λ z.
+                let e = z.2 in
+                let is : b ≡ z.0 = cc only e in
+                along (λ k. exists λ q. variable M.exposures k q true) is))
+
+  mod _ ⦃D : Declarations⦄ (me : ThreadId) (w : World) where
+    pub heap_expose_any : (p : Pointer)
+        → Update emp
+            (heap_state w.memory w.history)
+            (heap_step me w (λ _. emp) (perform_plain D.target me (expose p) tt w))
+    heap_expose_any p =
+        marks_exposed w.memory w.history (block_id p)
+        ▸ entailed (mono itself (forget ⨾ to_view _ emp_objective) ⨾ give (refl, refl, refl))
+
+    pub heap_expose : (p inside : Pointer) (q : Share) (x : Byte)
+        → block_id p ≡ block_id inside
+        → Update emp (heap_state w.memory w.history ∗ byte_at q inside x at w.history.views me) (
+            heap_step me w
+              (λ _. byte_at q inside x ∗ exposed p)
+              (perform_plain D.target me (expose p) tt w))
+    unfolding exposed
+    heap_expose p inside q x one_block = by do
+      begin [ "heap", "byte" ]
+      z ← learn [ "heap", "byte" ] (owned_block w.memory w.history q inside x (w.history.views me))
+      update [ "heap" ] [ "heap", "known" ] (marks_exposed w.memory w.history (block_id p))
+      r ← obtain "known" (picking _ (z.0, z.2.it, one_block ∙ z.1, z.2.got))
+      have [ "known" ] [ "known" ] (
+          to_view (w.history.views me) (variable_objective _ _ _ _)
+          ⨾ at_mono _ (choosing _ (r, z.0, one_block ∙ z.1) itself ⨾ same (exposed p)))
+      finish [ "heap", "byte", "known" ] (mono itself (at_join _ _ _) ⨾ give (refl, refl, refl))
+
+    pub heap_find_exposed : (p : Pointer) (q : Share) (x : Byte) (V : View)
+        → heap_state w.memory w.history ∗ (byte_at q p x ∗ exposed p) at V
+          ⊢ truth (perform_plain D.target me (find_exposed p.address) tt w ≡ done (p, w))
+    unfolding exposed
+    heap_find_exposed p q x V =
+        mono itself (at_split _ _ _)
+        ⨾ by do
+          from [ "heap", "byte", "known" ]
+          z ← learn [ "heap", "byte" ] (owned_block w.memory w.history q p x V)
+          y ← obtain "known" (at_exists _ _ _)
+          let both = sym y.2 ∙ z.1
+          let is : y.1 ≡ z.0 = cc only both
+          have [ "heap" ] [ "layout" ] (heap_apart _ _ ⨾ first _ ⨾ second _)
+          are_apart ← learn [ "layout" ] (layout_apart (shapes w.memory))
+          flag ← learn [ "layout", "known" ] (
+              mono itself (from_view _ (variable_objective _ _ _ _))
+              ⨾ layout_exposed (shapes w.memory) y.1 y.0)
+          let shown : z.2.it.exposed ≡ true =
+              sym (ap (λ o. is_exposed (shape_of o)) (ap (get_elem? w.memory) is ∙ z.2.got)) ∙ flag
+          let mine = exposed_inside z.2.it p.address (z.2.mapped p.address grind) shown
+          let found = finds_one (exposes p.address) z.2.it mine w.memory 0 z.0 z.2.got
+          let one : found.0 ≡ z.0 =
+              are_apart found.0 z.0 p.address
+                (ap (λ o. occupies (shape_of o) p.address) found.3
+                  ∙ occupied found.1 p.address found.4)
+                (ap (λ o. occupies (shape_of o) p.address) z.2.got ∙ occupied z.2.it p.address mine)
+          let sum : found.0 + 0 ≡ z.0 = omega only one
+          exact [] (
+              give (
+                plain_done me (find_exposed p.address) tt w p w.memory none w.history
+                  (ap (λ o. succeeds {A = Pointer × Memory} (cast_pointer p.address o, w.memory))
+                      found.2
+                    ∙ ap (λ r. succeeds {A = Pointer × Memory} (r, w.memory))
+                        (ap (λ b. pointer_into b p.address) sum ∙ pointer_in p z.1))
+                  refl refl))
+      where
+        exposed_inside :
+            (it : Block) (a : ℕ) → has_address it a ≡ true → it.exposed ≡ true → exposes a it ≡ true
+        exposed_inside it a mapped shown = grind only (mapped, shown)
+
+        occupied : (it : Block) (a : ℕ) → exposes a it ≡ true → occupies (some it) a ≡ true
+        occupied it a e = grind only e
+
+    pub heap_find_static : (id : StaticId) (p : Pointer)
+        → M.static_pointer id ≡ some p
+        → heap_state w.memory w.history
+          ⊢ truth (perform_plain D.target me (find_static id) tt w ≡ done (p, w))
+    heap_find_static id p is =
+        heap_apart _ _
+        ⨾ second _
+        ⨾ for_each λ placed.
+          let there = (placed id p is).0 in
+          let one = labeled_static id there.1 (get_elem? w.memory there.0) there.2 in
+          let found = finds_one (holds_static id) one.0 one.2 w.memory 0 there.0 one.1 in
+          let sum : found.0 + 0 ≡ found.0 = omega in
+          let same_pointer =
+            (placed id p is).1 found.0 found.1.addresses
+              (ap (λ o. label_of (shape_of o)) found.3 ∙ static_label id found.1 found.4) in
+          forget
+          ⨾ give (
+              plain_done me (find_static id) tt w p w.memory none w.history
+                (ap
+                    (λ o. and_with (required o) λ (it : BlockId × Block).
+                      succeeds {A = Pointer × Memory}
+                        (pointer_into it.0 it.1.addresses.start, w.memory))
+                    found.2
+                  ∙ ap (λ r. succeeds {A = Pointer × Memory} (r, w.memory))
+                      (ap (λ b. pointer_into b found.1.addresses.start) sum ∙ same_pointer))
+                refl refl)

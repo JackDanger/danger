@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A neat tree frees the storage that it allocates, and asks for nothing just after a wait.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Operations use
+    Call, Op, end_of_scope, for_scope, for_tables, on_world, plain, remap_pages, reserve, spawn,
+    wait
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, map_pages, unmap_pages
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Refinement use then
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleTrees.Node use Arity, Choice, choose, fault, fin, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, iterate_unfold, root-bind, root-node
+from RattleTrees.Tree use iterate, node, pure, root, ◌>>=◌
+from native.Bool use ltb
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Effect : Type 0 where
+  pushes pops sleeps requests no_effect : Effect
+
+abbrev pub effect_of : (Op ⊕ Call).Operation → Effect
+effect_of (inl (on_world (plain (allocate_stack _ _)))) = pushes
+effect_of (inl (reserve (for_scope _))) = pushes
+effect_of (inl (on_world (plain (free_stack _ _)))) = pops
+effect_of (inl (reserve end_of_scope)) = pops
+effect_of (inl (on_world (wait _ _ _))) = sleeps
+effect_of (inl (on_world (plain (map_pages _)))) = requests
+effect_of (inl (on_world (plain (unmap_pages _ _)))) = requests
+effect_of (inl (on_world (remap_pages _ _ _))) = requests
+effect_of (inl (spawn _ _)) = requests
+effect_of (inl (reserve for_tables)) = requests
+effect_of _ = no_effect
+
+-- The depth counts open storage. The mode says whether the thread may be asleep, and a loose tree
+-- ignores it.
+abbrev pub permits : (loose : Bool) → Effect → (depth : ℕ) (mode later : Bool) → Bool
+permits _ pops depth _ _ = ltb 0 depth
+permits loose sleeps _ _ later = loose || later
+permits loose requests _ mode _ = loose || not mode
+permits _ _ _ _ _ = true
+
+abbrev pub depth_after : Effect → ℕ → ℕ
+depth_after pushes depth = suc depth
+depth_after pops (suc depth) = depth
+depth_after _ depth = depth
+
+abbrev pub Obeys :
+    {A : Type 0} (loose : Bool) (Next : ℕ → Bool → Code A → Type 0) (base : ℕ) (final : Bool)
+    (depth : ℕ) (mode : Bool)
+    → Root A
+    → Type 0
+Obeys _ _ base final depth mode (ret _) = (base ≡ depth) × (final ≡ mode)
+Obeys _ _ _ _ _ _ fault = Unit
+Obeys _ Next _ _ depth mode (choose arity next) =
+    (choice : Choice arity) → Next depth mode (next choice)
+Obeys loose Next _ _ depth mode (op o next) =
+    (later : Bool) × (permits loose (effect_of o) depth mode later ≡ true)
+    × ((answer : (Op ⊕ Call).Answer o) → Next (depth_after (effect_of o) depth) later (next answer))
+
+-- It starts at `depth` and `mode`, and returns at `base` and `final`.
+pub record Neat {A : Type 0} (loose : Bool) (base : ℕ) (final : Bool) (depth : ℕ) (mode : Bool)
+    (code : Code A) : Type 1 where
+  pub Holds : ℕ → Bool → Code A → Type 0
+  pub start : Holds depth mode code
+  pub obeys :
+      (d : ℕ) (m : Bool) (t : Code A) → Holds d m t → Obeys loose Holds base final d m (root t)
+
+obeys_weaken :
+    {A : Type 0} (loose : Bool) (P Q : ℕ → Bool → Code A → Type 0) (base : ℕ) (final : Bool) (d : ℕ)
+    (m : Bool)
+    → ((d : ℕ) (m : Bool) (t : Code A) → P d m t → Q d m t)
+    → (n : Root A) → Obeys loose P base final d m n
+    → Obeys loose Q base final d m n
+obeys_weaken _ _ _ _ _ _ _ _ (ret _) h = h
+obeys_weaken _ _ _ _ _ _ _ _ fault h = h
+obeys_weaken _ _ _ _ _ _ _ f (choose _ _) h = λ c. f _ _ _ (h c)
+obeys_weaken _ _ _ _ _ _ _ f (op _ _) (later, ok, h) = (later, ok, λ a. f _ _ _ (h a))
+
+obeys_then :
+    {A B : Type 0} (loose : Bool) (P : ℕ → Bool → Code A → Type 0) (Q : ℕ → Bool → Code B → Type 0)
+    (middle : ℕ) (between : Bool) (base : ℕ) (final : Bool) (d : ℕ) (m : Bool) (k : A → Code B)
+    → ((a : A) → Obeys loose Q base final middle between (root (k a)))
+    → ((d : ℕ) (m : Bool) (t : Code A) → P d m t → Q d m (t >>= k))
+    → (n : Root A) → Obeys loose P middle between d m n
+    → Obeys loose Q base final d m (then n k)
+obeys_then loose _ Q _ _ base final _ _ k ends _ (ret a) (p, q) =
+    coe 0 1 (i. Obeys loose Q base final (p i) (q i) (root (k a))) (ends a)
+obeys_then _ _ _ _ _ _ _ _ _ _ _ _ fault _ = tt
+obeys_then _ _ _ _ _ _ _ _ _ _ _ f (choose _ _) h = λ c. f _ _ _ (h c)
+obeys_then _ _ _ _ _ _ _ _ _ _ _ f (op _ _) (later, ok, h) = (later, ok, λ a. f _ _ _ (h a))
+
+mod _ {A : Type 0} {loose : Bool} {base : ℕ} {final : Bool} where
+  neat_node : {I : Type 0} {depth inner : ℕ} {mode later : Bool} {next : I → Code A} (n : Root A)
+      → ((i : I) → Neat loose base final inner later (next i))
+      → ((P : ℕ → Bool → Code A → Type 0)
+          → ((i : I) → P inner later (next i))
+          → Obeys loose P base final depth mode n)
+      → Neat loose base final depth mode (node n)
+  neat_node {I} {depth} {mode} n h first = record {
+    Holds = P;
+    start = inl (refl, refl, root-node n);
+    obeys = goes;
+  }
+    where
+      P : ℕ → Bool → Code A → Type 0
+      P d m t = ((depth ≡ d) × (mode ≡ m) × (root t ≡ n)) ⊎ ((i : I) × (h i).Holds d m t)
+
+      goes : (d : ℕ) (m : Bool) (t : Code A) → P d m t → Obeys loose P base final d m (root t)
+      goes _ _ _ (inl (p, q, r)) =
+          coe 0 1 (i. Obeys loose P base final (p i) (q i) (sym r i))
+            (first P λ i. inr (i, (h i).start))
+      goes d m t (inr (i, r)) =
+          obeys_weaken loose (h i).Holds P base final d m (λ _ _ _ it. inr (i, it)) (root t)
+            ((h i).obeys d m t r)
+
+  pub neat_pure : (a : A) → Neat loose base final base final (pure a)
+  neat_pure a =
+      neat_node {I = ⊥} {inner = 0} {later = false} {next = absurd} (ret a) (λ never. absurd never)
+        λ _ _. (refl, refl)
+
+  pub neat_fault : {depth : ℕ} {mode : Bool} → Neat {A = A} loose base final depth mode (node fault)
+  neat_fault =
+      neat_node {I = ⊥} {inner = 0} {later = false} {next = absurd} fault (λ never. absurd never)
+        λ _ _. tt
+
+  pub neat_choose : {depth : ℕ} {mode : Bool} (arity : Arity) (next : Choice arity → Code A)
+      → ((choice : Choice arity) → Neat loose base final depth mode (next choice))
+      → Neat loose base final depth mode (node (choose arity next))
+  neat_choose arity next h = neat_node (choose arity next) h λ _ it. it
+
+  pub neat_op :
+      {depth : ℕ} {mode : Bool} (o : (Op ⊕ Call).Operation) {next : (Op ⊕ Call).Answer o → Code A}
+      (later : Bool)
+      → permits loose (effect_of o) depth mode later ≡ true
+      → ((answer : (Op ⊕ Call).Answer o)
+          → Neat loose base final (depth_after (effect_of o) depth) later (next answer))
+      → Neat loose base final depth mode (node (op o next))
+  neat_op o {next} later ok h = neat_node (op o next) h λ _ it. (later, ok, it)
+
+  pub neat_bind :
+      {B : Type 0} {depth middle : ℕ} {mode between : Bool} {code : Code B} {k : B → Code A}
+      → Neat loose middle between depth mode code
+      → ((b : B) → Neat loose base final middle between (k b))
+      → Neat loose base final depth mode (code >>= k)
+  neat_bind {B} {middle} {between} {code} {k} first second = record {
+    Holds = P;
+    start = inl (code, first.start, refl);
+    obeys = goes;
+  }
+    where
+      P : ℕ → Bool → Code A → Type 0
+      P d m u =
+          ((t : Code B) × first.Holds d m t × (u ≡ (t >>= k))) ⊎ ((b : B) × (second b).Holds d m u)
+
+      later : (b : B) (d : ℕ) (m : Bool) (u : Code A)
+          → (second b).Holds d m u
+          → Obeys loose P base final d m (root u)
+      later b d m u r =
+          obeys_weaken loose (second b).Holds P base final d m (λ _ _ _ it. inr (b, it)) (root u)
+            ((second b).obeys d m u r)
+
+      goes : (d : ℕ) (m : Bool) (u : Code A) → P d m u → Obeys loose P base final d m (root u)
+      goes d m _ (inl (t, r, p)) =
+          subst (Obeys loose P base final d m) (sym (ap root p ∙ root-bind t k)) (
+            obeys_then loose first.Holds P middle between base final d m k
+              (λ b. later b _ _ _ (second b).start) (λ _ _ t r. inl (t, r, refl)) (root t)
+              (first.obeys d m t r))
+      goes d m u (inr (b, r)) = later b d m u r
+
+  pub neat_iterate : {B : Type 0} (f : B → Code (B ⊎ A))
+      → ((b : B) → Neat loose base final base final (f b))
+      → (b : B) → Neat loose base final base final (iterate f b)
+  neat_iterate {B} f body b = record { Holds = P; start = begins b; obeys = goes }
+    where
+      P : ℕ → Bool → Code A → Type 0
+      P d m u = (b : B) × (t : Code (B ⊎ A)) × (body b).Holds d m t × (u ≡ (t >>= again f))
+
+      begins : (b : B) → P base final (iterate f b)
+      begins b = (b, f b, (body b).start, iterate_unfold f b)
+
+      at_end : (it : B ⊎ A) → Obeys loose P base final base final (root (again f it))
+      at_end (inl b) =
+          subst (Obeys loose P base final base final)
+            (sym (root-node (choose (fin 0) λ _. iterate f b))) λ _. begins b
+      at_end (inr a) =
+          subst (Obeys loose P base final base final) (sym (root-node (ret a))) (refl, refl)
+
+      goes : (d : ℕ) (m : Bool) (u : Code A) → P d m u → Obeys loose P base final d m (root u)
+      goes d m _ (b, t, r, p) =
+          subst (Obeys loose P base final d m) (sym (ap root p ∙ root-bind t (again f))) (
+            obeys_then loose (body b).Holds P base final base final d m (again f) at_end
+              (λ _ _ t r. (b, t, r, refl)) (root t) ((body b).obeys d m t r))
+
+-- The same of a tree's root, which is what a thread holds.
+pub record NeatRoot (loose : Bool) (depth : ℕ) (mode : Bool) (n : Root Value) : Type 1 where
+  pub final : Bool
+  pub Holds : ℕ → Bool → Code Value → Type 0
+  pub now : Obeys loose Holds 0 final depth mode n
+  pub obeys :
+      (d : ℕ) (m : Bool) (t : Code Value) → Holds d m t → Obeys loose Holds 0 final d m (root t)
+
+pub neat_root : {loose final mode : Bool} {depth : ℕ} {code : Code Value}
+    → Neat loose 0 final depth mode code
+    → NeatRoot loose depth mode (root code)
+neat_root {final} it = record {
+  final = final;
+  Holds = it.Holds;
+  now = it.obeys _ _ _ it.start;
+  obeys = it.obeys;
+}
+
+pub neat_child :
+    {depth inner : ℕ} {loose mode later : Bool} {n : Root Value} {code : Code Value}
+    (it : NeatRoot loose depth mode n)
+    → it.Holds inner later code
+    → NeatRoot loose inner later (root code)
+neat_child it h = record {
+  final = it.final;
+  Holds = it.Holds;
+  now = it.obeys _ _ _ h;
+  obeys = it.obeys;
+}

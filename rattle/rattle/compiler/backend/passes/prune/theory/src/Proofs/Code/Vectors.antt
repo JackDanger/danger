@@ -1,0 +1,481 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A vector operation has the same plan in both programs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Action, as_pointer
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Sha256 use rounds, schedule
+from RattleDenotation.Vectors use
+    Plan, Vector, as_all_ones, as_index, as_vector, build, fold_from, for_lanes, in_lane, is_active,
+    just, just_words, lane_of, lane_pointer, loads, plan_for, read_lane, read_lane_as, read_numbers,
+    read_vector, read_words, shuffled, stores
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use bind, only_if
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Mask, Operand, Rvalue, Ty, VectorOp, u32
+from RattleLanguage.Types use Environment, array_of, scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, bool, int, to_values, unit
+from RattlePruning.Names use in_mask, in_operand, in_rvalue, in_type, in_vector
+from RattlePruning.Proofs.Code.Contexts use same_has_type, type_layouts_agree
+from RattlePruning.Proofs.Code.Encoding use decodes, encodes
+from RattlePruning.Proofs.Code.Operands use
+    from_values_is_live, pointer_is_live, reads_agree, to_values_is_live
+from RattlePruning.Proofs.Code.Operators use binary_is_live, gives_in_is_live
+from RattlePruning.Proofs.Code.Rvalues use rvalues_agree
+from RattlePruning.Proofs.Code.Types use concrete_is_live
+from RattlePruning.Proofs.Live use
+    Agree, Anything, Chosen, Every, IfSome, LiveAction, LiveLocals, LiveNames, LivePointer,
+    LiveTerms, LiveValue, Scene, new_context, old_context
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_cond, agree_itself, agree_none, agree_only_if, agree_some, every_both,
+    every_cons, every_gathered, every_head, every_left, every_map, every_right, every_tail,
+    everything, holds_at, no_element, whatever
+from RattlePruning.Selections use by_rvalue, by_vector
+from RattleTables.Table use gather
+from RattleTrees.Node use ret
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub LivePlan : Scene → Plan → Type 0
+LivePlan scene plan =
+    Every (IfSome (LiveAction scene)) plan.lanes
+    × ((values : List Value)
+        → Every (LiveValue scene) values
+        → LiveValue scene (plan.result values))
+
+mod _ (scene : Scene) where
+  abbrev Values : List Value → Type 0
+  Values = Every (LiveValue scene)
+
+  abbrev LiveVector : Vector → Type 0
+  LiveVector it = LiveNames scene (in_type it.lane_type) × Values it.values
+
+  vector_is_live : (value : Value) → LiveValue scene value → Holds LiveVector (as_vector value)
+  vector_is_live (aggregate (simd_of (scalar _) _) _ values) live =
+      agree_some _ (live.0, from_values_is_live scene values live.1)
+  vector_is_live _ _ = agree_none
+
+  lane_is_live : (count lane : ℕ) (value : Value)
+      → LiveValue scene value
+      → Holds (LiveValue scene) (lane_of count lane value)
+  lane_is_live _ lane (aggregate (simd_of (scalar _) _) _ values) live =
+      agree_cond _ _ _ _ _ _ refl (holds_at _ lane (from_values_is_live scene values live.1))
+        agree_none
+  lane_is_live _ _ _ live = agree_some _ live
+
+  just_is_live : (value : Value) → LiveValue scene value → Holds (LivePlan scene) (just value)
+  just_is_live _ live = agree_some _ (no_element, λ _ _. live)
+
+  words_are_live : (words : List ℕ) → Holds (LivePlan scene) (just_words words)
+  words_are_live words = just_is_live _ (no_element,
+      to_values_is_live scene _
+        (every_map (λ n. int u32 (pos n)) words (λ _ _. tt) (everything words)))
+
+  lanes_agree : (count : ℕ) (f g : ℕ → Option Action)
+      → ((lane : ℕ) → Agree (LiveAction scene) (f lane) (g lane))
+      → (for_lanes count f ≡ for_lanes count g)
+        × Every (IfSome (LiveAction scene)) (for_lanes count g)
+  lanes_agree zero _ _ _ = (refl, no_element)
+  lanes_agree (suc count) f g each =
+      let later = lanes_agree count (λ i. f (suc i)) (λ i. g (suc i)) λ i. each (suc i) in
+      (λ i. (each 0).same i ∷ later.0 i, every_cons (each 0).holds later.1)
+
+  all_ones_is_live : (ty : Ty) (action : Action) → Holds (LiveAction scene) (as_all_ones ty action)
+  all_ones_is_live (Ty.int _) (ret (bool _)) = agree_some _ tt
+  all_ones_is_live _ _ = agree_none
+
+  fold_is_live : (operator : BinaryOp) (first : Value) (values : List Value)
+      → LiveValue scene first
+      → Holds (LiveValue scene) (fold_from operator first values)
+  fold_is_live _ _ [] live = agree_some _ live
+  fold_is_live operator first (next ∷ rest) _ =
+      agree_bind _ _ _ _ (binary_is_live scene operator first next)
+        λ value. fold_is_live operator value rest
+
+  either : (test : Bool) (a b : Value)
+      → LiveValue scene a
+      → LiveValue scene b
+      → LiveValue scene (cond test a b)
+  either true _ _ first _ = first
+  either false _ _ _ second = second
+
+  get_or_is_live : (values : List Value) (index : ℕ) (other : Value)
+      → Values values
+      → LiveValue scene other
+      → LiveValue scene (get_or values index other)
+  get_or_is_live [] _ _ _ live = live
+  get_or_is_live (_ ∷ _) zero _ all _ = every_head all
+  get_or_is_live (_ ∷ rest) (suc index) other all live =
+      get_or_is_live rest index other (every_tail all) live
+
+  take_is_live : (count : ℕ) (values : List Value) → Values values → Values (take count values)
+  take_is_live zero _ _ = no_element
+  take_is_live (suc _) [] _ = no_element
+  take_is_live (suc count) (_ ∷ rest) all =
+      every_cons (every_head all) (take_is_live count rest (every_tail all))
+
+  drop_is_live : (count : ℕ) (values : List Value) → Values values → Values (drop count values)
+  drop_is_live zero _ all = all
+  drop_is_live (suc _) [] all = all
+  drop_is_live (suc count) (_ ∷ rest) all = drop_is_live count rest (every_tail all)
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) (locals : Locals)
+    (live_locals : LiveLocals scene locals) where
+  abbrev Named : Operand → Type 0
+  Named source = LiveNames scene (in_operand source)
+
+  reads : (source : Operand)
+      → Named source
+      → Agree
+          (LiveValue scene)
+          (read (new_context scene terms) locals source)
+          (read (old_context scene terms) locals source)
+  reads = reads_agree scene terms live_terms locals live_locals
+
+  split :
+      (sources : List Operand) → LiveNames scene (gather in_operand sources) → Every Named sources
+  split = every_gathered in_operand
+
+  mod _ (destination : Ty) (nans : ℕ) (typed : LiveNames scene (in_type destination)) where
+    vectors : (source : Operand)
+        → Named source
+        → Agree
+            (LiveVector scene)
+            (read_vector (new_context scene terms) locals destination nans source)
+            (read_vector (old_context scene terms) locals destination nans source)
+    vectors source names = agree_bind _ _ _ _ (reads source names) (vector_is_live scene)
+
+    lanes : (source : Operand) (count lane : ℕ)
+        → Named source
+        → Agree
+            (LiveValue scene)
+            (read_lane (new_context scene terms) locals destination nans source count lane)
+            (read_lane (old_context scene terms) locals destination nans source count lane)
+    lanes source count lane names =
+        agree_bind _ _ _ _ (reads source names) (lane_is_live scene count lane)
+
+    typed_lanes : (ty : Ty) (source : Operand) (count lane : ℕ)
+        → LiveNames scene (in_type ty)
+        → Named source
+        → Agree
+            (LiveValue scene)
+            (read_lane_as (new_context scene terms) locals destination nans ty source count lane)
+            (read_lane_as (old_context scene terms) locals destination nans ty source count lane)
+    typed_lanes ty source count lane own names =
+        agree_bind _ _ _ _ (lanes source count lane names) λ value live.
+          agree_only_if _ _ value (same_has_type scene terms live_terms value ty own) live
+
+    indices : (source : Operand)
+        → Named source
+        → Agree Anything
+            (bind (read (new_context scene terms) locals source) as_index)
+            (bind (read (old_context scene terms) locals source) as_index)
+    indices source names =
+        agree_bind _ _ _ _ (reads source names) λ value _. whatever (as_index value)
+
+    lane_indices : (source : Operand) (count lane : ℕ)
+        → Named source
+        → Agree Anything
+            (bind
+              (read_lane (new_context scene terms) locals destination nans source count lane)
+              as_index)
+            (bind
+              (read_lane (old_context scene terms) locals destination nans source count lane)
+              as_index)
+    lane_indices source count lane names =
+        agree_bind _ _ _ _ (lanes source count lane names) λ value _. whatever (as_index value)
+
+    masks : (mask : Mask) (count lane : ℕ)
+        → LiveNames scene (in_mask mask)
+        → Agree Anything
+            (is_active (new_context scene terms) locals destination nans mask count lane)
+            (is_active (old_context scene terms) locals destination nans mask count lane)
+    masks (Mir.true_lanes source) count lane names =
+        agree_bind _ _ _ _ (lanes source count lane names) λ _ _. whatever _
+    masks (Mir.top_bits source) count lane names =
+        agree_bind _ _ _ _ (lanes source count lane names) λ _ _. whatever _
+    masks (Mir.set_bits source) _ _ names =
+        agree_bind _ _ _ _ (reads source names) λ _ _. whatever _
+    masks (Mir.first_lanes source) _ _ names =
+        agree_bind _ _ _ _ (indices source names) λ _ _. whatever _
+
+    in_lanes : (rvalue : Rvalue) (count lane : ℕ)
+        → Chosen scene (by_rvalue rvalue)
+        → LiveNames scene (in_rvalue rvalue)
+        → Agree
+            (LiveAction scene)
+            (in_lane (new_context scene terms) locals destination nans rvalue count lane)
+            (in_lane (old_context scene terms) locals destination nans rvalue count lane)
+    in_lanes rvalue count lane chosen names =
+        agree_cond _ _ _ _ _ _ refl
+          (rvalues_agree scene terms live_terms (λ local. bind (locals local) (lane_of count lane))
+            (λ local.
+              (agree_bind _ _ _ _ (agree_itself (locals local) (live_locals local))
+                (lane_is_live scene count lane)).holds)
+            rvalue chosen names)
+          agree_none
+
+    addresses : (is_scattered : Bool) (source : Operand) (count lane size : ℕ)
+        → Named source
+        → Agree
+            (LivePointer scene)
+            (lane_pointer
+              (new_context scene terms)
+              locals destination nans is_scattered source count lane size)
+            (lane_pointer
+              (old_context scene terms)
+              locals destination nans is_scattered source count lane size)
+    addresses true source count lane _ names =
+        agree_bind _ _ _ _ (lanes source count lane names) (pointer_is_live scene)
+    addresses false source _ _ _ names =
+        agree_bind _ _ _ _ (agree_bind _ _ _ _ (reads source names) (pointer_is_live scene))
+          λ _ live. agree_some _ live
+
+    builds : (f g : Ty → ℕ → ℕ → Option Action)
+        → ((ty : Ty) (count lane : ℕ)
+            → LiveNames scene (in_type ty)
+            → Agree (LiveAction scene) (f ty count lane) (g ty count lane))
+        → Agree
+            (LivePlan scene)
+            (build (new_context scene terms) locals destination nans f)
+            (build (old_context scene terms) locals destination nans g)
+    builds f g each =
+        agree_bind _ _ _ _ (concrete_is_live scene terms destination live_terms typed) (elim [
+          | simd_of (scalar ty) count ↦ λ own.
+              let it = lanes_agree scene count (f ty count) (g ty count) λ i. each ty count i own in
+              record {
+                same = λ i. some (record {
+                  lanes = it.0 i;
+                  result = λ values. aggregate (simd_of (scalar ty) count) 0 (to_values values);
+                });
+                holds = (it.1, λ values live. (own, to_values_is_live scene values live));
+              }
+          | _ ↦ λ _. agree_none
+        ])
+
+    shuffles : (first second : Operand) (f g : ℕ → ℕ → Option ℕ)
+        → Named first
+        → Named second
+        → ((count lane : ℕ) → Agree Anything (f count lane) (g count lane))
+        → Agree
+            (LivePlan scene)
+            (shuffled (new_context scene terms) locals destination nans first second f)
+            (shuffled (old_context scene terms) locals destination nans first second g)
+    shuffles first second _ _ a b each = builds _ _ λ _ count lane _.
+        agree_bind _ _ _ _ (vectors first a) λ x left.
+          agree_bind _ _ _ _ (vectors second b) λ y right.
+            agree_bind _ _ _ _ (each count lane) λ index _.
+              agree_cond _ _ _ _ _ _ refl
+                (agree_bind _ _ _ _ (holds_at _ index (every_both x.values y.values left.1 right.1))
+                  λ _ it. agree_some _ it)
+                agree_none
+
+    gathers : (is_scattered : Bool) (mask : Mask) (pointer fallback : Operand)
+        → LiveNames scene (in_mask mask ++ gather in_operand [ pointer, fallback ])
+        → Agree
+            (LivePlan scene)
+            (loads
+              (new_context scene terms)
+              locals destination nans is_scattered mask pointer fallback)
+            (loads
+              (old_context scene terms)
+              locals destination nans is_scattered mask pointer fallback)
+    gathers is_scattered mask pointer fallback names =
+        let own = split [ pointer, fallback ] (every_right _ _ names) in
+        builds _ _ λ ty count lane lane_type.
+          agree_bind _ _ _ _ (masks mask count lane (every_left _ _ names)) λ active _.
+            agree_bind _ _ _ _
+              (typed_lanes ty fallback count lane lane_type (every_head (every_tail own)))
+              λ _ other.
+                agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms ty lane_type)
+                  λ layout it.
+                    agree_bind _ _ _ _
+                      (addresses is_scattered pointer count lane layout.size (every_head own))
+                      λ _ at.
+                        agree_cond active _ _ _ _ _ refl (agree_some _ (at, it.decodes))
+                          (agree_some _ other)
+
+    scatters : (is_scattered : Bool) (mask : Mask) (pointer source : Operand)
+        → LiveNames scene (in_mask mask ++ gather in_operand [ pointer, source ])
+        → Agree
+            (LivePlan scene)
+            (stores
+              (new_context scene terms)
+              locals destination nans is_scattered mask pointer source)
+            (stores
+              (old_context scene terms)
+              locals destination nans is_scattered mask pointer source)
+    scatters is_scattered mask pointer source names =
+        let own = split [ pointer, source ] (every_right _ _ names) in
+        agree_bind _ _ _ _ (vectors source (every_head (every_tail own))) λ vector live.
+          agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms vector.lane_type live.0)
+            λ layout it.
+              let count = length vector.values in
+              stored count _ _ λ lane.
+                agree_bind _ _ _ _ (masks mask count lane (every_left _ _ names)) λ active _.
+                  agree_bind _ _ _ _
+                    (addresses is_scattered pointer count lane layout.size (every_head own))
+                    λ _ at.
+                      agree_bind _ _ _ _
+                        (agree_bind _ _ _ _ (holds_at vector.values lane live.1)
+                          (encodes scene it (nans / 256 ^ (lane * layout.size))))
+                        λ _ bytes.
+                          agree_cond active _ _ _ _ _ refl (agree_some _ ((at, bytes), λ _ _. tt))
+                            (agree_some _ tt)
+      where
+        stored : (count : ℕ) (f g : ℕ → Option Action)
+            → ((lane : ℕ) → Agree (LiveAction scene) (f lane) (g lane))
+            → Agree
+                (LivePlan scene)
+                (some (record { lanes = for_lanes count f; result = λ _. unit }))
+                (some (record { lanes = for_lanes count g; result = λ _. unit }))
+        stored count f g each =
+            let it = lanes_agree scene count f g each in
+            record {
+              same = λ i. some (record { lanes = it.0 i; result = λ _. unit });
+              holds = (it.1, λ _ _. tt);
+            }
+
+    numbers : (ty : IntTy) (source : Operand)
+        → Named source
+        → Agree Anything
+            (read_numbers (new_context scene terms) locals destination nans ty source)
+            (read_numbers (old_context scene terms) locals destination nans ty source)
+    numbers _ source names = agree_bind _ _ _ _ (vectors source names) λ _ _. whatever _
+
+    words : (count : ℕ) (source : Operand)
+        → Named source
+        → Agree Anything
+            (read_words (new_context scene terms) locals destination nans count source)
+            (read_words (old_context scene terms) locals destination nans count source)
+    words _ source names = agree_bind _ _ _ _ (numbers u32 source names) λ _ _. whatever _
+
+    pub plans_agree : (operation : VectorOp)
+        → Chosen scene (by_vector operation)
+        → LiveNames scene (in_vector operation)
+        → Agree
+            (LivePlan scene)
+            (plan_for (new_context scene terms) locals destination nans operation)
+            (plan_for (old_context scene terms) locals destination nans operation)
+    plans_agree (Mir.each_lane rvalue) chosen names =
+        builds _ _ λ _ count lane _. in_lanes rvalue count lane chosen names
+    plans_agree (Mir.all_ones_if test) chosen names = builds _ _ λ ty count lane _.
+        agree_bind _ _ _ _ (in_lanes test count lane chosen names)
+          λ action _. all_ones_is_live scene ty action
+    plans_agree Mir.lane_indices _ _ =
+        builds _ _ (elim [ Ty.int _ ↦ λ _ _ _. agree_some _ tt | _ ↦ λ _ _ _. agree_none ])
+    plans_agree (VectorOp.select mask on_true on_false) _ names =
+        let own = split [ on_true, on_false ] (every_right _ _ names) in
+        builds _ _ λ ty count lane lane_type.
+          agree_bind _ _ _ _ (masks mask count lane (every_left _ _ names)) λ active _.
+            agree_bind _ _ _ _ (typed_lanes ty on_true count lane lane_type (every_head own)) λ a x.
+              agree_bind _ _ _ _
+                (typed_lanes ty on_false count lane lane_type (every_head (every_tail own)))
+                λ b y. agree_some _ (either scene active a b x y)
+    plans_agree (Mir.fold operator start source) _ names =
+        let own = split [ start, source ] names in
+        agree_bind _ _ _ _ (vectors source (every_head (every_tail own))) λ it _.
+          agree_bind _ _ _ _ (reads start (every_head own)) λ first live.
+            agree_bind _ _ _ _ (fold_is_live scene operator first it.values live) λ total sum.
+              agree_some _
+                (every_cons (gives_in_is_live scene (binary_mode operator) total sum).holds
+                    no_element,
+                  λ values all. get_or_is_live scene values 0 unit all tt)
+    plans_agree (Mir.get_lane source position) _ names =
+        let own = split [ source, position ] names in
+        agree_bind _ _ _ _ (vectors source (every_head own)) λ it live.
+          agree_bind _ _ _ _ (indices position (every_head (every_tail own)))
+            λ index _. agree_bind _ _ _ _ (holds_at it.values index live.1) (just_is_live scene)
+    plans_agree (Mir.set_lane source position value) _ names =
+        let own = split [ source, position, value ] names in
+        builds _ _ λ ty count lane lane_type.
+          agree_bind _ _ _ _ (indices position (every_head (every_tail own))) λ index _.
+            agree_bind _ _ _ _ (typed_lanes ty source count lane lane_type (every_head own)) λ a x.
+              agree_bind _ _ _ _ (reads value (every_head (every_tail (every_tail own)))) λ b y.
+                agree_cond _ _ _ _ _ _ refl (agree_some _ (either scene (eqb lane index) b a y x))
+                  agree_none
+    plans_agree (Mir.shuffle first second _) _ names =
+        let own = split [ first, second ] names in
+        shuffles first second _ _ (every_head own) (every_head (every_tail own)) λ _ _. whatever _
+    plans_agree (Mir.shuffle_by first second by) _ names =
+        let own = split [ first, second, by ] names in
+        shuffles first second _ _ (every_head own) (every_head (every_tail own))
+          λ count lane. lane_indices by count lane (every_head (every_tail (every_tail own)))
+    plans_agree (Mir.swizzle block table by) _ names =
+        let own = split [ table, by ] names in
+        builds _ _ λ _ count lane _. agree_bind _ _ _ _ (vectors table (every_head own)) λ it live.
+          agree_bind _ _ _ _ (lane_indices by count lane (every_head (every_tail own))) λ index _.
+            agree_bind _ _ _ _ (nothing it.lane_type) λ other zero_lane.
+              agree_bind _ _ _ _ (entries count lane it.values live.1 block)
+                λ list all. agree_some _ (get_or_is_live scene list index other all zero_lane)
+      where
+        nothing : (ty : Ty)
+            → Holds
+                (LiveValue scene)
+                (elim ty as (λ _. Option Value) [ Ty.int own ↦ some (int own (pos 0)) | _ ↦ none ])
+        nothing (Ty.int _) = agree_some _ tt
+        nothing _ = agree_none
+
+        entries : (count lane : ℕ) (values : List Value)
+            → Values scene values
+            → (block : Option ℕ)
+            → Holds (Values scene) (elim block as (λ _. Option (List Value)) [
+              | some size ↦
+                  only_if
+                    (eqb (length values) count && eqb (count % size) 0)
+                    (take size (drop (lane / size * size) values))
+              | none ↦ some values
+            ])
+        entries _ _ values all (some size) =
+            agree_only_if _ _ _ refl (take_is_live scene size _ (drop_is_live scene _ values all))
+        entries _ _ _ all none = agree_some _ all
+    plans_agree (Mir.to_bools mask) _ names =
+        builds _ _
+          λ _ count lane _. agree_bind _ _ _ _ (masks mask count lane names) λ _ _. agree_some _ tt
+    plans_agree (Mir.to_bitmask mask) _ names =
+        agree_bind {P = Anything} _ _ _ _
+          (agree_bind _ _ _ _ (vectors mask names) λ _ _. whatever _)
+          λ _ _. agree_cond _ _ _ _ _ _ refl (just_is_live scene _ tt) agree_none
+    plans_agree (Mir.from_array source) _ names = agree_bind _ _ _ _ (reads source names) (elim [
+      | aggregate (array_of _ _) _ _ ↦ λ live. just_is_live scene _ live
+      | _ ↦ λ _. agree_none
+    ])
+    plans_agree (Mir.to_array source) _ names = agree_bind _ _ _ _ (reads source names) (elim [
+      | aggregate (simd_of _ _) _ _ ↦ λ live. just_is_live scene _ live
+      | _ ↦ λ _. agree_none
+    ])
+    plans_agree (Mir.reinterpret source) _ names =
+        agree_bind _ _ _ _ (vectors source names) λ it live.
+          agree_bind _ _ _ _
+            (type_layouts_agree scene terms live_terms (Mir.simd it.lane_type (length it.values))
+              live.0)
+            λ _ before.
+              agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms destination typed)
+                λ _ later.
+                  agree_bind _ _ _ _
+                    (agree_bind _ _ _ _
+                      (agree_bind _ _ _ _ (reads source names) (encodes scene before nans))
+                      (decodes scene later))
+                    λ value own.
+                      agree_cond _ _ _ _ _ _ refl (just_is_live scene value own) agree_none
+    plans_agree (Mir.masked_load mask pointer fallback) _ names =
+        gathers false mask pointer fallback names
+    plans_agree (VectorOp.gather mask pointer fallback) _ names =
+        gathers true mask pointer fallback names
+    plans_agree (Mir.masked_store mask pointer source) _ names =
+        scatters false mask pointer source names
+    plans_agree (Mir.scatter mask pointer source) _ names = scatters true mask pointer source names
+    plans_agree (Mir.sha256_rounds state sums) _ names =
+        let own = split [ state, sums ] names in
+        agree_bind _ _ _ _ (words 8 state (every_head own)) λ a _.
+          agree_bind _ _ _ _ (words 4 sums (every_head (every_tail own)))
+            λ b _. words_are_live scene (rounds a b)
+    plans_agree (Mir.sha256_schedule source) _ names =
+        agree_bind _ _ _ _ (words 16 source names) λ a _. words_are_live scene (schedule a)

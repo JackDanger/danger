@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for `mul_add` leaves its value in `rax`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, HasFloat, float_in, format_of, set_register, set_xmm
+from Rattle.x64_refinement.specs.Instructions use Rax, Xmm1, Xmm2
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_float
+from Rattle.x64_refinement.specs.Internal.Number.Float use FusedMulAdd, precision_of
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use MulAddValue
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, go, go_any, the_context
+from Rattle.x64_refinement.specs.Lemmas.Changes use Computes
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use run_from_xmm
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, mul_add_fits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsResult, float_in-pattern, float_operand, float_type, format_of-precision_of,
+    represents_result, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Floats use kind_of_float, same_format
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithValue, as_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Rvalues use computes, read_scalar
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, scalar_of
+from RattleDenotation.Context use has_type
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, gives_in, read_as
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, Format, canonicalize, fin, inf, nan
+from RattleLanguage.Floats use FloatTy, as_float, common_type, float_result
+from RattleLanguage.Operators use mul_add_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Mode, Operand, Ty, mul_add
+from RattleLanguage.Value use Provenance, Value, eqb_Format
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, false, true, ◌||◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+regroup_three :
+    {A D E : Type 0} (first second third : Option A) (f : A → A → A → Option D) (g : D → Option E)
+    → bind first (λ a. bind second λ b. bind third λ c. bind (f a b c) g)
+      ≡ bind (bind first λ a. bind second λ b. bind third (f a b)) g
+regroup_three (some _) (some _) (some _) _ _ = refl
+regroup_three _ _ _ _ _ = refl
+
+-- Only a NaN's bits are forgotten, and the result doesn't depend on them.
+by_seen_one : (f : Float → Float)
+    → ((x : Float) → f (canonicalize x) ≡ f x)
+    → (forgets : Bool) (x : Float) → f (seen forgets x) ≡ f x
+by_seen_one _ same true x = same x
+by_seen_one _ _ false _ = refl
+
+mod _ (format : Format) where
+  forgets_first : (y z x : Float)
+      → Arithmetic.mul_add format (canonicalize x) y z ≡ Arithmetic.mul_add format x y z
+  forgets_first (inf _) (inf _) (inf _) = refl
+  forgets_first _ _ (nan _ _ _) = refl
+  forgets_first _ _ _ = refl
+
+  forgets_second : (x z y : Float)
+      → Arithmetic.mul_add format x (canonicalize y) z ≡ Arithmetic.mul_add format x y z
+  forgets_second (inf _) (inf _) (inf _) = refl
+  forgets_second _ _ (nan _ _ _) = refl
+  forgets_second _ _ _ = refl
+
+  add_forgets : (x y : Float) → Arithmetic.add format x (canonicalize y) ≡ Arithmetic.add format x y
+  add_forgets (inf _) (inf _) = refl
+  add_forgets _ (nan _ _ _) = refl
+  add_forgets _ _ = refl
+
+  forgets_third : (x y z : Float)
+      → Arithmetic.mul_add format x y (canonicalize z) ≡ Arithmetic.mul_add format x y z
+  forgets_third (inf sign) y z = add_forgets (Arithmetic.mul format (inf sign) y) z
+  forgets_third (fin sign m e) (inf other) z =
+      add_forgets (Arithmetic.mul format (fin sign m e) (inf other)) z
+  forgets_third _ _ (nan _ _ _) = refl
+  forgets_third _ _ _ = refl
+
+  mul_add-seen : (a b c : Bool) (x y z : Float)
+      → Arithmetic.mul_add format (seen a x) (seen b y) (seen c z) ≡ Arithmetic.mul_add format x y z
+  mul_add-seen a b c x y z =
+      by_seen_one (λ it. Arithmetic.mul_add format it (seen b y) (seen c z))
+        (forgets_first (seen b y) (seen c z)) a x
+      ∙ by_seen_one (λ it. Arithmetic.mul_add format x it (seen c z)) (forgets_second x (seen c z))
+          b y
+      ∙ by_seen_one (Arithmetic.mul_add format x y) (forgets_third x y) c z
+
+-- The word holds this float, in this format.
+record HoldsFloat (format : Format) (word : ℕ) (x : Float) : Type 0 where
+  forgets : Bool
+  is_small : IsPattern format word
+  is : x ≡ seen forgets (of_bits format word)
+
+holds_float : (Public : Provenance → Type 0) (word : ℕ) (value : Value) (it : FloatTy × Float)
+    → Represents Public word value
+    → as_float value ≡ some it
+    → HoldsFloat it.0.format word it.1 × (scalar_of value ≡ some (a_float it.0.format))
+holds_float Public word value it represents is_float =
+    let (format, has_kind) = kind_of_float value it is_float in
+    let (forgets, found) = float_operand Public word value format represents has_kind in
+    let own : FloatTy × Float = (float_type format forgets, seen forgets (of_bits format word)) in
+    let same : own ≡ it = cc only (sym found.reads_as ∙ is_float) in
+    subst
+      (λ (pair : FloatTy × Float).
+        HoldsFloat pair.0.format word pair.1 × (scalar_of value ≡ some (a_float pair.0.format)))
+      same (record { forgets = forgets; is_small = found.is_small; is = refl }, has_kind)
+
+common_format :
+    (a b ty : FloatTy) → common_type a b ≡ some ty → (b.format ≡ a.format) × (ty.format ≡ a.format)
+common_format a b _ is_common =
+    let (are_equal, is_type) =
+      only_if_found (eqb_Format a.format b.format)
+        (float_type a.format (a.is_maybe_nan || b.is_maybe_nan)) is_common in
+    (same_format a.format b.format are_equal, ap (λ (it : FloatTy). it.format) (sym is_type))
+
+mul_add_agrees :
+    (Public : Provenance → Type 0) (mode : Mode) (format : Format) (a b c result : Value)
+    (p q r : ℕ)
+    → scalar_of a ≡ some (a_float format)
+    → Represents Public p a
+    → Represents Public q b
+    → Represents Public r c
+    → mul_add_value mode a b c ≡ some result
+    → IsPattern format p
+      × IsPattern format q
+      × IsPattern format r
+      × ((word : ℕ)
+          → IsResult format word
+              (Arithmetic.mul_add format (of_bits format p) (of_bits format q) (of_bits format r))
+          → Represents Public word result)
+mul_add_agrees Public mode format a b c result p q r has_kind is_a is_b is_c applies =
+    let (x, has_x, after_x) = bind_found (as_float a) _ applies in
+    let (y, has_y, after_y) = bind_found (as_float b) _ after_x in
+    let (z, has_z, after_z) = bind_found (as_float c) _ after_y in
+    let (ty, has_type, gives_result) =
+      bind_found (bind (common_type x.0 y.0) (common_type z.0)) _ after_z in
+    let (product, has_product, has_sum) =
+      bind_found (common_type x.0 y.0) (common_type z.0) has_type in
+    let (y_is_x, product_is_x) = common_format x.0 y.0 product has_product in
+    let (product_is_z, type_is_z) = common_format z.0 product ty has_sum in
+    let x_format : x.0.format ≡ format =
+      cc only (has_kind, (holds_float Public p a x is_a has_x).1) in
+    let z_format : z.0.format ≡ format = sym product_is_z ∙ product_is_x ∙ x_format in
+    let first = subst (λ f. HoldsFloat f p x.1) x_format (holds_float Public p a x is_a has_x).0 in
+    let second =
+      subst (λ f. HoldsFloat f q y.1) (y_is_x ∙ x_format) (holds_float Public q b y is_b has_y).0 in
+    let third = subst (λ f. HoldsFloat f r z.1) z_format (holds_float Public r c z is_c has_z).0 in
+    let exact_result =
+      Arithmetic.mul_add format (of_bits format p) (of_bits format q) (of_bits format r) in
+    let same : Arithmetic.mul_add format x.1 y.1 z.1 ≡ exact_result =
+      (λ i. Arithmetic.mul_add format (first.is i) (second.is i) (third.is i))
+      ∙ mul_add-seen format first.forgets second.forgets third.forgets (of_bits format p)
+          (of_bits format q) (of_bits format r) in
+    (first.is_small, second.is_small, third.is_small,
+      λ word is_result.
+        represents_result Public format word exact_result mode ty.is_maybe_nan result is_result (
+          ap (float_result mode (float_type format ty.is_maybe_nan)) (sym same)
+          ∙ subst
+              (λ f.
+                float_result mode (float_type f ty.is_maybe_nan) (Arithmetic.mul_add f x.1 y.1 z.1)
+                ≡ some result)
+              (type_is_z ∙ z_format) gives_result))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  run_mul_add : (kind : Scalar) (mode : Mode) (left right addend : Operand) (a b c result : Value)
+      → FusedMulAdd this.plan kind left right addend at from to
+      → scalar_of a ≡ some kind
+      → Expressions.read (the_context this) locals left ≡ some a
+      → Expressions.read (the_context this) locals right ≡ some b
+      → Expressions.read (the_context this) locals addend ≡ some c
+      → mul_add_value mode a b c ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_mul_add (a_float format) mode left right addend a b c result code has_kind has_a has_b has_c
+        applies rest =
+      run_load_scalar at _ ready Rax left a code.first.first has_a λ p is_a.
+        go code.first.rest tt tt refl
+          let t = set_xmm Xmm1 p (set_register Rax p s) in
+            run_load_scalar at _ {s = t} ready Rax right b code.rest.first.first has_b λ q is_b.
+              go code.rest.first.rest tt tt refl (
+                run_load_scalar at _ {s = set_xmm Xmm2 q (set_register Rax q t)} ready Rax addend c
+                  code.rest.rest.first.first has_c
+                  λ r is_c.
+                    let (has_p, has_q, has_r, represents) =
+                      mul_add_agrees (PublicIn this h.shared) mode format a b c result p q r
+                        has_kind is_a is_b is_c applies in
+                    let precision = precision_of format in
+                    let total =
+                      Arithmetic.mul_add format (of_bits format p) (of_bits format q)
+                        (of_bits format r) in
+                    let same : Arithmetic.mul_add (format_of precision) (float_in precision p)
+                          (float_in precision q) (float_in precision r)
+                        ≡ total =
+                      λ i.
+                        Arithmetic.mul_add (format_of-precision_of format i)
+                          (float_in-pattern format p has_p i) (float_in-pattern format q has_q i)
+                          (float_in-pattern format r has_r i) in
+                    go code.rest.rest.first.rest tt tt refl (
+                      go_any code.rest.rest.rest.first tt tt λ bits has_float.
+                        run_from_xmm at to format total code.rest.rest.rest.rest
+                          (mul_add_fits format (of_bits format p) (of_bits format q)
+                            (of_bits format r))
+                          (subst (HasFloat precision bits) same has_float)
+                          λ word is_result. as_word s word result (represents word is_result) rest))
+  run_mul_add _ _ _ _ _ _ _ _ _ never _ _ _ _ _ _ = absurd never
+
+pub mul_add_computes :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (mode : Mode) (ty : Ty) (left right addend : Operand)
+    → MulAddValue this.plan ty left right addend at from to
+    → Computes aim scope from to (mul_add mode ty left right addend)
+mul_add_computes at {this} aim scope from to mode ty left right addend code =
+    let value_of = Expressions.read (the_context this) in
+    computes at aim scope from to (mul_add mode ty left right addend) mode
+      (λ locals. bind (read_as (the_context this) locals ty left) λ a.
+        bind (value_of locals right) λ b. bind (value_of locals addend) (mul_add_value mode a b))
+      (λ locals.
+        regroup_three (read_as (the_context this) locals ty left) (value_of locals right)
+          (value_of locals addend) (mul_add_value mode) (gives_in mode))
+      λ locals _ _ _ result ready is_result rest.
+        let (a, has_a, after_a) =
+          bind_found (read_as (the_context this) locals ty left) _ is_result in
+        let (b, has_b, after_b) = bind_found (value_of locals right) _ after_a in
+        let (c, has_c, applies) =
+          bind_found (value_of locals addend) (mul_add_value mode a b) after_b in
+        let (is_read, is_kind) = read_scalar this locals ty left a has_a in
+        run_mul_add at to ready _ mode left right addend a b c result code.code (is_kind code.fact)
+          is_read has_b has_c applies rest

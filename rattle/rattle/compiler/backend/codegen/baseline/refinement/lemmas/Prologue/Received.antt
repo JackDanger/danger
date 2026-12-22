@@ -1,0 +1,310 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A parameter that came in words is in place once they are saved.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use byte_count, load, wrap
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, IsStart, Passing, Signature, Slot, by_address, bytes_from, float_slot, in_float,
+    in_many_words, in_two_words, in_word, next_slot, next_word, not_passed, passing_by_size,
+    stack_slot, take_next, word_bytes, word_slot
+from Rattle.x64_refinement.specs.Instructions use Bits8, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use IsScalar, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, Scalar, ShapeId, SparesAreClosed, a_float, fixed_repr, local_repr, local_ty, no_repr,
+    own_signature, passing_of, scalar_repr, type_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Prologue use is_by_address, local_passing, taken_by
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, DescribedIn, HoldsIn, PublicIn, Shared, entry_core, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Invariant use CanHold, home_address, own_exists, typed_repr
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    HasSignature, IsReceived, extend_if_scalar, first_heap, first_word, passed_word, second_word
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use
+    SuitsSize, has_argument, parameter_exists, suits_size, type_of_local, word_count
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, extend, holds_moves, holds_of_represents, holds_unit, own_layout,
+    represents_of_holds, represents_word, scalar_size, value_size, word_bytes-load
+from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
+from RattleDenotation.Denotation use can_start
+from RattleFunction.Agreement use Encodes, is_private
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Layout use both_true
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleLists.Elements use still_at
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+load-suc : (count address : ℕ) (bytes : ℕ → ℕ)
+    → load (suc count) address bytes ≡ bytes address % 256 + 256 * load count (address + 1) bytes
+unfolding load
+load-suc _ _ _ = refl
+
+pub load-add : (low high address : ℕ) (bytes : ℕ → ℕ)
+    → load (high + low) address bytes
+      ≡ load low address bytes + 256 ^ low * load high (address + low) bytes
+load-add zero high address bytes = grind_qf only (load-lt 0 address bytes)
+load-add (suc low) high address bytes =
+    let same : address + 1 + low ≡ address + suc low = omega in
+    grind only (load-suc (high + low) address bytes, load-suc low address bytes,
+      rw same at (load-add low high (address + 1) bytes))
+
+pub unwrapped : (word : ℕ) → word < 2 ^ 64 → wrap word ≡ word
+unwrapped _ is_word = omega only is_word
+
+pub at_most_a_word : (w : Width) → (0 < byte_count w) × (byte_count w ≤ 8)
+at_most_a_word Bits8 = omega
+at_most_a_word _ = omega
+
+pub is_some_found :
+    {A : Type 0} (option : Option A) → is_some option ≡ true → (a : A) × (option ≡ some a)
+is_some_found (some a) _ = (a, refl)
+is_some_found none found = absurd (cc only found)
+
+pub types_at : (context : Context) (values : List Value) (types : List Ty)
+    → have_types context values types ≡ true
+    → (length values ≡ length types)
+      × ((index : ℕ) (value : Value)
+          → get_elem? values index ≡ some value
+          → (ty : Ty) × (get_elem? types index ≡ some ty) × (has_type context value ty ≡ true))
+types_at _ [] [] _ = (refl, λ _ _ found. absurd (cc only found))
+types_at _ [] (_ ∷ _) are_typed = absurd (cc only are_typed)
+types_at _ (_ ∷ _) [] are_typed = absurd (cc only are_typed)
+types_at context (first ∷ values) (ty ∷ types) are_typed =
+    let (is_typed, others) =
+      both_true x86_64 (has_type context first ty) (have_types context values types) are_typed in
+    let later = types_at context values types others in
+    (omega only later.0,
+      elim [
+        | zero ↦ λ value found.
+            let same : first ≡ value = cc only found in
+            (ty, refl, subst (λ it. has_type context it ty ≡ true) same is_typed)
+        | suc index ↦ later.1 index
+      ])
+
+mod _ {linked : Linked} (this : Activation linked) where
+  pub holds_nothing : (shared : Shared) (ty : Ty) (value : Value) (actual : ℕ → ℕ)
+      → has_type (the_context this) value ty ≡ true
+      → value_size (the_declarations this) value ≡ 0
+      → HoldsIn this shared value actual
+  holds_nothing _ ty value _ is_typed is_empty =
+      let (bytes, is_encoded) =
+        is_some_found (bind (type_layout (the_context this) ty) λ layout. layout.encode 0 value)
+          is_typed in
+      let (layout, has_layout, encodes) =
+        bind_found (type_layout (the_context this) ty) _ is_encoded in
+      let (type, _, lays_out) = bind_found (concrete (the_context this) ty) _ has_layout in
+      let own = own_layout (the_declarations this) type layout 0 value bytes lays_out encodes in
+      let has_size : value_size (the_declarations this) value ≡ own.0.size = rw own.1 in
+      record {
+        layout = own.0;
+        nans = 0;
+        bytes = bytes;
+        has_layout = own.1;
+        encodes = own.3 0 ∙ encodes;
+        each = λ _ is_below. absurd (omega only (is_below, has_size, is_empty));
+      }
+
+  pub holds_loaded : (shared : Shared) {value : Value} (count address word : ℕ) (bytes : ℕ → ℕ)
+      → ((a : ℕ) → bytes a < 256)
+      → load count address bytes ≡ word
+      → value_size (the_declarations this) value ≤ count
+      → HoldsIn this shared value (word_bytes word)
+      → HoldsIn this shared value (bytes_from address bytes)
+  holds_loaded _ count address word bytes are_bytes loads is_small holds =
+      holds_moves _ holds λ i is_below.
+        let is_byte : bytes (address + i) ≡ bytes (address + i) % 256 =
+          omega only (are_bytes (address + i)) in
+        is_byte
+        ∙ sym (word_bytes-load count address i bytes (omega only (is_below, is_small)))
+        ∙ ap (λ n. word_bytes n i) loads
+
+  pub passed_is_word : (slot : Slot) → passed_word this this.plan slot < 2 ^ 64
+  passed_is_word (word_slot index) = this.host.follows.are_words this.start.cpu.registers _
+  passed_is_word (float_slot index) = this.host.follows.are_halves this.start.cpu.registers _
+  passed_is_word (stack_slot index) = load-lt 8 _ _
+
+  -- MIR has made all its checks on entry.
+  pub record HasStarted : Type 0 where
+    pub can_start : can_start (the_context this) this.plan.f ≡ true
+    pub has_result : concrete (the_context this) this.plan.f.result ≡ some this.site.result_type
+    pub are_typed : have_types (the_context this) this.site.arguments this.plan.f.parameters ≡ true
+    pub has_signature : HasSignature this this.plan
+    pub has_reprs : (local : Local) → ¬ (type_repr this.plan local ≡ no_repr)
+    pub spares_are_closed : SparesAreClosed this.plan
+
+  abbrev pub StartsWith : Signature → Type 0
+  StartsWith signature =
+      IsStart this.host.setting signature (entry_core this)
+        (Encodes (DescribedIn this this.start.tables) this.start.memory)
+        (is_private this.host.setting this.start.memory) this.start.tables.view this.site.callee
+        this.site.arguments this.site.result_type
+
+  pub starts_with : HasSignature this this.plan → StartsWith (own_signature this.plan)
+  starts_with has_signature = subst StartsWith has_signature this.is_entry.is_call.passes
+
+  abbrev pub CameAs : Passing → Local → Value → Type 0
+  CameAs passing local value =
+      HasArgument this.host.setting (own_signature this.plan) (entry_core this)
+        (Encodes (DescribedIn this this.start.tables) this.start.memory)
+        (is_private this.host.setting this.start.memory) passing value (taken_by this.plan local)
+
+  pub record IsArgument (local : Local) (value : Value) : Type 0 where
+    pub is_parameter : local < length this.plan.f.parameters
+    pub can_hold : CanHold this local value
+    pub has_repr : HasRepr this (local_repr this.plan local) value
+    pub came : CameAs (local_passing this.plan local) local value
+
+  pub is_argument :
+      HasStarted
+      → (local : Local) (value : Value) → get_elem? this.site.arguments local ≡ some value
+      → IsArgument local value
+  is_argument started local value found =
+      let (ty, has_ty, has_own) =
+        (types_at (the_context this) this.site.arguments this.plan.f.parameters started.are_typed).1
+          local value found in
+      let is_parameter = index_in_bounds this.plan.f.parameters local ty has_ty in
+      let is_typed =
+        subst⁻¹ (λ it. has_type (the_context this) value it ≡ true)
+          (type_of_local this.plan local ty
+            (still_at this.plan.f.parameters this.plan.f.variables local has_ty))
+          has_own in
+      record {
+        is_parameter = is_parameter;
+        can_hold = record {
+          exists = own_exists this.plan local (parameter_exists this.plan local is_parameter);
+          is_own = λ _. parameter_exists this.plan local is_parameter;
+          is_typed = is_typed;
+        };
+        has_repr = typed_repr this local value is_typed;
+        came =
+            has_argument this.plan this.host.setting (entry_core this) _ _ this.site.arguments
+              (starts_with started.has_signature).has_arguments local value is_parameter found;
+      }
+
+  -- The value is at this address, and is extended if it is a scalar.
+  pub record IsStoredAt (repr : Repr) (address : ℕ) (bytes : ℕ → ℕ) (value : Value) : Type 0 where
+    pub holds : HoldsIn this (first_heap this).shared value (bytes_from address bytes)
+    pub is_extended :
+        IsScalar repr
+        → Represents (PublicIn this (first_heap this).shared) (load 8 address bytes) value
+
+  mod _ (local : Local) (value : Value) (argument : IsArgument local value) (bytes : ℕ → ℕ)
+      (are_bytes : (a : ℕ) → bytes a < 256) (received : IsReceived this this.plan bytes local) where
+    scalar_is_stored : (kind : Scalar)
+        → local_repr this.plan local ≡ scalar_repr kind
+        → IsStoredAt (scalar_repr kind) (home_address this local) bytes value
+    scalar_is_stored kind is =
+        let word = first_word this this.plan local in
+        let has_kind = subst (λ repr. HasRepr this repr value) is argument.has_repr in
+        let (has_word, came) =
+          subst⁻¹ (λ repr. CameAs (passing_of repr) local value → InOneWord (passing_of repr)) is
+            (in_one_word kind) argument.came in
+        let represents =
+          represents_of_holds (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this this.start.tables) this.start.memory word value kind has_kind
+            (passed_is_word _) came in
+        let loads : load 8 (home_address this local) bytes ≡ extend kind word =
+          received.first has_word
+          ∙ ap (λ repr. wrap (extend_if_scalar repr word)) is
+          ∙ unwrapped _ (represents_word _ (extend kind word) value represents) in
+        record {
+          holds =
+              holds_loaded (first_heap this).shared 8 _ _ bytes are_bytes loads
+                (omega only
+                  (scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+                      (DescribedIn this this.start.tables) this.start.memory value kind has_kind,
+                    at_most_a_word (scalar_width kind)))
+                (holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+                  (DescribedIn this this.start.tables) this.start.memory (extend kind word) value
+                  represents);
+          is_extended = λ _.
+              subst⁻¹ (λ n. Represents (PublicIn this (first_heap this).shared) n value) loads
+                represents;
+        }
+      where
+        InOneWord : Passing → Type 0
+        InOneWord passing =
+            (0 < word_count passing)
+            × HoldsIn this (first_heap this).shared value (
+                word_bytes
+                  (passed_word this this.plan (next_slot passing (taken_by this.plan local))))
+
+        in_one_word : (own : Scalar)
+            → CameAs (passing_of (scalar_repr own)) local value
+            → InOneWord (passing_of (scalar_repr own))
+        in_one_word (a_float _) came = (omega only, came)
+        in_one_word _ came = (omega only, came)
+
+    fixed_is_stored : (size : ℕ) (shape : ShapeId)
+        → local_repr this.plan local ≡ fixed_repr size shape
+        → (passing : Passing) → local_passing this.plan local ≡ passing
+        → SuitsSize passing (value_size (the_declarations this) value)
+        → is_by_address passing ≡ false
+        → CameAs passing local value
+        → HoldsIn this (first_heap this).shared value (bytes_from (home_address this local) bytes)
+    fixed_is_stored _ _ _ not_passed _ is_empty _ _ =
+        holds_nothing (first_heap this).shared (local_ty this.plan local) value _
+          argument.can_hold.is_typed is_empty
+    fixed_is_stored _ _ _ in_float _ suits _ _ = absurd suits
+    fixed_is_stored _ _ _ (in_many_words _) _ suits _ _ = absurd suits
+    fixed_is_stored _ _ _ by_address _ _ in_words _ = absurd (cc only in_words)
+    fixed_is_stored _ _ is in_word passes suits _ came =
+        let slot = next_word (taken_by this.plan local) in
+        holds_loaded (first_heap this).shared 8 _ _ bytes are_bytes
+          (received.first (omega only (ap word_count passes))
+            ∙ ap (λ repr. wrap (extend_if_scalar repr (first_word this this.plan local))) is
+            ∙ ap (λ it. wrap (passed_word this this.plan (next_slot it (taken_by this.plan local))))
+                passes
+            ∙ unwrapped _ (passed_is_word slot))
+          suits.1 came
+    fixed_is_stored _ _ is in_two_words passes suits _ came =
+        let low =
+          received.first (omega only (ap word_count passes))
+          ∙ ap (λ repr. wrap (extend_if_scalar repr (first_word this this.plan local))) is
+          ∙ ap (λ it. wrap (passed_word this this.plan (next_slot it (taken_by this.plan local))))
+              passes
+          ∙ unwrapped _ (passed_is_word (next_word (taken_by this.plan local))) in
+        let high =
+          received.second (omega only (ap word_count passes))
+          ∙ unwrapped _
+              (passed_is_word (next_word (take_next in_word (taken_by this.plan local)))) in
+        holds_loaded (first_heap this).shared 16 _
+          (passed_word this this.plan (next_word (taken_by this.plan local))
+            + 2 ^ 64 * second_word this this.plan local)
+          bytes are_bytes (omega only (load-add 8 8 (home_address this local) bytes, low, high))
+          suits.1 came
+
+    pub words_are_stored : (repr : Repr)
+        → local_repr this.plan local ≡ repr
+        → is_by_address (passing_of repr) ≡ false
+        → IsStoredAt repr (home_address this local) bytes value
+    words_are_stored unit_repr is _ = record {
+      holds =
+          subst⁻¹
+            (λ it.
+              HoldsIn this (first_heap this).shared it (bytes_from (home_address this local) bytes))
+            (subst (λ repr. HasRepr this repr value) is argument.has_repr)
+            (holds_unit (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this this.start.tables) this.start.memory _);
+      is_extended = λ is_scalar. absurd (cc only is_scalar);
+    }
+    words_are_stored (scalar_repr kind) is _ = scalar_is_stored kind is
+    words_are_stored (fixed_repr size shape) is in_words = record {
+      holds =
+          fixed_is_stored size shape is (passing_by_size size) (ap passing_of is)
+            (subst⁻¹ (SuitsSize (passing_by_size size))
+              (subst (λ repr. HasRepr this repr value) is argument.has_repr).1 (suits_size size))
+            in_words (subst (λ repr. CameAs (passing_of repr) local value) is argument.came);
+      is_extended = λ is_scalar. absurd (cc only is_scalar);
+    }
+    words_are_stored _ _ in_words = absurd (cc only in_words)

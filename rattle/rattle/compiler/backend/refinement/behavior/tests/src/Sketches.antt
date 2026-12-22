@@ -1,0 +1,368 @@
+-- Each of the machine's operations on a cell is one that the explorer tries.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehaviorTests.Cells use
+    Cell, Places, first_cell, held_in, id_of, loads_cell, memory_of, pointer_of, second_cell,
+    stores_cell, third_cell, with_cell
+from RattleBehaviorTests.Explorer use
+    Sketch, accessing, each_message, learning, passes, raised, unless_empty, with_number
+from RattleBehaviorTests.Next use Holds, given, holds_then, if_possible, is_done, is_impossible
+from RattleDenotation.Operations use atomic, atomic_load, atomic_store, wait, wake
+from RattleDenotation.Platform use Event
+from RattleLanguage.Bytes use Bytes, digits, overwrite, range, read_number
+from RattleLanguage.Options use all, is_some, only_if, without
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use no_provenance
+from RattleMachine.History use
+    Access, History, Location, Message, View, after_wake, collide, conflict, insert_message, join,
+    learn, message_at_age, messages_at, record_access, sees_conflicts, set_messages
+from RattleMachine.World use Sleeper, World, perform, skips_nothing_fenced
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, assumed, done, impossible, require, required, undefined, ◌>>◌
+from native.Bool use eqb, of_all_below
+from native.List use get_elem?, get_elem?-eq-none, length, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub passed : {A : Type 0} (result : Result A) (test : A → Bool)
+    → passes result test ≡ true
+    → Holds (λ a. test a ≡ true) result
+passed (done _) _ holds = is_done holds
+passed undefined _ never = absurd (false≢true never)
+passed impossible _ _ = is_impossible
+
+every_age : (view : View) (messages : List Message) (test : ℕ → Message → Bool) (age : ℕ)
+    → each_message view messages test ≡ true
+    → Holds (λ found. test age found ≡ true) (message_at_age view age messages)
+every_age view messages test age holds =
+    let cases : (age < length messages) ⊎ (length messages ≤ age) = omega in
+    elim cases [
+      | inl less ↦ passed (message_at_age view age messages) (test age) (
+          of_all_below (length messages)
+            (λ own. passes (message_at_age view own messages) (test own)) holds age less)
+      | inr too_old ↦
+          holds_then (λ _. assumed (get_elem? messages age))
+            (if_possible (all (λ (newer : Message). not (view newer.access)) (take age messages)))
+            λ _ _.
+              subst⁻¹
+                (λ (found : Option Message).
+                  Holds (λ (it : Message). test age it ≡ true) (assumed found))
+                (get_elem?-eq-none messages too_old) is_impossible
+    ]
+
+has_number : (found : Option ℕ) (test : ℕ → Bool)
+    → passes (required found) test ≡ true
+    → (n : ℕ) × (found ≡ some n) × (test n ≡ true)
+has_number (some n) _ holds = (n, refl, holds)
+has_number none _ never = absurd (false≢true never)
+
+pub one_more :
+    (accesses : List Access) (new : Access) → length (accesses ++ [ new ]) ≡ suc (length accesses)
+one_more [] _ = refl
+one_more (_ ∷ rest) new = ap suc (one_more rest new)
+
+no_new_conflict : (view : View) (new old : Access) (first : ℕ) (accesses : List Access)
+    → conflict old new ≡ false
+    → sees_conflicts view new first (accesses ++ [ old ]) ≡ sees_conflicts view new first accesses
+no_new_conflict view _ _ first [] apart = ap (λ clash. (not clash || view first) && true) apart
+no_new_conflict view new old first (earlier ∷ rest) apart =
+    ap (λ later. (not (conflict earlier new) || view first) && later)
+      (no_new_conflict view new old (first + 1) rest apart)
+
+mod _ (places : Places) where
+  abbrev pub location_of : Cell → Location
+  location_of cell = record { block = id_of cell; addresses = range (places.address cell) 4 }
+
+  abbrev pub atomic_on : Cell → (writes : Bool) → Access
+  atomic_on cell writes = record { location = location_of cell; writes = writes; is_atomic = true }
+
+  is_itself : (cell : Cell) → eqb (places.address cell) (places.address cell) ≡ true
+  is_itself cell = grind_qf
+
+  never_conflict : (a b : Cell) (a_writes b_writes : Bool)
+      → conflict (atomic_on a a_writes) (atomic_on b b_writes) ≡ false
+  never_conflict first_cell first_cell _ _ = grind_qf only (is_itself first_cell)
+  never_conflict second_cell second_cell _ _ = grind_qf only (is_itself second_cell)
+  never_conflict third_cell third_cell _ _ = grind_qf only (is_itself third_cell)
+  never_conflict _ _ _ _ = refl
+
+  abbrev pub NeverRaces : List Access → Type 0
+  NeverRaces accesses =
+      (view : View) (cell : Cell) (writes : Bool)
+      → sees_conflicts view (atomic_on cell writes) 0 accesses ≡ true
+
+  pub still_never_races : (accesses : List Access) (cell : Cell) (writes : Bool)
+      → NeverRaces accesses
+      → NeverRaces (accesses ++ [ atomic_on cell writes ])
+  still_never_races accesses cell writes holds view other other_writes =
+      no_new_conflict view (atomic_on other other_writes) (atomic_on cell writes) 0 accesses
+        (never_conflict cell other writes other_writes)
+      ∙ holds view other other_writes
+
+  -- A world in which only the cells have been accessed, and only atomically.
+  pub record Scene : Type 0 where
+    pub contents : Cell → Bytes
+    pub history : History
+    pub sleeper : Option ThreadId
+    pub trace : List Event
+    pub never_races : NeverRaces history.accesses
+
+  abbrev pub sleepers_of : Option ThreadId → List Sleeper
+  sleepers_of (some id) =
+      [ record { thread = id; address = places.address first_cell; has_timeout = false } ]
+  sleepers_of none = []
+
+  abbrev pub world_of : Scene → World
+  world_of scene = record {
+    memory = memory_of places scene.contents;
+    history = scene.history;
+    sleepers = sleepers_of scene.sleeper;
+    trace = scene.trace;
+  }
+
+  abbrev pub messages_of : (contents : Cell → Bytes) → History → Cell → List Message
+  messages_of contents history cell =
+      messages_at (location_of cell) (held_in places contents cell) history
+
+  abbrev pub sketch_of : Scene → Sketch
+  sketch_of scene = record {
+    accesses = length scene.history.accesses;
+    views = scene.history.views;
+    messages = messages_of scene.contents scene.history;
+    fenced = scene.history.fenced;
+    woken = scene.history.woken (places.address first_cell);
+    sleeper = scene.sleeper;
+  }
+
+  abbrev pub Passes : (Sketch → Bool) → World → Type 0
+  Passes test world = (scene : Scene) × (world_of scene ≡ world) × (test (sketch_of scene) ≡ true)
+
+  abbrev pub recorded : ThreadId → Access → History → History
+  recorded me new history = learn me (eqb (length history.accesses)) (record history {
+    accesses = history.accesses ++ [ new ];
+    messages = λ other. cond (new.writes && collide other new.location) [] (history.messages other);
+  })
+
+  pub records : (me : ThreadId) (cell : Cell) (writes : Bool) (history : History)
+      → NeverRaces history.accesses
+      → record_access me (atomic_on cell writes) history
+        ≡ done (recorded me (atomic_on cell writes) history)
+  records me cell writes history holds =
+      ap (λ sees. require sees >> done (recorded me (atomic_on cell writes) history))
+        (holds (history.views me) cell writes)
+
+  pub after_write :
+      (me : ThreadId) (contents : Cell → Bytes) (history : History) (bytes : Bytes)
+      (newest : Message) (older : List Message) (cell other : Cell)
+      → messages_of
+          (with_cell contents cell bytes)
+          (set_messages
+            (location_of cell)
+            (newest ∷ older)
+            (recorded me (atomic_on cell true) history))
+          other
+        ≡ with_cell (messages_of contents history) cell (newest ∷ older) other
+  after_write _ _ _ _ _ _ first_cell first_cell = rw (is_itself first_cell)
+  after_write _ _ _ _ _ _ second_cell second_cell = rw (is_itself second_cell)
+  after_write _ _ _ _ _ _ third_cell third_cell = rw (is_itself third_cell)
+  after_write _ _ _ _ _ _ _ _ = refl
+
+  falls_asleep : (me : ThreadId) (sleeper : Option ThreadId) (sleeps : Bool)
+      → not (is_some sleeper) ≡ true
+      → sleepers_of (only_if sleeps me)
+        ≡ cond sleeps
+            (record { thread = me; address = places.address first_cell; has_timeout = false }
+              ∷ sleepers_of sleeper)
+            (sleepers_of sleeper)
+  falls_asleep _ (some _) _ never = absurd (false≢true never)
+  falls_asleep _ none true _ = refl
+  falls_asleep _ none false _ = refl
+
+  all_wake : (sleeper : Option ThreadId)
+      → [] ≡ without
+          (λ (it : Sleeper). eqb it.address (places.address first_cell))
+          (sleepers_of sleeper)
+  all_wake (some _) = rw (is_itself first_cell)
+  all_wake none = refl
+
+  mod _ (scene : Scene) (me : ThreadId) where
+    pub after_load : (cell : Cell) (test : ℕ → Sketch → Bool) (age : ℕ)
+        → let now = sketch_of scene in
+          each_message
+              (now.views me)
+              (now.messages cell)
+              (λ _ found. with_number found λ n. test n (accessing me (learning me found.view now)))
+            ≡ true
+          → Holds
+              (λ (result : Bytes × World).
+                (n : ℕ) × (read_number little_endian 4 result.0 ≡ some n)
+                × Passes (test n) result.1)
+              (perform x86_64 me
+                (atomic acquire_release atomic_load (pointer_of places cell) 4)
+                age
+                (world_of scene))
+    after_load cell test age holds =
+        let now = sketch_of scene in
+        holds_then
+          {First = λ (result : Bytes × World).
+            (n : ℕ) × (read_number little_endian 4 result.0 ≡ some n) × Passes (test n) result.1}
+          _
+          (given _ (loads_cell places scene.contents cell 4 (places.is_aligned cell)) (
+            holds_then _
+              (every_age (now.views me) (now.messages cell)
+                (λ _ found.
+                  with_number found λ n. test n (accessing me (learning me found.view now)))
+                age holds)
+              λ found tested.
+                let after = accessing me (learning me found.view now) in
+                let acquired = learn me found.view scene.history in
+                let number =
+                  has_number (read_number little_endian 4 found.bytes) (λ n. test n after) tested in
+                given _ (records me cell false acquired scene.never_races) (
+                  is_done (number.0, number.1,
+                    (record scene {
+                      history = recorded me (atomic_on cell false) acquired;
+                      never_races =
+                          still_never_races scene.history.accesses cell false scene.never_races;
+                    },
+                    refl,
+                    ap (λ count. test number.0 (record after { accesses = count }))
+                        (one_more scene.history.accesses (atomic_on cell false))
+                      ∙ number.2)))))
+          λ _ then. is_done then
+
+    pub after_store : (cell : Cell) (test : Sketch → Bool) (age : ℕ)
+        → let now = sketch_of scene in
+          each_message (now.views me) (now.messages cell) (λ own found.
+            passes (insert_message found own (now.messages cell)) λ _.
+              passes (insert_message (raised me now) own (now.messages cell)) (
+                unless_empty λ messages.
+                  test (record (accessing me now) {
+                    messages = with_cell now.messages cell messages;
+                  })))
+            ≡ true
+          → Holds
+              (λ (result : Unit {0} × World). Passes test result.1)
+              (perform x86_64 me
+                (atomic acquire_release
+                  (atomic_store (digits 1 no_provenance))
+                  (pointer_of places cell)
+                  4)
+                age
+                (world_of scene))
+    after_store cell test age holds =
+        let now = sketch_of scene in
+        let last_test = unless_empty λ messages.
+          test (record (accessing me now) { messages = with_cell now.messages cell messages }) in
+        let inserting =
+          λ (own : ℕ). passes (insert_message (raised me now) own (now.messages cell)) last_test in
+        let latest : Bytes =
+          cond (eqb age 0) (digits 1 no_provenance) (held_in places scene.contents cell) in
+        let bytes = overwrite (range (places.address cell) 4) latest (scene.contents cell) in
+        let after : List Message → Scene = λ messages. record scene {
+          contents = with_cell scene.contents cell bytes;
+          history =
+              set_messages (location_of cell) messages
+                (recorded me (atomic_on cell true) scene.history);
+          never_races = still_never_races scene.history.accesses cell true scene.never_races;
+        } in
+        let agrees : (messages : List Message)
+            → last_test messages ≡ true
+            → test (sketch_of (after messages)) ≡ true =
+          elim [
+            | [] ↦ λ never. absurd (false≢true never)
+            | newest ∷ older ↦ λ tested.
+                (λ i. test (record (accessing me now) {
+                  accesses = one_more scene.history.accesses (atomic_on cell true) i;
+                  messages = λ other.
+                      after_write me scene.contents scene.history bytes newest older cell other i;
+                }))
+                ∙ tested
+          ] in
+        holds_then {First = λ (result : Bytes × World). Passes test result.1} _
+          (given _ (loads_cell places scene.contents cell 4 (places.is_aligned cell)) (
+            holds_then _
+              (every_age (now.views me) (now.messages cell)
+                (λ own found.
+                  passes (insert_message found own (now.messages cell)) λ _. inserting own)
+                age holds)
+              λ found tested.
+                given _
+                  (stores_cell places scene.contents cell (held_in places scene.contents cell))
+                  (holds_then _
+                    (passed (insert_message found age (now.messages cell)) (λ _. inserting age)
+                      tested)
+                    λ _ has_place. given _ (records me cell true scene.history scene.never_races) (
+                      holds_then _
+                        (passed (insert_message (raised me now) age (now.messages cell)) last_test
+                          has_place)
+                        λ messages then.
+                          given _ (stores_cell places scene.contents cell latest)
+                            (is_done (after messages, refl, agrees messages then))))))
+          λ _ then. is_done then
+
+    pub after_wait : (test : Sketch → Bool) (age : ℕ)
+        → not (is_some scene.sleeper) ≡ true
+        → let now = sketch_of scene in
+          each_message (join (now.views me) now.woken) (now.messages first_cell) (λ _ found.
+            with_number found
+              λ n. test (record (accessing me now) { sleeper = only_if (eqb n 0) me }))
+            ≡ true
+          → Holds
+              (λ (result : Unit {0} × World). Passes test result.1)
+              (perform x86_64 me (wait (pointer_of places first_cell) 0 false) age (world_of scene))
+    after_wait test age all_awake holds =
+        let now = sketch_of scene in
+        let after = λ (n : ℕ). record (accessing me now) { sleeper = only_if (eqb n 0) me } in
+        holds_then _
+          (if_possible (skips_nothing_fenced (world_of scene) (pointer_of places first_cell) 4 age))
+          λ _ _.
+            given _ (loads_cell places scene.contents first_cell 4 (places.is_aligned first_cell)) (
+              holds_then _
+                (every_age (join (now.views me) now.woken) (now.messages first_cell)
+                  (λ _ found. with_number found λ n. test (after n)) age holds)
+                λ found tested.
+                  let number =
+                    has_number (read_number little_endian 4 found.bytes) (λ n. test (after n))
+                      tested in
+                  let later = record scene {
+                    history = recorded me (atomic_on first_cell false) scene.history;
+                    sleeper = only_if (eqb number.0 0) me;
+                    never_races =
+                        still_never_races scene.history.accesses first_cell false scene.never_races;
+                  } in
+                  given _ (ap required number.1) (
+                    given _ (records me first_cell false scene.history scene.never_races) (
+                      is_done (later,
+                        ap (λ sleepers. record (world_of later) { sleepers = sleepers })
+                          (falls_asleep me scene.sleeper (eqb number.0 0) all_awake),
+                        ap (λ count. test (record (after number.0) { accesses = count }))
+                            (one_more scene.history.accesses (atomic_on first_cell false))
+                          ∙ number.2))))
+
+    pub after_waking : (test : Sketch → Bool) (pick : ℕ → ℕ)
+        → let now = sketch_of scene in
+          test (record now { woken = join (now.views me) now.woken; sleeper = none }) ≡ true
+          → Holds
+              (λ (result : Unit {0} × World). Passes test result.1)
+              (perform x86_64 me (wake (places.address first_cell) none) pick (world_of scene))
+    after_waking test _ holds =
+        let now = sketch_of scene in
+        let later = record scene {
+          history = after_wake me (places.address first_cell) scene.history;
+          sleeper = none;
+          never_races = scene.never_races;
+        } in
+        is_done (later,
+          ap (λ sleepers. record (world_of later) { sleepers = sleepers }) (all_wake scene.sleeper),
+          ap
+              (λ same. test (record now {
+                woken = cond same (join (now.views me) now.woken) now.woken;
+                sleeper = none;
+              }))
+              (is_itself first_cell)
+            ∙ holds)

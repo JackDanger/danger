@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Promised buffers are within reach of the kernel, and the stack grows when it is first used.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, leb_iff, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  List, Nat, [], addNat, divNat, eqBits, eqList, eqNat, false, modNat, mulNat, none, refl, some,
+  subNat, suc, true, zero, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, by_option, map_congr_left}
+use X86.State.Translation.{AccessKind}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Elf
+use X86User.Abi.Limits.{gibPages, taskSize}
+use X86User.Linux.Execve.Loaded.{
+  Launch, Launch-mappedPages, Launch-stackPages, Launch-valid, ProcessImage, ProcessImage-Valid,
+  ProcessImage-state, loadable,
+}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{pageOf, pagesFor}
+use X86User.Linux.Mm.Pages.{
+  MmState-clearBelowStack, MmState-isStack, MmState-loadedOrGained, MmState-mayGrowTo,
+  MmState-stackFloor, MmState-surelyFree, MmState-surelyUnmapped,
+}
+use X86User.Linux.Mm.Stack.{MmState-gainedPage, MmState-mustGrowTo, MmState-unreached, extendStack}
+use X86User.Linux.Settings
+use X86User.Linux.State.{Boot, MainStack-limitPages, MmState, PageMap-space}
+use X86User.Machine.AddressSpace
+use X86User.Machine.AddressSpace.{Buffer, Buffer-accessible, Buffer-addresses, Buffer-loc}
+use X86User.Machine.Interface.{Interface, U64}
+use X86User.Machine.Kernel
+use X86User.Machine.Kernel.{Kernel}
+use X86User.Machine.Pins.{Buffer-pin, Pin-intact}
+use X86User.Machine.UserMachine.{Pin}
+use X86User.Proofs.Basics.{all_of_forall, all_of_mem, and_false, mem_map_of_mem}
+use X86User.Proofs.Load.{roomy}
+use std.Path.{sym, ◌∙◌}
+
+module _ {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) where
+  pub Kernel-lookup_reach : (kind : AccessKind) (la : Nat) {a : PAddr}
+      → AddressSpace.lookup (K.space x) kind la ≡ some a
+      → AddressSpace.lookup (Kernel.reach K x) kind la ≡ some a
+  unfolding AddressSpace.lookup Kernel.reach
+  Kernel-lookup_reach kind la found =
+      by_option (Table.get (K.space x) (la / pageBytes)) (λ e. absurd (cc (rw e at found)))
+        λ m e. rw (Table.get_ofFn, e) (rw e at found)
+
+  pub Kernel-reach_eq : K.ahead x ≡ Table.const none → Kernel.reach K x ≡ K.space x
+  unfolding Kernel.reach
+  Kernel-reach_eq empty = Table.ext _ _ λ page. rw (Table.get_ofFn, empty, Table.get_const) grind_qf
+
+  module _ (b : Buffer) (ok : Buffer-accessible b (K.space x) ≡ true) where
+    pub Kernel-addresses_reach :
+        Buffer-addresses b (Kernel.reach K x) ≡ Buffer-addresses b (K.space x)
+    unfolding Buffer-addresses Buffer-accessible
+    Kernel-addresses_reach = map_congr_left _ _ _ λ la member.
+        let here =
+          all_of_mem Option.isSome (mem_map_of_mem (AddressSpace.lookup (K.space x) b.kind) member)
+            ok in
+        by_option (AddressSpace.lookup (K.space x) b.kind la) (λ e. absurd (cc (rw e at here)))
+          λ a found. Kernel-lookup_reach b.kind la found ∙ sym found
+
+    pub Kernel-accessible_reach : Buffer-accessible b (Kernel.reach K x) ≡ true
+    unfolding Buffer-accessible
+    Kernel-accessible_reach = rw Kernel-addresses_reach ok
+
+    pub Kernel-loc_reach : Buffer-loc b (Kernel.reach K x) ≡ Buffer-loc b (K.space x)
+    unfolding Buffer-loc
+    Kernel-loc_reach = rw Kernel-addresses_reach
+
+    pub Kernel-pin_reach : Buffer-pin b (Kernel.reach K x) ≡ Buffer-pin b (K.space x)
+    unfolding Buffer-pin
+    Kernel-pin_reach = rw Kernel-loc_reach
+
+  pub Kernel-intact_reach :
+      (p : Pin) → Pin-intact p (K.space x) ≡ true → Pin-intact p (Kernel.reach K x) ≡ true
+  unfolding Pin-intact
+  Kernel-intact_reach p ok =
+      let granted = and_left _ _ ok in
+      rw (Kernel-accessible_reach p.buffer granted, Kernel-loc_reach p.buffer granted)
+        (and_right _ _ ok)
+
+  pub Kernel-all_intact_reach : (pins : List Pin)
+      → List.all pins (λ p. Pin-intact p (K.space x)) ≡ true
+      → List.all pins (λ p. Pin-intact p (Kernel.reach K x)) ≡ true
+  Kernel-all_intact_reach pins ok =
+      all_of_forall _ pins
+        λ p member. Kernel-intact_reach p (all_of_mem (λ p. Pin-intact p (K.space x)) member ok)
+
+pub MmState-mayGrowTo_mapped : (x : MmState) (page : Nat)
+    → Option.isSome (Table.get x.pages page) ≡ true
+    → MmState-mayGrowTo x page ≡ false
+unfolding MmState-mayGrowTo
+MmState-mayGrowTo_mapped x page mapped =
+    by_option (Table.get x.pages page) (λ e. absurd (cc (rw e at mapped))) λ m e. rw e
+
+first_mapped : (x : MmState) (a : U64) (kind : AccessKind) (size : Nat)
+    → Buffer-accessible (record { start = a; size = size; kind = kind }) (PageMap-space x.pages)
+      ≡ true
+    → (size != 0 && MmState-mayGrowTo x (pageOf a)) ≡ false
+unfolding Buffer-accessible Buffer-addresses AddressSpace.lookup MmState-mayGrowTo
+first_mapped x a kind zero ok = refl
+first_mapped x a kind (suc size) ok =
+    by_option (Table.get x.pages (pageOf a)) (λ e. absurd (cc (rw (Table.get_ofFn, e) at ok)))
+      λ m e. rw e (and_false _)
+
+pub MmState-reached : (x : MmState) (b : Buffer)
+    → Buffer-accessible b (PageMap-space x.pages) ≡ true
+    → MmState-unreached x b ≡ false
+unfolding MmState-unreached
+MmState-reached x b = first_mapped x b.start b.kind b.size
+
+foldl_le : (n : Nat) (f : Nat → Nat → Nat)
+    → ((most q : Nat) → most ≤ n → f most q ≤ n)
+    → (ends : List Nat) (most : Nat) → most ≤ n
+    → List.foldl f most ends ≤ n
+foldl_le n f step [] most low = low
+foldl_le n f step (q ∷ ends) most low = foldl_le n f step ends (f most q) (step most q low)
+
+pub MmState-stackFloor_le : (x : MmState) (n : Nat)
+    → ((q : Nat) → q < x.stack.low → Option.isSome (Table.get x.pages q) ≡ true → q < n)
+    → MmState-stackFloor x ≤ n
+unfolding MmState-stackFloor
+MmState-stackFloor_le x n below =
+    foldl_le n
+      (λ floor q.
+        if floor ≤ᵇ q && q <ᵇ x.stack.low && Option.isSome (Table.get x.pages q)
+        then q + 1
+        else floor)
+      (λ most q low. grind_qf (below q)) ((x.stack.low - 1) ∷ x.runEnds) 0 omega
+
+-- Growing adds the pages from `page` up, with the rights of the lowest, and keeps the others.
+pub extendStack_pages : (x : MmState) (page : Nat)
+    → MmState-mayGrowTo x page ≡ true
+    → (k : Nat)
+    → Table.get (extendStack page x).pages k
+      ≡ (if page ≤ᵇ k && k <ᵇ x.stack.low then MmState-gainedPage x k else Table.get x.pages k)
+unfolding extendStack PageRange.cover Table.cover Table.get
+extendStack_pages x page may k = rw may grind_qf
+
+-- A new program can grow its stack to any page within `stackPages`.
+pub ProcessImage-Valid-mustGrowTo :
+    {y : ProcessImage} {boot : Boot} {f : Elf.File} {launch : Launch}
+    (v : ProcessImage-Valid y boot f launch) (page : Nat)
+    → y.stackTop / pageBytes ≤ page + Launch-stackPages launch boot.settings
+    → page < y.stackLow
+    → MmState-mustGrowTo (ProcessImage-state y boot launch).mm page ≡ true
+unfolding ProcessImage-state
+ProcessImage-Valid-mustGrowTo {y} {boot} {launch} v page inside low =
+    let x = (ProcessImage-state y boot launch).mm in
+    let floor =
+      MmState-stackFloor_le x (page - boot.guard)
+        λ q lower mapped. omega (v.stackRoom q mapped lower) in
+    let free : Table.get y.pages page ≡ none =
+      by_option (Table.get y.pages page) (λ e. e)
+        λ m e. absurd (omega (v.stackRoom page (rw e) low)) in
+    let limit : Launch-stackPages launch boot.settings ≤ Bits.toNat launch.stackLimit / 4096 =
+      unfold Launch-stackPages in omega in
+    let some : 0 < Launch-mappedPages launch =
+      unfold loadable Launch-valid Launch-mappedPages in grind_qf v.loads in
+    let back : y.stackLow * 4096 / pageBytes ≡ y.stackLow = omega in
+    let top = rw back at (v.stack (y.stackLow * 4096) omega (omega v.stackSize)).1 in
+    let loaded = v.unused.0 _ _ top in
+    let lowest : boot.lowestPage ≤ 2 ^ 18 = unfold Settings.valid gibPages in grind_qf v.settings in
+    let (aligned, _, mapped, _, _) = v.stackSize in
+    let high = v.stackHigh in
+    let room = (roomy boot launch v.settings).0 in
+    let below = v.low y.stackLow (rw top) in
+    let own : MmState-isStack x y.stackLow ≡ true =
+      unfold MmState-isStack MmState-loadedOrGained PageRange.contains pagesFor in
+      rw top (grind_qf only (loaded, some, mapped, aligned)) in
+    let gap : MmState-stackFloor x + boot.guard ≤ page = unfold taskSize in omega in
+    let may : MmState-mayGrowTo x page ≡ true =
+      unfold MmState-mayGrowTo MainStack-limitPages PageRange.valid pagesFor taskSize in
+      rw free (grind_qf only (gap, low, below, some, mapped, aligned, limit, inside, high, room)) in
+    unfold MmState-mustGrowTo MmState-surelyFree MmState-surelyUnmapped MmState-clearBelowStack
+      MainStack-limitPages PageRange.contains pagesFor taskSize in
+    rw (may, own, free, (leb_iff _ _).1 gap)
+      (grind_qf only (low, below, aligned, limit, inside, high, room, lowest))

@@ -1,0 +1,667 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Script steps that load, store and match on a place, and that give a variable its storage.
+mod Accesses {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use given
+from RattleAssertions.Shares use Share, whole
+use RattleDenotation.Context as Contexts
+from RattleDenotation.Context use Action, with_layout
+use RattleDenotation.Denotation
+from RattleDenotation.Denotation use Flow, choose_nans, or_fault, run_action, run_body
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, holds_of, needed_align, read, store_action, with_place
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_list
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Shape, read_variant, variant_of_tag
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Options use all, bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Body, Operand, Place, Rvalue, Statement, Ty, assign, u32, variant_at, with_storage
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use Pointer, Value, any_bytes, fits, has_nan, ptr, uninit
+from RattleMemory.Memory use BlockKind
+from RattleOwnership.Place {𝓁} use has_tag, points, raw_bytes, room
+from RattleOwnership.Values use
+    HasLayout, HasType, HasVariants, IsPlace, IsValidTarget, Represents, int_type, layout_for,
+    shape_for, type_align, type_size
+from RattleSep.Operations.Allocation {𝓁} use allocate_stack_rule, free_stack_rule
+from RattleSep.Operations.Plain {𝓁} use load_rule, store_rule
+from RattleSep.Places.Agreement use same_number
+from RattleSep.Places.Shapes use PacksSuit
+from RattleSep.Places.Laws {𝓁} use maybe_uninit_is, room_place, tag_open
+from RattleSep.Places.Typing use
+    int_typed, lawful_for, layout_found, place_non_null, same_type_itself, stored_with, structure_of
+from RattleSep.Quantifiers use learned
+from RattleSep.State.Accessing {𝓁} use trimmed, trimmed_at
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Focus, Knows, Result, RunsFrom, Stack, about, before_body, context_for, executing,
+    from_settled, in_storage, post_of, resume, same_code, settled, to_assign, to_exit, to_go_on,
+    to_return, to_run
+from RattleSep.Statements.Effects {𝓁} use HoldsPointer
+from RattleSep.Statements.Operands {𝓁} use
+    ActsAs, Reaches, acts_trans, any_pointer_type, bind_as, by_layout, operand_reads, passes,
+    place_reached, present, running_out, variant_known, when_some
+from RattleSep.Statements.Rules {𝓁} use
+    after_acting, after_operation, effect_rule, executes_given, known_first, knows_update, ran_out,
+    receive_rule, value_rule, written
+from RattleSep.Statements.Steps {𝓁} use After, At, laid_out
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Typed, field_types, is_pointer, kind_of, local_type, operand_in, place_in,
+    type_in
+from RattleSep.Triple {𝓁} use choose_rule, frame
+from RattleSep.Typing use tag_align
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, applied, assoc, comm, drop_emp, first, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give, there_is
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    Hypotheses, Plain, Proof, held, hypothesis, others, remove, taken, taking
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen, weaken
+from RattleSpecs.Proofs.SepTripleStarting use from_each
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use choose, node, pure, trigger, ω, ◌>>=◌, ◌⊕◌
+from RattleTriples.Locations use offset_by
+from RattleTriples.Memory {𝓁} use Machine, allocation, bytes_at
+from RattleTriples.Rule {𝓁} use Claim, Code, Logic
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev accessing : (o : MemoryOp) → Code (MemoryAnswer o)
+accessing o = trigger {E = Op ⊕ Call} (inl (on_memory o))
+
+abbrev pub is_leaving : Focus → Bool
+is_leaving (to_run _) = false
+is_leaving (to_assign _ _) = false
+is_leaving _ = true
+
+then_free : {B : Type 0} (body : Code Flow) (free : Code Value) (k : Flow → Code B)
+    → ((body >>= λ flow. free >>= λ _. pure flow) >>= k) ≡ (body >>= λ flow. free >>= λ _. k flow)
+then_free body free k = bind_assoc body (λ flow. free >>= λ _. pure flow) k ∙ λ i.
+    body >>= λ flow. (bind_assoc free (λ _. pure flow) k ∙ λ j. free >>= λ _. pure-bind flow k j) i
+
+blank_bytes : (n : ℕ)
+    → (length (repeat n uninit) ≡ n)
+      × (all RattleLanguage.Layout.Scalars.is_byte (repeat n uninit) ≡ true)
+blank_bytes zero = (refl, refl)
+blank_bytes (suc n) = (ap suc (blank_bytes n).0, (blank_bytes n).1)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- ---- The machine's rules, at a type
+
+  pub load_typed : {claim : Claim} (c : Concrete) (q : Share) (p : Pointer) (v : Value)
+      → Triple claim
+          (points c q p v)
+          (accessing (MemoryOp.load p (type_size c) (type_align c)))
+          λ b. given (((layout_for c).decode b ≡ some v) × HasType c v) (points c q p v)
+  unfolding points
+  load_typed c q p v = from_each λ b. from_each λ h.
+      let decodes =
+        (lawful_for h.place.has_layout).is_local (trimmed (type_size c) b) b
+          (trimmed_at (type_size c) b)
+        ∙ h.decodes in
+      weaken (load_rule q p (type_size c) (type_align c) b h.place.aligned) λ answer. for_each λ e.
+        choosing _ (ap (layout_for c).decode (sym e) ∙ decodes, h.typed) (choosing _ b (give h))
+
+  pub store_typed :
+      {claim : Claim} {c : Concrete} {v : Value} (p : Pointer) (nans : ℕ) (typed : HasType c v)
+      → Triple claim
+          (room c p)
+          (accessing (MemoryOp.store p (type_size c) (type_align c) (stored_with nans typed).bytes))
+          λ _. points c whole p v
+  unfolding points room raw_bytes
+  store_typed {c} {v} p nans typed = from_each λ place. from_each λ old. from_each λ _.
+      let new = stored_with nans typed in
+      let h : Represents c p v new.bytes = record {
+        place = place;
+        typed = typed;
+        decodes = new.decodes;
+        are_bytes = new.are_bytes;
+      } in
+      weaken (store_rule p (type_size c) (type_align c) old new.bytes place.aligned)
+        λ _. choosing _ new.bytes (give h)
+
+  -- The proof covers every choice of bits for a value's NaNs.
+  pub after_nans :
+      {B : Type 0} {claim : Claim} {P : Assertion} {Q : B → Assertion} (value : Option Value)
+      (k : ℕ → Code B)
+      → ((nans : ℕ) → Triple claim P (k nans) Q)
+      → Triple claim P (choose_nans value >>= k) Q
+  after_nans {claim} {P} {Q} value k h =
+      elim (holds_of value has_nan)
+        as (λ b. Triple claim P (cond b (node (choose ω pure)) (pure 0) >>= k) Q) [
+          | true ↦ same_code (node-bind (choose ω pure) k) (
+              choose_rule ω (λ nans. pure nans >>= k) λ nans. same_code (pure-bind nans k) (h nans))
+          | false ↦ same_code (pure-bind 0 k) (h 0)
+        ]
+
+  load_tag :
+      {claim : Claim} {c : Concrete} {hides : Bool} {variants : List (List Concrete)} (q : Share)
+      (p : Pointer) (k : ℕ)
+      → HasVariants c hides variants
+      → PacksSuit
+      → Triple claim
+          (has_tag c q p k)
+          (accessing (
+            MemoryOp.load
+              (offset_by p (shape_for c).tag.start)
+              (shape_for c).tag.size
+              (tag_align (shape_for c).tag.size)))
+          λ b. given (read_variant (shape_for c) D.target b ≡ some k) (has_tag c q p k)
+  load_tag {c} q p k variants packs = strengthen (tag_open c q p k) (
+      from_each λ b. from_each λ h.
+        let size = (shape_for c).tag.size in
+        let aligned =
+          (structure_of h.0.has_layout variants).tag_aligned packs h.0.valid_target p.address
+            h.0.aligned in
+        let same_tag =
+          same_number D.target.endianness size (trimmed size b) b (trimmed_at size b) in
+        let reads : read_variant (shape_for c) D.target (trimmed size b) ≡ some k =
+          ap (λ o. bind o (variant_of_tag (shape_for c))) same_tag ∙ h.1 in
+        weaken
+          (frame _
+            (load_rule q (offset_by p (shape_for c).tag.start) size (tag_align size) b aligned))
+          λ answer. for_each_beside _ _ λ e.
+            comm _ _ ⨾ applied _ ⨾ give (ap (read_variant (shape_for c) D.target) (sym e) ∙ reads))
+
+  reserve_room : {claim : Claim} {c : Concrete}
+      → IsValidTarget D.target
+      → HasLayout c
+      → Triple claim emp
+          (accessing (MemoryOp.allocate_stack (type_size c) (type_align c)))
+          λ p. given (IsPlace c p) (room c p ∗ allocation BlockKind.stack p (type_size c))
+  unfolding room raw_bytes
+  reserve_room {c} valid h = weaken (allocate_stack_rule (type_size c) (type_align c)) λ p.
+      for_each λ placed.
+        let place : IsPlace c p = record {
+          valid_target = valid;
+          has_layout = h;
+          aligned = placed.aligned;
+          not_null = placed.not_null;
+          in_space = placed.fits;
+        } in
+        choosing _ place
+          (mono (choosing _ place (choosing _ (λ _. uninit) (give λ _. refl))) itself)
+
+  abbrev pub live_storage : Concrete → Pointer → Assertion
+  live_storage c p = room c p ∗ allocation BlockKind.stack p (type_size c)
+
+  by_its_bytes :
+      {claim : Claim} {t : Code (Unit {0})} {Q : Unit {0} → Assertion} (c : Concrete) (p : Pointer)
+      → ((b : Bytes)
+          → Triple claim
+              (bytes_at whole p (type_size c) b ∗ allocation BlockKind.stack p (type_size c))
+              t Q)
+      → Triple claim (live_storage c p) t Q
+  unfolding room raw_bytes
+  by_its_bytes c p rule =
+      let Owned = λ (b : Bytes).
+        bytes_at whole p (type_size c) b ∗ allocation BlockKind.stack p (type_size c) in
+      strengthen
+        (for_each_beside _ _
+          λ _. for_each_beside _ _ λ b. for_each_beside _ _ λ _. there_is Owned b)
+        (from_each rule)
+
+  -- ---- Steps
+
+  -- The local x has the type d, and the place is a c at p.
+  abbrev pub LoadsInto : Frame → Assigned → ℕ → Place → (d c : Concrete) → Pointer → Type 0
+  LoadsInto F A x place d c p =
+      ◌≡◌ {A = Option Concrete × Option ((Concrete × Pointer) × Bool)}
+        (local_type F x, place_in F A place) (some d, some ((c, p), true))
+
+  pub beside_fact :
+      {claim : Claim} {B : Type 0} {P : Assertion} {t : Code B} (fact : B → Type 0)
+      (Q : B → Assertion) (F : Assertion)
+      → Triple claim P t (λ b. given (fact b) (Q b))
+      → Triple claim (P ∗ F) t λ b. given (fact b) (Q b ∗ F)
+  beside_fact fact Q F rule = weaken (frame F rule) λ b. for_each_beside _ _ λ h. give h
+
+  -- `Unaligned.antt` has the steps for the other places.
+  needs_alignment : (F : Frame) (A : Assigned) (place : Place) (found : (Concrete × Pointer) × Bool)
+      → place_in F A place ≡ some found
+      → ◌≡◌ {A = ℕ → ℕ} (λ align. align) (needed_align place)
+  needs_alignment F A (Place.deref _ _) _ _ = refl
+  needs_alignment F A (Place.field_of place _ _) _ e =
+      let outer = bind_found (place_in F A place) _ e in needs_alignment F A place outer.0 outer.1
+  needs_alignment F A (Place.element_of place _) _ e =
+      let outer = bind_found (place_in F A place) _ e in needs_alignment F A place outer.0 outer.1
+  needs_alignment F A (Place.further place _) _ e =
+      let outer = bind_found (place_in F A place) _ e in needs_alignment F A place outer.0 outer.1
+  needs_alignment F A _ _ e = absurd (cc only e)
+
+  pub at_any_layout : (F : Frame) (l : Locals) {A : Assigned}
+      → Knows A l
+      → (place : Place) (c : Concrete) (p : Pointer) → place_in F A place ≡ some ((c, p), true)
+      → (next : Pointer → Concrete → Layout → Option Action) (action : Option Action)
+      → (HasLayout c → next p c (layout_for c) ≡ action)
+      → ActsAs
+          (with_place (context_for F) l place λ q d. with_layout (context_for F) d (next q d))
+          action
+  at_any_layout F l {A} knows place c p e next action is =
+      acts_trans
+        (with_place (context_for F) l place λ q d. with_layout (context_for F) d (next q d))
+        (with_layout (context_for F) c (next p c)) action
+        (when_some {o = place_in F A place} {a = ((c, p), true)} (Reaches F l place) e
+          (place_reached F l knows place) refl λ q d. with_layout (context_for F) d (next q d))
+        (elim (by_layout (context_for F) c (next p c) refl) [
+          | inl h ↦ inl (h.1 ∙ is h.0)
+          | inr h ↦ inr h
+        ])
+
+  at_layout : (F : Frame) (l : Locals) {A : Assigned}
+      → Knows A l
+      → (place : Place) (c : Concrete) (p : Pointer) → place_in F A place ≡ some ((c, p), true)
+      → (next : (needed : ℕ → ℕ) → Pointer → Concrete → Layout → Option Action)
+        (action : Option Action)
+      → (HasLayout c → next (λ align. align) p c (layout_for c) ≡ action)
+      → ActsAs
+          (with_place
+            (context_for F)
+            l place
+            λ q d. with_layout (context_for F) d (next (needed_align place) q d))
+          action
+  at_layout F l {A} knows place c p e next action is =
+      subst {A = ℕ → ℕ}
+        (λ needed.
+          ActsAs
+            (with_place (context_for F) l place
+              λ q d. with_layout (context_for F) d (next needed q d))
+            action)
+        (needs_alignment F A place ((c, p), true) e)
+        (at_any_layout F l knows place c p e (next λ align. align) action is)
+
+  pub storage_layout : {B : Type 0} (F : Frame) (ty : Ty) (c : Concrete) (next : Layout → Option B)
+      → type_in F ty ≡ some c
+      → HasLayout c
+      → bind (Contexts.type_layout (context_for F) ty) next ≡ next (layout_for c)
+  storage_layout {B} F ty c next e h =
+      subst (λ o. bind (bind o (layout_of D)) next ≡ next (layout_for c)) (sym e)
+        (bind_as {A = Layout} {B = B} {o = layout_of D c} {a = layout_for c} next
+          (layout_found {c = c} h))
+
+  abbrev taking_stack : Layout → Option Action
+  taking_stack layout =
+      Contexts.performs (on_memory (MemoryOp.allocate_stack layout.size layout.align))
+        λ p. some (ptr p)
+
+  abbrev storage_scope : Frame → Locals → ℕ → Ty → Body → Value → Code Flow
+  storage_scope F l x ty body v =
+      or_fault (Denotation.write (context_for F) F.locals l x v) >>= λ inner.
+      run_body (context_for F) F.locals body inner >>= λ flow.
+      run_action (end_storage (context_for F) ty v) >>= λ _. pure flow
+
+  abbrev pub blank_value : Concrete → Layout → Value
+  blank_value c layout = any_bytes c (repeat layout.size uninit)
+
+  pub blank_typed : (c : Concrete)
+      → HasLayout (maybe_uninit_of c)
+      → HasType (maybe_uninit_of c) (blank_value c (layout_for (maybe_uninit_of c)))
+  blank_typed c h =
+      let blank = repeat (type_size c) uninit in
+      let sized : eqb (length blank) (type_size c) ≡ true =
+        grind_qf only (blank_bytes (type_size c)).0 in
+      record {
+        has_layout = h;
+        bytes = from_list blank;
+        encodes =
+            subst
+              (λ (layout : Layout). layout.encode 0 (blank_value c layout) ≡ some (from_list blank))
+              (sym (maybe_uninit_is h).1)
+              λ i.
+                cond (same_type_itself c i)
+                  (only_if (sized i && (blank_bytes (type_size c)).1 i) (from_list blank)) none;
+      }
+
+  pub blank_read : (F : Frame) (l : Locals) (ty : Ty) (c : Concrete)
+      → type_in F ty ≡ some (maybe_uninit_of c)
+      → HasLayout (maybe_uninit_of c)
+      → read (context_for F) l (Operand.constant ty 0)
+        ≡ some (blank_value c (layout_for (maybe_uninit_of c)))
+  blank_read F l ty c e h =
+      let v = blank_value c (layout_for (maybe_uninit_of c)) in
+      let of_type = λ (d : Concrete). elim d as (λ _. Option Value) [
+        | scalar t ↦ RattleLanguage.Operators.constant_value t 0
+        | maybe_uninit_of inner ↦
+            bind (Contexts.type_layout (context_for F) ty)
+              λ layout. only_if (eqb 0 0) (blank_value inner layout)
+        | _ ↦ none
+      ] in
+      let found : bind (type_in F ty) of_type ≡ some v =
+        subst (λ o. bind o of_type ≡ some v) (sym e)
+          (storage_layout F ty (maybe_uninit_of c) (λ layout. present (blank_value c layout)) e
+            h) in
+      subst (λ o. bind o (λ w. only_if (Contexts.has_type (context_for F) w ty) w) ≡ some v)
+        (sym found) λ i. only_if (passes F ty (maybe_uninit_of c) v e (blank_typed c h) i) v
+
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} where
+    -- The place's equation is `refl` or `in_bounds`. F is what the hypothesis has besides the place.
+    pub loading_part :
+        {x : ℕ} {place : Place} {c : Concrete} {p : Pointer} (q : Share) (v : Value) (F : Assertion)
+        {Q : Assertion} (name : String)
+        → local_type X.frame x ≡ some c
+        → place_in X.frame A place ≡ some ((c, p), true)
+        → hypothesis name Γ ⊢ points c q p v ∗ F
+        → points c q p v ∗ F ⊢ Q
+        → Plain
+            (After X ((name, Q) ∷ remove name Γ) ((x, (c, v)) ∷ A) s)
+            (At X Γ A (assign x (Rvalue.load place)) s)
+    loading_part {x} {place} {c} {p} q v F {Q} name is_c e out back = record {
+      run = λ rest.
+          let G = held (remove name Γ) in
+          let reading = λ (needed : ℕ → ℕ) (start : Pointer) (d : Concrete) (layout : Layout).
+            Contexts.performs (on_memory (MemoryOp.load start layout.size (needed layout.align)))
+              layout.decode in
+          let Decodes = λ (b : Bytes). ((layout_for c).decode b ≡ some v) × HasType c v in
+          taking [ name ] (
+            effect_rule (on_memory (MemoryOp.load p (type_size c) (type_align c)))
+              (layout_for c).decode (λ b. given (Decodes b) (Q ∗ G))
+              (λ l knows.
+                at_layout X.frame l knows place c p e reading
+                  (reading (λ align. align) p c (layout_for c)) λ _. refl)
+              (beside_fact Decodes (λ _. Q) G
+                (strengthen out (
+                  weaken (beside_fact Decodes (λ _. points c q p v) F (load_typed c q p v))
+                    λ b. for_each λ h. back ⨾ give h)))
+              λ b. executes_given λ h. receive_rule c v is_c h.0 h.1 rest.it);
+    }
+
+    pub loading :
+        {x : ℕ} {place : Place} {c : Concrete} {p : Pointer} (q : Share) (v : Value) (name : String)
+        → LoadsInto X.frame A x place c c p
+        → hypothesis name Γ ⊢ points c q p v
+        → Plain
+            (After X ((name, points c q p v) ∷ remove name Γ) ((x, (c, v)) ∷ A) s)
+            (At X Γ A (assign x (Rvalue.load place)) s)
+    loading q v name e out =
+        loading_part q v emp name (λ i. (e i).0) (λ i. (e i).1) (out ⨾ alone) (first _)
+
+    -- A load from a part of what the hypothesis has, as by `points_field`.
+    pub loading_from :
+        {x : ℕ} {place : Place} {c : Concrete} {p : Pointer} (q : Share) (v : Value) (Q : Assertion)
+        (name : String)
+        → LoadsInto X.frame A x place c c p
+        → hypothesis name Γ ⊢ points c q p v ∗ (points c q p v -∗ Q)
+        → Plain
+            (After X ((name, Q) ∷ remove name Γ) ((x, (c, v)) ∷ A) s)
+            (At X Γ A (assign x (Rvalue.load place)) s)
+    loading_from {c} {p} q v Q name e out =
+        loading_part q v (points c q p v -∗ Q) name (λ i. (e i).0) (λ i. (e i).1) out
+          (comm _ _ ⨾ applied _)
+
+    pub storing_part :
+        {place : Place} {source : Operand} {c : Concrete} {p : Pointer} {v : Value} (name : String)
+        → operand_in A source ≡ some (c, v)
+        → place_in X.frame A place ≡ some ((c, p), true)
+        → hypothesis name Γ ⊢ room c p
+        → Plain
+            (After X ((name, points c whole p v) ∷ remove name Γ) A s)
+            (At X Γ A (Statement.store place source) s)
+    storing_part {place} {source} {c} {p} {v} name is_v e out = record {
+      run = λ rest. taking [ name ] (record {
+        it = λ begun l knows _.
+            let reads = operand_reads X.frame l knows source (c, v) is_v in
+            let putting_by = λ (needed : ℕ → ℕ) (start : Pointer) (layout : Layout) (b : Bytes).
+              Contexts.performs
+                (on_memory (MemoryOp.store start layout.size (needed layout.align) b))
+                λ _. some Value.unit in
+            let putting = putting_by λ align. align in
+            let writing =
+              λ (nans : ℕ) (needed : ℕ → ℕ) (start : Pointer) (d : Concrete) (layout : Layout).
+                bind (bind (read (context_for X.frame) l source) (layout.encode nans))
+                  (putting_by needed start layout) in
+            let k = λ (_ : Value). pure (Flow.normally l) >>= resume X.frame s in
+            let action = store_action (context_for X.frame) l place source in
+            let stores = λ (nans : ℕ). run_action (action nans) >>= λ _. pure (Flow.normally l) in
+            let value = read (context_for X.frame) l source in
+            same_code (bind_assoc (choose_nans value) stores (resume X.frame s)) (
+              after_nans value (λ nans. stores nans >>= resume X.frame s)
+                λ nans.
+                  let new = stored_with nans reads.1 in
+                  same_code
+                    (bind_assoc (run_action (action nans)) (λ _. pure (Flow.normally l))
+                      (resume X.frame s))
+                    (after_acting k (action nans) (putting p (layout_for c) new.bytes)
+                      (at_layout X.frame l knows place c p e (writing nans)
+                        (putting p (layout_for c) new.bytes)
+                        λ _.
+                          bind_as (putting p (layout_for c))
+                            (bind_as ((layout_for c).encode nans) reads.0 ∙ new.encodes))
+                      (after_operation k
+                        (on_memory (MemoryOp.store p (type_size c) (type_align c) new.bytes))
+                        (λ _. some Value.unit) (λ _. points c whole p v ∗ held (remove name Γ))
+                        (frame (held (remove name Γ)) (strengthen out (store_typed p nans reads.1)))
+                        λ _.
+                          same_code
+                            (pure-bind Value.unit k
+                              ∙ pure-bind (Flow.normally l) (resume X.frame s))
+                            ((from_settled to_go_on s rest.it).it begun l knows tt))));
+      });
+    }
+
+    pub storing :
+        {place : Place} {source : Operand} {c : Concrete} {p : Pointer} {v : Value} (name : String)
+        → ◌≡◌ {A = Option Typed × Option ((Concrete × Pointer) × Bool)}
+            (operand_in A source, place_in X.frame A place)
+            (some (c, v), some ((c, p), true))
+        → hypothesis name Γ ⊢ room c p
+        → Plain
+            (After X ((name, points c whole p v) ∷ remove name Γ) A s)
+            (At X Γ A (Statement.store place source) s)
+    storing name e = storing_part name (λ i. (e i).0) λ i. (e i).1
+
+    -- Reads an enum's variant, as by `points_tag`. A packed field may hold its niche unaligned.
+    pub matching :
+        {x : ℕ} {place : Place} {c : Concrete} {p : Pointer} {types : List Concrete} (q : Share)
+        (Q : Assertion) (name : String) (k : ℕ)
+        → PacksSuit
+        → ◌≡◌
+            {A = Option Concrete
+              × Option ((Concrete × Pointer) × Bool)
+              × Option (List Concrete)
+              × Bool}
+            (local_type X.frame x, place_in X.frame A place, field_types X.frame.known c k,
+              fits u32 (pos k))
+            (some (int_type u32), some ((c, p), true), some types, true)
+        → hypothesis name Γ ⊢ has_tag c q p k ∗ (has_tag c q p k -∗ Q)
+        → Plain
+            (After X ((name, Q) ∷ remove name Γ) ((x, (int_type u32, Value.int u32 (pos k))) ∷ A) s)
+            (At X Γ A (assign x (variant_at place)) s)
+    matching {place} {c} {p} {types} q Q name k packs e out = record {
+      run = λ rest.
+          let G = held (remove name Γ) in
+          let variants = (variant_known X.frame.known c k types λ i. (e i).2).has_variants in
+          let numbered = λ (shape : Shape) (b : Bytes).
+            bind (read_variant shape D.target b) λ n. present (Value.int u32 (pos n)) in
+          let tag_load = λ (needed : ℕ → ℕ) (start : Pointer) (shape : Shape). on_memory (
+            MemoryOp.load (offset_by start shape.tag.start) shape.tag.size
+              (needed (tag_align shape.tag.size))) in
+          let reading_by = λ (needed : ℕ → ℕ) (start : Pointer) (shape : Shape).
+            Contexts.performs (tag_load needed start shape) (numbered shape) in
+          let reading = reading_by λ align. align in
+          let Reads = λ (b : Bytes). read_variant (shape_for c) D.target b ≡ some k in
+          taking [ name ] (
+            effect_rule (tag_load (λ align. align) p (shape_for c)) (numbered (shape_for c))
+              (λ b. given (Reads b) (Q ∗ G))
+              (λ l knows.
+                at_layout X.frame l knows place c p (λ i. (e i).1)
+                  (λ needed start d _. bind (shape_of D d) (reading_by needed start))
+                  (reading p (shape_for c))
+                  λ h.
+                    bind_as {A = Shape} {B = Action} {o = shape_of D c} {a = shape_for c}
+                      (reading p) (structure_of h variants).has_shape)
+              (beside_fact Reads (λ _. Q) G
+                (strengthen out (
+                  weaken
+                    (beside_fact Reads (λ _. has_tag c q p k) (has_tag c q p k -∗ Q)
+                      (load_tag q p k variants packs))
+                    λ b. for_each λ h. comm _ _ ⨾ applied _ ⨾ give h)))
+              λ b. executes_given λ h.
+                receive_rule (int_type u32) (Value.int u32 (pos k)) (λ i. (e i).0)
+                  (bind_as (λ n. present (Value.int u32 (pos n))) h)
+                  (int_typed u32 (pos k) λ i. (e i).3) rest.it);
+    }
+
+    -- A `maybe_uninit` constant.
+    pub leaving_blank : {x : ℕ} {ty : Ty} {c : Concrete}
+        → ◌≡◌ {A = Option Concrete × Option Concrete}
+            (local_type X.frame x, type_in X.frame ty)
+            (some (maybe_uninit_of c), some (maybe_uninit_of c))
+        → ((v : Value) → After X Γ ((x, (maybe_uninit_of c, v)) ∷ A) s)
+        → At X Γ A (assign x (Rvalue.operand (Operand.constant ty 0))) s
+    leaving_blank {x} {ty} {c} e rest =
+        laid_out {c = maybe_uninit_of c} x (λ i. (e i).0)
+          λ h.
+            let v = blank_value c (layout_for (maybe_uninit_of c)) in
+            record {
+              it =
+                  value_rule v
+                    (λ _ l _.
+                      inl (bind_as Contexts.gives (blank_read X.frame l ty c (λ i. (e i).1) h)))
+                    (receive_rule (maybe_uninit_of c) v (λ i. (e i).0) refl (blank_typed c h)
+                      (rest v).it);
+            }
+
+    -- ---- Storage. The second hypothesis is the right to free it.
+
+    reserving_with : {x : ℕ} {ty : Ty} {body : Body} {c d : Concrete} (name right : String)
+        → HoldsPointer X.frame x d
+        → begin_storage (context_for X.frame) ty ≡ taking_stack (layout_for c)
+        → HasLayout c
+        → ((p : Pointer)
+            → After X
+                ((name, room c p) ∷ (right, allocation BlockKind.stack p (type_size c)) ∷ Γ)
+                ((x, (d, ptr p)) ∷ A)
+                (before_body body (in_storage ty p s)))
+        → At X Γ A (with_storage x ty body) s
+    reserving_with {x} {ty} {body} {c} {d} name right target begins h rest = record {
+      it = record {
+        it = λ begun l knows _.
+            let context = context_for X.frame in
+            let ending = λ (v : Value) (flow : Flow).
+              run_action (end_storage context ty v) >>= λ _. pure flow in
+            let inside = λ (v : Value) (inner : Locals).
+              run_body context X.frame.locals body inner >>= ending v in
+            let scope = λ (v : Value).
+              or_fault (Denotation.write context X.frame.locals l x v) >>= inside v in
+            let k = λ (v : Value). scope v >>= resume X.frame s in
+            same_code
+              (bind_assoc (run_action (begin_storage context ty)) scope (resume X.frame s) ∙ λ i.
+                run_action (begins i) >>= k)
+              (after_operation k (on_memory (MemoryOp.allocate_stack (type_size c) (type_align c)))
+                (λ p. some (ptr p))
+                (λ p.
+                  given (IsPlace c p)
+                    ((room c p ∗ allocation BlockKind.stack p (type_size c)) ∗ held Γ))
+                (strengthen add_emp (
+                  beside_fact (IsPlace c)
+                    (λ p. room c p ∗ allocation BlockKind.stack p (type_size c)) (held Γ)
+                    (reserve_room X.frame.valid h)))
+                λ p. from_each λ place.
+                  let typed =
+                    any_pointer_type d (ptr p) (λ i. (target i).1) (place_non_null place) in
+                  let inner = RattleDenotation.Expressions.update l x (ptr p) in
+                  same_code
+                    (pure-bind (ptr p) k
+                      ∙ ap (λ t. t >>= resume X.frame s)
+                          (known_first (inside (ptr p))
+                            (written X.frame l x d (ptr p) (λ i. (target i).0) typed))
+                      ∙ then_free (run_body context X.frame.locals body inner)
+                          (run_action (end_storage context ty (ptr p))) (resume X.frame s))
+                    (strengthen (assoc _ _ _) (
+                      (from_settled to_go_on (before_body body (in_storage ty p s)) (rest p).it).it
+                        begun inner (knows_update x (d, ptr p) typed knows) tt)));
+      };
+    }
+
+    pub reserving : {x : ℕ} {ty : Ty} {body : Body} {c d : Concrete} (name right : String)
+        → ◌≡◌ {A = Option Concrete × Bool × Option Concrete}
+            (local_type X.frame x, is_pointer (kind_of d), type_in X.frame ty)
+            (some d, true, some c)
+        → ((p : Pointer)
+            → After X
+                ((name, room c p) ∷ (right, allocation BlockKind.stack p (type_size c)) ∷ Γ)
+                ((x, (d, ptr p)) ∷ A)
+                (before_body body (in_storage ty p s)))
+        → At X Γ A (with_storage x ty body) s
+    reserving {x} {ty} {body} {c} name right e rest =
+        let context = context_for X.frame in
+        let is_c : type_in X.frame ty ≡ some c = λ i. (e i).2 in
+        let begins = λ (action : Option Action).
+          subst (λ o. bind o (λ d. with_layout context d taking_stack) ≡ action) (sym is_c) in
+        elim (by_layout context c taking_stack refl) [
+          | inl h ↦
+              reserving_with name right (λ i. ((e i).0, (e i).1))
+                (begins (taking_stack (layout_for c)) h.1) h.0 rest
+          | inr h ↦ record {
+            it = record {
+              it = λ _ l _ _.
+                  same_code
+                    (bind_assoc (run_action (begin_storage context ty))
+                        (storage_scope X.frame l x ty body) (resume X.frame s)
+                      ∙ λ i. run_action (begins running_out h i) >>= λ v.
+                          storage_scope X.frame l x ty body v >>= resume X.frame s)
+                    (ran_out λ v. storage_scope X.frame l x ty body v >>= resume X.frame s);
+            };
+          }
+        ]
+
+    -- However control leaves the storage's scope.
+    pub releasing : {focus : Focus} {ty : Ty} {p : Pointer} {c : Concrete} (name right : String)
+        → ◌≡◌ {A = Option Concrete × Bool} (type_in X.frame ty, is_leaving focus) (some c, true)
+        → taken [ name, right ] Γ ⊢ room c p ∗ allocation BlockKind.stack p (type_size c)
+        → Plain
+            (Proof (executing X) (others [ name, right ] Γ) (A, settled focus s))
+            (Proof (executing X) Γ (A, about focus (in_storage ty p s)))
+    releasing {focus} {ty} {p} {c} name right e out = record {
+      run = λ rest. taking [ name, right ] (record {
+        it = λ begun l knows.
+            leaves l focus (λ i. (e i).1) ((from_settled focus s rest.it).it begun l knows);
+      });
+    }
+      where
+        freed : (t : Code (Result s))
+            → Triple X.claim (held (others [ name, right ] Γ)) t (post_of X s)
+            → Triple X.claim
+                (taken [ name, right ] Γ ∗ held (others [ name, right ] Γ))
+                (run_action (end_storage (context_for X.frame) ty (ptr p)) >>= λ _. t)
+                (post_of X s)
+        freed t h =
+            let G = held (others [ name, right ] Γ) in
+            let freeing = λ (layout : Layout).
+              Contexts.performs (on_memory (MemoryOp.free_stack p layout.size))
+                λ _. some Value.unit in
+            strengthen
+              (mono out itself ⨾ learned (IsPlace c p) (first _ ⨾ first _ ⨾ room_place _ _))
+              (from_each λ place.
+                let ends : end_storage (context_for X.frame) ty (ptr p) ≡ freeing (layout_for c) =
+                  storage_layout X.frame ty c freeing (λ i. (e i).0) place.has_layout in
+                same_code (λ i. run_action (ends i) >>= λ _. t)
+                  (after_operation (λ _. t) (on_memory (MemoryOp.free_stack p (type_size c)))
+                    (λ _. some Value.unit) (λ _. emp ∗ G)
+                    (frame G (by_its_bytes c p (free_stack_rule p (type_size c))))
+                    λ _. same_code (pure-bind Value.unit λ _. t) (strengthen drop_emp h)))
+
+        leaves : (l : Locals) (f : Focus)
+            → is_leaving f ≡ true
+            → RunsFrom X (held (others [ name, right ] Γ)) l (about f s)
+            → RunsFrom X
+                (taken [ name, right ] Γ ∗ held (others [ name, right ] Γ))
+                l
+                (about f (in_storage ty p s))
+        leaves l to_go_on _ h = λ typed. freed _ (h typed)
+        leaves l (to_exit _) _ h = λ typed. freed _ (h typed)
+        leaves l (to_return _) _ h = λ typed. freed _ (h typed)
+        leaves l _ test _ = absurd (false≢true test)

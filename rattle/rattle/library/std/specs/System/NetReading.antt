@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the private functions that parse an address compute. Each reads from the start of a text, and also
+-- gives the rest. `Lemmas` ties them to the grammar.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.std.specs.System.Net use colon, dot, hex_value, is_between, percent
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Taken : Type 0
+Taken = Option (ℕ × List ℕ)
+
+abbrev pub seen : Option (ℕ × RefValue (List ℕ)) → Taken
+seen none = none
+seen (some it) = some (it.0, it.1.now)
+
+abbrev pub seen_text : Option (RefValue (List ℕ)) → Option (List ℕ)
+seen_text none = none
+seen_text (some it) = some it.now
+
+unfoldable pub after : (byte : ℕ) (text : List ℕ) → Option (List ℕ)
+after _ [] = none
+after byte (first ∷ rest) = cond (eqb first byte) (some rest) none
+
+unfoldable pub take_digit : List ℕ → Taken
+take_digit [] = none
+take_digit (byte ∷ rest) = cond (is_between 48 57 byte) (some (byte - 48, rest)) none
+
+unfoldable pub take_hex_digit : List ℕ → Taken
+take_hex_digit [] = none
+take_hex_digit (byte ∷ rest) = elim (hex_value byte) [ none ↦ none | some digit ↦ some (digit, rest) ]
+
+abbrev pub number_from : (most number : ℕ) (rest : List ℕ) → Taken
+number_from most number [] = cond (leb number most) (some (number, [])) none
+number_from most number (byte ∷ later) =
+    elim (is_between 48 57 byte) [
+      true ↦ number_from most (number * 10 + (byte - 48)) later
+    | false ↦ cond (leb number most) (some (number, byte ∷ later)) none
+    ]
+
+unfoldable pub take_number : (text : List ℕ) (most : ℕ) → Taken
+take_number text most =
+    elim (take_digit text) [ none ↦ none | some first ↦ number_from most first.0 first.1 ]
+
+unfoldable pub take_octet : List ℕ → Taken
+take_octet text = elim (take_digit text) [
+      none ↦ none
+    | some first ↦ elim (take_digit first.1) [
+        none ↦ some first
+      | some second ↦ cond (eqb first.0 0) none (
+          elim (take_digit second.1) [
+            none ↦ some (first.0 * 10 + second.0, second.1)
+          | some third ↦
+              let octet = first.0 * 100 + second.0 * 10 + third.0 in
+              cond (leb octet 0xff) (some (octet, third.1)) none
+          ])
+      ]
+    ]
+
+abbrev pub octet_after_dot : List ℕ → Taken
+octet_after_dot text = elim (after dot text) [ none ↦ none | some rest ↦ take_octet rest ]
+
+unfoldable pub take_ipv4 : List ℕ → Taken
+take_ipv4 text = elim (take_octet text) [
+      none ↦ none
+    | some a ↦ elim (octet_after_dot a.1) [
+        none ↦ none
+      | some b ↦ elim (octet_after_dot b.1) [
+          none ↦ none
+        | some c ↦ elim (octet_after_dot c.1) [
+            none ↦ none
+          | some d ↦ some (a.0 * 2 ^ 24 + b.0 * 2 ^ 16 + c.0 * 2 ^ 8 + d.0, d.1)
+          ]
+        ]
+      ]
+    ]
+
+abbrev pub segment_from : (room segment : ℕ) (rest : List ℕ) → ℕ × List ℕ
+segment_from zero segment rest = (segment, rest)
+segment_from (suc room) segment rest = elim (take_hex_digit rest) [
+      none ↦ (segment, rest)
+    | some digit ↦ segment_from room (segment * 16 + digit.0) digit.1
+    ]
+
+unfoldable pub take_segment : List ℕ → Taken
+take_segment text =
+    elim (take_hex_digit text) [ none ↦ none | some first ↦ some (segment_from 3 first.0 first.1) ]
+
+pub record Segments : Type 0 where
+  pub bits : ℕ
+  pub room : ℕ
+  pub is_dotted : Bool
+  pub rest : List ℕ
+
+abbrev pub plain : (bits room : ℕ) (rest : List ℕ) → Segments
+plain bits room rest = record { bits = bits; room = room; is_dotted = false; rest = rest }
+
+abbrev pub dotted : (room bits : ℕ) (next rest : List ℕ) → Segments
+dotted room bits next rest = cond (leb 2 room) (
+      elim (take_ipv4 next) [
+        none ↦ plain bits room rest
+      | some last ↦
+          record { bits = bits * 2 ^ 32 + last.0; room = room - 2; is_dotted = true; rest = last.1 }
+      ])
+    (plain bits room rest)
+
+-- A segment may start at `next`. If none does, `rest` is left.
+abbrev pub segments_from : (room bits : ℕ) (next rest : List ℕ) → Segments
+segments_from zero bits _ rest = plain bits 0 rest
+segments_from (suc room) bits next rest = elim (take_segment next) [
+      none ↦ plain bits (suc room) rest
+    | some segment ↦ elim (after dot segment.1) [
+        some _ ↦ dotted (suc room) bits next rest
+      | none ↦ elim (after colon segment.1) [
+          none ↦ plain (bits * 2 ^ 16 + segment.0) room segment.1
+        | some later ↦ segments_from room (bits * 2 ^ 16 + segment.0) later segment.1
+        ]
+      ]
+    ]
+
+unfoldable pub take_segments : (text : List ℕ) (most : ℕ) → Segments
+take_segments text most = segments_from most 0 text text
+
+abbrev pub after_gap : List ℕ → Option (List ℕ)
+after_gap text = elim (after colon text) [ none ↦ none | some rest ↦ after colon rest ]
+
+unfoldable pub take_ipv6 : List ℕ → Taken
+take_ipv6 text =
+    let head = take_segments text 8 in
+    cond (eqb head.room 0) (some (head.bits, head.rest)) (
+      cond head.is_dotted none (
+        elim (after_gap head.rest) [
+          none ↦ none
+        | some back ↦
+            let tail = take_segments back (head.room - 1) in
+            some (head.bits * 2 ^ (16 * head.room) + tail.bits, tail.rest)
+        ]))
+
+unfoldable pub take_scope : List ℕ → Taken
+take_scope text =
+    elim (after percent text) [ none ↦ some (0, text) | some digits ↦ take_number digits (2 ^ 32 - 1) ]

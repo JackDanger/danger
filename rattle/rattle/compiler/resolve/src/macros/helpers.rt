@@ -1,0 +1,150 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A derive macro's helper attributes. They mean nothing to the compiler.
+
+use super::finder::Finder;
+use super::is_built_in_derive;
+use crate::attributes::{Attributes, find_only, is_unknown, paths};
+use crate::collect::Declared;
+use crate::error::Outcome;
+use crate::names::Position;
+use crate::{Definitions, Error};
+use expansion::{Macro, Scope, names_in};
+use syntax::{Attribute, Expr, ExprKind, Fields, Ident, Item, ItemKind, List};
+
+/// Reads a macro's `#[macro_derive(attributes(..))]`.
+pub(crate) fn declare(item: Item<'_>, rules: &mut Macro) -> Outcome<()> {
+    let Some(attribute) = find_only(item.attributes(), "macro_derive")? else {
+        return Ok(());
+    };
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+
+    let names = listed(attribute).ok_or(malformed)?;
+    for index in 0..names.len() {
+        let name = name_in(names.element(index)).ok_or(malformed)?;
+        if !rules.add_helper(name.as_str()) {
+            return Err((name.span(), Error::ReservedHelper));
+        }
+    }
+    Ok(())
+}
+
+fn listed<'s>(attribute: Attribute<'s>) -> Option<List<'s, Expr<'s>>> {
+    if attribute.value().is_some() || attribute.arguments().len() != 1 {
+        return None;
+    }
+    let ExprKind::Call { callee, arguments } = attribute.arguments().get(0)?.kind() else {
+        return None;
+    };
+    if name_in(callee)?.as_str() == "attributes" {
+        Some(arguments)
+    } else {
+        None
+    }
+}
+
+fn name_in<'s>(expr: Expr<'s>) -> Option<Ident<'s>> {
+    match expr.kind() {
+        ExprKind::Path(path) => path.as_ident(),
+        _ => None,
+    }
+}
+
+/// Each unknown attribute of a type, its variants and its fields has to be the helper of an earlier
+/// derive. A known one may not be, so that it has only one meaning.
+pub(crate) fn check(definitions: &Definitions, entry: &Declared<'_>) -> Outcome<()> {
+    check_all(definitions, entry, entry.item.attributes())?;
+    match entry.item.kind() {
+        ItemKind::Struct(it) => check_fields(definitions, entry, it.fields()),
+        ItemKind::Enum(it) => {
+            let variants = it.variants();
+            for index in 0..variants.len() {
+                check_all(definitions, entry, variants.element(index).attributes())?;
+                check_fields(definitions, entry, variants.element(index).fields())?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_fields(
+    definitions: &Definitions,
+    entry: &Declared<'_>,
+    fields: Fields<'_>,
+) -> Outcome<()> {
+    if let Fields::Named(list) | Fields::Tuple(list) = fields {
+        for index in 0..list.len() {
+            check_all(definitions, entry, list.element(index).attributes())?;
+        }
+    }
+    Ok(())
+}
+
+fn check_all(
+    definitions: &Definitions,
+    entry: &Declared<'_>,
+    attributes: Attributes<'_>,
+) -> Outcome<()> {
+    for index in 0..attributes.len() {
+        if attributes.element(index).name().as_str() != "derive" {
+            check_one(definitions, entry, attributes.element(index))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_one(
+    definitions: &Definitions,
+    entry: &Declared<'_>,
+    attribute: Attribute<'_>,
+) -> Outcome<()> {
+    if is_doc(attribute) {
+        return Ok(());
+    }
+
+    let span = attribute.name().span();
+    match (
+        is_unknown(attribute),
+        is_helper(definitions, entry, attribute.name())?,
+    ) {
+        (true, false) => Err((span, Error::UnknownAttribute)),
+        (false, true) => Err((span, Error::ReservedHelper)),
+        (true, true) if attribute.is_inner() => Err((span, Error::MisplacedAttribute)),
+        _ => Ok(()),
+    }
+}
+
+/// Any derive may read these.
+fn is_doc(attribute: Attribute<'_>) -> bool {
+    attribute.name().as_str() == "doc"
+        && !attribute.is_inner()
+        && matches!(attribute.value(), Some(text) if matches!(text.kind(), ExprKind::Literal(_)))
+}
+
+fn is_helper(definitions: &Definitions, entry: &Declared<'_>, name: Ident<'_>) -> Outcome<bool> {
+    for &path in &paths(entry.item.attributes(), "derive")? {
+        if !is_built_in_derive(path)
+            && path.span().start() < name.span().start()
+            && reads(definitions, entry, path, name.as_str())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reads(
+    definitions: &Definitions,
+    entry: &Declared<'_>,
+    derive: syntax::Path<'_>,
+    name: &str,
+) -> bool {
+    let place = Position::new(entry.file, entry.item.span());
+    let mut finder = Finder::new(definitions, entry.home.module, Some(place), &[], &[]);
+    match finder.find(names_in(derive)) {
+        Some(rules) => rules.has_helper(name),
+        None => false,
+    }
+}

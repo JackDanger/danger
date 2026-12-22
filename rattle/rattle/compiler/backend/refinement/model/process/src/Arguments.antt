@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ways in which the kernel can marshal a system call's arguments.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Tests use Passes
+from RattleX86Process.Refusals use may_stay_empty
+from RattleX86Process.Replies use Proceeds
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, List, Option, [], addNat, eqBits, eqList, eqNat, eqOption, false, none, true, !◌, ◌!=◌,
+    ◌#◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Machine.Memory use eqAgent
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Sysno use eqSysno
+from X86User.Linux.External.Marshal use
+    Marshalled, Marshalled-value, OutBuffer, Param-buffer, Param-isNull, Param-marshal,
+    Param-mostAtFault
+from X86User.Linux.External.Signature use Param
+from X86User.Linux.Interface use Arg, SyscallReply, eqArg
+from X86User.Linux.Monad use M
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelProg
+
+-- An argument whose buffer can't be reached.
+abbrev pub faulted : (most : Option ℕ) → Marshalled
+faulted most = record { arg = Arg.fault; out = none; maxResult = most }
+
+-- If any argument faults, the others' buffers may be left with any bytes.
+abbrev pub relaxed : Marshalled → Marshalled
+relaxed argument = record argument {
+  out =
+      Option.map (λ (buffer : OutBuffer). record buffer { exact = false; valid = λ _. true })
+        argument.out;
+}
+
+abbrev pub MayStayEmpty : Marshalled → Type 0
+MayStayEmpty argument = Passes (may_stay_empty argument)
+
+-- The code makes no request, and its result passes the test.
+abbrev pub returns_at_once : (Marshalled → Bool) → M Marshalled → Bool
+returns_at_once test (KernelProg.ret argument) = test argument
+returns_at_once _ _ = false
+
+mod _ (words : List U64) where
+  -- The argument passes the test however it is marshaled: as a fault, as null, or as a buffer. Each
+  -- `||` has the test first, so that it mostly computes without knowing the word.
+  abbrev pub all_outcomes : Param → (word : U64) → (Marshalled → Bool) → Bool
+  all_outcomes parameter word test =
+      test (faulted (Param-mostAtFault (Param-buffer words word parameter) parameter))
+      && (test (Marshalled-value (0 # 64)) || ! Param-isNull parameter word)
+      && (returns_at_once (λ argument. test argument && test (relaxed argument))
+            (Param-marshal words word (Param-buffer words word parameter) parameter)
+          || Param-isNull parameter word)
+
+  -- The same for a list of arguments. The words may run out before the parameters do.
+  abbrev pub all_list_outcomes : List Param → (left : List U64) → (List Marshalled → Bool) → Bool
+  all_list_outcomes [] _ test = test []
+  all_list_outcomes (parameter ∷ rest) left test =
+      let word = List.getD left 0 (0 # 64) in
+      (test [] || word != 0 # 64)
+      && all_outcomes parameter word
+          λ argument. all_list_outcomes rest (List.drop 1 left) λ later. test (argument ∷ later)
+
+mod _ {Good : SyscallReply → Type 0} (words : List U64) where
+  -- Whatever it returns is one of the outcomes that `all_outcomes` tries.
+  abbrev pub HasOutcomes : (Param × U64 → M Marshalled) → Type 0
+  HasOutcomes marshal =
+      (passed : Param × U64) (test : Marshalled → Bool)
+      → all_outcomes words passed.0 passed.1 test ≡ true
+      → Proceeds Good (λ argument. test argument ≡ true) (marshal passed)

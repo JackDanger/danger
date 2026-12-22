@@ -1,0 +1,600 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's two steps in a system call. After each, the thread holds the buffers that it has used.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use await_reply, on_world
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, Footprint, SystemCall, calls_in, is_refusal, replied, requested
+from RattleDenotation.Sha256 use next
+from RattleFunction.Agreement use IsWellFormed, MayBecome, is_private, is_visible
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use IsShared, at_builtin, is_readable, is_writable, resumed
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State, Synchronizes, after_step, synchronizes, the_cache
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, Range, in_range, range
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use i32, i64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, Value, fits
+from RattleMachine.History use Access
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World, perform_plain, send_buffers, sent_numbers, start_call
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, assume, done, undefined, ◌>>=◌
+from RattleThreads.Buffers use seen_by
+from RattleThreads.Build use Build, Region, setting_of, source_in
+from RattleThreads.Kernel use
+    IsFound, Service, Transfer, filled_with, finds_transfer, fits_buffers, in_lent, in_ranges,
+    kernel_fills, request_for, sent_from, transfers
+from RattleThreads.Proofs.Forward use IsRecent
+from RattleThreads.Proofs.Lending use MayLend, SameBeside, block_is_not_lent, lent_for, still_agrees
+from RattleThreads.Proofs.Protocol use
+    AreShared, MayTransfer, Sequel, Spare, may_transfer, ranges_of, same_sent, transfer_with,
+    with_registers
+from RattleThreads.Proofs.Sharing.Recorded use done_injective
+from RattleThreads.Proofs.SharingLaws use HasTouched, with_local
+from RattleThreads.Proofs.Solo.Lists use built_or_loaded, drops_loads, is_still_sent, loaded_or_sent
+from RattleThreads.Proofs.Steps.Accounts use affords_nothing, excuses_call
+from RattleThreads.Proofs.Steps.Invariant use
+    Awaits, Ghost, IsCopying, ObeysFrom, Premises, Scene, WereBuilt, awaits, local_of, open_call,
+    sequel_of, slice_of, unranked, whole_of, with_bytes
+from RattleThreads.Proofs.Steps.Mir use
+    Does, call_is_defined, does_call, does_perform, request_is_defined
+from RattleThreads.Proofs.Steps.Moves use
+    Inside, IsAwake, Moves, advance, own_built, plain_of, quietly, sync_of
+from RattleThreads.Proofs.Steps.Serving use calls_of_both, stays_private
+from RattleThreads.Proofs.Steps.Sleepers use is_awake
+from RattleThreads.Stubs use loads_of, transfer_of, with_built
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_filled : (address : ℕ) (parts : List Range) (received : List (List ℕ)) (a b : ℕ → ℕ)
+    → a address ≡ b address
+    → filled_with parts received a address ≡ filled_with parts received b address
+same_filled address (part ∷ parts) (first ∷ rest) a b same =
+    let is_new = in_range (range part.start (length first)) in
+    let new = λ (at : ℕ). get_or first (at - part.start) 0 in
+    same_filled address parts rest (λ at. cond (is_new at) (new at) (a at))
+      (λ at. cond (is_new at) (new at) (b at)) (ap (cond (is_new address) (new address)) same)
+same_filled _ _ _ _ _ same = same
+
+not_filled : (address : ℕ) (parts : List Range) (received : List (List ℕ)) (old : ℕ → ℕ)
+    → fits_buffers parts received ≡ true
+    → in_ranges parts address ≡ false
+    → filled_with parts received old address ≡ old address
+not_filled address (part ∷ parts) (first ∷ rest) old fit outside =
+    not_filled address parts rest
+      (λ at.
+        cond (in_range (range part.start (length first)) at) (get_or first (at - part.start) 0)
+          (old at))
+      (grind_qf only fit) (grind_qf only outside)
+    ∙ grind_qf only (fit, outside)
+not_filled _ _ _ _ _ _ = refl
+
+nothing_fits : (parts : List Range) → fits_buffers parts [] ≡ true
+nothing_fits [] = refl
+nothing_fits (_ ∷ _) = refl
+
+written_is_touched : (address : ℕ) (touched : List Access)
+    → any (λ (it : Access). it.writes && in_range it.location.addresses address) touched ≡ true
+    → any (λ (it : Access). in_range it.location.addresses address) touched ≡ true
+written_is_touched _ [] never = never
+written_is_touched address (first ∷ rest) is_written =
+    grind_qf only (is_written, written_is_touched address rest)
+
+mod _ (setting : Setting) where
+  pub writable_is_readable : (memory : Memory) (touched : List Access) (address : ℕ)
+      → is_writable setting memory touched address ≡ true
+      → is_readable setting memory touched address ≡ true
+  writable_is_readable memory touched address writable =
+      grind_qf only (writable, written_is_touched address touched)
+
+  may_become_twice : {a b c : Memory} {x y z some_bytes : ℕ → ℕ}
+      → MayBecome setting (λ _. true) a x b y
+      → IsWellFormed setting b some_bytes
+      → MayBecome setting (λ _. true) b y c z
+      → MayBecome setting (λ _. true) a x c z
+  may_become_twice first well_formed second = record {
+    same_addresses = λ id block found visible.
+        let one = first.same_addresses id block found visible in
+        let still : is_visible setting one.0 ≡ is_visible setting block =
+          λ i. is_visible setting (record block { kind = one.2 i; addresses = one.3 i }) in
+        let two = second.same_addresses id one.0 one.1 (still ∙ visible) in
+        (two.0, two.1, two.2 ∙ one.2, two.3 ∙ one.3);
+    same_stack_blocks = λ id. second.same_stack_blocks id ∙ first.same_stack_blocks id;
+    same_private_bytes = λ address _ private.
+        second.same_private_bytes address refl (stays_private first well_formed address private)
+        ∙ first.same_private_bytes address refl private;
+  }
+
+  may_become_with : {a b : Memory} {x y : ℕ → ℕ}
+      → MayBecome setting (λ _. true) a x b y
+      → (old new : ℕ → ℕ)
+      → ((address : ℕ) → is_private setting a address ≡ true → new address ≡ old address)
+      → MayBecome setting (λ _. true) a old b new
+  may_become_with change _ _ same = record {
+    same_addresses = change.same_addresses;
+    same_stack_blocks = change.same_stack_blocks;
+    same_private_bytes = λ address _. same address;
+  }
+
+  -- A step and then a synchronization are as good as the two in the other order.
+  synchronizes_first :
+      {processor : Processor} (now : State processor) (thread : Thread) (memory : Memory)
+      (touched : List Access) (bytes : ℕ → ℕ) {some_bytes : ℕ → ℕ}
+      → MayBecome setting (λ _. true) now.memory now.cpu.bytes memory bytes
+      → IsWellFormed setting memory some_bytes
+      → {later : State processor}
+      → Synchronizes processor setting
+          (record (after_step processor setting now thread memory) {
+            touched = touched;
+            cpu.bytes = bytes;
+          })
+          later
+      → (seen : State processor) × Synchronizes processor setting now seen
+        × (after_step processor setting seen thread seen.memory ≡ later)
+  synchronizes_first now _ _ _ _ first well_formed
+        (synchronizes {memory} {bytes} {tables} second others in_sync valid) =
+      (record now { memory = memory; cpu.bytes = bytes; tables = tables; touched = [] },
+        synchronizes (may_become_twice first well_formed second) others in_sync valid, refl)
+
+  synchronizes_too :
+      {processor : Processor} (now : State processor) (memory : Memory) (touched : List Access)
+      (bytes : ℕ → ℕ) {some_bytes : ℕ → ℕ}
+      → MayBecome setting (λ _. true) now.memory now.cpu.bytes memory bytes
+      → IsWellFormed setting memory some_bytes
+      → {later : State processor}
+      → Synchronizes processor setting
+          (record now { memory = memory; touched = touched; cpu.bytes = bytes })
+          later
+      → Synchronizes processor setting now later
+  synchronizes_too _ _ _ _ first well_formed (synchronizes second others in_sync valid) =
+      synchronizes (may_become_twice first well_formed second) others in_sync valid
+
+  held_is_readable : (memory : Memory) (touched : List Access) (address : ℕ)
+      → HasTouched memory touched address ⊎ (is_private setting memory address ≡ true)
+      → is_readable setting memory touched address ≡ true
+  held_is_readable _ _ _ (inl it) = grind_qf only (it.0, it.1)
+  held_is_readable _ _ _ (inr private) = grind_qf only private
+
+still_all_shared : (before after : Memory)
+    → ((pointer : Pointer) → IsShared before pointer → IsShared after pointer)
+    → (buffers : List Buffer) → AreShared before buffers
+    → AreShared after buffers
+still_all_shared _ _ _ [] _ = tt
+still_all_shared before after still (first ∷ rest) were =
+    (still first.start were.0, still_all_shared before after still rest were.1)
+
+pub still_transfers :
+    {processor : Processor} {build : Build processor} {id : ThreadId} {region : Region}
+    {sequel : Sequel build} {spare : Spare} {now : State processor} {it : Transfer}
+    → MayTransfer build id region sequel spare now it
+    → (bytes : ℕ → ℕ) → SameBeside it.lent now.cpu.bytes bytes
+    → ((address : ℕ) → in_ranges it.sent address ≡ true → bytes address ≡ now.cpu.bytes address)
+    → MayTransfer build id region sequel spare (with_bytes now bytes) it
+still_transfers {processor} {build} {region} {now}
+      (may_transfer name operands next callers row footprint lent built is_at in_sync is_row found
+        sent filled goes_on may_lend may_show continues find is_asked finds)
+      bytes same kept =
+    let setting = setting_of build region in
+    let transfer = transfer_of name footprint in
+    may_transfer name operands next callers row footprint lent built is_at
+      (still_agrees setting now.memory lent may_lend
+        ((the_cache processor setting).Describes now.tables) now.cpu.bytes bytes same in_sync)
+      is_row found sent filled goes_on may_lend may_show
+      (λ later result also.
+        continues later result λ address is_left. also address is_left ∙ same address is_left)
+      find is_asked
+      λ accepted other alike.
+        finds
+          (ap row.accepts (
+              same_sent now.cpu.bytes bytes transfer.sent λ address is_sent. sym (
+                kept address
+                  (is_still_sent (loads_of row operands found.0) transfer built address is_sent)))
+            ∙ accepted)
+          other λ address is_sent. alike address is_sent ∙ kept address is_sent
+
+small_fits : (result : ℤ) → fits i32 result ≡ true → fits i64 result ≡ true
+small_fits (pos _) small = grind_qf only small
+small_fits (negsuc _) small = grind_qf only small
+
+-- The header and the list are loaded as if they were the first buffers to send.
+mod _ (numbers : List ℕ) where
+  abbrev with_first : Result (List (List ℕ) × World) → Result (List (List ℕ) × World)
+  with_first result = result >>= λ others. done (numbers ∷ others.0, others.1)
+
+  rest_undefined :
+      (result : Result (List (List ℕ) × World)) → with_first result ≡ undefined → result ≡ undefined
+  rest_undefined (done _) never = cc only never
+  rest_undefined _ same = same
+
+  rest_sent : (result : Result (List (List ℕ) × World)) (sent : List (List ℕ)) (after : World)
+      → with_first result ≡ done (sent, after)
+      → result ≡ done (drop 1 sent, after)
+  rest_sent (done _) _ _ same =
+      λ i. done (drop 1 (done_injective same i).0, (done_injective same i).1)
+  rest_sent _ _ _ never = cc only never
+
+abbrev Loaded : ThreadId → Buffer → (before : World) → Bytes → (after : World) → Type 0
+Loaded id it before bytes after =
+    perform_plain x86_64 id (load it.start it.size 1) tt before ≡ done (bytes, after)
+
+mod _ (id : ThreadId) (world : World) {early middle : World} (row : SystemCall) (name : String)
+    (operands : List Value) (header listed : Bytes) (footprint : Footprint) (bytes : ℕ → ℕ)
+    (first : Loaded id (row.header operands) world header early)
+    (second : Loaded id (row.list header operands) early listed middle)
+    (has_footprint : row.footprint header listed operands ≡ some footprint)
+    (defined : ¬ (start_call x86_64 id (some row) name operands bytes world ≡ undefined)) where
+  abbrev sending : Result (List (List ℕ) × World)
+  sending =
+      send_buffers x86_64 id bytes (row.header operands ∷ row.list header operands ∷ footprint.sent)
+        world
+
+  abbrev after_header : Result (List (List ℕ) × World)
+  after_header = send_buffers x86_64 id bytes (row.list header operands ∷ footprint.sent) early
+
+  abbrev numbers_in : Buffer → Bytes → List ℕ
+  numbers_in it contents = sent_numbers it.size contents λ i. bytes (it.start.address + i)
+
+  sending_is_defined : ¬ (sending ≡ undefined)
+  sending_is_defined never =
+      let later =
+        rest_undefined (numbers_in (row.header operands) header) after_header (rw first at never) in
+      defined (
+        rw (first, second, has_footprint,
+          rest_undefined (numbers_in (row.list header operands) listed)
+            (send_buffers x86_64 id bytes footprint.sent middle) (rw second at later)))
+
+  mod _ (a b : List ℕ) (after : World)
+      (went : sending ≡ done (a ∷ b ∷ sent_from bytes (transfer_of name footprint), after)) where
+    were_sent :
+        send_buffers x86_64 id bytes footprint.sent middle
+        ≡ done (sent_from bytes (transfer_of name footprint), after)
+    were_sent =
+        let sent = sent_from bytes (transfer_of name footprint) in
+        let later =
+          rest_sent (numbers_in (row.header operands) header) after_header (a ∷ b ∷ sent) after
+            (rw first at went) in
+        rest_sent (numbers_in (row.list header operands) listed) _ (b ∷ sent) after
+          (rw second at later)
+
+    was_accepted : row.accepts (sent_from bytes (transfer_of name footprint)) ≡ true
+    was_accepted =
+        by_test (row.accepts (sent_from bytes (transfer_of name footprint))) (λ accepted. accepted)
+          λ refused. absurd (defined (rw (first, second, has_footprint, were_sent, refused)))
+
+    once_sent : (built : List Range)
+        → let loads = loads_of row operands header in
+          let it =
+            open_call name row built loads footprint
+              (sent_from bytes (with_built built loads (transfer_of name footprint))) in
+          start_call x86_64 id (some row) name operands bytes world
+          ≡ done (it, record after { trace = world.trace ++ [ requested id it.request ] })
+    once_sent built =
+        rw (drops_loads (loads_of row operands header) (transfer_of name footprint) built bytes,
+          first, second, has_footprint, were_sent, was_accepted)
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {scene : Scene}
+    {ghost : Ghost processor} {region : Region} {spare : Spare} {now : State processor}
+    (inside : Inside given id scene ghost region spare now) (awake : IsAwake given id ghost) where
+  -- MIR has taken a step that adds this event.
+  pub record Logged (event : Event) (next : State processor) : Type 0 where
+    pub later : Ghost processor
+    pub moves : Moves given id scene.tags true ghost later
+    pub is_inside :
+        Inside given id (record scene { trace = scene.trace ++ [ event ] }) later region spare next
+    pub is_awake : IsAwake given id later
+
+  logs : (event : Event) (next : State processor) {before : Thread} (world : World)
+      → is_refusal event ≡ false
+      → now.thread ≡ before
+      → Does
+          (source_in given.build)
+          (IsRecent scene.tags)
+          id ghost.world before next.thread
+          (record world { trace = ghost.world.trace ++ [ event ] })
+      → next.frames ≡ frames_after now.thread now.frames
+      → WereBuilt given next.tables
+      → world.sleepers ≡ ghost.world.sleepers
+      → given.Shared (
+          with_local given.build
+            (whole_of scene (record ghost { world = world }))
+            id
+            (local_of region spare next))
+      → Logged event next
+  logs event next world is_call is_at does frames built same_sleepers shared =
+      let trace = ghost.world.trace ++ [ event ] in
+      let shows : calls_in [ event ] ≡ [ event ] = rw is_call in
+      let advanced =
+        advance given id inside awake (record scene { trace = scene.trace ++ [ event ] }) spare next
+          is_at does frames built refl
+          (calls_of_both ghost.world.trace [ event ] ∙ λ i. inside.books.same_trace i ++ shows i)
+          (affords_nothing given.build.source.config
+            (excuses_call inside.books.few_failures event is_call))
+          (given.laws.ignores
+            (with_local given.build (whole_of scene (record ghost { world = world })) id
+              (local_of region spare next))
+            world.sleepers trace shared) in
+      let quiet = quietly given id inside advanced (λ _ same. same) same_sleepers awake in
+      record {
+        later = advanced.later;
+        moves = quiet.0;
+        is_inside = advanced.is_inside;
+        is_awake = quiet.1;
+      }
+
+  pub record HasRequested (transfer : Transfer) : Type 0 where
+    pub state : State processor
+    pub logged :
+        Logged (requested id (request_for transfer (sent_from now.cpu.bytes transfer))) state
+    pub has_asked :
+        Awaits given id region spare now.cpu.registers state
+          (sent_from now.cpu.bytes transfer)
+          (transfers transfer)
+    pub was_seen : (address : ℕ)
+        → in_ranges transfer.sent address ≡ true
+        → seen_by scene.real id address ≡ now.cpu.bytes address
+    pub is_found : (find : (ℕ → ℕ) → Option Transfer)
+        → given.build.host.kernel.service_at now.cpu.registers ≡ some (finds_transfer find)
+        → IsFound find (seen_by scene.real id) transfer
+    pub may_lend : MayLend (setting_of given.build region) now.memory transfer.lent
+    pub sees_lent : (address : ℕ)
+        → in_lent transfer.lent address ≡ true
+        → seen_by scene.real id address ≡ now.cpu.bytes address
+    pub is_apart : (address : ℕ)
+        → in_ranges transfer.sent address ≡ true
+        → in_lent transfer.lent address ≡ false
+
+  pub makes_request : {code mir : given.protocol.Rank} {transfer : Transfer}
+      → MayTransfer given.build id region (sequel_of given id region code mir) spare now transfer
+      → HasRequested transfer
+  makes_request
+        (may_transfer name operands next callers row footprint lent built is_at in_sync is_row
+          (header, listed, (header_shared, has_header), (list_shared, has_list), has_footprint)
+          sent_shared filled_shared goes_on may_lend may_show continues find is_asked finds) =
+      let setting = setting_of given.build region in
+      let loads = loads_of row operands header in
+      let transfer = transfer_with built loads lent name footprint in
+      let it = open_call name row built loads footprint (sent_from now.cpu.bytes transfer) in
+      let by_row =
+        ap (λ found. start_call x86_64 id found name operands now.cpu.bytes ghost.world) is_row in
+      let defined : ¬ (
+          start_call x86_64 id (some row) name operands now.cpu.bytes ghost.world ≡ undefined) =
+        λ bad.
+          call_is_defined (source_in given.build) given.is_x86 ghost.threads ghost.world id
+            (is_awake id ghost.world awake) inside.books.is_safe name operands next callers
+            (inside.is_in.thread ∙ ap some is_at) now.cpu.bytes (by_row ∙ bad) in
+      let (_, early, got_header, is_header, later) =
+        (sync_of given id inside in_sync).on_list loads.0 header_shared
+          λ never. defined (rw never) in
+      let first : Loaded id loads.0 ghost.world header early =
+        got_header ∙ λ i. done (done_injective (sym is_header ∙ has_header) i, early) in
+      let (_, middle, got_list, is_listed, _) =
+        later loads.1 list_shared λ never. defined (rw (first, never)) in
+      let second : Loaded id loads.1 early listed middle =
+        got_list ∙ λ i. done (done_injective (sym is_listed ∙ has_list) i, middle) in
+      let (world, went, held) =
+        (sync_of given id inside in_sync).on_send (loads.0 ∷ loads.1 ∷ footprint.sent)
+          (header_shared, (list_shared, sent_shared))
+          (sending_is_defined id ghost.world row name operands header listed footprint now.cpu.bytes
+            first second has_footprint defined) in
+      let state =
+        record (after_step processor setting now
+          (at_builtin (on_world (await_reply it)) next callers) held.memory) {
+            touched = held.touched;
+          } in
+      let logged =
+        logs (requested id it.request) state world refl is_at
+          (does_call name operands next callers now.cpu.bytes it _
+            (by_row
+              ∙ once_sent id ghost.world row name operands header listed footprint now.cpu.bytes
+                  first second has_footprint defined _ _ world went built)
+            goes_on)
+          refl (own_built given id inside) held.same_sleepers held.shared in
+      let laws = plain_of given id logged.is_inside in
+      let still_lends : MayLend setting held.memory lent = λ address is_lent.
+        stays_private held.may_become laws.is_well_formed address (may_lend address is_lent) in
+      let has_read : (address : ℕ)
+          → in_ranges transfer.sent address ≡ true
+          → in_ranges built address ≡ false
+          → HasTouched held.memory held.touched address =
+        λ address is_sent is_not. held.has_touched address (
+          inl (
+            sym (loaded_or_sent loads (transfer_of name footprint) address)
+            ∙ (grind_qf only (built_or_loaded loads (transfer_of name footprint) built address,
+                is_sent, is_not)))) in
+      let is_held : (address : ℕ)
+          → in_ranges transfer.sent address ≡ true
+          → HasTouched held.memory held.touched address
+            ⊎ (is_private setting held.memory address ≡ true) =
+        λ address is_sent.
+          by_test (in_ranges built address)
+            (λ is_built. inr (
+              stays_private held.may_become laws.is_well_formed address
+                (may_show address is_built).0))
+            λ is_not. inl (has_read address is_sent is_not) in
+      let was_seen : (address : ℕ)
+          → in_ranges transfer.sent address ≡ true
+          → seen_by scene.real id address ≡ now.cpu.bytes address =
+        λ address is_sent. laws.sees address (
+          grind_qf only (
+            held_is_readable setting held.memory held.touched address (is_held address is_sent))) in
+      record {
+        state = state;
+        logged = logged;
+        has_asked =
+            awaits name row loads footprint lent built next callers refl held.agree is_row
+              (still_all_shared now.memory held.memory held.still_shared footprint.filled
+                filled_shared)
+              still_lends is_held
+              λ bytes result later same is_small synced new resuming.
+                let thread = resumed (next result) callers in
+                let swapped =
+                  synchronizes_first setting (with_bytes now bytes) thread held.memory held.touched
+                    bytes (may_become_with setting held.may_become bytes bytes λ _ _. refl)
+                    laws.is_well_formed synced in
+                let obeys =
+                  continues bytes result same is_small swapped.0 new thread swapped.1 resuming
+                    refl in
+                subst
+                  (λ seen.
+                    ObeysFrom given id region spare unranked (with_registers given.build seen new))
+                  swapped.2 (obeys.0, obeys.1, tt, obeys.2);
+        was_seen = was_seen;
+        may_lend = may_lend;
+        sees_lent =
+            λ address is_lent. laws.sees address (grind_qf only (still_lends address is_lent));
+        is_apart = λ address is_sent.
+            by_test (in_ranges built address) (λ is_built. (may_show address is_built).1)
+              λ is_not.
+                block_is_not_lent setting held.memory lent still_lends address
+                  (has_read address is_sent is_not).0;
+        is_found = λ other found bytes same.
+            let is_same : other ≡ find = cc only (found, is_asked) in
+            (λ i. is_same i bytes)
+            ∙ finds
+                (was_accepted id ghost.world row name operands header listed footprint now.cpu.bytes
+                  first second has_footprint defined _ _ world went)
+                bytes λ address is_sent. same address is_sent ∙ was_seen address is_sent;
+      }
+
+  pub record HasReplied (registers : processor.Registers) (service : Service) (it : Exchange)
+      (wanted : ℕ → ℕ) : Type 0 where
+    pub state : State processor
+    pub logged : Logged (replied id it) state
+    pub is_copying :
+        IsCopying given id unranked (slice_of logged.later id) registers service wanted it.result
+    pub is_apart : (address : ℕ)
+        → kernel_fills service address ≡ true
+        → in_lent (lent_for service) address ≡ false
+
+  pub gets_reply : {registers : processor.Registers} {transfer : Transfer} {sent : List (List ℕ)}
+      → Awaits given id region spare registers now sent (transfers transfer)
+      → (found : SystemCall) (received : List (List ℕ)) (result : ℤ)
+      → let it : Exchange = record {
+        request = request_for transfer sent;
+        received = received;
+        result = result;
+      } in
+        given.build.source.program.system_calls transfer.name ≡ some found
+        → found.allows ghost.world.trace it ≡ true
+        → fits i64 result ≡ true
+        → fits_buffers transfer.filled received ≡ true
+        → HasReplied registers
+            (transfers transfer)
+            it
+            (filled_with transfer.filled received (seen_by scene.real id))
+  gets_reply {registers} {sent}
+        (awaits name row loads footprint lent built next callers is_at in_sync is_row are_shared
+          may_lend has_read goes_on)
+        found received result is_found allowed is_small fit =
+      let setting = setting_of given.build region in
+      let parts = ranges_of footprint.filled in
+      let request = await_reply (open_call name row built loads footprint sent) in
+      let it : Exchange = record {
+        request = request_for (with_built built loads (transfer_of name footprint)) sent;
+        received = received;
+        result = result;
+      } in
+      let is_fine : fits i64 result && row.allows ghost.world.trace it ≡ true = ap₂ ◌&&◌ is_small (
+        (λ i. (some-injective row found (sym is_row ∙ is_found) i).allows ghost.world.trace it)
+        ∙ allowed) in
+      let finish : Result World → Bool → Result (ℤ × World) = λ filled test.
+        filled >>= λ (last : World). assume test >>= λ _.
+        done (result, record last { trace = ghost.world.trace ++ [ replied id it ] }) in
+      let (world, went, held) =
+        (sync_of given id inside in_sync).on_fill footprint.filled received are_shared fit λ bad.
+          request_is_defined (source_in given.build) given.is_x86 ghost.threads ghost.world id
+            (is_awake id ghost.world awake) inside.books.is_safe request next callers
+            (inside.is_in.thread ∙ ap some is_at) (received, result) (ap₂ finish bad is_fine) in
+      let moved = record now { thread = resumed (next result) callers } in
+      let state = record moved { memory = held.memory; touched = held.touched } in
+      let bytes = filled_with parts received now.cpu.bytes in
+      let logged =
+        logs (replied id it) state world refl is_at
+          (does_perform request next callers (received, result) result _ (ap₂ finish went is_fine)
+            λ _ write never. absurd (none-ne-some write never))
+          (ap (λ thread. frames_after thread now.frames) (sym is_at)) (own_built given id inside)
+          held.same_sleepers held.shared in
+      let laws = plain_of given id logged.is_inside in
+      let still_lends : MayLend setting held.memory lent = λ address is_lent.
+        stays_private held.may_become laws.is_well_formed address (may_lend address is_lent) in
+      record {
+        state = state;
+        logged = logged;
+        is_apart = λ address is_filled.
+            block_is_not_lent setting held.memory lent still_lends address
+              (held.has_filled address is_filled);
+        is_copying = record {
+          region = region;
+          spare = spare;
+          final = with_bytes state bytes;
+          bytes = now.cpu.bytes;
+          is_in = logged.is_inside.is_in;
+          awake = logged.is_awake;
+          has_delay = refl;
+          may_read = λ address is_sent.
+              held_is_readable setting held.memory held.touched address
+                (elim (has_read address is_sent) [
+                  | inl was_read ↦ inl (held.has_touched address (inr was_read))
+                  | inr private ↦
+                      inr (stays_private held.may_become laws.is_well_formed address private)
+                ]);
+          may_fill = λ address is_written.
+              grind_qf only (is_written, still_lends address, held.may_fill address);
+          is_transfer = (_, refl);
+          may_lend = still_lends;
+          will_have = λ address _.
+              by_test (in_ranges parts address)
+                (λ is_filled. grind_qf only (is_filled,
+                  same_filled address parts received (seen_by scene.real id) now.cpu.bytes (
+                    laws.sees address (
+                      grind_qf only (
+                        writable_is_readable setting held.memory held.touched address
+                          (held.may_fill address is_filled))))))
+                λ is_not.
+                  grind_qf only
+                    (is_not, not_filled address parts received now.cpu.bytes fit is_not);
+          in_sync = held.agree;
+          goes_on = λ last later same synced.
+              let before = λ (address : ℕ).
+                cond (in_lent lent address) (last address) (now.cpu.bytes address) in
+              goes_on before result later (λ _ is_left. rw is_left) is_small
+                (synchronizes_too setting (with_bytes moved before) held.memory held.touched last
+                  (may_become_with setting held.may_become before last λ address private.
+                    grind_qf only
+                      (same address, held.may_become.same_private_bytes address refl private))
+                  laws.is_well_formed synced);
+        };
+      }
+
+  abbrev pub MayBeAnswered : processor.Registers → Service → Type 0
+  MayBeAnswered registers service =
+      (it : Exchange) × (wanted : ℕ → ℕ) × HasReplied registers service it wanted
+
+  -- MIR could get a reply now, so the buffers that it would fill don't race.
+  pub could_get_reply : {registers : processor.Registers} {service : Service} {sent : List (List ℕ)}
+      → Awaits given id region spare registers now sent service
+      → MayBeAnswered registers service
+  could_get_reply {sent}
+        (awaits name row loads footprint lent built next callers is_at in_sync is_row are_shared
+          may_lend has_read goes_on) =
+      let (result, is_small, allowed) =
+        row.can_answer ghost.world.trace
+          (request_for (with_built built loads (transfer_of name footprint)) sent) in
+      (_, _,
+        gets_reply {sent = sent}
+          (awaits name row loads footprint lent built next callers is_at in_sync is_row are_shared
+            may_lend has_read goes_on)
+          row [] result is_row allowed (small_fits result is_small)
+          (nothing_fits (ranges_of footprint.filled)))

@@ -1,0 +1,343 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading one lane of each operand.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use bit
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals
+use RattleDenotation.Vectors as Mir
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Layout use Layout, if_small, is_vector, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use
+    Shape, aggregate_layout, array_shape, elements, encode_fields, encode_variant
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use IntTy, Local, Operand, Ty, constant, copy, i128, u128, u8
+from RattleLanguage.Types use Concrete, Declarations, array_of, same_type, scalar, simd_of
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_values, int, maybe_nan, next_value, no_values, to_bits, width
+from RattleMini.Numbers use Number
+from RattleMini.Objects use Object, as_integer, get
+from RattleMini.Operands use local
+from RattleMini.Statements.Scalars use as_int
+from RattleMini.Statements.Vectors use
+    lane_in, lane_number, lane_of, lane_reader, lane_type, top_bit
+from RattleMini.Words use Word, shift_right
+from RattleMiniProof.Activation.Assigning use View, home_is, object_of, scene_in
+from RattleMiniProof.Activation.Changes use home_address, home_facts, value_is_of
+from RattleMiniProof.Arithmetic.Operands use unsigned_is
+from RattleMiniProof.Arithmetic.Terms use binary_is, is_also, long_of_denotes, number_is
+from RattleMiniProof.Invariant use Activation, Described, HasValue, PublicIn
+from RattleMiniProof.Machine.Scene use Denotes, Is
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Scalars use
+    IsUsable, get_denotes, held_is_usable, number_of, scalar_has_size
+from RattleMiniProof.Objects.Typing use aggregate_type, encoding_of
+from RattleMiniProof.Operands.Constants use is_numeric, type_cases
+from RattleMiniProof.Operands.Reading use Reads, local_found, reads
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Simple.Aggregates use IsPart, home_is_low, is_part, on_x86
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+counts : (layout : Layout) (nans start count : ℕ) (values : Values) (bytes : _)
+    → encode_fields nans (elements layout start count) values ≡ some bytes
+    → length (from_values values) ≡ count
+counts _ _ _ zero no_values _ _ = refl
+counts _ _ _ zero (next_value _ _) _ never = absurd (cc only never)
+counts _ _ _ (suc _) no_values _ never = absurd (cc only never)
+counts layout nans start (suc count) (next_value first rest) _ found =
+    let (_, _, more) = bind_found (layout.encode (nans / 256 ^ start) first) _ found in
+    let (bytes, others, _) = bind_found (encode_fields nans _ rest) _ more in
+    omega only (counts layout nans (start + layout.size) count rest bytes others)
+
+by_variant :
+    (declarations : Declarations) (ty : Concrete) (count : ℕ) (values : Values) (inner : Layout)
+    (own : Shape) (which : ℕ) (bytes : _)
+    → own.variants ≡ [ elements inner 0 count ]
+    → encode_variant declarations.target ty own 0 which values ≡ some bytes
+    → (which ≡ 0) × (length (from_values values) ≡ count)
+by_variant _ _ count values inner own zero _ listed found =
+    let (fields, are_fields, more) = bind_found (get_elem? own.variants 0) _ found in
+    let (bytes, encodes, _) = bind_found (encode_fields 0 fields values) _ more in
+    let same : elements inner 0 count ≡ fields = some-injective _ _ (rw listed at are_fields) in
+    (refl, counts inner 0 0 count values bytes (rw same encodes))
+by_variant _ _ _ _ _ own (suc n) _ listed found =
+    let (_, are_fields, _) = bind_found (get_elem? own.variants (suc n)) _ found in
+    absurd (grind_qf only (rw listed at are_fields))
+
+pub vector_facts :
+    (declarations : Declarations) (lane : Concrete) (count variant : ℕ) (values : Values)
+    → IsOf declarations (aggregate (simd_of lane count) variant values) (simd_of lane count)
+    → (variant ≡ 0) × (length (from_values values) ≡ count)
+vector_facts declarations lane count variant values is_of =
+    let ty = simd_of lane count in
+    let (layout, bytes, has_layout, encodes) = encoding_of declarations _ ty is_of in
+    let (shape, is_small, is_layout) =
+      bind_found (bind (shape_of declarations ty) (if_small declarations)) _ has_layout in
+    let (found, has_shape, passes) =
+      bind_found (shape_of declarations ty) (if_small declarations) is_small in
+    let (inner, _, is_found) =
+      bind_found
+        (bind (only_if (is_vector lane count) lane)
+          (layout_within declarations declarations.limits.max_type_depth))
+        _ has_shape in
+    let own : Shape = record (array_shape inner count) { align = count * inner.size } in
+    let same : own ≡ shape = some-injective own found is_found ∙ (only_if_found _ found passes).1 in
+    let is_own : aggregate_layout declarations.target ty own ≡ layout =
+      ap (aggregate_layout declarations.target ty) same ∙ some-injective _ _ is_layout in
+    let gives = ap (λ (it : Layout). it.encode 0 (aggregate ty variant values)) is_own ∙ encodes in
+    by_test (same_type ty ty)
+      (λ is_same.
+        by_variant declarations ty count values inner own variant bytes refl (rw is_same at gives))
+      λ differs. absurd (cc only (rw differs at gives))
+
+pub array_facts :
+    (declarations : Declarations) (lane : Concrete) (count variant : ℕ) (values : Values)
+    → IsOf declarations (aggregate (array_of lane count) variant values) (array_of lane count)
+    → variant ≡ 0
+array_facts declarations lane count variant values is_of =
+    let ty = array_of lane count in
+    let (layout, bytes, has_layout, encodes) = encoding_of declarations _ ty is_of in
+    let (shape, is_small, is_layout) =
+      bind_found (bind (shape_of declarations ty) (if_small declarations)) _ has_layout in
+    let (found, has_shape, passes) =
+      bind_found (shape_of declarations ty) (if_small declarations) is_small in
+    let (inner, _, is_found) =
+      bind_found (layout_within declarations declarations.limits.max_type_depth lane) _ has_shape in
+    let own = array_shape inner count in
+    let same : own ≡ shape = some-injective own found is_found ∙ (only_if_found _ found passes).1 in
+    let is_own : aggregate_layout declarations.target ty own ≡ layout =
+      ap (aggregate_layout declarations.target ty) same ∙ some-injective _ _ is_layout in
+    let gives = ap (λ (it : Layout). it.encode 0 (aggregate ty variant values)) is_own ∙ encodes in
+    by_test (same_type ty ty)
+      (λ is_same.
+        (by_variant declarations ty count values inner own variant bytes refl
+          (rw is_same at gives)).0)
+      λ differs. absurd (cc only (rw differs at gives))
+
+abbrev pub in_lane : (count lane : ℕ) → Locals → Locals
+in_lane count lane locals local = bind (locals local) (Mir.lane_of count lane)
+
+top_of : (ty : IntTy) (n : ℤ)
+    → leb (width ty) 64 ≡ true
+    → to_bits ty n % 2 ^ 64 / 2 ^ ((width ty - 1) % 2 ^ 64 % 64)
+      ≡ bit (leb (2 ^ (width ty - 1)) (to_bits ty n))
+top_of u128 _ never = absurd (cc only never)
+top_of i128 _ never = absurd (cc only never)
+top_of u8 n _ = grind_qf only (to_bits-lt u8 n)
+top_of ty n _ = grind_qf only (to_bits-lt ty n)
+
+mod _ {linked : Linked} {this : Activation linked} (view : View this) (target : Local)
+    (locals : Locals)
+    (sees : (index : Local) → eqb index target ≡ false → view.locals index ≡ locals index)
+    (count lane : ℕ) where
+  itself :
+      (index : Local) (value : Value) (has : HasValue this view.h.memory view.bytes index value)
+      → IsPart this view has.home (object_of has.home) value
+  itself index _ has =
+      let facts = home_facts this index has.home has.is_home in
+      record {
+        address = home_address this has.home;
+        room = has.home.size;
+        is_at = home_is this view.h view.bytes view.are_bytes has.home facts;
+        is_of = value_is_of this has;
+        has_size = facts.has_size;
+        is_inside = omega;
+        can_read = view.can_read has.home facts;
+        holds = has.holds;
+      }
+
+  by_type :
+      (index : Local) (whole value : Value) (part : Object)
+      (has : HasValue this view.h.memory view.bytes index whole) (ty : Concrete)
+      → has.home.type ≡ ty
+      → lane_in this.context this.plan this.host.places target lane (object_of has.home) ty
+        ≡ some part
+      → Mir.lane_of count lane whole ≡ some value
+      → IsPart this view has.home part value
+  by_type index (aggregate own variant fields) value part has (simd_of (scalar kind) n) is_type
+        is_part_of is_lane =
+      let declarations = this.context.declarations in
+      let same =
+        aggregate_type declarations own _ variant fields (value_is_of this has) ∙ is_type in
+      let is_first =
+        (vector_facts declarations (scalar kind) n variant fields
+          (rw (same, is_type) at (value_is_of this has))).0 in
+      let found = rw same at is_lane in
+      by_test (eqb (length (from_values fields)) count)
+        (λ fits.
+          is_part this view index own variant lane fields has part value (rw is_first is_part_of)
+            (rw fits at found))
+        λ differs. absurd (cc only (rw differs at found))
+  by_type index whole _ _ has (simd_of (scalar _) _) is_type _ _ =
+      elim (type_cases this.context.declarations whole _ (value_is_of this has)) [
+        | inl same ↦ absurd (cc only (same ∙ is_type))
+        | inr (_, same) ↦ absurd (cc only (sym same ∙ is_type))
+      ]
+  by_type index (aggregate own variant fields) value part has _ is_type is_part_of is_lane =
+      let same =
+        aggregate_type this.context.declarations own _ variant fields (value_is_of this has)
+        ∙ is_type in
+      let is_whole : aggregate own variant fields ≡ value =
+        ap (λ it. aggregate it variant fields) same ∙ some-injective _ _ (rw same at is_lane) in
+      rw (← some-injective _ _ is_part_of, ← is_whole) (itself index _ has)
+  by_type index _ value part has _ _ is_part_of is_lane =
+      rw (← some-injective _ _ is_part_of, ← some-injective _ _ is_lane) (itself index _ has)
+
+  lane_found : (index : Local) (part : Object) (value : Value)
+      → lane_of this.context this.plan this.host.places target lane index ≡ some part
+      → in_lane count lane locals index ≡ some value
+      → (home : _) × (this.plan.home index ≡ some home) × IsPart this view home part value
+  unfolding lane_of
+  lane_found index part value found is_lane =
+      let (_, passes, more) = bind_found (only_if (not (eqb index target)) tt) _ found in
+      let (it, is_it, is_part_of) =
+        bind_found (local this.context this.plan this.host.places index) _ more in
+      let (whole, is_set, has_lane) = bind_found (locals index) _ is_lane in
+      let differs : eqb index target ≡ false = grind_qf only (only_if_found _ tt passes).0 in
+      let has = view.has_values index whole (sees index differs ∙ is_set) in
+      let (home, is_home, is_object) = local_found {this = this} index it is_it in
+      let same : it ≡ object_of has.home =
+        is_object ∙ ap object_of (some-injective _ _ (sym is_home ∙ has.is_home)) in
+      (has.home, has.is_home,
+        by_type index whole value part has has.home.type refl (rw same at is_part_of) has_lane)
+
+  has_lane_type : (operand : Operand) (ty : Concrete) (value : Value)
+      → lane_type this.context this.plan this.host.places target lane operand ≡ some ty
+      → Meaning.read this.context (in_lane count lane locals) operand ≡ some value
+      → IsOf this.context.declarations value ty
+  unfolding lane_type
+  has_lane_type (copy index) ty value found is_set =
+      let (part, is_part_of, same) =
+        bind_found (lane_of this.context this.plan this.host.places target lane index) _ found in
+      rw (← some-injective _ _ same) (lane_found index part value is_part_of is_set).2.is_of
+  has_lane_type (constant own bits) ty value found is_set =
+      (reads view).type (constant own bits) ty value found is_set
+
+  has_lane_number : (operand : Operand) (found : Number) (value : Value)
+      → lane_number this.context this.plan this.host.places target lane operand ≡ some found
+      → Meaning.read this.context (in_lane count lane locals) operand ≡ some value
+      → ((n : ℤ) × (number_of value ≡ some n))
+        ⊎ ((format : Format) × (value ≡ maybe_nan format none))
+  unfolding lane_number get
+  has_lane_number (copy index) _ value found is_set =
+      let (part, is_part_of, got) =
+        bind_found (lane_of this.context this.plan this.host.places target lane index) get found in
+      let (kind, is_kind, _) = bind_found (as_integer part.type) _ got in
+      is_numeric this.context.declarations value part.type kind
+        (lane_found index part value is_part_of is_set).2.is_of is_kind
+  has_lane_number (constant ty bits) it value found is_set =
+      (reads view).has_number (constant ty bits) it value found is_set
+
+  is_lane_number : (operand : Operand) (found : Number) (value : Value) (n : ℤ)
+      → lane_number this.context this.plan this.host.places target lane operand ≡ some found
+      → Meaning.read this.context (in_lane count lane locals) operand ≡ some value
+      → number_of value ≡ some n
+      → Denotes (scene_in view) found n × IsUsable (PublicIn this view.h.memory) value
+  unfolding lane_number
+  is_lane_number (copy index) number value n found is_set is_number =
+      let declarations = this.context.declarations in
+      let (part, is_part_of, got) =
+        bind_found (lane_of this.context this.plan this.host.places target lane index) get found in
+      let (home, is_home, it) = lane_found index part value is_part_of is_set in
+      let sized : it.room ≡ scalar_size value = some-injective _ _ (
+        sym it.has_size
+        ∙ scalar_has_size declarations (on_x86 this) (Described this) view.h.memory value part.type
+            n is_number it.is_of) in
+      (get_denotes declarations (on_x86 this) (Described this) view.h.memory (scene_in view) part
+          number it.address value n got it.is_of is_number it.is_at (rw (← sized) it.can_read)
+          (omega only (it.is_inside, home_is_low this index home is_home)) it.holds,
+        held_is_usable declarations (on_x86 this) (Described this) view.h.memory value _ it.holds)
+  is_lane_number (constant ty bits) it value n found is_set is_number =
+      (reads view).number (constant ty bits) it value n found is_set is_number
+
+  pub reads_lane :
+      Reads this.context
+        (in_lane count lane locals)
+        (PublicIn this view.h.memory)
+        (scene_in view)
+        (lane_reader this.context this.plan this.host.places target lane)
+  reads_lane = record {
+    type = has_lane_type;
+    has_number = has_lane_number;
+    number = is_lane_number;
+  }
+
+  -- A constant that is a number has no lanes.
+  pub is_read_in_lane : (operand : Operand) (found : Number) (value : Value)
+      → lane_number this.context this.plan this.host.places target lane operand ≡ some found
+      → bind (Meaning.read this.context locals operand) (Mir.lane_of count lane) ≡ some value
+      → Meaning.read this.context (in_lane count lane locals) operand ≡ some value
+  is_read_in_lane (copy _) _ _ _ is_set = is_set
+  is_read_in_lane (constant ty bits) found value has is_set =
+      let (own, is_own, is_lane) =
+        bind_found (Meaning.read this.context locals (constant ty bits)) _ is_set in
+      is_own ∙ alone own (has_lane_number (constant ty bits) found own has is_own) is_lane
+    where
+      alone : (own : Value)
+          → ((n : ℤ) × (number_of own ≡ some n))
+            ⊎ ((format : Format) × (own ≡ maybe_nan format none))
+          → Mir.lane_of count lane own ≡ some value
+          → some own ≡ some value
+      alone (aggregate _ _ _) (inl (_, never)) _ = absurd (cc only never)
+      alone (aggregate _ _ _) (inr (_, never)) _ = absurd (cc only never)
+      alone _ _ same = same
+
+  own_kind : (ty own : IntTy) (n : ℤ) (kind : Concrete)
+      → as_int kind ≡ some own
+      → IsOf this.context.declarations (int ty n) kind
+      → own ≡ ty
+  own_kind ty own n (scalar (Ty.int other)) same is_of =
+      elim (type_cases this.context.declarations (int ty n) (scalar (Ty.int other)) is_of) [
+        | inl is_other ↦ cc only (same, is_other)
+        | inr (never, _) ↦ absurd (cc only never)
+      ]
+  own_kind _ _ _ _ never _ = absurd (cc only never)
+
+  pub top_bit_is : (operand : Operand) (word : Word) (value : Value) (holds : Bool)
+      → top_bit this.context this.plan this.host.places target lane operand ≡ some word
+      → bind (Meaning.read this.context locals operand) (Mir.lane_of count lane) ≡ some value
+      → ((ty : IntTy) (n : ℤ) → value ≡ int ty n → Mir.top_bit (int ty n) ≡ some holds)
+      → Is (scene_in view) word (bit holds)
+  unfolding top_bit
+  top_bit_is operand word value holds found is_set is_top =
+      let (ty, is_int, more) =
+        bind_found
+          (bind (lane_type this.context this.plan this.host.places target lane operand) as_int) _
+          found in
+      let (kind, is_kind, has_int) =
+        bind_found (lane_type this.context this.plan this.host.places target lane operand) as_int
+          is_int in
+      let (it, is_it, last) =
+        bind_found (lane_number this.context this.plan this.host.places target lane operand) _
+          more in
+      let (is_short, same) = only_if_found (leb (width ty) 64) _ last in
+      let is_read = is_read_in_lane operand it value is_it is_set in
+      let is_of = has_lane_type operand kind value is_kind is_read in
+      let (n, is_value) = is_int_value value kind ty has_int is_of in
+      let denotes = (is_lane_number operand it value n is_it is_read (ap number_of is_value)).0 in
+      rw (← same) (
+        is_also (top_of ty n is_short ∙ ap bit (some-injective _ _ (is_top ty n is_value))) (
+          binary_is shift_right tt (unsigned_is ty n (long_of_denotes denotes)).low
+            (number_is (width ty - 1))))
+    where
+      is_int_value : (it : Value) (kind : Concrete) (ty : IntTy)
+          → as_int kind ≡ some ty
+          → IsOf this.context.declarations it kind
+          → (n : ℤ) × (it ≡ int ty n)
+      is_int_value (int other n) kind ty has is_of =
+          (n, ap (λ own. int own n) (sym (own_kind other ty n kind has is_of)))
+      is_int_value _ (scalar (Ty.int _)) _ _ never = absurd (cc only never)
+      is_int_value _ _ _ never _ = absurd (cc only never)

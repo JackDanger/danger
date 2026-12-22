@@ -1,0 +1,244 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integers that aren't 0.
+
+mod casts;
+mod signed;
+mod unions;
+mod unsigned;
+
+use crate::cmp::Ordering;
+use crate::hash::{Hash, Hasher};
+use crate::marker::{Model, Owns};
+use crate::num::{IntErrorKind, ParseIntError, TryFromIntError};
+use crate::str::FromStr;
+
+/// The integer types. Nothing outside `core` can name it.
+pub trait Integer: Copy {
+    /// It holds any number but 0.
+    type Inner: Copy + Send + Sync + Unpin;
+
+    ghost zero: { Self };
+    ghost number: { Self-Inner → Self };
+
+    const fn is_zero(value: Self) -> bool
+        ensures { result ≡ true ↔ (value ≡ zero) };
+
+    const unsafe fn wrap(value: Self) -> Self::Inner
+        requires { value ≢ zero }
+        ensures { number result ≡ value };
+
+    const fn unwrap(inner: Self::Inner) -> Self
+        ensures { (result ≡ number inner) × (result ≢ zero) };
+}
+
+/// An `Option` of one is no larger than it is, unless it has 128 bits.
+#[keyed_by(Integer)]
+pub struct NonZero<T: Integer>(T::Inner);
+
+impl<T: Integer> Model for NonZero<T> {
+    ghost Value = { T };
+    ghost given: { T-Inner → T } = { T-Integer.number };
+    ghost NonZero = { λ inner number. number inner };
+}
+
+impl<T: Integer> NonZero<T> {
+    #[inline]
+    pub const fn new(value: T) -> Option<NonZero<T>>
+        ensures { elim result [ Some it ↦ (it ≡ value) × (value ≢ T-Integer.zero) | None ↦ value ≡ T-Integer.zero ] }
+    {
+        if T::is_zero(value) { None } else { Some(NonZero(unsafe { T::wrap(value) })) }
+    }
+
+    #[inline]
+    pub const unsafe fn new_unchecked(value: T) -> NonZero<T>
+        requires { value ≢ T-Integer.zero }
+        ensures { result ≡ value }
+    {
+        NonZero(unsafe { T::wrap(value) })
+    }
+
+    #[inline]
+    pub const fn get(self) -> T
+        ensures { (result ≡ self) × (result ≢ T-Integer.zero) }
+    {
+        T::unwrap(self.0)
+    }
+}
+
+impl<T: Integer> Copy for NonZero<T> {}
+
+impl<T: Integer + PartialEq> PartialEq for NonZero<T> {
+    ghost eq = { T-PartialEq.eq };
+
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        T::eq(&self.get(), &other.get())
+    }
+}
+
+impl<T: Integer + Eq> Eq for NonZero<T> {}
+
+impl<T: Integer + PartialOrd> PartialOrd for NonZero<T> {
+    ghost partial_cmp = { T-PartialOrd.partial_cmp };
+
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        T::partial_cmp(&self.get(), &other.get())
+    }
+}
+
+impl<T: Integer + Ord> Ord for NonZero<T> {
+    ghost cmp = { T-Ord.cmp };
+
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        T::cmp(&self.get(), &other.get())
+    }
+}
+
+impl<T: Integer + Hash> Hash for NonZero<T> {
+    ghost hash = { T-Hash.hash };
+
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        T::hash(&self.get(), state);
+    }
+}
+
+impl<T: Integer + FromStr<Err = ParseIntError>> FromStr for NonZero<T> {
+    type Err = ParseIntError;
+
+    ghost from_str_gives = {
+        λ text result. elim result [
+          | Ok it ↦ T-FromStr.from_str_gives text (Ok it) × (it ≢ T-Integer.zero)
+          | Err _ ↦
+              T-FromStr.from_str_gives text (Ok T-Integer.zero)
+              ⊎ ((error : _) × T-FromStr.from_str_gives text (Err error))
+        ]
+    };
+
+    fn from_str(text: &str) -> Result<NonZero<T>, ParseIntError> {
+        NonZero::new(T::from_str(text)?).ok_or(ParseIntError::of(IntErrorKind::Zero))
+    }
+}
+
+macro_rules! inner {
+    ($Value:path, $zero:expr, $decode:path; $($(#[$range:ident])? $Inner:ident $T:ident),*) => {$(
+        $(#[$range])?
+        pub struct $Inner($T);
+
+        unsafe impl Owns for $Inner {
+            ghost Value = { $Value };
+            ghost decode = { λ _. $decode };
+            ghost definition = { specs.non_zero.definition Self-mir };
+        }
+
+        impl $Inner {
+            const MIN: $Inner = $Inner::of(if $T::MIN == 0 { 1 } else { $T::MIN });
+            const MAX: $Inner = $Inner::of($T::MAX);
+
+            #[inline]
+            const fn of(value: $T) -> $Inner
+                requires { value ≢ $zero }
+                ensures { result ≡ value }
+            {
+                $Inner(value)
+            }
+
+            #[inline]
+            const fn number(self) -> $T
+                ensures { (result ≡ self) × (result ≢ $zero) }
+            {
+                self.0
+            }
+        }
+
+        impl Copy for $Inner {}
+
+        unsafe impl Send for $Inner {}
+
+        unsafe impl Sync for $Inner {}
+
+        impl Integer for $T {
+            type Inner = $Inner;
+
+            ghost zero = { $zero };
+            ghost number = { λ inner. inner };
+
+            #[inline]
+            const fn is_zero(value: $T) -> bool {
+                value == 0
+            }
+
+            #[inline]
+            const unsafe fn wrap(value: $T) -> $Inner {
+                $Inner::of(value)
+            }
+
+            #[inline]
+            const fn unwrap(inner: $Inner) -> $T {
+                inner.number()
+            }
+        }
+    )*};
+}
+
+// A layout has no range for an integer of more than 8 bytes.
+inner!(
+    specs::Numbers::NonZero::Unsigned, 0, specs::Numbers::NonZero::unsigned;
+    #[never_zero] InnerU8 u8, #[never_zero] InnerU16 u16, #[never_zero] InnerU32 u32,
+    #[never_zero] InnerU64 u64, #[never_zero] InnerUsize usize, InnerU128 u128
+);
+inner!(
+    specs::Numbers::NonZero::Signed, specs::Numbers::Int::signed_zero, specs::Numbers::NonZero::signed;
+    #[never_zero] InnerI8 i8, #[never_zero] InnerI16 i16, #[never_zero] InnerI32 i32,
+    #[never_zero] InnerI64 i64, #[never_zero] InnerIsize isize, InnerI128 i128
+);
+
+macro_rules! integers {
+    ($zero:expr; $($Alias:ident $T:ident),*) => {$(
+        pub type $Alias = NonZero<$T>;
+
+        impl From<NonZero<$T>> for $T {
+            ghost from_gives = { λ value result. result ≡ value };
+
+            #[inline]
+            fn from(value: NonZero<$T>) -> $T {
+                value.get()
+            }
+        }
+
+        impl TryFrom<$T> for NonZero<$T> {
+            type Error = TryFromIntError;
+
+            ghost try_from_gives = {
+                λ value result. elim result [
+                  | Ok it ↦ (it ≡ value) × (value ≢ $zero )
+                  | Err error ↦ (value ≡ $zero ) × specs.overflow.IsZero error
+                ]
+            };
+
+            #[inline]
+            fn try_from(value: $T) -> Result<Self, TryFromIntError> {
+                if value == 0 {
+                    return Err(TryFromIntError(IntErrorKind::Zero));
+                }
+                Ok(unsafe { NonZero::new_unchecked(value) })
+            }
+        }
+
+        impl NonZero<$T> {
+            // A call here would make a static, whose type keeps `impl Integer` in every program.
+            pub const MIN: Self = NonZero(<$T as Integer>::Inner::MIN);
+            pub const MAX: Self = NonZero(<$T as Integer>::Inner::MAX);
+        }
+    )*};
+}
+
+integers!(0; NonZeroU8 u8, NonZeroU16 u16, NonZeroU32 u32, NonZeroU64 u64, NonZeroU128 u128, NonZeroUsize usize);
+integers!(
+    specs::Numbers::Int::signed_zero;
+    NonZeroI8 i8, NonZeroI16 i16, NonZeroI32 i32, NonZeroI64 i64, NonZeroI128 i128, NonZeroIsize isize
+);

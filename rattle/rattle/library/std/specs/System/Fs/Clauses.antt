@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the clauses of `File`, `StdinSession` and `StdoutSession` say.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.std.specs.System.Files use AreFiles, Kept, WithFiles, open_as, over, stage_in
+from Rattle.std.specs.System.Io use StartsWith, bytes_read, count_of, decode
+from Rattle.std.specs.System.Io.Streams use Reading, Writing
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use HasMade, MayBe, Run
+pub from RattleDescriptions.Io.Known use HasEnded, Session, after
+from RattleDescriptions.Io.Models use log_model
+from RattleDescriptions.Io.Sessions use Log, a_start, history, no_calls, then_call
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+pub from RattleLinuxSignatures.Signatures use may_open
+from RattleOwnership.Model use nil, number
+pub from RattleOwnership.Model use Model
+pub from RattleSpecs.SystemCalls use IsString
+from native.Bool use ltb
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record OpenFile : Type 0 where
+  pub descriptor : ℕ
+  pub session : Session
+
+-- Linux takes a path with no zero byte, up to a limit.
+abbrev pub IsPath : (text : List ℕ) → Type 0
+IsPath text = (all (ltb 0) text ≡ true) × length text < 4096
+
+-- ---- The calls
+
+abbrev pub IsOpenWith : (flags mode : ℕ) (path : List ℕ) → Exchange → Type 0
+IsOpenWith flags mode path call =
+    record { name = "openat"; arguments = [ 0xffffff9c, flags, mode ]; sent = [ path ] }
+    ≡ call.request
+
+abbrev pub IsOpen : (path : List ℕ) → Exchange → Type 0
+IsOpen = IsOpenWith 0x80100 0
+
+abbrev pub IsCreate : (path : List ℕ) → Exchange → Type 0
+IsCreate = IsOpenWith 0x80341 0x1b6
+
+pub record IsRead (descriptor size : ℕ) (call : Exchange) : Type 0 where
+  pub request : record { name = "read"; arguments = [ descriptor, size ]; sent = [] } ≡ call.request
+  pub at_most : count_of call ≤ size
+  pub has_bytes : length (bytes_read call) ≡ count_of call
+
+pub record IsWrite (descriptor : ℕ) (bytes : List ℕ) (call : Exchange) : Type 0 where
+  pub request :
+      record { name = "write"; arguments = [ descriptor, length bytes ]; sent = [ bytes ] }
+      ≡ call.request
+  pub at_most : count_of call ≤ length bytes
+
+abbrev pub IsClose : (descriptor : ℕ) → Exchange → Type 0
+IsClose descriptor call =
+    record { name = "close"; arguments = [ descriptor ]; sent = [] } ≡ call.request
+
+-- ---- What the program allows
+
+abbrev pub Ends : Type 0
+Ends = ℕ → Model
+
+-- A type's ghost parameter is a predicate on models. `Lemmas/Fs` makes one from a predicate on logs.
+abbrev pub Ghost {κ} : Type (κ + 1)
+Ghost = Ends → Model → Type κ
+
+abbrev pub allowed {κ} : Ghost {κ} → Log → Type κ
+allowed ghost log = ghost (λ _. nil) (log_model log)
+
+abbrev pub Follows {κ} : Ghost {κ} → Log → Type κ
+Follows ghost log = Kept (allowed ghost) log
+
+abbrev pub Following {κ} : Ghost {κ} → Log → Type κ
+Following ghost log = WithFiles (allowed ghost) log
+
+abbrev pub Keeps {κ} : Ghost {κ} → Log → (file : ℕ) → Exchange → Type κ
+Keeps ghost now file call =
+    let later = then_call now file call in AreFiles now → allowed ghost now → allowed ghost later
+
+-- Any such call may be this file's next, whatever other files have done meanwhile.
+abbrev pub MayDo {κ} : Ghost {κ} → Session → (Is : Exchange → Type 0) → Type κ
+MayDo ghost file Is =
+    (call : Exchange) (now : Log)
+    → Is call
+    → MayBe file.run now
+    → history file.id now ≡ file.calls
+    → Keeps ghost now file.id call
+
+abbrev pub MayClose {κ} : Ghost {κ} → Type κ
+MayClose ghost =
+    (call : Exchange) (now : Log) (file descriptor : ℕ)
+    → IsClose descriptor call
+    → stage_in file (history file now) ≡ open_as descriptor
+    → Keeps ghost now file call
+
+abbrev pub MayStart {κ} : Ghost {κ} → Type κ
+MayStart ghost = allowed ghost no_calls × MayClose ghost
+
+-- ---- What a call ensures
+
+pub record Made (old : OpenFile) (call : Exchange) (new : OpenFile) : Type 0 where
+  pub is : record old { session = after old.session call } ≡ new
+  pub is_logged : HasMade (after old.session call)
+
+abbrev pub IsOver : Session → Type 0
+IsOver file = HasMade file × (stage_in file.id file.calls ≡ over)
+
+abbrev pub WasClosed : OpenFile → Type 0
+WasClosed file = (call : Exchange) × IsClose file.descriptor call × IsOver (after file.session call)
+
+-- How far the `io` clauses' own calls have got.
+pub record Progress : Type 0 where
+  pub run : Run
+  pub opened : ℕ
+
+abbrev pub progress : Run → (own : List Exchange) → Progress
+progress run own = record { run = run; opened = length own }
+
+abbrev pub next : Progress → Session
+next it = record { run = it.run; id = suc it.opened; calls = [] }
+
+abbrev pub MayOpen {κ} : Ghost {κ} → Run → (own : List Exchange) (Is : Exchange → Type 0) → Type κ
+MayOpen ghost run own Is = MayStart ghost × MayDo ghost (next (progress run own)) Is
+
+abbrev pub if_ok : {A E : Type 0} → Result A E → Option A
+if_ok (Ok it) = some it
+if_ok (Err _) = none
+
+abbrev pub file_for : Session → (answer : ℤ) → Option OpenFile
+file_for session (pos descriptor) = some (record { descriptor = descriptor; session = session })
+file_for _ (negsuc _) = none
+
+abbrev pub Opened :
+    {E : Type 0} (error : ℕ → E) → Session → (Is : Exchange → Type 0) → Result OpenFile E → Type 0
+Opened error file Is result =
+    (call : Exchange) × Is call
+    × HasMade (after file call)
+    × (file_for (after file call) call.result ≡ if_ok result)
+    × ((n : ℕ) → call.result ≡ negsuc n → result ≡ Err (error (suc n)))
+
+abbrev pub Opens : {E : Type 0} (error : ℕ → E)
+    → Run
+    → (old new : List Exchange) (Is : Exchange → Type 0) → Result OpenFile E
+    → Type 0
+Opens error run old new Is result =
+    (it : Opened error (next (progress run old)) Is result) × (old ++ [ it.0 ] ≡ new)
+
+abbrev pub IsErrorOf : (answer : ℤ) (error : ℕ) → Type 0
+IsErrorOf answer error = (n : ℕ) → answer ≡ negsuc n → error ≡ suc n
+
+abbrev pub IsError : (answer : ℤ) → Type 0
+IsError answer = (error : ℕ) × (negsuc error ≡ answer) × error < 4095
+
+-- ---- Standard input and output
+
+abbrev pub IsStart : Exchange → Type 0
+IsStart call = a_start ≡ call
+
+abbrev pub Added : (old : Session) → Exchange → (new : Session) → Type 0
+Added old call new = (after old call ≡ new) × HasMade (after old call)
+
+abbrev pub Starts : Run → (old new : List Exchange) → Session → Type 0
+Starts run old new it = Added (next (progress run old)) a_start it × (old ++ [ a_start ] ≡ new)
+
+-- ---- A file or a session whose claim allows every call of one kind
+
+abbrev pub IsAnyRead : (descriptor : ℕ) → Exchange → Type 0
+IsAnyRead descriptor call = (size : ℕ) × IsRead descriptor size call
+
+abbrev pub IsAnyWrite : (descriptor : ℕ) → Exchange → Type 0
+IsAnyWrite descriptor call = (bytes : List ℕ) × IsWrite descriptor bytes call
+
+abbrev pub AreAll : (Is : Exchange → Type 0) → List Exchange → Type 0
+AreAll _ [] = Unit {0}
+AreAll Is (call ∷ rest) = Is call × AreAll Is rest
+
+-- After any number of such calls, another may be next.
+abbrev pub MayGoOn {κ} : Ghost {κ} → Session → (Is : Exchange → Type 0) → Type κ
+MayGoOn ghost file Is =
+    (later : List Exchange) → AreAll Is later → MayDo ghost (record file { calls = file.calls ++ later }) Is
+
+abbrev pub Agree {κ} : Ghost {κ} → Ghost {κ} → Type κ
+Agree one other =
+    (log : Log) → (allowed one log → allowed other log) × (allowed other log → allowed one log)
+
+-- An empty buffer takes no call.
+abbrev pub ReadsOnce : Reading OpenFile ℕ
+ReadsOnce before old new result after =
+    ((length old ≡ 0) × (result ≡ Ok 0) × (after ≡ before))
+    ⊎ ((call : Exchange) × 0 < length old
+      × IsRead before.descriptor (length old) call
+      × Made before call after
+      × StartsWith new call
+      × (result ≡ decode Ok Err call.result))
+
+abbrev pub ScansOnce : Reading Session ℕ
+ScansOnce before old new result after =
+    ((length old ≡ 0) × (result ≡ Ok 0) × (after ≡ before))
+    ⊎ ((call : Exchange) × 0 < length old
+      × IsRead 0 (length old) call
+      × Added before call after
+      × StartsWith new call
+      × (result ≡ decode Ok Err call.result))
+
+abbrev pub WritesOnce : Writing OpenFile ℕ
+WritesOnce before bytes result after =
+    ((length bytes ≡ 0) × (result ≡ Ok 0) × (after ≡ before))
+    ⊎ ((call : Exchange) × 0 < length bytes
+      × IsWrite before.descriptor bytes call
+      × Made before call after
+      × (result ≡ decode Ok Err call.result))
+
+abbrev pub PrintsOnce : Writing Session ℕ
+PrintsOnce before bytes result after =
+    ((length bytes ≡ 0) × (result ≡ Ok 0) × (after ≡ before))
+    ⊎ ((call : Exchange) × 0 < length bytes
+      × IsWrite 1 bytes call
+      × Added before call after
+      × (result ≡ decode Ok Err call.result))
+
+-- A `Stream` is empty only during a call.
+abbrev pub Held : {S : Type 0} → (S → S → Type 0) → (before after : Option S) → Type 0
+Held moves (some before) (some after) = moves before after
+Held _ _ _ = ⊥
+
+abbrev pub ReadsHeld : Reading (Option OpenFile) ℕ
+ReadsHeld before old new result = Held (λ it. ReadsOnce it old new result) before
+
+abbrev pub ScansHeld : Reading (Option Session) ℕ
+ScansHeld before old new result = Held (λ it. ScansOnce it old new result) before
+
+abbrev pub WritesHeld : {S : Type 0} → Writing S ℕ → Writing (Option S) ℕ
+WritesHeld writes before bytes result = Held (λ it. writes it bytes result) before
+
+abbrev pub ClosesHeld : Option OpenFile → Type 0
+ClosesHeld (some file) = WasClosed file
+ClosesHeld none = Unit {0}
+
+-- ---- A program that claims nothing
+
+abbrev pub no_claim {κ} : Ghost {κ}
+no_claim _ _ = Unit {κ}
+
+-- No log is this run's, so its files may do anything, and `HasMade` says nothing of them.
+abbrev pub no_run : Run
+no_run _ = number 1

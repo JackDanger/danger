@@ -1,0 +1,562 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Terms while they are being built. They have named binders and holes, and equal ones have one handle.
+
+use crate::certificate::known::Entry;
+use crate::terms::levels::Levels;
+use crate::terms::rows::{Key, Rows, mix};
+use crate::terms::stored::{Listed, Module, Part, Spelled, share};
+use base::{ItemPath, Name};
+use stack::Machine;
+use std::cell::Cell;
+use types::Level;
+
+/// It is compared by its number.
+pub(crate) type Expr<'a> = &'a Part;
+
+pub(crate) type Word<'a> = &'a Spelled;
+
+pub(crate) type ModuleRef<'a> = &'a Module;
+
+pub(crate) type LevelList<'a> = &'a Listed;
+
+/// A use of it means the innermost λ, Π or field that binds it.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct Binder<'a> {
+    pub(crate) name: Word<'a>,
+    pub(crate) number: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+pub(crate) struct Hole(pub(super) u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+pub(crate) enum Braces {
+    Value,
+    /// A type whose fields don't depend on each other.
+    Product,
+    Telescope,
+    Declared,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct Field<'a> {
+    pub(crate) binder: Binder<'a>,
+    pub(crate) value: Expr<'a>,
+    /// The record of the later fields.
+    pub(crate) rest: Expr<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) enum Node<'a> {
+    Global(ModuleRef<'a>, Word<'a>),
+    /// The same, at these further levels. An inferred one is left to antt.
+    GlobalAt(ModuleRef<'a>, Word<'a>, LevelList<'a>),
+    UniverseAt(Level),
+    LevelNumber(Level),
+    Number(u64),
+    WideNumber(types::WideBits),
+    Universe(u32),
+    /// `Type (𝓁 + n)`
+    UniverseAboveLevel(u32),
+    UniverseOfBody,
+    OwnUniverse,
+    UniverseAboveBothLevels,
+    Bound(Binder<'a>),
+    Apply(Expr<'a>, Expr<'a>),
+    Lambda(Binder<'a>, Expr<'a>),
+    Pi(Binder<'a>, Expr<'a>, Expr<'a>),
+    InstancePi(Binder<'a>, Expr<'a>, Expr<'a>),
+    Pair(Expr<'a>, Expr<'a>),
+    Project(Expr<'a>, Word<'a>),
+    /// With its first field.
+    Record(Braces, Option<Field<'a>>),
+    Opened(Expr<'a>),
+    /// A function by cases. The record has a field for each of the module's constructors.
+    Cases(ModuleRef<'a>, Expr<'a>),
+    Let(Binder<'a>, Expr<'a>, Expr<'a>),
+    LetInstance(Expr<'a>, Expr<'a>),
+    /// An author's text, with the file and the offset where it starts, and its name for the level.
+    Snippet(Word<'a>, u32, u32, Word<'a>),
+    /// The binder stands for the first term, wherever the second has it free.
+    Given(Binder<'a>, Expr<'a>, Expr<'a>),
+    Hole(Hole),
+    /// A lifetime that a function type binds, by its depth and index. It occurs only in an `Instance`.
+    HigherRanked(u32, u32),
+
+    /// An entry of the goal's record, or one of its parts.
+    Known(Entry<'a>, Option<Binder<'a>>),
+    /// A lemma's proof. It makes the entries from this one on.
+    LemmaProof(u32, Expr<'a>),
+}
+
+#[derive(Clone, Drop)]
+struct Filled {
+    hole: Hole,
+    content: Part,
+}
+
+impl Key<Filled> for Hole {
+    fn hash(&self) -> u64 {
+        mix(0, self.0 as u64)
+    }
+
+    fn is_of(&self, row: &Filled) -> bool {
+        *self == row.hole
+    }
+}
+
+/// Its methods take `&self`, so that calls of them can nest.
+#[derive(Drop)]
+pub(crate) struct Exprs {
+    slots: Rows<Part>,
+    words: Rows<Spelled>,
+    modules: Rows<Module>,
+    level_lists: Rows<Listed>,
+    library: Module,
+    filled: Rows<Filled>,
+    left_out: Rows<u32>,
+    pub(super) levels: Levels,
+    hole_count: Cell<u32>,
+    binder_count: Cell<u32>,
+    /// There is none if each cut numbers its own.
+    tie_count: Cell<Option<u32>>,
+    /// Whether `repeats` may name any term.
+    pub(super) has_large_terms: Cell<bool>,
+}
+
+/// Of a list in memory, or of its items before some position.
+pub(crate) fn count(length: usize) -> u32 {
+    base::checked::to_u32(length)
+}
+
+/// Of two such counts.
+pub(crate) fn plus(first: u32, second: u32) -> u32 {
+    count(first as usize + second as usize)
+}
+
+/// The same, for lengths and positions.
+pub(crate) fn sum(first: usize, second: usize) -> usize {
+    plus(count(first), count(second)) as usize
+}
+
+impl Exprs {
+    pub(crate) fn new() -> Self {
+        let path = ItemPath::new(vec![Name::new("RattleChecker"), Name::new("Terms")]);
+        Exprs {
+            slots: Rows::with_capacity(1024),
+            words: Rows::with_capacity(256),
+            modules: Rows::new(),
+            level_lists: Rows::new(),
+            library: Module::new(&path),
+            filled: Rows::with_capacity(128),
+            left_out: Rows::new(),
+            levels: Levels::new(),
+            hole_count: Cell::new(0),
+            binder_count: Cell::new(0),
+            tie_count: Cell::new(None),
+            has_large_terms: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn add<'a>(&'a self, node: Node<'a>) -> Expr<'a> {
+        match self.slots.vacancy(&node) {
+            Ok(found) => found,
+            Err(it) => {
+                let added = self.slots.fill(it, Part::new(self.slots.len(), node));
+                if added.extent.is_large() && added.extent.may_have_a_name(false) {
+                    self.has_large_terms.set(true);
+                }
+                added
+            }
+        }
+    }
+
+    pub(crate) fn node<'a>(&self, expr: Expr<'a>) -> Node<'a> {
+        let mut node = expr.node();
+        while let Node::Record(_, Some(field)) = node
+            && self.is_left_out(field.binder)
+        {
+            node = field.rest.node();
+        }
+        node
+    }
+
+    pub(crate) fn is_left_out(&self, binder: Binder<'_>) -> bool {
+        self.left_out.len() > 0 && self.left_out.find(&binder).is_some()
+    }
+
+    /// From now on, records lack the fields of this binder, which has a number of its own.
+    pub(crate) fn leave_out(&self, binder: Binder<'_>) {
+        self.left_out.add(&binder, binder.number);
+    }
+
+    pub(crate) fn word<'a>(&'a self, text: &str) -> Word<'a> {
+        match self.words.find(&text) {
+            Some(found) => found,
+            None => self.words.add(&text, Spelled::new(self.words.len(), text)),
+        }
+    }
+
+    pub(crate) fn text(&self, word: Word<'_>) -> String {
+        String::from(word.as_str())
+    }
+
+    pub(crate) fn module(&self, module: ModuleRef<'_>) -> ItemPath {
+        module.path().clone()
+    }
+
+    // Names
+
+    pub(crate) fn global<'a>(&'a self, module: &ItemPath, name: &str) -> Expr<'a> {
+        self.add(Node::Global(self.module_at(module), self.word(name)))
+    }
+
+    pub(crate) fn global_at<'a>(
+        &'a self,
+        module: &ItemPath,
+        name: &str,
+        levels: &[Level],
+    ) -> Expr<'a> {
+        let levels = self.level_list(levels);
+        self.add(Node::GlobalAt(self.module_at(module), self.word(name), levels))
+    }
+
+    pub(super) fn module_at<'a>(&'a self, path: &ItemPath) -> ModuleRef<'a> {
+        match self.modules.find(&path.id()) {
+            Some(found) => found,
+            None => self.modules.add(&path.id(), Module::new(path)),
+        }
+    }
+
+    pub(crate) fn level_list<'a>(&'a self, levels: &[Level]) -> LevelList<'a> {
+        let lists = &self.level_lists;
+        match lists.find(&levels) {
+            Some(found) => found,
+            None => lists.add(&levels, Listed::new(lists.len(), levels)),
+        }
+    }
+
+    /// A name of `RattleChecker.Terms`.
+    pub(crate) fn library<'a>(&'a self, name: &str) -> Expr<'a> {
+        self.add(Node::Global(&self.library, self.word(name)))
+    }
+
+    /// A binder that no other term has.
+    pub(crate) fn fresh<'a>(&'a self, name: &str) -> Binder<'a> {
+        let number = count(self.binder_count.get() as usize + 1);
+        self.binder_count.set(number);
+        Binder {
+            name: self.word(name),
+            number,
+        }
+    }
+
+    /// From now on, no two ties have the same number.
+    pub(crate) fn number_all_ties(&self) {
+        self.tie_count.set(Some(self.tie_count.get().unwrap_or(0)));
+    }
+
+    pub(crate) fn next_tie(&self) -> Option<u32> {
+        let number = self.tie_count.get()?;
+        self.tie_count.set(Some(plus(number, 1)));
+        Some(number)
+    }
+
+    /// The binder that every use of this name shares, such as a lemma's parameter.
+    pub(crate) fn common<'a>(&'a self, name: &str) -> Binder<'a> {
+        Binder {
+            name: self.word(name),
+            number: 0,
+        }
+    }
+
+    pub(crate) fn bound<'a>(&'a self, binder: Binder<'a>) -> Expr<'a> {
+        self.add(Node::Bound(binder))
+    }
+
+    pub(crate) fn the<'a>(&'a self, name: &str) -> Expr<'a> {
+        self.bound(self.common(name))
+    }
+
+    pub(crate) fn known<'a>(&'a self, entry: Entry<'a>, part: Option<Binder<'a>>) -> Expr<'a> {
+        self.add(Node::Known(entry, part))
+    }
+
+    // Functions
+
+    pub(crate) fn apply<'a>(&'a self, function: Expr<'a>, arguments: &[Expr<'a>]) -> Expr<'a> {
+        let mut result = function;
+        for argument in arguments {
+            result = self.apply_one(result, *argument);
+        }
+        result
+    }
+
+    pub(crate) fn call<'a>(&'a self, name: &str, arguments: &[Expr<'a>]) -> Expr<'a> {
+        self.apply(self.library(name), arguments)
+    }
+
+    /// The arguments, if it is the library's `name` applied to two.
+    pub(crate) fn split<'a>(&'a self, expr: Expr<'a>, name: &str) -> Option<(Expr<'a>, Expr<'a>)> {
+        if let Node::Apply(function, second) = self.node(expr)
+            && let Node::Apply(head, first) = self.node(function)
+            && head == self.library(name)
+        {
+            return Some((first, second));
+        }
+        None
+    }
+
+    /// What is applied, and its arguments.
+    pub(crate) fn spine<'a>(&'a self, mut expr: Expr<'a>) -> (Expr<'a>, Vec<Expr<'a>>) {
+        let mut arguments = Vec::new();
+        while let Node::Apply(function, argument) = self.node(expr) {
+            arguments.push(argument);
+            expr = function;
+        }
+        arguments.reverse();
+        (expr, arguments)
+    }
+
+    pub(crate) fn lambda<'a>(&'a self, binder: Binder<'a>, body: Expr<'a>) -> Expr<'a> {
+        self.add(Node::Lambda(binder, body))
+    }
+
+    /// Binds each of these common names.
+    pub(crate) fn function<'a>(&'a self, names: &[&str], body: Expr<'a>) -> Expr<'a> {
+        let mut function = body;
+        for name in names.iter().rev() {
+            function = self.lambda(self.common(name), function);
+        }
+        function
+    }
+
+    pub(crate) fn given<'a>(&'a self, name: &str, value: Expr<'a>, body: Expr<'a>) -> Expr<'a> {
+        self.add(Node::Given(self.common(name), value, body))
+    }
+
+    pub(crate) fn constantly<'a>(&'a self, body: Expr<'a>) -> Expr<'a> {
+        self.lambda(self.common("unused"), body)
+    }
+
+    pub(crate) fn pi<'a>(
+        &'a self,
+        binder: Binder<'a>,
+        domain: Expr<'a>,
+        codomain: Expr<'a>,
+    ) -> Expr<'a> {
+        self.add(Node::Pi(binder, domain, codomain))
+    }
+
+    pub(crate) fn arrow<'a>(&'a self, domain: Expr<'a>, codomain: Expr<'a>) -> Expr<'a> {
+        self.pi(self.common("unused"), domain, codomain)
+    }
+
+    /// The last value of each ghost name. Each lemma binds it.
+    pub(crate) fn ends<'a>(&'a self) -> Expr<'a> {
+        self.the("ends")
+    }
+
+    /// The equation between a term's two ends, as each `on` in it goes from one side to the other.
+    pub(crate) fn along<'a>(&'a self, body: Expr<'a>) -> Expr<'a> {
+        self.lambda(self.common("i"), body)
+    }
+
+    pub(crate) fn on<'a>(&'a self, equation: Expr<'a>) -> Expr<'a> {
+        self.apply(equation, &[self.the("i")])
+    }
+
+    // Data
+
+    pub(crate) fn number<'a>(&'a self, value: u32) -> Expr<'a> {
+        self.add(Node::Number(value as u64))
+    }
+
+    pub(crate) fn truth<'a>(&'a self, value: bool) -> Expr<'a> {
+        self.library(if value { "true" } else { "false" })
+    }
+
+    pub(crate) fn refl<'a>(&'a self) -> Expr<'a> {
+        self.library("refl")
+    }
+
+    pub(crate) fn pair<'a>(&'a self, first: Expr<'a>, second: Expr<'a>) -> Expr<'a> {
+        self.add(Node::Pair(first, second))
+    }
+
+    pub(crate) fn unit<'a>(&'a self) -> Expr<'a> {
+        self.record(Braces::Value, &[])
+    }
+
+    /// `(a, (b, last))`
+    pub(crate) fn nested<'a>(&'a self, items: &[Expr<'a>], last: Expr<'a>) -> Expr<'a> {
+        let mut result = last;
+        for item in items.iter().rev() {
+            result = self.pair(*item, result);
+        }
+        result
+    }
+
+    pub(crate) fn list<'a>(&'a self, items: &[Expr<'a>]) -> Expr<'a> {
+        let mut result = self.library("empty_list");
+        for item in items.iter().rev() {
+            result = self.call("cons", &[*item, result]);
+        }
+        result
+    }
+
+    /// A balanced `Table`. Its first item has the number `first`.
+    pub(crate) fn table<'a>(&'a self, first: u32, items: &[Expr<'a>]) -> Expr<'a>
+        requires { 0 < length items.now }
+    {
+        stack::run(&mut Halving(self), Items { first, items })
+    }
+
+    pub(crate) fn record<'a>(&'a self, braces: Braces, fields: &[(Binder<'a>, Expr<'a>)]) -> Expr {
+        let mut rest = self.add(Node::Record(braces, None));
+        for &(binder, value) in fields.iter().rev() {
+            rest = self.add(Node::Record(
+                braces,
+                Some(Field {
+                    binder,
+                    value,
+                    rest,
+                }),
+            ));
+        }
+        rest
+    }
+
+    pub(crate) fn cases<'a>(
+        &'a self,
+        constructors: &ItemPath,
+        each: &[(Binder<'a>, Expr<'a>)],
+    ) -> Expr<'a> {
+        self.add(Node::Cases(
+            self.module_at(constructors),
+            self.record(Braces::Value, each),
+        ))
+    }
+
+    pub(crate) fn first_field<'a>(&'a self, record: Expr<'a>) -> Option<Field<'a>> {
+        match self.node(record) {
+            Node::Record(_, first) => first,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn value<'a>(&'a self, fields: &[(&str, Expr<'a>)]) -> Expr {
+        let mut named = Vec::new();
+        for (name, value) in fields {
+            named.push((self.common(name), *value));
+        }
+        self.record(Braces::Value, &named)
+    }
+
+    pub(crate) fn field<'a>(&'a self, record: Expr<'a>, name: &str) -> Expr<'a> {
+        self.project(record, self.word(name))
+    }
+
+    /// antt can't infer a literal record's type, so a field of one is taken here.
+    pub(crate) fn project<'a>(&'a self, record: Expr<'a>, word: Word<'a>) -> Expr<'a> {
+        if let Node::Pair(first, second) = self.node(record) {
+            return if word == self.word("0") {
+                first
+            } else {
+                second
+            };
+        }
+        if let Node::Record(Braces::Value, mut next) = self.node(record) {
+            while let Some(field) = next {
+                if field.binder.name == word {
+                    return field.value;
+                }
+                next = self.first_field(field.rest);
+            }
+        }
+        self.add(Node::Project(record, word))
+    }
+
+    // Holes
+
+    pub(crate) fn hole(&self) -> Hole {
+        let number = self.hole_count.get();
+        self.hole_count.set(count(number as usize + 1));
+        Hole(number)
+    }
+
+    pub(crate) fn at<'a>(&'a self, hole: Hole) -> Expr<'a> {
+        self.add(Node::Hole(hole))
+    }
+
+    pub(crate) fn fill<'a>(&'a self, hole: Hole, content: Expr<'a>) {
+        let content = share(content);
+        self.filled.add(&hole, Filled { hole, content });
+    }
+
+    pub(crate) fn content<'a>(&'a self, hole: Hole) -> Option<Expr<'a>> {
+        Some(&self.filled.find(&hole)?.content)
+    }
+}
+
+#[derive(Drop)]
+struct Halving<'a>(&'a Exprs);
+
+#[derive(Drop)]
+struct Items<'a, 'i> {
+    first: u32,
+    items: &'i [Expr<'a>],
+}
+
+/// A table that splits at `middle`. It waits for its low half's table, then for its high half's.
+#[derive(Drop)]
+enum Split<'a, 'i> {
+    NeedsLow {
+        middle: Expr<'a>,
+        high: Items<'a, 'i>,
+    },
+    NeedsHigh { middle: Expr<'a>, low: Expr<'a> },
+}
+
+type Step<'a, 'i> = stack::Step<Items<'a, 'i>, Split<'a, 'i>, Expr<'a>>;
+
+impl<'a, 'i> Machine<Items<'a, 'i>> for Halving<'a> {
+    type Frame = Split<'a, 'i>;
+
+    type Value = Expr<'a>;
+
+    fn start(&mut self, whole: Items<'a, 'i>) -> Step<'a, 'i> {
+        let Items { first, items } = whole;
+        if items.len() <= 1 {
+            return Step::Done(self.0.call("one_item", items));
+        }
+        let (low, high) = items.split_at(items.len() / 2);
+        let high = Items {
+            first: plus(first, count(low.len())),
+            items: high,
+        };
+        let middle = self.0.number(high.first);
+        Step::Call(
+            Items { first, items: low },
+            Split::NeedsLow { middle, high },
+        )
+    }
+
+    fn resume(&mut self, split: Split<'a, 'i>, half: Expr<'a>) -> Step<'a, 'i> {
+        match split {
+            Split::NeedsLow { middle, high } => {
+                Step::Call(high, Split::NeedsHigh { middle, low: half })
+            }
+            Split::NeedsHigh { middle, low } => {
+                Step::Done(self.0.call("split_at", &[middle, low, half]))
+            }
+        }
+    }
+}

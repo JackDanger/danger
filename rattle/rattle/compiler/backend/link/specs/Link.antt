@@ -1,0 +1,180 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When objects link.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Item use input_bounds_id, input_bytes_id, input_pointers_id
+from Rattle.base.specs.Text use Bytes
+from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES, MAX_NAME_BYTES, MAX_OFFSET
+from Rattle.object.specs.Code use has_near
+from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
+from Rattle.object.specs.Object use Declaration, Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Descriptors, Function, Marker, Recipe, Runtime, Shortcut, Start, Static, ThreadLocal, Thunk,
+    contents-Contents as Kind, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from RattleGenerated.Prelude use ⊤
+from RattleLemmas.Lists use flat_map, sum_by
+from RattleLemmas.Quantifiers use All, AllPairs, Any, Contains
+from RattleLemmas.Tests use IsTrue
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+abbrev pub definitions_of : List Object → List Definition
+definitions_of objects = flat_map (λ object. object.definitions) objects
+
+-- ## Layout
+
+-- An item gets enough room to be aligned, rounded up to 16 bytes.
+abbrev pub slot_size : Contents → ℕ
+slot_size contents = (size_of contents + (align_of contents - 1) + 15) / 16 * 16
+
+-- Each of its pointers also takes an entry in the list of pointers.
+abbrev pub footprint : Contents → ℕ
+footprint contents = slot_size contents + 24 * length (pointers_of contents)
+
+-- The items, a page of headers, and a page of padding for each section.
+abbrev pub image_size : List Object → ℕ
+image_size objects = sum_by (λ it. footprint it.contents) (definitions_of objects) + 8 * 4096
+
+-- What the largest image leaves for the items, beside the headers and padding.
+abbrev pub max_footprint : ℕ
+max_footprint = MAX_IMAGE_BYTES - 8 * 4096
+
+abbrev pub is_code : Contents → Bool
+is_code (Kind.Code _) = true
+is_code _ = false
+
+abbrev pub is_cache : Contents → Bool
+is_cache (Kind.Cache _ _) = true
+is_cache _ = false
+
+abbrev pub is_thread_local : Contents → Bool
+is_thread_local (Kind.ThreadLocal _ _) = true
+is_thread_local _ = false
+
+abbrev pub local_id : Symbol → List ℕ
+local_id (ThreadLocal id) = [ id ]
+local_id _ = []
+
+abbrev pub local_ids : List Definition → List ℕ
+local_ids = flat_map λ it. local_id (symbol_of it)
+
+abbrev pub locals_footprint : List Definition → ℕ
+locals_footprint = sum_by λ it. cond (is_thread_local it.contents) (slot_size it.contents) 0
+
+-- These two lie on Linux's stack. No object may define them, so none can refer to them.
+abbrev pub is_from_linux : Symbol → Bool
+is_from_linux (Static id) = eqb id input_bytes_id || eqb id input_pointers_id
+is_from_linux _ = false
+
+abbrev pub suits : Symbol → Contents → Bool
+suits (Marker _) _ = false  -- The linker defines these.
+suits (Function _) contents = is_code contents
+suits (Runtime Start) contents = is_code contents
+suits (Shortcut _) contents = is_cache contents
+suits (ThreadLocal _) contents = is_thread_local contents
+suits (Static id) contents = not (is_from_linux (Static id)) && not (is_thread_local contents)
+suits _ contents = not (is_thread_local contents)
+
+abbrev pub IsWellFormed : Definition → Type 0
+IsWellFormed it =
+    IsTrue (suits (symbol_of it) it.contents)
+    × All
+        (λ pointer. (pointer.offset + 8 ≤ size_of it.contents) × (pointer.addend ≤ MAX_IMAGE_BYTES))
+        (pointers_of it.contents)
+
+-- A power of two.
+abbrev pub IsAlignment : ℕ → Type 0
+IsAlignment align = (0 < align) × (2 ^ 63 % align ≡ 0)
+
+abbrev pub IsPlaceable : Definition → Type 0
+IsPlaceable it = IsWellFormed it × IsAlignment (align_of it.contents)
+
+pub record CanLayOut (definitions : List Definition) : Type 0 where
+  -- Nothing is defined twice, and no two items have the same hash.
+  pub are_distinct : AllPairs (λ a b. symbol_of a ≢ symbol_of b) definitions
+  pub are_placeable : All IsPlaceable definitions
+  pub fits : sum_by (λ it. footprint it.contents) definitions ≤ max_footprint
+  -- Linux also needs room to load the file at an aligned address. The limit allows for a page.
+  pub can_align :
+      let left = max_footprint - sum_by (λ it. footprint it.contents) definitions in
+      All (λ it. align_of it.contents ≤ left + 4096) definitions
+
+-- ## Names
+
+abbrev pub suffix_size : Symbol → ℕ
+suffix_size (Thunk _) = 6
+suffix_size (Shortcut _) = 9
+suffix_size _ = 0
+
+-- What the compiler makes of a literal has a dash in the last part of its name.
+abbrev pub is_literal : Bytes → (end : ℕ) → Bool
+is_literal _ zero = false
+is_literal name (suc at) =
+    let byte = get_or name at 0 in eqb byte 45 || (not (eqb byte 58) && is_literal name at)
+
+abbrev pub is_named : Symbol → Contents → (name : Bytes) → Bool
+is_named (Recipe _) _ _ = false
+is_named (Descriptors _) _ _ = false
+is_named (Static _) (Kind.Constant _) name = not (is_literal name (length name))
+is_named _ _ _ = true
+
+abbrev pub is_listed : Definition → Bool
+is_listed it =
+    ltb 0 (size_of it.contents) && is_named (symbol_of it) it.contents it.declaration.name
+
+-- The symbol table has these names, each with a suffix and a zero.
+abbrev pub name_size : Definition → ℕ
+name_size it = cond (is_listed it) (length it.declaration.name + suffix_size (symbol_of it) + 1) 0
+
+-- ## References
+
+abbrev pub declared_symbols : Object → List Symbol
+declared_symbols object = map symbol_of object.definitions ++ map (λ it. it.symbol) object.imports
+
+abbrev pub AllTargets : (P : Symbol → Type 0) → Definition → Type 0
+AllTargets P it =
+    All (λ relocation. P relocation.target) (relocations_of it.contents)
+    × All (λ pointer. P pointer.target) (pointers_of it.contents)
+
+abbrev pub all_relocations : List Definition → List (Relocation Symbol)
+all_relocations = flat_map λ it. relocations_of it.contents
+
+-- These need no import.
+abbrev pub is_from_runtime : Symbol → Bool
+is_from_runtime (Runtime _) = true
+is_from_runtime (Static id) = eqb id input_bounds_id
+is_from_runtime _ = false
+
+mod _ (objects : List Object) where
+  abbrev pub Defines : Symbol → Type 0
+  Defines symbol = Any (λ it. symbol_of it ≡ symbol) (definitions_of objects)
+
+  abbrev pub IsDefined : Declaration → Type 0
+  IsDefined declaration = Any (λ it. it.declaration ≡ declaration) (definitions_of objects)
+
+  abbrev pub MayUse : Object → Symbol → Type 0
+  MayUse _ (Marker _) = ⊤
+  MayUse object symbol = elim (is_from_runtime symbol) [
+    | true ↦ Defines symbol
+    | false ↦ Contains (declared_symbols object) symbol
+  ]
+
+  pub record CanLink : Type 0 where
+    pub can_lay_out : CanLayOut (definitions_of objects)
+    pub names_fit : sum_by name_size (definitions_of objects) < MAX_NAME_BYTES
+    pub has_start : Defines (Runtime Start)
+    -- This is what refuses an old layout, or a signature with other MIR types. It relies on the
+    -- compiler to import every type and trait that it used, nested ones included, since those
+    -- leave no relocation.
+    pub has_imports : All (λ object. All IsDefined object.imports) objects
+    pub has_targets : All (λ object. All (AllTargets (MayUse object)) object.definitions) objects
+    -- A reference with no stub needs every distance to fit in 32 bits.
+    pub reaches :
+        has_near (all_relocations (definitions_of objects)) ≡ true → image_size objects ≤ MAX_OFFSET

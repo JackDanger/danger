@@ -1,0 +1,261 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Why each look-up of the emitter finds what it asks for. The rules of lowering mention none of this.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Admission use IsInView, IsReached
+from Rattle.body.specs.Internal.Slots use Finds
+from Rattle.body.specs.Ranges use
+    HasFrame, HasPlace, HasVariable, IsInRange, points_of, variables_of
+from Rattle.body.specs.Storage use stored
+from Rattle.body.specs.Structure use
+    HasField, IsPlanned, IsStructured, IsWritable, is_indexed, is_number, is_scalar
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.specs.Typing use IsWellTyped, OfPlace, head_of
+from Rattle.body.types use
+    function-Declaration as Declaration, function-Node as Node, handle-Body as Body,
+    handle-Variable as Variable, place-Entry as Entry, place-Place as Place,
+    statement-Statement as Statement
+from Rattle.lower.specs.Internal.Erasures.Erasing use HasEntry, IsVisited
+from Rattle.lower.specs.Internal.Scene use LinksFlags, linked, temporaries_from
+from Rattle.lower.specs.Order use function_uses
+from Rattle.lower.specs.Terms use child, children, head
+from Rattle.lower.types use
+    context-Context as Context, emitter-Emitter as Emitter, emitter-Temporaries as Temporaries,
+    emitter-flags-Flags as Flags, emitter-frame-Frame as Frame, erasure-Erased as Erased,
+    erasure-Erasure as Erasure
+from Rattle.types.specs.Checks.Kinds use IsScope, World
+from Rattle.types.specs.Checks.Settled use IsSettled, is_marker
+from Rattle.types.specs.Checks.Tested use NamesSeen, is_seen
+from Rattle.types.specs.Items use lang_id
+from Rattle.types.specs.Layout.Lookup use Items
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.specs.Table use Has, node_at
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.specs.Views use world_of
+from Rattle.types.types use
+    head-Head as Head, item-Generics as Generics, lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use is_some
+from RattleLemmas.Options use IfSome, IsSomeAnd
+from RattleLemmas.Quantifiers use All, Any
+from RattleLemmas.Tests use IsTrue
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none as None
+from std.Path use ◌≡◌
+
+abbrev pub has_type : Erased → Bool
+has_type (Erased.Scalar _) = true
+has_type (Erased.Term _ _) = true
+has_type _ = false
+
+abbrev pub has_term : Erased → Bool
+has_term (Erased.Term _ _) = true
+has_term _ = false
+
+-- What a call through a witness may pass on.
+abbrev pub witness_reads : Table → Ty → List Ty
+witness_reads table ty = elim (head table ty) [
+  | Head.Impl _ ↦ children table ty
+  | Head.BuiltIn _ ↦ children table ty ++ children table (child table ty 0)
+  | _ ↦ []
+]
+
+mod _ (it : Erasure) where
+  unfoldable pub KnowsEntry : Ty → Type 0
+  KnowsEntry ty = ty.index < length it.entries
+
+  unfoldable pub KnowsType : Ty → Type 0
+  KnowsType ty = HasEntry it ty λ erased. IsTrue (has_type erased)
+
+  unfoldable pub KnowsTerm : Ty → Type 0
+  KnowsTerm ty = HasEntry it ty λ erased. IsTrue (has_term erased)
+
+  unfoldable pub HasVisited : Ty → Type 0
+  HasVisited ty = HasEntry it ty IsVisited
+
+  -- What `start` gives, and each visit keeps.
+  pub record IsFor (world : World) (table : Table) (generics : Generics) : Type 0 where
+    pub entries : length it.entries ≡ length table.entries
+    pub scalars :
+        (ty : Ty) → Has table ty → IsTrue (is_scalar (node_at table ty).head) → KnowsType ty
+    pub markers : (ty : Ty)
+        → HasEntry it ty (λ erased. erased ≡ Erased.Marker)
+        → IsTrue (is_marker world table generics ty)
+    pub terms : (ty : Ty) → KnowsType ty → is_marker world table generics ty ≡ false
+    pub reads : (ty : Ty) → Has table ty → KnowsTerm ty → All HasVisited (witness_reads table ty)
+
+  abbrev pub KnowsDeclared : Function → Type 0
+  KnowsDeclared f = All (λ (its : Declaration). KnowsType its.ty) f.tables.declarations
+
+  -- What `fill_for` and `of_coroutine` give.
+  pub record Serves (world : World) (f : Function) : Type 0 where
+    pub is_for : IsFor world f.table f.generics
+    pub result : KnowsType f.result
+    pub values : All (λ (entry : Entry). KnowsType entry.ty) f.tables.places.entries
+    pub declared : KnowsDeclared f
+    pub uses : All HasVisited (function_uses f)
+
+abbrev pub flags_in : Function → ℕ
+flags_in f = length f.tables.flagged
+
+-- The variables, the flags and the temporaries all have numbers.
+abbrev pub HasRoom : Function → (first_variable : ℕ) → Type 0
+HasRoom f first_variable = first_variable + variables_of f + flags_in f + 9 ≤ 4294967295
+
+pub record AreLinked (f : Function) (flags : Flags) : Type 0 where
+  pub count : length flags.next ≡ flags_in f
+  pub first : All (λ flag. IfSome flag λ it. it < flags_in f) flags.first
+  pub next : All (λ flag. IfSome flag λ it. it < flags_in f) flags.next
+  pub links : LinksFlags (stored f.tables) flags
+
+abbrev pub FlagsNoIndexed : Context → Function → Type 0
+FlagsNoIndexed cx f =
+    All
+      (λ place.
+        is_indexed (world_of cx.items.now cx.local.now) (lang_id cx.items.now) f place ≡ false)
+      f.tables.flagged
+
+-- A variable, or a flag, which is numbered as a further variable.
+abbrev pub HasLocal : Function → Variable → Type 0
+HasLocal f x = x.field-0 < variables_of f + flags_in f
+
+unfoldable pub flags_on : Function → Flags → Variable → List ℕ
+flags_on f flags x =
+    map (variables_of f +◌)
+      (linked (suc (flags_in f)) flags.next (get_or flags.first x.field-0 None))
+
+unfoldable pub HasSlot : Frame → (x : ℕ) → Type 0
+HasSlot frame x =
+    Any (λ (field : Variable). field.field-0 ≡ x) frame.fields
+    ⊎ Any (λ slot. Any (λ (member : Variable). member.field-0 ≡ x) slot.1)
+        frame.coroutine.now.shared
+
+-- The frame can keep it across an `await`, with its flags.
+abbrev pub IsKept : Function → Flags → Frame → Variable → Type 0
+IsKept f flags frame x = HasSlot frame x.field-0 × All (HasSlot frame) (flags_on f flags x)
+
+pub record Holds (world : World) (lang : LangItem → Option ℕ) (f : Function) (erasure : Erasure)
+    (flags : Flags) (frame : Frame) : Type 0 where
+  pub function : frame.coroutine.now.function ≡ f
+  pub planned : IsPlanned world lang frame.coroutine.now
+  pub in_range : HasFrame frame.coroutine.now
+  pub frame_type : KnowsType erasure frame.coroutine.now.frame
+  pub poll_type : KnowsType erasure frame.coroutine.now.poll
+  pub slot_types : All (λ slot. KnowsType erasure slot.0) frame.coroutine.now.shared
+  pub finds : Finds frame.slots frame.fields frame.coroutine.now.shared
+  pub kept :
+      (x : Variable) → HasField world lang frame.coroutine.now x.field-0 → IsKept f flags frame x
+
+-- What `Emitter::new` gives, whether or not a frame follows.
+pub record IsSetUp (world : World) (f : Function) (erasure : Erasure) (first_variable : ℕ)
+    (temporaries : Temporaries) (flags : Flags) : Type 0 where
+  pub serves : Serves erasure world f
+  pub room : HasRoom f first_variable
+  pub numbered : temporaries ≡ temporaries_from (first_variable + (variables_of f + flags_in f))
+  pub linked : AreLinked f flags
+
+-- The part of `IsTyped` that lowering uses. It is a proposition.
+pub record IsLegible (items : Items) (marks : List Bool) (local : List Header) (f : Function)
+    : Type 0 where
+  pub in_range : IsInRange f
+  pub typed : IsWellTyped (world_of items local) f
+  pub reached : IsReached (world_of items local) (is_seen items marks local) f
+
+pub record CanLower (items : Items) (local : List Header) (f : Function) (erasure : Erasure)
+    (flags : Flags) (frame : Option Frame) : Type 0 where
+  pub marks : List Bool
+  pub view : IsInView items marks local
+  pub typed : IsLegible items marks local f
+  pub structured : IsStructured (world_of items local) (lang_id items) f (is_some frame)
+  pub framed : IfSome frame (Holds (world_of items local) (lang_id items) f erasure flags)
+
+-- What `Erasure` and the code for items require of a table that they read.
+pub record CanErase (items : Items) (local : List Header) (table : Table) (generics : Generics)
+    : Type 0 where
+  pub marks : List Bool
+  pub view : IsInView items marks local
+  pub scope : IsScope (world_of items local) table generics
+  pub names : NamesSeen (is_seen items marks local) table
+  pub settled : IsSettled (world_of items local) table generics (lang_id items LangItem.Drop)
+
+-- What lowering uses of `Admission`.
+mod _ (items : Items) (marks : List Bool) (local : List Header) where
+  pub record SuitsFunction (f : Function) : Type 0 where
+    pub view : IsInView items marks local
+    pub typed : IsLegible items marks local f
+    pub structured : IsStructured (world_of items local) (lang_id items) f false
+
+  pub record SuitsCoroutine (c : Coroutine) : Type 0 where
+    pub view : IsInView items marks local
+    pub typed : IsLegible items marks local c.function
+    pub planned : IsPlanned (world_of items local) (lang_id items) c
+
+abbrev pub AdmitsFunction : Context → Function → Type 0
+AdmitsFunction cx f = (marks : List Bool) × SuitsFunction cx.items.now marks cx.local.now f
+
+abbrev pub AdmitsCoroutine : Context → Coroutine → Type 0
+AdmitsCoroutine cx c = (marks : List Bool) × SuitsCoroutine cx.items.now marks cx.local.now c
+
+abbrev pub world_by : Context → World
+world_by cx = world_of cx.items.now cx.local.now
+
+abbrev pub lang_by : Context → LangItem → Option ℕ
+lang_by cx = lang_id cx.items.now
+
+abbrev pub world_in : Emitter → World
+world_in it = world_of it.items.now it.local_items.all.now
+
+abbrev pub lang_in_use : Emitter → LangItem → Option ℕ
+lang_in_use it = lang_id it.items.now
+
+abbrev pub body_in : Emitter → Function
+body_in it = it.function.function.now
+
+abbrev pub IsStarted : Emitter → Type 0
+IsStarted it =
+    IsSetUp (world_in it) (body_in it) it.erasure.now it.first_variable it.temporaries it.work.flags
+
+-- Each function of the emitter requires this, and `Keeps` passes it on.
+abbrev pub IsReady : Emitter → Type 0
+IsReady it =
+    IsStarted it
+    × CanLower it.items.now it.local_items.all.now (body_in it) it.erasure.now it.work.flags
+        it.frame
+
+-- What the tables tell of a statement that is stored in the body.
+abbrev pub IsInBody : Emitter → Statement → Type 0
+IsInBody it statement = Any (λ (node : Node). node.statement ≡ statement) (body_in it).tables.nodes
+
+abbrev pub EndsInside : Emitter → Body → Type 0
+EndsInside it body = body.field-0.end ≤ points_of (body_in it)
+
+abbrev pub CanSwitchOn : Emitter → Place → Type 0
+CanSwitchOn it place =
+    HasPlace (body_in it) place
+    × OfPlace (world_in it) (body_in it) place λ ty.
+      IsTrue (is_number (head_of (world_in it) (body_in it) ty))
+      ⊎ IsWritable (world_in it) (lang_in_use it) (body_in it) place
+
+abbrev pub HasSlotIn : Emitter → (x : ℕ) → Type 0
+HasSlotIn it x = IsSomeAnd it.frame λ frame. HasSlot frame x
+
+abbrev pub MayKeep : Emitter → Variable → Type 0
+MayKeep it x =
+    HasVariable (body_in it) x
+    × IsSomeAnd it.frame λ frame. IsKept (body_in it) it.work.flags frame x
+
+-- All that `IsReady` asks, but for the frame's fields.
+pub record WillBeReady (it : Emitter) (c : Coroutine) : Type 0 where
+  pub started : IsStarted it
+  pub function : c.function ≡ body_in it
+  pub in_range : HasFrame c
+  pub marks : List Bool
+  pub admitted : SuitsCoroutine it.items.now marks it.local_items.all.now c
+  pub frame_type : KnowsType it.erasure.now c.frame
+  pub poll_type : KnowsType it.erasure.now c.poll
+  pub slot_types : All (λ slot. KnowsType it.erasure.now slot.0) c.shared

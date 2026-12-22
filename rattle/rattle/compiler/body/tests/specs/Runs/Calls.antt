@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Tables, generic code and function pointers.
+--
+--   trait Say { fn say(&self); }          // a `Loud` logs its digit
+--   trait Hum { fn hum(&self); }          // a `Loud` logs 6
+--   struct Two<T>(T, T);
+--   fn last<T: Drop>(x: T, y: T) -> T { let both = Two(x, y); both.1 }
+
+from Prim.Native.Nat use ℕ
+from Rattle.body.specs.Erasure use erase_table, term_index
+from Rattle.body.specs.Lowering use lower_function
+from Rattle.body.specs.Syntax use
+    Callee, Function, Place, Rvalue, Statement, borrow, call, constant, construct, deref, drop,
+    dyn_method, field, function, indirect, move, on_stack, operand, payload, read, reborrow, return,
+    take, to_pointer, to_table, variable, write
+from Rattle.body.specs.Types use
+    Items, Table, Term, Ty, Witness, dyn, dyn_table, function_type, impl, inferred,
+    marker_parameter, marker_part, named, reference, scalar, shared, type_parameter,
+    witness_parameter
+from Rattle.body_tests.specs.Build use
+    given, impl_of, meets, mutable, names, signature, steps, struct, table_of, temporary, with, ◌⇐◌
+from Rattle.body_tests.specs.Runs.Harness use
+    Ends, Loud, a, allocate_id, argument, bool, first, free_id, items, lang, log, logged, loud,
+    loud_drops, method_of, mir_impl, mir_two_words, pass, procedure, program, put, say, second,
+    table, taking, two_words, u8, unit
+from Rattle.body_tests.specs.Typing use is_valid
+from RattleLanguage.Options use repeat
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMachineTests.Build use at, generic_fn, over, ◌≔◌
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev lent : Ty
+lent = 10
+
+abbrev loud_says : Ty
+loud_says = 11
+
+abbrev loud_hums : Ty
+loud_hums = 12
+
+abbrev dyn_say : Ty
+dyn_say = 13
+
+abbrev dyn_both : Ty
+dyn_both = 14
+
+abbrev dyn_drop : Ty
+dyn_drop = 15
+
+abbrev loud_does_both : Ty
+loud_does_both = 16
+
+abbrev pointer_to_last : Ty
+pointer_to_last = 17
+
+abbrev loud_drops_and_says : Ty
+loud_drops_and_says = 18
+
+-- As if `Say: Send`.
+abbrev loud_sends : Ty
+loud_sends = 19
+
+abbrev more : List Term
+more = [ reference inferred shared Loud, impl 3 (given [] []), impl 4 (given [] []),
+    dyn [ meets 1 [] ] inferred, dyn [ meets 1 [], meets 2 [] ] inferred,
+    dyn [ meets 0 [], meets 1 [] ] inferred, dyn_table 5 Loud [ loud_says, loud_hums ],
+    function_type 0 [ Loud, Loud ] Loud, dyn_table 5 Loud [ loud_drops, loud_says ],
+    marker_part loud_says 1 ]
+
+-- These follow, for the `dyn` pointer that a test uses.
+
+abbrev its_table : Ty
+its_table = 20
+
+abbrev wide : Ty
+wide = 21
+
+abbrev with_dyn : Mir.TypeId → (object : Ty) → List Term
+with_dyn id object =
+    more ++ [ named 10 (given [] [ Loud, object ]), named id (given [] [ object ]) ]
+
+abbrev last_table : Table
+last_table =
+    table_of [] [ type_parameter "T", witness_parameter (meets 0 [ 0 ]) ]
+      [ named 6 (given [] [ 0 ]) ]
+
+abbrev last : Function
+last = names 5 λ x y both made result.
+    let part = λ (index : ℕ). field (variable both) index 0 in
+    record {
+      table = last_table;
+      parameter_count = 2;
+      result = 0;
+      variables = [ temporary 0, temporary 0, mutable on_stack "both" 2, temporary 2, temporary 0 ];
+      flagged = [ part 0, part 1 ];
+      must_move = [];
+      body =
+          steps
+            [ with [ both, made, result ] [ made ⇐ construct 0 [ move x, move y ],
+                  write (variable both) (move made), result ⇐ take (part 1), drop (part 0) 1,
+                  drop (part 1) 1, return (move result) ] ];
+    }
+
+-- `fn sending<T: Send>(nothing: ()) { nothing }`
+abbrev sending : Function
+sending = record last {
+  table = table_of [] [ type_parameter "T", marker_parameter (meets 4 [ 0 ]) ] [ scalar Mir.unit ];
+  parameter_count = 1;
+  result = 2;
+  variables = [ temporary 2 ];
+  flagged = [];
+  body = steps [ return (move 0) ];
+}
+
+-- Function 16 puts a pointer and a table together, as the library's `from_sized` does. Function 17
+-- boxes a value first, 18 is the intrinsic `drop_from`, and 19 is `sending`.
+abbrev known : List Term → Items
+known terms =
+    let object = two_words Mir.non_null in
+    items [ struct (table_of [] [ type_parameter "T" ] []) [] [ ("", 0), ("", 0) ], object, object,
+        object, struct (table_of [] [ type_parameter "T", type_parameter "D" ] []) [] [] ]
+      (map (λ trait. impl_of (table []) (meets trait [ Loud ])) [ 1, 2 ])
+      (signature last_table [ 0, 0 ] 0 ∷ repeat 6 (taking unit)
+        ++ map (λ from. signature (table terms) [ from, its_table ] wide) [ lent, Loud ]
+        ++ [ signature (table terms) [ its_table, lent ] unit, signature sending.table [ 2 ] 2 ])
+      [ method_of 1 shared, method_of 2 shared ]
+
+abbrev dyn_library : List Term → List Mir.Function
+dyn_library terms =
+    let term = term_index lang (table terms) in
+    let own = erase_table lang (table terms) in
+    let join = λ (start its made : ℕ).
+      made ≔ Mir.construct (Mir.generic (term wide)) 0 [ Mir.copy start, Mir.copy its ]
+      ⨾ Mir.return (Mir.copy made)
+      ⨾ Mir.skip in
+    [ generic_fn own [ Mir.non_null, Mir.non_null ] Mir.unit [ Mir.unit ] λ start _ nothing.
+        Mir.call nothing (Mir.function free_id [ Mir.known (term Loud) ]) [ Mir.copy start ]
+        ⨾ Mir.return (Mir.copy nothing)
+        ⨾ Mir.skip,
+      generic_fn own [ Mir.non_null, Mir.non_null ] (Mir.generic (term wide))
+        [ Mir.generic (term wide) ] join,
+      generic_fn own [ Mir.generic (term Loud), Mir.non_null ] (Mir.generic (term wide))
+        [ Mir.generic (term wide), Mir.non_null ]
+        λ value its made start.
+          Mir.call start (Mir.function allocate_id [ Mir.known (term Loud) ]) []
+          ⨾ Mir.store (at start (Mir.generic (term Loud))) (Mir.copy value)
+          ⨾ join start its made ]
+
+abbrev helpers : List Function
+helpers = [ last,
+    procedure more lent [] [] [ log (read (payload (deref (variable argument) Loud) 0 0 u8)) ],
+    procedure more lent [] [] [ say 6 ] ]
+
+abbrev both_traits : Mir.Impl
+both_traits = record {
+  trait = 3;
+  generics = over 3 [];
+  parts = [ 0, 1, 2 ];
+  methods = [];
+  constants = [];
+}
+
+-- `let a = Loud(1); ..; say(5)`
+abbrev LogsWith : List Term → List Statement → (digits : ℕ) → Type 0
+LogsWith terms body digits =
+    let test =
+      procedure terms bool [ Loud ] [ a ]
+        [ with [ 1 ] (put a Loud (loud 1) ∷ body ++ [ say 5, drop a loud_drops ]) ] in
+    let two : Mir.TypeDefinition = record {
+      generics = over 1 [];
+      variants = [ [ Mir.generic 0, Mir.generic 0 ] ];
+      hides_niche = false;
+      repr = Mir.default_repr;
+    } in
+    let functions =
+      map (lower_function lang) helpers
+      ++ [ none, none, none ]
+      ++ map some (dyn_library terms)
+      ++ [ none, lower_function lang sending ] in
+    (map (λ f. is_valid (known terms) lang f false) (test ∷ helpers) ≡ [ true, true, true, true ])
+    × Ends
+        (program (two ∷ repeat 3 (mir_two_words Mir.non_null))
+          [ mir_impl 1 10, mir_impl 2 11, both_traits ] functions test)
+        [ Value.bool true ] (logged digits)
+
+abbrev Logs : List Statement → (digits : ℕ) → Type 0
+Logs = LogsWith (with_dyn lang.ref_dyn dyn_say)
+
+-- Makes a `dyn` pointer with this function, and passes it on.
+abbrev through :
+    Mir.FunctionId → (from : Ty) → Rvalue → Witness → (Place → Rvalue) → Callee → Statement
+through make from source witness hand_on callee =
+    with [ first from, first its_table, second wide ] [ first from ⇐ source,
+        first its_table ⇐ to_table witness [],
+        call (second wide) (function make (given [] []))
+          [ move (first from), move (first its_table) ],
+        pass callee wide (hand_on (variable (second wide))) ]
+
+abbrev lend : Witness → (in_part : Option ℕ) (trait : ℕ) → Statement
+lend witness in_part trait =
+    through 16 lent (borrow shared a) witness reborrow (dyn_method in_part trait 0 (given [] []))
+
+dyn_call : Logs [ lend loud_says none 1 ] 151
+dyn_call = (refl, refl)
+
+each_part_of_a_bundle :
+    LogsWith
+      (with_dyn lang.ref_dyn dyn_both)
+      [ lend loud_does_both (some 2) 2, lend loud_does_both (some 1) 1 ]
+      6151
+each_part_of_a_bundle = (refl, refl)
+
+taking_self_frees_the_box :
+    LogsWith
+      (with_dyn lang.box_dyn dyn_drop)
+      [ through 17 Loud (take a) loud_drops_and_says take (dyn_method (some 1) 0 0 (given [] [])) ]
+      8195
+taking_self_frees_the_box = (refl, refl)
+
+-- The test then drops `a` again.
+drop_is_part_1 :
+    LogsWith
+      (with_dyn lang.box_dyn dyn_drop)
+      [ with
+          [ first lent, first its_table, first unit ]
+          [ first lent ⇐ borrow shared a, first its_table ⇐ to_table loud_drops_and_says [],
+            call
+              (first unit)
+              (function 18 (given [] []))
+              [ move (first its_table), move (first lent) ] ] ]
+      151
+drop_is_part_1 = (refl, refl)
+
+a_marker_part_is_erased :
+    Logs [ pass (function 19 (given [] [ Loud, loud_sends ])) unit (operand (constant unit 0)) ] 51
+a_marker_part_is_erased = (refl, refl)
+
+-- `a = callee(a, Loud(2))`
+abbrev replace_by : Callee → Statement
+replace_by callee =
+    with [ first Loud, second Loud ] [ first Loud ⇐ take a, second Loud ⇐ loud 2,
+        call (first Loud) callee [ move (first Loud), move (second Loud) ], drop a loud_drops,
+        write a (move (first Loud)) ]
+
+abbrev last_of_loud : Callee
+last_of_loud = function 9 (given [] [ Loud, loud_drops ])
+
+generic_call : Logs [ replace_by last_of_loud ] 152
+generic_call = (refl, refl)
+
+generic_pointer :
+    Logs
+      [ with
+          [ first pointer_to_last ]
+          [ first pointer_to_last ⇐ to_pointer last_of_loud,
+            replace_by (indirect (first pointer_to_last)) ] ]
+      152
+generic_pointer = (refl, refl)

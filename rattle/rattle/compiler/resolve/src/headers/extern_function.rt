@@ -1,0 +1,97 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! `extern "C" fn`, and the attribute that exports one.
+
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::attributes::{defined_path, find_only, is_word, string_in};
+use crate::collect::{Declared, is_identifier};
+use crate::error::Outcome;
+use crate::{Error, Feature, ForeignError};
+use base::Name;
+use syntax::{Attribute, ExprKind, Function, Literal, LiteralToken};
+use types::{Implementation, Signature};
+
+/// `is_plain` says that it is neither `main` nor a trait's method, which only Rattle calls.
+pub(super) fn with_abi<'s>(
+    mut signature: Signature,
+    entry: &Declared<'s>,
+    written: Function<'s>,
+    is_plain: bool,
+) -> Outcome<Signature>
+    ensures { IfOk result (λ it. it.ty ≡ signature.ty) }
+{
+    let (name, attribute) = (
+        written.name(),
+        find_only(entry.item.attributes(), "unsafe")?,
+    );
+    let Some(abi) = written.abi() else {
+        if attribute.is_some() && defined_path(entry.item).is_none() {
+            return Err((
+                name.span(),
+                Error::Foreign(ForeignError::ExportWithoutExtern),
+            ));
+        }
+        if matches!(signature.implementation(), Implementation::C(_)) {
+            signature.make_extern_c(None);
+        }
+        return Ok(signature);
+    };
+
+    check_abi(abi)?;
+    if !is_plain || signature.is_async() {
+        return Err((name.span(), Error::Foreign(ForeignError::MisplacedExtern)));
+    }
+    if !signature.has_body() {
+        return Err((name.span(), Error::MisplacedModifier));
+    }
+
+    let export = match attribute {
+        Some(it) => match exported_name(it, name.bare()) {
+            Some(symbol) if is_identifier(symbol) => Some(Name::new(symbol)),
+            _ => return Err((it.name().span(), Error::MalformedAttribute)),
+        },
+        None => None,
+    };
+    signature.make_extern_c(export);
+    Ok(signature)
+}
+
+pub(crate) fn check_abi(abi: LiteralToken<'_>) -> Outcome<()> {
+    match abi.value() {
+        Ok(Literal::String(
+            "C"
+            | "C-unwind"
+            | "system"
+            | "system-unwind"
+            | "efiapi"
+            | "win64"
+            | "sysv64"
+            | "stdcall"
+            | "cdecl"
+            | "aapcs",
+        )) => Ok(()),
+        _ => Err((abi.span(), Error::Unsupported(Feature::FunctionAbi))),
+    }
+}
+
+/// Reads `#[unsafe(no_mangle)]` or `#[unsafe(export_name = "..")]`.
+fn exported_name<'s>(attribute: Attribute<'s>, own: &'s str) -> Option<&'s str> {
+    let arguments = attribute.arguments();
+    if attribute.value().is_some() || arguments.len() != 1 {
+        return None;
+    }
+
+    let argument = arguments.element(0);
+    match argument.kind() {
+        ExprKind::Assign {
+            op: None,
+            place,
+            value,
+        } if is_word(place, "export_name") => string_in(value),
+        _ if is_word(argument, "no_mangle") => Some(own),
+        _ => None,
+    }
+}

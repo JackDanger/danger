@@ -1,0 +1,132 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A step from one element of an array to another doesn't wrap.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from RattleDenotation.Context use Context, with_layout
+from RattleDenotation.Expressions use Locals, scalar_value, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌
+from RattleLanguage.Layout use if_small, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Place, field_of, u32, u64, usize
+from RattleLanguage.Target use PointerSize, address_space, bits32, bits64
+from RattleLanguage.Types use Concrete, Declarations, array_of
+from RattleLanguage.Value use Pointer, eqb_IntTy, from_bits, unsigned_of, width
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Promote use Moves, at_element, moved
+use RattleMirOptimizer.Proofs.Locals.Elements
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_constant, word_constant, word_of
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Promote.Fields use EndsInside, IsLaid, size_in, some_found
+from RattleMirOptimizer.Proofs.Promote.Layouts use layout_of_part
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.Option use some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev word_for : PointerSize → IntTy
+word_for size = elim size [ bits32 ↦ u32 | bits64 ↦ u64 ]
+
+word_facts : (size : PointerSize) (n : ℕ)
+    → n < 2 ^ 32
+    → (n < 2 ^ width (word_for size))
+      × (eqb_IntTy (unsigned_of (word_for size)) (word_for size) ≡ true)
+word_facts bits32 _ small = (small, refl)
+word_facts bits64 _ small = (omega only small, refl)
+
+pub small_count : (context : Context) (locals : Locals) (n : ℕ)
+    → n < 2 ^ 32
+    → bind (scalar_value context usize n) (as_word context) ≡ some (pos n)
+small_count context locals n small =
+    let (fits, is_word) = word_facts context.declarations.target.pointer_size n small in
+    let found = int_constant context usize (word_of context) refl n fits in
+    ap (λ it. bind it (as_word context)) found
+    ∙ ap₂ (only_if {A = ℤ}) is_word
+        (word_constant context locals n (from_bits (word_of context) n) found)
+
+pub array_size : (declarations : Declarations) (element : Concrete) (count : ℕ) (whole : Layout)
+    → layout_of declarations (array_of element count) ≡ some whole
+    → (layout : Layout) × (layout_of declarations element ≡ some layout)
+      × (count * layout.size ≡ whole.size)
+array_size declarations element count whole found =
+    let ty : Concrete = array_of element count in
+    let (small, a, is_plain) =
+      bind_found (bind (shape_of declarations ty) (if_small declarations))
+        (λ shape. some (aggregate_layout declarations.target ty shape)) found in
+    let (shape, has_shape, is_small) =
+      bind_found (shape_of declarations ty) (if_small declarations) a in
+    let (layout, has_layout, is_shape) =
+      bind_found (layout_within declarations declarations.limits.max_type_depth element)
+        (λ it. some (array_shape it count)) has_shape in
+    (layout, layout_of_part declarations element layout has_layout,
+      ap (λ (it : Shape). it.size)
+          (some-injective (array_shape layout count) shape is_shape
+            ∙ (only_if_found _ shape is_small).1)
+        ∙ ap (λ (it : Layout). it.size)
+            (some-injective (aggregate_layout declarations.target ty small) whole is_plain))
+
+no_wrap : (address first more count size space : ℕ)
+    → first + more < count
+    → address + count * size < space
+    → (address + first * size + more * size) % space ≡ address + (first + more) * size
+no_wrap address first more count size space inside ends =
+    ap (λ it. it % space) (Elements.sum_of_offsets address first more size)
+    ∙ mod-eq_of_lt (
+        omega only (ends,
+          native.Nat.mul-le-mul_right {m = first + more} {n = count} size (omega only inside)))
+
+pub stays_inside : {place p : Place} {count index : ℕ} → Moves place count index p → index < count
+stays_inside (at_element _ inside) = inside
+stays_inside (moved _ _ _ inside) = inside
+
+mod _ (context : Context) (locals : Locals) {place : Place} {element : Concrete} {count : ℕ}
+    (id address : ℕ) (laid : IsLaid context.declarations (array_of element count))
+    (ends : EndsInside context.declarations (array_of element count) address)
+    (finds : (next : Next)
+      → with_place context locals place next
+        ≡ next (pointer_into id address) (array_of element count)) where
+  element_at : (layout : Layout) (index : ℕ) (next : Next)
+      → layout_of context.declarations element ≡ some layout
+      → index < count
+      → with_place context locals (field_of place 0 index) next
+        ≡ next (pointer_into id (address + index * layout.size)) element
+  element_at layout index next has_layout inside =
+      let (whole, has_whole) =
+        some_found (layout_of context.declarations (array_of element count)) laid in
+      let (other, has_other, arrives) =
+        Elements.at_element context locals next (pointer_into id address) element count index whole
+          has_whole inside in
+      finds (with_field context locals 0 index next)
+      ∙ arrives
+      ∙ ap (λ (it : Layout). next (pointer_into id (address + index * it.size)) element)
+          (some-injective other layout (sym has_other ∙ has_layout))
+
+  pub same_element : {index : ℕ} {p : Place}
+      → Moves place count index p
+      → (next : Next)
+      → with_place context locals p next ≡ with_place context locals (field_of place 0 index) next
+  same_element (at_element _ _) _ = refl
+  same_element (moved {first} {p} more earlier small inside) next =
+      let declarations = context.declarations in
+      let (whole, has_whole) = some_found (layout_of declarations (array_of element count)) laid in
+      let (layout, has_layout, size) = array_size declarations element count whole has_whole in
+      let step = λ (n : ℤ) (pointer : Pointer) (ty : Concrete).
+        with_layout context ty λ it. next (moved_by context pointer (n *ℤ pos it.size)) ty in
+      let from = pointer_into id (address + first * layout.size) in
+      let steps : step (pos more) from element
+          ≡ next (moved_by context from (pos (more * layout.size))) element =
+        rw has_layout in
+      ap (λ found. bind found λ n. with_place context locals p (step n))
+        (small_count context locals more small)
+      ∙ same_element earlier (step (pos more))
+      ∙ element_at layout first (step (pos more)) has_layout (stays_inside earlier)
+      ∙ steps
+      ∙ ap (λ it. next (pointer_into id it) element)
+          (no_wrap address first more count layout.size (address_space declarations.target) inside
+            (omega only (ends, size, ap (size_in declarations) has_whole)))
+      ∙ sym (element_at layout (first + more) next has_layout inside)

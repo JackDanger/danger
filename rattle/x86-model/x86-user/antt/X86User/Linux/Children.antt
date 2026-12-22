@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- A child stays until its parent collects it, unless the action for SIGCHLD declines that.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, addNat, eqBits, eqNat, false, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌+◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Errno.{ESRCH}
+use X86User.Abi.Flags.{CLONE_PARENT, has}
+use X86User.Abi.Signal.{SA_NOCLDWAIT, SIGCHLD, SIG_IGN}
+use X86User.Linux.Descriptors.{onReply}
+use X86User.Linux.Monad.{M, negErrno}
+use X86User.Linux.State.{Family, KnownChild, State}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{admitIf, get}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{◌>>=◌}
+
+unfoldable pub onChildren : (f : List KnownChild → List KnownChild) (x : State) → State
+onChildren f x = record x { family = record x.family { children = f x.family.children } }
+
+-- These children of the current process may be gone.
+unfoldable pub forgetChildren : (gone : KnownChild → Bool) (x : State) → State
+forgetChildren gone x = onChildren (List.filter λ (c : KnownChild). c.parent != x.pid || ! gone c) x
+
+unfoldable pub forgetIfDeclined : (x : State) → State
+forgetIfDeclined x =
+    let a = Table.get x.actions SIGCHLD in
+    forgetChildren (λ _. a.handler == SIG_IGN || has a.flags SA_NOCLDWAIT) x
+
+unfoldable pub addChild : (flags id : U64) (inModel : Bool) (x : State) → State
+addChild flags id inModel x =
+    let known = Bits.field flags 0 8 == SIGCHLD && ! has flags CLONE_PARENT in
+    let new : KnownChild = record {
+      parent = x.pid;
+      pid = id;
+      born = none;
+      inModel = inModel;
+      status = none;
+    } in
+    forgetIfDeclined (onChildren (λ old. if known then new ∷ old else old) x)
+
+unfoldable pub countBirth : (id : U64) (x : State) → State
+countBirth id x =
+    let births = x.family.births in
+    record x {
+      family = record x.family {
+        births = births + 1;
+        children =
+            List.map
+              (λ (c : KnownChild).
+                if c.pid == id then record c { born = Option.or c.born (some births) } else c)
+              x.family.children;
+      };
+    }
+
+-- After thread `i` has ended. If it was waiting, it may have collected any child.
+unfoldable pub State-familyWithout : (x : State) (i : Nat) → Family
+State-familyWithout x i =
+    let last = List.all x.threads λ y. y == i in
+    let leave : KnownChild → KnownChild = λ c.
+      if last && c.inModel && c.pid == x.pid
+      then record c { inModel = false; status = x.groupExit }
+      else c in
+    let gone = last || List.contains x.family.waiters i in
+    (onChildren (List.map leave) (forgetChildren (λ _. gone) x)).family
+
+-- The children that a call of thread `i` has been sure to find since `start`.
+unfoldable pub State-childrenSince : (x : State) (i : Nat) (start : State) → List KnownChild
+State-childrenSince x i start =
+    let calm = List.all x.family.waiters λ j. j == i || ! List.contains x.threads j in
+    List.filter
+      (λ (c : KnownChild).
+        c.parent == x.pid
+        && Option.any (λ y. y <ᵇ start.family.births) c.born
+        && (calm || c.inModel))
+      x.family.children
+
+-- A call that names a child finds it.
+unfoldable pub findingChild : (i : Nat) (id : U64) (world : M U64) → M U64
+findingChild i id world = do
+  start ← get
+  KernelProg.interpret
+      (onReply λ a x.
+        admitIf
+          (λ y. y != negErrno ESRCH || ! List.any (State-childrenSince x i start) λ c. c.pid == id)
+          a.result x)
+      world

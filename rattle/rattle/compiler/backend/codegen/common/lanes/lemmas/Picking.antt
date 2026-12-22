@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that pick lanes by their numbers, and folds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.o3_lanes.specs.Lanes use AreLanes, Bits, Fact, IsVectorOf
+from Rattle.o3_lanes.specs.Lemmas.Moving use builds
+from Rattle.o3_lanes.specs.Operators use picked
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use unless_none, when_true
+from Rattle.o3_tracking.specs.Numbers use CanGive
+from Rattle.o3_tracking.specs.Reading.Vectors use CanFollow, CanOperate
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use later_is_higher
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
+from RattleDenotation.Context use Context, concrete, gives
+from RattleDenotation.Expressions use Locals, gives_in, read
+from RattleDenotation.Vectors use as_index, fold_from, lane_of
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Operand, Ty
+from RattleLanguage.Types use same_type, scalar, simd_of
+from RattleLanguage.Value use Value, int
+from RattleLists.Elements use at_below, front_or_back, is_below, or_is
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from native.Nat use div-add-mod', div-lt_iff_lt-mul
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+in_either :
+    (Is : Fact) (first second : ℕ) (x y : Bits) (xs ys : List Value) (index : ℕ) (value : Value)
+    → AreLanes Is first x xs
+    → AreLanes Is second y ys
+    → get_elem? (xs ++ ys) index ≡ some value
+    → Is (cond (ltb index first) (x index) (y (index - first))) value
+in_either _ first _ _ _ xs ys index value (counted, in_first) (_, in_second) found =
+    elim (front_or_back xs ys index found) [
+      | inl there ↦
+          let below : ltb index first ≡ true = grind_qf only (counted, is_below xs index there) in
+          rw below (in_first index value there)
+      | inr (later, is, there) ↦
+          let past : ltb index first ≡ false = grind_qf only (counted, is) in
+          let back : index - first ≡ later = omega only (counted, is) in
+          rw (past, back) (in_second later value there)
+    ]
+
+past_the_end : (values : List Value) (index : ℕ) (other : Value)
+    → length values ≤ index
+    → get_or values index other ≡ other
+past_the_end [] _ _ _ = refl
+past_the_end (_ ∷ _) zero _ never = absurd (omega only never)
+past_the_end (_ ∷ rest) (suc index) other past = past_the_end rest index other (omega only past)
+
+entry :
+    (Is : Fact) (size : ℕ) (table : Bits) (values : List Value) (nothing : Value) (index : ℕ)
+    (test : Bool)
+    → AreLanes Is size table values
+    → Is 0 nothing
+    → ltb index size ≡ test
+    → Is (cond test (table index) 0) (get_or values index nothing)
+entry _ _ _ values nothing index true (counted, each) _ below =
+    let (value, found) = at_below values index (grind_qf only (counted, below)) in
+    rw (or_is values index nothing found) (each index value found)
+entry _ _ _ values nothing index false (counted, _) is_zero past =
+    rw (past_the_end values index nothing (grind_qf only (counted, past))) is_zero
+
+dropped : (Is : Fact) (count start : ℕ) (table : Bits) (values : List Value)
+    → AreLanes Is count table values
+    → AreLanes Is (count - start) (λ index. table (start + index)) (drop start values)
+dropped Is _ zero table _ (counted, each) = (omega only counted,
+    λ index value found. subst (λ at. Is (table at) value) (omega only) (each index value found))
+dropped _ _ (suc _) _ [] (counted, _) = (omega only counted, λ _ _ never. absurd (cc only never))
+dropped Is count (suc start) table (_ ∷ rest) (counted, each) =
+    let (left, later) =
+      dropped Is (length rest) start (λ index. table (suc index)) rest
+        (refl, λ index. each (suc index)) in
+    (omega only (left, counted),
+      λ index value found. subst (λ at. Is (table at) value) (omega only) (later index value found))
+
+taken : (Is : Fact) (count size : ℕ) (table : Bits) (values : List Value)
+    → size ≤ count
+    → AreLanes Is count table values
+    → AreLanes Is size table (take size values)
+taken _ _ zero _ _ _ _ = (refl, λ _ _ never. absurd (cc only never))
+taken _ _ (suc _) _ [] room (counted, _) = absurd (omega only (room, counted))
+taken Is _ (suc size) table (_ ∷ rest) room (counted, each) =
+    let (left, later) =
+      taken Is (length rest) size (λ index. table (suc index)) rest (omega only (room, counted))
+        (refl, λ index. each (suc index)) in
+    (ap suc left, elim [ zero ↦ each 0 | suc index ↦ later index ])
+
+pub block_fits :
+    (count size lane : ℕ) → count % size ≡ 0 → lane < count → size ≤ count - lane / size * size
+block_fits count zero _ whole inside = omega only
+block_fits count (suc less) lane whole inside =
+    let size = suc less in
+    let blocks : count / size * size ≡ count = omega only (div-add-mod' count size, whole) in
+    let earlier : lane / size < count / size =
+      (div-lt_iff_lt-mul {k = size} (omega only)).1 (omega only (inside, blocks)) in
+    omega only (blocks, later_is_higher (lane / size) (count / size) size earlier)
+
+mod _ (context : Context) (locals : Locals) (destination : Ty) where
+  pub folds :
+      (Holds : Value → Type 0) (Is : Fact) (ty : Ty) (count : ℕ) (bits : Bits) (operator : BinaryOp)
+      (start source : Operand) (value : Value)
+      → read context locals source ≡ some value
+      → IsVectorOf ty count Is bits value
+      → ((first total : Value) (values : List Value)
+          → read context locals start ≡ some first
+          → AreLanes Is count bits values
+          → fold_from operator first values ≡ some total
+          → CanGive Holds (gives_in (binary_mode operator) total))
+      → CanOperate context locals Holds destination (Mir.fold operator start source)
+  folds Holds _ _ _ _ operator start _ _ found (values, is, lanes) gives_it = (0,
+      rw (found, is, from_values-to_values values)
+        (unless_none (CanFollow Holds) tt (read context locals start) _ λ first has_first.
+          unless_none (CanFollow Holds) tt (fold_from operator first values) _
+            λ total made. gives_it first total values has_first lanes made))
+
+  mod _ (ty : Ty) (count : ℕ)
+      (is_vector : concrete context destination ≡ some (simd_of (scalar ty) count)) (Is : Fact)
+      (bits : Bits) where
+    pub shuffles :
+        (left_type right_type : Ty) (left_count right_count : ℕ) (x y : Bits) (left right : Operand)
+        (a b : Value) (indices : List ℕ)
+        → read context locals left ≡ some a
+        → read context locals right ≡ some b
+        → IsVectorOf left_type left_count Is x a
+        → IsVectorOf right_type right_count Is y b
+        → ((lane index : ℕ)
+            → lane < count
+            → get_elem? indices lane ≡ some index
+            → bits lane ≡ cond (ltb index left_count) (x index) (y (index - left_count)))
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.shuffle left right indices)
+    shuffles left_type right_type _ _ x y _ _ _ _ indices has_a has_b (xs, is_a, in_a)
+          (ys, is_b, in_b) each =
+        (0,
+          builds context locals count destination ty is_vector Is bits 0 _ λ lane inside.
+            let Gives = CanGive (Is (bits lane)) in
+            let listed = cond (eqb (length indices) count) (get_elem? indices lane) none in
+            rw (has_a, has_b, is_a, is_b, from_values-to_values xs, from_values-to_values ys)
+              (unless_none Gives tt listed _ λ index found.
+                when_true Gives tt (same_type (scalar left_type) (scalar right_type)) _ λ _.
+                  unless_none Gives tt (get_elem? (xs ++ ys) index) gives λ value there.
+                    rw (each lane index inside (cond_found _ (get_elem? indices lane) found).1)
+                      (in_either Is _ _ x y xs ys index value in_a in_b there)))
+
+    -- `places` has each lane's index.
+    pub swizzles :
+        (block : Option ℕ) (own : IntTy) (size : ℕ) (table places : Bits) (source indices : Operand)
+        (value : Value)
+        → read context locals source ≡ some value
+        → IsVectorOf (Ty.int own) size Is table value
+        → Is 0 (int own (pos 0))
+        → ((lane index : ℕ)
+            → lane < count
+            → bind (bind (read context locals indices) (lane_of count lane)) as_index ≡ some index
+            → index ≡ places lane)
+        → ((lane : ℕ) → lane < count → bits lane ≡ picked block size table lane (places lane))
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.swizzle block source indices)
+    swizzles none own size table _ _ indices _ found (values, is, lanes) is_zero placed each = (0,
+        builds context locals count destination ty is_vector Is bits 0 _ λ lane inside.
+          rw (found, is, from_values-to_values values)
+            (unless_none (CanGive (Is (bits lane))) tt
+              (bind (bind (read context locals indices) (lane_of count lane)) as_index) _
+              λ index has_index.
+                rw (each lane inside, ← (placed lane index inside has_index))
+                  (entry Is size table values _ index _ lanes is_zero refl)))
+    swizzles (some part) own size table _ _ indices _ found (values, is, lanes) is_zero placed
+          each =
+        (0,
+          builds context locals count destination ty is_vector Is bits 0 _ λ lane inside.
+            let Gives = CanGive (Is (bits lane)) in
+            let start = lane / part * part in
+            let test = eqb (length values) count && eqb (count % part) 0 in
+            rw (found, is, from_values-to_values values)
+              (unless_none Gives tt
+                (bind (bind (read context locals indices) (lane_of count lane)) as_index) _
+                λ index has_index.
+                  unless_none Gives tt (only_if test (take part (drop start values))) _
+                    λ entries listed.
+                      let (suits, same) = only_if_found test _ listed in
+                      let counted : size ≡ count = grind_qf only (suits, lanes.0) in
+                      let room = block_fits count part lane (grind_qf only suits) inside in
+                      rw (each lane inside, ← (placed lane index inside has_index), ← same)
+                        (entry Is part (λ at. table (start + at)) _ _ index _
+                          (taken Is _ part _ _ (rw counted room)
+                            (dropped Is size start table values lanes))
+                          is_zero refl)))

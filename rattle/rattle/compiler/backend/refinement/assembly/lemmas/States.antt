@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the backend's machine stands for ours, and what it means for it to take one of our steps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Lemmas.Lanes use byte-eq, bytes-pow, lane-mod
+from Rattle.assembly_theory.specs.Lemmas.Numbers use of_z-to_z, to_w
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Translation use to_cond, to_mem, to_reg, with_index
+use Rattle.x64.specs.Flags as Status
+from Rattle.x64.specs.Flags use holds
+use Rattle.x64.specs.State as Backend
+from Rattle.x64_theory.specs.Lemmas.Alu use by_number
+from Rattle.x64_theory.specs.Lemmas.Conds use answer, holds_is
+from RattleAssembly.Forms use is_address
+from RattleAssembly.Machine use Memory
+from RattleAssembly.Operands use Address, effective, scaled, wrap
+from RattleAssembly.Operations use vector
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use
+    Flags, Register, Registers, Size, Step, done, load, number, only_if, size64, size8, store,
+    unknown_flags
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use at, set_mem
+from RattleLemmas.Widths use of_ℤ, to_ℤ, w64
+from RattleLemmas.Words use low_part as low
+from native.Bool use leb, ltb
+from native.Nat use pow-add
+from std.Bool use Bool, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Has : (ours theirs : Option Bool) → Type 0
+Has none _ = Unit
+Has (some it) theirs = theirs ≡ some it
+
+pub record Agrees (status : Status.Flags) (flags : Flags) : Type 0 where
+  pub carry : Has flags.carry status.cf
+  pub zero : Has flags.zero status.zf
+  pub sign : Has flags.sign status.sf
+  pub less : Has flags.less (answer X.Cond.L status)
+
+pub agrees_unknown : {status : Status.Flags} → Agrees status unknown_flags
+agrees_unknown = record { carry = tt; zero = tt; sign = tt; less = tt }
+
+pub agrees_result : (size : Size) (n : ℕ) (carry theirs overflow : Option Bool)
+    → Has carry theirs
+    → Agrees (by_number (to_w size) n theirs overflow) (S.flags_of size n carry)
+agrees_result size8 _ _ _ _ has = record { carry = has; zero = refl; sign = refl; less = tt }
+agrees_result _ _ _ _ _ has = record { carry = has; zero = refl; sign = refl; less = tt }
+
+has_either : (a b x y : Option Bool) → Has a x → Has b y → Has (S.either a b) (S.either x y)
+has_either none _ _ _ _ _ = tt
+has_either (some _) none _ _ _ _ = tt
+has_either (some _) (some _) _ _ first second = rw (first, second)
+
+answers_by_parts : (status : Status.Flags) (c : S.Condition)
+    → answer (to_cond c) status
+      ≡ S.test c (record unknown_flags {
+        carry = status.cf;
+        zero = status.zf;
+        sign = status.sf;
+        less = answer X.Cond.L status;
+      })
+answers_by_parts status S.equal = refl
+answers_by_parts status _ = grind_qf
+
+has_not : (a b : Option Bool) → Has a b → Has (S.opposite a) (S.opposite b)
+has_not none _ _ = tt
+has_not (some _) _ has = rw has
+
+pub answers : {status : Status.Flags} {flags : Flags}
+    → Agrees status flags
+    → (c : S.Condition) → Has (S.test c flags) (holds (to_cond c) status)
+answers {status} {flags} agrees c =
+    rw (holds_is (to_cond c) status, answers_by_parts status c) (each c)
+  where
+    each : (c : S.Condition)
+        → Has (S.test c flags) (
+            S.test c (record unknown_flags {
+              carry = status.cf;
+              zero = status.zf;
+              sign = status.sf;
+              less = answer X.Cond.L status;
+            }))
+    each S.equal = agrees.zero
+    each S.not_equal = has_not flags.zero _ agrees.zero
+    each S.below = agrees.carry
+    each S.below_or_equal = has_either flags.carry flags.zero _ _ agrees.carry agrees.zero
+    each S.above = has_not _ _ (has_either flags.carry flags.zero _ _ agrees.carry agrees.zero)
+    each S.above_or_equal = has_not flags.carry _ agrees.carry
+    each S.less = agrees.less
+    each S.less_or_equal = has_either flags.less flags.zero _ _ agrees.less agrees.zero
+    each S.greater = has_not _ _ (has_either flags.less flags.zero _ _ agrees.less agrees.zero)
+    each S.greater_or_equal = has_not flags.less _ agrees.less
+    each S.negative = agrees.sign
+    each S.not_negative = has_not flags.sign _ agrees.sign
+
+-- ## States
+
+abbrev pub HasVectors : (low high ours : ℕ → ℕ) → Type 0
+HasVectors low high ours = (n : ℕ) → n < 32 → (low n + 2 ^ 128 * high n) % 2 ^ 512 ≡ ours n
+
+abbrev pub HasMasks : (theirs ours : ℕ → ℕ) → Type 0
+HasMasks theirs ours = (n : ℕ) → n < 8 → theirs n % 2 ^ 64 ≡ ours n
+
+abbrev pub seen : Backend.Core → (vectors : ℕ → ℕ) → Flags → Registers
+seen c vectors flags = record {
+  general = λ r. c.gpr (number r);
+  vector = vectors;
+  mask = c.mask;
+  flags = flags;
+}
+
+pub record IsSound (c : Backend.Core) (vectors : ℕ → ℕ) (f : Flags) : Type 0 where
+  pub words : (r : Register) → c.gpr (number r) < 2 ^ 64
+  pub halves : (n : ℕ) → n < 32 → c.vec n < 2 ^ 128
+  pub has_vectors : HasVectors c.vec c.high vectors
+  pub has_masks : HasMasks c.mask c.mask
+  pub are_bytes : (address : ℕ) → c.mem address < 256
+  pub agrees : Agrees c.flags f
+
+pub record Ends (next : ℕ) (after : Backend.State) (s : Registers) (m : Memory) : Type 0 where
+  pub is_next : after.pc ≡ next
+  pub has_general : (r : Register) → after.core.gpr (number r) ≡ s.general r
+  pub has_vectors : HasVectors after.core.vec after.core.high s.vector
+  pub has_masks : HasMasks after.core.mask s.mask
+  pub agrees : Agrees after.core.flags s.flags
+  pub has_memory : after.core.mem ≡ m
+
+abbrev pub Gives : (next : ℕ) → Option Backend.State → Registers → Memory → Type 0
+Gives _ none _ _ = ⊥
+Gives next (some after) s m = Ends next after s m
+
+abbrev pub May : (Permission → Bool) → (ℕ → Permission) → (address count : ℕ) → Type 0
+May can perm address count =
+    (allowed can perm count address ≡ true) × (0 < count → address + count < 2 ^ 64)
+
+abbrev pub Matches : (ℕ → Permission) → (next : ℕ) → Option Backend.State → Step → Memory → Type 0
+Matches _ next result (done s) m = Gives next result s m
+Matches perm next result (only_if passes rest) m = passes ≡ true → Matches perm next result rest m
+Matches perm next result (load address count rest) m =
+    May can_read perm address count → Matches perm next result (rest (load_bytes m count address)) m
+Matches perm next result (store address count value rest) m =
+    May can_write perm address count
+    → Matches perm next result rest (store_bytes m count address value)
+
+-- ## Addresses
+
+pub load_le-lt : (m : Memory)
+    → ((address : ℕ) → m address < 256)
+    → (count address : ℕ) → load_bytes m count address < 256 ^ count
+unfolding load_bytes
+load_le-lt _ _ zero _ = omega
+load_le-lt m are_bytes (suc count) address =
+    omega (are_bytes address, load_le-lt m are_bytes count (suc address), pow-add 256 count 1)
+
+-- A store takes only the low bytes.
+pub store_le-mod : (m : Memory) (count address value : ℕ)
+    → store_bytes m count address (value % 256 ^ count) ≡ store_bytes m count address value
+unfolding store_bytes
+store_le-mod m count address value = λ j a. each a j
+  where
+    each : (a : ℕ)
+        → store_bytes m count address (value % 256 ^ count) a ≡ store_bytes m count address value a
+    each a =
+        by_cases (leb address a && ltb a (address + count))
+          (λ inside.
+            let is_low : a - address < count = grind_qf only inside in
+            rw (inside, ← byte-eq (a - address), ← byte-eq (a - address), ← bytes-pow count)
+              (lane-mod size8 count _ value is_low))
+          λ outside. rw outside
+
+pub address-eq : (c : Backend.Core) (vectors : ℕ → ℕ) (f : Flags) (a : Address)
+    → is_address a ≡ true
+    → Backend.address c.gpr (to_mem a) ≡ effective a (seen c vectors f)
+address-eq c vectors f a is_valid = by_index a.index
+  where
+    offset : of_ℤ w64 (to_ℤ w64 a.offset) ≡ a.offset
+    offset = of_z-to_z a.offset (grind_qf only is_valid)
+
+    by_index : (index : Option (Register × Size))
+        → Backend.address c.gpr (with_index (to_reg a.base) index (to_ℤ w64 a.offset))
+          ≡ wrap size64 (c.gpr (number a.base) + scaled index (seen c vectors f) + a.offset)
+    by_index none = rw offset omega
+    by_index (some (_, size8)) = rw offset
+    by_index (some (_, _)) = rw offset
+
+pub stores : {c : Backend.Core} {vectors : ℕ → ℕ} {f : Flags} {next : ℕ} {m : Memory}
+    → IsSound c vectors f
+    → Ends next (at next (set_mem c m)) (seen c vectors f) m
+stores ok = record {
+  is_next = refl;
+  has_general = λ _. refl;
+  has_vectors = ok.has_vectors;
+  has_masks = ok.has_masks;
+  agrees = ok.agrees;
+  has_memory = refl;
+}

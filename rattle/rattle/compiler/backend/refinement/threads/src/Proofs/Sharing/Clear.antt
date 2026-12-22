@@ -1,0 +1,513 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Casts and futexes, and what follows from an atomic access being free of races.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleDenotation.Operations use atomic, plain, wait
+from RattleFunction.Agreement use Encodes, IsPublic, has_byte, is_real
+from RattleFunction.Operations use IsShared, number
+from RattleFunction.Processor use Processor, Setting, atomic, reads
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Bytes use Bytes, Range, in_range, range
+from RattleLanguage.MemoryOp use find_exposed
+from RattleLanguage.Value use BlockId, Pointer, Provenance
+use RattleMachine.History
+from RattleMachine.History use after_wake, conflict
+from RattleMachine.World use World
+from RattleMemory.Memory use Block, Memory, ThreadId, cast_pointer, exposes, find_block
+from RattleThreads.Buffers use Buffered, Covers, Patch, patched
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Machine use word_at
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Landing.Laws use
+    Lands, held_is_plain, lands_reshaped, lands_waited, lands_woken, new_write_is_missed,
+    others_still_miss
+from RattleThreads.Proofs.Landing.Ledger use
+    Appends, HoldsNothing, IsPlaced, MeansAt, Misses, atomic_at, covers, location_at
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Actions use core_rebuffered
+from RattleThreads.Proofs.Sharing.Aside use aside_along
+from RattleThreads.Proofs.Sharing.Blocks use
+    KeepsReal, becomes_real, block_at, block_found_at, real_at, shape_has
+from RattleThreads.Proofs.Sharing.Effect use
+    IsTaken, holds_access, holds_write, is_rewritten, is_untouched, others_stay
+from RattleThreads.Proofs.Sharing.Invariant use
+    Global, HasBytes, Shared, ghost_of, global_of, ledger_of, touches, writes_to
+from RattleThreads.Proofs.Sharing.Rights use
+    loader_holds, reads_alone, storer_holds, writable_is_inside, writes_alone
+from RattleThreads.Proofs.Sharing.Space use
+    byte_is_mapped, byte_is_not_aside, mapped_bounds, space_reshaped
+from RattleThreads.Proofs.Sharing.Sync use
+    Away, acquire, assigned_elsewhere, quiet_effect, release, released, same_settled
+from RattleThreads.Proofs.Sharing.Words use
+    Aims, aimed_has, alike_encodes, load_aimed, load_aims, rewritten, rewritten_alike,
+    rewritten_byte, rewritten_exposed, rewritten_replaces, wait_loads, word_in, word_in_at
+from RattleThreads.Proofs.SharingLaws use
+    Agrees, HasAlone, IsDefined, Local, OnceRenewed, Performs, ReadsAlone, Whole, WritesAlone,
+    cache_of
+from RattleThreads.Runs use is_buffered
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+found_block_passes :
+    (test : Block → Bool) (first : BlockId) (memory : Memory) (id : BlockId) (block : Block)
+    → find_block test first memory ≡ some (id, block)
+    → (index : ℕ) × (id ≡ first + index)
+      × (get_elem? memory index ≡ some block)
+      × (test block ≡ true)
+found_block_passes _ _ [] id block never = absurd (none-ne-some (id, block) never)
+found_block_passes test first (head ∷ rest) id block found =
+    by_test (test head)
+      (λ passes.
+        let same =
+          some-injective (first, head) (id, block)
+            (sym (ap (λ it. cond it (some (first, head)) (find_block test (first + 1) rest)) passes)
+              ∙ found) in
+        let same_id : first ≡ id = λ i. (same i).0 in
+        (0, omega same_id, λ i. some (same i).1, sym (λ i. test (same i).1) ∙ passes))
+      λ fails.
+        let later = found_block_passes test (first + 1) rest id block (
+          sym (ap (λ it. cond it (some (first, head)) (find_block test (first + 1) rest)) fails)
+          ∙ found) in
+        (suc later.0, omega later.1, later.2, later.3)
+
+mod _ {processor : Processor} (build : Build processor) where
+  -- The history changes, and perhaps a release store is buffered, but memory doesn't.
+  pub away_rebuffered :
+      (g : Global processor) {locals : ThreadId → Option (Local processor)} {id : ThreadId}
+      {region : Region} {spare : Option Reserve} (history : History.History) (real : Buffered)
+      (tags : Tags)
+      → Away build g locals id region spare
+      → Lands real tags (record (ledger_of build g) { history = history })
+      → ((other : ThreadId) (block : BlockId) (address : ℕ)
+          → ¬ (other ≡ id)
+          → Misses g.history other block address
+          → Misses history other block address)
+      → HasBytes real
+      → ((other : ThreadId) (address : ℕ)
+          → is_buffered real other address ≡ true
+          → (is_buffered g.real other address ≡ true)
+            ⊎ ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true)
+                × ((block_at g.memory block).writable ≡ true)))
+      → Away build (record g { history = history; real = real; tags = tags }) locals id region spare
+  away_rebuffered g {locals} {id} {region} history real tags away holds misses small sources =
+      let after = record g { history = history; real = real; tags = tags } in
+      record {
+        core = core_rebuffered build g history real tags away.core holds small sources;
+        others =
+            others_stay build away.core.space
+              (quiet_effect build g after id region away.settled.has_region (λ _ _. refl) misses)
+              locals away.others;
+        settled = same_settled build g after away.settled;
+        holds_nothing = away.holds_nothing;
+      }
+
+  mod _ (whole : Whole processor) (id : ThreadId) (own : Local processor)
+      (shared : Shared build whole) (found : whole.locals id ≡ some own)
+      (agrees : Agrees build own) where
+    abbrev pub unheld : Global processor
+    unheld = released build (global_of whole shared.ghost) id
+
+    abbrev g : Global processor
+    g = unheld
+
+    abbrev setting : Setting
+    setting = setting_of build own.region
+
+    abbrev Describes : Provenance → Type 0
+    Describes = (cache_of build).Describes whole.tables
+
+    pub has_gone : Away build g whole.locals id own.region own.spare
+    has_gone =
+        release build (shared.present id own found) whole.locals shared.core
+          (λ other theirs _. shared.present other theirs) agrees
+
+    abbrev away : Away build g whole.locals id own.region own.spare
+    away = has_gone
+
+    pub has_let_go : HoldsNothing (ledger_of build g) id
+    has_let_go it held =
+        none-ne-some it (sym (ap (λ list. get_elem? list held.0) away.holds_nothing) ∙ held.1)
+
+    renewed_in : (world : World)
+        → world.memory ≡ whole.world.memory
+        → Lands g.real g.tags (record (ledger_of build g) { history = world.history })
+        → ((other : ThreadId) (block : BlockId) (address : ℕ)
+            → ¬ (other ≡ id)
+            → Misses g.history other block address
+            → Misses world.history other block address)
+        → OnceRenewed build (Shared build) (record whole { world = world }) id own λ _. Unit
+    renewed_in world same_memory holds misses =
+        subst
+          (λ memory.
+            OnceRenewed build (Shared build)
+              (record whole { world = record world { memory = memory } }) id own λ _. Unit)
+          (sym same_memory)
+          (acquire build (record whole { world = record world { memory = g.memory } }) (ghost_of g)
+            id own (λ _. Unit)
+            (away_rebuffered g world.history g.real g.tags away holds misses away.core.real_bytes
+              λ _ _ waiting. inl waiting)
+            (shared.present id own found).becomes λ _ _. tt)
+
+    pub shared_on_nothing : OnceRenewed build (Shared build) whole id own λ _. Unit
+    shared_on_nothing =
+        acquire build whole (ghost_of g) id own (λ _. Unit) away
+          (shared.present id own found).becomes λ _ _. tt
+
+    pub shared_on_find_exposed : (address : ℕ)
+        → (pointer : Pointer) × Performs build whole id
+            (plain (find_exposed address))
+            pointer whole.world
+          × (pointer.address ≡ address)
+          × OnceRenewed build
+              (Shared build)
+              whole id own
+              λ memory. IsPublic Describes memory pointer.provenance
+    shared_on_find_exposed address =
+        let pointer = cast_pointer address (find_block (exposes address) 0 g.memory) in
+        let facts = by_block _ refl in
+        (pointer, (tt, refl, λ _ write never. absurd (none-ne-some write never)), facts.0,
+          acquire build whole (ghost_of g) id own
+            (λ memory. IsPublic Describes memory pointer.provenance) away
+            (shared.present id own found).becomes facts.1)
+      where
+        by_block : (result : Option (BlockId × Block))
+            → find_block (exposes address) 0 g.memory ≡ result
+            → ((cast_pointer address result).address ≡ address)
+              × ((memory : Memory)
+                  → KeepsReal g.memory memory
+                  → IsPublic Describes memory (cast_pointer address result).provenance)
+        by_block none _ = (refl, λ _ _. tt)
+        by_block (some (number, block)) is_found = (refl,
+            λ memory keeps.
+              let it = found_block_passes (exposes address) 0 g.memory number block is_found in
+              let same : number ≡ it.0 = omega it.1 in
+              let passes : exposes address (block_at g.memory number) ≡ true =
+                ap (exposes address)
+                  (ap (block_at g.memory) same ∙ block_found_at g.memory it.0 it.2)
+                ∙ it.3 in
+              real_at memory number
+              ∙ keeps number (grind_qf only (passes, away.core.space.sane number)))
+
+    pub shared_on_wake : (address : ℕ)
+        → (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → whole.real.buffers id ≡ [])
+        → OnceRenewed build
+            (Shared build)
+            (record whole { world.history = after_wake id address whole.world.history })
+            id own
+            λ _. Unit
+    shared_on_wake address drained =
+        renewed_in (record whole.world { history = after_wake id address g.history }) refl
+          (lands_woken g.real g.tags (ledger_of build g) away.core.landing id has_let_go address
+            drained)
+          λ _ _ _ _ missed. missed
+
+    -- ## An atomic access that MIR has found free of races
+
+    pub aimed_is_real : {pointer : Pointer} {size : ℕ} {block : BlockId}
+        → IsShared own.memory pointer
+        → Aims g.memory pointer size block
+        → is_real (block_at g.memory block) ≡ true
+    aimed_is_real {block} is_shared aims =
+        becomes_real setting (shared.present id own found).becomes block
+          (sym (real_at own.memory block) ∙ is_shared block aims.has_block)
+
+    mod _ {pointer : Pointer} {size : ℕ} {block : BlockId} (aims : Aims g.memory pointer size block)
+        (real : is_real (block_at g.memory block) ≡ true) where
+      abbrev part : Range
+      part = range pointer.address size
+
+      pub is_placed : IsPlaced (ledger_of build g) pointer size block
+      is_placed = record {
+        has_block = aims.has_block;
+        has_bytes = grind_qf only aims.has_size;
+        in_place = aimed_has aims real;
+      }
+
+      abbrev pub IsClear : (is_write : Bool) → Type 0
+      IsClear is_write =
+          (other : ThreadId) (it : History.Access)
+          → (ledger_of build g).Held other it
+          → conflict it (atomic_at (location_at block part) is_write) ≡ false
+
+      mod _ (is_write : Bool) (clear : IsClear is_write) (address : ℕ)
+          (inside : in_range part address ≡ true) where
+        held_only_reads : (other : ThreadId) (it : History.Access)
+            → (ledger_of build g).Held other it
+            → covers it.location block address ≡ true
+            → it.writes || is_write ≡ false
+        held_only_reads other it held is_covered = grind_qf only (clear other it held,
+            held_is_plain g.real g.tags (ledger_of build g) away.core.landing other it held,
+            is_covered, inside)
+
+        no_writer : (other : ThreadId) → ¬ (writes_to (g.held other) block address ≡ true)
+        no_writer other wrote =
+            let it = holds_write build g other block address wrote in
+            grind_qf only (held_only_reads other it.0 it.1 it.3, it.2)
+
+        no_reader :
+            is_write ≡ true → (other : ThreadId) → ¬ (touches (g.held other) block address ≡ true)
+        no_reader is_true other touched =
+            let it = holds_access build g other block address touched in
+            grind_qf only (held_only_reads other it.0 it.1 it.2, is_true)
+
+        pub word_is_encoded :
+            Encodes Describes g.memory
+              (word_in part (block_at g.memory block).contents (address - pointer.address))
+              (g.flat address)
+        word_is_encoded =
+            elim (away.core.encodes block address (aimed_has aims real address inside)) [
+              | inl (other, wrote) ↦ absurd (no_writer other wrote)
+              | inr clean ↦
+                  subst (λ it. Encodes Describes g.memory it (g.flat address))
+                    (sym (word_in_at part (block_at g.memory block).contents address inside)) clean
+            ]
+
+        pub word_is_read_alone : ReadsAlone build whole id address
+        word_is_read_alone =
+            let has = aimed_has aims real address inside in
+            reads_alone build whole shared id address
+              (byte_is_mapped away.core.space block address has).0
+              λ other theirs.
+                by_equality other id (λ same. same)
+                  λ differs. absurd (
+                    no_writer other (
+                      ap (λ list. writes_to list block address)
+                        (assigned_elsewhere shared.ghost.held id [] other differs)
+                      ∙ storer_holds build (global_of whole shared.ghost) shared.core address block
+                          has other theirs))
+
+        pub word_is_written_alone :
+            is_write ≡ true
+            → (block_at g.memory block).writable ≡ true
+            → WritesAlone build whole id address
+        word_is_written_alone is_true writable =
+            let has = aimed_has aims real address inside in
+            writes_alone build whole shared id address
+              ((byte_is_mapped away.core.space block address has).2 writable).0
+              λ other theirs.
+                by_equality other id (λ same. same)
+                  λ differs. absurd (
+                    no_reader is_true other (
+                      ap (λ list. touches list block address)
+                        (assigned_elsewhere shared.ghost.held id [] other differs)
+                      ∙ loader_holds build (global_of whole shared.ghost) shared.core address block
+                          has other writable theirs))
+
+      -- The write is the location's latest, so memory takes it.
+      pub away_rewritten :
+          (new : Bytes) (patch : Patch) (history : History.History) (buffered : Buffered)
+          (tags : Tags)
+          → IsClear true
+          → Covers patch part
+          → (block_at g.memory block).writable ≡ true
+          → MeansAt (ledger_of build g) part new (patched patch g.flat)
+          → ((address n : ℕ) → patch address ≡ some n → n < 256)
+          → Appends id (atomic_at (location_at block part) true) g.history history
+          → Lands buffered tags
+              (record (ledger_of build g) { history = history; flat = patched patch g.flat })
+          → HasBytes buffered
+          → ((other : ThreadId) (address : ℕ)
+              → is_buffered buffered other address ≡ true
+              → (is_buffered g.real other address ≡ true) ⊎ (in_range part address ≡ true))
+          → Away build
+              (record g {
+                memory = rewritten g.memory block part new;
+                history = history;
+                real = buffered;
+                tags = tags;
+                flat = patched patch g.flat;
+              })
+              whole.locals id own.region own.spare
+      away_rewritten new patch history buffered tags clear is_covered writable means are_bytes
+            appends holds small sources =
+          let core = away.core in
+          let memory = rewritten g.memory block part new in
+          let after = record g {
+            memory = memory;
+            history = history;
+            real = buffered;
+            tags = tags;
+            flat = patched patch g.flat;
+          } in
+          let alike = rewritten_alike aims real new in
+          let same_has = λ (other : BlockId) (address : ℕ). shape_has (alike.shape other) address in
+          let in_word = aimed_has aims real in
+          let unwritten : (address : ℕ)
+              → in_range part address ≡ false
+              → after.flat address ≡ g.flat address =
+            λ address outside. grind_qf only (is_covered address ∙ outside) in
+          let cases : (address : ℕ)
+              → (after.flat address ≡ g.flat address)
+                ⊎ (has_byte address (block_at g.memory block) ≡ true) =
+            λ address.
+              by_test (in_range part address) (λ inside. inr (in_word address inside))
+                λ outside. inl (unwritten address outside) in
+          let byte_cases =
+            λ (other : BlockId) (address : ℕ)
+                (has : has_byte address (block_at g.memory other) ≡ true).
+              rewritten_byte aims real new other address
+                λ inside. core.space.disjoint other block address has (in_word address inside) in
+          record {
+            core = record {
+              space =
+                  space_reshaped core.space memory alike.shape λ other exposed.
+                    grind_qf only (sym (rewritten_exposed aims new other) ∙ exposed);
+              landing =
+                  lands_reshaped buffered tags
+                    (record (ledger_of build g) { history = history; flat = after.flat }) holds
+                    (ledger_of build after)
+                    (record {
+                      history = refl;
+                      flat = λ _. refl;
+                      held = λ _ _ it. it;
+                      means = alike_encodes alike Describes;
+                      one_place = λ address a b one two.
+                          core.space.disjoint a b address (sym (same_has a address) ∙ one)
+                            (sym (same_has b address) ∙ two);
+                      gained = λ address other has. inl (sym (same_has other address) ∙ has);
+                      lost = λ address other has. inl (same_has other address ∙ has);
+                    });
+              encodes = λ other address has_now.
+                  let has = sym (same_has other address) ∙ has_now in
+                  elim (byte_cases other address has) [
+                    | inl (inside, is_new) ↦ inr (
+                        subst (λ it. Encodes Describes memory it (after.flat address)) (sym is_new)
+                          (alike_encodes alike Describes (new (address - pointer.address))
+                            (after.flat address) (means address inside)))
+                    | inr (outside, is_old) ↦ elim (core.encodes other address has) [
+                      | inl dirty ↦ inl dirty
+                      | inr clean ↦ inr (
+                          transport
+                            (sym λ i.
+                              Encodes Describes memory (is_old i) (unwritten address outside i))
+                            (alike_encodes alike Describes
+                              ((block_at g.memory other).contents address) (g.flat address) clean))
+                    ]
+                  ];
+              has_bytes = λ address.
+                  grind_qf only
+                    (core.has_bytes address, are_bytes address (patched patch g.flat address));
+              has_image = λ address n is_n. elim (cases address) [
+                | inl same ↦ same ∙ core.has_image address n is_n
+                | inr has ↦
+                    absurd (writable_is_inside build g core address block has writable (rw is_n))
+              ];
+              has_cache = λ address cached. elim (cases address) [
+                | inl same ↦ same ∙ core.has_cache address cached
+                | inr has ↦ absurd (false≢true
+                      (sym (byte_is_mapped core.space block address has).1 ∙ cached))
+              ];
+              aside = aside_along build _ core.space.regions core.aside λ address aside.
+                  elim (cases address) [
+                    | inl same ↦ same
+                    | inr has ↦ absurd (byte_is_not_aside core.space block address has aside)
+                  ];
+              buffered = λ other address waiting. elim (sources other address waiting) [
+                | inr inside ↦ inl (block, same_has block address ∙ in_word address inside,
+                    (alike.shape block).writable ∙ writable)
+                | inl old ↦ elim (core.buffered other address old) [
+                  | inl (home, has, may_be_written) ↦ inl (home, same_has home address ∙ has,
+                      (alike.shape home).writable ∙ may_be_written)
+                  | inr on_stack ↦ inr on_stack
+                ]
+              ];
+              real_bytes = small;
+              held_writable = λ other home address wrote.
+                  (alike.shape home).writable ∙ core.held_writable other home address wrote;
+              unborn = core.unborn;
+            };
+            others =
+                others_stay build {region = own.region} {g = g} {after = after} core.space
+                  (record {
+                    has_region = away.settled.has_region;
+                    others = λ _ _ _. (refl, refl, refl);
+                    grows = (rewritten_replaces aims new).grows;
+                    blocks = λ other. elim ((rewritten_replaces aims new).at other) [
+                      | inl (same, _) ↦
+                          is_rewritten (alike.shape other)
+                            (rw (ap (λ it. is_real (block_at g.memory it)) same ∙ real))
+                      | inr (_, is_old) ↦ is_untouched is_old
+                    ];
+                    misses = λ other home address differs _.
+                        others_still_miss id other _ g.history history home address appends differs;
+                    in_blocks = λ other address has. elim (byte_cases other address has) [
+                      | inr (outside, is_old) ↦
+                          inl (same_has other address ∙ has, is_old, unwritten address outside)
+                      | inl (inside, _) ↦ inr (
+                          subst
+                            (λ it.
+                              ((block_at g.memory it).writable ≡ true)
+                              × IsTaken build after id it address)
+                            (core.space.disjoint block other address (in_word address inside) has)
+                            (writable,
+                              λ thread differs.
+                                (new_write_is_missed g.real g.tags (ledger_of build g) core.landing
+                                    id thread _ history block address appends refl
+                                    (grind_qf only inside) differs,
+                                  by_test (touches (g.held thread) block address)
+                                    (λ touched.
+                                      absurd
+                                        (no_reader true clear address inside refl thread touched))
+                                    λ it. it)))
+                    ];
+                    elsewhere = λ address. elim (cases address) [
+                      | inl same ↦ inl same
+                      | inr has ↦ inr (inl (block, has))
+                    ];
+                    tables = inl refl;
+                  })
+                  whole.locals away.others;
+            settled = record {
+              has_region = away.settled.has_region;
+              has_spare = away.settled.has_spare;
+              locals_live = λ other item is_kind.
+                  (alike.shape other).live
+                  ∙ away.settled.locals_live other item (sym (alike.shape other).kind ∙ is_kind);
+              locals_zero = λ address among. elim (cases address) [
+                | inr has ↦ inl (block, same_has block address ∙ has)
+                | inl same ↦ elim (away.settled.locals_zero address among) [
+                  | inl (home, has) ↦ inl (home, same_has home address ∙ has)
+                  | inr is_zero ↦ inr (same ∙ is_zero)
+                ]
+              ];
+            };
+            holds_nothing = away.holds_nothing;
+          }
+
+    pub shared_on_wait : (pointer : Pointer) (expected : ℕ) (has_timeout : Bool)
+        → IsShared own.memory pointer
+        → IsDefined build whole id (wait pointer expected has_timeout)
+        → (world : World) × Performs build whole id (wait pointer expected has_timeout) tt world
+          × HasAlone build whole id (atomic (reads (range pointer.address 4)))
+          × (whole.real.buffers id ≡ []
+              → word_at whole.real.ram pointer.address ≡ expected
+              → world.sleepers ≡ record {
+                thread = id;
+                address = pointer.address;
+                has_timeout = has_timeout;
+              }
+                  ∷ whole.world.sleepers)
+          × OnceRenewed build (Shared build) (record whole { world = world }) id own λ _. Unit
+    shared_on_wait pointer expected has_timeout is_shared defined =
+        let (block, aims) =
+          load_aims g.memory pointer 4 refl
+            λ never. defined 0 (wait_loads id pointer expected has_timeout whole.world never) in
+        let real = aimed_is_real is_shared aims in
+        let first =
+          byte_is_mapped away.core.space block pointer.address
+            (aimed_has aims real pointer.address (grind_qf only tt)) in
+        let (world, performs, same_memory, appends, holds, clear, sleeps) =
+          lands_waited g.real g.tags (ledger_of build g) away.core.landing id has_let_go whole.world
+            refl pointer block expected has_timeout _ (is_placed aims real)
+            (mapped_bounds away.core.space pointer.address first.0).1 (load_aimed aims) defined in
+        (world, performs,
+          (word_is_read_alone aims real false clear, λ _ never. absurd (false≢true never)),
+          sleeps (word_is_encoded aims real false clear) λ _ _ _ means. means.0,
+          renewed_in world same_memory holds λ other home address.
+            others_still_miss id other _ g.history world.history home address appends)

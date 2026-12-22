@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the decoder's readers see of an instruction's parts.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.parts.specs.Lay use fields, lay_operands, lay_rm, lay_tail
+from Rattle.parts.specs.Lemmas.Constants use constant, nothing, tail
+from Rattle.parts.specs.Lemmas.Head use head_of
+use Rattle.parts.specs.Lemmas.ModRm as M
+from Rattle.parts.specs.Lemmas.ModRm use
+    lay_mem_eq, low_field, mem_ok, middle_field, mode_small, top_field
+from Rattle.parts.specs.Spells use Real
+from Rattle.parts.types use Operands, Parts, Prefix, Trailer
+from Rattle.x64.specs.Needs use Has
+from Rattle.x64.specs.Operand use addr, byte
+from Rattle.x64.types use Mem-Type as Mem, Rm
+from RattleX86Decoding.Addresses use decoder_state
+from RattleX86Decoding.Fields use
+    Fields, HasOperand, HasReg, Immediate, IsEncodedBy, IsValid, Operand, after_opcode, has_modrm
+from RattleX86Decoding.Heads use IsOrdinary
+from RattleX86Decoding.Proofs.Addresses use reads_without_sib
+from RattleX86Words.Proofs.Words use zext_self
+from X86.Base.Bits use Byte, ofNat
+from X86.Base.Size use Size16Up
+from X86.Config.Config use CpuModel
+from X86.Config.Feature use Feature
+use X86.Decode.DecodeM as R
+from X86.Decode.DecodeM use PrefixField, TupleType, eqPrefixField
+from X86.Decode.Head use Head, empty
+from X86.Init use ◌!=◌
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.State.Regs use Seg
+from X86.Std.List use filter
+from X86.Syntax.Operand use AddrOrigin, Address, Scale
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Known : Type 0 where
+  pub regMax : ℕ
+  pub rmMax : ℕ
+  pub vvMax : ℕ
+  pub lowReg : Bool
+  pub lowRm : Bool
+  pub constant : Immediate
+
+-- What ModRM names.
+pub data Place : Type 0 where
+  nowhere rip : Place
+  register : ℕ → Place
+  memory : Mem → Place
+
+abbrev pub place_rm : Rm → Place
+place_rm (Rm.Reg q) = register q.n
+place_rm (Rm.Mem m) = memory m
+
+abbrev pub place : Operands → Place
+place (Operands.ModRm r q) = place_rm q
+place (Operands.Vex r s l q) = place_rm q
+place (Operands.Rip r) = rip
+place _ = nowhere
+
+abbrev pub reg_of : Operands → ℕ
+reg_of (Operands.ModRm r q) = r
+reg_of (Operands.Vex r s l q) = r
+reg_of (Operands.Rip r) = r
+reg_of _ = 0
+
+abbrev pub vv_of : Operands → ℕ
+vv_of (Operands.Vex r s l q) = s
+vv_of _ = 0
+
+abbrev pub is_legacy : Operands → Bool
+is_legacy (Operands.Vex r s l q) = false
+is_legacy _ = true
+
+abbrev pub rm_of : Place → ℕ
+rm_of (register n) = n
+rm_of _ = 0
+
+abbrev pub address : Place → Immediate → Address
+address (memory m) k = addr m
+address _ k = record {
+  seg = Seg.ds;
+  origin = AddrOrigin.rip;
+  disp = ofNat 64 k.value;
+  addressSize = Size16Up.b64;
+}
+
+abbrev pub left : Place → Trailer → List Byte
+left rip t = tail Trailer.None
+left _ t = tail t
+
+abbrev pub last : Place → Immediate → Immediate
+last rip k = constant false 0 0 0
+last _ k = k
+
+abbrev pub Distance : Place → Immediate → Type 0
+Distance rip k = k ≡ constant true 32 64 k.value
+Distance _ k = Unit {0}
+
+pub first : ℕ → Place → Byte
+first r (register n) = byte (fields 3 r n)
+first r (memory m) = M.first r m
+first r _ = byte (fields 0 r 5)
+
+pub after : Place → Trailer → List Byte
+after (memory m) t = map byte (M.after m (lay_tail t []))
+after _ t = tail t
+
+pub found : CpuModel → Bool → Head → ℕ → Place → Immediate → R.ModrmAddress
+found c apx h r (memory m) k = M.parts c apx h r m
+found c apx h r _ k = record {
+  ripRelative = true;
+  base = none;
+  index = none;
+  scale = Scale.x1;
+  disp = ofNat 64 k.value;
+}
+
+abbrev pub operand_of : Place → R.ModrmAddress → Address → Operand
+operand_of nowhere _ _ = Operand.no_modrm
+operand_of (register n) _ _ = Operand.in_register n
+operand_of _ parts it = Operand.in_memory parts it
+
+abbrev pub seen : CpuModel → Bool → List Feature → Known → Head → Operands → Trailer → Fields
+seen c apx fs K h ops t = record {
+  cpu = c;
+  has_apx = apx;
+  features = fs;
+  head = h;
+  reg = reg_of ops;
+  operand =
+      operand_of (place ops) (found c apx h (reg_of ops) (place ops) K.constant)
+        (address (place ops) K.constant);
+  is_reg_low = K.lowReg;
+  is_operand_low = K.lowRm;
+  immediate = last (place ops) K.constant;
+  modrm = first (reg_of ops) (place ops);
+  after_modrm = after (place ops) t;
+  immediate_bytes = left (place ops) t;
+}
+
+abbrev pub view : CpuModel → Bool → List Feature → Known → Parts → Fields
+view c apx fs K p =
+    seen c apx fs K (head_of p.prefix p.force_rex p.rex_w p.operands p.opcode) p.operands p.tail
+
+pub record Bounds (K : Known) (force : Bool) (ops : Operands) : Type 0 where
+  pub reg : reg_of ops < K.regMax
+  pub rm : rm_of (place ops) < K.rmMax
+  pub vv : vv_of ops < K.vvMax
+  pub lowReg : K.lowReg ≡ true → (force || ltb (reg_of ops) 4) ≡ true
+  pub lowRm : K.lowRm ≡ true → (force || ltb (rm_of (place ops)) 4) ≡ true
+  -- VEX names no byte register.
+  pub plain : (K.lowReg || K.lowRm) ≡ true → is_legacy ops ≡ true
+
+pub record Knows (K : Known) (p : Parts) : Type 0 where
+  pub bounds : Bounds K p.force_rex p.operands
+  pub spelt : IsEncodedBy K.constant (tail p.tail)
+  pub distance : Distance (place p.operands) K.constant
+
+bare : (p : Prefix) (b w : Bool) (ops : Operands) (o : ℕ) → IsOrdinary (head_of p b w ops o)
+unfolding empty
+bare p b w ops o = grind_qf
+
+relative :
+    (c : CpuModel) (apx : Bool) (h : Head) (r : ℕ) (k : Immediate) (bs : List Byte) (t : TupleType)
+    (l : List PrefixField)
+    → IsOrdinary h
+    → h.prefix67 ≡ false
+    → IsEncodedBy (constant true 32 64 k.value) bs
+    → Parser-feed (R.mem (decoder_state c apx h (some (first r rip)) none l)) bs
+      ≡ some ((address rip k,
+            decoder_state c apx h
+              (some (first r rip))
+              (some (found c apx h r rip k))
+              (filter (◌!= PrefixField.x4) l)),
+          [])
+unfolding first found
+relative c apx h r k bs t l b wide s =
+    let top = top_field 0 r 5 omega in
+    let low = low_field 0 r 5 in
+    let v : s.0 ≡ ofNat 64 k.value = sym (zext_self s.0) ∙ s.2 in
+    rw wide (
+      rw (top, low, v, wide) at
+        (reads_without_sib c apx h (first r rip) b (rw top) l bs {displacement = s.0} {rest = []}
+          (rw low) (rw (top, low) s.1)))
+
+mod _ (c : CpuModel) (apx : Bool) (fs : List Feature) (K : Known) (p : Prefix) (b w : Bool) (o : ℕ)
+    (t : Trailer) where
+  abbrev Goal : Operands → Type 0
+  Goal ops =
+      let it = seen c apx fs K (head_of p b w ops o) ops t in
+      Real ops
+      → Bounds K b ops
+      → (has_modrm it.operand ≡ true → HasReg it) × HasOperand it it.operand
+
+  modal : (ops : Operands)
+      → IsEncodedBy K.constant (tail t)
+      → Distance (place ops) K.constant
+      → Goal ops
+  unfolding first after found empty
+  modal (Operands.ModRm r (Rm.Reg q)) _ _ ok known =
+      grind_qf (top_field 3 r q.n omega, middle_field 3 r q.n, low_field 3 r q.n)
+  modal (Operands.Vex r _ _ (Rm.Reg q)) _ _ ok known =
+      grind_qf (top_field 3 r q.n omega, middle_field 3 r q.n, low_field 3 r q.n)
+  modal (Operands.ModRm r (Rm.Mem m)) _ _ ok known =
+      (λ _. grind_qf (middle_field (M.mode m) r (M.last m)),
+        (grind_qf only (top_field (M.mode m) r (M.last m), mode_small m),
+        λ unused.
+          mem_ok c apx _ r (bare p b w (Operands.ModRm r (Rm.Mem m)) o) _ unused _ m refl grind_qf
+            grind_qf ok.1))
+  modal (Operands.Vex r s l (Rm.Mem m)) _ _ ok known =
+      (λ _. grind_qf (middle_field (M.mode m) r (M.last m)),
+        (grind_qf only (top_field (M.mode m) r (M.last m), mode_small m),
+        λ unused.
+          mem_ok c apx _ r (bare p b w (Operands.Vex r s l (Rm.Mem m)) o) _ unused _ m refl grind_qf
+            grind_qf ok.2))
+  modal (Operands.Rip r) s far ok known = (λ _. grind_qf (middle_field 0 r 5),
+      (grind_qf only (top_field 0 r 5 omega),
+      λ unused.
+        relative c apx _ r K.constant _ (TupleType.bytes 1) unused (bare p b w (Operands.Rip r) o)
+          grind_qf (subst (λ k. IsEncodedBy k (tail t)) far s)))
+  modal _ _ _ _ _ = (λ never. absurd cc, tt)
+
+  ends : (q : Place) → IsEncodedBy K.constant (tail t) → IsEncodedBy (last q K.constant) (left q t)
+  ends rip s = nothing
+  ends q s = s
+
+  laid : (ops : Operands)
+      → after_opcode (seen c apx fs K (head_of p b w ops o) ops t)
+        ≡ map byte (lay_operands ops (lay_tail t []))
+  unfolding first after lay_rm
+  laid (Operands.ModRm r (Rm.Mem m)) = sym (ap (map byte) (lay_mem_eq r m _))
+  laid (Operands.Vex r s l (Rm.Mem m)) = sym (ap (map byte) (lay_mem_eq r m _))
+  laid ops = refl
+
+  fresh : (ops : Operands) → Real ops → (head_of p b w ops o).vvvv < 16
+  unfolding empty
+  fresh ops ok = grind_qf
+
+mod _ (c : CpuModel) (apx : Bool) (fs : List Feature) (K : Known) (p : Parts) where
+  pub valid : Real p.operands → Knows K p → Has c fs → IsValid (view c apx fs K p)
+  valid ok k has =
+      let shown =
+        modal c apx fs K p.prefix p.force_rex p.rex_w p.opcode p.tail p.operands k.spelt k.distance
+          ok k.bounds in
+      record {
+        features = has;
+        head = bare p.prefix p.force_rex p.rex_w p.operands p.opcode;
+        vvvv = fresh c apx fs K p.prefix p.force_rex p.rex_w p.opcode p.tail p.operands ok;
+        reg = shown.0;
+        operand = shown.1;
+        immediate =
+            ends c apx fs K p.prefix p.force_rex p.rex_w p.opcode p.tail (place p.operands) k.spelt;
+      }
+
+  pub view_bytes :
+      after_opcode (view c apx fs K p) ≡ map byte (lay_operands p.operands (lay_tail p.tail []))
+  view_bytes = laid c apx fs K p.prefix p.force_rex p.rex_w p.opcode p.tail p.operands

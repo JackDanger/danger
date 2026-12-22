@@ -1,0 +1,462 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A code that fits its code space is a prefix code, so `decode` finds the one symbol whose word starts the stream.
+
+from Rattle.format.specs.Bits use msb
+from Rattle.format.specs.Huffman use bl_count, code_of, count, next_code, word
+from Rattle.lemmas.specs.Base use
+    List, Option, T, [], add-lt-add_of_le_of_lt, add-sub_of_le, add-suc, add-zero, add_left_cancel,
+    ap, append_assoc, ap₂, by_bool, eqb_no, eqb_refl, eqb_yes, get_or, get_or-set_other,
+    get_or-set_same, get_or-take, get_or_past, le-add_right, le-div_iff_mul-le, le_antisymm,
+    le_of_eq, le_of_lt, le_of_suc-le-suc, le_refl, le_trans, length, length-append, length-set,
+    length-take-le, lt_irrefl, lt_of_lt_of_le, ltb, ltb_no, ltb_yes, mul-le-mul_right, mul-one,
+    mul_assoc, mul_comm, none, none-ne-some, not, not-suc-le-zero, pow-add, pow-suc, pow_pos, pred,
+    refl, set, shr_lt, some, some-injective, subst, subst₂, suc, suc-add, suc-le-suc, sym, take,
+    take-take, zero, zero-add, zero-le, zero-lt-suc, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌,
+    ◌∙◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.BitLaws use length-msb, msb_inj, msb_split, same_start
+from Rattle.lemmas.specs.Chained.Huffman use
+    after, assign, decode, decode_from, follows, longest, next_codes, next_from, or_else, used,
+    words
+from Rattle.lemmas.specs.Words use pick_no, pick_yes
+from native.Nat use le-max_left, le-max_right, le_of_mul-le-mul_left, suc-pred-eq_of_pos
+
+-- ---- counting
+
+pub count_yes : (x n : ℕ) (ls : List ℕ) → T (x == n) → count (x ∷ ls) n ≡ suc (count ls n)
+unfolding count
+count_yes x n ls t = pick_yes (x == n) (suc (count ls n)) (count ls n) t
+
+pub count_no : (x n : ℕ) (ls : List ℕ) → T (not (x == n)) → count (x ∷ ls) n ≡ count ls n
+unfolding count
+count_no x n ls t = pick_no (x == n) (suc (count ls n)) (count ls n) t
+
+-- a symbol's rank among those of its length is below their count
+pub rank_lt : (ls : List ℕ) (v : ℕ)
+    → v < length ls
+    → count (take v ls) (get_or ls v zero) < count ls (get_or ls v zero)
+unfolding count
+rank_lt [] v h = absurd (not-suc-le-zero h)
+rank_lt (x ∷ xs) zero h =
+    subst (λ (n : ℕ). zero < n) (sym (count_yes x x xs (eqb_refl x))) (zero-lt-suc (count xs x))
+rank_lt (x ∷ xs) (suc v) h =
+    let l : ℕ = get_or xs v zero in
+    let ih : count (take v xs) l < count xs l = rank_lt xs v (le_of_suc-le-suc h) in
+    by_bool (x == l)
+      (λ t.
+        subst₂ (λ (a b : ℕ). a < b) (sym (count_yes x l (take v xs) t)) (sym (count_yes x l xs t))
+          (suc-le-suc ih))
+      λ t.
+        subst₂ (λ (a b : ℕ). a < b) (sym (count_no x l (take v xs) t)) (sym (count_no x l xs t)) ih
+
+-- and below the rank of a later symbol
+pub rank_mono : (ls : List ℕ) (u v : ℕ)
+    → u < v
+    → v ≤ length ls
+    → count (take u ls) (get_or ls u zero) < count (take v ls) (get_or ls u zero)
+rank_mono ls u v h k =
+    subst₂ (λ (p : List ℕ) (l : ℕ). count p l < count (take v ls) l) (take-take u v ls (le_of_lt h))
+      (get_or-take v ls u zero h)
+      (rank_lt (take v ls) u (subst (λ (n : ℕ). u < n) (sym (length-take-le v ls k)) h))
+
+-- ---- the code space
+
+-- it is filled from the shortest codes up: each bit more doubles what is in use
+pub used_grows : (ls : List ℕ) (l j : ℕ) → used ls l * 2 ^ j ≤ used ls (l + j)
+unfolding used
+used_grows ls l zero = simp (add-zero, add-suc) (le_of_eq (mul-one (used ls l)))
+used_grows ls l (suc j) =
+    simp (add-zero, add-suc)
+      (le_trans
+        (le_of_eq
+          (ap (λ (x : ℕ). used ls l * x) (pow-suc 2 j) ∙ sym (mul_assoc (used ls l) (2 ^ j) 2)))
+        (le_trans (mul-le-mul_right 2 (used_grows ls l j))
+          (le-add_right (used ls (l + j) * 2) (count ls (suc (l + j))))))
+
+-- a longer code's first l bits are past every code of l bits
+pub next_grows : (ls : List ℕ) (l j : ℕ) → used ls l * 2 ^ suc j ≤ next_code ls (l + suc j)
+unfolding used
+next_grows ls l j =
+    subst (λ (x : ℕ). used ls l * 2 ^ suc j ≤ next_code ls x) (sym (add-suc l j))
+      (le_trans
+        (le_of_eq
+          (ap (λ (x : ℕ). used ls l * x) (pow-suc 2 j) ∙ sym (mul_assoc (used ls l) (2 ^ j) 2)))
+        (mul-le-mul_right 2 (used_grows ls l j)))
+
+pub record Code (ls : List ℕ) : Type 0 where
+  pub short : (v : ℕ) → get_or ls v zero ≤ 15
+  pub room : used ls 15 ≤ 2 ^ 15
+
+pub room_at : {ls : List ℕ} → Code ls → (l : ℕ) → l ≤ 15 → used ls l ≤ 2 ^ l
+unfolding used
+room_at {ls} c l h =
+    let j : ℕ = 15 - l in
+    let e : l + j ≡ 15 = add-sub_of_le h in
+    let a : used ls l * 2 ^ j ≤ 2 ^ l * 2 ^ j = le_trans (used_grows ls l j) (
+      subst (λ (n : ℕ). used ls n ≤ 2 ^ l * 2 ^ j) (sym e)
+        (le_trans c.room (le_of_eq (ap (λ (n : ℕ). 2 ^ n) (sym e) ∙ pow-add 2 l j)))) in
+    le_of_mul-le-mul_left
+      (subst₂ (λ (x y : ℕ). x ≤ y) (mul_comm (used ls l) (2 ^ j)) (mul_comm (2 ^ l) (2 ^ j)) a)
+      (pow_pos j)
+
+-- ---- a symbol that has a code: its length is b + 1
+
+abbrev pub Has : List ℕ → ℕ → ℕ → Type 0
+Has ls v b = (v < length ls) × (get_or ls v zero ≡ suc b)
+
+-- its code, with its length named
+unfoldable pub code_at : List ℕ → ℕ → ℕ → ℕ
+unfolding next_code
+code_at ls v l = next_code ls l + count (take v ls) l
+
+pub word_is : (ls : List ℕ) (v b : ℕ) → Has ls v b → word ls v ≡ msb (suc b) (code_at ls v (suc b))
+unfolding word code_at
+word_is ls v b h = ap (λ (l : ℕ). msb l (code_at ls v l)) h.1
+
+pub code_lt : (ls : List ℕ) (v b : ℕ) → Has ls v b → code_at ls v (suc b) < used ls (suc b)
+unfolding used code_at
+code_lt ls v b h =
+    add-lt-add_of_le_of_lt (le_refl (next_code ls (suc b)))
+      (subst (λ (l : ℕ). count (take v ls) l < count ls l) h.1 (rank_lt ls v h.0))
+
+pub Has-short : {ls : List ℕ} → Code ls → (v b : ℕ) → Has ls v b → suc b ≤ 15
+Has-short {ls} c v b h = subst (λ (l : ℕ). l ≤ 15) h.1 (c.short v)
+
+pub Code-fits : {ls : List ℕ} → Code ls → (v b : ℕ) → Has ls v b → code_at ls v (suc b) < 2 ^ suc b
+Code-fits {ls} c v b h = lt_of_lt_of_le (code_lt ls v b h) (room_at c (suc b) (Has-short c v b h))
+
+-- ---- no word is the start of another
+
+same_rank : (ls : List ℕ) (u v b : ℕ)
+    → Has ls u b
+    → Has ls v b
+    → count (take u ls) (suc b) ≡ count (take v ls) (suc b)
+    → ¬ (u < v)
+same_rank ls u v b hu hv e k = lt_irrefl (count (take v ls) (suc b)) (
+    subst (λ (n : ℕ). n < count (take v ls) (suc b)) e
+      (subst (λ (l : ℕ). count (take u ls) l < count (take v ls) l) hu.1
+        (rank_mono ls u v k (le_of_lt hv.0))))
+
+same_length : {ls : List ℕ}
+    → Code ls
+    → (u v b : ℕ) → Has ls u b
+    → Has ls v b
+    → (r s : List ℕ) → word ls u ++ r ≡ word ls v ++ s
+    → u ≡ v
+unfolding code_at
+same_length {ls} c u v b hu hv r s e =
+    let cu : ℕ = code_at ls u (suc b) in
+    let cv : ℕ = code_at ls v (suc b) in
+    let e' : msb (suc b) cu ++ r ≡ msb (suc b) cv ++ s =
+      ap (λ (w : List ℕ). w ++ r) (sym (word_is ls u b hu))
+      ∙ e
+      ∙ ap (λ (w : List ℕ). w ++ s) (word_is ls v b hv) in
+    let same : cu ≡ cv = msb_inj (suc b) cu cv (Code-fits c u b hu) (Code-fits c v b hv) (
+      same_start (suc b) (msb (suc b) cu) r (msb (suc b) cv) s (length-msb (suc b) cu)
+        (length-msb (suc b) cv) e') in
+    let ranks : count (take u ls) (suc b) ≡ count (take v ls) (suc b) =
+      add_left_cancel (next_code ls (suc b)) same in
+    by_bool (ltb u v) (λ t. absurd (same_rank ls u v b hu hv ranks (ltb_yes t)))
+      λ t.
+        by_bool (ltb v u) (λ t'. absurd (same_rank ls v u b hv hu (sym ranks) (ltb_yes t')))
+          λ t'. le_antisymm (ltb_no t') (ltb_no t)
+
+no_longer : {ls : List ℕ}
+    → Code ls
+    → (u v a i : ℕ) → Has ls u a
+    → Has ls v (suc a + i)
+    → (r s : List ℕ) → ¬ (word ls u ++ r ≡ word ls v ++ s)
+unfolding code_at
+no_longer {ls} c u v a i hu hv r s e =
+    let l : ℕ = suc a in
+    let j : ℕ = suc i in
+    let cu : ℕ = code_at ls u l in
+    let cv : ℕ = code_at ls v (l + j) in
+    let up : suc (l + i) ≡ l + j = sym (add-suc l i) in
+    let e' : msb l cu ++ r ≡ msb l (cv / 2 ^ j) ++ (msb j cv ++ s) =
+      ap (λ (w : List ℕ). w ++ r) (sym (word_is ls u a hu))
+      ∙ e
+      ∙ ap (λ (w : List ℕ). w ++ s)
+          (word_is ls v (suc a + i) hv
+            ∙ ap (λ (x : ℕ). msb x (code_at ls v x)) up
+            ∙ msb_split l j cv)
+      ∙ append_assoc (msb l (cv / 2 ^ j)) (msb j cv) s in
+    let same : cu ≡ cv / 2 ^ j =
+      msb_inj l cu (cv / 2 ^ j) (Code-fits c u a hu)
+        (shr_lt l j (subst (λ (x : ℕ). code_at ls v x < 2 ^ x) up (Code-fits c v (suc a + i) hv)))
+        (same_start l (msb l cu) r (msb l (cv / 2 ^ j)) (msb j cv ++ s) (length-msb l cu)
+          (length-msb l (cv / 2 ^ j)) e') in
+    let past : used ls l ≤ cv / 2 ^ j = (le-div_iff_mul-le (pow_pos j)).1 (
+      le_trans (next_grows ls l i)
+        (le-add_right (next_code ls (l + j)) (count (take v ls) (l + j)))) in
+    lt_irrefl cu
+      (lt_of_lt_of_le (code_lt ls u a hu) (subst (λ (n : ℕ). used ls l ≤ n) (sym same) past))
+
+-- a < b as b ≡ suc a + i
+longer : (ls : List ℕ) (v a b : ℕ) → a < b → Has ls v b → Has ls v (suc a + (b - suc a))
+longer ls v a b h hv = (hv.0, hv.1 ∙ ap suc (sym (add-sub_of_le h)))
+
+pub unique : {ls : List ℕ}
+    → Code ls
+    → (u v a b : ℕ) → Has ls u a
+    → Has ls v b
+    → (r s : List ℕ) → word ls u ++ r ≡ word ls v ++ s
+    → u ≡ v
+unique {ls} c u v a b hu hv r s e =
+    by_bool (ltb a b)
+      (λ t. absurd (no_longer c u v a (b - suc a) hu (longer ls v a b (ltb_yes t) hv) r s e))
+      λ t.
+        by_bool (ltb b a)
+          (λ t'.
+            absurd (no_longer c v u b (a - suc b) hv (longer ls u b a (ltb_yes t') hu) s r (sym e)))
+          λ t'.
+            same_length c u v b (hu.0, hu.1 ∙ ap suc (le_antisymm (ltb_no t') (ltb_no t))) hv r s e
+
+-- ---- the start of a stream
+
+pub after_was : (w bs r : List ℕ) → after w bs ≡ some r → bs ≡ w ++ r
+unfolding after
+after_was [] bs r e = some-injective bs r e
+after_was (x ∷ w) [] r e = absurd (none-ne-some r e)
+after_was (x ∷ w) (b ∷ bs) r e =
+    by_bool (x == b)
+      (λ t.
+        ap₂ (λ (y : ℕ) (l : List ℕ). y ∷ l) (sym (eqb_yes t))
+          (after_was w bs r (sym (pick_yes (x == b) (after w bs) none t) ∙ e)))
+      λ t. absurd (none-ne-some r (sym (pick_no (x == b) (after w bs) none t) ∙ e))
+
+pub after_is : (w r : List ℕ) → after w (w ++ r) ≡ some r
+unfolding after
+after_is [] r = refl
+after_is (x ∷ w) r = pick_yes (x == x) (after w (w ++ r)) none (eqb_refl x) ∙ after_is w r
+
+pub follows_was : (w bs r : List ℕ) → follows w bs ≡ some r → (zero < length w) × (bs ≡ w ++ r)
+unfolding follows
+follows_was [] bs r e = absurd (none-ne-some r e)
+follows_was (x ∷ w) bs r e = (zero-lt-suc (length w), after_was (x ∷ w) bs r e)
+
+pub follows_is : (w r : List ℕ) → zero < length w → follows w (w ++ r) ≡ some r
+unfolding follows
+follows_is [] r h = absurd (not-suc-le-zero h)
+follows_is (x ∷ w) r h = after_is (x ∷ w) r
+
+-- w is a code word, and bs is w and then r
+pub Heads : List ℕ → List ℕ → List ℕ → Type 0
+Heads w bs r = (zero < length w) × (bs ≡ w ++ r)
+
+follows_no : (w bs : List ℕ) → ((r : List ℕ) → ¬ (Heads w bs r)) → follows w bs ≡ none
+unfolding Heads
+follows_no w bs f = go (follows w bs) refl
+  where
+    go : (o : Option (List ℕ)) → follows w bs ≡ o → follows w bs ≡ none
+    go none e = e
+    go (some r) e = absurd (f r (follows_was w bs r e))
+
+-- ---- the search, over any list of words
+
+pub search_was : (ws : List (List ℕ)) (bs : List ℕ) (s v : ℕ) (r : List ℕ)
+    → decode_from s ws bs ≡ some (v, r)
+    → (i : ℕ) × (v ≡ s + i) × (i < length ws) × Heads (get_or ws i []) bs r
+unfolding decode_from Heads
+search_was [] bs s v r e = absurd (none-ne-some {A = ℕ × List ℕ} (v, r) e)
+search_was (w ∷ ws) bs s v r e = go (follows w bs) refl λ e'. search_was ws bs (suc s) v r e'
+  where
+    go : (o : Option (List ℕ))
+        → follows w bs ≡ o
+        → (decode_from (suc s) ws bs ≡ some (v, r)
+            → (i : ℕ) × (v ≡ suc s + i) × (i < length ws) × Heads (get_or ws i []) bs r)
+        → (i : ℕ) × (v ≡ s + i) × (i < length (w ∷ ws)) × Heads (get_or (w ∷ ws) i []) bs r
+    go none q rec =
+        let ih : (i : ℕ) × (v ≡ suc s + i) × (i < length ws) × Heads (get_or ws i []) bs r =
+          rec (sym (ap (λ (o : Option (List ℕ)). or_else s o (decode_from (suc s) ws bs)) q) ∙ e) in
+        (suc ih.0, ih.1 ∙ suc-add s ih.0 ∙ sym (add-suc s ih.0), suc-le-suc ih.2, ih.3)
+    go (some r') q rec =
+        let p : ◌≡◌ {A = ℕ × List ℕ} (s, r') (v, r) =
+          some-injective {A = ℕ × List ℕ} (s, r') (v, r)
+            (sym (ap (λ (o : Option (List ℕ)). or_else s o (decode_from (suc s) ws bs)) q) ∙ e) in
+        (zero, sym (ap (λ (x : ℕ × List ℕ). x.0) p) ∙ sym (add-zero s), zero-lt-suc (length ws),
+          subst (λ (l : List ℕ). Heads w bs l) (ap (λ (x : ℕ × List ℕ). x.1) p)
+            (follows_was w bs r' q))
+
+pub decode_takes : (ws : List (List ℕ)) (bs : List ℕ) (v : ℕ) (r : List ℕ)
+    → decode ws bs ≡ some (v, r)
+    → length r < length bs
+unfolding decode Heads
+decode_takes ws bs v r e =
+    let found = search_was ws bs zero v r e in
+    omega (found.3.0, ap length found.3.1, length-append (get_or ws found.0 []) r)
+
+pub decode_leaves : (ws : List (List ℕ)) (bs : List ℕ) (v : ℕ) (r : List ℕ)
+    → decode ws bs ≡ some (v, r)
+    → (w : List ℕ) × (bs ≡ w ++ r)
+unfolding decode Heads
+decode_leaves ws bs v r e = let found = search_was ws bs zero v r e in (_, found.3.1)
+
+pub search_no : (ws : List (List ℕ)) (bs : List ℕ) (s : ℕ)
+    → ((i : ℕ) → i < length ws → (r : List ℕ) → ¬ (Heads (get_or ws i []) bs r))
+    → decode_from s ws bs ≡ none
+unfolding decode_from Heads
+search_no [] bs s f = refl
+search_no (w ∷ ws) bs s f =
+    ap (λ (o : Option (List ℕ)). or_else s o (decode_from (suc s) ws bs))
+      (follows_no w bs (f zero (zero-lt-suc (length ws))))
+    ∙ search_no ws bs (suc s) λ i h. f (suc i) (suc-le-suc h)
+
+pub search_is : (ws : List (List ℕ)) (bs : List ℕ) (s i : ℕ) (r : List ℕ)
+    → i < length ws
+    → Heads (get_or ws i []) bs r
+    → ((j : ℕ) → j < i → (r' : List ℕ) → ¬ (Heads (get_or ws j []) bs r'))
+    → decode_from s ws bs ≡ some (s + i, r)
+unfolding decode_from Heads
+search_is [] bs s i r h k f = absurd (not-suc-le-zero h)
+search_is (w ∷ ws) bs s zero r h k f =
+    simp (add-zero, add-suc)
+      (ap (λ (o : Option (List ℕ)). or_else s o (decode_from (suc s) ws bs))
+        (ap (follows w) k.1 ∙ follows_is w r k.0))
+search_is (w ∷ ws) bs s (suc i) r h k f =
+    simp (add-zero, add-suc)
+      (ap (λ (o : Option (List ℕ)). or_else s o (decode_from (suc s) ws bs))
+          (follows_no w bs (f zero (zero-lt-suc i)))
+        ∙ search_is ws bs (suc s) i r (le_of_suc-le-suc h) k (λ j l. f (suc j) (suc-le-suc l))
+        ∙ ap {B = Option (ℕ × List ℕ)} (λ (n : ℕ). some (n, r)) (suc-add s i))
+
+-- ---- the words of a code
+
+length-next_from : (ls : List ℕ) (c b n : ℕ) → length (next_from ls c b n) ≡ n
+unfolding next_from
+length-next_from ls c b zero = refl
+length-next_from ls c b (suc n) = ap suc (length-next_from ls ((c + bl_count ls b) * 2) (suc b) n)
+
+get_or-next_from : (ls : List ℕ) (b n i : ℕ)
+    → i < n
+    → get_or (next_from ls (next_code ls b) b n) i zero ≡ next_code ls (b + i)
+unfolding next_code next_from
+get_or-next_from ls b zero i h = absurd (not-suc-le-zero h)
+get_or-next_from ls b (suc n) zero h = simp (add-zero, add-suc) refl
+get_or-next_from ls b (suc n) (suc i) h =
+    simp (add-zero, add-suc)
+      (get_or-next_from ls (suc b) n i (le_of_suc-le-suc h) ∙ ap (next_code ls) (suc-add b i))
+
+pub le-longest : (ls : List ℕ) (v : ℕ) → get_or ls v zero ≤ longest ls
+unfolding longest
+le-longest [] v = zero-le
+le-longest (l ∷ ls) zero = le-max_left l (longest ls)
+le-longest (l ∷ ls) (suc v) = le_trans (le-longest ls v) (le-max_right l (longest ls))
+
+-- the table is step 2's
+pub get_or-next_codes :
+    (ls : List ℕ) (l : ℕ) → l ≤ longest ls → get_or (next_codes ls) l zero ≡ next_code ls l
+unfolding next_code next_codes
+get_or-next_codes ls l h =
+    get_or-next_from ls zero (suc (longest ls)) l (suc-le-suc h) ∙ ap (next_code ls) (zero-add l)
+
+length-assign : (next ls : List ℕ) → length (assign next ls) ≡ length ls
+unfolding assign
+length-assign next [] = refl
+length-assign next (l ∷ ls) = ap suc (length-assign (set next l (suc (get_or next l zero))) ls)
+
+pub length-words : (ls : List ℕ) → length (words ls) ≡ length ls
+unfolding words
+length-words ls = length-assign (next_codes ls) ls
+
+-- a symbol's word: the table's entry for its length, and as many more as there were symbols of that length before it
+get_or-assign : (next ls : List ℕ) (i : ℕ)
+    → i < length ls
+    → ((j : ℕ) → get_or ls j zero < length next)
+    → get_or (assign next ls) i []
+      ≡ msb
+          (get_or ls i zero)
+          (get_or next (get_or ls i zero) zero + count (take i ls) (get_or ls i zero))
+unfolding assign count
+get_or-assign next [] i h k = absurd (not-suc-le-zero h)
+get_or-assign next (x ∷ xs) zero h k = ap (msb x) (sym (add-zero (get_or next x zero)))
+get_or-assign next (x ∷ xs) (suc i) h k =
+    let l : ℕ = get_or xs i zero in
+    let next' : List ℕ = set next x (suc (get_or next x zero)) in
+    get_or-assign next' xs i (le_of_suc-le-suc h) (λ j.
+      subst (λ (n : ℕ). get_or xs j zero < n) (sym (length-set next x (suc (get_or next x zero))))
+        (k (suc j)))
+    ∙ ap (msb l) (
+        by_bool (x == l)
+          (λ t.
+            ap (λ (n : ℕ). n + count (take i xs) l)
+              (subst
+                (λ (y : ℕ).
+                  get_or (set next y (suc (get_or next y zero))) l zero ≡ suc (get_or next l zero))
+                (sym (eqb_yes t))
+                (get_or-set_same next l (suc (get_or next l zero)) zero (k (suc i))))
+            ∙ suc-add (get_or next l zero) (count (take i xs) l)
+            ∙ sym (add-suc (get_or next l zero) (count (take i xs) l))
+            ∙ ap (λ (n : ℕ). get_or next l zero + n) (sym (count_yes x l (take i xs) t)))
+          λ t.
+            ap₂ (λ (a b : ℕ). a + b)
+              (get_or-set_other next x l (suc (get_or next x zero)) zero λ e. eqb_no t (sym e))
+              (sym (count_no x l (take i xs) t)))
+
+pub get_or-words : (ls : List ℕ) (i : ℕ) → i < length ls → get_or (words ls) i [] ≡ word ls i
+unfolding word words
+get_or-words ls i h =
+    get_or-assign (next_codes ls) ls i h (λ j.
+      subst (λ (n : ℕ). get_or ls j zero < n)
+        (sym (length-next_from ls zero zero (suc (longest ls)))) (suc-le-suc (le-longest ls j)))
+    ∙ ap (λ (c : ℕ). msb (get_or ls i zero) (c + count (take i ls) (get_or ls i zero)))
+        (get_or-next_codes ls (get_or ls i zero) (le-longest ls i))
+
+-- ---- reading a symbol
+
+-- symbol v has a code, of b + 1 bits, and bs is its word and then r
+unfoldable pub Starts : List ℕ → ℕ → List ℕ → List ℕ → Type 0
+unfolding word
+Starts ls v bs r = (b : ℕ) × Has ls v b × (bs ≡ word ls v ++ r)
+
+to_Heads :
+    (ls : List ℕ) (v : ℕ) (bs r : List ℕ) → Starts ls v bs r → Heads (get_or (words ls) v []) bs r
+unfolding Heads Starts
+to_Heads ls v bs r s =
+    subst (λ (w : List ℕ). Heads w bs r) (sym (get_or-words ls v s.1.0))
+      (subst (λ (n : ℕ). zero < n) (sym (length-msb (get_or ls v zero) (code_of ls v) ∙ s.1.1))
+          (zero-lt-suc s.0),
+        s.2)
+
+from_Heads : (ls : List ℕ) (v : ℕ) (bs r : List ℕ)
+    → v < length ls
+    → Heads (get_or (words ls) v []) bs r
+    → Starts ls v bs r
+unfolding Heads Starts
+from_Heads ls v bs r h k =
+    let k' : Heads (word ls v) bs r =
+      subst (λ (w : List ℕ). Heads w bs r) (get_or-words ls v h) k in
+    let pos : zero < get_or ls v zero =
+      subst (λ (n : ℕ). zero < n) (length-msb (get_or ls v zero) (code_of ls v)) k'.0 in
+    (pred (get_or ls v zero), (h, sym (suc-pred-eq_of_pos pos)), k'.1)
+
+pub decode_no :
+    (ls bs : List ℕ) → ((v : ℕ) (r : List ℕ) → ¬ (Starts ls v bs r)) → decode (words ls) bs ≡ none
+unfolding decode
+decode_no ls bs f =
+    search_no (words ls) bs zero
+      λ i h r k. f i r (from_Heads ls i bs r (subst (λ (n : ℕ). i < n) (length-words ls) h) k)
+
+pub decode_is : {ls : List ℕ}
+    → Code ls
+    → (bs : List ℕ) (v : ℕ) (r : List ℕ) → Starts ls v bs r
+    → decode (words ls) bs ≡ some (v, r)
+unfolding decode Heads Starts
+decode_is {ls} c bs v r s =
+    search_is (words ls) bs zero v r (subst (λ (n : ℕ). v < n) (sym (length-words ls)) s.1.0)
+      (to_Heads ls v bs r s)
+      (λ j l r' k.
+        let s' : Starts ls j bs r' = from_Heads ls j bs r' (lt_of_lt_of_le l (le_of_lt s.1.0)) k in
+        lt_irrefl v
+          (subst (λ (n : ℕ). n < v) (unique c j v s'.0 s.0 s'.1 s.1 r' r (sym s'.2 ∙ s.2)) l))
+    ∙ ap {B = Option (ℕ × List ℕ)} (λ (n : ℕ). some (n, r)) (zero-add v)
+
+pub decode-word : {ls : List ℕ}
+    → Code ls
+    → (v : ℕ) (r : List ℕ) → zero < get_or ls v zero
+    → decode (words ls) (word ls v ++ r) ≡ some (v, r)
+unfolding Starts
+decode-word {ls} c v r h =
+    decode_is c (word ls v ++ r) v r
+      (pred (get_or ls v zero), (grind_qf (get_or_past ls v zero), omega), refl)

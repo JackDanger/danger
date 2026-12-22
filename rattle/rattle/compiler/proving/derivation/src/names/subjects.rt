@@ -1,0 +1,548 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A temporary has no name, so it goes by where its value comes from or goes to.
+
+ghost {
+  from Rattle.body.specs.Ranges use
+    HasPlace, HasPoint, HasVariable, OperandIn, RvalueIn, StatementIn
+};
+ghost { from Rattle.derivation.specs.Handles.Lookups use Fits, HasCall };
+ghost { from Rattle.derivation.specs.Handles.Names use AreFlows, HasFlow };
+ghost { from Rattle.derivation.specs.Handles.Reader use body_in };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::lookups::Call;
+use crate::operators::{is_checked_operator, last_point, result_of, uses_of};
+use crate::source::{Reader, first_operand, place_in};
+use base::{Id, IdVec};
+use body::{Operand, Place, Point, Rvalue, Statement, Variable};
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Unknown,
+    /// The name at this statement's site.
+    Site(Point),
+    Place(Place),
+    Result,
+}
+
+#[derive(Clone, Copy)]
+struct Flow {
+    set_at: Option<Point>,
+    passed_at: Option<Point>,
+    goes_to: Destination,
+    /// Whether it gets there as it is, or through a `?`.
+    is_direct: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Subjects {
+    flows: IdVec<Variable, Flow>,
+}
+
+/// One step of the search for a name.
+#[derive(Clone, Copy)]
+struct Lead<'a> {
+    /// Where the search goes on.
+    next: Option<Place>,
+    /// The name if it finds none there.
+    otherwise: &'a str,
+}
+
+impl<'a> Lead<'a> {
+    fn found(name: &'a str) -> Self
+        ensures { result.next ≡ None }
+    {
+        Lead {
+            next: None,
+            otherwise: name,
+        }
+    }
+
+    fn to_place(place: Place) -> Self
+        ensures { result.next ≡ Some place }
+    {
+        Lead {
+            next: Some(place),
+            otherwise: "",
+        }
+    }
+
+    fn to_operand(source: &Reader<'a>, operand: Operand) -> Self
+        requires { OperandIn (body_in source.now) operand }
+        ensures { IfSome result.next (HasPlace (body_in source.now)) }
+    {
+        match operand {
+            Operand::Copy(variable) | Operand::Move(variable) => Lead::to_place(source.whole(
+                variable,
+            )),
+            Operand::Constant(..) => Lead::found(""),
+        }
+    }
+
+    fn to_value(source: &Reader<'a>, value: Rvalue) -> Self
+        requires { RvalueIn (body_in source.now) value }
+        ensures { IfSome result.next (HasPlace (body_in source.now)) }
+    {
+        match (place_in(value), first_operand(value)) {
+            (Some(place), _) => Lead::to_place(place),
+            (_, Some(operand)) => Lead::to_operand(source, operand),
+            _ => Lead::found(""),
+        }
+    }
+
+    /// A closure goes by its variable.
+    fn to_callee(source: &Reader<'a>, call: Call<'a>) -> Self
+        requires { HasCall (body_in source.now) call }
+        ensures { IfSome result.next (HasPlace (body_in source.now)) }
+    {
+        match call.called {
+            Some(operand) => Lead {
+                otherwise: call.name,
+                ..Lead::to_operand(source, operand)
+            },
+            None => Lead::found(call.name),
+        }
+    }
+
+    /// What `*boxed` and `list[i]` give goes by `boxed` and `list`.
+    fn to_result(source: &Reader<'a>, call: Call<'a>) -> Self
+        requires { HasCall (body_in source.now) call }
+        ensures { IfSome result.next (HasPlace (body_in source.now)) }
+    {
+        match call.lender {
+            Some(operand) => Lead::to_operand(source, operand),
+            None => Lead::to_callee(source, call),
+        }
+    }
+}
+
+// Each of these gives the empty name if it finds none.
+
+impl Subjects {
+    /// The last named field or variable in a place, or else what its temporary was made from.
+    pub(crate) fn of_place<'a>(&self, source: &Reader<'a>, place: Place) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires place { HasPlace (body_in source.now) place }
+    {
+        self.follow(source, Lead::to_place(place))
+    }
+
+    pub(crate) fn of_operand<'a>(&self, source: &Reader<'a>, operand: Operand) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires operand { OperandIn (body_in source.now) operand }
+    {
+        self.follow(source, Lead::to_operand(source, operand))
+    }
+
+    pub(crate) fn of_callee<'a>(&self, source: &Reader<'a>, call: Call<'a>) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires call { HasCall (body_in source.now) call }
+    {
+        self.follow(source, Lead::to_callee(source, call))
+    }
+
+    fn follow<'a>(&self, source: &Reader<'a>, first: Lead<'a>) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires first { IfSome first.next (HasPlace (body_in source.now)) }
+    {
+        let (mut next, mut name) = (first.next, first.otherwise);
+        while let Some(place) = next {
+            let lead = self.from_place(source, place);
+            next = lead.next;
+            name = or(lead.otherwise, name);
+        }
+        name
+    }
+
+    fn from_place<'a>(&self, source: &Reader<'a>, place: Place) -> Lead<'a>
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires place { HasPlace (body_in source.now) place }
+        ensures { IfSome result.next (HasPlace (body_in source.now)) }
+    {
+        let written = written_name(source, place);
+        if !written.is_empty() {
+            Lead::found(written)
+        } else if let Some(argument) = self.macro_argument(source, place) {
+            Lead::to_operand(source, argument)
+        } else {
+            self.from_temporary(source, source.function().places().root(place))
+        }
+    }
+
+    /// A macro often gathers its arguments, as in `match (&$left, &$right)`.
+    fn macro_argument(&self, source: &Reader<'_>, place: Place) -> Option<Operand>
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires place { HasPlace (body_in source.now) place }
+        ensures { IfSome result (OperandIn (body_in source.now)) }
+    {
+        let places = source.function().places();
+        let (mut rest, mut first) = (place, None);
+        while let Some((parent, step)) = places.split(rest) {
+            rest = parent;
+            first = Some(step);
+        }
+
+        let tuple = places.root(place);
+        match (
+            source.macro_of(tuple),
+            first?,
+            self.definition(source, tuple)?,
+        ) {
+            (
+                Some(_),
+                body::Step::Field(index),
+                Statement::Assign(_, Rvalue::Construct(_, fields)),
+            ) => {
+                source
+                    .function()
+                    .operands(fields)
+                    .get(index as usize)
+                    .copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn from_temporary<'a>(&self, source: &Reader<'a>, variable: Variable) -> Lead<'a>
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+        ensures { IfSome result.next (HasPlace (body_in source.now)) }
+    {
+        match self.definition(source, variable) {
+            Some(Statement::Call(_, callee, operands)) => Lead::to_result(
+                source,
+                source.call(callee, operands),
+            ),
+            Some(Statement::Scope(..)) => Lead::found(self.operator_giving(source, variable)),
+            Some(Statement::Write(_, operand)) => Lead::to_operand(source, operand),
+            Some(Statement::Assign(_, Rvalue::Construct(..))) => Lead::found(source.type_name(
+                source.whole(variable),
+            )),
+            Some(Statement::Assign(_, Rvalue::BorrowStatic(id))) => Lead::found(source.static_name(
+                id,
+            )),
+            Some(Statement::Assign(_, value)) => Lead::to_value(source, value),
+            _ => Lead::found(""),
+        }
+    }
+
+    #[inline]
+    fn flow(&self, _source: &Reader<'_>, variable: Variable) -> Flow
+        requires fits { AreFlows (body_in _source.now) self.now.flows }
+        requires variable { HasVariable (body_in _source.now) variable }
+        ensures { HasFlow (body_in _source.now) result }
+    {
+        *self.flows.at(Id::new(variable.index()))
+    }
+
+    /// What a value is part of in the end.
+    pub(crate) fn destination<'a>(&self, source: &Reader<'a>, variable: Variable) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+    {
+        match self.flow(source, variable).goes_to {
+            Destination::Unknown => "",
+            Destination::Site(point) => source.site_name(point),
+            Destination::Place(place) => self.of_place(source, place),
+            Destination::Result => "result",
+        }
+    }
+
+    /// The variable or field that gets the value itself.
+    pub(crate) fn holder<'a>(&self, source: &Reader<'a>, variable: Variable) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+    {
+        if self.flow(source, variable).is_direct {
+            self.destination(source, variable)
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn set_at(&self, source: &Reader<'_>, variable: Variable) -> Option<Point>
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+        ensures { IfSome result (HasPoint (body_in source.now)) }
+    {
+        self.flow(source, variable).set_at
+    }
+
+    fn operator_giving<'a>(&self, source: &Reader<'a>, variable: Variable) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+    {
+        match self.set_at(source, variable) {
+            Some(operator) => source.site_name(operator),
+            None => "",
+        }
+    }
+
+    /// The first statement that sets a temporary. If that is a scope, it is a checked operator.
+    pub(crate) fn definition(&self, source: &Reader<'_>, variable: Variable) -> Option<Statement>
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+        ensures has { IfSome result (StatementIn (body_in source.now)) }
+        ensures fits { IfSome result (Fits (body_in source.now) source.now.lookups.now) }
+    {
+        Some(source.statement(self.flow(source, variable).set_at?))
+    }
+
+    /// The call that a temporary's value is passed to.
+    pub(crate) fn receiving_call<'a>(&self, source: &Reader<'a>, variable: Variable) -> &'a str
+        requires fits { AreFlows (body_in source.now) self.now.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+    {
+        let Some(point) = self.flow(source, variable).passed_at else {
+            return "";
+        };
+        match source.statement(point) {
+            Statement::Call(_, callee, operands) => self.of_callee(
+                source,
+                source.call(callee, operands),
+            ),
+            Statement::Scope(..) => source.site_name(point),
+            _ => "",
+        }
+    }
+}
+
+// One pass from the last statement to the first
+
+impl Subjects {
+    pub(crate) fn new(source: &Reader<'_>) -> Self
+        ensures { AreFlows (body_in source.now) result.flows }
+    {
+        let function = source.function();
+        let mut subjects = Subjects {
+            flows: IdVec::with_capacity(function.variable_count() as usize),
+        };
+        for index in 0..function.variable_count() {
+            let variable = Variable::from_index(index);
+            let is_direct = !source.name_of(variable).is_empty();
+            let goes_to = if is_direct {
+                Destination::Place(source.whole(variable))
+            } else {
+                Destination::Unknown
+            };
+            subjects.flows.push(Flow {
+                set_at: None,
+                passed_at: None,
+                goes_to,
+                is_direct,
+            });
+        }
+
+        for index in (0..function.on_cancel().end().index()).rev() {
+            subjects.visit(source, Point::from_index(index));
+        }
+        subjects
+    }
+
+    fn visit(&mut self, source: &Reader<'_>, point: Point)
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires point { HasPoint (body_in source.now) point }
+        ensures { AreFlows (body_in source.now) self.new.flows }
+    {
+        if source.is_inside_operator(point) {
+            return;
+        }
+        let function = source.function();
+        let unknown = Flow {
+            set_at: None,
+            passed_at: None,
+            goes_to: Destination::Unknown,
+            is_direct: false,
+        };
+        match *function.statement(point) {
+            Statement::Assign(variable, value) => {
+                let flow = self.set(source, point, variable);
+                self.visit_value(source, value, flow);
+            }
+            Statement::Call(variable, _, operands) => {
+                let flow = Flow {
+                    passed_at: Some(point),
+                    is_direct: false,
+                    ..self.set(source, point, variable)
+                };
+                self.send_all(source, function.operands(operands), flow);
+            }
+            Statement::Scope(own, _) if is_checked_operator(function, point) => {
+                self.visit_operator(source, point, function.variables(own));
+            }
+            Statement::Write(place, operand) if function.places().split(place).is_none() => {
+                let flow = self.set(source, point, function.places().root(place));
+                self.send_one(source, operand, flow);
+            }
+            Statement::Write(place, operand) | Statement::Replace(place, operand, _) => {
+                self.send_one(
+                    source,
+                    operand,
+                    Flow {
+                        goes_to: Destination::Place(place),
+                        is_direct: true,
+                        ..unknown
+                    },
+                );
+            }
+            Statement::Return(operand) => self.send_one(
+                source,
+                operand,
+                Flow {
+                    goes_to: Destination::Result,
+                    ..unknown
+                },
+            ),
+            Statement::Switch(place, ..) if source.site_name(point) != "?" => {
+                self.send(source, function.places().root(place), unknown)
+            }
+            Statement::Await(it, _) => {
+                self.set(source, point, it.destination);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_operator(&mut self, source: &Reader<'_>, point: Point, own: &[Variable])
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires point { HasPoint (body_in source.now) point }
+        ensures { AreFlows (body_in source.now) self.new.flows }
+    {
+        let function = source.function();
+        let Some(variable) = result_of(function, point) else {
+            return;
+        };
+        let flow = self.set(source, last_point(function, point), variable);
+        if flow.set_at.is_some() {
+            let set_at = Some(point);
+            self.put(source, variable, Flow { set_at, ..flow });
+        }
+
+        let passed = Flow {
+            passed_at: Some(point),
+            is_direct: false,
+            ..flow
+        };
+        let uses = uses_of(function, point, own);
+        self.send_all(source, uses.as_slice(), passed);
+    }
+
+    fn visit_value(&mut self, source: &Reader<'_>, value: Rvalue, flow: Flow)
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires value { RvalueIn (body_in source.now) value }
+        requires flow { HasFlow (body_in source.now) flow }
+        ensures { AreFlows (body_in source.now) self.new.flows }
+    {
+        let indirect = Flow {
+            is_direct: false,
+            ..flow
+        };
+        match (value, place_in(value), first_operand(value)) {
+            (Rvalue::Binary(_, left, right), _, _) => {
+                self.send_all(source, &[left, right], indirect)
+            }
+            (Rvalue::Construct(_, fields), _, _) => {
+                self.send_all(source, source.function().operands(fields), indirect)
+            }
+            (Rvalue::Operand(operand) | Rvalue::ToSlice(operand, _), _, _) => {
+                self.send_one(source, operand, flow)
+            }
+            (_, Some(place), _) => self.send(source, source.function().places().root(place), flow),
+            (_, _, Some(operand)) => self.send_one(source, operand, indirect),
+            _ => {}
+        }
+    }
+
+    fn set(&mut self, source: &Reader<'_>, point: Point, variable: Variable) -> Flow
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires point { HasPoint (body_in source.now) point }
+        requires variable { HasVariable (body_in source.now) variable }
+        ensures fits { AreFlows (body_in source.now) self.new.flows }
+        ensures flow { HasFlow (body_in source.now) result }
+    {
+        let mut flow = self.flow(source, variable);
+        if source.name_of(variable).is_empty() {
+            flow.set_at = Some(point);
+            if !source.site_name(point).is_empty() && !flow.is_direct {
+                flow = Flow {
+                    goes_to: Destination::Site(point),
+                    is_direct: true,
+                    ..flow
+                };
+            }
+            self.put(source, variable, flow);
+        }
+        flow
+    }
+
+    fn put(&mut self, _source: &Reader<'_>, variable: Variable, flow: Flow)
+        requires fits { AreFlows (body_in _source.now) self.old.flows }
+        requires variable { HasVariable (body_in _source.now) variable }
+        requires flow { HasFlow (body_in _source.now) flow }
+        ensures { AreFlows (body_in _source.now) self.new.flows }
+    {
+        *self.flows.at_mut(Id::new(variable.index())) = flow;
+    }
+
+    fn send_all(&mut self, source: &Reader<'_>, operands: &[Operand], flow: Flow)
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires operands { All (OperandIn (body_in source.now)) operands.now }
+        requires flow { HasFlow (body_in source.now) flow }
+        ensures { AreFlows (body_in source.now) self.new.flows }
+    {
+        for operand in operands {
+            self.send_one(source, *operand, flow);
+        }
+    }
+
+    fn send_one(&mut self, source: &Reader<'_>, operand: Operand, flow: Flow)
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires operand { OperandIn (body_in source.now) operand }
+        requires flow { HasFlow (body_in source.now) flow }
+        ensures { AreFlows (body_in source.now) self.new.flows }
+    {
+        if let Operand::Copy(variable) | Operand::Move(variable) = operand {
+            self.send(source, variable, flow);
+        }
+    }
+
+    fn send(&mut self, source: &Reader<'_>, variable: Variable, flow: Flow)
+        requires fits { AreFlows (body_in source.now) self.old.flows }
+        requires variable { HasVariable (body_in source.now) variable }
+        requires flow { HasFlow (body_in source.now) flow }
+        ensures { AreFlows (body_in source.now) self.new.flows }
+    {
+        if source.name_of(variable).is_empty() {
+            let sent = Flow {
+                set_at: None,
+                ..flow
+            };
+            self.put(source, variable, sent);
+        }
+    }
+}
+
+pub(crate) fn or<'a>(name: &'a str, otherwise: &'a str) -> &'a str {
+    if name.is_empty() { otherwise } else { name }
+}
+
+fn written_name<'a>(source: &Reader<'a>, place: Place) -> &'a str
+    requires { HasPlace (body_in source.now) place }
+{
+    let mut rest = place;
+    while let Some((parent, step)) = source.function().places().split(rest) {
+        let field = match step {
+            body::Step::Field(index) => source.field_name(parent, 0, index),
+            body::Step::Payload { variant, index } => source.field_name(parent, variant, index),
+            _ => None,
+        };
+        if let Some(name) = field {
+            return name;
+        }
+        rest = parent;
+    }
+    source.name_of(source.function().places().root(place))
+}

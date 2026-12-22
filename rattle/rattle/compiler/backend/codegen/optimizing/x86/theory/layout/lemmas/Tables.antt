@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A jump table: the row is read from the code, and the jump lands on the label that the row names.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Reg, Scale, Width
+from Rattle.wide_run.specs.Processor use sp
+from Rattle.wide_run.specs.Run use Mem as Memory
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.Exec use exec_op, meaning as row
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use Flags, alu_flags
+from Rattle.x64.types use AluOp, Mem-Type as Mem, Op-Type as Op, Rm
+from Rattle.x64_layout_theory.specs.Agrees use Agrees, Continues, Layout
+from Rattle.x64_layout_theory.specs.Lemmas.Writing use update_same_at
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is
+from Rattle.x64_theory.specs.Lemmas.Unary use extend_is
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, load_bytes, update
+from RattleLemmas.Processor use at, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update-lt, update_other
+from RattleLemmas.Proofs.Tests use le_of_Passes-not-ltb, lt_of_Passes-ltb
+from RattleLemmas.Proofs.Words use sign_extend_fits_register
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use displace, low_part, sign_extend
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- a row is the distance between the table and a label, in 32 bits: its sign extended, added to the table, it gives the label
+pub row_back : (l t : ℕ)
+    → l < 2 ^ 64
+    → t < 2 ^ 64
+    → l < t + 2 ^ 31
+    → t < l + 2 ^ 31
+    → (sign_extend w32 w64 (low_part w32 ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32)) + t) % 2 ^ 64 ≡ l
+row_back l t a b c d = by (ltb ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32 % 2 ^ 32) (2 ^ 31)) refl
+  where
+    by : (s : Bool)
+        → ltb ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32 % 2 ^ 32) (2 ^ 31) ≡ s
+        → (sign_extend w32 w64 (low_part w32 ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32)) + t) % 2 ^ 64 ≡ l
+    by true e =
+        rw e (
+          omega (lt_of_Passes-ltb ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32 % 2 ^ 32) (2 ^ 31) (rw e tt)))
+    by false e = rw e (
+        omega
+          (le_of_Passes-not-ltb ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32 % 2 ^ 32) (2 ^ 31) (rw e tt)))
+
+-- a list that has an element at k has one at each place before it
+pub before : {A : Type 0} (ls : List A) (k j : ℕ) (b : A)
+    → get_elem? ls k ≡ some b
+    → j < k
+    → (c : A) × (get_elem? ls j ≡ some c)
+before [] k j b e l = absurd (none-ne-some b e)
+before (x ∷ ls) zero j b e l = absurd omega
+before (x ∷ ls) (suc k) zero b e l = (x, refl)
+before (x ∷ ls) (suc k) (suc j) b e l = before ls k j b e omega
+
+pub update_twice : (f : ℕ → ℕ) (r a b q : ℕ) → update (update f r a) r b q ≡ update f r b q
+unfolding update
+update_twice f r a b q = by (eqb q r)
+  where
+    by : (t : Bool) → cond t b (cond t a (f q)) ≡ cond t b (f q)
+    by true = refl
+    by false = refl
+
+-- the row that leads from the table t to the label l, its sign extended
+abbrev pub wide : ℕ → ℕ → ℕ
+wide l t = sign_extend w32 w64 (low_part w32 ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32))
+
+-- the state after the dispatch
+abbrev pub landed : Core → Reg → Reg → ℕ → ℕ → Core
+landed c base target l t =
+    set_gpr
+      (set_flags (set_gpr (set_gpr c base.n t) target.n (wide l t))
+        (alu_flags AluOp.Add 0 w64 (wide l t) t))
+      target.n ((wide l t + t) % 2 ^ 64)
+
+pub wide-lt : (l t : ℕ) → wide l t < 2 ^ 64
+wide-lt l t =
+    sign_extend_fits_register w32 w64 (low_part w32 ((l + 2 ^ 32 * 2 ^ 32 - t) % 2 ^ 32)) omega
+      omega
+
+pub row_read : (c : Core) (target base index : Reg) (a v : ℕ)
+    → displace (c.gpr base.n + c.gpr index.n * 4) (pos 0) ≡ a
+    → allowed can_read c.perm 4 a ≡ true
+    → load_bytes c.mem 4 a ≡ v
+    → exec_op (Op.Movsxd target (Rm.Mem (Mem.Indexed base index Scale.X4 (pos 0)))) c
+      ≡ some (set_gpr c target.n (sign_extend w32 w64 (low_part w32 v)))
+unfolding perform row
+row_read c target base index a v at can value =
+    rw (at, can, value, extend_is w32 w64 (low_part w32 v) omega omega)
+
+pub add_row : (c : Core) (target base : Reg)
+    → exec_op (Op.Alu AluOp.Add Width.W64 target (Rm.Reg base)) c
+      ≡ some (
+          set_gpr
+            (set_flags c (alu_flags AluOp.Add 0 w64 (c.gpr target.n) (c.gpr base.n)))
+            target.n
+            ((c.gpr target.n + c.gpr base.n) % 2 ^ 64))
+unfolding perform row
+add_row c target base = rw (add_is w64 (c.gpr target.n) (c.gpr base.n))
+
+-- the registers after a dispatch
+abbrev pub dispatched : Regs → ℕ → ℕ → ℕ → ℕ → Flags → Regs
+dispatched ρ b t x y f = record {
+  gpr = update (update ρ.gpr b x) t y;
+  vec = ρ.vec;
+  high = ρ.high;
+  mask = ρ.mask;
+  flags = f;
+  ins = ρ.ins;
+  outs = ρ.outs;
+}
+
+pub keeps_agreeing :
+    {F : Layout} {ρ : Regs} {m : Memory} {c : Core} (g : Agrees F ρ m c) (b t x w y : ℕ) (f : Flags)
+    → b < 32
+    → ¬ (b ≡ 4)
+    → t < 32
+    → ¬ (t ≡ 4)
+    → x < 2 ^ 64
+    → w < 2 ^ 64
+    → y < 2 ^ 64
+    → Continues F
+        (dispatched ρ b t x y f)
+        m c
+        (set_gpr (set_flags (set_gpr (set_gpr c b x) t w) f) t y)
+keeps_agreeing {F} {ρ} {m} {c} g b t x w y f hb ob ht ot fx fw fy =
+    let at : (r : ℕ)
+        → update (update (update c.gpr b x) t w) t y r ≡ update (update c.gpr b x) t y r =
+      update_twice (update c.gpr b x) t w y in
+    let same : update (update (update c.gpr b x) t w) t y 4 ≡ sp c =
+      at 4
+      ∙ update_other (update c.gpr b x) t y 4 (λ e. ot (sym e))
+      ∙ update_other c.gpr b x 4 λ e. ob (sym e) in
+    let other : (k : ℕ) → update (update ρ.gpr b x) t y (32 + k) ≡ ρ.gpr (32 + k) = λ k.
+      update_other (update ρ.gpr b x) t y (32 + k) (λ e. omega)
+      ∙ update_other ρ.gpr b x (32 + k) λ e. omega in
+    record {
+      agrees = record {
+        fits =
+            (update-lt _ t y (2 ^ 64)
+                (update-lt _ t w (2 ^ 64) (update-lt c.gpr b x (2 ^ 64) g.fits.0 fx) fw) fy,
+              g.fits.1, g.fits.2);
+        gprs =
+            λ r h. at r ∙ update_same_at _ _ t y r (update_same_at c.gpr ρ.gpr b x r (g.gprs r h));
+        xmms = g.xmms;
+        highs = g.highs;
+        flags = refl;
+        masks = g.masks;
+        cells = λ k l. other k ∙ rw same (g.cells k l);
+        vectors = λ k l. rw same (g.vectors k l);
+        uppers = λ k l. rw same (g.uppers k l);
+        ins = λ k l. rw same (g.ins k l);
+        outs = λ k l. rw same (g.outs k l);
+        usable = g.usable;
+        held = g.held;
+        rom = g.rom;
+        frame = λ v u a. g.frame v (rw same at u) (rw same at a);
+        hidden = λ v u a. g.hidden v (rw same at u) (rw same at a);
+        high = rw same g.high;
+      };
+      rsp = same;
+      outside = λ v u o. refl;
+      back = λ k l. refl;
+    }

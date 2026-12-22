@@ -1,0 +1,248 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a place of Low reads, and what the processor reads at the place that stands for it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wide_low.specs.Meaning use core
+from Rattle.wide_run.specs.Lemmas.Lending use perm_reads, reads_ok
+from Rattle.wide_run.specs.Processor use sp
+from Rattle.wide_run.specs.Run use Mem as Memory, perm_of
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.Exec use Src
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.types use Mem-Type as Mem
+from Rattle.x64_layout_theory.specs.Agrees use Agrees, Apart, Layout, Wider
+from Rattle.x64_layout_theory.specs.Laid use rsp_reg
+from Rattle.x64_layout_theory.specs.Lemmas.Agreeing use cell_ends, gpr-lt, span_big, xmm_lt
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use
+    FitsSource, SourcesFit, address_of, counted, gpr, literal, mask, mem, read, read_all, spread,
+    vec, whole
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Proofs.Instructions.Ranges use SourcesFitFrom-suc
+from RattleLemmas.Proofs.Memory use allowed_at, allowed_of_each, load_bytes-lt, load_bytes_alike
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleLemmas.Words use displace
+from native.List use get_or, length
+from native.Nat use
+    add-mul-mod_self_left, mod-add-div, mod-eq_of_lt, mod-lt, mul_assoc, mul_comm, pow-suc
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- the low n bytes of what j bytes spell
+pub load_low : (m : ℕ → ℕ)
+    → ((x : ℕ) → m x < 256)
+    → (n j a : ℕ) → n ≤ j
+    → load_bytes m n a ≡ load_bytes m j a % 256 ^ n
+unfolding load_bytes
+load_low m small zero j a h = omega
+load_low m small (suc n) zero a h = absurd omega
+load_low m small (suc n) (suc j) a h =
+    let long = load_bytes m j (suc a) in
+    let B = 256 ^ n in
+    let r = long % B in
+    let q = long / B in
+    let e₁ : r + B * q ≡ long = mod-add-div long B in
+    let top : 256 ^ suc n ≡ 256 * B = pow-suc 256 n ∙ mul_comm B 256 in
+    let shape : m a + 256 * long ≡ m a + 256 * r + 256 * B * q = rw (mul_assoc 256 B q) omega in
+    let below : r < B = mod-lt long (pow_pos' n) in
+    let ih : load_bytes m n (suc a) ≡ r = load_low m small n j (suc a) omega in
+    let less : m a + 256 * r < 256 * B = omega (small a) in
+    rw (ih, top, shape, add-mul-mod_self_left (m a + 256 * r) (256 * B) q, mod-eq_of_lt less)
+  where
+    pow_pos' : (k : ℕ) → 0 < 256 ^ k
+    pow_pos' zero = omega
+    pow_pos' (suc k) = rw (pow-suc 256 k) (omega (pow_pos' k))
+
+-- what a vector register holds, where the bits that the function uses agree
+pub wide_same : (a a' h h' : ℕ)
+    → a ≡ a'
+    → h % 2 ^ 128 ≡ h' % 2 ^ 128
+    → (a + 2 ^ 128 * h) % 256 ^ 32 ≡ (a' + 2 ^ 128 * h') % 256 ^ 32
+wide_same a a' h h' e f = omega
+
+-- the registers of an address are the processor's
+abbrev pub RealMem : Mem → Type 0
+RealMem (Mem.Base b d) = b.n < 32
+RealMem (Mem.Indexed b i k d) = (b.n < 32) × (i.n < 32)
+RealMem (Mem.Scaled i k d) = i.n < 32
+
+pub same_address : (g g' : ℕ → ℕ) (a : Mem)
+    → RealMem a
+    → ((r : ℕ) → r < 32 → g r ≡ g' r)
+    → address g a ≡ address g' a
+same_address g g' (Mem.Base b d) h e = rw (e b.n h)
+same_address g g' (Mem.Indexed b i k d) h e = rw (e b.n h.0, e i.n h.1)
+same_address g g' (Mem.Scaled i k d) h e = rw (e i.n h)
+
+pub bound : {A B : Type 0} (o : Option A) (f : A → Option B) (b : B)
+    → o >>= f ≡ some b
+    → (a : A) × (o ≡ some a) × (f a ≡ some b)
+bound none f b e = absurd (none-ne-some b e)
+bound (some a) f b e = (a, refl, e)
+
+address-lt : (g : ℕ → ℕ) (a : Mem) → address g a < 2 ^ 64
+address-lt g (Mem.Base b d) = omega
+address-lt g (Mem.Indexed b i k d) = omega
+address-lt g (Mem.Scaled i k d) = omega
+
+-- The place p of Low is read on the processor at p': the same, or a cell at a width that fits it.
+pub data ReadAs (F : Layout) : Src → Src → Type 0 where
+  reg : {r : ℕ} → r < 32 → ReadAs F (gpr r) (gpr r)
+  vreg : {x : ℕ} → x < 32 → ReadAs F (vec x) (vec x)
+  bytes : {a : Mem} {n : ℕ} → RealMem a → ReadAs F (mem a n) (mem a n)
+  place : {a : Mem} → RealMem a → ReadAs F (address_of a) (address_of a)
+  cell : {k n : ℕ} {z : ℤ}
+      → k < F.ncells
+      → n ≤ 8
+      → of_ℤ w64 z ≡ F.cells + 8 * k
+      → ReadAs F (gpr (32 + k)) (mem (Mem.Base rsp_reg z) n)
+  vector : {k n : ℕ} {z : ℤ}
+      → k < F.nvectors
+      → n ≤ 16
+      → of_ℤ w64 z ≡ F.vectors + F.span * k
+      → ReadAs F (vec (32 + k)) (mem (Mem.Base rsp_reg z) n)
+  wreg : {x : ℕ} → x < 32 → Wider F → ReadAs F (whole x 32) (whole x 32)
+
+pub data ReadsAs (F : Layout) : List Src → List Src → Type 0 where
+  none_left : ReadsAs F [] []
+  one_more : {p p' : Src} {ps ps' : List Src}
+      → ReadAs F p p'
+      → ReadsAs F ps ps'
+      → ReadsAs F (p ∷ ps) (p' ∷ ps')
+
+-- what the processor reads of a number that Low reads
+abbrev pub cut : Src → ℕ → ℕ
+cut (gpr r) v = v
+cut (vec x) v = v
+cut (mem a n) v = v % 256 ^ n
+cut (counted a r) v = v
+cut (address_of a) v = v
+cut (literal n) v = v
+cut (mask k) v = v
+cut (whole x n) v = v
+cut (spread s) v = v
+
+-- numbers from the kth on, each cut to its place
+abbrev pub cuts : ℕ → List Src → List ℕ → List ℕ
+cuts k [] vs = []
+cuts k (p ∷ ps) vs = cut p (get_or vs k 0) ∷ cuts (suc k) ps vs
+
+pub cuts_shift :
+    (k : ℕ) (ps : List Src) (v : ℕ) (vs : List ℕ) → cuts (suc k) ps (v ∷ vs) ≡ cuts k ps vs
+cuts_shift k [] v vs = refl
+cuts_shift k (p ∷ ps) v vs = ap (λ l. cut p (get_or vs k 0) ∷ l) (cuts_shift (suc k) ps v vs)
+
+-- the processor c reads at ps' what Low read at ps, each number cut to its place
+pub record ReadAll (c : Core) (ps ps' : List Src) (vs : List ℕ) : Type 0 where
+  pub seen : read_all c ps' ≡ some (cuts 0 ps' vs)
+  pub fits : SourcesFit ps vs
+  pub count : length vs ≡ length ps
+
+mod _ {F : Layout} {ρ : Regs} {m : Memory} {c : Core} (apart : Apart F) (g : Agrees F ρ m c) where
+  low_load : (n x v : ℕ)
+      → only_if (allowed can_read (perm_of m) n x) (load_bytes m.at n x) ≡ some v
+      → (only_if (allowed can_read c.perm n x) (load_bytes c.mem n x) ≡ some v) × (v < 256 ^ n)
+  low_load n x v e = by (allowed can_read (perm_of m) n x) refl
+    where
+      by : (b : Bool)
+          → allowed can_read (perm_of m) n x ≡ b
+          → (only_if (allowed can_read c.perm n x) (load_bytes c.mem n x) ≡ some v) × (v < 256 ^ n)
+      by false u = absurd (none-ne-some v (rw u at e))
+      by true u =
+          let each : (k : ℕ) → k < n → Passes (can_read (perm_of m (x + k))) =
+            λ k l. allowed_at can_read (perm_of m) n x (rw u tt) k l in
+          let same : load_bytes m.at n x ≡ load_bytes c.mem n x =
+            load_bytes_alike m.at c.mem n x x
+              λ k l. sym (g.usable (x + k) (reads_ok m (x + k) (each k l))) in
+          let found : load_bytes c.mem n x ≡ v = sym same ∙ some-injective _ v (rw u at e) in
+          (rw
+              (true_of_Passes (allowed can_read c.perm n x) (
+                  allowed_of_each can_read c.perm n x
+                    λ k l. perm_reads m c g.held (x + k) g.rom (each k l)),
+                found)
+              refl,
+            rw (← found) (load_bytes-lt c.mem g.fits.2 n x))
+
+  pub frame_load : (n off a : ℕ) (z : ℤ)
+      → of_ℤ w64 z ≡ off
+      → a ≡ sp c + off
+      → off + n ≤ F.top + 8 + 8 * F.incoming
+      → (off + n ≤ 8 * F.outgoing) ⊎ (8 * F.outgoing + F.area ≤ off)
+      → only_if
+          (allowed can_read c.perm n (displace (sp c) z))
+          (load_bytes c.mem n (displace (sp c) z))
+        ≡ some (load_bytes c.mem n a)
+  frame_load n off a z e s h area =
+      let at : displace (sp c) z ≡ a = rw e (omega g.high) in
+      rw (at,
+        true_of_Passes (allowed can_read c.perm n a) (
+          allowed_of_each can_read c.perm n a λ k l.
+            rw
+              (g.frame (a + k) (omega, omega g.high)
+                λ b. elim area [ inl u ↦ omega b.0 | inr u ↦ omega b.1 ])
+              tt))
+
+  pub read_as : {p p' : Src} {v : ℕ}
+      → ReadAs F p p'
+      → read (core ρ m) p ≡ some v
+      → (read c p' ≡ some (cut p' v)) × FitsSource p v
+  read_as {v = v} (reg {r} h) e =
+      rw (← some-injective _ v e) (ap some (g.gprs r h), gpr-lt g r omega)
+  read_as {v = v} (vreg {x} h) e =
+      rw (← some-injective _ v e) (ap some (g.xmms x h), xmm_lt g x omega)
+  read_as {v = v} (bytes {a} {n} h) e =
+      let same = same_address ρ.gpr c.gpr a h λ r l. sym (g.gprs r l) in
+      let found = low_load n _ v e in (rw (← same, found.0, mod-eq_of_lt found.1) refl, found.1)
+  read_as {v = v} (place {a} h) e =
+      rw (← some-injective _ v e)
+        (ap some (sym (same_address ρ.gpr c.gpr a h λ r l. sym (g.gprs r l))), address-lt ρ.gpr a)
+  read_as {v = v} (cell {k} {n} {z} l w o) e =
+      rw (← some-injective _ v e)
+        (frame_load n (F.cells + 8 * k) (sp c + F.cells + 8 * k) z o omega (omega apart.cells)
+              (inr (omega apart))
+            ∙ ap some (load_low c.mem g.fits.2 n 8 _ w ∙ rw (← g.cells k l) refl),
+          gpr-lt g (32 + k) omega)
+  read_as {v = v} (vector {k} {n} {z} l w o) e =
+      let ends = cell_ends apart k F.nvectors l in
+      let big = span_big apart in
+      rw (← some-injective _ v e)
+        (frame_load n (F.vectors + F.span * k) (sp c + F.vectors + F.span * k) z o omega
+              (omega (apart.vectors, apart.cells)) (inr (omega apart))
+            ∙ ap some (load_low c.mem g.fits.2 n 16 _ w ∙ rw (← g.vectors k l) refl),
+          xmm_lt g (32 + k) omega)
+  read_as {v = v} (wreg {x} h s) e =
+      let up : c.high x % 2 ^ 128 ≡ ρ.high x % 2 ^ 128 = rw s at (g.highs x h) in
+      rw (← some-injective _ v e)
+        (ap some (wide_same (c.vec x) (ρ.vec x) (c.high x) (ρ.high x) (g.xmms x h) up), omega)
+
+  pub reads_as : {ps ps' : List Src} {vs : List ℕ}
+      → ReadsAs F ps ps'
+      → read_all (core ρ m) ps ≡ some vs
+      → ReadAll c ps ps' vs
+  reads_as {vs = vs} none_left e =
+      rw (← some-injective _ vs e) record { seen = refl; fits = tt; count = refl }
+  reads_as {vs = vs} (one_more {p} {p'} {ps} {ps'} h t) e =
+      by (read (core ρ m) p) refl (read_all (core ρ m) ps) refl λ ws. reads_as t
+    where
+      by : (o : Option ℕ)
+          → read (core ρ m) p ≡ o
+          → (o' : Option (List ℕ)) → read_all (core ρ m) ps ≡ o'
+          → ((ws : List ℕ) → read_all (core ρ m) ps ≡ some ws → ReadAll c ps ps' ws)
+          → ReadAll c (p ∷ ps) (p' ∷ ps') vs
+      by none u o' u' ih = absurd (none-ne-some vs (rw u at e))
+      by (some v) u none u' ih = absurd (none-ne-some vs (rw (u, u') at e))
+      by (some v) u (some ws) u' ih =
+          let now = read_as h u in
+          let rest = ih ws u' in
+          rw (← some-injective _ vs (rw (u, u') at e)) record {
+            seen = rw (now.0, rest.seen, cuts_shift 0 ps' v ws) refl;
+            fits = (now.1, (SourcesFitFrom-suc 0 ps v ws).1 rest.fits);
+            count = ap suc rest.count;
+          }

@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A state machine, from what its parts ensure.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+use Rattle.body.specs.Coroutines as plan
+from Rattle.body.specs.Coroutines use StateMachine, awaits
+from Rattle.body.specs.Erasure use erase_table
+from Rattle.body.specs.Lemmas.Bodies use awaits_in_order
+from Rattle.body.specs.Lemmas.Built use built_parts
+from Rattle.body.specs.Lemmas.Plans use awaits_in-append
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use in_order, plain, single, ◌+++◌
+from Rattle.body.specs.Meaning use body_at, variables_of
+from Rattle.body.specs.Storage use Stored, after, awaits_in, is_planned, within
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Syntax use statements
+from Rattle.body.specs.Types use Term
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.types use handle-Body as Body, handle-Variable as Variable
+from Rattle.lower.specs.Internal.Framing use field_types, poll_body, typed_coroutine
+from Rattle.lower.specs.Internal.Scene use Covers, Scene, lang, number, seen, tables
+from Rattle.lower.specs.Known use Known
+from Rattle.lower.specs.Lemmas.Erasing.Order use visits_see
+from Rattle.lower.specs.Lemmas.Lists use bind_assoc
+from Rattle.lower.specs.Lowers use coroutine_lowering_with
+from Rattle.lower.specs.Order use bounds_among, coroutine_uses, function_uses, values_use
+from RattleDenotation.Coroutine use resumed
+from RattleLanguage.Options use bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Proofs.Quantifiers use
+    All-Contains, Contains-append_left, Contains-append_right, Contains-get_or
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleLemmas.Quantifiers use Contains
+from RattleLemmas.Tests use IsTrue
+from RattleLists.Ends use is_empty
+from native.Bool use eqb
+from native.List use
+    drop, get_or, length, length-drop, length-map, take, take-append-drop, take_of_length-le
+from std.Bool use cond, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Stored) (body : Body) where
+  none_waits_after : (count : ℕ) (fields : List Variable)
+      → IsTrue (is_planned it body count fields)
+      → IsTrue (eqb (length (awaits_in (within it.nodes (after it body)))) 0)
+  unfolding is_planned
+  none_waits_after _ _ planned = grind_qf
+
+  split_at_end :
+      body.field-0.start ≡ 0
+      → within it.nodes body.field-0 ++ within it.nodes (after it body) ≡ it.nodes
+  split_at_end starts =
+      let count : body.field-0.end - 0 ≡ body.field-0.end = omega in
+      let end = body.field-0.end in
+      ap₂ ◌++◌
+        (ap (λ start. take (end - start) (drop start it.nodes)) starts
+          ∙ ap (λ n. take n it.nodes) count)
+        (take_of_length-le (drop end it.nodes) {i = length it.nodes - end}
+          (omega (length-drop end it.nodes)))
+      ∙ take-append-drop end it.nodes
+
+bind_fails : {A B : Type 0} (first : Option A) (next : A → Option B)
+    → ((a : A) → next a ≡ none)
+    → bind first next ≡ none
+bind_fails none _ _ = refl
+bind_fails (some a) _ fails = fails a
+
+pub lacks_body : (it : Option Mir.Function) → bind it (λ its. some its.body) ≡ none → it ≡ none
+lacks_body none _ = refl
+lacks_body (some _) lacks = absurd cc
+
+mod _ (s : Scene) (c : Syntax.Coroutine) where
+  abbrev polls_by : Mir.Body → Mir.Function
+  polls_by body = resumed (record {
+    function = record {
+      generics = erase_table (lang s) c.function.table;
+      parameters = [ Mir.non_null, Mir.non_null ];
+      result = plan.mir_ty (lang s) c c.poll;
+      variables = plan.locals (lang s) c ++ [ plan.mir_ty (lang s) c c.poll ];
+      body = body;
+    };
+    tag = plan.frame_field (lang s) c 0;
+    tag_local = plan.tag (lang s) c;
+    label_count = plan.finished (lang s) c;
+  })
+
+  poll_is : plan.poll (lang s) c ≡ bind (poll_body s c) λ body. some (polls_by body)
+  poll_is = sym (
+      bind_assoc
+        (in_order [ plan.restore_all (lang s) c (plan.parameters (lang s) c),
+          Lower.lower_body (lang s) c.function (plan.convention (lang s) c) c.function.body ])
+        (λ body. some (single (Mir.label 0) +++ body)) λ body. some (polls_by body))
+
+  -- The generics of the frame and of `create`, with a term for each field's type.
+  abbrev pub frame_generics : (written : List Mir.Ty) → Mir.Generics
+  frame_generics written =
+      let own = erase_table (lang s) c.function.table in
+      record own { terms = own.terms ++ map Mir.type_term written }
+
+  abbrev pub frame_types : (written : List Mir.Ty) → List Mir.Ty
+  frame_types written =
+      let own = erase_table (lang s) c.function.table in
+      plan.as_terms (lang s) c (own.parameter_count + length own.terms) written
+
+  abbrev pub creates : (written : List Mir.Ty) → Mir.Function
+  creates written = plan.create (lang s) c (frame_generics written) (frame_types written)
+
+  abbrev machine_of : (written : List Mir.Ty) (poll drop : Mir.Function) → StateMachine
+  machine_of written poll drop = record {
+    frame = record {
+      generics = frame_generics written;
+      variants = [ plan.u32 ∷ frame_types written ];
+      hides_niche = true;
+      repr = Mir.default_repr;
+    };
+    create = creates written;
+    poll = poll;
+    finish = plan.finish (lang s) c;
+    drop = cond c.is_linear none (some drop);
+  }
+
+  abbrev assembled : Option (List Mir.Ty) → (poll drop : Option Mir.Function) → Option StateMachine
+  assembled fields poll drop = bind fields λ written.
+      bind poll λ polling. bind drop λ dropping. some (machine_of written polling dropping)
+
+  machine_is :
+      plan.lower_coroutine (lang s) c
+      ≡ assembled (field_types s c) (plan.poll (lang s) c) (plan.drop (lang s) c)
+  machine_is = sym (
+      bind_assoc (traverse (plan.field_type (lang s) c) (plan.unshared (lang s) c))
+        (λ own. some (own ++ map (λ it. Mir.maybe_uninit (plan.mir_ty (lang s) c it.0)) c.shared))
+        λ written. assembled (some written) (plan.poll (lang s) c) (plan.drop (lang s) c))
+
+  all_parts :
+      (fields : Option (List Mir.Ty)) (poll drop : Option Mir.Function) (written : List Mir.Ty)
+      (polling dropping : Mir.Function)
+      → fields ≡ some written
+      → poll ≡ some polling
+      → drop ≡ some dropping
+      → assembled fields poll drop ≡ some (machine_of written polling dropping)
+  all_parts _ _ _ _ _ _ has_fields polls drops = rw (has_fields, polls, drops)
+
+  lacks_part : (fields : Option (List Mir.Ty)) (poll drop : Option Mir.Function)
+      → (poll ≡ none) ⊎ (drop ≡ none)
+      → assembled fields poll drop ≡ none
+  lacks_part fields _ _ (inl no_poll) = rw no_poll (bind_fails fields _ λ _. refl)
+  lacks_part fields poll _ (inr no_drop) =
+      rw no_drop (bind_fails fields _ λ _. bind_fails poll _ λ _. refl)
+
+mod _ (known : Known) (c : Coroutine) (spare : List Term) where
+  abbrev pub scene : Scene
+  scene = record {
+    known = known;
+    function = c.function;
+    uses = coroutine_uses known c;
+    spare = spare;
+    convention = plain;
+  }
+
+  pub covers_its_uses : Covers scene
+  covers_its_uses index default inside =
+      let f = c.function in
+      let bounds = bounds_among known f.table f.generics.parameters in
+      All-Contains (Contains (seen scene)) (coroutine_uses known c)
+        (get_or (function_uses f) index default)
+        (visits_see known f.generics f.table (coroutine_uses known c) [])
+        (Contains-append_left (bounds ++ function_uses f)
+          (c.frame ∷ c.poll ∷ values_use f.table (map (λ slot. slot.0) c.shared)) _
+          (Contains-append_right bounds (function_uses f) _
+            (Contains-get_or (function_uses f) index default inside)))
+
+  pub awaits_are_listed :
+      awaits (statements (typed_coroutine scene c).function.body)
+      ≡ map
+          (λ its. (variables_of (number scene) (tables scene) its.0.kept,
+            body_at (number scene) (tables scene) its.1.field-0))
+          c.awaits
+  awaits_are_listed =
+      let it = tables scene in
+      let body = c.function.body in
+      let built = built_parts it body c.function.is_built in
+      let none_after : awaits_in (within it.nodes (after it body)) ≡ [] =
+        is_empty _ (eq_of_eqb _ 0 (none_waits_after it body _ _ c.is_planned)) in
+      let all_inside : awaits_in (within it.nodes body.field-0) ≡ c.awaits =
+        sym (ap (awaits_in (within it.nodes body.field-0) ++◌) none_after ∙ append-nil _)
+        ∙ sym (awaits_in-append (within it.nodes body.field-0) (within it.nodes (after it body)))
+        ∙ ap awaits_in (split_at_end it body (eq_of_eqb _ 0 built.starts))
+        ∙ sym c.lists_awaits in
+      awaits_in_order (number scene) it body c.function.is_built body.field-0 built.whole
+      ∙ ap (map _) all_inside
+
+  pub counts_awaits : plan.finished (lang scene) (typed_coroutine scene c) ≡ length c.awaits + 1
+  counts_awaits = ap (◌+ 1) (ap length awaits_are_listed ∙ length-map c.awaits _)
+
+  pub poll_from_body : (body : Mir.Body)
+      → let its = lang scene in
+        let typed_c = typed_coroutine scene c in
+        poll_body scene typed_c ≡ some body
+        → plan.poll its typed_c
+          ≡ some (resumed (record {
+            function = record {
+              generics = erase_table its typed_c.function.table;
+              parameters = [ Mir.non_null, Mir.non_null ];
+              result = plan.mir_ty its typed_c typed_c.poll;
+              variables = plan.locals its typed_c ++ [ plan.mir_ty its typed_c typed_c.poll ];
+              body = body;
+            };
+            tag = plan.frame_field its typed_c 0;
+            tag_local = plan.tag its typed_c;
+            label_count = plan.finished its typed_c;
+          }))
+  poll_from_body _ found =
+      poll_is scene (typed_coroutine scene c)
+      ∙ ap (λ it. bind it λ body. some (polls_by scene (typed_coroutine scene c) body)) found
+
+  pub machine_from_parts : (written : List Mir.Ty) (poll drop : Mir.Function)
+      → let its = lang scene in
+        let typed_c = typed_coroutine scene c in
+        let own = erase_table its typed_c.function.table in
+        let generics = record own { terms = own.terms ++ map Mir.type_term written } in
+        let types = plan.as_terms its typed_c (own.parameter_count + length own.terms) written in
+        field_types scene typed_c ≡ some written
+        → plan.poll its typed_c ≡ some poll
+        → plan.drop its typed_c ≡ some drop
+        → coroutine_lowering_with known c spare
+          ≡ some (record {
+            frame = record {
+              generics = generics;
+              variants = [ plan.u32 ∷ types ];
+              hides_niche = true;
+              repr = Mir.default_repr;
+            };
+            create = plan.create its typed_c generics types;
+            poll = poll;
+            finish = plan.finish its typed_c;
+            drop = cond c.is_linear none (some drop);
+          })
+  unfolding coroutine_lowering_with
+  machine_from_parts written poll drop has_fields polls drops =
+      let typed_c = typed_coroutine scene c in
+      machine_is scene typed_c
+      ∙ all_parts scene typed_c _ _ _ written poll drop has_fields polls drops
+
+  pub refused_with_part :
+      let its = lang scene in
+      let typed_c = typed_coroutine scene c in
+      (poll_body scene typed_c ≡ none) ⊎ (plan.drop its typed_c ≡ none)
+      → coroutine_lowering_with known c spare ≡ none
+  unfolding coroutine_lowering_with
+  refused_with_part lacks =
+      let typed_c = typed_coroutine scene c in
+      machine_is scene typed_c
+      ∙ lacks_part scene typed_c _ _ _ (elim lacks [
+        | inl no_body ↦ inl (
+            poll_is scene typed_c
+            ∙ ap (λ it. bind it λ body. some (polls_by scene typed_c body)) no_body)
+        | inr other ↦ inr other
+      ])

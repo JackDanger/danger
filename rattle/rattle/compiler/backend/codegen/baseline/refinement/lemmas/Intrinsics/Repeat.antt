@@ -1,0 +1,550 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that fills an array with one value.
+
+pub mod Steps
+pub mod Loops
+pub mod Arrays
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Given, Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-twice
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, bit_count, byte_count, compared, set_flags, set_register
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Bits8, Equal, Rcx, Rdi, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Either, IsScalar, Write, WriteAs, as_scalar, constant_word, extended, local_address,
+    operand_repr, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsHoused, Repr, Scalar, above, fixed_repr, is_kept, local_repr, open_repr, repr_of, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use
+    FillArray, FillBytes, FindArray, RepeatAt, RepeatCode, WriteEach, WriteFew, fixed_size,
+    has_equal_bytes, is_open, is_open_constant, is_zero
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, assuming, at_address, at_core,
+    go, go_branch, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use Performs, with_value
+from Rattle.x64_refinement.specs.Lemmas.Constants use holds_open_constant
+from Rattle.x64_refinement.specs.Lemmas.Copies use run_put_address
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use giving, if_found, no_action
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat.Arrays use
+    array_is_built, has_elements, repeated
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat.Loops use
+    double, later_is_higher, write_each
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat.Steps use
+    Finds, IsElement, IsFilling, IsSized, fill_bytes, size_for, write_last
+pub from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat.Steps use run_load_size
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, Ready, Scope, held_repr, housed_is_unlent, kept, kept_is_housed, local_place, stays_in,
+    value_fits, without
+from Rattle.x64_refinement.specs.Lemmas.Operands use finishing, local_place-as, repr_of_operand
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Placed use HoldsAt, IsBuilt
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Sites use
+    Site, local_site, shared_at, starts_on_local
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use by_choice
+from Rattle.x64_refinement.specs.Lemmas.Transfers use operand_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_of_represents, own_layout, scalar_size, size_of_layout, value_size,
+    word_bytes-zero
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use finish_with, run_action
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Intrinsic, Local, Operand, Ty, local_types
+from RattleLanguage.Types use Concrete, Declarations, array_of
+from RattleLanguage.Value use Value, aggregate, has_nan, maybe_nan
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.Nat use mul-div_right, mul_comm, zero-div
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+both_positive : (a b : ℕ) → 0 < a * b → (0 < a) × (0 < b)
+both_positive zero _ is_positive = absurd (omega only is_positive)
+both_positive (suc _) zero is_positive = absurd (omega only is_positive)
+both_positive (suc _) (suc _) _ = omega only
+
+extended_zero : (kind : Scalar) → extended kind 0 ≡ 0
+extended_zero kind = grind_qf only (has_sign_bit (scalar_width kind))
+  where
+    has_sign_bit : (w : Width) → 0 < 2 ^ (bit_count w - 1)
+    has_sign_bit Bits8 = omega only
+    has_sign_bit _ = omega only
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) where
+  fixed_size_is : (repr : Repr) (value : Value)
+      → HasRepr this repr value
+      → 0 < fixed_size repr
+      → fixed_size repr ≡ value_size (the_declarations this) value
+  fixed_size_is (scalar_repr kind) value has_kind _ = sym (
+      scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+        (DescribedIn this shared.tables) shared.memory value kind has_kind)
+  fixed_size_is (fixed_repr _ _) _ has_repr _ = sym has_repr.1
+  fixed_size_is _ _ _ never = absurd (omega only never)
+
+  bytes_are_equal : (repr : Repr) (source : Operand) (value : Value) (word : ℕ)
+      → HasRepr this repr value
+      → has_equal_bytes repr source ≡ true
+      → ((ty : Ty) (bits : ℕ)
+          → source ≡ Mir.constant ty bits
+          → word ≡ constant_word this.plan ty bits)
+      → (i : ℕ) → i < value_size (the_declarations this) value
+      → word % 256 ≡ word_bytes word i
+  bytes_are_equal (scalar_repr kind) source value word has_kind are_equal is_constant i is_byte =
+      by_test (eqb (byte_count (scalar_width kind)) 1)
+        (λ is_one.
+          let has_size =
+            scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this shared.tables) shared.memory value kind has_kind in
+          let is_first : 0 ≡ i = grind_qf only (is_one, has_size, is_byte) in
+          sym (word_bytes-zero word) ∙ ap (word_bytes word) is_first)
+        λ is_wider.
+          rw (word_is_zero source (grind_qf only (is_wider, are_equal)) is_constant)
+            (sym (ap (λ n. n % 256) (zero-div (256 ^ i))))
+    where
+      word_is_zero : (own : Operand)
+          → is_zero own ≡ true
+          → ((ty : Ty) (bits : ℕ)
+              → own ≡ Mir.constant ty bits
+              → word ≡ constant_word this.plan ty bits)
+          → word ≡ 0
+      word_is_zero (Mir.copy _) never _ = absurd (cc only never)
+      word_is_zero (Mir.constant ty bits) has_none is_word =
+          is_word ty bits refl
+          ∙ ap (constant_word this.plan ty) {x = bits} {y = 0} (grind_qf only has_none)
+          ∙ extended_zero (as_scalar (repr_of this.plan.shapes ty))
+  bytes_are_equal _ _ _ _ _ never _ _ _ = absurd (cc only never)
+
+  nan_is_constant : (repr : Repr) (source : Operand) (value : Value)
+      → HasRepr this repr value
+      → has_equal_bytes repr source ≡ true
+      → has_nan value ≡ true
+      → is_zero source ≡ true
+  nan_is_constant (scalar_repr _) _ (maybe_nan binary32 _) has_kind are_equal _ =
+      grind_qf only (rw (← some-injective _ _ has_kind) at are_equal)
+  nan_is_constant (scalar_repr _) _ (maybe_nan binary64 _) has_kind are_equal _ =
+      grind_qf only (rw (← some-injective _ _ has_kind) at are_equal)
+  nan_is_constant (scalar_repr _) _ (aggregate _ _ _) never _ _ = absurd (cc only never)
+  nan_is_constant (scalar_repr _) _ _ _ _ never = absurd (cc only never)
+  nan_is_constant _ _ _ _ never _ = absurd (cc only never)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) {h : Heap}
+    {scope : Scope this} {locals : Locals} (site : Site h scope locals) (target : Local)
+    (element : Concrete) (value : Value) (count : ℕ)
+    (can_hold : CanHold this target (repeated this target element value count)) (source : Operand)
+    (if_empty : value_size (the_declarations this) value ≡ 0
+      → (actual : ℕ → ℕ) → HoldsIn this (shared_at site scope.bottom) value actual) where
+  abbrev whole : Value
+  whole = repeated this target element value count
+
+  abbrev size : ℕ
+  size = value_size (the_declarations this) value
+
+  abbrev Fills : Core → Type 0
+  Fills = IsFilling at aim tree site
+
+  abbrev pub array_guess : ℕ → ℕ
+  array_guess i = operand_bytes scope source site.first (i % size)
+
+  has_total : value_size (the_declarations this) whole ≡ count * size
+  has_total = (has_elements this target element value count can_hold).0
+
+  abbrev HasRoom : Type 0
+  HasRoom = value_size (the_declarations this) whole ≤ site.size
+
+  mod _ (to : ℕ)
+      (rest : (t : Core)
+        → Fills t
+        → IsBuilt at aim tree site scope.bottom whole array_guess t.bytes
+        → At aim tree h to t) where
+    fits : HasRoom → count * size ≤ site.size
+    fits has_room = omega only (has_room, has_total)
+
+    once_filled : (t : Core)
+        → Fills t
+        → ((index : ℕ)
+            → index < count
+            → HoldsAt at aim tree site scope.bottom value (index * size) t.bytes
+              × (has_nan value ≡ true
+                  → (i : ℕ) → i < size
+                  → t.bytes (site.start + (index * size + i))
+                    ≡ operand_bytes scope source site.first i))
+        → At aim tree h to t
+    once_filled t still filled = assuming {aim = aim} {h = h} {s = t} λ well_formed _.
+        rest t still (
+          array_is_built at aim tree site target element value count can_hold _ t.bytes
+            well_formed.has_bytes filled)
+
+    pub run_write_few : (array : Repr) (from : ℕ) (s : Core)
+        → HasRoom
+        → local_repr this.plan target ≡ array
+        → HasRepr this array whole
+        → site.start ≡ (local_place scope target).start
+        → WriteFew this.plan target source array at from to
+        → HasRepr this (operand_repr this.plan source) value
+        → (0 < count → Expressions.read (the_context this) locals source ≡ some value)
+        → Fills s
+        → At aim tree h from s
+    run_write_few (fixed_repr total shape) from s has_room is_fixed fixed is_start code has_repr
+          reads now =
+        let is_size =
+          fixed_size_is this h.shared (operand_repr this.plan source) value has_repr code.fact in
+        let is_count : total / size ≡ count =
+          ap (λ n. n / size) (sym fixed.1 ∙ has_total ∙ mul_comm count size)
+          ∙ mul-div_right count {m = size} (omega only (is_size, code.fact)) in
+        let writes = rw (is_size, is_count) at code.code in
+        by_equality count 0
+          (λ is_empty.
+            at_address
+              (subst (λ n. WriteEach this.plan target source size n at from to) is_empty writes)
+              (once_filled s now λ _ never. absurd (omega only (never, is_empty))))
+          λ has_some.
+            write_each at aim tree site source value (reads (omega only has_some)) count
+              (fits has_room) target
+              (is_start ∙ ap (λ (it : Range). it.start) (local_place-as scope target _ is_fixed))
+              (omega only (fixed.1, fixed.2, has_total)) count from to s writes (omega only) now
+              λ t still filled.
+                once_filled t still λ index is_inside. filled index (omega only, is_inside)
+    run_write_few _ _ _ _ _ _ _ never _ _ _ = absurd never
+
+    pub run_unwritten : (ty : Ty) (bits from : ℕ) (s : Core)
+        → Expressions.read (the_context this) locals (Mir.constant ty bits) ≡ some value
+        → (repr : Repr) → is_open repr ≡ true
+        → HasRepr this repr value
+        → WriteAs this.plan repr (above Rdi 0) (Mir.constant ty bits) at from to
+        → Fills s
+        → At aim tree h from s
+    run_unwritten ty bits _ s is_read (open_repr term) _ has_repr code now = at_address code.code (
+        once_filled s now λ _ _.
+          let (holds, has_none) =
+            holds_open_constant this (shared_at site scope.bottom) ty bits value is_read _ term
+              code.fact has_repr in
+          (holds, λ has_some. absurd (cc only (has_none, has_some))))
+    run_unwritten _ _ _ _ _ _ never _ _ _ = absurd (cc only never)
+
+    mod _ (has_room : HasRoom) (array : Repr) (Find : Fragment)
+        (finds : Finds at aim tree site Find) (is_sized : IsSized at aim tree site array whole)
+        (from : ℕ) (s : Core) (now : Fills s) where
+      all : count * size ≤ site.size
+      all = fits has_room
+
+      pub run_fill_array :
+          FillArray this.plan scope.depth array Find source at from to
+          → is_open_constant this.plan source ≡ false
+          → (0 < count → Expressions.read (the_context this) locals source ≡ some value)
+          → At aim tree h from s
+      run_fill_array labeled is_closed reads =
+          let code = labeled.code.code in
+          let skips = code.rest.first in
+          let binds = code.rest.rest.rest.first in
+          let turn = code.rest.rest.rest.rest in
+          let total = value_size (the_declarations this) whole in
+          let tested = set_flags (compared total 0) (set_register Rcx total s) in
+          size_for at aim tree site Rcx array whole _ code.middle s code.first now is_sized (
+            go skips.first tt tt refl (
+              go_branch Equal labeled.code.label skips.rest refl
+                (λ is_zero. at_address (turn.rest.rest.rest.0 ∙ sym turn.rest.rest.rest.1) (
+                  once_filled tested now λ index is_inside.
+                    let is_empty : size ≡ 0 =
+                      grind_qf only
+                        (is_zero, has_total, later_is_higher index count size is_inside) in
+                    (if_empty is_empty _, λ _ _ never. absurd (omega only (never, is_empty)))))
+                λ differs.
+                  let has_bytes : 0 < count * size = grind_qf only (differs, has_total) in
+                  let (has_some, is_positive) = both_positive count size has_bytes in
+                  let is_read = reads has_some in
+                  let last = count - 1 in
+                  let ends : count * size ≡ last * size + size =
+                    ap (λ n. n * size) {x = count} {y = suc last} (omega only has_some)
+                    ∙ omega only in
+                  write_last at aim tree site source value is_read Find finds (last * size) _ _
+                    tested code.rest.rest.first is_closed now (has_total ∙ ends)
+                    (omega only (ends, all))
+                    λ t still is_left holds. at_address binds.0 (
+                      double at aim tree site source value is_read count all array Find finds whole
+                        is_sized has_total labeled.label labeled.code.label _ to
+                        (binds.0 ∙ sym binds.1) turn is_positive
+                        (λ u yet filled.
+                          once_filled u yet λ index is_inside. filled index (omega only, is_inside))
+                        count last t still (is_left, omega only has_some, omega only has_some)
+                        λ index inside.
+                          subst
+                            (λ it.
+                              IsElement at aim tree site source value is_read (it * size) t.bytes)
+                            {x = last} {y = index} (omega only inside) holds)))
+
+      pub run_fill_bytes :
+          FillBytes this.plan array Find source at from to
+          → has_equal_bytes (operand_repr this.plan source) source ≡ true
+          → Expressions.read (the_context this) locals source ≡ some value
+          → At aim tree h from s
+      run_fill_bytes code are_equal is_read =
+          let shared = shared_at site scope.bottom in
+          let has_repr = repr_of_operand now.ready.frame source value is_read in
+          fill_bytes at aim tree site array Find finds whole is_sized (count * size)
+            (has_total, all) from to s source value code now is_read
+            λ t word still represents is_constant each. once_filled t still λ index is_inside.
+              let is_word : (i : ℕ)
+                  → i < size
+                  → t.bytes (site.start + (index * size + i)) ≡ word_bytes word i =
+                λ i is_byte.
+                  each (index * size + i)
+                    (omega only (is_byte, later_is_higher index count size is_inside))
+                  ∙ bytes_are_equal this shared _ source value word has_repr are_equal is_constant i
+                      is_byte in
+              (holds_moves _
+                  (holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+                    (DescribedIn this h.shared.tables) site.memory word value represents)
+                  is_word,
+                λ has_some i is_byte.
+                  is_word i is_byte
+                  ∙ of_constant source word
+                      (nan_is_constant this shared _ source value has_repr are_equal has_some)
+                      is_constant i)
+        where
+          of_constant : (own : Operand) (word : ℕ)
+              → is_zero own ≡ true
+              → ((ty : Ty) (bits : ℕ)
+                  → own ≡ Mir.constant ty bits
+                  → word ≡ constant_word this.plan ty bits)
+              → (i : ℕ) → word_bytes word i ≡ operand_bytes scope own site.first i
+          of_constant (Mir.copy _) _ never _ _ = absurd (cc only never)
+          of_constant (Mir.constant ty bits) _ _ is_word i =
+              ap (λ n. word_bytes n i) (is_word ty bits refl)
+
+      pub run_repeat_at :
+          RepeatAt this.plan scope.depth array Find source at from to
+          → Expressions.read (the_context this) locals source ≡ some value
+          → At aim tree h from s
+      run_repeat_at code is_read =
+          by_choice (has_equal_bytes (operand_repr this.plan source) source) _ _ at from to
+            code.code (λ are_equal fills. run_fill_bytes fills are_equal is_read)
+            λ _ copies. run_fill_array copies code.fact λ _. is_read
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (from to : ℕ) (s : Core)
+    (ready : Ready scope scope.bottom locals h.shared (kept s))
+    (well_formed : IsWellFormed this.host.setting h.shared.memory s.bytes) (target : Local)
+    (element : Concrete) (value : Value) (count : ℕ)
+    (can_hold : CanHold this target (repeated this target element value count))
+    (if_empty : value_size (the_declarations this) value ≡ 0
+      → (actual : ℕ → ℕ) → HoldsIn this h.shared value actual)
+    (rest : (t : Core)
+      → Ready scope scope.bottom
+          (update locals target (repeated this target element value count))
+          h.shared
+          (kept t)
+      → At aim tree h to t) where
+  abbrev array : Value
+  array = repeated this target element value count
+
+  abbrev site : Site h scope (without locals target)
+  site = local_site h s ready well_formed target
+
+  has_repr : HasRepr this (local_repr this.plan target) array
+  has_repr = held_repr scope target array can_hold
+
+  is_no_scalar : ¬ (IsScalar (local_repr this.plan target))
+  is_no_scalar is_scalar = cc only (subst (λ repr. HasRepr this repr array) is_scalar has_repr)
+
+  once_built :
+      IsHoused this.plan target
+      → (source : Operand) (t : Core) → IsFilling at aim tree site t
+      → IsBuilt at aim tree site scope.bottom array
+          (array_guess at aim tree site target element value count can_hold source if_empty)
+          t.bytes
+      → At aim tree h to t
+  once_built is_housed _ t still built = rest t (record {
+    frame = with_value locals target _ still.ready.frame (record {
+      can_hold = can_hold;
+      holds = λ _. built.holds;
+      is_extended = λ is_scalar _. absurd (is_no_scalar is_scalar);
+      is_out = stays_in scope still.ready.frame.is_scope is_housed;
+      is_away = housed_is_unlent this.plan is_housed;
+    });
+    has_rsp = still.ready.has_rsp;
+    has_rbp = still.ready.has_rbp;
+    keeps_others = still.ready.keeps_others;
+  })
+
+  finds_array : Finds at aim tree site (FindArray this.plan target)
+  finds_array _ end t code now next =
+      run_find_local at {aim = aim} {tree = tree} {h = h} code.middle {s = t} now.ready Rdi target
+        code.first (λ same. cc only same)
+        λ junk flags is_start.
+          let u = set_flags flags t in
+          run_put_address at end Rdi (local_address this.plan Rdi target) code.rest (
+            at_core
+              (sym (
+                ap (λ word. set_register Rdi word (set_register Rdi junk u)) is_start
+                ∙ set_register-twice Rdi junk site.start u))
+              (next flags))
+
+  read_without : (source : Operand)
+      → ((local : Local) → source ≡ Mir.copy local → ¬ (local ≡ target))
+      → Expressions.read (the_context this) locals source ≡ some value
+      → Expressions.read (the_context this) (without locals target) source ≡ some value
+  read_without (Mir.constant _ _) _ is_read = is_read
+  read_without (Mir.copy local) differs is_read = grind_qf only (differs local refl, is_read)
+
+  -- An array isn't its own element.
+  still_read : (source : Operand)
+      → Expressions.read (the_context this) locals source ≡ some value
+      → 0 < count
+      → Expressions.read (the_context this) (without locals target) source ≡ some value
+  still_read source is_read is_positive =
+      read_without source
+        (λ local is_local same.
+          ((has_elements this target element value count can_hold).1 is_positive).1 (
+            subst (λ it. CanHold this it value) same
+              (ready.frame.has_values local value (rw is_local at is_read)).can_hold))
+        is_read
+
+  equal_is_scalar :
+      (repr : Repr) (source : Operand) → has_equal_bytes repr source ≡ true → IsScalar repr
+  equal_is_scalar (scalar_repr _) _ _ = refl
+  equal_is_scalar _ _ never = absurd (cc only never)
+
+  run_repeat : (source : Operand) (is_constant : Bool)
+      → is_open_constant this.plan source ≡ is_constant
+      → cond is_constant
+          (Given (is_kept this.plan target ≡ true) (Write this.plan (above Rdi 0) source))
+          (cond
+            (has_equal_bytes (operand_repr this.plan source) source)
+            (FillBytes this.plan (local_repr this.plan target) (FindArray this.plan target) source)
+            (Either (WriteFew this.plan target source (local_repr this.plan target)) (
+              FillArray this.plan scope.depth
+                (local_repr this.plan target)
+                (FindArray this.plan target)
+                source)))
+          at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → At aim tree h from s
+  run_repeat source false is_closed code is_read =
+      let now = starts_on_local h s ready well_formed target in
+      let room = value_fits scope target array can_hold in
+      by_choice (has_equal_bytes (operand_repr this.plan source) source) _ _ at from to code
+        (λ are_equal fills.
+          let is_housed : IsHoused this.plan target = λ never. rw never at fills.first in
+          run_fill_bytes at aim tree site target element value count can_hold source if_empty to
+            (once_built is_housed source) (room is_housed) _ _ finds_array
+            (has_repr, λ _. (target, refl)) from s now fills are_equal
+            (read_without source
+              (λ local is_local same.
+                is_no_scalar
+                  (rw (← same) (equal_is_scalar _ (Mir.copy local) (rw is_local at are_equal))))
+              is_read))
+        λ _ either. elim either [
+          | inl writes ↦
+              let is_housed : IsHoused this.plan target = λ never. rw never at writes in
+              run_write_few at aim tree site target element value count can_hold source if_empty to
+                (once_built is_housed source) _ from s (room is_housed) refl has_repr refl writes
+                (repr_of_operand ready.frame source value is_read) (still_read source is_read) now
+          | inr copies ↦
+              let is_housed : IsHoused this.plan target =
+                λ never. rw never at copies.code.code.first in
+              run_fill_array at aim tree site target element value count can_hold source if_empty to
+                (once_built is_housed source) (room is_housed) _ _ finds_array
+                (has_repr, λ _. (target, refl)) from s now copies is_closed
+                (still_read source is_read)
+        ]
+  run_repeat (Mir.copy _) true never _ _ = absurd (cc only never)
+  run_repeat (Mir.constant ty bits) true is_so code is_read =
+      run_unwritten at aim tree site target element value count can_hold (Mir.constant ty bits)
+        if_empty to (once_built (kept_is_housed this.plan target code.fact) (Mir.constant ty bits))
+        ty bits from s is_read (repr_of this.plan.shapes ty) is_so
+        (repr_of_operand ready.frame (Mir.constant ty bits) value is_read) code.code
+        (starts_on_local h s ready well_formed target)
+
+pub holds_if_empty :
+    (declarations : Declarations) (Stands : Encoding) (ty : Concrete) (layout : Layout)
+    (value : Value) (bytes : Bytes)
+    → layout_of declarations ty ≡ some layout
+    → layout.encode 0 value ≡ some bytes
+    → value_size declarations value ≡ 0
+    → (actual : ℕ → ℕ) → Holds declarations Stands value actual
+holds_if_empty declarations _ ty layout value bytes has_layout encodes is_empty _ =
+    let (own, has_own, _, same, _) =
+      own_layout declarations ty layout 0 value bytes has_layout encodes in
+    record {
+      layout = own;
+      nans = 0;
+      bytes = bytes;
+      has_layout = has_own;
+      encodes = same 0 ∙ encodes;
+      each = λ _ never.
+          absurd
+            (omega only (never, is_empty, size_of_layout declarations (type_of value) own has_own));
+    }
+
+pub repeat_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (ty : Ty) (operands : List Operand)
+    → RepeatCode this.plan scope.depth target operands at from to
+    → Performs aim scope from to (Mir.assign target (Mir.intrinsic (Intrinsic.repeat ty) operands))
+repeat_performs _ _ _ _ _ _ _ [] never _ _ _ _ _ _ _ = absurd never
+repeat_performs at {this} aim scope from to target ty (source ∷ others) code locals h s rest _ ready
+      continues =
+    along (bind_assoc _ _ rest) (
+      if_found next (traverse (Expressions.read (the_context this) locals) (source ∷ others))
+        (intrinsic_action (the_context this) (Intrinsic.repeat ty))
+        λ values found.
+          let (value, is_read, more) =
+            bind_found (Expressions.read (the_context this) locals source) _ found in
+          let (later, _, joins) =
+            bind_found (traverse (Expressions.read (the_context this) locals) others) _ more in
+          let is_cons : value ∷ later ≡ values = cc only joins in
+          subst
+            (λ it.
+              At aim
+                (run_action (intrinsic_action (the_context this) (Intrinsic.repeat ty) it) >>= next)
+                h from s)
+            is_cons (by_values value is_read later))
+  where
+    next : Value → Computation
+    next value =
+        finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+    by_values : (value : Value)
+        → Expressions.read (the_context this) locals source ≡ some value
+        → (later : List Value)
+        → At aim
+            (run_action (intrinsic_action (the_context this) (Intrinsic.repeat ty) (value ∷ later))
+              >>= next)
+            h from s
+    by_values value is_read [] = if_found next (concrete (the_context this) ty) _ (elim [
+      | array_of element count ↦ λ _.
+          if_found next (layout_of (the_declarations this) element) _ λ layout has_layout.
+            if_found next (layout.encode 0 value) _ λ bytes encodes.
+              let whole = repeated this target element value count in
+              giving next whole (
+                finishing locals target whole rest λ can_hold.
+                  assuming {aim = aim} {h = h} {s = s} λ well_formed _.
+                    run_repeat at aim _ h scope locals from to s ready well_formed target element
+                      value count can_hold
+                      (holds_if_empty (the_declarations this) _ element layout value bytes
+                        has_layout encodes)
+                      (continues (update locals target whole) h) source
+                      (is_open_constant this.plan source) refl code is_read)
+      | _ ↦ λ _. no_action next
+    ])
+    by_values _ _ (_ ∷ _) = no_action next

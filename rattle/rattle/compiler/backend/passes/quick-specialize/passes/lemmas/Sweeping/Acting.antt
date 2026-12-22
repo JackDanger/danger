@@ -1,0 +1,640 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions after which the next one runs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use IsStep, is_removable, is_storage, rank
+from Rattle.specializer_passes.specs.Lemmas.Alike use
+    Writes, by_alike_assign, by_alike_call, by_alike_store, each_reads_alike, is_plain
+from Rattle.specializer_passes.specs.Lemmas.Refilling use
+    Filling, mention, refilled, refilled_keeps_to, refilled_leaf, refilled_parts
+from Rattle.specializer_passes.specs.Lemmas.Selecting use rank_grows
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Computing use
+    computes_again, computes_purely, step_is_laid_out, type_is_laid_out
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Moving use
+    moved_list, moved_operand, moved_pointer, moved_step, renamed, renamed_place, still_reaches
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Scopes use Lands
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Setup use
+    Sweep, at_new, is_blank, is_inside, is_named, is_tracked, kept, kept_is_used, local_is_named,
+    local_is_tracked, name, names_local, names_variable, new, number, of_variable, renaming,
+    still_tracked, suits, used_is_kept
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.State use
+    InStep, IsHidden, IsOpen, both_write, later_on, local_injective, local_is_no_variable,
+    old_writes, stores_hidden, tracking_more, widened
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Steps use
+    Drops, IsPlainStep, as_moved, by_use, dropped_step, kept_step
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Swept use
+    Ends, Swept, Waits, both_go_on, side_of
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Lemmas.Alike.Rows use operand_is_known
+from Rattle.specializer_rules.specs.Lemmas.Memory use by_dropping_store, same_way
+from Rattle.specializer_rules.specs.Lemmas.Values use by_dropping_seen, by_same_leaf
+from Rattle.specializer_rules.specs.Lemmas.Values.Numbered use mentioned
+from Rattle.specializer_rules.specs.Source use closes
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Denotation use Flow, normally, run_action
+from RattleDenotation.Expressions use Locals, holds_of, read, read_known, store_action, update
+from RattleLanguage.Options use bind, is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value, has_nan
+from RattleMirOptimizer.Copying use is_pure, local_type
+use RattleMirOptimizer.Matching as M
+from RattleMirOptimizer.Matching use Matching, SamePlace, SameRvalue, same_unaligned
+from RattleMirOptimizer.Proofs.Hiding.Known use joined, joined_left, value_within
+from RattleMirOptimizer.Proofs.Hiding.Laws use drop_choice, hides_at, hides_fault
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, run_single
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleMirOptimizer.Renaming use known_callee, matching
+from RattleMirOptimizer.Sleeping use body_keeps_to
+from RattleSpecializer.Code use Instruction, Op, reads_a, reads_b, slice
+from RattleSpecializer.Leaves use
+    Mention, Parts, inside, leaf_parts, of_term, of_type, target_of, vector_parts
+from RattleSpecializer.Meaning use
+    Acts, AreOperands, CanRun, Computes, Copies, Each, Frame, HasType, IsArgument, IsMention,
+    IsOperand, Names, PointsTo, Reaches, Ready, Steps, Target, aligned_as, also, an_instance, at,
+    by_folding, by_pointer, calls, computes, copies, local_of, of_constant, of_position, sets,
+    steps, stored_to, stores, the_function, to_element, to_field, to_further, variable
+from RattleTrees.Node use choose, fault, ω
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length, length-map
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+plain_keeps_to : (may : Bool) (x : Local) (e : Rvalue)
+    → is_plain e ≡ true
+    → body_keeps_to may (Mir.assign x e ⨾ skip) ≡ true
+plain_keeps_to _ _ (Mir.intrinsic Mir.addr _) _ = refl
+plain_keeps_to _ _ (Mir.intrinsic Mir.with_addr _) _ = refl
+plain_keeps_to _ _ (Mir.intrinsic _ _) never = absurd (false≢true never)
+plain_keeps_to _ _ (Mir.function_pointer _) never = absurd (false≢true never)
+plain_keeps_to _ _ _ _ = refl
+
+store_faults :
+    (setting : Setting) (old : Side) (After : Relation Flow Flow) (now : Secrets) (t : Code Flow)
+    (m : Locals) (kind : Bool) (pointer : Local) (ty : Ty) (b : Operand)
+    → m pointer ≡ none
+    → Hides setting After now t
+        (run old (Mir.store (aligned_as kind (Mir.deref (Mir.copy pointer) ty)) b ⨾ skip) m)
+store_faults setting old After now t m kind pointer ty b unset =
+    let base = Mir.deref (Mir.copy pointer) ty in
+    let statement = Mir.store (aligned_as kind base) b in
+    let stuck = λ (_ : ℕ). run_action none >>= λ _. pure (normally m) in
+    let never : (run_action none >>= λ _. pure (normally m)) ≡ node fault = fault-bind _ in
+    let by_choice : (chooses : Bool)
+        → Hides setting After now t (cond chooses (node (choose ω pure)) (pure 0) >>= stuck) =
+      elim [
+        | true ↦
+            hides_at refl (node-bind _ stuck)
+              (drop_choice ω _ 0 (hides_at refl (pure-bind 0 stuck ∙ never) hides_fault))
+        | false ↦ hides_at refl (pure-bind 0 stuck ∙ never) hides_fault
+      ] in
+    let stops = λ (nans : ℕ).
+      let stopped : store_action old.context m (aligned_as kind base) b nans ≡ none =
+        same_way old.context m kind base _ ∙ rw unset in
+      ap (λ found. run_action found >>= λ _. pure (normally m)) stopped in
+    let chooses = holds_of (read old.context m b) has_nan in
+    hides_at refl
+      (run_single old.context old.types statement m
+        ∙ ap (λ next. cond chooses (node (choose ω pure)) (pure 0) >>= next) (fun_ext stops))
+      (by_choice chooses)
+
+same_either : {r : Matching} {p q : Place} (kind : Bool)
+    → SamePlace r p q
+    → SamePlace r (aligned_as kind p) (aligned_as kind q)
+same_either true same = same
+same_either false same = same_unaligned same
+
+abbrev removable_parts : Option (Parts Statement) → Bool
+removable_parts (some it) = is_removable it.left
+removable_parts none = false
+
+removable_left : (it : Statement) → removable_parts (leaf_parts it) ≡ is_removable it
+removable_left (Mir.assign _ (Mir.intrinsic (Mir.repeat _) _)) = refl
+removable_left (Mir.assign _ (Mir.intrinsic _ _)) = refl
+removable_left (Mir.assign _ (Mir.load (Mir.unaligned (Mir.deref _ _)))) = refl
+removable_left (Mir.assign _ _) = refl
+removable_left (Mir.vector _ op) =
+    elim (vector_parts op) as (λ it. removable_parts (inside (Mir.vector 0) it) ≡ false) [
+      | some _ ↦ refl
+      | none ↦ refl
+    ]
+removable_left _ = refl
+
+removable_is_pure : (context : Context) (it : Statement)
+    → is_removable it ≡ true
+    → (e : Rvalue) × (it ≡ Mir.assign (target_of it) e) × (is_pure context e ≡ true)
+removable_is_pure _ (Mir.assign _ (Mir.intrinsic (Mir.repeat _) _)) _ = (_, refl, refl)
+removable_is_pure _ (Mir.assign _ (Mir.intrinsic (Mir.transmute _ _) _)) _ = (_, refl, refl)
+removable_is_pure _ (Mir.assign _ (Mir.bit_cast _ _ _)) _ = (_, refl, refl)
+removable_is_pure _ (Mir.assign _ (Mir.table_pointer _)) _ = (_, refl, refl)
+removable_is_pure _ (Mir.assign _ (Mir.static_pointer _)) _ = (_, refl, refl)
+removable_is_pure _ (Mir.assign _ (Mir.intrinsic _ _)) never = absurd (false≢true never)
+removable_is_pure _ (Mir.assign _ _) never = absurd (false≢true never)
+removable_is_pure _ _ never = absurd (false≢true never)
+
+mod _ (it : Frame) where
+  known_arguments : (values : List Concrete) (arguments : List GenericArg)
+      → Each (IsArgument it) values arguments
+      → traverse (read_known it.context λ _. none) arguments ≡ some values
+  known_arguments [] [] _ = refl
+  known_arguments (value ∷ values) (Mir.known _ ∷ rest) (found, more) =
+      rw (found, known_arguments values rest more)
+  known_arguments (_ ∷ _) (_ ∷ _) (never, _) = absurd never
+  known_arguments _ _ never = absurd never
+
+  pub names_callee : {term : ℕ} {named : FunctionRef}
+      → Names it term named
+      → (callee : Callee) × (known_callee it.context named ≡ some callee)
+  names_callee (an_instance _ _ _ _) = (_, refl)
+  names_callee (the_function callee arguments _ _ each) =
+      (callee, rw (known_arguments callee.generic_args arguments each))
+
+  pub named_keeps_to :
+      (may : Bool) (x : Local) (operands : List Operand) {term : ℕ} {named : FunctionRef}
+      → Names it term named
+      → body_keeps_to may (Mir.call x named operands ⨾ skip) ≡ true
+  named_keeps_to _ _ _ (an_instance _ _ _ _) = refl
+  named_keeps_to _ _ _ (the_function _ _ _ _ _) = refl
+
+mod _ (s : Sweep) where
+  abbrev filling : Filling
+  filling = record { operand = renamed s; type = λ ty. ty; term = λ index. index }
+
+  names_again : {term : ℕ} {named : FunctionRef} → Names s.old term named → Names (new s) term named
+  names_again (an_instance id callee p q) = an_instance id callee p q
+  names_again (the_function callee arguments p q each) = the_function callee arguments p q each
+
+  same_mentioned : (all_of : List Mention)
+      → map (mentioned s.old.context) (map (mention filling) all_of)
+        ≡ map (mentioned s.old.context) all_of
+  same_mentioned [] = refl
+  same_mentioned (of_type ty ∷ rest) =
+      λ i. mentioned s.old.context (of_type ty) ∷ same_mentioned rest i
+  same_mentioned (of_term index ∷ rest) =
+      λ i. mentioned s.old.context (of_term index) ∷ same_mentioned rest i
+
+  mentions_again : (count start : ℕ) (all_of : List Mention)
+      → ((index : ℕ)
+          → start ≤ index
+          → index < start + count
+          → get_or s.lists index 0 ≡ get_or s.old.store.lists index 0)
+      → Each (IsMention s.old) (slice s.old.store.lists start count) all_of
+      → Each (IsMention (new s)) (slice s.lists start count) (map (mention filling) all_of)
+  mentions_again zero _ [] _ _ = tt
+  mentions_again (suc count) start (of_type _ ∷ rest) same (first, more) =
+      (rw (same start omega omega) first,
+        mentions_again count (suc start) rest (λ i p q. same i (omega p) (omega q)) more)
+  mentions_again (suc count) start (of_term _ ∷ rest) same (first, more) =
+      (rw (same start omega omega) first,
+        mentions_again count (suc start) rest (λ i p q. same i (omega p) (omega q)) more)
+  mentions_again _ _ _ _ never = absurd never
+
+  pub fits_named : (x : Local)
+      → is_named s.old s.plan x ≡ true
+      → (value : Value) → Fits s.old.context s.old.types x value
+      → Fits s.old.context s.types (name s x) value
+  fits_named x named _ fit = record {
+    ty = fit.ty;
+    found = s.same_types x fit.ty named fit.found;
+    typed = fit.typed;
+  }
+
+  mod _ (here : ℕ) (stays : kept s here ≡ true) where
+    pub typed_again : (term : ℕ)
+        → HasType s.old (local_of s.old here) term
+        → HasType (new s) (name s (local_of s.old here)) term
+    typed_again _ (ty, found, typed) =
+        (ty, s.same_types _ ty (local_is_named s here ∙ stays) found, typed)
+
+    pub same_local_type : (term : ℕ)
+        → HasType s.old (local_of s.old here) term
+        → local_type s.old.context s.types (name s (local_of s.old here))
+          ≡ local_type s.old.context s.old.types (local_of s.old here)
+    unfolding typed_again
+    same_local_type term typed =
+        λ i. bind (((typed_again term typed).1 ∙ sym typed.1) i) (concrete s.old.context)
+
+  pub is_open : (here : ℕ) {op : Op}
+      → (at s.old here).op ≡ op
+      → is_storage op ≡ false
+      → IsOpen s (local_of s.old here)
+  is_open here is other position hidden same =
+      let p : (at s.old here).op ≡ Op.storage =
+        ap (λ n. (at s.old n).op) (sym (local_injective s.old position here same)) ∙ hidden.0 in
+      true≢false (ap is_storage (sym p ∙ is) ∙ other)
+
+  mod _ (around : List Target) (here : ℕ) where
+    writes_both : (setting : Setting) (x : Local)
+        → is_named s.old s.plan x ≡ true
+        → IsOpen s x
+        → Writes setting
+            (renaming s here)
+            s.types s.old.types
+            (InStep s here)
+            (Ends s around (suc here))
+            (λ _ _ _ h. h.1.agree)
+            (name s x)
+            x
+    writes_both _ x named opens _ more _ _ value (seen, h) widens known _ = both_go_on (
+        later_on s omega (joined more seen,
+          both_write s x value (widened s more widens.keeps h) named opens
+            (known, value_within more (joined more seen) (joined_left more seen) value known)))
+
+    drops_value : (x : Local) (e : Rvalue)
+        → is_pure s.old.context e ≡ true
+        → is_tracked s (suc here) x ≡ false
+        → IsOpen s x
+        → Drops s here (suc here) (Mir.assign x e ⨾ skip)
+    drops_value x e quiet untracked opens setting _ =
+        by_dropping_seen setting _ _ _ _ x e (λ m. m) quiet
+          λ _ _ m (same, (seen, h)). (seen, h.sees, h.knows, refl,
+            λ more value widens _ known _. (ap normally same, update m x value, refl,
+              (joined more seen,
+              old_writes s x value
+                (widened s more widens.keeps (tracking_more s (still_tracked s here) h)) untracked
+                opens known)))
+
+    plainly : {op : Op}
+        → (at s.old here).op ≡ op
+        → is_blank op ≡ false
+        → closes op ≡ false
+        → is_storage op ≡ false
+        → IsStep s.old.store s.old.listing s.plan here
+        → IsPlainStep s here × (is_storage op ≡ false) × here < length s.old.listing
+    plainly is real opens other step =
+        ((kept_is_used s here is (opens, other), step), other, is_inside s here is real)
+
+    computing_is_step : (op : Op) (e : Rvalue)
+        → Computes s.old (at s.old here) op e
+        → (at s.old here).op ≡ op
+        → IsPlainStep s here × (is_storage op ≡ false) × here < length s.old.listing
+    computing_is_step Op.literal _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.size_of _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.align_of _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.const_value _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.get _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step (Op.unary _) _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step (Op.binary _) _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.cast _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.truncating_cast _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.addr _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.with_addr _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.construct _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.extract _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.variant_of _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.load _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step Op.variant_at _ _ is = plainly is refl refl refl (suits s here is refl)
+    computing_is_step _ _ never _ = absurd never
+
+    stepping_is_step : {place : Place}
+        → Steps s.old (at s.old here) place
+        → IsPlainStep s here × (is_storage (at s.old here).op ≡ false) × here < length s.old.listing
+    stepping_is_step (to_field is _) =
+        let it = plainly is refl refl refl (suits s here is refl) in (it.0, ap is_storage is, it.2)
+    stepping_is_step (to_element is _ _) =
+        let it = plainly is refl refl refl (suits s here is refl) in (it.0, ap is_storage is, it.2)
+    stepping_is_step (to_further is _ _) =
+        let it = plainly is refl refl refl (suits s here is refl) in (it.0, ap is_storage is, it.2)
+
+    mod _ {before : Ready} (plain : (at s.old here).folds ≡ false) (can : CanRun s.old before here)
+        (lands : Lands s around (s.plan.next (suc here)) (also here before)) where
+      abbrev x : Local
+      x = local_of s.old here
+
+      abbrev Done : Statement → Type 1
+      Done first = Swept s around before here (suc here) (first ⨾ skip) (also here before)
+
+      assigns : (y : Local) (e value : Rvalue)
+          → kept s here ≡ true
+          → here < length s.old.listing
+          → s.plan.next here ≡ none
+          → is_named s.old s.plan y ≡ true
+          → IsOpen s y
+          → SameRvalue (matching (renaming s here)) e value
+          → (is_plain value ≡ true) × (is_plain e ≡ true)
+          → Acts (new s) (number s here) (Mir.assign (name s y) value)
+          → Done (Mir.assign y e)
+      assigns y _ value stays inside nowhere named opens alike are_plain act =
+          kept_step s around here stays inside can _ _ plain nowhere lands act
+            (λ setting.
+              by_alike_assign setting (renaming s here) s.types s.old.types _ _
+                (λ _ _ _ h. h.1.agree) (name s y) y alike are_plain (fits_named y named)
+                (writes_both setting y named opens))
+            λ may _. plain_keeps_to may (name s y) value are_plain.0
+
+      in_own_name : (make : Local → Statement)
+          → Acts (new s) (number s here) (make (local_of (new s) (number s here)))
+          → Acts (new s) (number s here) (make (name s x))
+      in_own_name make =
+          subst (λ y. Acts (new s) (number s here) (make y)) (sym (names_local s here))
+
+      typed_here :
+          kept s here ≡ true
+          → here < length s.old.listing
+          → HasType s.old x (at s.old here).ty
+          → HasType (new s) (local_of (new s) (number s here)) (at (new s) (number s here)).ty
+      typed_here stays inside typed =
+          subst₂ (HasType (new s)) (names_local s here)
+            (ap (λ (it : Instruction). it.ty) (sym (at_new s here stays inside)))
+            (typed_again here stays _ typed)
+
+      swept_value : (e : Rvalue)
+          → Computes s.old (at s.old here) (at s.old here).op e
+          → HasType s.old x (at s.old here).ty
+          → Done (Mir.assign x e)
+      swept_value e computed typed =
+          let (step, other, inside) = computing_is_step _ e computed refl in
+          let opens = is_open here refl other in
+          by_use s here step
+            (λ used stays nowhere.
+              let it = computes_again s here inside used computed in
+              assigns x e it.value stays inside nowhere (local_is_named s here ∙ stays) opens
+                it.is_alike (it.is_plain_now, it.was_plain)
+                (in_own_name (λ y. Mir.assign y it.value)
+                  (computes
+                    (subst (λ (i : Instruction). Computes (new s) i i.op it.value)
+                      (sym (at_new s here stays inside)) it.is_computed)
+                    (typed_here stays inside typed))))
+            λ unused dropped passes. dropped_step s around here _ dropped passes lands (
+              drops_value x e (computes_purely s.old (at s.old here) (at s.old here).op e computed)
+                (local_is_tracked s (suc here) here ∙ unused) opens)
+
+      swept_address : (place : Place)
+          → Steps s.old (at s.old here) place
+          → Reaches s.old place (at s.old here).ty
+          → get_elem? s.old.types x ≡ some Mir.raw_pointer
+          → Done (Mir.assign x (Mir.address_of place))
+      swept_address place step reaches typed =
+          let (plain_step, other, inside) = stepping_is_step step in
+          let opens = is_open here refl other in
+          by_use s here plain_step
+            (λ _ stays nowhere.
+              let there = at_new s here stays inside in
+              let named = local_is_named s here ∙ stays in
+              let (again, tracked) =
+                moved_step s inside ((s.checked here inside).moves stays) step in
+              let value = Mir.address_of (renamed_place s place) in
+              assigns x _ value stays inside nowhere named opens (M.same_address_of (tracked here))
+                (refl, refl)
+                (in_own_name (λ y. Mir.assign y value)
+                  (steps (subst (λ i. Steps (new s) i (renamed_place s place)) (sym there) again)
+                    (subst (λ (i : Instruction). Reaches (new s) (renamed_place s place) i.ty)
+                      (sym there) (still_reaches s place (at s.old here).ty reaches))
+                    (ap (get_elem? s.types) (sym (names_local s here))
+                      ∙ s.same_types x _ named typed))))
+            λ unused dropped passes. dropped_step s around here _ dropped passes lands (
+              drops_value x _ (step_is_laid_out s.old step)
+                (local_is_tracked s (suc here) here ∙ unused) opens)
+
+      swept_set : (a : Operand)
+          → (at s.old here).op ≡ Op.set
+          → (at s.old here).c < s.old.variable_count
+          → IsOperand s.old (at s.old here).a a
+          → Done (Mir.assign (variable s.old (at s.old here).c) (Mir.operand a))
+      swept_set a is within given =
+          let c = (at s.old here).c in
+          let (step, reads) = suits s here is refl in
+          let inside = is_inside s here is refl in
+          let opens : IsOpen s (variable s.old c) =
+            λ position _. local_is_no_variable s.old position c within in
+          by_use s here (kept_is_used s here is (refl, refl), step)
+            (λ used stays nowhere.
+              let is_read : s.plan.is_read c ≡ true = rw used at reads in
+              let has = (s.checked here inside).moves stays in
+              let (again, tracked) = moved_operand s inside (has.first (ap reads_a is)) given in
+              let value = Mir.operand (renamed s a) in
+              let there : (at (new s) (number s here)).c ≡ rank s.plan.is_read c =
+                as_moved s (λ i. i.c ≡ rank s.plan.is_read c) stays inside is refl in
+              assigns _ _ value stays inside nowhere
+                (of_variable s.old s.plan.is_read (kept s) c within ∙ is_read) opens
+                (M.same_operand (tracked here)) (refl, refl)
+                (subst (λ y. Acts (new s) (number s here) (Mir.assign y value))
+                  (ap (variable (new s)) there ∙ sym (names_variable s c within))
+                  (sets (as_moved s (λ i. i.op ≡ Op.set) stays inside is refl)
+                    (omega (there, rank_grows s.plan.is_read c _ is_read within))
+                    (as_moved s (λ i. IsOperand (new s) i.a (renamed s a)) stays inside is again))))
+            λ unused dropped passes. dropped_step s around here _ dropped passes lands (
+              drops_value _ _ refl
+                (of_variable s.old (s.liveness.is_live (suc here)) s.plan.is_used c within
+                  ∙ s.liveness.sets here is unused)
+                opens)
+
+      drops_store : (kind : Bool) (ty : Ty) (position : ℕ) (b : Operand)
+          → IsHidden s position
+          → is_some (type_layout s.old.context ty) ≡ true
+          → Drops s here (suc here) (
+              Mir.store (aligned_as kind (Mir.deref (Mir.copy (local_of s.old position)) ty)) b
+              ⨾ skip)
+      drops_store kind ty position b hidden laid_out setting l = record {
+        runs = λ now own m h. by_value now own m h (m pointer) refl;
+      }
+        where
+          pointer : Local
+          pointer = local_of s.old position
+
+          After : Relation Flow Flow
+          After now u v =
+              (u ≡ normally l) × (m : Locals) × (v ≡ normally m) × InStep s (suc here) now l m
+
+          by_value : (now : Secrets) (own m : Locals)
+              → Waits s here l now own m
+              → (found : Option Value) → m pointer ≡ found
+              → Hides setting After now (run (side_of (new s)) skip own) (
+                  run
+                    (side_of s.old)
+                    (Mir.store (aligned_as kind (Mir.deref (Mir.copy pointer) ty)) b ⨾ skip)
+                    m)
+          by_value now own m _ none unset =
+              store_faults setting (side_of s.old) After now _ m kind pointer ty b unset
+          by_value now own m (same, (seen, h)) (some value) found =
+              let (id, address, contents, points, holds, known) =
+                h.hidden position value hidden found in
+              let rule =
+                by_dropping_store setting (side_of (new s)) (side_of s.old)
+                  (λ w a c. (w ≡ now) × (a ≡ own) × (c ≡ m)) After kind (Mir.copy pointer) b ty
+                  laid_out
+                  λ _ _ _ (p, q, r).
+                    rw (p, q, r) (id, address, contents, holds, found ∙ ap some points,
+                        λ later sees. (ap normally same, m, refl,
+                          later_on s omega (seen,
+                            stores_hidden s id later
+                              (sees seen known
+                                λ value. operand_is_known seen s.old.context m b value h.knows)
+                              h))) in
+              rule.runs now own m (refl, refl, refl)
+
+      hidden_place : {value term : ℕ} {place : Place} {kind : Bool} (b : Operand)
+          → PointsTo s.old value term place
+          → value < 2 ^ 31
+          → IsHidden s value
+          → Drops s here (suc here) (Mir.store (aligned_as kind place) b ⨾ skip)
+      hidden_place {value} {term} {kind = kind} b (by_pointer {ty} (of_position _ _) typed) _
+            hidden =
+          drops_store kind ty value b hidden (type_is_laid_out s.old term ty typed)
+      hidden_place {value} _ (by_pointer (of_constant own _ found _) _) small _ =
+          let p : ltb value (2 ^ 31) ≡ true = grind_qf only small in
+          absurd (none-ne-some own (rw p at found))
+      hidden_place _ (by_folding _ _ (to_field is _) _) _ hidden = absurd (cc only (is, hidden.0))
+      hidden_place _ (by_folding _ _ (to_element is _ _) _) _ hidden =
+          absurd (cc only (is, hidden.0))
+      hidden_place _ (by_folding _ _ (to_further is _ _) _) _ hidden =
+          absurd (cc only (is, hidden.0))
+
+      swept_store : (place : Place) (b : Operand)
+          → (at s.old here).op ≡ Op.store
+          → PointsTo s.old (at s.old here).a (at s.old here).c place
+          → IsOperand s.old (at s.old here).b b
+          → Done (Mir.store (stored_to (at s.old here) place) b)
+      swept_store place b is points given =
+          let (step, hides) = suits s here is refl in
+          let inside = is_inside s here is refl in
+          by_use s here (kept_is_used s here is (refl, refl), step)
+            (λ _ stays nowhere.
+              let has = (s.checked here inside).moves stays in
+              let (target, tracked) = moved_pointer s inside (has.first (ap reads_a is)) points in
+              let (again, known) = moved_operand s inside (has.second (ap reads_b is)) given in
+              let same : (at (new s) (number s here)).ty ≡ (at s.old here).ty =
+                as_moved s (λ i. i.ty ≡ (at s.old here).ty) stays inside is refl in
+              kept_step s around here stays inside can _
+                (Mir.store (stored_to (at s.old here) (renamed_place s place)) (renamed s b)) plain
+                nowhere lands
+                (rw (← same) (
+                  stores (as_moved s (λ i. i.op ≡ Op.store) stays inside is refl)
+                    (as_moved s (λ i. PointsTo (new s) i.a i.c (renamed_place s place)) stays inside
+                      is target)
+                    (as_moved s (λ i. IsOperand (new s) i.b (renamed s b)) stays inside is again)))
+                (λ setting.
+                  by_alike_store setting (renaming s here) s.types s.old.types _ _
+                    (λ _ _ _ h. h.1.agree) (same_either _ (tracked here)) (known here)
+                    λ _ more _ _ (seen, h) widens.
+                      both_go_on
+                        (later_on s omega (joined more seen, widened s more widens.keeps h)))
+                λ _ _. refl)
+            λ unused dropped passes.
+              let (small, storage, idle) = rw unused at hides in
+              dropped_step s around here _ dropped passes lands
+                (hidden_place b points small (storage, idle))
+
+      swept_call : (named : FunctionRef) (operands : List Operand)
+          → (at s.old here).op ≡ Op.call
+          → Names s.old (at s.old here).c named
+          → AreOperands s.old (at s.old here).a (at s.old here).b operands
+          → HasType s.old x (at s.old here).ty
+          → Done (Mir.call x named operands)
+      swept_call named operands is names given typed =
+          let (used, nowhere) = suits s here is refl in
+          let inside = is_inside s here is refl in
+          let stays = used_is_kept s here used in
+          let (again, tracked) =
+            moved_list s inside is ((s.checked here inside).moves stays) refl given in
+          let news = map (renamed s) operands in
+          let (callee, known) = names_callee s.old names in
+          kept_step s around here stays inside can _ (Mir.call (name s x) named news) plain nowhere
+            lands
+            (in_own_name (λ y. Mir.call y named news)
+              (calls (as_moved s (λ i. i.op ≡ Op.call) stays inside is refl)
+                (as_moved s (λ i. Names (new s) i.c named) stays inside is (names_again names))
+                (as_moved s (λ i. AreOperands (new s) i.a i.b news) stays inside is again)
+                (typed_here stays inside typed)))
+            (λ setting.
+              by_alike_call setting (renaming s here) s.types s.old.types _ _ (λ _ _ _ h. h.1.agree)
+                (name s x) x named named callee (known, known) (tracked here)
+                (same_local_type here stays _ typed)
+                (writes_both setting x (local_is_named s here ∙ stays) (is_open here is refl)))
+            λ may _. named_keeps_to s.old may (name s x) news names
+
+      swept_other : (first : Statement)
+          → (at s.old here).op ≡ Op.other
+          → Copies s.old here first
+          → HasType s.old x (at s.old here).ty
+          → Done first
+      swept_other first is it typed =
+          let (step, removable) = suits s here is refl in
+          let inside = is_inside s here is refl in
+          by_use s here (kept_is_used s here is (refl, refl), step)
+            (λ _ stays nowhere.
+              let has = (s.checked here inside).moves stays in
+              let (again, tracked) = moved_list s inside is has refl it.operands in
+              let next = refilled filling (name s x) first in
+              let after = refilled_parts filling it.new_parts in
+              let (parted, target) =
+                refilled_leaf filling (name s x) first it.new_parts it.are_parts.1 in
+              let count = it.source.term_count in
+              let i = at s.old here in
+              let copied : Copies (new s) (number s here) next = record {
+                source = it.source;
+                old_parts = it.old_parts;
+                new_parts = after;
+                is_listed =
+                    as_moved s (λ j. get_elem? s.old.store.others j.c ≡ some it.source) stays inside
+                      is it.is_listed;
+                are_parts = (it.are_parts.0, parted);
+                same_form = it.same_form;
+                same_counts = (length-map it.new_parts.operands _ ∙ it.same_counts.0,
+                    length-map it.new_parts.mentions _ ∙ it.same_counts.1);
+                operands =
+                    as_moved s (λ j. AreOperands (new s) j.a j.b after.operands) stays inside is
+                      again;
+                is_inside =
+                    as_moved s (λ j. j.a + j.b + count ≤ length s.lists) stays inside is
+                      (omega (it.is_inside, s.more_lists));
+                mentions =
+                    as_moved s
+                      (λ j.
+                        Each (IsMention (new s)) (slice s.lists (j.a + j.b) count) after.mentions)
+                      stays inside is
+                      (mentions_again count (i.a + i.b) it.new_parts.mentions
+                        (λ index. has.terms it.source index is it.is_listed) it.mentions);
+                target = target ∙ names_local s here;
+              } in
+              kept_step s around here stays inside can _ next plain nowhere lands
+                (copies (as_moved s (λ j. j.op ≡ Op.other) stays inside is refl) copied
+                  (typed_here stays inside typed))
+                (λ setting.
+                  by_same_leaf setting _ _ _ _ next first after it.new_parts
+                    (parted, it.are_parts.1, refl)
+                    (λ now l m h. record {
+                      operands =
+                          each_reads_alike (renaming s here) now l m h.1.agree s.types s.old.types
+                            (tracked here);
+                      mentions = same_mentioned it.new_parts.mentions;
+                      targets = rw (target, it.target) (same_local_type here stays _ typed);
+                      same_program = refl;
+                    })
+                    (rw (target, it.target)
+                      (writes_both setting x (local_is_named s here ∙ stays)
+                        (is_open here is refl))))
+                λ may p. refilled_keeps_to filling may (name s x) first ∙ p)
+            λ unused dropped passes.
+              let was : is_removable it.source.statement ≡ true =
+                (rw unused at removable) it.source it.is_listed in
+              let is_so : is_removable first ≡ true =
+                sym (removable_left first)
+                ∙ ap removable_parts it.are_parts.1
+                ∙ ap is_removable it.same_form
+                ∙ ap removable_parts (sym it.are_parts.0)
+                ∙ removable_left it.source.statement
+                ∙ was in
+              let (e, shape, quiet) = removable_is_pure s.old.context first is_so in
+              subst Done (sym (shape ∙ ap (λ y. Mir.assign y e) it.target)) (
+                dropped_step s around here _ dropped passes lands (
+                  drops_value x e quiet (local_is_tracked s (suc here) here ∙ unused)
+                    (is_open here is refl)))
+
+      pub swept_act : {first : Statement} → Acts s.old here first → Done first
+      swept_act (computes {e} computed typed) = swept_value e computed typed
+      swept_act (steps {place} step reached typed) = swept_address place step reached typed
+      swept_act (sets {a} is within given) = swept_set a is within given
+      swept_act (stores {place} {b} is points given) = swept_store place b is points given
+      swept_act (calls {name = named} {arguments} is names given typed) =
+          swept_call named arguments is names given typed
+      swept_act (copies {new = first} is it typed) = swept_other first is it typed

@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A life that has a word's register can do without its slot, which stays where it is loaded from.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Scan use AreSources, Frees, registers, slots
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Kept use
+    found_is_found, same_assigned, same_lives, same_program, same_stack
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Ranges use still_shared
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Steps use keeps_lives, keeps_then, sets_slot
+from Rattle.flat.specs.Placed use IsPlaced, IsScanned, is_reloaded, layout
+from Rattle.flat.specs.Swept use HasTables, no_life, swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, builder-Builder as Builder, sweep-Life as Life
+from Rattle.flat_ir.specs.Program use Program, mentions, op_at
+from Rattle.flat_machine.specs.Allocated use AreHomes, Homes, IsAllocated, IsLaidOut, Occurs
+from Rattle.flat_machine.specs.Live use Item, defines, is_float, uses
+from RattleLanguage.Options use only_if
+from RattleLists.Cases use below_or_beyond, same_or_not
+from RattleLists.Elements use at_end, is_below, or_is, or_is as get_or_from_slice_get, still_at
+from RattleLists.Ends use length_next
+from native.Bool use eqb
+from native.List use get_elem?, get_elem? as slice_get, get_elem?-eq-get_or, length, set
+from std.Bool use cond, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some as Some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub frees_none : (s : Sweeper) → Frees s s
+frees_none _ = record {
+  keeps = record {
+    rest = refl;
+    count = refl;
+    ends = λ _. refl;
+    shares = λ _. refl;
+    partners = λ _. refl;
+  };
+  same_registers = refl;
+  each = λ _. inl refl;
+}
+
+pub frees_one : {old middle : Sweeper} (index : ℕ) (life : Life)
+    → Frees old middle
+    → slice_get middle.lives index ≡ Some life
+    → life.register < 16
+    → Frees old
+        (record middle { lives = set middle.lives index (record life { slot = 0xffffffff }) })
+frees_one {old} {middle} index life so_far found small =
+    let (changes, same) = sets_slot middle index life found 0xffffffff in
+    let own : registers old index ≡ life.register =
+      ap (λ (all : ℕ → ℕ). all index) so_far.same_registers
+      ∙ ap (λ (it : Life). it.register)
+          (get_or_from_slice_get middle.lives index no_life {a = life} found) in
+    record {
+      keeps = keeps_then so_far.keeps (keeps_lives middle index life _ found (refl, refl, refl));
+      same_registers = so_far.same_registers ∙ same;
+      each = λ other. elim (same_or_not other index) [
+        | inl is ↦ rw is (inr (changes.0, rw own small))
+        | inr differs ↦ rw (changes.1 other differs) (so_far.each other)
+      ];
+    }
+
+pub lists_one :
+    (s : Sweeper) (reloaded : List (ℕ × ℕ)) (sources : List ℕ) (count : ℕ) (entry : ℕ × ℕ)
+    (life : Life)
+    → AreSources s reloaded sources count
+    → slice_get reloaded count ≡ Some entry
+    → slice_get s.lives entry.0 ≡ Some life
+    → AreSources s reloaded (sources ++ [ life.slot ]) (count + 1)
+lists_one s reloaded sources count entry life (size, each) found read =
+    (omega only (size, length_next sources life.slot),
+      λ index other below there. elim (below_or_beyond index count) [
+        | inl earlier ↦
+            let had = get_elem?-eq-get_or sources 0xffffffff (rw size earlier) in
+            or_is _ index 0xffffffff (still_at sources [ life.slot ] index had)
+            ∙ each index other earlier there
+        | inr later ↦
+            let last : index ≡ count = omega only (below, later) in
+            let same : other ≡ entry =
+              cc only (rw last at there, found_is_found reloaded count entry found) in
+            rw (last, same, get_or_from_slice_get s.lives entry.0 no_life {a = life} read)
+              (or_is _ count 0xffffffff (rw (← size) (at_end sources life.slot)))
+      ])
+
+mod _ (b : Builder) {old new : Sweeper} (frees : Frees old new) (a : Allocator)
+    (scanned : IsScanned b old a) where
+  abbrev program : Program
+  program = swept b old
+
+  abbrev homes : Homes
+  homes = record scanned.homes {
+    slot = λ life. cond (eqb (slots new life) 0xffffffff) none (scanned.homes.slot life);
+  }
+
+  abbrev were : AreHomes program scanned.homes (layout b old a) scanned.placement
+  were = scanned.is_allocated.are_homes
+
+  had_slot :
+      (life offset : ℕ) → homes.slot life ≡ some offset → scanned.homes.slot life ≡ some offset
+  had_slot _ _ found = grind_qf only found
+
+  same_register : (life : ℕ) → registers new life ≡ registers old life
+  same_register life = ap (λ (all : ℕ → ℕ). all life) (sym frees.same_registers)
+
+  -- Unless it has a word's register.
+  keeps_slot : (it : Item)
+      → Occurs program scanned.homes it
+      → (homes.slot (homes.life it) ≡ scanned.homes.slot (homes.life it))
+        ⊎ ((register : ℕ) × (register < 16)
+            × (scanned.homes.register (homes.life it) ≡ some register))
+  keeps_slot it (position, occurs) =
+      let (register, slot) = rw (← scanned.has_lives) at (scanned.has_homes position it occurs) in
+      elim (frees.each (homes.life it)) [
+        | inl same ↦ inl (grind_qf only (same, slot))
+        | inr (_, small) ↦ inr (_, small, grind_qf only (small, register))
+      ]
+
+  are_homes : AreHomes program homes (layout b old a) scanned.placement
+  are_homes = record {
+    is_liveness = were.is_liveness;
+    have_homes = λ position it why.
+        let had = were.have_homes position it why in
+        record {
+          exists = λ (no_register, no_slot). elim (keeps_slot it (position, grind_qf only why)) [
+            | inl same ↦ had.exists (no_register, sym same ∙ no_slot)
+            | inr (_, _, held) ↦ cc only (held, no_register)
+          ];
+          is_framed = λ offset found. had.is_framed offset (had_slot _ offset found);
+        };
+    registers = were.registers;
+    slots = λ life offset found. were.slots life offset (had_slot life offset found);
+    wide_slots = λ it offset occurs float found.
+        let (high, alone) = were.wide_slots it offset occurs float (had_slot _ offset found) in
+        (high, λ other also. alone other (had_slot other _ also));
+    sources = were.sources;
+    writes_are_apart = were.writes_are_apart;
+    saves_are_apart = were.saves_are_apart;
+    slots_are_sources =
+        λ life offset found. were.slots_are_sources life offset (had_slot life offset found);
+    wide_sources = λ it offset occurs float found.
+        let (slot, alone) = were.wide_sources it offset occurs float found in
+        (elim (keeps_slot it occurs) [
+          | inl same ↦ same ∙ slot
+          | inr (register, small, held) ↦
+              let suits = rw float at (were.registers it register occurs held).0 in
+              absurd (grind_qf only (suits, small))
+        ],
+          alone);
+    writes_spare = were.writes_spare;
+    divisions_spare = were.divisions_spare;
+    calls_spare = were.calls_spare;
+    reloads_spare = were.reloads_spare;
+    arrivals_spare = were.arrivals_spare;
+    arrivals_are_new = were.arrivals_are_new;
+    reloads_have_slots = were.reloads_have_slots;
+  }
+
+  is_laid_out : IsLaidOut program homes (layout b old a) scanned.placement
+  is_laid_out =
+      let was = scanned.is_allocated.is_laid_out in
+      record {
+        is_placement = was.is_placement;
+        hides_unused = was.hides_unused;
+        may_call = was.may_call;
+        frames_calls = was.frames_calls;
+        waits = was.waits;
+        saves_kept = was.saves_kept;
+        saves_once = was.saves_once;
+        has_slots = was.has_slots;
+        holds_area = was.holds_area;
+        is_small = was.is_small;
+        is_aligned = was.is_aligned;
+      }
+
+  has_tables : HasTables b new
+  has_tables =
+      let was = scanned.has_tables in
+      let keeps = frees.keeps in
+      let same = λ (index : ℕ). ap (λ it. op_at it index) (same_program b keeps) in
+      record {
+        has_lives = rw (keeps.count, same_assigned b keeps) was.has_lives;
+        are_few = rw (same_assigned b keeps, same_stack b keeps) was.are_few;
+        sets = λ position op found kind. rw (keeps.ends position) (was.sets position op found kind);
+        only_values_share =
+            λ index. rw (keeps.shares index, same index) (was.only_values_share index);
+        only_values_spill = λ index inside.
+            rw (same index) (elim (was.only_values_spill index inside) [
+              | inl gives ↦ inl gives
+              | inr no_slot ↦ inr (grind_qf only (no_slot, frees.each index))
+            ]);
+      }
+
+  still_has : (life : ℕ)
+      → scanned.homes.slot life ≡ only_if (not (eqb (slots old life) 0xffffffff)) (slots old life)
+      → homes.slot life ≡ only_if (not (eqb (slots new life) 0xffffffff)) (slots new life)
+  still_has life had = grind_qf only (had, frees.each life)
+
+  mod _ (sources : List ℕ) (listed : AreSources old a.reloaded sources (length a.reloaded)) where
+    abbrev last : Allocator
+    last = record a { sources = sources }
+
+    same_reload : (call life : ℕ) → is_reloaded b old a call life ≡ is_reloaded b new last call life
+    same_reload _ life = rw (frees.keeps.ends life, same_register life) refl
+
+    pub is_placed : IsPlaced b new last
+    is_placed =
+        let keeps = frees.keeps in
+        let same_layout : layout b old a ≡ layout b new last = rw (same_stack b keeps) refl in
+        record {
+          homes = homes;
+          placement = scanned.placement;
+          is_allocated =
+              subst (λ it. IsAllocated it homes (layout b new last) scanned.placement)
+                (sym (same_program b keeps))
+                (subst (λ it. IsAllocated program homes it scanned.placement) same_layout
+                  (record { are_homes = are_homes; is_laid_out = is_laid_out }));
+          has_tables = has_tables;
+          lives_exist = record {
+            shared = still_shared keeps scanned.lives_exist.shared;
+            reloaded = rw keeps.count scanned.lives_exist.reloaded;
+            variables =
+                rw (same_program b keeps, same_assigned b keeps) scanned.lives_exist.variables;
+          };
+          has_lives = scanned.has_lives ∙ same_lives b keeps;
+          has_reloads = (scanned.has_reloads.0 ∙ fun_ext λ call. fun_ext (same_reload call),
+              scanned.has_reloads.1);
+          has_homes = λ position it why.
+              let (register, slot) =
+                scanned.has_homes position it (rw (same_program b keeps) at why) in
+              rw (← same_lives b keeps) (rw (same_register _) register, still_has _ slot);
+          has_reloaded_homes = λ call index entry found reloaded.
+              let (register, source, slot) =
+                scanned.has_reloaded_homes call index entry found
+                  (same_reload call entry.0 ∙ reloaded) in
+              (rw (same_register entry.0) register,
+                rw (listed.1 index entry (is_below a.reloaded index found) found) source,
+                still_has entry.0 slot);
+          is_listed = listed.0;
+          has_offsets = λ object mentioned.
+              scanned.has_offsets object
+                (subst (λ it. mentions it object ≡ true) (same_program b keeps) mentioned);
+        }

@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Vector operations whose operands read the same values.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use Locals, read, scalar_value
+from RattleDenotation.Vectors use as_vector, lane_of
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Intrinsic, Operand, Rvalue, Ty, constant, copy, intrinsic, offset, raw_pointer, works_on_lanes
+from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
+from RattleLanguage.Value use Value, any_bytes, uninit
+from RattleMirOptimizer.Operands use RvalueBy, in_intrinsic
+from RattleMirOptimizer.Proofs.Locals.Operands use rvalue_at_most
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_cases, at_most_first
+from RattleMirOptimizer.Proofs.Renaming use Kept, unchanged, was_faulty
+from RattleMirOptimizer.Proofs.Vectors use VectorsAlike
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, subst₂, ◌≡◌
+
+pub as_kept : {A : Type 0} {less more : Option A} → AtMost less more → Kept less more
+as_kept h = at_most_cases h Kept (λ _. was_faulty refl) λ _. unchanged refl
+
+abbrev IsScalar : Value → Type 0
+IsScalar value = as_vector value ≡ none
+
+of_constant :
+    (ty : Ty) (bits : ℕ) (value : Value) → constant_value ty bits ≡ some value → IsScalar value
+of_constant raw_pointer _ value p = subst IsScalar (some-injective _ value p) refl
+of_constant Ty.unit _ _ p = subst IsScalar (only_if_found _ _ p).1 refl
+of_constant Ty.bool _ _ p = subst IsScalar (only_if_found _ _ p).1 refl
+of_constant (Ty.int _) _ _ p = subst IsScalar (only_if_found _ _ p).1 refl
+of_constant (Ty.float _) _ _ p = subst IsScalar (only_if_found _ _ p).1 refl
+of_constant (Ty.maybe_nan _) _ _ p = subst IsScalar (only_if_found _ _ p).1 refl
+of_constant _ _ value never = absurd (none-ne-some value never)
+
+constant_is_scalar : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → scalar_value context ty bits ≡ some value
+    → IsScalar value
+constant_is_scalar context ty bits value p =
+    let (first, found, checked) = bind_found _ (λ it. only_if (has_type context it ty) it) p in
+    let (own, _, made) = bind_found (concrete context ty) _ found in
+    subst IsScalar (only_if_found (has_type context first ty) first checked).1
+      (by_type own first made)
+  where
+    by_type : (own : Concrete) (it : Value)
+        → elim own as (λ _. Option Value) [
+          | scalar known_type ↦ constant_value known_type bits
+          | maybe_uninit_of inner ↦
+              bind
+                (type_layout context ty)
+                λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+          | _ ↦ none
+        ]
+          ≡ some it
+        → IsScalar it
+    by_type (scalar known_type) it q = of_constant known_type bits it q
+    by_type (maybe_uninit_of _) _ q =
+        let (_, _, made) = bind_found (type_layout context ty) _ q in
+        subst IsScalar (only_if_found _ _ made).1 refl
+    by_type _ it never = absurd (none-ne-some it never)
+
+-- A constant stands for itself in every lane.
+pub read_in_lane : (context : Context) (locals : Locals) (count lane : ℕ) (a : Operand)
+    → bind (read context locals a) (lane_of count lane)
+      ≡ read context (λ x. bind (locals x) (lane_of count lane)) a
+read_in_lane _ _ _ _ (copy _) = refl
+read_in_lane context _ count lane (constant ty bits) = by_value (scalar_value context ty bits) refl
+  where
+    by_value : (found : Option Value)
+        → scalar_value context ty bits ≡ found
+        → bind found (lane_of count lane) ≡ found
+    by_value none _ = refl
+    by_value (some value) p = rw (constant_is_scalar context ty bits value p)
+
+same_kind : {R : Operand → Operand → Type 0} {e f : Rvalue}
+    → RvalueBy R e f
+    → works_on_lanes e ≡ works_on_lanes f
+same_kind (in_intrinsic {old} {new} name _) = by_name name
+  where
+    by_name :
+        (it : Intrinsic) → works_on_lanes (intrinsic it old) ≡ works_on_lanes (intrinsic it new)
+    by_name offset = refl
+    by_name _ = refl
+same_kind _ = refl
+
+if_both : {A : Type 0} (a b : Bool) {less more : Option A}
+    → a ≡ b
+    → AtMost less more
+    → Kept (cond a less none) (cond b more none)
+if_both true _ {less} {more} p h = subst (λ it. Kept less (cond it more none)) p (as_kept h)
+if_both false _ _ _ = was_faulty refl
+
+pub vectors_alike : (context : Context) (m l : Locals) {R : Operand → Operand → Type 0}
+    → ((a b : Operand) → R a b → AtMost (read context m a) (read context l b))
+    → (was is : Option Ty) → ((ty : Ty) → was ≡ some ty → is ≡ some ty)
+    → VectorsAlike context.declarations context.environment context.environment m l was is R
+        (RvalueBy R)
+vectors_alike context m l reads _ _ same = record {
+  reads = λ a b r. as_kept (reads a b r);
+  lanes = λ e f count lane r. if_both (works_on_lanes e) (works_on_lanes f) (same_kind r) (
+      rvalue_at_most context _ _
+        (λ a b q.
+          subst₂ AtMost (read_in_lane context m count lane a) (read_in_lane context l count lane b)
+            (at_most_first (lane_of count lane) (reads a b q)))
+        r);
+  destination = λ ty p. (ty, same ty p, refl);
+  built_lanes = λ _ _ _ _ _. refl;
+  read_lanes = λ _ _ _. refl;
+}

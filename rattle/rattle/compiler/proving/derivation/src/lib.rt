@@ -1,0 +1,169 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Chooses the typing rules that prove a typed body, and names their goals.
+//!
+//! `README.md` has the design, and `logic/checker` defines the rules.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.body.specs.Internal.Readers use HasNames };
+ghost { from Rattle.body.specs.Ranges use CanStart, IsInRange };
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.derivation.specs.Handles.Input use body_of };
+ghost { from Rattle.derivation.specs.Handles.Lookups use AreFor };
+ghost { from Rattle.derivation.specs.Handles.Sizes use IsOf };
+ghost { from Rattle.derivation.specs.Handles.Steps use IsBlamed };
+ghost { from Rattle.derivation.specs.Handles.Walk use IsAbout };
+ghost { from RattleLemmas.Results use IfErr, IfOk, OnOk };
+
+mod changes;
+mod chooser;
+mod context;
+mod join;
+mod last_uses;
+mod lifetime;
+mod lookups;
+mod mentions;
+mod names;
+mod operators;
+mod path;
+mod set;
+mod source;
+mod step;
+
+use base::Name;
+use body::{Point, Ranged};
+use borrowck::Solution;
+use chooser::{Input, choose};
+pub use context::State;
+pub use join::{Join, Part};
+pub use lifetime::Atoms;
+use lifetime::Lifetimes;
+use lookups::Lookups;
+pub use mentions::mentioned_at;
+pub use operators::is_checked_operator;
+use path::Paths;
+pub use path::Projection;
+pub use source::Source;
+pub use step::{Cause, Reason, Rule, Step};
+
+/// A statement that no rule allows is left to its author. So is each block or loop whose label, without
+/// its quote, is in `by_hand`. This fails if that takes in the whole function, or if the solution is for
+/// another body.
+pub fn derive_function(
+    source: Source<'_>,
+    solution: &Solution,
+    by_hand: &[Name],
+) -> Result<Derivation, Cause>
+    requires ranged { IsInRange source.function.now × CanStart source.function.now }
+    ensures steps { IfOk result (IsAbout source.function.now) }
+    ensures names { OnOk result (HasNames source.function.now) }
+    ensures cause { IfErr result λ it. IsBlamed source.function.now it.point }
+{
+    derive(source, solution, by_hand, false)
+}
+
+/// The same, for an `async` body. A linear one can't be canceled.
+pub fn derive_coroutine(
+    source: Source<'_>,
+    is_linear: bool,
+    solution: &Solution,
+    by_hand: &[Name],
+) -> Result<Derivation, Cause>
+    requires ranged { IsInRange source.function.now × CanStart source.function.now }
+    ensures steps { IfOk result (IsAbout source.function.now) }
+    ensures names { OnOk result (HasNames source.function.now) }
+    ensures cause { IfErr result λ it. IsBlamed source.function.now it.point }
+{
+    derive(source, solution, by_hand, !is_linear)
+}
+
+fn derive<'a>(
+    source: Source<'a>,
+    solution: &'a Solution,
+    by_hand: &'a [Name],
+    may_be_canceled: bool,
+) -> Result<Derivation, Cause>
+    requires ranged { IsInRange source.function.now × CanStart source.function.now }
+    ensures steps { IfOk result (IsAbout source.function.now) }
+    ensures names { OnOk result (HasNames source.function.now) }
+    ensures cause { IfErr result λ it. IsBlamed source.function.now it.point }
+{
+    let function = Ranged::proved(source.function());
+    let found: Option<Lookups<'a>> = Lookups::new(&source, function);
+    match &found {
+        Some(lookups) => derive_in(
+            source,
+            function,
+            lookups,
+            solution,
+            by_hand,
+            may_be_canceled,
+        ),
+        None => Err(ill_formed()),
+    }
+}
+
+fn derive_in<'a>(
+    source: Source<'a>,
+    function: Ranged<'a>,
+    lookups: &'a Lookups<'a>,
+    solution: &'a Solution,
+    by_hand: &'a [Name],
+    may_be_canceled: bool,
+) -> Result<Derivation, Cause>
+    requires starts { CanStart (read function) }
+    requires lookups { AreFor (read function) lookups.now }
+    ensures steps { IfOk result (IsAbout (read function)) }
+    ensures names { OnOk result (HasNames (read function)) }
+    ensures cause { IfErr result λ it. IsBlamed (read function) it.point }
+{
+    match &Input::new(
+        source,
+        function,
+        lookups,
+        solution,
+        by_hand,
+        may_be_canceled,
+    ) {
+        Some(input) => choose(input),
+        None => Err(ill_formed()),
+    }
+}
+
+fn ill_formed() -> Cause
+    ensures { result.point.field-0 ≡ 0 }
+{
+    Cause::new(Reason::IllFormed, Point::from_index(0))
+}
+
+#[derive(Drop)]
+pub struct Derivation {
+    steps: Vec<Step>,
+    paths: Paths,
+    lifetimes: Lifetimes,
+}
+
+impl Derivation {
+    /// In the order that their statements are written.
+    pub fn steps(&self) -> &[Step]
+        ensures { result.now ≡ self.now.steps }
+    {
+        self.steps.as_slice()
+    }
+
+    fn empty(input: &Input<'_>) -> Self
+        ensures lifetimes { 0 < result.lifetimes }
+        ensures paths { IsOf (body_of input.now) result.paths }
+        ensures routes { result.paths.routes ≡ result.paths.places }
+    {
+        Derivation {
+            steps: Vec::new(),
+            paths: Paths::new(&input.source()),
+            lifetimes: Lifetimes::new(),
+        }
+    }
+}

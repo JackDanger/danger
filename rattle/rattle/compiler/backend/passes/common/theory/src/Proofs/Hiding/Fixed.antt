@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Something names only some blocks if and only if renaming the others leaves it as it is.
+
+from Prim.Native.Nat use suc, ◌+◌
+from RattleDenotation.Operations use
+    Call, Op, atomic, atomic_store, await_reply, call, compare_exchange, on_world, plain,
+    remap_pages, spawn, swap, system_call, update, update_if, wait
+from RattleDenotation.Platform use Buffer
+from RattleLanguage.Bytes use Bytes, byte_provenance
+from RattleLanguage.MemoryOp use expose, free_stack, free_thread_local, load, store, unmap_pages
+from RattleLanguage.Value use
+    BlockId, Byte, Pointer, Provenance, Value, Values, aggregate, any_bytes, byte, next_value,
+    no_provenance, no_values, ptr, to_block, to_values, uninit, unit
+from RattleMirOptimizer.BlockIds use
+    KeepsApart, in_buffer, in_byte, in_pointer, in_provenance, in_value, in_values
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use
+    Commutes, Reply, bytes_reply, in_bytes, in_operation, in_reply, pointer_reply, value_reply
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    AreNamed, Known, KnowsBytes, KnowsChange, KnowsList, KnowsOperation, KnowsProvenance,
+    KnowsReply, KnowsValue, KnowsValues
+from RattleTrees.Node use ◌⊕◌
+from native.Bool use eqb
+from native.List use drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Fixes : Known → (BlockId → BlockId) → Type 0
+Fixes known f = (id : BlockId) → known.has id ≡ true → f id ≡ id
+
+mod _ (known : Known) (f : BlockId → BlockId) (fixes : Fixes known f) where
+  known_provenance : (it : Provenance) → KnowsProvenance known it → it ≡ in_provenance f it
+  known_provenance (to_block id) p = ap to_block (sym (fixes id p))
+  known_provenance _ _ = refl
+
+  known_byte : (it : Byte) → KnowsProvenance known (byte_provenance it) → it ≡ in_byte f it
+  known_byte uninit _ = refl
+  known_byte (byte n it) p = ap (byte n) (known_provenance it p)
+
+  pub known_bytes : (it : Bytes) → KnowsBytes known it → it ≡ in_bytes f it
+  known_bytes it p = fun_ext λ i. known_byte (it i) (p i)
+
+  known_byte_list : (it : List Byte) → KnowsList known it → it ≡ map (in_byte f) it
+  known_byte_list [] _ = refl
+  known_byte_list (first ∷ rest) p = ap₂ ◌∷◌ (known_byte first p.0) (known_byte_list rest p.1)
+
+  known_pointer : (it : Pointer) → KnowsProvenance known it.provenance → it ≡ in_pointer f it
+  known_pointer it p = λ i. record it { provenance = known_provenance it.provenance p i }
+
+  mutual
+    pub known_value : (it : Value) → KnowsValue known it → it ≡ in_value f it
+    known_value (ptr it) p = ap ptr (known_pointer it p)
+    known_value (any_bytes ty bytes) p = ap (any_bytes ty) (known_byte_list bytes p)
+    known_value (aggregate ty variant fields) p = ap (aggregate ty variant) (known_values fields p)
+    known_value _ _ = refl
+
+    known_values : (it : Values) → KnowsValues known it → it ≡ in_values f it
+    known_values no_values _ = refl
+    known_values (next_value first rest) p =
+        ap₂ next_value (known_value first p.0) (known_values rest p.1)
+
+  pub known_list : (it : List Value) → KnowsValues known (to_values it) → it ≡ map (in_value f) it
+  known_list [] _ = refl
+  known_list (first ∷ rest) p = ap₂ ◌∷◌ (known_value first p.0) (known_list rest p.1)
+
+  pub known_reply : (it : Reply) → KnowsReply known it → it ≡ in_reply f it
+  known_reply (bytes_reply it) p = ap bytes_reply (known_bytes it p)
+  known_reply (pointer_reply it) p = ap pointer_reply (known_pointer it p)
+  known_reply (value_reply it) p = ap value_reply (known_value it p)
+  known_reply _ _ = refl
+
+abbrev swapping : (a b : BlockId) → BlockId → BlockId
+swapping a b id = cond (eqb id a) b (cond (eqb id b) a id)
+
+swapping_keeps_apart : (a b : BlockId) → KeepsApart (swapping a b)
+swapping_keeps_apart _ _ _ _ = grind_qf
+
+abbrev id_in : Provenance → BlockId
+id_in (to_block id) = id
+id_in _ = 0
+
+abbrev first_byte : List Byte → Byte
+first_byte (first ∷ _) = first
+first_byte [] = uninit
+
+abbrev rest_of : {A : Type 0} → List A → List A
+rest_of (_ ∷ rest) = rest
+rest_of [] = []
+
+abbrev first_value : List Value → Value
+first_value (first ∷ _) = first
+first_value [] = unit
+
+abbrev first_field : Values → Value
+first_field (next_value first _) = first
+first_field no_values = unit
+
+abbrev other_fields : Values → Values
+other_fields (next_value _ rest) = rest
+other_fields no_values = no_values
+
+abbrev provenance_of : Value → Provenance
+provenance_of (ptr it) = it.provenance
+provenance_of _ = no_provenance
+
+abbrev bytes_of : Value → List Byte
+bytes_of (any_bytes _ it) = it
+bytes_of _ = []
+
+abbrev fields_of : Value → Values
+fields_of (aggregate _ _ it) = it
+fields_of _ = no_values
+
+mod _ (known : Known) where
+  abbrev Stays : {A : Type 0} → ((BlockId → BlockId) → A → A) → A → Type 0
+  Stays moved it = (f : BlockId → BlockId) → KeepsApart f → Fixes known f → it ≡ moved f it
+
+  fixed_provenance : (it : Provenance) → Stays in_provenance it → KnowsProvenance known it
+  fixed_provenance (to_block id) h = by_test (known.has id) refl
+    where
+      other : BlockId
+      other = suc (id + known.bound)
+
+      by_test : (b : Bool) → known.has id ≡ b → known.has id ≡ true
+      by_test true p = p
+      by_test false p =
+          let fixes : Fixes known (swapping id other) =
+            λ x q. grind_qf only (p, q, known.is_below x q) in
+          let moved : id ≡ swapping id (suc (id + known.bound)) id =
+            ap id_in (h (swapping id other) (swapping_keeps_apart id other) fixes) in
+          absurd (grind_qf only moved)
+  fixed_provenance _ _ = tt
+
+  fixed_byte : (it : Byte) → Stays in_byte it → KnowsProvenance known (byte_provenance it)
+  fixed_byte uninit _ = tt
+  fixed_byte (byte _ it) h = fixed_provenance it λ f a b. ap byte_provenance (h f a b)
+
+  pub fixed_bytes : (it : Bytes)
+      → ((f : BlockId → BlockId) → KeepsApart f → Fixes known f → it ≡ in_bytes f it)
+      → KnowsBytes known it
+  fixed_bytes it h i = fixed_byte (it i) λ f a b k. h f a b k i
+
+  fixed_byte_list : (it : List Byte) → Stays (λ f. map (in_byte f)) it → KnowsList known it
+  fixed_byte_list [] _ = tt
+  fixed_byte_list (first ∷ rest) h = (fixed_byte first λ f a b. ap first_byte (h f a b),
+      fixed_byte_list rest λ f a b. ap rest_of (h f a b))
+
+  mutual
+    pub fixed_value : (it : Value)
+        → ((f : BlockId → BlockId) → KeepsApart f → Fixes known f → it ≡ in_value f it)
+        → KnowsValue known it
+    fixed_value (ptr it) h = fixed_provenance it.provenance λ f a b. ap provenance_of (h f a b)
+    fixed_value (any_bytes _ bytes) h = fixed_byte_list bytes λ f a b. ap bytes_of (h f a b)
+    fixed_value (aggregate _ _ fields) h = fixed_values fields λ f a b. ap fields_of (h f a b)
+    fixed_value _ _ = tt
+
+    fixed_values : (it : Values) → Stays in_values it → KnowsValues known it
+    fixed_values no_values _ = tt
+    fixed_values (next_value first rest) h = (fixed_value first λ f a b. ap first_field (h f a b),
+        fixed_values rest λ f a b. ap other_fields (h f a b))
+
+  fixed_list :
+      (it : List Value) → Stays (λ f. map (in_value f)) it → KnowsValues known (to_values it)
+  fixed_list [] _ = tt
+  fixed_list (first ∷ rest) h = (fixed_value first λ f a b. ap first_value (h f a b),
+      fixed_list rest λ f a b. ap rest_of (h f a b))
+
+pub fixed_buffers : (known : Known) (buffers : List Buffer)
+    → ((f : BlockId → BlockId) → KeepsApart f → Fixes known f → buffers ≡ map (in_buffer f) buffers)
+    → AreNamed known buffers
+fixed_buffers _ [] _ = tt
+fixed_buffers known (first ∷ rest) h =
+    (fixed_value known (ptr first.start) λ f a b.
+        ap
+          (λ (it : List Buffer). elim it as (λ _. Value) [
+            | one ∷ _ ↦ ptr one.start
+            | [] ↦ ptr first.start
+          ])
+          (h f a b),
+      fixed_buffers known rest λ f a b. ap (drop 1) (h f a b))
+
+fixed_change : (known : Known) (change : Bytes → Bytes)
+    → ((f : BlockId → BlockId)
+        → KeepsApart f
+        → Fixes known f
+        → (old : Bytes) → change (in_bytes f old) ≡ in_bytes f (change old))
+    → KnowsChange known change
+fixed_change _ change h more old within p = fixed_bytes more (change old) λ f apart fixes.
+    ap change (known_bytes more f fixes old p) ∙ h f apart (λ id q. fixes id (within id q)) old
+
+abbrev target_of : (Op ⊕ Call).Operation → Provenance
+target_of (inl (on_world (plain (load it _ _)))) = it.provenance
+target_of (inl (on_world (plain (store it _ _ _)))) = it.provenance
+target_of (inl (on_world (plain (free_stack it _)))) = it.provenance
+target_of (inl (on_world (plain (free_thread_local it _)))) = it.provenance
+target_of (inl (on_world (plain (unmap_pages it _)))) = it.provenance
+target_of (inl (on_world (plain (expose it)))) = it.provenance
+target_of (inl (on_world (remap_pages it _ _))) = it.provenance
+target_of (inl (on_world (atomic _ _ it _))) = it.provenance
+target_of (inl (on_world (wait it _ _))) = it.provenance
+target_of _ = no_provenance
+
+abbrev written_by : (Op ⊕ Call).Operation → Bytes
+written_by (inl (on_world (plain (store _ _ _ it)))) = it
+written_by (inl (on_world (atomic _ (atomic_store it) _ _))) = it
+written_by (inl (on_world (atomic _ (swap it) _ _))) = it
+written_by (inl (on_world (atomic _ (compare_exchange _ it) _ _))) = it
+written_by _ = λ _. uninit
+
+abbrev passed_by : (Op ⊕ Call).Operation → List Value
+passed_by (inl (spawn (call _ it _) _)) = it
+passed_by (inl (system_call _ it)) = it
+passed_by (inr (call _ it _)) = it
+passed_by _ = []
+
+abbrev filled_by : (Op ⊕ Call).Operation → List Buffer
+filled_by (inl (on_world (await_reply it))) = it.filled
+filled_by _ = []
+
+mod _ (known : Known) where
+  abbrev IsFixed : (Op ⊕ Call).Operation → Type 0
+  IsFixed o =
+      (f : BlockId → BlockId) → KeepsApart f → Fixes known f → (o ≡ in_operation f o) × Commutes f o
+
+  aims : (o : (Op ⊕ Call).Operation) (it : Provenance)
+      → ((f : BlockId → BlockId) → target_of (in_operation f o) ≡ in_provenance f it)
+      → target_of o ≡ it
+      → IsFixed o
+      → KnowsProvenance known it
+  aims _ it moved is h =
+      fixed_provenance known it λ f a b. sym is ∙ ap target_of (h f a b).0 ∙ moved f
+
+  pub fixed_operation : (o : (Op ⊕ Call).Operation)
+      → ((f : BlockId → BlockId)
+          → KeepsApart f
+          → Fixes known f
+          → (o ≡ in_operation f o) × Commutes f o)
+      → KnowsOperation known o
+  fixed_operation (inl (on_world (plain (load _ _ _)))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (plain (store _ _ _ new)))) h =
+      (aims _ _ (λ _. refl) refl h, fixed_bytes known new λ f a b. ap written_by (h f a b).0)
+  fixed_operation (inl (on_world (plain (free_stack _ _)))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (plain (free_thread_local _ _)))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (plain (unmap_pages _ _)))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (plain (expose _)))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (remap_pages _ _ _))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (atomic _ (atomic_store new) _ _))) h =
+      (fixed_bytes known new λ f a b. ap written_by (h f a b).0, aims _ _ (λ _. refl) refl h)
+  fixed_operation (inl (on_world (atomic _ (swap new) _ _))) h =
+      (fixed_bytes known new λ f a b. ap written_by (h f a b).0, aims _ _ (λ _. refl) refl h)
+  fixed_operation (inl (on_world (atomic _ (compare_exchange _ new) _ _))) h =
+      (fixed_bytes known new λ f a b. ap written_by (h f a b).0, aims _ _ (λ _. refl) refl h)
+  fixed_operation (inl (on_world (atomic _ (update change) _ _))) h =
+      (fixed_change known change λ f a b. (h f a b).1, aims _ _ (λ _. refl) refl h)
+  fixed_operation (inl (on_world (atomic _ (update_if _ change) _ _))) h =
+      (fixed_change known change λ f a b. (h f a b).1, aims _ _ (λ _. refl) refl h)
+  fixed_operation (inl (on_world (atomic _ _ _ _))) h = (tt, aims _ _ (λ _. refl) refl h)
+  fixed_operation (inl (on_world (wait _ _ _))) h = aims _ _ (λ _. refl) refl h
+  fixed_operation (inl (on_world (await_reply it))) h =
+      fixed_buffers known it.filled λ f a b. ap filled_by (h f a b).0
+  fixed_operation (inl (spawn (call _ it _) _)) h =
+      fixed_list known it λ f a b. ap passed_by (h f a b).0
+  fixed_operation (inl (system_call _ it)) h = fixed_list known it λ f a b. ap passed_by (h f a b).0
+  fixed_operation (inr (call _ it _)) h = fixed_list known it λ f a b. ap passed_by (h f a b).0
+  fixed_operation _ _ = tt

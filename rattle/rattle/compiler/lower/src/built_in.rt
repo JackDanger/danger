@@ -1,0 +1,676 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The types and impls that no source declares.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_BUILT_IN_PARTS };
+ghost { from Rattle.lower.specs.BuiltIn use bundle_id };
+ghost { use Rattle.lower.specs.BuiltIns as spec };
+ghost { from Rattle.lower.specs.BuiltIns use from, in_turn, type_over };
+ghost { from Rattle.lower.specs.Internal.Constants use HasLibrary };
+ghost { from Rattle.lower.specs.Internal.Families use id_of };
+ghost { from Rattle.lower.specs.Internal.Providing use Adds, AddsImpl };
+ghost { from Rattle.lower.specs.Internal.Ready use lang_by, world_by };
+ghost { from Rattle.lower.specs.Lowers use OnlyGrows };
+ghost { from Rattle.lower.specs.Making use count_to };
+ghost { from Rattle.lower.types use context-Error as Error };
+ghost { from Rattle.mir.specs.Bodies use append, body_of };
+ghost { from Rattle.mir.specs.Items use function_of, generics_of };
+ghost { from Rattle.mir.specs.Meaning use rvalue_of, ty_of };
+ghost { from Rattle.mir.types use item-Entry as Entry_variants_, rvalue-Operand as mir_Operand_ };
+ghost { from Rattle.types.specs.Checks.Declarable use TakesReceiver };
+ghost { from Rattle.types.specs.Items use find };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { use RattleTypeCheck.Headers as Check };
+ghost { from std.List use List as prelude_List_, map };
+
+use crate::checked::{nth, plus};
+use crate::erasure::trait_item;
+use crate::{Context, Error, Header, Kind, Lowered, Signature, supplied};
+use base::ItemId;
+use limits::MAX_BUILT_IN_PARTS;
+use mir::{
+    BinaryOp, BodyBuf, Declaration, Function, FunctionRef, GenericArg, Generics, Impl, List, Local,
+    Method, MethodBuf, Mode, Operand, PackedFunction, Place, Projection, Rvalue, Statement, Term,
+    TermBuf, TermIndex, Ty, TypeDefinition, VariantBuf,
+};
+use types::{Head, ItemKind, Items, LangItem};
+
+/// Each comment lists the generic parameters. A number is how many fields or parameters there are.
+#[derive(Clone, Copy)]
+pub(crate) enum BuiltIn {
+    Never,
+    /// The fields.
+    Tuple(usize),
+    /// `Self` and its witnesses, which are also the parts.
+    Bundle(usize),
+    /// The type.
+    DropNothing,
+    /// The fields, and then their witnesses.
+    DropTuple(usize),
+    /// The element, the length, and the element's witness.
+    DropArray,
+    /// What an owning reference points to, and its witness.
+    DropOwner,
+    /// For this `Fn` trait of a function pointer: the result, and then the parameters.
+    CallPointer(ItemId, usize),
+}
+
+/// The ids that are kept for the built-in items and their methods, which no other path may have.
+pub fn built_in_ids(items: &Items) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    push_ids(BuiltIn::Never, 0, &mut ids);
+    push_ids(BuiltIn::DropNothing, 0, &mut ids);
+    push_ids(BuiltIn::DropArray, 0, &mut ids);
+    push_ids(BuiltIn::DropOwner, 0, &mut ids);
+    push_ids(BuiltIn::Tuple(0), MAX_BUILT_IN_PARTS, &mut ids);
+    push_ids(BuiltIn::Bundle(0), MAX_BUILT_IN_PARTS, &mut ids);
+    push_ids(BuiltIn::DropTuple(0), MAX_BUILT_IN_PARTS, &mut ids);
+    for lang in [LangItem::Fn, LangItem::FnMut, LangItem::FnOnce] {
+        if let Some(trait_id) = items.lang(lang) {
+            push_ids(
+                BuiltIn::CallPointer(trait_id, 0),
+                MAX_BUILT_IN_PARTS,
+                &mut ids,
+            );
+        }
+    }
+    ids
+}
+
+fn push_ids(first: BuiltIn, max_arity: u32, out: &mut Vec<ItemId>) {
+    let mut id = first.id();
+    for _ in 0..=max_arity {
+        out.push(id);
+        out.push(id.child("method"));
+        id = id.child("_");
+    }
+}
+
+impl BuiltIn {
+    ghost { from Rattle.limits.specs.TheConstants use MAX_BUILT_IN_PARTS };
+    ghost { from Rattle.lower.specs.BuiltIn use with_arity };
+    ghost { from Rattle.lower.specs.Internal.Families use arity_of, id_of };
+    ghost { from Rattle.lower.specs.Internal.Providing use kinds_of };
+    ghost { from Rattle.lower.specs.Typing use kind_of };
+    ghost { from Rattle.lower.types use context-Error as Error };
+    ghost { from RattleLemmas.Results use MatchResult };
+    ghost { from std.List use map };
+
+    pub(crate) fn checked_id(self) -> Result<ItemId, Error>
+        ensures {
+            MatchResult result
+              (λ id. (id ≡ id_of self) × (arity_of self ≤ MAX_BUILT_IN_PARTS))
+              (λ error. (error ≡ Error.TooManyParts) × (MAX_BUILT_IN_PARTS < arity_of self))
+        }
+    {
+        if self.family().1 > MAX_BUILT_IN_PARTS as usize {
+            Err(Error::TooManyParts)
+        } else {
+            Ok(self.id())
+        }
+    }
+
+    pub(crate) fn id(self) -> ItemId
+        ensures { result ≡ id_of self }
+    {
+        let (mut id, arity) = self.family();
+        for _ in 0..arity {
+            id = id.child("_");
+        }
+        id
+    }
+
+    fn kinds(self, drop_trait: ItemId) -> Vec<Kind>
+        requires { arity_of self ≤ MAX_BUILT_IN_PARTS }
+        ensures { map kind_of result ≡ kinds_of drop_trait self }
+    {
+        // How many types come first, and how many of those then have a witness of `Drop`.
+        let (types, dropped) = match self {
+            BuiltIn::Never => (0, 0),
+            BuiltIn::Tuple(arity) => (arity, 0),
+            BuiltIn::Bundle(_) | BuiltIn::DropNothing => (1, 0),
+            BuiltIn::DropTuple(arity) => (arity, arity),
+            BuiltIn::DropArray | BuiltIn::DropOwner => (1, 1),
+            BuiltIn::CallPointer(_, arity) => (arity.saturating_add(1), 0),
+        };
+
+        let mut kinds = Vec::new();
+        for _ in 0..types {
+            kinds.push(Kind::Type);
+        }
+        match self {
+            BuiltIn::DropArray => kinds.push(Kind::Constant),
+            BuiltIn::Bundle(arity) => {
+                for _ in 1..arity {
+                    kinds.push(Kind::AnyWitness);
+                }
+            }
+            _ => {}
+        }
+        for ty in 0..dropped as u32 {
+            kinds.push(Kind::Witness(drop_trait, vec![(vec![0], ty)]));
+        }
+        kinds
+    }
+
+    /// No source path has braces in it.
+    fn family(self) -> (ItemId, usize)
+        ensures id { with_arity result.0 result.1 ≡ id_of self }
+        ensures arity { result.1 ≡ arity_of self }
+    {
+        match self {
+            BuiltIn::Never => (ItemId::root("{never}"), 0),
+            BuiltIn::Tuple(arity) => (ItemId::root("{tuple}"), arity),
+            BuiltIn::Bundle(arity) => (ItemId::root("{bundle}"), arity),
+            BuiltIn::DropNothing => (ItemId::root("{drop nothing}"), 0),
+            BuiltIn::DropTuple(arity) => (ItemId::root("{drop tuple}"), arity),
+            BuiltIn::DropArray => (ItemId::root("{drop array}"), 0),
+            BuiltIn::DropOwner => (ItemId::root("{drop owner}"), 0),
+            BuiltIn::CallPointer(trait_id, arity) => (trait_id.child("{pointer}"), arity),
+        }
+    }
+}
+
+impl<'a> Context<'a> {
+    ghost { from Rattle.lower.specs.Internal.Constants use HasLibrary };
+    ghost { from Rattle.lower.specs.BuiltIns use AddsBuiltIns, AreBuiltInHeaders, RefusesBuiltIns };
+    ghost { from Rattle.lower.specs.Internal.Ready use lang_by };
+    ghost { from RattleLemmas.Results use MatchResult };
+    ghost { from Rattle.types.specs.Items use find };
+    ghost { from Rattle.lower.specs.Lowers use OnlyGrows };
+
+    /// A program needs these once, so they go with the crate that defines `Drop`.
+    pub(crate) fn built_ins_in(&self, out: &mut Lowered) -> Result<(), Error>
+        requires { HasLibrary self.now }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures adds {
+            MatchResult result
+              (λ _. AddsBuiltIns (find self.now.items.now) (lang_by self.now) out.old out.new)
+              (RefusesBuiltIns (find self.now.items.now) (lang_by self.now))
+        }
+    {
+        let drop_trait = self.lang(LangItem::Drop)?;
+
+        declare_type(out, BuiltIn::Never, 0, &VariantBuf::new());
+        declare_drop(
+            out,
+            drop_trait,
+            BuiltIn::DropNothing,
+            &over(1, &only(&Term::Type(Ty::Term(0)))),
+            BodyBuf::new(),
+        );
+        drop_array(out, drop_trait);
+        drop_owner(out, drop_trait);
+
+        for arity in 1..MAX_BUILT_IN_PARTS + 1 {
+            let mut variants = VariantBuf::new();
+            variants.push(&List::new(&types_in(0, arity)));
+            declare_type(out, BuiltIn::Tuple(arity as usize), arity, &variants);
+            drop_tuple(out, drop_trait, arity);
+            bundle(out, arity);
+        }
+
+        for lang in [LangItem::Fn, LangItem::FnMut, LangItem::FnOnce] {
+            if let Some(trait_id) = self.items.lang(lang) {
+                for arity in 0..MAX_BUILT_IN_PARTS + 1 {
+                    call_pointer(out, trait_id, takes_reference(self, trait_id), arity);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The headers of all that `built_ins` adds.
+    pub(crate) fn built_in_headers_in(&self) -> Result<Vec<(ItemId, Header)>, Error>
+        requires { HasLibrary self.now }
+        ensures {
+            MatchResult result
+              (λ it. AreBuiltInHeaders (find self.now.items.now) (lang_by self.now) it)
+              (RefusesBuiltIns (find self.now.items.now) (lang_by self.now))
+        }
+    {
+        let drop_trait = self.lang(LangItem::Drop)?;
+        let mut code = Lowered::new();
+        self.built_ins_in(&mut code)?;
+
+        let mut impls = Vec::new();
+        impls.push(BuiltIn::DropNothing);
+        impls.push(BuiltIn::DropArray);
+        impls.push(BuiltIn::DropOwner);
+
+        let mut headers = Vec::new();
+        headers.push((BuiltIn::Never.id(), Header::Type(Vec::new())));
+        for arity in 1..MAX_BUILT_IN_PARTS as usize + 1 {
+            let (tuple, bundle) = (BuiltIn::Tuple(arity), BuiltIn::Bundle(arity));
+            headers.push((tuple.id(), Header::Type(tuple.kinds(drop_trait))));
+            headers.push((bundle.id(), Header::Impl(bundle.kinds(drop_trait))));
+            headers.push((
+                bundle.id(),
+                Header::Trait(only_parts(bundle.kinds(drop_trait)), Vec::new()),
+            ));
+            impls.push(BuiltIn::DropTuple(arity));
+        }
+
+        for lang in [LangItem::Fn, LangItem::FnMut, LangItem::FnOnce] {
+            if let Some(trait_id) = self.items.lang(lang) {
+                for arity in 0..MAX_BUILT_IN_PARTS as usize + 1 {
+                    impls.push(BuiltIn::CallPointer(trait_id, arity));
+                }
+            }
+        }
+
+        for &which in &impls {
+            let method = which.id().child("method");
+            headers.push((which.id(), Header::Impl(which.kinds(drop_trait))));
+            for function in code.functions() {
+                if function.0 == method {
+                    headers.push((
+                        method,
+                        Header::Function(signature_of(&function.1, which.kinds(drop_trait))),
+                    ));
+                }
+            }
+        }
+        Ok(headers)
+    }
+}
+
+fn takes_reference(cx: &Context<'_>, trait_id: ItemId) -> bool
+    requires library { HasLibrary cx.now }
+    requires takes { TakesReceiver (world_by cx.now) trait_id }
+    ensures { result ≡ spec.takes_reference (find cx.now.items.now) (lang_by cx.now) trait_id }
+{
+    let method = nth(trait_item(cx, trait_id).1.methods(), 0);
+    let item = cx.items.find(method).unwrap();
+    let ItemKind::Function(signature) = item.kind() else {
+        unreachable!()
+    };
+    let table = item.own_table();
+    let receiver = nth(table.children_at(signature.ty()), 1);
+    matches!(table.head_at(receiver), Head::Reference(_))
+}
+
+fn over(parameter_count: u32, terms: &TermBuf) -> Generics<'_>
+    ensures count { result.parameter_count ≡ parameter_count }
+    ensures terms { result.terms ≡ terms.now }
+{
+    Generics {
+        parameter_count,
+        terms: terms.as_list(),
+    }
+}
+
+fn only(term: &Term<'_>) -> TermBuf
+    ensures { result ≡ [ term.now ] }
+{
+    let mut terms = TermBuf::new();
+    terms.push(term);
+    terms
+}
+
+fn only_parts(parts: Vec<Kind>) -> Signature
+    ensures generics { generics_of result.function.generics ≡ spec.over 1 [] }
+    ensures kinds { result.kinds ≡ parts }
+{
+    let (terms, none) = (TermBuf::new(), Vec::new());
+    Signature::new(over(1, &terms), parts, &none, Ty::Unit)
+}
+
+fn signature_of(packed: &PackedFunction, kinds: Vec<Kind>) -> Signature
+    ensures generics { result.function.generics ≡ packed.now.generics }
+    ensures kinds { result.kinds ≡ kinds }
+    ensures parameters { result.function.parameters ≡ packed.now.parameters }
+    ensures returns { result.function.result ≡ packed.now.result }
+{
+    let function = packed.get();
+    let mut parameters = Vec::new();
+    for ty in function.parameters.clone() {
+        parameters.push(ty);
+    }
+    Signature::new(
+        copy_of(&function.generics),
+        kinds,
+        &parameters,
+        function.result,
+    )
+}
+
+fn copy_of<'t>(generics: &Generics<'t>) -> Generics<'t>
+    ensures { result ≡ generics.now }
+{
+    Generics {
+        parameter_count: generics.parameter_count,
+        terms: generics.terms.clone(),
+    }
+}
+
+pub(crate) fn terms_in(start: TermIndex, end: TermIndex) -> Vec<TermIndex>
+    requires { start ≤ end }
+    ensures below { All (λ term. term < end) result }
+    ensures value { result ≡ from start (end - start) }
+    ensures counted { start ≡ 0 → result ≡ count_to end }
+{
+    let mut terms = Vec::new();
+    for term in start..end {
+        terms.push(term);
+    }
+    terms
+}
+
+fn types_in(start: TermIndex, end: TermIndex) -> Vec<Ty>
+    requires { start ≤ end }
+    ensures { map ty_of result ≡ map Mir.generic (from start (end - start)) }
+{
+    let mut types = Vec::new();
+    for term in start..end {
+        types.push(Ty::Term(term));
+    }
+    types
+}
+
+fn declare_type(out: &mut Lowered, which: BuiltIn, arity: u32, variants: &VariantBuf)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds {
+        Adds out.old out.new [] [ (id_of which, type_over arity (map (map ty_of) variants.now)) ]
+    }
+{
+    let definition = TypeDefinition {
+        generics: Generics {
+            parameter_count: arity,
+            terms: List::empty(),
+        },
+        variants: variants.as_list(),
+        repr: mir::Repr::default(),
+        hides_niche: false,
+    };
+    out.declare(which.id(), &Declaration::Type(definition));
+}
+
+fn bundle(out: &mut Lowered, arity: u32)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds { Adds out.old out.new [] [ (bundle_id arity, spec.bundle arity) ] }
+{
+    let (id, parts) = (BuiltIn::Bundle(arity as usize).id(), terms_in(0, arity));
+    let methods = MethodBuf::new();
+    out.declare(
+        id,
+        &Declaration::Impl(Impl {
+            trait_id: id,
+            generics: Generics {
+                parameter_count: arity,
+                terms: List::empty(),
+            },
+            parts: List::new(&parts),
+            methods: methods.as_list(),
+            constants: List::empty(),
+        }),
+    );
+}
+
+/// An impl with one method of its own, and the same generics as that method.
+fn declare_impl<'t>(
+    out: &mut Lowered,
+    trait_id: ItemId,
+    which: BuiltIn,
+    parts: &'t [TermIndex],
+    method: &Function<'t>,
+)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds {
+        (kinds : prelude_List_ Check.Kind)
+        → method.now.entry ≡ Entry_variants_.Start
+        → AddsImpl out.old out.new (record {
+          id = id_of which;
+          trait = trait_id;
+          kinds = kinds;
+          parts = parts.now;
+          method = function_of method.now;
+        })
+    }
+{
+    let (function, arguments) = (
+        which.id().child("method"),
+        terms_in(0, method.generics.parameter_count),
+    );
+    let mut methods = MethodBuf::new();
+    methods.push(&Method {
+        function,
+        arguments: List::new(&arguments),
+    });
+
+    supplied::add_to(&mut methods, trait_id);
+
+    out.define(function, method);
+    out.declare(
+        which.id(),
+        &Declaration::Impl(Impl {
+            trait_id,
+            generics: copy_of(&method.generics),
+            parts: List::new(parts),
+            methods: methods.as_list(),
+            constants: List::empty(),
+        }),
+    );
+}
+
+// Every drop has these locals.
+const SELF: Local = 0;
+
+const TARGET: Local = 1;
+
+const NOTHING: Local = 2;
+
+const INDEX: Local = 3;
+
+const LENGTH: Local = 4;
+
+const HAS_MORE: Local = 5;
+
+/// `Self` is the first term after the parameters.
+fn declare_drop(
+    out: &mut Lowered,
+    drop_trait: ItemId,
+    which: BuiltIn,
+    generics: &Generics<'_>,
+    mut body: BodyBuf,
+)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds {
+        (kinds : prelude_List_ Check.Kind) (statements : prelude_List_ Mir.Statement)
+        → body_of body ≡ in_turn statements Mir.skip
+        → AddsImpl out.old out.new
+            (spec.drop_impl drop_trait (id_of which) kinds (generics_of generics.now) statements)
+    }
+{
+    body.push(&Statement::Return(Operand::Constant(Ty::Unit, 0)));
+
+    let (parameters, variables) = (
+        [Ty::NonNull],
+        [Ty::NonNull, Ty::Unit, Ty::Usize, Ty::Usize, Ty::Bool],
+    );
+    let method = Function {
+        generics: copy_of(generics),
+        parameters: List::new(&parameters),
+        result: Ty::Unit,
+        variables: List::new(&variables),
+        entry: mir::Entry::Start,
+        body: body.as_body(),
+    };
+    declare_impl(out, drop_trait, which, &[generics.parameter_count], &method);
+}
+
+fn in_self<'t>(ty: Ty, projections: &'t [Projection]) -> Place<'t>
+    ensures pointer { result.pointer ≡ mir_Operand_.Copy 0 }
+    ensures ty { result.ty ≡ ty }
+    ensures projections { result.projections ≡ projections.now }
+{
+    Place {
+        pointer: Operand::Copy(SELF),
+        ty,
+        projections: List::new(projections),
+    }
+}
+
+fn drop_at(body: &mut BodyBuf, drop_trait: ItemId, witness: TermIndex, address: Rvalue<'_>)
+    ensures {
+        body_of body.new
+        ≡ append
+            (body_of body.old)
+            (in_turn (spec.drop_at drop_trait witness (rvalue_of address)) Mir.skip)
+    }
+{
+    let method = FunctionRef::Method(GenericArg::Known(witness), drop_trait, 0, List::empty());
+    body.push(&Statement::Assign(TARGET, address));
+    body.push(&Statement::Call(NOTHING, method, List::new(&[Operand::Copy(TARGET)])));
+}
+
+fn drop_owner(out: &mut Lowered, drop_trait: ItemId)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds { AddsImpl out.old out.new (spec.drop_owner drop_trait) }
+{
+    let mut body = BodyBuf::new();
+    drop_at(
+        &mut body,
+        drop_trait,
+        1,
+        Rvalue::Load(in_self(Ty::NonNull, &[])),
+    );
+    declare_drop(
+        out,
+        drop_trait,
+        BuiltIn::DropOwner,
+        &over(2, &only(&Term::Type(Ty::NonNull))),
+        body,
+    );
+}
+
+fn drop_tuple(out: &mut Lowered, drop_trait: ItemId, arity: u32)
+    requires { arity ≤ MAX_BUILT_IN_PARTS }
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds { AddsImpl out.old out.new (spec.drop_tuple drop_trait arity) }
+{
+    let mut body = BodyBuf::new();
+    for field in 0..arity {
+        drop_at(
+            &mut body,
+            drop_trait,
+            plus(arity, field),
+            Rvalue::AddressOf(in_self(
+                Ty::Term(plus(arity, arity)),
+                &[Projection::Field(0, field)],
+            )),
+        );
+    }
+
+    let fields = terms_in(0, arity);
+    let terms = only(&Term::Named(BuiltIn::Tuple(arity as usize).id(), List::new(&fields)));
+    declare_drop(
+        out,
+        drop_trait,
+        BuiltIn::DropTuple(arity as usize),
+        &over(plus(arity, arity), &terms),
+        body,
+    );
+}
+
+fn drop_array(out: &mut Lowered, drop_trait: ItemId)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds { AddsImpl out.old out.new (spec.drop_array drop_trait) }
+{
+    let index = Operand::Copy(INDEX);
+
+    let mut step = BodyBuf::new();
+    drop_at(
+        &mut step,
+        drop_trait,
+        2,
+        Rvalue::AddressOf(in_self(Ty::Term(3), &[Projection::Element(index)])),
+    );
+    step.push(&Statement::Assign(
+        INDEX,
+        Rvalue::Binary(
+            BinaryOp::Add(Mode::Strict),
+            Ty::Usize,
+            index,
+            Operand::Constant(Ty::Usize, 1),
+        ),
+    ));
+    step.push(&Statement::Exit(0));
+
+    let mut turn = BodyBuf::new();
+    turn.push(&Statement::Assign(
+        HAS_MORE,
+        Rvalue::Binary(BinaryOp::Lt, Ty::Usize, index, Operand::Copy(LENGTH)),
+    ));
+    turn.push(&Statement::Cond(Operand::Copy(HAS_MORE), step.as_body(), mir::Body::empty()));
+    turn.push(&Statement::Return(Operand::Constant(Ty::Unit, 0)));
+
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(INDEX, Rvalue::Operand(Operand::Constant(Ty::Usize, 0))));
+    body.push(&Statement::Assign(LENGTH, Rvalue::ConstValue(1)));
+    body.push(&Statement::Loop(turn.as_body()));
+    declare_drop(
+        out,
+        drop_trait,
+        BuiltIn::DropArray,
+        &over(3, &only(&Term::Array(0, 1))),
+        body,
+    );
+}
+
+/// The locals are `self`, the tuple of arguments, the result, and then each argument.
+fn call_pointer(out: &mut Lowered, trait_id: ItemId, takes_reference: bool, arity: u32)
+    requires { arity ≤ MAX_BUILT_IN_PARTS }
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds { AddsImpl out.old out.new (spec.call_pointer trait_id takes_reference arity) }
+{
+    let (tuple, result, first_argument) = (1, 2, 3);
+
+    let mut body = BodyBuf::new();
+    if takes_reference {
+        body.push(&Statement::Assign(SELF, Rvalue::Load(in_self(Ty::NonNull, &[]))));
+    }
+
+    let mut operands = Vec::new();
+    for field in 0..arity {
+        body.push(&Statement::Assign(
+            plus(first_argument, field),
+            Rvalue::Extract(Operand::Copy(tuple), 0, field),
+        ));
+        operands.push(Operand::Copy(plus(first_argument, field)));
+    }
+    body.push(&Statement::Call(
+        result,
+        FunctionRef::Indirect(Operand::Copy(SELF)),
+        List::new(&operands),
+    ));
+    body.push(&Statement::Return(Operand::Copy(result)));
+
+    let (fields, variables) = (terms_in(1, plus(arity, 1)), types_in(0, plus(arity, 1)));
+    let parameters = [Ty::NonNull, Ty::Term(plus(arity, 2))];
+    let mut terms = only(&Term::Type(Ty::NonNull));
+    if arity == 0 {
+        terms.push(&Term::Type(Ty::Unit));
+    } else {
+        terms.push(&Term::Named(BuiltIn::Tuple(arity as usize).id(), List::new(&fields)));
+    }
+
+    let method = Function {
+        generics: over(plus(arity, 1), &terms),
+        parameters: List::new(&parameters),
+        result: Ty::Term(0),
+        variables: List::new(&variables),
+        entry: mir::Entry::Start,
+        body: body.as_body(),
+    };
+    declare_impl(
+        out,
+        trait_id,
+        BuiltIn::CallPointer(trait_id, arity as usize),
+        &[plus(arity, 1), 0, plus(arity, 2)],
+        &method,
+    );
+}

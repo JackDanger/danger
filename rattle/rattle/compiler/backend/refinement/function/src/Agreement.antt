@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How MIR's memory relates to the processor's. A block has the same address in both.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Processor use Encoding, Setting, in_cache
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from RattleLanguage.Options use any, bind, is_some, only_if
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Provenance, byte, no_provenance, to_block, uninit
+from RattleMemory.Memory use Block, Memory, has_address, holds_static, is_stack
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- MIR has more addresses than the processor does. A stack block that an optimizer keeps in
+-- registers goes in the stack's shadow, which is among the spare ones.
+abbrev pub shadow : Range → Range
+shadow real = range (2 ^ 63 + 2 ^ 15 * real.start) (2 ^ 15 * real.size)
+
+abbrev pub is_real : Block → Bool
+is_real block = ltb 0 block.addresses.start && ltb block.addresses.start (2 ^ 63)
+
+abbrev pub lies_on : (part : Range) → Range → Bool
+lies_on part addresses = is_inside addresses part || is_inside addresses (shadow part)
+
+abbrev pub has_byte : (address : ℕ) → Block → Bool
+has_byte address block = is_real block && has_address block address
+
+abbrev pub block_is : (Block → Bool) → Memory → BlockId → Bool
+block_is test memory id = elim (get_elem? memory id) [ some block ↦ test block | none ↦ false ]
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+  -- Other functions and threads can make sense of such a pointer.
+  abbrev pub IsPublic : Provenance → Type 0
+  IsPublic no_provenance = Unit
+  IsPublic (to_block id) = block_is is_real memory id ≡ true
+  IsPublic to_code = Describes to_code
+
+  abbrev pub Encodes : Encoding
+  Encodes uninit _ = Unit
+  Encodes (byte n provenance) actual = (actual ≡ n) × IsPublic provenance
+
+  abbrev pub Agree : (bytes : ℕ → ℕ) → Type 0
+  Agree bytes =
+      (id : BlockId) (block : Block) (address : ℕ)
+      → get_elem? memory id ≡ some block
+      → has_byte address block ≡ true
+      → Encodes (block.contents address) (bytes address)
+
+mod _ (setting : Setting) where
+  abbrev pub is_own : Block → Bool
+  is_own block = is_stack block.kind && lies_on setting.stack block.addresses
+
+  abbrev pub is_visible : Block → Bool
+  is_visible block = is_real block || is_own block
+
+  -- The part of the stack that MIR can't reach, for spills and return addresses.
+  abbrev pub is_private : Memory → (address : ℕ) → Bool
+  is_private memory address = in_range setting.stack address && not (any (has_byte address) memory)
+
+  -- What nobody else changes of a block on this thread's stack.
+  abbrev pub own_part : Memory → BlockId → Option Block
+  own_part memory id = bind (get_elem? memory id) λ block.
+      only_if (block.live && is_own block)
+        (cond (is_real block) (record block { contents = λ _. uninit; exposed = false }) block)
+
+  -- What other threads may do to memory, or a callee that has to keep only these private bytes.
+  pub record MayBecome (is_kept : (address : ℕ) → Bool) (memory : Memory) (bytes : ℕ → ℕ)
+      (new_memory : Memory) (new_bytes : ℕ → ℕ) : Type 0 where
+    pub same_addresses : (id : BlockId) (block : Block)
+        → get_elem? memory id ≡ some block
+        → is_visible block ≡ true
+        → (new : Block) × (get_elem? new_memory id ≡ some new)
+          × (new.kind ≡ block.kind)
+          × (new.addresses ≡ block.addresses)
+    pub same_stack_blocks : (id : BlockId) → own_part new_memory id ≡ own_part memory id
+    pub same_private_bytes : (address : ℕ)
+        → is_kept address ≡ true
+        → is_private memory address ≡ true
+        → new_bytes address ≡ bytes address
+
+  abbrev pub is_outside_mir : (address : ℕ) → Bool
+  is_outside_mir address = is_some (setting.image.bytes address) || in_cache setting.image address
+
+  -- What holds at all times. The linker proves it, and a backend may assume it.
+  pub record IsWellFormed (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+    pub has_bytes : (address : ℕ) → bytes address < 256
+    pub has_image : (address n : ℕ) → setting.image.bytes address ≡ some n → bytes address ≡ n
+    pub is_mapped : (address : ℕ)
+        → any (has_byte address) memory || in_range setting.stack address || is_outside_mir address
+          ≡ true
+        → x86_64.page_size ≤ address × address + x86_64.page_size < 2 ^ 47
+    pub image_is_apart : (address : ℕ)
+        → is_outside_mir address ≡ true
+        → in_range setting.stack address
+            || any (λ (block : Block). has_byte address block && block.writable) memory
+          ≡ false
+    pub cache_is_apart : (address : ℕ)
+        → in_cache setting.image address ≡ true
+        → any (has_byte address) memory || is_some (setting.image.bytes address) ≡ false
+    pub has_statics : (id : BlockId) (block : Block) (item : StaticId)
+        → get_elem? memory id ≡ some block
+        → holds_static item block ≡ true
+        → (is_real block ≡ true) × (block.addresses.start ≡ setting.image.static_address item)
+    pub are_disjoint : (id other : BlockId) (address : ℕ)
+        → block_is (has_byte address) memory id && block_is (has_byte address) memory other ≡ true
+        → id ≡ other
+    pub owns_stack : (id : BlockId) (block : Block) (address : ℕ)
+        → get_elem? memory id ≡ some block
+        → has_address block address ≡ true
+        → in_range setting.stack address || in_range (shadow setting.stack) address ≡ true
+        → is_own block ≡ true

@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The top-level statements. Those about an `isa` hold for every one, so for `x86`, and for every
+-- configuration, valid or not. Each is proved in `Proofs`, under its name with a lower-case first
+-- letter.
+use X86.Base.Address.{Contents, PAddr}
+use X86.Base.Bits.{Byte}
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{Config}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Cycle.{InstrSet}
+use X86.Decode.Encodable.{Instr-Encodable, decodeBytes}
+use X86.Decode.Head.{Dialect}
+use X86.Encode.Encoder.{encode, encodings}
+use X86.Encode.Portable.{Dialect-Extends, encodePortably, portableEncodings}
+use X86.Exec.Interp
+use X86.Exec.Interp.{Action}
+use X86.Init.{Bool, DecidableEq, Fin, List, Nat, Option, eqFin, some, true, ◌↔◌, ◌∈◌, ◌≡◌}
+use X86.Machine.Fair.{Fair}
+use X86.Machine.Label
+use X86.Machine.Label.{Label, Lts-closed}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory.{Agent, MemEvent, Memory, x86Memory}
+use X86.Machine.Outcome.{Lts-Defined}
+use X86.Machine.Processor.{Isa}
+use X86.Machine.Step.{machine}
+use X86.Model.{x86Within}
+use X86.State.Apic.{ApicMessage}
+use X86.State.Regs.{Regs}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Instr.{Instr}
+use X86.Theory.EqUpToRest.{Machine-EqUpToRest}
+use X86.Theory.Ex86
+use X86.Theory.Ex86.{Bytes-outside, Ex86, Ex86Follows, MemEvent-foreign, Memory-Mirrors, ex86Memory}
+use X86.Theory.Runs.{Label-dataAccess, Label-passes, ReadAhead-unused, Reordered}
+use X86.Theory.Tso.{CellAccess, Cells, Cells-disjoint, Cells-values, Performs, TsoAllows}
+
+-- ## Memory
+
+-- The reference follows a run on any bytes that no `implicit` update or page walk writes, once
+-- loads answered `early`, stores and fences are moved up as `Label.passes` allows. Reading ahead is
+-- `unused` at the start.
+abbrev pub RunsAreEx86 : Type 0
+RunsAreEx86 =
+    (n : Nat) (isa : Isa) (cfg : Config n) (s t : X86Machine n) (ls : List (Label n))
+    (shared : PAddr → Bool)
+    → ((i : Fin n)
+        → Option.all (ReadAhead-unused shared) (Table.get s.processors i).readAhead ≡ true)
+    → Lts.Steps (machine isa cfg) s ls t
+    → List.all (List.filterMap Label.access ls) (λ x. Bytes-outside shared (MemEvent-foreign x.1))
+      ≡ true
+    → (ks : List (Label n)) × Reordered Label-passes ls ks
+      × Ex86Follows cfg.profile shared s.mem t.mem (List.filterMap Label-dataAccess ks)
+
+-- The reference follows the memory system on any bytes that no `implicit` update or page walk
+-- writes. The memory system can do whatever the reference does; both vendors allow the two choices.
+abbrev pub MemoryIsEx86 : Type 1
+MemoryIsEx86 =
+    (π : Type 0) (eq : DecidableEq π) (p : Profile) (m : Memory π) (h : List (Agent π × MemEvent))
+    → ((u : Memory π) (shared : PAddr → Bool)
+        → Lts.Trace (x86Memory ⦃eqπ = eq⦄ p) m h u
+        → List.all h (λ x. Bytes-outside shared (MemEvent-foreign x.1)) ≡ true
+        → Ex86Follows ⦃eqπ = eq⦄ p shared m u h)
+      × ((s t : Ex86 π)
+          → Profile.allows p Choice.partialForwarding ≡ true
+          → Profile.allows p Choice.nonTemporalStoresReorder ≡ true
+          → Memory-Mirrors m s
+          → Lts.Trace (ex86Memory ⦃eqπ = eq⦄ p) s h t
+          → (u : Memory π) × Lts.Trace (x86Memory ⦃eqπ = eq⦄ p) m h u × Memory-Mirrors u t)
+
+-- On plain and locked accesses to whole cells, the reference allows just what the machine of
+-- Sewell et al. does.
+abbrev pub Ex86IsTso : Type 1
+Ex86IsTso =
+    (π : Type 0) (eq : DecidableEq π) (p : Profile) (cells : Cells)
+    (accesses : Agent π → List (CellAccess cells)) (initial : Contents) (final : Nat → Nat)
+    → Cells-disjoint cells ≡ true
+    → ((h : List (Agent π × MemEvent)) × (last : Contents) × Lts.Trace (ex86Memory ⦃eqπ = eq⦄ p)
+          (Ex86.idle initial) h (Ex86.idle last)
+        × (Cells-values cells last ≡ final)
+        × Performs ⦃eqπ = eq⦄ h accesses)
+      ↔ TsoAllows ⦃eqπ = eq⦄ (Cells-values cells initial) final accesses
+
+-- ## The machine
+
+-- A larger profile only adds steps.
+abbrev pub ProfileMonotone : Type 0
+ProfileMonotone =
+    (n : Nat) (isa : Isa) (cfg : Config n) (q : Profile)
+    → Profile.Le cfg.profile q
+    → Lts.Le (machine isa cfg) (machine isa (record cfg { profile = q }))
+
+-- With `closed` devices, where the machine within `small` is never stuck, it can follow any run of
+-- the machine within a larger set: the same steps through states equal up to unfinished
+-- instructions, and fairly if that run is fair.
+abbrev pub SubsetMonotone : Type 0
+SubsetMonotone =
+    (n : Nat) (small large : InstrSet) (cfg : Config n) (interrupts : ApicMessage → Bool)
+    (r : Lts.Run (Lts-closed (x86Within large cfg) interrupts))
+    → ((regs : Regs) (bytes : List Byte) (i : Option Instr)
+        → small regs bytes i ≡ true
+        → large regs bytes i ≡ true)
+    → Lts-Defined (Lts-closed (x86Within small cfg) interrupts) (r.state 0)
+    → (q : Lts.Run (Lts-closed (x86Within small cfg) interrupts)) × (q.state 0 ≡ r.state 0)
+      × (q.label ≡ r.label)
+      × ((t : Nat) → Machine-EqUpToRest (q.state t) (r.state t))
+      × (Fair r.state r.label → Fair q.state q.label)
+
+-- The interpreter takes exactly the steps of the machine.
+abbrev pub InterpreterExact : Type 0
+InterpreterExact =
+    (n : Nat) (isa : Isa) (cfg : Config n) (s t : X86Machine n) (l : Label n)
+    → machine isa cfg s l t ↔ ((a : Action n) × (Interp.next isa cfg s a ≡ some (l, t)))
+
+-- ## Encoding
+
+-- Decoding undoes encoding.
+abbrev pub EncodeDecodes : Type 0
+EncodeDecodes =
+    (d : Dialect) (i : Instr) (bytes : List Byte)
+    → encode d i ≡ some bytes
+    → decodeBytes d bytes ≡ some i
+
+-- Every listed encoding decodes to the instruction. A caller that needs a certain length picks
+-- one from the list.
+abbrev pub EncodingsDecode : Type 0
+EncodingsDecode =
+    (d : Dialect) (i : Instr) (bytes : List Byte)
+    → bytes ∈ encodings d i
+    → decodeBytes d bytes ≡ some i
+
+-- Encoding fails only if no bytes decode to the instruction.
+abbrev pub EncodeComplete : Type 0
+EncodeComplete =
+    (d : Dialect) (i : Instr)
+    → Instr-Encodable d i
+    → (bytes : List Byte) × (encode d i ≡ some bytes)
+
+-- The bytes that portable encoding picks decode to the instruction in every dialect that extends
+-- the base.
+abbrev pub EncodePortablyDecodes : Type 0
+EncodePortablyDecodes =
+    (base d : Dialect) (i : Instr) (bytes : List Byte)
+    → Dialect-Extends d base
+    → encodePortably base i ≡ some bytes
+    → decodeBytes d bytes ≡ some i
+
+-- Portable bytes decode to the instruction on either vendor and with more features.
+abbrev pub PortableEncodingsDecode : Type 0
+PortableEncodingsDecode =
+    (base d : Dialect) (i : Instr) (bytes : List Byte)
+    → Dialect-Extends d base
+    → bytes ∈ portableEncodings base i
+    → decodeBytes d bytes ≡ some i
+
+-- Portable encoding fails only if some extension of the base has no bytes for the instruction.
+abbrev pub EncodePortablyComplete : Type 0
+EncodePortablyComplete =
+    (base : Dialect) (i : Instr)
+    → ((d : Dialect) → Dialect-Extends d base → Instr-Encodable d i)
+    → (bytes : List Byte) × (bytes ∈ portableEncodings base i)
+      × (encodePortably base i ≡ some bytes)

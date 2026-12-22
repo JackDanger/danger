@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine's side of the history: a piece of the cells of every access, and snapshots.
+mod Log {𝓁} where
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Objective, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Ghost {𝓁} use each_below
+from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Shares use
+    Changes, Piece, Share, Splits, becomes, stays, to_first, to_second, whole
+from RattleAssertions.Views use ⊆_trans
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMachine.History use Access, History, Location, View, collide, join, learn as acquiring
+from RattleMemory.Memory use ThreadId
+from RattleSep.Ghost {𝓁} use each_mono, each_out, slots_add, slots_empty, slots_mono, slots_open
+from RattleSep.Quantifiers use for_all_facts
+from RattleSep.State.Cells {𝓁} use over_agree, over_change, over_objective, over_split
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, comm, emp_objective, first, forget, itself, mono, second, ⊆_refl, ◌⨾◌
+from RattleSpecs.Proofs.SepGhost {𝓁} use each_objective, slots_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    basic, begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use covers
+from RattleTriples.Memory {𝓁} use Machine, snapshot, unseen_pieces, untouched
+from RattleTriples.State.Bytes {𝓁} use
+    Extends, extended_by, left_pieces, log_state, recorded, snapshots_state
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The history after `record_access`.
+abbrev pub accessed : ThreadId → Access → History → History
+accessed me new h = acquiring me (eqb (length h.accesses)) (record h {
+  accesses = h.accesses ++ [ new ];
+  messages = λ other. cond (new.writes && collide other new.location) [] (h.messages other);
+})
+
+pub length_snoc : {A : Type 0} (x : A) (xs : List A) → length (xs ++ [ x ]) ≡ suc (length xs)
+length_snoc x [] = refl
+length_snoc x (_ ∷ xs) = ap suc (length_snoc x xs)
+
+pub get_last : {A : Type 0} (x : A) (xs : List A) → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+get_last x [] = refl
+get_last x (_ ∷ xs) = get_last x xs
+
+pub get_earlier : {A : Type 0} (x : A) (xs : List A) (k : ℕ)
+    → k < length xs
+    → get_elem? (xs ++ [ x ]) k ≡ get_elem? xs k
+get_earlier x [] k h = absurd omega
+get_earlier x (_ ∷ xs) zero h = refl
+get_earlier x (_ ∷ xs) (suc k) h = get_earlier x xs k omega
+
+pub extends_refl : (h : History) → Extends h h
+extends_refl h = record {
+  longer = omega;
+  accesses = λ _ _. refl;
+  messages = λ _ _ _. refl;
+  fenced = ⊆_refl;
+  woken = λ _. ⊆_refl;
+}
+
+pub extends_trans : {f g h : History} → Extends f g → Extends g h → Extends f h
+extends_trans {f} {g} {h} p q =
+    let a = p.longer in
+    let b = q.longer in
+    record {
+      longer = omega;
+      accesses = λ k early. q.accesses k omega ∙ p.accesses k early;
+      messages = λ l size clear.
+          q.messages l size (λ k x late. clear k x omega)
+          ∙ p.messages l size λ k x late found.
+            clear k x late (q.accesses k (index_in_bounds g.accesses k x found) ∙ found);
+      fenced = ⊆_trans p.fenced q.fenced;
+      woken = λ address. ⊆_trans (p.woken address) (q.woken address);
+    }
+
+pub accessed_extends : (me : ThreadId) (new : Access) (h : History) → Extends h (accessed me new h)
+accessed_extends me new h = record {
+  longer = let e = length_snoc new h.accesses in omega;
+  accesses = get_earlier new h.accesses;
+  messages = λ l _ clear.
+      let far = clear (length h.accesses) new omega (get_last new h.accesses) in
+      let kept : (new.writes && collide l new.location) ≡ false = grind only far in
+      ap (λ t. cond t [] (h.messages l)) kept;
+  fenced = ⊆_refl;
+  woken = λ _. ⊆_refl;
+}
+
+-- V has every write to l, and every read too if the share is whole.
+abbrev pub Sees : History → Share → Location → View → Type 0
+Sees h q l V =
+    (k : ℕ) (a : Access)
+    → get_elem? h.accesses k ≡ some a
+    → collide a.location l ≡ true
+    → (a.writes ≡ true) ⊎ (q ≡ whole)
+    → V k ≡ true
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  pub log_objective : (accesses : List Access) → Objective (log_state accesses)
+  unfolding log_state
+  log_objective accesses =
+      each_objective (length accesses) (λ k. recorded k (get_elem? accesses k))
+        λ k. one k (get_elem? accesses k)
+    where
+      one : (k : ℕ) (o : Option Access) → Objective (recorded k o)
+      one k none = emp_objective
+      one k (some a) = exists_objective λ q. over_objective _ _ _
+
+  pub log_empty : emp ⊢ log_state []
+  unfolding log_state
+  log_empty = itself
+
+  one_access : (k : ℕ) (a : Access) (q : Share) (l : Location) (V : View)
+      → collide a.location l ≡ true
+      → (a.writes ≡ true) ⊎ (q ≡ whole)
+      → (t : Bool) → V k ≡ t
+      → recorded k (some a) ∗ untouched q l V ⊢ truth (V k ≡ true)
+  one_access k a q l V touches conflicts true e = forget ⨾ give e
+  one_access k a q l V touches conflicts false e = for_each_beside _ _ λ r.
+      let x = max a.location.addresses.start l.addresses.start in
+      let common : (covers l l.block x ≡ true)
+          × (covers a.location l.block x ≡ true)
+          × (eqb k k ≡ true) =
+        grind only touches in
+      comm _ _
+      ⨾ over_agree _ l a.location (unseen_pieces q V) (left_pieces k r a.writes) l.block x k
+          common.0 common.1 (ap {B = Piece Bool} (λ t. cond t none (some (q, false))) e)
+          (ap {B = Piece Bool} (λ t. cond t (some (r, a.writes)) none) common.2)
+      ⨾ for_each λ h. absurd (elim conflicts as (λ _. ⊥) [
+        | inl writes ↦ let clash = h.0 ∙ writes in cc
+        | inr all ↦ h.1 all
+      ])
+
+  pub log_sees : (h : History) (q : Share) (l : Location) (V : View)
+      → log_state h.accesses ∗ untouched q l V ⊢ truth (Sees h q l V)
+  unfolding log_state
+  log_sees h q l V =
+      for_all_facts
+        (λ (z : (k : ℕ) × (a : Access) × (get_elem? h.accesses k ≡ some a)
+            × (collide a.location l ≡ true)
+            × ((a.writes ≡ true) ⊎ (q ≡ whole))).
+          V z.0 ≡ true)
+        (λ _. hlevel)
+        (λ z.
+          let P = λ (k : ℕ). recorded k (get_elem? h.accesses k) in
+          mono
+            (each_out (length h.accesses) z.0 P P (index_in_bounds h.accesses z.0 z.1 z.2)
+                (λ _ _. itself)
+              ⨾ first _
+              ⨾ along (recorded z.0) z.2)
+            itself
+          ⨾ one_access z.0 z.1 q l V z.3 z.4 (V z.0) refl)
+      ⨾ for_each λ all. give λ k a found touches conflicts. all (k, a, found, touches, conflicts)
+
+  next_cell : (c : Piece Bool) (a b : Bool)
+      → (a ≡ true → b ≡ false)
+      → Splits (cond b none c) (cond a c none) (cond (a || b) none c)
+  next_cell c false b h = to_second
+  next_cell c true false h = to_first
+  next_cell c true true h = let clash = h refl in absurd cc
+
+  marking : (q : Share) (writes : Bool)
+      → (writes ≡ true → q ≡ whole)
+      → (t : Bool)
+      → Changes {X = Bool} (cond t (some (q, false)) none) (cond t (some (q, writes)) none)
+  marking q writes h false = stays
+  marking q false h true = stays
+  marking q true h true =
+      subst (λ r. Changes {X = Bool} (some (r, false)) (some (r, true))) (sym (h refl)) becomes
+
+  pub log_add : (accesses : List Access) (new : Access) (q : Share) (V : View)
+      → (new.writes ≡ true → q ≡ whole)
+      → V (length accesses) ≡ false
+      → Update emp (log_state accesses ∗ untouched q new.location V) (
+          log_state (accesses ++ [ new ])
+          ∗ untouched q new.location (join (eqb (length accesses)) V))
+  unfolding log_state
+  log_add accesses new q V may unseen = by do
+    begin [ "log", "rights" ]
+    let n = length accesses
+    let P = λ (k : ℕ). recorded k (get_elem? (accesses ++ [ new ]) k)
+    have [ "rights" ] [ "left", "rights" ] (
+        over_split _ _ (unseen_pieces q V) (left_pieces n q false)
+          (unseen_pieces q (join (eqb n) V))
+          λ _ k.
+            next_cell (some (q, false)) (eqb n k) (V k)
+              λ e. let is : k ≡ n = grind only e in ap V is ∙ unseen)
+    update [ "left" ] [ "left" ] (
+        basic (
+          over_change _ _ (left_pieces n q false) (left_pieces n q new.writes)
+            λ _ k. marking q new.writes may (eqb n k)))
+    have [ "left", "log" ] [ "log" ] (
+        mono (choosing _ q itself ⨾ along (recorded n) (sym (get_last new accesses))) (
+          each_mono n (λ k. recorded k (get_elem? accesses k)) P
+            λ k early. along (recorded k) (sym (get_earlier new accesses k early)))
+        ⨾ along (λ m. each_below m P) (sym (length_snoc new accesses)))
+    finish [ "log", "rights" ] itself
+
+  -- ---- Snapshots
+
+  pub snapshots_objective : (h : History) → Objective (snapshots_state h)
+  unfolding snapshots_state
+  snapshots_objective h =
+      exists_objective
+        λ n. slots_objective _ _ (λ _ _. exists_objective λ _. emp_objective) emp_objective
+
+  pub snapshots_empty : (h : History) → M.snapshots.unused 0 ⊢ snapshots_state h
+  unfolding snapshots_state
+  snapshots_empty h = choosing _ 0 (slots_empty _ M.snapshots)
+
+  pub snapshots_later : {g h : History} → Extends g h → snapshots_state g ⊢ snapshots_state h
+  unfolding snapshots_state
+  snapshots_later {g} {h} e = for_each λ n. choosing _ n (
+      slots_mono {B = extended_by g} {C = extended_by h} _ _ _
+        λ _ _. for_each λ p. give (extends_trans p e))
+
+  pub snapshots_add :
+      (h : History) → Update emp (snapshots_state h) (snapshots_state h ∗ snapshot h)
+  unfolding snapshots_state snapshot
+  snapshots_add h = by do
+    begin [ "slots" ]
+    n ← obtain "slots" itself
+    have [] [ "fact" ] (give (extends_refl h))
+    update [ "slots", "fact" ] [ "slots", "entry" ]
+        (slots_add _ _ M.snapshots (extended_by h) (record { lower = h }))
+    finish [ "slots", "entry" ] (mono (choosing _ (suc n) itself) (choosing _ n itself))
+
+  pub snapshots_extend :
+      (old h : History) → snapshots_state h ∗ snapshot old ⊢ truth (Extends old h)
+  unfolding snapshots_state snapshot
+  snapshots_extend old h = by do
+    from [ "slots", "entry" ]
+    n ← obtain "slots" itself
+    i ← obtain "entry" itself
+    exact [ "slots", "entry" ]
+        (slots_open _ _ M.snapshots i (record { lower = old }) ⨾ second _ ⨾ second _)

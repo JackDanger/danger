@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR copies or fills bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State
+from Rattle.flat_ir.specs.Words use Word, unknown_byte
+from Rattle.flat_rules.specs.Lemmas.Reading.Finding use finds_by_moving
+from Rattle.flat_rules.specs.Lemmas.Reading.Giving use same_update
+from Rattle.flat_rules.specs.Lemmas.Reading.Keeping use IsLike, found_again
+from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use
+    flat_obeys, has_without, settled_with_fewer, settled_without
+from Rattle.flat_rules.specs.Lemmas.Reading.Operations use making
+from Rattle.flat_rules.specs.Lemmas.Reading.Places use unless_ill_typed, within_fewer
+from Rattle.flat_rules.specs.Lemmas.Reading.Places.Loading use may_load, points_to_read
+from Rattle.flat_rules.specs.Lemmas.Reading.Places.Reaching use Aims, still_aims, under_at
+from Rattle.flat_rules.specs.Lemmas.Reading.Places.Storing use Lasts, Writes, at_store
+from Rattle.flat_rules.specs.Lemmas.Reading.Setting use has_with_value
+use Rattle.flat_rules.specs.Reading.Data
+from Rattle.flat_rules.specs.Reading.Data use Datum, IsUnder, MayGet, blank, words
+from Rattle.flat_rules.specs.Reading.Evaluating use Yields, anywhere
+from Rattle.flat_rules.specs.Reading.Known use
+    Code, IsSettled, Run, reader_of, size_of, stored, this
+from Rattle.flat_rules.specs.Reading.Moving use Facts, IsWithin, Made, Travels
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_refinement.specs.Lemmas.Stretches use ≼_refl
+from Rattle.o3_rules.specs.Lemmas.Reading.Control use later_from_loans
+from Rattle.o3_rules.specs.Lemmas.Reading.Finishing use finish_rule
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, is_now, knowing, later_again, later_still, still_settled, still_shows, unless_faults
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_typed
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending, with_loans, with_value, without
+from Rattle.o3_tracking.specs.Reading.Reader use IsLater, Shows, types
+from Rattle.o3_tracking.specs.Reading.Statements use At, Passes, run_reserved
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreApartFrom, AreHidden, Loans
+from RattleDenotation.Bulk use Transfer, bulk_transfer, loading, storing, transfer_of
+from RattleDenotation.Context use as_number, as_usize
+from RattleDenotation.Denotation use Flow, finish_with, run_transfer
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleFunction.Proofs.Frame use Grows
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use overlap, range
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use
+    BulkOp, Local, Operand, compare_bytes, copy_bytes, copy_nonoverlapping, fill_bytes, u8
+from RattleLanguage.Value use Pointer, Value, byte, no_provenance, ptr, unit
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.View use same_view
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use Tree, node, ◌>>=◌
+from native.List use length
+from std.Bool use false, not
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (it : Run) where
+  pub still_under : (mark : Option ℕ) (address size : ℕ) (image : Mir.Bytes)
+      → Lasts it λ now regs bytes.
+        IsUnder (this it) it.program it.placement now regs bytes mark address size image
+  still_under mark address size image now later regs bytes (grows, tables) more has_base =
+      let like : IsLike it now later regs regs = record {
+        memory = grows;
+        tables = rw tables (same_view now.tables.view);
+        hiding = λ _ _ hides. hides;
+        bases = (has_base, has_base);
+      } in
+      found_again it like bytes bytes address size
+        (MayGet (this it) it.program it.placement now regs bytes)
+        (MayGet (this it) it.program it.placement later regs bytes) image mark
+        (λ may _ i inside. (grind_qf only ((may i inside).0, more (address + i)), (may i inside).1))
+        (record { shared = λ _ _ _. refl; hidden = λ _ _ _ _ _. refl })
+
+  -- The local has no bytes.
+  abbrev pub IsEmpty : Local → Type 0
+  IsEmpty local =
+      (size_of it local ≡ 0)
+      × ((place : Datum)
+          → it.home local ≡ stored place
+          → (place ≡ blank) ⊎ ((at : ℕ → ℕ) × (place ≡ words at)))
+
+  mod _ (made more : Made) (scope : Scope) (from middle to : Code it) (bound : ℕ)
+      (aim origin : State → Option Word) (left : Loans) where
+    -- The code finds both places, and copies once MIR has.
+    pub record Copies (Fit : Type 0) (known : Known) (now : MirState) (target source : Pointer)
+        (size : ℕ) : Type 1 where
+      pub Ready : MirState → Facts
+      pub lasts : Lasts it Ready
+      pub prepares :
+          Travels it made from middle known now
+            (making bound)
+            (Shows (reader_of it) known now)
+            λ _ _ regs bytes.
+              Aims it aim target now regs bytes
+              × Aims it origin source now regs bytes
+              × Ready now regs bytes
+      pub writes : (mark : Option ℕ) (image : Mir.Bytes)
+          → Fit
+          → (0 < size → source.address + size < 2 ^ 64)
+          → let address = source.address % 2 ^ 64 in
+            Writes it more
+              (lending scope left)
+              middle to aim target size image
+              (λ later regs bytes.
+                Data.Points
+                  (this it)
+                  it.program it.placement later regs bytes
+                  (origin regs.state)
+                  mark address
+                × IsUnder (this it) it.program it.placement later regs bytes mark address size image
+                × Ready later regs bytes)
+              known.lent_at
+
+    pub record Fills (known : Known) (now : MirState) (target : Pointer) (n size : ℕ) : Type 1 where
+      pub Ready : MirState → Facts
+      pub lasts : Lasts it Ready
+      pub prepares :
+          Travels it made from middle known now
+            (making bound)
+            (Shows (reader_of it) known now)
+            λ _ _ regs bytes. Aims it aim target now regs bytes × Ready now regs bytes
+      pub writes :
+          Writes it more
+            (lending scope left)
+            middle to aim target size
+            (λ _. byte n no_provenance)
+            Ready known.lent_at
+
+    abbrev pub Transfers :
+        BulkOp → Known → MirState → (target : Pointer) (second : Value) (size : ℕ) → Type 1
+    Transfers copy_nonoverlapping known now target second size =
+        (source : Pointer)
+        → second ≡ ptr source
+        → Copies (overlap (range target.address size) (range source.address size) ≡ false) known now
+            target source size
+    Transfers copy_bytes known now target second size =
+        (source : Pointer) → second ≡ ptr source → Copies Unit known now target source size
+    Transfers fill_bytes known now target second size =
+        (n : ℕ) → as_number u8 second ≡ some n → Fills known now target n size
+    Transfers compare_bytes _ _ _ _ _ = ⊥ × Unit {1}
+
+    mod _ (within : IsWithin it made scope × IsWithin it more scope)
+        (has_room : made.objects ≤ length it.program.objects)
+        (fewer : AreAmong left scope.loans × AreHidden left) (points : Points (this it).mid)
+        (finish : Value → Computation) (known : Known) (now : MirState)
+        (settled : IsSettled it scope known now)
+        (finishing : (last : Known) (later : MirState)
+          → IsLater (reader_of it) known now last later
+          → IsSettled it (lending scope left) last later
+          → last.locals ≡ known.locals
+          → At (reader_of it) points (finish unit) later to (Shows (reader_of it) last later)) where
+      copying : {Fit : Type 0} (target source : Pointer) (size : ℕ)
+          → Fit
+          → Copies Fit known now target source size
+          → At
+              (reader_of it)
+              points
+              (run_transfer (loading source size (storing target size)) >>= finish)
+              now from
+              (Shows (reader_of it) known now)
+      copying target source size apart own =
+          let listed : AreAmong left known.loans = rw settled.steady.has_loans fewer.0 in
+          as_tree (node-bind _ finish) (
+            knowing _ (λ _ _ shows. (shows, tt))
+              (finds_by_moving it scope _ within.0 settled (λ _ _ shows _. shows) own.prepares
+                points scope (λ _ _ _. Unit) (within.0.depth, has_room) (λ _ _ _ _ _ _ _ _. tt)
+                settled (λ _ _ _. tt)
+                λ _ later is_later still (_, same).
+                  let stays : Grows (setting it.call) now.memory later.memory
+                      × (later.tables ≡ now.tables) =
+                    (is_later.memory, rw same) in
+                  (may_load it known source size origin source.address).loads points scope later
+                    middle _ 1 _ still
+                    (λ regs bytes ((shows, _), (_, aims, _)).
+                      (shows, still_aims it origin source now later stays regs bytes aims))
+                    λ loaded last stepped frames read.
+                      let grows : Grows (setting it.call) now.memory last.memory
+                          × (last.tables ≡ now.tables) =
+                        (rw stepped.memory stays.0, stepped.tables ∙ stays.1) in
+                      let is_settled =
+                        still_settled later last stepped.memory stepped.tables (reader_of it) frames
+                          stepped.holds_more still in
+                      let writing = inl (on_memory (store target size 1 loaded)) in
+                      as_tree
+                        (node-bind _ finish ∙ λ i. node (op writing λ _. pure-bind unit finish i))
+                        (at_store it more _ middle to aim target size loaded _ 1 (λ _. finish unit)
+                          (within_fewer it left fewer.0 within.1)
+                          (settled_with_fewer it scope known last left listed is_settled, fewer.1)
+                          (λ regs bytes ((shows, _), (aims, aims_back, ready)).
+                            let (agrees, has) =
+                              still_shows later last stepped.memory stepped.tables (reader_of it)
+                                regs bytes shows in
+                            ((agrees,
+                                (flat_obeys {it = it}).has_with_fewer known last left regs bytes
+                                  listed has),
+                              still_aims it aim target now last grows regs bytes aims,
+                              (points_to_read it known source size read origin source.address regs
+                                bytes has
+                                (still_aims it origin source now last grows regs bytes aims_back),
+                              under_at it last regs bytes read.mark _ _ _ _
+                                (λ has_bytes. omega only (read.is_near has_bytes))
+                                (read.is_under regs bytes (agrees, has)),
+                              own.lasts now last regs bytes grows (rw same at stepped.holds_more)
+                                has.has_base ready)))
+                          (λ first second regs bytes kept held has_base (aimed, under, ready).
+                            (aimed,
+                              still_under read.mark _ size loaded first second regs bytes kept held
+                                has_base under,
+                              own.lasts first second regs bytes kept held has_base ready))
+                          (own.writes read.mark loaded apart read.is_near)
+                          λ final end is_end. finishing final end (
+                            later_again
+                              (later_again is_later (
+                                later_still later last stepped.memory stepped.tables (reader_of it)
+                                  is_now))
+                              (later_from_loans (reader_of it) left is_end)))))
+
+      filling : (target : Pointer) (n size : ℕ)
+          → Fills known now target n size
+          → At
+              (reader_of it)
+              points
+              (run_transfer (storing target size λ _. byte n no_provenance) >>= finish)
+              now from
+              (Shows (reader_of it) known now)
+      filling target n size own =
+          let listed : AreAmong left known.loans = rw settled.steady.has_loans fewer.0 in
+          let image : Mir.Bytes = λ _. byte n no_provenance in
+          let writing = inl (on_memory (store target size 1 image)) in
+          as_tree (node-bind _ finish ∙ λ i. node (op writing λ _. pure-bind unit finish i)) (
+            knowing _ (λ _ _ shows. (shows, tt))
+              (finds_by_moving it scope _ within.0 settled (λ _ _ shows _. shows) own.prepares
+                points scope (λ _ _ _. Unit) (within.0.depth, has_room) (λ _ _ _ _ _ _ _ _. tt)
+                settled (λ _ _ _. tt)
+                λ _ later is_later still (_, same).
+                  let stays : Grows (setting it.call) now.memory later.memory
+                      × (later.tables ≡ now.tables) =
+                    (is_later.memory, rw same) in
+                  at_store it more _ middle to aim target size image own.Ready 1 (λ _. finish unit)
+                    (within_fewer it left fewer.0 within.1)
+                    (settled_with_fewer it scope known later left listed still, fewer.1)
+                    (λ regs bytes (((agrees, has), _), (aims, ready)). ((agrees,
+                        (flat_obeys {it = it}).has_with_fewer known later left regs bytes listed
+                          has),
+                      still_aims it aim target now later stays regs bytes aims,
+                      own.lasts now later regs bytes stays (rw same (≼_refl _)) has.has_base ready))
+                    own.lasts own.writes
+                    λ final end is_end.
+                      finishing final end
+                        (later_again is_later (later_from_loans (reader_of it) left is_end))))
+
+      by_operation :
+          (operation : BulkOp) (target : Pointer) (second : Value) (size : ℕ) (transfer : Transfer)
+          → transfer_of operation target second size ≡ some transfer
+          → Transfers operation known now target second size
+          → At
+              (reader_of it)
+              points
+              (run_transfer transfer >>= finish)
+              now from
+              (Shows (reader_of it) known now)
+      by_operation copy_nonoverlapping target (ptr source) size _ found does =
+          let (apart, same) =
+            only_if_found (not (overlap (range target.address size) (range source.address size))) _
+              found in
+          rw (← same) (copying target source size (grind_qf only apart) (does source refl))
+      by_operation copy_bytes target (ptr source) size transfer found does =
+          rw (← some-injective _ transfer found) (copying target source size tt (does source refl))
+      by_operation fill_bytes target second size transfer found does =
+          let (n, is_byte, same) = bind_found (as_number u8 second) _ found in
+          rw (← some-injective _ transfer same) (filling target n size (does n is_byte))
+      by_operation compare_bytes _ _ _ _ _ never = absurd never.0
+      by_operation _ _ _ _ _ never _ = absurd (cc only never)
+
+      by_values : (operation : BulkOp) (values : List Value) (transfer : Transfer)
+          → bulk_transfer it.context operation values ≡ some transfer
+          → ((target : Pointer) (second count : Value) (size : ℕ)
+              → values ≡ [ ptr target, second, count ]
+              → as_usize it.context count ≡ some size
+              → Transfers operation known now target second size)
+          → At
+              (reader_of it)
+              points
+              (run_transfer transfer >>= finish)
+              now from
+              (Shows (reader_of it) known now)
+      by_values operation [ ptr target, second, count ] transfer found does =
+          let (size, is_size, transfers) = bind_found (as_usize it.context count) _ found in
+          by_operation operation target second size transfer transfers
+            (does target second count size refl is_size)
+      by_values _ _ _ never _ = absurd (cc only never)
+
+    mod _ (operation : BulkOp) (local : Local) (sources : List Operand)
+        (within : IsWithin it made scope × IsWithin it more scope)
+        (has_room : made.objects ≤ length it.program.objects)
+        (fewer : AreAmong left scope.loans × AreHidden left) where
+      abbrev pub TransfersAny : Type 1
+      TransfersAny =
+          (known : Known) (now : MirState) (target : Pointer) (second count : Value) (size : ℕ)
+          → IsSettled it scope known now
+          → traverse (Expressions.read it.context known.locals) sources
+            ≡ some [ ptr target, second, count ]
+          → as_usize it.context count ≡ some size
+          → Transfers operation known now target second size
+
+      pub bulk_yields :
+          scope.owned local ≡ none
+          → TransfersAny
+          → Yields it scope left local local from to
+              (run_reserved (reader_of it) (Syntax.bulk local operation sources))
+              anywhere
+              λ _ _ _ _ _. Unit
+      bulk_yields is_free copies = record {
+        runs = λ points rest known now settled continues.
+            let read = traverse (Expressions.read it.context known.locals) sources in
+            let finish = finish_with it.context (types (reader_of it)) known.locals local in
+            unless_faults (bind read (bulk_transfer it.context operation)) _ rest λ transfer found.
+              let (values, are_read, transfers) = bind_found read _ found in
+              as_tree (bind_assoc _ _ rest) (
+                by_values within has_room fewer points (λ value. finish value >>= rest) known now
+                  settled
+                  (λ last later is_later still same.
+                    unless_ill_typed it known.locals local unit rest λ ty typed.
+                      let (image, is_image, _, _, _) = image_of_typed it.context unit ty typed.1 in
+                      let listed : AreAmong left last.loans =
+                        rw still.steady.has_loans λ _ is_in. is_in in
+                      let less = with_loans last left in
+                      knowing _
+                        (λ regs bytes (agrees, has). ((agrees,
+                            has_without it less later local regs bytes (
+                              (flat_obeys {it = it}).has_with_fewer last later left regs bytes
+                                listed has)),
+                          tt))
+                        (continues last same unit ty 0 image later typed.0 typed.1 (is_image, tt)
+                          (record {
+                            slots = is_later.slots;
+                            frames = is_later.frames;
+                            memory = is_later.memory;
+                            tables = is_later.tables;
+                          })
+                          (settled_without it (lending scope left) less later local is_free (
+                            settled_with_fewer it (lending scope left) last later left listed
+                              still))))
+                  operation values transfer transfers
+                  λ target source count size same.
+                    copies known now target source count size settled (are_read ∙ ap some same));
+      }
+
+  pub passes_empty :
+      {scope : Scope} {targets : List ℕ} {left : Loans} {from to : Code it}
+      {run : Locals → Tree (Op ⊕ Call) Flow} (local : Local)
+      → (scope.owned local ≡ none) × AreApartFrom left local × IsEmpty local
+      → Yields it scope left local local from to run anywhere (λ _ _ _ _ _. Unit)
+      → Passes (reader_of it) scope targets (λ _. left) run from to
+  passes_empty {scope} {targets} {left} local (is_free, apart, (empty, is_kept)) yields = record {
+    runs = λ points rest known now settled continues.
+        yields.runs points rest known now settled
+          λ other same value _ _ image later _ _ (is_image, _) is_later still.
+            let last = without (with_loans other left) local in
+            let alike : update known.locals local value ≡ update last.locals local value =
+              rw (← same) (same_update it other local value) in
+            knowing {Holds = Shows (reader_of it) (with_value last local value image) later} _
+              (λ regs bytes ((agrees, has), _). (agrees,
+                has_with_value it last later regs bytes value image local apart
+                  (λ place is_home. (0,
+                    rw empty (elim (is_kept place is_home) [
+                      | inl unset ↦ rw unset λ _ never. absurd (omega only never)
+                      | inr (_, listed) ↦ rw listed (λ _ _. unknown_byte,
+                          λ _ never. absurd (omega only never),
+                          λ _ never. absurd (omega only never))
+                    ])))
+                  (has_without it last later local regs bytes has)))
+              (rw alike (
+                finish_rule (reader_of it) (lending scope left) targets local value image is_free
+                  is_image is_later still continues));
+  }

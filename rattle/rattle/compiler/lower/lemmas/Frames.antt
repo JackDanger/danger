@@ -1,0 +1,379 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each variable that a coroutine keeps has a field in its frame, and so have its flags.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Internal.Slots use all_slots
+from Rattle.body.specs.Lemmas.Extents use each_ends
+from Rattle.body.specs.Lemmas.Scopes use same_variable
+from Rattle.body.specs.Lemmas.Slots use slot_is_room
+from Rattle.body.specs.Meaning use numbers
+from Rattle.body.specs.Ranges use HasVariable
+from Rattle.body.specs.Storage use awaits_in, slot_of, stored, within
+from Rattle.body.specs.Structure use HasField, IsPlanned
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.types use
+    function-Node as Node, handle-Body as Body, handle-Variable as Variable,
+    statement-Await as Await, statement-Statement as Statement
+from Rattle.lower.specs.Internal.Calling use AreFlagsOf
+from Rattle.lower.specs.Internal.Ready use
+    EndsInside, HasLocal, HasSlot, HasSlotIn, HasVisited, Holds, IsInBody, IsKept, IsReady, MayKeep,
+    body_in, flags_on, lang_in_use, world_in
+from Rattle.lower.specs.Internal.Suspending use CanAwait
+from Rattle.lower.specs.Lemmas.Emitting.Plans use parts_of, some_frame
+from Rattle.lower.specs.Lemmas.Lists use by_test
+from Rattle.lower.specs.Lemmas.Lookups.OnPlaces.Known use stored_is_sound
+from Rattle.lower.types use emitter-Emitter as Emitter, emitter-frame-Frame as Frame
+from Rattle.types.specs.Checks.Kinds use World
+from Rattle.types.types use lang-LangItem as LangItem
+from RattleLanguage.Options use all, any
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Options use IsSome, IsSomeAnd
+from RattleLemmas.Proofs.Quantifiers use
+    All-Contains, All-drop, All-head, All-take, All_of_Contains, All_weaken, Any-cons, Any-head,
+    Contains-append_left, Contains-append_right, Contains-cons, Contains-get_or, Contains-head
+from RattleLemmas.Proofs.Tests use or_of_left, or_of_right
+from RattleLemmas.Quantifiers use All, Any, Contains
+from RattleLists.Cases use either_true
+from native.Bool use eqb
+from native.List use get_elem?-eq-get_or, get_or, length
+from std.Bool use Bool, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, map as option_map, none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} (test : A → Bool) where
+  passes_somewhere :
+      (all : List A) (one : A) → Contains all one → test one ≡ true → any test all ≡ true
+  passes_somewhere [] _ (_, inside, _) _ = absurd (omega only inside)
+  passes_somewhere (_ ∷ _) _ (zero, _, same) passes = rw (same, passes) refl
+  passes_somewhere (first ∷ rest) one (suc index, inside, same) passes =
+      by_test (test first) (λ is. rw is refl)
+        λ is. rw is (passes_somewhere rest one (index, omega, same) passes)
+
+  one_passes :
+      (all : List A) → any test all ≡ true → (one : A) × Contains all one × (test one ≡ true)
+  one_passes [] never = absurd (cc only never)
+  one_passes (first ∷ rest) passes =
+      by_test (test first) (λ is. (first, Contains-head first rest, is))
+        λ is.
+          let (one, listed, holds) = one_passes rest (rw is at passes) in
+          (one, Contains-cons first rest one listed, holds)
+
+mod _ {A : Type 0} (members : A → List Variable) where
+  abbrev Lists : (x : ℕ) → A → Type 0
+  Lists x slot = Any (λ (member : Variable). member.field-0 ≡ x) (members slot)
+
+  slot_exists : (slots : List A) (x : Variable)
+      → Any (Lists x.field-0) slots
+      → IsSome (slot_of (map members slots) x)
+  slot_exists [] _ (_, _, inside, _, _) = absurd (omega only inside)
+  slot_exists (first ∷ _) x (zero, _, _, same, (index, member, inside, is_there, is)) =
+      let here =
+        passes_somewhere (λ (y : Variable). eqb x.field-0 y.field-0) (members first) member
+          (rw same (index, inside, is_there)) (grind_qf only is) in
+      rw here refl
+  slot_exists (first ∷ rest) x (suc index, slot, inside, same, lists) =
+      by_test (any (λ (y : Variable). eqb x.field-0 y.field-0) (members first))
+        (λ here. rw here refl)
+        λ later. rw later (further _ (slot_exists rest x (index, slot, omega, same, lists)))
+    where
+      further : (found : Option ℕ) → IsSome found → IsSome (option_map (λ at. at + 1) found)
+      further None never = never
+      further (Some _) _ = refl
+
+  member_is_among : (slots : List A) (x : Variable)
+      → Any (Lists x.field-0) slots
+      → Contains (flat_map members slots) x
+  member_is_among [] _ (_, _, inside, _, _) = absurd (omega only inside)
+  member_is_among (first ∷ rest) x (zero, _, _, same, (index, member, inside, is_there, is)) =
+      Contains-append_left (members first) (flat_map members rest) x (
+        subst (Contains (members first)) (same_variable member x is)
+          (rw same (index, inside, is_there)))
+  member_is_among (first ∷ rest) x (suc index, slot, inside, same, lists) =
+      Contains-append_right (members first) (flat_map members rest) x
+        (member_is_among rest x (index, slot, omega, same, lists))
+
+pub slot_is_found : (frame : Frame) (x : Variable)
+    → HasSlot frame x.field-0
+    → IsSome (slot_of (all_slots frame.fields frame.coroutine.now.shared) x)
+unfolding HasSlot
+slot_is_found frame x (inl (index, field, inside, is_there, is)) =
+    slot_is_room frame.fields (map (λ it. it.1) frame.coroutine.now.shared) x
+    ∙ or_of_left _ _ (
+        passes_somewhere (λ (y : Variable). eqb x.field-0 y.field-0) frame.fields field
+          (index, inside, is_there) (grind_qf only is))
+slot_is_found frame x (inr shared) =
+    slot_is_room frame.fields _ x ∙ or_of_right _ _ (slot_exists (λ it. it.1) _ x shared)
+
+abbrev Is : (x : ℕ) → Variable → Type 0
+Is x field = field.field-0 ≡ x
+
+is_listed : (all : List Variable) (x : Variable)
+    → Contains all x
+    → Any (λ (field : Variable). field.field-0 ≡ x.field-0) all
+is_listed _ x (index, inside, is_there) = (index, x, inside, is_there, refl)
+
+number_is_listed : (all : List Variable) (x : ℕ)
+    → any (eqb x) (numbers all) ≡ true
+    → Any (λ (field : Variable). field.field-0 ≡ x) all
+number_is_listed [] _ never = absurd (cc only never)
+number_is_listed (first ∷ rest) x passes =
+    by_test (eqb x first.field-0) (λ is. Any-head (Is x) first rest (grind_qf only is))
+      λ is. Any-cons (Is x) first rest (number_is_listed rest x (rw is at passes))
+
+listed_number :
+    (all : List Variable) (x : Variable) → Contains all x → any (eqb x.field-0) (numbers all) ≡ true
+listed_number [] _ (_, inside, _) = absurd (omega only inside)
+listed_number (first ∷ _) x (zero, _, same) =
+    let is : eqb x.field-0 first.field-0 ≡ true =
+      grind_qf only (ap (λ (it : Variable). it.field-0) same) in
+    rw is refl
+listed_number (first ∷ rest) x (suc index, inside, same) =
+    by_test (eqb x.field-0 first.field-0) (λ is. rw is refl)
+      λ is. rw is (listed_number rest x (index, omega, same))
+
+listed_later : (front back : List Variable) (x : ℕ)
+    → Any (λ (field : Variable). field.field-0 ≡ x) back
+    → Any (λ (field : Variable). field.field-0 ≡ x) (front ++ back)
+listed_later [] _ _ listed = listed
+listed_later (first ∷ rest) back x listed =
+    Any-cons (Is x) first _ (listed_later rest back x listed)
+
+among_is_listed : (all : List Variable) (x : ℕ)
+    → any (λ (other : Variable). eqb other.field-0 x) all ≡ true
+    → Any (Is x) all
+among_is_listed all x passes =
+    let (one, (index, inside, is_there), is) = one_passes _ all passes in
+    (index, one, inside, is_there, grind_qf only is)
+
+field_cases : (world : World) (lang : LangItem → Option ℕ) (c : Coroutine) (x : ℕ)
+    → HasField world lang c x
+    → Any (Is x) c.fields ⊎ Any (λ slot. Any (Is x) slot.1) c.shared
+field_cases _ _ c x has = elim (either_true _ _ has) [
+  | inl own ↦ inl (among_is_listed _ x own)
+  | inr shared ↦
+      let (slot, (index, inside, is_there), among) = one_passes _ c.shared shared in
+      inr (index, slot, inside, is_there, among_is_listed _ x among)
+]
+
+-- The fields are the coroutine's, and then the flags of all that it keeps.
+pub frame_keeps : (it : Emitter) (frame : Frame) (flags : List Variable)
+    → let c = frame.coroutine.now in
+      frame.fields ≡ c.fields ++ flags
+      → AreFlagsOf it (c.fields ++ flat_map (λ slot. slot.1) c.shared) (numbers flags)
+      → (x : Variable) → HasField (world_in it) (lang_in_use it) c x.field-0
+      → IsKept (body_in it) it.work.flags frame x
+unfolding HasSlot
+frame_keeps it frame flags fields are_flags x has =
+    let c = frame.coroutine.now in
+    let shared = flat_map (λ slot. slot.1) c.shared in
+    let own = flags_on (body_in it) it.work.flags x in
+    let (slot, among) : HasSlot frame x.field-0 × Contains (c.fields ++ shared) x =
+      elim (field_cases (world_in it) (lang_in_use it) c x.field-0 has) [
+        | inl (index, field, inside, is_there, is) ↦
+            let listed : Contains c.fields x =
+              subst (Contains c.fields) (same_variable field x is) (index, inside, is_there) in
+            (inl (rw fields (is_listed _ x (Contains-append_left _ flags x listed))),
+              Contains-append_left _ shared x listed)
+        | inr member ↦ (inr member,
+            Contains-append_right _ shared x (member_is_among (λ slot. slot.1) _ x member))
+      ] in
+    (slot,
+      All_of_Contains (HasSlot frame) own λ flag listed. inl (
+        rw fields (
+          listed_later _ flags flag (
+            number_is_listed flags flag (
+              are_flags flag
+              ∙ passes_somewhere _ _ x among
+                  (passes_somewhere (eqb flag) own flag listed grind_qf))))))
+
+pub flags_have_slots : (it : Emitter) (kept flags : List Variable)
+    → All (MayKeep it) kept
+    → AreFlagsOf it kept (numbers flags)
+    → All (λ (flag : Variable). HasSlotIn it flag.field-0) flags
+flags_have_slots it kept flags may are_flags =
+    All_of_Contains (λ (flag : Variable). HasSlotIn it flag.field-0) flags
+      λ flag listed.
+        let (x, among, has) =
+          one_passes _ kept (sym (are_flags flag.field-0) ∙ listed_number flags flag listed) in
+        let (number, is_own, same) = one_passes _ _ has in
+        let is : number ≡ flag.field-0 = grind_qf only same in
+        in_frame it.frame x flag.field-0 (All-Contains (MayKeep it) kept x may among).1
+          (rw (← is) is_own)
+  where
+    in_frame : (found : Option Frame) (x : Variable) (flag : ℕ)
+        → IsSomeAnd found (λ frame. IsKept (body_in it) it.work.flags frame x)
+        → Contains (flags_on (body_in it) it.work.flags x) flag
+        → IsSomeAnd found λ frame. HasSlot frame flag
+    in_frame None _ _ never _ = never
+    in_frame (Some frame) _ flag keeps own = All-Contains (HasSlot frame) _ flag keeps.1 own
+
+pub kept_have_slots : (it : Emitter) (kept : List Variable)
+    → All (MayKeep it) kept
+    → All (λ x. HasLocal (body_in it) x × HasSlotIn it x.field-0) kept
+kept_have_slots it kept =
+    All_weaken (MayKeep it) (λ x. HasLocal (body_in it) x × HasSlotIn it x.field-0)
+      (λ x may. (omega only may.0, in_frame it.frame x may.1)) kept
+  where
+    in_frame : (found : Option Frame) (x : Variable)
+        → IsSomeAnd found (λ frame. IsKept (body_in it) it.work.flags frame x)
+        → IsSomeAnd found λ frame. HasSlot frame x.field-0
+    in_frame None _ never = never
+    in_frame (Some _) _ keeps = keeps.0
+
+abbrev Awaits : Await → Body → Node → Type 0
+Awaits its on_cancel node = node.statement ≡ Statement.Await its on_cancel
+
+await_is_stored : (nodes : List Node) (its : Await) (on_cancel : Body)
+    → Contains (awaits_in nodes) (its, on_cancel)
+    → Any (λ (node : Node). node.statement ≡ Statement.Await its on_cancel) nodes
+await_is_stored [] _ _ (_, inside, _) = absurd (omega only inside)
+await_is_stored (first ∷ rest) its on_cancel listed =
+    by_statement (await_is_stored rest its on_cancel) first.statement refl listed
+  where
+    here_or_later :
+        (Contains (awaits_in rest) (its, on_cancel) → Any (Awaits its on_cancel) rest)
+        → (own : Await) (inner : Body) → first.statement ≡ Statement.Await own inner
+        → Contains ((own, inner) ∷ awaits_in rest) (its, on_cancel)
+        → Any (Awaits its on_cancel) (first ∷ rest)
+    here_or_later _ _ _ is (zero, _, same) =
+        Any-head (Awaits its on_cancel) first rest
+          (is ∙ ap (λ (it : Await × Body). Statement.Await it.0 it.1) same)
+    here_or_later later _ _ _ (suc index, inside, same) =
+        Any-cons (Awaits its on_cancel) first rest (later (index, omega, same))
+
+    by_statement :
+        (Contains (awaits_in rest) (its, on_cancel) → Any (Awaits its on_cancel) rest)
+        → (statement : Statement) → first.statement ≡ statement
+        → Contains (awaits_in (first ∷ rest)) (its, on_cancel)
+        → Any (Awaits its on_cancel) (first ∷ rest)
+    by_statement later (Statement.Await own inner) is listed =
+        here_or_later later own inner is (rw is at listed)
+    by_statement later _ is listed =
+        Any-cons (Awaits its on_cancel) first rest (later (rw is at listed))
+
+stored_is_listed : (nodes : List Node) (its : Await) (on_cancel : Body)
+    → Any (Awaits its on_cancel) nodes
+    → Contains (awaits_in nodes) (its, on_cancel)
+stored_is_listed [] _ _ (_, _, inside, _, _) = absurd (omega only inside)
+stored_is_listed (first ∷ rest) its on_cancel (zero, _, _, same, is) =
+    rw (same, is) (Contains-head (its, on_cancel) (awaits_in rest))
+stored_is_listed (first ∷ rest) its on_cancel (suc index, node, inside, same, is) =
+    by_statement first.statement refl
+      (stored_is_listed rest its on_cancel (index, node, omega, same, is))
+  where
+    by_statement : (statement : Statement)
+        → first.statement ≡ statement
+        → Contains (awaits_in rest) (its, on_cancel)
+        → Contains (awaits_in (first ∷ rest)) (its, on_cancel)
+    by_statement (Statement.Await own inner) is later =
+        rw is (Contains-cons (own, inner) (awaits_in rest) (its, on_cancel) later)
+    by_statement _ is later = rw is later
+
+each_passes : {A : Type 0} (test : A → Bool) (entries : List A) (one : A)
+    → all test entries ≡ true
+    → Contains entries one
+    → test one ≡ true
+each_passes _ [] _ _ (_, inside, _) = absurd (omega only inside)
+each_passes _ (_ ∷ _) _ passes (zero, _, same) = rw (← same) (grind_qf only passes)
+each_passes test (_ ∷ rest) one passes (suc index, inside, same) =
+    each_passes test rest one (grind_qf only passes) (index, omega, same)
+
+kept_has_field :
+    (world : World) (lang : LangItem → Option ℕ) (c : Coroutine) (its : Await) (on_cancel : Body)
+    → IsPlanned world lang c
+    → Any (Awaits its on_cancel) c.function.tables.nodes
+    → All
+        (λ (x : Variable). HasField world lang c x.field-0)
+        (within c.function.tables.variables its.kept.field-0)
+kept_has_field world lang c _ _ planned (index, node, inside, is_there, is) =
+    rw (is_there, is) at (planned.kept index node inside)
+
+mod _ (it : Emitter) (ready : IsReady it) (frame : Frame) (is : it.frame ≡ Some frame) where
+  pub holds : Holds (world_in it) (lang_in_use it) (body_in it) it.erasure.now it.work.flags frame
+  holds = rw is at ready.1.framed
+
+  may_keep : (x : Variable)
+      → HasVariable (body_in it) x
+      → HasField (world_in it) (lang_in_use it) frame.coroutine.now x.field-0
+      → MayKeep it x
+  may_keep x declared has = (declared, rw is (holds.kept x has))
+
+  pub has_parameters : (body_in it).parameter_count ≤ length frame.coroutine.now.fields
+  has_parameters = rw (← holds.function) (parts_of frame.coroutine.now).enough
+
+  pub fields_are_kept : All (MayKeep it) frame.coroutine.now.fields
+  fields_are_kept = All_of_Contains (MayKeep it) _ λ x listed.
+      may_keep x
+        (rw (← holds.function) (
+          All-Contains (HasVariable frame.coroutine.now.function) _ x
+            (parts_of frame.coroutine.now).declared listed))
+        (or_of_left _ _ (
+          passes_somewhere (λ (other : Variable). eqb other.field-0 x.field-0) _ x listed grind_qf))
+
+  awaited_are_kept : (its : Await) (on_cancel : Body)
+      → IsInBody it (Statement.Await its on_cancel)
+      → All (MayKeep it) (within (body_in it).tables.variables its.kept.field-0)
+  awaited_are_kept its on_cancel stored = λ k d inside.
+      let Declared = HasVariable (body_in it) in
+      let fields =
+        kept_has_field (world_in it) (lang_in_use it) frame.coroutine.now its on_cancel
+          holds.planned (rw holds.function stored) in
+      may_keep _
+        (All-take Declared _ _ (All-drop Declared _ _ ready.1.typed.in_range.variables) k d inside)
+        ((rw holds.function at fields) k d inside)
+
+  awaits_are_in_body : (its : Await) (on_cancel : Body)
+      → Contains frame.coroutine.now.awaits (its, on_cancel)
+      → IsInBody it (Statement.Await its on_cancel)
+  awaits_are_in_body its on_cancel listed =
+      rw (← holds.function)
+        (await_is_stored _ its on_cancel (rw frame.coroutine.now.lists_awaits at listed))
+
+cancel_ends_inside : (it : Emitter) (its : Await) (on_cancel : Body)
+    → IsInBody it (Statement.Await its on_cancel)
+    → EndsInside it on_cancel
+cancel_ends_inside it _ _ (point, node, inside, is_there, is) =
+    let nodes = (body_in it).tables.nodes in
+    let ends =
+      each_ends (body_in it) (record { field-0 = point }) node
+        (get_elem?-eq-get_or nodes node {n = point} inside ∙ ap Some is_there) in
+    (rw is at ends.inner).has
+
+pub can_await : (it : Emitter) (its : Await) (on_cancel : Body)
+    → IsReady it
+    → IsInBody it (Statement.Await its on_cancel)
+    → CanAwait it its
+can_await it its on_cancel ready stored =
+    let sound = stored_is_sound it _ ready stored in
+    let (framed, _, shows) = sound.structured in
+    let (frame, is) = some_frame it.frame framed in
+    let (_, _, _, witness, _) = sound.in_range in
+    record {
+      framed = framed;
+      in_range = sound.in_range;
+      witness = record {
+        in_range = witness;
+        visited = All-head (HasVisited it.erasure.now) its.witness [] sound.visited;
+        erased = shows.0;
+      };
+      polls = shows;
+      kept = awaited_are_kept it ready frame is its on_cancel stored;
+    }
+
+pub listed_can_await :
+    (it : Emitter) (frame : Frame) (awaits : List (Await × Body)) (index : ℕ) (other : Await × Body)
+    → IsReady it
+    → it.frame ≡ Some frame
+    → awaits ≡ frame.coroutine.now.awaits
+    → index < length awaits
+    → let listed = get_or awaits index other in CanAwait it listed.0 × EndsInside it listed.1
+listed_can_await it frame awaits index other ready is same inside =
+    let listed = get_or awaits index other in
+    let stored =
+      awaits_are_in_body it ready frame is listed.0 listed.1
+        (rw (← same) (Contains-get_or awaits index other inside)) in
+    (can_await it listed.0 listed.1 ready stored, cancel_ends_inside it listed.0 listed.1 stored)

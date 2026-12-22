@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts about the machine's results, lists and threads.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use await_reply, on_world
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, Footprint, OpenCall, SystemCall, map_refused, replied, requested,
+    spawn_refused
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use is_some
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Outcome, State, Step, Steps, first_step, halted, no_steps, running
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use World, perform_plain, plain_access, send_buffers, start_call
+from RattleMemory.Memory use perform_memory
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleReordering.Proofs.Retraced use mapped, recorded, retrace, traced
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from native.List use get_elem?, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Results
+
+abbrev pub Gives : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Gives P (done a) = P a
+Gives _ _ = Unit {0}
+
+mod _ {A B : Type 0} (P : B → Type 0) (next : A → Result B) where
+  pub anyway : (first : Result A) → ((a : A) → Gives P (next a)) → Gives P (first >>= next)
+  anyway (done a) each = each a
+  anyway undefined _ = tt
+  anyway impossible _ = tt
+
+  pub knowing : (Q : A → Type 0) (first : Result A)
+      → Gives Q first
+      → ((a : A) → Q a → Gives P (next a))
+      → Gives P (first >>= next)
+  knowing _ (done a) holds each = each a holds
+  knowing _ undefined _ _ = tt
+  knowing _ impossible _ _ = tt
+
+is_there : {A : Type 0} (it : Option A) → Gives (λ (a : A). it ≡ some a) (required it)
+is_there none = tt
+is_there (some _) = refl
+
+pub is_true : (b : Bool) → Gives (λ (_ : Unit {0}). b ≡ true) (assume b)
+is_true true = refl
+is_true false = tt
+
+abbrev trace_in : {A : Type 0} → Result (A × World) → List Event
+trace_in (done it) = (it.1).trace
+trace_in _ = []
+
+mod _ {A : Type 0} {real : Result (A × World)} {a : A} {after : World} (is : real ≡ done (a, after))
+    (trace : A → List Event) where
+  pub redone : {other : Result (A × World)}
+      → other ≡ mapped (retrace trace) real
+      → other ≡ done (a, traced after (trace a))
+  redone e = e ∙ ap (mapped (retrace trace)) is
+
+  pub its_trace : real ≡ mapped (retrace trace) real → trace a ≡ after.trace
+  its_trace e = ap trace_in (sym (redone e) ∙ is)
+
+pub record Started (found : Option SystemCall) (name : String) (operands : List Value)
+    (world : World) (it : OpenCall × World) : Type 0 where
+  pub its_row : found ≡ some (it.0).row
+  pub its_name : name ≡ (it.0).request.name
+  pub sleepers : world.sleepers ≡ (it.1).sleepers
+  pub header : Bytes
+  pub list : Bytes
+  pub footprint : Footprint
+  pub has_it : (it.0).row.footprint header list operands ≡ some footprint
+  pub filled : footprint.filled ≡ (it.0).filled
+
+mod _ (target : Target) (me : ℕ) (junk : ℕ → ℕ) where
+  load_wakes_none : (buffer : Buffer) (world : World)
+      → Gives
+          (λ (it : Bytes × World). world.sleepers ≡ (it.1).sleepers)
+          (perform_plain target me (load buffer.start buffer.size 1) tt world)
+  load_wakes_none buffer world =
+      let o = load buffer.start buffer.size 1 in
+      anyway _ _ (perform_memory target o tt world.memory)
+        λ result. anyway _ _ (recorded target me (plain_access o result.0) world.history) λ _. refl
+
+  none_woken : (buffers : List Buffer) (world : World)
+      → Gives
+          (λ (it : List (List ℕ) × World). world.sleepers ≡ (it.1).sleepers)
+          (send_buffers target me junk buffers world)
+  none_woken [] _ = refl
+  none_woken (buffer ∷ rest) world =
+      knowing _ _ _ (perform_plain target me (load buffer.start buffer.size 1) tt world)
+        (load_wakes_none buffer world)
+        λ loaded same.
+          knowing _ _ _ (send_buffers target me junk rest loaded.1) (none_woken rest loaded.1)
+            λ _ still. same ∙ still
+
+  pub started : (found : Option SystemCall) (name : String) (operands : List Value) (world : World)
+      → Gives
+          (Started found name operands world)
+          (start_call target me found name operands junk world)
+  started found _ operands world = knowing _ _ _ (required found) (is_there found) λ row its_row.
+      let first = row.header operands in
+      knowing _ _ _ (perform_plain target me (load first.start first.size 1) tt world)
+        (load_wakes_none first world)
+        λ header so_far.
+          let list = row.list header.0 operands in
+          knowing _ _ _ (perform_plain target me (load list.start list.size 1) tt header.1)
+            (load_wakes_none list header.1)
+            λ loaded same.
+              knowing _ _ _ (required (row.footprint header.0 loaded.0 operands))
+                (is_there (row.footprint header.0 loaded.0 operands))
+                λ footprint has_it.
+                  knowing _ _ _ (send_buffers target me junk footprint.sent loaded.1)
+                    (none_woken footprint.sent loaded.1)
+                    λ sent sleepers. anyway _ _ (require (row.accepts sent.0)) λ _. record {
+                      its_row = its_row;
+                      its_name = refl;
+                      sleepers = so_far ∙ same ∙ sleepers;
+                      header = header.0;
+                      list = loaded.0;
+                      footprint = footprint;
+                      has_it = has_it;
+                      filled = refl;
+                    }
+
+-- ---- Lists
+
+pub no_more : (events : List Event) → events ++ [] ≡ events
+no_more [] = refl
+no_more (first ∷ rest) = ap (λ (it : List Event). first ∷ it) (no_more rest)
+
+pub no_calls : (all : List Exchange) → all ++ [] ≡ all
+no_calls [] = refl
+no_calls (first ∷ rest) = ap (λ (it : List Exchange). first ∷ it) (no_calls rest)
+
+pub in_turn : (a b c : List Event) → a ++ (b ++ c) ≡ (a ++ b) ++ c
+in_turn [] _ _ = refl
+in_turn (first ∷ rest) b c = ap (λ (it : List Event). first ∷ it) (in_turn rest b c)
+
+pub one_more : (trace : List Event) (event : Event) (later : List Exchange)
+    → calls_of trace ++ (calls_of [ event ] ++ later) ≡ calls_of (trace ++ [ event ]) ++ later
+one_more [] _ _ = refl
+one_more (replied _ call ∷ rest) event later =
+    ap (λ (it : List Exchange). call ∷ it) (one_more rest event later)
+one_more (requested _ _ ∷ rest) event later = one_more rest event later
+one_more (map_refused _ ∷ rest) event later = one_more rest event later
+one_more (spawn_refused _ ∷ rest) event later = one_more rest event later
+
+pub unchanged : (threads : List Thread) (me : ℕ) {it : Thread}
+    → get_elem? threads me ≡ some it
+    → set threads me it ≡ threads
+unchanged [] _ found = absurd (cc only found)
+unchanged (first ∷ rest) zero {it} found = let is : it ≡ first = cc only found in λ i. is i ∷ rest
+unchanged (first ∷ rest) (suc me) found =
+    ap (λ (all : List Thread). first ∷ all) (unchanged rest me found)
+
+pub is_set : (threads : List Thread) (me : ℕ) (new : Thread) {it : Thread}
+    → get_elem? threads me ≡ some it
+    → get_elem? (set threads me new) me ≡ some new
+is_set [] _ _ found = absurd (cc only found)
+is_set (_ ∷ _) zero _ _ = refl
+is_set (_ ∷ rest) (suc me) new found = is_set rest me new found
+
+-- ---- Threads and runs
+
+abbrev pub outcome_of : State → Option Outcome
+outcome_of (running _ _) = none
+outcome_of (halted outcome _) = some outcome
+
+abbrev pub awaiting : OpenCall → (ℤ → Computation) → List Caller → Thread
+awaiting it next callers = at_node (op (inl (on_world (await_reply it))) next) callers
+
+abbrev pub awaited : Thread → Option (OpenCall × (ℤ → Thread))
+awaited (at_node (op (inl (on_world (await_reply it))) next) callers) =
+    some (it, λ result. at_node (root (next result)) callers)
+awaited _ = none
+
+abbrev pub IsAwaiting : Thread → Type 0
+IsAwaiting thread =
+    (it : OpenCall) × (next : ℤ → Computation) × (callers : List Caller) × (awaiting it next callers
+      ≡ thread)
+
+pub awaits_nothing : {thread : Thread} → is_some (awaited thread) ≡ false → ¬ (IsAwaiting thread)
+awaits_nothing e (_, _, _, is) =
+    let clash : true ≡ false = ap (λ (it : Thread). is_some (awaited it)) is ∙ e in cc only clash
+
+mod _ {program : Program} where
+  pub just : {a b : State} → Step program a b → Steps program a b
+  just {b} step = first_step step (no_steps b)
+
+  pub joined : {a b c : State} → Steps program a b → Steps program b c → Steps program a c
+  joined (no_steps _) later = later
+  joined (first_step step rest) later = first_step step (joined rest later)

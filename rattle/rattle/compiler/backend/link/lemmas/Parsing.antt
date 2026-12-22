@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the model's ELF parser reads our headers.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Elf use
+    Bounds, Sections, encode_segment, headers_with, read_only_segment, segments, text_segment,
+    writable_segment
+from Rattle.link.specs.Lemmas.Bytes use HasAt-move, HasAt-right, HasAt-slice
+from Rattle.link.specs.Link use IsAlignment
+from Rattle.link.specs.Loading use file_of
+from Rattle.link.types use elf-format-Segment as Segment
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Widths use w32, w64
+use X86.Base.Bits
+from X86.Init use none, some, ◌||◌
+use X86.Std.BitVec
+from X86.Std.List use foldr
+use X86.Std.Nat
+use X86User.Abi.Elf
+from X86User.Abi.Elf use Elf, File-bytes, File-get, File-uint, ProgramHeader
+from X86User.Abi.Limits use taskSize
+from native.List use get_or, length
+from native.Nat use add-zero
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap₂, refl, ◌∙◌, ◌≡◌
+
+pub nothing_parses : Elf.parse (file_of []) ≡ none
+unfolding Elf.parse Elf.isElf
+nothing_parses = refl
+
+-- ## Fields
+
+pub File-get-at : {bytes part : List ℕ} {offset : ℕ}
+    → HasAt bytes offset part
+    → (i : ℕ) → i < length part
+    → File-get (file_of bytes) (offset + i) ≡ Bits.ofNat 8 (get_or part i 0)
+unfolding File-get
+File-get-at has i inside = grind_qf (has.fits, has.byte i inside)
+
+File-bytes-at : {bytes : List ℕ} (part : List ℕ) (offset : ℕ)
+    → HasAt bytes offset part
+    → File-bytes (file_of bytes) offset (length part) ≡ map (Bits.ofNat 8) part
+unfolding File-bytes
+File-bytes-at [] offset has = refl
+File-bytes-at (b ∷ rest) offset has =
+    ap₂ ◌∷◌ (rw (add-zero offset) at (File-get-at has 0 omega))
+      (File-bytes-at rest (suc offset) (HasAt-move (HasAt-right [ b ] rest has) omega))
+
+abbrev value_of : List ℕ → ℕ
+value_of [] = 0
+value_of (b ∷ rest) = b % 256 + 256 * value_of rest
+
+foldr-value_of : (part : List ℕ)
+    → foldr (λ x v. Bits.toNat x + 256 * v) 0 (map (Bits.ofNat 8) part) ≡ value_of part
+foldr-value_of [] = refl
+foldr-value_of (b ∷ rest) = rw (foldr-value_of rest, BitVec.toNat_ofNat)
+
+File-uint-at : {bytes part : List ℕ} {offset : ℕ}
+    → HasAt bytes offset part
+    → File-uint (file_of bytes) offset (length part) ≡ value_of part % 2 ^ 64
+unfolding File-uint Bits.ofBytes Bits.ofList
+File-uint-at {part} {offset} has =
+    rw (File-bytes-at part offset has, foldr-value_of part, BitVec.toNat_ofNat)
+
+read32 : {bytes : List ℕ} {offset : ℕ} (n : ℕ)
+    → n < 2 ^ 32
+    → HasAt bytes offset (to_le_bytes w32 n)
+    → File-uint (file_of bytes) offset 4 ≡ n
+read32 n fits has = File-uint-at has ∙ omega only fits
+
+read64 : {bytes : List ℕ} {offset : ℕ} (n : ℕ)
+    → n < 2 ^ 64
+    → HasAt bytes offset (to_le_bytes w64 n)
+    → File-uint (file_of bytes) offset 8 ≡ n
+read64 n fits has = File-uint-at has ∙ omega only fits
+
+-- ## Program headers
+
+abbrev pub parsed_segment : Segment → ProgramHeader
+parsed_segment s = record {
+  type = s.kind;
+  alignment = s.alignment;
+  segment = record {
+    addr = s.address;
+    memSize = s.memory_size;
+    offset = s.address;
+    fileSize = s.file_size;
+    readable =
+        Bits.bit (Bits.ofNat 8 (s.flags % 256)) 2 || Bits.bit (Bits.ofNat 8 (s.flags % 256)) 1;
+    writable = Bits.bit (Bits.ofNat 8 (s.flags % 256)) 1;
+    executable = Bits.bit (Bits.ofNat 8 (s.flags % 256)) 0;
+  };
+}
+
+-- Unfolding this computes a segment's rights from its flags.
+unfoldable pub flag_bits : Unit {0}
+unfolding Bits.bit BitVec.getLsbD BitVec.toNat BitVec.ofNat BitVec.◌>>>◌
+flag_bits = tt
+
+abbrev IsSmall : Segment → Type 0
+IsSmall s = (s.kind < 2 ^ 32) × (s.address + s.alignment + s.file_size + s.memory_size < 2 ^ 64)
+
+read_segment : {bytes : List ℕ} {offset : ℕ} (s : Segment)
+    → IsSmall s
+    → HasAt bytes offset (encode_segment s)
+    → Elf.ProgramHeader-parse (file_of bytes) offset ≡ parsed_segment s
+unfolding Elf.ProgramHeader-parse
+read_segment {offset} s small has =
+    rw (read32 s.kind omega (HasAt-move (HasAt-slice has 0 4 omega) (add-zero offset)),
+      File-get-at has 4 omega, read64 s.address omega (HasAt-slice has 8 8 omega),
+      read64 s.address omega (HasAt-slice has 16 8 omega),
+      read64 s.file_size omega (HasAt-slice has 32 8 omega),
+      read64 s.memory_size omega (HasAt-slice has 40 8 omega),
+      read64 s.alignment omega (HasAt-slice has 48 8 omega))
+
+-- ## The whole file
+
+pub record AreInOrder (bounds : Bounds) : Type 0 where
+  pub are_pages : (bounds.text % 4096 ≡ 0) × (bounds.variables % 4096 ≡ 0)
+  pub increase :
+      (4096 < bounds.text)
+      × (bounds.text < bounds.variables)
+      × (bounds.variables < bounds.zeros)
+      × (bounds.zeros ≤ bounds.end)
+  pub fits : (bounds.end + 4095) / 4096 * 4096 + (bounds.align - 4096) ≤ MAX_IMAGE_BYTES
+  pub aligns : IsAlignment bounds.align × (bounds.align % 4096 ≡ 0)
+
+abbrev pub loaded_segments : Bounds → List Elf.Segment
+loaded_segments bounds =
+    map (λ s. (parsed_segment s).segment)
+      [ read_only_segment bounds, text_segment bounds, writable_segment bounds ]
+
+abbrev pub parsed : Bounds → (entry : ℕ) → Elf
+parsed bounds entry = record {
+  kind = Elf.Kind.dyn;
+  entry = entry;
+  segments = loaded_segments bounds;
+  emptySegments = [];
+  alignments = [ bounds.align, 4096, 4096 ];
+  phdr = 64;
+  phnum = 7;
+  executableStack = false;
+  interpreter = none;
+}
+
+pub has_alignment : (bounds : Bounds) (entry : ℕ)
+    → AreInOrder bounds
+    → Elf.maxAlignment (parsed bounds entry) ≡ bounds.align
+unfolding Elf.maxAlignment
+has_alignment bounds _ in_order =
+    rw (in_order.aligns.0.1, in_order.aligns.1) (grind_qf only in_order.aligns)
+
+mod _ {bytes : List ℕ} (bounds : Bounds) (entry : ℕ) (sections : Sections)
+    (has : HasAt bytes 0 (headers_with bounds entry sections)) (in_order : AreInOrder bounds)
+    (has_entry : entry < bounds.end) (in_file : bounds.zeros ≤ length bytes) where
+  read_segments : Elf.programHeaders (file_of bytes) ≡ some (map parsed_segment (segments bounds))
+  unfolding Elf.programHeaders Elf.phoff
+  read_segments =
+      let at = λ (i : ℕ). get_or (segments bounds) i (text_segment bounds) in
+      rw (File-uint-at (HasAt-slice has 56 2 omega), File-uint-at (HasAt-slice has 54 2 omega),
+        File-uint-at (HasAt-slice has 32 8 omega),
+        read_segment (at 0) omega (HasAt-slice has 64 56 omega),
+        read_segment (at 1) (omega (in_order.increase, in_order.fits))
+          (HasAt-slice has 120 56 omega),
+        read_segment (at 2) (omega (in_order.increase, in_order.fits))
+          (HasAt-slice has 176 56 omega),
+        read_segment (at 3) (omega (in_order.increase, in_order.fits))
+          (HasAt-slice has 232 56 omega),
+        read_segment (at 4) omega (HasAt-slice has 288 56 omega),
+        read_segment (at 5) omega (HasAt-slice has 344 56 omega),
+        read_segment (at 6) omega (HasAt-slice has 400 56 omega),
+        Nat.ble_of_le 456 (length bytes) has.fits)
+
+  first_is_at_zero : Elf.firstAddr (file_of bytes) ≡ 0
+  unfolding Elf.firstAddr Elf.ProgramHeader-isLoad
+  first_is_at_zero = rw read_segments
+
+  pub has_no_skew : Elf.skew (parsed bounds entry) (file_of bytes) ≡ 0
+  unfolding Elf.skew
+  has_no_skew = rw first_is_at_zero grind_qf
+
+  stay_mapped : Elf.mappings (loaded_segments bounds) ≡ loaded_segments bounds
+  unfolding flag_bits Elf.mappings Elf.Segment-over Elf.Segment-below Elf.Segment-above
+      Elf.Segment-parts Elf.Segment-pageEnd Elf.Segment-pageStart
+  stay_mapped = grind_qf only (in_order.are_pages, in_order.increase)
+
+  accept_segments :
+      Elf.ofHeaders (file_of bytes) Elf.Kind.dyn (map parsed_segment (segments bounds))
+      ≡ some (parsed bounds entry)
+  unfolding flag_bits Elf.ofHeaders Elf.ProgramHeader-isLoad Elf.ProgramHeader-isInterpreter
+      Elf.ProgramHeader-isStack Elf.Segment-isEmpty Elf.Segment-valid Elf.ordered Elf.Kind-lowest
+      Elf.firstSegmentOk Elf.Segment-pageEnd Elf.Segment-pageStart Elf.Segment-inFile
+      Elf.Segment-addrOfOffset Elf.phoff
+  accept_segments =
+      let first : Nat.beq (bounds.text - 0) 0 ≡ false = grind_qf only in_order.increase in
+      let second : Nat.beq (bounds.variables - bounds.text) 0 ≡ false =
+        grind_qf only in_order.increase in
+      let third : Nat.beq (bounds.end - bounds.variables) 0 ≡ false =
+        grind_qf only in_order.increase in
+      rw (read64 entry (omega in_order.fits) (HasAt-slice has 24 8 omega),
+          File-uint-at (HasAt-slice has 32 8 omega), second, third, stay_mapped)
+        (simp first (
+          grind_qf only (in_order.are_pages, in_order.increase, in_order.fits, has_entry, in_file)))
+
+  has_room : Elf.fitsWith (parsed bounds entry) 0 ≡ true
+  unfolding Elf.fitsWith Elf.needs taskSize Elf.totalSize Elf.stop Elf.start Elf.Segment-pageEnd
+      Elf.Segment-pageStart
+  has_room = grind_qf only (in_order.increase, in_order.fits, has_alignment bounds entry in_order)
+
+  pub parse-headers : Elf.parse (file_of bytes) ≡ some (parsed bounds entry)
+  unfolding Elf.parse Elf.isElf Elf.Kind-parse
+  parse-headers = rw (Nat.ble_of_le 64 (length bytes) omega,
+      File-uint-at (HasAt-slice has 0 6 omega), File-uint-at (HasAt-slice has 18 2 omega),
+      File-uint-at (HasAt-slice has 16 2 omega), read_segments, accept_segments, has_room)

@@ -1,0 +1,293 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The typed body's table for a stored table: its parameters, and then its other entries in a given order.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.body.specs.Meaning use access_of, lifetime_of
+use Rattle.body.specs.Types
+from Rattle.lower.specs.BuiltIn use
+    array_drop, bundle_id, call_pointer_id, drop_array_id, drop_nothing_id, drop_owner_id,
+    drop_tuple_id, never_id, pin_mut_drop, tuple_drop, tuple_id
+from Rattle.lower.specs.Known use Known, bind, trait_in
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.specs.Table use node_at
+from Rattle.types.types use
+    head-Access as Access, head-FloatTy as FloatTy, head-Head as Head, head-IntTy as IntTy,
+    head-Lifetime as Lifetime, head-Scalar as Scalar, item-Generics as Generics,
+    item-parameters-Outlives as Outlives, item-parameters-Parameter as Parameter,
+    lang-LangItem as LangItem, table-Ty as Ty
+use RattleIeee.Float
+from RattleLanguage.Options use without
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use filter_map, first?
+from RattleLemmas.Text use text_of
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub format_of : FloatTy → Float.Format
+format_of FloatTy.Binary32 = Float.binary32
+format_of FloatTy.Binary64 = Float.binary64
+
+abbrev pub scalar_of : Scalar → Mir.Ty
+scalar_of Scalar.Unit = Mir.unit
+scalar_of Scalar.Bool = Mir.bool
+scalar_of Scalar.Char = Mir.int Mir.u32
+scalar_of (Scalar.Int IntTy.Usize) = Mir.usize
+scalar_of (Scalar.Int IntTy.Isize) = Mir.isize
+scalar_of (Scalar.Int IntTy.U8) = Mir.int Mir.u8
+scalar_of (Scalar.Int IntTy.U16) = Mir.int Mir.u16
+scalar_of (Scalar.Int IntTy.U32) = Mir.int Mir.u32
+scalar_of (Scalar.Int IntTy.U64) = Mir.int Mir.u64
+scalar_of (Scalar.Int IntTy.U128) = Mir.int Mir.u128
+scalar_of (Scalar.Int IntTy.I8) = Mir.int Mir.i8
+scalar_of (Scalar.Int IntTy.I16) = Mir.int Mir.i16
+scalar_of (Scalar.Int IntTy.I32) = Mir.int Mir.i32
+scalar_of (Scalar.Int IntTy.I64) = Mir.int Mir.i64
+scalar_of (Scalar.Int IntTy.I128) = Mir.int Mir.i128
+scalar_of (Scalar.Float format) = Mir.float (format_of format)
+scalar_of (Scalar.MaybeNan format) = Mir.maybe_nan (format_of format)
+
+-- For an entry that is neither a type nor a table, such as a bound. It erases to `()`.
+abbrev pub no_type : Types.Term
+no_type = Types.dyn [] Types.static
+
+-- The list's length, if the entry isn't there.
+abbrev pub position_in : List Ty → Ty → ℕ
+position_in [] _ = 0
+position_in (first ∷ rest) ty = elim (eqb first.index ty.index) [
+  | true ↦ 0
+  | false ↦ position_in rest ty + 1
+]
+
+abbrev pub is_marker_trait : Known → Option ℕ → Bool
+is_marker_trait known (Some trait) = known.is_marker trait
+is_marker_trait _ None = false
+
+-- The entries that aren't parameters, in the typed table's order. MIR has terms for the used ones.
+pub record Listing : Type 0 where
+  pub used : List Ty
+  pub spare : List Types.Term  -- terms that nothing mentions
+  pub unused : List Ty
+
+mod _ (table : Table) where
+  abbrev pub head : Ty → Head
+  head ty = (node_at table ty).head
+
+  abbrev pub children : Ty → List Ty
+  children ty = (node_at table ty).children
+
+  abbrev pub child : Ty → ℕ → Ty
+  child ty index = get_or (children ty) index ty
+
+-- Whether a built-in witness of `Drop`, with so many parts, is by the rule for `Copy` types.
+abbrev pub is_by_copy : (self : Head) (part_count : ℕ) → Bool
+is_by_copy (Head.Scalar _) _ = true
+is_by_copy Head.Never _ = true
+is_by_copy (Head.Pointer _) _ = true
+is_by_copy (Head.Function _ _) _ = true
+is_by_copy (Head.Reference Access.Shared) _ = true
+is_by_copy (Head.Reference _) _ = false
+is_by_copy _ part_count = ltb 1 part_count
+
+abbrev pub library_arguments : Table → (parts : List Ty) → List Ty
+library_arguments _ [] = []
+library_arguments table (self ∷ witnesses) =
+    let node = node_at table self in
+    elim node.head [
+      | Head.Reference Access.Unique ↦ node.children
+      | Head.Reference Access.Pinned ↦ node.children
+      | Head.Tuple ↦ node.children ++ witnesses
+      | Head.Array ↦ node.children ++ witnesses
+      | _ ↦ [ self ]
+    ]
+
+-- The library's impl for a built-in witness of `Drop`, if it has one.
+abbrev pub library_impl : Known → Table → (trait : ℕ) (parts : List Ty) → Option ℕ
+library_impl known table trait parts = bind (first? parts) λ self.
+    bind (known.lang LangItem.Drop) λ drop_trait.
+      let its = (node_at table self).head in
+      let if_present = λ (id : ℕ). cond (known.has_item id) (Some id) None in
+      cond (eqb drop_trait trait)
+        (elim (node_at table self).head [
+          | Head.Reference Access.Unique ↦ known.lang LangItem.DropForMut
+          | Head.Reference Access.Pinned ↦ if_present pin_mut_drop
+          | Head.Tuple ↦ bind (tuple_drop (length (node_at table self).children)) if_present
+          | Head.Array ↦ if_present array_drop
+          | _ ↦ cond (is_by_copy its (length parts)) (known.lang LangItem.DropForCopy) None
+        ])
+        None
+
+mod _ (known : Known) (generics : Generics) (table : Table) where
+  abbrev pub parameter_at : Ty → Option ℕ
+  parameter_at ty = elim (head table ty) [
+    | Head.Parameter index ↦ cond (ltb index (length generics.parameters)) (Some index) None
+    | _ ↦ None
+  ]
+
+  abbrev pub parameter_shows : Parameter → Option ℕ
+  parameter_shows (Parameter.Witness bound) = trait_in table bound
+  parameter_shows _ = None
+
+  abbrev pub shows_within : (fuel : ℕ) → Ty → Option ℕ
+  shows_within zero _ = None
+  shows_within (suc fuel) ty = elim (head table ty) [
+    | Head.Parameter index ↦ bind (get_elem? generics.parameters index) parameter_shows
+    | Head.BuiltIn trait ↦ Some trait
+    | Head.Impl id ↦ known.impl_shows id
+    | Head.Part index ↦
+        bind (shows_within fuel (child table ty 0)) λ whole. known.part_shows whole index
+    | Head.Apply index ↦
+        bind (shows_within fuel (child table ty 0)) λ whole. known.part_shows whole index
+    | _ ↦ None
+  ]
+
+  -- The trait that a witness is for. An entry's children come before it.
+  unfoldable pub shows : Ty → Option ℕ
+  shows ty = shows_within (suc ty.index) ty
+
+  -- A family always has a table.
+  unfoldable pub is_marker : Ty → Bool
+  is_marker ty = elim (head table ty) [
+    | Head.Apply _ ↦ false
+    | _ ↦ is_marker_trait known (shows ty)
+  ]
+
+  abbrev pub is_drop : (trait : ℕ) → Bool
+  is_drop trait = elim (known.lang LangItem.Drop) [ Some id ↦ eqb id trait | None ↦ false ]
+
+  -- The impl for a witness by a rule of the language, with its arguments.
+  abbrev pub built_in : (trait : ℕ) (witness : Ty) → ℕ × List Ty
+  built_in trait witness =
+      let self = child table witness 0 in
+      let contents = children table self in
+      let with_drops = contents ++ drop 1 (children table witness) in
+      elim (is_drop trait) [
+        | false ↦ (call_pointer_id trait (length contents - 1), contents)
+        | true ↦ elim (head table self) [
+          | Head.Tuple ↦ (drop_tuple_id (length contents), with_drops)
+          | Head.Array ↦ (drop_array_id, with_drops)
+          | Head.Reference Access.Owning ↦ (drop_owner_id, with_drops)
+          | Head.Reference Access.OwningPinned ↦ (drop_owner_id, with_drops)
+          | _ ↦ (drop_nothing_id, [ self ])
+        ]
+      ]
+
+  -- The library's impl comes before the compiler's.
+  abbrev pub impl_of : (trait : ℕ) (witness : Ty) → ℕ × List Ty
+  impl_of trait witness = elim (library_impl known table trait (children table witness)) [
+    | Some id ↦ (id, library_arguments table (children table witness))
+    | None ↦ built_in trait witness
+  ]
+
+  mod _ (listing : Listing) where
+    unfoldable pub number : Ty → Types.Ty
+    number ty = elim (parameter_at ty) [
+      | Some index ↦ index
+      | None ↦
+          let position = position_in listing.used ty in
+          length generics.parameters
+          + cond (ltb position (length listing.used)) position
+              (length listing.used + length listing.spare + position_in listing.unused ty)
+    ]
+
+    abbrev pub lifetimes : Ty → List Types.Lifetime
+    lifetimes ty = map lifetime_of (node_at table ty).lifetimes
+
+    abbrev pub only_lifetime : Ty → Types.Lifetime
+    only_lifetime ty = get_or (lifetimes ty) 0 Types.inferred
+
+    abbrev pub arguments : Ty → Types.Arguments
+    arguments ty = record { lifetimes = lifetimes ty; terms = map number (children table ty) }
+
+    abbrev pub part : Ty → ℕ → Types.Ty
+    part ty index = number (child table ty index)
+
+    abbrev pub others : Ty → List Types.Ty
+    others ty = map number (drop 1 (children table ty))
+
+    abbrev pub is_binding : Ty → Bool
+    is_binding ty = elim (head table ty) [ Head.Binding _ ↦ true | _ ↦ false ]
+
+    -- A typed bound can't say what a supertrait's associated type is, so it leaves that out.
+    abbrev pub as_binding : Ty → Option (ℕ × Types.Ty)
+    as_binding ty = elim (head table ty) [
+      | Head.Binding index ↦ cond (is_binding (child table ty 0)) None (Some (index, part ty 0))
+      | _ ↦ None
+    ]
+
+    abbrev pub bound_of : Ty → Types.Bound
+    bound_of ty = record {
+      binds = elim (head table ty) [ Head.Bound _ binds _ ↦ binds | _ ↦ 0 ];
+      trait = elim (head table ty) [ Head.Bound _ _ trait ↦ trait | _ ↦ 0 ];
+      lifetimes = lifetimes ty;
+      arguments = map number (without is_binding (children table ty));
+      bindings = filter_map as_binding (children table ty);
+    }
+
+    abbrev pub marker_of : Ty → Types.Term
+    marker_of ty = elim (head table ty) [
+      | Head.Impl id ↦ Types.impl_marker id (arguments ty)
+      | Head.Part index ↦ Types.marker_part (part ty 0) index
+      | Head.BuiltIn trait ↦ Types.built_in_marker trait (part ty 0) (others ty)
+      | _ ↦ no_type
+    ]
+
+    -- A marker has no part in the table.
+    abbrev pub bundle_of : Ty → Types.Term
+    bundle_of ty = elim (without is_marker (children table ty)) [
+      | self ∷ witnesses ↦
+          Types.dyn_table (bundle_id (length witnesses + 1)) (number self) (map number witnesses)
+      | [] ↦ Types.impl (bundle_id 0) (record { lifetimes = []; terms = [] })
+    ]
+
+    abbrev pub plain_term_of : Ty → Types.Term
+    plain_term_of ty = elim (head table ty) [
+      | Head.Scalar it ↦ Types.scalar (scalar_of it)
+      | Head.Never ↦ Types.named never_id (arguments ty)
+      | Head.Reference access ↦ Types.reference (only_lifetime ty) (access_of access) (part ty 0)
+      | Head.Pointer is_mutable ↦ Types.pointer is_mutable (part ty 0)
+      | Head.Function binds _ ↦ Types.function_type binds (others ty) (part ty 0)
+      | Head.Array ↦ Types.array (part ty 0) (part ty 1)
+      | Head.MaybeUninit ↦ Types.maybe_uninit (part ty 0)
+      | Head.Tuple ↦ Types.named (tuple_id (length (children table ty))) (arguments ty)
+      | Head.Named id ↦ Types.named id (arguments ty)
+      | Head.Dyn ↦ Types.dyn (map bound_of (children table ty)) (only_lifetime ty)
+      | Head.Number n ↦ Types.number n
+      | Head.Impl id ↦ Types.impl id (arguments ty)
+      | Head.Part index ↦ Types.part (part ty 0) index
+      | Head.Apply index ↦
+          Types.apply (part ty 0) index (record { lifetimes = lifetimes ty; terms = others ty })
+      | Head.DynTable ↦ bundle_of ty
+      | Head.BuiltIn trait ↦
+          let it = impl_of trait ty in
+          Types.impl it.0 (record { lifetimes = []; terms = map number it.1 })
+      | _ ↦ no_type
+    ]
+
+    unfoldable pub term_of : Ty → Types.Term
+    term_of ty = elim (is_marker ty) [ true ↦ marker_of ty | false ↦ plain_term_of ty ]
+
+    abbrev pub parameter_of : Parameter → Types.Parameter
+    parameter_of (Parameter.«Type» name) = Types.type_parameter (text_of name)
+    parameter_of (Parameter.Const name) = Types.const_parameter (text_of name)
+    parameter_of (Parameter.Witness bound) =
+        cond (is_marker_trait known (trait_in table bound))
+          (Types.marker_parameter (bound_of bound)) (Types.witness_parameter (bound_of bound))
+
+    abbrev pub outlives_of : Outlives → Types.Outlives
+    outlives_of (Outlives.Lifetime longer shorter) =
+        Types.lifetime_outlives (lifetime_of longer) (lifetime_of shorter)
+    outlives_of (Outlives.«Type» ty shorter) = Types.type_outlives (number ty) (lifetime_of shorter)
+
+    abbrev pub table_of : Types.Table
+    table_of = record {
+      lifetimes = map text_of generics.lifetimes;
+      parameters = map parameter_of generics.parameters;
+      outlives = map outlives_of generics.outlives;
+      terms = map term_of listing.used ++ listing.spare ++ map term_of listing.unused;
+      in_mir = length listing.used;
+    }

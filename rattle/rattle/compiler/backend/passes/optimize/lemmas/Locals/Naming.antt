@@ -1,0 +1,132 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of each operand that the function has holds of a statement that names no others.
+
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Promote.Reading use passed_by, tables_for, tables_in
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use IsAmong, NamesOwn
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, NamesOnly, below
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, assign, constant, copy
+from RattleMirOptimizer.Operands use
+    ArgumentBy, CalleeBy, EachBy, PlaceBy, RvalueBy, both_empty, both_next, in_address_of,
+    in_align_from, in_align_of, in_binary, in_bit_cast, in_c_function_pointer, in_cast,
+    in_choose_bits, in_const_value, in_construct, in_deref, in_element, in_extract, in_field,
+    in_function, in_function_pointer, in_further, in_indirect, in_indirect_c, in_intrinsic,
+    in_is_same, in_known, in_load, in_method, in_mul_add, in_operand, in_part, in_rounding_cast,
+    in_saturating_cast, in_size_from, in_size_of, in_static_pointer, in_table, in_table_pointer,
+    in_thread_local_pointer, in_truncating_cast, in_unaligned, in_unary, in_variant_at,
+    in_variant_of
+from RattleMirOptimizer.Promote.Reads use
+    callee_operands, operands_of, place_operands, table_operands
+from RattlePlans.Checks use mentioned
+from native.List use length, length-map
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl
+
+pub all_parts : {A : Type 0} (P : A → Type 0) (front back : List A)
+    → All P (front ++ back)
+    → All P front × All P back
+all_parts _ [] _ all = (tt, all)
+all_parts P (_ ∷ rest) back all = let it = all_parts P rest back all.1 in ((all.0, it.0), it.1)
+
+all_own : (types : List MirTy) (operands : List Operand)
+    → All (IsAllowed (below (length types))) operands
+    → All (IsAmong (map ty_of types)) operands
+all_own _ [] _ = tt
+all_own types (constant _ _ ∷ rest) h = (refl, all_own types rest h.1)
+all_own types (copy x ∷ rest) h =
+    (grind_qf only (h.0, length-map types ty_of), all_own types rest h.1)
+
+pub is_own : (locals : List MirTy) (a : Operand)
+    → IsAllowed (below (length locals)) a
+    → IsAmong (map ty_of locals) a
+is_own locals a h = (all_own locals [ a ] (h, tt)).0
+
+pub names_own : (types : List MirTy) (it : Statement)
+    → NamesOnly (below (length types)) it
+    → NamesOwn (map ty_of types) it
+names_own types it h = (all_own types (mentioned it) h.0, all_own types (passed_by it) h.1)
+
+mod _ (P : Operand → Type 0) (R : Operand → Operand → Type 0) where
+  abbrev pub IfOwn : Operand → Operand → Type 0
+  IfOwn a b = P a → R a b
+
+  pub own_operands : {old new : List Operand} → All P old → EachBy IfOwn old new → EachBy R old new
+  own_operands _ both_empty = both_empty
+  own_operands named (both_next r rest) = both_next (r named.0) (own_operands named.1 rest)
+
+  pub own_place : {p q : Place} → All P (place_operands p) → PlaceBy IfOwn p q → PlaceBy R p q
+  own_place named (in_deref ty r) = in_deref ty (r named.0)
+  own_place named (in_field variant index inner) = in_field variant index (own_place named inner)
+  own_place named (in_element inner r) = in_element (own_place named.1 inner) (r named.0)
+  own_place named (in_further inner r) = in_further (own_place named.1 inner) (r named.0)
+  own_place named (in_unaligned inner) = in_unaligned (own_place named inner)
+
+  own_argument :
+      {a b : GenericArg} → All P (table_operands a) → ArgumentBy IfOwn a b → ArgumentBy R a b
+  own_argument _ (in_known index) = in_known index
+  own_argument named (in_table r) = in_table (r named.0)
+  own_argument named (in_part index r) = in_part index (r named.0)
+
+  own_arguments : {old new : List GenericArg}
+      → All P (tables_in old)
+      → EachBy (ArgumentBy IfOwn) old new
+      → EachBy (ArgumentBy R) old new
+  own_arguments _ both_empty = both_empty
+  own_arguments named (both_next {a} {old} first rest) =
+      let (here, later) = all_parts P (table_operands a) (tables_in old) named in
+      both_next (own_argument here first) (own_arguments later rest)
+
+  pub own_callee : {f g : FunctionRef}
+      → All P (callee_operands f)
+      → All P (tables_for f)
+      → CalleeBy IfOwn f g
+      → CalleeBy R f g
+  own_callee _ passed (in_function id each) = in_function id (own_arguments passed each)
+  own_callee named passed (in_method trait index witness each) =
+      in_method trait index (own_argument named witness) (own_arguments passed each)
+  own_callee named _ (in_indirect r) = in_indirect (r named.0)
+  own_callee named _ (in_indirect_c r) = in_indirect_c (r named.0)
+
+  pub own_rvalue : {e f : Rvalue}
+      → All P (operands_of e)
+      → All P (passed_by (assign 0 e))
+      → RvalueBy IfOwn e f
+      → RvalueBy R e f
+  own_rvalue named _ (in_operand r) = in_operand (r named.0)
+  own_rvalue named _ (in_unary operator ty r) = in_unary operator ty (r named.0)
+  own_rvalue named _ (in_binary operator ty r r') = in_binary operator ty (r named.0) (r' named.1.0)
+  own_rvalue named _ (in_mul_add mode ty r r' r'') =
+      in_mul_add mode ty (r named.0) (r' named.1.0) (r'' named.1.1.0)
+  own_rvalue named _ (in_cast from to r) = in_cast from to (r named.0)
+  own_rvalue named _ (in_truncating_cast from to r) = in_truncating_cast from to (r named.0)
+  own_rvalue named _ (in_saturating_cast from to r) = in_saturating_cast from to (r named.0)
+  own_rvalue named _ (in_bit_cast from to r) = in_bit_cast from to (r named.0)
+  own_rvalue named _ (in_rounding_cast mode from to r) = in_rounding_cast mode from to (r named.0)
+  own_rvalue named _ (in_choose_bits format r) = in_choose_bits format (r named.0)
+  own_rvalue named _ (in_construct ty variant each) =
+      in_construct ty variant (own_operands named each)
+  own_rvalue named _ (in_extract variant index r) = in_extract variant index (r named.0)
+  own_rvalue named _ (in_variant_of r) = in_variant_of (r named.0)
+  own_rvalue named _ (in_load place) = in_load (own_place named place)
+  own_rvalue named _ (in_address_of place) = in_address_of (own_place named place)
+  own_rvalue named _ (in_variant_at place) = in_variant_at (own_place named place)
+  own_rvalue named _ (in_size_from it) = in_size_from (own_argument named it)
+  own_rvalue named _ (in_align_from it) = in_align_from (own_argument named it)
+  own_rvalue named _ (in_is_same {a} {b} first second) =
+      let (here, later) = all_parts P (table_operands a) (table_operands b) named in
+      in_is_same (own_argument here first) (own_argument later second)
+  own_rvalue named passed (in_function_pointer callee) =
+      in_function_pointer (own_callee named passed callee)
+  own_rvalue named _ (in_intrinsic name each) = in_intrinsic name (own_operands named each)
+  own_rvalue _ _ (in_size_of it) = in_size_of it
+  own_rvalue _ _ (in_align_of it) = in_align_of it
+  own_rvalue _ _ (in_const_value it) = in_const_value it
+  own_rvalue _ _ (in_c_function_pointer it) = in_c_function_pointer it
+  own_rvalue _ _ (in_table_pointer it) = in_table_pointer it
+  own_rvalue _ _ (in_static_pointer it) = in_static_pointer it
+  own_rvalue _ _ (in_thread_local_pointer it) = in_thread_local_pointer it

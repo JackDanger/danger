@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Registers that a VMCS holds only with a control, and lists of MSRs in memory.
+-- SDM 3C 29.3.2, 29.4, 30.3.1, 30.4, 30.5.1 and 30.6.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-has, CpuModel-signExtend}
+use X86.Config.Feature
+use X86.Config.Vmx.{Vmcs}
+use X86.Delivery.FredDelivery.{setFred}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, eqNat, false, mulNat, none, some, !◌, if◌then◌else◌, ~~~◌,
+  ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌==◌, ◌>>>◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Request.{PlatformReq}
+use X86.Msr.CetMsr
+use X86.Msr.CetMsr.{CetMsr}
+use X86.Msr.DebugMsr
+use X86.Msr.DebugMsr.{DebugMsr}
+use X86.Msr.FredMsr
+use X86.Msr.FredMsr.{FredMsr}
+use X86.Msr.IntelMsr
+use X86.Msr.IntelMsr.{CpuModel-counterVersion, CpuModel-hidesCounters}
+use X86.Msr.Masks.{bitsAt, bitsBelow, disturb, everyBit}
+use X86.Msr.Msr
+use X86.Msr.MsrRule.{specCtrl}
+use X86.Msr.MsrSwitch
+use X86.Msr.PlatformMsr
+use X86.Msr.VmxSupport
+use X86.Sem.Fault.{gpIf, mayGpIf, orStuck, stuckIf, stuckUnless}
+use X86.Sem.Registers.{setUintr}
+use X86.Sem.Sem.{
+  Sem, anyBits, anyOf, askPlatform, cpu, maybe, modifyRegs, pure, regs, showsIf, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Efer-known, Efer-toBits}
+use X86.State.Debug.{DebugCtl-ofBits, Dr7-ofBits, Dr7-toBits}
+use X86.State.Segment.{Selector-ofBits, Sysenter}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  exitQualification, exitReason, guestBndcfgs, guestCet, guestDebugCtl, guestDr7, guestEfer,
+  guestFred, guestLbrCtl, guestPat, guestPerfControl, guestPkrs, guestRtitCtl, guestSpecCtrl,
+  guestUinv, hostCet, hostEfer, hostFred, hostPat, hostPerfControl, hostPkrs, hostSpecCtrl,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has, VmxControl}
+use X86.State.VmxExit
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{Virt-orAny}
+use X86.Virt.ControlMemory.{Virt-loadPhysical, Virt-storePhysical}
+
+-- Bit 48 is for metrics.
+unfoldable pub counterEnables : (c : CpuModel) → Sem (Bits 64 × Bits 64)
+counterEnables c = do
+  let sure = Bits.setBit (IntelMsr.counterBits c) 48 (← PlatformMsr.hasMetrics)
+  pure (sure, if CpuModel-hidesCounters c then bitsBelow 49 else sure)
+
+-- Leaf 1CH lists the filters by privilege, by kind of branch and for calls. SDM 1 21.3,
+-- 3B 21.1.2.
+unfoldable pub branchFilterBits : (c : CpuModel) → Bits 64 × Bits 64
+branchFilterBits c =
+    let filters : List (Nat × List Nat) = [ (0, [ 1, 2 ]), (1, List.range' 16 7), (2, [ 3 ]) ] in
+    let sure = bitsAt (
+      0 ∷ List.flatMap (λ x. x.1) (List.filter (λ x. Bits.bit (c.cpuid 0x1C 0).ebx x.0) filters)) in
+    (sure, if CpuModel-has c Feature.hypervisor then 0x7F000F # 64 else sure)
+
+-- Bits that are accepted wherever they are defined, and the bits that may be defined.
+-- SDM 3C Table 36-6, 4 Table 2-2.
+unfoldable pub loadableBits : (c : CpuModel) → Sem (List (Nat × (Bits 64 × Bits 64)))
+loadableBits c = do
+  pure [
+    (IntelMsr.perfGlobalCtrl, (← counterEnables c)),
+    (IntelMsr.bndcfgs, (everyBit, ~~~ 0xFFC # 64)),
+    (IntelMsr.rtitCtl, (bitsAt [ 0, 2, 3, 10, 11, 13 ], 0x180FFFF8F7BFFFF # 64)),
+    (IntelMsr.lbrCtl, branchFilterBits c),
+  ]
+
+unfoldable pub keptInMsr : (c : CpuModel) (index : Nat) (v : Bits 64) → Bits 64
+keptInMsr c index v = if index == IntelMsr.bndcfgs then CpuModel-signExtend c v else v
+
+-- The `defined` bits of the value last written, unless hardware cleared them; it keeps
+-- PERF_GLOBAL_CTRL from counter version 4 on, but for bit 3 where transactions may use counter 3.
+-- Writes to RTIT_CTL and LBR_CTL, and those of XRSTORS, are not tracked. SDM 3B 20.4.7.
+unfoldable pub lastWritten : (index : Nat) (defined : Bits 64) → Sem (Bits 64)
+lastWritten index defined = do
+  rule ← orStuck (← PlatformMsr.described (Bits.ofNat 32 index))
+  let tracked = ! List.contains [ IntelMsr.rtitCtl, IntelMsr.lbrCtl ] index
+  v ← Virt-orAny (Option.filter (λ _. tracked) (← PlatformMsr.held (Bits.ofNat 32 index)))
+  c ← cpu
+  let kept = keptInMsr c index (v &&& defined &&& ~~~ rule.unmodelled)
+  let stays = index == IntelMsr.perfGlobalCtrl && 3 <ᵇ CpuModel-counterVersion c
+  let shared = if c.lacksMsr (Bits.ofNat 32 IntelMsr.tsxForceAbort) then 0 # 64 else bitsAt [ 3 ]
+  if stays then disturb shared kept else anyOf (0 # 64) [ kept ]
+
+pub data VmcsRegister : Type 0 where
+  dr7 debugCtl pat efer pkrs ssp uinv : VmcsRegister
+  cet : (reg : CetMsr) → VmcsRegister
+  fred : (reg : FredMsr) → VmcsRegister
+  platform : (index : Nat) → VmcsRegister
+
+unfoldable pub VmcsRegister-read : VmcsRegister → Sem (Bits 64)
+VmcsRegister-read dr7 = do pure (Dr7-toBits (← regs).debug.dr7)
+VmcsRegister-read debugCtl = do DebugMsr.read (← regs).debug DebugMsr.debugCtl
+VmcsRegister-read pat = do pure (← regs).pat
+VmcsRegister-read efer = do pure (Efer-toBits (← regs).efer)
+VmcsRegister-read pkrs = do pure (Bits.zext 64 (← regs).pkrs)
+VmcsRegister-read ssp = do pure (← regs).ssp
+VmcsRegister-read uinv = do pure (Bits.zext 64 (← regs).uintr.uinv)
+VmcsRegister-read (cet reg) = do pure (CetMsr.read (← regs).cet reg)
+VmcsRegister-read (fred reg) = do pure (FredMsr.read (← regs).fred reg)
+VmcsRegister-read (platform index) = do
+  elim (List.lookup index (← loadableBits (← cpu))) [
+    | some bits ↦ lastWritten index bits.1
+    | none ↦ do Virt-orAny (← PlatformMsr.setting index)
+  ]
+
+-- Unlike WRMSR this never faults. NXE may be loaded though disabled (Intel erratum SKX56).
+unfoldable pub VmcsRegister-write : (v : Bits 64) → VmcsRegister → Sem Unit
+VmcsRegister-write v dr7 = modifyRegs λ r. record r { debug.dr7 = Dr7-ofBits v }
+VmcsRegister-write v debugCtl = do
+  stuckUnless (v &&& (DebugMsr.debugCtlRule (← cpu)).unmodelled == 0 # 64)
+  modifyRegs λ r. record r { debug.debugCtl = DebugCtl-ofBits v }
+VmcsRegister-write v pat = modifyRegs λ r. record r { pat = v }
+VmcsRegister-write v efer = do
+  dropped ← if (Efer-known v).nxe then MsrSwitch.applies MsrSwitch.noExecuteOff else pure false
+  modifyRegs λ r. record r { efer = Efer-known v }
+  when dropped (maybe (modifyRegs λ r. record r { efer.nxe = false }))
+VmcsRegister-write v pkrs = modifyRegs λ r. record r { pkrs = Bits.zext 32 v }
+VmcsRegister-write v ssp = modifyRegs λ r. record r { ssp = v }
+VmcsRegister-write v uinv = setUintr λ u. record u { uinv = Bits.zext 8 v }
+VmcsRegister-write v (cet reg) = modifyRegs λ r. record r { cet = CetMsr.assign r.cet v reg }
+VmcsRegister-write v (fred reg) = modifyRegs (setFred λ f. FredMsr.assign v f reg)
+VmcsRegister-write v (platform index) = do
+  rule ← orStuck (← PlatformMsr.described (Bits.ofNat 32 index))
+  stuckUnless (v &&& rule.unmodelled == 0 # 64)
+  askPlatform (PlatformReq.writeMsr (Bits.ofNat 32 index) (keptInMsr (← cpu) index v))
+
+abbrev pub VmcsRegister-Places : Type 0
+VmcsRegister-Places = List (Nat × VmcsRegister)
+
+unfoldable pub VmcsRegister-fredIn : (field : Nat → Nat) → VmcsRegister-Places
+VmcsRegister-fredIn field =
+    List.map (λ x. (field x.1, fred x.0))
+      (List.zipIdx [ FredMsr.config, FredMsr.rsp (1 # 2), FredMsr.rsp (2 # 2), FredMsr.rsp (3 # 2),
+        FredMsr.stklvls, FredMsr.ssp1, FredMsr.ssp2, FredMsr.ssp3 ])
+
+unfoldable pub VmcsRegister-cetFrom : (field : Nat) → VmcsRegister-Places
+VmcsRegister-cetFrom field =
+    [ (field, cet CetMsr.sCet), (field + 2, ssp), (field + 4, cet CetMsr.isstAddr) ]
+
+unfoldable pub VmcsRegister-debugControls : VmcsRegister-Places
+VmcsRegister-debugControls = [ (guestDr7, dr7), (guestDebugCtl, debugCtl) ]
+
+unfoldable pub VmcsRegister-perf : VmcsRegister
+VmcsRegister-perf = platform IntelMsr.perfGlobalCtrl
+
+unfoldable pub VmcsRegister-bounds : VmcsRegister
+VmcsRegister-bounds = platform IntelMsr.bndcfgs
+
+unfoldable pub VmcsRegister-trace : VmcsRegister
+VmcsRegister-trace = platform IntelMsr.rtitCtl
+
+unfoldable pub VmcsRegister-branches : VmcsRegister
+VmcsRegister-branches = platform IntelMsr.lbrCtl
+
+unfoldable pub VmcsRegister-speculation : VmcsRegister
+VmcsRegister-speculation = platform specCtrl
+
+-- An exit saves these wherever their fields exist.
+unfoldable pub VmcsRegister-alwaysSaved : List (VmxControl × VmcsRegister-Places)
+VmcsRegister-alwaysSaved = [
+  (VmxControl.loadBndcfgs, [ (guestBndcfgs, VmcsRegister-bounds) ]),
+  (VmxControl.loadRtitCtl, [ (guestRtitCtl, VmcsRegister-trace) ]),
+  (VmxControl.loadLbrCtl, [ (guestLbrCtl, VmcsRegister-branches) ]),
+  (VmxControl.loadUinv, [ (guestUinv, uinv) ]),
+  (VmxControl.loadGuestCet, VmcsRegister-cetFrom guestCet),
+  (VmxControl.loadGuestPkrs, [ (guestPkrs, pkrs) ]),
+  (VmxControl.loadGuestSpecCtrl, [ (guestSpecCtrl, VmcsRegister-speculation) ]),
+]
+
+-- Loaded at entry, and not reset by every exit.
+unfoldable pub VmcsRegister-outlastingEntry : List (VmxControl × VmcsRegister-Places)
+VmcsRegister-outlastingEntry =
+    [
+      (VmxControl.loadGuestPerf, [ (guestPerfControl, VmcsRegister-perf) ]),
+      (VmxControl.loadGuestPat, [ (guestPat, pat) ]),
+      (VmxControl.loadGuestEfer, [ (guestEfer, efer) ]),
+      (VmxControl.loadGuestFred, VmcsRegister-fredIn guestFred),
+    ]
+    ++ VmcsRegister-alwaysSaved
+
+unfoldable pub VmcsRegister-loadedAtEntry : List (VmxControl × VmcsRegister-Places)
+VmcsRegister-loadedAtEntry =
+    (VmxControl.loadDebug, VmcsRegister-debugControls) ∷ VmcsRegister-outlastingEntry
+
+unfoldable pub VmcsRegister-savedAtExit : List (VmxControl × VmcsRegister-Places)
+VmcsRegister-savedAtExit = [
+  (VmxControl.saveDebug, VmcsRegister-debugControls),
+  (VmxControl.savePerf, [ (guestPerfControl, VmcsRegister-perf) ]),
+  (VmxControl.savePat, [ (guestPat, pat) ]),
+  (VmxControl.saveEfer, [ (guestEfer, efer) ]),
+  (VmxControl.saveFred, VmcsRegister-fredIn guestFred),
+]
+
+unfoldable pub VmcsRegister-loadedAtExit : List (VmxControl × VmcsRegister-Places)
+VmcsRegister-loadedAtExit = [
+  (VmxControl.loadHostPerf, [ (hostPerfControl, VmcsRegister-perf) ]),
+  (VmxControl.loadHostPat, [ (hostPat, pat) ]),
+  (VmxControl.loadHostEfer, [ (hostEfer, efer) ]),
+  (VmxControl.loadHostCet, VmcsRegister-cetFrom hostCet),
+  (VmxControl.loadHostPkrs, [ (hostPkrs, pkrs) ]),
+  (VmxControl.loadHostFred, VmcsRegister-fredIn hostFred),
+  (VmxControl.loadHostSpecCtrl, [ (hostSpecCtrl, VmcsRegister-speculation) ]),
+]
+
+unfoldable pub VmcsRegister-clearedAtExit : List (VmxControl × List VmcsRegister)
+VmcsRegister-clearedAtExit = [
+  (VmxControl.clearBndcfgs, [ VmcsRegister-bounds ]),
+  (VmxControl.clearRtitCtl, [ VmcsRegister-trace ]),
+  (VmxControl.clearLbrCtl, [ VmcsRegister-branches ]),
+  (VmxControl.clearUinv, [ uinv ]),
+]
+
+-- SDM 3C 26.8.
+unfoldable pub checkTracing : (index : Bits 32) → Sem Unit
+checkTracing index = do
+  gpIf (Bits.toNat index == IntelMsr.rtitCtl && ! VmxSupport.tracesInVmx (← cpu).vmx)
+
+-- The last exit said that the guest should not be resumed. SDM 3C 30.2.1.
+unfoldable pub Vmcs-lostGuest : (v : Vmcs) → Bool
+Vmcs-lostGuest v =
+    Bits.field (Vmcs.get v exitReason) 0 16 == VmxExit.instructionTimeout
+    && Bits.bit (Vmcs.get v exitQualification) 0
+
+unfoldable pub Vmcs-select : (v : Vmcs) {α : Type 0} (rows : List (VmxControl × List α)) → List α
+Vmcs-select v rows = List.flatMap (λ x. x.1) (List.filter (λ x. Vmcs-has v x.0) rows)
+
+unfoldable pub Vmcs-loadPlace : (v : Vmcs) (x : Nat × VmcsRegister) → Sem Unit
+Vmcs-loadPlace v x = VmcsRegister-write (Vmcs.get v x.0) x.1
+
+unfoldable pub Vmcs-sysenter : (v : Vmcs) (cs rsp rip : Nat) → Sysenter
+Vmcs-sysenter v cs rsp rip = record {
+  cs = Selector-ofBits (Bits.slice (Vmcs.get v cs) 0 16);
+  rsp = Vmcs.get v rsp;
+  rip = Vmcs.get v rip;
+  spare = Bits.slice (Vmcs.get v cs) 16 16;
+}
+
+-- The addresses of the 16-byte entries. A list longer than advised has no defined effect.
+-- SDM 3D A.6.
+unfoldable pub Vmcs-msrEntries : (v : Vmcs) (area count : Nat) → Sem (List PAddr)
+Vmcs-msrEntries v area count = do
+  let n = Bits.toNat (Vmcs.get v count)
+  stuckUnless (n ≤ᵇ VmxSupport.msrListLimit (← cpu).vmx)
+  pure (List.map (λ x. Bits.toNat (Vmcs.get v area) + 16 * x) (List.range n))
+
+-- The microcode registers may be refused. SDM 4 Table 2-2.
+unfoldable pub Vmcs-listedMsr : (refused : List Nat) (a : PAddr) → Sem (Bits 32)
+Vmcs-listedMsr refused a = do
+  index ← Virt-loadPhysical 64 a
+  gpIf (index >>> 32 != 0 # 64 || index >>> 8 == 8 # 64 || List.contains refused (Bits.toNat index))
+  gpIf (← showsIf Choice.listsRefusePastApic (index >>> 11 == 1 # 64))
+  mayGpIf (List.contains [ IntelMsr.biosUpdateTrigger, IntelMsr.biosSignId ] (Bits.toNat index))
+  pure (Bits.zext 32 index)
+
+unfoldable pub Vmcs-shadowsMsr : (v : Vmcs) (index : Bits 32) → Bool
+Vmcs-shadowsMsr v index = Vmcs-has v VmxControl.virtualSpecCtrl && Bits.toNat index == specCtrl
+
+unfoldable pub Vmcs-storeMsr : (v : Vmcs) (a : PAddr) → Sem Unit
+Vmcs-storeMsr v a = do
+  index ← Vmcs-listedMsr [ IntelMsr.smbase ] a
+  seen ← Msr.read (Msr.ofIndex index)
+  x ←
+      if Bits.toNat index == IntelMsr.perfGlobalCtrl
+      then VmcsRegister-read VmcsRegister-perf
+      else pure seen
+  Virt-storePhysical (a + 8) (← if Vmcs-shadowsMsr v index then anyBits 64 else pure x)
+
+unfoldable pub Vmcs-loadMsr : (a : PAddr) → Sem (Bits 32)
+Vmcs-loadMsr a = do
+  index ← Vmcs-listedMsr [ IntelMsr.smmMonitorCtl, 0xC0000100, 0xC0000101 ] a
+  let msr = Msr.ofIndex index
+  checkTracing index
+  stuckIf
+      (← showsIf Choice.missingListedMsrFatal
+        (! (Msr.spec msr).implemented (CpuModel-asReported (← cpu))))
+  Msr.write msr (← Virt-loadPhysical 64 (a + 8))
+  pure index
+
+unfoldable pub Vmcs-loadGuestMsr : (v : Vmcs) (a : PAddr) → Sem Unit
+Vmcs-loadGuestMsr v a = do
+  when (Vmcs-shadowsMsr v (← Vmcs-loadMsr a))
+      do VmcsRegister-write (← anyBits 64) VmcsRegister-speculation

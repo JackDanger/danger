@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR's operations on vectors of integers give, lane by lane.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width as Number-width
+from Rattle.machine.types use Width
+from Rattle.o3_lanes.specs.Lanes use
+    AreLanes, Bits, HasFlag, IsLane, IsVector, IsVectorOf, Shows, flag_of, lane_view, top_bits
+from Rattle.o3_lanes.specs.Lemmas.Moving use builds, has_flag
+from Rattle.o3_lanes.specs.Lemmas.Numbers use top_bits-lt
+from Rattle.o3_lanes.specs.Lemmas.Operators use lane_of_bits, same_width
+from Rattle.o3_lanes.specs.Operators use Computes, Shifts, Tests
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use unless_none, when_true
+from Rattle.o3_tracking.specs.Numbers use CanGive, IsNumberOf, UnlessNone, int_type
+from Rattle.o3_tracking.specs.Reading.Vectors use CanFollow, CanOperate
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, read_as
+from RattleDenotation.Vectors use as_all_ones, bitmask
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Operators use binary_mode, int_binary, is_shift, unary_value
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Mode, Operand, Ty
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, int, to_bits, width
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Widths use bits as bits_in
+from RattleLemmas.Words use truncate
+from native.Bits use two-pow-pos
+from native.Bool use leb
+from native.List use length
+from native.Nat use pow-le-pow_right
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, ◌∙◌, ◌≡◌
+
+given_in : {Holds : Value → Type 0} (mode : Mode) (result : Option Value)
+    → mode ≢ Mir.any_nan
+    → UnlessNone Holds result
+    → CanGive Holds (bind result (gives_in mode))
+given_in _ none _ _ = tt
+given_in Mir.any_nan (some _) never _ = absurd (never refl)
+given_in _ (some _) _ holds = holds
+
+one_type : (operator : BinaryOp) (ty : IntTy) → is_shift operator || eqb_IntTy ty ty ≡ true
+one_type operator ty = grind_qf only (eqb_IntTy_refl ty)
+
+all_ones : (w : Width) (signed holds : Bool) (own : IntTy)
+    → own ≡ int_type w signed
+    → CanGive
+        (IsLane (Ty.int own) (ones_if (Number-width w) holds))
+        (bind (gives (bool holds)) (as_all_ones (Ty.int own)))
+all_ones w signed true own same =
+    rw (same_width w signed, ← same) (lane_of_bits own _ (omega only (two-pow-pos (width own))))
+all_ones w signed false own same = lane_of_bits own 0 (two-pow-pos (width own))
+
+abbrev AreTops : Width → List Value → Bits → List Bool → Type 0
+AreTops w values bits tops =
+    (length tops ≡ length values) × (bitmask tops ≡ top_bits w (length values) bits)
+
+tops_of : (w : Width) (values : List Value) (bits : Bits) (tops : List Bool)
+    → AreLanes (HasFlag w) (length values) bits values
+    → traverse flag_of values ≡ some tops
+    → AreTops w values bits tops
+tops_of w [] bits tops _ found =
+    subst (AreTops w [] bits) (some-injective [] tops found) (refl, refl)
+tops_of w (first ∷ rest) bits tops (_, each) found =
+    let (flag, has_flag, later) = bind_found (flag_of first) _ found in
+    let (others, has_others, is) = bind_found (traverse flag_of rest) _ later in
+    let (counted, masks) =
+      tops_of w rest (λ index. bits (suc index)) others (refl, λ index. each (suc index))
+        has_others in
+    subst (AreTops w (first ∷ rest) bits) (some-injective (flag ∷ others) tops is) (ap suc counted,
+      ap₂ (λ top it. cond top 1 0 + 2 * it) (each 0 first refl flag has_flag) masks)
+
+small_bits : (ty : IntTy) (n : ℕ) → n < 256 → n ≡ to_bits ty (pos n)
+small_bits Mir.u8 _ small = omega only small
+small_bits _ _ small = omega only small
+
+is_word :
+    (n count : ℕ) → n < 2 ^ count → count ≤ 64 → IsLane (Ty.int Mir.u64) n (int Mir.u64 (pos n))
+is_word n count small few =
+    let below : n < 2 ^ 64 = omega only (small, pow-le-pow_right {n = 2} (omega only) few) in
+    (pos n, refl, grind_qf only below, grind_qf only below)
+
+mod _ (context : Context) (locals : Locals) (count : ℕ) where
+  mod _ (own other : IntTy) (first second : Bits) (left right : Operand)
+      (shows_left : Shows context locals (IsLane (Ty.int own)) count first left)
+      (shows_right : Shows context locals (IsLane (Ty.int other)) count second right) where
+    on_both : (P : Option Action → Type 0) (operator : BinaryOp) (ty : Ty) (index : ℕ)
+        → P none
+        → is_shift operator || eqb_IntTy own other ≡ true
+        → index < count
+        → ((a b : ℤ)
+            → (fits own a ≡ true) × (first index ≡ to_bits own a)
+            → (fits other b ≡ true) × (second index ≡ to_bits other b)
+            → P (bind (int_binary operator own a b) (gives_in (binary_mode operator))))
+        → P (evaluate context (lane_view locals count index) (Mir.binary operator ty left right))
+    on_both P operator ty index of_none suit inside goes_on =
+        let seen = lane_view locals count index in
+        unless_none P of_none (read_as context seen ty left) _ λ x typed.
+          unless_none P of_none (read context seen right) _ λ y has_right.
+            let (z, has_left, checked) = bind_found (read context seen left) _ typed in
+            let same = (only_if_found (has_type context z ty) z checked).1 in
+            let (a, is_a, a_fits, of_a) = shows_left index x inside (has_left ∙ ap some same) in
+            let (b, is_b, b_fits, of_b) = shows_right index y inside has_right in
+            rw (is_a, is_b, suit) (goes_on a b (a_fits, of_a) (b_fits, of_b))
+
+  mod _ (destination : Ty) (w : Width) (signed : Bool) (first second : Bits) (left right : Operand)
+      (operator : BinaryOp) (ty : Ty)
+      (shows_left : Shows context locals (IsLane (Ty.int (int_type w signed))) count first left)
+      (shows_right : Shows context locals
+        (IsLane (Ty.int (int_type w signed)))
+        count second right) where
+    -- Each lane may have a way of its own.
+    pub operates_each : (f : (index x y : ℕ) → ℕ) (bits : Bits)
+        → concrete context destination ≡ some (simd_of (scalar (Ty.int (int_type w signed))) count)
+        → binary_mode operator ≢ Mir.any_nan
+        → ((index : ℕ) → Computes w signed operator (f index))
+        → ((index : ℕ)
+            → index < count
+            → bits index ≡ truncate (Number-width w) (f index (first index) (second index)))
+        → CanOperate context locals
+            (IsVector (Ty.int (int_type w signed)) count bits)
+            destination
+            (Mir.each_lane (Mir.binary operator ty left right))
+    operates_each f bits is_vector plain computes each =
+        let own = int_type w signed in
+        (0,
+          builds context locals count destination (Ty.int own) is_vector (IsLane (Ty.int own)) bits
+            0 _
+            λ index inside.
+              on_both own own first second left right shows_left shows_right
+                (CanGive (IsLane (Ty.int own) (bits index))) operator ty index tt
+                (one_type operator own) inside
+                λ a b of_a of_b.
+                  given_in (binary_mode operator) _ plain
+                    (rw (each index inside, of_a.1, of_b.1) (computes index a b of_a.0 of_b.0)))
+
+    pub operates : (f : ℕ → ℕ → ℕ) (bits : Bits)
+        → concrete context destination ≡ some (simd_of (scalar (Ty.int (int_type w signed))) count)
+        → binary_mode operator ≢ Mir.any_nan
+        → Computes w signed operator f
+        → ((index : ℕ)
+            → index < count
+            → bits index ≡ truncate (Number-width w) (f (first index) (second index)))
+        → CanOperate context locals
+            (IsVector (Ty.int (int_type w signed)) count bits)
+            destination
+            (Mir.each_lane (Mir.binary operator ty left right))
+    operates f bits is_vector plain computes =
+        operates_each (λ _. f) bits is_vector plain λ _. computes
+
+    -- The mask's lanes have the same width, with either sign.
+    pub compares_each : (test : (index x y : ℕ) → Bool) (bits : Bits) (mask_is_signed : Bool)
+        → concrete context destination
+          ≡ some (simd_of (scalar (Ty.int (int_type w mask_is_signed))) count)
+        → binary_mode operator ≡ Mir.strict
+        → ((index : ℕ) → Tests w signed operator (test index))
+        → ((index : ℕ)
+            → index < count
+            → bits index ≡ ones_if (Number-width w) (test index (first index) (second index)))
+        → CanOperate context locals
+            (IsVector (Ty.int (int_type w mask_is_signed)) count bits)
+            destination
+            (Mir.all_ones_if (Mir.binary operator ty left right))
+    compares_each test bits mask_is_signed is_vector plain tests each =
+        let mask = Ty.int (int_type w mask_is_signed) in
+        (0,
+          builds context locals count destination mask is_vector (IsLane mask) bits 0 _
+            λ index inside.
+              on_both (int_type w signed) (int_type w signed) first second left right shows_left
+                shows_right (λ it. CanGive (IsLane mask (bits index)) (bind it (as_all_ones mask)))
+                operator ty index tt (one_type operator _) inside
+                λ a b of_a of_b.
+                  rw (tests index a b of_a.0 of_b.0, plain, each index inside, of_a.1, of_b.1)
+                    (all_ones w mask_is_signed _ _ refl))
+
+    pub compares : (test : ℕ → ℕ → Bool) (bits : Bits) (mask_is_signed : Bool)
+        → concrete context destination
+          ≡ some (simd_of (scalar (Ty.int (int_type w mask_is_signed))) count)
+        → binary_mode operator ≡ Mir.strict
+        → Tests w signed operator test
+        → ((index : ℕ)
+            → index < count
+            → bits index ≡ ones_if (Number-width w) (test (first index) (second index)))
+        → CanOperate context locals
+            (IsVector (Ty.int (int_type w mask_is_signed)) count bits)
+            destination
+            (Mir.all_ones_if (Mir.binary operator ty left right))
+    compares test bits mask_is_signed is_vector plain tests =
+        compares_each (λ _. test) bits mask_is_signed is_vector plain λ _. tests
+
+  pub shifts :
+      (destination ty : Ty) (w : Width) (signed : Bool) (other : IntTy) (operator : BinaryOp)
+      (f : ℕ → ℕ → ℕ) (first amounts bits : Bits) (left right : Operand)
+      → concrete context destination ≡ some (simd_of (scalar (Ty.int (int_type w signed))) count)
+      → Shows context locals (IsLane (Ty.int (int_type w signed))) count first left
+      → Shows context locals (IsLane (Ty.int other)) count amounts right
+      → binary_mode operator ≢ Mir.any_nan
+      → Shifts w signed operator f
+      → ((index : ℕ)
+          → index < count
+          → bits index
+            ≡ truncate
+                (Number-width w)
+                (f (first index) (amounts index % bits_in (Number-width w))))
+      → CanOperate context locals
+          (IsVector (Ty.int (int_type w signed)) count bits)
+          destination
+          (Mir.each_lane (Mir.binary operator ty left right))
+  shifts destination ty w signed other operator _ first amounts bits left right is_vector shows_left
+        shows_right plain (is, computes) each =
+      let own = int_type w signed in
+      (0,
+        builds context locals count destination (Ty.int own) is_vector (IsLane (Ty.int own)) bits 0
+          _
+          λ index inside.
+            on_both own other first amounts left right shows_left shows_right
+              (CanGive (IsLane (Ty.int own) (bits index))) operator ty index tt (rw is) inside
+              λ a b of_a of_b.
+                given_in (binary_mode operator) _ plain
+                  (rw (each index inside, of_a.1, of_b.1) (computes other a b of_a.0 of_b.0)))
+
+  pub counts : (destination ty : Ty)
+      → concrete context destination ≡ some (simd_of (scalar ty) count)
+      → count ≤ 256
+      → CanOperate context locals
+          (IsVectorOf ty count IsNumberOf λ index. index)
+          destination Mir.lane_indices
+  counts destination (Ty.int own) is_vector few = (0,
+      builds context locals count destination (Ty.int own) is_vector IsNumberOf (λ index. index) 0 _
+        λ index inside. small_bits own index (omega only (inside, few)))
+  counts destination ty is_vector _ = (0,
+      builds context locals count destination ty is_vector IsNumberOf (λ index. index) 0 _
+        λ _ _. tt)
+
+  pub complements :
+      (destination ty : Ty) (w : Width) (signed : Bool) (first bits : Bits) (source : Operand)
+      → concrete context destination ≡ some (simd_of (scalar (Ty.int (int_type w signed))) count)
+      → Shows context locals (IsLane (Ty.int (int_type w signed))) count first source
+      → ((index : ℕ) → index < count → bits index ≡ 2 ^ bits_in (Number-width w) - 1 - first index)
+      → CanOperate context locals
+          (IsVector (Ty.int (int_type w signed)) count bits)
+          destination
+          (Mir.each_lane (Mir.unary Mir.UnaryOp.not ty source))
+  complements destination ty w signed first bits source is_vector shows each =
+      let own = int_type w signed in
+      let Gives : ℕ → Option Action → Type 0 =
+        λ index. CanGive (IsLane (Ty.int own) (bits index)) in
+      (0,
+        builds context locals count destination (Ty.int own) is_vector (IsLane (Ty.int own)) bits 0
+          _
+          λ index inside.
+            let seen = lane_view locals count index in
+            unless_none (λ it. Gives index (bind (bind it (unary_value Mir.UnaryOp.not)) gives)) tt
+              (read context seen source) _
+              λ value found.
+                when_true (λ it. Gives index (bind (bind it (unary_value Mir.UnaryOp.not)) gives))
+                  tt (has_type context value ty) (some value)
+                  λ _.
+                    let (a, is, _, same) = shows index value inside found in
+                    rw (is, each index inside, same, same_width w signed)
+                      (lane_of_bits own _ (omega only (two-pow-pos (width own)))))
+
+  pub masks_by : (destination ty : Ty) (w : Width) (bits : Bits) (source : Operand) (value : Value)
+      → read context locals source ≡ some value
+      → IsVectorOf ty count (HasFlag w) bits value
+      → CanOperate context locals
+          (IsLane (Ty.int Mir.u64) (top_bits w count bits))
+          destination
+          (Mir.to_bitmask source)
+  masks_by _ _ w bits _ _ found (values, is, (counted, each)) =
+      let number = top_bits w count bits in
+      let Follows = CanFollow (IsLane (Ty.int Mir.u64) number) in
+      (0,
+        rw (found, is, from_values-to_values values)
+          (unless_none Follows tt (traverse flag_of values) _ λ tops listed.
+            let (as_many, same) = tops_of w values bits tops (refl, each) listed in
+            let is_number : bitmask tops ≡ number = same ∙ ap (λ n. top_bits w n bits) counted in
+            when_true Follows tt (leb (length tops) 64) _ λ few. rw is_number (
+              is_word number count (top_bits-lt w count bits)
+                (grind_qf only (few, as_many, counted)))))
+
+  pub masks :
+      (destination : Ty) (w : Width) (signed : Bool) (bits : Bits) (source : Operand)
+      (value : Value)
+      → read context locals source ≡ some value
+      → IsVector (Ty.int (int_type w signed)) count bits value
+      → CanOperate context locals
+          (IsLane (Ty.int Mir.u64) (top_bits w count bits))
+          destination
+          (Mir.to_bitmask source)
+  masks destination w signed bits source value found (values, is, (counted, each)) =
+      masks_by destination _ w bits source value found (values, is, (counted,
+        λ index lane there. has_flag w signed _ lane (each index lane there)))

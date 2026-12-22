@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine that runs a program, a step at a time. Compiled code may end only as the machine may.
+-- `Fairness.antt` defines termination, and a compiler's theorem says what it keeps of that.
+--
+-- A program can also be killed, or wait forever in a system call. Unless the machine may fault, its
+-- trace must still be one that the machine may have.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Invocation, Request, RequestAnswer, abort, await_reply, find_thread_local, for_frame, for_scope,
+    for_tables, on_memory, on_world, plain, reserve, spawn, system_call
+from RattleDenotation.Platform use Event, OpenCall, spawn_refused
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use MemoryOp, allocate_stack
+from RattleLanguage.Options use any, bind, without
+from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.History use empty_history, learn
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use Caller, Computation, Thread, ThreadStep, at_node, new_thread
+from RattleMachine.World use RequestChoice, Sleeper, World, perform, start_call
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Tree use pure, root
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Outcome : Type 0 where
+  returned : Value → Outcome
+  stopped : Outcome  -- by the request that ends the trace
+  aborted : AbortKind → Outcome
+  faulted : Outcome  -- undefined behavior, so compiled code may do anything
+
+-- A thread's id is its position, and `main` runs in thread 0.
+pub data State : Type 0 where
+  running : List Thread → World → State
+  halted : Outcome → List Event → State
+
+-- Any thread can end the program, but only `main` does so by returning.
+abbrev pub ending : ThreadId → Thread → Option Outcome
+ending id (at_node (ret value) []) = cond (eqb id 0) (some (returned value)) none
+ending _ (at_node (op (inl (abort kind)) _) _) = some (aborted kind)
+ending _ (at_node fault _) = some faulted
+ending _ _ = none
+
+-- Only these operations can run out of room. When there is enough is for a backend to promise.
+abbrev pub runs_out : Thread → Option AbortKind
+runs_out (at_node (op (inl (reserve for_frame)) _) _) = some stack_overflow
+runs_out (at_node (op (inl (reserve (for_scope _))) _) _) = some stack_overflow
+runs_out (at_node (op (inl (reserve for_tables)) _) _) = some table_overflow
+runs_out (at_node (op (inl (on_world (plain (allocate_stack _ _)))) _) _) = some stack_overflow
+runs_out (at_node (op (inl (on_world (find_thread_local _ _ _))) _) _) = some stack_overflow
+runs_out _ = none
+
+abbrev pub is_asleep : World → ThreadId → Bool
+is_asleep world id = any (λ (it : Sleeper). eqb it.thread id) world.sleepers
+
+-- Asleep with no timeout.
+abbrev pub is_blocked : World → ThreadId → Bool
+is_blocked world id = any (λ (it : Sleeper). eqb it.thread id && not it.has_timeout) world.sleepers
+
+abbrev pub awaken : ThreadId → World → World
+awaken id world = record world {
+  sleepers = without (λ (it : Sleeper). eqb it.thread id) world.sleepers;
+}
+
+-- One step of thread `me`.
+pub data StepBy (program : Program) (threads : List Thread) (world : World) (me : ThreadId)
+    : Thread → State → Type 0 where
+  moves : {before after : Thread}
+      → ThreadStep program before after
+      → StepBy program threads world me before (running (set threads me after) world)
+  halts : (thread : Thread) (outcome : Outcome)
+      → ending me thread ≡ some outcome
+      → StepBy program threads world me thread (halted outcome world.trace)
+  performs :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+      → perform program.declarations.target me request choice world ≡ done (answer, after)
+      → StepBy program threads world me
+          (at_node (op (inl (on_world request)) next) callers)
+          (running (set threads me (at_node (root (next answer)) callers)) after)
+  violates :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request)
+      → perform program.declarations.target me request choice world ≡ undefined
+      → StepBy program threads world me
+          (at_node (op (inl (on_world request)) next) callers)
+          (halted faulted world.trace)
+  -- A system call's request. Its reply is a later step, so other threads may run in between.
+  calls_platform :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ) (it : OpenCall) (after : World)
+      → start_call program.declarations.target me
+          (program.system_calls name)
+          name operands junk world
+        ≡ done (it, after)
+      → StepBy program threads world me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (cond it.row.exits (halted stopped after.trace) (
+            running
+              (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+              after))
+  misuses_platform :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ)
+      → start_call program.declarations.target me
+          (program.system_calls name)
+          name operands junk world
+        ≡ undefined
+      → StepBy program threads world me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (halted faulted world.trace)
+  exhausts : {kind : AbortKind} (thread : Thread)
+      → runs_out thread ≡ some kind
+      → StepBy program threads world me thread (halted (aborted kind) world.trace)
+  -- A thread that has returned frees one of its thread locals.
+  cleans_up : (value : Value) (id : BlockId) (o : MemoryOp)
+      → bind (get_elem? world.memory id) (cleanup me id) ≡ some o
+      → StepBy program threads world me
+          (at_node (ret value) [])
+          (running (set threads me (at_node (op (inl (on_memory o)) λ _. pure value) [])) world)
+  -- The new thread has seen all that its parent has.
+  spawns :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → StepBy program threads world me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (running
+            (set threads me (at_node (root (next true)) callers) ++ [ new_thread invocation ])
+            (record world {
+              history = learn (length threads) (world.history.views me) world.history;
+            }))
+  spawn_fails :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → StepBy program threads world me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (running
+            (set threads me (at_node (root (next false)) callers))
+            (record world { trace = world.trace ++ [ spawn_refused stack_size ] }))
+
+-- Any thread that is awake may go next.
+pub data Step (program : Program) : State → State → Type 0 where
+  schedules :
+      (threads : List Thread) (world : World) (me : ThreadId) (thread : Thread) {after : State}
+      → get_elem? threads me ≡ some thread
+      → is_asleep world me ≡ false
+      → StepBy program threads world me thread after
+      → Step program (running threads world) after
+  -- A sleeper times out, or wakes up for no reason.
+  wakes_up : (threads : List Thread) (world : World) (id : ThreadId)
+      → is_asleep world id ≡ true
+      → Step program (running threads world) (running threads (awaken id world))
+  -- Nothing happens. So a run goes on even if every thread is asleep, or the program has halted.
+  pauses : (state : State) → Step program state state
+
+-- Any number of steps.
+pub data Steps (program : Program) : State → State → Type 0 where
+  no_steps : (a : State) → Steps program a a
+  first_step : {a b c : State} → Step program a b → Steps program b c → Steps program a c
+
+-- The state that is about to make a program's first call.
+abbrev pub start : Invocation → Result Memory → Option State
+start invocation (done memory) = some (
+    running [ new_thread invocation ]
+      (record { memory = memory; history = empty_history; sleepers = []; trace = [] }))
+start _ undefined = some (halted faulted [])
+start _ impossible = none
+
+abbrev pub Starts : Program → Invocation → State → Type 0
+Starts program invocation state =
+    (placement : Placement program.declarations.target) × (start invocation
+        (initial_memory program placement)
+      ≡ some state)
+
+-- Some run of the program ends with this outcome and trace.
+abbrev pub MayEnd : Program → Invocation → Outcome → List Event → Type 0
+MayEnd program invocation outcome trace =
+    (first : State) × Starts program invocation first × Steps program first (halted outcome trace)
+
+abbrev pub trace_of : State → List Event
+trace_of (running _ world) = world.trace
+trace_of (halted _ trace) = trace
+
+-- Some run has this trace at some point, whether or not it ends.
+abbrev pub MayHaveTrace : Program → Invocation → List Event → Type 0
+MayHaveTrace program invocation trace =
+    (first last : State) × Starts program invocation first
+    × Steps program first last
+    × (trace_of last ≡ trace)
+
+abbrev pub has_returned : Thread → Bool
+has_returned (at_node (ret _) []) = true
+has_returned _ = false
+
+abbrev pub has_ended : ThreadId → Thread → Bool
+has_ended id thread = has_returned thread && not (eqb id 0)
+
+-- `main` is blocked, and so is every other thread that hasn't ended. So a program in which one
+-- thread keeps running is never deadlocked, even if others wait for each other.
+abbrev pub Deadlocked : State → Type 0
+Deadlocked (running threads world) =
+    (id : ThreadId) (thread : Thread)
+    → get_elem? threads id ≡ some thread
+    → cond (is_asleep world id) (is_blocked world id) (has_ended id thread) ≡ true
+Deadlocked (halted _ _) = ⊥
+
+abbrev pub MayDeadlock : Program → Invocation → Type 0
+MayDeadlock program invocation =
+    (first last : State) × Starts program invocation first
+    × Steps program first last
+    × Deadlocked last

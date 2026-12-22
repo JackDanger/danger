@@ -1,0 +1,606 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Turning one item's header into an `Item`.
+
+mod asm_function;
+mod elision;
+mod extern_function;
+mod families;
+mod function;
+mod impls;
+mod intrinsic;
+mod lang;
+mod linked;
+mod negative;
+mod opaque;
+mod results;
+mod returned;
+mod signature;
+mod sizes;
+mod traits;
+mod type_definition;
+
+ghost { from Rattle.resolve.specs.Scopes use IsOver, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasItem };
+ghost {
+  from Rattle.types.specs.Closure.Closed use HasItsTraits, HasTraits, KindNames, ParametersName
+};
+ghost { from Rattle.types.specs.Fits use FitsGenerics, FitsKind };
+ghost { from Rattle.types.specs.Ranges use Grows };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::collect::{Declared, Kind, check_attributes, visibility};
+use crate::constant::constant_bits;
+use crate::definitions::Home;
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target};
+use crate::resolver::refuse_forms;
+use crate::scope::generics::refuse_level_predicates;
+use crate::scope::{Elision, Scope};
+use crate::terms::{function_type, intern};
+use crate::{Definitions, Error, Feature, attributes};
+use base::ItemId;
+pub(crate) use extern_function::check_abi;
+pub(crate) use families::{family, push_families};
+pub(crate) use function::{FUTURE, function, function_in_impl, returns_impl_trait};
+pub(crate) use impls::impl_header;
+pub(crate) use linked::linked_type;
+pub(crate) use negative::is_unconditional;
+pub(crate) use opaque::{opaque_impls, opaque_type};
+pub(crate) use results::{RESULT, is_late};
+pub(crate) use sizes::unsized_trait;
+use syntax::{Attribute, ItemKind as Written, List};
+pub(crate) use traits::{has_unfinished_supertrait, trait_outline, trait_with_bounds};
+pub(crate) use type_definition::{
+    WrittenType, has_ghost_fields, is_union, type_outline, type_with_bounds, type_with_fields,
+};
+use types::proved::Inference;
+use types::{
+    Generics, Head, Implementation, Initializer, Inline, Interner, Item, ItemKind, Items, Lifetime,
+    Owner, Signature, Ty, Visibility,
+};
+
+/// It takes a witness for a trait with no associated type only if its type has to hold one.
+pub(crate) fn alias<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    match alias_with(definitions, types, entry, false) {
+        Err((_, Error::UnmetBound)) => alias_with(definitions, types, entry, true),
+        outcome => outcome,
+    }
+}
+
+fn alias_with<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    is_keyed: bool,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let Written::TypeAlias {
+        generics,
+        bounds,
+        predicates,
+        ty: Some(written),
+        later_predicates,
+        ..
+    } = entry.item.kind()
+    else {
+        return Err((entry.item.span(), Error::MissingType));
+    };
+    if !bounds.is_empty() || !later_predicates.is_empty() {
+        return Err((written.span(), Error::MisplacedBound));
+    }
+
+    let mut scope = scope_of(definitions, entry);
+    refuse_level_predicates(predicates)?;
+    let bounds = scope.declare(types, generics, Some(predicates))?;
+    let keys = if is_keyed {
+        type_definition::possible_keys(&mut scope, &bounds)?
+    } else {
+        Vec::new()
+    };
+    let may_skip = definitions.is_last_resort();
+    type_definition::assume_for_layout(&mut scope, types, &bounds, &keys, may_skip)?;
+    scope.start_alias(entry.path.id());
+    scope.finish_defaults(types, generics)?;
+    let item = alias_item(&mut scope, types, entry, written)?;
+
+    linked::with_defined(definitions, entry, Namespace::Types, item)
+}
+
+fn alias_item<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Type<'a>,
+) -> Outcome<Item>
+    requires { IsReady scope.old types.old }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits (items_of scope.old)) }
+{
+    scope.declare_values(true);
+    let ty = scope.aliased(types, written)?;
+    let (mut table, generics) = scope.export(types);
+    let kind = ItemKind::Alias(intern(types, ty, &mut table));
+    finish(scope.items(), entry, table, generics, kind)
+}
+
+/// An alias keeps only the bounds that its type needs. This resolves them all, once every outline is there.
+pub(crate) fn check_alias_bounds<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+) -> Outcome<()>
+    requires { HasTraits definitions.now.items }
+{
+    let Written::TypeAlias {
+        generics,
+        predicates,
+        ..
+    } = entry.item.kind()
+    else {
+        return Ok(());
+    };
+    if !definitions
+        .items()
+        .find(entry.path.id())
+        .is_some_and(|it| matches!(it.kind(), ItemKind::Alias(_)))
+    {
+        return Ok(());
+    }
+
+    let mut scope = scope_of(definitions, entry);
+    let bounds = scope.declare(types, generics, Some(predicates))?;
+    scope.assume_all(types, bounds)
+}
+
+/// A constant or a static.
+pub(crate) fn constant<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+) -> Outcome<Item>
+    requires given { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    requires traits { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let thread_local = attributes::find_only(entry.item.attributes(), "thread_local")?;
+    let owner = function::owner_of(definitions.items(), entry);
+    let (written, value, is_static, is_mutable) = match entry.item.kind() {
+        Written::Static {
+            is_mutable: true,
+            name,
+            ..
+        } if thread_local.is_some() => {
+            return Err((name.span(), Error::Unsupported(Feature::MutableStatic)));
+        }
+        Written::Static {
+            ty,
+            value,
+            is_mutable,
+            ..
+        } if thread_local.is_some()
+            || value.is_some()
+            || matches!(entry.foreign(), Some(crate::collect::Foreign::Static { .. })) =>
+        {
+            (ty, None, true, is_mutable)
+        }
+        Written::Const {
+            ty,
+            value: Some(value),
+            ..
+        } => (ty, Some(value), false, false),
+        Written::Const { ty, .. } if matches!(owner, Owner::Trait(..)) => {
+            (ty, None, false, false)
+        }
+        _ => return Err((entry.item.span(), Error::MissingBody)),
+    };
+
+    let mut scope = scope_in_owner(definitions, types, entry);
+    if is_mutable && !scope.settings().mutable_statics {
+        return Err((entry.item.span(), Error::Unsupported(Feature::MutableStatic)));
+    }
+    scope.set_elision(Elision::Always(Lifetime::Static));
+    // An impl may copy what its trait declares.
+    scope.declare_values(matches!(owner, Owner::Module | Owner::Impl(_)));
+    let resolved = scope.declared_type(types, written)?;
+    let stage = local_stage(&mut scope, thread_local, is_static)?;
+
+    let is_method = is_method(definitions.items(), entry)
+        || (!is_static && scope.settings().constants_as_methods && scope.has_parameters());
+    let whole = constant_type(types, resolved, is_method);
+
+    let (mut table, generics) = scope.export(types);
+    let ty = intern(types, whole, &mut table);
+    if let Some(stage) = stage {
+        let item = finish(
+            definitions.items(),
+            entry,
+            table,
+            generics,
+            ItemKind::ThreadLocal(ty),
+        )?;
+        let mut draft = item.draft();
+        draft.set_stage(stage);
+        return Ok(item.edited(draft));
+    }
+    if is_static {
+        let item = finish(
+            definitions.items(),
+            entry,
+            table,
+            generics,
+            ItemKind::Static(ty),
+        )?;
+        let is_foreign = matches!(entry.foreign(), Some(crate::collect::Foreign::Static { .. }));
+        if !is_mutable && !is_foreign {
+            return Ok(item);
+        }
+        let mut draft = item.draft();
+        let stage = match (is_foreign, is_mutable) {
+            (true, true) => types::FOREIGN_MUTABLE_STATIC,
+            (true, false) => types::FOREIGN_STATIC,
+            (false, true) => types::MUTABLE_STATIC,
+            (false, false) => 0,
+        };
+        draft.set_stage(stage);
+        return Ok(item.edited(draft));
+    }
+
+    let kind = constant_kind(owner, ty, is_method, value.is_some());
+    let item = finish(definitions.items(), entry, table, generics, kind)?;
+    let initializer = match (value, types.head(resolved)) {
+        (None, _) => Initializer::Required,
+        (Some(value), Head::Scalar(scalar)) if let Some(bits) = constant_bits(scalar, value) =>
+            Initializer::Bits(types::WideBits::new(bits)),
+        _ => Initializer::Written,
+    };
+    let mut draft = item.draft();
+    draft.set_constant(owner, initializer);
+    Ok(item.edited(draft))
+}
+
+/// Whether a constant's trait keeps it as a method.
+fn is_method(items: &Items, entry: &Declared<'_>) -> bool
+    requires { IfSome entry.now.home.owner (HasItem items.now) }
+{
+    if let Some(id) = function::trait_behind(items, entry.home.owner)
+        && let Some(item) = items.find(id)
+        && let ItemKind::Trait(it) = item.kind()
+    {
+        // Checking the impl compares the names.
+        return it.methods().contains(&id.child(entry.path.last()));
+    }
+    false
+}
+
+fn local_stage<'a>(
+    scope: &mut Scope<'a>,
+    thread_local: Option<Attribute<'a>>,
+    is_static: bool,
+) -> Outcome<Option<u64>>
+    ensures { Stays scope.old scope.new }
+{
+    match thread_local {
+        Some(attribute) if is_static => Ok(Some(stage_of(
+            scope,
+            &attributes::used_locals(attribute)?,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
+fn constant_type(types: &mut Inference, resolved: Ty, is_method: bool) -> Ty
+    requires { Has types.old.table resolved }
+    ensures grows { Grows types.old.table types.new.table }
+    ensures has { Has types.new.table resolved × Has types.new.table result }
+{
+    if !is_method {
+        return resolved;
+    }
+    let head = Head::Function {
+        binds: 0,
+        is_unsafe: false,
+    };
+    function_type(types, resolved, &[], head, types.bare_level())
+}
+
+fn constant_kind(owner: Owner, ty: Ty, is_method: bool, has_value: bool) -> ItemKind
+    ensures fits { (table : _) → Has table ty → FitsKind table result }
+    ensures names { (items : _) (table : _) → KindNames items table result }
+{
+    if is_method {
+        return ItemKind::Function(getter(owner, ty, has_value));
+    }
+    ItemKind::Const(ty)
+}
+
+fn getter(owner: Owner, ty: Ty, has_value: bool) -> Signature
+    ensures { result.ty ≡ ty }
+{
+    let implementation = if has_value {
+        Implementation::Written
+    } else {
+        Implementation::Required
+    };
+    Signature::new(owner, None, ty, implementation, false, Inline::Hint).with_const(true)
+}
+
+/// One more than the highest stage that it uses. This fails until those are resolved, and so always in a cycle.
+pub(crate) fn stage_of<'a>(scope: &mut Scope<'a>, uses: &[syntax::Path<'a>]) -> Outcome<u64>
+    ensures { Stays scope.old scope.new }
+{
+    let mut highest = 0u64;
+    for &path in uses {
+        highest = highest.max(used_item(scope, path)?.stage());
+    }
+    Ok(highest.saturating_add(1))
+}
+
+/// A thread local, or a type that has `uses`.
+fn used_item<'a>(scope: &mut Scope<'a>, path: syntax::Path<'a>) -> Outcome<&'a Item>
+    ensures { Stays scope.old scope.new }
+{
+    let as_type = scope.whole_path(path, Namespace::Types);
+    let as_value = scope.whole_path(path, Namespace::Values);
+    let found = match (as_type, as_value) {
+        (Err((span, Error::AmbiguousName)), _) | (_, Err((span, Error::AmbiguousName))) => {
+            return Err((span, Error::AmbiguousName));
+        }
+        (Ok(Target::Item(ty)), Ok(Target::Item(value))) => {
+            match (
+                staged_item(scope, path, ty)?,
+                staged_item(scope, path, value)?,
+            ) {
+                (Some(one), Some(other)) if one.id() != other.id() => {
+                    return Err((path.span(), Error::AmbiguousUse));
+                }
+                (one, other) => one.or(other),
+            }
+        }
+        (Ok(Target::Item(id)), _) | (_, Ok(Target::Item(id))) => staged_item(scope, path, id)?,
+        (_, Err(error)) => return Err(error),
+        _ => None,
+    };
+    found.ok_or((path.span(), Error::ExpectedThreadLocal))
+}
+
+/// A constant stands for its type, or else for that type's last argument if it is under a module of the
+/// constant's name. A key of `std`'s `thread_local!` has that form.
+fn staged_item<'a>(
+    scope: &mut Scope<'a>,
+    path: syntax::Path<'a>,
+    id: ItemId,
+) -> Outcome<Option<&'a Item>>
+    ensures { Stays scope.old scope.new }
+{
+    let named = at(path.span(), scope.item(id))?;
+    let mut used = named;
+    if let ItemKind::Const(ty) = named.kind()
+        && let Some(whole) = named_type(named, *ty)
+    {
+        scope.note_read(whole);
+        used = at(path.span(), scope.item(whole))?;
+        if used.stage() == 0
+            && let Some(last) = last_argument(named, *ty)
+        {
+            scope.note_read(last);
+            let tag = at(path.span(), scope.item(last))?;
+            if let Some(rest) = tag.path().as_str().strip_prefix(named.path().as_str())
+                && rest.starts_with("::")
+            {
+                used = tag;
+            }
+        }
+    }
+    Ok(if used.stage() > 0 && !used.is_mutable_static() && !used.is_foreign_static() { Some(used) } else { None })
+}
+
+fn named_type(item: &Item, ty: Ty) -> Option<ItemId> {
+    if item.table().has(ty)
+        && let Head::Named(named) = item.table().head_at(ty)
+    {
+        return Some(named);
+    }
+    None
+}
+
+fn last_argument(item: &Item, ty: Ty) -> Option<ItemId> {
+    if !item.table().has(ty) {
+        return None;
+    }
+    named_type(item, *item.table().children_at(ty).last()?)
+}
+
+/// What one of the crate's own thread locals or types declares that it uses.
+pub fn declared_uses<'a>(
+    definitions: &'a Definitions,
+    id: ItemId,
+    written: syntax::Item<'a>,
+) -> Option<Vec<ItemId>> {
+    if !definitions.items().have_traits() {
+        return None;
+    }
+
+    let paths = match attributes::find(written.attributes(), "thread_local") {
+        Some(attribute) => attributes::used_locals(attribute),
+        None => attributes::paths(written.attributes(), "uses"),
+    };
+
+    let mut found = Vec::new();
+    for &path in &paths.ok()? {
+        let mut scope = scope_at(definitions, definitions.home(id)?.module, id);
+        found.push(used_item(&mut scope, path).ok()?.id());
+    }
+    Some(found)
+}
+
+/// A function or a constant in a trait or an impl. Its other members are part of its own header.
+pub(crate) fn member<'s>(
+    definitions: &Definitions,
+    owner: &Declared<'s>,
+    origin: syntax::ItemIn<'s>,
+) -> Outcome<Option<Declared<'s>>>
+    ensures { IfOk result (λ it. IfSome it (λ member. member.home.owner ≡ Some owner.now.path.id)) }
+{
+    let item = origin.item();
+    check_attributes(item)?;
+    refuse_forms(item.attributes())?;
+    if let Some(test) = attributes::find(item.attributes(), "test") {
+        attributes::refuse(test)?;
+    }
+    if attributes::defined_path(item).is_some() {
+        return Err((item.span(), Error::MisplacedDefinition));
+    }
+    let is_inherent = matches!(owner.item.kind(), Written::Impl(it) if it.trait_path().is_none());
+    let name = match item.kind() {
+        Written::Function(it) => it.name(),
+        Written::Const { name, .. } if name.as_str() != "_" => name,
+        Written::TypeAlias { .. } | Written::Ghost { .. } if !is_inherent => return Ok(None),
+        Written::GhostUse(_) => {
+            attributes::check_ghost_use(item)?;
+            return Ok(None);
+        }
+        Written::Broken => return Ok(None),
+        _ => return Err((item.span(), Error::MisplacedItem)),
+    };
+
+    let visibility = match item.visibility() {
+        written if is_inherent => visibility(definitions.names(), owner.home.module, written)?,
+        syntax::Visibility::Private => Visibility::Public,
+        _ => return Err((name.span(), Error::InvalidVisibility)),
+    };
+    let home = Home {
+        module: owner.home.module,
+        owner: Some(owner.path.id()),
+    };
+    Ok(Some(Declared {
+        item,
+        origin,
+        kind: Kind::of(&item.kind()),
+        path: owner.path.child(name.as_str()),
+        visibility,
+        home,
+        file: owner.file,
+        foreign: None,
+    }))
+}
+
+pub(crate) fn member_ids<'s>(
+    owner: ItemId,
+    members: List<'s, syntax::Item<'s>>,
+) -> Outcome<Vec<ItemId>> {
+    let (mut ids, mut names) = (Vec::new(), Vec::new());
+    for index in 0..members.len() {
+        let name = match members.element(index).kind() {
+            Written::Function(it) => it.name(),
+            Written::Const { name, .. } => name,
+            _ => continue,
+        };
+
+        let id = owner.child(name.as_str());
+        if ids.contains(&id) {
+            return Err((name.span(), why_taken(&names, name.as_str())));
+        }
+        ids.push(id);
+        names.push(name.as_str());
+    }
+    Ok(ids)
+}
+
+/// For a member that has the id of an earlier one.
+fn why_taken(earlier: &[&str], name: &str) -> Error {
+    for &other in earlier {
+        if other == name {
+            return Error::DuplicateName;
+        }
+    }
+    Error::IdCollision
+}
+
+pub(crate) fn constant_ids<'s>(owner: ItemId, members: List<'s, syntax::Item<'s>>) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    for index in 0..members.len() {
+        if let Written::Const { name, .. } = members.element(index).kind() {
+            ids.push(owner.child(name.as_str()));
+        }
+    }
+    ids
+}
+
+/// The scope around an item, before its own parameters.
+pub(crate) fn scope_of<'a>(definitions: &'a Definitions, entry: &Declared<'a>) -> Scope<'a>
+    requires { HasTraits definitions.now.items }
+    ensures { (items_of result ≡ definitions.now.items) × (result.type_count ≡ 0) }
+{
+    scope_at(definitions, entry.home.module, entry.path.id())
+}
+
+fn scope_at<'a>(definitions: &'a Definitions, module: ItemId, item: ItemId) -> Scope<'a>
+    requires { HasTraits definitions.now.items }
+    ensures { (items_of result ≡ definitions.now.items) × (result.type_count ≡ 0) }
+{
+    let mut scope = Scope::new(definitions, module);
+    scope.site = Some((item, 0));
+    scope
+}
+
+/// The same, for one that may be a member.
+fn scope_in_owner<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+) -> Scope<'a>
+    requires given { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    requires traits { HasTraits definitions.now.items }
+    ensures keeps { Grows types.old.table types.new.table }
+    ensures has { IsOver definitions.now.items result types.new }
+{
+    let mut scope = scope_of(definitions, entry);
+    if let Some(id) = entry.home.owner {
+        let owner = definitions.items().present(id);
+        scope.inherit(types, owner);
+        scope.enter(types, owner);
+    }
+    scope
+}
+
+fn finish(
+    items: &types::Items,
+    entry: &Declared<'_>,
+    table: Interner,
+    generics: Generics,
+    kind: ItemKind,
+) -> Outcome<Item>
+    requires given { FitsGenerics table.table generics × FitsKind table.table kind }
+    requires parameters { ParametersName items.now table.table generics.parameters }
+    requires kind { KindNames items.now table.table kind }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits items.now) }
+    ensures is { IfOk result (λ it. (it.table ≡ table.table) × (it.kind ≡ kind)) }
+{
+    let lang = lang::of(entry.item)?;
+    Ok(items.item_of(
+        entry.path.clone(),
+        entry.visibility,
+        lang,
+        table.finish(),
+        generics,
+        kind,
+    ))
+}

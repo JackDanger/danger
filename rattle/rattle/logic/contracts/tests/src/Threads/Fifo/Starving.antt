@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With a test-and-set lock, `main` can starve on a fair run: it always looks while the lock is held.
+-- It doesn't help if `lock` waits after each try and `unlock` wakes it. So beside an endless rival
+-- no proof makes `lock` total.
+--
+--     static WORD: AtomicU32 = 0;
+--     fn lock() { while WORD.swap(1) != 0 {} }
+--     fn unlock() { WORD.store(0) }
+--     fn hog() { loop { lock(); unlock() } }
+--     fn main() { spawn(hog); lock(); unlock() }
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {0} use Resources
+from RattleContractsTests.Support.Endless use IsOrdinary, Lasso, first_contents, never_ends
+from RattleContractsTests.Support.Endless.Unreturned use Stuck, never_returns
+from RattleContractsTests.Support.Endless.Word use memory_with
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Body, Function, Intrinsic, Ty, acquire_release, arm, call, constant, copy, function,
+    function_pointer, int, intrinsic, loop, non_null, otherwise, return, scalar_constant, skip,
+    static_pointer, switch, u32, u64, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleMachineTests.Build use first_call, fn, program, ◌≔◌
+from RattleMachineTests.Run use placement
+from RattleMachineTests.Script use no_scripts
+from RattleOwnership.Values use unit_type
+from RattleSep.Adequate.Calls {0} use AlwaysTotal
+from RattleSep.Conclusion use CallReturns, Guarantee, Guarantees
+from RattleSep.Proofs.Adequacy {0} use Proved, first_state, total_call_returns
+from RattleTriples.Fold use may_deadlock
+from RattleTriples.Memory {0} use Machine
+from RattleTriples.Outside use Outside
+from RattleTriples.Rule {0} use Logic
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev futex_if : Bool → Intrinsic → (word done n : ℕ) → Body → Body
+futex_if sleeps it word done n rest =
+    std.Bool.cond sleeps (done ≔ intrinsic it [ copy word, constant (Ty.int u32) n ] ⨾ rest) rest
+
+abbrev pub lock : (sleeps : Bool) → Function
+lock sleeps = fn [] Ty.unit [ non_null, Ty.int u32, Ty.unit ] λ word old done.
+    loop (
+      word ≔ static_pointer 0
+      ⨾ old ≔ intrinsic (Intrinsic.swap acquire_release (Ty.int u32))
+          [ copy word, constant (Ty.int u32) 1 ]
+      ⨾ switch (copy old) (
+          arm [ 0 ] (return (constant Ty.unit 0) ⨾ skip)
+            (otherwise (futex_if sleeps Intrinsic.wait word done 1 skip)))
+      ⨾ skip)
+    ⨾ skip
+
+abbrev pub unlock : (sleeps : Bool) → Function
+unlock sleeps = fn [] Ty.unit [ non_null, Ty.unit ] λ word done.
+    word ≔ static_pointer 0
+    ⨾ done ≔ intrinsic (Intrinsic.atomic_store acquire_release (Ty.int u32))
+        [ copy word, constant (Ty.int u32) 0 ]
+    ⨾ futex_if sleeps Intrinsic.wake word done 1 (return (copy done) ⨾ skip)
+
+abbrev hog : Function
+hog =
+    fn [ non_null ] Ty.unit [ Ty.unit ]
+      λ _ done. loop (call done (function 1 []) [] ⨾ call done (function 2 []) [] ⨾ skip) ⨾ skip
+
+abbrev main : Function
+main = fn [] Ty.unit [ non_null, non_null, Ty.bool, Ty.unit ] λ word entry has_started done.
+    word ≔ static_pointer 0
+    ⨾ entry ≔ function_pointer (function 3 [])
+    ⨾ has_started ≔ intrinsic Intrinsic.spawn [ copy entry, copy word, constant (int u64) 0 ]
+    ⨾ call done (function 1 []) []
+    ⨾ call done (function 2 []) []
+    ⨾ return (copy done)
+    ⨾ skip
+
+abbrev pub unfair : (sleeps : Bool) → Program
+unfair sleeps = record (program x86_64 [] [ main, lock sleeps, unlock sleeps, hog ]) {
+  statics = [
+    record {
+      id = 0;
+      terms = [];
+      type = Ty.int u32;
+      initial = scalar_constant (Ty.int u32) 0;
+      writable = true;
+    },
+  ];
+}
+
+abbrev pub unfair_main : Invocation
+unfair_main = first_call (unfair false) []
+
+-- The other thread locks, `main` tries, and the other thread unlocks.
+abbrev one_round : (sleeps : Bool) → ℕ × List ℕ
+one_round false = (1, [ 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1 ])
+one_round true = (1, [ 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0 ])
+
+abbrev first_rounds : (sleeps : Bool) → List ℕ
+first_rounds sleeps = [ 0, 0, 0, 0, 0, 0, 0, 1, 1 ] ++ (one_round sleeps).0 ∷ (one_round sleeps).1
+
+starves : (sleeps : Bool) → Lasso (unfair sleeps) unfair_main
+starves false = record {
+  count = 2;
+  lead_in = first_rounds false;
+  cycle = one_round false;
+  arrives = refl;
+  repeats = λ _. refl;
+  checks = refl;
+}
+starves true = record {
+  count = 2;
+  lead_in = first_rounds true;
+  cycle = one_round true;
+  arrives = refl;
+  repeats = λ _. refl;
+  checks = refl;
+}
+
+pub unfair_lock_never_ends {κ} : (sleeps : Bool) (g : Guarantee {κ})
+    → IsOrdinary (unfair sleeps) g.outside
+    → may_deadlock g.fold ≡ false
+    → ¬ (Guarantees (unfair sleeps) unfair_main g)
+unfair_lock_never_ends sleeps = never_ends (starves sleeps)
+
+-- ---- The same run, seen from `main`'s call
+
+abbrev pub locking : Invocation
+locking = Invocation.call (record { id = 1; generic_args = [] }) [] unit_type
+
+abbrev StaysInLock : (sleeps : Bool) → Type 0
+StaysInLock sleeps =
+    Stuck (unfair sleeps) unfair_main 2 0 locking 0 [ 0, 0, 0, 0, 0 ]
+      ([ 0, 1, 1 ] ++ (one_round sleeps).0 ∷ (one_round sleeps).1) (one_round sleeps).0
+      (one_round sleeps).1
+
+stays_in_lock : (sleeps : Bool) → StaysInLock sleeps
+stays_in_lock false = record {
+  loads = refl;
+  reaches = refl;
+  calls = refl;
+  awake = refl;
+  arrives = refl;
+  repeats = λ _. refl;
+  enters = refl;
+  stays = λ _. refl;
+  is_fair = refl;
+}
+stays_in_lock true = record {
+  loads = refl;
+  reaches = refl;
+  calls = refl;
+  awake = refl;
+  arrives = refl;
+  repeats = λ _. refl;
+  enters = refl;
+  stays = λ _. refl;
+  is_fair = refl;
+}
+
+pub lock_need_not_return : (sleeps : Bool) (outside : Outside)
+    → let code = unfair sleeps in
+      IsOrdinary code outside
+      → ¬ (
+          CallReturns code outside locking
+            (first_state unfair_main (memory_with (first_contents code))))
+lock_need_not_return sleeps = never_returns _ _ 2 0 _ 0 _ _ _ _ (stays_in_lock sleeps)
+
+-- Under any contracts, and whatever `main` claims.
+pub lock_is_never_total :
+    ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ (sleeps : Bool)
+    → let code = unfair sleeps in
+      Proved code (placement code (no_scripts code)) unfair_main
+      → IsOrdinary code M.outside
+      → ¬ (AlwaysTotal locking)
+lock_is_never_total ⦃M = M⦄ sleeps proved ordinary is_total =
+    lock_need_not_return sleeps M.outside ordinary
+      (total_call_returns _ _ _ proved _ (stays_in_lock sleeps).loads locking is_total)

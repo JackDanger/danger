@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the echo server promises: its output is always a prefix of its input, which it never writes to.
+mod Protocol {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleContractsTests.Support.Files use Event, input, output, write_error
+from RattleContractsTests.Support.Io {𝓁} use FileProtocol
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub received : List Event → List ℕ
+received [] = []
+received (input zero bytes ∷ rest) = bytes ++ received rest
+received (_ ∷ rest) = received rest
+
+abbrev pub sent : List Event → List ℕ
+sent [] = []
+sent (output (suc zero) bytes ∷ rest) = bytes ++ sent rest
+sent (_ ∷ rest) = sent rest
+
+abbrev pub SparesInput : List Event → Type 0
+SparesInput [] = Unit {0}
+SparesInput (output zero _ ∷ _) = ⊥
+SparesInput (write_error zero _ ∷ _) = ⊥
+SparesInput (_ ∷ rest) = SparesInput rest
+
+abbrev pub Echoes : List Event → Type 0
+Echoes events = (waiting : List ℕ) × (sent events ++ waiting ≡ received events) × SparesInput events
+
+abbrev pub echo : FileProtocol
+echo = record { files = [ 0, 1 ]; Allowed = Echoes }
+
+-- Some writes to a file, short or failed, lead from one trace to another and send these bytes.
+pub data Wrote (file : ℕ) (before : List Event)
+    : (bytes : List ℕ) (after : List Event) → Type 0 where
+  not_yet : Wrote file before [] before
+  wrote : {done : List ℕ} {events : List Event} (more : List ℕ)
+      → Wrote file before done events
+      → Wrote file before (done ++ more) (events ++ [ output file more ])
+  tried : {done : List ℕ} {events : List Event} (error : ℕ)
+      → Wrote file before done events
+      → Wrote file before done (events ++ [ write_error file error ])
+
+pub append_assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (x ∷ a) b c = ap (λ rest. x ∷ rest) (append_assoc a b c)
+
+pub append_nothing : (a : List ℕ) → a ++ [] ≡ a
+append_nothing [] = refl
+append_nothing (x ∷ a) = ap (λ rest. x ∷ rest) (append_nothing a)
+
+pub received_append : (a b : List Event) → received (a ++ b) ≡ received a ++ received b
+received_append [] b = refl
+received_append (input zero bytes ∷ a) b =
+    ap (λ rest. bytes ++ rest) (received_append a b) ∙ sym (append_assoc bytes _ _)
+received_append (_ ∷ a) b = received_append a b
+
+pub sent_append : (a b : List Event) → sent (a ++ b) ≡ sent a ++ sent b
+sent_append [] b = refl
+sent_append (output (suc zero) bytes ∷ a) b =
+    ap (λ rest. bytes ++ rest) (sent_append a b) ∙ sym (append_assoc bytes _ _)
+sent_append (_ ∷ a) b = sent_append a b
+
+pub wrote_sends : {before : List Event} (bytes : List ℕ) (after : List Event)
+    → Wrote 1 before bytes after
+    → (sent after ≡ sent before ++ bytes) × (received after ≡ received before)
+wrote_sends _ _ not_yet = (sym (append_nothing _), refl)
+wrote_sends {before} _ _ (wrote {done} {events} more earlier) =
+    let (s, r) = wrote_sends done events earlier in
+    (sent_append events _
+        ∙ (λ i. s i ++ append_nothing more i)
+        ∙ append_assoc (sent before) done more,
+      received_append events _ ∙ append_nothing _ ∙ r)
+wrote_sends _ _ (tried {done} {events} error earlier) =
+    let (s, r) = wrote_sends done events earlier in
+    (sent_append events _ ∙ append_nothing _ ∙ s, received_append events _ ∙ append_nothing _ ∙ r)
+
+pub both_spare : (a b : List Event) → SparesInput a → SparesInput b → SparesInput (a ++ b)
+both_spare [] _ _ later = later
+both_spare (output zero _ ∷ _) _ never _ = never
+both_spare (write_error zero _ ∷ _) _ never _ = never
+both_spare (_ ∷ a) b earlier later = both_spare a b earlier later
+
+pub wrote_spares : {before : List Event} (bytes : List ℕ) (after : List Event)
+    → Wrote 1 before bytes after
+    → SparesInput before
+    → SparesInput after
+wrote_spares _ _ not_yet spares = spares
+wrote_spares _ _ (wrote {done} {events} more earlier) spares =
+    both_spare events [ output 1 more ] (wrote_spares done events earlier spares) tt
+wrote_spares _ _ (tried {done} {events} error earlier) spares =
+    both_spare events [ write_error 1 error ] (wrote_spares done events earlier spares) tt

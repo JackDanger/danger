@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How Linux's arguments stand for a call's operands.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌/◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay
+from Rattle.linux.specs.Lemmas.Follows.Group use calm
+from Rattle.linux.specs.Lemmas.Follows.Scene use Setup
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use part_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Phases use Caller, during, task_in
+from Rattle.linux.specs.Lemmas.Operands use
+    Operand, Room, a_path, filling, is_absent, is_lendable, kind_in, narrow, operand_at, path_size,
+    room_for, rooms_of, sending, sent_by, span, updating, wide, word_of
+from Rattle.linux.specs.Observe use numbers
+use RattleCallTable.Linux.External.Signature as Listed
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use all, any
+from RattleLinux.Translation use
+    Form, Kind, has_forms, kind_of, poll_entries, room_size, size_of, size_of_room
+from RattleLists.Cases use both_true, both_true as and_right
+from RattleThreads.Kernel use bytes_in, in_ranges, sent_from
+from RattleThreads.Machine use entered, holding
+from RattleX86Words.Proofs.Equality use beq_by_number
+from RattleX86Words.Proofs.Words use word_arithmetic
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Init use eqBits, eqList, eqNat, ◌==◌
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Linux.External.Marshal use
+    Marshalled, Marshalled-plain, Marshalled-value, OutBuffer, Param-isNull, Param-nullable, argNat,
+    totalSize
+from X86User.Linux.External.Signature use Extent, Param, Param-truncate
+from X86User.Linux.Interface use Arg
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌
+
+-- MIR's table has its own copy of the model's types. This keeps what decides a kind.
+abbrev pub listed : Param → Listed.Param
+listed Param.int = Listed.Param.int
+listed Param.long = Listed.Param.long
+listed Param.maxCount = Listed.Param.maxCount
+listed Param.null = Listed.Param.null
+listed Param.cString = Listed.Param.cString
+listed Param.taskName = Listed.Param.taskName
+listed (Param.const value) = Listed.Param.const value
+listed (Param.flags mask) = Listed.Param.flags mask
+listed (Param.inCounted index) = Listed.Param.inCounted index
+listed (Param.inSized index) = Listed.Param.inSized index
+listed (Param.inStruct size) = Listed.Param.inStruct size
+listed (Param.outReceived index) = Listed.Param.outReceived index
+listed (Param.outCounted index size) = Listed.Param.outCounted index size
+listed (Param.outOrCount index size) = Listed.Param.outOrCount index size
+listed (Param.outStruct size) = Listed.Param.outStruct size
+listed (Param.outEvenOnError size) = Listed.Param.outEvenOnError size
+listed (Param.outStrings count size) = Listed.Param.outStrings count size
+listed (Param.outPartial size) = Listed.Param.outPartial size
+listed (Param.outPartialSized index) = Listed.Param.outPartialSized index
+listed (Param.pollfds index) = Listed.Param.pollfds index
+listed (Param.outSizedBy index) = Listed.Param.outSizedBy index
+listed (Param.descriptor _ _) = Listed.Param.int
+listed (Param.outChecked size _) = Listed.Param.outStruct size
+listed (Param.outShaped index _) = Listed.Param.outReceived index
+listed (Param.inArray (Extent.items index size)) =
+    Listed.Param.inArray (Listed.Extent.items index size)
+listed (Param.inout (Extent.fixed size)) = Listed.Param.inout (Listed.Extent.fixed size)
+listed (Param.inout (Extent.items index size)) = Listed.Param.inout (Listed.Extent.items index size)
+listed (Param.fdSet index) = Listed.Param.fdSet index
+listed (Param.optional it) = listed it
+listed (Param.perhaps it) = listed it
+listed (Param.checked _ it) = listed it
+listed _ = Listed.Param.iovcnt 0
+
+abbrev pub kind_for : (room : ℕ) → Param → Kind
+kind_for room param = kind_of room (listed param)
+
+abbrev pub is_number : Kind → Bool
+is_number Kind.narrow = true
+is_number Kind.wide = true
+is_number _ = false
+
+abbrev pub is_known : Param → Bool
+is_known (Param.optional it) = is_known it && not (is_number (kind_for room_size it))
+is_known (Param.perhaps it) = is_known it && not (is_number (kind_for room_size it))
+is_known (Param.checked _ it) = is_known it
+is_known param = elim (kind_for room_size param) [ Kind.unknown ↦ false | _ ↦ true ]
+
+-- MIR fixes some sizes that the model takes from an argument.
+abbrev pub is_as_fixed : (counts : ℕ → ℕ) → Listed.Param → Bool
+is_as_fixed counts (Listed.Param.inout (Listed.Extent.items index size)) =
+    eqb (counts index * size) 128
+is_as_fixed counts (Listed.Param.fdSet index) = eqb ((counts index + 63) / 64 * 8) 128
+is_as_fixed counts (Listed.Param.outOrCount index size) = not (eqb size 1) || ltb 0 (counts index)
+is_as_fixed _ _ = true
+
+abbrev pub has_room : (given : List U64) → Param → Bool
+has_room given param = is_as_fixed (argNat given) (listed param)
+
+abbrev pub paired_at : (word : ℕ → U64) (index : ℕ) → Param → Param × U64
+paired_at word i param = (param, Param-truncate (word i) param)
+
+abbrev pub paired_from : (word : ℕ → U64) (index : ℕ) → List Param → List (Param × U64)
+paired_from _ _ [] = []
+paired_from word i (first ∷ rest) = paired_at word i first ∷ paired_from word (suc i) rest
+
+pub is_whole : (word : U64) (param : Param)
+    → is_known param && not (is_number (kind_for room_size param)) ≡ true
+    → Param-truncate word param ≡ word
+unfolding Param-truncate
+is_whole word (Param.checked _ it) holds = is_whole word it holds
+is_whole _ _ holds = grind_qf only holds
+
+abbrev pub buffer_for : AccessKind → (start : U64) (size : ℕ) → Buffer
+buffer_for kind start size = record { start = start; size = size; kind = kind }
+
+-- What else the model asks of the bytes in a room.
+pub record Rules : Type 0 where
+  pub exact : Bool
+  pub valid : List Byte → Bool
+
+abbrev pub target_of : Room U64 → Rules → OutBuffer
+target_of room rules = record {
+  ranges = [ buffer_for AccessKind.write room.start room.size ];
+  minWritten = room.least;
+  exact = rules.exact;
+  valid = rules.valid;
+}
+
+abbrev pub answers_from : (start : U64) (index count : ℕ) → List Buffer
+answers_from start index count =
+    List.map (λ k. buffer_for AccessKind.write (BitVec.add start (ofNat 64 (8 * k + 6))) 2)
+      (List.range' index count)
+
+abbrev pub poll_target : (start : U64) (count : ℕ) → OutBuffer
+poll_target start count = record {
+  ranges = answers_from start 0 count;
+  minWritten = λ _. 2 * count;
+  exact = false;
+  valid = λ _. true;
+}
+
+-- The largest result that a buffer allows.
+abbrev pub limit_for : Listed.Extent → (is_counted : Bool) (count : ℕ) → Option ℕ
+limit_for (Listed.Extent.items _ _) true count = some count
+limit_for _ _ _ = none
+
+abbrev pub with_target : OutBuffer → (limit : Option ℕ) → Marshalled
+with_target target limit = record {
+  arg = Arg.output (totalSize target.ranges);
+  out = some target;
+  maxResult = limit;
+}
+
+-- Linux takes most buffers to be missing if they are at address 0.
+abbrev pub is_null : Operand U64 → Bool
+is_null (a_path start _) = eqb (toNat start) 0
+is_null (sending start _ _ _) = eqb (toNat start) 0
+is_null (filling start _ _ _) = eqb (toNat start) 0
+is_null (updating start _ _ _) = eqb (toNat start) 0
+is_null _ = false
+
+pub none_is_null : (operands : List (Operand U64))
+    → all (is_lendable toNat) operands ≡ true
+    → in_ranges (sent_by toNat operands) 0 ≡ false
+    → in_ranges (map (span toNat) (rooms_of toNat operands)) 0 ≡ false
+    → any is_null operands ≡ false
+none_is_null [] _ _ _ = refl
+none_is_null (wide _ ∷ rest) a b c = none_is_null rest a b c
+none_is_null (_ ∷ rest) a b c = grind_qf only (a, b, c, none_is_null rest)
+
+abbrev pub is_polled : Form → Bool
+is_polled poll_entries = true
+is_polled _ = false
+
+pub data WasRead (memory : ℕ → ℕ) : Operand U64 → Marshalled → Type 0 where
+  as_narrow :
+      (word : U64) → WasRead memory (narrow word) (Marshalled-value (Param-truncate word Param.int))
+  as_wide : (word : U64) (limit : Option ℕ)
+      → WasRead memory (wide word) (record { arg = Arg.value word; out = none; maxResult = limit })
+  as_path : (start : U64) (size : ℕ) (bytes : List Byte)
+      → numbers bytes ++ [ 0 ] ≡ bytes_in memory (toNat start) size
+      → WasRead memory (a_path start size) (Marshalled-plain (Arg.input bytes))
+  as_input :
+      (start : U64) (extent : Listed.Extent) (is_counted : Bool) (count : ℕ) (bytes : List Byte)
+      → numbers bytes ≡ bytes_in memory (toNat start) (size_of extent count)
+      → WasRead memory (sending start extent is_counted count) (record {
+        arg = Arg.input bytes;
+        out = none;
+        maxResult = limit_for extent is_counted count;
+      })
+  as_output : (start : U64) (extent : Listed.Extent) (is_counted : Bool) (count : ℕ) (rules : Rules)
+      → WasRead memory (filling start extent is_counted count) (
+          with_target
+            (target_of (room_for start extent is_counted count) rules)
+            (limit_for extent is_counted count))
+  as_updated :
+      (start : U64) (size : ℕ) (form : Form) (bytes : List Byte) (rules : Rules) (limit : Option ℕ)
+      → is_polled form ≡ false
+      → numbers bytes ≡ bytes_in memory (toNat start) size
+      → WasRead memory (updating start (Listed.Extent.fixed size) form 0) (record {
+        arg = Arg.input bytes;
+        out = some (target_of (room_for start (Listed.Extent.fixed size) false 0) rules);
+        maxResult = limit;
+      })
+  as_polled : (start : U64) (index count : ℕ) (bytes : List Byte)
+      → numbers bytes ≡ bytes_in memory (toNat start) (count * 8)
+      → WasRead memory (updating start (Listed.Extent.items index 8) poll_entries count) (record {
+        arg = Arg.input bytes;
+        out = some (poll_target start count);
+        maxResult = some count;
+      })
+
+pub data WereRead (memory : ℕ → ℕ) : List (Operand U64) → List Marshalled → Type 0 where
+  no_operands : WereRead memory [] []
+  next_operand :
+      {first : Operand U64} {rest : List (Operand U64)} {arg : Marshalled} {args : List Marshalled}
+      → WasRead memory first arg
+      → WereRead memory rest args
+      → WereRead memory (first ∷ rest) (arg ∷ args)
+
+abbrev pub contents_of : (memory : ℕ → ℕ) → List (Operand U64) → List (List ℕ)
+contents_of memory operands =
+    map (λ (part : Range). bytes_in memory part.start part.size) (sent_by toNat operands)
+
+abbrev pub HasForms : (memory : ℕ → ℕ) → List (Operand U64) → Type 0
+HasForms memory operands = has_forms (map kind_in operands) (contents_of memory operands) ≡ true
+
+-- Where Linux looks for a buffer's size.
+abbrev pub size_for : (given : List U64) → Param → List ℕ
+size_for given param = elim (listed param) [
+  | Listed.Param.outSizedBy index ↦ [ toNat (List.getD given index (ofNat 64 0)) ]
+  | _ ↦ []
+]
+
+abbrev pub sizes_for : (given : List U64) → List Param → List ℕ
+sizes_for _ [] = []
+sizes_for given (first ∷ rest) = size_for given first ++ sizes_for given rest
+
+abbrev pub sizes_in : (room : ℕ) → List (Operand U64) → List ℕ
+sizes_in _ [] = []
+sizes_in room (updating start (Listed.Extent.fixed size) (size_of_room own) _ ∷ rest) =
+    cond (eqb size 4 && eqb own room && ltb room 65536) (toNat start ∷ sizes_in room rest)
+      (sizes_in room rest)
+sizes_in room (_ ∷ rest) = sizes_in room rest
+
+abbrev pub is_a_name : Listed.Param → Bool
+is_a_name Listed.Param.taskName = true
+is_a_name _ = false
+
+mod _ (word : ℕ → U64) (memory : ℕ → ℕ) where
+  abbrev pub name_fits : (index : ℕ) → Param → Bool
+  name_fits i param =
+      let start = toNat (word i) in
+      not (is_a_name (listed param))
+      || leb (length (bytes_in memory start (path_size memory 4096 start))) 16
+
+  abbrev pub names_fit : (index : ℕ) → List Param → Bool
+  names_fit _ [] = true
+  names_fit i (first ∷ rest) = name_fits i first && names_fit (suc i) rest
+
+abbrev pub AreWithin : (parts whole : List Range) → Type 0
+AreWithin parts whole =
+    (address : ℕ) → in_ranges parts address ≡ true → in_ranges whole address ≡ true
+
+pub split_within : (first : Range) (rest whole : List Range)
+    → AreWithin (first ∷ rest) whole
+    → AreWithin [ first ] whole × AreWithin rest whole
+split_within _ _ _ within = (λ address inside. grind_qf only (within address, inside),
+    λ address inside. grind_qf only (within address, inside))
+
+pub is_null_word : (word : U64) → (word == ofNat 64 0) ≡ eqb (toNat word) 0
+unfolding word_arithmetic
+is_null_word word = beq_by_number toNat word (ofNat 64 0) (BitVec.ext word (ofNat 64 0))
+
+mod _ (word : ℕ → U64) (bytes counts : ℕ → ℕ) (room i : ℕ) where
+  unfolding Param-truncate Param-nullable
+
+  abbrev operand_for : Param → Operand U64
+  operand_for param = operand_at toNat word bytes counts i (kind_for room param)
+
+  pub is_missing_there : (param : Param)
+      → is_known param ≡ true
+      → is_absent toNat (operand_for param) ≡ true
+      → (Param-isNull param (paired_at word i param).1 ≡ true)
+        × (toNat (word_of (operand_for param)) ≡ 0)
+  is_missing_there (Param.checked _ it) known absent = is_missing_there it known absent
+  is_missing_there (Param.perhaps it) known absent =
+      rw (is_whole (word i) it known) at (is_missing_there it ((both_true _ _ known).0) absent)
+  is_missing_there (Param.optional it) known absent =
+      let inner =
+        rw (is_whole (word i) it known) at (is_missing_there it ((both_true _ _ known).0) absent) in
+      ((and_right (Param-nullable it) _ inner.0).1, inner.1)
+  is_missing_there (Param.inArray (Extent.items _ _)) known absent =
+      grind_qf only (known, absent, is_null_word (word i))
+  is_missing_there (Param.inout (Extent.fixed _)) _ absent =
+      grind_qf only (absent, is_null_word (word i))
+  is_missing_there (Param.inout (Extent.items _ _)) _ never = absurd (cc only never)
+  is_missing_there _ known absent = grind_qf only (known, absent, is_null_word (word i))
+
+  points : (param : Param)
+      → is_known param && not (is_number (kind_for room_size param)) ≡ true
+      → is_null (operand_for param) ≡ (word i == ofNat 64 0)
+  points (Param.checked _ it) known = points it known
+  points (Param.perhaps it) known = points it ((both_true _ _ known).0)
+  points (Param.optional it) known = points it ((both_true _ _ known).0)
+  points (Param.inArray (Extent.items _ _)) _ = sym (is_null_word (word i))
+  points (Param.inout (Extent.fixed _)) _ = sym (is_null_word (word i))
+  points (Param.inout (Extent.items _ _)) _ = sym (is_null_word (word i))
+  points _ known = grind_qf only (known, is_null_word (word i))
+
+  pub is_present_there : (param : Param)
+      → is_known param ≡ true
+      → is_null (operand_for param) ≡ false
+      → Param-isNull param (paired_at word i param).1 ≡ false
+  is_present_there (Param.checked _ it) known there = is_present_there it known there
+  is_present_there param known there = grind_qf only (known, there, points param)
+
+pub null_is_zero : toNat (ofNat 64 0) ≡ 0
+unfolding word_arithmetic
+null_is_zero = refl
+
+pub guards_sent : (setup : Setup) (caller : Caller) (start : U64) (size : ℕ)
+    → AreWithin [ range (toNat start) size ] caller.wants.sent
+    → Guards setup
+        (task_in setup caller entered)
+        (record { start = start; size = size; kind = AccessKind.read })
+guards_sent _ _ _ _ within =
+    (refl, λ address inside. inl (refl, grind_qf only (within address, inside)))
+
+mod _ (setup : Setup) (caller : Caller) (old : ℕ → ℕ) where
+  abbrev pub gathered : (pins : List Buffer) → Stay setup
+  gathered pins =
+      during setup (record caller { pins = pins }) (holding (sent_from old caller.wants)) calm false
+        (part_of caller.wants.filled old)

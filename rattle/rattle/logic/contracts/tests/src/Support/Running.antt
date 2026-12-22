@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One run of a program with threads, on some input with no zero byte.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from RattleContractsTests.Support.Answers use take_turn
+from RattleContractsTests.Support.Files use Event as FileEvent
+from RattleContractsTests.Support.Twins use MayShow, as_events, shown
+from RattleDenotation.Operations use Invocation, await_reply, on_world
+from RattleDenotation.Platform use Event, replied
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use MayEnd, Outcome, no_steps, start
+from RattleMachineTests.Linux use same_name
+from RattleMachineTests.Run use
+    Finishes, ScriptState, ends_turn, first_memory, first_state, is_finished, live, over, placement,
+    state_of
+from RattleMachineTests.Script use Script, fault_script, no_scripts, op_script
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done
+from RattleTrees.Proofs.Tree use root-node
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub has_output : List Event → Bool
+has_output =
+    any λ (it : Event). elim it [ replied _ call ↦ same_name call.request.name "write" | _ ↦ false ]
+
+abbrev pub is_read : Script Value → Bool
+is_read (op_script (inl (on_world (await_reply call))) _) = same_name call.request.name "read"
+is_read _ = false
+
+-- `main` and the newest thread take turns, but a slow thread waits until there is output.
+mod _ (program : Program) (main : Invocation) (is_slow : Bool) where
+  abbrev pub alternate :
+      (fuel : ℕ) (text : List ℕ) (is_main : Bool) (state : ScriptState program (no_scripts program))
+      → Finishes program (no_scripts program) (state_of program (no_scripts program) state)
+  alternate zero _ _ _ = none
+  alternate (suc _) _ _ (over outcome events) = some ((outcome, events), λ _. no_steps _)
+  alternate (suc fuel) text is_main (live threads w) =
+      let scripts = no_scripts program in
+      let newest = length threads - 1 in
+      let is_idle = elim (get_elem? threads newest) as (λ _. Bool) [
+        | some thread ↦ is_finished thread
+        | none ↦ true
+      ] in
+      let me = cond (is_idle || cond is_slow (not (has_output w.trace)) is_main) 0 newest in
+      let script = elim (get_elem? threads me) as (λ _. Script Value) [
+        | some thread ↦ thread.0
+        | none ↦ fault_script
+      ] in
+      take_turn program scripts
+        (λ _ state.
+          alternate fuel (cond (is_read script) (drop 1 text) text)
+            (cond (ends_turn program scripts script) (not is_main) is_main) state)
+        [] threads w me (cond (is_read script) (get_or text 0 0) 0) (get_elem? threads me) λ _. refl
+
+  abbrev pub ending_on : (text : List ℕ) → Result Memory → Option (Outcome × List Event)
+  ending_on text (done memory) =
+      bind (alternate 100000 text true (first_state program (no_scripts program) main [] memory))
+        λ finished. some finished.0
+  ending_on _ _ = none
+
+  abbrev Happens : Option (Outcome × List Event) → Type 0
+  Happens (some last) = MayEnd program main last.0 last.1
+  Happens none = Unit {0}
+
+  happens_from : (memory : Memory)
+      → first_memory program (no_scripts program) ≡ done memory
+      → (finished : Finishes program (no_scripts program) (
+          state_of program
+            (no_scripts program)
+            (first_state program (no_scripts program) main [] memory)))
+      → Happens (bind finished λ it. some it.0)
+  happens_from _ _ none = tt
+  happens_from memory is_first (some (_, steps)) =
+      let scripts = no_scripts program in
+      (state_of program scripts (first_state program scripts main [] memory),
+        (placement program scripts, ap (start main) is_first ∙ rw root-node), steps tt)
+
+  happens : (text : List ℕ) (loaded : Result Memory)
+      → first_memory program (no_scripts program) ≡ loaded
+      → Happens (ending_on text loaded)
+  happens text (done memory) is_first =
+      happens_from memory is_first
+        (alternate 100000 text true (first_state program (no_scripts program) main [] memory))
+  happens _ _ _ = tt
+
+  pub on_input : (text : List ℕ) (how : Outcome) (events : List Event)
+      → ending_on text (first_memory program (no_scripts program)) ≡ some (how, events)
+      → MayEnd program main how events
+  on_input text how events found =
+      subst Happens found (happens text (first_memory program (no_scripts program)) refl)
+
+  pub shows_on : (text : List ℕ) (how : Outcome) (events : List FileEvent)
+      → as_events program main (ending_on text (first_memory program (no_scripts program)))
+        ≡ some (how, events)
+      → MayShow program main how events
+  shows_on text how events =
+      shown program main how events (ending_on text (first_memory program (no_scripts program)))
+        λ last. on_input text last.0 last.1
+
+abbrev pub finished_well : Option (Outcome × List Event) → Bool
+finished_well (some (Outcome.returned _, _)) = true
+finished_well (some (Outcome.stopped, _)) = true
+finished_well _ = false
+
+-- With no input, that run returns or exits.
+abbrev pub can_finish : Program → Invocation → Bool
+can_finish program main =
+    finished_well (ending_on program main false [] (first_memory program (no_scripts program)))

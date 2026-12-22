@@ -1,0 +1,160 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Streams of bytes, and reading and writing files by their descriptors. A system call may wait forever.
+//!
+//! The clauses named `io` are a second contract, for a caller that says which system calls its program makes.
+
+mod adapters;
+mod buf_read;
+mod buf_reader;
+mod buf_writer;
+mod cursor;
+mod error;
+mod error_kind;
+mod filling;
+mod input;
+mod messages;
+mod output;
+mod pipe;
+mod read;
+mod seek;
+mod session;
+pub(crate) mod shared_stream;
+mod streams;
+mod terminal;
+mod text;
+mod to_end;
+mod util;
+mod vectored;
+
+use core::result;
+use crate::intrinsics;
+use crate::os::linux;
+use vectored::lists;
+pub(crate) use error::{Message, described, message};
+pub(crate) use output::write_whole;
+pub(crate) use read::{append_rest, append_rest_as_text, append_text, fill_by_reading};
+pub(crate) use seek::seek_descriptor;
+pub(crate) use to_end::read_to_end;
+pub(crate) use vectored::lists::first_filled;
+pub(crate) use vectored::usable;
+pub use adapters::{Bytes, Chain, Lines, Split, Take};
+pub use buf_read::{BufRead, DynBufRead};
+pub use buf_reader::BufReader;
+pub use buf_writer::{BufWriter, IntoInnerError, LineWriter, WriterPanicked};
+pub use cursor::Cursor;
+pub use error::{Error, Result};
+pub use error_kind::ErrorKind;
+pub use input::{Stdin, StdinLock, stdin};
+pub use messages::{Received, receive_message, send_message};
+pub use output::{DynWrite, Write};
+pub use pipe::{PipeReader, PipeWriter, pipe};
+pub use read::{DynRead, Read};
+pub use seek::{DynSeek, Seek, SeekFrom};
+pub use session::{StdinSession, StdoutSession, stdin_session, stdout_session};
+pub use streams::{Stderr, StderrLock, Stdout, StdoutLock, stderr, stdout};
+pub use terminal::IsTerminal;
+pub use util::{Empty, Repeat, Sink, copy, empty, read_to_string, repeat, sink};
+pub use vectored::{
+    IoSlice, IoSliceMut, read_vectored, read_vectored_at, read_vectored_with, write_vectored,
+    write_vectored_at, write_vectored_with,
+};
+
+pub mod prelude {
+    pub use crate::io::{BufRead, Read, Seek, Write};
+}
+
+/// How many bytes a buffer holds.
+const DEFAULT_CAPACITY: usize = 8192;
+
+const BAD_DESCRIPTOR: u16 = 9;
+
+pub(crate) const STANDARD_INPUT: u32 = 0;
+pub(crate) const STANDARD_OUTPUT: u32 = 1;
+pub(crate) const STANDARD_ERROR: u32 = 2;
+
+/// Linux's number for an error.
+#[derive(Clone, Copy)]
+pub struct Errno(pub u16);
+
+/// Fills the start of the buffer, and returns how many bytes that was. It is 0 at the end of the file.
+/// The rest of the buffer may change too, even on an error.
+#[partial]
+#[unconfined]
+pub fn read(file: u32, buffer: &mut [u8]) -> result::Result<usize, Errno>
+    ensures same_length { length buffer.new ≡ length buffer.old }
+    ensures at_most { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.old }
+    panics_only_if { ⊥ }
+
+    requires io { 0 < length buffer.old }
+    always io { specs.io.Own (specs.io.Reads file (length buffer.old) io.old) io.log }
+    ensures io {
+        (it : specs.io.Reads file (length buffer.old) io.old io.new)
+        × specs.io.StartsWith buffer.new it.call
+        × (result ≡ specs.io.decode Ok (λ error. Err (record { field-0 = error })) it.call.result)
+    }
+{
+    decode(linux::read(file, buffer))
+}
+
+/// Writes the start of the bytes, and returns how many that was.
+#[partial]
+#[unconfined]
+pub fn write(file: u32, bytes: &[u8]) -> result::Result<usize, Errno>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ file _. call_on "write" file) this-clauses run }
+
+    requires io { 0 < length bytes.now }
+    always io { specs.io.Own (specs.io.Writes file bytes.now io.old) io.log }
+    ensures io {
+        (it : specs.io.Writes file bytes.now io.old io.new)
+        × (result ≡ specs.io.decode Ok (λ error. Err (record { field-0 = error })) it.call.result)
+    }
+{
+    decode(linux::write(file, bytes))
+}
+
+/// Linux checks even an empty buffer's address, and nothing says that a slice's is low enough.
+#[inline]
+pub(crate) fn start_for(start: *const u8, size: usize) -> *mut u8
+    ensures* { specs.fact (result ≡ record start { address = cond (eqb size 0) 1 start.address }) }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if size == 0 {
+        return intrinsics::with_addr(start, 1);
+    }
+    start as *mut u8
+}
+
+/// `Write::write_all` for a descriptor. Linux never claims more bytes than it was given, so this can't panic.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn write_all(file: u32, bytes: &[u8]) -> Result<()>
+    always io { specs.io.Own (λ calls. (left : List ℕ) × specs.io.WritesOn file bytes.now io.old calls left) io.log }
+    ensures io {
+        elim result [
+          | Ok _ ↦ specs.io.WritesOn file bytes.now io.old io.new []
+          | Err error ↦ specs.io.GivesUp file bytes.now io.old io.new error
+        ]
+    }
+{
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        match write(file, rest) {
+            Ok(0) => return Err(Error::with_message(message!(WriteZero, "failed to write whole buffer"))),
+            Ok(count) => rest = rest.split_at(count).1,
+            Err(errno) => Error::from_errno(errno).unless_interrupted()?,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode(answer: isize) -> result::Result<usize, Errno>
+    requires { specs.io.IsAnswer answer }
+    ensures { result ≡ specs.io.decode Ok (λ error. Err (record { field-0 = error })) answer }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if answer < 0 { Err(Errno(-answer as u16)) } else { Ok(answer as usize) }
+}

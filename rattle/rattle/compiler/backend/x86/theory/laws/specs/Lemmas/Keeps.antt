@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction keeps every permission, and keeps each number within what holds it.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.x64.specs.Exec use distance, exec, goto, pop, push, synced
+from Rattle.x64.specs.Meaning use exec_op, meaning
+from Rattle.x64.specs.Places use Micro
+from Rattle.x64.specs.State use Core, State, address, rsp
+from Rattle.x64.specs.Values use holds
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_theory.specs.Lemmas.Rows use sound, synced-sound
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use KeepsRanges, perform
+from RattleLemmas.Memory use allowed, can_read
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use IsWellFormed, Kept, at, load, set_gpr
+from RattleLemmas.Proofs.Instructions.Ranges use Kept-perform
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Options use IfSome-bind, IfSome-only_if, IfSome_found
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr, Kept-store
+from RattleLemmas.Widths use bytes
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub address-lt : (g : ℕ → ℕ) (m : Mem) → address g m < 2 ^ 64
+address-lt g (Mem.Base b d) = omega
+address-lt g (Mem.Indexed b i k d) = omega
+address-lt g (Mem.Scaled i k d) = omega
+
+pub perform-Kept :
+    (μ : Micro) (c : Core) → KeepsRanges μ → IsWellFormed c → IfSome (perform μ c) (Kept c)
+perform-Kept = Kept-perform address-lt
+
+pub exec_op-Kept : (o : Op) (c d : Core) → IsWellFormed c → exec_op o c ≡ some d → Kept c d
+exec_op-Kept o c d h =
+    IfSome_found (Kept c) (exec_op o c) d (perform-Kept (meaning o) c (sound o) h)
+
+push-Kept : (c : Core) (v : ℕ) → IsWellFormed c → IfSome (push c v) (Kept c)
+push-Kept c v h =
+    Kept-store (set_gpr c rsp ((c.gpr rsp + (2 ^ 64 - 8)) % 2 ^ 64)) 8 _ v
+      (IsWellFormed-set_gpr c rsp _ h omega)
+
+pop-Kept : (c : Core) → IsWellFormed c → IfSome (pop c) λ r. (r.0 < 2 ^ 64) × Kept c r.1
+pop-Kept c h =
+    IfSome-bind (λ v. v < 2 ^ 64) (λ r. (r.0 < 2 ^ 64) × Kept c r.1) (load c 8 (c.gpr rsp)) _
+      (IfSome-only_if (λ v. v < 2 ^ 64) (allowed can_read c.perm 8 (c.gpr rsp)) _
+        λ t. load_bytes-lt c.mem h.2 8 (c.gpr rsp))
+      λ v k. (k, (refl, IsWellFormed-set_gpr c rsp ((c.gpr rsp + 8) % 2 ^ 64) h omega))
+
+goto-Kept : (a : ℕ) (c d : Core) → Kept c d → IfSome (goto a d) λ s. Kept c s.core
+goto-Kept a c d k = IfSome-only_if (λ (s : State). Kept c s.core) (ltb a (2 ^ 47)) (at a d) λ t. k
+
+branch-Kept : (o : Option Bool) (a next : ℕ) (c : Core)
+    → IsWellFormed c
+    → IfSome (o >>= λ t. cond t (goto a c) (some (at next c))) λ s. Kept c s.core
+branch-Kept none a next c h = tt
+branch-Kept (some true) a next c h = goto-Kept a c c (refl, h)
+branch-Kept (some false) a next c h = (refl, h)
+
+-- what holds of a `Sync` on an aligned word holds of it
+pub Every-aligned : (t : Bool) (c : Core) (f : Core → Option State) (Q : State → Type 0)
+    → IfSome (f c) Q
+    → IfSome (only_if t c >>= f) Q
+Every-aligned true c f Q h = h
+Every-aligned false c f Q h = tt
+
+kept : (i : Inst) (next : ℕ) (c : Core) → IsWellFormed c → IfSome (exec i next c) λ s. Kept c s.core
+unfolding exec
+kept (Inst.Op Coding.Plain o) next c h =
+    IfSome-bind (Kept c) (λ s. Kept c s.core) (exec_op o c) _
+      (perform-Kept (meaning o) c (sound o) h) λ d k. k
+kept (Inst.Op _ o) next c h =
+    IfSome-bind (Kept c) (λ s. Kept c s.core) (exec_op o c) _
+      (perform-Kept (meaning o) c (sound o) h) λ d k. k
+kept (Inst.Jmp r) next c h = goto-Kept (displace next (distance r)) c c (refl, h)
+kept (Inst.Jcc k r) next c h = branch-Kept (holds k c.flags) (displace next (distance r)) next c h
+kept (Inst.JmpTo r) next c h = goto-Kept (c.gpr r.n) c c (refl, h)
+kept (Inst.Call z) next c h =
+    IfSome-bind (Kept c) (λ s. Kept c s.core) (push c next) _ (push-Kept c next h)
+      (goto-Kept (displace next z) c)
+kept (Inst.CallTo r) next c h =
+    IfSome-bind (Kept c) (λ s. Kept c s.core) (push c next) _ (push-Kept c next h)
+      (goto-Kept (c.gpr r.n) c)
+kept Inst.Ret next c h =
+    IfSome-bind (λ r. (r.0 < 2 ^ 64) × Kept c r.1) (λ s. Kept c s.core) (pop c) _ (pop-Kept c h)
+      λ r k. goto-Kept r.0 c r.1 k.1
+kept (Inst.LeaRip r z) next c h = (refl, IsWellFormed-set_gpr c r.n _ h omega)
+kept Inst.Ud2 next c h = tt
+kept Inst.Vzeroupper next c h = (refl, h)
+kept Inst.Pause next c h = (refl, h)
+kept (Inst.Sync o w m r) next c h =
+    Every-aligned (eqb (address c.gpr m % bytes (width w)) 0) c _ (λ s. Kept c s.core)
+      (IfSome-bind (Kept c) (λ s. Kept c s.core) (perform (synced o (width w) m r) c) _
+        (perform-Kept (synced o (width w) m r) c (synced-sound o w m r) h) λ d k. k)
+kept (Inst.Push r) next c h =
+    IfSome-bind (Kept c) (λ s. Kept c s.core) (push c (c.gpr r.n)) _ (push-Kept c (c.gpr r.n) h)
+      λ d k. k
+kept (Inst.Pop r) next c h =
+    IfSome-bind (λ p. (p.0 < 2 ^ 64) × Kept c p.1) (λ s. Kept c s.core) (pop c) _ (pop-Kept c h)
+      λ p k. (k.1.0, IsWellFormed-set_gpr p.1 r.n p.0 k.1.1 k.0)
+
+pub exec-Kept : (i : Inst) (next : ℕ) (c : Core) (s : State)
+    → IsWellFormed c
+    → exec i next c ≡ some s
+    → Kept c s.core
+exec-Kept i next c s h = IfSome_found (λ t. Kept c t.core) (exec i next c) s (kept i next c h)

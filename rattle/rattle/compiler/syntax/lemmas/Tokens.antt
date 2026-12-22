@@ -1,0 +1,584 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A token lies within its text, and one that a view reads starts and ends in ASCII.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Text use Text
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.std_lemmas.specs.Comparisons use starts_with
+from Rattle.std_lemmas.specs.Lemmas.Text use IsBoundary_after_ascii, IsBoundary_of_is_char_start
+from Rattle.syntax.specs.AnttText use
+    antt_len, antt_step, close_antt, is_code, line_len, literal_len, matched_len
+from Rattle.syntax.specs.Input use Input, past
+from Rattle.syntax.specs.Internal.Cursor use IsEdge, open_comments
+from Rattle.syntax.specs.Internal.Entries use is_taken
+from Rattle.syntax.specs.Internal.Roles use
+    has_ascii_ends, has_its_quotes, is_literal, is_literal_text, is_word_text
+from Rattle.syntax.specs.Lemmas.Lists use
+    bytes_eq-true, prefix_len_le, slice_index-drop, slice_index_past
+from Rattle.syntax.specs.Lemmas.Scan use next_depth
+from Rattle.syntax.specs.Literals use digit_value, digits_end, is_digit_in
+from Rattle.syntax.specs.Lookahead use next_token, same_kind
+from Rattle.syntax.specs.Positions use starts_char
+from Rattle.syntax.specs.Tokens use
+    after_comment, after_letters, block_len, close_braces, close_brackets, closed_block_len,
+    closing_quote, closing_raw, closing_slash, decimal_end, find_prefix, find_word, first_token,
+    hash_count, is_closer, is_decimal, is_hash, is_opener, is_prefix, is_quote, is_wide,
+    is_word_byte, keywords, number_len, punctuation, punctuation_token, quoted, raw_string,
+    raw_up_to, starts_block, starts_prefixed, starts_raw, starts_raw_name, unit_len, wide_len,
+    word_end, word_token
+from Rattle.syntax.types use
+    And, AndAnd, ColonColon, Crate, End, Ensures, For, Ghost, Identifier, Lifetime, Lt, Number,
+    Quoted, Requires, SelfType, SelfValue, Shl, SlashStar, Super, Underscore, Unknown, Unsafe,
+    antt_text-Mode as Mode, token-TokenKind as TokenKind
+from RattleGenerated.Prelude use Result
+from RattleLanguage.Options use all as list_all, any, is_some
+from RattleLemmas.Lists use get_or_zero, prefix_length
+from RattleLemmas.Results use result_ok
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from RattleLists.Cases use by_test as by_start
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or-eq_default, length, length-drop, length-take, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none as None, some as Some
+from std.Path use refl, ◌≡◌
+
+pub slice_index-later : (text : Text) (start index : ℕ)
+    → get_or_zero (drop start text) index ≡ get_or_zero text (start + index)
+slice_index-later text zero index = grind_qf
+slice_index-later [] (suc start) index = grind_qf
+slice_index-later (_ ∷ rest) (suc start) index =
+    let same : suc start + index ≡ suc (start + index) = omega in
+    rw same (slice_index-later rest start index)
+
+pub slice_index-take : (text : Text) (len index : ℕ)
+    → index < len
+    → get_or_zero (take len text) index ≡ get_or_zero text index
+slice_index-take text zero index within = absurd omega
+slice_index-take [] (suc len) index within = refl
+slice_index-take (_ ∷ _) (suc len) zero within = refl
+slice_index-take (_ ∷ rest) (suc len) (suc index) within = slice_index-take rest len index omega
+
+pub slice_index-cons : (first : ℕ) (rest : Text) (index : ℕ)
+    → get_or_zero (first ∷ rest) index
+      ≡ (if index == 0 then first else get_or_zero rest (index - 1))
+slice_index-cons first rest zero = refl
+slice_index-cons first rest (suc index) = grind_qf
+
+prefix_facts : (test : ℕ → Bool) (text : Text)
+    → let len = prefix_length test text in
+      (0 < len → test (get_or_zero text (len - 1)) ≡ true)
+      × (0 < length text → test (get_or_zero text 0) ≡ true → 0 < len)
+prefix_facts test [] = grind_qf
+prefix_facts test (first ∷ rest) =
+    grind_qf
+      (prefix_facts test rest, slice_index-cons first rest (prefix_length test (first ∷ rest) - 1))
+
+-- Where a run of bytes that pass the test ends.
+abbrev pub IsRunEnd : (ℕ → Bool) → Text → (start end : ℕ) → Type 0
+IsRunEnd test text start end =
+    (start ≤ end)
+    × (start < end → (end ≤ length text) × (test (get_or_zero text (end - 1)) ≡ true))
+    × (start < length text → test (get_or_zero text start) ≡ true → start < end)
+
+run_end : (test : ℕ → Bool) (text : Text) (start : ℕ)
+    → IsRunEnd test text start (start + prefix_length test (drop start text))
+run_end test text start =
+    let rest = drop start text in
+    grind_qf (prefix_facts test rest, prefix_len_le test rest, length-drop start text,
+      slice_index-drop text start, slice_index-later text start (prefix_length test rest - 1))
+
+pub word_is_ascii : (it : ℕ) → is_word_byte it ≡ true → it < 128
+unfolding is_word_byte
+word_is_ascii it is_word = grind_qf
+
+no_word : is_word_byte 0 || is_word_byte 0x22 || is_word_byte 0x27 ≡ false
+unfolding is_word_byte
+no_word = refl
+
+pub word_end_facts : (text : Text) (start : ℕ)
+    → let end = word_end text start in
+      (start ≤ end)
+      × (start < end → (end ≤ length text) × (get_or_zero text (end - 1) < 128))
+      × (is_word_byte (get_or_zero text start) ≡ true → start < end)
+unfolding word_end
+word_end_facts text start = grind_qf (run_end is_word_byte text start,
+    word_is_ascii (get_or_zero text (word_end text start - 1)), slice_index_past text start,
+    no_word)
+
+pub digits_end_facts : (text : Text) (start radix : ℕ)
+    → radix ≤ 16
+    → let end = digits_end text start radix in
+      (start ≤ end) × (start < end → (end ≤ length text) × (get_or_zero text (end - 1) < 128))
+unfolding digits_end digit_value
+digits_end_facts text start radix small = grind_qf (run_end (is_digit_in radix) text start)
+
+pub decimal_end_facts : (text : Text) (start : ℕ)
+    → let end = decimal_end text start in
+      (start ≤ end) × (start < end → (end ≤ length text) × (get_or_zero text (end - 1) < 128))
+unfolding decimal_end
+decimal_end_facts text start = grind_qf (run_end is_decimal text start)
+
+pub number_ends : (text : Text)
+    → is_word_byte (get_or_zero text 0) ≡ true
+    → has_ascii_ends text (number_len text) ≡ true
+unfolding number_len
+number_ends text is_word =
+    let whole = decimal_end text 0 in
+    let fraction = decimal_end text (whole + 1) in
+    grind_qf (word_is_ascii (get_or_zero text 0), decimal_end_facts text 0,
+      decimal_end_facts text (whole + 1), slice_index_past text whole,
+      slice_index_past text (whole + 1), slice_index_past text (fraction + 1),
+      word_end_facts text whole, word_end_facts text (whole + 2), word_end_facts text fraction,
+      word_end_facts text (fraction + 2))
+
+-- A scan that starts at `index` ends at a byte up to `last`, or `past` beyond it.
+abbrev pub EndsAt : (last past index : ℕ) → Text → Option ℕ → Type 0
+EndsAt last past index text found =
+    is_some found ≡ true
+    → let end = get_or found 0 in
+      (index + past ≤ end)
+      × (end - past - index < length text)
+      × (get_or_zero text (end - past - index) ≤ last)
+
+ends_later : (last past index first : ℕ) (rest : Text) (found : Option ℕ)
+    → EndsAt last past (index + 1) rest found
+    → EndsAt last past index (first ∷ rest) found
+ends_later last past index first rest found ends =
+    grind_qf (slice_index-cons first rest (get_or found 0 - past - index))
+
+choose : {A : Type 0} (P : A → Type 0) (test : Bool) {x y : A}
+    → (test ≡ true → P x)
+    → P y
+    → P (if test then x else y)
+choose P true left right = left refl
+choose P false left right = right
+
+closing_quote_ends : (quote : ℕ) (is_escaped : Bool) (index : ℕ) (text : Text)
+    → EndsAt quote 0 index text (closing_quote quote is_escaped index text)
+unfolding closing_quote
+closing_quote_ends quote is_escaped index [] = grind_qf
+closing_quote_ends quote is_escaped index (first ∷ rest) =
+    choose (EndsAt quote 0 index (first ∷ rest)) (not is_escaped && first == quote)
+      (λ closes. grind_qf)
+      (ends_later quote 0 index first rest _
+        (closing_quote_ends quote (not is_escaped && first == b'\\') (index + 1) rest))
+
+pub close_braces_ends : (ignored depth index : ℕ) (text : Text)
+    → EndsAt b'}' 1 index text (result_ok (close_braces ignored depth index text))
+unfolding close_braces
+close_braces_ends ignored depth index [] = grind_qf
+close_braces_ends ignored depth index (first ∷ rest) =
+    let Ends = λ (found : Result ℕ ℕ). EndsAt b'}' 1 index (first ∷ rest) (result_ok found) in
+    let later : (skipped nesting : ℕ) → Ends (close_braces skipped nesting (index + 1) rest) =
+      λ skipped nesting.
+        ends_later b'}' 1 index first rest
+          (result_ok (close_braces skipped nesting (index + 1) rest))
+          (close_braces_ends skipped nesting (index + 1) rest) in
+    choose Ends (ltb 0 ignored) (λ _. later (ignored - 1) depth)
+      (choose Ends (first == b'{') (λ _. later 0 (depth + 1))
+        (choose Ends (first == b'}')
+          (λ closes. choose Ends (depth == 1) (λ _. grind_qf) (later 0 (depth - 1)))
+          (later (unit_len (first ∷ rest) - 1) depth)))
+
+close_antt_ends : (mode : Mode) (ignored depth index : ℕ) (text : Text)
+    → EndsAt b'}' 1 index text (close_antt mode ignored depth index text)
+unfolding close_antt
+close_antt_ends mode ignored depth index [] = grind_qf
+close_antt_ends mode (suc ignored) depth index (first ∷ rest) =
+    ends_later b'}' 1 index first rest (close_antt mode ignored depth (index + 1) rest)
+      (close_antt_ends mode ignored depth (index + 1) rest)
+close_antt_ends mode zero depth index (first ∷ rest) =
+    let literal = literal_len (first ∷ rest) 0 in
+    let next = antt_step mode first (get_or_zero rest 0) (get_or_zero rest 1) literal in
+    let nesting = next_depth mode depth first (get_or_zero rest 0) in
+    choose (EndsAt b'}' 1 index (first ∷ rest)) ((is_code mode && first == b'}') && depth == 1)
+      (λ closes. grind_qf)
+      (ends_later b'}' 1 index first rest (close_antt next.0 next.1 nesting (index + 1) rest)
+        (close_antt_ends next.0 next.1 nesting (index + 1) rest))
+
+pub close_brackets_ends : (ignored depth index : ℕ) (text : Text)
+    → EndsAt b'}' 1 index text (result_ok (close_brackets ignored depth index text))
+unfolding close_brackets is_closer
+close_brackets_ends ignored depth index [] = grind_qf
+close_brackets_ends ignored depth index (first ∷ rest) =
+    let Ends = λ (found : Result ℕ ℕ). EndsAt b'}' 1 index (first ∷ rest) (result_ok found) in
+    let later : (skipped deep : ℕ) → Ends (close_brackets skipped deep (index + 1) rest) =
+      λ skipped deep.
+        ends_later b'}' 1 index first rest
+          (result_ok (close_brackets skipped deep (index + 1) rest))
+          (close_brackets_ends skipped deep (index + 1) rest) in
+    choose Ends (ltb 0 ignored) (λ _. later (ignored - 1) depth)
+      (choose Ends (is_opener first) (λ _. later 0 (depth + 1))
+        (choose Ends (is_closer first)
+          (λ closes. choose Ends (depth == 1) (λ _. grind_qf) (later 0 (depth - 1)))
+          (later (unit_len (first ∷ rest) - 1) depth)))
+
+abbrev pub IsBracedLen : Text → Option ℕ → Type 0
+IsBracedLen text found =
+    is_some found ≡ true
+    → let len = get_or found 0 in
+      (2 ≤ len) × (len ≤ length text) × (get_or_zero text (len - 1) < 128)
+
+pub from_second :
+    (text : Text) (found : Option ℕ) → EndsAt 127 1 1 (drop 1 text) found → IsBracedLen text found
+from_second text found ends =
+    grind_qf (length-drop 1 text, slice_index-later text 1 (get_or found 0 - 1 - 1))
+
+pub matched_len_facts : (text : Text) → IsBracedLen text (matched_len text)
+matched_len_facts text =
+    grind_qf (from_second text (matched_len text), close_antt_ends Mode.Gap 0 1 1 (drop 1 text))
+
+pub antt_len_facts : (text : Text) → IsBracedLen text (antt_len text)
+unfolding antt_len
+antt_len_facts text = grind_qf (matched_len_facts text)
+
+after_comment_fits : (text : Text) → length (after_comment text) ≤ length text
+unfolding after_comment
+after_comment_fits [] = omega
+after_comment_fits (_ ∷ rest) = grind_qf (after_comment_fits rest)
+
+pub line_len-take :
+    (len : ℕ) (text : Text) → leb len (line_len (take len text)) ≡ leb len (line_len text)
+unfolding after_comment
+line_len-take zero text = grind_qf
+line_len-take (suc len) [] = refl
+line_len-take (suc len) (_ ∷ rest) =
+    grind_qf (line_len-take len rest, after_comment_fits rest, after_comment_fits (take len rest))
+
+pub quoted_facts : (text : Text)
+    → is_quote (get_or_zero text 0) ≡ true
+    → (has_ascii_ends text (quoted text).1 ≡ true)
+      × (is_literal (quoted text).0 ≡ true → 2 ≤ (quoted text).1)
+unfolding quoted same_kind
+quoted_facts text starts =
+    let found = closing_quote (get_or_zero text 0) false 1 (drop 1 text) in
+    grind_qf (closing_quote_ends (get_or_zero text 0) false 1 (drop 1 text), length-drop 1 text,
+      slice_index-later text 1 (get_or found 0 - 0 - 1), slice_index_past text 0,
+      word_end_facts text 1)
+
+closing_slash_ends : (previous depth index : ℕ) (text : Text)
+    → EndsAt b'/' 0 index text (closing_slash previous depth index text)
+unfolding closing_slash
+closing_slash_ends previous depth index [] = grind_qf
+closing_slash_ends previous depth index (first ∷ rest) =
+    let opens = previous == b'/' && first == b'*' in
+    let shuts = previous == b'*' && first == b'/' in
+    let new_depth = if opens then depth + 1 else if shuts then depth - 1 else depth in
+    choose (EndsAt b'/' 0 index (first ∷ rest)) ((previous == b'*' && first == b'/') && depth == 1)
+      (λ closes. grind_qf)
+      (ends_later b'/' 0 index first rest _
+        (closing_slash_ends (if opens || shuts then 0 else first) new_depth (index + 1) rest))
+
+pub block_ends :
+    (text : Text) → 0 < closed_block_len text → get_or_zero text (closed_block_len text - 1) < 128
+unfolding block_len
+block_ends text closed =
+    let found = closing_slash 0 1 2 (drop 2 text) in
+    grind_qf
+      (closing_slash_ends 0 1 2 (drop 2 text), slice_index-later text 2 (get_or found 0 - 0 - 2))
+
+closing_raw_ends : (hashes seen index : ℕ) (text : Text)
+    → EndsAt b'#' 0 index text (closing_raw hashes seen index text)
+unfolding closing_raw
+closing_raw_ends hashes seen index [] = grind_qf
+closing_raw_ends hashes seen index (first ∷ rest) =
+    let now = if first == 0x22 then 1 else if is_hash first && ltb 0 seen then seen + 1 else 0 in
+    choose (EndsAt b'#' 0 index (first ∷ rest)) (ltb hashes now) (λ closes. grind_qf)
+      (ends_later b'#' 0 index first rest _ (closing_raw_ends hashes now (index + 1) rest))
+
+abbrev pub has_raw_letters : Text → Bool
+has_raw_letters text =
+    get_or_zero text 0 == b'r' || is_prefix (get_or_zero text 0) && get_or_zero text 1 == b'r'
+
+by_raw_end : (P : TokenKind × ℕ → Type 0) (text : Text) (found : Option ℕ)
+    → (is_some found ≡ true → P (Quoted, get_or found 0 + 1))
+    → P (Unknown, length text)
+    → P (raw_up_to text found)
+by_raw_end P text (Some _) closed unclosed = closed refl
+by_raw_end P text None closed unclosed = unclosed
+
+pub by_raw : (P : TokenKind × ℕ → Type 0) (text : Text)
+    → ((len : ℕ)
+        → has_ascii_ends text len ≡ true
+        → has_its_quotes text len ≡ true
+        → P (Quoted, len))
+    → (has_raw_letters text ≡ true → P (Unknown, length text))
+    → starts_raw text ≡ true
+    → P (raw_string text)
+unfolding raw_string starts_raw
+by_raw P text closed unclosed starts =
+    let start = after_letters text + hash_count text + 1 in
+    let found = closing_raw (hash_count text) 0 start (drop start text) in
+    let ends = closing_raw_ends (hash_count text) 0 start (drop start text) in
+    by_raw_end P text found
+      (λ some.
+        closed (get_or found 0 + 1)
+          (grind_qf (ends some, length-drop start text,
+            slice_index-later text start (get_or found 0 - 0 - start)))
+          (grind_qf (ends some)))
+      (unclosed grind_qf)
+
+-- The kinds whose text a view reads.
+abbrev pub has_text : TokenKind → Bool
+has_text kind =
+    is_literal kind
+    || any (same_kind kind) [ Identifier, SelfValue, SelfType, Crate, Super, Unsafe, Lifetime,
+        Underscore, ColonColon, Ghost, Requires, Ensures, For ]
+
+starts_with_facts : (text prefix : Text)
+    → starts_with eqb text prefix ≡ true
+    → (length prefix ≤ length text)
+      × (0 < length prefix → get_or_zero text 0 ≡ get_or_zero prefix 0)
+      × (0 < length prefix
+          → get_or_zero text (length prefix - 1) ≡ get_or_zero prefix (length prefix - 1))
+starts_with_facts text [] starts = grind_qf
+starts_with_facts [] (_ ∷ _) starts = grind_qf
+starts_with_facts (one ∷ rest) (other ∷ others) starts = grind_qf (starts_with_facts rest others,
+    slice_index-cons one rest (length (other ∷ others) - 1),
+    slice_index-cons other others (length (other ∷ others) - 1))
+
+abbrev is_sign : Text × TokenKind → Bool
+is_sign entry = not (is_literal entry.1) && has_ascii_ends entry.0 (length entry.0)
+
+abbrev IsSign : Text → TokenKind × ℕ → Type 0
+IsSign text found =
+    (found.1 ≤ length text)
+    × (is_literal found.0 ≡ false)
+    × (has_text found.0 ≡ true → has_ascii_ends text found.1 ≡ true)
+    × (is_taken found.0 (get_or_zero text 0) ≡ true → has_ascii_ends text found.1 ≡ true)
+
+unknown_is_none : has_text Unknown || has_text End ≡ false
+unfolding same_kind
+unknown_is_none = refl
+
+unknown_is_sign : (text : Text) → 0 < length text → IsSign text (Unknown, 1)
+unfolding same_kind
+unknown_is_sign [] some = absurd omega
+unknown_is_sign (first ∷ _) some = (omega, refl, λ (never : false ≡ true). absurd (cc never),
+    λ (sign : first == b'$' || first == b'~' ≡ true). grind_qf)
+
+prefix_is_sign : (text spelling : Text) (kind : TokenKind)
+    → is_literal kind ≡ false
+    → has_ascii_ends spelling (length spelling) ≡ true
+    → starts_with eqb text spelling ≡ true
+    → IsSign text (kind, length spelling)
+prefix_is_sign text spelling kind plain ascii starts =
+    let ends : has_ascii_ends text (length spelling) ≡ true =
+      grind_qf only (ascii, starts_with_facts text spelling starts) in
+    (grind_qf only ends, plain, λ _. ends, λ _. ends)
+
+three_facts : (first middle last : Bool)
+    → (not first && middle) && last ≡ true
+    → (first ≡ false) × (middle ≡ true) × (last ≡ true)
+three_facts first middle last all = grind_qf
+
+find_prefix_facts : (table : List (Text × TokenKind)) (text : Text)
+    → list_all is_sign table ≡ true
+    → 0 < length text
+    → IsSign text (find_prefix table text)
+find_prefix_facts [] text signs nonempty = unknown_is_sign text nonempty
+find_prefix_facts ((spelling, kind) ∷ others) text signs nonempty =
+    let facts =
+      three_facts (is_literal kind) (has_ascii_ends spelling (length spelling))
+        (list_all is_sign others) signs in
+    choose (IsSign text) (starts_with eqb text spelling)
+      (prefix_is_sign text spelling kind facts.0 facts.1)
+      (find_prefix_facts others text facts.2 nonempty)
+
+punctuation_is_signs : list_all is_sign punctuation ≡ true
+unfolding same_kind
+punctuation_is_signs = refl
+
+punctuation_facts : (text : Text) → 0 < length text → IsSign text (punctuation_token text)
+unfolding punctuation_token
+punctuation_facts text = find_prefix_facts punctuation text punctuation_is_signs
+
+pub wide_facts :
+    (text : Text) → (wide_len text ≤ length text) × (128 ≤ get_or_zero text 0 → 0 < wide_len text)
+unfolding is_wide wide_len
+wide_facts text =
+    grind_qf (prefix_facts is_wide text, prefix_len_le is_wide text, slice_index_past text 0)
+
+abbrev is_plain_word : Text → TokenKind → Bool
+is_plain_word word kind =
+    not (is_literal kind && is_prefix (get_or_zero word 0) || same_kind kind Number)
+
+find_word_facts : (table : List (Text × TokenKind)) (word : Text)
+    → list_all (λ entry. is_plain_word entry.0 entry.1) table ≡ true
+    → is_literal Identifier ≡ false
+    → is_plain_word word (find_word table word) ≡ true
+find_word_facts [] word all plain = grind_qf
+find_word_facts ((spelling, kind) ∷ others) word all plain =
+    grind_qf (bytes_eq-true word spelling, find_word_facts others word)
+
+word_token_facts : (word : Text) → is_plain_word word (word_token word) ≡ true
+unfolding word_token same_kind
+word_token_facts word = find_word_facts keywords word refl refl
+
+abbrev pub IsToken : Text → TokenKind × ℕ → Type 0
+IsToken text found =
+    (found.1 ≤ length text)
+    × (has_text found.0 ≡ true → has_ascii_ends text found.1 ≡ true)
+    × (is_literal found.0 ≡ true → has_its_quotes text found.1 ≡ true)
+    × (is_taken found.0 (get_or_zero text 0) ≡ true → has_ascii_ends text found.1 ≡ true)
+
+pub plain_token : (text : Text) (found : TokenKind × ℕ)
+    → has_ascii_ends text found.1 ≡ true
+    → (is_literal found.0 ≡ true → has_its_quotes text found.1 ≡ true)
+    → IsToken text found
+plain_token text found ends quotes = (grind_qf, λ _. ends, quotes, λ _. ends)
+
+pub by_test : {A : Type 0} (P : A → Type 0) (test : Bool) {x y : A}
+    → (test ≡ true → P x)
+    → (test ≡ false → P y)
+    → P (if test then x else y)
+by_test P true left right = left refl
+by_test P false left right = right refl
+
+end_is_token : (text : Text) → length text == 0 ≡ true → IsToken text (End, 0)
+unfolding same_kind
+end_is_token [] empty = (omega, λ never. never, λ _. refl, λ never. never)
+end_is_token (_ ∷ _) empty = absurd grind_qf
+
+wide_is_token :
+    (text : Text) → ltb (get_or_zero text 0) 0x80 ≡ false → IsToken text (Unknown, wide_len text)
+unfolding same_kind
+wide_is_token text wide = grind_qf (wide_facts text)
+
+unclosed_is_token : (text : Text) → starts_block text ≡ true → IsToken text (SlashStar, length text)
+unfolding same_kind
+unclosed_is_token text starts = grind_qf
+
+raw_is_token : (text : Text) → starts_raw text ≡ true → IsToken text (raw_string text)
+unfolding same_kind
+raw_is_token text =
+    by_raw (IsToken text) text (λ len ends quotes. plain_token text (Quoted, len) ends λ _. quotes)
+      λ letters. grind_qf
+
+pub raw_name_facts : (text : Text)
+    → starts_raw_name text ≡ true
+    → (2 < word_end text 2) × (has_ascii_ends text (word_end text 2) ≡ true)
+unfolding starts_raw_name
+raw_name_facts text starts = grind_qf (word_end_facts text 2)
+
+raw_name_is_token :
+    (text : Text) → starts_raw_name text ≡ true → IsToken text (Identifier, word_end text 2)
+unfolding same_kind
+raw_name_is_token text starts =
+    plain_token text (Identifier, word_end text 2) (raw_name_facts text starts).1
+      λ never. absurd grind_qf
+
+pub first_token_facts : (text : Text) → IsToken text (first_token text)
+unfolding first_token
+first_token_facts text =
+    let first = get_or_zero text 0 in
+    let rest = drop 1 text in
+    let end = word_end text 0 in
+    by_test (IsToken text) (length text == 0) (end_is_token text) λ nonempty.
+      by_test (IsToken text) (not (is_word_byte first))
+        (λ _.
+          by_test (IsToken text) (is_quote first)
+            (λ starts.
+              plain_token text (quoted text) (quoted_facts text starts).0
+                (grind_qf (quoted_facts text starts)))
+            λ _. by_test (IsToken text) (starts_block text) (unclosed_is_token text) λ _.
+              by_test (IsToken text) (ltb first 0x80) (λ _. grind_qf (punctuation_facts text))
+                (wide_is_token text))
+        λ is_word.
+          by_test (IsToken text) (is_ascii_digit first)
+            (λ is_digit.
+              plain_token text (Number, number_len text) (number_ends text grind_qf) λ _. grind_qf)
+            λ _. by_test (IsToken text) (starts_raw text) (raw_is_token text) λ _.
+              by_test (IsToken text) (starts_prefixed text)
+                (λ starts.
+                  plain_token text ((quoted rest).0, 1 + (quoted rest).1)
+                    (grind_qf (quoted_facts rest, length-drop 1 text, slice_index-drop text 1,
+                      slice_index-later text 1 ((quoted rest).1 - 1)))
+                    (grind_qf (quoted_facts rest, slice_index-drop text 1)))
+                λ _. by_test (IsToken text) (starts_raw_name text) (raw_name_is_token text) λ _.
+                  plain_token text (word_token (take end text), end)
+                    (grind_qf (word_is_ascii first, word_end_facts text 0))
+                    (grind_qf (no_word, word_end_facts text 0, word_token_facts (take end text),
+                      slice_index-take text end 0))
+
+quoted_is_no_number : (text : Text) → same_kind (quoted text).0 Number ≡ false
+unfolding quoted same_kind
+quoted_is_no_number text = grind_qf
+
+unclosed_is_no_number : same_kind SlashStar Number ≡ false
+unfolding same_kind
+unclosed_is_no_number = refl
+
+name_is_no_number : same_kind Identifier Number ≡ false
+unfolding same_kind
+name_is_no_number = refl
+
+raw_is_no_number :
+    (text : Text) → starts_raw text ≡ true → same_kind (raw_string text).0 Number ≡ false
+unfolding same_kind
+raw_is_no_number text =
+    by_raw (λ found. same_kind found.0 Number ≡ false) text (λ _ _ _. refl) λ _. refl
+
+pub number_is_digit : (text : Text)
+    → same_kind (first_token text).0 Number ≡ true
+    → is_ascii_digit (get_or_zero text 0) ≡ true
+unfolding first_token
+number_is_digit text is_number = grind_qf (unknown_is_none, quoted_is_no_number text,
+    unclosed_is_no_number, raw_is_no_number text, quoted_is_no_number (drop 1 text),
+    name_is_no_number, word_token_facts (take (word_end text 0) text), punctuation_facts text)
+
+pub digit_starts_a_word : (text : Text)
+    → is_ascii_digit (get_or_zero text 0) ≡ true
+    → has_ascii_ends text (word_end text 0) && has_its_quotes text (word_end text 0) ≡ true
+unfolding is_word_byte
+digit_starts_a_word text is_digit = grind_qf (word_end_facts text 0)
+
+pub cut_token : (text : Text) (len : ℕ)
+    → has_ascii_ends text len ≡ true
+    → (length (take len text) ≡ len)
+      × (is_word_text (take len text) ≡ true)
+      × (has_its_quotes text len ≡ true → is_literal_text (take len text) ≡ true)
+unfolding is_word_text is_literal_text
+cut_token text len ends = grind_qf (length-take len text, slice_index-take text len 0,
+    slice_index-take text len 1, slice_index-take text len (len - 1))
+
+pub edge_is_boundary :
+    (text : Text) (index : ℕ) → IsUtf8 text → IsEdge text index → IsBoundary text index
+edge_is_boundary text index utf8 edge =
+    by_start (starts_char (get_or_zero text index)) (IsBoundary_of_is_char_start text index edge.0)
+      λ inner. (edge.0,
+        λ byte positive found.
+          let past = get_or-eq_default text 0 {n = index} in
+          let next : index - 1 + 1 ≡ index = omega in
+          let after =
+            IsBoundary_after_ascii text (index - 1) utf8 (omega edge.0)
+              (grind_qf only (edge, inner, past, positive)) in
+          (rw next at after.1) byte positive found)
+
+pub word_edges : (text : Text) (start len : ℕ)
+    → start + len ≤ length text
+    → is_word_text (take len (drop start text)) ≡ true
+    → IsEdge text start × IsEdge text (start + len)
+unfolding is_word_text
+word_edges text start len within is_word =
+    let rest = drop start text in
+    grind_qf (length-take len rest, length-drop start text, slice_index-take rest len 0,
+      slice_index-take rest len (len - 1), slice_index-drop text start,
+      slice_index-later text start (len - 1))
+
+pub nothing_is_no_word : is_word_text [] ≡ false
+unfolding is_word_text
+nothing_is_no_word = refl
+
+pub one_comment_more : (mode : Mode) (first later last literal : ℕ)
+    → open_comments (antt_step mode first later last literal).0 ≤ open_comments mode + 1
+unfolding antt_step
+one_comment_more mode first later last literal = grind_qf
+
+pub end_is_no_sign : any (same_kind End) [ And, AndAnd, Lt, Shl ] ≡ false
+unfolding same_kind
+end_is_no_sign = refl

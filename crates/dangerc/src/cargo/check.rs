@@ -1,0 +1,345 @@
+//! Prepare a Cargo module once. Expectations differ only in the features
+//! passed to Rattle. Every run still has a new process and scratch directory.
+use super::{
+    host, model_modules, models, prepare, scripts, units, Backend, Graph, Request, Target,
+    END_OF_TEXT, LIBRARY_SCRIPT,
+};
+use crate::{backend, Explorer, Invocation};
+use std::{path::Path, time::Instant};
+
+const CHECK_SCRIPT: &str = include_str!("../../../../scripts/cargo-check.sh");
+
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
+}
+
+/// Default check asks whether the unmodified program passes, even when
+/// the author expects a counterexample. Only `test` compares expectations.
+pub(crate) fn check(
+    request: &Invocation,
+    manifest: &Path,
+) -> Result<std::process::ExitCode, String> {
+    let modules = model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
+    if modules.is_empty() {
+        if request.prove
+            || request.module.is_some()
+            || request.model.is_some()
+            || request.spec.is_some()
+            || !request.variants.is_empty()
+        {
+            return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", manifest.display()));
+        }
+        if request.explorer != Some(Explorer::Mir) {
+            return Err("No .dg models found under src/. Use `danger check` to type-check Rust, `danger demo` to try a model or `danger check --explorer mir` for a supported Rust binary on Linux.".into());
+        }
+        if request.lib {
+            return Err(
+                "the MIR explorer needs an entry point. Select an executable with --bin NAME."
+                    .into(),
+            );
+        }
+        let output = prepare_check(request, manifest, None, !request.json)?.run(&[], None, None)?;
+        return Ok(crate::cli::report::check(request, "mir", output));
+    }
+
+    let modules = models::select(request, modules)?;
+    // Parse the selected modules once. A single malformed input must fail
+    // the proof request before any explorer can report a passing model.
+    let mut loaded = std::collections::BTreeMap::new();
+    if request.prove {
+        for (name, path) in &modules {
+            let label = models::label(name);
+            if loaded.insert(label, crate::Source::load(path)?).is_some() {
+                return Err(format!("ambiguous --prove module `{label}`"));
+            }
+        }
+    }
+    let proof = crate::formal::Proof::check(request, loaded.iter().map(|(&name, source)| (name, source)))?;
+    let mut load = |name: &str, path: &Path| match loaded.remove(models::label(name)) {
+        Some(source) => Ok(source),
+        None => crate::Source::load(path),
+    };
+    let explorer = models::explorer(request);
+    let local = explorer == Explorer::Prototype;
+    if let [(name, path)] = modules.as_slice() {
+        let mut selected = request.clone();
+        selected.module = Some(models::label(name).into());
+        selected.explorer = Some(explorer);
+        if local {
+            let source = load(name, path)?;
+            if let Some(reason) = models::reason(&source.program) {
+                return Err(models::need_mir(name, &reason));
+            }
+            return crate::drive_loaded_model(&selected, path, source, proof.as_ref());
+        }
+        if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {
+            load(name, path)?.validate_case(
+                &request.variants,
+                request.model.as_deref(),
+                request.spec.as_deref(),
+            )?;
+        }
+        let output = prepare_check(&selected, manifest, Some(name), !request.json)?.run(
+            &request.variants,
+            request.model.as_deref(),
+            request.spec.as_deref(),
+        )?;
+        return Ok(crate::cli::report::checked_model(&selected, "mir", output, proof.as_ref()));
+    }
+
+    if !local {
+        // Without a toolchain there is no value in repeating this setup
+        // error once for every module in the package.
+        backend::BuildHost::choose()?;
+    }
+    let engine = if local { "local" } else { "mir" };
+    let report = crate::cli::report::Report::start(request, engine);
+    report.begin_defaults(modules.len());
+    if !local {
+        return Ok(report.defaults(&modules, proof.as_ref(), |name, _| {
+            prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
+        }));
+    }
+
+    let mut batch = super::checkers::Batch::new(manifest)?;
+    let mut plans = std::collections::HashMap::new();
+    for (name, path) in &modules {
+        // A bad model must not suppress results for independent modules.
+        let plan = (|| {
+            let mut source = load(name, path)?;
+            source.show_timings = request.verbose;
+            if let Some(reason) = models::reason(&source.program) {
+                return Err(models::need_mir(name, &reason));
+            }
+            let id = batch.add(&source, None, &[])?;
+            Ok((source, id))
+        })();
+        plans.insert(name.as_str(), plan);
+    }
+    batch.build(request)?;
+    Ok(report.defaults(&modules, proof.as_ref(), |name, _| {
+        let (source, id) = plans[name].as_ref().map_err(Clone::clone)?;
+        let (binary, _) = batch.binary(id, source)?;
+        crate::suite::local_check(binary, source, request, request.fine, None, false)
+    }))
+}
+
+pub(crate) struct CheckProgram {
+    host: backend::BuildHost,
+    program: String,
+    setup: String,
+    execute: String,
+    stream: bool,
+}
+
+/// Keep the project lock only while populating the archive. Once packed,
+/// concurrent agents are free to prepare another check or build here.
+pub(crate) fn prepare_check(
+    request: &Invocation,
+    manifest: &Path,
+    module: Option<&str>,
+    stream: bool,
+) -> Result<CheckProgram, String> {
+    let started = Instant::now();
+    let rust = module.is_none();
+    let chosen_module = module.unwrap_or_default();
+    let host = backend::BuildHost::choose().map_err(|message| {
+        if let Some(mod_name) = module {
+            let pkg_dir = manifest.parent().unwrap_or(Path::new("."));
+            let needs_mir = super::model_modules(pkg_dir)
+                .ok()
+                .and_then(|mods| mods.into_iter().find(|(n, _)| n == mod_name))
+                .and_then(|(_, path)| crate::Source::load(&path).ok())
+                .and_then(|src| src.program.requires_mir_explorer());
+            if let Some(fn_name) = needs_mir {
+                let label = if mod_name.is_empty() { "this crate's .dg root" } else { mod_name };
+                format!(
+                    "{message}\n  {label} uses Danger operations inside Rust function `{fn_name}`, so it requires the MIR explorer (a Linux Rattle toolchain). Use --cargo for Rust alone."
+                )
+            } else {
+                format!(
+                    "{message}\n  For self-contained .dg modules add --explorer local. Use --cargo for Rust alone."
+                )
+            }
+        } else {
+            message
+        }
+    })?;
+    let (work, _lock) = crate::home::project_cache(manifest)?;
+    let platform = super::metadata::TargetPlatform::X86_64_LINUX;
+    let graph = Graph::load(manifest, &work, &request.selection, platform)?;
+    let root_pkg = graph.package(&graph.root)?;
+    // Pick which target owns the module: explicit --lib/--bin, or prefer the target whose root
+    // mentions the top-level module segment, falling back to lib if present else the sole bin.
+    let top_segment = chosen_module.split("::").next().unwrap_or("");
+    let target_mentions = |target: &Target| -> bool {
+        if top_segment.is_empty() {
+            return target.root.extension().is_some_and(|e| e == "dg");
+        }
+        std::fs::read_to_string(&target.root)
+            .ok()
+            .is_some_and(|text| {
+                text.contains(&format!("mod {top_segment};"))
+                    || text.contains(&format!("mod {top_segment} "))
+            })
+    };
+    let (use_lib, use_bin) = if rust {
+        (false, request.bin.clone())
+    } else if request.lib {
+        (true, None)
+    } else if let Some(bin) = &request.bin {
+        (false, Some(bin.clone()))
+    } else if root_pkg.lib.as_ref().is_some_and(target_mentions) {
+        (true, None)
+    } else if let Some(bin) = root_pkg.bins.iter().find(|b| target_mentions(b)) {
+        (false, Some(bin.name.clone()))
+    } else if root_pkg.lib.is_some() {
+        (true, None)
+    } else if root_pkg.bins.len() == 1 {
+        (false, Some(root_pkg.bins[0].name.clone()))
+    } else {
+        return Err(format!(
+            "{} has multiple targets; pass --lib or --bin NAME to select where `{chosen_module}` lives",
+            root_pkg.name
+        ));
+    };
+
+    let dummy_build = Request {
+        manifest: manifest.to_owned(),
+        bin: use_bin.clone(),
+        lib: use_lib,
+        backend: Backend::Llvm,
+        target: backend::Target::X86_64,
+        release: false,
+        verdict: false,
+        trust_deps: false,
+        target_cpu: None,
+        output: None,
+        selection: request.selection.clone(),
+    };
+    let (units, macros) = units(&graph, &dummy_build)?;
+    let bin_name = if use_lib {
+        None
+    } else {
+        units.last().map(|unit| unit.target.name.clone())
+    };
+    let outputs = scripts::run(
+        &graph,
+        &work,
+        &request.selection,
+        bin_name.as_deref(),
+        false,
+        !rust,
+    )?;
+    let crates = host::build(&graph, &outputs, &work, &macros)?;
+    let prepared = prepare(&graph, false, &work, &units, &outputs, &crates, module)?;
+    if stream || request.verbose {
+        let label = if chosen_module.is_empty() {
+            root_pkg.name.as_str()
+        } else {
+            chosen_module
+        };
+        eprintln!(
+            "danger: checking `{label}` ({} crates prepared in {:.1} s)",
+            units.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    from_prepared(request, host, prepared, rust, stream)
+}
+
+pub(super) fn from_prepared(
+    request: &Invocation,
+    host: backend::BuildHost,
+    prepared: super::Prepared,
+    rust: bool,
+    stream: bool,
+) -> Result<CheckProgram, String> {
+    let rust_flag = if rust { " --rust" } else { "" };
+    let fine_flag = if request.fine { " --fine" } else { "" };
+    let extra_args: String = request
+        .passthrough
+        .iter()
+        .map(|a| format!(" {}", shell_quote(a)))
+        .collect();
+    let program = &prepared.program;
+    let setup = format!(
+        "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-check-{program}.XXXXXX\")\n\
+         trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+         base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
+         tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
+         cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
+         cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n",
+        super::archive(&prepared)?
+    );
+    let execute =
+        format!("bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n");
+    Ok(CheckProgram {
+        host: host.with_packages(
+            &format!("cargo-check-{program}"),
+            prepared.transformed.then_some(prepared.dir),
+            prepared.origins,
+        ),
+        program: prepared.program,
+        setup,
+        execute,
+        stream,
+    })
+}
+
+impl CheckProgram {
+    pub(crate) fn run_cases(
+        mut self,
+        cases: &[crate::cli::report::Case],
+    ) -> Result<backend::CheckResults, String> {
+        // The archive is immutable. Always start from the original feature
+        // list, including after a failed compile or an expected violation.
+        self.setup
+            .push_str("cp \"$dir/options.txt\" \"$dir/base-options\"\n");
+        let body = format!(
+            r#"cp "$dir/base-options" "$dir/options.txt"
+for word in "$@"; do printf '%s\n' "$word" >> "$dir/options.txt"; done
+{}"#,
+            self.execute
+        );
+        self.host
+            .check_cases(self.setup, &body, &self.program, cases)
+    }
+
+    pub(crate) fn run(
+        &self,
+        variants: &[String],
+        model: Option<&str>,
+        spec: Option<&str>,
+    ) -> Result<backend::ExploreOutput, String> {
+        let mut script = self.setup.clone();
+        // Names come from the parsed model. Quote the complete word and
+        // keep the one-option-per-line protocol used by cargo-check.sh.
+        let spec = spec.map(|s| format!("danger_spec_{s}"));
+        for name in variants
+            .iter()
+            .map(String::as_str)
+            .chain(model)
+            .chain(spec.as_deref())
+        {
+            if name.contains(['\n', '\r']) {
+                return Err("a model feature contains a line break".into());
+            }
+            let word = shell_quote(&format!("{}/{name}", self.program));
+            script.push_str(&format!(
+                "printf '%s\\n' --feature {word} >> \"$dir/options.txt\"\n"
+            ));
+        }
+        script.push_str(&self.execute);
+        let output = self.host.run(
+            script,
+            if self.stream {
+                backend::Capture::Stdout
+            } else {
+                backend::Capture::Both
+            },
+        )?;
+        Ok(output.into())
+    }
+}

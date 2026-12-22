@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writes compose, and so do the bytes that they put.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.sparse_file.specs.Internal.Sparse use Puts
+from Rattle.sparse_file.specs.Writing use
+    IsAnyWriteAt, MayWrite, Writes, nothing, put, was_interrupted, wrote
+from Rattle.std.specs.Lemmas.Fs use may_again, may_now
+from Rattle.std.specs.System.Fs.Clauses use Ghost, MayDo, OpenFile
+from Rattle.std.specs.System.Fs.Control use Did, IsWriteAt
+from Rattle.std.specs.System.Io use decode
+from RattleDenotation.Platform use Exchange
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLinuxSignatures.Signatures use named
+from RattleSpecs.SystemCalls use IsAnswer
+from native.List use
+    drop, drop-drop, drop_left, get_or, length, lengths, replicate, take, take-add, take_left
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub Writes-then : {one two : OpenFile} {old middle : List ℕ} {three : OpenFile} {new : List ℕ}
+    → Writes one old two middle
+    → Writes two middle three new
+    → Writes one old three new
+Writes-then first nothing = first
+Writes-then first (wrote before now held bytes offset count so_far did) =
+    wrote before now held bytes offset count (Writes-then first so_far) did
+Writes-then first (was_interrupted before now held bytes offset so_far did) =
+    was_interrupted before now held bytes offset (Writes-then first so_far) did
+
+pub put_after : (front bytes rest : List ℕ)
+    → put (length front) bytes (front ++ rest) ≡ (front ++ bytes) ++ drop (length bytes) rest
+put_after front [] rest = ap (λ it. it ++ rest) (sym (append-nil front))
+put_after front (first ∷ others) rest =
+    let bytes = first ∷ others in
+    let zeros = replicate (length front - length (front ++ rest)) 0 in
+    let start =
+      ap (take (length front)) (append_assoc front rest zeros) ∙ take_left front (rest ++ zeros) in
+    let left =
+      sym (drop-drop (length bytes) (length front) (front ++ rest))
+      ∙ ap (drop (length bytes)) (drop_left front rest) in
+    (λ i. start i ++ (bytes ++ left i)) ∙ sym (append_assoc front bytes _)
+
+pub put-append : (offset : ℕ) (front back held : List ℕ)
+    → put (offset + length front) back (put offset front held) ≡ put offset (front ++ back) held
+put-append offset [] back held =
+    let same : offset + 0 ≡ offset = omega in ap (λ it. put it back held) same
+put-append offset (first ∷ others) back held =
+    let front = first ∷ others in
+    let start = take offset (held ++ replicate (offset - length held) 0) in
+    let rest = drop (offset + length front) held in
+    let reaches : offset + length front ≡ length (start ++ front) = omega lengths in
+    let sum : offset + length front + length back ≡ offset + length (front ++ back) =
+      omega lengths in
+    let left = drop-drop (length back) (offset + length front) held ∙ ap (λ it. drop it held) sum in
+    (λ i. put (reaches i) back (sym (append_assoc start front rest) i))
+    ∙ put_after (start ++ front) back rest
+    ∙ (λ i. append_assoc start front back i ++ left i)
+    ∙ append_assoc start (front ++ back) _
+
+mod _ {κ} (ghost : Ghost {κ}) (file : OpenFile) (may : MayWrite ghost file) where
+  pub may_write_now : (bytes : List ℕ) (offset : ℕ)
+      → MayDo ghost file.session (IsWriteAt file.descriptor bytes offset)
+  may_write_now bytes offset =
+      may_now ghost file.session (IsAnyWriteAt file.descriptor) may λ _ is. (bytes, offset, is)
+
+  pub may_write_again : {now : OpenFile} {bytes : List ℕ} {offset : ℕ} {Gives : Exchange → Type 0}
+      → Did file now (IsWriteAt file.descriptor bytes offset) Gives
+      → MayWrite ghost now
+  may_write_again {bytes = bytes} {offset = offset} did = subst (MayWrite ghost) did.made.is (
+      may_again ghost file.session (IsAnyWriteAt file.descriptor) may did.call
+        (bytes, offset, did.is))
+
+pub puts_nothing :
+    (file : OpenFile) (offset : ℕ) (bytes : List ℕ) → Puts file offset (take 0 bytes) file
+puts_nothing _ _ _ _ = nothing
+
+is_count :
+    (answer : ℤ) (count : ℕ) → Ok count ≡ decode {A = Result ℕ ℕ} Ok Err answer → answer ≡ pos count
+is_count (pos _) _ is = grind only is
+is_count (negsuc _) _ is = absurd (cc only is)
+
+is_interruption : (answer : ℤ) → Err 4 ≡ decode {A = Result ℕ ℕ} Ok Err answer → answer ≡ negsuc 3
+is_interruption (pos _) is = absurd (cc only is)
+is_interruption (negsuc _) is = grind only is
+
+at_most : {descriptor offset count : ℕ} {bytes : List ℕ} (call : Exchange)
+    → IsWriteAt descriptor bytes offset call
+    → call.result ≡ pos count
+    → count ≤ length bytes
+at_most {count = count} call (asked, answers) is =
+    subst (λ it. count ≤ length (get_or it.sent 0 [])) asked
+      (subst (IsAnswer (named "pwrite64") call) is answers).0
+
+giving :
+    {old new : OpenFile} {Is Gives : Exchange → Type 0} {answer : ℤ} (did : Did old new Is Gives)
+    → did.call.result ≡ answer
+    → Did old new Is λ call. call.result ≡ answer
+giving did is = record { call = did.call; is = did.is; made = did.made; gives = is }
+
+-- One more call, of what is left after `done` bytes.
+mod _ {first before now : OpenFile} {bytes : List ℕ} {offset done : ℕ} {result : Result ℕ ℕ}
+    (within : done ≤ length bytes) (so_far : Puts first offset (take done bytes) before)
+    (did : Did before now
+      (IsWriteAt before.descriptor (drop done bytes) (offset + done))
+      λ call. result ≡ decode Ok Err call.result) where
+  pub puts_more : (count : ℕ)
+      → result ≡ Ok count
+      → (done + count ≤ length bytes) × Puts first offset (take (done + count) bytes) now
+  puts_more count is_ok =
+      let is = is_count did.call.result count (sym is_ok ∙ did.gives) in
+      let fits = at_most did.call did.is is in
+      let front = take done bytes in
+      let back = take count (drop done bytes) in
+      let reaches : offset + done ≡ offset + length front = omega lengths in
+      (omega lengths,
+        λ held.
+          subst (Writes first held now)
+            (ap (λ it. put it back (put offset front held)) reaches
+              ∙ put-append offset front back held
+              ∙ ap (λ it. put offset it held) (sym (take-add done count bytes)))
+            (wrote before now _ (drop done bytes) (offset + done) count (so_far held)
+              (giving did is)))
+
+  pub puts_no_more : result ≡ Err 4 → Puts first offset (take done bytes) now
+  puts_no_more is_error held =
+      was_interrupted before now _ (drop done bytes) (offset + done) (so_far held)
+        (giving did (is_interruption did.call.result (sym is_error ∙ did.gives)))

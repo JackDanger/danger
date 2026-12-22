@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The registers of a thread that runs 64-bit user code.
+
+from X86.Base.Bits use Bits
+from X86.Base.Size use Size32Up
+use X86.Base.Table
+from X86.Init use false, true, ◌#◌, ◌≡◌
+from X86.Machine.Prog use Prog
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+from X86.State.Control use Flags
+from X86.State.Mode use
+    Mode, Regs-inUserMode, Regs-mode, Regs-shadowActive, Regs-tracking, Regs-trapPending
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatExceptions
+from X86.State.Regs use Gpr, InterruptShadow, Regs, Seg, eqGpr
+from X86.State.Translation use Access, AccessKind, Privilege
+from X86.Syntax.Operand use Encoding
+
+-- ## What compiled code changes
+
+abbrev pub with_gpr : Regs → Gpr → Bits 64 → Regs
+with_gpr regs register value = record regs { user.gpr = Table.set regs.gpr register value }
+
+abbrev pub with_rip : Regs → Bits 64 → Regs
+with_rip regs address = record regs { user.rip = address }
+
+abbrev pub with_flags : Regs → Flags → Regs
+with_flags regs flags = record regs { user.flags = flags }
+
+abbrev pub with_raised : Regs → FloatExceptions → Regs
+with_raised regs raised = record regs { user.mxcsr.raised = raised }
+
+-- ## What it leaves alone
+
+-- Two states have the same `fixed_part` if they differ only where compiled code writes.
+unfoldable pub fixed_part : Regs → Regs
+fixed_part regs = record regs {
+  user.gpr = Table.const (0 # 64);
+  user.rip = 0 # 64;
+  user.flags = record regs.flags {
+    cf = false;
+    pf = false;
+    af = false;
+    zf = false;
+    sf = false;
+    of = false;
+  };
+  user.systemFlags.rf = false;
+  user.vec = Table.const (0 # 512);
+  user.mask = Table.const (0 # 64);
+  user.mxcsr.raised = Table.const false;
+}
+
+-- The settings with which Linux starts a program.
+pub record IsUserState (regs : Regs) : Type 0 where
+  pub is_long_mode : Regs-mode regs ≡ Mode.long64
+  pub in_user_mode : Regs-inUserMode regs ≡ true
+  pub copies_forward : regs.flags.df ≡ false
+  -- Nothing makes an instruction trap.
+  pub no_single_step : regs.systemFlags.tf ≡ false
+  pub no_alignment_check : regs.systemFlags.ac ≡ false
+  pub no_breakpoints : regs.debug.dr7.enables ≡ 0 # 8
+  pub no_pending_trap : Regs-trapPending regs ≡ false
+  pub no_interrupt_shadow : regs.interruptShadow ≡ InterruptShadow.none
+  -- These extensions are off.
+  pub no_pointer_masking : regs.efer.uaie ≡ false
+  pub no_virtual_interrupts : regs.cr4.pvi ≡ false
+  pub no_shadow_stack : Regs-shadowActive regs ≡ false
+  pub no_branch_tracking : Regs-tracking regs ≡ false
+  -- SSE works, rounds to nearest, and masks its exceptions.
+  pub has_sse : regs.cr4.osfxsr ≡ true
+  pub no_emulation : regs.cr0.em ≡ false
+  pub no_task_switch : regs.cr0.ts ≡ false
+  pub has_default_floats : record regs.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
+
+pub record HasAvx (regs : Regs) : Type 0 where
+  pub xsave : regs.cr4.osxsave ≡ true
+  pub sse : regs.xcr0.sse ≡ true
+  pub avx : regs.xcr0.avx ≡ true
+
+pub record HasWideRegisters (regs : Regs) : Type 0 where
+  pub masks : regs.xcr0.opmask ≡ true
+  pub upper_halves : regs.xcr0.zmmHi256 ≡ true
+  pub last_sixteen : regs.xcr0.hi16Zmm ≡ true
+
+-- Linux has turned on the registers that the encoding uses.
+abbrev pub IsEnabled : Regs → Encoding → Type 0
+IsEnabled _ Encoding.legacy = Unit
+IsEnabled regs Encoding.vex = HasAvx regs
+IsEnabled regs Encoding.evex = HasAvx regs × HasWideRegisters regs
+
+-- ## Addressing
+
+-- In 64-bit mode these segments start at zero.
+pub data IsFlat : Seg → Type 0 where
+  cs : IsFlat Seg.cs
+  ds : IsFlat Seg.ds
+  es : IsFlat Seg.es
+  ss : IsFlat Seg.ss
+
+abbrev pub user_access : AccessKind → Access
+user_access kind = record { kind = kind; privilege = Privilege.user; width = Size32Up.b64 }
+
+-- The action returns at once, with no request and no change. In a user state, most of the model's
+-- checks are like this.
+pub record Yields {A : Type 0} (context : Sem.Env) (regs : Regs) (action : Sem A) (result : A)
+    : Type 0 where
+  pub out : action context regs ≡ Prog.ret (result, regs)

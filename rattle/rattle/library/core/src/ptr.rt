@@ -1,0 +1,1232 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Raw pointers. A pointer owns nothing, so each contract says which memory it takes and gives back.
+
+mod accesses;
+mod addresses;
+mod bytes;
+mod casts;
+mod functions;
+mod non_null;
+mod references;
+mod unaligned;
+mod volatile;
+
+pub use accesses::replace;
+pub use addresses::{dangling, dangling_mut, without_provenance, without_provenance_mut};
+pub use casts::from_mut;
+pub use casts::from_ref;
+pub use functions::{FnPtr, fn_addr, fn_addr_eq};
+pub(crate) use casts::moved_to;
+pub use bytes::{swap_nonoverlapping, write_bytes};
+pub use unaligned::{read_unaligned, swap, write_unaligned};
+pub use volatile::{read_volatile, write_volatile};
+pub use crate::{address_of as addr_of, address_of_mut as addr_of_mut};
+
+use crate::hash::{Hash, Hasher};
+use crate::intrinsics;
+
+#[inline]
+pub const fn null<T>() -> *const T
+    ensures { result.address ≡ 0 }
+{
+    0 as *const T
+}
+
+#[inline]
+pub const fn null_mut<T>() -> *mut T
+    ensures { result.address ≡ 0 }
+{
+    0 as *mut T
+}
+
+/// Whether the two have one address.
+#[inline]
+pub fn eq<T>(one: *const T, other: *const T) -> bool
+    ensures { result ≡ true ↔ (one.address ≡ other.address) }
+{
+    one.addr() == other.addr()
+}
+
+/// The same, for pointers to two types.
+#[inline]
+pub fn addr_eq<T, U>(one: *const T, other: *const U) -> bool
+    ensures { result ≡ true ↔ (one.address ≡ other.address) }
+{
+    one.addr() == other.addr()
+}
+
+/// Hashes the address.
+#[inline]
+pub fn hash<T, H: Hasher>(pointer: *const T, state: &mut H) {
+    Hash::hash(&pointer, state);
+}
+
+impl<T> *const T {
+    #[inline]
+    pub fn addr(self) -> usize
+        ensures { result ≡ self.address }
+    {
+        intrinsics::addr(self)
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *const U
+        ensures { result ≡ self }
+    {
+        self as *const U
+    }
+}
+
+impl<T> *mut T {
+    #[inline]
+    pub fn addr(self) -> usize
+        ensures { result ≡ self.address }
+    {
+        intrinsics::addr(self)
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool
+        ensures { result ≡ true ↔ self.address ≡ 0 }
+    {
+        intrinsics::addr(self) == 0
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *mut U
+        ensures { result ≡ self }
+    {
+        self as *mut U
+    }
+
+    #[inline]
+    pub const unsafe fn add(self, count: usize) -> *mut T
+        requires* { specs.fact (specs.IsAddressable (specs.element T-name self count)) }
+        ensures* { specs.fact (result ≡ specs.element T-name self count) }
+    {
+        intrinsics::with_addr(self, intrinsics::addr(self) + count * intrinsics::size_of::<T>())
+    }
+}
+
+/// Moves a value out of memory.
+#[inline]
+pub const unsafe fn read<T>(source: *const T) -> T
+    ghost model: { specs.Model }
+    requires* { specs.value_at T-name source model }
+    ensures* { specs.fact (result-model ≡ model) }
+    ensures* { specs.room_at T-name source }
+{
+    unsafe { intrinsics::load(source) }
+}
+
+/// Moves a value into memory, without dropping what was there.
+#[inline]
+pub const unsafe fn write<T>(target: *mut T, value: T)
+    requires* { specs.room_at T-name target }
+    ensures* { specs.value_at T-name target value-model }
+{
+    unsafe { intrinsics::store(target, value) }
+}
+
+/// Moves `count` values.
+#[inline]
+pub unsafe fn copy_nonoverlapping<T>(source: *const T, target: *mut T, count: usize)
+    ghost models: { List specs.Model }
+    requires { length models ≡ count }
+    requires* { specs.values_at T-name source models }
+    requires* { specs.rooms_at T-name target count }
+    ensures* { specs.rooms_at T-name source count }
+    ensures* { specs.values_at T-name target models }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    unsafe { intrinsics::copy_nonoverlapping(target, source, count * intrinsics::size_of::<T>()) }
+}
+
+/// The pointer `index` elements on from `start`, which may be one past the places it borrows.
+/// A back end may assume the step stays inside one allocation.
+#[lang = "with_addr_inbounds"]
+#[inline]
+pub const unsafe fn with_addr_inbounds<#[may_dangle] T>(start: *const T, address: usize) -> *const T
+    ghost models: { List specs.Model }
+    ghost index: { ℕ }
+    requires* { specs.fact (index ≤ length models) }
+    requires* { specs.fact (address ≡ (specs.element T-name start index).address) }
+    requires* { specs.fact (specs.IsSize (index * specs.size_of T-name)) }
+    requires* { specs.values_at T-name start models }
+    ensures* { specs.values_at T-name start models }
+    ensures* { specs.fact (result ≡ specs.element T-name start index) }
+{
+    intrinsics::with_addr(start, address)
+}
+
+/// Moves `count` values to places that may overlap theirs. Any places between the two have to be empty.
+pub unsafe fn copy<T>(source: *const T, target: *mut T, count: usize)
+    ghost models: { List specs.Model }
+    ghost shift: { specs.Shift }
+    requires { length models ≡ count }
+    requires* { specs.fact (source ≡ specs.element T-name shift.start shift.from.before) }
+    requires* { specs.fact (target ≡ specs.element T-name shift.start shift.to.before) }
+    requires* { specs.values_among T-name shift.start shift.from models }
+    ensures* { specs.values_among T-name shift.start shift.to models }
+{
+    unsafe { intrinsics::copy_bytes(target, source, count * intrinsics::size_of::<T>()) }
+}
+
+/// `value` is what a clause sees of the model, given the last value of each `&mut`.
+#[inline]
+pub unsafe fn drop_in_place<T: Drop>(target: *mut T)
+    ghost model: { specs.Model }
+    ghost value: { specs.Ends → T }
+    requires* { specs.value_at T-name target model }
+    requires* { specs.fact (value ≡ λ ends. T-decode ends model) }
+    ensures* { specs.room_at T-name target }
+    ensures { T-Drop.dropped (value this-call.ends) }
+    total_if { T-Drop.drop-total_if this-call (value this-call.ends) }
+    panics_only_if { T-Drop.drop-allows this-call (value this-call.ends) panic }
+{
+    unsafe { intrinsics::drop_in_place(target) }
+}
+
+/// Drops each element of a mutable slice pointer in place.
+#[inline]
+pub unsafe fn drop_in_place_slice<T: Drop>(target: MutSlicePtr<T>) {
+    let mut i = 0;
+    while i < target.len {
+        unsafe { intrinsics::drop_in_place(target.start.add(i)) };
+        i += 1;
+    }
+}
+
+/// A raw pointer that isn't null, so an `Option` of one takes no more space. It is covariant in `T`.
+#[lang = "non_null"]
+#[slice_form(NonNullSlice)]
+#[dyn_form(NonNullDyn)]
+pub struct NonNull<T>;
+
+impl<T> Copy for NonNull<T> {}
+impl<T> !Send for NonNull<T> {}
+impl<T> !Sync for NonNull<T> {}
+
+impl<T> NonNull<T> {
+    #[inline]
+    pub const unsafe fn new_unchecked(pointer: *mut T) -> NonNull<T>
+        requires { 0 < pointer.address }
+        ensures* { specs.fact (result ≡ pointer) }
+    {
+        unsafe { intrinsics::retype(pointer) }
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *mut T
+        ensures* { specs.fact (result ≡ self) }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        unsafe { intrinsics::retype(self) }
+    }
+}
+
+// ---- Wide raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*mut str`, `*const dyn D`, `*mut dyn D`)
+
+/// `*const [T]`
+pub struct ConstSlicePtr<T> {
+    pub(crate) start: *const T,
+    pub(crate) len: usize,
+}
+
+impl<T> Copy for ConstSlicePtr<T> {}
+impl<T> crate::clone::Clone for ConstSlicePtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> !Send for ConstSlicePtr<T> {}
+impl<T> !Sync for ConstSlicePtr<T> {}
+
+impl<T> ConstSlicePtr<T> {
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.start.is_null()
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *const T {
+        self.start
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *const U {
+        self.start as *const U
+    }
+
+    #[inline]
+    pub const fn cast_mut(self) -> MutSlicePtr<T> {
+        MutSlicePtr {
+            start: self.start as *mut T,
+            len: self.len,
+        }
+    }
+}
+
+/// `*mut [T]`
+pub struct MutSlicePtr<T> {
+    pub(crate) start: *mut T,
+    pub(crate) len: usize,
+}
+
+impl<T> Copy for MutSlicePtr<T> {}
+impl<T> crate::clone::Clone for MutSlicePtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> !Send for MutSlicePtr<T> {}
+impl<T> !Sync for MutSlicePtr<T> {}
+
+impl<T> MutSlicePtr<T> {
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.start.is_null()
+    }
+
+    #[inline]
+    pub const fn as_mut_ptr(self) -> *mut T {
+        self.start
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *const T {
+        self.start as *const T
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *mut U {
+        self.start as *mut U
+    }
+
+    #[inline]
+    pub const fn cast_const(self) -> ConstSlicePtr<T> {
+        ConstSlicePtr {
+            start: self.start as *const T,
+            len: self.len,
+        }
+    }
+}
+
+/// `*const str`
+#[derive(Clone, Copy)]
+pub struct ConstStrPtr {
+    pub(crate) start: *const u8,
+    pub(crate) len: usize,
+}
+
+impl !Send for ConstStrPtr {}
+impl !Sync for ConstStrPtr {}
+
+impl ConstStrPtr {
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.start.is_null()
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *const u8 {
+        self.start
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *const U {
+        self.start as *const U
+    }
+
+    #[inline]
+    pub const fn cast_mut(self) -> MutStrPtr {
+        MutStrPtr {
+            start: self.start as *mut u8,
+            len: self.len,
+        }
+    }
+}
+
+/// `*mut str`
+#[derive(Clone, Copy)]
+pub struct MutStrPtr {
+    pub(crate) start: *mut u8,
+    pub(crate) len: usize,
+}
+
+impl !Send for MutStrPtr {}
+impl !Sync for MutStrPtr {}
+
+impl MutStrPtr {
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.start.is_null()
+    }
+
+    #[inline]
+    pub const fn as_mut_ptr(self) -> *mut u8 {
+        self.start
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *const u8 {
+        self.start as *const u8
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *mut U {
+        self.start as *mut U
+    }
+
+    #[inline]
+    pub const fn cast_const(self) -> ConstStrPtr {
+        ConstStrPtr {
+            start: self.start as *const u8,
+            len: self.len,
+        }
+    }
+}
+
+/// `*const dyn D`
+pub struct ConstDynPtr<D> {
+    pub(crate) data: *const u8,
+    pub(crate) table: *const (),
+    pub(crate) marker: crate::marker::PhantomData<*const D>,
+}
+
+impl<D> Copy for ConstDynPtr<D> {}
+impl<D> crate::clone::Clone for ConstDynPtr<D> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D> !Send for ConstDynPtr<D> {}
+impl<D> !Sync for ConstDynPtr<D> {}
+
+impl<D> ConstDynPtr<D> {
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.data.is_null()
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *const U {
+        self.data as *const U
+    }
+
+    #[inline]
+    pub const fn cast_mut(self) -> MutDynPtr<D> {
+        MutDynPtr {
+            data: self.data as *mut u8,
+            table: self.table,
+            marker: crate::marker::PhantomData,
+        }
+    }
+}
+
+impl<T, D> crate::object::FromSized<*const T> for ConstDynPtr<D> {
+    type Value = T;
+    type Bounds = D;
+
+    #[inline]
+    const fn from_sized(source: *const T, table: crate::object::Table<T, D>) -> ConstDynPtr<D> {
+        ConstDynPtr {
+            data: source as *const u8,
+            table: unsafe { intrinsics::retype(table) },
+            marker: crate::marker::PhantomData,
+        }
+    }
+}
+
+/// `*mut dyn D`
+pub struct MutDynPtr<D> {
+    pub(crate) data: *mut u8,
+    pub(crate) table: *const (),
+    pub(crate) marker: crate::marker::PhantomData<*mut D>,
+}
+
+impl<D> Copy for MutDynPtr<D> {}
+impl<D> crate::clone::Clone for MutDynPtr<D> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D> !Send for MutDynPtr<D> {}
+impl<D> !Sync for MutDynPtr<D> {}
+
+impl<D> MutDynPtr<D> {
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.data.is_null()
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *mut U {
+        self.data as *mut U
+    }
+
+    #[inline]
+    pub const fn cast_const(self) -> ConstDynPtr<D> {
+        ConstDynPtr {
+            data: self.data as *const u8,
+            table: self.table,
+            marker: crate::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> crate::cmp::PartialEq for ConstSlicePtr<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start && self.len == other.len
+    }
+}
+impl<T> crate::cmp::Eq for ConstSlicePtr<T> {}
+impl<T> crate::hash::Hash for ConstSlicePtr<T> {
+    #[inline]
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::hash::Hash::hash(&self.start, state);
+        crate::hash::Hash::hash(&self.len, state);
+    }
+}
+
+impl<T> crate::cmp::PartialEq for MutSlicePtr<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start && self.len == other.len
+    }
+}
+impl<T> crate::cmp::Eq for MutSlicePtr<T> {}
+impl<T> crate::hash::Hash for MutSlicePtr<T> {
+    #[inline]
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::hash::Hash::hash(&self.start, state);
+        crate::hash::Hash::hash(&self.len, state);
+    }
+}
+
+impl crate::cmp::PartialEq for ConstStrPtr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start && self.len == other.len
+    }
+}
+impl crate::cmp::Eq for ConstStrPtr {}
+impl crate::hash::Hash for ConstStrPtr {
+    #[inline]
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::hash::Hash::hash(&self.start, state);
+        crate::hash::Hash::hash(&self.len, state);
+    }
+}
+
+impl crate::cmp::PartialEq for MutStrPtr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start && self.len == other.len
+    }
+}
+impl crate::cmp::Eq for MutStrPtr {}
+impl crate::hash::Hash for MutStrPtr {
+    #[inline]
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::hash::Hash::hash(&self.start, state);
+        crate::hash::Hash::hash(&self.len, state);
+    }
+}
+
+impl<D> crate::cmp::PartialEq for ConstDynPtr<D> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data && self.table == other.table
+    }
+}
+impl<D> crate::cmp::Eq for ConstDynPtr<D> {}
+impl<D> crate::hash::Hash for ConstDynPtr<D> {
+    #[inline]
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::hash::Hash::hash(&self.data, state);
+        crate::hash::Hash::hash(&self.table, state);
+    }
+}
+
+impl<D> crate::cmp::PartialEq for MutDynPtr<D> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data && self.table == other.table
+    }
+}
+impl<D> crate::cmp::Eq for MutDynPtr<D> {}
+impl<D> crate::hash::Hash for MutDynPtr<D> {
+    #[inline]
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::hash::Hash::hash(&self.data, state);
+        crate::hash::Hash::hash(&self.table, state);
+    }
+}
+
+impl<T, D> crate::object::FromSized<*mut T> for MutDynPtr<D> {
+    type Value = T;
+    type Bounds = D;
+
+    #[inline]
+    const fn from_sized(source: *mut T, table: crate::object::Table<T, D>) -> MutDynPtr<D> {
+        MutDynPtr {
+            data: source as *mut u8,
+            table: unsafe { intrinsics::retype(table) },
+            marker: crate::marker::PhantomData,
+        }
+    }
+}
+
+/// `NonNull<dyn D>`
+pub struct NonNullDyn<D> {
+    data: NonNull<u8>,
+    table: *const (),
+    marker: crate::marker::PhantomData<D>,
+}
+
+impl<D> Copy for NonNullDyn<D> {}
+impl<D> crate::clone::Clone for NonNullDyn<D> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D> !Send for NonNullDyn<D> {}
+impl<D> !Sync for NonNullDyn<D> {}
+
+impl<D> NonNullDyn<D> {
+    #[inline]
+    pub const unsafe fn new_unchecked(ptr: MutDynPtr<D>) -> Self {
+        NonNullDyn {
+            data: unsafe { NonNull::new_unchecked(ptr.data) },
+            table: ptr.table,
+            marker: crate::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn new(ptr: MutDynPtr<D>) -> Option<Self> {
+        Some(NonNullDyn {
+            data: NonNull::new(ptr.data)?,
+            table: ptr.table,
+            marker: crate::marker::PhantomData,
+        })
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> MutDynPtr<D> {
+        MutDynPtr {
+            data: self.data.as_ptr(),
+            table: self.table,
+            marker: crate::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> NonNull<U> {
+        self.data.cast()
+    }
+
+    #[inline]
+    pub unsafe fn as_ref<'a>(&self) -> crate::object::RefDyn<'a, D> {
+        unsafe {
+            crate::object::RefDyn::from_parts(
+                self.data,
+                NonNull::new_unchecked(self.table as *mut ()),
+            )
+        }
+    }
+
+    #[inline]
+    pub unsafe fn as_mut<'a>(&mut self) -> crate::object::MutDyn<'a, D> {
+        unsafe {
+            crate::object::MutDyn::from_parts(
+                self.data,
+                NonNull::new_unchecked(self.table as *mut ()),
+            )
+        }
+    }
+}
+
+impl<T, D> crate::object::FromSized<NonNull<T>> for NonNullDyn<D> {
+    type Value = T;
+    type Bounds = D;
+
+    #[inline]
+    const fn from_sized(source: NonNull<T>, table: crate::object::Table<T, D>) -> NonNullDyn<D> {
+        NonNullDyn {
+            data: source.cast(),
+            table: unsafe { intrinsics::retype(table) },
+            marker: crate::marker::PhantomData,
+        }
+    }
+}
+
+impl<D> crate::convert::From<crate::object::RefDyn<'_, D>> for NonNullDyn<D> {
+    #[inline]
+    fn from(r: crate::object::RefDyn<'_, D>) -> Self {
+        unsafe { NonNullDyn::new_unchecked(__dyn_ptr_from_ref(r).cast_mut()) }
+    }
+}
+
+impl<D> crate::convert::From<crate::object::MutDyn<'_, D>> for NonNullDyn<D> {
+    #[inline]
+    fn from(r: crate::object::MutDyn<'_, D>) -> Self {
+        unsafe { NonNullDyn::new_unchecked(__mut_dyn_ptr_from_mut(r)) }
+    }
+}
+
+/// `NonNull<[T]>`
+pub struct NonNullSlice<T> {
+    start: NonNull<T>,
+    len: usize,
+}
+
+impl<T> Copy for NonNullSlice<T> {}
+impl<T> crate::clone::Clone for NonNullSlice<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> !Send for NonNullSlice<T> {}
+impl<T> !Sync for NonNullSlice<T> {}
+
+impl<T> NonNullSlice<T> {
+    #[inline]
+    pub const fn slice_from_raw_parts(data: NonNull<T>, len: usize) -> Self {
+        NonNullSlice { start: data, len }
+    }
+
+    #[inline]
+    pub fn new(ptr: MutSlicePtr<T>) -> Option<Self> {
+        Some(NonNullSlice {
+            start: NonNull::new(ptr.start)?,
+            len: ptr.len,
+        })
+    }
+
+    #[inline]
+    pub const unsafe fn new_unchecked(ptr: MutSlicePtr<T>) -> Self {
+        NonNullSlice {
+            start: unsafe { NonNull::new_unchecked(ptr.start) },
+            len: ptr.len,
+        }
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn as_non_null_ptr(self) -> NonNull<T> {
+        self.start
+    }
+
+    #[inline]
+    pub const fn as_mut_ptr(self) -> *mut T {
+        self.start.as_ptr()
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> MutSlicePtr<T> {
+        MutSlicePtr {
+            start: self.start.as_ptr(),
+            len: self.len,
+        }
+    }
+
+    #[inline]
+    pub const unsafe fn as_ref<'a>(self) -> &'a [T] {
+        unsafe { crate::slice::from_raw_parts(self.start.as_ptr() as *const T, self.len) }
+    }
+
+    #[inline]
+    pub const unsafe fn as_mut<'a>(self) -> &'a mut [T] {
+        unsafe { crate::slice::from_raw_parts_mut(self.start.as_ptr(), self.len) }
+    }
+}
+
+#[inline]
+pub const fn slice_from_raw_parts<T>(data: *const T, len: usize) -> ConstSlicePtr<T> {
+    ConstSlicePtr { start: data, len }
+}
+
+#[inline]
+pub const fn slice_from_raw_parts_mut<T>(data: *mut T, len: usize) -> MutSlicePtr<T> {
+    MutSlicePtr { start: data, len }
+}
+
+#[inline]
+pub fn slice_ptr_eq<T>(a: ConstSlicePtr<T>, b: ConstSlicePtr<T>) -> bool {
+    a.start == b.start && a.len == b.len
+}
+
+#[inline]
+pub fn str_ptr_eq(a: ConstStrPtr, b: ConstStrPtr) -> bool {
+    a.start == b.start && a.len == b.len
+}
+
+#[inline]
+pub fn slice_ptr_addr_eq<T, U>(a: ConstSlicePtr<T>, b: ConstSlicePtr<U>) -> bool {
+    a.start.addr() == b.start.addr()
+}
+
+// Compiler-called zero-cost conversion helpers for wide raw pointers.
+#[inline(always)]
+pub const fn __slice_ptr_from_ref<T>(slice: &[T]) -> ConstSlicePtr<T> {
+    ConstSlicePtr {
+        start: slice.as_ptr(),
+        len: slice.len(),
+    }
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_from_mut<T>(slice: &mut [T]) -> ConstSlicePtr<T> {
+    ConstSlicePtr {
+        start: slice.as_ptr(),
+        len: slice.len(),
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_from_mut<T>(slice: &mut [T]) -> MutSlicePtr<T> {
+    MutSlicePtr {
+        start: slice.as_mut_ptr(),
+        len: slice.len(),
+    }
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_from_mut_ptr<T>(ptr: MutSlicePtr<T>) -> ConstSlicePtr<T> {
+    ConstSlicePtr {
+        start: ptr.start as *const T,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_cast<T, U>(ptr: ConstSlicePtr<T>) -> ConstSlicePtr<U> {
+    ConstSlicePtr {
+        start: ptr.start as *const U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_cast_mut<T, U>(ptr: ConstSlicePtr<T>) -> MutSlicePtr<U> {
+    MutSlicePtr {
+        start: ptr.start as *mut U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_cast<T, U>(ptr: MutSlicePtr<T>) -> MutSlicePtr<U> {
+    MutSlicePtr {
+        start: ptr.start as *mut U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_cast_const<T, U>(ptr: MutSlicePtr<T>) -> ConstSlicePtr<U> {
+    ConstSlicePtr {
+        start: ptr.start as *const U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_as_thin<T, U>(ptr: ConstSlicePtr<T>) -> *const U {
+    ptr.start as *const U
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_as_thin_mut<T, U>(ptr: ConstSlicePtr<T>) -> *mut U {
+    ptr.start as *mut U
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_as_thin<T, U>(ptr: MutSlicePtr<T>) -> *const U {
+    ptr.start as *const U
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_as_thin_mut<T, U>(ptr: MutSlicePtr<T>) -> *mut U {
+    ptr.start as *mut U
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_cast_str<T>(ptr: ConstSlicePtr<T>) -> ConstStrPtr {
+    ConstStrPtr {
+        start: ptr.start as *const u8,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __slice_ptr_cast_str_mut<T>(ptr: ConstSlicePtr<T>) -> MutStrPtr {
+    MutStrPtr {
+        start: ptr.start as *mut u8,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_cast_str<T>(ptr: MutSlicePtr<T>) -> ConstStrPtr {
+    ConstStrPtr {
+        start: ptr.start as *const u8,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_slice_ptr_cast_str_mut<T>(ptr: MutSlicePtr<T>) -> MutStrPtr {
+    MutStrPtr {
+        start: ptr.start as *mut u8,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_from_ref(s: &str) -> ConstStrPtr {
+    let bytes = s.as_bytes();
+    ConstStrPtr {
+        start: bytes.as_ptr(),
+        len: bytes.len(),
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_from_mut(s: crate::str::MutStr<'_>) -> ConstStrPtr {
+    let crate::str::MutStr { bytes } = s;
+    ConstStrPtr {
+        start: bytes.as_ptr(),
+        len: bytes.len(),
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_str_ptr_from_mut(s: crate::str::MutStr<'_>) -> MutStrPtr {
+    let crate::str::MutStr { bytes } = s;
+    let len = bytes.len();
+    MutStrPtr {
+        start: bytes.as_mut_ptr(),
+        len,
+    }
+}
+
+#[inline(always)]
+pub const unsafe fn __mut_str_ptr_as_mut<'a>(ptr: MutStrPtr) -> crate::str::MutStr<'a> {
+    unsafe {
+        crate::str::from_utf8_unchecked_mut(crate::slice::from_raw_parts_mut(ptr.start, ptr.len))
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_from_mut_ptr(ptr: MutStrPtr) -> ConstStrPtr {
+    ConstStrPtr {
+        start: ptr.start as *const u8,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_cast_mut(ptr: ConstStrPtr) -> MutStrPtr {
+    MutStrPtr {
+        start: ptr.start as *mut u8,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_cast_slice<U>(ptr: ConstStrPtr) -> ConstSlicePtr<U> {
+    ConstSlicePtr {
+        start: ptr.start as *const U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_cast_slice_mut<U>(ptr: ConstStrPtr) -> MutSlicePtr<U> {
+    MutSlicePtr {
+        start: ptr.start as *mut U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_str_ptr_cast_slice<U>(ptr: MutStrPtr) -> ConstSlicePtr<U> {
+    ConstSlicePtr {
+        start: ptr.start as *const U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __mut_str_ptr_cast_slice_mut<U>(ptr: MutStrPtr) -> MutSlicePtr<U> {
+    MutSlicePtr {
+        start: ptr.start as *mut U,
+        len: ptr.len,
+    }
+}
+
+#[inline(always)]
+pub const fn __str_ptr_as_thin<U>(ptr: ConstStrPtr) -> *const U {
+    ptr.start as *const U
+}
+
+#[inline(always)]
+pub const fn __str_ptr_as_thin_mut<U>(ptr: ConstStrPtr) -> *mut U {
+    ptr.start as *mut U
+}
+
+#[inline(always)]
+pub const fn __mut_str_ptr_as_thin<U>(ptr: MutStrPtr) -> *const U {
+    ptr.start as *const U
+}
+
+#[inline(always)]
+pub const fn __mut_str_ptr_as_thin_mut<U>(ptr: MutStrPtr) -> *mut U {
+    ptr.start as *mut U
+}
+
+#[inline(always)]
+pub const unsafe fn __slice_ptr_as_ref<'a, T>(ptr: ConstSlicePtr<T>) -> &'a [T] {
+    unsafe { crate::slice::from_raw_parts(ptr.start, ptr.len) }
+}
+
+#[inline(always)]
+pub const unsafe fn __mut_slice_ptr_as_ref<'a, T>(ptr: MutSlicePtr<T>) -> &'a [T] {
+    unsafe { crate::slice::from_raw_parts(ptr.start as *const T, ptr.len) }
+}
+
+#[inline(always)]
+pub const unsafe fn __mut_slice_ptr_as_mut<'a, T>(ptr: MutSlicePtr<T>) -> &'a mut [T] {
+    unsafe { crate::slice::from_raw_parts_mut(ptr.start, ptr.len) }
+}
+
+#[inline(always)]
+pub const unsafe fn __str_ptr_as_ref<'a>(ptr: ConstStrPtr) -> &'a str {
+    unsafe { crate::str::from_utf8_unchecked(crate::slice::from_raw_parts(ptr.start, ptr.len)) }
+}
+
+#[inline(always)]
+pub const unsafe fn __mut_str_ptr_as_ref<'a>(ptr: MutStrPtr) -> &'a str {
+    unsafe {
+        crate::str::from_utf8_unchecked(crate::slice::from_raw_parts(ptr.start as *const u8, ptr.len))
+    }
+}
+
+#[inline(always)]
+pub const fn __dyn_ptr_from_ref<D>(r: crate::object::RefDyn<'_, D>) -> ConstDynPtr<D> {
+    unsafe { intrinsics::retype(r) }
+}
+
+#[inline(always)]
+pub const fn __dyn_ptr_from_mut<D>(r: crate::object::MutDyn<'_, D>) -> ConstDynPtr<D> {
+    unsafe { intrinsics::retype(r) }
+}
+
+#[inline(always)]
+pub const fn __mut_dyn_ptr_from_mut<D>(r: crate::object::MutDyn<'_, D>) -> MutDynPtr<D> {
+    unsafe { intrinsics::retype(r) }
+}
+
+#[inline(always)]
+pub const fn __dyn_ptr_from_mut_ptr<D>(ptr: MutDynPtr<D>) -> ConstDynPtr<D> {
+    ConstDynPtr {
+        data: ptr.data as *const u8,
+        table: ptr.table,
+        marker: crate::marker::PhantomData,
+    }
+}
+
+#[inline(always)]
+pub const fn __dyn_ptr_cast_mut<D>(ptr: ConstDynPtr<D>) -> MutDynPtr<D> {
+    MutDynPtr {
+        data: ptr.data as *mut u8,
+        table: ptr.table,
+        marker: crate::marker::PhantomData,
+    }
+}
+
+#[inline(always)]
+pub const fn __dyn_ptr_as_thin<D, U>(ptr: ConstDynPtr<D>) -> *const U {
+    ptr.data as *const U
+}
+
+#[inline(always)]
+pub const fn __dyn_ptr_as_thin_mut<D, U>(ptr: ConstDynPtr<D>) -> *mut U {
+    ptr.data as *mut U
+}
+
+#[inline(always)]
+pub const fn __mut_dyn_ptr_as_thin<D, U>(ptr: MutDynPtr<D>) -> *const U {
+    ptr.data as *const U
+}
+
+#[inline(always)]
+pub const fn __mut_dyn_ptr_as_thin_mut<D, U>(ptr: MutDynPtr<D>) -> *mut U {
+    ptr.data as *mut U
+}
+
+#[inline(always)]
+pub const unsafe fn __dyn_ptr_as_ref<'a, D>(ptr: ConstDynPtr<D>) -> crate::object::RefDyn<'a, D> {
+    unsafe { intrinsics::retype(ptr) }
+}
+
+#[inline(always)]
+pub const unsafe fn __mut_dyn_ptr_as_ref<'a, D>(ptr: MutDynPtr<D>) -> crate::object::RefDyn<'a, D> {
+    unsafe { intrinsics::retype(ptr) }
+}
+
+#[inline(always)]
+pub const unsafe fn __mut_dyn_ptr_as_mut<'a, D>(ptr: MutDynPtr<D>) -> crate::object::MutDyn<'a, D> {
+    unsafe { intrinsics::retype(ptr) }
+}
+
+// Zero-cost conversion helpers for custom `#[repr(transparent)]` slice DST structs.
+#[inline(always)]
+pub const fn __wide_cast<A, B>(ptr: A) -> B {
+    unsafe { intrinsics::retype(ptr) }
+}
+
+#[inline(always)]
+pub const fn __dst_ptr_from_ref<D, E>(
+    r: crate::slice::CustomDstRef<'_, D, E>,
+) -> crate::slice::CustomDstConstPtr<D, E> {
+    crate::slice::CustomDstConstPtr(__slice_ptr_from_ref(r.0), crate::marker::PhantomData)
+}
+
+#[inline(always)]
+pub const fn __dst_ptr_from_mut<D, E>(
+    r: crate::slice::CustomDstMut<'_, D, E>,
+) -> crate::slice::CustomDstConstPtr<D, E> {
+    unsafe { intrinsics::retype(r) }
+}
+
+#[inline(always)]
+pub const fn __dst_mut_ptr_from_mut<D, E>(
+    r: crate::slice::CustomDstMut<'_, D, E>,
+) -> crate::slice::CustomDstMutPtr<D, E> {
+    unsafe { intrinsics::retype(r) }
+}
+
+#[inline(always)]
+pub const fn __dst_ref_from_mut<'a, D, E>(
+    r: crate::slice::CustomDstMut<'a, D, E>,
+) -> crate::slice::CustomDstRef<'a, D, E> {
+    unsafe { intrinsics::retype(r) }
+}
+
+#[inline(always)]
+pub const fn __dst_ref_reborrow<'a, 'b, D, E>(
+    r: &'a crate::slice::CustomDstMut<'b, D, E>,
+) -> crate::slice::CustomDstRef<'a, D, E> {
+    crate::slice::CustomDstRef(r.0, crate::marker::PhantomData)
+}
+
+#[inline(always)]
+pub const fn __dst_mut_reborrow<'a, 'b, D, E>(
+    r: &'a mut crate::slice::CustomDstMut<'b, D, E>,
+) -> crate::slice::CustomDstMut<'a, D, E> {
+    crate::slice::CustomDstMut(r.0, crate::marker::PhantomData)
+}
+
+#[inline(always)]
+pub const unsafe fn __dst_ptr_as_ref<'a, D, E>(
+    p: crate::slice::CustomDstConstPtr<D, E>,
+) -> crate::slice::CustomDstRef<'a, D, E> {
+    crate::slice::CustomDstRef(unsafe { __slice_ptr_as_ref(p.0) }, crate::marker::PhantomData)
+}
+
+#[inline(always)]
+pub const unsafe fn __dst_mut_ptr_as_ref<'a, D, E>(
+    p: crate::slice::CustomDstMutPtr<D, E>,
+) -> crate::slice::CustomDstRef<'a, D, E> {
+    crate::slice::CustomDstRef(unsafe { __mut_slice_ptr_as_ref(p.0) }, crate::marker::PhantomData)
+}
+
+#[inline(always)]
+pub const unsafe fn __dst_mut_ptr_as_mut<'a, D, E>(
+    p: crate::slice::CustomDstMutPtr<D, E>,
+) -> crate::slice::CustomDstMut<'a, D, E> {
+    crate::slice::CustomDstMut(unsafe { __mut_slice_ptr_as_mut(p.0) }, crate::marker::PhantomData)
+}
+
+#[inline(always)]
+pub const fn __dst_ptr_as_thin<D, E, U>(p: crate::slice::CustomDstConstPtr<D, E>) -> *const U {
+    p.0.start as *const U
+}
+
+#[inline(always)]
+pub const fn __dst_ptr_as_thin_mut<D, E, U>(p: crate::slice::CustomDstConstPtr<D, E>) -> *mut U {
+    p.0.start as *mut U
+}
+
+#[inline(always)]
+pub const fn __dst_mut_ptr_as_thin<D, E, U>(p: crate::slice::CustomDstMutPtr<D, E>) -> *const U {
+    p.0.start as *const U
+}
+
+#[inline(always)]
+pub const fn __dst_mut_ptr_as_thin_mut<D, E, U>(p: crate::slice::CustomDstMutPtr<D, E>) -> *mut U {
+    p.0.start as *mut U
+}

@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/generic.rt` emits, and the arms of `src/statement/assign.rt` that read tables.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Given, Is, Label, Nothing, Placement, RefersToLabel, RefersToSymbol, WithLabel,
+    ◌▹◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Alu, And, Bits8, Cmp, Equal, JumpIf, Lea, LoadAddress, Mem, Mov, NotEqual, R10, Rax,
+    Rbp, Rcx, Rdi, Rdx, Reg, Register, Rsi, Set, Shift, Shl, ZeroExtend
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CallRuntime, Either, JumpWhen, LoadScalar, LoadSlot, LoadTable, LoadWord, Never, PutAddress,
+    Spill, StoreWord, Using, home_in, info_in, size_in, small
+from Rattle.x64_refinement.specs.Internal.Forms use Form, const_form, term_form
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, ShapeId, above, below, deeper, open_repr, repr_of
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use
+    FunctionId, FunctionRef, GenericArg, TermIndex, Ty, from_table, function, generic, indirect,
+    indirect_c, known, local_types, method, table_part
+from RattleTables.Requests use
+    FieldPath, callee_request, constant_request, field_request, in_slot, method_request
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data TableRoutine : Type 0 where
+  starting finding_method finding_constant entering_scope : TableRoutine
+  reading_variant writing_tag : TableRoutine
+
+abbrev pub routine_number : TableRoutine → ℕ
+routine_number starting = 0
+routine_number finding_method = 1
+routine_number finding_constant = 2
+routine_number entering_scope = 3
+routine_number reading_variant = 254
+routine_number writing_tag = 255
+
+abbrev pub CallRoutine : TableRoutine → Fragment
+CallRoutine routine = CallRuntime (Runtime.Table (routine_number routine))
+
+abbrev pub head_in : (table : Register) → Address
+head_in table = above table 0
+
+abbrev pub code_in : (descriptor : Register) → Address
+code_in descriptor = below descriptor 8
+
+abbrev pub arguments_in : (table : Register) → Address
+arguments_in table = above table 24
+
+abbrev pub OverflowIf : Register → (value : ℕ) → Fragment
+OverflowIf word value =
+    Is (Alu Cmp word (small value))
+    ▹ RefersToSymbol (JumpIf Equal) (Symbol.Runtime Runtime.Overflow)
+
+-- `skip_unless_scalar`.
+abbrev pub SkipUnlessFlagged : (table scratch : Register) → Label → Fragment
+SkipUnlessFlagged table scratch label =
+    Is (Mov scratch (Mem (info_in table)))
+    ▹ Is (Alu And scratch (small 0x200_0000))
+    ▹ RefersToLabel (JumpIf Equal) label
+
+-- Loads a word of the cache, and skips `Slow` unless it is still zero.
+abbrev pub UnlessFilled : Register → (word : Address) (Slow : Fragment) → Fragment
+UnlessFilled to word Slow = WithLabel λ finished.
+    Is (Mov to (Mem word)) ▹ JumpWhen to NotEqual (small 0) finished ▹ Slow ▹ Binds finished
+
+abbrev pub WithRecipe : FunctionId → TableRoutine → Fragment
+WithRecipe id routine = RefersToSymbol (LoadAddress Rdi) (Symbol.Recipe id) ▹ CallRoutine routine
+
+-- The bytes once a tag is written, if the variant has one.
+abbrev pub with_tag : (place : Range) (number : Option ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_tag place (some number) bytes = stored place.size place.start number bytes
+with_tag _ none bytes = bytes
+
+-- `list_tables` puts its list this far below `rbp`.
+abbrev pub list_depth : (depth : ℕ) → List GenericArg → ℕ
+list_depth depth arguments = deeper depth (8 * length arguments) 8
+
+-- The depth once `descriptor` has run.
+abbrev pub descriptor_depth : (depth : ℕ) → FunctionRef → ℕ
+descriptor_depth depth (method (known _) _ _ _) = depth
+descriptor_depth depth (method _ _ _ (first ∷ rest)) = list_depth depth (first ∷ rest)
+descriptor_depth depth _ = depth
+
+-- A scalar or a term, as every type is that the compiler's MIR can write.
+abbrev pub is_flat : Ty → Bool
+is_flat (Ty.array _ _) = false
+is_flat (Ty.simd _ _) = false
+is_flat (Ty.named _) = false
+is_flat (Ty.maybe_uninit _) = false
+is_flat _ = true
+
+pub data Measurement : Type 0 where
+  its_size its_align : Measurement
+
+abbrev pub ScaleByAlign : Fragment
+ScaleByAlign = Is (Mov Rcx (Mem (info_in Rax))) ▹ Is (Shift Shl Rdx)
+
+abbrev pub ReadMeasure : Measurement → Fragment
+ReadMeasure its_size = Is (Mov Rax (Mem (size_in Rax)))
+ReadMeasure its_align = LoadWord Rdx 1 ▹ ScaleByAlign ▹ Is (Mov Rax (Reg Rdx))
+
+-- Each of these generic arguments is a term.
+pub record WithTerms (arguments : List GenericArg) (Then : List TermIndex → Fragment)
+    (at : Placement) (from to : ℕ) : Type 0 where
+  pub terms : List TermIndex
+  pub are_known : arguments ≡ map known terms
+  pub code : Then terms at from to
+
+mod _ (plan : Plan) where
+  abbrev pub term_count : ℕ
+  term_count = plan.f.generics.parameter_count + length plan.f.generics.terms
+
+  -- So the runtime starts the function just when MIR can.
+  pub record SuitsNeeds : Type 0 where
+    pub is_plain : plan.is_plain ≡ eqb plan.f.generics.parameter_count 0
+    pub same_generics : plan.needs.generics ≡ plan.f.generics
+    pub checks_terms :
+        (plan.needs.first_checked ≤ plan.f.generics.parameter_count)
+        ⊎ (plan.shapes.terms_have_values ≡ true)
+    pub requires_open : (ty : Ty) (term : TermIndex)
+        → IsIn ty (plan.f.result ∷ local_types plan.f)
+        → repr_of plan.shapes ty ≡ open_repr term
+        → IsIn term plan.needs.required
+    pub are_flat : (ty : Ty) → IsIn ty (plan.f.result ∷ local_types plan.f) → is_flat ty ≡ true
+    pub only_locals : (term : TermIndex)
+        → IsIn term plan.needs.required
+        → IsIn (generic term) (plan.f.result ∷ local_types plan.f)
+
+  abbrev pub NameOwnTable : (parameter_count : ℕ) → FunctionId → Fragment
+  NameOwnTable zero id = RefersToSymbol (LoadAddress Rax) (Symbol.Shortcut id)
+  NameOwnTable (suc _) _ = Is (Mov Rax (Reg R10))
+
+  abbrev pub StartWith : (slot_count : ℕ) → FunctionId → Fragment
+  StartWith zero _ = Given (0 < plan.f.generics.parameter_count) (Is (Mov Rax (Reg R10)))
+  StartWith (suc _) id =
+      NameOwnTable plan.f.generics.parameter_count id
+      ▹ UnlessFilled Rsi (home_in plan Rax (in_slot 0))
+          (Is (Mov Rsi (Reg Rax)) ▹ WithRecipe id starting)
+
+  -- `find_own_table`.
+  abbrev pub Instantiate : FunctionId → Fragment
+  Instantiate id = Given SuitsNeeds (StartWith plan.needs.slot_count id)
+
+  -- Loads the type at the path's end.
+  abbrev pub LoadType : Register → TermIndex → FieldPath → Fragment
+  LoadType to term path =
+      Either (LoadSlot plan to (field_request term path))
+        (Given ((path ≡ []) × IsIn term plan.needs.required) (LoadTable plan to term))
+
+  abbrev pub CheckLayout : TermIndex → Fragment
+  CheckLayout term =
+      Either (Given (IsIn term plan.needs.required × (plan.instantiates ≡ true)) Nothing)
+        (LoadType Rax term [] ▹ Is (Mov Rax (Mem (info_in Rax))) ▹ OverflowIf Rax 0)
+
+  abbrev pub LayOut : TermIndex → Fragment
+  LayOut term = CheckLayout term ▹ LoadType Rax term []
+
+  abbrev pub ReadOpenVariant : (start : Address) → TermIndex → FieldPath → Fragment
+  ReadOpenVariant start term path =
+      PutAddress Rsi start ▹ LoadType Rdi term path ▹ CallRoutine reading_variant
+
+  abbrev pub WriteOpenTag : TermIndex → (variant : ℕ) → Fragment
+  WriteOpenTag term variant = LoadType Rdi term [] ▹ LoadWord Rdx variant ▹ CallRoutine writing_tag
+
+  abbrev pub LoadSite : Register → FunctionId → List GenericArg → Fragment
+  LoadSite to id arguments = WithTerms arguments λ terms. LoadSlot plan to (callee_request id terms)
+
+  -- For a `dyn`'s witness this is its vtable.
+  abbrev pub TableOf : GenericArg → Fragment
+  TableOf (known term) = LoadTable plan Rax term
+  TableOf (from_table pointer) = LoadScalar plan Rax pointer
+  TableOf (table_part pointer index) =
+      LoadScalar plan Rax pointer
+      ▹ Is (Mov Rax (Mem (above Rax (32 + 8 * index))))
+      ▹ OverflowIf Rax 0
+
+  abbrev pub LoadWitness : GenericArg → Fragment
+  LoadWitness (known term) = LoadTable plan Rax term
+  LoadWitness witness = TableOf witness ▹ Is (Mov Rax (Mem (arguments_in Rax)))
+
+  abbrev pub NameMember : GenericArg → (index : ℕ) → Fragment
+  NameMember witness index =
+      TableOf witness ▹ Is (Mov Rdi (Reg Rax)) ▹ Given (index < 2 ^ 32) (LoadWord Rsi index)
+
+  -- The first of these goes `depth` below `rbp`.
+  abbrev pub StoreTables : (depth : ℕ) → List GenericArg → Fragment
+  StoreTables _ [] = Nothing
+  StoreTables depth (known term ∷ rest) =
+      Given (term < term_count) (LoadTable plan Rax term)
+      ▹ StoreWord (below Rbp depth) Rax
+      ▹ StoreTables (depth - 8) rest
+  StoreTables _ (_ ∷ _) = Never
+
+  abbrev pub ListTables : (depth : ℕ) → List GenericArg → Fragment
+  ListTables depth arguments =
+      Using plan (list_depth depth arguments) (StoreTables (list_depth depth arguments) arguments)
+
+  abbrev pub DynMethod : (depth : ℕ) (witness : GenericArg) (index : ℕ) → List GenericArg → Fragment
+  DynMethod _ witness index [] = TableOf witness ▹ Is (Mov Rax (Mem (below Rax (8 + 8 * index))))
+  DynMethod depth witness index (first ∷ rest) =
+      let arguments : List GenericArg = first ∷ rest in
+      NameMember witness index
+      ▹ LoadWord Rcx (length arguments)
+      ▹ ListTables depth arguments
+      ▹ Is (Lea Rdx (below Rbp (list_depth depth arguments)))
+      ▹ CallRoutine finding_method
+
+  abbrev pub Descriptor : (depth : ℕ) → FunctionRef → Fragment
+  Descriptor _ (function id []) =
+      RefersToSymbol (LoadAddress Rax) (Symbol.Descriptors id) ▹ Is (Lea Rax (above Rax 8))
+  Descriptor _ (function id (first ∷ rest)) = LoadSite Rax id (first ∷ rest)
+  Descriptor _ (method (known term) _ index arguments) = WithTerms arguments λ more.
+      Given ((it : TermIndex) → IsIn it more → it < term_count)
+        (LoadSlot plan Rax (method_request term index more))
+  Descriptor depth (method witness _ index arguments) = DynMethod depth witness index arguments
+  Descriptor _ (indirect pointer) = LoadScalar plan Rax pointer
+  Descriptor _ (indirect_c _) = Never
+
+  -- Leaves the address of a witness's constant in `rsi`.
+  abbrev pub FindConstant : GenericArg → (index : ℕ) → Fragment
+  FindConstant (known term) index = LoadSlot plan Rsi (constant_request term index)
+  FindConstant witness index =
+      NameMember witness index ▹ CallRoutine finding_constant ▹ Is (Mov Rsi (Reg Rax))
+
+  abbrev pub TypeOf : GenericArg → Fragment
+  TypeOf (known term) = LayOut term
+  TypeOf (from_table _) = Never  -- a vtable doesn't lay out its own argument
+  TypeOf (table_part pointer index) = TableOf (table_part pointer index)
+
+  abbrev pub MeasureTable : GenericArg → Measurement → Fragment
+  MeasureTable ty which = TypeOf ty ▹ ReadMeasure which
+
+  abbrev pub measured : Measurement → ShapeId → ℕ
+  measured its_size = plan.shapes.size
+  measured its_align = plan.shapes.align
+
+  abbrev pub MeasureAs : Option ShapeId → Ty → Measurement → Fragment
+  MeasureAs (some shape) _ which =
+      Given (measured which shape < 2 ^ 64) (LoadWord Rax (measured which shape))
+  MeasureAs none (generic term) which = MeasureTable (known term) which
+  MeasureAs none _ _ = Never
+
+  abbrev pub Measure : Ty → Measurement → Fragment
+  Measure ty = MeasureAs (plan.shapes.shape ty) ty
+
+  abbrev pub MeasureFrom : GenericArg → Measurement → Fragment
+  MeasureFrom (known term) = Measure (generic term)
+  MeasureFrom (from_table pointer) = MeasureTable (from_table pointer)
+  MeasureFrom (table_part pointer index) = MeasureTable (table_part pointer index)
+
+  abbrev pub ReadConst : TermIndex → Fragment
+  ReadConst term = LoadTable plan Rax term ▹ Is (Mov Rax (Mem (arguments_in Rax)))
+
+  abbrev pub LoadLiteral : Option Form → Fragment
+  LoadLiteral (some (const_form n)) = Given (n < 2 ^ 64) (LoadWord Rax n)
+  LoadLiteral _ = Never
+
+  abbrev pub ConstValue : TermIndex → Fragment
+  ConstValue term = Either (ReadConst term) (LoadLiteral (term_form plan.f.generics term))
+
+  abbrev pub CompareTables : (depth : ℕ) (left right : GenericArg) → Fragment
+  CompareTables depth left right =
+      LoadWitness left
+      ▹ Spill plan depth Rax
+      ▹ LoadWitness right
+      ▹ Is (Alu Cmp Rax (Mem (below Rbp (deeper depth 8 8))))
+      ▹ Is (Set Equal Rax)
+      ▹ Is (ZeroExtend Rax Bits8)

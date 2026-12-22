@@ -1,0 +1,314 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How each kind is read off a model, and what a scalar's bits say of its value.
+mod Scalars {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from RattleAssembly.Body use
+    IsValid, Kind, Value, array, boolean, count_of, field, float32, float64, has_parts, last_field,
+    number_at, scalar_of, signed, size_of, unsigned
+from RattleAssembly.Calls use Returns, Scalar as InRegister, low, word
+from RattleAssembly.State use Registers, Size, bits, bytes, lane, rax, size16, size32, size64, size8
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use binary32, binary64
+from RattleIntegers.Integer use difference, modulo, negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, digits, number_bytes, read_digits
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, scalar_layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Value use
+    fits-from_bits, from_bits-to_bits, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, Ty, i16, i32, i64, i8, u16, u32, u64, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use
+    Value as MirValue, eqb_IntTy, fits, from_bits, int, no_provenance, to_bits, width
+from RattleOwnership.Builtin {𝓁} use modeled_float
+from RattleOwnership.Model use Model, left_of, number_of, right_of, unlisted
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Source {𝓁} use decode_signed
+from RattleOwnership.Values use or_else
+from RattleRoutines.Tree use as_scalar, int_size, result_bits, result_in
+from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
+from RattleSwapping.Reading use low_digits
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use map
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub unsigned_type : Size → IntTy
+unsigned_type size8 = u8
+unsigned_type size16 = u16
+unsigned_type size32 = u32
+unsigned_type size64 = u64
+
+abbrev pub signed_type : Size → IntTy
+signed_type size8 = i8
+signed_type size16 = i16
+signed_type size32 = i32
+signed_type size64 = i64
+
+abbrev pub ty_of : Kind → Ty
+ty_of (unsigned size) = Ty.int (unsigned_type size)
+ty_of (signed size) = Ty.int (signed_type size)
+ty_of boolean = Ty.bool
+ty_of float32 = Ty.float binary32
+ty_of float64 = Ty.float binary64
+ty_of _ = Ty.unit
+
+-- A struct's model has its variant first, so reading its fields skips one part.
+abbrev pub value_of : (kind : Kind) → Model → Value kind
+value_of (unsigned _) m = number_of m
+value_of (signed size) m = decode_signed (signed_type size) m
+value_of boolean m = eqb (number_of m) 1
+value_of float32 m = modeled_float binary32 m
+value_of float64 m = modeled_float binary64 m
+value_of (array kind _) m = map (value_of kind) (unlisted m)
+value_of (field kind rest) m = (value_of kind (left_of (right_of m)), value_of rest (right_of m))
+value_of (last_field kind) m = value_of kind (left_of (right_of m))
+
+abbrev pub with_bits : Kind → ℕ → MirValue
+with_bits (unsigned size) n = int (unsigned_type size) (from_bits (unsigned_type size) n)
+with_bits (signed size) n = int (signed_type size) (from_bits (signed_type size) n)
+with_bits boolean n = MirValue.bool (eqb n 1)
+with_bits float32 n = MirValue.float binary32 n
+with_bits float64 n = MirValue.float binary64 n
+with_bits _ _ = MirValue.unit
+
+abbrev pub may_have : Kind → (bits : ℕ) → Bool
+may_have boolean n = ltb n 2
+may_have _ _ = true
+
+abbrev pub seen_with : (kind : Kind) (bits : ℕ) → Value kind
+seen_with kind n = value_of kind (scalar_model (with_bits kind n))
+
+abbrev pub AreBits : Kind → ℕ → Type 0
+AreBits kind n = n < 2 ^ bits (size_of kind) × (may_have kind n ≡ true)
+
+abbrev pub scalar_with : Kind → (bits : ℕ) → InRegister
+scalar_with float32 = InRegister.float size32
+scalar_with float64 = InRegister.float size64
+scalar_with kind = word (size_of kind)
+
+pub record IsScalar (kind : Kind) : Type 0 where
+  pub is_one : count_of kind ≡ 1
+  pub layout : Layout
+  pub is_found : scalar_layout x86_64 (ty_of kind) ≡ some layout
+  pub has_size : layout.size ≡ bytes (size_of kind)
+  pub decodes : (xs : Bytes)
+      → layout.decode xs
+        ≡ bind
+            (read_digits (bytes (size_of kind)) xs)
+            λ n. only_if (may_have kind n) (with_bits kind n)
+  pub is_passed : (it : Value kind) → scalar_of kind it ≡ scalar_with kind (number_at kind it 0)
+
+abbrev layout_by : Kind → Layout
+layout_by kind = or_else (bool_layout x86_64) (scalar_layout x86_64 (ty_of kind))
+
+abbrev Computed : Kind → Type 0
+Computed kind =
+    ◌≡◌ {A = ℕ × Option Layout × ℕ × (Bytes → Option MirValue) × (Value kind → InRegister)}
+      (count_of kind, scalar_layout x86_64 (ty_of kind), (layout_by kind).size,
+        (layout_by kind).decode, scalar_of kind)
+      (1, some (layout_by kind), bytes (size_of kind),
+        λ xs.
+          bind (read_digits (bytes (size_of kind)) xs)
+            λ n. only_if (may_have kind n) (with_bits kind n),
+        λ it. scalar_with kind (number_at kind it 0))
+
+computed : (kind : Kind) → has_parts kind ≡ false → Computed kind
+computed (unsigned size) _ = elim size as (λ it. Computed (unsigned it)) [
+  | size8 ↦ refl
+  | size16 ↦ refl
+  | size32 ↦ refl
+  | size64 ↦ refl
+]
+computed (signed size) _ = elim size as (λ it. Computed (signed it)) [
+  | size8 ↦ refl
+  | size16 ↦ refl
+  | size32 ↦ refl
+  | size64 ↦ refl
+]
+computed boolean _ = refl
+computed float32 _ = refl
+computed float64 _ = refl
+computed _ clash = absurd (cc only clash)
+
+pub as_a_scalar : (kind : Kind) → has_parts kind ≡ false → IsScalar kind
+as_a_scalar kind is_scalar =
+    let e = computed kind is_scalar in
+    record {
+      is_one = λ i. (e i).0;
+      layout = layout_by kind;
+      is_found = λ i. (e i).1;
+      has_size = λ i. (e i).2;
+      decodes = λ xs i. (e i).3 xs;
+      is_passed = λ it i. (e i).4 it;
+    }
+
+-- ## From bits to a value and back
+
+unsigned_width : (size : Size) → width (unsigned_type size) ≡ bits size
+unsigned_width = elim [ size8 ↦ refl | size16 ↦ refl | size32 ↦ refl | size64 ↦ refl ]
+
+signed_width : (size : Size) → width (signed_type size) ≡ bits size
+signed_width = elim [ size8 ↦ refl | size16 ↦ refl | size32 ↦ refl | size64 ↦ refl ]
+
+have_sizes : (size : Size)
+    → (int_size (unsigned_type size) ≡ some size) × (int_size (signed_type size) ≡ some size)
+have_sizes = elim [
+  | size8 ↦ (refl, refl)
+  | size16 ↦ (refl, refl)
+  | size32 ↦ (refl, refl)
+  | size64 ↦ (refl, refl)
+]
+
+unsigned_fits : (size : Size) (n : ℕ) → n < 2 ^ bits size → fits (unsigned_type size) (pos n) ≡ true
+unsigned_fits size8 _ small = grind only small
+unsigned_fits size16 _ small = grind only small
+unsigned_fits size32 _ small = grind only small
+unsigned_fits size64 _ small = grind only small
+
+seen_unsigned : (size : Size) (n : ℕ) → n < 2 ^ bits size → seen_with (unsigned size) n ≡ n
+seen_unsigned size n small =
+    let ty = unsigned_type size in
+    ap (λ b. number_of (scalar_model (int ty (cond b (pos n) (difference n (2 ^ width ty))))))
+      (unsigned_fits size n small)
+
+abbrev FitsIfValid : Size → ℤ → Type 0
+FitsIfValid size z =
+    (IsValid (signed size) z → fits (signed_type size) z ≡ true)
+    × (fits (signed_type size) z ≡ true → IsValid (signed size) z)
+
+signed_fits : (size : Size) (z : ℤ) → FitsIfValid size z
+signed_fits size8 (pos _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size8 (negsuc _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size16 (pos _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size16 (negsuc _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size32 (pos _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size32 (negsuc _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size64 (pos _) = (λ h. grind only h, λ h. grind only h)
+signed_fits size64 (negsuc _) = (λ h. grind only h, λ h. grind only h)
+
+decodes_signed :
+    (ty : IntTy) (z : ℤ) → fits ty z ≡ true → decode_signed ty (scalar_model (int ty z)) ≡ z
+decodes_signed _ (pos _) _ = refl
+decodes_signed ty (negsuc n) in_range = from_bits-to_bits ty (negsuc n) in_range
+
+abbrev pub IsRead : Kind → ℕ → Type 0
+IsRead kind n =
+    IsValid kind (seen_with kind n)
+    × (number_at kind (seen_with kind n) 0 ≡ n)
+    × (as_scalar (with_bits kind n) ≡ some (scalar_with kind n))
+    × (is_some (bind (scalar_layout x86_64 (ty_of kind)) λ it. it.encode 0 (with_bits kind n))
+        ≡ true)
+
+mod _ (ty : IntTy) (size : Size) (n : ℕ) (small : n < 2 ^ width ty) where
+  int_is_passed : int_size ty ≡ some size → as_scalar (int ty (from_bits ty n)) ≡ some (word size n)
+  int_is_passed e i = bind (e i) λ own. some (word own (to_bits-from_bits ty n small i))
+
+  int_encodes : is_some ((int_layout x86_64 ty).encode 0 (int ty (from_bits ty n))) ≡ true
+  int_encodes =
+      let same : eqb_IntTy ty ty ≡ true = elim ty as (λ it. eqb_IntTy it it ≡ true) [
+        | u8 ↦ refl
+        | _ ↦ refl
+      ] in
+      λ i. is_some (
+        only_if (same i && fits-from_bits ty n small i) (
+          number_bytes x86_64.endianness (width ty / 8) (to_bits ty (from_bits ty n))
+            no_provenance))
+
+passes_if : {A : Type 0} {b : Bool} (a : A) → b ≡ true → is_some (only_if b a) ≡ true
+passes_if a e i = is_some (only_if (e i) a)
+
+pub is_read : (kind : Kind) → has_parts kind ≡ false → (n : ℕ) → AreBits kind n → IsRead kind n
+is_read (unsigned size) _ n (small, _) =
+    let same = seen_unsigned size n small in
+    let narrow = subst (λ w. n < 2 ^ w) (sym (unsigned_width size)) small in
+    (subst (λ x. x < 2 ^ bits size) (sym same) small, same,
+      int_is_passed (unsigned_type size) size n narrow (have_sizes size).0,
+      int_encodes (unsigned_type size) size n narrow)
+is_read (signed size) _ n (small, _) =
+    let ty = signed_type size in
+    let narrow = subst (λ w. n < 2 ^ w) (sym (signed_width size)) small in
+    let in_range = fits-from_bits ty n narrow in
+    let same = decodes_signed ty (from_bits ty n) in_range in
+    (subst (IsValid (signed size)) (sym same) ((signed_fits size (from_bits ty n)).1 in_range),
+      (λ i. modulo (same i) (2 ^ sym (signed_width size) i)) ∙ to_bits-from_bits ty n narrow,
+      int_is_passed ty size n narrow (have_sizes size).1, int_encodes ty size n narrow)
+is_read boolean _ zero _ = (tt, refl, refl, refl)
+is_read boolean _ (suc zero) _ = (tt, refl, refl, refl)
+is_read boolean _ (suc (suc _)) (_, clash) = absurd (grind only clash)
+is_read float32 _ n (small, _) =
+    let same = to_bits-of_bits binary32 n small in
+    ((subst (λ x. x < 2 ^ 32) (sym same) small, ap (of_bits binary32) same), same, refl,
+      passes_if {b = ltb n (2 ^ 32)} _ (grind only small))
+is_read float64 _ n (small, _) =
+    let same = to_bits-of_bits binary64 n small in
+    ((subst (λ x. x < 2 ^ 64) (sym same) small, ap (of_bits binary64) same), same, refl,
+      passes_if {b = ltb n (2 ^ 64)} _ (grind only small))
+is_read _ clash _ _ = absurd (cc only clash)
+
+pub is_written : (kind : Kind)
+    → has_parts kind ≡ false
+    → (it : Value kind) → IsValid kind it
+    → AreBits kind (number_at kind it 0) × (seen_with kind (number_at kind it 0) ≡ it)
+is_written (unsigned size) _ n small = ((small, refl), seen_unsigned size n small)
+is_written (signed size) _ z is_valid =
+    let ty = signed_type size in
+    let in_range = (signed_fits size z).0 is_valid in
+    subst
+      (λ w.
+        (modulo z (2 ^ w) < 2 ^ w × (true ≡ true))
+        × (seen_with (signed size) (modulo z (2 ^ w)) ≡ z))
+      (signed_width size) ((to_bits-lt ty z, refl),
+        ap (λ x. decode_signed ty (scalar_model (int ty x))) (from_bits-to_bits ty z in_range)
+          ∙ decodes_signed ty z in_range)
+is_written boolean _ false _ = ((omega, refl), refl)
+is_written boolean _ true _ = ((omega, refl), refl)
+is_written float32 _ _ is_valid = ((is_valid.0, refl), is_valid.1)
+is_written float64 _ _ is_valid = ((is_valid.0, refl), is_valid.1)
+is_written _ clash _ _ = absurd (cc only clash)
+
+-- ## Results
+
+low_bits : (size : Size) (x n : ℕ) → n < 2 ^ bits size → low size x ≡ n → x % 2 ^ bits size ≡ n
+low_bits size64 _ _ small same = omega only (small, same)
+low_bits _ _ _ _ same = same
+
+in_result : (kind : Kind) (n : ℕ) (s : Registers)
+    → n < 2 ^ bits (size_of kind)
+    → Returns (some (scalar_with kind n)) s
+    → result_bits (ty_of kind) s % 2 ^ bits (size_of kind) ≡ n
+unfolding lane
+in_result (unsigned size8) n s = low_bits size8 (s.general rax) n
+in_result (unsigned size16) n s = low_bits size16 (s.general rax) n
+in_result (unsigned size32) n s = low_bits size32 (s.general rax) n
+in_result (unsigned size64) n s = low_bits size64 (s.general rax) n
+in_result (signed size8) n s = low_bits size8 (s.general rax) n
+in_result (signed size16) n s = low_bits size16 (s.general rax) n
+in_result (signed size32) n s = low_bits size32 (s.general rax) n
+in_result (signed size64) n s = low_bits size64 (s.general rax) n
+in_result boolean n s = low_bits size8 (s.general rax) n
+in_result float32 _ _ = λ _ same. omega only same
+in_result float64 _ _ = λ _ same. omega only same
+in_result kind n s = low_bits (size_of kind) (s.general rax) n
+
+pub is_returned : (kind : Kind)
+    → has_parts kind ≡ false
+    → (it : Value kind) → IsValid kind it
+    → (s : Registers) → Returns (some (scalar_of kind it)) s
+    → result_in (scalar (ty_of kind)) s ≡ some (with_bits kind (number_at kind it 0))
+is_returned kind is_scalar it is_valid s returns =
+    let has = as_a_scalar kind is_scalar in
+    let n = number_at kind it 0 in
+    let (small, may) = (is_written kind is_scalar it is_valid).0 in
+    let xs = digits (result_bits (ty_of kind) s) no_provenance in
+    let same =
+      in_result kind n s small (subst (λ x. Returns (some x) s) (has.is_passed it) returns) in
+    ap (λ o. bind o λ (layout : Layout). layout.decode xs) has.is_found
+    ∙ has.decodes xs
+    ∙ ap (λ o. bind o λ x. only_if (may_have kind x) (with_bits kind x))
+        (low_digits (size_of kind) _ ∙ ap some same)
+    ∙ ap (λ b. only_if b (with_bits kind n)) may

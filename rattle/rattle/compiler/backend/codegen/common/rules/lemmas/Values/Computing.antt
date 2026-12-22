@@ -1,0 +1,525 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Assignments of what an operator computes, and copies.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Inst, Operand as Word
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Floats.Casts use IsInRange, casting_bits
+use Rattle.o3_rules.specs.Lemmas.Images.Typing
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use
+    Evaluates, IsComputed, IsValid, IsWordOf, ReadsAs, has_word
+from Rattle.o3_rules.specs.Lemmas.Values.Giving use
+    IsOneAction, IsWordHome, first_piece, giving_rule, image_size, number_rule, sets_by_move,
+    word_at_home
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use
+    constant_number, gives_bits, image_of_number, image_of_typed, number_of_image, same_number,
+    unless_none
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use
+    constant_bytes, constant_has_image, constant_is_typed, is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Within use finds_less
+from Rattle.o3_tracking.specs.Activation use Public
+pub from Rattle.o3_tracking.specs.Copying use Copies, IsLike
+from Rattle.o3_tracking.specs.Homes use IsImage, Piece, in_pieces
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, size_of, this, types
+from Rattle.o3_tracking.specs.Numbers use
+    CanGive, IsNumberOf, IsResult, IsScalar, Spells, provenance_of
+from Rattle.o3_tracking.specs.Operands use constant_image, image_of
+from Rattle.o3_tracking.specs.Statements use DoesStatement
+from Rattle.o3_tracking.specs.Within use Finds, Taken
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use type_of, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Context, concrete, gives, has_type, type_layout
+from RattleDenotation.Expressions use
+    Locals, cast_by, evaluate, read, read_as, scalar_value, with_bits
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use pos
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Floats use some_nan
+from RattleLanguage.Layout use Layout, scalar_layout
+from RattleLanguage.Operators use constant_value, reinterpreted_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use Local, Operand, Rvalue, Ty, assign, constant, copy
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use Value, bits_type, byte, eqb_IntTy, fits, no_provenance, uninit
+from RattleMachine.Thread use Computation
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from native.Nat use pow-le-pow_right
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## An operand's word
+
+pub scalar_of_word : (value : Value) → has_word value ≡ true → IsScalar value
+scalar_of_word (Value.any_bytes _ _) never = absurd (cc only never)
+scalar_of_word (Value.aggregate _ _ _) never = absurd (cc only never)
+scalar_of_word _ _ = tt
+
+mod _ (declarations : Declarations) (is_x86 : declarations.target ≡ x86_64) where
+  encoded_as :
+      (ty : Ty) (layout : Layout) {value : Value} {image : Mir.Bytes}
+      (it : IsImage declarations value image)
+      → type_of value ≡ scalar ty
+      → scalar_layout x86_64 ty ≡ some layout
+      → (layout.encode it.nans value ≡ some image) × (it.layout.size ≡ layout.size)
+  encoded_as ty layout {value} it has_type has_layout =
+      let found : some it.layout ≡ some layout =
+        sym it.has_layout
+        ∙ ap (RattleLanguage.Layout.layout_of declarations) has_type
+        ∙ ap (λ target. scalar_layout target ty) is_x86
+        ∙ has_layout in
+      let same : it.layout ≡ layout = cc only found in
+      (ap (λ (own : Layout). own.encode it.nans value) (sym same) ∙ it.encodes,
+        ap (λ (own : Layout). own.size) same)
+
+  pub valid_of_image :
+      (value : Value) (image : Mir.Bytes) → IsImage declarations value image → IsValid value
+  valid_of_image (Value.int ty n) _ it =
+      let checks =
+        (only_if_found (eqb_IntTy ty ty && fits ty n) _
+          (encoded_as (Ty.int ty) _ it refl refl).0).0 in
+      grind_qf only checks
+  valid_of_image (Value.ptr pointer) _ it =
+      let checks =
+        (only_if_found (leb 0 pointer.address && ltb pointer.address (256 ^ 8)) _
+          (encoded_as Ty.raw_pointer _ it refl refl).0).0 in
+      grind_qf only checks
+  valid_of_image _ _ _ = tt
+
+  pub pointer_has_bytes :
+      (value : Value) (image : Mir.Bytes) (it : IsImage declarations value image)
+      (P : Value → Type 0)
+      → (provenance_of value ≡ no_provenance → P value)
+      → (0 < it.layout.size → P value)
+      → P value
+  pointer_has_bytes (Value.ptr _) _ it _ _ sized =
+      sized (omega only (encoded_as Ty.raw_pointer _ it refl refl).1)
+  pointer_has_bytes _ _ _ _ plain _ = plain refl
+
+  pub scalar_size : (value : Value) (image : Mir.Bytes) (it : IsImage declarations value image)
+      → IsScalar value
+      → it.layout.size ≤ 16
+  scalar_size Value.unit _ it _ = omega only (encoded_as Ty.unit _ it refl refl).1
+  scalar_size (Value.bool _) _ it _ = omega only (encoded_as Ty.bool _ it refl refl).1
+  scalar_size (Value.int ty _) _ it _ =
+      let size = (encoded_as (Ty.int ty) _ it refl refl).1 in grind_qf only size
+  scalar_size (Value.float format _) _ it _ =
+      let size = (encoded_as (Ty.float format) _ it refl refl).1 in grind_qf only size
+  scalar_size (Value.maybe_nan format _) _ it _ =
+      let size = (encoded_as (Ty.maybe_nan format) _ it refl refl).1 in grind_qf only size
+  scalar_size (Value.ptr _) _ it _ = omega only (encoded_as Ty.raw_pointer _ it refl refl).1
+  scalar_size _ _ _ never = absurd never
+
+pub record IsConstantWord (bits : ℕ) (value : Value) : Type 0 where
+  pub is_number : IsNumberOf bits value
+  pub is_valid : IsValid value
+  pub is_plain : provenance_of value ≡ no_provenance
+
+pub constant_word : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → context.declarations.target ≡ x86_64
+    → scalar_value context ty bits ≡ some value
+    → has_word value ≡ true
+    → IsConstantWord bits value
+constant_word context ty bits value is_x86 found has_one =
+    let made : Concrete → Option Value = elim [
+      | scalar known ↦ constant_value known bits
+      | maybe_uninit_of inner ↦
+          bind (type_layout context ty)
+            λ layout. only_if (eqb bits 0) (Value.any_bytes inner (repeat layout.size uninit))
+      | _ ↦ none
+    ] in
+    let (first, is_made, checked) =
+      bind_found (bind (concrete context ty) made) (λ it. only_if (has_type context it ty) it)
+        found in
+    let (is_typed, same) = only_if_found (has_type context first ty) first checked in
+    let (image, is_image, _, _, _) =
+      image_of_typed context value ty (subst (λ it. has_type context it ty ≡ true) same is_typed) in
+    let (own, _, is_own) = bind_found (concrete context ty) made is_made in
+    let by_type : (it : Concrete) → made it ≡ some value → IsConstantWord bits value = elim [
+      | scalar known ↦ λ built.
+          let is_constant =
+            constant_number context.declarations is_x86 known bits value image built is_image in
+          record {
+            is_number = is_constant.is_number;
+            is_valid = valid_of_image context.declarations is_x86 value image is_image;
+            is_plain = is_constant.is_plain;
+          }
+      | maybe_uninit_of inner ↦ λ built.
+          let (_, _, any) = bind_found (type_layout context ty) _ built in
+          absurd (cc only (ap has_word (only_if_found (eqb bits 0) _ any).1 ∙ has_one))
+      | _ ↦ λ never. absurd (cc only never)
+    ] in
+    by_type own (is_own ∙ ap some same)
+
+constant_spells : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → context.declarations.target ≡ x86_64
+    → scalar_value context ty bits ≡ some value
+    → has_word value ≡ true
+    → Spells bits value (value_size context.declarations value) (constant_image context ty bits)
+constant_spells context ty bits value is_x86 found has_one =
+    let own = constant_word context ty bits value is_x86 found has_one in
+    let is_image = constant_has_image context is_x86 ty bits value found in
+    let size = Typing.image_size context.declarations is_image in
+    let typed =
+      typed_size context ty value (constant_is_typed context is_x86 ty bits value found) in
+    let (_, _, has) =
+      image_of_number context.declarations is_x86 bits value _ is_image own.is_number in
+    let (_, spells) =
+      number_of_image context.declarations is_x86 value _ is_image (scalar_of_word value has_one) in
+    record {
+      is_number = own.is_number;
+      is_small = rw size has.is_small;
+      each = λ i inside. elim (constant_bytes context is_x86 ty bits value found) [
+        | inl (_, _, each) ↦
+            each i (omega only (inside, typed)) ∙ ap (byte (word_bytes bits i)) (sym own.is_plain)
+        | inr (_, each) ↦
+            absurd (cc only (sym (each i) ∙ spells.each i (omega only (inside, size))))
+      ];
+    }
+
+mod _ (it : Run) where
+  -- A scalar's first eight bytes are in this register, and a short one has no others.
+  abbrev pub HasRegister : Local → (register : ℕ) → Type 0
+  HasRegister local register =
+      (ty : Ty) (value : Value)
+      → get_elem? (types it) local ≡ some ty
+      → has_type it.context value ty ≡ true
+      → has_word value ≡ true
+      → (rest : List Piece) × (it.plan.home local
+          ≡ in_pieces (first_piece (min 8 (size_of it local)) register ∷ rest))
+        × (size_of it local ≤ 8 → rest ≡ [])
+
+  abbrev pub IsWordFor : Operand → Word → Type 0
+  IsWordFor (copy local) word =
+      (register : ℕ) × (word ≡ Word.Reg (record { id = register })) × HasRegister local register
+  IsWordFor (constant _ bits) word =
+      (n : ℕ) × (word ≡ Word.Imm n) × (n % 2 ^ 64 ≡ bits % 2 ^ 64) × (bits < 2 ^ 64 → n ≡ bits)
+
+  abbrev pub IsShown : Known → Regs → Type 0
+  IsShown known regs = (now : MirState) × (bytes : Bytes) × Shows it known now regs bytes
+
+  mod _ {scope : Scope} {known : Known} {now : MirState}
+      (settled : IsSettled it scope known now) where
+    pub word_of_operand : (source : Operand) (word : Word) (value : Value)
+        → IsWordFor source word
+        → read it.context known.locals source ≡ some value
+        → has_word value ≡ true
+        → (n : ℕ) × (is_word : IsWordOf n value) × Spells is_word.number value
+            (value_size it.context.declarations value)
+            (image_of it.context known source)
+          × ((later : MirState) (regs : Regs) (bytes : Bytes)
+              → Shows it known later regs bytes
+              → (operand regs word ≡ n) × Public (this it) later (provenance_of value))
+    word_of_operand (copy local) word value (register, is_word, has_register) found has_one =
+        let own = settled.values local value found in
+        let image = known.images local in
+        let (rest, home, _) = has_register own.ty value own.exists own.is_typed has_one in
+        let (n, spells, shown) =
+          word_at_home it local value register rest settled found (scalar_of_word value has_one)
+            home in
+        let size = image_size it local own.ty value image own.exists own.is_typed own.has_image in
+        (n % 2 ^ 64,
+          record {
+            number = n;
+            is_number = spells.is_number;
+            is_valid =
+                valid_of_image it.context.declarations (is_for_x86 it) value image own.has_image;
+            is_low = omega only;
+            is_all = λ is_small. omega only is_small;
+          },
+          subst⁻¹ (λ own_size. Spells n value own_size image)
+            (Typing.image_size it.context.declarations own.has_image ∙ size) spells,
+          λ later regs bytes shows. (ap (operand regs) is_word ∙ (shown later regs bytes shows).0,
+            pointer_has_bytes it.context.declarations (is_for_x86 it) value image own.has_image
+              (λ own. Public (this it) later (provenance_of own))
+              (λ is_plain. subst⁻¹ (Public (this it) later) is_plain tt)
+              λ has_bytes. (shown later regs bytes shows).1 (omega only (has_bytes, size))))
+    word_of_operand (constant ty bits) word value (n, is_word, is_low, is_all) found has_one =
+        let own = constant_word it.context ty bits value (is_for_x86 it) found has_one in
+        (n,
+          record {
+            number = bits;
+            is_number = own.is_number;
+            is_valid = own.is_valid;
+            is_low = is_low;
+            is_all = is_all;
+          },
+          constant_spells it.context ty bits value (is_for_x86 it) found has_one,
+          λ later regs _ _.
+            (ap (operand regs) is_word, subst⁻¹ (Public (this it) later) own.is_plain tt))
+
+    pub reads_word : (source : Operand) (word : Word)
+        → IsWordFor source word
+        → ReadsAs it.context known.locals (IsShown known) source word
+    reads_word source word is_word value found has_one =
+        let (n, is_it, _, shown) = word_of_operand source word value is_word found has_one in
+        (n, is_it, λ regs (later, bytes, shows). (shown later regs bytes shows).0)
+
+  -- ## Computing
+
+  -- The code gets to its end if each state has what it needs, and MIR stands still.
+  abbrev pub Calculates :
+      Taken → (from to : Code) → Word → (needs : Regs → Bool) (result : Regs → ℕ) → Type 1
+  Calculates taken from to word needs result =
+      (known : Known) (now : MirState) (tree : Computation)
+      → ((regs : Regs) (bytes : Bytes) → Shows it known now regs bytes → needs regs ≡ true)
+      → Finds it taken from to known now tree (λ _ _. Unit) {Answer = Unit {0}} (λ _. tree)
+          (λ _ _. Unit) λ _ _ regs _. operand regs word ≡ result regs
+
+pub evaluation_rule :
+    (it : Run) (scope : Scope) (targets : List ℕ) (taken : Taken) (from to : Code) (target : Local)
+    (rvalue : Rvalue) (register : ℕ) (word : Word) (needs : Regs → Bool) (result : Regs → ℕ)
+    → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+    → scope.owned target ≡ none
+    → IsOneAction rvalue
+    → IsWordHome it target register
+    → ((known : Known) (now : MirState)
+        → IsSettled it scope known now
+        → Evaluates it.context known.locals (IsShown it known) needs result rvalue)
+    → Calculates it taken from
+        (Mid.plain (Inst.Move (record { id = register }) word) ∷ to.0, to.1)
+        word needs result
+    → DoesStatement it scope targets (assign target rvalue) from to
+evaluation_rule it scope targets taken from to target rvalue register word needs result fits is_free
+      is_plain has_home evaluates calculates =
+    number_rule it scope targets taken from to target rvalue register word
+      (λ known. IsComputed it.context known.locals (IsShown it known) needs result) fits is_free
+      is_plain has_home evaluates
+      λ known now tree n value computed.
+        finds_less
+          (calculates known now tree λ regs bytes shows. (computed.each regs (now, bytes, shows)).0)
+          (λ _ _ _ _. tt)
+          λ _ later _ _. (tt, refl, tt,
+            λ regs bytes shows is_result. (is_result ∙ (computed.each regs (later, bytes, shows)).1,
+              subst⁻¹ (Public (this it) later) computed.is_plain tt))
+
+-- ## Copies
+
+read_of_read_as : (context : Context) (locals : Locals) (ty : Ty) (source : Operand) (value : Value)
+    → read_as context locals ty source ≡ some value
+    → read context locals source ≡ some value
+read_of_read_as context locals ty source _ found =
+    let (own, is_read, checked) =
+      bind_found (read context locals source) (λ it. only_if (has_type context it ty) it) found in
+    is_read ∙ ap some (only_if_found (has_type context own ty) own checked).1
+
+-- The two are numbers of as many bytes.
+record AreAlike (declarations : Declarations) (value new : Value) : Type 0 where
+  same_size : value_size declarations new ≡ value_size declarations value
+  have_words : (has_word value ≡ true) × (has_word new ≡ true)
+  same_provenance : provenance_of new ≡ provenance_of value
+
+bits_are_alike : (declarations : Declarations) (to : Ty) (value new : Value)
+    → reinterpreted_value to value ≡ some new
+    → AreAlike declarations value new
+bits_are_alike declarations (Ty.int ty) (Value.float format bits) _ found =
+    let (is_type, same) = only_if_found (eqb_IntTy ty (bits_type format)) _ found in
+    subst (AreAlike declarations (Value.float format bits)) same (record {
+      same_size = rw (eq_of_eqb_IntTy ty (bits_type format) is_type);
+      have_words = (refl, refl);
+      same_provenance = refl;
+    })
+bits_are_alike declarations (Ty.float format) (Value.int ty (pos bits)) _ found =
+    let (is_type, same) = only_if_found (eqb_IntTy ty (bits_type format)) _ found in
+    subst (AreAlike declarations (Value.int ty (pos bits))) same (record {
+      same_size = rw (eq_of_eqb_IntTy ty (bits_type format) is_type);
+      have_words = (refl, refl);
+      same_provenance = refl;
+    })
+bits_are_alike _ _ _ _ never = absurd (cc only never)
+
+in_range : (value : Value) → IsValid value → IsInRange value
+in_range (Value.int _ _) fits = fits
+in_range _ _ = tt
+
+mod _ (it : Run) {scope : Scope} {known : Known} {now : MirState} (source : Operand) (value : Value)
+    (settled : IsSettled it scope known now)
+    (found : read it.context known.locals source ≡ some value) where
+  -- The number that the operand's image spells.
+  number_read :
+      IsScalar value
+      → (n : ℕ) × IsNumberOf n value
+        × IsValid value
+        × ((new : Value)
+            → IsNumberOf n new
+            → AreAlike it.context.declarations value new
+            → (other : Mir.Bytes) → IsImage it.context.declarations new other
+            → IsLike it known source value new)
+  number_read is_scalar =
+      let program = it.context.declarations in
+      let own = (is_read source value (is_for_x86 it) settled found).is_image in
+      let (n, spells) = number_of_image program (is_for_x86 it) value _ own is_scalar in
+      (n, spells.is_number, valid_of_image program (is_for_x86 it) value _ own,
+        λ new is_number alike other is_other.
+          let (image, is_image, has) =
+            image_of_number program (is_for_x86 it) n new other is_other is_number in
+          let size = Typing.image_size program own in
+          let new_size = Typing.image_size program is_other in
+          record {
+            image = image;
+            is_image = is_image;
+            same_size = alike.same_size;
+            same_bytes = λ i inside.
+                has.each i (omega only (inside, new_size, alike.same_size))
+                ∙ ap (byte (word_bytes n i)) alike.same_provenance
+                ∙ sym (spells.each i (omega only (inside, size)));
+            same_kind = inr alike.have_words;
+          })
+
+mod _ (it : Run) (scope : Scope) (targets : List ℕ) (taken : Taken) (from to : Code)
+    (target : Local) (source : Operand)
+    (fits : (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area))
+    (is_free : scope.owned target ≡ none) (copies : Copies it taken from to target source) where
+  abbrev IsCopy : Known → Value → Type 0
+  IsCopy known new =
+      (value : Value) × (read it.context known.locals source ≡ some value)
+      × ((other : Mir.Bytes)
+          → IsImage it.context.declarations new other
+          → IsLike it known source value new)
+
+  like_rule : (rvalue : Rvalue)
+      → IsOneAction rvalue
+      → ((known : Known) (now : MirState)
+          → IsSettled it scope known now
+          → CanGive (IsCopy known) (evaluate it.context known.locals rvalue))
+      → DoesStatement it scope targets (assign target rvalue) from to
+  like_rule rvalue is_plain gives =
+      giving_rule it scope targets taken from to target rvalue IsCopy fits is_free is_plain gives
+        λ known now new (value, found, is_like) inner ty any_bytes room settled exists is_typed.
+          let (other, is_image, _, _, _) = image_of_typed it.context new ty is_typed in
+          copies known now value new found (is_like other is_image) inner ty any_bytes room settled
+            exists is_typed
+
+  pub copy_rule : DoesStatement it scope targets (assign target (Rvalue.operand source)) from to
+  copy_rule = like_rule (Rvalue.operand source) tt λ known now settled.
+      unless_none (CanGive (IsCopy known)) tt (read it.context known.locals source) gives
+        λ value found. (value, found,
+          λ _ _. record {
+            image = image_of it.context known source;
+            is_image = (is_read source value (is_for_x86 it) settled found).is_image;
+            same_size = refl;
+            same_bytes = λ _ _. refl;
+            same_kind = inl refl;
+          })
+
+  pub bit_cast_rule : (own other : Ty)
+      → DoesStatement it scope targets (assign target (Rvalue.bit_cast own other source)) from to
+  bit_cast_rule own other = like_rule (Rvalue.bit_cast own other source) tt λ known now settled.
+      unless_none (CanGive (IsCopy known)) tt
+        (cast_by it.context known.locals reinterpreted_value own other source) gives
+        λ new is_cast.
+          let (value, is_typed, converted) =
+            bind_found (read_as it.context known.locals own source) _ is_cast in
+          let convert : Concrete → Option Value = elim [
+            | scalar known_type ↦ reinterpreted_value known_type value
+            | _ ↦ none
+          ] in
+          let (ty, _, is_bits) = bind_found (concrete it.context other) convert converted in
+          let found = read_of_read_as it.context known.locals own source value is_typed in
+          let by_type : (made : Concrete) → convert made ≡ some new → IsCopy known new = elim [
+            | scalar known_type ↦ λ same.
+                let alike = bits_are_alike it.context.declarations known_type value new same in
+                let (n, is_number, is_valid, is_like) =
+                  number_read it source value settled found
+                    (scalar_of_word value alike.have_words.0) in
+                let keeps_bits =
+                  subst (IsResult true n) same
+                    (casting_bits known_type value n (in_range value is_valid) is_number) in
+                (value, found, is_like new keeps_bits.1 alike)
+            | _ ↦ λ never. absurd (cc only never)
+          ] in
+          by_type ty is_bits
+
+  chosen : (known : Known) (now : MirState)
+      → IsSettled it scope known now
+      → (value : Value) → read it.context known.locals source ≡ some value
+      → CanGive (IsCopy known) (with_bits value)
+  chosen known _ settled (Value.maybe_nan own (some bits)) found =
+      let value = Value.maybe_nan own (some bits) in
+      let (n, is_number, _, is_like) = number_read it source value settled found tt in
+      (value, found,
+        is_like (Value.float own bits) (gives_bits true n value (refl, is_number)).1
+          (record { same_size = refl; have_words = (refl, refl); same_provenance = refl }))
+  chosen known _ settled (Value.maybe_nan own none) found =
+      let value = Value.maybe_nan own none in
+      let (n, is_number, _, is_like) = number_read it source value settled found tt in
+      let (choice, (_, is_chosen)) = gives_bits true n value (refl, is_number) in
+      (choice, (value, found,
+        is_like (Value.float own (some_nan own choice)) is_chosen
+          (record { same_size = refl; have_words = (refl, refl); same_provenance = refl })))
+  chosen _ _ _ _ _ = tt
+
+  pub choice_rule : (format : Format)
+      → DoesStatement it scope targets (assign target (Rvalue.choose_bits format source)) from to
+  choice_rule format = like_rule (Rvalue.choose_bits format source) tt λ known now settled.
+      unless_none (CanGive (IsCopy known)) tt
+        (read_as it.context known.locals (Ty.maybe_nan format) source) with_bits
+        λ value is_typed.
+          chosen known now settled value
+            (read_of_read_as it.context known.locals (Ty.maybe_nan format) source value is_typed)
+
+-- A value that takes one register, or none.
+pub copies_by_move :
+    (it : Run) (taken : Taken) (to : Code) (target : Local) (source : Operand) (register : ℕ)
+    (word : Word)
+    → IsWordFor it source word
+    → IsWordHome it target register
+    → ((scope : Scope) (known : Known) (now : MirState) (value : Value)
+        → IsSettled it scope known now
+        → read it.context known.locals source ≡ some value
+        → IsScalar value × (value_size it.context.declarations value ≤ 8))
+    → Copies it taken
+        (Mid.plain (Inst.Move (record { id = register }) word) ∷ to.0, to.1)
+        to target source
+copies_by_move it taken to target source register word is_word has_home is_short known now value new
+      found is_like scope ty any_bytes room settled =
+    let program = it.context.declarations in
+    let (is_scalar, fits) = is_short scope known now value settled found in
+    let either : (has_word value ≡ true → has_word new ≡ true)
+        × (has_word new ≡ true → has_word value ≡ true)
+        × IsScalar new =
+      elim is_like.same_kind [
+        | inl same ↦ rw same (λ has. has, λ has. has, is_scalar)
+        | inr (first, second) ↦ (λ _. second, λ _. first, scalar_of_word new second)
+      ] in
+    let (n, spells) = number_of_image program (is_for_x86 it) new _ is_like.is_image either.2 in
+    let size = sym (Typing.image_size program is_like.is_image) ∙ is_like.same_size in
+    sets_by_move it taken known now to target register word new n _ spells.is_number has_home
+      (λ regs bytes shows _ has_one.
+        let (found_word, is_it, has, shown) =
+          word_of_operand it settled source word value is_word found (either.1 has_one) in
+        let each : (i : ℕ)
+            → i < value_size program value
+            → byte (word_bytes n i) (provenance_of new)
+              ≡ byte (word_bytes is_it.number i) (provenance_of value) =
+          λ i inside.
+            sym (spells.each i (omega only (inside, size)))
+            ∙ is_like.same_bytes i inside
+            ∙ has.each i inside in
+        let same : is_it.number ≡ n =
+          same_number (value_size program value) is_it.number n has.is_small
+            (rw (← size) spells.is_small) λ i inside. cc only (each i inside) in
+        let below : 256 ^ value_size program value ≤ 256 ^ 8 =
+          pow-le-pow_right omega {j = 8} fits in
+        ((shown now regs bytes shows).0 ∙ is_it.is_all (omega only (has.is_small, below)) ∙ same,
+          pointer_has_bytes program (is_for_x86 it) new _ is_like.is_image
+            (λ own. Public (this it) now (provenance_of own))
+            (λ is_plain. subst⁻¹ (Public (this it) now) is_plain tt)
+            λ has_bytes.
+              let alike : provenance_of new ≡ provenance_of value =
+                cc only (each 0 (omega only (has_bytes, size))) in
+              subst⁻¹ (Public (this it) now) alike (shown now regs bytes shows).1))
+      scope ty any_bytes room settled

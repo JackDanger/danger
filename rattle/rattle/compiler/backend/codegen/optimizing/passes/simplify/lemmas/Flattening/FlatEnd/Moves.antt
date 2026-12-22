@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The source's moves to join registers, and the target's selects.
+from Prim.Native.Nat use ℕ
+from Rattle.mid.specs.Graph use End, Graph, Line, plain
+from Rattle.mid.specs.Meaning use Effect, Regs, effect, havoc, nothing, operand, set, write
+from Rattle.mid.types use Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Uses use All, inputs, output
+from Rattle.walk_theory.specs.Defined use regs_of_all, sames
+from Rattle.walk_theory.specs.Facts use
+    Fact, Sound, current, is, loaded, never, same, tested, within
+from Rattle.walk_theory.specs.Leaves use Gives, Rule
+from Rattle.walk_theory.specs.Lemmas.Defined use All-with, Bool-cases, all_of
+from Rattle.walk_theory.specs.Lemmas.Kept use Rule-skip, reads_same
+from Rattle.walk_theory.specs.Lemmas.Lines use in_without, is_of, without, without_sub, writes_one
+from Rattle.walk_theory.specs.Lemmas.Named use named_Rule
+from Rattle.walk_theory.specs.Lemmas.Values use Pure, value_hoisted
+from Rattle.walk_theory.specs.Lemmas.Walks use member
+from Rattle.walk_theory.specs.Walked use
+    NotIn, SourceClear, SourceFree, TargetClear, TargetFree, Tree, Visible, Walk, ◌∈◌
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, eq_of_Passes-eqb, false_unless_Passes
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- a move to a join register
+abbrev pub mv : Reg × Operand → Inst
+mv p = Inst.Move p.0 p.1
+
+-- the end of a block: moves to join registers, with Nop anywhere
+-- Moves to join registers that the walk does not follow are dropped: no run reads them, and their
+-- registers are none of the others.
+pub data MoveLines : List Line → List (Reg × Operand) → List ℕ → Type 0 where
+  m_nil : MoveLines [] [] []
+  m_nop : {xs : List Line} {ps : List (Reg × Operand)} {ds : List ℕ}
+      → MoveLines xs ps ds
+      → MoveLines (plain Inst.Nop ∷ xs) ps ds
+  m_move : (p : Reg × Operand) {xs : List Line} {ps : List (Reg × Operand)} {ds : List ℕ}
+      → ¬ (p.0.id ∈ ds)
+      → MoveLines xs ps ds
+      → MoveLines (plain (mv p) ∷ xs) (p ∷ ps) ds
+  m_drop : (p : Reg × Operand) {xs : List Line} {ps : List (Reg × Operand)} {ds : List ℕ}
+      → MoveLines xs ps ds
+      → MoveLines (plain (mv p) ∷ xs) ps (p.0.id ∷ ds)
+
+-- the last value that the moves give the register
+abbrev pub last_of : List (Reg × Operand) → ℕ → Option Operand
+last_of [] r = none
+last_of (p ∷ ps) r = elim (last_of ps r) [
+  | none ↦ cond (eqb p.0.id r) (some p.1) none
+  | some o ↦ some o
+]
+
+abbrev word_of : Effect → ℕ
+word_of nothing = 0
+word_of (set d v) = v
+word_of (havoc d) = 0
+word_of (write n) = 0
+
+-- a move runs on the source alone: the target's operand holds what the source's register now does
+Gives-moved : (fs : List Fact) (d : Reg) (a : Operand) → Gives fs (Inst.Move d a) [] a []
+unfolding effect
+Gives-moved fs d a area ρ ρ' ε m under r v e = (ap word_of (some-injective _ _ e), tt)
+
+abbrev pub of_operand : Operand → List Fact
+of_operand a = sames (regs_of_all [ a ])
+
+pub Rule-moved : (d : Reg) (a : Operand) → Rule (of_operand a) (Inst.Move d a) [] [ same d.id a ]
+Rule-moved d a =
+    named_Rule (of_operand a) [] (Inst.Move d a) (Inst.Move d a) [] a d.id tt refl refl
+      (λ area ρ ρ' ε m under. reads_same area ρ ρ' ε m [ a ] under.1) tt
+      (Gives-moved (of_operand a) d a)
+
+-- a move that no fact follows
+Rule-dropped : (d : Reg) (a : Operand) → Rule [] (Inst.Move d a) [] []
+unfolding effect
+Rule-dropped d a area ρ ρ' ε m under e p =
+    let is_e : set d.id (operand ρ a) ≡ e = some-injective _ e p in rw (← is_e) (refl, (0, tt))
+
+-- what the walk keeps over moves: the facts that name none of their registers, and each register's
+-- last value
+pub record Carried (ps : List (Reg × Operand)) (ds : List ℕ) (local l₂ : List Fact) : Type 0 where
+  pub keep : (f : Fact)
+      → f ∈ local
+      → ((p : Reg × Operand) → p ∈ ps → is_of p.0.id f ≡ false)
+      → ((d : ℕ) → d ∈ ds → is_of d f ≡ false)
+      → f ∈ l₂
+  pub last : (r : ℕ) (o : Operand) → last_of ps r ≡ some o → same r o ∈ l₂
+  pub only :
+      (f : Fact) → f ∈ l₂ → f ∈ local ⊎ ((p : Reg × Operand) × (p ∈ ps) × (f ≡ same p.0.id p.1))
+
+T_false : (v : Bool) → v ≡ false → Passes v → ⊥
+T_false v e t = rw e at t
+
+t_true : (v : Bool) → Passes v → v ≡ true
+t_true true t = refl
+t_true false t = absurd t
+
+pub eqb-true : (a : ℕ) → eqb a a ≡ true
+eqb-true a = t_true (eqb a a) (Passes-eqb_self a)
+
+src_free : (j : ℕ) (f : Fact) → is_of j f ≡ false → SourceFree j f
+src_free j (same s o) h = λ e. T_false (eqb s j) h (rw e (Passes-eqb_self j))
+src_free j (is d i) h = tt
+src_free j (within o k) h = tt
+src_free j (tested t v) h = tt
+src_free j never h = tt
+src_free j (current e) h = tt
+src_free j (loaded e o w a) h = tt
+
+last_none : (ps : List (Reg × Operand)) (r : ℕ)
+    → last_of ps r ≡ none
+    → (q : Reg × Operand) → q ∈ ps
+    → ¬ (q.0.id ≡ r)
+last_none [] r e q m = absurd (Memᴰ.not-nil m)
+last_none (p ∷ ps) r e q m =
+    let rest : last_of ps r ≡ none = by (last_of ps r) refl in
+    elim (Memᴰ.cases_cons m) [
+      | inl same_p ↦ λ same_r.
+          let is_id : p.0.id ≡ r = ap (λ (z : Reg × Operand). z.0.id) (sym same_p) ∙ same_r in
+          let t : eqb p.0.id r ≡ true = t_true (eqb p.0.id r) (rw is_id (Passes-eqb_self r)) in
+          none-ne-some p.1 (sym e ∙ rw (rest, t) refl)
+      | inr k ↦ last_none ps r rest q k
+    ]
+  where
+    by : (o : Option Operand) → last_of ps r ≡ o → o ≡ none
+    by none u = refl
+    by (some v) u = absurd (none-ne-some v (sym e ∙ rw u refl))
+
+Carried-drop : (p : Reg × Operand) (ps : List (Reg × Operand)) (ds : List ℕ) (local l₂ : List Fact)
+    → Carried ps ds (without p.0.id local) l₂
+    → Carried ps (p.0.id ∷ ds) local l₂
+Carried-drop p ps ds local l₂ c = record {
+  keep = λ f m h u.
+      c.keep f (in_without p.0.id local f m (u p.0.id (Memᴰ.head refl))) h λ d k. u d (Memᴰ.tail k);
+  last = c.last;
+  only = λ f m. elim (c.only f m) [ inl u ↦ inl (without_sub p.0.id local f u).0 | inr w ↦ inr w ];
+}
+
+Carried-step : (p : Reg × Operand) (ps : List (Reg × Operand)) (ds : List ℕ) (local l₂ : List Fact)
+    → ¬ (p.0.id ∈ ds)
+    → Carried ps ds (same p.0.id p.1 ∷ without p.0.id local) l₂
+    → Carried (p ∷ ps) ds local l₂
+Carried-step p ps ds local l₂ away c = record {
+  keep = λ f m h u.
+      c.keep f (Memᴰ.tail (in_without p.0.id local f m (h p (Memᴰ.head refl))))
+        (λ q k. h q (Memᴰ.tail k)) u;
+  last = λ r o e. by r o (last_of ps r) refl e;
+  only = λ f m. elim (c.only f m) [
+    | inl u ↦ elim (Memᴰ.cases_cons u) [
+      | inl is_p ↦ inr (p, Memᴰ.head refl, is_p)
+      | inr k ↦ inl (without_sub p.0.id local f k).0
+    ]
+    | inr w ↦ let (q, k, is_q) = w in inr (q, Memᴰ.tail k, is_q)
+  ];
+}
+  where
+    by : (r : ℕ) (o : Operand) (v : Option Operand)
+        → last_of ps r ≡ v
+        → last_of (p ∷ ps) r ≡ some o
+        → same r o ∈ l₂
+    by r o (some v) u e = c.last r o (u ∙ ap (λ (z : Option Operand). z) (rw u at e))
+    by r o none u e =
+        let w : cond (eqb p.0.id r) (some p.1) none ≡ some o = rw u at e in
+        elim (Bool-cases (eqb p.0.id r)) [
+          | inl t ↦
+              let is_r : p.0.id ≡ r = eq_of_Passes-eqb p.0.id r (rw t tt) in
+              let is_o : p.1 ≡ o = some-injective _ o (rw t at w) in
+              rw (← is_r, ← is_o)
+                (c.keep (same p.0.id p.1) (Memᴰ.head refl)
+                  (λ q k.
+                    false_unless_Passes (eqb p.0.id q.0.id)
+                      λ h. last_none ps r u q k (sym (eq_of_Passes-eqb p.0.id q.0.id h) ∙ is_r))
+                  λ d k.
+                    false_unless_Passes (eqb p.0.id d)
+                      λ h. away (rw (eq_of_Passes-eqb p.0.id d h) k))
+          | inr f ↦ absurd (none-ne-some o (rw f at w))
+        ]
+
+mod _ (T : Tree) (b : ℕ) (G : Graph) (e' e : End) (xs ls : List Line) where
+  Visible-up :
+      (K l : List Fact) → All (λ f. f ∈ l) K → (f : Fact) → Visible T b K f → Visible T b l f
+  Visible-up K l s f (Visible.now m) = Visible.now (member (λ g. g ∈ l) K f m s)
+  Visible-up K l s f (Visible.listed a st m) = Visible.listed a st m
+
+  -- the facts K name none of the moves' registers, and show what the moves read
+  pub moves_Walk : {zs : List Line} {ps : List (Reg × Operand)} {ds : List ℕ}
+      → MoveLines zs ps ds
+      → (K local : List Fact) → All (λ f. f ∈ local) K
+      → ((p : Reg × Operand) (f : Fact) → p ∈ ps → f ∈ K → is_of p.0.id f ≡ false)
+      → ((d : ℕ) (f : Fact) → d ∈ ds → f ∈ K → is_of d f ≡ false)
+      → ((p : Reg × Operand) → p ∈ ps → All (Visible T b K) (of_operand p.1))
+      → ((l₂ : List Fact) → Carried ps ds local l₂ → Walk T b G e' e l₂ xs ls)
+      → Walk T b G e' e local (zs ++ xs) ls
+  moves_Walk m_nil K local sub free gone seen rest =
+      rest local record {
+        keep = λ f m h u. m;
+        last = λ r o q. absurd (none-ne-some o q);
+        only = λ f m. inl m;
+      }
+  moves_Walk (m_nop M) K local sub free gone seen rest =
+      Walk.line [] [] [] tt Rule-skip
+        (all_of (SourceClear [ plain Inst.Nop ]) local λ f m. (tt, tt))
+        (all_of (TargetClear []) local λ f m. tt) (moves_Walk M K local sub free gone seen rest)
+  moves_Walk (m_move p {ps = ps} {ds = ds} away M) K local sub free gone seen rest =
+      let kept = without p.0.id local in
+      let clean : All (SourceClear [ plain (mv p) ]) kept =
+        all_of _ kept λ f m. ((src_free p.0.id f (without_sub p.0.id local f m).1, tt), tt) in
+      let in_kept : All (λ f. f ∈ kept) K = all_of _ K λ f m.
+        in_without p.0.id local f (member (λ g. g ∈ local) K f m sub)
+          (free p f (Memᴰ.head refl) m) in
+      let vis : All (Visible T b kept) (of_operand p.1) =
+        All-with _ _ (of_operand p.1) (λ f m v. Visible-up K kept in_kept f v)
+          (seen p (Memᴰ.head refl)) in
+      Walk.forgets (all_of _ kept λ f m. (without_sub p.0.id local f m).0) (
+        Walk.line (of_operand p.1) [ same p.0.id p.1 ] [] vis (Rule-moved p.0 p.1) clean
+          (all_of _ kept λ f m. tt)
+          (moves_Walk M K (same p.0.id p.1 ∷ kept) (All-with _ _ K (λ f m v. Memᴰ.tail v) in_kept)
+            (λ q f k m. free q f (Memᴰ.tail k) m) gone (λ q k. seen q (Memᴰ.tail k))
+            λ l₂ c. rest l₂ (Carried-step p ps ds local l₂ away c)))
+  moves_Walk (m_drop p {ps = ps} {ds = ds} M) K local sub free gone seen rest =
+      let kept = without p.0.id local in
+      let clean : All (SourceClear [ plain (mv p) ]) kept =
+        all_of _ kept λ f m. ((src_free p.0.id f (without_sub p.0.id local f m).1, tt), tt) in
+      let in_kept : All (λ f. f ∈ kept) K = all_of _ K λ f m.
+        in_without p.0.id local f (member (λ g. g ∈ local) K f m sub)
+          (gone p.0.id f (Memᴰ.head refl) m) in
+      Walk.forgets (all_of _ kept λ f m. (without_sub p.0.id local f m).0) (
+        Walk.line [] [] [] tt (Rule-dropped p.0 p.1) clean (all_of _ kept λ f m. tt) (
+          moves_Walk M K kept in_kept free (λ d f k m. gone d f (Memᴰ.tail k) m) seen
+            λ l₂ c. rest l₂ (Carried-drop p ps ds local l₂ c)))
+
+-- ---- the target's selects
+abbrev pub is_is : ℕ → Fact → Bool
+is_is j (same s o) = false
+is_is j (is d i) = eqb d j
+is_is j (within o k) = false
+is_is j (tested t v) = false
+is_is j never = false
+is_is j (current e) = false
+is_is j (loaded e o w a) = false
+
+abbrev pub no_is : ℕ → List Fact → List Fact
+no_is j [] = []
+no_is j (f ∷ fs) = cond (is_is j f) (no_is j fs) (f ∷ no_is j fs)
+
+in_no_is : (j : ℕ) (fs : List Fact) (f : Fact) → f ∈ fs → is_is j f ≡ false → f ∈ no_is j fs
+in_no_is j [] f m h = absurd (Memᴰ.not-nil m)
+in_no_is j (g ∷ gs) f m h = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ rw (← e, h) (Memᴰ.head refl)
+  | inr k ↦ elim (Bool-cases (is_is j g)) [
+    | inl t ↦ rw t (in_no_is j gs f k h)
+    | inr u ↦ rw u (Memᴰ.tail (in_no_is j gs f k h))
+  ]
+]
+
+no_is_sub : (j : ℕ) (fs : List Fact) (f : Fact) → f ∈ no_is j fs → (f ∈ fs) × (is_is j f ≡ false)
+no_is_sub j [] f m = absurd (Memᴰ.not-nil m)
+no_is_sub j (g ∷ gs) f m = elim (Bool-cases (is_is j g)) [
+  | inl t ↦ let r = no_is_sub j gs f (rw t at m) in (Memᴰ.tail r.0, r.1)
+  | inr u ↦ elim (Memᴰ.cases_cons (rw u at m)) [
+    | inl e ↦ (Memᴰ.head e, rw e u)
+    | inr k ↦ let r = no_is_sub j gs f k in (Memᴰ.tail r.0, r.1)
+  ]
+]
+
+-- the last line that writes the register
+abbrev pub last_sel : List (Inst × Reg) → ℕ → Option Inst
+last_sel [] r = none
+last_sel (p ∷ ps) r = elim (last_sel ps r) [
+  | none ↦ cond (eqb p.1.id r) (some p.0) none
+  | some o ↦ some o
+]
+
+abbrev pub sels : List (Inst × Reg) → List Line
+sels ps = map (λ (p : Inst × Reg). plain p.0) ps
+
+-- a line that runs wherever its inputs stand
+pub record Ran (y : Inst) (d : Reg) : Type 0 where
+  pub pure : Pure y
+  pub out : output y ≡ some d.id
+  pub free : All (NotIn d.id) (inputs y)
+  pub total : (area : ℕ) (ρ' : Regs) (m : Mem)
+      → Sound area ρ' m
+      → (v : ℕ) × (effect area ρ' m y ≡ some (set d.id v))
+
+pub record Selected (ps : List (Inst × Reg)) (local l₂ : List Fact) : Type 0 where
+  pub keep : (f : Fact) → f ∈ local → ((p : Inst × Reg) → p ∈ ps → is_is p.1.id f ≡ false) → f ∈ l₂
+  pub last : (r : ℕ) (y : Inst) → last_sel ps r ≡ some y → is r y ∈ l₂
+  pub only : (f : Fact) → f ∈ l₂ → f ∈ local ⊎ ((p : Inst × Reg) × (p ∈ ps) × (f ≡ is p.1.id p.0))
+
+sel_none : (ps : List (Inst × Reg)) (r : ℕ)
+    → last_sel ps r ≡ none
+    → (q : Inst × Reg) → q ∈ ps
+    → ¬ (q.1.id ≡ r)
+sel_none [] r e q m = absurd (Memᴰ.not-nil m)
+sel_none (p ∷ ps) r e q m =
+    let rest : last_sel ps r ≡ none = by (last_sel ps r) refl in
+    elim (Memᴰ.cases_cons m) [
+      | inl same_p ↦ λ same_r.
+          let is_id : p.1.id ≡ r = ap (λ (z : Inst × Reg). z.1.id) (sym same_p) ∙ same_r in
+          let t : eqb p.1.id r ≡ true = t_true (eqb p.1.id r) (rw is_id (Passes-eqb_self r)) in
+          none-ne-some p.0 (sym e ∙ rw (rest, t) refl)
+      | inr k ↦ sel_none ps r rest q k
+    ]
+  where
+    by : (o : Option Inst) → last_sel ps r ≡ o → o ≡ none
+    by none u = refl
+    by (some v) u = absurd (none-ne-some v (sym e ∙ rw u refl))
+
+Selected-step : (p : Inst × Reg) (ps : List (Inst × Reg)) (local l₂ : List Fact)
+    → Selected ps (is p.1.id p.0 ∷ no_is p.1.id local) l₂
+    → Selected (p ∷ ps) local l₂
+Selected-step p ps local l₂ c = record {
+  keep = λ f m h.
+      c.keep f (Memᴰ.tail (in_no_is p.1.id local f m (h p (Memᴰ.head refl))))
+        λ q k. h q (Memᴰ.tail k);
+  last = λ r o e. by r o (last_sel ps r) refl e;
+  only = λ f m. elim (c.only f m) [
+    | inl u ↦ elim (Memᴰ.cases_cons u) [
+      | inl is_p ↦ inr (p, Memᴰ.head refl, is_p)
+      | inr k ↦ inl (no_is_sub p.1.id local f k).0
+    ]
+    | inr w ↦ let (q, k, is_q) = w in inr (q, Memᴰ.tail k, is_q)
+  ];
+}
+  where
+    by : (r : ℕ) (o : Inst) (v : Option Inst)
+        → last_sel ps r ≡ v
+        → last_sel (p ∷ ps) r ≡ some o
+        → is r o ∈ l₂
+    by r o (some v) u e = c.last r o (u ∙ ap (λ (z : Option Inst). z) (rw u at e))
+    by r o none u e =
+        let w : cond (eqb p.1.id r) (some p.0) none ≡ some o = rw u at e in
+        elim (Bool-cases (eqb p.1.id r)) [
+          | inl t ↦
+              let is_r : p.1.id ≡ r = eq_of_Passes-eqb p.1.id r (rw t tt) in
+              let is_o : p.0 ≡ o = some-injective _ o (rw t at w) in
+              rw (← is_r, ← is_o)
+                (c.keep (is p.1.id p.0) (Memᴰ.head refl) λ q k.
+                  false_unless_Passes (eqb p.1.id q.1.id)
+                    λ h. sel_none ps r u q k (sym (eq_of_Passes-eqb p.1.id q.1.id h) ∙ is_r))
+          | inr f ↦ absurd (none-ne-some o (rw f at w))
+        ]
+
+mod _ (T : Tree) (b : ℕ) (G : Graph) (e' e : End) (xs ls : List Line) where
+  pub selects_Walk : (ps : List (Inst × Reg)) (local : List Fact)
+      → ((p : Inst × Reg) → p ∈ ps → Ran p.0 p.1)
+      → ((p : Inst × Reg) (f : Fact)
+          → p ∈ ps
+          → f ∈ local
+          → is_is p.1.id f ≡ false
+          → TargetFree p.1.id f)
+      → ((p q : Inst × Reg) → p ∈ ps → q ∈ ps → All (NotIn q.1.id) (inputs p.0))
+      → ((l₂ : List Fact) → Selected ps local l₂ → Walk T b G e' e l₂ xs ls)
+      → Walk T b G e' e local xs (sels ps ++ ls)
+  selects_Walk [] local ran tf cross rest =
+      rest local
+        record { keep = λ f m h. m; last = λ r o q. absurd (none-ne-some o q); only = λ f m. inl m }
+  selects_Walk (p ∷ ps) local ran tf cross rest =
+      let d = p.1 in
+      let y = p.0 in
+      let R = ran p (Memᴰ.head refl) in
+      let kept = no_is d.id local in
+      let wrote = writes_one y d.id R.out in
+      let clear : All (TargetClear [ plain y ]) kept = all_of _ kept λ f m.
+        let u = no_is_sub d.id local f m in (rw wrote (tf p f (Memᴰ.head refl) u.0 u.1, tt), tt) in
+      Walk.forgets (all_of _ kept λ f m. (no_is_sub d.id local f m).0) (
+        Walk.adds [] [ is d.id y ] [ plain y ] tt (value_hoisted d y R.pure R.out R.free R.total)
+          clear
+          (selects_Walk ps (is d.id y ∷ kept) (λ q k. ran q (Memᴰ.tail k))
+            (λ q f k m h. elim (Memᴰ.cases_cons m) [
+              | inl is_f ↦ rw is_f (is_free q k (rw is_f at h))
+              | inr n ↦ let u = no_is_sub d.id local f n in tf q f (Memᴰ.tail k) u.0 h
+            ])
+            (λ q z k n. cross q z (Memᴰ.tail k) (Memᴰ.tail n))
+            λ l₂ c. rest l₂ (Selected-step p ps local l₂ c)))
+    where
+      is_free : (q : Inst × Reg)
+          → q ∈ ps
+          → is_is q.1.id (is p.1.id p.0) ≡ false
+          → TargetFree q.1.id (is p.1.id p.0)
+      is_free q k h = (λ e. T_false (eqb p.1.id q.1.id) h (rw e (Passes-eqb_self q.1.id)),
+          cross p q (Memᴰ.head refl) (Memᴰ.tail k))

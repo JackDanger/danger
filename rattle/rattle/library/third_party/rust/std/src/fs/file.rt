@@ -1,0 +1,467 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Each file owns its part of the program's log of system calls, so threads use theirs independently.
+//!
+//! `File-ghosts.allows` is what the program claims of that log, and each call has to keep it true.
+
+pub(crate) mod access;
+mod calls;
+pub(crate) mod offsets;
+mod other_calls;
+pub(crate) mod permits;
+mod shared;
+
+use core::marker::Owns;
+use crate::fmt::{self, Debug, Formatter};
+use crate::fs::AsPath;
+use crate::fs::extended::{self, AT_EMPTY_PATH};
+use crate::fs::file::other_calls::{SEEK_CUR, SEEK_END, SEEK_SET, to_count, to_position, to_unit};
+use crate::fs::logged::Logged;
+use crate::fs::mapped;
+use crate::fs::path::Terminated;
+use crate::fs::status::{Metadata, STATUS_BYTES};
+use crate::fs::system::read_rest;
+use crate::intrinsics;
+use crate::io::{self, Errno, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+use crate::os::linux;
+use crate::string::String;
+use crate::vec::Vec;
+
+pub(super) const AT_FDCWD: u32 = 0xffff_ff9c;
+
+pub(super) const O_WRONLY: u32 = 0o1;
+pub(super) const O_RDWR: u32 = 0o2;
+pub(super) const O_CREAT: u32 = 0o100;
+pub(super) const O_TRUNC: u32 = 0o1000;
+
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`
+pub(super) const READING: u32 = 0x8_0100;
+
+/// That, and `O_WRONLY | O_CREAT | O_TRUNC`.
+const CREATING: u32 = 0x8_0341;
+
+/// An open file, which closes when it is dropped. Under a claim, a contract sees every call on it. Opening one to
+/// write, and its writes and resizes, fail with `ETXTBSY` while `fs::map_file` has mapped the file.
+pub struct File {
+    descriptor: u32,
+}
+
+unsafe impl<level l> Owns for File logic l {
+    ghost allows: { specs.fs.Ends → specs.fs.Model → Type l };
+
+    ghost Value = { specs.fs.OpenFile };
+    ghost decode = { specs.owning_files.decode_file };
+    ghost definition = { specs.owning_files.file_definition Self-mir File-ghosts.allows };
+}
+
+impl File {
+    #[partial]
+    #[unconfined]
+    pub fn open<P: AsPath + Drop>(path: P) -> io::Result<File>
+        panics_only_if {
+            P-AsPath.to_path-allows this-call (record { now = path }) panic ⊎ P-Drop.drop-allows this-call path panic
+        }
+        requires io {
+            specs.fs.IsPath (P-AsPath.text path)
+            × specs.fs.MayOpen File-ghosts.allows this-call.ends io.old (specs.fs.IsOpen (P-AsPath.text path ++ [ 0 ]))
+        }
+        always io { specs.fs.Follows File-ghosts.allows io.log }
+        ensures io {
+            specs.fs.Opens (λ error. error) this-call.ends io.old io.new
+              (specs.fs.IsOpen (P-AsPath.text path ++ [ 0 ])) result
+        }
+    {
+        open(Terminated::new(path), READING, 0)
+    }
+
+    /// It fails with `ETXTBSY`, and leaves the file as it was, if `fs::map_file` has mapped it.
+    #[partial]
+    #[unconfined]
+    pub fn create<P: AsPath + Drop>(path: P) -> io::Result<File>
+        panics_only_if {
+            P-AsPath.to_path-allows this-call (record { now = path }) panic ⊎ P-Drop.drop-allows this-call path panic
+        }
+        requires io {
+            specs.fs.IsPath (P-AsPath.text path)
+            × specs.mapped.MayOpenChecked File-ghosts.allows this-call.ends io.old 0x80341 0x1b6
+                (P-AsPath.text path ++ [ 0 ])
+        }
+        always io { specs.fs.Follows File-ghosts.allows io.log }
+        ensures io {
+            specs.mapped.OpensChecked (λ error. error) this-call.ends io.old io.new 0x80341 0x1b6
+              (P-AsPath.text path ++ [ 0 ]) result
+        }
+    {
+        open_checked(Terminated::new(path), CREATING, 0o666)
+    }
+
+    /// The file's size, kind and so on.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        if let Some(answer) = extended::status(self.descriptor(), &[0], AT_EMPTY_PATH) {
+            return extended::described(answer);
+        }
+        let mut status = [0; STATUS_BYTES];
+        io::described(io::decode(linux::fstat(self.descriptor(), &mut status)))?;
+        Ok(Metadata::of(&status))
+    }
+
+    /// Unlike a drop, this reports a failure. The file is closed either way.
+    #[partial]
+    pub fn close(self) -> io::Result<usize>
+        ensures {
+            (call : specs.io.Exchange)
+            × specs.fs.IsClose self.descriptor call
+            × specs.fs.IsOver (specs.fs.after self.session call)
+            × (result ≡ specs.io.decode Ok Err call.result)
+        }
+        panics_only_if { ⊥ }
+    {
+        io::described(self.call_close())
+    }
+}
+
+impl File {
+    /// While the set holds any file, asks `fstat` of this one, and says whether the set holds it.
+    #[partial]
+    fn is_mapped(&mut self, set: &mapped::Held) -> bool
+        requires {
+            specs.fs.MayDo File-ghosts.allows self.old.session (specs.status.IsStatus self.old.descriptor)
+        }
+        ensures checks { specs.mapped.Checking self.old self.new }
+        ensures refuses { result ≡ true → specs.mapped.SawStatus self.old self.new }
+        panics_only_if { ⊥ }
+    {
+        if set.is_empty() {
+            return false;
+        }
+        let mut status = [0; STATUS_BYTES];
+        match self.call_status(&mut status) {
+            Ok(_) => mapped::holds(set, &Metadata::of(&status)),
+            Err(_) => false,
+        }
+    }
+}
+
+impl Logged for File {
+    ghost allows = { File-ghosts.allows };
+    ghost file = { λ it. it };
+
+    #[partial]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        io::described(self.call_read(buffer))
+    }
+
+    #[partial]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        let set = mapped::held();
+        if self.is_mapped(&set) {
+            return Err(mapped::busy());
+        }
+        io::described(self.call_write(bytes))
+    }
+
+    #[partial]
+    fn metadata(&mut self) -> io::Result<Metadata>
+        panics_only_if { ⊥ }
+    {
+        let mut status = [0; STATUS_BYTES];
+        match self.call_status(&mut status) {
+            Ok(_) => return Ok(Metadata::of(&status)),
+            Err(errno) => return Err(io::Error::from_errno(errno)),
+        }
+    }
+
+    #[partial]
+    fn sync_all(&mut self) -> io::Result<()>
+        panics_only_if { ⊥ }
+    {
+        to_unit(self.call_sync())
+    }
+
+    #[partial]
+    fn sync_data(&mut self) -> io::Result<()>
+        panics_only_if { ⊥ }
+    {
+        to_unit(self.call_data_sync())
+    }
+
+    #[partial]
+    fn set_len(&mut self, size: usize) -> io::Result<()>
+        panics_only_if { ⊥ }
+    {
+        let set = mapped::held();
+        if self.is_mapped(&set) {
+            return Err(mapped::busy());
+        }
+        to_unit(self.call_resize(size))
+    }
+
+    #[partial]
+    fn seek_to(&mut self, offset: usize) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        to_position(self.call_seek(offset, SEEK_SET))
+    }
+
+    #[partial]
+    fn seek_to_end(&mut self) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        to_position(self.call_seek(0, SEEK_END))
+    }
+
+    #[partial]
+    fn position(&mut self) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        to_position(self.call_seek(0, SEEK_CUR))
+    }
+
+    #[partial]
+    fn read_at(&mut self, buffer: &mut [u8], offset: usize) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        to_count(self.call_read_at(buffer, offset))
+    }
+
+    #[partial]
+    fn write_at(&mut self, bytes: &[u8], offset: usize) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        let set = mapped::held();
+        if self.is_mapped(&set) {
+            return Err(mapped::busy());
+        }
+        to_count(self.call_write_at(bytes, offset))
+    }
+
+    #[partial]
+    fn read_entries(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        panics_only_if { ⊥ }
+    {
+        let size = buffer.len() as u32;
+        to_count(self.call_read_entries(buffer, size))
+    }
+}
+
+impl Read for File {
+    ghost read_gives = { λ _ old _ result _. specs.streams.AtMost old result };
+    ghost read_to_end_gives = { specs.streams.AppendsRest };
+    ghost read_to_string_gives = { specs.streams.AsText specs.streams.AppendsRest };
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        io::described(io::read(self.descriptor(), buffer))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_to_end(&mut self, bytes: &mut Vec<u8>) -> io::Result<usize> {
+        read_rest(self.descriptor(), bytes)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_to_string(&mut self, text: &mut String) -> io::Result<usize> {
+        let mut bytes = Vec::new();
+        let answer = self.read_to_end(&mut bytes);
+        io::append_text(text, bytes.as_slice(), answer)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_exact(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+        io::fill_by_reading(self, buffer)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        io::described(io::read_vectored(self.descriptor(), buffers))
+    }
+}
+
+impl Debug for File {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File")
+            .field("fd", &self.descriptor())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Write for File {
+    ghost write_gives = { λ _ bytes result _. specs.streams.AtMost bytes result };
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _held = mapped::unmapped(&*self)?;
+        io::described(io::write(self.descriptor(), bytes))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let _held = mapped::unmapped(&*self)?;
+        io::write_all(self.descriptor(), bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+        let _held = mapped::unmapped(&*self)?;
+        io::described(io::write_vectored(self.descriptor(), buffers))
+    }
+}
+
+impl Seek for File {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        io::seek_descriptor(self.descriptor(), position)
+    }
+}
+
+impl<level l> Drop<l> for File logic l {
+    ghost dropped = { λ it. Lift {0, l} (specs.fs.WasClosed it) };
+
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+        unsafe { intrinsics::close(self.descriptor) };
+    }
+}
+
+#[partial]
+#[unconfined]
+pub(super) fn open(path: Terminated, flags: u32, mode: u32) -> io::Result<File>
+    requires { specs.fs.IsString path.string × (specs.fs.may_open flags mode ≡ true) }
+    panics_only_if { ⊥ }
+    requires io {
+        (path.refusal ≡ None)
+        × specs.fs.MayOpen File-ghosts.allows this-call.ends io.old (specs.fs.IsOpenWith flags mode path.string)
+    }
+    always io { specs.fs.Follows File-ghosts.allows io.log }
+    ensures io {
+        specs.fs.Opens (λ error. error) this-call.ends io.old io.new (specs.fs.IsOpenWith flags mode path.string) result
+    }
+{
+    let opened = calls::open_with(path.string(), flags, mode);
+    path.outcome(opened)
+}
+
+/// `fstat` for `open_checked`: unconfined when called without a claim, and logged under a claim.
+#[partial]
+#[unconfined]
+fn open_status(file: &mut File, status: &mut [u8]) -> Result<usize, Errno>
+    requires is_whole { length status.old ≡ 144 }
+    ensures same_length { length status.new ≡ length status.old }
+    panics_only_if { ⊥ }
+    requires io {
+        specs.fs.MayDo File-ghosts.allows file.old.session (specs.status.IsStatus file.old.descriptor)
+    }
+    always io { specs.fs.Follows File-ghosts.allows io.log }
+    ensures io {
+        (io.new ≡ io.old)
+        × (call : specs.io.Exchange)
+        × specs.status.IsStatus file.old.descriptor call
+        × specs.fs.Made file.old call file.new
+        × specs.status.Fills status.new call
+        × (result ≡ specs.io.decode Ok (λ error. Err (record { field-0 = error })) call.result)
+    }
+{
+    let start = status.as_mut_ptr();
+    io::decode(unsafe { intrinsics::fstat(file.descriptor, start) })
+}
+
+/// `ftruncate` for `open_checked`: unconfined when called without a claim, and logged under a claim.
+#[partial]
+#[unconfined]
+fn open_resize(file: &mut File, size: usize) -> isize
+    ensures {
+        specs.linux.Made (specs.linux.request "ftruncate" [ file.old.descriptor, size ] []) [] result
+    }
+    panics_only_if { ⊥ }
+    requires io {
+        specs.fs.MayDo File-ghosts.allows file.old.session (specs.control.IsResize file.old.descriptor size)
+    }
+    always io { specs.fs.Follows File-ghosts.allows io.log }
+    ensures io {
+        (io.new ≡ io.old)
+        × specs.control.Did file.old file.new (specs.control.IsResize file.old.descriptor size)
+            λ call. specs.linux.Gave call [] result
+    }
+{
+    unsafe { intrinsics::ftruncate(file.descriptor, size) }
+}
+
+/// `open`, which fails with `ETXTBSY` if the flags write, append or truncate and `fs::map_file` has mapped the file.
+/// It holds the set of mapped files throughout. While the set is empty it is `open`. Otherwise it opens without
+/// `O_TRUNC`, asks `fstat`, and closes the file and fails if that names a mapped file. Only then does it truncate a
+/// regular file that the flags truncate, as `O_TRUNC` would have.
+#[partial]
+#[unconfined]
+pub(super) fn open_checked(path: Terminated, flags: u32, mode: u32) -> io::Result<File>
+    requires { specs.fs.IsString path.string × (specs.fs.may_open flags mode ≡ true) }
+    panics_only_if { ⊥ }
+    requires io {
+        (path.refusal ≡ None)
+        × specs.mapped.MayOpenChecked File-ghosts.allows this-call.ends io.old flags mode path.string
+    }
+    always io { specs.fs.Follows File-ghosts.allows io.log }
+    ensures io {
+        specs.mapped.OpensChecked (λ error. error) this-call.ends io.old io.new flags mode path.string result
+    }
+{
+    let truncates = flags / O_TRUNC % 2 == 1;
+    let set = mapped::held();
+    if (flags % 4 == 0 && !truncates) || set.is_empty() {
+        return open(path, flags, mode);
+    }
+    let mut file = open(path, if truncates { flags - O_TRUNC } else { flags }, mode)?;
+    let mut status = [0; STATUS_BYTES];
+    let refusal = match open_status(&mut file, &mut status) {
+        Ok(_) => {
+            let metadata = Metadata::of(&status);
+            if mapped::holds(&set, &metadata) {
+                Some(mapped::busy())
+            } else if truncates && metadata.is_file() {
+                to_unit(open_resize(&mut file, 0)).err()
+            } else {
+                None
+            }
+        }
+        Err(errno) => Some(io::Error::from_errno(errno)),
+    };
+    match refusal {
+        Some(error) => {
+            let _ = file.call_close();
+            Err(error)
+        }
+        None => Ok(file),
+    }
+}

@@ -1,0 +1,1 @@
+../../../../third_party/rust/tests/dialect/late_temporaries/src/main.rs

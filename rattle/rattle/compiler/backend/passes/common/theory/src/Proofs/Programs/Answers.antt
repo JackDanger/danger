@@ -1,0 +1,551 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the worlds and a thread's secrets stand after one of its steps.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use
+    Request, RequestAnswer, atomic, on_memory, on_world, plain, wait
+from RattleInstances.Program use Program
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, load, store
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value, to_block, uninit
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use History
+from RattleMachine.Thread use Caller, Thread
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMemory.Memory use Memory, MemoryChoice, pointer_into
+from RattleMemory.Result use Result, done
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use request_reply
+from RattleMirOptimizer.Proofs.Declaring use ProgramSetting, for_calls
+from RattleMirOptimizer.Proofs.Hiding.Between use stored_is_known
+from RattleMirOptimizer.Proofs.Hiding.Known use operation_within, reply_within
+from RattleMirOptimizer.Proofs.Hiding.Later use EndsBlock, Later, with_memory, with_own
+from RattleMirOptimizer.Proofs.Hiding.Memories use
+    Holds, KeepsOthers, KeepsPrivate, SameButPrivate, same_self, shared_load, shared_store
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Agrees, Grows, Held, IsWithin, Known, KnowsOperation, KnowsProvenance, KnowsReply, KnowsRequest,
+    Secrets, Stored, both_write, fresh, knowing, read_private, recalling, replacement, stored_after
+from RattleMirOptimizer.Proofs.Hiding.Stored use Misses
+from RattleMirOptimizer.Proofs.Hiding.Tidy use Tidy
+from RattleMirOptimizer.Proofs.Hiding.Worlds use hidden_block, hidden_request, shared_plain
+from RattleMirOptimizer.Proofs.Programs.Histories use
+    Agree, Mirrors, both_done, mirrors_bind, source_undefined, target_impossible
+from RattleMirOptimizer.Proofs.Programs.Leading use running_in
+from RattleMirOptimizer.Proofs.Programs.Private use
+    AreHeld, may_know, may_recall, still_held, with_both
+from RattleMirOptimizer.Proofs.Programs.States use Shadow, shadow_after, with_secrets
+from RattleMirOptimizer.Proofs.Programs.Threads use
+    Apart, BothPerform, EndsStorage, Openly, Secretly, Tracks, still_apart, with_block
+from RattleMirOptimizer.Proofs.Programs.Unseen use
+    IsRecalled, Spares, own_step, recalled_after, request_spares, still_recalled
+from RattleMirOptimizer.Proofs.Programs.Worlds use Answers, answers, with_history
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, meets
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+also_held : (known : Known) (target memory : Memory) (all : Secrets) (id : ℕ) (contents : Held)
+    → (known.has id ≡ false) × Holds memory id contents.source × Holds target id contents.target
+    → ((other : ℕ) (x : Held)
+        → ¬ (other ≡ id)
+        → all.own other ≡ some x
+        → (known.has other ≡ false) × Holds memory other x.source × Holds target other x.target)
+    → AreHeld known target memory (with_block all id contents)
+also_held known target memory all id contents new held other x = by_test (eqb other id) refl
+  where
+    by_test : (b : Bool)
+        → eqb other id ≡ b
+        → cond b (some contents) (all.own other) ≡ some x
+        → (known.has other ≡ false) × Holds memory other x.source × Holds target other x.target
+    by_test true p q =
+        let is = (eqb-eq-true_iff other id).0 p in
+        let one = some-injective contents x q in
+        (ap known.has is ∙ new.0, coe 0 1 (i. Holds memory (sym is i) (one i).source) new.1,
+          coe 0 1 (i. Holds target (sym is i) (one i).target) new.2)
+    by_test false p q = held other x ((eqb-eq-false_iff other id).0 p) q
+
+-- Through a world in between.
+pub in_two_steps :
+    {A B C : Type 0} {P : A → B → Type 0} {Q : B → C → Type 0} {r : Result A} {r' : Result B}
+    {r'' : Result C}
+    → Mirrors P r r'
+    → Mirrors Q r' r''
+    → Mirrors (λ a c. (b : B) × P a b × Q b c) r r''
+in_two_steps (target_impossible _) _ = target_impossible _
+in_two_steps _ (source_undefined _) = source_undefined _
+in_two_steps (both_done a b p) (both_done _ c q) = both_done a c (b, p, q)
+
+pub openly : {A : Type 1} → A ⊎ (⊥ × Unit {1}) → A
+openly (inl it) = it
+openly (inr never) = absurd never.0
+
+pub knows : {A : Type 0} → A ⊎ ⊥ → A
+knows (inl it) = it
+knows (inr never) = absurd never
+
+mod _ {e : ℕ → ℕ} (w : World) (m : Memory) (k : History) (known : Known) (secrets : ℕ → Secrets)
+    (agree : Agree e 0 w.history k) (shadow : Shadow known secrets w.memory m k) (me : ℕ) where
+  abbrev mine : Secrets
+  mine = secrets me
+
+  pub may_learn : (stored : Option Stored) → Grows mine (recalling stored known)
+  may_learn stored = may_recall stored (may_know known m mine (shadow.within me) (shadow.held me))
+
+  -- What the worlds and the thread's secrets are after its step.
+  pub record Next (now : Secrets) (w' w'' : World) : Type 0 where
+    pub memory : Memory
+    pub history : History
+    pub more : Known
+    pub is : w'' ≡ with_both w' memory history
+    pub agreed : Agree e 0 w'.history history
+    pub shadows : Shadow more (with_secrets secrets me now) w'.memory memory history
+
+  pub apart_from : (id : ℕ) → ¬ (id ≡ me) → Apart mine.own (secrets id).own
+  apart_from id differs = shadow.apart me id λ p. differs (sym p)
+
+  pub same_worlds : (now : Secrets) (w' : World)
+      → w'.memory ≡ w.memory
+      → Agree e 0 w'.history k
+      → IsWithin now.known known × AreHeld known w.memory m now
+      → ((id : ℕ) → ¬ (id ≡ me) → Apart now.own (secrets id).own)
+      → IsRecalled me known now.known.stored m k
+      → Next now w' (with_both w' m k)
+  same_worlds now _ same agreed held apart recalls = record {
+    memory = m;
+    history = k;
+    more = known;
+    is = refl;
+    agreed = agreed;
+    shadows =
+        shadow_after me now shadow (subst (λ it. SameButPrivate known it m) (sym same) shadow.same)
+          shadow.tidy (λ _ p. p) (held.0, subst (λ it. AreHeld known it m now) (sym same) held.1)
+          (λ id differs. (subst (λ it. AreHeld known it m (secrets id)) (sym same) (shadow.held id),
+            apart id differs))
+          recalls λ id _. shadow.recalled id;
+  }
+
+  pub unmoved : Next mine w (with_both w m k)
+  unmoved =
+      same_worlds mine w refl agree (shadow.within me, shadow.held me) apart_from
+        (shadow.recalled me)
+
+  pub learned : Next (knowing mine (recalling mine.known.stored known)) w (with_both w m k)
+  learned =
+      same_worlds (knowing mine (recalling mine.known.stored known)) w refl agree
+        (λ _ p. p, shadow.held me) apart_from (shadow.recalled me)
+
+  pub after_later : (w' : World) (k' : History) (b : World)
+      → Agree e 0 w'.history k'
+      → (it : Later known m (with_history w' k') b) → KeepsPrivate known w.memory w'.memory
+      → (stored : Option Stored) → IsRecalled me it.more stored b.memory b.history
+      → Spares me m k b.memory b.history
+      → Next (knowing mine (recalling stored it.more)) w' b × Grows mine (recalling stored it.more)
+  after_later _ k' b agreed it keeps stored recalls spares =
+      let same : b.history ≡ k' = ap (λ (x : World). x.history) it.same_rest in
+      (record {
+        memory = b.memory;
+        history = k';
+        more = it.more;
+        is = it.same_rest;
+        agreed = agreed;
+        shadows =
+            shadow_after me (knowing mine (recalling stored it.more)) shadow it.same it.tidy
+              it.within (λ _ p. p, still_held mine it keeps (shadow.held me))
+              (λ id differs.
+                (still_held (secrets id) it keeps (shadow.held id), apart_from id differs))
+              (subst (IsRecalled me it.more stored b.memory) same recalls)
+              λ id differs.
+                still_recalled known it.more it.within (subst (Spares me m k b.memory) same spares)
+                  differs (shadow.recalled id);
+      },
+        may_recall stored (
+          may_know it.more b.memory mine (λ id p. it.within id (shadow.within me id p))
+            (still_held mine it keeps (shadow.held me))))
+
+  mod _ (setting : ProgramSetting) (Excused : Type 0) (target : Program) (chip : Target)
+      (s : Thread) where
+    -- The two threads and worlds after an answer.
+    abbrev pub Answered :
+        (request : Request) (next : RequestAnswer request → Code Value) (tc : List Caller)
+        → BothPerform setting Excused target mine (on_world request) next tc s
+        → (a b : RequestAnswer request × World) → Type 1
+    Answered request next tc it a b =
+        (a.0 ≡ b.0)
+        × (now : Secrets) × Next now a.1 b.1
+        × Tracks setting Excused now (running_in (next a.0) tc) (running_in (it.0 a.0) it.1)
+
+    abbrev pub Between :
+        (request : Request)
+        (Q : RequestAnswer request × World → RequestAnswer request × World → Type 0)
+        → RequestAnswer request × World
+        → RequestAnswer request × World
+        → Type 0
+    Between request Q a c = (b : RequestAnswer request × World) × Answers e 0 a b × Q b c
+
+    still_known : (request : Request)
+        → KnowsOperation mine.known (inl (on_world request)) ⊎ EndsStorage (on_world request)
+        → KnowsRequest known request ⊎ EndsBlock request
+    still_known request (inl p) =
+        inl (operation_within mine.known known (shadow.within me) (inl (on_world request)) p)
+    still_known (plain _) (inr p) = inr p
+    still_known _ (inr never) = absurd never
+
+    names_stored : (request : Request)
+        → KnowsRequest known request ⊎ EndsBlock request
+        → (it : Stored) → replacement (inl (on_world request)) ≡ some (some it)
+        → KnowsProvenance known it.provenance
+    names_stored request (inl p) it is = (stored_is_known known (inl (on_world request)) it p is).0
+    names_stored (plain (store _ _ _ _)) (inr never) _ _ = absurd (false≢true never)
+    names_stored (plain _) (inr _) _ never = absurd (none-ne-some _ never)
+    names_stored _ (inr never) _ _ = absurd never
+
+    -- How the source's world answers, and what follows from a pair of answers.
+    abbrev pub Plan :
+        (request : Request) (next : RequestAnswer request → Code Value) (tc : List Caller)
+        (it : BothPerform setting Excused target mine (on_world request) next tc s)
+        → RequestChoice request
+        → Type 1
+    Plan request next tc it own =
+        (Q : RequestAnswer request × World → RequestAnswer request × World → Type 0) × Mirrors Q
+          (perform chip me request own (with_history w k))
+          (perform chip me request own (with_both w m k))
+        × ((a c : RequestAnswer request × World)
+            → Between request Q a c
+            → perform chip me request own (with_both w m k) ≡ done c
+            → meets (for_calls setting).Expects (inl (on_world request)) c.0
+            → Answered request next tc it a c)
+
+    open_plan :
+        (request : Request) (next : RequestAnswer request → Code Value) (tc : List Caller)
+        (it : BothPerform setting Excused target mine (on_world request) next tc s)
+        (own : RequestChoice request)
+        → Openly setting Excused target mine (on_world request) next it.0 tc it.1
+        → Plan request next tc it own
+    open_plan request next tc it own (allowed, tracks) = (_,
+        with_own
+          (hidden_request chip me (with_history w k) m shadow.same shadow.tidy request own
+            (still_known request allowed))
+          (hidden_request chip me (with_history w k) w.memory (same_self shadow.same) shadow.tidy
+            request own (still_known request allowed)),
+        answered)
+      where
+        answered : (a c : RequestAnswer request × World)
+            → Between request
+                (λ x y.
+                  ((x.0 ≡ y.0)
+                    × (later : Later known m x.1 y.1) × KnowsReply later.more
+                        (request_reply request x.0))
+                  × ((x.0 ≡ x.0)
+                      × (alone : Later known w.memory x.1 x.1) × KnowsReply alone.more
+                          (request_reply request x.0)))
+                a c
+            → perform chip me request own (with_both w m k) ≡ done c
+            → meets (for_calls setting).Expects (inl (on_world request)) c.0
+            → Answered request next tc it a c
+        answered _ c (_, answers answer w' k' agreed, ((same, later, replied), alone)) performed
+              expected =
+            let stored = stored_after (inl (on_world request)) mine in
+            let more = recalling stored later.more in
+            let (after, grows) =
+              after_later w' k' c.1 agreed later alone.1.keeps stored
+                (recalled_after chip me (with_both w m k) mine known later.more request own c agree
+                  performed later.within (names_stored request (still_known request allowed))
+                  (shadow.recalled me))
+                (request_spares chip me (with_both w m k) request own c performed) in
+            (same, knowing mine more, after,
+              tracks more answer grows
+                (reply_within later.more more (λ _ p. p) (request_reply request answer) replied)
+                (λ _ p. p)
+                (subst (meets (for_calls setting).Expects (inl (on_world request))) (sym same)
+                  expected))
+
+    is_new : (all : Secrets) → AreHeld known w.memory m all → all.own (length m) ≡ none
+    is_new all held = by_entry _ refl
+      where
+        by_entry : (found : Option Held) → all.own (length m) ≡ found → found ≡ none
+        by_entry none _ = refl
+        by_entry (some contents) p =
+            let holds = (held (length m) contents p).1 in
+            absurd (omega only (index_in_bounds m (length m) holds.0 holds.1))
+
+    not_yet : known.has (length m) ≡ false
+    not_yet = grind_qf only (shadow.same.exist (length m))
+
+    secret_plan :
+        (size align address : ℕ) (next : Pointer → Code Value) (tc : List Caller)
+        (it : BothPerform setting Excused target mine
+          (on_memory (allocate_stack size align))
+          next tc s)
+        → Secretly setting Excused target mine
+            (on_memory (allocate_stack size align))
+            next it.0 tc it.1
+        → Plan (plain (allocate_stack size align)) next tc it address
+    secret_plan size align address next tc it tracks = (_,
+        with_own
+          (hidden_block chip me (with_history w k) m shadow.same shadow.tidy size align address)
+          (hidden_block chip me (with_history w k) w.memory (same_self shadow.same) shadow.tidy size
+            align address),
+        answered)
+      where
+        Allocated : Memory → (x y : Pointer × World) → Type 0
+        Allocated before x y =
+            (x.0 ≡ pointer_into (length before) address)
+            × (y.0 ≡ x.0)
+            × (y.1 ≡ with_memory x.1 y.1.memory)
+            × SameButPrivate known x.1.memory y.1.memory
+            × Holds y.1.memory (length before) (λ _. uninit)
+            × KeepsPrivate known before y.1.memory
+            × Tidy known x.1.history
+
+        answered : (a c : Pointer × World)
+            → Between
+                (plain (allocate_stack size align))
+                (λ x y. Allocated m x y × Allocated w.memory x x)
+                a c
+            → perform chip me (plain (allocate_stack size align)) address (with_both w m k) ≡ done c
+            → (for_calls setting).Expects (allocate_stack size align) c.0
+            → Answered (plain (allocate_stack size align)) next tc it a c
+        answered _ c
+              (_, answers _ w' k' agreed, ((is, same, rest, alike, blank, keeps, tidy), alone))
+              performed expected =
+            let o = allocate_stack size align in
+            let later : c.1.history ≡ k' = ap (λ (x : World). x.history) rest in
+            let now = with_block mine (length m) fresh in
+            let kept : (all : Secrets)
+                → AreHeld known w.memory m all
+                → AreHeld known w'.memory c.1.memory all =
+              λ _ held id x p. ((held id x p).0, keeps id x.source (held id x p).0 (held id x p).1,
+                alone.5 id x.target (held id x p).0 (held id x p).2) in
+            (sym same, now,
+              record {
+                memory = c.1.memory;
+                history = k';
+                more = known;
+                is = rest;
+                agreed = agreed;
+                shadows =
+                    shadow_after me now shadow alike tidy (λ _ p. p) (shadow.within me,
+                        also_held known w'.memory c.1.memory mine (length m) fresh (not_yet, blank,
+                            subst (λ n. Holds w'.memory n λ _. uninit) shadow.same.same_count
+                              alone.4)
+                          λ id x _ p. kept mine (shadow.held me) id x p)
+                      (λ id differs. (λ b x p. kept (secrets id) (shadow.held id) b x p,
+                        still_apart mine.own (secrets id).own (length m) fresh
+                          (apart_from id differs)
+                          λ x p. none-ne-some x (sym (is_new (secrets id) (shadow.held id)) ∙ p)))
+                      (subst (IsRecalled me known mine.known.stored c.1.memory) later (
+                        own_step chip me (with_both w m k) known known o address c performed
+                          (λ _ p. p) (λ _ _ _. tt) (shadow.recalled me)))
+                      λ id differs.
+                        still_recalled known known (λ _ p. p)
+                          (subst (Spares me m k c.1.memory) later (
+                            request_spares chip me (with_both w m k) (plain o) address c performed))
+                          differs (shadow.recalled id);
+              },
+              subst
+                (λ pointer.
+                  Tracks setting Excused now (running_in (next pointer) tc)
+                    (running_in (it.0 pointer) it.1))
+                (sym is)
+                (tracks (length m) address (grind_qf only (not_yet, shadow.within me (length m)))
+                  (is_new mine (shadow.held me))
+                  (subst ((for_calls setting).Expects o) (same ∙ is) expected)))
+
+    abbrev Shared : (o : MemoryOp)
+        → (MemoryAnswer o → Memory → Memory → Type 0)
+        → (a b : MemoryAnswer o × World) → Type 0
+    Shared _ P a b =
+        (a.0 ≡ b.0)
+        × (b.1 ≡ with_memory a.1 b.1.memory)
+        × P b.0 a.1.memory b.1.memory
+        × Tidy known a.1.history
+
+    after_shared :
+        (o : MemoryOp) {choice : MemoryChoice o} (c : MemoryAnswer o × World) (w' : World)
+        (k' : History) (now : Secrets)
+        → Agree e 0 w'.history k'
+        → c.1 ≡ with_memory (with_history w' k') c.1.memory
+        → SameButPrivate known w'.memory c.1.memory
+        → Tidy known k'
+        → now.known ≡ mine.known
+        → AreHeld known w'.memory c.1.memory now
+        → ((id : ℕ)
+            → ¬ (id ≡ me)
+            → AreHeld known w'.memory c.1.memory (secrets id) × Apart now.own (secrets id).own)
+        → ((id : ℕ) (part : Range) → known.has id ≡ true → Misses id part o)
+        → perform chip me (plain o) choice (with_both w m k) ≡ done c
+        → Next now w' c.1
+    after_shared o {choice} c _ k' now agreed rest alike tidy same held others misses performed =
+        let later : c.1.history ≡ k' = ap (λ (x : World). x.history) rest in
+        record {
+          memory = c.1.memory;
+          history = k';
+          more = known;
+          is = rest;
+          agreed = agreed;
+          shadows =
+              shadow_after me now shadow alike tidy (λ _ p. p)
+                (subst (λ x. IsWithin x known) (sym same) (shadow.within me), held) others
+                (coe 0 1 (i. IsRecalled me known (sym same i).stored c.1.memory (later i)) (
+                  own_step chip me (with_both w m k) known known o choice c performed (λ _ p. p)
+                    misses (shadow.recalled me)))
+                λ id differs.
+                  still_recalled known known (λ _ p. p)
+                    (subst (Spares me m k c.1.memory) later
+                      (request_spares chip me (with_both w m k) (plain o) choice c performed))
+                    differs (shadow.recalled id);
+        }
+
+    load_plan :
+        (id address size align : ℕ) (held : Held) (next : Bytes → Code Value) (tc : List Caller)
+        (it : BothPerform setting Excused target mine
+          (on_memory (load (pointer_into id address) size align))
+          next tc s)
+        → mine.own id ≡ some held
+        → Agrees (range address size) held.source held.target
+        → ((for_calls setting).Expects
+              (load (pointer_into id address) size align)
+              (read_private held.source address size)
+            → Tracks setting Excused mine
+                (running_in (next (read_private held.source address size)) tc)
+                (running_in (it.0 (read_private held.source address size)) it.1))
+        → Plan (plain (load (pointer_into id address) size align)) next tc it tt
+    load_plan id address size align held next tc it owns agrees tracks = (_,
+        shared_plain chip me (with_history w k) m shadow.same shadow.tidy o tt Read (
+          mirrors_bind
+            (shared_load chip shadow.same id held address size align (shadow.held me id held owns).2
+              (shadow.held me id held owns).1 agrees)
+            _ _ λ _ _ p. both_done _ _ (p.0, (p.1, refl, refl))),
+        answered)
+      where
+        o : MemoryOp
+        o = load (pointer_into id address) size align
+
+        Read : Bytes → Memory → Memory → Type 0
+        Read x a b = (x ≡ read_private held.source address size) × (a ≡ w.memory) × (b ≡ m)
+
+        answered : (a c : Bytes × World)
+            → Between (plain o) (Shared o Read) a c
+            → perform chip me (plain o) tt (with_both w m k) ≡ done c
+            → (for_calls setting).Expects o c.0
+            → Answered (plain o) next tc it a c
+        answered _ c (_, answers _ w' k' agreed, (same, rest, (is, theirs, ours), tidy)) performed
+              expected =
+            let held_still = λ (all : Secrets) (was : AreHeld known w.memory m all).
+              coe 1 0 (i. AreHeld known (theirs i) (ours i) all) was in
+            (same, mine,
+              after_shared o c w' k' mine agreed rest
+                (coe 1 0 (i. SameButPrivate known (theirs i) (ours i)) shadow.same) tidy refl
+                (held_still mine (shadow.held me))
+                (λ other differs.
+                  (held_still (secrets other) (shadow.held other), apart_from other differs))
+                (λ _ _ _. tt) performed,
+              subst
+                (λ x.
+                  Tracks setting Excused mine (running_in (next x) tc) (running_in (it.0 x) it.1))
+                (sym (same ∙ is)) (tracks (subst ((for_calls setting).Expects o) is expected)))
+
+    store_plan :
+        (id address size align : ℕ) (bytes : Bytes) (held : Held) (next : Unit {0} → Code Value)
+        (tc : List Caller)
+        (it : BothPerform setting Excused target mine
+          (on_memory (store (pointer_into id address) size align bytes))
+          next tc s)
+        → mine.own id ≡ some held
+        → Tracks setting Excused
+            (with_block mine id (both_write (range address size) bytes held))
+            (running_in (next tt) tc)
+            (running_in (it.0 tt) it.1)
+        → Plan (plain (store (pointer_into id address) size align bytes)) next tc it tt
+    store_plan id address size align bytes held next tc it owns tracks = (_,
+        shared_plain chip me (with_history w k) m shadow.same shadow.tidy o tt Wrote (
+          mirrors_bind
+            (shared_store chip shadow.same id held address size align bytes unknown
+              (shadow.held me id held owns).2 (shadow.held me id held owns).1)
+            _ _ λ _ _ p. both_done _ _ (refl, p)),
+        answered)
+      where
+        o : MemoryOp
+        o = store (pointer_into id address) size align bytes
+
+        new : Held
+        new = both_write (range address size) bytes held
+
+        unknown : known.has id ≡ false
+        unknown = (shadow.held me id held owns).0
+
+        Wrote : Unit {0} → Memory → Memory → Type 0
+        Wrote _ a b =
+            SameButPrivate known a b
+            × (Holds a id new.target × Holds b id new.source)
+            × (KeepsOthers chip shadow.same id w.memory a × KeepsOthers chip shadow.same id m b)
+
+        answered : (a c : Unit {0} × World)
+            → Between (plain o) (Shared o Wrote) a c
+            → perform chip me (plain o) tt (with_both w m k) ≡ done c
+            → Unit {0}
+            → Answered (plain o) next tc it a c
+        answered _ c (_, answers _ w' k' agreed, (same, rest, (alike, wrote, others), tidy))
+              performed _ =
+            let beside : (all : Secrets)
+                → AreHeld known w.memory m all
+                → (b : ℕ) (x : Held) → ¬ (b ≡ id)
+                → all.own b ≡ some x
+                → (known.has b ≡ false) × Holds c.1.memory b x.source × Holds w'.memory b x.target =
+              λ _ was b x differs p. ((was b x p).0, others.1 b x.source differs (was b x p).1,
+                others.0 b x.target differs (was b x p).2) in
+            let absent =
+              λ (other : ℕ) (differs : ¬ (other ≡ me)) (x : Held)
+                  (p : (secrets other).own id ≡ some x).
+                apart_from other differs id held x owns p in
+            (refl, with_block mine id new,
+              after_shared o c w' k' (with_block mine id new) agreed rest alike tidy refl
+                (also_held known w'.memory c.1.memory mine id new (unknown, wrote.1, wrote.0)
+                  (beside mine (shadow.held me)))
+                (λ other differs.
+                  (λ b x p.
+                      beside (secrets other) (shadow.held other) b x
+                        (λ e. absent other differs x (ap (secrets other).own (sym e) ∙ p)) p,
+                    still_apart mine.own (secrets other).own id new (apart_from other differs)
+                      (absent other differs)))
+                (λ other _ has is.
+                  let one : id ≡ other = cc only is in
+                  absurd (false≢true (sym unknown ∙ ap known.has one ∙ has)))
+                performed,
+              tracks)
+
+    pub plan :
+        (request : Request) (next : RequestAnswer request → Code Value) (tc : List Caller)
+        (it : BothPerform setting Excused target mine (on_world request) next tc s)
+        (own : RequestChoice request)
+        → Openly setting Excused target mine (on_world request) next it.0 tc it.1
+          ⊎ Secretly setting Excused target mine (on_world request) next it.0 tc it.1
+        → Plan request next tc it own
+    plan request next tc it own (inl how) = open_plan request next tc it own how
+    plan (plain (allocate_stack size align)) next tc it own (inr how) =
+        secret_plan size align own next tc it how
+    plan (plain (load record { address = address; provenance = to_block id } size align)) next tc it
+          _ (inr (other, held, is, owns, agrees, tracks)) =
+        let same : id ≡ other = cc only is in
+        load_plan id address size align held next tc it (ap mine.own same ∙ owns) agrees tracks
+    plan (plain (load _ _ _)) _ _ _ _ (inr how) = absurd (cc only how.2)
+    plan (plain (store record { address = address; provenance = to_block id } size align bytes))
+          next tc it _ (inr (other, held, is, owns, tracks)) =
+        let same : id ≡ other = cc only is in
+        store_plan id address size align bytes held next tc it (ap mine.own same ∙ owns)
+          (rw same tracks)
+    plan (plain (store _ _ _ _)) _ _ _ _ (inr how) = absurd (cc only how.2)
+    plan _ _ _ _ _ (inr never) = absurd never.0
+
+    pub same_missed : (request : Request) (own : RequestChoice request)
+        → passed_over (with_history w k) request own ≡ passed_over (with_both w m k) request own
+    same_missed (atomic _ _ _ _) _ = refl
+    same_missed (wait _ _ _) _ = refl
+    same_missed _ _ = refl

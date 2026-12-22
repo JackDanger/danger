@@ -1,0 +1,81 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The weakest precondition of kernel code that doesn't write the thread's memory.
+
+from RattleX86Thread.Setup use Outside, Trace, linux
+from X86.Base.Address use Contents
+use X86.Base.Table
+from X86.Init use List, [], false, none, some, true, if◌then◌else◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind, eqAccessKind
+use X86.Std.List
+from X86User.Linux.Interface use ExitStatus, Request-Reply, interface
+from X86User.Linux.Monad use M
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use Buffer-accessible, Buffer-loc
+from X86User.Machine.Interface use Event
+from X86User.Machine.KernelProg use KernelExit, KernelProg, KernelReq, KernelReq-Ans
+from X86User.Machine.Pins use KernelReq-pinnedAfter, Pin-intact
+from X86User.Machine.UserMachine use Pin
+
+-- The buffers that the kernel is using are still mapped, and the thread's process is the current one.
+abbrev pub IsSteady : List Pin → State → Type 0
+IsSteady pins state =
+    (List.all pins (λ pin. Pin-intact pin (linux.space state)) ≡ true)
+    × (linux.viewOf 0 state ≡ state)
+
+mod _ (world : Outside) (memory : Contents) where
+  -- The request has an answer, and each one meets `Then`.
+  abbrev pub AfterRequest :
+      List Pin
+      → State
+      → Trace
+      → (request : KernelReq interface State) → (KernelReq-Ans request → State → Trace → Type 0)
+      → Type 0
+  AfterRequest _ state trace (KernelReq.choose choice) Then =
+      (answer : interface.Answer choice)
+      → interface.allows choice answer ≡ true
+      → Then answer state trace
+  AfterRequest pins state trace (KernelReq.getModify change) Then =
+      (IsSteady pins state → IsSteady pins (change state)) × Then state (change state) trace
+  AfterRequest _ state trace (KernelReq.pinLoose buffer) Then =
+      (Buffer-accessible buffer (linux.space state) ≡ true)
+      × Then
+          (if buffer.kind == AccessKind.read
+            then List.map (Table.get memory) (Buffer-loc buffer (linux.space state))
+            else [])
+          state trace
+  AfterRequest pins state trace (KernelReq.send call change) Then =
+      (IsSteady pins state → IsSteady pins (change state))
+      × Then tt (change state) (trace ++ [ Event.request 0 call ])
+  AfterRequest pins state trace (KernelReq.receive call admit is_released) Then =
+      (is_released state ≡ false)
+      × (world.describes tt 0 call ≡ true)
+      × (world.willReply tt 0 call ≡ true)
+      × ((reply : Request-Reply call) × (after : State) × (admit reply state ≡ some after)
+          × world.Replies tt 0 call reply tt)
+      × ((reply : Request-Reply call) (after : State)
+          → admit reply state ≡ some after
+          → world.Replies tt 0 call reply tt
+          → (IsSteady pins state → IsSteady pins after)
+            × Then (some reply) after (trace ++ [ Event.reply 0 call reply ]))
+  AfterRequest _ _ _ _ _ = ⊥
+
+  -- The code goes back to the thread as `Then` says, or ends the process as `Ends` says.
+  abbrev pub kernel_wp :
+      (Ends : Trace → ExitStatus → Type 0) (Then : UserRegs → State → Trace → Type 0)
+      → M UserRegs
+      → List Pin
+      → State
+      → Trace
+      → Type 0
+  kernel_wp _ Then (KernelProg.ret user) _ state trace = Then user state trace
+  kernel_wp Ends _ (KernelProg.exit (KernelExit.thread last)) _ state trace =
+      ((last state).notice ≡ none)
+      × (status : ExitStatus) × ((last state).status ≡ some status)
+      × Ends trace status
+  kernel_wp _ _ (KernelProg.exit _) _ _ _ = ⊥
+  kernel_wp Ends Then (KernelProg.ask request next) pins state trace =
+      AfterRequest pins state trace request λ answer.
+        kernel_wp Ends Then (next answer) (KernelReq-pinnedAfter (linux.space state) pins request)

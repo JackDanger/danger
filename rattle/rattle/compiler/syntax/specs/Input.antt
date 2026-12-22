@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the grammar reads: source text, and the tokens that macros wrote into it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs.Text use Text
+from Rattle.syntax.specs.Tokens use
+    close_braces, close_brackets, first_token, is_opener, skip_trivia
+from Rattle.syntax.types use
+    CloseBrace, CloseBracket, CloseFragment, CloseParen, End, OpenBlock, OpenBlockLike, OpenBrace,
+    OpenBracket, OpenExpression, OpenParen, OpenPath, OpenPattern, OpenType,
+    token-TokenKind as TokenKind
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLemmas.Lists use get_or_zero
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from native.Bool use ltb
+from native.List use drop, length, take
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- A token of this kind, or else a stretch of source text. It has at least one byte.
+pub record Piece : Type 0 where
+  pub kind : Option TokenKind
+  pub first : ℕ
+  pub others : Text
+
+abbrev pub spelling : Piece → Text
+spelling piece = piece.first ∷ piece.others
+
+abbrev pub Input : Type 0
+Input = List Piece
+
+unfoldable pub prepend : Option TokenKind → Text → Input → Input
+prepend kind [] later = later
+prepend kind (first ∷ others) later = record { kind = kind; first = first; others = others } ∷ later
+
+abbrev pub from_source : Text → Input
+from_source text = prepend None text []
+
+-- Lengths count bytes. What is left of a token that is cut, like half of a `>>`, is source text.
+
+unfoldable pub joined : Input → Text
+joined [] = []
+joined (piece ∷ later) = spelling piece ++ joined later
+
+unfoldable pub size : Input → ℕ
+size [] = 0
+size (piece ∷ later) = length (spelling piece) + size later
+
+unfoldable pub drop_bytes : ℕ → Input → Input
+drop_bytes zero input = input
+drop_bytes (suc len) [] = []
+drop_bytes (suc len) (piece ∷ later) = drop_bytes len (prepend None piece.others later)
+
+unfoldable pub take_bytes : ℕ → Input → Input
+take_bytes zero input = []
+take_bytes (suc len) [] = []
+take_bytes (suc len) (piece ∷ later) = elim (drop len piece.others) [
+  | [] ↦ piece ∷ take_bytes (len - length piece.others) later
+  | _ ∷ _ ↦ from_source (take (suc len) (spelling piece))
+]
+
+-- The next token. Only source text is scanned, and no token or comment leaves its piece.
+
+unfoldable pub front : Input → Text
+front [] = []
+front (piece ∷ _) = spelling piece
+
+unfoldable pub upcoming : Input → TokenKind × ℕ
+upcoming [] = (End, 0)
+upcoming (piece ∷ _) = elim piece.kind [
+  | Some kind ↦ (kind, length (spelling piece))
+  | None ↦ first_token (spelling piece)
+]
+
+unfoldable pub past_trivia : Input → Input
+past_trivia [] = []
+past_trivia (piece ∷ later) = elim piece.kind [
+  | Some _ ↦ piece ∷ later
+  | None ↦ elim (skip_trivia false (spelling piece)) [
+    | [] ↦ past_trivia later
+    | first ∷ others ↦ prepend None (first ∷ others) later
+  ]
+]
+
+-- It isn't all space and comments.
+unfoldable pub has_token : Input → Bool
+has_token input = ltb 0 (length (past_trivia input))
+
+abbrev pub KeepsToken : (old new : Input) → Type 0
+KeepsToken old new = has_token old ≡ true → has_token new ≡ true
+
+abbrev pub past : (len : ℕ) → Input → Input
+past len input = past_trivia (drop_bytes len input)
+
+-- Matching brackets. Among tokens, brackets of every kind count.
+
+unfoldable pub opens : TokenKind → Bool
+opens OpenParen = true
+opens OpenBracket = true
+opens OpenBrace = true
+opens OpenBlock = true
+opens OpenBlockLike = true
+opens OpenExpression = true
+opens OpenPath = true
+opens OpenPattern = true
+opens OpenType = true
+opens _ = false
+
+unfoldable pub closes : TokenKind → Bool
+closes CloseParen = true
+closes CloseBracket = true
+closes CloseBrace = true
+closes CloseFragment = true
+closes _ = false
+
+-- Like `close_braces`, for one piece.
+unfoldable pub close_piece : Option TokenKind → (only_braces : Bool) (depth : ℕ) → Text → Result ℕ ℕ
+close_piece None true depth text = close_braces 0 depth 0 text
+close_piece None false depth text = close_brackets 0 depth 0 text
+close_piece (Some kind) _ depth text =
+    if opens kind then Err (depth + 1)
+    else if not (closes kind) then Err depth
+    else if depth == 1 then Ok (length text)
+    else Err (depth - 1)
+
+unfoldable pub close_pieces : (only_braces : Bool) (depth index : ℕ) → Input → Option ℕ
+close_pieces only_braces depth index [] = None
+close_pieces only_braces depth index (piece ∷ later) =
+    elim (close_piece piece.kind only_braces depth (spelling piece)) [
+      | Ok len ↦ Some (index + len)
+      | Err left ↦ close_pieces only_braces left (index + length (spelling piece)) later
+    ]
+
+-- The length of the `{ .. }` that an input starts with.
+abbrev pub braced_len : Input → Option ℕ
+braced_len input = close_pieces true 1 1 (drop_bytes 1 input)
+
+-- The same for `( .. )`, `[ .. ]` or `{ .. }`.
+unfoldable pub group_len : Input → Option ℕ
+group_len input =
+    if is_opener (get_or_zero (front input) 0)
+    then close_pieces false 1 1 (drop_bytes 1 input)
+    else None

@@ -1,0 +1,701 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a visit writes for one entry.
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Erasure use erase_term, hidden_parts, intern
+from Rattle.body.specs.Types use term_at
+from Rattle.lower.specs.Internal.Erasures.Erasable use hidden_in
+from Rattle.lower.specs.Internal.Erasures.Erasing use
+    Advances, Applies, Becomes, BeginsPlan, HasEntry, IsAccepted, IsChecked, IsCompound, IsEntryIn,
+    IsErasedIn, IsFormOf, IsFresh, IsNoLangType, IsVisited, KeepsTerms, NeedsTerm, Plan, TracksPlan,
+    TracksWith, erase_by, lang, next_by, terms_after, whole
+from Rattle.lower.specs.Internal.Erasures.Interning use
+    HasMade, Interns, IsForm, IsIndexed, KeepsSetup, applied, made, plain_type, term_for
+from Rattle.lower.specs.Known use Known
+from Rattle.lower.specs.Lemmas.Erasing.Families use
+    IsNoFamily, applies_nothing, are_erased, family_comes_first, family_reads, hides_alike,
+    term_is_no_marker
+from Rattle.lower.specs.Lemmas.Erasing.Numbers use number_of_parameter
+from Rattle.lower.specs.Lemmas.Erasing.Order use
+    closed_push, same_entry, terms_extend, visit_new, visits_see
+from Rattle.lower.specs.Lemmas.Erasing.Tables use
+    IsPlain, makes_one, other_is_generic, plain_is_itself
+from Rattle.lower.specs.Lemmas.Erasing.Terms use
+    has_its_term, is_no_marker, marker_may_show, markers_agree, term_is_plain
+from Rattle.lower.specs.Lemmas.Erasing.Tracking use explains_among, gathering_keeps, still_tracks
+from Rattle.lower.specs.Lemmas.Erasing.Visiting use begins_sooner, stays
+from Rattle.lower.specs.Lemmas.Lists use by_test, without-append
+from Rattle.lower.specs.Order use is_bare_pointer, is_parameter, reads, terms_among, visit
+from Rattle.lower.specs.Refusals use ExplainsTerms
+from Rattle.lower.specs.Terms use
+    Listing, child, children, head, is_marker, lifetimes, number, parameter_at, parameter_shows,
+    plain_term_of
+from Rattle.lower.types use
+    context-Error as Error, erasure-Erased as Erased, erasure-Erasure as Erasure
+from Rattle.mir.specs.Meaning use term_of, ty_of
+from Rattle.mir.types use ty-Ty as mir-Ty
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.types use
+    head-Access as Access, head-Head as Head, head-IntTy as IntTy, head-Scalar as Scalar,
+    item-Generics as Generics, item-parameters-Parameter as Parameter, lang-LangItem as LangItem,
+    table-Ty as Ty
+from RattleLanguage.Options use any
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use cons_option
+from RattleLemmas.Options use option_eq
+from RattleLemmas.Proofs.Lists.Appending use drop-append_at
+from RattleLemmas.Proofs.Lists.Elements use eq_by_elements
+from RattleLemmas.Proofs.Quantifiers use
+    All-cons, All-head, All-nil, All-push, Contains-append_left, Contains-push, Contains-push_cases
+from RattleLemmas.Proofs.Tests use eq_of_eqb, ltb_of_lt
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLists.Cases use same_some
+from RattleLists.Elements use at_other, at_set, is_below, or_is
+from native.Bool use eqb
+from native.List use
+    drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-map_of_lt, length,
+    length-append, length-map, length-set, set
+from std.Bool use Bool, cond, false, or-true, true, true≢false, ◌||◌
+from std.List use IsPrefix, List, List as Vec, [], append-nil, foldl, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The form of an entry that erases to a scalar or a pointer.
+abbrev pub plain_form : Known → Head → Option Head
+plain_form known (Head.Named id) =
+    cond (is_bare_pointer known id) (Some (Head.Reference Access.Shared)) None
+plain_form _ (Head.Reference _) = Some (Head.Reference Access.Shared)
+plain_form _ (Head.Function _ _) = Some (Head.Reference Access.Shared)
+plain_form _ (Head.Pointer _) = Some (Head.Pointer false)
+plain_form _ (Head.Scalar Scalar.Char) = Some (Head.Scalar (Scalar.Int IntTy.U32))
+plain_form _ (Head.Scalar it) = Some (Head.Scalar it)
+plain_form _ (Head.Bound _ _ _) = Some (Head.Scalar Scalar.Unit)
+plain_form _ (Head.Binding _) = Some (Head.Scalar Scalar.Unit)
+plain_form _ Head.Dyn = Some (Head.Scalar Scalar.Unit)
+plain_form _ _ = None
+
+pub keeps_terms : (it : Erasure) (entries : Vec Erased) (arguments : Vec ℕ)
+    → KeepsTerms it (record it { entries = entries; arguments = arguments })
+keeps_terms _ _ _ = record {
+  setup = record {
+    parameter_count = refl;
+    parameters = refl;
+    first_sealed = refl;
+    non_null = refl;
+    table = refl;
+  };
+  terms = refl;
+  known = refl;
+  chains = refl;
+}
+
+pub prefix_is_shorter :
+    {A : Type 0} (few more : List A) → IsPrefix few more → length few ≤ length more
+prefix_is_shorter few _ (rest, same) = omega only (ap length same, length-append few rest)
+
+same_either_way : {A : Type 0} (test : Bool) (a : A) → cond test a a ≡ a
+same_either_way true _ = refl
+same_either_way false _ = refl
+
+is_named_by_term : (form : Head) (arguments : List ℕ)
+    → IsForm form arguments
+    → NeedsTerm form
+    → (plain : Mir.Ty) → term_for form arguments ≡ Mir.type_term plain
+    → IsPlain plain
+    → ⊥
+is_named_by_term Head.MaybeUninit arguments _ _ plain same =
+    let is : Mir.maybe_uninit (Mir.generic (get_or arguments 0 0)) ≡ plain = cc only same in
+    rw (← is) λ no. no
+is_named_by_term (Head.Number _) _ _ _ _ same = absurd (cc only same)
+is_named_by_term Head.Array _ _ _ _ same = absurd (cc only same)
+is_named_by_term Head.Tuple _ _ _ _ same = absurd (cc only same)
+is_named_by_term (Head.Part _) _ _ _ _ same = absurd (cc only same)
+is_named_by_term (Head.Apply zero) (_ ∷ _) _ _ _ same = absurd (cc only same)
+is_named_by_term (Head.Named _) _ _ _ _ same = absurd (cc only same)
+is_named_by_term (Head.Impl _) _ _ _ _ same = absurd (cc only same)
+is_named_by_term (Head.Scalar _) _ _ needs _ _ = absurd needs
+is_named_by_term (Head.Reference _) _ _ needs _ _ = absurd needs
+is_named_by_term (Head.Pointer _) _ _ needs _ _ = absurd needs
+is_named_by_term _ _ impossible _ _ _ = absurd impossible
+
+either_is : (first second : Option ℕ) (id : ℕ)
+    → any (eqb id) (cons_option first (cons_option second []))
+      ≡ (option_eq eqb first (Some id) || option_eq eqb second (Some id))
+either_is None None _ = refl
+either_is (Some _) None _ = grind_qf only
+either_is None (Some _) _ = grind_qf only
+either_is (Some _) (Some _) _ = grind_qf only
+
+pub bare_unless :
+    (known : Known) (id : ℕ) → IsNoLangType known id → is_bare_pointer known id ≡ false
+bare_unless known id apart =
+    either_is (known.lang LangItem.NonNull) (known.lang LangItem.Table) id
+    ∙ grind_qf only (apart 0 LangItem.Drop omega, apart 1 LangItem.Drop omega)
+
+pub first_child :
+    (table : Table) (ty it : Ty) → get_elem? (children table ty) 0 ≡ Some it → child table ty 0 ≡ it
+first_child table ty it = or_is (children table ty) 0 ty {a = it}
+
+same_setup : (it : Erasure) → KeepsSetup it it
+same_setup _ = record {
+  parameter_count = refl;
+  parameters = refl;
+  first_sealed = refl;
+  non_null = refl;
+  table = refl;
+}
+
+visited_is_unconstrained :
+    (A B : Type 0) (erased : Erased)
+    → IsVisited erased
+    → elim erased [ Erased.Unvisited ↦ A | Erased.Scalar _ ↦ B | _ ↦ Unit {0} ]
+visited_is_unconstrained _ _ (Erased.Term _ _) _ = tt
+visited_is_unconstrained _ _ Erased.Marker _ = tt
+visited_is_unconstrained _ _ _ impossible = absurd impossible
+
+mod _ (known : Known) (generics : Generics) (table : Table) (plan : Plan) where
+  -- All that the entry reads has been seen, so it comes next.
+  record IsNext (seen : List Ty) (ty : Ty) (it : Erasure) : Type 0 where
+    tracks : TracksPlan known generics table plan seen it
+    is_new : Contains seen ty → ⊥
+    is_inside : ty.index < length table.entries
+    has_read : All (Contains seen) (reads known generics table ty)
+    begins : BeginsPlan known generics table plan (seen ++ [ ty ])
+
+  record Suits (ty : Ty) (erased : Erased) : Type 0 where
+    is_visited : IsVisited erased
+    is_erased :
+        IsErasedIn known generics table plan (number known generics table plan.listing ty) erased
+    is_checked : IsChecked known generics table ty
+    is_accepted : IsAccepted known generics table ty
+
+  still_entry : {seen : List Ty} {other : Ty} {erased : Erased} (ty : Ty)
+      → (other ≡ ty → ⊥)
+      → IsEntryIn known generics table plan seen other erased
+      → IsEntryIn known generics table plan (seen ++ [ ty ]) other erased
+  still_entry {seen} {other} ty differs it = record {
+    is_erased = it.is_erased;
+    is_seen = (λ visited. Contains-append_left seen [ ty ] other (it.is_seen.0 visited),
+        λ found. elim (Contains-push_cases seen ty other found) [
+          | inl earlier ↦ it.is_seen.1 earlier
+          | inr same ↦ absurd (differs (sym same))
+        ]);
+    is_checked = it.is_checked;
+    is_accepted = it.is_accepted;
+    is_scalar = it.is_scalar;
+  }
+
+  new_entry : (seen : List Ty) {ty : Ty} {erased : Erased}
+      → Suits ty erased
+      → IsEntryIn known generics table plan (seen ++ [ ty ]) ty erased
+  new_entry seen {ty} {erased} suits = record {
+    is_erased = suits.is_erased;
+    is_seen = (λ _. Contains-push seen ty, λ _. suits.is_visited);
+    is_checked = λ _. suits.is_checked;
+    is_accepted = λ _. suits.is_accepted;
+    is_scalar = visited_is_unconstrained _ _ erased suits.is_visited;
+  }
+
+  with_entry : {seen : List Ty} {ty : Ty} {erased : Erased} {old : Erasure} (new : Erasure)
+      → IsNext seen ty old
+      → Suits ty erased
+      → KeepsSetup old new
+      → IsIndexed new
+      → made new ≡ terms_after known generics table plan (seen ++ [ ty ])
+      → map term_of new.terms ≡ made new
+      → TracksWith known generics table plan (seen ++ [ ty ]) (set old.entries ty.index erased) new
+  with_entry {seen} {ty} {erased} {old} new next suits setup indexed makes writes =
+      let tracks = next.tracks in
+      let entries = old.entries in
+      let in_range : ty.index < length entries =
+        omega only (next.is_inside, tracks.has_each_entry) in
+      record {
+        is_ordered = tracks.is_ordered;
+        lists_all = tracks.lists_all;
+        has_few_generics = tracks.has_few_generics;
+        steps = tracks.steps;
+        is_past = omega only (tracks.is_past,
+            prefix_is_shorter _ _
+              (terms_extend known generics table seen (seen ++ [ ty ]) ([ ty ], refl)));
+        begins = next.begins;
+        is_closed =
+            closed_push known generics table tracks.is_ordered seen ty next.has_read
+              tracks.is_closed;
+        is_inside =
+            All-push (λ (it : Ty). it.index < length table.entries) seen ty tracks.is_inside
+              next.is_inside;
+        is_open = setup.first_sealed ∙ tracks.is_open;
+        non_null = setup.non_null ∙ tracks.non_null;
+        dyn_table = setup.table ∙ tracks.dyn_table;
+        parameter_count = setup.parameter_count ∙ tracks.parameter_count;
+        has_no_others = ap length setup.parameters ∙ tracks.has_no_others;
+        parameters = λ index parameter its shown declared found.
+            tracks.parameters index parameter its shown declared (rw setup.parameters at found);
+        has_each_entry = length-set entries ty.index erased ∙ tracks.has_each_entry;
+        each_entry = λ other its found.
+            by_test (eqb other.index ty.index)
+              (λ is_same.
+                let same = same_entry other ty (eq_of_eqb _ _ is_same) in
+                let is_it : erased ≡ its =
+                  same_some {a = erased} {b = its}
+                    (sym (at_set entries ty.index erased in_range) ∙ rw same at found) in
+                rw (same, ← is_it) (new_entry seen suits))
+              λ is_other.
+                let differs : other.index ≡ ty.index → ⊥ = λ same. grind_qf only (same, is_other) in
+                still_entry ty (λ same. differs (ap (λ (it : Ty). it.index) same))
+                  (tracks.each_entry other its
+                    (sym (at_other entries ty.index other.index erased differs) ∙ found));
+        is_indexed = indexed;
+        makes = makes;
+        writes = writes;
+      }
+
+  without_term : {seen : List Ty} {ty : Ty} {erased : Erased} {it : Erasure}
+      → IsNext seen ty it
+      → Suits ty erased
+      → (is_parameter known generics table ty || is_marker known generics table ty) ≡ true
+      → TracksWith known generics table plan (seen ++ [ ty ]) (set it.entries ty.index erased) it
+  without_term {seen} {ty} {it} next suits has_none =
+      let same_terms : terms_among known generics table (seen ++ [ ty ])
+          ≡ terms_among known generics table seen =
+        without-append _ seen [ ty ]
+        ∙ ap (λ more. terms_among known generics table seen ++ more) (rw has_none)
+        ∙ append-nil _ in
+      with_entry it next suits (same_setup it) next.tracks.is_indexed
+        (next.tracks.makes ∙ rw same_terms) next.tracks.writes
+
+  abbrev term_of_entry : Ty → Mir.Term
+  term_of_entry ty =
+      let its = lang known generics table plan.listing in
+      let all = whole known generics table plan.listing in
+      erase_term its all plan.number_of (plain_term_of known generics table plan.listing ty)
+
+  abbrev type_of_entry : Ty → Mir.Ty
+  type_of_entry ty =
+      erase_by (lang known generics table plan.listing) (whole known generics table plan.listing)
+        plan.number_of (number known generics table plan.listing ty)
+
+  abbrev index_of_entry : Ty → ℕ
+  index_of_entry ty = plan.number_of (number known generics table plan.listing ty)
+
+  record HasOwnTerm (ty : Ty) : Type 0 where
+    is_term : parameter_at known generics table ty ≡ None
+    is_no_marker : is_marker known generics table ty ≡ false
+    is_checked : IsChecked known generics table ty
+    is_accepted : IsAccepted known generics table ty
+
+  is_found : {seen : List Ty} {ty : Ty} {it : Erasure}
+      → TracksPlan known generics table plan seen it
+      → ty.index < length table.entries
+      → HasOwnTerm ty
+      → term_at
+          (whole known generics table plan.listing)
+          (number known generics table plan.listing ty)
+        ≡ some (plain_term_of known generics table plan.listing ty)
+  is_found {ty} tracks inside own =
+      has_its_term known generics table plan.listing tracks.lists_all ty inside own.is_term
+      ∙ ap some (term_is_plain known generics table plan.listing ty own.is_no_marker)
+
+  compound_is_term :
+      (ty : Ty) → IsCompound known generics table ty → parameter_at known generics table ty ≡ None
+  compound_is_term ty compound = by_head (head table ty) refl
+    where
+      by_head : (its : Head) → head table ty ≡ its → parameter_at known generics table ty ≡ None
+      by_head (Head.Parameter _) is = absurd (rw is at compound.1)
+      by_head _ is = rw is
+
+  abbrev step_of_entry : Ty → Erasure → ℕ × List Mir.Term
+  step_of_entry ty it =
+      let its = lang known generics table plan.listing in
+      let all = whole known generics table plan.listing in
+      next_by its all plan.count plan.number_of (plain_term_of known generics table plan.listing ty)
+        (made it)
+
+  in_one_step : (ty : Ty) (it : Erasure) {term : Mir.Term}
+      → IsNoFamily known generics table plan ty
+      → term ≡ term_of_entry ty
+      → intern term (made it) ≡ step_of_entry ty it
+  in_one_step ty it other is_its =
+      ap (λ term. intern term (made it)) is_its
+      ∙ sym (
+          makes_one (whole known generics table plan.listing)
+            (lang known generics table plan.listing) _ _ _ (made it)
+            (applies_nothing known generics table plan ty other))
+
+  with_term :
+      {seen : List Ty} {ty : Ty} {old new : Erasure} {step : ℕ × List Mir.Term} {index : ℕ}
+      (its : mir-Ty)
+      → IsNext seen ty old
+      → HasOwnTerm ty
+      → HasMade old new step index
+      → step ≡ step_of_entry ty old
+      → (index ≡ index_of_entry ty → ty_of its ≡ type_of_entry ty)
+      → TracksWith known generics table plan
+          (seen ++ [ ty ])
+          (set new.entries ty.index (Erased.Term index its))
+          new
+  with_term {seen} {ty} {old} {new} {step} {index} its next own interned is_its typed =
+      let tracks = next.tracks in
+      let (numbered, grown) = tracks.steps seen ty (record {
+        is_ordered = tracks.is_ordered;
+        lists_all = tracks.lists_all;
+        is_past = tracks.is_past;
+        has_read = next.has_read;
+        is_new = next.is_new;
+        is_term = own.is_term;
+        is_no_marker = own.is_no_marker;
+        is_checked = own.is_checked;
+        begins = next.begins;
+      }) in
+      let plain = term_is_plain known generics table plan.listing ty own.is_no_marker in
+      let is_index : index ≡ index_of_entry ty =
+        interned.number
+        ∙ rw (tracks.parameter_count, is_its, tracks.makes, ← plain) (sym numbered) in
+      let suits : Suits ty (Erased.Term index its) = record {
+        is_visited = tt;
+        is_erased = (is_index, typed is_index,
+            markers_agree known generics table plan.listing tracks.lists_all ty next.is_inside
+              ∙ own.is_no_marker);
+        is_checked = own.is_checked;
+        is_accepted = own.is_accepted;
+      } in
+      subst
+        (λ entries.
+          TracksWith known generics table plan (seen ++ [ ty ])
+            (set entries ty.index (Erased.Term index its)) new)
+        (sym interned.keeps.entries)
+        (with_entry new next suits interned.keeps.setup interned.is_indexed
+          (interned.makes ∙ rw (is_its, tracks.makes, ← plain) (sym grown))
+          (interned.writes tracks.is_open tracks.writes))
+
+  abbrev below : (seen : List Ty) → Ty → List Ty
+  below seen ty = foldl (visit known generics table) seen (reads known generics table ty)
+
+  mod _ {seen : List Ty} {ty : Ty} {old : Erasure}
+      (fresh : IsFresh known generics table plan seen ty old) where
+    comes_last : visit known generics table seen ty ≡ below seen ty ++ [ ty ]
+    comes_last = (visit_new known generics table fresh.tracks.is_ordered seen ty fresh.is_new).0
+
+    begins_below : BeginsPlan known generics table plan (below seen ty)
+    begins_below = begins_sooner known generics table plan _ _ ([ ty ], sym comes_last) fresh.begins
+
+    is_next : {it : Erasure}
+        → Advances known table (reads known generics table ty) old it
+        → IsNext (below seen ty) ty it
+    is_next read = record {
+      tracks = read.at generics plan seen begins_below fresh.tracks;
+      is_new = (visit_new known generics table fresh.tracks.is_ordered seen ty fresh.is_new).1;
+      is_inside = fresh.is_inside;
+      has_read = visits_see known generics table (reads known generics table ty) seen;
+      begins = subst (BeginsPlan known generics table plan) comes_last fresh.begins;
+    }
+
+    is_next_at_once : reads known generics table ty ≡ [] → IsNext (below seen ty) ty old
+    is_next_at_once nothing =
+        is_next (subst (λ roots. Advances known table roots old old) (sym nothing) stays)
+
+    becomes : {new : Erasure} (erased : Erased)
+        → TracksWith known generics table plan
+            (below seen ty ++ [ ty ])
+            (set new.entries ty.index erased)
+            new
+        → Becomes known generics table plan seen ty new erased
+    becomes {new} erased =
+        subst
+          (λ then. TracksWith known generics table plan then (set new.entries ty.index erased) new)
+          (sym comes_last)
+
+    pub parameter_becomes : (index : ℕ) (erased : Erased) (shown : Option ℕ)
+        → head table ty ≡ Head.Parameter index
+        → get_elem? old.parameters index ≡ Some (erased, shown)
+        → Becomes known generics table plan seen ty old erased
+    unfolding reads
+    parameter_becomes index erased shown is found =
+        let declared : index < length generics.parameters =
+          omega only (is_below old.parameters index found, fresh.tracks.has_no_others) in
+        let is_one : parameter_at known generics table ty ≡ Some index =
+          rw (is, ltb_of_lt index _ declared) in
+        let (visited, follows, _) =
+          fresh.tracks.parameters index _ erased shown
+            (get_elem?-eq-get_or generics.parameters (Parameter.Const []) {n = index} declared)
+            found in
+        let suits : Suits ty erased = record {
+          is_visited = visited;
+          is_erased =
+              subst (λ at. IsErasedIn known generics table plan at erased)
+                (sym (number_of_parameter known generics table plan.listing ty index is_one))
+                follows;
+          is_checked = λ _. rw is tt;
+          is_accepted = record {
+            fits = rw is omega;
+            is_computed = rw is λ no. no;
+            finds_drop = rw is λ no. absurd no;
+          };
+        } in
+        becomes erased
+          (without_term (is_next_at_once (rw is (same_either_way _ []))) suits (rw is_one))
+
+    marker_is_accepted :
+        is_marker known generics table ty ≡ true → IsAccepted known generics table ty
+    marker_is_accepted marker = by_head (head table ty) refl
+      where
+        by_head : (its : Head) → head table ty ≡ its → IsAccepted known generics table ty
+        by_head (Head.BuiltIn _) is = record {
+          fits = rw (is, marker) omega;
+          is_computed = rw is λ no. no;
+          finds_drop = rw is λ is_not. absurd (true≢false (sym marker ∙ is_not));
+        }
+        by_head (Head.Uncomputed _ _ _ _) is =
+            absurd (rw is at (marker_may_show known generics table ty marker))
+        by_head Head.Tuple is = absurd (rw is at (marker_may_show known generics table ty marker))
+        by_head Head.DynTable is =
+            absurd (rw is at (marker_may_show known generics table ty marker))
+        by_head _ is = record {
+          fits = rw is omega;
+          is_computed = rw is λ no. no;
+          finds_drop = rw is λ no. absurd no;
+        }
+
+    pub marker_becomes :
+        is_marker known generics table ty ≡ true
+        → Becomes known generics table plan seen ty old Erased.Marker
+    unfolding reads
+    marker_becomes marker =
+        let suits : Suits ty Erased.Marker = record {
+          is_visited = tt;
+          is_erased =
+              markers_agree known generics table plan.listing fresh.tracks.lists_all ty
+                fresh.is_inside
+              ∙ marker;
+          is_checked = λ is_not. absurd (true≢false (sym marker ∙ is_not));
+          is_accepted = marker_is_accepted marker;
+        } in
+        becomes Erased.Marker
+          (without_term (is_next_at_once (rw marker)) suits (rw marker (or-true _)))
+
+    record HasPlainForm (form : Head) : Type 0 where
+      own : HasOwnTerm ty
+      reads_nothing : reads known generics table ty ≡ []
+      is_form : IsForm form []
+      is_plain : IsPlain (plain_type form)
+      is_type : term_for form [] ≡ Mir.type_term (plain_type form)
+      is_its : term_for form [] ≡ term_of_entry ty
+      is_no_family : IsNoFamily known generics table plan ty
+
+    has_plain_form : (its form : Head)
+        → head table ty ≡ its
+        → plain_form known its ≡ Some form
+        → HasPlainForm form
+    unfolding reads
+    has_plain_form its form is found =
+        let is_not =
+          is_no_marker known generics table ty its is λ may. grind_qf only (may, found) in
+        record {
+          own = record {
+            is_term = rw is (grind_qf only found);
+            is_no_marker = is_not;
+            is_checked = λ _. rw is (grind_qf only found);
+            is_accepted = record {
+              fits = rw is (grind_qf only found);
+              is_computed = rw is λ used. grind_qf only (used, found);
+              finds_drop = rw is λ used. absurd (grind_qf only (used, found));
+            };
+          };
+          reads_nothing = rw (is_not, is) (grind_qf only found);
+          is_form = grind_qf only found;
+          is_plain = grind_qf only found;
+          is_type = grind_qf only found;
+          is_its = rw is (grind_qf only found);
+          is_no_family = λ index family. cc only (rw (sym is ∙ family) at found);
+        }
+
+    pub plain_becomes : (form : Head) (new : Erasure) (index : ℕ) (its : mir-Ty)
+        → plain_form known (head table ty) ≡ Some form
+        → ty_of its ≡ plain_type form
+        → Interns old new form (length old.arguments) index
+        → Becomes known generics table plan seen ty new (Erased.Term index its)
+    plain_becomes form new index its found typed interns =
+        let it = has_plain_form _ form refl found in
+        let none : drop (length old.arguments) old.arguments ≡ [] =
+          drop_of_length-le old.arguments omega in
+        let indexed = fresh.tracks.is_indexed in
+        let interned =
+          interns (subst (IsForm form) (sym none) it.is_form) indexed.are_inside indexed in
+        becomes (Erased.Term index its) (
+          with_term its (is_next_at_once it.reads_nothing) it.own interned
+            (in_one_step ty old it.is_no_family (ap (term_for form) none ∙ it.is_its))
+            λ _.
+              typed
+              ∙ sym (
+                  plain_is_itself (whole known generics table plan.listing)
+                    (lang known generics table plan.listing) _ _ _ (plain_type form)
+                    (is_found fresh.tracks fresh.is_inside it.own) (sym it.is_its ∙ it.is_type)
+                    it.is_plain))
+
+    mod _ {it : Erasure} (read : Advances known table (reads known generics table ty) old it) where
+      pub tracks_below : TracksPlan known generics table plan (below seen ty) it
+      tracks_below = (is_next read).tracks
+
+      pub has_read : All (Contains (below seen ty)) (reads known generics table ty)
+      has_read = (is_next read).has_read
+
+      pub compound_becomes : {gathered : Erasure} {form : Head} (new : Erasure) (index : ℕ)
+          → IsCompound known generics table ty
+          → IsNoFamily known generics table plan ty
+          → IsFormOf known generics table plan ty it gathered form
+          → Interns gathered new form (length it.arguments) index
+          → Becomes known generics table plan seen ty new (Erased.Term index (mir-Ty.Term index))
+      compound_becomes {gathered} {form} new index compound other found interns =
+          let next = is_next read in
+          let tracks : TracksPlan known generics table plan (below seen ty) gathered =
+            still_tracks known generics table plan _ _ found.gathers found.arguments next.tracks in
+          let added : drop (length it.arguments) gathered.arguments ≡ found.added =
+            rw found.arguments (drop-append_at it.arguments found.added _ refl) in
+          let interned =
+            interns (subst (IsForm form) (sym added) found.is_form)
+              (rw found.gathers.keeps.known next.tracks.is_indexed.are_inside) tracks.is_indexed in
+          let own : HasOwnTerm ty = record {
+            is_term = compound_is_term ty compound;
+            is_no_marker = compound.0;
+            is_checked = found.is_checked;
+            is_accepted = found.is_accepted;
+          } in
+          let gathered_next : IsNext (below seen ty) ty gathered = record {
+            tracks = tracks;
+            is_new = next.is_new;
+            is_inside = next.is_inside;
+            has_read = next.has_read;
+            begins = next.begins;
+          } in
+          becomes (Erased.Term index (mir-Ty.Term index)) (
+            with_term (mir-Ty.Term index) gathered_next own interned
+              (in_one_step ty gathered other (ap (term_for form) added ∙ found.term))
+              λ is_index.
+                ap Mir.generic is_index
+                ∙ sym (
+                    other_is_generic (whole known generics table plan.listing)
+                      (lang known generics table plan.listing) _ _ _ _
+                      (is_found tracks next.is_inside own) (sym found.term)
+                      (is_named_by_term form found.added found.is_form found.needs_term)))
+
+      pub family_becomes : (new : Erasure) (index result : ℕ) (outer : Ty) (own : List Ty)
+          → IsCompound known generics table ty
+          → head table ty ≡ Head.Apply index
+          → children table ty ≡ outer ∷ own
+          → Applies it new outer (index + hidden_in table it outer) own result
+          → Becomes known generics table plan seen ty new (Erased.Term result (mir-Ty.Term result))
+      family_becomes new index result outer own compound is are applies =
+          let its = lang known generics table plan.listing in
+          let all = whole known generics table plan.listing in
+          let next = is_next read in
+          let tracks = next.tracks in
+          let (numbered, has_table) =
+            term_is_no_marker known generics table plan tracks outer _ applies.has_term in
+          let was_read : Contains (below seen ty) outer =
+            All-head (Contains (below seen ty)) outer own (
+              subst (All (Contains (below seen ty)))
+                (family_reads known generics table plan ty index compound.0 is ∙ are)
+                next.has_read) in
+          let hidden = hides_alike known generics table plan tracks outer was_read has_table in
+          let added =
+            applies.are_erased known generics table plan
+              (are_erased known generics table plan tracks) in
+          let has_own : HasOwnTerm ty = record {
+            is_term = compound_is_term ty compound;
+            is_no_marker = compound.0;
+            is_checked = λ _. rw (is, are) (omega, has_table);
+            is_accepted = record {
+              fits = rw is omega;
+              is_computed = rw is λ no. no;
+              finds_drop = rw is λ no. absurd no;
+            };
+          } in
+          let family = Mir.part_term applies.witness (index + hidden_in table it outer) in
+          let in_two_steps : applied it.parameter_count family applies.added (made it)
+              ≡ step_of_entry ty it =
+            rw (tracks.parameter_count, numbered, hidden, added, is, are)
+              (sym (
+                family_comes_first its all plan.count plan.number_of _ index
+                  (record {
+                    lifetimes = lifetimes known generics table plan.listing ty;
+                    terms = map (number known generics table plan.listing) own;
+                  })
+                  (made it))) in
+          let erased : term_of_entry ty
+              ≡ Mir.part_term (index_of_entry outer)
+                  (index + hidden_parts its all (number known generics table plan.listing outer)) =
+            rw (is, are) in
+          becomes (Erased.Term result (mir-Ty.Term result)) (
+            with_term (mir-Ty.Term result) next has_own (applies.makes tracks.is_indexed)
+              in_two_steps
+              λ is_index.
+                ap Mir.generic is_index
+                ∙ sym (
+                    other_is_generic all its _ _ _ _ (is_found tracks next.is_inside has_own) erased
+                      λ _ same _. cc only same))
+
+    pub form_is_refused : (error : Error)
+        → ExplainsTerms known generics table [ ty ] error
+        → ExplainsTerms known generics table (visit known generics table seen ty) error
+    form_is_refused error = explains_among known generics table [ ty ] _ error (
+        All-cons (Contains (visit known generics table seen ty)) ty []
+          (subst (λ then. Contains then ty) (sym comes_last) (Contains-push (below seen ty) ty))
+          (All-nil (Contains (visit known generics table seen ty))))
+
+  pub entry_is_put : {then : List Ty} {entries : List Erased} (old new : Erasure)
+      → TracksWith known generics table plan then entries old
+      → new.entries ≡ entries
+      → KeepsTerms old new
+      → new.arguments ≡ old.arguments
+      → TracksPlan known generics table plan then new
+  entry_is_put {then} {entries} old new tracks is_put keeps arguments =
+      subst (λ its. TracksWith known generics table plan then its new) (sym is_put)
+        (gathering_keeps known generics table plan then entries old new keeps
+          ([], append-nil _ ∙ sym arguments) tracks)
+
+  pub is_fresh : {seen : List Ty} {ty : Ty} {it : Erasure}
+      → HasEntry it ty (λ erased. IsVisited erased → ⊥)
+      → BeginsPlan known generics table plan (visit known generics table seen ty)
+      → TracksPlan known generics table plan seen it
+      → IsFresh known generics table plan seen ty it
+  is_fresh {ty} {it} (erased, found, unvisited) begins tracks = record {
+    is_new = λ seen. unvisited ((tracks.each_entry ty erased found).is_seen.1 seen);
+    is_inside = omega only (is_below it.entries ty.index {a = erased} found, tracks.has_each_entry);
+    begins = begins;
+    tracks = tracks;
+  }
+
+  pub shows_by_parameters : {seen : List Ty} {it : Erasure}
+      → TracksPlan known generics table plan seen it
+      → map (λ (its : Erased × Option ℕ). its.1) it.parameters
+        ≡ map (parameter_shows known generics table) generics.parameters
+  shows_by_parameters {it} tracks =
+      let own = it.parameters in
+      let shown = λ (its : Erased × Option ℕ). its.1 in
+      let declared = parameter_shows known generics table in
+      eq_by_elements _ _
+        (length-map own shown
+          ∙ tracks.has_no_others
+          ∙ sym (length-map generics.parameters declared))
+        λ at default inside.
+          let in_own : at < length own = omega only (inside, length-map own shown) in
+          let in_declared : at < length generics.parameters =
+            omega only (in_own, tracks.has_no_others) in
+          get_or-map_of_lt own (Erased.Marker, None) default at shown in_own
+          ∙ (tracks.parameters at _ _ _
+              (get_elem?-eq-get_or generics.parameters (Parameter.Const []) {n = at} in_declared)
+              (get_elem?-eq-get_or own (Erased.Marker, None) {n = at} in_own)).2
+          ∙ sym (
+              get_or-map_of_lt generics.parameters (Parameter.Const []) default at declared
+                in_declared)
+
+  pub bare_by_tests : {seen : List Ty} {it : Erasure} (id : ℕ)
+      → TracksPlan known generics table plan seen it
+      → is_bare_pointer known id
+        ≡ (option_eq eqb it.non_null (Some id) || option_eq eqb it.table (Some id))
+  bare_by_tests id tracks =
+      rw (tracks.non_null, tracks.dyn_table)
+        (either_is (known.lang LangItem.NonNull) (known.lang LangItem.Table) id)

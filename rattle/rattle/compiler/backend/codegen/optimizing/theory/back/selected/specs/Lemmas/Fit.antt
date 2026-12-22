@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers that fit what holds them stay so: at the start of a call, across a call, and through any
+-- line.
+from Prim.Native.Nat use suc, suc-le-suc, ℕ, ◌<◌, ◌^◌
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Selected use Fit
+from Rattle.wide_low.specs.Lemmas.Calls use after_either
+from Rattle.wide_low.specs.Meaning use
+    Regs, after_call, any_regs, clobber, core, from_core, get, holds_bits, keeps, put, put_both,
+    receive, receive_all, restored
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Loc
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Junk, Mem
+from RattleIeee.Float use binary64
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Processor use Core, IsWellFormed
+from RattleLemmas.Proofs.Memory use update-lt
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, true_of_Passes
+from RattleLemmas.Proofs.Words use cond-lt, replace_low-lt
+from RattleLemmas.Widths use width_of
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from native.Nat use mod-lt
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+mod _ {O C : Type 0} (τ : Target O C) where
+  pub any_Fit : (z : Junk) → Fit (any_regs τ z)
+  any_Fit z = record {
+    general = λ r. mod-lt _ (two-pow-pos 64);
+    vector = λ x. mod-lt _ (two-pow-pos 128);
+    arguments = λ k. mod-lt _ (two-pow-pos 64);
+    outgoing = λ k. mod-lt _ (two-pow-pos 64);
+  }
+
+mod _ {O C : Type 0} {τ : Target O C} where
+  pub both-fit :
+      {t : Regs τ} → Fit t → (d : Loc) (v u : ℕ) → v < 2 ^ holds_bits d → Fit (put_both t d v u)
+  both-fit f (Loc.Gpr r) v u h = record {
+    general = update-lt _ r.n v _ f.general h;
+    vector = f.vector;
+    arguments = f.arguments;
+    outgoing = f.outgoing;
+  }
+  both-fit f (Loc.Xmm x) v u h = record {
+    general = f.general;
+    vector = update-lt _ x.n v _ f.vector h;
+    arguments = f.arguments;
+    outgoing = f.outgoing;
+  }
+  both-fit f (Loc.In k) v u h = record {
+    general = f.general;
+    vector = f.vector;
+    arguments = update-lt _ k v _ f.arguments h;
+    outgoing = f.outgoing;
+  }
+  both-fit f (Loc.Out k) v u h = record {
+    general = f.general;
+    vector = f.vector;
+    arguments = f.arguments;
+    outgoing = update-lt _ k v _ f.outgoing h;
+  }
+
+  pub put-Fit : {t : Regs τ} → Fit t → (d : Loc) (v : ℕ) → v < 2 ^ holds_bits d → Fit (put t d v)
+  put-Fit f d v = both-fit f d v 0
+
+  pub get-Fit : {t : Regs τ} → Fit t → (s : Loc) → get t s < 2 ^ holds_bits s
+  get-Fit f (Loc.Gpr r) = f.general r.n
+  get-Fit f (Loc.Xmm x) = f.vector x.n
+  get-Fit f (Loc.In k) = f.arguments k
+  get-Fit f (Loc.Out k) = f.outgoing k
+
+  pub receive-Fit : {t : Regs τ} → Fit t → (p : Where) (w : ℕ) → w < 2 ^ 64 → Fit (receive t p w)
+  receive-Fit f (gpr r) w h = put-Fit f (Loc.Gpr record { n = r }) w h
+  receive-Fit {t} f (vec x) w h =
+      both-fit f (Loc.Xmm record { n = x }) _ (t.high x)
+        (replace_low-lt (width_of binary64) (t.vec x) w (f.vector x) h)
+  receive-Fit f (stack k) w h = put-Fit f (Loc.In k) w h
+
+  pub receive_all_Fit : {t : Regs τ}
+      → Fit t
+      → (ps : List Where) (ws : List ℕ) → AreWords ws
+      → Fit (receive_all t ps ws)
+  receive_all_Fit f [] ws h = f
+  receive_all_Fit {t} f (p ∷ ps) [] h =
+      receive_all_Fit {t = receive t p 0} (receive-Fit f p 0 (two-pow-pos 64)) ps [] h
+  receive_all_Fit {t} f (p ∷ ps) (w ∷ ws) h =
+      receive_all_Fit {t = receive t p w} (receive-Fit f p w (h 0)) ps ws λ i. h (suc i)
+
+  clobber-Fit : {t : Regs τ} → Fit t → (z : Junk) → Fit (clobber t z)
+  unfolding clobber
+  clobber-Fit f z = record {
+    general = λ r. cond-lt (keeps τ r) (f.general r) ((any_Fit τ z).general r);
+    vector = λ x. cond-lt (leb τ.first x) (f.vector x) ((any_Fit τ z).vector x);
+    arguments = f.arguments;
+    outgoing = (any_Fit τ z).outgoing;
+  }
+
+  pub after_call-Fit : {t : Regs τ} (p : Places) → Fit t → (z : Junk) → Fit (after_call p t z)
+  after_call-Fit {t} p f z =
+      after_either Fit p t z
+        (record {
+          general = f.general;
+          vector = f.vector;
+          arguments = f.arguments;
+          outgoing = f.outgoing;
+        })
+        (clobber-Fit f z)
+
+  pub wf_of : {t : Regs τ} (m : Mem) → Fit t → AreBytes m.at → IsWellFormed (core t m)
+  wf_of m f b = (f.general, f.vector, b)
+
+mod _ {O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- what an operation leaves fits
+  pub op-Fit : (op : O) (t : Regs τ) (m : Mem) (c : Core τ.isa)
+      → Fit t
+      → AreBytes m.at
+      → perform (τ.meaning op) (core t m) ≡ some c
+      → Fit (from_core t c) × AreBytes c.mem
+  op-Fit op t m c f b e =
+      let k = χ.fits op (core t m) c (wf_of m f b) e in
+      (record { general = k.0; vector = k.1; arguments = f.arguments; outgoing = f.outgoing }, k.2)
+
+-- the saved registers, which a return compares with those at the entry, are as they were
+pub restored_by : (now first : ℕ → ℕ) (rs : List ℕ)
+    → ((i : ℕ) → i < length rs → now (get_or rs i 0) ≡ first (get_or rs i 0))
+    → restored now first rs ≡ true
+restored_by now first [] h = refl
+restored_by now first (r ∷ rs) h =
+    rw (h 0 omega, true_of_Passes (eqb (first r) (first r)) (Passes-eqb_self (first r)))
+      (restored_by now first rs λ i l. h (suc i) (suc-le-suc l))

@@ -1,0 +1,48 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Resource limits. The world keeps them, except the soft limit on the stack and `fdLimit`.
+use X86.Base.Bits
+use X86.Init.{Nat, [], eqBits, eqNat, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌}
+use X86User.Abi.Commands.{RLIMIT_STACK}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.External.Marshal.{external}
+use X86User.Linux.Mm.PageRange.{pageOf}
+use X86User.Linux.Mm.Pages.{MmState-mayGrowTo}
+use X86User.Linux.Mm.UserCopy.{copyFromUser}
+use X86User.Linux.Monad.{M, demand, modifyMm, pinRead, u64At, void, when}
+use X86User.Linux.State
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, store}
+use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
+
+-- `getrlimit` or `prlimit64`. The stack's soft limit is `stack.limit`, whatever the world says.
+unfoldable pub getRlimit : (resource old : U64) (world : M U64) → M U64
+getRlimit resource old world = do
+  result ← world
+  when (Bits.field resource 0 32 == RLIMIT_STACK && old != 0 # 64)
+      do store old (Bits.toBytes (← get).stack.limit)
+  pure result
+
+-- Only a lone thread may change the soft limit on the stack. Linux stores the old limit at `old`
+-- after the change, so the stack must have reached that.
+unfoldable pub setRlimit : (resource new old : U64) (world : M U64) → M U64
+setRlimit resource new old world =
+    if Bits.field resource 0 32 != RLIMIT_STACK || new == 0 # 64 then world else do
+      let limit = u64At (← copyFromUser new 16) 0
+      when (old != 0 # 64) (void (pinRead old 16))
+      x ← get
+      demand (
+          x.stack.limit == limit
+          || (! x.inVfork && State.singleThreaded x && ! MmState-mayGrowTo x.mm (pageOf old)))
+      result ← world
+      modifyMm λ y. record y { stack.limit = limit }
+      pure result
+
+-- If `who` is the calling thread, the request shows zero instead.
+unfoldable pub prlimit : (i : Nat) (who resource new old : U64) → M U64
+prlimit i who resource new old = do
+  let own = (State.task (← get) i).tid
+  let world : U64 → M U64 = λ shown. external i Sysno.prlimit64 [ shown, resource, new, old ]
+  if who == own || who == 0 # 64
+      then setRlimit resource new old (getRlimit resource old (world (0 # 64)))
+      else world who

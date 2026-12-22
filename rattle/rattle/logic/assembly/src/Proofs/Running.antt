@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running code on terms, from one label to the next, with memory as a table of each area's elements.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Calls use
+    AreApart, Area, Computes, Entry, Holds, IsEntry, IsExit, Leaves, Passed, Scalar, address_of,
+    area_at, areas_of, element, float, float_count, found_in, pointer, registers_at, rights_to,
+    scalar, word
+from RattleAssembly.Machine use
+    Instruction, Memory, Runs, Takes, after_label, branches, jump, jump_if, jumps, label, passes,
+    perform, performs, read, ret, returns, written
+from RattleAssembly.Operations use step_of, test
+from RattleAssembly.Proofs.Areas use
+    contains, element-kept, element-written, is_before, read-elements
+from RattleAssembly.Proofs.Lanes use joined-cong
+from RattleAssembly.State use Registers, Size, Step, bytes, done, joined, lane, load, only_if, store
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Contents : Type 0
+Contents = (area index : ℕ) → ℕ
+
+-- One call of some code. The areas are the pointers' in order, then the frame, then the arguments
+-- on the stack.
+pub record Job : Type 0 where
+  pub code : List Instruction
+  pub arguments : List Passed
+  pub result : Option Scalar
+  pub entry : Entry
+
+abbrev pub job : List Instruction → List Passed → Option Scalar → Entry → Job
+job code arguments result entry = record {
+  code = code;
+  arguments = arguments;
+  result = result;
+  entry = entry;
+}
+
+abbrev pub areas_in : Job → List Area
+areas_in it = areas_of it.entry it.arguments 0
+
+abbrev pub loaded : Size → (index count : ℕ) (elements : ℕ → ℕ) → ℕ
+loaded size index count elements =
+    cond (eqb count 1) (elements index) (joined size count λ k. elements (index + k))
+
+unfoldable pub stored : Size → (index count value : ℕ) (elements : ℕ → ℕ) → ℕ → ℕ
+stored size index count value elements i =
+    cond (leb index i && ltb i (index + count)) (lane size (i - index) value) (elements i)
+
+abbrev pub with_area : (area : ℕ) → (ℕ → ℕ) → Contents → Contents
+with_area area elements c k = cond (eqb k area) elements (c k)
+
+abbrev pub IsAt : Area → (index address size : ℕ) → Type 0
+IsAt it index address size =
+    (address ≡ address_of it index)
+    × index + size / bytes it.size ≤ it.count
+    × (size ≡ bytes it.size * (size / bytes it.size))
+
+-- The author says in which area an access lies, and at which element it starts.
+pub data Access (areas : List Area) (address size : ℕ) (Then : (area index : ℕ) → Type 0)
+    : Type 0 where
+  within : (area index : ℕ)
+      → IsAt (area_at areas area) index address size
+      → Then area index
+      → Access areas address size Then
+
+abbrev pub Needs : List Area → Step → Contents → (Registers → Contents → Type 0) → Type 0
+Needs _ (done s) c Then = Then s c
+Needs areas (only_if holds next) c Then = (holds ≡ true) × Needs areas next c Then
+Needs areas (load address total next) c Then = Access areas address total λ area index.
+    let size = (area_at areas area).size in
+    Needs areas (next (loaded size index (total / bytes size) (c area))) c Then
+Needs areas (store address total value next) c Then = Access areas address total λ area index.
+    let size = (area_at areas area).size in
+    cond (area_at areas area).is_writable
+      (Needs areas next (with_area area (stored size index (total / bytes size) value (c area)) c)
+        Then)
+      ⊥
+
+abbrev Shows : List Area → Memory → Contents → Type 0
+Shows areas m c = (k : ℕ) → Holds (area_at areas k) m (c k)
+
+abbrev RunsFrom : Job → List Instruction → Registers → Contents → Type 0
+RunsFrom it rest s c =
+    (m : Memory)
+    → AreApart (areas_in it)
+    → Shows (areas_in it) m c
+    → Runs it.code (rights_to (areas_in it))
+        (λ s m. IsExit it.entry it.arguments it.result s λ k. element (area_at (areas_in it) k) m)
+        rest s m
+
+pub record Finishes (it : Job) (rest : List Instruction) (s : Registers) (c : Contents)
+    : Type 0 where
+  runs : RunsFrom it rest s c
+
+-- From this label, the code does its job.
+abbrev pub From : Job → (n : ℕ) → Registers → Contents → Type 0
+From it n = Finishes it (after_label n it.code)
+
+abbrev pub Branches : Option Bool → (Taken Passed : Type 0) → Type 0
+Branches none _ _ = ⊥
+Branches (some holds) Taken Passed = (holds ≡ true → Taken) × (holds ≡ false → Passed)
+
+-- What is left to show of the code up to the next label.
+abbrev pub Block : Job → List Instruction → Registers → Contents → Type 0
+Block _ [] _ _ = ⊥
+Block it (label _ ∷ rest) s c = Finishes it rest s c
+Block it (jump n ∷ _) s c = From it n s c
+Block it (jump_if condition n ∷ rest) s c =
+    Branches (test condition s.flags) (From it n s c) (Block it rest s c)
+Block it (ret ∷ _) s c = IsExit it.entry it.arguments it.result s c
+Block it (perform operation ∷ rest) s c =
+    Needs (areas_in it) (step_of operation s) c (Block it rest)
+
+mod _ (areas : List Area) (area index count : ℕ) (m : Memory) (c : Contents)
+    (shows : Shows areas m c) (fits : index + count ≤ (area_at areas area).count) where
+  abbrev it : Area
+  it = area_at areas area
+
+  loads : read (address_of it index) (bytes it.size * count) m ≡ loaded it.size index count (c area)
+  loads =
+      let many =
+        read-elements it index count m
+        ∙ joined-cong it.size count _ (λ k. c area (index + k))
+            λ k is_in. shows area (index + k) omega in
+      let one : count ≡ 1 → read (address_of it index) (bytes it.size * count) m ≡ c area index =
+        λ is_one.
+          ap (λ n. read (address_of it index) n m) (rw is_one omega) ∙ shows area index omega in
+      grind_qf only (many, one)
+
+  stores_own : (value : ℕ)
+      → Holds it
+          (written (address_of it index) (bytes it.size * count) value m)
+          (stored it.size index count value (c area))
+  unfolding stored
+  stores_own value i is_in =
+      let cases : (i < index ⊎ index + count ≤ i) ⊎ (index ≤ i × i < index + count) = omega in
+      elim cases [
+        | inl (inl is_below) ↦
+            element-kept it i _ _ value m
+              (λ b is_byte low high. omega (is_before it (i + 1) index omega))
+            ∙ grind_qf only (shows area i is_in, is_below)
+        | inl (inr is_above) ↦
+            element-kept it i _ _ value m (λ b is_byte low high. omega (is_before it _ _ is_above))
+            ∙ grind_qf only (shows area i is_in, is_above)
+        | inr is_inside ↦
+            ap (element it (written (address_of it index) (bytes it.size * count) value m)) omega
+            ∙ element-written it index count (i - index) value m omega
+            ∙ grind_qf only is_inside
+      ]
+
+  stores :
+      AreApart areas
+      → it.is_writable ≡ true
+      → (value : ℕ)
+      → Shows areas
+          (written (address_of it index) (bytes it.size * count) value m)
+          (with_area area (stored it.size index count value (c area)) c)
+  stores are_apart is_writable value k i is_in =
+      let cases : (k ≡ area → ⊥) ⊎ (k ≡ area) = omega in
+      elim cases [
+        | inl is_other ↦
+            element-kept (area_at areas k) i _ _ value m (λ b is_byte low high. is_other (
+              are_apart area k _ is_writable (omega (is_before it _ _ fits))
+                (contains (area_at areas k) i 1 b omega omega)))
+            ∙ grind_qf only (shows k i is_in, is_other)
+        | inr is_same ↦
+            let own = stores_own value i (rw (← is_same) is_in) in
+            subst
+              (λ k.
+                element (area_at areas k)
+                  (written (address_of it index) (bytes it.size * count) value m) i
+                ≡ with_area area (stored it.size index count value (c area)) c k i)
+              (sym is_same) (own ∙ rw ((eqb-eq-true_iff area area).1 refl))
+      ]
+
+if_true : (holds : Bool) (A : Type 0) → cond holds A ⊥ → (holds ≡ true) × A
+if_true true _ a = (refl, a)
+if_true false _ never = absurd never
+
+takes : (areas : List Area)
+    → AreApart areas
+    → (step : Step) (m : Memory) (c : Contents) (Then : Registers → Contents → Type 0)
+    → Shows areas m c
+    → Needs areas step c Then
+    → (s' : Registers) × (m' : Memory) × (c' : Contents) × Takes (rights_to areas) step m s' m'
+      × Shows areas m' c'
+      × Then s' c'
+takes areas _ (done s) m c Then shows met = (s, m, c, (refl, refl), shows, met)
+takes areas are_apart (only_if _ next) m c Then shows met =
+    let later = takes areas are_apart next m c Then shows met.1 in
+    (later.0, later.1, later.2, (met.0, later.3), later.4, later.5)
+takes areas are_apart (load address total next) m c Then shows (within area index is_at met) =
+    let it = area_at areas area in
+    let same : read address total m ≡ loaded it.size index (total / bytes it.size) (c area) =
+      (λ i. read (is_at.0 i) (is_at.2 i) m) ∙ loads areas area index _ m c shows is_at.1 in
+    let later = takes areas are_apart (next (read address total m)) m c Then shows (rw same met) in
+    (later.0, later.1, later.2,
+      (λ k is_in. (area, rw is_at.0 (contains it index _ k is_at.1 (omega is_at.2))), later.3),
+      later.4, later.5)
+takes areas are_apart (store address total value next) m c Then shows
+      (within area index is_at met) =
+    let it = area_at areas area in
+    let same : written address total value m
+        ≡ written (address_of it index) (bytes it.size * (total / bytes it.size)) value m =
+      λ i. written (is_at.0 i) (is_at.2 i) value m in
+    let after = with_area area (stored it.size index (total / bytes it.size) value (c area)) c in
+    let later =
+      takes areas are_apart next (written address total value m) after Then
+        (subst (λ m. Shows areas m after) (sym same)
+          (stores areas area index _ m c shows is_at.1 are_apart (if_true it.is_writable _ met).0
+            value))
+        (if_true it.is_writable _ met).1 in
+    (later.0, later.1, later.2,
+      (λ k is_in. (area, rw is_at.0 (contains it index _ k is_at.1 (omega is_at.2)),
+          (if_true it.is_writable _ met).0),
+        later.3),
+      later.4, later.5)
+
+leaves : (entry : Entry) (all : List Area) (m : Memory) (c : Contents)
+    → Shows all m c
+    → (rest : List Passed) (words k : ℕ)
+    → ((i : ℕ) → area_at all (k + i) ≡ area_at (areas_of entry rest words) i)
+    → Leaves c rest k
+    → Leaves (λ k. element (area_at all k) m) rest k
+leaves entry all m c shows [] words k same met = tt
+leaves entry all m c shows (scalar (word _ _) ∷ rest) words k same met =
+    leaves entry all m c shows rest (words + 1) k same met
+leaves entry all m c shows (scalar (float _ _) ∷ rest) words k same met =
+    leaves entry all m c shows rest words k same met
+leaves entry all m c shows (pointer _ _ _ none ∷ rest) words k same met =
+    leaves entry all m c shows rest (words + 1) (k + 1) (λ i. ap (area_at all) omega ∙ same (suc i))
+      met
+leaves entry all m c shows (pointer _ count _ (some _) ∷ rest) words k same met =
+    let counted : (area_at all k).count ≡ count =
+      ap (λ (it : Area). it.count) (ap (area_at all) omega ∙ same 0) in
+    (λ index is_in. shows k index (rw counted is_in) ∙ met.0 index is_in,
+      leaves entry all m c shows rest (words + 1) (k + 1)
+        (λ i. ap (area_at all) omega ∙ same (suc i)) met.1)
+
+decided : (known : Option Bool) (Taken Passed : Type 0)
+    → Branches known Taken Passed
+    → ((known ≡ some true) × Taken) ⊎ ((known ≡ some false) × Passed)
+decided none _ _ never = absurd never
+decided (some true) _ _ both = inl (refl, both.0 refl)
+decided (some false) _ _ both = inr (refl, both.1 refl)
+
+runs : (it : Job) (rest : List Instruction) (s : Registers) (c : Contents)
+    → Block it rest s c
+    → RunsFrom it rest s c
+runs it [] s c met m are_apart shows = absurd met
+runs it (label n ∷ _) s c met m are_apart shows = passes (met.runs m are_apart shows)
+runs it (jump n ∷ _) s c met m are_apart shows = jumps (met.runs m are_apart shows)
+runs it (jump_if condition n ∷ rest) s c met m are_apart shows =
+    elim (decided (test condition s.flags) (From it n s c) (Block it rest s c) met) [
+      | inl taken ↦ branches true taken.0 (taken.1.runs m are_apart shows)
+      | inr passed ↦ branches false passed.0 (runs it rest s c passed.1 m are_apart shows)
+    ]
+runs it (ret ∷ _) s c met m are_apart shows = returns (met.0, met.1,
+    leaves it.entry (areas_in it) m c shows it.arguments 0 0 (λ i. ap (area_at (areas_in it)) omega)
+      met.2)
+runs it (perform operation ∷ rest) s c met m are_apart shows =
+    let next = takes (areas_in it) are_apart (step_of operation s) m c (Block it rest) shows met in
+    performs next.0 next.1 next.3 (runs it rest next.0 next.2 next.5 next.1 are_apart next.4)
+
+pub run : {it : Job} {rest : List Instruction} {s : Registers} {c : Contents}
+    → Block it rest s c
+    → Finishes it rest s c
+run met = record { runs = runs _ _ _ _ met }
+
+pub begin : {code : List Instruction} {arguments : List Passed} {result : Option Scalar}
+    → float_count arguments ≤ 8
+    → ((entry : Entry)
+        → IsEntry entry arguments
+        → Block
+            (job code arguments result entry)
+            code
+            (registers_at entry)
+            (found_in entry arguments))
+    → Computes code arguments result
+begin {code = code} {arguments = arguments} {result = result} fit met = record {
+  floats_fit = fit;
+  runs = λ entry known.
+      runs (job code arguments result entry) code _ _ (met entry known) entry.memory known.are_apart
+        known.holds;
+}

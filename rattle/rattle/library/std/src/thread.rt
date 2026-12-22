@@ -1,0 +1,701 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Starting and joining threads. When Linux refuses one, a `Builder` gives `Err`. Other spawns abort.
+//!
+//! A joinable thread that a total call starts has a level. It counts as holding the highest lock that
+//! its parent may wait for, and joining it counts as taking that lock. Only partial code joins any other.
+//!
+//! A stack size is in bytes, and 0 means the default. All of it is for calls, since the thread locals
+//! and the runtime's own room come on top.
+
+mod builder;
+mod current;
+mod ending;
+pub mod local_key;
+mod orphans;
+mod parallelism;
+mod scoped;
+mod sleeping;
+
+pub use builder::Builder;
+pub use current::{Thread, ThreadId, current, park, park_timeout};
+pub(crate) use ending::Ending;
+pub use local_key::{AccessError, LocalKey};
+pub use parallelism::available_parallelism;
+pub use scoped::{Deferred, Scope, ScopedJoinHandle, scope};
+pub(crate) use scoped::wait_for_all;
+pub use sleeping::{sleep, try_sleep};
+
+use core::marker::{OnAccount, Owns};
+use core::sync::atomic::{AtomicU32, Ordering};
+use crate::alloc::{allocate_one, deallocate_one, out_of_memory};
+use crate::intrinsics;
+use crate::sync::futex;
+use orphans::{Claim, Claims, Held, Left, claims, reap};
+
+pub use os::thread_local;
+
+/// It is always `false`, even in a panic hook. A panic runs no destructor.
+#[cfg(panic = "abort")]
+pub fn panicking() -> bool {
+    false
+}
+
+/// Whether this thread is unwinding, so that a destructor can tell that it runs in a panic's cleanup.
+#[cfg(panic = "unwind")]
+pub fn panicking() -> bool {
+    core::panicking::unwind::unwinding()
+}
+
+/// Lets other threads run.
+pub fn yield_now() {
+    futex::yield_now()
+}
+
+/// Runs `first` on a new thread and `second` on this one, and waits for both. They may borrow.
+pub fn join<A, B, First, Second>(first: First, second: Second) -> (A, B)
+where
+    A: Send,
+    First: FnOnce() -> A + Send,
+    Second: FnOnce() -> B,
+    requires { First-FnOnce.pre first tt × Second-FnOnce.pre second tt }
+    ensures { First-FnOnce.post first tt result.0 × Second-FnOnce.post second tt result.1 }
+    total_if {
+        specs.local.exit_limit 0 < this-call.lock_limit
+        × First-FnOnce.call_once-total_if (specs.thread.child_call this-call) first tt
+        × Second-FnOnce.call_once-total_if this-call second tt
+    }
+    panics_only_if {
+        specs.thread.AtSomeLimit this-call (λ call. First-FnOnce.call_once-allows call first tt panic)
+        ⊎ Second-FnOnce.call_once-allows this-call second tt panic
+    }
+{
+    join_with_stack(0, first, second)
+}
+
+/// `join`, with the size of the new thread's stack.
+pub fn join_with_stack<A, B, First, Second>(
+    stack_size: usize,
+    first: First,
+    second: Second,
+) -> (A, B)
+where
+    A: Send,
+    First: FnOnce() -> A + Send,
+    Second: FnOnce() -> B,
+    requires { First-FnOnce.pre first tt × Second-FnOnce.pre second tt }
+    ensures { First-FnOnce.post first tt result.0 × Second-FnOnce.post second tt result.1 }
+    total_if {
+        specs.local.exit_limit 0 < this-call.lock_limit
+        × First-FnOnce.call_once-total_if (specs.thread.child_call this-call) first tt
+        × Second-FnOnce.call_once-total_if this-call second tt
+    }
+    panics_only_if {
+        specs.thread.AtSomeLimit this-call (λ call. First-FnOnce.call_once-allows call first tt panic)
+        ⊎ Second-FnOnce.call_once-allows this-call second tt panic
+    }
+{
+    join_task(stack_size, Task { work: first, claim: Claim::none() }, second)
+}
+
+/// Its thread is always joined, so `U` is only there for `start`.
+fn join_task<A, B, First, Second, U>(
+    stack_size: usize,
+    task: Task<First, U>,
+    second: Second,
+) -> (A, B)
+where
+    A: Send,
+    First: FnOnce() -> A + Send,
+    U: Drop + Send + 'static,
+    Task<First, U>: Send,
+    Second: FnOnce() -> B,
+    requires { First-FnOnce.pre task.work tt × Second-FnOnce.pre second tt }
+    ensures { First-FnOnce.post task.work tt result.0 × Second-FnOnce.post second tt result.1 }
+    total_if {
+        specs.local.exit_limit 0 < this-call.lock_limit
+        × (First-FnOnce.call_once-total_if (specs.thread.child_call this-call) task.work tt
+          × ((value : U) → U-Drop.drop-total_if (specs.thread.child_call this-call) value))
+        × Second-FnOnce.call_once-total_if this-call second tt
+    }
+    panics_only_if {
+        specs.thread.AtSomeLimit this-call (λ call.
+            First-FnOnce.call_once-allows call task.work tt panic
+            ⊎ ((value : U) × U-Drop.drop-allows call value panic))
+        ⊎ Second-FnOnce.call_once-allows this-call second tt panic
+    }
+{
+    let child = unsafe { start(stack_size, task) };
+    let own = second();
+    (unsafe { finish(child) }, own)
+}
+
+/// A caller that needs `work`'s postcondition gets it after the join, from the lemma `promise_kept`.
+/// One that needs the handle's level uses the rows. If the handle is dropped, the thread may drop the result.
+pub fn spawn<level l, T, F>(work: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Drop + Send + 'static,
+    logic l
+    requires { F-FnOnce.pre work tt }
+    ensures* {
+        specs.thread.promises (specs.thread.handle_of result-model)
+          λ ends model.
+            Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+    }
+    total_if {
+        specs.local.exit_limit 0 < this-call.lock_limit
+        × F-FnOnce.call_once-total_if (specs.thread.child_call this-call) work tt
+        × ((value : T) → T-Drop.drop-total_if (specs.thread.child_call this-call) value)
+    }
+    panics_only_if {
+        specs.thread.AtSomeLimit this-call λ call.
+            F-FnOnce.call_once-allows call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows call value panic)
+    }
+    spec rows {
+        specs.spawning.spawns result-source.name
+            (specs.spawning.then_drops T-Drop.drop-total_if T-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    spawn_with_stack(0, work)
+}
+
+/// `spawn`, with the size of the new thread's stack.
+pub fn spawn_with_stack<level l, T, F>(
+    stack_size: usize,
+    work: F,
+) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Drop + Send + 'static,
+    logic l
+    requires { F-FnOnce.pre work tt }
+    ensures* {
+        specs.thread.promises (specs.thread.handle_of result-model)
+          λ ends model.
+            Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+    }
+    total_if {
+        specs.local.exit_limit 0 < this-call.lock_limit
+        × F-FnOnce.call_once-total_if (specs.thread.child_call this-call) work tt
+        × ((value : T) → T-Drop.drop-total_if (specs.thread.child_call this-call) value)
+    }
+    panics_only_if {
+        specs.thread.AtSomeLimit this-call λ call.
+            F-FnOnce.call_once-allows call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows call value panic)
+    }
+    spec rows {
+        specs.spawning.spawns_with_stack result-source.name
+            (specs.spawning.then_drops T-Drop.drop-total_if T-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    let Claims { mine, theirs } = claims::<T>();
+    let child = unsafe { start(stack_size, Task { work, claim: theirs }) };
+    JoinHandle::new(Joiner(child), mine)
+}
+
+/// The closure comes back if Linux refuses the thread.
+#[partial]
+fn try_spawn<level l, T, F>(
+    stack_size: usize,
+    work: F,
+) -> Result<JoinHandle<T>, F>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Drop + Send + 'static,
+    logic l
+    requires { F-FnOnce.pre work tt }
+    ensures* {
+        specs.thread.promising (λ ends it. result-source.decode ends result-model ≡ Ok it)
+            λ ends model. Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+    }
+    panics_only_if {
+        specs.thread.AtSomeLimit this-call λ call.
+            F-FnOnce.call_once-allows call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows call value panic)
+    }
+{
+    let Claims { mine, theirs } = claims::<T>();
+    match unsafe { try_start(stack_size, Task { work, claim: theirs }) } {
+        Ok(child) => started(Joiner(child), mine),
+        Err(task) => refused(task, mine),
+    }
+}
+
+fn started<T, F>(joiner: Joiner<T>, claim: Claim<T>) -> Result<JoinHandle<T>, F>
+    ensures { result ≡ Ok joiner }
+{
+    Ok(JoinHandle::new(joiner, claim))
+}
+
+fn refused<T, F>(task: Task<F, T>, _claim: Claim<T>) -> Result<JoinHandle<T>, F>
+    ensures { result ≡ Err task.work }
+{
+    let Task { work, claim: _theirs } = task;
+    Err(work)
+}
+
+/// Starts a thread that nobody joins. Nobody waits for it, so this is total at any lock limit.
+pub fn spawn_detached<F: FnOnce() + Send + 'static>(work: F)
+    requires { F-FnOnce.pre work tt }
+    total_if { F-FnOnce.call_once-total_if (specs.thread.detached_call this-call) work tt }
+    panics_only_if { specs.thread.InEitherMode this-call λ call. F-FnOnce.call_once-allows call work tt panic }
+{
+    spawn_detached_with_stack(0, work);
+}
+
+/// `spawn_detached`, with the size of the new thread's stack.
+pub fn spawn_detached_with_stack<F: FnOnce() + Send + 'static>(stack_size: usize, work: F)
+    requires { F-FnOnce.pre work tt }
+    total_if { F-FnOnce.call_once-total_if (specs.thread.detached_call this-call) work tt }
+    panics_only_if { specs.thread.InEitherMode this-call λ call. F-FnOnce.call_once-allows call work tt panic }
+{
+    note_spawn();
+    let job: *mut F = unsafe { intrinsics::retype(allocate_one::<F>()) };
+    unsafe { intrinsics::store(job, work) };
+    if unsafe { intrinsics::spawn(run_detached::<F>, job, stack_size as u64) } {
+        return;
+    }
+    make_room();
+    if !unsafe { intrinsics::spawn(run_detached::<F>, job, stack_size as u64) } {
+        intrinsics::heap_overflow();
+    }
+}
+
+/// `spawn_detached`, but total even if `work` never ends. A total `main` can't reach it, as that
+/// promises that every thread returns.
+#[partial]
+pub fn spawn_endless<F: FnOnce() + Send + 'static>(work: F)
+    spec {
+        λ run. total_triple
+            (λ _ call work. panics_only_if (F-FnOnce.call_once-allows (specs.thread.endless_call call) work tt panic))
+            (λ account _ work. specs.thread.MayDetach account × F-FnOnce.pre work tt) run
+            λ account _ _ _ account_after. account ≡ account_after
+    }
+{
+    note_spawn();
+    let job: *mut F = unsafe { intrinsics::retype(allocate_one::<F>()) };
+    unsafe { intrinsics::store(job, work) };
+    if unsafe { intrinsics::spawn(run_detached::<F>, job, 0) } {
+        return;
+    }
+    make_room();
+    if !unsafe { intrinsics::spawn(run_detached::<F>, job, 0) } {
+        intrinsics::heap_overflow();
+    }
+}
+
+/// It is 1 from just before the first thread starts, so every thread sees that.
+static HAS_SPAWNED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn note_spawn() {
+    HAS_SPAWNED.store(1, Ordering::Relaxed);
+}
+
+/// The default heap keeps freed large blocks mapped, and a stack may need their room.
+pub(crate) fn make_room() {
+    heap::release_kept();
+}
+
+pub(crate) fn has_spawned() -> bool {
+    HAS_SPAWNED.load(Ordering::Relaxed) != 0
+}
+
+unsafe fn run_detached<F: FnOnce()>(job: *mut F)
+    spec rows { specs.spawning.runs_detached F-FnOnce-call_once }
+{
+    let work = unsafe { intrinsics::load(job) };
+    unsafe { deallocate_one::<F>(intrinsics::retype(job)) };
+    work();
+    unsafe { thread_local::destroy_all() };
+}
+
+pub(crate) struct Errand<A, F> {
+    pub(crate) work: F,
+    pub(crate) argument: A,
+}
+
+/// `run_detached`, for a thread that starts with a debt, which its work pays.
+pub(crate) unsafe fn run_owing<A, F: FnOnce(A) + OnAccount>(job: *mut Errand<A, F>)
+    spec rows {
+        specs.handing.runs_owing (types.thread-Errand-name A-name F-name) F-source A-source F-FnOnce-call_once-rule
+    }
+{
+    let Errand { work, argument } = unsafe { intrinsics::load(job) };
+    unsafe { deallocate_one::<Errand<A, F>>(intrinsics::retype(job)) };
+    work(argument);
+    unsafe { thread_local::destroy_all() };
+}
+
+pub struct JoinHandle<T>(Held<T>);
+
+unsafe impl<T> Owns for JoinHandle<T> {
+    ghost Value = { specs.thread.Handle };
+    ghost decode = { λ _. specs.thread.handle_of };
+    ghost agrees = { true };
+    ghost definition = { specs.thread.handle_definition Self-mir T-name };
+}
+
+unsafe impl<T: Send> Send for JoinHandle<T> {}
+
+unsafe impl<T: Send> Sync for JoinHandle<T> {}
+
+impl<T> JoinHandle<T> {
+    fn new(joiner: Joiner<T>, claim: Claim<T>) -> JoinHandle<T>
+        ensures { result ≡ joiner }
+    {
+        JoinHandle(Held { joiner: Some(joiner), claim })
+    }
+
+    #[cfg(panic = "abort")]
+    pub fn join(self) -> T
+        total_if { specs.thread.MayJoin self.level this-call.lock_limit }
+        ensures* { specs.thread.fulfills (specs.thread.handle_of self-model) result-model }
+    {
+        let JoinHandle(held) = self;
+        held.into_joiner().join()
+    }
+
+    /// A thread that panicked raises its payload here, in the joining thread, as `resume_unwind`.
+    #[cfg(panic = "unwind")]
+    pub fn join(self) -> T
+        total_if { specs.thread.MayJoin self.level this-call.lock_limit }
+        ensures* { specs.thread.fulfills (specs.thread.handle_of self-model) result-model }
+    {
+        raised(self.into_held().into_joiner().join_or_fault())
+    }
+
+    fn into_held(self) -> Held<T> {
+        let JoinHandle(held) = self;
+        held
+    }
+}
+
+/// This detaches the thread. If its closure has returned, this waits for its destructors.
+impl<T: Drop> Drop for JoinHandle<T> {
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { (value : T) × T-Drop.drop-allows this-call value panic };
+}
+
+/// The right to join a thread.
+struct Joiner<T>(Child<T>);
+
+unsafe impl<T> Owns for Joiner<T> {
+    ghost Value = { specs.thread.Handle };
+    ghost decode = { λ _. specs.thread.handle_of };
+    ghost definition = { specs.thread.definition T-name };
+}
+
+unsafe impl<T: Send> Send for Joiner<T> {}
+
+unsafe impl<T: Send> Sync for Joiner<T> {}
+
+impl<T> Joiner<T> {
+    fn join(self) -> T
+        total_if { specs.thread.MayJoin self.level this-call.lock_limit }
+        ensures* { specs.thread.fulfills (specs.thread.handle_of self-model) result-model }
+    {
+        let Joiner(child) = self;
+        unsafe { finish(child) }
+    }
+
+    #[cfg(panic = "unwind")]
+    fn join_or_fault(self) -> Result<T, Fault> {
+        let Joiner(child) = self;
+        unsafe { wait_for(child) };
+        unsafe { take_outcome(child) }
+    }
+
+    /// It comes back if the thread hasn't ended.
+    fn try_join(self) -> Result<T, Joiner<T>> {
+        let Joiner(child) = self;
+        if unsafe { intrinsics::atomic_load(child.is_done) } == 0 {
+            return Err(Joiner(child));
+        }
+        Ok(unsafe { take_result(child) })
+    }
+}
+
+/// This would leak, so only a `None` of one is ever dropped.
+impl<T> Drop for Joiner<T> {
+    fn drop(&mut self);
+}
+
+/// Where a thread leaves its result. Both are on the heap, and whoever joins it frees them.
+#[cfg(panic = "abort")]
+struct Child<T> {
+    is_done: *mut u32,
+    result: *mut T,
+}
+
+/// Where a thread leaves its result, or the panic that ended it instead. All three are on the heap,
+/// and whoever joins it frees them.
+#[cfg(panic = "unwind")]
+struct Child<T> {
+    is_done: *mut u32,
+    result: *mut T,
+    fault: *mut Fault,
+}
+
+/// The frames that raise a joined thread's panic again take apart no type with an invariant, so the
+/// panic is not stopped at a barrier on its way out of `join`.
+#[cfg(panic = "unwind")]
+fn raised<T>(outcome: Result<T, Fault>) -> T {
+    match outcome {
+        Ok(value) => value,
+        Err(fault) => core::panicking::unwind::raise(fault.data, fault.table),
+    }
+}
+
+/// Whether a thread's closure panicked, and the parts of the payload it raised.
+#[cfg(panic = "unwind")]
+#[derive(Copy, Clone)]
+struct Fault {
+    panicked: bool,
+    data: *mut u8,
+    table: *const u8,
+}
+
+impl<T> Copy for Child<T> {}
+
+impl<T> Clone for Child<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+struct Task<F, U> {
+    work: F,
+    claim: Claim<U>,
+}
+
+/// What a new thread is given, and frees.
+struct Job<T, F, U> {
+    task: Task<F, U>,
+    child: Child<T>,
+}
+
+/// Nothing that `work` borrows can end until `finish` returns.
+unsafe fn start<T: Send, F, U>(
+    stack_size: usize,
+    task: Task<F, U>,
+) -> Child<T>
+where
+    F: FnOnce() -> T + Send,
+    U: Drop + Send + 'static,
+    Task<F, U>: Send,
+    spec rows {
+        specs.spawning.starts result-source.name
+            (specs.spawning.tasks task-source.name U-Drop.drop-total_if U-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    match unsafe { try_start(stack_size, task) } {
+        Ok(child) => child,
+        // The closure may have no `Drop`, so this has to move it out.
+        Err(_task) => out_of_memory(),
+    }
+}
+
+/// `start`, but the closure comes back if Linux refuses the thread.
+#[cfg(panic = "abort")]
+unsafe fn try_start<T: Send, F, U>(
+    stack_size: usize,
+    task: Task<F, U>,
+) -> Result<Child<T>, Task<F, U>>
+where
+    F: FnOnce() -> T + Send,
+    U: Drop + Send + 'static,
+    Task<F, U>: Send,
+    spec rows {
+        specs.spawning.tries_to_start result-source.name
+            (specs.spawning.tasks task-source.name U-Drop.drop-total_if U-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    note_spawn();
+    let is_done: *mut u32 = unsafe { intrinsics::retype(allocate_one::<u32>()) };
+    unsafe { intrinsics::store(is_done, 0) };
+    let child = Child { is_done, result: unsafe { intrinsics::retype(allocate_one::<T>()) } };
+
+    let job: *mut Job<T, F, U> = unsafe { intrinsics::retype(allocate_one::<Job<T, F, U>>()) };
+    unsafe { intrinsics::store(job, Job { task, child }) };
+    if unsafe { intrinsics::spawn(run::<T, F, U>, job, stack_size as u64) } {
+        return Ok(child);
+    }
+    make_room();
+    if unsafe { intrinsics::spawn(run::<T, F, U>, job, stack_size as u64) } {
+        return Ok(child);
+    }
+
+    let Job { task, child: _ } = unsafe { intrinsics::load(job) };
+    unsafe { deallocate_one::<Job<T, F, U>>(intrinsics::retype(job)) };
+    unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+    unsafe { deallocate_one::<u32>(intrinsics::retype(is_done)) };
+    Err(task)
+}
+
+/// `start`, but the closure comes back if Linux refuses the thread.
+#[cfg(panic = "unwind")]
+unsafe fn try_start<T: Send, F, U>(
+    stack_size: usize,
+    task: Task<F, U>,
+) -> Result<Child<T>, Task<F, U>>
+where
+    F: FnOnce() -> T + Send,
+    U: Drop + Send + 'static,
+    Task<F, U>: Send,
+    spec rows {
+        specs.spawning.tries_to_start result-source.name
+            (specs.spawning.tasks task-source.name U-Drop.drop-total_if U-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    note_spawn();
+    let is_done: *mut u32 = unsafe { intrinsics::retype(allocate_one::<u32>()) };
+    unsafe { intrinsics::store(is_done, 0) };
+    let fault: *mut Fault = unsafe { intrinsics::retype(allocate_one::<Fault>()) };
+    unsafe { intrinsics::store(fault, Fault { panicked: false, data: core::ptr::null_mut(), table: core::ptr::null() }) };
+    let child = Child { is_done, result: unsafe { intrinsics::retype(allocate_one::<T>()) }, fault };
+
+    let job: *mut Job<T, F, U> = unsafe { intrinsics::retype(allocate_one::<Job<T, F, U>>()) };
+    unsafe { intrinsics::store(job, Job { task, child }) };
+    if unsafe { intrinsics::spawn(run::<T, F, U>, job, stack_size as u64) } {
+        return Ok(child);
+    }
+    make_room();
+    if unsafe { intrinsics::spawn(run::<T, F, U>, job, stack_size as u64) } {
+        return Ok(child);
+    }
+
+    let Job { task, child: _ } = unsafe { intrinsics::load(job) };
+    unsafe { deallocate_one::<Job<T, F, U>>(intrinsics::retype(job)) };
+    unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+    unsafe { deallocate_one::<u32>(intrinsics::retype(is_done)) };
+    unsafe { deallocate_one::<Fault>(intrinsics::retype(fault)) };
+    Err(task)
+}
+
+#[cfg(panic = "abort")]
+unsafe fn run<T, F: FnOnce() -> T, U: Drop + 'static>(job: *mut Job<T, F, U>)
+    spec rows {
+        specs.spawning.runs (types.thread-Job-name T-name F-name U-name)
+            (specs.spawning.tasks (types.thread-Task-name F-name U-name)
+                U-Drop.drop-total_if U-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    let Job { task, child } = unsafe { intrinsics::load(job) };
+    let Task { work, claim } = task;
+    unsafe { deallocate_one::<Job<T, F, U>>(intrinsics::retype(job)) };
+    unsafe { intrinsics::store(child.result, work()) };
+
+    match claim.give_up() {
+        Left::Nothing => {
+            unsafe { thread_local::destroy_all() };
+
+            // The flag may be freed as soon as it is set, but waking reads no memory.
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+        }
+        // The handle is gone, so the thread joins itself while its thread locals are alive.
+        Left::Orphan(own) => {
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+            reap(own);
+            unsafe { thread_local::destroy_all() };
+        }
+    }
+}
+
+/// The closure runs under `attempt` in a frame of its own with no `unsafe`, so its panic unwinds
+/// to here, and the joining thread raises it again.
+#[cfg(panic = "unwind")]
+unsafe fn run<T, F: FnOnce() -> T, U: Drop + 'static>(job: *mut Job<T, F, U>)
+    spec rows {
+        specs.spawning.runs (types.thread-Job-name T-name F-name U-name)
+            (specs.spawning.tasks (types.thread-Task-name F-name U-name)
+                U-Drop.drop-total_if U-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    let Job { task, child } = unsafe { intrinsics::load(job) };
+    let Task { work, claim } = task;
+    unsafe { deallocate_one::<Job<T, F, U>>(intrinsics::retype(job)) };
+    let [mut slot] = core::slot::empty_array::<T, 1>();
+    let panicked = core::panicking::unwind::attempt(|| slot.put(work()));
+    if panicked {
+        let (data, table) = core::panicking::unwind::caught();
+        unsafe { intrinsics::store(child.fault, Fault { panicked: true, data, table }) };
+    } else {
+        unsafe { intrinsics::store(child.result, slot.take()) };
+    }
+
+    match claim.give_up() {
+        Left::Nothing => {
+            unsafe { thread_local::destroy_all() };
+
+            // The flag may be freed as soon as it is set, but waking reads no memory.
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+        }
+        // The handle is gone, so the thread joins itself while its thread locals are alive.
+        Left::Orphan(own) => {
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+            reap(own);
+            unsafe { thread_local::destroy_all() };
+        }
+    }
+}
+
+unsafe fn finish<T>(child: Child<T>) -> T
+    spec rows { specs.spawning.finishes child-source.name T-name }
+{
+    unsafe { wait_for(child) };
+    unsafe { take_result(child) }
+}
+
+#[cfg(panic = "abort")]
+unsafe fn take_result<T>(child: Child<T>) -> T
+    spec rows { specs.spawning.takes child-source.name T-name }
+{
+    let result = unsafe { intrinsics::load(child.result) };
+    unsafe { deallocate_one::<u32>(intrinsics::retype(child.is_done)) };
+    unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+    result
+}
+
+/// A path with no joiner to raise a thread's panic in, such as a detached or orphaned thread's,
+/// aborts on one, which is what it did before unwinding.
+#[cfg(panic = "unwind")]
+unsafe fn take_result<T>(child: Child<T>) -> T
+    spec rows { specs.spawning.takes child-source.name T-name }
+{
+    match unsafe { take_outcome(child) } {
+        Ok(result) => result,
+        Err(_) => intrinsics::abort(),
+    }
+}
+
+#[cfg(panic = "unwind")]
+unsafe fn take_outcome<T>(child: Child<T>) -> Result<T, Fault> {
+    let fault = unsafe { intrinsics::load(child.fault) };
+    unsafe { deallocate_one::<Fault>(intrinsics::retype(child.fault)) };
+    unsafe { deallocate_one::<u32>(intrinsics::retype(child.is_done)) };
+    if fault.panicked {
+        unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+        return Err(fault);
+    }
+    let result = unsafe { intrinsics::load(child.result) };
+    unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+    Ok(result)
+}
+
+unsafe fn wait_for<T>(child: Child<T>)
+    spec rows { specs.spawning.waits child-source.name T-name }
+{
+    while unsafe { intrinsics::atomic_load(child.is_done) } == 0 {
+        unsafe { intrinsics::wait(child.is_done, 0) };
+    }
+}

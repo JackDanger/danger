@@ -1,0 +1,324 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The checker. It makes one pass, and gives a test and each way out of the body.
+mod Checking {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleChecker.Async.Rules {𝓁} use task_rule
+from RattleChecker.Lowering {𝓁} use operand_of
+from RattleChecker.Operators {𝓁} use are_keys_of
+from RattleChecker.Places {𝓁} use
+    forgetting, is_alive, is_bound, is_no_resident, is_spare, may_end_storage, same_residents,
+    setting, without
+from RattleChecker.Rules {𝓁} use
+    Rule, and_then, argument_rule, define_rule, is_at_hand, measure_rule, rule, scalar_rule
+from RattleChecker.Rules.Flags {𝓁} use flag_tested, for_each_flag, may_test_flag
+from RattleChecker.Rules.Joins {𝓁} use arrives_at, joined
+from RattleChecker.Rules.Keyed use Keyed, entries
+from RattleChecker.Rules.StepRules {𝓁} use has_debts, has_ghost, step_rule
+from RattleChecker.Steps {𝓁} use
+    Argument, Arms, Binding, Boxing, Jump, Label, Opening, State, Steps, TaskStep, Variable, a_case,
+    arm, binding, block, branch, branch_on_flag, close, copy_of, cut, exit, in_task, is_await,
+    keys_of, literal, loop, move_of, new_resident, next, numbered, opening, otherwise, panic,
+    return, scope, switch, tables_inside, unreachable
+from RattleChecker.Tables {𝓁} use
+    Scheme, Tables, bool_id, has_a_local, has_places, holds_address, info, is_flag_of,
+    is_reached_pinned, kind, leaves_out, same_regions
+from RattleChecker.Tests use Test, always, at_number, equal, for_every, is, isn't, ◌&◌
+from RattleTyping.Loans {𝓁} use has_key, moved_out
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Way : Type 0 where
+  falls : Jump → Way
+  exits : (depth : ℕ) → Jump → Way
+  returns : Argument → Way
+  -- Only the whole function knows whether it has a frame. This passes every statement.
+  asks : TaskStep → State → Way
+  -- Likewise, only it has the laws for the body of an opening.
+  opens : Opening → (body : Steps) → Way
+
+abbrev pub Exit : Type 0
+Exit = Way × State
+
+abbrev pub at_exit : Exit → Test → Test
+at_exit e = at_number e.1.step_number
+
+pub record Outcome : Type 0 where
+  pub test : Test
+  pub exits : List Exit
+
+abbrev pub outcome : Test → List Exit → Outcome
+outcome test all = record { test = test; exits = all }
+
+abbrev pub after_test : Test → Outcome → Outcome
+after_test test it = outcome (test & it.test) it.exits
+
+-- What a statement does with a way out of its body.
+pub data Fate : Type 0 where
+  stops : Jump → Fate
+  goes_on : Way → Fate
+  is_wrong : Fate
+
+abbrev pub out_of_arm : Way → Fate
+out_of_arm (falls jump) = stops jump
+out_of_arm way = goes_on way
+
+abbrev pub out_of_block : Way → Fate
+out_of_block (falls jump) = stops jump
+out_of_block (exits zero jump) = stops jump
+out_of_block (exits (suc depth) jump) = goes_on (exits depth jump)
+out_of_block (returns a) = goes_on (returns a)
+out_of_block (asks step s) = goes_on (asks step s)
+out_of_block (opens it body) = goes_on (opens it body)
+
+abbrev pub out_of_loop : Way → Fate
+out_of_loop (falls jump) = stops jump
+out_of_loop (exits zero jump) = stops jump
+out_of_loop (exits (suc depth) jump) = elim jump.loops [
+  | zero ↦ is_wrong
+  | suc loops ↦ goes_on (exits depth (record jump { loops = loops }))
+]
+out_of_loop (returns a) = goes_on (returns a)
+out_of_loop (asks step s) = goes_on (asks step s)
+out_of_loop (opens it body) = goes_on (opens it body)
+
+abbrev pub stopping : (Way → Fate) → List Exit → List State
+stopping _ [] = []
+stopping fate (e ∷ rest) = elim (fate e.0) [
+  | stops _ ↦ e.1 ∷ stopping fate rest
+  | _ ↦ stopping fate rest
+]
+
+abbrev pub with_fate : State → (later : List Exit) → Fate → List Exit
+with_fate s later (goes_on way) = (way, s) ∷ later
+with_fate _ later _ = later
+
+abbrev pub going_past : (Way → Fate) → List Exit → (later : List Exit) → List Exit
+going_past _ [] later = later
+going_past fate (e ∷ rest) later = with_fate e.1 (going_past fate rest later) (fate e.0)
+
+abbrev pub meets_fate : (is_to_head : Bool) → Label → (stated actual : State) → Fate → Test
+meets_fate is_to_head label stated actual (stops jump) =
+    (equal jump.label label & equal jump.loops 0 & cond is_to_head is isn't jump.is_to_head)
+    & arrives_at actual stated
+meets_fate _ _ _ _ (goes_on _) = always
+meets_fate _ _ _ _ is_wrong = is false
+
+abbrev pub all_meet : (Way → Fate) → (is_to_head : Bool) → Label → State → List Exit → Test
+all_meet fate is_to_head label stated =
+    for_every λ (e : Exit). at_exit e (meets_fate is_to_head label stated e.1 (fate e.0))
+
+abbrev pub then_join : (Way → Fate) → (body : Outcome) → Label → (rest : State → Outcome) → Outcome
+then_join fate body label rest =
+    let s = joined (stopping fate body.exits) in
+    let later = rest s in
+    outcome (body.test & all_meet fate false label s body.exits & later.test)
+      (going_past fate body.exits later.exits)
+
+abbrev pub may_leave_scope : Variable → (type : ℕ) → State → Way → Test
+may_leave_scope _ _ _ (asks step _) = isn't (is_await step)
+may_leave_scope _ _ _ (opens _ _) = always
+may_leave_scope x type s _ = may_end_storage x type s & is_no_resident x s.residents
+
+abbrev pub has_vacated : Option Variable → Exit → Test
+has_vacated none _ = always
+has_vacated (some _) (asks _ _, _) = always
+has_vacated (some _) (opens _ _, _) = always
+has_vacated (some x) (_, s) =
+    at_number s.step_number (isn't (is_bound s.variables x) & is_no_resident x s.residents)
+
+abbrev pub ending_storage : Variable → (type : ℕ) → Outcome → Outcome
+ending_storage x type body =
+    outcome
+      (body.test & for_every (λ (e : Exit). at_exit e (may_leave_scope x type e.1 e.0)) body.exits)
+      (map (λ (e : Exit). (e.0, forgetting x e.1)) body.exits)
+
+abbrev pub may_begin_scope : Tables → Variable → (type : ℕ) → State → Test
+may_begin_scope P x type s =
+    (holds_address P x & is_no_resident x s.residents)
+    & is (info P type).has_mir
+    & is (has_places P true type)
+
+-- ---- Opening a `dyn`
+
+abbrev pub without_openings : List Exit → List Exit
+without_openings [] = []
+without_openings ((opens _ _, _) ∷ rest) = without_openings rest
+without_openings (e ∷ rest) = e ∷ without_openings rest
+
+abbrev pub are_among : (types : List ℕ) → List Scheme → Test
+are_among types = for_every λ (it : Scheme). is (has_key types it.type)
+
+abbrev pub has_parts_among : Tables → (types : List ℕ) (type : ℕ) → Test
+has_parts_among P types type =
+    (is (has_key types (info P type).referent.type)
+      & for_every (are_among types) (info P type).variants)
+    & isn't (is_reached_pinned (info P type).pinning)
+
+abbrev pub is_outer_flag : Tables → (outer_locals : ℕ) → Variable → (flag : ℕ) → Test
+is_outer_flag P count x flag = is (is_flag_of P x flag) & is (ltb flag count)
+
+abbrev pub is_on_both_sides :
+    Tables → (types : List ℕ) (outer_locals : ℕ) → Variable × Binding → Test
+is_on_both_sides P types count y =
+    (is (has_key types y.1.kind.type)
+      & is (cond (has_a_local P y.1.is_in_memory y.1.kind.type) (ltb y.0 count) true))
+    & for_every (for_each_flag (is_outer_flag P count y.0)) y.1.cases
+
+abbrev pub may_cross : (from : Tables) (types : List ℕ) (outer_locals : ℕ) → State → Test
+may_cross P types count s =
+    for_every (has_parts_among P types) types
+    & for_every (is_on_both_sides P types count) (entries s.variables)
+
+abbrev pub only_of_types :
+    (types : List ℕ) (candidates : List (Variable × Binding)) → Keyed Binding → Keyed Binding
+only_of_types _ [] all = all
+only_of_types types (y ∷ rest) all =
+    let others = only_of_types types rest all in
+    cond (has_key types y.1.kind.type) others (without y.0 others)
+
+abbrev pub seen_outside : Opening → State → State
+seen_outside it s = record s {
+  variables = only_of_types it.types (entries s.variables) s.variables;
+}
+
+abbrev pub may_go_out : Tables → Opening → Way → Test
+may_go_out _ it (falls jump) = is (has_key it.labels jump.label)
+may_go_out _ it (exits _ jump) = is (has_key it.labels jump.label)
+may_go_out P _ (returns (copy_of x)) = is (ltb x P.local_count)
+may_go_out P _ (returns (move_of x)) = is (ltb x P.local_count)
+may_go_out _ _ (returns (literal _ _)) = always
+may_go_out _ _ _ = is false
+
+abbrev pub may_leave_opening : Tables → Opening → Exit → Test
+may_leave_opening P it e = at_exit e (
+    may_go_out P it e.0
+    & may_cross (tables_inside P it) it.types P.local_count (seen_outside it e.1))
+
+abbrev pub left_from : Opening → List Exit → List Exit
+left_from it = map {B = Exit} λ (e : Exit). (e.0, seen_outside it e.1)
+
+abbrev pub opening_rule : Tables → Opening → State → Rule
+opening_rule P it s =
+    let first = argument_rule P it.source it.source_kind s in
+    let now = forgetting it.variable first.after in
+    let has_locals =
+      (holds_address P it.variable & leaves_out it.variable (operand_of it.source))
+      & holds_address P it.table
+      & is_spare P now it.table
+      & isn't (eqb it.variable it.table) in
+    rule
+      ((first.test & for_every (is_alive P first.after) it.source_kind.regions)
+        & has_locals
+        & may_cross P it.types P.local_count now)
+      now
+
+abbrev pub entering_rule : Tables → Opening → Option Boxing → State → Rule
+entering_rule P it none s =
+    and_then (opening_rule P it s) (define_rule (tables_inside P it) it.variable it.kind)
+entering_rule P it (some box) s =
+    let first = argument_rule P box.allocator box.allocator_kind s in
+    let source = operand_of box.allocator in
+    and_then
+      (rule (first.test & (leaves_out it.variable source & leaves_out it.table source)) first.after)
+      λ now. and_then (opening_rule P it now) (define_rule (tables_inside P it) box.owner it.kind)
+
+-- Its exits are as the body has them.
+abbrev pub opened : Tables → Opening → State → (body : State → Outcome) → Outcome
+opened P it s body =
+    let entered = entering_rule P it it.boxing s in
+    let inside = body entered.after in
+    let all = without_openings inside.exits in
+    outcome (entered.test & inside.test & for_every (may_leave_opening P it) all) all
+
+-- ---- Steps
+
+abbrev pub jumping : Tables → (measured : Label → List Variable) → Way → Jump → State → Outcome
+jumping P measured way jump s =
+    let it = measure_rule P (cond jump.is_to_head (measured jump.label) []) s in
+    outcome it.test [ (way, it.after) ]
+
+abbrev mutual
+  pub check : Tables → (measured : Label → List Variable) → Steps → State → Outcome
+  check P measured (next step rest) s =
+      let it = step_rule P step s in after_test it.test (check P measured rest it.after)
+  check P measured (numbered n rest) s =
+      let it = check P measured rest (record s { step_number = n }) in
+      outcome (at_number n it.test) it.exits
+  check P measured (cut _ rest) s = check P measured rest s
+  check P measured (branch a on_true on_false label rest) s =
+      let it = argument_rule P a (kind bool_id []) s in
+      let first = check P measured on_true it.after in
+      let second = check P measured on_false it.after in
+      then_join out_of_arm
+        (outcome (it.test & first.test & second.test) (first.exits ++ second.exits)) label
+        (check P measured rest)
+  check P measured (branch_on_flag owner flag if_set if_clear label rest) s =
+      let it = argument_rule P (copy_of flag) (kind bool_id []) s in
+      let first = check P measured if_set (flag_tested owner flag true it.after) in
+      let second = check P measured if_clear (flag_tested owner flag false it.after) in
+      then_join out_of_arm
+        (outcome ((it.test & may_test_flag P owner flag it.after) & first.test & second.test)
+          (first.exits ++ second.exits))
+        label (check P measured rest)
+  check P measured (switch a ty arms label rest) s =
+      let it = scalar_rule P a ty s in
+      then_join out_of_arm
+        (after_test (it.test & is (are_keys_of P.has_wide_words ty (keys_of arms)))
+          (check_arms P measured arms it.after))
+        label (check P measured rest)
+  check P measured (block body label rest) s =
+      then_join out_of_block (check P measured body s) label (check P measured rest)
+  check P measured (scope x it body label rest) s =
+      let inside = check P measured body (setting x (binding it true [ a_case [] moved_out ]) s) in
+      then_join out_of_arm
+        (after_test (may_begin_scope P x it.type s) (ending_storage x it.type inside)) label
+        (check P measured rest)
+  check P measured (opening it body label rest) s =
+      let inside = opened P it s (check (tables_inside P it) measured body) in
+      then_join out_of_arm (outcome inside.test ((opens it body, s) ∷ left_from it inside.exits))
+        label (check P measured rest)
+  check P measured (loop head label body) s =
+      let it = measure_rule P (measured label) s in
+      let turn = check P measured body head in
+      outcome
+        (it.test
+          & (arrives_at it.after head & has_debts P head)
+          & turn.test
+          & all_meet out_of_loop true label head turn.exits)
+        (going_past out_of_loop turn.exits [])
+  check P measured (in_task step rest) s =
+      let it = task_rule P step s in
+      let later = check P measured rest it.after in
+      outcome (it.test & later.test & for_every (has_vacated (new_resident step)) later.exits)
+        ((asks step s, s) ∷ later.exits)
+  check P measured (close jump) s = jumping P measured (falls jump) jump s
+  check P measured (exit depth jump) s = jumping P measured (exits depth jump) jump s
+  check P _ (return a) s = outcome (is_at_hand P a P.result.type s) [ (returns a, s) ]
+  check _ _ panic _ = outcome always []
+  check _ _ unreachable _ = outcome always []
+
+  pub check_arms : Tables → (measured : Label → List Variable) → Arms → State → Outcome
+  check_arms P measured (arm _ body others) s =
+      let this = check P measured body s in
+      let later = check_arms P measured others s in
+      outcome (this.test & later.test) (this.exits ++ later.exits)
+  check_arms P measured (otherwise body) s = check P measured body s
+
+mod _ (P : Tables) (measured : Label → List Variable) where
+  abbrev pub may_return : Exit → Test
+  may_return e = at_exit e (elim e.0 [
+    | returns a ↦
+        let it = argument_rule P a P.result e.1 in
+        it.test
+        & same_regions (it.after.alive ∷ it.after.guards) [ [] ]
+        & same_residents it.after.residents []
+        & has_ghost P it.after P.starring
+    | _ ↦ is false
+  ])
+
+  abbrev pub check_body : Steps → State → Test
+  check_body steps s = let it = check P measured steps s in it.test & for_every may_return it.exits

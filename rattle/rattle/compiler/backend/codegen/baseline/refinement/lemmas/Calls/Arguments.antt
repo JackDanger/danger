@@ -1,0 +1,511 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that computes one word of a call's arguments.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-same, set_register-twice
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, effective, load, register_number, set_flags, set_register, wrap
+from Rattle.x64_refinement.specs.Convention use Holds, Taken, bytes_from, padded, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, R11, Rax, Rbp, Rdi, Register
+from Rattle.x64_refinement.specs.Internal.Call use
+    AddressOf, ConstantAddress, LocalAddress, SourceAddress, WordOfAs, address_depth, constant_size
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    LoadScalar, PutAddress, local_address, scalar_width, source_address
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, ShapeId, above, below, deeper, depth_after, fixed_repr, home, is_kept, is_long,
+    local_repr, open_repr, plus, repr_of, result_home, scalar_repr, unit_repr
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, DescribedIn, HoldsIn, assuming, at_address, at_core, frame_base,
+    go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use
+    IsFree, IsLendable, IsReadyFor, IsSettled, Keeps, Making, frame_order, keeps_transitive,
+    rax_is_free, run_store_scratch, setting_keeps, still_ready, with_flags
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Constants use holds_constant, long_constant_fits
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase, by_when, effective-plus, run_put_address
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsOwn, IsScratch, Scope, bounds, home_bounds, kept_is_housed, local_is_own, local_place,
+    result_part
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, effective-below, local_place-as, place_has_room,
+    place_is_inside, repr_of_operand, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Places.Long use run_write_long
+from Rattle.x64_refinement.specs.Lemmas.Places.Sources use
+    IsSource, either_source, run_find_source, source_start
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, byte_count-range
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_of_represents, holds_unit, scalar_size, value_size, word_bytes-load,
+    word_bytes-stored
+use RattleDenotation.Expressions
+from RattleFunction.Agreement use IsWellFormed, is_own
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, is_inside, range
+from RattleLanguage.Syntax use Local, Operand, constant, copy
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from native.Bool use eqb, leb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub load-two_words : (address : ℕ) (bytes : ℕ → ℕ)
+    → load 16 address bytes ≡ load 8 address bytes + 2 ^ 64 * load 8 (address + 8) bytes
+unfolding load
+load-two_words address bytes =
+    let eight : address + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 ≡ address + 8 = omega only in
+    subst (λ second. load 16 address bytes ≡ load 8 address bytes + 2 ^ 64 * load 8 second bytes)
+      eight (omega only)
+
+pub holds_loaded :
+    {declarations : Declarations} {Stands : Encoding} {value : Value} (count address : ℕ)
+    (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → value_size declarations value ≤ count
+    → Holds declarations Stands value (bytes_from address bytes)
+    → Holds declarations Stands value (word_bytes (load count address bytes))
+holds_loaded count address bytes are_bytes is_small holds = holds_moves _ holds λ i is_byte.
+    word_bytes-load count address i bytes (omega only (is_byte, is_small))
+    ∙ omega only (are_bytes (address + i))
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) where
+  abbrev pub Reads : Operand → Value → Type 0
+  Reads source value = Expressions.read (the_context this) m.locals source ≡ some value
+
+  abbrev pub PointsAt : Value → (address : ℕ) (bytes : ℕ → ℕ) → Type 0
+  PointsAt value address bytes =
+      IsLendable m (range address (padded (value_size (the_declarations this) value)))
+      × HoldsIn this m.heap.shared value (bytes_from address bytes)
+
+  abbrev pub IsWord : Value → (word : ℕ) (bytes : ℕ → ℕ) → Type 0
+  IsWord value word _ = HoldsIn this m.heap.shared value (word_bytes word)
+
+  -- The register holds a word that means this, for as long as the frame down to `deep` is kept.
+  pub record HasLoaded (depth deep : ℕ) (taken : Taken) (r : Register)
+      (Means : ℕ → (ℕ → ℕ) → Type 0) (s t : Core) : Type 0 where
+    pub ready : IsReadyFor m t
+    pub keeps : Keeps m depth taken s t
+    pub means : (new : ℕ → ℕ)
+        → ((a : ℕ) → IsSettled m deep a → new a ≡ t.bytes a)
+        → Means (t.register r) new
+
+  mod _ (s : Core) (ready : IsReadyFor m s) (local : Local) (size : ℕ)
+      (has_room : size ≤ (local_place m.scope local).size) where
+    pub in_local : (a : ℕ)
+        → ((local_place m.scope local).start ≤ a) × (a < (local_place m.scope local).start + size)
+        → IsOwn m.scope a × IsSettled m m.scope.depth a
+    in_local a inside =
+        let (is_own, _, region) = local_is_own m.scope local a (grind_qf only (inside, has_room)) in
+        (is_own, omega only (region, frame_order ready))
+
+    pub local_is_lendable : IsLendable m (range (local_place m.scope local).start size)
+    local_is_lendable = record {
+      is_inside =
+          omega only (place_is_inside m.scope local, has_room, frame_order ready, bounds this);
+      each = λ a inside. inl (in_local a inside).0;
+    }
+
+    pub can_read_local :
+        IsWellFormed this.host.setting m.heap.shared.memory s.bytes
+        → (address : ℕ)
+        → ((local_place m.scope local).start ≤ address)
+          × (address + 8 ≤ (local_place m.scope local).start + size)
+        → CanRead this m.heap address 8
+    can_read_local well_formed address inside = can_read_private this m.heap address 8 λ a low high.
+        is_unreachable ready.frame well_formed a
+          (inl (in_local a (omega only (inside, low, high))).0)
+
+near_rbp : (r : Register) (offset : ℕ) → offset ≤ 2 ^ 31 → HasBase r (below Rbp offset)
+near_rbp _ zero _ = (inr refl, omega only)
+near_rbp _ (suc _) is_small = (inr refl, omega only is_small)
+
+pub local_has_base : {linked : Linked} {this : Activation linked}
+    → Scope this
+    → (r : Register) (local : Local) → HasBase r (local_address this.plan r local)
+local_has_base {this} scope r local = by_repr (local_repr this.plan local)
+  where
+    by_repr :
+        (repr : Repr) → HasBase r (elim repr [ open_repr _ ↦ above r 0 | _ ↦ home this.plan local ])
+    by_repr (open_repr _) = (inl refl, omega only)
+    by_repr _ =
+        near_rbp r (depth_after this.plan (suc local))
+          (omega only ((home_bounds this.plan local).2, scope.places.has_locals))
+
+pub not_rbp : {taken : Taken} {r : Register} → IsFree taken r → ¬ (r ≡ Rbp)
+not_rbp free same =
+    cc only (
+      subst (λ other. eqb (register_number Rbp) (register_number other) ≡ false) same
+        free.keeps_rbp)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) {taken : Taken}
+    {r : Register} (free : IsFree taken r) where
+  pub run_local_address : (local : Local)
+      → LocalAddress this.plan r local at from to
+      → ((flags : Flags)
+          → At aim tree m.heap to
+              (set_register r (local_place m.scope local).start (set_flags flags s)))
+      → At aim tree m.heap from s
+  run_local_address local code rest =
+      run_find_local at code.middle ready r local code.first (not_rbp free) λ junk flags is_address.
+        let u = set_flags flags s in
+        run_put_address at to r (local_address this.plan r local) code.rest (
+          at_core
+            (ap (λ word. set_register r word u) (sym is_address)
+              ∙ sym (set_register-twice r junk _ u))
+            (rest flags))
+
+  run_source_address : (local : Local) (value : Value)
+      → SourceAddress this.plan r local at from to
+      → m.locals local ≡ some value
+      → ((flags : Flags)
+          → At aim tree m.heap to (set_register r (source_start m.scope local) (set_flags flags s)))
+      → At aim tree m.heap from s
+  run_source_address local value code is_set rest = assuming λ well_formed _.
+      run_find_source at code.middle ready (is_unreachable ready.frame well_formed) r local value
+        code.first (not_rbp free) is_set
+        λ junk flags is_address.
+          let u = set_flags flags s in
+          run_put_address at to r (source_address this.plan r local) code.rest (
+            at_core
+              (ap (λ word. set_register r word u) (sym is_address)
+                ∙ sym (set_register-twice r junk _ u))
+              (rest flags))
+
+  pub run_local_word : (local : Local) (size : ℕ) (shape : ShapeId) (offset : ℕ)
+      → WordOfAs this.plan (fixed_repr size shape) r (copy local) offset at from to
+      → local_repr this.plan local ≡ fixed_repr size shape
+      → offset + 8 ≤ padded size
+      → ((flags : Flags)
+          → At aim tree m.heap to (
+              set_register r
+                (load 8 ((local_place m.scope local).start + offset) s.bytes)
+                (set_flags flags s)))
+      → At aim tree m.heap from s
+  run_local_word local size shape offset code is_repr is_inside rest = assuming λ well_formed _.
+      run_find_local at code.middle ready r local code.first (not_rbp free) λ junk flags is_start.
+        let u = set_flags flags s in
+        let t = set_register r junk u in
+        let has_room : padded size ≤ (local_place m.scope local).size =
+          omega only (ap (λ (it : Range). it.size) (local_place-as m.scope local _ is_repr)) in
+        let is_address : effective (plus (local_address this.plan r local) offset) t
+            ≡ (local_place m.scope local).start + offset =
+          effective-plus r (local_address this.plan r local) offset t
+            (local_has_base m.scope r local)
+          ∙ ap (λ start. wrap (start + offset)) is_start
+          ∙ omega only
+              ((place_is_inside m.scope local).1, has_room, is_inside, (frame_order ready).5) in
+        go code.rest tt
+          (subst⁻¹ (λ a. CanRead this m.heap a 8) is_address
+            (can_read_local m s ready local (padded size) has_room well_formed _
+              (omega only is_inside)))
+          refl
+          (at_core
+            (ap (λ a. set_register r (load 8 a s.bytes) u) (sym is_address)
+              ∙ sym (set_register-twice r junk _ u))
+            (rest flags))
+
+pub only_sets :
+    {linked : Linked} {this : Activation linked} {m : Making this} {depth deep : ℕ} {taken : Taken}
+    {r : Register} {Means : ℕ → (ℕ → ℕ) → Type 0} {s : Core}
+    → IsReadyFor m s
+    → IsFree taken r
+    → (word : ℕ)
+    → ((new : ℕ → ℕ) → ((a : ℕ) → IsSettled m deep a → new a ≡ s.bytes a) → Means word new)
+    → HasLoaded m depth deep taken r Means s (set_register r word s)
+only_sets {m} {r} {Means} {s} ready free word means = record {
+  ready = still_ready m s free word ready;
+  keeps = setting_keeps free word;
+  means = λ new same. subst⁻¹ (λ it. Means it new) (set_register-same r word s) (means new same);
+}
+
+pub after_flags :
+    {linked : Linked} {this : Activation linked} {m : Making this} {depth deep : ℕ} {taken : Taken}
+    {r : Register} {Means : ℕ → (ℕ → ℕ) → Type 0} {s t : Core} (flags : Flags)
+    → HasLoaded m depth deep taken r Means s t
+    → HasLoaded m depth deep taken r Means s (set_flags flags t)
+after_flags flags it = record {
+  ready = it.ready;
+  keeps = with_flags flags it.keeps;
+  means = it.means;
+}
+
+pub source_is_pointed_at :
+    {linked : Linked} {this : Activation linked} (m : Making this) (s : Core) {taken : Taken}
+    {r : Register}
+    → IsReadyFor m s
+    → IsFree taken r
+    → (depth : ℕ) → m.scope.depth ≤ depth
+    → (local : Local) (value : Value) → IsSource m.scope m.heap.shared s.bytes local value
+    → HasLoaded m depth depth taken r
+        (PointsAt m value)
+        s
+        (set_register r (source_start m.scope local) s)
+source_is_pointed_at m s ready free depth is_deep local value it =
+    only_sets ready free _ λ new same.
+      (record {
+        is_inside = omega only (it.is_inside, frame_order ready);
+        each = λ a inside. inl (it.is_own a inside).0;
+      },
+        holds_moves _ it.holds λ i is_byte. same _ (
+          omega only ((it.is_own (source_start m.scope local + i) (omega only is_byte)).1, is_deep,
+            frame_order ready)))
+
+pub local_is_pointed_at :
+    {linked : Linked} {this : Activation linked} (m : Making this) (s : Core) {taken : Taken}
+    {r : Register}
+    → IsReadyFor m s
+    → IsFree taken r
+    → (depth : ℕ) → m.scope.depth ≤ depth
+    → (local : Local) (value : Value) → Reads m (copy local) value
+    → is_kept this.plan local ≡ true
+    → HasLoaded m depth depth taken r
+        (PointsAt m value)
+        s
+        (set_register r (local_place m.scope local).start s)
+local_is_pointed_at {this} m s ready free depth is_deep local value is_read is_there =
+    let held = ready.frame.has_values local value is_read in
+    let has_room =
+      (place_has_room ready.frame local value held.can_hold
+        (kept_is_housed this.plan local is_there)).0 in
+    only_sets ready free _ λ new same. (local_is_lendable m s ready local _ has_room,
+      holds_moves _ (held.holds is_there) λ i is_byte. same _ (
+        omega only
+          ((in_local m s ready local _ has_room ((local_place m.scope local).start + i)
+              (omega only is_byte)).1,
+            is_deep)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) {taken : Taken}
+    {r : Register} (free : IsFree taken r) (depth : ℕ) (is_deep : m.scope.depth ≤ depth)
+    (value : Value) where
+  -- The value is in a new temporary.
+  run_temporary : (size : ℕ)
+      → PutAddress r (below Rbp (deeper depth size 8)) at from to
+      → deeper depth size 8 ≤ this.plan.greatest_depth
+      → padded (value_size (the_declarations this) value) ≤ size
+      → HoldsIn this m.heap.shared value
+          (bytes_from (frame_base this - deeper depth size 8) s.bytes)
+      → ((t : Core)
+          → HasLoaded m depth (deeper depth size 8) taken r (PointsAt m value) s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_temporary size code has_room is_small holds rest =
+      let order = frame_order ready in
+      let start = frame_base this - deeper depth size 8 in
+      let is_start : effective (below Rbp (deeper depth size 8)) s ≡ start =
+        effective-below Rbp _ s (omega only (order, has_room)) ∙ omega only order.9 in
+      run_put_address at to r (below Rbp (deeper depth size 8)) code (
+        at_core (ap (λ word. set_register r word s) (sym is_start)) (
+          rest _ (
+            only_sets ready free start λ new same.
+              (record {
+                is_inside = omega only (order, has_room, is_small);
+                each =
+                    λ a inside. inr (inr (omega only (order, has_room, is_small, inside, is_deep)));
+              },
+                holds_moves _ holds λ i is_byte. same (start + i) (omega only (order, has_room))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) {taken : Taken}
+    {r : Register} (free : IsFree taken r) (depth : ℕ) (value : Value) where
+  pub run_scalar_word : (source : Operand)
+      → LoadScalar this.plan r source at from to
+      → Reads m source value
+      → ((t : Core)
+          → HasLoaded m depth depth taken r (IsWord m value) s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_scalar_word source code is_read rest =
+      run_load_scalar at to ready r source value code is_read λ word represents. rest _ (
+        only_sets ready free word λ _ _.
+          holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this m.heap.shared.tables) m.heap.shared.memory word value represents)
+
+  pub run_address_of : (source : Operand)
+      → AddressOf this.plan depth r source at from to
+      → Reads m source value
+      → (m.scope.depth ≤ depth) × (m.rsp + 8 * taken.stack ≤ m.scope.bottom)
+      → ((t : Core)
+          → HasLoaded m depth (address_depth this.plan depth source) taken r (PointsAt m value) s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_address_of (copy local) code is_read is_deep rest =
+      run_source_address at m to s ready free local value code.code is_read λ flags. rest _ (
+        after_flags flags (
+          source_is_pointed_at m s ready free depth is_deep.0 local value
+            (either_source ready.frame local value is_read code.fact)))
+  run_address_of (constant ty bits) code is_read is_deep rest =
+      by_repr (repr_of this.plan.shapes ty)
+        (repr_of_operand ready.frame (constant ty bits) value is_read) code rest
+    where
+      by_repr : (repr : Repr)
+          → HasRepr this repr value
+          → ConstantAddress this.plan repr depth r (constant ty bits) at from to
+          → ((t : Core)
+              → HasLoaded m depth
+                  (deeper depth (constant_size repr) 8)
+                  taken r
+                  (PointsAt m value)
+                  s t
+              → At aim tree m.heap to t)
+          → At aim tree m.heap from s
+      by_repr unit_repr is_unit placing next =
+          let is_x86 = this.host.is_linked.is_for_x86 in
+          run_temporary at m to s ready free depth is_deep.0 value 0 placing.code placing.fact
+            (subst⁻¹ (λ it. padded (value_size (the_declarations this) it) ≤ 0) is_unit
+              (omega only))
+            (subst⁻¹
+              (λ it.
+                HoldsIn this m.heap.shared it
+                  (bytes_from (frame_base this - deeper depth 0 8) s.bytes))
+              is_unit
+              (holds_unit _ is_x86 (DescribedIn this m.heap.shared.tables) m.heap.shared.memory _))
+            next
+      by_repr (fixed_repr size shape) has_repr placing next =
+          let shared = m.heap.shared in
+          let has_room = placing.fact in
+          by_when (is_long this.plan.shapes (fixed_repr size shape)) _ at from placing.code.middle
+            placing.code.first
+            (λ is_not is_empty. at_address is_empty (
+              run_temporary at m to s ready free depth is_deep.0 value (padded size)
+                placing.code.rest has_room (omega only has_repr.1)
+                (holds_constant this shared ty bits value is_read _ has_repr
+                  λ is. absurd (cc only (is, is_not))).0
+                next))
+            λ is stores. assuming λ well_formed _.
+              let (is_small, has_size) =
+                long_constant_fits this shared ty bits value is_read s.bytes has_repr is in
+              let order = frame_order ready in
+              let deep = deeper depth (padded size) 8 in
+              let start = frame_base this - deep in
+              let is_start : effective (below Rbp deep) s ≡ start =
+                effective-below Rbp _ s (omega only (order, has_room)) ∙ omega only order.9 in
+              let is_scratch = λ (a : ℕ) (inside : (start ≤ a) × (a < start + 16)).
+                let it : IsScratch m.scope a =
+                  inr (omega only (inside, order, has_room, has_size, is_deep.0)) in
+                it in
+              run_write_long at _ s (below Rbp deep) bits stores is_small
+                (near_rbp Rdi deep (omega only (has_room, m.scope.places.has_locals)))
+                (rw is_start (
+                  can_write_private this m.heap start 16 λ a low high.
+                    is_unreachable ready.frame well_formed a (inr (is_scratch a (low, high)))))
+                λ low high bytes stored.
+                  let written = rw is_start at stored in
+                  let rax = rax_is_free taken in
+                  let set = set_register Rax high (set_register Rax low s) in
+                  let loaded =
+                    still_ready m (set_register Rax low s) rax high
+                      (still_ready m s rax low ready) in
+                  let spilled : IsReadyFor m (record set { bytes = bytes }) = record {
+                    frame = with_scratch loaded.frame well_formed bytes λ a.
+                        by_test (leb start a && ltb a (start + 16))
+                          (λ inside. inr (is_scratch a (grind_qf only inside)))
+                          λ outside. inl (written.outside a (grind_qf only outside));
+                    has_rsp = loaded.has_rsp;
+                    has_rbp = loaded.has_rbp;
+                    keeps_others = loaded.keeps_others;
+                  } in
+                  run_temporary at m to (record set { bytes = bytes }) spilled free depth is_deep.0
+                    value (padded size) placing.code.rest has_room (omega only has_repr.1)
+                    (holds_constant this shared ty bits value is_read (bytes_from start bytes)
+                      has_repr λ _. written.inside).0
+                    λ u placed.
+                      let stores_only : Keeps m depth taken set (record set { bytes = bytes }) =
+                        record {
+                          r10 = refl;
+                          words = λ _ _. refl;
+                          floats = λ _ _. refl;
+                          bytes = λ a is_kept.
+                              written.outside a
+                                (omega only (is_kept, order, has_room, has_size, is_deep.1));
+                        } in
+                      next u (record {
+                        ready = placed.ready;
+                        keeps =
+                            keeps_transitive
+                              (keeps_transitive
+                                (keeps_transitive (setting_keeps rax low) (setting_keeps rax high))
+                                stores_only)
+                              placed.keeps;
+                        means = placed.means;
+                      })
+      by_repr (scalar_repr kind) has_kind placing next =
+          run_load_scalar at placing.middle ready r (constant ty bits) value placing.first is_read
+            λ word represents.
+              let is_x86 = this.host.is_linked.is_for_x86 in
+              let t = set_register r word s in
+              let loaded = still_ready m s free word ready in
+              let order = frame_order loaded in
+              let has_room = placing.rest.first.fact in
+              let start = frame_base this - deeper depth 8 8 in
+              let is_small : value_size (the_declarations this) value ≤ 8 =
+                omega only
+                  (scalar_size (the_declarations this) is_x86
+                      (DescribedIn this m.heap.shared.tables) m.heap.shared.memory value kind
+                      has_kind,
+                    byte_count-range (scalar_width kind)) in
+              run_store_scratch at m placing.rest.middle t loaded (below Rbp (deeper depth 8 8)) r
+                start placing.rest.first.code
+                (effective-below Rbp _ t (omega only (order, has_room)) ∙ omega only order.9)
+                (λ a inside. inr (omega only (inside, order, has_room, is_deep.0)))
+                λ bytes spilled changes is_stored.
+                  run_temporary at m to (record t { bytes = bytes }) spilled free depth is_deep.0
+                    value 8 placing.rest.rest has_room (omega only is_small)
+                    (holds_moves _
+                      (holds_of_represents (the_declarations this) is_x86
+                        (DescribedIn this m.heap.shared.tables) m.heap.shared.memory word value
+                        represents)
+                      λ i is_byte.
+                        ap (λ (all : ℕ → ℕ). all (start + i)) is_stored
+                        ∙ word_bytes-stored 8 start (t.register r) i s.bytes
+                            (omega only (is_byte, is_small))
+                        ∙ ap (λ it. word_bytes it i) (set_register-same r word s))
+                    λ u placed.
+                      let stores : Keeps m depth taken t (record t { bytes = bytes }) = record {
+                        r10 = refl;
+                        words = λ _ _. refl;
+                        floats = λ _ _. refl;
+                        bytes = λ a is_kept.
+                            changes.keeps a (omega only (is_kept, order, has_room, is_deep.1));
+                      } in
+                      next u (record {
+                        ready = placed.ready;
+                        keeps =
+                            keeps_transitive (keeps_transitive (setting_keeps free word) stores)
+                              placed.keeps;
+                        means = placed.means;
+                      })
+      by_repr _ _ placing _ = absurd placing
+
+pub run_result_address :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core)
+    → IsReadyFor m s
+    → (local : Local) → Is (Mov R11 (Mem result_home)) at from to
+    → m.scope.outcome ≡ some local
+    → At aim tree m.heap to (set_register R11 (result_part this).start s)
+    → At aim tree m.heap from s
+run_result_address at {this} m _ s ready local code is_out rest = assuming λ well_formed _.
+    let order = frame_order ready in
+    let is_home : effective result_home s ≡ frame_base this - 16 =
+      omega only (order, ready.has_rbp, bounds this) in
+    let part = (ready.frame.is_scope.has_outcome local is_out).2 in
+    go code tt
+      (can_read_private this m.heap _ 8 λ a low high.
+        is_unreachable ready.frame well_formed a (
+          inl (inl (omega only (low, high, is_home, order, home_bounds this.plan 0, bounds this)))))
+      refl
+      (at_core
+        (ap (λ n. set_register R11 n s)
+          (sym (
+            ap (λ a. load 8 a s.bytes) is_home
+            ∙ ready.frame.has_result_address part.is_by_address)))
+        rest)

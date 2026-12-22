@@ -1,0 +1,216 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a literal token means.
+
+ghost { from Rattle.syntax.specs.Internal.Cursor use IsEdge };
+ghost { from Rattle.syntax.specs.Internal.Roles use is_literal_text };
+ghost {
+  from Rattle.syntax.specs.Literals use
+    append_digits, byte_value, decimal_value, digit_value, digits_end, exponent_end, fraction_end,
+    hex_byte, in_128_bits, integer_value, literal_value, underscores_end
+};
+ghost { from Rattle.syntax.specs.Views use literal_of };
+ghost { from RattleLemmas.Options use and_then as option_and_then };
+ghost { from RattleLemmas.Results use result_ok };
+ghost { from std.Option use map as option_map };
+
+use crate::raw::raw_text;
+use crate::scan::{byte_at, part};
+
+/// A number's suffix is empty if it has none. A later pass checks that it names a type.
+#[derive(Clone, Copy)]
+pub enum Literal<'a> {
+    Bool(bool),
+    Integer { value: u128, suffix: &'a str },
+    /// The digits as they are written, with any point, exponent and `_`. `1f32` is an integer here.
+    Float { digits: &'a str, suffix: &'a str },
+    Byte(u8),
+    /// These four hold the text between the quotes, with its escapes as they are written.
+    Char(&'a str),
+    String(&'a str),
+    ByteString(&'a str),
+    CString(&'a str),
+
+    /// The same, for text in which a backslash is only a backslash.
+    RawString(&'a str),
+    RawByteString(&'a str),
+    RawCString(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralError {
+    IntegerTooLarge,
+    /// `0x`
+    NoDigits,
+    /// `0b1f32`
+    FloatNotDecimal,
+    /// A byte literal that isn't one ASCII character or one escape.
+    InvalidByte,
+}
+
+pub(crate) fn read(token: &str) -> Result<Literal<'_>, LiteralError>
+    requires { is_literal_text token.now ≡ true }
+    ensures { option_map literal_of (result_ok result) ≡ literal_value token.now }
+{
+    let end = token.len().saturating_sub(1);
+    match (byte_at(token.as_bytes(), 0), byte_at(token.as_bytes(), 1)) {
+        (b't', _) => Ok(Literal::Bool(true)),
+        (b'f', _) => Ok(Literal::Bool(false)),
+        (b'"', _) => Ok(Literal::String(part(token, 1, end))),
+        (b'\'', _) => Ok(Literal::Char(part(token, 1, end))),
+        (b'r', _) => Ok(Literal::RawString(raw_text(token).ok_or(LiteralError::InvalidByte)?)),
+        (b'b', b'r') => Ok(Literal::RawByteString(raw_text(token).ok_or(
+            LiteralError::InvalidByte,
+        )?)),
+        (b'b', b'"') => Ok(Literal::ByteString(part(token, 2, end))),
+        (b'b', _) => Ok(Literal::Byte(byte(part(token, 2, end).as_bytes()).ok_or(
+            LiteralError::InvalidByte,
+        )?)),
+        (b'c', b'r') => Ok(Literal::RawCString(raw_text(token).ok_or(LiteralError::InvalidByte)?)),
+        (b'c', _) => Ok(Literal::CString(part(token, 2, end))),
+        (b'0', b'x') => integer(token, 2, 16),
+        (b'0', b'o') => integer(token, 2, 8),
+        (b'0', b'b') => integer(token, 2, 2),
+        _ => decimal(token),
+    }
+}
+
+/// Where the digits and underscores from `start` on end.
+fn digits_end(text: &[u8], start: usize, radix: u32) -> usize
+    requires { IsEdge text.now start × (radix ≤ 16) }
+    ensures {
+        (result ≡ digits_end text.now start radix) × (start ≤ result) × IsEdge text.now result
+    }
+{
+    let mut end = start;
+    while end < text.len() && (text[end] == b'_' || digit_value(text[end]) < radix) {
+        end += 1;
+    }
+    end
+}
+
+/// It is 16 for a byte that is no digit.
+fn digit_value(byte: u8) -> u32
+    ensures { result ≡ digit_value byte }
+{
+    match byte {
+        b'0'..=b'9' => (byte - b'0') as u32,
+        b'a'..=b'f' => (byte - b'a') as u32 + 10,
+        b'A'..=b'F' => (byte - b'A') as u32 + 10,
+        _ => 16,
+    }
+}
+
+fn integer(token: &str, start: usize, radix: u32) -> Result<Literal<'_>, LiteralError>
+    requires { IsEdge token.now start × (0 < radix) × (radix ≤ 16) }
+    ensures { option_map literal_of (result_ok result) ≡ integer_value token.now start radix }
+{
+    let end = digits_end(token.as_bytes(), start, radix);
+    if byte_at(token.as_bytes(), end) == b'f' && radix != 10 {
+        return Err(LiteralError::FloatNotDecimal);
+    }
+    let value = digits_value(part(token, start, end).as_bytes(), radix)?;
+    Ok(Literal::Integer {
+        value,
+        suffix: part(token, end, token.len()),
+    })
+}
+
+fn digits_value(digits: &[u8], radix: u32) -> Result<u128, LiteralError>
+    requires { 0 < radix }
+    ensures { result_ok result ≡ option_and_then in_128_bits (append_digits radix None digits.now) }
+{
+    let mut value: Option<u128> = None;
+    for index in 0..digits.len() {
+        if digits[index] != b'_' {
+            value = append_digit(value.unwrap_or(0), radix, digits[index]);
+            if value.is_none() {
+                return Err(LiteralError::IntegerTooLarge);
+            }
+        }
+    }
+    value.ok_or(LiteralError::NoDigits)
+}
+
+fn append_digit(value: u128, radix: u32, byte: u8) -> Option<u128>
+    ensures { result ≡ in_128_bits (value * radix + digit_value byte) }
+{
+    value
+        .checked_mul(radix as u128)?
+        .checked_add(digit_value(byte) as u128)
+}
+
+fn decimal(token: &str) -> Result<Literal<'_>, LiteralError>
+    ensures { option_map literal_of (result_ok result) ≡ decimal_value token.now }
+{
+    let text = token.as_bytes();
+    let whole_end = digits_end(text, 0, 10);
+    let end = exponent_end(text, fraction_end(text, whole_end));
+    if end == whole_end {
+        return integer(token, 0, 10);
+    }
+    Ok(Literal::Float {
+        digits: part(token, 0, end),
+        suffix: part(token, end, token.len()),
+    })
+}
+
+fn fraction_end(text: &[u8], start: usize) -> usize
+    requires { IsEdge text.now start }
+    ensures { (result ≡ fraction_end text.now start) × IsEdge text.now result }
+{
+    if byte_at(text, start) == b'.' {
+        digits_end(text, start + 1, 10)
+    } else {
+        start
+    }
+}
+
+fn exponent_end(text: &[u8], start: usize) -> usize
+    requires { IsEdge text.now start }
+    ensures { (result ≡ exponent_end text.now start) × IsEdge text.now result }
+{
+    let has_sign = matches!(byte_at(text, start + 1), b'+' | b'-');
+    let first_digit = underscores_end(text, if has_sign { start + 2 } else { start + 1 });
+    if matches!(byte_at(text, start), b'e' | b'E') && byte_at(text, first_digit).is_ascii_digit() {
+        digits_end(text, first_digit, 10)
+    } else {
+        start
+    }
+}
+
+fn underscores_end(text: &[u8], start: usize) -> usize
+    ensures { result ≡ underscores_end text.now start }
+{
+    let mut end = start;
+    while end < text.len() && text[end] == b'_' {
+        end += 1;
+    }
+    end
+}
+
+fn byte(text: &[u8]) -> Option<u8>
+    ensures { result ≡ byte_value text.now }
+{
+    match (text.len(), byte_at(text, 0), byte_at(text, 1)) {
+        (1, only, _) => Some(only),
+        (2, b'\\', b'0') => Some(0),
+        (2, b'\\', b'n') => Some(b'\n'),
+        (2, b'\\', b'r') => Some(b'\r'),
+        (2, b'\\', b't') => Some(b'\t'),
+        (2, b'\\', escaped @ (b'\\' | b'\'' | b'"')) => Some(escaped),
+        (4, b'\\', b'x') => hex_byte(digit_value(byte_at(text, 2)), digit_value(byte_at(text, 3))),
+        _ => None,
+    }
+}
+
+fn hex_byte(high: u32, low: u32) -> Option<u8>
+    ensures { result ≡ hex_byte high low }
+{
+    if high < 16 && low < 16 {
+        Some((16 * high + low) as u8)
+    } else {
+        None
+    }
+}

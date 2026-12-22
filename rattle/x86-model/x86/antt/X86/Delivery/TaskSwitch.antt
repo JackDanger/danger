@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A task switch checks the new task's descriptor, exchanges the registers with memory, and then
+-- loads the new segments. A fault in the last part belongs to the new task.
+-- SDM 3A 10.3, APM 2 12.3.2.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size16To32, eqSize16To32}
+use X86.Base.Size.Size16To32.{b16, b32}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{taskEffectsFree, taskIretRaisesGp}
+use X86.Config.Quirk.{Quirk}
+use X86.Delivery.EventKind.{Interrupt-setsExt}
+use X86.Delivery.Gate.{frameSlot}
+use X86.Delivery.TaskShadow.{Tss-claimShadowStack, Tss-restoreShadow, Tss-unwindShadow}
+use X86.Delivery.TaskState.{
+  Tss-enterSegments, Tss-firstField, Tss-forgetFields, Tss-forgetSegments, Tss-probe, Tss-release,
+  Tss-restore, Tss-save, Tss-slots, Tss-trapsOnEntry, Tss-whenEffectsFree,
+}
+use X86.Delivery.Tss
+use X86.Delivery.Tss.{Selector-refused, markTaskBusy}
+use X86.Init.{
+  Bool, List, Nat, Option, [], divNat, eqBits, eqNat, false, id, min, modNat, none, some, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌, ◌/◌, ◌==◌, ◌>>>◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Guest.GuestNotice.{TaskRequest, TaskSource}
+use X86.Machine.Guest.GuestNotice.GuestNotice.{delivered, taskSwitch}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.Request.{Req}
+use X86.Sem.Access.{fence, store}
+use X86.Sem.Breakpoint.{reportDebug, setDue}
+use X86.Sem.BusLock.{parModifyLocking}
+use X86.Sem.ControlFlow.{setSsp}
+use X86.Sem.Fault.{stuckIf}
+use X86.Sem.Interleave.{Prog-permute}
+use X86.Sem.Registers.{setSystemFlags}
+use X86.Sem.SegmentLoad.{SystemTable-locate, dropSegment, findDescriptor, markBusy, readDescriptor}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyOf, ask, attempt, commit, lift, maySkip, maybe, modifyRegs, notifyHost,
+  onFault, parModify, persist, pure, quirk, raise, raiseIf, regs, scratch, shows, showsBare,
+  startRegs, void, when, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.ShadowFrame.{ShadowFrame, hadShadow, leavesUser, saveUserSsp}
+use X86.Sem.Stack.{checkTarget, moveStack, stackBits}
+use X86.State.Control.{Cr3-ofBits, Cr3-toBits}
+use X86.State.Debug.{Dr7-clearLocal, PendingBreakpoint}
+use X86.State.Descriptor
+use X86.State.Interrupt.{
+  ErrorCode, ErrorCode-zero, ErrorIndex, Exception, Exception-inTask, Exception-protectionIndex,
+  Exception-withExternal, Exception-withoutIndex, Interrupt,
+}
+use X86.State.Interrupt.DebugCause.{int1, singleStep, taskSwitch}
+use X86.State.Interrupt.Exception.{debug, generalProtection, invalidTss, segmentNotPresent}
+use X86.State.Interrupt.Interrupt.{exception}
+use X86.State.Mode.{Mode, Regs-inV86Mode, Regs-mode, Regs-shadowActive, Regs-userCetEnabled, eqMode}
+use X86.State.Regs.{ExceptionClass, Gpr, InterruptShadow, Regs, Seg, eqGpr}
+use X86.State.Regs.Gpr.{r10, r11, r8, r9}
+use X86.State.Segment.{Selector, SystemSegment-readOnly, Tss, ring0, ring3}
+use X86.State.Translation.{AccessKind}
+use X86.State.Virt
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+
+-- What causes the switch. `resume` is IRET.
+pub data TaskSwitch : Type 0 where
+  jump call resume : TaskSwitch
+  interrupt : (e : Interrupt) (errorCode : Option (Bits 64)) → TaskSwitch
+
+unfoldable pub external : TaskSwitch → Bool
+external (interrupt e _) = Interrupt-setsExt e
+external _ = false
+
+-- INT1 is an instruction, though its faults are marked external.
+unfoldable pub byInstruction : TaskSwitch → Bool
+byInstruction (interrupt (exception (debug int1)) _) = true
+byInstruction how = ! external how
+
+unfoldable pub request : (s : Selector) (r : Regs) → TaskSwitch → TaskRequest
+request s r call = record { target = s; source = TaskSource.call; errorCode = none; leaving = r }
+request s r resume = record { target = s; source = TaskSource.iret; errorCode = none; leaving = r }
+request s r jump = record { target = s; source = TaskSource.jump; errorCode = none; leaving = r }
+request s r (interrupt _ code) = record {
+  target = s;
+  source = TaskSource.gate;
+  errorCode = code;
+  leaving = r;
+}
+
+unfoldable pub expected : TaskSwitch → Bits 5
+expected resume = Descriptor.busyTask
+expected _ = Descriptor.availableTask
+
+-- The slots of a 16-bit task end at 2BH, but SDM 3A 10.6 asks for 2CH.
+unfoldable pub leastLimit : Size16To32 → Sem Nat
+leastLimit b16 = do pure (if (← showsBare taskEffectsFree) then 0x2C else 0x2B)
+leastLimit b32 = do pure (if (← regs).cr4.cet then 0x6B else 0x67)
+
+-- A refused task raises #TS on IRET and #GP otherwise. SDM 3A Table 10-1.
+unfoldable pub refuse : {α : Type 0} (code : ErrorCode) → TaskSwitch → Sem α
+refuse code resume = do
+  raiseIf (← shows taskIretRaisesGp) (generalProtection code)
+  raise (invalidTss code)
+refuse code _ = raise (generalProtection code)
+
+unfoldable pub popsShadow : (r : Regs) → TaskSwitch → Bool
+popsShadow r resume = Regs-shadowActive r
+popsShadow r _ = false
+
+-- The order of the checks depends on the processor. A host may see the switch before those for
+-- shadow stacks (SDM 3C 28.4.2).
+unfoldable pub admit : (how : TaskSwitch) (s : Selector) → Sem Tss
+admit how s = do
+  let code : ErrorCode = record { index = ErrorIndex.segment s; external = external how }
+  when s.isLocal (refuse code how)
+  elim (← findDescriptor s 0) [
+    | none ↦ refuse code how
+    | some d ↦ do
+      r ← regs
+      stuckIf (
+          r.cr4.cet
+          && Descriptor.hasType d r (expected how)
+          && (← quirk Quirk.taskSwitchBreaksShadow))
+      let checks : List (Bool × Sem Unit) = [
+        (! Descriptor.hasType d r (expected how), refuse code how),
+        (! Descriptor.present d, raise (segmentNotPresent code)),
+        (Bits.toNat (Descriptor.limit d) <ᵇ (← leastLimit (Descriptor.systemSize d)),
+            raise (invalidTss code)),
+      ]
+      let shadow : List (Bool × Sem Unit) = [
+        (r.cr4.cet && Descriptor.systemSize d == b16, raise (invalidTss code)),
+        (popsShadow r how && Bits.toNat r.ssp % 8 != 0, raise (Tss.invalidTss r.tr)),
+      ]
+      -- An SVM host may also see it before the check of the limit.
+      let first = if Virt.inSvmGuest r.virt then List.take 2 checks else checks
+      when (List.any (checks ++ shadow) (λ x. x.0) && ! List.any first λ x. x.0)
+          (maybe (notifyHost (taskSwitch (request s r how))))
+      Sem.forM (λ x. x.1) (← lift (Prog-permute (List.filter (λ x. x.0) (checks ++ shadow))))
+      pure (record {
+        toSystemSegment = Descriptor.systemSegment d s;
+        size = Descriptor.systemSize d;
+      })
+  ]
+
+-- A descriptor that changed since it was checked may be refused. Only a change of its busy bit
+-- is modelled.
+unfoldable pub checkUnchanged : (new : Tss) → Sem Unit
+checkUnchanged new = maybe do
+  let now = Descriptor.systemSegment (← readDescriptor new.selector 0 false) new.selector
+  let other =
+      now.table.base != new.table.base
+      || now.table.limit != new.table.limit
+      || Bits.setBit now.accessRights 1 true != Bits.setBit new.accessRights 1 true
+  maybe (stuckIf other)
+  raiseIf (other || now.accessRights != new.accessRights) (Selector-refused new.selector)
+
+unfoldable pub markEntered : (new : Tss) → Sem Unit
+markEntered new = do checkUnchanged new; markTaskBusy new.selector
+
+-- The busy bits and the link to the caller. A return may mark its busy target again.
+unfoldable pub links : (old new : Tss) → TaskSwitch → List (Sem Unit)
+links old new jump = [ markEntered new, Tss-release old ]
+links old new resume =
+    [ Tss-release old, checkUnchanged new, maybe (void (markBusy new.selector true)) ]
+links old new _ = [ markEntered new, Tss.writeSelector new 0 old.selector ]
+
+unfoldable pub unlinks : (old new : Tss) → TaskSwitch → List (Sem Unit)
+unlinks old new jump = [ markTaskBusy old.selector, Tss-release new ]
+unlinks old new resume = [ markTaskBusy old.selector ]
+unlinks old new _ = [ Tss-release new ]
+
+-- The last byte that the new task must have may be checked for reading.
+unfoldable pub probeEnd : (new : Tss) → Sem Unit
+probeEnd new = do
+  let last = min (← leastLimit new.size) (Bits.toNat new.table.limit)
+  maybe (void (SystemTable-locate new.table last 1 AccessKind.read (Tss.invalidTss new)))
+
+unfoldable pub writes : (how : TaskSwitch) (old new : Tss) → List (Sem Unit)
+writes how old new =
+    Tss-probe old
+      ∷ Tss-probe new
+      ∷ probeEnd new
+      ∷ List.map (λ x. Tss-save old x.0 x.1) (Tss-slots old)
+    ++ links old new how
+
+unfoldable pub unchanged : (m : Sem Unit) → Sem (Regs → Regs)
+unchanged m = do m; pure λ r. r
+
+-- The shadow frame that IRET pops, if any. The old task may be saved first.
+unfoldable pub leaveShadow : (how : TaskSwitch) (old new : Tss) → Sem (Option ShadowFrame)
+leaveShadow how old new = do
+  if popsShadow (← regs) how
+      then do Sem.forM maybe (writes how old new); Tss-unwindShadow new
+      else pure none
+
+-- The accesses may come in any order, and CR3 changes among them (SDM 3B 25.28.3). For both
+-- vendors they are listed in AMD's order, which reads the first field (CR3 in a 32-bit task) once
+-- early and again last. Returns the trap bit.
+unfoldable pub exchange : (how : TaskSwitch) (old new : Tss) → Sem Bool
+exchange how old new = do
+  let reads =
+      List.map (λ x. Tss-restore new x.0 x.1)
+        (List.drop 1 (Tss-slots new) ++ List.take 1 (Tss-slots new))
+  early ← anyBool
+  trap ← if early then Tss-trapsOnEntry new 32 else pure false
+  parModifyLocking
+      (List.map unchanged (writes how old new ++ [ void (Tss.read new Tss-firstField) ]) ++ reads)
+  if early then pure trap else Tss-trapsOnEntry new 32
+
+-- A call or interrupt sets NT. A jump may clear it, since SDM 3A 10.4 has it both cleared and
+-- loaded. A return from above level 0 may clear VM, which only SDM 3B 23.3.1.3 requires.
+unfoldable pub switchFlags : TaskSwitch → Sem Unit
+switchFlags jump = Tss-whenEffectsFree (setSystemFlags λ f. record f { nt = false })
+switchFlags resume = do
+  when ((← regs).cpl != ring0) (Tss-whenEffectsFree (setSystemFlags λ f. record f { vm = false }))
+switchFlags _ = setSystemFlags λ f. record f { nt = true }
+
+unfoldable pub parkShadow : (before : Regs) → TaskSwitch → Sem Unit
+parkShadow before jump = pure tt
+parkShadow before resume = when (Regs-shadowActive before) (setSsp (0 # 64))
+parkShadow before _ = do when ((← hadShadow before) && (← leavesUser before)) (saveUserSsp before)
+
+-- The four local enables, and usually the unused fifth.
+unfoldable pub clearLocalBreakpoints : Sem Unit
+clearLocalBreakpoints = do
+  let count = if (← showsBare taskEffectsFree) then 4 else 5
+  let control = Dr7-clearLocal (← regs).debug.dr7 count
+  modifyRegs λ r. record r { debug.dr7 = control }
+
+-- The changes to registers that the new task does not hold. CR3 may lose its upper half.
+unfoldable pub install : (how : TaskSwitch) (new : Tss) (before : Regs) → List (Sem Unit)
+install how new before = [ modifyRegs λ r. record r { tr = new },
+    modifyRegs λ r. record r { cr0.ts = true },
+    modifyRegs λ r. record r { cpl = if Regs-inV86Mode r then ring3 else r.cs.selector.rpl },
+    parkShadow before how, clearLocalBreakpoints,
+    when (Cr3-toBits before.cr3 >>> 32 != 0 # 64) (
+      maybe (
+        modifyRegs
+          λ r. record r { cr3 = Cr3-ofBits (Bits.splice (Cr3-toBits r.cr3) 32 (0 # 32)) })),
+    when (new.size == b16) (Sem.forM (λ seg. maybe (dropSegment seg)) [ Seg.fs, Seg.gs ]) ]
+
+-- After a fault in the exchange its other accesses may still happen, and the busy bits and CR3
+-- may be put back. SDM 3A 10.3, APM 2 8.3.
+unfoldable pub abandon : (how : TaskSwitch) (old new : Tss) → Sem Unit
+abandon how old new = scratch do
+  before ← regs
+  let undo = ask (Req.persist λ r. record r { cr3 = before.cr3 }) ∷ unlinks old new how
+  let reads = List.map (λ x. void (Tss-restore new x.0 x.1)) (Tss-slots new)
+  parModify
+      (List.map (λ m. unchanged (maybe (void (attempt m)))) (writes how old new ++ reads ++ undo))
+
+-- Any part of the new task may have been loaded, or lost. SDM 3A 10.3.
+unfoldable pub loseRegisters : (how : TaskSwitch) (new : Tss) → Sem Unit
+loseRegisters how new = do
+  before ← regs
+  Tss-forgetFields new
+  Sem.forM maybe (install how new before)
+  Tss-forgetSegments
+  r ← regs
+  persist λ saved. record r { cr3 = saved.cr3 }
+  maybe do let root = Bits.zext 64 (← anyBits 32); persist λ s. record s { cr3 = Cr3-ofBits root }
+
+-- Let the trap wait for the handler of a fault, as it does after a load of SS.
+unfoldable pub postponeTrap : Sem Unit
+postponeTrap = do
+  reportDebug (exception (debug taskSwitch))
+  persist
+      λ r. record (setDue PendingBreakpoint.perhaps r) { interruptShadow = InterruptShadow.movSs }
+
+unfoldable pub marked : (how : TaskSwitch) (e : Exception) → Sem Exception
+marked how e = do pure (Exception-withExternal (external how && (← anyBool)) e)
+
+-- A fault in the new task. The manuals do not say whether the delivery that asked for the
+-- switch, even of a double fault, has ended. A benign delivery escalates nothing, and marks the
+-- switch for `mayBeInNewTask`.
+unfoldable pub fail : {α : Type 0} (how : TaskSwitch) (trap : Bool) (e : Exception) → Sem α
+fail how trap e = do
+  when trap (maybe postponeTrap)
+  maybe (persist λ r. record r { delivering = some ExceptionClass.benign })
+  raise (← marked how e)
+
+-- The local breakpoints may not have been cleared yet.
+unfoldable pub failLate :
+    {α : Type 0} (how : TaskSwitch) (before : Regs) (trap : Bool) (e : Exception) → Sem α
+failLate how before trap e = do
+  maybe (persist λ r. record r { debug.dr7 = before.debug.dr7 })
+  fail how trap e
+
+unfoldable pub loseGpr : (g : Gpr) → Sem Unit
+loseGpr g = do v ← anyBits 64; persist λ r. record r { gpr = Table.set r.gpr g v }
+
+-- A fault in the exchange belongs to either task. A protection fault is reported as itself,
+-- without its selector, or as an invalid task, and may lose R8 to R11.
+unfoldable pub failEarly : {α : Type 0} (how : TaskSwitch) (old new : Tss) (e : Exception) → Sem α
+failEarly how old new e = do
+  trap ← if (← anyBool) then onFault (Tss-trapsOnEntry new 32) (λ _. pure false) else pure false
+  fault ← anyOf (Exception-inTask e) [ e, Exception-withoutIndex e ]
+  abandon how old new
+  when (Option.isSome (Exception-protectionIndex e)) (Sem.forM loseGpr [ r8, r9, r10, r11 ])
+  maySkip do raise (← marked how fault)
+  loseRegisters how new
+  fail how trap fault
+
+-- The width follows the task, its stack or its code, and the AC flag may be ignored.
+-- SDM 3A 7.13.
+unfoldable pub pushErrorCode : (new : Tss) → TaskSwitch → Sem Unit
+pushErrorCode new (interrupt _ (some code)) = do
+  r ← regs
+  n ← anyOf (Tss.bits new) [ stackBits r, if Regs-mode r == Mode.protected32 then 32 else 16 ]
+  store (← frameSlot (← anyBool) n 1) (Bits.zext n code)
+  moveStack (BitVec.neg (Bits.ofNat 64 (n / 8)))
+pushErrorCode new _ = pure tt
+
+unfoldable pub startShadow :
+    (how : TaskSwitch) (new : Tss) (before : Regs) (frame : Option ShadowFrame) → Sem Unit
+startShadow how new before frame = do
+  r ← regs
+  raiseIf (Regs-inV86Mode r && Regs-userCetEnabled r) (Tss.invalidTss new)
+  elim how [
+    | jump ↦ Tss-claimShadowStack new none
+    | resume ↦ Tss-restoreShadow frame
+    | _ ↦ Tss-claimShadowStack new (some before)
+  ]
+
+-- A bad target faults before the push, after it, or when it is fetched. The trap bit may be
+-- read again last.
+unfoldable pub start : (how : TaskSwitch) (new : Tss) (trap : Bool) → Sem Bool
+start how new trap = do
+  let target = maybe (checkTarget (← regs).rip)
+  target
+  when (byInstruction how) (fence Fence.discardRewritten)
+  pushErrorCode new how
+  maybe commit
+  target
+  if (← anyBool) then Tss-trapsOnEntry new 16 else pure trap
+
+-- The trap on entry may also report a single step. Single-stepping a switch from a task to
+-- itself is not modelled.
+unfoldable pub run : (how : TaskSwitch) (s : Selector) → Sem Unit
+run how s = do
+  before ← regs
+  new ← admit how s
+  notifyHost (taskSwitch (request s before how))
+  old ← Tss.current
+  when (SystemSegment-readOnly old.toSystemSegment)
+      (maybe do raise (← marked how (generalProtection ErrorCode-zero)))
+  frame ← onFault (leaveShadow how old new) (failEarly how old new)
+  trap ← onFault (exchange how old new) (failEarly how old new)
+  let stepped = (← startRegs).systemFlags.tf || (← regs).systemFlags.tf
+  stuckIf (byInstruction how && stepped && s.index == old.selector.index)
+  switchFlags how
+  Sem.forM id (install how new before)
+  onFault (Tss-enterSegments new)
+      λ e. do Tss-forgetSegments; commit; failLate how before trap (Exception-inTask e)
+  commit
+  onFault (startShadow how new before frame) (failLate how before trap)
+  commit
+  traps ← onFault (start how new trap) λ e. do
+    -- CS may keep its hidden part.
+    maybe (persist λ r. record r { cs = record before.cs { selector = r.cs.selector } })
+    failLate how before trap e
+  commit
+  notifyHost delivered
+  when (traps && stepped) (Tss-whenEffectsFree (reportDebug (exception (debug singleStep))))
+  raiseIf traps (debug taskSwitch)

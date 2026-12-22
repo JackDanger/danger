@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction on real registers leaves as it was, and where it goes on.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Reg, Vreg
+from Rattle.x64.specs.Exec use
+    Dst, Micro, alu_writes, bit_writes, distance, exec, exec_op, goto, imm_width, longer, meaning,
+    pop, push, synced, to_rm
+from Rattle.x64.specs.State use Core, State, address, rsp
+from Rattle.x64.specs.Valid use RealLong, RealOp, RealRm, Valid
+from Rattle.x64.specs.Values use holds
+from Rattle.x64.types use
+    AluOp, BitOp, Coding, Inst, Mem-Type as Mem, Op-Type as Op, Rm, SyncOp, vector-Long as Long
+from Rattle.x64_theory.specs.Lemmas.Keeps use Every-aligned
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use
+    lane_addresses, perform, read_all, to_counted, to_gpr, to_gpr as Row-to_gpr, to_mem, to_spread,
+    write, write_all
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use at, load, set_flags, set_gpr, set_high, store, store_lanes
+from RattleLemmas.Proofs.Memory use allowed_at, store_bytes_outside, update_other
+from RattleLemmas.Proofs.Options use IfSome-bind, IfSome-only_if, IfSome_found
+from RattleLemmas.Proofs.Tests use by_order, lt_of_Passes-ltb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width, bytes, w8
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub record Left (c d : Core) : Type 0 where
+  pub unused : (n : ℕ) → 16 ≤ n → d.gpr n ≡ c.gpr n
+  pub perm : d.perm ≡ c.perm
+  pub mem : (x : ℕ) → can_write (c.perm x) ≡ false → d.mem x ≡ c.mem x
+
+-- d has the general registers, the memory and the permissions of e
+moved :
+    {c e : Core} (d : Core) → Left c e → d.gpr ≡ e.gpr → d.perm ≡ e.perm → d.mem ≡ e.mem → Left c d
+moved d h p q r = record {
+  unused = λ n l. ap (λ f. f n) p ∙ h.unused n l;
+  perm = q ∙ h.perm;
+  mem = λ x o. ap (λ f. f x) r ∙ h.mem x o;
+}
+
+itself : (c : Core) → Left c c
+itself c = record { unused = λ n l. refl; perm = refl; mem = λ x o. refl }
+
+set-Left : {c d : Core} (r v : ℕ) → r < 16 → Left c d → Left c (set_gpr d r v)
+set-Left {c} {d} r v l h = record {
+  unused = λ n u. update_other d.gpr r v n (λ e. omega) ∙ h.unused n u;
+  perm = h.perm;
+  mem = h.mem;
+}
+
+store-Left : (c d : Core) (n a v : ℕ) → Left c d → IfSome (store d n a v) (Left c)
+store-Left c d n a v h = IfSome-only_if (Left c) (allowed can_write d.perm n a) _ λ t. record {
+  unused = h.unused;
+  perm = h.perm;
+  mem = λ x o.
+      let out : store_bytes d.mem n a v x ≡ d.mem x =
+        by_order x a (λ l. store_bytes_outside d.mem n a v x (inl l))
+          λ l.
+            by_order x (a + n)
+              (λ u.
+                let e : a + (x - a) ≡ x = omega in
+                absurd (
+                  subst Passes
+                    (ap (λ y. can_write (d.perm y)) e ∙ ap (λ f. can_write (f x)) h.perm ∙ o)
+                    (allowed_at can_write d.perm n a t (x - a) omega)))
+              λ u. store_bytes_outside d.mem n a v x (inr u) in
+      out ∙ h.mem x o;
+}
+
+stores-Left : (n : ℕ) (qs : List (Option ℕ)) (v : ℕ) (c d : Core)
+    → Left c d
+    → IfSome (store_lanes d n qs v) (Left c)
+unfolding store_lanes
+stores-Left n [] v c d h = h
+stores-Left n (none ∷ qs) v c d h = stores-Left n qs (v / 256 ^ n) c d h
+stores-Left n (some a ∷ qs) v c d h =
+    IfSome-bind (Left c) (Left c) (store d n a v) _ (store-Left c d n a v h)
+      (stores-Left n qs (v / 256 ^ n) c)
+
+abbrev Real : Dst → Type 0
+Real (Row-to_gpr r) = r < 16
+Real _ = Unit {0}
+
+abbrev Reals : List Dst → Type 0
+Reals [] = Unit {0}
+Reals (p ∷ ps) = Real p × Reals ps
+
+write-Left :
+    (g : ℕ → ℕ) (c d : Core) (p : Dst) (v : ℕ) → Real p → Left c d → IfSome (write g d p v) (Left c)
+write-Left g c d (Row-to_gpr r) v k h = set-Left r v k h
+write-Left g c d (to_mem m n) v k h = store-Left c d n (address g m) v h
+write-Left g c d (to_counted m r) v k h = store-Left c d (g r) (address g m) v h
+write-Left g c d (to_spread s) v k h = stores-Left s.size (lane_addresses g d s) v c d h
+write-Left g c d _ v k h = moved _ h refl refl refl
+
+writes-Left : (g : ℕ → ℕ) (ps : List Dst) (vs : List ℕ) (c d : Core)
+    → Reals ps
+    → Left c d
+    → IfSome (write_all g ps vs d) (Left c)
+writes-Left g [] vs c d k h = h
+writes-Left g (p ∷ ps) [] c d k h = tt
+writes-Left g (p ∷ ps) (v ∷ vs) c d k h =
+    IfSome-bind (Left c) (Left c) (write g d p v) _ (write-Left g c d p v k.0 h)
+      λ e. writes-Left g ps vs c e k.1
+
+always : {A : Type 0} (o : Option A) → IfSome o λ a. Unit {0}
+always none = tt
+always (some a) = tt
+
+perform-Left : (μ : Micro) (c : Core) → Reals μ.writes → IfSome (perform μ c) (Left c)
+unfolding perform
+perform-Left μ c k =
+    IfSome-bind (λ a. Unit {0}) (Left c) (read_all c μ.reads) _ (always (read_all c μ.reads))
+      λ vs _.
+        IfSome-bind (λ a. Unit {0}) (Left c) (μ.run vs c.flags) _ (always (μ.run vs c.flags))
+          λ r _.
+            writes-Left c.gpr μ.writes r.0 c (set_flags c r.1) k (moved _ (itself c) refl refl refl)
+
+-- ---- the places that each row writes
+
+real_rm : (w : Width) (p : Rm) → RealRm p → Real (to_rm w p)
+real_rm w (Rm.Reg r) h = h
+real_rm w (Rm.Mem m) h = tt
+
+real_alu : (o : AluOp) (d : Dst) → Real d → Reals (alu_writes o d)
+real_alu AluOp.Cmp d h = tt
+real_alu _ d h = (h, tt)
+
+real_bit : (o : BitOp) (d : Dst) → Real d → Reals (bit_writes o d)
+real_bit BitOp.Test d h = tt
+real_bit _ d h = (h, tt)
+
+real_long : (o : Long) → RealLong o → Reals (longer o).writes
+unfolding longer
+real_long (Long.Signs w d x) h = (h.0, tt)
+real_long _ h = (tt, tt)
+
+real_op : (c : Coding) (o : Op) → RealOp c o → Reals (meaning o).writes
+unfolding meaning
+real_op c (Op.Mov s d p) h = (h.0, tt)
+real_op c (Op.Const d u) h = (h.0, tt)
+real_op c (Op.Movzx u d p) h = (h.0, tt)
+real_op c (Op.Movsx u s d p) h = (h.0, tt)
+real_op c (Op.Movsxd d p) h = (h.0, tt)
+real_op c (Op.Lea s d m) h = (h.0, tt)
+real_op c (Op.Imul s d p) h = (h.0, tt)
+real_op c (Op.ImulImm s d p z) h = (h.0, tt)
+real_op c (Op.Cmov o s d p) h = (h.0, tt)
+real_op c (Op.Bits o s d p) h = (h.0, tt)
+real_op c (Op.Three o s d p r) h = (h.0, tt)
+real_op c (Op.Rorx s d p n) h = (h.0, tt)
+real_op c (Op.FromXmm s d x) h = (h.0, tt)
+real_op c (Op.FloatToInt t s d q) h = (h.0, tt)
+real_op c (Op.Signs w d x) h = (h.0, tt)
+real_op c (Op.Alu o w d p) h = real_alu o (to_gpr d.n) h.0
+real_op c (Op.AluTo o w p r) h = real_alu o (to_rm (width w) p) (real_rm (width w) p h.0)
+real_op c (Op.AluImm o p i) h = real_alu o (to_rm (imm_width i) p) (real_rm (imm_width i) p h.0)
+real_op c (Op.Bit o s d r) h = real_bit o (to_gpr d.n) h.0
+real_op c (Op.Unary o w p) h = (real_rm (width w) p h, tt)
+real_op c (Op.Shift o s p n) h = (real_rm (size s) p h.0, tt)
+real_op c (Op.ShiftCl o s p) h = (real_rm (size s) p h, tt)
+real_op c (Op.Set o p) h = (real_rm w8 p h, tt)
+real_op c (Op.Wide o s p) h = (omega, (omega, tt))
+real_op c (Op.Mulx s u l p) h = (h.1, (h.0, tt))
+real_op c (Op.Cdq s) h = (omega, tt)
+real_op c (Op.Prefetch m) h = tt
+real_op c (Op.Test w p r) h = tt
+real_op c (Op.TestImm p i) h = tt
+real_op c (Op.Ucomis t x q) h = tt
+real_op c (Op.Long o) h = real_long o h
+real_op c _ h = (tt, tt)
+
+real_sync : (o : SyncOp) (w : Width) (m : Mem) (r : Reg) → r.n < 16 → Reals (synced o w m r).writes
+real_sync SyncOp.Load w m r h = (h, tt)
+real_sync SyncOp.CompareSwap w m r h = (omega, (tt, tt))
+real_sync _ w m r h = (h, (tt, tt))
+
+-- ---- instructions
+
+abbrev After : ℕ → Core → State → Type 0
+After next c s = Left c s.core × (next < 2 ^ 47 → s.pc < 2 ^ 47)
+
+goto-After : (next a : ℕ) (c d : Core) → Left c d → IfSome (goto a d) (After next c)
+goto-After next a c d k =
+    IfSome-only_if (After next c) (ltb a (2 ^ 47)) (at a d) λ t. (k, λ _. lt_of_Passes-ltb _ _ t)
+
+branch-After : (o : Option Bool) (a next : ℕ) (c : Core)
+    → IfSome (o >>= λ t. cond t (goto a c) (some (at next c))) (After next c)
+branch-After none a next c = tt
+branch-After (some true) a next c = goto-After next a c c (itself c)
+branch-After (some false) a next c = (itself c, λ l. l)
+
+push-Left : (c : Core) (v : ℕ) → IfSome (push c v) (Left c)
+push-Left c v = store-Left c _ 8 _ v (set-Left rsp _ omega (itself c))
+
+pop-Left : (c : Core) → IfSome (pop c) λ r. Left c r.1
+pop-Left c =
+    IfSome-bind (λ v. Unit {0}) (λ r. Left c r.1) (load c 8 (c.gpr rsp)) _
+      (always (load c 8 (c.gpr rsp))) λ v _. set-Left rsp _ omega (itself c)
+
+after : (i : Inst) (next : ℕ) (c : Core) → Valid i → IfSome (exec i next c) (After next c)
+unfolding exec
+after (Inst.Op Coding.Plain o) next c h =
+    IfSome-bind (Left c) (After next c) (exec_op o c) _
+      (perform-Left (meaning o) c (real_op Coding.Plain o h.1))
+      λ d k. (moved (set_high d c.high) k refl refl refl, λ l. l)
+after (Inst.Op k o) next c h =
+    IfSome-bind (Left c) (After next c) (exec_op o c) _
+      (perform-Left (meaning o) c (real_op k o h.1)) λ d j. (j, λ l. l)
+after (Inst.Jmp r) next c h = goto-After next (displace next (distance r)) c c (itself c)
+after (Inst.Jcc k r) next c h = branch-After (holds k c.flags) (displace next (distance r)) next c
+after (Inst.JmpTo r) next c h = goto-After next (c.gpr r.n) c c (itself c)
+after (Inst.Call z) next c h =
+    IfSome-bind (Left c) (After next c) (push c next) _ (push-Left c next)
+      (goto-After next (displace next z) c)
+after (Inst.CallTo r) next c h =
+    IfSome-bind (Left c) (After next c) (push c next) _ (push-Left c next)
+      (goto-After next (c.gpr r.n) c)
+after Inst.Ret next c h =
+    IfSome-bind (λ r. Left c r.1) (After next c) (pop c) _ (pop-Left c)
+      λ r. goto-After next r.0 c r.1
+after (Inst.LeaRip r z) next c h = (set-Left r.n _ h.0 (itself c), λ l. l)
+after Inst.Ud2 next c h = tt
+after Inst.Vzeroupper next c h = (moved _ (itself c) refl refl refl, λ l. l)
+after Inst.Pause next c h = (itself c, λ l. l)
+after (Inst.Sync o w m r) next c h =
+    Every-aligned (eqb (address c.gpr m % bytes (width w)) 0) c _ (After next c) (
+      IfSome-bind (Left c) (After next c) (perform (synced o (width w) m r) c) _
+        (perform-Left (synced o (width w) m r) c (real_sync o (width w) m r h.1))
+        λ d k. (k, λ l. l))
+after (Inst.Push r) next c h =
+    IfSome-bind (Left c) (After next c) (push c (c.gpr r.n)) _ (push-Left c (c.gpr r.n))
+      λ d k. (k, λ l. l)
+after (Inst.Pop r) next c h =
+    IfSome-bind (λ p. Left c p.1) (After next c) (pop c) _ (pop-Left c)
+      λ p k. (set-Left r.n p.0 h k, λ l. l)
+
+mod _ (i : Inst) (next : ℕ) (c : Core) (s : State) (h : Valid i) (e : exec i next c ≡ some s) where
+  pub exec-Left : Left c s.core
+  exec-Left = (IfSome_found (After next c) (exec i next c) s (after i next c h) e).0
+
+  pub exec_low : next < 2 ^ 47 → s.pc < 2 ^ 47
+  exec_low = (IfSome_found (After next c) (exec i next c) s (after i next c h) e).1

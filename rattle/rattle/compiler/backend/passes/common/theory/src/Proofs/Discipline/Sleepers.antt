@@ -1,0 +1,397 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Only a wait puts a thread to sleep.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Call, Invocation, Op, Request, RequestAnswer, advise_file, atomic, await_reply,
+    fence, find_thread_local, map_file, on_memory, on_world, plain, remap_pages, wait, wake
+from RattleDenotation.Platform use Buffer, Exchange, OpenCall, SystemCall
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, map_pages
+from RattleLanguage.Options use all, any, bind, is_some, without
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, insert_message, join, learn, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.Machine use is_asleep
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.World use
+    RequestChoice, Sleeper, World, access_at, before_seq_cst, fill_buffers, is_file_advice,
+    left_asleep, may_write, needs_a_number, perform, perform_atomic, perform_plain, plain_access,
+    send_buffers, skips_nothing_fenced, start_call
+from RattleMemory.Memory use
+    Block, MemoryChoice, access, is_pages, load_bytes, perform_memory, pointer_into, store_bytes
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup, own_copy
+from RattleMirOptimizer.Proofs.Discipline.Functions use either_true
+from RattleMirOptimizer.Proofs.Discipline.Trees use
+    Effect, Neat, NeatRoot, effect_of, neat_op, neat_pure, permits, requests
+from RattleMirOptimizer.Proofs.Refinement.Relation use Root
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Tree use node, pure
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_calm : Thread → Bool
+is_calm (at_node (op o _) _) = permits false (effect_of o) 1 true true
+is_calm _ = true
+
+abbrev pub Fewer : (new old : List Sleeper) → Type 0
+Fewer new old = (test : Sleeper → Bool) → any test new ≡ true → any test old ≡ true
+
+pub fewer_without : (other : Sleeper → Bool) (list : List Sleeper) → Fewer (without other list) list
+fewer_without _ [] _ p = p
+fewer_without other (_ ∷ rest) test p = grind_qf only (p, fewer_without other rest test)
+
+any_joined :
+    (test : Sleeper → Bool) (a b : List Sleeper) → any test (a ++ b) ≡ (any test a || any test b)
+any_joined _ [] _ = refl
+any_joined test (_ ∷ rest) b = grind_qf only (any_joined test rest b)
+
+fewer_taken : (count : ℕ) (list : List Sleeper) → Fewer (take count list) list
+fewer_taken (suc count) (_ ∷ rest) test p = grind_qf only (p, fewer_taken count rest test)
+fewer_taken _ _ _ never = absurd (false≢true never)
+
+fewer_dropped : (count : ℕ) (list : List Sleeper) → Fewer (drop count list) list
+fewer_dropped (suc count) (_ ∷ rest) test p = grind_qf only (p, fewer_dropped count rest test)
+fewer_dropped _ _ _ p = p
+
+fewer_left :
+    (count : ℕ) (pick : ℕ → ℕ) (list : List Sleeper) → Fewer (left_asleep count pick list) list
+fewer_left (suc count) pick (first ∷ rest) test p =
+    let i = min (pick count) (length rest) in
+    elim (either_true _ _ (
+      sym (any_joined test (take i (first ∷ rest)) (drop i rest))
+      ∙ fewer_left count pick (take i (first ∷ rest) ++ drop i rest) test p)) [
+        | inl q ↦ fewer_taken i (first ∷ rest) test q
+        | inr q ↦ grind_qf only (fewer_dropped i rest test q)
+      ]
+fewer_left _ _ _ _ p = p
+
+-- Whoever is asleep after was before, unless it is `me` and may sleep.
+abbrev pub OnlySleeps : (me : ℕ) (may_sleep : Bool) (before after : World) → Type 0
+OnlySleeps me may_sleep before after =
+    (id : ℕ) → is_asleep after id ≡ true → (eqb id me && may_sleep || is_asleep before id) ≡ true
+
+pub by_fewer : (me : ℕ) (may_sleep : Bool) (before after : World)
+    → Fewer after.sleepers before.sleepers
+    → OnlySleeps me may_sleep before after
+by_fewer _ _ _ _ h id p = grind_qf only (h (λ it. eqb it.thread id) p)
+
+pub by_same : (me : ℕ) (may_sleep : Bool) (before after : World)
+    → after.sleepers ≡ before.sleepers
+    → OnlySleeps me may_sleep before after
+by_same me may_sleep before after same =
+    by_fewer me may_sleep before after λ test p. ap (any test) (sym same) ∙ p
+
+pub done_parts : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+done_parts (done a) _ p = (a, refl, p)
+done_parts undefined _ never = absurd (grind_qf only never)
+done_parts impossible _ never = absurd (grind_qf only never)
+
+abbrev sleepers_in : {A : Type 0} → Result (A × World) → List Sleeper
+sleepers_in (done it) = it.1.sleepers
+sleepers_in _ = []
+
+mod _ (target : Target) (me : ℕ) where
+  abbrev message_for : AtomicOp → (size : ℕ) → World → Bytes → History → Message
+  message_for o size w bytes history = record {
+    access = length w.history.accesses;
+    bytes = overwrite (range 0 size) bytes λ _. uninit;
+    view = history.views me;
+    is_update = RattleMachine.World.reads o;
+  }
+
+  plain_stays :
+      (o : MemoryOp) (choice : MemoryChoice o) (w : World) (after : MemoryAnswer o × World)
+      → perform_plain target me o choice w ≡ done after
+      → after.1.sleepers ≡ w.sleepers
+  plain_stays o choice w after p =
+      let (result, _, q) = done_parts (perform_memory target o choice w.memory) _ p in
+      let (_, _, r) =
+        done_parts
+          (elim (plain_access o result.0) as (λ _. Result History) [
+            | some new ↦ record_access me new w.history
+            | none ↦ done w.history
+          ])
+          _ q in
+      sym (ap sleepers_in r)
+
+  ending_stays :
+      (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (after : Bytes × World)
+      (current : Bytes) (as_read : Access) (found : Message) (acquired : History)
+      (messages : List Message) (stored : Option Bytes)
+      → elim stored as (λ _. Result (Bytes × World)) [
+        | none ↦ record_access me as_read acquired >>= λ history.
+            done (found.bytes, record w { history = history })
+        | some bytes ↦ do
+          _ ← insert_message found age messages
+          history ← record_access me (record as_read { writes = true }) acquired
+          inserted ← insert_message (message_for o size w bytes history) age messages
+          memory ← store_bytes w.memory pointer size size (cond (eqb age 0) bytes current)
+          done (found.bytes,
+              record w {
+                memory = memory;
+                history = set_messages as_read.location inserted history;
+              })
+      ]
+        ≡ done after
+      → after.1.sleepers ≡ w.sleepers
+  ending_stays _ _ _ _ _ _ _ as_read _ acquired _ none p =
+      sym (ap sleepers_in (done_parts (record_access me as_read acquired) _ p).2)
+  ending_stays o pointer size age w _ current as_read found acquired messages (some bytes) p =
+      let (_, _, p1) = done_parts (insert_message found age messages) _ p in
+      let (history, _, p2) =
+        done_parts (record_access me (record as_read { writes = true }) acquired) _ p1 in
+      let (_, _, p3) =
+        done_parts (insert_message (message_for o size w bytes history) age messages) _ p2 in
+      sym (
+        ap sleepers_in
+          (done_parts (store_bytes w.memory pointer size size (cond (eqb age 0) bytes current)) _
+            p3).2)
+
+  atomic_stays :
+      (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (after : Bytes × World)
+      → perform_atomic target me o pointer size age w ≡ done after
+      → after.1.sleepers ≡ w.sleepers
+  atomic_stays o pointer size age w after p =
+      let (current, _, p1) = done_parts (load_bytes w.memory pointer size size) _ p in
+      let (as_read, _, p2) = done_parts (required (access_at pointer size false true)) _ p1 in
+      let (found, _, p3) =
+        done_parts
+          (message_at_age (w.history.views me) age (messages_at as_read.location current w.history))
+          _ p2 in
+      let (_, _, p4) =
+        done_parts
+          (require
+            (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)))
+          _ p3 in
+      let (_, _, p5) =
+        done_parts
+          (cond (may_write o) (store_bytes w.memory pointer size size current) (done w.memory)) _
+          p4 in
+      let acquired = cond (RattleMachine.World.reads o) (learn me found.view w.history) w.history in
+      ending_stays o pointer size age w after current as_read found acquired
+        (messages_at as_read.location current w.history)
+        (RattleMachine.World.written target.endianness o size found.bytes) p5
+
+  sending_stays : (junk : ℕ → ℕ) (buffers : List Buffer) (w : World) (after : List (List ℕ) × World)
+      → send_buffers target me junk buffers w ≡ done after
+      → after.1.sleepers ≡ w.sleepers
+  sending_stays _ [] _ _ p = sym (ap sleepers_in p)
+  sending_stays junk (buffer ∷ rest) w _ p =
+      let (loaded, a, q) =
+        done_parts (perform_plain target me (MemoryOp.load buffer.start buffer.size 1) tt w) _ p in
+      let (others, b, r) = done_parts (send_buffers target me junk rest loaded.1) _ q in
+      sym (ap sleepers_in r)
+      ∙ sending_stays junk rest loaded.1 others b
+      ∙ plain_stays (MemoryOp.load buffer.start buffer.size 1) tt w loaded a
+
+  filling_stays : (buffers : List Buffer) (received : List (List ℕ)) (w after : World)
+      → fill_buffers target me buffers received w ≡ done after
+      → after.sleepers ≡ w.sleepers
+  filling_stays [] _ _ _ p = grind_qf only p
+  filling_stays (buffer ∷ rest) received w after p =
+      let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+      let (_, _, p1) = done_parts (assume (leb (length new) buffer.size && all is_byte new)) _ p in
+      let (old, _, p2) = done_parts (load_bytes w.memory buffer.start buffer.size 1) _ p1 in
+      let o =
+        MemoryOp.store buffer.start buffer.size 1
+          (overwrite (range 0 (length new)) (from_list new) old) in
+      let (stored, a, p3) = done_parts (perform_plain target me o tt w) _ p2 in
+      filling_stays rest (drop 1 received) stored.1 after p3 ∙ plain_stays o tt w stored a
+
+  pub call_stays :
+      (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ) (w : World)
+      (after : OpenCall × World)
+      → start_call target me found name operands junk w ≡ done after
+      → after.1.sleepers ≡ w.sleepers
+  call_stays found _ operands junk w after p =
+      let (row, _, p1) = done_parts (required found) _ p in
+      let first = MemoryOp.load (row.header operands).start (row.header operands).size 1 in
+      let (header, h, rest) = done_parts (perform_plain target me first tt w) _ p1 in
+      let list = row.list header.0 operands in
+      let o = MemoryOp.load list.start list.size 1 in
+      let (loaded, a, p2) = done_parts (perform_plain target me o tt header.1) _ rest in
+      let (footprint, _, p3) =
+        done_parts (required (row.footprint header.0 loaded.0 operands)) _ p2 in
+      let (sent, b, p4) = done_parts (send_buffers target me junk footprint.sent loaded.1) _ p3 in
+      let (_, _, p5) = done_parts (require (row.accepts sent.0)) _ p4 in
+      sym (ap sleepers_in p5)
+      ∙ sending_stays junk footprint.sent loaded.1 sent b
+      ∙ plain_stays o tt header.1 loaded a
+      ∙ plain_stays first tt w header h
+
+  pub request_sleeps :
+      (request : Request) (choice : RequestChoice request) (w : World)
+      (after : RequestAnswer request × World) (depth : ℕ) (mode later : Bool)
+      → perform target me request choice w ≡ done after
+      → permits false (effect_of (inl (on_world request))) depth mode later ≡ true
+      → OnlySleeps me later w after.1
+  request_sleeps (plain o) choice w after _ _ later p _ =
+      by_same me later w after.1 (plain_stays o choice w after p)
+  request_sleeps (remap_pages _ _ _) none w after _ _ later p _ =
+      by_same me later w after.1 (sym (ap sleepers_in p))
+  request_sleeps (remap_pages pointer size new_size) (some address) w after _ _ later p _ =
+      let (found, _, p0) = done_parts (access w.memory pointer size) _ p in
+      let (_, _, p0') = done_parts (require found.1.writable) _ p0 in
+      let load = MemoryOp.load pointer size 1 in
+      let (loaded, a, p1) = done_parts (perform_plain target me load tt w) _ p0' in
+      let unmap = MemoryOp.unmap_pages pointer size in
+      let (freed, b, p2) = done_parts (perform_plain target me unmap tt loaded.1) _ p1 in
+      let new = MemoryOp.map_pages new_size in
+      let (mapped, c, p3) = done_parts (perform_plain target me new (some address) freed.1) _ p2 in
+      let (moved, _, p4) = done_parts (assumed mapped.0) _ p3 in
+      let store = MemoryOp.store moved new_size 1 loaded.0 in
+      let (stored, d, p5) = done_parts (perform_plain target me store tt mapped.1) _ p4 in
+      by_same me later w after.1 (
+        sym (ap sleepers_in p5)
+        ∙ plain_stays store tt mapped.1 stored d
+        ∙ plain_stays new (some address) freed.1 mapped c
+        ∙ plain_stays unmap tt loaded.1 freed b
+        ∙ plain_stays load tt w loaded a)
+  request_sleeps (map_file _ _ _) none w after _ _ later p _ =
+      by_same me later w after.1 (sym (ap sleepers_in p))
+  request_sleeps (map_file _ offset size) (some (address, contents)) w after _ _ later p _ =
+      let bytes = map (λ n. byte n no_provenance) contents in
+      let (_, _, p0) =
+        done_parts
+          (assume (
+            ltb 0 size
+            && eqb (offset % target.page_size) 0
+            && eqb (length bytes) size
+            && all is_byte bytes)) _ p in
+      let (mapped, a, p1) = done_parts (perform_plain target me (map_pages size) (some address) w) _ p0 in
+      let (pointer, _, p2) = done_parts (assumed mapped.0) _ p1 in
+      let op = MemoryOp.store pointer size 1 (from_list bytes) in
+      let (stored, b, p3) = done_parts (perform_plain target me op tt mapped.1) _ p2 in
+      by_same me later w after.1 (
+        sym (ap sleepers_in p3)
+        ∙ plain_stays op tt mapped.1 stored b
+        ∙ plain_stays (map_pages size) (some address) w mapped a)
+  request_sleeps (advise_file pointer size advice) _ w after _ _ later p _ =
+      let (found, _, p0) = done_parts (access w.memory pointer size) _ p in
+      let (_, _, p1) =
+        done_parts
+          (require (
+            is_file_advice advice
+            && not found.1.writable
+            && is_pages found.1.kind
+            && eqb (pointer.address % target.page_size) 0)) _ p0 in
+      by_same me later w after.1 (sym (ap sleepers_in p1))
+  request_sleeps (atomic acquire_release o pointer size) age w after _ _ later p _ =
+      let (result, a, q) = done_parts (perform_atomic target me o pointer size age w) _ p in
+      by_same me later w after.1
+        (sym (ap sleepers_in q) ∙ atomic_stays o pointer size age w result a)
+  request_sleeps (atomic seq_cst o pointer size) age w after _ _ later p _ =
+      let (_, _, p1) = done_parts (assume (skips_nothing_fenced w pointer size age)) _ p in
+      let (result, a, q) =
+        done_parts (perform_atomic target me o pointer size age (before_seq_cst target me o w)) _
+          p1 in
+      by_same me later w after.1 (
+        sym (ap sleepers_in q)
+        ∙ atomic_stays o pointer size age (before_seq_cst target me o w) result a)
+  request_sleeps (find_thread_local id size align) address w after _ _ later p _ =
+      by_same me later w after.1 (
+        sym (ap sleepers_in (done_parts (own_copy target me id size align address w.memory) _ p).2))
+  request_sleeps (await_reply call) (received, result) w after _ _ later p _ =
+      let whole : Exchange = record {
+        request = call.request;
+        received = received;
+        result = result;
+      } in
+      let (filled, a, p1) = done_parts (fill_buffers target me call.filled received w) _ p in
+      let (_, _, p2) =
+        done_parts (assume (fits (signed_word target) result && call.row.allows w.trace whole)) _
+          p1 in
+      by_same me later w after.1
+        (sym (ap sleepers_in p2) ∙ filling_stays call.filled received w filled a)
+  request_sleeps fence _ w after _ _ later p _ = by_same me later w after.1 (sym (ap sleepers_in p))
+  request_sleeps (wait pointer expected has_timeout) age w after _ _ later p may =
+      let (_, _, p1) = done_parts (assume (skips_nothing_fenced w pointer 4 age)) _ p in
+      let (current, _, p2) = done_parts (load_bytes w.memory pointer 4 4) _ p1 in
+      let (new, _, p3) = done_parts (required (access_at pointer 4 false true)) _ p2 in
+      let (found, _, p4) =
+        done_parts
+          (message_at_age (join (w.history.views me) (w.history.woken pointer.address)) age
+            (messages_at new.location current w.history))
+          _ p3 in
+      let (held, _, p5) =
+        done_parts (required (read_number target.endianness 4 found.bytes)) _ p4 in
+      let (_, _, p6) = done_parts (record_access me new w.history) _ p5 in
+      λ id asleep.
+        one_more (eqb held expected) id
+          (ap (any λ (it : Sleeper). eqb it.thread id) (ap sleepers_in p6) ∙ asleep)
+    where
+      one_more : (test : Bool) (id : ℕ)
+          → any
+              (λ (it : Sleeper). eqb it.thread id)
+              (cond test
+                (record { thread = me; address = pointer.address; has_timeout = has_timeout }
+                  ∷ w.sleepers)
+                w.sleepers)
+            ≡ true
+          → (eqb id me && later || is_asleep w id) ≡ true
+      one_more true _ q = grind_qf only (q, may)
+      one_more false _ q = grind_qf only q
+  request_sleeps (wake address none) _ w after _ _ later p _ = by_fewer me later w after.1 (
+      subst (λ it. Fewer it w.sleepers) (ap sleepers_in p)
+        (fewer_without (λ it. eqb it.address address) w.sleepers))
+  request_sleeps (wake address (some count)) pick w after _ _ later p _ =
+      let here = without (λ (it : Sleeper). not (eqb it.address address)) w.sleepers in
+      let elsewhere = without (λ (it : Sleeper). eqb it.address address) w.sleepers in
+      by_fewer me later w after.1 (
+        subst (λ it. Fewer it w.sleepers) (ap sleepers_in p)
+          λ test q.
+            elim (either_true _ _
+              (sym (any_joined test (left_asleep count pick here) elsewhere) ∙ q)) [
+                | inl r ↦
+                    fewer_without (λ it. not (eqb it.address address)) w.sleepers test
+                      (fewer_left count pick here test r)
+                | inr r ↦ fewer_without (λ it. eqb it.address address) w.sleepers test r
+              ])
+
+pub neat_is_calm : {depth : ℕ} (n : Root Value) (callers : List Caller)
+    → NeatRoot false depth true n
+    → is_calm (at_node n callers) ≡ true
+neat_is_calm {depth} (op o _) _ neat = by_effect (effect_of o) neat.now.1
+  where
+    by_effect : (e : Effect)
+        → permits false e depth true neat.now.0 ≡ true
+        → permits false e 1 true true ≡ true
+    by_effect requests never = never
+    by_effect _ _ = refl
+neat_is_calm _ _ _ = refl
+
+pub neat_start : {loose : Bool} (invocation : Invocation)
+    → Neat loose 0 false 0 false (node {E = Op ⊕ Call} (op (inr invocation) pure))
+neat_start invocation = neat_op (inr invocation) false refl neat_pure
+
+pub neat_cleanup : {loose : Bool} (me id : ℕ) (found : Option Block) (o : MemoryOp) (value : Value)
+    → bind found (cleanup me id) ≡ some o
+    → Neat loose 0 false 0 false (node {E = Op ⊕ Call} (op (inl (on_memory o)) λ _. pure value))
+neat_cleanup {loose} me id found o value p =
+    let (held, _, q) = bind_found found (cleanup me id) p in
+    let own =
+      MemoryOp.free_thread_local (pointer_into id held.addresses.start) held.addresses.size in
+    let same : own ≡ o = grind_qf only q in
+    subst
+      (λ it.
+        Neat loose 0 false 0 false (node {E = Op ⊕ Call} (op (inl (on_memory it)) λ _. pure value)))
+      same (neat_op (inl (on_memory own)) false refl λ _. neat_pure value)

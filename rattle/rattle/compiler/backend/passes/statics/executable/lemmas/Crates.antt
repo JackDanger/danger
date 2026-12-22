@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pass's contract, from each function to the whole program.
+
+from Prim.Native.Nat use ℕ
+from Rattle.beside.specs.Beside use program_beside
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of, function_entry, program_of
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.folded.specs.Folded use AreFolded, IsPassedOver, IsReplaced
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Stored
+from RattleGuarantees.Crates use CrateCode, all_code, with_id
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Function, Static
+from RattleMirOptimizer.Foreign use Foreign, IsTame
+from RattleMirOptimizer.Inlined use with_functions
+from RattleMirOptimizer.Operands use EachBy, both_empty, both_next
+from RattleStaticReads.Folded use IsFolded, IsFoldedFrom
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev Entry : Type 0
+Entry = ℕ × Function
+
+mod _ {statics : List Static} where
+  record Kept (old new : Entry) : Type 0 where
+    same_id : new.0 ≡ old.0
+    function : (new.1 ≡ old.1) ⊎ IsFoldedFrom statics old.1 new.1
+
+  abbrev Found : (old new : Option Function) → Type 0
+  Found old new =
+      (new ≡ old)
+      ⊎ ((f : Function) × (g : Function) × (old ≡ some f)
+          × (new ≡ some g)
+          × IsFoldedFrom statics f g)
+
+  kept_entry : (old new : Named Stored)
+      → IsReplaced statics old new
+      → Kept (function_entry old) (function_entry new)
+  kept_entry _ _ it = record {
+    same_id = it.same_id;
+    function = elim it.item [ inl same ↦ inl (ap function_of same) | inr folded ↦ inr folded ];
+  }
+
+  kept_entries : {old new : List (Named Stored)}
+      → EachBy (IsReplaced statics) old new
+      → EachBy Kept (map function_entry old) (map function_entry new)
+  kept_entries both_empty = both_empty
+  kept_entries (both_next {a} {b} first rest) = both_next (kept_entry a b first) (kept_entries rest)
+
+  kept_both :
+      {a b c d : List Entry} → EachBy Kept a b → EachBy Kept c d → EachBy Kept (a ++ c) (b ++ d)
+  kept_both both_empty second = second
+  kept_both (both_next first rest) second = both_next first (kept_both rest second)
+
+  kept_in_all : {old new : List Crate}
+      → EachBy (IsPassedOver statics) old new
+      → EachBy Kept (all_code (map code_of old)).functions (all_code (map code_of new)).functions
+  kept_in_all both_empty = both_empty
+  kept_in_all (both_next first rest) = kept_both (kept_entries first.1) (kept_in_all rest)
+
+  found : {old new : List Entry}
+      → EachBy Kept old new
+      → (id : ℕ) → Found (with_id old id) (with_id new id)
+  found both_empty _ = inl refl
+  found (both_next {a} {b} {old} {new} first rest) id =
+      rw first.same_id (by_test (eqb a.0 id) (found rest id))
+    where
+      by_test : (test : Bool)
+          → Found (with_id old id) (with_id new id)
+          → Found
+              (elim test as (λ _. Option Function) [ true ↦ some a.1 | false ↦ with_id old id ])
+              (elim test as (λ _. Option Function) [ true ↦ some b.1 | false ↦ with_id new id ])
+      by_test false later = later
+      by_test true _ = elim first.function [
+        | inl same ↦ inl (ap some same)
+        | inr folded ↦ inr (a.1, b.1, refl, refl, folded)
+      ]
+
+same_items :
+    {statics : List Static} (items : List (Named Stored)) → EachBy (IsReplaced statics) items items
+same_items [] = both_empty
+same_items (_ ∷ rest) = both_next (record { same_id = refl; item = inl refl }) (same_items rest)
+
+-- A build may leave the pass out.
+pub same_crates :
+    {statics : List Static} (crates : List Crate) → EachBy (IsPassedOver statics) crates crates
+same_crates [] = both_empty
+same_crates (first ∷ rest) = both_next (refl, same_items first.functions) (same_crates rest)
+
+abbrev with_entries : CrateCode → List Entry → CrateCode
+with_entries code entries = record code { functions = entries }
+
+same_declarations : {statics : List Static} {old new : List Crate}
+    → EachBy (IsPassedOver statics) old new
+    → all_code (map code_of new)
+      ≡ with_entries (all_code (map code_of old)) (all_code (map code_of new)).functions
+same_declarations both_empty = refl
+same_declarations (both_next {b} first rest) = λ i.
+    let own = code_of (record b { declarations = first.0 i }) in
+    let others = same_declarations rest i in
+    record {
+      types = own.types ++ others.types;
+      impls = own.impls ++ others.impls;
+      functions = own.functions ++ others.functions;
+      statics = own.statics ++ others.statics;
+      thread_locals = own.thread_locals ++ others.thread_locals;
+    }
+
+mod _ (foreign : Foreign) (limits : CompilationConfig) (old new : List Crate)
+    (each : AreFolded old new) where
+  pub same_rest :
+      program_beside foreign limits (map code_of new)
+      ≡ with_functions
+          (program_beside foreign limits (map code_of old))
+          (program_of limits (map code_of new)).functions
+  same_rest = λ i.
+      let code = same_declarations each i in
+      record (program_beside foreign limits (map code_of new)) {
+        declarations.types = with_id code.types;
+        declarations.impls = with_id code.impls;
+        declarations.thread_locals = with_id code.thread_locals;
+        statics = code.statics;
+      }
+
+  pub is_folded :
+      IsTame foreign
+      → IsFolded
+          (program_beside foreign limits (map code_of old))
+          (program_of limits (map code_of new)).functions
+  is_folded is_tame = record { each = found (kept_in_all each); is_tame = is_tame }

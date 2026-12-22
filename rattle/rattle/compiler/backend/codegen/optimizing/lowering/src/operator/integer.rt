@@ -1,0 +1,224 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Operators on integers of up to 64 bits.
+//!
+//! The common ones take the forms that the passes look for.
+
+ghost { from Rattle.mid.specs.Meaning use operand };
+ghost { from Rattle.mid.types use Test-Type as Test };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, unary_op_of };
+ghost { from Rattle.to_mid.specs.Internal.Assigning use Declines };
+ghost { from Rattle.to_mid.specs.Internal.Existing use Has, Makes };
+ghost { from Rattle.to_mid.specs.Internal.Temporaries use Gives, GivesIf };
+ghost { use Rattle.to_mid.specs.Internal.Words };
+ghost { from Rattle.to_mid.specs.Internal.Words.Kinds use covers_binary, covers_unary };
+
+use crate::Declined;
+use crate::builder::{Builder, Word, number, test};
+use crate::operator::{bits, divide, overflow};
+use crate::scalar::{Int, U8};
+use ids::Class;
+use machine::{Size, Width};
+use mid::{BinOp, Cond, Test, UnOp};
+use mir::{BinaryOp, Mode, UnaryOp};
+
+pub fn condition(op: BinaryOp, signed: bool) -> Option<Cond>
+    ensures { result ≡ Words.condition op signed }
+{
+    match op {
+        BinaryOp::Eq => Some(Cond::Eq),
+        BinaryOp::Ne => Some(Cond::Ne),
+        BinaryOp::Lt => Some(less(signed)),
+        BinaryOp::Le => Some(if signed { Cond::Sle } else { Cond::Ule }),
+        BinaryOp::Gt => Some(if signed { Cond::Sgt } else { Cond::Ugt }),
+        BinaryOp::Ge => Some(if signed { Cond::Sge } else { Cond::Uge }),
+        _ => None,
+    }
+}
+
+fn less(signed: bool) -> Cond
+    ensures { result ≡ Words.less signed }
+{
+    if signed { Cond::Slt } else { Cond::Ult }
+}
+
+pub fn is_less(int: Int, left: Word, right: Word) -> Test
+    ensures { result ≡ Test.Int (Words.less int.signed) int.width left right }
+{
+    test(less(int.signed), int.width, left, right)
+}
+
+pub(crate) fn bool_binary(out: &mut Builder, op: BinaryOp, left: Word, right: Word) -> Word
+    requires { Has out.old left × Has out.old right }
+    ensures value {
+        covers_binary (binary_op_of op) ≡ true
+        → GivesIf out.old out.new result
+            (λ regs. Words.can_operate Words.u8 op (operand regs left) (operand regs right))
+            λ regs. Words.on_bools op (operand regs left) (operand regs right)
+    }
+    ensures declined { covers_binary (binary_op_of op) ≡ false → Declines out.old out.new }
+    ensures exists { Makes out.old out.new result }
+{
+    let BinaryOp::BitNand = op else {
+        return integer_binary(out, op, U8, left, right);
+    };
+    let both = out.binary(BinOp::And, Size::S32, left, right);
+    bool_not(out, both)
+}
+
+pub(crate) fn bool_not(out: &mut Builder, value: Word) -> Word
+    requires { Has out.old value }
+    ensures value { Gives out.old out.new result λ regs. Words.bool_not (operand regs value) }
+    ensures exists { Makes out.old out.new result }
+{
+    out.binary(BinOp::Xor, Size::S32, value, number(1))
+}
+
+pub(crate) fn integer_binary(
+    out: &mut Builder,
+    op: BinaryOp,
+    int: Int,
+    left: Word,
+    right: Word,
+) -> Word
+    requires { Has out.old left × Has out.old right }
+    ensures value {
+        covers_binary (binary_op_of op) ≡ true
+        → GivesIf out.old out.new result
+            (λ regs. Words.can_operate int op (operand regs left) (operand regs right))
+            λ regs. Words.operate int op (operand regs left) (operand regs right)
+    }
+    ensures declined { covers_binary (binary_op_of op) ≡ false → Declines out.old out.new }
+    ensures exists { Makes out.old out.new result }
+{
+    if let Some(cond) = condition(op, int.signed) {
+        return out.flag(test(cond, int.width, left, right));
+    }
+
+    match op {
+        BinaryOp::Add(mode) => overflow::arithmetic(out, BinOp::Add, mode, int, left, right),
+        BinaryOp::Sub(mode) => overflow::arithmetic(out, BinOp::Sub, mode, int, left, right),
+        BinaryOp::Mul(mode) => overflow::arithmetic(out, BinOp::Mul, mode, int, left, right),
+        BinaryOp::Div(mode) => divide::quotient(out, mode, int, left, right),
+        BinaryOp::Rem(mode) => divide::remainder(out, mode, int, left, right),
+        BinaryOp::Min(_) => out.select(Class::Int, is_less(int, right, left), right, left),
+        BinaryOp::Max(_) => out.select(Class::Int, is_less(int, left, right), right, left),
+        BinaryOp::ThreeWay => three_way(out, int, left, right),
+
+        BinaryOp::BitAnd => out.binary(BinOp::And, int.size(), left, right),
+        BinaryOp::BitOr => out.binary(BinOp::Or, int.size(), left, right),
+        BinaryOp::BitXor => out.binary(BinOp::Xor, int.size(), left, right),
+        BinaryOp::BitNand => {
+            let both = out.binary(BinOp::And, int.size(), left, right);
+            not(out, int, both)
+        }
+        BinaryOp::BitDeposit => out.binary(BinOp::Deposit, int.size(), left, right),
+        BinaryOp::BitExtract => out.binary(BinOp::Extract, int.size(), left, right),
+
+        BinaryOp::Shl(mode) => {
+            let amount = bits::shift_amount(out, mode, int, right);
+            overflow::wrapping(out, BinOp::Shl, int, left, amount)
+        }
+        BinaryOp::Shr(mode) => {
+            let amount = bits::shift_amount(out, mode, int, right);
+            bits::shift_right(out, int, left, amount)
+        }
+        BinaryOp::RotateLeft => bits::rotate_left(out, int, left, right),
+        BinaryOp::RotateRight => {
+            let amount = out.binary(BinOp::Sub, Size::S32, number(0), right);
+            bits::rotate_left(out, int, left, amount)
+        }
+        BinaryOp::CarrylessMul => {
+            let product = out.binary(BinOp::ClmulLow, int.size(), left, right);
+            narrow(out, int, product)
+        }
+        BinaryOp::Minimum(_) | BinaryOp::Maximum(_) | BinaryOp::CopySign => out.decline(
+            Declined::IllTyped,
+        ),
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn integer_unary(out: &mut Builder, op: UnaryOp, int: Int, value: Word) -> Word
+    requires { Has out.old value }
+    ensures value {
+        covers_unary (unary_op_of op) ≡ true
+        → Gives out.old out.new result λ regs. Words.apply int op (operand regs value)
+    }
+    ensures declined { covers_unary (unary_op_of op) ≡ false → Declines out.old out.new }
+    ensures exists { Makes out.old out.new result }
+{
+    match op {
+        UnaryOp::Neg => overflow::wrapping(out, BinOp::Sub, int, number(0), value),
+        UnaryOp::Not => not(out, int, value),
+        UnaryOp::Abs(mode) => overflow::absolute(out, mode, int, value),
+        UnaryOp::LeadingZeros => bits::leading_zeros(out, int, value),
+        UnaryOp::TrailingZeros => bits::trailing_zeros(out, int, value),
+        UnaryOp::CountOnes => out.unary(UnOp::CountOnes, int.size(), value),
+        UnaryOp::SwapBytes => bits::swap_bytes(out, int, value),
+        UnaryOp::ReverseBits => bits::reverse_bits(out, int, value),
+        _ => out.decline(Declined::IllTyped),
+    }
+}
+
+/// Cuts a result that was computed at `int.size()`.
+pub(crate) fn narrow(out: &mut Builder, int: Int, value: Word) -> Word
+    requires { Has out.old value }
+    ensures value { Gives out.old out.new result λ regs. Words.narrow int (operand regs value) }
+    ensures exists { Makes out.old out.new result }
+{
+    if int.is_narrow() {
+        out.truncate(int.width, value)
+    } else {
+        value
+    }
+}
+
+/// The same number, in this many bits.
+pub(crate) fn extend(out: &mut Builder, int: Int, to: Size, value: Word) -> Word
+    requires { Has out.old value }
+    ensures value { Gives out.old out.new result λ regs. Words.extend int to (operand regs value) }
+    ensures exists { Makes out.old out.new result }
+{
+    if int.signed && widens(int.width, to) {
+        out.sign_extend(int.width, to, value)
+    } else {
+        value
+    }
+}
+
+pub(crate) fn three_way(out: &mut Builder, int: Int, left: Word, right: Word) -> Word
+    requires { Has out.old left × Has out.old right }
+    ensures value {
+        Gives out.old out.new result
+          λ regs. Words.three_way int (operand regs left) (operand regs right)
+    }
+    ensures exists { Makes out.old out.new result }
+{
+    let above = out.flag(is_less(int, right, left));
+    let below = out.flag(is_less(int, left, right));
+    overflow::wrapping(out, BinOp::Sub, U8, above, below)
+}
+
+fn not(out: &mut Builder, int: Int, value: Word) -> Word
+    requires { Has out.old value }
+    ensures value { Gives out.old out.new result λ regs. Words.flip int (operand regs value) }
+    ensures exists { Makes out.old out.new result }
+{
+    let flipped = out.unary(UnOp::Not, int.size(), value);
+    narrow(out, int, flipped)
+}
+
+pub fn is_strict(mode: Mode) -> bool
+    ensures { result ≡ Words.is_strict mode }
+{
+    matches!(mode, Mode::Strict)
+}
+
+fn widens(from: Width, to: Size) -> bool
+    ensures { result ≡ Words.widens from to }
+{
+    !matches!((from, to), (Width::W64, _) | (Width::W32, Size::S32))
+}

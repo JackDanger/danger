@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the rule for whether any lane passes a test finds: words of flags and their masks, and an Or
+-- of a word's lanes by shifts.
+from Prim.Native.Nat use bit_or, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane, per, result, units
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.types use BinOp, Func, LaneOp, Operand, VectorOp
+from Rattle.shallow.specs.Levels use Levels
+from Rattle.simplify.specs.Walk.Told use Both, Has, Holding, Live, Valued, WalkOk, out_of, word_of
+from Rattle.simplify.specs.Walk.Told.Tops use Ran, and_op, no_state, or_op
+from Rattle.simplify.specs.Walk.Told.Units use Anywhere, Defined, Under_scope
+from Rattle.simplify.types use
+    walk-lanes-Line as Line, walk-lanes-choosing-tops-any-Masks as Masks,
+    walk-lanes-choosing-tops-any-Tested as Tested, walk-lanes-choosing-tops-any-Waiting as Waiting,
+    walk-lanes-choosing-tops-any-Words as Words, walk-state-Dest as Dest, walk-state-Walk as Walk
+from Rattle.stack.specs.Machine use Contract
+from Rattle.walk_rules.specs.Lemmas.Arms.Kit use Zx
+from Rattle.walk_theory.specs.Facts use Fact
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Widths use bytes, w32, w64
+from RattleLemmas.Words use truncate
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- the flag of a lane that is set if t: 1 where it is set if h, and else where it is clear
+abbrev pub flag_of : Bool → Bool → ℕ
+flag_of true true = 1
+flag_of true false = 0
+flag_of false true = 0
+flag_of false false = 1
+
+-- each lane of m is all ones or 0, and the lane of x is its flag
+abbrev pub Flags : Width → Bool → ℕ → ℕ → Type 0
+Flags u h m x =
+    (i : ℕ)
+    → i < per u
+    → (t : Bool) × (lane u m i ≡ ones_if (width u) t) × (lane u x i ≡ flag_of h t)
+
+-- the operand holds 1 in each lane
+abbrev pub UnitsIn : Walk → Operand → Width → Type 0
+UnitsIn w a u = Anywhere w (Holding a) λ area ρ m. operand ρ a ≡ units u
+
+-- the line with units on the right makes flags of the word on its left, read this way
+abbrev pub Reading : LaneOp → Option Bool → Type 0
+Reading op Option.none = Unit {0}
+Reading op (Option.some true) = op ≡ and_op
+Reading op (Option.some false) = op ≡ LaneOp.Vector VectorOp.AndNot
+
+abbrev pub MasksLive : Func → Masks → Type 0
+MasksLive f s = Live f s.low × Live f s.high
+
+abbrev pub MasksHeld : Masks → Masks → List Fact → (ℕ → Bool) → Type 0
+MasksHeld x y fs sc = Has sc x.low × Has sc x.high × Has sc y.low × Has sc y.high
+
+-- the line that joins two masks so that a flag of the result is 1 where either is
+abbrev pub join_op : Bool → LaneOp
+join_op true = or_op
+join_op false = and_op
+
+-- lines that leave masks with the flags that are 1 where those of x or y are; or nothing, if they
+-- read their masks in two ways
+abbrev pub Joined : Walk → Walk → Width → Masks → Masks → Option Masks → Type 0
+Joined w w' u x y Option.none = w' ≡ w
+Joined w w' u x y (Option.some r) =
+    (x.holds ≡ y.holds)
+    × (r.holds ≡ x.holds)
+    × Ran w w' (MasksHeld x y) [ r.low, r.high ] λ ρ m.
+      (operand ρ r.low
+        ≡ result m.space.floats (join_op x.holds) u (operand ρ x.low) (operand ρ y.low))
+      × (operand ρ r.high
+          ≡ result m.space.floats (join_op x.holds) u (operand ρ x.high) (operand ρ y.high))
+
+-- lines that leave masks for two words of flags
+abbrev pub MasksFor : Walk → Walk → Width → Operand → Operand → Option Masks → Type 0
+MasksFor w w' u a b Option.none = Ran w w' (Both a b) [] no_state
+MasksFor w w' u a b (Option.some s) = Ran w w' (Both a b) [ s.low, s.high ] λ ρ m.
+    Flags u s.holds (operand ρ s.low) (operand ρ a)
+    × Flags u s.holds (operand ρ s.high) (operand ρ b)
+
+abbrev pub below : Words → Operand → Operand → Words
+below it low high = record it { low = low; high = high; depth = it.depth - 1 }
+
+-- lines of one operation wrote the two words
+pub record Lines (w : Walk) (it : Words) (op : LaneOp) : Type 0 where
+  pub low : Line
+  pub high : Line
+  pub wrote_low : Defined w it.low (Option.some low)
+  pub wrote_high : Defined w it.high (Option.some high)
+  pub low_op : low.op ≡ op
+  pub high_op : high.op ≡ op
+
+abbrev pub Awaits : Waiting → Walk → Words → Walk → Words → Type 0
+Awaits (Waiting.OrForLeft right) old task middle inner =
+    (l : Lines old task or_op) × (middle ≡ old)
+    × (inner ≡ below task l.low.lhs l.high.lhs)
+    × (right ≡ below task l.low.rhs l.high.rhs)
+Awaits (Waiting.OrForRight u left) old task middle inner =
+    (l : Lines old task or_op) × (u ≡ task.width)
+    × MasksFor old middle task.width l.low.lhs l.high.lhs (Option.some left)
+    × (inner ≡ below task l.low.rhs l.high.rhs)
+Awaits Waiting.Xor old task middle inner =
+    (l : Lines old task (LaneOp.Each BinOp.Xor)) × (middle ≡ old)
+    × (inner ≡ below task l.low.lhs l.high.lhs)
+    × UnitsIn old l.low.rhs task.width
+    × UnitsIn old l.high.rhs task.width
+
+abbrev pub masking : Contract {0} Walk Words Waiting (Option Masks)
+masking = record {
+  Pre = λ w task. WalkOk w × Live (out_of w) task.low × Live (out_of w) task.high;
+  Post = λ old task new found. MasksFor old new task.width task.low task.high found;
+  Awaits = Awaits;
+}
+
+abbrev pub level : Waiting → ℕ
+level (Waiting.OrForLeft right) = right.depth + 1
+level _ = 0
+
+abbrev pub calls : Waiting → ℕ
+calls (Waiting.OrForLeft _) = 1
+calls _ = 0
+
+abbrev pub join_levels : Levels Words Waiting
+join_levels = record { task = λ it. it.depth; frame = level; calls = calls; width = 2 }
+
+-- o is the Or of two words that hold the flags of the masks of s
+abbrev pub FlagsIn : Width → Masks → (Operand → ℕ) → ℕ → Type 0
+FlagsIn u s at o =
+    (x y : ℕ) × Flags u s.holds (at s.low) x
+    × Flags u s.holds (at s.high) y
+    × (truncate w64 o ≡ bit_or (truncate w64 x) (truncate w64 y))
+
+-- lines that leave masks for a word of flags, or an Or of two such words
+abbrev pub MasksOfWord : Walk → Walk → Width → Operand → Option Masks → Type 0
+MasksOfWord w w' u a Option.none = Ran w w' (Holding a) [] no_state
+MasksOfWord w w' u a (Option.some s) =
+    Ran w w' (Holding a) [ s.low, s.high ] λ ρ m. FlagsIn u s (operand ρ) (operand ρ a)
+
+-- a is the word of the line's left operand, joined by Or to the line, which shifts it down
+abbrev pub FoldStep : Walk → Operand → Option Line → Type 0
+FoldStep w a Option.none = Unit {0}
+FoldStep w a (Option.some l) =
+    Under_scope w a l.lhs
+    × Under_scope w a l.rhs
+    × Anywhere w (Holding a) λ area ρ m.
+      operand ρ a
+      ≡ result m.space.floats or_op Width.W64 (operand ρ l.lhs) (
+          result m.space.floats (LaneOp.Vector VectorOp.Shr) Width.W64 (operand ρ l.lhs)
+            (operand ρ l.rhs))
+
+-- each lane of the word is 0 or 1
+abbrev pub Small : Width → ℕ → Type 0
+Small v x = (i : ℕ) → i < per v → lane v x i ≤ 1
+
+-- The low u bits of a are 0 just where the word o is, and lanes of at most u bits are 0 or 1 in a
+-- if they are in o.
+pub record Gathers (u : Width) (a o : ℕ) : Type 0 where
+  pub none : truncate (width u) a ≡ 0 → truncate w64 o ≡ 0
+  pub some : truncate w64 o ≡ 0 → truncate (width u) a ≡ 0
+  pub small : (v : Width) → bytes (width v) ≤ bytes (width u) → Small v o → Small v a
+
+-- the lanes of o were folded into the low u bits of a
+abbrev pub FoldedTo : Walk → Operand → Width → Option Operand → Type 0
+FoldedTo w a u Option.none = Unit {0}
+FoldedTo w a u (Option.some o) =
+    Under_scope w a o × Anywhere w (Holding a) λ area ρ m. Gathers u (operand ρ a) (operand ρ o)
+
+-- how many top bits two words have
+abbrev pub top_count : Width → ℕ
+top_count u = 16 / bytes (width u)
+
+-- what the top bits of masks hold where no flag is 1
+abbrev pub NoneIs : Width → Bool → ℕ → Type 0
+NoneIs u true n = n ≡ 0
+NoneIs u false n = n ≡ 2 ^ top_count u - 1
+
+-- lines that leave the word t.tops, which tells the low bits of a: 0 where it holds t.none, and
+-- else 1
+abbrev pub Across : Walk → Walk → Width → Operand → Option Tested → Type 0
+Across w w' u a Option.none = Ran w w' (Holding a) [] no_state
+Across w w' u a (Option.some t) =
+    (t.none < 2 ^ 32)
+    × Ran w w' (Holding a) (t.tops ∷ []) λ ρ m.
+      truncate (width u) (operand ρ a) ≡ cond (eqb (truncate w32 (operand ρ t.tops)) t.none) 0 1
+
+-- the low bits of a, or lines that only ran
+abbrev pub FlagIs : Walk → Walk → Dest → Width → Operand → Option Operand → Type 0
+FlagIs w w' dest u a Option.none = Ran w w' (Holding a) [] no_state
+FlagIs w w' dest u a (Option.some r) = Valued w w' dest (Holding a) (word_of (Zx (width u) a)) r

@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Passing the arguments that are on the stack along.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Is, Placement, When
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, load-stored
+from Rattle.assembler.specs.Lemmas.Running use set_register-own
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, load, mask_with, set_bytes, set_flags, set_register, subtract_with
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Buffers use under
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Framing use
+    Changes, IsFramed, arguments, bottom, changes_again, frame_of, framed_after_writes, heap,
+    no_changes
+from Rattle.o3_tracking.specs.Shared.Wrapper use Forward, ForwardAll, Wrapper
+from Rattle.x64_refinement.specs.Instructions use Alu, Rax, Rbp, Rsp, Sub
+from Rattle.x64_refinement.specs.Internal.Codegen use small
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, MayStop, at_address, at_core, frame_base, go, stack_limit
+from Rattle.x64_refinement.specs.Lemmas.Control.Alignment use masks
+from Rattle.x64_refinement.specs.Lemmas.Invariant use arguments_top, bounds
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-above, run_check_stack
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Locals use same_word_at
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    is_free, read_private, stored_or_same, write_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use reads_at, run_load_known
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleMachine.Thread use Computation
+from RattleTables.Stored use Tables
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+rounds_under : (top used : ℕ)
+    → (top < 2 ^ 47) × (used < 2 ^ 63)
+    → under top used / 16 * 16 ≡ under top (used + under top used % 16)
+rounds_under _ _ limits = omega only limits
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- The first words of the call's are at `start` too.
+  abbrev pub AreForwarded : (count start : ℕ) (bytes : ℕ → ℕ) → Type 0
+  AreForwarded count start bytes =
+      (index : ℕ)
+      → index < count
+      → load 8 (start + 8 * index) bytes
+        ≡ load 8 (frame_base this + 16 + 8 * index) this.start.cpu.bytes
+
+mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} {aim : Aim this}
+    {tree : Computation} {tables : Tables}
+    (has_top : arguments_top this ≡ frame_base this + 16 + 8 * it.stack_words) where
+  run_forward_words : (count from to : ℕ) (s : Core)
+      → ForEach count (Forward it) at from to
+      → count ≤ it.stack_words
+      → (stack_limit this ≤ s.register Rsp) × (s.register Rsp + 8 * it.stack_words ≤ bottom this it)
+      → IsFramed this it tables (frame_of s)
+      → ((t : Core)
+          → (t.register Rsp ≡ s.register Rsp) × (arguments t ≡ arguments s)
+          → IsFramed this it tables (frame_of t)
+          → Changes this it 0 0 s.bytes t.bytes
+          → AreForwarded this count (s.register Rsp) t.bytes
+          → At aim tree (heap this it tables) to t)
+      → At aim tree (heap this it tables) from s
+  run_forward_words zero _ _ s code _ _ framed rest =
+      at_address code
+        (rest s (refl, refl) framed (no_changes this it) λ _ never. absurd (omega only never))
+  run_forward_words (suc index) from to s code inside has_room framed rest =
+      run_forward_words index from _ s code.first (omega only inside) has_room framed
+        λ t same now changes so_far.
+          let limits = inside & has_room & same.0 & now.rbp & has_top & bounds this in
+          let source = frame_base this + 16 + 8 * index in
+          let word = load 8 source this.start.cpu.bytes in
+          let target = s.register Rsp + 8 * index in
+          let u = set_register Rax word t in
+          let is_target =
+            effective-above Rsp (8 * index) u (omega only limits) ∙ ap (◌+ 8 * index) same.0 in
+          let writes = stored_or_same 8 target word t.bytes in
+          let v = set_bytes 8 target word u in
+          run_load_known t word code.rest.first
+            (reads_at this (heap this it tables) t _ source word
+              (effective-above Rbp (16 + 8 * index) t (omega only limits) ∙ omega only limits)
+              (read_private this (heap this it tables) _ 8
+                λ a within. is_free this a (omega only (within, limits)))
+              (same_word_at this source _ t.bytes
+                λ a within. now.keeps_above a (omega only (within, limits))))
+            (go code.rest.rest tt
+              (write_private this (heap this it tables) _ 8
+                λ a within. is_free this a (omega only (within, is_target, limits)))
+              refl
+              (at_core (ap (λ a. set_bytes 8 a word u) (sym is_target)) (
+                rest v same
+                  (framed_after_writes this it now v.bytes target (target + 8) (omega only limits)
+                    writes)
+                  (changes_again this it changes
+                    (record { keeps = λ a above _. omega only (writes a, above, limits) }))
+                  λ other is_below.
+                    by_equality other index
+                      (λ is_it. rw is_it (
+                        omega only (load-stored 8 target word t.bytes,
+                          load-lt 8 source this.start.cpu.bytes)))
+                      λ differs.
+                        same_word_at this _ t.bytes v.bytes
+                          (λ a within. omega only (writes a, within, differs, is_below))
+                        ∙ so_far other (omega only (differs, is_below)))))
+
+  pub run_forward_all : (from to used : ℕ) (s : Core)
+      → ForwardAll it at from to
+      → (s.register Rsp ≡ under (bottom this it) used) × (used ≤ bottom this it)
+      → IsFramed this it tables (frame_of s)
+      → MayStop aim tree (heap this it tables)
+      → ((t : Core)
+          → let end = t.register Rsp + 8 * it.stack_words + used in
+            (stack_limit this ≤ t.register Rsp) × (t.register Rsp % 16 ≡ 0) × (end ≤ bottom this it)
+            → arguments t ≡ arguments s
+            → IsFramed this it tables (frame_of t)
+            → Changes this it 0 0 s.bytes t.bytes
+            → AreForwarded this it.stack_words (t.register Rsp) t.bytes
+            → At aim tree (heap this it tables) to t)
+      → At aim tree (heap this it tables) from s
+  run_forward_all from to used s given lowered framed overflows rest =
+      let code = given.code in
+      let limits = given.fact & lowered & bounds this in
+      let taken = used + 8 * it.stack_words in
+      let aligns : (rsp : ℕ) (flags : _)
+          → rsp ≡ under (bottom this it) taken
+          → At aim tree (heap this it tables) code.middle
+              (set_flags flags (set_register Rsp rsp s)) =
+        λ rsp flags is_rsp.
+          let aligned = mask_with Rsp (2 ^ 64 - 16) (set_flags flags (set_register Rsp rsp s)) in
+          let more = taken + under (bottom this it) taken % 16 in
+          let is_rounded : aligned.register Rsp ≡ rsp / 16 * 16 =
+            masks rsp 4 (omega only is_rsp) omega in
+          let is_lower : aligned.register Rsp ≡ under (bottom this it) more =
+            is_rounded
+            ∙ ap (λ n. n / 16 * 16) is_rsp
+            ∙ rounds_under (bottom this it) taken (omega only limits) in
+          go code.rest.first tt tt refl (
+            run_check_stack at _ {s = aligned} (bottom this it) more code.rest.rest.first
+              (ap (λ all. get_or all 4 0) framed.others, omega only limits, omega only limits,
+                is_lower)
+              (λ _. overflows)
+              λ last has_room.
+                let facts = limits & has_room & is_lower & is_rounded in
+                run_forward_words it.stack_words _ to (set_flags last aligned) code.rest.rest.rest
+                  (omega only) (omega only facts) framed
+                  λ t same now changes forwarded.
+                    rest t (omega only (facts, same.0)) same.1 now changes (rw same.0 forwarded)) in
+      let lowers : (has_words : Bool)
+          → ltb 0 it.stack_words ≡ has_words
+          → When has_words (Is (Alu Sub Rsp (small (8 * it.stack_words)))) at from code.middle
+          → At aim tree (heap this it tables) from s =
+        elim [
+          | true ↦ λ _ takes.
+              let t = subtract_with Rsp (8 * it.stack_words) 0 s in
+              go takes tt tt refl (aligns (t.register Rsp) t.flags (omega only limits))
+          | false ↦ λ has_none nothing.
+              let none : it.stack_words ≡ 0 = grind_qf only has_none in
+              at_address nothing (
+                at_core (ap (set_flags s.flags) (set_register-own Rsp s))
+                  (aligns (s.register Rsp) s.flags (omega only (lowered, none))))
+        ] in
+      lowers _ refl code.first

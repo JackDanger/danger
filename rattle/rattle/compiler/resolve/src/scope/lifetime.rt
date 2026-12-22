@@ -1,0 +1,456 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Written and elided lifetimes.
+
+ghost { from Rattle.resolve.specs.Scopes use Continues, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Steps.Written use IsArrow, IsArrowOf, IsNext };
+ghost { from Rattle.types.specs.Ranges use HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+
+use super::bound::OpenBound;
+use super::written::{Frame, Next, Task, call, done};
+use crate::Error;
+use crate::error::{Outcome, at};
+use crate::headers::check_abi;
+use crate::scope::Scope;
+use crate::terms::{add_bound_lifetimes, add_needed_lifetimes, function_type};
+use base::{SmallVec, Span, checked};
+use syntax::{Generic, Ident, List, LiteralToken, Type};
+use types::proved::Inference;
+use types::{Goal, Head, Level, Lifetime, Scalar, Ty};
+
+/// What an elided lifetime means.
+#[derive(Clone, Copy)]
+pub(crate) enum Elision {
+    Forbidden,
+    /// A new parameter of the item.
+    Declare,
+    Always(Lifetime),
+}
+
+/// The lifetimes that a method takes in place of those that it writes. Each index is as it was written.
+#[derive(Drop)]
+pub(crate) struct Preset {
+    /// In their new order.
+    kept: Vec<u32>,
+    /// What each elided one means.
+    elided: Vec<Lifetime>,
+}
+
+impl Preset {
+    pub(crate) fn new(kept: Vec<u32>, elided: Vec<Lifetime>) -> Self {
+        Preset { kept, elided }
+    }
+
+    /// The method's own lifetimes start at `first`, with those that it names.
+    fn names<'a>(&self, generics: List<'a, Generic<'a>>, first: usize) -> Vec<&'a str> {
+        let mut names = Vec::new();
+        for &index in &self.kept {
+            names.push(match generics.get((index as usize).saturating_sub(first)) {
+                Some(generic) => bare(generic.name()).unwrap_or("_"),
+                None => "_",
+            });
+        }
+        names
+    }
+
+    fn stand_ins(&self, first: usize) -> Vec<Lifetime> {
+        let mut stand_ins = Vec::new();
+        for &lifetime in self.elided.iter().rev() {
+            stand_ins.push(self.renumbered(lifetime, first));
+        }
+        stand_ins
+    }
+
+    fn renumbered(&self, lifetime: Lifetime, first: usize) -> Lifetime {
+        match self
+            .kept
+            .iter()
+            .position(|index| Lifetime::Declared(*index) == lifetime)
+        {
+            Some(position) => Lifetime::Declared(checked::to_u32(first.saturating_add(position))),
+            None => lifetime,
+        }
+    }
+}
+
+/// A `fn(..) -> R` or `Fn(..) -> R` that is partly resolved.
+#[derive(Drop)]
+pub(crate) struct Arrow<'a> {
+    of: ArrowOf<'a>,
+    binder: u32,
+    inputs: List<'a, Type<'a>>,
+    output: Option<Type<'a>>,
+    /// The inputs resolved so far.
+    taken: SmallVec<Ty>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArrowOf<'a> {
+    Function(FnModifiers),
+    /// With the bound's subject.
+    Trait(OpenBound<'a>, Ty),
+}
+
+/// What stands before the parameters of a function pointer's type.
+#[derive(Clone, Copy)]
+pub(crate) struct FnModifiers {
+    is_unsafe: bool,
+    /// Where `"C"` is written.
+    abi: Option<Span>,
+    level: Option<Level>,
+}
+
+impl FnModifiers {
+    pub(super) fn new(
+        is_unsafe: bool,
+        written: Option<LiteralToken<'_>>,
+        level: Option<Level>,
+    ) -> Outcome<Self> {
+        let mut abi = None;
+        if let Some(token) = written {
+            check_abi(token)?;
+            abi = Some(token.span());
+        }
+        Ok(FnModifiers {
+            is_unsafe,
+            abi,
+            level,
+        })
+    }
+}
+
+impl<'a> Scope<'a> {
+    pub(crate) fn set_elision(&mut self, elision: Elision)
+        ensures { Stays self.old self.new }
+    {
+        self.elision = elision;
+        self.binders.forget_mentions();
+    }
+
+    /// Starts to declare elided lifetimes, so that a type gets the same ones each time it is resolved.
+    pub(crate) fn declare_elided_afresh(&mut self)
+        ensures { Stays self.old self.new }
+    {
+        while self.lifetimes.as_slice().last() == Some(&"_") {
+            self.lifetimes.pop();
+        }
+        self.recover(Elision::Declare);
+    }
+
+    /// A result's elided lifetime is that of the parameters, if they have exactly one.
+    pub(crate) fn elision_for_result(&self) -> Elision {
+        match self.binders.only_input(0) {
+            Some(only) => Elision::Always(only),
+            None => Elision::Forbidden,
+        }
+    }
+
+    pub(crate) fn lifetime(&mut self, name: Ident<'a>) -> Outcome<Lifetime>
+        ensures { Stays self.old self.new }
+    {
+        if name.as_str() == "'_" {
+            return self.elided(name.span());
+        }
+        let text = bare(name)?;
+        if let Some(lifetime) = self.binders.mention_bound(text) {
+            return Ok(lifetime);
+        }
+
+        let lifetime = self
+            .find_free(text)
+            .ok_or((name.span(), Error::UnknownLifetime))?;
+        self.binders.mention_free(lifetime);
+        Ok(lifetime)
+    }
+
+    pub(crate) fn lifetime_or_elided(
+        &mut self,
+        name: Option<Ident<'a>>,
+        span: Span,
+    ) -> Outcome<Lifetime>
+        ensures { Stays self.old self.new }
+    {
+        match name {
+            Some(name) => self.lifetime(name),
+            None => self.elided(span),
+        }
+    }
+
+    pub(crate) fn elided(&mut self, span: Span) -> Outcome<Lifetime>
+        ensures { Stays self.old self.new }
+    {
+        if let Some(lifetime) = at(span, self.binders.mention_elided())? {
+            return Ok(lifetime);
+        }
+
+        let lifetime = at(span, self.elided_in_item())?;
+        self.binders.mention_free(lifetime);
+        Ok(lifetime)
+    }
+
+    fn elided_in_item(&mut self) -> Result<Lifetime, Error>
+        ensures { Stays self.old self.new }
+    {
+        match self.elision {
+            Elision::Forbidden => Err(Error::MissingLifetime),
+            Elision::Declare => Ok(self.declare_elided()),
+            Elision::Always(lifetime) => Ok(lifetime),
+        }
+    }
+
+    /// Declares a method's lifetimes ahead of its signature, which then declares none.
+    pub(crate) fn preset_lifetimes(&mut self, generics: List<'a, Generic<'a>>, preset: &Preset)
+        ensures { Stays self.old self.new }
+    {
+        let first = self.lifetimes.len();
+        self.lifetimes
+            .extend_from_slice(&preset.names(generics, first));
+        self.stand_ins = Some(preset.stand_ins(first));
+    }
+
+    pub(crate) fn declare_elided(&mut self) -> Lifetime
+        ensures { Stays self.old self.new }
+    {
+        if let Some(stand_ins) = &mut self.stand_ins
+            && let Some(next) = stand_ins.pop()
+        {
+            return next;
+        }
+        self.add_lifetime("_")
+    }
+
+    pub(crate) fn declare_lifetime(&mut self, name: Ident<'a>) -> Outcome<()>
+        ensures { Stays self.old self.new }
+    {
+        // `preset_lifetimes` has declared it.
+        if self.stand_ins.is_some() {
+            return Ok(());
+        }
+        self.check_unused(name)?;
+        self.add_lifetime(bare(name)?);
+        Ok(())
+    }
+
+    /// With the lifetimes of its `for<..>`.
+    pub(crate) fn open_binder(
+        &mut self,
+        span: Span,
+        names: Option<List<'a, Ident<'a>>>,
+    ) -> Outcome<u32>
+        ensures { Stays self.old self.new }
+    {
+        let binder = at(span, self.binders.open())?;
+        if let Some(names) = names {
+            self.bind_lifetimes(names)?;
+        }
+        Ok(binder)
+    }
+
+    pub(super) fn bind_lifetimes(&mut self, names: List<'a, Ident<'a>>) -> Outcome<()>
+        ensures { Stays self.old self.new }
+    {
+        for index in 0..names.len() {
+            self.bind(names.element(index))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind_each(&mut self, names: &[Ident<'a>]) -> Outcome<()>
+        ensures { Stays self.old self.new }
+    {
+        for index in 0..names.len() {
+            self.bind(names[index])?;
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, name: Ident<'a>) -> Outcome<()>
+        ensures { Stays self.old self.new }
+    {
+        self.check_unused(name)?;
+        self.binders.declare(bare(name)?);
+        Ok(())
+    }
+
+    /// Returns how many lifetimes it binds.
+    pub(crate) fn close_binder(&mut self, binder: u32) -> u32
+        ensures { Stays self.old self.new }
+    {
+        self.binders.close(binder)
+    }
+
+    /// Leaves whatever type an error was in.
+    pub(crate) fn recover(&mut self, elision: Elision)
+        ensures { Stays self.old self.new }
+    {
+        self.binders.clear();
+        self.elision = elision;
+    }
+
+    pub(super) fn start_arrow(
+        &mut self,
+        types: &mut Inference,
+        binder: u32,
+        inputs: List<'a, Type<'a>>,
+        output: Option<Type<'a>>,
+        of: ArrowOf<'a>,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires of { IsArrowOf (items_of self.old) types.old.table of }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        self.start_side(false);
+        let arrow = Arrow {
+            of,
+            binder,
+            inputs,
+            output,
+            taken: SmallVec::new(),
+        };
+        self.next_input(types, arrow)
+    }
+
+    fn next_input(&mut self, types: &mut Inference, arrow: Arrow<'a>) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires arrow { IsArrow (items_of self.old) types.old.table arrow }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        if let Some(input) = arrow.inputs.get(arrow.taken.len()) {
+            return call(Task::Type(input), Frame::Input(Box::new(arrow)));
+        }
+
+        self.start_side(true);
+        let Some(written) = arrow.output else {
+            let unit = types.leaf(Head::Scalar(Scalar::Unit));
+            return self.close_arrow(types, arrow, unit);
+        };
+        call(
+            Task::Type(written),
+            Frame::Output(Box::new(arrow), written.span()),
+        )
+    }
+
+    pub(super) fn after_input(
+        &mut self,
+        types: &mut Inference,
+        mut arrow: Arrow<'a>,
+        input: Ty,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires arrow { IsArrow (items_of self.old) types.old.table arrow }
+        requires has { Has types.old.table input }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        arrow.taken.push(input);
+        self.next_input(types, arrow)
+    }
+
+    pub(super) fn after_output(
+        &mut self,
+        types: &mut Inference,
+        arrow: Arrow<'a>,
+        span: Span,
+        output: Ty,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires arrow { IsArrow (items_of self.old) types.old.table arrow }
+        requires has { Has types.old.table output }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        // A bound's result is a binding, which `check_binder` covers.
+        if matches!(arrow.of, ArrowOf::Function(_))
+            && has_one_only_in_result(types, &self.goals, output, arrow.taken.as_slice())
+        {
+            return Err((span, Error::LifetimeOnlyInResult));
+        }
+        self.close_arrow(types, arrow, output)
+    }
+
+    fn close_arrow(&mut self, types: &mut Inference, arrow: Arrow<'a>, output: Ty) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires arrow { IsArrow (items_of self.old) types.old.table arrow }
+        requires has { Has types.old.table output }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let inputs = arrow.taken.as_slice();
+        match arrow.of {
+            ArrowOf::Function(
+                FnModifiers {
+                    is_unsafe,
+                    abi,
+                    level,
+                },
+            ) => {
+                let binds = self.close_binder(arrow.binder);
+                let head = Head::Function { binds, is_unsafe };
+                let function = function_type(types, output, inputs, head, level);
+                match abi {
+                    Some(span) => done(self.extern_pointer(types, span, function)?),
+                    None => done(types.pointer_to(function)),
+                }
+            }
+            ArrowOf::Trait(bound, subject) => done(self.callable_bound(
+                types, bound, subject, inputs, output,
+            )?),
+        }
+    }
+
+    fn start_side(&mut self, is_in_result: bool)
+        ensures { Stays self.old self.new }
+    {
+        self.binders.start_arrow(is_in_result);
+    }
+
+    fn find_free(&self, name: &str) -> Option<Lifetime> {
+        if name == "static" {
+            return Some(Lifetime::Static);
+        }
+        for index in 0..self.lifetimes.len() {
+            if self.lifetimes.as_slice()[index] == name {
+                return Some(Lifetime::Declared(checked::to_u32(index)));
+            }
+        }
+        None
+    }
+
+    fn check_unused(&self, name: Ident<'a>) -> Outcome<()> {
+        let text = bare(name)?;
+        if text == "_" || self.binders.has(text) || self.find_free(text).is_some() {
+            return Err((name.span(), Error::DuplicateName));
+        }
+        Ok(())
+    }
+}
+
+/// A function's `Output` is one type, so its parameters have to decide each bound lifetime there. This
+/// reads the resolved types, since an alias may drop a lifetime that is written.
+fn has_one_only_in_result(types: &Inference, goals: &[Goal], output: Ty, inputs: &[Ty]) -> bool
+    requires inputs { HasAll types.now.table inputs.now }
+    requires has { Has types.now.table output }
+{
+    let (mut needed, mut decided) = (SmallVec::new(), SmallVec::new());
+    add_needed_lifetimes(types, goals, output, &mut needed);
+    for &input in inputs {
+        add_bound_lifetimes(types, input, 0, false, &mut decided);
+    }
+
+    for lifetime in needed.as_slice() {
+        if !decided.as_slice().contains(lifetime) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bare(name: Ident<'_>) -> Outcome<&str> {
+    name.as_str()
+        .strip_prefix("'")
+        .ok_or((name.span(), Error::Internal))
+}

@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The image of a struct, enum or array, from its fields' images.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.o3_rules.specs.Lemmas.Images.Nans use AreLaidOut, parts_are_laid_out, reads_low
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use encoded_as_image, image_of_encoded
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.x64_refinement.specs.Convention use type_size, word_bytes
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at, tag_bytes, tag_for
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use fields_do_not_overlap
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use
+    HasDigits, digit_is_byte, digits_of_load, word_bytes-shift
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use
+    composite_of_aggregate, from_values-to_values, values_in, variant_in
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use IsWellTyped
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use size_of_layout, the_value, with_number
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, in_range, overlap, overwrite
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Shapes use Field, encode_fields, field_range
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Byte, Value, Values, aggregate, byte, from_values, next_value, no_provenance, no_values,
+    to_values, uninit
+from native.List use get_elem?, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) (ty : Concrete) (variant count : ℕ)
+    (images : (index : ℕ) → Bytes) where
+  -- Where the byte at this offset comes from.
+  pub data IsPartOf (offset : ℕ) (it : Byte) : Type 0 where
+    is_padding : it ≡ uninit → IsPartOf offset it
+    in_field : (index start i : ℕ) (own : Concrete)
+        → index < count
+        → field_at declarations ty variant index ≡ some (start, own)
+        → (i < type_size declarations own) × (offset ≡ start + i)
+        → it ≡ images index i
+        → IsPartOf offset it
+    in_tag : (number i : ℕ)
+        → tag_for declarations ty variant ≡ some number
+        → (i < (tag_bytes declarations ty).size) × (offset ≡ (tag_bytes declarations ty).start + i)
+        → it ≡ byte (word_bytes number i) no_provenance
+        → IsPartOf offset it
+
+abbrev overlaid : List Field → (images : ℕ → Bytes) → Bytes
+overlaid [] _ = λ _. uninit
+overlaid (field ∷ fields) images =
+    overwrite (field_range field) (images 0) (overlaid fields λ index. images (suc index))
+
+overlaid_at : (fields : List Field) (images : ℕ → Bytes) (offset : ℕ)
+    → (overlaid fields images offset ≡ uninit)
+      ⊎ ((index : ℕ) × (field : Field) × (get_elem? fields index ≡ some field)
+          × (in_range (field_range field) offset ≡ true)
+          × (overlaid fields images offset ≡ images index (offset - field.offset)))
+overlaid_at [] _ _ = inl refl
+overlaid_at (field ∷ fields) images offset =
+    by_test (in_range (field_range field) offset)
+      (λ inside. inr (0, field, refl, inside, rw inside refl))
+      λ outside. rw outside (elim (overlaid_at fields (λ index. images (suc index)) offset) [
+        | inl padding ↦ inl padding
+        | inr (index, field, found, inside, same) ↦ inr (suc index, field, found, inside, same)
+      ])
+
+abbrev AreApart : List Field → Type 0
+AreApart fields =
+    (a b : ℕ) (first second : Field)
+    → a < b
+    → get_elem? fields a ≡ some first
+    → get_elem? fields b ≡ some second
+    → overlap (field_range first) (field_range second) ≡ false
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  abbrev AreImages : Values → (images : ℕ → Bytes) → Type 0
+  AreImages values images =
+      (index : ℕ) (value : Value)
+      → get_elem? (from_values values) index ≡ some value
+      → IsImage declarations value (images index)
+
+  -- Each field's NaNs, where the field lies.
+  abbrev mixed :
+      List Field → (values : Values) (images : ℕ → Bytes) → AreImages values images → ℕ → ℕ
+  mixed (field ∷ fields) (next_value value values) images each offset =
+      cond (in_range (field_range field) offset)
+        (word_bytes (each 0 value refl).nans (offset - field.offset))
+        (mixed fields values (λ index. images (suc index)) (λ index. each (suc index)) offset)
+  mixed _ _ _ _ _ = 0
+
+  mixed_is_small :
+      (fields : List Field) (values : Values) (images : ℕ → Bytes) (each : AreImages values images)
+      (offset : ℕ)
+      → mixed fields values images each offset < 256
+  mixed_is_small (field ∷ fields) (next_value value values) images each offset =
+      by_test (in_range (field_range field) offset) (λ inside. rw inside (omega only))
+        λ outside. rw outside (
+          mixed_is_small fields values (λ index. images (suc index)) (λ index. each (suc index))
+            offset)
+  mixed_is_small [] _ _ _ _ = omega only
+  mixed_is_small (_ ∷ _) no_values _ _ _ = omega only
+
+  encodes_overlaid :
+      (size nans : ℕ) (fields : List Field) (values : Values) (images : ℕ → Bytes)
+      (each : AreImages values images)
+      → AreLaidOut declarations is_for_x86 size fields
+      → AreApart fields
+      → is_some (encode_fields 0 fields values) ≡ true
+      → ((index : ℕ) (field : Field) (i : ℕ)
+          → get_elem? fields index ≡ some field
+          → i < field.layout.size
+          → word_bytes nans (field.offset + i) ≡ mixed fields values images each (field.offset + i))
+      → (encode_fields nans fields values ≡ some (overlaid fields images))
+        × (length fields ≡ length (from_values values))
+  encodes_overlaid _ _ [] no_values _ _ _ _ _ _ = (refl, refl)
+  encodes_overlaid _ _ [] (next_value _ _) _ _ _ _ never _ = absurd (cc only never)
+  encodes_overlaid _ _ (_ ∷ _) no_values _ _ _ _ never _ = absurd (cc only never)
+  encodes_overlaid size nans (field ∷ fields) (next_value value values) images each laid_out apart
+        is_typed has_digits =
+      let (own, has_own, _) = laid_out 0 field refl in
+      let (_, encoded) =
+        the_value (encode_fields 0 (field ∷ fields) (next_value value values)) is_typed in
+      let (_, has_first, more) =
+        bind_found (field.layout.encode (0 / 256 ^ field.offset) value) _ encoded in
+      let (_, has_rest, _) = bind_found (encode_fields 0 fields values) _ more in
+      let it = each 0 value refl in
+      let first =
+        (reads_low declarations is_for_x86 value own field.layout it.nans
+            (nans / 256 ^ field.offset) has_own
+            λ i inside.
+              let is_in : in_range (field_range field) (field.offset + i) ≡ true =
+                grind_qf only inside in
+              let back : field.offset + i - field.offset ≡ i = omega only in
+              sym (
+                word_bytes-shift nans field.offset i
+                ∙ has_digits 0 field i refl inside
+                ∙ rw (is_in, back) refl)).keeps
+          (images 0)
+          (encoded_as_image declarations own field.layout has_own value _ (images 0) it
+            (ap is_some has_first)).0 in
+      let (rest, count) =
+        encodes_overlaid size nans fields values (λ index. images (suc index))
+          (λ index. each (suc index)) (λ index. laid_out (suc index))
+          (λ a b x y is_before. apart (suc a) (suc b) x y (omega only is_before))
+          (ap is_some has_rest)
+          λ index other i found inside.
+            let clear = apart 0 (suc index) field other (omega only) refl found in
+            let is_out : in_range (field_range field) (other.offset + i) ≡ false =
+              grind_qf only (clear, inside) in
+            has_digits (suc index) other i found inside ∙ rw is_out refl in
+      (rw (first, rest) refl, ap suc count)
+
+pub image_of_fields :
+    (declarations : Declarations) (ty : Concrete) (variant : ℕ) (fields : List Value)
+    (images : (index : ℕ) → Bytes)
+    → declarations.target ≡ x86_64
+    → IsWellTyped declarations (aggregate ty variant (to_values fields))
+    → ((index : ℕ) (value : Value)
+        → get_elem? fields index ≡ some value
+        → IsImage declarations value (images index))
+    → (whole : Bytes) × IsImage declarations (aggregate ty variant (to_values fields)) whole
+      × ((offset : ℕ)
+          → IsPartOf declarations ty variant (length fields) images offset (whole offset))
+image_of_fields declarations ty variant fields images is_for_x86 is_typed each =
+    let value = aggregate ty variant (to_values fields) in
+    let (bytes, found) =
+      the_value (bind (layout_of declarations ty) λ layout. layout.encode 0 value) is_typed in
+    let (layout, has_layout, encodes) = bind_found (layout_of declarations ty) _ found in
+    let (parts, untagged, encodes_all) =
+      (composite_of_aggregate declarations is_for_x86 ty layout 0 ty variant (to_values fields)
+          bytes has_layout encodes).encoded
+        0 value bytes encodes in
+    let is_variant : parts.variant ≡ variant = ap variant_in parts.is_value in
+    let are_values : from_values parts.values ≡ fields =
+      ap (λ it. from_values (values_in it)) parts.is_value ∙ from_values-to_values fields in
+    let are_images : AreImages declarations is_for_x86 parts.values images = λ index own is_own.
+      each index own (sym (ap (λ list. get_elem? list index) are_values) ∙ is_own) in
+    let laid_out = parts_are_laid_out declarations is_for_x86 parts has_layout in
+    let wanted = mixed declarations is_for_x86 parts.fields parts.values images are_images in
+    let nans = load layout.size 0 wanted in
+    let has_digits : HasDigits layout.size nans wanted =
+      digits_of_load layout.size wanted λ i _.
+        mixed_is_small declarations is_for_x86 parts.fields parts.values images are_images i in
+    let (plain, count) =
+      encodes_overlaid declarations is_for_x86 layout.size nans parts.fields parts.values images
+        are_images laid_out
+        (λ a b first second is_before has_first has_second.
+          let (x, at_first, first_layout) = parts.has_field a first has_first in
+          let (y, at_second, second_layout) = parts.has_field b second has_second in
+          rw (← size_of_layout declarations x first.layout first_layout,
+              ← size_of_layout declarations y second.layout second_layout)
+            (fields_do_not_overlap declarations is_for_x86 ty parts.variant a b (first.offset, x)
+              (second.offset, y) is_before at_first at_second))
+        (ap is_some encodes_all)
+        λ index field i has_field inside.
+          has_digits (field.offset + i) (omega only (inside, (laid_out index field has_field).2)) in
+    let tag = tag_bytes declarations ty in
+    let in_fields : (offset : ℕ)
+        → IsPartOf declarations ty variant (length fields) images offset
+            (overlaid parts.fields images offset) =
+      λ offset. elim (overlaid_at parts.fields images offset) [
+        | inl padding ↦ is_padding padding
+        | inr (index, field, has_field, inside, same) ↦
+            let (own, is_at, has_own) = parts.has_field index field has_field in
+            in_field index field.offset (offset - field.offset) own
+              (omega only
+                (index_in_bounds parts.fields index field has_field, count, ap length are_values))
+              (subst (λ it. field_at declarations ty it index ≡ some (field.offset, own)) is_variant
+                is_at)
+              (grind_qf only (inside, size_of_layout declarations own field.layout has_own)) same
+      ] in
+    let tagged : (number : Option ℕ) (offset : ℕ)
+        → tag_for declarations ty variant ≡ number
+        → IsPartOf declarations ty variant (length fields) images offset
+            (with_number tag (overlaid parts.fields images) number offset) =
+      elim [
+        | none ↦ λ offset _. in_fields offset
+        | some number ↦ λ offset has_tag.
+            by_test (in_range tag offset)
+              (λ inside.
+                in_tag number (offset - tag.start) has_tag (grind_qf only inside)
+                  (rw inside (digit_is_byte number no_provenance (offset - tag.start))))
+              λ outside. rw outside (in_fields offset)
+      ] in
+    (with_number tag (overlaid parts.fields images) (tag_for declarations ty parts.variant),
+      (image_of_encoded declarations ty layout has_layout value nans _
+        (parts.encodes nans _ plain)).0,
+      λ offset. tagged _ offset (ap (tag_for declarations ty) (sym is_variant)))

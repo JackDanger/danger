@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Locals, operands, places and callees, in a function whose generic arguments are known.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Expressions use read_callee
+from RattleIeee.Bits use nan_bits
+from RattleIntegers.Integer use modulo
+from RattleLanguage.Options use any, bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Local, Operand, Place, Ty, constant, copy, deref, element_of, field_of,
+    from_table, function, further, indirect, known, method, table_part, unaligned
+from RattleLanguage.Types use Concrete, lookup, scalar
+from RattleLanguage.Value use Callee, from_bits
+from RattleMini.Frames use Plan
+from RattleMini.Item use Item, Places, descriptor_item, function_item, table_item
+from RattleMini.Numbers use Number, literal
+from RattleMini.Objects use
+    Object, advance, as_integer, element, field, get, move, object, plus, set
+from RattleMini.Words use Command, Word, address_of, below, binary, load, number, skip, subtract
+from native.Bool use eqb
+from std.Bool use Bool, false, not
+from std.List use List, []
+from std.Option use Option, none, some
+
+abbrev pub is_local : Local → Operand → Bool
+is_local it (copy other) = eqb other it
+is_local _ _ = false
+
+-- For a value that is written in several steps, which may not change what they read.
+unfoldable pub unless_among : {A : Type 0} → Local → List Operand → Option A → Option A
+unless_among it operands result = bind (only_if (not (any (is_local it) operands)) tt) λ _. result
+
+-- A NaN with no bits is no number.
+abbrev pub constant_number : Concrete → (bits : ℕ) → Option Number
+constant_number (scalar (Ty.int ty)) bits = some (literal (modulo (from_bits ty bits) (2 ^ 128)))
+constant_number (scalar (Ty.maybe_nan format)) bits =
+    only_if (not (nan_bits format bits)) (literal bits)
+constant_number ty bits = bind (as_integer ty) λ _. some (literal bits)
+
+-- How scalar operands are found.
+pub record Reader : Type 0 where
+  pub type : Operand → Option Concrete
+  pub number : Operand → Option Number
+
+abbrev pub word_at : (table : Word) (offset : ℕ) → Word
+word_at table offset = load Bits64 (plus table offset)
+
+abbrev pub code_behind : (pointer : Word) → Word
+code_behind pointer = load Bits64 (binary subtract pointer (number 8))
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  unfoldable pub local : Local → Option Object
+  local index = bind (plan.home index) λ it. some (object (below it.depth) it.type)
+
+  unfoldable pub source : Operand → Option Object
+  source (copy index) = local index
+  source _ = none
+
+  unfoldable pub type_of : Operand → Option Concrete
+  type_of (copy index) = bind (local index) λ it. some it.type
+  type_of (constant ty _) = concrete context ty
+
+  unfoldable pub read : Operand → Option Number
+  read (copy index) = local index >>= get
+  read (constant ty bits) = bind (concrete context ty) λ own. constant_number own bits
+
+  abbrev pub reader : Reader
+  reader = record { type = type_of; number = read }
+
+  unfoldable pub read_word : Operand → Option Word
+  read_word it = bind (read it) λ found. some found.low
+
+  -- A constant that is no number has no bytes to write.
+  unfoldable pub write : Operand → Object → Option Command
+  write (copy index) to = local index >>= move context.declarations to
+  write (constant ty bits) to = elim (as_integer to.type) [
+    | some _ ↦ read (constant ty bits) >>= set to
+    | none ↦ some skip
+  ]
+
+  unfoldable pub place : Place → Option Object
+  place (deref pointer ty) =
+      bind (read_word pointer)
+        λ address. bind (concrete context ty) λ own. some (object address own)
+  place (field_of whole variant index) =
+      bind (place whole) λ it. field context.declarations it variant index
+  place (element_of whole index) =
+      bind (place whole) λ it. read_word index >>= element context.declarations it
+  place (further first count) =
+      bind (place first) λ it. read_word count >>= advance context.declarations it
+  place (unaligned inner) = place inner
+
+  unfoldable pub item_address : Item → Option Word
+  item_address item = bind (places item) λ _. some (address_of item)
+
+  unfoldable pub table : GenericArg → Option Word
+  table (known index) = bind (lookup context.environment index) λ it. item_address (table_item it)
+  table (from_table pointer) = read_word pointer
+  table (table_part pointer index) =
+      bind (read_word pointer) λ whole. some (word_at whole (16 * index + 8))
+
+  abbrev pub known_callee : FunctionRef → Option Callee
+  known_callee = read_callee context λ _. none
+
+  abbrev pub pointer_to : Callee → Option Word
+  pointer_to callee = bind (item_address (descriptor_item callee)) λ it. some (plus it 8)
+
+  unfoldable pub callee_pointer : FunctionRef → Option Word
+  callee_pointer (function id arguments) = known_callee (function id arguments) >>= pointer_to
+  callee_pointer (method (known witness) trait index more) =
+      known_callee (method (known witness) trait index more) >>= pointer_to
+  callee_pointer (method witness _ index []) =
+      bind (table witness) λ it. some (word_at it (16 * index))
+  callee_pointer (indirect pointer) = read_word pointer
+  callee_pointer _ = none
+
+  unfoldable pub callee_code : FunctionRef → Option Word
+  callee_code (function id arguments) =
+      bind (known_callee (function id arguments)) λ it. item_address (function_item it)
+  callee_code (method (known witness) trait index more) =
+      bind (known_callee (method (known witness) trait index more))
+        λ it. item_address (function_item it)
+  callee_code name = bind (callee_pointer name) λ it. some (code_behind it)

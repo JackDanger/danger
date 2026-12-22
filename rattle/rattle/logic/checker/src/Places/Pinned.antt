@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Paths into a pinned struct or enum, from a pinned variable or from a `&pin mut` in a local.
+--
+-- One goes on as usual from an ordinary field, and ends at a `pin` field.
+mod Pinned {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleChecker.Places {𝓁} use
+    Access, Spot, binding_of, changed_along, has_field, indices_in, is_alive, is_an_index, is_bound,
+    is_memory, is_named, is_present, is_writable, loans_past, marking, may_access, may_enter_field,
+    may_follow, may_park, root_spot, spot_past
+from RattleChecker.Steps {𝓁} use
+    Binding, Case, Field, Projection, State, Where, behind_mut, in_field, index_of_field, of_struct,
+    variant_of_field
+from RattleChecker.Tables {𝓁} use
+    Kind, Region, Scheme, Tables, TypeInfo, entered_region, has_places, info, is_a_pin_mut,
+    is_pinned, is_pinned_as, is_projected, is_within, pin_fields, referent_kind, same_kind,
+    shows_pins
+from RattleChecker.Tests use Passes, Test, always, equal, for_every, is, isn't, nth, ◌&◌
+from RattleDescriptions.DataType {𝓁} use is_pin_in
+use RattleLanguage.Syntax as Mir
+from RattleTyping.Holders.Pinned {𝓁} use dropped_in_place
+from RattleTyping.Loans {𝓁} use
+    Loans, a_guard, a_reader, behind, below, has, in_variant, left, marks, right
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+abbrev pub has_room_again : (is_pin : Bool) → Loans → Test
+has_room_again true L = is_present L & is (has a_guard (marks L))
+has_room_again false L = is_writable L
+
+abbrev pub have_room_again : List Scheme → (is_pin : ℕ → Bool) → Loans → Test
+have_room_again [] _ _ = always
+have_room_again (_ ∷ rest) is_pin L =
+    is_present L
+    & has_room_again (is_pin 0) (below left L)
+    & have_room_again rest (λ i. is_pin (suc i)) (below right L)
+
+abbrev pub is_emptied : TypeInfo → (variant : ℕ) → Loans → Test
+is_emptied it k L =
+    (is_present L & isn't (has a_reader (marks L)))
+    & have_room_again (nth [] it.variants k) (is_pin_in (pin_fields it.pinning) k) (in_variant k L)
+
+-- A step that names no variant is for a type that has just one.
+abbrev pub is_only_choice : TypeInfo → (variant : Option ℕ) → Test
+is_only_choice it none = equal (length it.variants) 1
+is_only_choice _ (some _) = always
+
+abbrev pub is_or_pins : Tables → (plain it : Kind) → Test
+is_or_pins P plain it = cond (is_pinned P it.type) (is_pinned_as P plain it) (same_kind it plain)
+
+abbrev pub marking_dropped : Access
+marking_dropped = marking (λ _. always) λ _. dropped_in_place
+
+mod _ (P : Tables) (s : State) (access : Access) where
+  abbrev pub may_go_behind :
+      (entered : Region) (named : ℕ) (later : List Projection) → Spot → Loans → Test
+  may_go_behind entered named later t L =
+      (isn't (is_memory t.location) & is (is_projected P false t.kind.type))
+      & (is_named P (referent_kind P t.kind).type named
+          & is_within P entered (nth [] t.kind.regions 0))
+      & is_present L
+      & may_park L (changed_along later access.change (below behind L))
+
+  abbrev pub may_go_inside : Field → Spot → Loans → Test
+  may_go_inside f t L =
+      (is (is_memory t.location) & is (shows_pins (info P t.kind.type).pinning))
+      & has_field P f t.kind.type
+      & is_present L
+      & may_enter_field P access.purpose f t.kind.type L
+
+  abbrev pub is_a_pin_field : Field → Spot → Bool
+  is_a_pin_field f t =
+      is_pin_in (pin_fields (info P t.kind.type).pinning) (variant_of_field f) (index_of_field f)
+
+  abbrev pub may_leave_pin : (entered : Region) → List Projection → Spot → Loans → Test
+  may_leave_pin entered (behind_mut named ∷ path) t L =
+      may_go_behind entered named path t L
+      & may_leave_pin entered path (spot_past P (behind_mut named) t) (below behind L)
+  may_leave_pin entered (in_field f ∷ path) t L =
+      let p = in_field f in
+      may_go_inside f t L
+      & (isn't (is_a_pin_field f t) & is (leb (length path) P.longest_path))
+      & may_follow P s entered access path (spot_past P p t) (loans_past p L)
+  may_leave_pin _ _ _ _ = is false
+
+  abbrev pub may_stay_pinned :
+      (needs_a_field : Bool) (entered : Region) → List Projection → Spot → Loans → Test
+  may_stay_pinned needs_a_field _ [] t L =
+      (isn't needs_a_field & is (is_memory t.location)) & access.allows L
+  may_stay_pinned needs_a_field entered (behind_mut named ∷ path) t L =
+      may_go_behind entered named path t L
+      & may_stay_pinned needs_a_field entered path (spot_past P (behind_mut named) t)
+          (below behind L)
+  may_stay_pinned _ _ [ in_field f ] t L =
+      may_go_inside f t L & is (is_a_pin_field f t) & access.allows (loans_past (in_field f) L)
+  may_stay_pinned _ _ _ _ _ = is false
+
+  abbrev pub is_a_pinned_root : (stored : Option ℕ) → Binding → Test
+  is_a_pinned_root none b =
+      isn't b.is_in_memory
+      & is (info P b.kind.type).has_mir
+      & is (is_a_pin_mut (info P b.kind.type).pinning)
+  is_a_pinned_root (some type) b =
+      is b.is_in_memory & isn't (has_places P true b.kind.type) & is_named P b.kind.type type
+
+  abbrev pub from_pinned_root : (Region → List Projection → Spot → Loans → Test) → Where → Test
+  from_pinned_root test w =
+      let b = binding_of s.variables w.variable in
+      let entered = entered_region P b.kind in
+      (is (is_bound s.variables w.variable) & is_a_pinned_root w.stored b & is_alive P s entered)
+      & for_every (is_an_index P s) (indices_in w.path)
+      & for_every (λ (c : Case). test entered w.path (root_spot P s w) c.loans) b.cases
+
+  abbrev pub goes_through_pin : Where → Bool
+  goes_through_pin w =
+      let b = binding_of s.variables w.variable in
+      elim w.path [ [] ↦ false | _ ∷ _ ↦ is_projected P b.is_in_memory b.kind.type ]
+
+  abbrev pub may_visit_pinned : (needs_a_field : Bool) → Where → Test
+  may_visit_pinned needs_a_field = from_pinned_root (may_stay_pinned needs_a_field)
+
+  -- The place itself isn't pinned.
+  abbrev pub may_visit : Where → Test
+  may_visit w =
+      cond (goes_through_pin w) (from_pinned_root may_leave_pin w) (may_access P s access w)
+
+  pub pinned_or_not : (w : Where)
+      → Passes (may_visit w)
+      → Passes (from_pinned_root may_leave_pin w) ⊎ Passes (may_access P s access w)
+  pinned_or_not w =
+      elim (goes_through_pin w)
+        as (λ b.
+          Passes (cond b (from_pinned_root may_leave_pin w) (may_access P s access w))
+          → Passes (from_pinned_root may_leave_pin w) ⊎ Passes (may_access P s access w)) [
+            | true ↦ λ h. inl h
+            | false ↦ λ h. inr h
+          ]

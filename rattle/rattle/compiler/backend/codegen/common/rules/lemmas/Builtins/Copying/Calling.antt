@@ -1,0 +1,373 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of a routine on bytes. Mid may be behind MIR here, so this says nothing of `Agrees`.
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Placement
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Running use From, Goal
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core
+from Rattle.o3_interface.specs.Boundary use return_address
+from Rattle.o3_interface.specs.Lowered use IsFrom, MirState, Points, held_at, may_read
+from Rattle.o3_interface.specs.Names use is_trap, to_symbol
+from Rattle.o3_rules.specs.Lemmas.Runtime.Routines use
+    IsAnswered, IsEntered, IsRuntime, IsSentTo, by_routine, is_answered_exactly, is_sent_exactly,
+    world
+from Rattle.o3_rules.specs.Lemmas.Runtime.Stubs use
+    read_is_granted, writable_is_readable, write_is_granted
+from Rattle.o3_tracking.specs.Activation use Activation, Ends, Goes, IsLaidOut, setting
+from Rattle.o3_tracking.specs.Builtins.Copying use HasCopied, HasWritten, MayCopy, after
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use AreWords, Bytes, Junk, call
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use
+    CompareRoutine, CopyRoutine, FillRoutine, RemainderRoutine
+from Rattle.x64_refinement.specs.Lemmas.Activation use runner_of
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Bulk.Comparing use
+    Decide, decide_moves, order_word, run_compare_routine
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Remainder use is_narrow, run_remainder_routine
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept
+from Rattle.x64_refinement.specs.Lemmas.Routines use
+    CanLoad, IsCalled, Returns, run_copy_routine, run_fill_routine
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatRemainder use left_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern
+from RattleFunction.Agreement use IsWellFormed, has_byte
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Proofs.Frame use Slots
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Layout use both_true
+from RattleLanguage.Target use x86_64
+from RattleLemmas.Memory use can_read, can_write
+from RattleMemory.Memory use Block
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub readable_is_low : (this : Activation) (now : MirState) {any_bytes : Bytes} (address : ℕ)
+    → IsWellFormed (setting this) now.memory any_bytes
+    → may_read this.scene now address ≡ true
+    → IsUserAddress (address + 1)
+readable_is_low this now address valid can = omega only (
+    valid.is_mapped address (
+      by_test (any (λ (it : Block). has_byte address it && not it.writable) now.memory)
+        (λ is_constant.
+          let (id, it, is_at, has_it) = any_found _ now.memory is_constant in
+          grind_qf only
+            (any_at (has_byte address) now.memory id it is_at (both_true x86_64 _ _ has_it).0))
+        λ is_not. grind_qf only (is_not, can)))
+
+mod _ (this : Activation) (points : Points this.mid) (mir : Bool) (now : MirState) (bytes : Bytes)
+    (slots : Slots) (number : ℕ) (words : List ℕ) (next : List ℕ → Junk → this.mid.S) where
+  can_return : (takes : List Register) (given : List ℕ) (s : Core)
+      → IsEntered this points mir now bytes slots number words next takes given s
+      → AllPass (may_read this.scene now) (range (s.register Rsp) 8)
+  can_return _ _ s entered =
+      let rsp = s.register Rsp in
+      let is_own : (it : ℕ) → rsp ≤ it → it < rsp + 8 → may_read this.scene now it ≡ true =
+        λ it low high.
+          let hidden =
+            entered.is_called.is_free it (omega only (low, entered.is_called.has_room)) high in
+          grind_qf only hidden in
+      record {
+        each = is_own;
+        is_low = omega only (
+            readable_is_low this now (rsp + 7) entered.well_formed
+              (is_own (rsp + 7) (omega only) (omega only)));
+      }
+
+  mod _ (routine : Runtime) (Code : Fragment)
+      (found : HasFragment this.scene.linked
+        (this.scene.linked.address (Symbol.Runtime routine))
+        Code)
+      (target second size : ℕ) (byte : ℕ → ℕ) where
+    abbrev inside : Placement
+    inside = record {
+      image = this.scene.linked;
+      base = this.scene.linked.address (Symbol.Runtime routine);
+      offset = found.offset;
+      has_label = found.has_label;
+    }
+
+    by_writing :
+        is_trap (to_symbol (Symbol.Runtime routine)) ≡ false
+        → IsSentTo
+            (this.scene.names.callee number)
+            routine words
+            [ Rdi, Rsi, Rdx ]
+            [ target, second, size ]
+        → IsLaidOut this slots now
+        → ((it : ℕ)
+            → target ≤ it
+            → it < target + size
+            → can_write (held_at this.frame now it) ≡ true)
+        → ((goal : Goal (runner_of this.scene.host)) (s : Core)
+            → let w = world this points mir now bytes slots number words next now.tables in
+              IsEntered this points mir now bytes slots number words next
+                [ Rdi, Rsi, Rdx ]
+                [ target, second, size ]
+                s
+              → IsCalled inside goal w s target size (return_address s)
+              → Returns inside goal w s target size (return_address s) byte
+              → From goal w inside.base s)
+        → ((steps : ℕ) (results : List ℕ) (new : Bytes)
+            → AreWords results × IsAnswered (this.scene.names.callee number) results [] []
+            → HasWritten this target size byte bytes new
+            → Goes this points mir true (after now steps) (IsFrom (next results) new))
+        → Ends this points mir now bytes (call number words next)
+    by_writing returns is_sent laid_out may runs rest =
+        by_routine this points mir now bytes slots number words next routine [ Rdi, Rsi, Rdx ] []
+          [ target, second, size ]
+          (λ later results new.
+            (results ≡ [])
+            × ((steps : ℕ) × (later ≡ after now steps))
+            × HasWritten this target size byte bytes new)
+          returns is_sent laid_out
+          (λ goal s entered finish.
+            let given = entered.has_words in
+            let rsp = s.register Rsp in
+            let room = entered.is_called.has_room in
+            let writes = λ (it : ℕ) (low : target ≤ it) (high : it < target + size).
+              write_is_granted this now it (may it low high) in
+            let is_clear : (size ≡ 0) ⊎ (target + size ≤ rsp) ⊎ (rsp + 8 ≤ target) =
+              by_test (eqb size 0 || leb (target + size) rsp || leb (rsp + 8) target)
+                (λ clear. grind_qf only clear)
+                λ meets.
+                  let shared = max target rsp in
+                  let on_stack : in_range (setting this).stack shared ≡ true =
+                    grind_qf only (meets, room) in
+                  absurd (
+                    grind_qf only (meets,
+                      entered.is_below shared on_stack
+                        (writes shared (omega only) (grind_qf only meets)).0)) in
+            runs goal s entered
+              (record {
+                has_target = (ap (λ it. get_or it 0 0) given, ap (λ it. get_or it 2 0) given);
+                can_write = λ it low high. (writes it low high).1;
+                is_low = λ has_bytes. omega only (has_bytes,
+                    readable_is_low this now (target + size - 1) entered.well_formed (
+                      writable_is_readable this now _
+                        (writes _ (omega only has_bytes) (omega only has_bytes)).1));
+                returns = entered.is_called.goes_back;
+                can_return = can_return _ _ s entered;
+                is_clear = is_clear;
+              })
+              λ t keeps only each.
+                finish now.tables t (ap (λ (k : Kept). k.rsp) keeps,
+                    ap (λ (k : Kept). take 1 k.others ++ (k.rbp ∷ drop 1 k.others)) keeps)
+                  (λ it _ spilled. only.keeps it (
+                    by_test (in_range (range target size) it)
+                      (λ within.
+                        let shown = (writes it (grind_qf only within) (grind_qf only within)).0 in
+                        absurd (grind_qf only (shown, spilled)))
+                      λ outside. grind_qf only outside))
+                  λ steps still _. (refl, (steps, refl),
+                    record {
+                      each = each;
+                      keeps = λ it shown outside. only.keeps it outside ∙ entered.shows it shown;
+                      are_bytes = still.has_bytes;
+                    }))
+          λ _ results _ new small answered (has_none, (steps, is_later), written).
+            rw is_later (rest steps results new (small, rw has_none at answered) written)
+
+  pub by_copying_in : (target source size : ℕ)
+      → IsSentTo
+          (this.scene.names.callee number)
+          Runtime.Copy words
+          [ Rdi, Rsi, Rdx ]
+          [ target, source, size ]
+      → IsLaidOut this slots now
+      → MayCopy this now target source size
+      → ((steps : ℕ) (results : List ℕ) (new : Bytes)
+          → AreWords results × IsAnswered (this.scene.names.callee number) results [] []
+          → HasCopied this target source size bytes new
+          → Goes this points mir true (after now steps) (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_copying_in target source size is_sent laid_out may =
+      let found = this.scene.host.has_copy_routine in
+      let reads = λ (it : ℕ) (low : source ≤ it) (high : it < source + size).
+        read_is_granted this now it (may.can_read it low high) in
+      by_writing Runtime.Copy CopyRoutine found target source size (λ i. bytes (source + i)) refl
+        is_sent laid_out may.can_write
+        λ goal s entered called returns.
+          run_copy_routine (inside Runtime.Copy CopyRoutine found target source size λ _. 0) goal _
+            s target size _ source _ found.to found.meets called
+            (ap (λ it. get_or it 1 0) entered.has_words) (λ it low high. (reads it low high).1)
+            (λ has_bytes. omega only (has_bytes,
+              readable_is_low this now (source + size - 1) entered.well_formed
+                (reads _ (omega only has_bytes) (omega only has_bytes)).1))
+            λ t keeps only each. returns t keeps only λ i within. omega only (each i within,
+              entered.well_formed.has_bytes (source + i),
+              entered.shows (source + i) (reads _ (omega only) (omega only within)).0)
+
+  pub by_filling_in : (target byte size : ℕ)
+      → IsSentTo
+          (this.scene.names.callee number)
+          Runtime.Fill words
+          [ Rdi, Rsi, Rdx ]
+          [ target, byte, size ]
+      → byte < 256
+      → IsLaidOut this slots now
+      → ((it : ℕ) → target ≤ it → it < target + size → can_write (held_at this.frame now it) ≡ true)
+      → ((steps : ℕ) (results : List ℕ) (new : Bytes)
+          → AreWords results × IsAnswered (this.scene.names.callee number) results [] []
+          → HasWritten this target size (λ _. byte) bytes new
+          → Goes this points mir true (after now steps) (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_filling_in target byte size is_sent is_byte laid_out may =
+      let found = this.scene.host.has_fill_routine in
+      by_writing Runtime.Fill FillRoutine found target byte size (λ _. byte) refl is_sent laid_out
+        may
+        λ goal s entered called.
+          run_fill_routine (inside Runtime.Fill FillRoutine found target byte size λ _. 0) goal _ s
+            target size _ byte _ found.to found.meets called
+            (ap (λ it. get_or it 1 0) entered.has_words, is_byte)
+
+  abbrev pub MayRead : (address size : ℕ) → Type 0
+  MayRead address size =
+      (it : ℕ) → address ≤ it → it < address + size → can_read (held_at this.frame now it) ≡ true
+
+  can_load : (address size : ℕ) {any_bytes : Bytes}
+      → IsWellFormed (setting this) now.memory any_bytes
+      → MayRead address size
+      → CanLoad (world this points mir now bytes slots number words next now.tables) address size
+  can_load address size valid may =
+      let reads = λ (it : ℕ) (low : address ≤ it) (high : it < address + size).
+        (read_is_granted this now it (may it low high)).1 in
+      record {
+        can_read = reads;
+        is_low = λ has_bytes. omega only (has_bytes,
+            readable_is_low this now (address + size - 1) valid
+              (reads _ (omega only has_bytes) (omega only has_bytes)));
+      }
+
+  pub by_comparing_in : (left right size : ℕ)
+      → IsSentTo
+          (this.scene.names.callee number)
+          Runtime.Compare words
+          [ Rdi, Rsi, Rdx ]
+          [ left, right, size ]
+      → IsLaidOut this slots now
+      → MayRead left size × MayRead right size
+      → ((steps : ℕ) (results : List ℕ) (new : Bytes) (a b : ℕ)
+          → AreWords results
+            × IsAnswered (this.scene.names.callee number) results [ Rax ] [ order_word a b ]
+          → Decide left right bytes size a b
+          → HasWritten this left 0 (λ _. 0) bytes new
+          → Goes this points mir true (after now steps) (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_comparing_in left right size is_sent laid_out may rest =
+      let found = this.scene.host.has_compare_routine in
+      by_routine this points mir now bytes slots number words next Runtime.Compare [ Rdi, Rsi, Rdx ]
+        [ Rax ] [ left, right, size ]
+        (λ later answers new.
+          (a : ℕ) × (b : ℕ) × (answers ≡ [ order_word a b ])
+          × Decide left right bytes size a b
+          × ((steps : ℕ) × (later ≡ after now steps))
+          × HasWritten this left 0 (λ _. 0) bytes new)
+        refl is_sent laid_out
+        (λ goal s entered finish.
+          let given = entered.has_words in
+          let shows = λ (address : ℕ) (reads : MayRead address size) (i : ℕ) (within : i < size).
+            entered.shows (address + i)
+              (read_is_granted this now _ (reads _ (omega only) (omega only within))).0 in
+          run_compare_routine (inside Runtime.Compare CompareRoutine found left right size λ _. 0)
+            goal _ s left right size _ _ found.to found.meets
+            (record {
+              has_ranges = (ap (λ it. get_or it 0 0) given, ap (λ it. get_or it 1 0) given,
+                  ap (λ it. get_or it 2 0) given);
+              can_load = (can_load left size entered.well_formed may.0,
+                  can_load right size entered.well_formed may.1);
+              are_bytes = entered.well_formed.has_bytes;
+              returns = entered.is_called.goes_back;
+              can_return = can_return _ _ s entered;
+            })
+            λ t a b keeps decide gives.
+              let same = λ (it : ℕ). ap (λ (k : Kept). k.bytes it) keeps in
+              finish now.tables t (ap (λ (k : Kept). k.rsp) keeps,
+                  ap (λ (k : Kept). take 1 k.others ++ (k.rbp ∷ drop 1 k.others)) keeps)
+                (λ it _ _. same it)
+                λ steps still _. (a, b, ap (λ word. [ word ]) gives,
+                  decide_moves left right size a b s.bytes bytes
+                    (λ i within. (shows left may.0 i within, shows right may.1 i within)) decide,
+                  (steps, refl),
+                  record {
+                    each = λ _ never. absurd (omega only never);
+                    keeps = λ it shown _. same it ∙ entered.shows it shown;
+                    are_bytes = still.has_bytes;
+                  }))
+        λ _ results _ new small answered (a, b, is_order, decide, (steps, is_later), written).
+          rw is_later (rest steps results new a b (small, rw is_order at answered) decide written)
+
+  pub by_dividing_in : (format : Format) (x y which : ℕ)
+      → IsSentTo
+          (this.scene.names.callee number)
+          Runtime.Remainder words
+          [ Rdi, Rsi, Rdx ]
+          [ x, y, which ]
+      → IsLaidOut this slots now
+      → (IsPattern format x × IsPattern format y) × (eqb which 0 ≡ is_narrow format)
+      → ((steps : ℕ) (results : List ℕ) (new : Bytes)
+          → AreWords results
+            × IsAnswered (this.scene.names.callee number) results [ Rax ] [ left_word format x y ]
+          → HasWritten this 0 0 (λ _. 0) bytes new
+          → Goes this points mir true (after now steps) (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_dividing_in format x y which is_sent laid_out (patterns, picks) rest =
+      let found = this.scene.host.has_remainder_routine in
+      by_routine this points mir now bytes slots number words next Runtime.Remainder
+        [ Rdi, Rsi, Rdx ] [ Rax ] [ x, y, which ]
+        (λ later answers new.
+          (answers ≡ [ left_word format x y ])
+          × ((steps : ℕ) × (later ≡ after now steps))
+          × HasWritten this 0 0 (λ _. 0) bytes new)
+        refl is_sent laid_out
+        (λ goal s entered finish.
+          let given = entered.has_words in
+          run_remainder_routine (inside Runtime.Remainder RemainderRoutine found x y which λ _. 0)
+            goal _ s format x y _ _ found.to found.meets
+            (record {
+              has_operands = (ap (λ it. get_or it 0 0) given, ap (λ it. get_or it 1 0) given);
+              has_format = ap (λ it. eqb (get_or it 2 0) 0) given ∙ picks;
+              are_patterns = patterns;
+              returns = entered.is_called.goes_back;
+              can_return = can_return _ _ s entered;
+            })
+            λ t keeps gives.
+              let same = λ (it : ℕ). ap (λ (k : Kept). k.bytes it) keeps in
+              finish now.tables t (ap (λ (k : Kept). k.rsp) keeps,
+                  ap (λ (k : Kept). take 1 k.others ++ (k.rbp ∷ drop 1 k.others)) keeps)
+                (λ it _ _. same it)
+                λ steps still _. (ap (λ word. [ word ]) gives, (steps, refl),
+                  record {
+                    each = λ _ never. absurd (omega only never);
+                    keeps = λ it shown _. same it ∙ entered.shows it shown;
+                    are_bytes = still.has_bytes;
+                  }))
+        λ _ results _ new small answered (is_left, (steps, is_later), written).
+          rw is_later (rest steps results new (small, rw is_left at answered) written)
+
+  pub by_copying : (target source size : ℕ)
+      → IsRuntime (this.scene.names.callee number) Runtime.Copy [ Rdi, Rsi, Rdx ] []
+      → words ≡ [ target, source, size ]
+      → IsLaidOut this slots now
+      → MayCopy this now target source size
+      → ((steps : ℕ) (new : Bytes)
+          → HasCopied this target source size bytes new
+          → Goes this points mir true (after now steps) (IsFrom (next []) new))
+      → Ends this points mir now bytes (call number words next)
+  by_copying target source size row has_words laid_out may rest =
+      let callee = this.scene.names.callee number in
+      by_copying_in target source size
+        (subst (IsSentTo callee Runtime.Copy words [ Rdi, Rsi, Rdx ]) has_words (
+          is_sent_exactly callee Runtime.Copy [ Rdi, Rsi, Rdx ] [] row words (ap length has_words)))
+        laid_out may
+        λ steps results new (_, answered) copied.
+          rw (is_answered_exactly callee Runtime.Copy [ Rdi, Rsi, Rdx ] [] row results [] answered)
+            (rest steps new copied)

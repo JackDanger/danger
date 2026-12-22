@@ -1,0 +1,563 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Rules for readers that choose between branches.
+use X86.Base.Size.{Size16Up}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, PrefixField, eqPrefixField}
+use X86.Decode.DecodeM.PrefixField.{aaa, evexB, lock, nd, v4, vvvv}
+use X86.Decode.Field as DecField
+use X86.Decode.Head.{Dialect, Dialect-is64Bit}
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Form.{Form}
+use X86.Encode.Operands.{
+  Need, Operands, RegField-fits, RmField-base as Operands-RmField-base, RmField-isMemory,
+  RmField-isRegister as Operands-RmField-isRegister, RmField-register as Operands-RmField-register,
+  RmField-vectorIndex as Operands-RmField-vectorIndex, blank as Operands-blank,
+  join as Operands-join, merge as Operands-merge,
+}
+use X86.Encode.Prefixes.{headValid}
+use X86.Init.{
+  Bool, List, Option, [], eqOption, false, id, none, refl, some, true, !◌, if◌then◌else◌, ◌&&◌,
+  ◌++◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, eq_of_beq}
+use X86.Proofs.Encode.Address.{addressSizeOf, monad}
+use X86.Proofs.Encode.Reads.{
+  Carries, Carries-at, Ctx, Ctx-h, Ctx-stateWith, Finds, Finds-need, Finds-widen, Phase, Pos,
+  Pos-sawModrm, Pos-uses, Puts, Puts-bind, Puts-impossible, Puts-last, Puts-pure, Puts-skip,
+  Puts-widen, Reads, Reads-bind, Reads-head, Reads-map, Reads-modrm, Reads-to, Reads-yes, Twin,
+  Twin-bind, Twin-pure, Twin-same, eqPhase, granted, relax, setBy,
+}
+use X86.Proofs.Encode.Slots
+use X86.Proofs.Encode.Slots.{
+  Only, Only-need, Only-widen, RmField-bare, Slot, Slots, any_append, apart, eqSlot, marked, seq,
+  wellFormed, widens,
+}
+use X86.State.Mode
+use X86.State.Regs.{Gpr, Seg, eqGpr, eqSeg}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{Encoding, Length, eqEncoding, eqLength}
+use std.List.{append-nil}
+use std.Path.{ap, ◌∙◌}
+
+unfoldable pub seqs : (Ts : List Slots) → Slots
+seqs Ts = List.foldr seq [] Ts
+
+unfoldable pub chain : (a : List Slots) → Bool
+chain [] = true
+chain (T ∷ Ts) = apart T (seqs Ts) && chain Ts
+
+unfoldable pub fit : (e : Option Encoding) (Ts : List Slots) (U : Slots) → Bool
+fit e Ts U = chain Ts && widens e (seqs Ts) U
+
+unfoldable pub fitReg : (Ts : List Slots) (U : Slots) → Bool
+fitReg Ts U =
+    List.contains (seqs Ts) Slot.operand && ! List.contains (seqs Ts) Slot.memory && fit none Ts U
+
+unfoldable pub fitMem : (Ts : List Slots) (U : Slots) → Bool
+fitMem Ts U = List.contains (seqs Ts) Slot.notReg && fit none Ts U
+
+-- What a chain of rules computes with.
+unfoldable pub rules : Unit {0}
+unfolding seqs chain fit fitReg fitMem seq apart widens wellFormed Slots.implies Slots.fieldSlots
+    Operands-join DecodeM.regOrMem
+rules = tt
+
+-- Readers in a row, if their fields differ.
+pub record Steps {α : Type 0} (Ts : List Slots) (m : DecodeM α) (a : α) (o : Operands)
+    : Type 0 where
+  pub out : chain Ts ≡ true → Puts (seqs Ts) m a o
+
+pub record Twins {α : Type 0} (Ts : List Slots) (m : DecodeM α) (o : Operands) : Type 0 where
+  pub out : chain Ts ≡ true → Twin (seqs Ts) m o
+
+pub Reads-isRegister : {f : Form} {c : Ctx f} {p : Pos} (e : RmField-bare (Form.rm f) ≡ false)
+    → Reads c DecodeM.isRegister p (! RmField-isMemory (Form.rm f)) (Pos-sawModrm p)
+unfolding DecodeM.isRegister
+Reads-isRegister {c} e = Reads-to (Reads-map _ (Reads-modrm e)) (grind_qf (c.notMem, c.notReg))
+
+pub Reads-isMmx :
+    {f : Form} {c : Ctx f} {p : Pos} → Reads c DecField.isMmx p (Form.isMmx (Ctx-h c)) p
+unfolding monad DecField.isMmx Form.isMmx Ctx-stateWith X86.Decode.Head.mandatory
+Reads-isMmx = record { out = refl }
+
+-- The operands set only these head fields and hold no constant.
+unfoldable pub setsOnly : (o : Operands) (gs : List PrefixField) → Bool
+setsOnly o gs =
+    List.isEmpty o.imm
+    && List.all [ lock, vvvv, v4, aaa, PrefixField.z, evexB, nd ]
+        λ g. List.contains gs g || ! setBy o g
+
+sets : (o : Operands) (gs : List PrefixField) (g : PrefixField)
+    → setsOnly o gs ≡ true
+    → setBy o g ≡ true
+    → List.contains gs g ≡ true
+unfolding setsOnly
+sets o gs PrefixField.x4 k e = unfold setBy in cc
+sets o gs _ k e = grind_qf
+
+pub Finds-of :
+    {α : Type 0} {T : Slots} {m : DecodeM α} {o : Operands} (P : α → Type 0) (gs : List PrefixField)
+    (k : setsOnly o gs ≡ true)
+    (h : (f : Form) (c : Ctx f) (p : Pos)
+      → Carries c T o
+      → (a : α) × ((ph : Phase) × (P a
+            × (Reads c m p a (record { phase = ph; used = gs ++ p.used; imm = p.imm })
+                × (p.phase == Phase.address || List.contains T Slot.operand ≡ true
+                    → ph ≡ Phase.address)))))
+    → Finds T m P o
+unfolding Pos-uses
+Finds-of {o} P gs k h f c p rest x _ i =
+    let (a, (ph, (pa, (r, e)))) = h f c p x in
+    (a, (_, (pa, (r,
+      record {
+        imm = unfold setsOnly in grind_qf;
+        uses = λ g. grind_qf (e, sets o gs g k, any_append gs p.used (g ==◌));
+        phase = e;
+      }))))
+
+unfoldable pub afterModrm : (ph : Phase) → Phase
+afterModrm ph = if ph == Phase.address then Phase.address else Phase.modrm
+
+pub Puts-of :
+    {α : Type 0} {T : Slots} {m : DecodeM α} {a : α} {o : Operands} (ph : Phase → Phase)
+    (gs : List PrefixField) (l : Only T o)
+    (k : setsOnly o gs
+        && ph Phase.address == Phase.address
+        && (! List.contains T Slot.operand
+            || ph Phase.start == Phase.address && ph Phase.modrm == Phase.address)
+      ≡ true)
+    (h : (f : Form) (c : Ctx f) (p : Pos)
+      → Carries c T o
+      → Reads c m p a (record { phase = ph p.phase; used = gs ++ p.used; imm = p.imm }))
+    → Puts T m a o
+Puts-of {a} ph gs l k h = record {
+  only = l;
+  finds = Finds-of _ gs grind_qf λ f c p x. (a, (ph p.phase, (refl, (h f c p x, grind_qf))));
+}
+
+-- What the side conditions of `Puts-of` compute with.
+unfoldable pub sides : Unit {0}
+unfolding wellFormed Slots.implies Slots.fields Slots.keep marked Slots.lows Slots.align
+    RmField-bare Slots.Need-legacy Slots.Need-never Slots.Need-steady Slots.stable Slots.isStatic
+    setsOnly setBy afterModrm Pos-sawModrm Operands-blank EncField.needing
+    Operands-RmField-isRegister RmField-isMemory Operands-RmField-vectorIndex
+sides = tt
+
+operand_at : (T : Slots)
+    → wellFormed T ≡ true
+    → (List.contains T Slot.operand ≡ true
+        → (List.contains T Slot.rm ≡ true) × (List.contains T Slot.modrm ≡ true))
+      × (List.contains T Slot.notReg ≡ true → List.contains T Slot.operand ≡ true)
+unfolding wellFormed Slots.implies
+operand_at T k = (grind_qf, grind_qf)
+
+memory_at : (T : Slots) (o : Operands)
+    → marked T o ≡ true
+    → (List.contains T Slot.operand ≡ true → Option.isSome o.rm ≡ true)
+      × (List.contains T Slot.memory ≡ false → Option.any RmField-isMemory o.rm ≡ false)
+      × (List.contains T Slot.notReg ≡ true → Option.any RmField-isMemory o.rm ≡ true)
+unfolding marked
+memory_at T o k = (grind_qf, grind_qf, grind_qf)
+
+pub Finds-test :
+    {α : Type 0} {T : Slots} {o : Operands} (k : Bool → DecodeM α) (P : α → Type 0) (l : Only T o)
+    (e : List.contains T Slot.modrm ≡ true)
+    (h : (b : Bool)
+      → marked T o ≡ true
+      → (List.contains T Slot.operand ≡ true → b ≡ ! Option.any RmField-isMemory o.rm)
+      → Finds T (k b) P o)
+    → Finds T (DecodeM.◌>>=◌ DecodeM.isRegister k) P o
+unfolding Pos-sawModrm Pos-uses Form.rm Slots.fields Slots.keep
+Finds-test {T} {o} k P l e h f c p rest x ready i =
+    let n : marked T o ≡ true = rw (granted c.d f _ x.needs) at l.marked in
+    let rm = λ (y : List.contains T Slot.operand ≡ true).
+      ap (λ v. v.rm) (Carries-at x Slot.rm ((operand_at T l.formed).0 y).0) in
+    let (a, (q, (pa, (r, s)))) =
+      h (! RmField-isMemory (Form.rm f)) n (λ y. grind_qf (rm y, (memory_at T o n).0 y)) f c
+        (Pos-sawModrm p) rest x grind_qf i in
+    (a, (q, (pa, (Reads-bind k (Reads-isRegister (x.modrm e)) r,
+      record { imm = s.imm; uses = λ g y. s.uses g grind_qf; phase = λ y. s.phase grind_qf }))))
+
+module _ {α : Type 0} {T : Slots} {o : Operands} (x y : DecodeM α) (P : α → Type 0) where
+  Finds-ifReg :
+      Finds T x P o
+      → Only T o
+      → List.contains T Slot.operand && ! List.contains T Slot.memory ≡ true
+      → Finds T (DecodeM.◌>>=◌ DecodeM.isRegister λ b. if b then x else y) P o
+  Finds-ifReg h l k =
+      Finds-test _ P l (grind_qf (operand_at T l.formed))
+        λ b n r. let e : b ≡ true = grind_qf (memory_at T o n) in rw e h
+
+  Finds-ifMem :
+      Finds T y P o
+      → Only T o
+      → List.contains T Slot.notReg ≡ true
+      → Finds T (DecodeM.◌>>=◌ DecodeM.isRegister λ b. if b then x else y) P o
+  Finds-ifMem h l k =
+      Finds-test _ P l (grind_qf (operand_at T l.formed))
+        λ b n r. let e : b ≡ false = grind_qf (operand_at T l.formed, memory_at T o n) in rw e h
+
+abbrev encoded : {α : Type 0} (x y z : α) → Encoding → α
+encoded x y z = elim [ Encoding.legacy ↦ x | Encoding.vex ↦ y | Encoding.evex ↦ z ]
+
+by_encoding :
+    {α : Type 0} {T U : Slots} {o : Operands} (x y z : DecodeM α) (P : α → Type 0) (e : Encoding)
+    → Only T o
+    → Finds T (encoded x y z e) P o
+    → widens (some e) T U ≡ true
+    → let o' = Operands-merge (EncField.encoding e) o in
+      Only U o' × Finds U (DecField.byEncoding x y z) P o'
+unfolding EncField.encoding EncField.needing Operands-merge Slots.Need-legacy Slots.Need-steady
+    DecField.byEncoding Form.grants Form.head Ctx-stateWith
+by_encoding x y z P e l h k = (Only-widen (Only-need (Need.encoding e) l refl) k grind_qf,
+    Finds-widen (some e) P
+      (Finds-need (Need.encoding e) P h
+        λ f c p a q g r. Reads-bind _ Reads-head (rw (eq_of_beq _ e g) r))
+      k)
+
+seq_nil : (T : Slots) → seqs [ T ] ≡ T
+unfolding seqs seq
+seq_nil T = ap (T ++◌) grind_qf ∙ append-nil T
+
+pub Steps-done : {α : Type 0} {a : α} → Steps [] (DecodeM.pure a) a Operands-blank
+unfolding seqs
+Steps-done {a} = record { out = λ _. Puts-pure {a = a} refl }
+
+pub Steps-doneIf : {α : Type 0} {a b : α} {ok : Bool} (e : ok ≡ true → a ≡ b)
+    → Steps [] (DecodeM.pure a) b (Operands-merge (EncField.require ok) Operands-blank)
+unfolding rules EncField.require
+Steps-doneIf {ok = true} e = record { out = λ _. Puts-last (Puts-pure (e refl)) }
+Steps-doneIf {ok = false} e = record { out = λ _. Puts-last (Puts-impossible refl) }
+
+pub Puts-next :
+    {α β : Type 0} {T : Slots} {Ts : List Slots} {m : DecodeM α} {a : α} {o o' : Operands}
+    (k : α → DecodeM β) {b : β} (h : Puts T m a o) (r : Steps Ts (k a) b o')
+    → Steps (T ∷ Ts) (DecodeM.◌>>=◌ m k) b (Operands-merge o o')
+unfolding seqs chain
+Puts-next {T} {Ts} k h r = record {
+  out = λ e. Puts-bind k h (r.out (and_right (apart T (seqs Ts)) _ e)) (and_left _ _ e);
+}
+
+pub Puts-over :
+    {α β : Type 0} {T : Slots} {Ts : List Slots} {m : DecodeM α} {a : α} {o : Operands}
+    (k : α → DecodeM β) {b : β} (h : Puts T m a Operands-blank) (r : Steps Ts (k a) b o)
+    → Steps (T ∷ Ts) (DecodeM.◌>>=◌ m k) b o
+unfolding seqs chain
+Puts-over {T} {Ts} k h r = record {
+  out = λ e. Puts-skip k h (r.out (and_right (apart T (seqs Ts)) _ e)) (and_left _ _ e);
+}
+
+pub Puts-one : {α : Type 0} {T : Slots} {m : DecodeM α} {a : α} {o : Operands} (h : Puts T m a o)
+    → Steps [ T ] m a o
+Puts-one h = record { out = λ _. rw seq_nil h }
+
+pub Steps-to :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {m : DecodeM α} {a : α} {o : Operands}
+    (h : Steps Ts m a o) (k : fit none Ts U ≡ true)
+    → Puts U m a o
+unfolding fit
+Steps-to {Ts} h k = Puts-widen (h.out (and_left _ _ k)) (and_right (chain Ts) _ k)
+
+pub Steps-legacy :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {x : DecodeM α} (y z : DecodeM α) {a : α}
+    {o : Operands} (h : Steps Ts x a o) (k : fit (some Encoding.legacy) Ts U ≡ true)
+    → Puts U (DecField.byEncoding x y z) a (Operands-merge (EncField.encoding Encoding.legacy) o)
+unfolding fit
+Steps-legacy {Ts} {x} y z h k =
+    let t = h.out (and_left _ _ k) in
+    let r = by_encoding x y z _ Encoding.legacy t.only t.finds (and_right (chain Ts) _ k) in
+    record { only = r.0; finds = r.1 }
+
+pub Steps-vex :
+    {α : Type 0} {U : Slots} {Ts : List Slots} (x : DecodeM α) {y : DecodeM α} (z : DecodeM α)
+    {a : α} {o : Operands} (h : Steps Ts y a o) (k : fit (some Encoding.vex) Ts U ≡ true)
+    → Puts U (DecField.byEncoding x y z) a (Operands-merge (EncField.encoding Encoding.vex) o)
+unfolding fit
+Steps-vex {Ts} x {y} z h k =
+    let t = h.out (and_left _ _ k) in
+    let r = by_encoding x y z _ Encoding.vex t.only t.finds (and_right (chain Ts) _ k) in
+    record { only = r.0; finds = r.1 }
+
+pub Steps-evex :
+    {α : Type 0} {U : Slots} {Ts : List Slots} (x y : DecodeM α) {z : DecodeM α} {a : α}
+    {o : Operands} (h : Steps Ts z a o) (k : fit (some Encoding.evex) Ts U ≡ true)
+    → Puts U (DecField.byEncoding x y z) a (Operands-merge (EncField.encoding Encoding.evex) o)
+unfolding fit
+Steps-evex {Ts} x y {z} h k =
+    let t = h.out (and_left _ _ k) in
+    let r = by_encoding x y z _ Encoding.evex t.only t.finds (and_right (chain Ts) _ k) in
+    record { only = r.0; finds = r.1 }
+
+pub Steps-ifReg :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {x : DecodeM α} (y : DecodeM α) {a : α}
+    {o : Operands} (h : Steps Ts x a o) (k : fitReg Ts U ≡ true)
+    → Puts U (DecodeM.◌>>=◌ DecodeM.isRegister λ x1. if x1 then x else y) a o
+unfolding fitReg
+Steps-ifReg {Ts} {x} y h k =
+    Steps-to {Ts = Ts}
+      (record {
+        out = λ e.
+            let t = h.out e in
+            record { only = t.only; finds = Finds-ifReg x y _ t.finds t.only (and_left _ _ k) };
+      })
+      grind_qf
+
+pub Steps-ifMem :
+    {α : Type 0} {U : Slots} {Ts : List Slots} (x : DecodeM α) {y : DecodeM α} {a : α}
+    {o : Operands} (h : Steps Ts y a o) (k : fitMem Ts U ≡ true)
+    → Puts U (DecodeM.◌>>=◌ DecodeM.isRegister λ x1. if x1 then x else y) a o
+unfolding fitMem
+Steps-ifMem {Ts} x {y} h k =
+    Steps-to {Ts = Ts}
+      (record {
+        out = λ e.
+            let t = h.out e in
+            record { only = t.only; finds = Finds-ifMem x y _ t.finds t.only (and_left _ _ k) };
+      })
+      grind_qf
+
+pub Steps-mmx :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {x : DecodeM α} (y : DecodeM α) {a : α}
+    {o : Operands} (h : Steps Ts x a o) (k : fit (some Encoding.legacy) Ts U ≡ true)
+    → Puts U
+        (DecodeM.◌>>=◌ DecField.isMmx λ x1. if x1 then x else y)
+        a
+        (Operands-merge (EncField.needing Need.mmx) o)
+unfolding fit EncField.needing Operands-merge Slots.Need-legacy Slots.Need-steady Form.grants
+Steps-mmx {Ts} y h k =
+    let t = h.out (and_left _ _ k) in
+    let w = and_right (chain Ts) _ k in
+    record {
+      only = Only-widen (Only-need Need.mmx t.only refl) w λ _. refl;
+      finds =
+          Finds-widen _ _
+            (Finds-need Need.mmx _ t.finds
+              λ f c p a q g r. Reads-bind _ Reads-isMmx (Reads-yes y g r))
+            w;
+    }
+
+pub Puts-notMmx :
+    {α : Type 0} {T : Slots} (x : DecodeM α) {y : DecodeM α} {a : α} {o : Operands}
+    (h : Puts T y a o)
+    → Puts
+        (Slot.split ∷ T)
+        (DecodeM.◌>>=◌ DecField.isMmx λ x1. if x1 then x else y)
+        a
+        (Operands-merge (EncField.needing Need.notMmx) o)
+unfolding rules sides Form.grants
+Puts-notMmx x h =
+    let test : Puts [ Slot.split ] DecField.isMmx false (EncField.needing Need.notMmx) =
+      Puts-of id [] search refl λ f c p k. Reads-to Reads-isMmx (grind_qf (k.needs _ ◌∈◌.head)) in
+    Puts-bind _ test h refl
+
+pub Steps-peek :
+    {α : Type 0} {Ts : List Slots} {a : α} {o : Operands} (k : Bool → DecodeM α)
+    (h : (b : Bool) → Steps Ts (k b) a o)
+    → Steps ([ Slot.modrm ] ∷ Ts) (DecodeM.◌>>=◌ DecodeM.isRegister k) a o
+unfolding rules monad
+Steps-peek k h = record {
+  out = λ e.
+      let x = λ (b : Bool).
+        Puts-skip k (Puts-widen {U = [ Slot.modrm ]} (Puts-pure {a = b} refl) refl) ((h b).out e)
+          refl in
+      record {
+        only = (x true).only;
+        finds = Finds-test k _ (x true).only refl λ b _ _. (x b).finds;
+      };
+}
+
+pub Twins-done : {α : Type 0} (a : α) → Twins [] (DecodeM.pure a) Operands-blank
+unfolding seqs
+Twins-done a = record { out = λ _. Twin-pure a }
+
+pub Twin-next :
+    {α β : Type 0} {T : Slots} {Ts : List Slots} {m : DecodeM α} {o o' : Operands}
+    (k : α → DecodeM β) (h : Twin T m o) (a : α) (r : (a1 : α) → Twins Ts (k a1) o')
+    → Twins (T ∷ Ts) (DecodeM.◌>>=◌ m k) (Operands-merge o o')
+unfolding seqs chain
+Twin-next {T} {Ts} k h a r = record {
+  out = λ e. Twin-bind k h (λ b. (r b).out (and_right (apart T (seqs Ts)) _ e)) a (and_left _ _ e);
+}
+
+-- A reader that uses neither rounding control nor byte 66.
+pub Puts-still :
+    {α β : Type 0} {T : Slots} {Ts : List Slots} {m : DecodeM α} {a : α} {o o' : Operands}
+    (k : α → DecodeM β) (h : Puts T m a o)
+    (e : ! List.contains T Slot.rounding
+        && ! List.contains T Slot.size
+        && ! List.contains T Slot.length
+      ≡ true)
+    (r : (a1 : α) → Twins Ts (k a1) o')
+    → Twins (T ∷ Ts) (DecodeM.◌>>=◌ m k) (Operands-merge o o')
+Puts-still {a} k h e r = Twin-next k (Twin-same h e) a r
+
+pub Twin-one :
+    {α : Type 0} {T : Slots} {m : DecodeM α} {o : Operands} (h : Twin T m o) → Twins [ T ] m o
+Twin-one h = record { out = λ _. rw seq_nil h }
+
+pub Twins-to :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {m : DecodeM α} {o : Operands} (h : Twins Ts m o)
+    (k : fit none Ts U ≡ true)
+    → Twin U m o
+unfolding fit
+Twins-to {Ts} h k =
+    let t = h.out (and_left _ _ k) in
+    let w = and_right (chain Ts) _ k in
+    record { only = Only-widen {e = none} t.only w λ e. cc; finds = Finds-widen none _ t.finds w }
+
+pub Twins-legacy :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {x : DecodeM α} (y z : DecodeM α) {o : Operands}
+    (h : Twins Ts x o) (k : fit (some Encoding.legacy) Ts U ≡ true)
+    → Twin U (DecField.byEncoding x y z) (Operands-merge (EncField.encoding Encoding.legacy) o)
+unfolding fit relax Operands-merge EncField.encoding EncField.needing Operands-blank
+Twins-legacy {Ts} {x} y z h k =
+    let t = h.out (and_left _ _ k) in
+    let r = by_encoding x y z _ Encoding.legacy t.only t.finds (and_right (chain Ts) _ k) in
+    record { only = r.0; finds = r.1 }
+
+pub Twins-vex :
+    {α : Type 0} {U : Slots} {Ts : List Slots} (x : DecodeM α) {y : DecodeM α} (z : DecodeM α)
+    {o : Operands} (h : Twins Ts y o) (k : fit (some Encoding.vex) Ts U ≡ true)
+    → Twin U (DecField.byEncoding x y z) (Operands-merge (EncField.encoding Encoding.vex) o)
+unfolding fit relax Operands-merge EncField.encoding EncField.needing Operands-blank
+Twins-vex {Ts} x {y} z h k =
+    let t = h.out (and_left _ _ k) in
+    let r = by_encoding x y z _ Encoding.vex t.only t.finds (and_right (chain Ts) _ k) in
+    record { only = r.0; finds = r.1 }
+
+pub Twins-evex :
+    {α : Type 0} {U : Slots} {Ts : List Slots} (x y : DecodeM α) {z : DecodeM α} {o : Operands}
+    (h : Twins Ts z o) (k : fit (some Encoding.evex) Ts U ≡ true)
+    → Twin U (DecField.byEncoding x y z) (Operands-merge (EncField.encoding Encoding.evex) o)
+unfolding fit relax Operands-merge EncField.encoding EncField.needing Operands-blank
+Twins-evex {Ts} x y {z} h k =
+    let t = h.out (and_left _ _ k) in
+    let r = by_encoding x y z _ Encoding.evex t.only t.finds (and_right (chain Ts) _ k) in
+    record { only = r.0; finds = r.1 }
+
+pub Twins-ifReg :
+    {α : Type 0} {U : Slots} {Ts : List Slots} {x : DecodeM α} (y : DecodeM α) {o : Operands}
+    (h : Twins Ts x o) (k : fitReg Ts U ≡ true)
+    → Twin U (DecodeM.◌>>=◌ DecodeM.isRegister λ x1. if x1 then x else y) o
+unfolding fitReg
+Twins-ifReg {Ts} {x} y h k =
+    Twins-to {Ts = Ts}
+      (record {
+        out = λ e.
+            let t = h.out e in
+            record { only = t.only; finds = Finds-ifReg x y _ t.finds t.only (and_left _ _ k) };
+      })
+      grind_qf
+
+pub Twins-ifMem :
+    {α : Type 0} {U : Slots} {Ts : List Slots} (x : DecodeM α) {y : DecodeM α} {o : Operands}
+    (h : Twins Ts y o) (k : fitMem Ts U ≡ true)
+    → Twin U (DecodeM.◌>>=◌ DecodeM.isRegister λ x1. if x1 then x else y) o
+unfolding fitMem
+Twins-ifMem {Ts} x {y} h k =
+    Twins-to {Ts = Ts}
+      (record {
+        out = λ e.
+            let t = h.out e in
+            record { only = t.only; finds = Finds-ifMem x y _ t.finds t.only (and_left _ _ k) };
+      })
+      grind_qf
+
+-- What follows reads no byte and uses no field.
+pub Puts-then :
+    {α β : Type 0} {T : Slots} {m : DecodeM α} {a : α} {b : β} {o : Operands} (k : α → DecodeM β)
+    → Puts T m a o
+    → ((f : Form) (c : Ctx f) (q : Pos) → Carries c T o → Reads c (k a) q b q)
+    → Puts T (DecodeM.◌>>=◌ m k) b o
+Puts-then {b} k h g = record {
+  only = h.only;
+  finds = λ f c p rest x e i.
+      let (a, (q, (y, (r, s)))) = h.finds f c p rest x e i in
+      (b, (q, (refl, (Reads-bind k (Reads-to r y) (g f c q x), s))));
+}
+
+pub record Valid (d : Dialect) (f : Form) : Type 0 where
+  pub head : headValid d (Form.head d f) ≡ true
+  pub conditions : List.all f.variant.conditions (Form.meets d f) ≡ true
+  pub reg : RegField-fits d (Form.head d f) (Form.reg f) ≡ true
+  pub rm : RegField-fits d (Form.head d f) (Operands-RmField-register (Form.rm f)) ≡ true
+  pub vvvv : RegField-fits d (Form.head d f) (Form.vvvv f) ≡ true
+  pub index :
+      Option.all (RegField-fits d (Form.head d f)) (Operands-RmField-vectorIndex (Form.rm f)) ≡ true
+  pub noTrack :
+      ! f.operands.noTrack
+        || Option.all
+            (λ s.
+              Option.all (◌== s) (Form.head d f).seg
+              && Option.all (◌== Seg.ds) (Form.segOverride f))
+            f.operands.seg
+      ≡ true
+  pub broadcast :
+      ! f.operands.broadcast
+        || RmField-isMemory (Form.rm f) && Option.isSome (DecodeM.broadcastBytes f.variant.tuple)
+      ≡ true
+  pub rounding :
+      Option.isNone f.operands.rounding
+        || Operands-RmField-isRegister (Form.rm f) && Option.all (◌== Length.v512) f.operands.length
+      ≡ true
+
+pub Ctx-facts : {f : Form} (c : Ctx f) → Valid c.d f
+unfolding Form.valid Form.segmentFits Form.broadcastFits Form.roundingFits
+Ctx-facts {f} c =
+    let t =
+      parts (headValid c.d (Ctx-h c)) _ _ (RegField-fits c.d (Ctx-h c) (Form.reg f))
+        (RegField-fits c.d (Ctx-h c) (Operands-RmField-register (Form.rm f)))
+        (RegField-fits c.d (Ctx-h c) (Form.vvvv f)) _ _ _ _ c.valid in
+    record {
+      head = t.0;
+      conditions = t.1;
+      reg = t.2;
+      rm = t.3;
+      vvvv = t.4;
+      index = t.5;
+      noTrack = t.6;
+      broadcast = t.7;
+      rounding = t.8;
+    }
+  where
+    parts : (a b n d e g h i j k : Bool)
+        → a && b && n && (d && (e && (g && true))) && h && i && j && k ≡ true
+        → (a ≡ true)
+          × (b ≡ true)
+          × (d ≡ true)
+          × (e ≡ true)
+          × (g ≡ true)
+          × (h ≡ true)
+          × (i ≡ true)
+          × (j ≡ true)
+          × (k ≡ true)
+    parts = grind_qf
+
+pub size_is : {f : Form} (c : Ctx f) (s : Size16Up)
+    → f.operands.addressSize ≡ some s
+    → ((n : Need) → n ∈ (EncField.addressSize s).needs → Form.grants c.d f n ≡ true)
+    → addressSizeOf c.d (Ctx-h c).prefix67 ≡ s
+unfolding addressSizeOf Form.head EncField.addressSize EncField.needing Form.grants Form.meets
+    Dialect-is64Bit Mode.is64Bit Mode.codeSize
+size_is c Size16Up.b32 e k = rw e grind_qf
+size_is c _ e k = rw e (grind_qf (k _ ◌∈◌.head))
+
+pub seg_is : {f : Form} (c : Ctx f) (s : Seg) (base : Option Gpr)
+    → f.operands.seg ≡ some s
+    → Operands-RmField-base (Form.rm f) ≡ base
+    → Option.getD
+        (Ctx-h c).seg
+        (if base == some Gpr.rsp || base == some Gpr.rbp then Seg.ss else Seg.ds)
+      ≡ s
+unfolding Form.head Form.segOverride
+seg_is {f} c s base e k = rw (k, e) (go f.operands.noTrack _ _ (rw (k, e) at (Ctx-facts c).noTrack))
+  where
+    go : (n a : Bool) (x : Seg)
+        → let over = Option.filter (λ y. ! (y == x)) (some s) in
+          let seg = if n && a then some Seg.ds else over in
+          ! n || Option.all (◌== s) seg && Option.all (◌== Seg.ds) over ≡ true
+          → Option.getD seg x ≡ s
+    go n a x = grind_qf

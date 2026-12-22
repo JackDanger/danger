@@ -1,0 +1,520 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A plan's parts form trees, which share no local.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some, only_if, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use Local, Ty, TypeDefinition, TypeId, u32
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, GenericArgs, array_of, concrete_type, from_args,
+    instance_of, instantiate, variants_of
+from RattleMirOptimizer.Promote use IsLaidOut, Promotion, Storage
+from RattleMirOptimizer.Promote.Parts use
+    Fits, HasNoPlace, HasType, InStructs, NewLocals, Part, TagFits, Uses, can_split, field_type,
+    field_types, is_enum, no_part, split, stays, variant_count, whole
+from RattleMirOptimizer.Proofs.Promote.Fields use
+    IsLaid, Named, field_facts, is_named, some_found, split_is_named
+from RattleMirOptimizer.Proofs.Promote.Layouts use
+    Pairwise, keeps_layouts, next_pair, no_pairs, opened, traversed
+from RattlePlans.Code use below, or_no_part, tag_of, tree, whole_type
+from RattlePlans.Plan use
+    IsDefinedAs, IsEnum, IsReady, PartId, Plan, Under, by_parent, field, itself, local_type, pieces
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub by_flag : {P : Type 0} (flag : Bool) → (flag ≡ false → P) → (flag ≡ true → P) → P
+by_flag false if_false _ = if_false refl
+by_flag true _ if_true = if_true refl
+
+mod _ (plan : Plan) where
+  pub is_whole : (depth id : ℕ)
+      → pieces plan id ≡ 0
+      → plan.stays id ≡ false
+      → tree plan (suc depth) id ≡ whole (plan.locals + id)
+  unfolding tree
+  is_whole _ _ e moves = rw (e, moves)
+
+  pub is_staying :
+      (depth id : ℕ) → pieces plan id ≡ 0 → plan.stays id ≡ true → tree plan (suc depth) id ≡ stays
+  unfolding tree
+  is_staying _ _ e kept = rw (e, kept)
+
+  pub is_split : (depth id : ℕ)
+      → 0 < pieces plan id
+      → tree plan (suc depth) id ≡ split (tag_of plan id) (below plan depth id)
+  unfolding tree
+  is_split _ id some_variants =
+      rw let e : eqb (pieces plan id) 0 ≡ false = grind_qf only some_variants in e
+
+  pub are_variants : (id : PartId) → 0 < pieces plan id → pieces plan id ≡ plan.variants id
+  are_variants id = go (plan.is_viewed id)
+    where
+      go : (b : Bool)
+          → 0 < cond b 0 (plan.variants id)
+          → cond b 0 (plan.variants id) ≡ plan.variants id
+      go true never = absurd (omega only never)
+      go false _ = refl
+
+  pub no_tree : (id : PartId) → tree plan 0 id ≡ no_part
+  unfolding tree
+  no_tree _ = refl
+
+  pub has_field : (id variant index : ℕ)
+      → variant < plan.variants id
+      → index < plan.fields id variant
+      → field plan variant index id ≡ some (plan.first_field id variant + index)
+  has_field _ _ _ p q = grind_qf only (p, q)
+
+  pub field_found : (id variant index own : ℕ)
+      → field plan variant index id ≡ some own
+      → (variant < plan.variants id)
+        × (index < plan.fields id variant)
+        × (plan.first_field id variant + index ≡ own)
+  field_found _ _ _ _ found = grind_qf only found
+
+  pub under_is_later : {outer inner : PartId} → Under plan outer inner → outer ≤ inner
+  under_is_later (itself _ e) = omega only e
+  under_is_later (by_parent _ less rest) = omega only (less, under_is_later rest)
+
+  pub under_parent : {outer inner : PartId} (top : PartId)
+      → Under plan outer inner
+      → plan.parent outer ≡ top
+      → top < outer
+      → Under plan top inner
+  under_parent _ (itself inner e) parent less =
+      by_parent inner (omega only (e, less, ap plan.parent e, parent))
+        (itself _ (ap plan.parent e ∙ parent))
+  under_parent top (by_parent inner earlier rest) parent less =
+      by_parent inner earlier (under_parent top rest parent less)
+
+  one_step : {outer inner : PartId}
+      → Under plan outer inner
+      → (inner ≡ outer) ⊎ ((plan.parent inner < inner) × Under plan outer (plan.parent inner))
+  one_step (itself _ e) = inl e
+  one_step (by_parent _ less rest) = inr (less, rest)
+
+  abbrev Above : PartId → PartId → Type 0
+  Above a b = (a ≤ plan.parent b) × (plan.parent b < b)
+
+  -- Of two parts that hold a third, one holds the other.
+  both_above : {a inner : PartId} (b : PartId)
+      → Under plan a inner
+      → Under plan b inner
+      → (a ≡ b) ⊎ (Above a b ⊎ Above b a)
+  both_above _ (itself _ e) other = elim (one_step other) [
+    | inl same ↦ inl (sym e ∙ same)
+    | inr (less, rest) ↦ inr (inr (grind_qf only (e, less, under_is_later rest)))
+  ]
+  both_above b (by_parent _ less above) other =
+      let later = both_above b above in
+      elim (one_step other) [
+        | inl same ↦ inr (inl (grind_qf only (same, less, under_is_later above)))
+        | inr (_, rest) ↦ later rest
+      ]
+
+lengths_agree : {A B : Type 0} {R : A → B → Type 0} {left : List A} {right : List B}
+    → Pairwise R left right
+    → length left ≡ length right
+lengths_agree no_pairs = refl
+lengths_agree (next_pair _ rest) = ap suc (lengths_agree rest)
+
+rows_agree :
+    {A B : Type 0} {R : A → B → Type 0} {left : List (List A)} {right : List (List B)} (i : ℕ)
+    → Pairwise (Pairwise R) left right
+    → length (get_or left i []) ≡ length (get_or right i [])
+rows_agree _ no_pairs = refl
+rows_agree zero (next_pair first _) = lengths_agree first
+rows_agree (suc i) (next_pair _ rest) = rows_agree i rest
+
+variants_match :
+    (declarations : Declarations) (id : TypeId) (arguments : GenericArgs)
+    (definition : TypeDefinition) (types : List (List Concrete))
+    → declarations.types id ≡ some definition
+    → variants_of declarations (instance_of id arguments) ≡ some types
+    → Pairwise (Pairwise λ (_ : Ty) (_ : Concrete). Unit {0}) definition.variants types
+variants_match declarations _ arguments definition types found has =
+    let each = λ (environment : Environment). concrete_type declarations.target environment in
+    let (environment, _, all) =
+      bind_found (instantiate declarations definition.generics (from_args arguments))
+        (λ environment. traverse (traverse (each environment)) definition.variants)
+        (rw found at has) in
+    traversed _ (traverse (each environment))
+      (traversed (λ _ _. Unit) (each environment) λ _ _ _. tt) definition.variants types all
+
+pub as_many :
+    {A B : Type 0} (count : ℕ) (a : A) (b : B) → length (repeat count a) ≡ length (repeat count b)
+as_many zero _ _ = refl
+as_many (suc count) a b = ap suc (as_many count a b)
+
+-- A type that has a layout has its definition's variants and fields.
+pub as_defined : (context : Context) (ty : Ty) (own : Concrete) (definition : TypeDefinition)
+    → IsDefinedAs context ty definition
+    → concrete context ty ≡ some own
+    → keeps_layouts context.declarations own ≡ true
+    → IsLaid context.declarations own
+    → (length definition.variants ≡ variant_count context.declarations own)
+      × ((variant : ℕ)
+          → length (get_or definition.variants variant [])
+            ≡ length (field_types context.declarations own variant))
+      × (definition.repr.valid ≡ none → can_split context.declarations own ≡ true)
+      × Named context.declarations own
+as_defined context _ own definition (inr (count, (element, is), is_struct)) same _ =
+    rw (some-injective own (array_of element count) (sym same ∙ is), is_struct)
+      λ laid. (refl, elim [ zero ↦ as_many count _ element | suc _ ↦ refl ], λ _. refl,
+        split_is_named context.declarations (array_of element count) refl laid)
+as_defined context _ own definition (inl (id, arguments, is, found)) same keeps =
+    let same_own = some-injective own (instance_of id arguments) (sym same ∙ is) in
+    rw same_own (λ laid.
+      let plain = rw same_own at keeps in
+      let declarations = context.declarations in
+      let (layout, e) = some_found (layout_of declarations (instance_of id arguments)) laid in
+      let it = opened declarations id arguments layout plain e in
+      let pairs = variants_match declarations id arguments definition it.types found it.has_types in
+      (rw it.has_types (lengths_agree pairs), λ variant. rw it.has_types (rows_agree variant pairs),
+        λ valid. rw found (grind_qf only (valid, rw found at plain)),
+        is_named declarations id arguments plain laid))
+
+mod _ {plan : Plan} {frame : NewLocals} (ready : IsReady plan frame) where
+  abbrev type : PartId → Concrete
+  type = whole_type plan frame.context
+
+  abbrev declarations : Declarations
+  declarations = frame.context.declarations
+
+  pub typed : (id : PartId)
+      → id < plan.size
+      → (concrete frame.context (plan.type id) ≡ some (whole_type plan frame.context id))
+        × IsLaid frame.context.declarations (whole_type plan frame.context id)
+  unfolding whole_type
+  typed id exists = go (concrete frame.context (plan.type id)) refl (ready.parts id exists).0
+    where
+      go : (found : Option Concrete)
+          → concrete frame.context (plan.type id) ≡ found
+          → is_some (bind found (layout_of declarations)) ≡ true
+          → (concrete frame.context (plan.type id) ≡ some (type id)) × IsLaid declarations (type id)
+      go none _ wrong = absurd (false≢true wrong)
+      go (some _) e laid = rw e (refl, laid)
+
+  pub record Splits (id : PartId) : Type 0 where
+    pub can_split : can_split frame.context.declarations (whole_type plan frame.context id) ≡ true
+    pub count :
+        plan.variants id
+        ≡ variant_count frame.context.declarations (whole_type plan frame.context id)
+    pub fields : (variant : ℕ)
+        → variant < plan.variants id
+        → plan.fields id variant
+          ≡ length
+              (field_types frame.context.declarations (whole_type plan frame.context id) variant)
+
+  pub splits : (id : PartId) → id < plan.size → 0 < plan.variants id → Splits id
+  splits id exists some_variants =
+      let right = (ready.parts id exists).1 some_variants in
+      let of =
+        λ (definition : TypeDefinition) (is : IsDefinedAs frame.context (plan.type id) definition).
+          as_defined frame.context (plan.type id) (type id) definition is (typed id exists).0
+            (typed id exists).1 in
+      record {
+        can_split = (of right.definition right.is_defined).2 right.is_plain;
+        count = right.count ∙ (of right.definition right.is_defined).0;
+        fields =
+            λ variant small. let it = right.each variant small in it.2 ∙ (of it.0 it.1).1 variant;
+      }
+
+  pub record IsChild (id variant index own : ℕ) : Type 0 where
+    pub later : id < own
+    pub exists : own < plan.size
+    pub parent : plan.parent own ≡ id
+    pub its_variant : plan.variant own ≡ variant
+    pub its_index : plan.index own ≡ index
+    pub has_type :
+        field_type frame.context.declarations (whole_type plan frame.context id) variant index
+        ≡ some (whole_type plan frame.context own)
+
+  pub is_child : (id variant index own : ℕ)
+      → id < plan.size
+      → field plan variant index id ≡ some own
+      → IsChild id variant index own
+  is_child id variant index own exists found =
+      let (small, few, e) = field_found plan id variant index own found in
+      let some_variants : 0 < plan.variants id = omega only small in
+      let it = (((ready.parts id exists).1 some_variants).each variant small).3 index few in
+      let types = field_types declarations (type id) variant in
+      let has : get_elem? types index ≡ some (get_or types index (type id)) =
+        get_elem?-eq-get_or types (type id)
+          (omega only (few, (splits id exists some_variants).fields variant small)) in
+      subst (IsChild id variant index) e (record {
+        later = it.0;
+        exists = it.1;
+        parent = it.2;
+        its_variant = it.3;
+        its_index = it.4;
+        has_type = has ∙ sym (it.5 (type id) _ (typed id exists).0 has) ∙ (typed _ it.1).0;
+      })
+
+  abbrev pub Holder : PartId → Local → Type 0
+  Holder id x = (own : PartId) × (plan.locals + own ≡ x) × (own < plan.size) × Under plan id own
+
+  in_child : (depth id variant index x : ℕ)
+      → ((own : PartId) → own < plan.size → Uses (tree plan depth own) x → Holder own x)
+      → id < plan.size
+      → Uses (below plan depth id variant index) x
+      → (own : PartId) × IsChild id variant index own × Holder own x
+  in_child depth id variant index x holder exists = go (field plan variant index id) refl
+    where
+      go : (found : Option PartId)
+          → field plan variant index id ≡ found
+          → Uses (or_no_part (tree plan depth) found) x
+          → (own : PartId) × IsChild id variant index own × Holder own x
+      go none _ uses = absurd uses
+      go (some own) e uses =
+          let it = is_child id variant index own exists e in (own, it, holder own it.exists uses)
+
+  either_shape : (depth id : ℕ) (P : Part → Type 0)
+      → (plan.stays id ≡ true → P stays)
+      → (pieces plan id ≡ 0 → P (whole (plan.locals + id)))
+      → (0 < pieces plan id → P (split (tag_of plan id) (below plan depth id)))
+      → P (tree plan (suc depth) id)
+  either_shape depth id P if_staying if_whole if_split =
+      let which : (pieces plan id ≡ 0) ⊎ (0 < pieces plan id) = omega only ready.scratch in
+      elim which [
+        | inl e ↦
+            by_flag (plan.stays id)
+              (λ moves. subst⁻¹ P (is_whole plan depth id e moves) (if_whole e))
+              λ kept. subst⁻¹ P (is_staying plan depth id e kept) (if_staying kept)
+        | inr more ↦ subst⁻¹ P (is_split plan depth id more) (if_split more)
+      ]
+
+  pub holder : (depth x id : ℕ) → id < plan.size → Uses (tree plan depth id) x → Holder id x
+  holder zero x id _ = λ uses. absurd (subst (λ it. Uses it x) (no_tree plan id) uses)
+  holder (suc depth) x id exists =
+      either_shape depth id (λ it. Uses it x → Holder id x) (λ _ never. absurd never)
+        (λ _ e. (id, e, exists, itself id refl))
+        λ _. elim [
+          | inl e ↦ (id, (only_if_found (ltb 1 (plan.variants id)) (plan.locals + id) e).1, exists,
+              itself id refl)
+          | inr (variant, index, uses) ↦
+              let (_, child, (own, e, inside, under)) =
+                in_child depth id variant index x (holder depth x) exists uses in
+              (own, e, inside, under_parent plan id under child.parent child.later)
+        ]
+
+  pub has_local_type : (id : PartId) (ty : Ty) (own : Concrete)
+      → id < plan.size
+      → local_type plan id ≡ ty
+      → concrete frame.context ty ≡ some own
+      → HasType frame (plan.locals + id) own
+  has_local_type id _ _ exists e is =
+      ap (λ it. bind it (concrete frame.context)) (ready.locals id exists)
+      ∙ ap (concrete frame.context) e
+      ∙ is
+
+  pub is_an_enum : (id : PartId)
+      → id < plan.size
+      → IsEnum frame.context (plan.type id)
+      → is_enum frame.context.declarations (whole_type plan frame.context id) ≡ true
+  is_an_enum id exists (definition, is_defined, several, few, has_tag) =
+      let count =
+        (as_defined frame.context (plan.type id) (type id) definition is_defined (typed id exists).0
+          (typed id exists).1).0 in
+      let a : ltb 1 (length definition.variants) ≡ true = grind_qf only several in
+      let b : leb (length definition.variants) (2 ^ 32) ≡ true = grind_qf only few in
+      rw (← count, a, b) (has_tag (type id) (typed id exists).0)
+
+  pub tag_fits : (id : PartId)
+      → id < plan.size
+      → 0 < pieces plan id
+      → TagFits frame (tag_of plan id) (whole_type plan frame.context id)
+  tag_fits id exists split_up = go (ltb 1 (plan.variants id)) refl
+    where
+      some_variants : 0 < plan.variants id
+      some_variants = omega only (split_up, are_variants plan id split_up)
+
+      go : (b : Bool)
+          → ltb 1 (plan.variants id) ≡ b
+          → TagFits frame (only_if b (plan.locals + id)) (type id)
+      go false e =
+          sym (splits id exists some_variants).count
+          ∙ let one : plan.variants id ≡ 1 = grind_qf only (e, some_variants) in one
+      go true e =
+          let right = (ready.parts id exists).1 some_variants in
+          (is_an_enum id exists (right.has_tag (grind_qf only e)),
+            has_local_type id (Ty.int u32) _ exists
+              (rw let it : eqb (pieces plan id) 0 ≡ false = grind_qf only split_up in it) refl)
+
+  pub tree_fits : (depth id : ℕ)
+      → id < plan.size
+      → plan.size ≤ id + depth
+      → Fits frame (tree plan depth id) (whole_type plan frame.context id)
+  tree_fits zero _ exists deep = absurd (omega only (exists, deep))
+  tree_fits (suc depth) id exists deep =
+      either_shape depth id (λ it. Fits frame it (type id))
+        (λ kept.
+          let (count, (element, is)) =
+            (ready.parts id exists).4 ((ready.orderly id exists).0 kept).0 in
+          (element, count, some-injective _ _ (sym (typed id exists).0 ∙ is)))
+        (λ e. has_local_type id (plan.type id) _ exists (rw e) (typed id exists).0)
+        λ some_variants.
+          let it =
+            splits id exists (omega only (some_variants, are_variants plan id some_variants)) in
+          let used = λ (v i x : ℕ). in_child depth id v i x (holder depth x) exists in
+          record {
+            can_split = it.can_split;
+            tag_fits = tag_fits id exists some_variants;
+            fields_fit = λ variant index inner has.
+                let named =
+                  split_is_named declarations (type id) it.can_split (typed id exists).1 in
+                let small : variant < plan.variants id =
+                  omega only
+                    (it.count, (field_facts declarations named variant index inner has).1) in
+                let found =
+                  has_field plan id variant index small
+                    (omega only (it.fields variant small, index_in_bounds _ index inner has)) in
+                let child = is_child id variant index _ exists found in
+                subst⁻¹ (λ o. Fits frame (or_no_part (tree plan depth) o) inner) found
+                  (subst (Fits frame (tree plan depth (plan.first_field id variant + index)))
+                    (some-injective _ inner (sym child.has_type ∙ has))
+                    (tree_fits depth _ child.exists (omega only (deep, child.later))));
+            tag_is_apart = λ v i x uses e.
+                let (_, child, (_, is, _, under)) = used v i x uses in
+                omega only (child.later, is, under_is_later plan under,
+                  (only_if_found (ltb 1 (plan.variants id)) (plan.locals + id) e).1);
+            fields_are_apart = λ v i w j x p q.
+                let (a, first, (m, is_m, _, under_a)) = used v i x p in
+                let (b, second, (n, is_n, _, under_b)) = used w j x q in
+                let e : n ≡ m = omega only (is_m, is_n) in
+                let same : a ≡ b = grind_qf only (first.later, first.parent, second.later,
+                  second.parent, both_above plan b under_a (subst (Under plan b) e under_b)) in
+                (sym first.its_variant ∙ ap plan.variant same ∙ second.its_variant,
+                  sym first.its_index ∙ ap plan.index same ∙ second.its_index);
+          }
+
+  pub moves : (id : PartId) → id < plan.size → plan.holds id ≡ false → plan.stays id ≡ false
+  moves id exists free =
+      by_flag (plan.stays id) (λ it. it)
+        λ kept. absurd (false≢true (sym free ∙ ((ready.orderly id exists).0 kept).3))
+
+  pub child_is_free : {id variant index own : ℕ}
+      → IsChild id variant index own
+      → plan.holds id ≡ false
+      → plan.holds own ≡ false
+  child_is_free {own} child free =
+      by_flag (plan.holds own) (λ it. it)
+        λ holds.
+          let above =
+            (ready.orderly own child.exists).2 (omega only (child.parent, child.later)) holds in
+          absurd (false≢true (sym free ∙ ap plan.holds (sym child.parent) ∙ above))
+
+  in_each_child : (P : Part → Type 0) (depth id variant index : ℕ)
+      → id < plan.size
+      → P no_part
+      → ((own : PartId) → IsChild id variant index own → P (tree plan depth own))
+      → P (below plan depth id variant index)
+  in_each_child P depth id variant index exists nothing each = go (field plan variant index id) refl
+    where
+      go : (found : Option PartId)
+          → field plan variant index id ≡ found
+          → P (or_no_part (tree plan depth) found)
+      go none _ = nothing
+      go (some own) e = each own (is_child id variant index own exists e)
+
+  pub has_no_place :
+      (depth id : ℕ) → id < plan.size → plan.holds id ≡ false → HasNoPlace (tree plan depth id)
+  has_no_place zero id _ _ = subst⁻¹ HasNoPlace (no_tree plan id) tt
+  has_no_place (suc depth) id exists free =
+      let later = has_no_place depth in
+      either_shape depth id HasNoPlace (λ kept. false≢true (sym (moves id exists free) ∙ kept))
+        (λ _. tt)
+        λ _ variant index.
+          in_each_child HasNoPlace depth id variant index exists tt
+            λ own child. later own child.exists (child_is_free child free)
+
+  pub in_structs : (depth id : ℕ) → id < plan.size → InStructs (tree plan depth id)
+  in_structs zero id _ = subst⁻¹ InStructs (no_tree plan id) tt
+  in_structs (suc depth) id exists =
+      let later = in_structs depth in
+      let go : (b : Bool)
+          → ltb 1 (plan.variants id) ≡ b
+          → InStructs (split (only_if b (plan.locals + id)) (below plan depth id)) =
+        elim [
+          | false ↦ λ _ index.
+              in_each_child InStructs depth id 0 index exists tt λ own child. later own child.exists
+          | true ↦ λ several variant index.
+              let free =
+                by_flag (plan.holds id) (λ it. it)
+                  λ holds. absurd (grind_qf only (several, (ready.orderly id exists).1 holds)) in
+              in_each_child HasNoPlace depth id variant index exists tt
+                λ own child. has_no_place depth own child.exists (child_is_free child free)
+        ] in
+      either_shape depth id InStructs (λ _. tt) (λ _. tt) λ _. go (ltb 1 (plan.variants id)) refl
+
+abbrev pub storage_of : Plan → Context → PartId → Storage
+storage_of plan context id = record {
+  type = whole_type plan context id;
+  part = tree plan plan.size id;
+}
+
+abbrev pub promotion : Plan → NewLocals → (old_types : List Ty) → Promotion
+promotion plan frame old_types = record {
+  frame = frame;
+  old_types = old_types;
+  storage = λ pointer. bind (plan.root pointer) λ id. some (storage_of plan frame.context id);
+}
+
+pub is_laid_out : {plan : Plan} {frame : NewLocals} (old_types : List Ty)
+    → IsReady plan frame
+    → length old_types ≡ plan.locals
+    → ((x : Local) → x < length old_types → get_elem? frame.types x ≡ get_elem? old_types x)
+    → IsLaidOut (promotion plan frame old_types)
+is_laid_out {plan} {frame} old_types ready count same = record {
+  keeps_types = same;
+  scratch_is_new = omega only (count, ready.scratch);
+  fits = λ pointer own found.
+      let (id, is_root, e) = root_of pointer own found in
+      subst (λ (it : Storage). Fits frame it.part it.type) e
+        (tree_fits ready plan.size id (ready.roots pointer id is_root).0 (omega only count));
+  in_structs = λ pointer own found.
+      let (id, is_root, e) = root_of pointer own found in
+      subst (λ (it : Storage). InStructs it.part) e
+        (in_structs ready plan.size id (ready.roots pointer id is_root).0);
+  parts_are_new = λ pointer x own found uses.
+      let (_, _, (_, e, exists, _)) = used pointer x own found uses in
+      (omega only (e, count), omega only (e, exists, ready.scratch));
+  apart = λ p q x a b has_a has_b in_a in_b.
+      let (i, root_p, (m, is_m, _, under_i)) = used p x a has_a in_a in
+      let (j, root_q, (n, is_n, _, under_j)) = used q x b has_b in_b in
+      let e : n ≡ m = omega only (is_m, is_n) in
+      let first = ready.roots p i root_p in
+      let second = ready.roots q j root_q in
+      let equal : i ≡ j =
+        grind_qf only
+          (first.1, second.1, both_above plan j under_i (subst (Under plan j) e under_j)) in
+      sym first.2 ∙ ap plan.index equal ∙ second.2;
+}
+  where
+    root_of : (pointer : Local) (own : Storage)
+        → (promotion plan frame old_types).storage pointer ≡ some own
+        → (id : PartId) × (plan.root pointer ≡ some id) × (storage_of plan frame.context id ≡ own)
+    root_of pointer own found =
+        let it =
+          bind_found (plan.root pointer) (λ id. some (storage_of plan frame.context id)) found in
+        (it.0, it.1, some-injective _ own it.2)
+
+    used : (pointer x : Local) (own : Storage)
+        → (promotion plan frame old_types).storage pointer ≡ some own
+        → Uses own.part x
+        → (id : PartId) × (plan.root pointer ≡ some id) × Holder ready id x
+    used pointer x own found uses =
+        let (id, is_root, e) = root_of pointer own found in
+        (id, is_root,
+          holder ready plan.size x id (ready.roots pointer id is_root).0
+            (subst⁻¹ (λ (it : Storage). Uses it.part x) e uses))

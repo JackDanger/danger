@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that follows its plan gets past the instruction.
+
+mod Alone
+mod Invariant
+mod Preserved
+from Invariant use Holds, Holds-modeled, Holds-unblocked
+from Preserved use IsOver, commits_once, committed_after, preserved
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleX86Thread.Plan use IsFollowed, IsPoised, Plan
+from RattleX86Thread.Setup use IsStill, Outside, Process, Setup, linux
+from RattleX86Thread.Thread use HasEnded, Reaches
+from X86.Init use Bool, false, id, inl, inr, refl, true, ◌≡◌, ◌⊎◌
+from X86.Isa use x86Isa
+from X86User.Machine.Properties use Closed-blocked, Run, Run-Fair
+from X86User.Machine.Step use Activity
+from std.Logic use ⊎_elim, ⊎_map
+
+stays_committed : (activity : Activity) → committed_after activity true ≡ true
+stays_committed (Activity.commit _) = refl
+stays_committed _ = refl
+
+mod _ {setup : Setup} {world : Outside} {plan : Plan} {start : Process} (still : IsStill world)
+    (followed : IsFollowed setup world plan) (poised : IsPoised setup plan.Before start)
+    (run : Run x86Isa setup.config linux world start) where
+  abbrev HoldsAt : Bool → ℕ → Type 0
+  HoldsAt committed t = Holds setup world plan committed (run.state t)
+
+  abbrev Arrives : Type 0
+  Arrives = (t : ℕ) × IsOver setup plan (run.state t)
+
+  so_far : (t : ℕ)
+      → ((u : ℕ) × (u ≤ t) × IsOver setup plan (run.state u))
+        ⊎ ((committed : Bool) × HoldsAt committed t)
+  so_far zero = inr (false,
+      rw run.first (record {
+        is_alone = poised.is_alone;
+        owes = rw poised.thread (refl, poised.kernel, poised.seen);
+      }))
+  so_far (suc t) =
+      let next : suc t ≡ t + 1 = omega in
+      elim (so_far t) [
+        | inl (u, earlier, over) ↦ inl (u, omega, over)
+        | inr (_, holds) ↦
+            ⊎_map (λ over. (t + 1, omega, over)) (λ later. (_, rw (← next) at later))
+              (preserved still followed holds (run.step t))
+      ]
+
+  after_commit : (t : ℕ) → HoldsAt true t → (wait : ℕ) → Arrives ⊎ HoldsAt true (t + wait)
+  after_commit t holds zero = let same : t + 0 ≡ t = omega in inr (rw same holds)
+  after_commit t holds (suc wait) =
+      let next : t + suc wait ≡ t + wait + 1 = omega in
+      ⊎_elim inl
+        (λ later.
+          ⊎_map (λ over. (_, over)) (λ last. rw next (rw stays_committed at last))
+            (preserved still followed later (run.step (t + wait))))
+        (after_commit t holds wait)
+
+  commits : (t : ℕ) {committed : Bool}
+      → HoldsAt committed t
+      → ((run.label t).activity ≡ Activity.commit 0)
+        ⊎ (Closed-blocked linux world (run.state t) 0 ≡ true)
+      → (run.label t).activity ≡ Activity.commit 0
+  commits t holds = ⊎_elim id λ blocked. absurd (cc only (blocked, Holds-unblocked holds))
+
+  -- A fair run commits twice, and can't start the second instruction until the first is over.
+  arrives : Run-Fair run → Arrives
+  arrives fair =
+      let (first, _, turn) = fair.runs 0 0 in
+      let (second, later, again) = fair.runs 0 (first + 1) in
+      let between : first + 1 + (second - (first + 1)) ≡ second = omega only later in
+      let never : ¬ HoldsAt true second = λ holds. cc only (
+        commits_once still followed holds {task = (run.label second).task}
+          {next = run.state (second + 1)} (rw (← commits second holds again) (run.step second))) in
+      elim (so_far first) [
+        | inl (t, _, over) ↦ (t, over)
+        | inr (_, holds) ↦ elim (preserved still followed holds (run.step first)) [
+          | inl over ↦ (_, over)
+          | inr next ↦
+              ⊎_elim id (λ last. absurd (never (rw between at last)))
+                (after_commit _ (rw (commits first holds turn) at next) (second - (first + 1)))
+        ]
+      ]
+
+pub step : (setup : Setup) (world : Outside) (plan : Plan) (start : Process)
+    → IsStill world
+    → IsFollowed setup world plan
+    → IsPoised setup plan.Before start
+    → Reaches setup.config world start λ end. IsPoised setup plan.After end ⊎ HasEnded plan.Ends end
+step setup world plan start still followed poised run = (arrives still followed poised run,
+    λ t.
+      ⊎_map id (λ (_, holds). (holds.is_alone.is_running, Holds-modeled holds still))
+        (so_far still followed poised run t))

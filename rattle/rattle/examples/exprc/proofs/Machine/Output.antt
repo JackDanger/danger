@@ -1,0 +1,119 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing the low byte of the stack's top.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.exprc.crate.proofs.Lists use as_bytes-append
+from Rattle.exprc.crate.proofs.Machine.Memory use slot_is_writable, toNat-pointer
+from Rattle.exprc.specs.Machine use Code, IsAt, Process, Registers, Setting, U64, pointer, unsigned
+from Rattle.exprc.specs.Process use
+    Trace, Wrote, bytes_written, is_write, moved_nothing, output, raised_signal, writes,
+    writes_succeed
+from RattleLemmas.Memory use can_read, load_bytes
+from RattleX86Thread.Instructions use Accepts, AsksToWrite, IsSent, writing
+from RattleX86Thread.Setup use IsStill
+from RattleX86Words.Proofs.Words use word_arithmetic
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Init use
+    List, [], eqBits, eqNat, false, inl, inr, ne_of_beq_false, none, refl, some, true, ◌#◌, ◌++◌,
+    ◌==◌, ◌∷◌, ◌≡◌
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.BitVec
+from X86.Std.List use get?
+from X86User.Abi.Limits use taskSize
+from X86User.Linux.External.Signature use Param-truncate
+from X86User.Linux.Interface use Request, SyscallReply
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event
+from X86User.Proofs.Basics use all_append, flatMap_append
+from std.List use append_assoc
+
+pub is_still : IsStill writes_succeed
+is_still = record { never_moves = λ _ _ moves. moves; owes_nothing = λ _. refl }
+
+abbrev pub printing : Byte → Request
+printing byte = writing (1 # 64) [ byte ] (1 # 64)
+
+mod _ {x : Setting} {start : Process} {code : Code} {g : Registers} {top : U64} {stack : List U64}
+    {out : Trace} (it : IsAt x start code g (top ∷ stack) out) where
+  abbrev place : ℕ
+  place = unsigned (pointer (top ∷ stack))
+
+  is_readable : can_read (x.setup.permissions place) ≡ true
+  is_readable = rw (slot_is_writable x top stack it.stack_fits place omega omega)
+
+  low_byte : unsigned top % 256 % 256 ≡ it.memory place
+  unfolding load_bytes
+  low_byte =
+      let small : it.memory place < 256 =
+        rw (← it.is_ready.shows place is_readable) (BitVec.toNat_lt _) in
+      omega only (it.has_stack.0, small)
+
+  in_memory : (index : ℕ) (byte : Byte)
+      → get? [ Bits.ofNat 8 (unsigned top % 256) ] index ≡ some byte
+      → (can_read (x.setup.permissions (place + index)) ≡ true)
+        × (Bits.toNat byte ≡ it.memory (place + index))
+  in_memory zero byte found =
+      let first : place + 0 ≡ place = omega in
+      let same : byte ≡ Bits.ofNat 8 (unsigned top % 256) = cc in
+      rw (first, same, BitVec.toNat_ofNat) (is_readable, low_byte)
+  in_memory (suc _) _ found = absurd cc
+
+  pub asks :
+      get g Gpr.rax ≡ 1 # 64
+      → get g Gpr.rdi ≡ 1 # 64
+      → get g Gpr.rsi ≡ pointer (top ∷ stack)
+      → get g Gpr.rdx ≡ 1 # 64
+      → AsksToWrite x.setup it.user.gpr it.memory (1 # 64) [ Bits.ofNat 8 (unsigned top % 256) ]
+  unfolding Param-truncate taskSize word_arithmetic
+  asks rax rdi rsi rdx = rw it.gpr (record {
+    call = rax;
+    file = rw rdi;
+    count = rw rdx;
+    is_low = rw rsi (omega only (toNat-pointer (top ∷ stack)));
+    in_memory = rw rsi in_memory;
+  })
+
+mod _ where
+  unfolding output bytes_written is_write writes moved_nothing raised_signal word_arithmetic
+
+  pub accepts : (byte : Byte) → Accepts writes_succeed (1 # 64) [ byte ] (1 # 64)
+  unfolding isErrno
+  accepts _ = record {
+    describes = refl;
+    will_reply = refl;
+    can_reply = (record { result = 1 # 64; outputs = []; signal = none },
+        record { no_outputs = refl; at_most = inr omega }, λ _. (refl, refl));
+    no_signal = λ _ replies. (replies refl).1;
+  }
+
+  pub took_one : (byte : Byte) (reply : SyscallReply)
+      → IsSent 1 reply
+      → writes_succeed.Replies tt 0 (printing byte) reply tt
+      → reply.result ≡ 1 # 64
+  took_one _ reply sent replies =
+      let moved : ((reply.result == 0 # 64) ≡ false) × (isErrno reply.result ≡ false) =
+        grind_qf only (replies refl).0 in
+      let most : unsigned reply.result ≤ 1 = elim sent.at_most [
+        | inl failed ↦ absurd (cc (failed, moved.1))
+        | inr most ↦ most
+      ] in
+      BitVec.ext _ _ (omega only (most, ne_of_beq_false (unsigned reply.result) 0 moved.0))
+
+  pub wrote_one : (done : List ℕ) (out : Trace) (next : ℕ) (reply : SyscallReply)
+      → let call = printing (Bits.ofNat 8 next) in
+        Wrote done out
+        → reply.result ≡ 1 # 64
+        → Wrote
+            (done ++ [ next ])
+            ((out ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ])
+  unfolding isErrno
+  wrote_one _ _ _ _ wrote one = (rw (all_append, all_append, wrote.0),
+      rw (append_assoc, flatMap_append, wrote.1, one, as_bytes-append))
+
+  pub none_left : Bits.msb (BitVec.sub (1 # 64) (1 # 64)) ≡ false
+  unfolding Bits.msb BitVec.sub
+  none_left = refl

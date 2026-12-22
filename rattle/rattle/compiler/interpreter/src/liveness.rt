@@ -1,0 +1,473 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The state graph an exploration keeps to check `p ~> q` properties: whenever `p` holds, `q`
+//! holds then or later, on every run that is weakly fair to each fair thread. As in the
+//! prototype's `check.rs`, a property fails where a run can end, or only unfair threads can move,
+//! before `q`; or where a strongly connected set of states without `q` is one a fair run can stay
+//! in forever. It checks `eventually always p` too, which fails where a run can stop without `p`,
+//! or where a fair run can stay forever among states some of which lack `p`. A fair run is weakly
+//! fair to each fair thread and, as in `check.rs`, strongly fair to each action: receiving from one
+//! sender, or any step of a thread whose proc is strongly fair.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const UNSET: usize = usize::MAX;
+
+/// A step from one state to another: the thread that took it, the picks that script it, whether
+/// an atomic access in it took a write older than the latest, and its strongly fair action.
+#[derive(Clone, Drop)]
+struct Edge {
+    to: usize,
+    thread: u32,
+    picks: Vec<u32>,
+    is_stale: bool,
+    action: u64,
+}
+
+/// The action of a step that strong fairness doesn't cover.
+pub(crate) const NO_ACTION: u64 = u64::MAX;
+
+/// The action of a strongly fair thread's step that received nothing: the whole thread is one
+/// action, as `check.rs` tracks a strongly fair process like a receive from one more sender.
+pub(crate) const WHOLE_THREAD: u64 = u32::MAX as u64;
+
+/// The action of the thread's step: receiving from `sender`, or `WHOLE_THREAD`.
+pub(crate) fn action(thread: u32, sender: u64) -> u64 {
+    ((thread as u64) << 32) | (sender & WHOLE_THREAD)
+}
+
+/// Whether a run that stays inside `members` forever can take the step. One that reads a stale
+/// write cannot: as in `check.rs`, every write becomes visible to every thread eventually.
+fn stays(edge: &Edge, members: &HashSet<usize>) -> bool {
+    !edge.is_stale && members.contains(&edge.to)
+}
+
+#[derive(Default, Drop)]
+pub(crate) struct Graph {
+    edges: Vec<Vec<Edge>>,
+    /// For each state, the threads that could step there, as bits.
+    enabled: Vec<u64>,
+    /// For each property, whether `p` and `q` hold in each state.
+    holds: Vec<Vec<(bool, bool)>>,
+    /// For each property, the states from which a run can end with `q` false.
+    ends: Vec<Vec<bool>>,
+    /// For each `eventually always` property, whether it holds in each state.
+    persistent: Vec<Vec<bool>>,
+}
+
+/// How a property fails: the state where `p` held, the picks from there through states that never
+/// have `q`, and then, if it cycles, how many of those picks are a loop that repeats forever.
+#[derive(Drop)]
+pub(crate) struct Violation {
+    pub(crate) trigger: usize,
+    pub(crate) picks: Vec<u32>,
+    pub(crate) looped: Option<usize>,
+    pub(crate) why: &'static str,
+}
+
+fn bit(thread: u32) -> u64 {
+    if thread < 64 { 1u64 << thread } else { 0 }
+}
+
+fn edges_of(edges: &[Vec<Edge>], state: usize) -> &[Edge] {
+    edges.get(state).map_or(&[][..], |found| &found[..])
+}
+
+impl Graph {
+    pub(crate) fn new(properties: usize, persistence: usize) -> Self {
+        let mut graph = Graph::default();
+        for _ in 0..properties {
+            graph.holds.push(Vec::new());
+            graph.ends.push(Vec::new());
+        }
+        for _ in 0..persistence {
+            graph.persistent.push(Vec::new());
+        }
+        graph
+    }
+
+    /// A new state, with whether each property's `p` and `q` hold in it, and each `eventually
+    /// always` property.
+    pub(crate) fn add_state(&mut self, truths: &[(bool, bool)], persists: &[bool]) {
+        self.edges.push(Vec::new());
+        self.enabled.push(0);
+        for (k, holds) in self.holds.iter_mut().enumerate() {
+            holds.push(truths.get(k).copied().unwrap_or((false, false)));
+        }
+        for ends in self.ends.iter_mut() {
+            ends.push(false);
+        }
+        for (k, persistent) in self.persistent.iter_mut().enumerate() {
+            persistent.push(persists.get(k).copied().unwrap_or(false));
+        }
+    }
+
+    /// The first way `eventually always` property `k` fails, given which threads are fair: a
+    /// state without it where only unfair threads can move, or a loop a weakly fair run can take
+    /// forever through a state without it.
+    pub(crate) fn check_persistent(&self, property: usize, fair: u64) -> Option<Violation> {
+        let persistent = self.persistent.get(property)?;
+        let outside: Vec<bool> = persistent.iter().map(|holds| !holds).collect();
+        for (id, is_outside) in outside.iter().enumerate() {
+            let enabled = self.enabled.get(id).copied().unwrap_or(0);
+            if *is_outside && enabled != 0 && enabled & fair == 0 {
+                return Some(Violation {
+                    trigger: id,
+                    picks: Vec::new(),
+                    looped: None,
+                    why: "it does not hold where only threads without fairness can move, and they may never do so",
+                });
+            }
+        }
+        let everywhere = vec![true; outside.len()];
+        let (members, entry) = self.fair_component(&everywhere, Some(&outside), fair)?;
+        let picks = self.fair_cycle(entry, &members, fair);
+        let looped = picks.len();
+        Some(Violation {
+            trigger: entry,
+            picks,
+            looped: Some(looped),
+            why: "a weakly fair run leaves it again and again",
+        })
+    }
+
+    /// The thread could step in the state, whatever its step did.
+    pub(crate) fn enable(&mut self, state: usize, thread: u32) {
+        if let Some(enabled) = self.enabled.get_mut(state) {
+            *enabled |= bit(thread);
+        }
+    }
+
+    pub(crate) fn add_edge(&mut self, from: usize, to: usize, thread: u32, picks: Vec<u32>, is_stale: bool, action: u64) {
+        if let Some(edges) = self.edges.get_mut(from) {
+            let same = edges.iter().position(|edge| edge.to == to && edge.thread == thread && edge.action == action);
+            match same {
+                None => edges.push(Edge { to, thread, picks, is_stale, action }),
+                Some(index) => {
+                    if let Some(edge) = edges.get_mut(index) {
+                        if edge.is_stale && !is_stale {
+                            *edge = Edge { to, thread, picks, is_stale, action };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A run can end from the state with the property's `q` false.
+    pub(crate) fn may_end(&mut self, property: usize, state: usize) {
+        if let Some(end) = self.ends.get_mut(property).and_then(|ends| ends.get_mut(state)) {
+            *end = true;
+        }
+    }
+
+    /// The first way the property fails, given which threads are fair.
+    pub(crate) fn check(&self, property: usize, fair: u64) -> Option<Violation> {
+        let holds = self.holds.get(property)?;
+        let ends = self.ends.get(property)?;
+        let count = self.edges.len();
+        let mut from = vec![UNSET; count];
+        let mut pending = vec![false; count];
+        let mut queue = VecDeque::new();
+        for (id, (p, q)) in holds.iter().enumerate() {
+            if *p && !*q {
+                pending[id] = true;
+                queue.push_back(id);
+            }
+        }
+        while let Some(at) = queue.pop_front() {
+            for edge in edges_of(&self.edges, at) {
+                let index = edge.to;
+                let has_q = holds.get(index).is_some_and(|(_, q)| *q);
+                if !has_q && pending.get(index) == Some(&false) {
+                    pending[index] = true;
+                    from[index] = at;
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        let chain_to = |entry: usize| -> (usize, Vec<u32>) {
+            let mut states = Vec::new();
+            let mut at = entry;
+            while let Some(&before) = from.get(at) {
+                if before == UNSET {
+                    break;
+                }
+                states.push(at);
+                at = before;
+            }
+            states.reverse();
+            let mut picks = Vec::new();
+            let mut previous = at;
+            for state in states {
+                picks.extend_from_slice(self.picks_between(previous, state));
+                previous = state;
+            }
+            (at, picks)
+        };
+        for id in 0..count {
+            if pending.get(id) != Some(&true) {
+                continue;
+            }
+            let enabled = self.enabled.get(id).copied().unwrap_or(0);
+            let why = if ends.get(id) == Some(&true) {
+                "a run can end before the goal holds"
+            } else if enabled != 0 && enabled & fair == 0 {
+                "only threads without fairness can move, and they may never do so"
+            } else {
+                continue;
+            };
+            let (trigger, picks) = chain_to(id);
+            return Some(Violation { trigger, picks, looped: None, why });
+        }
+        let (members, entry) = self.fair_component(&pending, None, fair)?;
+        let (trigger, mut picks) = chain_to(entry);
+        let cycle = self.fair_cycle(entry, &members, fair);
+        let looped = cycle.len();
+        picks.extend(cycle);
+        Some(Violation {
+            trigger,
+            picks,
+            looped: Some(looped),
+            why: "a weakly fair run cycles forever without the goal",
+        })
+    }
+
+    fn picks_between(&self, from: usize, to: usize) -> &[u32] {
+        edges_of(&self.edges, from)
+            .iter()
+            .find(|edge| edge.to == to)
+            .map_or(&[][..], |edge| &edge.picks[..])
+    }
+
+    /// The fair threads that never step inside the states and are never unable to there: a run
+    /// that stays among them forever is unfair to each.
+    fn starved(&self, members: &HashSet<usize>, fair: u64) -> u64 {
+        let mut stepped = 0u64;
+        let mut sometimes_disabled = 0u64;
+        for state in members.iter() {
+            sometimes_disabled |= !self.enabled.get(*state).copied().unwrap_or(0);
+            for edge in edges_of(&self.edges, *state) {
+                if stays(edge, members) {
+                    stepped |= bit(edge.thread);
+                }
+            }
+        }
+        fair & !stepped & !sometimes_disabled
+    }
+
+    /// The actions that some state among `members` offers and no step that stays among them
+    /// takes: a run that stays there forever is not strongly fair to them.
+    fn starved_actions(&self, members: &HashSet<usize>) -> HashSet<u64> {
+        let mut offered = HashSet::new();
+        let mut taken = HashSet::new();
+        for state in members.iter() {
+            for edge in edges_of(&self.edges, *state) {
+                if edge.action == NO_ACTION || edge.is_stale {
+                    continue;
+                }
+                offered.insert(edge.action);
+                if stays(edge, members) {
+                    taken.insert(edge.action);
+                }
+            }
+        }
+        offered.retain(|action| !taken.contains(action));
+        offered
+    }
+
+    /// A strongly connected set of `inside` states with a step inside it, where every fair thread
+    /// either steps or is sometimes unable to, and every action offered there is taken there: a
+    /// fair run can stay there forever. As in `check.rs`, a set that starves an action loses the
+    /// states that offer it, and what is left is searched again. With `required`, the set must
+    /// hold one of its states, which is then the entry.
+    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>, fair: u64) -> Option<(HashSet<usize>, usize)> {
+        let mut regions = vec![inside.to_vec()];
+        while let Some(region) = regions.pop() {
+            for component in self.components(&region) {
+                let members: HashSet<usize> = component.iter().copied().collect();
+                let has_step = component
+                    .iter()
+                    .any(|state| edges_of(&self.edges, *state).iter().any(|edge| stays(edge, &members)));
+                if !has_step || self.starved(&members, fair) != 0 {
+                    continue;
+                }
+                let starved = self.starved_actions(&members);
+                if !starved.is_empty() {
+                    let mut rest = vec![false; region.len()];
+                    for state in component.iter() {
+                        let offers = edges_of(&self.edges, *state).iter().any(|edge| starved.contains(&edge.action));
+                        if let Some(kept) = rest.get_mut(*state) {
+                            *kept = !offers;
+                        }
+                    }
+                    regions.push(rest);
+                    continue;
+                }
+                let entry = match required {
+                    None => component.first().copied(),
+                    Some(required) => component.iter().copied().find(|state| required.get(*state) == Some(&true)),
+                };
+                if let Some(entry) = entry {
+                    return Some((members, entry));
+                }
+            }
+        }
+        None
+    }
+
+    /// The picks of a loop from `entry` back to it inside `members` that, for each fair thread,
+    /// takes one of its steps or passes a state where it cannot step, and takes each action that
+    /// a step inside `members` takes.
+    fn fair_cycle(&self, entry: usize, members: &HashSet<usize>, fair: u64) -> Vec<u32> {
+        let mut picks = Vec::new();
+        let mut at = entry;
+        for thread in 0..64u32 {
+            if fair & bit(thread) == 0 {
+                continue;
+            }
+            let is_disabled = |state: usize| self.enabled.get(state).is_some_and(|it| it & bit(thread) == 0);
+            let is_steps = members.iter().any(|state| {
+                edges_of(&self.edges, *state)
+                    .iter()
+                    .any(|edge| edge.thread == thread && stays(edge, members))
+            });
+            if !is_steps && is_disabled(at) {
+                continue;
+            }
+            let goal = |edge: &Edge| {
+                if is_steps { edge.thread == thread } else { is_disabled(edge.to) }
+            };
+            if let Some((path, end)) = self.shortest(at, members, &goal) {
+                picks.extend(path);
+                at = end;
+            }
+        }
+        let mut actions: Vec<u64> = members
+            .iter()
+            .flat_map(|state| edges_of(&self.edges, *state).iter())
+            .filter(|edge| edge.action != NO_ACTION && stays(edge, members))
+            .map(|edge| edge.action)
+            .collect();
+        actions.sort_unstable();
+        actions.dedup();
+        for wanted in actions {
+            let goal = |edge: &Edge| edge.action == wanted;
+            if let Some((path, end)) = self.shortest(at, members, &goal) {
+                picks.extend(path);
+                at = end;
+            }
+        }
+        if at != entry || picks.is_empty() {
+            let back = |edge: &Edge| edge.to == entry;
+            if let Some((path, _)) = self.shortest(at, members, &back) {
+                picks.extend(path);
+            }
+        }
+        picks
+    }
+
+    /// The picks of a shortest walk inside `members` from `from` that ends with an edge `goal`
+    /// accepts, and the state it ends in.
+    fn shortest(&self, from: usize, members: &HashSet<usize>, goal: &dyn Fn(&Edge) -> bool) -> Option<(Vec<u32>, usize)> {
+        let mut parent: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut queue = VecDeque::from([from]);
+        let mut seen = HashSet::from([from]);
+        while let Some(at) = queue.pop_front() {
+            for (index, edge) in edges_of(&self.edges, at).iter().enumerate() {
+                if !stays(edge, members) {
+                    continue;
+                }
+                if goal(edge) {
+                    let mut segments: Vec<&[u32]> = vec![&edge.picks[..]];
+                    let mut cursor = at;
+                    while cursor != from {
+                        let Some(&(before, taken)) = parent.get(&cursor) else {
+                            break;
+                        };
+                        if let Some(step) = edges_of(&self.edges, before).get(taken) {
+                            segments.push(&step.picks[..]);
+                        }
+                        cursor = before;
+                    }
+                    let mut picks = Vec::new();
+                    for segment in segments.iter().rev() {
+                        picks.extend_from_slice(segment);
+                    }
+                    return Some((picks, edge.to));
+                }
+                if seen.insert(edge.to) {
+                    parent.insert(edge.to, (at, index));
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        None
+    }
+
+    /// The strongly connected components of the `inside` states, by Tarjan's algorithm with an
+    /// explicit stack.
+    fn components(&self, inside: &[bool]) -> Vec<Vec<usize>> {
+        let count = self.edges.len();
+        let mut index = vec![UNSET; count];
+        let mut low = vec![UNSET; count];
+        let mut on_stack = vec![false; count];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut found = Vec::new();
+        let mut next = 0usize;
+        for start in 0..count {
+            if inside.get(start) != Some(&true) || index.get(start) != Some(&UNSET) {
+                continue;
+            }
+            let mut calls: Vec<(usize, usize)> = vec![(start, 0)];
+            index[start] = next;
+            low[start] = next;
+            next += 1;
+            stack.push(start);
+            on_stack[start] = true;
+            while let Some(&(at, edge)) = calls.last() {
+                let at_index = at;
+                if let Some(step) = edges_of(&self.edges, at).get(edge) {
+                    if let Some(top) = calls.last_mut() {
+                        top.1 = edge + 1;
+                    }
+                    let to_index = step.to;
+                    if step.is_stale || inside.get(to_index) != Some(&true) {
+                        continue;
+                    }
+                    if index.get(to_index) == Some(&UNSET) {
+                        index[to_index] = next;
+                        low[to_index] = next;
+                        next += 1;
+                        stack.push(step.to);
+                        on_stack[to_index] = true;
+                        calls.push((step.to, 0));
+                    } else if on_stack.get(to_index) == Some(&true) {
+                        low[at_index] = low[at_index].min(index[to_index]);
+                    }
+                    continue;
+                }
+                calls.pop();
+                if let Some(&(parent, _)) = calls.last() {
+                    let parent_index = parent;
+                    low[parent_index] = low[parent_index].min(low[at_index]);
+                }
+                if low.get(at_index) == index.get(at_index) {
+                    let mut component = Vec::new();
+                    while let Some(member) = stack.pop() {
+                        if let Some(flag) = on_stack.get_mut(member) {
+                            *flag = false;
+                        }
+                        component.push(member);
+                        if member == at {
+                            break;
+                        }
+                    }
+                    found.push(component);
+                }
+            }
+        }
+        found
+    }
+}

@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Accesses to a word that other threads see.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Width
+from Rattle.parts.specs.Spells use RealMem
+from Rattle.x64.specs.Exec use exec, put, synced
+from Rattle.x64.specs.Instr use instr
+use Rattle.x64.specs.Operand as O
+from Rattle.x64.specs.Operand use addr
+from Rattle.x64.specs.State use Core, State, address
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.specs.Values use Flags, alu_flags, alu_val, blank, known
+from Rattle.x64.types use AluOp, Inst, Mem-Type as Mem, SyncOp
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use
+    Sized, W-wide, Whole, bits_of, bytes_of, low_of, put_of, sized_w, tmem, view, word_of
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Instructions use gpr, mem, perform, to_gpr, to_mem, write_back
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use at, load, set_flags, set_gpr, set_mem, store
+from RattleLemmas.Proofs.Instructions.Running use move_ran, reading2_ran, reading3_ran
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLemmas.Proofs.Tests use eq_of_eqb, eqb_comm, false_of_not, true_of_not
+from RattleLemmas.Widths use Width as Wd, bits, bytes
+from RattleLemmas.Words use low_part
+from RattleLists.Cases use not_none, same_some
+from RattleX86Execution.Accesses use IsLockable
+from RattleX86Execution.Environment use CanFault, Environment, Post, Wp
+from RattleX86Execution.Proofs.Representation use
+    Represents-with_flags, Represents_gpr_fits, Represents_of_some, Represents_of_state
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp-setFlags, Wp-when, Wp_weaken
+from RattleX86Execution.Representation use Executes, Represents
+from RattleX86Instructions.Operands use after_write, with_lock as the-with_lock
+from RattleX86Instructions.Proofs.Addresses use
+    IsLockable-Size-bytes, Represents-IsAddress, Represents-load_fits, Wp-modifyMem, Wp-readMem
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-ofNumber, IsRegister-rax, Represents-set_gpr_same, Wp-readGpr, Wp-writeGpr
+from RattleX86Words.Proofs.Sizes use pow-Size-bytes
+from RattleX86Words.Proofs.Words use toNat-cond, toNat-ofNat_of_lt, toNat-zext_wider
+from X86.Arith.Scalar use AluOp-apply, Sign-extend, addFlags, resultFlags, subFlags
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, ofNat, toNat
+use X86.Base.Size as Z
+from X86.Base.Size use bytes as Size-bytes
+use X86.Insn.General.Exchange
+from X86.Insn.General.Exchange use compareExchange
+use X86.Insn.General.Move
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use
+    RegMem-read, RegMem-rmwDest, RegMem-write, RegMemImm-read, RmwDest-flagsFirst, RmwDest-modify,
+    TwoOperands-left, TwoOperands-readRight, memFlagsFirst, modifyMem, readReg, writeReg
+from X86.Sem.Registers use setFlags
+from X86.State.Regs use Regs
+from X86.Std.BitVec use add, sub
+use X86.Syntax.Operand as X
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Aligned : SyncOp → Wd → Mem → Reg → S.Instr → Type 1
+Aligned o w a g j =
+    (E : Environment) (c : Core) (pc : ℕ) (r : Regs) (m : Contents) (d : Core)
+    → Represents view E c pc r m
+    → CanFault E m
+    → address c.gpr a % bytes w ≡ 0
+    → perform (synced o w a g) c ≡ some d
+    → Wp E (Instr.exec j) r m λ _ r' m'. Represents view E d pc r' m'
+
+aligned : (o : SyncOp) (w : Width) (a : Mem) (g : Reg) (j : S.Instr)
+    → Aligned o (width w) a g j
+    → Executes view X.Encoding.legacy (exec (Inst.Sync o w a g)) j
+unfolding exec
+aligned o w a g j k = record {
+  out = λ E on c pc r m s h fr e _.
+      let t = eqb (address c.gpr a % bytes (width w)) 0 in
+      let on : Core → Option State =
+        λ u. perform (synced o (width w) a g) u >>= λ d. some (at pc d) in
+      by_bind (only_if t c) on e λ u y z.
+        let x = only_if_found t c y in
+        by_bind (perform (synced o (width w) a g) c) (λ d. some (at pc d)) (ap on x.1 ∙ z)
+          λ d p q.
+            Wp_weaken (k E c pc r m d h fr (eq_of_eqb _ _ x.0) p)
+              λ _ r' m' i. Represents_of_state q i;
+}
+
+abbrev stored : Core → ℕ → Mem → ℕ → Core
+stored c n a v = set_mem c (store_bytes c.mem n (address c.gpr a) v)
+
+-- The row writes the register first, and the machine writes memory first.
+traded : (c : Core) (g n : ℕ) (a : Mem) (x v : ℕ) (f : Flags) {d : Core}
+    → write_back c [ to_gpr g, to_mem a n ] (some ([ x, v ], f)) ≡ some d
+    → (store c n (address c.gpr a) v ≡ some (stored c n a v))
+      × (some (set_flags (set_gpr (stored c n a v) g x) f) ≡ some d)
+traded c g n a x v f {d} = go (allowed can_write c.perm n (address c.gpr a))
+  where
+    go : (b : Bool)
+        → (only_if b (set_flags (set_gpr (stored c n a v) g x) f) >>= some) ≡ some d
+        → (only_if b (stored c n a v) ≡ some (stored c n a v))
+          × (some (set_flags (set_gpr (stored c n a v) g x) f) ≡ some d)
+    go true e = (refl, e)
+    go false e = absurd (not_none e)
+
+mod _ {E : Environment} {c : Core} {pc : ℕ} {r : Regs} {m : Contents} where
+  W-added : {n : ℕ} {d : Core}
+      → Represents view E c pc r m
+      → (a b x : Bits n) → some (set_flags c (known (addFlags a b x blank))) ≡ some d
+      → Wp E (setFlags (addFlags a b x)) r m λ _ r' m'. Represents view E d pc r' m'
+  unfolding addFlags resultFlags
+  W-added h a b x e = Wp-setFlags _ (
+      Represents_of_some e (
+        Represents-with_flags h refl
+          (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })))
+
+  W-compared : {n : ℕ} {d : Core}
+      → Represents view E c pc r m
+      → (a b x : Bits n) → some (set_flags c (known (subFlags a b x blank))) ≡ some d
+      → Wp E (setFlags (subFlags a b x)) r m λ _ r' m'. Represents view E d pc r' m'
+  unfolding subFlags resultFlags
+  W-compared h a b x e = Wp-setFlags _ (
+      Represents_of_some e (
+        Represents-with_flags h refl
+          (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })))
+
+mod _ {s : Z.Size} {w : Wd} (z : Sized s w) where
+  cut_right : {A : Type 0} (F : (n : ℕ) → Bits n → Bits n → A) (a b : ℕ)
+      → F (Z.bits s) (ofNat (Z.bits s) a) (ofNat (Z.bits s) b)
+        ≡ F (bits w) (ofNat (bits w) a) (ofNat (bits w) (low_part w b))
+  cut_right F a b =
+      ap (F (Z.bits s) (ofNat (Z.bits s) a)) (sym (word_of z b))
+      ∙ ap (λ n. F n (ofNat n a) (ofNat n (low_part w b))) (bits_of z)
+
+  eighth : Z.bits s / 8 ≡ bytes w
+  unfolding Size-bytes
+  eighth = bytes_of z
+
+  mod _ {E : Environment} {c : Core} {pc : ℕ} {r : Regs} {m : Contents}
+      (h : Represents view E c pc r m) where
+    loaded : (a v : ℕ) → load c (bytes w) a ≡ some v → toNat (ofNat (Z.bits s) v) ≡ v
+    loaded a v e = toNat-ofNat_of_lt _ v (
+        omega (rw (← (bytes_of z)) at (Represents-load_fits h (bytes w) a e), (pow-Size-bytes s).0))
+
+    placed : (a v b : ℕ)
+        → load c (bytes w) a ≡ some v
+        → after_write s b (toNat (ofNat (Z.bits s) v)) ≡ put w b v
+    placed a v b e = put_of z b _ ∙ ap (put w b) (loaded a v e)
+
+    W-locked : {old v : ℕ} {Q : Post (Bits (Z.bits s))}
+        → CanFault E m
+        → (a : Mem) → RealMem a
+        → address c.gpr a % bytes w ≡ 0
+        → (f : Bits (Z.bits s) → Bits (Z.bits s)) → load c (bytes w) (address c.gpr a) ≡ some old
+        → toNat (f (ofNat (Z.bits s) old)) ≡ v
+        → store c (bytes w) (address c.gpr a) v ≡ some (stored c (bytes w) a v)
+        → ((m' : Contents)
+            → Represents view E (stored c (bytes w) a v) pc r m'
+            → Q (ofNat (Z.bits s) old) r m')
+        → Wp E (modifyMem X.Lock.locked (addr a) f) r m Q
+    W-locked fr a ha al f x y u k =
+        Wp-modifyMem h fr (Represents-IsAddress h (tmem a ha)) eighth
+          (the-with_lock (subst IsLockable (bytes_of z) (IsLockable-Size-bytes s)) al) f x
+          (ap (store c (bytes w) (address c.gpr a)) y ∙ u) k
+
+  mod _ (a : Mem) (g : Reg) (ha : RealMem a) (hg : g.n < 16) where
+    whole :
+        Whole s
+        → Aligned SyncOp.Load w a g
+            (S.Instr.move (S.Move.mov s (X.TwoOperands.reg (O.low g) (X.RegMemImm.mem (addr a)))))
+    unfolding Instr.exec Move.run TwoOperands-left TwoOperands-readRight RegMemImm-read RegMem-write
+        writeReg
+    whole u E c pc r m d h fr al x =
+        move_ran (mem a (bytes w)) (to_gpr g.n) (λ v. v) c x
+          λ v y q. Wp-bind (
+            Wp-readMem s h fr (Represents-IsAddress h (tmem a ha)) (bytes_of z) y
+              (W-wide s u h (IsRegister-ofNumber hg) _ (loaded h _ v y) q))
+
+    swap :
+        Aligned SyncOp.Swap w a g
+          (S.Instr.exchange (S.Exchange.xchg s (X.RegMem.mem (addr a)) (O.low g)))
+    unfolding Instr.exec Exchange.run RegMem-rmwDest RmwDest-modify readReg writeReg
+    swap E c pc r m d h fr al x =
+        reading2_ran (mem a (bytes w)) (gpr g.n) [ to_gpr g.n, to_mem a (bytes w) ]
+          (λ old b f. some ([ put w b old, low_part w b ], f)) c x
+          λ old b y p q.
+            let t = traded c g.n (bytes w) a (put w b old) (low_part w b) c.flags q in
+            Wp-bind (
+              Wp-readGpr s h (IsRegister-ofNumber hg) refl (
+                Wp-bind (
+                  W-locked h fr a ha al _ y
+                    (low_of z _ (Represents_gpr_fits h g.n hg) ∙ ap (low_part w) (same_some p)) t.0
+                    λ m' k.
+                      Wp-writeGpr s k (IsRegister-ofNumber hg) _
+                        (placed h _ old _ y ∙ ap (λ u. put w u old) (same_some p))
+                        λ _ i. Represents_of_some t.1 i)))
+
+    plus :
+        Aligned SyncOp.Add w a g
+          (S.Instr.exchange (S.Exchange.xadd s (X.RmwDest.mem X.Lock.locked (addr a)) (O.low g)))
+    unfolding Instr.exec Exchange.run readReg writeReg memFlagsFirst alu_val alu_flags AluOp-apply
+    plus E c pc r m d h fr al x =
+        reading2_ran (mem a (bytes w)) (gpr g.n) [ to_gpr g.n, to_mem a (bytes w) ]
+          (λ old b f. some ([ put w b old, alu_val AluOp.Add 0 w old (low_part w b) ],
+            alu_flags AluOp.Add 0 w old (low_part w b)))
+          c x
+          λ old b y p q.
+            let v = alu_val AluOp.Add 0 w old (low_part w b) in
+            let t =
+              traded c g.n (bytes w) a (put w b old) v (alu_flags AluOp.Add 0 w old (low_part w b))
+                q in
+            Wp-bind (
+              Wp-readGpr s h (IsRegister-ofNumber hg) (same_some p) (
+                Wp-bind (
+                  Wp-pure tt (
+                    Wp-bind (
+                      W-locked h fr a ha al _ y (cut_right (λ n i j. toNat (add i j)) old b) t.0
+                        λ m' k. Wp-bind (
+                          Wp-writeGpr s k (IsRegister-ofNumber hg) _
+                            (placed h _ old _ y ∙ ap (λ u. put w u old) (same_some p))
+                            λ _ i. W-added i _ _ _ (
+                              ap
+                                (λ f. some (
+                                  set_flags (set_gpr (stored c (bytes w) a v) g.n (put w b old)) f))
+                                (cut_right (λ n i j. known (addFlags i j (add i j) blank)) old b)
+                              ∙ t.1)))))))
+
+    compare :
+        Aligned SyncOp.CompareSwap w a g
+          (S.Instr.exchange (S.Exchange.cmpxchg s (X.RmwDest.mem X.Lock.locked (addr a)) (O.low g)))
+    unfolding Instr.exec Exchange.run compareExchange RmwDest-flagsFirst memFlagsFirst readReg
+        alu_flags AluOp-apply
+    compare E c pc r m d h fr al x =
+        reading3_ran (gpr 0) (mem a (bytes w)) (gpr g.n) [ to_gpr 0, to_mem a (bytes w) ]
+          (λ e old b f. some ([ cond (eqb (low_part w e) old) e (put w e old),
+              cond (eqb (low_part w e) old) (low_part w b) old ],
+            alu_flags AluOp.Cmp 0 w (low_part w e) old))
+          c x
+          λ e old b o y p q.
+            let n = Z.bits s in
+            let same = eqb (low_part w e) old in
+            let v = cond same (low_part w b) old in
+            let t =
+              traded c 0 (bytes w) a (cond same e (put w e old)) v
+                (alu_flags AluOp.Cmp 0 w (low_part w e) old) q in
+            let test : eqb (toNat (ofNat n old)) (toNat (ofNat n e)) ≡ same =
+              ap₂ eqb (loaded h _ old y)
+                (low_of z e (rw (← (same_some o)) (Represents_gpr_fits h 0 omega)))
+              ∙ eqb_comm old (low_part w e) in
+            let last : (u : ℕ)
+                → u ≡ cond same e (put w e old)
+                → some (
+                    set_flags (set_gpr (stored c (bytes w) a v) 0 u) (
+                      known
+                        (subFlags (ofNat n e) (ofNat n old) (sub (ofNat n e) (ofNat n old)) blank)))
+                  ≡ some d =
+              λ u is.
+                ap₂ (λ i f. some (set_flags (set_gpr (stored c (bytes w) a v) 0 i) f)) is
+                  (cut_right (λ k i j. known (subFlags j i (sub j i) blank)) old e)
+                ∙ t.1 in
+            Wp-bind (
+              Wp-readGpr s h IsRegister-rax (same_some o) (
+                Wp-bind (
+                  Wp-pure tt (
+                    Wp-bind (
+                      Wp-readGpr s h (IsRegister-ofNumber hg) (same_some p) (
+                        Wp-bind (
+                          W-locked h fr a ha al _ y
+                            (toNat-cond (eqb (toNat (ofNat n old)) (toNat (ofNat n e))) (ofNat n b)
+                                (ofNat n old)
+                              ∙ λ i.
+                                  cond (test i)
+                                    (low_of z b
+                                      (rw (← (same_some p)) (Represents_gpr_fits h g.n hg)) i)
+                                    (loaded h _ old y i))
+                            t.0
+                            λ m' k. Wp-bind (
+                              Wp-when _
+                                (λ u.
+                                  Wp-writeGpr s k IsRegister-rax _
+                                    (placed h _ old _ y ∙ ap (λ i. put w i old) (same_some o))
+                                    λ _ i. W-compared i _ _ _ (
+                                      last _ (
+                                        ap (λ (j : Bool). cond j e (put w e old))
+                                          (sym (false_of_not _ u) ∙ test))))
+                                λ u. W-compared (Represents-set_gpr_same 0 k) _ _ _ (
+                                  last _ (
+                                    same_some o
+                                    ∙ ap (λ (j : Bool). cond j e (put w e old))
+                                        (sym (true_of_not _ u) ∙ test)))))))))))
+
+narrow : (n : Z.Size32Down) {w : Wd}
+    → Sized (Z.Size32Down-size n) w
+    → Z.bits (Z.Size32Down-size n) ≤ 32
+    → (a : Mem) (g : Reg) → RealMem a
+    → g.n < 16
+    → Aligned SyncOp.Load w a g (
+        S.Instr.move
+          (S.Move.extend S.Sign.unsigned Z.Size16Up.b32 (O.gpr g) n (X.RegMem.mem (addr a))))
+unfolding Instr.exec Move.run RegMem-read Sign-extend
+narrow n {w} z l a g ha hg E c pc r m d h fr al x =
+    move_ran (mem a (bytes w)) (to_gpr g.n) (λ v. v) c x
+      λ v y q. Wp-bind (
+        Wp-readMem _ h fr (Represents-IsAddress h (tmem a ha)) (bytes_of z) y (
+          W-wide Z.Size.b32 (λ i j. refl) h (IsRegister-ofNumber hg) _
+            (toNat-zext_wider 32 _ l ∙ loaded z h _ v y) q))
+
+pub sync : (o : SyncOp) (w : Width) (a : Mem) (g : Reg)
+    → RealMem a
+    → g.n < 16
+    → Executes view X.Encoding.legacy (exec (Inst.Sync o w a g)) (instr (Inst.Sync o w a g))
+sync SyncOp.Load Width.W8 a g ha hg =
+    aligned _ _ a g _ (narrow Z.Size32Down.b8 Sized.s8 omega a g ha hg)
+sync SyncOp.Load Width.W16 a g ha hg =
+    aligned _ _ a g _ (narrow Z.Size32Down.b16 Sized.s16 omega a g ha hg)
+sync SyncOp.Load w a g ha hg = aligned _ w a g _ (whole (sized_w w) a g ha hg λ i j. refl)
+sync SyncOp.Swap w a g ha hg = aligned _ w a g _ (swap (sized_w w) a g ha hg)
+sync SyncOp.Add w a g ha hg = aligned _ w a g _ (plus (sized_w w) a g ha hg)
+sync SyncOp.CompareSwap w a g ha hg = aligned _ w a g _ (compare (sized_w w) a g ha hg)

@@ -1,0 +1,434 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `munmap` waits for the thread's stores to land, then removes the pages or fails.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, Provides, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Stay, Then, Wp
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use
+    absent_grants_nothing, after_unmapping, by_cases, contains_is, opens_no_part
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Movable use
+    FixesFrom, IsOwn, in_reach_is_own, lifting_fixes, still_leaving, still_movable
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Steps use
+    Repages, after_claim, changes_space, gives, handed_over, has_claimed, new_task, no_change,
+    page_span, same_pages, wp_allocate, wp_remapping
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Updates use
+    frames_rise, lifted, page_updates, unmap_rewrites
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    accounts_allocation, assigned_own, own_task, wp_bind, wp_demand, wp_fail, wp_fail_if, wp_get,
+    wp_pure, wp_request, wp_weaken, wp_when
+from Rattle.linux.specs.Lemmas.Follows.Scene use Scene, Sees, Setup, allocator_of, processor_of
+from Rattle.linux.specs.Lemmas.Follows.Signals.Return use wp_unless_ending
+from Rattle.linux.specs.Lemmas.Follows.Space use Growth, is_read_only, layout_of, layout_with
+from Rattle.linux.specs.Lemmas.Services use by_its_number, register
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use unmaps, whole_pages
+from RattleThreads.Machine use
+    Phase, Task, answered, by_kernel, charged, entered, in_kernel, keeps_pages, removes_pages
+from RattleThreads.Runs use is_unmapping, stays, then_steps
+use X86.Base.Bits
+from X86.Base.Bits use ofNat, toNat
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, ◌#◌, ◌==◌
+from X86.Proofs.Basics use and_left
+from X86.State.Regs use rax, rdi, rsi
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Flags use flagIf
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use AllocVerdict
+from X86User.Linux.Mm.Allocator use AllocResult, allocateAt, failRefused
+from X86User.Linux.Mm.Mmap use munmap
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use nowhere, pagesFor
+from X86User.Linux.Mm.Pages use
+    MmState-sealedIn, MmState-surelyUnmapped, State-clip, State-spacePages, onPages, spareVdso,
+    unmap
+from X86User.Linux.Mm.Placement use
+    AllocRequest-barred, AllocRequest-fits, AllocRequest-inRoom, AllocRequest-outcome,
+    AllocRequest-place, AllocRequest-sparesGap
+from X86User.Linux.Mm.Remapping use endBeforeUnmapping, remapping
+from X86User.Linux.Monad use drain, getMm, negErrno, returnZero, syscallArgs, void
+from X86User.Linux.State use AllocRequest, MmState, PageRange, Scope-alone, State, SyscallArgs
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq, ◌>>◌
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub no_common_page : (a b : PageRange)
+    → ((page : ℕ) → PageRange.contains a page ≡ true → PageRange.contains b page ≡ false)
+    → PageRange.disjoint a b ≡ true
+unfolding PageRange.contains PageRange.disjoint
+no_common_page a b apart = grind_qf only (apart (max a.first b.first))
+
+abbrev error_given : (usual : ℕ) (others : List ℕ) → Option ℕ → ℕ
+error_given usual others code = Option.getD (Option.filter (List.contains others) code) usual
+
+holds_at_first : (first count : ℕ) (test : ℕ → Bool)
+    → 0 < count
+    → List.all (List.range' first count) test ≡ true
+    → test first ≡ true
+holds_at_first _ zero _ never _ = absurd omega
+holds_at_first _ (suc _) _ _ holds = and_left _ _ holds
+
+is_zero : from_bits i64 (toNat (0 # 64)) ≡ pos 0
+unfolding x86_user-specs-Proofs-Unfold-all
+is_zero = refl
+
+mod _ (start size : U64) (is_aligned : toNat start % 4096 ≡ 0) (is_positive : 0 < toNat size) where
+  abbrev pub part : PageRange
+  part = PageRange.of start size
+
+  abbrev pub region : Range
+  region = range (toNat start) (toNat size)
+
+  abbrev pub InBounds : Type 0
+  InBounds = 0 < part.first × part.first + part.count < 2 ^ 35
+
+  pub is_part : (address : ℕ)
+      → in_range (whole_pages region) address ≡ PageRange.contains part (address / 4096)
+  unfolding PageRange.of
+  is_part address = page_span part (toNat start) (toNat size) address omega refl
+
+  pub has_a_page : 0 < part.count
+  unfolding PageRange.of pagesFor
+  has_a_page = omega
+
+  -- What the call's own checks find.
+  pub record PassesChecks : Type 0 where
+    skips_nothing : flagIf (start == 0 # 64) (ofNat 64 4096) ≡ 0 # 64
+    has_size :
+        (kernel : State) → size == 0 # 64 || State-spacePages kernel ≤ᵇ PageRange.stop part ≡ false
+    is_above_zero : Bits.ult (0 # 64) size ≡ true
+    same_start : BitVec.add start (0 # 64) ≡ start
+    same_size : BitVec.sub size (0 # 64) ≡ size
+    pub on_boundary : Bits.field start 0 12 ≡ 0
+    pub does_not_wrap : PageRange.wraps part ≡ false
+    pub is_inside : (kernel : State) → State-clip kernel part ≡ part
+
+  pub passes_checks : InBounds → PassesChecks
+  unfolding PageRange.of PageRange.wraps State-clip State-spacePages pagesFor flagIf BitVec.◌>>>◌
+      Bits.ult BitVec.add BitVec.sub Bits.field Bits.slice Bits.zext BitVec.setWidth BitVec.toNat
+      BitVec.ofNat
+  passes_checks (is_above, is_below) = record {
+    skips_nothing = let nonzero : start == 0 # 64 ≡ false = grind_qf in rw nonzero;
+    has_size = λ _. grind_qf;
+    is_above_zero = grind_qf;
+    same_start = BitVec.ext _ _ omega;
+    same_size = BitVec.ext _ _ omega;
+    on_boundary = omega;
+    does_not_wrap = grind_qf;
+    is_inside = λ kernel.
+        let fits : min part.count (State-spacePages kernel - 1 - part.first) ≡ part.count =
+          grind_qf in
+        rw fits;
+  }
+
+  mod _ (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers)
+      (cause : SyscallArgs) where
+    abbrev at_phase : Phase → (is_drained : Bool) → Stay setup
+    at_phase phase is_drained =
+        record (entering setup id (in_kernel registers (unmaps region) phase)) {
+          local.is_drained = is_drained;
+        }
+
+    abbrev Gives : U64 → Stay setup → Type 0
+    Gives = HasResult slot registers (unmaps region)
+
+    mod _ (is_drained : Bool) {now : Scene setup}
+        (sees : Sees slot (at_phase entered is_drained).local now) where
+      is_in_reach : (address : ℕ)
+          → in_range (whole_pages region) address ≡ true
+          → now.process.mapped address || now.process.leaving address ≡ true
+      is_in_reach address inside = (sees.sound id).unmapping address (
+          ap (λ (task : Task (processor_of setup)). is_unmapping task address) (own_task sees refl)
+          ∙ inside)
+
+      is_own : (address : ℕ)
+          → in_range (whole_pages region) address ≡ true
+          → IsOwn setup.loading (layout_of now.kernel) now.reserved address
+      is_own address inside =
+          in_reach_is_own sees.scene.layout sees.scene.leaving address (is_in_reach address inside)
+
+      page_is_own : (page : ℕ)
+          → PageRange.contains part page ≡ true
+          → (is_read_only (Table.get now.kernel.pages page) ≡ false)
+            × (is_some (Table.get now.kernel.pages page) ≡ true)
+      page_is_own page inside =
+          let same : page * 4096 / 4096 ≡ page = omega in
+          let own =
+            is_own (page * 4096)
+              (is_part (page * 4096) ∙ ap (PageRange.contains part) same ∙ inside) in
+          (rw same at own.0.1, rw same at own.1)
+
+      is_placed : (page : ℕ) → PageRange.contains part page ≡ true → 0 < page × page + 1 < 2 ^ 35
+      is_placed page inside = sees.scene.layout.is_low page (page_is_own page inside).1
+
+      in_bounds : InBounds
+      in_bounds =
+          ((is_placed part.first (grind_qf only (contains_is part part.first, has_a_page))).0,
+            omega (has_a_page,
+              (is_placed (part.first + part.count - 1)
+                (grind_qf only (contains_is part (part.first + part.count - 1), has_a_page))).1))
+
+      is_outside : PageRange.disjoint part now.kernel.vdso ≡ true
+      is_outside = no_common_page part now.kernel.vdso λ page inside.
+          grind_qf only (sees.scene.layout.has_vdso.has_pages page, (page_is_own page inside).0)
+
+      is_there : List.all (PageRange.toList part) (MmState-surelyUnmapped now.kernel.mm) ≡ true → ⊥
+      unfolding MmState-surelyUnmapped
+      is_there gone =
+          let inside : PageRange.contains part part.first ≡ true =
+            grind_qf only (contains_is part part.first, has_a_page) in
+          grind_qf only (holds_at_first part.first part.count _ has_a_page gone,
+            (page_is_own part.first inside).1)
+
+    abbrev wanted : AllocRequest
+    wanted = AllocRequest.unmap cause part
+
+    abbrev GivesAfter : (usual : ℕ) (others : List ℕ) → AllocResult → Stay setup → Type 0
+    GivesAfter _ _ (AllocResult.granted _ _) = Gives (0 # 64)
+    GivesAfter usual others (AllocResult.refused _ code) =
+        Gives (negErrno (error_given usual others code))
+
+    mod _ {now : Scene setup} (sees : Sees slot (at_phase entered true).local now) where
+      abbrev mm : MmState
+      mm = now.kernel.mm
+
+      abbrev Settles : Option PageRange → U64 → Type 0
+      Settles found result =
+          Then slot (at_phase entered true) now
+            (record now.kernel { mm = handed_over wanted (λ _. unmap part) mm found }) now.events
+            (Gives result)
+
+      keeps_them : (word : U64) → Settles none word
+      keeps_them word =
+          let result = from_bits i64 (toNat word) in
+          let task = (at_phase (answered result) true).local.task in
+          (_,
+            changes_space (at_phase entered true) sees
+              (handed_over wanted (λ _. unmap part) mm none)
+              (record (no_change now) {
+                tasks = assigned now.process.tasks id task;
+                ledger = charged now.process.ledger (unmaps region);
+              })
+              task none
+              (then_steps id sees.scene.is_running
+                (by_kernel (own_task sees refl) (keeps_pages result (sees.knows.drained refl)))
+                stays)
+              (new_task (at_phase entered true) sees task refl refl refl refl)
+              (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+              (λ _ _ _ found. inl found) (λ _ _ never. absurd (false≢true never)) refl
+              (same_pages (at_phase entered true) sees refl
+                (after_claim (at_phase entered true) sees refl refl))
+              tt
+              (accounts_allocation sees.scene.ledger _ (wanted, none) refl refl
+                (omega, omega, omega, omega, omega)),
+            gives slot id registers (unmaps region) true word _ refl refl)
+
+      drops_pages : {growth : Growth} (within : ℕ → Bool)
+          → ((address : ℕ) → within address ≡ PageRange.contains part (address / 4096))
+          → ((address : ℕ)
+              → within address ≡ true
+              → IsOwn setup.loading (layout_of now.kernel) now.reserved address)
+          → Repages slot now
+              (layout_with now.kernel.vdsoMap (lifted wanted (unmap part mm)))
+              now.reserved
+              (λ address. not (within address) && now.process.mapped address)
+              (λ address. not (within address) && now.process.leaving address)
+              (λ other address. not (within address) && now.process.stable other address)
+              now.process.memory.ram now.process.has_stack now.process.main_stack growth
+      drops_pages within is_within all_own =
+          let fixes : FixesFrom mm.nextFrame (layout_of now.kernel)
+              (layout_with now.kernel.vdsoMap (lifted wanted (unmap part mm))) =
+            lifting_fixes now.kernel.vdsoMap wanted (unmap part mm)
+              (unfold page_updates in (refl, omega, omega)) unfold page_updates in refl in
+          let no_fewer : mm.nextFrame ≤ (lifted wanted (unmap part mm)).nextFrame =
+            unfold page_updates in frames_rise wanted (unmap part mm) in
+          record {
+            is_layout =
+                after_unmapping sees.scene.layout
+                  (let it = unmap_rewrites now.kernel.vdsoMap part mm in
+                    record { same_vdso = it.same_vdso; pages = it.pages; exact = it.exact })
+                  no_fewer within is_within (λ address inside. (all_own address inside).0)
+                  (λ _ never. absurd (false≢true never))
+                  (has_claimed (at_phase entered true) sees refl refl);
+            movable =
+                still_movable sees.scene.layout sees.scene.movable {first = mm.nextFrame}
+                  now.reserved.holder _ fixes (λ _ found. grind_qf only found) λ _ held. held;
+            leaving = still_leaving _ _ _ sees.scene.leaving fixes λ address stays.
+                (grind_qf only stays,
+                  grind_qf only (stays, is_within address,
+                    (unmap_rewrites now.kernel.vdsoMap part mm).pages (address / 4096)),
+                  λ found. grind_qf only found, λ it. it);
+            keeps_memory = record {
+              same_bytes = λ _ _. refl;
+              same_frames = λ _ _ _. refl;
+              new_pages = λ _ off on. absurd (grind_qf only (off, on));
+              fewer_spare = λ _ it. it;
+              less_stable = λ _ _ found. grind_qf only found;
+            };
+            keeps_stable = λ _ _ is_stable found. grind_qf only (is_stable, found);
+            keeps_holders = λ _ _ _ it. it;
+          }
+
+      removes_them : Settles (some part) (0 # 64)
+      removes_them =
+          let task = (at_phase (answered (pos 0)) true).local.task in
+          (_,
+            changes_space (at_phase entered true) sees
+              (handed_over wanted (λ _. unmap part) mm (some part))
+              (record (no_change now) {
+                tasks = assigned now.process.tasks id task;
+                ledger = charged now.process.ledger (unmaps region);
+                mapped = λ address.
+                    not (in_range (whole_pages region) address) && now.process.mapped address;
+                leaving = λ address.
+                    not (in_range (whole_pages region) address) && now.process.leaving address;
+                stable = λ other address.
+                    not (in_range (whole_pages region) address) && now.process.stable other address;
+              })
+              task none
+              (then_steps id sees.scene.is_running
+                (by_kernel (own_task sees refl) (removes_pages (pos 0) (sees.knows.drained refl)))
+                stays)
+              (new_task (at_phase entered true) sees task refl refl refl refl)
+              (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+              (opens_no_part setup.loading (unmap_rewrites now.kernel.vdsoMap part mm)
+                λ kind _. absent_grants_nothing kind)
+              (λ _ _ never. absurd (false≢true never)) (unfold page_updates in refl)
+              (drops_pages (in_range (whole_pages region)) is_part (is_own true sees)) tt
+              (accounts_allocation sees.scene.ledger _ (wanted, some part) refl refl
+                (omega, omega, omega, omega, omega)),
+            gives slot id registers (unmaps region) true (0 # 64) _ is_zero refl)
+
+    asks_allocator : {Fails : ℕ → Stay setup → Type 0} (usual : ℕ) (others : List ℕ)
+        → Wp slot
+            (GivesAfter usual others)
+            Fails
+            (allocateAt (allocator_of setup) (λ _. wanted) (unmap part))
+            (at_phase entered true)
+    unfolding allocateAt AllocRequest-sparesGap AllocRequest-outcome AllocRequest-place
+        AllocRequest-fits AllocRequest-inRoom AllocRequest-barred
+    asks_allocator _ _ =
+        wp_allocate nowhere none (λ _. wanted) (λ _. unmap part)
+          λ now sees. elim [
+            | AllocVerdict.allow _ ↦
+                by_cases (MmState-sealedIn now.kernel.mm part)
+                  (λ sealed. rw sealed (keeps_them sees _)) λ free. rw free (removes_them sees)
+            | AllocVerdict.refuse _ ↦ keeps_them sees _
+          ]
+
+    spares_vdso : {Fails : ℕ → Stay setup → Type 0} {Returns : Unit {0} → Stay setup → Type 0}
+        → Returns tt (at_phase entered true)
+        → Wp slot Returns Fails (spareVdso part) (at_phase entered true)
+    unfolding spareVdso
+    spares_vdso h = wp_bind _ _ (wp_get λ _ sees. wp_demand _ (is_outside true sees) h)
+
+    unmaps_pages :
+        PassesChecks
+        → Wp slot
+            (λ (_ : Unit {0}). Gives (0 # 64))
+            (λ code. Gives (negErrno code))
+            (munmap (allocator_of setup) cause start size)
+            (at_phase entered true)
+    unfolding munmap onPages getMm failRefused
+    unmaps_pages it =
+        rw (it.skips_nothing, it.same_start, it.same_size)
+          (wp_bind _ _ (
+            wp_get λ first _. wp_bind _ _ (
+              wp_fail_if _ _ (λ never. absurd (false≢true (sym (it.has_size first.kernel) ∙ never)))
+                λ _.
+                  wp_when _ _
+                    (λ _. wp_bind _ _ (
+                      wp_fail_if _ _
+                        (λ never. absurd (grind_qf only (never, it.on_boundary, it.does_not_wrap)))
+                        λ _. wp_bind _ _ (
+                          wp_get λ now _. rw (it.is_inside now.kernel) (
+                            wp_bind _ _ (
+                              wp_when _ _
+                                (λ _. wp_bind _ _ (
+                                  spares_vdso (
+                                    wp_bind _ _ (
+                                      wp_bind _ _ (
+                                        wp_get λ _ sees. wp_pure (
+                                          wp_when _ _
+                                            (λ _. wp_bind _ _ (
+                                              wp_weaken
+                                                (asks_allocator
+                                                  {Fails = λ code. Gives (negErrno code)} _ _)
+                                                (elim [
+                                                  | AllocResult.granted _ _ ↦ λ _ holds. wp_pure (
+                                                      wp_fail_if _ _
+                                                        (λ never. absurd (grind_qf only never))
+                                                        λ _. holds)
+                                                  | AllocResult.refused _ _ ↦
+                                                      λ _ holds. wp_fail _ holds
+                                                ])
+                                                λ _ _ holds. holds))
+                                            λ gone.
+                                              absurd (is_there true sees (grind_qf only gone))))))))
+                                λ never. absurd (grind_qf only (never, has_a_page)))))))
+                    λ never. absurd (false≢true (sym never ∙ it.is_above_zero)))))
+
+    unmaps_unless_ending :
+        Wp slot Gives
+          (λ code. Gives (negErrno code))
+          (do
+            endBeforeUnmapping slot part
+            remapping slot (λ _. part) (returnZero (munmap (allocator_of setup) cause start size)))
+          (at_phase entered false)
+    unfolding endBeforeUnmapping drain returnZero void
+    unmaps_unless_ending = wp_bind _ _ (
+        wp_bind _ _ (
+          wp_request KernelReq.drain (
+            wp_bind _ _ (
+              wp_get λ _ sees.
+                let rest : Wp slot Gives (λ code. Gives (negErrno code))
+                    (remapping slot (λ _. part)
+                      (returnZero (munmap (allocator_of setup) cause start size)))
+                    (at_phase entered true) =
+                  wp_remapping _ _ refl refl (
+                    wp_bind _ _ (
+                      wp_weaken (unmaps_pages (passes_checks (in_bounds true sees)))
+                        (λ _ _ holds. wp_pure holds) λ _ _ holds. holds)) in
+                wp_when _ _ (λ _. wp_bind _ _ (wp_unless_ending refl λ _ _ _. wp_pure rest))
+                  λ _. rest))))
+
+pub provides_munmap : (setup : Setup) → Provides setup Sysno.munmap
+unfolding doSyscall syscallArgs
+provides_munmap setup slot id registers context service is_context is_number is_service _ =
+    let value = register registers in
+    let number : value rax ≡ 11 = is_number ∙ unfold x86_user-specs-Proofs-Unfold-all in refl in
+    let (fit, same) =
+      only_if_found (eqb (value rdi % 4096) 0 && ltb 0 (value rsi))
+        (unmaps (range (value rdi) (value rsi)))
+        (by_its_number registers 11 service number is_service) in
+    let start = ap toNat (is_context.same_gpr rdi cc cc) in
+    let size = ap toNat (is_context.same_gpr rsi cc cc) in
+    subst
+      (λ it.
+        Wp slot (HasResult slot registers it) (λ code. HasResult slot registers it (negErrno code))
+          (doSyscall (allocator_of setup) Scope-alone slot context Sysno.munmap)
+          (entering setup id (in_kernel registers it entered)))
+      (ap₂ (λ a b. unmaps (range a b)) start size ∙ same)
+      (unmaps_unless_ending (Table.get context.gpr rdi) (Table.get context.gpr rsi)
+        (grind_qf only (fit, start)) (grind_qf only (fit, size)) setup slot id registers
+        (record { call = Sysno.munmap; args = syscallArgs context }))

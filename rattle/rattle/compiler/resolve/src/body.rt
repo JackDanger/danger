@@ -1,0 +1,796 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The names in a body, apart from its variables.
+
+pub(crate) mod decimal;
+mod sizes;
+mod value;
+
+ghost { from Rattle.resolve.specs.Bodies use AreMethods, CanResolve, IsValue, Resolves };
+ghost { from Rattle.resolve.specs.Terms use AddsGoalsAmong };
+ghost { from Rattle.types.specs.Closure.Closed use IsClosed };
+ghost { from Rattle.types.specs.Known use IsIn, IsItem, Keeps };
+ghost { from Rattle.types.specs.Ranges use AddsGoals, HasAll, count };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::collect::blocks::Blocks;
+use crate::definitions::Home;
+use crate::headers::unsized_trait;
+use crate::names::{Namespace, Target};
+use crate::resolver::Shape;
+use crate::scope::{Elision, Numbers, Scope, no_arguments, written_instance, written_method};
+use crate::terms::{Arguments, trait_of};
+use crate::update::changes::TRAITS;
+use crate::{Definitions, Error, Feature, Method};
+use base::{ItemId, SmallVec, Span};
+use std::marker::Model;
+use syntax::{Block, Expr, Path, Segment, Type};
+use types::proved::Inference;
+use types::{Goal, Head, IntTy, Item, ItemKind, Items, Lifetime, Scalar, Settings, Ty, Visibility};
+
+/// What a path in an expression or a pattern names.
+#[derive(Drop)]
+pub enum Value {
+    /// A function, a constant or a static, with an argument for each of its parameters.
+    Item(ItemId, SmallVec<Ty>),
+    /// A variant of this type. A struct is variant 0.
+    Constructor(Ty, u32),
+    ConstParameter(Ty),
+}
+
+#[derive(Drop)]
+pub struct BodyScope<'a> {
+    /// It is large, and the passes hand it on by value.
+    scope: Box<Scope<'a>>,
+    item: ItemId,
+    /// The trait that the enclosing impl implements.
+    own_trait: Option<ItemId>,
+
+    /// Of a constant or a static.
+    value: Option<Expr<'a>>,
+    /// These are found when the first is entered.
+    blocks: Option<Blocks>,
+}
+
+impl<'a> Model for BodyScope<'a> {
+    ghost { from Rattle.resolve.specs.Bodies use BodyScope };
+    ghost { from Rattle.resolve.specs.Scopes use items_of };
+
+    ghost Value = { BodyScope };
+
+    ghost BodyScope = {
+        λ scope item own_trait value blocks. record {
+          items = items_of scope;
+          item = item;
+          types = scope.type_count;
+        }
+    };
+}
+
+/// Where a scope was before it entered a block.
+#[derive(Clone, Copy)]
+pub struct Outside {
+    module: ItemId,
+    hidden_parameters: usize,
+}
+
+impl<'a> BodyScope<'a> {
+    /// It is `None` unless the items are closed, and `item` is one of the crate's own. Every later
+    /// call takes the same `types`.
+    pub fn new(definitions: &'a Definitions, item: ItemId, types: &mut Inference) -> Option<Self>
+        ensures keeps { Keeps definitions.now.items types.old types.new }
+        ensures is {
+            IfSome result (λ it.
+              (it.items ≡ definitions.now.items)
+              × (it.item ≡ item)
+              × IsItem definitions.now.items item
+              × (it.types ≤ count types.new.table))
+        }
+    {
+        let home = definitions.home(item)?;
+        let items = definitions.items();
+        if !items.is_closed_with_traits() {
+            return None;
+        }
+        let header = items.find_known(item)?;
+
+        let mut scope = Box::new(Scope::new(definitions, home.module));
+        scope.inherit(types, header);
+        let mut own_trait = None;
+        if let Some(id) = home.owner {
+            let owner = items.find_known(id)?;
+            scope.enter(types, owner);
+            own_trait = implemented_trait(owner).or(unsized_trait(items, id));
+        }
+
+        scope.start_body();
+        types.infer_bare_levels();
+        scope.site = Some((item, 0));
+        scope.outer_impl = outer_impl(definitions, home);
+
+        Some(BodyScope {
+            scope,
+            item,
+            own_trait,
+            value: None,
+            blocks: None,
+        })
+    }
+
+    pub fn item(&self) -> ItemId
+        ensures { result ≡ self.now.item }
+    {
+        self.item
+    }
+
+    pub fn items(&self) -> &'a Items
+        ensures { result.now ≡ self.now.items }
+    {
+        self.scope.items()
+    }
+
+    pub fn is_in_library(&self) -> bool {
+        self.scope.definitions().is_library()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.scope.settings()
+    }
+
+    /// Whether the contract of the crate's `main` would still hold if it printed.
+    pub fn main_may_print(&self) -> bool {
+        self.scope.main_may_print()
+    }
+
+    /// From here on, adds what the body looks up to `list`, for [`crate::Changes::touches`].
+    pub fn record_reads(&mut self, list: Vec<ItemId>)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.record_reads(list);
+        self.scope.note_read(self.item);
+        if let Some(id) = self.scope.outer_impl {
+            self.scope.note_read(id);
+        }
+        self.scope.note_first_name(TRAITS);
+    }
+
+    /// Brings the items of a block that has some into scope.
+    pub fn enter_block(&mut self, block: Block<'a>) -> Result<Outside, Error>
+        ensures { self.new ≡ self.old }
+    {
+        let module = self
+            .module_of(block)
+            .ok_or(Error::Unsupported(Feature::ItemInConstant))?;
+        let outside = Outside {
+            module: self.scope.module(),
+            hidden_parameters: self.scope.hidden_parameters.len(),
+        };
+
+        self.enter(module);
+        Ok(outside)
+    }
+
+    pub fn leave_block(&mut self, outside: Outside)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.set_module(outside.module);
+        self.scope.show_parameters(outside.hidden_parameters);
+    }
+
+    /// Whether the block that was just entered hides an outer variable with this name.
+    pub fn hides_variable(&mut self, name: &str) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.has_own_name(name, Namespace::Values)
+    }
+
+    /// For the value of a constant or a static, which shares its file's tree.
+    pub fn start_value(&mut self, value: Expr<'a>)
+        ensures { self.new ≡ self.old }
+    {
+        self.value = Some(value);
+    }
+
+    /// For a const argument that is checked alone. It is written in this module, if that isn't the item's.
+    pub fn start_number(&mut self, module: Option<ItemId>)
+        ensures { self.new ≡ self.old }
+    {
+        self.blocks = Some(Blocks::none());
+        if let Some(inner) = module {
+            self.enter_down_to(inner);
+        }
+    }
+
+    /// Gives `Self` its meaning, for a number in the header of a type or an impl.
+    pub fn enter_own_header(&mut self, types: &mut Inference)
+        requires { CanResolve self.old types.old }
+        ensures { Resolves self.old self.new types.old types.new }
+    {
+        let items = self.scope.items();
+        if items.is_closed_with_traits()
+            && let Some(header) = items.find_known(self.item)
+            && matches!(header.kind(), ItemKind::Type(_) | ItemKind::Impl(_))
+        {
+            self.scope.enter(types, header);
+        }
+    }
+
+    fn enter(&mut self, block: ItemId)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.set_module(block);
+        self.scope.hide_parameters();
+        self.scope.note_name(block, TRAITS);
+    }
+
+    fn enter_down_to(&mut self, mut module: ItemId)
+        ensures { self.new ≡ self.old }
+    {
+        let mut blocks = SmallVec::new();
+        while module != self.scope.module()
+            && let Some(outer) = self.scope.definitions().names().around_block(module)
+        {
+            blocks.push(module);
+            module = outer;
+        }
+        for &block in blocks.as_slice().iter().rev() {
+            self.enter(block);
+        }
+    }
+
+    /// A block in a type or a length has none.
+    fn module_of(&mut self, block: Block<'a>) -> Option<ItemId>
+        ensures { self.new ≡ self.old }
+    {
+        if self.blocks.is_none() {
+            let spans = match self.value {
+                Some(value) => value.blocks_with_items(),
+                None => block.all_with_items(),
+            };
+            self.blocks = Some(Blocks::new(self.items().find(self.item)?.path(), spans));
+        }
+        let path = self.blocks.as_ref()?.at(block.span().start())?;
+        let names = self.scope.definitions().names();
+        if names.is_block(path.id()) && !names.has_other_module(path) {
+            Some(path.id())
+        } else {
+            None
+        }
+    }
+
+    /// Lets the body have const arguments that need computing. One that isn't in the list is added,
+    /// and the caller has to compute it and check the body again.
+    pub fn lend_numbers(&mut self, numbers: Numbers)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.numbers = Some(numbers);
+    }
+
+    pub fn take_numbers(&mut self) -> Numbers
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.take_numbers()
+    }
+
+    /// From here on, spans count from this offset in the file.
+    pub fn set_offset(&mut self, offset: u32)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.site = Some((self.item, offset));
+    }
+
+    pub fn note_read(&mut self, id: ItemId)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.note_read(id);
+    }
+
+    /// Gives that list back.
+    pub fn take_reads(&mut self) -> Option<Vec<ItemId>>
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.take_reads()
+    }
+
+    pub fn can_see(&self, visibility: Visibility) -> bool {
+        self.scope
+            .definitions()
+            .names()
+            .can_see(self.scope.module(), visibility)
+    }
+
+    /// Asks that each type has the traits of its `impl Trait` in a result.
+    pub fn require_promised(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        written: Type<'a>,
+        reals: &[Ty],
+    ) -> Result<(), (Span, Error)>
+        requires ready { CanResolve self.old types.old }
+        requires has { HasAll types.old.table reals.now }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+    {
+        let outcome = self.scope.require_promised(types, written, reals);
+        self.finish(goals);
+        outcome
+    }
+
+    /// It keeps written lifetimes, and `_` is an unknown.
+    pub fn resolve_type(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        written: Type<'a>,
+    ) -> Result<Ty, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let ty = self.scope.ty(types, written);
+        self.finish(goals);
+        ty
+    }
+
+    /// The `count` of `[value; count]`.
+    pub fn resolve_length(
+        &mut self,
+        types: &mut Inference,
+        count: Expr<'a>,
+    ) -> Result<Ty, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.scope
+            .const_expression(types, count, Scalar::Int(IntTy::Usize))
+    }
+
+    /// An argument that `#[rustc_legacy_const_generics]` passes as a const parameter.
+    pub fn resolve_constant(
+        &mut self,
+        types: &mut Inference,
+        value: Expr<'a>,
+        ty: Scalar,
+    ) -> Result<Ty, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.scope.const_expression(types, value, ty)
+    }
+
+    pub fn resolve_const_argument(
+        &mut self,
+        types: &mut Inference,
+        written: syntax::GenericArgument<'a>,
+        ty: Scalar,
+    ) -> Result<Ty, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.scope.const_argument(types, written, ty)
+    }
+
+    /// Whether a type argument is the name of an impl, which needs [`Self::resolve_method_arguments`].
+    pub fn is_impl_name(&mut self, written: Type<'a>) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.is_impl_name(written)
+    }
+
+    /// All of a method's arguments, given those that it inherits and the segment that has its own.
+    pub fn resolve_method_arguments(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        method: &Item,
+        inherited: &[Ty],
+        segment: Segment<'a>,
+    ) -> Result<SmallVec<Ty>, (Span, Error)>
+        requires ready { CanResolve self.old types.old }
+        requires method { IsIn self.old.items method.now }
+        requires inherited { HasAll types.old.table inherited.now }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (HasAll types.new.table) }
+    {
+        self.scope.forget_written();
+        let arguments = self.arguments(types, method, SmallVec::from_slice(inherited), segment);
+        self.finish(goals);
+        arguments
+    }
+
+    /// The lifetimes and levels that `method::<..>` starts with. It gives how many they are.
+    pub fn resolve_method_prefix(
+        &mut self,
+        types: &Inference,
+        method: &Item,
+        segment: Segment<'a>,
+    ) -> Result<usize, (Span, Error)>
+        ensures { self.new ≡ self.old }
+    {
+        let mut written = Arguments::new();
+        let count = self.scope.set_levels(types, method, segment, &mut written)?;
+        self.scope.forget_written();
+        self.scope.note_levels(written.levels.as_slice());
+        Ok(count.saturating_add(self.scope.note_lifetimes(method, segment)?))
+    }
+
+    /// Like [`Self::written_instance`], for the method whose prefix or arguments were resolved last,
+    /// if those gave a lifetime or named a level. `written` has its own types and constants, unless
+    /// `arguments` does.
+    pub fn written_method(
+        &self,
+        types: &mut Inference,
+        method: &Item,
+        arguments: &[Ty],
+        written: &[Ty],
+    ) -> Option<Ty>
+        requires ready { CanResolve self.now types.old }
+        requires arguments { HasAll types.old.table arguments.now }
+        requires written { HasAll types.old.table written.now }
+        ensures keeps { Keeps self.now.items types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        let (lifetimes, levels) = (self.scope.latest_lifetimes(), self.scope.latest_levels());
+        written_method(types, method, arguments, written, lifetimes, levels)
+    }
+
+    /// Whether the body is in a named impl, and that name implements the trait.
+    pub fn is_in_name_of(&self, trait_id: ItemId) -> bool {
+        match self.scope.own_name {
+            Some(name) =>
+                matches!(self.scope.traits_of_name(name), Ok(all) if all.as_slice().contains(&trait_id)),
+            None => false,
+        }
+    }
+
+    /// Whether no type depends on which of a trait's impls is chosen, though there may be several.
+    pub fn only_chooses_code(&self, trait_id: ItemId) -> bool {
+        self.scope.definitions().only_chooses_code(trait_id)
+    }
+
+    /// Whether it or a supertrait has one.
+    pub fn has_associated_type(&self, trait_id: ItemId) -> bool {
+        let definitions = self.scope.definitions();
+        definitions.items().has(trait_id, types::Sort::Trait)
+            && definitions.has_associated_type(trait_id) != Ok(false)
+    }
+
+    /// The caller adds the goals for an item's own bounds.
+    pub fn resolve_value(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+    ) -> Result<Value, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let value = self.value(types, goals, path, Namespace::Values);
+        self.finish(goals);
+        value
+    }
+
+    /// The `Box` of `Box::from`: an item that has forms, and is written with nothing to pick one.
+    pub fn open_origin(&mut self, path: Path<'a>) -> Option<ItemId>
+        ensures { self.new ≡ self.old }
+    {
+        let segments = path.segments();
+        let owner = segments.len().checked_sub(2)?;
+        if path.qualifier().is_some() {
+            return None;
+        }
+        let Ok((Target::Item(id), index)) = self.scope.walk(path, segments.len(), Namespace::Values)
+        else {
+            return None;
+        };
+
+        let is_open = self.scope.definitions().forms.is_origin(id)
+            && index == owner
+            && no_arguments(segments.element(index)).is_ok()
+            && self
+                .scope
+                .parameter_named(segments.element(0).name().as_str())
+                .is_none()
+            && !self.forms_of(id).is_empty();
+        is_open.then_some(id)
+    }
+
+    /// What a `&` to this struct means, if it may end in a `dyn`.
+    pub fn tail_reference_of(&self, id: ItemId) -> Option<ItemId> {
+        self.scope
+            .definitions()
+            .forms
+            .find(id, Shape::TailReference)
+    }
+
+    /// Those of an item's forms that are types or traits of their own. An alias needs no picking.
+    pub fn forms_of(&self, origin: ItemId) -> SmallVec<ItemId> {
+        let (forms, mut found) = (&self.scope.definitions().forms, SmallVec::new());
+        if !forms.is_origin(origin) {
+            return found;
+        }
+        for &form in forms.all() {
+            if form.origin == origin
+                && !matches!(form.shape, Shape::Reference | Shape::TailOuter)
+                && let Some(item) = self.items().find(form.target)
+                && !matches!(item.kind(), ItemKind::Alias(_))
+            {
+                found.push(form.target);
+            }
+        }
+        found
+    }
+
+    /// What an item is a form of, or else the item itself.
+    pub fn origin_of(&self, id: ItemId) -> ItemId {
+        self.scope.definitions().forms.origin_of(id)
+    }
+
+    /// Whether this struct is what `&` before a name with no size means, as in `&Path`.
+    pub fn is_reference_form(&self, id: ItemId) -> bool {
+        let forms = &self.scope.definitions().forms;
+        forms.find(forms.origin_of(id), Shape::Reference) == Some(id)
+    }
+
+    /// Whether the item assumes this trait or a form of it, of something that may be in the type.
+    pub fn assumes_within(&self, types: &Inference, origin: ItemId, ty: Ty) -> bool
+        requires ready { CanResolve self.now types.now }
+        requires has { Has types.now.table ty }
+    {
+        self.scope.assumes_within(types, origin, ty)
+    }
+
+    /// [`Self::resolve_value`], with this form in place of the path's [`Self::open_origin`].
+    pub fn resolve_in_form(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        form: ItemId,
+    ) -> Result<Value, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let value = self.value_in_form(types, goals, path, form);
+        self.finish(goals);
+        value
+    }
+
+    /// Whether a variant's path starts from `Self`, an alias or `<T>`, and not from its enum's own name.
+    pub fn goes_through_type(&mut self, path: Path<'a>) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        let end = path.segments().len();
+        if path.qualifier().is_some() || end == 1 {
+            return path.qualifier().is_some();
+        }
+        let Ok((target, index)) = self.scope.walk(path, end, Namespace::Values) else {
+            return true;
+        };
+        let is_enum = matches!(self.items().find(target.id()), Some(it) if is_definition(it));
+        index.saturating_add(1) < end && !is_enum
+    }
+
+    /// The same for a path before braces, which names a type or a variant.
+    pub fn resolve_braced(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+    ) -> Result<Value, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let value = self.value(types, goals, path, Namespace::Types);
+        self.finish(goals);
+        value
+    }
+
+    /// The type that all but a path's last segment name. This is for [`Error::UnsolvedOwner`]: the
+    /// caller solves the goals, and then calls [`Self::resolve_member`].
+    pub fn resolve_owner(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+    ) -> Result<Ty, (Span, Error)>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let ty = self.owner_type(types, path);
+        self.finish(goals);
+        ty
+    }
+
+    /// The traits that have a member with this name.
+    pub fn traits_with(&self, name: &str) -> Vec<ItemId> {
+        self.scope
+            .definitions()
+            .index()
+            .traits_with(ItemId::root(name))
+            .to_vec()
+    }
+
+    /// From here on, a path through a type doesn't lead to a member of these traits.
+    pub fn rule_out(&mut self, traits: Vec<ItemId>)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.rule_out(traits);
+    }
+
+    pub fn resolve_member(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        owner: Ty,
+    ) -> Result<Value, (Span, Error)>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table owner }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let value = self.member_of_solved(types, goals, path, owner);
+        self.finish(goals);
+        value
+    }
+
+    /// For the function that the latest path named: its lifetimes and arguments as they were written, if
+    /// the path named a lifetime or a level. That has the function's levels too.
+    pub fn written_instance(
+        &self,
+        types: &mut Inference,
+        function: ItemId,
+        arguments: &[Ty],
+    ) -> Option<Ty>
+        requires ready { CanResolve self.now types.old }
+        requires arguments { HasAll types.old.table arguments.now }
+        requires function { IsItem self.now.items function }
+        ensures keeps { Keeps self.now.items types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        let (lifetimes, levels) = (self.scope.latest_lifetimes(), self.scope.latest_levels());
+        if arguments.is_empty()
+            && lifetimes.is_empty()
+            && levels.is_empty()
+            && self.scope.latest_self().is_none()
+        {
+            return None;
+        }
+        written_instance(
+            self.items(),
+            types,
+            function,
+            arguments,
+            lifetimes,
+            levels,
+            self.scope.latest_self(),
+        )
+    }
+
+    /// Whether a lone name in a pattern is a constant or a constructor, and not a new variable.
+    ///
+    /// So is any name that can't be a variable, for which `resolve_value` gives the error.
+    pub fn is_item_pattern(&mut self, name: &str) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        if matches!(name, "Self" | "crate" | "super") || self.scope.is_const_parameter(name) {
+            return true;
+        }
+
+        let module = self.scope.module();
+        self.scope.note_first_name(name);
+        match self
+            .scope
+            .definitions()
+            .names()
+            .first(module, name, Namespace::Values)
+        {
+            Ok(target) => {
+                self.scope.note_read(target.id());
+                !is_function(self.items(), target.id())
+            }
+            Err(error) => error != Error::UnknownName,
+        }
+    }
+
+    /// The visible methods of a type's own impls, or of a parameter's or a `dyn`'s bounds.
+    pub fn add_inherent_methods(
+        &mut self,
+        types: &Inference,
+        name: &str,
+        self_ty: Ty,
+        methods: &mut SmallVec<Method<'a>>,
+    )
+        requires ready { CanResolve self.old types.now }
+        requires methods { AreMethods self.old.items methods.old }
+        requires has { Has types.now.table self_ty }
+        ensures keeps { self.new ≡ self.old }
+        ensures methods { AreMethods self.old.items methods.new }
+    {
+        self.scope
+            .add_inherent_methods(types, self_ty, name, methods)
+    }
+
+    /// The methods with this name of the traits in scope, which include an enclosing impl's.
+    pub fn add_trait_methods(&mut self, name: &str, methods: &mut SmallVec<Method<'a>>)
+        requires methods { AreMethods self.old.items methods.old }
+        requires closed { IsClosed self.old.items }
+        ensures keeps { self.new ≡ self.old }
+        ensures methods { AreMethods self.old.items methods.new }
+    {
+        self.scope.add_trait_methods(self.own_trait, name, methods)
+    }
+
+    /// Whether so many traits have a method of this name that a call shouldn't try them all.
+    #[inline]
+    pub fn is_crowded(&self, name: &str) -> bool {
+        self.scope.has_crowd(name)
+    }
+
+    /// Those that may hold of a type with one of the heads, given the traits that are assumed.
+    pub fn add_methods_for_heads(
+        &mut self,
+        name: &str,
+        likely: (&[Head], &[ItemId]),
+        methods: &mut SmallVec<Method<'a>>,
+    )
+        requires methods { AreMethods self.old.items methods.old }
+        requires closed { IsClosed self.old.items }
+        ensures keeps { self.new ≡ self.old }
+        ensures methods { AreMethods self.old.items methods.new }
+    {
+        self.scope
+            .add_likely_methods(self.own_trait, name, likely, methods)
+    }
+
+    fn finish(&mut self, goals: &mut Vec<Goal>)
+        ensures keeps { self.new ≡ self.old }
+        ensures goals { AddsGoalsAmong self.old.types goals.old goals.new }
+    {
+        self.scope.take_goals(goals);
+        self.scope.recover(Elision::Always(Lifetime::Inferred));
+    }
+}
+
+fn is_definition(item: &Item) -> bool {
+    matches!(item.kind(), ItemKind::Type(_))
+}
+
+fn outer_impl(definitions: &Definitions, home: Home) -> Option<ItemId> {
+    let around = definitions.names().impl_around(home.module)?;
+    match home.owner {
+        Some(owner) if definitions.items().has(owner, types::Sort::Impl) => None,
+        _ => Some(around),
+    }
+}
+
+fn implemented_trait(item: &Item) -> Option<ItemId> {
+    match item.kind() {
+        ItemKind::Impl(it) => trait_of(item.own_table().head_at(it.implements()?)),
+        _ => None,
+    }
+}
+
+fn is_function(items: &Items, id: ItemId) -> bool {
+    matches!(items.find(id), Some(item) if matches!(item.kind(), ItemKind::Function(_)))
+}

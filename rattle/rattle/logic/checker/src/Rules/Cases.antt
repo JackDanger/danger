@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one case can stand for another, and going between several cases and one with ties.
+mod Cases {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleChecker.Places {𝓁} use same_guard
+from RattleChecker.Rules.Damage {𝓁} use damage_fits
+from RattleChecker.Rules.Flags {𝓁} use found_as, has_flag, tie_on
+from RattleChecker.Steps {𝓁} use Binding, Case, Tie, a_tie, tied_case
+from RattleChecker.Tests use Test, always, for_every, is, isn't, passes, ◌&◌
+from RattleTyping.Loans {𝓁} use
+    Key, Loans, Marks, after_end, behind, below, has_key, left, loans_fit, marks, node, only, right,
+    shared_with
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- They have the same guards, and no mark that depends on a flag.
+abbrev pub same_exact : (actual stated : Loans) → Test
+same_exact _ (only _) = always
+same_exact L (node m a b c) =
+    (isn't (marks L).exact.is_empty
+      & isn't m.exact.is_empty
+      & same_guard (marks L).exact.guard m.exact.guard)
+    & same_exact (below left L) a
+    & same_exact (below right L) b
+    & same_exact (below behind L) c
+
+abbrev pub has_flags : (actual stated : List (ℕ × Bool)) → Test
+has_flags actual = for_every λ flag. is (has_flag actual flag)
+
+abbrev pub tie_fits : (known : List (ℕ × Bool)) (actual stated : Tie) → Test
+tie_fits known t u =
+    is (damage_fits t.damage u.damage)
+    & for_every (λ flag. is (has_key t.excluded flag || has_flag known (flag, false))) u.excluded
+
+abbrev pub meets_tie : Case → (actual : Option Tie) (stated : Tie) → Test
+meets_tie c (some t) u = tie_fits c.flags t u
+meets_tie c none u = elim (has_flag c.flags (u.flag, true)) [
+  | true ↦ tie_fits c.flags (a_tie u.flag [] c.loans) u
+  | false ↦ is (has_flag c.flags (u.flag, false))
+]
+
+abbrev pub case_fits : (actual stated : Case) → Test
+case_fits c d =
+    has_flags c.flags d.flags
+    & (is (loans_fit c.loans d.loans) & same_exact c.loans d.loans)
+    & for_every (λ (u : Tie). meets_tie c (tie_on u.flag c.ties) u) d.ties
+
+abbrev pub fits_a_case : Case → List Case → Bool
+fits_a_case _ [] = false
+fits_a_case c (d ∷ rest) = passes (case_fits c d) || fits_a_case c rest
+
+-- ---- Taking ties apart
+
+abbrev pub tells_more : Loans → Option Tie → Bool
+tells_more _ none = false
+tells_more L (some t) = not (damage_fits L t.damage)
+
+abbrev pub split_on : List Tie → Case → (later : List Case) → List Case
+split_on [] c later = c ∷ later
+split_on (t ∷ rest) c later = elim (tells_more c.loans (tie_on t.flag c.ties)) [
+  | true ↦ split_on rest (found_as t.flag true c) (split_on rest (found_as t.flag false c) later)
+  | false ↦ split_on rest c later
+]
+
+abbrev pub split_each : List Case → List Case
+split_each [] = []
+split_each (c ∷ rest) = split_on c.ties c (split_each rest)
+
+abbrev pub split_unless : Bool → List Case → List Case
+split_unless true all = all
+split_unless false all = split_each all
+
+-- No tie that is left says more than its case's loans.
+abbrev pub untied : Binding → Binding
+untied b = record b { cases = split_each b.cases }
+
+-- ---- Nothing is proved of the rest, since each case is then tested against the result.
+
+abbrev pub either_keys : List Key → List Key → List Key
+either_keys [] those = those
+either_keys (key ∷ these) those = either_keys these (cond (has_key those key) those (key ∷ those))
+
+abbrev pub either_marks : Marks → Marks → Marks
+either_marks m n = record m {
+  writers = either_keys m.writers n.writers;
+  readers = either_keys m.readers n.readers;
+  may_be_moved = m.may_be_moved || n.may_be_moved;
+  may_be_broken = m.may_be_broken || n.may_be_broken;
+}
+
+abbrev pub shared_with_all : List Key → Loans → Loans
+shared_with_all [] L = L
+shared_with_all (key ∷ rest) L = shared_with_all rest (shared_with key (after_end key L))
+
+abbrev pub either_loans : Loans → Loans → Loans
+either_loans (only readers) K = shared_with_all readers K
+either_loans (node m a b c) K =
+    node (either_marks m (marks K)) (either_loans a (below left K)) (either_loans b (below right K))
+      (either_loans c (below behind K))
+
+-- The first list's flags that the second has too, or else those that it lacks.
+abbrev pub flags_among : (is_common : Bool) (these those : List (ℕ × Bool)) → List (ℕ × Bool)
+flags_among _ [] _ = []
+flags_among is_common (it ∷ rest) those =
+    let later = flags_among is_common rest those in
+    cond (cond (has_flag those it) is_common (not is_common)) (it ∷ later) later
+
+abbrev pub flags_that_are : Bool → List (ℕ × Bool) → List ℕ
+flags_that_are _ [] = []
+flags_that_are b (it ∷ rest) =
+    let later = flags_that_are b rest in cond (cond it.1 b (not b)) (it.0 ∷ later) later
+
+-- What one case knows of the flags that another doesn't know to be the same.
+pub record Difference : Type 0 where
+  pub clear : List ℕ
+  pub ties : List Tie
+
+abbrev pub difference : Case → (other : Case) → Difference
+difference c other =
+    let own = flags_among false c.flags other.flags in
+    let clear = flags_that_are false own in
+    record {
+      clear = clear;
+      ties =
+          map (λ flag. a_tie flag clear c.loans) (flags_that_are true own)
+          ++ map (λ (t : Tie). a_tie t.flag (clear ++ t.excluded) t.damage) c.ties;
+    }
+
+abbrev pub common_keys : List ℕ → List ℕ → List ℕ
+common_keys [] _ = []
+common_keys (it ∷ rest) those =
+    let later = common_keys rest those in cond (has_key those it) (it ∷ later) later
+
+abbrev pub either_ties : List Tie → Difference → List Tie
+either_ties [] _ = []
+either_ties (t ∷ rest) other =
+    let later = either_ties rest other in
+    elim (tie_on t.flag other.ties) [
+      | some u ↦
+          a_tie t.flag (common_keys t.excluded u.excluded) (either_loans t.damage u.damage) ∷ later
+      | none ↦ cond (has_key other.clear t.flag) (t ∷ later) later
+    ]
+
+abbrev pub either_case : Case → Case → Case
+either_case c d =
+    let first = difference c d in
+    let second = difference d c in
+    tied_case (flags_among true c.flags d.flags)
+      (either_ties first.ties second ++ either_ties second.ties (record first { ties = [] }))
+      (either_loans c.loans d.loans)
+
+abbrev pub as_one_case : List Case → List Case
+as_one_case [] = []
+as_one_case (c ∷ rest) = elim (as_one_case rest) [ [] ↦ [ c ] | d ∷ _ ↦ [ either_case c d ] ]

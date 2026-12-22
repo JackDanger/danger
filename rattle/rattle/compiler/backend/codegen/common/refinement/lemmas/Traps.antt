@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the process ends in place of a call.
+
+from Prim.Native.Nat use ℕ
+from Rattle.o3_interface.specs.Boundary use HasStopped, Overflows, pc
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, Scene, processor_of
+use Rattle.o3_interface.specs.Names
+from Rattle.o3_interface.specs.Names use Action, is_jump, is_trap, may_overflow, to_symbol
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Internal.Statement use trap_for
+from RattleDenotation.Operations use Builtin, Call, Invocation, Op
+from RattleDenotation.Program use Program, tree_for
+from RattleFunction.Operations use IsOverflowing, IsPanicking, at_builtin, resumed
+use RattleFunction.Processor as Processors
+from RattleFunction.Processor use program_in
+from RattleFunction.Simulation use Reaches, State
+from RattleInstances.Program use enter, or_instance, own_tree, picked
+from RattleInstances.Thread use ThreadStep
+from RattleLanguage.Syntax use AbortKind, Function, FunctionId, stack_overflow, user_abort
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value as Values
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTrees.Node use choose, op, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use Tree
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The code is at the routine for MIR's kind of abort.
+pub traps :
+    (scene : Scene) (kind : AbortKind) {Goal : State (processor_of scene) → Type 0}
+    {then : ⊥ → Computation} {callers : List Caller} (now : State (processor_of scene))
+    → pc scene now.cpu ≡ scene.linked.address (Symbol.Runtime (trap_for kind))
+    → now.thread ≡ at_builtin (Builtin.abort kind) then callers
+    → Reaches (processor_of scene) scene.host.setting Goal now
+traps scene user_abort _ is_at aborting =
+    Reaches.panics (scene.host.is_linked.entry Processors.panic ∙ ap some (sym is_at))
+      (subst⁻¹ IsPanicking aborting tt)
+traps scene _ _ is_at aborting =
+    Reaches.aborts (scene.host.is_linked.entry Processors.overflow ∙ ap some (sym is_at))
+      (inl (subst⁻¹ IsOverflowing aborting tt))
+
+starts_by_reserving :
+    (program : Program) (found : Option Function) (invocation : Invocation) (callers : List Caller)
+    → runs_out (resumed (tree_for program found invocation) callers) ≡ some stack_overflow
+starts_by_reserving _ (some _) (Invocation.call _ _ _) callers =
+    ap (λ n. runs_out (at_node n callers)) (root-node _)
+starts_by_reserving _ none (Invocation.call _ _ _) callers =
+    ap (λ n. runs_out (at_node n callers)) (root-node _)
+
+mod _ (scene : Scene) (Goal : State (processor_of scene) → Type 0) (callee : Values.Callee)
+    (arguments : List Value) (ty : Concrete) (callers : List Caller) where
+  abbrev pub RunsOut : Tree (Op ⊕ Call) Value → Type 0
+  RunsOut tree =
+      (now : State (processor_of scene))
+      → pc scene now.cpu ≡ scene.linked.address (Symbol.Runtime Runtime.Overflow)
+      → now.thread ≡ resumed tree callers
+      → Reaches (processor_of scene) scene.host.setting Goal now
+
+  own_runs_out :
+      RunsOut (own_tree (program_in scene.host.setting) (Invocation.call callee arguments ty))
+  own_runs_out _ is_at entered =
+      let program = scene.host.setting.program in
+      Reaches.aborts (scene.host.is_linked.entry Processors.overflow ∙ ap some (sym is_at)) (
+        inr (inl (
+          ap runs_out entered
+          ∙ starts_by_reserving program (program.functions callee.id)
+              (Invocation.call callee arguments ty) callers)))
+
+  -- Any call may run out of stack as it starts.
+  pub runs_out_at_once : (copies : List FunctionId)
+      → RunsOut
+          (or_instance (program_in scene.host.setting) copies (Invocation.call callee arguments ty))
+  runs_out_at_once [] = own_runs_out
+  runs_out_at_once (first ∷ rest) = λ _ is_at entered.
+      let program = program_in scene.host.setting in
+      let tree = λ (choice : ℕ).
+        own_tree program (Invocation.call (picked callee (first ∷ rest) choice) arguments ty) in
+      Reaches.by_step
+        (subst⁻¹ (λ it. ThreadStep program it (resumed (tree 0) callers))
+          (entered ∙ ap (λ n. at_node n callers) (root-node (choose ω tree)))
+          (ThreadStep.chooses ω tree callers 0))
+        (own_runs_out _ is_at refl)
+
+-- MIR enters the callee, which finds too little stack.
+pub overflows_at_call :
+    (scene : Scene) {Goal : State (processor_of scene) → Type 0} (callee : Values.Callee)
+    (arguments : List Value) (ty : Concrete) {then : Caller} {callers : List Caller}
+    (now : State (processor_of scene))
+    → now.thread ≡ at_node (op (inr (Invocation.call callee arguments ty)) then) callers
+    → pc scene now.cpu ≡ scene.linked.address (Symbol.Runtime Runtime.Overflow)
+    → Reaches (processor_of scene) scene.host.setting Goal now
+overflows_at_call scene callee arguments ty {then} {callers} _ is_calling is_at =
+    let program = program_in scene.host.setting in
+    let invocation = Invocation.call callee arguments ty in
+    Reaches.by_step
+      (subst⁻¹ (λ own. ThreadStep program own (resumed (enter program invocation) (then ∷ callers)))
+        is_calling (ThreadStep.calls invocation then callers))
+      (runs_out_at_once scene _ callee arguments ty (then ∷ callers) (program.instance callee) _
+        is_at refl)
+
+mod _ {scene : Scene} {frame : Frame scene} {callee : Names.Callee} {words : List ℕ} {bytes : Bytes}
+    {cpu : CpuOf scene} (stopped : HasStopped frame callee words bytes cpu) where
+  pub has_overflowed :
+      is_trap callee.action ≡ false → (may_overflow callee.action ≡ true) × Overflows frame cpu
+  has_overflowed goes_on = elim stopped.is_at [
+    | inl it ↦ it
+    | inr (traps, _) ↦ absurd (false≢true (sym goes_on ∙ traps))
+  ]
+
+  pub never_stops : may_overflow callee.action ≡ false → is_trap callee.action ≡ false → ⊥
+  never_stops fits goes_on = false≢true (sym fits ∙ (has_overflowed goes_on).0)
+
+  pub only_jumps_stop : is_jump callee.action ≡ false → ⊥
+  only_jumps_stop stays = never_stops (fits _ stays) (goes_on _ stays)
+    where
+      fits : (action : Action) → is_jump action ≡ false → may_overflow action ≡ false
+      fits (to_symbol _) never = absurd (false≢true (sym never))
+      fits _ stays = grind_qf only stays
+
+      goes_on : (action : Action) → is_jump action ≡ false → is_trap action ≡ false
+      goes_on (to_symbol _) never = absurd (false≢true (sym never))
+      goes_on _ _ = refl
+
+  pub has_trapped : (routine : Runtime)
+      → callee.action ≡ to_symbol (Symbol.Runtime routine)
+      → pc scene cpu ≡ scene.linked.address (Symbol.Runtime routine)
+  has_trapped _ is_routine = elim stopped.is_at [
+    | inl (never, _) ↦ absurd (false≢true (sym (ap may_overflow is_routine) ∙ never))
+    | inr (_, is_at) ↦ rw is_routine at is_at
+  ]

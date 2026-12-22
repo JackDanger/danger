@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Counting, depositing and extracting bits. The model lists the places of a word's set bits, and
+-- our functions halve a number.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Vectors use bitmask
+from RattleLemmas.Bits use
+    count_leading_zeros, count_low_ones, count_trailing_zeros, deposit, extract
+from RattleLemmas.Digits use of_digits
+from RattleLemmas.Proofs.Bits.Counting use
+    count_leading_zeros-zero, count_leading_zeros_highest, count_trailing_zeros-le,
+    count_trailing_zeros_even, count_trailing_zeros_odd
+from RattleLemmas.Proofs.Bits.Packing use
+    deposit-zero, deposit_even, deposit_odd, extract-lt, extract-zero, extract_even, extract_odd
+from RattleLists.Cases use by_test
+from RattleX86Arithmetic.Proofs.Logarithm use log2_unique
+from RattleX86Words.Proofs.Bits use bit_as_number, toNat-setBit
+from RattleX86Words.Proofs.Lanes use ofList-eq-ofNat
+from RattleX86Words.Proofs.Words use beq-zero, toNat-lane, toNat-ofNat_of_lt, toNat-zero
+from X86.Arith.Lanes use leadingZeros, trailingZeros
+from X86.Arith.Packed use gatherBits
+from X86.Base.Bits use Bits, bit, lane, ofFlags, ofNat, onePositions, pdep, pext, setBit, toNat
+from X86.Std.BitVec use toNat_lt
+use X86.Std.List as ModelList
+from X86.Std.List use filter, foldl, headD, range, range', zipIdxFrom
+from X86.Std.Nat use log2
+from native.Bool use eqb
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, div-one, one-mul, pow-suc
+from std.Bool use Bool, cond
+from std.List use List, [], map, ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (x : Bits n) where
+  abbrev set_places : (start count : ℕ) → List ℕ
+  set_places start count = filter (bit x) (range' start count)
+
+  -- Induction on both at once. `rest` is the number without its first `start` bits.
+  by_set_places :
+      (P : (count start rest : ℕ) (places : List ℕ) → Type 0)
+      (ended : (start rest : ℕ) → P 0 start rest [])
+      (odd : (count start rest : ℕ) (places : List ℕ)
+        → rest % 2 ≡ 1
+        → P count (suc start) (rest / 2) places
+        → P (suc count) start rest (start ∷ places))
+      (even : (count start rest : ℕ) (places : List ℕ)
+        → rest % 2 ≡ 0
+        → P count (suc start) (rest / 2) places
+        → P (suc count) start rest places)
+      (count : ℕ)
+      → P count 0 (toNat x) (set_places 0 count)
+  by_set_places P ended odd even count = from count 0 (toNat x) omega
+    where
+      from : (count start rest : ℕ)
+          → rest ≡ toNat x / 2 ^ start
+          → P count start rest (set_places start count)
+      from zero start rest _ = ended start rest
+      from (suc count) start rest is_rest =
+          let halved : rest / 2 ≡ toNat x / 2 ^ suc start =
+            rw (is_rest, div-div-eq-div-mul, pow-suc 2 start) in
+          let later = from count (suc start) (rest / 2) halved in
+          let lowest = bit_as_number x start in
+          by_test (bit x start)
+            (λ is_set.
+              rw is_set (odd count start rest _ (grind_qf only (lowest, is_rest, is_set)) later))
+            λ is_clear.
+              rw is_clear
+                (even count start rest _ (grind_qf only (lowest, is_rest, is_clear)) later)
+
+  pub count_set_places :
+      (count : ℕ) → ModelList.length (filter (bit x) (range count)) ≡ count_low_ones count (toNat x)
+  unfolding count_low_ones
+  count_set_places =
+      by_set_places (λ count _ rest places. ModelList.length places ≡ count_low_ones count rest)
+        (λ _ _. refl) (λ _ _ _ _ odd later. omega) λ _ _ _ _ even later. omega
+
+  pub length-onePositions : ModelList.length (onePositions x) ≡ count_low_ones n (toNat x)
+  unfolding onePositions
+  length-onePositions = count_set_places n
+
+  pub trailingZeros-eq-count_trailing_zeros : trailingZeros x ≡ count_trailing_zeros n (toNat x)
+  unfolding trailingZeros onePositions
+  trailingZeros-eq-count_trailing_zeros = omega (
+      by_set_places
+        (λ count start rest places.
+          (end : ℕ)
+          → end ≡ start + count
+          → headD places end ≡ start + count_trailing_zeros count rest)
+        (λ _ rest _ is_end. omega (count_trailing_zeros-le 0 rest))
+        (λ count _ rest _ odd _ _ _. omega (count_trailing_zeros_odd count rest odd))
+        (λ count _ rest _ even later end is_end.
+          omega (count_trailing_zeros_even count rest even, later end omega))
+        n n omega)
+
+-- ## Leading zeros
+
+pub leadingZeros-eq-count_leading_zeros :
+    {n : ℕ} (x : Bits n) → leadingZeros x ≡ count_leading_zeros n (toNat x)
+unfolding leadingZeros
+leadingZeros-eq-count_leading_zeros {n} x = rw (beq-zero x) (of_number (toNat x) (toNat_lt x))
+  where
+    of_number : (value : ℕ)
+        → value < 2 ^ n
+        → cond (eqb value 0) n (n - 1 - log2 value) ≡ count_leading_zeros n value
+    of_number zero _ = sym (count_leading_zeros-zero n)
+    of_number (suc less) is_word =
+        let (place, counted, at_least, below) =
+          count_leading_zeros_highest n (suc less) omega is_word in
+        let is_highest = log2_unique (suc less) place at_least below in
+        grind_qf only (counted, is_highest)
+
+-- ## Building a word from its lowest bit up
+
+pub toNat-setBit_above : {n : ℕ} (built : Bits n) (place : ℕ) (flag : Bool)
+    → place < n
+    → toNat built < 2 ^ place
+    → (toNat (setBit built place flag) ≡ toNat built + cond flag 1 0 * 2 ^ place)
+      × (toNat (setBit built place flag) < 2 ^ suc place)
+toNat-setBit_above built place flag inside is_below =
+    let was_clear : toNat built / 2 ^ place % 2 * 2 ^ place ≡ 0 =
+      rw (div-eq_of_lt is_below) omega in
+    grind_qf (toNat-setBit built place flag inside)
+
+abbrev set_all : {n : ℕ} → Bits n → List (ℕ × Bool) → Bits n
+set_all = foldl λ word (flag : ℕ × Bool). setBit word flag.0 flag.1
+
+pub toNat-gatherBits : (n count : ℕ) (flag_at : ℕ → Bool)
+    → count ≤ n
+    → toNat (gatherBits n count flag_at) ≡ bitmask (map flag_at (range count))
+unfolding gatherBits ofFlags
+toNat-gatherBits n count flag_at has_room =
+    let empty = toNat-zero n in omega (from count 0 (ofNat n 0) omega omega)
+  where
+    from : (count start : ℕ) (built : Bits n)
+        → start + count ≤ n
+        → toNat built < 2 ^ start
+        → let places = range' start count in
+          toNat (set_all built (map (λ i. (i, flag_at i)) places))
+          ≡ toNat built + bitmask (map flag_at places) * 2 ^ start
+    from zero _ _ _ _ = omega
+    from (suc count) start built has_room is_below =
+        let step = toNat-setBit_above built start (flag_at start) omega is_below in
+        omega (step.0, from count (suc start) _ omega step.1)
+
+mod _ {n : ℕ} (source mask : Bits n) where
+  unfolding onePositions
+
+  -- `left` is the source without the bits that are used so far.
+  abbrev Deposits : (count start rest : ℕ) → List ℕ → Type 0
+  Deposits count start rest places =
+      (built : Bits n) (used left : ℕ)
+      → start + count ≤ n
+      → toNat built < 2 ^ start
+      → left ≡ toNat source / 2 ^ used
+      → toNat
+          (set_all built (map (λ (it : ℕ × ℕ). (it.0, bit source it.1)) (zipIdxFrom places used)))
+        ≡ toNat built + deposit count left rest * 2 ^ start
+
+  pub toNat-pdep : toNat (pdep source mask) ≡ deposit n (toNat source) (toNat mask)
+  unfolding pdep ofFlags
+  toNat-pdep =
+      let empty = toNat-zero n in
+      omega (
+        by_set_places mask Deposits ended odd even n (ofNat n 0) 0 (toNat source) omega omega omega)
+    where
+      ended : (start rest : ℕ) → Deposits 0 start rest []
+      ended _ _ _ _ _ _ _ _ = rw deposit-zero omega
+
+      odd : (count start rest : ℕ) (places : List ℕ)
+          → rest % 2 ≡ 1
+          → Deposits count (suc start) (rest / 2) places
+          → Deposits (suc count) start rest (start ∷ places)
+      odd count start rest _ is_odd later built used left has_room is_below is_left =
+          let step = toNat-setBit_above built start (bit source used) omega is_below in
+          later _ (suc used) (left / 2) omega step.1
+            (rw (is_left, div-div-eq-div-mul, pow-suc 2 used))
+          ∙ rw (step.0, bit_as_number, ← is_left, deposit_odd count left rest is_odd) omega
+
+      even : (count start rest : ℕ) (places : List ℕ)
+          → rest % 2 ≡ 0
+          → Deposits count (suc start) (rest / 2) places
+          → Deposits (suc count) start rest places
+      even count _ rest _ is_even later built used left has_room is_below is_left =
+          rw (deposit_even count left rest is_even)
+            (omega (later built used left omega omega is_left))
+
+  pub toNat-pext : toNat (pext source mask) ≡ extract n (toNat source) (toNat mask)
+  unfolding pext
+  toNat-pext =
+      let number = λ (places : List ℕ).
+        of_digits 2 (map (λ (it : Bits 1). toNat it) (map (lane source 1) places)) in
+      let halved = λ (start : ℕ). div-div-eq-div-mul (toNat source) (2 ^ start) 2 in
+      let packs =
+        by_set_places mask
+          (λ count start rest places. number places ≡ extract count (toNat source / 2 ^ start) rest)
+          (λ _ _. sym (extract-zero _ _))
+          (λ count start rest _ odd later. rw (extract_odd count _ rest odd, halved,
+            ← (pow-suc 2 start), ← later, toNat-lane, one-mul start))
+          (λ count start rest _ even later.
+            rw (extract_even count _ rest even, halved, ← (pow-suc 2 start), ← later))
+          n in
+      rw (ofList-eq-ofNat, packs, div-one) (toNat-ofNat_of_lt n _ (extract-lt n _ _))
+
+pub count_low_ones-le : (width value : ℕ) → count_low_ones width value ≤ width
+unfolding count_low_ones
+count_low_ones-le (suc width) value = omega (count_low_ones-le width (value / 2))
+count_low_ones-le zero _ = omega

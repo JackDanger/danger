@@ -1,0 +1,361 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A word's code computes its value.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Address, Condition, Lea, Load, Mov, MovAbs, R14, Rax, Rbp, Rdi, Rdx, Reg, Register, Rsi, Width
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, Runner, World, same_address
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, byte_count, effective, is_known, load as read, test
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleMini.Code use Code, above as over, emit, ◌++◌
+from RattleMini.Words use
+    Binary, Word, above, address_of, below, binary, choose, compare_bytes, load, long_quotient,
+    long_remainder, number, thread_pointer, unary
+from RattleMini.X64 use
+    based, compared, direct, displacement, fails_if, frame_address, into, is_chain, is_working,
+    jump_if_zero, word_code
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+from RattleMiniProof.Machine.Placed use
+    At, ends_low, first_of, jumps, past, past-join, rest_of, unlabeled
+from RattleMiniProof.Machine.Processor use IsAt, Kept, Station, still_at
+from RattleMiniProof.Machine.Words use value_is_word
+from RattleMiniProof.Machine.X64.Operands use
+    Sets, changed_then, changes_only_working, effective_over, effective_under, frame_address_is,
+    is_displacement, operands_run, sets, sets_as, then_sets, unchanged
+from RattleMiniProof.Machine.X64.Operators use
+    direct_runs, fails_if_zero, on_registers_runs, unary_runs
+from RattleMiniProof.Machine.X64.Parts use
+    Tests, compares_bytes, comparing_runs, divides_long, finds_item, loads, skips
+from RattleMiniProof.Machine.X64.Runs use
+    Changed, Computes, ComputesWord, Runs, Suits, changed_is_kept, changes, is_not_saved,
+    working_is_kept
+from RattleMiniProof.Machine.X64.Steps use step, step_jump
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+is_rax : {r : Register} → Suits false r → r ≡ Rax
+is_rax (inl same) = same
+is_rax (inr it) = absurd (cc only it.0)
+
+suits_part : (test chain : Bool) {r : Register} → Suits (test && chain) r → Suits chain r
+suits_part _ _ (inl same) = inl same
+suits_part _ _ (inr it) = inr (grind_qf only it.0, it.1)
+
+mod _ {stack depth : ℕ} {r : Register} {s t : Core} where
+  as_whole : (test chain : Bool)
+      → Changed stack depth (changes chain r) s t
+      → Changed stack depth (changes (test && chain) r) s t
+  as_whole _ _ it = record {
+    registers = λ other is_kept. it.registers other (grind_qf only is_kept);
+    bytes = it.bytes;
+  }
+
+  from_working : Changed stack depth is_working s t → Changed stack depth (changes false r) s t
+  from_working it = record {
+    registers = λ other is_kept. it.registers other (grind_qf only is_kept);
+    bytes = it.bytes;
+  }
+
+  alone : (chain : Bool) {n : ℕ}
+      → Sets r n s t
+      → (t.register r ≡ n) × Changed stack depth (changes chain r) s t
+  alone chain it = (it.has, then_sets chain unchanged it)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  abbrev Can : Word → Type 0
+  Can = CanCompute station.frame station.rights bytes
+
+  abbrev worth : Word → ℕ
+  worth = value station.frame bytes
+
+  -- The register and the displacement make up this address.
+  abbrev pub Bases : (chain : Bool) (n : ℕ) → Register → (depth : ℕ) → Code × ℕ → Type 0
+  Bases chain n r depth it =
+      (from : ℕ) (s : Core)
+      → Suits chain r
+      → At linked.text it.0 from
+      → IsAt station.frame station.stack bytes s
+      → Runs goal {w = w} it.0 from s
+          λ t. (effective (over r it.1) t ≡ n) × Changed station.stack depth (changes chain r) s t
+
+  -- For code that works in `rax`.
+  in_rax : {n : ℕ} (code : ℕ → Code)
+      → ((depth from : ℕ) (s : Core)
+          → At linked.text (code depth) from
+          → IsAt station.frame station.stack bytes s
+          → Runs goal {w = w}
+              (code depth)
+              from s
+              λ t. (t.register Rax ≡ n) × Changed station.stack depth is_working s t)
+      → Computes goal station bytes false n λ _. code
+  in_rax _ runs r depth from s suits code at rest =
+      runs depth from s code at
+        λ t (has, changed). rest t (ap t.register (is_rax suits) ∙ has, from_working changed)
+
+  loads_based :
+      (chain : Bool) (r : Register) (width : Width) (n depth from : ℕ) (s : Core) (it : Code × ℕ)
+      → Bases chain n r depth it
+      → AllIn station.rights.may_read n (byte_count width)
+      → Suits chain r
+      → let code = it.0 ++ emit (Load r width (over r it.1)) in
+        At linked.text code from
+        → IsAt station.frame station.stack bytes s
+        → Runs goal {w = w} code from s λ t.
+          (t.register r ≡ read (byte_count width) n bytes)
+          × Changed station.stack depth (changes chain r) s t
+  loads_based chain r width n _ from s it bases can suits code at rest =
+      bases from s suits (first_of code) at λ t (has, changed).
+        loads goal station bytes
+          (still_at at (changed_is_kept chain r (is_not_saved chain r suits) changed)) r width _ n
+          has can (rest_of code)
+          λ u last.
+            same_address (past-join _ _ from) (rest u (last.has, then_sets chain changed last))
+
+  loading : (width : Width) (address : Word)
+      → ComputesWord goal station bytes address (into station.frame.places address)
+      → ((r : Register) (depth : ℕ) (it : Code × ℕ)
+          → Can address
+          → based station.frame.places address r depth ≡ some it
+          → Bases (is_chain address) (worth address) r depth it)
+      → ComputesWord goal station bytes
+          (load width address)
+          (into station.frame.places (load width address))
+  unfolding into CanCompute value is_chain
+  loading width address plain with_base can r depth from s suits code at rest =
+      by_frame (frame_address address) refl
+    where
+      by_base :
+          frame_address address ≡ none
+          → (found : Option (Code × ℕ)) → based station.frame.places address r depth ≡ found
+          → From goal w from s
+      by_base not_frame (some it) is_based =
+          loads_based _ r width _ depth from s it (with_base r depth it can.0 is_based) can.1 suits
+            (rw (not_frame, is_based) at code) at
+            λ t holds. same_address (rw (not_frame, is_based) refl) (rest t holds)
+      by_base not_frame none is_based =
+          loads_based _ r width _ depth from s (into station.frame.places address r depth, 0)
+            (λ start first fits placed there next.
+              plain can.0 r depth start first fits placed there λ t (has, changed).
+                let is_word = value_is_word {rights = station.rights} station.fits address can.0 in
+                next t (effective_over r 0 t (omega only (has, is_word)) ∙ omega only has, changed))
+            can.1 suits (rw (not_frame, is_based) at code) at
+            λ t holds. same_address (rw (not_frame, is_based) refl) (rest t holds)
+
+      by_frame : (found : Option Address) → frame_address address ≡ found → From goal w from s
+      by_frame (some it) is_frame =
+          loads goal station bytes at r width it _
+            (frame_address_is {rights = station.rights} {s = s} station.fits.pointer at.pointer
+              address it is_frame can.0)
+            can.1 (rw is_frame at code)
+            λ t last. same_address (rw is_frame refl) (rest t (alone _ last))
+      by_frame none is_frame = by_base is_frame _ refl
+
+  applying : (op : Binary) (a b : Word)
+      → ComputesWord goal station bytes a (into station.frame.places a)
+      → ComputesWord goal station bytes b (into station.frame.places b)
+      → ComputesWord goal station bytes (binary op a b) (into station.frame.places (binary op a b))
+  unfolding into CanCompute value is_chain
+  applying op a b first second can r depth from s suits code at rest = by_kind (direct op b) refl
+    where
+      by_kind : (found : Option (Register → Code)) → direct op b ≡ found → From goal w from s
+      by_kind (some own) is_direct =
+          let placed = rw is_direct at code in
+          let fits = suits_part (is_some (direct op b)) (is_chain a) suits in
+          first can.0 r depth from s fits (first_of placed) at λ t (has, changed).
+            direct_runs goal station
+              (still_at at (changed_is_kept _ r (is_not_saved _ r fits) changed)) op b own r
+              is_direct can.1 (rest_of placed)
+              λ u last. same_address (rw is_direct (past-join _ _ from)) (
+                rest u (last.has ∙ rw has refl,
+                  as_whole (is_some (direct op b)) (is_chain a) (then_sets _ changed last)))
+      by_kind none is_direct =
+          let placed = rw is_direct at code in
+          let not_chain : is_some (direct op b) && is_chain a ≡ false = rw is_direct refl in
+          operands_run goal station bytes _ _ (is_chain b) (first can.0) (second can.1) depth from s
+            (first_of placed) at
+            λ t (is_a, is_b, changed).
+              on_registers_runs goal t op (rw is_b can.2)
+                (rw is_b (value_is_word {rights = station.rights} station.fits b can.1))
+                (rest_of placed)
+                λ u (has, same, same_bytes). same_address (rw is_direct (past-join _ _ from)) (
+                  rest u
+                    (ap u.register (is_rax (rw not_chain at suits)) ∙ has ∙ rw (is_a, is_b) refl,
+                      rw not_chain (
+                        from_working (
+                          changed_then {deeper = depth} (λ _ it. (it, it)) (omega only) changed
+                            (record {
+                              registers = same;
+                              bytes = λ address _ i. same_bytes i address;
+                            })))))
+
+  choosing : (test a b : Word)
+      → ComputesWord goal station bytes test (into station.frame.places test)
+      → ((depth : ℕ) (it : Code × Condition)
+          → Can test
+          → compared station.frame.places test depth ≡ some it
+          → Tests goal station bytes (worth test) depth it)
+      → ComputesWord goal station bytes a (into station.frame.places a)
+      → ComputesWord goal station bytes b (into station.frame.places b)
+      → ComputesWord goal station bytes
+          (choose test a b)
+          (into station.frame.places (choose test a b))
+  unfolding into CanCompute value is_chain
+  choosing test a b plain tests first second can = in_rax _ λ depth from s code at rest.
+      let one = into station.frame.places a Rax depth in
+      let two = into station.frame.places b Rax depth in
+      let after_test = rest_of code in
+      let after_one = rest_of after_test in
+      let end = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      let sized = (jumps {at = unlabeled linked} _ (first_of after_one)).0 in
+      let both =
+        λ (t u : Core) (chain : Bool) (early : Changed station.stack depth is_working s t)
+            (late : Changed station.stack depth (changes chain Rax) t u).
+          changed_then {both = is_working}
+            (λ other is_kept. (is_kept, changes_only_working chain Rax other refl is_kept))
+            (omega only) early late in
+      skips goal station bytes _ _ depth _ from s (λ it. tests depth it can.0) (plain can.0) at
+        (first_of code) (omega only (sized, ends_low (first_of after_one)))
+        (λ is_zero t changed. same_address (omega only sized) (
+          second (can.2 is_zero) Rax depth _ t (inl refl) (rest_of after_one)
+            (still_at at (working_is_kept changed))
+            λ u (has, late).
+              same_address end (rest u (has ∙ grind_qf only is_zero, both t u _ changed late))))
+        λ not_zero t changed.
+          first (can.1 not_zero) Rax depth _ t (inl refl) (first_of after_test)
+            (still_at at (working_is_kept changed))
+            λ u (has, late).
+              step_jump _ _ (first_of after_one) (λ _. omega only (sized, end)) (ends_low code)
+                (rest u (has ∙ grind_qf only not_zero, both t u _ changed late))
+
+  basing : (op : Binary) (a b : Word) (r : Register) (depth : ℕ) (it : Code × ℕ)
+      → ComputesWord goal station bytes a (into station.frame.places a)
+      → Can (binary op a b)
+      → based station.frame.places (binary op a b) r depth ≡ some it
+      → Bases (is_chain (binary op a b)) (worth (binary op a b)) r depth it
+  unfolding based CanCompute value is_chain
+  basing op a b r depth it first can found =
+      let (n, adds, same) = bind_found (displacement op b) _ found in
+      let (is_add, is_number, is_small) = is_displacement op b n adds in
+      let is_sum : worth (binary op a b) ≡ (worth a + n % 2 ^ 64) % 2 ^ 64 =
+        λ i. worth (binary (is_add i) a (is_number i)) in
+      subst (Bases (is_chain (binary op a b)) (worth (binary op a b)) r depth)
+        (some-injective _ _ same)
+        λ from s suits code at rest.
+          first can.0 r depth from s (suits_part (is_some (direct op b)) (is_chain a) suits) code at
+            λ t (has, changed).
+              let lands : (t.register r + n) % 2 ^ 64 ≡ worth (binary op a b) =
+                omega only (has, is_sum, is_small) in
+              rest t (lands, as_whole (is_some (direct op b)) (is_chain a) changed)
+
+  testing : (op : Binary) (a b : Word) (depth : ℕ) (it : Code × Condition)
+      → ComputesWord goal station bytes a (into station.frame.places a)
+      → ComputesWord goal station bytes b (into station.frame.places b)
+      → Can (binary op a b)
+      → compared station.frame.places (binary op a b) depth ≡ some it
+      → Tests goal station bytes (worth (binary op a b)) depth it
+  unfolding compared CanCompute value
+  testing op a b depth it first second can found =
+      let (condition, fails, same) = bind_found (fails_if op) _ found in
+      let (known, is) = fails_if_zero op condition (worth a) (worth b) fails in
+      subst (Tests goal station bytes (worth (binary op a b)) depth) (some-injective _ _ same)
+        λ from s code at rest.
+          comparing_runs goal station bytes _ _ b (first can.0) (second can.1) can.1 depth from s
+            code at
+            λ t (flags, changed).
+              rest t
+                (ap (is_known condition) flags ∙ known, ap (test condition) flags ∙ is, changed)
+
+  mutual
+    unfolding into based compared CanCompute value is_chain
+
+    pub into_runs :
+        (word : Word) → ComputesWord goal station bytes word (into station.frame.places word)
+    into_runs (number n) = λ _ r _ _ s _ code _ rest.
+        step (MovAbs r (n % 2 ^ 64)) code tt tt refl (rest _ (alone true (sets r _ s.flags s)))
+    into_runs (below offset) = λ can r _ _ s _ code at rest. step (Lea r _) code tt tt refl (
+        rest _ (
+          alone true (
+            sets_as (sets r _ s.flags s) (
+              effective_under Rbp offset s (omega only (can, at.pointer))
+                (omega only (at.pointer, station.fits.pointer))
+              ∙ ap (◌- offset) at.pointer))))
+    into_runs (above offset) = λ can r _ _ s _ code at rest. step (Lea r _) code tt tt refl (
+        rest _ (
+          alone true (
+            sets_as (sets r _ s.flags s) (
+              effective_over Rbp offset s (omega only (can, at.pointer))
+              ∙ ap (◌+ offset) at.pointer))))
+    into_runs (address_of item) = λ _ r _ _ _ _ code at rest.
+        finds_item goal station bytes at r item code λ t last. rest t (alone true last)
+    into_runs thread_pointer = λ _ r _ _ s _ code at rest.
+        step (Mov r (Reg R14)) code tt tt refl
+          (rest _ (alone true (sets_as (sets r _ s.flags s) at.thread)))
+    into_runs (load width address) = loading width address (into_runs address) (based_runs address)
+    into_runs (unary op a) = λ can r depth from s suits code at rest.
+        into_runs a can r depth from s suits (first_of code) at λ t (has, changed).
+          unary_runs goal t op r (rest_of code) λ u last.
+            same_address (past-join _ _ from)
+              (rest u (last.has ∙ rw has refl, then_sets _ changed last))
+    into_runs (binary op a b) = applying op a b (into_runs a) (into_runs b)
+    into_runs (choose test a b) =
+        choosing test a b (into_runs test) (compared_runs test) (into_runs a) (into_runs b)
+    into_runs (long_quotient half a b c d) = λ can. in_rax _ (
+        divides_long goal station bytes _ _ _ _ half Rax Rdx _ (into_runs a can.0)
+          (into_runs b can.1) (into_runs c can.2) (into_runs d can.3) can.4 λ _ it. (it.0, it.1))
+    into_runs (long_remainder half a b c d) = λ can. in_rax _ (
+        divides_long goal station bytes _ _ _ _ half Rsi Rdi _ (into_runs a can.0)
+          (into_runs b can.1) (into_runs c can.2) (into_runs d can.3) can.4 λ _ it. (it.2, it.3))
+    into_runs (compare_bytes left right count) = λ can. in_rax _ (
+        compares_bytes goal station bytes _ _ _ (is_chain count) (into_runs left can.0)
+          (into_runs right can.1) (into_runs count can.2) can.3 can.4)
+
+    pub based_runs : (word : Word) (r : Register) (depth : ℕ) (it : Code × ℕ)
+        → CanCompute station.frame station.rights bytes word
+        → based station.frame.places word r depth ≡ some it
+        → Bases (is_chain word) (value station.frame bytes word) r depth it
+    based_runs (binary op a b) r depth it can found =
+        basing op a b r depth it (into_runs a) can found
+    based_runs _ _ _ _ _ found = absurd (cc only found)
+
+    compared_runs : (word : Word) (depth : ℕ) (it : Code × Condition)
+        → Can word
+        → compared station.frame.places word depth ≡ some it
+        → Tests goal station bytes (worth word) depth it
+    compared_runs (binary op a b) depth it can found =
+        testing op a b depth it (into_runs a) (into_runs b) can found
+    compared_runs _ _ _ _ found = absurd (cc only found)
+
+  mod _ (word : Word) (depth from : ℕ) (s : Core)
+      (can : CanCompute station.frame station.rights bytes word)
+      (at : IsAt station.frame station.stack bytes s) where
+    pub word_runs :
+        At linked.text (word_code station.frame.places word depth) from
+        → Runs goal {w = w}
+            (word_code station.frame.places word depth)
+            from s
+            λ t. (t.register Rax ≡ value station.frame bytes word) × Kept station.stack depth s t
+    word_runs code rest =
+        into_runs word can Rax depth from s (inl refl) code at
+          λ t (has, changed). rest t (has, changed_is_kept _ Rax refl changed)
+
+    pub jump_if_zero_runs : (distance : ℕ)
+        → let code = jump_if_zero station.frame.places word depth distance in
+          At linked.text code from
+          → IsUserAddress (past code from + distance)
+          → (value station.frame bytes word ≡ 0
+              → (t : Core) → Changed station.stack depth is_working s t
+              → From goal w (past code from + distance) t)
+          → (¬ (value station.frame bytes word ≡ 0)
+              → (t : Core) → Changed station.stack depth is_working s t
+              → From goal w (past code from) t)
+          → From goal w from s
+    jump_if_zero_runs distance =
+        skips goal station bytes _ _ depth distance from s (λ it. compared_runs word depth it can)
+          (into_runs word can) at

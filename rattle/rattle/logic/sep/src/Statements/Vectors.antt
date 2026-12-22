@@ -1,0 +1,633 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps for vector statements that touch no memory. Each holds for any number of lanes.
+mod Vectors {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleDenotation.Context use Action, gives
+from RattleDenotation.Denotation use choose_nans, finish_with, or_fault, run_action, run_actions
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Vectors use
+    Plan, Vector, as_index, becomes_bytes, build, for_lanes, is_active, just, plan_for, read_lane_as
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Mask, Mode, Operand, Rvalue, Ty, VectorOp, any_nan, each_lane, first_lanes, get_lane, select,
+    strict, true_lanes, vector, works_on_lanes
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value, to_values
+from RattleOwnership.Values use HasLayout, HasType, number_of
+from RattleSep.Places.Offsets {𝓁} use element_found
+from RattleSep.Places.Shapes use either_way
+from RattleSep.Places.Typing use field_has_layout, layout_found, the_variant
+from RattleSep.Statements.Accesses {𝓁} use after_nans
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Executes, Knows, Position, Stack, Started, about, context_for, execution_laws,
+    post_of, resume, same_code, settled, to_go_on, to_run
+from RattleSep.Statements.Floats {𝓁} use
+    Yields, chosen, operation as scalar_operation, operation_right
+from RattleSep.Statements.Lanes {𝓁} use
+    is_vector, lane_in, lane_knows, lane_locals, lane_type, lane_view, listed, mask_read,
+    pure_lanes, typed_lane_read, vector_of, vector_read, vector_type, vector_typed, vector_variants
+from RattleSep.Statements.Operands {𝓁} use bind_as, operand_reads
+from RattleSep.Statements.Rules {𝓁} use known_first, receive_rule
+from RattleSep.Statements.Scalars use bool_of, typed_usize, usize_type
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Typed, local_type, local_value, operand_in, operands_of, type_in
+from RattleSep.Triple {𝓁} use choose_rule
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, assoc, assoc', comm, first, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Plain, held
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use choose, pure, ω, ◌>>=◌, ◌⊕◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Claim, Code, Logic
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Any locals that agree with what the proof knows. Reading a known one computes.
+abbrev pub with_known : Assigned → Locals → Locals
+with_known A others x = elim (local_value A x) [ some a ↦ some a.1 | none ↦ others x ]
+
+-- The plan has no effect and makes no choice.
+abbrev pub PlanGives : Option Plan → (lanes : List Value) (result : Value) → Type 0
+PlanGives (some plan) lanes result =
+    ◌≡◌ {A = List (Option Action) × Value} (plan.lanes, plan.result lanes) (map gives lanes, result)
+PlanGives none _ _ = ⊥
+
+all_give : (values : List Value) → run_actions (map gives values) ≡ pure values
+all_give [] = refl
+all_give (first ∷ rest) =
+    pure-bind first (λ value. run_actions (map gives rest) >>= λ values. pure (value ∷ values))
+    ∙ ap (λ t. t >>= λ values. pure (first ∷ values)) (all_give rest)
+    ∙ pure-bind rest λ values. pure (first ∷ values)
+
+-- One lane is evaluated as an assignment to the only local of this frame.
+abbrev pub lane_frame : ⦃D : Declarations⦄ → Frame → (lane : Ty) → Frame
+lane_frame F lane = record F { locals = [ lane ] }
+
+mod _ ⦃R : Resources⦄ where
+  abbrev pub in_lanes : (count : ℕ) → ((lane : ℕ) → Assertion) → Assertion
+  in_lanes zero _ = emp
+  in_lanes (suc count) Φ = Φ 0 ∗ in_lanes count λ lane. Φ (suc lane)
+
+  no_lanes : (count : ℕ) → (emp ⊢ in_lanes count λ _. emp) × (in_lanes count (λ _. emp) ⊢ emp)
+  no_lanes zero = (itself, itself)
+  no_lanes (suc count) = (alone ⨾ mono itself (no_lanes count).0, first _)
+
+  -- Nothing is owned of a lane that the mask leaves out, which needn't even exist.
+  abbrev pub where_active : (count : ℕ) (active : ℕ → Bool) → ((lane : ℕ) → Assertion) → Assertion
+  where_active count active Φ = in_lanes count λ lane. cond (active lane) (Φ lane) emp
+
+mod _ ⦃D : Declarations⦄ where
+  pub record PlansOneOf (c : Concrete) (Possible : Value → Type 0) (found : Option Plan)
+      : Type 0 where
+    pub plan : Plan
+    pub is_found : found ≡ some plan
+    pub lanes : List Value
+    pub is_pure : plan.lanes ≡ map gives lanes
+    pub typed : HasType c (plan.result lanes)
+    pub possible : Possible (plan.result lanes)
+
+  -- The same, where a lane may choose a NaN's bits.
+  pub record ChoosesOneOf (c : Concrete) (Possible : Value → Type 0) (found : Option Plan)
+      : Type 0 where
+    pub count : ℕ
+    pub element : Concrete
+    pub action : ℕ → Option Action
+    pub result : List Value → Value
+    pub is_found : found ≡ some (record { lanes = for_lanes count action; result = result })
+    pub lanes : (lane choice : ℕ) → Value
+    pub yields : (i : ℕ) → i < count → Yields element (action i) (lanes i)
+    pub each : (choices : ℕ → ℕ)
+        → let v = result (listed count λ i. lanes i (choices i)) in HasType c v × Possible v
+
+  abbrev pub EndsInOneOf : Concrete → (Possible : Value → Type 0) → Option Plan → Type 0
+  EndsInOneOf c Possible found = PlansOneOf c Possible found ⊎ ChoosesOneOf c Possible found
+
+  pub record IsMask (F : Frame) (A : Assigned) (count : ℕ) (mask : Mask) (active : ℕ → Bool)
+      : Type 0 where
+    pub each : (l : Locals)
+        → Knows A l
+        → (i : ℕ) → i < count
+        → is_active (context_for F) l Ty.unit 0 mask count i ≡ some (active i)
+
+  mod _ {F : Frame} {A : Assigned} {count : ℕ} {source : Operand} {v : Value} where
+    pub bool_mask :
+        operand_in A source ≡ some (vector_type Ty.bool count, v)
+        → IsMask F A count (true_lanes source) λ i. bool_of (lane_in v i)
+    bool_mask found = record {
+      each = λ l knows. mask_read F l source count v (operand_reads F l knows source _ found);
+    }
+
+    pub prefix_mask :
+        operand_in A source ≡ some (usize_type, v)
+        → IsMask F A count (first_lanes source) λ i. ltb i (number_of v)
+    prefix_mask found = record {
+      each = λ l knows i _.
+          let reads = operand_reads F l knows source _ found in
+          bind_as (λ n. some (ltb i n))
+            (bind_as as_index (reads.0 ∙ ap some (typed_usize reads.1).0));
+    }
+
+  pub has_lanes : {lane : Ty} {count : ℕ} → HasLayout (vector_type lane count) → 0 < count
+  has_lanes {count = suc _} _ = omega
+  has_lanes {lane = Ty.unit} {count = zero} laid = absurd (none-ne-some _ (layout_found laid))
+  has_lanes {count = zero} laid = absurd (none-ne-some _ (layout_found laid))
+
+  pub lane_laid_out : {lane : Ty} {count : ℕ}
+      → HasLayout (vector_type lane count)
+      → (i : ℕ) → i < count
+      → HasLayout (scalar lane)
+  lane_laid_out {lane} {count} laid i below =
+      field_has_layout laid (the_variant (vector_variants (scalar lane) count) 0 refl) i
+        (element_found (scalar lane) count i below)
+
+  pub lane_started : (F : Frame) {lane : Ty} → HasLayout (scalar lane) → Started (lane_frame F lane)
+  lane_started F {lane} own = record {
+    each = elim [
+      | zero ↦
+          λ c found. subst HasLayout (some-injective _ c (sym (lane_type F lane own) ∙ found)) own
+      | suc _ ↦ λ c found. absurd (none-ne-some c found)
+    ];
+  }
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  mod _ {B : Type 0} (c : Claim) (Q : B → Assertion) where
+    -- The code gives `value`, and turns `before` into `after`.
+    abbrev pub Runs :
+        {A : Type 0} (before : Assertion) → Code A → (value : A) (after : Assertion) → Type (𝓁 + 2)
+    Runs {A} before code value after =
+        (k : A → Code B) (F : Assertion)
+        → Triple c (after ∗ F) (k value) Q
+        → Triple c (before ∗ F) (code >>= k) Q
+
+    pub lanes_run :
+        (count : ℕ) (before after : ℕ → Assertion) (action : ℕ → Option Action) (lanes : ℕ → Value)
+        → ((i : ℕ) → i < count → Runs (before i) (run_action (action i)) (lanes i) (after i))
+        → Runs
+            (in_lanes count before)
+            (run_actions (for_lanes count action))
+            (listed count lanes)
+            (in_lanes count after)
+    lanes_run zero _ _ _ _ _ = λ k _. same_code (pure-bind [] k)
+    lanes_run (suc count) before after action lanes each = λ k F rest.
+        let later = run_actions (for_lanes count λ i. action (suc i)) in
+        let joined = λ (value : Value) (values : List Value).
+          pure {E = Op ⊕ Call} {A = List Value} (value ∷ values) in
+        same_code (bind_assoc (run_action (action 0)) (λ value. later >>= joined value) k) (
+          strengthen (assoc _ _ _) (
+            each 0 omega (λ value. (later >>= joined value) >>= k)
+              (in_lanes count (λ i. before (suc i)) ∗ F)
+              (same_code (bind_assoc later (joined (lanes 0)) k) (
+                strengthen (assoc' _ _ _ ⨾ mono (comm _ _) itself ⨾ assoc _ _ _) (
+                  lanes_run count (λ i. before (suc i)) (λ i. after (suc i)) (λ i. action (suc i))
+                    (λ i. lanes (suc i)) (λ i below. each (suc i) omega)
+                    (λ values. joined (lanes 0) values >>= k) (after 0 ∗ F)
+                    (same_code (pure-bind (listed (suc count) lanes) k)
+                      (strengthen (assoc' _ _ _ ⨾ mono (comm _ _) itself) rest)))))))
+
+    plain_lanes : (count : ℕ) (action : ℕ → Option Action) (lanes : ℕ → Value)
+        → ((i : ℕ) → i < count → Runs emp (run_action (action i)) (lanes i) emp)
+        → Runs emp (run_actions (for_lanes count action)) (listed count lanes) emp
+    plain_lanes count action lanes each k F rest = strengthen (mono (no_lanes count).0 itself) (
+        lanes_run count (λ _. emp) (λ _. emp) action lanes each k F
+          (strengthen (mono (no_lanes count).1 itself) rest))
+
+    lane_computed : {T : Concrete} {action : Option Action} {value : Value}
+        → Yields T action (λ _. value)
+        → Runs emp (run_action action) value emp
+    lane_computed {value} it k _ rest = elim it.acts [
+      | inl is ↦ same_code (ap (λ a. run_action a >>= k) is ∙ pure-bind value k) rest
+      | inr is ↦
+          same_code (ap (λ a. run_action a >>= k) is ∙ node-bind (choose ω λ _. pure value) k)
+            (choose_rule ω (λ _. pure value >>= k) λ _. same_code (pure-bind value k) rest)
+    ]
+
+    abbrev GivesOneOf : {A : Type 0} (before : Assertion)
+        → Code A
+        → (A → Type 0)
+        → (after : Assertion) → Type (𝓁 + 2)
+    GivesOneOf {A} before code Possible after =
+        (k : A → Code B)
+        → ((value : A) → Possible value → Triple c after (k value) Q)
+        → Triple c before (code >>= k) Q
+
+    lane_chosen : {T : Concrete} {action : Option Action} {values : ℕ → Value} (F : Assertion)
+        → Yields T action values
+        → GivesOneOf F (run_action action) (λ v. (choice : ℕ) × (values choice ≡ v)) F
+    lane_chosen {values} _ it k rest = elim it.acts [
+      | inl is ↦
+          same_code (ap (λ a. run_action a >>= k) is ∙ pure-bind (values 0) k) (rest _ (0, refl))
+      | inr is ↦
+          same_code (ap (λ a. run_action a >>= k) is ∙ node-bind (choose ω λ n. pure (values n)) k)
+            (choose_rule ω (λ n. pure (values n) >>= k)
+              λ n. same_code (pure-bind (values n) k) (rest _ (n, refl)))
+    ]
+
+    lanes_chosen :
+        (T : Concrete) (F : Assertion) (count : ℕ) (action : ℕ → Option Action)
+        (lanes : (lane choice : ℕ) → Value)
+        → ((i : ℕ) → i < count → Yields T (action i) (lanes i))
+        → GivesOneOf F
+            (run_actions (for_lanes count action))
+            (λ values. (choices : ℕ → ℕ) × (listed count (λ i. lanes i (choices i)) ≡ values))
+            F
+    lanes_chosen _ _ zero _ _ _ = λ k rest. same_code (pure-bind [] k) (rest [] (λ _. 0, refl))
+    lanes_chosen T F (suc count) action lanes each = λ k rest.
+        let later = run_actions (for_lanes count λ i. action (suc i)) in
+        let joined = λ (value : Value) (values : List Value).
+          pure {E = Op ⊕ Call} {A = List Value} (value ∷ values) in
+        same_code (bind_assoc (run_action (action 0)) (λ value. later >>= joined value) k) (
+          lane_chosen F (each 0 omega) (λ value. (later >>= joined value) >>= k)
+            λ value own. same_code (bind_assoc later (joined value) k) (
+              lanes_chosen T F count (λ i. action (suc i)) (λ i. lanes (suc i))
+                (λ i below. each (suc i) omega) (λ values. joined value values >>= k)
+                λ values others. same_code (pure-bind (value ∷ values) k) (
+                  rest (value ∷ values)
+                    (elim [ zero ↦ own.0 | suc i ↦ others.0 i ], λ j. own.1 j ∷ others.1 j))))
+
+  abbrev pub Follows :
+      Activation
+      → Stack
+      → (before : Assertion) → Option Plan
+      → (result : Value) (after : Assertion) → Type (𝓁 + 2)
+  Follows X s before found result after =
+      (plan : Plan) × (found ≡ some plan)
+      × (lanes : List Value) × (plan.result lanes ≡ result)
+      × Runs X.claim (post_of X s) before (run_actions plan.lanes) lanes after
+
+  plan_rule :
+      {X : Activation} {A : Assigned} {s : Stack} {x : ℕ} {operation : VectorOp}
+      (before after : Assertion) (c : Concrete) (Possible : Value → Type 0)
+      → local_type X.frame x ≡ some c
+      → (HasLayout c
+          → (l : Locals) → Knows A l
+          → (ty : Ty) → (get_elem? X.frame.locals x ≡ some ty) × (type_in X.frame ty ≡ some c)
+          → (nans : ℕ)
+          → (plan : Plan) × (plan_for (context_for X.frame) l ty nans operation ≡ some plan)
+            × GivesOneOf X.claim
+                (post_of X s)
+                before
+                (run_actions plan.lanes)
+                (λ lanes. Possible (plan.result lanes) × HasType c (plan.result lanes))
+                after)
+      → ((v : Value) → Possible v → Executes X after ((x, (c, v)) ∷ A) (settled to_go_on s))
+      → Executes X before A (about (to_run (vector x operation)) s)
+  plan_rule {X} {s} {x} {operation} _ _ c _ is_c plans rest = record {
+    it = λ begun l knows _.
+        let context = context_for X.frame in
+        let (ty, is_ty, names) = bind_found (get_elem? X.frame.locals x) (type_in X.frame) is_c in
+        let source = bind (becomes_bytes operation) (read context l) in
+        let write = finish_with context X.frame.locals l x in
+        let follow =
+          λ (plan : Plan). run_actions plan.lanes >>= λ lanes. write (plan.result lanes) in
+        let planned = λ (nans : ℕ).
+          or_fault (bind (get_elem? X.frame.locals x) λ own. plan_for context l own nans operation)
+          >>= follow in
+        let go_on = resume X.frame s in
+        same_code (bind_assoc (choose_nans source) planned go_on) (
+          after_nans source (λ nans. planned nans >>= go_on)
+            λ nans.
+              let (plan, is_plan, runs) =
+                plans (begun.each x c is_c) l knows ty (is_ty, names) nans in
+              same_code
+                (ap (λ t. t >>= go_on)
+                    (known_first follow
+                      (bind_as (λ own. plan_for context l own nans operation) is_ty ∙ is_plan))
+                  ∙ bind_assoc (run_actions plan.lanes) (λ values. write (plan.result values))
+                      go_on)
+                (runs (λ values. write (plan.result values) >>= go_on)
+                  λ lanes it.
+                    let v = plan.result lanes in
+                    same_code (sym (pure-bind v λ w. write w >>= go_on)) (
+                      (receive_rule {s = s} c v is_c refl it.1 (rest v it.0)).it begun l knows
+                        tt)));
+  }
+
+  pub vector_rule :
+      {X : Activation} {A : Assigned} {s : Stack} {x : ℕ} {operation : VectorOp}
+      (F before after : Assertion) (c : Concrete) (v : Value)
+      → local_type X.frame x ≡ some c
+      → (HasLayout c
+          → (l : Locals) → Knows A l
+          → (ty : Ty) → (get_elem? X.frame.locals x ≡ some ty) × (type_in X.frame ty ≡ some c)
+          → (nans : ℕ)
+          → HasType c v
+            × Follows X s before (plan_for (context_for X.frame) l ty nans operation) v after)
+      → Executes X (after ∗ F) ((x, (c, v)) ∷ A) (settled to_go_on s)
+      → Executes X (before ∗ F) A (about (to_run (vector x operation)) s)
+  vector_rule {X} {A} {s} {x} F before after c v is_c plans rest =
+      plan_rule {s = s} (before ∗ F) (after ∗ F) c (λ w. v ≡ w) is_c
+        (λ laid l knows ty names nans.
+          let (typed, follows) = plans laid l knows ty names nans in
+          let (plan, is_plan, lanes, result, runs) = follows in
+          (plan, is_plan,
+            λ k next. runs k F (next lanes (sym result, subst (HasType c) (sym result) typed))))
+        λ _ same.
+          subst (λ w. Executes X (after ∗ F) ((x, (c, w)) ∷ A) (settled to_go_on s)) same rest
+
+  pub weaker : {X : Activation} {P Q : Assertion} {B : Assigned} {position : Position}
+      → P ⊢ Q
+      → Executes X Q B position
+      → Executes X P B position
+  weaker {X} {P} {Q} {B} {position} = (execution_laws X).weaken P Q (B, position)
+
+  pure_step :
+      {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} {x : ℕ} {operation : VectorOp}
+      (c : Concrete) (v : Value)
+      → local_type X.frame x ≡ some c
+      → (HasLayout c
+          → (l : Locals) → Knows A l
+          → (ty : Ty) → (get_elem? X.frame.locals x ≡ some ty) × (type_in X.frame ty ≡ some c)
+          → (nans : ℕ)
+          → HasType c v
+            × Follows X s emp (plan_for (context_for X.frame) l ty nans operation) v emp)
+      → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (vector x operation) s)
+  pure_step {Γ} {s} c v is_c plans = record {
+    run = λ rest. record {
+      it =
+          weaker (alone ⨾ comm _ _)
+            (vector_rule {s = s} (held Γ) emp emp c v is_c plans (weaker (second _) rest.it));
+    };
+  }
+
+  purely : (X : Activation) (s : Stack) {code : Code (List Value)} (lanes : List Value)
+      → code ≡ pure lanes
+      → Runs X.claim (post_of X s) emp code lanes emp
+  purely _ _ lanes is k _ = same_code (ap (λ t. t >>= k) is ∙ pure-bind lanes k)
+
+  pub built :
+      (X : Activation) (s : Stack) (before after : Assertion) (l : Locals) (ty lane : Ty)
+      (count nans : ℕ) (action : Ty → ℕ → ℕ → Option Action) (lanes : ℕ → Value)
+      → type_in X.frame ty ≡ some (vector_type lane count)
+      → Runs X.claim
+          (post_of X s)
+          before
+          (run_actions (for_lanes count (action lane count)))
+          (listed count lanes)
+          after
+      → Follows X s before
+          (build (context_for X.frame) l ty nans action)
+          (vector_of lane count lanes)
+          after
+  built _ _ _ _ l _ _ count nans action lanes names runs =
+      let at_type = λ (c : Option Concrete).
+        build (record { declarations = D; environment = [ c ] }) l (Ty.generic 0) nans action in
+      (_, ap at_type names, listed count lanes, refl, runs)
+
+  lane_yields :
+      {A : Assigned} {lane : Ty} {count : ℕ} {types : List Concrete} {mode : Mode} {v : Value}
+      (F : Frame) (l : Locals)
+      → Knows A l
+      → HasLayout (vector_type lane count)
+      → (i : ℕ) → i < count
+      → (r : Rvalue)
+      → scalar_operation (lane_frame F lane) (lane_view A count i (operands_of r)) 0 r
+        ≡ some ((types, scalar lane), (mode, ((types, scalar lane), some v)))
+      → Yields (scalar lane) (evaluate (context_for F) (lane_locals l count i) r) (chosen mode v)
+  lane_yields {lane} {count} whole_frame l knows laid i below r e =
+      let F = lane_frame whole_frame lane in
+      let begun = lane_started whole_frame (lane_laid_out laid i below) in
+      (operation_right F (lane_locals l count i) begun
+        (lane_knows l count i below knows (operands_of r)) 0 r e).1
+
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} {x : ℕ} where
+    -- Each lane owes what the scalar step `operating` would, such as no overflow or no NaN.
+    pub in_each_lane :
+        {r : Rvalue} {lane : Ty} {count : ℕ} {types : List Concrete} (lanes : ℕ → Value)
+        → ◌≡◌ {A = Option Concrete × Bool}
+            (local_type X.frame x, works_on_lanes r)
+            (some (vector_type lane count), true)
+        → ((i : ℕ)
+            → i < count
+            → scalar_operation (lane_frame X.frame lane) (lane_view A count i (operands_of r)) 0 r
+              ≡ some ((types, scalar lane), (strict, ((types, scalar lane), some (lanes i)))))
+        → Plain
+            (After X Γ ((x, (vector_type lane count, vector_of lane count lanes)) ∷ A) s)
+            (At X Γ A (vector x (each_lane r)) s)
+    in_each_lane {r} {lane} {count} {types} lanes e each =
+        pure_step _ _ (λ j. (e j).0)
+          λ laid l knows ty names nans.
+            let right = λ (i : ℕ) (below : i < count).
+              lane_yields X.frame l knows laid i below r (each i below) in
+            let only = λ (works : Bool) (_ : Ty) (n i : ℕ).
+              cond works (evaluate (context_for X.frame) (lane_locals l n i) r) none in
+            let action = only true in
+            (vector_typed lanes laid λ i below. (right i below).typed 0,
+              subst
+                (λ b.
+                  Follows X s emp (build (context_for X.frame) l ty nans (only b))
+                    (vector_of lane count lanes) emp)
+                (sym λ j. (e j).1)
+                (built X s emp emp l ty lane count nans action lanes names.1 (
+                  plain_lanes X.claim (post_of X s) count (action lane count) lanes
+                    λ i below. lane_computed X.claim (post_of X s) (right i below))))
+
+    -- The same for an unknown count, where `own_lane` says what a lane sees of each operand.
+    pub in_any_lanes :
+        {r : Rvalue} {lane : Ty} {count : ℕ} {types : List Concrete} {view : ℕ → Assigned}
+        (lanes : ℕ → Value)
+        → ◌≡◌ {A = Option Concrete × Bool}
+            (local_type X.frame x, works_on_lanes r)
+            (some (vector_type lane count), true)
+        → ((i : ℕ) → lane_view A count i (operands_of r) ≡ view i)
+        → ((i : ℕ)
+            → i < count
+            → scalar_operation (lane_frame X.frame lane) (view i) 0 r
+              ≡ some ((types, scalar lane), (strict, ((types, scalar lane), some (lanes i)))))
+        → Plain
+            (After X Γ ((x, (vector_type lane count, vector_of lane count lanes)) ∷ A) s)
+            (At X Γ A (vector x (each_lane r)) s)
+    in_any_lanes {r} {lane} {types} lanes e sees each =
+        in_each_lane {types = types} lanes e λ i below.
+          ap (λ B. scalar_operation (lane_frame X.frame lane) B 0 r) (sees i) ∙ each i below
+
+    -- The same for `any_nan`, where each lane that is a NaN gets bits of its own.
+    pub choosing_in_each_lane :
+        {r : Rvalue} {lane : Ty} {count : ℕ} {types : List Concrete} (lanes : ℕ → Value)
+        → ◌≡◌ {A = Option Concrete × Bool}
+            (local_type X.frame x, works_on_lanes r)
+            (some (vector_type lane count), true)
+        → ((i : ℕ)
+            → i < count
+            → scalar_operation (lane_frame X.frame lane) (lane_view A count i (operands_of r)) 0 r
+              ≡ some ((types, scalar lane), (any_nan, ((types, scalar lane), some (lanes i)))))
+        → ((choices : ℕ → ℕ)
+            → After X Γ
+                ((x, (vector_type lane count,
+                    vector_of lane count λ i. chosen any_nan (lanes i) (choices i)))
+                  ∷ A)
+                s)
+        → At X Γ A (vector x (each_lane r)) s
+    choosing_in_each_lane {r} {lane} {count} lanes e each rest =
+        let c = vector_type lane count in
+        let result =
+          λ (choices : ℕ → ℕ). vector_of lane count λ i. chosen any_nan (lanes i) (choices i) in
+        let joined = λ (values : List Value). Value.aggregate c 0 (to_values values) in
+        record {
+          it =
+              plan_rule {s = s} (held Γ) (held Γ) c (λ v. (choices : ℕ → ℕ) × (result choices ≡ v))
+                (λ j. (e j).0)
+                (λ laid l knows _ names nans.
+                  let right = λ (i : ℕ) (below : i < count).
+                    lane_yields X.frame l knows laid i below r (each i below) in
+                  let only = λ (works : Bool) (_ : Ty) (n i : ℕ).
+                    cond works (evaluate (context_for X.frame) (lane_locals l n i) r) none in
+                  (record { lanes = for_lanes count (only true lane count); result = joined },
+                    λ j.
+                      build (record { declarations = D; environment = [ names.1 j ] }) l
+                        (Ty.generic 0) nans (only (e j).1),
+                    λ k next.
+                      lanes_chosen X.claim (post_of X s) (scalar lane) (held Γ) count
+                        (only true lane count) (λ i. chosen any_nan (lanes i)) right k
+                        λ values it. next values ((it.0, ap joined it.1),
+                          subst (HasType c) (ap joined it.1) (
+                            vector_typed (λ i. chosen any_nan (lanes i) (it.0 i)) laid
+                              λ i below. (right i below).typed (it.0 i)))))
+                λ _ it.
+                  subst (λ v. Executes X (held Γ) ((x, (c, v)) ∷ A) (settled to_go_on s)) it.1
+                    (rest it.0).it;
+        }
+
+    pub getting_lane : {source position : Operand} {lane : Ty} {count : ℕ} {v index : Value}
+        → ◌≡◌ {A = Option Concrete × Option Typed × Option Typed}
+            (local_type X.frame x, operand_in A source, operand_in A position)
+            (some (scalar lane), some (vector_type lane count, v), some (usize_type, index))
+        → number_of index < count
+        → Plain
+            (After X Γ ((x, (scalar lane, lane_in v (number_of index))) ∷ A) s)
+            (At X Γ A (vector x (get_lane source position)) s)
+    getting_lane {source} {position} {lane} {count} {v} {index} e below =
+        pure_step _ _ (λ j. (e j).0)
+          λ _ l knows _ _ _.
+            let is_v =
+              operand_reads X.frame l knows source (vector_type lane count, v) λ j. (e j).1 in
+            let reads = operand_reads X.frame l knows position (usize_type, index) λ j. (e j).2 in
+            let is_index = bind_as as_index (reads.0 ∙ ap some (typed_usize reads.1).0) in
+            let (found, typed) = (is_vector is_v.1).each (number_of index) below in
+            (typed, (_,
+              (λ j.
+                  bind (vector_read X.frame l source count v lane is_v j)
+                    λ (it : Vector). bind (is_index j) λ i. bind (get_elem? it.values i) just)
+                ∙ bind_as just found,
+              [], refl, purely X s [] refl))
+
+    pub selecting :
+        {mask : Mask} {on_true on_false : Operand} {active : ℕ → Bool} {lane : Ty} {count : ℕ}
+        {a b : Value}
+        → let c = vector_type lane count in
+          ◌≡◌ {A = Option Concrete × Option Typed × Option Typed}
+            (local_type X.frame x, operand_in A on_true, operand_in A on_false)
+            (some c, some (c, a), some (c, b))
+          → IsMask X.frame A count mask active
+          → Plain
+              (After X Γ
+                ((x, (c, vector_of lane count λ i. cond (active i) (lane_in a i) (lane_in b i)))
+                  ∷ A)
+                s)
+              (At X Γ A (vector x (select mask on_true on_false)) s)
+    selecting {mask} {on_true} {on_false} {active} {lane} {count} {a} {b} e is_mask =
+        pure_step _ _ (λ j. (e j).0)
+          λ laid l knows ty names nans.
+            let context = context_for X.frame in
+            let is_a =
+              operand_reads X.frame l knows on_true (vector_type lane count, a) λ j. (e j).1 in
+            let is_b =
+              operand_reads X.frame l knows on_false (vector_type lane count, b) λ j. (e j).2 in
+            let lanes = λ (i : ℕ). cond (active i) (lane_in a i) (lane_in b i) in
+            let action = λ (own : Ty) (n i : ℕ). bind (is_active context l ty nans mask n i) λ on.
+              bind (read_lane_as context l ty nans own on_true n i) λ first.
+                bind (read_lane_as context l ty nans own on_false n i)
+                  λ other. gives (cond on first other) in
+            (vector_typed lanes laid λ i below.
+                either_way (HasType (scalar lane)) (active i) (lane_in a i) (lane_in b i)
+                  (λ _. ((is_vector is_a.1).each i below).1)
+                  λ _. ((is_vector is_b.1).each i below).1,
+              built X s emp emp l ty lane count nans action lanes names.1 (
+                purely X s (listed count lanes) (
+                  pure_lanes count (action lane count) lanes λ i below j.
+                    bind (is_mask.each l knows i below j) λ on.
+                      bind (typed_lane_read X.frame l on_true count a lane is_a i below j) λ first.
+                        bind (typed_lane_read X.frame l on_false count b lane is_b i below j)
+                          λ other. gives (cond on first other))))
+
+    -- An operation with no effect, whose result is known to be a possible one.
+    pub giving_one_of : {operation : VectorOp} (c : Concrete) (Possible : Value → Type 0)
+        → local_type X.frame x ≡ some c
+        → (HasLayout c
+            → (l : Locals) → Knows A l
+            → (ty : Ty) → type_in X.frame ty ≡ some c
+            → (nans : ℕ)
+            → EndsInOneOf c Possible (plan_for (context_for X.frame) l ty nans operation))
+        → ((v : Value) → HasType c v → Possible v → After X Γ ((x, (c, v)) ∷ A) s)
+        → At X Γ A (vector x operation) s
+    giving_one_of c Possible is_c plans rest = record {
+      it =
+          plan_rule {s = s} (held Γ) (held Γ) c (λ v. HasType c v × Possible v) is_c
+            (λ laid l knows ty names nans. elim (plans laid l knows ty names.1 nans) [
+              | inl it ↦ (it.plan, it.is_found,
+                  λ k next.
+                    same_code
+                      (ap (λ t. t >>= k) (ap run_actions it.is_pure ∙ all_give it.lanes)
+                        ∙ pure-bind it.lanes k)
+                      (next it.lanes ((it.typed, it.possible), it.typed)))
+              | inr it ↦ (_, it.is_found,
+                  λ k next.
+                    lanes_chosen X.claim (post_of X s) it.element (held Γ) it.count it.action
+                      it.lanes it.yields k
+                      λ values own.
+                        let both =
+                          subst (λ all. HasType c (it.result all) × Possible (it.result all)) own.1
+                            (it.each own.0) in
+                        next values (both, both.0))
+            ])
+            λ v it. (rest v it.0 it.1).it;
+    }
+
+    -- Any other operation with no effect, such as a shuffle or a fold, by running its definition.
+    pub rearranging :
+        {operation : VectorOp} {ty : Ty} {c : Concrete} (lanes : List Value) (result : Value)
+        → ◌≡◌ {A = Option Ty × Option Concrete}
+            (get_elem? X.frame.locals x, local_type X.frame x)
+            (some ty, some c)
+        → ((others : Locals) (nans : ℕ)
+            → PlanGives
+                (plan_for (context_for X.frame) (with_known A others) ty nans operation)
+                lanes result)
+        → (HasLayout c → HasType c result)
+        → Plain (After X Γ ((x, (c, result)) ∷ A) s) (At X Γ A (vector x operation) s)
+    rearranging {operation} {ty} {c} lanes result e computes typed =
+        pure_step c result (λ j. (e j).1)
+          λ laid l knows own is_own nans.
+            let same : with_known A l ≡ l = λ j y.
+              (elim (local_value A y)
+                  as (λ o.
+                    local_value A y ≡ o
+                    → elim o as (λ _. Option Value) [ some a ↦ some a.1 | none ↦ l y ] ≡ l y) [
+                      | some a ↦ λ found. sym (knows.each y a found).0
+                      | none ↦ λ _. refl
+                    ])
+                refl j in
+            let is_ty = some-injective ty own (sym (λ j. (e j).0) ∙ is_own.0) in
+            (typed laid,
+              follows (plan_for (context_for X.frame) l own nans operation) (
+                subst (λ plan. PlanGives plan lanes result)
+                  (λ j. plan_for (context_for X.frame) (same j) (is_ty j) nans operation)
+                  (computes l nans)))
+      where
+        follows :
+            (found : Option Plan) → PlanGives found lanes result → Follows X s emp found result emp
+        follows (some plan) is = (plan, refl, lanes, λ j. (is j).1,
+            purely X s lanes ((λ j. run_actions (is j).0) ∙ all_give lanes))
+        follows none never = absurd never

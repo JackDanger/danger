@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which of a call's rows Linux takes, given its arguments.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Gather use is_null_word, listed
+use RattleCallTable.Linux.External.Signature as Listed
+from RattleLemmas.Proofs.Tests use and_of_both
+from RattleLinux.SystemCalls use starts_with
+from RattleLists.Cases use both_true, both_true as and_right
+from RattleX86Words.Proofs.Equality use beq_by_number
+from RattleX86Words.Proofs.Words use toNat-and, word_arithmetic
+use X86.Base.Bits
+from X86.Base.Bits use ofNat, toNat
+from X86.Init use eqBits, eqNat, ~~~◌, ◌&&&◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Sysno use Sysno, eqSysno
+from X86User.Linux.External.Rows use Signature-external, Signature-find
+from X86User.Linux.External.Signature use Param, Param-accepts, Signature, accepts
+from X86User.Machine.Interface use U64
+from native.Bits use zero-bit_and
+from native.Bool use eqb
+from native.List use drop
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub low_half : U64 → ℕ
+low_half word = toNat word % 2 ^ 32
+
+pub is_low_half : (word : U64) → Bits.field word 0 32 ≡ low_half word
+unfolding word_arithmetic Bits.field
+is_low_half _ = omega
+
+abbrev half_fits : ℕ → Param → Bool
+half_fits n (Param.const value) = eqb n value
+half_fits n (Param.flags mask) = eqb (bit_and n (2 ^ 32 - 1 - mask % 2 ^ 32)) 0
+half_fits _ _ = true
+
+abbrev word_fits : U64 → Param → Bool
+word_fits word Param.null = eqb (toNat word) 0
+word_fits word param = half_fits (low_half word) param
+
+abbrev pub is_sized : Param → Bool
+is_sized param = elim (listed param) [ Listed.Param.outSizedBy _ ↦ true | _ ↦ false ]
+
+-- What decides whether a row takes an argument.
+abbrev test_in : Param → Param
+test_in (Param.checked _ it) = test_in it
+test_in (Param.const value) = Param.const value
+test_in (Param.flags mask) = Param.flags mask
+test_in Param.null = Param.null
+test_in _ = Param.int
+
+abbrev tests_of : Signature → List Param
+tests_of row = map test_in row.params
+
+-- The same for MIR's copy of a row.
+abbrev pub test_for : Listed.Param → Param
+test_for (Listed.Param.const value) = Param.const value
+test_for (Listed.Param.flags mask) = Param.flags mask
+test_for Listed.Param.null = Param.null
+test_for (Listed.Param.outSizedBy index) = Param.outSizedBy index
+test_for _ = Param.int
+
+-- A null address would fit an earlier row.
+abbrev pub number_fits : (low whole : ℕ) → Param → Bool
+number_fits _ whole Param.null = eqb whole 0
+number_fits _ whole (Param.outSizedBy _) = not (eqb whole 0)
+number_fits low _ param = half_fits low param
+
+of_half : (word : U64) (mask : ℕ)
+    → (toNat (Bits.slice word 0 32) ≡ low_half word)
+      × (toNat (~~~ ofNat 32 mask) ≡ 2 ^ 32 - 1 - mask % 2 ^ 32)
+      × (toNat (ofNat 32 0) ≡ 0)
+unfolding word_arithmetic ~~~◌
+of_half _ _ = (omega, omega, refl)
+
+pub as_numbers :
+    (word : U64) (param : Param) → Param-accepts word param ≡ word_fits word (test_in param)
+unfolding Param-accepts
+as_numbers word Param.null = is_null_word word
+as_numbers word (Param.const _) = grind_qf only (is_low_half word)
+as_numbers word (Param.flags mask) =
+    let others = Bits.slice word 0 32 &&& ~~~ ofNat 32 mask in
+    let (half, rest, none) = of_half word mask in
+    beq_by_number toNat others (ofNat 32 0) (BitVec.ext others (ofNat 32 0)) ∙ λ i.
+    eqb ((toNat-and (Bits.slice word 0 32) (~~~ ofNat 32 mask) ∙ λ j. bit_and (half j) (rest j)) i)
+      (none i)
+as_numbers word (Param.checked _ it) = as_numbers word it
+as_numbers _ _ = refl
+
+abbrev pub all_pass : List Param → List U64 → Bool
+all_pass params given = List.all (List.zip params given) λ it. word_fits it.1 it.0
+
+abbrev pub all_fit : List Param → List U64 → Bool
+all_fit params given =
+    List.all (List.zip params given) λ it. number_fits (low_half it.1) (toNat it.1) it.0
+
+fit_passes : (params : List Param) (given : List U64)
+    → all_fit params given ≡ true
+    → all_pass params given ≡ true
+fit_passes (Param.null ∷ params) (_ ∷ given) do_fit =
+    grind_qf only (do_fit, fit_passes params given)
+fit_passes (_ ∷ params) (_ ∷ given) do_fit = grind_qf only (do_fit, fit_passes params given)
+fit_passes _ _ _ = refl
+
+abbrev has_size : Param → Bool
+has_size (Param.outSizedBy _) = true
+has_size _ = false
+
+abbrev is_null : Param → Bool
+is_null Param.null = true
+is_null _ = false
+
+-- Among their first few arguments, the other row has a null where ours has an address.
+abbrev clashes : (count : ℕ) (ours other : List Param) → Bool
+clashes (suc count) (own ∷ ours) (param ∷ other) =
+    has_size own && is_null param || clashes count ours other
+clashes _ _ _ = false
+
+not_both : (word : U64) (own param : Param)
+    → (number_fits (low_half word) (toNat word) own ≡ true) × (word_fits word param ≡ true)
+    → has_size own && is_null param ≡ false
+not_both _ (Param.outSizedBy _) Param.null both = grind_qf only both
+not_both _ _ _ _ = refl
+
+no_clash : (count : ℕ) (ours other : List Param) (given : List U64)
+    → count ≤ List.length given
+    → all_fit ours given ≡ true
+    → all_pass other given ≡ true
+    → clashes count ours other ≡ false
+no_clash zero _ _ _ _ _ _ = refl
+no_clash (suc _) _ _ [] never _ _ = absurd (omega only never)
+no_clash (suc count) (own ∷ ours) (param ∷ other) (word ∷ given) enough do_fit do_pass =
+    grind_qf only (do_fit, do_pass, not_both word own param,
+      no_clash count ours other given (omega only enough))
+no_clash _ _ _ _ _ _ _ = refl
+
+each_as_numbers : (params : List Param) (given : List U64)
+    → List.all (List.zip params given) (λ it. Param-accepts it.1 it.0)
+      ≡ all_pass (map test_in params) given
+each_as_numbers (param ∷ params) (word ∷ given) i =
+    as_numbers word param i && each_as_numbers params given i
+each_as_numbers _ _ _ = true
+
+all_as_numbers : (row : Signature) (call : Sysno) (given : List U64)
+    → accepts row call given ≡ (row.call == call && all_pass (tests_of row) given)
+unfolding accepts
+all_as_numbers row call given i = row.call == call && each_as_numbers row.params given i
+
+abbrev suits : (command : List ℕ) → List Param → Bool
+suits (first ∷ command) (param ∷ params) = half_fits first param && suits command params
+suits _ _ = true
+
+half_of_fit : (word : U64) (param : Param)
+    → word_fits word param ≡ true
+    → half_fits (low_half word) param ≡ true
+half_of_fit _ Param.null _ = refl
+half_of_fit _ _ does_fit = does_fit
+
+fit_suits : (command : List ℕ) (params : List Param) (given : List U64)
+    → starts_with command (map low_half given) ≡ true
+    → all_pass params given ≡ true
+    → suits command params ≡ true
+fit_suits (first ∷ command) (param ∷ params) (word ∷ given) starts do_fit =
+    let same : low_half word ≡ first = grind_qf only starts in
+    let here =
+      rw same at (half_of_fit word param ((both_true _ (all_pass params given) do_fit).0)) in
+    and_of_both (half_fits first param) _ here (
+      fit_suits command params given (grind_qf only starts)
+        ((and_right (word_fits word param) _ do_fit).1))
+fit_suits (_ ∷ _) (_ ∷ _) [] never _ = cc only never
+fit_suits _ _ _ _ _ = refl
+
+later_suit : (index : ℕ) (command : List ℕ) (params : List Param) (given : List U64)
+    → starts_with command (drop index (map low_half given)) ≡ true
+    → all_pass params given ≡ true
+    → suits command (drop index params) ≡ true
+later_suit zero command params given starts do_fit = fit_suits command params given starts do_fit
+later_suit (suc index) command (param ∷ params) (word ∷ given) starts do_fit =
+    later_suit index command params given starts ((and_right (word_fits word param) _ do_fit).1)
+later_suit (suc _) (_ ∷ _) (_ ∷ _) [] never _ = cc only never
+later_suit (suc _) (_ ∷ _) [] _ _ _ = refl
+later_suit _ _ _ _ _ _ = refl
+
+pub found_by_stricter : {A : Type 0} (loose strict : A → Bool) (it : A) (items : List A)
+    → ((other : A) → strict other ≡ true → loose other ≡ true)
+    → (loose it ≡ true → strict it ≡ true)
+    → List.find? loose items ≡ some it
+    → List.find? strict items ≡ some it
+found_by_stricter _ _ _ [] _ _ never = never
+found_by_stricter loose strict it (first ∷ rest) implies passes found =
+    grind_qf only
+      (found, passes, implies first, found_by_stricter loose strict it rest implies passes)
+
+-- The model's row tests nothing here, or the same as MIR's.
+abbrev is_implied : (ours theirs : Param) → Bool
+is_implied (Param.const own) (Param.const other) = eqb own other
+is_implied (Param.flags own) (Param.flags other) = eqb own other
+is_implied Param.null Param.null = true
+is_implied _ Param.int = true
+is_implied _ _ = false
+
+abbrev are_implied : (ours theirs : List Param) → Bool
+are_implied (own ∷ ours) (other ∷ theirs) = is_implied own other && are_implied ours theirs
+are_implied _ theirs = List.isEmpty theirs
+
+still_fits : (word : U64) (own other : Param)
+    → is_implied own other ≡ true
+    → word_fits word own ≡ true
+    → word_fits word other ≡ true
+still_fits _ (Param.flags own) (Param.flags other) same holds =
+    let is_it : own ≡ other = grind_qf only same in rw is_it at holds
+still_fits _ (Param.const _) _ same holds = grind_qf only (same, holds)
+still_fits _ _ Param.int _ _ = refl
+still_fits _ _ _ same holds = grind_qf only (same, holds)
+
+still_pass : (ours theirs : List Param) (given : List U64)
+    → are_implied ours theirs ≡ true
+    → all_pass ours given ≡ true
+    → all_pass theirs given ≡ true
+still_pass (own ∷ ours) (other ∷ theirs) (word ∷ given) same holds =
+    grind_qf only (same, holds, still_fits word own other, still_pass ours theirs given)
+still_pass [] (_ ∷ _) _ never _ = absurd (false≢true never)
+still_pass _ _ _ _ _ = refl
+
+mod _ {A : Type 0} (loose is_last : A → Bool) where
+  abbrev up_to_last : List A → List A
+  up_to_last [] = []
+  up_to_last (first ∷ rest) =
+      cond (loose first) (first ∷ cond (is_last first) [] (up_to_last rest)) (up_to_last rest)
+
+  found_by_then : (strict : A → Bool) (items : List A)
+      → ((it : A) → strict it ≡ true → loose it ≡ true)
+      → ((it : A) → loose it ≡ true → is_last it ≡ true → strict it ≡ true)
+      → List.any (up_to_last items) is_last ≡ true
+      → (it : A) × (List.find? strict items ≡ some it) × (it ∈ up_to_last items)
+  found_by_then _ [] _ _ never = absurd (false≢true never)
+  found_by_then strict (first ∷ rest) implies stops ends =
+      by_cases (strict first) (λ here. (first, rw here, rw (implies first here) ◌∈◌.head))
+        λ passed.
+          by_cases (loose first)
+            (λ listed.
+              let goes_on : is_last first ≡ false = grind_qf only (passed, stops first listed) in
+              let it = found_by_then strict rest implies stops (rw (listed, goes_on) at ends) in
+              (it.0, rw passed it.1, rw (listed, goes_on) (◌∈◌.tail it.2)))
+            λ skipped.
+              let it = found_by_then strict rest implies stops (rw skipped at ends) in
+              (it.0, rw passed it.1, rw skipped it.2)
+
+mod _ (call : Sysno) (index : ℕ) (command : List ℕ) (ours : List Param) where
+  abbrev is_candidate : Signature → Bool
+  is_candidate row =
+      row.call == call
+      && (suits command (drop index (tests_of row)) && not (clashes 6 ours (tests_of row)))
+
+  abbrev pub takes_ours : Signature → Bool
+  takes_ours row = are_implied ours (tests_of row)
+
+  -- The rows that Linux may take for arguments that fit ours.
+  abbrev pub candidates : List Signature
+  candidates = up_to_last is_candidate takes_ours Signature-external
+
+  pub takes_a_row : (given : List U64)
+      → 6 ≤ List.length given
+      → List.any candidates takes_ours ≡ true
+      → starts_with command (drop index (map low_half given)) ≡ true
+      → all_fit ours given ≡ true
+      → (row : Signature) × (Signature-find call given ≡ some row) × (row ∈ candidates)
+  unfolding Signature-find
+  takes_a_row given enough ends starts do_fit =
+      let both = λ (other : Signature) (accepted : accepts other call given ≡ true).
+        sym (all_as_numbers other call given) ∙ accepted in
+      found_by_then is_candidate takes_ours (λ it. accepts it call given) Signature-external
+        (λ other accepted.
+          let do_pass = (and_right (other.call == call) _ (both other accepted)).1 in
+          and_of_both (other.call == call) _
+            ((both_true _ (all_pass (tests_of other) given) (both other accepted)).0)
+            (and_of_both _ _ (later_suit index command (tests_of other) given starts do_pass)
+              (ap not (no_clash 6 ours (tests_of other) given enough do_fit do_pass))))
+        (λ other is_one is_last.
+          all_as_numbers other call given
+          ∙ and_of_both (other.call == call) _ ((both_true (other.call == call) _ is_one).0)
+              (still_pass ours (tests_of other) given is_last (fit_passes ours given do_fit)))
+        ends

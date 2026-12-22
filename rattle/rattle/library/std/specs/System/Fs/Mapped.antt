@@ -1,0 +1,216 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The set of files that `fs::map_file` has mapped, and why it stays in step with the live mappings.
+--
+-- `live` lists the key of each live `Mapping`, one entry per mapping. `InSync set live` says that the set holds each
+-- key as many times as `live` does. It holds of two empty lists, `register` keeps it while it adds a mapping, and a
+-- `Registration`'s drop keeps it while it takes one away, since its key is then in the set.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.std.specs.System.Fs.Clauses use
+    AreAll, Ghost, IsAnyWrite, IsClose, IsOpenWith, IsOver, IsWrite, Made, MayDo, MayOpen, OpenFile,
+    Opens, after, next, progress
+from Rattle.std.specs.System.Fs.Control use IsResize
+from Rattle.std.specs.System.Fs.Status use IsStatus
+from Rattle.std.specs.System.Io use decode
+from Rattle.std.specs.System.Io.Streams use Writing
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use HasMade, Run
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A file, by the device and inode that `fstat` gives.
+pub record Key : Type 0 where
+  pub device : ℕ
+  pub inode : ℕ
+
+abbrev pub same : Key → Key → Bool
+same one other = eqb one.device other.device && eqb one.inode other.inode
+
+-- How many times the list holds the key.
+abbrev pub count : Key → List Key → ℕ
+count _ [] = 0
+count key (x ∷ rest) = cond (same key x) 1 0 + count key rest
+
+-- The new list is the old one less one entry for the key.
+abbrev pub TakesOne : Key → (old new : List Key) → Type 0
+TakesOne key old new =
+    (front : List Key) × (x : Key) × (back : List Key)
+    × (old ≡ front ++ x ∷ back) × (new ≡ front ++ back) × (same key x ≡ true)
+
+abbrev pub InSync : (set live : List Key) → Type 0
+InSync set live = (key : Key) → count key set ≡ count key live
+
+pub same_self : (key : Key) → same key key ≡ true
+same_self _ = grind
+
+pub alike : (key x other : Key) → same key x ≡ true → same other x ≡ same other key
+alike _ _ _ is = grind (is)
+
+pub count-append : (key : Key) (one other : List Key) → count key (one ++ other) ≡ count key one + count key other
+count-append _ [] _ = grind
+count-append key (x ∷ rest) other = grind only (count-append key rest other)
+
+pub starts : InSync [] []
+starts _ = refl
+
+pub registers : (set live : List Key) (key : Key) → InSync set live → InSync (set ++ [ key ]) (key ∷ live)
+registers set live key sync other = grind only (sync other, count-append other set [ key ])
+
+-- The key of a live mapping is in the set, so its drop finds a copy to take out.
+pub present : (set live : List Key) (key : Key) → InSync set (key ∷ live) → 0 < count key set
+present _ _ key sync = grind only (sync key, same_self key)
+
+pub releases : (set new live : List Key) (key : Key)
+    → InSync set (key ∷ live)
+    → TakesOne key set new
+    → InSync new live
+releases set new live key sync (front, x, back, was, is, matches) other =
+    let before : count other set ≡ count other front + count other (x ∷ back) =
+      grind only (was, count-append other front (x ∷ back)) in
+    let after : count other new ≡ count other front + count other back =
+      grind only (is, count-append other front back) in
+    grind only (sync other, before, after, alike key x other matches)
+
+-- A drop never takes the other branch of `take_out`, which leaves the set as it was.
+pub never_missing : (set live : List Key) (key : Key) → InSync set (key ∷ live) → count key set ≡ 0 → ⊥
+never_missing set live key sync none = absurd (omega only (present set live key sync, none))
+
+-- ---- Opening a mapped file under a claim
+
+-- Linux's `ETXTBSY`, which std gives for a write, a truncation or an open for either of a mapped file.
+abbrev pub text_busy : ℕ
+text_busy = 26
+
+-- The flags truncate.
+abbrev pub truncates : (flags : ℕ) → Bool
+truncates flags = eqb (flags / 512 % 2) 1
+
+-- The flags write, append or truncate, so std checks the file it opens.
+abbrev pub checks : (flags : ℕ) → Bool
+checks flags = not (eqb (flags % 4) 0) || truncates flags
+
+-- The flags less `O_TRUNC`. While some file is mapped, std opens with these and truncates after its check.
+abbrev pub untruncated : (flags : ℕ) → ℕ
+untruncated flags = flags - cond (truncates flags) 512 0
+
+-- At most one `ftruncate` to 0, which only a truncating open makes.
+abbrev pub CutsFirst : (flags descriptor : ℕ) → List Exchange → Type 0
+CutsFirst flags descriptor cuts =
+    (length cuts ≤ cond (truncates flags) 1 0) × AreAll (λ call. IsResize descriptor 0 call) cuts
+
+-- The open succeeded and std asked `fstat` of the file. Then it kept the file, after any `ftruncate`, or closed it and
+-- failed: the `fstat` or the `ftruncate` failed, or the `fstat` named a mapped file and std failed with ETXTBSY.
+pub record Checked {E : Type 0} (error : ℕ → E) (run : Run) (old new : List Exchange) (flags mode : ℕ)
+    (path : List ℕ) (result : Result OpenFile E) : Type 0 where
+  pub opening : Exchange
+  pub is_open : IsOpenWith (untruncated flags) mode path opening
+  pub descriptor : ℕ
+  pub opened : opening.result ≡ pos descriptor
+  pub status : Exchange
+  pub is_status : IsStatus descriptor status
+  pub cuts : List Exchange
+  pub cut : CutsFirst flags descriptor cuts
+  pub last : List Exchange
+  pub is : old ++ [ opening ] ≡ new
+  pub calls : last ≡ status ∷ cuts
+  pub outcome :
+      (HasMade (record (next (progress run old)) { calls = opening ∷ last })
+        × (result
+          ≡ Ok (record {
+              descriptor = descriptor;
+              session = record (next (progress run old)) { calls = opening ∷ last };
+            })))
+      ⊎ ((close : Exchange) × IsClose descriptor close
+        × IsOver (after (record (next (progress run old)) { calls = opening ∷ last }) close)
+        × (code : ℕ) × (result ≡ Err (error code))
+        × (((error : ℕ) × (status.result ≡ negsuc error))
+          ⊎ ((cut : Exchange) × (cuts ≡ [ cut ]) × (error : ℕ) × (cut.result ≡ negsuc error))
+          ⊎ ((answer : ℕ) × (status.result ≡ pos answer) × (cuts ≡ []))))
+
+-- What `File::create` and `OpenOptions::open` ensure. With flags that don't write, append or truncate, or while no
+-- file is mapped, it is `Opens`. Otherwise the open has the flags less `O_TRUNC`, and if it succeeds, it is checked.
+abbrev pub OpensChecked : {E : Type 0} (error : ℕ → E)
+    → Run
+    → (old new : List Exchange) (flags mode : ℕ) (path : List ℕ) → Result OpenFile E
+    → Type 0
+OpensChecked error run old new flags mode path result =
+    Opens error run old new (IsOpenWith flags mode path) result
+    ⊎ ((checks flags ≡ true) × Opens error run old new (IsOpenWith (untruncated flags) mode path) result
+      × ((file : OpenFile) → result ≡ Ok file → ⊥))
+    ⊎ ((checks flags ≡ true) × Checked error run old new flags mode path result)
+
+-- What a claim has to allow of such an open: the open, the open less `O_TRUNC`, an `fstat` of the file that gave,
+-- and after that an `ftruncate` of it to 0. A `close` is always allowed.
+abbrev pub MayOpenChecked {κ} :
+    Ghost {κ} → Run → (own : List Exchange) (flags mode : ℕ) (path : List ℕ) → Type κ
+MayOpenChecked ghost run own flags mode path =
+    MayOpen ghost run own (IsOpenWith flags mode path)
+    × (checks flags ≡ true
+      → MayOpen ghost run own (IsOpenWith (untruncated flags) mode path)
+        × ((opening : Exchange) (descriptor : ℕ)
+          → IsOpenWith (untruncated flags) mode path opening
+          → opening.result ≡ pos descriptor
+          → MayDo ghost (after (next (progress run own)) opening) (IsStatus descriptor)
+            × ((status : Exchange)
+              → IsStatus descriptor status
+              → truncates flags ≡ true
+              → MayDo ghost (after (after (next (progress run own)) opening) status) (IsResize descriptor 0))))
+
+-- ---- Writing and resizing under a claim
+
+-- While some file is mapped, `Logged`'s writes and resizes first ask `fstat` of the file. `checked` is the file after
+-- any such call.
+abbrev pub Checking : (old checked : OpenFile) → Type 0
+Checking old checked =
+    (checked ≡ old) ⊎ ((status : Exchange) × IsStatus old.descriptor status × Made old status checked)
+
+-- The `fstat` succeeded, naming the file.
+abbrev pub SawStatus : (old checked : OpenFile) → Type 0
+SawStatus old checked =
+    (status : Exchange) × IsStatus old.descriptor status × Made old status checked
+    × ((code : ℕ) × (status.result ≡ pos code))
+
+-- The `fstat` succeeded and named a mapped file, so std made no other call and refused.
+abbrev pub Refuses : {A : Type 0} (old checked new : OpenFile) → Result A ℕ → Type 0
+Refuses old checked new result =
+    (status : Exchange) × IsStatus old.descriptor status × Made old status checked
+    × ((code : ℕ) × (status.result ≡ pos code)) × (new ≡ checked) × (result ≡ Err text_busy)
+
+-- What the call does from the checked file, or a refusal.
+abbrev pub ChecksFirst : {A : Type 0} (old new : OpenFile) (Does : OpenFile → Type 0) → Result A ℕ → Type 0
+ChecksFirst old new Does result =
+    (checked : OpenFile) × Checking old checked × (Does checked ⊎ Refuses old checked new result)
+
+-- What a claim has to allow of such a call: the call, the `fstat`, and the call after the `fstat`.
+abbrev pub MayCheck {κ} : Ghost {κ} → OpenFile → (Is : Exchange → Type 0) → Type κ
+MayCheck ghost file Is =
+    MayDo ghost file.session Is
+    × MayDo ghost file.session (IsStatus file.descriptor)
+    × ((status : Exchange) (checked : OpenFile)
+      → IsStatus file.descriptor status
+      → Made file status checked
+      → MayDo ghost checked.session Is)
+
+-- Any write to a file, or the `fstat` that checks whether it is mapped.
+abbrev pub IsAnyCheckedWrite : (descriptor : ℕ) → Exchange → Type 0
+IsAnyCheckedWrite descriptor call = IsAnyWrite descriptor call ⊎ IsStatus descriptor call
+
+-- One write through `Logged::write`, which may first ask `fstat` and refuse a mapped file.
+abbrev pub WritesCheckedOnce : Writing OpenFile ℕ
+WritesCheckedOnce before bytes result after =
+    ((length bytes ≡ 0) × (result ≡ Ok 0) × (after ≡ before))
+    ⊎ (0 < length bytes
+      × ChecksFirst before after
+          (λ checked.
+            (call : Exchange)
+            × IsWrite before.descriptor bytes call
+            × Made checked call after
+            × (result ≡ decode Ok Err call.result))
+          result)

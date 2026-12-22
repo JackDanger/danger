@@ -1,0 +1,1339 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The command line.
+
+use driver::{Tests, is_fixed_condition};
+use limits::{CompilationConfig, EffortConfig};
+use runtime::RuntimeConfig;
+
+pub const USAGE: &str = "\
+usage: rattle STEP --crate-name NAME --output FILE [OPTION]... INPUT...
+
+steps:
+  build NAME=ROOT[,DEPENDENCY]...
+                          compile these crates and link them, with no proofs; for a crate that is
+                          already built, ROOT is the .rti beside its other files
+  interface ROOT          write what other crates are checked against
+  codegen-interface ROOT  write the layouts that other crates' code needs
+  shims ROOT              write the source that the crate's extern \"Rust\" blocks call
+  mir ROOT                write the crate's MIR, and beside it, as OUTPUT.references, the headers
+                          of its functions with reference parameters, with their pointees, as
+                          OUTPUT.inline, its functions' inline and cold hints, and as
+                          OUTPUT.features, if any function has `#[target_feature]`, the
+                          features of each such function by its MIR's id
+  bodies ROOT             write the crate's MIR, for the next two steps
+  export BODIES           write the generic and inline bodies that other crates may copy
+  object BODIES EXPORT... write machine code that no theorem covers, given every crate below
+  imports OBJECT...       write an ELF object that names their foreign functions, for an image
+  link OBJECT...          write an executable that runs the crate's main
+  arm64-link MIR...       compile MIR crates directly to a native arm64 Mach-O or aarch64-linux ELF executable
+  interpret MIR...        interpret the crate's main, print its output and write how it ended
+  expand ROOT             write what the crate's macros write outside its bodies, for a reader
+  logic                   check the logic into a folder, for the steps below
+  contracts ROOT          check the crate's specs/, and write what other crates' proofs rely on
+  theorem ROOT            check the crate's proofs/ and any --spec, and write its theorem
+  typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
+                          proved without this, though a verdict does it if it is missing
+  verdict THEOREM...      link the theorems, with dependencies first, and compile their MIR
+  test-list ROOT          write each test's id and name, and how it has to end
+
+options:
+  --unproved                allow an executable with no verdict; build and link require this
+  --incremental             make build run again for each line of its standard input, redoing only
+                            what has changed; it prints `ok` or `failed` after each build
+  --watch                   the same, but each time that one of its files changes
+  --tests                   keep the crate's tests, for the harness to call, and read ForTests.antt
+  --if-io-tests INTERFACE   only write an empty file, unless one of the interfaces so given has a
+                            test with `io` clauses; this is for those tests' harness
+  --library-crates NAME,... the crates that are the standard library's, and so can declare
+                            intrinsics, system calls and lang items; a step needs the
+                            contracts of each that is below it, even indirectly
+  --feature CRATE/NAME      make `cfg(feature = \"NAME\")` hold in that crate's `.rs` files
+  --no-debug-assertions CRATE
+                            make `cfg(debug_assertions)` fail in that crate's `.rs` files, skip
+                            their `debug_assert!`s, and make their `+`, `-`, `*`, `<<` and `>>`
+                            wrap on overflow instead of panicking, as Rust's release builds do
+  --panic unwind|abort      what a panic does in every crate of the program: `unwind` makes
+                            `cfg(panic = \"unwind\")` hold and allows `#![panic(unwind)]`, and is
+                            supported by `mir`, `interpret` and the LLVM back end
+  --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
+                            end later, and nothing else changes
+  --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
+  --cfg CRATE/NAME          make `cfg(NAME)` hold in that crate's `.rs` files, as Cargo's
+  --cfg CRATE/NAME=\"VALUE\"  `--cfg` does for a build script's `cargo:rustc-cfg`; a name that the
+                            target or another option fixes, such as `target_os` or `feature`,
+                            is refused
+  --extern CRATE/ALIAS=NAME let that crate's source call its dependency NAME by ALIAS too, as a
+                            dependency that Cargo renames with `package =` is called
+  --interface FILE          the interface of a dependency
+  --codegen-interface FILE  the codegen interface of a dependency
+  --codegen-output FILE     where the interface step also writes the codegen interface
+  --export-output FILE      where the bodies step also writes what `export` would
+  --image FILE              what the system's linker made of the imports, foreign code and libc;
+                            repeatable on ARM64 targets (`arm64-macos` and `aarch64-linux`)
+  --axiom PATH              let a verdict with an --image take the contracts of the foreign
+                            functions in a crate or MODULE::*, or of this one, as axioms
+  --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
+                            each step that reads those proofs needs it too, and a verdict lists it
+  --logic NAME=FOLDER       a library of the logic, after those that it imports
+  --logic-hashes FILE       the list of those libraries with their hashes
+  --untracked               don't record what a proof is made from, as the build keeps it current;
+                            otherwise each step that reads it needs its crate's --feature,
+                            --no-debug-assertions, --edition, --env, --cfg and --extern too
+  --sliced                  let a verdict take only what it reaches; the crates below need it too.
+                            The typing step then writes only that it passed
+  --mir                     make a verdict write the MIR that it verified, in place of an executable;
+                            `verified compile` reads that file
+  --checked-logic FOLDER    the output of the logic step
+  --contracts FILE          the contracts of a crate below; given its own, a theorem reuses them
+  --antt NAME=FILE          a file of specs/ or proofs/, like Lib.antt=specs/Lib.antt;
+                            proofs/Impls.antt goes with the specs, as ../proofs/Impls.antt
+  --spec NAME=FILE          a file of specs/, for a theorem that isn't given its own contracts
+  --only PREFIX             prove only the functions so named, and those that they use
+  --trial                   report what is unproved, and write no theorem; the full step can still
+                            fail after it, as on an asm fn's bytes
+  --no-callees              with --trial and --only, leave the functions that those use unproved
+  --records FILE            the .contracts.records of each crate below, even indirectly, which make a
+                            trial over its cache faster
+  --unproved-module MODULE  prove only as much of it as the other modules use
+  --bodies FILE             a crate's bodies, which guide a verdict's optimizations
+  --foreign-stack BYTES     with --image, how much stack foreign code can count on
+                            (default: 100 KiB)
+  --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
+  --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
+  --target TARGET           cfg and executable target: x86_64-linux (default), arm64-macos, or aarch64-linux (or arm64-linux)
+  --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
+                            or armv8.1-lse (LSE atomics; default on arm64-macos)
+  --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
+  --crate-type KIND         output artifact kind: bin (default), cdylib (.so / .dylib), or staticlib (.a)
+  --soname NAME             shared library soname (Linux DT_SONAME) or install name (macOS LC_ID_DYLIB)
+  --explore                 make the interpret step explore every schedule and every write that an
+                            atomic read may find, switching threads only at atomics, fences, futexes
+                            and spawns, and report the first assertion, fault, data race, deadlock or
+                            broken invariant with a script of choices that reaches it
+  --fine                    with --explore, also switch threads at each plain access to memory
+                            after the first spawn
+  --sequential              with --explore, let an atomic read find only the latest write
+  --opaque CRATE,...        with --explore, take each operation of these crates as one step of the
+                            program, not as interleaving points of its own; for the allocator, say
+  --preemptions COUNT       with --explore, only runs that switch away from a thread that could
+                            have gone on at most this many times, as CHESS bounds them
+  --depth-first             with --explore, expand the newest state first, which finds a deep
+                            failure sooner but reports a longer run
+  --by-replay               with --explore, rebuild each state by replaying its choices from the
+                            start, instead of from a snapshot; slower, for checking the snapshots
+  --replay PICK,...         with --explore, run only the script that a report gave, and say where
+                            it ends
+  --max-states COUNT        with --explore, limit distinct states (no limit by default)
+  --danger-model            make the mir step lower a .dg file as its model, for `interpret
+                            --explore`: it keeps aux code, publishes its invariants to
+                            std::danger::model::violated, takes its model's param values and states
+                            its expect lines; no other step takes it, so a build never does
+  --invariant PATH          with --explore, a function that returns a bool which must hold in every
+                            state; it takes nothing, or a reference to the --state static
+  --state PATH              with --explore, the static that each --invariant is given
+  --model-heap              make each heap object a block of the interpreter's own: none of the
+                            heap crate's code runs, and a use of a freed object is a fault; the
+                            default for a program lowered from Danger
+  --no-model-heap           run the heap crate's own code, even for a program lowered from Danger
+  --count-statements        with --explore, print on stderr the functions that ran the most
+                            statements in steps
+  --waiting COUNT           with --explore, how many states waiting to be expanded keep a snapshot,
+                            each from kilobytes to a megabyte, instead of being rebuilt by replay
+                            (default: 8192)
+  --leads-to P,Q            with --explore, a property: whenever the function P returns true, Q does
+                            then or later, on every run weakly fair to the fair threads; each takes
+                            what an --invariant does. A search that --max-states stops checks
+                            none
+  --eventually-always P     with --explore, a property: every run weakly fair to the fair threads
+                            reaches a point after which the function P always returns true
+  --refines MAP,INIT,NEXT   with --explore, a refinement: MAP gives each state's image as plain
+                            data, as an --invariant is called; INIT(&image) must hold first, and
+                            each step must leave the image unchanged or make NEXT(&old, &new) hold
+  --no-reduction            with --explore on a lowered Danger model, end a step at every
+                            std::danger call, as for other programs
+  --strong PROC,...         with --leads-to or --eventually-always, the threads of these procs
+                            are strongly fair: one that can step again and again steps again and
+                            again; receiving from each sender through Danger's mailboxes always is
+  --daemon PROC,...         with --explore, these procs run forever by design, as a server loop
+                            does: a run may end while their threads wait, as Danger's `daemon` says
+  --fair PROC,...           with --leads-to, only the threads of these procs, which run functions
+                            named proc_PROC, and threads in no proc are weakly fair;
+                            without it every thread is
+
+options of build, object and verdict, which by default make a dev build. That specializes generic
+code, inlines small functions and allocates registers, and compiles quickly:
+  --fuel COUNT     how many times its size a dev build's function may have specialized (default: 1024)
+  --notes          name each function that a pass gave up on, as -O3 does but for a library crate
+  -O3              run every pass, for a release
+  --profile FILE   with -O3, what ran when the program was last measured
+  --whole-program  with -O3, optimize all the crates as one; object then takes every crate's bodies
+  --no-fallback    with -O3, or for a verdict, fail if the first try fails, and don't try with less
+  --baseline       use only the baseline generator, for bootstrapping and testing the compiler;
+                   object then takes the crate's ROOT
+
+the limit, which has to be the same in every step for one program:
+  --max-type-depth COUNT          how deeply types can nest by value, and how long a chain of
+                                  associated types can be; a search for an impl goes this deep,
+                                  or 128 deep if that is more (default: 128)
+
+A theorem also holds for any larger --max-type-depth, so the steps contracts and theorem may take a
+smaller one.
+
+how much work a step that reads source does before it refuses the crate, which should be the
+same in every step for one crate:
+  --search-depth COUNT              how far to search for an impl or through Deref. It also scales
+                                    how large a type may be, and is never less than
+                                    --max-type-depth (default: 128)
+  --max-macro-depth COUNT           how deeply macros nest, and rounds of expansion (default: 128)
+  --max-macro-steps COUNT           steps of matching and bytes of output, for one item's macros
+                                    (default: 4194304)
+  --max-expanded-bytes BYTES        memory for the items that macros write (default: 1 GiB)
+  --max-implied-bounds COUNT        supertraits of a trait, and bounds in a contract, counting each
+                                    way to reach one (default: 1024)
+  --max-nested-solvers COUNT        impls in a row that each need the next one's supertraits to find
+                                    their own (default: 8)
+  --max-nested-screenings COUNT     how deeply telling impls apart by their bounds may nest
+                                    (default: 2)
+  --max-guarded-alternatives COUNT  ways to choose among the |s of a pattern with a guard
+                                    (default: 256)
+  --max-foreign-types COUNT         types in a C function's signature and fields (default: 65536)
+  --max-copied-static-bytes BYTES   MIR that a static copies from its variables (default: 256 MiB)
+  --max-constant-steps COUNT        steps to compute one constant (default: 10000000)
+
+limits of the interpreter; the last three also hold for constants:
+  --max-interpreted-steps COUNT        steps of the interpret step (default: 100000000)
+  --max-interpreted-call-depth COUNT   how deeply calls nest (default: 100000)
+  --max-interpreted-block-bytes BYTES  the largest block of memory (default: 1 GiB)
+  --max-interpreted-elements COUNT     the parts of one value (default: 16777216)
+
+options of link and verdict:
+  --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
+  --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
+
+option of theorem, and of verdict with no --image:
+  --processor NAME  x86-64-v3 (default), with PCLMULQDQ, or x86-64-v4+vbmi2+vnni+vpopcntdq,
+                    which needs VBMI too. A theorem has the code of each `asm fn` that runs on
+                    it, and a verdict with such code holds only on it
+
+`ulimit -s` sets the size of the main thread's stack, and of each thread that names no size. If it
+exceeds memory and swap, the main thread may use all of those, and the others get --stack-size. If
+Linux refuses a size, all get --stack-size or less. An executable that runs out of stack, even as it
+starts, or of table space stops with SIGTRAP and no message, unless memory runs out first. If
+`ulimit -v` or `ulimit -d` is less than the table space, Linux kills it with SIGSEGV.";
+
+#[derive(Clone, Copy)]
+pub enum Step {
+    Build,
+    Interface,
+    CodegenInterface,
+    Shims,
+    Mir,
+    Object,
+    Imports,
+    Bodies,
+    Export,
+    Link,
+    Arm64Link,
+    Interpret,
+    Expand,
+    Logic,
+    Contracts,
+    Theorem,
+    Typing,
+    Verdict,
+    TestList,
+}
+
+impl Step {
+    /// Rattle's native back ends only abort. The interpreter reads unwind facts beside MIR.
+    fn writes_code(self) -> bool {
+        matches!(
+            self,
+            Step::Build | Step::Object | Step::Imports | Step::Link | Step::Arm64Link | Step::Verdict
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Arm64Macos,
+    Arm64Linux,
+    X86_64Linux,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arm64Cpu {
+    Armv80A,
+    Armv81Lse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CrateType {
+    Bin,
+    Cdylib,
+    Staticlib,
+}
+
+/// How much to optimize. Each names a preset of the backend's `Config`.
+#[derive(Clone, Copy)]
+pub enum Level {
+    Dev,
+    O3,
+    Baseline,
+}
+
+#[derive(Drop)]
+pub struct Arguments<'a> {
+    pub step: Step,
+    pub crate_name: &'a str,
+    pub library_crates: Vec<&'a str>,
+    /// Each with its crate's name first.
+    features: Vec<(&'a str, &'a str)>,
+    variables: Vec<(&'a str, &'a str)>,
+    /// Each with its crate's name first, then the name, then the value if it has one.
+    options: Vec<(&'a str, &'a str, Option<&'a str>)>,
+    /// Each with its crate's name first, then the other name, then the dependency's.
+    aliases: Vec<(&'a str, &'a str, &'a str)>,
+    without_debug_assertions: Vec<&'a str>,
+    pub unwinds: bool,
+    editions: Vec<(&'a str, u16)>,
+    pub output: &'a str,
+    pub inputs: Vec<&'a str>,
+    pub interfaces: Vec<&'a str>,
+    pub codegen_interfaces: Vec<&'a str>,
+    pub codegen_output: Option<&'a str>,
+    pub export_output: Option<&'a str>,
+    pub images: Vec<&'a str>,
+    pub axioms: Vec<&'a str>,
+    /// Their names have dots, unlike a foreign function's path.
+    pub logic_axioms: Vec<&'a str>,
+    pub logic: Vec<&'a str>,
+    pub logic_hashes: Option<&'a str>,
+    pub is_incremental: bool,
+    pub watches: bool,
+    pub is_untracked: bool,
+    pub is_sliced: bool,
+    pub is_trial: bool,
+    pub skips_callees: bool,
+    pub writes_mir: bool,
+    pub refuses_fallback: bool,
+    asks_for_notes: bool,
+    pub checked_logic: Option<&'a str>,
+    pub profile: Option<&'a str>,
+    pub contracts: Vec<&'a str>,
+    pub antt_files: Vec<&'a str>,
+    pub spec_files: Vec<&'a str>,
+    pub records: Vec<&'a str>,
+    pub only: Vec<&'a str>,
+    pub unproved_modules: Vec<&'a str>,
+    pub bodies: Vec<&'a str>,
+    level: Option<Level>,
+    pub fuel: Option<u32>,
+    pub is_whole_program: bool,
+    pub limits: CompilationConfig,
+    stack_size: u64,
+    table_space: u64,
+    pub uses_avx512: bool,
+    pub foreign_stack: u64,
+    search_depth: u32,
+    effort: EffortConfig,
+    pub tests: Tests,
+    pub if_io_tests: Vec<&'a str>,
+    pub threads: Option<usize>,
+    pub seed: Option<u64>,
+    pub explores: bool,
+    pub is_danger_model: bool,
+    pub is_fine: bool,
+    pub is_sequential: bool,
+    pub by_replay: bool,
+    pub is_profiled: bool,
+    pub models_heap: Option<bool>,
+    pub is_depth_first: bool,
+    pub replay: Option<&'a str>,
+    pub opaque: Option<&'a str>,
+    pub max_preemptions: Option<u64>,
+    pub max_states: Option<u64>,
+    pub invariants: Vec<&'a str>,
+    pub properties: Vec<&'a str>,
+    pub persistence: Vec<&'a str>,
+    pub refinements: Vec<&'a str>,
+    pub fair: Option<&'a str>,
+    pub daemons: Option<&'a str>,
+    pub no_reduction: bool,
+    pub strong: Option<&'a str>,
+    pub max_waiting: Option<u64>,
+    pub state: Option<&'a str>,
+    pub target: Target,
+    pub cpu: Option<Arm64Cpu>,
+    pub dynamic_linker: Option<&'a str>,
+    pub crate_type: CrateType,
+    pub soname: Option<&'a str>,
+}
+
+impl<'a> Arguments<'a> {
+    pub fn parse(words: &'a [String]) -> Result<Self, String> {
+        let mut words = words.iter();
+        let mut arguments = Arguments {
+            step: parse_step(words.next().map_or("", |word| word.as_str()))?,
+            crate_name: "",
+            library_crates: Vec::new(),
+            features: Vec::new(),
+            variables: Vec::new(),
+            options: Vec::new(),
+            aliases: Vec::new(),
+            without_debug_assertions: Vec::new(),
+            unwinds: false,
+            editions: Vec::new(),
+            output: "",
+            inputs: Vec::new(),
+            interfaces: Vec::new(),
+            codegen_interfaces: Vec::new(),
+            codegen_output: None,
+            export_output: None,
+            images: Vec::new(),
+            axioms: Vec::new(),
+            logic_axioms: Vec::new(),
+            logic: Vec::new(),
+            logic_hashes: None,
+            is_incremental: false,
+            watches: false,
+            is_untracked: false,
+            is_sliced: false,
+            profile: None,
+            is_trial: false,
+            skips_callees: false,
+            writes_mir: false,
+            refuses_fallback: false,
+            asks_for_notes: false,
+            checked_logic: None,
+            contracts: Vec::new(),
+            antt_files: Vec::new(),
+            spec_files: Vec::new(),
+            records: Vec::new(),
+            only: Vec::new(),
+            unproved_modules: Vec::new(),
+            bodies: Vec::new(),
+            level: None,
+            fuel: None,
+            is_whole_program: false,
+            limits: CompilationConfig::default(),
+            stack_size: limits::DEFAULT_STACK_BYTES,
+            table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
+            uses_avx512: false,
+            foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
+            search_depth: limits::DEFAULT_SEARCH_DEPTH,
+            effort: EffortConfig::default(),
+            tests: Tests::Erased,
+            if_io_tests: Vec::new(),
+            threads: None,
+            seed: None,
+            explores: false,
+            is_danger_model: false,
+            is_fine: false,
+            is_sequential: false,
+            by_replay: false,
+            is_profiled: false,
+            models_heap: None,
+            is_depth_first: false,
+            replay: None,
+            opaque: None,
+            max_preemptions: None,
+            max_states: None,
+            invariants: Vec::new(),
+            properties: Vec::new(),
+            persistence: Vec::new(),
+            refinements: Vec::new(),
+            fair: None,
+            daemons: None,
+            no_reduction: false,
+            strong: None,
+            max_waiting: None,
+            state: None,
+            target: Target::X86_64Linux,
+            cpu: None,
+            dynamic_linker: None,
+            crate_type: CrateType::Bin,
+            soname: None,
+        };
+
+        let mut allows_unproved = false;
+        while let Some(word) = words.next() {
+            if word.starts_with("-O") || word.as_str() == "--baseline" {
+                arguments.set_level(word.as_str())?;
+            } else if !word.starts_with("--") {
+                arguments.inputs.push(word.as_str());
+            } else if word.as_str() == "--help" {
+                return Err(String::from(USAGE));
+            } else if word.as_str() == "--unproved" {
+                allows_unproved = true;
+            } else if word.as_str() == "--incremental" {
+                arguments.is_incremental = true;
+            } else if word.as_str() == "--watch" {
+                arguments.is_incremental = true;
+                arguments.watches = true;
+            } else if word.as_str() == "--untracked" {
+                arguments.is_untracked = true;
+            } else if word.as_str() == "--tests" {
+                arguments.tests = Tests::Kept;
+            } else if word.as_str() == "--sliced" {
+                arguments.is_sliced = true;
+            } else if word.as_str() == "--mir" {
+                arguments.writes_mir = true;
+            } else if word.as_str() == "--whole-program" {
+                arguments.is_whole_program = true;
+            } else if word.as_str() == "--notes" {
+                arguments.asks_for_notes = true;
+            } else if word.as_str() == "--trial" {
+                arguments.is_trial = true;
+            } else if word.as_str() == "--no-callees" {
+                arguments.skips_callees = true;
+            } else if word.as_str() == "--no-fallback" {
+                arguments.refuses_fallback = true;
+            } else if word.as_str() == "--explore" {
+                arguments.explores = true;
+            } else if word.as_str() == "--danger-model" {
+                arguments.is_danger_model = true;
+            } else if word.as_str() == "--fine" {
+                arguments.is_fine = true;
+            } else if word.as_str() == "--sequential" {
+                arguments.is_sequential = true;
+            } else if word.as_str() == "--by-replay" {
+                arguments.by_replay = true;
+            } else if word.as_str() == "--depth-first" {
+                arguments.is_depth_first = true;
+            } else if word.as_str() == "--model-heap" {
+                arguments.models_heap = Some(true);
+            } else if word.as_str() == "--no-model-heap" {
+                arguments.models_heap = Some(false);
+            } else if word.as_str() == "--no-reduction" {
+                arguments.no_reduction = true;
+            } else if word.as_str() == "--count-statements" {
+                arguments.is_profiled = true;
+            } else if let Some(value) = words.next() {
+                arguments.set(word.as_str(), value.as_str())?;
+            } else {
+                return Err(format!("error: `{word}` needs a value"));
+            }
+        }
+
+        if arguments.crate_name.is_empty() || arguments.output.is_empty() {
+            return Err(String::from("error: `--crate-name` and `--output` are required"));
+        }
+        if arguments.profile.is_some() && !matches!(arguments.level(), Level::O3) {
+            return Err(String::from("error: only -O3 takes a `--profile`"));
+        }
+        check_unproved(arguments.step, allows_unproved)?;
+        arguments.check_incremental()?;
+        arguments.check_level()?;
+        if arguments.export_output.is_some() && !matches!(arguments.step, Step::Bodies) {
+            return Err(String::from("error: only `bodies` takes `--export-output`"));
+        }
+        if arguments.codegen_output.is_some() && !matches!(arguments.step, Step::Interface) {
+            return Err(String::from("error: only `interface` takes `--codegen-output`"));
+        }
+        if arguments.seed.is_some() && !matches!(arguments.step, Step::Interpret) {
+            return Err(String::from("error: only `interpret` takes `--seed`"));
+        }
+        let asks_to_explore = arguments.is_fine
+            || arguments.is_sequential
+            || arguments.by_replay
+            || arguments.is_profiled
+            || arguments.is_depth_first
+            || arguments.replay.is_some()
+            || arguments.opaque.is_some()
+            || arguments.max_preemptions.is_some()
+            || arguments.max_states.is_some()
+            || !arguments.invariants.is_empty()
+            || !arguments.properties.is_empty()
+            || !arguments.persistence.is_empty()
+            || !arguments.refinements.is_empty()
+            || arguments.fair.is_some()
+            || arguments.max_waiting.is_some()
+            || arguments.state.is_some();
+        if (arguments.explores || asks_to_explore) && !matches!(arguments.step, Step::Interpret) {
+            return Err(String::from("error: only `interpret` takes `--explore`"));
+        }
+        if asks_to_explore && !arguments.explores {
+            return Err(String::from("error: this option needs `--explore`"));
+        }
+        if arguments.is_danger_model && !matches!(arguments.step, Step::Mir) {
+            return Err(String::from("error: only `mir` takes `--danger-model`"));
+        }
+        arguments.check_image()?;
+        arguments.check_crate_type()?;
+        arguments.check_processor()?;
+        arguments.check_mir()?;
+        arguments.check_cpu()?;
+        if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
+            return Err(String::from("error: only the `theorem` step takes `--trial`"));
+        }
+        if arguments.skips_callees && (!arguments.is_trial || arguments.only.is_empty()) {
+            return Err(String::from("error: `--no-callees` needs `--trial` and `--only`"));
+        }
+        if !arguments.records.is_empty() && !arguments.is_trial {
+            return Err(String::from("error: `--records` needs `--trial`"));
+        }
+        if !arguments.records.is_empty() && arguments.contracts.is_empty() {
+            return Err(String::from("error: `--records` needs `--contracts`"));
+        }
+        if matches!(arguments.step, Step::Build) {
+            arguments.check_build()?;
+        }
+        if arguments.unwinds && arguments.step.writes_code() {
+            return Err(String::from(
+                "error: native Rattle code generation does not support `--panic unwind`. Use the LLVM back end or interpret the MIR",
+            ));
+        }
+        arguments.check_outputs()?;
+        Ok(arguments)
+    }
+
+    /// It proves nothing, and finds a built crate's files beside its interface.
+    fn check_build(&self) -> Result<(), String> {
+        let unused = [
+            ("--tests", self.tests == Tests::Kept),
+            ("--interface", !self.interfaces.is_empty()),
+            ("--codegen-interface", !self.codegen_interfaces.is_empty()),
+            ("--bodies", !self.bodies.is_empty()),
+            ("--axiom", !self.logic_axioms.is_empty()),
+            ("--logic", !self.logic.is_empty()),
+            ("--logic-hashes", self.logic_hashes.is_some()),
+            ("--checked-logic", self.checked_logic.is_some()),
+            ("--untracked", self.is_untracked),
+            ("--sliced", self.is_sliced),
+            ("--contracts", !self.contracts.is_empty()),
+            ("--antt", !self.antt_files.is_empty()),
+            ("--spec", !self.spec_files.is_empty()),
+            ("--only", !self.only.is_empty()),
+            ("--unproved-module", !self.unproved_modules.is_empty()),
+        ];
+        for &(option, is_given) in &unused {
+            if is_given {
+                return Err(format!("error: `build` doesn't take `{option}`"));
+            }
+        }
+
+        for &(krate, _) in &self.features {
+            self.check_listed(krate)?;
+        }
+        for &(krate, _) in &self.variables {
+            self.check_listed(krate)?;
+        }
+        for &(krate, _, _) in &self.options {
+            self.check_listed(krate)?;
+        }
+        for &(krate, _, _) in &self.aliases {
+            self.check_listed(krate)?;
+        }
+        for &krate in &self.without_debug_assertions {
+            self.check_listed(krate)?;
+        }
+        for &(krate, _) in &self.editions {
+            self.check_listed(krate)?;
+        }
+        Ok(())
+    }
+
+    fn check_listed(&self, krate: &str) -> Result<(), String> {
+        for word in &self.inputs {
+            if matches!(word.split_once("="), Some((name, _)) if name == krate) {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "error: an option names `{krate}`, which isn't a crate of this build"
+        ))
+    }
+
+    fn check_outputs(&self) -> Result<(), String> {
+        let overwrites = |path: &str| format!("error: writing {path} would overwrite an input");
+        match self.codegen_output.or(self.export_output) {
+            _ if self.may_read(self.output) => Err(overwrites(self.output)),
+            Some(path) if self.may_read(path) => Err(overwrites(path)),
+            Some(path) if path == self.output => Err(format!("error: both outputs are {path}")),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_incremental(&self) -> Result<(), String> {
+        if self.is_incremental && !matches!(self.step, Step::Build) {
+            return Err(String::from("error: only `build` takes `--incremental` or `--watch`"));
+        }
+        Ok(())
+    }
+
+    fn check_processor(&self) -> Result<(), String> {
+        let is_used = matches!(
+            self.step,
+            Step::Build | Step::Object | Step::Theorem | Step::Verdict
+        );
+        if self.uses_avx512 && !is_used {
+            return Err(String::from(
+                "error: only `build`, `object`, `theorem` and `verdict` take `--processor`",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_mir(&self) -> Result<(), String> {
+        if self.writes_mir && (!self.images.is_empty() || !matches!(self.step, Step::Verdict)) {
+            return Err(String::from("error: only a verdict with no `--image` takes `--mir`"));
+        }
+        Ok(())
+    }
+
+    fn check_cpu(&self) -> Result<(), String> {
+        if self.cpu.is_none() {
+            return Ok(());
+        }
+        if matches!(self.target, Target::X86_64Linux) {
+            return Err(String::from(
+                "error: `--cpu` is only supported on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
+            ));
+        }
+        if !matches!(self.step, Step::Build | Step::Arm64Link | Step::Verdict) {
+            return Err(String::from(
+                "error: only `build`, `arm64-link` and `verdict` take `--cpu`",
+            ));
+        }
+        if self.writes_mir {
+            return Err(String::from("error: `--cpu` cannot be combined with `--mir`"));
+        }
+        Ok(())
+    }
+
+    fn check_level(&self) -> Result<(), String> {
+        if (self.level.is_some() || self.fuel.is_some())
+            && !matches!(self.step, Step::Build | Step::Object | Step::Verdict)
+        {
+            return Err(String::from(
+                "error: only `build`, `object` and `verdict` take `--fuel`, `-O3` or `--baseline`",
+            ));
+        }
+        if self.fuel.is_some() && self.level.is_some() {
+            return Err(String::from("error: only a dev build takes `--fuel`"));
+        }
+
+        let is_o3 = matches!(self.level(), Level::O3);
+        if self.is_whole_program && !is_o3 {
+            return Err(String::from("error: `--whole-program` needs `-O3`"));
+        }
+        let is_dev_verdict = self.level.is_none() && matches!(self.step, Step::Verdict);
+        if self.refuses_fallback && !is_o3 && !is_dev_verdict {
+            return Err(String::from(
+                "error: `--no-fallback` needs `-O3`, or a dev build's verdict",
+            ));
+        }
+        if self.is_incremental && is_o3 {
+            return Err(String::from("error: `-O3` takes neither `--incremental` nor `--watch`"));
+        }
+        Ok(())
+    }
+
+    fn check_crate_type(&self) -> Result<(), String> {
+        if !matches!(self.crate_type, CrateType::Bin) {
+            if !matches!(self.step, Step::Build | Step::Arm64Link) {
+                return Err(String::from(
+                    "error: only `build` and `arm64-link` take `--crate-type`",
+                ));
+            }
+            if self.is_incremental {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` takes neither `--incremental` nor `--watch`",
+                ));
+            }
+            if self.writes_mir {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` cannot be combined with `--mir`",
+                ));
+            }
+            if matches!(self.target, Target::X86_64Linux) {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` is supported on `--target aarch64-linux` and `--target arm64-macos`",
+                ));
+            }
+            if matches!(self.crate_type, CrateType::Staticlib) {
+                if !matches!(self.target, Target::Arm64Linux) {
+                    return Err(String::from(
+                        "error: `--crate-type staticlib` is currently supported on `--target aarch64-linux` (use `--crate-type cdylib` for `arm64-macos` `.dylib`)",
+                    ));
+                }
+                if self.dynamic_linker.is_some() {
+                    return Err(String::from(
+                        "error: `--dynamic-linker` cannot be combined with `--crate-type staticlib`",
+                    ));
+                }
+            }
+        }
+        if let Some(soname) = self.soname {
+            if !matches!(self.crate_type, CrateType::Cdylib) {
+                return Err(String::from(
+                    "error: `--soname` requires `--crate-type cdylib`",
+                ));
+            }
+            if soname.is_empty() {
+                return Err(String::from(
+                    "error: `--soname` requires a non-empty name",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_image(&self) -> Result<(), String> {
+        if !self.images.is_empty()
+            && !matches!(
+                self.step,
+                Step::Link | Step::Verdict | Step::Arm64Link | Step::Build
+            )
+        {
+            return Err(String::from(
+                "error: only `link`, `arm64-link`, `build` and `verdict` take an `--image`",
+            ));
+        }
+        if self.images.len() > 1
+            && (matches!(self.target, Target::X86_64Linux) || matches!(self.step, Step::Link))
+        {
+            return Err(String::from(
+                "error: multiple `--image` flags are only supported by `build`, `arm64-link` and `verdict` on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
+            ));
+        }
+        if !self.axioms.is_empty()
+            && (self.images.is_empty() || !matches!(self.step, Step::Verdict))
+        {
+            return Err(String::from(
+                "error: only a verdict with an `--image` takes an `--axiom` for foreign code",
+            ));
+        }
+        if let Some(interp) = self.dynamic_linker {
+            if !matches!(
+                self.step,
+                Step::Build | Step::Arm64Link | Step::Verdict
+            ) {
+                return Err(String::from(
+                    "error: only `build`, `arm64-link` and `verdict` take `--dynamic-linker`",
+                ));
+            }
+            if !matches!(self.target, Target::Arm64Linux) {
+                return Err(String::from(
+                    "error: `--dynamic-linker` is only supported with `--target aarch64-linux`",
+                ));
+            }
+            if interp.is_empty() {
+                return Err(String::from("error: `--dynamic-linker` requires a non-empty path"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn single_image(&self) -> Option<&'a str> {
+        self.images.first().copied()
+    }
+
+    /// A step also reads source files that no argument names.
+    fn may_read(&self, path: &str) -> bool {
+        path.ends_with(".rt")
+            || path.ends_with(".dg")
+            || (path.ends_with(".rs") && !matches!(self.step, Step::Shims))
+            || path.ends_with(".antt")
+            || (matches!(self.step, Step::Build) && is_of_a_built_crate(path))
+            || has_name(&self.inputs, path)
+            || has_name(&self.interfaces, path)
+            || has_name(&self.codegen_interfaces, path)
+            || has_name(&self.if_io_tests, path)
+            || has_name(&self.contracts, path)
+            || has_name(&self.records, path)
+            || has_name(&self.bodies, path)
+            || has_name(&self.images, path)
+            || matches!(self.logic_hashes, Some(it) if it == path)
+            || matches!(self.profile, Some(it) if it == path)
+    }
+
+    pub fn level(&self) -> Level {
+        self.level.unwrap_or(Level::Dev)
+    }
+
+    /// Whether to tell of each function that a pass gave up on. A default build doesn't, and nor
+    /// does the library's, which every user's first build runs.
+    pub fn wants_notes(&self) -> bool {
+        let is_library = has_name(&self.library_crates, self.crate_name);
+        self.asks_for_notes || matches!(self.level(), Level::O3) && !is_library
+    }
+
+    pub fn effort(&self) -> EffortConfig {
+        self.effort
+            .with_search_depth(self.search_depth, self.limits)
+    }
+
+    pub fn runtime(&self) -> RuntimeConfig {
+        codegen::runtime_config()
+            .with_stack_size(self.stack_size)
+            .with_table_space(self.table_space)
+            .with_avx512(self.uses_avx512)
+    }
+
+    pub fn features_of(&self, krate: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for &(owner, name) in &self.features {
+            if owner == krate {
+                names.push(String::from(name));
+            }
+        }
+        if self.is_danger_model && krate == self.crate_name {
+            names.push(String::from(driver::DANGER_MODEL));
+        }
+        names
+    }
+
+    pub fn has_debug_assertions(&self, krate: &str) -> bool {
+        !has_name(&self.without_debug_assertions, krate)
+    }
+
+    /// The last one that was given counts.
+    pub fn edition_of(&self, krate: &str) -> Option<u16> {
+        let given = self.editions.iter().rfind(|it| it.0 == krate)?;
+        Some(given.1)
+    }
+
+    pub fn variables_of(&self, krate: &str) -> Vec<(String, String)> {
+        let mut variables = Vec::new();
+        for &(owner, setting) in &self.variables {
+            if owner == krate
+                && let Some((name, value)) = setting.split_once('=')
+            {
+                variables.push((String::from(name), String::from(value)));
+            }
+        }
+        variables
+    }
+
+    /// The names that `cfg(name)` finds set in the crate, and the pairs that `cfg(name = "value")` does.
+    pub fn options_of(&self, krate: &str) -> (Vec<String>, Vec<(String, String)>) {
+        let (mut names, mut pairs) = (Vec::new(), Vec::new());
+        // Include the target in both expansion and the per-crate input digest.
+        // parse_option rejects attempts to set any of these via --cfg.
+        // Sessions without overrides retain the x86_64-linux defaults.
+        if self.target != Target::X86_64Linux {
+            let mac = self.target == Target::Arm64Macos;
+            pairs.push((String::from("target_arch"), String::from("aarch64")));
+            pairs.push((String::from("target_os"), String::from(if mac { "macos" } else { "linux" })));
+            pairs.push((String::from("target_vendor"), String::from(if mac { "apple" } else { "unknown" })));
+            pairs.push((String::from("target_env"), String::from(if mac { "" } else { "gnu" })));
+            pairs.push((String::from("target_feature"), String::from("neon")));
+            if self.cpu == Some(Arm64Cpu::Armv81Lse) || (mac && self.cpu.is_none()) {
+                pairs.push((String::from("target_feature"), String::from("lse")));
+            }
+        }
+        for &(owner, name, value) in &self.options {
+            if owner == krate {
+                match value {
+                    Some(value) => pairs.push((String::from(name), String::from(value))),
+                    None => names.push(String::from(name)),
+                }
+            }
+        }
+        (names, pairs)
+    }
+
+    /// Each other name by which the crate's source calls a dependency, with the dependency's name.
+    pub fn aliases_of(&self, krate: &str) -> Vec<(String, String)> {
+        let mut aliases = Vec::new();
+        for &(owner, alias, name) in &self.aliases {
+            if owner == krate {
+                aliases.push((String::from(alias), String::from(name)));
+            }
+        }
+        aliases
+    }
+
+    fn set_level(&mut self, word: &str) -> Result<(), String> {
+        let level = parse_level(word)?;
+        if self.level.is_some() {
+            return Err(String::from("error: a step takes only one of `-O3` and `--baseline`"));
+        }
+        self.level = Some(level);
+        Ok(())
+    }
+
+    fn set(&mut self, option: &str, value: &'a str) -> Result<(), String> {
+        match option {
+            "--crate-name" => self.crate_name = parse_name(value)?,
+            "--library-crates" => self.library_crates = parse_names(value)?,
+            "--feature" => self.features.push(parse_feature(value)?),
+            "--no-debug-assertions" => self.without_debug_assertions.push(parse_name(value)?),
+            "--edition" => self.editions.push(parse_edition(value)?),
+            "--panic" => self.unwinds = parse_panic(value)?,
+            "--env" => self.variables.push(parse_variable(value)?),
+            "--cfg" => self.options.push(parse_option(value)?),
+            "--extern" => self.aliases.push(parse_alias(value)?),
+            "--output" => self.output = value,
+            "--interface" => self.interfaces.push(value),
+            "--codegen-interface" => self.codegen_interfaces.push(value),
+            "--export-output" if value.ends_with(".rtg") => self.export_output = Some(value),
+            "--export-output" => return Err(format!("error: {value} doesn't end in `.rtg`")),
+            "--codegen-output" if value.ends_with(".rtc") => self.codegen_output = Some(value),
+            "--codegen-output" => return Err(format!("error: {value} doesn't end in `.rtc`")),
+            "--if-io-tests" => self.if_io_tests.push(value),
+            "--image" if value.is_empty() => {
+                return Err(String::from("error: `--image` requires a non-empty path"));
+            }
+            "--image" => self.images.push(value),
+            "--axiom" if value.contains(".") => self.logic_axioms.push(value),
+            "--axiom" => self.axioms.push(value),
+            "--logic" => self.logic.push(value),
+            "--logic-hashes" => self.logic_hashes = Some(value),
+            "--checked-logic" => self.checked_logic = Some(value),
+            "--contracts" => self.contracts.push(value),
+            "--antt" => self.antt_files.push(value),
+            "--records" => self.records.push(value),
+            "--spec" => self.spec_files.push(value),
+            "--only" => self.only.push(value),
+            "--unproved-module" => self.unproved_modules.push(value),
+            "--bodies" => self.bodies.push(value),
+            "--profile" => self.profile = Some(value),
+            "--fuel" => self.fuel = Some(parse_fuel(value)?),
+            "--max-type-depth" => self.limits = CompilationConfig::new(parse_limit(value)?),
+            "--search-depth" => self.search_depth = parse_limit(value)?,
+            "--stack-size" => self.stack_size = parse_stack_size(value)?,
+            "--table-space" => self.table_space = parse_size(value)?,
+            "--processor" => self.uses_avx512 = parse_processor(value)?,
+            "--foreign-stack" => self.foreign_stack = parse_size(value)?,
+            "--threads" => self.threads = Some(parse_count(value)?),
+            "--seed" => self.seed = Some(parse_amount(value)?),
+            "--replay" => self.replay = Some(value),
+            "--opaque" => self.opaque = Some(value),
+            "--preemptions" => self.max_preemptions = Some(parse_amount(value)?),
+            "--max-states" => self.max_states = Some(parse_amount(value)?),
+            "--invariant" => self.invariants.push(value),
+            "--leads-to" => self.properties.push(value),
+            "--eventually-always" => self.persistence.push(value),
+            "--refines" => self.refinements.push(value),
+            "--fair" => self.fair = Some(value),
+            "--daemon" => self.daemons = Some(value),
+            "--strong" => self.strong = Some(value),
+            "--waiting" => self.max_waiting = Some(parse_amount(value)?),
+            "--state" => self.state = Some(value),
+            "--target" => self.target = parse_target(value)?,
+            "--cpu" => self.cpu = Some(parse_cpu(value)?),
+            "--dynamic-linker" => self.dynamic_linker = Some(value),
+            "--crate-type" => self.crate_type = parse_crate_type(value)?,
+            "--soname" => self.soname = Some(value),
+            _ => set_effort(&mut self.effort, option, value)?,
+        }
+        Ok(())
+    }
+}
+
+fn set_effort(it: &mut EffortConfig, option: &str, value: &str) -> Result<(), String> {
+    let amount = parse_amount(value);
+    match option {
+        "--max-macro-depth" => it.max_macro_depth = amount? as usize,
+        "--max-macro-steps" => it.max_macro_steps = amount? as usize,
+        "--max-expanded-bytes" => it.max_expanded_bytes = amount? as usize,
+        "--max-implied-bounds" => it.max_implied_bounds = amount? as usize,
+        "--max-nested-solvers" => it.max_nested_solvers = parse_limit(value)?,
+        "--max-nested-screenings" => it.max_nested_screenings = parse_limit(value)?,
+        "--max-guarded-alternatives" => it.max_guarded_alternatives = amount? as usize,
+        "--max-foreign-types" => it.max_foreign_types = amount? as usize,
+        "--max-copied-static-bytes" => it.max_copied_static_bytes = amount? as usize,
+        "--max-constant-steps" => it.max_constant_steps = amount?,
+        "--max-interpreted-steps" => it.max_interpreted_steps = amount?,
+        "--max-interpreted-call-depth" => it.max_interpreted_call_depth = amount? as usize,
+        "--max-interpreted-block-bytes" => it.max_interpreted_block_bytes = amount?,
+        "--max-interpreted-elements" => it.max_interpreted_elements = amount?,
+        _ => return Err(format!("error: unknown option `{option}`")),
+    }
+    Ok(())
+}
+
+fn check_unproved(step: Step, is_allowed: bool) -> Result<(), String> {
+    match (writes_unproved(step), is_allowed) {
+        (true, false) => Err(String::from(
+            "error: this step's executable has no verdict, so it needs `--unproved`",
+        )),
+        (false, true) => Err(String::from(
+            "error: only a step that writes an unproved executable takes `--unproved`",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the step writes an executable with no verdict.
+fn writes_unproved(step: Step) -> bool {
+    match step {
+        Step::Build | Step::Link | Step::Arm64Link => true,
+        Step::Interface
+        | Step::CodegenInterface
+        | Step::Shims
+        | Step::Mir
+        | Step::Object
+        | Step::Imports
+        | Step::Bodies
+        | Step::Export
+        | Step::Interpret
+        | Step::Expand
+        | Step::Logic
+        | Step::Contracts
+        | Step::Theorem
+        | Step::Typing
+        | Step::Verdict
+        | Step::TestList => false,
+    }
+}
+
+fn is_of_a_built_crate(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.'),
+        Some((_, "rti" | "rtc" | "rto" | "rtg" | "rts" | "rtb"))
+    )
+}
+
+pub fn name_and_path(word: &str) -> Result<(&str, &str), String> {
+    word.split_once("=").ok_or_else(|| format!("error: expected NAME=PATH, and found `{word}`"))
+}
+
+fn parse_step(word: &str) -> Result<Step, String> {
+    match word {
+        "build" => Ok(Step::Build),
+        "interface" => Ok(Step::Interface),
+        "codegen-interface" => Ok(Step::CodegenInterface),
+        "shims" => Ok(Step::Shims),
+        "mir" => Ok(Step::Mir),
+        "object" => Ok(Step::Object),
+        "bodies" => Ok(Step::Bodies),
+        "export" => Ok(Step::Export),
+        "imports" => Ok(Step::Imports),
+        "link" => Ok(Step::Link),
+        "arm64-link" => Ok(Step::Arm64Link),
+        "interpret" => Ok(Step::Interpret),
+        "expand" => Ok(Step::Expand),
+        "logic" => Ok(Step::Logic),
+        "contracts" => Ok(Step::Contracts),
+        "theorem" => Ok(Step::Theorem),
+        "typing" => Ok(Step::Typing),
+        "verdict" => Ok(Step::Verdict),
+        "test-list" => Ok(Step::TestList),
+        _ => Err(String::from(USAGE)),
+    }
+}
+
+pub fn parse_name(word: &str) -> Result<&str, String> {
+    let has_only_name_characters = word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !has_only_name_characters
+        || word.starts_with(|c: char| c.is_ascii_digit())
+        || matches!(word, "" | "_")
+    {
+        return Err(format!(
+            "error: the crate name `{word}` isn't an identifier"
+        ));
+    }
+
+    // No path can begin with such a crate, and `extern`'s functions would stand in for foreign ones.
+    if matches!(word, "crate" | "self" | "Self" | "super" | "extern") {
+        return Err(format!("error: a crate can't be named `{word}`"));
+    }
+    Ok(word)
+}
+
+fn parse_names(word: &str) -> Result<Vec<&str>, String> {
+    let mut names = Vec::new();
+    for name in word.split(",") {
+        names.push(parse_name(name)?);
+    }
+    Ok(names)
+}
+
+pub fn has_name(names: &[&str], name: &str) -> bool {
+    for &it in names {
+        if it == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_feature(word: &str) -> Result<(&str, &str), String> {
+    match word.split_once('/') {
+        Some((krate, name)) => Ok((parse_name(krate)?, name)),
+        None => Err(format!("error: expected CRATE/NAME, and found `{word}`")),
+    }
+}
+
+fn parse_panic(word: &str) -> Result<bool, String> {
+    match word {
+        "unwind" => Ok(true),
+        "abort" => Ok(false),
+        _ => Err(format!("error: expected `unwind` or `abort` after `--panic`, and found `{word}`")),
+    }
+}
+
+fn parse_edition(word: &str) -> Result<(&str, u16), String> {
+    if let Some((krate, year)) = word.split_once('/')
+        && let Ok(year @ (2015 | 2018 | 2021 | 2024)) = year.parse::<u16>()
+    {
+        return Ok((parse_name(krate)?, year));
+    }
+    Err(format!(
+        "error: expected CRATE/YEAR with 2015, 2018, 2021 or 2024, and found `{word}`"
+    ))
+}
+
+fn parse_variable(word: &str) -> Result<(&str, &str), String> {
+    match word.split_once('/') {
+        Some((krate, setting)) if setting.contains('=') => Ok((parse_name(krate)?, setting)),
+        _ => Err(format!(
+            "error: expected CRATE/NAME=VALUE, and found `{word}`"
+        )),
+    }
+}
+
+/// `CRATE/NAME` or `CRATE/NAME="VALUE"`, where the value has no quote or backslash.
+fn parse_option(word: &str) -> Result<(&str, &str, Option<&str>), String> {
+    let malformed = || format!("error: expected CRATE/NAME or CRATE/NAME=\"VALUE\", and found `{word}`");
+    let Some((krate, setting)) = word.split_once('/') else {
+        return Err(malformed());
+    };
+    let (name, value) = match setting.split_once('=') {
+        Some((name, quoted)) => match quoted.strip_prefix('"').and_then(|it| it.strip_suffix('"')) {
+            Some(value) if !value.contains('"') && !value.contains('\\') => (name, Some(value)),
+            _ => return Err(malformed()),
+        },
+        None => (setting, None),
+    };
+    let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    if !is_name {
+        return Err(malformed());
+    }
+    if is_fixed_condition(name) {
+        return Err(format!(
+            "error: `--cfg` can't set `{name}`, which the target or another option fixes"
+        ));
+    }
+    Ok((parse_name(krate)?, name, value))
+}
+
+/// `CRATE/ALIAS=NAME`.
+fn parse_alias(word: &str) -> Result<(&str, &str, &str), String> {
+    match word.split_once('/').and_then(|(krate, rest)| Some((krate, rest.split_once('=')?))) {
+        Some((krate, (alias, name))) => Ok((parse_name(krate)?, parse_name(alias)?, parse_name(name)?)),
+        None => Err(format!("error: expected CRATE/ALIAS=NAME, and found `{word}`")),
+    }
+}
+
+fn parse_level(word: &str) -> Result<Level, String> {
+    match word {
+        "-O3" => Ok(Level::O3),
+        "--baseline" => Ok(Level::Baseline),
+        _ => Err(format!(
+            "error: expected `-O3`, or nothing for a dev build, and found `{word}`"
+        )),
+    }
+}
+
+fn parse_fuel(word: &str) -> Result<u32, String> {
+    match word.parse::<u32>() {
+        Ok(fuel) => Ok(fuel),
+        Err(_) => Err(format!("error: `{word}` isn't an amount of fuel")),
+    }
+}
+
+fn parse_count(word: &str) -> Result<usize, String> {
+    match word.parse::<usize>() {
+        Ok(count) if count > 0 => Ok(count),
+        _ => Err(format!("error: `{word}` isn't a positive number")),
+    }
+}
+
+fn parse_limit(word: &str) -> Result<u32, String> {
+    match word.parse::<u32>() {
+        Ok(limit) => Ok(limit),
+        Err(_) => Err(format!("error: `{word}` isn't a number below 2^32")),
+    }
+}
+
+fn parse_amount(word: &str) -> Result<u64, String> {
+    match word.parse::<u64>() {
+        Ok(amount) => Ok(amount),
+        Err(_) => Err(format!("error: `{word}` isn't a number below 2^64")),
+    }
+}
+
+fn parse_stack_size(word: &str) -> Result<u64, String> {
+    let (size, most) = (parse_size(word)?, runtime::MAX_STACK_BYTES);
+    if size > most {
+        return Err(format!("error: `--stack-size` can be at most {most} bytes"));
+    }
+    Ok(size)
+}
+
+/// Whether it has AVX-512.
+fn parse_processor(word: &str) -> Result<bool, String> {
+    match word {
+        "x86-64-v3" => Ok(false),
+        "x86-64-v4+vbmi2+vnni+vpopcntdq" => Ok(true),
+        _ => Err(format!("error: unknown processor `{word}`")),
+    }
+}
+
+fn parse_target(word: &str) -> Result<Target, String> {
+    match word {
+        "arm64-macos" => Ok(Target::Arm64Macos),
+        "aarch64-linux" | "arm64-linux" => Ok(Target::Arm64Linux),
+        "x86_64-linux" => Ok(Target::X86_64Linux),
+        _ => Err(format!(
+            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, or `x86_64-linux`)"
+        )),
+    }
+}
+
+fn parse_cpu(word: &str) -> Result<Arm64Cpu, String> {
+    match word {
+        "armv8.0-a" => Ok(Arm64Cpu::Armv80A),
+        "armv8.1-lse" => Ok(Arm64Cpu::Armv81Lse),
+        _ => Err(format!(
+            "error: unknown `--cpu` `{word}` (expected `armv8.0-a` or `armv8.1-lse`)"
+        )),
+    }
+}
+
+fn parse_crate_type(word: &str) -> Result<CrateType, String> {
+    match word {
+        "bin" => Ok(CrateType::Bin),
+        "cdylib" => Ok(CrateType::Cdylib),
+        "staticlib" => Ok(CrateType::Staticlib),
+        _ => Err(format!(
+            "error: unknown crate type `{word}` (expected `bin`, `cdylib`, or `staticlib`)"
+        )),
+    }
+}
+
+/// Effective soname (Linux `DT_SONAME` basename) or install name (macOS `LC_ID_DYLIB`) for `cdylib`.
+pub fn effective_soname<'a>(arguments: &'a Arguments<'a>) -> Option<&'a str> {
+    if !matches!(arguments.crate_type, CrateType::Cdylib) {
+        return None;
+    }
+    if let Some(name) = arguments.soname {
+        return Some(name);
+    }
+    match arguments.target {
+        Target::Arm64Linux => Some(
+            arguments
+                .output
+                .rsplit_once('/')
+                .map_or(arguments.output, |(_, base)| base),
+        ),
+        Target::Arm64Macos => Some(arguments.output),
+        Target::X86_64Linux => None,
+    }
+}
+
+fn parse_size(word: &str) -> Result<u64, String> {
+    match word.parse::<u64>() {
+        Ok(size) => Ok(size),
+        Err(_) => Err(format!("error: `{word}` isn't a number of bytes")),
+    }
+}

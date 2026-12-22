@@ -1,0 +1,399 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What passes from one step of a proved build to the next.
+
+ghost { use Rattle.codegen.specs.Files as spec };
+
+use crate::convention::Convention;
+use crate::{BuildError, Named, Refusal, Unit};
+use crate::unlinked::Unlinked;
+use base::ItemId;
+use limits::CompilationConfig;
+use mir::{PackedDeclaration, PackedFunction};
+use object::{Definition, Rope};
+use std::collections::HashSet;
+use std::marker::Model;
+use std::sync::Arc;
+
+/// The MIR that some code was compiled from, with all that the code assumes of the rest of the program.
+#[derive(Drop)]
+pub(crate) struct Origin {
+    unit: Arc<Unit>,
+    declarations: Vec<Named<PackedDeclaration>>,
+    conventions: Vec<Named<Convention>>,
+    /// The functions with no code.
+    uncompiled: Vec<Named<Refusal>>,
+    /// The functions with no thunk, and the types and impls with no recipe.
+    omitted: Vec<ItemId>,
+    /// The functions with a recipe.
+    with_tables: Vec<ItemId>,
+    used: Vec<Named<PackedFunction>>,
+}
+
+impl Model for Origin {
+    ghost Value = { spec.Origin };
+
+    ghost Origin = {
+        λ unit declarations conventions uncompiled omitted with_tables used. record {
+          unit = unit;
+          declarations = declarations;
+          conventions = conventions;
+          uncompiled = uncompiled;
+          omitted = omitted;
+          with_tables = with_tables;
+          used = used;
+        }
+    };
+}
+
+impl Origin {
+    #[total]
+    pub(crate) fn new(
+        unit: Arc<Unit>,
+        declarations: Vec<Named<PackedDeclaration>>,
+        conventions: Vec<Named<Convention>>,
+        uncompiled: Vec<Named<Refusal>>,
+        omitted: Vec<ItemId>,
+        with_tables: Vec<ItemId>,
+        used: Vec<Named<PackedFunction>>,
+    ) -> Self
+        ensures {
+            result ≡ record {
+              unit = unit;
+              declarations = declarations;
+              conventions = conventions;
+              uncompiled = uncompiled;
+              omitted = omitted;
+              with_tables = with_tables;
+              used = used;
+            }
+        }
+    {
+        Origin {
+            unit,
+            declarations,
+            conventions,
+            uncompiled,
+            omitted,
+            with_tables,
+            used,
+        }
+    }
+
+    #[total]
+    pub(crate) fn unit(&self) -> &Unit
+        ensures { result.now ≡ self.now.unit }
+    {
+        &*self.unit
+    }
+
+    #[total]
+    pub(crate) fn declarations(&self) -> &[Named<PackedDeclaration>]
+        ensures { result.now ≡ self.now.declarations }
+    {
+        &self.declarations
+    }
+
+    #[total]
+    pub(crate) fn conventions(&self) -> &[Named<Convention>]
+        ensures { result.now ≡ self.now.conventions }
+    {
+        &self.conventions
+    }
+
+    #[total]
+    pub(crate) fn uncompiled(&self) -> &[Named<Refusal>]
+        ensures { result.now ≡ self.now.uncompiled }
+    {
+        &self.uncompiled
+    }
+
+    #[total]
+    pub(crate) fn omitted(&self) -> &[ItemId]
+        ensures { result.now ≡ self.now.omitted }
+    {
+        &self.omitted
+    }
+
+    #[total]
+    pub(crate) fn with_tables(&self) -> &[ItemId]
+        ensures { result.now ≡ self.now.with_tables }
+    {
+        &self.with_tables
+    }
+
+    #[total]
+    pub(crate) fn used(&self) -> &[Named<PackedFunction>]
+        ensures { result.now ≡ self.now.used }
+    {
+        &self.used
+    }
+}
+
+/// The machine code of some of a crate's items.
+#[derive(Drop)]
+pub struct Piece {
+    limits: CompilationConfig,
+    origin: Origin,
+    definitions: Vec<Definition>,
+}
+
+impl Model for Piece {
+    ghost Value = { spec.Piece };
+
+    ghost Piece = {
+        λ limits origin definitions. record { limits = limits; origin = origin; definitions = definitions }
+    };
+}
+
+impl Piece {
+    #[total]
+    pub(crate) fn new(
+        limits: CompilationConfig,
+        origin: Origin,
+        definitions: Vec<Definition>,
+    ) -> Self
+        ensures {
+            result ≡ record { limits = limits; origin = origin; definitions = definitions }
+        }
+    {
+        Piece {
+            limits,
+            origin,
+            definitions,
+        }
+    }
+
+    #[total]
+    pub(crate) fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
+    #[total]
+    pub(crate) fn origin(&self) -> &Origin
+        ensures { result.now ≡ self.now.origin }
+    {
+        &self.origin
+    }
+
+    /// What it was compiled from.
+    #[never_panics]
+    pub fn unit(&self) -> &Unit {
+        self.origin.unit()
+    }
+
+    /// The declarations that its code relies on.
+    #[never_panics]
+    pub fn assumed(&self) -> &[Named<PackedDeclaration>] {
+        self.origin.declarations()
+    }
+
+    /// Fails if a function has no code, or if one of these items lacks its thunk or recipe.
+    #[never_panics]
+    pub fn check_whole(&self, ids: &HashSet<u64>) -> Result<(), BuildError> {
+        if let Some(first) = self.origin.uncompiled().first() {
+            return Err(BuildError::refused(first.name(), *first.item()));
+        }
+        for id in self.origin.omitted() {
+            if ids.contains(&id.to_bits()) {
+                return Err(BuildError::Missing(*id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether its recipes put copies behind descriptors.
+    #[total]
+    pub fn uses_copies(&self) -> bool {
+        !self.origin.used().is_empty()
+    }
+
+    #[total]
+    pub fn definitions(&self) -> &[Definition]
+        ensures { result.now ≡ self.now.definitions }
+    {
+        &self.definitions
+    }
+
+    #[total]
+    pub(crate) fn into_parts(self) -> (Origin, Vec<Definition>)
+        ensures origin { result.0 ≡ self.origin }
+        ensures definitions { result.1 ≡ self.definitions }
+    {
+        let Piece {
+            limits: _,
+            origin,
+            definitions,
+        } = self;
+        (origin, definitions)
+    }
+}
+
+/// One crate's object, in a proved build.
+#[derive(Drop)]
+pub struct Pieces {
+    all: Vec<Piece>,
+}
+
+impl Model for Pieces {
+    ghost Value = { List spec.Piece };
+
+    ghost Pieces = {
+        λ all. all
+    };
+}
+
+impl Pieces {
+    #[total]
+    pub fn new(all: Vec<Piece>) -> Self
+        ensures { result ≡ all }
+    {
+        Pieces { all }
+    }
+
+    #[total]
+    pub(crate) fn as_slice(&self) -> &[Piece]
+        ensures { result.now ≡ self.now }
+    {
+        &self.all
+    }
+
+    #[total]
+    pub fn into_vec(self) -> Vec<Piece>
+        ensures { result ≡ self }
+    {
+        let Pieces { all } = self;
+        all
+    }
+}
+
+/// An executable, with the origin of all its code. Nothing is proved of it until [`crate::executable_for`].
+#[derive(Drop)]
+pub struct Linked {
+    limits: CompilationConfig,
+    main: ItemId,
+    origins: Vec<Origin>,
+    /// The thread locals that it has room for.
+    locals: Vec<ItemId>,
+    /// The statics whose tables it makes.
+    holders: Vec<ItemId>,
+    bytes: Rope,
+    unlinked: Unlinked,
+}
+
+impl Model for Linked {
+    ghost Value = { spec.Linked };
+
+    ghost Linked = {
+        λ limits main origins locals holders bytes _. record {
+          limits = limits;
+          main = main;
+          origins = origins;
+          locals = locals;
+          holders = holders;
+          bytes = bytes;
+        }
+    };
+}
+
+impl Linked {
+    #[total]
+    pub(crate) fn new(
+        limits: CompilationConfig,
+        main: ItemId,
+        origins: Vec<Origin>,
+        locals: Vec<ItemId>,
+        holders: Vec<ItemId>,
+        bytes: Rope,
+        unlinked: Unlinked,
+    ) -> Self
+        ensures {
+            result ≡ record {
+              limits = limits;
+              main = main;
+              origins = origins;
+              locals = locals;
+              holders = holders;
+              bytes = bytes;
+            }
+        }
+    {
+        Linked {
+            limits,
+            main,
+            origins,
+            locals,
+            holders,
+            bytes,
+            unlinked,
+        }
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
+    #[total]
+    pub fn main(&self) -> ItemId
+        ensures { result ≡ self.now.main }
+    {
+        self.main
+    }
+
+    #[total]
+    pub(crate) fn origins(&self) -> &[Origin]
+        ensures { result.now ≡ self.now.origins }
+    {
+        &self.origins
+    }
+
+    #[total]
+    pub fn locals(&self) -> &[ItemId]
+        ensures { result.now ≡ self.now.locals }
+    {
+        &self.locals
+    }
+
+    #[total]
+    pub fn holders(&self) -> &[ItemId]
+        ensures { result.now ≡ self.now.holders }
+    {
+        &self.holders
+    }
+
+    #[total]
+    pub fn bytes(&self) -> &Rope
+        ensures { result.now ≡ self.now.bytes }
+    {
+        &self.bytes
+    }
+
+    #[total]
+    pub fn unlinked(&self) -> &Unlinked {
+        &self.unlinked
+    }
+
+    /// What its pieces were compiled from.
+    #[never_panics]
+    pub fn units(&self) -> Vec<&Unit> {
+        let mut units = Vec::with_capacity(self.origins.len());
+        for origin in self.origins() {
+            units.push(origin.unit());
+        }
+        units
+    }
+}
+
+/// Splits a file of MIR or unproved code after the limits that it starts with, whose size is fixed.
+#[never_panics]
+pub fn split_limits(file: &[u8]) -> Option<(CompilationConfig, &[u8])> {
+    let size = encoding::to_bytes(&CompilationConfig::default()).len();
+    let (first, rest) = file.split_at_checked(size)?;
+    Some((encoding::from_bytes(first).ok()?, rest))
+}

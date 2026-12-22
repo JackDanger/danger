@@ -1,0 +1,796 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The lifetimes of fields and calls.
+
+pub mod coercions;
+
+ghost { from Rattle.body.specs.Ranges use CalleeIn, HasArguments };
+ghost { from Rattle.body.specs.Storage use within };
+ghost { from Rattle.body.specs.Typing use HasField, Includes, IsMethod, operand_count };
+ghost { from Rattle.borrowck.specs.Ids.Body use body_of };
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows, HasArgument, HasEvidence, IsInstance };
+ghost { from Rattle.borrowck.specs.Internal.Known.Roles use ArePlain };
+ghost {
+  from Rattle.borrowck.specs.Internal.Known.Scopes use Fills, FillsHome, Serves, Shows, Suits
+};
+ghost {
+  from Rattle.borrowck.specs.Internal.Known.Typed use
+    Calls, DeclaresField, IsShownBy, PointsToDyn, Reaches, receiver_type, seen_in
+};
+ghost { from Rattle.known.specs.Calls use SeesCallee, SeesMethod };
+ghost { from Rattle.known.specs.Roles use IsFor, plain };
+ghost { from Rattle.known.specs.Scopes use IsDeclaredIn, Opens, reach, seen };
+ghost { from Rattle.known.specs.Typed use parts_seen, supertrait_of };
+ghost { from Rattle.known.specs.World use IsUsable };
+ghost { from Rattle.types.specs.Checks.Kinds use AreArguments };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost { from Rattle.types.types use head-Head as Head };
+ghost { from RattleLemmas.Options use IfSome, IsSome, IsSomeAnd };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::context::{Context, Home, Scope};
+use crate::facts::places::Projection;
+use crate::families::Clauses;
+use crate::ids::{ArgumentId, EvidenceId, key};
+use crate::origins::Holder;
+use crate::range::IdRange;
+use crate::regions::shapes::{fresh, require_well_formed};
+use crate::regions::{Instance, Regions, Relations, first_part};
+use crate::signature::assume_well_formed;
+use crate::witnesses::bounds::own_uncached;
+use crate::witnesses::instances::{instance_of, trait_instance};
+use crate::witnesses::range::require_opened_well_formed;
+use base::ItemId;
+use body::{Arguments, Callee};
+use stack::Stack;
+use types::{Head, Item, ItemKind, Table, Ty, trait_in};
+
+/// A callee's result, and then its parameters.
+pub type Signature = IdRange<key::Argument>;
+
+impl Relations {
+    /// The regions of a parameter or of the result.
+    pub fn signature_type(&mut self, scope: &Scope<'_>, ty: Ty) -> Regions
+        requires serves { Serves scope.now self.old.tables }
+        requires ty { Has scope.now.table.now ty }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+    {
+        let clauses = self.families.enter(Clauses::Assumed);
+        // The flows through an associated type hold for the whole body.
+        let first_flow = self.tables.next_flow();
+        let regions = header_type(self, scope, ty);
+        self.tables.hold_everywhere(first_flow);
+        self.families.clauses = clauses;
+        regions
+    }
+
+    fn member(
+        &mut self,
+        context: &Context<'_>,
+        ty: Ty,
+        whole: Regions,
+        variant: u32,
+        index: u32,
+    ) -> Regions
+        requires serves { Serves context.now.scope self.old.tables }
+        requires ty { Has context.now.scope.table.now ty }
+        requires typed { HasField (seen_in context.now) (body_of context.now) variant index ty }
+        requires ids { whole.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+    {
+        let scope = &context.scope;
+        match scope.head(scope.home(), ty) {
+            Head::Named(id) => self.field(scope, id, ty, whole, variant, index),
+            Head::Tuple => self.part_regions(scope, ty, whole, index as usize),
+            _ => self.part_regions(scope, ty, whole, 0),
+        }
+    }
+
+    fn field(
+        &mut self,
+        scope: &Scope<'_>,
+        id: ItemId,
+        ty: Ty,
+        whole: Regions,
+        variant: u32,
+        index: u32,
+    ) -> Regions
+        requires serves { Serves scope.now self.old.tables }
+        requires ty { Has scope.now.table.now ty }
+        requires named { (node_at scope.now.table.now ty).head ≡ Head.Named id }
+        requires field { DeclaresField (seen scope.now) id variant index }
+        requires ids { whole.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+    {
+        let item = scope.named(ty, id);
+        let declared = scope.items.field_type(item, variant, index);
+
+        // A type with no lifetime may still have a field with one, by an associated type.
+        let whole = or_any_value(self, scope, ty, whole);
+
+        // A place keeps its regions, so the flows through an associated type aren't only this step's.
+        let first_flow = self.tables.next_flow();
+        let instance = instance_of(self, scope, item, ty, whole);
+        let regions = self.regions_of(scope, scope.home_of(item), declared, &instance);
+        self.tables.hold_everywhere(first_flow);
+        regions
+    }
+
+    fn itself_or_part(
+        &mut self,
+        scope: &Scope<'_>,
+        id: EvidenceId,
+        wanted: ItemId,
+        part: Option<u32>,
+    ) -> Option<EvidenceId>
+        requires serves { Serves scope.now self.old.tables }
+        requires ids { HasEvidence self.old.tables id }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IfSome result (HasEvidence self.new.tables) }
+        ensures shows { IfSome result λ it. Shows self.new.tables it (Some wanted) }
+    {
+        let trait_id = self.tables.evidence(id).trait_id;
+        if trait_id == wanted {
+            return Some(id);
+        }
+        if let Some(index) = part
+            && index < scope.items.part_count(trait_id)
+            && let Some((found, of_found)) = self.supertrait(scope, id, trait_id, index)
+            && of_found == wanted
+        {
+            return Some(found);
+        }
+        None
+    }
+
+    fn find_supertrait(
+        &mut self,
+        scope: &Scope<'_>,
+        id: EvidenceId,
+        wanted: ItemId,
+    ) -> Option<EvidenceId>
+        requires serves { Serves scope.now self.old.tables }
+        requires ids { HasEvidence self.old.tables id }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IfSome result (HasEvidence self.new.tables) }
+        ensures shows { IfSome result λ it. Shows self.new.tables it (Some wanted) }
+        ensures none {
+            result ≡ None
+            → (shown : ℕ) → Shows self.old.tables id (Some shown)
+            → ¬ (Includes (seen scope.now) shown wanted)
+        }
+    {
+        let trait_id = self.tables.evidence(id).trait_id;
+        if trait_id == wanted {
+            return Some(id);
+        }
+
+        // Each trait on the way down, with the next of its parts to try.
+        let mut path = Stack::new();
+        path.push((id, trait_id, 0));
+        while let Some((whole, of_whole, index)) = path.pop() {
+            if index >= scope.items.part_count(of_whole) {
+                continue;
+            }
+            path.push((whole, of_whole, index + 1));
+            if let Some((part, of_part)) = self.supertrait(scope, whole, of_whole, index) {
+                if of_part == wanted {
+                    return Some(part);
+                }
+                path.push((part, of_part, 0));
+            }
+        }
+        None
+    }
+
+    fn supertrait(
+        &mut self,
+        scope: &Scope<'_>,
+        id: EvidenceId,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Option<(EvidenceId, ItemId)>
+        requires serves { Serves scope.now self.old.tables }
+        requires shown { IsShownBy scope.now self.old.tables id trait_id }
+        requires index { index < parts_seen (seen scope.now) trait_id }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures shown { IfSome result λ it. IsShownBy scope.now self.new.tables it.0 it.1 }
+        ensures found {
+            (next : ℕ)
+            → supertrait_of (seen scope.now) trait_id index ≡ Some next
+            → IsSomeAnd result λ it. it.1 ≡ next
+        }
+    {
+        if !scope.items.is_supertrait(trait_id, index) {
+            return None;
+        }
+        let part = self.part_evidence(scope, id, index);
+        Some((part, self.tables.evidence(part).trait_id))
+    }
+}
+
+/// The same in an impl's header, which has to show a generic associated type's `where` clauses.
+pub fn header_type(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Regions
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let (shape, own) = (relations.shape(scope, ty), relations.tables.own());
+    let regions = relations.regions_of(scope, scope.home(), ty, &own);
+    assume_well_formed(relations, shape, regions);
+    regions
+}
+
+/// A value of which nothing is known.
+#[inline]
+pub fn any_value(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Regions
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let shape = relations.shape(scope, ty);
+    fresh(relations, shape, None)
+}
+
+/// Fills in the regions that are left out of a value with no lifetime.
+pub fn or_any_value(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    regions: Regions,
+) -> Regions
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    if regions.is_empty() {
+        any_value(relations, scope, ty)
+    } else {
+        regions
+    }
+}
+
+/// A value that is being constructed, which has to meet its type's bounds.
+pub fn new_value(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Regions
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let regions = any_value(relations, scope, ty);
+    if let Head::Named(id) = scope.table.head_at(ty)
+        && !regions.is_empty()
+    {
+        require_own_bounds(relations, scope, id, ty, regions);
+    }
+    regions
+}
+
+fn require_own_bounds(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    id: ItemId,
+    ty: Ty,
+    regions: Regions,
+)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires named { (node_at scope.now.table.now ty).head ≡ Head.Named id }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let item = scope.named(ty, id);
+    let instance = instance_of(relations, scope, item, ty, regions);
+    relations.require_outlives(scope, item, instance);
+}
+
+/// Requires the bounds of each struct and enum in a written type, apart from those under a `for<..>`.
+pub fn require_declared_bounds(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    regions: Regions,
+)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if !require_outer_bounds(relations, scope, ty, regions) {
+        return;
+    }
+
+    // Each type on the way down, with the next of its parts.
+    let mut path = Stack::new();
+    path.push((ty, regions, 0));
+    while let Some((whole, of_whole, index)) = path.pop() {
+        let parts = scope.table.children_at(whole);
+        if index >= parts.len() {
+            continue;
+        }
+        path.push((whole, of_whole, index + 1));
+        let of_part = relations.part_regions(scope, whole, of_whole, index);
+        if require_outer_bounds(relations, scope, parts[index], of_part) {
+            path.push((parts[index], of_part, 0));
+        }
+    }
+}
+
+/// The same for a type that a place is said to have. A closure's own type is its maker's to check,
+/// and the witnesses in it have lifetimes that nothing ties to its captures'.
+pub fn require_ascribed_bounds(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    regions: Regions,
+)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if let Head::Named(id) = scope.table.head_at(ty)
+        && scope.items.find_local(id).is_some()
+    {
+        return;
+    }
+    require_declared_bounds(relations, scope, ty, regions);
+}
+
+/// Requires a named type's own bounds, and gives whether its parts have to be checked too.
+fn require_outer_bounds(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    regions: Regions,
+) -> bool
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if regions.is_empty() {
+        return false;
+    }
+    let head = scope.table.head_at(ty);
+    if let Head::Named(id) = head {
+        require_own_bounds(relations, scope, id, ty, regions);
+    }
+    !matches!(head, Head::Function { .. } | Head::Dyn | Head::Part(_))
+}
+
+/// All of a place's elements are one place here, so they need the same number of regions.
+pub fn refit(relations: &mut Relations, scope: &Scope<'_>, ty: Ty, regions: Regions)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let shape = relations.shape(scope, ty);
+    relations.fitted(shape, regions);
+}
+
+/// The regions of a part of a value of type `ty`.
+pub fn project(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    ty: Ty,
+    whole: Regions,
+    projection: Projection,
+) -> Regions
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires ty { Has context.now.scope.table.now ty }
+    requires typed { Reaches context.now projection ty }
+    requires ids { whole.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    match projection {
+        Projection::Field(index) => relations.member(context, ty, whole, 0, index),
+        Projection::Payload { variant, index } => relations.member(
+            context, ty, whole, variant, index,
+        ),
+        _ => relations.part_regions(&context.scope, ty, whole, 0),
+    }
+}
+
+pub fn static_value(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Regions
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let regions = any_value(relations, scope, ty);
+    let forever = relations.tables.static_origin();
+    relations.outlive(regions, forever);
+    regions
+}
+
+/// The thread may end once the function returns, so the reference outlives no lifetime of the signature.
+pub fn thread_local(relations: &mut Relations, scope: &Scope<'_>, ty: Ty) -> Regions
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let (Head::Reference(_), &[pointee]) = (scope.table.head_at(ty), scope.table.children_at(ty))
+    else {
+        return static_value(relations, scope, ty);
+    };
+    let thread = relations.tables.add_origin(Holder::Caller);
+    let (own, inside) = (
+        relations.single(thread),
+        static_value(relations, scope, pointee),
+    );
+    relations.concat(own, inside)
+}
+
+/// `receiver` is the pointer of an indirect call, or the first operand of a `dyn`'s method.
+pub fn signature_of(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    callee: Callee,
+    receiver: Option<(Ty, Regions)>,
+) -> Signature
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires ids { IfSome receiver (λ it. (it.1.end ≤ relations.old.tables.regions)) }
+    requires receiver { IfSome receiver (λ it. Has context.now.scope.table.now it.0) }
+    requires callee { CalleeIn (body_of context.now) callee }
+    requires seen { SeesCallee (reach context.now.scope) callee }
+    requires typed { (count : ℕ) × Calls context.now callee (receiver_type receiver) count }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.arguments }
+    ensures len {
+        (count : ℕ)
+        → Calls context.now callee (receiver_type receiver) count
+        → result.end ≡ result.start + count + 1
+    }
+{
+    let (scope, own) = (&context.scope, relations.tables.own());
+    match callee {
+        Callee::Function(id, arguments) => item_signature(
+            relations,
+            context,
+            scope.items.item(id),
+            Instance::none(),
+            arguments,
+        ),
+        Callee::Method {
+            witness,
+            trait_id,
+            index,
+            arguments,
+        } => {
+            let evidence = relations.evidence_of(scope, scope.home(), witness, own);
+            method_signature(relations, context, evidence, trait_id, index, arguments)
+        }
+        Callee::DynMethod {
+            trait_id,
+            index,
+            arguments,
+            in_part,
+        } => {
+            let (pointer, regions) = receiver.unwrap();
+            let evidence = dyn_evidence(relations, context, pointer, regions, trait_id, in_part);
+            let signature = method_signature(
+                relations, context, evidence, trait_id, index, arguments,
+            );
+            fit_receiver(relations, signature.at(1), regions);
+            signature
+        }
+        Callee::Indirect(_) => {
+            let (pointer, regions) = receiver.unwrap();
+            pointer_signature(relations, scope, pointer, regions)
+        }
+    }
+}
+
+/// A box is passed as an owning reference, and has no lifetime of its own.
+fn fit_receiver(relations: &mut Relations, parameter: ArgumentId, given: Regions)
+    requires has { HasArgument relations.old.tables parameter }
+    requires plain { IsFor relations.old.tables.rows parameter plain }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let mut wanted = relations.argument_regions(parameter);
+    let extra = wanted.len().saturating_sub(given.len());
+    wanted.split_front(extra);
+    relations.tables.set_type(parameter, wanted);
+}
+
+fn pointer_signature(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    pointer: Ty,
+    closed: Regions,
+) -> Signature
+    requires serves { Serves scope.now relations.old.tables }
+    requires pointer { Has scope.now.table.now pointer }
+    requires ids { closed.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.arguments }
+    ensures len {
+        result.end ≡ result.start + length (node_at scope.now.table.now pointer).children
+    }
+{
+    let (regions, mut binder) = relations.open(scope, pointer, closed, Holder::Statement);
+    require_clauses(relations, scope, pointer, closed, binder);
+    let mut lifetimes = IdRange::empty();
+    while let Some(origin) = binder.pop_front() {
+        let next = relations.single(origin);
+        lifetimes = relations.concat(lifetimes, next);
+    }
+    relations
+        .tables
+        .set_last_callee(Instance::new(lifetimes, IdRange::empty()));
+    relations.split(scope, pointer, regions, None).arguments
+}
+
+fn method_signature(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    evidence: EvidenceId,
+    trait_id: ItemId,
+    index: u32,
+    arguments: Arguments,
+) -> Signature
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires ids { HasEvidence relations.old.tables evidence }
+    requires shows { Shows relations.old.tables evidence (Some trait_id) }
+    requires seen { SeesMethod (reach context.now.scope) trait_id index }
+    requires arguments { HasArguments (body_of context.now) arguments }
+    requires typed {
+        (count : ℕ) × IsMethod
+          (seen_in context.now)
+          (body_of context.now)
+          trait_id index arguments count
+    }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.arguments }
+    ensures len {
+        (count : ℕ)
+        → IsMethod (seen_in context.now) (body_of context.now) trait_id index arguments count
+        → result.end ≡ result.start + count + 1
+    }
+    ensures plain { ArePlain relations.new.tables.rows result.start result.end }
+{
+    let method = context.scope.items.method(trait_id, index);
+    let opened = relations.tables.evidence(evidence).opened;
+    require_opened_well_formed(relations, opened);
+    let known = trait_instance(relations, &context.scope, evidence);
+    item_signature(relations, context, method, known, arguments)
+}
+
+fn item_signature(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    item: &Item,
+    known: Instance,
+    arguments: Arguments,
+) -> Signature
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires ids { IsInstance relations.old.tables known }
+    requires item { IsUsable (reach context.now.scope) item.now }
+    requires filled {
+        Fills relations.old.tables known item.now (known.arguments.end - known.arguments.start)
+    }
+    requires callable { IsSome (operand_count item.now) }
+    requires arguments { HasArguments (body_of context.now) arguments }
+    requires terms {
+        AreArguments
+          (seen_in context.now)
+          (body_of context.now).table
+          (body_of context.now).generics
+          item.now
+          (known.arguments.end - known.arguments.start)
+          (within (body_of context.now).tables.types arguments.terms)
+          0
+    }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.arguments }
+    ensures len {
+        (count : ℕ) → operand_count item.now ≡ Some count → result.end ≡ result.start + count + 1
+    }
+    ensures plain { ArePlain relations.new.tables.rows result.start result.end }
+{
+    let scope = &context.scope;
+    let written = context.written(arguments, relations.tables.own());
+    let instance = relations.instantiate(scope, item, known, &written);
+    require_arguments_well_formed(relations, scope, instance.arguments, written.terms);
+    relations.tables.set_last_callee(instance);
+
+    let home = scope.home_of(item);
+    match item.kind() {
+        ItemKind::Function(declared) => each_type(
+            relations,
+            scope,
+            home,
+            home.table.children_at(declared.ty()),
+            instance,
+        ),
+        ItemKind::Const(ty) => each_type(relations, scope, home, &[*ty], instance),
+        _ => unreachable!(),
+    }
+}
+
+/// A type argument has to be well formed, even if the signature doesn't mention its parameter.
+/// `terms` are the last arguments, which the body gives.
+fn require_arguments_well_formed(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    arguments: IdRange<key::Argument>,
+    terms: &[Ty],
+)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ids { arguments.end ≤ relations.old.tables.arguments }
+    requires len { arguments.start + length terms.now ≤ arguments.end }
+    requires terms { All (Has scope.now.table.now) terms.now }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let first = arguments.len() - terms.len() as u32;
+    for position in first..arguments.len() {
+        let regions = relations.argument_regions(arguments.at(position));
+        if !regions.is_empty() {
+            let shape = relations.shape(scope, terms[(position - first) as usize]);
+            require_well_formed(relations, shape, regions);
+        }
+    }
+}
+
+fn each_type(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    home: Home<'_>,
+    parts: &[Ty],
+    instance: Instance,
+) -> Signature
+    requires serves { Serves scope.now relations.old.tables }
+    requires ids { IsInstance relations.old.tables instance }
+    requires opens { Opens scope.now home × IsDeclaredIn home }
+    requires parts { All (Has home.table.now) parts.now }
+    requires suits { Suits instance home.generics.now }
+    requires filled { FillsHome relations.old.tables instance home }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.arguments }
+    ensures len { result.end ≡ result.start + length parts.now }
+    ensures plain { ArePlain relations.new.tables.rows result.start result.end }
+{
+    let signature = relations.reserve_arguments(parts.len());
+    for index in 0..signature.len() {
+        let regions = relations.regions_of(scope, home, parts[index as usize], &instance);
+        relations.tables.set_type(signature.at(index), regions);
+    }
+    signature
+}
+
+/// What the `dyn` behind a pointer shows of one of its traits or their supertraits.
+fn dyn_evidence(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    pointer: Ty,
+    regions: Regions,
+    wanted: ItemId,
+    in_part: Option<u32>,
+) -> EvidenceId
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires pointer { Has context.now.scope.table.now pointer }
+    requires typed { PointsToDyn context.now wanted pointer }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { HasEvidence relations.new.tables result }
+    ensures shows { Shows relations.new.tables result (Some wanted) }
+{
+    let scope = &context.scope;
+    let ty = first_part(scope.table, pointer);
+    let object = relations.part_regions(scope, pointer, regions, 0);
+    if let Some(called) = called_evidence(relations, scope, ty, object, wanted, in_part) {
+        return called;
+    }
+
+    let bounds = scope.table.children_at(ty);
+    for index in 0..bounds.len() {
+        let closed = relations.part_regions(scope, ty, object, index);
+        let (evidence, binder) = relations.own_bound(
+            scope,
+            bounds[index],
+            closed,
+            Some(object),
+            Holder::Statement,
+        );
+        require_clauses(relations, scope, bounds[index], closed, binder);
+        let id = relations.tables.push_evidence(evidence);
+        if let Some(found) = relations.find_supertrait(scope, id, wanted) {
+            return found;
+        }
+    }
+    unreachable!()
+}
+
+/// That of the table which the call reads: one that the `dyn` lists, or else this part of its only
+/// one. Another supertrait may have the same trait at other lifetimes. The first that is listed is the
+/// one: type checking refuses a call of a trait that is listed at several types, and a pointer's `Fn` calls the first.
+fn called_evidence(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    object: Regions,
+    wanted: ItemId,
+    in_part: Option<u32>,
+) -> Option<EvidenceId>
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires is_dyn { (node_at scope.now.table.now ty).head ≡ Head.Dyn }
+    requires ids { object.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result (HasEvidence relations.new.tables) }
+    ensures shows { IfSome result λ it. Shows relations.new.tables it (Some wanted) }
+{
+    let bounds = scope.table.children_at(ty);
+    let is_listed = bounds
+        .iter()
+        .any(|it| trait_in(scope.table, *it) == Some(wanted));
+    for index in 0..bounds.len() {
+        if is_listed && trait_in(scope.table, bounds[index]) != Some(wanted) {
+            continue;
+        }
+        let closed = relations.part_regions(scope, ty, object, index);
+        let (evidence, binder) = relations.own_bound(
+            scope,
+            bounds[index],
+            closed,
+            Some(object),
+            Holder::Statement,
+        );
+        require_clauses(relations, scope, bounds[index], closed, binder);
+        let id = relations.tables.push_evidence(evidence);
+        if let Some(found) = relations.itself_or_part(scope, id, wanted, in_part) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A call has to show the `where` clauses of each family under the `for<..>` that it opens. Whoever
+/// made the value may have known the family's type, and assumed what that implies.
+fn require_clauses(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    closed: Regions,
+    binder: IdRange<key::Origin>,
+)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ty { Has scope.now.table.now ty }
+    requires closed { closed.end ≤ relations.old.tables.regions }
+    requires binder { binder.end ≤ relations.old.tables.origins }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if binder.is_empty() {
+        return;
+    }
+    let parts = scope.table.children_at(ty);
+    for index in 0..parts.len() {
+        if names_family(scope.table, parts[index]) {
+            let inside = Instance {
+                binder,
+                ..own_uncached(relations)
+            };
+            let opened = relations.regions_of(scope, scope.home(), parts[index], &inside);
+            let free = relations.part_regions(scope, ty, closed, index);
+            relations.equate_free(free, opened);
+        }
+    }
+}
+
+fn names_family(table: &Table, ty: Ty) -> bool
+    requires { Has table.now ty }
+{
+    table.any_part(ty, |part| matches!(table.head_at(part), Head::Apply(_)))
+}

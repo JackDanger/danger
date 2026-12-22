@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Machine code before and after linking.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.types use
+    Address, AddressOrStub, FarHigh, FarLow, Near, NearOrStub, WordHigh, WordLow,
+    relocation-Field as Field, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from RattleLemmas.Quantifiers use All
+from native.Bool use leb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+pub record Code : Type 0 where
+  pub bytes : Bytes
+  pub relocations : List (Relocation Symbol)
+
+unfoldable pub little_endian : (count n : ℕ) → Bytes
+little_endian zero n = []
+little_endian (suc count) n = (n % 256) ∷ little_endian count (n / 256)
+
+-- `to - from`, in 32 bits.
+abbrev pub distance : (from to : ℕ) → ℕ
+distance from to = (to + 2 ^ 32 - from % 2 ^ 32) % 2 ^ 32
+
+-- `to - from`, in 64 bits.
+abbrev pub long_distance : (from to : ℕ) → ℕ
+long_distance from to = (to + 2 ^ 64 - from % 2 ^ 64) % 2 ^ 64
+
+-- They are less than 2 GiB apart.
+unfoldable pub is_close : (from to : ℕ) → Bool
+is_close from to = ltb ((long_distance from to + (2 ^ 31 - 1)) % 2 ^ 64) (2 ^ 32 - 1)
+
+-- How many bytes the linker may change.
+abbrev pub width : Field → ℕ
+width (Address _) = 7
+width (AddressOrStub _) = 7
+width _ = 4
+
+-- What the last four bytes of the field at `place` hold, unless it goes to a stub. A high part starts
+-- 14 or 4 bytes after the start of its low part, and counts from the same address.
+abbrev pub field_value : Field → (place target : ℕ) → ℕ
+field_value FarLow place target = distance (place + 4) target % 2 ^ 31
+field_value FarHigh place target = long_distance place (target + 10) / 2 ^ 31 % 2 ^ 32
+field_value WordLow place target = distance place target
+field_value WordHigh place target = long_distance place (target + 4) / 2 ^ 32
+field_value field place target = distance (place + width field) target
+
+-- It only reaches a target that is close.
+abbrev pub is_near : Field → Bool
+is_near Near = true
+is_near (Address _) = true
+is_near _ = false
+
+unfoldable pub overwrite : (offset word : ℕ) (bytes : Bytes) → Bytes
+overwrite offset word bytes = take offset bytes ++ little_endian 4 word ++ drop (offset + 4) bytes
+
+-- Fills in the field at this offset, which is loaded at `place`.
+abbrev pub fill : Field → (offset place target : ℕ) → Bytes → Bytes
+fill (Address _) offset place target bytes =
+    overwrite (offset + 3) (distance (place + 7) target) bytes
+fill (NearOrStub gap) offset place target bytes =
+    overwrite offset (cond (is_close (place + 4) target) (distance (place + 4) target) gap) bytes
+fill (AddressOrStub gap) offset place target bytes =
+    cond (is_close (place + 7) target) (overwrite (offset + 3) (distance (place + 7) target) bytes)
+      (overwrite (offset + 1) gap (overwrite offset 0xE9 bytes))
+fill field offset place target bytes = overwrite offset (field_value field place target) bytes
+
+mod _ {Target : Type 0} where
+  abbrev pub AreInside : List (Relocation Target) → (size : ℕ) → Type 0
+  AreInside relocations size = All (λ r. r.offset + width r.field ≤ size) relocations
+
+  abbrev pub are_inside : List (Relocation Target) → (size : ℕ) → Bool
+  are_inside [] size = true
+  are_inside (r ∷ rest) size = leb (r.offset + width r.field) size && are_inside rest size
+
+  abbrev pub has_near : List (Relocation Target) → Bool
+  has_near [] = false
+  has_near (r ∷ rest) = is_near r.field || has_near rest
+
+  -- The bytes as they are loaded at `base`.
+  abbrev pub relocate : (address : Target → ℕ) (base : ℕ) → List (Relocation Target) → Bytes → Bytes
+  relocate address base [] bytes = bytes
+  relocate address base (r ∷ rest) bytes =
+      relocate address base rest (fill r.field r.offset (base + r.offset) (address r.target) bytes)

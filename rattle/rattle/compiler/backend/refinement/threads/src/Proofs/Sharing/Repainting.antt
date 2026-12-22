@@ -1,0 +1,310 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread changes memory and the buffered stores at once, in pages that only it can use.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleFunction.Agreement use Encodes, has_byte
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, Patch, Store, after_move, moved_memory, moved_store, patched, seen_by, through
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Proofs.Landing.Repainting use SameOutside, lands_repainted
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Actions use seen_is_byte
+from RattleThreads.Proofs.Sharing.Aside use aside_along
+from RattleThreads.Proofs.Sharing.Blocks use Becomes, becomes_itself, block_at
+from RattleThreads.Proofs.Sharing.Effect use
+    held_write_is_taken, holds_write, is_untouched, others_stay
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Global, HasBytes, Others, Settled, ledger_of, writes_to
+from RattleThreads.Proofs.Sharing.Space use
+    Owner, both_true, is_outside, locals_owner, nobody, pages_of, region_of, stack_owner
+from RattleThreads.Proofs.SharingLaws use Local, cache_of
+from RattleThreads.Runs use is_buffered
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsHeap : Owner → Type 0
+IsHeap owner = (owner ≡ nobody) ⊎ ((block : BlockId) × (owner ≡ pages_of block))
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) (id : ThreadId)
+    (area : ℕ → Bool) (real : Buffered) (flat : ℕ → ℕ) where
+  pub record Repaint : Type 0 where
+    pub same_stores :
+        (other : ThreadId) → SameOutside area (g.real.buffers other) (real.buffers other)
+    pub same_bytes : (address : ℕ)
+        → area address ≡ false
+        → (real.ram address ≡ g.real.ram address) × (flat address ≡ g.flat address)
+    pub is_seen : (address : ℕ) → area address ≡ true → flat address ≡ seen_by real id address
+    pub buffered : (other : ThreadId) (address : ℕ)
+        → area address ≡ true
+        → is_buffered real other address ≡ true
+        → (other ≡ id) × (block : BlockId) × (has_byte address (block_at g.memory block) ≡ true)
+    pub is_held : (block : BlockId) (address : ℕ)
+        → area address ≡ true
+        → has_byte address (block_at g.memory block) ≡ true
+        → writes_to (g.held id) block address ≡ true
+    pub is_heap : (address : ℕ) → area address ≡ true → IsHeap (g.chart.owner address)
+    pub real_bytes : HasBytes real
+
+  mod _ (core : Core build g) (it : Repaint) where
+    abbrev repainted : Global processor
+    repainted = record g { real = real; flat = flat }
+
+    off_heap : (address : ℕ) {owner : Owner}
+        → g.chart.owner address ≡ owner
+        → ¬ (IsHeap owner)
+        → flat address ≡ g.flat address
+    off_heap address owned never =
+        by_test (area address)
+          (λ inside. absurd (never (subst IsHeap owned (it.is_heap address inside))))
+          λ outside. (it.same_bytes address outside).1
+
+    in_a_region : (other : ThreadId) (address : ℕ)
+        → g.chart.owner address ≡ region_of other
+        → flat address ≡ g.flat address
+    in_a_region _ address owned = off_heap address owned λ never. grind_qf only never
+
+    in_the_file : (address : ℕ) → is_outside build address ≡ true → flat address ≡ g.flat address
+    in_the_file address outside =
+        off_heap address (core.space.regions.has_image address outside) λ never. grind_qf only never
+
+    pub core_repainted : Core build (record g { real = real; flat = flat })
+    core_repainted = record {
+      space = core.space;
+      landing =
+          lands_repainted area g.real real g.tags (ledger_of build g) id flat core.landing
+            it.same_stores it.same_bytes
+            λ address inside. (λ other waiting. (it.buffered other address inside waiting).0,
+              it.is_seen address inside,
+              λ block has.
+                holds_write build g id block address (it.is_held block address inside has));
+      encodes = λ block address has.
+          by_test (area address) (λ inside. inl (id, it.is_held block address inside has))
+            λ outside. elim (core.encodes block address has) [
+              | inl dirty ↦ inl dirty
+              | inr clean ↦ inr (
+                  subst
+                    (Encodes ((cache_of build).Describes g.tables) g.memory
+                      ((block_at g.memory block).contents address))
+                    (sym (it.same_bytes address outside).1) clean)
+            ];
+      has_bytes = λ address.
+          by_test (area address)
+            (λ inside.
+              omega only (it.is_seen address inside, seen_is_byte real it.real_bytes id address))
+            λ outside. omega only ((it.same_bytes address outside).1, core.has_bytes address);
+      has_image =
+          λ address n found. in_the_file address (rw found) ∙ core.has_image address n found;
+      has_cache = λ address inside.
+          in_the_file address (grind_qf only inside) ∙ core.has_cache address inside;
+      aside =
+          aside_along build flat core.space.regions core.aside
+            λ address aside. off_heap address refl λ never. grind_qf only (aside, never);
+      buffered = λ other address waiting.
+          by_test (area address)
+            (λ inside.
+              let found = it.buffered other address inside waiting in
+              inl (found.1, found.2,
+                core.held_writable id found.1 address (it.is_held found.1 address inside found.2)))
+            λ outside. core.buffered other address (
+              same_waiting address outside (g.real.buffers other) (real.buffers other)
+                (it.same_stores other)
+              ∙ waiting);
+      real_bytes = it.real_bytes;
+      held_writable = core.held_writable;
+      unborn = core.unborn;
+    }
+      where
+        same_waiting : (address : ℕ)
+            → area address ≡ false
+            → (old new : List Store) → SameOutside area old new
+            → any (λ (entry : Store). is_some (entry.patch address)) old
+              ≡ any (λ (entry : Store). is_some (entry.patch address)) new
+        same_waiting _ _ [] [] _ = refl
+        same_waiting _ _ [] (_ ∷ _) never = absurd never
+        same_waiting _ _ (_ ∷ _) [] never = absurd never
+        same_waiting address outside (_ ∷ older) (_ ∷ newer) same =
+            ap₂ ◌||◌ (ap is_some (sym (same.0.1 address outside)))
+              (same_waiting address outside older newer same.1)
+
+    pub others_repainted : (region : Region)
+        → g.chart.regions id ≡ some region
+        → (locals : ThreadId → Option (Local processor)) → Others build g locals id
+        → Others build (record g { real = real; flat = flat }) locals id
+    others_repainted region has_region =
+        others_stay build {id = id} {region = region} {g = g} {after = repainted} core.space
+          (record {
+            has_region = has_region;
+            others = λ _ _ _. (refl, refl, refl);
+            grows = omega;
+            blocks = λ _. is_untouched refl;
+            misses = λ _ _ _ _ _ missed. missed;
+            in_blocks = λ block address has.
+                by_test (area address)
+                  (λ inside.
+                    let wrote = it.is_held block address inside has in
+                    inr (core.held_writable id block address wrote,
+                      held_write_is_taken build g id block address core.landing wrote))
+                  λ outside. inl (has, refl, (it.same_bytes address outside).1);
+            elsewhere = λ address.
+                by_test (area address)
+                  (λ inside.
+                    inr (inr λ _ owned. absurd (grind_qf only (owned, it.is_heap address inside))))
+                  λ outside. inl (it.same_bytes address outside).1;
+            tables = inl refl;
+          })
+
+    pub settled_repainted : {region : Region} {spare : Option Reserve}
+        → Settled build g id region spare
+        → Settled build (record g { real = real; flat = flat }) id region spare
+    settled_repainted {region} before = record {
+      has_region = before.has_region;
+      has_spare = before.has_spare;
+      locals_live = before.locals_live;
+      locals_zero = λ address among. elim (before.locals_zero address among) [
+        | inl found ↦ inl found
+        | inr is_zero ↦ inr (
+            in_a_region id address
+              (locals_owner core.space id region address before.has_region among)
+            ∙ is_zero)
+      ];
+    }
+
+    pub repaint_becomes : (region : Region)
+        → g.chart.regions id ≡ some region
+        → Becomes (setting_of build region) g.memory g.flat g.memory flat
+    repaint_becomes region has_region =
+        becomes_itself (setting_of build region) g.memory g.flat flat λ address private.
+          in_a_region id address (
+            stack_owner core.space id region address has_region
+              (both_true (in_range region.stack address) _ private).0)
+
+-- ## Buffers whose pages have moved
+
+abbrev pub waits_in : List Store → (address : ℕ) → Bool
+waits_in buffer address = any (λ (it : Store). is_some (it.patch address)) buffer
+
+pub through_nothing : (buffer : List Store) (ram : ℕ → ℕ) (address : ℕ)
+    → waits_in buffer address ≡ false
+    → through buffer ram address ≡ ram address
+through_nothing [] _ _ _ = refl
+through_nothing (first ∷ rest) ram address calm =
+    through_nothing rest (patched first.patch ram) address (grind_qf only calm) ∙ grind_qf only calm
+
+abbrev is_small : (address : ℕ) → Store → Bool
+is_small address it = ltb (patched it.patch (λ _. 0) address) 256
+
+mod _ (old new : Range) where
+  -- Where the byte at this address was.
+  abbrev pub origin : (address : ℕ) → Option ℕ
+  origin = after_move old new none some
+
+  pub origin_outside : (address : ℕ)
+      → in_range new address || in_range old address ≡ false
+      → origin address ≡ some address
+  origin_outside _ outside = grind_qf only outside
+
+  pub origin_inside : (address before : ℕ)
+      → in_range new address || in_range old address ≡ true
+      → origin address ≡ some before
+      → (in_range old before ≡ true) × (address + old.start ≡ before + new.start)
+  origin_inside _ _ inside found = grind_qf only (inside, found)
+
+  pub origin_found : (address : ℕ)
+      → let before = old.start + (address - new.start) in
+        in_range new address ≡ true → in_range old before ≡ true → origin address ≡ some before
+  origin_found _ in_new in_old = grind_qf only (in_new, in_old)
+
+  patch_moved : (patch : Patch) (address before : ℕ)
+      → origin address ≡ some before
+      → after_move old new none patch address ≡ patch before
+  patch_moved _ _ _ found = grind_qf only found
+
+  patch_dropped : (patch : Patch) (address : ℕ)
+      → origin address ≡ none
+      → after_move old new none patch address ≡ none
+  patch_dropped _ _ missing = grind_qf only missing
+
+  pub waits_moved : (buffer : List Store) (address before : ℕ)
+      → origin address ≡ some before
+      → waits_in (map (moved_store old new) buffer) address ≡ waits_in buffer before
+  waits_moved [] _ _ _ = refl
+  waits_moved (first ∷ rest) address before found =
+      ap₂ ◌||◌ (ap is_some (patch_moved first.patch address before found))
+        (waits_moved rest address before found)
+
+  pub waits_dropped : (buffer : List Store) (address : ℕ)
+      → origin address ≡ none
+      → waits_in (map (moved_store old new) buffer) address ≡ false
+  waits_dropped [] _ _ = refl
+  waits_dropped (first ∷ rest) address missing =
+      ap₂ ◌||◌ (ap is_some (patch_dropped first.patch address missing))
+        (waits_dropped rest address missing)
+
+  through_moved : (buffer : List Store) (ram new_ram : ℕ → ℕ) (address before : ℕ)
+      → origin address ≡ some before
+      → new_ram address ≡ ram before
+      → through (map (moved_store old new) buffer) new_ram address ≡ through buffer ram before
+  through_moved [] _ _ _ _ _ same = same
+  through_moved (first ∷ rest) ram new_ram address before found same =
+      through_moved rest _ _ address before found
+        λ i. patched (λ _. patch_moved first.patch address before found i) (λ _. same i) 0
+
+  pub seen_moved : (real : Buffered) (id : ThreadId) (address before : ℕ)
+      → origin address ≡ some before
+      → seen_by (moved_memory old new real) id address ≡ seen_by real id before
+  seen_moved real id address before found =
+      through_moved (real.buffers id) real.ram _ address before found (grind_qf only found)
+
+  pub moved_has_bytes : (real : Buffered) → HasBytes real → HasBytes (moved_memory old new real)
+  moved_has_bytes real small = record {
+    in_ram = λ address.
+        grind_qf only (small.in_ram address, small.in_ram (old.start + (address - new.start)));
+    in_buffers = λ id address. go address (real.buffers id) (small.in_buffers id);
+  }
+    where
+      go : (address : ℕ) (buffer : List Store)
+          → ((before : ℕ) → all (is_small before) buffer ≡ true)
+          → all (is_small address) (map (moved_store old new) buffer) ≡ true
+      go _ [] _ = refl
+      go address (first ∷ rest) each =
+          let parts = λ (before : ℕ). both_true (is_small before first) _ (each before) in
+          let here : is_small address (moved_store old new first) ≡ true =
+            grind_qf only ((parts address).0, (parts (old.start + (address - new.start))).0) in
+          ap₂ ◌&&◌ here (go address rest λ before. (parts before).1)
+
+  mod _ (area : ℕ → Bool)
+      (stays : (address : ℕ) → area address ≡ false → origin address ≡ some address) where
+    pub same_when_moved : (before after : List Store)
+        → SameOutside area before after
+        → SameOutside area before (map (moved_store old new) after)
+    same_when_moved [] [] _ = tt
+    same_when_moved [] (_ ∷ _) never = never
+    same_when_moved (_ ∷ _) [] never = never
+    same_when_moved (_ ∷ older) (first ∷ newer) same = ((same.0.0,
+          λ address outside.
+            patch_moved first.patch address address (stays address outside)
+            ∙ same.0.1 address outside),
+        same_when_moved older newer same.1)
+
+    pub same_when_moved_back :
+        (buffer : List Store) → SameOutside area (map (moved_store old new) buffer) buffer
+    same_when_moved_back [] = tt
+    same_when_moved_back (first ∷ rest) = ((refl,
+          λ address outside. sym (patch_moved first.patch address address (stays address outside))),
+        same_when_moved_back rest)
+
+pub same_as_itself : (area : ℕ → Bool) (buffer : List Store) → SameOutside area buffer buffer
+same_as_itself _ [] = tt
+same_as_itself area (_ ∷ rest) = ((refl, λ _ _. refl), same_as_itself area rest)

@@ -1,0 +1,375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- How AVIC offers, ends and sends interrupts. APM 2 15.29.3, 15.29.6 and 15.29.8.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Choice.Choice.{avicFree, ipiIndexCountsCluster, oddAvic}
+use X86.Config.Config.{CpuModel-apicId, CpuModel-physBits}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqBool, eqNat, false, modNat, mulNat, none,
+  some, subNat, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌/◌,
+  ◌==◌, ◌>>>◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Memory.{Fence}
+use X86.Msr.ApicMsr
+use X86.Msr.ApicMsr.{processorPriority}
+use X86.Msr.Icr
+use X86.Msr.Icr.{Shorthand, eqShorthand}
+use X86.Sem.Access.{fence}
+use X86.Sem.Fault.{stuckIf, stuckUnless}
+use X86.Sem.Interleave.{Prog-shuffle}
+use X86.Sem.Registers.{setSystemFlags, writeApic}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyOf, commit, cpu, lift, maybe, modifyRegs, par, parAll, persist, pure,
+  regs, shows, showsIf, startRegs, unlessShown, unlessShownIf, usually, void, when, whenShown,
+  ◌>>=◌, ◌>>◌,
+}
+use X86.State.Apic.{
+  ApicSignal, DeliveryMode, DeliveryMode-of, Destination, VectorSet-highest, eqDeliveryMode,
+  legalVector, priorityClass,
+}
+use X86.State.Mode.{Regs-trapPending}
+use X86.State.SvmExit
+use X86.State.SvmState.{SvmGuest}
+use X86.State.Virt.{VmExit}
+use X86.State.Vmcb
+use X86.State.Vmcb.{logicalTable, physicalTable, vTpr, x2AvicEnable}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{Virt-vmExit}
+use X86.Virt.ControlMemory.{Virt-loadPhysical, Virt-storePhysical}
+use X86.Virt.Svm.Check.{Vmcb-apicLimit}
+use X86.Virt.Svm.Swap.{SvmGuest-change, SvmGuest-page, SvmGuest-setControls}
+use X86.Virt.VirtualApic
+use X86.Virt.VirtualApic.{VirtualApic, apicId, dfr, eoi, icrLow, irr, isr, ppr, svr, tmr, tpr}
+
+unfoldable pub SvmGuest-apic : (g : SvmGuest) → VirtualApic
+SvmGuest-apic g = Bits.toNat (SvmGuest-page g Vmcb.backingPage)
+
+-- V_TPR usually counts only at delivery.
+unfoldable pub SvmGuest-readTpr : (g : SvmGuest) (vTpr : Nat) → Sem (Bits 8)
+SvmGuest-readTpr g vTpr = do
+  let task = Bits.slice (← VirtualApic.read (SvmGuest-apic g) tpr) 0 8
+  pure (
+      if (← showsIf avicFree (Bits.field task 4 4 != vTpr)) then Bits.ofNat 8 (16 * vTpr) else task)
+
+unfoldable pub SvmGuest-inService : (g : SvmGuest) → Sem (Bits 4)
+SvmGuest-inService g = do
+  pure (priorityClass
+        (Option.getD (VectorSet-highest (← VirtualApic.vectors (SvmGuest-apic g) isr)) (0 # 8)))
+
+unfoldable pub SvmGuest-priority : (g : SvmGuest) (vTpr : Nat) (busy : Bits 4) → Sem (Bits 8)
+SvmGuest-priority g vTpr busy = do pure (processorPriority (← SvmGuest-readTpr g vTpr) busy)
+
+unfoldable pub SvmGuest-outranks : (level v : Bits 8) → Bool
+SvmGuest-outranks level v = Bits.ult (priorityClass level) (priorityClass v)
+
+-- The highest request, and whether it is held back. A disabled controller may offer none.
+unfoldable pub SvmGuest-look : (g : SvmGuest) → Sem (Option (Bits 8) × Bool)
+SvmGuest-look g = do
+  off ← showsIf avicFree (! Bits.bit (← VirtualApic.read (SvmGuest-apic g) svr) 8)
+  pure (VectorSet-highest (← VirtualApic.vectors (SvmGuest-apic g) irr), off)
+
+unfoldable pub SvmGuest-offerAbove :
+    (level : Bits 8) (seen : Option (Bits 8) × Bool) → Sem (Option (Bits 8))
+SvmGuest-offerAbove level seen = do
+  let found = Option.filter (λ v. ! seen.1 && SvmGuest-outranks level v) seen.0
+  persist (SvmGuest-change λ x. record x { seen = seen.0; offered = found })
+  pure found
+
+-- Bits 31:8 usually keep their value.
+unfoldable pub SvmGuest-writePpr : (g : SvmGuest) (level : Bits 8) → Sem Unit
+SvmGuest-writePpr g level = do
+  Virt-storePhysical (SvmGuest-apic g + ppr) level
+  whenShown avicFree (Virt-storePhysical (SvmGuest-apic g + ppr + 1) (0 # 24))
+
+unfoldable pub SvmGuest-remember : (level : Bits 8) (busy : Bits 4) → Sem Unit
+SvmGuest-remember level busy =
+    persist (SvmGuest-change λ x. record x { level = level; busy = busy })
+
+-- PPR need not be written if it has not changed.
+unfoldable pub SvmGuest-setPriority : (g : SvmGuest) (level : Bits 8) (busy : Bits 4) → Sem Unit
+SvmGuest-setPriority g level busy = do
+  if level == g.level then maybe (SvmGuest-writePpr g level) else SvmGuest-writePpr g level
+  SvmGuest-remember level busy
+  void (SvmGuest-offerAbove level (← SvmGuest-look g))
+
+unfoldable pub SvmGuest-refreshPpr : (g : SvmGuest) (vTpr : Nat) → Sem Unit
+SvmGuest-refreshPpr g vTpr = do
+  busy ← SvmGuest-inService g
+  SvmGuest-setPriority g (← SvmGuest-priority g vTpr busy) busy
+
+-- A write to TPR or EOI usually does not look at IRR again, and withdraws no offer.
+unfoldable pub SvmGuest-reprioritise :
+    (g : SvmGuest) (vTpr : Nat) (task : Bits 8) (busy : Bits 4) → Sem Unit
+SvmGuest-reprioritise g vTpr task busy = do
+  if (← shows avicFree) then SvmGuest-refreshPpr g vTpr else do
+    let level = processorPriority task busy
+    when (level != g.level) (SvmGuest-writePpr g level)
+    SvmGuest-remember level busy
+    when (Option.any (SvmGuest-outranks level) g.seen)
+        (persist (SvmGuest-change λ x. record x { offered = g.seen }))
+
+-- The case is stuck under `oddAvic`.
+unfoldable pub SvmGuest-asMeasured : (odd : Bool) → Sem Unit
+SvmGuest-asMeasured odd = do stuckIf (← showsIf oddAvic odd)
+
+-- Usually an entry computes and writes PPR, and other looks use the one remembered.
+unfoldable pub SvmGuest-newLevel :
+    (g : SvmGuest) (entering : Bool) (busy : Bits 4) → Sem (Option (Bits 8))
+SvmGuest-newLevel g entering busy = do
+  level ← SvmGuest-priority g (Vmcb.vTpr g.vmcb) busy
+  when (← usually avicFree entering) (SvmGuest-writePpr g level)
+  if ! entering && ! (← shows avicFree) then pure none else do
+    pure (some (← anyOf level [ Bits.slice (← VirtualApic.read (SvmGuest-apic g) ppr) 0 8 ]))
+
+unfoldable pub SvmGuest-poll : (g : SvmGuest) (entering : Bool) → Sem (Option (Bits 8))
+SvmGuest-poll g entering = do
+  busy ← SvmGuest-inService g
+  (level, seen) ← par (SvmGuest-newLevel g entering busy) (SvmGuest-look g)
+  Sem.forM (λ x. SvmGuest-remember x busy) (List.ofOption level)
+  SvmGuest-offerAbove (Option.getD level g.level) seen
+
+-- Signals that arrive from here on ask for another look.
+unfoldable pub SvmGuest-answerDoorbell : (g : SvmGuest) (entering : Bool) → Sem Unit
+SvmGuest-answerDoorbell g entering = do
+  writeApic λ a. record a { doorbell = false }
+  void (SvmGuest-poll g entering)
+
+-- Put an interrupt in service, usually the one found earlier.
+unfoldable pub SvmGuest-acknowledge : (g : SvmGuest) → Sem (Option (Bits 8))
+SvmGuest-acknowledge g = do
+  taken ← if (← shows avicFree) then SvmGuest-poll g false else pure g.offered
+  Sem.forM
+      (λ v. do
+        VirtualApic.assign (SvmGuest-apic g) irr v false
+        VirtualApic.assignOwned (SvmGuest-apic g) isr v true
+        if (← shows avicFree) then SvmGuest-refreshPpr g (Vmcb.vTpr g.vmcb) else do
+          SvmGuest-setPriority g (priorityClass v +++ 0 # 4)
+              (← anyOf (priorityClass v) [ (← SvmGuest-inService g) ]))
+      (List.ofOption taken)
+  pure taken
+
+unfoldable pub SvmGuest-avicNextRip : Sem (Option (Bits 64))
+SvmGuest-avicNextRip = do
+  let rip = (← regs).rip
+  pure (if (← shows avicFree) then some rip else none)
+
+-- An exit after the instruction has completed. A debug trap that is due is lost, or stuck.
+-- After WRMSR the interrupt shadow and RF are usually saved as they were before it.
+unfoldable pub SvmGuest-trap :
+    (g : SvmGuest) (code : Nat) (info1 : Bits 64) (info2 : Option (Bits 64)) → Sem Unit
+SvmGuest-trap g code info1 info2 = do
+  start ← startRegs
+  SvmGuest-asMeasured (start.systemFlags.tf || Regs-trapPending (← regs))
+  when (Vmcb.flag g.vmcb x2AvicEnable) (
+      unlessShown avicFree do
+        modifyRegs λ r. record r { interruptShadow = start.interruptShadow }
+        setSystemFlags λ f. record f { rf = start.systemFlags.rf })
+  commit
+  Virt-vmExit (VmExit.svm (record {
+    code = code;
+    info1 = some info1;
+    info2 = info2;
+    nextRip = (← SvmGuest-avicNextRip);
+    bytes = [];
+  }))
+
+unfoldable pub SvmGuest-accessInfo : (register : Nat) (writes : Bool) → Bits 64
+SvmGuest-accessInfo register writes = Bits.setBit (Bits.ofNat 64 register) 32 writes
+
+unfoldable pub SvmGuest-writeTpr : (g : SvmGuest) (vTpr : Nat) → Sem Unit
+SvmGuest-writeTpr g vTpr = do
+  SvmGuest-setControls λ x. Vmcb.setVTpr x (Bits.ofNat 4 vTpr)
+  SvmGuest-reprioritise g vTpr (← SvmGuest-readTpr g vTpr) g.busy
+
+-- The host ends a level-triggered interrupt itself.
+unfoldable pub SvmGuest-endService : (g : SvmGuest) → Sem (Bits 4)
+SvmGuest-endService g = do
+  Sem.forM
+      (λ v. do
+        when (Bits.bit (← VirtualApic.vectors (SvmGuest-apic g) tmr) (Bits.toNat v)) (
+            SvmGuest-trap g SvmExit.noAcceleration (SvmGuest-accessInfo eoi true)
+              (some (Bits.zext 64 v)))
+        VirtualApic.assignOwned (SvmGuest-apic g) isr v false)
+      (List.ofOption (VectorSet-highest (← VirtualApic.vectors (SvmGuest-apic g) isr)))
+  SvmGuest-inService g
+
+unfoldable pub SvmGuest-writeEoi : (g : SvmGuest) → Sem Unit
+SvmGuest-writeEoi g = do
+  (busy, task) ← par (SvmGuest-endService g) (SvmGuest-readTpr g (Vmcb.vTpr g.vmcb))
+  SvmGuest-reprioritise g (Vmcb.vTpr g.vmcb) task busy
+
+pub data SvmGuest-IpiFailure : Type 0 where
+  type notRunning target backingPage vector : SvmGuest-IpiFailure
+
+unfoldable pub SvmGuest-IpiFailure-id : SvmGuest-IpiFailure → Bits 32
+SvmGuest-IpiFailure-id type = 0 # 32
+SvmGuest-IpiFailure-id notRunning = 1 # 32
+SvmGuest-IpiFailure-id target = 2 # 32
+SvmGuest-IpiFailure-id backingPage = 3 # 32
+SvmGuest-IpiFailure-id vector = 4 # 32
+
+unfoldable pub SvmGuest-IpiFailure-hasIndex : SvmGuest-IpiFailure → Bool
+SvmGuest-IpiFailure-hasIndex type = false
+SvmGuest-IpiFailure-hasIndex vector = false
+SvmGuest-IpiFailure-hasIndex _ = true
+
+-- The command may be left marked busy. The manual fixes only an index into the physical table.
+unfoldable pub SvmGuest-incomplete :
+    (g : SvmGuest) (command : Bits 64) (why : SvmGuest-IpiFailure) (index : Nat) → Sem Unit
+SvmGuest-incomplete g command why index = do
+  busy ← shows avicFree
+  let fixed = ! Icr.logical command && SvmGuest-IpiFailure-hasIndex why && index <ᵇ pageBytes
+  shown ← if (← showsIf avicFree (! fixed)) then anyBits 32 else pure (Bits.ofNat 32 index)
+  when busy
+      (VirtualApic.write (SvmGuest-apic g) icrLow (Bits.setBit (Bits.slice command 0 32) 12 true))
+  SvmGuest-trap g SvmExit.incompleteIpi (Bits.setBit command 12 (busy || Bits.bit command 12))
+      (some (SvmGuest-IpiFailure-id why +++ shown))
+
+-- A destination: the index that an exit reports, its number in the physical table, and whether
+-- it is skipped if invalid.
+pub record SvmGuest-IpiTarget : Type 0 where
+  pub index : Nat
+  pub id : Option Nat
+  pub optional : Bool
+
+unfoldable pub SvmGuest-logicalTarget : (g : SvmGuest) (index : Nat) → Sem SvmGuest-IpiTarget
+SvmGuest-logicalTarget g index = do
+  entry ← Virt-loadPhysical 32 (Bits.toNat (SvmGuest-page g logicalTable) + 4 * index)
+  SvmGuest-asMeasured (Bits.field entry 8 23 != 0)
+  pure (record {
+    index = index;
+    id = if Bits.msb entry && Bits.field entry 8 4 == 0 then some (Bits.field entry 0 8) else none;
+    optional = false;
+  })
+
+-- A reserved format is usually flat if odd and clustered if even. Cluster 15 is reserved.
+unfoldable pub SvmGuest-directed :
+    (g : SvmGuest) (command : Bits 64) → Sem (List SvmGuest-IpiTarget)
+SvmGuest-directed g command = do
+  let x : Bits 64 = if Vmcb.xAvic g.vmcb then command >>> 56 else command >>> 32
+  let members : Nat → List Nat = λ width. List.filter (Bits.bit x) (List.range width)
+  let limit = Vmcb-apicLimit g.vmcb (← cpu)
+  let named : Nat → Nat → SvmGuest-IpiTarget = λ k id. record {
+    index = if id ≤ᵇ limit then k else 2 ^ 32 - 1;
+    id = some id;
+    optional = false;
+  }
+  if ! Icr.logical command then pure [ named (Bits.toNat x) (Bits.toNat x) ]
+      else if ! Vmcb.xAvic g.vmcb
+      then do
+        let first = 16 * Bits.field x 16 16
+        whole ← showsIf ipiIndexCountsCluster (first != 0)
+        let quarterCluster = first / 64
+        pure (
+            List.map (λ k. named (k + (if whole then first else quarterCluster)) (first + k))
+              (members 16))
+      else do
+        let format = Bits.field (← VirtualApic.read (SvmGuest-apic g) dfr) 28 4
+        let flat = format % 2 == 1
+        SvmGuest-asMeasured (! flat && Bits.field x 4 4 == 15)
+        SvmGuest-asMeasured (format != 15 && format != 0)
+        Sem.mapM (SvmGuest-logicalTarget g)
+            (if flat then members 8 else List.map (λ y. 4 * Bits.field x 4 4 + y) (members 4))
+
+unfoldable pub SvmGuest-isValid : (entry : Bits 64) → Bool
+SvmGuest-isValid entry = Bits.bit entry 63
+
+unfoldable pub SvmGuest-isRunning : (entry : Bits 64) → Bool
+SvmGuest-isRunning entry = Bits.bit entry 62
+
+unfoldable pub SvmGuest-entryPage : (entry : Bits 64) → VirtualApic
+SvmGuest-entryPage entry = Bits.field entry 12 40 * pageBytes
+
+-- APM 2 15.29.5.2.
+unfoldable pub SvmGuest-physicalEntry : (g : SvmGuest) (x : SvmGuest-IpiTarget) → Sem (Bits 64)
+SvmGuest-physicalEntry g x = elim (Option.filter (◌≤ᵇ Vmcb.lastApic g.vmcb) x.id) [
+  | some id ↦ Virt-loadPhysical 64 (Bits.toNat (SvmGuest-page g physicalTable) + 8 * id)
+  | none ↦ pure (0 # 64)
+]
+
+-- The sender is known by its ID register. xAVIC reserves entry FFH.
+unfoldable pub SvmGuest-everyone : (g : SvmGuest) (sender : Bool) → Sem (List SvmGuest-IpiTarget)
+SvmGuest-everyone g sender = do
+  let all =
+      List.map (λ k. record { index = k; id = some k; optional = true })
+        (List.range (Vmcb.lastApic g.vmcb + 1))
+  entries ← Sem.mapM (SvmGuest-physicalEntry g) all
+  let own =
+      Bits.toNat (← VirtualApic.read (SvmGuest-apic g) apicId)
+      / (if Vmcb.xAvic g.vmcb then 2 ^ 24 else 1)
+  stuckIf (Vmcb.xAvic g.vmcb && SvmGuest-isValid (List.getD entries 255 (0 # 64)))
+  SvmGuest-asMeasured
+      (! sender && SvmGuest-entryPage (List.getD entries own (0 # 64)) != SvmGuest-apic g)
+  pure (List.filter (λ x. sender || x.index != own) all)
+
+unfoldable pub SvmGuest-targets : (g : SvmGuest) (command : Bits 64) → Sem (List SvmGuest-IpiTarget)
+SvmGuest-targets g command =
+    let all =
+      if Vmcb.xAvic g.vmcb then Bits.field command 56 8 == 255 else ~~~ command >>> 32 == 0 # 64 in
+    elim (Icr.shorthand command) [
+      | Shorthand.allExcludingSelf ↦ SvmGuest-everyone g false
+      | Shorthand.none ↦ if all then SvmGuest-everyone g true else SvmGuest-directed g command
+      | _ ↦ SvmGuest-everyone g true
+    ]
+
+unfoldable pub SvmGuest-targetEntry :
+    (g : SvmGuest) (command : Bits 64) (x : SvmGuest-IpiTarget) → Sem (Option (Bits 64))
+SvmGuest-targetEntry g command x = do
+  entry ← SvmGuest-physicalEntry g x
+  if x.optional && ! SvmGuest-isValid entry then pure none else do
+    when (! SvmGuest-isValid entry) (SvmGuest-incomplete g command target x.index)
+    stuckUnless (Bits.field entry 52 10 == 0)
+    when (2 ^ CpuModel-physBits (← cpu) ≤ᵇ SvmGuest-entryPage entry)
+        (SvmGuest-incomplete g command backingPage x.index)
+    pure (some entry)
+
+-- A disabled controller may refuse. The vector is usually not marked edge-triggered. With
+-- xAVIC the request comes after older stores.
+unfoldable pub SvmGuest-request : (g : SvmGuest) (target : VirtualApic) (vector : Bits 8) → Sem Unit
+SvmGuest-request g target' vector' = do
+  when (Vmcb.xAvic g.vmcb) (fence Fence.drain)
+  unlessShownIf avicFree (! Bits.bit (← VirtualApic.read target' svr) 8) do
+    whenShown avicFree (VirtualApic.assign target' tmr vector' false)
+    VirtualApic.assign target' irr vector' true
+
+-- Returns the target if it is not running. APM 2 15.29.6.1.
+unfoldable pub SvmGuest-sendTo :
+    (g : SvmGuest) (command : Bits 64) (x : SvmGuest-IpiTarget) → Sem (List Nat)
+SvmGuest-sendTo g command x = do
+  first ← SvmGuest-targetEntry g command x
+  Sem.forM (λ y. SvmGuest-request g (SvmGuest-entryPage y) (Icr.vector command))
+      (List.ofOption first)
+  entry ← SvmGuest-physicalEntry g x
+  counts ←
+      if SvmGuest-isValid entry == Option.isSome first then pure (Option.isSome first) else anyBool
+  if ! counts then pure [] else if ! SvmGuest-isRunning entry then pure [ x.index ] else do
+    host ← anyOf entry (List.ofOption (Option.filter (◌!= entry) first))
+    Icr.post ApicSignal.doorbell (Destination.one (Bits.zext 32 (Bits.slice host 0 12)))
+    pure []
+
+-- Usually the steps of APM 2 15.29.6.1 come in order. Those for different targets may
+-- interleave.
+unfoldable pub SvmGuest-send : (g : SvmGuest) (command : Bits 64) → Sem Unit
+SvmGuest-send g command = do
+  let odd = DeliveryMode-of command != DeliveryMode.fixed || Icr.levelTriggered command
+  let illegal = ! legalVector (Icr.vector command)
+  when (odd && ! (← showsIf avicFree (odd && illegal))) (SvmGuest-incomplete g command type 0)
+  when illegal (SvmGuest-incomplete g command vector 0)
+  SvmGuest-asMeasured (! Bits.subsetOf command ApicMsr.icrBits)
+  if Icr.shorthand command == Shorthand.self
+      then do
+        SvmGuest-request g (SvmGuest-apic g) (Icr.vector command)
+        if (← shows avicFree)
+            then do Icr.post ApicSignal.doorbell (Destination.one (CpuModel-apicId (← cpu)))
+            else void (SvmGuest-poll g false)
+      else do
+        all ← lift (Prog-shuffle avicFree (← SvmGuest-targets g command))
+        unlessShown avicFree (Sem.forM (λ x. void (SvmGuest-targetEntry g command x)) all)
+        let asleep = List.flatten (← parAll (List.map (SvmGuest-sendTo g command) all))
+        Sem.forM (SvmGuest-incomplete g command notRunning) (List.take 1 asleep)

@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps by which the parts of a value are written to their places in memory.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr
+from Rattle.to_mid.specs.Internal.Gathering use WritesParts
+from Rattle.to_mid.specs.Internal.Moves use
+    Advanced, CanCopy, CanWrite, IsKnown, IsReadable, Matches, Moves, Part, SparesBytes, Stores,
+    is_in_area, nothing, start_of, stays_in_area
+from Rattle.to_mid.specs.Internal.Temporaries use World, address_at, count, is_earlier_address
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use still_earlier
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always_in
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    advances_then, computes_then, computing_advances, moves_then
+from Rattle.to_mid.specs.Lemmas.Moving.Storing use starts_earlier, unwritten, writes_none
+from Rattle.to_mid.specs.Lemmas.Moving.Values use allows_part, kept_address, kept_value, still_known
+from Rattle.to_mid.types use
+    builder-Builder as Builder, value-Source as Source, value-Value as Value
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLemmas.Memory use can_write
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What a loop over parts reads past their end.
+abbrev pub any_part : Part
+any_part = (0, record { source = Source.Bits 0; start = 0; size = 0 })
+
+mod _ (start : Addr) (size : ℕ) where
+  abbrev home : Value
+  home = record { source = Source.Memory start; start = 0; size = size }
+
+  can_copy : (world : World) (regs : Regs) (offset : ℕ) (value : Value) (at : Addr)
+      → SparesBytes world regs home (address_at world regs start + 0) (offset, value)
+      → offset + value.size ≤ size
+      → is_in_area at ≡ stays_in_area start offset
+      → address_at world regs at ≡ address_at world regs start + offset
+      → CanCopy world regs value at
+  can_copy _ _ _ record { source = Source.Bits _; .. } _ _ _ _ _ = tt
+  can_copy _ _ _ record { source = Source.Pieces _; .. } _ _ _ _ _ = tt
+  can_copy _ _ _ record { source = Source.Memory from; .. } _ (inl (_, same)) _ side _ =
+      inl (side ∙ same start from refl refl)
+  can_copy _ _ _ record { source = Source.Memory _; .. } _ (inr apart) within _ there =
+      inr (omega only (apart _ refl, within, there))
+
+  abbrev CanPlace : (offset : ℕ) → Value → World → Regs → Type 0
+  CanPlace offset value world regs =
+      IsReadable world regs value
+      × (offset + value.size ≤ size)
+      × CanWrite world (address_at world regs start + 0) size
+      × SparesBytes world regs home (address_at world regs start + 0) (offset, value)
+
+  places : {old found new : Builder} (offset : ℕ) (value : Value) (at : Addr)
+      → IsKnown old value
+      → is_earlier_address (count old) start ≡ true
+      → Advanced old found start offset at
+      → Stores found new at value
+      → Moves old new nothing
+          (λ world regs it.
+            in_range (range (address_at world regs start + offset) value.size) it ≡ true)
+          (CanPlace offset value)
+          λ world regs _ bytes.
+            Matches world regs value λ i. bytes (address_at world regs start + offset + i)
+  places {old} offset value at known earlier advanced (_, stores) =
+      let address = always_in _ advanced.1 in
+      computes_then _ _ _ address stores (λ _ _ _ _ _ _. tt)
+        λ world regs last whole (readable, within, may_write, spared) kept there.
+          let listed =
+            starts_earlier (advances_then (computing_advances address).0 stores.advances) whole in
+          let keeps : (register : ℕ) → register < count old → last register ≡ regs register =
+            λ register below. kept register (inl below) in
+          let same =
+            kept_value old value world regs last world.memory.at known listed keeps (λ it. it)
+              λ _ _ _ _. refl in
+          let base = kept_address (count old) world.area regs last start earlier keeps in
+          let place : address_at world last at ≡ address_at world regs start + offset =
+            omega only (there, base, within, may_write.0) in
+          let sum : address_at world regs start + 0 + offset
+              ≡ address_at world regs start + offset =
+            omega in
+          record {
+            needs = (same.readable readable,
+                rw (place, ← sum)
+                  (allows_part can_write world.memory _ size offset value.size may_write within),
+                can_copy world last offset value at (rw (base, same.start) spared) within advanced.0
+                  (rw base place));
+            may = λ _ may. rw place at may;
+            gives = λ _ _ _ matches. record {
+              each = λ i n below byte.
+                  rw place at (matches.each i n below (same.bytes i below ∙ byte));
+            };
+          }
+
+mod _ (start : Addr) (parts : List Part) where
+  pub places_none : (builder : Builder) → WritesParts builder builder start parts 0
+  places_none builder size _ _ =
+      writes_none builder start size _ _ λ _ _ _ _. (λ _ _ _ _ never. absurd omega, λ _ _. refl)
+
+  -- One turn of `write_parts`.
+  pub places_next : {old middle found new : Builder} (done offset : ℕ) (value : Value) (at : Addr)
+      → get_elem? parts done ≡ some (offset, value)
+      → WritesParts old middle start parts done
+      → Advanced middle found start offset at
+      → Stores found new at value
+      → WritesParts old new start parts (suc done)
+  places_next {old} done offset value at listed before advanced stores size home_checked checked =
+      let (depth, first) = before size home_checked checked in
+      let known = (checked done _ listed).0.0 in
+      let again = stores.0 ∙ (computing_advances (always_in _ advanced.1)).1 in
+      let second =
+        places start size offset value at (still_known value first.advances known)
+          (still_earlier _ _ start first.advances.registers home_checked.0) advanced stores in
+      (again ∙ depth,
+        moves_then _ first second λ world regs later bytes whole can spares (written, untouched).
+          let target = address_at world regs start in
+          let keeps : (register : ℕ) → register < count old → later register ≡ regs register =
+            λ register below. spares.registers register (inl below) refl in
+          let base = kept_address (count old) world.area regs later start home_checked.0 keeps in
+          let (readable, within, _, spared) = can.each done _ listed in
+          let is_apart : (k : ℕ) (part : Part)
+              → k < done
+              → get_elem? parts k ≡ some part
+              → overlap (range part.0 part.1.size) (range offset value.size) ≡ false =
+            λ k part below found. can.are_disjoint k done part _ found listed below in
+          let same =
+            kept_value old value world regs later bytes known
+              (starts_earlier (advances_then first.advances second.advances) whole) keeps
+              (λ _. spares.are_bytes)
+              λ from i source below. elim (spared _ refl) [
+                | inl (is_there, _) ↦
+                    let here : from ≡ target + 0 + offset =
+                      some-injective _ _ (sym source ∙ is_there) in
+                    untouched (from + i) λ k part earlier found.
+                      grind_qf only (is_apart k part earlier found, here, below)
+                | inr apart ↦
+                    unwritten spares depth _ λ may. grind_qf only (may, apart from source, below)
+              ] in
+          record {
+            needs = (same.readable readable, within, rw base (can.can_write _ refl),
+                rw (base, same.start) (spared _ refl));
+            may = λ _ may. grind_qf only (may, base, within);
+            gives = λ _ _ kept matches.
+                (λ k part i n below found inside byte.
+                    by_cases (eqb k done)
+                      (λ is_last.
+                        let index : k ≡ done = grind_qf only is_last in
+                        let own = some-injective _ _ (sym (rw index at found) ∙ listed) in
+                        let small : i < value.size = rw own at inside in
+                        rw (own, ← base)
+                          (matches.each i n small (same.bytes i small ∙ rw own at byte)))
+                      λ is_earlier.
+                        let earlier : k < done = grind_qf only (is_earlier, below) in
+                        unwritten kept again _
+                          (λ may. grind_qf only (may, base, is_apart k part earlier found, inside))
+                        ∙ written k part i n earlier found inside byte,
+                  λ it outside.
+                    unwritten kept again it
+                      (λ may. grind_qf only (may, base, outside done _ omega listed))
+                    ∙ untouched it λ k part earlier. outside k part omega);
+          })

@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A struct that asks nothing of its layout has its first field at its start.
+
+from Prim.Native.Nat use ◌+◌
+from RattleDenotation.Context use Action, Context, concrete
+from RattleDenotation.Expressions use Locals, offset_by, with_field
+from RattleLanguage.Layout use
+    arrange, arranged_shape, extent_of, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Rules use
+    Case, Plan, best_plan, capped, case_of, has_no_values, round_up, takes_no_room, with_no_tag
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape
+from RattleLanguage.Options use all, bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Repr, Ty, TypeDefinition, TypeId, default_repr
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, concrete_type, from_args, instance_of, instantiate,
+    variants_of
+from RattleLanguage.Value use Pointer
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleMirOptimizer.Proofs.Promote.Layouts use keeps_layouts, opened
+from RattleMirOptimizer.Propagate use IsPlainStruct, StartsWith
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_row : {A B : Type 0} (k : A → Option B) (first : A) (others : List A) (rows : List (List B))
+    → traverse (traverse k) [ first ∷ others ] ≡ some rows
+    → (own : B) × (rest : List B) × (rows ≡ [ own ∷ rest ])
+one_row {B} k first others rows found =
+    let (row, has_row, is) =
+      bind_found (traverse k (first ∷ others)) (λ (it : List B). some [ it ]) found in
+    let (own, _, more) =
+      bind_found (k first) (λ b. bind (traverse k others) λ rest. some (b ∷ rest)) has_row in
+    let (rest, _, same) = bind_found (traverse k others) (λ rest. some (own ∷ rest)) more in
+    (own, rest,
+      sym (some-injective {A = List (List B)} [ row ] rows is)
+      ∙ ap (λ (it : List B). [ it ]) (sym (some-injective {A = List B} (own ∷ rest) row same)))
+
+at_most_one : (is_absent : Bool) (case : Case) (plain other : Plan)
+    → cond (leb (length (cond is_absent [] [ case ])) 1) plain other ≡ plain
+at_most_one true _ _ _ = refl
+at_most_one false _ _ _ = refl
+
+has_no_tag :
+    (target : Target) (case : Case) → best_plan target [ case ] ≡ with_no_tag target [ case ]
+has_no_tag target case =
+    at_most_one (has_no_values case && all takes_no_room case.extents) case _ _
+
+abbrev first_in : Shape → Option Field
+first_in shape = bind (get_elem? shape.variants 0) λ fields. get_elem? fields 0
+
+abbrev StartsAtZero : Shape → Type 0
+StartsAtZero shape = (field : Field) × (first_in shape ≡ some field) × (field.offset ≡ 0)
+
+arranged_from_zero : (target : Target) (first : Layout) (rest : List Layout)
+    → StartsAtZero (arranged_shape target default_repr [ first ∷ rest ])
+arranged_from_zero target first rest =
+    let case = case_of default_repr 0 (map (capped none) (map extent_of (first ∷ rest))) in
+    (_, refl,
+      ap (λ (plan : Plan). round_up (plan.start case) first.align) (has_no_tag target case)
+      ∙ rw (native.Nat.zero-mod first.align, native.Nat.sub-zero first.align,
+          native.Nat.mod_self first.align))
+
+mod _ (declarations : Declarations) (id : TypeId) (arguments : GenericArgs)
+    (definition : TypeDefinition) (is_defined : declarations.types id ≡ some definition)
+    (is_struct : IsPlainStruct definition) where
+  abbrev whole : Concrete
+  whole = instance_of id arguments
+
+  one_variant : (types : List (List Concrete))
+      → variants_of declarations whole ≡ some types
+      → (own : Concrete) × (rest : List Concrete) × (types ≡ [ own ∷ rest ])
+  one_variant types found =
+      let (environment, _, rows) =
+        bind_found (instantiate declarations definition.generics (from_args arguments))
+          (λ environment.
+            traverse (traverse (concrete_type declarations.target environment)) definition.variants)
+          (rw is_defined at found) in
+      one_row (concrete_type declarations.target environment) is_struct.first is_struct.others types
+        (rw is_struct.has_field at rows)
+
+  keeps : keeps_layouts declarations whole ≡ true
+  keeps = rw (is_defined, is_struct.is_plain)
+
+  starts_at_zero : (own : Concrete) (rest : List Concrete) (shape : Shape)
+      → variants_of declarations whole ≡ some [ own ∷ rest ]
+      → shape_of declarations whole ≡ some shape
+      → StartsAtZero shape
+  starts_at_zero own rest shape has_types has_shape =
+      let field = layout_within declarations declarations.limits.max_type_depth in
+      let finish = λ (repr : Repr) (types : List (List Concrete)).
+        bind (traverse (traverse field) types) (arrange declarations repr types) in
+      let plainly : shape_of declarations whole ≡ finish default_repr [ own ∷ rest ] =
+        ap
+          (λ found.
+            bind found
+              λ (it : TypeDefinition). bind (variants_of declarations whole) (finish it.repr))
+          is_defined
+        ∙ ap (λ found. bind found (finish definition.repr)) has_types
+        ∙ ap (λ repr. finish repr [ own ∷ rest ]) is_struct.is_plain in
+      let (layouts, laid_out, arranged) =
+        bind_found (traverse (traverse field) [ own ∷ rest ])
+          (arrange declarations default_repr [ own ∷ rest ]) (sym plainly ∙ has_shape) in
+      let (first, others, are) = one_row field own rest layouts laid_out in
+      let is = (only_if_found _ _ (
+        ap (arrange declarations default_repr [ own ∷ rest ]) (sym are) ∙ arranged)).1 in
+      subst StartsAtZero is (arranged_from_zero declarations.target first others)
+
+at_field :
+    (context : Context) (locals : Locals) (next : Pointer → Concrete → Option Action)
+    (pointer : Pointer) (whole own : Concrete) (rest : List Concrete) (layout : Layout)
+    (shape : Shape) (field : Field)
+    → layout_of context.declarations whole ≡ some layout
+    → shape_of context.declarations whole ≡ some shape
+    → first_in shape ≡ some field
+    → variants_of context.declarations whole ≡ some [ own ∷ rest ]
+    → with_field context locals 0 0 next pointer whole ≡ next (offset_by pointer field.offset) own
+at_field _ _ _ _ _ _ _ _ _ _ has_layout has_shape has_field has_types =
+    rw (has_layout, has_shape, has_field, has_types)
+
+pub at_first_field :
+    (context : Context) (locals : Locals) (next : Pointer → Concrete → Option Action)
+    {outer inner : Ty}
+    → StartsWith context outer inner
+    → (pointer : Pointer)
+    → bind (concrete context inner) (next pointer)
+      ≡ bind (concrete context outer) (with_field context locals 0 0 next pointer)
+at_first_field context locals next {inner = inner} it pointer =
+    let declarations = context.declarations in
+    let whole = instance_of it.id it.arguments in
+    let (layout, has_layout) =
+      some_found (layout_of declarations whole) (rw it.is_named at it.has_layout) in
+    let parts =
+      opened declarations it.id it.arguments layout
+        (keeps declarations it.id it.arguments it.definition it.is_defined it.is_struct)
+        has_layout in
+    let (own, rest, are) =
+      one_variant declarations it.id it.arguments it.definition it.is_defined it.is_struct
+        parts.types parts.has_types in
+    let has_types = parts.has_types ∙ ap some are in
+    let (field, has_field, is_first) =
+      starts_at_zero declarations it.id it.arguments it.definition it.is_defined it.is_struct own
+        rest parts.shape has_types parts.has_shape in
+    let same : pointer ≡ offset_by pointer field.offset =
+      ap (λ address. record pointer { address = address })
+        {x = pointer.address} {y = pointer.address + field.offset} (omega only is_first) in
+    let has_type : concrete context inner ≡ some own = it.has_type own (
+      ap
+        (λ (found : Option (List (List Concrete))).
+          bind found λ variants. bind (get_elem? variants 0) λ fields. get_elem? fields 0)
+        has_types) in
+    ap (λ found. bind found (next pointer)) has_type
+    ∙ ap (λ start. next start own) same
+    ∙ sym (
+        at_field context locals next pointer whole own rest layout parts.shape field has_layout
+          parts.has_shape has_field has_types)
+    ∙ ap (λ found. bind found (with_field context locals 0 0 next pointer)) (sym it.is_named)

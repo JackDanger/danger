@@ -1,0 +1,286 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From an entry to what the decoder does with it.
+from Rattle.common.specs.Codes use lengths_of
+from Rattle.common.specs.Lemmas.Reading use peek
+from Rattle.common.specs.Lemmas.Stream use
+    beyond, copying, from_distance, from_length, no_distance, within
+from Rattle.common.specs.Reading use Reads, position
+from Rattle.common.types use bits-Bits as Bits
+from Rattle.format.specs.Bytes use little_endian
+from Rattle.format.specs.Deflate use copy_back
+from Rattle.format.specs.Tables use
+    distance_base, distance_bases, distance_extra, distance_extras, length_base, length_bases,
+    length_extra, length_extras
+from Rattle.inflate.crate.proofs.Lemmas.Entries use number_is
+from Rattle.inflate.specs.Entries use
+    Entry, Filled, Number, Numbered, Whole, from, literals, number, stepped
+from Rattle.inflate.specs.Symbols use Looked, Moved, Splits, Went
+from Rattle.inflate.types use
+    symbols-Place as Place, table-Step as Step, table-Table as Table, tables-Tables as Tables
+from Rattle.lemmas.specs.Base use
+    List, and_le_l, ap, append-nil, cases_eq, get_elem?, get_or, inl, inr, le-leb, leb, length,
+    lt-leb, mod-lt, ne_eqb, none, pow_pos, read_at, refl, some, split, sym, take, ℕ, ◌%◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.lemmas.specs.Chained.Bits use pick
+from Rattle.lemmas.specs.Chained.Deflate use Decoded
+from Rattle.lemmas.specs.HuffmanLaws use Code
+from Rattle.lemmas.specs.Look use At, At-mod, At-short
+from Rattle.lemmas.specs.Num use num
+from Rattle.lemmas.specs.TableLaws use distance_bounds, length_bounds
+
+mod _ {s : List ℕ} {b : Bits} {n : ℕ} (r : Reads s b n) where
+  mod _ {ls : List ℕ} (c : Code ls) (long : 15 ≤ n) (v l : ℕ) where
+    pub seen : At ls v l b.word → At ls v l (num s (position b))
+    seen a = At-mod ls v l _ _ a (sym (peek r l (omega (At-short ls v l _ c a))))
+
+    pub unseen : At ls v l (num s (position b)) → At ls v l b.word
+    unseen a = At-mod ls v l _ _ a (peek r l (omega (At-short ls v l _ c a)))
+
+mod _ {P : ℕ → Step → ℕ → Type 0} {t : Table} {s : List ℕ} {p : Place} (f : Filled P t)
+    (l : Looked t s p) where
+  pub entry_here : P (num s (position p.bits)) (get_or t.steps p.at (literals 0 0)) p.total
+  entry_here = rw (l.total, l.at) (f.sound _)
+
+  pub entry_at :
+      (step : Step) → get_elem? t.steps p.at ≡ some step → P (num s (position p.bits)) step p.total
+  entry_at step e = rw (← (read_at t.steps p.at step (literals 0 0) e).1) entry_here
+
+pub as_number : (bases extras ls : List ℕ) (first x : ℕ) (step : Step) (total : ℕ)
+    → Numbered bases extras ls first x step total
+    → total ≢ 128
+    → 128 < total × Number bases extras ls first x step (total - 128)
+as_number bases extras ls first x step total (inl e) h = absurd (h e)
+as_number bases extras ls first x step total (inr it) h = it
+
+mod _ {ls ds : List ℕ} {x : ℕ} {step : Step} {total : ℕ} where
+  pub as_whole : Entry ls ds x step total → total < 128 → Whole ls ds x step total
+  as_whole (inl (inl e)) h = absurd omega
+  as_whole (inl (inr it)) h = absurd omega
+  as_whole (inr it) h = it
+
+  pub as_length :
+      Entry ls ds x step total
+      → 128 < total
+      → Number length_bases length_extras ls 257 x step (total - 128)
+  as_length (inl (inl e)) h = absurd omega
+  as_length (inl (inr it)) h = it.1
+  as_length (inr it) h = absurd (omega it.bits)
+
+  pub whole_bounds :
+      Whole ls ds x step total
+      → step.before < 64
+        × step.count ≤ 2
+        × step.run ≤ 32
+        × step.run ≤ step.base
+        × 1 ≤ step.count + step.run
+  whole_bounds w = grind_qf (w.shape, w.bits)
+
+  -- the idle copy of a step of literals
+  pub near_enough :
+      Whole ls ds x step total → (y : ℕ) → y < 2 ^ 64 → step.run ≡ 0 → number step y ≤ 129
+  near_enough w y h z = elim w.shape [
+    | inl it ↦ rw it.0 (omega (and_le_l (y / 2 ^ 63) step.low))
+    | inr it ↦ absurd omega
+  ]
+
+mod _ {ls : List ℕ} (c : Code ls) {x : ℕ} {step : Step} {total : ℕ} where
+  pub length_bits :
+      Number length_bases length_extras ls 257 x step total
+      → step.before < 64 × 1 ≤ total × total ≤ 20
+  unfolding length_base length_extra
+  length_bits it = omega (it.counts.all, it.at.some, At-short ls _ _ x c it.at,
+      (length_bounds step.count (omega it.known)).2)
+
+  pub distance_bits :
+      Number distance_bases distance_extras ls 0 x step total → step.before < 64 × total ≤ 28
+  unfolding distance_base distance_extra
+  distance_bits it =
+      omega
+        (it.counts.all, At-short ls _ _ x c it.at, (distance_bounds step.count (omega it.known)).2)
+
+mod _ (ls ds s out : List ℕ) where
+  -- The format gives d, and what is left of a symbol is a step that takes `total` bits from b.
+  pub record Last (d : Decoded) (b : Bits) (run : ℕ) (step : Step) (total : ℕ) : Type 0 where
+    pub bounds :
+        step.before < 64
+        × run ≤ 258
+        × (run ≡ 0 → step.count ≤ 2)
+        × (run ≢ 0 → 1 ≤ number step b.word)
+    pub cut : length s * 8 < position b + total → d ≡ none
+    pub far : run ≢ 0 → length out < number step b.word → d ≡ none
+    pub literal :
+        position b + total ≤ length s * 8
+        → run ≡ 0
+        → d ≡ from ls ds s (position b + total) (out ++ take step.count (little_endian 2 step.low))
+    pub near :
+        position b + total ≤ length s * 8
+        → run ≢ 0
+        → number step b.word ≤ length out
+        → d ≡ from ls ds s (position b + total) (copy_back run (number step b.word) out)
+
+  mod _ {b : Bits} {n : ℕ} {step : Step} {total : ℕ} (r : Reads s b n) where
+    mod _ (w : Whole ls ds (num s (position b)) step total) (long : 25 ≤ n) where
+      copies :
+          step.run ≢ 0 → (number step (num s (position b)) ≡ number step b.word) × (step.count ≡ 0)
+      copies h = elim w.shape [
+        | inl it ↦ absurd (h (ap (λ t. t.run) it.0))
+        | inr it ↦
+            let e = total - step.before in
+            (number_is step e _ _ it.5 refl
+                ∙ sym (number_is step e _ _ it.5 (peek r _ (omega w.bits))),
+              it.0)
+      ]
+
+      pub last_whole : Last (from ls ds s (position b) out) b step.run step total
+      unfolding pick copy_back
+      last_whole =
+          let goes = w.goes s (position b) out refl in
+          record {
+            bounds = omega (whole_bounds w);
+            cut = λ h. goes ∙ beyond _ _ _ h;
+            far = λ h g.
+                goes
+                ∙ split (position b + total) (length s * 8)
+                    (λ i.
+                      within _ _ _ i ∙ rw ((copies h).0, ne_eqb step.run 0 h, lt-leb _ _ g) refl)
+                    (beyond _ _ _);
+            literal = λ i z. goes ∙ within _ _ _ i ∙ rw z refl;
+            near = λ i h g.
+                goes
+                ∙ within _ _ _ i
+                ∙ rw ((copies h).0, (copies h).1, ne_eqb step.run 0 h, le-leb _ _ g, append-nil)
+                    refl;
+          }
+
+      pub whole_goes :
+          position b + total ≤ length s * 8
+          → number step b.word ≤ length out
+          → from ls ds s (position b) out
+            ≡ from ls ds s (position b + total) (stepped step (number step b.word) out)
+      unfolding copy_back
+      whole_goes i g = elim (cases_eq step.run 0) [
+        | inl z ↦ last_whole.literal i z ∙ rw z refl
+        | inr h ↦ last_whole.near i h g ∙ rw ((copies h).1, append-nil) refl
+      ]
+
+    mod _ (c : Code ls) (long : 20 ≤ n)
+        (it : Number length_bases length_extras ls 257 (num s (position b)) step total) where
+      run_is :
+          number step b.word
+          ≡ length_base step.count
+            + num s (position b) / 2 ^ step.before % 2 ^ length_extra step.count
+      unfolding length_base length_extra
+      run_is =
+          number_is step _ _ _ it.counts.mask (peek r _ (omega (it.counts.all, length_bits c it)))
+          ∙ rw it.counts.base refl
+
+      pub run_some : number step b.word ≢ 0
+      unfolding length_bases
+      run_some = omega (run_is, length_bounds step.count (omega it.known))
+
+      pub length_goes :
+          from ls ds s (position b) out
+          ≡ pick
+              (leb (position b + total) (length s * 8))
+              (copying ls ds s out (number step b.word) (position b + total))
+              none
+      unfolding length_base length_extra
+      length_goes =
+          rw (run_is, it.counts.all)
+            (from_length ls ds s out (position b) c step.count step.before it.at (omega it.known))
+
+      mod _ (e : Code ds) (b' : Bits) (moved : position b' ≡ position b + total) {m : ℕ}
+          (r' : Reads s b' m) where
+        copying_next :
+            from ls ds s (position b) out ≡ copying ls ds s out (number step b.word) (position b')
+        copying_next = length_goes ∙ within _ _ _ (omega (r'.inside, r'.counted)) ∙ rw moved refl
+
+        pub no_match :
+            ((v l : ℕ) → At ds v l (num s (position b')) → length distance_bases ≤ v)
+            → from ls ds s (position b) out ≡ none
+        unfolding distance_bases
+        no_match high = copying_next ∙ no_distance ls ds s out (position b') e _ high
+
+        pub last_match : {back : Step} {more : ℕ}
+            → 28 ≤ m
+            → Number distance_bases distance_extras ds 0 (num s (position b')) back more
+            → Last (from ls ds s (position b) out) b' (number step b.word) back more
+        unfolding distance_base distance_extra length_bases
+        last_match {back} {more} wide far =
+            let known : back.count ≤ 29 = omega far.known in
+            let first : 0 + back.count ≡ back.count = omega in
+            let is =
+              number_is back _ _ _ far.counts.mask
+                (peek r' _ (omega (far.counts.all, distance_bits e far))) in
+            let goes =
+              copying_next
+              ∙ rw (← far.counts.all, ← far.counts.base, ← is) at
+                  (from_distance ls ds s out (position b') e (number step b.word) back.count
+                    back.before (rw first at far.at) known) in
+            let lengths = length_bounds step.count (omega it.known) in
+            let extra =
+              mod-lt (num s (position b) / 2 ^ step.before) (pow_pos (length_extra step.count)) in
+            record {
+              bounds =
+                  omega (run_is, distance_bits e far, far.counts.base,
+                    distance_bounds back.count known);
+              cut = λ h. goes ∙ beyond _ _ _ h;
+              far = λ h g.
+                  goes
+                  ∙ split (position b' + more) (length s * 8) (λ i. within _ _ _ i ∙ beyond _ _ _ g)
+                      (beyond _ _ _);
+              literal = λ i z. absurd (run_some z);
+              near = λ i h g. goes ∙ within _ _ _ i ∙ within _ _ _ g;
+            }
+
+mod _ {main back : Table} {s : List ℕ} {p q : Place} (it : Splits main back s p q) where
+  pub split_bits : p.total - 128 ≤ 20 × 128 < q.total × q.total - 128 ≤ 28
+  split_bits =
+      let second = as_number _ _ _ _ _ _ _ (entry_here it.distances it.second.1) it.second.2 in
+      ((length_bits it.entries.canonical.code
+          (as_length (entry_here it.entries it.first.1) it.first.2)).2,
+        second.0, (distance_bits it.distances.canonical.code second.1).1)
+
+  mod _ {step : Step} (read : get_elem? main.steps p.at ≡ some step) where
+    pub split_length :
+        Number length_bases length_extras
+          (lengths_of main.code)
+          257
+          (num s (position p.bits))
+          step
+          (p.total - 128)
+    split_length = as_length (entry_at it.entries it.first.1 step read) it.first.2
+
+    pub last_split : (out : List ℕ) {far : Step}
+        → get_elem? back.steps q.at ≡ some far
+        → let ls = lengths_of main.code in
+          let ds = lengths_of back.code in
+          Last ls ds s out
+            (from ls ds s (position p.bits) out)
+            q.bits
+            (number step p.bits.word)
+            far
+            (q.total - 128)
+          × number step p.bits.word ≢ 0
+    last_split out {far} e =
+        let c = it.entries.canonical.code in
+        (last_match _ _ s out it.first.0 c omega split_length it.distances.canonical.code q.bits
+            it.apart it.second.0 omega
+            (as_number _ _ _ _ _ _ _ (entry_at it.distances it.second.1 far e) it.second.2).1,
+          run_some _ (lengths_of back.code) s out it.first.0 c omega split_length)
+
+mod _ (t : Tables) (s : List ℕ) (b : Bits) (out : List ℕ) where
+  -- the fast loop's state
+  abbrev pub Running : (n : ℕ) (window : List ℕ) → Place → Type 0
+  Running n window p =
+      Went t s 0 n b out window (some (p.bits, p.end)) × Looked t.main s p × 128 < p.end
+
+  pub running_on : {n m taken put : ℕ} {w w' : List ℕ} {p q : Place}
+      → Running n w p
+      → Moved t.main (lengths_of t.back.code) s p w taken put m w' q
+      → p.end + put ≤ length w'
+      → Running m w' q
+  running_on r v room =
+      ((v.reads, omega (r.0.1, v.bits), omega v.end, r.0.3 ∙ v.same), v.looked, omega (r.2, v.end))

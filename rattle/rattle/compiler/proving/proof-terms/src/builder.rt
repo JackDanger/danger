@@ -1,0 +1,708 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One walk over a body and its derivation.
+
+mod declarations;
+pub(crate) mod merging;
+mod state;
+
+use crate::callees::bounds::OwnNeeds;
+use crate::callees::bounds::reused::Reused;
+use crate::callees::bounds::unpromised::{Stop, Unpromised};
+use crate::callees::ghosts::Choice;
+use crate::callees::relaxed::CallLifetimes;
+use crate::certificate::bundles::Bundled;
+use crate::certificate::entry::Original;
+use crate::certificate::known::{AskedGoal, Entry, Parts, Record};
+use crate::certificate::paths::Path;
+use crate::certificate::tables::Tables;
+use crate::certificate::unused::{Definitions, Ties};
+use crate::flow::control::Target;
+use crate::flow::loops::unnamed::unnamed_variables;
+use crate::flow::openings::Openings;
+use crate::futures::awaits::Promise;
+use crate::futures::{Future, Polling};
+use crate::handles::steps::{Derivation, Rule, Step};
+use crate::handles::{Function, Home, Place, Point, Variable};
+use crate::inferred::Reading;
+use crate::items::{Callable, Mentioned, UNSTATED};
+use crate::ownership::elements::Element;
+use crate::ownership::indices::Indices;
+use crate::ownership::places::stored_temporaries;
+use crate::ownership::releases::Named;
+use crate::ownership::values::Value;
+use crate::resources::hands::Hands;
+use crate::resources::io::IoTables;
+use crate::resources::locks::{Debts, LockTables};
+use crate::resources::starred::StarredCalls;
+use crate::terms::cited::Cited;
+use crate::terms::expr::{Binder, Braces, Expr, Exprs, Hole, Node, plus};
+use crate::terms::instances::Type;
+use crate::terms::naming::own_scope;
+use crate::terms::recalled::Recalled;
+use crate::terms::refusals::Flaw;
+use crate::terms::scopes::Scopes;
+use crate::{Definition, Modules, Proof, Role, SharedGoal, Unsupported, Written};
+use base::ItemId;
+use derivation::Source;
+use merging::Merged;
+pub(crate) use state::{Binding, Holes, Measure, RuledOut, SinceCut, State};
+use statements::Terms;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::sync::Arc;
+use types::{FunctionRef, Head};
+
+#[derive(Drop)]
+struct Declaration<'a> {
+    name: String,
+    role: Role,
+    ty: Expr<'a>,
+    body: Expr<'a>,
+    /// Whether only the generated proof looks inside it.
+    is_unread: bool,
+    /// Whether it serves only the definitions that cite it.
+    is_helper: bool,
+}
+
+/// How far the walk over the body has got.
+#[derive(Drop)]
+pub(crate) struct Walk<'a> {
+    pub(crate) is_reachable: bool,
+    pub(crate) point: Point<'a>,
+    pub(crate) targets: Vec<Target<'a>>,
+    /// The ways that have left a block which is still open, each with its label.
+    pub(crate) exits: Vec<(u32, State<'a>)>,
+    /// Besides the parameters.
+    pub(crate) in_scope: Vec<Variable<'a>>,
+    /// The same, with each scope's reversed. Leaving early frees them from the last.
+    pub(crate) to_vacate: Vec<Variable<'a>>,
+    /// The `&pin mut` variables whose struct's fields the function reaches.
+    pub(crate) projecting: Vec<Place<'a>>,
+    /// The locals that have been kept past their scopes, on any path.
+    pub(crate) past_scope: Vec<Variable<'a>>,
+    pub(crate) stored_in: Vec<(Variable<'a>, Variable<'a>)>,
+    /// The `NAME-value` of each constant that has been used, and that constant.
+    pub(crate) constant_values: Vec<(Expr<'a>, ItemId)>,
+    /// What goals call the variables that `for` loops keep.
+    pub(crate) unnamed: Vec<(Variable<'a>, String)>,
+    pub(crate) elements: Vec<Element<'a>>,
+    pub(crate) step_count: usize,
+    /// The keys that have been left to the caller, on any path.
+    pub(crate) left_to_caller: Vec<Expr<'a>>,
+}
+
+/// What the author is asked to give and prove, and what each goal knows.
+#[derive(Drop)]
+pub(crate) struct Asked<'a> {
+    pub(crate) parts: Parts<'a>,
+    pub(crate) records: Vec<Arc<Record<'a>>>,
+    pub(crate) givens: Vec<(Binder<'a>, Expr<'a>)>,
+    /// Their record, once a pick takes them.
+    pub(crate) plain_parameters: Option<Expr<'a>>,
+    /// What the loops' invariants and measures see. Each record follows its name.
+    pub(crate) given_records: Vec<(Expr<'a>, Expr<'a>)>,
+    pub(crate) choices: Vec<Choice<'a>>,
+    pub(crate) goals: Vec<AskedGoal<'a>>,
+    /// The lines to print under the goal that is now being asked.
+    pub(crate) advice: String,
+    /// In a closure whose contract is read off its body.
+    pub(crate) reading: Option<Box<Reading<'a>>>,
+    pub(crate) shared: Vec<SharedGoal>,
+}
+
+/// What is kept between the steps of one call.
+#[derive(Drop)]
+pub(crate) struct Calling<'a> {
+    /// An owning borrow, which is one step with the call that comes next.
+    pub(crate) passed_in_place: Option<(Variable<'a>, Place<'a>)>,
+    pub(crate) described: CallLifetimes<'a>,
+    pub(crate) call_ghosts: crate::callees::ghosts::Pick<'a>,
+    pub(crate) members_paths: Vec<(Binder<'a>, Expr<'a>)>,
+    pub(crate) picking: Vec<crate::callees::generic::Picking<'a>>,
+    /// Kept from the last search, until `own_scope` is replaced.
+    pub(crate) own_needs: Option<OwnNeeds<'a>>,
+    /// The same, of how many lifetimes each of them is for all of.
+    pub(crate) own_taken: Option<Vec<u32>>,
+    /// The same, of the witnesses that its default guarantees mention.
+    pub(crate) own_witnesses: Option<Vec<Type<'a>>>,
+    /// Whether a proof is now being made of its `bounds-panic`, or from its `bounds-end`.
+    pub(crate) is_at_named_bounds: bool,
+    /// The stages that the author has to show alive, if this call can ask for that.
+    pub(crate) assumed: Option<Vec<Expr<'a>>>,
+    /// The types of the values that this call passes, if its proof may be shared.
+    pub(crate) passed_types: Vec<Expr<'a>>,
+    /// The types that a derived `drops_nothing` has asked so far.
+    pub(crate) asked_types: Vec<Type<'a>>,
+    /// That of the last walk from a callee.
+    pub(crate) stop: Option<Stop<'a>>,
+    pub(crate) unpromised: Vec<Unpromised>,
+}
+
+/// What a function holds besides its variables.
+#[derive(Drop)]
+pub(crate) struct Resources<'a> {
+    pub(crate) hands: Hands<'a>,
+    pub(crate) starred_calls: StarredCalls<'a>,
+    pub(crate) io_tables: IoTables<'a>,
+    pub(crate) lock_tables: LockTables<'a>,
+}
+
+/// No closure captures it: the proof of a call that passes one comes near antt's step limit.
+#[derive(Drop)]
+pub(crate) struct Builder<'a> {
+    pub(crate) exprs: &'a Exprs,
+    pub(crate) name: &'a str,
+    pub(crate) source: Source<'a>,
+    pub(crate) function: Function<'a>,
+    pub(crate) derivation: &'a Derivation<'a>,
+    pub(crate) written: Option<Written<'a>>,
+    pub(crate) modules: &'a Modules,
+    pub(crate) plan: &'a goals::Plan<'a>,
+    pub(crate) mentioned: Mentioned<'a>,
+    pub(crate) own: Callable<'a>,
+    /// The plan of that function.
+    pub(crate) planned: &'a goals::Planned,
+    /// That function's, with the choices so far.
+    pub(crate) own_scope: Terms<'a>,
+    /// For each lifetime parameter.
+    pub(crate) is_early: Vec<bool>,
+    /// Its other slots that have a lifetime which lasts the call.
+    pub(crate) hidden_slots: Vec<usize>,
+    /// Whether the lifetime that its bounds hold for has a key, which follows theirs.
+    pub(crate) has_bounds_key: bool,
+    /// Whether a lifetime that the header has just once stays in the call.
+    pub(crate) shortens_lone: bool,
+    /// Its parameters arrive with the lifetimes that they declare.
+    pub(crate) has_shortened: bool,
+    /// In an accessor, its thread local. See `accessors.rt`.
+    pub(crate) destroyed: Option<&'a types::FullName>,
+    /// Only an `async fn` has it, and then `own` is each of its four functions in turn.
+    pub(crate) future: Option<Future<'a>>,
+    pub(crate) polling: Polling<'a>,
+    pub(crate) promises: Vec<Promise<'a>>,
+
+    pub(crate) state: State<'a>,
+    pub(crate) walk: Walk<'a>,
+    pub(crate) asked: Asked<'a>,
+    pub(crate) calling: Calling<'a>,
+    pub(crate) resources: Resources<'a>,
+    pub(crate) openings: Openings<'a>,
+
+    /// How many function types are around the part of a type that is being made.
+    pub(crate) function_depth: u32,
+    pub(crate) tables: Tables<'a>,
+    /// By label.
+    pub(crate) cuts: Vec<Hole>,
+    /// A region that has the first lifetime parameter leaves out the second.
+    pub(crate) implied_keys: Vec<(Expr<'a>, Expr<'a>)>,
+    /// The first thing that `statements` couldn't write, or that the walk had lost.
+    pub(crate) refusal: Cell<Option<Unsupported>>,
+    /// See [`Proof::doubt`].
+    pub(crate) doubt: Option<&'static str>,
+    pub(crate) cited: Cited<'a>,
+    /// In `own_scope`.
+    pub(crate) recalled: Recalled<'a>,
+    pub(crate) scopes: Scopes<'a>,
+    pub(crate) reused: Reused<'a>,
+    /// The certificate's `answers`, if it is the logic's `Certificate` and takes no more arguments.
+    pub(crate) plain_answers: Option<Expr<'a>>,
+    pub(crate) merged: Merged<'a>,
+    /// Whether a goal may have a name with a term's number in it. Then the walk makes no term for the sake of
+    /// speed.
+    pub(crate) keeps_numbers: bool,
+    pub(crate) ties: Ties<'a>,
+    pub(crate) named_ends: Vec<Named<'a>>,
+    declarations: Vec<Declaration<'a>>,
+    shared: Vec<Definition>,
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn new(
+        exprs: &'a Exprs,
+        plan: &'a goals::Plan<'a>,
+        planned: &'a goals::Planned,
+        declared: FunctionRef<'a>,
+        source: Source<'a>,
+        function: Function<'a>,
+        derivation: &'a Derivation<'a>,
+        written: Option<Written<'a>>,
+        modules: &'a Modules,
+    ) -> Result<Self, Unsupported> {
+        let start = function.first_point();
+        let unknown = Unsupported::flaw_at(start, Flaw::NoItem);
+        let mentioned = Mentioned::new(plan, source).ok_or(unknown)?;
+        let own = mentioned
+            .callable(declared)
+            .ok_or(Unsupported::at(start, UNSTATED))?
+            .at_own_levels(function.levels());
+        let state = State {
+            rest: Holes::new(exprs),
+            since_cut: SinceCut {
+                ties: 0,
+                record: None,
+                bundled: Arc::new(Bundled::none()),
+                bound: Vec::new(),
+                step_count: 0,
+                change_count: 0,
+                ruled_out: None,
+            },
+            record: None,
+            new_entries: Vec::new(),
+            path: Path::new(),
+            arguments: Entry {
+                number: 0,
+                binder: exprs.common("args"),
+            },
+            this_call: Original::own_call(exprs),
+            this_poll: None,
+            parameters: Vec::new(),
+            variables: Vec::new(),
+            alive: Vec::new(),
+            maybe_moved: Vec::new(),
+            partly_spent: Vec::new(),
+            loans: Vec::new(),
+            pinned: Vec::new(),
+            broken: Vec::new(),
+            guards: Vec::new(),
+            before_jump: exprs.hole(),
+            flags: Vec::new(),
+            variants: Vec::new(),
+            tags: Vec::new(),
+            refuted: Vec::new(),
+            matched: Vec::new(),
+            carried: Vec::new(),
+            indices: Arc::new(Indices::of(function)),
+            checked: Vec::new(),
+            leftovers: Vec::new(),
+            retested: Vec::new(),
+            unused: Vec::new(),
+            measures: Vec::new(),
+            machine: None,
+            io: None,
+            passed: Vec::new(),
+            debts: Debts::none(exprs),
+            rest_model: None,
+        };
+        Ok(Builder {
+            exprs,
+            plan,
+            future: None,
+            polling: Polling::new(),
+            promises: Vec::new(),
+            is_early: statements::early_lifetimes(own.seen.item()),
+            hidden_slots: Vec::new(),
+            has_bounds_key: false,
+            shortens_lone: false,
+            has_shortened: false,
+            destroyed: None,
+            mentioned,
+            own,
+            planned,
+            own_scope: own_scope(plan, planned, own, start)?,
+            name: planned.name(),
+            source,
+            function,
+            derivation,
+            written,
+            modules,
+            state,
+            function_depth: 0,
+            tables: Tables::new(),
+            openings: Openings::new(),
+            cuts: Vec::new(),
+            implied_keys: Vec::new(),
+            refusal: Cell::new(None),
+            doubt: None,
+            cited: Cited::new(),
+            recalled: Recalled::new(),
+            scopes: Scopes::new(),
+            reused: Reused::new(),
+            plain_answers: None,
+            merged: Merged::new(),
+            keeps_numbers: false,
+            ties: Ties::new(),
+            named_ends: Vec::new(),
+            declarations: Vec::new(),
+            shared: Vec::new(),
+            walk: Walk {
+                is_reachable: true,
+                point: start,
+                targets: Vec::new(),
+                exits: Vec::new(),
+                in_scope: Vec::new(),
+                to_vacate: Vec::new(),
+                projecting: Vec::new(),
+                constant_values: Vec::new(),
+                past_scope: Vec::new(),
+                stored_in: stored_temporaries(function),
+                unnamed: unnamed_variables(function),
+                elements: Vec::new(),
+                step_count: 0,
+                left_to_caller: Vec::new(),
+            },
+            asked: Asked {
+                parts: Parts::new(),
+                records: Vec::new(),
+                givens: Vec::new(),
+                given_records: Vec::new(),
+                plain_parameters: None,
+                choices: Vec::new(),
+                goals: Vec::new(),
+                advice: String::new(),
+                reading: None,
+                shared: Vec::new(),
+            },
+            calling: Calling {
+                passed_in_place: None,
+                described: CallLifetimes::new(&[]),
+                call_ghosts: crate::callees::ghosts::Pick::fixed(exprs.unit()),
+                members_paths: Vec::new(),
+                picking: Vec::new(),
+                own_needs: None,
+                own_taken: None,
+                own_witnesses: None,
+                is_at_named_bounds: false,
+                assumed: None,
+                passed_types: Vec::new(),
+                asked_types: Vec::new(),
+                stop: None,
+                unpromised: Vec::new(),
+            },
+            resources: Resources {
+                hands: Hands::new(derivation),
+                starred_calls: StarredCalls::default(),
+                io_tables: IoTables::new(exprs.hole()),
+                lock_tables: LockTables::new(exprs.hole()),
+            },
+        })
+    }
+
+    pub(crate) fn prove(&mut self) -> Result<Proof, Unsupported> {
+        self.check_has_facts()?;
+        self.walk_body()?;
+        self.check_has_facts()?;
+        self.finish()
+    }
+
+    fn walk_body(&mut self) -> Result<(), Unsupported> {
+        let table = self.function.table();
+        if table
+            .all()
+            .iter()
+            .any(|ty| table.head(*ty) == Head::MaybeUninit)
+        {
+            return self.unsupported("a function that uses a `MaybeUninit`");
+        }
+
+        let proved = match self.function.coroutine() {
+            Some(it) => self.prove_future(it),
+            None if self.own.shared_default().is_some() => self.prove_inherited(),
+            None => self.prove_function(),
+        };
+        self.check_stated()?;
+        proved
+    }
+
+    fn finish(&mut self) -> Result<Proof, Unsupported> {
+        let (inferred, mut definitions) = (self.finish_reading()?, Vec::new());
+        if let Some(outline) = self.outline_definition()? {
+            definitions.push(outline);
+        }
+        self.declare_reused_bounds();
+        self.declare_own_constraints();
+        self.drop_unused();
+        self.merge_certificate();
+        let (mut findings, mut citing) = (self.no_findings(), Vec::new());
+        for it in &self.declarations {
+            let ty = self.export(it.ty)?;
+            let body = if it.is_unread {
+                let body = self.export_body(it.body, true, Some(&mut findings))?;
+                if findings.take_cited() {
+                    citing.push((definitions.len(), it.body));
+                }
+                body
+            } else if matches!(it.role, Role::Lemma | Role::Abbreviation) {
+                self.export_body(it.body, false, None)?
+            } else {
+                self.export(it.body)?
+            };
+            definitions.push(Definition {
+                name: it.name.clone(),
+                role: it.role,
+                ty,
+                body,
+            });
+        }
+
+        self.add_findings(&mut findings, &citing, &mut definitions)?;
+
+        let mut parameters = Vec::new();
+        if self.is_generic() {
+            parameters.push("generics");
+        }
+        if self.has_ghosts() {
+            parameters.push("ghosts");
+        }
+
+        let each_goal = self.each_goal()?;
+        let proof = Proof {
+            definitions,
+            shared: std::mem::take(&mut self.shared),
+            has_goals: !each_goal.is_empty(),
+            goals: self.goals_text(&each_goal),
+            given_text: self.given_text(),
+            ungiven: self.ungiven(),
+            gives_claims: self.gives_claims(),
+            each_goal,
+            shared_goals: std::mem::take(&mut self.asked.shared),
+            unpromised: std::mem::take(&mut self.calling.unpromised),
+            parameters,
+            answered_in: Vec::new(),
+            hands: self.hand_names(),
+            hypotheses: self.resources.hands.hypotheses.clone(),
+            inferred,
+            doubt: self.doubt,
+        };
+        self.check_stated()?;
+        Ok(proof)
+    }
+
+    /// The type may take a level, which antt finds only in a body.
+    pub(crate) fn check_given(&mut self, name: &str, ty: Expr<'a>, stated: Expr<'a>) {
+        let x = self.exprs;
+        let fits = x.call("has_type", &[ty, stated]);
+        self.declare_plain(name, Role::Check, x.library("NoFields"), fits);
+    }
+
+    fn drop_unused(&mut self) {
+        if self.ties.keeps_all {
+            return;
+        }
+        let (mut shown, mut unread, mut helpers) = (self.types_read(), Vec::new(), Vec::new());
+        for it in &self.declarations {
+            if it.is_helper {
+                let global = self.exprs.global(&self.modules.needs, &it.name);
+                helpers.push([global, it.ty, it.body]);
+            } else if it.is_unread {
+                unread.extend([it.ty, it.body]);
+            } else {
+                shown.extend([it.ty, it.body]);
+            }
+        }
+        for it in &self.asked.goals {
+            shown.push(it.claim);
+            shown.extend(it.by_default);
+        }
+        for (_, value) in self.chosen() {
+            shown.push(value);
+        }
+
+        let written = Definitions {
+            shown,
+            unread,
+            helpers,
+        };
+        let mut are_cited = self.leave_out_unused(written).into_iter();
+        let mut checked = HashSet::new();
+        for it in std::mem::take(&mut self.declarations) {
+            let is_unused = it.is_helper && are_cited.next() == Some(false);
+            // Its type is the check, and its body is `refl`.
+            let is_again = it.role == Role::GenericInvariant && !checked.insert(it.ty.number());
+            if !is_unused && !is_again {
+                self.declarations.push(it);
+            }
+        }
+    }
+
+    fn ungiven(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.has_given() {
+            for (field, _) in &self.asked.givens {
+                names.push(self.exprs.text(field.name));
+            }
+        }
+        names
+    }
+
+    /// Those are at any one level, which the author's text decides.
+    fn gives_claims(&self) -> bool {
+        let x = self.exprs;
+        self.asked.givens.iter().any(
+            |it| matches!(x.node(it.1), Node::Pi(_, _, claim) if x.node(claim) == Node::OwnUniverse),
+        )
+    }
+
+    pub(crate) fn declare_goals(&mut self) {
+        let (x, has_claims) = (self.exprs, self.gives_claims());
+        let given = self.declare_plain(
+            "given",
+            Role::Given,
+            x.add(if has_claims {
+                Node::UniverseAboveBothLevels
+            } else {
+                Node::UniverseAboveLevel(1)
+            }),
+            x.record(Braces::Declared, &self.asked.givens),
+        );
+        if !self.asked.givens.is_empty() && !self.has_trivial_invariants() {
+            let (modules, name) = (self.modules, self.name);
+            let stated = self.at_generics(x.global(&modules.invariants, name));
+            self.check_given("given-check", given, stated);
+        }
+        let goals: Vec<(Binder<'a>, Expr<'a>)> = self
+            .asked
+            .goals
+            .iter()
+            .map(|it| (it.binder, it.claim))
+            .collect();
+        self.declare_plain(
+            "needs",
+            Role::Abbreviation,
+            x.add(Node::UniverseAboveLevel(0)),
+            x.record(Braces::Declared, &goals),
+        );
+        if self.asked.goals.is_empty() {
+            self.declare_plain(
+                "no_answers",
+                Role::Abbreviation,
+                self.needs_type(),
+                x.unit(),
+            );
+        }
+    }
+
+    // The derivation
+
+    pub(crate) fn peek_step(&self) -> Option<&'a Step<'a>> {
+        self.derivation.steps().get(self.walk.step_count)
+    }
+
+    pub(crate) fn next_step(&mut self) -> Result<&'a Step<'a>, Unsupported> {
+        let step = self.found(self.peek_step(), Flaw::OutOfStep)?;
+        self.walk.step_count = self.walk.step_count.saturating_add(1);
+        Ok(step)
+    }
+
+    /// Takes the step that ends a body, or the one that begins a cancel branch.
+    pub(crate) fn take_mark(&mut self, is_cancel: bool) -> Result<(), Unsupported> {
+        match self.next_step()?.rule() {
+            Rule::Cancel if is_cancel => Ok(()),
+            Rule::Close if !is_cancel => Ok(()),
+            _ => Err(self.flawed(Flaw::OutOfStep)),
+        }
+    }
+
+    pub(crate) fn name_of<'s>(&self, step: &'s Step<'a>) -> Result<&'s str, Unsupported> {
+        self.found(step.name(), Flaw::OutOfStep)
+    }
+
+    /// A temporary's is empty.
+    pub(crate) fn variable_name(&self, variable: Variable<'a>) -> &'a str {
+        self.function.name(self.function.declaration(variable).site)
+    }
+
+    pub(crate) fn is_in_local(&self, variable: Variable<'a>) -> bool {
+        matches!(self.function.declaration(variable).home, Home::InLocal)
+            && !self.is_receiver(self.function.places().of(variable))
+    }
+
+    pub(crate) fn unsupported<T>(&self, what: &'static str) -> Result<T, Unsupported> {
+        Err(Unsupported::at(self.walk.point, what))
+    }
+
+    // The context
+
+    pub(crate) fn binding(&mut self, variable: Variable<'a>) -> Binding<'a> {
+        if let Some(it) = self.state.binding(variable) {
+            return it.clone();
+        }
+        let (ty, value) = (
+            self.variable_type(variable, &[]),
+            self.value_of(&self.state, variable),
+        );
+        Binding {
+            variable,
+            ty,
+            value,
+            has_value: false,
+        }
+    }
+
+    /// It refuses the function if the variable isn't in the context.
+    pub(crate) fn value_of(&self, state: &State<'a>, variable: Variable<'a>) -> Value<'a> {
+        if let Some(it) = state.binding(variable) {
+            return it.value;
+        }
+        let typed = self.lost("a use of a variable that the proof has already given up");
+        Value {
+            model: typed.term,
+            typed,
+        }
+    }
+
+    /// Changes a binding that `binding` gave.
+    pub(crate) fn rebind(&mut self, new: &Binding<'a>) {
+        for it in &mut self.state.variables {
+            if it.variable == new.variable {
+                *it = new.clone();
+            }
+        }
+    }
+
+    pub(crate) fn forget(&mut self, variable: Variable<'a>) {
+        self.state.variables.retain(|it| it.variable != variable);
+        let whole = self.function.places().of(variable);
+        self.note_filled(whole);
+        self.forget_variants(whole);
+        self.state.forget_checked(variable);
+        self.state.forget_unused(variable);
+    }
+
+    // Steps, and the proof of their goals
+
+    pub(crate) fn step(&mut self, name: &str, arguments: &[Expr<'a>]) {
+        self.add_step(self.exprs.call(name, arguments));
+    }
+
+    pub(crate) fn add_step(&mut self, step: Expr<'a>) {
+        let (x, rest) = (self.exprs, self.exprs.hole());
+        x.fill(self.state.rest.steps, x.call("next", &[step, x.at(rest)]));
+        self.state.rest.steps = rest;
+        self.state.since_cut.step_count = plus(self.state.since_cut.step_count, 1);
+    }
+
+    /// The goal is a pair, and this is its first part.
+    pub(crate) fn show(&mut self, proof: Expr<'a>) {
+        let (x, rest) = (self.exprs, self.exprs.hole());
+        x.fill(self.state.rest.proof, x.pair(proof, x.at(rest)));
+        self.state.rest.proof = rest;
+    }
+
+    /// The goal is a function, of a value or a fact.
+    pub(crate) fn assume(&mut self, name: &str) -> Expr<'a> {
+        let (x, binder, rest) = (self.exprs, self.exprs.fresh(name), self.exprs.hole());
+        x.fill(self.state.rest.proof, x.lambda(binder, x.at(rest)));
+        self.state.rest.proof = rest;
+        x.bound(binder)
+    }
+
+    /// Ends this path's steps. Their last goal is still to prove.
+    pub(crate) fn last_step(&self, name: &str, arguments: &[Expr<'a>]) {
+        self.exprs
+            .fill(self.state.rest.steps, self.exprs.call(name, arguments));
+        self.exprs.fill(self.state.rest.lemmas, self.exprs.unit());
+    }
+
+    pub(crate) fn conclude(&mut self, proof: Expr<'a>) {
+        self.exprs.fill(self.state.rest.proof, proof);
+        self.walk.is_reachable = false;
+    }
+
+    /// Goes on from another state, and gives this one.
+    pub(crate) fn resume(&mut self, state: State<'a>) -> State<'a> {
+        self.walk.is_reachable = true;
+        std::mem::replace(&mut self.state, state)
+    }
+}

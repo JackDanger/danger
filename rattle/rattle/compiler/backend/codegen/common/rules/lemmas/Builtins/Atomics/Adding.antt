@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A `fetch` that adds or subtracts, and the fence.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.types use Operand, Reg-Type as Reg
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_interface.specs.Names
+from Rattle.o3_interface.specs.Names use atomic
+from Rattle.o3_rules.specs.Lemmas.Builtins.Operating use
+    AreExactlyIn, IsAboveTaken, IsFresh, Operates, are_inputs, at_operation, faults, finds_by_call,
+    given_more, mid_access, unit_is_in
+use Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Atomics.Adding as Reading
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use by_fence
+from Rattle.o3_rules.specs.Lemmas.Writing use scratch_is_own
+from Rattle.o3_tracking.specs.Known use Known, Run, this
+from Rattle.o3_tracking.specs.Within use Taken
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Intrinsics use atomic_layout, intrinsic_action
+use RattleDenotation.Operations
+from RattleDenotation.Operations use on_world
+from RattleFunction.Operations use resumed
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use Intrinsic, Ordering, Ty, add, sub, wrapping
+from RattleLanguage.Value use Value, byte, unit
+from RattleLemmas.Proofs.Memory use update_same
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {it : Run} {taken : Taken} {known : Known} {now : MirState} (order : Ordering) (ty : Ty)
+    (size number : ℕ) (to : Code)
+    (has_size : (layout : Layout) → atomic_layout it.context ty ≡ some layout → layout.size ≡ size)
+    (is_action : (it.call.scene.names.callee number).action ≡ atomic Names.fetch_add size)
+    (address source added : Operand) (found : Reg) (fresh : IsFresh it taken found.id) where
+  -- The code has negated the operand.
+  pub fetch_sub_operates : (values : List Value)
+      → Operates it taken
+          (Mid.call number [ address, added ] [ found.id ] ∷ to.0, to.1)
+          to known now
+          (run_action
+            (intrinsic_action it.context (Intrinsic.fetch (sub wrapping) order ty) values))
+          (λ regs _.
+            AreExactlyIn it now regs [ address, source ] values
+            × ((operand regs added + operand regs source) % 256 ^ size ≡ 0))
+          (Operand.Reg found)
+  fetch_sub_operates values =
+      given_more
+        (λ regs _ _ given. (are_inputs it now regs [ address, source ] values given.0, tt, given.1))
+        (Reading.fetch_sub_operates order ty size number has_size is_action address source added
+          (Operand.Reg found) (mid_access it taken number [ address, added ] found size to fresh)
+          values)
+
+pub fetch_add_operates :
+    {it : Run} {taken : Taken} {known : Known} {now : MirState} (order : Ordering) (ty : Ty)
+    (size number : ℕ) (to : Code) (address source : Operand) (found : Reg) (values : List Value)
+    → ((layout : Layout) → atomic_layout it.context ty ≡ some layout → layout.size ≡ size)
+    → (it.call.scene.names.callee number).action ≡ atomic Names.fetch_add size
+    → IsFresh it taken found.id
+    → Operates it taken
+        (Mid.call number [ address, source ] [ found.id ] ∷ to.0, to.1)
+        to known now
+        (run_action (intrinsic_action it.context (Intrinsic.fetch (add wrapping) order ty) values))
+        (λ regs _. AreExactlyIn it now regs [ address, source ] values)
+        (Operand.Reg found)
+fetch_add_operates {it} {taken} {now} order ty size number to address source found values has_size
+      is_action fresh =
+    given_more (λ regs _ _. are_inputs it now regs [ address, source ] values)
+      (Reading.fetch_add_operates order ty size number address source (Operand.Reg found) values
+        has_size is_action (mid_access it taken number [ address, source ] found size to fresh))
+
+-- It swaps a byte of the area that nothing uses.
+pub fence_operates :
+    {it : Run} {taken : Taken} {known : Known} {now : MirState} (number : ℕ) (to : Code)
+    (address source : Operand) (found : Reg) (values : List Value)
+    → (it.call.scene.names.callee number).action ≡ atomic Names.swap 1
+    → IsFresh it taken found.id
+    → Operates it taken
+        (Mid.call number [ address, source ] [ found.id ] ∷ to.0, to.1)
+        to known now
+        (run_action (intrinsic_action it.context Intrinsic.fence values))
+        (λ regs _. IsAboveTaken it taken (operand regs address))
+        (Operand.Reg found)
+fence_operates {it} number to address source found [] is_action fresh = record {
+  finds = λ next hidden.
+      finds_by_call number [ address, source ] [ found.id ] to (fresh, tt)
+        λ _ scope regs _ _ _ fits settled valid shows is_above is_running back.
+          by_fence (this it) (λ _. or_fault (some unit) >>= next) it.call.site.callers
+            (is_running
+              ∙ at_operation (on_world Operations.fence) (λ _. some unit) next it.call.site.callers)
+            is_action settled.is_laid_out shows.0
+            (scratch_is_own it scope valid settled _ (omega only (is_above, fits)))
+            λ old later new has_moved passed small.
+              back.resume true (eqb (operand regs address)) unit [ old ] later new
+                (λ _ same. grind_qf only (same, is_above))
+                (has_moved ∙ ap (λ tree. resumed tree it.call.site.callers) (pure-bind unit next))
+                passed (inl hidden, inl hidden) refl
+                (unit_is_in it later _, omega only (update_same regs found.id old, small));
+}
+fence_operates _ _ _ _ _ _ _ _ = faults

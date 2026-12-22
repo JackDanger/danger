@@ -1,0 +1,355 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each kind of step that `find_homes` takes.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Packing.Finding use
+    StepsBack, is_current, is_frozen, later, steps_back
+from Rattle.specializer_passes.specs.Lemmas.Packing.Rows use level, loops_step
+from Rattle.specializer_passes.specs.Lemmas.Packing.State use first_is_read, second_is_read
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use
+    AreNested, MayShare, Reads, as_other_type, as_second, as_value, is_access, is_level, loops_at
+from Rattle.specializer_passes.specs.Scanning use
+    Decides, IsFound, IsScanned, Notes, Offers, ReadsEarlier, Rises, Scan, first_start, needed_until
+use RattleLanguage.Syntax as Mir
+from RattleSpecializer.Code use Instruction, Op, is_address, reads_a
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use Frame, at, operands_of, variable
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use drop, length
+from std.Bool use false, true, true≢false
+from std.List use List, [], reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {old : Scan} {position : ℕ} where
+  pub notes_nothing : Notes old old position (λ _. ⊥) λ _. ⊥
+  notes_nothing = record {
+    rises = record {
+      last = λ _. inl refl;
+      later = λ _. omega;
+      noted = λ _ never. absurd never;
+      still_plain = λ _ p. p;
+      plain = λ _ never. absurd never;
+    };
+    home = λ _. refl;
+    lends = λ _. refl;
+    folds = λ _. refl;
+    next_set = refl;
+    loops = refl;
+    innermost = refl;
+  }
+
+  pub notes_fewer : {new : Scan} {N P : ℕ → Type 0} (Noted Plain : ℕ → Type 0)
+      → ((value : ℕ) → Noted value → N value)
+      → ((value : ℕ) → Plain value → value < 2 ^ 31 → P value)
+      → Notes old new position N P
+      → Notes old new position Noted Plain
+  notes_fewer _ _ noted plain it = record {
+    rises = record {
+      last = it.rises.last;
+      later = it.rises.later;
+      noted = λ value p. it.rises.noted value (noted value p);
+      still_plain = it.rises.still_plain;
+      plain = λ value p small. it.rises.plain value (plain value p small) small;
+    };
+    home = it.home;
+    lends = it.lends;
+    folds = it.folds;
+    next_set = it.next_set;
+    loops = it.loops;
+    innermost = it.innermost;
+  }
+
+  pub notes_both : {middle new : Scan} {N P M Q : ℕ → Type 0}
+      → Notes old middle position N P
+      → Notes middle new position M Q
+      → Notes old new position (λ value. N value ⊎ M value) λ value. P value ⊎ Q value
+  notes_both {middle} first second =
+      let until : (value : ℕ)
+          → needed_until middle position value ≡ needed_until old position value =
+        λ value. rw (first.loops, first.innermost) in
+      record {
+        rises = record {
+          last = λ value. elim (second.rises.last value) [
+            | inr raised ↦ inr (raised ∙ until value)
+            | inl same ↦ elim (first.rises.last value) [
+              | inl also_same ↦ inl (same ∙ also_same)
+              | inr raised ↦ inr (same ∙ raised)
+            ]
+          ];
+          later = λ value. omega (first.rises.later value, second.rises.later value);
+          noted = λ value which small. elim which [
+            | inl p ↦ omega (first.rises.noted value p small, second.rises.later value)
+            | inr p ↦ omega (second.rises.noted value p small, until value)
+          ];
+          still_plain = λ value p. second.rises.still_plain value (first.rises.still_plain value p);
+          plain = λ value which small. elim which [
+            | inl p ↦ second.rises.still_plain value (first.rises.plain value p small)
+            | inr p ↦ second.rises.plain value p small
+          ];
+        };
+        home = λ value. second.home value ∙ first.home value;
+        lends = λ value. second.lends value ∙ first.lends value;
+        folds = λ value. second.folds value ∙ first.folds value;
+        next_set = second.next_set ∙ first.next_set;
+        loops = second.loops ∙ first.loops;
+        innermost = second.innermost ∙ first.innermost;
+      }
+
+mod _ (it : Frame) (nested : AreNested it.listing) (variables : List ℕ) (here : ℕ)
+    (inside : here < length it.listing) where
+  abbrev i : Instruction
+  i = at it here
+
+  abbrev Operands : ℕ → Type 0
+  Operands value = IsIn value (operands_of it i) × (value < here)
+
+  is_operand : {value : ℕ} → Reads it here value → IsIn value (operands_of it i)
+  is_operand (as_value _ given) = given
+  is_operand (as_second reads same) = rw same (second_is_read it i reads)
+  is_operand (as_other_type access same _) = rw same (first_is_read it i (reads_base i.op access))
+    where
+      reads_base : (op : Op) → is_access op ≡ true → reads_a op ≡ true
+      reads_base Op.store _ = refl
+      reads_base Op.element _ = refl
+      reads_base Op.further _ = refl
+      reads_base _ p = grind_qf only p
+
+  undecided : {old new : Scan}
+      → ((value : ℕ) → new.folds value ≡ old.folds value)
+      → is_address i.op ≡ false
+      → Decides it old new here here
+  undecided same other = record {
+    others = λ value _. same value;
+    must = λ address. absurd (true≢false (sym address ∙ other));
+    how = inl (same here, refl);
+  }
+
+  unread : {old new : Scan}
+      → new.last ≡ old.last
+      → new.places ≡ old.places
+      → operands_of it i ≡ []
+      → Rises old new here Operands (ReadsEarlier it here)
+  unread last places none_read = record {
+    last = λ value. inl λ j. last j value;
+    later = λ value. rw last omega;
+    noted = λ value given. absurd (subst (IsIn value) none_read given.0);
+    still_plain = λ value p. (λ j. places j value) ∙ p;
+    plain = λ value reads. absurd (subst (IsIn value) none_read (is_operand reads.0));
+  }
+
+  mod _ {last : ℕ → ℕ} {old : Scan} (found : IsFound it variables (suc here) last old) where
+    no_set_here : (new : Scan)
+        → ¬ (i.op ≡ Op.set)
+        → new.next_set ≡ old.next_set
+        → (other : ℕ) → here ≤ other
+        → (at it other).op ≡ Op.set
+        → new.next_set (at it other).c ≤ other
+    no_set_here _ not_set same other late sets =
+        by_cases (eqb other here)
+          (λ p.
+            let is_here : other ≡ here = grind_qf only p in absurd (not_set (rw (← is_here) sets)))
+          λ p. rw same (found.next_set other (grind_qf only (p, late)) sets)
+
+    same_loops : (new : Scan)
+        → is_level i.op ≡ true
+        → new.loops ≡ old.loops
+        → reverse new.loops ≡ loops_at it.listing here
+    same_loops _ plain same = ap reverse same ∙ found.loops ∙ sym (level it here plain)
+
+    same_innermost : (new : Scan)
+        → is_level i.op ≡ true
+        → new.innermost ≡ old.innermost
+        → new.innermost ≡ first_start (loops_at it.listing here)
+    same_innermost _ plain same =
+        same ∙ found.innermost ∙ sym (ap first_start (level it here plain))
+
+    scanned : (new : Scan)
+        → StepsBack it nested variables here last old new found
+        → IsScanned it variables here new
+    scanned new step = (_, steps_back it nested variables here last old new found step)
+
+    pub after_get : (new : Scan)
+        → i.op ≡ Op.get
+        → i.c < it.variable_count
+        → Offers old new here i.c (variable it i.c)
+        → IsScanned it variables here new
+    after_get new own within offers = scanned new (record {
+      inside = inside;
+      position = here;
+      decides = undecided (λ value j. offers.folds j value) (ap is_address own);
+      rises = unread offers.last offers.places (rw own);
+      homes = λ value.
+          by_cases (eqb value here)
+            (λ p.
+              let same : value ≡ here = grind_qf only p in
+              rw same (elim offers.own [
+                | inl kept ↦ inl kept
+                | inr (shared, over) ↦ inr (omega, (i.c, within, shared,
+                    record {
+                      may = subst (MayShare it variables here i.c) (sym own) refl;
+                      until_set = λ position p q r. inl (
+                          omega (over, found.current here omega,
+                            is_frozen it nested variables here last old new found here omega,
+                            rw r at (found.next_set position p q)));
+                    }))
+              ]))
+            λ p. inl (offers.others value (grind_qf only p));
+      lends = λ value j. offers.lends j value;
+      next_set = no_set_here new (λ p. cc only (p, own)) offers.next_set;
+      loops = same_loops new (ap is_level own) offers.loops;
+      innermost = same_innermost new (ap is_level own) offers.innermost;
+    })
+
+    pub after_set : (noted offered : Scan) (next_set : ℕ → ℕ)
+        → i.op ≡ Op.set
+        → i.c < it.variable_count
+        → Notes old noted here
+            (λ value. (value ≡ i.a) × (value < here))
+            (λ value. (value ≡ i.a) × (value < here))
+        → Offers noted offered i.a i.c (variable it i.c)
+        → (offered.home i.a ≡ noted.home i.a)
+          ⊎ ((suc i.a ≡ here)
+              × MayShare it variables i.a i.c (at it i.a).op
+              × ¬ ((at it i.a).op ≡ Op.get))
+        → (next_set i.c ≡ here)
+          × ((number : ℕ) → ¬ (number ≡ i.c) → next_set number ≡ old.next_set number)
+        → IsScanned it variables here (record offered { next_set = next_set })
+    after_set noted offered next_set own within notes offers may (is_next, others) =
+        let new : Scan = record offered { next_set = next_set } in
+        let only : (value : ℕ) → IsIn value (operands_of it i) → value ≡ i.a =
+          λ value given. elim (rw own at given) [ inl same ↦ same | inr never ↦ absurd never ] in
+        let more =
+          (notes_fewer Operands (ReadsEarlier it here) (λ value p. (only value p.0, p.1))
+            (λ value p _. (only value (is_operand p.0), p.1)) notes).rises in
+        scanned new (record {
+          inside = inside;
+          position = here;
+          decides =
+              undecided (λ value. (λ j. offers.folds j value) ∙ notes.folds value)
+                (ap is_address own);
+          rises = record {
+            last = rw offers.last more.last;
+            later = rw offers.last more.later;
+            noted = rw offers.last more.noted;
+            still_plain = rw offers.places more.still_plain;
+            plain = rw offers.places more.plain;
+          };
+          homes = λ value.
+              by_cases (eqb value i.a)
+                (λ p.
+                  let same : value ≡ i.a = grind_qf only p in
+                  rw same (elim may [
+                    | inl kept ↦ inl (kept ∙ notes.home i.a)
+                    | inr (next, allowed, no_get) ↦ elim offers.own [
+                      | inl kept ↦ inl (kept ∙ notes.home i.a)
+                      | inr (shared, over) ↦ inr (omega next, (i.c, within, shared,
+                          record {
+                            may = allowed;
+                            until_set = λ position p q r.
+                                by_cases (eqb position here)
+                                  (λ s. inr (grind_qf only (s, next), no_get))
+                                  λ s. inl (
+                                    omega (rw notes.next_set at over, ap (λ f. f i.a) offers.last,
+                                      is_current it nested variables here last old new found i.a
+                                        (omega next),
+                                      rw r at
+                                        (found.next_set position (grind_qf only (s, p, next)) q)));
+                          }))
+                    ]
+                  ]))
+                λ p. inl (offers.others value (grind_qf only p) ∙ notes.home value);
+          lends = λ value. (λ j. offers.lends j value) ∙ notes.lends value;
+          next_set = λ other late sets.
+              by_cases (eqb (at it other).c i.c)
+                (λ p. let same : (at it other).c ≡ i.c = grind_qf only p in rw (same, is_next) late)
+                λ p.
+                  let differs : ¬ ((at it other).c ≡ i.c) = grind_qf only p in
+                  let after : here < other =
+                    by_cases (eqb other here)
+                      (λ q.
+                        let is_here : other ≡ here = grind_qf only q in
+                        absurd (differs (rw is_here)))
+                      λ q. grind_qf only (q, late) in
+                  rw (others _ differs) (found.next_set other (omega after) sets);
+          loops = same_loops new (ap is_level own) (offers.loops ∙ notes.loops);
+          innermost = same_innermost new (ap is_level own) (offers.innermost ∙ notes.innermost);
+        })
+
+    after_turn : (loops : List (ℕ × ℕ)) (innermost : ℕ)
+        → (i.op ≡ Op.loop) ⊎ (i.op ≡ Op.end_loop)
+        → reverse loops ≡ loops_at it.listing here
+        → innermost ≡ first_start (reverse loops)
+        → IsScanned it variables here (record old { loops = loops; innermost = innermost })
+    after_turn loops innermost kind listed first =
+        let new : Scan = record old { loops = loops; innermost = innermost } in
+        let plain : (is_address i.op ≡ false) × (operands_of it i ≡ []) × ¬ (i.op ≡ Op.set) =
+          elim kind [
+            | inl p ↦ rw p (refl, refl, λ q. cc only q)
+            | inr p ↦ rw p (refl, refl, λ q. cc only q)
+          ] in
+        scanned new (record {
+          inside = inside;
+          position = here;
+          decides = undecided (λ _. refl) plain.0;
+          rises = unread refl refl plain.1;
+          homes = λ _. inl refl;
+          lends = λ _. refl;
+          next_set = no_set_here new plain.2 refl;
+          loops = listed;
+          innermost = first ∙ ap first_start listed;
+        })
+
+    pub after_end :
+        i.op ≡ Op.end_loop
+        → IsScanned it variables here
+            (record old { loops = old.loops ++ [ (i.c, here) ]; innermost = i.c })
+    after_end own =
+        let turned = reverse-append old.loops [ (i.c, here) ] in
+        after_turn _ _ (inr own) (rw (turned, found.loops, loops_step it.listing here inside, own))
+          (rw turned)
+
+    pub after_start : (loops : List (ℕ × ℕ)) (innermost : ℕ)
+        → i.op ≡ Op.loop
+        → reverse loops ≡ drop 1 (reverse old.loops)
+        → innermost ≡ first_start (reverse loops)
+        → IsScanned it variables here (record old { loops = loops; innermost = innermost })
+    after_start loops innermost own popped =
+        after_turn loops innermost (inl own)
+          (rw (popped, found.loops, loops_step it.listing here inside, own))
+
+    pub after_other : (decided new : Scan) (position : ℕ)
+        → (is_level i.op ≡ true) × ¬ (i.op ≡ Op.set)
+        → decided ≡ record old { folds = decided.folds }
+        → Decides it old decided here position
+        → Notes decided new position Operands (ReadsEarlier it here)
+        → IsScanned it variables here new
+    after_other decided new position (plain, not_set) same decides written =
+        let notes =
+          subst (λ s. Notes s new position Operands (ReadsEarlier it here)) same written in
+        scanned new (record {
+          inside = inside;
+          position = position;
+          decides = record {
+            others = λ value p. written.folds value ∙ decides.others value p;
+            must = λ p q. written.folds here ∙ decides.must p q;
+            how = rw (written.folds here) decides.how;
+          };
+          rises = record {
+            last = notes.rises.last;
+            later = notes.rises.later;
+            noted = notes.rises.noted;
+            still_plain = notes.rises.still_plain;
+            plain = notes.rises.plain;
+          };
+          homes = λ value. inl (notes.home value);
+          lends = notes.lends;
+          next_set = no_set_here new not_set notes.next_set;
+          loops = same_loops new plain notes.loops;
+          innermost = same_innermost new plain notes.innermost;
+        })

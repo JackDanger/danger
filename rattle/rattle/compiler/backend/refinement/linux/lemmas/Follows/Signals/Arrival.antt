@@ -1,0 +1,719 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A signal arrives, or a read takes one. It ends the process, or no unmarked thread notices it.
+--
+-- This restates a few lines of the model's `Linux/Signal/Pending.antt`.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from Rattle.linux.specs.Executable use
+    Subscription, after_act, dumps_core, has_sent, is_fatal, may_act, may_dump
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    AreApart, HasTargets, IsGroup, IsSpared, aims_at, has_signal, has_trap, is_deadly,
+    is_from_outside, is_held, is_lethal, is_threatened, is_trap_among, known_in, may_hold, threatens
+from Rattle.linux.specs.Lemmas.Follows.Relation use RealThread
+from Rattle.linux.specs.Lemmas.Follows.Rules use all_snoc
+from Rattle.linux.specs.Lemmas.Follows.Signals.Held use
+    deadly_kills, default_is_kill, held_is_blocked, is_sole_member, known_once_ending
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use
+    all_erase, any_erase, erase_keeps_any, once_is_apart
+from Rattle.linux.specs.Lemmas.Follows.Signals.Pipe use finds_none, keeps_all
+from Rattle.linux.specs.Lemmas.Follows.Signals.Quiet use sees_no_signal, task_is
+from Rattle.linux.specs.Lemmas.Follows.Signals.Steps use not_alive
+from Rattle.linux.specs.Lemmas.Follows.Signals.Taking use in_filter
+from RattleLanguage.Options use any, is_some
+from RattleX86Words.Proofs.Bits use bit-and, bit-zero
+from X86.Base.Address use Bytes-loc, Contents-write, overlap
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqBits, eqNat, eqOption, if◌then◌else◌, ◌#◌, ◌&&&◌, ◌==◌, ◌∈◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Memory, Prefetched-miss
+from X86.Proofs.Basics use and_left, and_right, by_cases, by_option, eq_of_beq, false_of_not
+from X86.Proofs.Bytes use miss_nil
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Signal use
+    SIGCONT, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTRAP, SI_USER, Signo, validSigno
+from X86User.Linux.External.SignalRecords use noteTaken
+from X86User.Linux.Interface use
+    ExitStatus, SigInfo, WorldAction, WorldAction-modelled, eqSigInfo, interface
+from X86User.Linux.Signal.Pending use
+    Disposition, KernelTask-accepts, State-declines, State-disposition, State-dumping,
+    State-effectiveDisposition, State-exiting, State-fatalOnArrival, State-hasTarget, State-hides,
+    State-isFatal, State-keepsSignal, State-nextSignal, State-recipients, State-signalPending,
+    blockable, dequeueSignal, dumpsCore, eqDisposition, flushSignals, forgetWoken, isFor,
+    isQueueable, killDuringDump, pick, postExternal, postSignal, queueSignal, sameQueue,
+    sigismember, sigset, stopSignals, timerOf, unpick
+use X86User.Linux.State
+from X86User.Linux.State use
+    KernelTask, ProcessState, Reading, State, onProcess, onProcessOf, setGroupExit
+from X86User.Linux.WorldActions use actionFinds, actionWrites, applyAction, ifSignal
+from X86User.Machine.Interface use U64
+from X86User.Machine.Pins use Thread-contest, UserMachine-yields
+from X86User.Machine.UserMachine use Pin, UserMachine
+from X86User.Proofs.Basics use
+    all_of_forall, all_of_mem, any_append, any_map, any_of_mem, filter_none, forall_mem_map,
+    mem_filter, mem_of_any, of_find?
+from X86User.Proofs.Lent use Thread-contest_nil
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub either : {A : Type 0} (Holds : A → Type 0) (test : Bool) {yes no : A}
+    → (test ≡ true → Holds yes)
+    → (test ≡ false → Holds no)
+    → Holds (if test then yes else no)
+either _ true on _ = on refl
+either _ false _ off = off refl
+
+maps_to_itself :
+    {A : Type 0} (f : A → A) → ((it : A) → f it ≡ it) → (items : List A) → List.map f items ≡ items
+maps_to_itself _ _ [] = refl
+maps_to_itself f same (first ∷ rest) = λ i. same first i ∷ maps_to_itself f same rest i
+
+is_among_kills : (pid : U64) (signo : Signo) (test : Signo → Bool)
+    → test signo ≡ true
+    → (kills : List (U64 × ℕ)) → any (λ (it : U64 × ℕ). it.0 == pid && eqb it.1 signo) kills ≡ true
+    → any (λ (it : U64 × ℕ). test it.1) kills ≡ true
+is_among_kills _ _ _ _ [] never = never
+is_among_kills pid signo test passes (_ ∷ rest) sent =
+    grind_qf only (passes, sent, is_among_kills pid signo test passes rest)
+
+or_false : (test : Bool) → test || false ≡ test
+or_false true = refl
+or_false false = refl
+
+replacing_keeps_any : {A : Type 0} (test is_replaced : A → Bool) (new : A)
+    → ((it : A) → is_replaced it ≡ true → test it ≡ test new)
+    → (items : List A)
+    → List.any (List.map (λ it. if is_replaced it then new else it) items) test
+      ≡ List.any items test
+replacing_keeps_any _ _ _ _ [] = refl
+replacing_keeps_any test is_replaced new each (first ∷ rest) =
+    grind_qf only (replacing_keeps_any test is_replaced new each rest, each first)
+
+-- It isn't a trap's, and doesn't stop or continue the process.
+abbrev is_plain : Signo → Bool
+is_plain signo = may_hold signo || signo == SIGKILL
+
+mod _ {world : Subscription} (kernel : State) (group : IsGroup world kernel.current) where
+  -- No fatal signal can become due for this thread while the process lives.
+  abbrev pub IsWatched : KernelTask → Type 0
+  IsWatched it =
+      (world.has_blocked_late ≡ true)
+      ⊎ ((has_signal kernel.pending (toNat it.tid) ≡ false)
+          × (List.contains kernel.spuriouslyWoken it.thread ≡ false)
+          × (it.sigpending ≡ false)
+          × (may_dump world ≡ false))
+
+  abbrev Spares : (ending : Option ExitStatus) (is_hit : KernelTask → Bool) → Type 0
+  Spares ending is_hit =
+      (it : KernelTask)
+      → it ∈ kernel.tasks
+      → IsWatched it
+      → IsSpared kernel.current it
+      → ending ≡ none
+      → is_hit it ≡ false
+
+  pub record IsAlike (ending : Option ExitStatus) (pending : List SigInfo) : Type 0 where
+    pub are_known : List.all pending (known_in group ending kernel.tasks) ≡ true
+    pub traps : (wanted : Signo → Bool) (number : ℕ)
+        → has_trap wanted pending number ≡ has_trap wanted kernel.pending number
+    pub has_targets : HasTargets kernel.tasks pending
+    pub threats : (it : KernelTask)
+        → it ∈ kernel.tasks
+        → is_threatened kernel.pending it ≡ true
+        → is_threatened pending it ≡ true
+    pub spares : Spares ending (is_threatened pending)
+
+  abbrev pub MayEnd : (ending : Option ExitStatus) → Type 0
+  MayEnd ending =
+      (kernel.groupExit ≡ ending)
+      ⊎ ((is_from_outside ending ≡ true) × (has_sent world kernel.pid ending ≡ true))
+
+  pub still_ends : (ending : Option ExitStatus)
+      → MayEnd ending
+      → is_some kernel.groupExit ≡ true
+      → is_some ending ≡ true
+  still_ends _ (inl same) was = ap is_some (sym same) ∙ was
+  still_ends _ (inr it) _ = grind_qf only it.0
+
+  pub data IsStirred : State → Type 0 where
+    stirred :
+        {pending : List SigInfo} {picked : Option SigInfo} {woken : List ℕ}
+        {woken_for : List (Signo × ℕ)} {readings : List Reading} {ending : Option ExitStatus}
+        {order : List ℕ}
+        → IsAlike ending pending
+        → MayEnd ending
+        → woken ≡ kernel.spuriouslyWoken
+        → AreApart order
+        → IsStirred (record kernel {
+          pending = pending;
+          picked = picked;
+          spuriouslyWoken = woken;
+          wokenFor = woken_for;
+          readings = readings;
+          groupExit = ending;
+          wakeFirst = order;
+        })
+
+  with_pending : (ending : Option ExitStatus)
+      → MayEnd ending
+      → (pending : List SigInfo) → IsAlike ending pending
+      → IsStirred (record kernel { pending = pending; groupExit = ending })
+  with_pending ending may_end pending alike =
+      stirred {pending = pending} {picked = kernel.picked} {woken = kernel.spuriouslyWoken}
+        {woken_for = kernel.wokenFor} {readings = kernel.readings} {ending = ending}
+        {order = kernel.wakeFirst} alike may_end refl group.orders_once
+
+  as_it_was : (ending : Option ExitStatus) → MayEnd ending → IsAlike ending kernel.pending
+  as_it_was ending may_end = record {
+    are_known = known_once_ending group ending (still_ends ending may_end);
+    traps = λ _ _. refl;
+    has_targets = group.has_targets;
+    threats = λ _ _ due. due;
+    spares = λ _ _ _ spared alive. spared (grind_qf only (still_ends ending may_end, alive));
+  }
+
+  unstirred : IsStirred kernel
+  unstirred =
+      with_pending kernel.groupExit (inl refl) kernel.pending
+        (as_it_was kernel.groupExit (inl refl))
+
+  pub keeps_ending :
+      {new : State} → IsStirred new → is_some kernel.groupExit ≡ true → is_some new.groupExit ≡ true
+  keeps_ending (stirred _ may_end _ _) = still_ends _ may_end
+
+  abbrev with_exit : Option ExitStatus → State
+  with_exit ending = record kernel { groupExit = ending }
+
+  mod _ (signal : SigInfo) (plain : is_plain signal.signo ≡ true) where
+    mod _ (ending : Option ExitStatus) (may_end : MayEnd ending) where
+      abbrev known : SigInfo → Bool
+      known = known_in group ending kernel.tasks
+
+      abbrev IsWelcome : Type 0
+      IsWelcome = (known signal ≡ true) × Spares ending λ it. threatens it signal
+
+      abbrev is_like : SigInfo → Bool
+      is_like it = sameQueue signal it && it.signo == signal.signo
+
+      is_no_trap : (wanted : Signo → Bool) (number : ℕ) (it : SigInfo)
+          → it.signo ≡ signal.signo
+          → is_trap_among wanted number it ≡ false
+      is_no_trap _ _ it same =
+          let other : it.signo == SIGILL || it.signo == SIGTRAP ≡ false =
+            rw same (grind_qf only plain) in
+          rw other (grind_qf only tt)
+
+      adds : (pending : List SigInfo)
+          → State-keepsSignal kernel signal ≡ true
+          → IsWelcome
+          → List.all pending known ≡ true
+          → ((test : SigInfo → Bool)
+              → ((it : SigInfo) → is_like it ≡ true → test it ≡ test signal)
+              → List.any pending test ≡ (List.any kernel.pending test || test signal))
+          → IsAlike ending pending
+      unfolding sameQueue isFor
+      adds _ kept welcome are_known same =
+          let threats = λ (it : KernelTask). same (threatens it) λ _ like. grind_qf only like in
+          record {
+            are_known = are_known;
+            traps = λ wanted number.
+                let fails = is_no_trap wanted number signal refl in
+                same (is_trap_among wanted number)
+                  (λ it like. is_no_trap wanted number it (grind_qf only like) ∙ sym fails)
+                ∙ ap (has_trap wanted kernel.pending number ||◌) fails
+                ∙ or_false _;
+            has_targets = λ number aimed.
+                by_cases (List.any kernel.pending (aims_at number)) (group.has_targets number)
+                  λ off.
+                    let is_new : aims_at number signal ≡ true =
+                      grind_qf only
+                        (aimed, off, same (aims_at number) λ _ like. grind_qf only like) in
+                    let is_named = λ (task : KernelTask). task.tid == signal.target in
+                    by_option (List.find? is_named kernel.tasks)
+                      (λ nobody.
+                        absurd unfold State-keepsSignal in grind_qf only (kept, nobody, is_new))
+                      λ it found.
+                        let (member, named) = of_find? is_named kernel.tasks found in
+                        (it.thread, it, group.listed.has_all it member,
+                          grind_qf only (named, is_new));
+            threats = λ it _ due. grind_qf only (due, threats it);
+            spares = λ it member watched spared alive. grind_qf only (threats it,
+                (as_it_was ending may_end).spares it member watched spared alive,
+                welcome.1 it member watched spared alive);
+          }
+
+      queues : (Holds : State → Type 0) (before : Option ExitStatus)
+          → (State-keepsSignal (with_exit before) signal ≡ true → IsWelcome)
+          → ((pending : List SigInfo)
+              → IsAlike ending pending
+              → Holds (record (with_exit before) { pending = pending }))
+          → Holds (queueSignal signal (with_exit before))
+      unfolding queueSignal
+      queues Holds before if_kept each =
+          let is_kept = State-keepsSignal (with_exit before) signal in
+          let same : SigInfo → Bool = λ it.
+            isQueueable signal
+            && is_kept
+            && Option.isNone it.code
+            && sameQueue signal it
+            && it.signo == signal.signo in
+          let keeps : is_kept ≡ true → State-keepsSignal kernel signal ≡ true =
+            unfold State-keepsSignal State-effectiveDisposition State-disposition in λ on. on in
+          let old = as_it_was ending may_end in
+          let replaced = λ (it : SigInfo). if same it then signal else it in
+          either Holds (List.any kernel.pending same)
+            (λ found.
+              let (like, member, is_same) = mem_of_any same kernel.pending found in
+              let on : is_kept ≡ true = grind_qf only is_same in
+              each _ (
+                adds (List.map replaced kernel.pending) (keeps on) (if_kept on)
+                  (all_of_forall known _ (
+                    forall_mem_map (λ it. known it ≡ true) replaced kernel.pending
+                      λ it listed.
+                        either (λ new. known new ≡ true) (same it) (λ _. (if_kept on).0)
+                          λ _. all_of_mem known listed old.are_known))
+                  λ test respects. grind_qf only (respects like (grind_qf only is_same),
+                    any_of_mem test member,
+                    replacing_keeps_any test same signal
+                      (λ it alike. respects it (grind_qf only alike)) kernel.pending)))
+            λ _.
+              either Holds is_kept
+                (λ on. each _ (
+                  adds (kernel.pending ++ [ signal ]) (keeps on) (if_kept on)
+                    (all_snoc known kernel.pending signal old.are_known (if_kept on).0)
+                    λ test _. grind_qf only (any_append kernel.pending [ signal ] test)))
+                λ _. each kernel.pending old
+
+    only_queues :
+        (State-keepsSignal kernel signal ≡ true → IsWelcome kernel.groupExit (inl refl))
+        → IsStirred (queueSignal signal kernel)
+    only_queues if_kept =
+        queues kernel.groupExit (inl refl) IsStirred kernel.groupExit if_kept
+          (with_pending kernel.groupExit (inl refl))
+
+    posts : (old : State) (at_once : Bool)
+        → (State-isFatal old signal ≡ true
+            → IsStirred (setGroupExit (ExitStatus.killed signal.signo) (queueSignal signal old)))
+        → (State-isFatal old signal && (at_once || signal.signo == SIGKILL) ≡ false
+            → IsStirred old × IsStirred (queueSignal signal old))
+        → IsStirred (postSignal signal at_once old)
+    unfolding postSignal
+    posts old at_once if_fatal if_not =
+        let is_no_stop : List.contains stopSignals signal.signo ≡ false =
+          unfold stopSignals in grind_qf only plain in
+        let is_no_resume : signal.signo == SIGCONT ≡ false = grind_qf only plain in
+        let flushes_none : flushSignals [] old ≡ old =
+          unfold flushSignals in
+          ap (λ (pending : List SigInfo). record old { pending = pending })
+            (keeps_all old.pending) in
+        simp (is_no_stop, is_no_resume)
+          (simp flushes_none (
+            either IsStirred (State-isFatal old signal && (at_once || signal.signo == SIGKILL))
+              (λ on. if_fatal (grind_qf only on))
+              λ off. let it = if_not off in either IsStirred _ (λ _. it.0) λ _. it.1))
+
+    picks : {posted : State} → IsStirred posted → IsStirred (pick signal kernel posted)
+    unfolding pick forgetWoken
+    picks (stirred alike may_end same apart) =
+        let wants = λ (it : KernelTask).
+          it.tid == signal.target
+          && not (sigismember it.blocked signal.signo)
+          && it.sigwaitSet == 0 # 64 in
+        let quiet = List.all kernel.tasks λ it.
+          not (State-signalPending kernel it.thread)
+          && not (List.contains kernel.spuriouslyWoken it.thread)
+          && not (sigismember it.sigwaitSet signal.signo) in
+        either IsStirred
+          (not signal.processDirected
+            || (not (State-keepsSignal kernel signal) && signal.signo <ᵇ SIGRTMIN))
+          (λ _. stirred alike may_end same apart)
+          λ _.
+            either IsStirred (quiet && List.any kernel.tasks wants)
+              (λ _. stirred alike may_end same apart) λ _. stirred alike may_end same apart
+
+    arrives : (at_once : Bool)
+        → ((is_prompt : Bool)
+            → (State-fatalOnArrival kernel signal && not (dumpsCore signal.signo) ≡ true
+                → is_prompt ≡ true)
+            → IsStirred (postSignal signal is_prompt (killDuringDump signal at_once kernel)))
+        → IsStirred (postExternal signal at_once kernel)
+    unfolding postExternal
+    arrives at_once posted =
+        let is_dropped =
+          State-declines kernel signal
+          || Option.isSome (timerOf signal)
+            && List.any kernel.pending λ it. timerOf it == timerOf signal in
+        let is_prompt =
+          (at_once || State-fatalOnArrival kernel signal)
+          && not (dumpsCore signal.signo && State-isFatal kernel signal) in
+        either IsStirred is_dropped (λ _. unstirred)
+          λ _.
+            either IsStirred
+              (kernel.unkillable
+                && signal.signo == SIGSTOP
+                && State-hasTarget kernel signal
+                && not at_once)
+              (λ stops. absurd (grind_qf only (stops, plain)))
+              λ _.
+                either IsStirred (at_once && State-exiting (killDuringDump signal at_once kernel))
+                  (λ _. unstirred) λ _. picks (posted is_prompt λ fatal. grind_qf only fatal)
+
+  held_arrives : (signal : SigInfo)
+      → is_held kernel.tasks signal.signo ≡ true
+      → (at_once : Bool) → IsStirred (postExternal signal at_once kernel)
+  held_arrives signal held at_once =
+      let may = and_left (may_hold signal.signo) _ held in
+      let plain : is_plain signal.signo ≡ true = grind_qf only may in
+      let is_no_kill : signal.signo == SIGKILL ≡ false = grind_qf only may in
+      let as_it_is : killDuringDump signal at_once kernel ≡ kernel =
+        unfold killDuringDump in simp is_no_kill in
+      let accepts = λ (it : KernelTask). KernelTask-accepts it signal in
+      let nobody : List.any kernel.tasks accepts ≡ false = false_of_not _ λ on.
+        let (_, member, passes) = mem_of_any accepts kernel.tasks on in
+        grind_qf only (passes, held_is_blocked kernel.tasks signal.signo member held) in
+      arrives signal plain at_once λ is_prompt _. rw as_it_is (
+        posts signal plain kernel is_prompt
+          (λ fatal. absurd unfold State-isFatal in grind_qf only (fatal, nobody))
+          λ _. (unstirred,
+            only_queues signal plain λ _. (grind_qf only held,
+              λ _ member _ _ _.
+                grind_qf only (held_is_blocked kernel.tasks signal.signo member held))))
+
+  is_fatal_if_accepted : (signal : SigInfo)
+      → State-disposition kernel signal.signo ≡ Disposition.kill
+      → State-keepsSignal kernel signal ≡ true
+      → List.any kernel.tasks (λ task. KernelTask-accepts task signal) ≡ true
+      → State-isFatal kernel signal ≡ true
+  unfolding State-isFatal
+  is_fatal_if_accepted signal kills kept accepted =
+      let untimed : timerOf (record signal { code = none }) ≡ none = unfold timerOf in refl in
+      let keeps : (code : Option (Bits 32))
+          → State-keepsSignal kernel (record signal { code = code }) ≡ true
+          → State-keepsSignal kernel (record signal { code = Option.or code (some SI_USER) })
+            ≡ true =
+        elim [
+          | some _ ↦ λ it. it
+          | none ↦
+              λ it. unfold State-keepsSignal sameQueue isQueueable in grind_qf only (it, untimed)
+        ] in
+      λ i. keeps signal.code kept i && kills i == Disposition.kill && accepted i
+
+  dooms : (signal : SigInfo) (before : Option ExitStatus)
+      → signal.signo == SIGKILL || is_deadly world kernel.pid signal.signo ≡ true
+      → has_sent world kernel.pid (some (ExitStatus.killed signal.signo)) ≡ true
+      → (is_some before ≡ true → kernel.groupExit ≡ before)
+      → IsStirred
+          (setGroupExit (ExitStatus.killed signal.signo) (queueSignal signal (with_exit before)))
+  unfolding setGroupExit
+  dooms signal before kills sent if_ending =
+      let status = ExitStatus.killed signal.signo in
+      let after = λ (it : Option ExitStatus). (setGroupExit status (with_exit it)).groupExit in
+      let may_end : MayEnd (after before) =
+        by_option before
+          (λ alive. subst (λ it. MayEnd (after it)) (sym alive) (inr (grind_qf only kills, sent)))
+          λ _ ending.
+            let same = if_ending (ap is_some ending) in
+            inl (same ∙ grind_qf only (ending, same, group.is_not_replaced)) in
+      let ends : is_some (after before) ≡ true = grind_qf only tt in
+      queues signal (grind_qf only kills) (after before) may_end
+        (λ it. IsStirred (setGroupExit status it)) before
+        (λ _. (grind_qf only (ends, kills), λ _ _ _ _. not_alive (after before) ends))
+        (with_pending (after before) may_end)
+
+  mod _ (signal : SigInfo) (deadly : is_deadly world kernel.pid signal.signo ≡ true) where
+    is_fatal_on_arrival : (it : KernelTask)
+        → it ∈ kernel.tasks
+        → KernelTask-accepts it signal ≡ true
+        → State-signalPending kernel it.thread ≡ false
+        → List.contains kernel.spuriouslyWoken it.thread ≡ false
+        → State-fatalOnArrival kernel signal ≡ true
+    unfolding State-fatalOnArrival State-recipients State-hides unpick
+    is_fatal_on_arrival it member accepts unmarked asleep =
+        let (killable, kills, _) = deadly_kills kernel group signal.signo deadly in
+        let no_wait = λ (task : KernelTask) (listed : task ∈ kernel.tasks).
+          (group.listed.each task.thread task (group.listed.has_all task listed)).0.3 in
+        let waits = λ (task : KernelTask).
+          isFor task.tid signal && sigismember (task.blocked &&& task.sigwaitSet) signal.signo in
+        let none_waits : List.any kernel.tasks waits ≡ false = false_of_not _ λ on.
+          let (task, listed, does) = mem_of_any waits kernel.tasks on in
+          unfold sigismember in
+          grind_qf only (does, bit-and task.blocked task.sigwaitSet (signal.signo - 1),
+            ap (λ (set : Bits 64). Bits.bit set (signal.signo - 1)) (no_wait task listed)
+              ∙ bit-zero 64 (signal.signo - 1)) in
+        let is_ready = λ (who : ℕ).
+          not (State-signalPending kernel who)
+          && not (List.contains kernel.spuriouslyWoken who)
+          && (State.task kernel who).sigwaitSet == 0 # 64 in
+        let hears = λ (task : KernelTask).
+          KernelTask-accepts task signal && not (State-hides (unpick kernel) task signal) in
+        let is_idle =
+          ap (λ (task : KernelTask). task.sigwaitSet)
+            (task_is kernel it.thread it (group.listed.has_all it member))
+          ∙ no_wait it member in
+        let some_is_ready : List.any (State-recipients (unpick kernel) signal) is_ready ≡ true =
+          any_map (λ (task : KernelTask). task.thread) is_ready (List.filter hears kernel.tasks)
+          ∙ any_of_mem (λ (task : KernelTask). is_ready task.thread)
+              (in_filter hears kernel.tasks member (grind_qf only accepts))
+              (grind_qf only (unmarked, asleep, is_idle)) in
+        λ i.
+          kills i == Disposition.kill && not (killable i) && not (none_waits i) && some_is_ready i
+
+    dumps_none : may_dump world ≡ false → dumpsCore signal.signo ≡ false
+    unfolding dumpsCore
+    dumps_none no_dump =
+        let other : dumps_core signal.signo ≡ false = false_of_not _ λ dumps. false≢true (
+          sym no_dump
+          ∙ is_among_kills kernel.pid signal.signo dumps_core dumps world.kills
+              (grind_qf only deadly)) in
+        let kills : is_lethal signal.signo ≡ true = grind_qf only deadly in
+        grind_qf only (other, kills)
+
+    deadly_arrives :
+        world.has_blocked_late ≡ false
+        → (at_once : Bool) → IsStirred (postExternal signal at_once kernel)
+    deadly_arrives is_early at_once =
+        let plain : is_plain signal.signo ≡ true = grind_qf only deadly in
+        let is_no_kill : signal.signo == SIGKILL ≡ false = grind_qf only deadly in
+        let as_it_is : killDuringDump signal at_once kernel ≡ kernel =
+          unfold killDuringDump in simp is_no_kill in
+        arrives signal plain at_once λ is_prompt if_fatal. rw as_it_is (
+          posts signal plain kernel is_prompt
+            (λ _.
+              dooms signal kernel.groupExit (grind_qf only deadly) (grind_qf only deadly) λ _. refl)
+            λ waits. (unstirred,
+              only_queues signal plain λ kept. (grind_qf only deadly,
+                λ it member watched spared alive. false_of_not _ λ threat. elim watched [
+                  | inl late ↦ false≢true (sym is_early ∙ late)
+                  | inr (no_trap, asleep, uncut, no_dump) ↦
+                      let accepts = and_right (is_lethal signal.signo) _ threat in
+                      let unmarked =
+                        sees_no_signal kernel it.thread group it (group.listed.has_all it member)
+                          no_trap spared alive uncut kernel.picked in
+                      grind_qf only (waits, if_fatal, dumps_none no_dump,
+                        is_fatal_on_arrival it member accepts unmarked asleep,
+                        is_fatal_if_accepted signal
+                          (deadly_kills kernel group signal.signo deadly).1 kept
+                          (any_of_mem (λ task. KernelTask-accepts task signal) member accepts))
+                ])))
+
+  mod _ (signal : SigInfo) (is_it : signal.signo ≡ SIGKILL) where
+    kill_is_plain : is_plain signal.signo ≡ true
+    kill_is_plain = grind_qf only is_it
+
+    is_accepted : (it : KernelTask)
+        → it ∈ kernel.tasks
+        → State-keepsSignal kernel signal ≡ true
+        → List.any kernel.tasks (λ task. KernelTask-accepts task signal) ≡ true
+    unfolding State-keepsSignal isFor
+    is_accepted it member kept =
+        let accepts = λ (task : KernelTask). KernelTask-accepts task signal in
+        let is_named = λ (task : KernelTask). task.tid == signal.target in
+        let lets_in = λ (task : KernelTask) (listed : task ∈ kernel.tasks).
+          ap (sigismember task.blocked) is_it ∙ (group.masks task listed).1.1 in
+        by_option (List.find? is_named kernel.tasks)
+          (λ nobody. any_of_mem accepts member (grind_qf only (kept, nobody, lets_in it member)))
+          λ named found.
+            let facts = of_find? is_named kernel.tasks found in
+            any_of_mem accepts facts.0 (grind_qf only (facts.1, lets_in named facts.0))
+
+    mod _ (sent : has_sent world kernel.pid (some (ExitStatus.killed signal.signo)) ≡ true) where
+      kill_arrives :
+          (kernel.groupExit ≡ none → (it : KernelTask) × it ∈ kernel.tasks)
+          → (at_once : Bool) → IsStirred (postExternal signal at_once kernel)
+      unfolding killDuringDump
+      kill_arrives has_task at_once = arrives signal kill_is_plain at_once λ is_prompt _.
+          let as_fatal : State-isFatal (with_exit none) signal ≡ State-isFatal kernel signal =
+            unfold State-isFatal State-keepsSignal State-effectiveDisposition State-disposition in
+            refl in
+          either (λ old. IsStirred (postSignal signal is_prompt old))
+            (signal.signo == SIGKILL
+              && at_once
+              && State-dumping kernel
+              && State-isFatal kernel signal)
+            (λ on.
+              posts signal kill_is_plain (with_exit none) is_prompt
+                (λ _.
+                  dooms signal none (grind_qf only is_it) sent λ never. absurd (false≢true never))
+                λ never. absurd (grind_qf only (on, never, as_fatal)))
+            λ _.
+              posts signal kill_is_plain kernel is_prompt
+                (λ _. dooms signal kernel.groupExit (grind_qf only is_it) sent λ _. refl)
+                λ harmless. (unstirred,
+                  only_queues signal kill_is_plain λ kept.
+                    by_option kernel.groupExit
+                      (λ alive. absurd (
+                        grind_qf only (harmless, is_it,
+                          is_fatal_if_accepted signal
+                            (default_is_kill kernel group signal.signo (grind_qf only is_it)) kept
+                            (is_accepted _ (has_task alive).1 kept))))
+                      λ _ ending. grind_qf only (is_it, ap is_some ending))
+
+  mod _ (slot : ℕ) (signo : Signo) (held : is_held kernel.tasks signo ≡ true) where
+    abbrev next : Option SigInfo
+    next = State-nextSignal kernel slot (blockable (sigset [ signo ]))
+
+    next_is_it : (it : SigInfo) → next ≡ some it → it.signo - 1 ≡ signo - 1
+    unfolding State-nextSignal
+    next_is_it it found =
+        let is_offered = λ (one : SigInfo).
+          isFor (State.task kernel slot).tid one
+          && sigismember (blockable (sigset [ signo ])) one.signo in
+        is_sole_member signo it.signo
+          (and_right _ _ (mem_filter is_offered kernel.pending (of_find? _ _ found).0).1)
+
+    wakes_nobody : List.flatMap (State-recipients kernel) (List.ofOption next) ≡ []
+    wakes_nobody =
+        by_option next (λ nothing. rw nothing)
+          λ it found.
+            let unheard : State-recipients kernel it ≡ [] =
+              unfold State-recipients sigismember in
+              ap (List.map λ (entry : KernelTask). entry.thread) (
+                filter_none
+                  (λ entry. KernelTask-accepts entry it && not (State-hides kernel entry it))
+                  kernel.tasks
+                  λ entry member. grind_qf only (
+                    ap (Bits.bit entry.blocked) (next_is_it it found)
+                    ∙ held_is_blocked kernel.tasks signo member held)) in
+            rw found (ap (◌++ []) unheard)
+
+    is_taken :
+        IsStirred (noteTaken slot next (dequeueSignal slot (blockable (sigset [ signo ])) kernel))
+    unfolding noteTaken dequeueSignal
+    is_taken =
+        let known = known_in group kernel.groupExit kernel.tasks in
+        let is_next = λ (it : SigInfo). next == some it in
+        let keeps =
+          λ (test : SigInfo → Bool)
+              (fails : (it : SigInfo) → it.signo - 1 ≡ signo - 1 → ¬ (test it ≡ true)).
+            erase_keeps_any test is_next known
+              (λ it _ passes.
+                false_of_not _ λ on. fails it (next_is_it it (eq_of_beq next (some it) on)) passes)
+              kernel.pending group.only_known in
+        let threats = λ (task : KernelTask) (member : task ∈ kernel.tasks).
+          keeps (threatens task) λ _ same threat.
+            unfold sigismember in
+            grind_qf only (threat,
+              ap (Bits.bit task.blocked) same ∙ held_is_blocked kernel.tasks signo member held) in
+        stirred
+          (record {
+            are_known = all_erase known is_next kernel.pending group.only_known;
+            traps = λ wanted number.
+                keeps (is_trap_among wanted number)
+                  λ _ same trap. grind_qf only (trap, same, and_left (may_hold signo) _ held);
+            has_targets = λ number aimed.
+                group.has_targets number (any_erase (aims_at number) is_next kernel.pending aimed);
+            threats = λ task member due. threats task member ∙ due;
+            spares = λ task member _ spared alive. threats task member ∙ spared alive;
+          })
+          (inl refl)
+          (ap
+              (λ (woken : List ℕ).
+                woken ++ List.filter (λ who. not (List.contains woken who)) kernel.spuriouslyWoken)
+              wakes_nobody
+            ∙ keeps_all kernel.spuriouslyWoken)
+          group.orders_once
+
+  mod _ (no_sharers : kernel.sharers ≡ []) (no_spaces : kernel.otherSpaces ≡ []) where
+    on_itself : (test : ProcessState → Bool) (f : State → State)
+        → (test kernel.current ≡ true → IsStirred (f kernel))
+        → IsStirred (onProcess test f kernel)
+    on_itself test f holds =
+        let alone = record kernel { sharers = []; otherSpaces = [] } in
+        let same : kernel ≡ alone =
+          λ i. record kernel { sharers = no_sharers i; otherSpaces = no_spaces i } in
+        let is_either : onProcess test f alone ≡ (if test alone.current then f alone else alone) =
+          unfold onProcess State.focus State.spaces in
+          by_cases (test kernel.current) (λ on. simp on) λ off. simp off in
+        subst IsStirred
+          (sym (
+            subst (λ (it : State). onProcess test f it ≡ (if test it.current then f it else it))
+              (sym same) is_either))
+          (either IsStirred (test kernel.current) holds λ _. unstirred)
+
+    pub acts : (it : Subscription)
+        → ((signo : Signo)
+            → sigismember it.signals signo ≡ true
+            → is_held kernel.tasks signo ≡ true)
+        → (kernel.groupExit ≡ none → (task : KernelTask) × task ∈ kernel.tasks)
+        → (action : WorldAction) → may_act it (some action) ≡ true
+        → actionFinds action kernel ≡ true
+        → world ≡ after_act it (some action)
+        → (at_once : Bool) → IsStirred (applyAction action at_once kernel)
+    unfolding actionFinds applyAction onProcessOf ifSignal
+    acts it holds has_task (WorldAction.signal pid signal) may _ same at_once =
+        on_itself _ _ λ is_own.
+          either IsStirred (validSigno signal.signo)
+            (λ valid.
+              by_cases (is_fatal it pid signal.signo)
+                (λ fatal.
+                  let status = some (ExitStatus.killed signal.signo) in
+                  let sent : has_sent world kernel.pid status ≡ true =
+                    (λ i. has_sent (same i) kernel.pid status) ∙ rw fatal (grind_qf only is_own) in
+                  let muted : world.muted ≡ it.muted = λ i. (same i).muted in
+                  let late : world.has_blocked_late ≡ it.has_blocked_late =
+                    λ i. (same i).has_blocked_late in
+                  by_cases (eqb signal.signo SIGKILL)
+                    (λ on. kill_arrives signal (grind_qf only on) sent has_task at_once)
+                    λ off.
+                      deadly_arrives signal
+                        (rw (muted, sent) (grind_qf only (fatal, off, valid, is_own)))
+                        (grind_qf only (fatal, off, late)) at_once)
+                λ off. held_arrives signal (holds signal.signo (grind_qf only (may, off))) at_once)
+            λ _. unstirred
+    acts _ holds _ (WorldAction.take slot _ signo) may _ _ _ = on_itself _ _ λ _.
+        either IsStirred (validSigno signo)
+          (λ valid. is_taken slot signo (holds signo (grind_qf only (may, valid)))) λ _. unstirred
+    acts _ _ _ (WorldAction.wakeOrder _ order) _ finds _ _ = on_itself _ _ λ _.
+        stirred {pending = kernel.pending} {picked = kernel.picked} {woken = kernel.spuriouslyWoken}
+          {woken_for = kernel.wokenFor} {readings = kernel.readings} {ending = kernel.groupExit}
+          (as_it_was kernel.groupExit (inl refl)) (inl refl) refl
+          (once_is_apart order λ it member. grind_qf only (all_of_mem _ member finds))
+    acts _ _ _ _ never _ _ _ = absurd (false≢true never)
+
+pub writes_nothing : (it : Subscription) (action : WorldAction) (kernel : State)
+    → may_act it (some action) ≡ true
+    → (actionWrites action kernel ≡ []) × (WorldAction-modelled action ≡ true)
+unfolding actionWrites WorldAction-modelled
+writes_nothing _ (WorldAction.signal _ _) _ _ = (refl, refl)
+writes_nothing _ (WorldAction.take _ _ _) _ _ = (refl, refl)
+writes_nothing _ (WorldAction.wakeOrder _ _) _ _ = (refl, refl)
+writes_nothing _ _ _ never = absurd (false≢true never)
+
+pub races_with_none :
+    (it : Subscription) (action : WorldAction) (real : UserMachine interface State)
+    (pins : List Pin)
+    → may_act it (some action) ≡ true
+    → List.any pins (λ pin.
+      not (UserMachine-yields real pin)
+      && overlap pin.loc (Bytes-loc (actionWrites action real.kernel)))
+      ≡ false
+unfolding overlap Bytes-loc
+races_with_none it action real pins may = rw (writes_nothing it action real.kernel may).0 (
+    false_of_not _ λ on.
+      let (pin, _, races) = mem_of_any _ pins on in
+      false≢true (sym (finds_none pin.loc) ∙ and_right (not (UserMachine-yields real pin)) _ races))
+
+pub contests_nothing : (hit : List ℕ) (threads : List RealThread)
+    → List.map (Thread-contest (List.filter (List.contains (Bytes-loc [])) hit)) threads ≡ threads
+unfolding Bytes-loc
+contests_nothing hit threads =
+    ap (λ place. List.map (Thread-contest place) threads) (filter_none (λ _. false) hit λ _ _. refl)
+    ∙ maps_to_itself (Thread-contest []) Thread-contest_nil threads
+
+pub lands_nothing : (memory : Memory ℕ) → Memory.land memory false [] ≡ memory
+unfolding Memory.land Memory.overwrite Memory.markMissed Contents-write Bytes-loc Table.map
+    Table.get Table.ofFn
+lands_nothing memory = λ i. record memory {
+  prefetched = Table.ofFn λ agent.
+      maps_to_itself (λ it. Prefetched-miss it []) miss_nil (Table.get memory.prefetched agent) i;
+}

@@ -1,0 +1,184 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Expands `macro_rules!` and `cfg`. This crate is proved safe. It has no spec but
+//! `SavedToken`'s format, and is tested on programs.
+//!
+//! A macro takes tokens and writes tokens (see [`syntax::Token`]):
+//!
+//! - A name that a macro wrote has a *mark*. Two variables or labels are the same only if their marks are.
+//! - A `$crate` is a `crate` that knows which crate it means.
+//! - A fragment such as `$x:expr` has brackets, so that it stays one token tree.
+//!
+//! Only calls are replaced. The source around them stays text, since it may have antt in it.
+//!
+//! These can decide which rule matches: a fragment ends where the parser's grammar ends it, a derive
+//! sees no `#[derive]` or ghost field, and a variable named by a keyword has no mark.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod antt_text;
+mod arguments;
+mod bindings;
+mod built_in;
+mod conditions;
+mod contracts;
+mod danger;
+mod derive;
+mod docs;
+mod erase;
+mod fragment;
+mod matcher;
+mod print;
+mod program;
+mod rs_text;
+mod rules;
+mod saved;
+mod splice;
+mod token;
+mod trace;
+mod transcribe;
+mod writers;
+
+pub use conditions::{Conditions, Configuration, TestBelow, Tests, is_fixed_condition};
+pub use contracts::{Binding, Constant};
+pub use danger::{DANGER_MODEL, Lowered, Refusal, SourceMap, lower_danger, lower_danger_in, lower_danger_with};
+pub use derive::{Projection, projections_in};
+pub use erase::{ErasedFile, erase_in_file};
+use limits::Limit;
+pub use rs_text::{find_forbidden_in_rs, rs_tokens, rs_tokens_mapped};
+pub use rules::Macro;
+pub use saved::SavedMacro;
+pub use splice::{Expander, Macros, Origins, Question, Scope, names_in};
+pub use trace::{Home, Traced};
+pub use writers::{Writers, taken_out};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    UnknownMacro,
+    MalformedRules,
+    UnbalancedBrackets,
+    /// Going on could misread the tokens.
+    UnsupportedInput,
+    NoRuleMatches,
+    AmbiguousMatch,
+    MismatchedRepetition,
+    /// In a fragment of the arguments, or in the expansion.
+    Syntax(syntax::Error),
+    WritesContract,
+    TakesContract,
+    NoConstant,
+    ItemInBody,
+    /// It is larger than a file may be.
+    TooLarge,
+    Reached(Limit),
+    LocalAndWaiting,
+    NeedsSource,
+    NotIncluded,
+    NoVariable,
+    Requested,
+    CannotConcatenate,
+    FormatIsNoLiteral,
+    MalformedFormat,
+    MisplacedFormatArgument,
+    MissingFormatArgument,
+    UnusedFormatArgument,
+    OtherCondition,
+    MalformedCondition,
+    MalformedAttribute,
+    MisplacedCondition,
+    MisplacedTest,
+    ErasedBesideContract,
+    MalformedAssembly,
+    Danger(Refusal),
+}
+
+impl Error {
+    pub fn message(self) -> &'static str {
+        match self {
+            Error::UnknownMacro => "no macro with this name is in scope",
+            Error::Danger(refusal) => refusal.message(),
+            Error::MalformedRules => "these rules are malformed, or have an unsupported fragment",
+            Error::UnbalancedBrackets => "a macro's brackets have to match",
+            Error::UnsupportedInput => "a macro can't handle these tokens yet",
+            Error::NoRuleMatches => "no rule of the macro matches these arguments",
+            Error::AmbiguousMatch => "a rule of the macro matches in more than one way",
+            Error::MismatchedRepetition => "the macro's variables don't repeat as its body needs",
+            Error::Syntax(_) => "this macro's arguments or its expansion have a syntax error",
+            Error::WritesContract =>
+                "this macro can't write a contract here; docs/MACROS.md says where one can",
+            Error::NoConstant =>
+                "a `$name` in antt text has to be a number with no sign or suffix, `true`, `false`, or a path like `specs::Order::less`",
+            Error::TakesContract => "a contract can't be passed to a macro",
+            Error::ItemInBody =>
+                "not supported yet: an item in a body, from a macro of a module in that body or one whose call a macro puts together",
+            Error::TooLarge => "this macro's expansion is larger than a file may be",
+            Error::Reached(limit) => limit.message(),
+            Error::LocalAndWaiting =>
+                "not supported yet: a body's own macro, in an item that also calls a macro that a macro defines",
+            Error::NeedsSource =>
+                "not supported yet: `line!`, `column!`, `file!`, `include_str!` or `include_bytes!` in a body, from a macro that is renamed or that a macro names",
+            Error::NotIncluded =>
+                "`include_str!` needs a UTF-8 file, and `include_bytes!` any file, inside the folder of the crate's root, and neither can get its path from a macro",
+            Error::NoVariable => "the build gives no variable of this name, as with `--env`",
+            Error::Requested => "this expands to a `compile_error!`",
+            Error::CannotConcatenate =>
+                "`concat!` takes strings, characters, numbers and booleans, as literals",
+            Error::FormatIsNoLiteral => "a format has to be a string literal, such as `\"{}\"`",
+            Error::MalformedFormat => "this format string is malformed",
+            Error::MisplacedFormatArgument =>
+                "a format's named arguments come last, and each name once",
+            Error::MissingFormatArgument => "this format string has a hole with no argument",
+            Error::UnusedFormatArgument => "this format string doesn't use one of its arguments",
+            Error::OtherCondition => "outside a `.rs` file, the only conditions are `cfg(test)` and, on an item, `cfg(panic = \"unwind\")` or `cfg(panic = \"abort\")`",
+            Error::MalformedCondition => "this condition is malformed",
+            Error::MalformedAttribute => "something follows the end of this attribute",
+            Error::MisplacedCondition => "a `cfg` can't leave this out",
+            Error::MisplacedTest => "`#[test]` goes before a function of a module",
+            Error::ErasedBesideContract =>
+                "not supported yet: a test or a `cfg` in a rule that writes a contract",
+            Error::MalformedAssembly =>
+                "this `asm!` or `global_asm!` is malformed, or uses what isn't supported yet: a `sym` operand, a `const` that isn't an integer literal, a template from a macro, or an operand of `global_asm!`",
+        }
+    }
+}
+
+/// Takes a macro's rules with their brackets, and gives the span of each antt text in them. It refuses a
+/// token that the lexer would split wrongly.
+pub fn check_rule_tokens(input: syntax::Input<'_>) -> Result<Vec<base::Span>, Error> {
+    let (list, texts) = antt_text::read_around_antt(input)?;
+    rules::one_group(list)?;
+
+    let mut spans = Vec::new();
+    for it in &texts {
+        spans.push(antt_text::span_at(it.start, it.text.len())?);
+    }
+    Ok(spans)
+}
+
+/// The steps that one item's calls have left.
+#[derive(Drop)]
+pub(crate) struct Fuel {
+    steps: usize,
+}
+
+impl Fuel {
+    fn spend(&mut self, steps: usize) -> Result<(), Error> {
+        self.steps = self
+            .steps
+            .checked_sub(steps)
+            .ok_or(Error::Reached(Limit::MacroSteps))?;
+        Ok(())
+    }
+
+    /// Fails early, for steps that will be spent later.
+    fn check(&self, steps: usize) -> Result<(), Error> {
+        if steps > self.steps {
+            return Err(Error::Reached(Limit::MacroSteps));
+        }
+        Ok(())
+    }
+}

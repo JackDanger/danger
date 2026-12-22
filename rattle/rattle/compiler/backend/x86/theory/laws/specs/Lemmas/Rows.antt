@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each row writes numbers that fit their places, where it reads such numbers.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.machine.types use Float, Reg, Size, Width
+from Rattle.x64.specs.Exec use synced
+from Rattle.x64.specs.Meaning use
+    alu, alu_writes, bit_writes, dividing, meaning, one_bit, unary, wide
+from Rattle.x64.specs.Mixes use by_top, mixed
+from Rattle.x64.specs.Places use Dst, Result, imm_val, imm_width, narrow, put, rm, to_rm
+from Rattle.x64.specs.State use isa
+from Rattle.x64.specs.Values use Flags, alu_flags, carry, holds, undefined
+from Rattle.x64.specs.Vectors use longer
+from Rattle.x64.types use
+    AluOp, BitOp, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, SyncOp, UnaryOp, WideOp,
+    vector-Long as Long, vector-Mix as Mix
+from Rattle.x64_theory.specs.Lemmas.Bounds use
+    alu_lt, bit_lt, bits-lt, extend-lt, high_half-lt, low_half-lt, not-lt, put-lt, rorx-lt,
+    shift-lt, spread-lt, swap-lt, three_lt
+from Rattle.x64_theory.specs.Lemmas.FloatLanes use fused_lanes-lt
+from Rattle.x64_theory.specs.Lemmas.Floats use
+    float_lane-lt, fused-lt, of_int-lt, to_format-lt, to_int-lt
+from Rattle.x64_theory.specs.Lemmas.Packed use whole-lt
+from Rattle.x64_theory.specs.Lemmas.Quotient use divided_lt
+from Rattle.x64_theory.specs.Lemmas.Shuffles use extract_lt, shuffle_lt, signs_lt
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use
+    FitsDestination, FitsSource, KeepsRanges, OutcomeFits, gives, to_gpr, to_mem, to_vec, to_whole
+from RattleLemmas.Proofs.Lanes.Joining use lanewise3-lt, map_lanes-lt
+from RattleLemmas.Proofs.Tests use lt_of_numerals
+from RattleLemmas.Proofs.Words use cond-lt, fits_register, low_part-lt, replace_low-lt, truncate-lt
+from RattleLemmas.Widths use
+    Width as W, bits, bytes, of_bool, w128, w16, w32, w64, w8, width_of, width_of as the-width_of
+from RattleLemmas.Words use low_part
+from X86.Syntax.General use Sign
+from X86.Syntax.Operand use Length
+from native.Bool use ltb
+from native.List use get_or
+from native.Nat use lt_trans
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ---- widths are at most 64
+
+pub wd : (w : Width) → bits (width w) ≤ 64
+wd Width.W8 = omega
+wd Width.W16 = omega
+wd Width.W32 = omega
+wd Width.W64 = omega
+
+pub sz : (s : Size) → bits (size s) ≤ 64
+sz Size.S32 = omega
+sz Size.S64 = omega
+
+pub nr : (n : Narrow) → bits (narrow n) ≤ 64
+nr Narrow.N8 = omega
+nr Narrow.N16 = omega
+
+pub im : (i : Imm) → bits (imm_width i) ≤ 64
+im (Imm.I8 n) = omega
+im (Imm.I16 n) = omega
+im (Imm.I32 n) = omega
+im (Imm.I64 z) = omega
+
+bytes_word : (w : W) (a : ℕ) → bits w ≤ 64 → a < 256 ^ bytes w → a < 2 ^ 64
+bytes_word w8 a h k = omega
+bytes_word w16 a h k = omega
+bytes_word w32 a h k = omega
+bytes_word w64 a h k = k
+bytes_word w128 a h k = absurd omega
+
+pub word : (w : W) (p : Rm) (a : ℕ) → bits w ≤ 64 → FitsSource (rm w p) a → a < 2 ^ 64
+word w (Rm.Reg r) a h k = k
+word w (Rm.Mem m) a h k = bytes_word w a h k
+
+-- the operand, cut to its width
+pub cut : (w : W) (p : Rm) (a : ℕ) → bits w ≤ 64 → FitsSource (rm w p) a → low_part w a < 2 ^ bits w
+cut w p a h k = low_part-lt w a (word w p a h k)
+
+room : (w : W) (p : Rm) (v : ℕ) → v < 2 ^ 64 → FitsDestination (to_rm w p) v
+room w (Rm.Reg r) v h = h
+room w (Rm.Mem m) v h = tt
+
+Every-some : {A : Type 0} (o : Option A) (w : List Dst) (k : A → Result)
+    → ((t : A) → OutcomeFits w (k t))
+    → OutcomeFits w (o >>= k)
+Every-some none w k h = tt
+Every-some (some t) w k h = h t
+
+sized : (s : Size) {a : ℕ} → a < 2 ^ bits (size s) → a < 2 ^ 64
+sized s = fits_register (size s) (sz s)
+
+written_good : (op : AluOp) (d : Dst) (v : ℕ) (f : Flags)
+    → FitsDestination d v
+    → OutcomeFits (alu_writes op d) (gives v f)
+written_good AluOp.Cmp d v f r = tt
+written_good _ d v f r = (r, tt)
+
+alu-Good : (op : AluOp) (w : W) (d : Dst) (a b : ℕ) (f : Flags)
+    → bits w ≤ 64
+    → ((v : ℕ) → v < 2 ^ 64 → FitsDestination d v)
+    → a < 2 ^ 64
+    → OutcomeFits (alu_writes op d) (alu op w a b f)
+alu-Good op w d a b f h r u = Every-some (carry op f) (alu_writes op d) _ λ c.
+    written_good op d _ (alu_flags op c w (low_part w a) (low_part w b))
+      (r _ (put-lt w a _ h u (alu_lt op c w (low_part w a) (low_part w b))))
+
+unary-Good : (op : UnaryOp) (w : W) (p : Rm) (a : ℕ) (f : Flags)
+    → bits w ≤ 64
+    → a < 2 ^ 64
+    → OutcomeFits [ to_rm w p ] (unary op w a f)
+unary-Good UnaryOp.Not w p a f h u = (room w p _ (put-lt w a _ h u (not-lt w _)), tt)
+unary-Good UnaryOp.Swap w p a f h u = (room w p _ (put-lt w a _ h u (swap-lt w a)), tt)
+unary-Good _ w p a f h u = (room w p _ (put-lt w a _ h u (alu_lt _ 0 w _ _)), tt)
+
+bit_good : (op : BitOp) (s : Size) (d a n : ℕ)
+    → OutcomeFits (bit_writes op (to_gpr d)) (one_bit op (size s) a n)
+bit_good BitOp.Test s d a n = tt
+bit_good op s d a n = (sized s (bit_lt op (size s) _ _), tt)
+
+dividing-Good : (g : Sign) (s : Size) (lo hi b : ℕ)
+    → OutcomeFits {I = isa} [ to_gpr 0, to_gpr 2 ] (dividing g (size s) lo hi b)
+dividing-Good g s lo hi b = go _ (divided_lt g (bits (size s)) hi lo b)
+  where
+    go : (o : Option (ℕ × ℕ))
+        → ((q : ℕ × ℕ) → o ≡ some q → (q.0 < 2 ^ bits (size s)) × (q.1 < 2 ^ bits (size s)))
+        → OutcomeFits {I = isa} [ to_gpr 0, to_gpr 2 ] (o >>= λ r. some ([ r.0, r.1 ], undefined))
+    go none h = tt
+    go (some q) h = (sized s (h q refl).0, (sized s (h q refl).1, tt))
+
+wide-Good : (o : WideOp) (s : Size) (lo hi b : ℕ)
+    → OutcomeFits {I = isa} [ to_gpr 0, to_gpr 2 ] (wide o (size s) lo hi b)
+wide-Good WideOp.Mul s lo hi b =
+    (sized s (low_half-lt _ _ lo b), (sized s (high_half-lt _ _ lo b), tt))
+wide-Good WideOp.Div s lo hi b = dividing-Good Sign.unsigned s lo hi b
+wide-Good WideOp.Idiv s lo hi b = dividing-Good Sign.signed s lo hi b
+wide-Good WideOp.Imul s lo hi b =
+    (sized s (low_half-lt _ _ lo b), (sized s (high_half-lt _ _ lo b), tt))
+
+Bool-lt : (t : Bool) → of_bool t < 2 ^ 8
+Bool-lt true = omega
+Bool-lt false = omega
+
+float_vec : (t : Float) (a : ℕ) → a < 256 ^ bytes (width_of (format t)) → a < 2 ^ 128
+float_vec Float.F32 a h = lt_trans h (lt_of_numerals tt)
+float_vec Float.F64 a h = lt_trans h (lt_of_numerals tt)
+
+guarded : (d : Dst) (t : Bool) (a : ℕ) (f : Flags)
+    → FitsDestination d a
+    → OutcomeFits [ d ] (only_if t a >>= λ v. gives v f)
+guarded d true a f h = (h, tt)
+guarded d false a f h = tt
+
+mixed-lt : (t : Mix) (a b c : ℕ) → mixed 16 t a b c < 2 ^ 128
+mixed-lt Mix.Singles a b c = fused_lanes-lt 16 binary32 a b c
+mixed-lt Mix.Doubles a b c = fused_lanes-lt 16 binary64 a b c
+mixed-lt Mix.Tops a b c = lanewise3-lt 16 w8 by_top a b c
+
+long-sound : (o : Long) → KeepsRanges (longer o)
+unfolding longer
+long-sound (Long.Load d m) =
+    λ vs fit f. guarded (to_whole d.n) (ltb (get_or vs 0 0 + 32) (2 ^ 64)) _ f tt
+long-sound (Long.Store m x) =
+    λ vs fit f. guarded (to_mem m 32) (ltb (get_or vs 0 0 + 32) (2 ^ 64)) _ f tt
+long-sound (Long.Extract d x) = λ vs fit f. (extract_lt Length.v256 128 1 _, tt)
+long-sound (Long.Signs w d x) = λ vs fit f. (signs_lt Length.v256 (width w) _, tt)
+long-sound _ = λ vs fit f. (tt, tt)
+
+pub sound : (o : Op) → KeepsRanges (meaning o)
+unfolding meaning
+sound (Op.Mov s d p) = λ vs fit f. (sized s (cut (size s) p _ (sz s) fit.0), tt)
+sound (Op.Const d v) = λ vs fit f. (truncate-lt w64 v, tt)
+sound (Op.Store w m r) = λ vs fit f. (tt, tt)
+sound (Op.StoreImm m i) = λ vs fit f. (tt, tt)
+sound (Op.Movzx n d p) =
+    λ vs fit f. (fits_register (narrow n) (nr n) (cut (narrow n) p _ (nr n) fit.0), tt)
+sound (Op.Movsx n s d p) = λ vs fit f. (sized s (extend-lt (narrow n) (size s) _), tt)
+sound (Op.Movsxd d p) = λ vs fit f. (extend-lt w32 w64 _, tt)
+sound (Op.Lea s d m) = λ vs fit f. (sized s (low_part-lt (size s) _ fit.0), tt)
+sound (Op.Prefetch m) = λ vs fit f. tt
+sound (Op.Alu op w d p) = λ vs fit f.
+    alu-Good op (width w) (to_gpr d.n) (get_or vs 0 0) (get_or vs 1 0) f (wd w) (λ x l. l) fit.0
+sound (Op.AluTo op w p r) = λ vs fit f.
+    alu-Good op (width w) (to_rm (width w) p) (get_or vs 0 0) (get_or vs 1 0) f (wd w)
+      (room (width w) p) (word (width w) p _ (wd w) fit.0)
+sound (Op.AluImm op p i) = λ vs fit f.
+    alu-Good op (imm_width i) (to_rm (imm_width i) p) (get_or vs 0 0) (imm_val i) f (im i)
+      (room (imm_width i) p) (word (imm_width i) p _ (im i) fit.0)
+sound (Op.Test w p r) = λ vs fit f. tt
+sound (Op.TestImm p i) = λ vs fit f. tt
+sound (Op.Unary op w p) =
+    λ vs fit f. unary-Good op (width w) p (get_or vs 0 0) f (wd w) (word (width w) p _ (wd w) fit.0)
+sound (Op.Shift op s p n) = λ vs fit f. (room (size s) p _ (sized s (shift-lt op (size s) _ _)), tt)
+sound (Op.ShiftCl op s p) = λ vs fit f. (room (size s) p _ (sized s (shift-lt op (size s) _ _)), tt)
+sound (Op.Imul s d p) = λ vs fit f. (sized s (low_half-lt _ _ _ _), tt)
+sound (Op.ImulImm s d p z) = λ vs fit f. (sized s (low_half-lt _ _ _ _), tt)
+sound (Op.Wide op s p) = λ vs fit f.
+    wide-Good op s (low_part (size s) (get_or vs 0 0)) (low_part (size s) (get_or vs 1 0))
+      (low_part (size s) (get_or vs 2 0))
+sound (Op.Mulx s h l p) =
+    λ vs fit f. (sized s (low_half-lt _ _ _ _), (sized s (high_half-lt _ _ _ _), tt))
+sound (Op.Cdq s) = λ vs fit f. (sized s (spread-lt (size s) _), tt)
+sound (Op.Bits op s d p) = λ vs fit f. (sized s (bits-lt op (size s) _), tt)
+sound (Op.Three op s d p r) = λ vs fit f. (sized s (three_lt op (size s) _ _), tt)
+sound (Op.Rorx s d p n) = λ vs fit f. (sized s (rorx-lt (size s) _ n), tt)
+sound (Op.Bit op s d r) = λ vs fit f. bit_good op s d.n (get_or vs 0 0) (get_or vs 1 0)
+sound (Op.Set k p) = λ vs fit f.
+    let a = get_or vs 0 0 in
+    let u = fit.0 in
+    Every-some (holds k f) [ to_rm w8 p ] _
+      λ t. (room w8 p _ (put-lt w8 a (of_bool t) omega (word w8 p a omega u) (Bool-lt t)), tt)
+sound (Op.Cmov k s d p) = λ vs fit f.
+    let a = get_or vs 0 0 in
+    let b = get_or vs 1 0 in
+    let u = fit.0 in
+    let v = fit.1.0 in
+    Every-some (holds k f) [ to_gpr d.n ] _ λ t.
+      (sized s (low_part-lt (size s) (cond t b a) (cond-lt t (word (size s) p b (sz s) v) u)), tt)
+sound (Op.FloatLoad t d m) = λ vs fit f. (float_vec t _ fit.0, tt)
+sound (Op.FloatStore t m x) = λ vs fit f. (tt, tt)
+sound (Op.Movaps d x) = λ vs fit f. (fit.0, tt)
+sound (Op.VecLoad d m) =
+    λ vs fit f. guarded (to_vec d.n) (ltb (get_or vs 0 0 + 16) (2 ^ 64)) _ f fit.1.0
+sound (Op.VecStore m x) =
+    λ vs fit f. guarded (to_mem m 16) (ltb (get_or vs 0 0 + 16) (2 ^ 64)) _ f tt
+sound (Op.ToXmm s d r) =
+    λ vs fit f. (lt_trans (sized s (low_part-lt (size s) _ fit.0)) (lt_of_numerals tt), tt)
+sound (Op.FromXmm s d x) = λ vs fit f. (sized s (truncate-lt (size s) _), tt)
+sound (Op.FloatArith op t d x p) = λ vs fit f.
+    (replace_low-lt (the-width_of (format t)) (get_or vs 0 0) _ fit.0
+        (float_lane-lt _ (format t) _ _),
+      tt)
+sound (Op.Fma t d x p) = λ vs fit f.
+    (replace_low-lt (the-width_of (format t)) (get_or vs 0 0) _ fit.0 (fused-lt (format t) _ _ _),
+      tt)
+sound (Op.MixLanes t d x p) = λ vs fit f. (mixed-lt t _ _ _, tt)
+sound (Op.Ucomis t x p) = λ vs fit f. tt
+sound (Op.IntToFloat t s d x p) = λ vs fit f.
+    (replace_low-lt (the-width_of (format t)) (get_or vs 0 0) _ fit.0
+        (of_int-lt (format t) (size s) _),
+      tt)
+sound (Op.FloatToInt t s d p) = λ vs fit f. (sized s (to_int-lt (format t) (size s) _), tt)
+sound (Op.FloatToFloat t d x p) = λ vs fit f.
+    (replace_low-lt (the-width_of (format t)) (get_or vs 0 0) _ fit.0 (to_format-lt (format t) _),
+      tt)
+sound (Op.Vector by d x p) = λ vs fit f. (whole-lt by (get_or vs 0 0) (get_or vs 1 0), tt)
+sound (Op.ShiftLanes op w d x n) = λ vs fit f. (map_lanes-lt 16 (width w) _ (get_or vs 0 0), tt)
+sound (Op.Pshufd d x n) = λ vs fit f. (shuffle_lt Length.v128 _ n _, tt)
+sound (Op.Signs w d x) = λ vs fit f. (signs_lt Length.v128 (width w) _, tt)
+sound (Op.Long op) = long-sound op
+
+in_bits : (w : Width) (a : ℕ) → a < 256 ^ bytes (width w) → a < 2 ^ bits (width w)
+in_bits Width.W8 a k = omega
+in_bits Width.W16 a k = omega
+in_bits Width.W32 a k = omega
+in_bits Width.W64 a k = k
+
+put_word :
+    (w : Width) (b a : ℕ) → b < 2 ^ 64 → a < 256 ^ bytes (width w) → put (width w) b a < 2 ^ 64
+put_word w b a h k = put-lt (width w) b a (wd w) h (in_bits w a k)
+
+pub synced-sound :
+    (o : SyncOp) (w : Width) (m : Mem) (r : Reg) → KeepsRanges (synced o (width w) m r)
+synced-sound SyncOp.Load w m r = λ vs fit f. (bytes_word (width w) _ (wd w) fit.0, tt)
+synced-sound SyncOp.Swap w m r = λ vs fit f. (put_word w _ _ fit.1.0 fit.0, (tt, tt))
+synced-sound SyncOp.Add w m r = λ vs fit f. (put_word w _ _ fit.1.0 fit.0, (tt, tt))
+synced-sound SyncOp.CompareSwap w m r =
+    λ vs fit f. (cond-lt _ fit.0 (put_word w _ _ fit.0 fit.1.0), (tt, tt))

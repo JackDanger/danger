@@ -1,0 +1,317 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- System calls that show in the trace.
+--
+-- MIR takes a step when the request shows, and another at the reply.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Platform use Exchange, SystemCall, replied, requested
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use the_cache
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use CanAct, IsWithin, Store, patched, seen_by, stores
+from RattleThreads.Build use setting_of
+from RattleThreads.Kernel use
+    Service, Transfer, filled_with, fits_buffers, in_lent, in_ranges, kernel_fills, kernel_writes,
+    request_for, sent_from, transfers
+from RattleThreads.Machine use
+    Process, answered, asking, copying, entered, holding, in_kernel, with_action, with_task
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Lending use
+    SameBeside, filled_is_written, lent_for, still_agrees, written_is_filled
+from RattleThreads.Proofs.Protocol use MayTransfer, same_sent, transfer_in
+from RattleThreads.Proofs.SharingLaws use Local, RetagsFor
+from RattleThreads.Proofs.Steps.Calling use
+    gets_reply, makes_request, still_transfers, writable_is_readable
+from RattleThreads.Proofs.Steps.Invariant use
+    Awaits, Core, Delay, Ghost, IsPoised, MayResume, Premises, WereBuilt, is_plain_answer, living,
+    local_of, scene_of, sequel_of, slice_of, unranked, whole_of, with_bytes
+from RattleThreads.Proofs.Steps.Moves use
+    Followed, assigned_here, changes_local, followed, inside_of, plain_of, renews, seeing,
+    sets_local, sync_of
+from RattleThreads.Proofs.Steps.Serving use
+    changes_task, has_entered, is_living, plainly_answered, poise
+from RattleThreads.Proofs.Steps.Sleepers use naps_of
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {now : Process processor}
+    {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  abbrev pub FollowsSend : processor.Registers → Transfer → (sent : List (List ℕ)) → Type 0
+  FollowsSend registers transfer sent =
+      Followed given id tags delays ghost false
+        (with_task
+          (record now { trace = now.trace ++ [ requested id (request_for transfer sent) ] }) id
+          (in_kernel registers (transfers transfer) (asking sent)))
+        tags
+
+  abbrev pub FollowsReply :
+      processor.Registers → Transfer → (received : List (List ℕ)) (result : ℤ) → Exchange → Type 0
+  FollowsReply registers transfer received result event =
+      Followed given id tags delays ghost false
+        (with_task (record now { trace = now.trace ++ [ replied id event ] }) id
+          (in_kernel registers (transfers transfer)
+            (copying (filled_with transfer.filled received (seen_by now.memory id)) result)))
+        tags
+
+  mod _ {registers : processor.Registers} where
+    -- MIR could make its request now, so the buffers don't race.
+    pub follows_gather : {transfer : Transfer}
+        → now.tasks id ≡ in_kernel registers (transfers transfer) entered
+        → Followed given id tags delays ghost false
+            (with_task now id (
+              in_kernel registers
+                (transfers transfer)
+                (holding (sent_from (seen_by now.memory id) transfer))))
+            tags
+    follows_gather {transfer} is_task =
+        let it = has_entered given id core is_task tt in
+        changes_task given id core
+          (in_kernel registers (transfers transfer)
+            (holding (sent_from (seen_by now.memory id) transfer)))
+          (transfer, refl, poise given id core it, (transfer_in it.serves).0,
+            same_sent (seen_by now.memory id) it.now.cpu.bytes transfer.sent
+              (makes_request given id (inside_of given id core it.is_in) it.awake {code = it.code}
+                {mir = it.mir} (transfer_in it.serves).0).was_seen)
+
+    pub is_holding : {transfer : Transfer} {sent : List (List ℕ)}
+        → now.tasks id ≡ in_kernel registers (transfers transfer) (holding sent)
+        → (it : IsPoised given id (delays id) (slice_of ghost id) registers) × MayTransfer
+            given.build id it.region
+            (sequel_of given id it.region it.code it.mir)
+            it.spare it.now transfer
+          × (sent ≡ sent_from it.now.cpu.bytes transfer)
+    is_holding {transfer} is_task =
+        let (asked, same_service, it, may, was_sent) =
+          is_living given id core is_task λ never. never in
+        let same : asked ≡ transfer = grind_qf only same_service in
+        (it, rw same at may, rw same at was_sent)
+
+    pub follows_stack_use : {transfer : Transfer} {sent : List (List ℕ)}
+        → now.tasks id ≡ in_kernel registers (transfers transfer) (holding sent)
+        → (piece : Store) (new_tags : Tags) → CanAct now.memory id (stores piece)
+        → IsWithin piece.patch (in_lent transfer.lent)
+        → RetagsFor given.build (whole_of (scene_of now tags) ghost) id (stores piece) new_tags
+        → Followed given id tags delays ghost false
+            (with_task
+              (with_action now id (stores piece))
+              id
+              (in_kernel registers (transfers transfer) (holding sent)))
+            new_tags
+    follows_stack_use {transfer} {sent} is_task piece new_tags can_act within retags =
+        let (it, may, was_sent) = is_holding is_task in
+        let inside = inside_of given id core it.is_in in
+        let made = makes_request given id inside it.awake {code = it.code} {mir = it.mir} may in
+        let after = with_action now id (stores piece) in
+        let bytes = patched piece.patch it.now.cpu.bytes in
+        let same : SameBeside transfer.lent it.now.cpu.bytes bytes =
+          λ address is_left. grind_qf only (is_left, within address) in
+        let kept = λ (address : ℕ) (is_sent : in_ranges transfer.sent address ≡ true).
+          same address (made.is_apart address is_sent) in
+        let changed = changes_local given id inside after.memory new_tags now.mapped bytes (
+          (plain_of given id inside).on_action (stores piece) new_tags
+            (λ _ never. absurd (false≢true never),
+              λ address is_written.
+                grind_qf only (made.may_lend address (within address is_written)))
+            can_act retags) in
+        followed given id core false after new_tags
+          (in_kernel registers (transfers transfer) (holding sent)) (delays id) changed.1
+          changed.2.books changed.2.shared (λ _ _. (refl, refl)) (λ _ away. away)
+          (living (transfer, refl,
+            record {
+              region = it.region;
+              spare = it.spare;
+              now = with_bytes it.now bytes;
+              code = it.code;
+              mir = it.mir;
+              is_in = changed.2.is_in;
+              awake = ap (λ (world : World). naps_of id world.sleepers) changed.3 ∙ it.awake;
+              has_registers = it.has_registers;
+              has_delay = it.has_delay;
+            },
+            still_transfers may bytes same kept,
+            was_sent ∙ sym (same_sent bytes it.now.cpu.bytes transfer.sent kept)))
+          (inr (inr (inr (refl, refl))))
+
+    pub follows_send : {transfer : Transfer} {sent : List (List ℕ)}
+        → now.tasks id ≡ in_kernel registers (transfers transfer) (holding sent)
+        → FollowsSend registers transfer sent
+    follows_send {transfer} is_task =
+        let (it, may, was_sent) = is_holding is_task in
+        let sent = sent_from it.now.cpu.bytes transfer in
+        let made =
+          makes_request given id (inside_of given id core it.is_in) it.awake {code = it.code}
+            {mir = it.mir} may in
+        subst (FollowsSend registers transfer) (sym was_sent) (
+          followed given id core false
+            (record now { trace = now.trace ++ [ requested id (request_for transfer sent) ] }) tags
+            (in_kernel registers (transfers transfer) (asking sent)) unranked made.logged.moves
+            made.logged.is_inside.books made.logged.is_inside.shared (λ _ _. (refl, refl))
+            (λ _ away. away)
+            (living (record {
+              region = it.region;
+              spare = it.spare;
+              now = made.state;
+              is_in = made.logged.is_inside.is_in;
+              awake = made.logged.is_awake;
+              has_asked =
+                  subst
+                    (λ own.
+                      Awaits given id it.region it.spare own made.state sent (transfers transfer))
+                    it.has_registers made.has_asked;
+            }))
+            (inl refl))
+
+    pub follows_reply : {transfer : Transfer} {sent : List (List ℕ)}
+        → now.tasks id ≡ in_kernel registers (transfers transfer) (asking sent)
+        → (row : SystemCall) (received : List (List ℕ)) (result : ℤ) (event : Exchange)
+        → event ≡ record {
+          request = request_for transfer sent;
+          received = received;
+          result = result;
+        }
+        → given.build.host.system_calls transfer.name ≡ some row
+        → row.allows now.trace event ≡ true
+        → fits i64 result ≡ true
+        → fits_buffers transfer.filled received ≡ true
+        → FollowsReply registers transfer received result event
+    follows_reply {transfer} {sent} is_task row received result event is_event is_row allowed
+          is_small fit =
+        let it = is_living given id core is_task λ never. never in
+        let exchange : Exchange = record {
+          request = request_for transfer sent;
+          received = received;
+          result = result;
+        } in
+        let got =
+          gets_reply given id (inside_of given id core it.is_in) it.awake it.has_asked row received
+            result (sym (given.same_calls transfer.name) ∙ is_row)
+            (ap (row.allows ghost.world.trace) (sym is_event)
+              ∙ given.ignores_refusals transfer.name row ghost.world.trace event is_row
+              ∙ ap (λ trace. row.allows trace event) core.books.same_trace
+              ∙ allowed)
+            is_small fit in
+        subst (FollowsReply registers transfer received result) (sym is_event) (
+          followed given id core false (record now { trace = now.trace ++ [ replied id exchange ] })
+            tags
+            (in_kernel registers (transfers transfer)
+              (copying (filled_with transfer.filled received (seen_by now.memory id)) result))
+            unranked got.logged.moves got.logged.is_inside.books got.logged.is_inside.shared
+            (λ _ _. (refl, refl)) (λ _ away. away) (living got.is_copying) (inl refl))
+
+    mod _ {service : Service} {wanted : ℕ → ℕ} {result : ℤ}
+        (is_task : now.tasks id ≡ in_kernel registers service (copying wanted result)) where
+      pub follows_copy : (piece : Store) (new_tags : Tags)
+          → CanAct now.memory id (stores piece)
+          → IsWithin piece.patch (kernel_writes service)
+          → RetagsFor given.build (whole_of (scene_of now tags) ghost) id (stores piece) new_tags
+          → Followed given id tags delays ghost false
+              (with_task
+                (with_action now id (stores piece))
+                id
+                (in_kernel registers service (copying wanted result)))
+              new_tags
+      follows_copy piece new_tags can_act within retags =
+          let it = is_living given id core is_task λ never. never in
+          let inside = inside_of given id core it.is_in in
+          let after = with_action now id (stores piece) in
+          let changed =
+            changes_local given id inside after.memory new_tags now.mapped
+              (patched piece.patch it.bytes)
+              ((plain_of given id inside).on_action (stores piece) new_tags
+                (λ _ never. absurd (false≢true never),
+                  λ address is_written. it.may_fill address (within address is_written))
+                can_act retags) in
+          followed given id core false after new_tags
+            (in_kernel registers service (copying wanted result)) (delays id) changed.1
+            changed.2.books changed.2.shared (λ _ _. (refl, refl)) (λ _ away. away)
+            (living (record {
+              region = it.region;
+              spare = it.spare;
+              final = it.final;
+              bytes = patched piece.patch it.bytes;
+              is_in = changed.2.is_in;
+              awake = ap (λ (world : World). naps_of id world.sleepers) changed.3 ∙ it.awake;
+              has_delay = it.has_delay;
+              may_read = it.may_read;
+              may_fill = it.may_fill;
+              is_transfer = it.is_transfer;
+              may_lend = it.may_lend;
+              will_have = λ address is_left. grind_qf only (it.will_have address is_left,
+                  within address, written_is_filled service address is_left);
+              in_sync = it.in_sync;
+              goes_on = it.goes_on;
+            }))
+            (inr (inr (inr (refl, refl))))
+
+      pub follows_last_copy :
+          ((address : ℕ)
+            → kernel_fills service address ≡ true
+            → seen_by now.memory id address ≡ wanted address)
+          → Followed given id tags delays ghost false
+              (with_task now id (in_kernel registers service (answered result)))
+              tags
+      follows_last_copy has_all =
+          let it = is_living given id core is_task λ never. never in
+          let setting = setting_of given.build it.region in
+          let is_final : SameBeside (lent_for service) it.final.cpu.bytes it.bytes =
+            λ address is_left.
+              by_test (kernel_fills service address)
+                (λ is_filled. grind_qf only (is_filled, it.will_have address is_left,
+                  has_all address is_filled,
+                  (plain_of given id (inside_of given id core it.is_in)).sees address (
+                    grind_qf only (
+                      writable_is_readable setting it.final.memory it.final.touched address
+                        (it.may_fill address (filled_is_written service address is_filled))))))
+                λ is_not. grind_qf only (is_not, it.will_have address is_left) in
+          let last = with_bytes it.final it.bytes in
+          let inside = inside_of given id core it.is_in in
+          let in_sync =
+            still_agrees setting it.final.memory (lent_for service) it.may_lend
+              ((the_cache processor setting).Describes it.final.tables) it.final.cpu.bytes it.bytes
+              is_final it.in_sync in
+          let once = (sync_of given id inside in_sync).on_nothing in
+          let seen = seeing given id last once.0 in
+          let own = local_of it.region it.spare seen in
+          let changed =
+            sets_local given id core.books tags (some own) ghost.tables core.books.tables_built
+              λ found same.
+                subst (λ (found : Local processor). WereBuilt given found.tables)
+                  (some-injective own found same) core.books.tables_built in
+          let synced =
+            renews given id core.books it.region it.spare last once.0
+              (plain_of given id inside).others_update (whole_of (scene_of now tags) ghost)
+              once.1 in
+          followed given id core false now tags (in_kernel registers service (answered result))
+            unranked changed.1 changed.0 once.1 (λ _ _. (refl, refl)) (λ _ away. away)
+            (living (
+              plainly_answered given id service result
+                (ap (λ it. is_plain_answer it result) it.is_transfer.1)
+                (record {
+                  region = it.region;
+                  spare = it.spare;
+                  now = seen;
+                  is_in = record {
+                    thread = it.is_in.thread;
+                    own = assigned_here ghost.locals id (some own);
+                    frames = it.is_in.frames;
+                    has_spare = it.is_in.has_spare;
+                  };
+                  awake = λ _. it.awake;
+                  goes_on = λ found same.
+                      subst
+                        (λ found.
+                          MayResume given id it.region it.spare unranked registers found seen)
+                        (sym same) (it.goes_on it.bytes seen is_final synced);
+                })))
+            (inr (inr (inr (sym it.has_delay, refl))))

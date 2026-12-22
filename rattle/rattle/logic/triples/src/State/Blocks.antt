@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The machine's side of the blocks, apart from their contents.
+
+mod Blocks {𝓁} where
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleAssertions.Ghost {𝓁} use Table, each_below
+from RattleAssertions.Quantifiers use exists, given
+from RattleAssertions.Shares use Piece, Share, half, whole
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId, Pointer
+from RattleMemory.Memory use
+    Block, BlockKind, ThreadId, has_address, is_pages, pages, pointer_into, stack, static,
+    thread_local
+from RattleTriples.Memory {𝓁} use
+    BlockState, Machine, ThreadLocal, address_at, freed, in_use, unmade
+from RattleTriples.State.Bytes {𝓁} use Shapes
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ ⦃R : Resources⦄ where
+  -- One half of every variable of a table, which is how the machine follows their values.
+  abbrev pub halves : {X : Type 0} → Table X → (ℕ → X) → Assertion
+  halves T f = T.owns λ i _ _. some (half whole, f i)
+
+  abbrev pub halves_from : {X : Type 0} → Table X → X → ℕ → Assertion
+  halves_from T x n = T.owns λ i _ _. cond (leb n i) (some (half whole, x)) none
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  abbrev pub addresses_at : Share → (start size : ℕ) → Assertion
+  addresses_at q start size = each_below size λ i. address_at q (start + i)
+
+  -- The addresses that no live block has.
+  abbrev pub Spare : Type 0
+  Spare = ℕ → Option (Unit {0})
+
+  abbrev pub spare_cell : Option (Unit {0}) → Piece (Unit {0})
+  spare_cell none = none
+  spare_cell (some f) = some (whole, f)
+
+  abbrev pub spare : Spare → Assertion
+  spare s = M.addresses.owns λ a _ _. spare_cell (s a)
+
+  -- Every address but some that are in use.
+  unfoldable pub spare_addresses : (InUse : ℕ → Type 0) → Assertion
+  spare_addresses InUse = exists λ (s : Spare). given ((a : ℕ) → s a ≡ none → InUse a) (spare s)
+
+-- The kind and addresses of each static's and thread local's block, live or not.
+abbrev pub Labels : Type 0
+Labels = BlockId → Option (BlockKind × Range)
+
+abbrev pub local_with : StaticId → List ThreadLocal → Option ThreadLocal
+local_with id [] = none
+local_with id (l ∷ rest) = cond (eqb l.id id) (some l) (local_with id rest)
+
+abbrev pub local_in : BlockId → Range → StaticId → ThreadLocal
+local_in b r id = record { id = id; pointer = pointer_into b r.start; size = r.size }
+
+-- The thread's list has every block of its own.
+abbrev pub Complete : Labels → ThreadId → List ThreadLocal → Type 0
+Complete labels owner locals =
+    (b : BlockId) (r : Range) (id : StaticId)
+    → labels b ≡ some (thread_local id owner, r)
+    → local_with id locals ≡ some (local_in b r id)
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  unfoldable pub locals_state : Labels → Assertion
+  locals_state labels = exists λ (lists : ThreadId → List ThreadLocal).
+      given ((t : ThreadId) → Complete labels t (lists t))
+        (M.locals.owns λ t _ _. some (half whole, lists t))
+
+abbrev pub occupies : Option Block → (address : ℕ) → Bool
+occupies none _ = false
+occupies (some it) a = has_address it a
+
+abbrev pub InUse : Shapes → (address : ℕ) → Type 0
+InUse s a = (b : BlockId) × (occupies (s b) a ≡ true)
+
+abbrev pub AreApart : Shapes → Type 0
+AreApart s = (i j a : ℕ) → occupies (s i) a ≡ true → occupies (s j) a ≡ true → i ≡ j
+
+abbrev pub EmptyPagesWritable : Shapes → Type 0
+EmptyPagesWritable s =
+    (b : BlockId) (it : Block)
+    → s b ≡ some it
+    → is_pages it.kind ≡ true
+    → it.addresses.size ≡ 0
+    → it.writable ≡ true
+
+abbrev pub is_exposed : Option Block → Bool
+is_exposed none = false
+is_exposed (some it) = it.exposed
+
+abbrev pub label_by : BlockKind → Range → Option (BlockKind × Range)
+label_by stack _ = none
+label_by pages _ = none
+label_by kind addresses = some (kind, addresses)
+
+abbrev pub label_of : Option Block → Option (BlockKind × Range)
+label_of none = none
+label_of (some it) = label_by it.kind it.addresses
+
+-- Until a block exists, the machine has the cells of all its accesses.
+abbrev pub unborn_piece : Option Block → Piece Bool
+unborn_piece none = some (whole, false)
+unborn_piece (some _) = none
+
+abbrev pub description : Block → BlockState
+description it = cond it.live (in_use (it.kind, it.addresses)) (freed (it.kind, it.addresses))
+
+abbrev pub block_piece : Option Block → Piece BlockState
+block_piece none = some (whole, unmade)
+block_piece (some it) = some (half whole, description it)
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  abbrev pub exposures_state : (BlockId → Bool) → Assertion
+  exposures_state flag =
+      exists
+        λ (f : BlockId → Share). M.exposures.owns λ b _ _. some (cond (flag b) (f b) whole, flag b)
+
+  unfoldable pub layout_state : Shapes → Assertion
+  layout_state s = given (AreApart s × EmptyPagesWritable s) (
+      M.accesses.owns (λ b _ _. unborn_piece (s b))
+      ∗ M.blocks.owns (λ b _ _. block_piece (s b))
+      ∗ exposures_state (λ b. is_exposed (s b))
+      ∗ spare_addresses (InUse s))
+
+  abbrev pub StaticsPlaced : Labels → Type 0
+  StaticsPlaced labels =
+      (id : StaticId) (p : Pointer)
+      → M.static_pointer id ≡ some p
+      → ((b : BlockId) × (r : Range) × (labels b ≡ some (static id, r)))
+        × ((b : BlockId) (r : Range) → labels b ≡ some (static id, r) → pointer_into b r.start ≡ p)
+
+  abbrev pub lasting_state : Labels → Assertion
+  lasting_state labels = given (StaticsPlaced labels) (locals_state labels)
+
+  unfoldable pub blocks_state : Shapes → Assertion
+  blocks_state s = layout_state s ∗ lasting_state λ b. label_of (s b)

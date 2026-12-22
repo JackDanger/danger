@@ -1,0 +1,780 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running lowering's derivation, the refinement and the back end's code side by side.
+--
+-- Mid holds the same bytes for a whole stretch, while the code may touch only those that MIR has so
+-- far. So the refinement is kept for every larger set of bytes at once.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Boundary use AfterCall, AtReturn, IsAt, IsReadyFor
+from Rattle.o3_interface.specs.Emitted use Emitted, HoldsNext, Performs, Runs, RunsInFrame
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, IsSane, Scene, Shows, processor_of, space
+from Rattle.o3_interface.specs.Held use Held, IsMonotone, memory_of, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use
+    EveryStep, Follows, IsDropped, IsFrom, Leads, MirState, Points, Resumes, Soon, SpillsArePrivate,
+    Stops, beside, held_at, is_impossible, leads_now, may_read, memory_at, mir_of, names_symbol
+from Rattle.o3_interface.specs.Names use Action, Callee, to_symbol
+from Rattle.o3_refinement.specs.Lemmas.Plans use IsPlanned, RestsOrCalls, as_plan
+from Rattle.o3_refinement.specs.Lemmas.Running use
+    avoids_spills, grants_spills, is_bounded, is_sane, is_within, leaves_rom, may_write, runs_reach,
+    words_are_small
+from Rattle.o3_refinement.specs.Lemmas.Stretches use
+    IfSteps, IsStop, LeadsToEnd, StopsWithin, leads_ends, leads_then, step_leads, steps_with,
+    stop_is_last, stops_after_step, stops_sooner, ≼_refl, ≼_trans
+from Rattle.o3_refinement.specs.Lemmas.Weight use heavier_or_same, weight, weight_grows
+from Rattle.wide_run.specs.Lemmas.Endless use explains_after
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Ends, Explains, Fun, IsCallOrReturn, Junk, LeavesRom,
+    MayDo, MayDoLikewise, Mem, Refinement, call, comes_now, ends_later, ends_now, go, refill, ret,
+    stuck
+from RattleFunction.Function use CallsThen
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Simulation use Reaches, State
+from RattleLemmas.Memory use unmapped
+from native.Bool use leb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- All that is fixed while one call of the function runs.
+pub record Halves (scene : Scene) : Type 1 where
+  pub frame : Frame scene
+  pub source : Fun
+  pub target : Fun
+  pub Done : State (processor_of scene) → Type 0
+  pub points : Points source
+  pub emitted : Emitted frame target
+  pub Given : Mem → Type 0
+  pub refines : Refinement Given source target
+  pub source_is_monotone : IsMonotone source
+  pub target_is_monotone : IsMonotone target
+
+mod _ {scene : Scene} (it : Halves scene) where
+  abbrev pub Moment : Type 0
+  Moment = State (processor_of scene)
+
+  abbrev pub OrDropped : (it.source.S → Bytes → Type 0) → it.source.S → Bytes → Type 0
+  OrDropped Holds s bytes = Holds s bytes ⊎ IsDropped it.frame it.source s bytes
+
+  abbrev pub IsPossible : Act it.source.S → Type 0
+  IsPossible action = is_impossible scene.names action ≡ false
+
+  pub is_not_dropped : (steps : ℕ) (s : it.source.S) (bytes : Bytes) (held : Held)
+      → IsDropped it.frame it.source s bytes
+      → ¬ (StopsWithin it.source IsPossible steps s (memory_of (space it.frame) held bytes))
+  is_not_dropped zero _ _ _ _ never = never
+  is_not_dropped (suc steps) _ _ held dropped stops = by _ (dropped held) stops
+    where
+      by : (action : Act it.source.S)
+          → is_impossible scene.names action ≡ true
+          → ¬ (IfSteps IsPossible (StopsWithin it.source IsPossible steps) action)
+      by (call _ _ _) is possible = cc only (is, possible)
+      by _ never _ = cc only never
+
+  -- The source has come to a state of which `Holds`, and the target to wherever the processor is.
+  pub record Tracks (now : MirState) (Holds : it.source.S → Bytes → Type 0) (cpu : CpuOf scene)
+      : Type 0 where
+    pub start : Junk → it.source.S
+    pub first : Bytes
+    pub target : it.target.S
+    pub bytes : Bytes
+    pub rank : ℕ
+    pub is_private : SpillsArePrivate it.frame now.memory
+    pub leads : (junk : Junk)
+        → Leads
+            (space it.frame)
+            it.source
+            (held_at it.frame now)
+            (OrDropped Holds)
+            (start junk)
+            first
+    pub holds : it.emitted.Holds rank target bytes cpu
+    pub explains : (more : Held)
+        → held_at it.frame now ≼ more
+        → Explains it.source it.target it.refines.R start
+            (memory_of (space it.frame) more first)
+            target
+            (memory_of (space it.frame) more bytes)
+
+  abbrev pub IsTracked : Moment → Type 0
+  IsTracked now =
+      (point : it.points.At (mir_of scene now)) × Tracks (mir_of scene now)
+        (it.points.Related point) now.cpu
+
+  abbrev pub Rests : Moment → Type 0
+  Rests now = it.Done now ⊎ IsTracked now
+
+  -- The way to the next point, through any calls of functions.
+  abbrev pub Planned : Moment → Type 0
+  Planned = IsPlanned (processor_of scene) scene.host.setting Rests
+
+  abbrev pub memory_with : Held → Bytes → Mem
+  memory_with = memory_of (space it.frame)
+
+  -- What a caller wants to know at the next point.
+  pub record Measure : Type 1 where
+    pub IsIndifferent : Type 0
+    pub least : ℕ  -- MIR's steps, once it has moved
+    pub instructions : ℕ
+    pub rank : ℕ
+    pub held : Held
+    pub left : ℕ  -- the source's steps before it stops, once it has moved
+
+  mod _ (measure : Measure) where
+    abbrev pub Lags : (mid : Bool) → MirState → (it.source.S → Bytes → Type 0) → Type 0
+    Lags mid now Holds =
+        measure.held ≼ held_at it.frame now
+        × ((weight measure.held (2 ^ 64) < weight (held_at it.frame now) (2 ^ 64))
+            ⊎ ((s : it.source.S) × (bytes : Bytes) × Holds s bytes
+                × StopsWithin it.source IsPossible (cond mid measure.left (suc measure.left)) s
+                    (memory_with measure.held bytes)))
+
+    abbrev pub Gains : (count rank : ℕ) → Type 0
+    Gains count rank =
+        measure.IsIndifferent ⊎ (measure.instructions < count) ⊎ (rank < measure.rank)
+
+    abbrev pub Progress :
+        (mid : Bool) → MirState → (it.source.S → Bytes → Type 0) → (count rank : ℕ) → Type 0
+    Progress mid now Holds count rank =
+        Gains count rank ⊎ ((rank ≡ measure.rank) × Lags mid now Holds)
+
+    abbrev LosesNothing : (count rank : ℕ) → Type 0
+    LosesNothing count rank =
+        measure.IsIndifferent ⊎ (measure.instructions < count) ⊎ (rank ≤ measure.rank)
+
+    gains : (count rank made new_count new_rank : ℕ)
+        → measure.instructions ≤ count
+        → LosesNothing count rank
+        → count + made ≤ new_count
+        → (0 < made) ⊎ (new_rank < rank)
+        → Gains new_count new_rank
+    gains _ _ _ _ _ _ (inl any) _ _ = inl any
+    gains _ _ _ _ _ _ (inr (inl more)) later _ = inr (inl (omega only (more, later)))
+    gains _ _ _ _ _ passed (inr (inr _)) later (inl made) =
+        inr (inl (omega only (passed, later, made)))
+    gains _ _ _ _ _ _ (inr (inr most)) _ (inr lower) = inr (inr (omega only (most, lower)))
+
+    gain_is_no_loss : (count rank : ℕ) → Gains count rank → LosesNothing count rank
+    gain_is_no_loss _ _ (inl any) = inl any
+    gain_is_no_loss _ _ (inr (inl more)) = inr (inl more)
+    gain_is_no_loss _ _ (inr (inr lower)) = inr (inr (omega only lower))
+
+    gains_later : (count later rank : ℕ) → count ≤ later → Gains count rank → Gains later rank
+    gains_later _ _ _ _ (inl any) = inl any
+    gains_later _ _ _ grown (inr (inl more)) = inr (inl (omega only (grown, more)))
+    gains_later _ _ _ _ (inr (inr lower)) = inr (inr lower)
+
+    at_least_one : (flag : Bool) (s : it.source.S) (m : Mem)
+        → StopsWithin it.source IsPossible (cond flag measure.left (suc measure.left)) s m
+        → StopsWithin it.source IsPossible (suc measure.left) s m
+    at_least_one true s m stops = stops_sooner it.source IsPossible measure.left s m stops
+    at_least_one false _ _ stops = stops
+
+    mod _ (Holds : it.source.S → Bytes → Type 0) (mid : Bool) (now : MirState) where
+      progress_is_no_loss :
+          (count rank : ℕ) → Progress mid now Holds count rank → LosesNothing count rank
+      progress_is_no_loss count rank (inl gained) = gain_is_no_loss count rank gained
+      progress_is_no_loss _ _ (inr (same, _)) = inr (inr (omega only same))
+
+      lags_after_mir : (later : MirState)
+          → held_at it.frame now ≼ held_at it.frame later
+          → Lags mid now Holds
+          → Lags mid later Holds
+      lags_after_mir later grows (grown, lag) =
+          (≼_trans measure.held (held_at it.frame now) (held_at it.frame later) grown grows,
+            elim lag [
+              | inl heavier ↦ inl (
+                  omega only (heavier,
+                    weight_grows (held_at it.frame now) (held_at it.frame later) grows (2 ^ 64)))
+              | inr stops ↦ inr stops
+            ])
+
+      lags_after_mid : (Next : it.source.S → Bytes → Type 0)
+          → ((s : it.source.S) (bytes : Bytes)
+              → Holds s bytes
+              → EveryStep
+                  (Leads (space it.frame) it.source (held_at it.frame now) Next)
+                  (it.source.act s (memory_at it.frame now bytes)))
+          → Lags mid now Holds
+          → Lags true now Next
+      lags_after_mid _ _ (grown, inl heavier) = (grown, inl heavier)
+      lags_after_mid Next steps (grown, inr (s, bytes, holds, stops)) = (grown,
+          elim (heavier_or_same measure.held (held_at it.frame now) grown (2 ^ 64)
+            (is_bounded it.frame now)) [
+              | inl heavier ↦ inl heavier
+              | inr same ↦ inr (
+                  stops_after_step (space it.frame) it.source it.source_is_monotone
+                    (held_at it.frame now) measure.held same Next IsPossible s bytes measure.left
+                    (at_least_one mid s _ stops) _ refl (steps s bytes holds))
+            ])
+
+      lags_at_point : (Next : it.source.S → Bytes → Type 0)
+          → ((s : it.source.S) (bytes : Bytes) → Holds s bytes → Next s bytes)
+          → Lags mid now Holds
+          → Lags mid now Next
+      lags_at_point _ _ (grown, inl heavier) = (grown, inl heavier)
+      lags_at_point _ implies (grown, inr (s, bytes, holds, stops)) =
+          (grown, inr (s, bytes, implies s bytes holds, stops))
+
+      lags_when_kept : (Kept : it.source.S → Bytes → Type 0)
+          → ((s : it.source.S) (bytes : Bytes) → Holds s bytes → OrDropped Kept s bytes)
+          → Lags mid now Holds
+          → Lags mid now Kept
+      lags_when_kept _ _ (grown, inl heavier) = (grown, inl heavier)
+      lags_when_kept _ split (grown, inr (s, bytes, holds, stops)) = elim (split s bytes holds) [
+        | inl kept ↦ (grown, inr (s, bytes, kept, stops))
+        | inr dropped ↦ absurd (is_not_dropped _ s bytes measure.held dropped stops)
+      ]
+
+  pub record Aim : Type 1 where
+    pub Goal : Moment → Type 0
+    pub steps : ℕ
+    pub measure : Measure
+    pub when_done : (now : Moment) → it.Done now → Goal now
+    pub when_calling : (now : Moment)
+        → steps < now.steps
+        → measure.instructions < now.instructions
+        → CallsThen (processor_of scene) scene.host.setting Planned now
+        → Goal now
+    pub at_point : (now : Moment) (tracked : IsTracked now)
+        → measure.least ≤ now.steps
+        → steps ≤ now.steps
+        → measure.instructions ≤ now.instructions
+        → Progress measure true
+            (mir_of scene now)
+            (it.points.Related tracked.0)
+            now.instructions tracked.1.rank
+        → Soon scene Goal now
+
+  pub record Passed (aim : Aim) (mir : Bool) (taken count : ℕ) : Type 0 where
+    pub if_moved : mir ≡ true → aim.measure.least ≤ taken
+    pub after_move : aim.measure.least ≤ suc aim.steps
+    pub steps : aim.steps ≤ taken
+    pub instructions : aim.measure.instructions ≤ count
+
+  passed_later : {aim : Aim} (mir moves : Bool) (steps count new_steps new_count : ℕ)
+      → Passed aim mir steps count
+      → (moves ≡ true → steps < new_steps)
+      → steps ≤ new_steps
+      → count ≤ new_count
+      → Passed aim (mir || moves) new_steps new_count
+  passed_later true _ _ _ _ _ passed _ stepped executed = record {
+    if_moved = λ _. omega only (passed.if_moved refl, stepped);
+    after_move = passed.after_move;
+    steps = omega only (passed.steps, stepped);
+    instructions = omega only (passed.instructions, executed);
+  }
+  passed_later false _ _ _ _ _ passed moved stepped executed = record {
+    if_moved = λ moves. omega only (passed.after_move, passed.steps, moved moves);
+    after_move = passed.after_move;
+    steps = omega only (passed.steps, stepped);
+    instructions = omega only (passed.instructions, executed);
+  }
+
+  abbrev pub planning : Moment → Aim
+  planning origin = record {
+    Goal =
+        RestsOrCalls (processor_of scene) scene.host.setting Rests origin.steps origin.instructions;
+    steps = origin.steps;
+    measure = record {
+      IsIndifferent = Unit {0};
+      least = 0;
+      instructions = origin.instructions;
+      rank = 0;
+      held = λ _. unmapped;
+      left = 0;
+    };
+    when_done = λ _ is_done. inl (inl is_done);
+    when_calling = λ _ stepped executed calls. inr ((stepped, executed), calls);
+    at_point = λ _ tracked _ _ _ _. Reaches.arrives (inl (inr tracked));
+  }
+
+  pub passed_origin : (origin : Moment) (mir : Bool) (steps count : ℕ)
+      → origin.steps ≤ steps
+      → origin.instructions ≤ count
+      → Passed (planning origin) mir steps count
+  passed_origin _ _ _ _ stepped executed = record {
+    if_moved = λ _. omega only;
+    after_move = omega only;
+    steps = stepped;
+    instructions = executed;
+  }
+
+  -- ## One step of the target
+
+  pub executes :
+      {Goal : Moment → Type 0} (now : MirState) (cpu : CpuOf scene) (count rank : ℕ)
+      (target : it.target.S) (bytes : Bytes) (next : Junk → it.target.S) (after : Mem)
+      → SpillsArePrivate it.frame now.memory
+      → it.emitted.Holds rank target bytes cpu
+      → it.target.act target (memory_at it.frame now bytes) ≡ go next after
+      → ((made : ℕ) (later : CpuOf scene) (new_count : ℕ)
+          → new_count ≡ count + made
+          → HoldsNext it.frame it.target it.emitted.Holds rank next after.at made later
+          → Soon scene Goal (beside scene now later new_count))
+      → Soon scene Goal (beside scene now cpu count)
+  executes now cpu count rank target bytes _ _ is_private holds went rest =
+      runs_reach it.frame now count rest (
+        subst (Performs it.frame it.target it.emitted.Holds rank (held_at it.frame now) bytes cpu)
+          went
+          (it.emitted.performs rank (held_at it.frame now) target bytes cpu
+            (avoids_spills it.frame now) holds)
+          (may_read scene now) (may_write it.frame now) (is_within it.frame now)
+          (grants_spills it.frame now is_private))
+
+  -- ## An impossible call
+
+  mod _ (callee : Callee) (words : List ℕ) (bytes : Bytes) where
+    is_ready : (readable : ℕ → Bool) (action : Action)
+        → names_symbol action ≡ true
+        → IsReadyFor it.frame callee words action readable bytes
+    is_ready _ (to_symbol _) _ = tt
+    is_ready _ _ never = absurd (cc only never)
+
+    is_never_at : (cpu : CpuOf scene) (action : Action)
+        → names_symbol action && leb (2 ^ 64) (get_or words 0 0) ≡ true
+        → ¬ (IsAt it.frame callee words action bytes cpu)
+    is_never_at cpu (to_symbol _) is_large jumped =
+        let is_small =
+          subst AreWords jumped.has_words (words_are_small it.frame cpu callee.parameters) 0 in
+        grind_qf only (is_large, is_small)
+    is_never_at _ _ never _ = cc only never
+
+  pub never_calls :
+      {Goal : Moment → Type 0} (now : MirState) (cpu : CpuOf scene) (count rank : ℕ) (bytes : Bytes)
+      (number : ℕ) (words : List ℕ) (next : List ℕ → Junk → it.target.S)
+      → SpillsArePrivate it.frame now.memory
+      → is_impossible scene.names (call number words next) ≡ true
+      → Performs it.frame it.target it.emitted.Holds rank
+          (held_at it.frame now)
+          bytes cpu
+          (call number words next)
+      → Soon scene Goal (beside scene now cpu count)
+  never_calls now _ count _ bytes number words _ is_private impossible performs =
+      let callee = scene.names.callee number in
+      runs_reach it.frame now count
+        (λ _ before _ _. elim [
+          | inl stopped ↦ absurd (grind_qf only (impossible, stopped.are_words 0))
+          | inr (at_call, _, _) ↦
+              absurd (is_never_at callee words bytes before callee.action impossible at_call.1)
+        ])
+        (performs (may_read scene now) (may_write it.frame now)
+          (grants_spills it.frame now is_private)
+          (is_ready callee words bytes (may_read scene now) callee.action
+            (grind_qf only impossible)))
+
+  -- ## The end of a stretch
+
+  abbrev Refined :
+      MirState → Bytes → (List ℕ → Junk → it.source.S) → (List ℕ → Junk → it.target.S) → Type 0
+  Refined now bytes next next' =
+      (results : List ℕ) (new : Bytes) (around : Around) (junk : Junk)
+      → AreWords results
+      → AreBytes new
+      → LeavesRom (memory_at it.frame now bytes) new
+      → it.refines.R (next results) (next' results junk)
+          (refill (memory_at it.frame now bytes) new around)
+
+  -- The source stops with this action, and the target is about to take the same one.
+  abbrev Handled : Aim → MirState → Bytes → Act it.source.S → Type 0
+  Handled aim now bytes (call number words next) =
+      (cpu : CpuOf scene) (count rank : ℕ) (next' : List ℕ → Junk → it.target.S)
+      → aim.measure.instructions ≤ count
+      → LosesNothing aim.measure count rank
+      → Shows it.frame bytes cpu
+      → Performs it.frame it.target it.emitted.Holds rank (held_at it.frame now) bytes cpu
+          (call number words next')
+      → Refined now bytes next next'
+      → Soon scene aim.Goal (beside scene now cpu count)
+  Handled aim now bytes (ret words) =
+      (cpu : CpuOf scene) (count : ℕ)
+      → RunsInFrame it.frame it.target (λ _. AtReturn it.frame words bytes) cpu
+      → Soon scene aim.Goal (beside scene now cpu count)
+  Handled _ _ _ _ = ⊥
+
+  mod _ (aim : Aim) (now : MirState) where
+    handled_is_end : (bytes : Bytes) (action : Act it.source.S)
+        → Handled aim now bytes action
+        → IsCallOrReturn action
+    handled_is_end _ (call _ _ _) _ = tt
+    handled_is_end _ (ret _) _ = tt
+    handled_is_end _ _ never = never
+
+    handles_dropped :
+        SpillsArePrivate it.frame now.memory
+        → (bytes : Bytes) (action : Act it.source.S) → is_impossible scene.names action ≡ true
+        → Handled aim now bytes action
+    handles_dropped is_private bytes (call number words _) impossible =
+        λ cpu count rank next' _ _ _ performs _.
+          never_calls now cpu count rank bytes number words next' is_private impossible performs
+    handles_dropped _ _ _ never = absurd (cc only never)
+
+    mod _ (is_private : SpillsArePrivate it.frame now.memory) (start : Junk → it.source.S)
+        (first : Bytes)
+        (leads : (junk : Junk)
+          → LeadsToEnd
+              (space it.frame)
+              it.source it.source_is_monotone
+              (held_at it.frame now)
+              (Handled aim now)
+              handled_is_end
+              (start junk)
+              first) where
+      is_last : (action : Act it.source.S) (last : Mem)
+          → IsStop action
+          → MayDo it.source start (memory_at it.frame now first) action last
+          → Handled aim now last.at action
+      is_last _ _ is_stop (junk, comes) =
+          stop_is_last (space it.frame) it.source it.source_is_monotone (held_at it.frame now)
+            (Handled aim now) handled_is_end is_stop (leads junk) comes
+
+      leaves : (cpu : CpuOf scene) (count rank : ℕ) (bytes : Bytes) (action : Act it.target.S)
+          → aim.measure.instructions ≤ count
+          → LosesNothing aim.measure count rank
+          → Shows it.frame bytes cpu
+          → IsCallOrReturn action
+          → Performs it.frame it.target it.emitted.Holds rank
+              (held_at it.frame now)
+              bytes cpu action
+          → MayDoLikewise it.source it.target it.refines.R start
+              (memory_at it.frame now first)
+              action
+              (memory_at it.frame now bytes)
+          → Soon scene aim.Goal (beside scene now cpu count)
+      leaves cpu count rank bytes (call number words next') passed kept shows _ performs
+            (next, does, refined) =
+          is_last (call number words next) (memory_at it.frame now bytes) tt does cpu count rank
+            next' passed kept shows performs refined
+      leaves cpu count _ bytes (ret words) _ _ _ _ performs does =
+          is_last (ret words) (memory_at it.frame now bytes) tt does cpu count performs
+      leaves _ _ _ _ _ _ _ _ never _ _ = absurd never
+
+      runs_to_end : {target : it.target.S} {m : Mem}
+          → Ends it.target target m
+          → (cpu : CpuOf scene) (count rank : ℕ) (bytes : Bytes) → m ≡ memory_at it.frame now bytes
+          → aim.measure.instructions ≤ count
+          → LosesNothing aim.measure count rank
+          → it.emitted.Holds rank target bytes cpu
+          → Explains it.source it.target it.refines.R start
+              (memory_at it.frame now first)
+              target
+              (memory_at it.frame now bytes)
+          → Soon scene aim.Goal (beside scene now cpu count)
+      runs_to_end {target} (ends_now is_end) cpu count rank bytes same passed kept holds explains =
+          let memory = memory_at it.frame now bytes in
+          elim (explains.actions (it.target.act target memory) memory (comes_now refl)) [
+            | inl (last, does) ↦ absurd (is_last stuck last tt does)
+            | inr likewise ↦
+                leaves cpu count rank bytes (it.target.act target memory) passed kept
+                  (it.emitted.shows rank target bytes cpu holds)
+                  (subst (λ m. IsCallOrReturn (it.target.act target m)) same is_end)
+                  (it.emitted.performs rank (held_at it.frame now) target bytes cpu
+                    (avoids_spills it.frame now) holds)
+                  likewise
+          ]
+      runs_to_end {target} (ends_later next after step rest) cpu count rank bytes same passed kept
+            holds explains =
+          let held = held_at it.frame now in
+          let went = ap (it.target.act target) (sym same) ∙ step in
+          let stays =
+            steps_with (space it.frame) it.target it.target_is_monotone held held target bytes next
+              after (≼_refl held) went in
+          let memory_after : Act it.target.S → Mem = elim [ go _ m ↦ m | _ ↦ after ] in
+          executes now cpu count rank target bytes next after is_private holds went
+            λ made later new_count counted (junk, new_rank, fell, still_holds).
+              runs_to_end (rest junk) later new_count new_rank after.at
+                (ap memory_after (sym went ∙ stays)) (omega only (passed, counted))
+                (gain_is_no_loss aim.measure new_count new_rank (
+                  gains aim.measure count rank made new_count new_rank passed kept
+                    (omega only counted) fell))
+                still_holds (explains_after next _ stays explains junk)
+
+    finishes :
+        {Holds : it.source.S → Bytes → Type 0} (cpu : CpuOf scene) (count : ℕ)
+        (tracks : Tracks now Holds cpu)
+        → aim.measure.instructions ≤ count
+        → LosesNothing aim.measure count tracks.rank
+        → ((s : it.source.S) (bytes : Bytes)
+            → Holds s bytes
+            → Handled aim now bytes (it.source.act s (memory_at it.frame now bytes)))
+        → Soon scene aim.Goal (beside scene now cpu count)
+    finishes {Holds} cpu count tracks passed kept handled =
+        let held = held_at it.frame now in
+        let leads = λ (junk : Junk).
+          leads_then (space it.frame) it.source it.source_is_monotone held held (≼_refl held)
+            (OrDropped Holds)
+            (λ s bytes. elim [
+              | inl holds ↦ leads_now (handled s bytes holds)
+              | inr dropped ↦ leads_now (handles_dropped tracks.is_private bytes _ (dropped held))
+            ])
+            (tracks.leads junk) in
+        let explains = tracks.explains held (≼_refl held) in
+        runs_to_end tracks.is_private tracks.start tracks.first leads
+          (explains.ends λ junk.
+            leads_ends (space it.frame) it.source it.source_is_monotone held (Handled aim now)
+              handled_is_end (leads junk))
+          cpu count tracks.rank tracks.bytes refl passed kept tracks.holds explains
+
+  -- ## The far side of a call
+
+  mod _ {Goal : Moment → Type 0} (now : MirState) (bytes : Bytes) (number : ℕ) (words : List ℕ)
+      (next : List ℕ → Junk → it.source.S) (next' : List ℕ → Junk → it.target.S)
+      (refined : Refined now bytes next next') (Back : List ℕ → Moment → Type 0) (ready : MirState)
+      (before : CpuOf scene) (shows : Shows it.frame bytes before)
+      (sane : IsSane scene.host.setting before.bytes) (rank made : ℕ)
+      (returns : (results : List ℕ) (after : CpuOf scene)
+        → AreWords results
+        → AfterCall it.frame (scene.names.callee number) words before results after
+        → RunsInFrame it.frame it.target
+            (λ more.
+              HoldsNext it.frame it.target it.emitted.Holds rank
+                (next' results)
+                after.bytes
+                (made + more))
+            after) where
+    resumes : (back : Moment)
+        → Resumes it.frame number words Back ready before back
+        → ((results : List ℕ) (cpu : CpuOf scene) (count more : ℕ)
+              (tracks : Tracks (mir_of scene back) (IsFrom (next results) back.cpu.bytes) cpu)
+            → Back results back
+            → count ≡ back.instructions + more
+            → (0 < made + more) ⊎ (tracks.rank < rank)
+            → Soon scene Goal (beside scene (mir_of scene back) cpu count))
+        → Soon scene Goal back
+    resumes back (results, are_words, after_call, is_private, is_back) rest =
+        let later = mir_of scene back in
+        Reaches.assumes λ valid.
+          let is_good = is_sane valid.0 in
+          runs_reach it.frame later back.instructions
+            (λ more cpu count counted (junk, new_rank, fell, holds).
+              rest results cpu count more
+                (record {
+                  start = next results;
+                  first = back.cpu.bytes;
+                  target = next' results junk;
+                  bytes = back.cpu.bytes;
+                  rank = new_rank;
+                  is_private = is_private;
+                  leads = λ own. leads_now (inl (own, refl, refl));
+                  holds = holds;
+                  explains = λ held _. it.refines.onward _ _ _ (
+                      refined results back.cpu.bytes (record { held = held }) junk are_words
+                        is_good.has_bytes
+                        (leaves_rom it.frame (held_at it.frame now) bytes back.cpu.bytes before
+                          shows sane is_good));
+                })
+                is_back counted fell)
+            (returns results back.cpu are_words after_call (may_read scene later)
+              (may_write it.frame later) (grants_spills it.frame later is_private))
+
+  -- ## The derivation
+
+  mutual
+    pub follow :
+        (aim : Aim) {mir mid : Bool} {now : MirState} {Holds : it.source.S → Bytes → Type 0}
+        → Follows it.frame it.source it.Done it.points mir mid now Holds
+        → (cpu : CpuOf scene) (count : ℕ) (tracks : Tracks now Holds cpu)
+        → Passed aim mir now.steps count
+        → Progress aim.measure mid now Holds count tracks.rank
+        → Soon scene aim.Goal (beside scene now cpu count)
+    follow aim {now} {Holds} (Follows.arrives point implies) cpu count tracks passed progress =
+        let held = held_at it.frame now in
+        aim.at_point (beside scene now cpu count) (point,
+            record {
+              start = tracks.start;
+              first = tracks.first;
+              target = tracks.target;
+              bytes = tracks.bytes;
+              rank = tracks.rank;
+              is_private = tracks.is_private;
+              leads = λ junk.
+                  leads_then (space it.frame) it.source it.source_is_monotone held held
+                    (≼_refl held) (OrDropped Holds)
+                    (λ s bytes. elim [
+                      | inl holds ↦ leads_now (inl (implies s bytes holds))
+                      | inr dropped ↦ leads_now (inr dropped)
+                    ])
+                    (tracks.leads junk);
+              holds = tracks.holds;
+              explains = tracks.explains;
+            })
+          (passed.if_moved refl) passed.steps passed.instructions
+          (elim progress [
+            | inl gained ↦ inl gained
+            | inr (same, lags) ↦ inr (same, lags_at_point aim.measure Holds true now _ implies lags)
+          ])
+    follow aim {mir} {mid} {now} {Holds} (Follows.by_mir moves _ ahead rest) cpu count tracks passed
+          progress =
+        reaches_then now.steps count
+          (λ later stepped executed (same_cpu, (next, moved, grows, is_private)).
+            let held = held_at it.frame now in
+            let more = held_at it.frame (mir_of scene later) in
+            follow aim (rest (mir_of scene later) next) later.cpu later.instructions
+              (record {
+                start = tracks.start;
+                first = tracks.first;
+                target = tracks.target;
+                bytes = tracks.bytes;
+                rank = tracks.rank;
+                is_private = is_private;
+                leads = λ junk.
+                    leads_then (space it.frame) it.source it.source_is_monotone held more grows
+                      (OrDropped Holds) (λ _ _ holds. leads_now holds) (tracks.leads junk);
+                holds =
+                    subst (it.emitted.Holds tracks.rank tracks.target tracks.bytes) (sym same_cpu)
+                      tracks.holds;
+                explains = λ most grown. tracks.explains most (≼_trans held more most grows grown);
+              })
+              (passed_later mir moves now.steps count later.steps later.instructions passed moved
+                stepped executed)
+              (elim progress [
+                | inl gained ↦
+                    inl
+                      (gains_later aim.measure count later.instructions tracks.rank executed gained)
+                | inr (same, lags) ↦
+                    inr (same,
+                      lags_after_mir aim.measure Holds mid now (mir_of scene later) grows lags)
+              ]))
+          (ahead cpu count) (omega only) (omega only)
+    follow aim {mid} {now} {Holds} (Follows.by_mid Next steps rest) cpu count tracks passed
+          progress =
+        let held = held_at it.frame now in
+        follow aim rest cpu count
+          (record {
+            start = tracks.start;
+            first = tracks.first;
+            target = tracks.target;
+            bytes = tracks.bytes;
+            rank = tracks.rank;
+            is_private = tracks.is_private;
+            leads = λ junk.
+                leads_then (space it.frame) it.source it.source_is_monotone held held (≼_refl held)
+                  (OrDropped Holds)
+                  (λ s bytes. elim [
+                    | inl holds ↦
+                        leads_then (space it.frame) it.source it.source_is_monotone held held
+                          (≼_refl held) Next (λ _ _ next. leads_now (inl next))
+                          (step_leads (space it.frame) it.source it.source_is_monotone held Next s
+                            bytes (steps s bytes holds))
+                    | inr dropped ↦ leads_now (inr dropped)
+                  ])
+                  (tracks.leads junk);
+            holds = tracks.holds;
+            explains = tracks.explains;
+          })
+          passed
+          (elim progress [
+            | inl gained ↦ inl gained
+            | inr (same, lags) ↦
+                inr (same, lags_after_mid aim.measure Holds mid now Next steps lags)
+          ])
+    follow aim {mid} {now} {Holds} (Follows.by_dropping Kept split rest) cpu count tracks passed
+          progress =
+        let held = held_at it.frame now in
+        follow aim rest cpu count
+          (record {
+            start = tracks.start;
+            first = tracks.first;
+            target = tracks.target;
+            bytes = tracks.bytes;
+            rank = tracks.rank;
+            is_private = tracks.is_private;
+            leads = λ junk.
+                leads_then (space it.frame) it.source it.source_is_monotone held held (≼_refl held)
+                  (OrDropped Holds)
+                  (λ s bytes. elim [
+                    | inl holds ↦ leads_now (split s bytes holds)
+                    | inr dropped ↦ leads_now (inr dropped)
+                  ])
+                  (tracks.leads junk);
+            holds = tracks.holds;
+            explains = tracks.explains;
+          })
+          passed
+          (elim progress [
+            | inl gained ↦ inl gained
+            | inr (same, lags) ↦
+                inr (same, lags_when_kept aim.measure Holds mid now Kept split lags)
+          ])
+    follow aim {mid} {now} {Holds} (Follows.by_stopping stops) cpu count tracks passed progress =
+        finishes aim now cpu count tracks passed.instructions
+          (progress_is_no_loss aim.measure Holds mid now count tracks.rank progress)
+          λ s bytes holds. handles aim (stops s bytes holds) count tracks.is_private passed
+
+    handles : (aim : Aim) {mir : Bool} {now : MirState} {bytes : Bytes} {action : Act it.source.S}
+        → Stops it.frame it.source it.Done it.points mir now bytes action
+        → (earlier : ℕ) → SpillsArePrivate it.frame now.memory
+        → Passed aim mir now.steps earlier
+        → Handled aim now bytes action
+    handles aim {now} (Stops.returns _ is_done) _ is_private _ = λ cpu count runs.
+        runs_reach it.frame now count
+          (λ _ later new_count _ at_return.
+            reaches_then 0 0 (λ last _ _ finished. Reaches.arrives (aim.when_done last finished))
+              (is_done later new_count at_return) (omega only) (omega only))
+          (runs (may_read scene now) (may_write it.frame now)
+            (grants_spills it.frame now is_private))
+    handles aim {mir} {now} {bytes}
+          (Stops.calls {number} {words} {next} moves _ Back _ ahead goes_on stops rest) earlier _
+          passed =
+        λ cpu count rank next' executed kept shows performs refined.
+          reaches_then now.steps count
+            (λ ready stepped counted (same_cpu, (is_ready, is_private, ready_for)).
+              let waiting = mir_of scene ready in
+              runs_reach it.frame waiting ready.instructions
+                (λ made before at_count is_count. elim [
+                  | inl stopped ↦
+                      reaches_then 0 0 (λ _ _ _ never. absurd never)
+                        (stops waiting before at_count is_ready stopped) (omega only) (omega only)
+                  | inr (at_call, jumped, returns) ↦ Reaches.assumes λ valid.
+                      let sane = is_sane valid.0 in
+                      reaches_then ready.steps at_count
+                        (λ back back_steps back_count. elim [
+                          | inl (moved, resumed) ↦
+                              resumes now bytes number words next next' refined Back waiting before
+                                at_call.0 sane rank made returns back resumed
+                                λ results later new_count more tracks is_back is_new fell.
+                                  follow aim (rest results back is_back) later new_count tracks
+                                    (passed_later mir moves now.steps aim.measure.instructions
+                                      back.steps new_count
+                                      (record {
+                                        if_moved = passed.if_moved;
+                                        after_move = passed.after_move;
+                                        steps = passed.steps;
+                                        instructions = omega only;
+                                      })
+                                      (λ does. omega only (stepped, moved does))
+                                      (omega only (stepped, back_steps))
+                                      (omega only
+                                        (executed, counted, is_count, back_count, is_new)))
+                                    (inl (
+                                      gains aim.measure count rank (made + more) new_count
+                                        tracks.rank executed kept
+                                        (omega only (counted, is_count, back_count, is_new)) fell))
+                          | inr (is_jump, moved, (site, enters, exits)) ↦ Reaches.arrives (
+                              aim.when_calling back (omega only (passed.steps, stepped, moved))
+                                (omega only
+                                  (executed, counted, is_count, back_count, jumped is_jump))
+                                (site, enters,
+                                  λ after has_exited. as_plan _ _ Rests (
+                                    reaches_then after.steps after.instructions
+                                      (λ home home_steps home_count resumed.
+                                        resumes now bytes number words next next' refined Back
+                                          waiting before at_call.0 sane rank made returns home
+                                          resumed
+                                          λ results later new_count _ tracks is_back is_new _.
+                                            follow (planning after) (rest results home is_back)
+                                              later new_count tracks
+                                              (passed_origin after _ home.steps new_count home_steps
+                                                (omega only (home_count, is_new)))
+                                              (inl (inl tt)))
+                                      (exits after has_exited) (omega only) (omega only))))
+                        ])
+                        (goes_on waiting before at_count is_ready at_call) (omega only) (omega only)
+                ])
+                (subst (Runs scene _ _ _ 0) (sym same_cpu) (
+                  performs (may_read scene waiting) (may_write it.frame waiting)
+                    (grants_spills it.frame waiting is_private) ready_for)))
+            (ahead cpu shows count) (omega only) (omega only)

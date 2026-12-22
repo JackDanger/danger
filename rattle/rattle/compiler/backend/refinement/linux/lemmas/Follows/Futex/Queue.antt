@@ -1,0 +1,284 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the futex queue and the middle machine's sleepers change together.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use in_window
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    assigned_other, assigned_own, memory_unchanged, other_id
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsQueue, IsSeating, Local, Scene, Sees, Setup, host_of, pages_in, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Table use same_table
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned, no_patch
+from RattleThreads.Kernel use waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, in_kernel, woken_up
+from RattleThreads.Runs use ProcessSteps
+from X86.Base.Bits use toNat
+from X86.Init use eqBits, eqNat, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, by_cases, by_option, mem_of_filter
+use X86.Std.List
+from X86.Std.List use Pairwise, head, tail
+from X86User.Abi.Flags use FUTEX_BITSET_MATCH_ANY
+from X86User.Linux.State use FutexKey, State
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use
+    any_eq_false, any_of_mem, forall_mem_append, mem_filter, mem_left, mem_right, mem_singleton,
+    ofNat_toNat
+from std.Bool use Bool, false, false≢true, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Entry : Type 0
+Entry = ℕ × FutexKey
+
+abbrev pub with_queue : State → List Entry → State
+with_queue kernel queue = record kernel { futexQueue = queue }
+
+mod _ {A : Type 0} (Apart : A → A → Type 0) where
+  pub pairwise_filter : (test : A → Bool) {items : List A}
+      → Pairwise Apart items
+      → Pairwise Apart (List.filter test items)
+  pairwise_filter _ Pairwise.nil = Pairwise.nil
+  pairwise_filter test (Pairwise.cons {a} {xs} first rest) =
+      elim (test a)
+        as (λ kept. Pairwise Apart (elim kept as (λ _. List A) [
+          | true ↦ a ∷ List.filter test xs
+          | false ↦ List.filter test xs
+        ])) [
+          | true ↦
+              Pairwise.cons (λ other member. first other (mem_of_filter test xs member))
+                (pairwise_filter test rest)
+          | false ↦ pairwise_filter test rest
+        ]
+
+  pub pairwise_snoc : (last : A) {items : List A}
+      → Pairwise Apart items
+      → ((it : A) → it ∈ items → Apart it last)
+      → Pairwise Apart (items ++ [ last ])
+  pairwise_snoc _ Pairwise.nil _ = Pairwise.cons (λ _ member. elim member [ ]) Pairwise.nil
+  pairwise_snoc last (Pairwise.cons {a} {xs} first rest) each =
+      Pairwise.cons
+        (forall_mem_append {P = Apart a} xs [ last ] first
+          λ it member. subst (Apart a) (sym (mem_singleton member)) (each a head))
+        (pairwise_snoc last rest λ it member. each it (tail member))
+
+mem_snoc : {A : Type 0} (items : List A) (last : A) {it : A}
+    → it ∈ items ++ [ last ]
+    → (it ∈ items) ⊎ (it ≡ last)
+mem_snoc items last {it} member =
+    forall_mem_append {P = λ found. (found ∈ items) ⊎ (found ≡ last)} items [ last ]
+      (λ _ earlier. inl earlier) (λ _ final. inr (mem_singleton final)) it member
+
+pub in_filter : {A : Type 0} (test : A → Bool) {it : A} {items : List A}
+    → it ∈ items
+    → test it ≡ true
+    → it ∈ List.filter test items
+in_filter _ head passes = rw passes head
+in_filter test (tail {x} later) passes =
+    by_cases (test x) (λ kept. rw kept (tail (in_filter test later passes)))
+      λ dropped. rw dropped (in_filter test later passes)
+
+not_true : (b : Bool) → not b ≡ true → b ≡ false
+not_true _ holds = grind_qf
+
+abbrev pub private_key : U64 → FutexKey
+private_key address = record { address = address; isPrivate = true; mask = FUTEX_BITSET_MATCH_ANY }
+
+abbrev pub is_kept : (gone : List ℕ) → Entry → Bool
+is_kept gone entry = not (List.contains gone entry.0)
+
+abbrev pub without_slots : (gone : List ℕ) → List Entry → List Entry
+without_slots gone queue = List.filter (is_kept gone) queue
+
+abbrev pub InOtherSlots : Entry → Entry → Type 0
+InOtherSlots a b = a.0 ≢ b.0
+
+mod _ {processor : Processor} {seats : ℕ → Option ThreadId} {tasks : ThreadId → Task processor}
+    {queue : List Entry} (it : IsQueue seats tasks queue) where
+  pub queued_sleeps : (entry : Entry) (id : ThreadId)
+      → entry ∈ queue
+      → seats entry.0 ≡ some id
+      → sleeps_on (tasks id) ≡ some (toNat entry.1.address)
+  queued_sleeps entry id member seated =
+      let old = it.has_only entry member in
+      ap (λ who. sleeps_on (tasks who)) (some-injective id old.0 (sym seated ∙ old.1)) ∙ old.2
+
+  pub queue_grows : (slot : ℕ) (id : ThreadId) (new : Task processor) (address : U64)
+      → seats slot ≡ some id
+      → sleeps_on (tasks id) ≡ none
+      → sleeps_on new ≡ some (toNat address)
+      → toNat address % 4 ≡ 0
+      → toNat address + 4096 < 2 ^ 47
+      → IsQueue seats (assigned tasks id new) (queue ++ [ (slot, private_key address) ])
+  queue_grows slot id new address seated awake sleeping aligned low =
+      let is_other : (entry : Entry) → entry ∈ queue → seats entry.0 ≢ some id =
+        λ entry member same. none-ne-some _ (sym awake ∙ queued_sleeps entry id member same) in
+      record {
+        has_only = λ entry member. elim (mem_snoc queue (slot, private_key address) member) [
+          | inl earlier ↦
+              let old = it.has_only entry earlier in
+              (old.0, old.1,
+                ap (sleeps_on {processor = processor}) (
+                    assigned_other tasks id old.0 new
+                      λ same. is_other entry earlier (old.1 ∙ ap some same))
+                  ∙ old.2,
+                old.3, old.4, old.5)
+          | inr same ↦ rw same (id, seated,
+              ap (sleeps_on {processor = processor}) (assigned_own tasks id new) ∙ sleeping,
+              ap private_key (sym (ofNat_toNat address)), aligned, low)
+        ];
+        has_all = λ other at found.
+            let cases : (id ≡ other) ⊎ ¬ (other ≡ id) = omega in
+            elim cases [
+              | inl same ↦
+                  ((slot, private_key address), mem_right queue head, seated ∙ ap some same)
+              | inr differ ↦
+                  let old = it.has_all other at (
+                    ap (sleeps_on {processor = processor})
+                      (sym (assigned_other tasks id other new differ))
+                    ∙ found) in
+                  (old.0, mem_left _ old.1, old.2)
+            ];
+        has_no_repeats =
+            pairwise_snoc InOtherSlots (slot, private_key address) it.has_no_repeats
+              λ entry member same. is_other entry member (ap seats same ∙ seated);
+      }
+
+  -- The threads in the slots that are `gone` wake up, and the others stay as they are.
+  pub queue_shrinks : (gone : List ℕ) (new : ThreadId → Task processor)
+      → ((slot : ℕ) (id : ThreadId)
+          → seats slot ≡ some id
+          → List.contains gone slot ≡ false
+          → sleeps_on (new id) ≡ sleeps_on (tasks id))
+      → ((slot : ℕ) (id : ThreadId)
+          → seats slot ≡ some id
+          → List.contains gone slot ≡ true
+          → sleeps_on (new id) ≡ none)
+      → ((id : ThreadId) (address : ℕ)
+          → sleeps_on (new id) ≡ some address
+          → sleeps_on (tasks id) ≡ some address)
+      → IsQueue seats new (without_slots gone queue)
+  queue_shrinks gone new stays wakes no_new = record {
+    has_only = λ entry member.
+        let both = mem_filter (is_kept gone) queue member in
+        let old = it.has_only entry both.0 in
+        (old.0, old.1,
+          stays entry.0 old.0 old.1 (not_true (List.contains gone entry.0) both.1) ∙ old.2, old.3,
+          old.4, old.5);
+    has_all = λ id address found.
+        let old = it.has_all id address (no_new id address found) in
+        by_cases (List.contains gone old.0.0)
+          (λ is_gone. absurd (none-ne-some _ (sym (wakes old.0.0 id old.2 is_gone) ∙ found)))
+          λ is_left. (old.0, in_filter (is_kept gone) old.1 (ap not is_left), old.2);
+    has_no_repeats = pairwise_filter InOtherSlots (is_kept gone) it.has_no_repeats;
+  }
+
+  pub is_queued : (slot : ℕ) (id : ThreadId)
+      → seats slot ≡ some id
+      → ((other : ℕ) → seats other ≡ some id → other ≡ slot)
+      → List.any queue (λ entry. entry.0 == slot) ≡ is_some (sleeps_on (tasks id))
+  is_queued slot id seated one_seat =
+      by_option (sleeps_on (tasks id))
+        (λ awake.
+          any_eq_false (λ (entry : Entry). entry.0 == slot) queue
+            (λ entry member. beq_false_of_ne entry.0 slot λ same.
+              none-ne-some _ (sym awake ∙ queued_sleeps entry id member (ap seats same ∙ seated)))
+          ∙ ap is_some (sym awake))
+        λ address found.
+          let old = it.has_all id address found in
+          any_of_mem (λ (entry : Entry). entry.0 == slot) old.1
+            (ap (λ (other : ℕ). other == slot) (one_seat old.0.0 old.2) ∙ beq_self slot)
+          ∙ ap is_some (sym found)
+
+pub woken_is_awake :
+    {processor : Processor} (task : Task processor) → sleeps_on (woken_up task) ≡ none
+woken_is_awake (in_kernel _ (waits _ _ _) _) = refl
+woken_is_awake _ = refl
+
+abbrev pub MayWake : {processor : Processor} (before after : Task processor) → Type 0
+MayWake before after =
+    (after ≡ before) ⊎ ((is_some (sleeps_on before) ≡ true) × (after ≡ woken_up before))
+
+may_wake_twice :
+    {processor : Processor} (a b c : Task processor) → MayWake a b → MayWake b c → MayWake a c
+may_wake_twice _ _ c (inl same) second = subst (λ it. MayWake it c) same second
+may_wake_twice _ _ _ (inr woken) (inl same) = inr (woken.0, same ∙ woken.1)
+may_wake_twice {processor} a _ _ (inr woken) (inr again) = absurd (false≢true (
+      ap is_some (sym (ap (sleeps_on {processor = processor}) woken.1 ∙ woken_is_awake a))
+      ∙ again.0))
+
+mod _ {setup : Setup} {slot : ℕ} {local : Local setup} {now : Scene setup}
+    (sees : Sees slot local now) where
+  -- This thread's task changes, some others may wake up, and the queue follows.
+  pub requeues :
+      (queue : List Entry) (tasks : ThreadId → Task (processor_of setup))
+      (own : Task (processor_of setup)) {labels : List Middle.Label}
+      → ProcessSteps (host_of setup) now.process labels (record now.process { tasks = tasks })
+      → IsQueue now.seats tasks queue
+      → IsSeating now.seats tasks now.process.task_count now.kernel.current
+      → ((other : ThreadId) → other ≢ local.id → MayWake (now.process.tasks other) (tasks other))
+      → MayWake own (tasks local.id)
+      → ((address : ℕ) → in_window local.task address ≡ false)
+      → Becomes slot
+          (record { local = local; pins = []; may_have_stored = true; is_returning = false })
+          now
+          (with_queue now.kernel queue)
+          now.events
+          (record local { task = own; seen = no_patch })
+  requeues _ tasks _ {labels} steps is_queue is_seating others is_own closed = record {
+    process = record now.process { tasks = tasks };
+    reserved = now.reserved;
+    moves = record {
+      labels = labels;
+      steps = steps;
+      is_scene = record {
+        plain = sees.scene.plain;
+        group = sees.scene.group;
+        layout = sees.scene.layout;
+        movable = sees.scene.movable;
+        leaving = sees.scene.leaving;
+        queue = is_queue;
+        seating = is_seating;
+        is_running = sees.scene.is_running;
+        set_up = sees.scene.set_up;
+        ordinary = sees.scene.ordinary;
+        trace = sees.scene.trace;
+        ledger = sees.scene.ledger;
+      };
+      keeps_memory = memory_unchanged (pages_in now) now.process.memory now.process.stable;
+      keeps_stable = λ _ _ _ it. it;
+      keeps_ending = λ ending. ending;
+      keeps_held = λ _ it. it;
+      keeps_others = λ other theirs differ knows. record {
+        seat = knows.seat;
+        task =
+            may_wake_twice theirs.task (now.process.tasks theirs.id) (tasks theirs.id) knows.task
+              (others theirs.id (other_id sees other theirs differ knows));
+        mood = knows.mood;
+        reserved = knows.reserved;
+        drained = knows.drained;
+        seen = knows.seen;
+      };
+    };
+    knows = record {
+      seat = sees.knows.seat;
+      task = is_own;
+      mood = sees.knows.mood;
+      reserved = sees.knows.reserved;
+      drained = sees.knows.drained;
+      seen = (λ _ never. absurd (false≢true never), λ _ n never. absurd (none-ne-some n never));
+    };
+    same_count = refl;
+    table = same_table;
+    opens = λ _ _ _ found. inl found;
+    keeps_window = λ _ address inside. absurd (false≢true (sym (closed address) ∙ inside));
+    guards = λ _ member. elim member [ ];
+  }

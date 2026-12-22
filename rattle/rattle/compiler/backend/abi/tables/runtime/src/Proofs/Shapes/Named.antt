@@ -1,0 +1,597 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Drafting a struct's or an enum's layout, once its fields are laid out.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use
+    arrange, can_restrict, is_overlaid, layout_of, layout_within, shape_by, shape_of
+from RattleLanguage.Layout.Rules use Plan, arrangement_of, cases_from
+from RattleLanguage.Layout.Scalars use Layout, Niche, no_niche, restricted
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Usable.Arrangements use accepted_is_usable
+from RattleLanguage.Syntax use Ty, TypeDefinition, TypeId
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use Concrete, GenericArgs, from_args, instance_of
+from RattleTableRuntime.Contents use depth_limit
+from RattleTableRuntime.Language use choose_plan, draft_named, restrict_niche
+from RattleTableRuntime.Layouts.Plans use plan_word
+from RattleTableRuntime.Meaning use Caller, HasWord, Postcondition, in_scratch
+from RattleTableRuntime.Proofs.Rules use enter
+from RattleTableRuntime.Proofs.Shapes.Arrangements use
+    fixed_tag_size, plain_shape_is, plan_by_size, plan_for, tags_are_widths, uncapped_extents
+from RattleTableRuntime.Proofs.Shapes.Cases use number_count
+from RattleTableRuntime.Proofs.Shapes.Definitions use
+    bounds_fit, can_restrict_is, composed_in, field_layouts, final_extent, finished,
+    finished_extent, integer_is_width, is_large_shape, is_small_shape, layout_by_shape,
+    offset_is_inside, plain_composed, restricted_niche, same_field_counts, same_type_counts,
+    shape_by_fields, type_for
+from RattleTableRuntime.Proofs.Shapes.Drafts use
+    Directs, Drafts, HoldsNiche, IsDraft, Words, directions_in, drafts, frames_in, in_draft,
+    in_room, is_scratch, with_words, ◌&◌
+from RattleTableRuntime.Proofs.Shapes.Enums use has_room_for, inhabited_is, plan_of, values_in
+from RattleTableRuntime.Proofs.Shapes.Fills use AreFlags, HasTail, IsComplete, IsDrafted
+from RattleTableRuntime.Proofs.Shapes.Headers use IsOwnType
+from RattleTableRuntime.Proofs.Shapes.Members use
+    AreLaidOut, IsOpen, are_proper, extents, field_facts, has_own_enum, own_enum, repr_suits
+from RattleTableRuntime.Proofs.Shapes.Most use most
+from RattleTableRuntime.Proofs.Shapes.Numbers use mask_of_spec, wrapping_sum_spec
+from RattleTableRuntime.Proofs.Shapes.Offsets use
+    IsAccepted, fill_tag_spec, fill_variants_spec, shape_for
+from RattleTableRuntime.Proofs.Shapes.Plans use choose_plan_spec
+from RattleTableRuntime.Proofs.Shapes.Rows use has_header, number_from, reads_number
+from RattleTableRuntime.Proofs.Shapes.Tags use any_has_values_spec
+from RattleTableRuntime.Proofs.Shapes.Variants use Enum
+from RattleTableRuntime.Proofs.Steps.Decoding use moved_unit
+from RattleTableRuntime.Proofs.Steps.Recipes use TypeAt, unit_fits
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls
+from RattleTableRuntime.Scratch use
+    align_slot, flags_word, item_frame, niche_offset_slot, niche_size_slot, size_slot,
+    tag_offset_slot, tag_size_slot
+from RattleTableRuntime.TypeWords use tag_in
+from RattleTables.Encoding use
+    HasEntries, HasPiece, HasUnit, a_unit, integer_size, number_entries, past
+from RattleTables.Executable use Executable
+from RattleTables.Format use layout_slots, valid_unit
+from RattleTables.Metadata use HasDiscriminants, IsWidth, all_fields, first_field
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Stored use Tables
+from RattleTables.Table use slot_at, word_at
+from RattleTables.View use Extends
+from RattleUsable.Conditions use IsProper, is_plain_repr
+from RattleUsable.Proofs.Repr use plain_form, plain_packing
+from RattleUsable.Proofs.Theorems use plain_arrange_succeeds, plain_arrangement_is_proper
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from native.Nat use mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev HasRange : Executable → (recipe size : ℕ) → Option (ℕ × ℕ) → Type 0
+HasRange executable recipe size valid = elim valid [
+  | some ends ↦
+      ends.0 < 2 ^ 64
+      × ends.1 < 2 ^ 64
+      × 0 < size
+      × HasPiece executable recipe valid_unit (
+          HasEntries executable recipe
+            (a_unit size ∷ number_entries ends.0 ++ number_entries ends.1))
+  | none ↦ HasUnit executable (past recipe valid_unit) 0
+]
+
+record IsRestricted (old new : Words) (gap : Niche) : Type 0 where
+  same :
+      (new size_slot ≡ old size_slot)
+      × (new align_slot ≡ old align_slot)
+      × (new tag_offset_slot ≡ old tag_offset_slot)
+      × (directions_in new ≡ directions_in old)
+  holds : HoldsNiche new niche_offset_slot gap
+
+restrict_niche_spec :
+    (caller : Caller) (tables : Tables) {words : Words} {room : ℕ} (recipe size : ℕ)
+    (variants : List (List Ty)) (gap : Niche) (valid : Option (ℕ × ℕ))
+    → 1 < room
+    → words (suc item_frame) ≡ recipe
+    → words size_slot ≡ size
+    → HoldsNiche words niche_offset_slot gap
+    → HasRange caller.executable recipe (integer_size variants) valid
+    → (bounds_fit valid (integer_size variants) size ≡ false → caller.MayAbort)
+    → Drafts caller tables words room restrict_niche [] λ new.
+      IsRestricted words new (restricted_niche valid size gap)
+      × (bounds_fit valid (integer_size variants) size ≡ true)
+restrict_niche_spec _ _ {words} _ _ _ _ none deep has_recipe _ holds has_range _ =
+    drafts (omega only deep) λ _ done. (refl,
+      λ _ _ _ _ _ _. (_, in_scratch (suc item_frame) (is_scratch refl) refl has_recipe, (_,
+        has_range,
+        (λ _. done words refl (record { same = (refl, refl, refl, refl); holds = holds }, refl),
+        λ given. absurd (given refl)))))
+restrict_niche_spec caller tables {words} recipe size variants _ (some (first, last)) deep
+      has_recipe has_size _
+      (first_fits, last_fits, is_integer, (position, has_position, positive, entries)) fails =
+    drafts (omega only deep) λ _ done.
+      let count = 256 ^ size in
+      let row = past recipe position in
+      let in_frame : HasWord caller (with_words tables words)
+          (word_at caller.scratch_address (suc item_frame)) recipe =
+        in_scratch (suc item_frame) (is_scratch refl) refl has_recipe in
+      let has_own : HasUnit caller.executable (past row 0) (integer_size variants) =
+        moved_unit caller.executable {a = row} (omega only) entries.0 in
+      let fits = (unit_fits caller.is_linked row _ entries.0).1 in
+      let (has_first, further) =
+        number_from caller.executable recipe first (number_entries last) (past row 1) entries.1 in
+      let moved : past (past row 1) 4 ≡ past row 5 = omega only in
+      let has_last =
+        (number_from caller.executable recipe last [] (past row 5)
+          (subst (HasEntries caller.executable recipe (number_entries last)) moved further)).0 in
+      let rule = by_tests (integer_size variants) count in
+      (refl,
+        λ _ _ _ _ _ _. (_, in_frame, (_, has_position,
+          (λ plain. absurd (omega only (plain, positive)),
+          λ _. (_, in_frame, (_, in_frame, (_, has_position, (omega only fits, (omega only fits,
+            (reads_number _ first (omega only deep, first_fits) has_first).next (omega only fits,
+              (reads_number _ last (omega only deep, last_fits) has_last).next (size,
+                in_scratch size_slot (is_scratch refl) refl has_size, (_, has_own,
+                (λ padded. fails (rule.0 padded),
+                λ exact. (λ wide. fails (rule.1 wide),
+                  λ narrow.
+                    let is_width =
+                      subst⁻¹ IsWidth exact
+                        (integer_is_width variants (omega only (exact, narrow))) in
+                    let numbers = number_count size is_width in
+                    (mask_of_spec caller (omega only deep) is_width).next
+                      (λ crossed. fails (rule.2 crossed),
+                        λ ordered. (λ high. fails (rule.3 high),
+                          λ low.
+                            let beyond : count - 1 - (max last (count - 1) - last) + 1
+                                ≡ min (last + 1) count =
+                              omega only numbers.2 in
+                            (omega only deep, (omega only deep,
+                              (wrapping_sum_spec caller count (
+                                  omega only (deep, numbers.1 (omega only (exact, is_integer)),
+                                    numbers.3))).next
+                                (in_room refl
+                                  & in_room refl
+                                  & in_room refl
+                                  & (omega only (ordered, low), (omega only deep,
+                                      in_room refl
+                                        & done _ refl
+                                            (record {
+                                              same = (refl, refl, refl, refl);
+                                              holds = (refl, refl,
+                                                  ap (λ n. n % count) beyond
+                                                    ∙ sym (mod-mod (min (last + 1) count) count),
+                                                  omega only (ordered, low, numbers.2));
+                                            },
+                                              rule.4 exact narrow ordered low
+                                                numbers.2))))))))))))))))))))))
+  where
+    by_tests : (own count : ℕ)
+        → let fit = eqb size own && leb size 8 && leb first last && ltb first count in
+          (¬ (size ≡ own) → fit ≡ false)
+          × (8 < size → fit ≡ false)
+          × (last < first → fit ≡ false)
+          × (count - 1 < first → fit ≡ false)
+          × (size ≡ own → size ≤ 8 → first ≤ last → first ≤ count - 1 → 0 < count → fit ≡ true)
+    by_tests _ _ = grind_qf only
+
+one_variant : (variants : List (List Ty)) → 0 < integer_size variants → length variants ≡ 1
+one_variant [ _ ] _ = refl
+one_variant [] positive = absurd (omega only positive)
+one_variant ([ Ty.int _ ] ∷ _ ∷ _) positive = absurd (omega only positive)
+one_variant ([ Ty.usize ] ∷ _ ∷ _) positive = absurd (omega only positive)
+one_variant ([ Ty.isize ] ∷ _ ∷ _) positive = absurd (omega only positive)
+one_variant _ positive = absurd (omega only positive)
+
+mod _ (caller : Caller) {id : TypeId} {recipe : ℕ} (at : TypeAt caller.is_linked id recipe)
+    (arguments : GenericArgs) (generic : 0 < at.definition.generics.parameter_count)
+    (right_count : length (from_args arguments) ≡ at.definition.generics.parameter_count)
+    {tables : Tables} (is_cache : IsCache caller.is_linked tables) (frames : List ℕ)
+    (opened : IsOpen caller at arguments tables.view frames) (depth : ℕ)
+    (is_low : depth ≤ (depth_limit caller.executable))
+    (laid_out : AreLaidOut caller at arguments tables.view depth
+      (length (all_fields at.definition.variants)))
+    (not_before : (limit : ℕ)
+      → limit < depth
+      → layout_within caller.executable.program.declarations (suc limit) (instance_of id arguments)
+        ≡ none)
+    (fails : layout_of caller.executable.program.declarations (instance_of id arguments) ≡ none
+      → caller.MayAbort) where
+  abbrev it : TypeDefinition
+  it = at.definition
+
+  -- The runtime lays out only types that are neither packed nor of another form.
+  is_plain : is_plain_repr it.repr ≡ true
+  is_plain = at.is_recipe.repr.1 generic
+
+  not_overlaid : is_overlaid it.repr ≡ false
+  not_overlaid = ap is_overlaid λ i. record it.repr { form = plain_form it.repr is_plain i }
+
+  abbrev enum : Enum
+  enum = own_enum caller at arguments tables.view depth laid_out
+
+  abbrev own_layouts : List (List Layout)
+  own_layouts = field_layouts caller.executable.program.declarations id arguments it
+
+  abbrev own_types : List (List Concrete)
+  own_types =
+      map (map (type_for caller.executable.program.declarations id arguments it)) it.variants
+
+  abbrev own_shape : Plan → Shape
+  own_shape = shape_for caller at arguments tables.view depth laid_out
+
+  same_counts : map length own_types ≡ map length (extents caller at arguments)
+  same_counts =
+      same_type_counts caller.executable.program.declarations id arguments it it.variants
+      ∙ sym (same_field_counts caller.executable.program.declarations id arguments it it.variants)
+
+  abbrev as_layout : Option Shape → Option Layout
+  as_layout found = bind found λ shape. some (
+      finished caller.executable.program.declarations id arguments it it
+        (composed_in caller.executable.program.declarations id arguments it it shape))
+
+  mod _ (plan : Plan) (is_chosen : plan_of (fixed_tag_size it.repr.tag) enum.cases ≡ plan) where
+    arranged_if : (fit : Bool)
+        → bounds_fit it.repr.valid (integer_size it.variants) plan.size ≡ fit
+        → arrange caller.executable.program.declarations it.repr own_types own_layouts
+          ≡ only_if fit (own_shape plan)
+    arranged_if _ test =
+        subst
+          (λ (own : Plan).
+            arrange caller.executable.program.declarations it.repr own_types own_layouts
+            ≡ only_if (can_restrict own_types own.size it.repr.valid) (own_shape own))
+          (sym (plan_by_size it.repr.tag enum.cases) ∙ is_chosen)
+          (plain_arrange_succeeds it.repr own_types own_layouts same_counts
+              (are_proper caller at arguments _ depth laid_out)
+              (repr_suits caller at arguments _ depth laid_out)
+              (grind_qf only (at.is_recipe.repr.0, is_plain)) caller.executable.program.declarations
+              caller.is_linked.is_placed.is_x86_64
+            ∙ ap
+                (λ (shape : Shape). only_if (can_restrict own_types shape.size it.repr.valid) shape)
+                (plain_shape_is it.repr own_layouts (plain_packing it.repr is_plain)
+                  (plain_form it.repr is_plain)))
+        ∙ ap (λ b. only_if b (own_shape plan))
+            (can_restrict_is caller.executable.program.declarations id arguments it at.is_declared
+                right_count caller.is_linked.is_placed.is_x86_64 plan.size it.repr.valid
+                (is_integer it.repr.valid at.has.valid)
+              ∙ test)
+      where
+        is_integer : (valid : Option (ℕ × ℕ))
+            → HasRange caller.executable recipe (integer_size it.variants) valid
+            → is_some valid ≡ true
+            → 0 < integer_size it.variants
+        is_integer none _ wrong = absurd (cc only wrong)
+        is_integer (some _) has_range _ = has_range.2
+
+    shape_is : (fit : Bool)
+        → bounds_fit it.repr.valid (integer_size it.variants) plan.size ≡ fit
+        → (n : ℕ) → depth ≤ n
+        → shape_by caller.executable.program.declarations
+            (layout_within caller.executable.program.declarations n)
+            (instance_of id arguments)
+          ≡ only_if fit (own_shape plan)
+    shape_is fit test n high =
+        shape_by_fields caller.executable.program.declarations id arguments it at.is_declared
+          right_count n
+          (λ field declared listed. ((opened.field field declared listed).has_type,
+            (field_facts caller at arguments _ depth laid_out field declared listed).2 n high))
+        ∙ arranged_if fit test
+
+    if_unfit :
+        bounds_fit it.repr.valid (integer_size it.variants) plan.size ≡ false → caller.MayAbort
+    if_unfit test = fails (
+        layout_by_shape caller.executable.program.declarations id arguments it at.is_declared
+          (depth_limit caller.executable) none
+          (shape_is false test (depth_limit caller.executable) is_low))
+
+    if_too_large :
+        max_type_size x86_64 < plan.size
+        → (fit : Bool) → bounds_fit it.repr.valid (integer_size it.variants) plan.size ≡ fit
+        → caller.MayAbort
+    if_too_large _ false test = if_unfit test
+    if_too_large large true test = fails (
+        layout_by_shape caller.executable.program.declarations id arguments it at.is_declared
+          (depth_limit caller.executable) (some (own_shape plan))
+          (shape_is true test (depth_limit caller.executable) is_low)
+        ∙ ap as_layout (
+            is_large_shape caller.executable.program.declarations
+              caller.is_linked.is_placed.is_x86_64 (own_shape plan) large))
+
+  flipped : (n : ℕ) (empty : Bool) → n ≡ cond empty 0 1 → n ≤ 1 × (1 - n ≡ cond (not empty) 0 1)
+  flipped n empty same = grind_qf only same
+
+  niche_is_narrow : (plan : Plan)
+      → plan_of (fixed_tag_size it.repr.tag) enum.cases ≡ plan
+      → plan.niche.bytes.size ≤ 8
+  niche_is_narrow plan is_chosen =
+      let proper =
+        subst (λ r. IsProper (arrangement_of x86_64 r (extents caller at arguments)).extent)
+          (λ i. record it.repr {
+            pack = plain_packing it.repr is_plain i;
+            form = plain_form it.repr is_plain i;
+          })
+          (plain_arrangement_is_proper it.repr (extents caller at arguments)
+            (are_proper caller at arguments _ depth laid_out)
+            (repr_suits caller at arguments _ depth laid_out) is_plain) in
+      let narrow =
+        subst (λ es. (plan_for it.repr.tag (cases_from it.repr 0 es)).niche.bytes.size ≤ 8)
+          (uncapped_extents (extents caller at arguments)) (omega only proper.niche.narrow) in
+      subst (λ (own : Plan). own.niche.bytes.size ≤ 8)
+        (sym (plan_by_size it.repr.tag enum.cases) ∙ is_chosen) narrow
+
+  -- Only a type with one variant has a range of valid numbers, so any tag is in front.
+  niche_places : (plan : Plan) (words : Words)
+      → IsDraft enum.count words plan
+      → (valid : Option (ℕ × ℕ))
+      → HasRange caller.executable recipe (integer_size it.variants) valid
+      → bounds_fit valid (integer_size it.variants) plan.size ≡ true
+      → let gap = restricted_niche valid plan.size plan.niche in
+        (0 < plan.tag.size → gap.bytes.start ≡ plan.tag.start)
+        × (plan.niche.bytes.size ≤ 8 → gap.bytes.size ≤ 8)
+  niche_places _ _ is_draft none _ _ = (is_draft.at_tag, λ narrow. narrow)
+  niche_places _ words is_draft (some _) has_range fit =
+      let among = is_draft.are_among in
+      (λ tagged. elim (ℕ_discrete (words plan_word) 0) [
+        | yes kind ↦ absurd (omega only (tagged, is_draft.tag.1, (among.if_none kind).0))
+        | no some_tag ↦ elim (ℕ_discrete (words plan_word) 1) [
+          | yes kind ↦ sym (among.if_front kind).2
+          | no other ↦
+              let own = among.if_niche (omega only (some_tag, other)) in
+              absurd (omega only (one_variant it.variants has_range.2, own.1, own.2, own.3, own.4))
+        ]
+      ],
+        λ _. grind_qf only fit)
+
+  pub draft_named_spec : {words : Words} {room table : ℕ} {Then : Postcondition}
+      → 13 < room
+      → frames_in words ≡ frames
+      → IsOwnType caller tables.view table (instance_of id arguments)
+      → ((later : Tables) (new : Words)
+          → IsCache caller.is_linked later
+          → Extends tables.view later.view
+          → frames_in new ≡ frames
+          → IsComplete caller.executable.program.declarations later.view new table
+              (instance_of id arguments)
+              (depth + 1)
+              (length (all_fields at.definition.variants))
+          → Then 0 (with_words later new))
+      → Calls caller room choose_plan
+          [ table ]
+          (with_words tables words)
+          λ _ planned. Calls caller room draft_named [ table ] planned Then
+  draft_named_spec {words} {room} {table} {Then} deep framed own done = by_plan _ refl
+    where
+      by_plan : (plan : Plan)
+          → plan_of (fixed_tag_size it.repr.tag) enum.cases ≡ plan
+          → Calls caller room choose_plan
+              [ table ]
+              (with_words tables words)
+              λ _ planned. Calls caller room draft_named [ table ] planned Then
+      by_plan plan is_chosen =
+          let header = has_header caller at in
+          let too_large =
+            λ (large : max_type_size x86_64
+                < (plan_of (fixed_tag_size it.repr.tag) enum.cases).size).
+              if_too_large _ refl large _ refl in
+          let known =
+            has_own_enum caller at arguments tables.view depth laid_out table opened
+              λ v inside large. too_large (
+                omega only
+                  (large, has_room_for enum.is_enum (fixed_tag_size it.repr.tag) v inside)) in
+          let widths =
+            tags_are_widths it.repr (extents caller at arguments)
+              (repr_suits caller at arguments _ depth laid_out)
+              (are_proper caller at arguments _ depth laid_out) in
+          let in_frame = λ (now : Tables) (new : Words) (alike : frames_in new ≡ frames).
+            let word : HasWord caller (with_words now new)
+                (word_at caller.scratch_address (suc item_frame)) recipe =
+              in_scratch (suc item_frame) (is_scratch refl) refl (opened.has_recipe new alike) in
+            word in
+          (choose_plan_spec tables frames (known tables is_cache (same_view _)) framed recipe
+              (fixed_tag_size it.repr.tag) (omega only deep) (in_frame tables words framed)
+              header.tag_size widths.0 widths.1 widths.2 too_large).next
+            λ old first chosen. enter caller (omega only deep) (refl,
+              λ _ _.
+                let is_draft = subst (IsDraft enum.count old) is_chosen chosen in
+                (_, in_draft 1 refl,
+                  (λ large. if_too_large plan is_chosen (omega only (large, is_draft.size)) _ refl,
+                  λ small.
+                    let has_size : old size_slot ≡ plan.size = omega only (small, is_draft.size) in
+                    let gap = restricted_niche it.repr.valid plan.size plan.niche in
+                    (restrict_niche_spec caller tables recipe plan.size it.variants plan.niche
+                        it.repr.valid (omega only deep) (opened.has_recipe old (first ∙ framed))
+                        has_size is_draft.niche at.has.valid (if_unfit plan is_chosen)).next
+                      λ new second (restricted, fit).
+                        let alike : frames_in new ≡ frames = second ∙ first ∙ framed in
+                        let has_shape =
+                          shape_is plan is_chosen true fit (depth_limit caller.executable) is_low in
+                        let accepted : IsAccepted caller at arguments tables.view depth laid_out
+                            table frames plan =
+                          record {
+                            own = own;
+                            known = known;
+                            has_recipe = opened.has_recipe;
+                            is_chosen = is_chosen;
+                            has_shape = has_shape;
+                            is_small = λ v index offset found. omega only (small, has_size,
+                                offset_is_inside (own_shape plan) v index offset
+                                  (accepted_is_usable it.repr own_layouts
+                                    caller.executable.program.declarations.target own_types
+                                    same_counts (are_proper caller at arguments _ depth laid_out)
+                                    (own_shape plan) (arranged_if plan is_chosen true fit)).usable
+                                  found);
+                          } in
+                        (_, in_frame tables new alike, (_, header.variants,
+                          (fill_variants_spec caller at arguments _ depth laid_out accepted new
+                              alike (omega only deep) is_cache (same_view _)
+                              (subst⁻¹ (λ one. Directs one plan) restricted.same.3
+                                is_draft.directs)).next
+                            λ _ _ middle_cache step offsets.
+                              (fill_tag_spec caller at arguments _ depth laid_out accepted new alike
+                                  old (omega only deep) middle_cache step is_draft
+                                  restricted.same.3).next
+                                λ flags later later_cache more tags.
+                                  let inhabited =
+                                    flipped (most (values_in enum.at) enum.count) _
+                                      (inhabited_is enum.is_enum) in
+                                  let extent = final_extent it (own_shape plan) in
+                                  let finish : (last : Words)
+                                      → frames_in last ≡ frames
+                                      → last flags_word ≡ flags
+                                      → IsDrafted last extent plan.tag
+                                      → Then 0 (with_words later last) =
+                                    λ last still has_flags is_drafted.
+                                      done later last later_cache (step then more) still (record {
+                                        layout =
+                                            finished caller.executable.program.declarations id
+                                              arguments it it
+                                              (aggregate_layout
+                                                caller.executable.program.declarations.target
+                                                (instance_of id arguments) (own_shape plan));
+                                        is_composite = refl;
+                                        settles = record {
+                                          from_then_on = elim [
+                                            | zero ↦ λ high. absurd (omega only high)
+                                            | suc n ↦ λ high.
+                                                layout_by_shape
+                                                  caller.executable.program.declarations id
+                                                  arguments it at.is_declared n
+                                                  (some (own_shape plan))
+                                                  (shape_is plan is_chosen true fit n
+                                                    (omega only high))
+                                                ∙ ap as_layout (
+                                                    is_small_shape
+                                                      caller.executable.program.declarations
+                                                      caller.is_linked.is_placed.is_x86_64
+                                                      (own_shape plan)
+                                                      (omega only (small, has_size)))
+                                                ∙ ap
+                                                    (λ (plain : Layout). some (
+                                                      finished
+                                                        caller.executable.program.declarations id
+                                                        arguments it it plain))
+                                                    (plain_composed
+                                                      caller.executable.program.declarations id
+                                                      arguments it not_overlaid (own_shape plan))
+                                          ];
+                                          not_before = elim [
+                                            | zero ↦ λ _. refl
+                                            | suc n ↦ λ low. not_before n (omega only low)
+                                          ];
+                                        };
+                                        is_drafted =
+                                            subst⁻¹
+                                              (λ one. IsDrafted last one (
+                                                tag_in (
+                                                  shape_of caller.executable.program.declarations
+                                                    (instance_of id arguments))))
+                                              (finished_extent
+                                                caller.executable.program.declarations id arguments
+                                                it (own_shape plan))
+                                              (subst⁻¹ (λ one. IsDrafted last extent (tag_in one))
+                                                has_shape is_drafted);
+                                        flags = (subst⁻¹ AreFlags has_flags tags.are_flags,
+                                            λ _. ap is_some at.is_declared);
+                                        tail = λ shape found.
+                                            subst
+                                              (λ one.
+                                                HasTail caller.executable.program.declarations
+                                                  later.view table
+                                                  (caller.executable.program.declarations.types id)
+                                                  one (last flags_word)
+                                                  (length (all_fields it.variants)))
+                                              (some-injective _ shape (sym has_shape ∙ found))
+                                              (subst⁻¹
+                                                (λ n.
+                                                  HasTail caller.executable.program.declarations
+                                                    later.view table
+                                                    (caller.executable.program.declarations.types
+                                                      id)
+                                                    (own_shape plan) n
+                                                    (length (all_fields it.variants)))
+                                                has_flags
+                                                (record {
+                                                  unless_enum = tags.unless_enum;
+                                                  if_enum = tags.if_enum;
+                                                  if_explicit = λ definition named explicit.
+                                                      subst
+                                                        (λ (one : TypeDefinition).
+                                                          HasDiscriminants one.repr (own_shape plan)
+                                                            (eqb flags 28))
+                                                        (some-injective it definition
+                                                          (sym at.is_declared ∙ named))
+                                                        (tags.if_explicit explicit);
+                                                  offsets =
+                                                      λ definition named v index field is_field.
+                                                        ap
+                                                          (λ (one : TypeDefinition).
+                                                            later.view.word (
+                                                            slot_at table (
+                                                            layout_slots
+                                                            + first_field one.variants v
+                                                            + index)))
+                                                          (some-injective definition it
+                                                            (sym named ∙ at.is_declared))
+                                                        ∙ more.word _ _ (
+                                                            offsets v v index field (omega only)
+                                                            is_field);
+                                                }));
+                                      }) in
+                                  let places =
+                                    niche_places plan old is_draft it.repr.valid at.has.valid fit in
+                                  let has_tag : (new tag_size_slot ≡ plan.tag.size)
+                                      × (new tag_offset_slot ≡ plan.tag.start)
+                                      × IsWidth plan.tag.size =
+                                    ((λ j. (restricted.same.3 j).width) ∙ is_draft.tag.1,
+                                      restricted.same.2 ∙ is_draft.tag.0,
+                                      subst IsWidth is_draft.tag.1 is_draft.directs.is_width) in
+                                  let is_small : plan.size ≤ max_type_size x86_64
+                                      × plan.align ≤ max_type_size x86_64
+                                      × new niche_size_slot < 256 =
+                                    (omega only (small, has_size), is_draft.align.1,
+                                      omega only (restricted.holds.1,
+                                        places.1 (niche_is_narrow plan is_chosen))) in
+                                  let shown =
+                                    λ (last : Words) (b : Bool) (test : it.hides_niche ≡ b).
+                                      subst⁻¹
+                                        (λ c.
+                                          IsDrafted last
+                                            (record extent { niche = cond c no_niche gap })
+                                            plan.tag)
+                                        test in
+                                  (any_has_values_spec
+                                      (known later later_cache (step then more) new alike)
+                                      (omega only deep)).next
+                                    (inhabited.0,
+                                      in_room refl & in_room refl & (_,
+                                        in_scratch (suc item_frame) (is_scratch refl) refl
+                                          (opened.has_recipe new alike),
+                                        (_, header.flags, (omega only,
+                                        (λ hides.
+                                          in_room refl
+                                          & finish _ alike refl (
+                                              shown _ true (grind_qf only hides) (record {
+                                                extent = (restricted.same.0 ∙ has_size,
+                                                    restricted.same.1 ∙ is_draft.align.0,
+                                                    inhabited.1, refl);
+                                                is_small = is_small;
+                                                has_tag = has_tag;
+                                                if_niche = λ positive. absurd (omega only positive);
+                                                at_tag = λ _ positive. absurd (omega only positive);
+                                              })),
+                                        λ shows. finish _ alike refl (
+                                          shown _ false (grind_qf only shows) (record {
+                                            extent = (restricted.same.0 ∙ has_size,
+                                                restricted.same.1 ∙ is_draft.align.0, inhabited.1,
+                                                restricted.holds.3);
+                                            is_small = is_small;
+                                            has_tag = has_tag;
+                                            if_niche = λ _. (restricted.holds.0, restricted.holds.1,
+                                                restricted.holds.2);
+                                            at_tag = λ tagged _. places.0 tagged;
+                                          }))))))))))))

@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The reasons to refuse a body.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from Rattle.body.specs.Erasure use erase_table
+from Rattle.body.specs.Storage use stored, type_of_operand, within
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Node as Node, statement-Callee as Callee, statement-Operand as Operand,
+    statement-Rvalue as Rvalue, statement-Statement as Statement
+from Rattle.limits.specs.TheConstants use MAX_BUILT_IN_PARTS, MAX_TERMS
+from Rattle.lower.specs.BuiltIn use never_id, tuple_id
+from Rattle.lower.specs.Known use Known, bind
+from Rattle.lower.specs.Lang use intrinsic_named, lang_of
+from Rattle.lower.specs.Terms use
+    built_in, child, children, head, is_drop, is_marker, library_impl, table_of
+from Rattle.lower.types use context-Error as Error
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.types use
+    head-Head as Head, item-Generics as Generics, item-signature-Implementation as Implementation,
+    lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use without
+from RattleLemmas.Lists use first?
+from RattleLemmas.Options use IsSome, IsSomeAnd
+from RattleLemmas.Quantifiers use Any
+from RattleLemmas.Tests use IsTrue
+from RattleLemmas.Text use codes
+from native.List use get_elem?, length
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none as None, some as Some
+from std.Path use ◌≡◌
+
+mod _ (known : Known) (generics : Generics) (table : Table) where
+  -- How many parts the built-in type or impl for this entry has.
+  abbrev pub arity : Ty → ℕ
+  arity ty = elim (head table ty) [
+    | Head.Tuple ↦ length (children table ty)
+    | Head.DynTable ↦ length (without (is_marker known generics table) (children table ty))
+    | Head.BuiltIn trait ↦
+        let self = child table ty 0 in
+        let count = length (children table self) in
+        cond (is_marker known generics table ty) 0 (
+          cond (is_drop known generics table trait)
+            (elim (head table self) [ Head.Tuple ↦ count | _ ↦ 0 ]) (count - 1))
+    | _ ↦ 0
+  ]
+
+  abbrev pub IsBuiltInTable : Ty → Type 0
+  IsBuiltInTable ty = elim (head table ty) [
+    | Head.BuiltIn _ ↦ is_marker known generics table ty ≡ false
+    | _ ↦ ⊥
+  ]
+
+  abbrev pub IsUncomputed : Ty → Type 0
+  IsUncomputed ty = elim (head table ty) [ Head.Uncomputed _ _ _ _ ↦ Unit | _ ↦ ⊥ ]
+
+  -- Lowering treats these types apart.
+  abbrev pub IsSpecial : (id : ℕ) → Type 0
+  IsSpecial id = Any (λ item. known.lang item ≡ Some id) [ LangItem.NonNull, LangItem.Table,
+      LangItem.RefSlice, LangItem.MutSlice, LangItem.BoxDyn, LangItem.Simd ]
+
+  -- The built-in type or impl for this entry has the id of an item.
+  abbrev pub Collides : (id : ℕ) → Ty → Type 0
+  Collides id ty = elim (head table ty) [
+    | Head.Never ↦ (id ≡ never_id) × IsSpecial id
+    | Head.Tuple ↦ (id ≡ tuple_id (length (children table ty))) × IsSpecial id
+    | Head.BuiltIn trait ↦
+        (is_marker known generics table ty ≡ false)
+        × (library_impl known table trait (children table ty) ≡ None)
+        × (id ≡ (built_in known generics table trait ty).0)
+        × (IsTrue (known.has_item id) ⊎ IsSome (known.impl_shows id))
+    | _ ↦ ⊥
+  ]
+
+  -- How many generic parameters the MIR has.
+  abbrev pub generic_count : ℕ
+  generic_count =
+      let no_terms =
+        table_of known generics table (record { used = []; spare = []; unused = [] }) in
+      (erase_table (lang_of known table) no_terms).parameter_count
+
+  -- Why these entries may have no terms.
+  abbrev pub ExplainsTerms : (used : List Ty) → Error → Type 0
+  ExplainsTerms used (Error.MissingLangItem LangItem.Drop) =
+      (known.lang LangItem.Drop ≡ None) × Any IsBuiltInTable used
+  ExplainsTerms used Error.TooManyParts = Any (λ ty. MAX_BUILT_IN_PARTS < arity ty) used
+  ExplainsTerms _ Error.TooManyGenerics = MAX_TERMS < generic_count
+  ExplainsTerms used Error.Uncomputed = Any IsUncomputed used
+  ExplainsTerms used (Error.IdTaken id) = Any (Collides id) used
+  ExplainsTerms _ _ = ⊥
+
+abbrev pub HasNoBody : Implementation → Type 0
+HasNoBody (Implementation.Intrinsic _) = Unit
+HasNoBody (Implementation.SystemCall _) = Unit
+HasNoBody _ = ⊥
+
+mod _ (known : Known) (f : Function) where
+  abbrev pub IsBoxDyn : Ty → Type 0
+  IsBoxDyn ty = elim (head f.table ty) [
+    | Head.Named id ↦ known.lang LangItem.BoxDyn ≡ Some id
+    | _ ↦ ⊥
+  ]
+
+  abbrev pub FreesReceiver : Callee → List Operand → Type 0
+  FreesReceiver (Callee.DynMethod _ _ _ _) operands =
+      IsSomeAnd (bind (first? operands) (type_of_operand (stored f.tables))) IsBoxDyn
+  FreesReceiver _ _ = ⊥
+
+  abbrev pub Names : LangItem → Statement → Type 0
+  Names LangItem.Drop (Statement.Drop _ _) = Unit
+  Names LangItem.Drop (Statement.Replace _ _ _) = Unit
+  Names LangItem.Future (Statement.Await _ _) = Unit
+  Names LangItem.DynFree (Statement.Call _ callee operands) =
+      IsSomeAnd (get_elem? f.tables.callees callee.field-0)
+        λ it. FreesReceiver it (within f.tables.operands operands.field-0)
+  Names _ _ = ⊥
+
+  abbrev pub Needs : LangItem → Type 0
+  Needs item = Any (λ (node : Node). Names item node.statement) f.tables.nodes
+
+  abbrev pub IsCallOf : ℕ → Callee → Type 0
+  IsCallOf id (Callee.Function its _) = its ≡ id
+  IsCallOf _ _ = ⊥
+
+  abbrev pub LacksDrop : (intrinsic : List ℕ) → Type 0
+  LacksDrop name =
+      ((name ≡ codes "drop_in_place") ⊎ (name ≡ codes "drop_from"))
+      × (known.lang LangItem.Drop ≡ None)
+
+  abbrev pub PointsTo : ℕ → Statement → Type 0
+  PointsTo id (Statement.Assign _ (Rvalue.ToPointer callee)) =
+      IsSomeAnd (get_elem? f.tables.callees callee.field-0) (IsCallOf id)
+  PointsTo _ _ = ⊥
+
+  abbrev pub PointsToIntrinsic : Error → Type 0
+  PointsToIntrinsic (Error.PointerToIntrinsic id) =
+      IsSomeAnd (known.implementation id) HasNoBody
+      × Any (λ (node : Node). PointsTo id node.statement) f.tables.nodes
+  PointsToIntrinsic _ = ⊥
+
+  -- Neither of the refusals that need no look at the MIR applies.
+  abbrev pub IsAcceptable : (used : List Ty) → Type 0
+  IsAcceptable used =
+      (error : Error)
+      → ExplainsTerms known f.generics f.table used error ⊎ PointsToIntrinsic error
+      → ⊥
+
+  -- `HasNoMir` says that the spec gives the body none.
+  abbrev pub Explains : (used : List Ty) (HasNoMir : Type 0) → Error → Type 0
+  Explains used _ (Error.MissingLangItem item) =
+      ((known.lang item ≡ None) × Needs item)
+      ⊎ ExplainsTerms known f.generics f.table used (Error.MissingLangItem item)
+  Explains _ HasNoMir (Error.UnknownIntrinsic id) =
+      (name : List ℕ) × (known.implementation id ≡ Some (Implementation.Intrinsic name))
+      × Any (IsCallOf id) f.tables.callees
+      × ((intrinsic_named name ≡ None) ⊎ (HasNoMir ⊎ LacksDrop name))
+  Explains _ _ (Error.PointerToIntrinsic id) = PointsToIntrinsic (Error.PointerToIntrinsic id)
+  Explains used _ other = ExplainsTerms known f.generics f.table used other
+
+  -- Why one statement has no MIR.
+  abbrev pub HasCause : Error → Type 0
+  HasCause (Error.MissingLangItem item) = (known.lang item ≡ None) × Needs item
+  HasCause (Error.UnknownIntrinsic id) =
+      (name : List ℕ) × (known.implementation id ≡ Some (Implementation.Intrinsic name))
+      × Any (IsCallOf id) f.tables.callees
+  HasCause _ = ⊥

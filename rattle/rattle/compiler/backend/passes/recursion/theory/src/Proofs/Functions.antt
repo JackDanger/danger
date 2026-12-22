@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A turned function refines the old one, from its first step.
+
+from RattleDenotation.Context use Context, concrete, has_type, have_types
+from RattleDenotation.Denotation use
+    aborting, can_start, check_result, context_of, denotation, goes_on, or_fault, run_body,
+    run_function
+from RattleDenotation.Expressions use Locals, holds_of, update
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use
+    Body, Function, FunctionId, constant, local_types, loop, operand, skip, type_overflow, ◌⨾◌
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Guarded use source_is, target_is
+from RattleMirOptimizer.Proofs.Refinement use enters_refining, refines_abort, refines_fault
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, EntersRefining, Refines, Same
+from RattleRecursion.Owed use Join, neutral, type_of
+from RattleRecursion.Proofs.Bodies use body_is_cut
+from RattleRecursion.Proofs.Cutting use CutBody
+from RattleRecursion.Proofs.Gatherer use result_is_word, sets_gatherer
+from RattleRecursion.Proofs.Joins use neutral_is_neutral
+from RattleRecursion.Proofs.Locals use agree_at_start
+from RattleRecursion.Proofs.Rounds use loop_refines, runs_whole, whole
+from RattleRecursion.Proofs.Setup use Case, IsResult, setting_of, total
+from RattleRecursion.Recurred use IsTurned
+from RattleRecursion.Turning use outermost, starting
+from RattleTrees.Proofs.Tree use bind-pure, fault-bind, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (c : Case) (round : Body) (cut : CutBody c outermost round c.f.body) (values : List Value)
+    (typed : have_types c.context values c.f.parameters ≡ true) where
+  from_start : (start : Value) (new : Locals)
+      → RattleRecursion.Proofs.Setup.Agree c start [] new (get_elem? values)
+      → ((value : Value) → IsResult c value → total c.join start value ≡ some value)
+      → Refines
+          (setting_of c.source)
+          Same
+          (whole c (loop round ⨾ skip) new)
+          (whole c c.f.body (get_elem? values))
+  from_start start new agree adds_nothing = source_is (sym (bind-pure _)) (
+      loop_refines c round cut start new values pure agree
+        λ value is_result. inr (value, refl, is_result, adds_nothing value is_result))
+
+  body_refines : (join : Option Join)
+      → c.join ≡ join
+      → Refines
+          (setting_of c.source)
+          Same
+          (whole c (starting join (loop round ⨾ skip)) (get_elem? values))
+          (whole c c.f.body (get_elem? values))
+  body_refines none p =
+      from_start Value.unit (get_elem? values)
+        (subst
+          (λ (join : Option Join).
+            RattleRecursion.Proofs.Setup.Agree c Value.unit []
+              (elim join as (λ _. Locals) [
+                | some it ↦ update (get_elem? values) it.gatherer Value.unit
+                | none ↦ get_elem? values
+              ])
+              (get_elem? values))
+          p
+          (agree_at_start c values Value.unit typed
+            λ it never. absurd (none-ne-some it (sym p ∙ never))))
+        λ value _ i. total (p i) Value.unit value
+  body_refines (some it) p =
+      let (start, is_read, is_word, is_neutral) =
+        neutral_is_neutral c.context it.word it.operation in
+      target_is
+        (λ i.
+          sets_gatherer c it p (operand (constant (type_of it.word) (neutral it.operation))) start
+            (loop round ⨾ skip) (get_elem? values)
+            (λ j. bind (is_read j) RattleDenotation.Context.gives) is_word refl i
+          >>= RattleRecursion.Proofs.Rounds.finish c)
+        (from_start start (update (get_elem? values) it.gatherer start)
+          (subst
+            (λ (join : Option Join).
+              RattleRecursion.Proofs.Setup.Agree c start []
+                (elim join as (λ _. Locals) [
+                  | some own ↦ update (get_elem? values) own.gatherer start
+                  | none ↦ get_elem? values
+                ])
+                (get_elem? values))
+            p
+            (agree_at_start c values start typed λ own q.
+              subst (λ (j : Join). has_type c.context start (type_of j.word) ≡ true)
+                (some-injective it own (sym p ∙ q)) is_word))
+          λ value is_result.
+            (λ i. total (p i) start value)
+            ∙ is_neutral value (result_is_word c it p value is_result))
+
+mod _ (source : Program) (id : FunctionId) (old : Function)
+    (is_defined : source.functions id ≡ some old) (generic_args : List Concrete)
+    (values : List Value) (result : Concrete) (new : Function) (parts : IsTurned id old new) where
+  abbrev looped : Function
+  looped = record old { body = starting parts.join (loop parts.round ⨾ skip) }
+
+  abbrev after_checks : Function → Context → Code Value
+  after_checks f context =
+      or_fault (check_result context f result) >>= λ _. run_function context f values
+
+  abbrev after_tables : Function → Context → Code Value
+  after_tables f context =
+      cond (goes_on context f values result) (after_checks f context) (aborting type_overflow)
+
+  -- A call that is well typed goes on only if the function can start.
+  has_started : (context : Context) (it : Unit {0})
+      → goes_on context old values result ≡ true
+      → check_result context old result ≡ some it
+      → have_types context values old.parameters ≡ true
+      → can_start context old ≡ true
+  has_started context it goes checked typed =
+      by_tests _ _ _ _ goes (by_type (concrete context old.result) checked) typed
+    where
+      by_tests : (a b c d : Bool) → a || b && not (c && d) ≡ true → c ≡ true → d ≡ true → a ≡ true
+      by_tests _ _ _ _ p q r = grind_qf
+
+      by_type : (found : Option Concrete)
+          → bind found (λ own. only_if (same_type own result) tt) ≡ some it
+          → holds_of found (λ own. same_type own result) ≡ true
+      by_type (some own) p =
+          (RattleLanguage.Proofs.Options.only_if_found (same_type own result) tt p).0
+      by_type none never = absurd (none-ne-some it never)
+
+  mod _ (context : Context)
+      (has_context : context_of source.declarations old generic_args ≡ some context)
+      (goes : goes_on context old values result ≡ true) where
+    by_arguments : (it : Unit {0})
+        → check_result context old result ≡ some it
+        → (typed : Bool) → have_types context values old.parameters ≡ typed
+        → Refines
+            (setting_of source)
+            Same
+            (run_function context looped values)
+            (run_function context old values)
+    by_arguments _ _ false p =
+        source_is
+          ((λ i. or_fault (only_if (p i) (get_elem? values)) >>= λ locals.
+              run_body context (local_types old) old.body locals >>= λ flow.
+              or_fault (RattleDenotation.Denotation.returned_value context old.result flow))
+            ∙ fault-bind _)
+          refines_fault
+    by_arguments it checked true p =
+        let c : Case = record {
+          source = source;
+          id = id;
+          f = old;
+          join = parts.join;
+          generic_args = generic_args;
+          context = context;
+          is_defined = is_defined;
+          has_context = has_context;
+          starts = has_started context it goes checked p;
+          joins = parts.joins;
+        } in
+        target_is
+          ((λ i. or_fault (only_if (p i) (get_elem? values)) >>= whole c looped.body)
+            ∙ pure-bind (get_elem? values) (whole c looped.body))
+          (source_is (runs_whole c values p)
+            (body_refines c parts.round (body_is_cut c parts.turns) values p parts.join refl))
+
+    by_result : (found : Option (Unit {0}))
+        → check_result context old result ≡ found
+        → Refines
+            (setting_of source)
+            Same
+            (or_fault found >>= λ _. run_function context looped values)
+            (or_fault found >>= λ _. run_function context old values)
+    by_result none _ = source_is (fault-bind _) refines_fault
+    by_result (some it) p =
+        target_is (pure-bind it _) (source_is (pure-bind it _) (by_arguments it p _ refl))
+
+  by_start : (context : Context)
+      → context_of source.declarations old generic_args ≡ some context
+      → (goes : Bool) → goes_on context old values result ≡ goes
+      → Refines
+          (setting_of source)
+          Same
+          (cond goes (after_checks looped context) (aborting type_overflow))
+          (cond goes (after_checks old context) (aborting type_overflow))
+  by_start _ _ false _ = refines_abort type_overflow
+  by_start context has_context true goes = by_result context has_context goes _ refl
+
+  by_context : (found : Option Context)
+      → context_of source.declarations old generic_args ≡ found
+      → Refines
+          (setting_of source)
+          Same
+          (or_fault found >>= after_tables looped)
+          (or_fault found >>= after_tables old)
+  by_context none _ = source_is (fault-bind _) refines_fault
+  by_context (some context) p =
+      target_is (pure-bind context _) (source_is (pure-bind context _) (by_start context p _ refl))
+
+  looped_refines :
+      EntersRefining
+        (setting_of source)
+        (denotation source.declarations looped generic_args values result)
+        (denotation source.declarations old generic_args values result)
+  looped_refines =
+      enters_refining (builds_tables looped) (builds_tables old) (by_context _ refl)
+
+pub function_refines : (source : Program) (id : FunctionId) (old new : Function)
+    → source.functions id ≡ some old
+    → IsTurned id old new
+    → (generic_args : List Concrete) (values : List Value) (result : Concrete)
+    → EntersRefining
+        (setting_of source)
+        (denotation source.declarations new generic_args values result)
+        (denotation source.declarations old generic_args values result)
+function_refines source id old new is_defined parts generic_args values result =
+    subst
+      (λ f.
+        EntersRefining (setting_of source)
+          (denotation source.declarations f generic_args values result)
+          (denotation source.declarations old generic_args values result))
+      parts.is_loop
+      (looped_refines source id old is_defined generic_args values result new parts)

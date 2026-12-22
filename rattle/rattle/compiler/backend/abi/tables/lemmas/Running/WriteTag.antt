@@ -1,0 +1,493 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The stub that writes a value's tag.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Label as Bound, label_address
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use From, assume_words, run
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, byte_count, effective, load, negate, stored, wrap
+from Rattle.assembler.types use
+    AboveOrEqual, Below, Bits16, Bits32, Bits64, Bits8, Equal, NotEqual, Rax, Rcx, Rdi, Rdx, Ret,
+    Rsi, Rsp, instruction-Width as Width
+from Rattle.object.types use Runtime, Table
+from Rattle.table_listings.types use Emit, Line as Listed
+from Rattle.tables.specs.Lemmas.Running.Info use
+    Lists, Safe, finding_words, has_bytes, if_clear, if_set, loading_flag, loading_size, table_fits,
+    unless_false
+from Rattle.tables.specs.Lemmas.Running.Matching use Entry, has_number, is_a_cache, reads_constant
+from Rattle.tables.specs.Lemmas.Running.Shared use Site, placement_of
+from Rattle.tables.specs.Lemmas.Running.Steps use
+    Has, IsBack, Keeps, adding, at_label, branching, in_image, in_instruction, in_register,
+    in_table, jumping, loading, masking, moving, past_label, returning, site_of, subtracting,
+    the_view, within, word_bounds
+from Rattle.tables.specs.Stubs use
+    above, encoding, finding_number, finding_recipe, storing, write_tag_lines, writing
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use is_writable
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Shapes use Shape, tag_of_variant
+from RattleLanguage.Options use only_if
+from RattleLanguage.Types use Concrete
+from RattleTableAssembly.Assembly use Label
+from RattleTableAssembly.Proofs.Registers use both_true
+from RattleTableRuntime.Discriminants use HasDiscriminant, HasRecipeAt
+from RattleTableRuntime.Proofs.Explicit use finds_discriminant
+from RattleTables.Executable use number_at
+from RattleTables.Format use enum_flag, explicit_flag
+from RattleTables.Metadata use HasTag, IsWidth, digit_of, encode_tag, has_flag
+from RattleTables.Prepared use IsLaidOut
+from RattleTables.Proofs.Lists use inspect, value_in
+from native.Bits use bit_and-two-pow-sub-one, bit_and_comm
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_tag : (place : Range) (number : Option ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_tag place (some number) bytes = stored place.size place.start number bytes
+with_tag _ none bytes = bytes
+
+with_empty_tag : (place : Range) (number : Option ℕ) (bytes : ℕ → ℕ)
+    → 0 ≡ place.size
+    → bytes ≡ with_tag place number bytes
+unfolding stored
+with_empty_tag _ none _ _ = refl
+with_empty_tag place (some number) bytes is_empty =
+    ap (λ size. stored size place.start number bytes) is_empty
+
+stored_low : (count address word low high : ℕ) (bytes : ℕ → ℕ)
+    → word ≡ low + 256 ^ count * high
+    → stored count address word bytes ≡ stored count address low bytes
+unfolding stored
+stored_low zero _ _ _ _ _ _ = refl
+stored_low (suc count) address word low high bytes sum =
+    let power : 256 ^ suc count * high ≡ 256 * (256 ^ count * high) = grind in
+    let first : word % 256 ≡ low % 256 = omega only (sum, power) in
+    let others =
+      stored_low count (address + 1) (word / 256) (low / 256) high bytes
+        (omega only (sum, power)) in
+    λ i a. cond (eqb a address) (first i) (others i a)
+
+-- With the tag in front, a variant that has no values may still get one.
+abbrev pub MayWrite : Shape → (variant : ℕ) → Option ℕ → Type 0
+MayWrite shape variant tag =
+    (tag ≡ tag_of_variant shape variant)
+    ⊎ ((shape.untagged ≡ none) × (tag_of_variant shape variant ≡ none))
+
+divided : (n by : ℕ) → n ≡ n % by + by * (n / by)
+divided n by = grind
+
+is_encoded : (size first packed variant : ℕ)
+    → variant < 2 ^ 64
+    → let steps = wrap (variant + negate (digit_of packed 0 16)) in
+      (variant ≡ digit_of packed 32 16 → encode_tag size first packed variant ≡ none)
+      × (leb (digit_of packed 16 16) steps ≡ true → encode_tag size first packed variant ≡ none)
+      × (¬ (variant ≡ digit_of packed 32 16)
+          → leb (digit_of packed 16 16) steps ≡ false
+          → encode_tag size first packed variant ≡ some ((first + steps) % 256 ^ size))
+is_encoded size first packed variant fits =
+    let test =
+      in_range (range (digit_of packed 0 16) (digit_of packed 16 16)) variant
+      && not (eqb variant (digit_of packed 32 16)) in
+    let given : Bool → ℕ → Option ℕ = λ b n. only_if b ((first + n) % 256 ^ size) in
+    (λ same.
+        let fails : test ≡ false = grind_qf only same in
+        λ i. given (fails i) (variant - digit_of packed 0 16),
+      λ outside.
+        let fails : test ≡ false = grind_qf only (outside, fits) in
+        λ i. given (fails i) (variant - digit_of packed 0 16),
+      λ differs inside.
+        let holds : test ≡ true = grind_qf only (differs, inside, fits) in
+        let same : variant - digit_of packed 0 16 ≡ wrap (variant + negate (digit_of packed 0 16)) =
+          grind_qf only (inside, fits) in
+        λ i. given (holds i) (same i))
+
+fitting : (a b : ℕ) → (a ≡ b) × b < 2 ^ 64 → wrap a ≡ b
+fitting a b facts = omega
+
+-- The last three sums on the way to a discriminant.
+at_number : (recipe position count : ℕ)
+    → recipe + 2 * position + 2 * count < 2 ^ 47
+    → (wrap (count + count) ≡ 2 * count)
+      × (wrap (recipe + 2 * position + 2 * count) ≡ recipe + 2 * position + 2 * count)
+      × (wrap (recipe + 2 * position + 2 * count + 4) ≡ recipe + 2 * (position + 2 + count))
+at_number recipe position count small = (fitting _ _ omega, fitting _ _ omega, fitting _ _ omega)
+
+is_address : (head : ℕ) → bit_and 0xFFFFFFFFFFFF head ≡ head % 2 ^ 48
+is_address head = bit_and_comm _ head ∙ bit_and-two-pow-sub-one 48 head
+
+unwrapped : (size n : ℕ) → IsWidth size → wrap n % 256 ^ size ≡ n % 256 ^ size
+unwrapped size n is_width = elim is_width [
+  | inl same ↦ subst⁻¹ (λ m. wrap n % 256 ^ m ≡ n % 256 ^ m) same omega
+  | inr (inl same) ↦ subst⁻¹ (λ m. wrap n % 256 ^ m ≡ n % 256 ^ m) same omega
+  | inr (inr (inl same)) ↦ subst⁻¹ (λ m. wrap n % 256 ^ m ≡ n % 256 ^ m) same omega
+  | inr (inr (inr (inl same))) ↦ subst⁻¹ (λ m. wrap n % 256 ^ m ≡ n % 256 ^ m) same omega
+  | inr (inr (inr (inr same))) ↦ subst⁻¹ (λ m. wrap n % 256 ^ m ≡ n % 256 ^ m) same omega
+]
+
+mod _ (it : Entry) (back : ℕ) (is_back : load 8 (it.start.register Rsp) it.start.bytes ≡ back)
+    (is_low : IsUserAddress back) (ty : Concrete) (shape : Shape)
+    (has_shape : shape_of it.caller.executable.program.declarations ty ≡ some shape)
+    (laid_out : IsLaidOut it.caller.executable (the_view it) (it.start.register Rdi) ty) where
+  has_tag :
+      HasTag it.caller.executable.program.declarations
+        (the_view it).word
+        (it.start.register Rdi)
+        laid_out.1.info shape
+  has_tag = laid_out.1.tag shape has_shape
+
+  abbrev place : ℕ
+  place = it.start.register Rsi + shape.tag.start
+
+  abbrev variant : ℕ
+  variant = it.start.register Rdx
+
+  from_image : (size : ℕ) {address n : ℕ}
+      → number_at it.caller.executable (suc size) address ≡ some n
+      → Has it (suc size) address n
+  from_image size {address} {n} found =
+      reads_constant it it.world.tables it.may_call.is_valid (has_number it size address n found)
+
+  mod _ (is_variant : variant < length shape.variants)
+      (can_write : 0 < shape.tag.size
+        → AllPass
+            (is_writable it.host.setting it.world.memory it.world.touched)
+            (range place shape.tag.size))
+      (is_apart : (place + shape.tag.size ≤ it.start.register Rsp)
+        ⊎ (it.start.register Rsp + 8 ≤ place))
+      (rest : (t : Core) (tag : Option ℕ)
+        → IsBack it t
+        → MayWrite shape variant tag
+        → t.bytes ≡ with_tag (range place shape.tag.size) tag it.start.bytes
+        → From it.goal it.world back t) where
+    abbrev IsLocated : Core → Type 0
+    IsLocated s = Keeps it s × (s.register Rcx ≡ shape.tag.size) × (s.register Rsi ≡ wrap place)
+
+    abbrev Stores : (pc : ℕ) → Type 0
+    Stores pc =
+        (s : Core)
+        → IsLocated s
+        → MayWrite shape variant (some (s.register Rax % 256 ^ shape.tag.size))
+        → Safe it pc s
+
+    abbrev Skips : (pc : ℕ) → Type 0
+    Skips pc =
+        (s : Core) (tag : Option ℕ)
+        → Keeps it s
+        → MayWrite shape variant tag
+        → it.start.bytes ≡ with_tag (range place shape.tag.size) tag it.start.bytes
+        → Safe it pc s
+
+    mod _ (site : Site it) (bound : Label → Bound) where
+      abbrev at : Label → ℕ
+      at name = label_address (placement_of it site) (bound name)
+
+      writes_width :
+          (width : Width) (name : Label) (others : List Listed) (from to : ℕ)
+          (code : Lists it site bound (writing width name others) from to)
+          → (¬ (shape.tag.size ≡ byte_count width) → Stores code.rest.rest.rest.rest.middle)
+          → Stores from
+      writes_width width name _ from to code otherwise s (keeps, is_size, is_there) may_write =
+          branching NotEqual (bound name) code.first code.rest.first in_instruction refl
+            (λ _ differs.
+              at_label (placement_of it site) (bound name) _ _ code.rest.rest.rest.rest.first (
+                otherwise (grind_qf only (differs, is_size)) _ (keeps, is_size, is_there)
+                  may_write))
+            λ flags matches.
+              let same : shape.tag.size ≡ byte_count width = grind_qf only (matches, is_size) in
+              let allowed = can_write (omega only (same, has_bytes width)) in
+              let address = effective (above Rsi 0) s in
+              let is_place : place ≡ address = omega only (allowed.is_low, is_there) in
+              let word = s.register Rax in
+              run code.rest.rest.first tt
+                (subst (AllPass (is_writable it.host.setting it.world.memory it.world.touched))
+                  (λ i. range (is_place i) (same i)) allowed)
+                refl
+                (returning it {site = site} back code.rest.rest.rest.first keeps.1
+                  (load_unchanged 8 (s.register Rsp)
+                      (stored_writes (byte_count width) address word s.bytes)
+                      (omega (is_apart, is_place, keeps.1))
+                    ∙ (λ i. load 8 (keeps.1 i) (keeps.0 i))
+                    ∙ is_back)
+                  is_low
+                  (rest _ _ (ap (◌+ 8) keeps.1, keeps.2) may_write
+                    ((λ i. stored (sym same i) (sym is_place i) word (keeps.0 i))
+                      ∙ stored_low shape.tag.size place word _ (word / 256 ^ shape.tag.size)
+                          it.start.bytes (divided word _))))
+
+      stores :
+          0 < shape.tag.size → (from to : ℕ) → Lists it site bound storing from to → Stores from
+      stores positive from to eight =
+          let one = eight.rest.rest.rest.rest.rest in
+          let four = one.rest.rest.rest.rest.rest in
+          let two = four.rest.rest.rest.rest.rest in
+          writes_width Bits64 1 (writing Bits8 2 (writing Bits32 3 (writing Bits16 4 [ Emit Ret ])))
+            _ _ eight
+            λ not_eight.
+              writes_width Bits8 2 (writing Bits32 3 (writing Bits16 4 [ Emit Ret ])) _ _ one
+                λ not_one.
+                  writes_width Bits32 3 (writing Bits16 4 [ Emit Ret ]) _ _ four λ not_four.
+                    writes_width Bits16 4 [ Emit Ret ] _ _ two λ not_two.
+                      absurd (
+                        omega only
+                          (has_tag.size.1, positive, not_eight, not_one, not_four, not_two))
+
+      encodes :
+          0 < shape.tag.size
+          → has_flag laid_out.1.info explicit_flag ≡ false
+          → (from to : ℕ) (code : Lists it site bound (encoding storing) from to) → Skips (at 5)
+          → Stores code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.middle
+          → (s : Core) → IsLocated s
+          → (s.register Rdi ≡ it.start.register Rdi) × (s.register Rdx ≡ variant)
+          → Safe it from s
+      encodes positive is_plain from to code skips stored s located facts =
+          let keeps = located.0 in
+          let is_enum : has_flag laid_out.1.info enum_flag ≡ true =
+            unless_false _ λ is_clear. omega only (positive, (has_tag.unless_enum is_clear).0) in
+          let (first, packed, has_first, has_packed, words) = has_tag.if_enum is_enum is_plain in
+          let one = word_bounds it _ _ has_first in
+          let two = word_bounds it _ _ has_packed in
+          let lowest = digit_of packed 0 16 in
+          let steps = wrap (variant + negate lowest) in
+          let allowed = words.encodes variant is_variant in
+          finding_words it ty laid_out {site = site} code.first code.rest.first code.rest.rest.first
+            keeps facts.0 (omega only one.0)
+            λ _ _ lower _ is_lower. assume_words λ fit.
+              let (if_other, if_outside, if_inside) =
+                is_encoded shape.tag.size first packed variant
+                  (omega only (fit.register Rdx, facts.1)) in
+              loading it {site = site} code.rest.rest.rest.first (within it has_packed 4 2 refl).1
+                keeps.0 (digit_of packed 32 16) (omega only (is_lower, two))
+                (branching Equal (bound 5) code.rest.rest.rest.rest.first
+                  code.rest.rest.rest.rest.rest.first in_register refl
+                  (λ _ same.
+                    skips _ none keeps
+                      (subst (MayWrite shape variant) (if_other (grind_qf only (same, facts.1)))
+                        allowed)
+                      refl)
+                  λ _ differs.
+                    loading it {site = site} code.rest.rest.rest.rest.rest.rest.first
+                      (within it has_packed 0 6 refl).1 keeps.0 lowest (omega only (is_lower, two))
+                      (subtracting code.rest.rest.rest.rest.rest.rest.rest.first in_register steps
+                        (ap (λ n. wrap (n + negate lowest)) facts.1)
+                        λ _.
+                          loading it {site = site}
+                            code.rest.rest.rest.rest.rest.rest.rest.rest.first
+                            (within it has_packed 2 4 refl).1 keeps.0 (digit_of packed 16 16)
+                            (omega only (is_lower, two))
+                            (branching AboveOrEqual (bound 5)
+                              code.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                              code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                              in_register refl
+                              (λ _ outside.
+                                skips _ none keeps
+                                  (subst (MayWrite shape variant) (if_outside outside) allowed)
+                                  refl)
+                              λ _ inside.
+                                moving
+                                  code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                  (in_table it _ first has_first keeps.0
+                                    (omega only (is_lower, one)))
+                                  (adding
+                                    code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                    in_register _ refl
+                                    λ _.
+                                      past_label (placement_of it site) (bound 9) _ _
+                                        code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                        (stored _ located (
+                                          subst (MayWrite shape variant)
+                                            (if_inside (grind_qf only (differs, facts.1)) inside
+                                              ∙ ap some (
+                                                  sym (
+                                                    unwrapped shape.tag.size (first + steps)
+                                                      has_tag.size.1)))
+                                            allowed))))))
+
+      finds_number : (recipe n : ℕ)
+          → HasDiscriminant it.caller.executable recipe variant n
+          → MayWrite shape variant (some (n % 256 ^ shape.tag.size))
+          → (from to : ℕ) → Lists it site bound (finding_number (encoding storing)) from to
+          → Stores (at 9)
+          → (s : Core) → IsLocated s
+          → (s.register Rdi ≡ recipe) × (s.register Rdx ≡ variant)
+          → Safe it from s
+      finds_number recipe n has may_write from to code stored s located facts =
+          let flags = from_image 1 {address = recipe + 2 * 8} has.has_flags in
+          moving code.first in_register (
+            loading it {site = site} code.rest.first flags located.0.0 has.flags
+              (omega only (facts.0, flags.is_allowed.is_low))
+              (branching Below (bound 9) code.rest.rest.first code.rest.rest.rest.first
+                in_instruction refl
+                (λ _ is_implicit. stored _ located (
+                  subst (λ m. MayWrite shape variant (some (m % 256 ^ shape.tag.size)))
+                    (has.if_implicit (grind_qf only is_implicit) ∙ sym facts.1) may_write))
+                λ _ is_explicit.
+                  let (position, count, has_position, has_count, has_n) =
+                    has.if_explicit (grind_qf only is_explicit) in
+                  let one = from_image 1 {address = recipe + 2 * (10 + variant)} has_position in
+                  let two = from_image 1 {address = recipe + 2 * (position + 1)} has_count in
+                  let three = from_image 7 {address = recipe + 2 * (position + 2 + count)} has_n in
+                  let a : recipe + 2 * variant < 2 ^ 47 = omega only one.is_allowed.is_low in
+                  let b : recipe + 2 * position + 2 * count < 2 ^ 47 =
+                    omega only three.is_allowed.is_low in
+                  let sums = at_number recipe position count b in
+                  adding code.rest.rest.rest.rest.first in_register (2 * variant)
+                    (fitting _ _ (omega only (facts.1, a)))
+                    λ _.
+                      adding code.rest.rest.rest.rest.rest.first in_register (2 * variant + recipe)
+                        (fitting _ _ (omega only (facts.0, a)))
+                        λ _.
+                          loading it {site = site} code.rest.rest.rest.rest.rest.rest.first one
+                            located.0.0 position (fitting _ _ (omega only a), refl)
+                            (adding code.rest.rest.rest.rest.rest.rest.rest.first in_register
+                              (2 * position) (fitting _ _ (omega only b))
+                              λ _.
+                                adding code.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                  in_register (recipe + 2 * position)
+                                  (fitting _ _ (omega only (facts.0, b)))
+                                  λ _.
+                                    loading it {site = site}
+                                      code.rest.rest.rest.rest.rest.rest.rest.rest.rest.first two
+                                      located.0.0 count (fitting _ _ (omega only b), refl)
+                                      (adding
+                                        code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                        in_register (2 * count) sums.0
+                                        λ _.
+                                          adding
+                                            code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                            in_register (recipe + 2 * position + 2 * count) sums.1
+                                            λ _.
+                                              moving
+                                                code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                                (in_image it three located.0.0 sums.2)
+                                                (jumping (bound 9)
+                                                  code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                                                  (stored _ located may_write))))))
+
+      finds_recipe : (recipe : ℕ)
+          → HasRecipeAt (the_view it) (it.start.register Rdi) recipe
+          → (from to : ℕ)
+            (code : Lists it site bound
+              (finding_recipe (finding_number (encoding storing)))
+              from to)
+          → ((s : Core)
+              → IsLocated s
+              → (s.register Rdi ≡ recipe) × (s.register Rdx ≡ variant)
+              → Safe it code.rest.rest.rest.rest.rest.rest.rest.rest.middle s)
+          → (s : Core) → IsLocated s
+          → (s.register Rdi ≡ it.start.register Rdi) × (s.register Rdx ≡ variant)
+          → Safe it from s
+      finds_recipe recipe (head, has_head, either) from to code found s located facts =
+          let small = table_fits it ty laid_out in
+          moving code.first (in_table it _ head has_head located.0.0 (omega only (facts.0, small)))
+            (branching NotEqual (bound 7) code.rest.first code.rest.rest.first in_instruction refl
+              (λ _ is_set. elim either [
+                | inr constant ↦ absurd (grind_qf only (is_set, constant.0))
+                | inl cached ↦
+                    at_label (placement_of it site) (bound 7) _ _
+                      code.rest.rest.rest.rest.rest.first
+                      (run code.rest.rest.rest.rest.rest.rest.first tt tt refl (
+                        masking code.rest.rest.rest.rest.rest.rest.rest.first in_register recipe
+                          (is_address head ∙ cached.1)
+                          (past_label (placement_of it site) (bound 8) _ _
+                            code.rest.rest.rest.rest.rest.rest.rest.rest.first
+                            (found _ located (refl, facts.1)))))
+              ])
+              λ _ is_zero. elim either [
+                | inl cached ↦ absurd (grind_qf only (is_zero, cached.0))
+                | inr constant ↦
+                    subtracting code.rest.rest.rest.first
+                      (in_table it _ constant.1 constant.2 located.0.0
+                        (omega only (facts.0, small)))
+                      recipe (omega only (facts.0, small, constant.3))
+                      λ _. jumping (bound 8) code.rest.rest.rest.rest.first (
+                        at_label (placement_of it site) (bound 8) _ _
+                          code.rest.rest.rest.rest.rest.rest.rest.rest.first
+                          (found _ located (refl, facts.1)))
+              ])
+
+    is_discriminant :
+        has_flag laid_out.1.info explicit_flag ≡ true
+        → (n : ℕ) → ((tag : ℕ) → tag_of_variant shape variant ≡ some tag → n ≡ tag)
+        → MayWrite shape variant (some n)
+    is_discriminant is_explicit n agrees = elim (inspect (tag_of_variant shape variant)) [
+      | inr tagged ↦ inl (ap some (agrees tagged.0 tagged.1) ∙ sym tagged.1)
+      | inl untagged ↦
+          let (definition, is_named) =
+            value_in _ (both_true _ _ (laid_out.1.explicit_is_named is_explicit)).1 in
+          inr
+            (((laid_out.1.members definition shape is_named has_shape).if_explicit
+                is_explicit).is_in_front.0,
+              untagged)
+    ]
+
+    pub writes_tag : From it.goal it.world (it.linked.address (Runtime (Table 255))) it.start
+    writes_tag =
+        let found = it.host.has_runtime.has_write_tag in
+        let site = site_of it 255 write_tag_lines found in
+        let bound = found.meets.0 in
+        let code = found.meets.1 in
+        let (offset, has_offset, is_offset) = has_tag.offset in
+        let skips : Skips code.rest.rest.rest.middle = λ s tag keeps may_write same.
+          returning it {site = site} back code.rest.rest.rest.rest.first keeps.1
+            ((λ i. load 8 (keeps.1 i) (keeps.0 i)) ∙ is_back) is_low
+            (rest _ tag (ap (◌+ 8) keeps.1, keeps.2) may_write (keeps.0 ∙ same)) in
+        loading_size it ty laid_out {site = site} code.first (refl, refl, refl) refl shape.tag.size
+          has_tag.size.0
+          (branching NotEqual (bound 0) code.rest.first code.rest.rest.first in_instruction refl
+            (λ _ has_room.
+              let positive : 0 < shape.tag.size = grind_qf only has_room in
+              let first = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+              let second = first.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+              let third =
+                second.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+              let last = third.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+              let stored = stores site bound positive _ _ last.rest in
+              at_label (placement_of it site) (bound 0) _ _ code.rest.rest.rest.rest.rest.first (
+                adding code.rest.rest.rest.rest.rest.rest.first
+                  (in_table it _ offset has_offset refl
+                    (omega only (word_bounds it _ _ has_offset)))
+                  (wrap place) (ap (λ n. wrap (it.start.register Rsi + n)) (is_offset positive))
+                  λ _.
+                    loading_flag it ty laid_out {site = site} 3
+                      code.rest.rest.rest.rest.rest.rest.rest.first
+                      code.rest.rest.rest.rest.rest.rest.rest.rest.first (refl, refl, refl) refl
+                      λ _.
+                        branching Equal (bound 6)
+                          code.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                          code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                          in_instruction refl
+                          (λ _ is_clear.
+                            at_label (placement_of it site) (bound 6) _ _
+                              second.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.first
+                              (encodes site bound positive (if_clear _ 7 is_clear) _ _ third
+                                (λ s tag keeps may_write same.
+                                  at_label (placement_of it site) (bound 5) _ _
+                                    code.rest.rest.rest.first (skips s tag keeps may_write same))
+                                stored _ ((refl, refl, refl), refl, refl) (refl, refl)))
+                          λ _ is_set.
+                            let is_explicit = if_set _ 7 is_set in
+                            let (recipe, n, has_recipe, has_n, agrees) =
+                              finds_discriminant it.caller (is_a_cache it no_updates)
+                                (it.start.register Rdi) ty shape (laid_out, is_explicit, has_shape)
+                                variant is_variant in
+                            finds_recipe site bound recipe has_recipe _ _ first
+                              (finds_number site bound recipe n has_n
+                                (is_discriminant is_explicit _ agrees) _ _ second
+                                λ s located may_write.
+                                  at_label (placement_of it site) (bound 9) _ _ last.first
+                                    (stored s located may_write))
+                              _ ((refl, refl, refl), refl, refl) (refl, refl)))
+            λ _ is_empty.
+              past_label (placement_of it site) (bound 5) _ _ code.rest.rest.rest.first (
+                skips _ (tag_of_variant shape variant) (refl, refl, refl) (inl refl)
+                  (with_empty_tag (range place shape.tag.size) _ it.start.bytes
+                    (grind_qf only is_empty))))

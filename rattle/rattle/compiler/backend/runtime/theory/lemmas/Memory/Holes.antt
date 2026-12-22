@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copying tables' addresses from the statics' globals into the statics.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_bytes, set_register, stored
+from Rattle.assembler.types use R14, R15, Rbp, Rbx, Rcx, Rdi, Rsi, Rsp
+from Rattle.link.specs.Memory use rights_of
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use FillsHole, FillsHoles, Hole
+from Rattle.runtime_theory.specs.Lemmas.Memory.Finished use IsInVariable, skips_cache
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, address_of, cache_range, is_in_item, is_present, linked_of, may_be_written
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use present_is_low, writable_is_present
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, place_is_real
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, Site, Task, loads, regroups, stops, stores, takes_address, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Value use fits
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (mapped : Mapped) where
+  abbrev pub slot_of : Hole → ℕ
+  slot_of hole = address_of mapped (Symbols.Shortcut hole.id) + hole.slot
+
+  abbrev pub entry_for : (cache : ℕ → ℕ) → Hole → Entry
+  entry_for cache hole = record {
+    place = address_of mapped (Symbols.Static hole.id) + hole.offset;
+    target = load 8 (slot_of hole) cache;
+  }
+
+  pub record HoleFits (hole : Hole) : Type 0 where
+    pub place : (cache : ℕ → ℕ) → IsInVariable mapped (entry_for cache hole)
+    pub slot : (i : ℕ) → i < 8 → in_range (cache_range mapped) (slot_of hole + i) ≡ true
+
+  pub holes_are_in_variables : (cache : ℕ → ℕ) (holes : List Hole)
+      → Each HoleFits holes
+      → Each (IsInVariable mapped) (map (entry_for cache) holes)
+  holes_are_in_variables _ [] _ = tt
+  holes_are_in_variables cache (_ ∷ rest) (first, others) =
+      (first.place cache, holes_are_in_variables cache rest others)
+
+  may_write : {entry : Entry}
+      → IsInVariable mapped entry
+      → AllPass (may_be_written mapped) (range entry.place 8)
+  may_write {entry} own =
+      let owns : (address : ℕ)
+          → entry.place ≤ address
+          → address < entry.place + 8
+          → Owns mapped own.it address =
+        λ _ above below. record {
+          is_item = own.is_item;
+          is_inside = omega only (above, below, own.is_inside);
+        } in
+      record {
+        each = λ address above below. rw (
+            is_in_item mapped (λ it. (rights_of it).may_write) (owns address above below)
+              (ap (λ it. (rights_of it).may_write) own.is_variable.1));
+        is_low = omega only (own.is_inside, place_is_real mapped own.is_item);
+      }
+
+  may_read : {hole : Hole} → HoleFits hole → AllPass (is_present mapped) (range (slot_of hole) 8)
+  may_read {hole} fits =
+      let each : (address : ℕ)
+          → slot_of hole ≤ address
+          → address < slot_of hole + 8
+          → is_present mapped address ≡ true =
+        λ address above below.
+          let inside : in_range (cache_range mapped) address ≡ true =
+            grind_qf only (above, below, fits.slot 0 omega, fits.slot 7 omega) in
+          writable_is_present mapped address (grind_qf only inside) in
+      record {
+        each = each;
+        is_low = omega only (present_is_low mapped _ (each (slot_of hole + 7) omega omega));
+      }
+
+  abbrev pub HasFilled : (to : ℕ) (wanted : ℕ → ℕ) (start : Core) (pc : ℕ) → Core → Type 0
+  HasFilled to wanted start pc t =
+      (pc ≡ to)
+      × (t.bytes ≡ wanted)
+      × (map t.register [ Rbx, Rsp, Rbp, R14, R15 ]
+          ≡ map start.register [ Rbx, Rsp, Rbp, R14, R15 ])
+
+  pub fills_holes : (site : Site)
+      → site.at.image ≡ linked_of mapped
+      → (cache : ℕ → ℕ) (holes : List Hole) → Each HoleFits holes
+      → {from to : ℕ} (s : Core) → FillsHoles holes site.at from to
+      → ((address : ℕ)
+          → in_range (cache_range mapped) address ≡ true
+          → s.bytes address ≡ cache address)
+      → Runs site.image
+          (is_present mapped)
+          (may_be_written mapped)
+          (HasFilled to (filled_in 0 (map (entry_for cache) holes) s.bytes) s)
+          from s
+  fills_holes _ _ _ [] _ _ code _ = stops (sym code, refl, refl)
+  fills_holes site is_ours cache (hole ∷ rest) (fits, others) {to} s code has_cache =
+      let entry = entry_for cache hole in
+      let at = λ (symbol : Symbol). ap (λ (it : Linked). it.address symbol) is_ours in
+      let readable = may_read fits in
+      let writable = may_write (fits.place cache) in
+      let task : Task = record {
+        site = site;
+        readable = is_present mapped;
+        writable = may_be_written mapped;
+        Then = HasFilled to (filled_in 0 (map (entry_for cache) (hole ∷ rest)) s.bytes) s;
+      } in
+      let Rest : Fragment = λ own start end. FillsHoles rest own start end × (end ≡ to) in
+      let same : stored 8 entry.place entry.target s.bytes ≡ filled_in 0 [ entry ] s.bytes =
+        ap₂ (λ a b. stored 8 a b s.bytes) (omega only) (omega only) in
+      let named = set_register Rsi (site.at.image.address (Symbols.Shortcut hole.id)) s in
+      let ready =
+        set_register Rdi (site.at.image.address (Symbols.Static hole.id))
+          (set_register Rcx entry.target named) in
+      let after = set_bytes 8 entry.place entry.target ready in
+      let runs : Performs task (FillsHole hole ▹ Rest) s =
+        regroups
+        ◁ takes_address
+        ◁ regroups
+        ◁ loads (slot_of hole) {word = entry.target}
+            (omega only (at (Symbols.Shortcut hole.id), readable.is_low)) readable
+            (load_cong 8 (slot_of hole) (slot_of hole) cache s.bytes
+              λ i below. ap (λ byte. byte % 256) (has_cache _ (fits.slot i below)))
+        ◁ regroups
+        ◁ takes_address
+        ◁ stores entry.place (omega only (at (Symbols.Static hole.id), writable.is_low)) writable
+        ◁ record {
+          from = λ {from} later.
+              subst
+                (λ bytes.
+                  Runs site.image (is_present mapped) (may_be_written mapped)
+                    (HasFilled to (filled_in 0 (map (entry_for cache) rest) bytes) s) from after)
+                same
+                (fills_holes site is_ours cache rest others after
+                  (subst (FillsHoles rest site.at from) later.1 later.0)
+                  λ address inside.
+                    (λ i. same i address)
+                    ∙ skips_cache mapped [ entry ] (fits.place cache, tt) address inside s.bytes
+                    ∙ has_cache address inside);
+        } in
+      runs.from (record { middle = code.middle; first = code.first; rest = (code.rest, refl) })

@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An item is told by its own bytes, and a call or a tail jump ends in four.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.image_theory.specs.Image use Agree, Sound
+from Rattle.machine.types use Reg
+from Rattle.parts.specs.Lay use lay_head, little, rex_bits
+from Rattle.parts.specs.Lemmas.Bytes use little-length
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64.specs.Exec use exec, is_sync, push
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Inst, Rel
+from Rattle.x64_asm.types use Item
+from Rattle.x64_assemble_theory.specs.Assembled use
+    Lie, Spelled, Written, callee, spelling, via_bytes
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Processor use at
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32
+from RattleLemmas.Words use displace
+from native.Bool use ltb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+Written-grows :
+    (code : List ℕ) (label : ℕ → ℕ) (at end : ℕ) (x : Item) → Written code label at end x → at ≤ end
+Written-grows code label at end (Item.Inst y) w = omega (w.1.0, w.2.3)
+Written-grows code label at end (Item.Here l) w = omega
+Written-grows code label at end (Item.Jmp l) w = omega (w.1, w.4.3)
+Written-grows code label at end (Item.Jcc k l) w = omega w.2.3
+Written-grows code label at end (Item.Call g) w = omega
+Written-grows code label at end (Item.CallVia g) w = omega w.1
+Written-grows code label at end (Item.Tail g) w = omega
+Written-grows code label at end (Item.AddrOf r l) w = omega w.2.3
+Written-grows code label at end (Item.Address r l) w = omega w.3.3
+Written-grows code label at end (Item.Entry t l) w = omega
+
+-- An instruction of one byte and the four of a distance, as a call and a tail jump are. `after t next` is its step, where the distance leads from `next` to t.
+pub record Reach : Type 0 where
+  pub inst : ℤ → Inst
+  pub first : ℕ
+  pub bytes : (z : ℤ) → bytes_of (inst z) ≡ first ∷ little 4 (of_ℤ w32 z) []
+  pub fit : (z : ℤ) → FitsSigned w32 z → Fit (inst z)
+  pub encodable : (z : ℤ) → Encodable (inst z)
+  pub after : ℕ → ℕ → Core → Option State
+  pub quiet : (z : ℤ) → is_sync (inst z) ≡ false
+  pub goes : (z : ℤ) (next t : ℕ) (c : Core)
+      → displace next z ≡ t
+      → t < 2 ^ 47
+      → exec (inst z) next c ≡ after t next c
+
+pub call_bytes : (z : ℤ) → bytes_of (Inst.Call z) ≡ 0xe8 ∷ little 4 (of_ℤ w32 z) []
+unfolding lay_head
+call_bytes z = refl
+
+pub call_goes : (z : ℤ) (next t : ℕ) (c : Core)
+    → displace next z ≡ t
+    → t < 2 ^ 47
+    → exec (Inst.Call z) next c ≡ (push c next >>= λ d. some (at t d))
+unfolding exec
+call_goes z next t c e low = rw (e, ltb_of_lt t (2 ^ 47) low)
+
+abbrev pub call_reach : Reach
+call_reach = record {
+  inst = Inst.Call;
+  first = 0xe8;
+  bytes = call_bytes;
+  fit = λ z h. h;
+  encodable = λ z. tt;
+  quiet = λ z. refl;
+  after = λ t next c. push c next >>= λ d. some (at t d);
+  goes = call_goes;
+}
+
+pub tail_bytes : (z : ℤ) → bytes_of (Inst.Jmp (Rel.Near z)) ≡ 0xe9 ∷ little 4 (of_ℤ w32 z) []
+unfolding lay_head
+tail_bytes z = refl
+
+pub tail_goes : (z : ℤ) (next t : ℕ) (c : Core)
+    → displace next z ≡ t
+    → t < 2 ^ 47
+    → exec (Inst.Jmp (Rel.Near z)) next c ≡ some (at t c)
+unfolding exec
+tail_goes z next t c e low = rw (e, ltb_of_lt t (2 ^ 47) low)
+
+abbrev pub tail_reach : Reach
+tail_reach = record {
+  inst = λ z. Inst.Jmp (Rel.Near z);
+  first = 0xe9;
+  bytes = tail_bytes;
+  fit = λ z h. h;
+  encodable = λ z. tt;
+  quiet = λ z. refl;
+  after = λ t next c. some (at t c);
+  goes = tail_goes;
+}
+
+-- such an instruction is five bytes long
+pub Reach-length : (s : Reach) (z : ℤ) → length (bytes_of (s.inst z)) ≡ 5
+Reach-length s z = rw (s.bytes z) (ap suc (little-length 4 (of_ℤ w32 z)))
+
+-- so is a load of an address seven, since it always takes a REX byte
+pub lea_length : (r : Reg) (z : ℤ) → length (bytes_of (Inst.LeaRip r z)) ≡ 7
+unfolding lay_head little
+lea_length r z =
+    let wide : ltb 0 (rex_bits true (r.n, 0, 0)) ≡ true = ltb_of_lt 0 _ omega in rw wide refl
+
+-- bytes that lie in the code lie there as long as the code keeps them
+Lie-keeps : (code code' bs : List ℕ) (at : ℕ)
+    → Lie code at bs
+    → Agree code code' at (at + length bs)
+    → Lie code' at bs
+Lie-keeps code code' bs at lies same k l = same (at + k) omega omega ∙ lies k l
+
+Spelled-keeps : (code code' : List ℕ) (at end : ℕ) (x : Inst)
+    → Spelled code at end x
+    → Agree code code' at end
+    → Spelled code' at end x
+Spelled-keeps code code' at end x (fit, encodable, lies, length_is) same =
+    (fit, encodable, Lie-keeps code code' (bytes_of x) at lies (rw (← length_is) same), length_is)
+
+-- what an item wrote stays
+pub Written-keeps : (code code' : List ℕ) (label : ℕ → ℕ) (at end : ℕ) (x : Item)
+    → Written code label at end x
+    → Agree code code' at end
+    → Written code' label at end x
+Written-keeps code code' label at end (Item.Inst y) (own, stops, w) same =
+    (own, stops, Spelled-keeps code code' at own y w λ i low high. same i low (omega stops.0))
+Written-keeps code code' label at end (Item.Here l) w same = w
+Written-keeps code code' label at end (Item.Jmp l) (own, stops, r, to, w) same = (own, stops, r, to,
+    Spelled-keeps code code' at own (Inst.Jmp r) w λ i low high. same i low omega)
+Written-keeps code code' label at end (Item.Jcc k l) (r, to, w) same =
+    (r, to, Spelled-keeps code code' at end (Inst.Jcc k r) w same)
+Written-keeps code code' label at end (Item.Call g) w same =
+    Spelled-keeps code code' at end (Inst.Call (pos 0)) w same
+Written-keeps code code' label at end (Item.CallVia g) (lies, length_is) same =
+    (Lie-keeps code code' via_bytes at lies λ i low high. same i low omega, length_is)
+Written-keeps code code' label at end (Item.Tail g) w same =
+    Spelled-keeps code code' at end (Inst.Jmp (Rel.Near (pos 0))) w same
+Written-keeps code code' label at end (Item.AddrOf r l) (z, to, w) same =
+    (z, to, Spelled-keeps code code' at end (Inst.LeaRip r z) w same)
+Written-keeps code code' label at end (Item.Address r l) (z, to, low, w) same =
+    (z, to, low, Spelled-keeps code code' at end (Inst.LeaRip r z) w same)
+Written-keeps code code' label at end (Item.Entry t to) (lies, length_is) same =
+    let bytes = little 4 ((label to.id + 2 ^ 64 - label t.id) % 2 ^ 32) [] in
+    let four : length bytes ≡ 4 = little-length 4 _ in
+    (Lie-keeps code code' bytes at lies λ i low high. same i low omega, length_is)
+
+-- the four bytes of distance end the item, and lie within it
+pub Reach-long :
+    (s : Reach) (code : List ℕ) (at end : ℕ) → Spelled code at end (s.inst (pos 0)) → at + 4 ≤ end
+Reach-long s code at end (fit, encodable, lies, sum) = omega (sum, Reach-length s (pos 0))
+
+-- only a call or a tail jump names a callee
+pub is_call : (x : Item) (g : ℕ)
+    → callee x ≡ some g
+    → (x ≡ Item.Call record { id = g })
+      ⊎ ((x ≡ Item.CallVia record { id = g }) ⊎ (x ≡ Item.Tail record { id = g }))
+is_call (Item.Inst y) g e = absurd (none-ne-some g e)
+is_call (Item.Here l) g e = absurd (none-ne-some g e)
+is_call (Item.Jmp l) g e = absurd (none-ne-some g e)
+is_call (Item.Jcc k l) g e = absurd (none-ne-some g e)
+is_call (Item.Call h) g e = inl (rw (← some-injective h.id g e))
+is_call (Item.CallVia h) g e = inr (inl (rw (← some-injective h.id g e)))
+is_call (Item.Tail h) g e = inr (inr (rw (← some-injective h.id g e)))
+is_call (Item.AddrOf r l) g e = absurd (none-ne-some g e)
+is_call (Item.Address r l) g e = absurd (none-ne-some g e)
+is_call (Item.Entry t l) g e = absurd (none-ne-some g e)
+
+pub sound : Sound spelling
+sound = record {
+  grows = Written-grows;
+  long = λ code label at end x g w call. elim (is_call x g call) [
+    | inl is ↦ Reach-long call_reach code at end (rw is at w)
+    | inr (inl is) ↦ let s = rw is at w in omega s.1
+    | inr (inr is) ↦ Reach-long tail_reach code at end (rw is at w)
+  ];
+  keeps = Written-keeps;
+}

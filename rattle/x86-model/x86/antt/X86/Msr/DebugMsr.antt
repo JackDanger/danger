@@ -1,0 +1,90 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs that extend the debug registers. SDM 3B 20.4.1 and 21.4.2, APM 2 13.1.1.6 and
+-- 13.1.7.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-has}
+use X86.Config.Feature.{breakpointMasks, busLockDetect, rtm, wideBreakpointMasks}
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Init.{
+  Bool, Option, [], eqBits, true, !◌, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌, ◌==◌, ◌^^^◌, ◌|||◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Msr.Masks.{CpuModel-bitsFor, bitsAt, bitsBelow, disturb, everyBit}
+use X86.Msr.MsrRule
+use X86.Msr.MsrRule.{MsrRule}
+use X86.Msr.MsrSpec
+use X86.Msr.MsrSpec.{MsrSpec}
+use X86.Msr.PlatformMsr
+use X86.Sem.Sem.{Sem, cpu, modifyRegs, pure, regs, ◌>>=◌}
+use X86.State.Debug.{Debug, DebugCtl-ofBits, DebugCtl-toBits}
+use X86.Std.List
+
+pub data DebugMsr : Type 0 where
+  debugCtl : DebugMsr
+  mask : (i : Bits 2) → DebugMsr
+
+unfoldable pub debugCtlIndex : Bits 32
+debugCtlIndex = 0x1D9 # 32
+
+unfoldable pub ofIndex : (index : Bits 32) → Option DebugMsr
+ofIndex index = List.lookup index [
+  (debugCtlIndex, debugCtl),
+  (0xC0011019 # 32, mask (1 # 2)),
+  (0xC001101A # 32, mask (2 # 2)),
+  (0xC001101B # 32, mask (3 # 2)),
+  (0xC0011027 # 32, mask (0 # 2)),
+]
+
+unfoldable pub implemented : (c : CpuModel) → DebugMsr → Bool
+implemented c debugCtl = true
+implemented c (mask _) = CpuModel-has c breakpointMasks
+
+-- Branch recording may be absent, or stopped by a counter's interrupt.
+unfoldable pub read : (d : Debug) → DebugMsr → Sem (Bits 64)
+read d debugCtl = disturb (Bits.ofBool 64 d.debugCtl.lbr) (DebugCtl-toBits d.debugCtl)
+read d (mask i) = pure (Bits.zext 64 (Table.get d.mask i))
+
+-- Storing branches in memory (bit 7) is not modelled. AMD's unused bits vary by family.
+unfoldable pub debugCtlRule : (c : CpuModel) → MsrRule
+debugCtlRule c =
+    let writable = bitsAt [ 0, 1 ] ||| CpuModel-bitsFor c [ (2, busLockDetect), (15, rtm) ] in
+    let intelDefined = bitsBelow 16 &&& ~~~ bitsAt [ 3, 4, 5 ] in
+    if CpuModel-hasQuirk c Quirk.amdRegisters
+    then MsrRule.control writable everyBit
+    else record (MsrRule.control writable intelDefined) { unmodelled = bitsAt [ 7 ] }
+
+-- Bit 14 can change if a capability register reports it. SDM 3B 22.8.
+unfoldable pub debugCtlRuleFor : (changed : Bits 64) → Sem MsrRule
+debugCtlRuleFor changed = do
+  let rule = debugCtlRule (CpuModel-asReported (← cpu))
+  if ! Bits.bit changed 14 then pure rule else do
+    pure (record rule { writable = Bits.setBit rule.writable 14 (← PlatformMsr.freezesInSmm) })
+
+-- The bits that some kind of breakpoint uses.
+unfoldable pub maskRule : (c : CpuModel) (i : Bits 2) → MsrRule
+maskRule c i =
+    MsrRule.control
+      (bitsBelow (if CpuModel-has c wideBreakpointMasks || i == 0 # 2 then 32 else 12)) everyBit
+
+unfoldable pub write : (reg : DebugMsr) (v : Bits 64) → Sem Unit
+write reg v = do
+  let d = (← regs).debug
+  elim reg [
+    | debugCtl ↦ do
+      let old = DebugCtl-toBits d.debugCtl
+      kept ← MsrRule.accept (← debugCtlRuleFor (old ^^^ v)) old v
+      modifyRegs λ r. record r { debug = record d { debugCtl = DebugCtl-ofBits kept } }
+    | mask i ↦ do
+      kept ←
+          MsrRule.accept (maskRule (CpuModel-asReported (← cpu)) i)
+            (Bits.zext 64 (Table.get d.mask i)) v
+      modifyRegs
+          λ r. record r { debug = record d { mask = Table.set d.mask i (Bits.zext 32 kept) } }
+  ]
+
+unfoldable pub spec : (reg : DebugMsr) → MsrSpec
+spec reg = MsrSpec.serializing (λ x. implemented x reg) (λ r. read r.debug reg) (write reg)

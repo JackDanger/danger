@@ -1,0 +1,219 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Borrow checks what one item elaborates to.
+
+ghost { from Rattle.body.specs.Ranges use IsInRange };
+ghost { from Rattle.driver.specs.Internal.Admitted use AreSourcesOf, IsAdmissionOf };
+ghost { from Rattle.known.specs.Handles use function_in, written_in };
+ghost { from Rattle.known.specs.Passing use Passed as Passed_ };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::failures::borrow_failure;
+use super::{ILL_FORMED, Text};
+use crate::error::{Error, Failure};
+use crate::scope::Scope;
+use crate::scope::reals::Real;
+use crate::scratch::Scratch;
+use base::ItemId;
+use borrowck::RealTypes;
+use elaborate::{Elaborated, TypedBody};
+use known::{Admission, Listing, Marks, Source, admit_all};
+use types::{Items, Lifetime, Tested};
+
+/// What passes may be lowered.
+pub(super) fn check_borrows<'a, 't: 'a>(
+    scratch: &mut Scratch,
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    listing: &'a mut Listing,
+    id: ItemId,
+    elaborated: &'a Elaborated,
+) -> Result<Admission<'a>, Failure>
+    ensures admitted { IfOk result (IsAdmissionOf tested.old.items.now elaborated.now) }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+{
+    let (local, witnesses) = (elaborated.items(), elaborated.real_witnesses());
+    let admitted = match admit(tested, marks, listing, elaborated) {
+        Ok(admitted) => admitted,
+        Err(error) => return Err(unadmitted(scratch, tested.items(), id, elaborated, error)),
+    };
+    if elaborated.has_checked_borrows() {
+        return Ok(admitted);
+    }
+    let errors = scratch.borrowck.check_admitted(&admitted.checked);
+    if !errors.is_empty() {
+        return Err(borrow_failure(id, errors.as_slice()));
+    }
+    if witnesses.is_empty() {
+        return Ok(admitted);
+    }
+    let errors = scratch.borrowck.check_promises(tested, local, witnesses);
+    if !errors.is_empty() {
+        return Err(borrow_failure(id, errors.as_slice()));
+    }
+    Ok(admitted)
+}
+
+/// Type checking leaves a type's `for<..>` to the borrow checker, but a `dyn`'s table can't be
+/// lowered if its witness has another. So what the borrow checker finds comes first.
+#[cold]
+fn unadmitted(
+    scratch: &mut Scratch,
+    items: &Items,
+    id: ItemId,
+    elaborated: &Elaborated,
+    error: Error,
+) -> Failure {
+    let errors = scratch.borrowck.check(
+        &mut Tested::new(items),
+        elaborated.items(),
+        &functions_of(elaborated),
+    );
+    if errors.is_empty() {
+        Failure::at_item(id, error)
+    } else {
+        borrow_failure(id, errors.as_slice())
+    }
+}
+
+/// Its lifetimes are right only if the borrow checker accepts them.
+pub(super) fn real_of(
+    scope: &Scope,
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    function: ItemId,
+    elaborated: &Elaborated,
+) -> Result<Real, Failure> {
+    let (mut marks, mut listing) = (tested.marks(), Listing::new());
+    check_borrows(
+        scratch,
+        tested,
+        &mut marks,
+        &mut listing,
+        function,
+        elaborated,
+    )?;
+    let Some(aliases) = elaborated.aliases(scope.definitions.items()) else {
+        return Err(Failure::at_item(function, ILL_FORMED));
+    };
+    Ok(Real {
+        function,
+        closures: elaborated.reached_by(&aliases),
+        aliases,
+    })
+}
+
+pub(crate) fn admit<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    listing: &'a mut Listing,
+    elaborated: &'a Elaborated,
+) -> Result<Admission<'a>, Error>
+    ensures own { IfOk result λ it. Passed_ it.checked }
+    ensures admitted { IfOk result (IsAdmissionOf tested.old.items.now elaborated.now) }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+{
+    match admit_all(
+        tested,
+        marks,
+        listing,
+        elaborated.items(),
+        &sources_of(elaborated),
+    ) {
+        Some(admitted) => Ok(admitted),
+        None => Err(ILL_FORMED),
+    }
+}
+
+fn sources_of(elaborated: &Elaborated) -> Vec<(ItemId, Source<'_>)>
+    ensures sources { AreSourcesOf elaborated.now.bodies result }
+    ensures ranged { All (λ it. IsInRange (function_in it.1)) result }
+{
+    let mut sources = Vec::with_capacity(elaborated.bodies().len());
+    for (id, body) in elaborated.bodies() {
+        sources.push((*id, source_of(body)));
+    }
+    sources
+}
+
+fn source_of(body: &TypedBody) -> Source<'_>
+    ensures written { written_in result ≡ body.now }
+    ensures ranged { IsInRange (function_in result) }
+{
+    let function = body.function();
+    match body.coroutine() {
+        None => Source::Function(function),
+        Some(coroutine) => Source::Coroutine(coroutine),
+    }
+}
+
+#[cold]
+pub(super) fn choose_lifetimes(
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    elaborated: &mut Elaborated,
+) -> Result<(), borrowck::Error>
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+{
+    let RealTypes { items, is_checked } = scratch.borrowck.choose_and_check(
+        tested,
+        elaborated.items(),
+        &functions_of(elaborated),
+        elaborated.real_witnesses(),
+    )?;
+    elaborated.replace_first_items(&items);
+    elaborated.set_checked_borrows(is_checked);
+    Ok(())
+}
+
+#[cold]
+pub(super) fn check_promised_lifetimes(
+    tested: &mut Tested<'_>,
+    id: ItemId,
+    text: Text<'_>,
+    elaborated: &Elaborated,
+) -> Result<(), borrowck::Error> {
+    let hidden = tested.items().returned_types(id);
+    for position in 0..hidden.len() {
+        let mut all = promised_lifetimes(tested.items(), id, text, position);
+        // What callers rely on may come from a trait that says `Self: 'static`.
+        if let Some(recorded) = tested.items().promised_by(hidden[position])
+            && !all.contains(&recorded)
+        {
+            all.push(recorded);
+        }
+        for &promised in &all {
+            borrowck::check_returned_outlives(
+                tested,
+                elaborated.items(),
+                &functions_of(elaborated),
+                hidden[position],
+                promised,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn promised_lifetimes(items: &Items, id: ItemId, text: Text<'_>, position: usize) -> Vec<Lifetime> {
+    if let Text::Function(written, _) = &text
+        && let Some(result) = written.result()
+        && let Some(function) = items.find(id)
+    {
+        return resolve::promised_lifetimes(function, result, position);
+    }
+    Vec::new()
+}
+
+fn functions_of(elaborated: &Elaborated) -> Vec<(ItemId, &body::Function)>
+    ensures { All (λ it. IsInRange it.1.now) result }
+{
+    let mut bodies = Vec::with_capacity(elaborated.bodies().len());
+    for (id, body) in elaborated.bodies() {
+        bodies.push((*id, body.function()));
+    }
+    bodies
+}

@@ -1,0 +1,497 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes the statements that are an `Op::Other` apart, and puts them together again.
+
+ghost { from Rattle.mir.specs.Bodies use statement_of };
+ghost {
+  from Rattle.mir.specs.Meaning use
+    function_ref_of, generic_arg_of, intrinsic_of, operand_of, place_of, rvalue_of, ty_of
+};
+ghost {
+  from Rattle.specializer.specs.Internal.Leaves use
+    Adds, CanRemake, Gives, Holds, HoldsParts, IsLeaf, IsLeafValue, ListsLeaf, ListsRvalue, Remakes,
+    ReplaysLeaf, ReplaysRvalue, has_terms
+};
+ghost { from Rattle.specializer.specs.Internal.Nested.Writing use Appends };
+ghost { from RattleLanguage.Options use is_some };
+ghost { use RattleLanguage.Syntax };
+ghost {
+  from RattleSpecializer.Leaves use
+    argument_parts, arguments_parts, callee_parts, intrinsic_parts, leaf_parts, of_term, of_type,
+    rvalue_parts
+};
+ghost { from std.List use map };
+
+pub mod vectors;
+
+use crate::pack::writer::Writer;
+use crate::table::Table;
+use mir::{
+    BodyBuf, FunctionRef, GenericArg, Intrinsic, List, Local, Operand, Place, Projection, Rvalue,
+    Statement, TermIndex, Ty,
+};
+
+/// What a leaf mentions, in order. A term counts as a type.
+#[derive(Drop)]
+pub struct Mentions {
+    pub operands: Table<Operand>,
+    pub types: Table<Ty>,
+}
+
+/// What a leaf is to mention, last first. It takes the first of each pair for a type.
+#[derive(Drop)]
+pub struct Replay {
+    pub operands: Table<Operand>,
+    pub terms: Table<(Ty, TermIndex)>,
+    pub target: Local,
+}
+
+impl Mentions {
+    #[inline]
+    #[never_panics]
+    fn operand(&mut self, operand: Operand)
+        ensures { Adds self.old self.new [ operand_of operand ] [] }
+    {
+        self.operands.push(operand);
+    }
+
+    #[inline]
+    #[never_panics]
+    fn ty(&mut self, ty: Ty)
+        ensures { Adds self.old self.new [] [ of_type (ty_of ty) ] }
+    {
+        self.types.push(ty);
+    }
+
+    #[inline]
+    #[never_panics]
+    fn term(&mut self, index: TermIndex)
+        ensures { Adds self.old self.new [] [ of_term index ] }
+    {
+        self.types.push(Ty::Term(index));
+    }
+}
+
+impl Replay {
+    #[inline]
+    #[never_panics]
+    fn operand(&mut self) -> Operand
+        requires { Holds self.old 1 0 }
+        ensures { (kind : _) → Gives kind self.old self.new [ operand_of result ] [] }
+    {
+        self.operands.pop().unwrap()
+    }
+
+    #[inline]
+    #[never_panics]
+    fn one(&mut self) -> Operand
+        requires { Holds self.old 1 0 }
+        ensures { Gives false self.old self.new [ operand_of result ] [] }
+    {
+        self.operand()
+    }
+
+    #[inline]
+    #[never_panics]
+    fn two(&mut self) -> (Operand, Operand)
+        requires { Holds self.old 2 0 }
+        ensures { Gives false self.old self.new [ operand_of result.0, operand_of result.1 ] [] }
+    {
+        let first = self.one();
+        (first, self.one())
+    }
+
+    #[inline]
+    #[never_panics]
+    fn ty(&mut self) -> Ty
+        requires { Holds self.old 0 1 }
+        ensures { Gives false self.old self.new [] [ of_type (ty_of result) ] }
+    {
+        self.terms.pop().unwrap().0
+    }
+
+    #[inline]
+    #[never_panics]
+    fn term(&mut self) -> TermIndex
+        requires { Holds self.old 0 1 }
+        ensures { Gives true self.old self.new [] [ of_term result ] }
+    {
+        self.terms.pop().unwrap().1
+    }
+}
+
+/// Whether the leaf mentions terms. Otherwise it mentions types.
+#[never_panics]
+pub fn mentions_terms(leaf: &Statement<'_>) -> bool
+    ensures { result ≡ has_terms (statement_of leaf.now) }
+{
+    match leaf {
+        Statement::Assign(_, rvalue) => matches!(
+            rvalue,
+            Rvalue::SizeFrom(_)
+                | Rvalue::AlignFrom(_)
+                | Rvalue::IsSame(..)
+                | Rvalue::TablePointer(_)
+                | Rvalue::FunctionPointer(_)
+        ),
+        Statement::Vector(..) => false,
+        _ => true,
+    }
+}
+
+/// Whether it is what a pointer points to, at any address. A load of that is copied.
+#[never_panics]
+pub fn is_unaligned(place: &Place<'_>) -> bool
+    ensures { result ≡ is_some (rvalue_parts (Syntax.load (place_of place.now))) }
+{
+    let mut steps = place.projections.clone();
+    let Some(Projection::Unaligned) = steps.next() else {
+        return false;
+    };
+    steps.len() == 0
+}
+
+#[never_panics]
+pub fn list_leaf(leaf: Statement<'_>, out: &mut Mentions)
+    ensures { let it = statement_of leaf in IsLeaf it → ListsLeaf out.old out.new it }
+{
+    match leaf {
+        Statement::Assign(_, rvalue) => list_rvalue(rvalue, out),
+        Statement::Bulk(_, _, operands) => list_operands(operands, out),
+        Statement::Vector(_, op) => vectors::list(op, out),
+        Statement::Call(_, callee, operands) => {
+            list_callee(callee, out);
+            list_operands(operands, out);
+        }
+        _ => {}
+    }
+}
+
+#[never_panics]
+fn list_rvalue(rvalue: Rvalue<'_>, out: &mut Mentions)
+    ensures { let it = rvalue_of rvalue in IsLeafValue it → ListsRvalue out.old out.new it }
+{
+    match rvalue {
+        Rvalue::MulAdd(_, ty, a, b, c) => {
+            out.ty(ty);
+            out.operand(a);
+            out.operand(b);
+            out.operand(c);
+        }
+        Rvalue::SaturatingCast(from, to, a) => list_cast(from, to, a, out),
+        Rvalue::BitCast(from, to, a) => list_cast(from, to, a, out),
+        Rvalue::RoundingCast(_, from, to, a) => list_cast(from, to, a, out),
+        Rvalue::ChooseBits(_, a) => out.operand(a),
+        Rvalue::SizeFrom(a) => list_argument(a, out),
+        Rvalue::AlignFrom(a) => list_argument(a, out),
+        Rvalue::IsSame(a, b) => {
+            list_argument(a, out);
+            list_argument(b, out);
+        }
+        Rvalue::CFunctionPointer(_) => {}
+        Rvalue::StaticPointer(_) => {}
+        Rvalue::ThreadLocalPointer(_) => {}
+        Rvalue::TablePointer(index) => out.term(index),
+        Rvalue::FunctionPointer(callee) => list_callee(callee, out),
+        Rvalue::Intrinsic(intrinsic, operands) => {
+            list_intrinsic(intrinsic, out);
+            list_operands(operands, out);
+        }
+        Rvalue::Load(place) => {
+            out.ty(place.ty);
+            out.operand(place.pointer);
+        }
+        _ => {}
+    }
+}
+
+#[never_panics]
+fn list_cast(from: Ty, to: Ty, operand: Operand, out: &mut Mentions)
+    ensures {
+        Adds out.old out.new [ operand_of operand ] [ of_type (ty_of from), of_type (ty_of to) ]
+    }
+{
+    out.ty(from);
+    out.ty(to);
+    out.operand(operand);
+}
+
+#[never_panics]
+fn list_operands(mut operands: List<'_, Operand>, out: &mut Mentions)
+    ensures { Adds out.old out.new (map operand_of operands) [] }
+{
+    while let Some(operand) = operands.next() {
+        out.operand(operand);
+    }
+}
+
+#[never_panics]
+fn list_callee(callee: FunctionRef<'_>, out: &mut Mentions)
+    ensures {
+        let parts = callee_parts (function_ref_of callee) in
+        Adds out.old out.new parts.operands parts.mentions
+    }
+{
+    match callee {
+        FunctionRef::Function(_, arguments) => list_arguments(arguments, out),
+        FunctionRef::Method(witness, _, _, arguments) => {
+            list_argument(witness, out);
+            list_arguments(arguments, out);
+        }
+        FunctionRef::Indirect(pointer) => out.operand(pointer),
+        FunctionRef::IndirectC(pointer) => out.operand(pointer),
+    }
+}
+
+#[never_panics]
+fn list_arguments(mut arguments: List<'_, GenericArg>, out: &mut Mentions)
+    ensures {
+        let parts = arguments_parts (map generic_arg_of arguments) in
+        Adds out.old out.new parts.operands parts.mentions
+    }
+{
+    while let Some(argument) = arguments.next() {
+        list_argument(argument, out);
+    }
+}
+
+#[never_panics]
+fn list_argument(argument: GenericArg, out: &mut Mentions)
+    ensures {
+        let parts = argument_parts (generic_arg_of argument) in
+        Adds out.old out.new parts.operands parts.mentions
+    }
+{
+    match argument {
+        GenericArg::Known(index) => out.term(index),
+        GenericArg::FromTable(table) => out.operand(table),
+        GenericArg::TablePart(table, _) => out.operand(table),
+    }
+}
+
+#[never_panics]
+fn list_intrinsic(intrinsic: Intrinsic<'_>, out: &mut Mentions)
+    ensures { Adds out.old out.new [] (intrinsic_parts (intrinsic_of intrinsic)).mentions }
+{
+    match intrinsic {
+        Intrinsic::Wide(_, ty) => out.ty(ty),
+        Intrinsic::Select(ty) => out.ty(ty),
+        Intrinsic::Repeat(ty) => out.ty(ty),
+        Intrinsic::BlackBox(ty) => out.ty(ty),
+        Intrinsic::AtomicLoad(_, ty) => out.ty(ty),
+        Intrinsic::AtomicStore(_, ty) => out.ty(ty),
+        Intrinsic::Swap(_, ty) => out.ty(ty),
+        Intrinsic::CompareExchange(_, ty) => out.ty(ty),
+        Intrinsic::Fetch(_, _, ty) => out.ty(ty),
+        Intrinsic::Transmute(from, to) => {
+            out.ty(from);
+            out.ty(to);
+        }
+        _ => {}
+    }
+}
+
+/// Writes the leaf, with what `from` has in place of what it mentions.
+#[never_panics]
+pub fn replay_leaf(leaf: Statement<'_>, from: &mut Replay, out: &mut Writer)
+    requires { CanRemake from.old (leaf_parts (statement_of leaf)) }
+    ensures { ReplaysLeaf from.old from.new out.old.body out.new.body (statement_of leaf) }
+{
+    let target = from.target;
+    match leaf {
+        Statement::Assign(_, rvalue) => replay_rvalue(rvalue, from, out),
+        Statement::Bulk(_, op, operands) => {
+            let operands = replay_operands(operands.len(), from, &mut out.operands);
+            out.body.push(&Statement::Bulk(target, op, operands));
+        }
+        Statement::Vector(_, op) => {
+            let op = vectors::replay(op, from, &mut out.operands);
+            out.body.push(&Statement::Vector(target, op));
+        }
+        Statement::Call(_, callee, operands) => {
+            let callee = replay_callee(callee, from, &mut out.arguments);
+            let operands = replay_operands(operands.len(), from, &mut out.operands);
+            out.body.push(&Statement::Call(target, callee, operands));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[never_panics]
+fn replay_rvalue(rvalue: Rvalue<'_>, from: &mut Replay, out: &mut Writer)
+    requires { CanRemake from.old (rvalue_parts (rvalue_of rvalue)) }
+    ensures { ReplaysRvalue from.old from.new out.old.body out.new.body (rvalue_of rvalue) }
+{
+    let (target, body) = (from.target, &mut out.body);
+    match rvalue {
+        Rvalue::MulAdd(mode, ..) => {
+            let (ty, a) = (from.ty(), from.operand());
+            let (b, c) = (from.operand(), from.operand());
+            assign(body, target, Rvalue::MulAdd(mode, ty, a, b, c));
+        }
+        Rvalue::SaturatingCast(..) => {
+            let (old, new, a) = (from.ty(), from.ty(), from.operand());
+            assign(body, target, Rvalue::SaturatingCast(old, new, a));
+        }
+        Rvalue::BitCast(..) => {
+            let (old, new, a) = (from.ty(), from.ty(), from.operand());
+            assign(body, target, Rvalue::BitCast(old, new, a));
+        }
+        Rvalue::RoundingCast(mode, ..) => {
+            let (old, new, a) = (from.ty(), from.ty(), from.operand());
+            assign(body, target, Rvalue::RoundingCast(mode, old, new, a));
+        }
+        Rvalue::ChooseBits(format, _) => {
+            assign(body, target, Rvalue::ChooseBits(format, from.operand()));
+        }
+        Rvalue::SizeFrom(a) => assign(body, target, Rvalue::SizeFrom(replay_argument(a, from))),
+        Rvalue::AlignFrom(a) => assign(body, target, Rvalue::AlignFrom(replay_argument(a, from))),
+        Rvalue::IsSame(a, b) => {
+            let (a, b) = (replay_argument(a, from), replay_argument(b, from));
+            assign(body, target, Rvalue::IsSame(a, b));
+        }
+        Rvalue::CFunctionPointer(id) => assign(body, target, Rvalue::CFunctionPointer(id)),
+        Rvalue::StaticPointer(id) => assign(body, target, Rvalue::StaticPointer(id)),
+        Rvalue::ThreadLocalPointer(id) => assign(body, target, Rvalue::ThreadLocalPointer(id)),
+        Rvalue::TablePointer(_) => assign(body, target, Rvalue::TablePointer(from.term())),
+        Rvalue::FunctionPointer(callee) => {
+            let callee = replay_callee(callee, from, &mut out.arguments);
+            assign(body, target, Rvalue::FunctionPointer(callee));
+        }
+        Rvalue::Intrinsic(intrinsic, operands) => {
+            let intrinsic = replay_intrinsic(intrinsic, from);
+            let operands = replay_operands(operands.len(), from, &mut out.operands);
+            assign(body, target, Rvalue::Intrinsic(intrinsic, operands));
+        }
+        Rvalue::Load(place) => {
+            let (ty, pointer) = (from.ty(), from.operand());
+            let moved = Place {
+                pointer,
+                ty,
+                ..place
+            };
+            assign(body, target, Rvalue::Load(moved));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+#[never_panics]
+fn assign(body: &mut BodyBuf, target: Local, rvalue: Rvalue<'_>)
+    ensures { Appends body.old body.new (Syntax.assign target (rvalue_of rvalue)) }
+{
+    body.push(&Statement::Assign(target, rvalue));
+}
+
+#[never_panics]
+fn replay_operands<'b>(
+    count: usize,
+    from: &mut Replay,
+    buffer: &'b mut Vec<Operand>,
+) -> List<'b, Operand>
+    requires { Holds from.old count 0 }
+    ensures {
+        ((kind : _) → Gives kind from.old from.new (map operand_of result) [])
+        × (length (map operand_of result) ≡ count)
+    }
+{
+    buffer.clear();
+    for _operand in 0..count {
+        buffer.push(from.operand());
+    }
+    List::new(buffer.as_slice())
+}
+
+#[never_panics]
+fn replay_callee<'b>(
+    callee: FunctionRef<'_>,
+    from: &mut Replay,
+    buffer: &'b mut Vec<GenericArg>,
+) -> FunctionRef<'b>
+    requires { HoldsParts from.old (callee_parts (function_ref_of callee)) }
+    ensures {
+        Remakes true from.old from.new
+          (callee_parts (function_ref_of callee))
+          (callee_parts (function_ref_of result))
+    }
+{
+    match callee {
+        FunctionRef::Function(id, arguments) => {
+            FunctionRef::Function(id, replay_arguments(arguments, from, buffer))
+        }
+        FunctionRef::Method(witness, trait_id, index, arguments) => {
+            let witness = replay_argument(witness, from);
+            let arguments = replay_arguments(arguments, from, buffer);
+            FunctionRef::Method(witness, trait_id, index, arguments)
+        }
+        FunctionRef::Indirect(_) => FunctionRef::Indirect(from.operand()),
+        FunctionRef::IndirectC(_) => FunctionRef::IndirectC(from.operand()),
+    }
+}
+
+#[never_panics]
+fn replay_arguments<'b>(
+    mut arguments: List<'_, GenericArg>,
+    from: &mut Replay,
+    buffer: &'b mut Vec<GenericArg>,
+) -> List<'b, GenericArg>
+    requires { HoldsParts from.old (arguments_parts (map generic_arg_of arguments)) }
+    ensures {
+        Remakes true from.old from.new
+          (arguments_parts (map generic_arg_of arguments))
+          (arguments_parts (map generic_arg_of result))
+    }
+{
+    buffer.clear();
+    while let Some(argument) = arguments.next() {
+        buffer.push(replay_argument(argument, from));
+    }
+    List::new(buffer.as_slice())
+}
+
+#[never_panics]
+fn replay_argument(argument: GenericArg, from: &mut Replay) -> GenericArg
+    requires { HoldsParts from.old (argument_parts (generic_arg_of argument)) }
+    ensures {
+        Remakes true from.old from.new
+          (argument_parts (generic_arg_of argument))
+          (argument_parts (generic_arg_of result))
+    }
+{
+    match argument {
+        GenericArg::Known(_) => GenericArg::Known(from.term()),
+        GenericArg::FromTable(_) => GenericArg::FromTable(from.operand()),
+        GenericArg::TablePart(_, index) => GenericArg::TablePart(from.operand(), index),
+    }
+}
+
+#[never_panics]
+fn replay_intrinsic<'b>(intrinsic: Intrinsic<'b>, from: &mut Replay) -> Intrinsic<'b>
+    requires { Holds from.old 0 (length (intrinsic_parts (intrinsic_of intrinsic)).mentions) }
+    ensures {
+        let source = intrinsic_parts (intrinsic_of intrinsic) in
+        let made = intrinsic_parts (intrinsic_of result) in
+        (made.left ≡ source.left)
+        × Gives false from.old from.new [] made.mentions
+        × (length made.mentions ≡ length source.mentions)
+    }
+{
+    match intrinsic {
+        Intrinsic::Wide(op, _) => Intrinsic::Wide(op, from.ty()),
+        Intrinsic::Select(_) => Intrinsic::Select(from.ty()),
+        Intrinsic::Repeat(_) => Intrinsic::Repeat(from.ty()),
+        Intrinsic::BlackBox(_) => Intrinsic::BlackBox(from.ty()),
+        Intrinsic::AtomicLoad(order, _) => Intrinsic::AtomicLoad(order, from.ty()),
+        Intrinsic::AtomicStore(order, _) => Intrinsic::AtomicStore(order, from.ty()),
+        Intrinsic::Swap(order, _) => Intrinsic::Swap(order, from.ty()),
+        Intrinsic::CompareExchange(order, _) => Intrinsic::CompareExchange(order, from.ty()),
+        Intrinsic::Fetch(op, order, _) => Intrinsic::Fetch(op, order, from.ty()),
+        Intrinsic::Transmute(..) => {
+            let (old, new) = (from.ty(), from.ty());
+            Intrinsic::Transmute(old, new)
+        }
+        other => other,
+    }
+}

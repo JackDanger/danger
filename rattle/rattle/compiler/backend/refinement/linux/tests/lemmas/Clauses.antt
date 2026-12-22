@@ -1,0 +1,224 @@
+-- One case for each clause of the statement that the runs in the other modules don't depend on.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.linux.specs.Executable use HasNoWritableCode, IsCompiledFrom, is_usual_use, may_act
+from Rattle.linux.specs.Observe use
+    Allocation, LinuxEvent, is_ordinary, is_plain_allocation, ledger_of
+from Rattle.linux_tests.specs.Lemmas.Run use little_endian, no_subscription
+from RattleBehavior.Budget use
+    RuntimeConfig, asks, mapped_bytes, new_threads, thread_size, unmappings
+from RattleBehavior.Locals use AreDistinct
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Invocation, on_memory, on_world, remap_pages, spawn
+from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use unmap_pages
+from RattleLanguage.Syntax use Function, Ty, skip, u8
+from RattleLanguage.Value use Pointer
+from RattleLinux.Proofs use call_table
+from RattleMachine.Thread use Computation, at_node
+from RattleTrees.Node use op
+from X86.Base.Bits use ofNat
+from X86User.Abi.Elf use File, File-ofList
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, Notice, Request, WorldAction
+from X86User.Linux.State use AllocRequest, PageRange, SyscallArgs
+from X86User.Machine.Interface use SampleSource, notice, request, sample
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use refl, sym, ◌≡◌
+
+-- ## Events
+
+abbrev reads_into : (buffer : Arg) → LinuxEvent
+reads_into buffer =
+    request 0
+      (Request.syscall Sysno.read [ Arg.value (ofNat 64 0), buffer, Arg.value (ofNat 64 1) ] false)
+
+-- The trace doesn't show a buffer to fill, so a file could otherwise make each read fail.
+a_bad_pointer_is_a_crash :
+    map is_ordinary [ reads_into (Arg.output 1), reads_into Arg.fault ] ≡ [ true, false ]
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+a_bad_pointer_is_a_crash = refl
+
+other_events_are_crashes :
+    map is_ordinary [ notice 0 (Notice.forked (ofNat 64 3) none none),
+      notice 0 (Notice.mapped none), notice 0 Notice.sigpending,
+      notice 0 (Notice.sigtimedwait (ofNat 64 2)), notice 0 Notice.halted,
+      notice 0 (Notice.answered Sysno.kill (ofNat 64 1)), sample 0 SampleSource.tsc (ofNat 64 0) ]
+    ≡ [ false, false, false, false, false, false, false ]
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+other_events_are_crashes = refl
+
+-- The program has subscribed to SIGINT, and not to SIGTERM. Signal 0 only looks.
+a_read_takes_a_subscribed_signal :
+    map
+      (λ signal.
+        may_act
+          (record no_subscription { signals = ofNat 64 2 })
+          (some (WorldAction.take 0 none signal)))
+      [ 0, 2, 15 ]
+    ≡ [ true, true, false ]
+unfolding x86_user-specs-Proofs-Unfold-all
+a_read_takes_a_subscribed_signal = refl
+
+the_world_orders_wakes_but_makes_none :
+    map
+      (λ action. may_act no_subscription (some action))
+      [ WorldAction.wakeOrder (ofNat 64 2) [ 2, 1 ], WorldAction.spuriousWake 1,
+        WorldAction.dropPick (ofNat 64 2), WorldAction.lateEnd (ofNat 64 2),
+        WorldAction.forgetFds (ofNat 64 2), WorldAction.pagingError 1 7 (ofNat 32 0) (ofNat 256 0),
+        WorldAction.unmodelled ]
+    ≡ [ true, false, false, false, false, false, false ]
+the_world_orders_wakes_but_makes_none = refl
+
+-- ## Memory and threads
+
+abbrev one_page : PageRange
+one_page = record { first = 16; count = 1 }
+
+abbrev no_pages : PageRange
+no_pages = record { first = 0; count = 0 }
+
+abbrev call_of : Sysno → (args : List ℕ) → SyscallArgs
+call_of call args = record { call = call; args = map (ofNat 64) args }
+
+abbrev maps : (address rights : ℕ) → Allocation
+maps address rights =
+    (AllocRequest.map (call_of Sysno.mmap [ address, 4096, rights, 0x22 ]) no_pages no_pages
+        one_page none,
+      none)
+
+abbrev clones : (flags : ℕ) → Allocation
+clones flags = (AllocRequest.thread (call_of Sysno.clone [ flags ]) (ofNat 64 flags), none)
+
+abbrev protects : Allocation
+protects = (AllocRequest.modify (call_of Sysno.mprotect [ 0x1_0000, 4096, 7 ]) one_page, none)
+
+only_plain_requests_pass :
+    map is_plain_allocation
+      [ maps 0 3, clones 0x5_0f00, maps 0x1_0000 3, maps 0 7, clones 0x4_0f00, protects ]
+    ≡ [ true, true, false, false, false, false ]
+unfolding x86_user-specs-Proofs-Unfold-all
+only_plain_requests_pass = refl
+
+abbrev unmaps : Allocation
+unmaps = (AllocRequest.unmap (call_of Sysno.munmap [ 0x1_0000, 4096 ]) one_page, some one_page)
+
+what_is_granted_counts :
+    let it = ledger_of [ notice 0 (Notice.started 1 (ofNat 64 3)) ] [ unmaps ] in
+    (it.asked unmappings ≡ 1) × (it.asked new_threads ≡ 1) × (it.refused_threads ≡ 0)
+what_is_granted_counts = (refl, refl, refl)
+
+mod _ (config : RuntimeConfig) where
+  -- Bytes, unmappings and threads.
+  abbrev Earns : Builtin → List ℕ → Type 0
+  Earns operation expected =
+      (next : BuiltinAnswer operation → Computation)
+      → map (asks config (at_node (op (inl operation) next) []))
+          [ mapped_bytes, unmappings, new_threads ]
+        ≡ expected
+
+  an_unmap_earns_one : (pages : Pointer) → Earns (on_memory (unmap_pages pages 4096)) [ 0, 1, 0 ]
+  an_unmap_earns_one _ _ = refl
+
+  a_remap_earns_its_new_size :
+      (pages : Pointer) → Earns (on_world (remap_pages pages 4096 8192)) [ 8192, 1, 0 ]
+  a_remap_earns_its_new_size _ _ = refl
+
+  a_spawn_earns_one_thread :
+      (it : Invocation) → Earns (spawn it 4096) [ thread_size config 4096, 1, 1 ]
+  a_spawn_earns_one_thread _ _ = refl
+
+-- Otherwise the room for thread locals could have any size.
+a_local_counts_once : ¬ (AreDistinct [ 7, 7 ])
+a_local_counts_once claim = false≢true (sym claim.0)
+
+-- ## Filters
+
+abbrev is_usual : Sysno × List ℕ → Bool
+is_usual it = is_usual_use it.0 (map (ofNat 64) it.1)
+
+usual_uses_pass :
+    map is_usual [
+      (Sysno.mmap, [ 0, 4096, 3, 0x22 ]),
+      (Sysno.clone, [ 0x5_0f00 ]),
+      (Sysno.futex, [ 8, 128 ]),
+      (Sysno.rt_sigaction, [ 13 ]),
+      (Sysno.rt_sigprocmask, [ 3, 8, 0 ]),
+      (Sysno.ppoll, [ 8, 1, 0, 0 ]),
+      (Sysno.epoll_pwait, [ 3, 8, 1, 0, 0 ]),
+      (Sysno.prlimit64, [ 0, 7, 0, 8 ]),
+    ]
+    ≡ [ true, true, true, true, true, true, true, true ]
+unfolding x86_user-specs-Proofs-Unfold-all
+usual_uses_pass = refl
+
+-- Code to run, a process, a shared wait, another signal or limit, a mask, a socket to the kernel.
+a_filter_may_ban_the_others :
+    map is_usual [
+      (Sysno.mmap, [ 0, 4096, 7, 0x22 ]),
+      (Sysno.mremap, [ 0x1_0000, 4096, 8192, 3 ]),
+      (Sysno.clone, [ 0x11 ]),
+      (Sysno.futex, [ 8, 0 ]),
+      (Sysno.rt_sigaction, [ 15 ]),
+      (Sysno.getrlimit, [ 7 ]),
+      (Sysno.rt_sigprocmask, [ 0, 8, 8 ]),
+      (Sysno.ppoll, [ 8, 1, 0, 8 ]),
+      (Sysno.epoll_pwait, [ 3, 8, 1, 0, 8 ]),
+      (Sysno.epoll_pwait2, [ 3, 8, 1, 0, 8 ]),
+      (Sysno.pselect6, [ 1024, 8, 8, 8, 0, 8 ]),
+      (Sysno.prlimit64, [ 0, 7, 8, 0 ]),
+      (Sysno.socket, [ 16, 3, 0 ]),
+      (Sysno.socketpair, [ 16, 3, 0 ]),
+    ]
+    ≡ [ false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false ]
+unfolding x86_user-specs-Proofs-Unfold-all
+a_filter_may_ban_the_others = refl
+
+-- ## Files
+
+-- One segment of code, and a header that asks for a stack with all rights.
+abbrev runs_its_stack : File
+runs_its_stack =
+    let header =
+      [ 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1 ]
+      ++ little_endian 9 0
+      ++ [ 2, 0, 62, 0, 1, 0, 0, 0 ]
+      ++ little_endian 8 (0x400000 + 176)
+      ++ little_endian 8 64
+      ++ little_endian 12 0
+      ++ [ 64, 0, 56, 0, 2, 0 ]
+      ++ little_endian 6 0 in
+    let code =
+      [ 1, 0, 0, 0, 5, 0, 0, 0 ]
+      ++ little_endian 8 0
+      ++ little_endian 8 0x400000
+      ++ little_endian 8 0x400000
+      ++ little_endian 8 177
+      ++ little_endian 8 177
+      ++ little_endian 8 4096 in
+    let stack = little_endian 4 0x6474_e551 ++ [ 7, 0, 0, 0 ] ++ little_endian 48 0 in
+    File-ofList (map (ofNat 8) (header ++ code ++ stack ++ [ 0xcc ]))
+
+its_stack_is_writable_code : ¬ (HasNoWritableCode runs_its_stack)
+unfolding x86_user-specs-Proofs-Unfold-all
+its_stack_is_writable_code claim = false≢true (sym (claim _ refl).1)
+
+-- fn main(_: u8) -> u8
+abbrev takes_a_byte : Function
+takes_a_byte = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ Ty.int u8 ];
+  result = Ty.int u8;
+  variables = [];
+  body = skip;
+}
+
+main_has_no_parameters : (config : RuntimeConfig) (program : Program) (file : File)
+    → ¬ (IsCompiledFrom config (record program { functions = λ _. some takes_a_byte }) 0 file)
+main_has_no_parameters _ _ _ claim =
+    let never = (claim.has_signature takes_a_byte refl).1 in cc never

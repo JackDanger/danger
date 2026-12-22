@@ -1,0 +1,210 @@
+-- The world may kill the process, and that excuses no death of its own making.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.linux.specs.Claim use KeepsClaim
+from Rattle.linux.specs.Executable use
+    IsExecutableOf, Process, may_act, outside, snapshot, was_killed
+from Rattle.linux_tests.specs.Lemmas.Arrivals use from_outside, is_a_step, once_sent
+from Rattle.linux_tests.specs.Lemmas.Consequences use has_not_crashed
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, elf_with, host, in_world, later, later_is_reached, little_endian, loaded, main_thread,
+    no_subscription, proceed, turns_are_reached
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, compiled, runs_as, when_loaded
+from RattleBehavior.Behavior use Status, crashed, exited, panicked, running
+from RattleBehaviorTests.OneCall use HarmlessCall, never_hangs
+from RattleGuarantees.Guarantee use Claim
+from RattleLanguage.Options use any
+from X86.Base.Bits use ofNat
+use X86.Base.Lts
+from X86.Isa use x86Isa
+from X86User.Abi.Elf use File
+from X86User.Abi.Signal use SIGILL, SIGKILL, SIGSEGV, SIGTRAP
+from X86User.Linux.Interface use ExitStatus, SigInfo, WorldAction
+from X86User.Linux.Kernel use linux
+from X86User.Machine.Properties use Reachable
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub reads : File
+reads = elf_with [ 0x48, 0x89, 0xe6, 0xb2, 2, 0x0f, 0x05 ]  -- read(0, rsp, 2)
+
+abbrev exits : File
+exits = elf_with [ 0xb0, 231, 0x0f, 0x05 ]  -- exit_group(0)
+
+abbrev panics : File
+panics = elf_with [ 0x0f, 0x0b ]  -- ud2
+
+abbrev pub faults : File
+faults = elf_with [ 0xf4 ]  -- hlt
+
+-- kill(2, SIGKILL)
+abbrev kills_itself : File
+kills_itself = elf_with [ 0xb0, 62, 0xbf, 2, 0, 0, 0, 0xbe, 9, 0, 0, 0, 0x0f, 0x05 ]
+
+-- rt_sigprocmask(SIG_BLOCK, SIGINT); hlt
+abbrev subscribes_and_faults : File
+subscribes_and_faults = elf_with (
+    [ 0xb8, 14, 0, 0, 0, 0xbe, 0x8c, 0, 0x40, 0, 0x41, 0xba, 8, 0, 0, 0, 0x0f, 0x05, 0xf4, 0 ]
+    ++ little_endian 8 2)
+
+abbrev pub to_us : SigInfo → WorldAction
+to_us = WorldAction.signal (ofNat 64 2)
+
+abbrev kill : WorldAction
+kill = to_us (from_outside SIGKILL)
+
+abbrev kill_thread : (number : ℕ) → WorldAction
+kill_thread number =
+    to_us (record (from_outside SIGKILL) { target = ofNat 64 number; processDirected = false })
+
+-- It takes up to this many steps, but not its last.
+abbrev while_alive : Process → ℕ → Process
+while_alive now zero = now
+while_alive now (suc count) =
+    let before = while_alive now count in
+    let after = later before 1 in elim after.status [ none ↦ after | some _ ↦ before ]
+
+abbrev in_the_end : WorldAction → (time : ℕ) → Machine → Process
+in_the_end action time first = later (once_sent action (while_alive (in_world first) time)) 200
+
+abbrev pub Ending : Type 0
+Ending = Option ExitStatus × Bool × Status
+
+abbrev pub ending_of : Process → Ending
+ending_of last = (last.status, was_killed last, (snapshot last).status)
+
+abbrev pub EndsAs : File → WorldAction → (time : ℕ) → Ending → Type 0
+EndsAs file action time expected =
+    WhenLoaded (loaded file) λ first. ending_of (in_the_end action time first) ≡ expected
+
+abbrev as_killed : Ending
+as_killed = (some (ExitStatus.killed SIGKILL), true, running)
+
+abbrev pub as_crash : (signal : ℕ) → Ending
+as_crash signal = (some (ExitStatus.killed signal), false, crashed)
+
+-- ## A kill
+
+abbrev killed_in_call : Machine → Process
+killed_in_call first = later (once_sent kill (later (in_world first) 100)) 100
+
+abbrev DiesInCall : Machine → Type 0
+DiesInCall first =
+    ((later (in_world first) 100).status ≡ none)
+    × (ending_of (killed_in_call first) ≡ as_killed)
+    × (length (snapshot (killed_in_call first)).trace ≡ 1)
+
+-- Its request gets no reply.
+dies_in_call : WhenLoaded (loaded reads) DiesInCall
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+dies_in_call = (refl, refl, refl)
+
+abbrev never_ends : Claim {0, 0} → Claim {0, 0}
+never_ends claim = record claim {
+  may_panic = false;
+  ensures = λ _ _. ⊥;
+  always = λ _. Unit;
+  limit = none;
+}
+
+a_kill_is_admitted : (claim : Claim {0, 0})
+    → (first : Machine) × (last : Process) × Reachable x86Isa host linux
+        (outside never_hangs)
+        (in_world first)
+        last
+      × (ending_of last ≡ as_killed)
+      × KeepsClaim (never_ends claim) (snapshot last)
+a_kill_is_admitted _ =
+    let (first, _, (alive, ends, _)) = when_loaded (loaded reads) DiesInCall dies_in_call in
+    let sent =
+      Lts.Reachable.step (later_is_reached never_hangs (in_world first) 100)
+        (is_a_step never_hangs (ofNat 64 2) (from_outside SIGKILL) _ alive refl) in
+    let runs : (snapshot (killed_in_call first)).status ≡ running = λ i. (ends i).2 in
+    (first, killed_in_call first,
+      turns_are_reached false main_thread never_hangs (in_world first) _ sent 100, ends,
+      record {
+        has_not_crashed = λ never. cc only (runs, never);
+        may_panic = λ never. absurd (cc only (runs, never));
+        always = ∣ tt ∣₁;
+        ensures = λ _ never. absurd (cc only (runs, never));
+        limit = tt;
+      })
+
+may_name_a_thread : EndsAs reads (kill_thread 2) 100 as_killed
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+may_name_a_thread = refl
+
+-- ## Races
+
+beats_an_exit : EndsAs exits kill 0 as_killed
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+beats_an_exit = refl
+
+loses_to_an_exit : EndsAs exits kill 100 (some (ExitStatus.exited (ofNat 8 0)), false, exited 0)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+loses_to_an_exit = refl
+
+loses_to_a_panic : EndsAs panics kill 100 (some (ExitStatus.killed SIGILL), false, panicked)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+loses_to_a_panic = refl
+
+loses_to_a_fault : EndsAs faults kill 100 (as_crash SIGSEGV)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+loses_to_a_fault = refl
+
+-- ## What excuses nothing
+
+a_subscribed_signal : EndsAs subscribes_and_faults (to_us (from_outside 2)) 300 (as_crash SIGSEGV)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+a_subscribed_signal = refl
+
+a_kill_of_no_thread : EndsAs faults (kill_thread 3) 0 (as_crash SIGSEGV)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+a_kill_of_no_thread = refl
+
+a_kill_of_another_process :
+    EndsAs kills_itself
+      (WorldAction.signal (ofNat 64 3) (from_outside SIGKILL))
+      0
+      (as_crash SIGKILL)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+a_kill_of_another_process = refl
+
+the_world_forges_no_trap :
+    any
+      (λ signal. may_act no_subscription (some (to_us (from_outside signal))))
+      [ SIGILL, SIGTRAP, SIGSEGV ]
+    ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all
+the_world_forges_no_trap = refl
+
+-- ## The theorem rejects a file by its run with no kill
+
+abbrev pub Crashes : (signal : ℕ) → Machine → Type 0
+Crashes signal first = ending_of (later (in_world first) 200) ≡ as_crash signal
+
+pub rejects : (call : HarmlessCall) (file : File) (signal : ℕ)
+    → WhenLoaded (loaded file) (Crashes signal)
+    → ¬ (IsExecutableOf (compiled call) file)
+rejects call file signal crashes claim =
+    let (first, found, ends) = when_loaded (loaded file) (Crashes signal) crashes in
+    has_not_crashed (runs_as call file first found claim) _
+      (later_is_reached never_hangs (in_world first) 200) λ i. (ends i).2
+
+does_fault : WhenLoaded (loaded faults) (Crashes SIGSEGV)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+does_fault = refl
+
+faulting_is_wrong : (call : HarmlessCall) → ¬ (IsExecutableOf (compiled call) faults)
+faulting_is_wrong call = rejects call faults SIGSEGV does_fault
+
+does_kill_itself : WhenLoaded (loaded kills_itself) (Crashes SIGKILL)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+does_kill_itself = refl
+
+killing_itself_is_wrong : (call : HarmlessCall) → ¬ (IsExecutableOf (compiled call) kills_itself)
+killing_itself_is_wrong call = rejects call kills_itself SIGKILL does_kill_itself

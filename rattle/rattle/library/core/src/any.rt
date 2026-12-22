@@ -1,0 +1,140 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Telling types apart at run time.
+//!
+//! Every `'static` type is `Any`, unless it is or has as an argument a function pointer, a closure or a
+//! `dyn` that binds lifetimes, as `dyn Fn(&u8)` does, has one trait twice, or fixes a generic associated type.
+//! Generic code has to ask for `T: Any`, since an id is made from that bound's witness.
+//!
+//! An id also goes by the impls that a type holds, as `Peekable<I>` holds `I`'s `Iterator`. So the type isn't
+//! `Any` if such an impl comes from a bound or an `impl Trait`, or drops or clones a tuple or an array.
+//!
+//! In a proof the bound asks more, as the logic's `Any.antt` says. It holds of a scalar other than
+//! `char`, of `&'static str`, and of a struct or an enum that has no parameters.
+//! A function with the bound on a type such as `Vec<T>` has no contract.
+
+mod name;
+mod outline;
+mod spelling;
+mod unknown;
+
+pub use outline::{NotGeneric, Outline};
+use crate::cmp::Ordering;
+use crate::lang::rust::{LooseOrd, LoosePartialOrd};
+pub(crate) use spelling::Identity;
+use spelling::{IdTable, Spelled};
+use unknown::{UnknownMut, UnknownRef};
+
+pub trait Any: Spelled {
+    fn type_id(&self) -> TypeId;
+
+    /// This and the next are for `downcast_ref` and `downcast_mut`.
+    fn as_unknown(&self) -> UnknownRef<'_>;
+
+    fn as_unknown_mut(&mut self) -> UnknownMut<'_>;
+}
+
+impl<T: Spelled> Any for T {
+    #[inline]
+    fn type_id(&self) -> TypeId {
+        TypeId::spelling::<T>()
+    }
+
+    #[inline]
+    fn as_unknown(&self) -> UnknownRef<'_> {
+        UnknownRef::new(self)
+    }
+
+    #[inline]
+    fn as_unknown_mut(&mut self) -> UnknownMut<'_> {
+        UnknownMut::new(self)
+    }
+}
+
+/// It isn't a constant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId {
+    /// A hasher may take only this width.
+    fingerprint: u64,
+    table: IdTable,
+}
+
+impl TypeId {
+    #[inline]
+    pub fn of<T: Any>() -> TypeId {
+        TypeId::spelling::<T>()
+    }
+
+    #[inline]
+    fn spelling<T: Spelled>() -> TypeId {
+        TypeId {
+            fingerprint: T::spelled_fingerprint() as u64,
+            table: IdTable::of::<T>(),
+        }
+    }
+
+    /// Two types may share one.
+    #[inline]
+    pub fn fingerprint(self) -> u64 {
+        self.fingerprint
+    }
+
+    fn address(self) -> usize {
+        self.table.pointer().as_ptr().addr()
+    }
+}
+
+impl LoosePartialOrd for TypeId {
+    fn partial_cmp(&self, other: &TypeId) -> Option<Ordering> {
+        Some(order(*self, *other))
+    }
+}
+
+impl LooseOrd for TypeId {
+    fn cmp(&self, other: &TypeId) -> Ordering {
+        order(*self, *other)
+    }
+}
+
+/// Only the dialect has this. Addresses break a tie, and only an executable gives each table one.
+fn order(left: TypeId, right: TypeId) -> Ordering {
+    if left == right || left.fingerprint != right.fingerprint {
+        Ord::cmp(&left.fingerprint, &right.fingerprint)
+    } else {
+        Ord::cmp(&left.address(), &right.address())
+    }
+}
+
+macro_rules! downcasts {
+    ($($bound:ident)*) => {
+        impl<'a, 'b> &'a (dyn Any $(+ $bound)* + 'b) {
+            #[inline]
+            #[partial]
+            pub fn is<T: Any>(self) -> bool {
+                self.type_id() == TypeId::of::<T>()
+            }
+
+            #[inline]
+            #[partial]
+            pub fn downcast_ref<T: Any>(self) -> Option<&'a T> {
+                self.as_unknown().downcast()
+            }
+        }
+
+        impl<'a, 'b> &'a mut (dyn Any $(+ $bound)* + 'b) {
+            #[inline]
+            #[partial]
+            pub fn downcast_mut<T: Any>(self) -> Option<&'a mut T> {
+                self.as_unknown_mut().downcast()
+            }
+        }
+    };
+}
+
+downcasts!();
+downcasts!(Send);
+downcasts!(Send Sync);
+downcasts!(Drop);
+downcasts!(Drop Send);
+downcasts!(Drop Send Sync);

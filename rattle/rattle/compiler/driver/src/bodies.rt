@@ -1,0 +1,298 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A crate's MIR, as the optimizer reads it.
+
+mod kept;
+
+use crate::{Key, Session};
+use crate::back::foreign::ForeignHeaders;
+use crate::checked::Checked;
+use crate::error::Diagnostic;
+use crate::outputs::built_in_ids;
+use base::ItemId;
+use codegen::{Named, Unit};
+use foreign::Crossing;
+pub use kept::{Edited, KeptBodies};
+use mir::PackedFunction;
+use mir_library::{Bodies, Declared, Defined, Hint, Naming, Source};
+use pool::Pool;
+use resolve::Interface;
+use std::collections::HashSet;
+use std::sync::Arc;
+use types::{Implementation, Inline, Item, ItemKind, Items, Tested};
+
+impl Session {
+    /// For `tools/mir-llvm` (`src/hints.rs`): `format 1`, then the hints that were written, or that a
+    /// closure takes from its function, of each function in the crate's MIR: `always ID`, `inline ID`
+    /// or `never ID`, and `cold ID`, the id in hexadecimal. An unmarked function has no line. A linked
+    /// body takes its function's written hint, not the `always` that Rattle's own back end gives it
+    /// to carry constants in. It reads the batches that [`Self::check`] left.
+    #[unconfined]
+    pub fn inline_hints(&self) -> String {
+        let mut text = String::from("format 1\n");
+        for batch in self.all_batches() {
+            let Some(value) = self.find(Key::Mir(batch)) else {
+                continue;
+            };
+            let checked = value.mir();
+            let mut at = 0;
+            for part in &checked.parts {
+                while at < part.functions.end
+                    && let Some(function) = checked.unit.functions().get(at)
+                {
+                    let id = function.id();
+                    write_hint(&mut text, id, written_hint(id, part.id, self.items()));
+                    at += 1;
+                }
+            }
+        }
+        text
+    }
+
+    pub fn bodies(&mut self, pool: &Pool) -> Result<Bodies, Vec<Diagnostic>> {
+        Ok(self.bodies_and_interfaces(pool)?.0)
+    }
+
+    /// Also gives those of [`Self::interface_items`] and [`Self::codegen_interface`].
+    pub fn bodies_and_interfaces(
+        &mut self,
+        pool: &Pool,
+    ) -> Result<(Bodies, Interface, Arc<Unit>), Vec<Diagnostic>> {
+        let batches = self.check_layouts(pool)?;
+        let (functions, declarations) = self.items_of_all(&batches, pool);
+        let interface = self.interface_items(pool)?;
+        let (mut roots, layouts) = self.named_roots(&interface, pool)?;
+        add_crossings(&functions, &declarations, &mut roots);
+        let bodies = self.with_externs(functions, declarations, roots);
+        Ok((bodies, interface, layouts))
+    }
+
+    /// Also gives the codegen interface.
+    fn named_roots(
+        &mut self,
+        interface: &Interface,
+        pool: &Pool,
+    ) -> Result<(Vec<ItemId>, Arc<Unit>), Vec<Diagnostic>> {
+        let mut roots: Vec<ItemId> = interface.items().iter().map(|it| it.id()).collect();
+        roots.append(&mut built_in_ids(self, pool)?);
+
+        // A dependent copies a constant's value, which may point to a static or a closure that has no
+        // name.
+        let exported = self.codegen_interface(pool)?;
+        roots.extend(exported.declarations().iter().map(|it| it.id()));
+        roots.extend(exported.functions().iter().map(|it| it.id()));
+
+        let added = self.items().added();
+        roots.extend(added.iter().filter_map(|it| it.defines()));
+        Ok((roots, exported))
+    }
+
+    fn with_externs(
+        &self,
+        functions: Vec<Defined>,
+        declarations: Vec<Declared>,
+        roots: Vec<ItemId>,
+    ) -> Bodies {
+        Bodies::with_foreign(functions, declarations, roots, self.foreign_functions()).with_linked(
+            self.linked(),
+        )
+    }
+
+    /// An edit may have added a dependency's item to the crate's.
+    pub(crate) fn is_own(&self, item: &Item) -> bool {
+        item.krate() == self.name.as_str()
+    }
+
+    fn linked(&self) -> Vec<Defined> {
+        let (mut linked, mut tested) = (Vec::new(), Tested::new(self.items()));
+        let headers = ForeignHeaders::none();
+        for item in self.items().added() {
+            if item.is_linked()
+                && self.is_own(item)
+                && let Ok(Some(header)) = headers.get(
+                    &self.passes,
+                    &mut tested,
+                    &self.imported,
+                    item.id(),
+                )
+            {
+                linked.push(Defined {
+                    id: header.id(),
+                    name: header.name().clone(),
+                    header: Some(header.item().clone()),
+                    source: None,
+                });
+            }
+        }
+        linked
+    }
+
+    /// The same with no roots, for a crate that is specialized with its dependents and exports nothing.
+    /// Its summaries have no references. The ids are what `mir_library::wanted_by` would find there.
+    pub fn bodies_in_program(
+        &mut self,
+        pool: &Pool,
+    ) -> Result<(Bodies, Vec<ItemId>), Vec<Diagnostic>> {
+        let batches = self.check_layouts(pool)?;
+        let items = self.items();
+        let (mut functions, mut declarations) = (Naming::new(), Vec::new());
+        for (named, mut declared) in pool.map(&batches, |batch| naming_items_of(batch, items)) {
+            functions.append(named);
+            declarations.append(&mut declared);
+        }
+        Ok(functions.finish(declarations, self.foreign_functions(), self.linked()))
+    }
+
+    fn items_of_all(&self, batches: &[Arc<Checked>], pool: &Pool) -> (Vec<Defined>, Vec<Declared>) {
+        let items = self.items();
+        let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+        for mut batch in pool.map(batches, |batch| items_of(batch, items)) {
+            functions.append(&mut batch.0);
+            declarations.append(&mut batch.1);
+        }
+        (functions, declarations)
+    }
+}
+
+/// No MIR names a crossing, which the link reads, or has to name an exported function.
+pub fn add_crossings(functions: &[Defined], declarations: &[Declared], roots: &mut Vec<ItemId>) {
+    let mut declared = HashSet::new();
+    for declaration in declarations {
+        declared.insert(declaration.id);
+    }
+    add_crossings_among(functions, &declared, roots);
+}
+
+fn add_crossings_among(functions: &[Defined], declared: &HashSet<ItemId>, roots: &mut Vec<ItemId>) {
+    for function in functions {
+        let constant = Crossing::constant_of(function.id);
+        if declared.contains(&constant) {
+            roots.push(function.id);
+            roots.push(constant);
+        }
+    }
+}
+
+fn items_of(batch: &Checked, items: &Items) -> (Vec<Defined>, Vec<Declared>) {
+    let mut functions = Vec::new();
+    'parts: for part in &batch.parts {
+        'functions: while functions.len() < part.functions.end
+            && let Some(function) = batch.unit.functions().get(functions.len())
+        {
+            functions.push(defined(batch, function, part.id, items));
+        }
+    }
+    (functions, declarations_of(batch))
+}
+
+fn naming_items_of(batch: &Checked, items: &Items) -> (Naming, Vec<Declared>) {
+    let mut functions = Naming::new();
+    'parts: for part in &batch.parts {
+        'functions: while functions.len() < part.functions.end
+            && let Some(function) = batch.unit.functions().get(functions.len())
+        {
+            let id = function.id();
+            functions.add(
+                id,
+                function.name().clone(),
+                batch.header(id).map(|header| header.clone()),
+                function.item().clone(),
+                hint(id, part.id, items),
+            );
+        }
+    }
+    (functions, declarations_of(batch))
+}
+
+fn declarations_of(batch: &Checked) -> Vec<Declared> {
+    let mut declarations = Vec::with_capacity(batch.unit.declarations().len());
+    for it in batch.unit.declarations() {
+        declarations.push(Declared {
+            id: it.id(),
+            name: it.name().clone(),
+            declaration: it.item().clone(),
+        });
+    }
+    declarations
+}
+
+/// `owner` is the item that it was lowered from.
+fn defined(
+    batch: &Checked,
+    function: &Named<PackedFunction>,
+    owner: ItemId,
+    items: &Items,
+) -> Defined {
+    let id = function.id();
+    Defined {
+        id,
+        name: function.name().clone(),
+        header: batch.header(id).map(|header| header.clone()),
+        source: Some(Source::new(function.item().clone(), hint(id, owner, items))),
+    }
+}
+
+/// What nobody wrote, such as a derived `drop`, counts as `inline`. A closure or a `poll` follows its
+/// function in that. A linked function's body is always inlined, so that its callers' constants reach it.
+fn hint(id: ItemId, owner: ItemId, items: &Items) -> Hint {
+    if is_linked_body(id, owner, items) {
+        return Hint::ALWAYS;
+    }
+    written_hint(id, owner, items)
+}
+
+fn is_linked_body(id: ItemId, owner: ItemId, items: &Items) -> bool {
+    id != owner && items.in_mir(owner) == id
+}
+
+/// What [`hint`] gives, but a linked body takes its function's hint.
+fn written_hint(id: ItemId, owner: ItemId, items: &Items) -> Hint {
+    let id = if is_linked_body(id, owner, items) { owner } else { id };
+    let hint = match (attribute(id, items), attribute(owner, items)) {
+        (Some(Inline::Always), _) => Hint::ALWAYS,
+        (Some(Inline::Never), _) => Hint::NEVER,
+        (Some(Inline::Unmarked), _) | (None, Some(Inline::Unmarked | Inline::Never)) =>
+            Hint::UNMARKED,
+        _ => Hint::INLINE,
+    };
+    hint.with_cold(is_cold(id, items))
+}
+
+fn write_hint(text: &mut String, id: ItemId, hint: Hint) {
+    let id = id.to_bits();
+    let inlining = if hint.is_always() {
+        Some("always")
+    } else if hint.is_never() {
+        Some("never")
+    } else if hint.is_inline {
+        Some("inline")
+    } else {
+        None
+    };
+    if let Some(inlining) = inlining {
+        text.push_str(&format!("{inlining} {id:#x}\n"));
+    }
+    if hint.is_cold {
+        text.push_str(&format!("cold {id:#x}\n"));
+    }
+}
+
+fn is_cold(id: ItemId, items: &Items) -> bool {
+    let Some(item) = items.find(id) else {
+        return false;
+    };
+    matches!(item.kind(), ItemKind::Function(signature) if signature.is_cold())
+}
+
+/// `None` unless the item is a function with a written body.
+fn attribute(id: ItemId, items: &Items) -> Option<Inline> {
+    match items.find(id)?.kind() {
+        ItemKind::Function(signature)
+            if matches!(signature.implementation(), Implementation::Written) => {
+            Some(signature.inline())
+        }
+        _ => None,
+    }
+}

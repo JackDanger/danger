@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a program does.
+--
+-- It is stuck where a pass may do anything: on arithmetic with unknown bytes, on a wrong `class`,
+-- and on a value that this round of its loops hasn't computed. It calls `never` where a hidden
+-- object's address would get out, which the finished code can't do, as it never has that address.
+-- It may also give up and do so at any such check, which lets a pass mark more bytes.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.flat_ir.specs.Operators use
+    alu_of, by_constant, count_of, division_of, float_operator_of, floats_test, format_of,
+    function_of, is_wide, is_width, shift_of, tops, whole_of, widened, width_of, words_test,
+    x86_floats
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, address_of, atomic_call, barrier, first_is_word, indirect_call, is_lane,
+    is_silent, is_weave, key_of, never, op_at, parameter_keys, result_keys, second_is_word,
+    symbol_call, target, woven_from
+from Rattle.flat_ir.specs.Words use
+    Byte, Word, ends_at, high_part, inserted, is_blank, is_marked, low_part, number_in, plain,
+    pointing, settled, signs, target_of, unknown, unknown_byte, unless_blank, woven
+from Rattle.flat_ir.types use Kind, Op, Room
+from Rattle.mid.specs.Floats use arith, fused, to_int
+from Rattle.mid.specs.Ops use bin, div, high_op, un
+from Rattle.mid.types use BinOp, FloatOp
+from Rattle.wide_run.specs.Run use Act, Fun, Junk, Mem, call, go, load, ret, store, stuck
+from Rattle.x64.specs.Floats use fused_lanes
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64.specs.Shuffles use broadcast_val
+from RattleLanguage.Options use any, only_if, ◌>>=◌
+from RattleLemmas.Floats use convert, from_int
+from RattleLemmas.Widths use of_bool, w64
+from X86.Syntax.Operand use Length
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+pub record State : Type 0 where
+  pub position : ℕ
+  pub gives_up : Bool
+  pub base : ℕ  -- of the area
+  pub thread_pointer : ℕ
+  pub values : ℕ → Option Word
+  pub variables : ℕ → Word
+  pub hidden : (object offset : ℕ) → Byte
+  pub incoming : (key : ℕ) → Option ℕ
+  pub outgoing : List (ℕ × Word)  -- by key, latest first
+  pub sent : Option (List ℕ)  -- the words of the call or return that is about to happen
+
+-- What a step asks of memory.
+pub data Move : Type 0 where
+  halts : Move
+  goes : (Junk → State) → Move
+  reads : (size address : ℕ) (next : ℕ → Option State) → Move
+  writes : (size address bits : ℕ) → State → Move
+  copies : (size from to : ℕ) → State → Move
+  calls : (number : ℕ) → List ℕ → (List ℕ → State) → Move
+  returns : List ℕ → Move
+
+abbrev pub or_stuck : Option (Act State) → Act State
+or_stuck (some action) = action
+or_stuck none = stuck
+
+abbrev pub perform : Move → Mem → Act State
+perform halts _ = stuck
+perform (goes next) memory = go next memory
+perform (reads size address next) memory =
+    or_stuck (load memory size address >>= next >>= λ later. some (go (λ _. later) memory))
+perform (writes size address bits later) memory =
+    or_stuck (store memory size address bits >>= λ after. some (go (λ _. later) after))
+perform (copies size from to later) memory =
+    or_stuck
+      (load memory size from >>= store memory size to >>= λ after. some (go (λ _. later) after))
+perform (calls number words next) _ = call number words λ results _. next results
+perform (returns words) _ = ret words
+
+abbrev pub changed : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+changed old index new other = cond (eqb other index) new (old other)
+
+abbrev pub word_for : (keys words : List ℕ) (key : ℕ) → Option ℕ
+word_for (first ∷ keys) (word ∷ words) key =
+    cond (eqb first key) (some (word % 2 ^ 64)) (word_for keys words key)
+word_for _ _ _ = none
+
+abbrev pub pending : List (ℕ × Word) → (key : ℕ) → Word
+pending [] _ = unknown
+pending (first ∷ rest) key = cond (eqb first.0 key) first.1 (pending rest key)
+
+abbrev pub stack_words : List (ℕ × Word) → ℕ
+stack_words [] = 0
+stack_words (first ∷ rest) = max (first.0 + 1 - 32) (stack_words rest)
+
+abbrev pub settle_all : List Word → Junk → List ℕ
+settle_all [] _ = []
+settle_all (first ∷ rest) junk =
+    settled 8 first (junk 1) ∷ settle_all rest λ index. junk (suc index)
+
+abbrev pub is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty _ = false
+
+-- A float or a whole vector.
+abbrev pub fits_vector : (width : ℕ) → Bool
+fits_vector width = is_wide width || eqb width 16
+
+abbrev pub takes_outgoing : Op → Bool
+takes_outgoing op = elim op.kind [
+  | Kind.Outgoing ↦ true
+  | Kind.Call ↦ true
+  | Kind.Return ↦ true
+  | _ ↦ is_silent op
+]
+
+mod _ (program : Program) (placement : Placement) where
+  abbrev pub is_float_value : (value : ℕ) → Bool
+  is_float_value value = eqb (op_at program value).class 16
+
+  -- `ANY` is in place of either.
+  abbrev pub is_as : (is_float : Bool) (value : ℕ) → Bool
+  is_as is_float value =
+      eqb value 0 || cond is_float (is_float_value value) (not (is_float_value value))
+
+  abbrev pub compares_floats : Op → Bool
+  compares_floats op = is_float_value op.a || is_float_value op.b
+
+  mod _ (now : State) where
+    abbrev pub frame_word : Op → Word
+    frame_word op =
+        pointing (only_if (placement.is_hidden op.c) op.c)
+          ((address_of placement now.base op.c + widened op.d) % 2 ^ 64)
+
+    -- Constants and places in the frame are there whether or not their operations have run.
+    abbrev pub value : ℕ → Option Word
+    value index =
+        let op = op_at program index in
+        cond (eqb index 0) (some unknown) (elim op.kind [
+          | Kind.Constant ↦ some (plain (op.c + 2 ^ 32 * op.d))
+          | Kind.Frame ↦ some (frame_word op)
+          | _ ↦ now.values index
+        ])
+
+    abbrev pub word : ℕ → Option Word
+    word index = only_if (is_as false index) tt >>= λ _. value index
+
+    abbrev pub number : (width index : ℕ) → Option ℕ
+    number width index = word index >>= number_in width
+
+    abbrev pub float : (width index : ℕ) → Option ℕ
+    float width index =
+        only_if (is_as true index && is_wide width) tt >>= λ _. value index >>= number_in width
+
+    abbrev pub vector : ℕ → Option ℕ
+    vector index = only_if (is_as true index) tt >>= λ _. value index >>= number_in 16
+
+    abbrev pub strand : (is_word : Bool) → ℕ → Option Word
+    strand is_word index =
+        cond is_word (word index >>= λ it. some (low_part 8 it unknown))
+          (only_if (is_as true index) tt >>= λ _. value index)
+
+    abbrev pub weaving : Op → Option Word
+    weaving op =
+        only_if (is_weave op) tt >>= λ _. strand (first_is_word op) op.a >>= λ first.
+        strand (second_is_word op) op.b >>= λ second. some (woven (woven_from op) first second)
+
+    abbrev pub mark_of : ℕ → Option ℕ
+    mark_of index = value index >>= target_of
+
+    abbrev pub address : Op → Option ℕ
+    address op = number 8 op.a >>= λ base. cond (eqb op.b 0) (some 0) (number 8 op.b) >>= λ index.
+        only_if (leb op.x 3) ((base + index * 2 ^ op.x + widened op.d) % 2 ^ 64)
+
+    abbrev pub test : Op → Option Bool
+    test op =
+        cond (compares_floats op)
+          (float op.width op.a >>= λ left.
+            float op.width op.b >>= λ right. floats_test op.x (format_of op.width) left right)
+          (only_if (is_width op.width) tt >>= λ _. number op.width op.a >>= λ left.
+            number op.width op.b >>= λ right. words_test op.x (width_of op.width) left right)
+
+    -- What a `Select` compares, by the sixteens in its `x`: `c` with the number `d` (1), `b` with `c`
+    -- (2), `c` with `b` (3), `a` with `c` (4), or `c` with `a` (5).
+    abbrev pub left_number : Op → Option ℕ
+    left_number op =
+        cond (eqb (op.x / 16) 2) (number op.width op.b)
+          (cond (eqb (op.x / 16) 4) (number op.width op.a) (number op.width op.c))
+
+    abbrev pub right_number : Op → Option ℕ
+    right_number op = cond (eqb (op.x / 16) 1) (some (widened op.d % 256 ^ op.width)) (
+        cond (eqb (op.x / 16) 3) (number op.width op.b)
+          (cond (eqb (op.x / 16) 5) (number op.width op.a) (number op.width op.c)))
+
+    -- Whether a `Select` takes its first operand.
+    abbrev pub picks : Op → Option Bool
+    picks op = cond (eqb op.x 0) (number 1 op.c >>= λ flag. some (not (eqb flag 0))) (
+        only_if (is_width op.width) tt >>= λ _. left_number op >>= λ left.
+        right_number op >>= λ right. words_test (op.x % 16) (width_of op.width) left right)
+
+    abbrev pub on_numbers : Op → (ℕ → ℕ → Option ℕ) → Option ℕ
+    on_numbers op f = only_if (is_wide op.width) tt >>= λ _.
+        number op.width op.a >>= λ left. number op.width op.b >>= f left
+
+    -- A sum or a difference points where its first operand does.
+    abbrev pub alu_mark : Op → Option ℕ
+    alu_mark op = cond (eqb op.width 8 && (eqb op.x 0 || eqb op.x 5)) (mark_of op.a) none
+
+    abbrev pub shifted : Op → Option Word
+    shifted op =
+        cond (eqb op.b 0 && eqb op.x 5 && eqb op.width 8 && eqb (op.d % 8) 0 && ltb op.d 64)
+          (word op.a >>= λ it. some (high_part (op.d / 8) it))
+          (shift_of op.x >>= λ operator. only_if (is_wide op.width) tt >>= λ _.
+            number op.width op.a >>= λ left.
+            cond (eqb op.b 0) (only_if (ltb op.d (8 * op.width)) op.d) (number 1 op.b) >>= λ count.
+            some (plain (bin operator (width_of op.width) left count)))
+
+    abbrev pub float_word : (width bits : ℕ) → Word
+    float_word width bits = low_part width (plain bits) unknown
+
+    abbrev pub extended : Op → (is_signed : Bool) → Word → Word
+    extended op is_signed it =
+        unless_blank op.width it
+          (low_part op.width it (cond is_signed (signs op.width it) (plain 0)))
+
+    -- The bytes of a hidden object from this address on, if the pointer may reach them.
+    abbrev pub hidden_offset : (pointer at width : ℕ) → Option (ℕ × ℕ)
+    hidden_offset pointer at width = mark_of pointer >>= λ object.
+        get_elem? program.objects object >>= λ (room : Room).
+        let start = address_of placement now.base object in
+        only_if (placement.is_hidden object && leb start at && leb (at + width) (start + room.size))
+          (object, at - start)
+
+    -- An operation that only gives a word.
+    unfoldable pub computed : (symbol : ℕ → ℕ) → Op → Option Word
+    computed symbol op = elim op.kind [
+      | Kind.Symbol ↦ some (plain (symbol (suc op.c) + cond (eqb op.x 0) 0 now.thread_pointer))
+      | Kind.Incoming ↦ only_if (eqb op.class (cond (leb 16 op.x && ltb op.x 32) 16 8)) tt >>= λ _.
+          now.incoming (key_of op) >>= λ bits. some (low_part 8 (plain bits) unknown)
+      | Kind.Get ↦ only_if (eqb op.class (cond (program.is_float op.c) 16 8)) (now.variables op.c)
+      | Kind.Address ↦ address op >>= λ at. some (pointing (mark_of op.a) at)
+      | Kind.Alu ↦ alu_of op.x >>= λ operator.
+          on_numbers op (λ left right. some (bin operator (width_of op.width) left right))
+          >>= λ bits. some (pointing (alu_mark op) bits)
+      | Kind.Multiply ↦
+          on_numbers op (λ left right. some (bin BinOp.Mul (width_of op.width) left right))
+          >>= λ bits. some (plain bits)
+      | Kind.Shift ↦ shifted op
+      | Kind.MultiplyHigh ↦ number 8 op.a >>= λ left.
+          number 8 op.b >>= λ right. some (plain (bin (high_op (eqb op.x 1)) w64 left right))
+      | Kind.Divide ↦ division_of op.x >>= λ operator.
+          only_if (eqb op.width 8 || eqb (op.x % 2) 0) tt >>= λ _. word op.a >>= λ left.
+          word op.b >>= λ right.
+          only_if (ends_at op.width left && ends_at op.width right) tt >>= λ _.
+          on_numbers op (div operator (width_of op.width)) >>= λ bits. some (plain bits)
+      | Kind.Extend ↦ only_if (is_width op.width && leb op.x 1) tt >>= λ _.
+          word op.a >>= λ it. some (extended op (eqb op.x 1) it)
+      | Kind.Insert ↦
+          only_if (ltb 0 op.width && ltb op.width 8 && leb (op.x + op.width) 8) tt >>= λ _.
+          word op.a >>= λ whole. word op.b >>= λ part.
+          some (inserted whole op.x op.width part (cond (eqb op.d 0) whole unknown))
+      | Kind.Compare ↦ test op >>= λ holds. some (plain (of_bool holds))
+      | Kind.FloatBinary ↦ float_operator_of op.x >>= λ operator. float op.width op.a >>= λ left.
+          float op.width op.b >>= λ right.
+          some (float_word op.width (arith x86_floats operator (format_of op.width) left right))
+      | Kind.FloatUnary ↦ float op.width op.a >>= λ it.
+          cond (eqb op.x 0x5A)
+            (some (float_word (12 - op.width) (convert (format_of (12 - op.width)) it)))
+            (function_of op.x >>= λ function. some (
+              float_word op.width
+                (arith x86_floats (FloatOp.Of function) (format_of op.width) it it)))
+      | Kind.ToFloat ↦ only_if (is_wide op.width) tt >>= λ _.
+          word op.a >>= λ it. some (low_part op.width it unknown)
+      | Kind.FromFloat ↦ only_if (is_wide op.width && is_as true op.a) tt >>= λ _.
+          value op.a >>= λ it. some (unless_blank op.width it (low_part op.width it (plain 0)))
+      | Kind.IntToFloat ↦ only_if (is_wide op.width) tt >>= λ _.
+          number 8 op.a >>= λ it. some (float_word op.width (from_int (format_of op.width) w64 it))
+      | Kind.FloatToInt ↦
+          float op.width op.a >>= λ it. some (plain (to_int x86_floats (format_of op.width) w64 it))
+      | Kind.Count ↦ count_of op.x >>= λ operator. only_if (is_wide op.width) tt >>= λ _.
+          number op.width op.a >>= λ it. some (plain (un operator (width_of op.width) it))
+      | Kind.Rotate ↦ only_if (is_wide op.width) tt >>= λ _.
+          number op.width op.a >>= λ it. some (plain (bin BinOp.Rol (width_of op.width) it op.d))
+      | Kind.Lanes ↦ whole_of op.x op.width >>= λ by. vector op.a >>= λ left.
+          vector op.b >>= λ right. some (float_word 16 (whole_val by left right))
+      | Kind.LanesBy ↦
+          vector op.a >>= λ it. some (float_word 16 (by_constant op.x op.width op.d it))
+      | Kind.Broadcast ↦ only_if (is_width op.width) tt >>= λ _. number op.width op.a >>= λ it.
+          some (float_word 16 (broadcast_val Length.v128 (width_of op.width) it))
+      | Kind.Signs ↦ only_if (is_width op.width) tt >>= λ _.
+          vector op.a >>= λ it. some (plain (tops op.x op.width it))
+      | Kind.GetLane ↦ only_if (is_lane op && is_as true op.a) tt >>= λ _. value op.a >>= λ it.
+          let part : Word = λ index. it (op.x * op.width + index) in
+          some (unless_blank op.width part (low_part op.width part (plain 0)))
+      | Kind.SetLane ↦ cond (eqb op.width 16) (weaving op) (
+          only_if (is_lane op && is_as true op.a) tt >>= λ _. value op.a >>= λ whole.
+          word op.b >>= λ part. some (inserted whole (op.x * op.width) op.width part whole))
+      | Kind.Select ↦ picks op >>= λ holds. cond holds (word op.a) (word op.b)
+      | Kind.FloatMulAdd ↦
+          cond (eqb op.x 0)
+            (float op.width op.a >>= λ left. float op.width op.b >>= λ right.
+              float op.width op.c >>= λ addend.
+              some (float_word op.width (fused x86_floats (format_of op.width) left right addend)))
+            (vector op.a >>= λ left. vector op.b >>= λ right. vector op.c >>= λ addend.
+              some (float_word 16 (fused_lanes 16 (format_of op.width) left right addend)))
+      | Kind.DivideLong ↦ number 8 op.a >>= λ low. number 8 op.b >>= λ divisor.
+          number 8 op.c >>= λ high.
+          only_if (ltb high divisor) tt >>= λ _. some (plain ((high * 2 ^ 64 + low) / divisor))
+      | Kind.Carry ↦ number 8 op.a >>= λ word. number 8 op.b >>= λ left.
+          number 8 op.c >>= λ right. some (plain ((word + of_bool (ltb left right)) % 2 ^ 64))
+      | _ ↦ none
+    ]
+
+    abbrev pub gives_float : Op → Bool
+    gives_float op = elim op.kind [
+      | Kind.FloatBinary ↦ true
+      | Kind.FloatUnary ↦ true
+      | Kind.FloatMulAdd ↦ true
+      | Kind.ToFloat ↦ true
+      | Kind.IntToFloat ↦ true
+      | Kind.Lanes ↦ true
+      | Kind.LanesBy ↦ true
+      | Kind.Broadcast ↦ true
+      | Kind.SetLane ↦ true
+      | Kind.Load ↦ eqb op.class 16
+      | Kind.Get ↦ eqb op.class 16
+      | Kind.Incoming ↦ eqb op.class 16
+      | _ ↦ false
+    ]
+
+    abbrev pub has_class : Op → Word → Bool
+    has_class op it =
+        cond (gives_float op) (eqb op.class 16)
+          (leb op.class 8 && (ends_at op.class it || is_blank 8 it))
+
+    -- ## Steps
+
+    abbrev pub next : State
+    next = record now { position = suc now.position }
+
+    -- The words that came in are gone after any other operation.
+    abbrev pub onward : State
+    onward = record next { incoming = λ _. none }
+
+    abbrev pub giving : State → Word → State
+    giving later it = record later { values = changed now.values now.position (some it) }
+
+    abbrev pub only : State → Move
+    only later = goes λ _. later
+
+    abbrev pub forbidden : Move
+    forbidden =
+        calls never [ 2 ^ 64 ]
+          λ _. record onward { position = length program.ops; gives_up = false }
+
+    abbrev pub about_to_send : Junk → List ℕ → State
+    about_to_send junk words = record now {
+      gives_up = eqb (junk 0) 1;
+      incoming = λ _. none;
+      sent = some words;
+    }
+
+    abbrev pub jumping : (label : ℕ) → Option Move
+    jumping label = target program now.position label >>= λ position.
+        some (only (record onward { position = position }))
+
+    abbrev pub having_loaded : Op → Word → Option State
+    having_loaded op it =
+        let whole =
+          cond (eqb op.class 16) (low_part op.width it unknown)
+            (extended op (not (eqb op.c 0)) it) in
+        only_if (has_class op whole) (giving onward whole)
+
+    abbrev pub loading : Op → Option Move
+    loading op =
+        only_if (cond (eqb op.class 16) (fits_vector op.width) (is_width op.width)) tt >>= λ _.
+        address op >>= λ at.
+        cond (leb (2 ^ 63) at)
+          (hidden_offset op.a at op.width >>= λ place.
+            having_loaded op (λ index. now.hidden place.0 (place.1 + index)) >>= λ later.
+            some (only later))
+          (some (reads op.width at λ bits. having_loaded op (plain bits)))
+
+    abbrev pub storing : Op → Option Move
+    storing op =
+        only_if (cond (is_float_value op.c) (fits_vector op.width) (is_width op.width)) tt >>= λ _.
+        address op >>= λ at. value op.c >>= λ it.
+        cond (leb (2 ^ 63) at)
+          (hidden_offset op.a at op.width >>= λ place. some (only (record onward {
+            hidden = changed now.hidden place.0 λ offset.
+                cond (leb place.1 offset && ltb offset (place.1 + op.width)) (it (offset - place.1))
+                  (now.hidden place.0 offset);
+          })))
+          (cond (is_marked op.width it) (some forbidden) (elim now.sent [
+            | none ↦ some (goes λ junk. about_to_send junk [ settled op.width it (junk 1) ])
+            | some words ↦
+                some (writes op.width at (get_or words 0 0) (record onward { sent = none }))
+          ]))
+
+    abbrev pub copying : Op → Option Move
+    copying op = word op.a >>= λ to. word op.b >>= λ from.
+        cond (is_marked 8 to || is_marked 8 from) (some forbidden) (elim now.sent [
+          | none ↦ some (goes λ junk. about_to_send junk [])
+          | some _ ↦ number_in 8 to >>= λ at. number_in 8 from >>= λ source.
+              only_if
+                (leb 16 op.d
+                  && ltb (max at source + op.d) (2 ^ 63)
+                  && (eqb at source || leb (at + op.d) source || leb (source + op.d) at))
+                (copies op.d source at (record onward { sent = none }))
+        ])
+
+    -- First the unknown bytes are settled, and then the words go.
+    abbrev pub sending : List Word → (action : List ℕ → Move) → Move
+    sending words action = cond (any (is_marked 8) words) forbidden (elim now.sent [
+      | none ↦ goes λ junk. about_to_send junk (settle_all words junk)
+      | some numbers ↦ action numbers
+    ])
+
+    abbrev pub after_call : State
+    after_call = record onward { outgoing = []; sent = none }
+
+    abbrev pub calling : Op → Move
+    calling op =
+        let stack = stack_words now.outgoing in
+        let callee =
+          cond (eqb op.x 1 || eqb op.x 2) (indirect_call (eqb op.x 2) stack)
+            (symbol_call op.c stack) in
+        cond (eqb op.x 3 || placement.may_call)
+          (sending (map (pending now.outgoing) (parameter_keys stack)) λ words.
+            calls callee words λ results. record after_call {
+              position = cond (eqb op.x 3) (length program.ops) (suc now.position);
+              incoming = word_for result_keys results;
+            })
+          forbidden
+
+    abbrev pub syncing : Op → Option Move
+    syncing op = only_if (is_width op.width && leb op.x 4 && eqb op.class 8) tt >>= λ _.
+        word op.a >>= λ pointer. word op.b >>= λ first. word op.c >>= λ second. some (
+          sending [ pointer, first, second ] λ words.
+            calls (atomic_call op.x op.width) words λ results.
+              giving after_call (
+                cond (eqb op.x 1) unknown (low_part op.width (plain (get_or results 0 0)) unknown)))
+
+    unfoldable pub step : (symbol : ℕ → ℕ) → Op → Option Move
+    step symbol op = elim op.kind [
+      | Kind.Nothing ↦ some (only next)
+      | Kind.Constant ↦ some (only next)
+      | Kind.Frame ↦ some (only (
+            cond (eqb op.x 0) next
+              (record next { hidden = changed now.hidden op.c λ _. unknown_byte })))
+      | Kind.Load ↦ loading op
+      | Kind.Store ↦ storing op
+      | Kind.Atomic ↦ syncing op
+      | Kind.Copy ↦ copying op
+      | Kind.Expose ↦ word op.a >>= λ it. some (
+          cond (is_marked 8 it) forbidden
+            (goes λ junk. record onward { gives_up = eqb (junk 0) 1 }))
+      | Kind.Barrier ↦
+          some
+            (calls barrier [] λ results. record after_call { thread_pointer = get_or results 0 0 })
+      | Kind.Set ↦ only_if (is_as (program.is_float op.c) op.a) tt >>= λ _. value op.a >>= λ it.
+          some (only
+            (record (cond (eqb op.a 0) next onward) { variables = changed now.variables op.c it }))
+      | Kind.Outgoing ↦ only_if (eqb op.x 32 || is_as (leb 16 op.x) op.a) tt >>= λ _.
+          value op.a >>= λ it.
+          some (only (record onward { outgoing = (key_of op, it) ∷ now.outgoing }))
+      | Kind.Call ↦ some (calling op)
+      | Kind.Return ↦ some (sending (map (pending now.outgoing) result_keys) returns)
+      | Kind.Unreachable ↦ none
+      | Kind.Label ↦ some (only onward)
+      | Kind.Loop ↦ some (only (record onward {
+        values = λ index. cond (ltb index now.position) (now.values index) none;
+      }))
+      | Kind.EndLoop ↦ some (only onward)
+      | Kind.Jump ↦ jumping op.c
+      | Kind.Branch ↦ test op >>= λ holds. cond holds (jumping op.c) (some (only onward))
+      | Kind.Incoming ↦ computed symbol op >>= λ it. some (only (giving next it))
+      | _ ↦ computed symbol op >>= λ it. only_if (has_class op it) (only (giving onward it))
+    ]
+
+    unfoldable pub move : (symbol : ℕ → ℕ) → Move
+    move symbol =
+        cond now.gives_up forbidden
+          (elim (get_elem? program.ops now.position >>= λ (op : Op).
+            only_if (is_empty now.outgoing || takes_outgoing op) tt >>= λ _. step symbol op) [
+              | some it ↦ it
+              | none ↦ halts
+            ])
+
+    abbrev pub act : Mem → Act State
+    act memory = perform (move memory.space.symbol) memory
+
+  abbrev pub meaning : Fun
+  meaning = record {
+    S = State;
+    act = act;
+    area = placement.area;
+    enter = λ base words junk. record {
+      position = 0;
+      gives_up = false;
+      base = base;
+      thread_pointer = junk 0;
+      values = λ _. none;
+      variables = λ _. unknown;
+      hidden = λ _ _. unknown_byte;
+      incoming = word_for (parameter_keys program.stack_parameters) words;
+      outgoing = [];
+      sent = none;
+    };
+  }

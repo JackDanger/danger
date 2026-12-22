@@ -1,0 +1,309 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body that obeys a rule obeys a weaker one, and so do its parts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use statement_of
+from Rattle.mir.specs.Types.BodyStatement use Statement as Written
+from Rattle.mir.types use body-Statement as Written-variants
+from Rattle.mir_optimizer.specs.Control.Leaving use
+    ArmsObey, CasesObey, IsShaped, LeafObeys, MayCopy, Obeys, ObeysInside, Rule, Split, has_shape,
+    in_block, in_loop, is_tail, last_if, leads_to_test
+from Rattle.mir_optimizer.specs.Control.Points use arms_of, is_assign
+from Rattle.mir_optimizer.specs.Lemmas.Control.Branches use same_arms
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsBranch, IsBranchOf, cond_branch, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use arm_bodies
+from Rattle.mir_optimizer.types use passes-control-shapes-Shape as Shape, walk-Branch as Branch
+from RattleLanguage.Syntax use
+    Arms, Body, Statement, arm, assign, block, exit, loop, otherwise, skip, switch, with_storage,
+    ◌⨾◌
+from RattleMirOptimizer.Control use bodies_of
+from native.List use drop, get_or, length, length-append, take, take_of_length-le
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Statements
+
+pub is_branch : {it : Statement} {branch : Branch} → IsBranchOf it branch → IsBranch it
+is_branch (cond_branch _ _ _) = tt
+is_branch (switch_branch _ _) = tt
+
+pub past_assignment : (it : Statement) (rest : Body)
+    → is_assign it ≡ true
+    → leads_to_test (it ⨾ rest) ≡ leads_to_test rest
+past_assignment (assign _ _) _ _ = refl
+past_assignment _ _ never = absurd (false≢true never)
+
+pub is_test : (it : Statement) (rest : Body)
+    → is_assign it ≡ false
+    → leads_to_test (it ⨾ rest) ≡ true
+    → IsBranch it
+is_test (assign _ _) _ never _ = absurd (false≢true (sym never))
+is_test (Statement.cond _ _ _) _ _ _ = tt
+is_test (switch _ _) _ _ _ = tt
+is_test _ _ _ never = absurd (false≢true never)
+
+pub at_test : (it : Statement) (rest : Body) → IsBranch it → leads_to_test (it ⨾ rest) ≡ true
+at_test (Statement.cond _ _ _) _ _ = refl
+at_test (switch _ _) _ _ = refl
+at_test _ _ never = absurd never
+
+pub branch_has_shape : (it : Statement) → IsBranch it → has_shape it ≡ true
+branch_has_shape (Statement.cond _ _ _) _ = refl
+branch_has_shape (switch _ _) _ = refl
+branch_has_shape _ never = absurd never
+
+pub assign_has_none : (it : Statement) → is_assign it ≡ true → has_shape it ≡ false
+assign_has_none (assign _ _) _ = refl
+assign_has_none _ never = absurd (false≢true never)
+
+-- ## Slices
+
+abbrev pub others : List Shape → List Shape
+others shapes = take (length shapes - 1) (drop 1 shapes)
+
+are_others : (first : Shape) (rest : List Shape) → others (first ∷ rest) ≡ rest
+are_others first rest = take_of_length-le rest {i = length (first ∷ rest) - 1} (omega only)
+
+pub has_first : (shapes : List Shape) → Split shapes → 0 < length shapes
+has_first _ it = omega only (ap length it.parts)
+
+pub has_inside : (shapes : List Shape) (other : Shape)
+    → Split shapes
+    → (get_or shapes 0 other).inside ≤ length (others shapes)
+has_inside _ _ it = rw it.parts (
+    omega only (it.count, ap length (are_others it.own (it.inside ++ it.after)),
+      length-append it.inside it.after))
+
+cut : (front back : List Shape)
+    → (take (length front) (front ++ back) ≡ front) × (drop (length front) (front ++ back) ≡ back)
+cut [] _ = (refl, refl)
+cut (first ∷ rest) back = let (a, b) = cut rest back in (ap (first ∷◌) a, b)
+
+pub splits : (shapes : List Shape) (other : Shape)
+    → Split shapes
+    → let first = get_or shapes 0 other in
+      let inside = take first.inside (others shapes) in
+      (shapes ≡ first ∷ (inside ++ drop first.inside (others shapes)))
+      × (first.inside ≡ length inside)
+splits _ _ it =
+    let (front, back) = cut it.inside it.after in
+    rw (it.parts, are_others it.own (it.inside ++ it.after), it.count, front, back) (refl, refl)
+
+-- There is only one way to split.
+pub same_split : {shapes : List Shape} (a b : Split shapes)
+    → (a.own ≡ b.own) × (a.inside ≡ b.inside) × (a.after ≡ b.after)
+same_split a b =
+    let both = sym a.parts ∙ b.parts in
+    let own : a.own ≡ b.own = cc only both in
+    let rest : a.inside ++ a.after ≡ b.inside ++ b.after = cc only both in
+    let count : length a.inside ≡ length b.inside =
+      sym a.count ∙ ap (λ (it : Shape). it.inside) own ∙ b.count in
+    let (front, back) = cut a.inside a.after in
+    let (start, end) = cut b.inside b.after in
+    (own, sym front ∙ (λ i. take (count i) (rest i)) ∙ start,
+      sym back ∙ (λ i. drop (count i) (rest i)) ∙ end)
+
+-- ## Weaker rules
+
+abbrev pub Implies : Rule → Rule → Type 0
+Implies P Q =
+    (depth : ℕ) (is_last is_here : Bool) → P depth is_last is_here → Q depth is_last is_here
+
+block_more : (own : Shape) (P Q : Rule) → Implies P Q → Implies (in_block own P) (in_block own Q)
+block_more _ _ _ _ zero _ _ h = h
+block_more own _ _ more (suc depth) is_last is_here h =
+    more depth (not own.is_pinned && is_last) is_here h
+
+pub loop_more : (P Q : Rule) → Implies P Q → Implies (in_loop P) (in_loop Q)
+loop_more _ _ _ zero _ _ h = h
+loop_more _ _ more (suc depth) _ is_here h = more depth false is_here h
+
+pub leaf_more : (it : Statement) (P Q : Rule) → Implies P Q → LeafObeys P it → LeafObeys Q it
+leaf_more (exit depth) _ _ more h = more depth true true h
+leaf_more _ _ _ _ h = h
+
+either_more : (test : Bool) {A B C D : Type 0} → (A → C) → (B → D) → cond test A B → cond test C D
+either_more true first _ = first
+either_more false _ second = second
+
+mutual
+  unfolding Obeys
+
+  pub obeys_more : (body : Body) (P Q : Rule) (shapes : List Shape)
+      → Implies P Q
+      → Obeys P body shapes
+      → Obeys Q body shapes
+  obeys_more skip _ _ _ _ _ = tt
+  obeys_more (it ⨾ rest) P Q shapes more h =
+      either_more (has_shape it)
+        (λ (split, inside, copies, after). (split,
+          inside_more it (last_if (is_tail split.own rest) P) (last_if (is_tail split.own rest) Q)
+            split.own split.inside (λ depth is_last. more depth (is_tail split.own rest && is_last))
+            inside,
+          copies, obeys_more rest P Q split.after more after))
+        (λ (leaf, after). (leaf_more it P Q more leaf, obeys_more rest P Q shapes more after)) h
+
+  pub inside_more : (it : Statement) (P Q : Rule) (own : Shape) (inside : List Shape)
+      → Implies P Q
+      → ObeysInside P it own inside
+      → ObeysInside Q it own inside
+  inside_more (block body) P Q own inside more h =
+      obeys_more body (in_block own P) (in_block own Q) inside (block_more own P Q more) h
+  inside_more (loop body) P Q _ inside more h =
+      obeys_more body (in_loop P) (in_loop Q) inside (loop_more P Q more) h
+  inside_more (with_storage _ _ body) P Q _ inside more h =
+      obeys_more body (λ depth _ _. P depth false false) (λ depth _ _. Q depth false false) inside
+        (λ depth _ _. more depth false false) h
+  inside_more (Statement.cond _ on_true on_false) P Q _ _ more (first, one, (second, other, _)) =
+      (first, obeys_more on_true P Q first.inside more one, (second,
+        obeys_more on_false P Q second.inside more other, tt))
+  inside_more (switch _ arms) P Q _ inside more h = cases_more arms P Q inside more h
+  inside_more _ _ _ _ _ _ never = absurd never
+
+  cases_more : (arms : Arms) (P Q : Rule) (shapes : List Shape)
+      → Implies P Q
+      → CasesObey P arms shapes
+      → CasesObey Q arms shapes
+  cases_more (arm _ body rest) P Q _ more (split, first, later) = (split,
+      obeys_more body P Q split.inside more first, cases_more rest P Q split.after more later)
+  cases_more (otherwise body) P Q _ more (split, first, _) =
+      (split, obeys_more body P Q split.inside more first, tt)
+
+pub is_shaped :
+    (body : Body) (P : Rule) (shapes : List Shape) → Obeys P body shapes → IsShaped body shapes
+is_shaped body P shapes = obeys_more body P _ shapes λ _ _ _ _. tt
+
+-- ## Parts
+
+mod _ (P : Rule) where
+  pub obeys_nothing : (shapes : List Shape) → Obeys P skip shapes
+  unfolding Obeys
+  obeys_nothing _ = tt
+
+  abbrev pub AtCompound : Statement → (rest : Body) {shapes : List Shape} → Split shapes → Type 0
+  AtCompound it rest split =
+      ObeysInside (last_if (is_tail split.own rest) P) it split.own split.inside
+      × MayCopy rest split.after
+      × Obeys P rest split.after
+
+  pub of_compound : (it : Statement) (rest : Body) {shapes : List Shape} (split : Split shapes)
+      → has_shape it ≡ true
+      → AtCompound it rest split
+      → Obeys P (it ⨾ rest) shapes
+  unfolding Obeys
+  of_compound _ _ split has h = rw has (split, h.0, h.1, h.2)
+
+  pub some_split : (it : Statement) (rest : Body) (shapes : List Shape)
+      → has_shape it ≡ true
+      → Obeys P (it ⨾ rest) shapes
+      → (split : Split shapes) × AtCompound it rest split
+  unfolding Obeys
+  some_split _ _ _ has h =
+      let (split, inside, copies, after) = rw has at h in (split, (inside, copies, after))
+
+  pub at_compound : (it : Statement) (rest : Body) {shapes : List Shape} (split : Split shapes)
+      → has_shape it ≡ true
+      → Obeys P (it ⨾ rest) shapes
+      → AtCompound it rest split
+  at_compound it rest {shapes} split has h =
+      let (other, parts) = some_split it rest shapes has h in
+      let (own, inside, after) = same_split other split in
+      coe 0 1
+        (i.
+          ObeysInside (last_if (is_tail (own i) rest) P) it (own i) (inside i)
+          × MayCopy rest (after i)
+          × Obeys P rest (after i))
+        parts
+
+  pub of_leaf : (it : Statement) (rest : Body) (shapes : List Shape)
+      → has_shape it ≡ false
+      → LeafObeys P it × Obeys P rest shapes
+      → Obeys P (it ⨾ rest) shapes
+  unfolding Obeys
+  of_leaf _ _ _ lacks h = rw lacks h
+
+  pub at_leaf : (it : Statement) (rest : Body) (shapes : List Shape)
+      → has_shape it ≡ false
+      → Obeys P (it ⨾ rest) shapes
+      → LeafObeys P it × Obeys P rest shapes
+  unfolding Obeys
+  at_leaf _ _ _ lacks h = rw lacks at h
+
+  of_cases : (arms : Arms) (shapes : List Shape)
+      → CasesObey P arms shapes ≡ ArmsObey P (bodies_of arms) shapes
+  unfolding Obeys ArmsObey
+  of_cases (arm _ body rest) shapes =
+      λ i. (split : Split shapes) × Obeys P body split.inside × of_cases rest split.after i
+  of_cases (otherwise _) _ = refl
+
+  inside_branch : (it : Statement) (own : Shape) (inside : List Shape)
+      → IsBranch it
+      → ObeysInside P it own inside ≡ ArmsObey P (arms_of it) inside
+  unfolding Obeys ArmsObey
+  inside_branch (Statement.cond _ _ _) _ _ _ = refl
+  inside_branch (switch _ arms) _ inside _ = of_cases arms inside
+  inside_branch _ _ _ never = absurd never
+
+  pub to_arms : (it : Statement) (own : Shape) (inside : List Shape)
+      → IsBranch it
+      → ObeysInside P it own inside
+      → ArmsObey P (arms_of it) inside
+  to_arms it own inside is h = coe 0 1 (i. inside_branch it own inside is i) h
+
+  mod _ {it : Statement} {branch : Branch} (is : IsBranchOf it branch) (own : Shape)
+      (inside : List Shape) where
+    by_arms : ObeysInside P it own inside ≡ ArmsObey P (arm_bodies branch) inside
+    by_arms =
+        inside_branch it own inside (is_branch is)
+        ∙ ap (λ arms. ArmsObey P arms inside) (same_arms is)
+
+    pub of_arms : ArmsObey P (arm_bodies branch) inside → ObeysInside P it own inside
+    of_arms h = coe 1 0 (i. by_arms i) h
+
+    pub at_arms : ObeysInside P it own inside → ArmsObey P (arm_bodies branch) inside
+    at_arms h = coe 0 1 (i. by_arms i) h
+
+  pub no_arm : (shapes : List Shape) → ArmsObey P [] shapes
+  unfolding ArmsObey
+  no_arm _ = tt
+
+  pub of_arm : (body : Body) (rest : List Body) {shapes : List Shape} (split : Split shapes)
+      → Obeys P body split.inside
+      → ArmsObey P rest split.after
+      → ArmsObey P (body ∷ rest) shapes
+  unfolding ArmsObey
+  of_arm _ _ split first later = (split, first, later)
+
+  pub arm_split : (body : Body) (rest : List Body) (shapes : List Shape)
+      → ArmsObey P (body ∷ rest) shapes
+      → Split shapes
+  unfolding ArmsObey
+  arm_split _ _ _ h = h.0
+
+  pub at_arm : (body : Body) (rest : List Body) {shapes : List Shape} (split : Split shapes)
+      → ArmsObey P (body ∷ rest) shapes
+      → Obeys P body split.inside × ArmsObey P rest split.after
+  unfolding ArmsObey
+  at_arm body rest split (other, first, later) =
+      let (_, inside, after) = same_split other split in
+      (subst (Obeys P body) inside first, subst (ArmsObey P rest) after later)
+
+-- Only these statements have an inside.
+pub no_other : (P : Rule) (it : Written) (own : Shape) (inside : List Shape)
+    → ((body : _) → ¬ (it ≡ Written-variants.Block body))
+    → ((body : _) → ¬ (it ≡ Written-variants.Loop body))
+    → ((pointer ty body : _) → ¬ (it ≡ Written-variants.WithStorage pointer ty body))
+    → ((test a b : _) → ¬ (it ≡ Written-variants.Cond test a b))
+    → ((test arms last : _) → ¬ (it ≡ Written-variants.Switch test arms last))
+    → ¬ (ObeysInside P (statement_of it) own inside)
+unfolding Obeys
+no_other _ (Written-variants.Block _) _ _ never _ _ _ _ _ = never _ refl
+no_other _ (Written-variants.Loop _) _ _ _ never _ _ _ _ = never _ refl
+no_other _ (Written-variants.WithStorage _ _ _) _ _ _ _ never _ _ _ = never _ _ _ refl
+no_other _ (Written-variants.Cond _ _ _) _ _ _ _ _ never _ _ = never _ _ _ refl
+no_other _ (Written-variants.Switch _ _ _) _ _ _ _ _ _ never _ = never _ _ _ refl
+no_other _ _ _ _ _ _ _ _ _ never = never

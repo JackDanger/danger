@@ -1,0 +1,796 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a listing nests while it is written.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Nesting use final_closes, no_open
+from Rattle.specializer_passes.specs.Nested use
+    AreOpen, IsAround, IsEnd, IsNested, IsNesting, NamesBelow, c_at, is_final, names_variable,
+    op_at, opens, start_for
+from Rattle.specializer_passes.specs.Orderly use IsEarlier, IsOrderly
+from Rattle.specializer_rules.specs.Building use
+    AreListed, IsRow, State, has_list, is_lasting, is_target
+from Rattle.specializer_rules.specs.Existing use ExistsBefore, IsIntact
+from Rattle.specializer_rules.specs.Finished use operands_in
+from Rattle.specializer_rules.specs.Lemmas.Building.Listing use
+    is_last_or_earlier, op_is_inside, row_beyond, row_end, row_found, row_front, row_is,
+    row_set_other, row_set_same
+from Rattle.specializer_rules.specs.Lemmas.Scoping use reads_second
+from Rattle.specializer_rules.specs.Moves use Retargets
+from Rattle.specializer_rules.specs.Open use IsTargeted, row
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLists.Cases use by_test
+from RattleLists.Ends use length_next
+from RattleSpecializer.Code use Instruction, Listing, Op, Store, reads_a, reads_b
+from RattleSpecializer.Proofs.Spans use in_slice
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_or, length, length-set, set
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Starts that are open
+
+end_is_inside : (out : Listing) {start : ℕ} (end : ℕ) → IsEnd out start end → end < length out
+end_is_inside out end is = op_is_inside out end λ p. false≢true (ap is_final (sym p) ∙ is.0)
+
+is_open :
+    (out : Listing) (scopes : List ℕ) (below start : ℕ)
+    → AreOpen out below scopes
+    → IsIn start scopes
+    → record {
+      below : start < below;
+      opens : opens (op_at out start) ≡ true;
+      has_no_end : (end : ℕ) → ¬ (IsEnd out start end);
+    }
+is_open _ [] _ _ _ never = absurd never
+is_open _ (_ ∷ _) _ _ it (inl same) =
+    rw same (record { below = it.below; opens = it.opens; has_no_end = it.has_no_end })
+is_open out (first ∷ outer) _ start it (inr p) =
+    let found = is_open out outer first start it.outer p in
+    record {
+      below = omega only (found.below, it.below);
+      opens = found.opens;
+      has_no_end = found.has_no_end;
+    }
+
+open_below : (out : Listing) (scopes : List ℕ) (below other : ℕ)
+    → ((start : ℕ) → IsIn start scopes → start < other)
+    → AreOpen out below scopes
+    → AreOpen out other scopes
+open_below _ [] _ _ _ _ = tt
+open_below _ (first ∷ _) _ _ less it = record {
+  below = less first (inl refl);
+  opens = it.opens;
+  has_no_end = it.has_no_end;
+  outer = it.outer;
+}
+
+stay_open : (old new : Listing) (scopes : List ℕ) (below : ℕ)
+    → ((start : ℕ)
+        → IsIn start scopes
+        → (op_at new start ≡ op_at old start)
+          × ((end : ℕ) → IsEnd new start end → IsEnd old start end))
+    → AreOpen old below scopes
+    → AreOpen new below scopes
+stay_open _ _ [] _ _ _ = tt
+stay_open old new (first ∷ outer) _ each it =
+    let (same, was_end) = each first (inl refl) in
+    record {
+      below = it.below;
+      opens = ap opens same ∙ it.opens;
+      has_no_end = λ end is. it.has_no_end end (was_end end is);
+      outer = stay_open old new outer first (λ start p. each start (inr p)) it.outer;
+    }
+
+-- ## One row at a time
+
+-- What `IsNesting` says of the row at `here`.
+record NestsAt (out : Listing) (scopes : List ℕ) (here : ℕ) : Type 0 where
+  starts :
+      closes (op_at out here) ≡ true
+      → c_at out here < here × (op_at out (c_at out here) ≡ start_for (op_at out here))
+  inside : (start : ℕ)
+      → closes (op_at out here) ≡ true
+      → start < here × IsAround out scopes start here
+      → start < c_at out here ⊎ ((start ≡ c_at out here) × (op_at out here ≡ Op.case))
+  ends : opens (op_at out here) ≡ true → IsAround out scopes here here
+  cases : op_at out here ≡ Op.case → IsAround out scopes (c_at out here) here
+  exits :
+      op_at out here ≡ Op.exit
+      → c_at out here < here
+        × (is_target (op_at out (c_at out here)) ≡ true)
+        × IsAround out scopes (c_at out here) here
+
+mod _ {out : Listing} {scopes : List ℕ} where
+  nests_at : IsNesting out scopes → (here : ℕ) → NestsAt out scopes here
+  nests_at nesting here = record {
+    starts = nesting.starts here;
+    inside = nesting.inside here;
+    ends = nesting.ends here;
+    cases = nesting.cases here;
+    exits = nesting.exits here;
+  }
+
+  nesting_by :
+      AreOpen out (length out) scopes
+      → ((here : ℕ) → NestsAt out scopes here)
+      → IsNesting out scopes
+  nesting_by are_open each = record {
+    are_open = are_open;
+    starts = λ here. (each here).starts;
+    inside = λ here. (each here).inside;
+    ends = λ here. (each here).ends;
+    cases = λ here. (each here).cases;
+    exits = λ here. (each here).exits;
+  }
+
+gap_nests : (out : Listing) (scopes : List ℕ) (here : ℕ)
+    → op_at out here ≡ Op.nothing
+    → NestsAt out scopes here
+gap_nests _ _ _ is = record {
+  starts = λ p. absurd (false≢true (ap closes (sym is) ∙ p));
+  inside = λ _ p _. absurd (false≢true (ap closes (sym is) ∙ p));
+  ends = λ p. absurd (false≢true (ap opens (sym is) ∙ p));
+  cases = λ p. absurd (cc only (is, p));
+  exits = λ p. absurd (cc only (is, p));
+}
+
+nests_beyond :
+    (out : Listing) (scopes : List ℕ) (here : ℕ) → length out ≤ here → NestsAt out scopes here
+nests_beyond out scopes here beyond =
+    gap_nests out scopes here (ap (λ (it : Instruction). it.op) (row_beyond out here beyond))
+
+abbrev IsSameAt : (old new : Listing) (here : ℕ) → Type 0
+IsSameAt old new here = (op_at new here ≡ op_at old here) × (c_at new here ≡ c_at old here)
+
+same_row : (old new : Listing) (here : ℕ) → row new here ≡ row old here → IsSameAt old new here
+same_row _ _ _ same = (ap (λ (it : Instruction). it.op) same, ap (λ (it : Instruction). it.c) same)
+
+still_ends : (old new : Listing) {start : ℕ} (end : ℕ)
+    → IsSameAt old new end
+    → IsEnd old start end
+    → IsEnd new start end
+still_ends _ _ _ same is = (ap is_final same.0 ∙ is.0, same.1 ∙ is.1)
+
+-- The rows up to `here` are the same, and so is what is around it.
+nests_again : (old new : Listing) (was now : List ℕ) (here : ℕ)
+    → ((position : ℕ) → position ≤ here → IsSameAt old new position)
+    → ((start : ℕ) → start ≤ here → IsAround new now start here → IsAround old was start here)
+    → ((start : ℕ) → start ≤ here → IsAround old was start here → IsAround new now start here)
+    → NestsAt old was here
+    → NestsAt new now here
+nests_again old new _ now here same back forth it =
+    let (op, c) = same here (omega only) in
+    record {
+      starts = λ shuts.
+          let (less, kind) = it.starts (ap closes (sym op) ∙ shuts) in
+          (omega only (less, c),
+            ap (op_at new) c ∙ (same _ (omega only less)).0 ∙ kind ∙ ap start_for (sym op));
+      inside = λ start shuts (less, around).
+          elim (it.inside start (ap closes (sym op) ∙ shuts)
+            (less, back start (omega only less) around)) [
+              | inl p ↦ inl (omega only (p, c))
+              | inr (p, q) ↦ inr (p ∙ sym c, op ∙ q)
+            ];
+      ends = λ starts. forth here (omega only) (it.ends (ap opens (sym op) ∙ starts));
+      cases = λ is.
+          let less = (it.starts (ap closes (sym op ∙ is))).0 in
+          subst (λ start. IsAround new now start here) (sym c)
+            (forth _ (omega only less) (it.cases (sym op ∙ is)));
+      exits = λ is.
+          let (less, aimed, around) = it.exits (sym op ∙ is) in
+          (omega only (less, c),
+            ap is_target (ap (op_at new) c ∙ (same _ (omega only less)).0) ∙ aimed,
+            subst (λ start. IsAround new now start here) (sym c)
+              (forth _ (omega only less) around));
+    }
+
+pub nothing_is_open : IsNesting [] []
+nothing_is_open = nesting_by tt λ here. nests_beyond [] [] here omega
+
+pub all_is_closed : (out : Listing) → IsNesting out [] → IsNested out
+all_is_closed out nesting = record {
+  starts = nesting.starts;
+  inside = λ here start end shuts is (p, q). nesting.inside here start shuts (p, inr (end, is, q));
+  ends = λ start p. let (end, is, _) = ended (nesting.ends start p) in (end, is);
+  cases = λ here p. ended (nesting.cases here p);
+  exits = λ here p.
+      let (less, aimed, around) = nesting.exits here p in
+      let (end, is, later) = ended around in (less, aimed, end, is, later);
+}
+  where
+    ended :
+        {start here : ℕ} → IsAround out [] start here → (end : ℕ) × IsEnd out start end × here < end
+    ended (inl never) = absurd never
+    ended (inr found) = found
+
+-- ## One row more, or one fewer
+
+mod _ (out : Listing) (it : Instruction) where
+  abbrev longer : Listing
+  longer = out ++ [ it ]
+
+  abbrev EndsHere : (start : ℕ) → Type 0
+  EndsHere start = IsEnd longer start (length out)
+
+  kept : (here : ℕ) → here < length out → IsSameAt out longer here
+  kept here inside = same_row out longer here (row_front out it here inside)
+
+  is_last : (op_at longer (length out) ≡ it.op) × (c_at longer (length out) ≡ it.c)
+  is_last = rw (row_end out it) (refl, refl)
+
+  ends_later : {start : ℕ} (end : ℕ) → IsEnd out start end → IsEnd longer start end
+  ends_later end is = still_ends out longer end (kept end (end_is_inside out end is)) is
+
+  ended_before : {start : ℕ} (end : ℕ)
+      → IsEnd longer start end
+      → IsEnd out start end ⊎ ((end ≡ length out) × EndsHere start)
+  ended_before {start} end is = elim (is_last_or_earlier out it end) [
+    | inl same ↦ inl (still_ends longer out end (same_row longer out end (sym same)) is)
+    | inr last ↦ inr (last, subst (IsEnd longer start) last is)
+  ]
+
+  no_end : ¬ (is_final it.op ≡ true) → (start : ℕ) → ¬ (EndsHere start)
+  no_end other _ is = other (ap is_final (sym is_last.0) ∙ is.0)
+
+  open_later : (scopes : List ℕ) (below : ℕ)
+      → below ≤ length out
+      → ((start : ℕ) → start < below → ¬ (EndsHere start))
+      → AreOpen out below scopes
+      → AreOpen longer below scopes
+  open_later scopes below within unended are_open =
+      stay_open out longer scopes below
+        (λ start p.
+          let less = (is_open out scopes below start are_open p).below in
+          ((kept start (omega only (less, within))).0,
+            λ end is. elim (ended_before end is) [
+              | inl was ↦ was
+              | inr (_, here) ↦ absurd (unended start less here)
+            ]))
+        are_open
+
+  -- The bound is `below` if the last row opens nothing.
+  open_before : (scopes : List ℕ) (below : ℕ)
+      → below ≤ length out
+      → ((start : ℕ) → IsIn start scopes → start < below)
+      → AreOpen longer (length longer) scopes
+      → AreOpen out below scopes
+  open_before scopes below within less are_open =
+      stay_open longer out scopes below
+        (λ start p. (sym (kept start (omega only (less start p, within))).0, ends_later))
+        (open_below longer scopes _ below less are_open)
+
+  open_is_earlier : (scopes : List ℕ)
+      → opens it.op ≡ false
+      → AreOpen longer (length longer) scopes
+      → (start : ℕ) → IsIn start scopes
+      → start < length out
+  open_is_earlier scopes plain are_open start p =
+      let record { below = less; opens = starts; .. } = is_open longer scopes _ start are_open p in
+      let other : ¬ (start ≡ length out) = λ same.
+        false≢true (sym plain ∙ ap opens (sym (ap (op_at longer) same ∙ is_last.0)) ∙ starts) in
+      omega only (less, other, length_next out it)
+
+  last_nests : (now : List ℕ)
+      → (closes it.op ≡ true
+          → it.c < length out
+            × (op_at out it.c ≡ start_for it.op)
+            × ((start : ℕ) → IsIn start now → start < it.c ⊎ ((start ≡ it.c) × (it.op ≡ Op.case))))
+      → (opens it.op ≡ true → IsIn (length out) now)
+      → (it.op ≡ Op.case → IsIn it.c now)
+      → (it.op ≡ Op.exit → it.c < length out × (is_target (op_at out it.c) ≡ true) × IsIn it.c now)
+      → NestsAt longer now (length out)
+  last_nests _ closing opening case exit = record {
+    starts =
+        rw (row_end out it)
+          λ shuts. let (less, kind, _) = closing shuts in (less, (kept it.c less).0 ∙ kind);
+    inside = λ start. rw (row_end out it) λ shuts (_, around). elim around [
+      | inl p ↦ (closing shuts).2 start p
+      | inr (end, is, later) ↦
+          absurd (omega only (later, end_is_inside longer end is, length_next out it))
+    ];
+    ends = rw (row_end out it) λ p. inl (opening p);
+    cases = rw (row_end out it) λ p. inl (case p);
+    exits = rw (row_end out it) λ p.
+        let (less, aimed, within) = exit p in
+        (less, ap is_target (kept it.c less).0 ∙ aimed, inl within);
+  }
+
+  -- What was open is open, or the row ends it.
+  mod _ (was now : List ℕ) (forth : (start : ℕ) → IsIn start was → IsIn start now ⊎ EndsHere start)
+      (back : (start : ℕ)
+        → start < length out
+        → IsIn start now ⊎ EndsHere start
+        → IsIn start was) where
+    around_later : (here : ℕ)
+        → here < length out
+        → (start : ℕ) → start ≤ here
+        → IsAround out was start here
+        → IsAround longer now start here
+    around_later _ inside start _ (inl p) = elim (forth start p) [
+      | inl q ↦ inl q
+      | inr is ↦ inr (length out, is, inside)
+    ]
+    around_later _ _ _ _ (inr (end, is, later)) = inr (end, ends_later end is, later)
+
+    around_before : (here : ℕ)
+        → here < length out
+        → (start : ℕ) → start ≤ here
+        → IsAround longer now start here
+        → IsAround out was start here
+    around_before _ inside start less (inl p) = inl (back start (omega only (inside, less)) (inl p))
+    around_before _ inside start less (inr (end, is, later)) = elim (ended_before end is) [
+      | inl was_end ↦ inr (end, was_end, later)
+      | inr (_, here) ↦ inl (back start (omega only (inside, less)) (inr here))
+    ]
+
+    adds :
+        AreOpen longer (length out + 1) now
+        → NestsAt longer now (length out)
+        → IsNesting out was
+        → IsNesting longer now
+    adds are_open last nesting =
+        let long : length out + 1 ≡ length longer = omega only (length_next out it) in
+        nesting_by (subst (λ below. AreOpen longer below now) long are_open) λ here.
+          let which : (here < length out) ⊎ ((length out ≡ here) ⊎ (length longer ≤ here)) =
+            omega only long in
+          elim which [
+            | inl inside ↦
+                nests_again out longer was now here
+                  (λ position p. kept position (omega only (p, inside))) (around_before here inside)
+                  (around_later here inside) (nests_at nesting here)
+            | inr (inl same) ↦ subst (NestsAt longer now) same last
+            | inr (inr beyond) ↦ nests_beyond longer now here beyond
+          ]
+
+    takes_back : AreOpen out (length out) was → IsNesting longer now → IsNesting out was
+    takes_back are_open nesting = nesting_by are_open λ here.
+        let which : (here < length out) ⊎ (length out ≤ here) = omega only in
+        elim which [
+          | inl inside ↦
+              nests_again longer out now was here
+                (λ position p.
+                  let same = kept position (omega only (p, inside)) in (sym same.0, sym same.1))
+                (around_later here inside) (around_before here inside) (nests_at nesting here)
+          | inr beyond ↦ nests_beyond out was here beyond
+        ]
+
+  mod _ (scopes : List ℕ) (other : ¬ (is_final it.op ≡ true)) where
+    was_open : (start : ℕ) → IsIn start scopes ⊎ EndsHere start → IsIn start scopes
+    was_open _ (inl p) = p
+    was_open start (inr is) = absurd (no_end other start is)
+
+    adds_within :
+        NestsAt longer scopes (length out) → IsNesting out scopes → IsNesting longer scopes
+    adds_within last nesting =
+        adds scopes scopes (λ _ p. inl p) (λ start _. was_open start)
+          (open_below longer scopes (length out) _
+            (λ start p. omega only (is_open out scopes _ start nesting.are_open p).below)
+            (open_later scopes _ (omega only) (λ start _. no_end other start) nesting.are_open))
+          last nesting
+
+  mod _ (scopes : List ℕ) (final : is_final it.op ≡ true) where
+    is_ended : (start : ℕ) → IsIn start (it.c ∷ scopes) → IsIn start scopes ⊎ EndsHere start
+    is_ended _ (inl same) = inr (ap is_final is_last.0 ∙ final, is_last.1 ∙ sym same)
+    is_ended _ (inr p) = inl p
+
+    was_innermost : (start : ℕ)
+        → start < length out
+        → IsIn start scopes ⊎ EndsHere start
+        → IsIn start (it.c ∷ scopes)
+    was_innermost _ _ (inl p) = inr p
+    was_innermost _ _ (inr is) = inl (sym is.1 ∙ is_last.1)
+
+start_is_plain : (op : Op) → opens op ≡ true → ¬ (closes op ≡ true) × ¬ (op ≡ Op.exit)
+start_is_plain Op.storage _ = (false≢true, λ p. cc only p)
+start_is_plain Op.switch _ = (false≢true, λ p. cc only p)
+start_is_plain Op.block _ = (false≢true, λ p. cc only p)
+start_is_plain Op.loop _ = (false≢true, λ p. cc only p)
+start_is_plain _ never = absurd (false≢true never)
+
+mod _ (out : Listing) (scopes : List ℕ) (it : Instruction) where
+  pub adds_plain :
+      (opens it.op ≡ false) × (closes it.op ≡ false) × ¬ (it.op ≡ Op.exit)
+      → IsNesting out scopes
+      → IsNesting (out ++ [ it ]) scopes
+  adds_plain (starts, shuts, leaves) =
+      adds_within out it scopes (λ p. false≢true (sym shuts ∙ (final_closes it.op p).0))
+        (last_nests out it scopes (λ p. absurd (false≢true (sym shuts ∙ p)))
+          (λ p. absurd (false≢true (sym starts ∙ p)))
+          (λ p. absurd (false≢true (sym shuts ∙ ap closes p))) λ p. absurd (leaves p))
+
+  pub adds_exit :
+      (it.op ≡ Op.exit) × IsIn it.c scopes × (is_target (op_at out it.c) ≡ true)
+      → IsNesting out scopes
+      → IsNesting (out ++ [ it ]) scopes
+  adds_exit (is, within, aimed) nesting =
+      adds_within out it scopes (λ p. false≢true (ap is_final (sym is) ∙ p))
+        (last_nests out it scopes (λ p. absurd (false≢true (ap closes (sym is) ∙ p)))
+          (λ p. absurd (false≢true (ap opens (sym is) ∙ p))) (λ p. absurd (cc only (is, p)))
+          λ _. ((is_open out scopes _ it.c nesting.are_open within).below, aimed, within))
+        nesting
+
+  pub adds_start :
+      opens it.op ≡ true → IsNesting out scopes → IsNesting (out ++ [ it ]) (length out ∷ scopes)
+  adds_start starts nesting =
+      let other : ¬ (is_final it.op ≡ true) = λ p. no_open it.op p starts in
+      let (shuts, leaves) = start_is_plain it.op starts in
+      adds out it scopes (length out ∷ scopes) (λ _ p. inl (inr p))
+        (λ start less found. elim (was_open out it (length out ∷ scopes) other start found) [
+          | inl same ↦ absurd (omega only (less, same))
+          | inr p ↦ p
+        ])
+        (record {
+          below = omega only;
+          opens = ap opens (is_last out it).0 ∙ starts;
+          has_no_end = λ end is. elim (ended_before out it end is) [
+            | inl was ↦ absurd (
+                omega only (was.1, end_is_inside out end was,
+                  (nesting.starts end (final_closes _ was.0).0).0))
+            | inr (_, here) ↦ no_end out it other _ here
+          ];
+          outer =
+              open_later out it scopes _ (omega only) (λ start _. no_end out it other start)
+                nesting.are_open;
+        })
+        (last_nests out it _ (λ p. absurd (shuts p)) (λ _. inl refl)
+          (λ p. absurd (shuts (ap closes p))) λ p. absurd (leaves p))
+        nesting
+
+  pub adds_case :
+      (it.op ≡ Op.case) × (op_at out it.c ≡ Op.switch)
+      → IsNesting out (it.c ∷ scopes)
+      → IsNesting (out ++ [ it ]) (it.c ∷ scopes)
+  adds_case (is, kind) nesting =
+      let record { below = less; outer = outer; .. } = nesting.are_open in
+      adds_within out it (it.c ∷ scopes) (λ p. false≢true (ap is_final (sym is) ∙ p))
+        (last_nests out it _
+          (λ _. (less, kind ∙ ap start_for (sym is),
+            λ start within. elim within [
+              | inl same ↦ inr (same, is)
+              | inr p ↦ inl (is_open out scopes it.c start outer p).below
+            ]))
+          (λ p. absurd (false≢true (ap opens (sym is) ∙ p))) (λ _. inl refl)
+          λ p. absurd (cc only (is, p)))
+        nesting
+
+  pub adds_end :
+      (is_final it.op ≡ true) × (op_at out it.c ≡ start_for it.op)
+      → IsNesting out (it.c ∷ scopes)
+      → IsNesting (out ++ [ it ]) scopes
+  adds_end (final, kind) nesting =
+      let record { below = less; outer = outer; .. } = nesting.are_open in
+      let lower =
+        λ (start : ℕ) (p : IsIn start scopes). (is_open out scopes it.c start outer p).below in
+      adds out it (it.c ∷ scopes) scopes (is_ended out it scopes final)
+        (was_innermost out it scopes final)
+        (open_below _ scopes it.c _ (λ start p. omega only (lower start p, less))
+          (open_later out it scopes it.c (omega only less)
+            (λ _ p is. omega only (p, is.1, (is_last out it).1)) outer))
+        (last_nests out it scopes (λ _. (less, kind, λ start p. inl (lower start p)))
+          (λ p. absurd (no_open it.op final p)) (λ p. absurd ((final_closes it.op final).1 p))
+          λ p. absurd (false≢true (ap is_final (sym p) ∙ final)))
+        nesting
+
+  pub takes_back_exit : it.op ≡ Op.exit → IsNesting (out ++ [ it ]) scopes → IsNesting out scopes
+  takes_back_exit is nesting =
+      takes_back out it scopes scopes (λ _ p. inl p)
+        (λ start _. was_open out it scopes (λ p. false≢true (ap is_final (sym is) ∙ p)) start)
+        (open_before out it scopes _ (omega only)
+          (open_is_earlier out it scopes (ap opens is) nesting.are_open) nesting.are_open)
+        nesting
+
+  pub takes_back_end :
+      it.op ≡ Op.end_block → IsNesting (out ++ [ it ]) scopes → IsNesting out (it.c ∷ scopes)
+  takes_back_end is nesting =
+      let final : is_final it.op ≡ true = ap is_final is in
+      let (op, c) = is_last out it in
+      let shuts : closes (op_at (out ++ [ it ]) (length out)) ≡ true = ap closes (op ∙ is) in
+      let (lower, kind) = nesting.starts (length out) shuts in
+      let less : it.c < length out = omega only (lower, c) in
+      takes_back out it (it.c ∷ scopes) scopes (is_ended out it scopes final)
+        (was_innermost out it scopes final)
+        (record {
+          below = less;
+          opens = ap opens (
+              sym (kept out it it.c less).0
+              ∙ ap (op_at (out ++ [ it ])) (sym c)
+              ∙ kind
+              ∙ ap start_for (op ∙ is));
+          has_no_end = λ end was.
+              let (closing, no_case) = final_closes _ (ends_later out it end was).0 in
+              let named = (ends_later out it end was).1 in
+              elim (nesting.inside end it.c closing
+                (omega only (named, (nesting.starts end closing).0),
+                  inr (length out, (ap is_final op ∙ final, c), end_is_inside out end was))) [
+                    | inl p ↦ omega only (p, named)
+                    | inr p ↦ no_case p.1
+                  ];
+          outer =
+              open_before out it scopes it.c (omega only less)
+                (λ start p.
+                  let earlier =
+                    open_is_earlier out it scopes (ap opens is) nesting.are_open start p in
+                  elim (nesting.inside (length out) start shuts (earlier, inl p)) [
+                    | inl q ↦ omega only (q, c)
+                    | inr q ↦ absurd (cc only (q.1, op, is))
+                  ])
+                nesting.are_open;
+        })
+        nesting
+
+-- Only operations and `c` count.
+pub nests_alike : (old new : Listing) (scopes : List ℕ)
+    → length new ≡ length old
+    → ((here : ℕ) → (op_at new here ≡ op_at old here) × (c_at new here ≡ c_at old here))
+    → IsNesting old scopes
+    → IsNesting new scopes
+nests_alike old new scopes long same nesting =
+    nesting_by
+      (subst (λ below. AreOpen new below scopes) (sym long)
+        (stay_open old new scopes _ (λ start _. ((same start).0, was_end)) nesting.are_open))
+      λ here.
+        nests_again old new scopes scopes here (λ position _. same position)
+          (λ _ _ around. elim around [
+            | inl p ↦ inl p
+            | inr (end, is, later) ↦ inr (end, was_end end is, later)
+          ])
+          (λ _ _ around. elim around [
+            | inl p ↦ inl p
+            | inr (end, is, later) ↦ inr (end, still_ends old new end (same end) is, later)
+          ])
+          (nests_at nesting here)
+  where
+    was_end : {start : ℕ} (end : ℕ) → IsEnd new start end → IsEnd old start end
+    was_end end = still_ends new old end (sym (same end).0, sym (same end).1)
+
+-- ## A block that goes
+
+ends_block : (op : Op) → closes op ≡ true → Op.block ≡ start_for op → is_final op ≡ true
+ends_block Op.case _ never = absurd (cc only never)
+ends_block _ shuts _ = shuts
+
+-- The innermost scope is a block. It becomes a gap, and its exits go to a scope around it.
+record Drops (old new : Listing) (scopes : List ℕ) (gone : ℕ) : Type 0 where
+  long : length new ≡ length old
+  was_block : op_at old gone ≡ Op.block
+  is_gap : op_at new gone ≡ Op.nothing
+  ops : (here : ℕ) → ¬ (here ≡ gone) → op_at new here ≡ op_at old here
+  starts : (here : ℕ) → closes (op_at old here) ≡ true → c_at new here ≡ c_at old here
+  targets : (here : ℕ)
+      → op_at old here ≡ Op.exit
+      → ((c_at new here ≡ c_at old here) × ¬ (c_at old here ≡ gone))
+        ⊎ ((c_at old here ≡ gone)
+            × IsIn (c_at new here) scopes
+            × (is_target (op_at old (c_at new here)) ≡ true))
+
+mod _ {old new : Listing} {scopes : List ℕ} {gone : ℕ} (drops : Drops old new scopes gone)
+    (nesting : IsNesting old (gone ∷ scopes)) where
+  is_outer : (start : ℕ) → IsIn start scopes → start < gone
+  is_outer start p = (is_open old scopes gone start nesting.are_open.outer p).below
+
+  ended_already : {start : ℕ} (end : ℕ) → IsEnd new start end → IsEnd old start end
+  ended_already end (final, named) =
+      let same =
+        drops.ops end
+          λ p. false≢true (ap is_final (sym (ap (op_at new) p ∙ drops.is_gap)) ∙ final) in
+      let was : is_final (op_at old end) ≡ true = ap is_final (sym same) ∙ final in
+      (was, sym (drops.starts end (final_closes _ was).0) ∙ named)
+
+  ends_still : {start : ℕ} (end : ℕ) → IsEnd old start end → IsEnd new start end
+  ends_still end (final, named) =
+      let same =
+        drops.ops end
+          λ p. false≢true (ap is_final (sym (ap (op_at old) p ∙ drops.was_block)) ∙ final) in
+      (ap is_final same ∙ final, drops.starts end (final_closes _ final).0 ∙ named)
+
+  closes_other : (here : ℕ) → closes (op_at old here) ≡ true → ¬ (c_at old here ≡ gone)
+  closes_other here shuts same =
+      nesting.are_open.has_no_end here
+        (ends_block _ shuts
+            (sym drops.was_block ∙ ap (op_at old) (sym same) ∙ (nesting.starts here shuts).1),
+          same)
+
+  still_around : (start here : ℕ)
+      → ¬ (start ≡ gone)
+      → IsAround old (gone ∷ scopes) start here
+      → IsAround new scopes start here
+  still_around _ _ other (inl (inl same)) = absurd (other same)
+  still_around _ _ _ (inl (inr p)) = inl p
+  still_around _ _ _ (inr (end, is, later)) = inr (end, ends_still end is, later)
+
+  was_around :
+      (start here : ℕ) → IsAround new scopes start here → IsAround old (gone ∷ scopes) start here
+  was_around _ _ (inl p) = inl (inr p)
+  was_around _ _ (inr (end, is, later)) = inr (end, ended_already end is, later)
+
+  other_nests : (here : ℕ) → ¬ (here ≡ gone) → NestsAt new scopes here
+  other_nests here other =
+      let op = drops.ops here other in
+      record {
+        starts = λ p.
+            let shuts = ap closes (sym op) ∙ p in
+            let c = drops.starts here shuts in
+            let (less, kind) = nesting.starts here shuts in
+            (omega only (less, c),
+              ap (op_at new) c
+                ∙ drops.ops _ (closes_other here shuts)
+                ∙ kind
+                ∙ ap start_for (sym op));
+        inside = λ start p (less, around).
+            let shuts = ap closes (sym op) ∙ p in
+            let c = drops.starts here shuts in
+            elim (nesting.inside here start shuts (less, was_around start here around)) [
+              | inl q ↦ inl (omega only (q, c))
+              | inr (q, r) ↦ inr (q ∙ sym c, op ∙ r)
+            ];
+        ends = λ p. still_around here here other (nesting.ends here (ap opens (sym op) ∙ p));
+        cases = λ p.
+            let shuts : closes (op_at old here) ≡ true = ap closes (sym op ∙ p) in
+            subst (λ start. IsAround new scopes start here) (sym (drops.starts here shuts))
+              (still_around _ here (closes_other here shuts) (nesting.cases here (sym op ∙ p)));
+        exits = λ p.
+            let (less, aimed, around) = nesting.exits here (sym op ∙ p) in
+            elim (drops.targets here (sym op ∙ p)) [
+              | inl (c, stays) ↦ (omega only (less, c),
+                  ap is_target (ap (op_at new) c ∙ drops.ops _ stays) ∙ aimed,
+                  subst (λ start. IsAround new scopes start here) (sym c)
+                    (still_around _ here stays around))
+              | inr (went, within, is_one) ↦
+                  let outer = is_outer _ within in
+                  (omega only (less, went, outer),
+                    ap is_target (drops.ops _ λ q. omega only (q, outer)) ∙ is_one, inl within)
+            ];
+      }
+
+  nests_without : IsNesting new scopes
+  nests_without =
+      nesting_by
+        (open_below new scopes gone _
+          (λ start p. omega only (is_outer start p, nesting.are_open.below, drops.long))
+          (stay_open old new scopes gone
+            (λ start p. (drops.ops start λ q. omega only (q, is_outer start p), ended_already))
+            nesting.are_open.outer))
+        λ here.
+          by_test (eqb here gone)
+            (λ p.
+              let same : here ≡ gone = grind_qf only p in
+              gap_nests new scopes here (ap (op_at new) same ∙ drops.is_gap))
+            λ p. other_nests here λ q. grind_qf only (p, q)
+
+pub drops_block : (out : Listing) (scopes : List ℕ) (block : ℕ) (gap : Instruction)
+    → (op_at out block ≡ Op.block) × ¬ (IsTargeted out block) × (gap.op ≡ Op.nothing)
+    → IsNesting out (block ∷ scopes)
+    → IsNesting (set out block gap) scopes
+drops_block out scopes block gap (was_block, unused, is_gap) nesting =
+    nests_without
+      (record {
+        long = length-set out block gap;
+        was_block = was_block;
+        is_gap =
+            ap (λ (it : Instruction). it.op) (row_set_same out gap block nesting.are_open.below)
+            ∙ is_gap;
+        ops = λ here other. (same here other).0;
+        starts = λ here shuts.
+            (same here λ p. false≢true (ap closes (sym (ap (op_at out) p ∙ was_block)) ∙ shuts)).1;
+        targets = λ here is. inl ((same here λ p. cc only (is, ap (op_at out) p ∙ was_block)).1,
+            λ p. unused (here, is, p));
+      })
+      nesting
+  where
+    same : (here : ℕ) → ¬ (here ≡ block) → IsSameAt out (set out block gap) here
+    same here other = same_row out _ here (row_set_other out gap block here other)
+
+lasts_or_ends_block : (op : Op) → closes op ≡ true → (op ≡ Op.end_block) ⊎ (is_lasting op ≡ true)
+lasts_or_ends_block Op.end_block _ = inl refl
+lasts_or_ends_block Op.block never = absurd (false≢true never)
+lasts_or_ends_block Op.exit never = absurd (false≢true never)
+lasts_or_ends_block _ _ = inr refl
+
+same_c : {old new : Instruction} → IsRow old new → new.c ≡ old.c
+same_c (inl same) = ap (λ (it : Instruction). it.c) same
+same_c (inr (_, same)) = ap (λ (it : Instruction). it.c) same
+
+pub retargets_block : (old new : Listing) (scopes : List ℕ) (gone target : ℕ)
+    → (op_at old gone ≡ Op.block) × IsIn target scopes × (is_target (op_at old target) ≡ true)
+    → Retargets old new gone target []
+    → IsNesting old (gone ∷ scopes)
+    → IsNesting new scopes
+retargets_block old new scopes gone target (was_block, within, aimed) retargets =
+    nests_without (record {
+      long = retargets.same_length;
+      was_block = was_block;
+      is_gap = ap (λ (it : Instruction). it.op) retargets.dropped;
+      ops = λ here other. (retargets.like here other λ never. never).op;
+      starts = λ here shuts. elim (lasts_or_ends_block _ shuts) [
+        | inl is ↦
+            ((retargets.like here (λ p. cc only (is, ap (op_at old) p ∙ was_block))
+                λ never. never).start
+              is).0
+        | inr lasts ↦
+            let inside = op_is_inside old here λ p. false≢true (ap closes (sym p) ∙ shuts) in
+            let (later, found, is_row) = retargets.rows here _ (row_found old here inside) lasts in
+            ap (λ (it : Instruction). it.c) (row_is new here later found) ∙ same_c is_row
+      ];
+      targets = λ here is.
+          let renamed =
+            (retargets.like here (λ p. cc only (is, ap (op_at old) p ∙ was_block))
+                λ never. never).target
+              is in
+          by_test (eqb (c_at old here) gone)
+            (λ p.
+              let c : c_at new here ≡ target =
+                renamed ∙ ap (λ test. cond test target (c_at old here)) p in
+              inr (grind_qf only p, rw c within, rw c aimed))
+            λ p. inl (renamed ∙ ap (λ test. cond test target (c_at old here)) p,
+              λ q. grind_qf only (p, q));
+    })
+
+-- ## What sweeping needs besides
+
+mod _ (all : Store) (it : Instruction) where
+  reads_first : reads_a it.op ≡ true → IsIn it.a (operands_in all it)
+  reads_first = by_op it.op
+    where
+      is_first :
+          (test : Bool) (rest : List ℕ) → test ≡ true → IsIn it.a (cond test [ it.a ] [] ++ rest)
+      is_first true _ _ = inl refl
+      is_first false _ never = absurd (false≢true never)
+
+      by_op : (op : Op) → reads_a op ≡ true → IsIn it.a (operands_in all (record it { op = op }))
+      by_op Op.construct never = absurd (false≢true never)
+      by_op Op.call never = absurd (false≢true never)
+      by_op Op.other never = absurd (false≢true never)
+      by_op op reads = is_first (reads_a op) (cond (reads_b op) [ it.b ] []) reads
+
+  reads_listed : (index : ℕ)
+      → has_list it.op ≡ true
+      → it.a ≤ index
+      → index < it.a + it.b
+      → IsIn (get_or all.lists index 0) (operands_in all it)
+  reads_listed index listed low high = by_op it.op listed
+    where
+      by_op : (op : Op)
+          → has_list op ≡ true
+          → IsIn (get_or all.lists index 0) (operands_in all (record it { op = op }))
+      by_op Op.construct _ = in_slice all.lists it.a it.b index low high
+      by_op Op.call _ = in_slice all.lists it.a it.b index low high
+      by_op Op.other _ = in_slice all.lists it.a it.b index low high
+      by_op _ never = absurd (false≢true never)
+
+gets_or_sets : (op : Op) → names_variable op ≡ true → (op ≡ Op.get) ⊎ (op ≡ Op.set)
+gets_or_sets Op.get _ = inl refl
+gets_or_sets Op.set _ = inr refl
+gets_or_sets _ never = absurd (false≢true never)
+
+pub intact_is_orderly : (state : State) (floor : ℕ)
+    → IsIntact state
+    → AreListed state.store floor state.out
+    → (length state.out ≤ 2 ^ 31) × (length state.store.lists < 2 ^ 32)
+    → IsOrderly state.store state.out floor × NamesBelow state.out (length state.variables)
+intact_is_orderly state floor intact listed small =
+    (record {
+      first = λ here p. earlier here _ (reads_first state.store (row state.out here) p);
+      second = λ here p. earlier here _ (reads_second state.store (row state.out here) p);
+      listed = λ here index p low high.
+          earlier here _ (reads_listed state.store (row state.out here) index p low high);
+      lists = listed;
+      is_small = small.0;
+      is_short = small.1;
+    },
+      λ here p. (intact.rows here).variable (gets_or_sets _ p))
+  where
+    is_row : (here value : ℕ)
+        → ExistsBefore state here value
+        → IsEarlier state.store state.out here value
+    is_row _ _ (inl found) _ = found
+    is_row _ _ (inr (large, _)) little = absurd (omega only (large, little))
+
+    earlier : (here value : ℕ)
+        → IsIn value (operands_in state.store (row state.out here))
+        → IsEarlier state.store state.out here value
+    earlier here value p = is_row here value ((intact.rows here).operands value p)

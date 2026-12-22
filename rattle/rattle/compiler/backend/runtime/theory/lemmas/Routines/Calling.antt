@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a routine starts, reads its arguments and gives its result.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment
+from Rattle.assembler.specs.Follows use Chip, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, is_negative
+from Rattle.assembler.types use Rax, Rsp, instruction-Register as Register
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Built use IsBuilt
+from Rattle.runtime_theory.specs.Lemmas.Asking use IsWaiting, asks, gets, on_result
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Requests use CallsLinux, Goal, HasFrame, Returning, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use Performs, Runs
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.runtime_theory.specs.Lemmas.Words use
+    read_pointer, read_u32, read_u64, sign_of, write_bool, write_pointer, write_unit
+from Rattle.runtime_theory.specs.Linux use Means
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use
+    HasReturned, Holds, Passing, Signature, in_word, word_bytes
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleDenotation.Intrinsics use null
+from RattleFunction.Processor use Cpu, Encoding, Routine
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Callee, Pointer, Provenance, Value, bool, int, ptr, unit
+from RattleMemory.Memory use pointer_into
+from RattleTables.View use View
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Kernel use Service
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    IsCalled, IsPublicIn, Knowledge, OnResult, Requests, RunsWithin, encoding_in, provenance_of,
+    stack_below
+from std.Bool use Bool, cond, false
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+mod Calling {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (built : IsBuilt chip interface linked build) (region : Region) (known : Knowledge build)
+    (start : Cpu chip.Registers) (is_region : IsRegion build region) where
+
+abbrev pub first : Core
+first = core_of chip start
+
+abbrev pub scratch : ℕ → Bool
+scratch = stack_below build region (first.register Rsp + 8 + 8 * 0)
+
+abbrev pub IsCalledAs : Routine → List Value → Type 0
+IsCalledAs routine arguments =
+    IsCalled build (setting_of build region) known routine arguments start
+
+abbrev IsResult : Value → (word : ℕ) → Type 0
+IsResult value word =
+    (after : Knowledge build)
+    → IsPublicIn build after (provenance_of value)
+    → Holds build.source.program.declarations (encoding_in build after) value (word_bytes word)
+
+abbrev pub Described : Knowledge build → Provenance → Type 0
+Described it =
+    ((abi_for chip interface).cache build.source.program build.host.image).Describes it.tables
+
+pub has_frame :
+    {signature : Signature} {Stands : Encoding} {is_own : ℕ → Bool} {view : View} {callee : Callee}
+    {arguments : List Value} {result : Concrete}
+    → Convention.IsStart
+        (setting_of build region)
+        signature first Stands is_own view callee arguments result
+    → signature.result ≡ in_word
+    → HasFrame scratch first
+has_frame passed in_register =
+    let is_inside = (rw in_register at passed.has_result_place).is_above.1 in
+    let bounds : (region.stack.start + 16 ≤ first.register Rsp)
+        × (first.register Rsp + 8 ≤ end_of region.stack) =
+      omega only (is_inside, passed.has_limit, passed.is_above_limit) in
+    record {
+      is_low = omega only (bounds, is_region.has_stack);
+      is_scratch = λ _ above below. grind_qf only (above, below, bounds);
+      can_return = passed.can_return;
+    }
+
+-- The routine's code runs from where the processor is.
+pub starts :
+    {area : ℕ → Bool} {symbol : Symbol} {Code : Fragment} {Then : Goal}
+    (has : HasFragment linked (linked.address symbol) Code)
+    → some (linked.address symbol) ≡ some (chip.program_counter start.registers)
+    → Performs (task_of (site_of build.host.image built.has_code has) area Then) Code first
+    → Runs build.host.image area area Then (chip.program_counter start.registers) first
+starts {symbol} has is_at runs =
+    let same : linked.address symbol ≡ chip.program_counter start.registers = cc only is_at in
+    rw same at (runs.from has.meets)
+
+pub begins_with :
+    {area : ℕ → Bool} {words : List ℕ} {Next : ℕ → Goal} {service : Service}
+    (Done : Stubs.Condition build)
+    → CallsLinux build.host.image area words Next (chip.program_counter start.registers) first
+    → Means words service
+    → ((cpu : Cpu chip.Registers) → IsWaiting chip build.host.image area Next cpu → Done cpu)
+    → Requests build area service Done start
+begins_with Done runs means afterwards =
+    asks built Done runs means afterwards start.registers (shows_itself built.follows start)
+
+abbrev HasGiven : (parameters : List Passing) → Value → Stubs.Condition build
+HasGiven parameters value last =
+    (after : Knowledge build)
+    → IsPublicIn build after (provenance_of value)
+    → HasReturned (setting_of build region) (record { parameters = parameters; result = in_word })
+        first (encoding_in build after) value (chip.program_counter last.registers)
+        (core_of chip last)
+
+pub gives :
+    {area : ℕ → Bool} {Result : ℕ → Type 0} {pc : ℕ} {s : Core} (parameters : List Passing)
+    (value : Value)
+    → Returning build.host.image area first Result pc s
+    → ((word : ℕ) → Result word → IsResult value word)
+    → At chip (RunsWithin build area (λ _. false) (HasGiven parameters value)) pc s
+gives parameters value runs is_result =
+    gets built (HasGiven parameters value) runs λ _ last back _ shows after knows. record {
+      has_result = rw shows.register (is_result (last.register Rax) back.has_result after knows);
+      is_back = rw (shows.register, shows.is_at) back.is_back;
+      keeps_registers = rw shows.register back.keeps_registers;
+    }
+
+pub gives_unit : {Result : ℕ → ℕ → Type 0} {cpu : Cpu chip.Registers} (parameters : List Passing)
+    → IsWaiting chip build.host.image scratch
+        (λ result. Returning build.host.image scratch first (Result result))
+        cpu
+    → (result : ℤ)
+    → OnResult build scratch result
+        (RunsWithin build scratch (λ _. false) (HasGiven parameters unit))
+        cpu
+gives_unit parameters waiting result = on_result built result _ waiting λ _ _ _ _ _ runs.
+    gives parameters unit runs
+      λ _ _ after _. write_unit (Described after) after.memory _ built.is_for_x86 _
+
+pub gives_bool : {pc : ℕ} {s : Core} (parameters : List Passing) (b : Bool)
+    → Returning build.host.image scratch first (λ it. it ≡ cond b 1 0) pc s
+    → At chip (RunsWithin build scratch (λ _. false) (HasGiven parameters (bool b))) pc s
+gives_bool parameters b runs =
+    gives parameters (bool b) runs
+      λ word same after _. write_bool (Described after) after.memory _ built.is_for_x86 b word same
+
+pub gives_pointer : {pc : ℕ} {s : Core} (parameters : List Passing) (p : Pointer)
+    → p.address < 2 ^ 64
+    → Returning build.host.image scratch first (λ it. it ≡ p.address) pc s
+    → At chip (RunsWithin build scratch (λ _. false) (HasGiven parameters (ptr p))) pc s
+gives_pointer parameters p fits runs = gives parameters (ptr p) runs λ word same after knows.
+    write_pointer (Described after) after.memory _ built.is_for_x86 p word (omega only (same, fits))
+      knows same
+
+abbrev IsPassed : Register → Value → Type 0
+IsPassed r value =
+    Holds build.source.program.declarations (encoding_in build known) value
+      (word_bytes (first.register r))
+
+pub has_u32 : {n : ℕ} (r : Register) → IsPassed r (int u32 (pos n)) → first.register r % 2 ^ 32 ≡ n
+has_u32 {n} r = read_u32 (Described known) known.memory _ built.is_for_x86 n (first.register r)
+
+pub has_u64 : {n : ℕ} (r : Register) → IsPassed r (int u64 (pos n)) → first.register r ≡ n
+has_u64 {n} r has = omega only (built.follows.are_words start.registers r,
+    read_u64 (Described known) known.memory _ built.is_for_x86 n (first.register r) has)
+
+pub has_pointer : {p : Pointer} (r : Register)
+    → IsPassed r (ptr p)
+    → (first.register r ≡ p.address) × IsPublicIn build known p.provenance
+has_pointer {p} r =
+    read_pointer (Described known) known.memory _ built.is_for_x86 p (first.register r)
+      (built.follows.are_words start.registers r)
+
+pub gives_pages : {cpu : Cpu chip.Registers} (parameters : List Passing)
+    → IsWaiting chip build.host.image scratch
+        (λ result.
+          Returning build.host.image scratch first λ it. it ≡ cond (is_negative result) 0 result)
+        cpu
+    → let Gives = λ (result : ℤ) (pointer : Pointer).
+      OnResult build scratch result
+        (RunsWithin build scratch (λ _. false) (HasGiven parameters (ptr pointer)))
+        cpu in
+      ((error : ℕ) → Gives (negsuc error) null)
+      × ((address : ℕ) (block : BlockId)
+          → 4096 ≤ address
+          → address < 2 ^ 47
+          → Gives (pos address) (pointer_into block address))
+gives_pages parameters waiting =
+    (λ error. on_result built (negsuc error) _ waiting λ word _ _ is_word is_error rest.
+        gives parameters (ptr null) rest λ it same after knows.
+          let is_null : it ≡ 0 =
+            grind_qf only (same, sign_of word is_word (negsuc error) is_error) in
+          write_pointer (Described after) after.memory _ built.is_for_x86 null it omega knows
+            is_null,
+      λ address block _ _.
+        on_result built (pos address) _ waiting λ word _ _ is_word is_address rest.
+          gives parameters (ptr (pointer_into block address)) rest λ it same after knows.
+            let is_it : (it ≡ address) × (it < 2 ^ 64) =
+              grind_qf only (same, sign_of word is_word (pos address) is_address) in
+            write_pointer (Described after) after.memory _ built.is_for_x86
+              (pointer_into block address) it is_it.1 knows is_it.0)

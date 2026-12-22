@@ -1,0 +1,632 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A condition or a switch is read arm by arm.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body, arms_with, body_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.specializer.specs.Internal.Building use
+    AddsNoLeaf, AddsOwn, Does, Forgets, HasBits, IsNextArm, held_after, held_of, held_values,
+    row_of, state_of
+from Rattle.specializer.specs.Internal.Decoding use
+    AddsArms, Advanced, Claim, IsFairValue, IsRead, StartsWith, Stay, Step, covering
+from Rattle.specializer.specs.Internal.Nested.Reading use Reads, ReadsAll
+from Rattle.specializer.specs.Internal.Scoping use HoldsJoined
+from Rattle.specializer.specs.Internal.Tables use instruction_of, tables_of
+from Rattle.specializer.specs.Lemmas.Building use seen_before
+from Rattle.specializer.specs.Lemmas.Decoding.Leaving use by_parts, visit_of
+from Rattle.specializer.specs.Lemmas.Decoding.Nesting use can_direct, cut, seen_in
+from Rattle.specializer.specs.Lemmas.Decoding.Operands use may_read
+from Rattle.specializer.specs.Lemmas.Decoding.Pushing use pushed, stocked_up
+from Rattle.specializer.specs.Lemmas.Decoding.Steps use
+    AreThere, advanced_then, knowing, known_after, notes_nothing, served_before, small_targets,
+    step_then, step_to, still_fair, still_there
+from Rattle.specializer.specs.Lemmas.Prefixes use is_itself
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.types use
+    builder-Arms as Arms, code-Instruction as Instruction, code-Op as Kind
+from Rattle.specializer_rules.specs.Building use
+    Foresees, GoesOn, Held, IsWorld, Scene, State, no_index
+from Rattle.specializer_rules.specs.Decoded use
+    AreRead, Finds, IsAt, IsCut, IsFork, Point, ReadsOperand, Runs, arm_count, cut_here, cut_later,
+    nth_arm
+from Rattle.specializer_rules.specs.Decoding use
+    Accepts, Assigned, AssignsInArms, Behind, HasAll, reads_of
+from Rattle.specializer_rules.specs.Following use Side
+from Rattle.specializer_rules.specs.Lemmas.Building.Ending use still_known
+from Rattle.specializer_rules.specs.Lemmas.Building.Lasting use
+    foreseen, foresees_lasting, rows_then
+from Rattle.specializer_rules.specs.Lemmas.Building.Listing use row_is
+from Rattle.specializer_rules.specs.Lemmas.Building.Switching use switch_opens
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Branching use
+    assigns_in_arm, can_fork, fork_assigns, fork_of, has_key, keyed, known_arm, read_arm
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Doomed use ReadsFirst
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Points use at_next, one_then, then_stays
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Statements use has_read, reading, starting
+use Rattle.specializer_rules.specs.Lemmas.Scoping
+from Rattle.specializer_rules.specs.Lemmas.Visiting.Switches use constant_key
+from Rattle.specializer_rules.specs.Moves use
+    ArmOpened, Fork, IsSwitching, SwitchClosed, in_arm, joined, marker, unknown
+from Rattle.specializer_rules.specs.Scoping use IfRow, IsFree, IsScoping
+from RattleDenotation.Context use as_bool
+from RattleDenotation.Denotation use Flow
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Declarations
+from RattleLists.Elements use at_end, is_below, mapped_at, or_is, still_at
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+use RattleSpecializer.Code as Theory
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use length, length-map
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, map-append, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none as None, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev HoldsOnly : (V : ℕ → Type 0) → Option Held → Type 0
+HoldsOnly V after = (it : Held) → after ≡ some it → IfRow V it.value
+
+joins_only : (V : ℕ → Type 0) (after : Option Held) (state : State)
+    → HoldsOnly V after
+    → IfRow V state.held.value
+    → HoldsOnly V (joined after state)
+joins_only V after state earlier own = by_reach state.is_reachable after earlier
+  where
+    either : (test : Bool) → IfRow V (cond test state.held unknown).value
+    either true = own
+    either false = λ never. absurd (omega only never)
+
+    by_reach : (alive : Bool) (before : Option Held)
+        → HoldsOnly V before
+        → HoldsOnly V (joined before (record state { is_reachable = alive }))
+    by_reach false _ it = it
+    by_reach true none _ =
+        λ it is. subst (λ (x : Held). IfRow V x.value) (some-injective _ it is) own
+    by_reach true (some other) _ = λ it is.
+        subst (λ (x : Held). IfRow V x.value) (some-injective _ it is)
+          (either (
+            eqb other.storage state.held.storage
+            && eqb other.value state.held.value
+            && eqb other.variant state.held.variant))
+
+mod _ (s : Mir.Statement) (test : Mir.Operand) (value first : ℕ) (arms : Mir.Arms)
+    (targets : List ℕ) where
+  -- The test has been read, and takes one of the arms.
+  pub record AtFork (scene : Scene) (source : Side) (watched : Assigned) (start : State)
+      : Type 1 where
+    pub is_world : IsWorld scene.world
+    pub around : List Assigned
+    pub rest : scene.Index → Flow → Code Flow
+    pub accepts : Accepts scene (visit_of source watched around rest) (reverse targets)
+    pub point : Point scene.Index
+    pub fork : IsFork scene.world.frame.store s test first arms
+    pub before : Assigned
+    pub after : Assigned
+    pub runs : Runs scene source rest s point
+    pub listed : IsIn (value, test) point.facts
+    pub has : (m : Locals) → point.P m → HasAll before m
+    pub assigns : AssignsInArms watched around before arms after
+    pub here : IsAt scene source start (
+        keyed scene is_world
+          (visit_of source watched around rest)
+          (reverse targets)
+          accepts point s test value first arms fork)
+
+  abbrev fork_at : {scene : Scene} {source : Side} {watched : Assigned} {start : State}
+      → AtFork scene source watched start
+      → (closed : State) → Fork scene
+  fork_at {scene} {source} {watched} {start} it =
+      fork_of scene it.is_world (visit_of source watched it.around it.rest) (reverse targets)
+        it.accepts it.point s test value first arms it.fork it.before it.after it.runs it.listed
+        it.has start
+
+  abbrev pub InArms : (done : ℕ) → Arms → Claim
+  InArms done switch scene source watched start now =
+      (it : AtFork scene source watched start) (closed : State)
+      → closed.floor ≡ start.floor
+      → Foresees (in_arm scene (fork_at it closed) 0 0) now
+      → IsSwitching scene (fork_at it closed) done (joined (held_after switch.after) now) now
+
+  abbrev pub Joins : Claim
+  Joins scene source watched start now =
+      (it : AtFork scene source watched start)
+      → GoesOn scene start now it.point.ready
+          (Behind scene (visit_of source watched it.around it.rest) it.after)
+
+pub record IsOf (start now : Builder) (d : Decoder) (done : ℕ) (switch : Arms) : Type 0 where
+  pub position : switch.position ≡ length start.out
+  pub mark : switch.mark ≡ length start.trail
+  pub before : switch.before ≡ start.stored
+  pub count : switch.count ≡ done
+  pub there : AreThere now d (held_values switch)
+  pub free : HoldsOnly (IsFree (state_of now).out) (held_after switch.after)
+
+-- A row ends an arm, and what was learned in it is forgotten.
+mod _ {declarations : Declarations} {site : ℕ} {start b : Builder} {d x : Decoder}
+    (so_far : Advanced declarations site start b d x) {done : ℕ} {switch : Arms}
+    (is_of : IsOf start b x done switch) (new : Builder) (it : Instruction) (results : List ℕ)
+    {P : Scene → State → State → Type 1} (does : Does b new P)
+    (adds : AddsOwn b new (held_values switch) results) (no_leaf : AddsNoLeaf b new)
+    (forgets : Forgets b new switch.mark) (out : new.out ≡ b.out ++ [ it ])
+    (kind : (it.op ≡ Kind.Case) ⊎ (it.op ≡ Kind.EndSwitch)) where
+  rows : (state_of new).out ≡ (state_of b).out ++ [ instruction_of it ]
+  rows = ap (map instruction_of) out ∙ map-append instruction_of b.out [ it ]
+
+  no_end : ¬ ((instruction_of it).op ≡ Theory.end_block)
+  no_end never = elim kind [ inl is ↦ cc only (rw is at never) | inr is ↦ cc only (rw is at never) ]
+
+  frees : Stay IsFree b new
+  frees = Scoping.free_with_row (state_of b) (state_of new) _ rows no_end
+
+  arm_is_over :
+      IfRow (IsFree (state_of b).out) new.stored.value
+      → Advanced declarations site start new d x × AreThere new x results
+  arm_is_over held =
+      let (sound, advances, _, _) = does.at declarations so_far.orderly.sound tt in
+      let since : Forgets b new (length start.trail) = rw is_of.mark at forgets in
+      let (known, there) =
+        known_after none (held_values switch) results so_far.orderly advances (adds, no_leaf, tt)
+          (λ own never. absurd (none-ne-some own never)) is_of.there in
+      let scoping : IsScoping (state_of new) =
+        Scoping.pushed (state_of b) (state_of new) _ rows no_end adds.tables.0
+          (Scoping.reads_nothing _ (tables_of b.store) (instruction_of it)
+              (elim kind [ inl is ↦ rw is refl | inr is ↦ rw is refl ]),
+            λ never. absurd (elim kind [
+              | inl is ↦ false≢true (rw is at never)
+              | inr is ↦ false≢true (rw is at never)
+            ]))
+          (record {
+            variables = λ number entry found small.
+                let (was, _, _) =
+                  still_known (state_of b) (state_of new) (length start.trail)
+                    (since.variables, since.trail) number entry found
+                    λ never. omega only (never, small) in
+                so_far.orderly.scoping.recalls.variables number entry was small;
+            held = held;
+          })
+          so_far.orderly.scoping in
+      (cut new (2 ^ 32) so_far (sound, advances) (small_targets so_far.orderly) known (inr since)
+          (scoping, λ position free. frees position (so_far.frees position free)),
+        there)
+
+mod _ (s : Mir.Statement) (test : Mir.Operand) (value first : ℕ) (arms : Mir.Arms) (start : Builder)
+    (d : Decoder) where
+  abbrev pub Forking : (done : ℕ) → Arms → Builder → Decoder → Type 1
+  Forking done switch now later =
+      Step (IsFairValue start d value) (IsOf start now later done switch) start now d later
+        (InArms s test value first arms d.targets done switch)
+
+  abbrev switch_row : (count : ℕ) → Instruction
+  switch_row count = row_of Kind.Switch 65 0 value count first
+
+  pub opens_fork : (count : ℕ)
+      → count ≡ arm_count arms
+      → Forking 0
+          (record {
+            position = length start.out;
+            count = 0;
+            mark = length start.trail;
+            before = start.stored;
+            after = None;
+          })
+          (record start { out = start.out ++ [ switch_row count ]; is_reachable = false })
+          d
+  opens_fork count is_count = record {
+    at = λ declarations site orderly fair.
+        let (moved, _, pushes) =
+          (pushed start d (switch_row count) start.stored false (inl refl)).at declarations site
+            orderly
+            (can_direct start d (switch_row count) [ value ]
+              (inl refl, refl, λ never. absurd (false≢true never)) (refl, refl)
+              λ _. elim [ inl same ↦ rw same fair | inr never ↦ absurd never ]) in
+        (moved,
+          record {
+            position = refl;
+            mark = refl;
+            before = refl;
+            count = refl;
+            there = λ held listed. elim moved.orderly.uses [
+              | inl over ↦ inl over
+              | inr uses ↦
+                  let (is, is_stored) =
+                    by_test (eqb start.stored.storage no_index) held refl listed in
+                  inr (rw is (uses.held is_stored))
+            ];
+            free = λ it never. absurd (none-ne-some it never);
+          },
+          λ scope scene source watched sees serves it closed floor _.
+            let (expects, is, _) = pushes scope scene source watched sees serves in
+            let fork = fork_at s test value first arms d.targets it closed in
+            subst (IsSwitching scene fork 0 none) (sym (is ∙ rw is_count refl)) (
+              switch_opens scene it.is_world fork
+                (can_fork scene it.is_world _ _ it.accepts it.point s test value first arms it.fork
+                  it.before it.after it.runs it.listed it.has (state_of start) closed it.here floor)
+                (rw (← is_count) expects)));
+  }
+    where
+      by_test : (is_empty : Bool) (held : ℕ)
+          → eqb start.stored.storage no_index ≡ is_empty
+          → IsIn held (cond is_empty [] [ start.stored.value ] ++ [])
+          → (held ≡ start.stored.value) × ¬ (start.stored.storage ≡ no_index)
+      by_test true _ _ never = absurd never
+      by_test false _ differs (inl is) = (is, grind_qf only differs)
+      by_test false _ _ (inr never) = absurd never
+
+  mod _ {done : ℕ} {switch : Arms} {b : Builder} {x : Decoder}
+      (so_far : Forking done switch b x) where
+    pub reads_arm : (opened last : Builder) (more : Arms) (y : Decoder)
+        → (done < arm_count arms) × (arm_count arms < 2 ^ 32)
+        → Does b opened (λ scene old new.
+          ArmOpened scene old new switch.position switch.mark switch.count (held_of switch.before))
+        → AddsOwn b opened (held_values switch) (held_values more)
+          × AddsNoLeaf b opened
+          × Forgets b opened switch.mark
+          × Unit {1}
+        → (opened.out ≡ b.out ++ [ row_of Kind.Case 80 0 0 0 switch.position ])
+          × (opened.is_reachable ≡ true)
+          × IsNextArm switch b more
+          × (opened.stored.value ≡ switch.before.value)
+        → Step Unit Unit opened last x y (ReadsAll x.targets (nth_arm arms done))
+        → Forking (done + 1) more last y
+    reads_arm opened last more y (is_one, is_few) does (adds, no_leaf, forgets, _)
+          (out, alive, next, stored) inner =
+        record {
+          at = λ declarations site orderly fair.
+              let (earlier, is_of, switching) = so_far.at declarations site orderly fair in
+              let case = row_of Kind.Case 80 0 0 0 switch.position in
+              let (entered, there) =
+                arm_is_over earlier is_of opened case (held_values more) does adds no_leaf forgets
+                  out (inl refl)
+                  (rw (stored, is_of.before)
+                    λ small. earlier.frees _ (orderly.scoping.recalls.held small)) in
+              let written =
+                rows earlier is_of opened case (held_values more) does adds no_leaf forgets out
+                  (inl refl) in
+              let freed =
+                frees earlier is_of opened case (held_values more) does adds no_leaf forgets out
+                  (inl refl) in
+              let (_, advances, opens, _) = does.at declarations earlier.orderly.sound tt in
+              let (read, _, reads) = inner.at declarations site entered.orderly tt in
+              let whole = advanced_then entered read in
+              let size = length-map start.out instruction_of in
+              (whole,
+                record {
+                  position = next.same.0 ∙ is_of.position;
+                  mark = next.same.1 ∙ is_of.mark;
+                  before = next.same.2 ∙ is_of.before;
+                  count = omega only (next.count, is_of.count, is_one, is_few);
+                  there = λ held listed.
+                      still_there opened last read.advances.own read.notes held read.advances.lasts
+                        (there held listed);
+                  free = rw next.after λ it is small. read.frees _ (
+                      freed _ (
+                        joins_only _ _ (state_of b) is_of.free earlier.orderly.scoping.recalls.held
+                          it is small));
+                },
+                λ scope scene source watched sees serves it closed floor ahead.
+                  let marked = it.here.under_way.marked in
+                  let fork = fork_at s test value first arms d.targets it closed in
+                  let within = in_arm scene fork (length (state_of b).out) done in
+                  let at_opened =
+                    seen_before
+                      (omega only (marked, entered.trail), omega only (marked, whole.trail))
+                      read.advances sees in
+                  let at_between =
+                    seen_before
+                      (omega only (marked, earlier.trail), omega only (marked, entered.trail))
+                      advances at_opened in
+                  let served_opened =
+                    served_before entered.orderly (read.advances.own, read.advances.terms.graph)
+                      read.notes serves in
+                  let served_between =
+                    served_before earlier.orderly (advances.own, advances.terms.graph)
+                      (notes_nothing x) served_opened in
+                  let ahead_opened =
+                    foreseen (entered.trail, whole.trail) read.advances.lasts ahead in
+                  let ahead_between =
+                    foreseen (earlier.trail, entered.trail) advances.lasts ahead_opened in
+                  let before =
+                    switching scope scene source watched at_between served_between it closed floor
+                      ahead_between in
+                  let way =
+                    (rw is_of.count at (opens scope scene at_opened)) fork _ before
+                      (is_of.position ∙ sym size, is_of.mark, ap held_of is_of.before, is_one)
+                      (record {
+                        expects = ahead_opened.expects;
+                        untouched = ahead_opened.untouched;
+                      }) in
+                  let is_case : instruction_of case
+                      ≡ marker Theory.case (length (state_of start).out) =
+                    rw (is_of.position, size) refl in
+                  let (later, found, same) =
+                    read.advances.lasts.rows (length (state_of b).out) (instruction_of case)
+                      (rw written (at_end (state_of b).out _)) refl in
+                  let still_case : later ≡ instruction_of case = elim same [
+                    | inl p ↦ p
+                    | inr (never, _) ↦ absurd (cc only never)
+                  ] in
+                  let one_more : done + 1 ≡ suc done = omega only in
+                  rw (one_more, next.after)
+                    (read_arm scene it.is_world _ _ it.accepts it.point s test value first arms
+                      it.fork it.before it.after it.runs it.listed it.has (state_of start) closed
+                      done _ (state_of b) (state_of opened) (state_of last) before it.assigns
+                      (way, alive, tt) (written ∙ rw is_case refl,
+                        (rows_then _ _ _ advances.lasts.rows read.advances.lasts.rows,
+                          whole.advances.lasts),
+                        read.advances.floor ∙ advances.floor,
+                        row_is (state_of last).out _ later found ∙ still_case ∙ is_case)
+                      sees.foresees
+                      (subst
+                        (λ labels.
+                          ReadsAll labels (nth_arm arms done) within source watched
+                            (state_of opened) (state_of last))
+                        earlier.notes.same.1
+                        (reads scope within source watched
+                          (seen_in within last sees (refl, refl)
+                            (record { expects = ahead.expects; untouched = ahead.untouched }))
+                          serves))));
+        }
+
+    pub closes_fork : (new : Builder)
+        → done ≡ arm_count arms
+        → Does b new (λ scene old now.
+          SwitchClosed scene old now switch.position switch.mark
+            (joined (held_after switch.after) old))
+        → AddsOwn b new (held_values switch) []
+          × AddsNoLeaf b new
+          × Forgets b new switch.mark
+          × Unit {1}
+        → (new.out ≡ b.out ++ [ row_of Kind.EndSwitch 16 0 0 0 switch.position ])
+          × HoldsJoined b new switch
+        → Step
+            (IsFairValue start d value)
+            Unit start new d x
+            (Joins s test value first arms d.targets)
+    closes_fork new is_done does (adds, no_leaf, forgets, _) (out, stored) = record {
+      at = λ declarations site orderly fair.
+          let (earlier, is_of, switching) = so_far.at declarations site orderly fair in
+          let (whole, _) =
+            arm_is_over earlier is_of new _ [] does adds no_leaf forgets out (inr refl) (
+              held_is_free _ _ (held_of new.stored) stored
+                (joins_only _ _ (state_of b) is_of.free earlier.orderly.scoping.recalls.held)) in
+          let (_, advances, closes, _) = does.at declarations earlier.orderly.sound tt in
+          (whole, tt,
+            λ scope scene source watched sees serves it.
+              let marked = it.here.under_way.marked in
+              let fork = fork_at s test value first arms d.targets it (state_of new) in
+              let ahead =
+                foresees_lasting scene (in_arm scene fork 0 0) (state_of new) (refl, refl)
+                  sees.foresees.expects in
+              let before =
+                switching scope scene source watched
+                  (seen_before
+                    (omega only (marked, earlier.trail), omega only (marked, whole.trail)) advances
+                    sees)
+                  (served_before earlier.orderly (advances.own, advances.terms.graph)
+                    (notes_nothing x) serves)
+                  it (state_of new) whole.advances.floor
+                  (foreseen (earlier.trail, whole.trail) advances.lasts ahead) in
+              (closes scope scene sees fork (rw is_done at before)
+                (is_of.position ∙ sym (length-map start.out instruction_of), is_of.mark, refl)).0);
+    }
+      where
+        held_is_free : (V : ℕ → Type 0) (after : Option Held) (held : Held)
+            → held ≡ elim after [ some it ↦ it | none ↦ unknown ]
+            → HoldsOnly V after
+            → IfRow V held.value
+        held_is_free _ (some it) _ is only = rw is (only it refl)
+        held_is_free _ none _ is _ = rw is λ never. absurd (omega only never)
+
+-- The test is read, and whatever else the fork needs.
+abbrev pub Tests : Mir.Statement → Mir.Operand → (value first : ℕ) → Mir.Arms → Claim
+Tests s test value first arms scene source _ old new =
+    (scene.mark ≤ length old.trail → IsFork scene.world.frame.store s test first arms)
+    × ((point : Point scene.Index)
+        → IsAt scene source old point
+        → AreRead scene source point [ test ]
+        → Finds scene source old new point λ _ facts. IsIn (value, test) facts)
+
+abbrev pub IsTest : Mir.Statement → Mir.Operand → Type 0
+IsTest s test =
+    ((a : Mir.Body) × (b : Mir.Body) × (s ≡ Mir.cond test a b))
+    ⊎ ((written : Mir.Arms) × (s ≡ Mir.switch test written))
+
+pub reads_fork :
+    {old start new : Builder} {d x y : Decoder} (s : Mir.Statement) (test : Mir.Operand)
+    (value first : ℕ) (arms : Mir.Arms)
+    → IsTest s test
+    → Step Unit (IsFairValue start x value) old start d x (Tests s test value first arms)
+    → start.is_reachable ≡ old.is_reachable
+    → Step (IsFairValue start x value) Unit start new x y (Joins s test value first arms x.targets)
+    → Step Unit Unit old new d y (Reads d.targets s)
+reads_fork {d = d} {x} s test value first arms kind tests alive joins =
+    step_then _ (knowing (x.targets ≡ d.targets) tests λ _ _ (_, moved) _ _. moved.notes.same.1)
+      joins (λ _ _ _ _ fair. (fair, λ _ _. tt))
+      λ scene source watched setup earlier ends.
+        by_parts scene _ _ _ s source watched
+          λ around rest ready before after accepts assigns begins.
+            let world = setup.sees.is_world in
+            let own = accepts.is_source in
+            let ((is_fork, finds), targets) = earlier begins.0.marked in
+            let fork = is_fork begins.0.marked in
+            let (reads, early) = reads_test kind source in
+            let first_point = starting scene world source own ready before s rest in
+            let point = reading scene world source own first_point (reads_of s) in
+            let here =
+              has_read scene world source own first_point rest s
+                (record {
+                  under_way = begins.0;
+                  is_reachable = begins.1;
+                  at_hand = λ _ never. absurd never;
+                })
+                (λ _ _. refl) early in
+            let one = finds point here λ _ p. rw reads at p.1 in
+            let accepted : Accepts scene (visit_of source watched around rest) (reverse x.targets) =
+              rw targets accepts in
+            one_then scene world source own one.goes_on (
+              ends (record {
+                is_world = world;
+                around = around;
+                rest = rest;
+                accepts = accepted;
+                point = record point { ready = one.goes_on.more; facts = one.facts };
+                fork = fork;
+                before = before;
+                after = after;
+                runs = λ _ _. refl;
+                listed = one.found;
+                has = λ _ p. p.0;
+                assigns = fork_assigns fork assigns;
+                here =
+                    has_key scene world (visit_of source watched around rest) _ accepted _ s test
+                      value first arms fork (at_next scene world source own one (alive ∙ begins.1))
+                      (λ _ _. refl) λ _ p. rw reads at p.1;
+              }))
+  where
+    reads_test :
+        IsTest s test
+        → (source : Side) → (reads_of s ≡ [ test ]) × ((m : Locals) → ReadsFirst source.context m s)
+    reads_test (inl (_, _, is)) _ = rw is (refl, λ _. refl)
+    reads_test (inr (_, is)) _ = rw is (refl, λ _. refl)
+
+-- ## Conditions
+
+abbrev pub two_arms : (on_true on_false : Mir.Body) → Mir.Arms
+two_arms on_true on_false = Mir.arm [ 1 ] on_true (Mir.otherwise on_false)
+
+pub tests_condition :
+    {old new : Builder} {d later : Decoder} (test : Mir.Operand) (value : ℕ)
+    (on_true on_false : Mir.Body)
+    → Step Unit
+        (IsRead old new later value)
+        old new d later
+        (λ scene source _ first second. ReadsOperand scene source first second test value)
+    → Step Unit
+        (IsFairValue new later value)
+        old new d later
+        (Tests (Mir.cond test on_true on_false) test value 0 (two_arms on_true on_false))
+tests_condition test value on_true on_false read =
+    step_to read (λ _ _ _ _. tt) (λ _ _ _ _ it. it.1)
+      λ scene source _ setup _ reads.
+        let (has_arm, has_key) = setup.sees.is_world.cond_keys in
+        let keys = scene.world.frame.store.keys in
+        (λ _. record {
+          is = inl (refl, on_true, on_false, refl, refl);
+          keys = (_, has_arm, omega only (is_below keys 0 has_key),
+              rw (or_is keys 0 0 has_key) refl, (_, setup.sees.is_world.cond_last, refl));
+        },
+          λ point here is_read. reads point here (may_read scene source point test value is_read))
+
+-- The test is a constant.
+pub joins_at_once :
+    {start new : Builder} {x y : Decoder} (test : Mir.Operand) (value bits index : ℕ)
+    (on_true on_false : Mir.Body)
+    → HasBits start.store value bits
+    → (¬ (bits ≡ 0) × (index ≡ 0)) ⊎ ((bits ≡ 0) × (index ≡ 1))
+    → Step Unit Unit start new x y (ReadsAll x.targets (nth_arm (two_arms on_true on_false) index))
+    → Step
+        (IsFairValue start x value)
+        Unit start new x y
+        (Joins (Mir.cond test on_true on_false) test value 0 (two_arms on_true on_false) x.targets)
+joins_at_once {start} test value bits index on_true on_false (large, own, found, has_bits) which
+      inner =
+    record {
+      at = λ declarations site orderly _.
+          let (moved, _, reads) = inner.at declarations site orderly tt in
+          (moved, tt,
+            λ scope scene source watched sees serves it.
+              let marked = it.here.under_way.marked in
+              let all = scene.world.frame.store in
+              let at_start =
+                seen_before (marked, omega only (marked, moved.trail)) moved.advances sees in
+              let there =
+                at_start.foresees.expects.store.constants _ _
+                  (mapped_at _ start.store.constants (value - 2 ^ 31) found) in
+              let is_large : ltb value (2 ^ 31) ≡ false = grind_qf only large in
+              let (has_arm, has_key) = it.is_world.cond_keys in
+              reads scope scene source watched sees serves
+                (visit_of source watched it.around it.rest) it.point.ready it.before it.after
+                (refl, refl, it.accepts) (assigns_in_arm index it.assigns)
+                (known_arm scene it.is_world _ _ it.accepts it.point _ test value 0 _ it.fork
+                    it.before it.after it.runs it.listed it.has index it.here
+                    λ l x key has is_key.
+                      let same =
+                        constant_key scene.world l value
+                          (record { bits = own.bits; ty = own.ty; size_of = own.size_of }) x 0 key
+                          (rw is_large there) has is_key
+                        ∙ has_bits in
+                      let (holds, _, small) = bind_found (as_bool x) _ is_key in
+                      rw (has_arm, or_is all.keys 0 0 has_key) (grind_qf only (same, small, which)),
+                  it.here.is_reachable, tt));
+    }
+
+-- ## Switches
+
+pub tests_switch :
+    {old middle : Builder} {d later : Decoder} (test : Mir.Operand) (value : ℕ) (all : Store)
+    (written arms : Mir.Arms)
+    → IsCut written arms
+    → Step Unit
+        (IsRead old middle later value)
+        old middle d later
+        (λ scene source _ first second. ReadsOperand scene source first second test value)
+    → AddsArms middle.store all arms
+    → let new = record middle { store = all } in
+      Step Unit
+        (IsFairValue new later value)
+        old new d later
+        (Tests (Mir.switch test written) test value (length middle.store.arms) arms)
+tests_switch {middle = middle} {later = later} test value all written _ is_cut read adds =
+    let stocked =
+      stocked_up middle later all
+        (rw adds.is
+          (record {
+            instructions = is_itself _;
+            lists = is_itself _;
+            constants = is_itself _;
+            arms = record { more = map _ adds.arms; is = map-append _ middle.store.arms adds.arms };
+            keys = record { more = adds.keys; is = refl };
+            others = is_itself _;
+          },
+            refl))
+        λ _ it. rw adds.is (record {
+          has_unit = it.has_unit;
+          cond_keys =
+              (rw (map-append _ middle.store.arms adds.arms) (still_at _ _ 0 it.cond_keys.0),
+                still_at _ adds.keys 0 it.cond_keys.1);
+          cond_last = rw (map-append _ middle.store.arms adds.arms) (still_at _ _ 1 it.cond_last);
+          constants = it.constants;
+        }) in
+    step_then Unit
+      (knowing (0 < length middle.store.arms) read λ _ _ (_, moved) _ _.
+        rw (length-map middle.store.arms _) at
+          (is_below (tables_of middle.store).arms 0 moved.orderly.sound.stocked.cond_keys.0))
+      stocked (λ _ _ _ _ it. (tt, λ moved _. still_fair moved value it.1))
+      λ scene source _ setup earlier stays.
+        (λ marked. record {
+          is = inr ((earlier marked).1, written, refl, is_cut);
+          keys = adds.listed _ setup.sees.foresees.expects.store;
+        },
+          λ point here is_read.
+            let one =
+              (earlier here.under_way.marked).0 point here
+                (may_read scene source point test value is_read) in
+            then_stays scene setup.sees.is_world source setup.serves.is_source one stays
+              λ _ _. one.found)
+
+pub covers : (first : Arm) (rest : List Arm) (otherwise : Body)
+    → StartsWith (body_of otherwise) Mir.unreachable
+    → IsCut (arms_with body_of (first ∷ rest) otherwise) (covering first rest)
+covers first [] _ (_, is) =
+    subst
+      (λ last.
+        IsCut (Mir.arm first.keys (body_of first.body) (Mir.otherwise last))
+          (Mir.otherwise (body_of first.body)))
+      (sym is) cut_here
+covers _ (next ∷ rest) otherwise faults = cut_later (covers next rest otherwise faults)

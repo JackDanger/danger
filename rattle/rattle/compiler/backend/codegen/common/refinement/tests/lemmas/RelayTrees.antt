@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `relay`'s tree comes to, one operation at a time.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.o3_refinement_tests.specs.Lemmas.Trees use assigns, returns_value
+from Rattle.o3_refinement_tests.specs.Relay use relay
+from RattleDenotation.Context use Context, has_type, performs
+from RattleDenotation.Denotation use
+    Flow, after_iteration, and_then, finish_with, normally, or_fault, returned_value, returning,
+    run_action, run_body
+from RattleDenotation.Expressions use Locals, evaluate, update
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Invocation, Op, atomic, atomic_load, on_memory, on_world
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use bind, only_if
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, FunctionId, Ty, acquire_release, u64, ◌⨾◌
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Pointer, Value, bool, from_bits, int, ptr
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, step-bind, trigger-bind
+from RattleTrees.Tree use Tree, iterate, node, pure, step, trigger, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+abbrev pub word : ℕ → Value
+word n = int u64 (pos n)
+
+abbrev pub decode : Bytes → Option Value
+decode bytes = bind (read_number little_endian 8 bytes) λ bits. some (int u64 (from_bits u64 bits))
+
+abbrev pub types : List Ty
+types = [ Mir.raw_pointer, Mir.int u64, Mir.bool ]
+
+pub decodes : (bytes : Bytes) (n : ℕ)
+    → n < 2 ^ 64
+    → read_number little_endian 8 bytes ≡ some n
+    → decode bytes ≡ some (word n)
+decodes _ n is_word found =
+    let same : from_bits u64 n ≡ pos n = grind_qf only is_word in rw (found, same)
+
+mod _ (declarations : Declarations) (other : FunctionId) where
+  abbrev pub context : Context
+  context = record { declarations = declarations; environment = [] }
+
+  abbrev pub leave : Body
+  leave = Mir.return (Mir.copy 1) ⨾ Mir.skip
+
+  abbrev pub pass_on : Body
+  pass_on = Mir.call 1 (Mir.function other []) [ Mir.copy 1 ] ⨾ leave
+
+  abbrev pub read_it : Body
+  read_it = Mir.assign 1 (Mir.load (Mir.deref (Mir.copy 0) (Mir.int u64))) ⨾ pass_on
+
+  abbrev pub branch : Body
+  branch = Mir.cond (Mir.copy 2) read_it Mir.skip ⨾ Mir.skip
+
+  abbrev pub compare : Body
+  compare =
+      Mir.assign 2 (Mir.binary Mir.ne (Mir.int u64) (Mir.copy 1) (Mir.constant (Mir.int u64) 0))
+      ⨾ branch
+
+  abbrev pub once : Body
+  once =
+      Mir.assign 1 (Mir.intrinsic (Mir.atomic_load acquire_release (Mir.int u64)) [ Mir.copy 0 ])
+      ⨾ compare
+
+  abbrev pub finally : Flow → Computation
+  finally flow = or_fault (returned_value context (Mir.int u64) flow)
+
+  abbrev after_loop : Flow → Computation
+  after_loop flow = and_then (run_body context types Mir.skip) flow >>= finally
+
+  abbrev iteration : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  iteration locals = run_body context types once locals >>= λ flow. pure (after_iteration flow)
+
+  abbrev pub head : Locals → Computation
+  head locals = iterate iteration locals >>= after_loop
+
+  abbrev after_once : Flow → Computation
+  after_once flow = again iteration (after_iteration flow) >>= after_loop
+
+  abbrev after_branch : Flow → Computation
+  after_branch flow = and_then (run_body context types Mir.skip) flow >>= after_once
+
+  -- The value goes to local 1, and the body goes on.
+  abbrev pub storing : Locals → Body → (Flow → Computation) → Value → Computation
+  storing locals rest Then value =
+      finish_with context types locals 1 value >>= and_then (run_body context types rest) >>= Then
+
+  abbrev pub tests : Locals → Value → Computation
+  tests locals = storing locals compare after_once
+
+  abbrev pub acquired : Locals → Bytes → Computation
+  acquired locals bytes = or_fault (decode bytes) >>= storing locals compare after_once
+
+  abbrev pub loaded : Locals → Bytes → Computation
+  loaded locals bytes = or_fault (decode bytes) >>= storing locals pass_on after_branch
+
+  abbrev pub returned : Locals → Value → Computation
+  returned locals = storing locals leave after_branch
+
+  abbrev pub invocation : ℕ → Invocation
+  invocation n =
+      Invocation.call (record { id = other; generic_args = [] }) [ word n ] (scalar (Mir.int u64))
+
+  pub starts : (locals : Locals)
+      → (run_body context types (relay other).body locals >>= finally) ≡ head locals
+  starts locals = bind_assoc (iterate iteration locals) _ finally
+
+  regroup :
+      (first : Tree (Op ⊕ Call) Value) (locals : Locals) (rest : Body) (Then : Flow → Computation)
+      → (first
+          >>= finish_with context types locals 1
+          >>= and_then (run_body context types rest)
+          >>= Then)
+        ≡ (first >>= storing locals rest Then)
+  regroup first locals rest Then =
+      ap (λ it. it >>= Then)
+        (bind_assoc first (finish_with context types locals 1)
+          (and_then (run_body context types rest)))
+      ∙ bind_assoc first _ Then
+
+  performing : (o : Builtin) (result : BuiltinAnswer o → Option Value) (next : Value → Computation)
+      → (run_action (some (op (inl o) result)) >>= next)
+        ≡ node (op (inl o) λ answer. or_fault (result answer) >>= next)
+  performing o result next = node-bind (op (inl o) λ answer. or_fault (result answer)) next
+
+  is_word : (n : ℕ) → n < 2 ^ 64 → has_type context (word n) (Mir.int u64) ≡ true
+  is_word _ fits = grind_qf only fits
+
+  mod _ (is_x86 : declarations.target ≡ x86_64) (locals : Locals) (pointer : Pointer)
+      (has_pointer : locals 0 ≡ some (ptr pointer)) where
+    is_atomic :
+        evaluate context locals
+          (Mir.intrinsic (Mir.atomic_load acquire_release (Mir.int u64)) [ Mir.copy 0 ])
+        ≡ performs (on_world (atomic acquire_release atomic_load pointer 8)) decode
+    is_atomic = rw (has_pointer, is_x86)
+
+    pub acquires :
+        head locals
+        ≡ node
+            (op (inl (on_world (atomic acquire_release atomic_load pointer 8))) (acquired locals))
+    acquires =
+        let unrolled : head locals ≡ (run_body context types once locals >>= after_once) =
+          ap (λ it. it >>= after_loop) (iterate_unfold iteration locals)
+          ∙ bind_assoc (iteration locals) (again iteration) after_loop
+          ∙ bind_assoc (run_body context types once locals) _ _
+          ∙ ap (λ it. run_body context types once locals >>= it)
+              (fun_ext λ flow. pure-bind (after_iteration flow) _) in
+        unrolled
+        ∙ regroup _ locals compare after_once
+        ∙ ap (λ it. run_action it >>= storing locals compare after_once) is_atomic
+        ∙ performing (on_world (atomic acquire_release atomic_load pointer 8)) decode
+            (storing locals compare after_once)
+
+    mod _ (n : ℕ) (fits : n < 2 ^ 64) where
+      abbrev pub tested : Locals
+      tested = update (update locals 1 (word n)) 2 (bool (not (eqb n 0)))
+
+      is_load :
+          evaluate context tested (Mir.load (Mir.deref (Mir.copy 0) (Mir.int u64)))
+          ≡ performs (on_memory (load pointer 8 8)) decode
+      is_load = rw (has_pointer, is_x86)
+
+      compares :
+          storing locals compare after_once (word n)
+          ≡ (run_body context types branch tested >>= after_once)
+      compares =
+          let first = update locals 1 (word n) in
+          let flag = bool (not (eqb n 0)) in
+          let same : eqb (n + 0) (0 + 0) ≡ eqb n 0 = grind_qf in
+          assigns context types locals after_once compare 1 _ (word n) refl (is_word n fits)
+          ∙ (rw (is_word n fits, same)
+              (ap (λ it. it >>= and_then (run_body context types branch) >>= after_once)
+                (pure-bind flag (finish_with context types first 2))))
+          ∙ assigns context types first after_once branch 2 _ flag refl refl
+
+      branches : (run_body context types branch tested >>= after_once) ≡ (
+          cond (not (eqb n 0)) (run_body context types read_it tested) (pure (normally tested))
+          >>= after_branch)
+      branches =
+          bind_assoc _ (and_then (run_body context types Mir.skip)) after_once
+          ∙ ap (λ it. it >>= after_branch) (pure-bind (not (eqb n 0)) _)
+
+      pub goes_round :
+          eqb n 0 ≡ true → storing locals compare after_once (word n) ≡ step (head tested)
+      goes_round is_zero =
+          compares
+          ∙ branches
+          ∙ ap
+              (λ b.
+                cond (not b) (run_body context types read_it tested) (pure (normally tested))
+                >>= after_branch)
+              is_zero
+          ∙ pure-bind (normally tested) after_branch
+          ∙ pure-bind (normally tested) after_once
+          ∙ step-bind (iterate iteration tested) after_loop
+
+      pub loads :
+          eqb n 0 ≡ false
+          → storing locals compare after_once (word n)
+            ≡ node (op (inl (on_memory (load pointer 8 8))) (loaded tested))
+      loads is_other =
+          compares
+          ∙ branches
+          ∙ ap
+              (λ b.
+                cond (not b) (run_body context types read_it tested) (pure (normally tested))
+                >>= after_branch)
+              is_other
+          ∙ regroup _ tested pass_on after_branch
+          ∙ ap (λ it. run_action it >>= storing tested pass_on after_branch) is_load
+          ∙ performing (on_memory (load pointer 8 8)) decode (storing tested pass_on after_branch)
+
+  pub calls : (locals : Locals) (n : ℕ)
+      → n < 2 ^ 64
+      → storing locals pass_on after_branch (word n)
+        ≡ node (op (inr (invocation n)) (returned (update locals 1 (word n))))
+  calls locals n fits =
+      let inner = update locals 1 (word n) in
+      let rest = λ (it : Tree (Op ⊕ Call) Flow).
+        it >>= and_then (run_body context types leave) >>= after_branch in
+      assigns context types locals after_branch pass_on 1 _ (word n) refl (is_word n fits)
+      ∙ ap rest (pure-bind _ _ ∙ pure-bind _ _ ∙ pure-bind _ _)
+      ∙ regroup (trigger (inr (invocation n))) inner leave after_branch
+      ∙ trigger-bind (inr (invocation n)) (returned inner)
+
+  pub returns : (locals : Locals) (value : Value)
+      → has_type context value (Mir.int u64) ≡ true
+      → returned locals value ≡ pure value
+  returns locals value is_typed =
+      assigns context types locals after_branch leave 1 _ value refl is_typed
+      ∙ returns_value context types (update locals 1 value) after_branch Mir.skip (Mir.copy 1) value
+          refl
+      ∙ pure-bind (returning value) after_once
+      ∙ pure-bind (returning value) after_loop
+      ∙ pure-bind (returning value) finally
+      ∙ ap (λ b. or_fault (only_if b value)) is_typed
+
+  pub returns_badly : (locals : Locals) (value : Value)
+      → has_type context value (Mir.int u64) ≡ false
+      → returned locals value ≡ node fault
+  returns_badly locals value is_not =
+      let stops : finish_with context types locals 1 value ≡ node fault = rw is_not in
+      ap (λ it. it >>= and_then (run_body context types leave) >>= after_branch) stops
+      ∙ ap (λ it. it >>= after_branch) (fault-bind _)
+      ∙ fault-bind _

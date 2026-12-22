@@ -1,0 +1,683 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Parts of words, as the builder takes them out and puts them in.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use always, extracted, ideal, the_word
+from Rattle.flat.specs.Lemmas.Folds.Arithmetic use IsConstant, bits_of
+from Rattle.flat.specs.Lemmas.Folds.Shifting use the_shift
+from Rattle.flat.specs.Parts use
+    AreAround, AreBothFrom, ComesFrom, IsTop, IsWideAlready, MovesDown, at_first, by_extend,
+    by_shift
+from Rattle.flat_ir.specs.Lemmas.Equations use shift_result
+from Rattle.flat_ir.specs.Meaning use State, computed, is_as
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use Program, op_at
+from Rattle.flat_ir.specs.Words use
+    Word, digit, ends_at, inserted, is_blank, moved_down, plain, unknown, unless_blank
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Bytes use
+    Covers, CoversBelow, IsExtended, above_part, below_part, blank_at, blank_or_made, bytes_of,
+    covers_itself, covers_on, covers_same, covers_unknown, cut, cut_as_widened, cut_is_short,
+    cut_less, cut_more, cut_number, in_part, in_widened, inserted_less, keeps_digit,
+    more_than_unknown, moved_byte, moved_number, put_in, puts_digit, same_digit, widened_ends,
+    widened_from
+from Rattle.flat_rules.specs.Lemmas.Giving use
+    At, HasMore, Pushes, Scene, read, yields_nothing, yields_so, yields_word
+from Rattle.flat_rules.specs.Lemmas.Operands use
+    constant_value, has_its_class, has_operands, is_same_op, pure_result, result, value_of_word,
+    word_at
+from Rattle.flat_rules.specs.Lemmas.Pointing use more_still, same_word
+from Rattle.flat_stages.specs.Building use HasValue, IsMore, Reading, Yields, result_of
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Widths use of_bool
+from native.Bool use all_below_of_forall, eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## One for another
+
+abbrev pub Serves : Program → (given wanted : Reading) → Type 0
+Serves part = Yields part part
+
+pub serves : (part : Program) (given wanted : Reading)
+    → ((it : Scene) (now : State) (less : Word)
+        → At it part now
+        → read it now wanted ≡ some less
+        → HasMore less (read it now given))
+    → Serves part given wanted
+serves = yields_nothing
+
+-- ## What the operations give
+
+mod _ (it : Scene) (now : State) where
+  pub record Extends (op : Op) (found : Word) : Type 0 where
+    pub source : Word
+    pub has_source : word_at it now op.a ≡ some source
+    pub is_valid : (is_width op.width ≡ true) × (op.x ≤ 1)
+    pub is_found : found ≡ widened_from op.width (eqb op.x 1) source
+
+  pub was_extend : (op : Op) (found : Word)
+      → op.kind ≡ Kind.Extend
+      → result it now op ≡ some found
+      → Extends op found
+  unfolding computed
+  was_extend op _ kind is_found =
+      let test = is_width op.width && leb op.x 1 in
+      let (_, valid, rest) = bind_found (only_if test tt) _ (rw kind at is_found) in
+      let (source, has, same) = bind_found (word_at it now op.a) _ rest in
+      record {
+        source = source;
+        has_source = has;
+        is_valid = grind_qf only (only_if_found test tt valid).0;
+        is_found = sym (some-injective _ _ same);
+      }
+
+  is_extend : (op : Op) (source : Word)
+      → op.kind ≡ Kind.Extend
+      → (is_width op.width ≡ true) × (op.x ≤ 1)
+      → word_at it now op.a ≡ some source
+      → result it now op ≡ some (widened_from op.width (eqb op.x 1) source)
+  unfolding computed
+  is_extend op _ kind valid has =
+      let test : (is_width op.width && leb op.x 1) ≡ true = grind_qf only valid in
+      rw (kind, test, has)
+
+  pub record Inserts (op : Op) (found : Word) : Type 0 where
+    pub whole : Word
+    pub part : Word
+    pub has_whole : word_at it now op.a ≡ some whole
+    pub has_part : word_at it now op.b ≡ some part
+    pub fits : (0 < op.width) × (op.width < 8) × (op.x + op.width ≤ 8)
+    pub is_found : found ≡ inserted whole op.x op.width part (cond (eqb op.d 0) whole unknown)
+
+  pub shifted_byte : (op : Op) (found : Word)
+      → MovesDown op
+      → result it now op ≡ some found
+      → (source : Word) × (word_at it now op.a ≡ some source)
+        × ((i : ℕ) → i + op.d / 8 < 8 → Covers (found i) (source (i + op.d / 8)))
+  shifted_byte op _ (kind, (down, eight, alone), few) is_result =
+      let tests : (eqb (op.d % 8) 0 ≡ true) × (ltb op.d 64 ≡ true) = grind_qf only few in
+      let (source, has_source, same) = bind_found (word_at it now op.a) _ (
+        rw (down, eight, alone, tests.0, tests.1) at
+          (sym (shift_result it.whole it.placement now it.symbol op kind) ∙ is_result)) in
+      (source, has_source,
+        λ i inside. rw (← some-injective _ _ same) (
+          by_test (is_blank (8 - op.d / 8) (moved_down (op.d / 8) source))
+            (λ blank. rw blank (covers_unknown _))
+            λ known. rw known (covers_same (moved_byte (op.d / 8) i source inside))))
+
+  pub was_insert : (op : Op) (found : Word)
+      → op.kind ≡ Kind.Insert
+      → result it now op ≡ some found
+      → Inserts op found
+  unfolding computed
+  was_insert op _ kind is_found =
+      let test = ltb 0 op.width && ltb op.width 8 && leb (op.x + op.width) 8 in
+      let (_, valid, rest) = bind_found (only_if test tt) _ (rw kind at is_found) in
+      let (whole, has_whole, later) = bind_found (word_at it now op.a) _ rest in
+      let (part, has_part, same) = bind_found (word_at it now op.b) _ later in
+      record {
+        whole = whole;
+        part = part;
+        has_whole = has_whole;
+        has_part = has_part;
+        fits = grind_qf only (only_if_found test tt valid).0;
+        is_found = sym (some-injective _ _ same);
+      }
+
+  is_insert : (op : Op) (whole part : Word)
+      → op.kind ≡ Kind.Insert
+      → (0 < op.width) × (op.width < 8) × (op.x + op.width ≤ 8)
+      → (word_at it now op.a ≡ some whole) × (word_at it now op.b ≡ some part)
+      → result it now op
+        ≡ some (inserted whole op.x op.width part (cond (eqb op.d 0) whole unknown))
+  unfolding computed
+  is_insert op _ _ kind fits has =
+      let test : (ltb 0 op.width && ltb op.width 8 && leb (op.x + op.width) 8) ≡ true =
+        grind_qf only fits in
+      rw (kind, test, has.0, has.1)
+
+  mod _ (index start width : ℕ) (is_signed : Bool) where
+    record IsCut (found : Word) : Type 0 where
+      whole : Word
+      has_whole : word_at it now index ≡ some whole
+      fits : (0 < width) × (start + width ≤ 8)
+      is_found : found ≡ cut width is_signed (moved_down start whole)
+
+    was_extracted : (found : Word)
+        → read it now (extracted index start width is_signed) ≡ some found
+        → IsCut found
+    was_extracted _ is_found =
+        let (whole, has, rest) = bind_found (word_at it now index) _ is_found in
+        let (valid, same) = only_if_found (ltb 0 width && leb (start + width) 8) _ rest in
+        record { whole = whole; has_whole = has; fits = grind_qf only valid; is_found = sym same }
+
+    pub is_extracted : (whole : Word)
+        → word_at it now index ≡ some whole
+        → (0 < width) × (start + width ≤ 8)
+        → read it now (extracted index start width is_signed)
+          ≡ some (cut width is_signed (moved_down start whole))
+    is_extracted _ has fits =
+        let valid : (ltb 0 width && leb (start + width) 8) ≡ true = grind_qf only fits in
+        rw (has, valid)
+
+  pub any_word : (found : Word) → word_at it now 0 ≡ some found → found ≡ unknown
+  any_word _ has = sym (some-injective _ _ has)
+
+pub constant_word : {it : Scene} {part : Program} {now : State} (index bits : ℕ) (found : Word)
+    → At it part now
+    → IsConstant part index bits
+    → word_at it now index ≡ some found
+    → IsMore found (plain bits)
+constant_word {it} {now = now} index bits found here (has, kind, same) is_word =
+    by_test (eqb index 0)
+      (λ first.
+        let is_any : index ≡ 0 = grind_qf only first in
+        rw (any_word it now found (rw is_any at is_word)) (more_than_unknown (plain bits)))
+      λ later.
+        let is_plain =
+          sym (value_of_word it now index found is_word)
+          ∙ constant_value it here index has kind (grind_qf only later) in
+        rw (some-injective _ _ is_plain, same) (same_word _)
+
+moved_bytes : (start other width : ℕ) (word more : Word)
+    → (start + width ≤ 8) × (other + width ≤ 8)
+    → ((i : ℕ) → i < width → Covers (word (i + start)) (more (i + other)))
+    → CoversBelow width (moved_down start word) (moved_down other more)
+moved_bytes start other _ word more fits each i inside =
+    rw (moved_byte start i word (omega only (fits, inside)),
+        moved_byte other i more (omega only (fits, inside)))
+      (each i inside)
+
+-- ## Looking through an `Extend` or an `Insert`
+
+mod _ (part : Program) (word start width : ℕ) (has : HasValue part word) (is_signed : Bool) where
+  abbrev op : Op
+  op = op_at part word
+
+  lies_in : (inner other : ℕ)
+      → ((it : Scene) (now : State) (whole : Word)
+          → At it part now
+          → result it now op ≡ some whole
+          → (0 < width) × (start + width ≤ 8)
+          → (source : Word) × (word_at it now inner ≡ some source)
+            × (other + width ≤ 8)
+            × ((i : ℕ) → i < width → Covers (whole (i + start)) (source (i + other))))
+      → (op.kind ≡ Kind.Extend) ⊎ (op.kind ≡ Kind.Insert) ⊎ (op.kind ≡ Kind.Shift)
+      → Serves part (extracted inner other width is_signed) (extracted word start width is_signed)
+  lies_in inner other finds kind = serves part _ _ λ it now less here is_wanted.
+      let cuts = was_extracted it now word start width is_signed less is_wanted in
+      let is_result =
+        pure_result it here word has cuts.whole
+          (elim kind [ inl same ↦ rw same | inr (inl same) ↦ rw same | inr (inr same) ↦ rw same ])
+          (value_of_word it now word cuts.whole cuts.has_whole) in
+      let (source, has_source, fits, each) = finds it now cuts.whole here is_result cuts.fits in
+      (_, is_extracted it now inner other width is_signed source has_source (cuts.fits.0, fits),
+        rw cuts.is_found (
+          cut_more width is_signed _ _ cuts.fits.0
+            (moved_bytes start other width cuts.whole source (cuts.fits.1, fits) each)))
+
+  pub through_extend :
+      op.kind ≡ Kind.Extend
+      → start + width ≤ op.width
+      → Serves part (extracted op.a start width is_signed) (extracted word start width is_signed)
+  through_extend kind inside =
+      lies_in op.a start
+        (λ it now whole _ is_result fits.
+          let extends = was_extend it now op whole kind is_result in
+          (extends.source, extends.has_source, fits.1,
+            λ i early. rw extends.is_found (
+              in_widened op.width (i + start) _ extends.source (omega only (early, inside, fits)))))
+        (inl kind)
+
+  pub beside_insert :
+      op.kind ≡ Kind.Insert
+      → (start + width ≤ op.x) ⊎ (op.x + op.width ≤ start)
+      → Serves part (extracted op.a start width is_signed) (extracted word start width is_signed)
+  beside_insert kind apart =
+      lies_in op.a start
+        (λ it now whole _ is_result fits.
+          let inserts = was_insert it now op whole kind is_result in
+          let above = cond (eqb op.d 0) inserts.whole unknown in
+          (inserts.whole, inserts.has_whole, fits.1,
+            λ i early. rw inserts.is_found (elim apart [
+              | inl below ↦ covers_same (
+                  below_part inserts.whole op.x op.width inserts.part above (i + start)
+                    (omega only (below, early, fits)))
+              | inr beyond ↦
+                  covers_on
+                    (covers_same (
+                      above_part inserts.whole op.x op.width inserts.part above (i + start)
+                        (omega only (beyond, inserts.fits))))
+                    (by_test (eqb op.d 0) (λ kept. rw kept (covers_itself _))
+                      λ dropped. rw dropped (covers_unknown _))
+            ])))
+        (inr (inl kind))
+
+  pub inside_insert :
+      op.kind ≡ Kind.Insert
+      → (op.x ≤ start) × (start + width ≤ op.x + op.width)
+      → Serves part
+          (extracted op.b (start - op.x) width is_signed)
+          (extracted word start width is_signed)
+  inside_insert kind inside =
+      lies_in op.b (start - op.x)
+        (λ it now whole _ is_result fits.
+          let inserts = was_insert it now op whole kind is_result in
+          (inserts.part, inserts.has_part, omega only fits,
+            λ i early.
+              let at : i + start - op.x ≡ i + (start - op.x) = omega only inside in
+              rw inserts.is_found (
+                covers_same (
+                  in_part inserts.whole op.x op.width inserts.part
+                    (cond (eqb op.d 0) inserts.whole unknown) (i + start)
+                    (omega only (inside, early, fits, inserts.fits))
+                  ∙ ap inserts.part at))))
+        (inr (inl kind))
+
+  pub through_shift :
+      MovesDown op
+      → start + width + op.d / 8 ≤ 8
+      → Serves part
+          (extracted op.a (start + op.d / 8) width is_signed)
+          (extracted word start width is_signed)
+  through_shift (kind, (down, eight, alone), (whole_bytes, few)) inside =
+      lies_in op.a (start + op.d / 8)
+        (λ it now whole _ is_result _.
+          let tests : (eqb (op.d % 8) 0 ≡ true) × (ltb op.d 64 ≡ true) =
+            grind_qf only (whole_bytes, few) in
+          let (source, has, same) = bind_found (word_at it now op.a) _ (
+            rw (down, eight, alone, tests.0, tests.1) at
+              (sym (shift_result it.whole it.placement now it.symbol op kind) ∙ is_result)) in
+          (source, has, omega only inside,
+            λ i early.
+              let at : i + start + op.d / 8 ≡ i + (start + op.d / 8) = omega only in
+              rw (← some-injective _ _ same) (
+                by_test (is_blank (8 - op.d / 8) (moved_down (op.d / 8) source))
+                  (λ blank. rw blank (covers_unknown _))
+                  λ known. rw known (
+                    covers_same (
+                      moved_byte (op.d / 8) (i + start) source (omega only (early, inside))
+                      ∙ ap source at)))))
+        (inr (inr kind))
+
+-- ## Taking the part out
+
+mod _ (part : Program) (start width : ℕ) (is_signed : Bool) where
+  pub extracts_any : Serves part (the_word 0) (extracted 0 start width is_signed)
+  extracts_any = serves part _ _ λ it now less _ is_wanted.
+      let cuts = was_extracted it now 0 start width is_signed less is_wanted in
+      let blank = λ (i : ℕ) (early : i < width).
+        moved_byte start i cuts.whole (omega only (early, cuts.fits))
+        ∙ ap (λ (all : Word). all (i + start)) (any_word it now cuts.whole cuts.has_whole) in
+      (unknown, refl,
+        rw cuts.is_found (
+          cut_less width is_signed _ unknown (λ i early. covers_same (blank i early))
+            λ _ known. absurd (cc only (known, all_blank _ blank))))
+    where
+      all_blank :
+          (word : Word) → ((i : ℕ) → i < width → word i ≡ unknown i) → is_blank width word ≡ true
+      all_blank word each =
+          all_below_of_forall width (λ i. not (is_some (word i).bits || is_some (word i).mark))
+            λ i early. rw (each i early)
+
+  pub extracts_constant : (word bits moved made : ℕ)
+      → IsConstant part word bits
+      → (start < 8 → moved ≡ bits / 256 ^ start)
+      → (width ≤ 8 → IsExtended moved width is_signed made)
+      → Serves part (always (plain made)) (extracted word start width is_signed)
+  extracts_constant word bits moved _ constant is_moved extends =
+      serves part _ _ λ it now less here is_wanted.
+        let cuts = was_extracted it now word start width is_signed less is_wanted in
+        let is_plain = bytes_of (constant_word word bits cuts.whole here constant cuts.has_whole) in
+        (_, refl,
+          rw cuts.is_found (
+            more_still
+              (cut_more width is_signed _ (plain moved) cuts.fits.0 λ i early.
+                let inside : i + start < 8 = omega only (early, cuts.fits) in
+                rw (is_moved (omega only cuts.fits)) (
+                  covers_on
+                    (moved_bytes start start width cuts.whole (plain bits)
+                      (cuts.fits.1, cuts.fits.1)
+                      (λ j low. is_plain (j + start) (omega only (low, cuts.fits))) i early)
+                    (moved_number start bits i inside)))
+              (cut_number moved width _ is_signed (omega only cuts.fits)
+                (extends (omega only cuts.fits)))))
+
+-- A constant that isn't `ANY` is its own bits.
+pub is_its_bits : (part : Program) (word bits : ℕ)
+    → IsConstant part word bits
+    → ¬ (word ≡ 0)
+    → Serves part (the_word word) (always (plain bits))
+is_its_bits part word _ (has, kind, same) other = serves part _ _ λ it now less here is_wanted.
+    let is_same = is_same_op it here word has in
+    let valid = it.is_shaped.are_valid word (omega only other) in
+    let few : (op_at part word).class ≤ 8 = grind_qf only (rw (is_same, kind) at valid) in
+    let is_word : is_as it.whole it.placement false word ≡ true = rw is_same (grind_qf only few) in
+    (plain (bits_of (op_at part word)),
+      rw is_word (constant_value it here word has kind (omega only other)),
+      rw (← some-injective _ _ is_wanted, same) (same_word _))
+
+pub moves_down : {old new : Program} (word start count moved width : ℕ) (is_signed : Bool)
+    → (start < 8 → count ≡ 8 * start)
+    → Yields old new (the_word moved) (the_shift 8 5 word 0 count)
+    → Yields old new (extracted moved 0 width is_signed) (extracted word start width is_signed)
+moves_down word start _ moved width is_signed is_count shifts =
+    yields_so _ _ shifts λ it now less _ is_wanted.
+      let cuts = was_extracted it now word start width is_signed less is_wanted in
+      let few : start < 8 = omega only cuts.fits in
+      let tests : (eqb (8 * start % 8) 0 ≡ true) × (ltb (8 * start) 64 ≡ true) =
+        grind_qf only few in
+      let bytes : 8 * start / 8 ≡ start = omega only in
+      let part = moved_down start cuts.whole in
+      (unless_blank (8 - start) part part,
+        rw (is_count few) (
+          shift_result it.whole it.placement now it.symbol (ideal Kind.Shift 8 5 word 0 (8 * start))
+            refl
+          ∙ rw (tests.0, tests.1, cuts.has_whole, bytes)),
+        λ later found _ _ is_found more. (_,
+          is_extracted it later moved 0 width is_signed found is_found (omega only cuts.fits),
+          rw cuts.is_found (
+            cut_more width is_signed part _ cuts.fits.0 λ i early.
+              let inside : i + start < 8 = omega only (early, cuts.fits) in
+              let same : i + 0 ≡ i = omega only in
+              rw (moved_byte 0 i found (omega only inside), same)
+                (covers_on
+                  (blank_or_made (8 - start) i part part (part i)
+                    (blank_at (8 - start) i part (omega only inside)) (covers_itself _))
+                  (bytes_of more i (omega only inside))))))
+
+unmoved : (width : ℕ) (word : Word) → width ≤ 8 → CoversBelow width (moved_down 0 word) word
+unmoved _ word few i early =
+    let same : i + 0 ≡ i = omega only in
+    covers_same (moved_byte 0 i word (omega only (few, early)) ∙ ap word same)
+
+mod _ (part : Program) (word width : ℕ) (is_signed : Bool) where
+  as_it_is :
+      ((it : Scene) (now : State) (whole : Word)
+        → At it part now
+        → word_at it now word ≡ some whole
+        → (0 < width) × (width ≤ 8)
+        → IsMore (cut width is_signed (moved_down 0 whole)) whole)
+      → Serves part (the_word word) (extracted word 0 width is_signed)
+  as_it_is covers = serves part _ _ λ it now less here is_wanted.
+      let cuts = was_extracted it now word 0 width is_signed less is_wanted in
+      (cuts.whole, cuts.has_whole,
+        rw cuts.is_found (covers it now cuts.whole here cuts.has_whole (omega only cuts.fits)))
+
+  pub has_nothing_above :
+      (width ≡ 8) ⊎ (width ≤ 8 → is_width width ≡ false)
+      → Serves part (the_word word) (extracted word 0 width is_signed)
+  has_nothing_above either = as_it_is λ _ _ whole _ _ fits.
+      cut_less width is_signed _ whole (unmoved width whole fits.1) λ is_it _ i late inside.
+        absurd (elim either [
+          | inl all ↦ omega only (all, late, inside)
+          | inr other ↦ grind_qf only (is_it, other fits.1)
+        ])
+
+  is_short :
+      HasValue part word
+      → (op_at part word).class + of_bool is_signed ≤ width
+      → Serves part (the_word word) (extracted word 0 width is_signed)
+  is_short has short = as_it_is λ it _ whole here is_word fits.
+      let (few, ends) = has_its_class it here word has whole is_word in
+      cut_is_short width (op_at part word).class is_signed _ whole fits (grind_qf only (few, short))
+        (unmoved width whole fits.1) ends
+
+  is_extended :
+      let op = op_at part word in
+      HasValue part word
+      → (op.kind ≡ Kind.Extend) × (op.width ≡ width) × (op.x ≡ of_bool is_signed)
+      → Serves part (the_word word) (extracted word 0 width is_signed)
+  is_extended has (kind, same_width, same_sign) = as_it_is λ it now whole here is_word fits.
+      let op = op_at part word in
+      let extends =
+        was_extend it now op whole kind (
+          pure_result it here word has whole (rw kind) (value_of_word it now word whole is_word)) in
+      let signed : eqb op.x 1 ≡ is_signed = grind_qf only same_sign in
+      let is_found : whole ≡ widened_from width is_signed extends.source =
+        rw (same_width, signed) at extends.is_found in
+      subst⁻¹ (IsMore (cut width is_signed (moved_down 0 whole))) is_found (
+        cut_as_widened width is_signed _ extends.source fits.0 λ i early.
+          covers_on (unmoved width whole fits.1 i early)
+            (rw is_found (in_widened width i is_signed extends.source early)))
+
+pub is_wide_already : (part : Program) (word width : ℕ) (is_signed : Bool)
+    → HasValue part word
+    → IsWideAlready (op_at part word) width is_signed
+    → Serves part (the_word word) (extracted word 0 width is_signed)
+is_wide_already part word width is_signed has (inl short) =
+    is_short part word width is_signed has short
+is_wide_already part word width is_signed has (inr (inl same)) =
+    is_extended part word width is_signed has same
+is_wide_already part word width is_signed _ (inr (inr other)) =
+    has_nothing_above part word width is_signed other
+
+has_room : (width : ℕ) (is_signed : Bool) (word : Word)
+    → width ≤ 8
+    → let class = cond is_signed 8 width in
+      let made = widened_from width is_signed word in
+      (leb class 8 && (ends_at class made || is_blank 8 made)) ≡ true
+has_room _ true _ _ = refl
+has_room width false word few =
+    let fits : leb width 8 ≡ true = grind_qf only few in rw fits (widened_ends width word)
+
+pub pushes_extend : {old new : Program} {op : Op} {made : ℕ} (word width : ℕ) (is_signed : Bool)
+    → Pushes old new op made
+    → HasValue old 0
+    → op ≡ record (ideal Kind.Extend width (of_bool is_signed) word 0 0) {
+      class = cond is_signed 8 width;
+    }
+    → (width ≤ 8 → is_width width ≡ true)
+    → Yields old new (the_word made) (extracted word 0 width is_signed)
+pushes_extend {op = op} word width is_signed pushes starts same whole =
+    yields_word _ pushes starts (rw same) λ it now less _ is_wanted.
+      let cuts = was_extracted it now word 0 width is_signed less is_wanted in
+      let few : width ≤ 8 = omega only cuts.fits in
+      let is_it : is_width width ≡ true = whole few in
+      let signed : eqb (of_bool is_signed) 1 ≡ is_signed = grind_qf only in
+      (record {
+        found = widened_from width is_signed cuts.whole;
+        is_found =
+            is_extend it now op cuts.whole (rw same) (rw same (is_it, grind_qf only))
+              (rw same cuts.has_whole)
+            ∙ rw (same, signed);
+        has_class = rw same (has_room width is_signed cuts.whole few);
+        is_more = rw cuts.is_found (
+            cut_as_widened width is_signed _ cuts.whole cuts.fits.0 (unmoved width cuts.whole few));
+      },
+        rw same (grind_qf only few))
+
+-- ## Where a part came from
+
+mod _ (part : Program) (value width : ℕ) (has : HasValue part value) where
+  pub source_is_there :
+      {source start : ℕ} → ComesFrom part value width source start → HasValue part source
+  source_is_there at_first = has
+  source_is_there (by_extend {at} earlier (kind, _)) =
+      (has_operands part at (source_is_there earlier) (rw kind)).0
+  source_is_there (by_shift {at} earlier (moves, _)) =
+      (has_operands part at (source_is_there earlier) (rw moves.0)).0
+
+  came_from : {source start : ℕ}
+      → ComesFrom part value width source start
+      → (it : Scene) (now : State) (found : Word) → At it part now
+      → word_at it now value ≡ some found
+      → (whole : Word) × (word_at it now source ≡ some whole)
+        × ((i : ℕ) → i < width → Covers (found i) (whole (i + start)))
+  came_from at_first _ _ found _ is = (found, is, λ _ _. covers_same (ap found (omega only)))
+  came_from (by_extend {at} {start} earlier (kind, inside)) it now found here is =
+      let (whole, has_whole, each) = came_from earlier it now found here is in
+      let extends = was_extend it now (op_at part at) whole kind (
+        pure_result it here at (source_is_there earlier) whole (rw kind)
+          (value_of_word it now at whole has_whole)) in
+      (extends.source, extends.has_source,
+        λ i early. covers_on (each i early) (
+          rw extends.is_found
+            (in_widened _ (i + start) _ extends.source (omega only (early, inside)))))
+  came_from (by_shift {at} {start} earlier (moves, inside)) it now found here is =
+      let op = op_at part at in
+      let (whole, has_whole, each) = came_from earlier it now found here is in
+      let (source, has_source, moved) = shifted_byte it now op whole moves (
+        pure_result it here at (source_is_there earlier) whole (rw moves.0)
+          (value_of_word it now at whole has_whole)) in
+      (source, has_source,
+        λ i early.
+          let place : i + start + op.d / 8 ≡ i + (start + op.d / 8) = omega only in
+          covers_on (each i early)
+            (rw place at (moved (i + start) (omega only (early, inside)))))
+
+-- ## Putting a part in
+
+abbrev pub the_insert : (word start width part : ℕ) (is_top : Bool) → Reading
+the_insert word start width part is_top =
+    result_of (ideal Kind.Insert width start word part (cond is_top 1 0))
+
+mod _ (word start width piece : ℕ) (is_top : Bool) where
+  abbrev Top : Type 0
+  Top = IsTop word start width is_top
+
+  mod _ {it : Scene} {now : State} {less : Word}
+      (inserts : Inserts it now
+        (ideal Kind.Insert width start word piece (cond is_top 1 0))
+        less) where
+    abbrev above : Word
+    above = cond (eqb (cond is_top 1 0) 0) inserts.whole unknown
+
+    above_is_old : (i : ℕ) → Covers (above i) (inserts.whole i)
+    above_is_old _ =
+        by_test is_top (λ top. rw top (covers_unknown _)) λ kept. rw kept (covers_itself _)
+
+    nothing_above :
+        Top → (more : Word) (i : ℕ) → start + width ≤ i → i < 8 → Covers (above i) (more i)
+    nothing_above (inl top) _ _ _ _ = rw top (covers_unknown _)
+    nothing_above (inr (inl any)) _ i _ _ =
+        covers_on (above_is_old i)
+          (rw (any_word it now inserts.whole (rw any at inserts.has_whole)) (covers_unknown _))
+    nothing_above (inr (inr last)) _ _ late inside =
+        absurd (omega only (last, late, inside, inserts.fits))
+
+  abbrev wanted : Reading
+  wanted = the_insert word start width piece is_top
+
+  abbrev inserting : (it : Scene) (now : State) (less : Word)
+      → read it now wanted ≡ some less
+      → Inserts it now (ideal Kind.Insert width start word piece (cond is_top 1 0)) less
+  inserting it now less =
+      was_insert it now (ideal Kind.Insert width start word piece (cond is_top 1 0)) less refl
+
+  pub inserts_nothing : (part : Program) → piece ≡ 0 → Serves part (the_word word) wanted
+  inserts_nothing part any = serves part _ _ λ it now less _ is_wanted.
+      let inserts = inserting it now less is_wanted in
+      (inserts.whole, inserts.has_whole,
+        rw inserts.is_found (
+          inserted_less inserts.whole start width inserts.part _ inserts.whole
+            (λ _ _ _. covers_itself _)
+            (λ _ _ _.
+              rw (any_word it now inserts.part (rw any at inserts.has_part)) (covers_unknown _))
+            λ i _ _. above_is_old inserts i))
+
+  pub inserts_everything : (part : Program) → start ≡ 0 → Top → Serves part (the_word piece) wanted
+  inserts_everything part first top = serves part _ _ λ it now less _ is_wanted.
+      let inserts = inserting it now less is_wanted in
+      (inserts.part, inserts.has_part,
+        rw inserts.is_found (
+          inserted_less inserts.whole start width inserts.part _ inserts.part
+            (λ _ never _. absurd (omega only (never, first)))
+            (λ i _ _. covers_same (ap inserts.part (omega only first)))
+            (nothing_above inserts top inserts.part)))
+
+  pub puts_back : (part : Program) (source : ℕ)
+      → HasValue part word × HasValue part piece
+      → Top
+      → AreBothFrom part word start width piece source
+      → Serves part (the_word source) wanted
+  puts_back part _ has top (low, high) = serves part _ _ λ it now less here is_wanted.
+      let inserts = inserting it now less is_wanted in
+      let (whole, has_whole, below) =
+        came_from part word start has.0 low it now inserts.whole here inserts.has_whole in
+      let (same, has_same, within) =
+        came_from part piece width has.1 high it now inserts.part here inserts.has_part in
+      let is_whole : same ≡ whole = some-injective _ _ (sym has_same ∙ has_whole) in
+      (whole, has_whole,
+        rw inserts.is_found (
+          inserted_less inserts.whole start width inserts.part _ whole
+            (λ i early _. covers_on (below i early) (covers_same (ap whole (omega only))))
+            (λ i inside _.
+              covers_on (rw is_whole at (within (i - start) (omega only inside)))
+                (covers_same (ap whole (omega only inside))))
+            (nothing_above inserts top whole)))
+
+  pub inserts_constant : (part : Program) (x y kept made : ℕ) (drops : Bool)
+      → IsConstant part word x × IsConstant part piece y
+      → (start + width ≤ 8 → start < 8 → made ≡ put_in x kept y start width)
+      → (drops ≡ true → Top) × AreAround start width drops kept
+      → Serves part (always (plain made)) wanted
+  inserts_constant part x y kept _ drops constants is_made (if_top, keeps) =
+      serves part _ _ λ it now less here is_wanted.
+        let inserts = inserting it now less is_wanted in
+        let fits = inserts.fits.2 in
+        let old =
+          bytes_of (constant_word word x inserts.whole here constants.0 inserts.has_whole) in
+        let new = bytes_of (constant_word piece y inserts.part here constants.1 inserts.has_part) in
+        let made = put_in x kept y start width in
+        let stays =
+          λ (i : ℕ) (inside : i < 8) (is_kept : digit kept i ≡ 255)
+              (outside : (i < start) ⊎ (start + width ≤ i)).
+            covers_on (old i inside) (
+              same_digit x i made i
+                (sym (keeps_digit x kept y start width i inside is_kept outside))) in
+        (_, refl,
+          rw (inserts.is_found, is_made fits (omega only inserts.fits))
+            (inserted_less inserts.whole start width inserts.part _ (plain made)
+              (λ i early inside.
+                stays i inside (grind_qf only (keeps fits i inside, early)) (inl early))
+              (λ i within inside. covers_on (new (i - start) (omega only inside)) (
+                same_digit y (i - start) made i (
+                  sym (
+                    puts_digit x kept y start width i inside
+                      (grind_qf only (keeps fits i inside, within)) within))))
+              λ i late inside.
+                by_test drops (λ top. nothing_above inserts (if_top top) (plain made) i late inside)
+                  λ kept.
+                    covers_on (above_is_old inserts i) (
+                      stays i inside (grind_qf only (keeps fits i inside, kept, late)) (inr late))))
+
+  pub pushes_insert : {old new : Program} {op : Op} {made : ℕ} (drops : Bool)
+      → Pushes old new op made
+      → HasValue old 0
+      → op ≡ ideal Kind.Insert width start word piece (of_bool drops)
+      → (drops ≡ true → Top)
+      → Yields old new (the_word made) wanted
+  pushes_insert {op = op} drops pushes starts same if_top =
+      yields_word _ pushes starts (rw same) λ it now less _ is_wanted.
+        let inserts = inserting it now less is_wanted in
+        let now_above = cond (eqb (of_bool drops) 0) inserts.whole unknown in
+        let found = inserted inserts.whole start width inserts.part now_above in
+        (record {
+          found = found;
+          is_found = rw same (
+              is_insert it now (ideal Kind.Insert width start word piece (of_bool drops))
+                inserts.whole inserts.part refl inserts.fits (inserts.has_whole, inserts.has_part));
+          has_class = rw same;
+          is_more =
+              subst⁻¹ (λ own. IsMore own found) inserts.is_found
+                (inserted_less inserts.whole start width inserts.part _ found
+                  (λ i early _. covers_same (sym
+                      (below_part inserts.whole start width inserts.part now_above i early)))
+                  (λ i within _. covers_same (sym
+                      (in_part inserts.whole start width inserts.part now_above i within)))
+                  λ i late inside.
+                    by_test drops (λ top. nothing_above inserts (if_top top) found i late inside)
+                      λ kept. covers_on (above_is_old inserts i) (
+                        covers_same (sym (
+                          above_part inserts.whole start width inserts.part now_above i late
+                          ∙ rw kept))));
+        },
+          rw same (omega only))

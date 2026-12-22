@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of the runtime does what its procedure's contract says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Label as Bound, Placement, label_address
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Lemmas.Running use
+    From, assume_words, end_is_low, ends_low, same_address, symbol_is_low
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.types use Rax, Rcx, Rdi, Rdx, Rsi, Rsp, instruction-Register as Physical
+from Rattle.object.types use Runtime, Table
+from Rattle.table_listings.types use Bind, Emit, Goto, Line as Listed, LoadLimit
+from Rattle.tables.specs.Lemmas.Running.Lines use IsLineAt, x86_rules
+from Rattle.tables.specs.Lemmas.Running.Matching use
+    Entry, Grown, activation, high, is_shared, low, low_is_positive, world_with
+from Rattle.tables.specs.Lemmas.Running.Shared use Site, placement_of
+from Rattle.tables.specs.Lemmas.Running.Words use IsSaved, exactly, is_code, unwrapped
+from Rattle.tables.specs.Listings use AreListed, IsListed, before, expanded, listed, physical
+from RattleFunction.Cache use no_updates
+from RattleLanguage.Limits use CompilationConfig
+from RattleTableAssembly.Assembly use Code, Label, emit, nothing, rax, rsp, ◌▸◌
+from RattleTableAssembly.Compile use compile, entrance
+from RattleTableAssembly.Listings use bodies, entered, listings, number_of, with_entrances
+from RattleTableAssembly.Machine use Registers, Spans, Stack
+from RattleTableAssembly.Proofs.Procedures use HasCode as HasLines, entrance_is_safe
+from RattleTableAssembly.Proofs.Registers use both_true
+from RattleTableRuntime.Language use Name
+from RattleTableRuntime.Meaning use Memory, Postcondition, limits_of, value_of
+from RattleTableRuntime.Procedures use max_calls, names, procedure_named
+from RattleTableRuntime.Runtime use Calls
+from RattleTables.Stored use Tables
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+procedure_is_listed : (name : Name)
+    → let code = compile (procedure_named name).body 0 in
+      (get_elem? listings (number_of name) ≡ some code) × (is_code code ≡ true)
+unfolding listings number_of RattleTableAssembly.Compile.power_of_two
+procedure_is_listed Name.intern = (refl, refl)
+procedure_is_listed _ = (refl, refl)
+
+comes_first : (first : List Name) (rest : List Code) (index : ℕ) (name : Name)
+    → get_elem? first index ≡ some name
+    → get_elem? (with_entrances first rest) index ≡ some (entrance name)
+comes_first [] _ _ name found = absurd (none-ne-some name found)
+comes_first (own ∷ _) _ zero name found =
+    let same : own ≡ name = cc only found in ap (λ n. some (entrance n)) same
+comes_first (_ ∷ others) rest (suc index) name found = comes_first others rest index name found
+
+entrance_is_listed : (index : ℕ) (name : Name)
+    → get_elem? entered index ≡ some name
+    → get_elem? listings index ≡ some (entrance name)
+unfolding listings
+entrance_is_listed = comes_first entered (bodies names)
+
+mod _ (limits : CompilationConfig) (bound : Label → Bound) (at : Placement) where
+  stays_low : (line : Listed) (from to : ℕ)
+      → IsListed limits bound line at from to
+      → IsUserAddress from
+      → IsUserAddress to
+  stays_low (Emit _) _ _ code _ = end_is_low code
+  stays_low (LoadLimit _ _) _ _ code _ = end_is_low code
+  stays_low (Bind _) _ _ code is_low = subst⁻¹ IsUserAddress code.0 is_low
+  stays_low (Goto _ _) _ _ code _ = end_is_low code.1
+  stays_low _ _ _ code _ = ends_low _ code
+
+  splits : (first rest : List Listed) (from to : ℕ)
+      → AreListed limits bound (before first rest) at from to
+      → IsUserAddress from
+      → (middle : ℕ) × AreListed limits bound first at from middle
+        × IsUserAddress middle
+        × AreListed limits bound rest at middle to
+  splits [] _ from _ code is_low = (from, refl, is_low, code)
+  splits (line ∷ others) rest from to code is_low =
+      let (middle, early, still_low, late) =
+        splits others rest code.middle to code.rest
+          (stays_low line from code.middle code.first is_low) in
+      (middle, record { middle = code.middle; first = code.first; rest = early }, still_low, late)
+
+mod _ (it : Entry) where
+  spans : (site : Site it) (bound : Label → Bound) (code : Code) (rest : List Listed) (from to : ℕ)
+      → is_code code ≡ true
+      → AreListed
+          (limits_of it.caller.executable)
+          bound
+          (listed code rest)
+          (placement_of it site)
+          from to
+      → IsUserAddress from
+      → (middle : ℕ) × Spans
+          (IsLineAt it λ name. label_address (placement_of it site) (bound name))
+          code from middle
+        × IsUserAddress middle
+        × AreListed (limits_of it.caller.executable) bound rest (placement_of it site) middle to
+  spans _ _ nothing _ from _ _ lines is_low = (from, refl, is_low, lines)
+  spans site bound (emit line) rest from to fits lines is_low =
+      let (middle, early, still_low, late) =
+        splits (limits_of it.caller.executable) bound (placement_of it site) (expanded line) rest
+          from to lines is_low in
+      (middle,
+        record {
+          site = site;
+          bound = bound;
+          are_labels = λ _. refl;
+          fits = fits;
+          is_low = is_low;
+          code = early;
+        },
+        still_low, late)
+  spans site bound (first ▸ second) rest from to fits lines is_low =
+      let (a, b) = both_true (is_code first) (is_code second) fits in
+      let (between, one, is_between, more) =
+        spans site bound first (listed second rest) from to a lines is_low in
+      let (middle, two, still_low, late) =
+        spans site bound second rest between to b more is_between in
+      (middle, (between, one, two), still_low, late)
+
+  has_lines : (index : ℕ) (code : Code)
+      → (get_elem? listings index ≡ some code) × (is_code code ≡ true)
+      → HasLines (activation it) (x86_rules it) code (it.linked.address (Runtime (Table index)))
+  has_lines index code facts =
+      let found = it.host.has_runtime.has_listing index code facts.0 in
+      let site : Site it = record {
+        base = it.linked.address (Runtime (Table index));
+        offset = found.offset;
+        has_label = found.has_label;
+      } in
+      let (to, lines, _, _) =
+        spans site found.meets.0 code [] site.base found.to facts.1 found.meets.1
+          (symbol_is_low it.linked _) in
+      (λ name. label_address (placement_of it site) (found.meets.0 name), to, lines)
+
+  pub record HasReturned (tables : Tables) (t : Core) : Type 0 where
+    pub has_grown : Grown it.host it.world.tables tables
+    pub has_popped : t.register Rsp ≡ it.start.register Rsp + 8
+    pub keeps_registers :
+        (saved : Physical) → IsSaved saved → t.register saved ≡ it.start.register saved
+    pub keeps_bytes : (address : ℕ)
+        → (address < low it) ⊎ (high it ≤ address)
+        → is_shared it address ≡ false
+        → t.bytes address ≡ it.start.bytes address
+
+  pub calls_runtime :
+      (index : ℕ) (name : Name) (room : ℕ) (arguments : List ℕ) (Return : Postcondition)
+      → get_elem? entered index ≡ some name
+      → room ≤ max_calls × length arguments ≤ 4
+      → ((number : ℕ)
+          → number < length arguments
+          → value_of number [ it.start.register Rdi, it.start.register Rsi, it.start.register Rdx,
+              it.start.register Rcx ]
+            ≡ value_of number arguments)
+      → ((scratch_word : ℕ → ℕ)
+          → Calls it.caller room name arguments
+              (record { tables = it.world.tables; scratch_word = scratch_word })
+              Return)
+      → (back : ℕ) → load 8 (it.start.register Rsp) it.start.bytes ≡ back
+      → IsUserAddress back
+      → ((after : Memory) (t : Core)
+          → Return (t.register Rax) after
+          → HasReturned after.tables t
+          → From it.goal (world_with it after.tables) back t)
+      → From it.goal it.world (it.linked.address (Runtime (Table index))) it.start
+  calls_runtime index name room arguments Return is_entered limits passed called back is_back is_low
+        rest =
+      assume_words λ words.
+        let now : Registers = λ own. it.start.register (physical own) in
+        let stack : Stack = λ address. load 8 address it.start.bytes in
+        let has_top = it.may_call.has_top in
+        let lands : stack (high it) ≡ back = ap stack (sym has_top) ∙ is_back in
+        let goes =
+          entrance_is_safe (activation it) (x86_rules it)
+            (λ own. has_lines (number_of own) _ (procedure_is_listed own)) name
+            (it.linked.address (Runtime (Table index))) room arguments Return now stack
+            it.world.tables
+            (has_lines index (entrance name) (entrance_is_listed index name is_entered, refl))
+            (limits.0, limits.1, has_top, omega only (low_is_positive it), refl)
+            (λ own. words.register (physical own)) passed called
+            λ after later _ returned facts. record {
+              on = λ t has has_bytes grown.
+                  let popped =
+                    exactly has rsp (omega only facts)
+                      (omega only (facts.1, it.may_call.has_stack.is_low)) in
+                  (subst⁻¹ IsUserAddress lands is_low,
+                    same_address (sym lands) (
+                      rest after t
+                        (subst⁻¹ (λ n. Return n after) (exactly has rax (omega only facts) facts.0)
+                          returned)
+                        (record {
+                          has_grown = grown;
+                          has_popped = omega only (popped, facts.1, has_top);
+                          keeps_registers = has.saved;
+                          keeps_bytes = has_bytes.keeps;
+                        })));
+            } in
+        (goes.on it.start
+          (record {
+            each = λ own _. unwrapped _ _ refl (words.register (physical own));
+            saved = λ _ _. refl;
+          })
+          (record {
+            stack_fits = λ address. load-lt 8 address _;
+            has_stack = λ _ _. refl;
+            keeps = λ _ _ _. refl;
+          })
+          no_updates).1

@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Library functions that have no body. A call of one becomes that operation in place, so an atomic is one step.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from Rattle.base.specs.Item use input_bounds_id
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    AbortKind, BinaryOp, Body, Local, Operand, TermIndex, TraitId, Ty, UnaryOp, WideOp, assign,
+    skip, table_part, ◌⨾◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data OnLanes : Type 0 where
+  from_array to_array splat cast swizzle select select_bits to_bitmask each_mul_add : OnLanes
+  shuffle : OnLanes
+  each_unary : UnaryOp → OnLanes
+  each_binary compare fold : BinaryOp → OnLanes
+
+pub data Intrinsic : Type 0 where
+  size_of align_of uninit retype forget load store drop_in_place : Intrinsic
+  bit_cast truncating_cast saturating_cast rounding_cast choose_bits mul_add : Intrinsic
+  load_unaligned store_unaligned select_one reread hide : Intrinsic
+  -- A witness's table, and whether two tables are of one witness.
+  table_of is_same : Intrinsic
+  -- Of a `dyn`'s table, whose part 0 is the hidden type, and whose part 1 is that type's `Drop`.
+  size_from align_from drop_from : Intrinsic
+  -- The address of the static that the machine's `Inputs` calls `input_bounds_id`.
+  inputs : Intrinsic
+  abort : AbortKind → Intrinsic
+  unary : UnaryOp → Intrinsic
+  binary : BinaryOp → Intrinsic
+  -- Its generic arguments are the operands' type, and the pair that it gives.
+  wide : WideOp → Intrinsic
+  atomic : (Ty → Mir.Intrinsic) → Intrinsic
+  bulk : Mir.BulkOp → Intrinsic
+  of_mir : Mir.Intrinsic → Intrinsic
+  on_lanes : OnLanes → Intrinsic
+
+abbrev pub nothing : Mir.Rvalue
+nothing = Mir.operand (Mir.constant Mir.unit 0)
+
+-- Any crate can pick an atomic's type, and MIR has none for these.
+abbrev pub has_atomics : Ty → Bool
+has_atomics Mir.unit = false
+has_atomics (Mir.float _) = false
+has_atomics (Mir.maybe_nan _) = false
+has_atomics (Mir.generic _) = false
+has_atomics (Mir.int Mir.u128) = false
+has_atomics (Mir.int Mir.i128) = false
+has_atomics _ = true
+
+-- A fetch takes no pointer, and a sum takes no `bool`.
+abbrev pub if_typed : Mir.Intrinsic → Option Mir.Intrinsic
+if_typed (Mir.fetch _ _ Mir.raw_pointer) = none
+if_typed (Mir.fetch _ _ Mir.non_null) = none
+if_typed (Mir.fetch (Mir.add _) _ Mir.bool) = none
+if_typed it = some it
+
+abbrev pub bits_of : Operand → Option ℕ
+bits_of (Mir.constant _ bits) = some bits
+bits_of _ = none
+
+-- A byte of some constants, which have eight each, from the lowest.
+abbrev pub byte_in : (words : List Operand) (position : ℕ) → Option ℕ
+byte_in words position =
+    bind (bind (get_elem? words (position / 8)) bits_of)
+      λ word. some (word / 2 ^ (position % 8 * 8) % 256)
+
+abbrev pub bytes_in : (words : List Operand) (count : ℕ) → Option (List ℕ)
+bytes_in _ zero = some []
+bytes_in words (suc n) =
+    bind (bytes_in words n) λ earlier. bind (byte_in words n) λ last. some (earlier ++ [ last ])
+
+abbrev pub vector_op : (lane other : Ty) → List Operand → OnLanes → Option Mir.VectorOp
+vector_op lane other [ a ] = elim [
+  | from_array ↦ some (Mir.from_array a)
+  | to_array ↦ some (Mir.to_array a)
+  | splat ↦ some (Mir.each_lane (Mir.operand a))
+  | cast ↦ some (Mir.each_lane (Mir.truncating_cast lane other a))
+  | each_unary op ↦ some (Mir.each_lane (Mir.unary op lane a))
+  | to_bitmask ↦ some (Mir.to_bitmask a)
+  | _ ↦ none
+]
+vector_op lane _ [ a, b ] = elim [
+  | each_binary op ↦ some (Mir.each_lane (Mir.binary op lane a b))
+  | compare op ↦ some (Mir.all_ones_if (Mir.binary op lane a b))
+  | fold op ↦ some (Mir.fold op a b)
+  | swizzle ↦ some (Mir.swizzle none a b)
+  | _ ↦ none
+]
+vector_op lane _ [ a, b, c ] = elim [
+  | select ↦ some (Mir.VectorOp.select (Mir.top_bits a) b c)
+  | select_bits ↦ some (Mir.VectorOp.select (Mir.set_bits a) b c)
+  | each_mul_add ↦ some (Mir.each_lane (Mir.mul_add Mir.any_nan lane a b c))
+  | _ ↦ none
+]
+-- After a shuffle's vectors come the number of its indices, and then a byte for each.
+vector_op _ _ (a ∷ b ∷ count ∷ words) = elim [
+  | shuffle ↦ bind (bind (bits_of count) (bytes_in words)) λ it. some (Mir.shuffle a b it)
+  | _ ↦ none
+]
+vector_op _ _ [] = λ _. none
+
+mod _ (drop_trait : TraitId) (cursor to : Local) where
+  abbrev pub gives : Mir.Rvalue → Option Body
+  gives value = some (assign to value ⨾ skip)
+
+  abbrev pub drops : Mir.GenericArg → Operand → Option Body
+  drops witness target = some (Mir.call to (Mir.method witness drop_trait 0 []) [ target ] ⨾ skip)
+
+  -- Each generic argument comes both as a type and as a term.
+  abbrev pub expand : Intrinsic → List (Ty × TermIndex) → List Operand → Option Body
+  expand size_of [ (ty, _) ] [] = gives (Mir.size_of ty)
+  expand align_of [ (ty, _) ] [] = gives (Mir.align_of ty)
+  expand uninit [ (ty, _) ] [] = gives (Mir.operand (Mir.constant ty 0))
+  expand retype _ [ value ] = gives (Mir.operand value)
+  expand forget _ _ = gives nothing
+  expand inputs _ _ = gives (Mir.static_pointer input_bounds_id)
+  expand load [ (ty, _) ] [ source ] = gives (Mir.load (Mir.deref source ty))
+  expand store [ (ty, _) ] [ target, value ] =
+      some (Mir.store (Mir.deref target ty) value ⨾ assign to nothing ⨾ skip)
+  expand load_unaligned [ (ty, _) ] [ source ] =
+      gives (Mir.load (Mir.unaligned (Mir.deref source ty)))
+  expand store_unaligned [ (ty, _) ] [ target, value ] =
+      some (Mir.store (Mir.unaligned (Mir.deref target ty)) value ⨾ assign to nothing ⨾ skip)
+  expand select_one [ (ty, _) ] [ test, a, b ] =
+      gives (Mir.intrinsic (Mir.Intrinsic.select ty) [ test, a, b ])
+  expand reread [ (from, _), (ty, _) ] [ value ] =
+      gives (Mir.intrinsic (Mir.Intrinsic.transmute from ty) [ value ])
+  expand hide [ (ty, _) ] [ value ] = gives (Mir.intrinsic (Mir.Intrinsic.black_box ty) [ value ])
+  expand drop_in_place [ _, (_, witness) ] [ target ] =
+      bind (drops (Mir.known witness) (Mir.copy cursor))
+        λ rest. some (assign cursor (Mir.operand target) ⨾ rest)
+  expand bit_cast [ (from, _), (ty, _) ] [ value ] = gives (Mir.bit_cast from ty value)
+  expand rounding_cast [ (from, _), (ty, _) ] [ value ] =
+      gives (Mir.rounding_cast Mir.strict from ty value)
+  expand choose_bits ((Mir.maybe_nan format, _) ∷ _) [ value ] =
+      gives (Mir.choose_bits format value)
+  expand size_from _ [ table ] = gives (Mir.size_from (table_part table 0))
+  expand align_from _ [ table ] = gives (Mir.align_from (table_part table 0))
+  expand drop_from _ [ table, target ] = drops (table_part table 1) target
+  expand truncating_cast [ (from, _), (ty, _) ] [ value ] =
+      gives (Mir.truncating_cast from ty value)
+  expand saturating_cast [ (from, _), (ty, _) ] [ value ] =
+      gives (Mir.saturating_cast from ty value)
+  expand mul_add [ (ty, _) ] [ a, b, c ] = gives (Mir.mul_add Mir.strict ty a b c)
+  expand table_of [ _, (_, witness) ] [] = gives (Mir.table_pointer witness)
+  expand is_same _ [ a, b ] = gives (Mir.is_same (Mir.from_table a) (Mir.from_table b))
+  expand (abort kind) _ _ = some (Mir.abort kind ⨾ skip)
+  expand (unary op) [ (ty, _) ] [ value ] = gives (Mir.unary op ty value)
+  expand (binary op) [ (ty, _) ] [ left, right ] = gives (Mir.binary op ty left right)
+  expand (wide op) (_ ∷ (pair, _) ∷ _) operands = gives (Mir.intrinsic (Mir.wide op pair) operands)
+  expand (atomic op) [ (ty, _) ] operands =
+      cond (has_atomics ty) (bind (if_typed (op ty)) λ it. gives (Mir.intrinsic it operands)) none
+  expand (bulk op) _ [ first, second, size ] = some (Mir.bulk to op [ first, second, size ] ⨾ skip)
+  expand (of_mir op) _ operands = gives (Mir.intrinsic op operands)
+  expand (on_lanes it) ((lane, _) ∷ (other, _) ∷ _) operands =
+      bind (vector_op lane other operands it) λ op. some (Mir.vector to op ⨾ skip)
+  expand _ _ _ = none

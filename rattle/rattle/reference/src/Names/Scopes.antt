@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a name or a path means in a module. A lookup gives every candidate, and two are ambiguous.
+
+from Rattle.syntax.specs.Ast use Ast, Sort
+from RattleReference.Macros.Hygiene use crate_named
+from RattleReference.Names.Arguments use is_generic
+from RattleReference.Names.Bindings use
+    Found, clashes, is_named, name_binding, narrowest, primitive_types, same_namespace, same_target,
+    the_one
+from RattleReference.Names.Items use
+    Id, Item, Items, NameBinding, Namespace, Resolution, Visibility, attribute, is_module_or_enum,
+    is_trait, is_within, item, lang, macros, no_item, to_item, to_type, types
+from RattleReference.Names.Outlines use Segment, is_bare, unqualified
+from RattleReference.Prelude use
+    Bool, List, Result, String, Text, [], any, distinct, false, filter, find, flat_map, is_empty,
+    last_or, length, map, none, not, pure, require, some, spells, suc, take, text, true, without,
+    zero, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+mod Scopes (items : Items) where
+
+abbrev pub item_of : NameBinding → Item
+item_of binding = elim binding.target [ to_item id ↦ item items id | _ ↦ no_item ]
+
+-- The wanted names of a module, as seen from another. Its own names shadow those of its globs.
+-- A glob's names are no more visible than the glob, so one that leads back to a module on the way
+-- brings nothing new.
+abbrev seen_in :
+    (depth : ℕ) (passed : List Id) (wanted : NameBinding → Bool) (viewer scope : Item)
+    → List NameBinding
+seen_in zero _ _ _ _ = []
+seen_in (suc depth) passed wanted viewer scope =
+    let own = filter wanted scope.bindings in
+    let visible = λ (name : NameBinding). is_within viewer.address name.visibility in
+    let shadowed = λ (name : NameBinding). any (clashes name) own in
+    let brought : Id × Visibility → List NameBinding = λ glob.
+      elim (is_within viewer.address glob.1 && not (any (λ id. id == glob.0) passed)) [
+        | true ↦
+            map
+              (λ (name : NameBinding). record name {
+                visibility = narrowest [ glob.1, name.visibility ];
+              })
+              (seen_in depth (glob.0 ∷ passed) wanted scope (item items glob.0))
+        | false ↦ []
+      ] in
+    filter visible (own ++ without shadowed (flat_map brought scope.globs))
+
+-- Several globs may bring the same thing. No chain of them has more modules than there are items.
+abbrev pub names_in : (viewer scope : Item) (wanted : NameBinding → Bool) → List NameBinding
+names_in viewer scope wanted =
+    distinct (λ a b. clashes a b && same_target a.target b.target)
+      (seen_in items.count [ scope.id ] wanted viewer scope)
+
+abbrev pub module_of : Item → Item
+module_of here = item items (last_or here.crate here.address)
+
+abbrev inner_names : (name : String) → List NameBinding → List NameBinding
+inner_names name among =
+    flat_map (λ it. (item_of it).bindings) (filter (is_named types (text name)) among)
+
+abbrev crate_names : (crate : Id) → List NameBinding
+crate_names crate =
+    map (λ root. name_binding (item items root).name [] (to_item root) types)
+      (item items crate).dependencies
+
+-- Earlier ones shadow later ones. `std`'s panics print, so only an unconfined crate has those.
+abbrev pub prelude : (crate : Id) → List NameBinding
+prelude crate =
+    let of_std = inner_names "prelude" (inner_names "std" (crate_names crate)) in
+    elim (attribute (item items crate) "unconfined") [
+      | some _ ↦ inner_names "unconfined" of_std
+      | none ↦ []
+    ]
+    ++ of_std
+    ++ (item items (lang items "prelude")).bindings
+    ++ filter (λ it. same_namespace it.namespace macros) (item items 0).bindings
+
+-- The names that every module of a crate has.
+abbrev names_outside : (crate : Id) → List NameBinding
+names_outside crate =
+    let public = λ (spelling : Text) (target : Resolution). name_binding spelling [] target types in
+    public (text "crate") (to_item crate)
+      ∷ map (λ it. public (text it.0) (to_type it.1)) primitive_types
+    ++ crate_names crate
+    ++ prelude crate
+
+abbrev pub lookup_outside : (here : Item) → Namespace → Text → List NameBinding
+lookup_outside here namespace name =
+    elim (find (is_named namespace name) (names_outside here.crate)) [
+      | some it ↦ [ it ]
+      | none ↦ []
+    ]
+
+abbrev pub scopes_of : (here : Item) → List Item
+scopes_of here = map (item items) here.blocks ++ [ module_of here ]
+
+abbrev lookup_among : (here : Item) → Namespace → Text → (scopes : List Item) → List NameBinding
+lookup_among here namespace name [] = lookup_outside here namespace name
+lookup_among here namespace name (scope ∷ outer) =
+    elim (names_in here scope (is_named namespace name)) [
+      | [] ↦ lookup_among here namespace name outer
+      | found ↦ found
+    ]
+
+-- A scope's names, even those of its globs, shadow the ones outside.
+abbrev pub lookup_here : (here : Item) → Namespace → Text → List NameBinding
+lookup_here here namespace name = lookup_among here namespace name (scopes_of here)
+
+abbrev as_self : (scope : Item) → NameBinding
+as_self scope = name_binding (text "self") scope.visibility (to_item scope.id) types
+
+-- `prefix::name`. `super` may only follow `self` or `super`.
+abbrev lookup_in : (here : Item) (prefix : NameBinding) → Namespace → Text → List NameBinding
+lookup_in here prefix namespace name =
+    let scope = item_of prefix in
+    let may_go_up = is_named namespace (text "self") prefix && not (scope.id == scope.crate) in
+    if spells "super" name && may_go_up then [ as_self (item items scope.parent) ]
+    else if is_module_or_enum scope then names_in here scope (is_named namespace name)
+    else []
+
+mod _ (here : Item) (of_last_name : Namespace) where
+  abbrev namespace_before : (rest : List Segment) → Namespace
+  namespace_before rest = if is_empty rest then of_last_name else types
+
+  -- A path stops at its end, at an ambiguous name, after generic arguments, and before a name that
+  -- isn't in a module or an enum. So `Vec::new` stops at `Vec`.
+  abbrev resolve_rest :
+      (candidates : List NameBinding) → Segment → (rest : List Segment) → List Found
+  resolve_rest [ prefix ] segment (next ∷ rest) =
+      let candidates = lookup_in here prefix (namespace_before rest) next.name in
+      if is_bare segment && not (is_empty candidates)
+      then resolve_rest candidates next rest
+      else [ record { binding = prefix; segment = segment; rest = next ∷ rest } ]
+  resolve_rest candidates segment rest =
+      map (λ it. record { binding = it; segment = segment; rest = rest }) candidates
+
+  -- What follows a leading `::` starts at a dependency.
+  abbrev resolve_global : List Segment → List Found
+  resolve_global [] = []
+  resolve_global (first ∷ rest) =
+      let is_first = is_named (namespace_before rest) first.name in
+      resolve_rest (filter is_first (crate_names here.crate)) first rest
+
+  abbrev pub resolve_with :
+      (lookup_first : Namespace → Text → List NameBinding) → List Segment → List Found
+  resolve_with _ [] = []
+  resolve_with lookup_first (first ∷ rest) =
+      let namespace = namespace_before rest in
+      let self = as_self (module_of here) in
+      let candidates =
+        if is_named namespace first.name self then [ self ]
+        else if spells "super" first.name then lookup_in here self namespace first.name
+        else elim (crate_named first.name) [
+          | some root ↦ [ name_binding first.name [] (to_item root) types ]
+          | none ↦ lookup_first namespace first.name
+        ] in
+      if spells "::" first.name then resolve_global rest else resolve_rest candidates first rest
+
+  abbrev pub resolve_path : List Segment → Result Found
+  resolve_path path = the_one (resolve_with (lookup_here here) path)
+
+abbrev pub trait_named : (here : Item) → Ast Sort.path → Result (Item × Segment)
+trait_named here path = do
+  found ← resolve_path here types (unqualified path)
+  let trait = item_of found.binding
+  let is_hidden = any (λ it. is_generic here types it.name) (take 1 (unqualified path))
+  require (is_trait trait && is_empty found.rest && not is_hidden) "not a trait"
+  pure (trait, found.segment)
+
+abbrev pub traits_named : (scope : Item) → List Item
+traits_named scope =
+    filter is_trait (map item_of (names_in scope scope λ it. same_namespace it.namespace types))

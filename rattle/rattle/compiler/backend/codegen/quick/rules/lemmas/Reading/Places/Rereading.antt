@@ -1,0 +1,180 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR gives when it reads a value's bytes as another type.
+
+from Prim.Native.Nat use ℕ
+from Rattle.flat_rules.specs.Reading.Known use Code, IsSettled, Run, reader_of, this
+from Rattle.flat_rules.specs.Reading.Moving use Facts
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points, held_at
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use
+    encoded_as_image, image_has_bytes, image_of_decoded
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, at_fault, by_silent_step, unless_fault
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Statements use At
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use nans_are_unused
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, value_size
+from RattleDenotation.Context use Context, concrete, gives, type_layout
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleInstances.Thread use chooses
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Information use BytesBelow
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax
+from RattleLanguage.Value use Value, has_nan
+from RattleLists.Cases use same_some
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub reread : (old new : Layout) → Value → (nans : ℕ) → Option Value
+reread old new value nans =
+    cond (eqb old.size new.size) (bind (old.encode nans value) new.decode) none
+
+pub record IsReread (context : Context) (value : Value) (image : Mir.Bytes) (result : Value)
+    : Type 0 where
+  pub own : Mir.Bytes
+  pub is_image : IsImage context.declarations result own
+  pub same_size : value_size context.declarations result ≡ value_size context.declarations value
+  pub is_below : BytesBelow (value_size context.declarations value) own image
+
+pub rereads :
+    (context : Context) (from to : Syntax.Ty) (old new : Layout) (value result : Value)
+    (image : Mir.Bytes) (is_image : IsImage context.declarations value image)
+    → (type_layout context from ≡ some old) × (type_layout context to ≡ some new)
+    → reread old new value is_image.nans ≡ some result
+    → IsReread context value image result
+rereads context from to old new value result image is_image (has_old, has_new) found =
+    let declarations = context.declarations in
+    let (old_type, _, old_layout) = bind_found (concrete context from) _ has_old in
+    let (new_type, _, new_layout) = bind_found (concrete context to) _ has_new in
+    let (same_size, decoded) = cond_found (eqb old.size new.size) _ found in
+    let (bytes, encodes, decodes) = bind_found (old.encode is_image.nans value) _ decoded in
+    let (is_it, has_size) =
+      encoded_as_image declarations old_type old old_layout value is_image.nans image is_image
+        (rw encodes) in
+    let same : bytes ≡ image = same_some (sym encodes ∙ is_it) in
+    let sizes : new.size ≡ value_size declarations value = grind_qf only (same_size, has_size) in
+    let (own, is_own, own_size, below) =
+      image_of_decoded declarations new_type new new_layout result bytes
+        (λ i _. rw same (image_has_bytes declarations is_image i)) decodes in
+    record {
+      own = own;
+      is_image = is_own;
+      same_size = own_size ∙ sizes;
+      is_below = rw (← sizes, ← same) below;
+    }
+
+gives_found : (found : Option Value) → run_action (bind found gives) ≡ or_fault found
+gives_found none = refl
+gives_found (some _) = refl
+
+mod _ (it : Run) (scope : Scope) (known : Known) (now : MirState) (points : Points (this it).mid)
+    (code : Code it) (First : Facts) (next : Value → Computation) (from to : Syntax.Ty)
+    (value : Value) (image : Mir.Bytes)
+    (is_image : IsImage it.context.declarations value image) where
+  abbrev pub IsSince : MirState → Type 0
+  IsSince later =
+      (later.memory ≡ now.memory)
+      × (later.tables ≡ now.tables)
+      × (later.frames ≡ now.frames)
+      × (held_at it.call.frame now ≼ held_at it.call.frame later)
+
+  abbrev pub Rest : Type 1
+  Rest =
+      (later : MirState) (result : Value)
+      → IsSince later
+      → IsReread it.context value image result
+      → At (reader_of it) points (next result) later code First
+
+  mod _ (settled : IsSettled it scope known now) (rest : Rest) (old new : Layout)
+      (has : (type_layout it.context from ≡ some old)
+        × (type_layout it.context to ≡ some new)) where
+    found : (later : MirState)
+        → IsSince later
+        → At
+            (reader_of it)
+            points
+            (or_fault (reread old new value is_image.nans) >>= next)
+            later code First
+    found later since = unless_fault (reread old new value is_image.nans) next λ result is_result.
+        rest later result since
+          (rereads it.context from to old new value result image is_image has is_result)
+
+    by_nans : (is_open : Bool)
+        → has_nan value ≡ is_open
+        → At
+            (reader_of it)
+            points
+            (run_action (
+                cond is_open
+                  (some (choose ω (reread old new value)))
+                  (bind (reread old new value 0) gives))
+              >>= next)
+            now code First
+    by_nans true _ =
+        let onward = λ (nans : ℕ). or_fault (reread old new value nans) >>= next in
+        let waiting = choose ω onward in
+        as_tree (node-bind (choose ω λ nans. or_fault (reread old new value nans)) next) (record {
+          goes = λ is_running.
+              (by_silent_step {it = reader_of it} {points = points} {now = now}
+                  {tree = node waiting} {code = code} {Holds = First} (onward is_image.nans)
+                  settled.steady.is_laid_out
+                  (rw (root-node waiting) (chooses ω onward it.call.site.callers is_image.nans))
+                  λ later stepped. found later (stepped.memory, stepped.tables,
+                    stepped.frames ∙ rw (is_running, root-node waiting) refl,
+                    stepped.holds_more)).goes
+                is_running;
+        })
+    by_nans false has_none =
+        let (ty, _, has_layout) = bind_found (concrete it.context from) _ has.0 in
+        let same : reread old new value 0 ≡ reread old new value is_image.nans = rw (
+          nans_are_unused it.context.declarations (is_for_x86 (reader_of it)) ty old is_image.nans
+            value has_layout has_none) in
+        as_tree
+          (ap (λ tree. tree >>= next) (gives_found _) ∙ ap (λ own. or_fault own >>= next) same)
+          (found now (refl, refl, refl, λ _. omega only))
+
+  -- MIR may choose the bits of NaNs first.
+  pub rereading :
+      IsSettled it scope known now
+      → Rest
+      → At
+          (reader_of it)
+          points
+          (run_action (intrinsic_action it.context (Syntax.transmute from to) [ value ]) >>= next)
+          now code First
+  rereading settled rest = by_layouts _ _ refl refl
+    where
+      by_layouts : (first second : Option Layout)
+          → type_layout it.context from ≡ first
+          → type_layout it.context to ≡ second
+          → At
+              (reader_of it)
+              points
+              (run_action (
+                  bind first λ old. bind second λ new.
+                    cond
+                      (has_nan value)
+                      (some (choose ω (reread old new value)))
+                      (bind (reread old new value 0) gives))
+                >>= next)
+              now code First
+      by_layouts (some old) (some new) has_old has_new =
+          by_nans settled rest old new (has_old, has_new) _ refl
+      by_layouts (some _) none _ _ = as_tree (fault-bind next) at_fault
+      by_layouts none _ _ _ = as_tree (fault-bind next) at_fault

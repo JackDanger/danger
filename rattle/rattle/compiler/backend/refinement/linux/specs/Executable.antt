@@ -1,0 +1,398 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The theorem about an executable: on x86-64 Linux, it does only what its MIR allows.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.linux.specs.NewMemory use WaitsForReturn
+from Rattle.linux.specs.Observe use
+    LinuxEvent, are_map_flags, is_file_advice, is_file_map, is_page_advice, observe, request_of,
+    sizes_stack
+from Rattle.linux.specs.Rights use HasRights
+from Rattle.linux.specs.Settings use launched
+from Rattle.linux.specs.Subset use KeepsToSubset
+from Rattle.linux.specs.Vdso use ListsClock
+from Rattle.x86_processor.specs.Subset use HasAvx512
+from RattleBehavior.Behavior use
+    Allows, Explains, HangingCalls, IsSafe, MayReach, Snapshot, Source, StartsIn
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Locals use LocalsNeed
+from RattleDenotation.Operations use
+    Builtin, advise_file, call, map_file, on_world, plain, remap_pages, spawn, system_call, wait,
+    wake
+from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value
+from RattleLinux.SystemCalls use
+    has_report_form, is_plain_select, is_plain_socket, kinds_named, lacks_address, linux_calls,
+    name_for, reads_own_limit, same_name
+from RattleLinux.Translation use Kind
+from RattleLinuxDescriptors.Table use IsRunFrom
+use RattleMachine.Fairness as Mir
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Chip.Claim use Evidence
+from X86.Config.Feature use avx, avx2, bmi1, bmi2, fma, lzcnt, popcnt, sse3, sse41, sse42, ssse3
+from X86.Init use eqBits, ◌#◌, ◌&&&◌, ◌==◌, ◌|||◌
+from X86.Isa use x86Isa
+from X86.Std.List use all, ◌∈◌
+from X86User.Abi.Commands use RLIMIT_STACK
+use X86User.Abi.Elf
+from X86User.Abi.Elf use File
+from X86User.Abi.Flags use MADV_DONTNEED
+from X86User.Abi.Signal use
+    SIGABRT, SIGKILL, SIGPIPE, SIGQUIT, SIGRTMIN, SIGXCPU, SIGXFSZ, SIG_UNBLOCK
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use
+    Sysno, clone, epoll_pwait, epoll_pwait2, exit, exit_group, futex, getpid, getrlimit, gettid,
+    madvise, mmap, mremap, munmap, ppoll, prlimit64, pselect6, pwritev2, rt_sigaction,
+    rt_sigprocmask, sched_yield, socket, socketpair, sysinfo, tgkill
+from X86User.Correct use Start
+from X86User.Linux.Execve.Loaded use Launch, Launch-loose, Launch-valid, loadable
+from X86User.Linux.External.Marshal use argNat
+use X86User.Linux.Host
+from X86User.Linux.Host use Host
+from X86User.Linux.Interface use
+    ExitStatus, Request, Request-Reply, WorldAction, interface, killed, sigprocmask, started,
+    syscall, threadId
+from X86User.Linux.Kernel use kernel
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Signal.Pending use sigismember
+from X86User.Linux.State use FdState, Scope-alone, State, Vdso, eqFdState
+from X86User.Machine.Closed use Closed
+from X86User.Machine.Interface use OrError, U64, act, notice, reply
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.Properties use Defined, Reachable, Run, Run-Fair
+from X86User.Machine.UserConfig use Supports, UserConfig
+from X86User.Machine.World use World
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## What is assumed
+
+abbrev pub low_halves : (args : List U64) → List ℕ
+low_halves args = map (λ it. toNat it % 2 ^ 32) args
+
+-- A command is in its register's low half, but an address is all of its own.
+abbrev pub name_in : (number : ℕ) (args : List U64) → Option String
+name_in number args = name_for number (low_halves args) (lacks_address number (map toNat args))
+
+-- No `u32` has anything in its register's upper half, which Linux ignores but a filter sees.
+abbrev pub are_clear : List Kind → (words : List ℕ) → Bool
+are_clear (Kind.narrow ∷ kinds) (word ∷ words) = ltb word (2 ^ 32) && are_clear kinds words
+are_clear (_ ∷ kinds) (_ ∷ words) = are_clear kinds words
+are_clear _ _ = true
+
+-- Only argument 1, the address of its list, varies between reports.
+abbrev pub name_or_report : (number : ℕ) (args : List U64) → Option String
+name_or_report number args =
+    cond
+      (eqb number (Sysno.number pwritev2) && has_report_form (map (argNat args) [ 0, 2, 3, 4, 5 ]))
+      (some "report") (name_in number args)
+
+-- The calls that carry out an operation of MIR.
+abbrev pub IsCallFor : Builtin → Sysno → (args : List U64) → Type 0
+IsCallFor (on_world (plain (map_pages _))) it args =
+    (it ≡ mmap) ⊎ (it ≡ madvise) × (is_page_advice (argNat args 2) ≡ true)
+IsCallFor (on_world (plain (unmap_pages _ _))) it args =
+    (it ≡ munmap) ⊎ (it ≡ madvise) × (argNat args 2 ≡ MADV_DONTNEED)
+IsCallFor (on_world (remap_pages _ _ _)) it _ = it ≡ mremap
+IsCallFor (on_world (map_file _ _ _)) it args = (it ≡ mmap) × (is_file_map (argNat args 2) (argNat args 3) ≡ true)
+IsCallFor (on_world (advise_file _ _ advice)) it args =
+    (it ≡ madvise) × (argNat args 2 ≡ advice) × (is_file_advice advice ≡ true)
+IsCallFor (on_world (wait _ _ false)) it _ = it ≡ futex
+IsCallFor (on_world (wait _ _ true)) it _ = it ∈ [ futex, sched_yield ]
+IsCallFor (on_world (wake _ _)) it _ = it ≡ futex
+-- A thread gets a stack, and frees it when it ends.
+IsCallFor (spawn _ _) it _ = it ∈ [ mmap, clone, munmap, exit ]
+IsCallFor (system_call name operands) it args =
+    elim (same_name name "end_by_signal") as (λ _. Type 0) [
+      | true ↦ it ∈ [ rt_sigprocmask, getpid, gettid, tgkill, exit_group ]
+      | false ↦
+          (name_or_report (Sysno.number it) args ≡ some name)
+          × (are_clear (kinds_named name) (map toNat args) ≡ true)
+    ]
+IsCallFor _ _ _ = ⊥
+
+-- Any executable may size and grow its stack, ignore SIGPIPE and exit. `rt_sigprocmask` has no
+-- operation 3, so it just reads an address, which grows the stack.
+abbrev pub IsAlwaysNeeded : Sysno → (args : List U64) → Type 0
+IsAlwaysNeeded it args =
+    (it ∈ [ sysinfo, getrlimit, rt_sigaction, exit_group ])
+    ⊎ ((it ≡ rt_sigprocmask) × (argNat args 0 ≡ 3))
+
+-- Other calls are only for what its MIR can reach.
+abbrev pub NeedsCall : Source → Sysno → (args : List U64) → Type 0
+NeedsCall source it args =
+    IsAlwaysNeeded it args
+    ⊎ ((operation : Builtin) × MayReach source operation × IsCallFor operation it args)
+
+-- Only private memory, advice to use huge pages, not to or to discard pages, plain threads, private
+-- waits and wakes, SIGPIPE's action, the stack's limit and plain sockets. No wait takes a signal
+-- mask and no call gives one, since the trace wouldn't show it.
+abbrev pub is_usual_use : Sysno → (args : List U64) → Bool
+is_usual_use mmap args =
+    eqb (argNat args 2) 3 && are_map_flags (argNat args 3) || is_file_map (argNat args 2) (argNat args 3)
+is_usual_use mremap args = eqb (argNat args 3) 1
+is_usual_use madvise args =
+    is_page_advice (argNat args 2) || eqb (argNat args 2) MADV_DONTNEED || is_file_advice (argNat args 2)
+is_usual_use clone args = eqb (argNat args 0) 0x50f00
+is_usual_use futex args = eqb (argNat args 1) 128 || eqb (argNat args 1) 129
+is_usual_use rt_sigaction args = eqb (argNat args 0) SIGPIPE
+is_usual_use getrlimit args = eqb (argNat args 0) RLIMIT_STACK
+is_usual_use rt_sigprocmask args = eqb (argNat args 2) 0
+is_usual_use socket args = is_plain_socket (low_halves args)
+is_usual_use socketpair args = is_plain_socket (low_halves args)
+is_usual_use ppoll args = eqb (argNat args 3) 0
+is_usual_use epoll_pwait args = eqb (argNat args 4) 0
+is_usual_use epoll_pwait2 args = eqb (argNat args 4) 0
+is_usual_use pselect6 args = is_plain_select (argNat args 0 % 2 ^ 32) (argNat args 5)
+is_usual_use prlimit64 args =
+    reads_own_limit (argNat args 0 % 2 ^ 32) (argNat args 1 % 2 ^ 32) (argNat args 2)
+is_usual_use _ _ = true
+
+-- A machine that the model's own claim about real systems covers, and a way of starting a file.
+pub record IsHost (source : Source) (host : Host) (launch : Launch) : Type 0 where
+  pub evidence : Evidence
+  pub is_modeled : Host.Valid host evidence
+  pub has_features :
+      Supports host.config [ sse3, ssse3, sse41, sse42, popcnt, lzcnt, bmi1, bmi2, avx, avx2, fma ]
+  pub enables_avx : host.osxsave && host.xcr0.sse && host.xcr0.avx ≡ true
+  pub has_avx512 : source.config.uses_avx512 ≡ true → HasAvx512 host.config
+  pub lets_sigpipe_in : sigismember launch.blocked SIGPIPE ≡ false
+  -- Any real launch can be described so. It turns off the model's optional rules and lets EPERM
+  -- refuse a call, which only allows more replies.
+  pub is_loose : Launch-loose launch ≡ true
+  pub is_unfiltered : (call : Sysno) (args : List U64)
+      → NeedsCall source call args
+      → is_usual_use call args ≡ true
+      → launch.seccomp (Sysno.number call) args ≡ none
+  -- So RDTSC has to be on, or the model lists no clock.
+  pub lists_clock : (vdso : Vdso) (operands : List Value)
+      → host.vdsoFile ≡ some vdso
+      → MayReach source (system_call "clock_gettime" operands)
+      → ListsClock vdso
+
+abbrev pub is_at_most_sigpipe : (signal : Option ℕ) → Bool
+is_at_most_sigpipe (some signal) = eqb signal SIGPIPE
+is_at_most_sigpipe none = true
+
+abbrev pub MayReply : (request : Request) → Request-Reply request → Type 0
+MayReply (syscall _ _ _) answer = is_at_most_sigpipe answer.signal ≡ true
+MayReply _ _ = Unit
+
+abbrev pub will_reply : HangingCalls → Request → Bool
+will_reply may_hang (syscall number args _) =
+    let it = request_of number args in
+    sizes_stack number args || not (may_hang it.name it.arguments)
+will_reply _ _ = true
+
+pub record Subscription : Type 0 where
+  pub signals : U64  -- blocked before the process started a thread, so every thread inherits that
+  pub muted : U64  -- blocked or ignored at the start
+  pub has_thread_id : Bool  -- the world has given it one, for a thread that it is starting
+  pub has_threads : Bool
+  pub has_blocked_late : Bool  -- after it started a thread
+  pub kills : List (U64 × ℕ)  -- the process and number of each fatal signal that was sent
+
+-- Of those that are blocked at the start, only the ones that `may_block` allows count.
+abbrev pub subscription_at : Launch → Subscription
+subscription_at launch = record {
+  signals = launch.blocked &&& 0xffff_ffff_0800_4a07 # 64;
+  muted = launch.blocked ||| launch.ignored;
+  has_thread_id = false;
+  has_threads = false;
+  has_blocked_late = false;
+  kills = [];
+}
+
+-- By default these kill and dump no core, and no fault raises one: SIGHUP, SIGINT, SIGUSR1,
+-- SIGUSR2, SIGALRM, SIGTERM, SIGSTKFLT, SIGVTALRM, SIGPROF, SIGIO, SIGPWR and the real-time ones.
+abbrev pub terminates : (signal : ℕ) → Bool
+terminates signal =
+    any (eqb signal) [ 1, 2, 10, 12, 14, 15, 16, 26, 27, 29, 30 ] || leb SIGRTMIN signal
+
+-- By default these dump core, and no fault raises one either.
+abbrev pub dumps_core : (signal : ℕ) → Bool
+dumps_core signal = any (eqb signal) [ SIGQUIT, SIGABRT, SIGXCPU, SIGXFSZ ]
+
+-- Process 1 ignores all but SIGKILL.
+abbrev pub is_fatal : Subscription → (pid : U64) (signal : ℕ) → Bool
+is_fatal it pid signal =
+    eqb signal SIGKILL
+    || (terminates signal || dumps_core signal && not it.has_thread_id)
+      && not (sigismember it.signals signal || sigismember it.muted signal)
+      && not (pid == 1 # 64 || it.has_blocked_late)
+
+abbrev pub may_dump : Subscription → Bool
+may_dump it = any (λ (kill : U64 × ℕ). dumps_core kill.1) it.kills
+
+-- So no run has both a second thread and a fatal signal that dumps core.
+abbrev pub MayGrant : Subscription → (request : Request) → Request-Reply request → Type 0
+MayGrant it threadId (OrError.ok _) = may_dump it ≡ false
+MayGrant _ _ _ = Unit
+
+abbrev pub after_act : Subscription → Option WorldAction → Subscription
+after_act it (some (WorldAction.signal pid details)) = record it {
+  kills = cond (is_fatal it pid details.signo) ((pid, details.signo) ∷ it.kills) it.kills;
+}
+after_act it _ = it
+
+-- Any change of the mask but a block counts as a crash.
+abbrev pub hear : Subscription → LinuxEvent → Subscription
+hear it (notice _ (sigprocmask how set)) =
+    cond (eqb how SIG_UNBLOCK) it (
+      cond it.has_threads (record it { has_blocked_late = true })
+        (record it { signals = it.signals ||| set }))
+hear it (reply _ threadId (OrError.ok _)) = record it { has_thread_id = true }
+hear it (notice _ (started _ _)) = record it { has_threads = true }
+hear it (act action) = after_act it (some action)
+hear it _ = it
+
+-- A fatal signal may arrive at any time. So may one of `signals`, and a read may take it. Taking
+-- signal 0 only looks.
+-- A futex call may serve its waiters in any order, as under a real-time policy.
+abbrev pub may_act : Subscription → Option WorldAction → Bool
+may_act it (some (WorldAction.signal pid details)) =
+    is_fatal it pid details.signo || sigismember it.signals details.signo
+may_act it (some (WorldAction.take _ _ signal)) = eqb signal 0 || sigismember it.signals signal
+may_act _ (some (WorldAction.wakeOrder _ _)) = true
+may_act _ _ = false
+
+-- The world may give any answer to a system call, and a write may raise SIGPIPE. It may kill the
+-- process, but never has to, and it may order wakes. No other signal arrives without a
+-- subscription, and nothing changes the process's memory or stack limit. So this assumes that the
+-- process has no special file open, such as `/proc/self/mem`. No proof checks that.
+abbrev pub outside : HangingCalls → World interface Subscription
+outside may_hang = record {
+  Initial = λ _ _. Unit;
+  input = hear;
+  describes = λ _ _ _. true;
+  Replies = λ before thread request answer after.
+      MayReply request answer
+      × (after ≡ hear before (reply thread request answer))
+      × MayGrant before request answer;
+  willReply = λ _ _. will_reply may_hang;
+  Samples = λ before _ _ _ after. after ≡ before;
+  Moves =
+      λ before _ action after. (may_act before action ≡ true) × (after ≡ after_act before action);
+  willMove = λ _ _. false;
+}
+
+-- ## What is proved
+
+abbrev pub Process : Type 0
+Process = Closed interface State Subscription
+
+abbrev pub IsStart : Host → HangingCalls → File → Launch → Process → Type 0
+IsStart host may_hang file launch =
+    Start host (record (outside may_hang) { Initial = λ _ it. it ≡ subscription_at launch }) file
+      launch
+
+abbrev pub has_sent : Subscription → (pid : U64) → Option ExitStatus → Bool
+has_sent world pid (some (killed signal)) =
+    any (λ (it : U64 × ℕ). it.0 == pid && eqb it.1 signal) world.kills
+has_sent _ _ _ = false
+
+-- It died of a fatal signal that the world sent it. Without one, such a death is a crash.
+abbrev pub was_killed : Process → Bool
+was_killed process = has_sent process.world process.kernel.pid process.status
+
+abbrev pub snapshot : Process → Snapshot
+snapshot process = observe (was_killed process) process.machine process.trace
+
+-- A process that exits or traps after a fatal signal is sent wasn't killed.
+abbrev pub IsNeverKilled : (state : ℕ → Process) → Type 0
+IsNeverKilled state = (time : ℕ) → was_killed (state time) ≡ false
+
+-- Some run of MIR looks like this at some time.
+abbrev pub MayShow : Source → Snapshot → Type 0
+MayShow source seen = ∥ (
+    (run : Mir.Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
+    × Explains source run time seen) ∥₁
+
+abbrev pub is_open : State → (descriptor : ℕ) → Bool
+is_open kernel descriptor = elim kernel.fds [
+  | some table ↦ Table.get table.slots descriptor == FdState.live
+  | none ↦ false
+]
+
+-- The allocator may put a mapping wherever it fits. `Allocator.any` gives the model's own `linux`.
+abbrev pub linux_with : Allocator → Kernel interface State
+linux_with allocator = kernel (record allocator { demandPaged = false }) Scope-alone
+
+pub record RunsAs (source : Source) (host : UserConfig) (may_hang : HangingCalls) (start : Process)
+    (linux : Kernel interface State) : Type 0 where
+  -- No run does anything that the model doesn't describe.
+  pub is_defined : Defined x86Isa host linux (outside may_hang) start
+  pub keeps_to_subset : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → KeepsToSubset source.config.uses_avx512 host now.machine
+  -- No instruction needs a page for data that isn't promised to its thread.
+  pub has_rights : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → HasRights linux now.machine
+  -- No thread uses a page that the kernel is still opening for another.
+  pub waits_for_return : WaitsForReturn host linux (outside may_hang) start
+  -- The model's kernel keeps a table of descriptors, which starts as `launch.descriptors`.
+  pub follows_table : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → IsRunFrom (is_open start.machine.kernel) (snapshot now).trace
+  -- On any run, even one that is killed.
+  pub is_explained : (now : Process)
+      → Reachable x86Isa host linux (outside may_hang) start now
+      → MayShow source (snapshot now)
+  pub is_allowed : (run : Run x86Isa host linux (outside may_hang) start)
+      → Run-Fair run
+      → IsNeverKilled run.state
+      → Allows source may_hang λ time. snapshot (run.state time)
+
+-- The model's claim may not hold of code that changes itself.
+abbrev pub HasNoWritableCode : File → Type 0
+HasNoWritableCode file =
+    (elf : Elf.Elf)
+    → Elf.parse file ≡ some elf
+    → (all elf.segments (λ it. not (it.writable && it.executable)) ≡ true)
+      × (elf.executableStack ≡ false)
+
+pub record IsExecutableOf (source : Source) (file : File) : Type 0 where
+  pub loads : (launch : Launch) → Launch-valid launch ≡ true → loadable file launch ≡ true
+  pub no_writable_code : HasNoWritableCode file
+  pub locals_size : ℕ
+  pub locals_need_it : LocalsNeed source.program.declarations locals_size
+  pub runs : (host : Host) (launch : Launch) (may_hang : HangingCalls) (start : Process)
+      → IsSafe (launched launch locals_size source)
+      → IsHost (launched launch locals_size source) host launch
+      → IsStart host may_hang file launch start
+      → (allocator : Allocator)
+      → RunsAs
+          (launched launch locals_size source)
+          host.config may_hang start
+          (linux_with allocator)
+
+-- What the compiler proves.
+pub record IsCompiledFrom (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
+    (file : File) : Type 0 where
+  -- Otherwise `IsSafe` could fail with no fault, and then any file would do.
+  pub is_for_linux : (program.declarations.target ≡ x86_64) × (program.system_calls ≡ linux_calls)
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  pub is_executable :
+      IsExecutableOf
+        (record {
+          program = program;
+          main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
+          config = defaults;
+        })
+        file

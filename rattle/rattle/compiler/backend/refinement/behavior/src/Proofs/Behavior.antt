@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What an allowed behavior inherits from its MIR.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleBehavior.Behavior use
+    Behavior, Explanation, HangingCalls, Shows, Source, StartsIn, Status, crashed, deadlocked,
+    has_aborted, has_exited, has_returned, has_signalled, is_deadlocked, is_running, outlives_signal,
+    running
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use user_abort
+from RattleMachine.Fairness use NeverHalts, Run
+from RattleMachine.Machine use
+    Deadlocked, State, Step, Steps, first_step, halted, no_steps, pauses, running, schedules,
+    wakes_up
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, ◌≡◌
+
+mod _ {program : Program} where
+  pub last_step : {a b c : State} → Steps program a b → Step program b c → Steps program a c
+  last_step (no_steps _) last = first_step last (no_steps _)
+  last_step (first_step first rest) last = first_step first (last_step rest last)
+
+abbrev pub IsRunning : State → Type 0
+IsRunning (running _ _) = Unit
+IsRunning (halted _ _) = ⊥
+
+abbrev pub IsUnfinished : Status → Type 0
+IsUnfinished running = Unit
+IsUnfinished deadlocked = Unit
+IsUnfinished _ = ⊥
+
+was_running : {program : Program} {before after : State}
+    → Step program before after
+    → IsRunning after
+    → IsRunning before
+was_running (schedules _ _ _ _ _ _ _) _ = tt
+was_running (wakes_up _ _ _ _) _ = tt
+was_running (pauses _) still = still
+
+mod _ {program : Program} (run : Run program) where
+  pub steps_to : (time : ℕ) → Steps program (run.state 0) (run.state time)
+  steps_to zero = no_steps _
+  steps_to (suc time) = last_step (steps_to time) (run.step time)
+
+  pub ran_earlier :
+      (early late : ℕ) → early ≤ late → IsRunning (run.state late) → IsRunning (run.state early)
+  ran_earlier early zero order still =
+      let same : 0 ≡ early = omega in subst (λ it. IsRunning (run.state it)) same still
+  ran_earlier early (suc late) order still =
+      let cases : (suc late ≡ early) ⊎ (early ≤ late) = omega in
+      elim cases [
+        | inl same ↦ subst (λ it. IsRunning (run.state it)) same still
+        | inr less ↦ ran_earlier early late less (was_running (run.step late) still)
+      ]
+
+running_parts : (state : State)
+    → IsRunning state
+    → (threads : List Thread) × (world : World) × (state ≡ running threads world)
+running_parts (running threads world) _ = (threads, world, refl)
+running_parts (halted _ _) never = absurd never
+
+pub never_halts : {program : Program} (run : Run program)
+    → ((time : ℕ) → IsRunning (run.state time))
+    → NeverHalts run
+never_halts run endless time = running_parts (run.state time) (endless time)
+
+-- What a status says of the state that shows it.
+abbrev pub Means : Status → State → Type 0
+Means running state = IsRunning state
+Means deadlocked state = Deadlocked state
+Means crashed _ = ⊥
+Means _ state = ¬ (IsRunning state)
+
+pub shows_means : {state : State} {status : Status} {trace : List Event}
+    → Shows state status trace
+    → Means status state
+shows_means is_running = tt
+shows_means (is_deadlocked stuck) = stuck
+shows_means (has_aborted {kind = user_abort}) = λ never. never
+shows_means has_aborted = λ never. never
+shows_means has_returned = λ never. never
+shows_means (has_exited _ _ _ _ _) = λ never. never
+shows_means (has_signalled _ _ _ _ _) = λ never. never
+shows_means (outlives_signal _ _ _ _ _) = λ never. never
+
+unfinished_runs :
+    (status : Status) (state : State) → IsUnfinished status → Means status state → IsRunning state
+unfinished_runs _ (running _ _) _ _ = tt
+unfinished_runs running (halted _ _) _ never = never
+unfinished_runs deadlocked (halted _ _) _ never = never
+unfinished_runs _ (halted _ _) never _ = never
+
+mod _ {source : Source} {may_hang : HangingCalls} {behavior : Behavior}
+    (it : Explanation source may_hang behavior) where
+  -- So whatever holds of every trace and outcome of MIR holds of the executable's.
+  pub keeps_safety : (time : ℕ)
+      → (first last : State) × StartsIn source first
+        × Steps source.program first last
+        × Shows last (behavior time).status (behavior time).trace
+  keeps_safety time = (_, _, it.starts, steps_to it.run (it.clock time), (it.explains time).0)
+
+  pub status_means : (time : ℕ) (status : Status)
+      → (behavior time).status ≡ status
+      → Means status (it.run.state (it.clock time))
+  status_means time _ same =
+      subst (λ status. Means status (it.run.state (it.clock time))) same
+        (shows_means (it.explains time).0)
+
+  pub never_crashes : (time : ℕ) → ¬ ((behavior time).status ≡ crashed)
+  never_crashes time = status_means time crashed
+
+  -- If the executable never ends, neither does some fair run of MIR.
+  pub keeps_termination :
+      ((time : ℕ) → IsUnfinished (behavior time).status)
+      → (time : ℕ) → IsRunning (it.run.state time)
+  keeps_termination endless time =
+      let later = it.never_stops time in
+      ran_earlier it.run time (it.clock later.0) later.1
+        (unfinished_runs _ _ (endless later.0) (shows_means (it.explains later.0).0))

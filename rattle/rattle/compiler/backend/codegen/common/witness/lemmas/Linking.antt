@@ -1,0 +1,402 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's routines and constants, the code, a trap and a function that returns, one after another.
+
+pub mod Routines
+pub mod Listing
+pub mod Layout
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Follows use Follows
+from Rattle.assembler.specs.Loaded use HasText, IsLoaded
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip, x86_follows
+from Rattle.o3_interface.specs.Compiled use IsVersion3, X86
+from Rattle.o3_witness.specs.Lemmas.Linking.Layout use
+    address_of, cache_address, cache_bytes, constants_fit, has_code, has_constants, has_no_stubs,
+    has_return, has_routine, has_trap, linked, nothing_follows, settings_are_there, settings_hold,
+    stack_address, stack_bytes, text, text_is_low
+pub from Rattle.o3_witness.specs.Lemmas.Linking.Layout use
+    code_address, others_address, trap_address
+from Rattle.o3_witness.specs.Lemmas.Linking.Routines use
+    is_compare_routine, is_copy_routine, is_fill_routine, is_remainder_routine, listings_are_few,
+    routine_in
+from Rattle.o3_witness.specs.Witness use HasNoStubs, IsPlain, IsSmall, Link, no_needs
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Name,
+    symbol-Symbol as Symbol
+from Rattle.table_linking.specs.Lemmas.Theorem use links_tables
+from Rattle.table_linking.specs.Loaded use Loaded, built_in_symbol, executable_of
+from Rattle.table_linking.specs.Objects use Choices, Defines
+from Rattle.tables.specs.Linking use HasListing, HasRuntime, HasSettings
+from Rattle.tables.specs.Listings use listed
+from Rattle.tables.specs.Stubs use read_variant_lines, write_tag_lines
+from Rattle.x64_backend.specs.SystemCalls use system_call_id
+from Rattle.x64_linking.specs.Lemmas.Runtime use
+    cache_growth, has_shared_words, has_table_runtime, holds_word
+from Rattle.x64_linking.specs.Lemmas.Words use HasLinkedTables
+from Rattle.x64_refinement.specs.Convention use not_passed
+from Rattle.x64_refinement.specs.Linking use IsLinked, Linking, cache_of, symbol_for
+from Rattle.x86_processor.specs.Instruction use Host
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Updates
+from RattleFunction.Processor use Setting
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Value use Provenance, to_c_function
+use RattleTableAssembly.Assembly
+from RattleTableAssembly.Listings use listings
+from RattleTableCache.Instance use starts_zeroed
+from RattleTableCache.Proofs use reachable_is_a_cache, word_of_fits
+from RattleTableCache.Reads use awaited_word, cache_has_tables
+from RattleTables.BuiltIn use built_in_bytes
+use RattleTables.Encoding
+from RattleTables.Executable use Executable, code_for
+from RattleTables.Proofs.BuiltIn use has_built_in
+from RattleTables.Requests use Needs
+from RattleTables.Stored use Tables
+from RattleTables.Table use Item, function_item
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record IsAlone {machine : Host} {program : Program} {id : FunctionId} {code : Code}
+    (it : Link machine program id code) : Type 1 where
+  pub has_code_address : it.linked.address (Symbol.Function id) ≡ code_address
+  pub has_trap_address : it.linked.address (Symbol.Runtime Runtime.Overflow) ≡ trap_address
+  pub has_others_address : (other : FunctionId)
+      → ¬ (other ≡ id)
+      → it.linked.address (Symbol.Function other) ≡ others_address
+  pub others_return : HasText it.linked.text others_address [ 0xc3 ]
+  pub copy_is_below : it.linked.address (Symbol.Runtime Runtime.Copy) < code_address
+  pub nothing_follows : it.x86.setting.image.bytes (code_address + length code.bytes) ≡ none
+
+abbrev plain_needs : Item → Option Needs
+plain_needs (function_item _) = some no_needs
+plain_needs _ = none
+
+-- No recipes, globals, thunks or descriptors.
+abbrev no_choices : Choices
+no_choices = record {
+  needs = plain_needs;
+  has_recipe = λ _. false;
+  has_globals = λ _. false;
+  has_thunk = λ _. false;
+  has_descriptor = λ _. false;
+  copies = λ _. [];
+  startup = [];
+}
+
+abbrev constants : Definition
+constants = record {
+  declaration = record { symbol = built_in_symbol; name = []; interface = [] };
+  contents = Kinds.Constant (record { bytes = built_in_bytes; pointers = []; align = 8 });
+}
+
+is_constants : {symbol : Name} {contents : Contents}
+    → Defines [ constants ] symbol contents
+    → (built_in_symbol ≡ symbol) × (constants.contents ≡ contents)
+is_constants defines = elim defines.is_listed [
+  | inl same ↦ (rw same at defines.has_symbol, rw same at defines.has_contents)
+  | inr never ↦ absurd never
+]
+
+mod _ (program : Program) (id : FunctionId) (code : Code) where
+  abbrev loaded : Loaded
+  loaded = record {
+    program = program;
+    linked = linked id code;
+    cache = range cache_address cache_bytes;
+    shortcut_words = range cache_address 0;
+    byte = text id code;
+  }
+
+  abbrev executable : Executable
+  executable = executable_of loaded no_choices [ constants ]
+
+  abbrev IsConstant : Provenance → Type 0
+  IsConstant (to_c_function origin other) = origin ≡ address_of id (Symbol.Function other)
+  IsConstant _ = ⊥
+
+  abbrev setting : Setting
+  setting = record {
+    program = program;
+    image = record {
+      bytes = text id code;
+      code = range 0 cache_address;
+      entry = λ routine.
+          bind (symbol_for system_call_id (λ _. false) (code_for executable) routine)
+            λ symbol. some (address_of id symbol);
+      static_address = λ static. address_of id (Symbol.Static static);
+      thread_local_offset = λ _ _ _. none;
+      cache_words = range cache_address 0;
+      table_space = range cache_address cache_bytes;
+      instance = λ _. [];
+    };
+    stack = range stack_address stack_bytes;
+    thread_pointer = 0;
+  }
+
+  has_own_address : address_of id (Symbol.Function id) ≡ code_address
+  has_own_address = grind_qf
+
+  has_table_routine :
+      IsPlain program
+      → (index : ℕ) → (index < 256) × ¬ (index ≡ 253)
+      → HasListing executable
+          (linked id code)
+          index
+          (routine_in (suc (suc (suc (suc (suc index))))))
+  has_table_routine is_plain index is_small =
+      let same : index % 256 ≡ index = omega only is_small in
+      let it = has_routine id code (suc (suc (suc (suc (suc index))))) (omega only is_small) in
+      rw (same, is_plain.has_limits)
+        (record {
+          offset = it.offset;
+          has_label = it.has_label;
+          to = it.to;
+          meets = (λ name. name, it.meets);
+        })
+
+  has_procedure :
+      IsPlain program
+      → (index : ℕ) (body : Assembly.Code) → get_elem? listings index ≡ some body
+      → HasListing executable (linked id code) index (listed body [])
+  unfolding routine_in
+  has_procedure is_plain index body found =
+      let is_early : index < 253 =
+        grind_qf only (found, get_elem?-eq-none listings {n = index}, listings_are_few) in
+      let is_listing : (eqb index 254 ≡ false) × (eqb index 255 ≡ false) = grind_qf only is_early in
+      let same : routine_in (suc (suc (suc (suc (suc index))))) ≡ listed body [] =
+        rw (is_listing.0, is_listing.1, found) in
+      subst (HasListing executable (linked id code) index) same
+        (has_table_routine is_plain index (omega only is_early))
+
+  mod _ (is_plain : IsPlain program) (is_small : IsSmall code) where
+    tables_are_linked : Encoding.IsLinked executable
+    tables_are_linked =
+        let words = has_built_in executable is_plain.is_for_x86 (has_constants id code) in
+        links_tables loaded no_choices [ constants ]
+          (record {
+            recipe = λ _ never. absurd (cc only never);
+            globals = λ _ never. absurd (cc only never);
+            only_code = λ _. (refl, refl);
+            startup = λ _ never. absurd never;
+            descriptor = λ _ never. absurd (cc only never);
+            ids_differ = λ _ _ never _ _ _. absurd (cc only never);
+          })
+          (record {
+            is_placed = record {
+              is_x86_64 = is_plain.is_for_x86;
+              cache_fits = omega only;
+              words_fit = omega only;
+              bytes_fit =
+                  λ address n found. grind_qf only (text_is_low id code is_small address n found);
+              are_apart = refl;
+            };
+            cache_fits = omega only;
+            depth_fits = rw is_plain.has_limits (omega only);
+            is_mapped = omega only;
+            has_text = λ _ _ found. found;
+            code = λ _ _ defines. absurd (cc only (is_constants defines).1);
+            are_apart =
+                λ _ _ _ _ first second. inl (sym (is_constants first).0 ∙ (is_constants second).0);
+            are_aligned = λ _ _ defines.
+                inr (ap (λ it. address_of id it % 16) (sym (is_constants defines).0));
+            words = λ _ _ defines. absurd (cc only (is_constants defines).1);
+            descriptor = λ _ never. absurd (cc only never);
+            descriptor_words = λ _ never. absurd (cc only never);
+            built_in = (constants.contents,
+                record {
+                  it = constants;
+                  is_listed = inl refl;
+                  has_symbol = refl;
+                  has_contents = refl;
+                },
+                constants_fit.1);
+            built_in_words = record {
+              has_scalar = words.has_scalar;
+              has_zero = words.has_zero;
+              has_no_layout = words.has_no_layout;
+              has_power = words.has_power;
+            };
+          })
+
+    abbrev linking : Linking
+    linking = record {
+      declared = λ _. record { parameters = []; result = not_passed };
+      executable = executable;
+      growth = cache_growth tables_are_linked;
+      IsConstant = IsConstant;
+      system_call_id = system_call_id;
+      has_thunk = λ _. false;
+    }
+
+    is_linked : IsLinked linking (linked id code) setting
+    is_linked = record {
+      has_code =
+          λ address n found. (found, grind_qf only (text_is_low id code is_small address n found));
+      entry = λ _. refl;
+      static_address = λ _. refl;
+      thread_local_offset =
+          λ static _ _ _ found _ _. absurd (cc only (found, is_plain.has_no_locals static));
+      has_instances = λ _. refl;
+      c_pointers = λ _ _. (λ same. same, λ same. same);
+      is_not_null = omega only;
+      is_for_x86 = is_plain.is_for_x86;
+    }
+
+    has_settings : HasSettings setting.image (linked id code)
+    has_settings =
+        (record {
+          is_there = λ address above below.
+              settings_are_there id code address (omega only above) (omega only below);
+          value = (settings_hold id code).0;
+          is_mapped = omega only;
+        },
+          record {
+            is_there = λ address above below.
+                settings_are_there id code address (omega only above) (omega only below);
+            value = (settings_hold id code).1;
+            is_mapped = omega only;
+          })
+
+    has_stubs :
+        HasListing executable (linked id code) 254 read_variant_lines
+        × HasListing executable (linked id code) 255 write_tag_lines
+    unfolding routine_in
+    has_stubs =
+        (has_table_routine is_plain 254 (omega only), has_table_routine is_plain 255 (omega only))
+
+    abbrev has_runtime : HasRuntime executable (linked id code) setting
+    has_runtime = record {
+      is_linked = tables_are_linked;
+      program = refl;
+      cache = refl;
+      shortcut_words = refl;
+      has_settings = has_settings;
+      has_overflow = refl;
+      has_listing = has_procedure is_plain;
+      has_read_variant = has_stubs.0;
+      has_write_tag = has_stubs.1;
+      built_in = refl;
+      overflow_code = refl;
+      byte = λ address n found. (found, omega only (text_is_low id code is_small address n found));
+    }
+
+    has_tables : HasLinkedTables linking (linked id code) setting
+    has_tables =
+        let IsReachable = Updates (cache_of linking) (λ _. true) linking.growth.first in
+        let cache = λ (tables : Tables) (reachable : IsReachable tables).
+          reachable_is_a_cache tables_are_linked IsConstant reachable in
+        let awaited = λ (tables : Tables) (address : ℕ) (reachable : IsReachable tables).
+          awaited_word tables_are_linked (cache tables reachable) address in
+        record {
+          has_data = record {
+            are_tables =
+                λ tables reachable. cache_has_tables tables_are_linked (cache tables reachable);
+            has_program = refl;
+            has_cache = refl;
+            has_shortcut_words = refl;
+            has_bytes = refl;
+            are_bytes = λ _ _. omega only;
+            filled_word = λ tables address n reachable is_shared is_filled.
+                let (is_fixed, has_word) =
+                  has_shared_words tables_are_linked setting.image (refl, refl) tables
+                    (linking.growth.bytes tables) address n
+                    (cache_has_tables tables_are_linked (cache tables reachable)) (λ _ _. refl)
+                    is_shared is_filled in
+                (λ byte low high. grind_qf only (is_fixed byte low high), has_word);
+            awaited_is_shared =
+                λ tables address reachable it. (awaited tables address reachable it).0;
+            awaited_word = λ tables address reachable it.
+                let (is_shared, has_word) = awaited tables address reachable it in
+                holds_word executable tables address is_shared.0
+                  (word_of_fits tables_are_linked (cache tables reachable) address)
+                ∙ has_word;
+            has_overflow = refl;
+            has_statics = λ _ _ found. sym (some-injective _ _ found);
+            only_thunks = λ _ _ never. absurd (cc only never);
+            listed_have_thunks = λ _ _ never. absurd (cc only never);
+            constants_have_thunks = λ _ _ never. absurd never;
+            has_pointer = is_plain.has_no_pointers;
+          };
+          has_descriptor = λ _ _ never. absurd never;
+        }
+
+    mod _ (machine : Host) (is_version_3 : IsVersion3 machine) where
+      follows : Follows (x86_chip machine)
+      follows = x86_follows machine (record {
+        has_features = λ core. grind_qf only (is_version_3.has_features core);
+        enables_avx = is_version_3.enables_avx;
+      })
+
+      abbrev x86 : X86 (linked id code)
+      x86 = record {
+        machine = machine;
+        is_version_3 = is_version_3;
+        follows = follows;
+        linking = linking;
+        setting = setting;
+        is_linked = is_linked;
+        has_copy_routine = is_copy_routine (has_routine id code 1 omega);
+        has_fill_routine = is_fill_routine (has_routine id code 2 omega);
+        has_compare_routine = is_compare_routine (has_routine id code 3 omega);
+        has_remainder_routine = is_remainder_routine (has_routine id code 4 omega);
+        has_table_runtime =
+            has_table_runtime (linked id code) (x86_chip machine) follows linking setting
+              is_linked.has_code has_runtime refl has_tables;
+      }
+
+      abbrev link : Link machine program id code
+      link = record {
+        linked = linked id code;
+        x86 = x86;
+        has_machine = refl;
+        has_program = refl;
+        has_limits = is_plain.has_limits;
+        has_system_calls = refl;
+        needs_nothing = refl;
+        starts_zero =
+            λ address inside. starts_zeroed tables_are_linked address (grind_qf only inside);
+        is_loaded =
+            subst⁻¹ (λ base. IsLoaded (linked id code) base code) has_own_address
+              (has_code id code is_small);
+        has_no_stubs =
+            subst⁻¹ (λ base. HasNoStubs (linked id code) base code) has_own_address
+              (has_no_stubs id code is_small);
+        abort_traps = has_trap id code;
+        panic_is_second = refl;
+        abort_is_later = omega only has_own_address;
+        is_short = is_small.is_short;
+        has_stack = refl;
+        has_cache = refl;
+        has_no_cache_words = refl;
+        image_is_low = text_is_low id code is_small;
+      }
+
+      is_alone : IsAlone link
+      is_alone = record {
+        has_code_address = has_own_address;
+        has_trap_address = refl;
+        has_others_address = λ other differs. grind_qf only differs;
+        others_return = has_return id code;
+        copy_is_below = omega only;
+        nothing_follows = nothing_follows id code is_small;
+      }
+
+pub links : (machine : Host) (program : Program) (id : FunctionId) (code : Code)
+    → IsVersion3 machine
+    → IsPlain program
+    → IsSmall code
+    → (it : Link machine program id code) × IsAlone it
+links machine program id code is_version_3 is_plain is_small =
+    (link program id code is_plain is_small machine is_version_3,
+      is_alone program id code is_plain is_small machine is_version_3)

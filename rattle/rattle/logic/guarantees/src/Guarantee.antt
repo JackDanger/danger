@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a program to keep `main`'s contract.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use Builtin, Invocation, call
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, calls_in, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count, is_of_report
+from RattleGuarantees.Limit use KeepsWithin
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, without
+from RattleLanguage.Syntax use FunctionId, Ty, u8, user_abort
+from RattleLanguage.Target use is_report
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use int
+from RattleMachine.Fairness use IsFair, MayHang, NeverHalts, Run, Terminates, in_calls
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Outcome, Starts, State, aborted, faulted, halted, has_returned, returned,
+    running, stopped, trace_of
+from RattleMachine.Thread use Thread
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- What a claim of termination assumes of a run, besides that it is fair.
+pub record Assumptions : Type 0 where
+  -- The system calls that return. Any other may block forever.
+  pub returns : (name : String) (arguments : List ℕ) → Bool
+  -- Only finitely many calls pass this test, such as those that are interrupted.
+  pub finitely_many : Exchange → Bool
+
+-- Its two predicates may be in any universes.
+pub record Claim {κ μ} : Type ((κ ⊔ μ) + 1) where
+  -- This holds of the system calls' requests and replies so far, at every moment of every run.
+  pub always : List Event → Type κ
+  -- This holds if the program returns from `main` or exits.
+  pub ensures : (status : ℕ) → List Event → Type μ
+  pub may_panic : Bool
+  pub total : Option Assumptions
+  -- It may leave threads behind that never return.
+  pub detaches : Bool
+  -- The system calls and aborts that it may do, if `main` says. Any other operation is ignored.
+  pub limit : Option (Builtin → Type 0)
+
+-- A call that stops the program has to be an exit: its one argument is the status, and it sends nothing.
+pub record IsExit (last : Event) (status : ℕ) : Type 0 where
+  pub thread : ℕ
+  pub request : SystemRequest
+  pub is_it : requested thread request ≡ last
+  pub arguments : request.arguments ≡ [ status ]
+  pub sent : request.sent ≡ []
+
+abbrev pub MayEndAs {κ μ} : Claim {κ, μ} → Outcome → List Event → Type μ
+MayEndAs claim (returned value) trace =
+    (status : ℕ) × status < 256
+    × (int u8 (pos status) ≡ value)
+    × claim.ensures status (calls_in trace)
+MayEndAs claim stopped trace =
+    (earlier : List Event) × (last : Event) × (status : ℕ) × (earlier ++ [ last ] ≡ trace)
+    × IsExit last status
+    × claim.ensures (status % 256) (calls_in earlier)
+MayEndAs claim (aborted user_abort) _ = Lift {0, μ} (claim.may_panic ≡ true)
+-- It ran out of heap, stack or room for tables, or it used a type that is too large or too deeply
+-- nested to lay out.
+MayEndAs _ (aborted _) _ = Unit {μ}
+MayEndAs _ faulted _ = Lift {0, μ} ⊥
+
+-- It waits in a call that need never return.
+abbrev pub may_block : Assumptions → MayHang
+may_block it = in_calls λ name arguments. not (it.returns name arguments)
+
+mod _ {program : Program} (run : Run program) where
+  abbrev pub calls_at : (time : ℕ) → List Exchange
+  calls_at time = calls_of (trace_of (run.state time))
+
+  abbrev pub Settles : Assumptions → (since : ℕ) → Type 0
+  Settles it since =
+      (time : ℕ)
+      → since ≤ time
+      → count it.finitely_many (calls_at time) ≡ count it.finitely_many (calls_at since)
+
+pub record Meets {program : Program} (it : Assumptions) (run : Run program) : Type 0 where
+  -- Every thread that isn't blocked gets its turns, and every write is eventually seen.
+  pub is_fair : IsFair (may_block it) run
+  pub since : ℕ
+  pub settles : Settles run it since
+
+abbrev pub IsUnfinished : State → (id : ℕ) → Type 0
+IsUnfinished (running threads _) id =
+    (thread : Thread) × (get_elem? threads id ≡ some thread) × (has_returned thread ≡ false)
+IsUnfinished (halted _ _) _ = ⊥
+
+abbrev pub NeverReturns : {program : Program} → Run program → (id : ℕ) → Type 0
+NeverReturns run id = (since : ℕ) × ((time : ℕ) → since ≤ time → IsUnfinished (run.state time) id)
+
+-- Here `main` needn't end the program once it has returned, so that can't hide a deadlock.
+abbrev pub ThreadsReturn : Program → (main : Invocation) → Assumptions → Type 0
+ThreadsReturn program main it =
+    (run : Run program) (since id : ℕ)
+    → Starts program main (run.state 0)
+    → NeverHalts run
+    → IsFair (λ thread. has_returned thread || may_block it thread) run
+    → Settles run it since
+    → ¬ (NeverReturns run id)
+
+-- `fn main() -> u8`
+abbrev pub main_call : FunctionId → Invocation
+main_call main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8))
+
+pub record IsCorrect {κ μ} (program : Program) (main : FunctionId) (claim : Claim {κ, μ})
+    : Type (κ ⊔ μ) where
+  -- Without a run, the rest would hold of anything.
+  pub starts : (first : State) × Starts program (main_call main) first
+  pub always : (trace : List Event)
+      → MayHaveTrace program (main_call main) trace
+      → ∥ claim.always (calls_in trace) ∥₁
+  pub ends_well : (outcome : Outcome) (trace : List Event)
+      → MayEnd program (main_call main) outcome trace
+      → ∥ MayEndAs claim outcome trace ∥₁
+  -- The process ends. One whose threads are all blocked counts as running forever.
+  pub terminates :
+      (it : Assumptions) → claim.total ≡ some it → Terminates program (main_call main) (Meets it)
+  pub threads_return : (it : Assumptions)
+      → claim.total ≡ some it
+      → claim.detaches ≡ false
+      → ThreadsReturn program (main_call main) it
+  pub keeps_limit : KeepsWithin program (main_call main) claim.limit
+
+-- ---- What the compiler puts in a claim
+
+-- It assumes nothing of any system call.
+abbrev pub usual_assumptions : Assumptions
+usual_assumptions = record { returns = λ _ _. false; finitely_many = λ _. false }
+
+abbrev pub NoIo {κ} : List Event → Type κ
+NoIo events = Lift {0, κ} ([] ≡ events)
+
+abbrev pub AnyIo {κ} : List Event → Type κ
+AnyIo _ = Unit {κ}
+
+-- A clause holds after each call completes. So a silent program meets any clause.
+abbrev pub AfterEachCall {κ} : (clause : List Exchange → Type κ) → List Event → Type κ
+AfterEachCall clause events = ([] ≡ calls_of events) ⊎ clause (calls_of events)
+
+abbrev pub OfCalls {κ} :
+    (ensures : (status : ℕ) → List Exchange → Type κ) (status : ℕ) → List Event → Type κ
+OfCalls ensures status events = ensures status (calls_of events)
+
+-- A claim that may panic doesn't see the panics' reports, and assumes that they return. Any other is
+-- unchanged. Only the type checker makes a panic follow each report.
+abbrev pub apart_from_reports {κ μ} : Claim {κ, μ} → Claim {κ, μ}
+apart_from_reports claim =
+    let seen = λ (events : List Event). cond claim.may_panic (without is_of_report events) events in
+    record claim {
+      always = λ events. claim.always (seen events);
+      ensures = λ status events. claim.ensures status (seen events);
+      total = bind claim.total λ it. some (record it {
+        returns = λ name arguments. it.returns name arguments || claim.may_panic && is_report name;
+      });
+    }

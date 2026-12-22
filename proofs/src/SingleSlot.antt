@@ -1,0 +1,139 @@
+from Prim.Native.Nat use suc, zero, ℕ
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- The sender stores a member of an unsigned, half-open range. The encoded
+-- value fits even if zero is sent or the upper endpoint is the word maximum.
+abbrev pub fits : ℕ → ℕ → Bool
+fits zero bound = true
+fits (suc x) zero = false
+fits (suc x) (suc bound) = fits x bound
+
+pub fits_trans : (x n m : ℕ) → fits x n ≡ true → fits n m ≡ true → fits x m ≡ true
+fits_trans zero n m a b = refl
+fits_trans (suc x) zero m a b = absurd (false≢true a)
+fits_trans (suc x) (suc n) zero a b = b
+fits_trans (suc x) (suc n) (suc m) a b = fits_trans x n m a b
+
+abbrev pub below : ℕ → ℕ → Bool
+below x n = fits (suc x) n
+
+pub encoding_fits : (x n max : ℕ) → below x n ≡ true → fits n max ≡ true →
+    fits (suc x) max ≡ true
+encoding_fits x n max = fits_trans (suc x) n max
+
+-- The source cell retains its previous contents after acknowledgement.
+-- A writer may change those contents only while the flag is down. A reader
+-- may use them only after seeing the flag up and before lowering it itself.
+pub data Cell : Type 0 where
+  empty : ℕ → Cell
+  full : ℕ → Cell
+
+abbrev pub encode : Cell → ℕ
+encode (empty old) = zero
+encode (full x) = suc x
+
+abbrev pub peek : Cell → Option ℕ
+peek (empty old) = none
+peek (full x) = some x
+
+abbrev pub unpack : ℕ → Option ℕ
+unpack zero = none
+unpack (suc x) = some x
+
+pub payload_hidden_before_publication : (old x : ℕ) →
+    encode (empty old) ≡ encode (empty x)
+payload_hidden_before_publication old x = refl
+
+pub read_matches : (s : Cell) → unpack (encode s) ≡ peek s
+read_matches (empty old) = refl
+read_matches (full x) = refl
+
+-- One SC observation per action, including failed probes. The sender's
+-- hidden payload write can be placed immediately before its publication.
+-- Between a successful probe and its matching action the peer cannot
+-- change the cell: these are single-writer and single-reader protocols.
+pub data Action : Type 0 where
+  probe : Action
+  publish : ℕ → Action
+  acknowledge : Action
+
+abbrev pub step : Action → Cell → Cell
+step probe s = s
+step (publish x) (empty old) = full x
+step (publish x) (full y) = full y
+step acknowledge (empty old) = empty old
+step acknowledge (full y) = empty y
+
+abbrev pub packed_step : Action → ℕ → ℕ
+packed_step probe w = w
+packed_step (publish x) zero = suc x
+packed_step (publish x) (suc y) = suc y
+packed_step acknowledge w = zero
+
+pub writer_blocked_until_ack : (x y : ℕ) → step (publish x) (full y) ≡ full y
+writer_blocked_until_ack x y = refl
+
+pub reader_blocked_until_publication : (old : ℕ) → step acknowledge (empty old) ≡ empty old
+reader_blocked_until_publication old = refl
+
+pub step_matches : (a : Action) (s : Cell) → packed_step a (encode s) ≡ encode (step a s)
+step_matches probe s = refl
+step_matches (publish x) (empty old) = refl
+step_matches (publish x) (full y) = refl
+step_matches acknowledge (empty old) = refl
+step_matches acknowledge (full y) = refl
+
+abbrev pub observations : List Action → Cell → List (Option ℕ)
+observations [] s = peek s ∷ []
+observations (a ∷ rest) s = peek s ∷ observations rest (step a s)
+
+abbrev pub packed_observations : List Action → ℕ → List (Option ℕ)
+packed_observations [] w = unpack w ∷ []
+packed_observations (a ∷ rest) w = unpack w ∷ packed_observations rest (packed_step a w)
+
+pub every_observation_matches : (actions : List Action) (s : Cell) →
+    packed_observations actions (encode s) ≡ observations actions s
+every_observation_matches [] s = ap (λ x. x ∷ []) (read_matches s)
+every_observation_matches (a ∷ rest) s =
+  rw (read_matches s) (rw (step_matches a s)
+    (ap (λ xs. peek s ∷ xs) (every_observation_matches rest (step a s))))
+
+-- Equal finite ranges. Each successful publication must be followed by
+-- its read and acknowledgement before the next publication. Probes are
+-- stutters. Only the reader can observe payloads. S includes all of its
+-- local state and update may depend on both its index and the value read.
+mod _ {S : Type 0} (update : S → ℕ → ℕ → S) where
+  abbrev pub exchanges : ℕ → ℕ → S → ℕ → Option (S × ℕ)
+  exchanges i zero s w = some (s, w)
+  exchanges i (suc n) s w =
+    let sent = packed_step (publish i) w in
+    elim (unpack sent) [
+      | none ↦ none
+      | some x ↦ exchanges (suc i) n (update s i x) (packed_step acknowledge sent)
+    ]
+
+  abbrev pub local_range : ℕ → ℕ → S → S
+  local_range i zero s = s
+  local_range i (suc n) s = local_range (suc i) n (update s i i)
+
+  pub same_reader : (i n : ℕ) (s : S) →
+      exchanges i n s zero ≡ some (local_range i n s, zero)
+  same_reader i zero s = refl
+  same_reader i (suc n) s = same_reader (suc i) n (update s i i)
+
+  abbrev pub batch : ℕ → ℕ → S → Option (S × ℕ)
+  batch i zero s = some (s, zero)
+  batch i (suc n) s =
+    let sent = packed_step (publish i) zero in
+    elim (unpack sent) [
+      | none ↦ none
+      | some x ↦ some (local_range i (suc n) s, packed_step acknowledge sent)
+    ]
+
+  pub one_publication : (i n : ℕ) (s : S) →
+      exchanges i n s zero ≡ batch i n s
+  one_publication i zero s = refl
+  one_publication i (suc n) s = same_reader i (suc n) s

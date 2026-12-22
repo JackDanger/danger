@@ -1,0 +1,726 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Script steps that make pointers, and one for every intrinsic that is an operation of the machine.
+mod Effects {𝓁} where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleDenotation.Context use gives
+use RattleDenotation.Context as Contexts
+from RattleDenotation.Denotation use finish_with, or_fault, run_action, run_rvalue
+from RattleDenotation.Expressions use
+    Locals, any_pointer, as_witness, evaluate, nonzero_addresses, pointer_to, read, read_callee,
+    read_pointee, unless_too_deep
+from RattleDenotation.Intrinsics use
+    as_c_callee, as_callee, atomic_layout, atomically, fetched, intrinsic_action, null
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Builtin, BuiltinAnswer, Call, Invocation, Op, Request, atomic,
+    on_memory, on_world
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Bytes use Bytes, number_bytes, read_number
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionRef, IntTy, Intrinsic, Operand, Ordering, Place, Rvalue, Ty, address_of,
+    assign, c_function_pointer, can_fetch, deref, element_of, field_of, function_pointer, intrinsic,
+    static_pointer, table_pointer, thread_local_pointer, wrapping
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use
+    Endianness, big_endian, has_intrinsic, little_endian, signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, array_of, lookup
+from RattleLanguage.Value use
+    Callee, Pointer, Provenance, Value, byte, eqb_IntTy, from_bits, no_provenance, ptr, to_bits,
+    to_c_function, to_function, to_table, uninit, width
+from RattleOwnership.Place {𝓁} use thread_local_terms, thread_local_type
+from RattleOwnership.Values use
+    HasLayout, HasThreadLocals, HasType, IsPlace, IsVariant, a_usize, field_pointer, hides_niche,
+    int_type, layout_for, non_null_type, number_of, or_else, pointer_of, type_align, type_size,
+    unit_type
+from RattleSep.Places.Typing use
+    array_variants, field_place, layout_found, non_null_typed, place_non_null, the_variant
+from RattleSep.Proofs.OneStep use IsOneStep
+from RattleSep.Proofs.Operators use fits-wrap
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Knows, Stack, about, context_for, executing, resume, same_code, to_assign
+from RattleSep.Statements.Features use FeatureFor, HasMapping, HasThreads, with_feature
+from RattleSep.Statements.Known use Known
+from RattleSep.Statements.Operands {𝓁} use
+    AllRead, IfSome, Reaches, ReadsTable, all_three, all_values, any_pointer_type, bind_as,
+    callee_not_deep, callee_read, if_bound, in_repeat, operands_read, own_number, place_reached,
+    present, variant_known, when_some
+from RattleSep.Statements.Rules {𝓁} use
+    assign_rule, effect_rule, expression_rule, receive_rule, value_rule
+from RattleSep.Statements.Scalars use space_at_least
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use
+    Assigned, CallTarget, Frame, Kind, Resolves, Typed, an_int, base_of, element_in, field_type,
+    field_types, is_pointer, kind_of, known_unpacked, local_type, local_value, operand_in,
+    operands_of, place_in, shown_values, target_in, type_in
+from RattleSep.Triple {𝓁} use bind_rule, choose_rule, frame
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Plain, Proof, held, others, taken, taking
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind
+from RattleTrees.Tree use Choice, choose, trigger, ◌>>=◌, ◌⊕◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Code, Logic
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_number : (n : ℕ) → eqb n n ≡ true
+same_number n = grind_qf
+
+abbrev mapped : Option Pointer → Option Value
+mapped = elim [ some pointer ↦ some (ptr pointer) | none ↦ some (ptr null) ]
+
+or_null : (found : Option Pointer) → mapped found ≡ some (ptr (or_else null found))
+or_null (some _) = refl
+or_null none = refl
+
+abbrev pub IsRattles : FunctionRef → Type 0
+IsRattles (FunctionRef.indirect_c _) = ⊥
+IsRattles _ = Unit {0}
+
+pointee_read : (context : Contexts.Context) (l : Locals) (name : FunctionRef)
+    → IsRattles name
+    → read_pointee context l name ≡ read_callee context l name
+pointee_read _ _ (FunctionRef.indirect_c _) not_c = absurd not_c
+pointee_read _ _ _ _ = refl
+
+mod _ ⦃D : Declarations⦄ where
+  -- The local x has the pointer type c.
+  abbrev pub HoldsPointer : Frame → ℕ → Concrete → Type 0
+  HoldsPointer F x c =
+      ◌≡◌ {A = Option Concrete × Bool} (local_type F x, is_pointer (kind_of c)) (some c, true)
+
+  -- The last argument is `refl`.
+  pub known_variant : {types : List Concrete} (K : Known) (c : Concrete) (k : ℕ)
+      → field_types K c k ≡ some types
+      → IsVariant c (hides_niche c) k types
+  known_variant {types} K c k = variant_known K c k types
+
+  -- In place of `refl`, for a place with one index that isn't a numeral.
+  pub in_bounds : {found : Concrete × Pointer} (i n : ℕ)
+      → i < n
+      → ◌≡◌ {A = Option ((Concrete × Pointer) × Bool)}
+          (some (found, eqb_IntTy (unsigned_word D.target) (unsigned_word D.target) && ltb i n))
+          (some (found, true))
+  in_bounds {found} i n h =
+      let below : ltb i n ≡ true = grind_qf only h in
+      λ j. some (found, eqb_IntTy_refl (unsigned_word D.target) j && below j)
+
+  abbrev Located : (Concrete × Pointer) × Bool → Type 0
+  Located found = found.1 ≡ true → IsPlace found.0.0 found.0.1
+
+  element_located : (F : Frame) (v : Value) (p : Pointer) (ok : Bool) (kind : Kind) (c : Concrete)
+      → Located ((c, p), ok)
+      → IfSome (element_in F p ok v kind c) Located
+  element_located F v p ok (an_int t) (array_of c n) outer = λ tests.
+      let (earlier, _, below) =
+        all_three ok (eqb_IntTy t (unsigned_word D.target)) (ltb (number_of v) n) tests in
+      field_place (outer earlier) (the_variant (array_variants c n) 0 refl) refl (number_of v)
+        (in_repeat c n (number_of v) (grind_qf only below))
+  element_located _ _ _ _ _ _ _ = tt
+
+  part_located : (F : Frame) (A : Assigned) (place : Place)
+      → IfSome (place_in F A (base_of place)) Located
+      → IfSome (place_in F A place) Located
+  part_located F A (deref source ty) h = h
+  part_located F A (Place.further _ _) h = h
+  part_located F A (Place.unaligned _) _ = tt
+  part_located F A (field_of place k i) h =
+      let found = λ (outer : (Concrete × Pointer) × Bool) (c : Concrete).
+        present {A = (Concrete × Pointer) × Bool}
+          ((c, field_pointer outer.0.0 k i outer.0.1), outer.1) in
+      if_bound Located (place_in F A place)
+        (λ outer. bind (field_type F.known outer.0.0 k i) (found outer))
+        λ outer is_outer.
+          if_bound Located (field_type F.known outer.0.0 k i) (found outer) λ c is_c ok.
+            let (types, are, has) =
+              bind_found (field_types F.known outer.0.0 k) (λ each. get_elem? each i) is_c in
+            field_place (when_some Located is_outer (part_located F A place h) ok)
+              (variant_known F.known outer.0.0 k types are)
+              (known_unpacked F.known outer.0.0 k types are) i has
+  part_located F A (element_of place source) h =
+      let found = λ (outer : (Concrete × Pointer) × Bool) (a : Typed).
+        element_in F outer.0.1 outer.1 a.1 (kind_of a.0) outer.0.0 in
+      if_bound Located (place_in F A place) (λ outer. bind (operand_in A source) (found outer))
+        λ outer is_outer. if_bound Located (operand_in A source) (found outer) λ a _.
+          element_located F a.1 outer.0.1 outer.1 (kind_of a.0) outer.0.0
+            (when_some Located is_outer (part_located F A place h))
+
+  -- ---- Which operation an expression performs on these operands, and what it makes of the answer
+
+  pub record Acts (F : Frame) (r : Rvalue) (values : List Value) (o : Builtin)
+      (result : BuiltinAnswer o → Option Value) : Type 0 where
+    pub it : (l : Locals)
+        → traverse (read (context_for F) l) (operands_of r) ≡ some values
+        → evaluate (context_for F) l r ≡ Contexts.performs o result
+
+  -- And it does so in one step.
+  pub record Does (F : Frame) (r : Rvalue) (values : List Value) (o : Builtin)
+      (result : BuiltinAnswer o → Option Value) : Type 0 where
+    pub acts : Acts F r values o result
+    pub is_one_step : IsOneStep r
+
+  pub in_one_step :
+      {F : Frame} {r : Rvalue} ⦃one : IsOneStep r⦄ {values : List Value} {o : Builtin}
+      {result : BuiltinAnswer o → Option Value}
+      → Acts F r values o result
+      → Does F r values o result
+  in_one_step ⦃one⦄ acts = record { acts = acts; is_one_step = one }
+
+  -- What a `fetch` makes of the bytes that it finds.
+  abbrev pub fetched_bytes :
+      Frame → BinaryOp → Layout → (operand : Value) (old : Bytes) → Option Bytes
+  fetched_bytes F op layout v old =
+      bind (bind (layout.decode old) λ it. fetched (context_for F) op it v) (layout.encode 0)
+
+  abbrev pub fetch_op : Frame → BinaryOp → Layout → (operand : Value) → AtomicOp
+  fetch_op F op layout v =
+      AtomicOp.update
+        λ old. elim (fetched_bytes F op layout v old) [ some new ↦ new | none ↦ λ _. uninit ]
+
+  abbrev pub zero_bytes : Bytes
+  zero_bytes _ = byte 0 no_provenance
+
+  pub zero_is_read :
+      (order : Endianness) (t : IntTy) → read_number order (width t / 8) zero_bytes ≡ some 0
+  zero_is_read little_endian IntTy.u8 = refl
+  zero_is_read big_endian IntTy.u8 = refl
+  zero_is_read _ _ = refl
+
+  pub added_bytes : (F : Frame) (t : IntTy) (n : ℤ) (old : Bytes) (m : ℤ)
+      → (int_layout D.target t).decode old ≡ some (Value.int t m)
+      → fetched_bytes F (BinaryOp.add wrapping) (int_layout D.target t) (Value.int t n) old
+        ≡ some (
+            number_bytes D.target.endianness
+              (width t / 8)
+              (to_bits t (wrap t (m +ℤ n)))
+              no_provenance)
+  added_bytes F t n old m decodes =
+      let encode = (int_layout D.target t).encode 0 in
+      let sum = wrap t (m +ℤ n) in
+      let new = number_bytes D.target.endianness (width t / 8) (to_bits t sum) no_provenance in
+      (λ i.
+        bind
+          (bind (decodes i)
+            λ it. fetched (context_for F) (BinaryOp.add wrapping) it (Value.int t n))
+          encode)
+      ∙ (λ i. bind (cond (eqb_IntTy_refl t i) (present (Value.int t sum)) none) encode)
+      ∙ λ i. only_if (eqb_IntTy_refl t i && fits-wrap t (m +ℤ n) i) new
+
+  pub finds_static : {F : Frame} {id : ℕ}
+      → Does F (static_pointer id) [] (on_memory (MemoryOp.find_static id)) λ p. some (ptr p)
+  finds_static = in_one_step (record { it = λ _ _. refl })
+
+  pub finds_thread_local :
+      ⦃locals : HasThreadLocals⦄ {F : Frame} {id : ℕ} {item : Mir.ThreadLocal} {c : Concrete}
+      → D.thread_locals id ≡ some item
+      → thread_local_type item (thread_local_terms item) ≡ some c
+      → HasLayout c
+      → Does F
+          (thread_local_pointer id)
+          []
+          (on_world (Request.find_thread_local id (type_size c) (type_align c)))
+          λ p. some (ptr p)
+  finds_thread_local ⦃locals⦄ {id} {item} {c} is_declared is_c h =
+      let is_item : cond D.target.has_thread_locals (D.thread_locals id) none ≡ some item =
+        λ i. cond (locals.it i) (is_declared i) none in
+      let finding = λ (layout : Layout).
+        Contexts.performs (on_world (Request.find_thread_local id layout.size layout.align))
+          λ p. some (ptr p) in
+      let of_type = λ (found : Option Concrete). bind (bind found (layout_of D)) finding in
+      let laid : of_type (some c) ≡ finding (layout_for c) =
+        bind_as {A = Layout} {o = layout_of D c} {a = layout_for c} finding
+          (layout_found {c = c} h) in
+      let typed = subst (λ o. of_type o ≡ finding (layout_for c)) (sym is_c) laid in
+      in_one_step (record {
+        it = λ _ _.
+            subst
+              (λ o.
+                bind o
+                  (λ (it : Mir.ThreadLocal). of_type (thread_local_type it (thread_local_terms it)))
+                ≡ finding (layout_for c))
+              (sym is_item) typed;
+      })
+
+  abbrev pub atomic_where : (allows : ℕ → Bool) → Frame → Ty → Option Layout
+  atomic_where allows F ty = bind (type_in F ty) (elim [
+    | Concrete.scalar Ty.unit ↦ none
+    | Concrete.scalar (Ty.float _) ↦ none
+    | Concrete.scalar (Ty.maybe_nan _) ↦ none
+    | Concrete.scalar known_type ↦
+        bind (scalar_layout D.target known_type) λ layout. only_if (allows layout.size) layout
+    | _ ↦ none
+  ])
+
+  -- Every valid target has atomics of 4 bytes, so for those this computes.
+  abbrev pub has_atomics : (size : ℕ) → Bool
+  has_atomics size = leb size 4 || leb size D.target.max_atomic_size
+
+  abbrev pub atomic_in : Frame → Ty → Option Layout
+  atomic_in = atomic_where has_atomics
+
+  same_atomic : (F : Frame) (ty : Ty) → atomic_layout (context_for F) ty ≡ atomic_in F ty
+  same_atomic F ty = λ i. atomic_where (λ size. same size F.valid.has_futexes i) F ty
+    where
+      same : (size : ℕ)
+          → 4 ≤ D.target.max_atomic_size
+          → leb size D.target.max_atomic_size ≡ has_atomics size
+      same size h = grind_qf only h
+
+  -- In place of `refl`, for an atomic that may have more than 4 bytes.
+  pub wide_atomic : (layout : Layout)
+      → layout.size ≤ D.target.max_atomic_size
+      → only_if (has_atomics layout.size) layout ≡ some layout
+  wide_atomic layout h =
+      let within : has_atomics layout.size ≡ true = grind_qf only h in
+      λ i. only_if (within i) layout
+
+  abbrev pub writing_atomically :
+      Frame
+      → Ordering
+      → Pointer
+      → Value
+      → (o : Bytes → AtomicOp) → (Layout → (new : Bytes) → AtomicAnswer (o new) → Option Value)
+      → Layout
+      → Option Contexts.Action
+  writing_atomically F order p v o result layout =
+      bind (layout.encode 0 v)
+        λ new. atomically (context_for F) order layout p (o new) (result layout new)
+
+  -- `intrinsic_action`, given how to find the layout for a load, a store or a swap.
+  abbrev pub action_by :
+      (Ty → Option Layout) → Frame → Intrinsic → List Value → Option Contexts.Action
+  action_by found F (Intrinsic.atomic_load order ty) [ ptr p ] =
+      bind (found ty) λ it. atomically (context_for F) order it p AtomicOp.atomic_load it.decode
+  action_by found F (Intrinsic.atomic_store order ty) [ ptr p, v ] =
+      bind (found ty)
+        (writing_atomically F order p v AtomicOp.atomic_store λ _ _ _. some Value.unit)
+  action_by found F (Intrinsic.swap order ty) [ ptr p, v ] =
+      bind (found ty) (writing_atomically F order p v AtomicOp.swap λ it _. it.decode)
+  action_by _ F name values = intrinsic_action (context_for F) name values
+
+  same_action : (F : Frame) (name : Intrinsic) (values : List Value)
+      → intrinsic_action (context_for F) name values
+        ≡ action_by (atomic_layout (context_for F)) F name values
+  same_action F (Intrinsic.atomic_load _ _) [ ptr _ ] = refl
+  same_action F (Intrinsic.atomic_store _ _) [ ptr _, _ ] = refl
+  same_action F (Intrinsic.swap _ _) [ ptr _, _ ] = refl
+  same_action F _ _ = refl
+
+  mod _ {F : Frame} {sources : List Operand} where
+    acts_if :
+        {name : Intrinsic}
+        (present : (action : Option Contexts.Action)
+          → cond (has_intrinsic D.target name) action none ≡ action)
+        {values : List Value} {o : Builtin} {result : BuiltinAnswer o → Option Value}
+        → action_by (atomic_in F) F name values ≡ Contexts.performs o result
+        → Acts F (intrinsic name sources) values o result
+    acts_if {name} present {values} e = record {
+      it = λ l reads.
+          present _
+          ∙ bind_as (intrinsic_action (context_for F) name) reads
+          ∙ same_action F name values
+          ∙ (λ i. action_by (λ ty. same_atomic F ty i) F name values)
+          ∙ e;
+    }
+
+    acts_as :
+        {name : Intrinsic} ⦃has : FeatureFor name⦄ {values : List Value} {o : Builtin}
+        {result : BuiltinAnswer o → Option Value}
+        → action_by (atomic_in F) F name values ≡ Contexts.performs o result
+        → Acts F (intrinsic name sources) values o result
+    acts_as {name} ⦃has⦄ = acts_if λ _. with_feature name has
+
+    -- Every target has this call.
+    pub reporting : {values : List Value}
+        → Does F
+            (intrinsic (Intrinsic.system_call "report") sources)
+            values
+            (Builtin.system_call "report" values)
+            λ result. some (Value.int (signed_word D.target) result)
+    reporting =
+        let always : D.target.has_system_calls || true ≡ true = grind in
+        in_one_step (acts_if (λ action i. cond (always i) action none) refl)
+
+    -- By `refl` for a fence, a wait, a wake, `expose_provenance`, and an atomic of at most 4 bytes
+    -- that loads, or that stores or swaps a constant.
+    pub by_intrinsic :
+        {name : Intrinsic} ⦃one : IsOneStep (intrinsic name sources)⦄ ⦃has : FeatureFor name⦄
+        {values : List Value} {o : Builtin} {result : BuiltinAnswer o → Option Value}
+        → action_by (atomic_in F) F name values ≡ Contexts.performs o result
+        → Does F (intrinsic name sources) values o result
+    by_intrinsic ⦃one⦄ ⦃has⦄ e = in_one_step ⦃one = one⦄ (acts_as ⦃has = has⦄ e)
+
+    pub maps_pages : ⦃mapping : HasMapping⦄ {size : ℕ}
+        → Does F
+            (intrinsic Intrinsic.map_pages sources)
+            [ a_usize size ]
+            (on_memory (MemoryOp.map_pages size))
+            λ found. some (ptr (or_else null found))
+    maps_pages {size} = by_intrinsic (
+        bind_as (λ n. Contexts.performs (on_memory (MemoryOp.map_pages n)) mapped)
+          (own_number (unsigned_word D.target) size)
+        ∙ λ i. Contexts.performs (on_memory (MemoryOp.map_pages size)) λ found. or_null found i)
+
+    pub unmaps_pages : ⦃mapping : HasMapping⦄ {p : Pointer} {size : ℕ}
+        → Does F
+            (intrinsic Intrinsic.unmap_pages sources)
+            [ ptr p, a_usize size ]
+            (on_memory (MemoryOp.unmap_pages p size))
+            λ _. some Value.unit
+    unmaps_pages {p} {size} = by_intrinsic (
+        bind_as (λ n. Contexts.performs (on_memory (MemoryOp.unmap_pages p n)) λ _. some Value.unit)
+          (own_number (unsigned_word D.target) size))
+
+    pub remaps_pages : ⦃mapping : HasMapping⦄ {p : Pointer} {size new_size : ℕ}
+        → Does F
+            (intrinsic Intrinsic.remap_pages sources)
+            [ ptr p, a_usize size, a_usize new_size ]
+            (on_world (Request.remap_pages p size new_size))
+            λ found. some (ptr (or_else null found))
+    remaps_pages {p} {size} {new_size} =
+        let act = λ (old new : ℕ). Contexts.performs (on_world (Request.remap_pages p old new)) in
+        by_intrinsic (
+          bind_as
+            (λ old.
+              bind (Contexts.as_usize (context_for F) (a_usize new_size)) λ new. act old new mapped)
+            (own_number (unsigned_word D.target) size)
+          ∙ bind_as (λ new. act size new mapped) (own_number (unsigned_word D.target) new_size)
+          ∙ λ i. act size new_size λ found. or_null found i)
+
+    pub finds_exposed : {address : ℕ}
+        → Does F
+            (intrinsic Intrinsic.with_exposed_provenance sources)
+            [ a_usize address ]
+            (on_memory (MemoryOp.find_exposed address))
+            λ p. some (ptr p)
+    finds_exposed {address} = by_intrinsic (
+        bind_as (λ n. Contexts.performs (on_memory (MemoryOp.find_exposed n)) λ p. some (ptr p))
+          (own_number (unsigned_word D.target) address))
+
+    pub starts_thread : ⦃threads : HasThreads⦄ {entry : Value} {p : Pointer} {f : Callee} {size : ℕ}
+        → as_callee entry ≡ some f
+        → Does F
+            (intrinsic Intrinsic.spawn sources)
+            [ entry, ptr p, Value.int IntTy.u64 (pos size) ]
+            (Builtin.spawn (Invocation.call f [ ptr p ] unit_type) size)
+            λ b. some (Value.bool b)
+    starts_thread {entry} {p} {size} e = by_intrinsic (
+        bind_as
+          (λ g.
+            Contexts.performs (Builtin.spawn (Invocation.call g [ ptr p ] unit_type) size)
+              λ b. some (Value.bool b))
+          e)
+
+    -- In the rest the first equation is `refl`, or `wide_atomic`.
+    pub reads_atomically : {order : Ordering} {ty : Ty} {layout : Layout} {p : Pointer}
+        → atomic_in F ty ≡ some layout
+        → Does F
+            (intrinsic (Intrinsic.atomic_load order ty) sources)
+            [ ptr p ]
+            (on_world (atomic order AtomicOp.atomic_load p layout.size))
+            layout.decode
+    reads_atomically {order} {layout} {p} is = by_intrinsic (
+        bind_as
+          (λ (it : Layout). atomically (context_for F) order it p AtomicOp.atomic_load it.decode)
+          is)
+
+    pub stores_atomically :
+        {order : Ordering} {ty : Ty} {layout : Layout} {p : Pointer} {v : Value} {new : Bytes}
+        → atomic_in F ty ≡ some layout
+        → layout.encode 0 v ≡ some new
+        → Does F
+            (intrinsic (Intrinsic.atomic_store order ty) sources)
+            [ ptr p, v ]
+            (on_world (atomic order (AtomicOp.atomic_store new) p layout.size))
+            λ _. some Value.unit
+    stores_atomically {order} {layout} {p} {v} is e =
+        let act = λ (it : Layout) (b : Bytes).
+          atomically (context_for F) order it p (AtomicOp.atomic_store b) λ _. some Value.unit in
+        by_intrinsic
+          (bind_as (λ (it : Layout). bind (it.encode 0 v) (act it)) is ∙ bind_as (act layout) e)
+
+    pub swaps :
+        {order : Ordering} {ty : Ty} {layout : Layout} {p : Pointer} {v : Value} {new : Bytes}
+        → atomic_in F ty ≡ some layout
+        → layout.encode 0 v ≡ some new
+        → Does F
+            (intrinsic (Intrinsic.swap order ty) sources)
+            [ ptr p, v ]
+            (on_world (atomic order (AtomicOp.swap new) p layout.size))
+            layout.decode
+    swaps {order} {layout} {p} {v} is e =
+        let act = λ (it : Layout) (b : Bytes).
+          atomically (context_for F) order it p (AtomicOp.swap b) it.decode in
+        by_intrinsic
+          (bind_as (λ (it : Layout). bind (it.encode 0 v) (act it)) is ∙ bind_as (act layout) e)
+
+    pub exchanges :
+        {order : Ordering} {ty : Ty} {layout : Layout} {p : Pointer} {old v : Value} {expected : ℕ}
+        {new : Bytes}
+        → atomic_in F ty ≡ some layout
+        → bind (layout.encode 0 old) (read_number D.target.endianness layout.size) ≡ some expected
+        → layout.encode 0 v ≡ some new
+        → Does F
+            (intrinsic (Intrinsic.compare_exchange order ty) sources)
+            [ ptr p, old, v ]
+            (on_world (atomic order (AtomicOp.compare_exchange expected new) p layout.size))
+            layout.decode
+    exchanges {order} {ty} {layout} {p} {old} {v} {expected} is e f =
+        let act = λ (it : Layout) (n : ℕ) (b : Bytes).
+          atomically (context_for F) order it p (AtomicOp.compare_exchange n b) it.decode in
+        let rest = λ (it : Layout) (n : ℕ). bind (it.encode 0 v) (act it n) in
+        by_intrinsic (
+          bind_as
+            (λ (it : Layout).
+              bind (bind (it.encode 0 old) (read_number D.target.endianness it.size)) (rest it))
+            (same_atomic F ty ∙ is)
+          ∙ bind_as (rest layout) e
+          ∙ bind_as (act layout expected) f)
+
+    pub updates_atomically :
+        {layout : Layout} {new : Bytes} (op : BinaryOp) (order : Ordering) (ty : Ty) (p : Pointer)
+        (v : Value)
+        → atomic_in F ty ≡ some layout
+        → can_fetch op ≡ true
+        → fetched_bytes F op layout v zero_bytes ≡ some new
+        → Acts F
+            (intrinsic (Intrinsic.fetch op order ty) sources)
+            [ ptr p, v ]
+            (on_world (atomic order (fetch_op F op layout v) p layout.size))
+            layout.decode
+    updates_atomically {layout} op order ty p v is can tried =
+        let act = λ (it : Layout) (_ : Bytes).
+          atomically (context_for F) order it p (fetch_op F op it v) it.decode in
+        acts_as (
+          bind_as
+            (λ it. bind (cond (can_fetch op) (fetched_bytes F op it v zero_bytes) none) (act it))
+            (same_atomic F ty ∙ is)
+          ∙ λ i. bind (cond (can i) (tried i) none) (act layout))
+
+    pub adds_atomically : {order : Ordering} {ty : Ty} {t : IntTy} {p : Pointer} {n : ℤ}
+        → ◌≡◌ {A = Option Layout × Option Concrete}
+            (atomic_in F ty, type_in F ty)
+            (some (int_layout D.target t), some (int_type t))
+        → Does F
+            (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) order ty) sources)
+            [ ptr p, Value.int t n ]
+            (on_world (
+              atomic order
+                (fetch_op F (BinaryOp.add wrapping) (int_layout D.target t) (Value.int t n))
+                p
+                (width t / 8)))
+            (int_layout D.target t).decode
+    adds_atomically {order} {ty} {t} {p} {n} e = in_one_step (
+        updates_atomically {layout = int_layout D.target t} (BinaryOp.add wrapping) order ty p
+          (Value.int t n) (λ i. (e i).0) refl
+          (added_bytes F t n zero_bytes (from_bits t 0) (
+            bind_as (λ bits. some (Value.int t (from_bits t bits)))
+              (zero_is_read D.target.endianness t))))
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {X : Activation} {Γ : Hypotheses}
+    {A : Assigned} {s : Stack} where
+  -- An operation, by a triple for it. `receiving` then assigns the result.
+  pub performing :
+      {x : ℕ} {r : Rvalue} {found : List Typed} {o : Builtin}
+      {result : BuiltinAnswer o → Option Value} {Φ : BuiltinAnswer o → Assertion}
+      (ins : List String) (out : String)
+      → traverse (operand_in A) (operands_of r) ≡ some found
+      → Does X.frame r (shown_values found) o result
+      → Triple X.claim (taken ins Γ) (trigger {E = Op ⊕ Call} (inl o)) Φ
+      → ((a : BuiltinAnswer o)
+          → Proof (executing X) ((out, Φ a) ∷ others ins Γ) (A, about (to_assign x (result a)) s))
+      → At X Γ A (assign x r) s
+  performing {r} {o} {result} {Φ} ins out e does rule rest =
+      let F = held (others ins Γ) in
+      taking ins (
+        effect_rule ⦃one = does.is_one_step⦄ o result (λ a. Φ a ∗ F)
+          (λ l knows.
+            let values = all_values X.frame l (
+              when_some (AllRead X.frame l (operands_of r)) e
+                (operands_read X.frame l knows (operands_of r))) in
+            inl (does.acts.it l (values.0 ∙ ap some values.2)))
+          (frame F rule) λ a. (rest a).it)
+
+  -- The same for a `fetch` that may be a loop, by a triple for its tree t. The second equation is `refl`.
+  pub performing_as :
+      {x : ℕ} {r : Rvalue} {found : List Typed} {o : Builtin}
+      {result : BuiltinAnswer o → Option Value} {Φ : BuiltinAnswer o → Assertion}
+      (t : Code (BuiltinAnswer o)) (ins : List String) (out : String)
+      → traverse (operand_in A) (operands_of r) ≡ some found
+      → Acts X.frame r (shown_values found) o result
+      → run_rvalue D.target r (Contexts.performs o result) ≡ (t >>= λ a. or_fault (result a))
+      → Triple X.claim (taken ins Γ) t Φ
+      → ((a : BuiltinAnswer o)
+          → Proof (executing X) ((out, Φ a) ∷ others ins Γ) (A, about (to_assign x (result a)) s))
+      → At X Γ A (assign x r) s
+  performing_as {x} {r} {result} t ins out e does runs rule rest = taking ins (
+      expression_rule λ begun l knows.
+        let k = λ (w : Value).
+          finish_with (context_for X.frame) X.frame.locals l x w >>= resume X.frame s in
+        let values = all_values X.frame l (
+          when_some (AllRead X.frame l (operands_of r)) e
+            (operands_read X.frame l knows (operands_of r))) in
+        same_code
+          (ap (λ u. u >>= k)
+              (ap (run_rvalue D.target r) (does.it l (values.0 ∙ ap some values.2)) ∙ runs)
+            ∙ bind_assoc t (λ a. or_fault (result a)) k)
+          (bind_rule (λ a. or_fault (result a) >>= k) (frame (held (others ins Γ)) rule)
+            λ a. (rest a).it.it begun l knows tt))
+
+  -- ---- Pointers
+
+  pub addressing_part : {x : ℕ} {place : Place} {c d : Concrete} {p : Pointer}
+      → HoldsPointer X.frame x d
+      → place_in X.frame A place ≡ some ((c, p), true)
+      → HasType non_null_type (ptr p)
+      → Plain (After X Γ ((x, (d, ptr p)) ∷ A) s) (At X Γ A (assign x (address_of place)) s)
+  addressing_part {place} {d} {p} target e typed = record {
+    run = λ rest. record {
+      it =
+          value_rule (ptr p)
+            (λ _ l knows.
+              when_some (Reaches X.frame l place) e (place_reached X.frame l knows place) refl
+                λ q _. gives (ptr q))
+            (receive_rule d (ptr p) (λ i. (target i).0) refl
+              (any_pointer_type d (ptr p) (λ i. (target i).1) typed) rest.it);
+    };
+  }
+
+  -- The address of a place or of a part of it. The last argument is about the whole place.
+  pub addressing : {x : ℕ} {place : Place} {c d outer : Concrete} {p start : Pointer}
+      → ◌≡◌
+          {A = Option Concrete
+            × Bool
+            × Option ((Concrete × Pointer) × Bool)
+            × Option ((Concrete × Pointer) × Bool)}
+          (local_type X.frame x, is_pointer (kind_of d), place_in X.frame A place,
+            place_in X.frame A (base_of place))
+          (some d, true, some ((c, p), true), some ((outer, start), true))
+      → IsPlace outer start
+      → Plain (After X Γ ((x, (d, ptr p)) ∷ A) s) (At X Γ A (assign x (address_of place)) s)
+  addressing {place} {c} {outer} {p} {start} e whole_place =
+      let is_part : place_in X.frame A place ≡ some ((c, p), true) = λ i. (e i).2 in
+      let is_base : place_in X.frame A (base_of place) ≡ some ((outer, start), true) =
+        λ i. (e i).3 in
+      addressing_part (λ i. ((e i).0, (e i).1)) is_part
+        (place_non_null (
+          when_some Located is_part
+            (part_located X.frame A place
+              (subst (λ o. IfSome o Located) (sym is_base) λ _. whole_place))
+            refl))
+
+  some_address :
+      {x : ℕ} {r : Rvalue} ⦃one : IsOneStep r⦄ {d : Concrete} (provenance : ℕ → Provenance)
+      → HoldsPointer X.frame x d
+      → ((l : Locals)
+          → Knows A l
+          → evaluate (context_for X.frame) l r ≡ any_pointer (context_for X.frame) l provenance)
+      → ((n : ℕ) → After X Γ ((x, (d, pointer_to provenance n)) ∷ A) s)
+      → At X Γ A (assign x r) s
+  some_address {x} ⦃one⦄ {d} provenance target e rest = record {
+    it = assign_rule ⦃one = one⦄ λ begun l knows.
+        let k = λ (w : Value).
+          finish_with (context_for X.frame) X.frame.locals l x w >>= resume X.frame s in
+        let chosen = λ (n : Choice (nonzero_addresses D.target)).
+          or_fault (some (pointer_to provenance n.0)) in
+        same_code
+          (ap (λ a. run_action a >>= k) (e l knows)
+            ∙ node-bind (choose (nonzero_addresses D.target) chosen) k)
+          (choose_rule (nonzero_addresses D.target) (λ n. chosen n >>= k)
+            λ n.
+              let typed =
+                non_null_typed (pointer_of (pointer_to provenance n.0)) (omega only n.1)
+                  (omega only (n.1, space_at_least D.target)) in
+              (receive_rule {X = X} {A = A} {s = s} {x = x} d (pointer_to provenance n.0)
+                  (λ i. (target i).0) refl (any_pointer_type d _ (λ i. (target i).1) typed)
+                  (rest n.0).it).it
+                begun l knows tt);
+  }
+
+  pointing_with :
+      {x : ℕ} {name : FunctionRef} {d : Concrete} {target : CallTarget} {f : Callee}
+      (table : Option (ℕ × Concrete))
+      → ((l : Locals) → Knows A l → ReadsTable X.frame l table)
+      → HoldsPointer X.frame x d
+      → target_in X.frame A table name ≡ some target
+      → IsRattles name
+      → Resolves X.frame.known target f
+      → ((made : (p : Pointer) × (as_callee (ptr p) ≡ some f))
+          → After X Γ ((x, (d, ptr made.0)) ∷ A) s)
+      → At X Γ A (assign x (function_pointer name)) s
+  pointing_with {name} {f} table has_table target e not_c resolves rest =
+      some_address (λ origin. to_function origin f) target
+        (λ l knows.
+          let reads = callee_read X.frame l knows table (has_table l knows) name e resolves in
+          let pointee = pointee_read (context_for X.frame) l name not_c ∙ reads in
+          λ i. unless_too_deep (callee_not_deep (context_for X.frame) l name reads i) (
+            bind (pointee i)
+              λ g. any_pointer (context_for X.frame) l λ origin. to_function origin g))
+        λ n. rest (pointer_of (pointer_to (λ origin. to_function origin f) n),
+          λ i. only_if (same_number (n + 1) i) f)
+
+  pub pointing_to : {x : ℕ} {name : FunctionRef} {d : Concrete} {target : CallTarget} {f : Callee}
+      → HoldsPointer X.frame x d
+      → target_in X.frame A none name ≡ some target
+      → IsRattles name
+      → Resolves X.frame.known target f
+      → ((made : (p : Pointer) × (as_callee (ptr p) ≡ some f))
+          → After X Γ ((x, (d, ptr made.0)) ∷ A) s)
+      → At X Γ A (assign x (function_pointer name)) s
+  pointing_to = pointing_with none λ _ _. tt
+
+  -- A `dyn`'s method, where the local `table` points to its table.
+  pub pointing_by_table :
+      {x : ℕ} {name : FunctionRef} {d witness : Concrete} {target : CallTarget} {f : Callee}
+      {pointer : Typed} (table : ℕ)
+      → local_value A table ≡ some pointer
+      → as_witness pointer.1 ≡ some witness
+      → HoldsPointer X.frame x d
+      → target_in X.frame A (some (table, witness)) name ≡ some target
+      → IsRattles name
+      → Resolves X.frame.known target f
+      → ((made : (p : Pointer) × (as_callee (ptr p) ≡ some f))
+          → After X Γ ((x, (d, ptr made.0)) ∷ A) s)
+      → At X Γ A (assign x (function_pointer name)) s
+  pointing_by_table {witness} {pointer} table is_pointer is_table =
+      pointing_with (some (table, witness))
+        λ l knows. bind_as as_witness (knows.each table pointer is_pointer).0 ∙ is_table
+
+  pub pointing_for_c : {x id : ℕ} {d : Concrete}
+      → HoldsPointer X.frame x d
+      → ((made : (p : Pointer) × (as_c_callee (ptr p)
+              ≡ some (record { id = id; generic_args = [] })))
+          → After X Γ ((x, (d, ptr made.0)) ∷ A) s)
+      → At X Γ A (assign x (c_function_pointer id)) s
+  pointing_for_c {id} target rest =
+      let f : Callee = record { id = id; generic_args = [] } in
+      some_address (λ origin. to_c_function origin id) target (λ l knows. refl)
+        λ n. rest (pointer_of (pointer_to (λ origin. to_c_function origin id) n),
+          λ i. only_if (same_number (n + 1) i) f)
+
+  pub pointing_to_table : {x index : ℕ} {d witness : Concrete}
+      → HoldsPointer X.frame x d
+      → lookup X.frame.environment index ≡ some witness
+      → ((made : (p : Pointer) × (as_witness (ptr p) ≡ some witness))
+          → After X Γ ((x, (d, ptr made.0)) ∷ A) s)
+      → At X Γ A (assign x (table_pointer index)) s
+  pointing_to_table {witness} target e rest =
+      some_address (λ origin. to_table origin witness) target
+        (λ l _. bind_as (λ w. any_pointer (context_for X.frame) l λ origin. to_table origin w) e)
+        λ n. rest (pointer_of (pointer_to (λ origin. to_table origin witness) n),
+          λ i. only_if (same_number (n + 1) i) witness)

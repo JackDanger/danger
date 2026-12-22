@@ -1,0 +1,72 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Instructions that stop, or finish in several rounds.
+use X86.Config.Choice.Choice.{suspendKeepsRf}
+use X86.Init.{Bool, [], false, true, !◌, if◌then◌else◌, ◌==◌, ◌||◌, ◌∷◌}
+use X86.Machine.Prog.{Stop}
+use X86.Machine.Request.{Req}
+use X86.Sem.Registers.{setSystemFlags}
+use X86.Sem.Sem.{
+  Sem, anyBool, anyOf, ask, commit, modifyRegs, persist, pure, regs, shows, startRegs, stop, when,
+  ◌>>=◌, ◌>>◌,
+}
+use X86.State.Mode.{Regs-stepsInstructions, Regs-trapDue, Regs-trapPending}
+use X86.State.Regs.{InterruptShadow, eqInterruptShadow}
+
+-- The delay after STI or a load of SS may last until the next instruction is finished.
+unfoldable pub unfinishedShadow : Sem InterruptShadow
+unfinishedShadow = do
+  let start = (← startRegs).interruptShadow
+  if start == InterruptShadow.none
+      then pure InterruptShadow.none
+      else anyOf InterruptShadow.none [ start ]
+
+-- Save all but RIP and RF, so a later fault restarts with the progress made.
+unfoldable pub commitProgress : Sem Unit
+commitProgress = do
+  r ← regs
+  shadow ← unfinishedShadow
+  ask (
+      Req.persist λ saved. record r {
+        rip = saved.rip;
+        interruptShadow = shadow;
+        systemFlags.rf = saved.systemFlags.rf;
+      })
+
+-- Point the working registers at the same instruction again.
+unfoldable pub restart : Sem Unit
+restart = do
+  start ← startRegs
+  shadow ← unfinishedShadow
+  modifyRegs λ r. record r { rip = start.rip; interruptShadow = shadow }
+
+unfoldable pub halt : Sem Unit
+halt = do commit; stop Stop.halted
+
+unfoldable pub wait : (masked : Bool) → Sem Unit
+wait masked = do commit; stop (Stop.waiting masked)
+
+-- `m` is skipped if a debug trap is due, and may be skipped if one is perhaps due. When
+-- stepping, `stopsStepped` decides.
+unfoldable pub unlessTrapped : (stopsStepped : Sem Bool) (m : Sem Unit) → Sem Unit
+unlessTrapped stopsStepped m = do
+  r ← regs
+  let untouched = if Regs-stepsInstructions r then stopsStepped else pure true
+  when (! Regs-trapDue r) do when (← if Regs-trapPending r then anyBool else untouched) m
+
+unfoldable pub setResumeFlag : Sem Unit
+setResumeFlag = setSystemFlags λ f. record f { rf = true }
+
+abbrev pub clearResumeFlag : Sem Unit
+clearResumeFlag = setSystemFlags λ f. record f { rf = false }
+
+-- Set RF, also for a fault or exit that follows.
+abbrev pub persistResumeFlag : Sem Unit
+persistResumeFlag = persist λ r. record r { systemFlags.rf = true }
+
+-- Stop an instruction that is partly done, to run it again. RF is set (SDM 3B 20.3.1.1, APM 2
+-- 3.1.6), or on AMD may stay clear.
+unfoldable pub suspendInstruction : Sem Unit
+suspendInstruction = do
+  when ((← startRegs).systemFlags.rf || ! (← shows suspendKeepsRf)) setResumeFlag
+  restart

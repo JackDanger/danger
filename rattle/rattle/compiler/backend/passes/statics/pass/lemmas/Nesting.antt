@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of a rewrite of nested bodies.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.static_loads.specs.Nesting use
+    AlwaysSteps, Closes, Entered, Fills, Frames, IsNextArm, Leads, Place, StepsWith, arms_left,
+    before_arms, place_of
+from Rattle.static_loads.specs.Scalars use known_in
+from Rattle.static_loads.types use
+    bodies-Inner as Inner, bodies-Rewrite as Rewrite, bodies-Switch as Switch
+from RattleDenotation.Coroutine use append
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Local, Rvalue, Statement, skip, ◌⨾◌
+from RattleMirOptimizer.Proofs.Bodies use append-skip
+from RattleStaticReads.Folded use
+    Folds, FoldsArms, FoldsInside, FoldsRvalue, Follows, Known, Scope, Spares, assigning, at_end,
+    forgetting, found_by, in_arm, in_otherwise, nothing, same_statement, together
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub at : Frames → (written left : Body) → Known → Place
+at frames written left known = record {
+  frames = frames;
+  written = written;
+  left = left;
+  known = known;
+}
+
+one_more : (written : Body) (it : Statement) (rest : Body)
+    → append (append written (it ⨾ skip)) rest ≡ append written (it ⨾ rest)
+one_more skip _ _ = refl
+one_more (first ⨾ later) it rest = ap (λ tail. first ⨾ tail) (one_more later it rest)
+
+pub one_more_arm : (written : List Arm) (last : Arm) (later : Arms)
+    → before_arms (written ++ [ last ]) later
+      ≡ before_arms written (Mir.arm last.keys (body_of last.body) later)
+one_more_arm [] _ _ = refl
+one_more_arm (first ∷ rest) last later =
+    ap (Mir.arm first.keys (body_of first.body)) (one_more_arm rest last later)
+
+pub all_arms : (written : List Arm) (last : Packed)
+    → before_arms written (Mir.otherwise (body_of last)) ≡ arms_with body_of written last
+all_arms [] _ = refl
+all_arms (first ∷ rest) last = ap (Mir.arm first.keys (body_of first.body)) (all_arms rest last)
+
+pub after_entering : {old now : Rewrite} {body : Packed} {inner : Inner} {first : Place}
+    → Entered old body inner now
+    → known_in old.pointers ≡ nothing
+    → AlwaysSteps first
+        (at (((inner, old.out), old.walk.rest) ∷ old.walk.open) skip (body_of body) nothing)
+    → AlwaysSteps first (place_of now)
+after_entering {first} it forgot =
+    let same = ap known_in it.pointers ∙ forgot in
+    subst (AlwaysSteps first)
+      (sym λ i. at (it.frames i) (it.written i) (body_of (it.left i)) (same i))
+
+pub entered_with :
+    {old now : Rewrite} {body : Packed} {inner : Inner} {first : Place} {steady : Known}
+    → Entered old body inner now
+    → known_in old.pointers ≡ nothing
+    → StepsWith steady first
+        (at (((inner, old.out), old.walk.rest) ∷ old.walk.open) skip (body_of body) nothing)
+    → StepsWith steady first (place_of now)
+entered_with {first} {steady} it forgot =
+    let same = ap known_in it.pointers ∙ forgot in
+    subst (StepsWith steady first)
+      (sym λ i. at (it.frames i) (it.written i) (body_of (it.left i)) (same i))
+
+mod _ (scope : Scope) where
+  abbrev pub FillsArms : (Goal : Statement → Type 0) → Switch → Type 0
+  FillsArms Goal it =
+      (others : Arms)
+      → FoldsArms scope (arms_left it) others
+      → Goal (Mir.switch (operand_of it.test) (before_arms it.written others))
+
+  pub next_arm_fills :
+      (it : Switch) (body : Packed) (inner : Inner) (Goal : Statement → Type 0) (written : Body)
+      → IsNextArm it body inner
+      → FillsArms Goal it
+      → Folds scope nothing (body_of body) written
+      → Fills scope inner written Goal
+  next_arm_fills _ _ (Inner.Arm _ keys) Goal written is fills folds = λ others later.
+      subst (FillsArms Goal) is fills (Mir.arm keys written others) (in_arm keys folds later)
+  next_arm_fills _ _ (Inner.Otherwise _ _) Goal written is fills folds =
+      subst (FillsArms Goal) is fills (Mir.otherwise written) (in_otherwise folds)
+  next_arm_fills _ _ _ _ _ never _ _ = absurd never
+
+  pub ends : (whole written : Body) (known : Known)
+      → Leads scope whole (at [] written skip known)
+      → Folds scope nothing whole written
+  ends whole written _ it =
+      subst (Folds scope nothing whole) (append-skip written) (it.given skip at_end)
+
+  pub assigns :
+      {whole : Body} (frames : Frames) (written later left : Body) (known after : Known)
+      (target : Local) (old new : Rvalue)
+      → later ≡ append written (Mir.assign target new ⨾ skip)
+      → FoldsRvalue scope (together known scope.steady) old new
+      → Follows (together known scope.steady) known target old after
+      → ((id : ℕ)
+          → scope.steady target ≡ some id
+          → found_by (together known scope.steady) old ≡ some id)
+      → Leads scope whole (at frames written (Mir.assign target old ⨾ left) known)
+      → Leads scope whole (at frames later left after)
+  assigns {whole} frames written _ _ known _ target old new appends folds follows stays it =
+      record {
+        given = λ rest later.
+            subst (Closes scope whole frames)
+              (sym (one_more written (Mir.assign target new) rest)
+                ∙ ap (λ w. append w rest) (sym appends))
+              (it.given _
+                (assigning target folds follows (λ x id p. by x id p (eqb x target) refl) later));
+      }
+    where
+      by : (x : Local) (id : ℕ)
+          → scope.steady x ≡ some id
+          → (test : Bool) → eqb x target ≡ test
+          → cond test (found_by (together known scope.steady) old) (scope.steady x) ≡ some id
+      by x id p true same =
+          let is : x ≡ target = grind_qf only same in stays id (ap scope.steady (sym is) ∙ p)
+      by _ _ p false _ = p
+
+pub keeps : (frames : Frames) (written later left : Body) (known steady : Known) (first : Statement)
+    → later ≡ append written (first ⨾ skip)
+    → Spares steady first
+    → StepsWith steady (at frames written (first ⨾ left) known) (at frames later left nothing)
+keeps frames written _ _ _ _ first appends spares = record {
+  leads = λ scope whole same it. record {
+    given = λ rest later.
+        subst (Closes scope whole frames)
+          (sym (one_more written first rest) ∙ ap (λ w. append w rest) (sym appends))
+          (it.given _ (
+            forgetting (same_statement first (subst (λ s. Spares s first) (sym same) spares))
+              later));
+  };
+}
+
+mod _ (frames : Frames) (outer left : Packed) (inner : Inner) (known : Known) where
+  pub enters : (steady : Known) (first : Statement) (body : Body)
+      → ((scope : Scope) (Goal : Statement → Type 0) (written : Body)
+          → scope.steady ≡ steady
+          → ((it : Statement) → FoldsInside scope first it → Goal it)
+          → Folds scope nothing body written
+          → Fills scope inner written Goal)
+      → StepsWith steady
+          (at frames (body_of outer) (first ⨾ body_of left) known)
+          (at (((inner, outer), left) ∷ frames) skip body nothing)
+  enters _ _ _ fills = record {
+    leads = λ scope whole same old. record {
+      given = λ written folds.
+          fills scope _ written same
+            (λ it here rest later. old.given (it ⨾ rest) (forgetting here later)) folds;
+    };
+  }
+
+  filled : (scope : Scope) (whole written : Body)
+      → Leads scope whole (at (((inner, outer), left) ∷ frames) written skip known)
+      → Closes scope whole (((inner, outer), left) ∷ frames) written
+  filled scope whole written old =
+      subst (Closes scope whole (((inner, outer), left) ∷ frames)) (append-skip written)
+        (old.given skip at_end)
+
+  pub closes : (written later : Body) (it : Statement)
+      → later ≡ append (body_of outer) (it ⨾ skip)
+      → ((scope : Scope) (Goal : Statement → Type 0) → Fills scope inner written Goal → Goal it)
+      → AlwaysSteps
+          (at (((inner, outer), left) ∷ frames) written skip known)
+          (at frames later (body_of left) nothing)
+  closes written _ it appends fills = record {
+    leads = λ scope whole old. record {
+      given = λ rest folds.
+          subst (Closes scope whole frames)
+            (sym (one_more (body_of outer) it rest) ∙ ap (λ w. append w rest) (sym appends))
+            (fills scope _ (filled scope whole written old) rest folds);
+    };
+  }
+
+  pub moves_on : (written body : Body) (next : Inner)
+      → ((scope : Scope) (Goal : Statement → Type 0) (later : Body)
+          → Fills scope inner written Goal
+          → Folds scope nothing body later
+          → Fills scope next later Goal)
+      → AlwaysSteps
+          (at (((inner, outer), left) ∷ frames) written skip known)
+          (at (((next, outer), left) ∷ frames) skip body nothing)
+  moves_on written _ _ fills = record {
+    leads = λ scope whole old. record {
+      given = λ later folds. fills scope _ later (filled scope whole written old) folds;
+    };
+  }

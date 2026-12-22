@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What generated proofs use at a call that may change the account in any way.
+mod Swaps {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleChecker.Goals.Accounts {𝓁} use IsOnTop, IsOwing, account_in, debts_in, limit_under
+from RattleChecker.Proofs.Locking.Accounts {𝓁} use listed_above, nothing_after
+from RattleChecker.Proofs.Locking.Guards {𝓁} use IsFree
+from RattleChecker.Proofs.Locking.Held {𝓁} use
+    HasTaken, also_taken, back_at_base, has_paid, owing_all, unowed_or_owing, within_limit
+from RattleChecker.Proofs.Locking.Paying {𝓁} use AboveHeap
+from RattleContracts.Forms.Debts {𝓁} use in_order, second_first
+from RattleDescriptions.Locking use Acquires, Debt, Owes, owed_with, paying
+from RattleOwnership.Model use Model, left_of
+from RattleSpecs.Accounts use Account
+from RattleSpecs.Forms.Debts use SameDebts
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleTriples.Obligations use Obligation
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- In a function that knows which locks it holds
+
+-- `Total` is the function's own `total_if`. Without it, the thread started with no debts.
+pub record OwesAbove {κ} (Total : Type κ) (lock_limit : ℕ) (held : List Debt) (it : Account)
+    : Type κ where
+  pub is_allowed : AllFrom (limit_under held lock_limit) it.owes
+  pub or_free : (Total ⊎ IsOwing held) ⊎ (it.owes ≡ [])
+
+-- What the precondition of a call that pays the debt may rely on.
+pub record HoldsDebt {κ} (Total : Type κ) (lock_limit : ℕ) (held : List Debt) (debt : Debt)
+    (rest : List Debt) (it : Account) : Type κ where
+  pub owes : Owes it debt (paying debt it).owes
+  pub before : OwesAbove Total lock_limit held it
+  pub once_paid : OwesAbove Total lock_limit rest (paying debt it)
+
+same_under : (debt : Debt) {a b : List Obligation}
+    → SameDebts a b
+    → SameDebts (owed_with debt a) (owed_with debt b)
+same_under (record { is_owed = false; .. }) same = same
+same_under (record { is_owed = true; .. }) same = record {
+  forth = λ o listed. elim listed [ inl first ↦ inl first | inr later ↦ inr (same.forth o later) ];
+  back = λ o listed. elim listed [ inl first ↦ inl first | inr later ↦ inr (same.back o later) ];
+}
+
+either_first : (a b : Debt) (rest : List Obligation)
+    → SameDebts (owed_with a (owed_with b rest)) (owed_with b (owed_with a rest))
+either_first (record { is_owed = false; .. }) _ _ = in_order
+either_first (record { is_owed = true; .. }) (record { is_owed = false; .. }) _ = in_order
+either_first (record { is_owed = true; .. }) (record { is_owed = true; .. }) _ = second_first
+
+to_front : (newer : List Debt) (debt : Debt) (older : List Debt) (others : List Obligation)
+    → SameDebts
+        (owing_all (newer ++ (debt ∷ older)) others)
+        (owed_with debt (owing_all (newer ++ older) others))
+to_front [] _ _ _ = in_order
+to_front (newest ∷ newer) debt older others =
+    let inside = same_under newest (to_front newer debt older others) in
+    let outside = either_first newest debt (owing_all (newer ++ older) others) in
+    record {
+      forth = λ o listed. outside.forth o (inside.forth o listed);
+      back = λ o listed. inside.back o (outside.back o listed);
+    }
+
+abbrev StartsWithin : (Own : Type 𝓁) (lock_limit : ℕ) (base : Account) → Type 𝓁
+StartsWithin Own limit base = (base.owes ≡ []) ⊎ (Own × AllFrom limit base.owes)
+
+owes_above {κ} : {Own : Type 𝓁} (base : Account) (held : List Debt) (now : Account)
+    → HasTaken base held now
+    → (Total : Type κ) (limit : ℕ) → (Own → Total)
+    → StartsWithin Own limit base
+    → OwesAbove Total limit held now
+owes_above base held now taken _ limit total entered =
+    let above : AllFrom limit base.owes = elim entered [
+      | inl free ↦ subst (AllFrom limit) (sym free) tt
+      | inr own ↦ own.1
+    ] in
+    record {
+      is_allowed =
+          subst (λ (it : Account). AllFrom (limit_under held limit) it.owes) taken.1
+            (within_limit held base.owes limit above taken.0);
+      or_free = elim entered [
+        | inr own ↦ inl (inl (total own.0))
+        | inl free ↦ elim (unowed_or_owing held) [
+          | inr owes ↦ inl (inr owes)
+          | inl unowed ↦ inr (subst IsFree (back_at_base base held now taken unowed) free)
+        ]
+      ];
+    }
+
+pub holds_debt {κ} :
+    (base : Account) (newer : List Debt) (debt : Debt) (older : List Debt) (now : Account)
+    → HasTaken base (newer ++ (debt ∷ older)) now
+    → (Own : Type 𝓁) (Total : Type κ) (limit : ℕ) → (Own → Total)
+    → StartsWithin Own limit base
+    → HoldsDebt Total limit (newer ++ (debt ∷ older)) debt (newer ++ older) now
+holds_debt base newer debt older now taken _ Total limit total entered =
+    let paid = has_paid base newer debt older now taken debt refl in
+    record {
+      owes =
+          subst (λ (both : Account × Account). Owes both.0 debt both.1.owes)
+            (λ i. (taken.1 i, paid.1 i)) (to_front newer debt older base.owes);
+      before = owes_above base (newer ++ (debt ∷ older)) now taken Total limit total entered;
+      once_paid = owes_above base (newer ++ older) (paying debt now) paid Total limit total entered;
+    }
+
+mod _ (base : Account) (newer : List Debt) (paid : Debt) (older : List Debt) (now : Account)
+    (taken : HasTaken base (newer ++ (paid ∷ older)) now) where
+  pub has_given_up :
+      (after : Account) → paying paid now ≡ after → HasTaken base (newer ++ older) after
+  has_given_up _ pays =
+      subst (HasTaken base (newer ++ older)) pays
+        (has_paid base newer paid older now taken paid refl)
+
+  pub has_swapped : (debt : Debt) (after : Account)
+      → Acquires debt (paying paid now) after
+      → HasTaken base (debt ∷ (newer ++ older)) after
+  has_swapped = also_taken base (newer ++ older) (paying paid now) (has_given_up _ refl)
+
+-- ---- In a function whose own spec binds the account, so that its base owes nothing
+
+abbrev pub IsInDebt : Account → Type 0
+IsInDebt it = ¬ (it.owes ≡ [])
+
+none_or_some : (these those : List Obligation) → (these ≡ []) ⊎ ¬ (these ++ those ≡ [])
+none_or_some [] _ = inl refl
+none_or_some (_ ∷ _) _ = inr λ clash. cc only clash
+
+mod _ (base : Account) (clear : base.owes ≡ []) where
+  pub listed_above_heap : (m : Model) → AboveHeap (account_in base m)
+  listed_above_heap m =
+      subst (AllFrom 1) (sym (ap (λ all. debts_in m ++ all) clear ∙ nothing_after (debts_in m)))
+        (listed_above (left_of m))
+
+  pub on_top_if_above : (after : Account) → AboveHeap after → IsOnTop base after
+  on_top_if_above after above =
+      (after.owes, above, ap (λ all. after.owes ++ all) clear ∙ nothing_after after.owes)
+
+pub own_or_in_debt {κ} : {Own : Type κ} (base : Account) (m : Model) (now : Account)
+    → account_in base m ≡ now
+    → (debts_in m ≡ [] → Own)
+    → Own ⊎ IsInDebt now
+own_or_in_debt base m _ is_now relies = elim (none_or_some (debts_in m) base.owes) [
+  | inl free ↦ inl (relies free)
+  | inr owes ↦ inr (subst IsInDebt is_now owes)
+]

@@ -1,0 +1,168 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! From an archive of sources to a file of MIR. This has no spec.
+
+use crate::options::Options;
+use base::ItemId;
+use cli::{messages, mir_file, render, steps};
+use codegen::{BuildError, Named, Unit};
+use driver::{Diagnostic, Session};
+use engine::Mode;
+use files::Memory;
+use limits::{CompilationConfig, EffortConfig};
+use mir_library::{Bodies, Layouts};
+use pool::Pool;
+use resolve::Interface;
+
+const BLOCK_BYTES: usize = 512;
+
+#[derive(Drop)]
+struct Checked {
+    name: &'static str,
+    types: Interface,
+    layouts: Layouts,
+}
+
+pub fn run(options: &Options, archive: &[u8], pool: &Pool) -> Result<Vec<u8>, String> {
+    let Some(files) = unpack(archive) else {
+        return Err(String::from(
+            "error: the input isn't a ustar archive of only files and folders",
+        ));
+    };
+
+    let (mut done, mut hints, mut crates) = (Vec::new(), Vec::new(), Vec::new());
+    for &word in &options.crates {
+        let (checked, bodies) = check(word, options.library_crates, &done, &files, pool)?;
+        crates.push(unit_of(&bodies)?);
+        done.push(checked);
+        hints.push(bodies);
+    }
+
+    let Some(last) = done.last() else {
+        return Err(String::from("error: there is no crate"))
+    };
+    steps::check_ids(&crates, last.name)?;
+
+    let main = ItemId::root(last.name).child("main");
+    let limits = CompilationConfig::default();
+    Ok(mir_file::to_bytes(crates, &hints, main, limits, Vec::new()))
+}
+
+fn check(
+    word: &'static str,
+    library_crates: &str,
+    done: &Vec<Checked>,
+    files: &Memory,
+    pool: &Pool,
+) -> Result<(Checked, Bodies), String> {
+    let Some((name, rest)) = word.split_once('=') else {
+        return Err(format!("error: expected NAME=ROOT, not `{word}`"));
+    };
+    let mut parts = rest.split(',');
+    let root = parts.next().unwrap_or("");
+
+    let (mut types, mut layouts) = (Vec::new(), Vec::new());
+    for wanted in parts {
+        let Some(below) = done.iter().find(|it| it.name == wanted) else {
+            return Err(format!("error: `{wanted}` has to come before `{name}`"));
+        };
+        types.push(below.types.clone());
+        layouts.push(below.layouts.clone());
+    }
+
+    let mut session = Session::new(
+        Mode::OneShot,
+        name,
+        CompilationConfig::default(),
+        EffortConfig::default(),
+        types,
+        &[],
+    );
+    session.set_layouts(&layouts);
+    session.set_may_be_library(library_crates.split(',').any(|it| it == name));
+    let mut loaded = session.load(files, root, pool);
+    if loaded.is_ok() {
+        loaded = session.load_asked(files, root, pool);
+    }
+    if let Err((path, error)) = loaded {
+        return Err(format!("error: {}", messages::load_error(&path, &error)));
+    }
+
+    let outcome = session.interface(pool);
+    let types = worded(&session, outcome)?;
+    let outcome = session.codegen_interface(pool);
+    let layouts = Layouts::Made(worded(&session, outcome)?);
+    let outcome = session.bodies(pool);
+    Ok((
+        Checked {
+            name,
+            types,
+            layouts,
+        },
+        worded(&session, outcome)?,
+    ))
+}
+
+fn worded<T>(session: &Session, outcome: Result<T, Vec<Diagnostic>>) -> Result<T, String> {
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(errors) => Err(render::errors(session, &errors)),
+    }
+}
+
+pub fn build_error(error: &BuildError) -> String {
+    format!("error: {}", messages::build_error(error, "main"))
+}
+
+fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+    if !bodies.foreign().is_empty() {
+        return Err(String::from("error: this compiler can't link foreign functions"));
+    }
+
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    for it in bodies.functions() {
+        let Some(source) = &it.source else {
+            return Err(format!("error: `{}` has no body", it.name.as_str()));
+        };
+        functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+    }
+    for it in bodies.declarations() {
+        declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+    Ok(Unit::new(functions, declarations))
+}
+
+/// The offsets are those of POSIX's ustar format. A header with no name ends the archive.
+fn unpack(mut archive: &[u8]) -> Option<Memory> {
+    let mut files = Memory::new();
+    loop {
+        let (header, rest) = archive.split_at_checked(BLOCK_BYTES)?;
+        let (name, folder) = (text(header.get(0..100)?)?, text(header.get(345..500)?)?);
+        if name.is_empty() {
+            return Some(files);
+        }
+
+        if !header.get(257..)?.starts_with(b"ustar".as_slice()) {
+            return None;
+        }
+
+        let size = usize::from_str_radix(text(header.get(124..136)?)?.trim(), 8).ok()?;
+        match *header.get(156)? {
+            b'0' if folder.is_empty() => files.insert(name, rest.get(..size)?.to_vec()),
+            b'0' => files.insert(&format!("{folder}/{name}"), rest.get(..size)?.to_vec()),
+            b'5' => {}
+            _ => return None,
+        }
+        archive = rest.get(size.checked_add(BLOCK_BYTES - 1)? / BLOCK_BYTES * BLOCK_BYTES..)?;
+    }
+}
+
+fn text(field: &[u8]) -> Option<&str> {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    std::str::from_utf8(field.get(..end)?).ok()
+}

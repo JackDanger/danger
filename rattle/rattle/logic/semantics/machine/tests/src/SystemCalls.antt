@@ -1,0 +1,104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs on the toy platform. A schedule has a turn for each request and each reply.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, map_refused, replied, requested
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Rvalue, constant, copy, int, intrinsic, isize, map_pages, non_null,
+    raw_pointer, return, skip, store, system_call, u8, unit, unreachable, with_storage, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use int, unit
+from RattleMachine.Machine use faulted, returned, stopped
+from RattleMachineTests.Build use Ends, at, fn, program, runs, word, ◌≔◌
+from RattleMachineTests.Run use heap_is_full
+from RattleMachineTests.Threads use Scheduled, scheduled
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl
+
+abbrev pub asking : (name : String) (arguments : List ℕ) (sent : List (List ℕ)) → SystemRequest
+asking name arguments sent = record { name = name; arguments = arguments; sent = sent }
+
+abbrev pub answer : SystemRequest → (received : List (List ℕ)) (result : ℕ) → Exchange
+answer request received result = record {
+  request = request;
+  received = received;
+  result = pos result;
+}
+
+-- One of `main`'s calls, with nothing in between.
+abbrev pub whole_call : SystemRequest → (received : List (List ℕ)) (result : ℕ) → List Event
+whole_call request received result =
+    [ requested 0 request, replied 0 (answer request received result) ]
+
+abbrev with_a_byte : ((buffer count : Local) → Body) → Program
+with_a_byte body =
+    program x86_64 []
+      [ fn [] unit [ non_null, isize ] λ buffer count.
+          with_storage buffer (int u8) (body buffer count) ⨾ return (constant unit 0) ⨾ skip ]
+
+abbrev pub sys : (name : String) → List Operand → Rvalue
+sys name = intrinsic (system_call name)
+
+echoes_and_exits :
+    Scheduled
+      (with_a_byte λ buffer count.
+        count ≔ sys "read" [ word 0, copy buffer, word 1 ]
+        ⨾ count ≔ sys "write" [ word 1, copy buffer, copy count ]
+        ⨾ count ≔ sys "exit_group" [ word 3 ]
+        ⨾ unreachable
+        ⨾ skip)
+      stopped
+      (whole_call (asking "read" [ 0, 1 ] []) [ [ 65 ] ] 1
+        ++ whole_call (asking "write" [ 1, 1 ] [ [ 65 ] ]) [] 1
+        ++ [ requested 0 (asking "exit_group" [ 3 ] []) ])
+echoes_and_exits = scheduled [ (0, 0), (0, 65) ] refl
+
+an_uninitialized_byte_is_any_number :
+    Scheduled
+      (with_a_byte λ buffer count. count ≔ sys "write" [ word 1, copy buffer, word 1 ] ⨾ skip)
+      (returned unit)
+      (whole_call (asking "write" [ 1, 1 ] [ [ 255 ] ]) [] 1)
+an_uninitialized_byte_is_any_number = scheduled [] refl
+
+a_refused_map_is_in_the_trace :
+    Scheduled
+      (program x86_64 []
+        [ fn [] unit
+            [ raw_pointer ]
+            λ page. page ≔ intrinsic map_pages [ word 8 ] ⨾ return (constant unit 0) ⨾ skip ])
+      (returned unit)
+      [ map_refused 8 ]
+a_refused_map_is_in_the_trace = scheduled [ (0, heap_is_full) ] refl
+
+too_small_a_buffer_faults :
+    Scheduled
+      (with_a_byte λ buffer count. count ≔ sys "read" [ word 0, copy buffer, word 2 ] ⨾ skip)
+      faulted
+      [ requested 0 (asking "read" [ 0, 2 ] []) ]
+too_small_a_buffer_faults = scheduled [] refl
+
+an_unknown_call_faults : Ends (with_a_byte λ _ count. count ≔ sys "fork" [] ⨾ skip) [] faulted
+an_unknown_call_faults = runs refl
+
+abbrev opens_twice : (first_byte : ℕ) → Program
+opens_twice first = with_a_byte λ buffer count.
+    store (at buffer (int u8)) (constant (int u8) first)
+    ⨾ count ≔ sys "open" [ copy buffer, word 1 ]
+    ⨾ count ≔ sys "open" [ copy buffer, word 1 ]
+    ⨾ skip
+
+-- The run tries 1 first both times.
+an_open_descriptor_is_not_reused :
+    Scheduled
+      (opens_twice 0)
+      (returned unit)
+      (whole_call (asking "open" [] [ [ 0 ] ]) [] 1 ++ whole_call (asking "open" [] [ [ 0 ] ]) [] 0)
+an_open_descriptor_is_not_reused = scheduled [] refl
+
+a_path_needs_a_nul : Ends (opens_twice 97) [] faulted
+a_path_needs_a_nul = runs refl

@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Outside long mode, a task-state segment is an array of 16- or 32-bit slots: a link to the
+-- calling task, a stack for each of levels 0 to 2, and the registers of the task while it is
+-- suspended. SDM 3A 10.2.1 and 10.6, APM 2 12.2.4.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size
+use X86.Base.Size.{Size16To32-size, eqSize16To32}
+use X86.Base.Size.Size16To32.{b16, b32}
+use X86.Config.Choice.Choice.{
+  gateLoadsWideStack, narrowTaskRefused, systemChecksReorder, taskSelectorFillsSlot,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, Nat, [], addNat, divNat, eqNat, false, mulNat, true, !◌, if◌then◌else◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Sem.Access.{load, store}
+use X86.Sem.Fault.{stuckIf}
+use X86.Sem.Order.{inTurn, loadLate}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.SegmentLoad.{
+  SystemTable-locate, SystemTable-read, loadStack, markBusy, padded, setSegment,
+}
+use X86.Sem.Sem.{
+  Sem, anyBool, anyOf, maybe, onFault, pure, quirk, raise, regs, showsIf, void, when, whenShownIf,
+  ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{setStack, stackBits}
+use X86.State.Interrupt.{
+  ErrorCode, ErrorCode-zero, ErrorIndex, Exception, Exception-inTask, Exception-withExternal,
+}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs.{Gpr, Regs, Seg}
+use X86.State.Segment.{
+  Selector, Selector-isNull, Selector-ofBits, Selector-toBits, SystemSegment-present, SystemTable,
+  Tss,
+}
+use X86.State.Translation.{AccessKind}
+use X86.State.Virt
+
+-- The I/O map base address of a 32-bit or 64-bit task-state segment.
+unfoldable pub SystemTable-ioMapBase : (tss : SystemTable) → Sem (Bits 16)
+SystemTable-ioMapBase tss =
+    SystemTable-read tss 16 0x66 (Exception.generalProtection ErrorCode-zero)
+
+-- A VM entry loads the register under any selector. SDM 3C 29.3.2.2.
+unfoldable pub Regs-taskUnloaded : (r : Regs) → Bool
+Regs-taskUnloaded r = Selector-isNull r.tr.selector && ! Virt.inVmxGuest r.virt
+
+-- The protection fault of an instruction that names a selector.
+abbrev pub Selector-refused : (s : Selector) → Exception
+Selector-refused s =
+    Exception.generalProtection (record { index = ErrorIndex.segment s; external = false })
+
+-- Another processor may have taken the task since it was checked. Only SDM 3A 11.1.2.1 says
+-- that the bit is tested as it is set.
+unfoldable pub markTaskBusy : (s : Selector) → Sem Unit
+markTaskBusy s = do when (← markBusy s true) (maybe (raise (Selector-refused s)))
+
+-- Either size before the register is first loaded; only APM 2 14.1.3 names a size. VMLOAD can
+-- load one that is not present, which matters outside 64-bit mode.
+unfoldable pub current : Sem Tss
+current = do
+  let t = (← regs).tr
+  stuckIf (
+      ! SystemSegment-present t.toSystemSegment
+      && (← regs).efer.svme
+      && ! Regs-in64BitMode (← regs))
+  if Regs-taskUnloaded (← regs)
+      then do pure (record t { size = (← anyOf b32 [ b16 ]) })
+      else pure t
+
+abbrev pub bits : (t : Tss) → Nat
+bits t = Size.bits (Size16To32-size t.size)
+
+unfoldable pub invalidTss : (t : Tss) → Exception
+invalidTss t =
+    Exception.invalidTss (record { index = ErrorIndex.segment t.selector; external = false })
+
+unfoldable pub locate : (t : Tss) (slot n : Nat) (kind : AccessKind) → Sem Loc
+locate t slot n kind = SystemTable-locate t.table (slot * (bits t / 8)) (n / 8) kind (invalidTss t)
+
+unfoldable pub read : (t : Tss) (slot : Nat) → Sem (Bits 64)
+read t slot = do pure (Bits.zext 64 (← load (bits t) (← locate t slot (bits t) AccessKind.read)))
+
+unfoldable pub write : (t : Tss) (slot : Nat) (v : Bits 64) → Sem Unit
+write t slot v = do store (← locate t slot (bits t) AccessKind.write) (Bits.zext (bits t) v)
+
+unfoldable pub readSelector : (t : Tss) (slot : Nat) → Sem Selector
+readSelector t slot = do pure (Selector-ofBits (← load 16 (← locate t slot 16 AccessKind.read)))
+
+-- A selector need not fill its slot.
+unfoldable pub writeSelector : (t : Tss) (slot : Nat) (s : Selector) → Sem Unit
+writeSelector t slot s = do
+  if (← anyBool)
+      then do store (← locate t slot 16 AccessKind.write) (Selector-toBits s)
+      else do write t slot (← padded s)
+
+unfoldable pub enterStack : Sem Unit
+enterStack = do
+  t ← current
+  let slot = 2 * Bits.toNat (← regs).cpl + 1
+  (early, ss) ←
+      if (← quirk Quirk.taskSelectorFirst)
+      then do
+        x ← inTurn systemChecksReorder (readSelector t (slot + 1)) (read t slot)
+        pure (x.1, x.0)
+      else inTurn systemChecksReorder (read t slot) (readSelector t (slot + 1))
+  whenShownIf taskSelectorFillsSlot (t.size == b32) (void (read t (slot + 1)))
+  setSegment Seg.ss (← onFault (loadStack ss) λ e. raise (Exception-inTask e))
+  rsp ← loadLate early (read t slot)
+  if (← showsIf gateLoadsWideStack (stackBits (← regs) == 16))
+      then setGpr Gpr.rsp rsp
+      else setStack rsp
+
+-- Long mode may refuse a 16-bit task. AMD has one, under a null selector, until the register is
+-- first loaded. APM 2 12.2.2 and 14.1.3.
+unfoldable pub longModeTask : (external : Bool) → Sem SystemTable
+longModeTask external = do
+  let t = (← regs).tr
+  let code : ErrorCode = record { index = ErrorIndex.segment t.selector; external = external }
+  whenShownIf narrowTaskRefused (t.size == b16 || Regs-taskUnloaded (← regs)) do
+    maybe (raise (Exception.invalidTss code))
+    raise (Exception.generalProtection
+          (← anyOf code [ record { index = ErrorIndex.none; external = external } ]))
+  pure t.table
+
+-- In long mode a task holds a stack pointer for each level from byte 4, and dedicated ones,
+-- numbered 1 to 7, from byte 36.
+unfoldable pub levelSlot : (cpl : Bits 2) → Nat
+levelSlot cpl = 4 + 8 * Bits.toNat cpl
+
+unfoldable pub dedicatedSlot : (stack : Bits 3) → Nat
+dedicatedSlot stack = 28 + 8 * Bits.toNat stack
+
+-- A stack pointer that the task holds in long mode.
+unfoldable pub longModeStack : (offset : Nat) (external : Bool) → Sem (Bits 64)
+longModeStack offset external = do
+  let outside =
+      Exception.invalidTss
+        (record { index = ErrorIndex.segment (← regs).tr.selector; external = external })
+  SystemTable-read (← longModeTask external) 64 offset outside
+
+-- Load the stack for the current level.
+unfoldable pub switchStack : (external : Bool) → Sem Unit
+switchStack external = onFault enterStack λ e. raise (Exception-withExternal external e)

@@ -1,0 +1,183 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What `#[repr(..)]` says of a type's layout.
+
+use crate::attributes::{self, Attributes, find};
+use crate::collect::Declared;
+use crate::error::Outcome;
+use crate::scope::primitive;
+use crate::{Error, Feature};
+use base::Span;
+use syntax::ItemKind as Written;
+use types::{Form, Head, IntTy, Items, LangItem, Scalar, Table, Ty, Variant};
+
+pub(super) fn check_repr(
+    entry: &Declared<'_>,
+    lacks_tag: bool,
+    variants: &[Variant],
+) -> Outcome<()> {
+    if lacks_tag && variants.iter().any(|it| it.form() != Form::Unit) {
+        return Err((entry.item.span(), Error::MissingRepr));
+    }
+    Ok(())
+}
+
+fn reprs<'s>(entry: &Declared<'s>) -> Outcome<Vec<syntax::Path<'s>>> {
+    Ok(attributes::reprs(entry.item.attributes())?.words)
+}
+
+pub(super) fn align_of(entry: &Declared<'_>) -> Outcome<u32> {
+    let Some((align, span)) = attributes::reprs(entry.item.attributes())?.align else {
+        return Ok(1);
+    };
+    if !matches!(entry.item.kind(), Written::Struct(_))
+        || find(entry.item.attributes(), "never_zero").is_some()
+    {
+        return Err((span, Error::Unsupported(Feature::Repr)));
+    }
+    if let Some(span) = transparent(entry)? {
+        return Err((span, Error::NotTransparent));
+    }
+    Ok(align)
+}
+
+/// C would take a transparent struct as its field, which is supported only inside another struct.
+pub(super) fn fixes_layout(entry: &Declared<'_>) -> Outcome<bool> {
+    let written = attributes::reprs(entry.item.attributes())?;
+    Ok((!written.words.is_empty() || written.pack.is_some()) && transparent(entry)?.is_none())
+}
+
+fn is_transparent(repr: syntax::Path<'_>) -> bool {
+    repr.as_ident()
+        .is_some_and(|name| name.as_str() == "transparent")
+}
+
+/// Where its `repr` says `transparent`, if it does.
+pub(super) fn transparent(entry: &Declared<'_>) -> Outcome<Option<Span>> {
+    for &path in &reprs(entry)? {
+        if is_transparent(path) {
+            return Ok(Some(path.span()));
+        }
+    }
+    Ok(None)
+}
+
+/// Any struct that passes this is laid out as its one other field is.
+pub(super) fn check_transparent(
+    entry: &Declared<'_>,
+    items: &Items,
+    table: &Table,
+    variants: &[Variant],
+) -> Outcome<()> {
+    let (Some(span), Some(only)) = (transparent(entry)?, variants.first()) else {
+        return Ok(());
+    };
+    let mut is_taken = false;
+    for field in only.fields() {
+        if !is_marker(items, table, field.ty()) && std::mem::replace(&mut is_taken, true) {
+            return Err((span, Error::NotTransparent));
+        }
+    }
+    if reprs(entry)?.len() > 1 {
+        return Err((span, Error::NotTransparent));
+    }
+    Ok(())
+}
+
+fn is_marker(items: &Items, table: &Table, ty: Ty) -> bool {
+    table.has(ty)
+        && match table.head_at(ty) {
+            Head::Named(id) => items.lang(LangItem::PhantomData) == Some(id),
+            head => head == Head::Scalar(Scalar::Unit),
+        }
+}
+
+/// `repr(packed)` caps a struct's fields' alignment at 1, and `packed(n)` at `n`. It is 0 for a type
+/// that isn't packed. As in Rust, an enum can't be packed, nor can a type that also has `align`.
+pub(super) fn pack_of(entry: &Declared<'_>) -> Outcome<u32> {
+    let written = attributes::reprs(entry.item.attributes())?;
+    let Some((pack, span)) = written.pack else {
+        return Ok(0);
+    };
+    if !matches!(entry.item.kind(), Written::Struct(_))
+        || written.align.is_some()
+        || find(entry.item.attributes(), "never_zero").is_some()
+        || transparent(entry)?.is_some()
+    {
+        return Err((span, Error::Unsupported(Feature::Repr)));
+    }
+    Ok(pack)
+}
+
+/// An enum with `repr(C)` and fields lays its variants out as C's `struct { tag; union { .. } }`
+/// does, so every variant starts at one offset after the tag.
+pub(super) fn has_c_payloads(entry: &Declared<'_>) -> Outcome<bool> {
+    let Written::Enum(it) = entry.item.kind() else {
+        return Ok(false);
+    };
+    if !reprs(entry)?.iter().any(|&path| is_c(path)) {
+        return Ok(false);
+    }
+    for index in 0..it.variants().len() {
+        if has_fields(it.variants().element(index).fields()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An enum's `repr(C)` gives a tag as wide as C's `int`, which is 32 bits on every target Rattle has,
+/// unless an integer type is also written.
+pub(super) fn tag_of(entry: &Declared<'_>) -> Outcome<Option<IntTy>> {
+    let (mut tag, mut c) = (None, None);
+    for &path in &reprs(entry)? {
+        if let Written::Enum(it) = entry.item.kind()
+            && !it.variants().is_empty()
+            && tag.is_none()
+            && let Some(name) = path.as_ident()
+            && let Some(Scalar::Int(int)) = primitive(name.as_str())
+            && !int.is_wide()
+        {
+            tag = Some(int);
+        } else if let Written::Enum(it) = entry.item.kind()
+            && !it.variants().is_empty()
+            && c.is_none()
+            && is_c(path)
+        {
+            c = Some(path.span());
+        } else if !(matches!(entry.item.kind(), Written::Struct(_))
+            && (is_c(path) || is_transparent(path)))
+        {
+            return Err((path.span(), Error::Unsupported(Feature::Repr)));
+        }
+    }
+    if c.is_none() {
+        return Ok(tag);
+    }
+    Ok(Some(tag.unwrap_or(IntTy::I32)))
+}
+
+fn has_fields(fields: syntax::Fields<'_>) -> bool {
+    match fields {
+        syntax::Fields::Unit => false,
+        syntax::Fields::Tuple(list) | syntax::Fields::Named(list) => list.len() > 0,
+    }
+}
+
+fn is_c(repr: syntax::Path<'_>) -> bool {
+    matches!(repr.as_ident(), Some(name) if name.as_str() == "C")
+}
+
+/// MIR lays out a struct's fields as C does, in the order that we give them.
+pub(super) fn keeps_order(attributes: Attributes<'_>) -> bool {
+    if let Ok(all) = &attributes::reprs(attributes) {
+        for &path in &all.words {
+            if is_c(path) {
+                return true;
+            }
+        }
+    }
+    false
+}

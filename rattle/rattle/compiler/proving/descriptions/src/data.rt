@@ -1,0 +1,769 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The declaration of a struct or an enum.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+mod ghosts;
+pub(crate) mod given;
+pub(crate) mod kept;
+pub mod rings;
+
+use crate::data::given::written_given;
+use crate::data::kept::check_kept;
+use crate::generics::{identified, lifetime_name, with_values};
+use crate::outlives::is_relied_on;
+use crate::terms::{
+    boolean, call, fields, generated, lambdas, lets, library, list, name_of, record, variable, word,
+};
+use crate::traits::ghost_members;
+use crate::values::{Arguments, Node, Region, Values};
+use crate::{Error, Written};
+use antt::Term;
+use base::checked;
+use ghosts::{over_ghosts, over_held};
+use types::{
+    DataRef, Definition, Head, HeadRef, ImplRef, LangItem, Level, Parameter, ParameterRef,
+    ProofView, TypeRef, Variant,
+};
+
+/// Besides its meaning, an `impl Owns` may claim two laws, say that its name is elastic or keeps its
+/// fields' invariants, and keep its holders' readers from being hidden.
+const OWNS_MEMBERS: [&str; 8] = [
+    "Value",
+    "decode",
+    "definition",
+    "agrees",
+    "facts",
+    "is_elastic",
+    "keeps_invariants",
+    "reads_ends",
+];
+
+/// The variable for the invariants that a type's name keeps.
+const KEPT: &str = "Self-invariants";
+
+#[derive(Drop)]
+struct Data<'a> {
+    written: Written<'a>,
+    definition: &'a Definition,
+    values: Values<'a>,
+    own: Arguments<'a>,
+    type_parameters: Vec<String>,
+    /// Each with the word that binds it.
+    binders: Vec<(&'static str, String)>,
+}
+
+/// That what was generated for a type is what its declaration means. `model` is its `impl Model` or its
+/// `impl Owns`.
+pub fn describe_type<'a>(
+    written: Written<'a>,
+    declared: DataRef<'a>,
+    model: Option<(Written<'a>, ImplRef<'a>)>,
+) -> Result<Term, Error>
+    panics_only_if { AnttMayPanic }
+{
+    let (item, mut data) = (written.item, Data::new(written, declared)?);
+    if let Some((model, implementation)) = model {
+        data.check_impl(model, implementation.self_ty())?;
+    }
+    let model = model.map(|it| it.0);
+    let held = data.choose_held(declared)?;
+    let of_fields = data.bind_kept(declared)?;
+
+    let (claim, body) = match model {
+        Some(_) if data.is_by_hand() && has_ghost_fields(written) => return Err(Error::NoPlace),
+        Some(owns) if data.is_by_hand() => (
+            "IsAsWritten",
+            data.by_hand(declared, owns, &of_fields)?,
+        ),
+        None if declared.get().is_enum() && declared.variants().is_empty() => {
+            ("HasNoVariants", record(Vec::new()))
+        }
+        _ => ("IsItsFields", data.by_fields(declared, model)?),
+    };
+
+    let itself = data
+        .values
+        .add(Node::Built(HeadRef::Named(declared), data.own.clone()));
+    let values = match model {
+        Some(model) if declared.get().takes_given() => Term::pi(
+            "_",
+            written_given(model)?.0,
+            member_over_types(model, "Value")?,
+        ),
+        Some(model) => member_over_types(model, "Value")?,
+        None => Term::project(data.values.describe(&itself)?, "Value"),
+    };
+
+    let mut declaration = call(
+        word("with_body"),
+        vec![data.values.describe(&itself)?, values, body],
+    );
+    declaration = lets(of_fields, declaration);
+    if let Some(owns) = model
+        && data.is_by_hand()
+    {
+        declaration = over_ghosts(written, owns, declaration);
+    }
+    for (name, source, parameters) in held.iter().rev() {
+        declaration = over_held(name, *source, parameters, declaration);
+    }
+    for (binder, name) in data.binders.iter().rev() {
+        if let Some(parameter) = name.strip_suffix("-type") {
+            declaration = with_values(&identified(parameter, item), declaration);
+        }
+        declaration = word(binder).apply(Term::lambda(&identified(name, item), declaration));
+    }
+    if declared.get().keeps_invariants() {
+        declaration = Term::let_in("_", check_kept(written, declared)?, declaration);
+    }
+
+    let (id, head) = (
+        Term::Number(item.id().to_bits()),
+        generated(item, &["types"], "head"),
+    );
+    let parts = vec![
+        id,
+        levels_number(&data.own),
+        head,
+        naming(written, declared),
+        declaration,
+        generated(item, &["contracts"], "ownership"),
+    ];
+    Ok(call(word(claim), parts))
+}
+
+impl<'a> Data<'a> {
+    /// A bound is only a witness here, and for an `unsafe trait` the name that keeps its ghost members.
+    fn new(written: Written<'a>, declared: DataRef<'a>) -> Result<Self, Error> {
+        let item = written.item;
+        let mut data = Data {
+            written,
+            definition: declared.get(),
+            values: Values::new(item),
+            own: Arguments::none(),
+            type_parameters: Vec::new(),
+            binders: Vec::new(),
+        };
+
+        for index in 0..checked::to_u32(item.generics().levels().len()) {
+            data.own.levels.push(Level::declared(index));
+        }
+
+        for index in 0..item.generics().lifetimes().len() {
+            data.binders.push((
+                "over_lifetime",
+                format!("{}-region", lifetime_name(item, index)),
+            ));
+            data.own
+                .regions
+                .push(Region::Named(lifetime_name(item, index)));
+        }
+
+        for (index, parameter) in item.parameters().into_iter().enumerate() {
+            let node = match parameter {
+                ParameterRef::Type(name) => {
+                    data.binders.push(("over_type", format!("{name}-type")));
+                    data.type_parameters.push(String::from(name));
+                    Node::Type(String::from(name))
+                }
+                ParameterRef::Witness(bound) => {
+                    let of = bound.of;
+                    if !of.get().is_marker() {
+                        data.binders
+                            .push(("over_witness", format!("bound-{index}-witness")));
+                    }
+                    if is_relied_on(of) {
+                        data.binders
+                            .push(("over_kept", format!("bound-{index}-kept")));
+                    }
+                    Node::Bound(format!("bound-{index}"), of, Vec::new())
+                }
+                ParameterRef::Const(name) => {
+                    data.binders.push(("over_constant", String::from(name)));
+                    Node::Constant(String::from(name))
+                }
+            };
+            let value = data.values.add(node);
+            data.own.values.push(value);
+        }
+
+        data.bind_inner_parts(declared)?;
+        Ok(data)
+    }
+
+    /// The declaration is over any value of each. A mention passes those that its witnesses have.
+    fn bind_inner_parts(&mut self, declared: DataRef<'a>) -> Result<(), Error> {
+        let mut all = self.own.values.clone();
+        for part in &declared.inner_parts() {
+            let node = match part.of {
+                None => {
+                    self.binders
+                        .push(("over_inner_type", format!("{}-type", part.name)));
+                    self.type_parameters.push(part.name.clone());
+                    Node::Type(part.name.clone())
+                }
+                Some(of) => {
+                    let name = format!("bound-{}", all.len());
+                    if !of.get().is_marker() {
+                        self.binders
+                            .push(("over_inner_witness", format!("{name}-witness")));
+                    }
+                    Node::Bound(name, of, Vec::new())
+                }
+            };
+
+            let owner = all.get(part.owner).cloned().ok_or(Error::NoPlace)?;
+            let value = self.values.add(node);
+            match part.lifetime {
+                Some(index) => {
+                    let region = self.own.region(types::Lifetime::Declared(index))?;
+                    self.values.add_applied(&owner, part.index, region, &value)?;
+                }
+                None => self
+                    .values
+                    .inner
+                    .push((owner, part.index as usize, value.clone())),
+            }
+            all.push(value);
+        }
+        Ok(())
+    }
+
+    /// Names a variable for the ghost parameters of each type in its fields.
+    fn choose_held(
+        &mut self,
+        declared: DataRef<'a>,
+    ) -> Result<Vec<(String, DataRef<'a>, Vec<&'a str>)>, Error> {
+        let mut held = Vec::new();
+        for (source, value, parameters) in self.values.held_by(declared)? {
+            let name = format!("held-{}-ghosts", held.len());
+            self.values.chosen.push((value, name.clone()));
+            held.push((name, source, parameters));
+        }
+        Ok(held)
+    }
+
+    /// Binds the invariants that its name keeps, if any. Returns the parts that its fields' types have.
+    fn bind_kept(&mut self, declared: DataRef<'a>) -> Result<Vec<(String, Term)>, Error> {
+        let mut parts = Vec::new();
+        if !self.definition.keeps_invariants() {
+            return Ok(parts);
+        }
+
+        let itself = self
+            .values
+            .add(Node::Built(HeadRef::Named(declared), self.own.clone()));
+        self.values.kept.push((itself, String::from(KEPT)));
+        self.binders.push(("over_predicate", String::from(KEPT)));
+
+        for (inner, ty) in declared.kept_in_fields() {
+            if inner.get().takes_given() {
+                return Err(Error::NotDescribedYet);
+            }
+            let index = parts.len().saturating_add(1);
+            let (name, value) = (
+                format!("{KEPT}-{index}"),
+                self.values.evaluate(ty, &self.own)?,
+            );
+            self.values.kept.push((value, name.clone()));
+
+            let both = vec![Term::Number(index as u64), variable(KEPT)];
+            parts.push((name, call(word("kept_invariant"), both)));
+        }
+        Ok(parts)
+    }
+
+    fn is_by_hand(&self) -> bool {
+        self.definition.proof_view() == ProofView::Custom
+    }
+
+    /// The impl's members are read in the type's scope, so it has to name the parameters alike. And each
+    /// member has to be one that is read.
+    fn check_impl(&self, model: Written<'a>, self_type: TypeRef<'a>) -> Result<(), Error>
+        panics_only_if { AnttMayPanic }
+    {
+        for (index, given) in self_type.lifetimes().iter().enumerate() {
+            if !matches!(*given, types::Lifetime::Declared(own) if lifetime_name(model.item, own as usize) == lifetime_name(self.written.item, index))
+            {
+                return Err(Error::AmbiguousName);
+            }
+        }
+        for (given, declared) in self_type
+            .children()
+            .zip(self.written.item.generics().parameters().iter())
+        {
+            let Some(expected) = parameter_name(declared) else {
+                continue;
+            };
+            let Head::Parameter(own) = given.head() else {
+                return Err(Error::AmbiguousName);
+            };
+            if !model
+                .item
+                .generics()
+                .parameters()
+                .get(own as usize)
+                .is_some_and(|it| parameter_name(it) == Some(expected))
+            {
+                return Err(Error::AmbiguousName);
+            }
+        }
+
+        let (declared, own) = (self.written.item.generics(), model.item.generics());
+        for (index, level) in self.own.levels.iter().enumerate() {
+            let name = |of: &'a types::Generics| of
+                .levels()
+                .get(index)
+                .map(|it| it.name().as_str());
+            if self_type.levels().get(index) != Some(level) || name(declared) != name(own) {
+                return Err(Error::AmbiguousName);
+            }
+        }
+
+        for variant in self.definition.variants() {
+            check_order(model, variant)?;
+        }
+
+        // A model's `any` is what it reads from something that no value is.
+        let mut unused = if self.is_by_hand() {
+            OWNS_MEMBERS.to_vec()
+        } else {
+            vec!["Value", "any", "facts", "given", "reads_ends"]
+        };
+        if !self.is_by_hand() {
+            unused.extend(
+                self.definition
+                    .variants()
+                    .iter()
+                    .map(|variant| model_member(variant)),
+            );
+        }
+
+        for it in ghost_members(model.syntax) {
+            let is_a_flag = it.name == "agrees" || it.name == "keeps_invariants";
+            if (self.is_by_hand() && is_a_flag || it.name == "reads_ends")
+                && it
+                    .value
+                    .is_some_and(|value| value.as_str().trim() != "true")
+            {
+                return Err(Error::NoPlace);
+            }
+
+            match (it.ty, it.value) {
+                (ty, Some(_))
+                    if unused.contains(&it.name) && ty.is_some() == (it.name == "given") => {
+                    unused.retain(|name| *name != it.name)
+                }
+                (Some(_), None) if self.is_by_hand() && self.definition.has_ghost_parameters() => {}
+                _ => return Err(Error::NoPlace),
+            }
+        }
+        Ok(())
+    }
+
+    fn by_fields(
+        &mut self,
+        declared: DataRef<'a>,
+        model: Option<Written<'a>>,
+    ) -> Result<Term, Error> {
+        let (choices, mut variants) = (self.written.choices, Vec::new());
+        let (module, parameters) = (
+            choices.constructors.get(&declared.id()),
+            self.type_parameters.clone(),
+        );
+        let ring = choices.rings.get(&declared.id());
+        let in_ring = rings::Member::new(ring, module, declared, parameters.as_slice());
+
+        let mut constructors = Vec::new();
+        let mut pins = Vec::new();
+        for (variant, index) in declared.get().pin_fields() {
+            pins.push(Term::pair(Term::Number(variant as u64), Term::Number(index as u64)));
+        }
+
+        for (variant, fields) in declared.variants() {
+            let mut types = Vec::new();
+            for &field in &fields {
+                types.push(self.values.written_type(field, &self.own)?);
+            }
+
+            let make = match model {
+                Some(model) => member_over_types(model, model_member(variant))?,
+                None if let Some(it) = in_ring => it.maker(variant, &fields)?,
+                None => self.constructor(variant)?,
+            };
+            let name = match in_ring {
+                Some(it) => it.constructor(variant),
+                None => String::from(variant.name()),
+            };
+            constructors.push((name, fields.len()));
+
+            let invariant = if self.definition.keeps_invariants() {
+                ignoring_fields(variant, word("Trivial"))
+            } else {
+                invariant(self.written, variant, variants.len())?
+            };
+            variants.push(record(vec![
+                ("fields", list(types)),
+                ("make", make),
+                ("Invariant", invariant),
+            ]));
+        }
+
+        let mut names = Vec::new();
+        if let (None, Some(module)) = (model, module)
+            && (in_ring.is_some() || self.definition.is_enum() && !self.is_unseen())
+        {
+            let itself = self
+                .values
+                .add(Node::Built(HeadRef::Named(declared), self.own.clone()));
+            let own = Term::project(self.values.describe(&itself)?, "Value");
+            names.push((
+                String::from("_"),
+                rings::are_its_constructors(own, module, &constructors),
+            ));
+        }
+
+        let kept = if self.definition.keeps_invariants() {
+            word("some").apply(variable(KEPT))
+        } else {
+            word("none")
+        };
+        let whole = word(if model.is_none() && self.is_unseen() {
+            "as_unseen"
+        } else {
+            "none"
+        });
+        Ok(lets(
+            names,
+            all_variants(self.written, variants, kept, pins, whole)?,
+        ))
+    }
+
+    fn is_unseen(&self) -> bool {
+        self.written
+            .choices
+            .unseen
+            .contains(&self.written.item.id())
+    }
+
+    /// `decode` sees `T-decode`. `definition` sees `Self-mir`, `T-name`, `lifetime-a`, and the kept members
+    /// and invariants.
+    fn by_hand(
+        &mut self,
+        declared: DataRef<'a>,
+        owns: Written<'a>,
+        of_fields: &[(String, Term)],
+    ) -> Result<Term, Error> {
+        let context = || word("outside_calls").apply(variable("this-declarations"));
+        let (mut decoders, mut names) = (Vec::new(), self.kept_members()?);
+
+        for name in &self.type_parameters {
+            let part = |field: &str| Term::project(variable(&format!("{name}-type")), field);
+            let read = call(
+                part("read"),
+                vec![variable("this-declarations"), variable("these-ends")],
+            );
+            decoders.push((format!("{name}-decode"), word("at_any_ends").apply(read)));
+            names.push((format!("{name}-name"), part("name").apply(context())));
+        }
+        for (index, region) in self.own.regions.iter().enumerate() {
+            names.push((
+                lifetime_name(self.written.item, index),
+                region.describe().apply(context()),
+            ));
+        }
+
+        for (name, (part, _)) in declared.names_of_kept().iter().zip(of_fields.iter()) {
+            names.push((name.clone(), variable(part)));
+        }
+
+        let definition = Term::LetInstance(
+            Box::new(variable("this-declarations")),
+            Box::new(member(owns, "definition")?),
+        );
+        Ok(record(vec![
+            (
+                "decode",
+                lambdas(
+                    &["this-declarations", "these-ends"],
+                    lets(decoders, member(owns, "decode")?)
+                )
+            ),
+            (
+                "definition",
+                lambdas(&["this-declarations", "Self-mir"], lets(names, definition))
+            ),
+        ]))
+    }
+
+    /// Like `A-Allocator`, for each bound that puts an `unsafe trait` on a parameter.
+    fn kept_members(&mut self) -> Result<Vec<(String, Term)>, Error> {
+        let item = self.written.item;
+        let mut names: Vec<(String, Term)> = Vec::new();
+
+        for (index, parameter) in item.parameters().into_iter().enumerate() {
+            if let ParameterRef::Witness(bound) = parameter
+                && is_relied_on(bound.of)
+            {
+                let declared = bound.of.item();
+                let (first, at) = self
+                    .values
+                    .first_and_arguments(bound.ty, bound.subject, &self.own)?;
+                let Node::Type(subject) = self.values.node(&first) else {
+                    return Err(Error::NotDescribedYet);
+                };
+                let name = format!("{subject}-{}", declared.name());
+                if names.iter().any(|(other, _)| *other == name) {
+                    return Err(Error::AmbiguousName);
+                }
+
+                // antt refuses this if the trait has an associated type or a supertrait with members.
+                let read = format!("{}-kept_in", name_of(declared.get()));
+                let members = self
+                    .values
+                    .applied(
+                        Term::global(&library(declared.krate()), &read),
+                        declared,
+                        &at,
+                    )?
+                    .apply(variable(&format!("bound-{index}-kept")));
+                names.push((name, members));
+            }
+        }
+        Ok(names)
+    }
+
+    fn constructor(&self, variant: &Variant) -> Result<Term, Error> {
+        if self.is_unseen() {
+            return Ok(lambdas(&vec!["_"; variant.fields().len()], word("unmade")));
+        }
+
+        if self.definition.is_enum() {
+            let module = self
+                .written
+                .choices
+                .constructors
+                .get(&self.written.item.id());
+            return Ok(Term::global(module.ok_or(Error::NoPlace)?, variant.name()));
+        }
+
+        let owned = field_names(variant);
+        let names: Vec<&str> = owned.iter().map(|name| name.as_str()).collect();
+        Ok(lambdas(
+            &names,
+            record(names.iter().map(|name| (*name, variable(name))).collect()),
+        ))
+    }
+}
+
+/// The ghost fields of the variant at this position, as a function of its real ones.
+fn invariant(written: Written<'_>, variant: &Variant, position: usize) -> Result<Term, Error> {
+    let claims = ghost_fields(written, position);
+    if claims.is_empty() {
+        return Ok(ignoring_fields(variant, word("Trivial")));
+    }
+
+    let owned = field_names(variant);
+    let names: Vec<&str> = owned.iter().map(|name| name.as_str()).collect();
+    let parameters = written.item.generics().parameters();
+    if names.iter().any(|name| {
+        parameters
+            .iter()
+            .any(|it| parameter_name(it) == Some(*name))
+    }) {
+        return Err(Error::AmbiguousName);
+    }
+    Ok(lambdas(
+        &names,
+        word("Raised").apply(Term::RecordType(fields(claims))),
+    ))
+}
+
+fn ignoring_fields(variant: &Variant, body: Term) -> Term {
+    lambdas(&vec!["_"; variant.fields().len()], body)
+}
+
+fn all_variants(
+    written: Written<'_>,
+    variants: Vec<Term>,
+    kept: Term,
+    pins: Vec<Term>,
+    whole: Term,
+) -> Result<Term, Error> {
+    let mut variants = variants.into_iter();
+    let first = variants.next().ok_or(Error::NotDescribedYet)?;
+    Ok(record(vec![
+        ("first", first),
+        ("others", list(variants.collect())),
+        ("has_ghost_fields", boolean(has_ghost_fields(written))),
+        ("pins", list(pins)),
+        ("kept", kept),
+        ("whole", whole),
+    ]))
+}
+
+/// Its variants with only their ghost fields, in a scope that has its bounds' members.
+pub(crate) fn own_invariant<'a>(
+    written: Written<'a>,
+    declared: DataRef<'a>,
+    values: &mut Values<'a>,
+    own: &Arguments<'a>,
+) -> Result<Term, Error> {
+    let mut variants = Vec::new();
+    for (variant, fields) in declared.variants() {
+        let mut types = Vec::new();
+        for field in fields {
+            types.push(values.written_type(field, own)?);
+        }
+
+        let claims = invariant(written, variant, variants.len())?;
+        variants.push(record(vec![
+            ("fields", list(types)),
+            ("make", ignoring_fields(variant, record(Vec::new()))),
+            ("Invariant", claims),
+        ]));
+    }
+    all_variants(written, variants, word("none"), Vec::new(), word("none"))
+}
+
+/// A bound's witness has none.
+fn parameter_name(parameter: &Parameter) -> Option<&str> {
+    match parameter {
+        Parameter::Type(name) | Parameter::Const(name) => Some(name.as_str()),
+        Parameter::Witness(_) => None,
+    }
+}
+
+/// The member of an `impl Model` that has a variant's function. Three names are taken by other members.
+pub fn model_member(variant: &Variant) -> &str {
+    match variant.name() {
+        "Value" => "make_Value",
+        "any" => "make_any",
+        "given" => "make_given",
+        name => name,
+    }
+}
+
+/// The impl takes a variant's fields by position, and here the public ones come first.
+fn check_order(model: Written<'_>, variant: &Variant) -> Result<(), Error>
+    panics_only_if { AnttMayPanic }
+{
+    let taken = [
+        "make_Value",
+        "make_any",
+        "make_given",
+        "facts",
+        "reads_ends",
+    ];
+    if taken.contains(&variant.name()) {
+        return Err(Error::NoPlace);
+    }
+
+    let mut function = "";
+    for it in ghost_members(model.syntax) {
+        if let Some(value) = it.value
+            && it.name == model_member(variant)
+        {
+            function = value.as_str();
+        }
+    }
+
+    for (index, field) in variant.fields().iter().enumerate() {
+        if field.position() as usize != index
+            || antt::binds_elsewhere(function, field.name(), index)
+        {
+            return Err(Error::AmbiguousName);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn written_variants<'a>(written: Written<'a>) -> Vec<syntax::Fields<'a>> {
+    let mut variants = Vec::new();
+    match written.syntax.kind() {
+        syntax::ItemKind::Struct(it) => variants.push(it.fields()),
+        syntax::ItemKind::Enum(it) => {
+            let all = it.variants();
+            for index in 0..all.len() {
+                variants.push(all.element(index).fields());
+            }
+        }
+        _ => {}
+    }
+    variants
+}
+
+pub fn has_ghost_fields(written: Written<'_>) -> bool {
+    for position in 0..written_variants(written).len() {
+        if !ghost_fields(written, position).is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn ghost_fields<'a>(written: Written<'a>, position: usize) -> Vec<(&'a str, Term)> {
+    let mut claims = Vec::new();
+    if let Some(syntax::Fields::Named(all) | syntax::Fields::Tuple(all)) = written_variants(written)
+        .get(position)
+        .copied()
+    {
+        for index in 0..all.len() {
+            if let syntax::FieldKind::Ghost { name, ty } = all.element(index).kind() {
+                claims.push((name.as_str(), written.snippet(ty)));
+            }
+        }
+    }
+    claims
+}
+
+fn levels_number(own: &Arguments<'_>) -> Term {
+    let numbers = own
+        .describe_levels()
+        .into_iter()
+        .map(|it| Term::LevelNumber(it));
+    word("levels_number").apply(list(numbers.collect()))
+}
+
+fn naming(written: Written<'_>, declared: DataRef<'_>) -> Term {
+    match written.item.lang() {
+        Some(LangItem::Simd) => word("as_simd"),
+        Some(LangItem::Table) => word("as_table"),
+        Some(LangItem::RefDyn | LangItem::MutDyn | LangItem::PinDyn) => word("as_dyn_reference"),
+        Some(LangItem::BoxDyn | LangItem::PinBoxDyn) => word("as_boxed_dyn"),
+        _ => word("ordinary").apply(boolean(!declared.get().pin_fields().is_empty())),
+    }
+}
+
+/// A tuple struct's are `field-0` and so on.
+fn field_names(variant: &Variant) -> Vec<String> {
+    let prefix = if variant.form() == types::Form::Tuple {
+        "field-"
+    } else {
+        ""
+    };
+    variant
+        .fields()
+        .iter()
+        .map(|field| format!("{prefix}{}", field.name()))
+        .collect()
+}
+
+fn member(model: Written<'_>, name: &str) -> Result<Term, Error> {
+    Ok(model.snippet(text_of(model, name)?))
+}
+
+fn member_over_types(model: Written<'_>, name: &str) -> Result<Term, Error> {
+    Ok(model.snippet_over_types(text_of(model, name)?))
+}
+
+fn text_of<'a>(model: Written<'a>, name: &str) -> Result<syntax::Term<'a>, Error> {
+    let found = ghost_members(model.syntax)
+        .into_iter()
+        .find(|it| it.name == name)
+        .and_then(|it| it.value);
+    found.ok_or(Error::NoPlace)
+}

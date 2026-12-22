@@ -1,0 +1,299 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a borrowed `u32` becomes a lock's word, and what it is when the borrow ends.
+mod WordStart {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.os.specs.Lemmas.Lock.Basics {𝓁} use not_both, one_or_other
+from Rattle.os.specs.Lock.Promising use fpromised, fwhen, level_or_zero
+from Rattle.os.specs.Lock.Statuses use Status, fcarried, fstatuses, is_open, status_value, unlocked
+from Rattle.os.specs.Lock.Word use
+    Claimer, Holder, Terms, Word, claimer_model, fholder, fleft_by, fmay_claim, fprotocol,
+    fshared_word, holder_model, leaked, live, nobody, turn_debt
+from Rattle.os.specs.Lock.WordAtRest use
+    fkey, fleft_held, funless_open, fword_at_rest, fword_place, share_at, terms_for, word_named
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use Share, half, whole
+from RattleAssertions.Views use no_accesses, ⊆_trans
+from RattleContracts.AtomicSteps {𝓁} use HasAtomics, u32_is_atomic
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Atom {𝓁} use has_credit, is_never_woken
+from RattleOwnership.Formula {𝓁} use Formula, fatom, ftrue, fvariable, ◌⋆◌
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use nil
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Setting {𝓁} use
+    Setting, fractured, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use included
+from RattleOwnership.Stored.World {𝓁} use world, ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use int_type, type_size
+from RattleSep.Derived {𝓁} use anything
+from RattleSep.Ghost {𝓁} use exclusive, halve, rejoin, reset
+from RattleSep.Milestones {𝓁} use credit_objective
+from RattleSep.Operations.Ledger {𝓁} use
+    await_promise, forsake, never_woken_objective, promise_objective
+from RattleSep.Script {𝓁} use refute, resuming, ◌▸◌
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, along, assoc, at_join, at_later, at_mono, both_objective, emp_objective, first, forget,
+    from_view, itself, mono, same, second, to_view, ⊆_left, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right, or_objective, release, seen_both
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, cases, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Memory {𝓁} use word_at
+from RattleTriples.Obligations use Obligation
+from RattleTriples.State.Blocks {𝓁} use addresses_at
+from RattleTriples.State.Book use IsFirstAt
+from RattleTriples.State.Ledger {𝓁} use ledger, promise
+from RattleTriples.State.Messages use first_message
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_open, end_lending, fracture, fractured_open, ghost, lend_part, opened, start_lending
+from RattleTypes.Rules.Inclusion {𝓁} use extend, included_twice
+from RattleTypes.Rules.Invariants {𝓁} use atomic_new
+from RattleTypes.Rules.Loans {𝓁} use new_variable, on_ledger
+from RattleTypes.Rules.Words {𝓁} use still_represents, word_from, word_to_place
+from RattleTypes.Setting {𝓁} use borrow, loan
+from RattleTypes.World {𝓁} use on_borrows
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+halvings_of : (q : Share) → (n : ℕ) × (q ≡ share_at n)
+halvings_of whole = (0, refl)
+halvings_of (half q) = let (n, e) = halvings_of q in (suc n, ap half e)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  pub unlocked_rests : (level : Option ℕ) → emp ⊢ mean (fword_at_rest level (status_value unlocked))
+  unlocked_rests _ = choosing _ (unlocked, refl) itself
+
+  pub held_objective :
+      (level : Option ℕ) (is_free : Bool) → Objective (mean (funless_open level is_free))
+  held_objective _ true = emp_objective
+  held_objective none false = emp_objective
+  held_objective (some _) false = or_objective (exists_objective λ _. never_woken_objective _ _) (
+      exists_objective λ z.
+        both_objective (promise_objective _ _)
+          (elim z.1 as (λ b. Objective (mean (cond b ftrue (fatom (has_credit z.2))))) [
+            | true ↦ emp_objective
+            | false ↦ credit_objective _
+          ]))
+
+  pub forsaking : (G : Assertion) (level : Option ℕ)
+      → Update (world G) (mean (fleft_held level)) (
+          exists
+            λ credits. mean (fwhen level (fatom (is_never_woken (level_or_zero level) credits))))
+  forsaking _ none = entailed (choosing _ 0 itself)
+  forsaking G (some level) = by do
+    begin [ "held" ]
+    cases "held" itself (finish [ "held" ] itself)
+    z ← obtain "held" itself
+    let (o, is_awaited, i, is_counted, is_first) = z
+    update [ "held" ] [ "held" ] (
+        ghost G (
+          on_ledger (
+            (elim is_awaited
+              as (λ b.
+                Update ledger (promise o b ∗ mean (cond b ftrue (fatom (has_credit i))))
+                  (promise o true)) [
+                    | true ↦ entailed (first _)
+                    | false ↦ await_promise o false i is_counted
+                  ])
+            ▸ forsake o level is_first)))
+    finish [ "held" ] (choosing _ o.futex.credits itself)
+
+  -- The share that a holder pledges. `borrow_close` takes it back.
+  pub pledging : {κ : Lifetime} (key : ℕ) (τ : Token)
+      → τ.lifetime ⊑ κ
+      → fractured κ (fkey key) ∗ alive τ
+        ⇛ exists
+            λ ticket. opened κ (fkey key (share_at ticket)) τ ∗ mean (fkey key (share_at ticket))
+  pledging {κ} key τ lasts =
+      fractured_open {Φ = fkey key} emp τ
+        (record { split = λ _. halve _ _ _ _; join = λ _. rejoin _ _ _ _ }) lasts
+      ▸ entailed (
+          for_each λ q.
+            let (ticket, e) = halvings_of q in
+            choosing _ ticket (along (λ r. opened κ (fkey key r) τ ∗ mean (fkey key r)) e))
+
+  mod _ (key : ℕ) (guarded : Formula) where
+    abbrev T : Terms {𝓁}
+    T = terms_for key guarded
+
+    abbrev idle : Claimer
+    idle = record { bound = 0; mark = unlocked; watched = nobody }
+
+    first_holder : (G : Assertion) (w : Word) (t : Status)
+        → Update
+            (world G)
+            (mean (fvariable w.holder whole (holder_model nobody))
+              ∗ mean guarded
+              ∗ mean (funless_open w.level (is_open t)))
+            (exists λ h. mean (fholder w T h ⋆ fleft_by w T h idle t))
+    first_holder G w t = by do
+      begin [ "holder", "guarded", "held" ]
+      have [ "holder" ] [ "holder", "other" ] (halve _ _ _ _)
+      elim (one_or_other (is_open t)) [
+        | inl is_free ↦
+            finish [ "holder", "other", "guarded" ] (choosing _ nobody (mono itself (give is_free)))
+        | inr is_held ↦ do
+          update [ "held" ] [ "held" ] (
+              entailed (along (λ b. mean (funless_open w.level b)) (sym is_held))
+              ▸ forsaking G w.level)
+          credits ← obtain "held" itself
+          update [ "holder", "other" ] [ "holder", "_" ]
+              (reset _ _ _ _ (holder_model (leaked credits)))
+          finish [ "holder", "held" ] (choosing _ (leaked credits) (mono itself (give is_held)))
+      ]
+
+    pub still_promised : (level : Option ℕ) (o : Obligation) (is_awaited : Bool) (i : ℕ)
+        → i < o.futex.credits
+        → IsFirstAt (level_or_zero level) o.futex.credits o.futex
+        → mean (fpromised level o is_awaited ⋆ cond is_awaited ftrue (fatom (has_credit i)))
+          ⊢ mean (fleft_held level)
+    still_promised none _ _ _ _ _ = forget
+    still_promised (some _) o is_awaited i is_counted is_first =
+        choosing _ (o, is_awaited, i, is_counted, is_first) itself ⨾ on_right _
+
+    pub still_forsaken : (level : Option ℕ) (credits : ℕ)
+        → mean (fwhen level (fatom (is_never_woken (level_or_zero level) credits)))
+          ⊢ mean (fleft_held level)
+    still_forsaken none _ = itself
+    still_forsaken (some _) credits = choosing _ credits itself ⨾ on_left _
+
+    last_holder : (w : Word) (h : Holder) (c : Claimer) (t : Status)
+        → mean (fleft_by w T h c t) ∗ mean (fkey key whole)
+          ⊢ mean (funless_open w.level (is_open t))
+    last_holder w nobody _ _ =
+        for_each_beside _ _ λ e. forget ⨾ along (λ b. mean (funless_open w.level b)) e
+    last_holder w (leaked credits) _ _ =
+        for_each_beside _ _ λ e.
+          first _ ⨾ still_forsaken w.level credits ⨾ along (λ b. mean (funless_open w.level b)) e
+    last_holder w (live d) _ _ = by do
+      from [ "left", "key" ]
+      z ← obtain "left" itself
+      have [ "left" ] [ "promise", "pledge" ] itself
+      cases "pledge" itself do
+        is_first ← obtain "pledge" itself
+        exact [ "promise" ] (
+            still_promised w.level (turn_debt w d) z.0 d.credit omega
+              (record { has_level = refl; has_credits = refl; is_first = is_first; is_paid = refl })
+            ⨾ along (λ b. mean (funless_open w.level b)) z.1)
+      refute [ "key", "pledge" ] (exclusive _ _ _ _ _)
+
+    word_ends : (w : Word)
+        → mean (fstatuses w.pointer w.start (fprotocol w T)) ∗ mean (fkey key whole)
+          ⊢ mean (fword_place w.level w.pointer)
+    word_ends w =
+        for_each_beside _ _ λ z. assoc _ _ _ ⨾ mono itself (assoc _ _ _) ⨾ by_latest z.0 z.1
+      where
+        by_latest : (born : View) (messages : List Message)
+            → word_at w.pointer (type_size (int_type u32)) born messages
+                ∗ addresses_at whole w.pointer.address (type_size (int_type u32))
+                ∗ mean (fcarried w.pointer w.start (fprotocol w T) messages)
+                ∗ mean (fkey key whole)
+              ⊢ mean (fword_place w.level w.pointer)
+        by_latest _ [] = second _ ⨾ second _ ⨾ first _ ⨾ anything
+        by_latest born (m ∷ older) = by do
+          from [ "word", "addresses", "carried", "key" ]
+          z ← obtain "carried" itself
+          let t = z.0.0
+          have [ "word", "addresses" ] [ "word" ] (word_to_place born (m ∷ older) z.0.1)
+          have [ "carried", "key" ] [ "held" ] (
+              mono itself (to_view _ (variable_objective _ _ _ _))
+              ⨾ at_join _ _ _
+              ⨾ at_mono _ (
+                  for_each_beside _ _
+                    λ y. mono (second _ ⨾ second _ ⨾ first _) itself ⨾ last_holder w y.0 y.1 t)
+              ⨾ from_view _ (held_objective w.level (is_open t)))
+          exact [ "word", "held" ]
+              (choosing _ (status_value t) (mono itself (choosing _ (t, refl) itself)))
+
+  pub as_loan : (κ : Lifetime) (P : Formula) → borrow κ P ⊢ exists λ γ. included κ γ ∗ loan γ P
+  unfolding RattleOwnership.Stored.Setting.borrow
+  as_loan _ _ = itself
+
+  -- What it guards is dropped when β ends, so that should be a borrow or ghost state.
+  pub word_begins :
+      ⦃A : HasAtomics⦄ {β : Lifetime} (G : Assertion) (σ : Token) (level : Option ℕ) (p : Pointer)
+      (guarded : Formula)
+      → σ.lifetime ⊑ β
+      → Update (world G) (borrow β (fword_place level p) ∗ mean guarded ∗ alive σ) (
+          exists λ (z : (key : ℕ) × (Lifetime × View × ℕ × ℕ)).
+            let w = word_named p level z.1 in
+            let T = terms_for z.0 guarded in
+            mean (fshared_word w T β) ∗ mean (fmay_claim w T 0) ∗ fractured β (fkey z.0) ∗ alive σ)
+  word_begins {β} G σ level p guarded lasts = by do
+    begin [ "word", "guarded", "alive" ]
+    update [ "word", "alive" ] [ "lending", "word" ] (borrow_open G σ (fword_place level p) lasts)
+    _ ← obtain "lending" (start_lending _ _ (⊑_refl {α = β}))
+    _ ← obtain "word" itself
+    have [ "word" ] [ "word", "held" ] itself
+    z ← obtain "held" itself
+    let t = z.0
+    update [] [ "key" ] (ghost G (new_variable nil))
+    update [] [ "holder" ] (ghost G (new_variable (holder_model nobody)))
+    key ← obtain "key" itself
+    holder ← obtain "holder" itself
+    let T = terms_for key guarded
+    let c = idle key guarded
+    update [] [ "claimer" ] (ghost G (new_variable (claimer_model c)))
+    claimer ← obtain "claimer" itself
+    have [ "claimer" ] [ "claimer", "mine" ] (halve _ _ _ _)
+    let named = λ (γ : Lifetime) (start : View). word_named p level (γ, start, holder, claimer)
+    let protocol = fprotocol (named [] no_accesses) T
+    update [ "holder", "guarded", "held" ] [ "holder" ]
+        (first_holder key guarded G (named [] no_accesses) t)
+    h ← obtain "holder" itself
+    have [ "holder" ] [ "holder", "left" ] itself
+    bytes ← obtain "word" (
+        along (points (int_type u32) whole p) (sym z.1)
+        ⨾ word_from {c = int_type u32} p (status_value t) u32_is_atomic)
+    let m = first_message (type_size (int_type u32)) bytes.1
+    have [ "holder", "claimer", "left" ] [ "carried" ] (
+        choosing _ (h, c)
+          (mono itself
+            (mono itself (alone ⨾ mono itself (give (λ e. absurd (not_both e refl)) ⨾ on_left _))))
+        ⨾ same (mean (protocol t m.access [])))
+    V ← obtain "carried" release
+    let start = join bytes.0 V
+    let body = fstatuses p start protocol
+    have [ "word" ] [ "word", "start", "addresses" ] itself
+    have [ "carried" ] [ "carried", "seen" ]
+        (mono (at_later _ (⊆_trans (⊆_right bytes.0 V) (⊆_left start m.view))) itself)
+    have [ "start", "seen" ] [ "start" ] (seen_both _ _)
+    have [ "word", "addresses", "carried" ] [ "word" ] (
+        choosing _ (bytes.0, [ m ], ⊆_left bytes.0 V, λ e. cc only e)
+          (mono itself (mono itself (choosing _ ((t, still_represents bytes.2), tt) itself)))
+        ⨾ same (mean body))
+    update [ "lending", "key" ] [ "lending", "key" ] (lend_part _ _ _ _ _ _ _ (fkey key whole))
+    update [ "lending", "word" ] [ "lending", "word" ] (lend_part _ _ _ _ _ _ _ body)
+    have [ "lending" ] [ "lending" ] alone
+    update [ "lending" ] [ "_", "alive" ] (
+        end_lending _ _ _ _ _ _ _ (fword_place level p)
+          (second _ ⨾ first _ ⨾ mono itself (first _) ⨾ word_ends key guarded (named [] start)))
+    update [ "key" ] [ "key" ] (fracture _ _ (fkey key) whole)
+    γ ← obtain "word" (as_loan β body)
+    have [ "word" ] [ "included", "copy", "loan" ] (mono (included_twice _ _) itself ⨾ assoc _ _ _)
+    update [ "copy", "alive" ] [ "alive" ] (on_borrows _ (extend _ _ lasts))
+    longer ← obtain "alive" itself
+    have [ "alive" ] [ "alive", "back" ] itself
+    update [ "loan", "alive" ] [ "word", "alive" ] (atomic_new _ _ _ longer.1)
+    update [ "back", "alive" ] [ "alive" ] (on_borrows _ (resuming _))
+    have [ "included", "start", "word" ] [ "shared" ] itself
+    finish [ "shared", "mine", "key", "alive" ] (
+        choosing _ (key, (γ, start, holder, claimer))
+          (mono itself (mono (choosing _ (unlocked, nobody) itself) itself)))

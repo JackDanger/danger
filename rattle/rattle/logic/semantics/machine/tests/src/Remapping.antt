@@ -1,0 +1,180 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Remapping pages. Both threads have seen the first mapping, and nothing since.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleDenotation.Operations use
+    Request, atomic, atomic_load, atomic_store, fence, plain, remap_pages, wait, wake
+from RattleLanguage.Bytes use number_bytes, read_number, read_provenance
+from RattleLanguage.MemoryOp use
+    allocate_stack, expose, find_exposed, load, map_pages, store, unmap_pages
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Pointer, no_provenance, to_block
+from RattleMachine.History use empty_history
+from RattleMachine.World use RequestChoice, World, fill_buffers, perform, send_buffers
+from RattleMemory.Memory use pointer_into
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev Act : Type 0
+Act = World → Result World
+
+abbrev doing : (request : Request) → RequestChoice request → (thread : ℕ) → Act
+doing request choice me w = perform x86_64 me request choice w >>= λ reply. done reply.1
+
+abbrev in_turn : List Act → Act
+in_turn [] w = done w
+in_turn (first ∷ rest) w = first w >>= in_turn rest
+
+abbrev old : ℕ → Pointer
+old = pointer_into 0
+
+abbrev new : ℕ → Pointer
+new = pointer_into 1
+
+abbrev writes : Pointer → ℕ → Act
+writes p = doing (plain (store p 4 4 (number_bytes little_endian 4 7 no_provenance))) tt
+
+abbrev reads : Pointer → ℕ → Act
+reads p = doing (plain (load p 4 4)) tt
+
+abbrev holds : (n : ℕ) → Pointer → Act
+holds n p w = do
+  found ← perform x86_64 0 (plain (load p 4 4)) tt w
+  held ← required (read_number little_endian 4 found.0)
+  _ ← require (eqb held n)
+  done found.1
+
+abbrev stores : (n : ℕ) → Pointer → ℕ → Act
+stores n p =
+    doing (atomic acquire_release (atomic_store (number_bytes little_endian 4 n no_provenance)) p 4)
+      0
+
+abbrev loads : Pointer → (age thread : ℕ) → Act
+loads p = doing (atomic acquire_release atomic_load p 4)
+
+abbrev remaps : Pointer → (size new_size to : ℕ) → Act
+remaps p size new_size to = doing (remap_pages p size new_size) (some to) 0
+
+abbrev grows : (to : ℕ) → Act
+grows = remaps (old 8192) 8200 16384
+
+abbrev syncs : (from to : ℕ) → Act
+syncs from to = in_turn [ doing fence tt from, doing fence tt to ]
+
+data Verdict : Type 0 where
+  ok faults never : Verdict
+
+abbrev tried : List Act → Verdict
+tried acts =
+    elim (in_turn
+      (doing (plain (map_pages 8200)) (some 8192) 0 ∷ writes (old 8192) 0 ∷ syncs 0 1 ∷ acts)
+      (record { memory = []; history = empty_history; sleepers = []; trace = [] })) [
+        | done _ ↦ ok
+        | undefined ↦ faults
+        | impossible ↦ never
+      ]
+
+abbrev sends : Act
+sends w =
+    send_buffers x86_64 1 (λ _. 0) [ record { start = old 8192; size = 4 } ] w >>= λ it. done it.1
+
+abbrev fills : Act
+fills = fill_buffers x86_64 1 [ record { start = old 8192; size = 4 } ] [ [ 1 ] ]
+
+abbrev others : List Act
+others = [ reads (old 8192) 1, writes (old 8192) 1, loads (old 8192) 0 1, stores 1 (old 8192) 1,
+    doing (wait (old 8192) 7 false) 0 1, sends, fills ]
+
+races_with_earlier :
+    map (λ (it : Act). tried [ it, grows 8192 ]) others ≡ map (λ (_ : Act). faults) others
+races_with_earlier = refl
+
+races_with_later :
+    map (λ (it : Act). tried [ grows 8192, it ]) others ≡ map (λ (_ : Act). faults) others
+races_with_later = refl
+
+not_once_seen :
+    map (λ (it : Act). tried [ it, syncs 1 0, grows 8192 ]) others ≡ map (λ (_ : Act). ok) others
+not_once_seen = refl
+
+new_block_must_be_published :
+    [ tried [ grows 8192, loads (new 8192) 0 1 ], tried [ grows 8192, reads (new 24000) 1 ],
+      tried [ grows 8192, syncs 0 1, loads (new 8192) 0 1 ],
+      tried [ grows 65536, doing (wake 8192 none) (λ _. 0) 1 ] ]
+    ≡ [ faults, faults, ok, ok ]
+new_block_must_be_published = refl
+
+no_stale_reads :
+    [ tried [ stores 1 (old 8192) 0, loads (old 8192) 1 1 ],
+      tried [ stores 1 (old 8192) 0, grows 8192, syncs 0 1, loads (new 8192) 1 1 ],
+      tried [ stores 1 (old 8192) 0, stores 2 (old 8192) 1, syncs 1 0, grows 8192,
+        holds 2 (new 8192) ] ]
+    ≡ [ ok, never, ok ]
+no_stale_reads = refl
+
+abbrev follows : Pointer → Act
+follows p w = do
+  found ← perform x86_64 0 (plain (load p 8 8)) tt w
+  address ← required (read_number little_endian 8 found.0)
+  reads (record { address = address; provenance = read_provenance 8 found.0 }) 0 found.1
+
+abbrev points_to : (block address : ℕ) → Act
+points_to block address =
+    doing (plain (store (old 8200) 8 8 (number_bytes little_endian 8 address (to_block block)))) tt
+      0
+
+abbrev casts : Act
+casts w = perform x86_64 0 (plain (find_exposed 8192)) tt w >>= λ it. reads it.0 0 it.1
+
+old_pointers_die :
+    [ tried [ grows 8192, reads (old 8192) 0 ], tried [ points_to 0 8192, follows (old 8200) ],
+      tried [ points_to 0 8192, grows 8192, follows (new 8200) ],
+      tried [ doing (plain (map_pages 8)) (some 4096) 0, points_to 1 4096, grows 8192,
+        follows (pointer_into 2 8200) ],
+      tried [ doing (plain (expose (old 8192))) tt 0, casts ],
+      tried [ doing (plain (expose (old 8192))) tt 0, grows 8192, casts ] ]
+    ≡ [ faults, ok, faults, ok, ok, faults ]
+old_pointers_die = refl
+
+keeps_its_bytes :
+    [ tried [ grows 8192, holds 7 (new 8192) ], tried [ grows 65536, holds 7 (new 65536) ] ]
+    ≡ [ ok, ok ]
+keeps_its_bytes = refl
+
+tail_is_uninitialized :
+    [ tried [ grows 8192, holds 0 (new 16388) ], tried [ grows 8192, holds 0 (new 16392) ],
+      tried [ grows 8192, holds 0 (new 20480) ], tried [ grows 8192, writes (new 24572) 0 ],
+      tried [ grows 8192, writes (new 24576) 0 ] ]
+    ≡ [ ok, faults, faults, ok, faults ]
+tail_is_uninitialized = refl
+
+takes_what_an_unmap_does :
+    [ tried [ remaps (old 8192) 0 8 65536, holds 7 (old 8192), writes (new 65536) 0 ],
+      tried [ remaps (old 8192) 8200 0 8192 ],
+      tried [ remaps (old 8192) 8200 0 8192, reads (old 8192) 0 ],
+      tried [ remaps (old 8192) 8200 5 8192, holds 7 (new 8192) ],
+      tried [ remaps (old 8192) 8200 5 8192, reads (new 8196) 0 ],
+      tried [ remaps (old 8192) 100 16384 65536 ], tried [ remaps (old 8192) 12288 16384 65536 ],
+      tried [ remaps (old 8200) 8192 16384 65536 ] ]
+    ≡ [ ok, ok, faults, ok, faults, faults, faults, faults ]
+takes_what_an_unmap_does = refl
+
+abbrev quiet : Act
+quiet w = require (eqb (length w.trace) 0) >>= λ _. done w
+
+only_a_refusal_ignores_bad_arguments :
+    [ tried [ doing (plain (allocate_stack 8 8)) 4096 0, remaps (new 4096) 8 16 65536 ],
+      tried [ doing (plain (allocate_stack 8 8)) 4096 0, remaps (new 4096) 8 (2 ^ 64) 0 ],
+      tried [ grows 8192, grows 65536 ],
+      tried [ remaps (record { address = 0; provenance = no_provenance }) 0 8 65536 ],
+      tried [ doing (remap_pages (new 1) 8 16) none 0, holds 7 (old 8192), quiet ] ]
+    ≡ [ faults, faults, faults, faults, ok ]
+only_a_refusal_ignores_bad_arguments = refl

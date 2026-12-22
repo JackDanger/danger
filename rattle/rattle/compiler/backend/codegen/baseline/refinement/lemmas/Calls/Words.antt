@@ -1,0 +1,565 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that passes each argument in one word, for a call through a descriptor.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Label, Placement, label_address
+from Rattle.assembler.specs.Lemmas.Running use set_register-same, set_register-twice
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, compared, effective, exchanged, load, set_flags, set_register, wrap
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, after_arguments, by_address, in_word, next_word, take_next,
+    type_of, type_size, word_passing
+from Rattle.x64_refinement.specs.Instructions use Above, Equal, Mem, Mov, R10, R11, Register
+from Rattle.x64_refinement.specs.Internal.Call use
+    ConstantAddress, LoadIfLent, OneWord, PassEachWord, SkipUnlessScalar, carrier, word_depth
+from Rattle.x64_refinement.specs.Internal.Codegen use LoadTable, info_in, operand_repr, size_in
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, Scalar, above, fixed_repr, home, is_lent, local_repr, local_ty, no_repr, open_repr,
+    scalar_repr, type_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Generic use SkipUnlessFlagged
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, Heap, assuming, at_address, at_core, go, go_branch,
+    the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use
+    HasLoaded, IsWord, PointsAt, Reads, after_flags, can_read_local, holds_loaded,
+    local_is_pointed_at, only_sets, run_address_of, run_local_address, run_scalar_word,
+    source_is_pointed_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use
+    IsFree, IsReadyFor, Keeps, Making, carrier_is_free, carrier_is_not_r11, frame_order,
+    keeps_reflexive, keeps_transitive, r11_is_free, setting_keeps, takes_a_word, takes_two_each,
+    with_flags, word_is_next
+from Rattle.x64_refinement.specs.Lemmas.Calls.Passing use
+    AllPassed, HasRoomFor, Passed, ReadsAll, Settles, deliver_loaded, settles_both, word_is_deeper
+from Rattle.x64_refinement.specs.Lemmas.Calls.Types use open_place, word_is_small
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Ready, Scope, away_facts, bounds, kept, kept_as, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, place_is_inside, repr_of_operand
+from Rattle.x64_refinement.specs.Lemmas.Places.Sources use
+    IsSource, lent_source, run_load_loan, source_start
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    HasOpenType, IsLaidOut, ReadsAs, has_open_type, reading_layout, run_load_known,
+    run_load_typed_table
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, scalar_of, value_size
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use is_own
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Syntax use Local, Operand, TermIndex, Ty, constant, copy, i128, u128
+from RattleLanguage.Types use Concrete, lookup, scalar
+from RattleLanguage.Value use Value, aggregate, any_bytes, int
+from RattleMachine.Thread use Computation
+from RattleTables.Format use scalar_flag
+from RattleTables.Metadata use digit_of, has_flag
+from native.Bits use bit_and-two-pow, test_bit_def
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub open_value :
+    {linked : Linked} (this : Activation linked) (term : TermIndex) (ty : Concrete) (value : Value)
+    → lookup this.environment term ≡ some ty
+    → HasRepr this (open_repr term) value
+    → (value_size (the_declarations this) value ≡ type_size (the_declarations this) ty)
+      × (word_passing (type_of value) ≡ word_passing ty)
+open_value this term ty value is_term (own, is_own, has_size, has_passing, _) =
+    let same : own ≡ ty = cc only (is_term, is_own) in
+    (has_size ∙ ap (type_size (the_declarations this)) same, has_passing ∙ ap word_passing same)
+
+by_word_size : (size : ℕ) (is_large : Bool)
+    → ltb 8 size ≡ is_large
+    → cond {A = Passing} (leb size 8) in_word by_address ≡ cond is_large by_address in_word
+by_word_size size is_large compares = grind_qf only compares
+
+same_size :
+    (found : Option Layout) (a b : Layout) → found ≡ some a → found ≡ some b → a.size ≡ b.size
+same_size _ _ _ is_a is_b = cc only (is_a, is_b)
+
+pub run_skip_unless_flagged :
+    {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} (s : Core) (table scratch : Register) (info : ℕ) (label : Label)
+    → SkipUnlessFlagged table scratch label at from to
+    → ReadsAs this h s (info_in table) info
+    → ((junk : ℕ) (flags : Flags)
+        → has_flag info scalar_flag ≡ true
+        → At aim tree h to (set_flags flags (set_register scratch junk s)))
+    → ((junk : ℕ) (flags : Flags)
+        → has_flag info scalar_flag ≡ false
+        → At aim tree h (label_address at label) (set_flags flags (set_register scratch junk s)))
+    → At aim tree h from s
+run_skip_unless_flagged s _ scratch info label code reads if_scalar otherwise =
+    let one = set_register scratch info s in
+    let masked = bit_and (one.register scratch) 0x200_0000 in
+    let is_bit : masked ≡ cond (eqb (info / 2 ^ 25 % 2) 1) (2 ^ 25) 0 =
+      ap (λ n. bit_and n (2 ^ 25)) (set_register-same scratch info s)
+      ∙ bit_and-two-pow 25 info
+      ∙ ap (λ b. cond b (2 ^ 25) 0) (test_bit_def info 25) in
+    let is_digit : digit_of info 24 8 / scalar_flag % 2 ≡ info / 2 ^ 25 % 2 = omega only in
+    let is_flag = ap (λ n. eqb n 1) is_digit in
+    let same =
+      ap (set_flags (exchanged (eqb masked 0))) (sym (set_register-twice scratch info masked s)) in
+    let by_bit : (b c : Bool) → eqb (cond b (2 ^ 25) 0) 0 ≡ c → b ≡ not c = elim [
+      | true ↦ λ _. ap not
+      | false ↦ λ _. ap not
+    ] in
+    run_load_known s info code.first reads (
+      go code.rest.first tt tt refl (
+        go_branch Equal label code.rest.rest refl
+          (λ is_zero. at_core same (
+            otherwise masked (exchanged (eqb masked 0))
+              (is_flag ∙ by_bit _ true (sym (ap (λ n. eqb n 0) is_bit) ∙ is_zero))))
+          λ is_set. at_core same (
+            if_scalar masked (exchanged (eqb masked 0))
+              (is_flag ∙ by_bit _ false (sym (ap (λ n. eqb n 0) is_bit) ∙ is_set)))))
+
+pub run_skip_unless_scalar :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) (s : Core) {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    → Ready scope rsp locals h.shared (kept s)
+    → (local : Local) (term : TermIndex) (ty : Concrete) (label : Label)
+    → SkipUnlessScalar this.plan term label at from to
+    → HasOpenType this.plan local term
+    → lookup this.environment term ≡ some ty
+    → ((junk : ℕ) (flags : Flags)
+        → (word_passing ty ≡ in_word) × (junk ≡ type_size (the_declarations this) ty)
+        → At aim tree h to (set_flags flags (set_register R11 junk s)))
+    → ((junk : ℕ) (flags : Flags)
+        → word_passing ty ≡ by_address
+        → At aim tree h (label_address at label) (set_flags flags (set_register R11 junk s)))
+    → At aim tree h from s
+run_skip_unless_scalar at {this} {aim} {tree} {h} to s ready local term ty label code is_repr
+      is_term if_scalar otherwise =
+    run_load_typed_table at code.middle ready R11 term local code.first is_repr
+      λ own table is_own is_laid_out.
+        let same : own ≡ ty = cc only (is_term, is_own) in
+        let t = set_register R11 table s in
+        reading_layout {this = this} {h = h} {s = t} R11 ty
+          (subst (IsLaidOut this h.shared table) same is_laid_out)
+          λ shows.
+            run_skip_unless_flagged t R11 R11 shows.info label code.rest.first shows.has_info
+              (λ junk flags holds.
+                at_core (ap (set_flags flags) (sym (set_register-twice R11 table junk s))) (
+                  by_size junk flags shows.layout shows.has_layout (
+                    shows.is_scalar
+                    ∙ ap (λ b. cond (b && leb shows.layout.size 8) in_word by_address) holds)))
+              λ junk flags fails.
+                at_core (ap (set_flags flags) (sym (set_register-twice R11 table junk s))) (
+                  otherwise junk flags (
+                    shows.is_scalar
+                    ∙ ap (λ b. cond (b && leb shows.layout.size 8) in_word by_address) fails))
+  where
+    by_size : (junk : ℕ) (flags : Flags) (layout : Layout)
+        → layout_of (the_declarations this) ty ≡ some layout
+        → word_passing ty ≡ cond (leb layout.size 8) in_word by_address
+        → At aim tree h code.rest.middle (set_flags flags (set_register R11 junk s))
+    by_size junk flags layout has_layout passes =
+        let tail = code.rest.rest in
+        let t = set_flags flags s in
+        run_load_typed_table at tail.middle {s = set_register R11 junk t} ready R11 term local
+          tail.first is_repr
+          λ own table is_own is_laid_out.
+            let same : own ≡ ty = cc only (is_term, is_own) in
+            at_core (sym (set_register-twice R11 junk table t)) (
+              reading_layout {this = this} {h = h} {s = set_register R11 table t} R11 ty
+                (subst (IsLaidOut this h.shared table) same is_laid_out)
+                λ shows.
+                  let has_size =
+                    shows.size.has_word
+                    ∙ same_size (layout_of (the_declarations this) ty) shows.layout layout
+                        shows.has_layout has_layout in
+                  go tail.rest.first tt shows.size.can_read refl (
+                    at_core
+                      (ap (λ word. set_register R11 word t) (sym has_size)
+                        ∙ sym (set_register-twice R11 table _ t))
+                      (go tail.rest.rest.first tt tt refl (
+                        go_branch Above label tail.rest.rest.rest refl
+                          (λ is_large.
+                            otherwise layout.size (compared layout.size 8)
+                              (passes ∙ by_word_size layout.size true is_large))
+                          λ is_small.
+                            if_scalar layout.size (compared layout.size 8)
+                              (passes ∙ by_word_size layout.size false is_small, rw has_layout)))))
+
+pub run_load_size :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) (s : Core) {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    → Ready scope rsp locals h.shared (kept s)
+    → (local : Local) (term : TermIndex) (ty : Concrete) (middle : ℕ)
+    → LoadTable this.plan R10 term at from middle
+    → Is (Mov R10 (Mem (size_in R10))) at middle to
+    → HasOpenType this.plan local term
+    → lookup this.environment term ≡ some ty
+    → At aim tree h to (set_register R10 (type_size (the_declarations this) ty) s)
+    → At aim tree h from s
+run_load_size at {this} {h = h} to s ready local term ty middle finds loads is_repr is_term rest =
+    run_load_typed_table at middle ready R10 term local finds is_repr
+      λ own table is_own is_laid_out.
+        let same : own ≡ ty = cc only (is_term, is_own) in
+        reading_layout {this = this} {h = h} {s = set_register R10 table s} R10 ty
+          (subst (IsLaidOut this h.shared table) same is_laid_out)
+          λ shows.
+            let has_size : shows.layout.size ≡ type_size (the_declarations this) ty =
+              rw shows.has_layout in
+            go loads tt shows.size.can_read refl (
+              at_core
+                (ap (λ word. set_register R10 word s) (sym (shows.size.has_word ∙ has_size))
+                  ∙ sym (set_register-twice R10 table _ s))
+                rest)
+
+scalar_is_word : (value : Value) (kind : Scalar)
+    → scalar_of value ≡ some kind
+    → word_passing (type_of value) ≡ in_word
+scalar_is_word (any_bytes _ _) _ is_scalar = absurd (cc only is_scalar)
+scalar_is_word (aggregate _ _ _) _ is_scalar = absurd (cc only is_scalar)
+scalar_is_word (int u128 _) _ is_scalar = absurd (cc only is_scalar)
+scalar_is_word (int i128 _) _ is_scalar = absurd (cc only is_scalar)
+scalar_is_word _ _ _ = refl
+
+pub by_word_passing : (P : Passing → Type 0) (ty : Concrete)
+    → (word_passing ty ≡ in_word → P in_word)
+    → (word_passing ty ≡ by_address → P by_address)
+    → P (word_passing ty)
+by_word_passing _ (scalar (Ty.int u128)) _ if_address = if_address refl
+by_word_passing _ (scalar (Ty.int i128)) _ if_address = if_address refl
+by_word_passing _ (scalar _) if_word _ = if_word refl
+by_word_passing _ _ _ if_address = if_address refl
+
+-- A scalar is its word, and anything else is at it.
+abbrev StandsFor : {linked : Linked} {this : Activation linked}
+    → Making this
+    → Value
+    → (word : ℕ) (bytes : ℕ → ℕ) → Type 0
+StandsFor m value word bytes =
+    (word_passing (type_of value) ≡ in_word → IsWord m value word bytes)
+    × (word_passing (type_of value) ≡ by_address → PointsAt m value word bytes)
+
+mod _ {linked : Linked} {this : Activation linked} {m : Making this} {depth deep : ℕ}
+    {taken : Taken} {r : Register} {s t : Core} (value : Value) where
+  as_word :
+      word_passing (type_of value) ≡ in_word
+      → HasLoaded m depth deep taken r (IsWord m value) s t
+      → HasLoaded m depth deep taken r (StandsFor m value) s t
+  as_word is_word loaded = record {
+    ready = loaded.ready;
+    keeps = loaded.keeps;
+    means = λ new same.
+        (λ _. loaded.means new same, λ is_address. absurd (cc only (is_word, is_address)));
+  }
+
+  as_address :
+      word_passing (type_of value) ≡ by_address
+      → HasLoaded m depth deep taken r (PointsAt m value) s t
+      → HasLoaded m depth deep taken r (StandsFor m value) s t
+  as_address is_address loaded = record {
+    ready = loaded.ready;
+    keeps = loaded.keeps;
+    means =
+        λ new same. (λ is_word. absurd (cc only (is_word, is_address)), λ _. loaded.means new same);
+  }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) (depth : ℕ)
+    (taken : Taken) (is_deep : (m.scope.depth ≤ depth) × HasRoomFor m taken) (value : Value) where
+  run_open_word : (local : Local) (term : TermIndex)
+      → OneWord this.plan (open_repr term) depth (carrier (next_word taken)) (copy local) at from to
+      → local_repr this.plan local ≡ open_repr term
+      → Reads m (copy local) value
+      → HasRepr this (open_repr term) value
+      → ((t : Core)
+          → HasLoaded m depth depth taken (carrier (next_word taken)) (StandsFor m value) s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_open_word local term whole is_repr is_read (ty, is_term, has_size, has_passing, _) rest =
+      assuming λ well_formed _.
+        let r = carrier (next_word taken) in
+        let free = carrier_is_free taken (next_word taken) (word_is_next taken) in
+        let code = whole.rest.code in
+        let (ends, is_label) = code.rest.rest in
+        let start = (local_place m.scope local).start in
+        run_local_address at m whole.middle s ready free local whole.first λ first_flags.
+          let t = set_register r start (set_flags first_flags s) in
+          let pointing = after_flags first_flags (
+            local_is_pointed_at m s ready free depth is_deep.0 local value is_read
+              (kept_as this.plan local _ is_repr refl)) in
+          let same_register : (junk : ℕ) → (set_register R11 junk t).register r ≡ t.register r =
+            λ _junk. grind_qf only (carrier_is_not_r11 (next_word taken)) in
+          let tested : (junk : ℕ) (flags : Flags)
+              → Keeps m depth taken s (set_flags flags (set_register R11 junk t)) =
+            λ junk flags.
+              with_flags flags
+                (keeps_transitive pointing.keeps (setting_keeps (r11_is_free taken) junk)) in
+          run_skip_unless_scalar at code.middle t pointing.ready local term ty whole.rest.label
+            code.first (has_open_type this.plan local term m.scope.places.spares_are_closed is_repr)
+            is_term
+            (λ junk flags (is_word, _).
+              let u = set_flags flags (set_register R11 junk t) in
+              let has_room = open_place m.scope local term ty is_repr is_term in
+              let is_start : u.register r ≡ start =
+                same_register junk ∙ set_register-same r start s in
+              let is_address : effective (above r 0) u ≡ start =
+                ap (λ word. wrap (word + 0)) is_start
+                ∙ omega only ((place_is_inside m.scope local).1, (frame_order ready).5) in
+              let loaded : HasLoaded m depth depth taken r (IsWord m value) u
+                  (set_register r (load 8 start s.bytes) u) =
+                only_sets pointing.ready free _ λ _ _.
+                  holds_loaded 8 start s.bytes well_formed.has_bytes
+                    (omega only (has_size, word_is_small this ty is_word))
+                    ((ready.frame.has_values local value is_read).holds
+                      (kept_as this.plan local _ is_repr refl)) in
+              go code.rest.first tt
+                (subst⁻¹ (λ a. CanRead this m.heap a 8) is_address
+                  (can_read_local m s ready local 8 has_room well_formed start (omega only)))
+                refl
+                (at_core (ap (λ a. set_register r (load 8 a s.bytes) u) (sym is_address)) (
+                  at_address ends (
+                    rest _ (
+                      as_word value (has_passing ∙ is_word) (record {
+                        ready = loaded.ready;
+                        keeps = keeps_transitive (tested junk flags) loaded.keeps;
+                        means = loaded.means;
+                      }))))))
+            λ junk flags is_address. at_address (ends ∙ sym is_label) (
+              rest _ (
+                as_address value (has_passing ∙ is_address) (record {
+                  ready = pointing.ready;
+                  keeps = tested junk flags;
+                  means = λ new same.
+                      subst⁻¹ (λ word. PointsAt m value word new) (same_register junk)
+                        (pointing.means new same);
+                })))
+
+  mod _ (local : Local) (lent : is_lent this.plan local ≡ true)
+      (is_read : Reads m (copy local) value) (middle : ℕ) where
+    abbrev r : Register
+    r = carrier (next_word taken)
+
+    abbrev start : ℕ
+    start = source_start m.scope local
+
+    abbrev Then : Type 0
+    Then =
+        (t : Core)
+        → HasLoaded m depth depth taken r (StandsFor m value) s t
+        → At aim tree m.heap to t
+
+    free : IsFree taken r
+    free = carrier_is_free taken (next_word taken) (word_is_next taken)
+
+    origin : IsSource m.scope m.heap.shared s.bytes local value
+    origin = lent_source ready.frame local value is_read lent
+
+    pointing : HasLoaded m depth depth taken r (PointsAt m value) s (set_register r start s)
+    pointing = source_is_pointed_at m s ready free depth is_deep.0 local value origin
+
+    same_register : (junk : ℕ) → (set_register R11 junk (set_register r start s)).register r ≡ start
+    same_register _junk =
+        grind_qf only (carrier_is_not_r11 (next_word taken), set_register-same r start s)
+
+    tested : (junk : ℕ) (flags : Flags)
+        → Keeps m depth taken s (set_flags flags (set_register R11 junk (set_register r start s)))
+    tested junk flags =
+        with_flags flags (keeps_transitive pointing.keeps (setting_keeps (r11_is_free taken) junk))
+
+    run_load_if_lent : (repr : Repr)
+        → type_repr this.plan local ≡ repr
+        → HasRepr this repr value
+        → LoadIfLent this.plan repr r at middle to
+        → Then
+        → At aim tree m.heap middle (set_register r start s)
+    run_load_if_lent (fixed_repr _ _) _ fixed code rest =
+        at_address code (rest _ (as_address value fixed.3 pointing))
+    run_load_if_lent (open_repr term) is_repr (ty, is_term, has_size, has_passing, _) whole rest =
+        assuming λ well_formed _.
+          let code = whole.code in
+          let tail = code.rest.rest in
+          let (ends, is_label) = tail.rest in
+          run_skip_unless_scalar at code.middle (set_register r start s) pointing.ready local term
+            ty whole.label code.first ((away_facts this.plan local (grind_qf only lent)).1, is_repr)
+            is_term
+            (λ junk _ (is_word, is_size).
+              let u =
+                set_flags (compared junk 0) (set_register R11 junk (set_register r start s)) in
+              go code.rest.first.first tt tt refl (
+                go_branch Equal whole.label code.rest.first.rest refl
+                  (λ is_empty. at_address (ends ∙ sym is_label) (
+                    rest u (
+                      as_word value (has_passing ∙ is_word) (record {
+                        ready = pointing.ready;
+                        keeps = tested junk (compared junk 0);
+                        means = λ _ _. holds_moves _ origin.holds λ i inside. absurd (
+                            grind_qf only
+                              (inside, is_empty, is_size, has_size, word_is_small this ty is_word));
+                      }))))
+                  λ is_some.
+                    let is_address : effective (above r 0) u ≡ start =
+                      ap (λ word. wrap (word + 0)) (same_register junk)
+                      ∙ omega only (origin.is_inside, bounds this) in
+                    let is_positive : 0 < junk = grind_qf only is_some in
+                    let loaded : HasLoaded m depth depth taken r (IsWord m value) u
+                        (set_register r (load 8 start s.bytes) u) =
+                      only_sets pointing.ready free _ λ _ _.
+                        holds_loaded 8 start s.bytes well_formed.has_bytes
+                          (omega only (has_size, word_is_small this ty is_word)) origin.holds in
+                    go tail.first tt
+                      (subst⁻¹ (λ a. CanRead this m.heap a 8) is_address
+                        (can_read_private this m.heap start 8 λ a low high.
+                          is_unreachable ready.frame well_formed a (
+                            inl
+                              (origin.is_own a
+                                (omega only (low, high, is_positive, is_size, has_size))).0)))
+                      refl
+                      (at_core (ap (λ a. set_register r (load 8 a s.bytes) u) (sym is_address)) (
+                        at_address ends (
+                          rest _ (
+                            as_word value (has_passing ∙ is_word) (record {
+                              ready = loaded.ready;
+                              keeps = keeps_transitive (tested junk (compared junk 0)) loaded.keeps;
+                              means = loaded.means;
+                            })))))))
+            λ junk flags is_address. at_address (ends ∙ sym is_label) (
+              rest _ (
+                as_address value (has_passing ∙ is_address) (record {
+                  ready = pointing.ready;
+                  keeps = tested junk flags;
+                  means = λ new same.
+                      subst⁻¹ (λ word. PointsAt m value word new)
+                        (same_register junk ∙ sym (set_register-same r start s))
+                        (pointing.means new same);
+                })))
+    run_load_if_lent _ _ _ never _ = absurd never
+
+    run_lent_word : (repr : Repr)
+        → type_repr this.plan local ≡ repr
+        → HasRepr this repr value
+        → Is (Mov r (Mem (home this.plan local))) at from middle
+        → LoadIfLent this.plan repr r at middle to
+        → Then
+        → At aim tree m.heap from s
+    run_lent_word repr is_repr has_repr loads code rest = assuming λ well_formed _.
+        run_load_loan at middle {memory = m.heap.shared.memory} ready
+          (is_unreachable ready.frame well_formed) r local value loads lent is_read
+          (run_load_if_lent repr is_repr has_repr code rest)
+
+  run_one_word : (repr : Repr) (source : Operand)
+      → OneWord this.plan repr depth (carrier (next_word taken)) source at from to
+      → operand_repr this.plan source ≡ repr
+      → Reads m source value
+      → HasRepr this repr value
+      → ((t : Core)
+          → HasLoaded m depth
+              (word_depth this.plan repr depth source)
+              taken
+              (carrier (next_word taken))
+              (StandsFor m value)
+              s t
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_one_word (scalar_repr kind) source code _ is_read has_repr rest =
+      run_scalar_word at m to s ready (carrier_is_free taken _ (word_is_next taken)) depth value
+        source code is_read
+        λ t loaded. rest t (as_word value (scalar_is_word value kind has_repr) loaded)
+  run_one_word (fixed_repr _ _) source code _ is_read has_repr rest =
+      run_address_of at m to s ready (carrier_is_free taken _ (word_is_next taken)) depth value
+        source code is_read is_deep λ t loaded. rest t (as_address value has_repr.3 loaded)
+  run_one_word unit_repr source code _ is_read is_unit rest =
+      run_address_of at m to s ready (carrier_is_free taken _ (word_is_next taken)) depth value
+        source code is_read is_deep
+        λ t loaded. rest t (
+          as_word value (ap (λ it. word_passing (type_of it)) is_unit) (record {
+            ready = loaded.ready;
+            keeps = loaded.keeps;
+            means = λ new same. holds_moves _ (loaded.means new same).1 λ i is_byte. absurd (
+                omega only
+                  (subst (λ it. i < value_size (the_declarations this) it) is_unit is_byte));
+          }))
+  run_one_word (open_repr term) (copy local) code is_repr is_read has_repr rest =
+      run_open_word local term code is_repr is_read has_repr rest
+  run_one_word (open_repr term) (constant ty bits) code is_repr _ _ _ = absurd (
+      subst
+        (λ it.
+          ConstantAddress this.plan it depth (carrier (next_word taken)) (constant ty bits) at from
+            to)
+        is_repr code)
+  run_one_word no_repr (copy local) code _ is_read _ rest =
+      run_lent_word local code.fact is_read code.code.middle _ refl
+        (repr_of_type this (local_ty this.plan local) value
+          (ready.frame.has_values local value is_read).can_hold.is_typed)
+        code.code.first code.code.rest rest
+  run_one_word no_repr (constant ty bits) code is_repr _ _ _ = absurd (
+      subst
+        (λ it.
+          ConstantAddress this.plan it depth (carrier (next_word taken)) (constant ty bits) at from
+            to)
+        is_repr code)
+
+abbrev pub word_passings : List Value → List Passing
+word_passings = map λ value. word_passing (type_of value)
+
+pub run_pass_each_word :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) (to : ℕ) (sources : List Operand) (values : List Value) (depth : ℕ)
+    (taken : Taken) {from : ℕ} (s : Core)
+    → PassEachWord this.plan depth taken sources at from to
+    → IsReadyFor m s
+    → m.scope.depth ≤ depth
+    → ReadsAll m sources values
+    → HasRoomFor m (after_arguments (word_passings values) taken)
+    → ((t : Core)
+        → Settles m depth this.plan.greatest_depth taken
+            (after_arguments (word_passings values) taken)
+            (AllPassed m (word_passings values) values taken)
+            s t
+        → At aim tree m.heap to t)
+    → At aim tree m.heap from s
+run_pass_each_word at m to [] [] _ _ s code ready _ _ _ rest =
+    at_address code (rest s (record { ready = ready; keeps = keeps_reflexive; fact = λ _ _. tt }))
+run_pass_each_word at {this} m to (source ∷ sources) (value ∷ values) depth taken s code ready
+      is_deep are_read has_room rest =
+    let passing = word_passing (type_of value) in
+    let more = after_argument passing taken in
+    let is_more : more ≡ take_next in_word taken =
+      by_word_passing (λ it. after_argument it taken ≡ take_next in_word taken) (type_of value)
+        (λ _. refl) λ _. refl in
+    let has_slot : HasRoomFor m (take_next in_word taken) =
+      subst (HasRoomFor m) is_more
+        (omega only (has_room, (takes_two_each (word_passings values) more).2)) in
+    let deep = word_depth this.plan (operand_repr this.plan source) depth source in
+    let is_deeper = word_is_deeper this.plan depth (operand_repr this.plan source) source in
+    run_one_word at m code.middle s ready depth taken
+      (is_deep, omega only (has_slot, (takes_a_word taken).2)) value _ source code.first refl
+      are_read.0 (repr_of_operand ready.frame source value are_read.0)
+      λ t loaded.
+        deliver_loaded at m code.rest.middle depth deep taken (next_word taken) (StandsFor m value)
+          code.rest.first (word_is_next taken) has_slot is_deeper loaded
+          λ u delivered.
+            let first =
+              by_word_passing
+                (λ it.
+                  Settles m depth deep taken (after_argument it taken) (Passed m it value taken) s
+                    u)
+                (type_of value)
+                (λ is_word. record {
+                  ready = delivered.ready;
+                  keeps = delivered.keeps;
+                  fact = λ v later. (delivered.fact v later).0 is_word;
+                })
+                λ is_address. record {
+                  ready = delivered.ready;
+                  keeps = delivered.keeps;
+                  fact = λ v later. (delivered.fact v later).1 is_address;
+                } in
+            run_pass_each_word at m to sources values deep more u
+              (subst⁻¹ (λ it. PassEachWord this.plan deep it sources at code.rest.middle to) is_more
+                code.rest.rest)
+              first.ready (omega only (is_deep, is_deeper)) are_read.1 has_room
+              λ v later.
+                rest v
+                  (settles_both m passing (word_passings values) value values first later is_deeper)
+run_pass_each_word _ _ _ _ _ _ _ _ _ _ _ are_read _ _ = absurd are_read

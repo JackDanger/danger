@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which calls of `lower` give an item's MIR, each once and in order.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.body.specs.Types.Function use Function
+from Rattle.elaborate.specs.Bodies use Body as TypedBody
+from Rattle.elaborate.specs.Types.Elaborated use Elaborated
+from Rattle.field_order.specs.Orders use IsOrdered
+from Rattle.foreign.specs.Crossing use is_needed
+from Rattle.lower.specs.BuiltIns use AddsBuiltIns
+from Rattle.lower.specs.Constants use DeclaresScalar, DeclaresString, DefinesReader
+from Rattle.lower.specs.Foreign use Crosses
+from Rattle.lower.specs.Items use Declares, LowersItem
+from Rattle.lower.specs.Known use as_impl, known_of
+from Rattle.lower.specs.Lowers use LowersCoroutine, LowersFunction
+from Rattle.lower.specs.OfImpls use LowersImpl
+from Rattle.lower.specs.Opens use LowersWithOpenings, own_parameters
+from Rattle.lower.types use context-Lowered as Lowered
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.types.specs.Items use find, in_mir, is_in_table, lang_id
+from Rattle.types.specs.Layout.Lookup use Items
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.specs.Views use world_of
+from Rattle.types.types use
+    item-Initializer as Initializer, item-ItemKind as ItemKind, item-signature-Owner as Owner
+from RattleGenerated.Prelude use Ok, ⊤
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Options use IfSome, IsSomeAnd
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## One call
+
+pub data Call : Type 0 where
+  item : (local : List Header) (id : ℕ) → Call
+  string : (id : ℕ) (bytes : List ℕ) → Call
+  body : (local : List Header) (id : ℕ) → TypedBody → Call
+  scalar : (id bits : ℕ) → Call
+  reader : (id : ℕ) → Call
+  built_ins : Call
+
+abbrev pub IsType : Header → Type 0
+IsType it = elim it.kind [ ItemKind.«Type» _ ↦ ⊤ | _ ↦ ⊥ ]
+
+abbrev pub IsEmpty : Lowered → Type 0
+IsEmpty it = (it.functions ≡ []) × (it.declarations ≡ [])
+
+abbrev pub AreOrdered : (written ordered : List (ℕ × Declaration)) → Type 0
+AreOrdered [] [] = ⊤
+AreOrdered (first ∷ rest) (other ∷ more) =
+    ((other.0 ≡ first.0) × IsOrdered first.1 other.1) × AreOrdered rest more
+AreOrdered _ _ = ⊥
+
+mod _ (items : Items) where
+  abbrev pub LowersBody : (local : List Header) (id : ℕ) → Function → (old new : Lowered) → Type 0
+  LowersBody local id it old new = elim (own_parameters items local id it) [
+    | None ↦ LowersFunction (known_of items local) id it old new
+    | Some own ↦ LowersWithOpenings (known_of items local) id it own old new
+  ]
+
+  abbrev pub LowersDeclared : (local : List Header) (id : ℕ) (old new : Lowered) → Type 0
+  LowersDeclared local id old new = IsSomeAnd (world_of items local id) λ it.
+      let known = known_of items local in
+      LowersItem known it old new
+      × IfSome (as_impl it)
+          (λ its. LowersImpl known (find items) (world_of items local) it its old new)
+      × Crosses known it old new (Ok tt)
+
+  -- A type whose fields lie in another order than the written one. A type has no code.
+  pub record DeclaresInOrder (local : List Header) (id : ℕ) (old new : Lowered) : Type 0 where
+    pub is_type : IsSomeAnd (world_of items local id) IsType
+    pub start : Lowered
+    pub is_empty : IsEmpty start
+    pub written : Lowered
+    pub lowers : LowersDeclared local id start written
+    pub ordered : List (ℕ × Declaration)
+    pub are_ordered : AreOrdered written.declarations ordered
+    pub declares : Declares old new ordered
+
+  abbrev pub Does : Call → (old new : Lowered) → Type 0
+  Does (item local id) old new = LowersDeclared local id old new ⊎ DeclaresInOrder local id old new
+  Does (string id bytes) old new = DeclaresString id bytes old new
+  Does (body local id (inl it)) old new = LowersBody local (in_mir items id) it old new
+  Does (body local id (inr it)) old new = LowersCoroutine (known_of items local) id it old new
+  Does (scalar id bits) old new =
+      IsSomeAnd (world_of items [] id) λ it. DeclaresScalar (known_of items []) it bits old new
+  Does (reader id) old new =
+      IsSomeAnd (world_of items [] id) λ it. DefinesReader (known_of items []) it old new
+  Does built_ins old new = AddsBuiltIns (find items) (lang_id items) old new
+
+  abbrev pub Follows : List Call → (old new : Lowered) → Type 0
+  Follows [] old new = new ≡ old
+  Follows (first ∷ rest) old new =
+      (middle : Lowered) × Does first old middle × Follows rest middle new
+
+  -- ## Which calls
+
+  abbrev pub bits_in : (id : ℕ) → Initializer → List Call
+  bits_in id (Initializer.Bits bits) = [ scalar id (2 ^ 64 * bits.high + bits.low) ]
+  bits_in id (Initializer.Computed bits) = [ scalar id (2 ^ 64 * bits.high + bits.low) ]
+  bits_in _ _ = []
+
+  abbrev pub has_reader : Owner → Bool
+  has_reader (Owner.Trait _ _) = true
+  has_reader owner = not (is_in_table items owner)
+
+  -- For a constant whose value a static or a table holds.
+  abbrev pub held : Header → List Call
+  held it = elim it.kind [
+    | ItemKind.Const _ ↦ elim it.constant [
+      | Some (owner, initializer) ↦
+          bits_in it.path.id initializer ++ cond (has_reader owner) [ reader it.path.id ] []
+      | None ↦ []
+    ]
+    | _ ↦ []
+  ]
+
+  abbrev pub crossing : Header → List Call
+  crossing it = cond (is_needed it) [ item [] it.path.id ] []
+
+  abbrev pub is_tabled : Header → Bool
+  is_tabled it = elim it.constant [ Some (owner, _) ↦ is_in_table items owner | None ↦ false ]
+
+  mod _ (local : List Header) where
+    abbrev pub is_promoted : (id : ℕ) → Bool
+    is_promoted id =
+        any (λ it. eqb it.path.id id && elim it.kind [ ItemKind.Static _ ↦ true | _ ↦ false ]) local
+
+    abbrev pub as_code : ℕ × TypedBody → (after : List Call) → List Call
+    as_code it after = cond (is_promoted it.0) [] (body local it.0 it.1 ∷ after)
+
+    -- A thread local starts at zero, so its body gives no MIR.
+    abbrev pub for_body : (has_static : Bool) → ℕ × TypedBody → List Call
+    for_body has_static it = elim (find items it.0) [
+      | None ↦ as_code it []
+      | Some own ↦ elim own.kind [
+        | ItemKind.ThreadLocal _ ↦ []
+        | ItemKind.Function _ ↦ as_code it (crossing own)
+        | _ ↦ cond (has_static || is_tabled own) (held own) (as_code it (crossing own))
+      ]
+    ]
+
+  mod _ (typed : Elaborated) (own : Option ℕ) where
+    abbrev pub code : List Call
+    code =
+        let local = typed.items in
+        map (λ it. item local it.path.id) local
+        ++ map (λ it. string it.0 it.1) typed.strings
+        ++ flat_map (for_body local (is_some own)) typed.bodies

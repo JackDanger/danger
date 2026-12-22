@@ -1,0 +1,300 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Mid to the part of Mid that selection takes: every switch left is a jump table, a copy is short
+//! (one of 2 GiB or more stays, for selection to refuse), and no `Reciprocal` stays. Each block
+//! keeps its label, and new blocks come after. A division of whole words gets a short way, and a
+//! jump into a loop that only copies or fills may do that work in pieces. A copy whose length is in
+//! a register is spelled in pieces. The modules `ends`, `known`, `parted` and `small` are steps of
+//! `simplify`, and `composed` comes before it.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod bulk;
+pub mod composed;
+pub mod copy;
+pub mod cuts;
+pub mod divide;
+pub mod emit;
+pub mod ends;
+pub mod fills;
+pub mod known;
+pub mod lanes;
+pub mod moves;
+pub mod parted;
+pub mod picks;
+pub mod sites;
+pub mod small;
+pub mod switch;
+pub mod turns;
+
+ghost { from Rattle.expand.specs.View use Refuses };
+ghost { from Rattle.expand_theory.specs.Expanded use Expanded };
+ghost { from Rattle.expand_theory.specs.Lemmas.Blocks use Lined };
+ghost { from Rattle.expand_theory.specs.Running use Begun, Doing, Filled, LeavesIn, Tabled };
+ghost { from Rattle.mid.specs.Graph use graph, jump };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Shape use Shaped };
+ghost { from Rattle.mid.specs.TheConstants use BLOCKS };
+ghost { from Rattle.refusal.types use Outcome };
+
+use ids::Label;
+use machine::Size;
+use mid::{DivOp, Func, Inst, LaneSet, Operand, Term, UnOp};
+use mid_func::{build, shape};
+use refusal::{Outcome, Refusal};
+
+fn refused(why: Refusal) -> Outcome
+    ensures { Refuses result }
+{
+    Outcome::Refused { why, detail: 0 }
+}
+
+pub fn expand(f: &Func, out: &mut Func, set: &LaneSet) -> Outcome
+    requires { Sized out.old }
+    ensures sized { Sized out.new }
+    ensures expanded { result ≡ Outcome.Ok → Expanded (graph f.now) (graph out.new) }
+{
+    write(f, out, set, None)
+}
+
+/// For a function that is expanded. A block that ends in a table tests first for the block that
+/// `hot` gives it, and all else stays.
+pub fn test_first(f: &Func, out: &mut Func, set: &LaneSet, hot: &[Option<Label>]) -> Outcome
+    requires { Sized out.old }
+    ensures sized { Sized out.new }
+    ensures expanded { result ≡ Outcome.Ok → Expanded (graph f.now) (graph out.new) }
+{
+    write(f, out, set, Some(hot))
+}
+
+fn write(f: &Func, out: &mut Func, set: &LaneSet, hot: Option<&[Option<Label>]>) -> Outcome
+    requires { Sized out.old }
+    ensures sized { Sized out.new }
+    ensures expanded { result ≡ Outcome.Ok → Expanded (graph f.now) (graph out.new) }
+{
+    if f.full {
+        return refused(Refusal::TooLarge);
+    }
+    if !shape::fits(f) {
+        return refused(Refusal::Internal);
+    }
+    copy_tables(f, out);
+    let mut to_come = all_cases(f);
+    for b in 0..f.nblocks {
+        to_come = to_come.saturating_sub(cases_of(f.blocks[b].term));
+        let first = hot.and_then(|it| it.get(b).copied().flatten());
+        let way = Way {
+            set,
+            is_again: hot.is_some(),
+            first,
+        };
+        block(f, Label { id: b as u32 }, out, &way, to_come);
+    }
+    if out.full {
+        refused(Refusal::TooLarge)
+    } else {
+        Outcome::Ok
+    }
+}
+
+/// How a block is written.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    set: &'a LaneSet,
+    is_again: bool,
+    first: Option<Label>,
+}
+
+/// Everything but the code: the registers, the labels and the lists that calls and returns name.
+pub fn copy_tables(f: &Func, out: &mut Func)
+    requires { Sized f.now × Shaped f.now × Sized out.old }
+    ensures { Sized out.new × Doing f.now out.new 0 }
+{
+    build::clear(out);
+    for counter in 0..f.nblocks {
+        build::label(out);
+    }
+    for i in 0..f.nregs {
+        build::fresh(out, f.classes[i]);
+    }
+    for i in 0..f.noperands {
+        build::push_operand(out, f.operands[i]);
+    }
+    for i in 0..f.nresults {
+        build::push_result(out, f.results[i]);
+    }
+    out.params = f.params;
+    out.area = f.area;
+}
+
+/// Returns the open block in which the code after the instruction continues.
+fn line(out: &mut Func, here: Label, inst: Inst, way: &Way<'_>) -> Label
+    requires { Sized out.old × (here.id < BLOCKS) × Begun out.old here.id }
+    ensures {
+        Sized out.new
+        × (result.id < BLOCKS)
+        × Begun out.new result.id
+        × Lined out.old out.new here.id result.id inst
+    }
+{
+    if way.is_again {
+        build::push(out, inst);
+        return here;
+    }
+    let Inst::Copy {
+        dst,
+        src,
+        len,
+        apart,
+    } = inst
+    else {
+        return other_line(out, here, inst, way.set);
+    };
+    copy::expand(out, here, dst, src, len, apart)
+}
+
+/// A line that is no copy.
+fn other_line(out: &mut Func, here: Label, inst: Inst, set: &LaneSet) -> Label
+    requires { Sized out.old × (here.id < BLOCKS) × Begun out.old here.id }
+    ensures {
+        Sized out.new
+        × (result.id < BLOCKS)
+        × Begun out.new result.id
+        × Lined out.old out.new here.id result.id inst
+    }
+{
+    match inst {
+        Inst::Nop => here,
+        Inst::Bulk {
+            dst: to,
+            src: from,
+            len,
+            within,
+        } => moves::spell(out, here, moves::Move { to, from, len }, within),
+        Inst::Un {
+            op: UnOp::Reciprocal,
+            s,
+            dst,
+            src,
+        } => {
+            divide::reciprocal(out, s, dst, src);
+            here
+        }
+        Inst::Div {
+            op: DivOp::Rem,
+            s,
+            dst,
+            lhs,
+            rhs: Operand::Reg { reg },
+        } => divide::remainder(out, here, s, dst, lhs, reg),
+        Inst::Div {
+            op: DivOp::Div,
+            s: Size::S64,
+            dst,
+            lhs,
+            rhs: Operand::Reg { reg },
+        } => divide::unsigned(out, here, DivOp::Div, dst, lhs, reg),
+        Inst::Lanes {
+            op,
+            w,
+            dst,
+            lhs,
+            rhs,
+        } => {
+            if let Some(shift) = lanes::missing_shift(set, op, w) {
+                lanes::shift(out, shift, w, dst, lhs, rhs);
+            } else if lanes::is_quotient(op) {
+                lanes::divide(out, w, dst, lhs, rhs);
+            } else {
+                build::push(out, inst);
+            }
+            here
+        }
+        _ => {
+            build::push(out, inst);
+            here
+        }
+    }
+}
+
+fn jump(f: &Func, out: &mut Func, source: Label, block: Label, to: Label, way: &Way<'_>)
+    requires {
+        Sized f.now
+        × Shaped f.now
+        × (to.id < f.now.nblocks)
+        × Sized out.old
+        × (block.id < BLOCKS)
+        × Begun out.old block.id
+    }
+    ensures { Sized out.new × LeavesIn f.now out.old out.new block.id (jump to.id) }
+{
+    if way.is_again {
+        build::end(out, block, Term::Jump { to });
+        return;
+    }
+    let means = bulk::Means {
+        set: way.set,
+        expected: 0,
+    };
+    bulk::jump(f, out, source, block, to, &means)
+}
+
+fn cases_of(term: Term) -> usize {
+    match term {
+        Term::Switch { cases, .. } => cases.len as usize,
+        _ => 0,
+    }
+}
+
+fn all_cases(f: &Func) -> usize
+    requires { Sized f.now }
+{
+    let mut count = 0usize;
+    for b in 0..f.nblocks {
+        count = count.saturating_add(cases_of(f.blocks[b].term));
+    }
+    count
+}
+
+/// `to_come` counts the cases of the later blocks.
+fn block(f: &Func, label: Label, out: &mut Func, way: &Way<'_>, to_come: usize)
+    requires {
+        Sized f.now
+        × Shaped f.now
+        × Sized out.old
+        × (label.id < f.now.nblocks)
+        × (out.old.full ≡ false → Tabled f.now out.old)
+    }
+    ensures { Sized out.new × Filled f.now out.old out.new label.id }
+{
+    let b = &f.blocks[label.id as usize];
+    build::start(out, label);
+    let mut here = label;
+    let mut k = 0;
+    while k < b.insts.len {
+        let row = b.insts.first + k;
+        here = line(out, here, f.insts[row as usize], way);
+        k += 1;
+    }
+    match b.term {
+        Term::Switch {
+            on,
+            cases,
+            otherwise,
+        } => switch::choose_keeping(
+            f,
+            out,
+            here,
+            on,
+            cases,
+            otherwise,
+            way.first,
+            way.is_again,
+            to_come,
+        ),
+        Term::Jump { to } => jump(f, out, label, here, to, way),
+        term => build::end(out, here, term),
+    }
+}

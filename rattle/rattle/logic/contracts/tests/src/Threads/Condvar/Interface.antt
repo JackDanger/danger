@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A condition variable: a `u32` that counts notifications.
+--
+-- `wait` returns only once the count has changed, so each return is paid for by a `notify_all`.
+-- Those are promised when the word is shared. A client's loop round `wait` then ends by an ordinary
+-- measure, and may take locks and allocate.
+mod Interface {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Shares use Share, whole
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContractsTests.Support.Effects use MayWake
+from RattleContractsTests.Threads.Levels.Contracts {𝓁} use
+    LeveledGuard, LeveledMutex, Rank, Ticket, fmay_lock, holding_lock, lock_futex
+from RattleContractsTests.Threads.Levels.Latch {𝓁} use fright, fwill_show
+from RattleContractsTests.Threads.Sync.LockInterface {𝓁} use a_u32, guard_of, guarding, lock_callee
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee, Pointer, ptr, unit
+from RattleMachine.History use Message, View
+from RattleOwnership.Atom {𝓁} use has_cells, has_promise, has_room, has_word, is_due
+from RattleOwnership.Formula {𝓁} use
+    Formula, Row, fatom, fatomic, feither, fown, fshared, ftrue, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use ffalse, fplace
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Model use Model, nil, number
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use Represents, int_type, non_null_type, unit_type
+from RattleOwnership.Word {𝓁} use fseen
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use frunning
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleSpecs.Termination use returns
+from RattleTriples.Fold use Fold
+from RattleTriples.Measure use Measure
+from RattleTriples.Obligations use Futex, Obligation
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- One notification that some thread owes: the ghost names of the right to make it, and of its promise.
+pub record Notice : Type 0 where
+  pub permit : ℕ
+  pub promised : ℕ
+
+abbrev pub IsListed : Notice → List Notice → Type 0
+IsListed notice [] = ⊥
+IsListed notice (other ∷ rest) = (other ≡ notice) ⊎ IsListed notice rest
+
+-- One time that a condition variable is shared.
+pub record Condvar : Type 0 where
+  pub word : Pointer
+  pub level : Rank
+  pub start : View
+  pub notices : List Notice
+  -- A ghost name, whose cell j says which access raised the count from j.
+  pub log : ℕ
+
+abbrev pub condvar_futex : Condvar → Futex
+condvar_futex c = lock_futex c.level c.word.address
+
+abbrev pub notice_debt : Condvar → (promised : ℕ) → Obligation
+notice_debt c promised = record { name = promised; futex = condvar_futex c }
+
+abbrev pub funsent : Condvar → (count : ℕ) → Formula
+funsent c count = fatom (has_cells c.log λ j _. cond (leb count j) (some (whole, nil)) none)
+
+abbrev pub fsent : Condvar → (j access : ℕ) → Formula
+fsent c j access =
+    fsome Share λ q. fatom (has_cells c.log λ i _. cond (eqb i j) (some (q, number access)) none)
+
+-- This thread has seen that many notifications.
+abbrev pub fcounted : Condvar → ℕ → Formula
+fcounted c zero = ftrue
+fcounted c (suc j) = fsome ℕ λ access. fsent c j access ⋆ fseen (eqb access)
+
+abbrev pub fpromised : Condvar → Notice → Formula
+fpromised c notice = fatom (has_promise (notice_debt c notice.promised) true) ⋆ fmay_lock c.level
+
+-- So many of these are still to come. The permits of the rest have been handed in.
+abbrev pub fto_come : Condvar → List Notice → (left : ℕ) → Formula
+fto_come c [] left = ftruth (left ≡ 0)
+fto_come c (notice ∷ rest) left =
+    feither (fsome ((fewer : ℕ) × (suc fewer ≡ left)) λ z. fpromised c notice ⋆ fto_come c rest z.0)
+      (fright notice.permit ⋆ fto_come c rest left)
+
+abbrev pub fnotified : Condvar → (j : ℕ) → Message → Formula
+fnotified c j m =
+    fsent c j m.access
+    ⋆ (fsome ℕ λ i. fatom (is_due (notice_debt c i) (eqb m.access)))
+    ⋆ fwill_show c.level.1 m
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub Counts : Condvar → ℕ → Bytes → Type 0
+  Counts c n = Represents (int_type u32) c.word (a_u32 n)
+
+  abbrev pub fcounting : Condvar → List Message → (count : ℕ) → Formula
+  fcounting c [] _ = ffalse
+  fcounting c (m ∷ older) zero = ftruth (Counts c 0 m.bytes × (older ≡ []))
+  fcounting c (m ∷ older) (suc n) =
+      fgiven (Counts c (suc n) m.bytes × (m.is_update ≡ true) × (m.view m.access ≡ true))
+        (fnotified c n m ⋆ fcounting c older n)
+
+  abbrev pub fcondvar_state : Condvar → List Message → Formula
+  fcondvar_state c messages =
+      fsome ((count left : ℕ) × (count + left ≡ length c.notices))
+        λ z. fcounting c messages z.0 ⋆ funsent c z.0 ⋆ fto_come c c.notices z.1
+
+  abbrev pub fcondvar_body : Condvar → Formula
+  fcondvar_body c =
+      fsome (List Message)
+        λ messages. fatom (has_word c.word 4 c.start messages) ⋆ fcondvar_state c messages
+
+  -- A `&'κ Condvar`. Its count never wraps.
+  abbrev pub fcondvar : Lifetime → Condvar → Formula
+  fcondvar κ c =
+      fgiven (length c.notices < 4294967296) (fseen c.start ⋆ fatomic κ (fcondvar_body c))
+
+abbrev pub notify_all_id : ℕ
+notify_all_id = 760
+
+abbrev pub condvar_wait_id : ℕ
+condvar_wait_id = 761
+
+mod _ ⦃D : Declarations⦄ where
+  -- fn notify_all(&'κ self). It keeps one promise, and needs no lock.
+  abbrev pub notify_all_spec : Lifetime → Condvar → Notice → Fold → Row
+  notify_all_spec κ c notice fold = record {
+    Ghost = Lift {0, 𝓁} ((τ : Token) × Thread × τ.lifetime ⊑ κ × IsListed notice c.notices);
+    claim = λ record { lower = z }. record { thread = z.1.id; fold = fold };
+    parameters = [ non_null_type ];
+    result = unit_type;
+    pre = λ record { lower = z } arguments. fgiven ([ ptr c.word ] ≡ arguments) (
+        frunning z.0 (record z.1 { owes = notice_debt c notice.promised ∷ z.1.owes })
+          (fcondvar κ c ⋆ fright notice.permit));
+    post = λ record { lower = z } _. frunning z.0 z.1 ftrue;
+  }
+
+  -- What the caller of `wait` picks.
+  pub record Waiter (κ : Lifetime) (c : Condvar) (level : Rank) : Type 0 where
+    pub mutex : Pointer
+    pub guard : Pointer
+    pub ticket : Ticket
+    pub content : Model
+    pub thread : Thread
+    pub notice : Notice
+    pub seen : ℕ
+    pub lasts : ticket.2.lifetime ⊑ κ
+    pub listed : IsListed notice c.notices
+    -- Apart from this lock, all that it owes is above both levels.
+    pub below : AllFrom (suc level.0) thread.owes × AllFrom (suc c.level.0) thread.owes
+
+  -- fn wait(&'κ self, mutex: &'κ Mutex<T>, guard: Guard<'κ, T>) -> Guard<'κ, T>
+  --
+  -- The lock's invariant holds a permit, which shows that a notification is still to come. The
+  -- caller ends up having seen more of them.
+  abbrev pub condvar_wait_spec : Lifetime → Condvar → (level : Rank) (I T : Name) → Fold → Row
+  condvar_wait_spec κ c level I T fold = record {
+    Ghost = Lift {0, 𝓁} (Waiter κ c level);
+    claim = λ record { lower = z }. record { thread = z.thread.id; fold = fold };
+    parameters = [ non_null_type, non_null_type, non_null_type ];
+    result = guard_of (concrete_of T);
+    pre = λ record { lower = z } arguments.
+        fgiven ([ ptr c.word, ptr z.mutex, ptr z.guard ] ≡ arguments) (
+          frunning (halved z.ticket.2) (holding_lock level z.ticket z.thread) (
+            fcondvar κ c
+            ⋆ fcounted c z.seen
+            ⋆ fshared (LeveledMutex level I T) κ nil z.mutex
+            ⋆ fmay_lock level
+            ⋆ fplace (LeveledGuard κ level z.ticket I T) (guarding z.content) z.guard
+            ⋆ fright z.notice.permit
+            ⋆ fwand (fright z.notice.permit) (fown I z.content unit)));
+    post = λ record { lower = z } v.
+        fsome ((y : ℕ × ℕ × Model) × (seen : ℕ) × z.seen < seen × seen ≤ length c.notices) λ r.
+          let ticket : Ticket = (r.0.0, r.0.1, z.ticket.2) in
+          frunning (halved z.ticket.2) (holding_lock level ticket z.thread) (
+            fatom (has_room (guard_of (concrete_of T)) z.guard)
+            ⋆ fown (LeveledGuard κ level ticket I T) (guarding r.0.2) v
+            ⋆ fown I r.0.2 unit
+            ⋆ fcounted c r.1);
+  }
+
+  -- A client is proved for any measure of `wait`'s.
+  pub data CondvarDeclares (waits : Measure) : Callee → Row → Type (𝓁 + 1) where
+    notify_all_declared :
+        (κ : Lifetime) (c : Condvar) (notice : Notice) (fold : Fold) ⦃wakes : MayWake fold⦄
+        → CondvarDeclares waits
+            (record { id = notify_all_id; generic_args = [] })
+            (notify_all_spec κ c notice fold)
+    condvar_wait_declared :
+        (κ : Lifetime) (c : Condvar) (level : Rank) (I T : Name) (glue : Concrete)
+        → CondvarDeclares waits
+            (lock_callee condvar_wait_id T glue)
+            (condvar_wait_spec κ c level I T (returns waits))
+
+abbrev pub condvar_exports : Measure → Exports
+condvar_exports waits = record no_exports { specs = one_triple_each (CondvarDeclares waits) }

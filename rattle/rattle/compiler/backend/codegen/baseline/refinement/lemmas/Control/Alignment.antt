@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rounding addresses down to an alignment.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Internal.Frame use deeper
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleUsable.Proofs.Theorems use layout_is_proper
+from native.Bits use bit_and-bit_not-two-pow-sub-one, bit_not, two-pow-pos
+from native.Bool use leb, ltb
+from native.Nat use div-add-mod', mod-lt, mul-mod_left, pow-add
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub splits_power : (k a b : ℕ) → k ≡ a + b → 2 ^ k ≡ 2 ^ a * 2 ^ b
+splits_power k a b same = ap (λ n. 2 ^ n) same ∙ pow-add 2 a b
+
+exponent_is_small : (k : ℕ) → 2 ^ k < 2 ^ 64 → k ≤ 63
+exponent_is_small k is_word =
+    by_test (leb k 63) (λ is_small. grind_qf only is_small)
+      λ is_large. absurd (
+        omega only
+          (is_word, two-pow-pos (k - 64), splits_power k (k - 64) 64 (grind_qf only is_large)))
+
+pub layout_is_bounded : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → declarations.target ≡ x86_64
+    → layout_of declarations ty ≡ some layout
+    → (layout.size < 2 ^ 63) × (k : ℕ) × (layout.align < 2 ^ 64 → k ≤ 63) × (layout.align ≡ 2 ^ k)
+layout_is_bounded declarations ty layout is_for_x86 has_layout =
+    let (proper, is_small) =
+      layout_is_proper declarations is_for_x86 (suc declarations.limits.max_type_depth) ty layout
+        has_layout in
+    let (k, is_power) = proper.align in
+    (omega only is_small, k, λ is_word. exponent_is_small k (omega only (is_word, is_power)),
+      is_power)
+
+cofactor : (k : ℕ) → k ≤ 63 → 2 ^ 63 ≡ 2 ^ (63 - k) * 2 ^ k
+cofactor k is_small = splits_power 63 (63 - k) k (omega only is_small)
+
+times_grows : (a more b : ℕ) → a * b ≤ (a + more) * b
+times_grows a more b = omega
+
+mul_monotone : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+mul_monotone a b c is_less =
+    let same : a + (b - a) ≡ b = omega only is_less in
+    subst (λ n. a * c ≤ n * c) same (times_grows a (b - a) c)
+
+pub power_fits : (k : ℕ) → k ≤ 63 → 2 ^ k ≤ 2 ^ 63
+power_fits k is_small =
+    omega only (cofactor k is_small, mul_monotone 1 (2 ^ (63 - k)) (2 ^ k) (two-pow-pos (63 - k)))
+
+pub masks : (x k : ℕ) → x < 2 ^ 64 → k ≤ 63 → bit_and x (2 ^ 64 - 2 ^ k) ≡ x / 2 ^ k * 2 ^ k
+masks x k is_word is_small =
+    let is_mask : 2 ^ 64 - 2 ^ k ≡ bit_not 64 (2 ^ k - 1) =
+      omega only (power_fits k is_small, two-pow-pos k) in
+    ap (bit_and x) is_mask ∙ bit_and-bit_not-two-pow-sub-one 64 k x is_word
+
+stays_aligned : (q k : ℕ) → q * 2 ^ k / 16 * 16 % 2 ^ k ≡ 0
+stays_aligned q zero = omega
+stays_aligned q (suc zero) = omega
+stays_aligned q (suc (suc zero)) = omega
+stays_aligned q (suc (suc (suc zero))) = omega
+stays_aligned q (suc (suc (suc (suc k)))) =
+    let power = 2 ^ suc (suc (suc (suc k))) in
+    let splits : power ≡ 2 ^ k * 16 = splits_power (suc (suc (suc (suc k)))) k 4 omega in
+    let same : q * power / 16 * 16 ≡ q * power = omega only (ap (λ n. q * n) splits) in
+    ap (λ n. n % power) same ∙ mul-mod_left q power
+
+abbrev pub round_down : (x align : ℕ) → ℕ
+round_down x align = bit_and (bit_and x (2 ^ 64 - align)) (2 ^ 64 - 16)
+
+abbrev pub IsJustBelow : (x y k : ℕ) → Type 0
+IsJustBelow x y k = (y % 16 ≡ 0) × (y ≤ x) × (x < y + 2 ^ k + 16) × ((x < 2 ^ 63) ⊎ (2 ^ 63 ≤ y))
+
+round_down_lem : (x k : ℕ)
+    → x < 2 ^ 64
+    → k ≤ 63
+    → let y = round_down x (2 ^ k) in (y % 2 ^ k ≡ 0) × IsJustBelow x y k
+round_down_lem x k is_word is_small =
+    let q = x / 2 ^ k in
+    let parts : (q * 2 ^ k + x % 2 ^ k ≡ x) × (x % 2 ^ k < 2 ^ k) =
+      (div-add-mod' x (2 ^ k), mod-lt x (two-pow-pos k)) in
+    let computes : round_down x (2 ^ k) ≡ q * 2 ^ k / 16 * 16 =
+      ap (λ n. bit_and n (2 ^ 64 - 16)) (masks x k is_word is_small)
+      ∙ masks (q * 2 ^ k) 4 (omega only (parts, is_word)) omega in
+    let keeps_sign : (x < 2 ^ 63) ⊎ (2 ^ 63 ≤ q * 2 ^ k) =
+      by_test (ltb q (2 ^ (63 - k)))
+        (λ is_less. inl (
+          omega only (parts, cofactor k is_small,
+            mul_monotone (q + 1) (2 ^ (63 - k)) (2 ^ k) (grind_qf only is_less))))
+        λ is_more. inr (
+          omega only
+            (cofactor k is_small, mul_monotone (2 ^ (63 - k)) q (2 ^ k) (grind_qf only is_more))) in
+    (ap (λ n. n % 2 ^ k) computes ∙ stays_aligned q k, omega only (computes, parts, keeps_sign))
+
+-- The same, of a number that doesn't unfold.
+pub rounding : (x k : ℕ)
+    → x < 2 ^ 64
+    → k ≤ 63
+    → (y : ℕ) × (round_down x (2 ^ k) ≡ y) × (y % 2 ^ k ≡ 0) × IsJustBelow x y k
+rounding x k is_word is_small = (round_down x (2 ^ k), refl,
+    (round_down_lem x k is_word is_small).0, (round_down_lem x k is_word is_small).1)
+
+-- Storage in the fixed part of a frame.
+abbrev pub HasRoomAt : (base depth size align : ℕ) → Type 0
+HasRoomAt base depth size align =
+    (depth + size ≤ deeper depth size align) × ((base - deeper depth size align) % align ≡ 0)
+
+pub deeper_lem : (base depth size k : ℕ)
+    → 2 ^ k ≤ 16
+    → base % 16 ≡ 0
+    → deeper depth size (2 ^ k) ≤ base
+    → HasRoomAt base depth size (2 ^ k)
+deeper_lem base depth size zero _ is_aligned _ =
+    let it : HasRoomAt base depth size 1 = omega only is_aligned in it
+deeper_lem base depth size (suc zero) _ is_aligned _ =
+    let it : HasRoomAt base depth size 2 = omega only is_aligned in it
+deeper_lem base depth size (suc (suc zero)) _ is_aligned _ =
+    let it : HasRoomAt base depth size 4 = omega only is_aligned in it
+deeper_lem base depth size (suc (suc (suc zero))) _ is_aligned _ =
+    let it : HasRoomAt base depth size 8 = omega only is_aligned in it
+deeper_lem base depth size (suc (suc (suc (suc zero)))) _ is_aligned _ =
+    let it : HasRoomAt base depth size 16 = omega only is_aligned in it
+deeper_lem base depth size (suc (suc (suc (suc (suc k))))) is_small _ _ = absurd (
+    omega only
+      (is_small, two-pow-pos k, splits_power (suc (suc (suc (suc (suc k))))) k 5 (omega only)))

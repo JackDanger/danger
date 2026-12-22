@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When a run may be sent past tests whose answers are known.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Passes.Inserting use MakesRoom, Searches, base, moved
+from Rattle.flat.specs.Passes.Picking use IsPick
+from Rattle.flat.specs.Passes.Pruning use Drops
+from Rattle.flat.specs.Passes.Replacing use IsBare
+from Rattle.flat.specs.Passes.Tracing use bits_of
+from Rattle.flat.types use improve-thread-cells-Cell as Cell, improve-thread-cells-Known as Known
+from Rattle.flat_ir.specs.Meaning use changed
+from Rattle.flat_ir.specs.Program use
+    Binds, Program, SameHeader, is_jump_to, is_label, is_loop, kind_at, op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub unknown : Known
+unknown = record { bytes = 0; bits = 0 }
+
+abbrev pub is_simple_kind : Kind → Bool
+is_simple_kind Kind.Get = true
+is_simple_kind Kind.Symbol = true
+is_simple_kind Kind.Address = true
+is_simple_kind Kind.Alu = true
+is_simple_kind Kind.Shift = true
+is_simple_kind Kind.Extend = true
+is_simple_kind Kind.Insert = true
+is_simple_kind Kind.Compare = true
+is_simple_kind _ = false
+
+abbrev pub is_simple : Op → Bool
+is_simple op = is_simple_kind op.kind && leb op.class 8
+
+-- It changes nothing.
+abbrev pub is_still : Op → Bool
+is_still op = elim op.kind [
+  | Kind.Nothing ↦ true
+  | Kind.Constant ↦ true
+  | Kind.Frame ↦ eqb op.x 0
+  | _ ↦ false
+]
+
+abbrev pub verdict : (condition left right : ℕ) → Option Bool
+verdict condition left right = cond (eqb condition 4) (some (eqb left right)) (
+    cond (eqb condition 5) (some (not (eqb left right))) (
+      cond (eqb condition 2) (some (ltb left right))
+        (cond (eqb condition 3) (some (leb right left)) none)))
+
+abbrev pub Holding : Type 0
+Holding = (variable : ℕ) → Known
+
+abbrev pub KnowsNone : Holding → Type 0
+KnowsNone held = (variable : ℕ) → held variable ≡ unknown
+
+abbrev pub cell : (old new : ℕ) → Known → Cell
+cell old new known = record { old = old; new = new; known = known }
+
+mod _ (old : Program) where
+  abbrev pub IsWord : (index : ℕ) → Type 0
+  IsWord index = (0 < index) × ((op_at old index).class ≤ 8)
+
+  abbrev pub IsConstant : (index : ℕ) → Type 0
+  IsConstant index = IsWord index × (kind_at old index ≡ Kind.Constant)
+
+  -- What is known of a value's low bytes.
+  pub data Knows (cells : List Cell) : (index : ℕ) → Known → Type 0 where
+    knows_nothing : {index : ℕ} → Knows cells index unknown
+    is_constant : {index : ℕ}
+        → IsConstant index
+        → Knows cells index (record { bytes = 8; bits = bits_of (op_at old index) })
+    is_noted : {index : ℕ} (it : Cell) → IsIn it cells → it.old ≡ index → Knows cells index it.known
+    has_low_bytes : {index : ℕ}
+        → kind_at old index ≡ Kind.Insert
+        → IsConstant (op_at old index).a
+        → Knows cells index
+            (record { bytes = (op_at old index).x; bits = bits_of (op_at old (op_at old index).a) })
+    has_low_part : {index : ℕ}
+        → (kind_at old index ≡ Kind.Insert) × ((op_at old index).x ≡ 0)
+        → IsConstant (op_at old index).b
+        → Knows cells index (record {
+          bytes = (op_at old index).width;
+          bits = bits_of (op_at old (op_at old index).b);
+        })
+    is_extended : {index : ℕ} (source : Known) (bits : ℕ)
+        → (kind_at old index ≡ Kind.Extend) × ((op_at old index).x ≡ 0)
+        → Knows cells (op_at old index).a source
+        → ((op_at old index).width ≤ source.bytes)
+          × (bits ≡ source.bits % 256 ^ (op_at old index).width)
+        → Knows cells index (record { bytes = 8; bits = bits })
+
+  pub record Decides (cells : List Cell) (op : Op) (is_taken : Bool) : Type 0 where
+    pub kind : op.kind ≡ Kind.Branch
+    pub are_words : IsWord op.a × IsWord op.b
+    pub left : Known
+    pub right : Known
+    pub are_known : Knows cells op.a left × Knows cells op.b right
+    pub are_enough : (op.width ≤ left.bytes) × (op.width ≤ right.bytes)
+    pub answer :
+        verdict op.x (left.bits % 256 ^ op.width) (right.bits % 256 ^ op.width) ≡ some is_taken
+
+  abbrev pub IsTaken : List Cell → Op → Type 0
+  IsTaken cells op = (op.kind ≡ Kind.Jump) ⊎ Decides cells op true
+
+  -- `last` is zero for a value that may be read anywhere.
+  pub record AreLocal (last : (index : ℕ) → ℕ) : Type 0 where
+    pub reads : (index position : ℕ)
+        → 0 < last index
+        → let op = op_at old position in
+          (op.a ≡ index) ⊎ (op.b ≡ index) ⊎ (third op ≡ index) → position ≤ last index
+    pub has_no_loop : (index position : ℕ)
+        → 0 < last index
+        → (index < position) × (position ≤ last index)
+        → ¬ (kind_at old position ≡ Kind.Loop)
+
+-- The new operations that stand for a run of the old program from `start` on.
+pub record Way : Type 0 where
+  pub start : ℕ
+  pub op : (index : ℕ) → Op
+  pub len : ℕ
+  pub base : ℕ
+  pub shift : (position : ℕ) → ℕ
+
+mod _ (old : Program) (way : Way) where
+  abbrev pub Renames : List Cell → (index new : ℕ) → Type 0
+  Renames cells index new =
+      (index < way.start) × (new ≡ way.shift index)
+      ⊎ (it : Cell) × IsIn it cells × (it.old ≡ index) × (it.new ≡ new)
+
+  abbrev pub IsCopy : List Cell → (position index : ℕ) → Type 0
+  IsCopy cells position index =
+      let op = op_at old position in
+      let new = way.op index in
+      (index < way.len)
+      × (new ≡ record op { a = new.a; b = new.b })
+      × (Renames cells op.a new.a × Renames cells op.b new.b)
+
+  -- The old run has come to `position`, and the new operations before `index` have done the same.
+  pub data Walks (first : Holding) : (position index : ℕ) → List Cell → Holding → Type 0 where
+    begins : Walks first way.start 0 [] first
+    passes : {position index : ℕ} {cells : List Cell} {held : Holding}
+        → Walks first position index cells held
+        → (way.start < position) × (position < length old.ops)
+        → (is_still (op_at old position) ≡ true) ⊎ (kind_at old position ≡ Kind.Label)
+        → Walks first (suc position) index cells held
+    idles : {position index : ℕ} {cells : List Cell} {held : Holding} (source : ℕ)
+        → Walks first position index cells held
+        → (index < way.len) × (0 < source)
+        → (way.op index ≡ op_at old source) × (kind_at old source ≡ Kind.Nothing)
+        → Walks first position (suc index) cells held
+    names : {position index : ℕ} {cells : List Cell} {held : Holding} (source : ℕ)
+        → Walks first position index cells held
+        → (index < way.len) × (0 < source)
+        → (way.op index ≡ op_at old source)
+          × (is_still (op_at old source) ≡ true)
+          × ¬ (kind_at old source ≡ Kind.Nothing)
+        → Walks first position
+            (suc index)
+            (cells ++ [ cell source (way.base + index) unknown ])
+            held
+    opens : {position index : ℕ} {cells : List Cell} {held : Holding}
+        → Walks first position index cells held
+        → (way.start < position) × (index < way.len)
+        → (way.op index ≡ op_at old position) × (kind_at old position ≡ Kind.Frame)
+        → Walks first
+            (suc position)
+            (suc index)
+            (cells ++ [ cell position (way.base + index) unknown ])
+            held
+    sets :
+        {position index : ℕ} {cells : List Cell} {held : Holding} (known : Known) (after : Holding)
+        → Walks first position index cells held
+        → kind_at old position ≡ Kind.Set
+        → IsCopy cells position index
+        → Knows old cells (op_at old position).a known
+        → ((variable : ℕ) → after variable ≡ changed held (op_at old position).c known variable)
+        → Walks first (suc position) (suc index) cells after
+    copies : {position index : ℕ} {cells : List Cell} {held : Holding} (known : Known)
+        → Walks first position index cells held
+        → is_simple (op_at old position) ≡ true
+        → IsCopy cells position index
+        → (known ≡ unknown)
+          ⊎ (kind_at old position ≡ Kind.Get) × (known ≡ held (op_at old position).c)
+        → Walks first
+            (suc position)
+            (suc index)
+            (cells ++ [ cell position (way.base + index) known ])
+            held
+    falls : {position index : ℕ} {cells : List Cell} {held : Holding}
+        → Walks first position index cells held
+        → way.start < position
+        → Decides old cells (op_at old position) false
+        → Walks first (suc position) index cells held
+    hops : {position index : ℕ} {cells : List Cell} {held : Holding} (to : ℕ)
+        → Walks first position index cells held
+        → way.start < position
+        → IsTaken old cells (op_at old position)
+        → (position < to) × (is_label (op_at old position).c (op_at old to) ≡ true)
+        → Walks first to index cells held
+
+pub record Plan : Type 0 where
+  pub all : Searches
+  pub last : (index : ℕ) → ℕ
+  -- The branch whose test is made at this position instead.
+  pub branch : (start : ℕ) → ℕ
+  pub is_inside : (position : ℕ) → Bool
+  pub is_dropped : (position : ℕ) → Bool
+
+mod _ (old : Program) (plan : Plan) where
+  abbrev pub gap : (start : ℕ) → Way
+  gap start = record {
+    start = start;
+    op = plan.all.op start;
+    len = plan.all.len start;
+    base = base plan.all start;
+    shift = plan.all.shift;
+  }
+
+  -- The operations up to the branch, where they have moved to.
+  abbrev pub rerun : (start : ℕ) → Way
+  rerun start = record {
+    start = start;
+    op = λ index. moved plan.all (op_at old (start + index));
+    len = plan.branch start;
+    base = plan.all.shift start;
+    shift = plan.all.shift;
+  }
+
+  abbrev pub Reruns : (start : ℕ) → Holding → (List Cell → Type 0) → Type 0
+  Reruns start held Then =
+      (index : ℕ) × (cells : List Cell) × (after : Holding) × (start + index ≡ plan.branch start)
+      × Walks old (rerun start) held (plan.branch start) index cells after
+      × ((it : Cell) → IsIn it cells → it.new ≡ plan.all.shift it.old)
+      × Then cells
+
+  abbrev pub AreOwn : List Cell → Type 0
+  AreOwn cells =
+      (it : Cell) → IsIn it cells → is_simple (op_at old it.old) ≡ true → 0 < plan.last it.old
+
+  -- Nothing from this position on reads what was computed on the way.
+  abbrev pub AreDone : List Cell → (position : ℕ) → Type 0
+  AreDone cells position =
+      AreOwn cells
+      × ((it : Cell)
+          → IsIn it cells
+          → is_simple (op_at old it.old) ≡ true
+          → plan.last it.old < position)
+
+  -- A test is made before the values that come before it, and a label follows.
+  pub record IsHoist (start : ℕ) : Type 0 where
+    pub starts : (is_simple (op_at old start) ≡ true) × (start < plan.branch start)
+    pub are_quiet : (position : ℕ)
+        → start ≤ position
+        → position < plan.branch start
+        → (is_simple (op_at old position) ≡ true) ⊎ (is_still (op_at old position) ≡ true)
+    pub are_together :
+        (position : ℕ) → start < position → position ≤ plan.branch start → plan.all.len position ≡ 0
+    pub index : ℕ
+    pub cells : List Cell
+    pub first : Holding
+    pub held : Holding
+    pub knows_none : KnowsNone first
+    pub walks : Walks old (gap start) first (plan.branch start) index cells held
+    pub tests :
+        (kind_at old (plan.branch start) ≡ Kind.Branch)
+        × IsCopy old (gap start) cells (plan.branch start) index
+    pub to : ℕ
+    pub is_ahead :
+        (plan.branch start < to)
+        × (is_label (op_at old (plan.branch start)).c (op_at old to) ≡ true)
+    pub are_done : AreDone cells to
+    pub ends :
+        let op = plan.all.op start (suc index) in
+        ((op.kind ≡ Kind.Label) × IsBare op × (op.c < 2 ^ 32) × (op.d < 2 ^ 32))
+        × (plan.all.len start ≡ index + 2)
+        × ((plan.all.first_label ≤ op.c)
+            × (plan.all.landing op.c ≡ suc index)
+            × (plan.all.owner op.c ≡ start))
+    pub reruns : Reruns start first λ _. Unit
+    pub is_dropped : plan.is_dropped (plan.branch start) ≡ true
+    pub is_over : plan.is_inside (suc (plan.branch start)) ≡ false
+
+  pub data Leaves (position : ℕ) (cells : List Cell) (held : Holding) (label : ℕ) : Type 0 where
+    by_label :
+        is_label label (op_at old position) ≡ true
+        → AreDone cells position
+        → Leaves position cells held label
+    by_loop : (first : ℕ)
+        → IsTaken old cells (op_at old position) × ((op_at old position).c ≡ label)
+        → is_loop label (op_at old first) ≡ true
+        → AreOwn cells
+        → Leaves position cells held label
+    by_hoist :
+        (0 < plan.all.len position) × (is_simple (op_at old position) ≡ true)
+        → (plan.all.op position (plan.all.len position - 1)).c ≡ label
+        → AreDone cells position
+        → Reruns position held (λ seen. Decides old seen (op_at old (plan.branch position)) false)
+        → Leaves position cells held label
+
+  pub record IsBypass (start : ℕ) : Type 0 where
+    pub starts : (kind_at old start ≡ Kind.Set) × ¬ ((op_at old start).a ≡ 0)
+    pub position : ℕ
+    pub index : ℕ
+    pub cells : List Cell
+    pub first : Holding
+    pub held : Holding
+    pub knows_none : KnowsNone first
+    pub walks : Walks old (gap start) first position index cells held
+    pub is_later : start < position
+    pub ends :
+        let op = plan.all.op start index in
+        ((op.kind ≡ Kind.Jump) × IsBare op × (op.c < 2 ^ 32) × (op.d < 2 ^ 32))
+        × (plan.all.len start ≡ suc index)
+    pub leaves : Leaves position cells held (plan.all.op start index).c
+
+  abbrev pub IsWay : (start : ℕ) → Type 0
+  IsWay start =
+      IsBypass start
+      ⊎ IsHoist start
+      ⊎ IsPick old plan.all plan.last start × (plan.is_dropped start ≡ false)
+
+pub record Bypasses (old new : Program) : Type 0 where
+  pub plan : Plan
+  pub middle : Program
+  pub drops : Drops old middle
+  pub same_drops : drops.is_dropped ≡ plan.is_dropped
+  pub room : MakesRoom plan.all
+  pub header : SameHeader middle new
+  pub floats : new.is_float ≡ middle.is_float
+  pub size : (length new.ops ≡ plan.all.shift (length middle.ops)) × (length new.ops < 2 ^ 31)
+  pub outside :
+      (position : ℕ) → op_at new (plan.all.shift position) ≡ moved plan.all (op_at middle position)
+  pub inside : (start index : ℕ)
+      → index < plan.all.len start
+      → op_at new (base plan.all start + index) ≡ plan.all.op start index
+  pub labels_are_old : (label position : ℕ)
+      → Binds middle position label ⊎ (is_jump_to label (op_at middle position) ≡ true)
+      → label < plan.all.first_label
+  pub gaps : (start : ℕ) → 0 < plan.all.len start → IsWay old plan start
+  pub are_local : AreLocal old plan.last
+  pub only_branches : (position : ℕ)
+      → plan.is_dropped position ≡ true
+      → (kind_at old position ≡ Kind.Branch) × (plan.is_inside position ≡ true)
+  -- A run gets among the operations before a dropped branch only from their start.
+  pub entered : (position : ℕ)
+      → plan.is_inside (suc position) ≡ true
+      → (plan.is_inside position ≡ true) ⊎ (0 < plan.all.len position)
+  pub has_no_label : (position : ℕ)
+      → plan.is_inside position ≡ true
+      → (0 < position)
+        × (position < length old.ops)
+        × (¬ (kind_at old position ≡ Kind.Label) × ¬ (kind_at old position ≡ Kind.Loop))

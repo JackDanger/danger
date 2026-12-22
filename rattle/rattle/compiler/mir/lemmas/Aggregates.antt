@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The meaning of an aggregate's fields, as they are read and written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.mir.specs.Constants use
+    IsSingle, TakesConstant, add_constant, add_constants, byte_constants, constant_of,
+    constant_with, constants_of, or_bytes
+use Rattle.mir.specs.Internal.Grammar
+from Rattle.mir.specs.Internal.Nesting use fold_with, nested
+from Rattle.mir.specs.Internal.Parser use Bytes, IsWhole, Raw, ReadsNext, empty_raw, items, parse
+from Rattle.mir.specs.Lemmas.Lists use items_first, items_none, length-items
+from Rattle.mir.specs.Lemmas.Nesting use
+    Gives, Gives-any, Gives-bind, Gives-one_of, Gives-raw, Gives-return, IsWithin, nested_unfolds
+from Rattle.mir.specs.Types.Constant use Constant
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use next_constant, no_constants
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev constant_cons : (Raw → Syntax.Constants) → Constant → Syntax.Constants → Syntax.Constants
+constant_cons counted first rest = next_constant (constant_with (or_bytes counted) first) rest
+
+constant_within :
+    (n : ℕ) → Gives n (IsWithin Grammar.constant no_constants constant_cons n) Grammar.constant
+unfolding Grammar.constant
+constant_within n =
+    Gives-one_of _ _ refl
+      (λ _. Gives-any _ _ λ _. Gives-any _ _ λ _. Gives-return _ λ _ _ _ _. refl)
+      λ _ less.
+        (Gives-any _ _ λ _. Gives-any _ _ λ _.
+            Gives-bind _ _ (Gives-raw less)
+              λ fields short_fields. Gives-return _ λ f g agree _. rw (agree fields short_fields),
+          (Gives-any _ _ λ _. Gives-any _ _ λ _. Gives-return _ λ _ _ _ _. refl,
+          (Gives-any _ _ λ _. Gives-return _ λ _ _ _ _. refl,
+          (Gives-any _ _ λ _. Gives-any _ _ λ _. Gives-return _ λ _ _ _ _. refl,
+          (Gives-any _ _ λ _. Gives-any _ _ λ _.
+            Gives-bind _ _ (Gives-raw less)
+              λ element short. Gives-return _ λ f g agree _. rw (agree element short),
+          tt)))))
+
+abbrev from_constants : List Constant → Syntax.Constants
+from_constants [] = no_constants
+from_constants (first ∷ rest) = next_constant (constant_of first) (from_constants rest)
+
+from_constants_folds : (xs : List Constant)
+    → fold_with Grammar.constant no_constants constant_cons
+        (nested Grammar.constant no_constants constant_cons)
+        xs
+      ≡ from_constants xs
+unfolding constants_of
+from_constants_folds [] = refl
+from_constants_folds (_ ∷ rest) = rw (from_constants_folds rest)
+
+-- ## Reading
+
+pub constants_of_bytes :
+    (packed : Raw) → packed.count ≡ 0 → constants_of packed ≡ byte_constants packed.bytes
+unfolding constants_of
+constants_of_bytes _ none = rw none
+
+pub constants_of_none : (packed : Raw) → packed ≡ empty_raw → constants_of packed ≡ no_constants
+constants_of_none _ empty = rw empty (constants_of_bytes empty_raw refl)
+
+pub constants_of_byte : (old new : Raw) (first : ℕ)
+    → old.count ≡ 0
+    → new.count ≡ 0
+    → old.bytes ≡ first ∷ new.bytes
+    → constants_of old
+      ≡ next_constant (Syntax.scalar_constant (Syntax.int Syntax.u8) first) (constants_of new)
+constants_of_byte old new _ was_none is_none splits =
+    rw (constants_of_bytes old was_none, constants_of_bytes new is_none, splits)
+
+constants_of_counted : (packed : Raw)
+    → 0 < packed.count
+    → constants_of packed ≡ from_constants (items Grammar.constant packed)
+unfolding constants_of
+constants_of_counted packed some =
+    let counts : eqb packed.count 0 ≡ false = grind_qf only some in
+    rw counts (
+      nested_unfolds Grammar.constant no_constants constant_cons constant_within packed
+      ∙ from_constants_folds _)
+
+pub constants_of_next : (old : Raw) (first : Option Constant) (new : Raw)
+    → ReadsNext Grammar.constant old first new
+    → 0 < new.count
+    → TakesConstant old first new
+constants_of_next old None new reads more = absurd grind_qf
+constants_of_next old (Some first) new reads more = rw (constants_of_counted old (omega reads.0),
+    constants_of_counted new more, items_first Grammar.constant old new first reads.0 reads.1)
+
+pub constants_of_only : (old : Raw) (first : Option Constant) (new : Raw)
+    → ReadsNext Grammar.constant old first new
+    → 0 < old.count
+    → new.count ≡ 0
+    → TakesConstant old first empty_raw
+constants_of_only old None new reads some _ = absurd (omega reads.0)
+constants_of_only old (Some first) new reads some none = rw (constants_of_counted old some,
+    constants_of_none empty_raw refl, items_first Grammar.constant old new first reads.0 reads.1,
+    items_none Grammar.constant new none)
+
+pub constants_of_one : (packed : Raw)
+    → packed.count ≡ 1
+    → constants_of packed
+      ≡ next_constant (constant_of (parse Grammar.constant packed.bytes)) no_constants
+constants_of_one packed one =
+    let rest : Raw = record { count = 0; bytes = (Grammar.constant.run packed.bytes).1 } in
+    rw (constants_of_counted packed omega, items_first Grammar.constant packed rest _ one refl,
+      items_none Grammar.constant rest refl)
+
+-- ## Writing
+
+whole_has_no_bytes :
+    (packed : Raw) → IsWhole Grammar.constant packed → packed.count ≡ 0 → packed.bytes ≡ []
+whole_has_no_bytes packed whole none =
+    sym (append-nil packed.bytes)
+    ∙ ap (λ (result : List Constant × Bytes). result.1) (rw none at (whole.ends []))
+
+constants_of_whole : (packed : Raw)
+    → IsWhole Grammar.constant packed
+    → constants_of packed ≡ from_constants (items Grammar.constant packed)
+constants_of_whole packed whole = go packed.count refl
+  where
+    go : (count : ℕ)
+        → packed.count ≡ count
+        → constants_of packed ≡ from_constants (items Grammar.constant packed)
+    go zero none = rw (constants_of_bytes packed none, items_none Grammar.constant packed none,
+        whole_has_no_bytes packed whole none)
+    go (suc _) some = constants_of_counted packed omega
+
+pub single_counts_one :
+    (packed : Raw) → IsWhole Grammar.constant packed → IsSingle packed → packed.count ≡ 1
+single_counts_one packed whole single =
+    rw (← length-items Grammar.constant packed)
+      (go (items Grammar.constant packed) _ (sym (constants_of_whole packed whole) ∙ single))
+  where
+    go : (xs : List Constant) (it : Syntax.Constant)
+        → from_constants xs ≡ next_constant it no_constants
+        → length xs ≡ 1
+    go [ _ ] _ _ = refl
+    go _ _ impossible = absurd cc
+
+from_constants_last : (xs : List Constant) (last : Constant)
+    → from_constants (xs ++ [ last ]) ≡ add_constant (from_constants xs) (constant_of last)
+from_constants_last [] _ = refl
+from_constants_last (_ ∷ rest) last = rw (from_constants_last rest last)
+
+pub constants_of_last : {old new : Raw} (last : Constant)
+    → IsWhole Grammar.constant old
+    → IsWhole Grammar.constant new
+      × (items Grammar.constant new ≡ items Grammar.constant old ++ [ last ])
+    → constants_of new ≡ add_constant (constants_of old) (constant_of last)
+constants_of_last {old} {new} last whole adds =
+    rw (constants_of_whole old whole, constants_of_whole new adds.0, adds.1)
+      (from_constants_last _ last)
+
+from_constants_joined : (xs ys : List Constant)
+    → from_constants (xs ++ ys) ≡ add_constants (from_constants xs) (from_constants ys)
+from_constants_joined [] _ = refl
+from_constants_joined (_ ∷ rest) ys = rw (from_constants_joined rest ys)
+
+pub constants_of_joined : {old later new : Raw}
+    → IsWhole Grammar.constant old
+    → IsWhole Grammar.constant later
+    → IsWhole Grammar.constant new
+      × (items Grammar.constant new ≡ items Grammar.constant old ++ items Grammar.constant later)
+    → constants_of new ≡ add_constants (constants_of old) (constants_of later)
+constants_of_joined {old} {later} {new} first second adds =
+    rw (constants_of_whole old first, constants_of_whole later second,
+        constants_of_whole new adds.0, adds.1)
+      (from_constants_joined _ _)

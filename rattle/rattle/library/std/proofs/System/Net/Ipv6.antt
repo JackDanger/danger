@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `take_ipv6` reads just the texts of addresses.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.std.crate.proofs.System.Net.Digits use
+    after_end, after_other, after_same, after_sound, no_digit, no_hex_digit, no_hex_digit_at_end,
+    no_segment, none_or_some, octet_is_segment, segment_complete, segment_sound
+from Rattle.std.crate.proofs.System.Net.Ipv4 use ipv4_before, ipv4_complete, ipv4_sound
+from Rattle.std.specs.System.Lemmas.Net use may_be_dotted, true_or_false
+from Rattle.std.specs.System.Net use
+    AreSegments, IsIpv6, IsLast, IsSegment, colon, dot, hex_value, ipv4_text, number_after,
+    of_segments
+from Rattle.std.specs.System.NetReading use
+    Segments, after, after_gap, dotted, plain, segments_from, take_hex_digit, take_ipv4, take_ipv6,
+    take_segment, take_segments
+from native.Bool use eqb, leb
+from native.List use length, length-append, length-replicate, lengths, replicate
+from native.Nat use pow-add
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub text_or_none : (found : Option (List ℕ)) → (found ≡ none) ⊎ ((text : List ℕ) × (found ≡ some text))
+text_or_none none = inl refl
+text_or_none (some text) = inr (text, refl)
+
+-- ---- The number that segments spell
+
+pub number-append : (base earlier : ℕ) (front back : List ℕ)
+    → number_after base earlier (front ++ back) ≡ number_after base (number_after base earlier front) back
+number-append _ _ [] _ = refl
+number-append base earlier (n ∷ later) back = number-append base (earlier * base + n) later back
+
+pub number_shifts : (earlier : ℕ) (segments : List ℕ)
+    → number_after (2 ^ 16) earlier segments ≡ earlier * 2 ^ (16 * length segments) + of_segments segments
+number_shifts _ [] = grind
+number_shifts earlier (n ∷ later) =
+    let place = 2 ^ (16 * length later) in
+    let exponent : 16 * length (n ∷ later) ≡ 16 + 16 * length later = grind in
+    let higher : 2 ^ (16 * length (n ∷ later)) ≡ 2 ^ 16 * place = rw (exponent, pow-add) in
+    omega only (number_shifts (earlier * 2 ^ 16 + n) later, number_shifts (0 * 2 ^ 16 + n) later,
+      ap (λ (x : ℕ). earlier * x) higher)
+
+zeros_spell : (count : ℕ) → of_segments (replicate count 0) ≡ 0
+unfolding replicate
+zeros_spell zero = refl
+zeros_spell (suc count) = zeros_spell count
+
+gap_spells : (head tail : List ℕ) (count : ℕ)
+    → of_segments (head ++ replicate count 0 ++ tail)
+      ≡ of_segments head * 2 ^ (16 * (count + length tail)) + of_segments tail
+gap_spells head tail count = cc only (append_assoc head (replicate {A = ℕ} count 0) tail,
+    number-append (2 ^ 16) 0 head (replicate count 0 ++ tail),
+    number_shifts (of_segments head) (replicate count 0 ++ tail), length-append (replicate {A = ℕ} count 0) tail,
+    length-replicate {A = ℕ} count 0, number-append (2 ^ 16) 0 (replicate {A = ℕ} count 0) tail, zeros_spell count)
+
+-- ---- What was read is in the grammar
+
+abbrev WasRead : (room bits : ℕ) (next : List ℕ) → Segments → Type 0
+WasRead room bits next it =
+    (front segments : List ℕ) × (next ≡ front ++ it.rest) × AreSegments it.is_dotted front segments
+    × (it.bits ≡ number_after (2 ^ 16) bits segments) × (it.room + length segments ≡ room) × segments ≢ []
+
+abbrev IsSound : (room bits : ℕ) (next rest : List ℕ) → Segments → Type 0
+IsSound room bits next rest it = (it ≡ plain bits room rest) ⊎ WasRead room bits next it
+
+dotted_sound : (room bits : ℕ) (next rest : List ℕ) → IsSound room bits next rest (dotted room bits next rest)
+dotted_sound room bits next rest = elim (true_or_false (leb 2 room)) [
+      inr is ↦ inl (grind only is)
+    | inl is ↦ elim (none_or_some (take_ipv4 next)) [
+        inl nothing ↦ inl (grind only (is, nothing))
+      | inr last ↦
+          let ip = last.0.0 in
+          let read = ipv4_sound next ip last.0.1 last.1 in
+          rw (is, last.1) (inr (ipv4_text ip, [ ip / 2 ^ 16, ip % 2 ^ 16 ], read.1,
+            inl (inr (ip, refl, refl, (read.0, refl))), omega, grind only is, λ e. cc only e))
+      ]
+    ]
+
+one_segment : (room bits n : ℕ) (next front rest : List ℕ)
+    → next ≡ front ++ rest
+    → IsSegment front n
+    → WasRead (suc room) bits next (plain (bits * 2 ^ 16 + n) room rest)
+one_segment _ _ n _ front _ e is = (front, [ n ], e, inl (inl (n, refl, is)), refl, grind, λ e. cc only e)
+
+segments_from_sound : (room bits : ℕ) (next rest : List ℕ)
+    → IsSound room bits next rest (segments_from room bits next rest)
+segments_from_sound zero _ _ _ = inl refl
+segments_from_sound (suc room) bits next rest = elim (none_or_some (take_segment next)) [
+      inl nothing ↦ rw nothing (inl refl)
+    | inr segment ↦
+        let n = segment.0.0 in
+        let end = segment.0.1 in
+        let first = segment_sound next n end segment.1 in
+        let alone = one_segment room bits n next first.0 end first.1 first.2 in
+        elim (text_or_none (after dot end)) [
+          inr point ↦ rw (segment.1, point.1) (dotted_sound (suc room) bits next rest)
+        | inl no_point ↦ elim (text_or_none (after colon end)) [
+            inl no_colon ↦ rw (segment.1, no_point, no_colon) (inr alone)
+          | inr later ↦ rw (segment.1, no_point, later.1) (
+              elim (segments_from_sound room (bits * 2 ^ 16 + n) later.0 end) [
+                inl same ↦ rw same (inr alone)
+              | inr more ↦ inr (first.0 ++ colon ∷ more.0, n ∷ more.1,
+                  simp append_assoc (cc only (first.1, after_sound colon end later.0 later.1, more.2)),
+                  inr (first.0, more.0, refl, first.2, more.6, more.3), more.4, grind only more.5, λ e. cc only e)
+              ])
+          ]
+        ]
+    ]
+
+segments_sound : (text : List ℕ) (most : ℕ)
+    → let it = take_segments text most in
+      (front segments : List ℕ) × (text ≡ front ++ it.rest) × AreSegments it.is_dotted front segments
+      × (it.bits ≡ of_segments segments) × (it.room + length segments ≡ most)
+unfolding take_segments
+segments_sound text most = elim (segments_from_sound most 0 text text) [
+      inl same ↦ rw same ([], [], refl, refl, refl, grind)
+    | inr read ↦ (read.0, read.1, read.2, read.3, read.4, read.5)
+    ]
+
+gap_sound : (text back : List ℕ) → after_gap text ≡ some back → text ≡ colon ∷ colon ∷ back
+gap_sound _ _ e = grind only (e, after_sound)
+
+pub ipv6_sound : (text : List ℕ) (ip : ℕ) (rest : List ℕ)
+    → take_ipv6 text ≡ some (ip, rest)
+    → (front : List ℕ) × (text ≡ front ++ rest) × IsIpv6 front ip
+unfolding take_ipv6
+ipv6_sound text ip rest e =
+    let head = take_segments text 8 in
+    let first = segments_sound text 8 in
+    elim (true_or_false (eqb head.room 0)) [
+      inl is_full ↦ (first.0, grind only (e, is_full, first.2),
+          inl (first.1, grind only (is_full, first.5), may_be_dotted head.is_dotted first.0 first.1 first.3,
+            grind only (e, is_full, first.4)))
+    | inr has_room ↦ elim (text_or_none (after_gap head.rest)) [
+        inl no_gap ↦ absurd (grind only (e, has_room, no_gap))
+      | inr back ↦
+          let is_plain : head.is_dotted ≡ false = grind only (e, has_room) in
+          let tail = take_segments back.0 (head.room - 1) in
+          let second = segments_sound back.0 (head.room - 1) in
+          let gave : (ip ≡ head.bits * 2 ^ (16 * head.room) + tail.bits) × (rest ≡ tail.rest) =
+            grind only (e, has_room, is_plain, back.1) in
+          let count = 8 - (length first.1 + length second.1) in
+          let room : head.room ≡ count + length second.1 = grind only (has_room, first.5, second.5) in
+          (first.0 ++ colon ∷ colon ∷ second.0,
+            simp append_assoc (cc only (first.2, gap_sound head.rest back.0 back.1, second.2, gave.1)),
+            inr (first.0, second.0, first.1, second.1, refl, rw is_plain at first.3,
+              may_be_dotted tail.is_dotted second.0 second.1 second.3, grind only (has_room, first.5, second.5),
+              cc only (gave.0, first.4, second.4, room, gap_spells first.1 second.1 count)))
+      ]
+    ]
+
+-- ---- What is in the grammar is read
+
+-- Nothing here continues a list of segments.
+abbrev pub Stops : List ℕ → Type 0
+Stops rest =
+    (take_hex_digit rest ≡ none) × (after dot rest ≡ none)
+    × ((later : List ℕ) → after colon rest ≡ some later → take_hex_digit later ≡ none)
+
+abbrev Gives : (flag : Bool) (room bits : ℕ) (segments rest : List ℕ) → Segments → Type 0
+Gives flag room bits segments rest it =
+    (it.bits ≡ number_after (2 ^ 16) bits segments) × (it.room + length segments ≡ room) × (it.rest ≡ rest)
+    × (flag ≡ false → it.is_dotted ≡ false)
+
+stops_at : (room bits : ℕ) (next rest : List ℕ)
+    → take_hex_digit next ≡ none
+    → segments_from room bits next rest ≡ plain bits room rest
+stops_at zero _ _ _ _ = refl
+stops_at (suc _) _ next _ e = rw (no_segment next e)
+
+last_segment : (room bits n : ℕ) (front rest earlier : List ℕ)
+    → IsSegment front n
+    → Stops rest
+    → segments_from (suc room) bits (front ++ rest) earlier ≡ plain (bits * 2 ^ 16 + n) room rest
+last_segment room bits n front rest _ is stops = elim (text_or_none (after colon rest)) [
+      inl no_colon ↦ rw (segment_complete front n rest is stops.0, stops.1, no_colon)
+    | inr later ↦ rw (segment_complete front n rest is stops.0, stops.1, later.1)
+        (stops_at room (bits * 2 ^ 16 + n) later.0 rest (stops.2 later.0 later.1))
+    ]
+
+last_address : (room bits ip : ℕ) (rest earlier : List ℕ)
+    → ip < 2 ^ 32
+    → 0 < room
+    → Stops rest
+    → segments_from (suc room) bits (ipv4_text ip ++ rest) earlier
+      ≡ record { bits = bits * 2 ^ 32 + ip; room = suc room - 2; is_dotted = true; rest = rest }
+last_address room bits ip rest earlier small has_room stops =
+    let first = octet_is_segment (ip / 2 ^ 24) omega in
+    let more = of_natural (ip / 2 ^ 16 % 2 ^ 8) ++ dot
+      ∷ (of_natural (ip / 2 ^ 8 % 2 ^ 8) ++ dot ∷ (of_natural (ip % 2 ^ 8) ++ rest)) in
+    let segment : take_segment (ipv4_text ip ++ rest) ≡ some (first.0, dot ∷ more) =
+      rw (ipv4_before ip rest)
+        (segment_complete (of_natural (ip / 2 ^ 24)) first.0 (dot ∷ more) first.1 (no_hex_digit dot more refl)) in
+    let fits : leb 2 (suc room) ≡ true = grind only has_room in
+    rw (segment, after_same dot more, fits, ipv4_complete ip rest small (no_digit rest stops.0))
+
+segments_from_complete : (flag : Bool) (segments : List ℕ) (room bits : ℕ) (front rest earlier : List ℕ)
+    → AreSegments flag front segments
+    → segments ≢ []
+    → length segments ≤ room
+    → Stops rest
+    → Gives flag room bits segments rest (segments_from room bits (front ++ rest) earlier)
+segments_from_complete _ [] _ _ _ _ _ _ some_segment _ _ = absurd (some_segment refl)
+segments_from_complete _ (_ ∷ _) zero _ _ _ _ _ _ fits _ = absurd (grind only fits)
+segments_from_complete _ (_ ∷ _) (suc room) bits front rest earlier (inl (inl it)) _ _ stops =
+    rw (last_segment room bits it.0 front rest earlier it.2 stops)
+      (grind only it.1, grind only it.1, refl, λ _. refl)
+segments_from_complete _ (_ ∷ _) (suc room) bits front rest earlier (inl (inr it)) _ fits stops =
+    let has_room : 0 < room = grind only (fits, it.2) in
+    rw (it.3.1, last_address room bits it.0 rest earlier it.3.0 has_room stops)
+      (grind only it.2, grind only (has_room, it.2), refl, λ e. cc only (e, it.1))
+segments_from_complete flag (n ∷ later) (suc room) bits front rest earlier (inr it) _ fits stops =
+    let end = colon ∷ (it.1 ++ rest) in
+    let more = segments_from_complete flag later room (bits * 2 ^ 16 + n) it.1 rest end it.5 it.4
+      (grind only fits) stops in
+    let text : front ++ rest ≡ it.0 ++ end = rw it.2 (simp append_assoc) in
+    let step : segments_from (suc room) bits (front ++ rest) earlier
+        ≡ segments_from room (bits * 2 ^ 16 + n) (it.1 ++ rest) end =
+      rw (text, segment_complete it.0 n end it.3 (no_hex_digit colon _ refl), after_other dot colon _ omega,
+        after_same colon (it.1 ++ rest)) in
+    rw step (more.0, grind only more.1, more.2, more.3)
+
+segments_complete : (flag : Bool) (segments : List ℕ) (most : ℕ) (front rest : List ℕ)
+    → AreSegments flag front segments
+    → length segments ≤ most
+    → Stops rest
+    → Gives flag most 0 segments rest (take_segments (front ++ rest) most)
+unfolding take_segments
+segments_complete _ [] most _ rest is _ stops =
+    rw (is, stops_at most 0 rest rest stops.0) (refl, grind, refl, λ _. refl)
+segments_complete flag (n ∷ later) most front rest is fits stops =
+    segments_from_complete flag (n ∷ later) most 0 front rest (front ++ rest) is (λ e. cc only e) fits stops
+
+gap_stops : (back : List ℕ) → Stops (colon ∷ colon ∷ back)
+gap_stops back = (no_hex_digit colon _ refl, after_other dot colon _ omega,
+    λ later e. cc only (e, after_same colon (colon ∷ back), no_hex_digit colon back refl))
+
+pub ipv6_complete : (front : List ℕ) (ip : ℕ) (rest : List ℕ)
+    → IsIpv6 front ip
+    → Stops rest
+    → take_ipv6 (front ++ rest) ≡ some (ip, rest)
+unfolding take_ipv6
+ipv6_complete front _ rest (inl it) stops =
+    let head = segments_complete true it.0 8 front rest it.2 (omega only it.1) stops in
+    grind only (head.0, head.1, head.2, it.1, it.3)
+ipv6_complete front _ rest (inr it) stops =
+    let end = colon ∷ colon ∷ (it.1 ++ rest) in
+    let text : front ++ rest ≡ it.0 ++ end = rw it.4 (simp append_assoc) in
+    let head = segments_complete false it.2 8 it.0 end it.5 (omega only it.7) (gap_stops (it.1 ++ rest)) in
+    let room = (take_segments (it.0 ++ end) 8).room in
+    let tail = segments_complete true it.3 (room - 1) it.1 rest it.6 (omega only (it.7, head.1)) stops in
+    let count = 8 - (length it.2 + length it.3) in
+    let room_is : room ≡ count + length it.3 = omega only (it.7, head.1) in
+    let has_room : eqb room 0 ≡ false = grind only (it.7, head.1) in
+    let gap : after_gap end ≡ some (it.1 ++ rest) = rw (after_same colon _, after_same colon _) in
+    rw (text, has_room, head.3 refl, head.2, gap)
+      (cc only (head.0, tail.0, tail.2, it.8, room_is, gap_spells it.2 it.3 count))
+
+pub end_stops : Stops []
+end_stops = (no_hex_digit_at_end, after_end dot, λ _ e. cc only (e, after_end colon))
+
+pub other_stops : (byte : ℕ) (rest : List ℕ) → hex_value byte ≡ none → byte ≢ dot → byte ≢ colon → Stops (byte ∷ rest)
+other_stops byte rest no_value no_dot no_colon = (no_hex_digit byte rest no_value, after_other dot byte rest no_dot,
+    λ _ e. cc only (e, after_other colon byte rest no_colon))
+
+pub ipv4_is_no_ipv6 : (ip : ℕ) → ip < 2 ^ 32 → take_ipv6 (ipv4_text ip ++ []) ≡ none
+unfolding take_ipv6 take_segments
+ipv4_is_no_ipv6 ip small = rw (last_address 7 0 ip [] (ipv4_text ip ++ []) small omega end_stops)

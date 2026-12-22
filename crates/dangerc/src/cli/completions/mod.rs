@@ -1,0 +1,158 @@
+//! Generate static completions. Tab never runs Cargo, reads project sources,
+//! or contacts a build host. Keep the option and value lists shared by shells.
+use std::ffi::OsString;
+use std::fmt::Write;
+
+const COMMANDS: &[&str] = &[
+    "build",
+    "run",
+    "test",
+    "check",
+    "demo",
+    "emit",
+    "doctor",
+    "toolchain",
+    "example",
+    "help",
+    "version",
+    "completions",
+    "new",
+    "init",
+    "cargo",
+];
+
+pub(super) fn commands() -> impl Iterator<Item = &'static str> {
+    COMMANDS
+        .iter()
+        .chain(super::projects::CARGO_COMMANDS)
+        .copied()
+}
+
+// Offer full names at the prompt. Once an alias has been entered it
+// takes exactly the flags of its long form, even after +toolchain.
+fn spellings() -> impl Iterator<Item = &'static str> {
+    commands().chain(super::projects::ALIASES.iter().map(|(short, _)| *short))
+}
+
+fn names() -> String {
+    commands().collect::<Vec<_>>().join(" ")
+}
+
+const SHELLS: &str = "bash zsh fish powershell";
+const EXAMPLES: &str = "counter alternating_bit epoch_reclamation gzippy_ring mpmc_queue paxos peterson termination unwind_linear unwind_worker";
+const CARGO: &str = "--cargo --go --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
+const BUILD: &str = "--backend --target --target-cpu --edition --output --variant --verdict --trust-deps --unproved";
+const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --json --lib --edition --workspace --all-targets";
+const VALUES: &[(&str, &str)] = &[
+    ("--backend", "rustc go rattle rattle-o3 llvm"),
+    ("--explorer", "local mir"),
+    ("--edition", "2015 2018 2021 2024"),
+];
+
+fn flags(cmd: &str) -> String {
+    let opts = match super::projects::alias(cmd) {
+        "build" => format!(
+            "{CARGO} {BUILD} --rattle-deps --lib --workspace --all-targets --jobs --profile"
+        ),
+        "run" => format!("{CARGO} {BUILD} --rattle-deps --on-host"),
+        "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec"),
+        "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
+        "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
+        "demo" => "--source --trace".into(),
+        "emit" => "--go --model --variant --output".into(),
+        "doctor" => "--backend --probe --json".into(),
+        "toolchain" => "--version --url --archive --sha256 --target --prefix --force".into(),
+        "example" => "--path --output".into(),
+        _ => return "--help".into(),
+    };
+    format!("--help {opts}")
+}
+
+fn positional(cmd: &str) -> String {
+    match cmd {
+        "help" => format!("{} backends", names()),
+        "cargo" => {
+            "build check test run fmt clippy doc bench clean tree new init add remove metadata"
+                .into()
+        }
+        "example" => EXAMPLES.into(),
+        "toolchain" => "install status path".into(),
+        "completions" => SHELLS.into(),
+        _ => String::new(),
+    }
+}
+
+fn render(template: &str, powershell: bool) -> String {
+    let mut options = String::new();
+    let mut values = String::new();
+    let mut args = String::new();
+    let item = |key: &str, words: &str| {
+        if powershell {
+            format!("      '{key}' {{ '{words}' }}\n")
+        } else {
+            format!("      {key}) choices='{words}' ;;\n")
+        }
+    };
+    for command in spellings() {
+        options.push_str(&item(command, &flags(command)));
+        let words = positional(command);
+        if !words.is_empty() {
+            args.push_str(&item(command, &words));
+        }
+    }
+    for (flag, words) in VALUES {
+        values.push_str(&item(flag, words));
+    }
+    template
+        .replace("@COMMANDS@", &names())
+        .replace("@FLAGS@", options.trim_end())
+        .replace("@ARGS@", args.trim_end())
+        .replace("@VALUES@", values.trim_end())
+}
+
+fn fish() -> String {
+    let mut out = String::from(include_str!("danger.fish"));
+    writeln!(
+        out,
+        "complete -c danger -n __danger_command -f -a '{}'",
+        names()
+    )
+    .unwrap();
+    for cmd in spellings() {
+        let condition = format!("__danger_command {cmd}");
+        let args = positional(cmd);
+        if !args.is_empty() {
+            writeln!(out, "complete -c danger -n '{condition}' -f -a '{args}'").unwrap();
+        }
+        for flag in flags(cmd).split_whitespace() {
+            write!(out, "complete -c danger -n '{condition}' -l {}", &flag[2..]).unwrap();
+            if let Some((_, words)) = VALUES.iter().find(|(f, _)| *f == flag) {
+                write!(out, " -x -a '{words}'").unwrap();
+            } else if matches!(flag, "--output" | "--manifest-path" | "--target-dir") {
+                out.push_str(" -r -F");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), String> {
+    let shell = match args {
+        [arg] => arg.to_str(),
+        _ => None,
+    };
+    let script = match shell {
+        Some("bash") => render(include_str!("danger.bash"), false),
+        Some("zsh") => render(include_str!("_danger"), false),
+        Some("fish") => fish(),
+        Some("powershell" | "pwsh") => render(include_str!("danger.ps1"), true),
+        _ => {
+            return Err(format!(
+                "choose a shell with `danger completions <SHELL>`. Supported shells: {SHELLS}."
+            ))
+        }
+    };
+    print!("{script}");
+    Ok(())
+}

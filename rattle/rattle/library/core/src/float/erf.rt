@@ -1,0 +1,274 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Error function (`erf`) and complementary error function (`erfc`) for `f32`, `f64`, and `Simd`.
+//!
+//! Scalar `f64` uses W. J. Cody's (1969) rational Chebyshev approximation (< 2.5e-16 relative error).
+//! Scalar `f32` widens to `f64` and narrows back (< 1 ULP).
+//! `Simd<f32, N>` uses a branchless pure-SIMD two-region minimax polynomial (< 2e-7 max error).
+
+use crate::intrinsics::{self, choose_bits, rounding_cast};
+use crate::num::MaybeNan;
+use crate::simd::casts::{bits_to_floats, floats_to_bits};
+use crate::simd::cmp::SimdPartialOrd;
+use crate::simd::num::{SimdFloat, StdFloat};
+use crate::simd::{LaneCount, Select, Simd, SupportedLaneCount};
+
+type Real = MaybeNan<f64>;
+
+#[inline]
+fn exp_real(x: Real) -> Real {
+    MaybeNan::new(choose_bits::<Real, f64>(x).exp())
+}
+
+/// Cody (1969) rational Chebyshev approximation for `erf` (`want_erfc == false`)
+/// and `erfc` (`want_erfc == true`).
+fn cody_f64(x: f64, want_erfc: bool) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let y_f = x.abs();
+    let y = MaybeNan::new(y_f);
+    let xr = MaybeNan::new(x);
+
+    if y_f <= 0.46875 {
+        let ysq = if y_f > 1.1102230246251565e-16 { y * y } else { MaybeNan::new(0.0) };
+        let mut xnum = MaybeNan::new(1.85777706184603153e-1) * ysq;
+        let mut xden = ysq;
+
+        xnum = (xnum + MaybeNan::new(3.16112374387056560e00)) * ysq;
+        xden = (xden + MaybeNan::new(2.36012909523441209e01)) * ysq;
+
+        xnum = (xnum + MaybeNan::new(1.13864154151050156e02)) * ysq;
+        xden = (xden + MaybeNan::new(2.44024637934444173e02)) * ysq;
+
+        xnum = (xnum + MaybeNan::new(3.77485237685302021e02)) * ysq;
+        xden = (xden + MaybeNan::new(1.28261652607737228e03)) * ysq;
+
+        let res = xr * (xnum + MaybeNan::new(3.20937758913846947e03))
+            / (xden + MaybeNan::new(2.84423683343917062e03));
+        return choose_bits(if want_erfc { MaybeNan::new(1.0) - res } else { res });
+    }
+
+    if y_f <= 4.0 {
+        let mut xnum = MaybeNan::new(2.15311535474403846e-8) * y;
+        let mut xden = y;
+
+        xnum = (xnum + MaybeNan::new(5.64188496988670089e-1)) * y;
+        xden = (xden + MaybeNan::new(1.57449261107098347e01)) * y;
+
+        xnum = (xnum + MaybeNan::new(8.88314979438837594e00)) * y;
+        xden = (xden + MaybeNan::new(1.17693950891312499e02)) * y;
+
+        xnum = (xnum + MaybeNan::new(6.61191906371416295e01)) * y;
+        xden = (xden + MaybeNan::new(5.37181101862009858e02)) * y;
+
+        xnum = (xnum + MaybeNan::new(2.98635138197400131e02)) * y;
+        xden = (xden + MaybeNan::new(1.62138957456669019e03)) * y;
+
+        xnum = (xnum + MaybeNan::new(8.81952221241769090e02)) * y;
+        xden = (xden + MaybeNan::new(3.29079923573345963e03)) * y;
+
+        xnum = (xnum + MaybeNan::new(1.71204761263407058e03)) * y;
+        xden = (xden + MaybeNan::new(4.36261909014324716e03)) * y;
+
+        xnum = (xnum + MaybeNan::new(2.05107837782607147e03)) * y;
+        xden = (xden + MaybeNan::new(3.43936767414372164e03)) * y;
+
+        let frac = (xnum + MaybeNan::new(1.23033935479799725e03))
+            / (xden + MaybeNan::new(1.23033935480374942e03));
+
+        let ysq = (y * MaybeNan::new(16.0)).trunc() / MaybeNan::new(16.0);
+        let dl = (y - ysq) * (y + ysq);
+        let res = exp_real(-(ysq * ysq)) * exp_real(-dl) * frac;
+
+        if want_erfc {
+            return choose_bits(if x < 0.0 { MaybeNan::new(2.0) - res } else { res });
+        }
+        let r = (MaybeNan::new(0.5) - res) + MaybeNan::new(0.5);
+        return choose_bits(if x < 0.0 { -r } else { r });
+    }
+
+    if x.is_infinite() {
+        if want_erfc {
+            return if x < 0.0 { 2.0 } else { 0.0 };
+        }
+        return if x < 0.0 { -1.0 } else { 1.0 };
+    }
+
+    let res = if y_f >= 27.3 {
+        MaybeNan::new(0.0)
+    } else {
+        let ysq = MaybeNan::new(1.0) / (y * y);
+        let mut xnum = MaybeNan::new(1.63153871373020978e-2) * ysq;
+        let mut xden = ysq;
+
+        xnum = (xnum + MaybeNan::new(3.05326634961232344e-1)) * ysq;
+        xden = (xden + MaybeNan::new(2.56852019228982242e00)) * ysq;
+
+        xnum = (xnum + MaybeNan::new(3.60344899949804439e-1)) * ysq;
+        xden = (xden + MaybeNan::new(1.87295284992346047e00)) * ysq;
+
+        xnum = (xnum + MaybeNan::new(1.25781726111229246e-1)) * ysq;
+        xden = (xden + MaybeNan::new(5.27905102951428412e-1)) * ysq;
+
+        xnum = (xnum + MaybeNan::new(1.60837851487422766e-2)) * ysq;
+        xden = (xden + MaybeNan::new(6.05183413124413191e-2)) * ysq;
+
+        let poly = ysq * (xnum + MaybeNan::new(6.58749161529837803e-4))
+            / (xden + MaybeNan::new(2.33520497626869185e-3));
+        let lead = (MaybeNan::new(0.564189583547756286948) - poly) / y;
+
+        let yhi = (y * MaybeNan::new(16.0)).trunc() / MaybeNan::new(16.0);
+        let dl = (y - yhi) * (y + yhi);
+        exp_real(-(yhi * yhi)) * exp_real(-dl) * lead
+    };
+
+    if want_erfc {
+        return choose_bits(if x < 0.0 { MaybeNan::new(2.0) - res } else { res });
+    }
+    let r = (MaybeNan::new(0.5) - res) + MaybeNan::new(0.5);
+    choose_bits(if x < 0.0 { -r } else { r })
+}
+
+#[inline]
+pub fn erf_f64(x: f64) -> f64 {
+    cody_f64(x, false)
+}
+
+#[inline]
+pub fn erfc_f64(x: f64) -> f64 {
+    cody_f64(x, true)
+}
+
+#[inline]
+pub fn erf_f32(x: f32) -> f32 {
+    let wide: f64 = choose_bits(rounding_cast::<f32, MaybeNan<f64>>(x));
+    choose_bits(rounding_cast::<f64, MaybeNan<f32>>(cody_f64(wide, false)))
+}
+
+#[inline]
+pub fn erfc_f32(x: f32) -> f32 {
+    let wide: f64 = choose_bits(rounding_cast::<f32, MaybeNan<f64>>(x));
+    choose_bits(rounding_cast::<f64, MaybeNan<f32>>(cody_f64(wide, true)))
+}
+
+impl f64 {
+    /// The Gauss error function: `(2 / sqrt(pi)) * integral_0^x exp(-t^2) dt`.
+    #[inline]
+    pub fn erf(self) -> f64 {
+        cody_f64(self, false)
+    }
+
+    /// The complementary error function: `1 - erf(x)`, accurate for large positive `x`.
+    #[inline]
+    pub fn erfc(self) -> f64 {
+        cody_f64(self, true)
+    }
+}
+
+impl f32 {
+    /// The Gauss error function: `(2 / sqrt(pi)) * integral_0^x exp(-t^2) dt`.
+    #[inline]
+    pub fn erf(self) -> f32 {
+        erf_f32(self)
+    }
+
+    /// The complementary error function: `1 - erf(x)`, accurate for large positive `x`.
+    #[inline]
+    pub fn erfc(self) -> f32 {
+        erfc_f32(self)
+    }
+}
+
+// ---- Pure-SIMD branchless erf / erfc for Simd<f32, N>
+
+#[inline(always)]
+fn simd_erf_erfc_f32_parts<const N: usize>(x: Simd<f32, N>) -> (Simd<f32, N>, Simd<f32, N>)
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let ax = x.abs();
+    let x2 = ax * ax;
+
+    // Region A (|x| < 1.0): minimax polynomial for erf(x) / x in x^2 (< 1e-7 max error).
+    let mut q = Simd::splat(7.88239922e-05_f32);
+    q = q.mul_add(x2, Simd::splat(-8.01882532e-04_f32));
+    q = q.mul_add(x2, Simd::splat(5.18930843e-03_f32));
+    q = q.mul_add(x2, Simd::splat(-2.68543269e-02_f32));
+    q = q.mul_add(x2, Simd::splat(1.12835974e-01_f32));
+    q = q.mul_add(x2, Simd::splat(-3.76126260e-01_f32));
+    q = q.mul_add(x2, Simd::splat(1.12837911e+00_f32));
+    let erf_small = ax * q;
+
+    // Region B (|x| >= 1.0): erfc(|x|) = exp(-x^2) * t * P(t), t = 1 / (1 + 0.5 * |x|).
+    let one = Simd::splat(1.0_f32);
+    let t = one / ax.mul_add(Simd::splat(0.5_f32), one);
+    let mut r = Simd::splat(9.17138010e-02_f32);
+    r = r.mul_add(t, Simd::splat(-2.23104730e-01_f32));
+    r = r.mul_add(t, Simd::splat(8.12854916e-02_f32));
+    r = r.mul_add(t, Simd::splat(5.99303730e-02_f32));
+    r = r.mul_add(t, Simd::splat(1.79902419e-01_f32));
+    r = r.mul_add(t, Simd::splat(2.46564925e-01_f32));
+    r = r.mul_add(t, Simd::splat(2.82102466e-01_f32));
+    r = r.mul_add(t, Simd::splat(2.82094747e-01_f32));
+
+    // Clamp x^2 at 104.0 while preserving NaN (NaN > cap is false, so x2 stays NaN).
+    let cap = Simd::splat(104.0_f32);
+    let neg_x2 = -x2.simd_gt(cap).select(cap, x2);
+    let exp_neg_x2 = neg_x2.exp_faithful();
+    let erfc_tail = (r * t) * exp_neg_x2;
+
+    let is_small = ax.simd_lt(one);
+    let erf_pos = is_small.select(erf_small, one - erfc_tail);
+    let erfc_pos = is_small.select(one - erf_small, erfc_tail);
+    (erf_pos, erfc_pos)
+}
+
+#[inline]
+pub(crate) fn simd_erf_f32<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let (erf_pos, _) = simd_erf_erfc_f32_parts(x);
+    let sign = intrinsics::simd_and(floats_to_bits(x), intrinsics::simd_splat(0x8000_0000_u32));
+    bits_to_floats(intrinsics::simd_or(floats_to_bits(erf_pos), sign))
+}
+
+#[inline]
+pub(crate) fn simd_erfc_f32<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let (_, erfc_pos) = simd_erf_erfc_f32_parts(x);
+    let is_neg = x.simd_lt(Simd::splat(0.0_f32));
+    is_neg.select(Simd::splat(2.0_f32) - erfc_pos, erfc_pos)
+}
+
+#[inline]
+pub(crate) fn simd_erf_f64<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let from = x.to_array();
+    let (mut to, mut i) = ([0.0_f64; N], 0);
+    while i < N {
+        to[i] = cody_f64(from[i], false);
+        i += 1;
+    }
+    Simd::from_array(to)
+}
+
+#[inline]
+pub(crate) fn simd_erfc_f64<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let from = x.to_array();
+    let (mut to, mut i) = ([0.0_f64; N], 0);
+    while i < N {
+        to[i] = cody_f64(from[i], true);
+        i += 1;
+    }
+    Simd::from_array(to)
+}

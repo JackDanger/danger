@@ -1,0 +1,596 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `decode`'s steps ensure.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Meaning use function_ref_of, operand_of, project
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Building use
+    Advances, IsDated, IsSound, IsWhole, Sees, callee_at, state_of
+from Rattle.specializer.specs.Internal.Leaves use IsLeaf
+from Rattle.specializer.specs.Internal.Stock use IfFolds, IsStock
+from Rattle.specializer.specs.Internal.Tables use flags_of, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    AreIn, Evaluates, Graph, Mean, Reads, Scope, closed, is_type, meant, scope_at, valued
+from Rattle.specializer.specs.Internal.Terms.Reading use is_unknown
+from Rattle.specializer.specs.Internal.Terms.Shapes use IsElement, IsField
+from Rattle.specializer.specs.Internal.Terms.Steps use HasKind, HasValue, IsBefore, IsOwnType
+from Rattle.specializer.specs.Internal.Terms.Table use
+    HasBound, IsGiven, IsTable, KeepsSort, graph_of
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    builder-Variable as Variable, code-Instruction as Instruction, code-Op as Op,
+    table-Span as Span, terms-Kind as Kind
+from Rattle.specializer_passes.specs.Compacts use is_removable
+from Rattle.specializer_passes.specs.Nested use IsNesting
+use Rattle.specializer_rules.specs.Building
+from Rattle.specializer_rules.specs.Building use
+    IsLaid, IsOpenAt, RowsLast, Scene, State, StoreBegins, World, has_list, is_lasting, no_index
+from Rattle.specializer_rules.specs.Decoded use
+    Addresses, AreFor, AreKeys, AreRead, CopiesLeaf, Extends, Finds, Given, GivesValue, IsAt,
+    IsFound, IsStep, NamesReached, Point, ReadsPlace, Runs, arm_count
+from Rattle.specializer_rules.specs.Decoding use
+    Assigned, Assigns, HasAll, IsSource, IsTypeTerm, is_assigned, place_reads, root_of
+from Rattle.specializer_rules.specs.Existing use AllExist, StillExist
+from Rattle.specializer_rules.specs.Finished use IsScalar, operands_in
+from Rattle.specializer_rules.specs.Following use Side
+from Rattle.specializer_rules.specs.Moves use Names, Stays
+from Rattle.specializer_rules.specs.Open use row
+from Rattle.specializer_rules.specs.Scoping use IfRow, IsBase, IsFoldedRow, IsFree, IsScoping
+from Rattle.specializer_rules.specs.Using use IsFair, IsOver, Uses
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Denotation use Flow
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Options use all, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, Declarations, lookup
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleMirOptimizer.Sleeping use body_keeps_to
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use slice
+from RattleSpecializer.Leaves use rvalue_parts, target_of
+from RattleSpecializer.Meaning use AreAmong, Each
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as Maybe, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub marked : List Bool → Assigned
+marked marks index = get_or marks index false
+
+abbrev pub is_callee : Kind → Bool
+is_callee Kind.Function = true
+is_callee Kind.Method = true
+is_callee _ = false
+
+abbrev pub IsFunction : Graph → (term : ℕ) → Type 0
+IsFunction graph term = HasKind graph term (λ kind. kind ≡ Kind.Function) × HasBound graph term
+
+-- ## What holds in any case
+
+-- It is 0, or comes just after a row that lasts.
+abbrev pub IsAfterRow : Builder → (position : ℕ) → Type 0
+IsAfterRow b position =
+    (position ≡ 0)
+    ⊎ ((last : ℕ) × (position ≡ last + 1)
+        × (last < length b.out)
+        × (is_lasting (row (state_of b).out last).op ≡ true))
+
+pub record Notes (old new : Decoder) : Type 0 where
+  pub same : (new.is_closed ≡ old.is_closed) × (new.targets ≡ old.targets)
+  pub is_supported : new.is_supported ≡ true → old.is_supported ≡ true
+  pub sleeps : new.sleeps ≡ false → old.sleeps ≡ false
+  pub asks : new.asks ≡ false → old.asks ≡ false
+  pub mentioned : IsBefore old.mentioned new.mentioned
+  pub sites : IsBefore old.sites new.sites
+  pub types : AreAmong (marked old.is_type) (marked new.is_type)
+  pub late : AreAmong (marked old.is_read_late) (marked new.is_read_late)
+
+mod _ (b : Builder) (d : Decoder) where
+  -- With parameters it is a scalar type or a listed term.
+  abbrev pub IsFit : (term : ℕ) → Type 0
+  IsFit term =
+      d.is_supported ≡ true
+      → IsScalar term
+        ⊎ ((d.is_closed ≡ false) × ((term ≡ Theory.reached) ⊎ IsIn term b.terms.own))
+        ⊎ (d.is_closed ≡ true)
+
+  -- With no parameters it has a value, if the function's own terms do.
+  abbrev pub IsValued : (term : ℕ) → Type 0
+  IsValued term =
+      d.is_closed ≡ true
+      → d.is_supported ≡ true
+      → ((own : ℕ) → IsIn own b.terms.own → HasValue b.terms own)
+      → HasValue b.terms term
+
+  pub record IsPartType (term : ℕ) : Type 0 where
+    pub fits : IsFit term
+    pub unnamed : d.is_closed ≡ false → term ≡ Theory.reached
+    pub valued : IsValued term
+
+  abbrev pub IsThere : (value : ℕ) → Type 0
+  IsThere value = IsOver (state_of b) ⊎ IsFair IsFit (tables_of b.store) value
+
+  abbrev pub IsFairValue : (value : ℕ) → Type 0
+  IsFairValue value = IsThere value × IfRow (IsFree (state_of b).out) value
+
+  abbrev pub IsFairBase : (value : ℕ) → Type 0
+  IsFairBase value = IsThere value × IfRow (IsBase (state_of b).out) value
+
+  -- Only an address that folds points to an unnamed type, unless a term has that number.
+  abbrev pub IsNamedBase : (value term : ℕ) → Type 0
+  IsNamedBase value term =
+      d.is_supported ≡ true
+      → term ≡ Theory.reached
+      → IsIn term b.terms.own ⊎ IsFoldedRow (state_of b).out value
+
+  abbrev pub AreFair : List ℕ → Type 0
+  AreFair values = (value : ℕ) → IsIn value values → IsFairValue value
+
+  pub record IsKnownRow (it : Theory.Instruction) : Type 0 where
+    pub call : it.op ≡ Theory.call → IsIn it.c d.mentioned
+    pub other :
+        it.op ≡ Theory.other
+        → (leaf : Theory.Other) × (get_elem? (tables_of b.store).others it.c ≡ some leaf)
+          × (d.sleeps ≡ false → body_keeps_to false (Mir.seq leaf.statement Mir.skip) ≡ true)
+          × (d.asks ≡ false → body_keeps_to true (Mir.seq leaf.statement Mir.skip) ≡ true)
+    pub address :
+        (Theory.is_address it.op ≡ true) × (it.folds ≡ true)
+        → d.is_closed ≡ false
+        → (it.ty ≡ Theory.reached) × IsNamedBase it.a it.c
+    pub valued : IfFolds IsValued it
+
+  abbrev pub IsRemovable : Instruction → Type 0
+  IsRemovable it =
+      it.op ≡ Op.Other
+      → it.flags ≡ 12
+      → (leaf : Theory.Other) → get_elem? (tables_of b.store).others it.c ≡ some leaf
+      → is_removable leaf.statement ≡ true
+
+  pub record IsOrderly (declarations : Declarations) (first_site : ℕ) : Type 0 where
+    pub sound : IsSound declarations b
+    pub dated : IsDated b
+    pub floor : IsAfterRow b b.floor
+    pub first_list : b.first_list ≤ length b.store.lists
+    pub are_open :
+        (target : ℕ) → IsIn target d.targets → IsOpenAt (state_of b).out target × (target < 2 ^ 32)
+    pub inside : AreIn (graph_of b.terms) b.terms.own × AreIn (graph_of b.terms) d.mentioned
+    pub counted : length d.is_type ≡ length b.terms.own
+    pub uses : IsOver (state_of b) ⊎ Uses IsFit (state_of b)
+    pub scoping : IsScoping (state_of b)
+    pub rows : (it : Theory.Instruction) → IsIn it (state_of b).out → IsKnownRow it
+    pub removable : (it : Instruction) → IsIn it b.out → IsRemovable it
+    pub callees :
+        d.is_closed ≡ true → (term : ℕ) → IsIn term d.mentioned → IsFunction (graph_of b.terms) term
+    pub sites : (index position loops : ℕ)
+        → first_site ≤ index
+        → get_elem? d.sites index ≡ some (position, loops)
+        → (term : ℕ) × (get_elem? d.mentioned position ≡ some term)
+          × (d.is_supported ≡ true → HasKind (graph_of b.terms) term λ kind. is_callee kind ≡ true)
+    pub started : first_site ≤ length d.sites
+    pub covered : (position term : ℕ)
+        → get_elem? d.mentioned position ≡ some term
+        → ((index : ℕ) × (loops : ℕ) × (first_site ≤ index)
+            × (get_elem? d.sites index ≡ some (position, loops)))
+          ⊎ ((d.is_closed ≡ false) × IsIn term b.terms.own)
+
+  -- What the terms mean to the old side, and what later tests find.
+  pub record Serves (declarations : Declarations) (scope : Scope) (world : World) (source : Side)
+      (watched : Assigned) : Type 0 where
+    pub is_source : IsSource world source
+    pub arguments : List Concrete
+    pub means :
+        Mean
+          (scope_at declarations declarations.limits.max_type_depth arguments)
+          (graph_of b.terms)
+          b.terms.own
+          (map valued source.context.environment)
+    pub in_scope :
+        cond d.is_closed
+          ((scope ≡ closed) × (arguments ≡ []))
+          (scope ≡ scope_at declarations declarations.limits.max_type_depth arguments)
+    pub is_open : world.frame.reading.is_open ≡ not d.is_closed
+    pub own : (index term : ℕ)
+        → get_elem? b.terms.own index ≡ some term
+        → (value : Concrete) × (world.frame.reading.value term ≡ some value)
+          × (lookup source.context.environment index ≡ some value)
+    pub types : (index term : ℕ)
+        → get_elem? b.terms.own index ≡ some term
+        → marked d.is_type index ≡ true
+        → IsLaid world.frame term
+    pub callees :
+        (term : ℕ) → IsIn term d.mentioned → is_some (meant scope (graph_of b.terms) term) ≡ true
+    pub calls : (term : ℕ) (callee : Callee)
+        → callee_at scope (graph_of b.terms) term ≡ some callee
+        → world.frame.reading.callee term ≡ some callee
+    pub watches : AreAmong (marked d.is_read_late) watched
+    pub is_supported : d.is_supported ≡ true
+
+-- No new row has a list.
+abbrev pub ListsNothing : (old new : Builder) → Type 0
+ListsNothing old new =
+    (it : Theory.Instruction)
+    → IsIn it (state_of new).out
+    → has_list it.op ≡ true
+    → IsIn it (state_of old).out
+
+abbrev pub Stay : (V : Theory.Listing → ℕ → Type 0) (old new : Builder) → Type 0
+Stay V old new = (position : ℕ) → V (state_of old).out position → V (state_of new).out position
+
+abbrev pub GoesStraight : (old new : Builder) → Type 0
+GoesStraight old new = ListsNothing old new × Stay IsBase old new
+
+abbrev pub Claim : Type 2
+Claim = Scene → Side → (watched : Assigned) (old new : State) → Type 1
+
+pub record Advanced (declarations : Declarations) (first_site : ℕ) (old new : Builder)
+    (earlier later : Decoder) : Type 0 where
+  pub orderly : IsOrderly new later declarations first_site
+  pub advances : Advances old new 0
+  pub notes : Notes earlier later
+  pub trail : length old.trail ≤ length new.trail
+  pub count : length new.variables ≡ length old.variables
+  pub frees : Stay IsFree old new
+
+pub record Step (Q R : Type 0) (old new : Builder) (earlier later : Decoder) (P : Claim)
+    : Type 1 where
+  pub at : (declarations : Declarations) (first_site : ℕ)
+      → IsOrderly old earlier declarations first_site
+      → Q
+      → Advanced declarations first_site old new earlier later
+        × R
+        × ((scope : Scope) (scene : Scene) (source : Side) (watched : Assigned)
+            → Sees declarations scope scene new
+            → Serves new later declarations scope scene.world source watched
+            → P scene source watched (state_of old) (state_of new))
+
+-- An address and its type, as far as a place has been read.
+pub record IsPointed (b : Builder) (d : Decoder) (folds : Bool) (it : ℕ × ℕ) : Type 0 where
+  pub fair : IsFairBase b d it.0
+  pub fits : IsFit b d it.1
+  pub valued : IsValued b d it.1
+  pub value : folds ≡ false → IsFairValue b d it.0
+  pub named : folds ≡ true → IsNamedBase b d it.0 it.1
+
+abbrev pub IsRead : (old new : Builder) → Decoder → (value : ℕ) → Type 0
+IsRead old new d value = GoesStraight old new × IsFairValue new d value
+
+abbrev pub IsListRead : (old new : Builder) → Decoder → (start count : ℕ) → Type 0
+IsListRead old new d start count =
+    ListsNothing old new × AreFair new d (slice new.store.lists start count)
+
+-- ## Terms and rows
+
+-- A function that names a term that it doesn't have isn't supported.
+abbrev pub NamesOwn : (own : List ℕ) (old new : Decoder) → Ty → (term : ℕ) → Type 0
+NamesOwn own old new ty term =
+    new.is_supported ≡ true → (old.is_supported ≡ true) × IsOwnType own ty term
+
+abbrev pub OnlyMarks : (old new : Decoder) → Type 0
+OnlyMarks old new = new ≡ record old { is_type = new.is_type; is_supported = new.is_supported }
+
+abbrev pub MarksMore : (old new : Decoder) → Type 0
+MarksMore old new =
+    AreAmong (marked old.is_type) (marked new.is_type) × (length new.is_type ≡ length old.is_type)
+
+abbrev pub NotesType : (old new : Decoder) → Mir.Ty → Type 0
+NotesType old new ty =
+    MarksMore old new
+    × (new.is_supported ≡ true
+        → (index : ℕ) → ty ≡ Mir.generic index
+        → marked new.is_type index ≡ true)
+
+abbrev pub HasTypeAt : State → (target term : ℕ) → Type 0
+HasTypeAt state target term =
+    (entry : Building.Variable) × (get_elem? state.variables target ≡ some entry)
+    × (entry.ty ≡ term)
+
+abbrev pub IsVariableType : Builder → (ty : ℕ) → Type 0
+IsVariableType b ty = (target : ℕ) × HasTypeAt (state_of b) target ty
+
+abbrev pub GivesIfAny : Mir.Rvalue → (ty : ℕ) → Maybe ℕ → Claim
+GivesIfAny e ty result scene source _ old new =
+    (value target : ℕ)
+    → result ≡ Some value
+    → HasTypeAt old target ty
+    → GivesValue scene source old new (Mir.assign target e) value
+
+abbrev pub has_row : Mir.Rvalue → Bool
+has_row (Mir.intrinsic Mir.addr _) = true
+has_row (Mir.intrinsic Mir.with_addr _) = true
+has_row e = not (is_some (rvalue_parts e))
+
+abbrev pub StartsWith : Mir.Body → Mir.Statement → Type 0
+StartsWith body s = (rest : Mir.Body) × (body ≡ Mir.seq s rest)
+
+abbrev pub call_of : (target : ℕ) → FunctionRef → List Operand → Mir.Statement
+call_of target callee arguments =
+    Mir.call target (function_ref_of callee) (map operand_of arguments)
+
+abbrev pub IsReached : Declarations → (old new : Terms) → Instruction → (term : ℕ) → Type 0
+IsReached declarations old new step term = elim step.op [
+  | Op.Field ↦ IsField declarations old new step.c (step.b / 2 ^ 16) (step.b % 2 ^ 16) term
+  | Op.Element ↦ IsElement declarations new step.c term
+  | _ ↦ term ≡ step.c
+]
+
+abbrev pub IsLastList : (old new : Builder) → Span → Type 0
+IsLastList old new span =
+    (span.start ≡ length old.store.lists) × (span.start + span.len ≡ length new.store.lists)
+
+pub record AddsKeys (old new : Store) (keys : List ℕ) : Type 0 where
+  pub span : Span
+  pub is_last : (span.start ≡ length old.keys) × (span.len ≡ length keys)
+  pub is : new ≡ record old { keys = old.keys ++ keys; arms = old.arms ++ [ span ] }
+
+-- The last of these arms takes any other key.
+abbrev pub covering : Arm → List Arm → Mir.Arms
+covering last [] = Mir.otherwise (body_of last.body)
+covering first (next ∷ rest) = Mir.arm first.keys (body_of first.body) (covering next rest)
+
+pub record AddsArms (old new : Store) (all : Mir.Arms) : Type 0 where
+  pub keys : List ℕ
+  pub arms : List Span
+  pub is : new ≡ record old { keys = old.keys ++ keys; arms = old.arms ++ arms }
+  pub count : length arms ≡ arm_count all
+  pub listed : (later : Theory.Store)
+      → StoreBegins (tables_of new) later
+      → AreKeys later (length old.arms) all
+
+pub record CanCopy (b : Builder) (body : Mir.Body) (ty : ℕ) (is_pure : Bool) : Type 0 where
+  pub leaf : Mir.Statement
+  pub starts : StartsWith body leaf
+  pub is_leaf : IsLeaf leaf
+  pub removable : is_pure ≡ true → is_removable leaf ≡ true
+  pub typed : HasTypeAt (state_of b) (target_of leaf) ty
+
+abbrev pub IsResolved : Declarations → Graph → (is_closed : Bool) (term value : ℕ) → Type 0
+IsResolved declarations graph true term value =
+    (Evaluates declarations graph 0 term value × KeepsSort graph term value) × IsGiven graph value
+IsResolved _ _ false term value = value ≡ term
+
+abbrev pub is_copied : Mir.Statement → Bool
+is_copied (Mir.call _ name _) = is_unknown name
+is_copied _ = true
+
+abbrev pub IsFirstLeaf : Mir.Body → Mir.Statement → (target : ℕ) (is_pure : Bool) → Type 0
+IsFirstLeaf body leaf target is_pure =
+    StartsWith body leaf
+    × IsLeaf leaf
+    × (target_of leaf ≡ target)
+    × (is_pure ≡ true → is_removable leaf ≡ true)
+    × (is_copied leaf ≡ true)
+
+abbrev pub ReadsMentioned : List Mir.Operand → (late : Bool) (start : ℕ) → Claim
+ReadsMentioned operands late start scene source watched old new =
+    (point : Point scene.Index) (sure : Assigned)
+    → IsAt scene source old point
+    → (late ≡ false → AreRead scene source point operands)
+    → (late ≡ true → all (is_assigned λ x. not (watched x) || sure x) operands ≡ true)
+      × ((m : Locals) → point.P m → HasAll sure m)
+    → Finds scene source old new point λ _ facts.
+      AreFor facts (slice scene.world.frame.store.lists start (length operands)) operands
+
+pub record ListsMentioned (old new : Builder) (earlier later : Decoder) (are_terms : Bool)
+    (mentioned : List Ty) : Type 0 where
+  pub terms : List ℕ
+  pub are_own :
+      Each (λ term ty. later.is_supported ≡ true → IsOwnType old.terms.own ty term) terms mentioned
+  pub builder : new ≡ record old { store = record old.store { lists = old.store.lists ++ terms } }
+  pub decoder : OnlyMarks earlier later
+  pub was_supported : later.is_supported ≡ true → earlier.is_supported ≡ true
+  pub marks : MarksMore earlier later
+  pub types :
+      later.is_supported ≡ true
+      → are_terms ≡ false
+      → (index : ℕ) → IsIn (Ty.Term index) mentioned
+      → marked later.is_type index ≡ true
+
+abbrev pub IsDeclared : (own : List ℕ) → Decoder → Variable → Ty → Type 0
+IsDeclared own d entry ty =
+    (entry.value ≡ no_index)
+    × (d.is_supported ≡ true
+        → IsOwnType own ty entry.ty
+          × ((index : ℕ) → ty ≡ Ty.Term index → marked d.is_type index ≡ true))
+
+pub record Declares (old new : Builder) (earlier later : Decoder) (types : List Ty) : Type 0 where
+  pub added : List Variable
+  pub builder : new ≡ record old { variables = old.variables ++ added }
+  pub typed : Each (IsDeclared old.terms.own later) added types
+  pub decoder : OnlyMarks earlier later
+  pub was_supported : later.is_supported ≡ true → earlier.is_supported ≡ true
+  pub marks : MarksMore earlier later
+
+pub record ListsTypesTo (old new : Builder) (d : Decoder) (count : ℕ) : Type 0 where
+  pub listed : List ℕ
+  pub builder : new ≡ record old { store = record old.store { lists = old.store.lists ++ listed } }
+  pub inside : (index : ℕ) → IsIn index listed → index < length old.terms.own
+  pub none_if_closed : d.is_closed ≡ true → listed ≡ []
+  pub found : (index term : ℕ)
+      → index < count
+      → get_elem? old.terms.own index ≡ some term
+      → marked d.is_type index ≡ true
+      → HasKind (graph_of old.terms) term (λ kind. is_type kind ≡ true) ⊎ IsIn index listed
+
+pub record ListsTypes (old new : Builder) (d : Decoder) (result : Maybe Span) : Type 0 where
+  pub listed : List ℕ
+  pub builder : new ≡ record old { store = record old.store { lists = old.store.lists ++ listed } }
+  pub inside : (index : ℕ) → IsIn index listed → index < length old.terms.own
+  pub found : (span : Span)
+      → result ≡ Some span
+      → (IsLastList old new span × (length new.store.lists < 2 ^ 32))
+        × (d.is_closed ≡ true → listed ≡ [])
+        × ((index term : ℕ)
+            → get_elem? old.terms.own index ≡ some term
+            → marked d.is_type index ≡ true
+            → HasKind (graph_of old.terms) term (λ kind. is_type kind ≡ true) ⊎ IsIn index listed)
+
+abbrev pub KeepsSites : Builder → Mir.Generics → (old new : Decoder) → Type 0
+KeepsSites b generics old new =
+    (declarations : Declarations)
+    → IsTable declarations b.terms × IsStock declarations (graph_of b.terms) b.store
+    → Reads declarations (graph_of b.terms) generics b.terms.own
+    → IsBefore old.sites new.sites
+
+abbrev pub KeepsTo : (may_sleep : Bool) → Mir.Statement → Type 0
+KeepsTo may_sleep leaf = IsLeaf leaf → body_keeps_to may_sleep (Mir.seq leaf Mir.skip) ≡ true
+
+abbrev pub IsSafe : (marks : List Bool) (parameter_count : ℕ) → Mir.Body → Type 0
+IsSafe marks parameter_count body =
+    (watched : Assigned) × (after : Assigned) × AreAmong (marked marks) watched
+    × Assigns watched [] (λ x. ltb x parameter_count) body after
+
+abbrev pub FindsRow : Mir.Operand → Mir.Ty → Instruction → Claim
+FindsRow a own result scene source _ old new =
+    (point : Point scene.Index)
+    → IsAt scene source old point
+    → AreRead scene source point [ a ]
+    → Finds scene source old new point
+        λ _ facts. IsIn (result.a, a) facts × IsTypeTerm scene.world source own result.c
+
+abbrev pub stepped : Mir.Place → Projection → Mir.Place
+stepped base step = project base [ step ]
+
+-- A closed function names the type of each place.
+abbrev pub IsNamed : Scene → Graph → (term : ℕ) → Type 0
+IsNamed scene graph term = scene.world.frame.reading.is_open ≡ false → term < length graph
+
+abbrev pub TakesStep :
+    Projection → (from : ℕ × ℕ) (folds : Bool) (to : ℕ × ℕ) (earlier later : Graph) → Claim
+TakesStep step from folds to earlier later scene source _ old new =
+    IsNamed scene earlier from.1
+    → (base : Mir.Place)
+    → (folds ≡ true
+        → Extends scene source old new base (stepped base step) from.0 from.1 to.0 to.1
+            (IsNamed scene later to.1))
+      × (folds ≡ false
+          → (target : ℕ) → target < length old.variables
+          → Addresses scene source old new base (stepped base step) from.0 from.1 target to.0)
+
+pub record CanStep (b : Builder) (d : Decoder) (step : Instruction) : Type 0 where
+  pub is_address : Theory.is_address (op_of step.op) ≡ true
+  pub flags : step.flags ≡ flags_of (op_of step.op)
+  pub base : IsPointed b d true (step.a, step.c)
+  pub second : Theory.reads_b (op_of step.op) ≡ true → IsFairValue b d step.b
+
+abbrev pub NamesPart : Instruction → (ty : ℕ) (earlier later : Graph) → Claim
+NamesPart step ty earlier later scene source _ old new =
+    Stays scene old new
+    × (IsNamed scene earlier step.c
+        → IsLaid scene.world.frame step.c ⊎ (scene.world.frame.reading.is_open ≡ true)
+        → NamesReached scene.world.frame (instruction_of (record step { ty = ty }))
+          × IsNamed scene later ty)
+
+abbrev pub PushesStep : Instruction → (folds : Bool) (to : ℕ × ℕ) (earlier later : Graph) → Claim
+PushesStep step folds to earlier later scene source _ old new =
+    IsNamed scene earlier step.c
+    → (base place : Mir.Place) (point : Point scene.Index) → IsAt scene source old point
+    → IsFound scene source base step.a step.c point.ready point.facts
+      × IsStep point.facts (instruction_of step) base place
+    → (folds ≡ true
+        → Finds scene source old new point λ ready facts.
+          IsFound scene source place to.0 to.1 ready facts × IsNamed scene later to.1)
+      × (folds ≡ false
+          → (target : ℕ) (rest : scene.Index → Flow → Code Flow) → target < length old.variables
+          → Runs scene source rest (Mir.assign target (Mir.address_of place)) point
+            × AreRead scene source point (place_reads place)
+          → Names scene old new point.ready (Given scene source rest point.P target to.0) to.0)
+
+abbrev pub ReadsWholePlace : Mir.Place → (folds : Bool) (to : ℕ × ℕ) → Graph → Claim
+ReadsWholePlace place folds to graph scene source _ old new =
+    (scene.mark ≤ length old.trail → is_some (type_layout source.context (root_of place)) ≡ true)
+    × (folds ≡ true → ReadsPlace scene source old new place to.0 to.1 (IsNamed scene graph to.1))
+    × (folds ≡ false
+        → (target : ℕ) → target < length old.variables
+        → GivesValue scene source old new (Mir.assign target (Mir.address_of place)) to.0)
+
+abbrev pub CopiesFirst : Mir.Body → (ty result : ℕ) → Claim
+CopiesFirst body ty result scene source watched old new =
+    (s : Mir.Statement) (rest : Mir.Body)
+    → body ≡ Mir.seq s rest
+    → HasTypeAt old (target_of s) ty
+    → CopiesLeaf scene source old new watched s result
+
+-- ## What the look-ups need
+
+pub record CanExtend (b : Builder) : Type 0 where
+  pub whole : IsWhole b
+  pub first_list : b.first_list ≤ length b.store.lists
+
+abbrev pub CanDecodeInto : Builder → (targets : List ℕ) → Type 0
+CanDecodeInto b targets =
+    CanExtend b × ((target : ℕ) → IsIn target targets → IsOpenAt (state_of b).out target)
+
+pub record Continues (old new : Builder) : Type 0 where
+  pub can : CanExtend new
+  pub still : StillExist (state_of old) (state_of new)
+  pub rows : RowsLast (state_of old).out (state_of new).out
+  pub opens : (target : ℕ)
+      → IsOpenAt (state_of old).out target
+      → IsOpenAt (state_of new).out target
+        × ((row (state_of new).out target).op ≡ (row (state_of old).out target).op)
+  pub store : StoreBegins (tables_of old.store) (tables_of new.store)
+  pub first_list : new.first_list ≡ old.first_list
+  pub count : length old.variables ≤ length new.variables
+  pub terms : length old.terms.nodes ≤ length new.terms.nodes
+
+-- Each local has its mark.
+abbrev pub HasMarks : Builder → Decoder → Type 0
+HasMarks b d = length b.variables ≤ length d.is_read_late
+
+abbrev pub SameCounts : (old new : Builder) (earlier later : Decoder) → Type 0
+SameCounts old new earlier later =
+    (length new.variables ≡ length old.variables)
+    × (length later.is_read_late ≡ length earlier.is_read_late)
+
+abbrev pub AreAmongScopes : (targets scopes : List ℕ) → Type 0
+AreAmongScopes targets scopes = (target : ℕ) → IsIn target targets → IsIn target scopes
+
+-- The new rows exit only to these targets, and they end all that they start.
+pub record Extended (targets : List ℕ) (old new : Builder) (results : List ℕ) : Type 0 where
+  pub continues : Continues old new
+  pub given : AllExist (state_of new) results
+  pub nests : (scopes : List ℕ)
+      → AreAmongScopes targets scopes
+      → IsNesting (state_of old).out scopes
+      → IsNesting (state_of new).out scopes
+
+abbrev pub GivesOperand : (old new : Builder) (value : ℕ) → Type 0
+GivesOperand old new value = Extended [] old new [ value ] × ListsNothing old new
+
+pub record GivesList (old new : Builder) : Type 0 where
+  pub values : List ℕ
+  pub lists : new.store.lists ≡ old.store.lists ++ values
+  pub extended : Extended [] old new values
+  pub nothing : ListsNothing old new
+
+pub record IsStepOf (b : Builder) (step : Instruction) : Type 0 where
+  pub is_address : Theory.is_address (op_of step.op) ≡ true
+  pub flags : step.flags ≡ flags_of (op_of step.op)
+  pub operands : AllExist (state_of b) (operands_in (tables_of b.store) (instruction_of step))
+
+abbrev pub names_places : Decoder → Bool
+names_places d = d.is_closed && d.is_supported
+
+abbrev pub NamedBefore : (old new : Decoder) → Type 0
+NamedBefore old new = names_places new ≡ true → names_places old ≡ true
+
+-- A place's type is a term, unless it is left to the walk.
+abbrev pub IsPlaceType : Builder → Decoder → (ty : ℕ) → Type 0
+IsPlaceType b d ty =
+    (ty < length b.terms.nodes) ⊎ ((ty ≡ Theory.reached) × (names_places d ≡ false))
+
+abbrev pub HasStatement : Mir.Body → Type 0
+HasStatement body = ¬ (body ≡ Mir.skip)

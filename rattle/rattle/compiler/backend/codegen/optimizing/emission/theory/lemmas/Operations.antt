@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation or a move keeps the invariant, under any rights that cover Low's.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.o3_emission.specs.Internal.Setup use
+    Setup, entry_rsp, frame, layout, limit_register, opened_rsp, seen, thread_register, tight
+from Rattle.o3_emission.specs.Internal.Tracks use HasReserved, Room, Tracks
+from Rattle.o3_emission.specs.Lemmas.Geometry use
+    above_is_spill, by_lowering, spill_is_not_rom, top_is
+from Rattle.o3_emission.specs.Lemmas.Permissions use
+    IsWider, Misses, performs_sparing, performs_wider, widened
+from Rattle.o3_emission.specs.Lemmas.Runs use granted
+from Rattle.o3_emission.specs.Rewritten use WritesOrdinary
+from Rattle.o3_emission.specs.Stances use WritesOther
+from Rattle.o3_interface.specs.Frame use AvoidsSpills, GrantsSpills, IsWithin, is_spill
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.wide_low.specs.Meaning use above, core as low_core, from_core, get, put_both
+from Rattle.wide_low.types use Loc
+from Rattle.wide_run.specs.Processor use read_only
+from Rattle.wide_run.specs.Run use Bytes, Mem, perm_of
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.Exec use Dst, exec_op, meaning
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64.types use Coding, Op-Type as Op
+from Rattle.x64_layout_theory.specs.Agrees use Agrees, Continues, Ran, RanMove, ran_op
+from Rattle.x64_layout_theory.specs.Laid use Each
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_for, permissions
+from RattleFunction.Processor use plain
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use to_gpr
+from RattleLemmas.Memory use
+    Permission, can_read, can_write, executable, load_bytes, readable, shared, unmapped, writable
+from RattleLemmas.Processor use set_high
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleLemmas.Tests use Passes
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- Layout's theory takes only rom to be `readable`.
+abbrev loose : Permission → Permission
+loose unmapped = unmapped
+loose writable = writable
+loose _ = shared
+
+ran_wider : (coding : Coding) (it : Op) (core after : Core) (wide : ℕ → Permission)
+    → IsWider core.perm wide
+    → ran_op coding it core ≡ some after
+    → ran_op coding it (widened wide core) ≡ some (widened wide after)
+ran_wider Coding.Vex it core after wide wider ran = performs_wider wide _ core after wider ran
+ran_wider Coding.Plain it core after wide wider ran = by_result _ refl ran
+  where
+    by_result : (result : Option Core)
+        → exec_op it core ≡ result
+        → (result >>= λ done. some (set_high done core.high)) ≡ some after
+        → ran_op Coding.Plain it (widened wide core) ≡ some (widened wide after)
+    by_result none _ never = absurd (none-ne-some _ never)
+    by_result (some done) found same =
+        rw (performs_wider wide _ core done wider found, ← some-injective _ _ same) refl
+
+ran_spares : (number : ℕ) (coding : Coding) (it : Op) (core after : Core)
+    → Each (Misses number) (meaning it).writes
+    → ran_op coding it core ≡ some after
+    → after.gpr number ≡ core.gpr number
+ran_spares number Coding.Vex _ core after misses ran =
+    performs_sparing number _ core after misses ran
+ran_spares number Coding.Plain it core after misses ran = by_result _ refl ran
+  where
+    by_result : (result : Option Core)
+        → exec_op it core ≡ result
+        → (result >>= λ done. some (set_high done core.high)) ≡ some after
+        → after.gpr number ≡ core.gpr number
+    by_result none _ never = absurd (none-ne-some _ never)
+    by_result (some done) found same =
+        rw (← some-injective _ _ same) (performs_sparing number _ core done misses found)
+
+miss_other : (number : ℕ) (places : List Dst)
+    → Each (WritesOther number) places
+    → Each (Misses number) places
+miss_other _ [] _ = tt
+miss_other number (to_gpr _ ∷ rest) (other, more) = (other, miss_other number rest more)
+miss_other number (_ ∷ rest) (_, more) = (tt, miss_other number rest more)
+
+pub spares_other : (number : ℕ) (coding : Coding) (it : Op) (core after : Core)
+    → Each (WritesOther number) (meaning it).writes
+    → ran_op coding it core ≡ some after
+    → after.gpr number ≡ core.gpr number
+spares_other number coding it core after other =
+    ran_spares number coding it core after (miss_other number _ other)
+
+miss_reserved : (places : List Dst)
+    → Each WritesOrdinary places
+    → Each (Misses thread_register) places × Each (Misses limit_register) places
+miss_reserved [] _ = (tt, tt)
+miss_reserved (to_gpr _ ∷ rest) (ordinary, more) =
+    let (first, second) = miss_reserved rest more in ((ordinary.0, first), (ordinary.1, second))
+miss_reserved (_ ∷ rest) (_, more) =
+    let (first, second) = miss_reserved rest more in ((tt, first), (tt, second))
+
+pub spares_reserved : (coding : Coding) (it : Op) (core after : Core)
+    → Each WritesOrdinary (meaning it).writes
+    → ran_op coding it core ≡ some after
+    → (after.gpr thread_register ≡ core.gpr thread_register)
+      × (after.gpr limit_register ≡ core.gpr limit_register)
+spares_reserved coding it core after ordinary ran =
+    let (first, second) = miss_reserved _ ordinary in
+    (ran_spares thread_register coding it core after first ran,
+      ran_spares limit_register coding it core after second ran)
+
+abbrev AllowsLess : (narrow wide : Permission) → Type 0
+AllowsLess narrow wide =
+    (Passes (can_read narrow) → Passes (can_read wide))
+    × (Passes (can_write narrow) → Passes (can_write wide))
+
+wider_at_each : {narrow wide : Held}
+    → ((address : ℕ) → AllowsLess (narrow address) (wide address))
+    → IsWider narrow wide
+wider_at_each each = record {
+  reads = λ address. (each address).0;
+  writes = λ address. (each address).1;
+}
+
+low_allows_less : (is_ok rom spill : Bool) (held : Permission)
+    → (spill ≡ true → rom ≡ false)
+    → (spill ≡ true → held ≡ unmapped)
+    → AllowsLess (cond is_ok (cond rom readable held) unmapped) (
+        cond
+          (not spill || false)
+          (cond rom readable (cond rom readable (cond spill writable (loose held))))
+          unmapped)
+low_allows_less _ _ _ _ apart avoids = grind_qf
+
+ideal_allows_less : (in_area rom spill may_read may_write is_code : Bool) (held : Permission)
+    → (let low = cond (not in_area || in_area || false) (cond rom readable held) unmapped in
+        (can_read low ≡ true → may_read ≡ true) × (can_write low ≡ true → may_write ≡ true))
+    → (spill ≡ true → may_read && may_write ≡ true)
+    → AllowsLess
+        (cond rom readable (cond spill writable (loose held)))
+        (permission_for may_write is_code may_read)
+ideal_allows_less _ _ _ _ _ _ _ within grants = grind_qf
+
+mod _ (it : Setup) (room : Room it) where
+  abbrev ideal : Held → Held
+  ideal held address =
+      cond ((tight it).rom address) readable
+        (cond (is_spill (frame it) address) writable (loose (held address)))
+
+  -- Only three fields of `Agrees` look at the permissions.
+  agrees_at : (held : Held) {registers : Regs} {memory : Mem} {core : Core}
+      → memory.space ≡ tight it
+      → Agrees (layout it) registers memory core
+      → Agrees
+          (layout it)
+          registers
+          (memory_of (tight it) (ideal held) memory.at)
+          (widened (ideal held) core)
+  agrees_at held {memory = memory} {core} is_tight agrees = record {
+    fits = agrees.fits;
+    gprs = agrees.gprs;
+    xmms = agrees.xmms;
+    highs = agrees.highs;
+    flags = agrees.flags;
+    masks = agrees.masks;
+    cells = agrees.cells;
+    vectors = agrees.vectors;
+    uppers = agrees.uppers;
+    ins = agrees.ins;
+    outs = agrees.outs;
+    usable = λ address is_ok. agrees.usable address (rw is_tight is_ok);
+    held = refl;
+    rom =
+        fun_ext
+          λ address. only_rom ((tight it).rom address) (is_spill (frame it) address) (held address);
+    frame = λ address body outside.
+        let hidden = rw is_tight at (agrees.hidden address body outside) in
+        let spill : is_spill (frame it) address ≡ true = grind_qf only hidden in
+        rw (spill_is_not_rom it room address spill, spill) refl;
+    hidden = λ address body outside. rw is_tight at (agrees.hidden address body outside);
+    high = agrees.high;
+  }
+    where
+      only_rom : (rom spill : Bool) (permission : Permission)
+          → rom ≡ read_only
+              (widened (λ _. cond rom readable (cond spill writable (loose permission))) core)
+              0
+      only_rom true _ _ = refl
+      only_rom false true _ = refl
+      only_rom false false unmapped = refl
+      only_rom false false shared = refl
+      only_rom false false readable = refl
+      only_rom false false writable = refl
+      only_rom false false executable = refl
+
+  low_is_within : (held : Held) (bytes : Bytes)
+      → AvoidsSpills (frame it) held
+      → IsWider (perm_of (seen it held bytes)) (perm_of (memory_of (tight it) (ideal held) bytes))
+  low_is_within held _ avoids = wider_at_each λ address.
+      low_allows_less _ _ _ (held address) (spill_is_not_rom it room address) (avoids address)
+
+  ideal_is_within : (held : Held) (may_read may_write : ℕ → Bool)
+      → IsWithin (frame it) held may_read may_write
+      → GrantsSpills (frame it) may_read may_write
+      → IsWider (ideal held) (permissions it.x86.setting.image (plain may_read may_write))
+  ideal_is_within held may_read may_write within grants =
+      wider_at_each
+        λ address. ideal_allows_less _ _ _ _ _ _ (held address) (within address) (grants address)
+
+-- The invariant doesn't look at the core's permissions, so they may be any.
+pub tracks_continue :
+    (it : Setup) {registers new_registers : Regs} {first : ℕ → ℕ} {bytes new_bytes : Bytes}
+    {held before : Held} {core after : Core}
+    → Tracks it registers first bytes core
+    → Continues
+        (layout it)
+        new_registers
+        (memory_of (tight it) held new_bytes)
+        (widened before core)
+        after
+    → HasReserved it after
+    → (rights : Held) → Tracks it new_registers first new_bytes (widened rights after)
+tracks_continue it {core = core} {after} tracks kept reserved _ =
+    let room = tracks.room in
+    let at_top : core.gpr rsp + (layout it).top ≡ opened_rsp it =
+      omega only (tracks.has_rsp, room.has_top) in
+    let keeps_top : load_bytes after.mem 8 (opened_rsp it) ≡ load_bytes core.mem 8 (opened_rsp it) =
+      load_bytes_alike after.mem core.mem 8 _ _ λ k small. rw (← at_top) (kept.back k small) in
+    record {
+      room = room;
+      agrees = agrees_at it room (λ _. unmapped) refl kept.agrees;
+      has_rsp = kept.rsp ∙ tracks.has_rsp;
+      reserved = reserved;
+      saved = tracks.saved;
+      has_return_address = elim (by_lowering it) [
+        | inl (_, same) ↦ (rw same at keeps_top) ∙ tracks.has_return_address
+        | inr lowered ↦
+            let room_above = room.is_lowered lowered in
+            let alone = it.laid.lone lowered in
+            load_bytes_alike after.mem core.mem 8 _ _ (λ k small.
+              kept.outside (entry_rsp it + k)
+                (λ stores.
+                  let spill =
+                    above_is_spill it room (entry_rsp it + k) (omega only room_above)
+                      (omega only (small, top_is it)) in
+                  rw spill at stores.0)
+                λ body. omega only (body.1, alone, at_top, room_above))
+            ∙ tracks.has_return_address
+      ];
+      has_saved_rsp = λ lowered. keeps_top ∙ tracks.has_saved_rsp lowered;
+    }
+
+mod _ (it : Setup) (registers : Regs) (first : ℕ → ℕ) (bytes : Bytes) (core : Core)
+    (tracks : Tracks it registers first bytes core) (held : Held) (may_read may_write : ℕ → Bool)
+    (within : IsWithin (frame it) held may_read may_write)
+    (grants : GrantsSpills (frame it) may_read may_write) (coding : Coding) (written : Op)
+    (spares : Each WritesOrdinary (meaning written).writes) where
+  abbrev pub Keeps : Regs → Bytes → Type 0
+  Keeps new_registers new_bytes =
+      (after : Core) × (ran_op coding written (granted it may_read may_write core) ≡ some after)
+      × Tracks it new_registers first new_bytes after
+
+  abbrev before : Core
+  before = widened (ideal it tracks.room held) core
+
+  abbrev memory : Bytes → Mem
+  memory = memory_of (tight it) (ideal it tracks.room held)
+
+  agrees : Agrees (layout it) registers (memory bytes) before
+  agrees = agrees_at it tracks.room held refl tracks.agrees
+
+  continues : (new_registers : Regs) (new_bytes : Bytes) (after : Core)
+      → ran_op coding written before ≡ some after
+      → Continues (layout it) new_registers (memory new_bytes) before after
+      → Keeps new_registers new_bytes
+  continues new_registers new_bytes after ran kept =
+      let rights = permissions it.x86.setting.image (plain may_read may_write) in
+      let reserved = spares_reserved coding written before after spares ran in
+      (widened rights after,
+        ran_wider coding written before after _
+          (ideal_is_within it tracks.room held may_read may_write within grants) ran,
+        tracks_continue it tracks kept
+          (reserved.0 ∙ tracks.reserved.0, reserved.1 ∙ tracks.reserved.1) rights)
+
+  pub operation_keeps : (operation : Op) (result : Core)
+      → AvoidsSpills (frame it) held
+      → Ran (layout it) coding operation written
+      → exec_op operation (low_core registers (seen it held bytes)) ≡ some result
+      → Keeps (from_core registers result) result.mem
+  operation_keeps operation result avoids same ran =
+      let (after, ran_too, kept) =
+        same registers (memory bytes) before _ agrees
+          (performs_wider _ _ _ result (low_is_within it tracks.room held bytes avoids) ran) in
+      continues _ result.mem after ran_too kept
+
+  pub move_keeps : (to from : Loc)
+      → RanMove (layout it) coding to from written
+      → Keeps (put_both registers to (get registers from) (above registers from)) bytes
+  move_keeps to from moves =
+      let (after, ran, kept) = moves registers (memory bytes) before agrees in
+      continues _ bytes after ran kept

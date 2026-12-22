@@ -1,0 +1,611 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A choice between words that fit 32 bits, sums with terms that arrive late, shifts that drop a
+//! side or a mask, an operation on floats that comes twice, and the carries and the top of a limb.
+
+use crate::lines::{at, bin, branch, done, give, jump, load, local, open, set, store, words};
+use ids::{Class, Label};
+use machine::{Float, Size, Width};
+use mid::{BinOp, Cond, DivOp, FloatOp, Func, Inst, Operand, Reg, Test};
+use mid_func::build;
+use mid_func::operand::{imm, reg, same};
+
+const PLACE: Reg = Reg { id: 0 };
+
+/// Whether a loaded byte is one of the numbers, by an `Or` of tests.
+pub fn one_of(f: &mut Func, numbers: &[u64]) {
+    let entry = open(f, 1);
+    let (x, any) = (local(f), local(f));
+    load(f, Width::W8, x, at(PLACE, 0));
+    set(f, any, imm(0));
+    for &n in numbers {
+        let dst = local(f);
+        let test = words(Cond::Eq, x, imm(n));
+        let test = narrowed(test);
+        build::push(f, Inst::Set { test, dst });
+        bin(f, BinOp::Or, any, reg(any), reg(dst));
+    }
+    give(f, entry, reg(any));
+}
+
+/// A branch on `(t1 op t2) op (t3 op t4)`, four tests of a loaded byte. The numbers are over 64
+/// apart, since nearer ones would join as a mask or a span.
+pub fn four_tests(f: &mut Func, op: BinOp, cond: Cond) {
+    let entry = open(f, 1);
+    let x = local(f);
+    load(f, Width::W8, x, at(PLACE, 0));
+    let mut tests = [x; 4];
+    for k in 0..4 {
+        let dst = local(f);
+        let test = narrowed(words(cond, x, imm(10 + 70 * k as u64)));
+        build::push(f, Inst::Set { test, dst });
+        tests[k] = dst;
+    }
+    let (low, high, all) = (local(f), local(f), local(f));
+    bin(f, op, low, reg(tests[0]), reg(tests[1]));
+    bin(f, op, high, reg(tests[2]), reg(tests[3]));
+    bin(f, op, all, reg(low), reg(high));
+    let (held, other) = (build::label(f), build::label(f));
+    branch(f, entry, words(Cond::Ne, all, imm(0)), held, other);
+    build::start(f, held);
+    store(f, Width::W64, at(PLACE, 8), reg(x));
+    done(f, held);
+    build::start(f, other);
+    done(f, other);
+}
+
+/// Writes a test of `x` for equal to the number, and returns its flag.
+fn is_number(f: &mut Func, x: Reg, n: u64) -> Reg {
+    let dst = local(f);
+    let test = narrowed(words(Cond::Eq, x, imm(n)));
+    build::push(f, Inst::Set { test, dst });
+    dst
+}
+
+/// Ends the block with a branch on the flag, of which one way stores.
+fn branch_on(f: &mut Func, from: Label, flag: Reg, x: Reg) {
+    let (held, other) = (build::label(f), build::label(f));
+    branch(f, from, words(Cond::Ne, flag, imm(0)), held, other);
+    build::start(f, held);
+    store(f, Width::W64, at(PLACE, 8), reg(x));
+    done(f, held);
+    build::start(f, other);
+    done(f, other);
+}
+
+/// A branch on `t1 | (t2 | t3)`, three tests of a loaded byte.
+pub fn three_tests(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, right, all) = (local(f), local(f), local(f));
+    load(f, Width::W8, x, at(PLACE, 0));
+    let first = is_number(f, x, 10);
+    let second = is_number(f, x, 80);
+    let third = is_number(f, x, 150);
+    bin(f, BinOp::Or, right, reg(second), reg(third));
+    bin(f, BinOp::Or, all, reg(first), reg(right));
+    branch_on(f, entry, all, x);
+}
+
+/// A branch on `early | (t2 | t3)`, or `t1 | (early | (t2 | t3))` if `deep`, where the block before
+/// wrote `early` and stored it.
+pub fn tests_from_before(f: &mut Func, deep: bool) {
+    let entry = open(f, 1);
+    let (x, y, right, left, all) = (local(f), local(f), local(f), local(f), local(f));
+    let (body, skip) = (build::label(f), build::label(f));
+    load(f, Width::W8, x, at(PLACE, 0));
+    load(f, Width::W8, y, at(PLACE, 1));
+    let early = is_number(f, x, 10);
+    store(f, Width::W64, at(PLACE, 16), reg(early));
+    branch(f, entry, words(Cond::Ne, y, imm(0)), body, skip);
+    build::start(f, body);
+    let first = is_number(f, x, 220);
+    let second = is_number(f, x, 80);
+    let third = is_number(f, x, 150);
+    bin(f, BinOp::Or, right, reg(second), reg(third));
+    bin(f, BinOp::Or, left, reg(early), reg(right));
+    if deep {
+        bin(f, BinOp::Or, all, reg(first), reg(left));
+        branch_on(f, body, all, x);
+    } else {
+        branch_on(f, body, left, x);
+    }
+    build::start(f, skip);
+    done(f, skip);
+}
+
+/// How many `Or`s have an `Or` on their right.
+pub fn right_joins(f: &Func) -> u32 {
+    let mut count = 0;
+    for k in 0..f.ninsts {
+        if let Inst::Bin {
+            op: BinOp::Or, rhs, ..
+        } = f.insts[k]
+        {
+            count += is_join(f, rhs) as u32;
+        }
+    }
+    count
+}
+
+fn is_join(f: &Func, x: Operand) -> bool {
+    for k in 0..f.ninsts {
+        if let Inst::Bin {
+            op: BinOp::Or, dst, ..
+        } = f.insts[k]
+        {
+            if same(reg(dst), x) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn narrowed(test: Test) -> Test {
+    match test {
+        Test::Int { cond, lhs, rhs, .. } => Test::Int {
+            cond,
+            w: Width::W32,
+            lhs,
+            rhs,
+        },
+        Test::Float { .. } => test,
+    }
+}
+
+/// Whether the bits of a word under the mask are not 0.
+pub fn is_set(f: &mut Func, mask: u64) {
+    let entry = open(f, 1);
+    let (x, dst) = (local(f), local(f));
+    bin(f, BinOp::And, x, reg(PLACE), imm(mask));
+    let test = words(Cond::Ne, x, imm(0));
+    build::push(f, Inst::Set { test, dst });
+    give(f, entry, reg(dst));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// `x + 3`
+    Plain,
+    /// `x * 11 + 3`
+    Mixed,
+    /// A sum from before the loop.
+    Kept,
+}
+
+/// A loop that takes the remainder of a sum by `n` for the next `x`.
+pub fn ring(f: &mut Func, step: Step) {
+    let entry = open(f, 2);
+    let (x, sum, left) = (local(f), local(f), local(f));
+    let (round, after) = (build::label(f), build::label(f));
+    set(f, x, imm(0));
+    set(f, left, reg(PLACE));
+    bin(f, BinOp::Add, sum, reg(PLACE), imm(3));
+    jump(f, entry, round);
+    build::start(f, round);
+    if step == Step::Mixed {
+        bin(f, BinOp::Mul, x, reg(x), imm(11));
+    }
+    if step != Step::Kept {
+        bin(f, BinOp::Add, sum, reg(x), imm(3));
+    }
+    let rest = Inst::Div {
+        op: DivOp::Rem,
+        s: Size::S64,
+        dst: x,
+        lhs: reg(sum),
+        rhs: reg(Reg { id: 1 }),
+    };
+    build::push(f, rest);
+    bin(f, BinOp::Sub, left, reg(left), imm(1));
+    branch(f, round, words(Cond::Ne, left, imm(0)), round, after);
+    build::start(f, after);
+    give(f, after, reg(x));
+}
+
+pub fn flags(f: &Func) -> u32 {
+    let mut count = 0;
+    for k in 0..f.ninsts {
+        if let Inst::Set { .. } = f.insts[k] {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// `x << (n & mask)`.
+pub fn masked_shift(f: &mut Func, mask: u64) {
+    let entry = open(f, 1);
+    let (x, n, count) = (local(f), local(f), local(f));
+    load(f, Width::W64, x, at(PLACE, 0));
+    load(f, Width::W64, n, at(PLACE, 8));
+    bin(f, BinOp::And, count, reg(n), imm(mask));
+    bin(f, BinOp::Shl, x, reg(x), reg(count));
+    give(f, entry, reg(x));
+}
+
+/// The low byte of `(x << by) | 1`.
+pub fn low_byte(f: &mut Func, by: u64) {
+    let entry = open(f, 1);
+    let (x, byte) = (local(f), local(f));
+    load(f, Width::W64, x, at(PLACE, 0));
+    bin(f, BinOp::Shl, x, reg(x), imm(by));
+    bin(f, BinOp::Or, x, reg(x), imm(1));
+    let from = Width::W8;
+    build::push(
+        f,
+        Inst::Zext {
+            from,
+            dst: byte,
+            src: x,
+        },
+    );
+    give(f, entry, reg(byte));
+}
+
+/// How many lines extend a word.
+pub fn extensions(f: &Func) -> u32 {
+    let mut count = 0;
+    for k in 0..f.ninsts {
+        if let Inst::Zext { .. } = f.insts[k] {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// `(0 - c1 - c2) >> by`, for two flags.
+pub fn limb(f: &mut Func, by: u64) {
+    let entry = open(f, 1);
+    let (x, y, first, second, top) = (local(f), local(f), local(f), local(f), local(f));
+    load(f, Width::W64, x, at(PLACE, 0));
+    load(f, Width::W64, y, at(PLACE, 8));
+    let test = words(Cond::Ult, x, reg(y));
+    build::push(f, Inst::Set { test, dst: first });
+    let test = words(Cond::Ult, y, imm(5));
+    build::push(f, Inst::Set { test, dst: second });
+    bin(f, BinOp::Sub, top, imm(0), reg(first));
+    bin(f, BinOp::Sub, top, reg(top), reg(second));
+    bin(f, BinOp::Shr, top, reg(top), imm(by));
+    give(f, entry, reg(top));
+}
+
+/// A flag that `x` is below the operand.
+fn below(f: &mut Func, x: Reg, rhs: Operand) -> Reg {
+    let dst = local(f);
+    let test = words(Cond::Ult, x, rhs);
+    build::push(f, Inst::Set { test, dst });
+    dst
+}
+
+/// `x + y`, and the flag that it wrapped.
+fn carried(f: &mut Func, x: Reg, y: Reg) -> (Reg, Reg) {
+    let sum = local(f);
+    bin(f, BinOp::Add, sum, reg(x), reg(y));
+    let flag = below(f, sum, reg(x));
+    (sum, flag)
+}
+
+/// Three loaded words, and a flag from the third.
+fn limb_words(f: &mut Func) -> (Reg, Reg, Reg, Reg) {
+    let (x, y, z) = (local(f), local(f), local(f));
+    load(f, Width::W64, x, at(PLACE, 0));
+    load(f, Width::W64, y, at(PLACE, 8));
+    load(f, Width::W64, z, at(PLACE, 16));
+    let bit = below(f, z, imm(5));
+    (x, y, z, bit)
+}
+
+fn give_or(f: &mut Func, from: Label, first: Reg, second: Reg) {
+    let either = local(f);
+    bin(f, BinOp::Or, either, reg(first), reg(second));
+    give(f, from, reg(either));
+}
+
+/// A step of a long sum: `x + y`, whose wrap a line tests, and a flag on top of it.
+pub fn limb_step(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, y, _, bit) = limb_words(f);
+    let (sum, next, both) = (local(f), local(f), local(f));
+    bin(f, BinOp::Add, sum, reg(x), reg(y));
+    let wrapped = below(f, sum, reg(x));
+    bin(f, BinOp::Add, next, reg(sum), reg(bit));
+    bin(f, BinOp::Xor, both, reg(next), reg(wrapped));
+    give(f, entry, reg(both));
+}
+
+/// The high word of a product of two words with their signs, as lowering writes it.
+pub fn signed_high(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, y, _, _) = limb_words(f);
+    let (p, q, high, first, second) = (local(f), local(f), local(f), local(f), local(f));
+    bin(f, BinOp::Sar, p, reg(x), imm(63));
+    bin(f, BinOp::Sar, q, reg(y), imm(63));
+    bin(f, BinOp::MulHigh, high, reg(x), reg(y));
+    bin(f, BinOp::Mul, first, reg(x), reg(q));
+    bin(f, BinOp::Mul, second, reg(p), reg(y));
+    bin(f, BinOp::Add, high, reg(high), reg(first));
+    bin(f, BinOp::Add, high, reg(high), reg(second));
+    give(f, entry, reg(high));
+}
+
+/// A bit that no test and no step makes.
+fn plain_bit(f: &mut Func, x: Reg) -> Reg {
+    let bit = local(f);
+    bin(f, BinOp::And, bit, reg(x), imm(1));
+    bit
+}
+
+/// `x - (y + bit)` with a plain bit, where a line tests whether the sum wrapped.
+pub fn limb_taken(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, y, z, _) = limb_words(f);
+    let bit = plain_bit(f, z);
+    let (sum, wrapped) = carried(f, y, bit);
+    let (less, both) = (local(f), local(f));
+    bin(f, BinOp::Sub, less, reg(x), reg(sum));
+    bin(f, BinOp::Xor, both, reg(less), reg(wrapped));
+    give(f, entry, reg(both));
+}
+
+/// `(x - y) - bit` with a plain bit, where a line tests whether `x` is below `y`.
+pub fn limb_taken_twice(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, y, z, _) = limb_words(f);
+    let bit = plain_bit(f, z);
+    let (first, second, both) = (local(f), local(f), local(f));
+    bin(f, BinOp::Sub, first, reg(x), reg(y));
+    let borrowed = below(f, x, reg(y));
+    bin(f, BinOp::Sub, second, reg(first), reg(bit));
+    bin(f, BinOp::Xor, both, reg(second), reg(borrowed));
+    give(f, entry, reg(both));
+}
+
+/// The carries of `x + y` and of that sum and one more, a flag or, if not `is_bit`, a word.
+pub fn adds_on(f: &mut Func, is_bit: bool) {
+    let entry = open(f, 1);
+    let (x, y, z, bit) = limb_words(f);
+    let (sum, first) = carried(f, x, y);
+    let more = if is_bit { bit } else { z };
+    let (_, second) = carried(f, sum, more);
+    give_or(f, entry, first, second);
+}
+
+/// The carry of a word and a flag, and a flag that `y` is below that sum.
+pub fn takes_sum(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, y, _, bit) = limb_words(f);
+    let (sum, first) = carried(f, x, bit);
+    let second = below(f, y, reg(sum));
+    give_or(f, entry, first, second);
+}
+
+/// The borrow of `x - y`, and the borrow of that difference and a flag.
+pub fn takes_on(f: &mut Func) {
+    let entry = open(f, 1);
+    let (x, y, _, bit) = limb_words(f);
+    let first = below(f, x, reg(y));
+    let difference = local(f);
+    bin(f, BinOp::Sub, difference, reg(x), reg(y));
+    let second = below(f, difference, reg(bit));
+    give_or(f, entry, first, second);
+}
+
+/// `(x + a) + b`, where `x` is found by following `steps` pointers.
+pub fn sum_after(f: &mut Func, steps: u32) {
+    let entry = open(f, 3);
+    let x = local(f);
+    load(f, Width::W64, x, at(PLACE, 0));
+    for _ in 1..steps {
+        load(f, Width::W64, x, at(x, 0));
+    }
+    bin(f, BinOp::Add, x, reg(x), reg(Reg { id: 1 }));
+    bin(f, BinOp::Add, x, reg(x), reg(Reg { id: 2 }));
+    give(f, entry, reg(x));
+}
+
+/// A sum of four words that are found by following pointers, and then of four that are at hand.
+pub fn sum_of_eight(f: &mut Func) {
+    let entry = open(f, 1);
+    let sum = local(f);
+    set(f, sum, imm(0));
+    for k in 0..8 {
+        let term = local(f);
+        load(f, Width::W64, term, at(PLACE, 16 + 8 * k));
+        if k < 4 {
+            load(f, Width::W64, term, at(term, 0));
+            load(f, Width::W64, term, at(term, LATE));
+        }
+        bin(f, BinOp::Add, sum, reg(sum), reg(term));
+    }
+    give(f, entry, reg(sum));
+}
+
+/// A number times the word shifted down with its sign by `by`.
+pub fn times_sign(f: &mut Func, by: u64) {
+    let entry = open(f, 1);
+    let (sign, product) = (local(f), local(f));
+    bin(f, BinOp::Sar, sign, reg(PLACE), imm(by));
+    bin(f, BinOp::Mul, product, reg(sign), imm(1000003));
+    give(f, entry, reg(product));
+}
+
+/// Eight flags of `cond` joined by `op`, of which the first waits on a chain of loads.
+pub fn sum_of_flags(f: &mut Func, op: BinOp, cond: Cond) {
+    let entry = open(f, 1);
+    let sum = local(f);
+    set(f, sum, imm(0));
+    for k in 0..8 {
+        let (term, flag) = (local(f), local(f));
+        load(f, Width::W64, term, at(PLACE, 16 + 8 * k));
+        if k == 0 {
+            load(f, Width::W64, term, at(term, 0));
+            load(f, Width::W64, term, at(term, LATE));
+        }
+        let test = words(cond, term, reg(PLACE));
+        build::push(f, Inst::Set { test, dst: flag });
+        bin(f, op, sum, reg(sum), reg(flag));
+    }
+    give(f, entry, reg(sum));
+}
+
+const LATE: i32 = 8;
+
+fn is_late(f: &Func, x: Operand) -> bool {
+    for k in 0..f.ninsts {
+        if let Inst::Load { dst, addr, .. } = f.insts[k] {
+            if same(reg(dst), x) && addr.disp == LATE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the first sum reads a word that arrives late.
+pub fn starts_late(f: &Func) -> bool {
+    for k in 0..f.ninsts {
+        if let Inst::Bin { lhs, rhs, .. } = f.insts[k] {
+            return is_late(f, lhs) || is_late(f, rhs);
+        }
+    }
+    false
+}
+
+/// Whether the flag is of a word that arrives late.
+fn flags_late(f: &Func, x: Operand) -> bool {
+    for k in 0..f.ninsts {
+        if let Inst::Set {
+            test: Test::Int { lhs, .. },
+            dst,
+        } = f.insts[k]
+        {
+            if same(reg(dst), x) && is_late(f, lhs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the first line that joins flags reads the flag of a word that arrives late.
+pub fn first_flag_late(f: &Func) -> bool {
+    for k in 0..f.ninsts {
+        if let Inst::Bin { lhs, rhs, .. } = f.insts[k] {
+            return flags_late(f, lhs) || flags_late(f, rhs);
+        }
+    }
+    false
+}
+
+/// `(x op y) >> by`, of two loaded words of these widths.
+pub fn upper_part(f: &mut Func, op: BinOp, first: Width, second: Width, by: u64) {
+    let entry = open(f, 1);
+    let (x, y) = (local(f), local(f));
+    load(f, first, x, at(PLACE, 0));
+    load(f, second, y, at(PLACE, 8));
+    bin(f, op, x, reg(x), reg(y));
+    bin(f, BinOp::Shr, x, reg(x), imm(by));
+    give(f, entry, reg(x));
+}
+
+/// `(x op 5) >> by`.
+pub fn above_number(f: &mut Func, op: BinOp, by: u64) {
+    let entry = open(f, 1);
+    let x = local(f);
+    bin(f, op, x, reg(PLACE), imm(5));
+    bin(f, BinOp::Shr, x, reg(x), imm(by));
+    give(f, entry, reg(x));
+}
+
+/// `(x | y << 40) >> by`, where `x` has 32 bits and `y` that width.
+pub fn packed(f: &mut Func, w: Width, by: u64) {
+    let entry = open(f, 1);
+    let (x, y) = (local(f), local(f));
+    load(f, Width::W32, x, at(PLACE, 0));
+    load(f, w, y, at(PLACE, 8));
+    bin(f, BinOp::Shl, y, reg(y), imm(40));
+    bin(f, BinOp::Or, x, reg(x), reg(y));
+    bin(f, BinOp::Shr, x, reg(x), imm(by));
+    give(f, entry, reg(x));
+}
+
+/// A word shifted by 1, and then by `by`.
+pub fn shifted_twice(f: &mut Func, first: BinOp, then: BinOp, by: u64) {
+    let entry = open(f, 1);
+    let x = local(f);
+    bin(f, first, x, reg(PLACE), imm(1));
+    bin(f, then, x, reg(x), imm(by));
+    give(f, entry, reg(x));
+}
+
+/// An `Xor` with a short side, rotated by two shifts.
+pub fn rotated(f: &mut Func) {
+    let entry = open(f, 2);
+    let (x, high) = (local(f), local(f));
+    load(f, Width::W32, x, at(PLACE, 0));
+    bin(f, BinOp::Xor, x, reg(x), reg(Reg { id: 1 }));
+    bin(f, BinOp::Shr, high, reg(x), imm(59));
+    bin(f, BinOp::Shl, x, reg(x), imm(5));
+    bin(f, BinOp::Or, x, reg(x), reg(high));
+    give(f, entry, reg(x));
+}
+
+/// The product of two differences of floats, the second with its sides swapped if `turned`.
+pub fn differences(f: &mut Func, turned: bool) {
+    let entry = open(f, 1);
+    let (x, y) = (build::fresh(f, Class::Float), build::fresh(f, Class::Float));
+    load(f, Width::W64, x, at(PLACE, 0));
+    load(f, Width::W64, y, at(PLACE, 8));
+    let first = on_floats(f, FloatOp::Sub, x, y);
+    let (lhs, rhs) = if turned { (y, x) } else { (x, y) };
+    let second = on_floats(f, FloatOp::Sub, lhs, rhs);
+    let product = on_floats(f, FloatOp::Mul, first, second);
+    store(f, Width::W64, at(PLACE, 0), reg(product));
+    done(f, entry);
+}
+
+fn on_floats(f: &mut Func, op: FloatOp, lhs: Reg, rhs: Reg) -> Reg {
+    let dst = build::fresh(f, Class::Float);
+    let line = Inst::FloatBin {
+        op,
+        f: Float::F64,
+        dst,
+        lhs,
+        rhs,
+    };
+    build::push(f, line);
+    dst
+}
+
+pub fn float_lines(f: &Func) -> u32 {
+    let mut count = 0;
+    for k in 0..f.ninsts {
+        if let Inst::FloatBin { .. } = f.insts[k] {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Whether the last sum still adds `b`.
+pub fn keeps_order(f: &Func) -> bool {
+    let last = reg(f.results[f.params.first as usize + 2]);
+    let mut keeps = false;
+    for k in 0..f.ninsts {
+        if let Inst::Bin { lhs, rhs, .. } = f.insts[k] {
+            keeps = same(lhs, last) || same(rhs, last);
+        }
+    }
+    keeps
+}
+
+/// The negation of a word shifted down.
+pub fn negated_top(f: &mut Func, by: u64) {
+    let entry = open(f, 1);
+    let (down, all) = (local(f), local(f));
+    bin(f, BinOp::Shr, down, reg(PLACE), imm(by));
+    bin(f, BinOp::Sub, all, imm(0), reg(down));
+    give(f, entry, reg(all));
+}

@@ -1,0 +1,82 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Loading CR3 under PAE paging reads the four top entries. SDM 3A 5.4.1, APM 2 5.5.3.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  List, [], addNat, eqBits, mulNat, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌>>>◌, ◌||◌,
+}
+use X86.Machine.Guest.GuestWalk.{Paging-usesEpt}
+use X86.Machine.Guest.NestedEntry.{Paging-onApicAccessPage}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.PageEntry.{PageEntry, PageLevel, eqPageLevel}
+use X86.Machine.Prog.Unmodelled.{controlBlock, memory}
+use X86.Machine.Request.{VirtReq}
+use X86.Machine.Request.Req.{changeTlb, virt}
+use X86.Machine.Walk
+use X86.Machine.Walk.{PageEntry-hasReservedBit}
+use X86.Sem.Access.{fence, load, serialize}
+use X86.Sem.Fault.{stuckIf}
+use X86.Sem.Physical
+use X86.Sem.Sem.{Sem, ask, cpu, lift, parAll, persist, pure, quirk, regs, stuck, when, ◌>>=◌, ◌>>◌}
+use X86.State.Interrupt.{Exception}
+use X86.State.Interrupt.Exception.{pageFault}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{AccessKind, PageFaultCause, TlbOp}
+use X86.Std.List
+use X86.Std.Option
+
+-- The low bits of CR3 that count without context identifiers: two cache controls, and under PAE
+-- paging part of the address.
+unfoldable pub usedRootBits : (r : Paging) → Bits 12
+usedRootBits r = if Walk.topLevel r == PageLevel.paePdpt then 0xFF8 # 12 else 0x18 # 12
+
+-- The physical address of a guest-physical one. Without nested paging they are equal.
+unfoldable pub hostAddress : (a : PAddr) (kind : AccessKind) → Sem PAddr
+hostAddress a kind = do
+  if Option.isSome (Paging.nested (Regs-paging (← regs)))
+      then lift (Physical.translatePhysical a kind)
+      else pure a
+
+-- The top entries, if `r` loads them. APM 2 15.25.10, SDM 3C 32.4.6.2.
+unfoldable pub pdptes : (r : Paging) → Sem (List PageEntry)
+pdptes r = if ! Paging.usesPae r || Paging.usesNpt r then pure [] else do
+  table ← hostAddress (Walk.topTable r) AccessKind.read
+  when (! Paging-usesEpt r && Paging-onApicAccessPage r table) (stuck controlBlock)
+  when (! (← ask (virt (VirtReq.isRam table)))) (stuck memory)
+  parAll (List.map (λ i. load 64 (List.range' (table + 8 * i) 8)) (List.range 4))
+
+-- 32-bit paging with the upper half of CR3 set is not modelled where that half may count.
+unfoldable pub checkShortRoot : (r : Paging) → Sem Unit
+checkShortRoot r = do
+  let wide = r.cr0.pg && ! r.cr4.pae && r.cr3.frame >>> 20 != 0 # 40
+  stuckIf (wide && (← quirk Quirk.shortPagingWideRoot))
+
+-- The top entries with reserved bits.
+unfoldable pub badPdptes : (r : Paging) (top : List PageEntry) → Sem (List PageEntry)
+badPdptes r top = do
+  c ← cpu
+  pure (List.filter (λ e. PageEntry-hasReservedBit e c r PageLevel.paePdpt) top)
+
+unfoldable pub keepPdptes : (top : List PageEntry) → Sem Unit
+keepPdptes top = do
+  when (Paging-usesEpt (Regs-paging (← regs)) && ! List.isEmpty top)
+      (persist λ r. record r { virt.space.pdptes = top })
+
+unfoldable pub dropPdptes : Sem Unit
+dropPdptes = do when (Paging.usesPae (Regs-paging (← regs))) (ask (changeTlb TlbOp.dropPdptes))
+
+-- Run when an exception is raised (`Tlb.afterFault`). Faults in the second table are left to
+-- `TlbOp.settle`.
+unfoldable pub dropFaulted : Exception → Sem Unit
+dropFaulted (pageFault _ _ (PageFaultCause.nested _)) = pure tt
+dropFaulted (pageFault la acc _) = ask (changeTlb (TlbOp.faulted la acc))
+dropFaulted _ = pure tt
+
+-- Change the registers, then the cached translations. Older stores reach memory first.
+unfoldable pub changeTlbAfter : (change : Regs → Regs) (v : TlbOp) → Sem Unit
+changeTlbAfter change v = do fence Fence.drain; persist change; ask (changeTlb v); serialize

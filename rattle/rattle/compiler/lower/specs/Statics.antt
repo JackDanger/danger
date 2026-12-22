@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A static starts with the value that running its initializer returns.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.body.specs.Checking use is_well_formed
+from Rattle.body.specs.Erasure use LangItems, erase, erase_table
+from Rattle.body.specs.Lowering use function_ref, mir_ty, plain
+use Rattle.body.specs.Syntax
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.lower.specs.Items use Declares
+from Rattle.lower.specs.Known use Known
+from Rattle.lower.specs.Lang use lang_of
+from Rattle.lower.specs.Lowers use lowering, typed
+from Rattle.lower.specs.Order use function_uses, reached_from
+from Rattle.lower.specs.Refusals use ExplainsTerms, PointsToIntrinsic
+from Rattle.lower.types use context-Error as Error, context-Lowered as Lowered
+from Rattle.mir.specs.Items use static_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemStatic use Static
+from Rattle.mir.types use item-Declaration as Declaration-variants
+from Rattle.types.types use lang-LangItem as LangItem, table-Ty as Ty
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Expressions use pointer_to, read_callee
+from RattleDenotation.Operations use Invocation, Room, abort, call, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, add_terms, instantiate, part_of
+from RattleLanguage.Value use
+    Callee, Value, Values, aggregate, next_value, no_values, ptr, to_function, to_table, to_values
+from RattleLemmas.Quantifiers use All
+from RattleMachine.Fairness use IsFair, Terminates
+from RattleMachine.Machine use
+    Outcome, State, Steps, aborted, faulted, halted, returned, running, start, stopped
+from RattleMachine.Statics use Placement, initial_memory, value_of_constant
+from RattleMachine.Thread use Computation, Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Tree use root
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use Bool, cond, false, true
+from std.List use IsPrefix, List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, none, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## In MIR
+
+-- Each pointer to a function or a table may get another address, so this gives them all one.
+abbrev mutual
+  pub unplaced : Value → Value
+  unplaced (ptr record { address = address; provenance = to_function origin callee }) =
+      cond (eqb address origin) (pointer_to (λ at. to_function at callee) 0)
+        (ptr (record { address = address; provenance = to_function origin callee }))
+  unplaced (ptr record { address = address; provenance = to_table origin witness }) =
+      cond (eqb address origin) (pointer_to (λ at. to_table at witness) 0)
+        (ptr (record { address = address; provenance = to_table origin witness }))
+  unplaced (aggregate ty variant fields) = aggregate ty variant (all_unplaced fields)
+  unplaced it = it
+
+  pub all_unplaced : Values → Values
+  all_unplaced no_values = no_values
+  all_unplaced (next_value first rest) = next_value (unplaced first) (all_unplaced rest)
+
+mod _ (program : Program) (it : Mir.Static) where
+  -- What the loader encodes.
+  abbrev pub initial_value : Placement program.declarations.target → Option Value
+  initial_value placement =
+      let declarations = program.declarations in
+      bind (instantiate declarations (record { parameter_count = 0; terms = it.terms }) [])
+        λ environment.
+          value_of_constant program placement it.id
+            (record { declarations = declarations; environment = environment }) it.initial
+
+  -- A run may also lack room or a layout. Only a check of types rules out a fault.
+  abbrev pub IsInitial : Placement program.declarations.target → Outcome → Type 0
+  IsInitial placement (returned value) =
+      bind (initial_value placement) (λ initial. some (unplaced initial)) ≡ some (unplaced value)
+  IsInitial _ (aborted Mir.user_abort) = ⊥
+  IsInitial _ (aborted Mir.heap_overflow) = ⊥
+  IsInitial _ (aborted _) = ⊤
+  IsInitial _ faulted = ⊤
+  IsInitial _ stopped = ⊥
+
+  pub record Initializes (main : Invocation) : Type 0 where
+    pub returns :
+        (placement : Placement program.declarations.target) (first : State) (outcome : Outcome)
+        (trace : List Event)
+        → start main (initial_memory program placement) ≡ some first
+        → Steps program first (halted outcome trace)
+        → IsInitial placement outcome × (trace ≡ [])
+    -- No static's bytes change.
+    pub keeps :
+        (placement : Placement program.declarations.target) (memory : Memory) (first : State)
+        (threads : List Thread) (world : World)
+        → initial_memory program placement ≡ done memory
+        → start main (done memory) ≡ some first
+        → Steps program first (running threads world)
+        → IsPrefix memory world.memory
+    pub ends : Terminates program main (IsFair λ _. false)
+
+-- It touches nothing, and gives this value unless it faults or lacks room or a layout.
+pub data OnlyGives (value : Value) : Computation → Type 0 where
+  gives : {tree : Computation} → root tree ≡ ret value → OnlyGives value tree
+  faults : {tree : Computation} → root tree ≡ fault → OnlyGives value tree
+  overflows : {tree : Computation} (next : ⊥ → Computation)
+      → root tree ≡ op (inl (abort Mir.type_overflow)) next
+      → OnlyGives value tree
+  reserves : {tree : Computation} (room : Room) (next : Unit {0} → Computation)
+      → root tree ≡ op (inl (reserve room)) next
+      → OnlyGives value (next tt)
+      → OnlyGives value tree
+
+abbrev pub Joins : Program → Callee → Type 0
+Joins program callee =
+    (operands : List Value) (result : Concrete)
+    → OnlyGives (aggregate result 0 (to_values operands))
+        (enter program (call callee operands result))
+
+-- ## A typed body and its MIR
+
+-- A construct of this type gives its aggregate, as only a union's would not.
+abbrev pub IsFlat : Context → Mir.Ty → Type 0
+IsFlat context ty =
+    (own : Concrete) → concrete context ty ≡ some own
+    → has_overlaid_fields context.declarations own ≡ false
+
+-- What builds an aggregate builds no union, whose construct gives its bytes.
+abbrev pub FlatAt :
+    LangItems → Syntax.Function → Context → Types.Ty → Syntax.Rvalue → Type 0
+FlatAt lang f context ty (Syntax.construct _ _) = IsFlat context (mir_ty lang f plain ty)
+FlatAt lang f context ty (Syntax.reborrow _) = IsFlat context (mir_ty lang f plain ty)
+FlatAt lang f context ty (Syntax.to_slice _ _) = IsFlat context (mir_ty lang f plain ty)
+FlatAt _ _ _ _ _ = ⊤
+
+-- An assignment that folds to an aggregate builds no union.
+abbrev pub BuildsFlat : LangItems → Syntax.Function → Context → Syntax.Statement → Type 0
+BuildsFlat lang f context (Syntax.assign x value) =
+    (ty : Types.Ty) → Syntax.type_of f (Syntax.variable x) ≡ some ty
+    → FlatAt lang f context ty value
+BuildsFlat _ _ _ _ = ⊤
+
+-- The context a folded body runs in, for these generic arguments.
+abbrev pub folding_context : LangItems → Syntax.Function → Program → List Concrete → Context
+folding_context lang f program arguments = record {
+  declarations = program.declarations;
+  environment =
+      add_terms program.declarations.target
+        (part_of program.declarations program.declarations.limits.max_type_depth)
+        (erase_table lang f.table).terms (map some arguments);
+}
+
+-- The library's trait for coercions to a `dyn`, and its function that makes a pointer to C code.
+pub record Constructors : Type 1 where
+  pub IsCoercion : (trait : ℕ) → Type 0
+  pub IsWrapper : (function : ℕ) → Type 0
+
+mod _ (lang : LangItems) (library : Constructors) (f : Syntax.Function) where
+  abbrev pub IsDynReference : Syntax.Variable → Type 0
+  IsDynReference x = elim (bind (Syntax.type_of f (Syntax.variable x)) (Types.term_at f.table)) [
+    | some (Types.named id _) ↦ (id ≡ lang.ref_dyn) ⊎ (id ≡ lang.mut_dyn)
+    | _ ↦ ⊥
+  ]
+
+  abbrev pub IsConstructor : (destination : Syntax.Variable) → Syntax.Callee → Type 0
+  IsConstructor x (Syntax.method _ trait _ _) = library.IsCoercion trait × IsDynReference x
+  IsConstructor _ (Syntax.function id _) = library.IsWrapper id
+  IsConstructor _ _ = ⊥
+
+  abbrev pub HasBody : Syntax.Callee → Type 0
+  HasBody (Syntax.function id _) = lang.intrinsics id ≡ none
+  HasBody _ = ⊤
+
+  mod _ (lowered : Mir.Function) where
+    -- What those three functions do. Nothing is assumed of other impls.
+    abbrev pub CallsPlainly : Program → (arguments : List Concrete) → Syntax.Statement → Type 0
+    CallsPlainly program arguments (Syntax.call x callee _) =
+        IsConstructor x callee
+        → HasBody callee
+          × ((found : Callee)
+              → bind (context_of program.declarations lowered arguments)
+                  (λ context. read_callee context (λ _. none) (function_ref lang f plain callee))
+                ≡ some found
+              → Joins program found)
+    CallsPlainly _ _ _ = ⊤
+
+    -- In any program, and at any generic arguments.
+    abbrev pub RunsTo : Mir.Static → Type 0
+    RunsTo it =
+        (program : Program) (entry : ℕ) (arguments : List Concrete) (result : Concrete)
+        → program.functions entry ≡ some lowered
+        → All (CallsPlainly program arguments) (Syntax.statements f.body)
+        → All (BuildsFlat lang f (folding_context lang f program arguments))
+            (Syntax.statements f.body)
+        → Initializes program it (call (record { id = entry; generic_args = arguments }) [] result)
+
+-- ## A stored body
+
+abbrev pub constructors_of : Known → Constructors
+constructors_of known = record {
+  IsCoercion = λ trait. known.lang LangItem.FromSized ≡ Some trait;
+  IsWrapper = λ function. known.lang LangItem.ExternFnNew ≡ Some function;
+}
+
+mod _ (known : Known) (f : Function) where
+  abbrev pub used : List Ty
+  used = reached_from known f.generics f.table (function_uses f)
+
+  abbrev pub generics : Mir.Generics
+  generics = erase_table (lang_of known f.table) (typed known f).table
+
+  -- A constant has its impl's parameters. Each becomes `()`.
+  abbrev pub closed_terms : List Mir.Term
+  closed_terms = replicate generics.parameter_count (Mir.type_term Mir.unit) ++ generics.terms
+
+  pub record IsStaticOf (id : ℕ) (writable : Bool) (it : Mir.Static) : Type 0 where
+    pub has_id : it.id ≡ id
+    pub is_writable : it.writable ≡ writable
+    pub terms : it.terms ≡ closed_terms
+    pub type : it.type ≡ erase (lang_of known f.table) (typed known f).table (typed known f).result
+    pub runs : (lowered : Mir.Function)
+        → lowering known f ≡ some lowered
+        → is_well_formed (lang_of known f.table) (typed known f) false ≡ true
+        → RunsTo (lang_of known f.table) (constructors_of known) (typed known f) lowered it
+
+  pub record DeclaresStatic (id : ℕ) (writable : Bool) (old new : Lowered) : Type 0 where
+    pub declared : Static
+    pub declares : Declares old new [ (id, Declaration-variants.Static declared) ]
+    pub is_static : IsStaticOf id writable (static_of declared)
+    pub has_terms : (error : Error) → ¬ ExplainsTerms known f.generics f.table used error
+
+  -- The first two have no stated cause. After the first, the caller runs the body instead.
+  abbrev pub RefusesStatic : Error → Type 0
+  RefusesStatic Error.NotConstant = ⊤
+  RefusesStatic Error.StaticTooLarge = ⊤
+  RefusesStatic Error.GenericStatic = 0 < generics.parameter_count
+  RefusesStatic other =
+      ExplainsTerms known f.generics f.table used other ⊎ PointsToIntrinsic known f other

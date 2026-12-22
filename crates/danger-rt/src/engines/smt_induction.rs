@@ -1,0 +1,243 @@
+//! Induction for a caller-supplied SMT-LIB transition relation and predicate.
+//! The caller owns the state encoding and the correspondence between the
+//! current and next predicates. See docs/formal-induction.md.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtResult {
+    Proved,
+    Counterexample(String),
+    /// Missing solver, unsupported input, unknown result or failed protocol.
+    Unavailable,
+}
+
+/// Check the two induction obligations using independent solver contexts.
+///
+/// Supply declarations for current and next state, then one SMT term for
+/// each of the initial condition, transition relation and two predicates.
+/// A counterexample to closure need not be reachable from the initial state.
+pub fn prove_inductive(
+    logic: &str,
+    declarations: &str,
+    init: &str,
+    trans: &str,
+    inv_cur: &str,
+    inv_next: &str,
+) -> SmtResult {
+    if logic.is_empty()
+        || !logic.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !forms(declarations).is_some_and(|decls| decls.iter().all(|d| declaration(d)))
+        || ![init, trans, inv_cur, inv_next].into_iter().all(single_term)
+    {
+        return SmtResult::Unavailable;
+    }
+    let header = format!("(set-logic {logic})\n{declarations}\n");
+    let base = format!("{header}(assert {init})\n(assert (not {inv_cur}))\n(check-sat)");
+    match run_z3(&base) {
+        SmtResult::Counterexample(m) => return SmtResult::Counterexample(format!("base case failed: {m}")),
+        SmtResult::Unavailable => return SmtResult::Unavailable,
+        SmtResult::Proved => {}
+    }
+
+    let step = format!("{header}(assert {inv_cur})\n(assert {trans})\n(assert (not {inv_next}))\n(check-sat)");
+    match run_z3(&step) {
+        SmtResult::Counterexample(m) => SmtResult::Counterexample(format!("inductive step CTI: {m}")),
+        other => other,
+    }
+}
+
+// Keep the solver protocol under our control. Accept a conservative subset
+// of SMT-LIB without strings, quoted symbols or comments, so delimiters always
+// have their literal meaning. Z3 checks sorts and expression syntax.
+fn forms(text: &str) -> Option<Vec<&str>> {
+    let mut result = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'"' | b'|' | b';' | 0 => return None,
+            b'(' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    result.push(&text[start..=i]);
+                }
+            }
+            _ if depth == 0 && !b.is_ascii_whitespace() => return None,
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(result)
+}
+
+fn single_term(text: &str) -> bool {
+    let text = text.trim();
+    if text.starts_with('(') {
+        return forms(text).is_some_and(|terms| terms.len() == 1);
+    }
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.!?$".contains(&b))
+}
+
+fn head(form: &str) -> &str {
+    form[1..form.len() - 1].split_ascii_whitespace().next().unwrap_or("")
+}
+
+fn declaration(form: &str) -> bool {
+    matches!(
+        head(form),
+        "declare-const"
+            | "declare-fun"
+            | "declare-sort"
+            | "declare-datatype"
+            | "declare-datatypes"
+            | "define-fun"
+            | "define-sort"
+    )
+}
+
+fn prepare(smt: &str) -> Option<String> {
+    let mut commands = forms(smt)?;
+    if commands.last() == Some(&"(get-model)") {
+        commands.pop();
+    }
+    if commands.pop()? != "(check-sat)" {
+        return None;
+    }
+    if !commands.iter().all(|c| declaration(c) || matches!(head(c), "set-logic" | "assert")) {
+        return None;
+    }
+    Some(format!("{}\n(check-sat)\n(echo \"done\")\n", commands.join("\n")))
+}
+
+/// Run a single SMT-LIB query consisting of a logic selection, declarations
+/// and assertions followed by `(check-sat)` and an optional `(get-model)`.
+/// Z3's `-model` emits a model only after `sat`. An unconditional get-model
+/// after `unsat` would force a solver error even on a valid proof.
+pub fn run_z3(smt: &str) -> SmtResult {
+    let Some(query) = prepare(smt) else {
+        return SmtResult::Unavailable;
+    };
+    let Ok(mut child) = Command::new("z3")
+        .args(["-in", "-smt2", "-model", "-T:5"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return SmtResult::Unavailable;
+    };
+    let mut input = child.stdin.take().expect("piped z3 stdin");
+    // Drain both streams while writing, even if Z3 rejects a large script.
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(query.as_bytes()));
+        let result = child.wait_with_output();
+        writer.join().ok()?.ok()?;
+        result.ok()
+    });
+    let Some(output) = output else {
+        return SmtResult::Unavailable;
+    };
+    verdict(output.status.success(), &output.stderr, &output.stdout)
+}
+
+fn verdict(success: bool, stderr: &[u8], stdout: &[u8]) -> SmtResult {
+    if !success || !stderr.is_empty() || !stdout.ends_with(b"\n") {
+        return SmtResult::Unavailable;
+    }
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return SmtResult::Unavailable;
+    };
+    let text = text.replace("\r\n", "\n");
+    if text == "unsat\ndone\n" {
+        return SmtResult::Proved;
+    }
+    if let Some(model) = text.strip_prefix("sat\ndone\n") {
+        let Some(items) = forms(model) else { return SmtResult::Unavailable };
+        if let [outer] = items.as_slice() {
+            let definitions = &outer[1..outer.len() - 1];
+            if forms(definitions).is_some_and(|defs| defs.iter().all(|d| head(d) == "define-fun")) {
+                return SmtResult::Counterexample(model.trim().to_owned());
+            }
+        }
+    }
+    SmtResult::Unavailable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_a_complete_single_query_and_clean_solver_exit() {
+        let proof = b"unsat\ndone\n";
+        assert_eq!(verdict(true, b"", proof), SmtResult::Proved);
+        assert_eq!(verdict(false, b"", proof), SmtResult::Unavailable);
+        assert_eq!(verdict(true, b"diagnostic", proof), SmtResult::Unavailable);
+        for i in 0..proof.len() {
+            assert_eq!(verdict(true, b"", &proof[..i]), SmtResult::Unavailable);
+        }
+        for reply in [
+            "unknown\ndone\n",
+            "unsat\nsat\ndone\n",
+            "unsat\ndone\n(error)\n",
+            "sat\ndone\n",
+            "sat\ndone\n(error)\n",
+            "sat\ndone\n((error))\n",
+            "sat\ndone\nunknown\n",
+            "sat\ndone\n(\n(define-fun x () Int 0)\n",
+        ] {
+            assert_eq!(verdict(true, b"", reply.as_bytes()), SmtResult::Unavailable);
+        }
+    }
+
+    #[test]
+    fn command_boundaries_cannot_be_spoofed() {
+        for script in [
+            "(echo \"unsat\")",
+            "(check-sat) (check-sat)",
+            "(assert false) (check-sat) (exit)",
+            "(assert false) (check-sat) (assert true)",
+            "(assert true) (check-sat",
+        ] {
+            assert!(prepare(script).is_none());
+        }
+        assert!(!single_term("true) (assert false) (assert true"));
+        assert_eq!(
+            prove_inductive("QF_LIA", "(assert false)", "true", "true", "false", "false"),
+            SmtResult::Unavailable
+        );
+    }
+
+    #[test]
+    fn proves_two_variable_invariant_and_catches_both_failures_with_z3() {
+        if Command::new("z3").arg("--version").output().is_err() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let decl = "(declare-const a Int) (declare-const b Int) (declare-const a2 Int) (declare-const b2 Int)";
+        let init = "(and (= a 0) (= b 0))";
+        let trans = "(and (= a2 (+ a 1)) (= b2 (+ b 1)))";
+        let inv = "(and (>= a 0) (= a b))";
+        let inv2 = "(and (>= a2 0) (= a2 b2))";
+        assert_eq!(prove_inductive("QF_LIA", decl, init, trans, inv, inv2), SmtResult::Proved);
+
+        let base = prove_inductive("QF_LIA", decl, init, trans, "(> a 0)", "(> a2 0)");
+        assert!(
+            matches!(base, SmtResult::Counterexample(ref m) if m.contains("base case") && m.contains("define-fun"))
+        );
+        let step = prove_inductive("QF_LIA", decl, init, trans, "(<= a 5)", "(<= a2 5)");
+        assert!(matches!(step, SmtResult::Counterexample(ref m) if m.contains("CTI") && m.contains("define-fun")));
+
+        // The bit-vector equivalence checker asks for a model on both paths.
+        assert_eq!(run_z3("(assert false)\n(check-sat)\n(get-model)"), SmtResult::Proved);
+        assert!(matches!(run_z3("(assert true)\n(check-sat)\n(get-model)"), SmtResult::Counterexample(_)));
+        assert_eq!(run_z3("(assert false)\n(assert undeclared)\n(check-sat)"), SmtResult::Unavailable);
+    }
+}

@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the model's operations on an address space do to its layout.
+--
+-- This restates a few lines of the model's `Linux/Mm/Pages.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use IsFree, Rewrites, contains_is
+from Rattle.linux.specs.Lemmas.Follows.Space use layout_with
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, if◌then◌else◌, ◌==◌
+use X86.Std.List
+use X86.Std.Option
+from X86User.Linux.Interface use AllocVerdict
+from X86User.Linux.Mm.Allocator use AllocRequest-removed
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use anywhere, nowhere
+from X86User.Linux.Mm.Pages use
+    editPages, mapFresh, mappingOf, readWrite, setForkAdvice, setPageState, setRightsExact, unmap,
+    updatePages, updateTotals
+from X86User.Linux.Mm.Placement use
+    AllocRequest-fits, AllocRequest-inRoom, AllocRequest-outcome, AllocRequest-place, State-fits
+from X86User.Linux.Mm.Stack use liftStack, setAsideFrames
+from X86User.Linux.State use
+    AllocRequest, FileMap, FutexKey, MmState, PageMap, PageRange, PageState, PiLock, State,
+    SyscallArgs, UserPage, VdsoMap, eqPageState
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- All else of it that a scene depends on, apart from its history.
+pub record Rest : Type 0 where
+  pub files : List FileMap
+  pub faults : List (U64 × Buffer)
+  pub queue : List (ℕ × FutexKey)
+  pub locks : List PiLock
+  pub stack_limit : ℕ
+  pub shared : Table.Table ℕ Bool
+
+abbrev pub rest_of : MmState → Rest
+rest_of mm = record {
+  files = mm.files;
+  faults = mm.expectedFaults;
+  queue = mm.futexQueue;
+  locks = mm.piLocks;
+  stack_limit = toNat mm.stack.limit;
+  shared = mm.shared;
+}
+
+abbrev update_one : (ℕ → Option UserPage → Option UserPage) → PageMap → ℕ → PageMap
+update_one f pages page = Table.set pages page (f page (Table.get pages page))
+
+updates_each :
+    (f : ℕ → Option UserPage → Option UserPage) (count first : ℕ) (pages : PageMap) (page : ℕ)
+    → Table.get (List.foldl (update_one f) pages (List.range' first count)) page
+      ≡ cond
+          (leb first page && ltb page (first + count))
+          (f page (Table.get pages page))
+          (Table.get pages page)
+updates_each _ zero _ _ _ = grind_qf
+updates_each f (suc count) first pages page =
+    updates_each f count (suc first) (update_one f pages first) page
+    ∙ grind_qf only (Table.get_set pages first page (f first (Table.get pages first)))
+
+pub updated_page :
+    (part : PageRange) (f : ℕ → Option UserPage → Option UserPage) (mm : MmState) (page : ℕ)
+    → Table.get (updatePages part f mm).pages page
+      ≡ cond
+          (PageRange.contains part page)
+          (f page (Table.get mm.pages page))
+          (Table.get mm.pages page)
+unfolding updatePages updateTotals
+updated_page part f mm page =
+    rw (contains_is part page) (updates_each f part.count part.first mm.pages page)
+
+pub edited_page : (part : PageRange) (f : ℕ → UserPage → UserPage) (mm : MmState) (page : ℕ)
+    → Table.get (editPages part f mm).pages page
+      ≡ cond
+          (PageRange.contains part page)
+          (Option.map
+            (λ (it : UserPage). record (f page it) { frame = it.frame })
+            (Table.get mm.pages page))
+          (Table.get mm.pages page)
+unfolding editPages
+edited_page part f mm page = rw (contains_is part page) (
+    updates_each (λ at. Option.map λ (it : UserPage). record (f at it) { frame = it.frame })
+      part.count part.first mm.pages page)
+
+-- Unfolding these shows the fields that an operation leaves alone.
+unfoldable pub page_updates : Unit {0}
+unfolding updatePages editPages updateTotals unmap mapFresh setPageState setRightsExact
+    setForkAdvice
+page_updates = tt
+
+pub unmap_rewrites : (vdso : VdsoMap) (part : PageRange) (mm : MmState)
+    → Rewrites part (λ _. none) (layout_with vdso mm) (layout_with vdso (unmap part mm))
+unfolding page_updates
+unmap_rewrites _ part mm = record {
+  same_vdso = refl;
+  pages = updated_page part (λ _ _. none) mm;
+  exact = λ _ _. refl;
+}
+
+abbrev pub with_state : List PageState → PageState → Option UserPage → Option UserPage
+with_state old new found =
+    Option.map
+      (λ (it : UserPage). record it {
+        state = if List.contains old it.state then new else it.state;
+      })
+      found
+
+pub state_rewrites :
+    (vdso : VdsoMap) (part : PageRange) (old : List PageState) (new : PageState) (mm : MmState)
+    → Rewrites part
+        (λ page. with_state old new (Table.get mm.pages page))
+        (layout_with vdso mm)
+        (layout_with vdso (setPageState part old new mm))
+unfolding page_updates
+state_rewrites _ part old new mm = record {
+  same_vdso = refl;
+  pages = λ page.
+      rw (contains_is part page)
+        (updates_each (λ _. with_state old new) part.count part.first mm.pages page);
+  exact = λ _ _. refl;
+}
+
+abbrev pub set_aside : PageRange → MmState → MmState
+set_aside part mm =
+    setPageState part [ PageState.normal ] PageState.inTransition (mapFresh part readWrite mm)
+
+pub changes_state : (frame : ℕ)
+    → (with_state
+          [ PageState.normal ]
+          PageState.inTransition
+          (some (mappingOf readWrite frame PageState.normal))
+        ≡ some (mappingOf readWrite frame PageState.inTransition))
+      × (with_state
+            [ PageState.inTransition ]
+            PageState.normal
+            (some (mappingOf readWrite frame PageState.inTransition))
+          ≡ some (mappingOf readWrite frame PageState.normal))
+unfolding mappingOf
+changes_state _ = (refl, refl)
+
+fresh_page : (part : PageRange) (mm : MmState) (page : ℕ)
+    → Table.get (mapFresh part readWrite mm).pages page
+      ≡ cond
+          (PageRange.contains part page)
+          (some (mappingOf readWrite (mm.nextFrame + page - part.first) PageState.normal))
+          (Table.get mm.pages page)
+unfolding mapFresh setRightsExact setForkAdvice
+fresh_page part mm =
+    updated_page part
+      (λ page _. some (mappingOf readWrite (mm.nextFrame + page - part.first) PageState.normal)) mm
+
+both_updates :
+    (inside : Bool) (f : Option UserPage → Option UserPage) (first last old : Option UserPage)
+    → f first ≡ last
+    → cond inside (f (cond inside first old)) (cond inside first old) ≡ cond inside last old
+both_updates true _ _ _ _ same = same
+both_updates false _ _ _ _ _ = refl
+
+pub sets_only : (f : ℕ → Bool) (count first : ℕ) (table : Table.Table ℕ Bool) (page : ℕ)
+    → leb first page && ltb page (first + count) ≡ false
+    → Table.get (List.foldl (λ it at. Table.set it at (f at)) table (List.range' first count)) page
+      ≡ Table.get table page
+sets_only _ zero _ _ _ _ = refl
+sets_only f (suc count) first table page outside =
+    sets_only f count (suc first) (Table.set table first (f first)) page (grind_qf only outside)
+    ∙ grind_qf only (outside, Table.get_set table first page (f first))
+
+pub set_aside_rewrites : (vdso : VdsoMap) (part : PageRange) (mm : MmState)
+    → Rewrites part
+        (λ page.
+          some (mappingOf readWrite (mm.nextFrame + page - part.first) PageState.inTransition))
+        (layout_with vdso mm)
+        (layout_with vdso (set_aside part mm))
+unfolding page_updates PageRange.set
+set_aside_rewrites vdso part mm = record {
+  same_vdso = refl;
+  pages = λ page.
+      let change = with_state [ PageState.normal ] PageState.inTransition in
+      (state_rewrites vdso part [ PageState.normal ] PageState.inTransition
+          (mapFresh part readWrite mm)).pages
+        page
+      ∙ ap (λ it. cond (PageRange.contains part page) (change it) it) (fresh_page part mm page)
+      ∙ both_updates (PageRange.contains part page) change _ _ (Table.get mm.pages page)
+          (changes_state (mm.nextFrame + page - part.first)).0;
+  exact = λ page outside.
+      sets_only (λ _. true) part.count part.first mm.rightsExact page (rw contains_is at outside);
+}
+
+-- `liftStack`, with the fields that it may change in view.
+abbrev pub lifted : AllocRequest → MmState → MmState
+lifted wanted mm =
+    let new = liftStack (PageRange.contains (AllocRequest-removed wanted)) mm in
+    record mm {
+      nextFrame = new.nextFrame;
+      immovable = new.immovable;
+      stack.low = new.stack.low;
+      stack.frames = new.stack.frames;
+    }
+
+mod _ (wanted : AllocRequest) (mm : MmState) where
+  unfolding liftStack setAsideFrames
+
+  pub only_stack :
+      liftStack (PageRange.contains (AllocRequest-removed wanted)) mm ≡ lifted wanted mm
+  only_stack = grind_qf
+
+  pub frames_rise : mm.nextFrame ≤ (lifted wanted mm).nextFrame
+  frames_rise = grind_qf
+
+  pub not_lifted :
+      AllocRequest-removed wanted ≡ nowhere
+      → liftStack (PageRange.contains (AllocRequest-removed wanted)) mm ≡ mm
+  not_lifted same =
+      let outside : PageRange.contains nowhere mm.stack.low ≡ false =
+        unfold PageRange.contains nowhere in grind_qf in
+      rw (same, outside)
+
+-- ## Where a mapping goes
+
+pub all_from : (test : ℕ → Bool) (count first page : ℕ)
+    → List.all (List.range' first count) test ≡ true
+    → first ≤ page
+    → page < first + count
+    → test page ≡ true
+all_from _ zero _ _ _ low high = absurd omega
+all_from test (suc count) first page holds low high =
+    grind_qf (all_from test count (suc first) page)
+
+fitting_is_free : (vdso : VdsoMap) (part : PageRange) (kernel : State) (is_hint : Bool)
+    → State-fits kernel (if is_hint then [ nowhere, nowhere ] else []) part ≡ true
+    → 0 < part.first × part.first + part.count < 2 ^ 35
+    → IsFree (layout_with vdso kernel.mm) part
+unfolding State-fits PageRange.contains nowhere
+fitting_is_free _ part kernel is_hint fitting in_room = record {
+  in_bounds = in_room;
+  is_empty = λ page inside.
+      let test : ℕ → Bool = λ it.
+        List.any (if is_hint then [ nowhere, nowhere ] else []) (λ old. PageRange.contains old it)
+        || Option.isNone (Table.get kernel.pages it) in
+      grind_qf only (
+        all_from test part.count part.first page (grind_qf only fitting) (grind_qf only inside)
+          (grind_qf only inside));
+}
+
+pub place_is_free :
+    (kernel : State) (cause : SyscallArgs) (hint part : PageRange) (vdso : VdsoMap)
+    (verdict : AllocVerdict)
+    → AllocRequest-outcome kernel
+        (AllocRequest.map cause nowhere nowhere hint (some anywhere))
+        verdict
+      ≡ some part
+    → IsFree (layout_with vdso kernel.mm) part × (part.count ≡ hint.count)
+unfolding AllocRequest-outcome AllocRequest-place AllocRequest-fits AllocRequest-inRoom anywhere
+place_is_free kernel _ hint part vdso (AllocVerdict.allow first) found =
+    (fitting_is_free vdso part kernel (part.first == hint.first) (grind_qf only found)
+        (grind_qf only found, grind_qf only found),
+      grind_qf only found)
+place_is_free _ _ _ _ _ (AllocVerdict.refuse _) found = absurd (none-ne-some _ found)

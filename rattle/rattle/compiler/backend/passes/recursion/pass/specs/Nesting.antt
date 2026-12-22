@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds between the steps that rewrite nested bodies.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.mir.specs.Bodies use Body as Packed, append, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.recursion.specs.Moving use GathersInVariable
+from Rattle.recursion.specs.Steps use
+    Advanced, Counted, Pushed, Turning, TurningStatement, Writing, WritingArms, WroteBody,
+    WroteFirst
+from Rattle.recursion.types use
+    nesting-Inner as Inner, nesting-Partway as Partway, nesting-Switch as Switch,
+    owed-Level as Level, turn-Turner as Turner
+from Rattle.stack.specs.Machine use Contract, Goes
+from Rattle.stack.types use step-Step as Step
+from RattleLanguage.Syntax use Body, Statement, block, loop, skip, switch, ◌⨾◌
+from RattleRecursion.Turning use calls_in, calls_in_body, destination_of
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub at_arm : Switch → (keys : List ℕ) → Packed → Switch
+at_arm later keys body = record later { left = record { keys = keys; body = body } ∷ later.left }
+
+abbrev pub IsNextArm : Switch → Packed → Inner → Type 0
+IsNextArm it body (Inner.Arm later keys) = it ≡ at_arm later keys body
+IsNextArm it body (Inner.Otherwise test written) =
+    it ≡ record { test = test; written = written; left = []; otherwise = body }
+IsNextArm _ _ _ = ⊥
+
+abbrev pub IsFirstBody : Statement → Packed → Inner → Type 0
+IsFirstBody it body Inner.Block = it ≡ block (body_of body)
+IsFirstBody it body Inner.Loop = it ≡ loop (body_of body)
+IsFirstBody it body (Inner.OnTrue test on_false) =
+    it ≡ Statement.cond (operand_of test) (body_of body) (body_of on_false)
+IsFirstBody it body inner =
+    (whole : Switch) × IsNextArm whole body inner
+    × (whole.written ≡ [])
+    × (it ≡ switch (operand_of whole.test) (arms_with body_of whole.left whole.otherwise))
+
+abbrev pub Task : Type 0
+Task = Packed × ℕ
+
+-- How far the task that started at `old` has come.
+abbrev pub Progress : Type 1
+Progress = (old : Turner) → Task → Type 0
+
+abbrev pub IsOf : Partway → Progress
+IsOf it old task = (it.depth ≡ task.1) × (it.known ≡ length old.assigned)
+
+abbrev pub IsPartway : (now : Turner) → Partway → Progress
+IsPartway now it old task =
+    IsOf it old task × Writing old now it.depth (body_of task.0) (body_of it.rest) (body_of it.out)
+
+abbrev pub IsWritten : (now : Turner) → Partway → Progress
+IsWritten now it old task =
+    IsOf it old task
+    × Advanced old now (calls_in_body (body_of task.0))
+    × Turning old it.depth (body_of task.0) (body_of it.out)
+
+-- The statement is next, and `pushed` has a level for those after it.
+pub record IsAt (pushed : Turner) (it : Statement) (outer : Partway) (old : Turner) (task : Task)
+    : Type 0 where
+  pub is_of : IsOf outer old task
+  pub assigns_nothing : destination_of it ≡ none
+  pub base : Turner
+  pub has_level : Pushed base pushed (Level.Rest outer.rest)
+  pub goes_on : (later : Turner) (after : Body)
+      → WroteFirst base later outer.depth it (body_of outer.rest) (body_of outer.out) after
+      → Writing old later outer.depth (body_of task.0) (body_of outer.rest) after
+
+abbrev pub IsTurned : (now : Turner) (outer : Partway) → Progress
+IsTurned now outer old task =
+    (pushed : Turner) × (it : Statement) × (written : Statement) × (before : Packed) × IsAt pushed
+      it (record outer { out = before }) old task
+    × Counted pushed now (calls_in it)
+    × TurningStatement pushed outer.depth it written
+    × (body_of outer.out ≡ append (body_of before) (written ⨾ skip))
+
+abbrev pub IsAmongArms : (now : Turner) → Switch → (outer : Partway) → Progress
+IsAmongArms now it outer old task =
+    (pushed : Turner) × (whole : List Arm) × IsAt pushed
+      (switch (operand_of it.test) (arms_with body_of whole it.otherwise)) outer old task
+    × ((last : Packed)
+        → WritingArms pushed now outer.depth whole it.left it.written it.otherwise last)
+
+-- This body of a statement is next.
+abbrev pub IsBefore : (now : Turner) → Packed → Inner → (outer : Partway) → Progress
+IsBefore now body Inner.Block = IsAt now (block (body_of body))
+IsBefore now body Inner.Loop = IsAt now (loop (body_of body))
+IsBefore now body (Inner.OnTrue test on_false) =
+    IsAt now (Statement.cond (operand_of test) (body_of body) (body_of on_false))
+IsBefore now body (Inner.OnFalse test written) = λ outer old task.
+    (pushed : Turner) × (on_true : Body) × IsAt pushed
+      (Statement.cond (operand_of test) on_true (body_of body)) outer old task
+    × WroteBody pushed now outer.depth on_true (Some written)
+IsBefore now body (Inner.Arm later keys) = IsAmongArms now (at_arm later keys body)
+IsBefore now body (Inner.Otherwise test written) =
+    IsAmongArms now (record { test = test; written = written; left = []; otherwise = body })
+
+-- How a body's turner and depth come from those of its statement.
+abbrev pub GoesInto : Inner → (outside inside : Turner × ℕ) → Type 0
+GoesInto Inner.Block outside inside =
+    Pushed outside.0 inside.0 Level.Block × (inside.1 ≡ outside.1 + 1)
+GoesInto Inner.Loop outside inside =
+    Pushed outside.0 inside.0 Level.Loop × (inside.1 ≡ outside.1 + 1)
+GoesInto _ outside inside = inside ≡ outside
+
+abbrev pub Gathers : Turner → Type 0
+Gathers it = GathersInVariable it.header.now it.walk.join
+
+abbrev pub turning : Contract {0} Turner Task (Inner × Partway) (Option Packed)
+turning = record {
+  Pre = λ now _. Gathers now;
+  Post = λ old task new written. WroteBody old new task.1 (body_of task.0) written;
+  Awaits = λ frame old task middle inner.
+      (before : Turner) × IsBefore before inner.0 frame.0 frame.1 old task
+      × GoesInto frame.0 (before, frame.1.depth) (middle, inner.1)
+      × Gathers middle;
+}
+
+abbrev pub Leads : Progress → (new : Turner) → Step Task (Inner × Partway) (Option Packed) → Type 0
+Leads HasCome new step =
+    (old : Turner) (task : Task) → HasCome old task → Goes turning old task new step

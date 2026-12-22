@@ -1,0 +1,183 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a run takes and gives.
+
+use crate::denotation::frame::Frame;
+use crate::machine::view::ThreadId;
+use crate::machine::world::World;
+use crate::outcome::Outcome;
+use base::ItemId;
+use limits::{EffortConfig, Limit};
+use mir::{PackedDeclaration, Statement};
+use std::fmt;
+
+#[derive(Drop)]
+pub struct Options {
+    /// Decides every choice, so runs with the same options are the same.
+    pub seed: u64,
+    pub stdin: Vec<u8>,
+    /// Whether the program may read its arguments and environment, which are empty.
+    pub has_inputs: bool,
+    /// The system calls that a program may make. One that isn't simulated ends the run, but is no fault.
+    pub system_calls: Vec<String>,
+    /// Whether reads and writes may be short or interrupted, and maps and spawns refused.
+    pub is_unreliable: bool,
+    /// Whether each new NaN is the usual one, as in a constant, instead of any.
+    pub has_one_nan: bool,
+    /// A static that holds a value of this type can change while the program runs.
+    pub cell_type: Option<ItemId>,
+    /// Whether a run that computes a value may read such a static's first value.
+    pub may_read_cells: bool,
+    /// The run's limits. A step starts a statement or leaves a body.
+    pub limits: EffortConfig,
+    /// Whether the heap crate's allocations are blocks of the interpreter's own instead of its
+    /// pages: each object is a block, so a use of a freed one is a fault, and none of the heap's
+    /// code runs.
+    pub models_heap: bool,
+}
+
+impl Options {
+    pub fn new() -> Self {
+        Options {
+            seed: 0,
+            stdin: Vec::new(),
+            has_inputs: false,
+            system_calls: Vec::new(),
+            is_unreliable: false,
+            has_one_nan: false,
+            cell_type: None,
+            may_read_cells: true,
+            limits: EffortConfig::default(),
+            models_heap: false,
+        }
+    }
+}
+
+/// A statement that was running.
+#[derive(Drop)]
+pub(crate) struct BacktraceLine {
+    thread: ThreadId,
+    function: String,
+    path: Vec<usize>,
+    statement: &'static str,
+}
+
+impl BacktraceLine {
+    pub(crate) fn new(thread: ThreadId, frame: &Frame<'_>) -> Self {
+        let statement = match frame.statement() {
+            Some(statement) => kind_of(&statement),
+            None => "the start or end of a body",
+        };
+        BacktraceLine {
+            thread,
+            function: String::from(frame.name()),
+            path: frame.path(),
+            statement,
+        }
+    }
+}
+
+fn kind_of(statement: &Statement<'_>) -> &'static str {
+    match statement {
+        Statement::Assign(..) => "an assignment",
+        Statement::Store(..) => "a store",
+        Statement::Vector(..) => "a vector operation",
+        Statement::Bulk(..) => "an operation on bytes",
+        Statement::Call(..) => "a call",
+        Statement::ReadConstant(..) => "a read of a constant",
+        Statement::WithStorage(..) => "a body with storage",
+        Statement::WithWitness(..) => "a body with a witness",
+        Statement::Cond(..) => "a branch",
+        Statement::Switch(..) => "a switch",
+        Statement::Block(_) => "a block",
+        Statement::Loop(_) => "a loop",
+        Statement::Exit(_) => "an exit",
+        Statement::Return(_) => "a return",
+        Statement::Label(_) => "a label",
+        Statement::Abort(_) => "an abort",
+        Statement::Unreachable => "unreachable code",
+    }
+}
+
+/// A finished run that was to compute a value.
+#[derive(Drop)]
+pub struct Computation {
+    pub value: Result<PackedDeclaration, Outcome>,
+    pub steps: u64,
+    /// The names of the functions that it stopped in, with the innermost first.
+    pub calls: Vec<String>,
+    /// Whether it gave a NaN its bits, for which a processor may choose others.
+    pub has_chosen_nan: bool,
+}
+
+/// A finished run. It prints as its outcome, any limit that it reached, and a backtrace.
+#[derive(Drop)]
+pub struct Run {
+    outcome: Outcome,
+    reached: Option<Limit>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    backtrace: Vec<BacktraceLine>,
+    /// Where and why a panic met a barrier, if that aborted the run.
+    pub(crate) barrier: Option<String>,
+}
+
+impl Run {
+    pub(crate) fn new(
+        outcome: Outcome,
+        reached: Option<Limit>,
+        world: &World,
+        backtrace: Vec<BacktraceLine>,
+    ) -> Self {
+        Run {
+            outcome,
+            reached,
+            stdout: world.streams.stdout.to_vec(),
+            stderr: world.streams.stderr.to_vec(),
+            backtrace,
+            barrier: None,
+        }
+    }
+
+    #[total]
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    #[total]
+    pub fn stdout(&self) -> &[u8] {
+        self.stdout.as_slice()
+    }
+
+    #[total]
+    pub fn stderr(&self) -> &[u8] {
+        self.stderr.as_slice()
+    }
+}
+
+impl fmt::Display for Run {
+    ghost { from Rattle.std.specs.Fmt use message };
+    ghost { from std.Option use some };
+
+    ghost shows = { λ _. some message };
+
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.outcome)?;
+        if let Some(limit) = self.reached {
+            write!(f, "\n  {}", limit.message())?;
+        }
+        if let Some(barrier) = &self.barrier {
+            write!(f, "\n  {barrier}")?;
+        }
+        for at in self.backtrace.iter() {
+            write!(
+                f,
+                "\n  thread {}, in {} at {:?}: {}",
+                at.thread, at.function, at.path, at.statement
+            )?;
+        }
+        Ok(())
+    }
+}

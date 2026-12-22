@@ -1,0 +1,243 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A wait for a system call's reply, and the wrappers that narrow what it admits. A loose state
+-- lets a refusal through every wrapper.
+
+from Prim.Native.Nat use ℕ
+from RattleX86Process.Proofs.Loops use loop_rules
+from RattleX86Process.Proofs.Rules use
+    Proceeds-if_applied, Proceeds-interpret, Proceeds-request, admitIf_of_true, kernel_operations
+from RattleX86Process.Refusals use IsRefusal, LetsThrough, buffers_of, may_stay_empty, refusal
+from RattleX86Process.Replies use Anything, HasReply, IsExpected, IsLoose, Proceeds
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, List, Option, [], addNat, eqBits, eqList, eqNat, eqOption, false, inl, inr, none, refl,
+    some, true, if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Machine.Memory use eqAgent
+from X86.Proofs.Basics use and_right
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Errno use EPERM, Errno
+from X86User.Abi.Sysno use Sysno, eqSysno
+from X86User.Linux.Descriptors use State-refuses, atRequest, isRefusal, onReply, orRefusal
+use X86User.Linux.External.Marshal
+from X86User.Linux.External.Marshal use
+    Locking-drains, Marshalled, OutBuffer, OutBuffer-fits, Signature-ask, askUninterruptibly,
+    drainThenSend, sendAndReceive, wellFormedReply
+from X86User.Linux.External.Signature use Signature
+from X86User.Linux.Interface use Arg, Request, SyscallReply, eqArg, interface
+from X86User.Linux.Monad use M, isErrno, negErrno
+from X86User.Linux.State use State
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use admitIf, request
+from X86User.Machine.KernelProg use KernelProg, KernelReq, interpret
+from X86User.Proofs.Basics use length_map
+use X86User.Proofs.Unfold
+from std.Path use ap, subst⁻¹
+
+-- ## Wrappers
+
+mod _ {reply : SyscallReply} where
+  pub LetsThrough-if : (test : Bool) {taken skipped : Option State}
+      → LetsThrough reply taken
+      → LetsThrough reply skipped
+      → LetsThrough reply (if test then taken else skipped)
+  LetsThrough-if true first _ = first
+  LetsThrough-if false _ second = second
+
+  pub LetsThrough-map : {A : Type 0} (value : Option A) (change : A → State)
+      → IsRefusal reply
+      → ((found : A) → IsLoose (change found))
+      → LetsThrough reply (Option.map change value)
+  LetsThrough-map none _ refused _ = LetsThrough.rejected refused
+  LetsThrough-map (some found) _ _ loose = LetsThrough.accepted (loose found)
+
+  pub LetsThrough-Option :
+      {A : Type 0} (value : Option A) (missing : Option State) (present : A → Option State)
+      → LetsThrough reply missing
+      → ((found : A) → LetsThrough reply (present found))
+      → LetsThrough reply (elim value [ none ↦ missing | some found ↦ present found ])
+  LetsThrough-Option none _ _ first _ = first
+  LetsThrough-Option (some found) _ _ _ second = second found
+
+  pub LetsThrough-bind : {A : Type 0} (value : Option A) (rest : A → Option State)
+      → IsRefusal reply
+      → ((found : A) → LetsThrough reply (rest found))
+      → LetsThrough reply (Option.bind value rest)
+  LetsThrough-bind none _ refused _ = LetsThrough.rejected refused
+  LetsThrough-bind (some found) _ _ through = through found
+
+  pub LetsThrough-admitIf : {A : Type 0} {test : A → Bool} {tested : A} {after : State}
+      → IsLoose after
+      → IsRefusal reply ⊎ (test tested ≡ true)
+      → LetsThrough reply (admitIf test tested after)
+  LetsThrough-admitIf {test} {tested} loose (inl refused) =
+      unfold admitIf in
+      LetsThrough-if (test tested) (LetsThrough.accepted loose) (LetsThrough.rejected refused)
+  LetsThrough-admitIf {test} {tested} {after} loose (inr passes) =
+      subst⁻¹ (LetsThrough reply) (admitIf_of_true test tested after passes)
+        (LetsThrough.accepted loose)
+
+pub ruleset effect_rules = (LetsThrough.accepted, LetsThrough.rejected, LetsThrough-if,
+    LetsThrough-map, LetsThrough-bind, LetsThrough-Option)
+
+pub isRefusal-EPERM : (errors : List Errno)
+    → List.contains errors EPERM ≡ true
+    → isRefusal errors (negErrno EPERM) ≡ true
+unfolding Unfold.all
+isRefusal-EPERM _ listed = ap (◌&& true) listed
+
+orRefusal_admits :
+    (effect : SyscallReply → State → Option State) (reply : SyscallReply) (before : State)
+    → IsLoose before
+    → LetsThrough reply (effect reply before)
+    → (after : State) × (orRefusal effect reply before ≡ some after) × IsLoose after
+unfolding orRefusal admitIf State-refuses
+orRefusal_admits effect reply before loose = by_effect
+  where
+    by_effect : {result : Option State}
+        → LetsThrough reply result
+        → (after : State) × (orRefusal (λ _ _. result) reply before ≡ some after) × IsLoose after
+    by_effect (LetsThrough.accepted {after} still) = (after, refl, still)
+    by_effect (LetsThrough.rejected refused) =
+        (before, rw (refused.0, refused.1, isRefusal-EPERM before.refusals loose.may_refuse), loose)
+
+mod _ {Good : SyscallReply → Type 0} where
+  pub Proceeds-onReply : (effect : SyscallReply → State → Option State)
+      → ((reply : SyscallReply) (state : State)
+          → Good reply
+          → IsLoose state
+          → LetsThrough reply (effect reply state))
+      → (asked : KernelReq interface State) → HasReply Good asked
+      → Proceeds Good (IsExpected asked) (onReply effect asked)
+  unfolding onReply request
+  Proceeds-onReply effect through (KernelReq.receive (Request.syscall _ _ _) _ _) replies =
+      Proceeds.asks
+        (λ before loose waits.
+          let (reply, middle, admitted, quiet) = replies before loose waits in
+          let (after, passed, still) =
+            orRefusal_admits effect reply middle quiet.2 (through reply middle quiet.1 quiet.2) in
+          (reply, after, rw admitted passed, (quiet.0, quiet.1, still)))
+        λ _ _. Proceeds.returns tt
+  Proceeds-onReply _ _ asked replies = Proceeds-request asked replies
+
+  pub Proceeds_wrapped : {A : Type 0} (effect : SyscallReply → State → Option State) {code : M A}
+      → Proceeds Good Anything code
+      → ((reply : SyscallReply) (state : State)
+          → Good reply
+          → IsLoose state
+          → LetsThrough reply (effect reply state))
+      → Proceeds Good Anything (interpret (onReply effect) code)
+  Proceeds_wrapped effect inside through =
+      Proceeds-interpret (Proceeds-onReply effect through) inside
+
+  pub Proceeds_refused :
+      ((reply : SyscallReply) → Good reply → IsRefusal reply)
+      → {A : Type 0} (effect : SyscallReply → State → Option State) {code : M A}
+      → Proceeds Good Anything code
+      → ((reply : SyscallReply) (state : State)
+          → IsRefusal reply
+          → IsLoose state
+          → LetsThrough reply (effect reply state))
+      → Proceeds Good Anything (interpret (onReply effect) code)
+  Proceeds_refused refused effect inside through =
+      Proceeds_wrapped effect inside λ reply state good. through reply state (refused reply good)
+
+  pub Proceeds-atRequest : (effect : State → State) {code : M SyscallReply}
+      → Proceeds Good Anything code
+      → Proceeds Good Anything (atRequest effect code)
+  unfolding atRequest
+  Proceeds-atRequest _ (Proceeds.returns post) = Proceeds.returns post
+  Proceeds-atRequest _ Proceeds.exits = Proceeds.exits
+  Proceeds-atRequest _ (Proceeds.asks {request = KernelReq.send _ _} now later) =
+      Proceeds.asks now later
+  Proceeds-atRequest effect (Proceeds.asks now later) =
+      Proceeds.asks now λ answer expected. Proceeds-atRequest effect (later answer expected)
+
+-- ## The wait itself
+
+unfoldable pub waiting_code : Unit {0}
+unfolding kernel_operations Marshal.unmarshal Marshal.replyWhenKilled Marshal.askUninterruptibly
+    Marshal.lastReply Marshal.askInterrupted Marshal.sendAndReceive Marshal.drainFirst
+    Marshal.drainThenSend Marshal.Signature-ask
+waiting_code = tt
+
+mod _ {Good : SyscallReply → Type 0} (allowed : U64 → Bool) (arguments : List Marshalled)
+    (reply : SyscallReply) (is_good : Good reply) (has_no_signal : reply.signal ≡ none)
+    (fits : wellFormedReply allowed arguments reply ≡ true) where
+  unfolding waiting_code
+
+  awaited : (call : Sysno) (sent : List Arg) (is_cut : Bool) (is_ready : State → Bool)
+      → Proceeds Good Anything (
+          KernelProg.ask
+            (KernelReq.receive
+              (Request.syscall call sent is_cut)
+              (admitIf (wellFormedReply allowed arguments))
+              is_ready)
+            KernelProg.ret)
+  awaited _ _ _ _ =
+      Proceeds.asks
+        (λ state loose _. (reply, state,
+          admitIf_of_true (wellFormedReply allowed arguments) reply state fits, (has_no_signal,
+          is_good, loose)))
+        λ _ _. Proceeds.returns tt
+
+  pub Proceeds-askUninterruptibly :
+      (call : Sysno) → Proceeds Good Anything (askUninterruptibly call allowed arguments)
+  Proceeds-askUninterruptibly _ = hlevel (awaited, loop_rules)
+
+  pub Proceeds-sendAndReceive : (thread : ℕ) (row : Signature)
+      → Proceeds Good Anything (sendAndReceive thread row allowed arguments)
+  Proceeds-sendAndReceive _ _ = hlevel (awaited, loop_rules)
+
+  pub Proceeds-ask : (thread : ℕ) (row : Signature) (words : List U64)
+      → Proceeds Good Anything (Signature-ask row thread words allowed arguments)
+  Proceeds-ask thread row words =
+      Proceeds-if_applied (Locking-drains words row.locks) (drainThenSend thread row)
+        (sendAndReceive thread row) allowed arguments (hlevel (awaited, loop_rules))
+        (Proceeds-sendAndReceive thread row)
+
+-- ## Refusing
+
+EPERM_is_error : isErrno (negErrno EPERM) ≡ true
+unfolding Unfold.all
+EPERM_is_error = refl
+
+refusal_fits : (arguments : List Marshalled)
+    → List.all arguments may_stay_empty ≡ true
+    → List.all
+        (List.zip (buffers_of arguments) (refusal arguments).outputs)
+        (λ it. OutBuffer-fits it.0 (negErrno EPERM) it.1)
+      ≡ true
+unfolding OutBuffer-fits
+refusal_fits [] _ = refl
+refusal_fits (record { out = none; .. } ∷ rest) empty = refusal_fits rest empty
+refusal_fits (record { out = some buffer; .. } ∷ rest) empty = grind_qf (EPERM_is_error,
+    refusal_fits rest (and_right (buffer.valid []) (List.all rest may_stay_empty) empty))
+
+pub IsRefusal-refusal : (arguments : List Marshalled) → IsRefusal (refusal arguments)
+IsRefusal-refusal arguments = (refl, nothing_written (buffers_of arguments))
+  where
+    nothing_written : (buffers : List OutBuffer)
+        → List.all (List.map (λ _. []) buffers) (λ (bytes : List Byte). List.isEmpty bytes) ≡ true
+    nothing_written [] = refl
+    nothing_written (_ ∷ rest) = nothing_written rest
+
+pub wellFormedReply_of_allowed :
+    (allowed : U64 → Bool) (arguments : List Marshalled) (reply : SyscallReply)
+    → allowed reply.result ≡ true
+    → wellFormedReply (λ _. true) arguments reply ≡ true
+    → wellFormedReply allowed arguments reply ≡ true
+unfolding wellFormedReply
+wellFormedReply_of_allowed _ _ _ is_allowed fits = rw is_allowed fits
+
+pub wellFormedReply-refusal : (arguments : List Marshalled)
+    → List.all arguments may_stay_empty ≡ true
+    → wellFormedReply (λ _. true) arguments (refusal arguments) ≡ true
+unfolding wellFormedReply
+wellFormedReply-refusal arguments empty =
+    let count : List.length (refusal arguments).outputs ≡ List.length (buffers_of arguments) =
+      length_map _ (buffers_of arguments) in
+    grind_qf (EPERM_is_error, refusal_fits arguments empty)

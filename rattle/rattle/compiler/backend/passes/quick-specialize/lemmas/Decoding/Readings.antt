@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The reading of a function's terms at its arguments.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from Rattle.specializer.specs.Internal.Building use callee_at
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    Graph, Head, Meant, Scope, as_callee, as_value, built, is_reduced, is_wrapper, meant, method_in,
+    of_callee, of_value, reduced, value_in, valued
+from Rattle.specializer.specs.Internal.Terms.Table use IsTable, graph_of, head_of
+from Rattle.specializer.specs.Lemmas.Terms.Growing use head_at, long_graph
+from Rattle.specializer.specs.Lemmas.Terms.Meanings use
+    callee_means, meant_by_parameter, meant_by_values, meant_inside, value_inside, value_means
+from Rattle.specializer.specs.Lemmas.Terms.Reading use scalar_means
+from Rattle.specializer.specs.Lemmas.Terms.Writing use built_writes
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use terms-Kind as Kind
+from Rattle.specializer_rules.specs.Lemmas.Alike.Worlds use IsFinite
+from Rattle.specializer_rules.specs.Lemmas.Writable use
+    AreWritable, applied_writes, as_arguments, as_list, both_writable, listed_write, part_writes
+from Rattle.specializer_rules.specs.Writable use CanWrite
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations, from_args, instantiate, lookup, witness_of
+from RattleLanguage.Value use Callee
+from RattleLists.Cases use by_test, same_some
+from RattleLists.Elements use at_below, is_below
+from RattleLists.Members use in_at
+from RattleSpecializer.Code use Reading, by_itself
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub reading_at : Scope → Graph → (is_open : Bool) → Reading
+reading_at scope graph is_open = record {
+  value = value_in scope graph;
+  callee = callee_at scope graph;
+  name = λ _. some by_itself;
+  is_open = is_open;
+}
+
+abbrev IsWritable : Target → Meant → Type 0
+IsWritable target (of_value it) = CanWrite target it
+IsWritable target (of_callee it) = AreWritable target it.generic_args
+
+mod _ (declarations : Declarations) where
+  abbrev target : Target
+  target = declarations.target
+
+  abbrev pub Writes : Scope → Type 0
+  Writes scope =
+      ((index : ℕ) (it : Concrete) → scope.parameter index ≡ some it → CanWrite target it)
+      × ((head : Head) (values : List Concrete) (it : Meant)
+          → AreWritable target values
+          → scope.reduce head values ≡ some it
+          → IsWritable target it)
+
+  valued_writes : (found : Option Concrete) (it : Meant)
+      → ((own : Concrete) → found ≡ some own → CanWrite target own)
+      → valued found ≡ some it
+      → IsWritable target it
+  valued_writes none it _ never = absurd (none-ne-some it never)
+  valued_writes (some own) _ can is = rw (← same_some is) (can own refl)
+
+  method_writes : (witness : Concrete) (index : ℕ) (more : List Concrete) (it : Callee)
+      → CanWrite target witness × AreWritable target more
+      → method_in declarations witness index more ≡ some it
+      → AreWritable target it.generic_args
+  method_writes (witness_of id arguments) index more _ (can, each) found =
+      let (impl, _, a) = bind_found (declarations.impls id) _ found in
+      let (environment, has, b) =
+        bind_found (instantiate declarations impl.generics (from_args arguments)) _ a in
+      let (entry, _, c) = bind_found (get_elem? impl.methods index) _ b in
+      let (own, made, is) =
+        bind_found
+          (bind (traverse (lookup environment) entry.1)
+            λ all. some (record { id = entry.0; generic_args = all }))
+          _ c in
+      let (values, are, same) = bind_found (traverse (lookup environment) entry.1) _ made in
+      rw (← same_some is, ← same_some same)
+        (both_writable target values more
+          (listed_write declarations declarations.limits.max_type_depth impl.generics _ values
+            environment entry.1 (as_list target arguments can) has are)
+          each)
+  method_writes _ _ _ it _ never = absurd (none-ne-some it never)
+
+  pub reduced_writes : (depth : ℕ) (head : Head) (values : List Concrete) (it : Meant)
+      → AreWritable target values
+      → reduced declarations depth head values ≡ some it
+      → IsWritable target it
+  reduced_writes _ _ [] it _ never = absurd (none-ne-some it never)
+  reduced_writes depth head (witness ∷ more) it each made = by_kind head.kind made
+    where
+      by_kind : (kind : Kind)
+          → reduced declarations depth (record head { kind = kind }) (witness ∷ more) ≡ some it
+          → IsWritable target it
+      by_kind Kind.Part =
+          valued_writes _ it
+            λ own. part_writes declarations depth witness head.payload own (each witness (inl refl))
+      by_kind Kind.Method = λ found.
+          let (callee, has, is) =
+            bind_found (method_in declarations witness head.payload more) _ found in
+          rw (← same_some is) (
+            method_writes witness head.payload more callee
+              (each witness (inl refl), λ own p. each own (inr p)) has)
+      by_kind _ = valued_writes _ it λ own.
+          applied_writes target more witness own (λ other p. each other (inr p))
+            (each witness (inl refl))
+
+  mod _ (terms : Terms) (table : IsTable declarations terms) (scope : Scope)
+      (writes : Writes scope) where
+    abbrev graph : Graph
+    graph = graph_of terms
+
+    made_writes : (head : Head) (values : List Concrete) (it : Meant)
+        → head.payload < 2 ^ 32
+        → AreWritable target values
+        → built head values ≡ some it
+        → IsWritable target it
+    made_writes head values (of_value value) small each made = rw table.lists.is_for_x86 (
+        built_writes head values value small
+          (rw table.lists.is_for_x86 at (as_arguments target values each)) made)
+    made_writes head values (of_callee callee) _ each made = by_kind head.kind made
+      where
+        not_called : (found : Option Concrete) → ¬ (valued found ≡ some (of_callee callee))
+        not_called none never = none-ne-some _ never
+        not_called (some _) never = cc only never
+
+        by_kind : (kind : Kind)
+            → built (record head { kind = kind }) values ≡ some (of_callee callee)
+            → AreWritable target callee.generic_args
+        by_kind Kind.Function is =
+            let same : values ≡ callee.generic_args = cc only is in rw (← same) each
+        by_kind Kind.Scalar never = absurd (not_called _ never)
+        by_kind Kind.Const never = absurd (not_called _ never)
+        by_kind Kind.MaybeUninit never = absurd (not_called _ never)
+        by_kind Kind.Array never = absurd (not_called _ never)
+        by_kind Kind.Simd never = absurd (not_called _ never)
+        by_kind _ never = absurd (cc only never)
+
+    abbrev Below : (limit : ℕ) → Type 0
+    Below limit =
+        (term : ℕ) (it : Meant)
+        → term < limit
+        → meant scope graph term ≡ some it
+        → IsWritable target it
+
+    all_below : (limit : ℕ) (arguments : List ℕ) (values : List Concrete)
+        → Below limit
+        → ((term : ℕ) → IsIn term arguments → term < limit)
+        → traverse (value_in scope graph) arguments ≡ some values
+        → AreWritable target values
+    all_below _ [] _ _ _ is = rw (← same_some is) λ _ never. absurd never
+    all_below limit (term ∷ rest) _ each early found =
+        let (first, has_first, more) = bind_found (value_in scope graph term) _ found in
+        let (others, has_others, is) = bind_found (traverse (value_in scope graph) rest) _ more in
+        rw (← same_some is) λ it. elim [
+          | inl same ↦
+              rw same (each term (of_value first) (early term (inl refl)) (value_means _ has_first))
+          | inr later ↦
+              all_below limit rest others each (λ other p. early other (inr p)) has_others it later
+        ]
+
+    writes_below : (limit term : ℕ) (it : Meant)
+        → term < limit
+        → meant scope graph term ≡ some it
+        → IsWritable target it
+    writes_below zero _ _ never _ = absurd (omega only never)
+    writes_below (suc limit) term it inside means =
+        let (node, there) =
+          at_below terms.nodes term
+            (omega only (meant_inside scope graph term means, long_graph terms)) in
+        let head = head_of terms node in
+        let place = head_at terms term there in
+        by_kind (writes_below limit) head place
+          (table.are_placed node (in_at terms.nodes term there)).fits head.kind refl
+      where
+        computed :
+            Below limit
+            → (head : Head) → get_elem? graph term ≡ some head
+            → head.payload < 2 ^ 32
+            → ¬ (head.kind ≡ Kind.Parameter)
+            → IsWritable target it
+        computed earlier head place small other =
+            let (values, found, made) =
+              bind_found (traverse (value_in scope graph) head.arguments) _
+                (sym (meant_by_values scope graph term head table.is_graph place other) ∙ means) in
+            let each =
+              all_below limit head.arguments values earlier
+                (λ argument p.
+                  omega only (inside, (table.is_graph.each term head place).follows argument p))
+                found in
+            by_test (is_reduced head.kind) (λ p. writes.1 head values it each (rw p at made))
+              λ p. made_writes head values it small each (rw p at made)
+
+        by_kind :
+            Below limit
+            → (head : Head) → get_elem? graph term ≡ some head
+            → head.payload < 2 ^ 32
+            → (kind : Kind) → head.kind ≡ kind
+            → IsWritable target it
+        by_kind _ head place _ Kind.Parameter is =
+            valued_writes _ it (writes.0 head.payload)
+              (sym (meant_by_parameter scope graph term head table.is_graph place is) ∙ means)
+        by_kind earlier head place small _ is =
+            computed earlier head place small λ never. cc only (is, never)
+
+    function_writes : (term : ℕ) (callee : Callee)
+        → bind (meant scope graph term) as_callee ≡ some callee
+        → AreWritable target callee.generic_args
+    function_writes term callee found =
+        writes_below (suc term) term (of_callee callee) (omega only) (callee_means _ found)
+
+    pub is_finite :
+        (is_open : Bool) → IsFinite (reading_at scope graph is_open) declarations (length graph)
+    is_finite _ = record {
+      values = λ term own found. (value_inside scope graph term found,
+          writes_below (suc term) term (of_value own) (omega only) (value_means _ found));
+      callees = λ term callee found.
+          let (head, there, is) = bind_found (get_elem? graph term) _ found in
+          (is_below graph term there,
+            by_test (is_wrapper head.kind)
+              (λ p.
+                let (first, _, function) = bind_found (get_elem? head.arguments 0) _ (rw p at is) in
+                function_writes first callee function)
+              λ p. function_writes term callee (rw p at is));
+      names = λ _. refl;
+      has_unit = ap (λ it. bind it as_value) (scalar_means terms table scope 0 Mir.unit refl).1;
+    }

@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A coroutine is a struct and an ordinary function that resumes it. The machine has no part in it.
+--
+-- The struct holds a tag, which names a label, and the locals that live or are borrowed across a
+-- yield. A variable that wasn't saved has no value after a resume, so reading it faults.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Local, Operand, Place, Statement, abort, arm, assign, block, constant,
+    copy, int, label, load, loop, otherwise, return, skip, store, switch, u32, user_abort, ◌⨾◌
+from native.Bool use eqb
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub append : Body → Body → Body
+append skip second = second
+append (statement ⨾ rest) second = statement ⨾ append rest second
+
+abbrev pub first_of : Option Body → Option Body → Option Body
+first_of (some body) _ = some body
+first_of none other = other
+
+-- What is left to run from the first label with this number. One inside `with_storage` isn't found.
+mod _ (number : ℕ) where
+  abbrev mutual
+    pub from_label : Body → Option Body
+    from_label skip = none
+    from_label (first ⨾ rest) =
+        first_of (bind (inside first) λ part. some (append part rest)) (from_label rest)
+
+    pub inside : Statement → Option Body
+    inside (label own) = only_if (eqb own number) skip
+    inside (block body) = bind (from_label body) λ part. some (block part ⨾ skip)
+    inside (loop body) = bind (from_label body) λ part. some (block part ⨾ loop body ⨾ skip)
+    inside (Statement.cond _ on_true on_false) = first_of (from_label on_true) (from_label on_false)
+    inside (switch _ arms) = inside_arms arms
+    inside _ = none
+
+    pub inside_arms : Arms → Option Body
+    inside_arms (arm _ body rest) = first_of (from_label body) (inside_arms rest)
+    inside_arms (otherwise body) = from_label body
+
+pub record Coroutine : Type 0 where
+  pub function : Function
+  pub tag : Place  -- a `u32`
+  pub tag_local : Local
+  pub label_count : ℕ
+
+-- Resuming at a tag with no label aborts.
+abbrev pub or_abort : Option Body → Body
+or_abort (some body) = body
+or_abort none = abort user_abort ⨾ skip
+
+abbrev pub entries : Body → (label_count : ℕ) → Arms
+entries _ zero = otherwise (or_abort none)
+entries body (suc number) = arm [ number ] (or_abort (from_label number body)) (entries body number)
+
+-- This is what a coroutine means. A backend jumps to the labels instead.
+abbrev pub resumed : Coroutine → Function
+resumed c = record c.function {
+  body =
+      assign c.tag_local (load c.tag)
+      ⨾ switch (copy c.tag_local) (entries c.function.body c.label_count)
+      ⨾ skip;
+}
+
+-- A local, and the field that keeps it while the coroutine is suspended.
+pub record Saved : Type 0 where
+  pub local : Local
+  pub home : Place
+
+abbrev pub save : List Saved → (rest : Body) → Body
+save [] rest = rest
+save (first ∷ others) rest = store first.home (copy first.local) ⨾ save others rest
+
+abbrev pub restore : List Saved → (rest : Body) → Body
+restore [] rest = rest
+restore (first ∷ others) rest = assign first.local (load first.home) ⨾ restore others rest
+
+-- Returns `value`, and goes on with `rest` at the next resume.
+abbrev pub yield : (tag : Place) (number : ℕ) → List Saved → (value : Operand) (rest : Body) → Body
+yield tag number saved value rest =
+    save saved
+      (store tag (constant (int u32) number) ⨾ return value ⨾ label number ⨾ restore saved rest)

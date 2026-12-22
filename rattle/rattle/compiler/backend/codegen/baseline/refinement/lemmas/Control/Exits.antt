@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an `exit` needs, in order to leave `rsp` as its target expects.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Label, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Lemmas.Running use set_register-own
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_register
+from Rattle.x64_refinement.specs.Instructions use Rbp, Rsp
+from Rattle.x64_refinement.specs.Internal.Frame use below
+from Rattle.x64_refinement.specs.Internal.Nesting use ExitTarget, RestoreRsp
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, at_address, at_core, frame_base, go
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-below
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Bytes use is_inside
+from RattleMachine.Thread use Computation
+from native.List use get_elem?, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- For each enclosing block or loop, its label and its `rsp`.
+abbrev pub Exits : Type 0
+Exits = List (Label × ℕ)
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  pub record HasSaved (depth rsp : ℕ) : Type 0 where
+    pub bytes : ℕ → ℕ
+    pub is_inside : depth ≤ frame_base this
+    pub is_pinned : (i : ℕ)
+        → i < 8
+        → scope.pinned (frame_base this - depth + i) ≡ some (bytes (frame_base this - depth + i))
+    pub has_word : load 8 (frame_base this - depth) bytes ≡ rsp
+
+  abbrev pub Restores : (depth : Option ℕ) (rsp : ℕ) → Type 0
+  Restores (some depth) rsp = HasSaved depth rsp
+  Restores none rsp = scope.bottom ≡ rsp
+
+  pub record CanExit (targets : List ExitTarget) (allocations : List ℕ) (exits : Exits)
+      : Type 0 where
+    pub each : (count : ℕ) (target : ExitTarget)
+        → get_elem? targets count ≡ some target
+        → (rsp : ℕ) × (get_elem? exits count ≡ some (target.label, rsp))
+          × (target.allocations ≤ length allocations)
+          × Restores (get_elem? allocations target.allocations) rsp
+
+pub past_the_end : (list : List ℕ) → get_elem? list (length list) ≡ none
+past_the_end [] = refl
+past_the_end (_ ∷ rest) = past_the_end rest
+
+after_push : (P Q : Option ℕ → Type 0) (list : List ℕ) (last index : ℕ)
+    → index ≤ length list
+    → ((n : ℕ) → P (some n) → Q (some n))
+    → (P none → Q (some last))
+    → P (get_elem? list index)
+    → (index ≤ length (list ++ [ last ])) × Q (get_elem? (list ++ [ last ]) index)
+after_push _ _ [] _ zero _ _ on_last holds = (omega, on_last holds)
+after_push _ _ [] _ (suc _) is_inside _ _ _ = absurd (omega only is_inside)
+after_push _ _ (first ∷ _) _ zero _ on_old _ holds = (omega, on_old first holds)
+after_push P Q (_ ∷ rest) last (suc index) is_inside on_old on_last holds =
+    let later = after_push P Q rest last index (omega only is_inside) on_old on_last holds in
+    (omega only later.0, later.1)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {targets : List ExitTarget}
+    {allocations : List ℕ} {exits : Exits}
+    (can_exit : CanExit scope targets allocations exits) where
+  pub can_exit_to : (label : Label)
+      → CanExit scope
+          (record { label = label; allocations = length allocations } ∷ targets)
+          allocations
+          ((label, scope.bottom) ∷ exits)
+  can_exit_to label = record {
+    each = elim [
+      | zero ↦ λ target is_target.
+          let has_fields : (target.label ≡ label) × (target.allocations ≡ length allocations) =
+            (cc only is_target, cc only is_target) in
+          (scope.bottom, rw has_fields.0, omega only has_fields.1,
+            subst⁻¹ (λ saved. Restores scope saved scope.bottom)
+              (ap (get_elem? allocations) has_fields.1 ∙ past_the_end allocations) refl)
+      | suc count ↦ can_exit.each count
+    ];
+  }
+
+  mod _ (inner : Scope this)
+      (keeps_pins : (address n : ℕ)
+        → scope.pinned address ≡ some n
+        → inner.pinned address ≡ some n) where
+    still_saved : (rsp depth : ℕ) → HasSaved scope depth rsp → HasSaved inner depth rsp
+    still_saved _ _ saved = record {
+      bytes = saved.bytes;
+      is_inside = saved.is_inside;
+      is_pinned = λ i inside. keeps_pins _ _ (saved.is_pinned i inside);
+      has_word = saved.has_word;
+    }
+
+    still_restores :
+        inner.bottom ≡ scope.bottom
+        → (saved : Option ℕ) (rsp : ℕ) → Restores scope saved rsp
+        → Restores inner saved rsp
+    still_restores _ (some depth) rsp = still_saved rsp depth
+    still_restores same none _ = λ restores. same ∙ restores
+
+    pub can_exit_from : inner.bottom ≡ scope.bottom → CanExit inner targets allocations exits
+    can_exit_from same = record {
+      each = λ count target is_target.
+          let (rsp, is_exit, is_inside, restores) = can_exit.each count target is_target in
+          (rsp, is_exit, is_inside,
+            still_restores same (get_elem? allocations target.allocations) rsp restores);
+    }
+
+    pub can_exit_from_lower : (depth : ℕ)
+        → HasSaved inner depth scope.bottom
+        → CanExit inner targets (allocations ++ [ depth ]) exits
+    can_exit_from_lower depth saved = record {
+      each = λ count target is_target.
+          let (rsp, is_exit, is_inside, restores) = can_exit.each count target is_target in
+          let pushed =
+            after_push (λ it. Restores scope it rsp) (λ it. Restores inner it rsp) allocations depth
+              target.allocations is_inside (still_saved rsp)
+              (λ same. subst (HasSaved inner depth) same saved) restores in
+          (rsp, is_exit, pushed.0, pushed.1);
+    }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) where
+  pub run_restore : (saved : Option ℕ) (rsp : ℕ)
+      → RestoreRsp saved at from to
+      → Restores scope saved rsp
+      → At aim tree h to (set_register Rsp rsp s)
+      → At aim tree h from s
+  run_restore none rsp code restores rest = at_address code (
+      at_core
+        (ap (λ word. set_register Rsp word s) (sym (ready.has_rsp.0 ∙ restores))
+          ∙ set_register-own Rsp s)
+        rest)
+  run_restore (some depth) rsp code saved rest = assuming λ well_formed words.
+      let address = frame_base this - depth in
+      let is_address : effective (below Rbp depth) s ≡ address =
+        effective-below Rbp depth s
+          (omega only (saved.is_inside, ready.has_rbp), words.register Rbp)
+        ∙ ap (λ base. base - depth) ready.has_rbp in
+      let has_word : load 8 (effective (below Rbp depth) s) s.bytes ≡ rsp =
+        ap (λ a. load 8 a s.bytes) is_address
+        ∙ load_cong 8 address address saved.bytes s.bytes
+            (λ i inside. ap (λ n. n % 256) (ready.frame.has_pinned _ _ (saved.is_pinned i inside)))
+        ∙ saved.has_word in
+      go code tt
+        (λ a above_start below_end.
+          let is_byte : address + (a - address) ≡ a = omega only (is_address, above_start) in
+          grind_qf only (
+            is_unreachable ready.frame well_formed a (
+              inl (inr (inr (
+                inl (_,
+                  ap scope.pinned (sym is_byte)
+                    ∙ saved.is_pinned (a - address) (omega only (is_address, below_end)))))))))
+        refl (at_core (ap (λ word. set_register Rsp word s) (sym has_word)) rest)

@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When new operations may stand for a span.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Passes.Tracing use
+    Cells, Finishes, IsIn, IsOut, IsShownBy, Text, bits_of, end_of, held, is_floats
+from Rattle.flat.types use
+    improve-decide-orders-Cell as Cell, improve-decide-orders-End as End,
+    improve-decide-orders-Order as Order, improve-decide-orders-Pair as Pair
+from Rattle.flat_ir.specs.Operators use is_wide
+from Rattle.flat_ir.specs.Program use Program, SameHeader, is_jump_to, is_label, op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub is_inner : Kind → Bool
+is_inner Kind.Nothing = true
+is_inner Kind.Constant = true
+is_inner Kind.Get = true
+is_inner Kind.Address = true
+is_inner Kind.Alu = true
+is_inner Kind.Multiply = true
+is_inner Kind.Shift = true
+is_inner Kind.Extend = true
+is_inner Kind.Compare = true
+is_inner Kind.ToFloat = true
+is_inner Kind.Set = true
+is_inner Kind.Unreachable = true
+is_inner Kind.Label = true
+is_inner Kind.Jump = true
+is_inner Kind.Branch = true
+is_inner _ = false
+
+abbrev pub is_computed : Kind → Bool
+is_computed Kind.Compare = true
+is_computed Kind.Alu = true
+is_computed Kind.Multiply = true
+is_computed _ = false
+
+abbrev pub Reads : Op → (index : ℕ) → Type 0
+Reads op index = (op.a ≡ index) ⊎ (op.b ≡ index) ⊎ (third op ≡ index)
+
+abbrev pub IsBare : Op → Type 0
+IsBare op = (op.a ≡ 0) × (op.b ≡ 0) × (op.class ≤ 8)
+
+abbrev pub TestsPair : Pair → Op → Type 0
+TestsPair pair op =
+    (op.x < 16)
+    × (op.width ≡ pair.width)
+    × ((op.a ≡ pair.left) × (op.b ≡ pair.right)
+        ⊎ (op.a ≡ pair.right) × (op.b ≡ pair.left) × ¬ (op.width ≡ 1))
+
+-- What reads the old value may read the new one.
+abbrev pub ReadsAlike : (op fresh : Op) → Type 0
+ReadsAlike op fresh =
+    (op.kind ≡ Kind.Constant)
+      × (fresh.kind ≡ Kind.Constant)
+      × (bits_of fresh ≡ bits_of op)
+      × (fresh.class ≡ op.class)
+    ⊎ ¬ (op.kind ≡ Kind.Constant)
+      × ¬ (op.kind ≡ Kind.Set)
+      × (is_computed fresh.kind ≡ true)
+      × (fresh.class ≤ op.class)
+      × (op.class ≤ 8)
+
+abbrev pub StartsWithPair : Text → Type 0
+StartsWithPair text =
+    let op = text.op text.start in
+    (op.kind ≡ Kind.Branch)
+    × ((op.a ≡ text.pair.left) × (op.b ≡ text.pair.right) × (op.width ≡ text.pair.width))
+    × (eqb (text.op op.a).class 16 || eqb (text.op op.b).class 16 ≡ is_floats text.pair.family)
+
+-- The span jumps to the label, which is outside it.
+abbrev pub IsExit : Text → (label : ℕ) → Type 0
+IsExit text label =
+    ((from : ℕ) × IsIn text from × (is_jump_to label (text.op from) ≡ true))
+    × ((position : ℕ) → IsIn text position → is_label label (text.op position) ≡ false)
+
+-- An earlier operation of the span gives this word.
+abbrev pub IsEarlierWord : Text → (position index : ℕ) → Type 0
+IsEarlierWord text position index =
+    (text.start ≤ index)
+    × (index < position)
+    × ((text.op index).class ≤ 8)
+    × (((text.op index).kind ≡ Kind.Constant) ⊎ (is_computed (text.op index).kind ≡ true))
+
+mod _ (before after : Text) where
+  pub data IsFresh (position : ℕ) (op : Op) : Type 0 where
+    idle : op.kind ≡ Kind.Nothing → IsBare op → IsFresh position op
+    constant :
+        op.kind ≡ Kind.Constant → IsBare op → bits_of op < 256 ^ op.class → IsFresh position op
+    jump : op.kind ≡ Kind.Jump → IsBare op → IsExit before op.c → IsFresh position op
+    branch :
+        op.kind ≡ Kind.Branch → TestsPair before.pair op → IsExit before op.c → IsFresh position op
+    compare : op.kind ≡ Kind.Compare → TestsPair before.pair op → op.class ≡ 1 → IsFresh position op
+    set :
+        op.kind ≡ Kind.Set
+        → (op.b ≡ 0) × (before.is_float op.c ≡ false)
+        → IsEarlierWord after position op.a
+        → IsFresh position op
+    arithmetic :
+        (op.kind ≡ Kind.Alu) ⊎ (op.kind ≡ Kind.Multiply)
+        → ((op.x ≡ 0) ⊎ (op.x ≡ 5)) × (is_wide op.width ≡ true) × (op.class ≤ 8)
+        → IsEarlierWord after position op.a × IsEarlierWord after position op.b
+        → IsFresh position op
+
+  mod _ (is_read : (index : ℕ) → Bool) (is_kept : (variable : ℕ) → Bool) where
+    -- Both runs end alike, and leave the same in all that is read later.
+    pub record Agree (order : Order) : Type 0 where
+      pub end : End
+      pub cells : Cells
+      pub new_cells : Cells
+      pub finishes : Finishes before order cells end
+      pub also_finishes : Finishes after order new_cells end
+      pub values : (index : ℕ)
+          → index < before.len
+          → is_read (before.start + index) ≡ true
+          → ¬ ((before.op (before.start + index)).kind ≡ Kind.Constant)
+          → (bits : ℕ) × (cells index ≡ Cell.Word bits) × (new_cells index ≡ Cell.Word bits)
+      pub variables : (variable : ℕ)
+          → is_kept variable ≡ true
+          → held before cells variable ≡ held after new_cells variable
+
+    pub record IsPlace (position : ℕ) : Type 0 where
+      pub is_inner : is_inner (before.op position).kind ≡ true
+      pub is_fresh : IsFresh position (after.op position)
+      pub is_narrow : ((after.op position).c < 2 ^ 32) × ((after.op position).d < 2 ^ 32)
+      pub reads_alike :
+          is_read position ≡ true → ReadsAlike (before.op position) (after.op position)
+
+    pub record IsAccepted : Type 0 where
+      pub starts : StartsWithPair before
+      pub places : (position : ℕ) → IsIn before position → IsPlace position
+      pub agree : (order : Order)
+          → ¬ (order ≡ Order.Unordered) ⊎ (is_floats before.pair.family ≡ true)
+          → Agree order
+
+-- What the rest of the function does with the span.
+pub record IsUsed (program : Program) (text : Text) (is_read : (index : ℕ) → Bool)
+    (is_kept : (variable : ℕ) → Bool) : Type 0 where
+  pub reads : (position index : ℕ)
+      → end_of text ≤ position
+      → IsIn text index
+      → Reads (op_at program position) index
+      → is_read index ≡ true
+  pub gets : (position : ℕ)
+      → IsOut text position
+      → (op_at program position).kind ≡ Kind.Get
+      → is_kept (op_at program position).c ≡ true
+  pub jumps : (label from to : ℕ)
+      → from < text.start
+      → IsIn text to
+      → is_label label (op_at program to) ≡ true
+      → is_jump_to label (op_at program from) ≡ false
+
+pub record Replaces (old new : Program) : Type 0 where
+  pub before : Text
+  pub after : Text
+  pub is_read : (index : ℕ) → Bool
+  pub is_kept : (variable : ℕ) → Bool
+  pub same_span :
+      (after.start ≡ before.start) × (after.len ≡ before.len) × (after.pair ≡ before.pair)
+  pub shows_old : IsShownBy before old
+  pub shows_new : IsShownBy after new
+  pub header : SameHeader old new
+  pub same_size : (length new.ops ≡ length old.ops) × (new.is_float ≡ old.is_float)
+  pub same_outside :
+      (position : ℕ) → IsOut before position → op_at new position ≡ op_at old position
+  pub is_used : IsUsed old before is_read is_kept
+  pub is_accepted : IsAccepted before after is_read is_kept

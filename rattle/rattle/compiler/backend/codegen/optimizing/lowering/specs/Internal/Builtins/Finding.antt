@@ -1,0 +1,305 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code that finds and reads tables does.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Addr, Cond, Inst, Operand as Word, Reg-Type as Reg, Test-Type as Test
+from Rattle.mir.specs.Types.Items.ItemGenerics use Generics
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+from Rattle.o3_graph.types use Target
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Admitting use
+    argument_is_closed, is_closed, is_loud, name_is_closed, rvalue_is_closed
+from Rattle.o3_tracking.specs.Builtins.Finding use
+    CallsRoutine, Evaluates, LoadsFilled, LoadsLow, OperatesExactly, ReadsCache, StopsIf,
+    TakesAddress
+use Rattle.o3_tracking.specs.Builtins.Tables
+from Rattle.o3_tracking.specs.Builtins.Tables use
+    FindsOwnTable, HasShortcut, IsDescriptor, its_align
+from Rattle.o3_tracking.specs.Known use Known, Run
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use HasWord
+use Rattle.o3_tracking.specs.Reading.Builtins.Tables as Reading
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.o3_tracking.specs.Statements use reader_of
+from Rattle.o3_tracking.specs.Within use AreUsed, IsEarly, IsMore, Taken
+from Rattle.object.types use
+    symbol-Runtime as Runtime, symbol-Symbol as Named, symbol-Symbol as Symbol
+from Rattle.recipes.specs.Slots use Asks, is_plain, required, slot_count
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.tables.specs.Object use routine_index
+from Rattle.tables.types use routine-Routine as Routine
+from Rattle.to_mid.specs.Internal.Asking use AsksMore
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, CallsForWord, Deed, taken_by
+from Rattle.to_mid.specs.Internal.Code use Instructions, Nothing, Writes
+from Rattle.to_mid.specs.Internal.Locals use in_area
+from Rattle.to_mid.specs.Internal.Statements use Achieves, IsReady, setting
+from Rattle.to_mid.specs.Internal.Temporaries use count, is_earlier
+from Rattle.to_mid.types use builder-Builder as Builder, function-Lowering as Lowering
+from Rattle.x64_refinement.specs.Internal.Generic use
+    TableRoutine, entering_scope, finding_constant, finding_method, reading_variant, starting,
+    writing_tag
+from RattleDenotation.Denotation use reserving, run_action
+from RattleDenotation.Expressions use evaluate
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use to_function
+from RattleMachine.Thread use Computation
+from RattleTables.Requests use Needs, Request, field_request, term_request
+from RattleTables.Table use IsIn, function_item
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- It may read a table, or it names a symbol.
+abbrev pub is_table_value : Rvalue → Bool
+is_table_value (Rvalue-variants.SizeFrom _) = true
+is_table_value (Rvalue-variants.AlignFrom _) = true
+is_table_value (Rvalue-variants.ConstValue _) = true
+is_table_value (Rvalue-variants.IsSame _ _) = true
+is_table_value (Rvalue-variants.FunctionPointer _) = true
+is_table_value (Rvalue-variants.CFunctionPointer _) = true
+is_table_value (Rvalue-variants.TablePointer _) = true
+is_table_value (Rvalue-variants.StaticPointer _) = true
+is_table_value (Rvalue-variants.ThreadLocalPointer _) = true
+is_table_value _ = false
+
+abbrev pub routine_of : Routine → TableRoutine
+routine_of Routine.Start = starting
+routine_of Routine.Method = finding_method
+routine_of Routine.Constant = finding_constant
+routine_of Routine.EnterScope = entering_scope
+routine_of Routine.ReadVariant = reading_variant
+routine_of Routine.WriteTag = writing_tag
+
+abbrev pub is_equal : Word → ℕ → Test
+is_equal word n = Test.Int Cond.Eq Width.W64 word (Word.Imm n)
+
+-- The slot has the type's own table, or the answer to a request for its layout.
+abbrev pub AsksLayout : Slots → Mir.TermIndex → (offset : ℤ) → Type 0
+AsksLayout slots term offset =
+    (IsIn term (required slots) × Asks slots (term_request term) offset)
+    ⊎ Asks slots (field_request term []) offset
+
+abbrev pub AreInScope : Generics → List Mir.GenericArg → Type 0
+AreInScope _ [] = Unit
+AreInScope generics (Mir.known term ∷ rest) =
+    term < generics.parameter_count + length generics.terms × AreInScope generics rest
+AreInScope _ _ = ⊥
+
+-- The argument is a type whose shape is known.
+pub record AreMeasuresOf (layouts : Layouts) (argument : Mir.GenericArg) (size align : ℕ)
+    : Type 0 where
+  pub term : Mir.TermIndex
+  pub shape : ShapeId
+  pub is_known : argument ≡ Mir.known term
+  pub has_shape : (answers_of layouts).shape (Ty.Term term) ≡ Some shape
+  pub has_size : size ≡ ((answers_of layouts).layout shape).size
+  pub has_align : align ≡ ((answers_of layouts).layout shape).align
+  pub are_words : (size < 2 ^ 64) × (align < 2 ^ 64)
+
+-- ## Said of the builder
+
+pub record Yields (old new : Builder) (result : Word) (Done : Deed) : Type 1 where
+  pub acts : Acts old new Done
+  pub is_there : is_earlier (count new) result ≡ true
+
+mod _ (old new : Builder) where
+  abbrev pub LoadsSlot : (table : Word) (offset : ℤ) (result : Word) → Type 1
+  LoadsSlot table offset result = Yields old new result λ it _ from to.
+      IsEarly (taken_by old) table → LoadsFilled it (taken_by old) from to table offset result
+
+  abbrev pub TakesSymbol : Named → (result : Word) → Type 1
+  TakesSymbol symbol result =
+      Yields old new result λ it _ from to. TakesAddress it (taken_by old) from to symbol result
+
+  abbrev pub FindsThreadLocal : Mir.StaticId → (result : Word) → Type 1
+  FindsThreadLocal id result = Yields old new result λ it _ from to.
+      (known : Known) (now : MirState)
+      → AreHidden known.loans
+      → Evaluates it (taken_by old) from to (Mir.thread_local_pointer id) result known now
+
+  abbrev pub ReadsSlot : (pointer : Word) (offset : ℤ) (result : Word) → Type 1
+  ReadsSlot pointer offset result = Yields old new result λ it _ from to.
+      IsEarly (taken_by old) pointer → ReadsCache it (taken_by old) from to pointer offset result
+
+  abbrev pub CallsTables : Routine → List Word → (result : Word) → Type 1
+  CallsTables routine words result = Yields old new result λ it _ from to.
+      length words ≤ 4 → CallsRoutine it (taken_by old) from to (routine_of routine) words result
+
+  -- For a routine that changes memory.
+  abbrev pub CallsInLine : Routine → List Word → (result : Word) → Type 0
+  CallsInLine routine =
+      CallsForWord old new (Target.Symbol (Symbol.Runtime (Runtime.Table (routine_index routine))))
+
+  abbrev pub StopsAt : Test → Type 1
+  StopsAt test = Acts old new λ it _ from to.
+      (word : Word) (n : ℕ)
+      → test ≡ is_equal word n
+      → n < 2 ^ 64
+      → IsEarly (taken_by old) word
+      → StopsIf it (taken_by old) from to word n
+
+  -- The lowest byte of a word that is filled.
+  abbrev pub LoadsLowest : Width → (table : Word) (offset : ℤ) (result : Word) → Type 1
+  LoadsLowest width table offset result = Yields old new result λ it _ from to.
+      width ≡ Width.W8
+      → IsEarly (taken_by old) table
+      → LoadsLow it (taken_by old) from to table offset result
+
+  -- It goes on from code that found the table.
+  abbrev pub FindsAlign : (table result : Word) → Type 1
+  FindsAlign table result = Yields old new result λ it _ from to.
+      (IfMissing : Computation → Type 0) (sooner : Taken) (start : Code) (argument : Mir.GenericArg)
+      → IsMore it sooner (taken_by old) × IsEarly (taken_by old) table
+      → Reading.LaysOutOr (reader_of it) IfMissing sooner start from argument table
+      → Reading.MeasuresOr (reader_of it) IfMissing sooner start to argument its_align result
+
+  -- A generic function's descriptor is started, if it has slots.
+  abbrev pub FillsSlots : Slots → Mir.FunctionId → (table : Word) → Type 1
+  FillsSlots slots id table = Acts old new λ it _ from to.
+      it.call.site.callee.id ≡ id
+      → (address : ℕ) (needs : Needs)
+      → it.call.scene.host.linking.executable.needs (function_item id) ≡ some needs
+      → needs.slot_count ≡ slot_count slots
+      → is_plain slots ≡ false
+      → 0 < it.call.function.generics.parameter_count
+      → FindsOwnTable it (taken_by old) from to
+          (HasWord (reader_of it) table address (IsDescriptor it.call.site.callee)) table
+
+  -- It goes on from code that named a plain function's globals.
+  abbrev pub FillsGlobals : Slots → Mir.FunctionId → (table : Word) → Type 1
+  FillsGlobals slots id table = Acts old new λ it _ from to.
+      it.call.site.callee.id ≡ id
+      → (is_plain slots ≡ true) × (0 < slot_count slots)
+      → HasShortcut it
+      → (sooner : Taken) (start : Code) → IsMore it sooner (taken_by old)
+      → TakesAddress it sooner start from (Symbol.Shortcut id) table
+      → FindsOwnTable it sooner start to (λ _ _ _. Unit) table
+
+  -- The last line moves what was found to the table's register.
+  pub record SetsOwnTable (id : Mir.FunctionId) (table : Reg) : Type 1 where
+    pub middle : Builder
+    pub found : Word
+    pub finds : Acts old middle λ it _ from to.
+        it.call.site.callee.id ≡ id
+        → HasShortcut it
+        → FindsOwnTable it (taken_by old) from to (λ _ _ _. Unit) found
+    pub sets : Writes middle new (Instructions [ Inst.Move table found ])
+
+-- ## Said of the pass
+
+pub record TakesTable (old new : Lowering) (table : Reg) : Type 0 where
+  pub is_table : new.table ≡ Some table
+  pub was : (new ≡ old) ⊎ ((old.table ≡ None) × (table.id ≡ count old.out))
+  pub has_register : old.table ≡ None → table.id < count new.out
+  pub keeps : setting new ≡ record (setting old) { table = Some table }
+  pub writes : Writes old.out new.out Nothing
+
+pub record Finds (old new : Lowering) (result : Word) (Done : Deed) : Type 1 where
+  pub achieves : IsReady old → Achieves old new Done
+  pub is_there : is_earlier (count new.out) result ≡ true
+  pub same_points : new.resume_points ≡ old.resume_points
+  pub names : AsksMore old new
+
+mod _ (old new : Lowering) (result : Word) where
+  -- As once the function is declined.
+  abbrev pub FindsNothing : Type 1
+  FindsNothing = Finds old new result λ _ _ _ _. (Any : Type 0) → Any
+
+  abbrev pub LoadsOwn : (offset : ℤ) → Type 1
+  LoadsOwn offset =
+      Finds old new result
+        λ it _ from to. Tables.LoadsOwn it (taken_by old.out) from to offset result
+
+  abbrev pub FindsSlot : Request → Type 1
+  FindsSlot request =
+      Finds old new result
+        λ it _ from to. Tables.FindsSlot it (taken_by old.out) from to request result
+
+  abbrev pub ReadsPointer : Mir.Operand → Type 1
+  ReadsPointer source = Finds old new result λ it _ from to.
+      is_closed it.plan.is_open source ≡ true
+      → Tables.ReadsPointer it (taken_by old.out) from to source result
+
+  abbrev pub FindsTerm : Mir.TermIndex → Type 1
+  FindsTerm term =
+      Finds old new result
+        λ it _ from to. Tables.FindsTerm it (taken_by old.out) from to term result
+
+  abbrev pub FindsSite : Mir.FunctionId → List Mir.GenericArg → Type 1
+  FindsSite id arguments =
+      Finds old new result
+        λ it _ from to. Tables.FindsSite it (taken_by old.out) from to id arguments result
+
+  abbrev pub FindsTable : Mir.GenericArg → Type 1
+  FindsTable argument = Finds old new result λ it _ from to.
+      argument_is_closed it.plan.is_open argument ≡ true
+      → Tables.FindsTable it (taken_by old.out) from to argument result
+
+  abbrev pub FindsWitness : Mir.GenericArg → Type 1
+  FindsWitness argument = Finds old new result λ it _ from to.
+      argument_is_closed it.plan.is_open argument ≡ true
+      → Tables.FindsWitness it (taken_by old.out) from to argument result
+
+  abbrev pub TrustsLayout : Mir.GenericArg → Type 1
+  TrustsLayout argument = Finds old new result λ it _ from to.
+      argument_is_closed it.plan.is_open argument ≡ true
+      → Tables.TrustsLayout it (taken_by old.out) from to argument result
+
+  abbrev pub ListsTables : List Mir.GenericArg → Type 1
+  ListsTables arguments = Finds old new result λ it _ from to.
+      Tables.ListsTables it (taken_by old.out) (taken_by new.out) from to arguments result
+
+  -- A function that isn't generic has a descriptor in the executable, if the program points to it.
+  abbrev pub HasConstant : Run → Mir.FunctionRef → Type 0
+  HasConstant it name =
+      (id : Mir.FunctionId)
+      → name ≡ Mir.function id []
+      → it.call.scene.host.linking.IsConstant (
+          to_function (it.call.scene.linked.address (Symbol.Descriptors id) + 8)
+            (record { id = id; generic_args = [] }))
+
+  abbrev pub FindsDescriptor : Mir.FunctionRef → Type 1
+  FindsDescriptor name =
+      ((pointer : Mir.Operand) → ¬ (name ≡ Mir.indirect_c pointer))
+      × Finds old new result λ it _ from to.
+        name_is_closed it.plan.is_open name ≡ true
+        → HasConstant it name
+        → Tables.FindsDescriptor it (taken_by old.out) from to name result
+
+  abbrev pub FindsMethod : Mir.GenericArg → (index : ℕ) → List Mir.GenericArg → Type 1
+  FindsMethod witness index arguments = Finds old new result λ it _ from to.
+      argument_is_closed it.plan.is_open witness ≡ true
+      → Tables.FindsMethod it (taken_by old.out) from to witness index arguments result
+
+  abbrev pub Evaluated : Mir.Rvalue → Type 1
+  Evaluated rvalue = Finds old new result λ it _ from to.
+      (target : Mir.Local) (known : Known) (now : MirState)
+      → let statement = Mir.assign target rvalue in
+        AreUsed it [ statement ]
+        → rvalue_is_closed it.plan.is_open rvalue ≡ true
+        → (is_loud statement ≡ true → AreHidden known.loans)
+        → OperatesExactly it (taken_by old.out) from to known now
+            (reserving (is_some (late_method statement)) for_tables
+              (run_action (evaluate it.context known.locals rvalue)))
+            result
+
+abbrev pub StoresTables : (old new : Lowering) (next : Addr) → List Mir.GenericArg → Type 1
+StoresTables old new next arguments = Finds old new (Word.Imm 0) λ it _ from to.
+    (offset : ℕ)
+    → next ≡ in_area offset
+    → offset + 8 * length arguments ≤ old.out.depth
+    → Tables.StoresTables it (taken_by old.out) from to offset arguments

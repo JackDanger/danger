@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loaded program as the runtime sees it, and the claim that it is linked as the runtime assumes.
+
+from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use IsLoaded, Linked
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    contents-Contents as Contents-variants, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.table_linking.specs.Codes use id_of
+from Rattle.table_linking.specs.Objects use Choices, Defines, HoldsTables
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use a_const, instance_of, no_args, scalar
+from RattleLanguage.Value use byte
+from RattleTables.Encoding use IsConstantTable, IsLinked, past
+from RattleTables.Executable use Executable, IsPlaced, number_at
+from RattleTables.Format use
+    argument_count_unit, const_head, first_address, first_argument, first_power, info_at,
+    layout_slots, no_layout, scalar_words, table_unit, zero_const
+from RattleTables.Steps use scalars
+from RattleTables.Table use
+    Item, Table, descriptor, function_item, globals, slot_at, startup_item, type_item, value_table,
+    word_at
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The scalars' tables, and the powers of two.
+abbrev pub built_in_symbol : Symbol
+built_in_symbol = Symbol.Runtime (Runtime.Table 253)
+
+pub record Loaded : Type 0 where
+  pub program : Program
+  pub linked : Linked
+  pub cache : Range
+  pub shortcut_words : Range
+  pub byte : (address : ℕ) → Option ℕ
+
+mod _ (it : Loaded) (choices : Choices) where
+  abbrev pub executable_with : (constants : ℕ → Option Table) → Executable
+  executable_with constants = record {
+    program = it.program;
+    needs = choices.needs;
+    recipe_address =
+        λ item. only_if (choices.has_recipe item) (it.linked.address (Symbol.Recipe (id_of item)));
+    globals_address = λ item.
+        only_if (choices.has_globals item) (it.linked.address (Symbol.Shortcut (id_of item)));
+    code_address = λ id. only_if (choices.has_thunk id) (it.linked.address (Symbol.Thunk id));
+    descriptor_address =
+        λ id. only_if (choices.has_descriptor id) (it.linked.address (Symbol.Descriptors id) + 8);
+    constant_at = constants;
+    static_address = λ id. some (it.linked.address (Symbol.Static id));
+    overflow_address = it.linked.address (Symbol.Runtime Runtime.Overflow);
+    built_in_address = it.linked.address built_in_symbol;
+    copies = choices.copies;
+    cache = it.cache;
+    shortcut_words = it.shortcut_words;
+    byte = it.byte;
+  }
+
+-- A constant table is found by the definition that it lies in.
+mod _ (program : Program) (linked : Linked) (choices : Choices) where
+  abbrev pub text_only : Executable
+  text_only =
+      executable_with
+        (record {
+          program = program;
+          linked = linked;
+          cache = range 0 0;
+          shortcut_words = range 0 0;
+          byte = linked.text;
+        })
+        choices λ _. none
+
+  abbrev pub covers : Definition → (address : ℕ) → Bool
+  covers own = in_range (range (linked.address (symbol_of own)) (size_of own.contents))
+
+  abbrev pub symbol_at : List Definition → (address : ℕ) → Option Symbol
+  symbol_at [] _ = none
+  symbol_at (first ∷ rest) address =
+      cond (covers first address) (some (symbol_of first)) (symbol_at rest address)
+
+  abbrev pub scalar_address : (index : ℕ) → ℕ
+  scalar_address index = word_at text_only.built_in_address (scalar_words * index + layout_slots)
+
+  abbrev pub scalar_at : (address index : ℕ) → Option Table
+  scalar_at address index =
+      bind (get_elem? scalars index)
+        λ ty. only_if (eqb address (scalar_address index)) (value_table (scalar ty))
+
+  abbrev pub unit_of : (id index : ℕ) → Option ℕ
+  unit_of id index = number_at text_only 2 (past (linked.address (Symbol.Recipe id)) index)
+
+  abbrev pub type_at : (address id : ℕ) (count position : Option ℕ) → Option Table
+  type_at address id (some zero) (some position) =
+      only_if
+        (choices.has_recipe (type_item id)
+          && eqb address (past (linked.address (Symbol.Recipe id)) position))
+        (value_table (instance_of id no_args))
+  type_at _ _ _ _ = none
+
+  abbrev pub globals_at : (address : ℕ) → Item → Option Table
+  globals_at address item =
+      only_if
+        (choices.has_globals item && eqb address (linked.address (Symbol.Shortcut (id_of item))))
+        (globals item)
+
+  abbrev pub owner_of : (id : ℕ) → Item
+  owner_of id = cond (choices.has_globals (function_item id)) (function_item id) (startup_item id)
+
+  abbrev pub constant_in : (address : ℕ) → Symbol → Option Table
+  constant_in address (Symbol.Recipe id) =
+      type_at address id (unit_of id argument_count_unit) (unit_of id table_unit)
+  constant_in address (Symbol.Descriptors id) =
+      only_if
+        (choices.has_descriptor id && eqb address (linked.address (Symbol.Descriptors id) + 8))
+        (descriptor (record { id = id; generic_args = [] }))
+  constant_in address (Symbol.Shortcut id) = globals_at address (owner_of id)
+  constant_in address _ =
+      cond (eqb address (word_at text_only.built_in_address zero_const))
+        (some (value_table (a_const 0)))
+        (scalar_at address ((address - text_only.built_in_address) / (8 * scalar_words)))
+
+  -- A descriptor's address is just past its one word, so this looks at the start of the 16 bytes.
+  unfoldable pub constant_at : List Definition → (address : ℕ) → Option Table
+  constant_at definitions address =
+      bind (symbol_at definitions (address / 16 * 16)) (constant_in address)
+
+abbrev pub executable_of : Loaded → Choices → List Definition → Executable
+executable_of it choices definitions =
+    executable_with it choices (constant_at it.program it.linked choices definitions)
+
+-- What the runtime's own constants hold.
+pub record HasBuiltIn (executable : Executable) : Type 0 where
+  pub has_scalar : (index : ℕ) (ty : Ty)
+      → get_elem? scalars index ≡ some ty
+      → IsConstantTable executable
+          (word_at executable.built_in_address (scalar_words * index + layout_slots))
+          (scalar ty)
+  pub has_zero :
+      (number_at executable 8 (word_at executable.built_in_address zero_const) ≡ some const_head)
+      × (number_at executable 8 (word_at executable.built_in_address (zero_const + first_argument))
+          ≡ some 0)
+  pub has_no_layout :
+      number_at executable 8 (slot_at (word_at executable.built_in_address no_layout) info_at)
+      ≡ some 0
+  pub has_power : (exponent : ℕ)
+      → exponent < 64
+      → number_at executable 8 (word_at executable.built_in_address (first_power + exponent))
+        ≡ some (2 ^ exponent)
+
+mod _ (it : Loaded) (choices : Choices) (definitions : List Definition) where
+  abbrev pub TakesRoom : Symbol → (size : ℕ) → Type 0
+  TakesRoom symbol size =
+      (contents : Contents) × Defines definitions symbol contents × size ≤ size_of contents
+
+  -- What the linker's and the loader's theorems give.
+  pub record Loads : Type 0 where
+    pub is_placed : IsPlaced (executable_of it choices definitions)
+    pub cache_fits : (it.cache.start % 8 ≡ 0) × x86_64.page_size ≤ it.cache.size
+    pub depth_fits : it.program.declarations.limits.max_type_depth < 2 ^ 32
+    pub is_mapped : first_address ≤ it.linked.start
+    pub has_text : (address n : ℕ) → it.linked.text address ≡ some n → it.byte address ≡ some n
+    pub code : (symbol : Symbol) (own : Code)
+        → Defines definitions symbol (Contents-variants.Code own)
+        → IsLoaded it.linked (it.linked.address symbol) own
+    pub are_apart : (a b : Symbol) (first second : Contents)
+        → Defines definitions a first
+        → Defines definitions b second
+        → (a ≡ b)
+          ⊎ ((it.linked.address a + size_of first ≤ it.linked.address b)
+              ⊎ (it.linked.address b + size_of second ≤ it.linked.address a))
+    pub are_aligned : (symbol : Symbol) (contents : Contents)
+        → Defines definitions symbol contents
+        → ((id : ℕ) × (symbol ≡ Symbol.ThreadLocal id)) ⊎ (it.linked.address symbol % 16 ≡ 0)
+    pub words : (symbol : Symbol) (size : ℕ)
+        → Defines definitions symbol (Contents-variants.Cache size 8)
+        → (it.linked.address symbol % 8 ≡ 0)
+          × it.shortcut_words.start ≤ it.linked.address symbol
+          × it.linked.address symbol + size ≤ end_of it.shortcut_words
+    pub descriptor :
+        (id : FunctionId) → choices.has_descriptor id ≡ true → TakesRoom (Symbol.Descriptors id) 8
+    pub descriptor_words : (id : FunctionId)
+        → choices.has_descriptor id ≡ true
+        → let word = number_at (executable_of it choices definitions) 8 in
+          let start = it.linked.address (Symbol.Descriptors id) in
+          (word start ≡ some (it.linked.address (Symbol.Thunk id))) × start + 8 < 2 ^ 47
+    pub built_in : TakesRoom built_in_symbol (8 * first_power)
+    pub built_in_words : HasBuiltIn (executable_of it choices definitions)
+
+abbrev pub LinksTables : Type 0
+LinksTables =
+    (it : Loaded) (choices : Choices) (definitions : List Definition)
+    → HoldsTables it.program choices definitions
+    → Loads it choices definitions
+    → IsLinked (executable_of it choices definitions)

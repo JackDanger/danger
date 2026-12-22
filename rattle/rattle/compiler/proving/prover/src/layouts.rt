@@ -1,0 +1,414 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The third step for a crate, which has MIR's type checker run on it.
+//!
+//! That takes the layout of every type that the crate names, with private fields and futures' frames. It is
+//! a step of its own so that no proof depends on those.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+ghost { from Rattle.prover.specs.Formats.Layouts use format as format_of_Layouts };
+
+mod closures;
+pub(crate) mod typing;
+
+use crate::code::quote_declaration;
+use crate::contracts::reaching::Step;
+use crate::layers::{Layers, Place};
+use crate::layouts::typing::{Defined, LINKED, header_name, in_declaration, quote_kinds, typed};
+use crate::link::slices;
+use crate::theorem::starts::{check_starts, misdescribed};
+use crate::verdict::staged::{by_refl, check_in_parts, last_part, quote_limits, staged, target};
+use crate::{Contracts, Error, Interfaces, Prover, Theorem};
+use antt::{Interface, Later, Location, Module, StoredInterface, Term};
+use base::{IdVec, ItemId, Name, Span, checked};
+pub use closures::closure_headers;
+use closures::{ClosureHeader, kinds_in};
+use codegen::{Named, Unit};
+use encoding::{DecodeError, Decoder, Encode, Encoder};
+use goals::Library;
+use limits::CompilationConfig;
+use mir::Declaration;
+use quote::quote_id;
+use statements::{apply_all, list};
+use std::collections::BTreeSet;
+
+/// Checking this much MIR takes up to a quarter of the steps that antt allows.
+const BYTES_IN_A_PART: usize = 150_000;
+
+/// What other crates' type checks know of a crate, besides its contracts.
+#[derive(Drop)]
+pub struct Layouts {
+    krate: Name,
+    declarations: Unit,
+    headers: IdVec<(), Defined>,
+    closures: IdVec<(), ClosureHeader>,
+}
+
+impl Layouts {
+    #[never_panics]
+    pub(crate) fn new(
+        krate: &str,
+        declarations: Unit,
+        headers: Vec<Defined>,
+        closures: Vec<ClosureHeader>,
+    ) -> Self {
+        Layouts {
+            krate: Name::new(krate),
+            declarations,
+            headers: IdVec::from_vec(headers),
+            closures: IdVec::from_vec(closures),
+        }
+    }
+}
+
+/// A crate's layouts, from their own file or from its theorem.
+#[derive(Clone, Copy)]
+pub struct Shown<'a> {
+    pub place: Place<'a>,
+    pub declarations: &'a Unit,
+    pub headers: &'a [Defined],
+    /// Where those headers are defined.
+    pub library: Library,
+    pub closures: &'a [ClosureHeader],
+}
+
+impl<'a> Shown<'a> {
+    #[never_panics]
+    pub fn by(theorem: &'a Theorem) -> Self {
+        Shown {
+            place: theorem.place(),
+            declarations: &theorem.mir,
+            headers: theorem.headers.as_slice(),
+            library: Library::Headers,
+            closures: &[],
+        }
+    }
+
+    #[never_panics]
+    fn declares_type(&self, id: ItemId) -> bool {
+        let mut headers = self.headers.iter();
+        headers.any(|it| it.id() == id && it.name().as_str() == LINKED)
+    }
+}
+
+#[never_panics]
+fn shown_to<'a>(layers: &[&'a Theorem], layouts: &'a [Layouts]) -> Vec<Shown<'a>> {
+    let mut shown = Vec::new();
+    for &it in layers {
+        shown.push(Shown::by(it));
+    }
+    for it in layouts {
+        if layers.iter().all(|own| own.krate != it.krate) {
+            shown.push(Shown {
+                place: Place {
+                    krate: it.krate.as_str(),
+                    lower: None,
+                },
+                declarations: &it.declarations,
+                headers: it.headers.as_slice(),
+                library: Library::Mir,
+                closures: it.closures.as_slice(),
+            });
+        }
+    }
+    shown
+}
+
+impl Prover {
+    /// Adds the type check to a crate's theorem, given the contracts and layouts of every crate below it.
+    /// `proved` is the theorem's interface. A sliced crate is only checked.
+    pub fn check_typing(
+        &self,
+        layers: Layers,
+        proved: &StoredInterface,
+        contracts: &[Contracts],
+        interfaces: &Interfaces,
+        layouts: &[Layouts],
+        limits: CompilationConfig,
+    ) -> Result<Layers, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        let typing = self.typing_of(&layers, proved, contracts, interfaces, layouts, limits)?;
+        let (lower, mut theorem) = layers;
+        if !theorem.is_sliced {
+            theorem.typing = IdVec::from_vec(typing.into_bytes());
+            theorem.typed_with = Some(limits);
+        }
+        let mut lower = lower.into_vec();
+        for it in lower.iter_mut() {
+            it.typed_with = Some(limits);
+        }
+        Ok((IdVec::from_vec(lower), theorem))
+    }
+
+    fn typing_of<'a>(
+        &self,
+        layers: &'a Layers,
+        proved: &StoredInterface,
+        contracts: &[Contracts],
+        interfaces: &Interfaces,
+        layouts: &'a [Layouts],
+        limits: CompilationConfig,
+    ) -> Result<Interface, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        let mut own = vec![&layers.1];
+        own.extend(layers.0.as_slice());
+        let below = shown_to(&own, layouts);
+
+        let mut project = self.project_over(contracts, interfaces, Step::Typing);
+        project.add_stored(proved, Later::Shared);
+
+        // Each verdict checks its own slice again, so it needs nothing from this check. But one that
+        // exported nothing at all would need every crate's records.
+        for (number, it) in own.iter().enumerate() {
+            let library = it.place().path(Library::Typing);
+            if it.is_sliced {
+                slices::add_code(&mut project, it);
+                project.add_module(library.child("nothing"), Module::new());
+                project.export(&library.child("nothing"));
+            } else {
+                project.export(&library);
+            }
+            let typed = crate_is_typed(it, checked::to_u32(number), &below, limits);
+            project.add_module(library, typed);
+        }
+
+        self.check(project)
+            .map_err(|errors| explain_untyped(errors, &own, limits))
+    }
+}
+
+/// Makes one error of each crate's failed type check. `crates` has them by their numbers.
+#[never_panics]
+pub fn explain_untyped(
+    errors: Vec<Error>,
+    crates: &[&Theorem],
+    limits: CompilationConfig,
+) -> Vec<Error> {
+    let (mut explained, mut told) = (Vec::new(), BTreeSet::new());
+    for error in errors {
+        if let Error::Antt(antt::Error::Rejected { location, message }) = &error
+            && let Some(theorem) = crates.get(location.file() as usize)
+        {
+            if let Some(item) = misdescribed(*theorem, *location) {
+                explained.push(Error::Misdescribed(item));
+            } else if told.insert(location.file()) {
+                let reason = format!("{}antt says: {message}", largest_function(*theorem));
+                explained.push(Error::NotTyped(theorem.krate.clone(), limits, reason));
+            }
+        } else {
+            explained.push(error);
+        }
+    }
+    explained
+}
+
+#[never_panics]
+fn largest_function(theorem: &Theorem) -> String {
+    let functions = theorem.mir.functions();
+    match functions.iter().max_by_key(|it| it.item().get().variables.len()) {
+        Some(it) => format!(
+            "if antt ran out of steps, split a large function; `{}` has the most variables\n    ",
+            it.name().as_str()
+        ),
+        None => String::new(),
+    }
+}
+
+/// `typed : TypedCrate x86_64 limits`. A failed check has the crate's `number` for its file.
+#[never_panics]
+pub fn crate_is_typed(
+    theorem: &Theorem,
+    number: u32,
+    below: &[Shown<'_>],
+    limits: CompilationConfig,
+) -> Module {
+    let place = theorem.place();
+
+    let mut headers = statements::Named::new();
+    for field in ["type_kinds", "impl_kinds", "signatures", "traits"] {
+        headers.push(
+            field,
+            Term::project(place.cite(theorem.code_library(), "own"), field),
+        );
+    }
+    headers.push("imported", imported(theorem, below));
+
+    let mut generated = Module::new();
+    generated.take_level();
+    generated.define(
+        "headers",
+        typed("CrateHeaders"),
+        headers.into_record(),
+        None,
+    );
+
+    let own = |name: &str| place.cite(Library::Typing, name);
+    let code = || place.cite(theorem.code_library(), "code");
+    let table = || place.cite(theorem.code_library(), "table");
+    let is_its_table = apply_all(
+        staged("Headers", "IsTableOf"),
+        vec![code(), own("headers"), table()],
+    );
+    by_refl(&mut generated, "is_its_table", is_its_table);
+
+    let last = last_part(encoding::to_bytes(&theorem.mir).len(), BYTES_IN_A_PART);
+    let mut parts = Vec::new();
+    for index in 0..=last {
+        let arguments = vec![
+            target(),
+            quote_limits(limits),
+            code(),
+            own("headers"),
+            Term::Number(last),
+            Term::Number(index),
+        ];
+        parts.push(apply_all(staged("Parts", "PartPasses"), arguments));
+    }
+    let location = Some(Location::new(number, Span::new(0, 0)));
+    let parts = check_in_parts(
+        &mut generated,
+        &place.path(Library::Typing),
+        parts,
+        location,
+    );
+
+    let checked = statements::Named::new()
+        .with("code", code())
+        .with("headers", own("headers"))
+        .with("own", table())
+        .with("is_its_table", own("is_its_table"))
+        .with("last_part", Term::Number(last))
+        .with("parts", parts);
+    let ty = staged("Headers", "TypedCrate")
+        .apply(target())
+        .apply(quote_limits(limits));
+    generated.define("typed", ty, checked.into_record(), None);
+    check_starts(theorem, number, limits, &mut generated);
+    generated
+}
+
+/// The header of one of the crate's functions that its theorem isn't about, such as a foreign one.
+#[never_panics]
+fn left_out_function(theorem: &Theorem, id: ItemId) -> Option<&Defined> {
+    let mut left_out = theorem.left_out.as_slice().iter();
+    if !left_out.any(|it| it.id() == id && *it.item()) && !theorem.declares(id) {
+        return None;
+    }
+    let mut headers = theorem.headers.as_slice().iter();
+    headers.find(|it| it.id() == id && it.name().as_str() == "function")
+}
+
+/// The headers of the items that a theorem names and doesn't have, and of those that the headers name.
+#[never_panics]
+fn imported<'a>(theorem: &'a Theorem, crates: &[Shown<'a>]) -> Term {
+    let (krate, mut pending) = (theorem.krate.as_str(), theorem.named.as_slice().to_vec());
+    let mut headers = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+
+        if id == ItemId::input_bounds() {
+            headers.push((krate, typed("static_header").apply(quote_id(id))));
+        }
+        if let Some(it) = left_out_function(theorem, id) {
+            let header = Library::Headers.cite(krate, &header_name("function", id));
+            let header = typed("function_header").apply(quote_id(id)).apply(header);
+            headers.push((krate, header));
+            pending.extend_from_slice(it.item().as_slice());
+        }
+
+        for below in crates {
+            let krate = below.place.krate;
+            if below.declares_type(id) {
+                headers.push((krate, below.library.cite(krate, &header_name(LINKED, id))));
+                continue;
+            }
+            if below.place == theorem.place() {
+                continue;
+            }
+
+            if let Some(kinds) = below
+                .closures
+                .iter()
+                .find(|it| it.id() == id)
+                .and_then(|it| kinds_in(it))
+                && let Some(declaration) = below.declarations.declaration(id)
+            {
+                in_declaration(declaration.item().get(), &mut pending);
+                let (_, term) = quote_declaration(declaration.item());
+                let header = typed("type_header").apply(quote_id(id)).apply(term);
+                let header = header.apply(quote_kinds(&kinds, &mut pending));
+                headers.push((krate, header));
+            }
+
+            if let Some(declaration) = below.declarations.declaration(id) {
+                match declaration.item().get() {
+                    Declaration::Static(_) => {
+                        headers.push((krate, typed("static_header").apply(quote_id(id))));
+                    }
+                    Declaration::ThreadLocal(_) => {
+                        in_declaration(declaration.item().get(), &mut pending);
+                        let (_, term) = quote_declaration(declaration.item());
+                        let header = typed("thread_local_header").apply(quote_id(id));
+                        headers.push((krate, header.apply(term)));
+                    }
+                    Declaration::Type(_) | Declaration::Impl(_) => {}
+                }
+            }
+
+            for it in below.headers.iter().filter(|it| it.id() == id) {
+                let sort = it.name().as_str();
+                let mut header = typed(&format!("{sort}_header")).apply(quote_id(id));
+                if sort == "type" || sort == "impl" {
+                    let Some(declaration) = below.declarations.declaration(id) else {
+                        continue;
+                    };
+                    in_declaration(declaration.item().get(), &mut pending);
+                    let (_, term) = quote_declaration(declaration.item());
+                    header = header.apply(term);
+                }
+
+                header = header.apply(below.library.cite(krate, &header_name(sort, id)));
+                headers.push((krate, header));
+                pending.extend_from_slice(it.item().as_slice());
+            }
+        }
+    }
+
+    // Grouped by crate, since the verdict first tries the crate that had the previous header.
+    headers.sort_by_key(|(krate, _)| *krate);
+    list(headers.into_iter().map(|(_, header)| header).collect())
+}
+
+impl Encode for Layouts {
+    ghost format = { format_of_Layouts };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.krate.encode(out);
+        self.declarations.encode(out);
+        self.headers.encode(out);
+        self.closures.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let krate = Name::decode(input)?;
+        let declarations = Unit::decode(input)?;
+        let headers = IdVec::decode(input)?;
+        let closures = IdVec::decode(input)?;
+        Ok(Layouts {
+            krate,
+            declarations,
+            headers,
+            closures,
+        })
+    }
+}

@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a function of Mid keeps each of MIR's locals.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use type_of, word_bytes
+from RattleFunction.Processor use Encoding
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Byte, Value, uninit
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A register with up to eight of a value's bytes.
+pub record Piece : Type 0 where
+  pub offset : ℕ
+  pub size : ℕ
+  pub register : ℕ
+
+pub data Home : Type 0 where
+  in_pieces : List Piece → Home  -- the bytes outside them are uninitialized
+  in_area : (offset : ℕ) → Home
+  at_register : (register offset : ℕ) → Home  -- in memory, from a pinned register's address
+  in_buffer : (address : ℕ) → Home  -- an open local that is always in its buffer
+  pointed : (register : ℕ) (buffer : Option ℕ) → Home  -- any other open local, which needs a loan
+  in_result : (address : ℕ) → Home  -- in the result's place, while a statement writes it
+  shared : (address : ℕ) → Home  -- in memory that locals use in turn, while it has its loan
+  seen : (address : ℕ) → Home  -- the same, while a statement only reads it
+  idle : (address : ℕ) → Home  -- the same, while it has no value there
+  unread : Home  -- no statement names the local, which only points to storage
+  nowhere : Home
+
+pub record Plan : Type 0 where
+  pub home : Local → Home
+  -- Only a table has its type's layout, or only a loan says where it is.
+  pub is_open : Local → Bool
+  -- These registers hold the same word for the whole body.
+  pub is_pinned : (register : ℕ) → Bool
+  pub table : Option ℕ  -- the one with the function's own table
+  pub result : Option ℕ  -- the one with the address of its result
+  -- The part of the area's spots that the pointer's storage takes.
+  pub cedes : (pointer : Local) → Option Range
+  -- No statement names a spare local. Its spot has the bytes of this pointer's storage.
+  pub mirrors : (spare : Local) → Option Local
+
+abbrev pub uses : Home → (register : ℕ) → Bool
+uses (in_pieces pieces) register = any (λ (it : Piece). eqb it.register register) pieces
+uses (pointed own _) register = eqb own register
+uses _ _ = false
+
+abbrev pub is_for_open : Home → Bool
+is_for_open (in_buffer _) = true
+is_for_open (pointed _ _) = true
+is_for_open (shared _) = true
+is_for_open (idle _) = true
+is_for_open unread = true
+is_for_open _ = false
+
+abbrev pub address_of : (base : ℕ) (pin : ℕ → ℕ) → Home → Option ℕ
+address_of base _ (in_area offset) = some (base + offset)
+address_of _ pin (at_register register offset) = some (pin register + offset)
+address_of _ _ (in_buffer address) = some address
+address_of _ _ (pointed _ buffer) = buffer
+address_of _ _ (in_result address) = some address
+address_of _ _ _ = none
+
+-- Memory that the code doesn't write as this local's.
+abbrev pub spot_of : Home → Option ℕ
+spot_of (shared address) = some address
+spot_of (seen address) = some address
+spot_of (idle address) = some address
+spot_of _ = none
+
+abbrev pub seen_at : Home → Option ℕ
+seen_at (seen address) = some address
+seen_at _ = none
+
+abbrev pub is_shared : Home → Bool
+is_shared (shared _) = true
+is_shared _ = false
+
+abbrev pub is_seen : Home → Bool
+is_seen (seen _) = true
+is_seen _ = false
+
+abbrev pub is_overlaid : Home → Bool
+is_overlaid (in_result _) = true
+is_overlaid (shared _) = true
+is_overlaid (seen _) = true
+is_overlaid (idle _) = true
+is_overlaid _ = false
+
+abbrev pub read_from : (base : ℕ) (pin : ℕ → ℕ) → Home → Option ℕ
+read_from _ _ (seen address) = some address
+read_from base pin other = address_of base pin other
+
+abbrev pub lent_from : (base : ℕ) (pin : ℕ → ℕ) → Home → Option ℕ
+lent_from _ _ (shared address) = some address
+lent_from base pin other = address_of base pin other
+
+abbrev pub piece_byte : List Piece → Regs → (i : ℕ) → Option ℕ
+piece_byte [] _ _ = none
+piece_byte (first ∷ rest) regs i =
+    cond (in_range (range first.offset first.size) i)
+      (some (word_bytes (regs first.register) (i - first.offset))) (piece_byte rest regs i)
+
+abbrev pub IsSpelled : Encoding → Byte → Option ℕ → Type 0
+IsSpelled Stands it (some actual) = Stands it actual
+IsSpelled _ it none = it ≡ uninit
+
+-- No piece has bits above its bytes.
+abbrev pub AreClean : List Piece → Regs → Type 0
+AreClean [] _ = Unit
+AreClean (first ∷ rest) regs = (regs first.register < 256 ^ first.size) × AreClean rest regs
+
+mod _ (Stands : Encoding) (base : ℕ) (pin : ℕ → ℕ) (regs : Regs) (bytes : Bytes) where
+  abbrev pub IsInMemory : (address size : ℕ) → Mir.Bytes → Type 0
+  IsInMemory address size image = (i : ℕ) → i < size → Stands (image i) (bytes (address + i))
+
+  abbrev pub IsAtHome : Home → (size : ℕ) → Mir.Bytes → Type 0
+  IsAtHome (in_pieces pieces) size image =
+      AreClean pieces regs
+      × ((i : ℕ) → i < size → IsSpelled Stands (image i) (piece_byte pieces regs i))
+  IsAtHome (in_area offset) size image = IsInMemory (base + offset) size image
+  IsAtHome (at_register register offset) size image = IsInMemory (pin register + offset) size image
+  IsAtHome (in_buffer address) size image = IsInMemory address size image
+  IsAtHome (in_result address) size image = IsInMemory address size image
+  IsAtHome (seen address) size image = IsInMemory address size image
+  IsAtHome _ _ _ = Unit
+
+-- The value's bytes, with the bits that its NaNs were given.
+pub record IsImage (declarations : Declarations) (value : Value) (image : Mir.Bytes) : Type 0 where
+  pub layout : Layout
+  pub nans : ℕ
+  pub has_layout : layout_of declarations (type_of value) ≡ some layout
+  pub encodes : layout.encode nans value ≡ some image
+
+abbrev pub AreApart : List Piece → Type 0
+AreApart pieces =
+    (i j : ℕ) (a b : Piece)
+    → get_elem? pieces i ≡ some a
+    → get_elem? pieces j ≡ some b
+    → i < j
+    → (¬ (a.register ≡ b.register)) × (a.offset + a.size ≤ b.offset)
+
+abbrev pub IsHome : (is_pinned : ℕ → Bool) → Home → Type 0
+IsHome is_pinned (in_pieces pieces) =
+    AreApart pieces
+    × ((i : ℕ) (it : Piece)
+        → get_elem? pieces i ≡ some it
+        → (it.size ≤ 8) × (is_pinned it.register ≡ false))
+IsHome is_pinned (at_register register _) = is_pinned register ≡ true
+IsHome is_pinned (pointed register _) = is_pinned register ≡ false
+IsHome _ _ = Unit
+
+-- What holds of a plan before anything runs.
+pub record IsPlan (plan : Plan) : Type 0 where
+  pub homes : (local : Local) → IsHome plan.is_pinned (plan.home local)
+  pub knows_open : (local : Local) → plan.is_open local ≡ is_for_open (plan.home local)
+  pub registers_differ : (a b : Local) (register : ℕ)
+      → uses (plan.home a) register ≡ true
+      → uses (plan.home b) register ≡ true
+      → a ≡ b
+  pub pins_table : (register : ℕ) → plan.table ≡ some register → plan.is_pinned register ≡ true
+  pub pins_result : (register : ℕ) → plan.result ≡ some register → plan.is_pinned register ≡ true

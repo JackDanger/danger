@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The builder's own steps: lists, stores, moves and the area.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, address, effect, operand
+from Rattle.mid.types use Addr, Index, Inst, Operand as Word, Reg-Type as Reg
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Gathering use StoresWord
+from Rattle.to_mid.specs.Internal.Moves use
+    Advances, IsReserved, Moves, Nowhere, Reserves, is_in_area, nothing
+from Rattle.to_mid.specs.Internal.Temporaries use
+    AreListed, ComputesWhen, Gives, IsStart, World, address_at, count, is_earlier,
+    is_earlier_address, unlisted
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always
+from Rattle.to_mid.specs.Lemmas.Building.Writing use start_of_start
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    SparesIn, computes_then, computing_advances, kept_word, moves_once, spares_all
+from Rattle.to_mid.specs.Lemmas.Moving.Values use kept_address
+from Rattle.to_mid.types use builder-Builder as Builder
+from Rattle.wide_run.specs.Run use AreBytes, perm_of, store
+from RattleLemmas.Memory use can_write, update
+from RattleLemmas.Proofs.Memory use
+    allowed_of_each, store_bytes-lt, store_bytes_outside, update_other, update_same
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLists.Cases use below_or_beyond
+from native.Bool use eqb, ltb
+from std.Bool use true
+from std.List use [], append-nil, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none as None
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+pub lists_more : (old new : Builder)
+    → unlisted new ≡ unlisted old
+    → (new.pending ≡ old.pending) × (count new ≡ count old)
+    → IsStart old.pieces new.pieces
+    → IsStart old.graph.symbols new.graph.symbols
+    → ComputesWhen old new
+        (λ _ _. Unit)
+        λ world _. IsStart new.pieces world.pieces × IsStart new.graph.symbols world.symbols
+unfolding AreListed
+lists_more old _ same (pending, counted) pieces symbols = record {
+  out = λ _ agrees.
+      (record {
+        each = λ added register has below.
+            agrees.each added register (pending ∙ has.0, counted ∙ has.1) (rw counted below);
+        lists = (start_of_start old.pieces pieces.0 pieces.1 agrees.lists.0,
+            start_of_start old.graph.symbols symbols.0 symbols.1 agrees.lists.1);
+      },
+        λ runs _.
+          (record {
+            added = runs.added;
+            has_added = (pending ∙ runs.has_added.0, counted ∙ runs.has_added.1);
+            runs = runs.runs;
+            rest = same ∙ runs.rest;
+          },
+            agrees.lists));
+}
+
+-- ## Stores
+
+stores_once : {old new : Builder} (width : Width) (to : Addr) (word : Word)
+    → Writes old new (Instructions [ Inst.Store width to word ])
+    → StoresWord old new width to word
+unfolding effect store
+stores_once width to word written = (written.keeps.1,
+    moves_once (Inst.Store width to word) nothing _ _ _ written (λ _. refl)
+      λ world regs are_bytes may.
+        let size = Words.bytes_in width in
+        let at = address_at world regs to in
+        let is_low : ltb (at + size) (2 ^ 64) ≡ true = grind_qf only may.0 in
+        let is_allowed =
+          allowed_of_each can_write (perm_of world.memory) size at
+            λ k inside. rw (may.1 k inside) tt in
+        rw (is_low, true_of_Passes _ is_allowed)
+          (record {
+            registers = λ _ _ _. refl;
+            memory = λ it. elim (below_or_beyond it at) [
+              | inl below ↦ inl (store_bytes_outside world.memory.at size at _ it (inl below))
+              | inr from ↦ elim (below_or_beyond it (at + size)) [
+                | inl inside ↦ inr (inr (grind_qf only (from, inside)))
+                | inr beyond ↦ inl (store_bytes_outside world.memory.at size at _ it (inr beyond))
+              ]
+            ];
+            are_bytes = store_bytes-lt world.memory.at size at _ are_bytes;
+          },
+            refl))
+
+pub stores_word : {old middle new : Builder} (width : Width) (to : Addr) (value source : Word)
+    → is_earlier_address (count old) to ≡ true
+    → is_earlier (count old) value ≡ true
+    → Gives old middle source (λ regs. operand regs value)
+    → Writes middle new (Instructions [ Inst.Store width to source ])
+    → StoresWord old new width to value
+stores_word {old} width to value source earlier exists gives written =
+    let (depth, stores) = stores_once width to source written in
+    let moved = always _ gives in
+    (depth ∙ (computing_advances moved).1,
+      computes_then _ _ _ moved stores (λ _ _ _ _ _ _. tt)
+        λ world regs last _ may kept is_value.
+          let same : (register : ℕ) → register < count old → last register ≡ regs register =
+            λ register below. kept register (inl below) in
+          let at = kept_address (count old) world.area regs last to earlier same in
+          record {
+            needs = rw at may;
+            may = λ _ inside. rw at at inside;
+            gives = λ _ _ _ stored.
+                stored ∙ rw (at, is_value, kept_word (count old) regs last value exists same) refl;
+          })
+
+-- ## One register
+
+abbrev pub SetsRegister : (old new : Builder) → Reg → (IsNew : Regs → ℕ → Type 0) → Type 0
+SetsRegister old new own IsNew =
+    Moves old new (λ _ register. eqb own.id register) Nowhere (λ _ _. Unit)
+      λ world regs new_regs new_bytes. (new_bytes ≡ world.memory.at) × IsNew regs (new_regs own.id)
+
+updated : (old new : Builder) (own : Reg) (world : World) (regs : Regs) (word : ℕ)
+    → AreBytes world.memory.at
+    → SparesIn old new
+        (λ _ register. eqb own.id register)
+        Nowhere world regs
+        (update regs own.id word)
+        world.memory.at
+updated _ _ own _ regs word are_bytes = record {
+  registers = λ register _ other. update_other regs own.id word register (grind_qf only other);
+  memory = λ _. inl refl;
+  are_bytes = are_bytes;
+}
+
+pub sets_register : {old new : Builder} (own : Reg) (word : Word)
+    → Writes old new (Instructions [ Inst.Move own word ])
+    → SetsRegister old new own λ regs found. found ≡ operand regs word
+unfolding effect
+sets_register {old} {new} own word written =
+    moves_once (Inst.Move own word) _ _ _ _ written (λ _. refl)
+      λ world regs are_bytes _.
+        (updated old new own world regs _ are_bytes, (refl, update_same regs own.id _))
+
+-- ## The area
+
+pub reserves : (old new : Builder) (size : ℕ) (result : Addr)
+    → new ≡ record old { depth = new.depth; graph.area = new.graph.area }
+    → old.graph.area ≤ new.graph.area
+    → IsReserved old new size result
+    → Reserves old new size result
+unfolding address
+reserves old new size result same grows reserved = (rw reserved.is_at (refl, refl),
+    record {
+      advances = record {
+        registers = omega only (ap count same);
+        pieces = ([], ap (λ (it : Builder). it.pieces) same ∙ sym (append-nil _));
+        depth = omega only (reserved.is_above, reserved.is_below);
+      };
+      back = λ graph to before.
+          let later = rw same at before in
+          (to,
+            record {
+              instructions = later.instructions;
+              operands = later.operands;
+              cases = later.cases;
+              others = record {
+                results = later.others.results;
+                callees = later.others.callees;
+                is_accepted = later.others.is_accepted;
+                locations = later.others.locations;
+                symbols = later.others.symbols;
+                area = omega only (grows, before.others.area);
+                depth = omega only (reserved.is_above, reserved.is_below, before.others.depth);
+              };
+              ended = later.ended;
+              current = later.current;
+            },
+            λ ground _ _ scratch. inl (refl,
+              λ regs bytes are_bytes _.
+                let inside = before.others.depth in
+                let at : address ground.base regs result ≡ ground.base + reserved.start =
+                  rw reserved.is_at
+                    (omega only (scratch.is_low, reserved.is_below, reserved.is_small, inside)) in
+                (spares_all old new ground.base graph.area _ _ regs bytes are_bytes, ((refl, refl),
+                  λ some_bytes.
+                    let aligned =
+                      scratch.is_aligned (omega only (some_bytes, reserved.is_below, inside)) in
+                    rw at (record {
+                      is_above = omega only reserved.is_above;
+                      is_below = omega only (reserved.is_below, inside);
+                      is_aligned = omega only (aligned, reserved.is_aligned.0);
+                      can_write = (omega only (scratch.is_low, reserved.is_below, inside),
+                          λ i below.
+                            let here : ground.base + reserved.start + i
+                                ≡ ground.base + (reserved.start + i) =
+                              omega in
+                            rw here (
+                              scratch.is_free (reserved.start + i) (omega only reserved.is_above)
+                                (omega only (below, reserved.is_below, inside))));
+                    }),
+                  λ large. omega only (at, reserved.is_aligned.1 large,
+                    scratch.is_aligned (omega only (large, reserved.is_below, inside)))))));
+    })
+
+pub reserves_nothing : (old new : Builder) (size : ℕ) (result : Addr)
+    → ¬ (new.declined ≡ None)
+    → Advances old new
+    → (is_in_area result ≡ true) × (result.index ≡ Index.None)
+    → Reserves old new size result
+reserves_nothing _ _ _ _ declined advances plain = (plain,
+    record {
+      advances = advances;
+      back = λ _ _ before. absurd (declined before.others.is_accepted);
+    })

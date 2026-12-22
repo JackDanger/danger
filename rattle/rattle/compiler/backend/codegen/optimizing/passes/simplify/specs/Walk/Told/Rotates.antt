@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two shifts of one word, by a number and by the rest of the width, and the rotate that their or
+-- is.
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.lanes_theory.specs.Lane use lane, result
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.types use BinOp, LaneOp, Operand, Reg-Type as Reg, VectorOp
+from Rattle.simplify.specs.Walk.Reading use lanes_word
+from Rattle.simplify.specs.Walk.Told use Both, Holding, Valued
+from Rattle.simplify.specs.Walk.Told.Sides use Reads, Stands, both_of
+from Rattle.simplify.specs.Walk.Told.Units use IsWord, Under_scope, Wherever
+from Rattle.simplify.types use
+    walk-lanes-Line as Line, walk-lanes-shifting-rotates-Moved as Moved,
+    walk-lanes-sides-Sides as Sides, walk-state-Dest as Dest, walk-state-Walk as Walk
+from Rattle.wide_run.specs.Run use Floats
+from RattleLemmas.Widths use bits, bytes
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+pub record TurnBy (up down : Line) (n : ℕ) : Type 0 where
+  pub some : 0 < n
+  pub few : n < bits (width up.w)
+  pub same_word : up.lhs ≡ down.lhs
+  pub same_width : up.w ≡ down.w
+  pub by_up : (up.op ≡ LaneOp.Vector VectorOp.Shl) × (up.rhs ≡ Operand.Imm n)
+  pub by_down :
+      (down.op ≡ LaneOp.Vector VectorOp.Shr) × (down.rhs ≡ Operand.Imm (bits (width up.w) - n))
+
+-- the line that the shifts make
+abbrev pub turned_line : Line → ℕ → Line
+turned_line up n = record {
+  op = LaneOp.Vector VectorOp.Rol;
+  w = up.w;
+  lhs = up.lhs;
+  rhs = Operand.Imm n;
+}
+
+abbrev pub Turns : Line → Line → Option Line → Type 0
+Turns up down Option.none = Unit {0}
+Turns up down (Option.some l) = (n : ℕ) × TurnBy up down n × (l ≡ turned_line up n)
+
+-- the line is a rotate by a number of bits, more than none and less than a lane
+abbrev pub IsTurn : Option Line → Type 0
+IsTurn Option.none = Unit {0}
+IsTurn (Option.some l) =
+    (n : ℕ) × (0 < n)
+    × (n < bits (width l.w))
+    × (l.op ≡ LaneOp.Vector VectorOp.Rol)
+    × (l.rhs ≡ Operand.Imm n)
+
+-- the byte of a word that byte j comes from, where its lanes turn left by k bytes
+abbrev pub source_byte : Width → ℕ → ℕ → ℕ
+source_byte u k j = j / bytes (width u) * bytes (width u) + (j + 8 - k) % bytes (width u)
+
+-- what rotates::sources leaves
+abbrev pub Sources : Width → ℕ → ℕ → Type 0
+Sources u k r = (r < 2 ^ 64) × ((j : ℕ) → j < 8 → lane Width.W8 r j ≡ source_byte u k j)
+
+abbrev pub look_line : Bool → Operand → Operand → Line
+look_line high table at = record { op = LaneOp.Lookup high; w = Width.W8; lhs = table; rhs = at }
+
+abbrev pub either_line : Operand → Operand → Line
+either_line a b = record { op = LaneOp.Each BinOp.Or; w = Width.W64; lhs = a; rhs = b }
+
+-- the two words of a table read at a word of places, with the low word's look-up first
+abbrev pub low_first : Floats → ℕ → ℕ → ℕ → ℕ
+low_first φ low high at =
+    result φ (LaneOp.Each BinOp.Or) Width.W64 (result φ (LaneOp.Lookup false) Width.W8 low at)
+      (result φ (LaneOp.Lookup true) Width.W8 high at)
+
+-- the same with the high word's look-up first
+abbrev pub high_first : Floats → ℕ → ℕ → ℕ → ℕ
+high_first φ low high at =
+    result φ (LaneOp.Each BinOp.Or) Width.W64 (result φ (LaneOp.Lookup true) Width.W8 high at)
+      (result φ (LaneOp.Lookup false) Width.W8 low at)
+
+-- 8 in each byte: a place in the table's high word
+abbrev pub in_high : ℕ
+in_high = 0x0808080808080808
+
+-- what rotates::looked_up leaves
+abbrev pub LookedUp : Walk → Walk → Operand → Operand → Operand → Operand → Sides → Type 0
+LookedUp w w' low high below above r =
+    Stands w w' (Reads [ low, high, below, above ]) (both_of r) λ τ m.
+      (operand τ r.own
+        ≡ low_first m.space.floats (operand τ low) (operand τ high) (operand τ below))
+      × (operand τ r.mate
+          ≡ high_first m.space.floats (operand τ low) (operand τ high) (operand τ above))
+
+-- what rotates::moved_bytes leaves
+abbrev pub BytesMoved : Walk → Walk → Operand → Operand → ℕ → Sides → Type 0
+BytesMoved w w' low high from r = Stands w w' (Reads [ low, high ]) (both_of r) λ τ m.
+    (operand τ r.own ≡ low_first m.space.floats (operand τ low) (operand τ high) from)
+    × (operand τ r.mate
+        ≡ high_first m.space.floats (operand τ low) (operand τ high) (bit_or from in_high))
+
+-- each byte names a byte of a word
+abbrev pub Places : ℕ → Type 0
+Places x = (j : ℕ) → j < 8 → lane Width.W8 x j < 8
+
+-- the two look-ups read at one word of places, which lie in the table's low word or in its high
+abbrev pub MovedBy : Walk → Line → Line → Option Moved → Type 0
+MovedBy w low high Option.none = Unit {0}
+MovedBy w low high (Option.some r) =
+    (low.rhs ≡ high.rhs)
+    × Places r.from
+    × (((r.word ≡ low.lhs) × IsWord w low.rhs r.from)
+        ⊎ ((r.word ≡ high.lhs) × IsWord w low.rhs (bit_or r.from in_high)))
+
+abbrev pub MovedOf : Walk → Operand → Option Moved → Type 0
+MovedOf w a Option.none = Unit {0}
+MovedOf w a (Option.some r) =
+    Under_scope w a r.word
+    × Places r.from
+    × Wherever w (Holding a) λ area ρ m.
+      (j : ℕ)
+      → j < 8
+      → lane Width.W8 (operand ρ a) j ≡ lane Width.W8 (operand ρ r.word) (lane Width.W8 r.from j)
+
+abbrev pub Through : ℕ → ℕ → ℕ → Type 0
+Through first then r =
+    (j : ℕ) → j < 8 → lane Width.W8 r j ≡ lane Width.W8 first (lane Width.W8 then j % 8)
+
+-- what rotates::by_bytes leaves
+abbrev pub TurnedBytes : Walk → Walk → Reg → Line → Option Operand → Type 0
+TurnedBytes w w' dst l Option.none = w' ≡ w
+TurnedBytes w w' dst l (Option.some r) =
+    Valued w w' (Dest.Reg dst) (Both l.lhs l.rhs) (lanes_word l) r

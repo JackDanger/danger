@@ -1,0 +1,400 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The values that a program computes with. See `Value.antt`.
+
+ghost {
+  from Rattle.interpreter.specs.Copying use BeginsCopy, IsCopyOf, IsCopying, copying, source_of
+};
+ghost {
+  from Rattle.interpreter.specs.Holding use
+    AreFields, CanCall, Fits, IsPlain, IsSettled, Names, Owns
+};
+ghost { from Rattle.interpreter.specs.Values use has_bits };
+ghost { from Rattle.layout.specs.Interpreting use Known };
+ghost { from Rattle.stack.specs.Machine use lifted };
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::language::bytes::Byte;
+use crate::language::floats::Float;
+use crate::language::integer::Integer;
+use crate::outcome::Fault;
+use base::ItemId;
+use layout::Concrete;
+use mir::IntTy;
+use stack::{Machine, Step};
+
+/// Names one allocation. Ids are never reused, though addresses are.
+pub(crate) type BlockId = u32;
+
+#[derive(Drop, PartialEq)]
+pub(crate) struct Callee {
+    pub(crate) id: ItemId,
+    pub(crate) generic_args: Vec<Concrete>,
+}
+
+impl Callee {
+    pub(crate) fn copy<level l>(&self) -> Callee
+        logic l
+        ensures { (known : Known) → (CanCall {l}) known self.now → (CanCall {l}) known result }
+    {
+        Callee {
+            id: self.id,
+            generic_args: self.generic_args.to_vec(),
+        }
+    }
+}
+
+/// What a pointer can name besides memory.
+#[derive(Drop, PartialEq)]
+pub(crate) enum Symbol {
+    Function(Callee),
+    CFunction(ItemId),
+    Table(Concrete),
+}
+
+impl Symbol {
+    pub(crate) fn copy<level l>(&self) -> Symbol
+        logic l
+        ensures { (known : Known) → (Names {l}) known self.now → (Names {l}) known result }
+    {
+        match self {
+            Symbol::Function(callee) => Symbol::Function(callee.copy()),
+            Symbol::CFunction(id) => Symbol::CFunction(*id),
+            Symbol::Table(witness) => Symbol::Table(*witness),
+        }
+    }
+}
+
+/// What a pointer may be used for.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) enum Provenance {
+    None,
+    Block(BlockId),
+    /// Its number in `Symbols`.
+    Symbol(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pointer {
+    pub(crate) address: u64,
+    pub(crate) provenance: Provenance,
+}
+
+impl Pointer {
+    pub(crate) fn without_provenance(address: u64) -> Pointer {
+        Pointer {
+            address,
+            provenance: Provenance::None,
+        }
+    }
+
+    pub(crate) fn into_block(block: BlockId, address: u64) -> Pointer {
+        Pointer {
+            address,
+            provenance: Provenance::Block(block),
+        }
+    }
+
+    pub(crate) fn block(self) -> Result<BlockId, Fault> {
+        match self.provenance {
+            Provenance::Block(block) => Ok(block),
+            _ => Err(Fault::NoProvenance),
+        }
+    }
+
+    pub(crate) fn with_address(self, address: u64) -> Pointer {
+        Pointer {
+            address,
+            provenance: self.provenance,
+        }
+    }
+
+    /// The address wraps.
+    pub(crate) fn moved_by(self, bytes: Integer) -> Pointer {
+        let address = Integer::natural(self.address)
+            .add(bytes)
+            .to_bits(IntTy::U64);
+        self.with_address((address % (1 << 64)) as u64)
+    }
+
+    /// The address mustn't wrap.
+    pub(crate) fn offset_by(self, offset: u64) -> Result<Pointer, Fault> {
+        Ok(self.with_address(self.address.checked_add(offset).ok_or(Fault::OutOfBounds)?))
+    }
+}
+
+/// Unlike the semantics' values, these are checked as they are made. An integer fits its type and
+/// an aggregate's fields have theirs, so checking a value's type never has to look inside it.
+pub(crate) enum Value {
+    Unit,
+    Bool(bool),
+    Int(IntTy, Integer),
+    Float(Float),
+    Pointer(Pointer),
+    /// A `maybe_uninit`, with its own type. Any bytes after these are uninitialized.
+    AnyBytes(Concrete, Vec<Byte>),
+    /// A struct, an enum, an array or a vector, with its variant and its fields. The next number
+    /// says how many more times an array repeats the last of them, so `[x; N]` holds `x` once. One
+    /// of no size may leave out all of its fields, and that number counts them. The last number is
+    /// `count_held` of the fields.
+    Aggregate(Concrete, u32, Vec<Value>, u64, u64),
+}
+
+/// A derived drop would overflow the stack on a deeply nested value.
+/// Nothing shows yet that this ends, so types that hold a value are `#[partial]`.
+impl Drop for Value {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Value::Aggregate(_, _, left, _, _) = self
+            && !left.is_empty()
+        {
+            drop_aggregate(left);
+        }
+    }
+}
+
+#[inline(never)]
+fn drop_aggregate(left: &mut Vec<Value>) {
+    while let Some(mut next) = left.pop() {
+        if let Value::Aggregate(_, _, fields, _, _) = &mut next
+            && !fields.is_empty()
+        {
+            left.append(fields);
+        }
+    }
+}
+
+/// A finished result, or an aggregate whose fields are still to do.
+#[derive(Drop)]
+pub(crate) enum Begun<Result, Aggregate> {
+    Done(Result),
+    Fields(Aggregate),
+}
+
+#[derive(Drop)]
+struct Copier;
+
+/// An aggregate, with the fields copied so far.
+#[derive(Drop)]
+#[partial]
+struct Copying<'a> {
+    ty: Concrete,
+    variant: u32,
+    fields: &'a Vec<Value>,
+    repeats: u64,
+    held: u64,
+    copies: Vec<Value>,
+}
+
+type CopyStep<'a> = Step<Copying<'a>, Copying<'a>, Value>;
+
+impl<'a, level l> Machine<l, Copying<'a>> for Copier {
+    type Frame = Copying<'a>;
+
+    type Value = Value;
+
+    ghost contract = { lifted (copying {l}) };
+
+    fn start(&mut self, mut whole: Copying<'a>) -> CopyStep<'a> {
+        while let Some(field) = whole.fields.get(whole.copies.len()) {
+            match field.begin_copy() {
+                Begun::Done(copy) => whole.copies.push(copy),
+                Begun::Fields(inner) => return Step::Call(inner, whole),
+            }
+        }
+        Step::Done(Value::Aggregate(
+            whole.ty,
+            whole.variant,
+            whole.copies,
+            whole.repeats,
+            whole.held,
+        ))
+    }
+
+    fn resume(&mut self, mut whole: Copying<'a>, copy: Value) -> CopyStep<'a> {
+        whole.copies.push(copy);
+        Step::Tail(whole)
+    }
+}
+
+#[inline(never)]
+fn copy_fields<level l>(whole: Copying<'_>) -> Value
+    logic l
+    requires { (IsCopying {l}) whole 0 }
+    ensures { (IsCopyOf {l}) ((source_of {l}) whole) result }
+{
+    stack::run(&mut Copier, whole)
+}
+
+fn repeat_last<level l>(fields: &mut Vec<Value>, repeats: u64)
+    logic l
+    ensures { (known : Known) → (AreFields {l}) known fields.old → (AreFields {l}) known fields.new }
+{
+    for _ in 0..repeats {
+        let Some(last) = fields.get(fields.len().saturating_sub(1)) else {
+            return;
+        };
+        let copy = last.copy();
+        fields.push(copy);
+    }
+}
+
+/// How many values these are, with those inside them. A repeat isn't counted, but a byte is.
+pub(crate) fn count_held(values: &[Value]) -> u64 {
+    let mut total = values.len() as u64;
+    for value in values {
+        match value {
+            Value::Aggregate(_, _, _, _, held) => total = total.saturating_add(*held),
+            Value::AnyBytes(_, bytes) => total = total.saturating_add(bytes.len() as u64),
+            _ => {}
+        }
+    }
+    total
+}
+
+impl Value {
+    #[inline]
+    pub(crate) fn copy<level l>(&self) -> Value
+        logic l
+        ensures fits { (known : Known) → (Fits {l}) known self.now → (Fits {l}) known result }
+        ensures settled { (known : Known) → (IsSettled {l}) known self.now → (IsSettled {l}) known result }
+    {
+        match self.begin_copy() {
+            Begun::Done(copy) => copy,
+            Begun::Fields(whole) => copy_fields(whole),
+        }
+    }
+
+    #[inline(always)]
+    fn begin_copy<level l>(&self) -> Begun<Value, Copying<'_>>
+        logic l
+        ensures { (BeginsCopy {l}) self.now result }
+    {
+        match self {
+            Value::Unit => Begun::Done(Value::Unit),
+            Value::Bool(holds) => Begun::Done(Value::Bool(*holds)),
+            Value::Int(ty, integer) => Begun::Done(Value::Int(*ty, *integer)),
+            Value::Float(float) => Begun::Done(Value::Float(*float)),
+            Value::Pointer(pointer) => Begun::Done(Value::Pointer(*pointer)),
+            Value::AnyBytes(ty, bytes) => Begun::Done(Value::AnyBytes(*ty, bytes.to_vec())),
+            Value::Aggregate(ty, variant, fields, repeats, held) => Begun::Fields(Copying {
+                ty: *ty,
+                variant: *variant,
+                fields,
+                repeats: *repeats,
+                held: *held,
+                copies: Vec::with_capacity(fields.len()),
+            }),
+        }
+    }
+
+    pub(crate) fn usize<level l>(number: u64) -> Value
+        logic l
+        ensures { (IsPlain {l}) result }
+    {
+        Value::Int(IntTy::U64, Integer::natural(number))
+    }
+
+    pub(crate) fn u32<level l>(number: u32) -> Value
+        logic l
+        ensures { (IsPlain {l}) result }
+    {
+        Value::Int(IntTy::U32, Integer::natural(number as u64))
+    }
+
+    /// Its type and all of its fields, with the repeats written out.
+    pub(crate) fn into_fields<level l>(mut self) -> Result<(Concrete, Vec<Value>), Fault>
+        logic l
+        ensures {
+            (known : Known)
+            → (Fits {l}) known self
+            → IfOk result λ it. (Owns {l}) known it.0 × (AreFields {l}) known it.1
+        }
+    {
+        let Value::Aggregate(ty, _, fields, repeats, _) = &mut self else {
+            return Err(Fault::WrongType);
+        };
+        let (ty, mut fields, repeats) = (*ty, std::mem::take(fields), *repeats);
+        repeat_last(&mut fields, repeats);
+        Ok((ty, fields))
+    }
+
+    /// How many values its repeats stand for, at every depth.
+    pub(crate) fn count_repeated(&self) -> u64 {
+        let (mut left, mut total) = (vec![(self, 1u64)], 0u64);
+        while let Some((value, times)) = left.pop() {
+            total = total.saturating_add(times.saturating_sub(1));
+            if let Value::Aggregate(_, _, fields, repeats, _) = value
+                && let [others @ .., last] = fields.as_slice()
+            {
+                for field in others {
+                    left.push((field, times));
+                }
+                left.push((last, times.saturating_mul(repeats.saturating_add(1))));
+            }
+        }
+        total
+    }
+
+    pub(crate) fn as_bool(&self) -> Result<bool, Fault> {
+        match self {
+            Value::Bool(holds) => Ok(*holds),
+            _ => Err(Fault::WrongType),
+        }
+    }
+
+    pub(crate) fn as_int(&self) -> Result<(IntTy, Integer), Fault> {
+        match self {
+            Value::Int(ty, integer) => Ok((*ty, *integer)),
+            _ => Err(Fault::WrongType),
+        }
+    }
+
+    pub(crate) fn as_integer(&self, ty: IntTy) -> Result<Integer, Fault> {
+        match self {
+            Value::Int(own, integer) if *own == ty => Ok(*integer),
+            _ => Err(Fault::WrongType),
+        }
+    }
+
+    pub(crate) fn as_number(&self, ty: IntTy) -> Result<u64, Fault> {
+        self.as_integer(ty)?.to_u64().ok_or(Fault::WrongType)
+    }
+
+    pub(crate) fn as_usize(&self) -> Result<u64, Fault> {
+        self.as_number(IntTy::U64)
+    }
+
+    pub(crate) fn as_float(&self) -> Result<Float, Fault> {
+        match self {
+            Value::Float(float) => Ok(*float),
+            _ => Err(Fault::WrongType),
+        }
+    }
+
+    pub(crate) fn as_pointer(&self) -> Result<Pointer, Fault> {
+        match self {
+            Value::Pointer(pointer) => Ok(*pointer),
+            _ => Err(Fault::WrongType),
+        }
+    }
+
+    /// A scalar's bits, as a constant would give them.
+    pub(crate) fn bits<level l>(&self) -> Option<u128>
+        logic l
+        ensures { (has_bits {l}) self.now ≡ true → is_some result ≡ true }
+    {
+        match self {
+            Value::Unit => Some(0),
+            Value::Bool(holds) => Some(*holds as u128),
+            Value::Int(ty, integer) => Some(integer.to_bits(*ty)),
+            Value::Float(float) => Some(float.bits()? as u128),
+            Value::Pointer(pointer) => Some(pointer.address as u128),
+            _ => None,
+        }
+    }
+}

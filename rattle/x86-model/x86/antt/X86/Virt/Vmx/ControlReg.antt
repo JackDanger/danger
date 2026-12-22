@@ -1,0 +1,155 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Control registers in a guest. The host owns some bits of CR0 and CR4, and CR8 may live in
+-- memory. SDM 3C 28.1.3, 28.3, 32.1.2, 32.3 and 32.7.
+use X86.Arith.Crypto.Words.{selectBits}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, [], addNat, eqBits, eqNat, false, mulNat, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌,
+  ◌&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌^^^◌,
+}
+use X86.Insn.ReadWrite.{linearPart}
+use X86.Insn.System.ControlReg
+use X86.Insn.System.UintrInstr.{Upid, Upid-notificationVector}
+use X86.Msr.Masks.{everyBit}
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{AllowedBits-admits, Vmcs-checkedInCr0}
+use X86.Sem.Access.{serialize}
+use X86.Sem.Fault.{gpIf}
+use X86.Sem.Sem.{Sem, cpu, modifyRegs, pure, regs, shows, unlessShown, when, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Cr0, Cr0-ofBits, Cr0-toBits}
+use X86.State.Translation.{AccessKind}
+use X86.State.Vmcs
+use X86.State.Vmcs.{cr0Mask, cr0Shadow, cr3TargetCount, cr3Targets, cr4Mask, cr4Shadow}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Syntax.Operand.{ControlReg, RegMem}
+use X86.Syntax.Operand.ControlReg.{cr0, cr2, cr3, cr4, cr8}
+use X86.Virt.ControlMemory.{Virt-loadPhysical, Virt-storePhysical}
+use X86.Virt.VirtualApic
+use X86.Virt.Vmx.Apic.{VmxGuest-changingApic, VmxGuest-sendToOther, VmxGuest-virtualizeTpr}
+use X86.Virt.Vmx.Exit.{VmxGuest-apic}
+use X86.Virt.Vmx.Format.{Vmcs-virtualTpr, VmxGuest-setGuest}
+use X86.Virt.Vmx.Report.{ExitReport, ExitReport-value, VmxGuest-exitWith}
+
+-- SDM 3C 26.8.
+unfoldable pub checkFixed : (cr0Bits v : Bits 64) → ControlReg → Sem Unit
+checkFixed cr0Bits v cr0 = do gpIf (! AllowedBits-admits (VmxSupport.cr0 (← cpu).vmx) cr0Bits v)
+checkFixed cr0Bits v cr4 = do gpIf (! AllowedBits-admits (VmxSupport.cr4 (← cpu).vmx) everyBit v)
+checkFixed cr0Bits v cr2 = pure tt
+checkFixed cr0Bits v cr3 = pure tt
+checkFixed cr0Bits v cr8 = pure tt
+
+unfoldable pub VmxGuest-guestHostMask : (g : VmxGuest) → ControlReg → Bits 64
+VmxGuest-guestHostMask g cr0 = Vmcs.get g.vmcs cr0Mask
+VmxGuest-guestHostMask g cr4 = Vmcs.get g.vmcs cr4Mask
+VmxGuest-guestHostMask g cr2 = 0 # 64
+VmxGuest-guestHostMask g cr3 = 0 # 64
+VmxGuest-guestHostMask g cr8 = 0 # 64
+
+-- What the guest reads in the bits that the host owns.
+unfoldable pub VmxGuest-readShadow : (g : VmxGuest) → ControlReg → Bits 64
+VmxGuest-readShadow g cr0 = Vmcs.get g.vmcs cr0Shadow
+VmxGuest-readShadow g cr4 = Vmcs.get g.vmcs cr4Shadow
+VmxGuest-readShadow g cr2 = 0 # 64
+VmxGuest-readShadow g cr3 = 0 # 64
+VmxGuest-readShadow g cr8 = 0 # 64
+
+unfoldable pub VmxGuest-seen : (g : VmxGuest) (cr : ControlReg) (real : Bits 64) → Bits 64
+VmxGuest-seen g cr real = selectBits (VmxGuest-guestHostMask g cr) (VmxGuest-readShadow g cr) real
+
+unfoldable pub VmxGuest-cr3TargetValues : (g : VmxGuest) → List (Bits 64)
+VmxGuest-cr3TargetValues g =
+    List.map (λ k. Vmcs.get g.vmcs (cr3Targets + 2 * k))
+      (List.range (Bits.toNat (Vmcs.get g.vmcs cr3TargetCount)))
+
+unfoldable pub VmxGuest-writeExits : (g : VmxGuest) (v : Bits 64) → ControlReg → Bool
+VmxGuest-writeExits g v cr3 =
+    Vmcs-has g.vmcs VmxControl.cr3LoadExiting && ! List.contains (VmxGuest-cr3TargetValues g) v
+VmxGuest-writeExits g v cr8 = Vmcs-has g.vmcs VmxControl.cr8LoadExiting
+VmxGuest-writeExits g v cr = VmxGuest-seen g cr v != v
+
+unfoldable pub VmxGuest-readExits : (g : VmxGuest) → ControlReg → Bool
+VmxGuest-readExits g cr3 = Vmcs-has g.vmcs VmxControl.cr3StoreExiting
+VmxGuest-readExits g cr8 = Vmcs-has g.vmcs VmxControl.cr8StoreExiting
+VmxGuest-readExits g cr0 = false
+VmxGuest-readExits g cr2 = false
+VmxGuest-readExits g cr4 = false
+
+unfoldable pub VmxGuest-shadowsTpr : (g : VmxGuest) (cr : ControlReg) → Bool
+VmxGuest-shadowsTpr g cr = ControlReg.number cr == 8 && Vmcs-has g.vmcs VmxControl.tprShadow
+
+unfoldable pub VmxGuest-updateApic : (g : VmxGuest) (m : Sem VmxGuest) → Sem Unit
+VmxGuest-updateApic g m = do VmxGuest-setGuest (← VmxGuest-changingApic g m)
+
+unfoldable pub VmxGuest-writeTpr : (g : VmxGuest) (v : Bits 64) → Sem Unit
+VmxGuest-writeTpr g v = do
+  gpIf (v >>> 4 != 0 # 64)
+  let bits = if (← shows Choice.virtualTprNarrow) then 32 else 64
+  VmxGuest-updateApic g do
+    Virt-storePhysical (Vmcs-virtualTpr g.vmcs) (Bits.zext bits (v <<< 4))
+    VmxGuest-virtualizeTpr g
+  unlessShown Choice.cr8WriteKeepsBuffer serialize
+
+-- The notification of SENDUIPI goes through the virtual APIC. SDM 3C 32.7.
+unfoldable pub VmxGuest-notifyVirtually : (g : VmxGuest) (d : Upid) → Sem Unit
+VmxGuest-notifyVirtually g d =
+    let low = Bits.zext 32 (Upid-notificationVector d) in
+    VmxGuest-updateApic g do
+      if Vmcs-has g.vmcs VmxControl.apicAccesses
+          then do
+            VirtualApic.write (VmxGuest-apic g) VirtualApic.icrHigh (Bits.slice d 40 8 +++ 0 # 24)
+            VirtualApic.write (VmxGuest-apic g) VirtualApic.icrLow low
+            VmxGuest-sendToOther g false low (Bits.field d 40 8)
+          else do
+            Virt-storePhysical (VmxGuest-apic g + VirtualApic.icrLow) (Bits.slice d 32 32 +++ low)
+            VmxGuest-sendToOther g false low (Bits.field d 32 32)
+
+unfoldable pub VmxGuest-readCr : (g : VmxGuest) (x : ExitReport) (cr : ControlReg) → Sem (Bits 64)
+VmxGuest-readCr g x cr = do
+  when (VmxGuest-readExits g cr) (VmxGuest-exitWith VmxExit.controlReg x)
+  if VmxGuest-shadowsTpr g cr
+      then do pure (Bits.zext 64 (← Virt-loadPhysical 8 (Vmcs-virtualTpr g.vmcs)) >>> 4)
+      else do pure (VmxGuest-seen g cr (ControlReg.read (← regs) cr))
+
+-- The value with the host's bits kept.
+unfoldable pub VmxGuest-allowedValue :
+    (g : VmxGuest) (cr : ControlReg) (v : Bits 64) → Sem (Bits 64)
+VmxGuest-allowedValue g cr v = do
+  let merged = selectBits (VmxGuest-guestHostMask g cr) (ControlReg.read (← regs) cr) v
+  checkFixed (Vmcs-checkedInCr0 g.vmcs) merged cr
+  pure merged
+
+unfoldable pub VmxGuest-writeCr :
+    (g : VmxGuest) (x : ExitReport) (cr : ControlReg) (v : Bits 64) → Sem Unit
+VmxGuest-writeCr g x cr v = do
+  when (VmxGuest-writeExits g v cr) (VmxGuest-exitWith VmxExit.controlReg x)
+  if VmxGuest-shadowsTpr g cr
+      then VmxGuest-writeTpr g v
+      else do ControlReg.write (← VmxGuest-allowedValue g cr v) cr
+
+-- CLTS and LMSW exit if they would change what the host shows.
+unfoldable pub VmxGuest-changeCr0 : (g : VmxGuest) (x : Sem ExitReport) (f : Cr0 → Cr0) → Sem Unit
+VmxGuest-changeCr0 g x f = do
+  let shown = Cr0-ofBits (VmxGuest-readShadow g cr0)
+  when ((Cr0-toBits (f shown) ^^^ Cr0-toBits shown) &&& VmxGuest-guestHostMask g cr0 != 0 # 64)
+      do VmxGuest-exitWith VmxExit.controlReg (← x)
+  v ← VmxGuest-allowedValue g cr0 (Cr0-toBits (f (← regs).cr0))
+  modifyRegs λ r. record r { cr0 = Cr0-ofBits v }
+
+unfoldable pub VmxGuest-lmswReport : (v : Bits 16) → RegMem Size.b16 → Sem ExitReport
+VmxGuest-lmswReport v (RegMem.reg _) = pure (ExitReport-value (Bits.zext 64 (v +++ 0x30 # 16)))
+VmxGuest-lmswReport v (RegMem.mem a) = do
+  pure (record {
+    qualification = Bits.zext 64 (v +++ 0x70 # 16);
+    linear = some (← linearPart a 0 2 AccessKind.read);
+    info = [];
+    details = [];
+  })

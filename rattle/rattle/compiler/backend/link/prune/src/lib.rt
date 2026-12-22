@@ -1,0 +1,206 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Drops the items that neither `main` nor an export leads to, before an unproved link.
+//!
+//! An item's definitions stay or go together, and keep their order, since an empty thunk has the
+//! address of the body after it. An item also stays if it is defined twice or some object expects
+//! another interface of it, so that the linker still reports that. `pointees` is a later step.
+//!
+//! No theorem covers this, so no verdict uses it.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod choice;
+mod copies;
+mod index;
+mod pointees;
+
+use base::ItemId;
+pub use choice::Choice;
+use index::Index;
+use object::{Batch, Declaration, Import, Linkable, Object, Place, Symbol};
+pub use pointees::without_pointees;
+use pool::Pool;
+
+/// Of each object, what the roots lead to and each import that the linker has yet to check. They stay
+/// apart, so that the linker still finds an object that doesn't declare what it uses.
+pub fn prune(objects: &[Object], roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> {
+    let linkable: Vec<Linkable<'_>> = objects.iter().map(|it| Linkable::Loaded(it)).collect();
+    let mut choice = Choice::new(&linkable, roots, pool);
+    choice.mark(pool);
+    let kept = keep_all(choice.index(), objects, pool);
+
+    // The process is about to exit, so freeing this would only waste time.
+    std::mem::forget(choice);
+    kept
+}
+
+/// What stays of an object.
+#[derive(Drop)]
+pub struct Kept {
+    batches: Vec<Batch>,
+    blocks: Vec<Place>,
+    imports: Vec<Declaration>,
+    unread: Vec<Import>,
+}
+
+impl Kept {
+    /// Those to load, if the object is stored.
+    pub fn blocks(&self) -> &[Place] {
+        &self.blocks
+    }
+
+    /// The imports to load, if the object is stored.
+    pub fn imports(&self) -> &[Import] {
+        &self.unread
+    }
+
+    /// Takes what the blocks hold, and the imports.
+    pub fn into_object(self, mut loaded: Vec<Batch>, mut more: Vec<Declaration>) -> Object {
+        let Kept {
+            mut batches,
+            mut imports,
+            ..
+        } = self;
+        batches.append(&mut loaded);
+        imports.append(&mut more);
+        with_used_imports(batches, imports)
+    }
+}
+
+fn keep_all(index: &Index<'_>, objects: &[Object], pool: &Pool) -> Vec<Object> {
+    pool.map(objects, |object| keep(index, object, pool))
+}
+
+fn keep(index: &Index<'_>, object: &Object, pool: &Pool) -> Object {
+    let batches = keep_batches(index, object.batches(), pool);
+    let imports = keep_imports(index, object.imports());
+    with_used_imports(batches, imports)
+}
+
+pub(crate) fn choose_all(index: &Index<'_>, objects: &[Linkable<'_>], pool: &Pool) -> Vec<Kept> {
+    pool.map(objects, |object| choose_in(index, object, pool))
+}
+
+fn choose_in(index: &Index<'_>, object: &Linkable<'_>, pool: &Pool) -> Kept {
+    let (mut batches, mut imports, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+    match *object {
+        Linkable::Loaded(loaded) => {
+            batches = keep_batches(index, loaded.batches(), pool);
+            imports = keep_imports(index, loaded.imports());
+        }
+        Linkable::Stored(stored) => {
+            unread = stored.imports().to_vec();
+            unread.retain(|it| index.stays(it.symbol.item()));
+        }
+    }
+    Kept {
+        batches,
+        blocks: Vec::new(),
+        imports,
+        unread,
+    }
+}
+
+/// The blocks are in the order of the stored objects.
+pub(crate) fn with_blocks(
+    all: Vec<Kept>,
+    objects: &[Linkable<'_>],
+    blocks: Vec<(usize, Place)>,
+) -> Vec<Kept> {
+    let (mut whole, mut rest, mut file) = (
+        Vec::with_capacity(all.len()),
+        blocks.as_slice(),
+        0usize,
+    );
+    for (mut kept, object) in all.into_iter().zip(objects.iter()) {
+        if let Linkable::Stored(_) = object {
+            let (own, later) = rest.split_at(rest.partition_point(|it| it.0 <= file));
+            kept.blocks.extend(own.iter().map(|it| it.1));
+            (rest, file) = (later, file.saturating_add(1));
+        }
+        whole.push(kept);
+    }
+    whole
+}
+
+fn keep_batches(index: &Index<'_>, batches: &[Batch], pool: &Pool) -> Vec<Batch> {
+    let mut kept = Vec::with_capacity(batches.len());
+    for mut parts in pool.map(batches, |batch| keep_definitions(index, batch)) {
+        kept.append(&mut parts);
+    }
+    kept
+}
+
+/// The parts between the definitions that go.
+fn keep_definitions(index: &Index<'_>, batch: &Batch) -> Vec<Batch> {
+    let (definitions, mut parts) = (batch.definitions(), Vec::new());
+    let (mut start, mut last) = (0, None);
+    for position in 0..definitions.len() {
+        let item = definitions[position].symbol().item();
+        let stays = match last {
+            Some((earlier, stays)) if earlier == item => stays,
+            _ => index.stays(item),
+        };
+        last = Some((item, stays));
+        if !stays {
+            add_part(batch, start, position, &mut parts);
+            start = position + 1;
+        }
+    }
+    add_part(batch, start, definitions.len(), &mut parts);
+    parts
+}
+
+pub(crate) fn add_part(batch: &Batch, start: usize, end: usize, out: &mut Vec<Batch>)
+    requires { end ≤ length batch.now }
+{
+    if start < end {
+        out.push(batch.part(start, end));
+    }
+}
+
+fn keep_imports(index: &Index<'_>, imports: &[Declaration]) -> Vec<Declaration> {
+    let mut kept = Vec::new();
+    for import in imports {
+        if index.stays(import.symbol().item()) {
+            kept.push(import.clone());
+        }
+    }
+    kept
+}
+
+/// Drops a function of an `extern "Rattle"` block that this object's kept code doesn't refer to.
+fn with_used_imports(code: Vec<Batch>, imports: Vec<Declaration>) -> Object {
+    let mut used = Vec::with_capacity(imports.len());
+    for import in imports {
+        if !is_extern(&import) || refer_to(&code, import.symbol()) {
+            used.push(import);
+        }
+    }
+    Object::from_batches(code, used)
+}
+
+fn is_extern(import: &Declaration) -> bool {
+    import.name().as_str().contains("::extern-")
+}
+
+fn refer_to(code: &[Batch], symbol: Symbol) -> bool {
+    'batches: for batch in code {
+        'definitions: for definition in batch.definitions() {
+            let contents = definition.contents();
+            if contents
+                .relocations()
+                .iter()
+                .any(|it| it.target() == symbol)
+                || contents.pointers().iter().any(|it| it.target() == symbol)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

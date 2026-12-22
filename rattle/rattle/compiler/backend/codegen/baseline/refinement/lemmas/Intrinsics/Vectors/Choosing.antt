@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each operation that makes a vector gives in one lane.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Mem, NotEqual, Rax, Rcx, Rdx
+from Rattle.x64_refinement.specs.Internal.Frame use Repr, a_bool
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use LaneOf, index_at
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use LaneCode
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, assuming, at_fault, go,
+    the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    giving, if_available, if_found, no_action
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Branches use run_either, run_if_active
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Bytes use holds_of_word, of_low_word
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Fetching use AtLane, Yields
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Masks use run_load_index, run_test_mask
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Reading use
+    lane_read, run_lane_of, run_load_lane_number, run_load_plain
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Values use in_lane_yields
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Words use InRegisters
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use has_encoding
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use encoded_int_fits
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    bytes_of_low_part, holds_bits, holds_int, holds_moves, represents_of_holds
+from RattleDenotation.Context use Action, gives, has_type
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use as_all_ones, as_index, in_lane, is_active, read_lane_as
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy, Mask, Operand, Rvalue, Ty, VectorOp, u8
+from RattleLanguage.Value use Value, bool, fits, from_bits, int, to_bits, width
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault, ret
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev ones_if : IntTy → Bool → ℕ
+ones_if ty holds = cond holds (2 ^ width ty - 1) 0
+
+abbrev spread : Bool → ℕ
+spread holds = wrap (bit holds * (2 ^ 64 - 1))
+
+ones_fit : (ty : IntTy) (holds : Bool)
+    → (ones_if ty holds < 2 ^ width ty)
+      × ((spread holds + 2 ^ 64 * spread holds) % 256 ^ (width ty / 8)
+          ≡ ones_if ty holds % 256 ^ (width ty / 8))
+ones_fit u8 true = omega only
+ones_fit u8 false = omega only
+ones_fit _ true = omega only
+ones_fit _ false = omega only
+
+number_fits : (ty : IntTy) (n : ℕ)
+    → (n + 2 ^ 64 * 0) % 256 ^ (width ty / 8) ≡ to_bits ty (pos n) % 256 ^ (width ty / 8)
+number_fits u8 _ = omega only
+number_fits _ _ = omega only
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) where
+  holds_ones : (ty : IntTy) (holds : Bool)
+      → HoldsIn this shared
+          (int ty (from_bits ty (ones_if ty holds)))
+          (word_bytes (spread holds + 2 ^ 64 * spread holds))
+  holds_ones ty holds =
+      holds_moves _
+        (holds_bits (the_declarations this) this.host.is_linked.is_for_x86
+          (DescribedIn this shared.tables) shared.memory ty _ (ones_fit ty holds).0)
+        (bytes_of_low_part (width ty / 8) _ _ (ones_fit ty holds).1)
+
+  pub holds_number : (own : IntTy) (n : ℕ)
+      → fits own (pos n) ≡ true
+      → HoldsIn this shared (int own (pos n)) (word_bytes (n + 2 ^ 64 * 0))
+  holds_number own n does_fit =
+      (holds_int (the_declarations this) this.host.is_linked.is_for_x86
+          (DescribedIn this shared.tables) shared.memory own (pos n) _).1
+        (does_fit, number_fits own n)
+
+  typed_fits : (own : IntTy) (n : ℕ) (ty : Ty)
+      → has_type (the_context this) (int own (pos n)) ty ≡ true
+      → fits own (pos n) ≡ true
+  typed_fits own n ty is_typed =
+      let (layout, bytes, has_layout, encodes) =
+        has_encoding (the_context this) ty (int own (pos n)) is_typed in
+      encoded_int_fits (the_declarations this) own (pos n) layout 0 bytes has_layout encodes
+
+pub typed_lane :
+    {linked : Linked} (this : Activation linked) (locals : Locals) (count lane : ℕ)
+    (destination : Ty) (nans : ℕ) (ty : Ty) (source : Operand) (value : Value)
+    → read_lane_as (the_context this) locals destination nans ty source count lane ≡ some value
+    → lane_read this locals count lane source ≡ some value
+typed_lane this locals count lane _ _ _ source value found =
+    let (own, is_read, passes) = bind_found (lane_read this locals count lane source) _ found in
+    is_read ∙ ap some (only_if_found _ own passes).1
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) (loop count lane from to : ℕ) (here : AtLane aim scope locals loop count lane)
+    (destination : Ty) (nans : ℕ) (ty : Ty) (repr : Repr) where
+  abbrev Code : VectorOp → Type 0
+  Code operation = LaneCode this.plan loop scope.depth repr operation at from to
+
+  abbrev Gives : Option Action → Type 0
+  Gives = Yields aim scope locals from to
+
+  pub each_lane_yields : (rvalue : Rvalue)
+      → Code (Mir.each_lane rvalue)
+      → Gives (in_lane (the_context this) locals destination nans rvalue count lane)
+  each_lane_yields rvalue = in_lane_yields at aim scope locals loop count lane from to rvalue here
+
+  pub all_ones_yields : (test : Rvalue)
+      → Code (Mir.all_ones_if test)
+      → Gives (
+          bind
+            (in_lane (the_context this) locals destination nans test count lane)
+            (as_all_ones ty))
+  all_ones_yields test code h s next ready rest =
+      if_found next (in_lane (the_context this) locals destination nans test count lane) _
+        λ action is_action. by_action ty action is_action
+    where
+      on_bool : IntTy → Value → Computation
+      on_bool own (bool holds) = next (int own (from_bits own (ones_if own holds)))
+      on_bool _ _ = node fault
+
+      spreads : (own : IntTy) (value : Value) (after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → ((it : Ty)
+              → has_type (the_context this) value it ≡ true
+              → InRegisters this after.shared t value)
+          → At aim (on_bool own value) after code.middle t
+      spreads own (bool holds) after t still in_registers = assuming λ _ words.
+          let is_bit : t.register Rax % 2 ^ 8 ≡ bit holds =
+            represents_of_holds (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this after.shared.tables) after.shared.memory (t.register Rax)
+              (bool holds) a_bool refl (words.register Rax)
+              (of_low_word this after.shared (bool holds) _ _ (omega only)
+                (in_registers Ty.bool refl)) in
+          go code.rest.first tt tt refl (
+            go code.rest.rest.first tt tt refl (
+              go code.rest.rest.rest tt tt refl
+                (rest _ after _ still λ _ _. rw is_bit (holds_ones this after.shared own holds))))
+      spreads _ _ _ _ _ _ = at_fault
+
+      by_action : (lane_type : Ty) (action : Action)
+          → in_lane (the_context this) locals destination nans test count lane ≡ some action
+          → At aim (run_action (as_all_ones lane_type action) >>= next) h from s
+      by_action (Ty.int own) (ret (bool holds)) is_action =
+          along (pure-bind _ next ∙ sym (pure-bind (bool holds) (on_bool own))) (
+            subst (λ it. At aim (run_action it >>= on_bool own) h from s) is_action
+              (in_lane_yields at aim scope locals loop count lane from code.middle test here
+                code.first h s (on_bool own) ready (spreads own)))
+      by_action (Ty.int _) (ret _) _ = no_action next
+      by_action (Ty.int _) _ _ = no_action next
+      by_action _ _ _ = no_action next
+
+  pub indices_yield :
+      Code Mir.lane_indices → Gives (elim ty [ Ty.int own ↦ gives (int own (pos lane)) | _ ↦ none ])
+  indices_yield code h s next ready rest = by_type ty
+    where
+      by_type : (lane_type : Ty)
+          → At aim
+              (run_action (elim lane_type [ Ty.int own ↦ gives (int own (pos lane)) | _ ↦ none ])
+                >>= next)
+              h from s
+      by_type (Ty.int own) = giving next _ (
+          run_load_lane_number at _ ready loop lane Rax code.first here.has_lane (
+            go code.rest tt tt refl (
+              rest _ h _ ready λ it is_typed.
+                holds_number this h.shared own lane
+                  (typed_fits this h.shared own lane it is_typed))))
+      by_type _ = no_action next
+
+  pub bools_yield : (mask : Mask)
+      → Code (Mir.to_bools mask)
+      → Gives (
+          bind
+            (is_active (the_context this) locals destination nans mask count lane)
+            λ active. gives (bool active))
+  bools_yield mask code h s next ready rest =
+      if_found next (is_active (the_context this) locals destination nans mask count lane) _
+        λ active is_it. giving next _ (
+          run_test_mask at to here ready active
+            (λ t still has_bit.
+              rest _ h t still
+                λ _ _. holds_of_word this h.shared (bool active) _ (t.register Rdx) has_bit)
+            destination nans mask code is_it)
+
+  pub select_yields : (mask : Mask) (on_true on_false : Operand)
+      → Code (VectorOp.select mask on_true on_false)
+      → Gives (
+          bind (is_active (the_context this) locals destination nans mask count lane) λ active.
+            bind
+              (read_lane_as (the_context this) locals destination nans ty on_true count lane)
+              λ a.
+                bind
+                  (read_lane_as (the_context this) locals destination nans ty on_false count lane)
+                  λ b. gives (cond active a b))
+  select_yields mask on_true on_false code h s next ready rest =
+      let reading = read_lane_as (the_context this) locals destination nans ty in
+      if_found next (is_active (the_context this) locals destination nans mask count lane) _
+        λ active is_it. if_found next (reading on_true count lane) _ λ a is_a.
+          if_found next (reading on_false count lane) _ λ b is_b. giving next _ (
+            run_if_active at to here ready destination nans mask _ _ active code is_it
+              λ t still start end way rejoins.
+                let chosen = cond active on_true on_false in
+                let Is = λ (it : Bool).
+                  (cond it (LaneOf this.plan loop on_true) (LaneOf this.plan loop on_false) at start
+                      end
+                    → LaneOf this.plan loop (cond it on_true on_false) at start end)
+                  × (lane_read this locals count lane (cond it on_true on_false)
+                      ≡ some (cond it a b)) in
+                let is : Is active = elim active as Is [
+                  | true ↦ (λ it. it,
+                      typed_lane this locals count lane destination nans ty on_true a is_a)
+                  | false ↦ (λ it. it,
+                      typed_lane this locals count lane destination nans ty on_false b is_b)
+                ] in
+                run_lane_of at end still loop count lane chosen _ (is.0 way) here.has_lane is.1
+                  λ u near holds. rejoins _ h u (rest _ h u (rw near.keeps still) λ _ _. holds))
+
+  pub set_lane_yields : (source position new : Operand)
+      → Code (Mir.set_lane source position new)
+      → Gives (
+          bind (bind (read (the_context this) locals position) as_index) λ index.
+            bind
+              (read_lane_as (the_context this) locals destination nans ty source count lane)
+              λ old.
+                bind
+                  (read (the_context this) locals new)
+                  λ value. cond (ltb index count) (gives (cond (eqb lane index) value old)) none)
+  set_lane_yields source position new code h s next ready rest =
+      if_found next (bind (read (the_context this) locals position) as_index) _ λ index is_index.
+        if_found next (read_lane_as (the_context this) locals destination nans ty source count lane)
+          _
+          λ old is_old. if_found next (read (the_context this) locals new) _ λ value is_value.
+            if_available next (ltb index count) _ (
+              giving next _ (
+                run_either at to _ _ _ Rcx NotEqual (Mem (index_at loop)) code λ middle loads goes.
+                  run_load_index at middle ready position index loads is_index λ t near has_index.
+                    assuming λ well_formed _.
+                      let still =
+                        subst⁻¹ (Ready scope scope.bottom locals h.shared) near.keeps ready in
+                      let shows = here.has_lane locals h t scope.bottom still well_formed in
+                      goes t shows.can_read refl
+                        (λ same start end way rejoins.
+                          let is_here : eqb lane index ≡ true =
+                            grind_qf only (same, has_index, shows.has_word, here.is_inside) in
+                          run_load_plain at end still new value way is_value λ u later holds.
+                            rejoins _ h u
+                              (rest _ h u (rw later.keeps still) λ _ _. rw is_here holds))
+                        λ differs start end way rejoins.
+                          let is_other : eqb lane index ≡ false =
+                            grind_qf only (differs, has_index, shows.has_word, here.is_inside) in
+                          run_lane_of at end still loop count lane source old way here.has_lane
+                            (typed_lane this locals count lane destination nans ty source old
+                              is_old)
+                            λ u later holds.
+                              rejoins _ h u
+                                (rest _ h u (rw later.keeps still) λ _ _. rw is_other holds)))

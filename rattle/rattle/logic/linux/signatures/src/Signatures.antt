@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What a crate assumes of each call. The link checks it against the table that comes from the x86
+-- model, which crates can't import.
+
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.String use String
+from RattleGuarantees.Calls use is_named
+from RattleLanguage.Options use all, any, bind, find
+from RattleLinuxSignatures.Commands use commands
+from RattleLinuxSignatures.Shapes use Test, shapes
+from RattleSpecs.SystemCalls use
+    CallSignature, returns_count, returns_number, sends_bytes, starts_as, stops_program
+from native.Bool use eqb, leb, ltb
+use native.List as Lists
+from native.List use drop, length, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, get_or, some
+
+abbrev pub has_flag : (flags flag : ℕ) → Bool
+has_flag flags flag = eqb (flags / flag % 2) 1
+
+-- O_NOCTTY, neither O_ASYNC nor O_DIRECT, and a mode only with O_CREAT or O_TMPFILE.
+abbrev pub may_open : (flags mode : ℕ) → Bool
+may_open flags mode =
+    has_flag flags 0x100
+    && not (has_flag flags 0x2000)
+    && not (has_flag flags 0x4000)
+    && (has_flag flags 0x40 || has_flag flags 0x40_0000 || eqb mode 0)
+
+abbrev pub has_only : (flags mask : ℕ) → Bool
+has_only flags mask = eqb (bit_and flags (0xffff_ffff - mask)) 0
+
+abbrev pub starts_with : (start whole : List ℕ) → Bool
+starts_with [] _ = true
+starts_with (first ∷ start) (n ∷ whole) = eqb n first && starts_with start whole
+starts_with _ [] = false
+
+abbrev pub is_plain_socket : Test
+is_plain_socket argument =
+    let is_stream = eqb (argument 1 % 16) 1 && any (eqb (argument 2)) [ 0, 6 ] in
+    let has_datagrams = eqb (argument 1 % 16) 2 && any (eqb (argument 2)) [ 0, 17 ] in
+    let has_packets = eqb (argument 1 % 16) 5 && eqb (argument 2) 0 && eqb (argument 0) 1 in
+    any (eqb (argument 0)) [ 1, 2, 10 ] && (is_stream || has_datagrams || has_packets)
+
+-- PR_SET_DUMPABLE takes only 0.
+abbrev pub stays_closed : Test
+stays_closed argument = not (eqb (argument 0) 4) || eqb (argument 1) 0
+
+abbrev pub is_plain_select : (count mask : ℕ) → Bool
+is_plain_select count mask = eqb count 1024 && eqb mask 0
+
+abbrev pub on_a_descriptor : Test
+on_a_descriptor argument = leb (argument 0) 0x7fff_ffff
+
+abbrev pub has_room : (index : ℕ) → Test
+has_room index argument = eqb (argument index) 1
+
+-- Every other call takes any arguments, but for its command. A pointer counts as an argument only
+-- if it may be null.
+abbrev pub tests : List (String × Test)
+tests = [
+  ("open", λ argument. may_open (argument 0) (argument 1)),
+  ("openat", λ argument. may_open (argument 1) (argument 2)),
+  ("renameat2", λ argument. leb (argument 2) 2),
+  ("mknod", λ argument. not (has_flag (argument 0) 0x2000)),
+  ("mknodat", λ argument. not (has_flag (argument 1) 0x2000)),
+  ("ioctl_tcgets", on_a_descriptor),
+  ("ioctl_tiocgwinsz", on_a_descriptor),
+  ("ioctl_fionread", on_a_descriptor),
+  ("ioctl_tiocoutq", on_a_descriptor),
+  ("ioctl_fionbio", on_a_descriptor),
+  ("ioctl_ficlone", on_a_descriptor),
+  ("flock", λ argument. has_only (argument 1) 15),
+  ("memfd_create", λ argument. has_only (argument 0) 0x1b),
+  ("pidfd_open", λ argument. has_only (argument 1) 0x800),
+  ("landlock_restrict_self", λ argument. has_only (argument 1) 7),
+  ("clock_gettime", λ argument. has_only (argument 0) 7),
+  ("clock_getres", λ argument. has_only (argument 0) 7),
+  ("socket", is_plain_socket),
+  ("socketpair", is_plain_socket),
+  ("sendto",
+      λ argument.
+        has_only (argument 2) 0x7bff_ffef
+        && not (has_flag (argument 2) 0x2000_0000)
+        && (eqb (argument 3) 1 || eqb (argument 4) 0)),
+  ("landlock_create_ruleset", λ argument. eqb (argument 2) 0),
+  ("ppoll", λ argument. eqb (argument 2) 0),
+  ("accept", has_room 1),
+  ("accept4", has_room 1),
+  ("getsockname", has_room 1),
+  ("getpeername", has_room 1),
+  ("setsockopt_linger",
+      λ argument.
+        starts_with [ 1, 13 ] [ argument 1, argument 2 ]
+        && eqb (argument 3) 1
+        && eqb (argument 4) 8),
+  ("getsockopt_reuseaddr", has_room 3),
+  ("getsockopt_type", has_room 3),
+  ("getsockopt_error", has_room 3),
+  ("getsockopt_broadcast", has_room 3),
+  ("getsockopt_keepalive", has_room 3),
+  ("getsockopt_peercred", has_room 3),
+  ("getsockopt_rcvtimeo", has_room 3),
+  ("getsockopt_sndtimeo", has_room 3),
+  ("getsockopt_nodelay", has_room 3),
+  ("getsockopt_sndbuf", has_room 3),
+  ("getsockopt_rcvbuf", has_room 3),
+  ("getsockopt_linger", has_room 3),
+  ("getsockopt_reuseport", has_room 3),
+  ("getsockopt_keepidle", has_room 3),
+  ("getsockopt_keepintvl", has_room 3),
+  ("getsockopt_keepcnt", has_room 3),
+  ("getsockopt_tcp_info", has_room 3),
+  ("getsockopt_quickack", has_room 3),
+  ("getsockopt_user_timeout", has_room 3),
+  ("getsockopt_rto_max_ms", has_room 3),
+  ("getsockopt_rto_min_us", has_room 3),
+  ("getsockopt_ip_ttl", has_room 3),
+  ("getsockopt_ip_multicast_ttl", has_room 3),
+  ("getsockopt_ip_multicast_loop", has_room 3),
+  ("getsockopt_ipv6_unicast_hops", has_room 3),
+  ("getsockopt_ipv6_multicast_hops", has_room 3),
+  ("getsockopt_ipv6_multicast_loop", has_room 3),
+  ("getsockopt_ipv6_v6only", has_room 3),
+  ("lsm_list_modules", has_room 0),
+  ("recvfrom", λ argument. has_only (argument 2) 0x7dff_ffde && has_room 3 argument),
+  ("clock_nanosleep",
+      λ argument. has_only (argument 0) 7 && (eqb (argument 1) 0 || eqb (argument 3) 0)),
+  ("setpriority", λ argument. eqb (argument 0) 0 && eqb (argument 1) 0),
+  ("sched_setaffinity", λ argument. eqb (argument 0) 0 && eqb (argument 2) 1),
+  ("epoll_pwait", λ argument. eqb (argument 3) 0),
+  ("epoll_pwait2", λ argument. eqb (argument 3) 0),
+  ("rt_sigprocmask_block",
+      λ argument. eqb (argument 1) 1 && eqb (argument 2) 0 && eqb (argument 3) 8),
+  ("signalfd4", λ argument. eqb (argument 1) 1),
+  ("prlimit64",
+      λ argument.
+        eqb (argument 0) 0
+        && has_only (argument 1) 15
+        && not (eqb (argument 1) 3)
+        && eqb (argument 2) 0),
+  ("prctl_get_dumpable", stays_closed),
+  ("prctl_set_dumpable", stays_closed),
+  ("prctl_get_name", stays_closed),
+  ("prctl_set_name", stays_closed),
+  ("prctl_set_no_new_privs", stays_closed),
+  ("prctl_get_no_new_privs", stays_closed),
+  ("getxattr", λ argument. ltb 0 (argument 0)),
+  ("lgetxattr", λ argument. ltb 0 (argument 0)),
+  ("fgetxattr", λ argument. ltb 0 (argument 1)),
+  ("listxattr", λ argument. ltb 0 (argument 0)),
+  ("llistxattr", λ argument. ltb 0 (argument 0)),
+  ("flistxattr", λ argument. ltb 0 (argument 1)),
+  ("listxattrat", λ argument. ltb 0 (argument 2)),
+  ("accept4_no_address", λ argument. eqb (argument 1) 0 && eqb (argument 2) 0),
+  ("recvfrom_no_address", λ argument. has_only (argument 2) 0x7dff_ffde && eqb (argument 3) 0),
+  ("mq_open", λ argument. has_flag (argument 0) 0x40 || eqb (argument 1) 0),
+  ("splice", λ argument. ltb 0 (argument 4)),
+  ("tee", λ argument. ltb 0 (argument 2)),
+  ("select", λ argument. is_plain_select (argument 0) 0),
+  ("pselect6", λ argument. is_plain_select (argument 0) (argument 5)),
+  ("openat2", λ argument. eqb (argument 1) 1 && eqb (argument 2) 24),
+  ("capset", λ argument. eqb (argument 0) 1),
+  ("msgget", λ argument. ltb 0 (argument 0) && not (has_flag (argument 1) 0x200)),
+  ("msgrcv", λ argument. has_only (argument 3) 0x3800),
+  ("statmount", λ argument. eqb (argument 0) 1 && eqb (argument 4) 128 && leb 512 (argument 2)),
+  ("listmount", λ argument. eqb (argument 0) 1 && eqb (argument 3) 128),
+  ("name_to_handle_at", λ argument. has_only (argument 2) 0xffff_fffe && eqb (argument 3) 128),
+  ("lsm_get_self_attr", λ argument. has_only (argument 1) 1 && eqb (argument 2) 128),
+  ("recvmsg", λ argument. has_only (argument 2) 0x7dff_ffde),
+  ("sendmsg",
+      λ argument. has_only (argument 2) 0x7bff_ffef && not (has_flag (argument 2) 0x2000_0000)),
+]
+
+abbrev pub first_word : (sent : List (List ℕ)) (buffer : ℕ) → ℕ
+first_word sent buffer =
+    let byte = λ (index : ℕ). Lists.get_or (Lists.get_or sent buffer []) index 0 in
+    byte 0 + 256 * (byte 1 + 256 * (byte 2 + 256 * byte 3))
+
+-- A `struct linger` is two `u32`s: whether to linger, and for how long.
+abbrev pub is_off_or_zero : (value : List ℕ) → Bool
+is_off_or_zero value = all (eqb 0) (take 4 value) || all (eqb 0) (drop 4 value)
+
+-- These see the buffers that a call sends.
+abbrev pub starts : List (String × (List (List ℕ) → Bool))
+starts = [
+  ("openat2",
+      λ sent.
+        let flags = first_word sent 1 in
+        may_open flags 0 || (has_flag flags 0x20_0000 && has_only flags 0x2b_0000)),
+  ("capset", λ sent. eqb (first_word sent 0) 0x2008_0522),
+  ("statmount", λ sent. eqb (first_word sent 0) 128),
+  ("listmount", λ sent. eqb (first_word sent 0) 128),
+  ("name_to_handle_at", λ sent. eqb (first_word sent 1) 120),
+  ("rt_sigprocmask_block", λ sent. has_only (first_word sent 0) 0x800_4a07),
+  ("signalfd4", λ sent. has_only (first_word sent 0) 0x800_4a07),
+  ("setsockopt_linger", λ sent. is_off_or_zero (Lists.get_or sent 0 [])),
+  ("prctl_set_name", λ sent. leb (length (Lists.get_or sent 0 [])) 16),
+]
+
+abbrev pub look_up : {A : Type 0} → List (String × A) → (name : String) → Option A
+look_up entries name = bind (find (λ (it : String × _). is_named it.0 name) entries) λ it. some it.1
+
+abbrev pub test_of : (name : String) → Test
+test_of name argument =
+    let (index, command) = get_or (look_up commands name) (0, []) in
+    starts_with command [ argument index, argument (suc index) ]
+    && get_or (look_up tests name) (λ _. true) argument
+
+abbrev pub with_start : Option (List (List ℕ) → Bool) → CallSignature → CallSignature
+with_start (some start) (returns_number parameters test limit) =
+    returns_number (starts_as start ∷ parameters) test limit
+with_start _ signature = signature
+
+abbrev pub start_of : (name : String) (sent : List (List ℕ)) → Bool
+start_of name = get_or (look_up starts name) λ _. true
+
+-- `report` sends a panic's message, and isn't in Linux's table.
+abbrev pub all_shapes : List (String × (Test → CallSignature))
+all_shapes = shapes ++ [ ("report", λ _. returns_count [ sends_bytes ]) ]
+
+abbrev pub signature_of : (name : String) → Option CallSignature
+signature_of name =
+    bind (look_up all_shapes name)
+      λ shape. some (with_start (look_up starts name) (shape (test_of name)))
+
+-- The link refuses a name that has no signature.
+abbrev pub named : String → CallSignature
+named name = get_or (signature_of name) stops_program
+
+abbrev pub openat : CallSignature
+openat = named "openat"
+
+abbrev pub close : CallSignature
+close = named "close"
+
+abbrev pub fstat : CallSignature
+fstat = named "fstat"
+
+abbrev pub renameat2 : CallSignature
+renameat2 = named "renameat2"

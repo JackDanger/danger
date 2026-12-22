@@ -1,0 +1,84 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A few of Linux's system calls on x86-64, as an example of a platform. This is a toy: nothing
+-- checks it against Linux.
+
+from Prim.Native.Nat use Ordering, min, ℕ
+from Prim.Native.String use String, compare
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Buffer, Event, Exchange, Footprint, SystemCall, replied
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all, any, bind, find
+from RattleLanguage.Value use Value, int, ptr
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev pub same_name : String → String → Bool
+same_name a b = elim (compare a b) [ Ordering.eq ↦ true | _ ↦ false ]
+
+-- A call that gives a negated error number, or a result that passes the test.
+abbrev pub fallible :
+    (List Value → Option Footprint) → (List Event → Exchange → (result : ℕ) → Bool) → SystemCall
+fallible footprint test = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _. footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ trace event. elim event.result [ pos n ↦ test trace event n | negsuc n ↦ ltb n 4095 ];
+  can_answer = λ _ _. (negsuc 0, refl, refl);
+}
+
+abbrev pub one_number : List Value → Option Footprint
+one_number [ int _ (pos n) ] = some (record { arguments = [ n ]; sent = []; filled = [] })
+one_number _ = none
+
+abbrev pub transfer : (sends : Bool) → List Value → Option Footprint
+transfer sends [ int _ (pos file), ptr start, int _ (pos size) ] =
+    let buffers : List Buffer = [ record { start = start; size = size } ] in
+    some (record {
+      arguments = [ file, size ];
+      sent = cond sends buffers [];
+      filled = cond sends [] buffers;
+    })
+transfer _ _ = none
+
+abbrev pub counts : List (List ℕ) → ℕ → Bool
+counts buffers n = leb n (min (length (native.List.get_or buffers 0 [])) 0x7ffff000)
+
+-- The size only bounds what is read. Linux gets the pointer alone.
+abbrev pub path : List Value → Option Footprint
+path [ ptr start, int _ (pos size) ] =
+    some (record { arguments = []; sent = [ record { start = start; size = size } ]; filled = [] })
+path _ = none
+
+abbrev pub is_open : (file : ℕ) (was_open : Bool) → List Event → Bool
+is_open _ was_open [] = was_open
+is_open file was_open (replied _ event ∷ rest) =
+    let opens =
+      same_name event.request.name "open"
+      && elim event.result as (λ _. Bool) [ pos n ↦ eqb n file | _ ↦ false ] in
+    let closes = same_name event.request.name "close" && any (eqb file) event.request.arguments in
+    is_open file (opens || was_open && not closes) rest
+is_open file was_open (_ ∷ rest) = is_open file was_open rest
+
+abbrev pub rows : List (String × SystemCall)
+rows = [
+  ("read", fallible (transfer false) λ _ event. counts event.received),
+  ("write", fallible (transfer true) λ _ event. counts event.request.sent),
+  ("open",
+      record (fallible path λ trace _ file. ltb file 0x80000000 && not (is_open file false trace)) {
+        accepts = all (any (eqb 0));
+      }),
+  ("close", fallible one_number λ _ _. eqb 0),
+  ("exit_group", record (fallible one_number λ _ _ _. false) { exits = true }),
+]
+
+abbrev pub linux : (name : String) → Option SystemCall
+linux name =
+    bind (find (λ (row : String × SystemCall). same_name row.0 name) rows) λ row. some row.1

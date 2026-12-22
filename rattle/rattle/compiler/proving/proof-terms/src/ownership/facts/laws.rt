@@ -1,0 +1,684 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the table of types has for a type's facts.
+
+use super::Says;
+use super::repeated::{About, Holder};
+use super::stated::{Argument, Shown};
+use crate::builder::Builder;
+use crate::operators::vectors::Vector;
+use crate::terms::expr::{Expr, Node, count};
+use crate::terms::forms::Borrowed;
+use crate::terms::instances::Type;
+use crate::terms::sizes::Counted;
+use types::{Access, Head};
+
+/// A type whose `Facts` and law are wanted. It `is_shared` if it is behind a `&`.
+#[derive(Drop)]
+struct Described<'a> {
+    ty: Type<'a>,
+    says: Says<'a>,
+    /// Which parts count inside it.
+    inside: Counted,
+    is_shared: bool,
+}
+
+/// The facts and the laws of the variants after those that are `left`.
+#[derive(Drop)]
+struct LaterVariants<'a> {
+    whole: Described<'a>,
+    left: Vec<Vec<Type<'a>>>,
+    count: u32,
+    facts: Expr<'a>,
+    laws: Expr<'a>,
+}
+
+/// The facts and the law of the fields after those that are `left`.
+#[derive(Drop)]
+struct LaterFields<'a> {
+    whole: Described<'a>,
+    left: Vec<Type<'a>>,
+    facts: Expr<'a>,
+    law: Expr<'a>,
+}
+
+/// The type arguments of a type that states its facts. Those that are `left` are in reverse.
+#[derive(Drop)]
+struct LaterArguments<'a> {
+    whole: Described<'a>,
+    done: Vec<Shown<'a>>,
+    left: Vec<Type<'a>>,
+    /// If it is an opened struct, its fields' facts and its law for them.
+    opened: Option<(Expr<'a>, Expr<'a>)>,
+}
+
+#[derive(Drop)]
+enum Describing<'a> {
+    /// With the law, which lacks its last arguments.
+    Referent(Access, Expr<'a>),
+    /// With the sequence's facts and its law, which each lack their element's.
+    Element(Expr<'a>, Expr<'a>),
+    Field(LaterFields<'a>),
+    Variant(LaterVariants<'a>),
+    Kept(About<'a>),
+    OwnedArgument(LaterArguments<'a>, About<'a>),
+    /// With its owner's law.
+    SharedArgument(LaterArguments<'a>, About<'a>, Expr<'a>),
+}
+
+type Next<'a> = stack::Step<Described<'a>, Describing<'a>, (Expr<'a>, Expr<'a>)>;
+
+impl<'a> Described<'a> {
+    fn pick(&self, owned: Expr<'a>, shared: Expr<'a>) -> Expr<'a> {
+        if self.is_shared { shared } else { owned }
+    }
+
+    fn holder(&self) -> Holder {
+        if self.is_shared {
+            Holder::Reader
+        } else {
+            Holder::Owner
+        }
+    }
+
+    /// The rest of each way that goes through this field.
+    fn ways_into(&self, field: usize) -> Vec<Vec<u32>> {
+        let mut inner = Vec::new();
+        if let Says::IsOpened(ways) = &self.says {
+            for way in ways {
+                let mut rest = way.clone();
+                if rest.pop() == Some(count(field)) {
+                    inner.push(rest);
+                }
+            }
+        }
+        inner
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Gives a row's `Facts`, and its law for them.
+    pub(crate) fn describe_facts(
+        &mut self,
+        ty: &Type<'a>,
+        has_facts: bool,
+    ) -> (Expr<'a>, Expr<'a>) {
+        if has_facts
+            && let Some((facts, law)) = self.describe_empty_variants(ty)
+        {
+            return (
+                facts,
+                self.exprs.function(&["regions", "during", "lasts"], law),
+            );
+        }
+
+        let mut whole = Described {
+            ty: ty.clone(),
+            says: Says::Nothing,
+            inside: Counted::Shown,
+            is_shared: false,
+        };
+        if has_facts {
+            whole = self.described_part(&whole, ty, false);
+            if matches!(whole.says, Says::Nothing) {
+                whole.says = self.says(ty);
+            }
+        }
+        let (facts, law) = self.describe_whole(whole);
+        (
+            facts,
+            self.exprs.function(&["regions", "during", "lasts"], law),
+        )
+    }
+
+    /// The same, for a type that is, holds or shares structs that the function opens.
+    pub(crate) fn describe_opened_facts(
+        &mut self,
+        ty: &Type<'a>,
+        ways: Vec<Vec<u32>>,
+    ) -> (Expr<'a>, Expr<'a>) {
+        let (x, behind) = (self.exprs, ty.borrowed());
+        let (facts, mut law) = self.describe_whole(Described {
+            ty: match behind {
+                Some(it) => it.target.clone(),
+                None => ty.clone(),
+            },
+            says: Says::IsOpened(ways),
+            inside: Counted::Shown,
+            is_shared: behind.is_some(),
+        });
+        if let Some(it) = behind {
+            let (lifetime, lasts) = self.own_lifetime_lasts(it);
+            law = x.call("ref_owned", &[lifetime, lasts, law]);
+        }
+        (facts, x.function(&["regions", "during", "lasts"], law))
+    }
+
+    /// It isn't a `Machine`, whose proof would come near antt's step limit.
+    fn describe_whole(&mut self, whole: Described<'a>) -> (Expr<'a>, Expr<'a>) {
+        let mut waiting = Vec::new();
+        let mut next = self.part_law(whole, &mut waiting);
+        loop {
+            next = match next {
+                Next::Call(part, frame) => {
+                    waiting.push(frame);
+                    self.part_law(part, &mut waiting)
+                }
+                Next::Tail(other) => self.facts_law(other),
+                Next::Done(inner) => match waiting.pop() {
+                    Some(frame) => self.after_described(frame, inner),
+                    None => return (inner.0, self.with_kept_laws(inner.1)),
+                },
+            };
+        }
+    }
+
+    /// Of a part, whose type other parts may have.
+    fn part_law(&mut self, part: Described<'a>, waiting: &mut Vec<Describing<'a>>) -> Next<'a> {
+        let shown = match part.says {
+            Says::IsValid { shows_fields: true } => part.inside,
+            Says::HasVariants(_) => Counted::Shown,
+            _ => return self.facts_law(part),
+        };
+        let about = self.law_about(&part.ty, (part.inside, shown), part.holder());
+        if !self.is_worth_keeping(&about, shown) {
+            return self.facts_law(part);
+        }
+        if let Some(earlier) = self.earlier_law(&about) {
+            return Next::Done(earlier);
+        }
+
+        let ty = about.described().clone();
+        waiting.push(Describing::Kept(about));
+        let (says, inside) = self.says_as(&ty, shown);
+        self.facts_law(Described {
+            ty,
+            says,
+            inside,
+            is_shared: part.is_shared,
+        })
+    }
+
+    fn after_described(&mut self, frame: Describing<'a>, inner: (Expr<'a>, Expr<'a>)) -> Next<'a> {
+        match frame {
+            Describing::Referent(access, law) => self.after_referent(access, law, inner),
+            Describing::Element(facts, law) => self.after_element(facts, law, inner),
+            Describing::Field(fields) => self.after_field(fields, inner),
+            Describing::Variant(later) => self.after_variant(later, inner),
+            Describing::Kept(about) => Next::Done(self.keep_data_law(about, inner)),
+            Describing::OwnedArgument(later, about) => {
+                let shared = self.described_part(&later.whole, about.described(), true);
+                Next::Call(shared, Describing::SharedArgument(later, about, inner.1))
+            }
+            Describing::SharedArgument(mut later, about, owned) => {
+                let (facts, shared) = inner;
+                later.done.push(self.show_argument(Argument {
+                    about,
+                    facts,
+                    owned,
+                    shared,
+                }));
+                self.next_argument(later)
+            }
+        }
+    }
+
+    fn facts_law(&mut self, it: Described<'a>) -> Next<'a> {
+        let (x, ty) = (self.exprs, &it.ty);
+        Next::Done(match &it.says {
+            Says::Nothing => {
+                let law = it.pick(x.library("any_owned"), x.library("any_shared"));
+                (x.library("any_value"), x.apply(law, &[self.type_name(ty)]))
+            }
+            Says::IsChar => (
+                x.library("of_char"),
+                it.pick(x.library("char_owned"), x.library("char_shared")),
+            ),
+            Says::InRange(scalar) => {
+                let (law, sort) = (
+                    it.pick(x.library("number_owned"), x.library("number_shared")),
+                    self.scalar_ty(*scalar),
+                );
+                (
+                    x.call("of_sort", &[x.field(x.the("declarations"), "target"), sort]),
+                    x.apply(law, &[sort]),
+                )
+            }
+            Says::HasLanes(vector) => self.lanes_law(&it, vector),
+            Says::HasTag => {
+                let fixed = self.at_static(ty);
+                let sides = [
+                    self.own_givens(),
+                    self.type_name(&fixed),
+                    x.truth(false),
+                    x.refl(),
+                ];
+                let owns = match self.freeing(ty) {
+                    Some(it) => self.box_pointer(&fixed, it),
+                    None => x.call("is_pointer_to_dyn", &sides),
+                };
+                let (facts, during) = (x.library("has_a_tag"), x.common("during"));
+                let law = x.call("object_owned", &[self.own_givens(), x.bound(during), owns]);
+                let sides = [x.bound(during), self.type_name(ty), facts];
+                let claim = x.pi(
+                    during,
+                    self.logic("RattleOwnership.Lifetime", "Lifetime", &[]),
+                    self.logic("RattleGenerated.Ranges", "OwnedIn", &sides),
+                );
+                let proof = x.call("as_typed", &[claim, x.lambda(during, law)]);
+                let found = self.found_as(claim, proof);
+                (facts, x.apply(found, &[x.bound(during)]))
+            }
+            Says::KeepsLength(element) => {
+                let law = it.pick(x.library("slice_owned"), x.library("slice_shared"));
+                let decoder = self.decoder(element);
+                (
+                    x.call("of_one_length", &[decoder]),
+                    x.apply(law, &[self.type_name(ty), decoder]),
+                )
+            }
+            Says::HasLength(length, element) => return self.open_array(&it, *length, element),
+            Says::IsSlice {
+                is_mut,
+                elements,
+                to_scalar,
+            } => return self.open_slice(&it, *is_mut, elements, *to_scalar),
+            Says::IsStated(arguments) => {
+                let arguments = arguments.clone();
+                return self.open_arguments(it, arguments, None);
+            }
+            Says::Behind(access, behind) => return self.open_referent(&it, *access, behind),
+            Says::IsAbsurd => (
+                x.call("valid_and", &[self.is_valid(ty), x.library("no_value")]),
+                x.apply(
+                    it.pick(x.library("empty_owned"), x.library("empty_shared")),
+                    &[self.declared(ty), x.refl()],
+                ),
+            ),
+            Says::HasVariants(each) => {
+                let each = each.clone();
+                return self.open_variants(it, each);
+            }
+            Says::IsValid { .. } | Says::IsOpened(_) | Says::HasFields(_) => {
+                return self.open_fields(it);
+            }
+        })
+    }
+
+    fn lanes_law(&self, it: &Described<'a>, vector: &Vector<'a>) -> (Expr<'a>, Expr<'a>) {
+        let (x, count) = (self.exprs, self.constant(&vector.count));
+        let mir = x.call("concrete_of", &[self.type_name(&it.ty)]);
+        let (facts, says) = match vector.lane.head {
+            Head::Scalar(lane) => {
+                let (target, ty) = (
+                    x.field(x.the("declarations"), "target"),
+                    self.scalar_ty(lane),
+                );
+                (
+                    x.call("of_lanes", &[target, ty, count]),
+                    x.call("says_ranges", &[ty, count]),
+                )
+            }
+            _ => {
+                let decoder = self.decoder(&vector.lane);
+                (
+                    x.call("of_length", &[decoder, count]),
+                    x.call("says_length", &[mir, decoder]),
+                )
+            }
+        };
+
+        let law = it.pick(x.library("simd_owned"), x.library("simd_shared"));
+        (
+            facts,
+            x.apply(law, &[self.defines_simd(vector), mir, facts, says]),
+        )
+    }
+
+    fn open_referent(
+        &mut self,
+        it: &Described<'a>,
+        access: Access,
+        behind: &Borrowed<'a>,
+    ) -> Next<'a> {
+        let (x, (lifetime, lasts)) = (self.exprs, self.own_lifetime_lasts(behind));
+        let law = if access == Access::Shared {
+            it.pick(x.library("ref_owned"), x.library("ref_shared"))
+        } else {
+            it.pick(x.library("mut_owned"), x.library("mut_shared"))
+        };
+        let referent = self.described_part(
+            it,
+            &behind.target,
+            it.is_shared || access == Access::Shared,
+        );
+        let waiting = Describing::Referent(access, x.apply(law, &[lifetime, lasts]));
+        Next::Call(referent, waiting)
+    }
+
+    fn after_referent(
+        &self,
+        access: Access,
+        law: Expr<'a>,
+        inner: (Expr<'a>, Expr<'a>),
+    ) -> Next<'a> {
+        let (x, (facts, its_law)) = (self.exprs, inner);
+        Next::Done(if access == Access::Shared {
+            (facts, x.apply(law, &[its_law]))
+        } else {
+            (x.call("behind_a_mut", &[facts]), x.apply(law, &[its_law]))
+        })
+    }
+
+    fn open_array(&mut self, it: &Described<'a>, length: Expr<'a>, element: &Type<'a>) -> Next<'a> {
+        let (x, decoder) = (self.exprs, self.decoder(element));
+        let law = it.pick(x.library("array_owned"), x.library("array_shared"));
+        let waiting = Describing::Element(
+            x.call("array_and", &[decoder, length]),
+            x.apply(law, &[self.has_slices(), decoder, length]),
+        );
+        Next::Call(self.described_part(it, element, it.is_shared), waiting)
+    }
+
+    fn open_slice(
+        &mut self,
+        it: &Described<'a>,
+        is_mut: bool,
+        elements: &Borrowed<'a>,
+        to_scalar: Option<Expr<'a>>,
+    ) -> Next<'a> {
+        let (x, decoder) = (self.exprs, self.decoder(&elements.target));
+        let facts = if is_mut {
+            x.library("mut_slice_and")
+        } else {
+            x.library("slice_and")
+        };
+        let target = x.field(x.the("declarations"), "target");
+        let is_sized = x.truth(to_scalar.is_some());
+        let waiting = Describing::Element(
+            x.apply(facts, &[decoder, target, is_sized]),
+            self.slice_gives(it, is_mut, elements, to_scalar),
+        );
+        Next::Call(
+            self.described_part(it, &elements.target, it.is_shared || !is_mut),
+            waiting,
+        )
+    }
+
+    fn slice_gives(
+        &self,
+        it: &Described<'a>,
+        is_mut: bool,
+        elements: &Borrowed<'a>,
+        to_scalar: Option<Expr<'a>>,
+    ) -> Expr<'a> {
+        let (x, (lifetime, lasts)) = (self.exprs, self.own_lifetime_lasts(elements));
+        let name = self.type_name(&it.ty);
+        let words = self.found_once(
+            ("RattleTyping.Rules.Sequences", "IsTwoWords"),
+            &[x.call("concrete_of", &[name])],
+            x.call("is_two_words", &[self.own_givens(), name, x.refl()]),
+        );
+        let given = [
+            self.has_slices(),
+            self.decoder(&elements.target),
+            words,
+            x.truth(to_scalar.is_some()),
+            self.takes_room(&elements.target, to_scalar),
+            lifetime,
+            lasts,
+        ];
+        let law = if is_mut {
+            it.pick(x.library("mut_slice_owned"), x.library("mut_slice_shared"))
+        } else {
+            it.pick(x.library("ref_slice_owned"), x.library("ref_slice_shared"))
+        };
+        x.apply(law, &given)
+    }
+
+    fn described_part(
+        &mut self,
+        whole: &Described<'a>,
+        ty: &Type<'a>,
+        is_shared: bool,
+    ) -> Described<'a> {
+        let (says, inside) = self.part_says(ty, whole.inside);
+        Described {
+            ty: ty.clone(),
+            says,
+            inside,
+            is_shared,
+        }
+    }
+
+    fn after_element(
+        &self,
+        facts: Expr<'a>,
+        law: Expr<'a>,
+        inner: (Expr<'a>, Expr<'a>),
+    ) -> Next<'a> {
+        let (x, (its_facts, its_law)) = (self.exprs, inner);
+        Next::Done((x.apply(facts, &[its_facts]), x.apply(law, &[its_law])))
+    }
+
+    fn open_arguments(
+        &mut self,
+        whole: Described<'a>,
+        mut left: Vec<Type<'a>>,
+        opened: Option<(Expr<'a>, Expr<'a>)>,
+    ) -> Next<'a> {
+        left.reverse();
+        self.next_argument(LaterArguments {
+            whole,
+            done: Vec::new(),
+            left,
+            opened,
+        })
+    }
+
+    fn next_argument(&mut self, mut later: LaterArguments<'a>) -> Next<'a> {
+        while let Some(ty) = later.left.pop() {
+            let inside = later.whole.inside;
+            let about = self.law_about(&ty, (inside, inside), Holder::Either);
+            if let Some(earlier) = self.earlier_law(&about) {
+                later.done.push(earlier);
+                continue;
+            }
+            let owned = self.described_part(&later.whole, about.described(), false);
+            return Next::Call(owned, Describing::OwnedArgument(later, about));
+        }
+
+        let (x, whole, mut lasts) = (self.exprs, &later.whole, Vec::new());
+        for lifetime in &whole.ty.lifetimes {
+            lasts.push(self.lasts_in_row(*lifetime));
+        }
+        let (facts, both) = self.describe_stated(
+            &whole.ty,
+            &later.done,
+            x.nested(&lasts, x.unit()),
+        );
+        let law = whole.pick(x.field(both, "owned"), x.field(both, "shared"));
+        let (fields, lemma) = self.beside_stated(whole, facts, later.opened);
+        Next::Done((
+            x.call("valid_and", &[facts, fields]),
+            x.apply(lemma, &[law]),
+        ))
+    }
+
+    /// Its fields' facts, and the lemma that puts them after the stated ones.
+    fn beside_stated(
+        &mut self,
+        it: &Described<'a>,
+        stated: Expr<'a>,
+        opened: Option<(Expr<'a>, Expr<'a>)>,
+    ) -> (Expr<'a>, Expr<'a>) {
+        let x = self.exprs;
+        let Some((fields, law)) = opened else {
+            let lemma = it.pick(x.library("stated_owned"), x.library("stated_shared"));
+            return (x.library("any_value"), x.apply(lemma, &[stated]));
+        };
+        let lemma = it.pick(x.library("opened_owned"), x.library("opened_shared"));
+        (
+            fields,
+            x.apply(lemma, &[stated, self.is_valid(&it.ty), fields, law]),
+        )
+    }
+
+    fn open_variants(&mut self, whole: Described<'a>, left: Vec<Vec<Type<'a>>>) -> Next<'a> {
+        let x = self.exprs;
+        self.next_variant(LaterVariants {
+            whole,
+            count: count(left.len()),
+            left,
+            facts: x.constantly(x.library("any_value")),
+            laws: x.unit(),
+        })
+    }
+
+    fn after_variant(
+        &mut self,
+        mut later: LaterVariants<'a>,
+        inner: (Expr<'a>, Expr<'a>),
+    ) -> Next<'a> {
+        let (x, (its_facts, its_law)) = (self.exprs, inner);
+        later.facts = x.call("variant_and", &[its_facts, later.facts]);
+        later.laws = x.pair(its_law, later.laws);
+        self.next_variant(later)
+    }
+
+    fn next_variant(&mut self, mut later: LaterVariants<'a>) -> Next<'a> {
+        if let Some(fields) = later.left.pop() {
+            let variant = Described {
+                ty: later.whole.ty.clone(),
+                says: Says::HasFields(fields),
+                inside: later.whole.inside,
+                is_shared: later.whole.is_shared,
+            };
+            return Next::Call(variant, Describing::Variant(later));
+        }
+
+        let (x, it) = (self.exprs, &later.whole);
+        let lemma = it.pick(
+            x.library("each_variant_owned"),
+            x.library("each_variant_shared"),
+        );
+        let count = x.number(later.count);
+        Next::Done((
+            x.call(
+                "valid_variant",
+                &[self.is_valid(&it.ty), count, later.facts],
+            ),
+            x.apply(
+                lemma,
+                &[
+                    self.declared(&it.ty),
+                    count,
+                    later.facts,
+                    x.refl(),
+                    later.laws,
+                ],
+            ),
+        ))
+    }
+
+    fn open_fields(&mut self, whole: Described<'a>) -> Next<'a> {
+        let x = self.exprs;
+        let fields = LaterFields {
+            left: self.parts_shown(&whole.ty, &whole.says),
+            facts: x.library("any_value"),
+            law: whole.pick(x.library("others_owned"), x.library("others_shared")),
+            whole,
+        };
+        self.next_field(fields)
+    }
+
+    fn after_field(
+        &mut self,
+        mut fields: LaterFields<'a>,
+        inner: (Expr<'a>, Expr<'a>),
+    ) -> Next<'a> {
+        let (x, (its_facts, its_law)) = (self.exprs, inner);
+        let first = fields
+            .whole
+            .pick(x.library("first_owned"), x.library("first_shared"));
+        fields.facts = x.call("field_and", &[its_facts, fields.facts]);
+        fields.law = x.apply(first, &[its_law, fields.law]);
+        self.next_field(fields)
+    }
+
+    fn next_field(&mut self, mut fields: LaterFields<'a>) -> Next<'a> {
+        while let Some(ty) = fields.left.pop() {
+            let (x, ways) = (self.exprs, fields.whole.ways_into(fields.left.len()));
+            let (says, inside) = if ways.is_empty() {
+                self.part_says(&ty, fields.whole.inside)
+            } else {
+                (Says::IsOpened(ways), Counted::Shown)
+            };
+            if matches!(says, Says::Nothing) {
+                let skip = fields
+                    .whole
+                    .pick(x.library("skip_owned"), x.library("skip_shared"));
+                fields.facts = x.call("field_and", &[x.library("any_value"), fields.facts]);
+                fields.law = x.apply(skip, &[fields.law]);
+                continue;
+            }
+
+            let field = Described {
+                says,
+                inside,
+                ty,
+                is_shared: fields.whole.is_shared,
+            };
+            return Next::Call(field, Describing::Field(fields));
+        }
+
+        let (x, it) = (self.exprs, &fields.whole);
+        if matches!(it.says, Says::HasFields(_)) {
+            return Next::Done((fields.facts, fields.law));
+        }
+        let law = if matches!(
+            it.says,
+            Says::IsValid { shows_fields: true } | Says::IsOpened(_)
+        ) {
+            x.apply(
+                it.pick(x.library("struct_owned"), x.library("struct_shared")),
+                &[self.declared(&it.ty), x.refl(), fields.law],
+            )
+        } else {
+            x.apply(
+                it.pick(x.library("enum_owned"), x.library("enum_shared")),
+                &[self.declared(&it.ty)],
+            )
+        };
+        if let Some(arguments) = self.stated_arguments(&it.ty) {
+            let LaterFields { whole, facts, .. } = fields;
+            return self.open_arguments(whole, arguments, Some((facts, law)));
+        }
+        Next::Done((
+            x.call("valid_and", &[self.is_valid(&it.ty), fields.facts]),
+            law,
+        ))
+    }
+
+    pub(super) fn is_valid(&mut self, ty: &Type<'a>) -> Expr<'a> {
+        if self.has_invariant(ty.head) {
+            self.invariant_of_models(ty)
+        } else {
+            self.exprs.library("any_value")
+        }
+    }
+
+    /// A reference's lifetime, which is a row's `regions i` or `'static`, and the proof that it lasts.
+    fn own_lifetime_lasts(&self, reference: &Borrowed<'a>) -> (Expr<'a>, Expr<'a>) {
+        (reference.lifetime, self.lasts_in_row(reference.lifetime))
+    }
+
+    pub(super) fn lasts_in_row(&self, lifetime: Expr<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        match x.node(lifetime) {
+            Node::Apply(_, position) => x.apply(x.the("lasts"), &[position]),
+            _ => x.call("static_lasts", &[x.the("during")]),
+        }
+    }
+}

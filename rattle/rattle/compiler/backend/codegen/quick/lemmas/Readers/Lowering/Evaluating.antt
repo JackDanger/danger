@@ -1,0 +1,370 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values that take no access to memory, for both readers.
+
+pub mod Viewing
+pub mod Slowly
+pub mod Planning
+pub mod Vectors
+pub mod Words
+pub mod Repeating
+pub mod Measures
+pub mod Intrinsics
+pub mod Fusing
+pub mod Numbers
+pub mod Casts
+from Prim.Native.Nat use ℕ
+from Rattle.flat.specs.Internal.Data use Goes, Holds, datum_of, made_of
+from Rattle.flat.specs.Internal.Operating use AreContents, AreHeld, Content, HoldsNumber, IsContent
+from Rattle.flat.specs.Internal.Operating.Numbers use IsNumber
+from Rattle.flat.specs.Internal.Scalars use IsTypeOf
+from Rattle.flat.specs.Internal.Types use is_scalar
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Fetching use
+    FetchesOne, FetchesTwo, IsOf, Reaches, Suits, covers_making, reaches_less, reaches_then
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Numbers use holds_same_number, type_of_scalar
+from Rattle.flat.specs.Open use count
+from Rattle.flat.specs.Ready use IsFormOf
+from Rattle.flat.types use data-Datum as Datum, data-Lowerer as Lowerer
+from Rattle.flat_rules.specs.Lemmas.Reading.Giving use
+    Makes, Offers, at_once, choosing, evaluates_at_by_giving, evaluates_by_giving, faults,
+    holds_later, offers_if
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use covers_itself, covers_nothing, moves_less
+from Rattle.flat_rules.specs.Lemmas.Reading.Places.Storing use Lasts
+from Rattle.flat_rules.specs.Reading.Evaluating use Evaluates, EvaluatesAt
+from Rattle.flat_rules.specs.Reading.Known use Code, IsSettled, Run, reader_of
+from Rattle.flat_rules.specs.Reading.Moving use Facts, IsFurther, IsWithin, Made, home_of, nothing
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Computing use valid_of_image
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use
+    image_of_number, image_of_typed, number_of_image
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsScalar, Spells, provenance_of
+from Rattle.o3_tracking.specs.Operands use image_of
+from Rattle.o3_tracking.specs.Reading.Statements use run_reserved
+from Rattle.o3_tracking.specs.Shared.Loans use AreApartFrom
+from Rattle.x64_refinement.specs.Convention use type_of
+from Rattle.x64_refinement.specs.Lemmas.Values use size_of_layout
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Expressions use gives_in, read, with_bits
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleIeee.Float use Format
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Floats use some_nan
+from RattleLanguage.Operators use binary_mode, binary_value, unary_mode, unary_value
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Floats use nans_are_choices
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Local, Mode, Operand, Rvalue, Ty, assign
+from RattleLanguage.Value use Value, no_provenance
+from RattleLists.Cases use by_test
+from RattleTrees.Node use ω
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- Where MIR chooses a NaN's bits, it can choose this number.
+pub offers_bits : {Good : Value → Type 1} (own : Format) (bits : Option ℕ) (n : ℕ)
+    → IsNumberOf n (Value.maybe_nan own bits)
+    → ((given : ℕ) → IsNumberOf n (Value.float own given) → Good (Value.float own given))
+    → Offers Good (with_bits (Value.maybe_nan own bits))
+offers_bits _ (some bits) n (small, same) good =
+    let is_it : n ≡ bits = grind_qf only same in at_once _ (good bits (rw (← is_it) small, is_it))
+offers_bits own none n (small, same) good =
+    let chosen = nans_are_choices own n small (grind_qf only same) in
+    choosing ω _ n (Value.float own (some_nan own n)) refl (good _ (rw chosen small, sym chosen))
+
+pub offers_number : {Good : Value → Type 1} (mode : Mode) (value : Value) (n : ℕ)
+    → IsNumberOf n value
+    → ((given : Value)
+        → IsNumberOf n given × (provenance_of given ≡ provenance_of value)
+        → Good given)
+    → Offers Good (gives_in mode value)
+offers_number Syntax.any_nan (Value.maybe_nan own bits) n is_number good =
+    offers_bits own bits n is_number λ _ is_it. good _ (is_it, refl)
+offers_number Syntax.any_nan _ _ _ _ = faults
+offers_number _ value _ is_number good = at_once value (good value (is_number, refl))
+
+-- It faults, or gives the operand's value.
+pub data IsPassing : Rvalue → Operand → Type 0 where
+  as_is : (source : Operand) → IsPassing (Syntax.operand source) source
+  hidden : (ty : Ty) (source : Operand) (rest : List Operand)
+      → IsPassing (Syntax.intrinsic (Syntax.black_box ty) (source ∷ rest)) source
+
+offers_hidden :
+    {Good : Value → Type 1} (context : Context) (ty : Ty) (first : Option Value)
+    (others : Option (List Value))
+    → ((value : Value) → first ≡ some value → Good value)
+    → Offers Good (
+        bind
+          (bind first λ value. bind others λ values. some (value ∷ values))
+          (intrinsic_action context (Syntax.black_box ty)))
+offers_hidden context ty (some value) (some []) good =
+    by_test (has_type context value ty) (λ typed. rw typed (at_once value (good value refl)))
+      λ other. rw other faults
+offers_hidden _ _ _ _ _ = faults
+
+mod _ (it : Run) where
+  is_number : (value : Value) (held : Datum) → IsTypeOf held.ty value → IsScalar value
+  is_number (Value.any_bytes _ _) _ (_, never, _) = cc only never
+  is_number (Value.aggregate _ _ _) _ (_, never, _) = cc only never
+  is_number _ _ _ = tt
+
+  abbrev pub content : Known → Operand → Value → (n address : ℕ) → Content
+  content known source value n address = record {
+    value = value;
+    number = n;
+    address = address;
+    image = image_of it.context known source;
+  }
+
+  pub content_in : (held : Datum) (value : Value) (address : ℕ) (image : Mir.Bytes)
+      → is_scalar held.ty.form ≡ true
+      → IsFormOf it.context.declarations (type_of value) held.ty
+        × IsImage it.context.declarations value image
+      → (n : ℕ) × IsContent held.ty
+          (record { value = value; number = n; address = address; image = image })
+  content_in held value _ _ is_so (form, is_image) =
+      let declarations = it.context.declarations in
+      let for_x86 = is_for_x86 (reader_of it) in
+      let typed = type_of_scalar declarations for_x86 value _ held.ty is_image form is_so in
+      let (n, spells) =
+        number_of_image declarations for_x86 value _ is_image (is_number value held typed) in
+      (n,
+        record {
+          is_type = typed;
+          is_valid = valid_of_image declarations for_x86 value _ is_image;
+          spells =
+              rw (form.size ∙ size_of_layout declarations (type_of value) _ is_image.has_layout)
+                spells;
+        })
+
+  pub content_of : (known : Known) (source : Operand) (held : Datum) (value : Value) (address : ℕ)
+      → is_scalar held.ty.form ≡ true
+      → IsOf it known source held value
+      → (n : ℕ) × IsContent held.ty (content known source value n address)
+  content_of _ _ held value address = content_in held value address _
+
+  abbrev pub Has : Lowerer → Datum → (At : ℕ → Type 0) → ℕ → Mir.Bytes → MirState → Facts
+  Has l result At address image now regs bytes =
+      Holds it now l result address image regs bytes × At address
+
+  pub has_lasts : (l : Lowerer) (result : Datum) (At : ℕ → Type 0) (address : ℕ) (image : Mir.Bytes)
+      → Lasts it (Has l result At address image)
+  has_lasts l result _ address image now later regs bytes grows more has_base (holds, at) =
+      (holds_later it (datum_of l result) address result.ty.size image now later regs bytes grows
+          more has_base holds,
+        at)
+
+  mod _ (made : Made) (from : Code it) (scope : Scope) (target : Local) (bound : ℕ)
+      (is_free : (scope.owned target ≡ none) × AreApartFrom scope.loans target)
+      (within : IsWithin it made scope) (At : ℕ → Type 0) where
+    abbrev pub Finds : Rvalue → Lowerer → Datum → Type 1
+    Finds rvalue l result =
+        Evaluates it scope target from (some (count l.b))
+          (run_reserved (reader_of it) (assign target rvalue)) (Has l result At)
+
+    pub evaluates_passing_at :
+        (l : Lowerer) {rvalue : Rvalue} (source : Operand) (held : Datum)
+        (IsAt : Known → ℕ → Type 0)
+        → IsPassing rvalue source
+        → ((known : Known) (now : MirState) (value : Value)
+            → IsSettled it scope known now
+            → read it.context known.locals source ≡ some value
+            → IsOf it known source held value
+              × (address : ℕ) × IsAt known address
+              × Reaches it made from bound l known now
+                  (Holds it now l held address (image_of it.context known source)))
+        → EvaluatesAt it scope target from
+            (some (count l.b))
+            (run_reserved (reader_of it) (assign target rvalue))
+            (λ known address _. IsAt known address)
+            λ address image now. Holds it now l held address image
+    evaluates_passing_at l _ held IsAt (as_is source) fetches =
+        evaluates_at_by_giving it made from _ target _ bound _ _ is_free within (λ _ _ _ _ _ at. at)
+          (λ address image. holds_later it (datum_of l held) address held.ty.size image)
+          λ known now settled. offers_if (read it.context known.locals source) _ λ value found.
+            at_once value λ _ _.
+              let ((_, is_image), address, at, moving) = fetches known now value settled found in
+              (address, _, (is_image, at),
+                moves_less it (covers_making it made bound (home_of it target bound) (omega only))
+                  (λ _ _ _ shows. shows) (λ _ _ _ _ _ _ holds. holds) moving)
+    evaluates_passing_at l _ held IsAt (hidden ty source rest) fetches =
+        evaluates_at_by_giving it made from _ target _ bound _ _ is_free within (λ _ _ _ _ _ at. at)
+          (λ address image. holds_later it (datum_of l held) address held.ty.size image)
+          λ known now settled.
+            offers_hidden it.context ty (read it.context known.locals source)
+              (traverse (read it.context known.locals) rest)
+              λ value found _ _.
+                let ((_, is_image), address, at, moving) = fetches known now value settled found in
+                (address, _, (is_image, at),
+                  moves_less it (covers_making it made bound (home_of it target bound) (omega only))
+                    (λ _ _ _ shows. shows) (λ _ _ _ _ _ _ holds. holds) moving)
+
+    pub evaluates_operand_at :
+        (l : Lowerer) (source : Operand) (held : Datum) (IsAt : Known → ℕ → Type 0)
+        → ((known : Known) (now : MirState) (value : Value)
+            → IsSettled it scope known now
+            → read it.context known.locals source ≡ some value
+            → IsOf it known source held value
+              × (address : ℕ) × IsAt known address
+              × Reaches it made from bound l known now
+                  (Holds it now l held address (image_of it.context known source)))
+        → EvaluatesAt it scope target from
+            (some (count l.b))
+            (run_reserved (reader_of it) (assign target (Syntax.operand source)))
+            (λ known address _. IsAt known address)
+            λ address image now. Holds it now l held address image
+    evaluates_operand_at l source held IsAt = evaluates_passing_at l source held IsAt (as_is source)
+
+    pub evaluates_operand : (l : Lowerer) (source : Operand) (held : Datum)
+        → FetchesOne it made from bound scope l source held At
+        → Finds (Syntax.operand source) l held
+    evaluates_operand l source held fetches =
+        evaluates_by_giving it made from _ target (Has l held At) bound _ is_free within
+          (has_lasts l held At)
+          λ known now settled. offers_if (read it.context known.locals source) _ λ value found.
+            at_once value λ _ _.
+              let ((_, is_image), address, at, moving) = fetches known now value settled found in
+              (address, _, is_image,
+                moves_less it (covers_making it made bound (home_of it target bound) (omega only))
+                  (λ _ _ _ shows. shows) (λ _ _ _ _ _ _ holds. (holds, at)) moving)
+
+    pub evaluates_hidden :
+        (l : Lowerer) (ty : Ty) (source : Operand) (rest : List Operand) (held : Datum)
+        → FetchesOne it made from bound scope l source held At
+        → Finds (Syntax.intrinsic (Syntax.black_box ty) (source ∷ rest)) l held
+    evaluates_hidden l ty source rest held fetches =
+        evaluates_by_giving it made from _ target (Has l held At) bound _ is_free within
+          (has_lasts l held At)
+          λ known now settled.
+            offers_hidden it.context ty (read it.context known.locals source)
+              (traverse (read it.context known.locals) rest)
+              λ value found _ _.
+                let ((_, is_image), address, at, moving) = fetches known now value settled found in
+                (address, _, is_image,
+                  moves_less it (covers_making it made bound (home_of it target bound) (omega only))
+                    (λ _ _ _ shows. shows) (λ _ _ _ _ _ _ holds. (holds, at)) moving)
+
+    mod _ (l new : Lowerer) (result : Datum) (further : IsFurther it made (made_of l))
+        (suits : Suits it target result.ty) (is_so : IsNumber result.ty) (anywhere : At 0)
+        (known : Known) (now : MirState) where
+      abbrev MakesResult : Value → Type 1
+      MakesResult =
+          Makes it made from (some (count new.b)) target (Has new result At) bound known now
+
+      pub makes_answer : (value : Value) (n : ℕ) (operands : List (Datum × Content))
+          → Spells n value result.ty.size (Mir.digits n no_provenance)
+          → Reaches it made from bound l known now (AreHeld it now l operands)
+          → Goes l new it known now nothing
+              (AreHeld it now l operands)
+              (HoldsNumber it now new result n)
+          → (given : Value) → IsNumberOf n given × (provenance_of given ≡ provenance_of value)
+          → MakesResult given
+      makes_answer value n _ spells reaches computes given (is_it, same) ty typed =
+          let declarations = it.context.declarations in
+          let (other, is_other, _, _, _) = image_of_typed it.context given ty typed.1 in
+          let (image, is_image, has) =
+            image_of_number declarations (is_for_x86 (reader_of it)) n given other is_other is_it in
+          let size =
+            (suits given ty typed).size
+            ∙ size_of_layout declarations (type_of given) _ is_other.has_layout in
+          (0, image, is_image,
+            moves_less it (covers_itself it made (home_of it target bound)) (λ _ _ _ shows. shows)
+              (λ _ _ next bytes _ _ holds.
+                (holds_same_number it now new result 0 _ image next bytes is_so
+                    (λ i inside.
+                      has.each i (rw (← size) inside) ∙ rw same (sym (spells.each i inside)))
+                    (holds 0),
+                  anywhere))
+              (reaches_then it l reaches further
+                (omega only, covers_nothing it made (home_of it target bound)) (λ _ _ _ held. held)
+                computes))
+
+      pub offers_answer : (mode : Mode) (value : Value) (n : ℕ) (operands : List (Datum × Content))
+          → Spells n value result.ty.size (Mir.digits n no_provenance)
+          → Reaches it made from bound l known now (AreHeld it now l operands)
+          → Goes l new it known now nothing
+              (AreHeld it now l operands)
+              (HoldsNumber it now new result n)
+          → Offers MakesResult (gives_in mode value)
+      offers_answer mode value n operands spells reaches computes =
+          offers_number mode value n spells.is_number
+            (makes_answer value n operands spells reaches computes)
+
+    mod _ (l new : Lowerer) (result : Datum) (further : IsFurther it made (made_of l))
+        (suits : Suits it target result.ty) (is_so : is_scalar result.ty.form ≡ true)
+        (anywhere : At 0) where
+      abbrev pub Answers :
+          (Asked : Type 0) (operands : Asked → List (Datum × Content))
+          (Means : Asked → Value → Type 0)
+          → Type 1
+      Answers Asked operands Means =
+          (known : Known) (now : MirState) (asked : Asked) (value : Value)
+          → AreContents (operands asked)
+          → Means asked value
+          → (n : ℕ) × Unit {0}
+            × IsTypeOf result.ty value
+            × Spells n value result.ty.size (Mir.digits n no_provenance)
+            × Goes l new it known now nothing (AreHeld it now l (operands asked))
+                (HoldsNumber it now new result n)
+
+      pub evaluates_unary : (operator : Syntax.UnaryOp) (ty : Ty) (source : Operand) (held : Datum)
+          → is_scalar held.ty.form ≡ true
+          → FetchesOne it made from bound scope l source held (λ _. Unit)
+          → Answers Content
+              (λ asked. [ (held, asked) ])
+              (λ asked found. unary_value operator asked.value ≡ some found)
+          → Finds (Syntax.unary operator ty source) new result
+      evaluates_unary operator ty source held scalar fetches answers =
+          evaluates_by_giving it made from _ target (Has new result At) bound _ is_free within
+            (has_lasts new result At)
+            λ known now settled. offers_if _ (gives_in (unary_mode operator)) λ value found.
+              let (a, is_a, gives) = bind_found _ (unary_value operator) found in
+              let (own, is_read, checked) =
+                bind_found (read it.context known.locals source)
+                  (λ b. only_if (has_type it.context b ty) b) is_a in
+              let same = (only_if_found (has_type it.context own ty) own checked).1 in
+              let (of, address, _, moving) = fetches known now own settled is_read in
+              let (x, has) = content_of known source held own address scalar of in
+              let asked = content known source own x address in
+              let (n, _, _, spells, computes) =
+                answers known now asked value (has, tt) (rw same gives) in
+              offers_answer l new result further suits (inl is_so) anywhere known now _ value n
+                [ (held, asked) ] spells (reaches_less it l moving λ _ _ _ holds. (holds, tt))
+                computes
+
+      pub evaluates_binary :
+          (operator : Syntax.BinaryOp) (ty : Ty) (left right : Operand) (first second : Datum)
+          → (is_scalar first.ty.form ≡ true) × (is_scalar second.ty.form ≡ true)
+          → FetchesTwo it made from bound scope l left right first second
+          → Answers
+              (Content × Content)
+              (λ asked. [ (first, asked.0), (second, asked.1) ])
+              (λ asked found. binary_value operator asked.0.value asked.1.value ≡ some found)
+          → Finds (Syntax.binary operator ty left right) new result
+      evaluates_binary operator ty left right first second (one, other) fetches answers =
+          evaluates_by_giving it made from _ target (Has new result At) bound _ is_free within
+            (has_lasts new result At)
+            λ known now settled. offers_if _ _ λ a is_a. offers_if _ _ λ b is_b.
+              offers_if (binary_value operator a b) (gives_in (binary_mode operator)) λ value gives.
+                let (own, is_read, checked) =
+                  bind_found (read it.context known.locals left)
+                    (λ c. only_if (has_type it.context c ty) c) is_a in
+                let same = (only_if_found (has_type it.context own ty) own checked).1 in
+                let ((of_a, of_b), here, there, moving) =
+                  fetches known now own b settled (is_read, is_b) in
+                let (x, has_a) = content_of known left first own here one of_a in
+                let (y, has_b) = content_of known right second b there other of_b in
+                let asked : Content × Content =
+                  (content known left own x here, content known right b y there) in
+                let (n, _, _, spells, computes) =
+                  answers known now asked value (has_a, (has_b, tt)) (rw same gives) in
+                offers_answer l new result further suits (inl is_so) anywhere known now _ value n
+                  [ (first, asked.0), (second, asked.1) ] spells
+                  (reaches_less it l moving λ _ _ _ holds. (holds.0, (holds.1, tt))) computes

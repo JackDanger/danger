@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The constant at the end is read back.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.parts.specs.Lay use lay_tail, little
+from Rattle.parts.types use Trailer
+from Rattle.x64.specs.Operand use byte, word
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Digits use to_digits
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w64, w8
+from RattleX86Decoding.Fields use Immediate, IsEncodedBy, integer_parser
+from RattleX86Decoding.Proofs.Decoding use feed_then
+from RattleX86Words.Proofs.Bits use msb-eq-leb
+from RattleX86Words.Proofs.Lanes use ofBytes-to_digits
+from RattleX86Words.Proofs.Signed use toNat-sext
+from RattleX86Words.Proofs.Words use eq-ofNat, ofNat-mod, ofNat_congr, zext-ofNat
+from X86.Base.Bits use Byte, ofNat, sext
+use X86.Decode.Parser as P
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Std.BitVec use toNat_ofNat
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub constant : Bool → (len out val : ℕ) → Immediate
+constant s len out val = record {
+  is_signed = s;
+  encoded_bits = len;
+  operand_bits = out;
+  value = val;
+}
+
+abbrev pub tail : Trailer → List Byte
+tail t = map byte (lay_tail t [])
+
+-- the low `len` bits of `v` as 64 bits, sign-extended where the Bool is true
+abbrev extended : Bool → ℕ → ℕ → ℕ
+extended false len v = v % 256 ^ (len / 8)
+extended true len v =
+    let u = v % 256 ^ (len / 8) % 2 ^ len in cond (leb (2 ^ (len - 1)) u) (u + 2 ^ 64 - 2 ^ len) u
+
+bytes_ok : (k v : ℕ) (rest : List ℕ)
+    → Parser-feed (P.bytes k) (map byte (little k v rest))
+      ≡ some (map byte (to_digits 256 k v), map byte rest)
+unfolding Parser-feed P.bytes P.byte P.bind little
+bytes_ok zero v rest = refl
+bytes_ok (suc k) v rest =
+    feed_then (P.bytes k) (λ x. P.pure (byte (v % 256) ∷ x)) (map byte (little k (v / 256) rest))
+      (bytes_ok k (v / 256) rest)
+
+number_ok : (s : Bool) (len v : ℕ) (rest : List ℕ)
+    → len ≤ 64
+    → Parser-feed (integer_parser s len) (map byte (little (len / 8) v rest))
+      ≡ some (ofNat 64 (extended s len v), map byte rest)
+unfolding Parser-feed P.signed P.unsigned
+number_ok false len v rest h = feed_then _ _ _ (bytes_ok (len / 8) v rest) ∙ rw ofBytes-to_digits
+number_ok true len v rest h =
+    let x = ofNat len (v % 256 ^ (len / 8)) in
+    let e : sext 64 x ≡ ofNat 64 (extended true len v) =
+      eq-ofNat _ _ (rw (toNat-sext 64 x h, msb-eq-leb x, toNat_ofNat len)) in
+    feed_then _ _ _ (bytes_ok (len / 8) v rest) ∙ rw (ofBytes-to_digits, e)
+
+abbrev pub Gives : ℕ → List ℕ → ℤ → List ℕ → Type 0
+Gives len bs z rest = Parser-feed (P.signed len) (map byte bs) ≡ some (word z, map byte rest)
+
+gives : (len v : ℕ) (z : ℤ) (rest : List ℕ)
+    → len ≤ 64
+    → extended true len v ≡ of_ℤ w64 z
+    → Gives len (little (len / 8) v rest) z rest
+gives len v z rest h e =
+    number_ok true len v rest h ∙ ap (λ (n : ℕ). some (ofNat 64 n, map byte rest)) e
+
+pub disp0 : (rest : List ℕ) → Gives 0 rest (pos 0) rest
+unfolding little
+disp0 rest = gives 0 0 (pos 0) rest omega refl
+
+pub disp8 : (z : ℤ) (rest : List ℕ) → FitsSigned w8 z → Gives 8 (little 1 (of_ℤ w32 z) rest) z rest
+disp8 (pos a) rest h = gives 8 _ (pos a) rest omega grind_qf
+disp8 (negsuc a) rest h = gives 8 _ (negsuc a) rest omega grind_qf
+
+pub disp32 :
+    (z : ℤ) (rest : List ℕ) → FitsSigned w32 z → Gives 32 (little 4 (of_ℤ w32 z) rest) z rest
+disp32 (pos a) rest h = gives 32 _ (pos a) rest omega grind_qf
+disp32 (negsuc a) rest h = gives 32 _ (negsuc a) rest omega grind_qf
+
+spelt : (s : Bool) (len out val v : ℕ)
+    → len ≤ 64
+    → out ≤ 64
+    → extended s len v % 2 ^ out ≡ val % 2 ^ out
+    → IsEncodedBy (constant s len out val) (map byte (little (len / 8) v []))
+spelt s len out val v h k e =
+    (_, number_ok s len v [] h, zext-ofNat out 64 _ k ∙ ofNat_congr out _ val e)
+
+one : (s : Bool) (out val v : ℕ)
+    → out ≤ 64
+    → extended s 8 v % 2 ^ out ≡ val % 2 ^ out
+    → IsEncodedBy (constant s 8 out val) (tail (Trailer.One v))
+unfolding little
+one s out val v k e = rw (ofNat-mod 8 v) at (spelt s 8 out val v omega k e)
+
+pub nothing : IsEncodedBy (constant false 0 0 0) (tail Trailer.None)
+unfolding little
+nothing = spelt false 0 0 0 0 omega omega refl
+
+pub u8 : (n : ℕ) → IsEncodedBy (constant false 8 8 n) (tail (Trailer.One n))
+u8 n = one false 8 n n omega omega
+
+pub i8 : (n : ℕ) → IsEncodedBy (constant true 8 8 n) (tail (Trailer.One n))
+i8 n = one true 8 n n omega grind_qf
+
+pub i16 : (n : ℕ) → IsEncodedBy (constant true 16 16 n) (tail (Trailer.Two n))
+i16 n = spelt true 16 16 n n omega omega grind_qf
+
+pub i32 : (n : ℕ) → IsEncodedBy (constant true 32 32 n) (tail (Trailer.Four n))
+i32 n = spelt true 32 32 n n omega omega grind_qf
+
+pub u16 : (n : ℕ) → IsEncodedBy (constant false 16 16 n) (tail (Trailer.Two n))
+u16 n = spelt false 16 16 n n omega omega omega
+
+pub u32 : (n : ℕ) → IsEncodedBy (constant false 32 32 n) (tail (Trailer.Four n))
+u32 n = spelt false 32 32 n n omega omega omega
+
+pub u64 : (n : ℕ) → IsEncodedBy (constant false 64 64 n) (tail (Trailer.Eight n))
+u64 n = spelt false 64 64 n n omega omega omega
+
+pub short16 : (n : ℕ)
+    → n < 2 ^ 16
+    → (ltb n 0x80 || leb 0xff80 n) ≡ true
+    → IsEncodedBy (constant true 8 16 n) (tail (Trailer.One (n % 256)))
+short16 n h e = one true 16 n _ omega grind_qf
+
+pub short32 : (n : ℕ)
+    → n < 2 ^ 32
+    → (ltb n 0x80 || leb 0xffff_ff80 n) ≡ true
+    → IsEncodedBy (constant true 8 32 n) (tail (Trailer.One (n % 256)))
+short32 n h e = one true 32 n _ omega grind_qf
+
+pub high : (n : ℕ)
+    → n < 2 ^ 64
+    → leb 0xffff_ffff_8000_0000 n ≡ true
+    → IsEncodedBy (constant true 32 64 n) (tail (Trailer.Four (n % 2 ^ 32)))
+high n h e = spelt true 32 64 n _ omega omega grind_qf
+
+pub z8 : (out : ℕ) (z : ℤ)
+    → out ≤ 64
+    → FitsSigned w8 z
+    → IsEncodedBy (constant true 8 out (of_ℤ w64 z)) (tail (Trailer.One (of_ℤ w8 z)))
+z8 out (pos a) k h = one true out _ _ k (ap (λ (x : ℕ). x % 2 ^ out) grind_qf)
+z8 out (negsuc a) k h = one true out _ _ k (ap (λ (x : ℕ). x % 2 ^ out) grind_qf)
+
+pub z32 : (out : ℕ) (z : ℤ)
+    → out ≤ 64
+    → FitsSigned w32 z
+    → IsEncodedBy (constant true 32 out (of_ℤ w64 z)) (tail (Trailer.Four (of_ℤ w32 z)))
+z32 out (pos a) k h = spelt true 32 out _ _ omega k (ap (λ (x : ℕ). x % 2 ^ out) grind_qf)
+z32 out (negsuc a) k h = spelt true 32 out _ _ omega k (ap (λ (x : ℕ). x % 2 ^ out) grind_qf)

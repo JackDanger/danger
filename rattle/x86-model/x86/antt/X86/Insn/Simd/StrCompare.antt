@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Comparison of two strings, each held in 128 bits. SDM 2B 4.1.
+use X86.Arith.Lanes.{setLanes}
+use X86.Arith.Scalar.{Sign-toInt}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareInt, compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size16Down-size, Size32Up-size, bits as Size-bits}
+use X86.Base.Size.Size32Up.{b32, b64}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Nat, [], divNat, eqBits, eqBool, eqList, eqNat, eqOption, false, subNat, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌-◌, ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{faultLate, persistFlags, readGpr, writeGpr}
+use X86.Insn.Simd.VecOperand.{readUnaligned, readVec, writeOrRestart, writeVec}
+use X86.Sem.Registers.{setFlags}
+use X86.Sem.Sem.{Sem, pure, showsIf, whenShown, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{Gpr, VReg}
+use X86.State.Regs.Gpr.{rax, rcx, rdx}
+use X86.State.Translation.{AccessKind}
+use X86.Std.Int
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Sign}
+use X86.Syntax.Operand.{Encoding, VecMem, eqEncoding}
+use X86.Syntax.Simd.{Aggregation, Polarity, StrCompare, StrLength}
+use X86.Syntax.Simd.Aggregation.{equalAny, equalEach, equalOrdered, ranges}
+use X86.Syntax.Simd.Polarity.{maskedNegative, negative, positive}
+use X86.Syntax.Simd.StrLength.{explicit, implicit}
+use X86.Syntax.Simd.StrOutput.{bitMask, charMask, firstIndex, lastIndex}
+use X86.Syntax.VecShape.{xmm0}
+
+abbrev pub width : (c : StrCompare) → Nat
+width c = Size-bits (Size16Down-size c.char)
+
+unfoldable pub capacity : (c : StrCompare) → Nat
+capacity c = 128 / width c
+
+-- An odd last element is dropped.
+unfoldable pub inPairs : {α : Type 0} → List α → List (α × α)
+inPairs (a ∷ b ∷ rest) = (a, b) ∷ inPairs rest
+inPairs _ = []
+
+unfoldable pub Sign-between : {w : Nat} (sign : Sign) (x : Bits w) (range : Bits w × Bits w) → Bool
+Sign-between sign x range =
+    Sign-toInt range.0 sign ≤ᵇ Sign-toInt x sign && Sign-toInt x sign ≤ᵇ Sign-toInt range.1 sign
+
+-- The test at position `i`. Positions past both strings are equal, and a substring may run past
+-- the last position.
+unfoldable pub Aggregation-holds :
+    {w : Nat} (capacity : Nat) (left right : List (Bits w)) (i : Nat) → Aggregation → Bool
+Aggregation-holds capacity left right i equalAny =
+    Option.any (List.contains left) (List.get? right i)
+Aggregation-holds capacity left right i (ranges sign) =
+    Option.any (λ x. List.any (inPairs left) (Sign-between sign x)) (List.get? right i)
+Aggregation-holds capacity left right i equalEach = List.get? left i == List.get? right i
+Aggregation-holds capacity left right i equalOrdered =
+    let visible = List.take (capacity - i) left in
+    List.take (List.length visible) (List.drop i right) == visible
+
+unfoldable pub Polarity-negates : (rightLength i : Nat) → Polarity → Bool
+Polarity-negates rightLength i positive = false
+Polarity-negates rightLength i negative = true
+Polarity-negates rightLength i maskedNegative = i <ᵇ rightLength
+
+unfoldable pub hits : (c : StrCompare) (left right : List (Bits (width c))) → List Nat
+hits c left right =
+    List.filter
+      (λ i.
+        Aggregation-holds (capacity c) left right i c.aggregation
+        != Polarity-negates (List.length right) i c.polarity)
+      (List.range (capacity c))
+
+unfoldable pub StrLength-cut :
+    {w : Nat} (chars : List (Bits w)) (lengthReg : Gpr) → StrLength → Sem (List (Bits w))
+StrLength-cut {w} chars lengthReg implicit = pure (List.takeWhile (λ x. x != 0 # w) chars)
+StrLength-cut chars lengthReg (explicit size) = do
+  pure (List.take (Int.natAbs (Bits.toInt (← readGpr (Size32Up-size size) lengthReg))) chars)
+
+-- VEX.W selects 64-bit lengths, except under `pcmpstrLengthNarrow`.
+unfoldable pub StrLength-under : (encoding : Encoding) → StrLength → Sem StrLength
+StrLength-under encoding (explicit b64) = do
+  short ← showsIf Choice.pcmpstrLengthNarrow (encoding == Encoding.vex)
+  pure (explicit (if short then b32 else b64))
+StrLength-under encoding length = pure length
+
+unfoldable pub string : (c : StrCompare) (length : StrLength) (x : Bits 128) (lengthReg : Gpr)
+    → Sem (List (Bits (width c)))
+string c length x lengthReg =
+    StrLength-cut (List.map (Bits.lane x (width c)) (List.range (capacity c))) lengthReg length
+
+unfoldable pub onesAt : (w : Nat) (lanes : List Nat) → Bits 128
+onesAt w lanes = setLanes (0 # 128) (List.map (λ i. (i, Bits.allOnes w)) lanes)
+
+unfoldable pub write : (c : StrCompare) (encoding : Encoding) (hits : List Nat) → Sem Unit
+write c encoding hits = elim c.output [
+  | firstIndex ↦ writeGpr Size.b32 rcx (Bits.ofNat 32 (List.headD hits (capacity c)))
+  | lastIndex ↦ writeGpr Size.b32 rcx (Bits.ofNat 32 (List.headD (List.reverse hits) (capacity c)))
+  | bitMask ↦ writeVec encoding xmm0 (onesAt 1 hits)
+  | charMask ↦ writeVec encoding xmm0 (onesAt (width c) hits)
+]
+
+-- The operand may fault after it was read, and what `flags` sets is then kept.
+unfoldable pub VecMem-flagsFirst : (flags : Sem Unit) → VecMem → Sem Unit
+VecMem-flagsFirst flags (VecMem.reg _) = pure tt
+VecMem-flagsFirst flags (VecMem.mem a) =
+    whenShown Choice.pcmpstrFlagsBeforeFault (faultLate a 16 AccessKind.read do flags; persistFlags)
+
+unfoldable pub run :
+    (c : StrCompare) (encoding : Encoding) (first : VReg) (second : VecMem) → Sem Unit
+run c encoding first second = do
+  length ← StrLength-under encoding c.length
+  left ← string c length (← readVec 128 first) rax
+  right ← string c length (← readUnaligned 128 second) rdx
+  let hits = hits c left right
+  let flags = setFlags λ f. record f {
+    cf = ! List.isEmpty hits;
+    of = List.contains hits 0;
+    af = false;
+    pf = false;
+    sf = List.length left <ᵇ capacity c;
+    zf = List.length right <ᵇ capacity c;
+  }
+  VecMem-flagsFirst flags second
+  flags
+  writeOrRestart encoding (write c encoding hits)

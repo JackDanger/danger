@@ -1,0 +1,779 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that give a value.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanKeep, Computes, ComputesWith, Has, IsTarget, LeavesLowHalf, Loads, May, Puts, PutsAway,
+    Reaches, Spares, Symbols, Yields, is_calculated, loaded, room_for, scratch
+from Rattle.flat.specs.Internal.Writing.Emitting use
+    IsHomeOf, IsLowHalf, IsPlaceOf, factors_of, holding, holding_if
+from Rattle.flat.specs.Internal.Writing.Forms use IsXmm
+from Rattle.flat.specs.Internal.Writing.Holding use
+    IsPointer, LoadsThrough, PointsThrough, YieldsBeside
+from Rattle.flat.specs.Internal.Writing.Vectors use
+    AssignsWhole, ComputesWhole, ComputesWholeWith, LoadsWhole, YieldsWhole, gives_vector
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Advancing use
+    HasAbove, HasRoom, IsOwn, has_pointer, holds_pointer, is_that_step, other_is_kept,
+    put_is_at_home, put_keeps, room_is_low, shows_next, with_factors, without_factors
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Delivering use whole_is_delivered, xmm_word
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Narrowing use
+    calculated_is_narrow, low_is_narrow, three_is_narrow
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Operands use has_operand, is_seen, may_write_slot
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    AreAmong, gpr_kept, keeps_less, keeps_then, reaches_both, reaches_less, reaches_now,
+    reaches_then, spares_now
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use has_number
+from Rattle.flat.specs.Lemmas.Writing.Words.Results use plain_result
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_emission.specs.Lemmas.Accesses.Steps use is_not_hidden
+from Rattle.flat_emission.specs.Lemmas.Moves use unset_is_at_home
+from Rattle.flat_emission.specs.Lemmas.Onward use acts_alone
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    computing_step, load_step, multiply_result, only_computes
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside
+from Rattle.flat_ir.specs.Meaning use
+    State, act, address, computed, extended, fits_vector, giving, goes, has_class, having_loaded,
+    number, on_numbers, onward, or_stuck, perform, reads
+from Rattle.flat_ir.specs.Operators use is_width, width_of
+from Rattle.flat_ir.specs.Program use gives_value, has_third, op_at
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use Occurs, Outlasts, overwrites_rdx, stays
+from Rattle.flat_machine.specs.Internal.Selected use Does, is_straight
+from Rattle.flat_machine.specs.Internal.Shows use
+    Fills, IsNarrow, Keeps, Sees, Setup, Shows, Waiting, register_word, settled
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.flat_machine.specs.Live use Item, defines, value
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.wide_run.specs.Run use Junk, Mem, go, load
+from Rattle.x64.specs.State use Core
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Memory use can_read, can_write, load_bytes
+from RattleLemmas.Widths use w64
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb
+from native.Nat use mod-mod, mul_comm
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+low_product : (x y : ℕ) → x * y % 2 ^ 64 ≡ bin BinOp.Mul w64 x y % 2 ^ 64
+unfolding bin
+low_product x y = sym (mod-mod (x * y) (2 ^ 64))
+
+factors_found : (it : Setup) (now : State) (op : Op) (bits : ℕ)
+    → op.width ≡ 8
+    → on_numbers it.program it.placement now op
+        (λ a b. some (bin BinOp.Mul (width_of op.width) a b))
+      ≡ some bits
+    → (x : ℕ) × (y : ℕ) × (number it.program it.placement now 8 op.a ≡ some x)
+      × (number it.program it.placement now 8 op.b ≡ some y)
+      × (x * y % 2 ^ 64 ≡ bits % 2 ^ 64)
+factors_found it now op _ wide found =
+    let (x, has_x, more) =
+      bind_found (number it.program it.placement now 8 op.a) _ (rw wide at found) in
+    let (y, has_y, product) = bind_found (number it.program it.placement now 8 op.b) _ more in
+    (x, y, has_x, has_y, rw (← some-injective _ _ product) (low_product x y))
+
+pub home_is_own : (it : Setup) (item : Item) (home : ℕ × ℕ)
+    → Occurs it.program it.homes item
+    → IsHomeOf it item home
+    → IsOwn it home.0
+home_is_own it item home occurs is_home =
+    let allowed = it.is_allocated.are_homes.registers item home.0 occurs in
+    let has = is_home.0 in grind_qf only (allowed, has)
+
+-- No scratch register is a home.
+pub home_is_apart : (it : Setup) (item : Item) (register : ℕ)
+    → Occurs it.program it.homes item
+    → it.homes.register (it.homes.life item) ≡ some register
+    → (register < 32) × ¬ IsIn register scratch
+home_is_apart it item register occurs found =
+    let allowed = (it.is_allocated.are_homes.registers item register occurs found).0 in
+    grind_qf only allowed
+
+mod _ (it : Setup) (now : State) (memory : Mem) (core : Core) where
+  abbrev own_op : Op
+  own_op = op_at it.program now.position
+
+  abbrev read : (at : ℕ) → Word
+  read at =
+      let bits = plain (load_bytes core.mem own_op.width at) in
+      cond (eqb own_op.class 16) (low_part own_op.width bits unknown)
+        (extended it.program it.placement now own_op (not (eqb own_op.c 0)) bits)
+
+  record IsLoaded : Type 0 where
+    at : ℕ
+    has_address : address it.program it.placement now own_op ≡ some at
+    may : May can_read core own_op.width at
+    fits : has_class it.program it.placement now own_op (read at) ≡ true
+    sends_nothing : now.outgoing ≡ []
+    acts :
+        act it.program it.placement now memory
+        ≡ go
+            (λ _. giving it.program it.placement now (onward it.program it.placement now) (read at))
+            memory
+
+  is_loaded : {place : Symbols} {next : Junk → State} {after : Mem}
+      → Shows it settled core now
+      → Sees it place core memory
+      → own_op.kind ≡ Kind.Load
+      → act it.program it.placement now memory ≡ go next after
+      → IsLoaded
+  is_loaded shows sees kind moves =
+      elim (acts_alone it.program it.placement now memory _ shows.goes_on (rw kind refl)
+        (load_step it.program it.placement now memory.space.symbol own_op kind)) [
+          | inl stops ↦ absurd (cc only (stops, moves))
+          | inr done ↦
+              let width = own_op.width in
+              let test = cond (eqb own_op.class 16) (fits_vector width) (is_width width) in
+              let (_, sized, rest) = bind_found (only_if test tt) _ done.is_found in
+              let (at, has_address, found) =
+                bind_found (address it.program it.placement now own_op) _ rest in
+              let cases : (leb (2 ^ 63) at ≡ true) ⊎ (leb (2 ^ 63) at ≡ false) = grind_qf in
+              elim cases [
+                | inl high ↦ absurd (cc only (rw (high, is_not_hidden it shows at width) at found))
+                | inr low ↦
+                    let then =
+                      λ (bits : ℕ). having_loaded it.program it.placement now own_op (plain bits) in
+                    let own : reads width at then ≡ done.own =
+                      some-injective _ _ (rw low at found) in
+                    let acts = done.acts ∙ ap (λ move. perform move memory) (sym own) in
+                    let (bits, state, has_bits, has_state) =
+                      read_goes (load memory width at) then (sym acts ∙ moves) in
+                    let (may, same) =
+                      is_seen it sees width at bits (grind_qf only (only_if_found test tt sized).0)
+                        has_bits in
+                    let (fits, is_state) = only_if_found _ _ (rw same at has_state) in
+                    record {
+                      at = at;
+                      has_address = has_address;
+                      may = may;
+                      fits = fits;
+                      sends_nothing = done.sends_nothing;
+                      acts = acts ∙ rw (has_bits, has_state, ← is_state) refl;
+                    }
+              ]
+        ]
+    where
+      read_goes : {next : Junk → State} {after : Mem} (found : Option ℕ) (then : ℕ → Option State)
+          → or_stuck (found >>= then >>= λ state. some (go (λ _. state) memory)) ≡ go next after
+          → (bits : ℕ) × (state : State) × (found ≡ some bits) × (then bits ≡ some state)
+      read_goes none _ never = absurd (cc only never)
+      read_goes {next} {after} (some bits) then goes_on = by_state (then bits) refl goes_on
+        where
+          by_state : (result : Option State)
+              → then bits ≡ result
+              → or_stuck (result >>= λ state. some (go (λ _. state) memory)) ≡ go next after
+              → (own : ℕ) × (state : State) × (some bits ≡ some own) × (then own ≡ some state)
+          by_state none _ never = absurd (cc only never)
+          by_state (some state) same _ = (bits, state, refl, same)
+
+mod _ (it : Setup) (position : ℕ) (home : ℕ × ℕ) (is_home : IsHomeOf it (value position) home)
+    (gives : gives_value (op_at it.program position).kind ≡ true) where
+  abbrev op : Op
+  op = op_at it.program position
+
+  abbrev pub target : ℕ
+  target = cond (eqb home.0 255) (cond (eqb op.class 16) 31 0) home.0
+
+  abbrev spent : List ℕ
+  spent = scratch ++ cond (overwrites_rdx op) [ 2 ] []
+
+  is_defined : defines it.program position (value position) ≡ true
+  is_defined = grind_qf only gives
+
+  occurs : Occurs it.program it.homes (value position)
+  occurs = (position, rw is_defined grind_qf)
+
+  pub is_target : IsTarget it.program op target
+  is_target =
+      let allowed = it.is_allocated.are_homes.registers (value position) home.0 occurs in
+      let has = is_home.0 in grind_qf only (allowed, has)
+
+  pub may_keep : (result : ℕ) → result < 32 → leb 16 result ≡ leb 16 target → CanKeep home result
+  may_keep _ is_real side =
+      let allowed = it.is_allocated.are_homes.registers (value position) home.0 occurs in
+      let has = is_home.0 in grind_qf only (allowed, has, is_real, side)
+
+  abbrev pub FitsSlot : (result : ℕ) → Type 0
+  FitsSlot result = (room_for result ≡ 8) ⊎ (room_for result ≡ 16) × (eqb op.class 16 ≡ true)
+
+  fits_slot : (result : ℕ) → leb 16 result ≡ leb 16 target → FitsSlot result
+  fits_slot _ side = let allowed = is_target in grind_qf only (allowed, side)
+
+  pub vector_is_float : gives_vector op ≡ true → eqb op.class 16 ≡ true
+  vector_is_float kind =
+      let sides = it.is_shaped.sides_are_right position in
+      let cases : IsIn op.kind [ Kind.Lanes, Kind.LanesBy, Kind.Broadcast, Kind.SetLane ]
+          ⊎ (op.kind ≡ Kind.Load) × (op.width ≡ 16) =
+        grind_qf only kind in
+      elim cases [
+        | inl (inl is) ↦ grind_qf only (rw is at sides)
+        | inl (inr (inl is)) ↦ grind_qf only (rw is at sides)
+        | inl (inr (inr (inl is))) ↦ grind_qf only (rw is at sides)
+        | inl (inr (inr (inr (inl is)))) ↦ grind_qf only (rw is at sides)
+        | inl (inr (inr (inr (inr never)))) ↦ absurd never
+        | inr (is, whole) ↦ grind_qf only (rw (is, whole) at sides)
+      ]
+
+  pub home_is_xmm : eqb op.class 16 ≡ true → (home.0 ≡ 255) ⊎ IsXmm home.0
+  home_is_xmm float =
+      let allowed =
+        rw float at (it.is_allocated.are_homes.registers (value position) home.0 occurs) in
+      let has = is_home.0 in grind_qf only (allowed, has)
+
+  mod _ {place : Symbols} {now : State} {memory : Mem} {core : Core}
+      (is_here : now.position ≡ position) (shows : Shows it settled core now)
+      (sees : Sees it place core memory) (word : Word) where
+    abbrev pub later : State
+    later = giving it.program it.placement now (onward it.program it.placement now) word
+
+    -- The word is at home, and all else is as it was.
+    shows_value : (new : Core) (size actual : ℕ)
+        → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
+        → (size ≡ 8) ⊎ (size ≡ 16) × (eqb op.class 16 ≡ true)
+        → Puts size home actual spent core new
+        → Fills it (value position) actual word
+        → (eqb op.class 16 ≡ true → IsNarrow word ⊎ HasAbove it home new word)
+        → Shows it settled new later × Keeps it core new memory memory
+    shows_value new size _ (no_get, quiet) sized puts fills above =
+        let room : HasRoom it (value position) size = (occurs, sized) in
+        let own = home_is_own it (value position) home occurs is_home in
+        let reserved = λ (register : ℕ) (is : (register ≡ 4) ⊎ (register ≡ 14)).
+          let same = puts.keeps.registers register (grind_qf only is) (grind_qf only (is, own)) in
+          let kept : new.gpr register ≡ core.gpr register = grind_qf only (same, is) in kept in
+        let same_rsp = reserved 4 (inl refl) in
+        let homes = it.is_allocated.are_homes in
+        let moves : stays it.program it.homes position ≡ false = grind_qf only (gives, no_get) in
+        (shows_next it shows (record {
+          falls = rw is_here (grind_qf only gives);
+          position = refl;
+          fits = puts.keeps.fits;
+          does_not_give_up = shows.goes_on;
+          frame = (refl, refl);
+          reserved = (same_rsp, reserved 14 (inr refl));
+          values = λ index. grind_qf only (is_here, is_defined);
+          variables = λ _. inl refl;
+          kept = λ item wanted outlasts.
+              let lasts : Outlasts it.program it.homes position item = rw (← is_here) outlasts in
+              let live = lasts.0 in
+              let is_there : Occurs it.program it.homes item = (position, grind_qf only live) in
+              other_is_kept it (value position) is_home room puts same_rsp item wanted is_there
+                (refl, refl) ((position, is_defined, grind_qf only live),
+                  homes.writes_spare position (value position) item is_defined moves lasts)
+                λ register found.
+                  let apart = home_is_apart it item register is_there found in
+                  let spared = homes.divisions_spare position item in
+                  (apart.0, grind_qf only (apart, spared, lasts, found));
+          unset = λ index. unset_is_at_home it new index refl puts.keeps.fits;
+          defined = λ item wanted defined _ found.
+              let same = is_only item (rw (← is_here) defined) in
+              let given : word ≡ wanted = grind_qf only (rw same at found, is_here) in
+              rw (same, ← given)
+                (put_is_at_home it (value position) is_home room puts same_rsp word (refl, refl)
+                  fills above);
+          incoming = λ _ _ never. absurd (cc only never);
+          arrivals = λ _ _ never. absurd never;
+          has_slots = shows.has_slots;
+          outgoing = λ _. rw quiet (inl refl);
+          product = λ _ _ _ _ never. absurd (cc only never);
+        }),
+          put_keeps it (value position) is_home room puts same_rsp memory
+            (λ register is. grind_qf only is) own)
+      where
+        is_only : (item : Item) → defines it.program position item ≡ true → item ≡ value position
+        is_only (value index) defined =
+            let same : index ≡ position = grind_qf only defined in rw same refl
+        is_only _ defined = absurd (grind_qf only (defined, gives))
+
+    -- The result was made in the target or in scratch registers.
+    mod _ {middle : Core} (spares : Spares (target ∷ spent) core middle) where
+      same_rsp : middle.gpr 4 ≡ core.gpr 4
+      same_rsp =
+          let own = home_is_own it (value position) home occurs is_home in
+          gpr_kept spares.0 4 (omega only) (grind_qf only own)
+
+      may_put : (size : ℕ)
+          → (size ≡ 8) ⊎ (size ≡ 16) × (eqb op.class 16 ≡ true)
+          → ¬ (home.1 ≡ 0xffffffff)
+          → (home.1 < 2 ^ 31) × May can_write middle size (middle.gpr 4 + home.1)
+      may_put size sized is_slot =
+          let has = is_home.1 in
+          rw (same_rsp, spares.0.rights)
+            (may_write_slot it sees home.1
+              (room_is_low it (value position) size home.1 (occurs, sized)
+                (grind_qf only (has, is_slot))).0)
+
+      puts_after : {size actual : ℕ} {changed : List ℕ} {new : Core}
+          → AreAmong (home.0 ∷ changed) (home.0 ∷ spent)
+          → Puts size home actual changed middle new
+          → Puts size home actual spent core new
+      puts_after among puts =
+          let within : AreAmong (target ∷ spent) (home.0 ∷ spent) =
+            λ register is. grind_qf only is in
+          record {
+            keeps = keeps_then (keeps_less (home.0 ∷ spent) spares.0 within) puts.keeps among;
+            bytes = λ address. rw (← spares.1, ← same_rsp) (puts.bytes address);
+            in_register = puts.in_register;
+            in_slot = rw (← same_rsp) puts.in_slot;
+          }
+
+    pub is_put_away : {from : Core} (result : ℕ) (first second : Place) (before rest : List Line)
+        → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
+        → (eqb op.class 16 ≡ true → IsNarrow word)
+        → Reaches place before from (Yields it.program op first second target result word core)
+        → FitsSlot result
+        → PutsAway home result rest
+        → Reaches place
+            (before ++ rest)
+            from
+            λ new. Shows it settled new later × Keeps it core new memory memory
+    is_put_away result _ _ _ _ plainly narrow ran room puts_away = reaches_then ran λ middle yields.
+        reaches_less
+          (puts_away place middle sees.symbols_are_low yields.spares.0.fits
+            (may_put yields.spares _ room))
+          λ new puts.
+            shows_value new _ (register_word middle result) plainly room
+              (puts_after yields.spares (λ register is. grind_qf only is) puts)
+              (yields.spells, yields.fits) λ float. inl (narrow float)
+
+    -- The same, and `rax` keeps what it has.
+    is_put_beside : (low result : ℕ) (first second : Place) (before rest : List Line)
+        → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
+        → (eqb op.class 16 ≡ true → IsNarrow word)
+        → Reaches place before core (λ middle.
+          Yields it.program op first second target result word core middle × (middle.gpr 0 ≡ low))
+        → FitsSlot result
+        → PutsAway home result rest
+        → Reaches place (before ++ rest) core λ new.
+          (Shows it settled new later × Keeps it core new memory memory) × (new.gpr 0 ≡ low)
+    is_put_beside _ result _ _ _ _ plainly narrow ran room puts_away =
+        reaches_then ran λ middle (yields, has_low).
+          reaches_less
+            (puts_away place middle sees.symbols_are_low yields.spares.0.fits
+              (may_put yields.spares _ room))
+            λ new puts.
+              let allowed = it.is_allocated.are_homes.registers (value position) home.0 occurs in
+              let has = is_home.0 in
+              (shows_value new _ (register_word middle result) plainly room
+                  (puts_after yields.spares (λ register is. grind_qf only is) puts)
+                  (yields.spells, yields.fits) λ float. inl (narrow float),
+                gpr_kept puts.keeps 0 (omega only) (grind_qf only (allowed, has)) ∙ has_low)
+
+    -- An operand has the number that it had.
+    had_number : (index n : ℕ)
+        → index < position
+        → number it.program it.placement later 8 index ≡ some n
+        → number it.program it.placement now 8 index ≡ some n
+    had_number index _ early found =
+        let other : eqb index now.position ≡ false = grind_qf only (early, is_here) in
+        rw other at found
+
+    is_put_whole : (result : ℕ) (first second : Place) (before rest : List Line)
+        → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
+        → (eqb op.class 16 ≡ true) × IsXmm result
+        → Reaches place before core (YieldsWhole it.program op first second target result word core)
+        → AssignsWhole home.0 home.1 (Place.Register result) 0xffffffff rest
+        → Reaches place
+            (before ++ rest)
+            core
+            λ new. Shows it settled new later × Keeps it core new memory memory
+    is_put_whole result _ _ _ _ plainly (float, is_xmm) ran assigns =
+        reaches_then ran λ middle yields.
+          let spares : Spares (target ∷ spent) core middle =
+            (keeps_less _ yields.spares.0 λ register is. grind_qf only is, yields.spares.1) in
+          let fits = spares.0.fits in
+          reaches_less
+            (assigns place middle sees.symbols_are_low fits
+              (tt, λ stored. may_put spares 16 (inr (refl, float)) (grind_qf only stored)))
+            λ new assigned.
+              let done =
+                whole_is_delivered it (value position) word home _ _ middle new fits float
+                  (home_is_xmm float) (is_xmm, tt)
+                  (rw (xmm_word middle result is_xmm.0) yields.spells, yields.above) assigned in
+              let (puts, above) = done.puts (grind_qf only) in
+              let (spells, small) = done.spells in
+              shows_value new done.size done.actual plainly done.is_sized
+                (puts_after spares (λ register is. grind_qf only is) puts)
+                (spells, grind_qf only (small, float)) above
+
+  mod _ (lines : List Line) (straight : all is_straight lines ≡ true) where
+    abbrev Gives : Waiting → Symbols → State → Mem → Core → Word → Type 0
+    Gives end place now memory core word = Reaches place lines core λ new.
+        Shows it end new
+          (giving it.program it.placement now (onward it.program it.placement now) word)
+        × Keeps it core new memory memory
+
+    -- The step only stores what is computed.
+    by_computing : {start end : Waiting}
+        → ((core : Core) (now : State) → Shows it start core now → Shows it settled core now)
+        → only_computes op.kind ≡ true
+        → ((place : Symbols) (now : State) (memory : Mem) (core : Core) (word : Word)
+            → now.position ≡ position
+            → Shows it start core now
+            → Sees it place core memory
+            → now.outgoing ≡ []
+            → computed it.program it.placement now memory.space.symbol op ≡ some word
+            → has_class it.program it.placement now op word ≡ true
+            → Gives end place now memory core word)
+        → Does it position false start lines end
+    by_computing plainly computes gives_it = record {
+      are_straight = straight;
+      runs = λ place now memory core (is_here, _) shown sees (_, _, moves).
+          let shows = plainly core now shown in
+          let symbol = memory.space.symbol in
+          let here : op_at it.program now.position ≡ op = rw is_here refl in
+          let steps = computing_step it.program it.placement now symbol op computes in
+          elim (acts_alone it.program it.placement now memory _ shows.goes_on
+            (rw here (grind_qf only computes)) (rw here steps)) [
+              | inl stops ↦ absurd (cc only (stops, moves))
+              | inr done ↦
+                  let (word, found, classed) =
+                    bind_found (computed it.program it.placement now symbol op)
+                      (λ own.
+                        only_if (has_class it.program it.placement now op own)
+                          (goes λ _. later is_here shows sees own))
+                      done.is_found in
+                  let (fits, own) = only_if_found _ _ classed in
+                  let ran =
+                    gives_it place now memory core word is_here shown sees done.sends_nothing found
+                      fits in
+                  (ran.new, ran.ran,
+                    is_that_step it (later is_here shows sees word) memory
+                      (done.acts ∙ ap (λ move. perform move memory) (sym own)) ran.holds)
+            ];
+    }
+
+  pub takes_low : (lines : List Line)
+      → all is_straight lines ≡ true
+      → (left right : ℕ) → PutsAway home 0 lines
+      → IsLowHalf op left right
+      → Does it position false (holding left right) lines settled
+  takes_low lines straight left right puts_away (is_set, (kind, wide), alike, both) =
+      by_computing lines straight (λ _ _. without_factors it left right) (rw kind refl)
+        λ place now memory core word is_here shown sees quiet found fits.
+          let shows = without_factors it left right shown in
+          let symbol = memory.space.symbol in
+          let f = λ (a b : ℕ). some (bin BinOp.Mul (width_of op.width) a b) in
+          let (bits, is_bits, last) =
+            bind_found (on_numbers it.program it.placement now op f) _
+              (sym (multiply_result it.program it.placement now symbol op kind) ∙ found) in
+          let (x, y, has_x, has_y, product) = factors_found it now op bits wide is_bits in
+          let factors : factors_of left right ≡ some (left, right) = grind_qf only is_set in
+          let moved = λ (n from to : ℕ) (same : from ≡ to).
+            subst (λ index. number it.program it.placement now 8 index ≡ some n) same in
+          let low : core.gpr 0 ≡ x * y % 2 ^ 64 = elim alike [
+            | inl (one, other) ↦
+                (shown.has_product left right x y factors).1 both
+                  (moved x _ _ one has_x, moved y _ _ other has_y)
+            | inr (one, other) ↦
+                (shown.has_product left right y x factors).1 both
+                  (moved y _ _ other has_y, moved x _ _ one has_x)
+                ∙ ap (λ n. n % 2 ^ 64) (mul_comm y x)
+          ] in
+          let sides = rw kind at (it.is_shaped.sides_are_right position) in
+          let (spells, small) =
+            plain_result it.program it.placement now op word (core.gpr 0) bits (rw kind refl) fits
+              (sym (some-injective _ _ last)) (low ∙ product) in
+          is_put_away is_here shows sees word 0 (Place.Register 0) (Place.Register 0) [] lines
+            (grind_qf only kind, quiet) (λ float. absurd (grind_qf only (float, sides)))
+            (reaches_now
+              (record { spares = spares_now _ shows.fits; spells = spells; fits = small }))
+            (inl refl) puts_away
+
+  mod _ (inside : 0 < position) (first second : Place) (has_first : IsPlaceOf it op.a first)
+      (has_second : IsPlaceOf it op.b second) (result : ℕ) (before rest : List Line)
+      (straight : all is_straight (before ++ rest) ≡ true) where
+    abbrev HasBoth : State → Core → Type 0
+    HasBoth now core =
+        Has it.program it.placement now core op.a first
+        × Has it.program it.placement now core op.b second
+
+    has_operands : (place : Symbols) (now : State) (memory : Mem) (core : Core)
+        → now.position ≡ position
+        → Shows it settled core now
+        → Sees it place core memory
+        → HasBoth now core
+    has_operands _ _ _ _ is_here shows sees =
+        (has_operand it sees shows (refl, refl) op.a (rw is_here (inside, inl refl)) first
+            has_first,
+          has_operand it sees shows (refl, refl) op.b (rw is_here (inside, inr (inl refl))) second
+            has_second)
+
+    pub calculates :
+        PutsAway home result rest
+        → is_calculated op.kind ≡ true
+        → Computes it.program op first second target result before
+        → Does it position false settled (before ++ rest) settled
+    calculates puts_away calculated (_, side, computes) =
+        by_computing (before ++ rest) straight (λ _ _ shows. shows) (grind_qf only calculated)
+          λ place now memory core word is_here shows sees quiet found fits.
+            let has = has_operands place now memory core is_here shows sees in
+            is_put_away is_here shows sees word result first second before rest
+              (grind_qf only calculated, quiet)
+              (calculated_is_narrow it.program it.placement now _ op word calculated found fits)
+              (computes memory.space.symbol word it.placement now place core sees.symbols_are_low
+                shows.fits
+                (has.0, has.1, (sees.has_symbols, shows.has_thread_pointer, found, fits)))
+              (fits_slot result side) puts_away
+
+    pub calculates_high :
+        PutsAway home 2 rest
+        → op.kind ≡ Kind.MultiplyHigh
+        → Computes it.program op first second target 2 before × LeavesLowHalf first second before
+        → Does it position false settled (before ++ rest) (holding op.a op.b)
+    calculates_high puts_away kind ((_, _, computes), leaves) =
+        by_computing (before ++ rest) straight (λ _ _ shows. shows) (rw kind refl)
+          λ place now memory core word is_here shows sees quiet found fits.
+            let has = has_operands place now memory core is_here shows sees in
+            let (left, right, _) = it.is_shaped.operands_come_first position inside in
+            let is_near : position < 2 ^ 31 =
+              let within = is_inside it.program position λ is. cc only (is, kind) in
+              omega only (within, it.is_shaped.is_small.0) in
+            reaches_less
+              (is_put_beside is_here shows sees word _ 2 first second before rest
+                (grind_qf only kind, quiet)
+                (calculated_is_narrow it.program it.placement now _ op word (rw kind refl) found
+                  fits)
+                (reaches_both
+                  (computes memory.space.symbol word it.placement now place core
+                    sees.symbols_are_low shows.fits
+                    (has.0, has.1, (sees.has_symbols, shows.has_thread_pointer, found, fits)))
+                  (leaves place core sees.symbols_are_low shows.fits
+                    (has.0.can_read, has.1.can_read)))
+                (inl refl) puts_away)
+              λ new ((shown, keeps), low).
+                (with_factors it (factors_of op.a op.b) shown λ a b x y is.
+                    let same : (op.a ≡ a) × (op.b ≡ b) = grind_qf only is in
+                    let had = had_number is_here shows sees word in
+                    (λ alone. absurd (omega only (alone, same.1, right.0, is_near)),
+                      λ _ (one, other).
+                        rw (has_number has.0 8 x (omega only) (had op.a x left.0 (rw same.0 one)),
+                            has_number has.1 8 y (omega only)
+                              (had op.b y right.0 (rw same.1 other)))
+                          low),
+                  keeps)
+
+    pub calculates_with : (third : Place)
+        → IsPlaceOf it op.c third
+        → PutsAway home result rest
+        → (op.kind ≡ Kind.Select)
+          ⊎ (op.kind ≡ Kind.FloatMulAdd) × (op.x ≡ 0)
+          ⊎ (op.kind ≡ Kind.DivideLong)
+          ⊎ (op.kind ≡ Kind.Carry)
+        → ComputesWith it.program op first second third target result before
+        → Does it position false settled (before ++ rest) settled
+    calculates_with third has_place puts_away kind (_, side, computes) =
+        by_computing (before ++ rest) straight (λ _ _ shows. shows) (grind_qf only kind)
+          λ place now memory core word is_here shows sees quiet found fits.
+            let has = has_operands place now memory core is_here shows sees in
+            let three : has_third op.kind ≡ true = grind_qf only kind in
+            let last =
+              has_operand it sees shows (refl, refl) op.c
+                (rw is_here (inside, inr (inr (rw three refl)))) third has_place in
+            is_put_away is_here shows sees word result first second before rest
+              (grind_qf only kind, quiet)
+              (three_is_narrow it.program it.placement now _ op word kind found fits)
+              (computes memory.space.symbol word it.placement now place core sees.symbols_are_low
+                shows.fits (has.0, has.1, (last, found)))
+              (fits_slot result side) puts_away
+
+    pub calculates_whole_with : (third : Place)
+        → IsPlaceOf it op.c third
+        → AssignsWhole home.0 home.1 (Place.Register result) 0xffffffff rest
+        → (op.kind ≡ Kind.FloatMulAdd) × (eqb op.class 16 ≡ true)
+        → ComputesWholeWith it.program op first second third target result before
+        → Does it position false settled (before ++ rest) settled
+    calculates_whole_with third has_place assigns (kind, float) (is_xmm, computes) =
+        by_computing (before ++ rest) straight (λ _ _ shows. shows) (rw kind refl)
+          λ place now memory core word is_here shows sees quiet found _.
+            let has = has_operands place now memory core is_here shows sees in
+            let last =
+              has_operand it sees shows (refl, refl) op.c
+                (rw is_here (inside, inr (inr (rw kind refl)))) third has_place in
+            is_put_whole is_here shows sees word result first second before rest
+              (grind_qf only kind, quiet) (float, is_xmm)
+              (computes memory.space.symbol word it.placement now place core sees.symbols_are_low
+                shows.fits (has.0, has.1, (last, found)))
+              assigns
+
+    pub calculates_whole :
+        AssignsWhole home.0 home.1 (Place.Register result) 0xffffffff rest
+        → (gives_vector op ≡ true) × ¬ (op.kind ≡ Kind.Load)
+        → ComputesWhole it.program op first second target result before
+        → Does it position false settled (before ++ rest) settled
+    calculates_whole assigns kind (is_xmm, computes) =
+        by_computing (before ++ rest) straight (λ _ _ shows. shows) (grind_qf only kind)
+          λ place now memory core word is_here shows sees quiet found _.
+            let has = has_operands place now memory core is_here shows sees in
+            is_put_whole is_here shows sees word result first second before rest
+              (grind_qf only kind, quiet) (vector_is_float kind.0, is_xmm)
+              (computes memory.space.symbol word it.placement now place core sees.symbols_are_low
+                shows.fits (has.0, has.1, found))
+              assigns
+
+    by_loading : {start end : Waiting}
+        → ((core : Core) (now : State) → Shows it start core now → Shows it settled core now)
+        → op.kind ≡ Kind.Load
+        → ((place : Symbols) (now : State) (memory : Mem) (core : Core) (at : ℕ)
+            → now.position ≡ position
+            → Shows it start core now
+            → Sees it place core memory
+            → now.outgoing ≡ []
+            → let word =
+                loaded it.program op first second it.placement now
+                  (load_bytes core.mem op.width at) in
+              (address it.program it.placement now op ≡ some at)
+                × May can_read core op.width at
+                × (has_class it.program it.placement now op word ≡ true)
+              → Gives (before ++ rest) straight end place now memory core word)
+        → Does it position false start (before ++ rest) end
+    by_loading plainly kind gives_it = record {
+      are_straight = straight;
+      runs = λ place now memory core (is_here, _) shown sees (_, _, moves).
+          let shows = plainly core now shown in
+          let load = is_loaded it now memory core shows sees (rw is_here kind) moves in
+          let here : op_at it.program now.position ≡ op = rw is_here refl in
+          let word =
+            loaded it.program op first second it.placement now
+              (load_bytes core.mem op.width load.at) in
+          let ran =
+            gives_it place now memory core load.at is_here shown sees load.sends_nothing
+              (rw (← here) load.has_address, rw (← here) load.may, rw (← here) load.fits) in
+          (ran.new, ran.ran,
+            is_that_step it (later is_here shows sees word) memory (load.acts ∙ rw here refl)
+              ran.holds);
+    }
+
+    pub loads :
+        PutsAway home result rest
+        → (op.kind ≡ Kind.Load) × ¬ (op.width ≡ 16)
+        → result ≡ target
+        → Loads it.program op first second target before
+        → Does it position false settled (before ++ rest) settled
+    loads puts_away (kind, other) is_target_too does_read =
+        let sides = rw kind at (it.is_shaped.sides_are_right position) in
+        by_loading (λ _ _ shows. shows) kind
+          λ place now memory core at is_here shows sees quiet may.
+            let has = has_operands place now memory core is_here shows sees in
+            is_put_away is_here shows sees _ result first second before rest
+              (grind_qf only kind, quiet)
+              (λ float. rw float (low_is_narrow op.width _ (grind_qf only (sides, other, float))))
+              (rw is_target_too (
+                does_read at it.placement now place core sees.symbols_are_low shows.fits
+                  (has.0, has.1, may)))
+              (fits_slot result (rw is_target_too refl)) puts_away
+
+    pub loads_whole :
+        AssignsWhole home.0 home.1 (Place.Register result) 0xffffffff rest
+        → (op.kind ≡ Kind.Load) × (op.width ≡ 16)
+        → result ≡ target
+        → LoadsWhole it.program op first second target before
+        → Does it position false settled (before ++ rest) settled
+    loads_whole assigns (kind, whole) is_target_too does_read =
+        let float = vector_is_float (rw (kind, whole) refl) in
+        let allowed = rw float at is_target in
+        by_loading (λ _ _ shows. shows) kind
+          λ place now memory core at is_here shows sees quiet (found, may, _).
+            let has = has_operands place now memory core is_here shows sees in
+            let word = low_part 16 (plain (load_bytes core.mem 16 at)) unknown in
+            let same : loaded it.program op first second it.placement now
+                  (load_bytes core.mem op.width at)
+                ≡ word =
+              rw (float, whole) refl in
+            subst (Gives (before ++ rest) straight settled place now memory core) (sym same) (
+              is_put_whole is_here shows sees word result first second before rest
+                (grind_qf only kind, quiet) (float, grind_qf only (allowed, is_target_too, float))
+                (rw is_target_too (
+                  does_read at it.placement now place core sees.symbols_are_low shows.fits
+                    (has.0, has.1, (found, rw whole at may))))
+                assigns)
+
+    -- ## Through `rax`
+
+    mod _ (is_held : Bool) (is_target_too : result ≡ target) (left : ℕ)
+        (is_left : left ≡ cond (eqb target 0) 0 op.a) where
+      is_put_through : (place : Symbols) (now : State) (memory : Mem) (core : Core) (word : Word)
+          → now.position ≡ position
+          → Shows it (holding_if is_held op.a) core now
+          → Sees it place core memory
+          → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
+          → (eqb op.class 16 ≡ true → IsNarrow word)
+          → PutsAway home result rest
+          → (IsPointer it.program op is_held first it.placement now core
+              → Reaches place before core
+                  (YieldsBeside it.program op is_held first target word core))
+          → Gives (before ++ rest) straight (holding left 0xffffffff) place now memory core word
+      is_put_through place now memory core word is_here shown sees plainly narrow puts_away runs =
+          let shows = without_factors it _ _ shown in
+          let has = (has_operands place now memory core is_here shows sees).0 in
+          let pointer = has_pointer it op is_held first shown has in
+          let ran = runs pointer in
+          let room = fits_slot result (rw is_target_too refl) in
+          by_test (eqb target 0)
+            (λ spent.
+              rw (is_left, spent)
+                (is_put_away is_here shows sees word result first first before rest plainly narrow
+                  (reaches_less ran λ _ (yields, _). rw is_target_too yields) room puts_away))
+            λ spared.
+              rw (is_left, spared)
+                (reaches_less
+                  (is_put_beside is_here shows sees word _ result first first before rest plainly
+                    narrow
+                    (reaches_less ran
+                      λ _ (yields, keeps). (rw is_target_too yields, keeps (grind_qf only spared)))
+                    room puts_away)
+                  λ new ((next, keeps), still).
+                    let (earlier, _, _) = it.is_shaped.operands_come_first position inside in
+                    let other : eqb op.a now.position ≡ false =
+                      grind_qf only (earlier.0, is_here) in
+                    (holds_pointer it op.a next
+                        λ own found. rw still (pointer.1 own (rw other at found)),
+                      keeps))
+
+      pub loads_through :
+          PutsAway home result rest
+          → (op.kind ≡ Kind.Load) × ¬ (op.width ≡ 16)
+          → LoadsThrough it.program op is_held first target before
+          → Does it position false
+              (holding_if is_held op.a)
+              (before ++ rest)
+              (holding left 0xffffffff)
+      loads_through puts_away (kind, other) does_read =
+          let sides = rw kind at (it.is_shaped.sides_are_right position) in
+          by_loading (λ _ _. without_factors it _ _) kind
+            λ place now memory core at is_here shown sees quiet may.
+              is_put_through place now memory core _ is_here shown sees (grind_qf only kind, quiet)
+                (λ float. rw float (low_is_narrow op.width _ (grind_qf only (sides, other, float))))
+                puts_away
+                λ pointer.
+                  does_read at it.placement now place core sees.symbols_are_low shown.fits
+                    (pointer, may)
+
+      pub points_through :
+          PutsAway home result rest
+          → op.kind ≡ Kind.Address
+          → PointsThrough it.program op is_held first target before
+          → Does it position false
+              (holding_if is_held op.a)
+              (before ++ rest)
+              (holding left 0xffffffff)
+      points_through puts_away kind does_point =
+          by_computing (before ++ rest) straight (λ _ _. without_factors it _ _) (rw kind refl)
+            λ place now memory core word is_here shown sees quiet found fits.
+              is_put_through place now memory core word is_here shown sees
+                (grind_qf only kind, quiet)
+                (calculated_is_narrow it.program it.placement now _ op word (rw kind refl) found
+                  fits)
+                puts_away
+                λ pointer.
+                  does_point memory.space.symbol word it.placement now place core
+                    sees.symbols_are_low shown.fits (pointer, (found, fits))

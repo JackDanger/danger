@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A statement faults if an operand has no value, unless it aborts first.
+
+from Rattle.specializer_rules.specs.Decoding use
+    are_read, is_known, is_late, place_reads, rvalue_reads, uses_tables
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, evaluate, part_too_deep, read, read_callee, read_generic, read_known,
+    with_place
+from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Operand, Place, Rvalue, address_of, align_from, assign, construct,
+    deref, element_of, field_of, from_table, function, function_pointer, further, indirect_c,
+    intrinsic, is_same, known, load, method, size_from, table_part, unaligned, variant_at
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value
+from RattleSpecializer.Leaves use argument_parts, arguments_parts, callee_parts
+use RattleSpecializer.Meaning
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub none_after : {A B : Type 0} (found : Option A) (next : A → Option B)
+    → ((a : A) → next a ≡ none)
+    → bind found next ≡ none
+none_after none _ _ = refl
+none_after (some a) _ p = p a
+
+pub none_when : {A B : Type 0} (found : Option A) (next : A → Option B)
+    → ((a : A) → found ≡ some a → next a ≡ none)
+    → bind found next ≡ none
+none_when none _ _ = refl
+none_when (some a) _ p = p a refl
+
+mod _ (context : Context) (m : Locals) where
+  pub list_unread : (operands : List Operand)
+      → are_read context m operands ≡ false
+      → traverse (read context m) operands ≡ none
+  list_unread [] never = absurd (false≢true (sym never))
+  list_unread (_ ∷ rest) p = grind_qf only (p, list_unread rest)
+
+  none_after_read : {A B : Type 0} (a : Operand) (view : Value → Option A) (next : A → Option B)
+      → (is_some (read context m a) ≡ true → (it : A) → next it ≡ none)
+      → bind (bind (read context m a) view) next ≡ none
+  none_after_read {A} a view next = by_value (read context m a)
+    where
+      by_value : (found : Option Value)
+          → (is_some found ≡ true → (it : A) → next it ≡ none)
+          → bind (bind found view) next ≡ none
+      by_value none _ = refl
+      by_value (some x) p = none_after (view x) next (p refl)
+
+  pub place_unread : (place : Place) (next : Pointer → Concrete → Option Action)
+      → are_read context m (place_reads place) ≡ false
+      → with_place context m place next ≡ none
+  place_unread (deref _ _) _ p = grind_qf only p
+  place_unread (field_of place _ _) _ p = place_unread place _ p
+  place_unread (unaligned place) next p = place_unread place next p
+  place_unread (element_of place a) _ p =
+      none_after_read a _ _ λ q _. place_unread place _ (grind_qf only (p, q))
+  place_unread (further place a) _ p =
+      none_after_read a _ _ λ q _. place_unread place _ (grind_qf only (p, q))
+
+  pub argument_unread : (it : GenericArg)
+      → are_read context m (argument_parts it).operands ≡ false
+      → (read_generic context m it ≡ none) × (part_too_deep context m it ≡ false)
+  argument_unread (known _) never = absurd (false≢true (sym never))
+  argument_unread _ p = grind_qf only p
+
+  pub arguments_unread : (arguments : List GenericArg)
+      → are_read context m (arguments_parts arguments).operands ≡ false
+      → traverse (read_known context m) arguments ≡ none
+  arguments_unread [] never = absurd (false≢true (sym never))
+  arguments_unread (known _ ∷ rest) p = grind_qf only (arguments_unread rest p)
+  arguments_unread (_ ∷ _) _ = refl
+
+  none_read : (arguments : List GenericArg)
+      → all is_known arguments ≡ true
+      → (arguments_parts arguments).operands ≡ []
+  none_read [] _ = refl
+  none_read (known _ ∷ rest) p = none_read rest p
+  none_read (_ ∷ _) never = absurd (false≢true never)
+
+  pub callee_unread : (name : FunctionRef)
+      → uses_tables name ≡ false
+      → are_read context m (callee_parts name).operands ≡ false
+      → (read_callee context m name ≡ none) × (callee_too_deep context m name ≡ false)
+  callee_unread (function _ arguments) _ p = (rw (arguments_unread arguments p) refl, refl)
+  callee_unread (method (known _) _ _ arguments) early p = absurd (false≢true
+        (sym p ∙ ap (are_read context m) (none_read arguments (grind_qf only early))))
+  callee_unread (method _ _ _ _) never _ = absurd (false≢true (sym never))
+  callee_unread _ _ p = grind_qf only p
+
+  pub rvalue_unread : (e : Rvalue)
+      → is_late (assign 0 e) ≡ false
+      → are_read context m (rvalue_reads e) ≡ false
+      → evaluate context m e ≡ none
+  rvalue_unread (construct _ _ fields) _ p = grind_qf only (list_unread fields p)
+  rvalue_unread (load place) _ p = place_unread place _ p
+  rvalue_unread (address_of place) _ p = place_unread place _ p
+  rvalue_unread (variant_at place) _ p = place_unread place _ p
+  rvalue_unread (size_from a) _ p = let it = argument_unread a p in rw (it.1, it.0) refl
+  rvalue_unread (align_from a) _ p = let it = argument_unread a p in rw (it.1, it.0) refl
+  rvalue_unread (function_pointer (indirect_c _)) _ _ = refl
+  rvalue_unread (function_pointer name) early p =
+      let it = callee_unread name early p in grind_qf only (it.1, it.0)
+  rvalue_unread (is_same (table_part _ _) _) never _ = absurd (false≢true (sym never))
+  rvalue_unread (is_same (known _) b) _ p =
+      let it = argument_unread b p in grind_qf only (it.1, it.0)
+  rvalue_unread (is_same (from_table a) b) _ p = by_first (read context m a) refl
+    where
+      by_first : (found : Option Value)
+          → read context m a ≡ found
+          → evaluate context m (is_same (from_table a) b) ≡ none
+      by_first none q = rw q refl
+      by_first (some _) q =
+          let it = argument_unread b (grind_qf only (p, q)) in grind_qf only (it.1, it.0)
+  rvalue_unread (intrinsic _ operands) _ p = rw (list_unread operands p) (grind_qf only)
+  rvalue_unread _ _ p = grind_qf only p

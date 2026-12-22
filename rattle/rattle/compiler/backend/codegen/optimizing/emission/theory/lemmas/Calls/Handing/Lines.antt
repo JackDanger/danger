@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running a call's own lines, for a call and a tail call alike.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler_theory.specs.Lemmas.Words use load-eq
+from Rattle.o3_bytes.specs.Behaves use arrived, calling, jumping
+from Rattle.o3_bytes.specs.Lines use call_to, jump_to, symbol
+from Rattle.o3_emission.specs.Internal.Setup use Setup, ShownAt, frame, scene, target_register
+from Rattle.o3_emission.specs.Lemmas.Calls.Handing.Words use
+    IsHanded, arrives_handed, has_word_for, pushed, spares_rax
+from Rattle.o3_emission.specs.Lemmas.Positions use AreAt, BehavesAt
+from Rattle.o3_emission.specs.Lemmas.Runs use granted, runs_then
+from Rattle.o3_emission.specs.Lemmas.Stepping use GetsTo, may_write, runs_effect, runs_load_at
+from Rattle.o3_emission.specs.Rewritten use register, through, transfer, where_of
+from Rattle.o3_interface.specs.Boundary use IsReadyFor, destination, pointer
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Names use
+    Action, Callee, Place, atomic, barrier, is_jump, thread_offset, to_descriptor, to_pointer,
+    to_symbol, word_for
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Places use gpr
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64.specs.Exec use exec, push
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64.types use Inst
+from Rattle.x64_layout_theory.specs.Laid use Each, Spares
+from Rattle.x64_refinement.specs.Instructions use R10
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use neg_ℤ, pos
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_same
+from RattleLemmas.Words use displace
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub departed : (is_tail : Bool) (back : ℕ) → Core → Core
+departed true _ core = core
+departed false back core = pushed back core
+
+mod _ (it : Setup) (readable writable : ℕ → Bool) where
+  abbrev pub CanPush : (from : ℕ) → Type 0
+  CanPush from = 8 ≤ from × ((k : ℕ) → k < 8 → writable (from - 8 + k) ≡ true)
+
+  pushes : (back : ℕ) (core : Core)
+      → IsWellFormed core
+      → CanPush (core.gpr rsp)
+      → push (granted it readable writable core) back
+        ≡ some (granted it readable writable (pushed back core))
+  pushes back core fits (deep, may) =
+      let down : (core.gpr rsp + (2 ^ 64 - 8)) % 2 ^ 64 ≡ core.gpr rsp - 8 = omega (fits.0 rsp) in
+      rw (down, may_write it readable writable core 8 _ may) refl
+
+  mod _ (line count : ℕ) (core : Core) (cpu : Cpu Registers) (fits : IsWellFormed core)
+      (shown : ShownAt it (it.address line) core cpu) where
+    pub goes_to_symbol : (is_tail : Bool) (name : Symbol)
+        → let target = it.linked.address name in
+          (is_tail ≡ false
+            → (by_stub : Bool)
+            → IsWellFormed (arrived by_stub target core)
+              × CanPush ((arrived by_stub target core).gpr rsp))
+          → BehavesAt it line (cond is_tail (jump_to (symbol name)) (call_to (symbol name)))
+          → (by_stub : Bool) × GetsTo it readable writable target
+              (departed is_tail (it.address (suc line)) (arrived by_stub target core))
+              count cpu
+    goes_to_symbol true name _ (by_stub, from) = (by_stub,
+        runs_effect it readable writable _ _ count core cpu fits shown
+          (jumping by_stub (it.linked.address name)) _ from refl)
+    goes_to_symbol false name may (by_stub, from) =
+        let target = it.linked.address name in
+        let (still_fits, can_push) = may refl by_stub in
+        (by_stub,
+          runs_effect it readable writable _ _ count core cpu fits shown
+            (calling by_stub target (it.address (suc line))) _ from
+            (rw (pushes (it.address (suc line)) (arrived by_stub target core) still_fits can_push)
+              refl))
+
+    goes_through : (is_tail : Bool) (number : ℕ)
+        → (is_tail ≡ false → CanPush (core.gpr rsp))
+        → core.gpr number < 2 ^ 47
+        → BehavesAt it line (through is_tail number)
+        → GetsTo it readable writable
+            (core.gpr number)
+            (departed is_tail (it.address (suc line)) core)
+            count cpu
+    unfolding exec
+    goes_through true number _ low from =
+        let is_low : ltb (core.gpr number) (2 ^ 47) ≡ true = grind_qf only low in
+        runs_effect it readable writable _ _ count core cpu fits shown
+          (exec (Inst.JmpTo (register number)) (it.address (suc line))) core from.0 (rw is_low refl)
+    goes_through false number may low from =
+        let is_low : ltb (core.gpr number) (2 ^ 47) ≡ true = grind_qf only low in
+        runs_effect it readable writable _ _ count core cpu fits shown
+          (exec (Inst.CallTo (register number)) (it.address (suc line))) _ from.0
+          (rw (pushes (it.address (suc line)) core fits (may refl), is_low) refl)
+
+  mod _ (start : Core) (words : List ℕ) where
+    abbrev pub IsHandedAt : List Place → (line : ℕ) → Cpu Registers → Type 0
+    IsHandedAt places line cpu =
+        (core : Core) × IsHanded start (map where_of places) words core
+        × ShownAt it (it.address line) core cpu
+
+    mod _ (callee : Callee) (bytes : Bytes) (is_tail : Bool)
+        (may_push : is_tail ≡ false → CanPush (start.gpr rsp))
+        (has_bytes : (address : ℕ)
+          → is_spill (frame it) address ≡ false
+          → start.mem address ≡ bytes address) where
+      -- At the callee, whose return address is where the line `back` begins.
+      abbrev pub HasLeft : Action → (back count : ℕ) → Cpu Registers → Type 0
+      HasLeft action back count cpu =
+          0 < count
+          × (core : Core) × IsHanded start (map where_of callee.parameters) words core
+          × ShownAt it (destination (frame it) callee words action bytes)
+              (departed is_tail (it.address back) core) cpu
+
+      has_left : (action : Action) (line count target : ℕ) (core : Core) (cpu : Cpu Registers)
+          → target ≡ destination (frame it) callee words action bytes
+          → IsHanded start (map where_of callee.parameters) words core
+          → GetsTo it readable writable target
+              (departed is_tail (it.address (suc line)) core)
+              count cpu
+          → Runs (scene it) readable writable (HasLeft action (suc line)) count cpu
+      has_left _ line _ _ core _ aims handed run = runs_then run λ _ later _ (moved, there).
+          Runs.arrives (omega, core, handed,
+            subst
+              (λ address. ShownAt it address (departed is_tail (it.address (suc line)) core) later)
+              aims there)
+
+      points_at : (core : Core)
+          → IsHanded start (map where_of callee.parameters) words core
+          → word_for R10 callee.parameters words ≡ some (pointer (frame it) callee words)
+          → core.gpr target_register ≡ pointer (frame it) callee words
+      points_at core handed found =
+          has_word_for core R10 callee.parameters (pointer (frame it) callee words)
+            (ap (word_for R10 callee.parameters) handed.has_words ∙ found)
+
+      pub transfers : (pauses : Bool) (action : Action) (line back count : ℕ) (cpu : Cpu Registers)
+          → is_jump action ≡ true
+          → IsReadyFor (frame it) callee words action readable bytes
+          → Each (Spares rax) (map where_of callee.parameters)
+          → back ≡ line + length (transfer is_tail pauses action)
+          → AreAt it line (transfer is_tail pauses action)
+          → IsHandedAt callee.parameters line cpu
+          → Runs (scene it) readable writable (HasLeft action back) count cpu
+      transfers _ (to_symbol name) line back count cpu _ _ spared ends (from, _)
+            (core, handed, shown) =
+          let is_next : back ≡ suc line = omega in
+          let there = λ (by_stub : Bool).
+            arrives_handed by_stub (it.linked.address name)
+              (omega only (it.behaves.places_are_low (symbol name))) spared handed in
+          let (by_stub, run) =
+            goes_to_symbol line count core cpu handed.fits shown is_tail name
+              (λ calls way. ((there way).fits, rw (there way).has_rsp (may_push calls))) from in
+          rw is_next (has_left (to_symbol name) line count _ _ cpu refl (there by_stub) run)
+      transfers _ to_pointer line back count cpu _ (found, low) _ ends (from, _)
+            (core, handed, shown) =
+          let is_next : back ≡ suc line = omega in
+          let aims = points_at core handed found in
+          rw is_next (
+            has_left to_pointer line count _ core cpu aims handed (
+              goes_through line count core cpu handed.fits shown is_tail target_register
+                (rw handed.has_rsp may_push) (omega only (aims, low)) from))
+      transfers _ to_descriptor line back count cpu _ (found, apart, (deep, near), may_read, low)
+            spared ends (first, (from, _)) (core, handed, shown) =
+          let is_next : back ≡ suc (suc line) = omega in
+          let below = pointer (frame it) callee words - 8 in
+          let here : displace (core.gpr target_register) (neg_ℤ (pos 8)) ≡ below =
+            rw (points_at core handed found) (omega only (deep, near)) in
+          let target = load_bytes core.mem 8 below in
+          let loaded = spares_rax target (load_bytes-lt core.mem handed.fits.2 8 _) spared handed in
+          let aims : update core.gpr rax target rax ≡ load 8 below bytes =
+            update_same core.gpr rax target
+            ∙ load-eq core.mem handed.fits.2 8 _
+            ∙ load_cong 8 _ _ bytes core.mem
+                λ k small. rw handed.has_bytes (ap (◌% 256) (has_bytes _ (apart _ omega omega))) in
+          rw is_next (
+            runs_then
+              (runs_load_at it readable writable _ _ count core cpu handed.fits shown rax
+                target_register _ below first.0 here λ k small. may_read _ omega omega)
+              λ more later _ (_, there).
+                has_left to_descriptor (suc line) more _ _ later aims loaded (
+                  goes_through (suc line) more _ later loaded.fits there is_tail rax
+                    (rw loaded.has_rsp may_push) (omega only (aims, low)) from))
+      transfers _ (atomic _ _) _ _ _ _ never _ _ _ _ _ = cc
+      transfers _ thread_offset _ _ _ _ never _ _ _ _ _ = cc
+      transfers _ barrier _ _ _ _ never _ _ _ _ _ = cc

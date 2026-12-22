@@ -1,0 +1,203 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of a queue lock that sleeps, after Dice and Kogan's Hemlock. A node is two `u32`s on its
+-- thread's stack, so the lock allocates nothing and has no counter to overflow.
+mod Code {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Memory.Cells.CellInterface {𝓁} use cell_replace_id
+from RattleContractsTests.Queue.Mir.Ids use
+    box_into_inner_id, box_new_id, box_type, drop_for_u8_id, fn_once_trait, guard_type
+from RattleContractsTests.Threads.Levels.Contracts {𝓁} use leveled_lock_id, leveled_unlock_id
+from RattleContractsTests.Together.JoinCode use sleeping_join_id
+from RattleLanguage.Syntax use
+    Body, Function, Impl, Statement, Term, TypeDefinition, acquire_release, add, addr, address_of,
+    arm, atomic_load, atomic_store, binary, bool, call, compare_exchange, constant, copy, eq,
+    field_of, function, function_pointer, generic, impl_term, int, intrinsic, known, load, loop,
+    named, named_term, non_null, otherwise, raw_pointer, return, skip, spawn, static_pointer, store,
+    strict, swap, switch, thread_local_pointer, type_term, u32, u64, u8, unit, usize, wait, wake,
+    with_addr, with_storage, wrapping, ◌⨾◌
+from RattleLanguageTests.Layouts use struct
+from RattleMachineTests.Build use at, fn, generic_fn, over, word, ◌≔◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub await_id : ℕ
+await_id = 1950
+
+abbrev pub signal_id : ℕ
+signal_id = 1951
+
+abbrev pub enqueue_id : ℕ
+enqueue_id = 1952
+
+abbrev pub dequeue_id : ℕ
+dequeue_id = 1953
+
+abbrev pub done : Body
+done = return (constant unit 0) ⨾ skip
+
+--     fn await(flag: *const AtomicU32) { while flag.load() == 0 { wait(flag, 0) } }
+abbrev pub await : Function
+await = fn [ raw_pointer ] unit [ int u32, unit ] λ flag found nothing.
+    loop (
+      found ≔ intrinsic (atomic_load acquire_release (int u32)) [ copy flag ]
+      ⨾ switch (copy found) (
+          arm [ 0 ] (nothing ≔ intrinsic wait [ copy flag, constant (int u32) 0 ] ⨾ skip)
+            (otherwise done))
+      ⨾ skip)
+    ⨾ skip
+
+--     fn signal(flag: *const AtomicU32) { flag.store(1); wake_all(flag) }
+abbrev pub signal : Function
+signal = fn [ raw_pointer ] unit [ unit ] λ flag nothing.
+    nothing ≔ intrinsic (atomic_store acquire_release (int u32)) [ copy flag, constant (int u32) 1 ]
+    ⨾ nothing ≔ intrinsic wake [ copy flag ]
+    ⨾ done
+
+--     fn enqueue(tail: *const AtomicPtr<u32>, node: *mut u32) {
+--         *node = 0;
+--         let ahead = tail.swap(node);
+--         if !ahead.is_null() { await(ahead); signal(ahead.add(1)) }
+--     }
+abbrev pub enqueue : Function
+enqueue =
+    fn [ raw_pointer, raw_pointer ] unit [ raw_pointer, usize, raw_pointer, unit ]
+      λ tail node ahead address taken nothing.
+        store (at node (int u32)) (constant (int u32) 0)
+        ⨾ ahead ≔ intrinsic (swap acquire_release raw_pointer) [ copy tail, copy node ]
+        ⨾ address ≔ intrinsic addr [ copy ahead ]
+        ⨾ switch (copy address) (arm [ 0 ] done (otherwise skip))
+        ⨾ call nothing (function await_id []) [ copy ahead ]
+        ⨾ address ≔ binary (add strict) usize (copy address) (word 4)
+        ⨾ taken ≔ intrinsic with_addr [ copy ahead, copy address ]
+        ⨾ call nothing (function signal_id []) [ copy taken ]
+        ⨾ done
+
+--     fn dequeue(tail: *const AtomicPtr<u32>, node: *mut u32) {
+--         if tail.compare_exchange(node, null()) == node { return }
+--         *node.add(1) = 0;
+--         signal(node);
+--         await(node.add(1))    // The next thread is done with the node.
+--     }
+abbrev pub dequeue : Function
+dequeue =
+    fn [ raw_pointer, raw_pointer ] unit [ raw_pointer, usize, usize, bool, raw_pointer, unit ]
+      λ tail node last theirs address is_last taken nothing.
+        last ≔ intrinsic (compare_exchange acquire_release raw_pointer)
+            [ copy tail, copy node, constant raw_pointer 0 ]
+        ⨾ theirs ≔ intrinsic addr [ copy last ]
+        ⨾ address ≔ intrinsic addr [ copy node ]
+        ⨾ is_last ≔ binary eq usize (copy theirs) (copy address)
+        ⨾ Statement.cond (copy is_last) done skip
+        ⨾ address ≔ binary (add strict) usize (copy address) (word 4)
+        ⨾ taken ≔ intrinsic with_addr [ copy node, copy address ]
+        ⨾ store (at taken (int u32)) (constant (int u32) 0)
+        ⨾ call nothing (function signal_id []) [ copy node ]
+        ⨾ call nothing (function await_id []) [ copy taken ]
+        ⨾ done
+
+-- ---- The program
+--
+--     static OUTER: Mutex<(), 1> = Mutex::new(());
+--     thread_local! { static FREED: Count = Count(Cell::new(0)); }
+
+abbrev pub hog_id : ℕ
+hog_id = 1304
+
+abbrev pub work_id : ℕ
+work_id = 1306
+
+abbrev pub free_and_count_id : ℕ
+free_and_count_id = 1305
+
+abbrev pub count_type : ℕ
+count_type = 1301
+
+abbrev pub count_definition : TypeDefinition
+count_definition = record (struct [ generic 1 ]) {
+  generics = over 0 [ type_term (int u8), named_term 910 [ 0 ] ];
+}
+
+-- 0 = u8, 1 = u8: Drop, 2 = Box<u8>
+abbrev box_terms : List Term
+box_terms = [ type_term (int u8), impl_term drop_for_u8_id [], named_term box_type [ 0 ] ]
+
+--     fn hog(_: *mut ()) { loop { Box::new(0u8).into_inner(); } }
+abbrev pub hog : Function
+hog = generic_fn (over 0 box_terms) [ raw_pointer ] unit [ generic 2, int u8 ] λ _ boxed content.
+    loop (
+      call boxed (function box_new_id [ known 0, known 1 ]) [ constant (int u8) 0 ]
+      ⨾ call content (function box_into_inner_id [ known 0, known 1 ]) [ copy boxed ]
+      ⨾ skip)
+    ⨾ skip
+
+--     let free_and_count = |boxed| move || {
+--         boxed.into_inner();
+--         FREED.with(|count| count.0.replace(count.0.replace(0).wrapping_add(1)));
+--     };
+abbrev pub free_and_count : Function
+free_and_count =
+    generic_fn (over 0 box_terms) [ non_null ] unit [ generic 2, non_null, non_null, int u8 ]
+      λ closure boxed local cell count.
+        boxed ≔ load (at closure (generic 2))
+        ⨾ call count (function box_into_inner_id [ known 0, known 1 ]) [ copy boxed ]
+        ⨾ local ≔ thread_local_pointer 0
+        ⨾ cell ≔ address_of (field_of (at local (named count_type)) 0 0)
+        ⨾ call count (function cell_replace_id [ known 0 ]) [ copy cell, constant (int u8) 0 ]
+        ⨾ count ≔ binary (add wrapping) (int u8) (copy count) (constant (int u8) 1)
+        ⨾ call count (function cell_replace_id [ known 0 ]) [ copy cell, copy count ]
+        ⨾ done
+
+abbrev pub closure_impl : Impl
+closure_impl = record {
+  trait = fn_once_trait;
+  generics = over 0 box_terms;
+  parts = [ 2 ];
+  constants = [];
+  methods = [ (free_and_count_id, []) ];
+}
+
+--     fn work() -> u8 {
+--         let guard = OUTER.lock();
+--         let (a, b) = (Box::new(7u8), Box::new(7u8));
+--         guard.unlock();
+--         join(free_and_count(a), free_and_count(b));
+--         0
+--     }
+--
+-- 3 = (), 4 = Guard<()>, 5 = the closure's FnOnce. The lock never uses its glue.
+abbrev pub work : Function
+work =
+    generic_fn
+      (over 0 (
+        box_terms
+        ++ [ type_term unit, named_term guard_type [ 3 ], impl_term free_and_count_id [] ]))
+      [] (int u8) [ non_null, non_null, generic 4, generic 2, generic 2, unit, non_null, non_null ]
+      λ guard outer locked a b nothing theirs mine.
+        with_storage guard (generic 4) (
+          outer ≔ static_pointer 1
+          ⨾ call locked (function leveled_lock_id [ known 3, known 1 ]) [ copy outer ]
+          ⨾ store (at guard (generic 4)) (copy locked)
+          ⨾ call a (function box_new_id [ known 0, known 1 ]) [ constant (int u8) 7 ]
+          ⨾ call b (function box_new_id [ known 0, known 1 ]) [ constant (int u8) 7 ]
+          ⨾ call nothing (function leveled_unlock_id [ known 3, known 1 ]) [ copy guard ]
+          ⨾ skip)
+        ⨾ with_storage theirs (generic 2) (
+            with_storage mine (generic 2) (
+              store (at theirs (generic 2)) (copy a)
+              ⨾ store (at mine (generic 2)) (copy b)
+              ⨾ call nothing (function sleeping_join_id [ known 2, known 5, known 2, known 5 ])
+                  [ copy theirs, copy mine ]
+              ⨾ skip)
+            ⨾ skip)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip
+
+--     fn main() -> u8 { spawn(hog, null()); work() }
+abbrev pub main : Function
+main = fn [] (int u8) [ non_null, bool, int u8 ] λ entry has_started status.
+    entry ≔ function_pointer (function hog_id [])
+    ⨾ has_started ≔ intrinsic spawn [ copy entry, constant raw_pointer 0, constant (int u64) 0 ]
+    ⨾ call status (function work_id []) []
+    ⨾ return (copy status)
+    ⨾ skip

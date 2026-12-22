@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the atomics' methods have in common: an ordering, and `Atomic<u8>`'s code at another type.
+mod Code {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+use Rattle.core.crate.src
+from Rattle.core.crate.proofs.Concurrency.Atomic.Operations {𝓁} use ordering_for
+from Rattle.core.specs.Threads.Atomic use Method, is_relaxed, is_seq_cst
+use Rattle.core.types {𝓁} as types
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleContracts.AtomicSteps {𝓁} use u32_fits
+from RattleIntegers.Integer use pos, positive_part, ℤ
+from RattleLanguage.Operators use exact
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, IntTy, Intrinsic, Mode, Operand, Ordering, Ty, arm, assign,
+    intrinsic, otherwise, seq, skip, switch, u32, u8
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value, aggregate, fits, int, no_values, width
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Setting {𝓁} use Setting, the_base, the_declarations
+from RattleOwnership.Values use FieldValues, Splits, HasType, HasVariants, int_type, integer_of, or_else
+from RattleSep.Places.Typing use is_aggregate
+from RattleSep.Statements.Control {𝓁} use Activation, Stack, before_body
+from RattleSep.Statements.Operands {𝓁} use same_bits
+from RattleSep.Statements.Scalars use in_range_if
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Switches {𝓁} use IsAKey, IsNoKey, taking_each_arm
+from RattleSep.Statements.Symbolic use Assigned, Typed, operand_in
+from RattleSep.Typing use field_values
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Logic
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Orderings
+
+abbrev pub ordering_type : Concrete
+ordering_type = concrete_of (types.sync-atomic-Ordering-name)
+
+pub order_fits : (k : ℕ) → k < 5 → exact u32 (pos k) ≡ some (int u32 (pos k))
+order_fits k small = in_range_if (u32_fits k omega)
+
+pub is_last_order : (k : ℕ) → pos k ≡ pos 4 → is_seq_cst k ≡ true
+is_last_order k e = ap (λ n. eqb (positive_part n) 4) e
+
+pub is_first_order : (k : ℕ) → pos k ≡ pos 0 → is_relaxed k ≡ true
+is_first_order k e = ap (λ n. eqb (positive_part n) 0) e
+
+pub not_first : (k : ℕ) → is_relaxed k ≡ false → ¬ (pos k ≡ pos 0)
+not_first k strong e = false≢true (sym strong ∙ is_first_order k e)
+
+pub is_earlier_order : (k : ℕ) → ¬ (pos k ≡ pos 4) → is_seq_cst k ≡ false
+is_earlier_order k differs = let other : ¬ (k ≡ 4) = λ e. differs (ap pos e) in grind
+
+abbrev pub fieldless : (count : ℕ) → List (List Concrete)
+fieldless zero = []
+fieldless (suc count) = [] ∷ fieldless count
+
+fieldless_at : (count k : ℕ) (fields : List Concrete)
+    → get_elem? (fieldless count) k ≡ some fields
+    → k < count × (fields ≡ [])
+fieldless_at zero _ _ e = absurd cc
+fieldless_at (suc _) zero _ e = (omega, ap (or_else []) (sym e))
+fieldless_at (suc count) (suc k) fields e =
+    let (small, is) = fieldless_at count k fields e in (omega, is)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  pub as_order : {v : Value} {hides : Bool}
+      → HasVariants ordering_type hides (fieldless 5)
+      → Splits ordering_type → HasType ordering_type v
+      → (k : ℕ) × k < 5 × (v ≡ aggregate ordering_type k no_values)
+  as_order {v} variants split typed =
+      let it = is_aggregate variants split.1 typed in
+      let (small, no_fields) = fieldless_at 5 it.variant it.types it.found in
+      (it.variant, small,
+        sym
+          (subst
+            (λ fields.
+              (values : FieldValues fields) × (aggregate ordering_type it.variant
+                  (field_values fields values)
+                ≡ v))
+            no_fields (it.values, it.is)).1)
+
+-- ---- The code
+
+abbrev pub sum : Ordering → Ty → Intrinsic
+sum = Intrinsic.fetch (BinaryOp.add Mode.wrapping)
+
+-- A method's last parameter is its ordering, which is its only type with a term.
+abbrev pub last_type : List Ty → Ty
+last_type [] = Ty.unit
+last_type [ it ] = it
+last_type (_ ∷ rest) = last_type rest
+
+abbrev pub for_u8 : (new : Ty) (own : Function) → Ty → Ty
+for_u8 new _ (Ty.int IntTy.u8) = new
+for_u8 _ own (Ty.generic _) = last_type own.parameters
+for_u8 _ _ other = other
+
+abbrev pub doing : Intrinsic → Body → Body
+doing op (seq (assign x (intrinsic _ operands)) rest) = seq (assign x (intrinsic op operands)) rest
+doing _ other = other
+
+-- The arm for `Relaxed` calls its own type's `relaxed_` method, so each function keeps its own.
+abbrev pub relaxed_arm : Body → Body
+relaxed_arm (seq (switch _ (arm _ _ (arm _ relaxed _))) _) = relaxed
+relaxed_arm (seq _ rest) = relaxed_arm rest
+relaxed_arm skip = skip
+
+abbrev pub in_both_orders : (Ordering → Intrinsic) → (relaxed : Body) → Body → Body
+in_both_orders op relaxed (seq (switch order (arm keys strong (arm first _ (otherwise weak)))) rest) =
+    let arms =
+      arm keys (doing (op (ordering_for true)) strong)
+        (arm first relaxed (otherwise (doing (op (ordering_for false)) weak))) in
+    seq (switch order arms) rest
+in_both_orders op relaxed (seq other rest) = seq other (in_both_orders op relaxed rest)
+in_both_orders _ _ skip = skip
+
+-- A `relaxed_` method converts its pointer, then does its one operation.
+abbrev pub in_one_order : Intrinsic → Body → Body
+in_one_order op (seq first (seq (assign x (intrinsic _ operands)) rest)) =
+    seq first (seq (assign x (intrinsic op operands)) rest)
+in_one_order _ other = other
+
+abbrev pub retyped : Ty → (own : Function) → (Ordering → Ty → Intrinsic) → Function → Function
+retyped ty own op f = record f {
+  generics = own.generics;
+  parameters = map (for_u8 ty own) f.parameters;
+  result = for_u8 ty own f.result;
+  variables = map (for_u8 ty own) f.variables;
+  body = in_both_orders (λ order. op order ty) (relaxed_arm own.body) f.body;
+}
+
+abbrev pub relaxed_retyped : Ty → (own : Function) → (Ordering → Ty → Intrinsic) → Function → Function
+relaxed_retyped ty own op f = record f {
+  generics = own.generics;
+  parameters = map (for_u8 ty own) f.parameters;
+  result = for_u8 ty own f.result;
+  variables = map (for_u8 ty own) f.variables;
+  body = in_one_order (op (ordering_for false) ty) f.body;
+}
+
+abbrev pub code_for : Method → Ty → (own : Function) → Function
+code_for Method.load ty f =
+    retyped ty f Intrinsic.atomic_load src.sync-atomic-plain-impl-Atomic-u8-load
+code_for Method.store ty f =
+    retyped ty f Intrinsic.atomic_store src.sync-atomic-plain-impl-Atomic-u8-store
+code_for Method.swap ty f = retyped ty f Intrinsic.swap src.sync-atomic-plain-impl-Atomic-u8-swap
+code_for Method.fetch_add ty f = retyped ty f sum src.sync-atomic-plain-impl-Atomic-u8-swap
+code_for Method.exchange ty f =
+    retyped ty f Intrinsic.compare_exchange src.sync-atomic-plain-impl-Atomic-u8-exchange
+
+abbrev pub relaxed_code_for : Method → Ty → (own : Function) → Function
+relaxed_code_for Method.load ty f =
+    relaxed_retyped ty f Intrinsic.atomic_load src.sync-atomic-plain-impl-Atomic-u8-relaxed_load
+relaxed_code_for Method.store ty f =
+    relaxed_retyped ty f Intrinsic.atomic_store src.sync-atomic-plain-impl-Atomic-u8-relaxed_store
+relaxed_code_for Method.swap ty f =
+    relaxed_retyped ty f Intrinsic.swap src.sync-atomic-plain-impl-Atomic-u8-relaxed_swap
+relaxed_code_for Method.fetch_add ty f =
+    relaxed_retyped ty f sum src.sync-atomic-plain-impl-Atomic-u8-relaxed_swap
+relaxed_code_for Method.exchange ty f =
+    relaxed_retyped ty f Intrinsic.compare_exchange src.sync-atomic-plain-impl-Atomic-u8-relaxed_exchange
+
+-- ---- Switches that test two orderings before the rest
+
+-- The second arm's proof comes first, as it is the short one in each use.
+
+small_key : (t : IntTy) (key : ℕ) → key < 128 → (fits t (pos key) ≡ true) × key < 2 ^ width t
+small_key u8 key h = (grind_qf, omega)
+small_key _ key h = (grind_qf, omega)
+
+is_key : {t : IntTy} {n : ℤ} (key : ℕ) → (fits t (pos key) ≡ true) × key < 2 ^ width t
+    → IsAKey t n [ key ] → n ≡ pos key
+is_key {t} key small found = elim found [
+    | inl e ↦ e ∙ same_bits t key small.0
+    | inr never ↦ absurd never
+  ]
+
+no_key : {t : IntTy} {n : ℤ} (key : ℕ) → (fits t (pos key) ≡ true) × key < 2 ^ width t
+    → IsNoKey t n [ key ] → ¬ (n ≡ pos key)
+no_key {t} key small missed same = missed.0 small.1 (same ∙ sym (same_bits t key small.0))
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {X : Activation}
+    {Γ : Hypotheses} {A : Assigned} {s : Stack} where
+  pub comparing_twice : {source : Operand} {first second : ℕ} {body middle other : Body}
+      {t : IntTy} {v : Value}
+      → ◌≡◌ {A = Option Typed × Bool × Bool}
+          (operand_in A source, ltb first 128, ltb second 128)
+          (some (int_type t, v), true, true)
+      → (¬ (integer_of v ≡ pos first) → integer_of v ≡ pos second
+          → After X Γ A (before_body middle s))
+      → (integer_of v ≡ pos first → After X Γ A (before_body body s))
+      → (¬ (integer_of v ≡ pos first) × ¬ (integer_of v ≡ pos second)
+          → After X Γ A (before_body other s))
+      → At X Γ A (switch source (arm [ first ] body (arm [ second ] middle (otherwise other)))) s
+  comparing_twice {source} {first} {second} {t} {v} e if_second if_first if_neither =
+      let reads : operand_in A source ≡ some (int_type t, v) = λ i. (e i).0 in
+      let first_test : ltb first 128 ≡ true = λ i. (e i).1 in
+      let second_test : ltb second 128 ≡ true = λ i. (e i).2 in
+      let one = small_key t first (grind_qf only first_test) in
+      let two = small_key t second (grind_qf only second_test) in
+      taking_each_arm reads
+        (λ found. if_first (is_key first one found),
+          λ missed.
+            (λ found. if_second (no_key first one missed) (is_key second two found),
+              λ missed_too. if_neither (no_key first one missed, no_key second two missed_too)))

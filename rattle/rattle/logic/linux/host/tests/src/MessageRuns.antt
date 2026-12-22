@@ -1,0 +1,146 @@
+-- Programs that call `sendmsg` and `recvmsg`, and what the rules' premises keep them from.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use Event, SystemRequest
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use all_code, link
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Body, Constants, Function, Intrinsic, Local, Operand, Static, Ty, aggregate_constant, assign,
+    constant, copy, deref, element_of, intrinsic, isize, next_constant, no_constants, raw_pointer,
+    return, scalar_constant, skip, static_pointer, store, u32, u8, usize, with_storage, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxHostTests.ListRuns use first_request, word
+from RattleMachine.Machine use Outcome, faulted
+from RattleMachineTests.Build use fn, usual_limits
+from RattleMachineTests.Run use ending_from, first_memory
+from RattleMachineTests.Script use no_scripts
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+abbrev ending : List Static → Function → Option (Outcome × List Event)
+ending statics main =
+    let program : Program =
+      link x86_64 usual_limits linux_calls
+        [ record (all_code []) { functions = [ (0, main) ]; statics = statics } ] in
+    ending_from program (no_scripts program) (main_call 0) []
+      (first_memory program (no_scripts program))
+
+abbrev request_of : List Static → Function → Option SystemRequest
+request_of statics main = bind (ending statics main) λ it. first_request it.0 it.1
+
+abbrev outcome_of : List Static → Function → Option Outcome
+outcome_of statics main = bind (ending statics main) λ it. some it.0
+
+abbrev calling : (name : String) (answer header : Local) → Body
+calling name answer header =
+    assign answer (
+      intrinsic (Intrinsic.system_call name)
+        [ constant (Ty.int u32) 3, copy header, constant (Ty.int u32) 0 ])
+    ⨾ skip
+
+abbrev storing : (array : Local) (size index : ℕ) (words : List Operand) (rest : Body) → Body
+storing _ _ _ [] rest = rest
+storing array size index (first ∷ later) rest =
+    store (element_of (deref (copy array) (Ty.array raw_pointer size)) (constant usize index)) first
+    ⨾ storing array size (suc index) later rest
+
+-- The header has SIZE words, a one-byte address, and a list of one byte, which is at BUFFER.
+abbrev main : (name : String) (size : ℕ) (buffer : (header text : Operand) → Operand) → Function
+main name size buffer =
+    fn [] (Ty.int u8) [ raw_pointer, raw_pointer, raw_pointer, raw_pointer, isize ]
+      λ header list text address answer.
+        with_storage text (Ty.int u8) (
+          with_storage address (Ty.int u8) (
+            with_storage list (Ty.array raw_pointer 2) (
+              with_storage header (Ty.array raw_pointer size) (
+                store (deref (copy text) (Ty.int u8)) (constant (Ty.int u8) 97)
+                ⨾ store (deref (copy address) (Ty.int u8)) (constant (Ty.int u8) 98)
+                ⨾ storing list 2 0 [ buffer (copy header) (copy text), word 1 ] (
+                    storing header size 0
+                      [ copy address, word 1, copy list, word 1, word 0, word 0 ]
+                      (calling name answer header)))
+              ⨾ skip)
+            ⨾ skip)
+          ⨾ skip)
+        ⨾ return (constant (Ty.int u8) 0)
+        ⨾ skip
+
+sends_to_an_address :
+    request_of [] (main "sendmsg" 7 λ _ text. text)
+    ≡ some (record {
+      name = "sendmsg";
+      arguments = [ 3, 1, 0, 1, 1, 0, 0, 1 ];
+      sent = [ [ 97 ], [ 98 ] ];
+    })
+unfolding call_table
+sends_to_an_address = refl
+
+receives_with_an_address :
+    request_of [] (main "recvmsg" 7 λ _ text. text)
+    ≡ some (record {
+      name = "recvmsg";
+      arguments = [ 3, 1, 0, 1, 1, 0, 0, 1, 1, 1 ];
+      sent = [ [ 1, 0, 0, 0 ] ];
+    })
+unfolding call_table
+receives_with_an_address = refl
+
+an_unowned_last_word_faults : ending [] (main "sendmsg" 6 λ _ text. text) ≡ some (faulted, [])
+unfolding call_table
+an_unowned_last_word_faults = refl
+
+a_buffer_in_the_header_faults : ending [] (main "recvmsg" 7 λ header _. header) ≡ some (faulted, [])
+unfolding call_table
+a_buffer_in_the_header_faults = refl
+
+-- ---- Nobody has the whole of a static that isn't writable
+
+abbrev zeros : ℕ → Constants
+zeros zero = no_constants
+zeros (suc n) = next_constant (scalar_constant usize 0) (zeros n)
+
+abbrev empty_header : (writable : Bool) → List Static
+empty_header writable =
+    let type = Ty.array usize 7 in
+    [
+      record {
+        id = 0;
+        terms = [];
+        type = type;
+        initial = aggregate_constant type 0 (zeros 7);
+        writable = writable;
+      },
+    ]
+
+abbrev on_the_static : (name : String) → Function
+on_the_static name = fn [] (Ty.int u8) [ raw_pointer, isize ] λ header answer.
+    assign header (static_pointer 0)
+    ⨾ assign answer (
+        intrinsic (Intrinsic.system_call name)
+          [ constant (Ty.int u32) 3, copy header, constant (Ty.int u32) 0 ])
+    ⨾ return (constant (Ty.int u8) 0)
+    ⨾ skip
+
+sends_a_shared_header :
+    request_of (empty_header false) (on_the_static "sendmsg")
+    ≡ some (record { name = "sendmsg"; arguments = [ 3, 0, 0, 0, 0, 0, 0 ]; sent = [] })
+unfolding call_table
+sends_a_shared_header = refl
+
+receives_with_no_address :
+    request_of (empty_header true) (on_the_static "recvmsg")
+    ≡ some (record { name = "recvmsg"; arguments = [ 3, 0, 0, 0, 0, 0, 0, 1, 1 ]; sent = [] })
+unfolding call_table
+receives_with_no_address = refl
+
+receiving_on_a_shared_header_faults :
+    outcome_of (empty_header false) (on_the_static "recvmsg") ≡ some faulted
+unfolding call_table
+receiving_on_a_shared_header_faults = refl

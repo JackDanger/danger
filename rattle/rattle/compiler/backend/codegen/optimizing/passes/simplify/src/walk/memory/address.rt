@@ -1,0 +1,630 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Folds the additions and shifts that compute an address into the addressing mode.
+
+ghost { from Rattle.machine.specs.Sizes use factor as factorOf };
+ghost { from Rattle.mid.types use Index, Inst, Operand };
+ghost {
+  from Rattle.simplify.specs.Rules.Addressing use
+    AddrLive, AddrPremise, Asked, BaseHomed, Computed, Eighth, Flowing, Folded, Homed, OffsetBy,
+    Reaches, StepRead, StepWalk, SumRead, Swapped, Turned, has_index, sum_of_bin
+};
+ghost { from Rattle.simplify.specs.Walk.Known use Ordered, k_of };
+ghost {
+  from Rattle.simplify.specs.Walk.Told use
+    Aimed, Live, Readable as Readable_, Valued, WalkOk, inst_word, no_reg, out_of
+};
+ghost { from Rattle.simplify.specs.Walk.Values use ValuesOk };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::values::known;
+use crate::values::known::Known;
+use crate::walk::arith;
+use crate::walk::state::{Dest, Stage, Walk, in_reg};
+use crate::walk::tables::value_table::{Expr, Key};
+use crate::walk::tables::values::{Values, def, resolved};
+use ids::{Class, Label, STACK_WORDS};
+use machine::{Scale, Size, Width};
+use mid::{Addr, Base, BinOp, Func, Index, Inst, MAX_APART_COPY, Operand, Reg};
+use mid_flow::graph::Graph;
+use mid_flow::loops::{Loops, Within};
+use mid_func::operand::{imm, reg};
+use support::word;
+
+pub fn factor(scale: Scale) -> u64
+    ensures { result ≡ factorOf scale }
+{
+    1 << (scale as u64)
+}
+
+fn scale_of(shift: u64) -> Scale
+    ensures { shift ≤ 3 → factorOf result ≡ 2 ^ shift }
+{
+    match shift {
+        0 => Scale::X1,
+        1 => Scale::X2,
+        2 => Scale::X4,
+        _ => Scale::X8,
+    }
+}
+
+/// How a register was computed.
+#[derive(Drop)]
+enum Sum {
+    Number { bits: u64 },
+    Offset { from: Reg, by: u64 },
+    Pair { a: Reg, b: Reg },
+    Shifted { from: Reg, by: u64 },
+    Address { addr: Addr },
+    Opaque,
+}
+
+fn sum_of(out: &Func, v: &Values, r: Reg) -> Sum
+    requires { Readable_ out.now v.now × Live out.now (Operand.Reg r) }
+    ensures { SumRead out.now v.now r result }
+{
+    if let Operand::Imm { bits } = resolved(out, v, reg(r)) {
+        return Sum::Number { bits };
+    }
+    match def(out, v, reg(r)) {
+        Inst::Lea { addr, .. } => Sum::Address { addr },
+        Inst::Bin {
+            op,
+            s: Size::S64,
+            lhs: Operand::Reg { reg: a },
+            rhs,
+            ..
+        } => sum_of_bin(op, a, resolved(out, v, rhs)),
+        _ => Sum::Opaque,
+    }
+}
+
+fn sum_of_bin(op: BinOp, a: Reg, rhs: Operand) -> Sum
+    ensures { result ≡ sum_of_bin op a rhs }
+{
+    match op {
+        BinOp::Add => match rhs {
+            Operand::Imm { bits } => Sum::Offset { from: a, by: bits },
+            Operand::Reg { reg: b } => Sum::Pair { a, b },
+        },
+        BinOp::Shl => match rhs {
+            Operand::Imm { bits } => Sum::Shifted {
+                from: a,
+                by: bits % 64,
+            },
+            Operand::Reg { .. } => Sum::Opaque,
+        },
+        _ => Sum::Opaque,
+    }
+}
+
+#[derive(Drop)]
+pub enum Step {
+    To { addr: Addr },
+    Done,
+}
+
+/// Selection may add the length of a copy and the outgoing words below the area.
+const MAX_DISP: i64 = i32::MAX as i64 - MAX_APART_COPY as i64 - 8 * STACK_WORDS as i64;
+
+const MAX_STEPS: u32 = 12;
+
+pub fn offset_addr(base: Base, index: Index, disp: i32, by: u64) -> Step
+    ensures { OffsetBy base index disp by result }
+{
+    if !word::fits_i32(by) {
+        return Step::Done;
+    }
+    let sum = disp as i64 + word::signed(by);
+    if sum < i32::MIN as i64 || sum > MAX_DISP {
+        return Step::Done;
+    }
+    Step::To {
+        addr: Addr {
+            base,
+            index,
+            disp: sum as i32,
+        },
+    }
+}
+
+fn has_index(addr: Addr) -> bool
+    ensures { result ≡ has_index addr.index }
+{
+    match addr.index {
+        Index::None => false,
+        Index::Scaled { .. } => true,
+    }
+}
+
+fn scaled(reg: Reg, scale: Scale) -> Index
+    ensures { result ≡ Index.Scaled reg scale }
+{
+    Index::Scaled { reg, scale }
+}
+
+/// A loop invariant sum stays whole: one register holds it, where its parts would take two.
+fn fold_base(
+    out: &Func,
+    v: &Values,
+    loops: &Loops,
+    g: &Graph,
+    at: Label,
+    addr: Addr,
+    opens: bool,
+) -> Step
+    requires {
+        Readable_ out.now v.now × Asked loops.now g.now out.now v.now at × AddrLive out.now addr
+    }
+    ensures { StepRead out.now v.now addr result }
+{
+    let Base::Reg { reg: base } = addr.base else {
+        return Step::Done;
+    };
+    match sum_of(out, v, base) {
+        Sum::Offset { from, by } => {
+            return offset_addr(Base::Reg { reg: from }, addr.index, addr.disp, by);
+        }
+        Sum::Pair { a, b } => {
+            if !has_index(addr) && (opens || !is_invariant(loops, g, v, at, base)) {
+                return offset_addr(Base::Reg { reg: a }, scaled(b, Scale::X1), addr.disp, 0);
+            }
+        }
+        Sum::Address { addr: inner } => {
+            let by = word::unsigned(inner.disp as i64);
+            if !has_index(inner) {
+                return offset_addr(inner.base, addr.index, addr.disp, by);
+            }
+            if !has_index(addr) && (opens || !is_invariant(loops, g, v, at, base)) {
+                return offset_addr(inner.base, inner.index, addr.disp, by);
+            }
+        }
+        Sum::Number { .. } | Sum::Shifted { .. } | Sum::Opaque => {}
+    }
+    Step::Done
+}
+
+fn fold_index(out: &Func, v: &Values, addr: Addr) -> Step
+    requires { Readable_ out.now v.now × AddrLive out.now addr }
+    ensures { StepRead out.now v.now addr result }
+{
+    let Index::Scaled { reg: index, scale } = addr.index else {
+        return Step::Done;
+    };
+    match sum_of(out, v, index) {
+        Sum::Number { bits } => {
+            return offset_addr(
+                addr.base,
+                Index::None,
+                addr.disp,
+                word::mul(bits, factor(scale)),
+            );
+        }
+        Sum::Offset { from, by } => {
+            return offset_addr(
+                addr.base,
+                scaled(from, scale),
+                addr.disp,
+                word::mul(by, factor(scale)),
+            );
+        }
+        Sum::Shifted { from, by } => {
+            if by + scale as u64 <= 3 {
+                return offset_addr(
+                    addr.base,
+                    scaled(from, scale_of(by + scale as u64)),
+                    addr.disp,
+                    0,
+                );
+            }
+        }
+        Sum::Pair { .. } | Sum::Address { .. } | Sum::Opaque => {}
+    }
+    Step::Done
+}
+
+/// The greatest scale, as a shift.
+const SCALE_BITS: u64 = 3;
+
+/// Whether the current block is in a loop, and the register is written outside the innermost one.
+fn is_invariant(loops: &Loops, g: &Graph, v: &Values, at: Label, r: Reg) -> bool
+    requires { Flowing loops.now g.now at × ValuesOk v.now × Homed g.now v.now r }
+{
+    match loops.innermost(at) {
+        Within::None => false,
+        Within::Loop { head } => !loops.contains(g, head, v.home[r.id as usize]),
+    }
+}
+
+fn base_is_invariant(loops: &Loops, g: &Graph, v: &Values, at: Label, base: Base) -> bool
+    requires { Flowing loops.now g.now at × ValuesOk v.now × BaseHomed g.now v.now base }
+{
+    match base {
+        Base::Reg { reg } => is_invariant(loops, g, v, at, reg),
+        Base::Area => true,
+    }
+}
+
+/// Rewrites `base + (a + b)` to `(base + a) + b` if the first sum is loop invariant.
+fn regroup(w: &mut Walk, addr: Addr) -> Step
+    requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+    ensures { StepWalk w.old w.new addr result }
+{
+    let Index::Scaled { reg: index, scale } = addr.index else {
+        return Step::Done;
+    };
+    let Sum::Pair { a, b } = sum_of(w.out, &w.t.values, index) else {
+        return Step::Done;
+    };
+    let loops = &w.analyses.loops;
+    let g = &w.analyses.graph;
+    let a_is_fixed = is_invariant(loops, g, &w.t.values, w.block, a);
+    let b_is_fixed = is_invariant(loops, g, &w.t.values, w.block, b);
+    if a_is_fixed != b_is_fixed && base_is_invariant(loops, g, &w.t.values, w.block, addr.base) {
+        let start = Addr {
+            base: addr.base,
+            index: scaled(if a_is_fixed { a } else { b }, scale),
+            disp: 0,
+        };
+        let fixed = fold::<Never>(w, start);
+        let sum = computed(w, Dest::Fresh, fixed);
+        let base = Base::Reg {
+            reg: in_reg(w, Dest::Fresh, sum),
+        };
+        let moving = if a_is_fixed { b } else { a };
+        return offset_addr(base, scaled(moving, scale), addr.disp, 0);
+    }
+    Step::Done
+}
+
+/// Rewrites `base + (a - b)` to `(base - b) + a` if only `a` changes in the loop.
+fn regroup_difference(w: &mut Walk, addr: Addr) -> Step
+    requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+    ensures { StepWalk w.old w.new addr result }
+{
+    let Index::Scaled { reg: index, scale } = addr.index else {
+        return Step::Done;
+    };
+    let Inst::Bin {
+        op: BinOp::Sub,
+        s: Size::S64,
+        lhs: Operand::Reg { reg: a },
+        rhs: Operand::Reg { reg: b },
+        ..
+    } = def(w.out, &w.t.values, reg(index))
+    else {
+        return Step::Done;
+    };
+    let loops = &w.analyses.loops;
+    let g = &w.analyses.graph;
+    if is_invariant(loops, g, &w.t.values, w.block, a)
+        || !is_invariant(loops, g, &w.t.values, w.block, b)
+        || !base_is_invariant(loops, g, &w.t.values, w.block, addr.base)
+    {
+        return Step::Done;
+    }
+    let negated = Expr::Bin {
+        op: BinOp::Sub,
+        s: Size::S64,
+        lhs: imm(0),
+        rhs: reg(b),
+    };
+    let less = w.value(Dest::Fresh, negated, known::ANY);
+    let start = Addr {
+        base: addr.base,
+        index: scaled(in_reg(w, Dest::Fresh, less), scale),
+        disp: 0,
+    };
+    let sum = computed(w, Dest::Fresh, start);
+    let base = Base::Reg {
+        reg: in_reg(w, Dest::Fresh, sum),
+    };
+    offset_addr(base, scaled(a, scale), addr.disp, 0)
+}
+
+/// Whether `fold` calls `regroup`. The sum that `regroup` takes out has only invariant parts, so
+/// folding it with `Never` loses nothing.
+trait Regroups {
+    fn regroup(w: &mut Walk, addr: Addr) -> Step
+        requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+        ensures { StepWalk w.old w.new addr result };
+}
+
+struct Allowed;
+
+impl Regroups for Allowed {
+    fn regroup(w: &mut Walk, addr: Addr) -> Step {
+        regroup(w, addr)
+    }
+}
+
+struct Never;
+
+impl Regroups for Never {
+    fn regroup(_: &mut Walk, _: Addr) -> Step {
+        Step::Done
+    }
+}
+
+/// Rewrites `(base + a) + b` to `(base + b) + a` if only `a` changes in the loop.
+fn regroup_base(w: &mut Walk, addr: Addr) -> Step
+    requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+    ensures { StepWalk w.old w.new addr result }
+{
+    let Index::Scaled { reg: index, scale } = addr.index else {
+        return Step::Done;
+    };
+    let Base::Reg { reg: base } = addr.base else {
+        return Step::Done;
+    };
+    let Sum::Address { addr: inner } = sum_of(w.out, &w.t.values, base) else {
+        return Step::Done;
+    };
+    let Index::Scaled {
+        reg: moving,
+        scale: by,
+    } = inner.index
+    else {
+        return Step::Done;
+    };
+    let loops = &w.analyses.loops;
+    let g = &w.analyses.graph;
+    if !is_invariant(loops, g, &w.t.values, w.block, index)
+        || is_invariant(loops, g, &w.t.values, w.block, moving)
+        || !base_is_invariant(loops, g, &w.t.values, w.block, inner.base)
+    {
+        return Step::Done;
+    }
+    let start = Addr {
+        base: inner.base,
+        index: scaled(index, scale),
+        disp: 0,
+    };
+    let sum = computed(w, Dest::Fresh, start);
+    let fixed = Base::Reg {
+        reg: in_reg(w, Dest::Fresh, sum),
+    };
+    offset_addr(
+        fixed,
+        scaled(moving, by),
+        addr.disp,
+        word::unsigned(inner.disp as i64),
+    )
+}
+
+/// Whether a word at hand was loaded from the address with its base taken apart.
+fn was_loaded(w: &Walk, at: Addr) -> bool
+    requires { WalkOk w.now × AddrLive (out_of w.now) at }
+{
+    let (Base::Reg { reg: base }, Index::None) = (at.base, at.index) else {
+        return false;
+    };
+    let a = w.analyses;
+    if !is_invariant(&a.loops, &a.graph, &w.t.values, w.block, base) {
+        return false;
+    }
+    let Inst::Lea { addr: inner, .. } = def(w.out, &w.t.values, reg(base)) else {
+        return false;
+    };
+    let key = Key::Load {
+        w: Width::W64,
+        addr: Addr {
+            disp: inner.disp.wrapping_add(at.disp),
+            ..inner
+        },
+        class: Class::Int,
+        version: w.version.nth,
+    };
+    w.t.table.find(&a.dom, &key, w.block).is_some()
+}
+
+#[inline(always)]
+fn fold_once<R: Regroups>(w: &mut Walk, at: Addr) -> Step
+    requires { WalkOk w.old × AddrLive (out_of w.old) at }
+    ensures { StepWalk w.old w.new at result }
+{
+    let opens = was_loaded(w, at);
+    let mut next = fold_base(
+        w.out,
+        &w.t.values,
+        &w.analyses.loops,
+        &w.analyses.graph,
+        w.block,
+        at,
+        opens,
+    );
+    if let Step::Done = next {
+        next = fold_index(w.out, &w.t.values, at);
+    }
+    if let Step::Done = next {
+        next = R::regroup(w, at);
+    }
+    if let Step::Done = next {
+        next = regroup_difference(w, at);
+    }
+    if let Step::Done = next {
+        next = regroup_base(w, at);
+    }
+    next
+}
+
+/// Swaps base and index if the scale is 1.
+fn swapped(addr: Addr) -> Step
+    ensures { Swapped addr result }
+{
+    let Base::Reg { reg: base } = addr.base else {
+        return Step::Done;
+    };
+    let Index::Scaled {
+        reg: index,
+        scale: Scale::X1,
+    } = addr.index
+    else {
+        return Step::Done;
+    };
+    offset_addr(
+        Base::Reg { reg: index },
+        scaled(base, Scale::X1),
+        addr.disp,
+        0,
+    )
+}
+
+/// The canonical order of a base and an unscaled index: the lower register is the base.
+fn ordered(addr: Addr) -> Addr
+    ensures { Turned addr result }
+{
+    let Base::Reg { reg: base } = addr.base else {
+        return addr;
+    };
+    let Index::Scaled {
+        reg: index,
+        scale: Scale::X1,
+    } = addr.index
+    else {
+        return addr;
+    };
+    if index.id < base.id {
+        let base_reg = Base::Reg { reg: index };
+        return Addr {
+            base: base_reg,
+            index: scaled(base, Scale::X1),
+            disp: addr.disp,
+        };
+    }
+    addr
+}
+
+#[inline(always)]
+fn fold<R: Regroups>(w: &mut Walk, addr: Addr) -> Addr
+    requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+    ensures { Folded w.old w.new addr result }
+{
+    let mut at = addr;
+    for counter in 0..MAX_STEPS {
+        let mut next = fold_once::<R>(w, at);
+        if let Step::Done = next {
+            if let Step::To { addr: other } = swapped(at) {
+                next = fold_once::<R>(w, other);
+            }
+        }
+        match next {
+            Step::To { addr } => at = addr,
+            Step::Done => break,
+        }
+    }
+    ordered(at)
+}
+
+/// Whether both are shifts of one register, `whole` by three bits more.
+fn is_eighth(out: &Func, v: &Values, whole: Reg, part: Reg) -> bool
+    requires {
+        Readable_ out.now v.now × Live out.now (Operand.Reg whole) × Live out.now (Operand.Reg part)
+    }
+    ensures { T result → Eighth out.now v.now whole part }
+{
+    let Sum::Shifted { from, by } = sum_of(out, v, whole) else {
+        return false;
+    };
+    let Sum::Shifted { from: of, by: less } = sum_of(out, v, part) else {
+        return false;
+    };
+    if from.id != of.id {
+        return false;
+    }
+    by == less + SCALE_BITS
+}
+
+/// Takes three bits of a longer shift into the scale. What is left of it needs no copy of its
+/// operand. The steps on loops read whole shifts, so only the last walk does. A shift from outside
+/// the loop costs it nothing, and stays.
+fn rescaled(w: &mut Walk, addr: Addr) -> Step
+    requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+    ensures { StepWalk w.old w.new addr result }
+{
+    let Index::Scaled {
+        reg: index,
+        scale: Scale::X1,
+    } = addr.index
+    else {
+        return Step::Done;
+    };
+    let Sum::Shifted { from, by } = sum_of(w.out, &w.t.values, index) else {
+        return Step::Done;
+    };
+    if by <= SCALE_BITS || by > 2 * SCALE_BITS {
+        return Step::Done;
+    }
+    let a = &w.analyses;
+    if is_invariant(&a.loops, &a.graph, &w.t.values, w.block, index) {
+        return Step::Done;
+    }
+    let less = arith::plain(
+        w,
+        Dest::Fresh,
+        BinOp::Shl,
+        Size::S64,
+        reg(from),
+        imm(by - SCALE_BITS),
+    );
+    let Operand::Reg { reg: part } = less else {
+        return Step::Done;
+    };
+    if !is_eighth(w.out, &w.t.values, index, part) {
+        return Step::Done;
+    }
+    offset_addr(addr.base, scaled(part, Scale::X8), addr.disp, 0)
+}
+
+pub fn folded(w: &mut Walk, addr: Addr) -> Addr
+    requires { WalkOk w.old × AddrLive (out_of w.old) addr }
+    ensures { Folded w.old w.new addr result }
+{
+    let at = fold::<Allowed>(w, addr);
+    if w.stage != Stage::Last {
+        return at;
+    }
+    if let Step::To { addr } = rescaled(w, at) {
+        return addr;
+    }
+    let Step::To { addr: other } = swapped(at) else {
+        return at;
+    };
+    match rescaled(w, other) {
+        Step::To { addr } => addr,
+        Step::Done => at,
+    }
+}
+
+/// An address in the area or above it is not null.
+fn reach_of(at: Addr) -> Known
+    ensures { Ordered (k_of result) × Reaches at result }
+{
+    let Base::Area = at.base else {
+        return known::ANY;
+    };
+    if has_index(at) || at.disp < 0 {
+        return known::ANY;
+    }
+    known::range(1, (1 << 63) + (1 << 31))
+}
+
+/// The folded address `at` as a value.
+fn computed(w: &mut Walk, dest: Dest, at: Addr) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × AddrLive (out_of w.old) at }
+    ensures { Computed w.old w.new dest at result }
+{
+    match at.base {
+        Base::Reg { reg: base } if !has_index(at) && at.disp == 0 => reg(base),
+        _ => w.value(dest, Expr::Lea { addr: at }, reach_of(at)),
+    }
+}
+
+pub fn lea(w: &mut Walk, dest: Dest, addr: Addr) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × AddrLive (out_of w.old) addr }
+    ensures { Valued w.old w.new dest (AddrPremise addr) (inst_word (Inst.Lea no_reg addr)) result }
+{
+    let at = folded(w, addr);
+    computed(w, dest, at)
+}

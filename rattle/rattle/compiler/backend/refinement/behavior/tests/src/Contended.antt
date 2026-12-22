@@ -1,0 +1,136 @@
+-- One thread updates a word that another keeps updating:
+--
+--     A: x.fetch_or(1); done.store(true)
+--     B: while !done.load() { x.fetch_add(2) }
+--
+-- `main` starts A and then is B. If it can't start A, it returns. A's `or` is either one step or
+-- a loop, and `Targets.antt` says when it is which.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌+◌
+from RattleBehavior.Behavior use Source
+from RattleBehaviorTests.Cells use Places, first_cell, pointer_of, second_cell, with_cells
+from RattleBehaviorTests.Exploring use invocation_of
+from RattleBehaviorTests.OneCall use success
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Call, Op, atomic, atomic_load, atomic_store, for_frame, on_memory,
+    on_world, reserve, spawn, update, update_if
+from RattleLanguage.Bytes use Bytes, digits, read_number
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Syntax use FunctionId, acquire_release
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, Value, no_provenance
+from RattleMachine.Thread use Computation, Thread, at_node, new_thread
+from RattleTrees.Node use Node, choose, fault, fin, map_children, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-generate, root-node
+from RattleTrees.Tree use generate, node, pure, root
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub data Line : Type 0 where
+  spawning polling adding : Line
+  one_step_or storing : Line
+  -- The `or` as a load and a loop of compare-exchanges.
+  loading : Line
+  trying retrying : (expected : ℕ) → Line
+  finished broken : Line
+
+abbrev pub by_value : {A : Type 0} → Bytes → (ℕ → A) → (if_uninitialized : A) → A
+by_value old then other = elim (read_number little_endian 4 old) [ some n ↦ then n | none ↦ other ]
+
+abbrev pub changing : (ℕ → ℕ) → (old : Bytes) → Bytes
+changing change old = by_value old (λ n. digits (change n) no_provenance) old
+
+abbrev pub fetching : (ℕ → ℕ) → AtomicOp
+fetching change = update (changing change)
+
+abbrev pub atomically :
+    (o : AtomicOp) → Pointer → (AtomicAnswer o → Line) → Node (Op ⊕ Call) Value Line
+atomically o pointer = op (inl (on_world (atomic acquire_release o pointer 4)))
+
+abbrev pub lines : (x flag : Pointer) → Line → Node (Op ⊕ Call) Value Line
+lines _ _ spawning = op (inl (spawn (invocation_of 1) 0)) λ started. cond started polling finished
+lines _ flag polling =
+    atomically atomic_load flag λ old. by_value old (λ n. cond (eqb n 0) adding finished) broken
+lines x _ adding = atomically (fetching λ n. n + 2) x λ _. polling
+lines x _ one_step_or = atomically (fetching λ n. bit_or n 1) x λ _. storing
+lines _ flag storing = atomically (atomic_store (digits 1 no_provenance)) flag λ _. finished
+lines x _ loading = atomically atomic_load x λ old. by_value old trying broken
+lines x _ (trying expected) =
+    atomically (update_if expected (changing λ n. bit_or n 1)) x
+      λ old. by_value old (λ n. cond (eqb n expected) storing (retrying n)) broken
+lines _ _ (retrying expected) = choose (fin 0) λ _. trying expected
+lines _ _ finished = ret success
+lines _ _ broken = fault
+
+-- The steps before a thread's first line.
+pub data Prelude : Type 0 where
+  calling entering finding_x finding_flag : Prelude
+
+pub data Position : Type 0 where
+  starting : Prelude → Position
+  on : Line → Position
+  ended : Position
+
+-- A's first line is `one_step_or` or `loading`.
+mod _ (first_of_a : Line) where
+  abbrev pub first_line : FunctionId → Line
+  first_line id = cond (eqb id 0) spawning first_of_a
+
+  abbrev pub to_find_flag : FunctionId → (x : Pointer) → Node (Op ⊕ Call) Value Computation
+  to_find_flag id x =
+      op (inl (on_memory (find_static 1))) λ flag. generate (lines x flag) (first_line id)
+
+  abbrev pub to_find_x : FunctionId → Node (Op ⊕ Call) Value Computation
+  to_find_x id = op (inl (on_memory (find_static 0))) λ x. node (to_find_flag id x)
+
+  abbrev pub to_enter : FunctionId → Node (Op ⊕ Call) Value Computation
+  to_enter id = op (inl (reserve for_frame)) λ _. node (to_find_x id)
+
+  abbrev pub contended : Source
+  contended = with_cells 0 (λ _. none) λ id. node (to_find_x id)
+
+  abbrev pub after_prelude : FunctionId → Prelude → Position
+  after_prelude _ calling = starting entering
+  after_prelude _ entering = starting finding_x
+  after_prelude _ finding_x = starting finding_flag
+  after_prelude id finding_flag = on (first_line id)
+
+mod _ (places : Places) where
+  abbrev pub lines_at : Line → Node (Op ⊕ Call) Value Line
+  lines_at = lines (pointer_of places first_cell) (pointer_of places second_cell)
+
+  abbrev pub thread_at : (first_of_a : Line) → FunctionId → Position → Thread
+  thread_at _ id (starting calling) = new_thread (invocation_of id)
+  thread_at first id (starting entering) = at_node (root (node (to_enter first id))) [ pure ]
+  thread_at first id (starting finding_x) = at_node (root (node (to_find_x first id))) [ pure ]
+  thread_at first id (starting finding_flag) =
+      at_node (root (node (to_find_flag first id (pointer_of places first_cell)))) [ pure ]
+  thread_at _ _ (on line) = at_node (root (generate lines_at line)) [ pure ]
+  thread_at _ _ ended = at_node (root (pure success)) []
+
+  -- The same, with its next operation in view.
+  abbrev pub opened : (first_of_a : Line) → FunctionId → Position → Thread
+  opened _ id (starting calling) = new_thread (invocation_of id)
+  opened first id (starting entering) = at_node (to_enter first id) [ pure ]
+  opened first id (starting finding_x) = at_node (to_find_x first id) [ pure ]
+  opened first id (starting finding_flag) =
+      at_node (to_find_flag first id (pointer_of places first_cell)) [ pure ]
+  opened _ _ (on line) = at_node (map_children (generate lines_at) (lines_at line)) [ pure ]
+  opened _ _ ended = at_node (ret success) []
+
+  pub opens : (first_of_a : Line) (id : FunctionId) (position : Position)
+      → thread_at first_of_a id position ≡ opened first_of_a id position
+  opens _ _ (starting calling) = refl
+  opens first id (starting entering) =
+      ap (λ top. at_node top [ pure ]) (root-node (to_enter first id))
+  opens first id (starting finding_x) =
+      ap (λ top. at_node top [ pure ]) (root-node (to_find_x first id))
+  opens first id (starting finding_flag) =
+      ap (λ top. at_node top [ pure ])
+        (root-node (to_find_flag first id (pointer_of places first_cell)))
+  opens _ _ (on line) = ap (λ top. at_node top [ pure ]) (root-generate lines_at line)
+  opens _ _ ended = ap (λ top. at_node top []) (root-node (ret success))

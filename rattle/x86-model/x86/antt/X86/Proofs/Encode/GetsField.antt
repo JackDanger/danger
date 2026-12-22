@@ -1,0 +1,898 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What the readers of several fields yield.
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{
+  Size, Size16Up, Size16Up-bits as Size-Size16Up-bits, Size16Up-size as Size-Size16Up-size,
+  Size32Up, bits as Size-bits, eqSize16Up,
+}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, pure, ◌>>=◌}
+use X86.Decode.Field as DecField
+use X86.Decode.GeneralField as DecGeneralField
+use X86.Decode.SimdField as DecSimdField
+use X86.Encode.Field as EncField
+use X86.Encode.GeneralField as EncGeneralField
+use X86.Encode.Operands.{Need, Operands, blank, join as Operands-join, merge as Operands-merge}
+use X86.Encode.SimdField as EncSimdField
+use X86.Init.{
+  Bool, Option, [], addNat, eqNat, false, inr, none, refl, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌,
+  ◌++◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Encode.GetsBase.{
+  Gets-anyByte, Gets-consume, Gets-give, Gets-ifMmx, Gets-ifNd, Gets-ifNf, Gets-ifRounds,
+  Gets-memOrBroadcast, Gets-require, Gets-skipOperand_memory, Gets-skipOperand_register,
+  Undoes-addressSize, Undoes-checkedGpr, Undoes-cond, Undoes-dataSeg, Undoes-flagEffect, Undoes-imm,
+  Undoes-invalid, Undoes-knownGpr, Undoes-length, Undoes-lock, Undoes-maskReg, Undoes-maskRm,
+  Undoes-masking, Undoes-mem, Undoes-mergeMask, Undoes-mmxReg, Undoes-mmxRm, Undoes-offset,
+  Undoes-opSize, Undoes-opSize32or64, Undoes-pure, Undoes-reg, Undoes-regGpr, Undoes-rmGpr,
+  Undoes-rmReg, Undoes-signedImm8, Undoes-threeBits, Undoes-unsigned, Undoes-vecReg, Undoes-vecRm,
+  Undoes-vectorGpr, Undoes-vexLength, Undoes-vvvvGpr, Undoes-vvvvVec, Undoes-widened,
+}
+use X86.Proofs.Encode.GetsParts.{
+  Gives-longest, Gives-ndBit, Gives-rounding, OnRegister, evex_of, roundSlots, slots,
+}
+use X86.Proofs.Encode.GetsValue.{Yields-peek}
+use X86.Proofs.Encode.Slots.{
+  Need-never, Slot, Slots, eqSlot, follows, immSlots, inRmSlots, maskSlots, memSlots, regSlots,
+  rmSlots, seq, sizeSlots, widens,
+}
+use X86.Proofs.Encode.Yields.{
+  Gets, Gets-add, Gets-byEncoding, Gets-head, Gets-isRegister, Gets-last, Gets-map, Gets-pure,
+  Gets-step, Gets-undoes, Gets-widen, Gives, Gives-need, Seen, Undoes, Yields-bind, Yields-map,
+  Yields-mono, possible,
+}
+use X86.State.Mxcsr.{RoundMode}
+use X86.State.Regs.{Gpr, KReg, VReg, eqGpr}
+use X86.Std.List
+use X86.Syntax.General.{Arithmetic, BitOps, CfcmovOperands, FarPointer, FlagEffect, Move, Sign}
+use X86.Syntax.Operand.{
+  Address, Cond, Encoding, GprMem, Length, Lock, Masking, Merged, Ndd, Reg, RegImm, RegMem,
+  RegMemImm, RmwOperands, Rounding, TwoOperands, VecDest,
+}
+use X86.Syntax.Simd.{IeeePrecision, MaskMove, SimdConvert}
+
+unfoldable pub rightSlots : (imm : Bool) → Slots
+rightSlots imm = if imm then immSlots else regSlots
+
+unfoldable pub nddSlots : Slots
+nddSlots = [ Slot.nd, Slot.vvvv, Slot.lock ]
+
+unfoldable pub lastSlots : (broadcast : Bool) → Slots
+lastSlots broadcast =
+    rmSlots
+    ++ (if broadcast
+        then [ Slot.rounding, Slot.static, Slot.broadcast ]
+        else [ Slot.rounding, Slot.static ])
+
+unfoldable pub laneSlots : (broadcast : Bool) → Slots
+laneSlots broadcast = [ Slot.reg, Slot.vvvv, Slot.mask, Slot.zeroing ] ++ lastSlots broadcast
+
+unfoldable pub vectorSlots : (broadcast : Bool) → Slots
+vectorSlots broadcast = Slot.length ∷ laneSlots broadcast
+
+unfoldable pub formSlots : Slots
+formSlots = [ Slot.length, Slot.modrm, Slot.mask, Slot.zeroing ]
+
+unfoldable pub shiftSlots : Slots
+shiftSlots = [ Slot.length, Slot.vvvv, Slot.mask, Slot.zeroing ] ++ lastSlots true
+
+unfoldable pub shapes : Unit {0}
+unfolding slots rightSlots nddSlots lastSlots laneSlots vectorSlots formSlots shiftSlots
+    Operands-join
+shapes = tt
+
+-- A check on slots that evaluation settles.
+abbrev pub So : Bool → Type 0
+So true = Unit
+So false = ⊥
+
+instance pub evident : Unit {0}
+evident = tt
+
+so : (b : Bool) → So b → b ≡ true
+so true _ = refl
+so false k = absurd k
+
+module _ {α : Type 0} {w : Seen} {R : α → Operands → Type 0} where
+  pub up : {T U : Slots} {m : DecodeM α} → Gets w T m R → ⦃ok : So (widens none T U)⦄ → Gets w U m R
+  up h ⦃ok⦄ = Gets-widen h (so _ ok)
+
+  pub step : {β : Type 0} {T U : Slots} {m : DecodeM β} {k : β → DecodeM α} {write : β → Operands}
+      → Undoes w T m write
+      → ((a : β) → Gets w U (k a) λ b o. R b (Operands-merge (write a) o))
+      → ⦃ok : So (follows T U)⦄ → Gets w (seq T U) (◌>>=◌ m k) R
+  step {k} h r ⦃ok⦄ = Gets-step k h r (so _ ok)
+
+  pub add : {T U : Slots} {m : DecodeM α} {o : Operands}
+      → Gives w T o 0
+      → Gets w U m (λ a o'. R a (Operands-merge o o'))
+      → ⦃ok : So (! List.contains T Slot.operand && follows T U)⦄ → Gets w (seq T U) m R
+  add g h ⦃ok⦄ = Gets-add g h (so _ ok)
+
+  pub via : {β : Type 0} {T : Slots} {m : DecodeM β} {write : β → Operands} (g : β → α)
+      → Undoes w T m write
+      → ((a : β) → R (g a) (write a))
+      → Gets w T (◌>>=◌ m λ x. pure (g x)) R
+  via g h r = Gets-map g (Gets-undoes h r)
+
+  pub final : {β : Type 0} {T : Slots} {m : DecodeM β} {write : β → Operands} (g : β → α)
+      → Undoes w T m write
+      → ((a : β) → R (g a) (Operands-merge (write a) blank))
+      → Gets w T (◌>>=◌ m λ x. pure (g x)) R
+  final g h r = Gets-map g (Gets-last (Gets-undoes h r))
+
+  regOrMem : {T U : Slots} {x : DecodeM α} (f : Address → α)
+      → (OnRegister w → Gets w T x R)
+      → ((a : Address) → R (f a) (EncField.mem a))
+      → ⦃ok : So (widens none T U && widens none memSlots U && List.contains U Slot.modrm)⦄
+      → Gets w U (DecodeM.regOrMem x f) R
+  unfolding DecodeM.regOrMem
+  regOrMem f r a ⦃ok⦄ = Gets-isRegister r (via f Undoes-mem a) (so _ ok)
+
+wider : {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {write : α → Operands} (U : Slots)
+    → Undoes w T m write
+    → widens none T U ≡ true
+    → Undoes w U m write
+wider U h k = record { gets = Gets-widen h.gets k }
+
+pub Undoes-possible :
+    {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {write : α → Operands}
+    {R : α → Operands → Type 0} (h : Undoes w T m write)
+    (k : (a : α) → List.any (write a).needs Need-never ≡ false → R a (write a))
+    → Gets w T m R
+Undoes-possible {w} {T} h k = record {
+  out = λ p x. Yields-mono (h.gets.out p x) λ a _ (o, (n, (e, y))).
+      (o, (n, (rw e (k a (rw (← e) (possible w T o.needs y.1.0.needs))), y)));
+}
+
+pub Undoes-modeByte : {w : Seen}
+    → Undoes w immSlots DecField.imm8 λ b. EncField.imm8 (EncField.modeByte (DecField.modeIn b))
+Undoes-modeByte = record { gets = Gets-anyByte _ λ _. refl }
+
+pub Undoes-rm :
+    {sz : Size} {w : Seen} → Undoes w rmSlots (DecField.rm {sz = sz}) (EncField.rm {sz = sz})
+unfolding shapes DecField.rm EncField.rm
+Undoes-rm = record { gets = regOrMem _ (λ _. via _ Undoes-rmReg λ _. refl) λ _. refl }
+
+pub Undoes-rmSource : {sz : Size} {w : Seen}
+    → Undoes w rmSlots (DecField.rmSource {sz = sz}) (EncField.rmSource {sz = sz})
+unfolding shapes DecField.rmSource EncField.rmSource
+Undoes-rmSource = record { gets = regOrMem _ (λ _. via _ Undoes-rmReg λ _. refl) λ _. refl }
+
+pub Undoes-exchanged : {sz : Size} {w : Seen}
+    → Undoes w rmSlots (DecGeneralField.exchanged {sz = sz}) (EncGeneralField.exchanged {sz = sz})
+unfolding shapes DecGeneralField.exchanged EncGeneralField.exchanged
+Undoes-exchanged = record {
+  gets = Gets-isRegister (λ _. Undoes-rm.gets) (Gets-consume _ Undoes-rm.gets) refl;
+}
+
+pub Undoes-mmxMem : {w : Seen} → Undoes w rmSlots DecField.mmxMem EncField.mmxMem
+unfolding shapes DecField.mmxMem EncField.mmxMem EncField.mmxRm
+Undoes-mmxMem = record { gets = regOrMem _ (λ c. via _ (Undoes-threeBits c) λ _. refl) λ _. refl }
+
+pub Undoes-regMem16 :
+    {w : Seen} → Undoes w (sizeSlots ++ rmSlots) DecField.regMem16 EncField.regMem16
+unfolding shapes DecField.regMem16 EncField.regMem16
+Undoes-regMem16 = record {
+  gets = regOrMem _ (λ c. step Undoes-opSize λ _. final _ (Undoes-knownGpr c) λ _. refl) λ _. refl;
+}
+
+pub Undoes-rmwDest : {sz : Size} {w : Seen}
+    → Undoes w (Slot.lock ∷ rmSlots) (DecField.rmwDest {sz = sz}) (EncField.rmwDest {sz = sz})
+unfolding shapes DecField.rmwDest EncField.rmwDest
+Undoes-rmwDest = record {
+  gets =
+      Gets-isRegister (λ _. via _ Undoes-rmReg λ _. refl)
+        (step Undoes-lock λ _. final _ Undoes-mem λ _. refl) refl;
+}
+
+pub Undoes-moffs : {w : Seen}
+    → Undoes w [ Slot.addr, Slot.seg, Slot.imm, Slot.immFirst ] DecodeM.moffs EncField.moffs
+unfolding shapes DecodeM.moffs EncField.moffs
+Undoes-moffs = record {
+  gets = step Undoes-addressSize λ s.
+      step Undoes-dataSeg λ _. final _ (Undoes-offset (Size-Size16Up-bits s) grind_qf) λ _. refl;
+}
+
+pub Undoes-regSource : {sz : Size} {w : Seen}
+    → Undoes w (rightSlots false) (DecField.regSource {sz = sz}) (EncField.regSource {sz = sz})
+unfolding shapes DecField.regSource EncField.regSource
+Undoes-regSource = record { gets = via _ Undoes-reg λ _. refl }
+
+pub Undoes-fullImm : {sz : Size} {w : Seen}
+    → Undoes w (rightSlots true) (DecField.fullImm {sz = sz}) (EncField.fullImm {sz = sz})
+unfolding shapes DecField.fullImm EncField.fullImm DecField.immSource EncField.immSource
+Undoes-fullImm = record { gets = via _ (Undoes-imm _) λ _. refl }
+
+pub Undoes-byteImm : {sz : Size} {w : Seen}
+    → Undoes w (rightSlots true) (DecField.byteImm {sz = sz}) (EncField.byteImm {sz = sz})
+unfolding shapes DecField.byteImm EncField.byteImm DecField.immSource EncField.immSource
+Undoes-byteImm = record { gets = via _ (Undoes-signedImm8 _) λ _. refl }
+
+pub Undoes-bitIndex : {sz : Size} {w : Seen}
+    → Undoes w
+        (rightSlots true)
+        (DecGeneralField.bitIndex {sz = sz})
+        (EncGeneralField.bitIndex {sz = sz})
+unfolding shapes DecGeneralField.bitIndex EncGeneralField.bitIndex DecField.imm8 DecField.immSource
+    EncField.immSource
+Undoes-bitIndex {sz} = record {
+  gets = Gets-map _ (via _ (Undoes-widened (Size-bits sz) grind_qf) λ _. refl);
+}
+
+pub Undoes-rowInImm :
+    {w : Seen} → Undoes w (rightSlots true) DecSimdField.rowInImm EncSimdField.rowInImm
+unfolding shapes DecSimdField.rowInImm EncSimdField.rowInImm DecField.imm8 DecField.immSource
+    EncField.immSource
+Undoes-rowInImm = record { gets = Gets-map _ (via _ (Undoes-widened 32 omega) λ _. refl) }
+
+pub Undoes-rmOperands :
+    {sz : Size} {w : Seen} (b : Bool) {m : DecodeM (RegImm sz)} {write : RegImm sz → Operands}
+    (h : Undoes w (rightSlots b) m write)
+    → Undoes w
+        (seq rmSlots (rightSlots b))
+        (DecField.rmOperands {sz = sz} m)
+        (EncField.rmOperands {sz = sz} write)
+unfolding shapes DecField.rmOperands EncField.rmOperands DecField.asSource
+Undoes-rmOperands true h = record {
+  gets =
+      Gets-isRegister (λ _. step Undoes-rmReg λ _. final _ h grind_qf)
+        (step Undoes-mem λ _. final _ h λ _. refl) refl;
+}
+Undoes-rmOperands false h = record {
+  gets =
+      Gets-isRegister (λ _. step Undoes-rmReg λ _. final _ h grind_qf)
+        (step Undoes-mem λ _. final _ h λ _. refl) refl;
+}
+
+pub Undoes-rmwOperands :
+    {sz : Size} {w : Seen} (b : Bool) {m : DecodeM (RegImm sz)} {write : RegImm sz → Operands}
+    (h : Undoes w (rightSlots b) m write)
+    → Undoes w
+        (Slot.lock ∷ seq rmSlots (rightSlots b))
+        (DecField.rmwOperands {sz = sz} m)
+        (EncField.rmwOperands {sz = sz} write)
+unfolding shapes DecField.rmwOperands EncField.rmwOperands DecField.inPlace EncField.inPlace
+    EncField.unlocked
+Undoes-rmwOperands true h = record {
+  gets = up (
+      step {U = [ Slot.lock ]} (Undoes-rmOperands true h) (elim [
+        | TwoOperands.reg _ _ ↦ up (Gets-last (Gets-pure _ refl))
+        | TwoOperands.mem _ _ ↦ final _ Undoes-lock λ _. refl
+      ]));
+}
+Undoes-rmwOperands false h = record {
+  gets = up (
+      step {U = [ Slot.lock ]} (Undoes-rmOperands false h) (elim [
+        | TwoOperands.reg _ _ ↦ up (Gets-last (Gets-pure _ refl))
+        | TwoOperands.mem _ _ ↦ final _ Undoes-lock λ _. refl
+      ]));
+}
+
+pub Undoes-ndd :
+    {α : Type 0} {sz : Size} {w : Seen} {T : Slots} {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w T m write) (k : widens none T (nddSlots ++ rmSlots) ≡ true)
+    → Undoes w (nddSlots ++ rmSlots) (DecField.ndd {sz = sz} m) (EncField.ndd {sz = sz} write)
+unfolding shapes DecField.ndd EncField.ndd
+Undoes-ndd h k = record {
+  gets =
+      Gets-ifNd _ (λ g. up (add g (step Undoes-vvvvGpr λ _. final _ Undoes-rm λ _. refl)))
+        (via _ (wider _ h k) λ _. refl);
+}
+
+pub Undoes-gprDest : {w : Seen}
+    → Undoes w [ Slot.nd, Slot.vvvv, Slot.reg, Slot.modrm ] DecField.gprDest EncField.gprDest
+unfolding shapes DecField.gprDest EncField.gprDest
+Undoes-gprDest = record {
+  gets =
+      Gets-ifNd _ (λ g. up (add g (step Undoes-vvvvGpr λ _. final _ Undoes-regGpr λ _. refl)))
+        (up (via _ Undoes-regGpr λ _. refl));
+}
+
+pub Undoes-vecMem : {w : Seen} → Undoes w (lastSlots false) DecField.vecMem EncField.vecMem
+unfolding shapes DecField.vecMem EncField.vecMem
+Undoes-vecMem = record { gets = regOrMem _ (λ _. via _ Undoes-vecRm λ _. refl) λ _. refl }
+
+pub Undoes-gprMem : {w : Seen} → Undoes w (lastSlots false) DecField.gprMem EncField.gprMem
+unfolding shapes DecField.gprMem EncField.gprMem EncField.vectorGpr EncField.impossible
+    EncField.needing
+Undoes-gprMem = record {
+  gets =
+      regOrMem _
+        (λ _. Undoes-possible Undoes-vectorGpr (elim [ GprMem.mem _ ↦ λ n. cc | _ ↦ λ _. refl ]))
+        λ _. refl;
+}
+
+pub Undoes-vecSource : {w : Seen} → Undoes w (lastSlots true) DecField.vecSource EncField.vecSource
+unfolding shapes DecField.vecSource EncField.vecSource
+Undoes-vecSource = record {
+  gets =
+      Gets-isRegister (λ _. via _ Undoes-vecRm λ _. refl)
+        (Gets-memOrBroadcast _ _ (λ _. refl) λ _. refl) refl;
+}
+
+pub Undoes-floatSource :
+    {w : Seen} {m : DecodeM Rounding} {write : Rounding → Operands}
+    (h : Undoes w roundSlots m write)
+    → Undoes w (lastSlots true) (DecField.floatSource m) (EncField.floatSource write)
+unfolding shapes DecField.floatSource EncField.floatSource
+Undoes-floatSource h = record {
+  gets =
+      Gets-isRegister (λ _. step h λ _. final _ Undoes-vecRm λ _. refl)
+        (Gets-memOrBroadcast _ _ (λ _. refl) λ _. refl) refl;
+}
+
+pub Undoes-floatScalar :
+    {w : Seen} {m : DecodeM Rounding} {write : Rounding → Operands}
+    (h : Undoes w roundSlots m write)
+    → Undoes w (lastSlots false) (DecField.floatScalar m) (EncField.floatScalar write)
+unfolding shapes DecField.floatScalar EncField.floatScalar
+Undoes-floatScalar h = record {
+  gets = regOrMem _ (λ _. step h λ _. final _ Undoes-vecRm λ _. refl) λ _. refl;
+}
+
+pub Undoes-scalarSource :
+    {w : Seen} {m : DecodeM Rounding} {write : Rounding → Operands}
+    (h : Undoes w roundSlots m write)
+    → Undoes w (lastSlots false) (DecField.scalarSource m) (EncField.scalarSource write)
+unfolding shapes DecField.scalarSource EncField.scalarSource
+Undoes-scalarSource h = record {
+  gets =
+      Gets-byEncoding (final _ Undoes-vecMem λ _. refl) (final _ Undoes-vecMem λ _. refl)
+        (final _ (Undoes-floatScalar h) λ _. refl) refl;
+}
+
+pub Undoes-form :
+    {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w T m write) (k : widens none T maskSlots ≡ true)
+    → Undoes w formSlots (DecField.form m) (EncField.form write)
+unfolding shapes DecField.form EncField.form
+Undoes-form h k = record {
+  gets =
+      Gets-byEncoding (Gets-pure _ refl) (final _ Undoes-vexLength λ _. refl)
+        (step Undoes-length λ _. final _ (wider maskSlots h k) λ _. refl) refl;
+}
+
+pub Undoes-form_invalid : {α : Type 0} {w : Seen}
+    → Undoes w formSlots (DecField.form {α = α} DecodeM.invalid) (EncField.form EncField.invalid)
+unfolding shapes
+Undoes-form_invalid = Undoes-form {T = []} Undoes-invalid refl
+
+pub Undoes-scalarForm :
+    {α : Type 0} {w : Seen} {T : Slots} {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w T m write) (k : widens none T maskSlots ≡ true)
+    → Undoes w maskSlots (DecSimdField.scalarForm m) (EncSimdField.scalarForm write)
+unfolding shapes DecSimdField.scalarForm EncSimdField.scalarForm
+Undoes-scalarForm h k = record {
+  gets =
+      Gets-byEncoding (Gets-pure _ refl) (Gets-pure _ refl)
+        (final _ (wider maskSlots h k) λ _. refl) refl;
+}
+
+pub Undoes-unary :
+    {α : Type 0} {w : Seen} (b : Bool) {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w (lastSlots b) m write)
+    → Undoes w (vectorSlots b) (DecField.unary m) (EncField.unary write)
+unfolding shapes DecField.unary EncField.unary
+Undoes-unary true h = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-vexLength λ _. step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-length
+          λ _. step Undoes-masking λ _. step Undoes-vecReg λ _. final _ h λ _. refl)
+        refl;
+}
+Undoes-unary false h = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-vexLength λ _. step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-length
+          λ _. step Undoes-masking λ _. step Undoes-vecReg λ _. final _ h λ _. refl)
+        refl;
+}
+
+pub Undoes-unary_invalid : {α : Type 0} {w : Seen}
+    → Undoes w
+        (vectorSlots false)
+        (DecField.unary {α = α} DecodeM.invalid)
+        (EncField.unary EncField.invalid)
+Undoes-unary_invalid = Undoes-unary false Undoes-invalid
+
+pub Undoes-packed :
+    {α : Type 0} {w : Seen} (b : Bool) {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w (lastSlots b) m write)
+    → Undoes w (vectorSlots b) (DecField.packed m) (EncField.packed write)
+unfolding shapes DecField.packed EncField.packed
+Undoes-packed true h = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-vexLength
+          λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-length λ _.
+          step Undoes-masking
+            λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl)
+        refl;
+}
+Undoes-packed false h = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-vexLength
+          λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-length λ _.
+          step Undoes-masking
+            λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl)
+        refl;
+}
+
+pub Undoes-packed_invalid : {α : Type 0} {w : Seen}
+    → Undoes w
+        (vectorSlots false)
+        (DecField.packed {α = α} DecodeM.invalid)
+        (EncField.packed EncField.invalid)
+Undoes-packed_invalid = Undoes-packed false Undoes-invalid
+
+pub Undoes-unmasked : {w : Seen} → Undoes w (vectorSlots false) DecField.unmasked EncField.unmasked
+unfolding shapes DecField.unmasked EncField.unmasked
+Undoes-unmasked = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-vexLength
+          λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-length
+          λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecMem λ _. refl)
+        refl;
+}
+
+pub Undoes-scalar :
+    {α : Type 0} {w : Seen} {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w (lastSlots false) m write)
+    → Undoes w (laneSlots false) (DecField.scalar m) (EncField.scalar write)
+unfolding shapes DecField.scalar EncField.scalar
+Undoes-scalar h = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecMem λ _. refl)
+        (step Undoes-masking
+          λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl)
+        refl;
+}
+
+pub Undoes-scalar_invalid : {α : Type 0} {w : Seen}
+    → Undoes w
+        (laneSlots false)
+        (DecField.scalar {α = α} DecodeM.invalid)
+        (EncField.scalar EncField.invalid)
+Undoes-scalar_invalid = Undoes-scalar Undoes-invalid
+
+pub Undoes-maskOperands :
+    {α : Type 0} {w : Seen} (b : Bool) {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w (lastSlots b) m write)
+    → Undoes w (vectorSlots b) (DecField.maskOperands m) (EncField.maskOperands write)
+unfolding shapes DecField.maskOperands EncField.maskOperands
+Undoes-maskOperands true h = record {
+  gets = up (
+      step Undoes-length λ _.
+        step Undoes-mergeMask
+          λ _. step Undoes-maskReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl);
+}
+Undoes-maskOperands false h = record {
+  gets = up (
+      step Undoes-length λ _.
+        step Undoes-mergeMask
+          λ _. step Undoes-maskReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl);
+}
+
+pub Undoes-mergeInto :
+    {α : Type 0} {w : Seen} {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w (lastSlots false) m write)
+    → Undoes w (laneSlots false) (DecField.mergeInto m) (EncField.mergeInto write)
+unfolding shapes DecField.mergeInto EncField.mergeInto DecField.merged EncField.merged
+Undoes-mergeInto h = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ h λ _. refl)
+        (step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl)
+        (step Undoes-pure λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ h λ _. refl)
+        refl;
+}
+
+pub Undoes-orMmx :
+    {α : Type 0} {w : Seen} (b : Bool) {m : DecodeM α} {write : α → Operands}
+    (h : Undoes w (vectorSlots b) m write)
+    → Undoes w (Slot.split ∷ vectorSlots b) (DecField.orMmx m) (EncField.orMmx write)
+unfolding shapes DecField.orMmx EncField.orMmx
+Undoes-orMmx true h = record {
+  gets =
+      Gets-ifMmx (step Undoes-mmxReg λ _. final _ Undoes-mmxMem λ _. refl) (final _ h λ _. refl)
+        refl;
+}
+Undoes-orMmx false h = record {
+  gets =
+      Gets-ifMmx (step Undoes-mmxReg λ _. final _ Undoes-mmxMem λ _. refl) (final _ h λ _. refl)
+        refl;
+}
+
+pub Undoes-vecDest : {w : Seen} → Undoes w (vectorSlots false) DecField.vecDest EncField.vecDest
+unfolding shapes DecField.vecDest EncField.vecDest
+Undoes-vecDest = record {
+  gets =
+      Gets-isRegister
+        (λ _.
+          step (Undoes-form Undoes-masking refl)
+            λ _. step Undoes-vecRm λ _. final _ Undoes-vecReg λ _. refl)
+        (step (Undoes-form Undoes-mergeMask refl)
+          λ _. step Undoes-mem λ _. final _ Undoes-vecReg λ _. refl)
+        refl;
+}
+
+pub Undoes-merged_load : {w : Seen}
+    → Undoes w
+        ([ Slot.reg, Slot.vvvv, Slot.mask, Slot.zeroing ] ++ inRmSlots)
+        (DecField.merged DecField.masking DecField.vecReg DecField.vecRm)
+        (EncField.merged EncField.masking EncField.vecReg EncField.vecRm)
+unfolding shapes DecField.merged EncField.merged
+Undoes-merged_load = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecReg λ _. final _ Undoes-vecRm λ _. refl)
+        (step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecRm λ _. refl)
+        (step Undoes-masking
+          λ _. step Undoes-vecReg λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecRm λ _. refl)
+        refl;
+}
+
+pub Undoes-merged_store : {w : Seen}
+    → Undoes w
+        ([ Slot.reg, Slot.vvvv, Slot.mask, Slot.zeroing ] ++ inRmSlots)
+        (DecField.merged DecField.masking DecField.vecRm DecField.vecReg)
+        (EncField.merged EncField.masking EncField.vecRm EncField.vecReg)
+unfolding shapes DecField.merged EncField.merged
+Undoes-merged_store = record {
+  gets =
+      Gets-byEncoding (step Undoes-vecRm λ _. final _ Undoes-vecReg λ _. refl)
+        (step Undoes-vecRm λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecReg λ _. refl)
+        (step Undoes-masking
+          λ _. step Undoes-vecRm λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecReg λ _. refl)
+        refl;
+}
+
+pub Undoes-shifted :
+    {w : Seen} → Undoes w (Slot.split ∷ shiftSlots) DecSimdField.shifted EncSimdField.shifted
+unfolding shapes DecSimdField.shifted EncSimdField.shifted
+Undoes-shifted = record {
+  gets =
+      Gets-ifMmx (final _ Undoes-mmxRm λ _. refl)
+        (Gets-byEncoding (final _ Undoes-vecRm λ _. refl)
+          (step Undoes-vexLength λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecRm λ _. refl)
+          (step Undoes-length λ _.
+            step Undoes-masking λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecSource λ _. refl)
+          refl)
+        refl;
+}
+
+pub Undoes-shiftedUnmasked :
+    {w : Seen} → Undoes w shiftSlots DecSimdField.shiftedUnmasked EncSimdField.shiftedUnmasked
+unfolding shapes DecSimdField.shiftedUnmasked EncSimdField.shiftedUnmasked
+Undoes-shiftedUnmasked = record {
+  gets =
+      Gets-byEncoding (final _ Undoes-vecRm λ _. refl)
+        (step Undoes-vexLength λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecRm λ _. refl)
+        (step Undoes-length λ _. step Undoes-vvvvVec λ _. final _ Undoes-vecSource λ _. refl) refl;
+}
+
+pub Gets-anyKind :
+    {α : Type 0} {w : Seen} {T : Slots} {k : Bool → DecodeM α} {R : α → Operands → Type 0}
+    (h : (b : Bool) → Gets w T (k b) R) (e : List.contains T Slot.modrm ≡ true)
+    → Gets w T (◌>>=◌ DecodeM.isRegister k) R
+unfolding DecodeM.isRegister
+Gets-anyKind h e = record {
+  out = λ p a. Yields-bind _ (Yields-map _ (Yields-peek (a.modrm e) ((h _).out p a)));
+}
+
+pub Gets-fromGprRounding :
+    {α : Type 0} {w : Seen} {T : Slots} (z : Size32Up) (p : IeeePrecision)
+    (k : Rounding → DecodeM α) {R : α → Operands → Type 0}
+    (a : (x : RoundMode)
+      → Gives w roundSlots (EncSimdField.fromGprRounding z p (Rounding.static x)) 0
+      → Gets w T (k (Rounding.static x)) R)
+    (b : Gets w T (k Rounding.mxcsr) R) (e : List.contains T Slot.modrm ≡ true)
+    → Gets w T (◌>>=◌ (DecSimdField.fromGprRounding z p) k) R
+unfolding DecSimdField.fromGprRounding EncSimdField.fromGprRounding DecField.er DecField.ignoredEr
+    EncField.er
+Gets-fromGprRounding Size32Up.b32 IeeePrecision.double k a = λ b. Gets-ifRounds _ k (λ _ _. b) b
+Gets-fromGprRounding _ _ k a = Gets-ifRounds _ k λ r x. a x (Gives-rounding r)
+
+pub Gets-rmSource :
+    {sz : Size} {w : Seen} {R : RegMemImm sz → Operands → Type 0}
+    (a : (r : Reg sz) → R (RegMemImm.reg r) (EncField.rmSource {sz = sz} (RegMemImm.reg r)))
+    (b : (x : Address) → R (RegMemImm.mem x) (EncField.rmSource {sz = sz} (RegMemImm.mem x)))
+    → Gets w rmSlots (DecField.rmSource {sz = sz}) R
+unfolding shapes DecField.rmSource EncField.rmSource
+Gets-rmSource a b = regOrMem _ (λ _. via _ Undoes-rmReg a) b
+
+pub Gets-farConstant :
+    {sz : Size} {w : Seen} {R : FarPointer sz → Operands → Type 0}
+    (k : (s : Bits 16) (x : Bits (Size-bits sz))
+      → R (FarPointer.imm s x) (EncGeneralField.farConstant {sz = sz} (FarPointer.imm s x)))
+    → Gets w immSlots (DecGeneralField.farConstant sz) R
+unfolding shapes DecGeneralField.farConstant EncGeneralField.farConstant
+Gets-farConstant k = up (step Undoes-unsigned λ x. final _ Undoes-unsigned λ s. k s x)
+
+pub Gets-ignoringOperand_register :
+    {α : Type 0} {w : Seen} (x : α) {R : α → Operands → Type 0} (k : R x EncField.anyRegister)
+    → Gets w (Slot.loose ∷ inRmSlots) (DecField.ignoringOperand x) R
+unfolding shapes DecField.ignoringOperand
+Gets-ignoringOperand_register x k = Gets-map _ (Gets-skipOperand_register k)
+
+pub Gets-ignoringOperand_memory :
+    {α : Type 0} {w : Seen} (x : α) {R : α → Operands → Type 0} (k : R x EncField.anyMemory)
+    → Gets w (Slot.loose ∷ memSlots) (DecField.ignoringOperand x) R
+unfolding shapes DecField.ignoringOperand
+Gets-ignoringOperand_memory x k = Gets-map _ (Gets-skipOperand_memory k)
+
+pub Gets-nddOperands_reg :
+    {sz : Size} {w : Seen} (x : Reg sz) (y : RegMemImm sz)
+    {R : Ndd (RmwOperands sz) (TwoOperands sz) → Operands → Type 0}
+    (a : R
+      (Ndd.inPlace (RmwOperands.reg x y))
+      (EncField.nddOperands {sz = sz} (Ndd.inPlace (RmwOperands.reg x y))))
+    (b : (g : Gpr)
+      → R
+          (Ndd.into g (TwoOperands.reg x y))
+          (EncField.nddOperands {sz = sz} (Ndd.into g (TwoOperands.reg x y))))
+    → Gets w nddSlots (DecField.nddOperands {sz = sz} (TwoOperands.reg x y)) R
+unfolding shapes DecField.nddOperands EncField.nddOperands DecField.inPlace EncField.inPlace
+Gets-nddOperands_reg x y a b =
+    Gets-ifNd _ (λ g. up (add g (final _ Undoes-vvvvGpr b))) (up (Gets-map _ (Gets-pure _ a)))
+
+pub Gets-nddOperands_mem :
+    {sz : Size} {w : Seen} (x : Address) (y : RegImm sz)
+    {R : Ndd (RmwOperands sz) (TwoOperands sz) → Operands → Type 0}
+    (a : (l : Lock)
+      → R
+          (Ndd.inPlace (RmwOperands.mem l x y))
+          (EncField.nddOperands {sz = sz} (Ndd.inPlace (RmwOperands.mem l x y))))
+    (b : (g : Gpr)
+      → R
+          (Ndd.into g (TwoOperands.mem x y))
+          (EncField.nddOperands {sz = sz} (Ndd.into g (TwoOperands.mem x y))))
+    → Gets w nddSlots (DecField.nddOperands {sz = sz} (TwoOperands.mem x y)) R
+unfolding shapes DecField.nddOperands EncField.nddOperands DecField.inPlace EncField.inPlace
+Gets-nddOperands_mem x y a b =
+    Gets-ifNd _ (λ g. up (add g (final _ Undoes-vvvvGpr b))) (up (Gets-map _ (via _ Undoes-lock a)))
+
+pub Gets-movbeStore :
+    {w : Seen} (s : Size16Up) {R : Move → Operands → Type 0}
+    (a : (r g : Gpr)
+      → R
+          (Move.movbeLoad s g (RegMem.reg (Reg.low r)))
+          (Operands-join [ EncField.regGpr r, EncField.rmGpr g ]))
+    (b : (r1 : Gpr) (x : Address)
+      → R (Move.movbeStore s x r1) (Operands-join [ EncField.regGpr r1, EncField.mem x ]))
+    → Gets w (Slot.reg ∷ rmSlots) (DecGeneralField.movbeStore s) R
+unfolding shapes DecGeneralField.movbeStore
+Gets-movbeStore s a b = up (
+    step {U = rmSlots} Undoes-regGpr
+      λ r. Gets-last (regOrMem _ (λ c. via _ (Undoes-knownGpr c) (a r)) (b r)))
+
+pub Gets-promotedMove :
+    {w : Seen} (c : Cond) (s : Size16Up) {R : Move → Operands → Type 0}
+    (a : (r : Gpr) (x : RegMem (Size-Size16Up-size s))
+      → R
+          (Move.cfcmovcc c s (CfcmovOperands.toReg r x))
+          (Operands-join [ EncField.regGpr r, EncField.rm {sz = Size-Size16Up-size s} x ]))
+    (b : (r1 g : Gpr)
+      → R
+          (Move.cfcmovcc c s (CfcmovOperands.toReg g (RegMem.reg (Reg.low r1))))
+          (Operands-join [ EncField.regGpr r1, EncField.nf, EncField.rmGpr g ]))
+    (d : (r2 : Gpr) (x1 : Address)
+      → R
+          (Move.cfcmovcc c s (CfcmovOperands.toMem x1 r2))
+          (Operands-join [ EncField.regGpr r2, EncField.nf, EncField.mem x1 ]))
+    (e : (r3 g1 : Gpr) (x2 : RegMem (Size-Size16Up-size s))
+      → R (Move.cmovcc c s (Ndd.into g1 r3) x2) (
+          Operands-join [ EncField.regGpr r3, EncField.nd, EncField.vvvvGpr g1,
+            EncField.rm {sz = Size-Size16Up-size s} x2 ]))
+    (f : (r4 g2 : Gpr) (x3 : RegMem (Size-Size16Up-size s))
+      → R (Move.cfcmovcc c s (CfcmovOperands.select g2 r4 x3)) (
+          Operands-join [ EncField.regGpr r4, EncField.nd, EncField.nf, EncField.vvvvGpr g2,
+            EncField.rm {sz = Size-Size16Up-size s} x3 ]))
+    → Gets w
+        ([ Slot.reg, Slot.nd, Slot.mask, Slot.vvvv ] ++ rmSlots)
+        (DecGeneralField.promotedMove c s)
+        R
+unfolding shapes DecGeneralField.promotedMove
+Gets-promotedMove c s a b d e f = up (
+    step {U = Slot.nd ∷ Slot.mask ∷ Slot.vvvv ∷ rmSlots} Undoes-regGpr λ r.
+      Gets-ifNd _
+        (λ g.
+          Gets-ifNf _ (λ g'. add g (add g' (step Undoes-vvvvGpr λ v. final _ Undoes-rm (f r v))))
+            (up (add g (step Undoes-vvvvGpr λ v. final _ Undoes-rm (e r v)))))
+        (Gets-ifNf _
+          (λ g'. up (
+            add {U = rmSlots} g'
+              (Gets-map _ (Gets-last (regOrMem _ (λ k. via _ (Undoes-knownGpr k) (b r)) (d r))))))
+          (up (final _ Undoes-rm (a r)))))
+
+pair : (a b : Gpr)
+    → a != Gpr.rsp && b != Gpr.rsp ≡ true
+    → Operands-merge
+        (EncField.vvvvGpr a)
+        (Operands-merge (EncField.rmGpr b) (record blank { nd = true }))
+      ≡ EncGeneralField.registerPair a b
+unfolding EncGeneralField.registerPair EncField.require EncField.vvvvGpr EncField.rmGpr
+    EncField.inVvvv EncField.inRm Operands-join Operands-merge blank
+pair a b e = rw e
+
+pub Gets-registerPair :
+    {w : Seen} {R : (Gpr × Gpr) → Operands → Type 0}
+    (k : (a b : Gpr) → R (a, b) (EncGeneralField.registerPair a b))
+    → Gets w ([ Slot.nd, Slot.vvvv, Slot.loose ] ++ inRmSlots) DecGeneralField.registerPair R
+unfolding shapes DecGeneralField.registerPair
+Gets-registerPair k = up (
+    Gets-consume _ (
+      step Undoes-vvvvGpr λ a. step {U = [ Slot.nd ]} Undoes-rmGpr λ b. Gets-head _ λ _.
+        Gets-require λ e. Gets-give _ (rw (pair a b grind_qf) (k a b)) (Gives-ndBit grind_qf) refl))
+
+pub Gets-setOrSetzu :
+    {w : Seen} {R : BitOps → Operands → Type 0}
+    (a : (c : Cond) (g : Gpr)
+      → R (BitOps.setzucc c g) (Operands-join [ EncField.nd, EncField.cond c, EncField.rmGpr g ]))
+    (b : (c1 : Cond) (x : RegMem Size.b8)
+      → R (BitOps.setcc c1 x) (Operands-join [ EncField.cond c1, EncField.rm {sz = Size.b8} x ]))
+    → Gets w ([ Slot.nd, Slot.low, Slot.low16 ] ++ rmSlots) DecGeneralField.setOrSetzu R
+unfolding shapes DecGeneralField.setOrSetzu
+Gets-setOrSetzu a b =
+    Gets-ifNd _
+      (λ g.
+        Gets-isRegister (λ k. add g (step Undoes-cond λ c. final _ (Undoes-knownGpr k) (a c)))
+          (step Undoes-cond λ c. final _ Undoes-rm (b c)) refl)
+      (Gets-anyKind (λ _. up (step Undoes-cond λ c. final _ Undoes-rm (b c))) refl)
+
+pub Gets-multiply :
+    {w : Seen} (m : (sz : Size) → DecodeM (Bits (Size-bits sz)))
+    {R : Arithmetic → Operands → Type 0} (s : Size16Up)
+    {write : Bits (Size-Size16Up-bits s) → Operands}
+    (h : Undoes w immSlots (m (Size-Size16Up-size s)) write)
+    (b : (g : Gpr) (x : RegMem (Size-Size16Up-size s)) (v : Bits (Size-Size16Up-bits s))
+        (e : FlagEffect)
+      → R
+          (Arithmetic.imulImm s g x v e)
+          (Operands-join [ EncField.regGpr g, EncField.rm x, write v, EncField.flagEffect e ]))
+    → Gets w
+        ([ Slot.nd, Slot.reg, Slot.mask, Slot.imm ] ++ rmSlots)
+        (do
+          pure (
+              Arithmetic.imulImm s
+                (← DecField.regGpr)
+                (← DecField.rm)
+                (← m (Size-Size16Up-size s))
+                (← DecField.flagEffect)))
+        R
+unfolding shapes
+Gets-multiply m s h b =
+    up (step Undoes-regGpr λ g. step Undoes-rm λ x. step h λ v. final _ Undoes-flagEffect (b g x v))
+
+pub Gets-multiplyBy_b16 :
+    {w : Seen} (m : (sz : Size) → DecodeM (Bits (Size-bits sz)))
+    {R : Arithmetic → Operands → Type 0} {write : Bits (Size-bits Size.b16) → Operands}
+    (h : Undoes w immSlots (m Size.b16) write)
+    (a : (g : Gpr) (x : RegMem Size.b16) (v : Bits 16) (e : FlagEffect)
+      → R (Arithmetic.imulzu g x v e) (
+          Operands-join [ EncField.nd, EncField.regGpr g, EncField.rm {sz = Size.b16} x, write v,
+            EncField.flagEffect e ]))
+    (b : (g1 : Gpr) (x1 : RegMem (Size-Size16Up-size Size16Up.b16))
+        (v1 : Bits (Size-Size16Up-bits Size16Up.b16)) (e1 : FlagEffect)
+      → R (Arithmetic.imulImm Size16Up.b16 g1 x1 v1 e1) (
+          Operands-join [ EncField.regGpr g1, EncField.rm {sz = Size-Size16Up-size Size16Up.b16} x1,
+            write v1, EncField.flagEffect e1 ]))
+    → Gets w
+        ([ Slot.nd, Slot.reg, Slot.mask, Slot.imm ] ++ rmSlots)
+        (DecGeneralField.multiplyBy m Size16Up.b16)
+        R
+unfolding shapes DecGeneralField.multiplyBy
+Gets-multiplyBy_b16 m h a b =
+    Gets-ifNd _
+      (λ n. up (
+        add n (
+          step Undoes-regGpr
+            λ g. step Undoes-rm λ x. step h λ v. final _ Undoes-flagEffect (a g x v))))
+      (Gets-multiply m Size16Up.b16 h b)
+
+pub Gets-multiplyBy_b32 :
+    {w : Seen} (m : (sz : Size) → DecodeM (Bits (Size-bits sz)))
+    {R : Arithmetic → Operands → Type 0} {write : Bits (Size-bits Size.b32) → Operands}
+    (h : Undoes w immSlots (m Size.b32) write)
+    (b : (g : Gpr) (x : RegMem (Size-Size16Up-size Size16Up.b32))
+        (v : Bits (Size-Size16Up-bits Size16Up.b32)) (e : FlagEffect)
+      → R (Arithmetic.imulImm Size16Up.b32 g x v e) (
+          Operands-join [ EncField.regGpr g, EncField.rm {sz = Size-Size16Up-size Size16Up.b32} x,
+            write v, EncField.flagEffect e ]))
+    → Gets w
+        ([ Slot.nd, Slot.reg, Slot.mask, Slot.imm ] ++ rmSlots)
+        (DecGeneralField.multiplyBy m Size16Up.b32)
+        R
+unfolding shapes DecGeneralField.multiplyBy
+Gets-multiplyBy_b32 m h b =
+    Gets-ifNd _ (λ _. Gets-multiply m Size16Up.b32 h b) (Gets-multiply m Size16Up.b32 h b)
+
+pub Gets-multiplyBy_b64 :
+    {w : Seen} (m : (sz : Size) → DecodeM (Bits (Size-bits sz)))
+    {R : Arithmetic → Operands → Type 0} {write : Bits (Size-bits Size.b64) → Operands}
+    (h : Undoes w immSlots (m Size.b64) write)
+    (b : (g : Gpr) (x : RegMem (Size-Size16Up-size Size16Up.b64))
+        (v : Bits (Size-Size16Up-bits Size16Up.b64)) (e : FlagEffect)
+      → R (Arithmetic.imulImm Size16Up.b64 g x v e) (
+          Operands-join [ EncField.regGpr g, EncField.rm {sz = Size-Size16Up-size Size16Up.b64} x,
+            write v, EncField.flagEffect e ]))
+    → Gets w
+        ([ Slot.nd, Slot.reg, Slot.mask, Slot.imm ] ++ rmSlots)
+        (DecGeneralField.multiplyBy m Size16Up.b64)
+        R
+unfolding shapes DecGeneralField.multiplyBy
+Gets-multiplyBy_b64 m h b =
+    Gets-ifNd _ (λ _. Gets-multiply m Size16Up.b64 h b) (Gets-multiply m Size16Up.b64 h b)
+
+pub Gets-gprToMask :
+    {w : Seen} {R : MaskMove → Operands → Type 0}
+    (k : (x : KReg) (g : Gpr)
+      → R (MaskMove.fromGpr x g) (Operands-join [ EncField.maskReg x, EncField.rmGpr g ]))
+    → Gets w (Slot.reg ∷ inRmSlots) DecSimdField.gprToMask R
+unfolding shapes DecSimdField.gprToMask
+Gets-gprToMask k = up (step Undoes-maskReg λ x. final _ Undoes-checkedGpr (k x))
+
+pub Gets-intoMask :
+    {w : Seen} {R : MaskMove → Operands → Type 0}
+    (a : (x y : KReg)
+      → R (MaskMove.copy x y) (Operands-join [ EncField.maskReg x, EncField.maskRm y ]))
+    (b : (x1 : KReg) (y1 : Address)
+      → R (MaskMove.fromMem x1 y1) (Operands-join [ EncField.maskReg x1, EncField.mem y1 ]))
+    → Gets w (Slot.reg ∷ rmSlots) DecSimdField.intoMask R
+unfolding shapes DecSimdField.intoMask
+Gets-intoMask a b = up (
+    step {U = rmSlots} Undoes-maskReg
+      λ x. Gets-last (regOrMem _ (λ _. via _ Undoes-maskRm (a x)) (b x)))
+
+pub Gets-convertFromGpr :
+    {w : Seen} (s : Sign) (p : IeeePrecision) {R : SimdConvert → Operands → Type 0}
+    (a : (z : Size32Up) (x : Merged Unit GprMem)
+      → R
+          (SimdConvert.fromGpr s z p x)
+          (Operands-join [ EncField.opSize32or64 z, EncField.mergeInto EncField.gprMem x ]))
+    (b : (z1 : Size32Up) (mode : RoundMode) (x1 y : VReg) (g : GprMem)
+      → R (SimdConvert.fromGprStatic s z1 p mode x1 y g) (
+          Operands-join [ EncField.opSize32or64 z1,
+            EncSimdField.fromGprRounding z1 p (Rounding.static mode), EncField.vecReg x1,
+            EncField.vvvvVec y, EncField.vectorGpr g ]))
+    → Gets w (Slot.w ∷ laneSlots false) (DecSimdField.convertFromGpr s p) R
+unfolding shapes DecSimdField.convertFromGpr
+Gets-convertFromGpr s p a b = step {U = laneSlots false} Undoes-opSize32or64 λ z.
+    Gets-fromGprRounding z p _
+      (λ r g. up (
+        add g
+          (step Undoes-vecReg λ x. step Undoes-vvvvVec λ y. final _ Undoes-vectorGpr (b z r x y))))
+      (final _ (Undoes-mergeInto Undoes-gprMem) (a z)) refl
+
+pub Gets-convertToHalves :
+    {w : Seen} {R : SimdConvert → Operands → Type 0}
+    (a : (x : VecDest) (mode : Option RoundMode)
+      → R
+          (SimdConvert.vcvtps2ph x mode)
+          (Operands-join [ EncField.vecDest x, EncField.imm8 (EncField.modeByte mode) ]))
+    (b : (k : Masking) (x1 y : VReg) (mode1 : Option RoundMode)
+      → R (SimdConvert.vcvtps2phSae k x1 y mode1) (
+          Operands-join [ EncField.sae Rounding.sae, EncField.encoding Encoding.evex,
+            EncField.length Length.v512, EncField.masking k, EncField.vecRm x1, EncField.vecReg y,
+            EncField.imm8 (EncField.modeByte mode1) ]))
+    → Gets w (Slot.imm ∷ vectorSlots false) DecSimdField.convertToHalves R
+unfolding shapes DecSimdField.convertToHalves DecField.sae EncField.sae EncField.encoding
+    EncField.needing blank
+Gets-convertToHalves {w} a b =
+    Gets-ifRounds _ _
+      (λ r _. up (
+        add (Gives-rounding {x = Rounding.sae} r) (
+          add (Gives-need (Need.encoding Encoding.evex) (evex_of w (inr (inr r.0))) refl) (
+            add (Gives-longest r) (
+              step Undoes-masking λ k.
+                step Undoes-vecRm
+                  λ x. step Undoes-vecReg λ y. final _ Undoes-modeByte λ _. b k x y _)))))
+      (up (step Undoes-vecDest λ x. final _ Undoes-modeByte λ _. a x _)) refl

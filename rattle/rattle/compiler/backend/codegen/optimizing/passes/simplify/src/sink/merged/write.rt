@@ -1,0 +1,555 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes each block with the lines on words. They wait as long as they may, and then stand level
+//! by level, so that `mates` finds neighbors side by side.
+
+ghost { from Rattle.mid.specs.Grown use RowsGrew, Sized };
+ghost { from Rattle.mid_func.specs.Filled use Room as Room_ };
+ghost { from Rattle.simplify.specs.Kept use Good };
+
+use crate::edit;
+use crate::sink::copy_row;
+use crate::sink::merged::facts::{FACTS, Fact, LANES, Role, lanes_of};
+use crate::sink::merged::shapes::{NO_PARTS, Parts, Shape, number_of};
+use crate::sink::merged::{
+    GROUPS, Group, NONE, Tables, dst_of, end_of, line, list_end, list_reads, new_reg,
+};
+use ids::{Class, Label};
+use machine::{Size, Width};
+use mid::{Base, BinOp, Func, INSTS, Inst, LaneOp, LaneSet, Operand, REGS, Reg, VectorOp};
+use mid_func::operand::{imm, is_imm, reg, same};
+use mid_func::regs::{Regs, reads, writes_memory};
+use mid_func::{build, lanes};
+use support::word;
+
+/// The most groups that wait together.
+const MOST: usize = 128;
+
+#[derive(Drop)]
+pub struct Waiting {
+    pub groups: [u16; MOST],
+    pub left: [Operand; MOST],
+    pub right: [Operand; MOST],
+    pub len: usize,
+}
+
+fn mixed(a: u32, b: u32) -> u32 {
+    a.wrapping_mul(0x9e37_79b1).wrapping_add(b).rotate_left(7)
+}
+
+fn operands(shape: Shape) -> (Parts, Parts) {
+    match shape {
+        Shape::Both { a, b, .. } => (a, b),
+        Shape::Count { a, .. } | Shape::Move { a } => (a, NO_PARTS),
+        _ => (NO_PARTS, NO_PARTS),
+    }
+}
+
+impl Tables {
+    pub fn state(&mut self, g: usize) {
+        let group = self.groups[g % GROUPS];
+        let mut parts = NO_PARTS;
+        for k in 0..group.len() {
+            parts[k % LANES] = reg(group.members[k % LANES]);
+        }
+        self.plan.facts[group.fact as usize % FACTS] = Fact {
+            w: group.w,
+            word: group.word,
+            parts,
+            exact: group.exact,
+            is_low: group.is_low,
+        };
+    }
+
+    pub fn push(&mut self, out: &mut Func, inst: Inst, role: Role)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        self.plan.roles[out.ninsts % INSTS] = role;
+        build::push(out, inst);
+    }
+
+    /// Whether the check can tell that the number fits a half.
+    fn lies_small(&self, a: Operand) -> bool {
+        self.is_small(a, Width::W32) && (is_imm(a) || self.is_in_word(a))
+    }
+
+    /// The word in which the number lies, and its lane there.
+    fn side(&self, a: Operand) -> (Operand, u8) {
+        if self.is_in_word(a) {
+            let word = self.groups[self.group_of(a) as usize % GROUPS].word;
+            (reg(word), (self.lane_at(a) % LANES) as u8)
+        } else {
+            (a, 0)
+        }
+    }
+
+    fn picked(dst: Reg, low: (Operand, u8), high: (Operand, u8)) -> Inst {
+        let swaps = matches!(
+            (low.0, high.0),
+            (Operand::Reg { reg: p }, Operand::Reg { reg: q }) if p.id > q.id
+        );
+        let (first, second) = if same(low.0, high.0) {
+            (0, 0)
+        } else if swaps {
+            (2, 0)
+        } else {
+            (0, 2)
+        };
+        Inst::Lanes {
+            op: LaneOp::Pick {
+                low: low.1.wrapping_add(first),
+                high: high.1.wrapping_add(second),
+            },
+            w: Width::W32,
+            dst,
+            lhs: if swaps { high.0 } else { low.0 },
+            rhs: if swaps { low.0 } else { high.0 },
+        }
+    }
+
+    fn operand(&mut self, out: &mut Func, parts: &Parts, w: Width) -> Operand
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let g = self.group_with(parts, w);
+        if g != NONE {
+            return reg(self.groups[g as usize % GROUPS].word);
+        }
+        if let Some(number) = number_of(parts, w) {
+            return number;
+        }
+        let word = new_reg(out, Class::Float);
+        let fact = self.nfacts;
+        self.nfacts = fact.saturating_add(1);
+        self.plan.facts[fact % FACTS] = Fact {
+            w,
+            word,
+            parts: *parts,
+            exact: w == Width::W32 && self.lies_small(parts[0]) && self.lies_small(parts[1]),
+            is_low: false,
+        };
+        let made = if w == Width::W32 {
+            Tables::picked(word, self.side(parts[0]), self.side(parts[1]))
+        } else {
+            let low = self.scratch(out, BinOp::And, parts[0], word::mask(w));
+            let src = self.scratch(out, BinOp::Mul, low, lanes::units(w));
+            Inst::Move { dst: word, src }
+        };
+        let fact = (fact % FACTS) as u16;
+        self.push(out, made, Role::Makes { fact });
+        reg(word)
+    }
+
+    fn scratch(&mut self, out: &mut Func, op: BinOp, lhs: Operand, number: u64) -> Operand
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let dst = new_reg(out, Class::Int);
+        let made = Inst::Bin {
+            op,
+            s: Size::S64,
+            dst,
+            lhs,
+            rhs: imm(number),
+        };
+        self.push(out, made, Role::Scratch);
+        reg(dst)
+    }
+
+    fn counted(&mut self, out: &mut Func, op: VectorOp, w: Width, of: Operand, by: u64) -> Operand
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let dst = new_reg(out, Class::Float);
+        let made = Inst::Lanes {
+            op: LaneOp::Vector { op },
+            w,
+            dst,
+            lhs: of,
+            rhs: imm(by),
+        };
+        self.push(out, made, Role::Scratch);
+        reg(dst)
+    }
+
+    fn write_word(&mut self, out: &mut Func, set: &LaneSet, shape: Shape, nth: usize)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let group = self.groups[self.waiting.groups[nth % MOST] as usize % GROUPS];
+        let (lhs, rhs) = (
+            self.waiting.left[nth % MOST],
+            self.waiting.right[nth % MOST],
+        );
+        let (w, dst) = (group.w, group.word);
+        let made = match shape {
+            Shape::Both { op, .. } => Inst::Lanes {
+                op,
+                w,
+                dst,
+                lhs,
+                rhs,
+            },
+            Shape::Count { op, by, .. } if lanes::has(set, LaneOp::Vector { op }, w) => {
+                Inst::Lanes {
+                    op: LaneOp::Vector { op },
+                    w,
+                    dst,
+                    lhs,
+                    rhs: imm(by),
+                }
+            }
+            Shape::Count { .. } => Inst::Lanes {
+                op: LaneOp::Each { op: BinOp::Or },
+                w,
+                dst,
+                lhs,
+                rhs,
+            },
+            Shape::Move { .. } => Inst::Move { dst, src: lhs },
+            Shape::Load { addr } => Inst::Load {
+                w: Width::W64,
+                dst,
+                addr,
+            },
+            Shape::Halves { of } => Inst::Move { dst, src: reg(of) },
+            Shape::Other => {
+                let (low, high) = (reg(group.members[0]), reg(group.members[1]));
+                Tables::picked(dst, (low, 0), (high, 0))
+            }
+        };
+        self.push(out, made, Role::Makes { fact: group.fact });
+    }
+
+    fn level_of(&self, parts: &Parts, w: Width) -> u32 {
+        let mut level = 0;
+        for k in 0..lanes_of(w) {
+            let g = self.group_of(parts[k % LANES]);
+            if g != NONE {
+                level = level.max(self.groups[g as usize % GROUPS].level);
+            }
+        }
+        level
+    }
+
+    fn family_of(&self, a: Operand, fine: bool) -> u32 {
+        let g = self.group_of(a);
+        if g == NONE {
+            0
+        } else if fine {
+            self.groups[g as usize % GROUPS].kin
+        } else {
+            self.groups[g as usize % GROUPS].family
+        }
+    }
+
+    fn family_from(&self, shape: Shape, fine: bool) -> u32 {
+        let (a, b) = operands(shape);
+        let shift = if fine { 4 } else { 5 };
+        match shape {
+            Shape::Load { addr } => match addr.base {
+                Base::Reg { reg } => mixed(reg.id, (addr.disp >> shift).cast_unsigned()),
+                Base::Area => mixed(u32::MAX, (addr.disp >> shift).cast_unsigned()),
+            },
+            Shape::Both { .. } => mixed(self.family_of(a[0], fine), self.family_of(b[0], fine)),
+            Shape::Count { by, .. } => mixed(self.family_of(a[0], fine), (by % 64) as u32),
+            _ => self.family_of(a[0], fine),
+        }
+    }
+
+    fn lead_of(&self, group: Group) -> u32 {
+        for nth in 0..self.waiting.len {
+            let other = self.groups[self.waiting.groups[nth % MOST] as usize % GROUPS];
+            if other.level == group.level && other.kin == group.kin {
+                return other.lead;
+            }
+        }
+        group.rank
+    }
+
+    fn key(&self, g: u16) -> (u32, u32, u32, u32) {
+        let group = self.groups[g as usize % GROUPS];
+        (group.level, group.family, group.lead, group.rank)
+    }
+
+    /// Puts the group among those that wait, in the order of their keys.
+    fn wait(&mut self, g: u16, shape: Shape) {
+        let w = self.groups[g as usize % GROUPS].w;
+        let (a, b) = operands(shape);
+        let level = self.level_of(&a, w).max(self.level_of(&b, w));
+        self.groups[g as usize % GROUPS].level = level.saturating_add(1);
+        self.groups[g as usize % GROUPS].family = self.family_from(shape, false);
+        self.groups[g as usize % GROUPS].kin = self.family_from(shape, true);
+        let group = self.groups[g as usize % GROUPS];
+        if w == Width::W64 {
+            self.groups[g as usize % GROUPS].family = self.row_of(g) as u32;
+            self.groups[g as usize % GROUPS].kin = self.row_of(g) as u32;
+        }
+        self.groups[g as usize % GROUPS].rank = match shape {
+            Shape::Both { .. } | Shape::Count { .. } if w != Width::W64 => {
+                self.here(group.members[0])
+            }
+            _ => group.place as u32,
+        };
+        self.groups[g as usize % GROUPS].lead = self.lead_of(self.groups[g as usize % GROUPS]);
+        let mut moving = g;
+        for nth in 0..self.waiting.len {
+            let other = self.waiting.groups[nth % MOST];
+            if self.key(other) > self.key(moving) {
+                self.waiting.groups[nth % MOST] = moving;
+                moving = other;
+            }
+        }
+        self.waiting.groups[self.waiting.len % MOST] = moving;
+        self.waiting.len = self.waiting.len.saturating_add(1);
+    }
+
+    /// The end of the run of groups at the level of the first.
+    fn level_end(&self, first: usize) -> usize {
+        let level = self.key(self.waiting.groups[first % MOST]).0;
+        for nth in first..self.waiting.len {
+            if self.key(self.waiting.groups[nth % MOST]).0 != level {
+                return nth;
+            }
+        }
+        self.waiting.len
+    }
+
+    /// Writes one of the two shifts of a turn that the machine has no line for.
+    fn part_turn(&mut self, f: &Func, out: &mut Func, set: &LaneSet, nth: usize, down: bool)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let g = self.waiting.groups[nth % MOST];
+        let w = self.groups[g as usize % GROUPS].w;
+        let Some(Shape::Count { op, by, .. }) = self.shape(f, set, g) else {
+            return;
+        };
+        if lanes::has(set, LaneOp::Vector { op }, w) {
+            return;
+        }
+        let of = self.waiting.left[nth % MOST];
+        if down {
+            let rest = (word::bits(w) as u64).wrapping_sub(by);
+            self.waiting.right[nth % MOST] = self.counted(out, VectorOp::Shr, w, of, rest);
+        } else {
+            self.waiting.left[nth % MOST] = self.counted(out, VectorOp::Shl, w, of, by);
+        }
+    }
+
+    fn write_level(&mut self, f: &Func, out: &mut Func, set: &LaneSet, first: usize, end: usize)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        for nth in first..end {
+            let g = self.waiting.groups[nth % MOST];
+            let w = self.groups[g as usize % GROUPS].w;
+            if let Some(shape) = self.shape(f, set, g) {
+                let (a, b) = operands(shape);
+                self.waiting.left[nth % MOST] = self.operand(out, &a, w);
+                self.waiting.right[nth % MOST] = self.operand(out, &b, w);
+            }
+        }
+        for nth in first..end {
+            self.part_turn(f, out, set, nth, true);
+        }
+        for nth in first..end {
+            self.part_turn(f, out, set, nth, false);
+        }
+        for nth in first..end {
+            if let Some(shape) = self.shape(f, set, self.waiting.groups[nth % MOST]) {
+                self.write_word(out, set, shape, nth);
+            }
+        }
+    }
+
+    fn flush(&mut self, f: &Func, out: &mut Func, set: &LaneSet)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let mut done = 0;
+        for first in 0..self.waiting.len {
+            if first == done {
+                done = self.level_end(first);
+                self.write_level(f, out, set, first, done);
+            }
+        }
+        for nth in 0..self.waiting.len {
+            self.groups[self.waiting.groups[nth % MOST] as usize % GROUPS].level = 0;
+        }
+        self.waiting.len = 0;
+    }
+
+    /// The word from the member's lane up, in a new register.
+    fn shifted(&mut self, out: &mut Func, member: Operand) -> Reg
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let group = self.groups[self.group_of(member) as usize % GROUPS];
+        let dst = new_reg(out, Class::Int);
+        let by = (self.lane_at(member) as u64).wrapping_mul(word::bits(group.w) as u64);
+        let made = Inst::Bin {
+            op: BinOp::Shr,
+            s: Size::S64,
+            dst,
+            lhs: reg(group.word),
+            rhs: imm(by),
+        };
+        self.push(out, made, Role::Scratch);
+        dst
+    }
+
+    /// The upper lane in both, for the next walk to give to what reads the low lane alone.
+    fn lower(&mut self, out: &mut Func, word: Reg)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let made = Inst::Lanes {
+            op: LaneOp::Pick { low: 1, high: 1 },
+            w: Width::W32,
+            dst: new_reg(out, Class::Float),
+            lhs: reg(word),
+            rhs: reg(word),
+        };
+        self.push(out, made, Role::Scratch);
+    }
+
+    fn take(&mut self, f: &Func, out: &mut Func, member: Reg)
+        requires { Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        let group = self.groups[self.group_of(reg(member)) as usize % GROUPS];
+        let made = if f.classes[member.id as usize % REGS] == Class::Float {
+            if self.lane_at(reg(member)) == 1 {
+                self.lower(out, group.word);
+            }
+            Inst::Lanes {
+                op: LaneOp::Pick {
+                    low: (self.lane_at(reg(member)) % LANES) as u8,
+                    high: 2,
+                },
+                w: Width::W32,
+                dst: member,
+                lhs: reg(group.word),
+                rhs: imm(0),
+            }
+        } else {
+            Inst::Zext {
+                from: group.w,
+                dst: member,
+                src: self.shifted(out, reg(member)),
+            }
+        };
+        self.push(out, made, Role::Taken);
+    }
+
+    fn take_listed(&mut self, f: &Func, out: &mut Func, list: &Regs)
+        requires { Sized out.old × Room_ list.now }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        for k in 0..list.len {
+            if self.group_of(reg(list.regs[k])) != NONE && !self.is_kept(reg(list.regs[k])) {
+                self.take(f, out, list.regs[k]);
+            }
+        }
+    }
+
+    fn names_member(&self, list: &Regs) -> bool
+        requires { Room_ list.now }
+    {
+        let mut any = false;
+        for k in 0..list.len {
+            any |= self.group_of(reg(list.regs[k])) != NONE && !self.is_kept(reg(list.regs[k]));
+        }
+        any
+    }
+
+    pub fn keep(&mut self, f: &Func, out: &mut Func, row: u32)
+        requires { Good f.now × (row < f.now.ninsts) × Sized out.old }
+        ensures { Sized out.new × RowsGrew out.old out.new }
+    {
+        self.plan.roles[out.ninsts % INSTS] = Role::Kept;
+        copy_row(f, out, row);
+    }
+
+    fn write_row(&mut self, f: &Func, out: &mut Func, set: &LaneSet, row: u32, list: &mut Regs)
+        requires { Good f.now × (row < f.now.ninsts) × Sized out.old × Room_ list.old }
+        ensures { Sized out.new × RowsGrew out.old out.new × Room_ list.new }
+    {
+        let inst = line(f, row);
+        let stays = !self.is_covered(f, set, inst);
+        list_reads(f, row, list);
+        let writes_again = match dst_of(&inst) {
+            Some(dst) => self.writers[dst.id as usize % REGS] > 1,
+            None => !check_reshape::is_nop(&inst),
+        };
+        if writes_again || writes_memory(&inst) || (stays && self.names_member(list)) {
+            self.flush(f, out, set);
+        }
+        if let Inst::Store { w, addr, src } = inst
+            && self.stores_part(inst)
+        {
+            reads(
+                f,
+                &Inst::Lea {
+                    dst: Reg { id: 0 },
+                    addr,
+                },
+                list,
+            );
+            self.take_listed(f, out, list);
+            let src = reg(self.shifted(out, src));
+            return self.push(out, Inst::Store { w, addr, src }, Role::Kept);
+        }
+        if let Some((low, high)) = self.joins(f, inst)
+            && let Some(dst) = dst_of(&inst)
+        {
+            self.flush(f, out, set);
+            self.keep(f, out, row);
+            let word = new_reg(out, Class::Float);
+            let made = Tables::picked(word, self.side(low), self.side(high));
+            self.push(out, made, Role::Scratch);
+            let src = reg(word);
+            return self.push(out, Inst::Move { dst, src }, Role::Taken);
+        }
+        if stays {
+            self.take_listed(f, out, list);
+        }
+        self.keep(f, out, row);
+        let Some(dst) = dst_of(&inst) else {
+            return;
+        };
+        let g = self.group_of(reg(dst));
+        if g != NONE
+            && let Some(span) = self.span(g)
+            && end_of(span) == row
+            && let Some(shape) = self.shape(f, set, g)
+        {
+            if self.waiting.len >= MOST {
+                self.flush(f, out, set);
+            }
+            self.wait(g, shape);
+        }
+    }
+
+    pub fn write_block(&mut self, f: &Func, out: &mut Func, set: &LaneSet, b: Label)
+        requires { Good f.now × (b.id < f.now.nblocks) × Sized out.old }
+        ensures { Sized out.new }
+    {
+        let mut list = Regs::new();
+        let insts = f.blocks[b.id as usize].insts;
+        self.enter(f, insts);
+        self.waiting.len = 0;
+        build::start(out, b);
+        for row in insts.first..insts.first + insts.len {
+            self.write_row(f, out, set, row, &mut list);
+        }
+        self.flush(f, out, set);
+        list_end(f, b.id as usize, &mut list);
+        self.take_listed(f, out, &list);
+        let term = edit::copy_term(f, out, f.blocks[b.id as usize].term);
+        build::end(out, b, term);
+    }
+}

@@ -1,0 +1,483 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Registers, pieces and locals that exist.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label, Run
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mid.types use Addr, Base, Index, Operand as Word, Reg-Type as Reg, Test-Type as Test
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from Rattle.mir.types use
+    body-Statement as Statement-variants, rvalue-FunctionRef as FunctionRef-variants,
+    rvalue-GenericArg as GenericArg, rvalue-Operand as Operand, rvalue-Projection as Projection,
+    rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+from Rattle.std.specs.Collections.Hashed use entries
+from Rattle.to_mid.specs.Internal.Calls.Usable use unusable
+from Rattle.to_mid.specs.Internal.Inputs use inputs_in
+from Rattle.to_mid.specs.Internal.Labels use
+    are_waiting, besides, is_among, open_labels, strays, without
+from Rattle.to_mid.specs.Internal.Shared.Chains use is_open_in
+from Rattle.to_mid.specs.Internal.Symbols use misnumbered
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, loans-Loan as Loan,
+    operator-long-Long as Long, place-address-Movement as Movement, shared-Shared as Shared,
+    shared-place-Located as Located, value-Piece as Piece, value-Source as Source,
+    value-Value as Value
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all, is_some
+use RattleLanguage.Syntax as Mir
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option as prelude-Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## Lists, by the registers or pieces that they need
+
+abbrev pub greatest : {A : Type 0} → (A → ℕ) → List A → ℕ
+greatest _ [] = 0
+greatest size (first ∷ rest) = max (size first) (greatest size rest)
+
+abbrev pub needed_by : Word → ℕ
+needed_by (Word.Reg register) = suc register.id
+needed_by (Word.Imm _) = 0
+
+abbrev pub needed_by_any : prelude-Option Reg → ℕ
+needed_by_any (Some register) = suc register.id
+needed_by_any None = 0
+
+abbrev pub pieces_needed_by : Value → ℕ
+pieces_needed_by value = elim value.source [ Source.Pieces run ↦ run.first + run.len | _ ↦ 0 ]
+
+abbrev pub needed_by_base : Base → ℕ
+needed_by_base (Base.Reg register) = suc register.id
+needed_by_base Base.Area = 0
+
+abbrev pub needed_by_index : Index → ℕ
+needed_by_index (Index.Scaled register _) = suc register.id
+needed_by_index Index.None = 0
+
+abbrev pub needed_by_test : Test → ℕ
+needed_by_test (Test.Int _ _ left right) = max (needed_by left) (needed_by right)
+needed_by_test (Test.Float _ _ left right) = max (suc left.id) (suc right.id)
+
+abbrev pub needed_by_source : Source → ℕ
+needed_by_source (Source.Memory address) =
+    max (needed_by_base address.base) (needed_by_index address.index)
+needed_by_source _ = 0
+
+abbrev pub needed_by_movement : Movement → ℕ
+needed_by_movement (Movement.Steps steps _) = needed_by steps
+needed_by_movement _ = 0
+
+abbrev pub needed_by_value : Value → ℕ
+needed_by_value value = needed_by_source value.source
+
+-- One for a constant, which has no bytes to replace.
+abbrev pub constants_in : Value → ℕ
+constants_in value = elim value.source [ Source.Bits _ ↦ 1 | _ ↦ 0 ]
+
+-- Zero if the value has pieces or lies in memory, from its start, as a local's home does.
+abbrev pub unhoused : Value → ℕ
+unhoused value = constants_in value + value.start
+
+abbrev pub needed_by_register : Reg → ℕ
+needed_by_register register = suc register.id
+
+abbrev pub needed_by_part : ℕ × Value → ℕ
+needed_by_part part = needed_by_value part.1
+
+abbrev pub pieces_needed_by_part : ℕ × Value → ℕ
+pieces_needed_by_part part = pieces_needed_by part.1
+
+-- Where a value ends in its source.
+abbrev pub end_of : Value → ℕ
+end_of value = value.start + value.size
+
+abbrev pub end_of_part : ℕ × Value → ℕ
+end_of_part part = max (part.0 + part.1.size) (end_of part.1)
+
+-- No local is larger, and a slice of one adds an offset and a size within that.
+abbrev pub largest_value : ℕ
+largest_value = 2 ^ 31 - 1
+
+-- In bytes. A larger local lives in memory.
+abbrev pub largest_in_registers : ℕ
+largest_in_registers = 2048
+
+abbrev pub latest_end : ℕ
+latest_end = 2 ^ 32 - 1
+
+abbrev pub IsWhole : Value → Type 0
+IsWhole value = (value.start ≡ 0) × (value.size ≤ largest_value)
+
+abbrev pub IsAssignable : Value → Type 0
+IsAssignable value = constants_in value ≡ 0
+
+abbrev pub depth_of : Addr → ℕ
+depth_of address = elim address.disp [ pos offset ↦ offset | negsuc _ ↦ 0 ]
+
+abbrev pub is_small : Piece → Bool
+is_small piece = leb piece.size 8 && leb piece.offset largest_value
+
+-- Zero if each piece is small and has its register, and the area has what is in use.
+unfoldable pub flaws : List Piece → (registers depth area : ℕ) → ℕ
+flaws pieces registers depth area =
+    (greatest (λ (piece : Piece). suc piece.reg.id) pieces - registers)
+    + cond (all is_small pieces) 0 1
+    + (depth - area)
+
+abbrev pub flaws_of : Builder → ℕ
+flaws_of builder =
+    flaws builder.pieces (count builder) builder.depth builder.graph.area
+    + strays builder.ended builder.block (length builder.graph.blocks)
+    + misnumbered builder.graph.symbols (entries builder.addresses)
+    + unusable builder.graph.locations builder.graph.callees
+
+abbrev pub open_in : Builder → List ℕ
+open_in builder = open_labels builder.ended builder.block
+
+-- ## The builder
+
+abbrev pub IsSound : Builder → Type 0
+IsSound builder = flaws_of builder ≡ 0
+
+abbrev pub HasNoCode : Builder → Type 0
+HasNoCode builder = (builder.ended ≡ []) × (open_in builder ≡ []) × (builder.graph.callees ≡ [])
+
+abbrev pub Expands : (old new : Builder) → Type 0
+Expands old new =
+    (count old ≤ count new)
+    × (length old.pieces ≤ length new.pieces)
+    × (old.graph.area ≤ new.graph.area)
+    × (flaws_of new ≤ flaws_of old)
+
+abbrev pub CallsNothing : (old new : Builder) → Type 0
+CallsNothing old new = new.graph.callees ≡ old.graph.callees
+
+-- It binds the labels that it makes, and no other.
+abbrev pub Calls : (old new : Builder) → Type 0
+Calls old new = Expands old new × (open_in new ≡ open_in old)
+
+abbrev pub Grows : (old new : Builder) → Type 0
+Grows old new = Expands old new × (open_in new ≡ open_in old) × CallsNothing old new
+
+abbrev pub IsOpen : Builder → Label → Type 0
+IsOpen builder label = is_among label.id (open_in builder) ≡ true
+
+abbrev pub Opens : (old new : Builder) → Label → Type 0
+Opens old new label =
+    Expands old new
+    × (open_in new ≡ label.id ∷ open_in old)
+    × (is_among label.id (open_in old) ≡ false)
+
+abbrev pub Closes : (old new : Builder) → Label → Type 0
+Closes old new label = Expands old new × (open_in new ≡ without label.id (open_in old))
+
+mod _ (builder : Builder) where
+  abbrev pub Has : Word → Type 0
+  Has word = needed_by word ≤ count builder
+
+  abbrev pub HasSoMany : (registers : ℕ) → Type 0
+  HasSoMany registers = registers ≤ count builder
+
+  abbrev pub HasRegister : Reg → Type 0
+  HasRegister register = register.id < count builder
+
+  abbrev pub HasAddress : Addr → Type 0
+  HasAddress address =
+      (needed_by_base address.base ≤ count builder)
+      × (needed_by_index address.index ≤ count builder)
+
+  abbrev pub HasTest : Test → Type 0
+  HasTest test = needed_by_test test ≤ count builder
+
+  abbrev pub HasLong : Long → Type 0
+  HasLong long = Has long.low × Has long.high
+
+  abbrev pub HasOpen : Located → Type 0
+  HasOpen it = Has it.pointer × Has it.table × Has it.own
+
+  abbrev pub HasWords : List Word → Type 0
+  HasWords words = greatest needed_by words ≤ count builder
+
+  abbrev pub HasValue : Value → Type 0
+  HasValue value =
+      IsSound builder
+      × (pieces_needed_by value ≤ length builder.pieces)
+      × (needed_by_source value.source ≤ count builder)
+      × (end_of value ≤ latest_end)
+
+  abbrev pub HasRegisters : List Reg → Type 0
+  HasRegisters registers = greatest needed_by_register registers ≤ count builder
+
+  abbrev pub HasValues : List Value → Type 0
+  HasValues values =
+      IsSound builder
+      × (greatest pieces_needed_by values ≤ length builder.pieces)
+      × (greatest needed_by_value values ≤ count builder)
+      × (greatest end_of values ≤ largest_value)
+
+  abbrev pub HasEachPart : List (ℕ × Value) → Type 0
+  HasEachPart parts =
+      IsSound builder
+      × (greatest pieces_needed_by_part parts ≤ length builder.pieces)
+      × (greatest needed_by_part parts ≤ count builder)
+      × (greatest end_of_part parts ≤ latest_end)
+
+  abbrev pub HasMovement : Movement → Type 0
+  HasMovement movement = needed_by_movement movement ≤ count builder
+
+  abbrev pub HasAnyWord : prelude-Option Word → Type 0
+  HasAnyWord (Some word) = Has word
+  HasAnyWord None = Unit
+
+  abbrev pub HasAnyAddress : prelude-Option Addr → Type 0
+  HasAnyAddress (Some address) = HasAddress address
+  HasAnyAddress None = Unit
+
+  abbrev pub HasAnyRoom : {A : Type 0} → prelude-Option (Addr × A) → Type 0
+  HasAnyRoom (Some room) = HasAddress room.0
+  HasAnyRoom None = Unit
+
+  abbrev pub HasPiece : Piece → Type 0
+  HasPiece piece = HasRegister piece.reg × (is_small piece ≡ true)
+
+  abbrev pub HasRun : Run → Type 0
+  HasRun run = IsSound builder × (run.first + run.len ≤ length builder.pieces)
+
+  abbrev pub AreHomes : List Value → Type 0
+  AreHomes homes =
+      (greatest pieces_needed_by homes ≤ length builder.pieces)
+      × (greatest needed_by_value homes ≤ count builder)
+      × (greatest unhoused homes ≡ 0)
+      × (greatest end_of homes ≤ largest_value)
+
+  abbrev pub IsAfter : Word → Type 0
+  IsAfter word = count builder < needed_by word
+
+  abbrev pub AreAfter : Long → Type 0
+  AreAfter long = IsAfter long.low × IsAfter long.high
+
+  abbrev pub HasAny : prelude-Option Reg → Type 0
+  HasAny register = needed_by_any register ≤ count builder
+
+-- One more word, for any builder that has them all.
+abbrev pub AddsWord : (old new : List Word) → Word → Type 0
+AddsWord old new word = greatest needed_by new ≤ max (greatest needed_by old) (needed_by word)
+
+mod _ (old new : Builder) where
+  abbrev pub Makes : Word → Type 0
+  Makes it = Grows old new × Has new it
+
+  abbrev pub MakesRegister : Reg → Type 0
+  MakesRegister it = Grows old new × HasRegister new it
+
+  abbrev pub MakesAddress : Addr → Type 0
+  MakesAddress it = Grows old new × HasAddress new it
+
+  abbrev pub MakesTest : Test → Type 0
+  MakesTest it = Grows old new × HasTest new it
+
+  abbrev pub MakesLong : Long → Type 0
+  MakesLong it = Grows old new × HasLong new it
+
+  abbrev pub MakesValue : Value → Type 0
+  MakesValue it = Grows old new × HasValue new it
+
+  abbrev pub MakesWords : List Word → Type 0
+  MakesWords it = Grows old new × HasWords new it
+
+  abbrev pub CallsFor : Word → Type 0
+  CallsFor it = Calls old new × Has new it
+
+-- ## The pass
+
+-- Zero if the type has a layout.
+unfoldable pub lacks : Layouts → Ty → ℕ
+lacks layouts ty = cond (is_some ((answers_of layouts).shape ty)) 0 1
+
+-- By how much the type is too large for a local. Only a term's can be.
+unfoldable pub oversize : Layouts → Mir.Ty → ℕ
+oversize layouts (Mir.generic term) = elim ((answers_of layouts).shape (Ty.Term term)) [
+  | Some shape ↦ ((answers_of layouts).layout shape).size - largest_value
+  | None ↦ 0
+]
+oversize _ _ = 0
+
+-- Zero if a local may have the type.
+abbrev pub unfit : Layouts → Ty → ℕ
+unfit layouts ty = lacks layouts ty + oversize layouts (ty_of ty)
+
+-- How many locals there must be for these to borrow.
+abbrev pub borrowers : List Loan → ℕ
+borrowers = greatest λ loan. suc loan.local
+
+abbrev pub returning_in : Shared → ℕ
+returning_in shared = elim shared.returning [ Some loans ↦ borrowers loans | None ↦ 0 ]
+
+abbrev pub IsSet : Lowering → Type 0
+IsSet pass =
+    IsSound pass.out
+    × ((2 * length pass.types ≤ pass.reserved) × (pass.reserved ≤ count pass.out))
+    × (length pass.homes ≡ length pass.types)
+    × AreHomes pass.out pass.homes
+    × (HasAny pass.out pass.table × HasAny pass.out pass.result_address)
+    × (are_waiting pass.resume_points (open_in pass.out) ≡ true)
+    × (greatest (unfit pass.layouts.now) pass.types ≡ 0)
+    × (borrowers pass.loans ≤ length pass.types)
+    × (length pass.types ≤ length pass.unread)
+
+-- The function's own table isn't in an earlier register.
+abbrev pub table_from : Lowering → ℕ
+table_from pass = elim pass.table [ Some register ↦ register.id | None ↦ count pass.out ]
+
+abbrev pub GoesOn : (old new : Lowering) → Type 0
+GoesOn old new =
+    IsSet new
+    × Expands old.out new.out
+    × ((new.types ≡ old.types) × (new.homes ≡ old.homes) × (new.layouts ≡ old.layouts))
+    × (table_from old ≤ table_from new)
+
+abbrev pub Stays : (old new : Lowering) → Type 0
+Stays old new =
+    GoesOn old new
+    × (open_in new.out ≡ open_in old.out)
+    × ((new.resume_points ≡ old.resume_points) × (new.exits ≡ old.exits))
+
+-- It needs no callee and no table.
+abbrev pub OnlyMoves : (old new : Lowering) → Type 0
+OnlyMoves old new = Stays old new × CallsNothing old.out new.out × (new.table ≡ old.table)
+
+-- The open labels that MIR's labels don't stand for.
+abbrev pub waiting_in : Lowering → List ℕ
+waiting_in pass = besides pass.resume_points (open_in pass.out)
+
+abbrev pub IsWaiting : Lowering → Label → Type 0
+IsWaiting pass label = is_among label.id (waiting_in pass) ≡ true
+
+-- It may also bind where a coroutine resumes.
+abbrev pub Proceeds : (old new : Lowering) → Type 0
+Proceeds old new = GoesOn old new × (waiting_in new ≡ waiting_in old)
+
+-- ## Locals, by the greatest that is named and one more
+
+abbrev pub named_by : Operand → ℕ
+named_by (Operand.Copy local) = suc local
+named_by _ = 0
+
+abbrev pub named_by_step : Projection → ℕ
+named_by_step (Projection.Element index) = named_by index
+named_by_step (Projection.Further distance) = named_by distance
+named_by_step _ = 0
+
+abbrev pub named_by_place : Place → ℕ
+named_by_place place = max (named_by place.pointer) (greatest named_by_step place.projections)
+
+abbrev pub named_by_argument : GenericArg → ℕ
+named_by_argument (GenericArg.Known _) = 0
+named_by_argument (GenericArg.FromTable table) = named_by table
+named_by_argument (GenericArg.TablePart table _) = named_by table
+
+abbrev pub named_by_callee : FunctionRef → ℕ
+named_by_callee (FunctionRef-variants.Function _ arguments) = greatest named_by_argument arguments
+named_by_callee (FunctionRef-variants.Method table _ _ arguments) =
+    max (named_by_argument table) (greatest named_by_argument arguments)
+named_by_callee (FunctionRef-variants.Indirect pointer) = named_by pointer
+named_by_callee (FunctionRef-variants.IndirectC pointer) = named_by pointer
+
+abbrev pub named_by_rvalue : Rvalue → ℕ
+named_by_rvalue (Rvalue-variants.Operand it) = named_by it
+named_by_rvalue (Rvalue-variants.Unary _ _ it) = named_by it
+named_by_rvalue (Rvalue-variants.Binary _ _ left right) = max (named_by left) (named_by right)
+named_by_rvalue (Rvalue-variants.MulAdd _ _ first second third) =
+    max (named_by first) (max (named_by second) (named_by third))
+named_by_rvalue (Rvalue-variants.Cast _ _ it) = named_by it
+named_by_rvalue (Rvalue-variants.TruncatingCast _ _ it) = named_by it
+named_by_rvalue (Rvalue-variants.SaturatingCast _ _ it) = named_by it
+named_by_rvalue (Rvalue-variants.BitCast _ _ it) = named_by it
+named_by_rvalue (Rvalue-variants.RoundingCast _ _ _ it) = named_by it
+named_by_rvalue (Rvalue-variants.ChooseBits _ it) = named_by it
+named_by_rvalue (Rvalue-variants.Construct _ _ fields) = greatest named_by fields
+named_by_rvalue (Rvalue-variants.Extract it _ _) = named_by it
+named_by_rvalue (Rvalue-variants.VariantOf it) = named_by it
+named_by_rvalue (Rvalue-variants.Load place) = named_by_place place
+named_by_rvalue (Rvalue-variants.AddressOf place) = named_by_place place
+named_by_rvalue (Rvalue-variants.VariantAt place) = named_by_place place
+named_by_rvalue (Rvalue-variants.SizeFrom table) = named_by_argument table
+named_by_rvalue (Rvalue-variants.AlignFrom table) = named_by_argument table
+named_by_rvalue (Rvalue-variants.IsSame left right) =
+    max (named_by_argument left) (named_by_argument right)
+named_by_rvalue (Rvalue-variants.FunctionPointer callee) = named_by_callee callee
+named_by_rvalue (Rvalue-variants.Intrinsic _ operands) = greatest named_by operands
+named_by_rvalue _ = 0
+
+-- Apart from the statements inside it.
+abbrev pub named_by_leaf : Statement → ℕ
+named_by_leaf (Statement-variants.Assign local value) = max (suc local) (named_by_rvalue value)
+named_by_leaf (Statement-variants.Store place value) = max (named_by_place place) (named_by value)
+named_by_leaf (Statement-variants.Vector local operation) =
+    max (suc local) (greatest named_by (inputs_in local operation))
+named_by_leaf (Statement-variants.Bulk local _ operands) =
+    max (suc local) (greatest named_by operands)
+named_by_leaf (Statement-variants.Call local callee operands) =
+    max (suc local) (max (named_by_callee callee) (greatest named_by operands))
+named_by_leaf (Statement-variants.ReadConstant local table _ _) =
+    max (suc local) (named_by_argument table)
+named_by_leaf (Statement-variants.WithStorage local _ _) = suc local
+named_by_leaf (Statement-variants.Cond condition _ _) = named_by condition
+named_by_leaf (Statement-variants.Switch value _ _) = named_by value
+named_by_leaf (Statement-variants.Return value) = named_by value
+named_by_leaf _ = 0
+
+abbrev pub Knows : Lowering → (named : ℕ) → Type 0
+Knows pass named = named ≤ length pass.types
+
+-- ## The frame of a generic function
+
+-- Zero if the table has a term for each open type.
+unfoldable pub unlisted : Layouts → List Ty → (table : List (prelude-Option ℕ)) → ℕ
+unlisted layouts (ty ∷ types) (term ∷ terms) =
+    (cond (is_open_in layouts ty) 1 0 - cond (is_some term) 1 0) + unlisted layouts types terms
+unlisted _ _ _ = 0
+
+abbrev pub unlisted_in : Lowering → Shared → ℕ
+unlisted_in pass shared = unlisted pass.layouts.now shared.types shared.frame.buffers.open_terms
+
+abbrev pub HoldsFrame : Lowering → Shared → Type 0
+HoldsFrame pass shared =
+    (shared.is_generic ≡ true)
+    × HasRegister pass.out shared.frame.pointer
+    × (length pass.types ≤ length shared.types)
+    × (length pass.types ≤ length shared.frame.buffers.open_terms)
+    × (length pass.types ≤ length shared.fixed)
+    × (returning_in shared ≤ length pass.types)
+    × (unlisted_in pass shared ≡ 0)
+
+abbrev pub HasFrame : Lowering → Shared → Type 0
+HasFrame pass shared =
+    (cond shared.is_generic (suc shared.frame.pointer.id) 0 ≤ count pass.out)
+    × (cond shared.is_generic (length pass.types) 0 ≤ length shared.types)
+    × (cond shared.is_generic (length pass.types) 0 ≤ length shared.frame.buffers.open_terms)
+    × (cond shared.is_generic (length pass.types) 0 ≤ length shared.fixed)
+    × (returning_in shared ≤ length pass.types)
+    × (cond shared.is_generic (unlisted_in pass shared) 0 ≡ 0)
+
+abbrev pub KeepsFrame : Lowering → (old new : Shared) → Type 0
+KeepsFrame pass old new = HasFrame pass new × (new.is_generic ≡ old.is_generic)
+
+abbrev pub named_by_field : prelude-Option (ℕ × Operand) → ℕ
+named_by_field (Some field) = named_by field.1
+named_by_field None = 0
+
+abbrev pub named_by_any_place : prelude-Option Place → ℕ
+named_by_any_place (Some place) = named_by_place place
+named_by_any_place None = 0

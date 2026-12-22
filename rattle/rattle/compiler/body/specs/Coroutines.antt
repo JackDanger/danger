@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a coroutine means: a frame, and the functions that create, poll, finish and drop it.
+--
+-- The frame starts with a state. That is 0 until the first poll, and then the number of an `await`.
+-- It holds every variable itself, so it is generic in the function's parameters, like any struct.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.body.specs.Erasure use LangItems, erase, erase_table
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use Convention, in_order, plain, single, ◌+++◌, ◌≔◌
+from Rattle.body.specs.Syntax use
+    Body, Coroutine, Function, Note, Statement, Variable, await, finds, home_of, in_frame,
+    statements, type_of, variable
+from Rattle.body.specs.Types use Ty, Witness
+from RattleDenotation.Coroutine use resumed
+from RattleLanguage.Options use any, bind, traverse, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, copy
+from native.Bool use eqb, ltb
+from native.List use drop as all_but, get_elem?, get_or, length, take
+from std.Bool use cond, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record StateMachine : Type 0 where
+  pub frame : Mir.TypeDefinition
+  pub create : Mir.Function  -- from the captures
+  pub poll : Mir.Function  -- from pointers to the frame and the context
+  pub finish : Mir.Function  -- from a pointer to the frame
+  pub drop : Option Mir.Function  -- likewise, unless it is linear
+
+abbrev pub position : Variable → List (List Variable) → Option ℕ
+position _ [] = none
+position x (first ∷ rest) =
+    cond (any (eqb x) first) (some 0) (bind (position x rest) λ index. some (index + 1))
+
+-- A slot that starts with a parameter is in that parameter's field, and leaves its own unused.
+abbrev pub field_of : (parameter_count : ℕ) (slots : List (List Variable)) (slot : ℕ) → ℕ
+field_of count slots slot =
+    let first = get_or (get_or slots slot []) 0 count in cond (ltb first count) first slot
+
+abbrev pub members : List (Ty × List Variable) → List Variable
+members [] = []
+members ((_, xs) ∷ rest) = xs ++ members rest
+
+-- What each `await` keeps, and what canceling it runs.
+abbrev pub awaits : List Statement → List (List Variable × Body)
+awaits [] = []
+awaits (await _ _ _ _ _ kept on_cancel ∷ rest) = (kept, on_cancel) ∷ awaits rest
+awaits (_ ∷ rest) = awaits rest
+
+abbrev pub u32 : Mir.Ty
+u32 = Mir.int Mir.u32
+
+abbrev pub return_unit : Mir.Body
+return_unit = single (Mir.return (Mir.constant Mir.unit 0))
+
+mod _ (lang : LangItems) (c : Coroutine) where
+  abbrev pub f : Function
+  f = c.function
+
+  abbrev pub mir_ty : Ty → Mir.Ty
+  mir_ty = erase lang f.table
+
+  abbrev pub parameters : List Variable
+  parameters = take f.parameter_count c.fields
+
+  abbrev pub finished : ℕ
+  finished = length (awaits (statements f.body)) + 1
+
+  -- In `poll` and `drop`, local 0 points to the frame and local 1 to the context.
+
+  abbrev pub shifted : Convention
+  shifted = record plain { first_variable = 2 }
+
+  abbrev pub local_of : Variable → Local
+  local_of = Lower.local_of lang f shifted
+
+  abbrev pub cursor : Local
+  cursor = Lower.cursor_local lang f shifted
+
+  abbrev pub tag : Local
+  tag = Lower.tag_local lang f shifted
+
+  abbrev pub locals : List Mir.Ty
+  locals = Lower.local_types lang f shifted
+
+  abbrev pub with_flags : List Variable → List Variable
+  with_flags xs = xs ++ Lower.flags_of lang f shifted xs
+
+  -- The frame has the state, the unshared variables, the flags, and then the shared fields.
+
+  abbrev pub unshared : List Variable
+  unshared = c.fields ++ Lower.flags_of lang f shifted (c.fields ++ members c.shared)
+
+  abbrev pub frame_field : (index : ℕ) → Mir.Place
+  frame_field = Mir.field_of (Mir.deref (copy 0) (mir_ty c.frame)) 0
+
+  abbrev pub slots : List (List Variable)
+  slots = map (λ y. [ y ]) unshared ++ map (λ (it : Ty × List Variable). it.1) c.shared
+
+  abbrev pub field_for : Variable → Option Mir.Place
+  field_for x =
+      bind (position x slots) λ slot. some (frame_field (field_of f.parameter_count slots slot + 1))
+
+  abbrev pub field_type : Variable → Option Mir.Ty
+  field_type x = do
+    stored ← elim (home_of f x) [
+      | some in_frame ↦ bind (type_of f (variable x)) λ ty. some (mir_ty ty)
+      | _ ↦ get_elem? locals x
+    ]
+    some (cond (ltb x f.parameter_count) stored (Mir.maybe_uninit stored))
+
+  abbrev pub set_state : ℕ → Mir.Body
+  set_state state = single (Mir.store (frame_field 0) (Mir.constant u32 state))
+
+  abbrev pub save : Variable → Option Mir.Body
+  save x = bind (field_for x) λ slot. bind (get_elem? locals x) λ ty. some (elim (home_of f x) [
+    | some in_frame ↦ Mir.skip
+    | _ ↦
+        cursor ≔ Mir.address_of slot
+        +++ single (Mir.store (Mir.deref (copy cursor) ty) (copy (local_of x)))
+  ])
+
+  abbrev pub restore : Variable → Option Mir.Body
+  restore x = bind (field_for x) λ slot. bind (get_elem? locals x) λ ty. some (elim (home_of f x) [
+    | some in_frame ↦ local_of x ≔ Mir.address_of slot
+    | _ ↦ cursor ≔ Mir.address_of slot +++ local_of x ≔ Mir.load (Mir.deref (copy cursor) ty)
+  ])
+
+  abbrev pub restore_all : List Variable → Option Mir.Body
+  restore_all kept = in_order (map restore (with_flags kept))
+
+  -- The local has this address already. Making it again lets a backend omit most of `restore`'s.
+  abbrev pub lower_note : Note → Option Mir.Body
+  lower_note (finds x) = elim (home_of f x) [
+    | some in_frame ↦ bind (field_for x) λ slot. some (local_of x ≔ Mir.address_of slot)
+    | _ ↦ some Mir.skip
+  ]
+  lower_note _ = some Mir.skip
+
+  -- Polling. `Poll` is `Pending` and then `Ready`.
+
+  abbrev pub return_poll : (variant : ℕ) → List Mir.Operand → Mir.Body
+  return_poll variant fields =
+      let result = local_of (length locals) in
+      result ≔ Mir.construct (mir_ty c.poll) variant fields +++ single (Mir.return (copy result))
+
+  -- Only a resume enters this branch. All that is in memory is kept, and `polled` isn't.
+  abbrev pub if_resumed : (state : ℕ) (kept : List Variable) → Option Mir.Body
+  if_resumed state kept =
+      bind (in_order [ some (single (Mir.label state)), restore_all kept ])
+        λ inside. some (single (Mir.Statement.cond (Mir.constant Mir.bool 0) inside Mir.skip))
+
+  abbrev pub if_pending : (state : ℕ) (saving : Option Mir.Body) → Option Mir.Body
+  if_pending state saving = in_order [ saving, some (set_state state), some (return_poll 0 []) ]
+
+  -- It saves only to suspend.
+  abbrev pub lower_await : (destination future polled : Variable)
+      → Witness
+      → (state : ℕ) (kept : List Variable) → Option Mir.Body
+  lower_await destination future polled witness state kept =
+      let method = λ (index : ℕ). Lower.method_ref lang f shifted witness lang.future index [] in
+      bind (if_pending state (in_order (map save (with_flags kept)))) λ suspending.
+        in_order [ if_resumed state kept,
+          some (
+            single (Mir.call (local_of polled) (method 0) [ copy (local_of future), copy 1 ])
+            +++ tag ≔ Mir.variant_of (copy (local_of polled))
+            +++ single (Mir.switch (copy tag) (Mir.arm [ 0 ] suspending (Mir.otherwise Mir.skip)))
+            +++ local_of destination ≔ Mir.extract (copy (local_of polled)) 1 0
+            +++ single (
+                Mir.call (Lower.unit_local lang f shifted) (method 1) [ copy (local_of future) ])) ]
+
+  abbrev pub convention : Convention
+  convention = record shifted {
+    frame_field = field_for;
+    on_note = lower_note;
+    on_return = λ value. set_state finished +++ return_poll 1 [ value ];
+    on_await = lower_await;
+  }
+
+  abbrev pub poll : Option Mir.Function
+  poll =
+      bind (in_order [ restore_all parameters, Lower.lower_body lang f convention f.body ]) λ body.
+        some (resumed (record {
+          function = record {
+            generics = erase_table lang f.table;
+            parameters = [ Mir.non_null, Mir.non_null ];
+            result = mir_ty c.poll;
+            variables = locals ++ [ mir_ty c.poll ];
+            body = single (Mir.label 0) +++ body;
+          };
+          tag = frame_field 0;
+          tag_local = tag;
+          label_count = finished;
+        }))
+
+  -- A frame that has returned holds nothing.
+  abbrev pub finish : Mir.Function
+  finish = record {
+    generics = erase_table lang f.table;
+    parameters = [ Mir.non_null ];
+    result = Mir.unit;
+    variables = [];
+    body = return_unit;
+  }
+
+  -- Dropping
+
+  abbrev pub cancel_from : (state : ℕ) → List (List Variable × Body) → Option Mir.Arms
+  cancel_from _ [] = some (Mir.otherwise return_unit)
+  cancel_from state ((kept, on_cancel) ∷ rest) = do
+    body ← in_order [ restore_all kept, Lower.lower_body lang f convention on_cancel ]
+    others ← cancel_from (state + 1) rest
+    some (Mir.arm [ state ] (body +++ return_unit) others)
+
+  abbrev pub drop : Option Mir.Function
+  drop = bind (cancel_from 0 ((parameters, c.on_cancel) ∷ awaits (statements f.body))) λ arms.
+      some (record {
+        generics = erase_table lang f.table;
+        parameters = [ Mir.non_null ];
+        result = Mir.unit;
+        variables = Mir.non_null ∷ locals ++ [ mir_ty c.poll ];
+        body = tag ≔ Mir.load (frame_field 0) +++ single (Mir.switch (copy tag) arms);
+      })
+
+  -- Creating. Each field's type is one more term. The locals are the parameters and the frame.
+
+  abbrev pub create : (generics : Mir.Generics) (types : List Mir.Ty) → Mir.Function
+  create generics types =
+      let made = f.parameter_count in
+      let blanks = map (λ ty. Mir.constant ty 0) (all_but f.parameter_count types) in
+      let contents = Mir.constant u32 0 ∷ map copy parameters ++ blanks in
+      record {
+        generics = generics;
+        parameters = take f.parameter_count locals;
+        result = mir_ty c.frame;
+        variables = [ mir_ty c.frame ];
+        body = made ≔ Mir.construct (mir_ty c.frame) 0 contents +++ single (Mir.return (copy made));
+      }
+
+  abbrev pub as_terms : (first : ℕ) → List Mir.Ty → List Mir.Ty
+  as_terms _ [] = []
+  as_terms first (_ ∷ rest) = Mir.generic first ∷ as_terms (first + 1) rest
+
+  abbrev pub lower_coroutine : Option StateMachine
+  lower_coroutine = do
+    single_types ← traverse field_type unshared
+    let written =
+        single_types ++ map (λ (it : Ty × List Variable). Mir.maybe_uninit (mir_ty it.0)) c.shared
+    let own = erase_table lang f.table
+    let generics = record own { terms = own.terms ++ map Mir.type_term written }
+    let types = as_terms (own.parameter_count + length own.terms) written
+    let frame : Mir.TypeDefinition = record {
+      generics = generics;
+      variants = [ u32 ∷ types ];
+      hides_niche = true;
+      repr = Mir.default_repr;
+    }
+    polling ← poll
+    dropping ← drop
+    some (record {
+      frame = frame;
+      create = create generics types;
+      poll = polling;
+      finish = finish;
+      drop = cond c.is_linear none (some dropping);
+    })

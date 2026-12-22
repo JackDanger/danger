@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Evident terms have the same values in every program.
+
+from Prim use grind_qf
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.codegen.specs.Internal.Copies use
+    AlwaysEvaluate, AreBelow, AreEvident, IsBelow, IsEvident
+from Rattle.codegen.specs.Lemmas.Lists use not_true
+from Rattle.mir.specs.Items use generics_of
+from Rattle.mir.specs.Meaning use term_of, ty_of
+from Rattle.mir.specs.Types.Items.ItemGenerics use Generics as Written
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.mir.types use ty-Term as Term-variants, ty-Ty as Ty
+from RattleLanguage.Options use all, is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Environment, a_const, add_terms, concrete_term, concrete_type, fits_usize, lookup,
+    to_args
+from native.List use length
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev Parts : Type 0
+Parts = Concrete → ℕ → Option Concrete
+
+looks_up : (earlier : Environment) (index : ℕ)
+    → all is_some earlier ≡ true
+    → index < length earlier
+    → (value : Concrete) × (lookup earlier index ≡ some value)
+looks_up [] _ _ never = absurd (omega only never)
+looks_up (none ∷ _) _ never _ = absurd (not_true never)
+looks_up (some value ∷ _) zero _ _ = (value, refl)
+looks_up (some _ ∷ rest) (suc index) are_some inside =
+    looks_up rest index are_some (omega only inside)
+
+with_last : (earlier : Environment) (value : Concrete)
+    → all is_some earlier ≡ true
+    → (all is_some (earlier ++ [ some value ]) ≡ true)
+      × (length (earlier ++ [ some value ]) ≡ length earlier + 1)
+with_last [] _ _ = (refl, refl)
+with_last (none ∷ _) _ never = absurd (not_true never)
+with_last (some _ ∷ rest) value are_some =
+    let (still, longer) = with_last rest value are_some in (still, omega only longer)
+
+mod _ (earlier : Environment) (are_some : all is_some earlier ≡ true) where
+  of_indices : (indices : List ℕ)
+      → AreBelow (length earlier) indices
+      → (values : List Concrete) × (traverse (lookup earlier) indices ≡ some values)
+  of_indices [] _ = ([], refl)
+  of_indices (first ∷ rest) (inside, others) =
+      let (value, is_value) = looks_up earlier first are_some inside in
+      let (values, are_values) = of_indices rest others in
+      (value ∷ values, rw (is_value, are_values))
+
+  of_type : (ty : Ty)
+      → IsBelow (length earlier) ty
+      → (value : Concrete) × (concrete_type x86_64 earlier (ty_of ty) ≡ some value)
+  of_type (Ty.Term index) inside = looks_up earlier index are_some inside
+  of_type Ty.Unit _ = (_, refl)
+  of_type Ty.Bool _ = (_, refl)
+  of_type Ty.Usize _ = (_, refl)
+  of_type Ty.Isize _ = (_, refl)
+  of_type Ty.RawPointer _ = (_, refl)
+  of_type Ty.NonNull _ = (_, refl)
+  of_type (Ty.Int _) _ = (_, refl)
+  of_type (Ty.Float _) _ = (_, refl)
+  of_type (Ty.MaybeNan _) _ = (_, refl)
+
+  of_term : (term : Term)
+      → IsEvident (length earlier) term
+      → (value : Concrete) × ((part : Parts)
+          → concrete_term x86_64 part earlier (term_of term) ≡ some value)
+  of_term (Term-variants.«Type» ty) it = ((of_type ty it).0, λ _. (of_type ty it).1)
+  of_term (Term-variants.FixedArray ty n) it =
+      (Concrete.array_of (of_type ty it).0 n, λ _. rw (of_type ty it).1)
+  of_term (Term-variants.FixedSimd ty n) it =
+      (Concrete.simd_of (of_type ty it).0 n, λ _. rw (of_type ty it).1)
+  of_term (Term-variants.MaybeUninit ty) it =
+      (Concrete.maybe_uninit_of (of_type ty it).0, λ _. rw (of_type ty it).1)
+  of_term (Term-variants.Named id indices) it =
+      (Concrete.instance_of id (to_args (of_indices indices it).0),
+        λ _. rw (of_indices indices it).1)
+  of_term (Term-variants.Impl id indices) it =
+      (Concrete.witness_of id (to_args (of_indices indices it).0),
+        λ _. rw (of_indices indices it).1)
+  of_term (Term-variants.Const n) it =
+      let fits : fits_usize x86_64 n ≡ true = grind_qf only it in (a_const n, λ _. rw fits)
+  of_term _ never = absurd never
+
+of_terms : (terms : List Term) (earlier : Environment)
+    → all is_some earlier ≡ true
+    → AreEvident (length earlier) terms
+    → (last : Environment) × (all is_some last ≡ true)
+      × (length last ≡ length earlier + length terms)
+      × ((part : Parts) → add_terms x86_64 part (map term_of terms) earlier ≡ last)
+of_terms [] earlier are_some _ = (earlier, are_some, omega, λ _. refl)
+of_terms (first ∷ rest) earlier are_some (is_evident, others) =
+    let (value, is_value) = of_term earlier are_some first is_evident in
+    let (still, longer) = with_last earlier value are_some in
+    let (last, lacks_none, size, is_last) =
+      of_terms rest (earlier ++ [ some value ]) still (rw longer others) in
+    (last, lacks_none, omega only (size, longer),
+      λ part.
+        ap (λ found. add_terms x86_64 part (map term_of rest) (earlier ++ [ found ]))
+          (is_value part)
+        ∙ is_last part)
+
+pub have_values : (generics : Written)
+    → generics.parameter_count ≡ 0
+    → AreEvident 0 generics.terms
+    → AlwaysEvaluate (generics_of generics)
+have_values generics is_closed are_evident =
+    let (last, lacks_none, _, is_last) = of_terms generics.terms [] refl are_evident in
+    record {
+      environment = last;
+      are_these = λ declarations is_x86. rw (is_closed, is_x86) (ap some (is_last _));
+      lack_none = lacks_none;
+    }
+
+pub have_arguments : (generics : Written) (indices : List ℕ)
+    → generics.parameter_count ≡ 0
+    → AreEvident 0 generics.terms
+    → AreBelow (length generics.terms) indices
+    → (values : AlwaysEvaluate (generics_of generics)) × (arguments : List Concrete) × (traverse
+          (lookup values.environment)
+          indices
+        ≡ some arguments)
+have_arguments generics indices is_closed are_evident are_below =
+    let (last, lacks_none, size, is_last) = of_terms generics.terms [] refl are_evident in
+    let same : length last ≡ length generics.terms = omega only size in
+    let (arguments, are_arguments) = of_indices last lacks_none indices (rw same are_below) in
+    (record {
+      environment = last;
+      are_these = λ declarations is_x86. rw (is_closed, is_x86) (ap some (is_last _));
+      lack_none = lacks_none;
+    },
+      arguments, are_arguments)

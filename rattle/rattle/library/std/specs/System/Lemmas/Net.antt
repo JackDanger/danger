@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Parsing what was shown gives the same address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.std.specs.System.Net use
+    AreSegments, IsIpv4, IsIpv6, IsSegment, IsSocketV4, IsSocketV6, Parses, SocketV4, SocketV6,
+    after_colons, colon, hex_digit, hex_value, ipv4_text, ipv6_text, joined, leading_zeros,
+    longest_zeros, of_segments, segment_text, segments_of, shortened, socket_v4_text, socket_v6_text
+from RattleGenerated.Prelude use Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, lengths, replicate, take
+from native.Nat use suc-add, zero-add, zero-mul
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+pub true_or_false : (test : Bool) → (test ≡ true) ⊎ (test ≡ false)
+true_or_false true = inl refl
+true_or_false false = inr refl
+
+hex_is_read : (n : ℕ) → n < 16 → hex_value (hex_digit n) ≡ some n
+hex_is_read _ h = grind only h
+
+segment_is_read : (n : ℕ) → n < 2 ^ 16 → IsSegment (segment_text n) n
+unfolding segment_text
+segment_is_read n small =
+    let first = hex_is_read (n / 0x1000 % 16) omega in
+    let second = hex_is_read (n / 0x100 % 16) omega in
+    let third = hex_is_read (n / 0x10 % 16) omega in
+    let fourth = hex_is_read (n % 16) omega in
+    elim (true_or_false (leb 0x10 n)) [
+      inr one ↦
+        let below : (leb 0x100 n ≡ false) × (leb 0x1000 n ≡ false) = grind only one in
+        rw (one, below.0, below.1) (λ e. cc only e, grind, (_, fourth, grind only one))
+    | inl two ↦ elim (true_or_false (leb 0x100 n)) [
+        inr is ↦
+          let below : leb 0x1000 n ≡ false = grind only is in
+          rw (two, is, below) (λ e. cc only e, grind, (_, third, (_, fourth, grind only is)))
+      | inl three ↦ elim (true_or_false (leb 0x1000 n)) [
+          inr is ↦ rw (two, three, is) (λ e. cc only e, grind, (_, second, (_, third, (_, fourth, grind only is))))
+        | inl four ↦ rw (two, three, four)
+            (λ e. cc only e, grind, (_, first, (_, second, (_, third, (_, fourth, omega only small)))))
+        ]
+      ]
+    ]
+
+pub may_be_dotted : (flag : Bool) (text segments : List ℕ)
+    → AreSegments flag text segments
+    → AreSegments true text segments
+may_be_dotted _ _ [] is = is
+may_be_dotted _ _ (_ ∷ _) (inl (inl it)) = inl (inl it)
+may_be_dotted _ _ (_ ∷ _) (inl (inr it)) = inl (inr (it.0, refl, it.2, it.3))
+may_be_dotted flag _ (_ ∷ later) (inr it) =
+    inr (it.0, it.1, it.2, it.3, it.4, may_be_dotted flag it.1 later it.5)
+
+abbrev AreSmall : List ℕ → Type 0
+AreSmall [] = Unit {0}
+AreSmall (n ∷ later) = n < 2 ^ 16 × AreSmall later
+
+joined_is_read : (segments : List ℕ) → AreSmall segments → AreSegments false (joined segments) segments
+joined_is_read [] _ = refl
+joined_is_read (n ∷ []) small = inl (inl (n, refl, rw append-nil (segment_is_read n small.0)))
+joined_is_read (n ∷ next ∷ later) small = inr (segment_text n, joined (next ∷ later), refl,
+    segment_is_read n small.0, λ e. cc only e, joined_is_read (next ∷ later) small.1)
+
+small_front : (count : ℕ) (segments : List ℕ) → AreSmall segments → AreSmall (take count segments)
+unfolding take
+small_front zero _ _ = tt
+small_front (suc _) [] _ = tt
+small_front (suc count) (_ ∷ later) small = (small.0, small_front count later small.1)
+
+small_back : (count : ℕ) (segments : List ℕ) → AreSmall segments → AreSmall (drop count segments)
+unfolding drop
+small_back zero _ small = small
+small_back (suc _) [] _ = tt
+small_back (suc count) (_ ∷ later) small = small_back count later small.1
+
+zeros_lead : (segments : List ℕ)
+    → let count = leading_zeros segments in
+      count ≤ length segments × (segments ≡ replicate count 0 ++ drop count segments)
+unfolding replicate drop
+zeros_lead [] = (grind, refl)
+zeros_lead (zero ∷ later) = (grind only (zeros_lead later).0, cc only (zeros_lead later).1)
+zeros_lead (suc _ ∷ _) = (grind, grind)
+
+pub zeros_inside : (segments : List ℕ)
+    → let run = longest_zeros segments in
+      run.0 + run.1 ≤ length segments
+      × (segments ≡ take run.0 segments ++ replicate run.1 0 ++ drop (run.0 + run.1) segments)
+unfolding take drop replicate
+zeros_inside [] = (grind, refl)
+zeros_inside (n ∷ later) =
+    let other = longest_zeros later in
+    elim (true_or_false (leb other.1 (leading_zeros (n ∷ later)))) [
+      inl is ↦ rw is (omega only (zeros_lead (n ∷ later)).0, simp zero-add (zeros_lead (n ∷ later)).1)
+    | inr is ↦ rw is (grind only (zeros_inside later).0, simp suc-add (cc only (zeros_inside later).1))
+    ]
+
+shortened_is_read : (segments : List ℕ)
+    → length segments ≡ 8
+    → AreSmall segments
+    → IsIpv6 (shortened segments) (of_segments segments)
+unfolding shortened
+shortened_is_read segments eight small =
+    let run = longest_zeros segments in
+    let inside = zeros_inside segments in
+    let head = take run.0 segments in
+    let tail = drop (run.0 + run.1) segments in
+    elim (true_or_false (ltb run.1 2)) [
+      inl is ↦ rw is
+        (inl (segments, eight, may_be_dotted false _ segments (joined_is_read segments small), refl))
+    | inr is ↦
+        let count : 8 - (length head + length tail) ≡ run.1 = grind only (lengths, eight, inside.0) in
+        rw is (inr (joined head, joined tail, head, tail, refl, joined_is_read head (small_front _ _ small),
+          may_be_dotted false _ tail (joined_is_read tail (small_back _ _ small)),
+          grind only (lengths, eight, inside.0, is), cc only (count, inside.1)))
+    ]
+
+pub segments_spell : (ip : ℕ) → ip < 2 ^ 128 → of_segments (segments_of ip) ≡ ip
+segments_spell ip small =
+    let a : ip / 2 ^ 112 % 2 ^ 16 ≡ ip / 2 ^ 112 = omega in
+    let b : ip / 2 ^ 112 * 2 ^ 16 + ip / 2 ^ 96 % 2 ^ 16 ≡ ip / 2 ^ 96 = omega only in
+    let c : ip / 2 ^ 96 * 2 ^ 16 + ip / 2 ^ 80 % 2 ^ 16 ≡ ip / 2 ^ 80 = omega only in
+    let d : ip / 2 ^ 80 * 2 ^ 16 + ip / 2 ^ 64 % 2 ^ 16 ≡ ip / 2 ^ 64 = omega only in
+    let e : ip / 2 ^ 64 * 2 ^ 16 + ip / 2 ^ 48 % 2 ^ 16 ≡ ip / 2 ^ 48 = omega only in
+    let f : ip / 2 ^ 48 * 2 ^ 16 + ip / 2 ^ 32 % 2 ^ 16 ≡ ip / 2 ^ 32 = omega only in
+    let g : ip / 2 ^ 32 * 2 ^ 16 + ip / 2 ^ 16 % 2 ^ 16 ≡ ip / 2 ^ 16 = omega only in
+    let h : ip / 2 ^ 16 * 2 ^ 16 + ip / 2 ^ 0 % 2 ^ 16 ≡ ip = omega only in
+    simp (zero-mul, zero-add, a, b, c, d, e, f, g, h)
+
+mapped_is_read : (ip : ℕ)
+    → ip / 2 ^ 32 ≡ 0xffff
+    → IsIpv6 (colon ∷ colon ∷ segment_text 0xffff ++ colon ∷ ipv4_text (ip % 2 ^ 32)) ip
+unfolding replicate
+mapped_is_read ip is =
+    let last = ip % 2 ^ 32 in
+    inr ([], segment_text 0xffff ++ colon ∷ ipv4_text last, [], [ 0xffff, last / 2 ^ 16, last % 2 ^ 16 ], refl, refl,
+      inr (segment_text 0xffff, ipv4_text last, refl, segment_is_read 0xffff omega, λ e. cc only e,
+        inl (inr (last, refl, refl, (omega, refl)))),
+      grind, omega only is)
+
+pub ipv6_is_read : (ip : ℕ) → ip < 2 ^ 128 → IsIpv6 (ipv6_text ip) ip
+unfolding ipv6_text
+ipv6_is_read ip small = elim (true_or_false (eqb (ip / 2 ^ 32) 0xffff)) [
+      inl is ↦ rw is (mapped_is_read ip (grind only is))
+    | inr is ↦ rw is (subst (IsIpv6 (shortened (segments_of ip))) (segments_spell ip small) (
+        shortened_is_read (segments_of ip) grind (omega only)))
+    ]
+
+mod _ {Error : Type 0} where
+  pub ipv4_round_trip : (ip : ℕ) (result : Result ℕ Error)
+      → ip < 2 ^ 32
+      → Parses IsIpv4 (ipv4_text ip) result
+      → result ≡ Ok ip
+  ipv4_round_trip ip _ small parses = (parses ip).1 (small, refl)
+
+  pub ipv6_round_trip : (ip : ℕ) (result : Result ℕ Error)
+      → ip < 2 ^ 128
+      → Parses IsIpv6 (ipv6_text ip) result
+      → result ≡ Ok ip
+  ipv6_round_trip ip _ small parses = (parses ip).1 (ipv6_is_read ip small)
+
+  pub socket_v4_round_trip : (address : SocketV4) (result : Result SocketV4 Error)
+      → address.ip < 2 ^ 32
+      → address.port < 2 ^ 16
+      → Parses IsSocketV4 (socket_v4_text address) result
+      → result ≡ Ok address
+  socket_v4_round_trip address _ ip port parses =
+      (parses address).1 (_, _, refl, (ip, refl), ((_, refl, is_numeral address.port), port))
+
+  -- The text leaves out the flow's label.
+  pub socket_v6_round_trip : (address : SocketV6) (result : Result SocketV6 Error)
+      → address.ip < 2 ^ 128
+      → address.port < 2 ^ 16
+      → address.scope_id < 2 ^ 32
+      → address.flowinfo ≡ 0
+      → Parses IsSocketV6 (socket_v6_text address) result
+      → result ≡ Ok address
+  socket_v6_round_trip address _ ip port scope_id no_flow parses = (parses address).1 (
+      _, _, _, refl, ipv6_is_read address.ip ip,
+      elim (true_or_false (eqb address.scope_id 0)) [
+        inl is ↦ rw is (inl (refl, grind only is))
+      | inr is ↦ rw is (inr ((_, refl, is_numeral address.scope_id), scope_id))
+      ],
+      ((_, refl, is_numeral address.port), port), no_flow)

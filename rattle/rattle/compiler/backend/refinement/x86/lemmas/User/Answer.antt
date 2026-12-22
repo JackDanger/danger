@@ -1,0 +1,474 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the model answers to a request, given that the task is sound.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, GetsTo, Host, IsAllowed, IsGranted, KeepsControl, MayRun, Progress, ReadsGate,
+    Registers, control_state, grants, grants_read, grants_write, physical
+from Rattle.x86_processor.specs.Lemmas.Entry use IsEntering, enters
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    Effect, HasRights, IsReading, action_is_granted, chose, faulted, fence_action, fenced, flushed,
+    got_code, granted_has_right, granted_is_readable, granted_place, has_code_byte, loaded, nothing,
+    persisted, picked, stored, translated, updated, value_is_granted
+from Rattle.x86_processor.specs.Lemmas.User.Control use
+    keeps_privileged, stays_canonical, stays_ordinary
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    HasStablePages, alone_has_rights, attempt_is_safe, code_has_rights
+from Rattle.x86_processor.specs.Lemmas.User.Matches use IsPatchFor, MemoryMatches, Pages, has_right
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    after_fence, fence_matches, fetch_matches, patch_for, patch_for_is_right, patch_has_bytes,
+    patch_is_held, store_matches, update_matches, view_matches
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InAttempt, IsRunning, IsTied, code_only, in_entry, in_instruction, pages_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use by_test, same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsWithin, after_action, lets_read, lets_write, no_patch,
+    seen_by
+from RattleThreads.Machine use Host as Executable, Process, Task
+from RattleThreads.Runs use IsSound, ProcessSteps, is_being_filled, is_update
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from RattleX86Words.Proofs.Lists use filter_keeps_all, mem_of_contains
+from X86.Base.Address use Bytes, Bytes-loc, Contents-holds, Loc, Loc-Value, Loc-place, PAddr
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Encode.Form use writing
+from X86.Init use eqNat, ◌&&◌, ◌==◌, ◌∈◌
+from X86.Machine.Memory use
+    Agent, BufferEntry-bytes, BufferEntry-isWrite, Fence, MemEvent, Memory, RmwKind, Serve,
+    StoreKind, view
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Basics use map_mem
+from X86.Proofs.Bytes use Contents-holds_place, Loc-place_loc
+from X86.State.Regs use Regs
+from X86.State.Translation use
+    Access as PageAccess, AccessKind, PageFaultCause, Translation, eqAccessKind
+from X86.Std.BitVec use eqBits
+use X86.Std.List as L
+use X86.Std.Option as O
+use X86User.Machine.AddressSpace
+from X86User.Machine.AddressSpace use Mapping, lookup
+from X86User.Machine.Interface use Interface
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.Modelled use Req-Modelled, Req-isEmulatedAccess
+from X86User.Machine.Pins use UserMachine-pinnedForWrite, dropLoc
+from X86User.Machine.Step use UserAnswer
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use UserMachine
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+nothing_dropped : (free loc : Loc) (value : Loc-Value loc)
+    → ((it : PAddr) → it ∈ loc → ¬ (it ∈ free))
+    → dropLoc free (Loc-place loc value) ≡ Loc-place loc value
+unfolding dropLoc Bytes-loc
+nothing_dropped free loc value apart = filter_keeps_all _ _ λ pair listed.
+    by_test (L.contains free pair.0)
+      (λ contained. absurd (
+        apart pair.0
+          (subst (pair.0 ∈◌) (Loc-place_loc loc value)
+            (map_mem (λ (it : PAddr × Byte). it.0) listed))
+          (mem_of_contains free pair.0 contained)))
+      λ missing. rw missing
+
+load_finds : {profile : Profile} {before after : Memory ℕ} {agent : Agent ℕ} {bytes : Bytes}
+    → Serve profile before agent (MemEvent.load bytes) after
+    → (before ≡ after) × (Contents-holds (view before agent) bytes ≡ true)
+load_finds (Serve.load _ _ current) = (refl, current)
+
+reads_or_stores : (rights : Rights) (address : ℕ)
+    → grants_read rights address || grants_write rights address ≡ true
+    → (lets_read rights address ≡ true)
+      ⊎ ((lets_write rights address ≡ true) × (is_update rights ≡ false))
+reads_or_stores (plain readable _) address may =
+    by_test (readable address) (λ reading. inl reading) λ cannot. inr (grind_qf, refl)
+reads_or_stores (atomic (Access.reads word)) address may = inl grind_qf
+reads_or_stores (atomic (Access.writes _)) _ may = inr (may, refl)
+reads_or_stores (atomic (Access.updates _)) _ may = inl may
+
+pub nothing_can_act : (memory : Buffered) (id : ThreadId) → CanAct memory id nothing
+nothing_can_act _ _ = record {
+  finds = λ _ _ never. cc;
+  writes_bytes = λ _ _ never. cc;
+  is_drained = λ never. absurd never;
+}
+
+fence_can_act : (memory : Buffered) (id : ThreadId) (fence : Fence)
+    → CanAct memory id (fence_action fence)
+      × (after_fence memory id fence ≡ after_action memory id (fence_action fence))
+fence_can_act _ _ (Fence.buffered _) =
+    (record {
+      finds = λ _ _ never. cc;
+      writes_bytes = λ _ _ never. cc;
+      is_drained = λ never. absurd never;
+    },
+      refl)
+fence_can_act memory id _ = (nothing_can_act memory id, refl)
+
+pub entering_keeps_control :
+    {machine : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt machine image rights cpu) (saved : Regs) (rest : Prog Regs)
+    → IsEntering attempt saved rest
+    → KeepsControl attempt saved
+entering_keeps_control _ _ (Prog.ret _) entering = ap control_state entering.0
+entering_keeps_control _ _ (Prog.exit (Exit.raise _)) entering = ap control_state entering.0
+entering_keeps_control _ _ (Prog.exit _) never = absurd never
+entering_keeps_control _ _ (Prog.ask _ _) entering = entering.0
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : Interface}
+    {κ : Type 0} {K : Kernel I κ} {real : UserMachine I κ} {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool}
+    {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ} {id : ThreadId}
+    (tied : IsTied machine abi host K real frame_of is_spare seat now slot id) where
+  abbrev pub tied_pages : Pages
+  tied_pages = pages_of machine abi host frame_of is_spare now.mapped
+
+  pub tied_is_sound : IsSound host now id
+  tied_is_sound = tied.stays_sound [] now ProcessSteps.stays tied.is_running
+
+  pub held_pages :
+      ((address : ℕ) → now.stable id address ≡ true → now.mapped address ≡ true)
+      → HasStablePages machine abi host frame_of is_spare now.mapped (now.stable id)
+  held_pages within = record { are_valid = tied.has_pages.are_valid; are_mapped = within }
+
+  -- Some attempt has got to this request, and may make it.
+  pub record IsJustified (saved : Regs) (request : Req) (next : Req-Ans request → Prog Regs)
+      : Type 0 where
+    pub rights : Rights
+    pub last : Cpu Registers
+    pub current : ℕ → ℕ
+    pub has_accessed : Bool
+    pub inside :
+        InAttempt machine host.image frame_of rights last current saved true
+          (Prog.ask request next)
+          has_accessed
+    pub fits : HasRights tied_pages rights
+    pub keeps :
+        (later : Progress) → GetsTo inside.attempt later → KeepsControl inside.attempt later.saved
+    pub kept : KeepsControl inside.attempt saved
+    pub allowed : IsAllowed inside.attempt (Prog.ask request next)
+    pub no_race : (address : ℕ) (other : ThreadId)
+        → grants_read rights address || grants_write rights address ≡ true
+        → is_being_filled (now.tasks other) address ≡ true
+        → other ≡ id
+
+  pub is_justified :
+      {saved : Regs} {delayed has_retired : Bool} {request : Req}
+      {next : Req-Ans request → Prog Regs} (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → IsRunning machine abi host frame_of now.mapped
+          (now.stable id)
+          saved delayed
+          (Prog.ask request next)
+          task has_retired
+      → IsJustified saved request next
+        × ((address : ℕ) → is_being_filled (now.tasks id) address ≡ false)
+  unfolding MayRun
+  is_justified _ is_task (in_instruction within each) =
+      let witness = tied_is_sound.instruction _ _ is_task in
+      let under_way = each _ _ true witness.2 λ _. refl in
+      let safe = attempt_is_safe (held_pages within) witness.2 under_way.retries under_way.inside in
+      (record {
+        rights = witness.0;
+        last = _;
+        current = _;
+        has_accessed = _;
+        inside = under_way.inside;
+        fits = alone_has_rights (held_pages within) witness.2;
+        keeps = λ later gets. (witness.2.may_run.1 _ _ later under_way.retries gets).0;
+        kept = safe.0;
+        allowed = safe.1;
+        no_race = λ address other may filled. elim (reads_or_stores witness.0 address may) [
+          | inl reading ↦ (witness.3 address reading).no_race other filled
+          | inr writing ↦
+              (witness.4 address writing.0 writing.1).no_race other (grind_qf only filled)
+        ];
+      },
+        λ address. ap (λ it. is_being_filled it address) is_task)
+  is_justified _ is_task (in_entry cpu service asks is_entry each) =
+      let inside = each true λ _. refl in
+      let entering = enters inside.attempt is_entry _ inside.gets in
+      (record {
+        rights = code_only;
+        last = _;
+        current = _;
+        has_accessed = _;
+        inside = inside;
+        fits = code_has_rights tied.has_pages.are_valid;
+        keeps = λ later gets.
+            entering_keeps_control inside.attempt later.saved later.rest
+              (enters inside.attempt is_entry later gets);
+        kept = entering.0;
+        allowed = entering.1;
+        no_race = λ _ _ never. absurd (false≢true never);
+      },
+        λ address. ap (λ it. is_being_filled it address) is_task)
+
+  mod _ {saved : Regs} {request : Req} {next : Req-Ans request → Prog Regs}
+      (why : IsJustified saved request next) where
+    pub justified_place : (kind : AccessKind) (loc : Loc)
+        → IsGranted why.inside.attempt kind loc
+        → (it : PAddr) → it ∈ loc
+        → (address : ℕ) × (physical frame_of address ≡ it)
+          × (grants host.image why.rights kind address ≡ true)
+    justified_place = granted_place tied.has_pages.are_valid why.fits why.inside
+
+    is_permitted : (kind : AccessKind) (loc : Loc)
+        → IsGranted why.inside.attempt kind loc
+        → AddressSpace.Permits (K.space real.kernel) kind loc
+    is_permitted kind loc allowed it listed =
+        let (address, placed, may) = justified_place kind loc allowed it listed in
+        (address,
+          tied.has_pages.looks_up kind address (granted_has_right why.fits kind address may)
+            ∙ ap some placed)
+
+    has_patch : (kind : AccessKind) (bytes : Bytes)
+        → IsGranted why.inside.attempt kind (Bytes-loc bytes)
+        → IsPatchFor tied_pages bytes (patch_for tied_pages bytes)
+    has_patch kind bytes allowed = patch_for_is_right tied.has_pages.are_valid bytes λ it listed.
+        let (address, placed, may) = justified_place kind _ allowed it listed in
+        (address, placed,
+          why.fits.to_read address (granted_is_readable host.image why.rights kind address may))
+
+    pub value_has_patch : (kind : AccessKind) (loc : Loc) (value : Loc-Value loc)
+        → IsGranted why.inside.attempt kind loc
+        → IsPatchFor tied_pages (Loc-place loc value) (patch_for tied_pages (Loc-place loc value))
+    value_has_patch kind loc value allowed =
+        has_patch kind _
+          (subst⁻¹ (IsGranted why.inside.attempt kind) (Loc-place_loc loc value) allowed)
+
+    is_unpinned :
+        ((address : ℕ) → is_being_filled (now.tasks id) address ≡ false)
+        → (kind : AccessKind) (loc : Loc) → IsGranted why.inside.attempt kind loc
+        → (it : PAddr) → it ∈ loc
+        → ¬ (it ∈ UserMachine-pinnedForWrite real)
+    is_unpinned fills_nothing kind loc allowed it listed pinned =
+        let valid = tied.has_pages.are_valid in
+        let (own, placed, granted) = justified_place kind loc allowed it listed in
+        let (other, address, also_placed, filled, writable) = tied.pins it pinned in
+        let readable = granted_is_readable host.image why.rights kind own granted in
+        let may =
+          subst (λ at. grants host.image why.rights AccessKind.read at ≡ true)
+            (valid.has_no_aliases own address (why.fits.to_read own readable)
+              (valid.writable_is_present address writable) (placed ∙ sym also_placed))
+            readable in
+        let is_own : other ≡ id =
+          why.no_race address other
+            (grind_qf only
+              (may, writable, valid.image_is_constant address, has_code_byte host.image address))
+            filled in
+        false≢true (
+          sym (fills_nothing address)
+          ∙ ap (λ thread. is_being_filled (now.tasks thread) address) (sym is_own)
+          ∙ filled)
+
+    pub is_reading : (kind : AccessKind) (loc : Loc) (value : Loc-Value loc)
+        → IsGranted why.inside.attempt kind loc
+        → Contents-holds (view real.mem (Agent.processor slot)) (Loc-place loc value) ≡ true
+        → IsReading machine tied_pages loc value (patch_for tied_pages (Loc-place loc value))
+          × Holds (seen_by now.memory id) (patch_for tied_pages (Loc-place loc value))
+    is_reading kind loc value allowed current =
+        let valid = tied.has_pages.are_valid in
+        let is_patch = value_has_patch kind loc value allowed in
+        let holds = patch_is_held valid _ _ is_patch _ current in
+        (record {
+          seen = _;
+          is_read = (Contents-holds_place _ loc refl value).0 current;
+          is_patch = is_patch;
+          holds = holds;
+        },
+          λ address byte found.
+            sym (
+              view_matches valid tied.matches slot id tied.seated address
+                (is_patch.is_present address (ap is_some found)))
+            ∙ holds address byte found)
+
+  -- The process can take the same action, and then still matches.
+  abbrev pub IsMatched : (saved : Regs) (request : Req) → Req-Ans request → Regs → Memory ℕ → Type 0
+  IsMatched saved request answer new_saved memory =
+      (action : Action) × ((may_page : Bool)
+        → Effect machine tied_pages may_page saved request answer new_saved action)
+      × CanAct now.memory id action
+      × MemoryMatches tied_pages seat memory (after_action now.memory id action)
+
+  by_lookup : (may_page : Bool) (saved : Regs) (address : Bits 64) (access : PageAccess)
+      → Effect machine tied_pages may_page saved
+          (Req.translate address access)
+          (AddressSpace.translate (K.space real.kernel) address access)
+          saved nothing
+  unfolding AddressSpace.translate
+  by_lookup may_page saved address access =
+      by_result (lookup (K.space real.kernel) access.kind (toNat address))
+        (O.filter (λ page. O.isSome page.lingers && access.kind == AccessKind.read)
+          (Table.get (K.space real.kernel) (toNat address / 4096)))
+        (tied.has_pages.looks_up access.kind (toNat address))
+        λ reads. unfold lookup in rw (tied.hides_gate address access reads).0 (refl, refl)
+    where
+      by_result : (found : Option PAddr) (freed : Option Mapping)
+          → (has_right tied_pages access.kind (toNat address) ≡ true
+              → found ≡ some (physical frame_of (toNat address)))
+          → (ReadsGate address access → (found ≡ none) × (freed ≡ none))
+          → Effect machine tied_pages may_page saved
+              (Req.translate address access)
+              (elim found [
+                | some it ↦ Translation.ok it
+                | none ↦ elim freed [
+                  | some page ↦ Translation.ok (page.frame * 4096 + toNat address % 4096)
+                  | none ↦ Translation.pageFault PageFaultCause.notPresent
+                ]
+              ])
+              saved nothing
+      by_result (some _) _ same hidden =
+          translated (λ may. same_some (same may)) λ reads. cc (hidden reads).0
+      by_result none (some _) same hidden =
+          translated (λ may. cc (same may)) λ reads. cc (hidden reads).1
+      by_result none none same _ = faulted λ may. cc (same may)
+
+  pub answer_is_matched :
+      {saved new_saved : Regs} {request : Req} {answer : Req-Ans request} {memory : Memory ℕ}
+      (next : Req-Ans request → Prog Regs)
+      → UserAnswer machine.config K real slot saved request answer new_saved memory
+      → IsJustified saved request next
+      → ((address : ℕ) → is_being_filled (now.tasks id) address ≡ false)
+      → IsMatched saved request answer new_saved memory
+  unfolding UserMachine.space BufferEntry-isWrite BufferEntry-bytes
+  answer_is_matched _ (UserAnswer.any small) _ _ =
+      (nothing, λ _. picked small, nothing_can_act _ _, tied.matches)
+  answer_is_matched _ (UserAnswer.choice admitted) _ _ =
+      (nothing, λ _. chose λ taken. rw taken at admitted, nothing_can_act _ _, tied.matches)
+  answer_is_matched _ UserAnswer.translate _ _ =
+      (nothing, λ _. by_lookup _ _ _ _, nothing_can_act _ _, tied.matches)
+  answer_is_matched _ (UserAnswer.unpromised {la} {acc} strays) _ _ = (nothing,
+      λ _.
+        translated (λ may. cc (tied.has_pages.looks_up acc.kind (toNat la) may, strays.0.refused))
+          λ reads. cc ((tied.hides_gate la acc reads).1, strays.1),
+      nothing_can_act _ _, tied.matches)
+  answer_is_matched _ (UserAnswer.fetch {loc} served) why _ =
+      let fetching =
+        fetch_matches tied.has_pages.are_valid tied.matches slot id tied.seated served λ it listed.
+          let (address, placed, may) =
+            justified_place why AccessKind.execute loc why.allowed it listed in
+          (address, placed, grind_qf only may) in
+      (nothing, λ _. got_code fetching.1, nothing_can_act _ _, fetching.0)
+  answer_is_matched _ (UserAnswer.load {loc} {v} free unknown served) why fills_nothing =
+      let finding = load_finds served in
+      let whole = nothing_dropped free loc v λ it listed is_free. elim (unknown it is_free) [
+        | inl pinned ↦
+            is_unpinned why fills_nothing AccessKind.read loc why.allowed it listed pinned
+        | inr unreachable ↦
+            let mapping = is_permitted why AccessKind.read loc why.allowed it listed in
+            unreachable.0 AccessKind.read mapping.0 mapping.1
+      ] in
+      let reading =
+        is_reading why AccessKind.read loc v why.allowed
+          (ap (Contents-holds _) (sym whole) ∙ finding.1) in
+      (_, λ _. loaded reading.0,
+        record {
+          finds = reading.1;
+          writes_bytes = λ _ _ never. cc never;
+          is_drained = λ never. absurd never;
+        },
+        subst (λ it. MemoryMatches tied_pages seat it now.memory) finding.0 tied.matches)
+  answer_is_matched _ (UserAnswer.store {kind = StoreKind.nonTemporal} _) why _ = absurd why.allowed
+  answer_is_matched next (UserAnswer.store {kind} {bytes} served) why _ =
+      let is_patch = has_patch why AccessKind.write bytes why.allowed in
+      let within =
+        (action_is_granted tied.has_pages.are_valid why.fits why.inside (Req.store kind bytes) next
+          _ _ _ (stored is_patch) why.allowed).1 in
+      (_, λ _. stored is_patch,
+        record {
+          finds = λ _ _ never. cc never;
+          writes_bytes = patch_has_bytes tied.has_pages.are_valid _ _ is_patch;
+          is_drained = λ never. absurd never;
+        },
+        store_matches tied.has_pages.are_valid tied.matches slot id tied.seated served _ (record {
+          patch = is_patch;
+          is_writable = λ address written. why.fits.to_write address (within address written);
+          is_ordered = refl;
+          is_unordered = λ same. same;
+        }))
+  answer_is_matched _ (UserAnswer.rmw {who = RmwKind.implicit} _ _ _) why _ = absurd why.allowed
+  answer_is_matched {memory} next
+        (UserAnswer.rmw {who = RmwKind.lock} {loc} {f} {v} old served known) why fills_nothing =
+      let valid = tied.has_pages.are_valid in
+      let is_patch =
+        λ (value : Loc-Value loc). value_has_patch why AccessKind.write loc value why.allowed in
+      let is_writable : (value : Loc-Value loc)
+          → IsWithin (patch_for tied_pages (Loc-place loc value)) tied_pages.is_writable =
+        λ value address written. why.fits.to_write address (
+          value_is_granted valid why.fits why.inside AccessKind.write loc value _ (is_patch value)
+            why.allowed address written) in
+      let updating =
+        update_matches valid tied.matches slot id tied.seated loc old (f old) served
+          (patch_for tied_pages (Loc-place loc v)) _ (is_patch (f old)) (is_writable (f old)) in
+      let current =
+        ap (Contents-holds _) (
+          sym (
+            nothing_dropped _ loc v
+              (is_unpinned why fills_nothing AccessKind.write loc why.allowed)))
+        ∙ known in
+      let same : old ≡ v =
+        (Contents-holds_place _ loc refl old).0 updating.2
+        ∙ sym ((Contents-holds_place _ loc refl v).0 current) in
+      let reading =
+        is_reading why AccessKind.write loc v why.allowed
+          (ap (λ it. Contents-holds it (Loc-place loc v)) updating.1 ∙ current) in
+      (_, λ _. updated reading.0 (is_patch (f v)),
+        record {
+          finds = reading.1;
+          writes_bytes = patch_has_bytes tied.has_pages.are_valid _ _ (is_patch (f v));
+          is_drained = λ _. updating.0;
+        },
+        subst
+          (λ it. MemoryMatches tied_pages seat memory (
+            after_action now.memory id
+              (Action.locks no_patch (patch_for tied_pages (Loc-place loc (f it))))))
+          same updating.3)
+  answer_is_matched {memory} _ (UserAnswer.fence {f} served) _ _ = (_, λ _. fenced,
+      (fence_can_act now.memory id f).0,
+      subst (MemoryMatches tied_pages seat memory) (fence_can_act now.memory id f).1
+        (fence_matches tied.has_pages.are_valid tied.matches slot id tied.seated served))
+  answer_is_matched _ UserAnswer.persist _ _ =
+      (nothing, λ _. persisted, nothing_can_act _ _, tied.matches)
+  answer_is_matched _ UserAnswer.changeTlb _ _ =
+      (nothing, λ _. flushed, nothing_can_act _ _, tied.matches)
+  answer_is_matched _ (UserAnswer.readMsr _) why _ = absurd why.allowed
+
+  pub request_is_modeled :
+      (saved : Regs) (request : Req) (next : Req-Ans request → Prog Regs)
+      (why : IsJustified saved request next)
+      → Req-Modelled (K.space real.kernel) saved request
+        ⊎ (Req-isEmulatedAccess K real.kernel request ≡ true)
+  unfolding Req-isEmulatedAccess
+  request_is_modeled saved (Req.translate address access) _ why = elim why.allowed [
+    | inl is_user ↦ inl (
+        rw (is_user.0, is_user.1,
+          beq_of_eq ⦃i = eqBits⦄ _ _
+            (stays_ordinary why.inside.attempt saved why.kept).has_default_keys,
+          stays_canonical why.inside.attempt saved why.kept address, is_user.2.0))
+    | inr reads ↦ inr (rw (reads.0, (tied.hides_gate address access reads).1))
+  ]
+  request_is_modeled _ (Req.fetch loc) _ why =
+      inl (is_permitted why AccessKind.execute loc why.allowed)
+  request_is_modeled _ (Req.store StoreKind.nonTemporal _) _ why = absurd why.allowed
+  request_is_modeled _ (Req.store _ _) _ why = inl (is_permitted why AccessKind.write _ why.allowed)
+  request_is_modeled _ (Req.rmw RmwKind.lock loc _) _ why =
+      inl (is_permitted why AccessKind.write loc why.allowed)
+  request_is_modeled saved (Req.persist f) _ why = inl (
+      keeps_privileged why.inside.attempt (f saved)
+        (why.keeps _ (GetsTo.continues why.inside.gets Answers.saves)) saved why.kept)
+  request_is_modeled _ (Req.changeTlb _) _ why = inl why.allowed
+  request_is_modeled _ (Req.any _) _ _ = inl tt
+  request_is_modeled _ (Req.choice _) _ _ = inl tt
+  request_is_modeled _ (Req.load _) _ _ = inl tt
+  request_is_modeled _ (Req.fence _) _ _ = inl tt
+  request_is_modeled _ _ _ why = absurd why.allowed

@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A `RawLock` that is used as a semaphore, and its contracts. With a level, entering it is total.
+--
+-- Its word keeps `Kept n` while its holders' weights add up to n. Its seat and its queue are a lock's.
+mod Whole {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.core.specs.Unsafe.Allocating {𝓁} use MayAllocate
+from Rattle.core.specs.Unsafe.Fields use field_at
+from Rattle.os.specs.Guarded use lock_at
+from Rattle.os.specs.Lock.Promising use MayBlock, MayTake, owing
+from Rattle.os.specs.Lock.QueueAtRest use IsNull, fqueue
+from Rattle.os.specs.Lock.Whole use
+    Hold, Lock, LockNames, debt, its_queue, its_seat, its_word, raw_lock_type
+from Rattle.os.specs.Lock.Word use Terms, fmay_claim, fshared_word
+from Rattle.os.specs.Lock.WordAtRest use fkey, fword_at_rest, terms_for
+from Rattle.os.specs.Semaphore.Count {𝓁} use
+    Count, fcount_at_rest, fdemander, fentered, fshared_count
+from Rattle.os.specs.Semaphore.Rows {𝓁} use
+    Lightens, Load, MayStopAt, fto_enter, fto_leave, fto_lighten
+from RattleDescriptions.Calls use Asked
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleOwnership.Formula {𝓁} use Formula, Row, ffractured, fincluded, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Values use
+    IsPlace, bool_of, bool_type, int_type, raw_pointer_type, unit_type, values_in
+from RattleSpecs.Forms.Debts use SameDebts
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract
+from RattleSpecs.Forms.Picking use row_of
+from RattleSpecs.Owing {0, 𝓁} use Owing
+from RattleSpecs.Owing use owing_spec
+from RattleTriples.Fold use Fold
+from RattleTriples.Milestones {𝓁} use free
+from RattleTriples.Obligations use Obligation
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none
+from std.Path use ◌≡◌
+
+pub record Semaphore : Type 0 where
+  pub lock : Lock
+  pub lost : ℕ
+  pub credits : ℕ
+
+abbrev pub semaphore_at : (level : Option ℕ) → Lifetime → Pointer → LockNames × ℕ × ℕ → Semaphore
+semaphore_at level β p z = record { lock = lock_at level β p z.0; lost = z.1; credits = z.2 }
+
+abbrev pub semaphore_at_rest : (level : Option ℕ) → Value → Formula
+semaphore_at_rest level v = fgiven (IsNull (field_at 2 (values_in v))) (
+    fcount_at_rest level (field_at 0 (values_in v)) ⋆ fword_at_rest level (field_at 1 (values_in v)))
+
+mod _ ⦃D : Declarations⦄ (s : Semaphore) where
+  abbrev pub its_count : Count
+  its_count = record {
+    word = its_word {𝓁} s.lock;
+    key = s.lock.names.word.0;
+    lost = s.lost;
+    credits = s.credits;
+  }
+
+  abbrev pub demanding_terms : Terms {𝓁}
+  demanding_terms = terms_for s.lock.names.seat.0 (fdemander its_count none)
+
+  abbrev pub fmay_sit_before : (place : ℕ) → Formula
+  fmay_sit_before place =
+      fsome ((bound : ℕ) × bound < place) λ z. fmay_claim (its_seat {𝓁} s.lock) demanding_terms z.0
+
+  -- This can be copied.
+  abbrev pub is_semaphore : (Kept : ℕ → Formula) → Formula
+  is_semaphore Kept =
+      let l = s.lock in
+      fgiven (IsPlace (raw_lock_type {𝓁}) l.pointer) (
+        fshared_count its_count Kept l.lifetime
+        ⋆ ffractured l.lifetime (fkey l.names.word.0)
+        ⋆ fshared_word (its_seat {𝓁} l) demanding_terms l.lifetime
+        ⋆ ffractured l.lifetime (fkey l.names.seat.0)
+        ⋆ fqueue (its_queue {𝓁} l) fmay_sit_before)
+
+mod _ ⦃D : Declarations⦄ (κ : Lifetime) (s : Semaphore) (Kept : ℕ → Formula) (claimed : Fold) where
+  abbrev pub enters : Load → (Q : Formula) → Owing
+  enters k Q = record {
+    contract = record {
+      parameters = [ raw_pointer_type, int_type u32, int_type u32, int_type u32 ];
+      result = unit_type;
+      Ghost = Unit {0};
+      arguments = λ _. [ ptr s.lock.pointer, a_u32 (suc k.extra), a_u32 k.most, a_u32 k.enough ];
+      fold = λ _. claimed;
+      during = λ _. κ;
+      Suits = λ _ t. MayBlock s.lock.level claimed × MayTake s.lock.level t.owes;
+      pre = λ _. fincluded κ s.lock.lifetime ⋆ is_semaphore s Kept ⋆ fto_enter Kept k Q;
+      post = λ _ _. Q;
+    };
+    Outcome = Hold;
+    owes = λ _ h debts. owing s.lock.level (debt {𝓁} s.lock h) debts;
+    post = λ _ h _. fentered (its_count s) (h, k.extra);
+  }
+
+  abbrev pub tried_it : Load → (Q : Formula) (has_won : Bool) → Formula
+  tried_it k Q has_won = cond has_won (fsome Hold λ h. Q ⋆ fentered (its_count s) (h, k.extra)) ftrue
+
+  -- It has no level, so the thread owes nothing for it.
+  abbrev pub tries_it : Load → (Q : Formula) → Contract
+  tries_it k Q = record (enters k Q).contract {
+    parameters = [ raw_pointer_type, int_type u32, int_type u32 ];
+    result = bool_type;
+    arguments = λ _. [ ptr s.lock.pointer, a_u32 (suc k.extra), a_u32 k.most ];
+    Suits = λ _ _. s.lock.level ≡ none;
+    post = λ _ v. tried_it k Q (bool_of v);
+  }
+
+  -- The thread goes on owing any promise.
+  abbrev pub exits_owing : (extra negated : ℕ) → Contract
+  exits_owing extra negated = record {
+    parameters = [ raw_pointer_type, int_type u32 ];
+    result = unit_type;
+    Ghost = Hold × List Obligation;
+    arguments = λ _. [ ptr s.lock.pointer, a_u32 negated ];
+    fold = λ _. claimed;
+    during = λ _. κ;
+    Suits = λ _ _. negated + suc extra ≡ 4294967296;
+    pre = λ g.
+        fincluded κ s.lock.lifetime
+        ⋆ is_semaphore s Kept
+        ⋆ fentered (its_count s) (g.0, extra)
+        ⋆ fto_leave Kept extra;
+    post = λ _ _. ftrue;
+  }
+
+  -- The holder stays, with less weight, and the thread goes on owing any promise.
+  abbrev pub lightens : (extra less negated : ℕ) (Q : Formula) → Contract
+  lightens extra less negated Q = record {
+    parameters = [ raw_pointer_type, int_type u32 ];
+    result = unit_type;
+    Ghost = Hold;
+    arguments = λ _. [ ptr s.lock.pointer, a_u32 negated ];
+    fold = λ _. claimed;
+    during = λ _. κ;
+    Suits = λ _ _. Lightens extra less negated;
+    pre = λ h.
+        fincluded κ s.lock.lifetime
+        ⋆ is_semaphore s Kept
+        ⋆ fentered (its_count s) (h, extra)
+        ⋆ fto_lighten Kept extra less Q;
+    post = λ h _. fentered (its_count s) (h, less) ⋆ Q;
+  }
+
+  abbrev pub exits : (extra negated : ℕ) → Owing
+  exits extra negated = record {
+    contract = record (exits_owing extra negated) {
+      Suits = λ g t.
+          (negated + suc extra ≡ 4294967296)
+          × SameDebts t.owes (owing s.lock.level (debt {𝓁} s.lock g.0) g.1);
+    };
+    Outcome = Unit {0};
+    owes = λ g _ _. g.1;
+    post = λ _ _ _. ftrue;
+  }
+
+mod _ ⦃D : Declarations⦄ (asked : Asked) where
+  pub data Acquires : Row → Type (𝓁 + 1) where
+    to_enter :
+        ⦃free : MayAllocate asked.wanted.may⦄ (κ : Lifetime) (s : Semaphore) (Kept : ℕ → Formula)
+        (k : Load) (Q : Formula)
+        → MayStopAt s.lock.level k.enough
+        → Acquires (owing_spec (enters κ s Kept asked.needs.fold k Q))
+
+  pub data Tries : Row → Type (𝓁 + 1) where
+    to_try_entering : (κ : Lifetime) (s : Semaphore) (Kept : ℕ → Formula) (k : Load) (Q : Formula)
+        → Tries (row_of (tries_it κ s Kept asked.needs.fold k Q))
+
+  pub data Releases : Row → Type (𝓁 + 1) where
+    to_exit : ⦃free : MayAllocate asked.wanted.may⦄
+        (κ : Lifetime) (s : Semaphore) (Kept : ℕ → Formula) (extra negated : ℕ)
+        → Releases (owing_spec (exits κ s Kept asked.needs.fold extra negated))
+    to_exit_owing : ⦃free : MayAllocate asked.wanted.may⦄
+        (κ : Lifetime) (s : Semaphore) (Kept : ℕ → Formula) (extra negated : ℕ)
+        → Releases (row_of (exits_owing κ s Kept asked.needs.fold extra negated))
+    to_lighten :
+        ⦃free : MayAllocate asked.wanted.may⦄ (κ : Lifetime) (s : Semaphore) (Kept : ℕ → Formula)
+        (extra less negated : ℕ) (Q : Formula)
+        → Releases (row_of (lightens κ s Kept asked.needs.fold extra less negated Q))

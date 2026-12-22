@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call may be answered as soon as it is made. So a claim on completed calls also limits what a
+-- program asks in one that never completes.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from Rattle.linux.specs.Lemmas.Traces use
+    after_performing, either_way, is_request, logs_request, names_request
+from RattleBehavior.Proofs.Behavior use last_step
+from RattleDenotation.Operations use Invocation, await_reply, on_world
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemCall, SystemRequest, calls_in, is_refusal, replied,
+    requested
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Blocks use when_done
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Starts, State, Step, StepBy, Steps, calls_platform, exhausts, faulted,
+    first_step, halted, halts, is_asleep, moves, no_steps, performs, running, schedules,
+    spawn_fails, start, stopped, trace_of, violates
+from RattleMachine.Proofs.Progress use progress
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use Sleeper, World, send_buffers, start_call
+from RattleMemory.Memory use Memory
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done
+from RattleTrees.Node use op
+from native.List use get_elem?, set
+from std.Bool use cond, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ◌⊎◌
+from std.Option use Option, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_more : (trace : List Event) (event : Event)
+    → calls_in (trace ++ [ event ])
+      ≡ cond (is_refusal event) (calls_in trace) (calls_in trace ++ [ event ])
+one_more [] _ = refl
+one_more (_ ∷ rest) event = grind_qf (one_more rest event)
+
+last_or_earlier : (trace earlier later : List Event) (last it : Event)
+    → trace ++ [ last ] ≡ earlier ++ it ∷ later
+    → ((trace ≡ earlier) × (last ≡ it)) ⊎ ((rest : List Event) × (trace ≡ earlier ++ it ∷ rest))
+last_or_earlier [] [] _ _ _ same = inl (refl, grind_qf)
+last_or_earlier [] [ _ ] _ _ _ never = absurd grind_qf
+last_or_earlier [] (_ ∷ _ ∷ _) _ _ _ never = absurd grind_qf
+last_or_earlier (_ ∷ rest) [] _ _ _ same = inr (rest, grind_qf)
+last_or_earlier (_ ∷ trace) (_ ∷ earlier) later last it same =
+    elim (last_or_earlier trace earlier later last it grind_qf) [
+      | inl (before, is_it) ↦ inl (grind_qf before, is_it)
+      | inr (rest, is_inside) ↦ inr (rest, grind_qf is_inside)
+    ]
+
+is_set : (threads : List Thread) (id : ℕ) (new : Thread) {old : Thread}
+    → get_elem? threads id ≡ some old
+    → get_elem? (set threads id new) id ≡ some new
+is_set [] _ _ never = absurd (none-ne-some _ never)
+is_set (_ ∷ _) zero _ _ = refl
+is_set (_ ∷ rest) (suc id) new found = is_set rest id new found
+
+mod _ (target : Target) (me : ℕ) where
+  after_sending : (junk : ℕ → ℕ) (sleepers : List Sleeper) (buffers : List Buffer) (world : World)
+      → world.sleepers ≡ sleepers
+      → IfDone (send_buffers target me junk buffers world) λ result. result.1.sleepers ≡ sleepers
+  after_sending _ _ [] _ same = same
+  after_sending junk sleepers (_ ∷ rest) _ same = grind (after_sending junk sleepers rest)
+
+  keeps_row :
+      (row : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+      (world : World) {it : OpenCall} {after : World}
+      → start_call target me row name operands junk world ≡ done (it, after)
+      → (row ≡ some it.row) × (after.sleepers ≡ world.sleepers)
+  keeps_row row name operands junk world same =
+      when_done
+        (λ (result : OpenCall × World).
+          (row ≡ some result.0.row) × (result.1.sleepers ≡ world.sleepers))
+        _ same (grind only (after_sending junk world.sleepers))
+
+abbrev pub IsNoExit : Program → SystemRequest → Type 0
+IsNoExit program request =
+    (row : SystemCall) → program.system_calls request.name ≡ some row → row.exits ≡ false
+
+mod _ (program : Program) (main : Invocation)
+    (never_faults : (trace : List Event) → ¬ MayEnd program main faulted trace) where
+  abbrev IsReached : State → Type 0
+  IsReached state = (first : State) × Starts program main first × Steps program first state
+
+  and_then : {before after : State} → IsReached before → Step program before after → IsReached after
+  and_then (first, starts, steps) step = (first, starts, last_step steps step)
+
+  abbrev MayFollow : (calls : List Event) (id : ℕ) → SystemRequest → Type 0
+  MayFollow calls id request =
+      (call : Exchange) × (trace : List Event) × (call.request ≡ request)
+      × MayHaveTrace program main trace
+      × (calls_in trace ≡ calls ++ [ replied id call ])
+
+  abbrev MayBeAnswered : List Event → Type 0
+  MayBeAnswered trace =
+      (earlier later : List Event) (id : ℕ) (request : SystemRequest)
+      → calls_in trace ≡ earlier ++ requested id request ∷ later
+      → IsNoExit program request
+      → MayFollow (earlier ++ [ requested id request ]) id request
+
+  with_event : (trace : List Event) (event : Event)
+      → ((id : ℕ) (request : SystemRequest)
+          → event ≡ requested id request
+          → IsNoExit program request
+          → MayFollow (calls_in trace ++ [ event ]) id request)
+      → MayBeAnswered trace
+      → MayBeAnswered (trace ++ [ event ])
+  with_event trace event if_new old earlier later id request same no_exit =
+      let cases : (is_refusal event ≡ true) ⊎ (is_refusal event ≡ false) = grind_qf only tt in
+      elim cases [
+        | inl refused ↦
+            old earlier later id request (rw (one_more trace event, refused) at same) no_exit
+        | inr kept ↦
+            elim (last_or_earlier (calls_in trace) earlier later event (requested id request)
+              (rw (one_more trace event, kept) at same)) [
+                | inl (before, is_it) ↦
+                    coe 0 1 (i. MayFollow (before i ++ [ is_it i ]) id request)
+                      (if_new id request is_it no_exit)
+                | inr (rest, is_inside) ↦ old earlier rest id request is_inside no_exit
+              ]
+      ]
+
+  with_other : (trace : List Event) (event : Event)
+      → is_request event ≡ false
+      → MayBeAnswered trace
+      → MayBeAnswered (trace ++ [ event ])
+  with_other trace event is_other =
+      with_event trace event λ _ _ same. absurd (grind_qf only (is_other, same))
+
+  is_answered :
+      (threads : List Thread) (world : World) (me : ℕ) (it : OpenCall) (next : ℤ → Computation)
+      (callers : List Caller)
+      → let thread = at_node (op (inl (on_world (await_reply it))) next) callers in
+        (after : State)
+        → StepBy program threads world me thread after
+        → IsReached after
+        → MayFollow (calls_in world.trace) me it.request
+  is_answered _ world me it _ _ _ (performs _ _ _ choice _ after same) (first, starts, steps) =
+      let call : Exchange = record {
+        request = it.request;
+        received = choice.0;
+        result = choice.1;
+      } in
+      let logs =
+        when_done (λ (result : ℤ × World). result.1.trace ≡ world.trace ++ [ replied me call ]) _
+          same grind_qf in
+      (call, after.trace, refl, (first, _, starts, steps, refl),
+        ap calls_in logs ∙ one_more world.trace (replied me call))
+  is_answered _ world _ _ _ _ _ (violates _ _ _ _ _) reached =
+      absurd (never_faults world.trace reached)
+  is_answered _ _ _ _ _ _ _ (halts _ outcome never) _ = absurd (none-ne-some outcome never)
+  is_answered _ _ _ _ _ _ _ (exhausts _ never) _ = absurd (none-ne-some _ never)
+  is_answered _ _ _ _ _ _ _ (moves never) _ = elim never [ ]
+
+  after_step : {before after : State} (step : Step program before after)
+      → IsReached after
+      → MayBeAnswered (trace_of before)
+      → MayBeAnswered (trace_of after)
+  after_step (schedules _ world me _ _ _ (performs request _ _ choice _ _ same)) _ old =
+      after_performing MayBeAnswered program.declarations.target me with_other request choice world
+        same old
+  after_step
+        (schedules threads world me _ found is_awake
+          (calls_platform name operands next callers junk it after same))
+        reached old =
+      let target = program.declarations.target in
+      let row = program.system_calls name in
+      let logs = logs_request target me row name operands junk world same in
+      let (has_row, sleepers) = keeps_row target me row name operands junk world same in
+      let thread = at_node (op (inl (on_world (await_reply it))) next) callers in
+      let waiting = running (set threads me thread) after in
+      let answered : IsNoExit program it.request → MayFollow (calls_in after.trace) me it.request =
+        λ no_exit.
+          let returns = no_exit it.row (
+            ap program.system_calls (names_request target me row name operands junk world same)
+            ∙ has_row) in
+          let (last, step) =
+            progress program (set threads me thread) after me thread (grind_qf only tt) in
+          is_answered _ after me it next callers last step (
+            and_then
+              (subst (λ exits. IsReached (cond exits (halted stopped after.trace) waiting)) returns
+                reached)
+              (schedules _ after me thread (is_set threads me thread found)
+                ((λ i. is_asleep (record world { sleepers = sleepers i }) me) ∙ is_awake) step)) in
+      let holds = subst MayBeAnswered logs (
+        with_event world.trace (requested me it.request)
+          (λ id request is_it.
+            let (same_id, same_request) : (me ≡ id) × (it.request ≡ request) =
+              grind_qf only is_it in
+            let calls = ap calls_in (sym logs) ∙ one_more world.trace (requested me it.request) in
+            coe 0 1
+              (i.
+                IsNoExit program (same_request i)
+                → MayFollow (calls i) (same_id i) (same_request i))
+              answered)
+          old) in
+      either_way (λ state. MayBeAnswered (trace_of state)) it.row.exits _ _ holds holds
+  after_step (schedules _ world _ _ _ _ (spawn_fails {stack_size = size} _ _ _)) _ old =
+      with_other world.trace (Event.spawn_refused size) refl old
+  after_step _ _ old = old
+
+  after_steps : {before after : State}
+      → Steps program before after
+      → IsReached before
+      → MayBeAnswered (trace_of before)
+      → MayBeAnswered (trace_of after)
+  after_steps (no_steps _) _ old = old
+  after_steps (first_step step rest) reached old =
+      after_steps rest (and_then reached step) (after_step step (and_then reached step) old)
+
+  at_start : (memory : Result Memory) (state : State)
+      → start main memory ≡ some state
+      → MayBeAnswered (trace_of state)
+  at_start memory state same [] _ _ _ never = absurd grind_qf
+  at_start memory state same (_ ∷ _) _ _ _ never = absurd grind_qf
+
+  may_be_answered : (trace : List Event) → MayHaveTrace program main trace → MayBeAnswered trace
+  may_be_answered _ (first, _, starts, steps, same) =
+      subst MayBeAnswered same
+        (after_steps steps (first, starts, no_steps first) (at_start _ first starts.1))
+
+-- The claim holds of each request that a run has made, with some reply straight after it.
+pub request_keeps_claim {κ μ} : {program : Program} {main : ℕ} {claim : Claim {κ, μ}}
+    → IsCorrect program main claim
+    → (trace : List Event) → MayHaveTrace program (main_call main) trace
+    → (earlier later : List Event) (id : ℕ) (request : SystemRequest)
+    → calls_in trace ≡ earlier ++ requested id request ∷ later
+    → IsNoExit program request
+    → (call : Exchange) × (call.request ≡ request)
+      × ∥ claim.always ((earlier ++ [ requested id request ]) ++ [ replied id call ]) ∥₁
+request_keeps_claim {program} {main} {claim} correct trace is_possible earlier later id request
+      is_in no_exit =
+    let (call, longer, is_for, also_possible, same) =
+      may_be_answered program (main_call main)
+        (λ last faults.
+          ∥∥₁_elim (correct.ends_well faulted last faults) ⊥_prop λ never. never.lower)
+        trace is_possible earlier later id request is_in no_exit in
+    (call, is_for, ∥∥₁_map (correct.always longer also_possible) (subst claim.always same))

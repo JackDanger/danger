@@ -1,0 +1,213 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction whose bytes are in the image.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.o3_bytes.specs.Behaves use From, IsShown, Syncs, has_come, under
+from Rattle.o3_bytes.specs.Internal use HasBytes
+from Rattle.o3_bytes.specs.Lemmas.Ordinary use can_run, is_ordinary
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use Encodable, Encodes, bytes_of
+from Rattle.x64.specs.Exec use exec, is_sync, meaning
+from Rattle.x64.specs.Needs use runs
+from Rattle.x64.specs.State use Core, State, address
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, SyncOp
+from Rattle.x64_assemble_theory.specs.Assembled use Lie, Spelled
+use Rattle.x64_performs.specs.Lemmas.Performs
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, Host, MayRun, Registers, Retries, Step, after_fault, at_first, retires
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    Accesses, CanRun, HasInst, by_extension, by_move, executes, is_special
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Processor use at, set_gpr
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes as bytes_in
+from RattleLemmas.Words use low_part
+from X86.Base.Size use bytes as Size-bytes
+from X86.Std.BitVec use toNat_lt
+from native.List use get_or, length
+from std.Bool use false, true, ◌||◌
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- What lies in loaded bytes is in the image's code.
+pub lies_in_image : {image : Image} {entry : ℕ} {bytes : List ℕ} (from : ℕ) (own : List ℕ)
+    → HasBytes image entry bytes
+    → Lie bytes from own
+    → from + length own ≤ length bytes
+    → (i : ℕ) → i < length own
+    → (image.bytes (entry + from + i) ≡ some (get_or own i 0))
+      × (in_range image.code (entry + from + i) ≡ true)
+      × get_or own i 0 < 256
+lies_in_image {entry} from _ loaded lies inside i is_index =
+    let moved : entry + from + i ≡ entry + (from + i) = omega in
+    rw (moved, ← lies i is_index) (loaded.each (from + i) omega)
+
+-- ## An atomic load is a move
+
+abbrev move_for : Width → Mem → Reg → Inst
+move_for Width.W8 place to = Inst.Op Coding.Plain (Op.Movzx Narrow.N8 to (Rm.Mem place))
+move_for Width.W16 place to = Inst.Op Coding.Plain (Op.Movzx Narrow.N16 to (Rm.Mem place))
+move_for Width.W32 place to = Inst.Op Coding.Plain (Op.Mov Size.S32 to (Rm.Mem place))
+move_for Width.W64 place to = Inst.Op Coding.Plain (Op.Mov Size.S64 to (Rm.Mem place))
+
+abbrev word_at : Core → Width → Mem → Range
+word_at core size place = range (address core.gpr place) (bytes_in (width size))
+
+abbrev read_from : Core → Range → ℕ
+read_from core word = load_bytes core.mem word.size word.start
+
+load_inverts : (size : Width) (place : Mem) (to : Reg) (core : Core) (next : ℕ) (after : State)
+    → let word = word_at core size place in
+      exec (Inst.Sync SyncOp.Load size place to) next core ≡ some after
+      → (word.start % word.size ≡ 0)
+        × (allowed can_read core.perm word.size word.start ≡ true)
+        × (at next (set_gpr core to.n (read_from core word)) ≡ after)
+unfolding exec perform
+load_inverts _ _ _ _ _ _ ran = grind_qf
+
+move_runs : (size : Width) (place : Mem) (to : Reg) (core : Core) (next : ℕ)
+    → let word = word_at core size place in
+      allowed can_read core.perm word.size word.start ≡ true
+      → exec (move_for size place to) next core
+        ≡ some (at next (set_gpr core to.n (low_part (width size) (read_from core word))))
+unfolding exec meaning perform
+move_runs Width.W8 _ _ _ _ may_read = rw may_read
+move_runs _ _ _ _ _ may_read = rw may_read
+
+move_accesses : (size : Width) (place : Mem) (to : Reg) (core : Core)
+    → let word = word_at core size place in
+      word.start % word.size ≡ 0 → Accesses core.gpr (move_for size place to) (reads word)
+unfolding Size-bytes
+move_accesses Width.W8 _ _ _ aligned = by_extension aligned
+move_accesses Width.W16 _ _ _ aligned = by_extension aligned
+move_accesses _ _ _ _ aligned = by_move aligned
+
+move_is_spelled : (size : Width) (place : Mem) (to : Reg) (bytes : List ℕ) (host : Host)
+    → let load = Inst.Sync SyncOp.Load size place to in
+      let move = move_for size place to in
+      Encodes bytes load × Encodable load × CanRun host load
+      → (Encodes bytes move × Performs.Spelled move) × CanRun host move × (is_special move ≡ false)
+move_is_spelled Width.W8 _ _ _ _ (encoded, real, can) =
+    ((encoded, record { fit = tt; real = real }), can, refl)
+move_is_spelled _ _ _ _ _ (encoded, real, can) =
+    ((encoded, record { fit = tt; real = real }), can, refl)
+
+load_fits : (memory : ℕ → ℕ) (count start : ℕ)
+    → ((it : ℕ) → start ≤ it → it < start + count → memory it < 256)
+    → load_bytes memory count start < 256 ^ count
+unfolding load_bytes
+load_fits _ zero _ _ = omega
+load_fits memory (suc count) start small = omega only (small start omega omega,
+    load_fits memory count (suc start) λ it above below. small it omega omega)
+
+low_of_small : (size : Width) (word : ℕ)
+    → word < 256 ^ bytes_in (width size)
+    → low_part (width size) word ≡ word
+low_of_small Width.W64 _ _ = refl
+low_of_small _ word small = omega
+
+mod _ (host : Host) (image : Image) where
+  -- However often it was retried, the step was attempted at its first state.
+  first_attempt : {rights : Rights} {cpu last : Cpu Registers}
+      → Retries host image rights cpu last
+      → Attempt host image rights last
+      → Attempt host image rights cpu
+  first_attempt at_first attempt = attempt
+  first_attempt (after_fault earlier _ retries _ _) _ = first_attempt retries earlier
+
+  -- What a step may read is below 256.
+  reads_bytes : {word : Range} {cpu later : Cpu Registers}
+      → Step host image (atomic (reads word)) cpu later
+      → (it : ℕ) → word.start ≤ it
+      → it < word.start + word.size
+      → cpu.bytes it < 256
+  reads_bytes (retires attempt _ _ retries _ _) it above below =
+      subst (◌< 256) ((first_attempt retries attempt).has_bytes it (grind_qf only (above, below))).0
+        (toNat_lt _)
+
+  has_move : {here next : ℕ} (size : Width) (place : Mem) (to : Reg)
+      → HasInst host image here (Inst.Sync SyncOp.Load size place to) next
+      → HasInst host image here (move_for size place to) next
+  has_move size place to code =
+      let same =
+        move_is_spelled size place to code.bytes host
+          (code.encodes.0, code.encodes.1.real, code.can_run) in
+      record {
+        bytes = code.bytes;
+        in_image = code.in_image;
+        ends = code.ends;
+        encodes = same.0;
+        can_run = same.1;
+        is_simple = same.2;
+      }
+
+  pub has_inst : (entry from to : ℕ) (bytes : List ℕ) (it : Inst)
+      → IsVersion3 host
+      → HasBytes image entry bytes
+      → Spelled bytes from to it
+      → to ≤ length bytes
+      → Passes (is_sync it || runs it)
+      → ¬ (it ≡ Inst.Ud2)
+      → HasInst host image (entry + from) it (entry + to)
+  has_inst entry from to bytes it version loaded (fit, real, lies, ends) inside allowed runs_on =
+      record {
+        bytes = bytes_of it;
+        in_image = lies_in_image from (bytes_of it) loaded lies (omega only (ends, inside));
+        ends = omega only (ends, inside, loaded.is_low);
+        encodes = ((encodes it fit real).0, record { fit = fit; real = real });
+        can_run = can_run host it version allowed;
+        is_simple = is_ordinary it fit real runs_on;
+      }
+
+  pub runs_plainly : (here next : ℕ) (it : Inst)
+      → HasInst host image here it next
+      → From host image here (exec it next)
+  runs_plainly _ _ _ code readable writable _ _ _ _ shown ran =
+      let rule = executes (plain readable writable) code shown tt ran in
+      (rule.0, λ later step. has_come (rule.1 later step))
+
+  loads_atomically :
+      (here next : ℕ) (size : Width) (place : Mem) (to : Reg) (core : Core) (cpu : Cpu Registers)
+      (after : State)
+      → let rights = atomic (reads (word_at core size place)) in
+        HasInst host image here (Inst.Sync SyncOp.Load size place to) next
+        → IsShown host image (at here core) cpu
+        → exec (Inst.Sync SyncOp.Load size place to) next (under host image rights core)
+          ≡ some after
+        → MayRun host image rights cpu
+          × ((later : Cpu Registers)
+              → Step host image rights cpu later
+              → IsShown host image after later)
+  loads_atomically here next size place to core cpu after code shown ran =
+      let rights = atomic (reads (word_at core size place)) in
+      let given = under host image rights core in
+      let (aligned, may_read, is_after) = load_inverts size place to given next after ran in
+      let rule =
+        executes rights (has_move size place to code) shown
+          (move_accesses size place to core aligned)
+          (move_runs size place to given next may_read) in
+      (rule.0,
+        λ later step.
+          let small =
+            load_fits core.mem _ _
+              λ it above below. subst (◌< 256) (shown.bytes it) (reads_bytes step it above below) in
+          subst (λ it. IsShown host image it later)
+            (ap (λ word. at next (set_gpr given to.n word)) (low_of_small size _ small) ∙ is_after)
+            (rule.1 later step))
+
+  -- The rule has no case for `Sync Load`, which has the bytes and effect of a move.
+  pub runs_atomically :
+      (here next : ℕ) (it : Inst) → HasInst host image here it next → Syncs host image here it next
+  runs_atomically here next (Inst.Sync SyncOp.Load size place to) code access core cpu after makes
+        shown =
+      rw makes (loads_atomically here next size place to core cpu after code shown)
+  runs_atomically _ _ _ code access _ _ _ makes shown = executes (atomic access) code shown makes

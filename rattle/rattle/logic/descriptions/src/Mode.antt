@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a call may do, how a triple settles, and how termination is counted.
+--
+-- No contract names a measure. The link gives each function a rank above those of the functions
+-- that it calls, and a rank is a way to raise the measure of the witnesses that it is given.
+
+mod Mode {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use Builtin, abort, on_world, system_call
+from RattleDescriptions.Calls use
+    Ambient, Floor, IsDeepEnough, Wanted, alive_for, needs_for, no_cost
+from RattleLanguage.Syntax use heap_overflow, user_abort
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Needs use Needs
+from RattleOwnership.Stage use Alive, Within, everything
+from RattleSpecs.Termination use IsFree
+from RattleTriples.Measure use
+    Cost, Depth, IsNoDeeper, Measure, above_all, above_both, unbounded, ◌⊏◌
+from RattleTriples.Obligations use Obligation
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, ◌⊎◌
+from std.Path use ◌≡◌
+
+infix 50 ◌⪯◌
+pub data ◌⪯◌ (m : Measure) : Measure → Type 0 where
+  same_measure : m ⪯ m
+  higher_measure : {n : Measure} → m ⊏ n → m ⪯ n
+
+-- Whoever has the second has the first.
+pub record IsBelow (low high : Floor) : Type 0 where
+  pub measure : low.measure ⪯ high.measure
+  pub generic : (given : Measure) → low.generic given ⪯ high.generic given
+  pub during : high.during ⊑ low.during
+  -- Neither the lock level nor the exit level is compared, so a bound holds at every one, and its `total_if`
+  -- says where it ends.
+  pub alive : Within low.alive high.alive
+  pub depth : IsNoDeeper low.depth high.depth
+
+abbrev pub unbounded_with : Alive → Ambient
+unbounded_with alive = record { alive = alive; depth = unbounded }
+
+abbrev pub when_partial : Ambient
+when_partial = unbounded_with everything
+
+-- A triple that settles is called in debt, so it has the total triple's measure and level.
+abbrev pub ranked_as : (settles : Bool) → Wanted → Wanted
+ranked_as settles wanted = record wanted { is_total = cond settles true wanted.is_total }
+
+abbrev pub deep_if_settling : (settles : Bool) (rank : ℕ) (depth : Depth)
+    → IsDeepEnough rank depth
+    → IsDeepEnough rank (cond settles unbounded depth)
+deep_if_settling true _ _ _ = λ _ _. tt
+deep_if_settling false _ _ deep = deep
+
+abbrev pub settling_floor : (settles : Bool) → Floor → Floor
+settling_floor settles floor = record floor {
+  alive = cond settles everything floor.alive;
+  depth = cond settles unbounded floor.depth;
+  is_deep = deep_if_settling settles floor.rank floor.depth floor.is_deep;
+}
+
+-- A triple that settles may run for good once its thread owes nothing, so no destructor calls it.
+abbrev pub needs_to_change : (settles : Bool) → Wanted → Floor → Needs
+needs_to_change settles wanted floor =
+    let needs = needs_for (ranked_as settles wanted) (settling_floor settles floor) in
+    record needs {
+      fold = record needs.fold { runs_on = settles };
+      alive = alive_for wanted.is_total (settling_floor settles floor);
+    }
+
+abbrev pub IfSettling : (settles : Bool) → Type 0 → Type 0
+IfSettling true P = P
+IfSettling false _ = Unit {0}
+
+abbrev pub SettlesInDebt : (settles : Bool) → List Obligation → Type 0
+SettlesInDebt settles owes = IfSettling settles (¬ (owes ≡ []))
+
+-- ---- What a call may do
+
+-- When a call may do each operation.
+abbrev pub Effects : Type (𝓁 + 1)
+Effects = Builtin → Type 𝓁
+
+abbrev pub is_a_panic : Builtin → Bool
+is_a_panic (abort user_abort) = true
+is_a_panic _ = false
+
+-- It limits nothing else.
+abbrev pub panics_only_if : Type 𝓁 → Effects
+panics_only_if condition operation = cond (is_a_panic operation) condition (Unit {𝓁})
+
+abbrev pub any_effects : Effects
+any_effects _ = Unit {𝓁}
+
+abbrev pub no_effects : Effects
+no_effects _ = Lift {0, 𝓁} ⊥
+
+infixr 30 ◌∪◌
+abbrev pub ◌∪◌ : Effects → Effects → Effects
+a ∪ b = λ operation. a operation ⊎ b operation
+
+abbrev pub in_both : Effects → Effects → Effects
+in_both a b = λ operation. a operation × b operation
+
+-- What it may do at one argument or another.
+abbrev pub at_some : (A : Type 0) → (A → Effects) → Effects
+at_some A each operation = (x : A) × each x operation
+
+-- What a function may do beyond what its bounds' methods do.
+pub data Allowance : Type 0 where
+  no_more : Allowance
+  heap_aborts : Allowance
+  -- Mapping and unmapping pages, waits and wakes, but no abort. The global allocator keeps to this.
+  fallible_allocations : Allowance
+  -- Both of those.
+  allocations : Allowance
+  -- Also the system calls of these names.
+  calling : List String → Allowance
+  unrestricted : Allowance
+
+abbrev pub extent_of : Allowance → ℕ
+extent_of no_more = 0
+extent_of heap_aborts = 1
+extent_of fallible_allocations = 2
+extent_of allocations = 2
+extent_of (calling _) = 2
+extent_of unrestricted = 3
+
+abbrev pub least_allowance : Builtin → Allowance
+least_allowance (abort heap_overflow) = heap_aborts
+least_allowance (on_world _) = fallible_allocations
+least_allowance _ = unrestricted
+
+abbrev pub IsCallAmong : List String → Builtin → Type 0
+IsCallAmong (first ∷ rest) (system_call name operands) =
+    (first ≡ name) ⊎ IsCallAmong rest (system_call name operands)
+IsCallAmong _ _ = ⊥
+
+abbrev pub Permits : Allowance → Builtin → Type 0
+Permits fallible_allocations operation =
+    extent_of (least_allowance operation) ≡ extent_of fallible_allocations
+Permits (calling names) operation =
+    (extent_of (least_allowance operation) ≤ extent_of allocations) ⊎ IsCallAmong names operation
+Permits allowance operation = extent_of (least_allowance operation) ≤ extent_of allowance
+
+pub record IsWithin (allowance : Allowance) (operation : Builtin) : Type 𝓁 where
+  pub fits : Permits allowance operation
+
+-- It panics only on this condition, and otherwise does only that and what its bounds do.
+abbrev pub keeping_to : Allowance → (bounds : Effects) (condition : Type 𝓁) → Effects
+keeping_to allowance bounds condition operation =
+    cond (is_a_panic operation) condition (IsWithin allowance operation ⊎ bounds operation)
+
+-- The goal `-allowed` of a call.
+abbrev pub DoesNoMore : (callee caller : Effects) → Type 𝓁
+DoesNoMore callee caller =
+    (operation : Builtin) → ¬ (IsFree operation) → callee operation → caller operation
+
+-- A way for a bound's methods to need less than the function's caller has.
+pub data Relaxation : Type 0 where
+  -- For the bounds of a type that is `'static`.
+  at_any_time : Relaxation
+  -- For those of a type that outlives a lifetime, so that a `dyn` can keep them that long.
+  throughout : Lifetime → Relaxation
+
+abbrev pub relax : Relaxation → Floor → Floor
+relax at_any_time floor = record floor { during = [] }
+relax (throughout κ) floor = record floor { during = κ }
+
+abbrev pub times : ℕ → Cost → Cost
+times zero _ m = m
+times (suc count) cost m = cost (times count cost m)
+
+-- More than any number of these.
+abbrev pub beyond : Cost → Cost
+beyond cost m = above_all λ count. times count cost m
+
+-- What a call itself needs doesn't depend on that cost.
+abbrev pub first_order : Floor → Floor
+first_order floor = record floor { generic = no_cost }
+
+-- `callee` gives a callee's cost from that of its bounds' generic methods, and these nest it. A callee
+-- may be an impl's generic method, so its cost is the next one's argument.
+mod _ (callee : Cost → Cost) (generic : Cost) where
+  abbrev pub nested_cost : (height : ℕ) → Cost
+  nested_cost zero = generic
+  nested_cost (suc height) = callee (nested_cost height)
+
+  abbrev pub nested : (height : ℕ) → Cost
+  nested zero m = m
+  nested (suc height) m = nested_cost (suc height) (nested height m)
+
+  abbrev pub any_nesting : Cost
+  any_nesting m = above_all λ height. nested height m
+
+-- How far a rank raises a measure. Each is far above the last, since a body may nest its callees'
+-- witnesses to any depth, and may recur to any depth.
+unfoldable pub rank_cost : (rank : ℕ) (generic : Cost) → Cost
+rank_cost zero = λ generic m. above_both m (generic m)
+rank_cost (suc rank) = λ generic. beyond (any_nesting (rank_cost rank) generic)
+
+-- What a function of this rank needs, if this is what its bounds need.
+abbrev pub ranked_floor : (rank : ℕ) → Floor → Floor
+ranked_floor rank floor = record floor {
+  measure = rank_cost rank floor.generic floor.measure;
+  generic = rank_cost rank floor.generic;
+}
+
+-- A function of this rank can be called at `own`, if its bounds' methods can at `witnesses`.
+abbrev pub IsEnoughFor : (rank : ℕ) (raise : Floor → Floor) (witnesses own : Floor) → Type 0
+IsEnoughFor rank raise witnesses own = IsBelow (raise witnesses) own × IsDeepEnough rank own.depth

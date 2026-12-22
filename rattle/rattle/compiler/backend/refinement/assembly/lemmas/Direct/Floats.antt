@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on vectors of floats, at every length.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.assembly_theory.specs.Direct use
+    conversion, float_predicate, kreg, on_floats, one_float, round_mode, source, two_floats,
+    vector_instr, wide_instr, zmm
+from Rattle.assembly_theory.specs.Lemmas.Direct.FloatLanes use
+    IsUnary, Lane, converts-eq, is_conversion, lane_fn, lane_fn-eq, root-eq, test-eq, whole-eq,
+    width_of
+from Rattle.assembly_theory.specs.Lemmas.Direct.Lengths use
+    bits_in, by_change, by_filling, can_take, encoding_of, has_lanes, held, holds_lanes, is_layout,
+    lanes-eq, length_of, takes_all, wraps
+from Rattle.assembly_theory.specs.Lemmas.Direct.Masks use gathers, sets_mask
+from Rattle.assembly_theory.specs.Lemmas.Direct.Performs use
+    IsRight, Performs, names_mask, names_vector
+from Rattle.x64.specs.Floats use to_whole
+use RattleAssembly.Floats as F
+from RattleAssembly.Forms use are_far, has_unary_form, is_short, is_test
+from RattleAssembly.Operands use Width, size_of, width32, width64
+from RattleAssembly.Proofs.Bits use with_bits-cong
+from RattleAssembly.State use Registers, Step, bits, bytes, joined, lane, set_mask
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+use RattleIeee.Arithmetic
+from RattleLemmas.Instructions use Destination
+use RattleLemmas.Processor as Core
+from RattleX86Execution.Environment use Environment, Wp
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure
+from RattleX86Floats.Formats use default_controls, precision_of
+from RattleX86Instructions.Proofs.Vectors.AnyLength use
+    Wp-Operands-runLanes_any, Wp-Unary-convert_any, Wp-compareToMask
+from RattleX86Instructions.Proofs.Vectors.Floats use IsOrdinary, is_ordinary
+from RattleX86Instructions.Vectors use unmasked_operands, writable_bits
+from X86.Arith.Convert use Conversion-reporting
+from X86.Arith.FloatArith use LaneFn, squareRoot
+from X86.Arith.Lanes use setLanes
+from X86.Arith.Packed use gatherBits
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofBool, ofFlags, ofNat, setBit, toNat
+use X86.Base.Size as Z
+use X86.Insn.Instr as Model
+from X86.Insn.Simd.FloatEnv use Operands-runLanes, Packed-run, Unary-run
+use X86.Insn.Simd.SimdConvert
+use X86.Insn.Simd.SimdFloat
+use X86.Insn.Simd.SimdMath
+from X86.Insn.Simd.VecOperand use readSource
+from X86.Sem.Sem use Sem
+from X86.State.Mxcsr use Mxcsr
+from X86.State.Regs use Regs
+from X86.Std.List use foldl, range
+from X86.Syntax.Instr use Instr
+from X86.Syntax.LaneSize use Conversion-source, Conversion-target, Precision-lane
+use X86.Syntax.Operand as O
+use X86.Syntax.Simd as S
+use X86.Syntax.VecShape as Shape
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Does : V.Length → V.Vector → Type 1
+Does length it = Performs (V.vector_step it) (encoding_of length) (vector_instr it)
+
+shapes : Unit {0}
+unfolding Model.exec SimdFloat.run SimdMath.run SimdMath.FloatUnaryOp-runPacked
+    SimdMath.FloatUnaryOp-asMasked SimdConvert.run Packed-run Unary-run Shape.Packed-operands
+    Shape.Unary-operands Shape.VexLength-length Shape.VecMem-source Shape.FloatSource-source
+    Shape.Packed-rounding Shape.Unary-rounding Shape.FloatSource-rounding Shape.MaskOperands-shape
+    Shape.merging
+shapes = tt
+
+abbrev named : V.Length → Z.Size → (to a : ℕ) → V.Source → Shape.Operands
+named length size to a b =
+    unmasked_operands (encoding_of length) (length_of length) size (zmm to) (zmm a) (source b)
+
+mod _ (size : Z.Size) (to : ℕ) where
+  names_two : (a : ℕ) (length : V.Length) (b : V.Source)
+      → (Shape.Packed-operands Shape.FloatSource-source size (two_floats length to a b)
+          ≡ named length size to a b)
+        × (Shape.Packed-rounding (two_floats length to a b) ≡ O.Rounding.mxcsr)
+  unfolding shapes
+  names_two _ V.bits128 (V.vreg _) = (refl, refl)
+  names_two _ _ (V.vreg _) = (refl, refl)
+  names_two _ _ _ = (refl, refl)
+
+  names_one : (length : V.Length) (b : V.Source)
+      → (Shape.Unary-operands Shape.FloatSource-source size (one_float length to b)
+          ≡ named length size to to b)
+        × (Shape.Unary-rounding Shape.FloatSource-rounding (one_float length to b)
+            ≡ O.Rounding.mxcsr)
+  unfolding shapes
+  names_one V.bits128 (V.vreg _) = (refl, refl)
+  names_one _ (V.vreg _) = (refl, refl)
+  names_one _ _ = (refl, refl)
+
+ordinary : (w : Width) → IsOrdinary (precision_of (F.format_of w))
+ordinary width32 = is_ordinary S.SsePrecision.single
+ordinary width64 = is_ordinary S.SsePrecision.double
+
+is_laid : (w : Width) (length : V.Length)
+    → is_layout (bits_in length) (width_of w) (size_of w) (V.lane_count length (size_of w)) ≡ true
+is_laid width32 V.bits128 = refl
+is_laid width64 V.bits128 = refl
+is_laid _ _ = refl
+
+-- ## Lane by lane
+
+abbrev in_lanes : (w : Width)
+    → V.Length
+    → LaneFn (precision_of (F.format_of w))
+    → (to a : ℕ) → V.Source
+    → Sem Unit
+in_lanes w length theirs to a b =
+    let p = precision_of (F.format_of w) in
+    Operands-runLanes (named length (Precision-lane p) to a b) O.Rounding.mxcsr p theirs
+
+abbrev RunsAs : Instr → Sem Unit → Type 1
+RunsAs it other =
+    (env : Environment) (r : Regs) (m : Contents) (Q : Unit → Regs → Contents → Type 0)
+    → Wp env other r m Q
+    → Wp env (Model.exec it) r m Q
+
+abbrev lanewise :
+    Width → (count total : ℕ) → (ℕ → ℕ → ℕ → ℕ) → (to a : ℕ) → V.Source → Registers → Step
+lanewise w count total mine to a from s = V.fetch count from s λ b.
+    V.give_lanes to s (size_of w) total
+      λ k. let at = lane (size_of w) k in mine (at (s.vector to)) (at (s.vector a)) (at b)
+
+by_lanes :
+    (it : Instr) (w : Width) (length : V.Length) (theirs : LaneFn (precision_of (F.format_of w)))
+    (mine : (old a b : ℕ) → ℕ) (to a : ℕ) (from : V.Source)
+    → are_far to a from ≡ true
+    → RunsAs it (in_lanes w length theirs to a from)
+    → ((control : Mxcsr) (x y z : Lane w)
+        → toNat (theirs (default_controls control) x y z).value
+          ≡ mine (toNat x) (toNat y) (toNat z))
+    → Performs
+        (lanewise w (V.byte_count length) (V.lane_count length (size_of w)) mine to a from)
+        (encoding_of length)
+        it
+by_lanes it w length theirs mine to a from is_valid runs same =
+    let n = bits_in length in
+    let width = width_of w in
+    let count = V.lane_count length (size_of w) in
+    let laid = is_laid w length in
+    let lanes = λ (x y z k : ℕ). let at = lane (size_of w) k in mine (at x) (at y) (at z) in
+    by_filling length n (V.byte_count length) (takes_all length) it to a from is_valid to
+      (size_of w) count lanes (grind_qf only laid)
+      λ env c _ r m b related on can_fault takes. runs env r m _ (
+        Wp-Operands-runLanes_any (encoding_of length) (length_of length)
+          (precision_of (F.format_of w)) theirs (source from) (b % 2 ^ n)
+          (joined (size_of w) count (lanes (held c to) (held c a) b)) (ordinary w) on related
+          can_fault (names_vector to (grind_qf only is_valid))
+          (names_vector a (grind_qf only is_valid)) (grind_qf only (takes_all length))
+          (takes _ _ λ _ is_b. (is_b, refl, refl))
+          λ control x y z is_x is_y is_z. lanes-eq n width (size_of w) count laid _ _ λ k is_in.
+            wraps _ (
+              same control _ _ _ ∙ λ i.
+              mine (holds_lanes n width (size_of w) count laid x c to is_x k is_in i)
+                (holds_lanes n width (size_of w) count laid y c a is_y k is_in i)
+                (has_lanes n width (size_of w) count laid z b is_z k is_in i)))
+
+runs_two :
+    (w : Width) (length : V.Length) (theirs : LaneFn (precision_of (F.format_of w))) (to a : ℕ)
+    (b : V.Source)
+    → Packed-run (two_floats length to a b) (precision_of (F.format_of w)) theirs
+      ≡ in_lanes w length theirs to a b
+unfolding Packed-run
+runs_two width32 length _ to a b = let it = names_two Z.Size.b32 to a length b in rw (it.0, it.1)
+runs_two width64 length _ to a b = let it = names_two Z.Size.b64 to a length b in rw (it.0, it.1)
+
+runs_one :
+    (w : Width) (length : V.Length) (theirs : LaneFn (precision_of (F.format_of w))) (to : ℕ)
+    (b : V.Source)
+    → Unary-run (one_float length to b) (precision_of (F.format_of w)) theirs
+      ≡ in_lanes w length theirs to to b
+unfolding Unary-run
+runs_one width32 length _ to b = let it = names_one Z.Size.b32 to length b in rw (it.0, it.1)
+runs_one width64 length _ to b = let it = names_one Z.Size.b64 to length b in rw (it.0, it.1)
+
+runs_floats : (o : F.OnFloats) (w : Width) (length : V.Length) (to a : ℕ) (b : V.Source)
+    → not (is_test o) || is_short length ≡ true
+    → Model.exec (Instr.simdFloat (on_floats o w length to a b))
+      ≡ in_lanes w length (lane_fn o (precision_of (F.format_of w))) to a b
+unfolding shapes
+runs_floats (F.test _) _ V.bits512 _ _ _ never = absurd (cc only never)
+runs_floats (F.test _) width32 _ _ _ (V.vreg _) _ = refl
+runs_floats (F.test _) width64 _ _ _ (V.vreg _) _ = refl
+runs_floats (F.test _) _ _ _ _ _ _ = refl
+runs_floats o w length to a b _ = runs_two w length (lane_fn o _) to a b
+
+pub floats : (o : F.OnFloats) (w : Width) (length : V.Length) (to a : ℕ) (b : V.Source)
+    → not (is_test o) || is_short length ≡ true
+    → are_far to a b ≡ true
+    → Does length (V.floats o w length to a b)
+floats o w length to a b exists is_valid =
+    by_lanes _ w length (lane_fn o _) (F.on_floats o w) to a b is_valid
+      (λ env r m Q. subst (λ it. Wp env it r m Q) (sym (runs_floats o w length to a b exists)))
+      λ control. lane_fn-eq w control o
+
+-- ## One operand
+
+counts-eq : (w : Width) (length : V.Length)
+    → (V.byte_count length ≡ V.count_of F.root w length * bytes (size_of w))
+      × (V.lane_count length (size_of w) ≡ V.count_of F.root w length)
+counts-eq width32 V.bits128 = (refl, refl)
+counts-eq width64 V.bits128 = (refl, refl)
+counts-eq _ _ = (refl, refl)
+
+mod _ (length : V.Length) (to : ℕ) (from : V.Source) (is_valid : are_far to to from ≡ true) where
+  in_place : (o : F.OfFloat) (w : Width) (theirs : LaneFn (precision_of (F.format_of w)))
+      → let it = vector_instr (V.of_floats o w length to from) in
+        let count = V.count_of F.root w length in
+        RunsAs it (Unary-run (one_float length to from) (precision_of (F.format_of w)) theirs)
+        → ((control : Mxcsr) → IsUnary w control theirs o)
+        → Performs
+            (lanewise w (count * bytes (size_of w)) count (λ _ _. F.of_float o w) to to from)
+            (encoding_of length)
+            it
+  in_place o w theirs runs same =
+      let it = vector_instr (V.of_floats o w length to from) in
+      subst (λ step. Performs step (encoding_of length) it)
+        (λ i.
+          lanewise w ((counts-eq w length).0 i) ((counts-eq w length).1 i) (λ _ _. F.of_float o w)
+            to to from)
+        (by_lanes it w length theirs (λ _ _. F.of_float o w) to to from is_valid
+          (subst (RunsAs it) (runs_one w length theirs to from) runs) same)
+
+  rounds : (way : Arithmetic.Rounding) (w : Width)
+      → let p = precision_of (F.format_of w) in
+        RunsAs (vector_instr (V.of_floats (F.whole way) w length to from)) (
+          Unary-run
+            (one_float length to from)
+            p
+            (SimdMath.FloatUnaryOp-lane (to_whole (round_mode way)) p false))
+  unfolding Model.exec SimdMath.run SimdMath.FloatUnaryOp-runPacked SimdMath.FloatUnaryOp-asMasked
+  rounds _ width32 _ _ _ _ runs = Wp-bind (Wp-pure _ runs)
+  rounds _ width64 _ _ _ _ runs = Wp-bind (Wp-pure _ runs)
+
+mod _ (o : F.OfFloat) (w : Width) (length : V.Length) where
+  abbrev taken : ℕ
+  taken = Z.bits (Conversion-source (conversion o w))
+
+  abbrev given : ℕ
+  given = Z.bits (Conversion-target (conversion o w))
+
+  abbrev total : ℕ
+  total = bits_in length / max taken given
+
+  abbrev Converts : Type 0
+  Converts =
+      let count = V.count_of o w length in
+      (is_layout (total * taken) taken (F.size_taken o w) count ≡ true)
+      × (is_layout (total * given) given (F.size_given o w) count ≡ true)
+      × (can_take length (total * taken) (count * bytes (F.size_taken o w)) ≡ true)
+      × (Conversion-reporting O.Rounding.mxcsr (conversion o w) ≡ O.Rounding.mxcsr)
+      × (eqb given 16 ≡ false)
+      × (total * given / given ≡ total)
+      × total * given ≤ writable_bits (encoding_of length)
+      × bits (F.size_given o w) * count ≤ 512
+
+converts :
+    (o : F.OfFloat) (w : Width) (length : V.Length) → is_conversion o ≡ true → Converts o w length
+unfolding Conversion-source Conversion-target Conversion-reporting
+converts F.root _ _ never = absurd (cc only never)
+converts (F.whole _) _ _ never = absurd (cc only never)
+converts _ width32 V.bits128 _ = (refl, refl, refl, refl, refl, refl, omega, omega)
+converts _ width64 V.bits128 _ = (refl, refl, refl, refl, refl, refl, omega, omega)
+converts _ _ _ _ = (refl, refl, refl, refl, refl, refl, omega, omega)
+
+mod _ (w : Width) (length : V.Length) (to : ℕ) (from : V.Source)
+    (is_valid : are_far to to from ≡ true) where
+  converting : (o : F.OfFloat)
+      → is_conversion o ≡ true
+      → Performs
+          (V.vector_step (V.of_floats o w length to from))
+          (encoding_of length)
+          (Instr.simdConvert (S.SimdConvert.packed (conversion o w) (one_float length to from)))
+  unfolding Model.exec SimdConvert.run
+  converting o is_one =
+      let (laid_in, laid_out, can, reports, is_usual, is_whole, fits, few) =
+        converts o w length is_one in
+      let count = V.count_of o w length in
+      let n = total o w length * taken o w length in
+      let names = names_one (Conversion-target (conversion o w)) to length from in
+      let lanes = λ (b k : ℕ). F.of_float o w (lane (F.size_taken o w) k b) in
+      by_filling length n (count * bytes (F.size_taken o w)) can
+        (Instr.simdConvert (S.SimdConvert.packed (conversion o w) (one_float length to from))) to to
+        from is_valid to (F.size_given o w) count (λ _ _. lanes) few
+        λ _ _ _ _ _ b related _ can_fault takes.
+          Wp-Unary-convert_any (encoding_of length) (length_of length) (conversion o w)
+            (one_float length to from) (source from) (b % 2 ^ n)
+            (joined (F.size_given o w) count (lanes b)) names.0 names.1 reports is_usual is_whole
+            fits related can_fault (names_vector to (grind_qf only is_valid))
+            (takes _ _ λ _ is_b. (is_b, refl, refl))
+            λ control x is_x.
+              lanes-eq (total o w length * given o w length) (given o w length) (F.size_given o w)
+                count laid_out _ _
+                λ k is_in.
+                  converts-eq o w is_one control _
+                  ∙ ap (λ it. F.of_float o w it % 2 ^ given o w length)
+                      (has_lanes n (taken o w length) (F.size_taken o w) count laid_in x b is_x k
+                        is_in)
+
+  pub of_floats :
+      (o : F.OfFloat) → has_unary_form o ≡ true → Does length (V.of_floats o w length to from)
+  unfolding Model.exec SimdFloat.run
+  of_floats F.root _ =
+      in_place length to from is_valid F.root w (squareRoot _) (λ _ _ _ _ runs. runs) (root-eq w)
+  of_floats (F.whole way) exists =
+      in_place length to from is_valid (F.whole way) w _ (rounds length to from is_valid way w)
+        λ control. whole-eq w control way exists
+  of_floats o _ = converting o refl
+
+-- ## Into a mask
+
+runs_test : (t : F.Test) (w : Width) (mask a : ℕ) (b : V.Source)
+    → let p = precision_of (F.format_of w) in
+      Model.exec (wide_instr (W.compare_floats t w mask a b))
+      ≡ SimdFloat.compareToMask (float_predicate t) p O.Rounding.mxcsr none (kreg mask) (zmm a) (
+          readSource
+            (Shape.Shape-whole O.Encoding.evex O.Length.v512 (Precision-lane p))
+            512
+            (source b))
+unfolding shapes
+runs_test _ _ _ _ (V.vreg _) = refl
+runs_test _ _ _ _ _ = refl
+
+sets_bits : (is_set : ℕ → Bool) (all : List ℕ) (x : Bits 64)
+    → setLanes x (map (λ k. (k, ofBool 1 (is_set k))) all)
+      ≡ foldl (λ y (it : ℕ × Bool). setBit y it.0 it.1) x (map (λ k. (k, is_set k)) all)
+unfolding setLanes setBit
+sets_bits _ [] _ = refl
+sets_bits is_set (k ∷ rest) x =
+    let same : 1 * k ≡ k = omega in rw same (sets_bits is_set rest (setBit x k (is_set k)))
+
+marks : (count : ℕ) (is_set : ℕ → Bool)
+    → count ≤ 64
+    → toNat (setLanes (ofNat 64 0) (map (λ k. (k, ofBool 1 (is_set k))) (range count)))
+      ≡ V.with_bits count is_set
+unfolding gatherBits ofFlags
+marks count is_set few =
+    ap toNat (sets_bits is_set (range count) _) ∙ gathers count is_set is_set few λ _. refl
+
+pub compare_floats :
+    (t : F.Test) (w : Width) (mask a : ℕ) (b : V.Source) → IsRight (W.compare_floats t w mask a b)
+compare_floats t w mask a from is_valid =
+    let width = width_of w in
+    let count = V.lane_count V.bits512 (size_of w) in
+    let laid = is_laid w V.bits512 in
+    let same_count : 512 / width ≡ count = grind_qf only laid in
+    let few : count ≤ 64 = elim w [ width32 ↦ omega | width64 ↦ omega ] in
+    let passes = λ (x y : ℕ). F.passes t (F.value w x) (F.value w y) in
+    let tested = λ (x y k : ℕ). passes (lane (size_of w) k x) (lane (size_of w) k y) in
+    by_change V.bits512 512 64 refl (wide_instr (W.compare_floats t w mask a from)) a a from
+      (grind_qf only is_valid) (λ _ x y. V.with_bits count (tested x y)) (Destination.to_mask mask)
+      (λ c. Core.set_mask c mask) (set_mask mask) (λ _ _. refl)
+      (λ _ _ _ _ _ x y ok.
+        let it = marks count (tested x y) few in sets_mask ok mask (sym (wraps _ it) ∙ it))
+      λ _ c _ _ _ b related on _ takes. rw (runs_test t w mask a from) (
+        Wp-compareToMask (precision_of (F.format_of w)) (float_predicate t) _ (b % 2 ^ 512)
+          (V.with_bits count (tested (held c a) b)) (ordinary w) on related
+          (names_mask mask (grind_qf only is_valid)) (names_vector a (grind_qf only is_valid))
+          (takes _ _ λ _ is_b. (is_b, refl, refl))
+          λ control x y is_x is_y. wraps _ (
+            (λ i.
+              let all = range (same_count i) in
+              toNat (
+                setLanes (ofNat 64 0) (
+                  map (λ k. (k, test-eq w control t (Bits.lane x width k) (Bits.lane y width k) i))
+                    all)))
+            ∙ marks count (λ k. passes (toNat (Bits.lane x width k)) (toNat (Bits.lane y width k)))
+                few
+            ∙ with_bits-cong count _ _ λ k is_in i.
+              passes (holds_lanes 512 width (size_of w) count laid x c a is_x k is_in i)
+                (has_lanes 512 width (size_of w) count laid y b is_y k is_in i)))

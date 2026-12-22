@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding the function's table, which keeps the arguments.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement, When
+from Rattle.assembler.specs.Lemmas.Running use
+    register_number-injective, run_load_address, set_register-own, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, compared, register_number, set_flags, set_register, set_xmm, xmm_number
+from Rattle.assembler.specs.Running use already
+from Rattle.o3_interface.specs.Instance use IsInstance, Suits
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, on_stack, word_at
+from Rattle.o3_rules.specs.Lemmas.Runtime.Starting use
+    descriptor_environment, descriptor_is_item, descriptor_needs, descriptor_started
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Framing use
+    Changes, HasWord, HaveArrived, IsFramed, arguments, bottom, can_call, changes_again,
+    changes_more, frame_of, framed_when_served, heap, no_changes, run_load, run_store,
+    served_changes, still_has, word_of, word_of-arguments
+from Rattle.o3_tracking.specs.Shared.Wrapper use
+    EachWord, FillSlots, FindTable, Restore, Save, Wrapper, can_save, list_size, saved_depth
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use
+    NotEqual, R10, R11, R8, R9, Rax, Rcx, Rdi, Rdx, Register, Rsi, Rsp, Xmm
+from Rattle.x64_refinement.specs.Internal.Generic use starting
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasOwnRecipe
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, IsWhole, assuming, at_address, at_core, entry_core, frame_base, go,
+    go_branch, stack_limit, the_context
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-below
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use may_instantiate
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use SeesCache, seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    IsRunning, allows_building, is_linked_function, run_load_shared, serve, served_advances
+from RattleDenotation.Denotation use can_start
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all
+from RattleMachine.Thread use Computation
+from RattleTables.Prepared use IsStarted, address_of
+from RattleTables.Queries use start_query
+from RattleTables.Requests use in_slot
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, descriptor, or_zero
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Setting a place to the word that `origin` has there.
+mod _ (origin s : Core) where
+  set_like : (r : Register) (place : Place)
+      → can_save place ≡ true
+      → word_at s place ≡ word_at origin place
+      → word_at (set_register r (origin.register r) s) place ≡ word_at origin place
+  set_like r (in_register other) _ same =
+      by_test (eqb (register_number other) (register_number r))
+        (λ is_it. rw is_it (ap origin.register (sym (register_number-injective other r is_it))))
+        λ is_not. rw is_not same
+  set_like _ (in_xmm _) _ same = same
+  set_like _ (on_stack _) never _ = absurd (false≢true never)
+
+  set_xmm_like : (x : Xmm) (place : Place)
+      → can_save place ≡ true
+      → word_at s place ≡ word_at origin place
+      → word_at (set_xmm x (origin.xmm x) s) place ≡ word_at origin place
+  set_xmm_like x (in_xmm other) _ same =
+      by_test (eqb (xmm_number other) (xmm_number x))
+        (λ is_it. let equal : x ≡ other = grind_qf only is_it in rw is_it (ap origin.xmm equal))
+        λ is_not. rw is_not same
+  set_xmm_like _ (in_register _) _ same = same
+  set_xmm_like _ (on_stack _) never _ = absurd (false≢true never)
+
+is_set : (found : Option ℕ) → ¬ (or_zero found ≡ 0) → (n : ℕ) × (found ≡ some n) × 0 < n
+is_set none never = absurd (never refl)
+is_set (some zero) never = absurd (never refl)
+is_set (some (suc n)) _ = (suc n, refl, omega only)
+
+-- What restoring leaves alone.
+pub record Rest : Type 0 where
+  pub kept : Kept
+  pub rax : ℕ
+
+abbrev rest_of : Core → Rest
+rest_of s = record { kept = kept s; rax = s.register Rax }
+
+spares_rest : (r : Register) (n : ℕ) (s : Core)
+    → can_save (in_register r) ≡ true
+    → rest_of (set_register r n s) ≡ rest_of s
+spares_rest Rdi _ _ _ = refl
+spares_rest Rsi _ _ _ = refl
+spares_rest Rdx _ _ _ = refl
+spares_rest Rcx _ _ _ = refl
+spares_rest R8 _ _ _ = refl
+spares_rest R9 _ _ _ = refl
+spares_rest R11 _ _ _ = refl
+spares_rest _ _ _ never = absurd (false≢true never)
+
+mod _ {linked : Linked} (this : Activation linked) (it : Wrapper) where
+  abbrev AreSaved : (bytes : ℕ → ℕ) (depth : ℕ) → List Place → Type 0
+  AreSaved _ _ [] = Unit
+  AreSaved bytes depth (first ∷ rest) =
+      HasWord this it bytes depth (word_at (entry_core this) first)
+      × AreSaved bytes (depth + 8) rest
+
+  still_saved : {least most : ℕ} {old new : ℕ → ℕ} (depth : ℕ) (places : List Place)
+      → Changes this it least most old new
+      → (depth + 8 * length places ≤ list_size it + 8)
+        × (list_size it ≤ frame_base this)
+        × (most + 8 ≤ depth)
+      → AreSaved old depth places
+      → AreSaved new depth places
+  still_saved _ [] _ _ _ = tt
+  still_saved depth (_ ∷ rest) changes inside (first, others) =
+      (still_has this it changes depth _ (omega only inside) (inr inside.2) first,
+        still_saved (depth + 8) rest changes (omega only inside) others)
+
+  abbrev AreBack : List Place → Core → Type 0
+  AreBack places s =
+      (place : Place)
+      → IsIn place places
+      → (can_save place ≡ true) × (word_at s place ≡ word_at (entry_core this) place)
+
+mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} {aim : Aim this}
+    {tree : Computation} {tables : Tables} where
+  mod _ (depth from to : ℕ) (s : Core) (framed : IsFramed this it tables (frame_of s))
+      (inside : (8 ≤ depth) × (depth ≤ list_size it)) where
+    -- This changes no register but `rax`.
+    run_save : (place : Place)
+        → Save depth place at from to
+        → can_save place ≡ true
+        → word_of (arguments s) place ≡ word_at (entry_core this) place
+        → ((rax : ℕ) (bytes : ℕ → ℕ)
+            → IsFramed this it tables (record (frame_of s) { bytes = bytes })
+            → Changes this it depth depth s.bytes bytes
+            → HasWord this it bytes depth (word_at (entry_core this) place)
+            → At aim tree
+                (heap this it tables)
+                to
+                (record (set_register Rax rax s) { bytes = bytes }))
+        → At aim tree (heap this it tables) from s
+    run_save (in_register r) code can arrived rest =
+        run_store s framed depth inside.1 r code inside.0 λ bytes now changes has.
+          at_core (ap (λ (t : Core). record t { bytes = bytes }) (set_register-own Rax s)) (
+            rest (s.register Rax) bytes now changes
+              (has ∙ sym (word_of-arguments s (in_register r) can) ∙ arrived))
+    run_save (in_xmm x) code _ arrived rest = go code.first tt tt refl (
+        run_store (set_register Rax (s.xmm x) s) framed depth inside.1 Rax code.rest inside.0
+          λ bytes now changes has. rest (s.xmm x) bytes now changes (has ∙ arrived))
+    run_save (on_stack _) _ never _ _ = absurd (false≢true never)
+
+    run_restore : (place : Place) (done : List Place)
+        → Restore depth place at from to
+        → can_save place ≡ true
+        → HasWord this it s.bytes depth (word_at (entry_core this) place)
+        → AreBack this it done s
+        → ((t : Core)
+            → rest_of t ≡ rest_of s
+            → AreBack this it (place ∷ done) t
+            → At aim tree (heap this it tables) to t)
+        → At aim tree (heap this it tables) from s
+    run_restore (in_register r) _ code can saved back rest =
+        let entry = entry_core this in
+        run_load s framed depth inside.1 r (entry.register r) code saved (
+          rest _ (spares_rest r _ s can) λ place. elim [
+            | inl is_first ↦ rw is_first (can, set_register-same r _ s)
+            | inr listed ↦
+                let old = back place listed in (old.0, set_like entry s r place old.0 old.1)
+          ])
+    run_restore (in_xmm x) _ code can saved back rest =
+        let entry = entry_core this in
+        let t = set_register R10 (entry.xmm x) s in
+        run_load s framed depth inside.1 R10 (entry.xmm x) code.first saved (
+          go code.rest tt tt refl (
+            rest (set_xmm x (entry.xmm x) t) refl λ place. elim [
+              | inl is_first ↦ rw is_first (can, grind_qf only)
+              | inr listed ↦
+                  let old = back place listed in
+                  (old.0,
+                    set_xmm_like entry t x place old.0 (
+                      sym (word_of-arguments t place old.0)
+                      ∙ word_of-arguments s place old.0
+                      ∙ old.1))
+            ]))
+    run_restore (on_stack _) _ _ never _ _ _ = absurd (false≢true never)
+
+  run_save_all : (places : List Place) (depth from to : ℕ) (s : Core)
+      → EachWord Save depth places at from to
+      → all can_save places ≡ true
+      → (8 ≤ depth) × (depth + 8 * length places ≤ list_size it + 8)
+      → IsFramed this it tables (frame_of s)
+      → HaveArrived this it places (arguments s)
+      → ((t : Core)
+          → (t.register Rsp ≡ s.register Rsp) × (t.register R10 ≡ s.register R10)
+          → IsFramed this it tables (frame_of t)
+          → Changes this it depth (list_size it) s.bytes t.bytes
+          → AreSaved this it t.bytes depth places
+          → At aim tree (heap this it tables) to t)
+      → At aim tree (heap this it tables) from s
+  run_save_all [] _ _ _ s code _ _ framed _ rest =
+      at_address code (rest s (refl, refl) framed (no_changes this it) tt)
+  run_save_all (first ∷ others) depth from to s code can inside framed arrived rest =
+      run_save depth from _ s framed (omega only inside) first code.first (grind_qf only can)
+        (arrived first (inl refl))
+        λ rax bytes now changes has.
+          run_save_all others (depth + 8) _ to (record (set_register Rax rax s) { bytes = bytes })
+            code.rest (grind_qf only can) (omega only inside) now
+            (λ place listed. arrived place (inr listed))
+            λ t same later more saved.
+              rest t same later
+                (changes_again this it (changes_more this it changes depth _ (omega only inside))
+                  (changes_more this it more depth _ (omega only)))
+                (still_has this it more depth _ (omega only (inside, framed.has_list))
+                    (inl (omega only)) has,
+                  saved)
+
+  run_restore_all : (places done : List Place) (depth from to : ℕ) (s : Core)
+      → EachWord Restore depth places at from to
+      → all can_save places ≡ true
+      → (8 ≤ depth) × (depth + 8 * length places ≤ list_size it + 8)
+      → IsFramed this it tables (frame_of s)
+      → AreSaved this it s.bytes depth places
+      → AreBack this it done s
+      → ((t : Core)
+          → rest_of t ≡ rest_of s
+          → AreBack this it done t × AreBack this it places t
+          → At aim tree (heap this it tables) to t)
+      → At aim tree (heap this it tables) from s
+  run_restore_all [] _ _ _ _ s code _ _ _ _ back rest =
+      at_address code (rest s refl (back, λ _ never. absurd never))
+  run_restore_all (first ∷ others) done depth from to s code can inside framed saved back rest =
+      run_restore depth from _ s framed (omega only inside) first done code.first
+        (grind_qf only can) saved.0 back
+        λ t same more.
+          let same_kept = ap (λ (own : Rest). own.kept) same in
+          run_restore_all others (first ∷ done) (depth + 8) _ to t code.rest (grind_qf only can)
+            (omega only inside)
+            (subst⁻¹ (λ (k : Kept). IsFramed this it tables (record k { rsp = 0 })) same_kept
+              framed)
+            (subst⁻¹ (λ (k : Kept). AreSaved this it k.bytes (depth + 8) others) same_kept saved.1)
+            more
+            λ u still (earlier, later).
+              rest u (still ∙ same) (λ place listed. earlier place (inr listed),
+                λ place. elim [
+                  | inl is_first ↦ earlier place (inl is_first)
+                  | inr listed ↦ later place listed
+                ])
+
+mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} (aim : Aim this)
+    (tree : Computation) {tables : Tables} where
+  mod _ (whole : IsWhole this)
+      (suits : Suits this.host.linking.executable this.site.callee.id this.plan.f
+        (the_context this))
+      (is_generic : 0 < this.plan.f.generics.parameter_count) (is_id : it.id ≡ this.site.callee.id)
+      (can : all can_save it.saved ≡ true) (is_running : IsRunning this aim.frames)
+      (may_abort : can_start (the_context this) this.plan.f ≡ false
+        → IsOverflowing (resumed tree this.site.callers))
+      (s : Core) (framed : IsFramed this it tables (frame_of s))
+      (rsp : s.register Rsp ≡ bottom this it)
+      (is_at : tables.view.table_at (s.register R10) ≡ some (descriptor this.site.callee))
+      (arrived : HaveArrived this it it.saved (arguments s)) where
+    abbrev HasStarted : (to : ℕ) → Type 0
+    HasStarted to =
+        (later : Tables) (t : Core)
+        → t.register R10 ≡ s.register R10
+        → IsStarted this.host.linking.executable later.view (s.register R10)
+            (descriptor this.site.callee)
+        → IsFramed this it later (frame_of t)
+        → t.register Rsp ≡ bottom this it
+        → HaveArrived this it it.saved (arguments t)
+        → Changes this it (saved_depth it) (list_size it) s.bytes t.bytes
+        → At aim tree (heap this it later) to t
+
+    run_start : (from to : ℕ)
+        → FillSlots it at from to
+        → HasOwnRecipe this.host.linking at.image this.site.callee.id
+        → 0 < suits.needs.slot_count
+        → HasStarted to
+        → At aim tree (heap this it tables) from s
+    run_start from to labeled has_recipe has_steps rest =
+        seeing_cache λ (cache : SeesCache this (heap this it tables) s.bytes).
+          assuming {s = s} λ _ words.
+            let code = labeled.code in
+            let ends = code.rest.rest.rest in
+            let slow = code.rest.rest.first in
+            let table = descriptor this.site.callee in
+            let address = s.register R10 in
+            let first = address_of table address (in_slot 0) in
+            let has_context = (is_linked_function this ⦃whole = whole⦄).1 in
+            let has_needs =
+              descriptor_needs _ this.site.callee this.plan.f has_context suits is_generic in
+            let known = cache.are_tables.tables address table is_at in
+            let has_room : (stack_limit this ≤ s.register Rsp) × (s.register Rsp ≤ bottom this it) =
+              omega only (rsp, framed.has_list) in
+            run_load_shared at code.middle s (can_call this it s framed has_room) Rax _ first
+              code.first is_running
+              (λ _.
+                effective-below R10 16 s (omega only (known.0, known.1), words.register R10)
+                ∙ omega only)
+              (known.2.slots.if_any suits.needs has_needs has_steps).0
+              λ seen bytes served. seeing_cache λ (now : SeesCache this (heap this it seen) bytes).
+                let still_at = (served_advances served).tables.table_at _ _ is_at in
+                let n = or_zero (seen.view.word first) in
+                let tested =
+                  set_flags (compared n 0) (set_register Rax n (record s { bytes = bytes })) in
+                let seen_framed = framed_when_served this it s framed has_room served in
+                let seen_changes = served_changes this it s framed has_room served in
+                go code.rest.first.first tt tt refl (
+                  go_branch NotEqual labeled.label code.rest.first.rest refl
+                    (λ differs. at_address (ends.0 ∙ sym ends.1) (
+                      rest seen tested refl
+                        (((now.are_tables.tables address table still_at).2.slots.if_any suits.needs
+                            has_needs has_steps).1
+                          (is_set (seen.view.word first) (grind_qf only differs)))
+                        seen_framed rsp arrived (seen_changes _ _)))
+                    λ _.
+                      run_save_all at it.saved (saved_depth it) _ _ tested slow.first can
+                        (omega only) seen_framed arrived
+                        λ t same saving changes saved.
+                          let recipe = at.image.address (Symbol.Recipe it.id) in
+                          let u = set_register Rsi (t.register R10) (set_register Rdi recipe t) in
+                          let still : (stack_limit this ≤ u.register Rsp)
+                              × (u.register Rsp ≤ bottom this it) =
+                            omega only (has_room, same.0) in
+                          record {
+                            from =
+                                run_load_address slow.rest.first
+                                  (go {aim = aim} {tree = tree} {h = heap this it seen}
+                                    slow.rest.rest.first tt tt refl
+                                    (serve at {aim = aim} {tree = tree} _ u
+                                      (can_call this it u saving still) true
+                                      (start_query table suits.needs this.environment) starting
+                                      (λ _. none) slow.rest.rest.rest.first refl is_running
+                                      (allows_building this tree (heap this it seen)
+                                        (may_instantiate this))
+                                      (λ _ _ wrong. absurd (cc only wrong))
+                                      (record {
+                                        may_run_out = refl;
+                                        is_nested = tt;
+                                        has_recipe =
+                                            rw
+                                              (descriptor_is_item _ this.site.callee this.plan.f
+                                                  has_context suits is_generic,
+                                                is_id)
+                                              has_recipe;
+                                        has_needs = has_needs;
+                                        has_environment =
+                                            descriptor_environment _ this.site.callee this.plan.f
+                                              has_context suits is_generic;
+                                        may_abort = λ fails.
+                                            already (inl (may_abort (suits.if_unable fails)));
+                                      },
+                                        rw same.1 still_at)
+                                      λ later v again (is_same, is_started).
+                                        let back = served_changes this it u saving still again in
+                                        let framed_later : IsFramed this it later (frame_of v) =
+                                          subst⁻¹
+                                            (λ (k : Kept).
+                                              IsFramed this it later (record k { rsp = 0 }))
+                                            again.registers
+                                            (framed_when_served this it u saving still again) in
+                                        run_restore_all at it.saved [] (saved_depth it) _ _ v
+                                          slow.rest.rest.rest.rest.first can (omega only)
+                                          framed_later
+                                          (still_saved this it _ it.saved (back 0 0)
+                                            (omega only framed.has_list) saved)
+                                          (λ _ never. absurd never)
+                                          λ w kept_rest (_, are_back).
+                                            let same_kept =
+                                              ap (λ (own : Rest). own.kept) kept_rest in
+                                            go slow.rest.rest.rest.rest.rest tt tt refl (
+                                              at_address ends.0 (
+                                                rest later (set_register R10 (w.register Rax) w)
+                                                  (ap (λ (own : Rest). own.rax) kept_rest
+                                                    ∙ is_same
+                                                    ∙ same.1)
+                                                  (rw (← same.1) is_started)
+                                                  (subst⁻¹
+                                                    (λ (k : Kept).
+                                                      IsFramed this it later (record k { rsp = 0 }))
+                                                    same_kept framed_later)
+                                                  (ap (λ (k : Kept). k.rsp)
+                                                      (same_kept ∙ again.registers)
+                                                    ∙ same.0
+                                                    ∙ rsp)
+                                                  (λ place listed.
+                                                    let own = are_back place listed in
+                                                    word_of-arguments w place own.0 ∙ own.1)
+                                                  (subst⁻¹
+                                                    (λ (k : Kept).
+                                                      Changes this it (saved_depth it)
+                                                        (list_size it) s.bytes k.bytes)
+                                                    same_kept
+                                                    (changes_again this it (seen_changes _ _) (
+                                                      changes_again this it changes
+                                                        (back _ _)))))))).from;
+                          })
+
+    pub run_find_table : (from to : ℕ)
+        → FindTable it at from to
+        → it.has_slots ≡ ltb 0 suits.needs.slot_count
+        → (it.has_slots ≡ true → HasOwnRecipe this.host.linking at.image this.site.callee.id)
+        → ((later : Tables) (t : Core)
+            → can_start (the_context this) this.plan.f ≡ true
+            → IsInstance this.host.linking.executable later.view
+                (t.register Rax)
+                this.site.callee.id this.plan.f
+                (the_context this)
+            → IsFramed this it later (frame_of t)
+            → t.register Rsp ≡ bottom this it
+            → HaveArrived this it it.saved (arguments t)
+            → Changes this it (saved_depth it) (list_size it) s.bytes t.bytes
+            → At aim tree (heap this it later) to t)
+        → At aim tree (heap this it tables) from s
+    run_find_table from to code has_slots has_recipe rest =
+        let has_context = (is_linked_function this ⦃whole = whole⦄).1 in
+        let finish : HasStarted code.middle = λ later t r10 is_started now top back changes.
+          let (starts, is_instance) =
+            descriptor_started _ this.site.callee this.plan.f has_context suits is_generic
+              is_started in
+          go code.rest tt tt refl (
+            rest later (set_register Rax (t.register R10) t) starts (rw r10 is_instance) now top
+              back changes) in
+        let Starting = λ (b : Bool). When b (FillSlots it) at from code.middle in
+        by_test it.has_slots
+          (λ has.
+            run_start from _ (subst Starting has code.first) (has_recipe has)
+              (grind_qf only (has, has_slots)) finish)
+          λ has_none. seeing_cache λ (cache : SeesCache this (heap this it tables) s.bytes).
+            at_address (subst Starting has_none code.first) (
+              finish tables s refl
+                ((cache.are_tables.tables _ _ is_at).2.slots.if_none suits.needs
+                  (descriptor_needs _ this.site.callee this.plan.f has_context suits is_generic)
+                  (grind_qf only (has_none, has_slots)))
+                framed rsp arrived (no_changes this it))

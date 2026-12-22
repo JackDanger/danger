@@ -1,0 +1,156 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Whether two patterns may match the same value.
+
+ghost { from Rattle.elaborate.specs.Internal.Trees use Agree, HasPair };
+ghost { from Rattle.typeck.specs.Ids use Column, HasPattern, HasRun };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::context::Context;
+use crate::exhaustive::{Pair, range};
+use base::SmallVec;
+use typeck::{ClosedTree, Pattern, PatternKind, Run};
+
+/// Whether some value may match two of these alternatives.
+pub(crate) fn may_overlap(cx: &Context<'_>, tree: &ClosedTree<'_>, alternatives: Run) -> bool
+    requires known { Agree cx.now.types tree.now × HasRun tree.now Column.subpatterns alternatives }
+{
+    let all = tree.subpatterns(alternatives);
+    for index in 0..all.len() {
+        for &(_, earlier) in &all[..index] {
+            if may_both_match(cx, tree, earlier, all[index].1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn may_both_match(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    a: Pattern,
+    b: Pattern,
+) -> bool
+    requires known { Agree cx.now.types tree.now × HasPattern tree.now a × HasPattern tree.now b }
+{
+    let mut waiting = SmallVec::new();
+    let mut may_match = compare(cx, tree, a, b, &mut waiting);
+    while let Some(pair) = waiting.pop() {
+        // A match settles the other alternatives, and a mismatch the other fields.
+        if may_match != pair.is_alternative {
+            may_match = compare(cx, tree, pair.left, pair.right, &mut waiting);
+        }
+    }
+    may_match
+}
+
+/// The answer so far. The pairs that it adds may change it.
+pub(super) fn compare(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    a: Pattern,
+    b: Pattern,
+    waiting: &mut SmallVec<Pair>,
+) -> bool
+    requires known {
+        Agree cx.now.types tree.now
+        × HasPattern tree.now a
+        × HasPattern tree.now b
+        × All (HasPair tree.now) waiting.old
+    }
+    ensures typed { All (HasPair tree.now) waiting.new }
+{
+    match (tree.pattern_kind(a), tree.pattern_kind(b)) {
+        (PatternKind::Or(alternatives), _) => {
+            pair_alternatives(tree, alternatives, b, waiting);
+            false
+        }
+        (_, PatternKind::Or(alternatives)) => {
+            pair_alternatives(tree, alternatives, a, waiting);
+            false
+        }
+        (PatternKind::Deref(left), PatternKind::Deref(right)) => {
+            waiting.push(Pair {
+                left,
+                right,
+                is_alternative: false,
+            });
+            true
+        }
+        (PatternKind::Construct(first, _), PatternKind::Construct(second, _))
+            if first != second && cx.is_union(tree.pattern_ty(a)) =>
+        {
+            true
+        }
+        (PatternKind::Construct(first, left), PatternKind::Construct(second, right)) => {
+            if first == second {
+                pair_fields(tree, left, right, waiting);
+            }
+            first == second
+        }
+        (PatternKind::Slice(left, None, _), PatternKind::Slice(right, None, _)) => {
+            let is_as_long = tree.subpatterns(left).len() == tree.subpatterns(right).len();
+            if is_as_long {
+                pair_fields(tree, left, right, waiting);
+            }
+            is_as_long
+        }
+        // This takes `0.0` and `-0.0` to differ.
+        (PatternKind::Equal(left), PatternKind::Equal(right)) => {
+            match (cx.bits_of(tree, left), cx.bits_of(tree, right)) {
+                (Some(first), Some(second)) => first == second,
+                _ => true,
+            }
+        }
+        _ => match (range(cx, tree, a), range(cx, tree, b)) {
+            (Some((a_low, a_high)), Some((b_low, b_high))) => a_low <= b_high && b_low <= a_high,
+            _ => true,
+        },
+    }
+}
+
+fn pair_alternatives(
+    tree: &ClosedTree<'_>,
+    alternatives: Run,
+    right: Pattern,
+    waiting: &mut SmallVec<Pair>,
+)
+    requires known {
+        HasRun tree.now Column.subpatterns alternatives
+        × HasPattern tree.now right
+        × All (HasPair tree.now) waiting.old
+    }
+    ensures typed { All (HasPair tree.now) waiting.new }
+{
+    for &(_, left) in tree.subpatterns(alternatives) {
+        waiting.push(Pair {
+            left,
+            right,
+            is_alternative: true,
+        });
+    }
+}
+
+fn pair_fields(tree: &ClosedTree<'_>, first: Run, second: Run, waiting: &mut SmallVec<Pair>)
+    requires known {
+        HasRun tree.now Column.subpatterns first
+        × HasRun tree.now Column.subpatterns second
+        × All (HasPair tree.now) waiting.old
+    }
+    ensures typed { All (HasPair tree.now) waiting.new }
+{
+    for &(index, left) in tree.subpatterns(first) {
+        for &(other, right) in tree.subpatterns(second) {
+            if index == other {
+                waiting.push(Pair {
+                    left,
+                    right,
+                    is_alternative: false,
+                });
+            }
+        }
+    }
+}

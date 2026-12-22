@@ -1,0 +1,203 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program that reaches functions in every way never faults.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleBehavior.Behavior use IsSafe
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use returned_value
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset, number_bytes, overwrite, range, read_provenance
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Bytes use
+    Agree, overwrite_inside, read_written_number, read_written_provenance
+from RattleLanguage.Syntax use Body, local_types, u8
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use no_args, witness_of
+from RattleLanguage.Value use Callee, Value, int, ptr, to_function, uninit
+from RattleMachine.Statics use Placement
+from RattleMachine.World use World
+from RattleMachineTests.Run use ScriptThread
+from RattleMachineTests.Script use ret_script, scripted_body, scripted_or_fault, then_script
+from RattleMemory.Memory use Block, Memory, pointer_into
+from RattleMemory.ThreadLocals use cleanup
+from RattlePruningTests.Exploring use
+    ExploredFrom, Explores, by_silence, by_step, first_world, safe_by_exploring
+from RattlePruningTests.Placing use
+    Fits, block_for, first_contents, no_contents, then_initial, then_next, then_static
+from RattlePruningTests.Programs use
+    by_loading, by_pointer, by_static, by_table, linked, main, pointing_to, usual, whole
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev plain_function : ℕ → Callee
+plain_function id = record { id = id; generic_args = [] }
+
+is_an_address :
+    (choice : ℕ) → choice < 2 ^ 64 - 1 → leb 1 (choice + 1) && ltb (choice + 1) (256 ^ 8) ≡ true
+is_an_address _ small = grind_qf only small
+
+itself : (n : ℕ) → eqb n n ≡ true
+itself _ = grind_qf
+
+abbrev context : Context
+context = record {
+  declarations = (linked whole).declarations;
+  environment = [ some (witness_of 10 no_args) ];
+}
+
+-- `main`, with this much of its body left.
+abbrev at : Body → Locals → ScriptThread
+at rest locals =
+    (then_script (scripted_body context (local_types main) rest locals).script
+        λ flow. (scripted_or_fault (returned_value context main.result flow)).script,
+      [ ret_script ])
+
+abbrev with_total : ℕ → Locals → Locals
+with_total n earlier = update earlier 0 (int u8 (pos n))
+
+abbrev HasNoLocals : World → Type 0
+HasNoLocals world = (id : ℕ) → bind (get_elem? world.memory id) (cleanup 0 id) ≡ none
+
+through_pointer : (earlier : Locals) (world : World)
+    → HasNoLocals world
+    → Explores whole 50 (at by_pointer (with_total 5 earlier)) world
+through_pointer _ _ no_locals = by_step whole 0 49 λ address.
+    rw (is_an_address address.0 address.1, itself (address.0 + 1))
+      (by_step whole 30 18 ((7, refl), no_locals))
+
+mod _ (placement : Placement x86_64) where
+  abbrev address_in : (id function : ℕ) → ℕ
+  address_in id function = (placement.of_function id (plain_function function)).0 + 1
+
+  abbrev bytes_in : (id function : ℕ) → Bytes
+  bytes_in id function =
+      number_bytes little_endian 8 (address_in id function)
+        (to_function (address_in id function) (plain_function function))
+
+  abbrev block : (id function : ℕ) → Bytes → Block
+  block id function = block_for (linked whole) placement (pointing_to id function) 8
+
+  is_filled : (id function : ℕ)
+      → first_contents
+          (linked whole)
+          placement
+          (pointing_to id function)
+          (record { declarations = (linked whole).declarations; environment = [] })
+          (pointer_layout x86_64 1)
+        ≡ some (bytes_in id function)
+  is_filled id function =
+      let it = placement.of_function id (plain_function function) in rw (is_an_address it.0 it.1)
+
+  abbrev start : ℕ
+  start = placement.of_static 40
+
+  abbrev memory : Memory
+  memory = [ block 40 3 (bytes_in 40 3), block 41 8 (bytes_in 41 8) ]
+
+  abbrev loaded : Bytes
+  loaded =
+      overwrite (range 0 8) (from_offset start (block 40 3 (bytes_in 40 3)).contents) λ _. uninit
+
+  loads_back : Agree 8 loaded (bytes_in 40 3)
+  loads_back i below =
+      let same : 0 + i ≡ i = omega in
+      ap loaded (λ j. sym same j)
+      ∙ overwrite_inside (range 0 8) (from_offset start (block 40 3 (bytes_in 40 3)).contents)
+          (λ _. uninit) i below
+      ∙ overwrite_inside (range start 8) (bytes_in 40 3) (λ _. uninit) i below
+
+  abbrev stored : Value
+  stored = ptr (record {
+    address = address_in 40 3;
+    provenance = to_function (address_in 40 3) (plain_function 3);
+  })
+
+  decodes : (pointer_layout x86_64 1).decode loaded ≡ some stored
+  decodes =
+      let small = (placement.of_function 40 (plain_function 3)).1 in
+      let provenance = to_function (address_in 40 3) (plain_function 3) in
+      let number =
+        read_written_number little_endian 8 (address_in 40 3) provenance loaded (omega only small)
+          loads_back in
+      let kept =
+        read_written_provenance little_endian 8 (address_in 40 3) provenance loaded omega
+          loads_back in
+      let not_null : leb 1 (address_in 40 3) ≡ true = grind_qf in
+      ap
+        (λ (found : Option ℕ). bind found λ address.
+          only_if (leb 1 address)
+            (ptr (record { address = address; provenance = read_provenance 8 loaded })))
+        number
+      ∙ λ i. only_if (not_null i) (ptr (record { address = address_in 40 3; provenance = kept i }))
+
+  no_locals : HasNoLocals (first_world memory)
+  no_locals zero = refl
+  no_locals (suc zero) = refl
+  no_locals (suc (suc _)) = refl
+
+  mod _ (fits : Fits x86_64 (block 40 3 (bytes_in 40 3)) 8 []) where
+    through_load : (earlier : Locals)
+        → Explores whole 100
+            (at by_loading (update (with_total 4 earlier) 2 (ptr (pointer_into 0 start))))
+            (first_world memory)
+    through_load _ =
+        let aligned : eqb (start % 8) 0 ≡ true = grind_qf only fits.aligned in
+        let inside : leb start start && leb (start + 8) (start + 8) ≡ true = grind_qf in
+        by_step whole 0 99 λ _. record {
+          holds =
+              rw (aligned, inside) (refl,
+                  let it = placement.of_function 40 (plain_function 3) in
+                    rw (decodes, is_an_address it.0 it.1, itself (address_in 40 3))
+                      (by_silence whole 49 50 (through_pointer _ _ no_locals)));
+        }
+
+    through_static : (earlier : Locals)
+        → Explores whole 101 (at by_static (with_total 4 earlier)) (first_world memory)
+    through_static earlier =
+        let is_static : leb 1 start && ltb start (256 ^ 8) ≡ true =
+          grind_qf only (fits.not_null, fits.inside) in
+        by_step whole 0 100 λ _. record { holds = (refl, rw is_static (through_load earlier)) }
+
+    through_table : (earlier : Locals)
+        → Explores whole 150 (at by_table (with_total 2 earlier)) (first_world memory)
+    through_table _ = by_step whole 0 149 λ table.
+        rw (is_an_address table.0 table.1, itself (table.0 + 1))
+          (by_silence whole 48 101 (through_static _))
+
+    explored : ExploredFrom whole 200 memory
+    explored = by_silence whole 50 150 (through_table _)
+
+pub whole_is_safe : IsSafe (usual whole)
+whole_is_safe = safe_by_exploring whole 200 λ placement.
+    let program = linked whole in
+    let layout = pointer_layout x86_64 1 in
+    let empty = no_contents program placement in
+    let full = first_contents program placement in
+    let nothing : Bytes = λ _. uninit in
+    let goal = ExploredFrom whole 200 in
+    then_initial program placement goal
+      (then_next program placement empty (pointing_to 40 3) [ pointing_to 41 8 ] [] (λ _. Unit)
+        (then_static program placement empty (pointing_to 40 3) [] [] layout nothing _ refl refl
+          refl refl
+          λ _.
+            let first = [ block placement 40 3 nothing ] in
+            then_next program placement empty (pointing_to 41 8) [] first (λ _. Unit)
+              (then_static program placement empty (pointing_to 41 8) first [] layout nothing _ refl
+                refl refl refl λ _. tt)))
+      (then_next program placement full (pointing_to 40 3) [ pointing_to 41 8 ] [] goal (
+        then_static program placement full (pointing_to 40 3) [] [] layout (bytes_in placement 40 3)
+          _ refl refl refl (is_filled placement 40 3)
+          λ fits.
+            let first = [ block placement 40 3 (bytes_in placement 40 3) ] in
+            then_next program placement full (pointing_to 41 8) [] first goal (
+              then_static program placement full (pointing_to 41 8) first [] layout
+                (bytes_in placement 41 8) _ refl refl refl (is_filled placement 41 8)
+                λ _. explored placement fits)))

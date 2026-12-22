@@ -1,0 +1,559 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The byte loops under the lexer.
+
+ghost { from Rattle.core.specs.Text.Char use is_ascii_whitespace };
+ghost { from Rattle.syntax.specs.Characters use has_forbidden, is_forbidden };
+ghost { from Rattle.syntax.specs.Internal.Cursor use IsEdge };
+ghost { from Rattle.syntax.specs.Internal.Entries use CanClose, IsClosing };
+ghost {
+  from Rattle.syntax.specs.Tokens use
+    after_comment, block_len, char_len, close_braces, close_brackets, closed_block_len,
+    closing_quote, decimal_end, first_token, has_raw_prefix, is_closer, is_last_point, is_opener,
+    is_quote, is_word_byte, lifetime_is_second, may_be_raw, number_len, punctuation_token, quoted,
+    skip_trivia, starts_block, starts_prefixed, starts_raw_name, starts_signed_exponent, unit_len,
+    wide_len, word_end
+};
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Lists use get_or_zero as slice_index, slice as slice_range };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from std.Option use get_or as unwrap_or };
+
+use crate::keyword::word_kind;
+use crate::raw::{raw_string, starts_raw};
+use crate::skip::{self, Stop};
+use crate::token::TokenKind;
+
+/// The first token, and its length.
+#[inline(always)]
+pub fn token(text: &[u8]) -> (TokenKind, usize)
+    ensures { first_token text.now ≡ result }
+{
+    if text.is_empty() {
+        return (TokenKind::End, 0);
+    }
+    if !is_word(text[0]) {
+        if is_quote(text[0]) {
+            return quoted(text);
+        }
+        if starts_block(text) {
+            return (TokenKind::SlashStar, text.len());
+        }
+        if text[0] >= 0x80 {
+            return (TokenKind::Unknown, wide_len(text));
+        }
+        return punctuation(text[0], byte_at(text, 1), byte_at(text, 2));
+    }
+    if text[0].is_ascii_digit() {
+        return (TokenKind::Number, number_len(text));
+    }
+    if starts_raw(text) {
+        return raw_string(text);
+    }
+    if starts_prefixed(text) {
+        let (kind, len) = quoted(&text[1..]);
+        return (kind, 1 + len);
+    }
+    if starts_raw_name(text) {
+        return (TokenKind::Identifier, word_end(text, 2));
+    }
+
+    let len = word_end(text, 0);
+    (word_kind(&text[..len]), len)
+}
+
+/// The length of the space and comments that it starts with.
+pub(crate) fn skipped_len(text: &str) -> usize
+    ensures { IsEdge text.now result }
+{
+    trivia_len(text.as_bytes())
+}
+
+/// Where the first token starts, its kind, and where it ends.
+pub(crate) fn next_token(text: &str) -> (usize, TokenKind, usize)
+    ensures { (result.0 ≤ result.2) × IsEdge text.now result.0 × IsEdge text.now result.2 }
+{
+    let bytes = text.as_bytes();
+    let start = trivia_len(bytes);
+    let (kind, len) = token(&bytes[start..]);
+    (start, kind, start + len)
+}
+
+/// Of the run of characters beyond ASCII that a text starts with.
+#[cold]
+fn wide_len(text: &[u8]) -> usize
+    ensures { result ≡ wide_len text.now }
+{
+    let mut end = 0;
+    while end < text.len() && text[end] >= 0x80 {
+        end += 1;
+    }
+    end
+}
+
+fn is_quote(byte: u8) -> bool
+    ensures { result ≡ is_quote byte }
+{
+    byte == b'"' || byte == b'\''
+}
+
+#[inline(always)]
+fn starts_prefixed(text: &[u8]) -> bool
+    ensures { result ≡ starts_prefixed text.now }
+{
+    let (first, second) = (byte_at(text, 0), byte_at(text, 1));
+    first == b'b' && is_quote(second) && !lifetime_is_second(text)
+        || first == b'c' && second == b'"'
+}
+
+/// As in `b'a`, which is a name and a lifetime.
+fn lifetime_is_second(text: &[u8]) -> bool
+    ensures { result ≡ lifetime_is_second text.now }
+{
+    byte_at(text, 1) == b'\'' && is_word(byte_at(text, 2)) && byte_at(text, 3) != b'\''
+}
+
+#[inline(always)]
+fn starts_raw_name(text: &[u8]) -> bool
+    ensures { result ≡ starts_raw_name text.now }
+{
+    has_raw_prefix(text) && may_be_raw(word_kind(&text[2..word_end(text, 2)]))
+}
+
+#[inline(always)]
+fn has_raw_prefix(text: &[u8]) -> bool
+    ensures { result ≡ has_raw_prefix text.now }
+{
+    byte_at(text, 0) == b'r' && byte_at(text, 1) == b'#' && is_word(byte_at(text, 2))
+}
+
+fn may_be_raw(kind: TokenKind) -> bool
+    ensures { result ≡ may_be_raw kind }
+{
+    use TokenKind::*;
+    !matches!(
+        kind,
+        Identifier | Underscore | Crate | SelfType | SelfValue | Super | Ensures | Ghost | Requires
+    )
+}
+
+/// A number's digits, fraction and exponent, and then the rest of its last word.
+fn number_len(text: &[u8]) -> usize
+    ensures { result ≡ number_len text.now }
+{
+    let mut end = decimal_end(text, 0);
+    if is_last_point(text, end) {
+        return end + 1;
+    }
+    if byte_at(text, end) == b'.' && byte_at(text, end + 1).is_ascii_digit() {
+        end = decimal_end(text, end + 1);
+    }
+    if starts_signed_exponent(text, end) {
+        end += 2;
+    }
+    word_end(text, end)
+}
+
+/// Whether this is the point of `1.`, and not that of `1..2` or `1.max(2)`.
+fn is_last_point(text: &[u8], index: usize) -> bool
+    requires { index ≤ length text.now }
+    ensures { result ≡ is_last_point text.now index }
+{
+    let later = byte_at(text, index + 1);
+    byte_at(text, index) == b'.' && later != b'.' && !is_word(later)
+}
+
+fn decimal_end(text: &[u8], start: usize) -> usize
+    ensures end { result ≡ decimal_end text.now start }
+    ensures in_bounds { result ≤ max start (length text.now) }
+{
+    let mut end = start;
+    while end < text.len() && (text[end].is_ascii_digit() || text[end] == b'_') {
+        end += 1;
+    }
+    end
+}
+
+/// Whether this is the `e-` of `1e-3`. An exponent with no sign is read as a suffix is.
+fn starts_signed_exponent(text: &[u8], index: usize) -> bool
+    ensures { result ≡ starts_signed_exponent text.now index }
+{
+    index < text.len()
+        && matches!(byte_at(text, index), b'e' | b'E')
+        && matches!(byte_at(text, index + 1), b'+' | b'-')
+}
+
+/// The token that starts with a quote: a string, a character or a lifetime.
+fn quoted(text: &[u8]) -> (TokenKind, usize)
+    ensures token { quoted text.now ≡ result }
+    ensures in_bounds { result.1 ≤ length text.now + 1 }
+{
+    let (quote, first) = (byte_at(text, 0), byte_at(text, 1));
+    if quote == b'"' || first == b'\\' || byte_at(text, 1 + char_len(first)) == quote {
+        return match closing_quote(text, quote) {
+            Some(index) => (TokenKind::Quoted, index + 1),
+            None => (TokenKind::Unknown, 1),
+        };
+    }
+    if is_word(first) {
+        (TokenKind::Lifetime, word_end(text, 1))
+    } else {
+        (TokenKind::Unknown, 1)
+    }
+}
+
+/// The length of the UTF-8 character that starts with this byte.
+fn char_len(first: u8) -> usize
+    ensures { result ≡ char_len first }
+{
+    if first < 0x80 {
+        1
+    } else if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn closing_quote(text: &[u8], quote: u8) -> Option<usize>
+    ensures index { result ≡ closing_quote quote false 1 (drop 1 text.now) }
+    ensures in_bounds { IfSome result (λ index. index < length text.now) }
+{
+    let mut is_escaped = false;
+    for index in 1..text.len() {
+        if !is_escaped && text[index] == quote {
+            return Some(index);
+        }
+        is_escaped = !is_escaped && text[index] == b'\\';
+    }
+    None
+}
+
+/// It is 1 for a letter, a digit or `_`.
+const WORD_BYTES: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[inline(always)]
+pub fn is_word(byte: u8) -> bool
+    ensures { result ≡ is_word_byte byte }
+{
+    WORD_BYTES[byte as usize] == 1
+}
+
+#[inline(always)]
+fn is_space(byte: u8) -> bool
+    ensures { result ≡ is_ascii_whitespace byte }
+{
+    matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+pub fn word_end(text: &[u8], start: usize) -> usize
+    ensures end { result ≡ word_end text.now start }
+    ensures in_bounds { result ≤ max start (length text.now) }
+{
+    let mut end = start;
+    while end < text.len() && is_word(text[end]) {
+        end += 1;
+    }
+    end
+}
+
+/// The byte at `index`, or 0 past the end.
+pub(crate) fn byte_at(text: &[u8], index: usize) -> u8
+    ensures { result ≡ slice_index text.now index }
+{
+    if index < text.len() { text[index] } else { 0 }
+}
+
+/// The punctuation that starts with these three bytes.
+#[inline(always)]
+fn punctuation(first: u8, second: u8, third: u8) -> (TokenKind, usize)
+    ensures { punctuation_token [ first, second, third ] ≡ result }
+{
+    match (first, second, third) {
+        (b'<', b'<', b'=') => (TokenKind::ShlEq, 3),
+        (b'>', b'>', b'=') => (TokenKind::ShrEq, 3),
+        (b'.', b'.', b'=') => (TokenKind::DotDotEq, 3),
+
+        (b'<', b'<', _) => (TokenKind::Shl, 2),
+        (b'>', b'>', _) => (TokenKind::Shr, 2),
+        (b'<', b'=', _) => (TokenKind::Le, 2),
+        (b'>', b'=', _) => (TokenKind::Ge, 2),
+        (b'=', b'=', _) => (TokenKind::EqEq, 2),
+        (b'!', b'=', _) => (TokenKind::Ne, 2),
+        (b'&', b'&', _) => (TokenKind::AndAnd, 2),
+        (b'|', b'|', _) => (TokenKind::OrOr, 2),
+        (b':', b':', _) => (TokenKind::ColonColon, 2),
+        (b'-', b'>', _) => (TokenKind::Arrow, 2),
+        (b'=', b'>', _) => (TokenKind::FatArrow, 2),
+        (b'.', b'.', _) => (TokenKind::DotDot, 2),
+        (b'+', b'=', _) => (TokenKind::PlusEq, 2),
+        (b'-', b'=', _) => (TokenKind::MinusEq, 2),
+        (b'*', b'=', _) => (TokenKind::StarEq, 2),
+        (b'/', b'=', _) => (TokenKind::SlashEq, 2),
+        (b'%', b'=', _) => (TokenKind::PercentEq, 2),
+        (b'&', b'=', _) => (TokenKind::AndEq, 2),
+        (b'|', b'=', _) => (TokenKind::OrEq, 2),
+        (b'^', b'=', _) => (TokenKind::CaretEq, 2),
+
+        (b'+', _, _) => (TokenKind::Plus, 1),
+        (b'-', _, _) => (TokenKind::Minus, 1),
+        (b'*', _, _) => (TokenKind::Star, 1),
+        (b'/', _, _) => (TokenKind::Slash, 1),
+        (b'%', _, _) => (TokenKind::Percent, 1),
+        (b'&', _, _) => (TokenKind::And, 1),
+        (b'|', _, _) => (TokenKind::Or, 1),
+        (b'^', _, _) => (TokenKind::Caret, 1),
+        (b'<', _, _) => (TokenKind::Lt, 1),
+        (b'>', _, _) => (TokenKind::Gt, 1),
+        (b'=', _, _) => (TokenKind::Eq, 1),
+        (b'!', _, _) => (TokenKind::Bang, 1),
+        (b'(', _, _) => (TokenKind::OpenParen, 1),
+        (b')', _, _) => (TokenKind::CloseParen, 1),
+        (b'[', _, _) => (TokenKind::OpenBracket, 1),
+        (b']', _, _) => (TokenKind::CloseBracket, 1),
+        (b'{', _, _) => (TokenKind::OpenBrace, 1),
+        (b'}', _, _) => (TokenKind::CloseBrace, 1),
+        (b',', _, _) => (TokenKind::Comma, 1),
+        (b':', _, _) => (TokenKind::Colon, 1),
+        (b';', _, _) => (TokenKind::Semicolon, 1),
+        (b'.', _, _) => (TokenKind::Dot, 1),
+        (b'?', _, _) => (TokenKind::Question, 1),
+        (b'#', _, _) => (TokenKind::Pound, 1),
+        (b'@', _, _) => (TokenKind::At, 1),
+
+        _ => (TokenKind::Unknown, 1),
+    }
+}
+
+/// The length of the white space and comments that the text starts with.
+#[inline(always)]
+pub fn trivia_len(text: &[u8]) -> usize
+    ensures skips { skip_trivia false text.now ≡ drop result text.now }
+    ensures in_bounds { result ≤ length text.now }
+{
+    let mut len = 0;
+    while len < text.len() {
+        if is_space(text[len]) {
+            len += 1;
+        } else if text[len] == b'/' && byte_at(text, len + 1) == b'/' {
+            len = comment_end(text, len + 1);
+        } else if text[len] == b'/'
+            && let Some(skipped) = closed_block_len(&text[len..])
+        {
+            len += skipped;
+        } else {
+            return len;
+        }
+    }
+    len
+}
+
+#[inline(always)]
+fn starts_block(text: &[u8]) -> bool
+    ensures { result ≡ starts_block text.now }
+{
+    byte_at(text, 0) == b'/' && byte_at(text, 1) == b'*'
+}
+
+#[cold]
+fn closed_block_len(text: &[u8]) -> Option<usize>
+    ensures len { unwrap_or result 0 ≡ closed_block_len text.now }
+    ensures in_bounds { IfSome result (λ len. (0 < len) × (len ≤ length text.now)) }
+{
+    if starts_block(text) {
+        block_len(text)
+    } else {
+        None
+    }
+}
+
+fn block_len(text: &[u8]) -> Option<usize>
+    ensures len { result ≡ block_len text.now }
+    ensures in_bounds { IfSome result (λ len. (0 < len) × (len ≤ length text.now)) }
+{
+    let (mut previous, mut depth, mut index) = (0u8, 1usize, 2usize);
+    while index < text.len() {
+        let byte = text[index];
+        if previous == b'/' && byte == b'*' {
+            (previous, depth) = (0, depth + 1);
+        } else if previous != b'*' || byte != b'/' {
+            previous = byte;
+        } else if depth == 1 {
+            return Some(index + 1);
+        } else {
+            (previous, depth) = (0, depth - 1);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Where a comment that is open at `start` ends.
+pub(crate) fn comment_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures skips { after_comment (drop start text.now) ≡ drop result text.now }
+    ensures in_bounds { (start ≤ result) × (result ≤ length text.now) }
+{
+    let mut end = start;
+    while end < text.len() && text[end] != b'\n' {
+        end += 1;
+    }
+    end
+}
+
+/// The length up to the `}` that closes this many open braces, or else how many are open at the end.
+pub(crate) fn close_braces(text: &[u8], unclosed: usize) -> Result<usize, usize>
+    requires { CanClose unclosed text.now }
+    ensures outcome { result ≡ close_braces 0 unclosed 0 text.now }
+    ensures bounds { IsClosing unclosed text.now result }
+{
+    let mut depth = unclosed;
+    let mut len = 0;
+    while len < text.len() {
+        len = next_unit(text, len);
+        if text[len] == b'{' {
+            depth += 1;
+        } else if text[len] == b'}' {
+            if depth == 1 {
+                return Ok(len + 1);
+            }
+            depth -= 1;
+        } else {
+            let ignored = unit_len(&text[len..]).saturating_sub(1);
+            len += ignored;
+        }
+        len += 1;
+    }
+    Err(depth)
+}
+
+/// Skips bytes that are no brace, and start no comment or quoted token.
+#[inline(always)]
+fn next_unit(text: &[u8], start: usize) -> usize
+    requires { start < length text.now }
+    ensures bounds { (start ≤ result) × (result < length text.now) }
+    ensures skips {
+        (depth : _)
+        → close_braces 0 depth start (drop start text.now)
+          ≡ close_braces 0 depth result (drop result text.now)
+    }
+{
+    let stop = skip::toward(Stop::Delimiter, text, start);
+    if stop > start && text[stop - 1] == b'r' {
+        stop - 1
+    } else {
+        stop
+    }
+}
+
+/// The same for brackets of any kind.
+pub(crate) fn close_brackets(text: &[u8], unclosed: usize) -> Result<usize, usize>
+    requires { CanClose unclosed text.now }
+    ensures outcome { result ≡ close_brackets 0 unclosed 0 text.now }
+    ensures bounds { IsClosing unclosed text.now result }
+{
+    let mut depth = unclosed;
+    let mut ignored: usize = 0;
+    for index in 0..text.len() {
+        if ignored > 0 {
+            ignored -= 1;
+        } else if is_opener(text[index]) {
+            depth += 1;
+        } else if !is_closer(text[index]) {
+            ignored = unit_len(&text[index..]).saturating_sub(1);
+        } else if depth == 1 {
+            return Ok(index + 1);
+        } else {
+            depth -= 1;
+        }
+    }
+    Err(depth)
+}
+
+pub(crate) fn is_opener(byte: u8) -> bool
+    ensures { result ≡ is_opener byte }
+{
+    byte == b'(' || byte == b'[' || byte == b'{'
+}
+
+fn is_closer(byte: u8) -> bool
+    ensures { result ≡ is_closer byte }
+{
+    byte == b')' || byte == b']' || byte == b'}'
+}
+
+/// The length of the comment or the quoted token that the text starts with, or else 1.
+#[inline(always)]
+pub fn unit_len(text: &[u8]) -> usize
+    ensures { (result ≡ unit_len text.now) × (result ≤ max 1 (length text.now)) }
+{
+    if byte_at(text, 0) == b'/' && byte_at(text, 1) == b'/' {
+        comment_end(text, 0)
+    } else if starts_block(text) {
+        block_len(text).unwrap_or(text.len())
+    } else if is_quote(byte_at(text, 0)) {
+        quoted(text).1
+    } else if byte_at(text, 0) == b'r' && starts_raw(text) {
+        raw_string(text).1
+    } else {
+        1
+    }
+}
+
+/// Where the first character is that a file may not hold.
+pub fn find_forbidden(text: &[u8]) -> Option<usize>
+    ensures found { is_some result ≡ has_forbidden text.now }
+    ensures in_bounds { IfSome result (λ start. start < length text.now) }
+{
+    let mut start = 0;
+    while start < text.len() {
+        start = skip::toward(Stop::Unusual, text, start);
+        if is_forbidden(
+            text[start],
+            byte_at(text, start + 1),
+            byte_at(text, start + 2),
+        ) {
+            return Some(start);
+        }
+        start += 1;
+    }
+    None
+}
+
+fn is_forbidden(first: u8, second: u8, third: u8) -> bool
+    ensures { result ≡ is_forbidden first second third }
+{
+    match first {
+        b'\t' | b'\n' => false,
+        b'\r' => second != b'\n',
+        0xc2 => 0x80 <= second && second <= 0x9f,
+        0xd8 => second == 0x9c,
+        0xe2 if second == 0x80 && third < 0xa8 => 0x8b <= third && third <= 0x8f,
+        0xe2 if second == 0x80 => third <= 0xae,
+        0xe2 if second == 0x81 => 0xa6 <= third && third <= 0xa9,
+        _ => first.is_ascii_control(),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn part(text: &str, start: usize, end: usize) -> &str
+    requires { (start ≤ end) × IsEdge text.now start × IsEdge text.now end }
+    ensures { result.now ≡ slice_range text.now start end }
+{
+    // This shows that it is UTF-8.
+    text.as_bytes();
+
+    &text[start..end]
+}

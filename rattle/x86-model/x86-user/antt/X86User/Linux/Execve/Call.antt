@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `execve`.
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, eqBool, eqList, eqNat, eqOption,
+  eqPair, false, max, modNat, mulNat, none, some, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.State.Regs.{UserRegs}
+use X86.State.Regs.Gpr.{r10, r8, rdi, rdx, rsi}
+use X86.State.Translation.{AccessKind}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Commands.{AT_EMPTY_PATH}
+use X86User.Abi.Elf.{File-ofList}
+use X86User.Abi.ElfNumbers.{
+  AT_CLKTCK, AT_EGID, AT_EUID, AT_EXECFD, AT_GID, AT_HWCAP, AT_HWCAP2, AT_MINSIGSTKSZ, AT_SECURE,
+  AT_UID, MAX_ARG_STRINGS, MAX_ARG_STRLEN, PATH_MAX, STK_LIM,
+}
+use X86User.Abi.Errno.{EAGAIN, EINTR, ENOMEM, validErrno}
+use X86User.Abi.Flags.{AT_EXECVE_CHECK, AT_FDCWD, has, slash}
+use X86User.Abi.Limits.{auxvEntries}
+use X86User.Abi.Signal.{SIGRTMAX, SIGSEGV, SIG_IGN, SI_TIMER, Signo}
+use X86User.Linux.Attr.{Attrs, Attrs-afterExec, Attrs-agree, Attrs-inAuxv, Attrs-over}
+use X86User.Linux.Descriptors.{State-fdInfo, State-fdState}
+use X86User.Linux.Execve.Loaded.{
+  Launch, Launch-argRoom, Launch-minSigstackFits, Launch-strings, Loaded, loadable,
+}
+use X86User.Linux.Execve.Stack.{loaderAuxKeys}
+use X86User.Linux.Exit.{processEnd, releaseThreadMemory, syncFiles, unpinAndDrain}
+use X86User.Linux.External.Marshal.{expose, failOrSend, pinString, readNow}
+use X86User.Linux.External.Signature.{Param, Param-truncate}
+use X86User.Linux.Interface.{
+  Chance, Executable, ExitStatus-nextProgram, NextProgram, Notice, Request, SigInfo, interface,
+}
+use X86User.Linux.Interface.ExitStatus.{killed, replaced}
+use X86User.Linux.Mm.FileMap.{pruneCache}
+use X86User.Linux.Mm.Pages.{MmState-mustFault, MmState-relocate}
+use X86User.Linux.Mm.UserCopy.{failIfFaults}
+use X86User.Linux.Monad.{
+  M, askWorld, block, chance, demand, fail, failIf, getMm, isFailure, mayFail, modifyState,
+  negErrno, orFail, pinRead, u64At, when,
+}
+use X86User.Linux.Return.{deliverSignal, syscallReturn}
+use X86User.Linux.Signal.Pending.{State-signalPending, setSigpending, sigset, timerOf}
+use X86User.Linux.State
+use X86User.Linux.State.{
+  FdState, KernelTask, Scope, State, ThreadGroup-dying, eqFdState, setGroupExit, updateTask,
+}
+use X86User.Machine.Interface.{OrError, U64}
+use X86User.Machine.Kernel.{NewImage}
+use X86User.Machine.KernelOps.{get, getModifyState, request}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{KernelExit, KernelReq, pure, ◌>>=◌, ◌>>◌}
+use X86User.Machine.KernelProg.KernelProg.{exit}
+use X86User.Machine.UserMachine.{Thread, Threads-get, UserMachine}
+
+-- An aligned pointer is one load, so others may change it between reads.
+unfoldable pub readPointer : (a : U64) (k : Nat) → M U64
+readPointer a k = do
+  let copy = if Bits.field a 0 3 == 0 then readNow else pinRead
+  pure (u64At (← copy (a + Bits.ofNat 64 (8 * k)) 8) 0)
+
+unfoldable pub countPointers : (a : U64) (seen left : Nat) → M Nat
+countPointers a seen zero = pure seen
+countPointers a seen (suc left) = do
+  elim ((← readPointer a seen) == 0 # 64) [
+    | true ↦ pure seen
+    | false ↦ countPointers a (seen + 1) left
+  ]
+
+-- The number of pointers before a null one, cut at a number that Linux refuses.
+unfoldable pub countArgv : (a : U64) → M Nat
+countArgv a = if a == 0 # 64 then pure 0 else countPointers a 0 (MAX_ARG_STRINGS + 1)
+
+-- Linux reads the first `count` pointers again, from the last, each followed by its string, which
+-- is cut at a length that Linux refuses.
+unfoldable pub pinStrings :
+    (a : U64) (later : List (List Byte)) (count : Nat) → M (List (List Byte))
+pinStrings a later zero = pure later
+pinStrings a later (suc k) = do
+  pinStrings a ((← pinString (← readPointer a k) [] MAX_ARG_STRLEN) ∷ later) k
+
+-- The decimal digits of a number that has at most this many.
+unfoldable pub decimal : (n places : Nat) → List Byte
+decimal n zero = []
+decimal n (suc places) =
+    (if n <ᵇ 10 then [] else decimal (n / 10) places) ++ [ Bits.ofNat 8 (48 + n % 10) ]
+
+-- "/dev/fd/"
+unfoldable pub devFd : List Byte
+devFd = [ slash, 0x64 # 8, 0x65 # 8, 0x76 # 8, slash, 0x66 # 8, 0x64 # 8, slash ]
+
+-- The name that Linux gives the file. `more` is empty for `execve`, and for `execveat` starts with
+-- a descriptor of 32 bits, which has up to ten digits.
+unfoldable pub execPath : (name : List Byte) (more : List U64) → List Byte
+execPath name [] = name
+execPath name (dirfd ∷ _) =
+    if dirfd == AT_FDCWD || List.head? name == some slash
+    then name
+    else (devFd ++ decimal (Bits.toNat dirfd) 10)
+      ++ (if List.isEmpty name then [] else slash ∷ name)
+
+-- Unless loading fails, a sole thread hands on no descriptor that is surely closed or marked
+-- close-on-exec, but perhaps one for the file.
+unfoldable pub State-handsOn : (x : State) → OrError Executable → Bool
+State-handsOn x (OrError.error number) = validErrno number
+State-handsOn x (OrError.ok y) =
+    let stays : Nat → Bool = λ n.
+      (State-fdState x n != FdState.free && (State-fdInfo x n).cloexec != some true)
+      || List.contains y.auxv (AT_EXECFD, Bits.ofNat 64 n) in
+    List.length x.tasks != 1 || y.fails || List.all y.descriptors stays
+
+-- The real user and group stay.
+unfoldable pub fitsIds : (old : Attrs) → OrError Executable → Bool
+fitsIds old (OrError.error _) = true
+fitsIds old (OrError.ok y) = Attrs-agree (Attrs-afterExec old) (Attrs-inAuxv y.auxv)
+
+-- A signal may cut the call.
+unfoldable pub sendExec :
+    (i : Nat) (path : List Byte) (args env : List (List Byte)) (more : List U64)
+    (valid : OrError Executable → Bool)
+    → M (Option (OrError Executable))
+sendExec i path args env more valid = do
+  x ← getModifyState (expose i)
+  let fits : OrError Executable → Bool =
+      λ a. valid a && State-handsOn x a && fitsIds (State.task x i).attrs a
+  elim (← askWorld (Request.execve path args env more false) fits λ x. State-signalPending x i) [
+    | some a ↦ pure (some a)
+    | none ↦ do
+      modifyState (setSigpending i)
+      askWorld (Request.execve path args env more true) fits λ x. ThreadGroup-dying x.group
+  ]
+
+unfoldable pub askExec :
+    (i : Nat) (path : List Byte) (args env : List (List Byte)) (more : List U64)
+    (fits : OrError Executable → Bool)
+    → M Executable
+askExec i path args env more fits = do
+  a ←
+      failOrSend (Request.execve path args env more false) isFailure
+        (sendExec i path args env more fits)
+  orFail (Option.getD a (OrError.error EINTR))
+
+unfoldable pub State-inExec : (x : State) → Bool
+State-inExec x = Option.any (λ y. Option.isSome (ExitStatus-nextProgram y)) x.groupExit
+
+-- Linux knows the signals of POSIX timers by their code alone.
+unfoldable pub withoutTimers : (pending : List SigInfo) → List SigInfo
+withoutTimers pending = List.filter (λ g. g.code != some SI_TIMER) pending
+
+-- Once alone, the caller takes the number of the process.
+unfoldable pub becomeLeader : (i : Nat) (x : State) → State
+becomeLeader i x =
+    let pending = List.map (λ (g : SigInfo). record g { target = x.pid }) x.pending in
+    if State-inExec x && List.length x.tasks == 1
+    then updateTask i (λ t. record t { tid = x.pid })
+        (record x { pending = pending; lastMasks = [] })
+    else x
+
+-- How thread `i` launches the next program. In secure mode the limit on the stack is capped.
+unfoldable pub State-nextLaunch : (x : State) (i : Nat) (g : NextProgram) → Launch
+State-nextLaunch x i g =
+    let capped = List.contains g.auxv (AT_SECURE, 1 # 64) && Bits.ult STK_LIM x.stack.limit in
+    let ignores : Signo → Bool = λ signo. (Table.get x.actions signo).handler == SIG_IGN in
+    record {
+      path = g.path;
+      args = g.args;
+      env = g.env;
+      stackLimit = if capped then STK_LIM else x.stack.limit;
+      auxv = g.auxv;
+      blocked = g.blocked;
+      seccomp = (State.task x i).seccomp;
+      interpreter = File-ofList g.interpreter;
+      ignored = sigset (List.filter ignores (List.range' 1 SIGRTMAX));
+      fixedLayout = g.fixedLayout;
+      descriptors = g.descriptors;
+      lowestFds = x.lowestFds;
+      fdLimit = Option.map (Bits.ofNat 64) x.fdLimit;
+      refusals = x.refusals;
+      keepsIds = x.keepsIds;
+    }
+
+-- The loaded state `new` takes the place of the current process, in unused frames. It keeps the
+-- number, a kill, and the pending signals except those of POSIX timers. A stop under way is lost,
+-- and the thread may have been woken for a signal that is gone.
+unfoldable pub stateAfterExec : (i : Nat) (new x : State) → State
+stateAfterExec i new x = pruneCache (record new {
+  frames = record x.frames { nextFrame = x.nextFrame + new.nextFrame };
+  vm = MmState-relocate new.mm x.nextFrame;
+  pid = x.pid;
+  isRoot = x.isRoot;
+  groupExit = Option.filter (λ y. Option.isNone (ExitStatus-nextProgram y)) x.groupExit;
+  threads = x.threads;
+  tasks =
+      List.map
+        (λ (t : KernelTask). record t {
+          thread = i;
+          tid = x.pid;
+          attrs = Attrs-over t.attrs (Attrs-afterExec (State.task x i).attrs);
+        })
+        new.tasks;
+  pending =
+      List.map (λ (g : SigInfo). record g { target = x.pid })
+        (List.filter (λ g. timerOf g == none) x.pending);
+  spuriouslyWoken = [ i ];
+  unkillable = x.unkillable;
+  unshared = x.unshared;
+  firstThread = x.firstThread;
+  parent = x.parent;
+  otherSpaces = State.spacesLeft x;
+  rootStatus = x.rootStatus;
+  family = x.family;
+})
+
+-- The last thread of a process gets a program, which is loaded as the first one is.
+abbrev pub Loads : (x : State) (i : Nat) (g : NextProgram) (y : NewImage State) → Type 0
+Loads x i g y =
+    (x.threads ≡ [ i ])
+    × ((s : UserMachine interface State) × Loaded s x.boot (File-ofList g.file)
+          (State-nextLaunch x i g)
+        × (Threads-get s.threads 0 ≡ Thread.ready y.regs)
+        × (y ≡ record {
+          state = stateAfterExec i s.kernel x;
+          regs = y.regs;
+          firstFrame = x.nextFrame;
+          frames = s.kernel.nextFrame;
+          contents = s.mem.contents;
+        }))
+
+-- ## What the next program gets
+
+-- The path is not too long, and empty only if a flag allows that.
+unfoldable pub namesFile : (name : List Byte) (more : List U64) → Bool
+namesFile name more =
+    List.length name <ᵇ PATH_MAX
+    && (! List.isEmpty name || has (List.getD more 1 (0 # 64)) (Bits.ofNat 64 AT_EMPTY_PATH))
+
+-- The program gets the arguments `passed`. For a script or `binfmt_misc`, two or more take the
+-- place of the first.
+unfoldable pub Launch-gets : (l : Launch) (passed : List (List Byte)) → Bool
+Launch-gets l passed =
+    l.args == passed
+    || (List.length passed <ᵇ List.length l.args
+        && ! List.any l.args (λ s. List.contains s (0 # 8))
+        && List.drop (List.length l.args + 1 - List.length passed) l.args == List.drop 1 passed)
+
+-- The strings fit, before and after Linux adds arguments, with pointers to those `passed`.
+unfoldable pub Launch-hasRoomFor : (l : Launch) (passed : List (List Byte)) → Bool
+Launch-hasRoomFor l passed =
+    List.all (passed ++ l.env) (λ s. List.length s <ᵇ MAX_ARG_STRLEN)
+    && max (Launch-strings l) (Launch-strings (record l { args = passed }))
+        + 8 * List.length (passed ++ l.env)
+      ≤ᵇ Launch-argRoom (record l { auxv = [] })
+
+-- It has the entries that C libraries read, and fits beside those of the loader.
+unfoldable pub Launch-usualAuxv : (l : Launch) → Bool
+Launch-usualAuxv l =
+    let keys = List.map (λ y. y.0) l.auxv in
+    List.all [ AT_MINSIGSTKSZ, AT_HWCAP, AT_HWCAP2, AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE ]
+      (List.contains keys)
+    && ! List.any keys (List.contains loaderAuxKeys)
+    && List.length keys <ᵇ auxvEntries
+    && List.contains l.auxv (AT_CLKTCK, 100 # 64)
+    && Launch-minSigstackFits l 512
+    && List.all l.auxv λ y. y.0 != AT_SECURE || Bits.toNat y.1 ≤ᵇ 1
+
+-- No arguments count as one empty string. Secure mode caps the stack only later.
+unfoldable pub fitsExec :
+    (x : State) (i : Nat) (args : List (List Byte)) (next : Executable → NextProgram)
+    → OrError Executable
+    → Bool
+fitsExec x i args next (OrError.error error) = validErrno error
+fitsExec x i args next (OrError.ok y) =
+    let l = record (State-nextLaunch x i (next y)) { stackLimit = x.stack.limit } in
+    let passed = if List.isEmpty args then [ [] ] else args in
+    Launch-gets l passed && Launch-hasRoomFor l passed && Launch-usualAuxv l
+
+-- ## Starting it
+
+-- Once the other threads have ended, the next program starts or the process leaves the model.
+unfoldable pub finishExec : (scope : Scope) (i : Nat) (g : NextProgram) → M UserRegs
+finishExec scope i g = do
+  block λ x. x.threads == [ i ] || (! scope.programs g && x.isRoot && State.alone x)
+  x ← get
+  if scope.programs g && State-inExec x
+      then do
+        demand (loadable (File-ofList g.file) (State-nextLaunch x i g))
+        request {I = interface} (KernelReq.exec g Notice.execDone)
+      else exit (KernelExit.thread (processEnd i (replaced g)))
+
+-- The other threads end, and the caller takes the number of the process unless it is killed
+-- first. The signals of POSIX timers go before it lets go of its memory, or `later`. A failure
+-- kills.
+unfoldable pub beginNewExec :
+    (scope : Scope) (i : Nat) (g : NextProgram) (fails : Bool) → M UserRegs
+beginNewExec scope i g fails = do
+  x ← getModifyState λ y. if ThreadGroup-dying y.group then y else setGroupExit (replaced g) y
+  failIf (ThreadGroup-dying x.group) EAGAIN
+  unpinAndDrain
+  failIf (! State-inExec (← getModifyState (becomeLeader i))) EAGAIN
+  let dropTimers = modifyState λ y. record y { pending = withoutTimers y.pending }
+  later ← chance Chance.timersLinger
+  when (! later) dropTimers
+  releaseThreadMemory (record (State.task x i) { tid = x.pid }) true
+  when fails (modifyState (setGroupExit (killed SIGSEGV)))
+  syncFiles
+  when later dropTimers
+  finishExec scope i g
+
+-- Linux reads the path first, by words of 8 bytes, if it finds memory for it.
+unfoldable pub loadNext :
+    (scope : Scope) (i : Nat) (path argv envp : U64) (more : List U64) → M UserRegs
+loadNext scope i path argv envp more = do
+  when (MmState-mustFault (← getMm) AccessKind.read path) do
+    mayFail (fail ENOMEM)
+    failIfFaults (record { start = path; size = 8; kind = AccessKind.read })
+  name ← pinString path [] PATH_MAX
+  argc ← countArgv argv
+  env ← pinStrings envp [] (← countArgv envp)
+  args ← pinStrings argv [] argc
+  let next : Executable → NextProgram = λ y. record {
+    path = execPath name more;
+    file = y.file;
+    interpreter = y.interpreter;
+    auxv = y.auxv;
+    args = y.args;
+    env = env;
+    blocked = 0 # 64;
+    fixedLayout = y.fixedLayout;
+    descriptors = y.descriptors;
+  }
+  x ← get
+  let fits = if namesFile name more then fitsExec x i args next else isFailure
+  y ← askExec i name args env more fits
+  beginNewExec scope i (record (next y) { blocked = (State.task (← get) i).blocked }) y.fails
+
+-- The new program starts, or the old one gets the error.
+unfoldable pub execReturn : (i : Nat) (u : UserRegs) (c : M UserRegs) → M UserRegs
+execReturn i u c = do
+  elim (← KernelProg.attempt c) [
+    | OrError.error error ↦ syscallReturn i u (negErrno error)
+    | OrError.ok start ↦ deliverSignal i start
+  ]
+
+unfoldable pub execve : (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
+execve scope i u =
+    execReturn i u
+      (loadNext scope i (Table.get u.gpr rdi) (Table.get u.gpr rsi) (Table.get u.gpr rdx) [])
+
+unfoldable pub execveat : (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
+execveat scope i u = do
+  demand (! has (Table.get u.gpr r8) AT_EXECVE_CHECK)
+  execReturn i u (
+      loadNext scope i (Table.get u.gpr rsi) (Table.get u.gpr rdx) (Table.get u.gpr r10)
+        (List.map (λ g. Param-truncate (Table.get u.gpr g) Param.int) [ rdi, r8 ]))

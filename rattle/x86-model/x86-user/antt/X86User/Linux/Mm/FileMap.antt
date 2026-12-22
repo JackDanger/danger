@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mapped files. Shared mappings of a page have one frame, in all spaces, where the world makes its
+-- own accesses.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, addNat, divNat, eqBits, eqNat, eqOption, mulNat, none, some, subNat,
+  true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Linux.Interface.{Notice, Request}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.Pages.{PageState-settled, editPages}
+use X86User.Linux.Monad.{M, askWorld, demand, drain, getMm, modifyState, notify, when}
+use X86User.Linux.State
+use X86User.Linux.State.{
+  FileMap, FrameRange, Frames, MmState, PageRange, PageState, State, ThreadGroup-dying, eqPageState,
+  onEachVm, onMm,
+}
+use X86User.Linux.State.PageState.{lost, normal}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{getModifyState}
+use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
+
+abbrev pub frames : (v : FileMap) → FrameRange
+frames v = record { first = v.frame; count = v.pages.count }
+
+-- It may change the file.
+unfoldable pub writesThrough : (v : FileMap) → Bool
+writesThrough v = v.shared && ! v.neverWritable
+
+-- Its pages are not copies.
+unfoldable pub tracksFile : (v : FileMap) → Bool
+tracksFile v = v.shared || v.neverWritable
+
+unfoldable pub MmState-writesFiles : (x : MmState) → Bool
+MmState-writesFiles x = List.any x.files λ v. writesThrough v
+
+-- The frame into which it read a page of a file.
+unfoldable pub frameOf : (v : FileMap) (file : U64) (source : Nat) → Option Nat
+frameOf v file source =
+    if v.file == file
+      && PageRange.contains (record { first = v.offset; count = v.pages.count }) source
+    then some (v.frame + (source - v.offset))
+    else none
+
+-- Shared mappings use the frame of the first one.
+unfoldable pub Frames-pageCacheFrame : (x : Frames) (file : U64) (source : Nat) → Option Nat
+Frames-pageCacheFrame x file source =
+    List.getLast? (List.filterMap (λ v. frameOf v file source) x.pageCache)
+
+-- The file and offset behind a shared byte.
+unfoldable pub Frames-fileOffsetAt : (x : Frames) (a : PAddr) → Option (U64 × Nat)
+Frames-fileOffsetAt x a =
+    let found = List.find? (λ v. PageRange.contains (frames v) (a / pageBytes)) x.pageCache in
+    Option.map (λ v. (v.file, v.offset * pageBytes + a - v.frame * pageBytes)) found
+
+unfoldable pub filePage : (v : FileMap) (page : Nat) → Nat
+filePage v page = v.offset + (page - v.pages.first)
+
+-- The page still belongs to the mapping.
+unfoldable pub MmState-stillMaps : (x : MmState) (v : FileMap) (page : Nat) → Bool
+MmState-stillMaps x v page =
+    let frame =
+      if v.shared
+      then Frames-pageCacheFrame x.frames v.file (filePage v page)
+      else frameOf v v.file (filePage v page) in
+    PageRange.contains v.pages page
+    && Table.get x.lastMapping page == v.number
+    && Option.any (λ m. frame == some m.frame) (Table.get x.pages page)
+
+abbrev pub MmState-showsFile : (x : MmState) (page : Nat) → Bool
+MmState-showsFile x page = List.any x.files λ y. MmState-stillMaps x y page
+
+unfoldable pub MmState-stillMapsIn : (x : MmState) (p : PageRange) (v : FileMap) → Bool
+MmState-stillMapsIn x p v =
+    ! PageRange.disjoint p v.pages && List.any (PageRange.toList p) (MmState-stillMaps x v)
+
+-- Something is left of the mapping, and only in `old`.
+unfoldable pub MmState-endsIn : (x : MmState) (old : PageRange) (v : FileMap) → Bool
+MmState-endsIn x old v =
+    MmState-stillMapsIn x old v
+    && List.all (PageRange.toList v.pages)
+        λ page. PageRange.contains old page || ! MmState-stillMaps x v page
+
+-- The frame is shared, and the thread is in the space, which surely cannot run code from it.
+unfoldable pub State-cannotRun : (x : State) (thread frame : Nat) → Bool
+State-cannotRun x thread frame =
+    Table.get x.shared frame
+    && List.contains (State.spaceThreads x) thread
+    && List.all x.files λ v. List.all (PageRange.toList v.pages) λ page.
+      Option.all (λ m. m.frame != frame || (! m.executable && Table.get x.rightsExact page))
+        (Table.get x.pages page)
+
+-- Where the mappings of the same file would show a shared page.
+unfoldable pub MmState-viewsOf : (x : MmState) (page : Nat) → List Nat
+MmState-viewsOf x page =
+    List.flatMap
+      (λ (v : FileMap).
+        List.map (λ (w : FileMap). w.pages.first + filePage v page - w.offset)
+          (List.filter (λ w. w.file == v.file) x.files))
+      (List.filter (λ v. v.shared && PageRange.contains v.pages page) x.files)
+
+-- Processors may still fetch from the page's frame through a page that has no rights in the model
+-- but may have them in Linux, as after a failed call.
+unfoldable pub MmState-mayStillRun : (x : MmState) (page : Nat) → Bool
+MmState-mayStillRun x page =
+    Option.any
+      (λ own. List.any (page ∷ MmState-viewsOf x page) λ view.
+        ! Table.get x.rightsExact view
+        && Option.any (λ m. ! m.readable && m.frame == own.frame) (Table.get x.pages view))
+      (Table.get x.pages page)
+
+unfoldable pub State-allFiles : (x : State) → List FileMap
+State-allFiles x = List.flatMap (λ y. y.vm.files) (State.spaces x)
+
+-- The last to let go of a file drops its pages.
+unfoldable pub pruneCache : (x : State) → State
+pruneCache x = record x {
+  pageCache = List.filter (λ v. List.any (State-allFiles x) λ w. w.file == v.file) x.pageCache;
+}
+
+-- The file of mapping `number` is mapped anew, from the page at `a`.
+abbrev pub Notice-mapsAnew : (number : Nat) (a size : U64) → Notice
+Notice-mapsAnew number a size = Notice.growing number a (0 # 64) size
+
+unfoldable pub forgetFileMaps : (gone : List Nat) (x : State) → State
+forgetFileMaps gone x =
+    let frames = List.map (λ v. v.frame) (List.filter (λ v. List.contains gone v.number) x.files) in
+    pruneCache (record x {
+      immovable = List.filter (λ p. ! List.contains frames p.first) x.immovable;
+      files = List.filter (λ v. ! List.contains gone v.number) x.files;
+    })
+
+-- Have the world let go of the mappings that ended when `old` was removed from `x`.
+unfoldable pub releaseFileMaps : (x : MmState) (old : PageRange) → M Unit
+releaseFileMaps x old =
+    let gone = List.map (λ v. v.number) (List.filter (MmState-endsIn x old) x.files) in
+    when (! List.isEmpty gone) do
+      drain
+      reply ← askWorld (Request.releaseMappings gone) (λ _. true) λ y. ThreadGroup-dying y.group
+      when (Option.isSome reply) (modifyState (forgetFileMaps gone))
+
+-- New states for these mappings, given the page of the file and the old state.
+unfoldable pub setFilePageStates :
+    (chosen : FileMap → Bool) (new : FileMap → Nat → PageState → PageState) (x : MmState) → MmState
+setFilePageStates chosen new x =
+    let newState : FileMap → Nat → PageState → PageState =
+      λ v page old. if MmState-stillMaps x v page then new v (filePage v page) old else old in
+    let step : FileMap → MmState → MmState =
+      λ v. editPages v.pages λ page m. record m { state = newState v page m.state } in
+    List.foldr step x (List.filter chosen x.files)
+
+unfoldable pub noteWritable : (chosen : FileMap → Bool) (x : MmState) → MmState
+noteWritable chosen x = record x {
+  files =
+      List.map (λ (v : FileMap). record v { neverWritable = v.neverWritable && ! chosen v })
+        x.files;
+}
+
+-- A private page is promised no more if one of `writers` maps that page of its file.
+unfoldable pub losePrivatePages : (writers : List FileMap) (x : MmState) → MmState
+losePrivatePages writers x =
+    let written : FileMap → Nat → Bool =
+      λ v source. List.any writers λ w. Option.isSome (frameOf w v.file source) in
+    let chosen : FileMap → Bool =
+      λ v. ! v.shared && List.any (List.range' v.offset v.pages.count) (written v) in
+    let lose : FileMap → Nat → PageState → PageState =
+      λ v source old. if PageState-settled old == normal && written v source then lost else old in
+    noteWritable chosen (setFilePageStates chosen lose x)
+
+unfoldable pub invalidatePrivateMaps : (x : State) → State
+invalidatePrivateMaps x =
+    onEachVm (losePrivatePages (List.filter (λ v. writesThrough v) (State-allFiles x))) x
+
+-- The files in `p` count as writable from the step that makes the `change`.
+unfoldable pub makeWritable : (p : PageRange) (change : MmState → MmState) → M Unit
+makeWritable p change = do
+  x ←
+      getModifyState
+        λ y. invalidatePrivateMaps (onMm (λ z. change (noteWritable (MmState-stillMapsIn z p) z)) y)
+  let opened =
+      List.filter (λ v. v.shared && v.neverWritable && MmState-stillMapsIn x.mm p v) x.files
+  when (! List.isEmpty opened) (notify (Notice.mappingsWritable (List.map (λ v. v.number) opened)))
+
+-- Linux may be copying a page of `p` from its file, so none that has changed may be read again
+-- meanwhile. What can run beside the call can run between these two looks.
+unfoldable pub demandCopiesStay : (p : PageRange) → M Unit
+demandCopiesStay p = do
+  x ← getMm
+  let changed : Nat → Bool = λ page.
+      PageRange.contains p page && Option.any (λ m. m.state == lost) (Table.get x.pages page)
+  demand (
+      List.all (← getMm).files λ v.
+        v.number <ᵇ x.nextMapping || tracksFile v || ! List.any (PageRange.toList v.pages) changed)
+
+-- Linux may bring in the pages that a call has mapped, once it has unlocked the space.
+unfoldable pub populating : (size : U64) (c : M U64) → M U64
+populating size c = do a ← c; demandCopiesStay (PageRange.of a size); pure a

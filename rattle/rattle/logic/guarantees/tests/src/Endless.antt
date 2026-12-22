@@ -1,0 +1,124 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs that don't terminate.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call, usual_assumptions
+from RattleGuarantees.Proofs.Termination use RunsOnFrom, never_deadlocks, never_runs_on
+from RattleGuaranteesTests.Endings use on_linux, only_safe
+from RattleLanguage.Syntax use
+    call, constant, copy, function, int, intrinsic, map_pages, raw_pointer, return, skip, u32, u8,
+    unit, wait, ◌⨾◌
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use State, moves, no_steps, running, schedules
+from RattleMachine.Thread use ThreadStep
+from RattleMachine.World use World
+from RattleMachineTests.Build use fn, word, ◌≔◌
+from RattleMachineTests.Deadlock use may_deadlock
+from RattleMachineTests.Run use Moves, ScriptCaller, ScriptThread, move, placement, thread_of
+from RattleMachineTests.Script use no_scripts, op_script, ret_script
+from RattleTrees.Proofs.Tree use root-node
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub terminating : Claim {0, 0}
+terminating = record only_safe { total = some usual_assumptions }
+
+-- It waits on a word that nobody will change.
+abbrev pub sleeping : Program
+sleeping = on_linux [
+  (0,
+      fn [] (int u8) [ raw_pointer, unit ] λ flag nothing.
+        flag ≔ intrinsic map_pages [ word 4 ]
+        ⨾ nothing ≔ intrinsic wait [ copy flag, constant (int u32) 0 ]
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip),
+]
+
+a_deadlock : ¬ (IsCorrect sleeping 0 terminating)
+a_deadlock correct =
+    never_deadlocks sleeping 0 terminating correct refl
+      (may_deadlock sleeping (main_call 0) [ (0, 50) ] refl)
+
+-- fn main() -> u8 { main() }
+abbrev recursing : Program
+recursing = on_linux [
+  (0,
+      fn [] (int u8) [ int u8 ]
+        λ status. call status (function 0 []) [] ⨾ return (copy status) ⨾ skip),
+]
+
+abbrev next_move :
+    (thread : ScriptThread) → Moves recursing (no_scripts recursing) (thread_of thread)
+next_move thread = move recursing (no_scripts recursing) thread.0 thread.1
+
+mod _ (thread : ScriptThread) where
+  abbrev moved : Moves recursing (no_scripts recursing) (thread_of thread) → ScriptThread
+  moved (some it) = it.0
+  moved none = thread
+
+  abbrev IsPossible : Moves recursing (no_scripts recursing) (thread_of thread) → Type 0
+  IsPossible (some _) = Unit {0}
+  IsPossible none = ⊥
+
+  its_step : (found : Moves recursing (no_scripts recursing) (thread_of thread))
+      → IsPossible found
+      → ThreadStep recursing (thread_of thread) (thread_of (moved found))
+  its_step (some it) _ = it.1 tt
+  its_step none never = absurd never
+
+abbrev after : (time : ℕ) → ScriptThread → ScriptThread
+after zero thread = thread
+after (suc time) thread = after time (moved thread (next_move thread))
+
+abbrev calling_main : ScriptCaller → List ScriptCaller → ScriptThread
+calling_main next callers = (op_script (inr (main_call 0)) next, callers)
+
+-- Six steps later it is about to call `main` again.
+keeps_moving : (time : ℕ) (next : ScriptCaller) (callers : List ScriptCaller)
+    → let thread = after time (calling_main next callers) in IsPossible thread (next_move thread)
+keeps_moving (suc (suc (suc (suc (suc (suc time)))))) next callers =
+    let later = after 6 (calling_main next callers) in
+    keeps_moving time
+      (elim later.0 as (λ _. ScriptCaller) [ op_script (inr _) rest ↦ rest | _ ↦ next ]) later.1
+keeps_moving _ _ _ = tt
+
+step_at : (time : ℕ) (thread : ScriptThread)
+    → IsPossible (after time thread) (next_move (after time thread))
+    → ThreadStep recursing (thread_of (after time thread)) (thread_of (after (suc time) thread))
+step_at zero thread = its_step thread (next_move thread)
+step_at (suc time) thread = step_at time (moved thread (next_move thread))
+
+abbrev pub untouched : World
+untouched = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev state_at : (time : ℕ) → State
+state_at time = running [ thread_of (after time (calling_main ret_script [])) ] untouched
+
+forever : RunsOnFrom recursing (state_at 0)
+forever = record {
+  run = record {
+    state = state_at;
+    step = λ time.
+        let thread = thread_of (after time (calling_main ret_script [])) in
+        schedules [ thread ] untouched 0 thread refl refl
+          (moves (step_at time (calling_main ret_script []) (keeps_moving time ret_script [])));
+  };
+  starts = refl;
+  endless = λ _. (_, untouched, refl);
+  since = 0;
+  goes_on = λ _ _.
+      (elim [ zero ↦ λ _. (_, refl) | suc _ ↦ λ (runs : false ≡ true). absurd (cc only runs) ],
+        refl, refl);
+}
+
+-- A real stack would overflow, but the machine's need not.
+endless_recursion : ¬ (IsCorrect recursing 0 terminating)
+endless_recursion correct =
+    never_runs_on recursing 0 terminating correct refl (state_at 0) (state_at 0)
+      (placement recursing (no_scripts recursing), rw root-node) (no_steps _) forever

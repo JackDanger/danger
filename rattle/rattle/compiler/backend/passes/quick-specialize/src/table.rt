@@ -1,0 +1,440 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A list that is indexed by `u32`. It aborts only if it has no room for another index.
+
+ghost { from Rattle.specializer.specs.Internal.Lists use AreDescending, grown, overwritten };
+ghost { from RattleLemmas.Lists use slice as slice_range };
+ghost { from RattleLemmas.Options use MatchOption };
+ghost { from RattleLemmas.Sorting use IsPermutation };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost {
+  from native.List use
+    get_elem? as slice_get, get_or, length as vec_len, replicate, set, set as slice_set
+};
+
+use base::checked;
+use std::marker::Model;
+
+/// No index.
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Drop)]
+pub struct Table<T> {
+    /// The first `len` of these. The others are room.
+    items: Vec<T>,
+    len: u32,
+    /// The least room that it has after growing.
+    least_room: usize,
+    ghost invariant: {
+        (len ≤ length items) × (length items < 2 ^ 32 - 1)
+    },
+}
+
+impl<T> Model for Table<T> {
+    ghost Value = { List T };
+
+    ghost Table = {
+        λ items len _. take len items
+    };
+}
+
+/// Some neighboring items of a table.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub const EMPTY: Span = Span { start: 0, len: 0 };
+
+impl Span {
+    #[inline]
+    #[total]
+    pub fn at(self, index: u32) -> u32
+        requires { self.start + index < 2 ^ 32 }
+        ensures { result ≡ self.start + index }
+    {
+        self.start + index
+    }
+
+    #[inline]
+    #[total]
+    pub fn end(self) -> u32
+        requires { self.start + self.len < 2 ^ 32 }
+        ensures { result ≡ self.start + self.len }
+    {
+        self.at(self.len)
+    }
+}
+
+/// How many items a table has room for once it has any.
+const LEAST_ROOM: usize = 256;
+
+/// The last two numbers are never indices.
+const MOST_ROOM: usize = NONE as usize - 1;
+
+const ROOM_AT_ONCE: usize = 128;
+
+#[cold]
+#[inline(never)]
+#[total]
+fn make_room<T>(items: &mut Vec<T>, len: usize, least: usize)
+    requires { (vec_len items.old ≤ len) × (len < 2 ^ 32) }
+    ensures same { (items.new ≡ items.old) × (vec_len items.new ≡ vec_len items.old) }
+    ensures fits { len < 2 ^ 32 - 1 }
+{
+    let len = checked::to_u32(len + 1) as usize - 1;
+    let room = (4 * items.capacity().min(MOST_ROOM))
+        .max(least)
+        .min(MOST_ROOM)
+        .max(len);
+    items.reserve(room - items.len());
+}
+
+/// The room is written a little at a time, so that no page is touched long before its use.
+#[cold]
+#[inline(never)]
+#[total]
+fn add_room<T: Copy>(items: &mut Vec<T>, len: usize, value: T, least: usize)
+    requires { (length items.old < len) × (len < 2 ^ 32) }
+    ensures items { take (length items.old) items.new ≡ items.old }
+    ensures room { (len ≤ length items.new) × (length items.new < 2 ^ 32 - 1) }
+{
+    reserve(items, len, least);
+    let end = (len + ROOM_AT_ONCE).min(items.capacity()).min(MOST_ROOM);
+    items.resize_with_copies(end.max(len), value);
+}
+
+/// One test covers the room and the range of the indices.
+#[inline(always)]
+#[total]
+fn reserve<T>(items: &mut Vec<T>, len: usize, least: usize)
+    requires { (vec_len items.old ≤ len) × (len < 2 ^ 32) }
+    ensures same { (items.new ≡ items.old) × (vec_len items.new ≡ vec_len items.old) }
+    ensures fits { len < 2 ^ 32 - 1 }
+{
+    if items.capacity().min(MOST_ROOM) < len {
+        make_room(items, len, least);
+    }
+}
+
+#[inline]
+#[total]
+fn overwrite<T: Copy>(items: &mut [T], len: u32, value: T)
+    requires { len ≤ length items.old }
+    ensures { items.new ≡ replicate len value ++ drop len items.old }
+{
+    for index in 0..len {
+        items[index as usize] = value;
+    }
+}
+
+impl<T: Copy> Table<T> {
+    #[total]
+    pub fn new() -> Self
+        ensures { result ≡ [] }
+    {
+        Table {
+            items: Vec::new(),
+            len: 0,
+            least_room: LEAST_ROOM,
+        }
+    }
+
+    #[total]
+    pub fn with_capacity(capacity: usize) -> Self
+        requires { capacity < 2 ^ 32 - 1 }
+        ensures { result ≡ [] }
+    {
+        Table {
+            items: Vec::with_capacity(capacity),
+            len: 0,
+            least_room: LEAST_ROOM,
+        }
+    }
+
+    /// For a table that mostly gets much larger once it outgrows its first room.
+    #[total]
+    pub fn leap_to(&mut self, room: usize)
+        ensures { self.new ≡ self.old }
+    {
+        self.least_room = room;
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn len(&self) -> u32
+        ensures { result ≡ length self.now }
+    {
+        self.len
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { IsTrue result ↔ (length self.now ≡ 0) }
+    {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn item(&self, index: u32) -> T
+        requires { index < length (self.now) }
+        ensures { slice_get self.now index ≡ Some result }
+    {
+        self.as_slice()[index as usize]
+    }
+
+    /// For an item that is too large to copy.
+    #[inline(always)]
+    #[total]
+    pub fn lend(&self, index: u32) -> &T
+        requires { index < length (self.now) }
+        ensures { slice_get self.now index ≡ Some result.now }
+    {
+        &self.as_slice()[index as usize]
+    }
+
+    /// The same, where the index is a sum.
+    #[inline(always)]
+    #[total]
+    pub fn later(&self, start: u32, count: u32) -> T
+        requires { start + count < length self.now }
+        ensures { slice_get self.now (start + count) ≡ Some result }
+    {
+        self.as_slice()[start as usize + count as usize]
+    }
+
+    /// The index this many after `start`, or the end.
+    #[inline(always)]
+    #[total]
+    pub fn after(&self, start: u32, count: u32) -> u32
+        requires { start + count ≤ length self.now }
+        ensures { result ≡ start + count }
+    {
+        let _ = &self.items;
+        start + count
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn end_of(&self, span: Span) -> u32
+        requires { span.start + span.len ≤ length self.now }
+        ensures { result ≡ span.start + span.len }
+    {
+        self.after(span.start, span.len)
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn item_mut(&mut self, index: u32) -> &mut T
+        requires { index < length self.old }
+        // Once the borrow ends, the table has its last value at `index` and is otherwise unchanged.
+        ensures writes_back {
+            self.new ≡ slice_set self.old index result.new
+        }
+        ensures in_range { index < length self.old }
+        ensures value { slice_get self.old index ≡ Some result.old }
+    {
+        &mut self.items[index as usize]
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn put(&mut self, index: u32, value: T)
+        requires { index < length self.old }
+        ensures in_range { index < length self.old }
+        ensures items { self.new ≡ set self.old index value }
+    {
+        self.items[index as usize] = value;
+    }
+
+    /// For an index that may well be past the end.
+    #[inline(always)]
+    #[total]
+    pub fn item_if_any(&self, index: u32, other: T) -> T
+        ensures { result ≡ get_or self.now index other }
+    {
+        match self.as_slice().get(index as usize) {
+            Some(item) => *item,
+            None => other,
+        }
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn find(&self, index: u32) -> Option<T>
+        ensures { result ≡ slice_get self.now index }
+    {
+        self.as_slice().get(index as usize).copied()
+    }
+
+    /// Returns the item's index. It aborts if there is no room for another index.
+    #[inline(always)]
+    #[total]
+    pub fn push(&mut self, value: T) -> u32
+        ensures index { result ≡ length self.old }
+        ensures items { self.new ≡ self.old ++ [ value ] }
+        ensures fits { result + 1 < 2 ^ 32 }
+        ensures spares { result + 2 < 2 ^ 32 }
+    {
+        let len = self.len;
+        if len as usize == self.items.len() {
+            add_room(&mut self.items, len as usize + 1, value, self.least_room);
+        }
+        self.items[len as usize] = value;
+        self.len = len + 1;
+        len
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn pop(&mut self) -> Option<T>
+        ensures {
+            MatchOption result
+              ((self.old ≡ []) × (self.new ≡ []))
+              λ last. self.old ≡ self.new ++ [ last ]
+        }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.items[self.len as usize])
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ [] }
+    {
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn truncate(&mut self, len: u32)
+        ensures { self.new ≡ take len self.old }
+    {
+        self.len = self.len.min(len);
+    }
+
+    /// Adds copies of the value until there are at least `len` items.
+    #[inline]
+    #[total]
+    pub fn grow(&mut self, len: u32, value: T)
+        ensures { self.new ≡ grown self.old len value }
+    {
+        if self.len < len {
+            if self.items.len() < len as usize {
+                add_room(&mut self.items, len as usize, value, self.least_room);
+            }
+            overwrite(&mut self.items[self.len as usize..], len - self.len, value);
+            self.len = len;
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn resize(&mut self, len: u32, value: T)
+        ensures { self.new ≡ grown (take len self.old) len value }
+    {
+        self.truncate(len);
+        self.grow(len, value);
+    }
+
+    #[inline]
+    #[total]
+    pub fn fill(&mut self, len: u32, value: T)
+        ensures { self.new ≡ replicate len value }
+    {
+        self.clear();
+        self.grow(len, value);
+    }
+
+    /// Sets its first `len` items to the value. It never shrinks.
+    #[inline]
+    #[total]
+    pub fn reset(&mut self, len: u32, value: T)
+        ensures { self.new ≡ replicate len value ++ drop len self.old }
+    {
+        self.grow(len, value);
+        overwrite(self.as_mut_slice(), len, value);
+    }
+
+    #[inline]
+    #[total]
+    pub fn as_mut_slice(&mut self) -> &mut [T]
+        ensures writes_back {
+            self.new ≡ overwritten self.old result.new
+        }
+        ensures value { result.old ≡ self.old }
+    {
+        &mut self.items[..self.len as usize]
+    }
+
+    /// The index of the item that has this many after it.
+    #[inline(always)]
+    #[total]
+    pub fn from_end(&self, count: u32) -> u32
+        requires { count < length self.now }
+        ensures { result + count + 1 ≡ length self.now }
+    {
+        self.len() - count - 1
+    }
+
+    /// The items from `start` on.
+    #[inline(always)]
+    #[total]
+    pub fn since(&self, start: u32) -> Span
+        requires { start ≤ length self.now }
+        ensures start { result.start ≡ start }
+        ensures len { start + result.len ≡ length self.now }
+        ensures fits { length self.now < 2 ^ 32 }
+    {
+        Span {
+            start,
+            len: self.len() - start,
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn from(&self, start: u32) -> &[T]
+        requires { start ≤ length self.now }
+        ensures { result.now ≡ drop start self.now }
+    {
+        &self.as_slice()[start as usize..]
+    }
+
+    #[inline]
+    #[total]
+    pub fn slice(&self, span: Span) -> &[T]
+        requires { span.start + span.len ≤ length self.now }
+        ensures { result.now ≡ slice_range self.now span.start (span.start + span.len) }
+    {
+        &self.as_slice()[span.start as usize..span.start as usize + span.len as usize]
+    }
+
+    #[inline]
+    #[total]
+    pub fn as_slice(&self) -> &[T]
+        ensures { result.now ≡ self.now }
+    {
+        &self.items[..self.len as usize]
+    }
+}
+
+impl Table<u64> {
+    #[total]
+    pub fn sort_descending(&mut self)
+        ensures same { IsPermutation self.old self.new }
+        ensures sorted { AreDescending self.new }
+    {
+        let items = self.as_mut_slice();
+        items.sort_unstable();
+        items.reverse();
+    }
+}

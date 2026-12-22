@@ -1,0 +1,449 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Tables, and the functions that they and pointers lead to.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Loaded use Linked
+use Rattle.assembler.specs.Machine as Machine
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Lemmas.Values use low_part_of_bytes, word_bytes-load
+from RattleDenotation.Context use Context
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use
+    Locals, as_witness, callee_too_deep, declares_method, holds_of, impl_of, method_of,
+    part_too_deep, read_callee, read_generic, read_known, read_pointee
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Tables use if_late
+from RattleFunction.Processor use function
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Syntax
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Impl, Operand, TraitId, from_table, indirect, known, method, table_part
+from RattleLanguage.Types use
+    Concrete, Declarations, from_args, instantiate, lookup, part_of, witness_of
+from RattleLanguage.Value use Callee, Value, ptr, to_function, to_table
+from RattleMini.Item use descriptor_item, function_item, table_item
+from RattleMini.Objects use plus
+from RattleMini.Operands use
+    callee_code, callee_pointer, code_behind, item_address, pointer_to, read_word, table, word_at
+from RattleMini.Words use Word, load
+from RattleMiniProof.Activation.Assigning use Poised, scene_at, view_of
+from RattleMiniProof.Activation.Changes use is_ordered
+from RattleMiniProof.Host use HasTables, HasWord, IsAt
+from RattleMiniProof.Invariant use Activation, Described, Heap, Scope, is_temporary, rights_in
+from RattleMiniProof.Machine.Meaning use CanCompute, value
+from RattleMiniProof.Machine.Scene use Is
+from RattleMiniProof.Machine.Words use read_is_word
+from RattleMiniProof.Objects.Addresses use plus_is
+from RattleMiniProof.Operands.Reading use item_found, read_word_is
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+witness_found : (it : Value) (witness : Concrete)
+    → as_witness it ≡ some witness
+    → (address : ℕ) × (it ≡ ptr
+          (record { address = address; provenance = to_table address witness }))
+witness_found (ptr record { address = address; provenance = to_table origin own }) witness found =
+    let (test, same) = only_if_found (eqb address origin) own found in
+    let is_origin : origin ≡ address = grind_qf only test in
+    (address, λ i. ptr (record { address = address; provenance = to_table (is_origin i) (same i) }))
+witness_found _ witness found = absurd (none-ne-some witness found)
+
+callee_found : (it : Value) (callee : Callee)
+    → as_callee it ≡ some callee
+    → (address : ℕ) × (it ≡ ptr
+          (record { address = address; provenance = to_function address callee }))
+callee_found (ptr record { address = address; provenance = to_function origin own }) callee found =
+    let (test, same) = only_if_found (eqb address origin) own found in
+    let is_origin : origin ≡ address = grind_qf only test in
+    (address,
+      λ i. ptr (record { address = address; provenance = to_function (is_origin i) (same i) }))
+callee_found _ callee found = absurd (none-ne-some callee found)
+
+same_known : (context : Context) (locals : Locals) (arguments : List GenericArg)
+    → traverse (read_known context locals) arguments
+      ≡ traverse (read_known context λ _. none) arguments
+same_known _ _ [] = refl
+same_known context locals (known index ∷ rest) =
+    ap (λ later. bind (lookup context.environment index) λ b. bind later λ it. some (b ∷ it))
+      (same_known context locals rest)
+same_known _ _ (_ ∷ _) = refl
+
+-- A method is there whatever arguments follow.
+has_method :
+    (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    (more : List Concrete) (callee : Callee)
+    → method_of declarations witness trait index more ≡ some callee
+    → is_some (method_of declarations witness trait index []) ≡ true
+has_method declarations (witness_of id arguments) trait index more callee found =
+    let (impl, has_impl, first) = bind_found (declarations.impls id) _ found in
+    let (terms, has_terms, second) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ first in
+    let (entry, has_entry, third) = bind_found (get_elem? impl.methods index) _ second in
+    let (own, has_own, fourth) = bind_found (traverse (lookup terms) entry.1) _ third in
+    let (test, _) = only_if_found (eqb impl.trait trait) _ fourth in
+    rw (has_impl, has_terms, has_entry, has_own, test)
+has_method _ _ _ _ _ callee found = absurd (none-ne-some callee found)
+
+never_holds : {A : Type 0} (option : Option A) (test : A → Bool)
+    → ((a : A) → option ≡ some a → test a ≡ false)
+    → holds_of option test ≡ false
+never_holds none _ _ = refl
+never_holds (some a) _ fails = fails a refl
+
+is_found : {A : Type 0} (option : Option A) → is_some option ≡ true → (a : A) × (option ≡ some a)
+is_found (some a) _ = (a, refl)
+is_found none never = absurd (cc only never)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {h : Heap}
+    {s : Core} (now : Poised this scope locals h s) where
+  pub tables :
+      HasTables this.context.declarations this.host.setting.image linked.start this.host.places
+  tables =
+      subst⁻¹ (λ it. HasTables it this.host.setting.image linked.start this.host.places)
+        this.same_declarations this.host.has_tables
+
+  image_byte : (address n : ℕ)
+      → this.host.setting.image.bytes address ≡ some n
+      → ((rights_in this h).may_read address ≡ true) × (s.bytes address ≡ n) × address < 2 ^ 47
+  image_byte address n found =
+      let order = is_ordered this in
+      let has : is_some (this.host.setting.image.bytes address) ≡ true = ap is_some found in
+      let apart = now.well_formed.image_is_apart address (grind_qf only has) in
+      let is_not : is_temporary this address ≡ false =
+        by_test (is_temporary this address)
+          (λ inside. absurd (
+            grind_qf only (inside, apart, order.has_reserve, order.has_frame, order.has_return,
+              order.is_inside)))
+          λ outside. outside in
+      (grind_qf only (has, is_not), now.well_formed.has_image address n found,
+        omega only (now.well_formed.is_mapped address (grind_qf only has)))
+
+  loads_word : (word : Word) (address n : ℕ)
+      → Is (scene_at now) word address
+      → HasWord this.host.setting.image address n
+      → Is (scene_at now) (load Bits64 word) n
+  unfolding CanCompute value
+  loads_word word address n it has =
+      let low : Machine.load 8 address s.bytes % 256 ^ 8 ≡ n % 256 ^ 8 =
+        low_part_of_bytes 8 _ n λ i inside.
+          word_bytes-load 8 address i s.bytes inside
+          ∙ ap (λ b. b % 256) (image_byte (address + i) _ (has.each i inside)).1
+          ∙ omega in
+      record {
+        can_compute = (it.can_compute,
+            λ a above below.
+              let within : (address ≤ a) × (a < address + 8) =
+                omega only (above, below, it.has_value) in
+              let is_at : address + (a - address) ≡ a = omega only within in
+              subst (λ b. (rights_in this h).may_read b ≡ true) is_at
+                (image_byte _ _ (has.each (a - address) (omega only within))).0);
+        has_value =
+            ap (λ a. Machine.load 8 a s.bytes) it.has_value
+            ∙ omega only (low, has.is_word, read_is_word Bits64 address s.bytes);
+      }
+
+  pub reads_word : (word : Word) (address offset n : ℕ)
+      → Is (scene_at now) word address
+      → HasWord this.host.setting.image (address + offset) n
+      → Is (scene_at now) (word_at word offset) n
+  reads_word word address offset n it has =
+      loads_word (plus word offset) (address + offset) n
+        (plus_is (scene_at now) word address offset
+          (omega only (image_byte _ _ (has.each 0 omega)).2) it)
+        has
+
+  reads_behind : (word : Word) (address n : ℕ)
+      → Is (scene_at now) word (address + 8)
+      → HasWord this.host.setting.image address n
+      → Is (scene_at now) (code_behind word) n
+  unfolding CanCompute value
+  reads_behind word address n it has =
+      loads_word _ address n
+        (record {
+          can_compute = (it.can_compute, tt, tt);
+          has_value = omega only (it.has_value, (image_byte _ _ (has.each 0 omega)).2);
+        })
+        has
+
+  table_in : (pointer : Operand) (word : Word) (witness : Concrete)
+      → read_word this.context this.plan this.host.places pointer ≡ some word
+      → bind (Mir.read this.context locals pointer) as_witness ≡ some witness
+      → (address : ℕ) × IsAt linked.start this.host.places (table_item witness) address
+        × Is (scene_at now) word address
+  table_in pointer word witness has_word found =
+      let (it, is_read, is_witness) =
+        bind_found (Mir.read this.context locals pointer) as_witness found in
+      let (address, same) = witness_found it witness is_witness in
+      let (is_word, (is_public, is_small)) =
+        read_word_is (view_of now) pointer word _ _ has_word (is_read ∙ ap some same) refl in
+      (address, is_public, subst (Is (scene_at now) word) (omega only is_small) is_word)
+
+  pub table_found : (name : GenericArg) (word : Word)
+      → table this.context this.plan this.host.places name ≡ some word
+      → (part_too_deep this.context locals name ≡ false)
+        × ((it : Concrete)
+            → read_generic this.context locals name ≡ some it
+            → (address : ℕ) × IsAt linked.start this.host.places (table_item it) address
+              × Is (scene_at now) word address)
+  unfolding table
+  table_found (known index) word found = (refl,
+      λ it is_read.
+        let (address, is_at, _, is_word) =
+          item_found {this = this} (table_item it) word (rw is_read at found) in
+        (address, is_at, is_word (scene_at now) refl))
+  table_found (from_table pointer) word found = (refl, λ it. table_in pointer word it found)
+  table_found (table_part pointer index) word found =
+      let declarations = this.context.declarations in
+      let (whole, has_whole, last) =
+        bind_found (read_word this.context this.plan this.host.places pointer) _ found in
+      let given = bind (Mir.read this.context locals pointer) as_witness in
+      let part = λ (witness : Concrete).
+        part_of declarations declarations.limits.max_type_depth witness index in
+      (by_test (is_some (bind given part))
+          (λ has.
+            ap
+              (λ b.
+                not b
+                && holds_of (bind given (impl_of declarations))
+                    λ impl. ltb index (length impl.parts))
+              has)
+          λ has_not.
+            let never =
+              never_holds (bind given (impl_of declarations))
+                (λ (impl : Impl). ltb index (length impl.parts))
+                λ impl is_impl.
+                  let (witness, is_given, has_impl) =
+                    bind_found given (impl_of declarations) is_impl in
+                  let (address, is_at, _) = table_in pointer whole witness has_whole is_given in
+                  by_test (ltb index (length impl.parts))
+                    (λ inside.
+                      let has =
+                        (tables.has_all witness address impl index is_at has_impl).0
+                          (grind_qf only inside) in
+                      absurd
+                        (cc only (has, sym (ap (λ it. is_some (bind it part)) is_given) ∙ has_not)))
+                    λ outside. outside in
+            λ i. not (has_not i) && never i,
+        λ it is_read.
+          let (witness, is_given, is_part) = bind_found given part is_read in
+          let (address, is_at, is_word) = table_in pointer whole witness has_whole is_given in
+          let (own, is_own, has) = tables.part witness address index it is_at is_part in
+          (own, is_own,
+            subst (λ w. Is (scene_at now) w own) (some-injective _ _ last)
+              (reads_word whole address (16 * index + 8) own is_word
+                (subst (λ a. HasWord this.host.setting.image a own) omega has))))
+
+  abbrev IsPointer : Word → Callee → Type 0
+  IsPointer word callee =
+      (origin : ℕ) × Described this (to_function origin callee) × Is (scene_at now) word origin
+
+  known_pointer : (callee : Callee) (word : Word)
+      → pointer_to this.context this.plan this.host.places callee ≡ some word
+      → IsPointer word callee
+  known_pointer callee word found =
+      let (first, has_first, last) =
+        bind_found (item_address this.context this.plan this.host.places (descriptor_item callee)) _
+          found in
+      let (address, is_at, _, is_word) =
+        item_found {this = this} (descriptor_item callee) first has_first in
+      (address + 8, (address, is_at, refl),
+        subst (λ w. Is (scene_at now) w (address + 8)) (some-injective _ _ last)
+          (plus_is (scene_at now) first address 8
+            (omega only (is_at.2, this.host.places_fit _ is_at.0 is_at.1))
+            (is_word (scene_at now) refl)))
+
+  same_function : (id : ℕ) (arguments : List GenericArg)
+      → read_callee this.context locals (Syntax.function id arguments)
+        ≡ read_callee this.context (λ _. none) (Syntax.function id arguments)
+  same_function id arguments =
+      ap (λ found. bind found λ it. some (record { id = id; generic_args = it }))
+        (same_known this.context locals arguments)
+
+  same_method : (witness trait index : ℕ) (more : List GenericArg)
+      → read_callee this.context locals (method (known witness) trait index more)
+        ≡ read_callee this.context (λ _. none) (method (known witness) trait index more)
+  same_method witness trait index more =
+      ap
+        (λ found.
+          bind (lookup this.context.environment witness)
+            λ own. bind found (method_of this.context.declarations own trait index))
+        (same_known this.context locals more)
+
+  known_is_shallow : (witness trait index : ℕ) (more : List GenericArg) (callee : Callee)
+      → read_callee this.context (λ _. none) (method (known witness) trait index more) ≡ some callee
+      → callee_too_deep this.context locals (method (known witness) trait index more) ≡ false
+  known_is_shallow witness trait index more callee found =
+      let (own, has_own, rest) = bind_found (lookup this.context.environment witness) _ found in
+      let (values, _, is_method) =
+        bind_found (traverse (read_known this.context λ _. none) more) _ rest in
+      never_holds (lookup this.context.environment witness) _ λ other is_other.
+        let same : own ≡ other = some-injective _ _ (sym has_own ∙ is_other) in
+        rw (← same, has_method this.context.declarations own trait index values callee is_method)
+
+  through_table : (source : GenericArg) (trait index : ℕ) (word : Word)
+      → bind
+          (table this.context this.plan this.host.places source)
+          (λ it. some (word_at it (16 * index)))
+        ≡ some word
+      → (callee_too_deep this.context locals (method source trait index []) ≡ false)
+        × ((callee : Callee)
+            → read_callee this.context locals (method source trait index []) ≡ some callee
+            → IsPointer word callee)
+  through_table source trait index word found =
+      let declarations = this.context.declarations in
+      let (whole, has_whole, last) =
+        bind_found (table this.context this.plan this.host.places source) _ found in
+      let (is_shallow, located) = table_found source whole has_whole in
+      let never =
+        never_holds (read_generic this.context locals source)
+          (λ witness.
+            not (is_some (method_of declarations witness trait index []))
+            && holds_of (impl_of declarations witness) (declares_method witness trait index))
+          λ witness is_read.
+            let (address, is_at, _) = located witness is_read in
+            by_test (is_some (method_of declarations witness trait index [])) (λ has. rw has)
+              λ has_not.
+                let undeclared =
+                  never_holds (impl_of declarations witness) (declares_method witness trait index)
+                    λ impl has_impl.
+                      by_test (declares_method witness trait index impl)
+                        (λ declared. absurd (
+                          cc only (has_not,
+                            (tables.has_all witness address impl index is_at has_impl).1 trait
+                              declared)))
+                        λ other. other in
+                λ i. not (has_not i) && undeclared i in
+      (λ i. is_shallow i || never i,
+        λ callee is_read.
+          let (witness, is_witness, is_method) =
+            bind_found (read_generic this.context locals source) _ is_read in
+          let (address, is_at, is_word) = located witness is_witness in
+          let (origin, described, has) =
+            tables.method witness address trait index callee is_at is_method in
+          (origin, described,
+            subst (λ w. Is (scene_at now) w origin) (some-injective _ _ last)
+              (reads_word whole address (16 * index) origin is_word has)))
+
+  through_pointer : (pointer : Operand) (word : Word) (callee : Callee)
+      → read_word this.context this.plan this.host.places pointer ≡ some word
+      → bind (Mir.read this.context locals pointer) as_callee ≡ some callee
+      → IsPointer word callee
+  through_pointer pointer word callee has_word found =
+      let (it, is_read, is_callee) =
+        bind_found (Mir.read this.context locals pointer) as_callee found in
+      let (address, same) = callee_found it callee is_callee in
+      let (is_word, (is_public, is_small)) =
+        read_word_is (view_of now) pointer word _ _ has_word (is_read ∙ ap some same) refl in
+      (address, is_public, subst (Is (scene_at now) word) (omega only is_small) is_word)
+
+  pub pointer_found : (name : FunctionRef) (word : Word)
+      → callee_pointer this.context this.plan this.host.places name ≡ some word
+      → (callee_too_deep this.context locals name ≡ false)
+        × ((callee : Callee)
+            → read_pointee this.context locals name ≡ some callee
+            → (origin : ℕ) × Described this (to_function origin callee)
+              × Is (scene_at now) word origin)
+  unfolding callee_pointer
+  pointer_found (Syntax.function id arguments) word found = (refl,
+      λ callee is_read.
+        known_pointer callee word (rw (sym (same_function id arguments) ∙ is_read) at found))
+  pointer_found (method (known witness) trait index more) word found =
+      let (own, is_known, last) = bind_found _ _ found in
+      (known_is_shallow witness trait index more own is_known,
+        λ callee is_read.
+          let same : own ≡ callee =
+            some-injective _ _
+              (sym is_known ∙ sym (same_method witness trait index more) ∙ is_read) in
+          subst (IsPointer word) same (known_pointer own word last))
+  pointer_found (method (from_table it) trait index []) word found =
+      through_table (from_table it) trait index word found
+  pointer_found (method (table_part it part) trait index []) word found =
+      through_table (table_part it part) trait index word found
+  pointer_found (indirect pointer) word found =
+      (refl, λ callee. through_pointer pointer word callee found)
+  pointer_found _ word found = absurd (none-ne-some word found)
+
+  abbrev IsCode : Word → Callee → Type 0
+  IsCode word callee =
+      (address : ℕ) × IsAt linked.start this.host.places (function_item callee) address
+      × Is (scene_at now) word address
+      × ((result : Concrete)
+          → this.host.setting.image.entry (function callee result 1) ≡ some address)
+
+  known_code : (callee : Callee) (word : Word)
+      → item_address this.context this.plan this.host.places (function_item callee) ≡ some word
+      → IsCode word callee
+  known_code callee word found =
+      let (address, is_at, _, is_word) =
+        item_found {this = this} (function_item callee) word found in
+      (address, is_at, is_word (scene_at now) refl,
+        λ result. this.host.entry (function callee result 1) _ address refl is_at)
+
+  code_by_pointer : (pointer : Word) (callee : Callee)
+      → IsPointer pointer callee
+      → IsCode (code_behind pointer) callee
+  code_by_pointer pointer callee (_, (address, is_at, same), is_word) =
+      let (code, is_code, has) = tables.descriptor callee address is_at in
+      (code, is_code,
+        reads_behind pointer address code (subst (Is (scene_at now) pointer) same is_word) has,
+        λ result. this.host.entry (function callee result 1) _ code refl is_code)
+
+  behind : (name : FunctionRef) (word : Word)
+      → read_pointee this.context locals name ≡ read_callee this.context locals name
+      → bind
+          (callee_pointer this.context this.plan this.host.places name)
+          (λ it. some (code_behind it))
+        ≡ some word
+      → (callee_too_deep this.context locals name ≡ false)
+        × ((callee : Callee)
+            → read_callee this.context locals name ≡ some callee
+            → IsCode word callee)
+  behind name word same found =
+      let (pointer, has_pointer, last) =
+        bind_found (callee_pointer this.context this.plan this.host.places name) _ found in
+      let (is_shallow, located) = pointer_found name pointer has_pointer in
+      (is_shallow,
+        λ callee is_read.
+          subst (λ w. IsCode w callee) (some-injective _ _ last)
+            (code_by_pointer pointer callee (located callee (same ∙ is_read))))
+
+  pub code_found : (name : FunctionRef) (word : Word)
+      → callee_code this.context this.plan this.host.places name ≡ some word
+      → (if_late name ≡ none)
+        × (callee_too_deep this.context locals name ≡ false)
+        × ((callee : Callee)
+            → read_callee this.context locals name ≡ some callee
+            → (address : ℕ) × IsAt linked.start this.host.places (function_item callee) address
+              × Is (scene_at now) word address
+              × ((result : Concrete)
+                  → this.host.setting.image.entry (function callee result 1) ≡ some address))
+  unfolding callee_code callee_pointer
+  code_found (Syntax.function id arguments) word found = (refl, refl,
+      λ callee is_read.
+        known_code callee word (rw (sym (same_function id arguments) ∙ is_read) at found))
+  code_found (method (known witness) trait index more) word found =
+      let (own, is_known, last) = bind_found _ _ found in
+      (refl, known_is_shallow witness trait index more own is_known,
+        λ callee is_read.
+          let same : own ≡ callee =
+            some-injective _ _
+              (sym is_known ∙ sym (same_method witness trait index more) ∙ is_read) in
+          subst (IsCode word) same (known_code own word last))
+  code_found (method (from_table it) trait index []) word found =
+      let both = behind (method (from_table it) trait index []) word refl found in
+      (refl, both.0, both.1)
+  code_found (method (table_part it part) trait index []) word found =
+      let both = behind (method (table_part it part) trait index []) word refl found in
+      (refl, both.0, both.1)
+  code_found (indirect pointer) word found =
+      let both = behind (indirect pointer) word refl found in (refl, both.0, both.1)
+  code_found _ word found = absurd (none-ne-some word found)

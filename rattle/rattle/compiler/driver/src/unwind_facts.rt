@@ -1,0 +1,609 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a panic may not unwind, in a crate built with `--panic unwind`, for `tools/mir-llvm`
+//! (`src/unwind.rs`) and the rule of Danger's `docs/unwinding.md`, "Where barriers come from".
+
+mod sites;
+
+use crate::Session;
+use crate::checked::is_read_from_body;
+use crate::passes::admit;
+use base::ItemId;
+use body::{Callee, Function, Place, Step};
+use elaborate::{Elaborated, TypedBody};
+use known::{Body as AdmittedBody, Listing};
+use sites::Site;
+use std::collections::{HashMap, HashSet};
+use syntax::{FieldKind, Fields, ItemKind as Written};
+use types::{Access, Head, Item, ItemKind, LangItem, Parameter, ProofView, Tested};
+
+impl Session {
+    /// `mode MODE`, then `passes ID` for each function, closures included, that a panic may leave,
+    /// and `barrier ID REASON` for each that it may not. `mir-llvm` takes a function it finds no
+    /// `passes` for as a barrier, so a body that failed or that this misses aborts the panic. An
+    /// abort crate lists none.
+    ///
+    /// A function that passes but may hold a linear value also has `calls ID N`, the count of its
+    /// MIR calls, and `site ID K` for the K-th call, counting from 0 in a walk of its MIR that
+    /// enters each `Cond`, `Switch`, `Loop`, `Block`, `WithStorage` and `WithWitness` where it
+    /// stands, if a linear value may be full there, or `site ID K params I,J` if the only ones are
+    /// of the MIR type parameters I and J, so that the call is a barrier where any of them is linear.
+    /// `mir-llvm` takes the whole function as a barrier if it counts other than N calls. Each type
+    /// definition of the crate has `drop ID always`, `drop ID never` or `drop ID params I,J`, whether
+    /// its values can be dropped, or can be when its parameters I and J can be. A type with a `Drop`
+    /// impl also has `dropper ID IMPL ARGUMENT...`, the impl's MIR id and, for each of its
+    /// parameters, `tI` for the type's argument I or `wI` for that argument's `Drop` witness. The
+    /// crate that has them names the impls a tail's drop of a bare type parameter is built from
+    /// (`write_witness_facts`).
+    #[unconfined]
+    pub fn unwind_facts(&self, is_library: bool) -> String {
+        let unwinds = is_library || self.passes.scope.definitions.unwinds();
+        let mode = if is_library {
+            "library"
+        } else if unwinds {
+            "unwind"
+        } else {
+            "abort"
+        };
+        let mut text = format!("mode {mode}\n");
+        if !unwinds {
+            return text;
+        }
+        let unsafe_bodies = self.own_bodies_with_unsafe();
+        let unsafe_drops = self.own_types_with_unsafe_drop(&unsafe_bodies);
+        let quiet = self.own_bodies_that_cannot_unwind();
+        let mut made_items: Vec<Item> = Vec::new();
+        for item in self.own_functions() {
+            if let Ok(Some((elaborated, _))) = self.try_typed_bodies(item.id()) {
+                for made in elaborated.items() {
+                    made_items.push(made.clone());
+                }
+            }
+        }
+        let drop_needs = self.all_drop_needs(&made_items);
+        for item in self.own_functions() {
+            let ItemKind::Function(signature) = item.kind() else {
+                continue;
+            };
+            let is_extern_c = signature.is_extern_c();
+            match self.try_typed_bodies(item.id()) {
+                Ok(Some((elaborated, _))) => {
+                    let mut sites = None;
+                    for (id, typed) in elaborated.bodies() {
+                        let holds_linear =
+                            !elaborated.is_free_of_linear(*id) && !typed.function().must_move().is_empty();
+                        let mir_id = self.items().in_mir(*id).to_bits();
+                        let reason = if is_extern_c && *id == item.id() {
+                            Some("extern-c")
+                        } else {
+                            self.barrier_reason(elaborated.items(), *id, typed, &unsafe_bodies, &unsafe_drops, &quiet)
+                        };
+                        let found = match reason {
+                            None if holds_linear => {
+                                sites
+                                    .get_or_insert_with(|| self.call_sites(&elaborated, &drop_needs))
+                                    .get(id)
+                            }
+                            _ => None,
+                        };
+                        match (reason, found) {
+                            (Some(reason), _) => text.push_str(&format!("barrier {mir_id:#x} {reason}\n")),
+                            (None, Some(found)) => write_sites(&mut text, mir_id, found),
+                            (None, None) if holds_linear => text.push_str(&format!("barrier {mir_id:#x} linear\n")),
+                            (None, None) => text.push_str(&format!("passes {mir_id:#x}\n")),
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => text.push_str(&format!("barrier {:#x} unchecked\n", self.items().in_mir(item.id()).to_bits())),
+            }
+        }
+        self.write_built_in_facts(&mut text);
+        self.write_drop_facts(&mut text, &made_items);
+        self.write_witness_facts(&mut text);
+        text
+    }
+
+    fn write_built_in_facts(&self, text: &mut String) {
+        if self.batches.built_ins.is_none() {
+            return;
+        }
+        let ids = lower::built_in_ids(self.items());
+        let mut index = 1;
+        while index < ids.len() {
+            text.push_str(&format!("passes {:#x}\n", ids[index].to_bits()));
+            index += 2;
+        }
+    }
+
+    /// For each body that may hold a linear value, a site for each of its MIR calls, if each can be
+    /// keyed to the statement that wrote it.
+    fn call_sites(
+        &self,
+        elaborated: &Elaborated,
+        drop_needs: &HashMap<ItemId, Vec<u32>>,
+    ) -> HashMap<ItemId, Vec<Site>> {
+        let mut found = HashMap::new();
+        let mut tested = Tested::new(self.items());
+        let (mut marks, mut listing) = (tested.marks(), Listing::new());
+        let Ok(admission) = admit(&mut tested, &mut marks, &mut listing, elaborated) else {
+            return found;
+        };
+        for &(id, body) in &admission.bodies {
+            if let AdmittedBody::Function(function) = body
+                && let Some(linear) = elaborated.linear_places(id)
+                && let Some(sites) = sites::sites_of(function, linear, drop_needs)
+            {
+                found.insert(id, sites);
+            }
+        }
+        found
+    }
+
+    /// A type's values can be dropped if it has a `Drop` or `Copy` impl, and only when the
+    /// parameters that impl bounds by `Drop` or `Copy` can be. Any other bound gives `never`, as
+    /// does a type with no such impl, so a site holding one stays a barrier.
+    /// The impls a tail's drop of a bare type parameter is built from, in the crate that has them:
+    /// `in-tail IMPL`, whose `drop` the back end gives the instance's own, and `drop-for-copy IMPL`
+    /// and `drop-for-array IMPL`, the library's witnesses for a scalar and for an array.
+    fn write_witness_facts(&self, text: &mut String) {
+        let items = self.items();
+        let unwind = ItemId::root("core").child("panicking").child("unwind");
+        let in_tail = items
+            .find_child(unwind, "impl-Drop-for-InTail-T")
+            .or_else(|| {
+                items
+                    .find_child(unwind, "InTail")
+                    .and_then(|it| items.find_child(it.id(), "impl-Drop"))
+            })
+            .map(|it| it.id());
+        let by_copy = items.lang(LangItem::DropForCopy);
+        let for_array = Some(ItemId::root("core").child("ops").child("impl-Drop-for-T-N"));
+        for (word, found) in [("in-tail", in_tail), ("drop-for-copy", by_copy), ("drop-for-array", for_array)] {
+            if let Some(id) = found
+                && items.find(id).is_some_and(|item| self.is_own(item))
+            {
+                text.push_str(&format!("{word} {:#x}\n", items.in_mir(id).to_bits()));
+            }
+        }
+    }
+
+    fn all_drop_needs(&self, made: &[Item]) -> HashMap<ItemId, Vec<u32>> {
+        let items = self.items();
+        let droppers = [items.lang(LangItem::Drop), items.lang(LangItem::Copy)];
+        let mut found: HashMap<ItemId, Vec<u32>> = HashMap::new();
+        for item in items.added().iter().chain(made.iter()) {
+            let ItemKind::Impl(it) = item.kind() else {
+                continue;
+            };
+            let table = item.table();
+            let Some(implements) = it.implements() else {
+                continue;
+            };
+            let Head::Bound { trait_id, .. } = table.head_at(implements) else {
+                continue;
+            };
+            if !droppers.contains(&Some(trait_id)) {
+                continue;
+            }
+            let Head::Named(type_id) = table.head_at(it.self_ty()) else {
+                continue;
+            };
+            let Some(needs) = needed_parameters(item, it.self_ty(), &droppers) else {
+                continue;
+            };
+            match found.get(&type_id) {
+                Some(old) if old.len() <= needs.len() => {}
+                _ => {
+                    found.insert(type_id, needs);
+                }
+            }
+        }
+        found
+    }
+
+    fn write_drop_facts(&self, text: &mut String, made: &[Item]) {
+        let items = self.items();
+        let droppers = [items.lang(LangItem::Drop), items.lang(LangItem::Copy)];
+        let mut found: HashMap<ItemId, Option<Vec<u32>>> = HashMap::new();
+        let own_items = items.added().iter().filter(|item| self.is_own(item)).chain(made.iter());
+        for item in own_items {
+            let ItemKind::Impl(it) = item.kind() else {
+                continue;
+            };
+            let table = item.table();
+            let Some(implements) = it.implements() else {
+                continue;
+            };
+            let trait_id = match table.head_at(implements) {
+                Head::Bound { trait_id, .. } => trait_id,
+                _ => continue,
+            };
+            if !droppers.contains(&Some(trait_id)) {
+                continue;
+            }
+            let Head::Named(type_id) = table.head_at(it.self_ty()) else {
+                continue;
+            };
+            if Some(trait_id) == droppers[0]
+                && let Some(recipe) = dropper_arguments(item, it.self_ty(), trait_id)
+            {
+                let (type_mir, impl_mir) = (items.in_mir(type_id).to_bits(), items.in_mir(item.id()).to_bits());
+                text.push_str(&format!("dropper {type_mir:#x} {impl_mir:#x}{recipe}\n"));
+            }
+            let needs = needed_parameters(item, it.self_ty(), &droppers);
+            let entry = found.entry(type_id).or_insert(None);
+            *entry = match (entry.take(), needs) {
+                (None, needs) => needs,
+                (Some(old), None) => Some(old),
+                (Some(old), Some(new)) => Some(if old.len() <= new.len() { old } else { new }),
+            };
+        }
+        let mut seen_types = HashSet::new();
+        for item in items.added().iter().filter(|item| self.is_own(item)).chain(made.iter()) {
+            if !matches!(item.kind(), ItemKind::Type(_)) || !seen_types.insert(item.id()) {
+                continue;
+            }
+            let mir_id = items.in_mir(item.id()).to_bits();
+            match found.get(&item.id()) {
+                Some(Some(needs)) if needs.is_empty() => text.push_str(&format!("drop {mir_id:#x} always\n")),
+                Some(Some(needs)) => text.push_str(&format!("drop {mir_id:#x} params {}\n", joined(needs))),
+                _ => text.push_str(&format!("drop {mir_id:#x} never\n")),
+            }
+        }
+    }
+
+    /// A function is a barrier if it may hold an `unsafe` callee's invariant open, reads through a raw
+    /// pointer, reaches into a type with an invariant, or is a coroutine, and at each call where a
+    /// linear value may be full.
+    pub(crate) fn own_functions(&self) -> Vec<&Item> {
+        self.items()
+            .added()
+            .iter()
+            .filter(|item| {
+                matches!(item.kind(), ItemKind::Function(_)) && self.is_own(item) && !is_read_from_body(self.items(), item)
+            })
+            .collect()
+    }
+
+    /// The bodies of this crate, closures included, that call an `unsafe` function or read through a
+    /// raw pointer.
+    fn own_bodies_with_unsafe(&self) -> HashSet<ItemId> {
+        let mut found = HashSet::new();
+        for item in self.own_functions() {
+            if let Ok(Some((elaborated, _))) = self.try_typed_bodies(item.id()) {
+                for (id, typed) in elaborated.bodies() {
+                    let function = typed.function();
+                    if self.calls_unsafe(elaborated.items(), function) || dereferences_raw(function) {
+                        found.insert(*id);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The types in this crate whose written `Drop::drop` uses `unsafe` or raw pointer derefs.
+    fn own_types_with_unsafe_drop(&self, unsafe_bodies: &HashSet<ItemId>) -> HashSet<ItemId> {
+        let mut found = HashSet::new();
+        let items = self.items();
+        let Some(drop_trait) = items.lang(LangItem::Drop) else {
+            return found;
+        };
+        for item in items.added() {
+            if !self.is_own(item) {
+                continue;
+            }
+            let ItemKind::Impl(it) = item.kind() else {
+                continue;
+            };
+            let table = item.table();
+            let Some(implements) = it.implements() else {
+                continue;
+            };
+            if !matches!(table.head_at(implements), Head::Bound { trait_id, .. } if trait_id == drop_trait) {
+                continue;
+            }
+            let Head::Named(type_id) = table.head_at(it.self_ty()) else {
+                continue;
+            };
+            let drop_method = items.find_child(item.id(), "drop").map(|child| child.id());
+            if drop_method.is_some_and(|id| unsafe_bodies.contains(&id)) {
+                found.insert(type_id);
+            }
+        }
+        found
+    }
+
+    /// Any reason but a linear value, which the call sites decide.
+    fn barrier_reason(
+        &self,
+        made: &[Item],
+        id: ItemId,
+        typed: &TypedBody,
+        unsafe_bodies: &HashSet<ItemId>,
+        unsafe_drops: &HashSet<ItemId>,
+        quiet: &HashSet<ItemId>,
+    ) -> Option<&'static str> {
+        let function = typed.function();
+        if typed.coroutine().is_some() {
+            Some("coroutine")
+        } else if self.unwinds_goal_holds(made, id, function, quiet) {
+            None
+        } else if self.calls_unsafe(made, function) {
+            Some("unsafe-call")
+        } else if self.reaches_past_safety(made, function, unsafe_drops) {
+            Some("past-safety")
+        } else if self.holds_guarded_pointer(made, function) && calls_any(function, unsafe_bodies) {
+            Some("guarded-pointer")
+        } else {
+            None
+        }
+    }
+
+    fn calls_unsafe(&self, made: &[Item], function: &Function) -> bool {
+        let Some(ranged) = body::Ranged::new(function) else {
+            return true;
+        };
+        for &callee in ranged.callees() {
+            let is_unsafe = match callee {
+                Callee::Function(id, _) => self.has_unsafe_head(made, id),
+                Callee::Method { trait_id, index, .. } | Callee::DynMethod { trait_id, index, .. } => {
+                    self.has_unsafe_method(made, trait_id, index)
+                }
+                Callee::Indirect(variable) => {
+                    let ty = ranged.places().ty(ranged.places().of(variable));
+                    is_unsafe_head(function.table().head_at(ty))
+                }
+            };
+            if is_unsafe {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a place is read through a raw pointer, or is a field of a type with an invariant.
+    fn reaches_past_safety(&self, made: &[Item], function: &Function, unsafe_drops: &HashSet<ItemId>) -> bool {
+        let Some(ranged) = body::Ranged::new(function) else {
+            return true;
+        };
+        let places = ranged.places();
+        for index in 0..places.len() {
+            let Some((parent, step)) = places.split(Place::from_index(index)) else {
+                continue;
+            };
+            let head = function.table().head_at(places.ty(parent));
+            let is_raw = matches!(head, Head::Pointer { .. });
+            let is_into_invariant = matches!(step, Step::Field(_) | Step::Payload { .. })
+                && matches!(head, Head::Named(id) if self.keeps_invariant_with(made, id, unsafe_drops));
+            if (is_raw && matches!(step, Step::Deref)) || is_into_invariant {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An `unsafe` helper given one could break the invariant and return (`proofs/src/Helpers.antt`
+    /// in Danger), until `compiler/proving` makes the invariant a goal at such a helper's return.
+    fn holds_guarded_pointer(&self, made: &[Item], function: &Function) -> bool {
+        let Some(ranged) = body::Ranged::new(function) else {
+            return true;
+        };
+        let places = ranged.places();
+        (0..places.len()).any(|index| self.may_write_guarded_through(made, function, places.ty(Place::from_index(index))))
+    }
+
+    /// Whether it is a `&mut` or a raw pointer to a named type with a model or an invariant.
+    fn may_write_guarded_through(&self, made: &[Item], function: &Function, ty: types::Ty) -> bool {
+        let table = function.table();
+        let is_writable_pointer = match table.head_at(ty) {
+            Head::Reference(access) => access != Access::Shared,
+            Head::Pointer { .. } => true,
+            _ => false,
+        };
+        is_writable_pointer
+            && table.children_at(ty).first().is_some_and(|&pointee| {
+                matches!(table.head_at(pointee), Head::Named(id) if self.has_ghost_invariant(made, id))
+            })
+    }
+
+    /// A type with `impl Owns` has none, and its contract gives its value back owned at its type.
+    /// A model without an invariant counts too, since the type's item doesn't say which it has.
+    fn has_ghost_invariant(&self, made: &[Item], id: ItemId) -> bool {
+        match self.find_made_or_own(made, id).map(|item| item.kind()) {
+            Some(ItemKind::Type(definition)) => {
+                definition.proof_view() == ProofView::Modeled && self.modeled_has_ghost_fields(id)
+            }
+            _ => true,
+        }
+    }
+
+    fn modeled_has_ghost_fields(&self, id: ItemId) -> bool {
+        match self.written(id) {
+            Some((_, written)) => written_has_ghost_fields(written),
+            None => true,
+        }
+    }
+
+    /// An item of the crate, or one its elaboration made, such as a closure's type.
+    pub(crate) fn find_made_or_own<'a>(&'a self, made: &'a [Item], id: ItemId) -> Option<&'a Item> {
+        self.items().find(id).or_else(|| made.iter().find(|item| item.id() == id))
+    }
+
+    pub(crate) fn has_unsafe_head(&self, made: &[Item], id: ItemId) -> bool {
+        match self.find_made_or_own(made, id) {
+            Some(item) => item_is_unsafe(item),
+            None => true,
+        }
+    }
+
+    pub(crate) fn has_unsafe_method(&self, made: &[Item], trait_id: ItemId, index: u32) -> bool {
+        let Some(item) = self.find_made_or_own(made, trait_id) else {
+            return true;
+        };
+        let ItemKind::Trait(it) = item.kind() else {
+            return true;
+        };
+        match it.methods().get(index as usize) {
+            Some(&method) => self.has_unsafe_head(made, method),
+            None => true,
+        }
+    }
+
+    pub(crate) fn keeps_invariant(&self, made: &[Item], id: ItemId) -> bool {
+        match self.find_made_or_own(made, id).map(|item| item.kind()) {
+            Some(ItemKind::Type(definition)) => {
+                definition.proof_view() != ProofView::Plain || definition.has_written_drop()
+            }
+            _ => true,
+        }
+    }
+
+    fn keeps_invariant_with(&self, made: &[Item], id: ItemId, unsafe_drops: &HashSet<ItemId>) -> bool {
+        let Some(item) = self.find_made_or_own(made, id) else {
+            return true;
+        };
+        match item.kind() {
+            ItemKind::Type(definition) => {
+                let by_view = match definition.proof_view() {
+                    ProofView::Plain => false,
+                    ProofView::Modeled => self.modeled_has_ghost_fields(id),
+                    ProofView::Custom => true,
+                };
+                by_view || (definition.has_written_drop() && (!self.is_own(item) || unsafe_drops.contains(&id)))
+            }
+            _ => true,
+        }
+    }
+}
+
+fn written_has_ghost_fields(item: syntax::Item<'_>) -> bool {
+    match item.kind() {
+        Written::Struct(it) => has_a_ghost_field(it.fields()),
+        Written::Enum(it) => {
+            let variants = it.variants();
+            for index in 0..variants.len() {
+                if has_a_ghost_field(variants.element(index).fields()) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn has_a_ghost_field(fields: Fields<'_>) -> bool {
+    if let Fields::Tuple(list) | Fields::Named(list) = fields {
+        for index in 0..list.len() {
+            if let FieldKind::Ghost { .. } = list.element(index).kind() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn item_is_unsafe(item: &Item) -> bool {
+    match item.kind() {
+        ItemKind::Function(signature) => is_unsafe_head(item.table().head_at(signature.ty())),
+        _ => false,
+    }
+}
+
+fn is_unsafe_head(head: Head) -> bool {
+    matches!(head, Head::Function { is_unsafe: true, .. })
+}
+
+fn calls_any(function: &Function, bodies: &HashSet<ItemId>) -> bool {
+    body::Ranged::new(function).is_none_or(|ranged| {
+        ranged.callees().iter().any(|callee| matches!(callee, Callee::Function(id, _) if bodies.contains(id)))
+    })
+}
+
+fn dereferences_raw(function: &Function) -> bool {
+    let Some(ranged) = body::Ranged::new(function) else {
+        return true;
+    };
+    let places = ranged.places();
+    (0..places.len()).any(|index| {
+        places.split(Place::from_index(index)).is_some_and(|(parent, step)| {
+            matches!(step, Step::Deref) && matches!(function.table().head_at(places.ty(parent)), Head::Pointer { .. })
+        })
+    })
+}
+
+fn write_sites(text: &mut String, mir_id: u64, sites: &[Site]) {
+    text.push_str(&format!("passes {mir_id:#x}\ncalls {mir_id:#x} {}\n", sites.len()));
+    for (index, site) in sites.iter().enumerate() {
+        match site {
+            Site::Passes => {}
+            Site::Barrier => text.push_str(&format!("site {mir_id:#x} {index}\n")),
+            Site::Params(parameters) => {
+                text.push_str(&format!("site {mir_id:#x} {index} params {}\n", joined(parameters)))
+            }
+        }
+    }
+}
+
+fn joined(numbers: &[u32]) -> String {
+    numbers.iter().map(|number| number.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// How a `Drop` impl's arguments come from its self type's: ` tI` for the type's argument I and
+/// ` wI` for the `Drop` witness of that argument, one per parameter of the impl, or `None` if one is
+/// neither.
+fn dropper_arguments(item: &Item, self_ty: types::Ty, drop: ItemId) -> Option<String> {
+    let table = item.table();
+    let arguments = table.children_at(self_ty);
+    let mut recipe = String::new();
+    for (index, parameter) in item.generics().parameters().iter().enumerate() {
+        match parameter {
+            Parameter::Type(_) | Parameter::Const(_) => {
+                let position = arguments
+                    .iter()
+                    .position(|&argument| table.head_at(argument) == Head::Parameter(index as u32))?;
+                recipe.push_str(&format!(" t{position}"));
+            }
+            Parameter::Witness(bound) => {
+                let Head::Bound { trait_id, .. } = table.head_at(*bound) else {
+                    return None;
+                };
+                if trait_id != drop {
+                    return None;
+                }
+                let bounded = *table.children_at(*bound).first()?;
+                let position = arguments.iter().position(|&argument| argument == bounded)?;
+                recipe.push_str(&format!(" w{position}"));
+            }
+        }
+    }
+    Some(recipe)
+}
+
+/// The positions among the self type's arguments of the parameters that the impl's bounds ask to
+/// be droppable, or `None` if it has another bound or a self type that isn't over its parameters.
+fn needed_parameters(item: &Item, self_ty: types::Ty, droppers: &[Option<ItemId>]) -> Option<Vec<u32>> {
+    let table = item.table();
+    let arguments = table.children_at(self_ty);
+    let mut needs = Vec::new();
+    for parameter in item.generics().parameters() {
+        let Parameter::Witness(bound) = parameter else {
+            continue;
+        };
+        let Head::Bound { trait_id, .. } = table.head_at(*bound) else {
+            return None;
+        };
+        if !droppers.contains(&Some(trait_id)) {
+            return None;
+        }
+        let bounded = *table.children_at(*bound).first()?;
+        let position = arguments.iter().position(|&argument| argument == bounded)?;
+        needs.push(position as u32);
+    }
+    needs.sort();
+    needs.dedup();
+    Some(needs)
+}

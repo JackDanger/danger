@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The value of a static, or of a constant in a pattern.
+
+from Rattle.body.specs.Erasure use erase, erase_arguments, erase_table
+from Rattle.body.specs.Syntax use Callee
+from Rattle.body.specs.Types use Table
+from RattleLanguage.Operators use binary_value, cast_value, constant_value, unary_value
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Constant, Constants, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, to_bits
+from RattleReference.Encoding.Lang use lang_items
+from RattleReference.Encoding.Tables use callee, empty_table, entry
+from RattleReference.Names.Items use Id, Item, Items, a_constant, is_trait, item, no_item
+from RattleReference.Names.Queries use has_written_body
+from RattleReference.Prelude use
+    Action, Bool, List, Option, Result, [], accepted, expect, false, find, get, in_declared_order,
+    invalid, is_empty, is_some, length, lift, map, nested, no_fuel, none, not, pure, require, some,
+    starting_from, suc, true, try_map, undecided, unwrap, when, zero, zip, ℕ, if◌then◌else◌, ◌&&◌,
+    ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use ParamEnv, normalize_fully, param_env
+from RattleReference.Types use
+    Ty, array_ty, bool, fuel, has_parameter, head, leaf, of_number, of_pointer, reference_ty, same,
+    substitute, unit
+from RattleReference.Typing.Bodies use type_body
+from RattleReference.Typing.Literals use literal_bits
+from RattleReference.Typing.Tree use
+    Expr, Operation, Pattern, adjusted, apply, autoref, binary, binding, block, by_value, bytes,
+    call, cast, cons, construct, deref, from_many, literal, local, nil, present, promoted, reborrow,
+    repeat, static, to_const, to_pointer, to_raw, to_slice, type_of, unary, unchanged, written
+from RattleTypeCheck.Scalars use on_target
+
+abbrev pub is_constant : Item → Bool
+is_constant it = elim it.kind [ a_constant _ _ ↦ true | _ ↦ false ]
+
+abbrev to_constants : List Constant → Constants
+to_constants [] = no_constants
+to_constants (first ∷ rest) = next_constant first (to_constants rest)
+
+abbrev as_value : Constant → Action Table Value
+as_value (scalar_constant ty bits) =
+    expect "not a number" (constant_value (on_target x86_64 ty) bits)
+as_value _ = invalid "a constant computes with an address"
+
+abbrev from_value : Mir.Ty → Option Value → Action Table Constant
+from_value ty (some (Value.bool it)) = pure (scalar_constant ty (if it then 1 else 0))
+from_value ty (some (Value.int width it)) = pure (scalar_constant ty (to_bits width it))
+from_value ty (some (Value.float _ bits)) = pure (scalar_constant ty bits)
+from_value ty (some (Value.maybe_nan _ (some bits))) = pure (scalar_constant ty bits)
+from_value _ (some _) = undecided "a constant is a NaN"
+from_value _ none = invalid "a constant is undefined"
+
+abbrev fold_operation : Ty → Mir.Ty → Operation → List Constant → Action Table Constant
+fold_operation _ ty (unary op) [ a ] = do from_value ty (unary_value op (← as_value a))
+fold_operation _ ty (binary op) [ a, b ] = do
+  from_value ty (binary_value op (← as_value a) (← as_value b))
+fold_operation τ ty cast [ a ] = elim (head τ) [
+  | of_pointer _ ↦
+      pure (elim a [ scalar_constant _ bits ↦ scalar_constant ty bits | address ↦ address ])
+  | _ ↦ do from_value ty (cast_value (on_target x86_64 ty) (← as_value a))
+]
+fold_operation τ ty (construct which order _) fields =
+    let nothing = scalar_constant ty 0 in
+    let ordered = to_constants (in_declared_order nothing (length fields) order fields) in
+    pure (if same τ unit then nothing else aggregate_constant ty which ordered)
+fold_operation τ ty repeat (a ∷ _) = elim τ [
+  | array_ty _ (leaf (of_number zero)) ↦ pure (aggregate_constant ty 0 no_constants)
+  | array_ty _ (leaf (of_number count)) ↦ pure (repeat_constant ty count a)
+  | _ ↦ invalid "a constant depends on a parameter"
+]
+fold_operation _ _ (adjusted to_const) [ a ] = pure a
+fold_operation _ _ (adjusted reborrow) [ a ] = pure a
+fold_operation _ _ (adjusted unchanged) [ a ] = pure a
+fold_operation _ _ _ _ = undecided "this operation in a static or a pattern's constant"
+
+abbrev takes_address : Operation → Bool
+takes_address (written (autoref _)) = true
+takes_address (adjusted (autoref _)) = true
+takes_address (written to_raw) = true
+takes_address (adjusted to_raw) = true
+takes_address _ = false
+
+abbrev is_just_variable : ℕ → Pattern → Bool
+is_just_variable x (binding _ own by_value _) = own == x
+is_just_variable _ _ = false
+
+mod _ (env : ParamEnv) (owner : Id) where
+  -- `from` is the item that the expression is in. If that is a `const fn`, `locals` are its parameters.
+  abbrev fold_constant :
+      (fuel : ℕ) (from : Id) (arguments : List Ty) (locals : List (Pattern × Constant))
+      → Expr
+      → Action Table Constant
+  fold_constant zero _ _ _ _ = no_fuel
+  fold_constant (suc fuel) from arguments locals e = do
+    let core = lang_items env.items
+    τ ← lift (normalize_fully env (substitute arguments (type_of e)))
+    require (not (has_parameter τ)) "a constant depends on a parameter"
+    term ← entry env owner τ
+    let ty = erase core (← get) term
+    let address : List Expr → Action Table Constant = elim [
+      | apply _ (static id) _ ∷ _ ↦ pure (static_constant id 0)
+      | apply _ (promoted n) (cons value _) ∷ _ ↦
+          fold_constant fuel from [] [] value >> pure (static_constant (nested from n) 0)
+      | apply _ (adjusted deref) (cons pointer _) ∷ _ ↦
+          fold_constant fuel from arguments locals pointer
+      | _ ↦ undecided "this address in a static"
+    ]
+    elim e [
+      | literal _ (bytes all) ↦
+          pure (aggregate_constant ty 0 (to_constants (map (scalar_constant (Mir.int Mir.u8)) all)))
+      | apply _ (adjusted to_slice) (cons array _) ↦ elim (type_of array) [
+        | reference_ty _ (array_ty _ (leaf (of_number count))) ↦ do
+          start ← fold_constant fuel from arguments locals array
+          pure (aggregate_constant ty 0 (to_constants [ start, scalar_constant Mir.usize count ]))
+        | _ ↦ invalid "a constant depends on a parameter"
+      ]
+      | apply _ (adjusted reborrow) (cons (apply _ (adjusted deref) (cons pointer _)) _) ↦
+          fold_constant fuel from arguments locals pointer
+      | literal _ it ↦ do pure (scalar_constant ty (← unwrap "not a number" (literal_bits τ it)))
+      | block _ nil (present last) ↦ fold_constant fuel from arguments locals last
+      | local _ x ↦ elim (find (λ it. is_just_variable x it.0) locals) [
+        | some it ↦ pure it.1
+        | none ↦ undecided "a variable in a static or a pattern's constant"
+      ]
+      | apply _ (call id own) operands ↦ do
+        let called = item env.items id
+        when (not (is_constant called || (called.is_const && has_written_body called)))
+            (undecided "a call in a static or a pattern's constant")
+        when (is_trait (item env.items called.parent))
+            (undecided "a trait's constant in a static or a pattern")
+        values ← try_map (from_many operands) (fold_constant fuel from arguments locals)
+        source ← lift (do type_body (← param_env env.items called.generics) id)
+        fold_constant fuel id (map (substitute arguments) own) (zip source.parameters values)
+            source.body
+      | apply _ (to_pointer id own) _ ↦
+          callee env owner id (map (substitute arguments) own) >>= elim [
+            | Callee.function _ passed ↦ do
+              pure (function_constant id (erase_arguments core (← get) passed))
+            | _ ↦ undecided "a trait's method in a static"
+          ]
+      | apply _ op operands ↦
+          if takes_address op
+          then address (from_many operands)
+          else try_map (from_many operands) (fold_constant fuel from arguments locals)
+            >>= fold_operation τ ty op
+      | _ ↦ undecided "control flow in a static or a pattern's constant"
+    ]
+
+  abbrev pub constant_of : Expr → Action Table Constant
+  constant_of = fold_constant fuel owner [] []
+
+  -- A declared static can be written, and a promoted value can't. The compiler also makes a static
+  -- of plain data read-only, and this doesn't: there, a write by a raw pointer faults.
+  abbrev pub static_of : Id → (initial : Expr) → Result Mir.Static
+  static_of id value = do
+    let core = lang_items env.items
+    (type, layout) ← starting_from (empty_table env.items 0) (entry env 0 (type_of value))
+    (initial, table) ← starting_from layout (constant_of value)
+    pure (record {
+      id = id;
+      terms = (erase_table core table).terms;
+      type = erase core table type;
+      initial = initial;
+      writable = id == owner;
+    })
+
+  abbrev pub promoted_static : ℕ × Expr → Option Mir.Static
+  promoted_static (number, value) = elim (static_of (nested owner number) value tt) [
+    | accepted it ↦ some it.0
+    | _ ↦ none
+  ]
+
+  -- A promoted value that can't be a static is computed when a thread first reaches it. One thread
+  -- local holds it, and another says whether that has happened.
+  abbrev pub promoted_locals : ℕ × Expr → Result (List (Id × Mir.ThreadLocal))
+  promoted_locals (number, value) =
+      let id = nested owner number in
+      let core = lang_items env.items in
+      try_map
+        (if is_some (promoted_static (number, value))
+            || not (is_empty (item env.items owner).generics.parameters)
+          then []
+          else [ (id, type_of value), (nested id 0, bool) ])
+        λ (it : Id × Ty). do
+          (type, table) ← starting_from (empty_table env.items 0) (entry env 0 it.1)
+          pure (it.0,
+              record { terms = (erase_table core table).terms; type = erase core table type })
+
+-- Of a number or a `bool`.
+abbrev pub bits_of : Items → Expr → Result ℕ
+bits_of items e = do
+  env ← param_env items no_item.generics
+  elim (← starting_from (empty_table items 0) (constant_of env 0 e)).0 [
+    | scalar_constant _ bits ↦ pure bits
+    | _ ↦ invalid "not a number"
+  ]

@@ -1,0 +1,295 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation on live memory does the same with the old blocks back in place.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, is_inside, overlap, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, cast_pointer,
+    deallocate, exposes, find_block, has_address, holds_static, is_clear_of, is_pages, is_stack,
+    is_thread_local, load_bytes, mark_exposed, new_block, pages, perform_memory, pointer_into,
+    stack, store_bytes, thread_local, unmap, write_block
+from RattleMemory.Proofs.Memory use is_clear
+from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattlePruning.Proofs.Live use
+    Clear, ClearMemoryOp, IfSome, LiveMemory, Scene, Visible, hidden, restored
+from RattlePruning.Proofs.Machine.Hidden use
+    finds_same, holds_another, is_no_copy, is_unexposed, named_is_visible, restores_more,
+    restores_set, same_block, same_length
+from RattlePruning.Proofs.Machine.Memory use Accessed, access_is_live, misses, next_is_visible
+from RattlePruning.Proofs.Machine.Results use
+    Follows, anyway, follows_after, follows_any, follows_assumed, follows_either, follows_with
+from RattlePruning.Proofs.Options use if_found
+from native.Bool use all_below, all_below_of_forall, eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub clear_if : (new : Range) (old : Block)
+    → ((address : ℕ) → in_range new address ≡ true → has_address old address ≡ false)
+    → is_clear_of new old ≡ true
+clear_if new old free = by_overlap (old.live && overlap old.addresses new)
+  where
+    by_overlap : (test : Bool)
+        → elim test as (λ _. Bool) [
+          | true ↦ all_below new.size λ i. not (has_address old (new.start + i))
+          | false ↦ true
+        ]
+          ≡ true
+    by_overlap false = refl
+    by_overlap true =
+        all_below_of_forall new.size _
+          λ i below. ap not (free (new.start + i) (grind_qf only below))
+
+pub passes_at : (test : Block → Bool) (memory : Memory) (id : ℕ) (block : Block)
+    → all test memory ≡ true
+    → get_elem? memory id ≡ some block
+    → test block ≡ true
+passes_at _ [] _ block _ never = absurd (none-ne-some block never)
+passes_at test (first ∷ _) zero block passes found =
+    subst (λ it. test it ≡ true) (some-injective first block found) (grind_qf only passes)
+passes_at test (_ ∷ rest) (suc id) block passes found =
+    passes_at test rest id block (grind_qf only passes) found
+
+mod _ (scene : Scene) where
+  all_pass : (test : Block → Bool)
+      → ((id : BlockId) → hidden scene id ≡ true → test (scene.attic.was id) ≡ true)
+      → (first : BlockId) (memory : Memory) → all test memory ≡ true
+      → all test (restored scene first memory) ≡ true
+  all_pass _ _ _ [] _ = refl
+  all_pass test was first (block ∷ rest) passes =
+      let later = all_pass test was (first + 1) rest (grind_qf only passes) in
+      let own : (is : Bool)
+          → hidden scene first ≡ is
+          → test (cond is (scene.attic.was first) block) ≡ true =
+        elim [ true ↦ was first | false ↦ λ _. grind_qf only passes ] in
+      λ i. own _ refl i && later i
+
+  abbrev pub restore : Memory → Memory
+  restore = restored scene 0
+
+  abbrev pub beside : {A : Type 0} → A × Memory → A × Memory
+  beside it = (it.0, restore it.1)
+
+  from_zero : {id : BlockId} → Visible scene id → Visible scene (0 + id)
+  from_zero {id} visible = let same : 0 + id ≡ id = omega in rw same visible
+
+  pub same_at : (memory : Memory) (id : BlockId)
+      → Visible scene id
+      → get_elem? (restore memory) id ≡ get_elem? memory id
+  same_at memory id visible = same_block scene 0 memory id (from_zero visible)
+
+  sets_too : (memory : Memory) (id : BlockId) (block : Block)
+      → Visible scene id
+      → done (set (restore memory) id block) ≡ done (restore (set memory id block))
+  sets_too memory id block visible =
+      ap done (restores_set scene 0 memory id block (from_zero visible))
+
+  changes : (new old : Result Memory)
+      → Follows restore new old
+      → Follows beside (new >>= λ it. done (tt {0}, it)) (old >>= λ it. done (tt {0}, it))
+  changes new old it =
+      follows_after beside restore (λ _. Unit) new old _ _ it (anyway new) λ _ _. refl
+
+  abbrev checked : Pointer → (size : ℕ) → BlockId → Block → Result (BlockId × Block)
+  checked pointer size id block = do
+    require (block.live && is_inside (range pointer.address size) block.addresses)
+    require (not (any (overlap (range pointer.address size)) block.holes))
+    done (id, block)
+
+  abbrev copy_in :
+      Target → Block → (align : ℕ) → Memory → Option (BlockId × Block) → Result (Pointer × Memory)
+  copy_in target new align own found = elim found as (λ _. Result (Pointer × Memory)) [
+    | some it ↦ done (pointer_into it.0 it.1.addresses.start, own)
+    | none ↦ allocate target new align own
+  ]
+
+  mod _ (memory : Memory) (live : LiveMemory scene memory) where
+    same_access : (pointer : Pointer) (size : ℕ)
+        → Clear scene pointer
+        → access (restore memory) pointer size ≡ access memory pointer size
+    same_access pointer size at = by_id (block_id pointer) refl
+      where
+        by_id : (found : Option BlockId)
+            → block_id pointer ≡ found
+            → (required found >>= λ id.
+                required (get_elem? (restore memory) id) >>= checked pointer size id)
+              ≡ (required found >>= λ id.
+                  required (get_elem? memory id) >>= checked pointer size id)
+        by_id none _ = refl
+        by_id (some id) named =
+            ap (λ it. required it >>= checked pointer size id)
+              (same_at memory id (named_is_visible scene pointer id at named))
+
+    pub same_load : (pointer : Pointer) (size align : ℕ)
+        → Clear scene pointer
+        → load_bytes (restore memory) pointer size align ≡ load_bytes memory pointer size align
+    same_load pointer size align at = rw (same_access pointer size at)
+
+    pub store_follows : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+        → Clear scene pointer
+        → Follows restore
+            (store_bytes memory pointer size align bytes)
+            (store_bytes (restore memory) pointer size align bytes)
+    store_follows pointer size align bytes at =
+        follows_any restore (require (eqb (pointer.address % align) 0)) _ _ λ _.
+          follows_either restore (eqb size 0) (done memory) _ (done (restore memory)) _ refl (
+            follows_with restore (Accessed scene memory live) (access memory pointer size) _
+              (write_block memory pointer size bytes)
+              (write_block (restore memory) pointer size bytes) (same_access pointer size at)
+              (access_is_live scene memory live pointer size at)
+              λ found it.
+                follows_any restore (require found.1.writable) _ _
+                  λ _. sets_too memory found.0 _ it.1)
+
+    free_follows : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+        → Clear scene pointer
+        → Follows restore
+            (deallocate memory pointer size may_free)
+            (deallocate (restore memory) pointer size may_free)
+    free_follows pointer size may_free at =
+        follows_with restore (Accessed scene memory live) (access memory pointer size) _ _ _
+          (same_access pointer size at) (access_is_live scene memory live pointer size at)
+          λ found it.
+            follows_any restore (require (eqb size found.1.addresses.size && may_free found.1.kind))
+              _ _ λ _. sets_too memory found.0 _ it.1
+
+    unmap_follows : (pointer : Pointer) (page_size size : ℕ)
+        → Clear scene pointer
+        → Follows restore
+            (unmap memory pointer page_size size)
+            (unmap (restore memory) pointer page_size size)
+    unmap_follows pointer page_size size at =
+        follows_with restore (Accessed scene memory live) (access memory pointer size) _ _ _
+          (same_access pointer size at) (access_is_live scene memory live pointer size at)
+          λ found it.
+            follows_any restore
+              (require (
+                is_pages found.1.kind
+                && eqb (pointer.address % page_size) 0
+                && (eqb (size % page_size) 0
+                    || eqb (pointer.address + size) (end_of found.1.addresses))))
+              _ _ λ _. sets_too memory found.0 _ it.1
+
+    still_clear : (new : Range)
+        → all (is_clear_of new) memory ≡ true
+        → all (is_clear_of new) (restore memory) ≡ true
+    still_clear new clear = all_pass (is_clear_of new) was_clear 0 memory clear
+      where
+        was_clear :
+            (id : BlockId) → hidden scene id ≡ true → is_clear_of new (scene.attic.was id) ≡ true
+        was_clear id is = clear_if new (scene.attic.was id) λ address within.
+            let by_test : (test : Bool)
+                → has_address (scene.attic.was id) address ≡ test
+                → test ≡ false =
+              elim [
+                | false ↦ λ _. refl
+                | true ↦ λ has.
+                    let (hole, is_hole, taken) = (live.stored id is).taken address has in
+                    sym taken
+                    ∙ is_clear new (scene.attic.now hole) address
+                        (passes_at (is_clear_of new) memory hole (scene.attic.now hole) clear
+                          (live.stored hole is_hole).found)
+                        within
+              ] in
+            by_test _ refl
+
+    allocate_follows : (target : Target) (new : Block) (align : ℕ)
+        → Follows beside
+            (allocate target new align memory)
+            (allocate target new align (restore memory))
+    allocate_follows target new align =
+        follows_any beside
+          (assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)) _ _
+          λ _.
+            follows_any beside (assume (ltb (end_of new.addresses) (address_space target))) _ _ λ _.
+              follows_assumed beside (all (is_clear_of new.addresses) memory) _ _ _
+                (still_clear new.addresses)
+                λ i. done (pointer_into (same_length scene 0 memory i) new.addresses.start,
+                  restores_more scene 0 memory new (from_zero (next_is_visible scene memory live))
+                    i)
+
+    exposes_too : (found : Option BlockId)
+        → IfSome (Visible scene) found
+        → mark_exposed found (restore memory) ≡ restore (mark_exposed found memory)
+    exposes_too none _ = refl
+    exposes_too (some id) visible = rw (same_at memory id visible) (by_block (get_elem? memory id))
+      where
+        by_block : (found : Option Block)
+            → elim found as (λ _. Memory) [
+              | some block ↦ set (restore memory) id (record block { exposed = true })
+              | none ↦ restore memory
+            ]
+              ≡ restore (elim found as (λ _. Memory) [
+                | some block ↦ set memory id (record block { exposed = true })
+                | none ↦ memory
+              ])
+        by_block (some _) = restores_set scene 0 memory id _ (from_zero visible)
+        by_block none = refl
+
+    pub own_copy_follows :
+        (target : Target) (me : ThreadId) (id : StaticId) (size align address : ℕ)
+        → Follows beside
+            (own_copy target me id size align address memory)
+            (own_copy target me id size align address (restore memory))
+    own_copy_follows target me id size align address =
+        rw
+          (finds_same scene _ 0 memory
+            (misses scene memory live (is_copy_of id me) (is_no_copy scene id me)))
+          (by_search (new_block (thread_local id me) (range address size) λ _. byte 0 no_provenance)
+            (find_block (is_copy_of id me) 0 memory))
+      where
+        by_search : (new : Block) (found : Option (BlockId × Block))
+            → Follows beside
+                (copy_in target new align memory found)
+                (copy_in target new align (restore memory) found)
+        by_search _ (some _) = refl
+        by_search new none = allocate_follows target new align
+
+    pub memory_op_follows : (target : Target) (o : MemoryOp) (choice : MemoryChoice o)
+        → ClearMemoryOp scene o
+        → Follows beside
+            (perform_memory target o choice memory)
+            (perform_memory target o choice (restore memory))
+    memory_op_follows _ (load pointer size align) _ at =
+        rw (same_load pointer size align at)
+          (follows_any beside (load_bytes memory pointer size align) _ _ λ _. refl)
+    memory_op_follows _ (store pointer size align bytes) _ holds =
+        changes _ _ (store_follows pointer size align bytes holds.0)
+    memory_op_follows target (allocate_stack size align) address _ =
+        allocate_follows target (new_block stack (range address size) λ _. uninit) align
+    memory_op_follows _ (free_stack pointer size) _ at =
+        changes _ _ (free_follows pointer size is_stack at)
+    memory_op_follows _ (free_thread_local pointer size) _ at =
+        changes _ _ (free_follows pointer size is_thread_local at)
+    memory_op_follows _ (map_pages _) none _ = refl
+    memory_op_follows target (map_pages size) (some address) _ =
+        let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+        follows_after beside beside (λ _. Unit) (allocate target new target.page_size memory) _ _ _
+          (allocate_follows target new target.page_size) (anyway _) λ _ _. refl
+    memory_op_follows target (unmap_pages pointer size) _ at =
+        changes _ _ (unmap_follows pointer target.page_size size at)
+    memory_op_follows _ (expose pointer) _ at =
+        ap (λ it. done (tt, it))
+          (exposes_too (block_id pointer)
+            (if_found (Visible scene) _ λ id. named_is_visible scene pointer id at))
+    memory_op_follows _ (find_exposed address) _ _ =
+        ap (λ it. done (cast_pointer address it, restore memory))
+          (finds_same scene _ 0 memory
+            (misses scene memory live (exposes address) (is_unexposed scene address)))
+    memory_op_follows _ (find_static id) _ shown =
+        rw
+          (finds_same scene _ 0 memory
+            (misses scene memory live (holds_static id) (holds_another scene id shown)))
+          (follows_any beside (required (find_block (holds_static id) 0 memory)) _ _ λ _. refl)

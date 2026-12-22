@@ -1,0 +1,521 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What the front end makes of a batch.
+
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::batch::{self, Member};
+use crate::error::Failure;
+use crate::macros::ExpandedBody;
+use crate::passes::locations::Printed;
+use crate::passes::markers::{Holder, Promise};
+use crate::passes::{Claim, ILL_FORMED, IllFormed, checked_header};
+use crate::scope::reals::Real;
+use base::{ItemId, Name, Span};
+use codegen::{Named, Unit};
+use elaborate::Elaborated;
+use field_order::SimpleTypes;
+use held::Holdings;
+use lower::Lowered;
+use mir::{PackedDeclaration, PackedFunction};
+use std::sync::Arc;
+use typeck::Tree;
+use types::{Item, ItemKind, Items, LocalIndex, Tested, View, first_positions};
+
+#[derive(Drop)]
+pub struct Checked {
+    pub(crate) unit: Arc<Unit>,
+    /// Where each of the unit's declarations is, sorted by id.
+    by_id: Vec<(ItemId, usize)>,
+    pub(crate) parts: Vec<Part>,
+    /// One for each function that another item can call.
+    pub(crate) headers: Vec<OwnHeader>,
+    /// The generic functions that the unit calls directly.
+    pub(crate) callees: Vec<ItemId>,
+    pub(crate) failures: Vec<Failure>,
+    /// The definitions that the items looked up. A one-shot build records none.
+    pub(crate) reads: Vec<ItemId>,
+    /// The ids of the parts that were made up for the items.
+    pub(crate) claims: Vec<Claim>,
+    pub(crate) holders: Vec<Holder>,
+    pub(crate) promises: Vec<Promise>,
+    /// The locations that its panics print. A one-shot build records none.
+    pub(crate) printed: Vec<Printed>,
+    ghost has_functions: { All (λ it. it.functions.end ≤ length unit.functions) parts },
+    ghost has_declarations: {
+        All (λ it. it.declarations.end ≤ length unit.declarations) parts
+    },
+}
+
+/// Where one item's MIR is in the unit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub(crate) id: ItemId,
+    pub(crate) functions: Positions,
+    pub(crate) declarations: Positions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Positions {
+    start: usize,
+    pub(crate) end: usize,
+    ghost ascend: { start ≤ end },
+}
+
+#[derive(Drop)]
+pub struct OwnHeader {
+    pub(crate) id: ItemId,
+    /// Only a call of a generic function depends on its header.
+    pub(crate) may_be_generic: bool,
+    /// Whether it is what `checked_header` gave, and not a body's with the body left out.
+    is_declared: bool,
+    /// Whether it was made up for a constant or a `const fn`, and running that may run it.
+    is_computable: bool,
+    pub(crate) function: PackedFunction,
+}
+
+impl Checked {
+    pub fn items(&self) -> Vec<codegen::Part<'_>>
+        ensures { length result ≡ length self.now.parts }
+    {
+        let (functions, declarations) = (self.unit.functions(), self.unit.declarations());
+        let mut items = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
+            items.push(codegen::Part::new(
+                &functions[part.functions.start..part.functions.end],
+                &declarations[part.declarations.start..part.declarations.end],
+            ));
+        }
+        items
+    }
+
+    /// Of its declarations and its functions.
+    pub fn ids(&self) -> Vec<ItemId> {
+        let mut ids = Vec::new();
+        for declaration in self.unit.declarations() {
+            ids.push(declaration.id());
+        }
+        for function in self.unit.functions() {
+            ids.push(function.id());
+        }
+        ids
+    }
+
+    pub fn declaration(&self, id: ItemId) -> Option<&Named<PackedDeclaration>> {
+        let first = self.by_id.partition_point(|it| it.0 < id);
+        let &(found, position) = self.by_id.get(first)?;
+        if found == id {
+            self.unit.declarations().get(position)
+        } else {
+            None
+        }
+    }
+
+    pub fn header(&self, id: ItemId) -> Option<&PackedFunction> {
+        Some(&self.headers.iter().find(|it| it.id == id)?.function)
+    }
+
+    /// What `checked_header` gave for an item that has a function here.
+    pub fn declared_header(&self, id: ItemId) -> Option<&PackedFunction> {
+        let header = self
+            .headers
+            .iter()
+            .find(|it| it.id == id && it.is_declared)?;
+        Some(&header.function)
+    }
+
+    pub fn named_header(&self, id: ItemId) -> Option<Named<PackedFunction>> {
+        let name = self
+            .unit
+            .functions()
+            .iter()
+            .find(|it| it.id() == id)?
+            .name();
+        Some(Named::new(id, name.clone(), self.header(id)?.clone()))
+    }
+
+    /// The same, or the whole function if a constant may run it.
+    pub fn exported(&self, id: ItemId) -> Option<Named<PackedFunction>> {
+        if !self.headers.iter().find(|it| it.id == id)?.is_computable {
+            return self.named_header(id);
+        }
+        let functions = self.unit.functions();
+        functions.iter().find(|it| it.id() == id).cloned()
+    }
+
+    #[total]
+    pub fn is_same(&self, other: &Checked) -> bool {
+        self.failures.is_empty()
+            && other.failures.is_empty()
+            && self.unit.is_same(&other.unit)
+            && self.parts == other.parts
+            && self.reads == other.reads
+            && self.claims == other.claims
+            && self.promises == other.promises
+            && self.holders.len() == other.holders.len()
+            && self
+                .holders
+                .iter()
+                .zip(other.holders.iter())
+                .all(|(a, b)| a.is_same(b))
+            && self.printed == other.printed
+            && self.headers.len() == other.headers.len()
+            && self
+                .headers
+                .iter()
+                .zip(other.headers.iter())
+                .all(|(a, b)| a.id == b.id && a.function.is_same(&b.function))
+    }
+}
+
+/// A `Checked` in the making.
+#[derive(Drop)]
+pub struct Gathering {
+    /// What has been lowered since the last item.
+    pub(crate) lowered: Lowered,
+    pub(crate) failures: Vec<Failure>,
+    pub(crate) reads: Option<Vec<ItemId>>,
+    pub(crate) simple_types: SimpleTypes,
+    /// If it has this list, an item only adds to that and isn't lowered.
+    pub(crate) reals: Option<Vec<Real>>,
+    /// The bodies of a value, once it has been computed.
+    pub(crate) valued: Option<Box<Elaborated>>,
+    ended: Ended,
+    headers: Vec<OwnHeader>,
+    callees: Vec<ItemId>,
+    holders: Vec<Holder>,
+    promises: Vec<Promise>,
+}
+
+/// It is passed along by value at each step of an item, so it is boxed.
+pub type Output = Box<Gathering>;
+
+impl Gathering {
+    pub fn new(item_count: usize, records_reads: bool) -> Output {
+        Box::new(Gathering {
+            lowered: Lowered::new(),
+            failures: Vec::new(),
+            reads: if records_reads {
+                Some(Vec::new())
+            } else {
+                None
+            },
+            simple_types: SimpleTypes::new(),
+            reals: None,
+            valued: None,
+            ended: Ended::new(item_count),
+            headers: Vec::new(),
+            callees: Vec::new(),
+            holders: Vec::new(),
+            promises: Vec::new(),
+        })
+    }
+
+    /// They replace any that an earlier try of the same item left.
+    pub fn set_holdings(&mut self, member: &Member, found: Option<(Holdings, Vec<Span>)>) {
+        if matches!(self.holders.last(), Some(last) if last.holdings.item() == member.id) {
+            self.holders.pop();
+        }
+        if let Some((holdings, spans)) = found {
+            self.holders.push(Holder {
+                holdings,
+                spans,
+                start: member.span.start(),
+                bodies: Vec::new(),
+            });
+        }
+    }
+
+    pub fn note_expansion(&mut self, item: ItemId, body: &Arc<ExpandedBody>) {
+        if let Some(last) = self.holders.last_mut()
+            && last.holdings.item() == item
+            && !last.spans.is_empty()
+        {
+            last.bodies.push(body.clone());
+        }
+    }
+
+    pub fn add_promises(&mut self, items: &Items, item: &Item) {
+        if let ItemKind::Impl(_) = item.kind() {
+            for (hidden, marker) in Holdings::promised_by(items, item) {
+                self.promises.push((item.id(), hidden, marker));
+            }
+        }
+    }
+
+    /// Those of the items that have ended.
+    pub fn functions(&self) -> &[Named<PackedFunction>] {
+        &self.ended.functions
+    }
+
+    pub fn declarations(&self) -> &[Named<PackedDeclaration>] {
+        &self.ended.declarations
+    }
+
+    /// Names what has been lowered since the last item. `is_shared` says whether other items can call
+    /// the functions that were made up for this one.
+    pub fn end_item(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        id: ItemId,
+        is_shared: bool,
+        scratch: &mut lower::Scratch,
+    ) {
+        let items = tested.items();
+        let lowered = std::mem::replace(&mut self.lowered, Lowered::new());
+        add_callees(&lowered, &mut self.callees);
+        let positions = first_positions(local);
+        let view = View::new(items, local).indexed(LocalIndex::new(&positions));
+        for (own, function) in lowered.functions() {
+            let is_computable = is_shared && is_run_with(items, view, id, *own);
+            match own_header(tested, *own, function, is_shared, is_computable, scratch) {
+                Ok(header) => self.headers.extend(header),
+                Err(IllFormed) => self.failures.push(Failure::at_item(id, ILL_FORMED)),
+            }
+        }
+        self.ended.add(id, lowered, items, view);
+    }
+
+    /// For one that no item has.
+    pub fn add_static(&mut self, declaration: Named<PackedDeclaration>) {
+        self.ended.add_static(declaration);
+    }
+
+    /// A linked function has no MIR here, but its callers' code has to follow its header.
+    pub fn add_if_linked(
+        &mut self,
+        tested: &mut Tested<'_>,
+        item: &Item,
+        scratch: &mut lower::Scratch,
+    ) {
+        if item.is_linked()
+            && let Ok(Some(function)) = checked_header(tested, item.id(), scratch)
+        {
+            self.headers.push(OwnHeader {
+                id: item.id(),
+                may_be_generic: false,
+                is_declared: true,
+                is_computable: false,
+                function,
+            });
+        }
+    }
+
+    pub fn into_lowered(self: Box<Self>) -> Lowered {
+        let Gathering { lowered, .. } = Box::into_inner(self);
+        lowered
+    }
+
+    pub fn finish(self: Box<Self>, claims: Vec<Claim>, printed: Vec<Printed>) -> Checked {
+        let Gathering {
+            lowered,
+            failures,
+            reads,
+            ended,
+            headers,
+            mut callees,
+            holders,
+            promises,
+            ..
+        } = Box::into_inner(self);
+        add_callees(&lowered, &mut callees);
+        callees.sort_unstable();
+        callees.dedup();
+
+        let mut reads = reads.unwrap_or(Vec::new());
+        reads.sort_unstable();
+        reads.dedup();
+        reads.shrink_to_fit();
+
+        let Ended {
+            functions,
+            declarations,
+            parts,
+        } = ended;
+        Checked {
+            by_id: by_id(&declarations),
+            unit: Arc::new(Unit::new(functions, declarations)),
+            parts,
+            headers,
+            callees,
+            failures,
+            reads,
+            claims,
+            holders,
+            promises,
+            printed,
+        }
+    }
+}
+
+fn by_id(declarations: &[Named<PackedDeclaration>]) -> Vec<(ItemId, usize)> {
+    let mut positions = Vec::with_capacity(declarations.len());
+    for position in 0..declarations.len() {
+        positions.push((declarations[position].id(), position));
+    }
+    positions.sort_unstable();
+    positions
+}
+
+/// A dependent has only the body of a `const fn` that returns `impl Trait`, and takes the header from that.
+pub(crate) fn is_read_from_body(items: &types::Items, item: &Item) -> bool {
+    matches!(item.kind(), types::ItemKind::Function(it) if it.is_const())
+        && items.find_child(item.id(), types::RETURNED).is_some()
+}
+
+/// Of the functions that are made up for an item, a constant can run only upcasts and closures' drops.
+fn is_run_with(items: &Items, local: View<'_>, owner: ItemId, id: ItemId) -> bool {
+    let made_up = local.find_local(id).or_else(|| items.find(id));
+    matches!(made_up, Some(it) if it.is_upcast() || it.name() == "drop")
+        && matches!(items.find(owner), Some(it) if batch::is_computable(items, it))
+}
+
+fn own_header(
+    tested: &mut Tested<'_>,
+    id: ItemId,
+    function: &PackedFunction,
+    is_shared: bool,
+    is_computable: bool,
+    scratch: &mut lower::Scratch,
+) -> Result<Option<OwnHeader>, IllFormed> {
+    if let Some(item) = tested.items().find(id)
+        && !is_read_from_body(tested.items(), item)
+        && let Some(function) = checked_header(tested, id, scratch)?
+    {
+        return Ok(Some(OwnHeader {
+            id,
+            may_be_generic: !item.generics().parameters().is_empty(),
+            is_declared: true,
+            is_computable,
+            function,
+        }));
+    }
+    if !is_shared {
+        return Ok(None);
+    }
+    Ok(Some(OwnHeader {
+        id,
+        may_be_generic: true,
+        is_declared: false,
+        is_computable,
+        function: codegen::without_body(function),
+    }))
+}
+
+fn add_callees(lowered: &Lowered, out: &mut Vec<ItemId>) {
+    for call in lowered.generic_calls() {
+        out.push(call.1);
+    }
+}
+
+/// The MIR of the items so far.
+#[derive(Drop)]
+struct Ended {
+    functions: Vec<Named<PackedFunction>>,
+    declarations: Vec<Named<PackedDeclaration>>,
+    parts: Vec<Part>,
+    ghost has_functions: { All (λ it. it.functions.end ≤ length functions) parts },
+    ghost has_declarations: {
+        All (λ it. it.declarations.end ≤ length declarations) parts
+    },
+}
+
+impl Ended {
+    fn new(item_count: usize) -> Self {
+        Ended {
+            functions: Vec::new(),
+            declarations: Vec::new(),
+            parts: Vec::with_capacity(item_count),
+        }
+    }
+
+    fn add(&mut self, id: ItemId, lowered: Lowered, items: &Items, local: View<'_>) {
+        let (functions, declarations) = lowered.into_parts();
+        let functions = add_named(functions, items, local, id, &mut self.functions);
+        let declarations = add_named(declarations, items, local, id, &mut self.declarations);
+        self.parts.push(Part {
+            id,
+            functions,
+            declarations,
+        });
+    }
+
+    fn add_static(&mut self, declaration: Named<PackedDeclaration>) {
+        let (id, start, functions) = (
+            declaration.id(),
+            self.declarations.len(),
+            self.functions.len(),
+        );
+        self.declarations.push(declaration);
+        self.parts.push(Part {
+            id,
+            functions: positions(functions, functions),
+            declarations: positions(start, self.declarations.len()),
+        });
+    }
+}
+
+fn add_named<T: Drop>(
+    lowered: Vec<(ItemId, T)>,
+    items: &Items,
+    local: View<'_>,
+    owner: ItemId,
+    out: &mut Vec<Named<T>>,
+) -> Positions
+    ensures start { result.start ≡ length out.old }
+    ensures end { result.end ≡ length out.new }
+{
+    let (start, mut strings) = (out.len(), 0);
+    for (id, item) in lowered {
+        let name = match path_of(items, local, id) {
+            Some(name) => name,
+            None => name_inside(items, owner, id, &mut strings),
+        };
+        out.push(Named::new(id, name, item));
+    }
+    positions(start, out.len())
+}
+
+fn positions(start: usize, end: usize) -> Positions
+    requires { start ≤ end }
+    ensures { (result.start ≡ start) × (result.end ≡ end) }
+{
+    Positions { start, end }
+}
+
+pub fn name_of(items: &Items, local: &[Item], id: ItemId) -> Name {
+    match path_of(items, View::new(items, local), id) {
+        Some(name) => name,
+        None => generated(id),
+    }
+}
+
+fn path_of(items: &Items, local: View<'_>, id: ItemId) -> Option<Name> {
+    let item = local.find_local(id).or_else(|| items.find(id))?;
+    Some(Name::new(item.path().as_str()))
+}
+
+/// The path of the owner's value or of its next string, so that a link can tell it from any other.
+fn name_inside(items: &Items, owner: ItemId, id: ItemId, strings: &mut usize) -> Name {
+    let Some(item) = items.find(owner) else {
+        return generated(id);
+    };
+    if id == lower::value_id(owner) {
+        return Name::new(item.path().child(lower::VALUE).as_str());
+    }
+
+    let path = item.path().child(&Tree::string_name(*strings));
+    if path.id() != id {
+        return generated(id);
+    }
+    *strings = strings.saturating_add(1);
+    Name::new(path.as_str())
+}
+
+/// Only the built-in items have no paths.
+fn generated(id: ItemId) -> Name {
+    Name::new(&format!("generated_{:016x}", id.to_bits()))
+}

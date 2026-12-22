@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A whole block, to and from the part that is handed out and the lease on the rest.
+mod Lease {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Zeroed {𝓁} use zero_bytes, zeros_raw, zeros_split
+from Rattle.heap.crate.proofs.Laws.Fields {𝓁} use at_its_start, word_bounds
+from Rattle.heap.crate.proofs.Laws.Shapes {𝓁} use segment_variants, some_depth
+from Rattle.heap.crate.proofs.Laws.Shares {𝓁} use backs_segment
+from Rattle.heap.crate.proofs.Page.Laws {𝓁} use block_out, permit_block
+from Rattle.heap.specs.Basics use below, word
+from Rattle.heap.specs.Layout use
+    IsBlock, IsInside, IsSegment, Page, Segment, block_at, block_offset, inside
+from Rattle.heap.specs.Leases {𝓁} use lease, lease_definition, leased
+from Rattle.heap.specs.Pages use
+    Lease, backs, delayed_block, freed_block, known, may_free, permit, shared_back, whole_block,
+    words
+from Rattle.heap.specs.Sizes use IsNatural
+from Rattle.heap.specs.Stack use Block
+use Rattle.heap.types {𝓁} as types
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists
+from RattleContracts.Proofs.WordOps {𝓁} use atomic_pointer
+from RattleDescriptions.Linking.HostFacts {𝓁} use SupportsAtomicPointers
+from RattleDescriptions.Use {𝓁} use the_host
+from RattleLanguage.Layout use Layout, arrange, layout_within
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Syntax use TypeDefinition, default_repr
+from RattleLanguage.Target use PointerSize, bits32, bits64, word_bytes
+from RattleLanguage.Types use Declarations, no_args
+from RattleLanguage.Value use Pointer, ptr, uninit
+from RattleMemory.Memory use pointer_into
+from RattleOwnership.Marking {𝓁} use Follows, arguments_in, sendable
+from RattleOwnership.Meaning {𝓁} use defining, mean
+from RattleOwnership.Model use number, pair
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Place {𝓁} use raw_bytes, room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Shift {𝓁} use IsAsFree
+from RattleOwnership.Stored.Setting {𝓁} use Defines
+from RattleOwnership.Values use
+    HasLayout, HasVariants, raw_pointer_type, shape_for, type_align, type_size
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Aggregates use arranged
+from RattleSep.Places.Laws {𝓁} use raw_bytes_of, raw_join, raw_split, room_as, room_raw
+from RattleSep.Places.Typing use declared_variants, field_has_layout, structure_of, the_variant
+from RattleSpecs.Marking {𝓁} use always
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, itself, mono, same, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use offset_by
+from RattleTriples.Memory {𝓁} use bytes_at
+from RattleTypes.Rules.Ownership {𝓁} use pack, unpack
+from native.Nat use add_assoc
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Covers : ⦃D : Declarations⦄ → Page → (i offset : ℕ) → Pointer → (size align : ℕ) → Type 0
+Covers P i offset p size align =
+    IsInside P i offset p
+    × offset + size ≤ P.block_size
+    × 0 < align
+    × (IsNatural align → offset ≡ 0)
+
+abbrev link_shape : (D : Declarations) (align : ℕ) → Shape
+link_shape D align =
+    arranged ⦃D = D⦄ default_repr [ [ record (pointer_layout D.target 0) { align = align } ] ]
+
+abbrev IsAWord : (D : Declarations) (align : ℕ) → Shape → Type 0
+IsAWord D align shape = ◌≡◌ {A = ℕ × ℕ} (word_bytes D.target, align) (shape.size, shape.align)
+
+link_is_a_word : (D : Declarations) (size : PointerSize)
+    → let sized = record D { target = record D.target { pointer_size = size } } in
+      IsAWord sized (word_bytes sized.target) (link_shape sized (word_bytes sized.target))
+link_is_a_word D bits32 = refl
+link_is_a_word D bits64 = refl
+
+proposed : (b : Bool) (x y : Shape) → only_if b x ≡ some y → x ≡ y
+proposed true x y e = std.Option.some-injective x y e
+proposed false x y e = absurd (std.Option.none-ne-some y e)
+
+mod _ ⦃D : Declarations⦄ {s : Segment} (it : IsSegment s) where
+  link_laid : HasLayout Block
+  link_laid =
+      field_has_layout it.is_place.has_layout (the_variant (segment_variants it.types) 0 refl) 1
+        refl
+
+  link_extent :
+      D.target.pointer_align ≡ word_bytes D.target
+      → ◌≡◌ {A = ℕ × ℕ} (word, type_align raw_pointer_type) (type_size Block, type_align Block)
+  link_extent aligned =
+      let variants : HasVariants Block false [ [ raw_pointer_type ] ] =
+        declared_variants it.types.block no_args refl in
+      let structure = structure_of link_laid variants in
+      let depth = sym (some_depth it.types.block variants link_laid).1 in
+      let extent : Layout → ℕ × ℕ = λ layout. (layout.size, layout.align) in
+      let shape : link_shape D D.target.pointer_align ≡ shape_for Block = proposed _ _ _ (
+        sym (λ i. bind (it.types.block i) λ (d : TypeDefinition).
+          bind (variants.variants_are i) λ fields.
+            bind (traverse (traverse (layout_within D (depth i))) fields)
+              (arrange D d.repr fields))
+        ∙ structure.has_shape) in
+      ap extent (sym atomic_pointer.is)
+      ∙ subst (IsAWord D D.target.pointer_align) shape (
+          subst (λ a. IsAWord D a (link_shape D a)) (sym aligned)
+            (link_is_a_word D D.target.pointer_size))
+      ∙ (λ i. (structure.sized i, structure.aligned i))
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  pub record HasLeases : Type (𝓁 + 1) where
+    pub means : Defines types.stack-Block-head.id λ _. lease_definition
+    pub is_send : IsAsFree (S.mark sendable) (S.mark Lease)
+
+  pub leases_by :
+      Defines types.stack-Block-head.id (λ _. lease_definition)
+      → Follows S.mark types.stack-Block-head.id always
+      → HasLeases
+  leases_by means rule =
+      let marked = rule.as_item (concrete_of Lease) (arguments_in Lease) in
+      record {
+        means = means;
+        is_send = record { send = λ _ i. (marked i).is_send; sync = λ _ i. (marked i).is_sync };
+      }
+
+  each_defining :
+      (s : Segment) (n : ℕ) → mean (below n (shared_back s)) ⊢ defining (below n (shared_back s))
+  each_defining s zero = itself
+  each_defining s (suc n) = mono itself (each_defining s n)
+
+  known_defining : (P : Page) → mean (known P) ⊢ defining (known P)
+  unfolding backs words
+  known_defining P = mono (
+      for_each λ it. mono itself (each_defining P.segment P.segment.page_count) ⨾ give it) itself
+
+  mod _ (P : Page) (i offset : ℕ) (p : Pointer) (size align : ℕ)
+      (it : Covers P i offset p size align) where
+    is_offset : offset_by (block_at P i) offset ≡ p
+    is_offset =
+        ap (pointer_into P.segment.block) (add_assoc P.segment.address (block_offset P i) offset)
+        ∙ sym it.0.0
+
+    in_three : P.block_size ≡ offset + (size + (P.block_size - (offset + size)))
+    in_three = let fits = it.1 in omega only fits
+
+    abbrev rest_from : Pointer → Assertion
+    rest_from q = raw_bytes q size ∗ raw_bytes (offset_by q size) (P.block_size - (offset + size))
+
+    cut : raw_bytes (block_at P i) P.block_size ⊢ raw_bytes (block_at P i) offset ∗ rest_from p
+    cut =
+        along (raw_bytes (block_at P i)) in_three
+        ⨾ raw_split _ offset _
+        ⨾ mono itself (raw_split _ size _ ⨾ along rest_from is_offset)
+
+    mend : raw_bytes (block_at P i) offset ∗ rest_from p ⊢ raw_bytes (block_at P i) P.block_size
+    mend =
+        mono itself (along rest_from (sym is_offset) ⨾ raw_join _ size _)
+        ⨾ raw_join _ offset _
+        ⨾ along (raw_bytes (block_at P i)) (sym in_three)
+
+  no_bytes : (p : Pointer) → emp ⊢ raw_bytes p 0
+  unfolding bytes_at
+  no_bytes p = raw_bytes_of p 0 (λ _. uninit) λ _ _. refl
+
+  -- ---- On `thread_free`
+
+  mod _ (atomics : SupportsAtomicPointers the_host) (P : Page) where
+    pub block_freed : (i : ℕ)
+        → mean (whole_block P i)
+          ⊢ room Block (block_at P i) ∗ mean (freed_block P (block_at P i))
+    block_freed i = by do
+      from [ "block" ]
+      have [ "block" ] [ "permit", "link", "bytes" ] (block_out P i)
+      it ← learn [ "permit" ] (permit_block P i)
+      let extent = link_extent it.0.segment atomics.aligned
+      exact [ "link", "permit", "bytes" ] (
+          mono (room_as _ _ (link_laid it.0.segment) (λ k. (extent k).0) λ k. (extent k).1)
+            (choosing _ (i, refl) itself))
+
+    pub freed_block_back : (p : Pointer)
+        → room Block p ∗ mean (freed_block P p)
+          ⊢ exists λ (z : (i : ℕ) × (p ≡ block_at P i)). mean (whole_block P z.0)
+    freed_block_back p = by do
+      from [ "link", "block" ]
+      (i, is) ← obtain "block" itself
+      have [ "block" ] [ "permit", "bytes" ] itself
+      it ← learn [ "permit" ] (permit_block P i)
+      let a_word : word ≡ type_size Block = λ k. (link_extent it.0.segment atomics.aligned k).0
+      let total : word + (P.block_size - word) ≡ P.block_size =
+          omega (word_bounds.1, it.0.block_size.0)
+      have [ "link", "bytes" ] [ "bytes" ] (
+          mono (room_raw _ _ ⨾ along (raw_bytes p) (sym a_word)) itself
+          ⨾ raw_join _ _ _
+          ⨾ along (λ Q. Q) λ k. raw_bytes (is k) (total k))
+      exact [ "permit", "bytes" ] (choosing _ (i, is) itself)
+
+  mod _ (leases : HasLeases) where
+    pub lease_in : (P : Page) (i offset : ℕ) (p : Pointer) (size align : ℕ)
+        → Covers P i offset p size align
+        → mean (known P)
+            ∗ mean (permit P i)
+            ∗ raw_bytes (block_at P i) offset
+            ∗ raw_bytes (offset_by p size) (P.block_size - (offset + size))
+          ⊢ mean (may_free p size align)
+    lease_in P i offset p size align it =
+        choosing _ (P, i, offset, it.0, it.1, it.2, it.3) (mono (known_defining P) itself)
+        ⨾ same (defining (lease p size align))
+        ⨾ pack (pair (number size) (number align)) (ptr p) leases.means _ _
+        ⨾ give leases.is_send
+
+    pub lease_out : (p : Pointer) (size align : ℕ)
+        → mean (may_free p size align)
+          ⊢ exists λ (z : (P : Page) × (i offset : ℕ) × Covers P i offset p size align).
+            mean (known z.0)
+            ∗ mean (permit z.0 z.1)
+            ∗ raw_bytes (block_at z.0 z.1) z.2
+            ∗ raw_bytes (offset_by p size) (z.0.block_size - (z.2 + size))
+    lease_out p size align =
+        (for_each λ _. unpack _ _ _ leases.means _ λ _ _. same (mean (lease p size align)))
+        ⨾ for_each λ z. choosing _ (z.0, z.1, z.2, (z.3, z.4, z.5, z.6)) itself
+
+    pub block_leased : (P : Page) (i offset : ℕ) (p : Pointer) (size align : ℕ)
+        → Covers P i offset p size align
+        → mean (known P) ∗ mean (whole_block P i) ⊢ mean (leased p size align)
+    block_leased P i offset p size align it = by do
+      from [ "known", "permit", "bytes" ]
+      have [ "bytes" ] [ "front", "bytes", "back" ] (cut P i offset p size align it)
+      exact [ "bytes", "known", "permit", "front", "back" ]
+          (mono itself (lease_in P i offset p size align it))
+
+    pub zeros_leased : (P : Page) (i : ℕ) (p : Pointer) (size align : ℕ)
+        → p ≡ block_at P i
+        → IsBlock P i
+        → size ≤ P.block_size
+        → 0 < align
+        → mean (known P) ∗ mean (permit P i) ∗ zero_bytes p P.block_size
+          ⊢ zero_bytes p size ∗ mean (may_free p size align)
+    zeros_leased P i p size align is it fits positive = by do
+      let both : P.block_size ≡ size + (P.block_size - (0 + size)) = omega
+      from [ "known", "permit", "zeros" ]
+      have [ "zeros" ] [ "zeros", "back" ] (
+          along (zero_bytes p) both ⨾ zeros_split p size _ ⨾ mono itself (zeros_raw _ _))
+      have [] [ "front" ] (no_bytes (block_at P i))
+      exact [ "zeros", "known", "permit", "front", "back" ] (
+          mono itself (
+            lease_in P i 0 p size align
+              (subst (IsInside P i 0) (sym is) (at_its_start P i it), omega, positive, λ _. refl)))
+
+    pub leased_block : (p : Pointer) (size align : ℕ)
+        → mean (leased p size align)
+          ⊢ exists λ (z : (P : Page) × (i offset : ℕ) × Covers P i offset p size align).
+            mean (known z.0) ∗ mean (whole_block z.0 z.1)
+    leased_block p size align = by do
+      from [ "bytes", "lease" ]
+      z ← obtain "lease" (for_each λ _. unpack _ _ _ leases.means _ λ _ _. same (mean (lease p size align)))
+      have [ "lease" ] [ "known", "permit", "front", "back" ] itself
+      have [ "front", "bytes", "back" ] [ "bytes" ]
+          (mend z.0 z.1 z.2 p size align (z.3, z.4, z.5, z.6))
+      exact [ "known", "permit", "bytes" ] (choosing _ (z.0, z.1, z.2, (z.3, z.4, z.5, z.6)) itself)
+
+    -- ---- On a stack of delayed frees
+
+    pub block_delayed : (P : Page) (p : Pointer)
+        → mean (known P) ∗ mean (freed_block P p) ⊢ mean (delayed_block p)
+    block_delayed P p = by do
+      from [ "known", "block" ]
+      (i, is) ← obtain "block" itself
+      let rest : P.block_size - word ≡ P.block_size - (0 + word) = omega
+      have [ "block" ] [ "permit", "back" ] (mono itself (along (raw_bytes _) rest))
+      it ← learn [ "permit" ] (permit_block P i)
+      have [] [ "front" ] (no_bytes (block_at P i))
+      exact [ "known", "permit", "front", "back" ] (
+          lease_in P i 0 p word 1 (subst (IsInside P i 0) (sym is) (at_its_start P i it),
+            omega (word_bounds, it.0.block_size.0), omega, λ _. refl))
+
+    mod _ (atomics : SupportsAtomicPointers the_host) where
+      pub delayed_block_back : (p : Pointer)
+          → room Block p ∗ mean (delayed_block p)
+            ⊢ exists λ (z : (P : Page) × (i : ℕ) × (p ≡ block_at P i) × IsInside P i 0 p).
+              mean (known z.0) ∗ mean (whole_block z.0 z.1)
+      delayed_block_back p = by do
+        from [ "link", "lease" ]
+        size ← learn [ "lease" ] (
+            (for_each λ _. unpack _ _ _ leases.means _ λ _ _. same (mean (lease p word 1)))
+            ⨾ for_each λ z.
+              first _
+              ⨾ first _
+              ⨾ backs_segment z.0.segment
+              ⨾ for_each λ it.
+                give {fact = word ≡ type_size Block} λ k. (link_extent it atomics.aligned k).0)
+        have [ "link", "lease" ] [ "block" ]
+            (mono (room_raw _ _ ⨾ along (raw_bytes p) (sym size)) itself ⨾ leased_block p word 1)
+        z ← obtain "block" itself
+        let is_inside = subst (λ k. IsInside z.0 z.1 k p) (z.3.3 omega) z.3.0
+        let at_start : block_offset z.0 z.1 + 0 ≡ block_offset z.0 z.1 = omega
+        exact [ "block" ] (
+            choosing _ (z.0, z.1, is_inside.0 ∙ ap (inside z.0.segment) at_start, is_inside) itself)

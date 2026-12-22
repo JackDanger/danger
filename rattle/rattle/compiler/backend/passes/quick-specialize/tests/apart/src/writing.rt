@@ -1,0 +1,247 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes small items of MIR.
+
+use base::{ItemId, Name};
+use codegen::Named;
+use mir::{
+    BinaryOp, BodyBuf, Constant, Declaration, Entry, Format, Function, FunctionRef, GenericArg,
+    Generics, Impl, IntTy, List, Method, MethodBuf, Mode, Operand, PackedDeclaration,
+    PackedFunction, Place, Repr, Rvalue, Statement, Static, Term, TermBuf, ThreadLocal, Ty,
+    TypeDefinition, VariantBuf,
+};
+
+pub const BYTE: Ty = Ty::Int(IntTy::U8);
+
+const SUM: u32 = 0;
+
+const PART: u32 = 1;
+
+const SIZE: u32 = 2;
+
+const POINTER: u32 = 3;
+
+/// A call through a pointer passes it in another register, so it takes a thunk.
+const FLOAT: Ty = Ty::Float(Format::Binary64);
+
+const ONE: [Operand; 1] = [Operand::Constant(FLOAT, 0x3FF0_0000_0000_0000)];
+
+pub fn id(name: &str) -> ItemId {
+    ItemId::root(name)
+}
+
+/// A function with no parameters, which returns the sum of some bytes.
+#[derive(Drop)]
+pub struct Sum {
+    parameter_count: u32,
+    terms: TermBuf,
+    body: BodyBuf,
+}
+
+impl Sum {
+    pub fn new(parameter_count: u32, start: u64) -> Sum {
+        let mut body = BodyBuf::new();
+        let start = Rvalue::Operand(Operand::Constant(BYTE, start));
+        body.push(&Statement::Assign(SUM, start));
+        Sum {
+            parameter_count,
+            terms: TermBuf::new(),
+            body,
+        }
+    }
+
+    /// Gives the index of a new term.
+    pub fn named(&mut self, ty: &str) -> u32 {
+        self.parameter_count + self.terms.push(&Term::Named(id(ty), List::empty()))
+    }
+
+    pub fn add_call(&mut self, callee: &str, terms: &[u32]) {
+        let arguments: Vec<GenericArg> = terms.iter().map(|it| GenericArg::Known(*it)).collect();
+        let callee = FunctionRef::Function(id(callee), List::new(&arguments));
+        self.body
+            .push(&Statement::Call(PART, callee, List::empty()));
+        self.add_part();
+    }
+
+    pub fn witness(&mut self, name: &str) -> u32 {
+        self.parameter_count + self.terms.push(&Term::Impl(id(name), List::empty()))
+    }
+
+    /// The method is a `leaf`.
+    pub fn add_method_call(&mut self, witness: u32) {
+        let callee = FunctionRef::Method(GenericArg::Known(witness), id("Trait"), 0, List::empty());
+        self.add_leaf_call(callee);
+    }
+
+    pub fn add_call_by_pointer(&mut self, leaf: &str) {
+        let pointee = FunctionRef::Function(id(leaf), List::empty());
+        self.body.push(&Statement::Assign(
+            POINTER,
+            Rvalue::FunctionPointer(pointee),
+        ));
+        self.add_leaf_call(FunctionRef::Indirect(Operand::Copy(POINTER)));
+    }
+
+    /// The static points to a `leaf`.
+    pub fn add_call_by_static(&mut self, name: &str) {
+        self.body
+            .push(&Statement::Assign(POINTER, Rvalue::StaticPointer(id(name))));
+        let place = Place {
+            pointer: Operand::Copy(POINTER),
+            ty: Ty::NonNull,
+            projections: List::empty(),
+        };
+        self.body
+            .push(&Statement::Assign(POINTER, Rvalue::Load(place)));
+        self.add_leaf_call(FunctionRef::Indirect(Operand::Copy(POINTER)));
+    }
+
+    /// The callee is a `dyn_caller`.
+    pub fn add_call_with_table(&mut self, callee: &str, witness: u32) {
+        self.body
+            .push(&Statement::Assign(POINTER, Rvalue::TablePointer(witness)));
+        let callee = FunctionRef::Function(id(callee), List::empty());
+        let arguments = [Operand::Copy(POINTER)];
+        self.body
+            .push(&Statement::Call(PART, callee, List::new(&arguments)));
+        self.add_part();
+    }
+
+    fn add_leaf_call(&mut self, callee: FunctionRef<'_>) {
+        self.body
+            .push(&Statement::Call(PART, callee, List::new(&ONE)));
+        self.add_part();
+    }
+
+    pub fn add_size(&mut self, term: u32) {
+        self.body
+            .push(&Statement::Assign(SIZE, Rvalue::SizeOf(Ty::Term(term))));
+        let low = Rvalue::TruncatingCast(Ty::Usize, BYTE, Operand::Copy(SIZE));
+        self.body.push(&Statement::Assign(PART, low));
+        self.add_part();
+    }
+
+    fn add_part(&mut self) {
+        let (sum, part) = (Operand::Copy(SUM), Operand::Copy(PART));
+        let added = Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), BYTE, sum, part);
+        self.body.push(&Statement::Assign(SUM, added));
+    }
+
+    pub fn finish(mut self, name: &str) -> Named<PackedFunction> {
+        self.body.push(&Statement::Return(Operand::Copy(SUM)));
+        let packed = PackedFunction::new(&Function {
+            generics: Generics {
+                parameter_count: self.parameter_count,
+                terms: self.terms.as_list(),
+            },
+            parameters: List::empty(),
+            result: BYTE,
+            variables: List::new(&[BYTE, BYTE, Ty::Usize, Ty::NonNull]),
+            entry: Entry::Start,
+            body: self.body.as_body(),
+        });
+        Named::new(id(name), Name::new(name), packed)
+    }
+}
+
+/// A struct of this many bytes.
+pub fn bytes(name: &str, count: usize) -> Named<PackedDeclaration> {
+    let (terms, fields, mut variants) = (TermBuf::new(), vec![BYTE; count], VariantBuf::new());
+    variants.push(&List::new(&fields));
+    let declaration = Declaration::Type(TypeDefinition {
+        generics: closed(&terms),
+        variants: variants.as_list(),
+        repr: Repr::default(),
+        hides_niche: false,
+    });
+    declared(name, &declaration)
+}
+
+/// Takes a float, and adds the number to it.
+pub fn leaf(name: &str, number: u64) -> Named<PackedFunction> {
+    let (terms, mut body) = (TermBuf::new(), BodyBuf::new());
+    let whole = Rvalue::Cast(FLOAT, BYTE, Operand::Copy(0));
+    body.push(&Statement::Assign(1, whole));
+    let (given, more) = (Operand::Copy(1), Operand::Constant(BYTE, number));
+    let sum = Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), BYTE, given, more);
+    body.push(&Statement::Assign(1, sum));
+    body.push(&Statement::Return(given));
+    let packed = PackedFunction::new(&Function {
+        generics: closed(&terms),
+        parameters: List::new(&[FLOAT]),
+        result: BYTE,
+        variables: List::new(&[BYTE]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    });
+    Named::new(id(name), Name::new(name), packed)
+}
+
+/// Takes a table, and calls its method, which is a `leaf`.
+pub fn dyn_caller(name: &str) -> Named<PackedFunction> {
+    let (terms, mut body) = (TermBuf::new(), BodyBuf::new());
+    let table = GenericArg::FromTable(Operand::Copy(0));
+    let callee = FunctionRef::Method(table, id("Trait"), 0, List::empty());
+    body.push(&Statement::Call(1, callee, List::new(&ONE)));
+    body.push(&Statement::Return(Operand::Copy(1)));
+    let packed = PackedFunction::new(&Function {
+        generics: closed(&terms),
+        parameters: List::new(&[Ty::NonNull]),
+        result: BYTE,
+        variables: List::new(&[BYTE]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    });
+    Named::new(id(name), Name::new(name), packed)
+}
+
+pub fn impl_with(name: &str, method: &str) -> Named<PackedDeclaration> {
+    let (terms, mut methods) = (TermBuf::new(), MethodBuf::new());
+    methods.push(&Method {
+        function: id(method),
+        arguments: List::empty(),
+    });
+    let declaration = Declaration::Impl(Impl {
+        trait_id: id("Trait"),
+        generics: closed(&terms),
+        parts: List::empty(),
+        constants: List::empty(),
+        methods: methods.as_list(),
+    });
+    declared(name, &declaration)
+}
+
+pub fn pointer_to(name: &str, pointee: &str) -> Named<PackedDeclaration> {
+    let declaration = Declaration::Static(Static {
+        id: id(name),
+        terms: List::empty(),
+        ty: Ty::NonNull,
+        initial: Constant::Function(id(pointee), List::empty()),
+        writable: true,
+    });
+    declared(name, &declaration)
+}
+
+pub fn thread_local(name: &str) -> Named<PackedDeclaration> {
+    let declaration = Declaration::ThreadLocal(ThreadLocal {
+        terms: List::empty(),
+        ty: BYTE,
+    });
+    declared(name, &declaration)
+}
+
+fn closed(terms: &TermBuf) -> Generics<'_> {
+    Generics {
+        parameter_count: 0,
+        terms: terms.as_list(),
+    }
+}
+
+fn declared(name: &str, declaration: &Declaration<'_>) -> Named<PackedDeclaration> {
+    Named::new(
+        id(name),
+        Name::new(name),
+        PackedDeclaration::new(declaration),
+    )
+}

@@ -1,0 +1,675 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on vectors.
+
+pub mod Lanes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Running use Goal
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves
+from RattleDenotation.Context use Action, concrete, gives
+from RattleDenotation.Denotation use finish_with, run_actions
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals
+use RattleDenotation.Vectors as Mir
+from RattleDenotation.Vectors use Plan, as_all_ones, bitmask, for_lanes, plan_for
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+use RattleLanguage.Syntax as Syntax
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Rvalue, Ty, VectorOp, all_ones_if, copy, each_lane, from_array,
+    local_types, select, to_array, to_bitmask, top_bits, u64, u8, works_on_lanes
+from RattleLanguage.Types use Concrete, array_of, scalar, simd_of
+from RattleLanguage.Value use
+    Value, Values, aggregate, bool, from_bits, from_values, int, to_bits, to_values, width
+from RattleMachine.Thread use Computation
+from RattleMini.Arithmetic use extended
+from RattleMini.Arithmetic.Terms use difference, is_zero, pick, picked
+from RattleMini.Frames use Home
+from RattleMini.Numbers use Number, literal
+from RattleMini.Objects use Object, set, size
+from RattleMini.Operands use local, source, type_of
+from RattleMini.Simple use simple
+from RattleMini.Statements.Vectors use
+    all_ones, as_bits, convert, each_of, lane_count, lane_number, lane_reader, make, selected,
+    top_bit, vector
+from RattleMini.Words use Command, Word, shift_left
+from RattleMiniProof.Activation.Assigning use
+    Poised, View, WritesHome, can_write_home, finishes, home_is, object_of, poised, scene_at,
+    scene_in, view_of
+from RattleMiniProof.Activation.Changes use home_address, home_facts, homes_are_apart, value_is_of
+from RattleMiniProof.Activation.Trees use along, giving, no_action, regrouped, unless_fault
+from RattleMiniProof.Arithmetic.Operands use byte_modulus, extended_means
+from RattleMiniProof.Arithmetic.Terms use
+    binary_is, difference_is, gives_of_long, is_also, itself, literal_is, number_is, pick_by,
+    plus_is, word_is_long, zero_is
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Described, Heap, PublicIn, Scope, encoding_in
+from RattleMiniProof.Machine.Meaning use value as value_of
+from RattleMiniProof.Machine.Scene use Gives, Is, Scene, value_in
+from RattleMiniProof.Objects.Building use EachWrites, move_writes
+from RattleMiniProof.Objects.Claims use Always, CanWrite, IsOf
+from RattleMiniProof.Objects.Scalars use scalar_has_size, set_writes
+from RattleMiniProof.Objects.Typing use
+    aggregate_type, array_is_vector, size_of_value, vector_is_array
+from RattleMiniProof.Operands.Reading use
+    home_is_beside, local_found, reads, sees_others, source_found
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Simple.Aggregates use builds, on_x86
+from RattleMiniProof.Simple.Claims use IsSimple
+from RattleMiniProof.Simple.Computed use IsComputed, computed_gives
+from RattleMiniProof.Simple.Vectors.Lanes use
+    array_facts, in_lane, is_read_in_lane, reads_lane, top_bit_is, vector_facts
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lanes that only give values
+
+abbrev ArePure : List (Option Action) → Type 0
+ArePure [] = Unit
+ArePure (first ∷ rest) =
+    ((action : Action) → first ≡ some action → (value : Value) × (action ≡ ret value))
+    × ArePure rest
+
+abbrev Gave : List (Option Action) → List Value → Type 0
+Gave [] [] = Unit
+Gave (first ∷ rest) (value ∷ values) = (first ≡ gives value) × Gave rest values
+Gave _ _ = ⊥
+
+runs_lanes :
+    {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {frames : List Stack.Frame} {h : Heap} {pc : ℕ} {s : Core} (lanes : List (Option Action))
+    (next : List Value → Computation)
+    → ArePure lanes
+    → ((values : List Value) → Gave lanes values → At this goal frames (next values) h pc s)
+    → At this goal frames (run_actions lanes >>= next) h pc s
+runs_lanes [] next _ rest = along (pure-bind [] next) (rest [] tt)
+runs_lanes (none ∷ _) next _ _ = regrouped _ _ next (no_action _)
+runs_lanes (some action ∷ lanes) next pure rest =
+    let (value, same) = pure.0 action refl in
+    rw same (
+      regrouped _ _ next (
+        giving _ value (
+          regrouped _ _ next (
+            runs_lanes lanes _ pure.1 λ values gave.
+              along (pure-bind (value ∷ values) next)
+                (rest (value ∷ values) (ap some same, gave))))))
+
+pick_value : {scene : Scene} {test : Word} (a b : Word) (holds : Bool)
+    → Is scene test (bit holds)
+    → value_in scene (pick test a b) ≡ cond holds (value_in scene a) (value_in scene b)
+unfolding pick value_of
+pick_value {test} _ _ true is_test =
+    by_test (is_zero test) (λ never. absurd (omega only (zero_is never is_test)))
+      λ is_not. rw (is_not, is_test.has_value)
+pick_value {test} _ _ false is_test =
+    by_test (is_zero test) (λ is. rw is) λ is_not. rw (is_not, is_test.has_value)
+
+picked_gives : {scene : Scene} {test : Word} {a b : Number} {size bits : ℕ} (holds : Bool)
+    → Is scene test (bit holds)
+    → (holds ≡ true → Gives scene size a bits)
+    → (holds ≡ false → Gives scene size b bits)
+    → Gives scene size (picked test a b) bits
+unfolding picked
+picked_gives {a} {b} true is_test first _ =
+    let it = first refl in
+    let low = pick_by true is_test (λ _. itself it.low) λ never. absurd (cc only never) in
+    record {
+      low = low.can_compute;
+      high = λ long.
+          (pick_by true is_test (λ _. itself (it.high long))
+            λ never. absurd (cc only never)).can_compute;
+      has_bits =
+          rw (pick_value a.low b.low true is_test, pick_value a.high b.high true is_test)
+            it.has_bits;
+    }
+picked_gives {a} {b} false is_test _ second =
+    let it = second refl in
+    let low = pick_by false is_test (λ never. absurd (cc only never)) λ _. itself it.low in
+    record {
+      low = low.can_compute;
+      high = λ long.
+          (pick_by false is_test (λ never. absurd (cc only never))
+            λ _. itself (it.high long)).can_compute;
+      has_bits =
+          rw (pick_value a.low b.low false is_test, pick_value a.high b.high false is_test)
+            it.has_bits;
+    }
+
+all_ones_bits : (ty : IntTy) (holds : Bool)
+    → (0 % 2 ^ 128 + (2 ^ 128 - bit holds % 2 ^ 128)) % 2 ^ 128 % 256 ^ (width ty / 8)
+      ≡ to_bits ty (from_bits ty (cond holds (2 ^ width ty - 1) 0)) % 256 ^ (width ty / 8)
+all_ones_bits u8 true = refl
+all_ones_bits u8 false = refl
+all_ones_bits _ true = refl
+all_ones_bits _ false = refl
+
+is_flag : (holds : Bool) → RattleLanguage.Value.fits u8 (pos (bit holds)) ≡ true
+is_flag true = refl
+is_flag false = refl
+
+flag_bits : (holds : Bool) → bit holds % 256 ≡ to_bits u8 (pos (bit holds)) % 256
+flag_bits true = refl
+flag_bits false = refl
+
+ret_injective : (a b : Value) → ◌≡◌ {A = Action} (ret a) (ret b) → a ≡ b
+ret_injective a _ same = ap {B = Value} (λ (it : Action). elim it [ ret v ↦ v | _ ↦ a ]) same
+
+mod _ {linked : Linked} {this : Activation linked} (view : View this) (target : Local)
+    (locals : Locals)
+    (sees : (index : Local) → eqb index target ≡ false → view.locals index ≡ locals index)
+    (destination : Ty) (count lane : ℕ) where
+  abbrev IsDone : Number → Action → Type 0
+  IsDone = IsComputed (PublicIn this view.h.memory) (scene_in view)
+
+  lane_computes : (rvalue : Rvalue) (result : Number) (action : Action)
+      → RattleMini.Statements.Vectors.in_lane this.context this.plan this.host.places target lane
+          rvalue
+        ≡ some result
+      → Mir.in_lane this.context locals destination 0 rvalue count lane ≡ some action
+      → IsDone result action
+  lane_computes rvalue result action found is_action =
+      by_test (works_on_lanes rvalue)
+        (λ works.
+          computed_gives this.context (in_lane count lane locals) _ _ _ rvalue result action
+            (on_x86 this) (reads_lane view target locals sees count lane) found
+            (rw works at is_action))
+        λ fails. absurd (cc only (rw fails at is_action))
+
+  spreads : (ty : Ty) (it : Number) (inner action : Action)
+      → IsDone it inner
+      → as_all_ones ty inner ≡ some action
+      → IsDone (difference (literal 0) (extended u8 it)) action
+  spreads (Ty.int ty) it (ret (bool holds)) action done is_action =
+      let same = ret_injective _ _ done.is_value in
+      let gives : Gives (scene_in view) 1 it (bit holds) = rw (← same) at done.gives in
+      let exact = extended_means u8 (pos (bit holds)) (is_flag holds) (record {
+        low = gives.low;
+        high = gives.high;
+        has_bits = gives.has_bits ∙ flag_bits holds;
+      }) in
+      record {
+        value = int ty (from_bits ty (cond holds (2 ^ width ty - 1) 0));
+        n = _;
+        is_value = sym (some-injective _ _ is_action);
+        is_number = refl;
+        is_public = tt;
+        gives =
+            gives_of_long (width ty / 8) (difference_is (literal_is 0) exact)
+              (all_ones_bits ty holds);
+      }
+  spreads _ _ _ _ _ never = absurd (cc only never)
+
+  all_ones_computes : (ty : Ty) (test : Rvalue) (result : Number) (action : Action)
+      → all_ones this.context this.plan this.host.places target lane test ≡ some result
+      → bind (Mir.in_lane this.context locals destination 0 test count lane) (as_all_ones ty)
+        ≡ some action
+      → IsDone result action
+  all_ones_computes ty test result action found is_action =
+      let (it, is_it, same) =
+        bind_found
+          (RattleMini.Statements.Vectors.in_lane this.context this.plan this.host.places target lane
+            test)
+          _ found in
+      let (inner, is_inner, spread) =
+        bind_found (Mir.in_lane this.context locals destination 0 test count lane) _ is_action in
+      rw (← some-injective _ _ same)
+        (spreads ty it inner action (lane_computes test it inner is_it is_inner) spread)
+
+  copies : (ty : Ty) (a : Operand) (result : Number) (value : Value)
+      → RattleMini.Statements.Vectors.in_lane this.context this.plan this.host.places target lane
+          (Syntax.operand a)
+        ≡ some result
+      → Mir.read_lane_as this.context locals destination 0 ty a count lane ≡ some value
+      → IsDone result (ret value)
+  unfolding RattleMini.Statements.Scalars.computed
+  copies ty a result value found is_value =
+      let (own, is_lane, typed) =
+        bind_found (Mir.read_lane this.context locals destination 0 a count lane) _ is_value in
+      let (_, _, more) =
+        bind_found ((lane_reader this.context this.plan this.host.places target lane).type a) _
+          found in
+      let (number, is_number, _) =
+        bind_found (lane_number this.context this.plan this.host.places target lane a) _ more in
+      let is_read =
+        is_read_in_lane view target locals sees count lane a number own is_number is_lane
+        ∙ ap some (only_if_found _ own typed).1 in
+      computed_gives this.context (in_lane count lane locals) _ _ _ (Syntax.operand a) result
+        (ret value) (on_x86 this) (reads_lane view target locals sees count lane) found
+        (ap (λ it. bind it gives) is_read)
+
+  abbrev selecting : Ty → (mask a b : Operand) → Option Action
+  selecting ty mask a b =
+      bind (Mir.is_active this.context locals destination 0 (top_bits mask) count lane) λ active.
+        bind (Mir.read_lane_as this.context locals destination 0 ty a count lane) λ x.
+          bind (Mir.read_lane_as this.context locals destination 0 ty b count lane)
+            λ y. gives (cond active x y)
+
+  select_computes : (ty : Ty) (mask a b : Operand) (result : Number) (action : Action)
+      → selected this.context this.plan this.host.places target lane mask a b ≡ some result
+      → selecting ty mask a b ≡ some action
+      → IsDone result action
+  select_computes ty mask a b result action found is_action =
+      let (test, is_test, more) =
+        bind_found (top_bit this.context this.plan this.host.places target lane mask) _ found in
+      let (first, is_first, further) =
+        bind_found
+          (RattleMini.Statements.Vectors.in_lane this.context this.plan this.host.places target lane
+            (Syntax.operand a))
+          _ more in
+      let (second, is_second, same) =
+        bind_found
+          (RattleMini.Statements.Vectors.in_lane this.context this.plan this.host.places target lane
+            (Syntax.operand b))
+          _ further in
+      let (active, is_active, reading) =
+        bind_found (Mir.is_active this.context locals destination 0 (top_bits mask) count lane) _
+          is_action in
+      let (x, is_x, last) =
+        bind_found (Mir.read_lane_as this.context locals destination 0 ty a count lane) _ reading in
+      let (y, is_y, gave) =
+        bind_found (Mir.read_lane_as this.context locals destination 0 ty b count lane) _ last in
+      let (held, is_held, is_top) =
+        bind_found (Mir.read_lane this.context locals destination 0 mask count lane) _ is_active in
+      let flag =
+        top_bit_is view target locals sees count lane mask test held active is_test is_held
+          λ _ _ is_int. ap Mir.top_bit (sym is_int) ∙ is_top in
+      rw (← some-injective _ _ same, ← some-injective _ _ gave)
+        (chosen active flag (copies ty a first x is_first is_x)
+          (copies ty b second y is_second is_y))
+    where
+      chosen : {test : Word} {first second : Number} {x y : Value} (active : Bool)
+          → Is (scene_in view) test (bit active)
+          → IsDone first (ret x)
+          → IsDone second (ret y)
+          → IsDone (picked test first second) (ret (cond active x y))
+      chosen true flag done _ = record {
+        value = done.value;
+        n = done.n;
+        is_value = done.is_value;
+        is_number = done.is_number;
+        is_public = done.is_public;
+        gives = picked_gives true flag (λ _. done.gives) λ never. absurd (cc only never);
+      }
+      chosen false flag _ done = record {
+        value = done.value;
+        n = done.n;
+        is_value = done.is_value;
+        is_number = done.is_number;
+        is_public = done.is_public;
+        gives = picked_gives false flag (λ never. absurd (cc only never)) λ _. done.gives;
+      }
+
+-- ## Masks
+
+abbrev flag_of : Value → Option Bool
+flag_of = elim [ bool holds ↦ some holds | other ↦ Mir.top_bit other ]
+
+flags_are :
+    (scene : Scene) (values : List Value) (active : List Bool) (word : ℕ → Option Word)
+    (words : List Word)
+    → each_of (length values) word ≡ some words
+    → traverse flag_of values ≡ some active
+    → ((lane : ℕ) (it : Word) (value : Value) (holds : Bool)
+        → word lane ≡ some it
+        → get_elem? values lane ≡ some value
+        → flag_of value ≡ some holds
+        → Is scene it (bit holds))
+    → Is scene (as_bits words) (bitmask active % 2 ^ 64)
+flags_are _ [] active _ words found are_active _ =
+    rw (← some-injective [] words found, ← some-injective [] active are_active) (number_is 0)
+flags_are scene (value ∷ values) active word words found are_active each =
+    let counted : length (value ∷ values) ≡ suc (length values) = omega in
+    let (first, is_first, more) =
+      bind_found (word 0) _ (ap (λ n. each_of n word) (sym counted) ∙ found) in
+    let (rest, are_rest, same) =
+      bind_found (each_of (length values) λ lane. word (suc lane)) _ more in
+    let (holds, is_holds, later) = bind_found (flag_of value) _ are_active in
+    let (others, are_others, is_active) = bind_found (traverse flag_of values) _ later in
+    let earlier =
+      flags_are scene values others (λ lane. word (suc lane)) rest are_rest are_others
+        λ lane. each (suc lane) in
+    rw (← some-injective (first ∷ rest) words same,
+        ← some-injective (holds ∷ others) active is_active)
+      (is_also omega (
+        plus_is (each 0 first value holds is_first refl is_holds)
+          (binary_is shift_left tt earlier (number_is 1))))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {h : Heap}
+    {s : Core} (now : Poised this scope locals h s) (target : Local) (home : Home)
+    (is_home : this.plan.home target ≡ some home) where
+  abbrev Later : (Scene → Type 0) → Type 0
+  Later =
+      Always this.context.declarations (encoding_in this h.memory) (scene_at now)
+        (home_address this home) home.size
+
+  abbrev Computes : (ℕ → Option Number) → (ℕ → Option Action) → Type 0
+  Computes number action =
+      (lane : ℕ) (result : Number) (it : Action)
+      → number lane ≡ some result
+      → action lane ≡ some it
+      → Later λ scene. IsComputed (PublicIn this h.memory) scene result it
+
+  computes : (number : ℕ → Option Number) (action : ℕ → Option Action)
+      → ((view : View this)
+          → ((index : Local) → eqb index target ≡ false → view.locals index ≡ locals index)
+          → (lane : ℕ) (result : Number) (it : Action) → number lane ≡ some result
+          → action lane ≡ some it
+          → IsComputed (PublicIn this view.h.memory) (scene_in view) result it)
+      → Computes number action
+  computes _ _ each lane result it found is_it bytes are_bytes same =
+      let (view, same_heap, has_locals, is_scene) =
+        sees_others now target home is_home bytes are_bytes same in
+      subst (λ scene. IsComputed (PublicIn this h.memory) scene result it) is_scene
+        (subst (λ (own : Heap). IsComputed (PublicIn this own.memory) (scene_in view) result it)
+          same_heap
+          (each view (λ index differs. rw (has_locals, differs)) lane result it found is_it))
+
+  sets : (result : Number) (value : Value)
+      → Later (λ scene. IsComputed (PublicIn this h.memory) scene result (ret value))
+      → CanWrite this.context.declarations
+          (encoding_in this h.memory)
+          (scene_at now)
+          (home_address this home)
+          home.size
+          (λ part. set part result)
+          value
+  sets result value done bytes are_bytes same to address room command found is_of has_room is_at
+        inside =
+      let declarations = this.context.declarations in
+      let it = done bytes are_bytes same in
+      let is_value = ret_injective _ _ it.is_value in
+      let is_number = ap RattleMiniProof.Objects.Scalars.number_of is_value ∙ it.is_number in
+      let sized : room ≡ scalar_size value = some-injective _ _ (
+        sym has_room
+        ∙ scalar_has_size declarations (on_x86 this) (Described this) h.memory value to.type it.n
+            is_number is_of) in
+      rw sized (
+        set_writes declarations (on_x86 this) (Described this) h.memory _ to result command address
+          value it.n found is_of is_number (rw is_value it.is_public) is_at
+          (λ a low high.
+            can_write_home now home (home_facts this target home is_home) a
+              (omega only (low, inside)) (omega only (high, inside, sized)))
+          (rw is_value it.gives))
+
+  lanes_write :
+      (count : ℕ) (number : ℕ → Option Number) (action : ℕ → Option Action) (numbers : List Number)
+      → Computes number action
+      → each_of count number ≡ some numbers
+      → ArePure (for_lanes count action)
+        × ((values : List Value)
+            → Gave (for_lanes count action) values
+            → EachWrites
+                (CanWrite this.context.declarations
+                  (encoding_in this h.memory)
+                  (scene_at now)
+                  (home_address this home)
+                  home.size)
+                (map (λ it part. set part it) numbers)
+                values)
+  lanes_write zero _ _ numbers _ found =
+      rw (← some-injective [] numbers found)
+        (tt, elim [ [] ↦ λ _. tt | _ ∷ _ ↦ λ never. absurd never ])
+  lanes_write (suc count) number action numbers each found =
+      let (first, is_first, more) = bind_found (number 0) _ found in
+      let (rest, are_rest, same) = bind_found (each_of count λ lane. number (suc lane)) _ more in
+      let later =
+        lanes_write count (λ lane. number (suc lane)) (λ lane. action (suc lane)) rest
+          (λ lane. each (suc lane)) are_rest in
+      rw (← some-injective (first ∷ rest) numbers same)
+        ((λ it is_it.
+              let done =
+                each 0 first it is_first is_it s.bytes now.well_formed.has_bytes λ _ _. refl in
+              (done.value, done.is_value),
+            later.0),
+          elim [
+            | [] ↦ λ never. absurd never
+            | value ∷ values ↦ λ gave.
+                (sets first value (each 0 first (ret value) is_first gave.0), later.1 values gave.1)
+          ])
+
+  abbrev IsCarriedOut : Command → Plan → Type 0
+  IsCarriedOut command plan =
+      ArePure plan.lanes
+      × ((values : List Value)
+          → Gave plan.lanes values
+          → WritesHome now command home (plan.result values))
+
+  mod _ (destination : Ty) (is_type : concrete this.context destination ≡ some home.type) where
+    by_type :
+        (own : Concrete) (number : ℕ → Option Number) (action : Ty → ℕ → ℕ → Option Action)
+        (command : Command) (plan : Plan)
+        → home.type ≡ own
+        → make this.context this.plan this.host.places target (object_of home) number ≡ some command
+        → Mir.build this.context locals destination 0 action ≡ some plan
+        → ((ty : Ty) (count : ℕ) → Computes number (action ty count))
+        → IsCarriedOut command plan
+    unfolding make
+    by_type (simd_of (scalar ty) count) number action command plan same made planned each =
+        let (numbers, are_numbers, built) = bind_found (each_of count number) _ (rw same at made) in
+        let lanes =
+          lanes_write count number (action ty count) numbers (each ty count) are_numbers in
+        rw (← some-injective _ plan (rw (is_type, same) at planned)) (lanes.0,
+          λ values gave.
+            builds now target home is_home 0 _ (simd_of (scalar ty) count) values command
+              (rw same built) λ _ _. lanes.1 values gave)
+    by_type _ _ _ _ _ same _ planned _ = absurd (cc only (rw (is_type, same) at planned))
+
+    just_writes : (command : Command) (value : Value) (plan : Plan)
+        → Mir.just value ≡ some plan
+        → WritesHome now command home value
+        → IsCarriedOut command plan
+    just_writes _ _ plan same writes = rw (← some-injective _ plan same) (tt, λ _ _. writes)
+
+    converts : (a : Operand) (command : Command) (old new : Value)
+        → convert this.context this.plan this.host.places (object_of home) a ≡ some command
+        → Meaning.read this.context locals a ≡ some old
+        → ((ty : Concrete) (actual : ℕ → ℕ)
+            → IsOf this.context.declarations old ty
+            → IsOf this.context.declarations new home.type
+            → ((i : ℕ) → actual i < 256)
+            → Holds this.context.declarations (encoding_in this h.memory) old actual
+            → Holds this.context.declarations (encoding_in this h.memory) new actual)
+        → WritesHome now command home new
+    converts a command old new found is_read holds is_of =
+        let declarations = this.context.declarations in
+        let (from, is_source, more) =
+          bind_found (source this.context this.plan this.host.places a) _ found in
+        let (room, has_room, further) = bind_found (size declarations from.type) _ more in
+        let (own, has_own, last) = bind_found (size declarations home.type) _ further in
+        let (_, passes, moves) = bind_found (only_if (eqb room own) tt) _ last in
+        let (index, is_copy, has, same) = source_found (view_of now) a from old is_source is_read in
+        let facts = home_facts this target home is_home in
+        let place = home_facts this index has.home has.is_home in
+        let sized : has.home.size ≡ home.size =
+          grind_qf only ((only_if_found (eqb room own) tt passes).0,
+            some-injective own home.size (sym has_own ∙ facts.has_size),
+            some-injective room has.home.size (sym (rw same at has_room) ∙ place.has_size)) in
+        move_writes declarations _ (scene_at now) (object_of home) from command _
+          (home_address this has.home) home.size new moves facts.has_size is_of
+          (home_is this h s.bytes now.well_formed.has_bytes home facts)
+          (rw same (home_is this h s.bytes now.well_formed.has_bytes has.home place))
+          (can_write_home now home facts) (rw (← sized) ((view_of now).can_read has.home place))
+          (omega only (sized,
+            home_is_beside {this = this} a target home is_home index has.home is_copy has.is_home))
+          (holds has.home.type _ (value_is_of this has) is_of (λ _. now.well_formed.has_bytes _)
+            has.holds)
+
+    masks :
+        (a : Operand) (command : Command) (count : ℕ) (words : List Word) (whole : Value)
+        (it : Mir.Vector) (active : List Bool)
+        → bind (type_of this.context this.plan this.host.places a) lane_count ≡ some count
+        → each_of count (λ lane. top_bit this.context this.plan this.host.places target lane a)
+          ≡ some words
+        → set (object_of home) (RattleMini.Numbers.of_word (as_bits words)) ≡ some command
+        → Meaning.read this.context locals a ≡ some whole
+        → Mir.as_vector whole ≡ some it
+        → traverse flag_of it.values ≡ some active
+        → WritesHome now command home (int u64 (pos (bitmask active)))
+    masks a command count words (aggregate (simd_of (scalar kind) n) variant fields) it active
+          has_count are_words sets_it is_read is_vector are_active is_of =
+        let declarations = this.context.declarations in
+        let whole = aggregate (simd_of (scalar kind) n) variant fields in
+        let (ty, is_ty, counted) =
+          bind_found (type_of this.context this.plan this.host.places a) lane_count has_count in
+        let typed = (reads (view_of now)).type a ty whole is_ty is_read in
+        let same = aggregate_type declarations _ ty variant fields typed in
+        let is_count : n ≡ count = some-injective _ _ (rw (← same) at counted) in
+        let has_length =
+          (vector_facts declarations (scalar kind) n variant fields (rw (← same) at typed)).1 in
+        let values = from_values fields in
+        let is_whole : eqb (length values) (length values) ≡ true = grind_qf in
+        let is_mask =
+          flags_are (scene_at now) values active _ words (rw (has_length, is_count) are_words)
+            (ap (traverse flag_of)
+                (ap (λ (found : Mir.Vector). found.values) (some-injective _ _ is_vector))
+              ∙ are_active)
+            λ lane word value holds is_word is_value is_flag_of.
+              top_bit_is (view_of now) target locals (λ _ _. refl) (length values) lane a word value
+                holds is_word (rw (is_read, is_whole) is_value)
+                λ _ _ is_int. ap flag_of (sym is_int) ∙ is_flag_of in
+        let facts = home_facts this target home is_home in
+        let result = int u64 (pos (bitmask active)) in
+        let sized : home.size ≡ 8 = some-injective _ _ (
+          sym facts.has_size
+          ∙ scalar_has_size declarations (on_x86 this) (Described this) h.memory result home.type _
+              refl is_of) in
+        rw sized (
+          set_writes declarations (on_x86 this) (Described this) h.memory (scene_at now)
+            (object_of home) _ command _ result _ sets_it is_of refl tt
+            (home_is this h s.bytes now.well_formed.has_bytes home facts)
+            (rw sized at (can_write_home now home facts))
+            (gives_of_long 8 (word_is_long is_mask) omega))
+    masks _ _ _ _ _ _ _ _ _ _ _ never _ _ = absurd (cc only never)
+
+    from_an_array : (a : Operand) (command : Command) (plan : Plan) (value : Value)
+        → convert this.context this.plan this.host.places (object_of home) a ≡ some command
+        → Meaning.read this.context locals a ≡ some value
+        → plan_for this.context locals destination 0 (from_array a) ≡ some plan
+        → IsCarriedOut command plan
+    from_an_array a command plan (aggregate (array_of lane count) variant values) found is_read
+          planned =
+        let declarations = this.context.declarations in
+        just_writes command _ plan (rw is_read at planned) (
+          converts a command _ _ found is_read λ ty actual old new are_bytes holds.
+            let own = aggregate_type declarations _ ty variant values old in
+            let other = aggregate_type declarations _ home.type 0 values new in
+            array_is_vector declarations (on_x86 this) (Described this) h.memory lane count values
+              actual are_bytes (rw (← other) at new)
+              (rw (array_facts declarations lane count variant values (rw (← own) at old)) at
+                holds))
+    from_an_array _ _ _ _ _ is_read planned = absurd (cc only (rw is_read at planned))
+
+    to_an_array : (a : Operand) (command : Command) (plan : Plan) (value : Value)
+        → convert this.context this.plan this.host.places (object_of home) a ≡ some command
+        → Meaning.read this.context locals a ≡ some value
+        → plan_for this.context locals destination 0 (to_array a) ≡ some plan
+        → IsCarriedOut command plan
+    to_an_array a command plan (aggregate (simd_of lane count) variant values) found is_read
+          planned =
+        let declarations = this.context.declarations in
+        just_writes command _ plan (rw is_read at planned) (
+          converts a command _ _ found is_read λ ty actual old new are_bytes holds.
+            let own = aggregate_type declarations _ ty variant values old in
+            let other = aggregate_type declarations _ home.type 0 values new in
+            vector_is_array declarations (on_x86 this) (Described this) h.memory lane count values
+              actual are_bytes (rw (← other) at new)
+              (rw (vector_facts declarations lane count variant values (rw (← own) at old)).0 at
+                holds))
+    to_an_array _ _ _ _ _ is_read planned = absurd (cc only (rw is_read at planned))
+
+    carries_out : (op : VectorOp) (command : Command) (plan : Plan)
+        → vector this.context this.plan this.host.places target (object_of home) op ≡ some command
+        → plan_for this.context locals destination 0 op ≡ some plan
+        → IsCarriedOut command plan
+    unfolding vector
+    carries_out (from_array a) command plan found planned =
+        let (value, is_read, _) = bind_found (Meaning.read this.context locals a) _ planned in
+        from_an_array a command plan value found is_read planned
+    carries_out (to_array a) command plan found planned =
+        let (value, is_read, _) = bind_found (Meaning.read this.context locals a) _ planned in
+        to_an_array a command plan value found is_read planned
+    carries_out (each_lane rvalue) command plan found planned =
+        by_type home.type _ _ command plan refl found planned λ _ count.
+          computes _ _
+            λ view sees lane. lane_computes view target locals sees destination count lane rvalue
+    carries_out (all_ones_if test) command plan found planned =
+        by_type home.type _ _ command plan refl found planned λ ty count.
+          computes _ _ λ view sees lane.
+            all_ones_computes view target locals sees destination count lane ty test
+    carries_out (select (top_bits mask) a b) command plan found planned =
+        by_type home.type _ _ command plan refl found planned λ ty count.
+          computes _ _ λ view sees lane.
+            select_computes view target locals sees destination count lane ty mask a b
+    carries_out (to_bitmask a) command plan found planned =
+        let (count, has_count, more) =
+          bind_found (bind (type_of this.context this.plan this.host.places a) lane_count) _
+            found in
+        let (words, are_words, sets_it) =
+          bind_found
+            (each_of count λ lane. top_bit this.context this.plan this.host.places target lane a) _
+            more in
+        let (active, is_active, last) =
+          bind_found
+            (bind (Mir.read_vector this.context locals destination 0 a)
+              λ (it : Mir.Vector). traverse flag_of it.values)
+            _ planned in
+        let (it, is_it, are_active) =
+          bind_found (Mir.read_vector this.context locals destination 0 a) _ is_active in
+        let (whole, is_read, is_vector) =
+          bind_found (Meaning.read this.context locals a) Mir.as_vector is_it in
+        by_test (leb (length active) 64)
+          (λ fits. just_writes command _ plan (rw fits at last) (
+            masks a command count words whole it active has_count are_words sets_it is_read
+              is_vector are_active))
+          λ fails. absurd (cc only (rw fails at last))
+    carries_out _ _ _ never _ = absurd (cc only never)
+
+has_no_nans :
+    {linked : Linked} (this : Activation linked) (target : Local) (to : Object) (op : VectorOp)
+    (command : Command)
+    → vector this.context this.plan this.host.places target to op ≡ some command
+    → Mir.becomes_bytes op ≡ none
+unfolding vector
+has_no_nans _ _ _ (Syntax.reinterpret _) _ never = absurd (cc only never)
+has_no_nans _ _ _ (Syntax.masked_store _ _ _) _ never = absurd (cc only never)
+has_no_nans _ _ _ (Syntax.scatter _ _ _) _ never = absurd (cc only never)
+has_no_nans _ _ _ _ _ _ = refl
+
+pub vector_is_simple :
+    {linked : Linked} (this : Activation linked) (scope : Scope this) (target : Local)
+    (op : VectorOp)
+    → IsSimple this scope (Syntax.vector target op)
+unfolding simple
+vector_is_simple this scope target op command found goal locals h pc s rest ready next =
+    let (to, is_local, compiled) =
+      bind_found (local this.context this.plan this.host.places target) _ found in
+    let (home, is_home, same) = local_found {this = this} target to is_local in
+    let (ty, _, listed, is_type, _, _, _, _) = this.is_planned.is_home target home is_home in
+    poised ready.registers ready.frame λ now. rw (has_no_nans this target to op command compiled) (
+      regrouped _ _ rest (
+        along (pure-bind 0 _) (
+          regrouped _ _ rest (
+            unless_fault _ λ plan planned.
+              let done =
+                carries_out now target home is_home ty is_type op command plan (rw same at compiled)
+                  (rw listed at planned) in
+              regrouped _ _ rest (
+                runs_lanes plan.lanes _ done.0 λ values gave.
+                  finishes now target home command (plan.result values) rest is_home
+                    (done.1 values gave) λ changed owed. next changed h s owed)))))

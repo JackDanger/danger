@@ -1,0 +1,695 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Making, reading and unifying types. A method that has no comment is that of `Inference`.
+
+ghost {
+  from Rattle.typeck.specs.Ids use CanMake, Grows, HasHead, HasItem, HasTrait, HasTy, HasTys, Makes
+};
+ghost { from Rattle.types.specs.Arity use HasChild, least_made };
+ghost { from Rattle.types.specs.Known use AreEnough };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::Context;
+use base::{ItemId, SmallVec};
+use types::proved::Inference;
+use types::{Access, Head, Item, ItemKind, LangItem, Level, Lifetime, Origin, Ty, UnknownKind};
+use walk::{Preorder, Seen};
+
+impl Context<'_> {
+    #[inline]
+    pub(crate) fn unit(&self) -> Ty
+        ensures { HasTy self.now result }
+    {
+        self.common.unit
+    }
+
+    #[inline]
+    pub(crate) fn boolean(&self) -> Ty
+        ensures { HasTy self.now result }
+    {
+        self.common.boolean
+    }
+
+    #[inline]
+    pub(crate) fn never(&self) -> Ty
+        ensures { HasTy self.now result }
+    {
+        self.common.never
+    }
+
+    // Reading
+
+    #[inline]
+    pub(crate) fn head(&self, ty: Ty) -> Head
+        requires { HasTy self.now ty }
+        ensures { HasHead self.now result }
+    {
+        self.inference.head(ty)
+    }
+
+    #[inline]
+    pub(crate) fn children(&self, ty: Ty) -> &[Ty]
+        requires { HasTy self.now ty }
+        ensures { HasTys self.now result.now }
+    {
+        self.inference.children(ty)
+    }
+
+    #[inline]
+    pub(crate) fn node(&self, ty: Ty) -> (Head, &[Ty])
+        requires { HasTy self.now ty }
+        ensures {
+            CanMake self.now result.0 (length result.1.now)
+            × HasTys self.now result.1.now
+            × (least_made result.0 ≤ length result.1.now)
+        }
+    {
+        self.inference.node(ty)
+    }
+
+    #[inline]
+    pub(crate) fn as_reference(&self, ty: Ty) -> Option<(Access, Ty)>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (λ it. HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Reference(access) => Some((access, children[0])),
+            _ => None,
+        }
+    }
+
+    /// With whether it is mutable.
+    #[inline]
+    pub(crate) fn as_pointer(&self, ty: Ty) -> Option<(bool, Ty)>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (λ it. HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Pointer { is_mutable } => Some((is_mutable, children[0])),
+            _ => None,
+        }
+    }
+
+    /// Its element and its length.
+    #[inline]
+    pub(crate) fn as_array(&self, ty: Ty) -> Option<(Ty, Ty)>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (λ it. HasTy self.now it.0 × HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Array => Some((children[0], children[1])),
+            _ => None,
+        }
+    }
+
+    /// Its trait and its `Self`, which a `dyn`'s bound lacks.
+    #[inline]
+    pub(crate) fn as_bound(&self, ty: Ty) -> Option<(base::ItemId, Ty)>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (λ it. HasTrait self.now it.0 × HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Bound {
+                trait_id,
+                has_self: true,
+                ..
+            } => Some((trait_id, children[0])),
+            _ => None,
+        }
+    }
+
+    /// A closure's signature.
+    #[inline]
+    pub(crate) fn as_closure(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (HasTy self.now) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Closure(_) => Some(children[0]),
+            _ => None,
+        }
+    }
+
+    /// How many lifetimes it binds, and its result.
+    pub(crate) fn as_function(&self, ty: Ty) -> Option<(u32, Ty)>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (λ it. HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Function { binds, .. } => Some((binds, children[0])),
+            _ => None,
+        }
+    }
+
+    /// It is a flaw if there are fewer than `first`.
+    pub(crate) fn children_from(&self, ty: Ty, first: usize) -> &[Ty]
+        requires { HasTy self.now ty }
+        ensures { HasTys self.now result.now }
+    {
+        let children = self.children(ty);
+        if first > children.len() {
+            self.note_flaw();
+            return children;
+        }
+        &children[first..]
+    }
+
+    /// It is a flaw if there is no such child.
+    #[inline]
+    pub(crate) fn child(&self, ty: Ty, index: usize) -> Ty
+        requires { HasTy self.now ty }
+        ensures { HasTy self.now result }
+    {
+        self.type_at(self.children(ty), index)
+    }
+
+    /// It is a flaw if there is none.
+    #[inline]
+    pub(crate) fn type_at(&self, types: &[Ty], index: usize) -> Ty
+        requires { HasTys self.now types.now }
+        ensures { HasTy self.now result }
+    {
+        if index >= types.len() {
+            self.note_flaw();
+            return self.unit();
+        }
+        types[index]
+    }
+
+    #[inline]
+    pub(crate) fn lifetimes(&self, ty: Ty) -> &[Lifetime]
+        requires { HasTy self.now ty }
+    {
+        self.inference.lifetimes(ty)
+    }
+
+    pub(crate) fn levels(&self, ty: Ty) -> &[Option<Level>]
+        requires { HasTy self.now ty }
+    {
+        self.inference.levels(ty)
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&self, ty: Ty) -> Ty
+        requires { HasTy self.now ty }
+        ensures { HasTy self.now result }
+    {
+        self.inference.resolve(ty)
+    }
+
+    #[inline]
+    pub(crate) fn unknown_kind(&self, ty: Ty) -> Option<UnknownKind>
+        requires { HasTy self.now ty }
+    {
+        self.inference.unknown_kind(ty)
+    }
+
+    #[inline]
+    pub(crate) fn is_too_large(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.inference.is_too_large(ty, self.items().limits())
+    }
+
+    #[inline]
+    pub(crate) fn has_error(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.inference.has_error(ty)
+    }
+
+    #[inline]
+    pub(crate) fn has_unknown(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.inference.has_unknown(ty)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, ty: Ty, head: Head) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.inference.contains(ty, head)
+    }
+
+    /// Whether one of the types, or a type inside one, passes the test.
+    #[inline]
+    pub(crate) fn any_part<F: Fn(Ty) -> bool + Drop>(&self, types: &[Ty], test: F) -> bool
+        requires has { HasTys self.now types.now }
+        requires test { (part : _) → HasTy self.now part → F-Fn.pre test part }
+    {
+        let (mut parts, mut seen) = (Preorder::over(types), Seen::new());
+        while let Some(part) = parts.next() {
+            if test(part) {
+                return true;
+            }
+            if seen.is_new(self.resolve(part)) {
+                parts.enter(self.children(part));
+            }
+        }
+        false
+    }
+
+    /// `NonNull` counts as one.
+    pub(crate) fn is_raw_pointer(&self, head: Head) -> bool {
+        match head {
+            Head::Named(id) => self.lang(LangItem::NonNull) == Some(id),
+            _ => matches!(head, Head::Pointer { .. }),
+        }
+    }
+
+    /// Whether any type that has been made is a raw pointer.
+    pub(crate) fn any_is_raw_pointer(&self) -> bool {
+        let table = self.inference.table();
+        for index in 0..table.len() {
+            if self.is_raw_pointer(table.head_at(Ty::from_index(index))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether any type that has been made is private to another module.
+    pub(crate) fn any_is_private(&self) -> bool {
+        // What an unknown stands for is an entry too, and most entries name what a recent one did.
+        let (table, mut recent) = (self.inference.table(), [None; 16]);
+        for index in 0..table.len() {
+            let Some(id) = item_shown(table.head_at(Ty::from_index(index))) else {
+                continue;
+            };
+            let slot = (id.to_bits() / 0x1_0000_0000 % 16) as usize;
+            if recent[slot] != Some(id) && self.is_private(id) {
+                return true;
+            }
+            recent[slot] = Some(id);
+        }
+        false
+    }
+
+    /// What is private in one of the types, apart from their witnesses and what has been seen.
+    pub(crate) fn private_part(&self, types: &[Ty], seen: &mut Seen<Ty>) -> Option<ItemId>
+        requires { HasTys self.now types.now }
+    {
+        let (mut parts, mut implied) = (Preorder::over(types), Vec::new());
+        while let Some(part) = parts.next() {
+            if implied.contains(&part) {
+                continue;
+            }
+            if let Some(id) = self.private_head(part) {
+                return Some(id);
+            }
+            if self.head(part) == Head::Dyn {
+                self.push_implied_bounds(self.children(part), &mut implied);
+            }
+            if !matches!(
+                self.head(part),
+                Head::Impl(_) | Head::BuiltIn(_) | Head::DynTable
+            ) && seen.is_new(self.resolve(part))
+            {
+                parts.enter(self.children(part));
+            }
+        }
+        None
+    }
+
+    /// Those that a `dyn` lists only as supertraits of others.
+    fn push_implied_bounds(&self, listed: &[Ty], out: &mut Vec<Ty>)
+        requires { HasTys self.now listed.now }
+    {
+        let mut traits = Vec::new();
+        for &bound in listed {
+            if let Head::Bound { trait_id, .. } = self.head(bound) {
+                traits.push(trait_id);
+            }
+        }
+
+        let implied = resolve::implied_traits(self.items(), traits);
+        for &bound in listed {
+            if let Head::Bound { trait_id, .. } = self.head(bound)
+                && implied.contains(&trait_id)
+            {
+                out.push(bound);
+            }
+        }
+    }
+
+    #[inline]
+    fn private_head(&self, ty: Ty) -> Option<ItemId>
+        requires { HasTy self.now ty }
+    {
+        let id = item_shown(self.head(ty))?;
+        self.is_private(id).then_some(id)
+    }
+
+    fn is_private(&self, id: ItemId) -> bool {
+        let Some(item) = self.items().find(id) else {
+            return false;
+        };
+        !self.scope.can_see(item.visibility())
+            && !matches!(item.kind(), ItemKind::Type(it) if it.origin() != Origin::Written)
+    }
+
+    #[inline]
+    pub(crate) fn may_unify(&self, left: Ty, right: Ty) -> bool
+        requires { HasTy self.now left × HasTy self.now right }
+    {
+        self.inference.may_unify(left, right)
+    }
+
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.inference.is_settled()
+    }
+
+    #[inline]
+    pub(crate) fn has_named_impls(&self) -> bool {
+        self.inference.has_named_impls()
+    }
+
+    // Making
+
+    #[inline]
+    pub(crate) fn make(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
+        requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.make(head, lifetimes, children)
+    }
+
+    /// It is a flaw if there are too few arguments.
+    pub(crate) fn bound(&mut self, trait_id: base::ItemId, has_self: bool, arguments: &[Ty]) -> Ty
+        requires { HasTys self.old arguments.now }
+        ensures { Makes self.old self.new result }
+    {
+        let head = Head::Bound {
+            trait_id,
+            binds: 0,
+            has_self,
+        };
+        let counted = self
+            .scope
+            .items()
+            .counted(&self.inference, head, arguments.len());
+        self.inference.make(counted, &[], arguments)
+    }
+
+    pub(crate) fn make_with_levels(
+        &mut self,
+        head: Head,
+        lifetimes: &[Lifetime],
+        levels: &[Option<Level>],
+        children: &[Ty],
+    ) -> Ty
+        requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference
+            .make_with_levels(head, lifetimes, levels, children)
+    }
+
+    pub(crate) fn tuple(&mut self, fields: &[Ty]) -> Ty
+        requires { HasTys self.old fields.now }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.tuple(fields)
+    }
+
+    pub(crate) fn tuple_rows(&self, ty: Ty) -> SmallVec<Ty>
+        requires { HasTy self.now ty }
+        ensures { HasTys self.now result }
+    {
+        self.inference.tuple_rows(ty)
+    }
+
+    pub(crate) fn tuple_fields(&self, ty: Ty) -> SmallVec<Ty>
+        requires { HasTy self.now ty }
+        ensures { HasTys self.now result }
+    {
+        self.inference.tuple_fields(ty)
+    }
+
+    pub(crate) fn pointer_to(&mut self, signature: Ty) -> Ty
+        requires { HasTy self.old signature }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.pointer_to(signature)
+    }
+
+    pub(crate) fn pointer_parts(&self, pointer: Ty) -> SmallVec<Ty>
+        requires { HasTy self.now pointer }
+        ensures { HasTys self.now result }
+    {
+        self.inference.pointer_parts(pointer)
+    }
+
+    pub(crate) fn rest_of_tuple(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (HasTy self.now) }
+    {
+        self.inference.rest_of_tuple(ty)
+    }
+
+    #[inline]
+    pub(crate) fn leaf(&mut self, head: Head) -> Ty
+        requires { CanMake self.old head 0 }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.leaf(head)
+    }
+
+    #[inline]
+    pub(crate) fn reference(&mut self, access: Access, pointee: Ty) -> Ty
+        requires { HasTy self.old pointee }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.reference(access, pointee)
+    }
+
+    #[inline]
+    pub(crate) fn fresh(&mut self, kind: UnknownKind) -> Ty
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.fresh(kind)
+    }
+
+    #[inline]
+    pub(crate) fn fresh_arguments(&mut self, item: &Item) -> SmallVec<Ty>
+        ensures {
+            Grows self.old self.new
+            × HasTys self.new result
+            × (length result ≡ length item.now.generics.parameters)
+        }
+    {
+        self.inference.fresh_arguments(item)
+    }
+
+    #[inline]
+    pub(crate) fn bind_elided(&mut self, ty: Ty, count: &mut u32) -> Ty
+        requires { HasTy self.old ty }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.bind_elided(ty, count)
+    }
+
+    // Instantiating, which may leave new goals
+
+    #[inline]
+    pub(crate) fn instantiate(&mut self, item: &Item, declared: Ty, arguments: &[Ty]) -> Ty
+        requires {
+            HasItem self.old item.now
+            × Has item.now.table declared
+            × HasTys self.old arguments.now
+            × AreEnough item.now arguments.now
+        }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference
+            .instantiate(item.table(), declared, arguments, &mut self.goals.added)
+    }
+
+    /// The same for a function's type, with its result and then its parameters.
+    pub(crate) fn instantiate_function(
+        &mut self,
+        item: &Item,
+        declared: Ty,
+        arguments: &[Ty],
+    ) -> (Ty, SmallVec<Ty>)
+        requires {
+            HasItem self.old item.now
+            × Has item.now.table declared
+            × HasChild item.now.table declared
+            × HasTys self.old arguments.now
+            × AreEnough item.now arguments.now
+        }
+        ensures {
+            Makes self.old self.new result.0 × HasTys self.new result.1 × (1 ≤ length result.1)
+        }
+    {
+        self.inference
+            .instantiate_node(item.table(), declared, arguments, &mut self.goals.added)
+    }
+
+    /// Like `instantiate`, for a caller that can't show that it has all of the item's arguments.
+    pub(crate) fn instantiate_counting(&mut self, item: &Item, declared: Ty, arguments: &[Ty]) -> Ty
+        requires {
+            HasItem self.old item.now × Has item.now.table declared × HasTys self.old arguments.now
+        }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference
+            .instantiate_counting(item, declared, arguments, &mut self.goals.added)
+    }
+
+    #[inline]
+    pub(crate) fn generalize(
+        &mut self,
+        function: &Item,
+        first_own: u32,
+        declared: Ty,
+        arguments: &[Ty],
+    ) -> Ty
+        requires {
+            HasItem self.old function.now
+            × Has function.now.table declared
+            × HasTys self.old arguments.now
+            × AreEnough function.now arguments.now
+        }
+        ensures { Makes self.old self.new result }
+    {
+        self.inference.generalize(
+            function,
+            first_own,
+            declared,
+            arguments,
+            &mut self.goals.added,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn require_bounds(&mut self, item: &Item, arguments: &[Ty])
+        requires {
+            HasItem self.old item.now
+            × HasTys self.old arguments.now
+            × AreEnough item.now arguments.now
+        }
+        ensures { Grows self.old self.new }
+    {
+        self.inference
+            .require_bounds(item, arguments, &mut self.goals.added);
+    }
+
+    #[inline]
+    pub(crate) fn require_bounds_from(&mut self, item: &Item, first: usize, arguments: &[Ty])
+        requires {
+            HasItem self.old item.now
+            × HasTys self.old arguments.now
+            × AreEnough item.now arguments.now
+        }
+        ensures { Grows self.old self.new }
+    {
+        self.inference
+            .require_bounds_from(item, first, arguments, &mut self.goals.added);
+    }
+
+    #[inline]
+    pub(crate) fn require_outliving_types(&mut self, item: &Item, arguments: &[Ty])
+        requires {
+            HasItem self.old item.now
+            × HasTys self.old arguments.now
+            × AreEnough item.now arguments.now
+        }
+        ensures { Grows self.old self.new }
+    {
+        self.inference
+            .require_outliving_types(item, arguments, &mut self.goals.added);
+    }
+
+    pub(crate) fn is_too_large_to_infer(&mut self, ty: Ty) -> bool
+        requires { HasTy self.old ty }
+        ensures { self.new ≡ self.old }
+    {
+        let limits = self.items().limits();
+        self.inference.is_too_large_to_infer(ty, limits)
+    }
+
+    pub(crate) fn any_is_too_large_to_infer(&mut self, with_witnesses: bool) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        let limits = self.items().limits();
+        self.inference
+            .any_is_too_large_to_infer(limits, with_witnesses)
+    }
+
+    // Setting unknowns
+
+    #[inline]
+    pub(crate) fn unify(&mut self, left: Ty, right: Ty) -> bool
+        requires { HasTy self.old left × HasTy self.old right }
+        ensures { self.new ≡ self.old }
+    {
+        self.inference.unify(left, right)
+    }
+
+    #[inline]
+    pub(crate) fn change_count(&self) -> usize {
+        self.inference.change_count()
+    }
+
+    #[inline]
+    pub(crate) fn change(&self, index: usize) -> Option<(u32, Option<u32>)> {
+        self.inference.change(index)
+    }
+
+    pub(crate) fn shorten_chains(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        self.inference.shorten_chains();
+    }
+
+    /// Sets those of numbers, of the values of `?` and of jumps.
+    pub(crate) fn default_unknowns(&mut self)
+        ensures { Grows self.old self.new }
+    {
+        self.inference.default_numbers();
+        default_to(&mut self.inference, &self.goals.tried, self.common.unit);
+        default_to(
+            &mut self.inference,
+            &self.goals.diverging,
+            self.common.never,
+        );
+    }
+}
+
+/// Sets those of the types about which nothing is known.
+fn default_to(inference: &mut Inference, types: &[Ty], default: Ty)
+    requires { All (Has inference.old.table) types.now × Has inference.old.table default }
+    ensures { inference.new.table ≡ inference.old.table }
+{
+    for &ty in types {
+        if inference.unknown_kind(ty) == Some(UnknownKind::Any) {
+            inference.unify(ty, default);
+        }
+    }
+}
+
+/// A type's own item, or the trait that a `dyn` lists.
+fn item_shown(head: Head) -> Option<ItemId> {
+    match head {
+        Head::Named(id) => Some(id),
+        Head::Bound {
+            trait_id,
+            has_self: false,
+            ..
+        } => Some(trait_id),
+        _ => None,
+    }
+}

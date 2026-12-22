@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Delivery with CR4.FRED set. Every event goes to one of two entry points, for user and for
+-- kernel code, and the frame says which event it was. SDM 3A 8.3.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.{Quirk}
+use X86.Delivery.EventKind
+use X86.Delivery.EventKind.{
+  EventKind, Interrupt-faultCode, Interrupt-isDoubleFault, Interrupt-kind, Interrupt-setsExt,
+  eqEventKind,
+}
+use X86.Delivery.Gate.{
+  Delivery-errorCode, Delivery-savedFrame, Delivery-writeWords, ReturnFrame-interrupted,
+}
+use X86.Init.{
+  Bool, List, Option, [], addNat, eqBits, false, none, some, subBits, true, !◌, if◌then◌else◌, ~~~◌,
+  ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+++◌, ◌-◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Sem.Breakpoint.{currentHits, resetDue}
+use X86.Sem.ControlFlow.{addSsp, setSsp, setTracker}
+use X86.Sem.Fault.{stuckUnless}
+use X86.Sem.Registers.{gpr, setGpr, setRflags}
+use X86.Sem.SegmentLoad.{setCode, setSegment, swapGs}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBool, cpu, modifyRegs, onFault, persist, pure, quirk, raise, raiseIf, regs, startRegs,
+  usually, when, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.ShadowFrame.{pushShadowFrame, saveUserSsp}
+use X86.State.Cet.{Tracker}
+use X86.State.Debug.{Dr6-ofBits}
+use X86.State.Fred
+use X86.State.Fred.{Fred, StackLevel}
+use X86.State.Interrupt.{
+  DebugCause, DebugCause-record, ErrorIndex, Exception-withExternal, Interrupt, SoftwareKind,
+  exceptionClass as Interrupt-exceptionClass, isNmi as Interrupt-isNmi, vector as Interrupt-vector,
+}
+use X86.State.Interrupt.Exception.{debug, generalProtection, pageFault, stackFault, xfd}
+use X86.State.Mode.{Regs-awaitsEndbranch, Regs-in64BitMode, Regs-inUserMode, Regs-shadowActive}
+use X86.State.Regs.{Gpr, InterruptShadow, Regs, Seg, eqInterruptShadow}
+use X86.State.Segment
+use X86.State.Segment.{Selector-plus, Selector-toBits, ring0}
+use X86.State.Translation.{Privilege}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+
+unfoldable pub setFred : (f : Fred → Fred) (r : Regs) → Regs
+setFred f r = record r { fred = f r.fred }
+
+unfoldable pub Regs-fredSsp : (r : Regs) (level : StackLevel) → Bits 64
+Regs-fredSsp r level =
+    let own : List (Bits 2 × Bits 64) =
+      [ (1 # 2, r.fred.ssp1), (2 # 2, r.fred.ssp2), (3 # 2, r.fred.ssp3) ] in
+    Option.getD (List.lookup level own) (Table.get r.cet.plSsp ring0)
+
+-- The bits of DR6 for `cause` alone.
+unfoldable pub DebugCause-alone : (cause : DebugCause) (hits : Bits 4) (busLock : Bool) → Bits 64
+DebugCause-alone cause hits busLock =
+    let d = DebugCause-record (Dr6-ofBits (0 # 64)) hits cause in
+    Bits.zext 64 d.hits ||| Bits.ofFlags 64 [ (11, busLock), (13, d.bd), (14, d.bs) ]
+
+unfoldable pub Fred-isCall : Interrupt → Bool
+Fred-isCall (Interrupt.software SoftwareKind.interrupt _) = true
+Fred-isCall (Interrupt.software SoftwareKind.systemCall _) = true
+Fred-isCall _ = false
+
+unfoldable pub Fred-eventLevel : (f : Fred) → Interrupt → StackLevel
+Fred-eventLevel f (Interrupt.external _) = f.config.interruptLevel
+Fred-eventLevel f e =
+    if Fred-isCall e then 0 # 2 else Bits.lane f.stklvls 2 (Bits.toNat (Interrupt-vector e))
+
+unfoldable pub Fred-debugData : (cause : DebugCause) → Sem (Bits 64)
+Fred-debugData cause = do
+  start ← startRegs
+  let hits = (← currentHits start cause) &&& (← regs).debug.dr6.hits
+  pure (DebugCause-alone cause hits start.busLockDue)
+
+unfoldable pub Fred-eventData : Interrupt → Sem (Bits 64)
+Fred-eventData (Interrupt.exception (pageFault address _ _)) = pure address
+Fred-eventData (Interrupt.exception (xfd components)) = pure components
+Fred-eventData (Interrupt.exception (debug cause)) = Fred-debugData cause
+Fred-eventData (Interrupt.nmi sources) = do
+  pure (if CpuModel-has (← cpu) Feature.nmiSource then Bits.zext 64 sources else 0 # 64)
+Fred-eventData _ = pure (0 # 64)
+
+-- Whether the frame records the delay after STI. SDM 3A 8.3.2.1 and 8.3.5 agree only on
+-- hardware exceptions.
+unfoldable pub Fred-followsSti : (e : Interrupt) (nested : Bool) → Sem Bool
+Fred-followsSti e nested = do
+  if (← startRegs).interruptShadow != InterruptShadow.sti then pure false else do
+    if (Interrupt-kind e == EventKind.hardwareException && ! nested)
+          || Option.isSome (← regs).virt.injected
+        then pure true
+        else if Interrupt-isNmi e then usually Choice.fredDropsStiDelay true
+        else anyBool
+
+unfoldable pub Fred-marksNestedException : (r : Regs) (e : Interrupt) (nested : Bool) → Bool
+Fred-marksNestedException r e nested =
+    nested && (! Interrupt-isDoubleFault e || Option.isSome r.virt.injected)
+
+-- The bits saved above SS. The length is zero unless an instruction asked for the event.
+unfoldable pub Fred-eventInfo : (e : Interrupt) (nested delayed : Bool) → Sem (Bits 48)
+Fred-eventInfo e nested delayed = do
+  r ← regs
+  let length = Bits.zext 4 (r.rip - (← startRegs).rip)
+  let origin = Bits.ofFlags 8 [ (5, Regs-in64BitMode r), (6, Fred-marksNestedException r e nested) ]
+  pure (
+      length
+      +++ origin
+      +++ Bits.ofNat 4 (EventKind.number (Interrupt-kind e))
+      +++ Bits.zext 16 (Interrupt-vector e)
+      +++ Bits.ofFlags 16
+          [ (0, delayed), (1, Fred-isCall e), (2, Interrupt-kind e == EventKind.nmi) ])
+
+-- The bits saved above CS.
+unfoldable pub Fred-kernelInfo : (r : Regs) → Bits 48
+Fred-kernelInfo r =
+    if Regs-inUserMode r
+    then 0 # 48
+    else Bits.zext 48 (Bits.ofBool 1 (Regs-awaitsEndbranch r) +++ r.fred.config.level)
+
+-- The level of the stack to switch to, if any.
+unfoldable pub Fred-newStack : (r : Regs) (e : Interrupt) (nested : Bool) → Option StackLevel
+Fred-newStack r e nested =
+    let level = Fred-eventLevel r.fred e in
+    if Regs-inUserMode r then some (if nested || Interrupt-isDoubleFault e then level else 0 # 2)
+    else if Bits.ult r.fred.config.level level then some level
+    else none
+
+-- The new stack's pointer, or the current one less `skippedLines` and aligned down to 64.
+unfoldable pub Fred-stackTop : (r : Regs) → Option StackLevel → Bits 64
+Fred-stackTop r (some level) = Table.get r.fred.rsp level
+Fred-stackTop r none =
+    (Table.get r.gpr Gpr.rsp - Bits.zext 64 (r.fred.config.skippedLines +++ 0 # 6)) &&& ~~~ 63 # 64
+
+-- SDM 3A 8.3.4 and 8.3.5 give different error codes for a misaligned shadow stack.
+unfoldable pub Fred-switchShadow : (e : Interrupt) → Option StackLevel → Sem Unit
+Fred-switchShadow e (some level) = do
+  let ssp = Regs-fredSsp (← regs) level
+  when (Bits.bit ssp 2) do
+    raise (generalProtection
+          (record { index = ErrorIndex.none; external = Interrupt-setsExt e && (← anyBool) }))
+  setSsp ssp
+Fred-switchShadow e none = do when (← regs).fred.config.skipsSlot (addSsp (BitVec.neg (8 # 64)))
+
+unfoldable pub Fred-saveShadow : (old : Regs) (external : Bool) → Sem Unit
+Fred-saveShadow old external =
+    if Regs-inUserMode old
+    then saveUserSsp old
+    else onFault (pushShadowFrame old (Fred-kernelInfo old) false)
+        λ e. raise (Exception-withExternal external e)
+
+-- Pending debug traps are dropped.
+unfoldable pub Fred-startHandler : (rip rsp : Bits 64) (level : StackLevel) → Sem Unit
+Fred-startHandler rip rsp level = do
+  setGpr Gpr.rsp rsp
+  setRflags (0 # 64)
+  setTracker Tracker.idle
+  modifyRegs (resetDue false)
+  modifyRegs (setFred λ x. Fred.atLevel x level)
+  modifyRegs λ r. record r { rip = rip; interruptShadow = InterruptShadow.none; delivering = none }
+
+-- Events in user code enter at the start of the handler page, others 256 bytes in.
+unfoldable pub Fred-enter : (e : Interrupt) → Sem Unit
+Fred-enter e = do
+  stuckUnless (← quirk Quirk.fredDocumented)
+  r ← regs
+  let nested =
+      (Option.isSome (← startRegs).delivering && ! Interrupt-isNmi e)
+      || Option.any (λ x. x.nestedException) r.virt.injected
+  delayed ← Fred-followsSti e nested
+  info ← Fred-eventInfo e nested delayed
+  persist λ s. record s {
+    interruptShadow = if delayed then InterruptShadow.sti else InterruptShadow.none;
+    delivering = some (Interrupt-exceptionClass e);
+  }
+  let code = Interrupt-faultCode e ErrorIndex.none
+  let entry = r.fred.config.handlerPage +++ (if Regs-inUserMode r then 0 # 12 else 0x100 # 12)
+  let stack = Fred-newStack r e nested
+  let top = Fred-stackTop r stack - 64 # 64
+  raiseIf (! Segmentation.canonical r entry) (generalProtection code)
+  frame ← Delivery-savedFrame e r.cs.selector
+  let «data» = Option.getD (Option.map (λ x. x.«data») r.virt.injected) (← Fred-eventData e)
+  when (Regs-inUserMode r) (setCode (Segment.flatCode64 r.star.kernel ring0) ring0)
+  when (Regs-shadowActive (← regs)) (Fred-switchShadow e stack)
+  Delivery-writeWords (pure Privilege.implicit) (raise (stackFault code)) top
+      [ Option.getD (← Delivery-errorCode e) (0 # 64), frame.rip,
+        Fred-kernelInfo r +++ Selector-toBits frame.cs, frame.rflags, (← gpr Gpr.rsp),
+        info +++ Selector-toBits frame.ss, «data», 0 # 64 ]
+      (pure tt)
+  when (Regs-shadowActive r) (Fred-saveShadow (ReturnFrame-interrupted frame r) code.external)
+  when (Regs-inUserMode r) do
+    setSegment Seg.ss (Segment.flatData (Selector-plus (← regs).cs.selector (1 # 13)) ring0)
+    swapGs
+  Fred-startHandler entry top (Option.getD stack r.fred.config.level)

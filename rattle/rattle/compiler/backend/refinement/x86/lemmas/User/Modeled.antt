@@ -1,0 +1,455 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A sound task's thread is one that the model covers, and doesn't race with the kernel.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x86_processor.specs.Instruction use
+    Host, IsOrdinary, Registers, grants, is_access, physical, registers_of
+from Rattle.x86_processor.specs.Lemmas.Entry use enters
+from Rattle.x86_processor.specs.Lemmas.Fetching use IsFetching
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    Effect, IsReading, granted_is_readable, has_code_byte, updated, value_is_granted
+from Rattle.x86_processor.specs.Lemmas.User.Answer use
+    IsJustified, held_pages, is_justified, is_reading, justified_place, request_is_modeled,
+    tied_is_sound, tied_pages, value_has_patch
+from Rattle.x86_processor.specs.Lemmas.User.Control use keeps_privileged, stays_in_ring_3
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    WritesBytes, access_is_permitted, alone_has_rights, attempt_is_safe, goes_on, has_stepped,
+    is_tame_after, same_write_rights
+from Rattle.x86_processor.specs.Lemmas.User.Matches use IsPatchFor
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    patch_for, patch_has_bytes, patch_is_written, view_matches
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InAttempt, InUserMode, IsExecuting, IsRunning, IsTied, after_last_access, in_entry,
+    in_instruction, is_between
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Access, Processor, Rights, atomic
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use is_some
+from RattleLemmas.Proofs.Tests use cond_of_true, eqb_self
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, Log, Patch, Store, assigned, patched, replayed, seen_by,
+    through
+from RattleThreads.Machine use
+    Host as Executable, Label, MayBeAlone, MayRetire, Process, ProcessStep, Task
+from RattleThreads.Runs use MayWrite, ProcessSteps, is_being_filled, is_update
+from RattleX86Words.Proofs.Addresses use canonical_of_low
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from RattleX86Words.Proofs.Lists use map_source, mem_of_contains, not-mem-nil, range'_bounds
+from X86.Base.Address use Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Init use eqNat, if◌then◌else◌, ◌==◌, ◌∈◌
+from X86.Machine.Memory use Agent, RmwKind, view
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Bytes use
+    Contents-holds_place, Contents-read_congr, Contents-read_write_place, Loc-place_loc, nodup
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Regs
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind
+use X86.Std.BitVec
+from X86.Std.BitVec use eqBits
+use X86.Std.List as L
+from X86User.Machine.AddressSpace use AddressSpace
+from X86User.Machine.Entry use SyscallEntry
+from X86User.Machine.Interface use Interface
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.Modelled use CommitsInModel, Thread-Modelled
+from X86User.Machine.Pins use Thread-accesses, Thread-updates
+from X86User.Machine.UserMachine use Thread, UserMachine
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+drains :
+    {processor : Processor} (host : Executable processor) (id : ThreadId) (pending : List Store)
+    (now : Process processor)
+    → now.ended ≡ none
+    → now.memory.buffers id ≡ pending
+    → (labels : List Label) × (memory : Buffered) × ProcessSteps host now labels
+        (record now { memory = memory })
+      × (memory.buffers id ≡ [])
+      × (memory.ram ≡ through pending now.memory.ram)
+drains _ _ [] now _ empty = ([], now.memory, ProcessSteps.stays, empty, refl)
+drains host id (oldest ∷ rest) now live held =
+    let later =
+      drains host id rest
+        (record now {
+          memory = record {
+            ram = patched oldest.patch now.memory.ram;
+            buffers = assigned now.memory.buffers id rest;
+          };
+        })
+        live (cond_of_true _ _ _ (eqb_self id)) in
+    (_, later.1, ProcessSteps.then_steps id live (ProcessStep.flushes oldest rest held) later.2,
+      later.3, later.4)
+
+places_differ : (place : ℕ → PAddr) (size start : ℕ)
+    → ((a b : ℕ) → start ≤ a → a < b → b < start + size → place a ≢ place b)
+    → nodup (L.map place (L.range' start size)) ≡ true
+places_differ _ zero _ _ = refl
+places_differ place (suc size) start apart =
+    by_test (L.contains (L.map place (L.range' (suc start) size)) (place start))
+      (λ contained.
+        let (other, listed, same) = map_source place _ (mem_of_contains _ _ contained) in
+        let bounds = range'_bounds (suc start) size listed in
+        absurd (apart start other omega (omega bounds.0) (omega bounds.1) (sym same)))
+      λ missing.
+        rw missing (
+          places_differ place size (suc start)
+            λ a b low between high. apart a b omega between omega)
+
+pub patched_in_vain : (patch : Patch) (old : ℕ → ℕ)
+    → Holds old patch
+    → (address : ℕ) → patched patch old address ≡ old address
+patched_in_vain patch old unchanged address =
+    (elim (patch address)
+        as (λ it. patch address ≡ it → patched (λ _. it) old address ≡ old address) [
+          | some n ↦ λ found. sym (unchanged address n found)
+          | none ↦ λ _. refl
+        ])
+      refl
+
+unless_listed : (test : Bool) (loc : Loc) {it : PAddr}
+    → it ∈ (if test then [] else loc)
+    → (test ≡ false) × it ∈ loc
+unless_listed true _ listed = absurd (not-mem-nil listed)
+unless_listed false _ listed = (refl, listed)
+
+abbrev pub Uses : {I : Interface} {κ : Type 0}
+    → AddressSpace
+    → Contents
+    → Thread I κ
+    → AccessKind
+    → PAddr
+    → Type 0
+Uses space seen thread kind it =
+    (it ∈ Thread-updates space seen thread) ⊎ (it ∈ Thread-accesses space thread kind)
+
+updated_word : (rights : Rights)
+    → is_update rights ≡ true
+    → (word : Range) × (rights ≡ atomic (Access.updates word))
+updated_word (atomic (Access.updates word)) _ = (word, refl)
+updated_word _ never = absurd (false≢true never)
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : Interface}
+    {κ : Type 0} {K : Kernel I κ} {real : UserMachine I κ} {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool}
+    {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ} {id : ThreadId}
+    (tied : IsTied machine abi host K real frame_of is_spare seat now slot id) where
+  abbrev pub EachExecutes : Registers → Log → (saved : Regs) → Prog Regs → Type 0
+  EachExecutes start log saved rest =
+      (rights : Rights) (bytes : ℕ → ℕ)
+      → MayBeAlone host (now.stable id) start log rights bytes
+      → IsExecuting machine host.image frame_of rights start bytes log saved true rest
+
+  mod _ (within : (address : ℕ) → now.stable id address ≡ true → now.mapped address ≡ true)
+      {start : Registers} {log : Log} where
+    pub last_access_retires :
+        {saved new_saved : Regs} {request : Req} {next : Req-Ans request → Prog Regs}
+        {answer : Req-Ans request} {action : Action}
+        → EachExecutes start log saved (Prog.ask request next)
+        → Effect machine (tied_pages tied) true saved request answer new_saved action
+        → is_access request ≡ true
+        → WritesBytes action
+        → (r : Regs) → next answer ≡ Prog.ret r
+        → MayRetire host (now.stable id) start log action (registers_of r.user)
+    last_access_retires {new_saved} {request} {action} each effect accesses small r retired rights
+          bytes alone =
+        let held = held_pages tied within in
+        let under_way = each rights bytes alone in
+        ((access_is_permitted held alone under_way effect accesses).0,
+          λ replays.
+            has_stepped held alone under_way.retries
+              (subst
+                (λ rest.
+                  InAttempt machine host.image frame_of rights under_way.last
+                    (replayed (action ∷ log) bytes) new_saved true rest
+                    (is_access request || under_way.has_accessed))
+                retired (goes_on held alone under_way effect replays.0))
+              λ address. (is_tame_after held alone under_way effect small address).1)
+
+    -- A locked update that changes something misses what the kernel has pinned.
+    pub update_is_calm :
+        {saved : Regs} {loc : Loc} {f : Loc-Value loc → Loc-Value loc}
+        {next : Loc-Value loc → Prog Regs} {value : Loc-Value loc} {old new : Patch}
+        → now.tasks id ≡ Task.executing start log
+        → EachExecutes start log saved (Prog.ask (Req.rmw RmwKind.lock loc f) next)
+        → IsReading machine (tied_pages tied) loc value old
+        → IsPatchFor (tied_pages tied) (Loc-place loc (f value)) new
+        → Holds (seen_by now.memory id) old
+        → (nodup loc ≡ true → ¬ Holds (seen_by now.memory id) new)
+        → (address : ℕ) → is_some (new address) ≡ true
+        → MayWrite host now id address
+    update_is_calm {saved} {loc} {f} {next} {value} {old} {new} is_task each reading is_patch finds
+          changes address written =
+        let held = held_pages tied within in
+        let witness = (tied_is_sound tied).instruction _ _ is_task in
+        let under_way = each _ _ witness.2 in
+        let fits = alone_has_rights held witness.2 in
+        let safe = attempt_is_safe held witness.2 under_way.retries under_way.inside in
+        let may =
+          value_is_granted held.are_valid fits under_way.inside AccessKind.write loc _ _ is_patch
+            safe.1 address written in
+        by_test (is_update witness.0)
+          (λ is_locked.
+            let (word, is_atomic) = updated_word witness.0 is_locked in
+            let exact = (safe.2 _ is_atomic).1 refl in
+            let readable : (it : ℕ)
+                → word.start ≤ it
+                → it < word.start + word.size
+                → grants host.image witness.0 AccessKind.read it ≡ true =
+              λ it low high.
+                subst⁻¹ (λ rights. grants host.image rights AccessKind.read it ≡ true) is_atomic
+                  (grind_qf only (low, high)) in
+            let distinct : nodup loc ≡ true =
+              ap nodup exact.0
+              ∙ places_differ _ word.size word.start λ a b low between high same. omega (
+                  under_way.inside.attempt.has_no_aliases a b (readable a low omega)
+                    (readable b omega high) same) in
+            let (labels, memory, steps, empty, landed) =
+              drains host id _ now tied.is_running refl in
+            let can : CanAct memory id (Action.locks old new) = record {
+              finds =
+                  subst⁻¹ (λ it. Holds it old) (ap (λ it. through it memory.ram) empty ∙ landed)
+                    finds;
+              writes_bytes = patch_has_bytes held.are_valid _ _ is_patch;
+              is_drained = λ _. empty;
+            } in
+            record {
+              is_mapped = fits.to_write address may;
+              no_race = λ other pinned.
+                  elim ((tied.stays_sound labels _ steps tied.is_running).update start _ log old new
+                    is_task can
+                    (last_access_retires each (updated reading is_patch) refl can.writes_bytes
+                      (exact.1 value).0 (exact.1 value).1)
+                    other address (grind_qf only (written, pinned))) [
+                      | inl same ↦ same
+                      | inr unchanged ↦
+                          absurd (changes distinct (subst (λ it. Holds it new) landed unchanged))
+                    ];
+            })
+          (witness.4 address (sym (same_write_rights witness.0 address) ∙ may))
+
+  abbrev Runs : Regs → Bool → Prog Regs → Task (x86 machine abi) → Bool → Type 0
+  Runs = IsRunning machine abi host frame_of now.mapped (now.stable id)
+
+  commit_is_modeled : {saved r : Regs} {delayed has_retired : Bool} (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → Runs saved delayed (Prog.ret r) task has_retired
+      → CommitsInModel saved r (Regs-inUserMode r)
+  commit_is_modeled {saved} {r} _ is_task (in_instruction within each) =
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      let under_way = each _ _ true witness.2 λ _. refl in
+      let safe =
+        attempt_is_safe (held_pages tied within) witness.2 under_way.retries under_way.inside in
+      subst⁻¹ (CommitsInModel saved r) (stays_in_ring_3 under_way.inside.attempt r safe.1)
+        (keeps_privileged under_way.inside.attempt r safe.1 saved safe.0)
+  commit_is_modeled {saved} {r} _ _ (in_entry _ _ _ is_entry each) =
+      let inside = each true λ _. refl in
+      let entering = enters inside.attempt is_entry _ inside.gets in
+      subst⁻¹ (CommitsInModel saved r) entering.2.leaves_user_mode
+        (subst⁻¹ (λ it. SyscallEntry it r) entering.0 entering.2.is_modeled)
+  commit_is_modeled {saved} {r} _ _ (after_last_access _ in_user unchanged) =
+      subst⁻¹ (CommitsInModel saved r) in_user unchanged
+
+  only_raises :
+      {saved : Regs} {delayed has_retired : Bool} (how : Exit) (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → Runs saved delayed (Prog.exit how) task has_retired
+      → (fault : Exception) × (how ≡ Exit.raise fault)
+  only_raises (Exit.raise fault) _ _ _ = (fault, refl)
+  only_raises _ _ is_task (in_instruction within each) =
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      let under_way = each _ _ true witness.2 λ _. refl in
+      absurd
+        (attempt_is_safe (held_pages tied within) witness.2 under_way.retries under_way.inside).1
+  only_raises _ _ _ (in_entry _ _ _ is_entry each) =
+      let inside = each true λ _. refl in absurd (enters inside.attempt is_entry _ inside.gets)
+
+  fetch_is_modeled : (saved : Regs) (delayed : Bool) (rest : Prog Regs)
+      → toNat saved.rip < 2 ^ 47
+      → IsOrdinary saved.user
+      → IsFetching saved.rip rest
+      → Thread-Modelled K real.kernel slot (Thread.running saved delayed rest)
+  unfolding Access-isUser Access-isShadow
+  fetch_is_modeled saved _ (Prog.ask (Req.translate _ _) _) is_low ordinary fetching = inl (
+      rw (fetching.0, fetching.1, beq_of_eq ⦃i = eqBits⦄ _ _ ordinary.has_default_keys,
+        canonical_of_low saved.rip is_low saved))
+  fetch_is_modeled _ _ (Prog.exit (Exit.raise _)) _ _ _ = tt
+  fetch_is_modeled _ _ _ _ _ never = absurd never
+
+  pub thread_is_modeled : (thread : Thread I κ) {has_retired : Bool}
+      → InUserMode machine abi host frame_of now.mapped
+          (now.stable id)
+          thread
+          (now.tasks id)
+          has_retired
+      → Thread-Modelled K real.kernel slot thread
+  thread_is_modeled thread = by_task thread _ refl
+    where
+      by_task : (it : Thread I κ) (task : Task (x86 machine abi)) {has_retired : Bool}
+          → now.tasks id ≡ task
+          → InUserMode machine abi host frame_of now.mapped (now.stable id) it task has_retired
+          → Thread-Modelled K real.kernel slot it
+      by_task _ _ _ (is_between _) = tt
+      by_task _ _ _
+            (InUserMode.is_fetching {saved} {delayed} {rest} _ asks is_outside ordinary fetching) =
+          fetch_is_modeled saved delayed rest (tied.emulates _ _ asks is_outside).0 ordinary
+            fetching
+      by_task _ _ is_task (InUserMode.is_running {rest = Prog.ret _} runs) =
+          commit_is_modeled _ is_task runs
+      by_task _ _ _ (InUserMode.is_running {rest = Prog.exit (Exit.raise _)} _) = tt
+      by_task _ _ is_task (InUserMode.is_running {rest = Prog.exit _} runs) =
+          cc (only_raises _ _ is_task runs).1
+      by_task _ _ is_task (InUserMode.is_running {rest = Prog.ask _ _} runs) =
+          request_is_modeled tied _ _ _ (is_justified tied _ is_task runs).0
+
+  -- What a thread in user mode is about to use: code that it fetches, or bytes that it updates.
+  abbrev pub IsUsedSoundly : (seen : Contents) → AccessKind → (address : ℕ) → Type 0
+  IsUsedSoundly seen kind address =
+      ((tied_pages tied).is_present address ≡ true)
+      × ((other : ThreadId)
+          → is_being_filled (now.tasks other) address ≡ true
+          → (tied_pages tied).is_writable address ≡ true
+          → other ≡ id)
+      × (kind ≡ AccessKind.write
+          → seen ≡ view real.mem (Agent.processor slot)
+          → MayWrite host now id address)
+
+  changed_is_calm :
+      {saved : Regs} {delayed has_retired : Bool} {loc : Loc} {f : Loc-Value loc → Loc-Value loc}
+      {next : Loc-Value loc → Prog Regs} (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → Runs saved delayed (Prog.ask (Req.rmw RmwKind.lock loc f) next) task has_retired
+      → IsJustified tied saved (Req.rmw RmwKind.lock loc f) next
+      → (value : Loc-Value loc) → value ≡ Contents-read (view real.mem (Agent.processor slot)) _ loc
+      → f value ≢ value
+      → (address : ℕ) → (tied_pages tied).is_present address ≡ true
+      → physical frame_of address ∈ loc
+      → MayWrite host now id address
+  changed_is_calm _ _ (in_entry _ _ _ is_entry each) _ _ _ _ _ _ _ =
+      let inside = each true λ _. refl in
+      absurd (false≢true (enters inside.attempt is_entry _ inside.gets).2)
+  changed_is_calm {loc} {f} _ is_task (in_instruction within each) why value is_read changes address
+        present listed =
+      let valid = tied.has_pages.are_valid in
+      let seen = view real.mem (Agent.processor slot) in
+      let reading =
+        is_reading tied why AccessKind.write loc value why.allowed
+          ((Contents-holds_place seen loc refl value).1 is_read) in
+      let is_patch = value_has_patch tied why AccessKind.write loc (f value) why.allowed in
+      let new = patch_for (tied_pages tied) (Loc-place loc (f value)) in
+      let covering = λ (it : PAddr) (among : it ∈ loc).
+        is_patch.has_all it (subst⁻¹ (it ∈◌) (Loc-place_loc loc (f value)) among) in
+      let (own, placed, written) = covering _ listed in
+      subst (MayWrite host now id)
+        (valid.has_no_aliases own address (is_patch.is_present own written) present placed)
+        (update_is_calm within is_task
+          (λ rights bytes alone. each rights bytes true alone λ _. refl) reading.0 is_patch
+          reading.1
+          (λ distinct unchanged. changes (
+            sym (Contents-read_write_place seen loc refl distinct (f value))
+            ∙ Contents-read_congr _ seen loc _ (λ it contained.
+              let (other, is_at, is_written) = covering it (mem_of_contains loc it contained) in
+              let is_present = is_patch.is_present other is_written in
+              let sees = view_matches valid tied.matches slot id tied.seated other is_present in
+              subst
+                (λ at.
+                  Table.get (Contents-write seen (Loc-place loc (f value))) at ≡ Table.get seen at)
+                is_at
+                (BitVec.ext _ _ (
+                  patch_is_written valid _ new is_patch seen (seen_by now.memory id) other
+                    is_present sees
+                  ∙ patched_in_vain new _ unchanged other
+                  ∙ sym sees)))
+            ∙ sym is_read))
+          own written)
+
+  request_uses :
+      (saved : Regs) (delayed : Bool) {has_retired : Bool} (request : Req)
+      (next : Req-Ans request → Prog Regs)
+      → Runs saved delayed (Prog.ask request next) (now.tasks id) has_retired
+      → IsJustified tied saved request next
+      → (space : AddressSpace) (seen : Contents) (kind : AccessKind) (it : PAddr)
+      → Uses {I = I} {κ = κ} space seen
+          (Thread.running saved delayed (Prog.ask request next))
+          kind it
+      → (address : ℕ) × (physical frame_of address ≡ it) × IsUsedSoundly seen kind address
+  unfolding Thread-accesses Thread-updates
+  request_uses _ _ (Req.fetch loc) _ _ why _ _ AccessKind.read it (inr listed) =
+      let (address, placed, may) =
+        justified_place tied why AccessKind.execute loc why.allowed it listed in
+      let constant =
+        tied.has_pages.are_valid.image_is_constant address
+          (has_code_byte host.image address ∙ may) in
+      (address, placed, (constant.0,
+        λ _ _ writable. absurd (false≢true (sym constant.1 ∙ writable)),
+        λ never. absurd (cc never)))
+  request_uses _ _ (Req.rmw RmwKind.implicit _ _) _ _ why _ _ _ _ _ = absurd why.allowed
+  request_uses _ _ (Req.rmw RmwKind.lock loc f) _ runs why _ seen _ it (inl listed) =
+      let value = Contents-read seen (8 * L.length loc) loc in
+      let (changes, among) = unless_listed (f value == value) loc listed in
+      let (address, placed, may) =
+        justified_place tied why AccessKind.write loc why.allowed it among in
+      let present =
+        why.fits.to_read address
+          (granted_is_readable host.image why.rights AccessKind.write address may) in
+      (address, placed, (present,
+        λ other filled _. why.no_race address other (grind_qf only may) filled,
+        λ _ same.
+          changed_is_calm _ refl runs why value (ap (λ contents. Contents-read contents _ loc) same)
+            (λ unchanged. false≢true (sym changes ∙ beq_of_eq ⦃i = eqBits⦄ _ _ unchanged)) address
+            present (subst⁻¹ (◌∈ loc) placed among)))
+  request_uses _ _ _ _ _ _ _ _ _ _ (inl listed) = absurd (not-mem-nil listed)
+  request_uses _ _ _ _ _ _ _ _ _ _ (inr listed) = absurd (not-mem-nil listed)
+
+  fetch_uses_nothing : (saved : Regs) (delayed : Bool) (rest : Prog Regs)
+      → IsFetching saved.rip rest
+      → (space : AddressSpace) (seen : Contents) (kind : AccessKind) (it : PAddr)
+      → ¬ Uses {I = I} {κ = κ} space seen (Thread.running saved delayed rest) kind it
+  unfolding Thread-accesses Thread-updates
+  fetch_uses_nothing _ _ (Prog.ask (Req.translate _ _) _) _ _ _ _ _ (inl listed) =
+      not-mem-nil listed
+  fetch_uses_nothing _ _ (Prog.ask (Req.translate _ _) _) _ _ _ _ _ (inr listed) =
+      not-mem-nil listed
+  fetch_uses_nothing _ _ (Prog.exit _) _ _ _ _ _ (inl listed) = not-mem-nil listed
+  fetch_uses_nothing _ _ (Prog.exit _) _ _ _ _ _ (inr listed) = not-mem-nil listed
+  fetch_uses_nothing _ _ _ never _ _ _ _ _ = absurd never
+
+  pub uses_soundly : (thread : Thread I κ) {has_retired : Bool}
+      → InUserMode machine abi host frame_of now.mapped
+          (now.stable id)
+          thread
+          (now.tasks id)
+          has_retired
+      → (space : AddressSpace) (seen : Contents) (kind : AccessKind) (it : PAddr)
+      → Uses space seen thread kind it
+      → (address : ℕ) × (physical frame_of address ≡ it) × IsUsedSoundly seen kind address
+  unfolding Thread-accesses Thread-updates
+  uses_soundly thread = by_task thread _ refl
+    where
+      by_task : (own : Thread I κ) (task : Task (x86 machine abi)) {has_retired : Bool}
+          → now.tasks id ≡ task
+          → InUserMode machine abi host frame_of now.mapped (now.stable id) own task has_retired
+          → (space : AddressSpace) (seen : Contents) (kind : AccessKind) (it : PAddr)
+          → Uses space seen own kind it
+          → (address : ℕ) × (physical frame_of address ≡ it) × IsUsedSoundly seen kind address
+      by_task _ _ {has_retired} is_task
+            (InUserMode.is_running {saved} {delayed} {rest = Prog.ask request next} runs) space seen
+            kind it listed =
+          request_uses _ _ _ _
+            (subst⁻¹ (λ task. Runs saved delayed (Prog.ask request next) task has_retired) is_task
+              runs)
+            (is_justified tied _ is_task runs).0 space seen kind it listed
+      by_task _ _ _ (InUserMode.is_fetching {saved} {delayed} {rest} _ _ _ _ fetching) space seen
+            kind it listed =
+          absurd (fetch_uses_nothing saved delayed rest fetching space seen kind it listed)
+      by_task _ _ _ _ _ _ _ _ (inl listed) = absurd (not-mem-nil listed)
+      by_task _ _ _ _ _ _ _ _ (inr listed) = absurd (not-mem-nil listed)

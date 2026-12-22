@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Levels of debts.
+mod Locking {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleContracts.Forms.Debts {𝓁} use in_order
+from RattleContracts.Proofs.Program {𝓁} use both_true
+from RattleDescriptions.Calls use Floor, Wanted, needs_for
+from RattleDescriptions.Locking use
+    Debt, MayTake, Owes, all_but, is_same_promise, obligation_for, owed_with, owing_only, paying,
+    sole_number
+from RattleSpecs.Accounts use Account, Thread
+from RattleSpecs.Forms.Debts use SameDebts
+from RattleSpecs.Forms.Needs use AllFrom, Offers
+from RattleTriples.Obligations use IsBelow as IsBelowAll, Obligation
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+pub all_from_less :
+    (low high : ℕ) (debts : List Obligation) → low ≤ high → AllFrom high debts → AllFrom low debts
+all_from_less _ _ [] _ _ = tt
+all_from_less low high (_ ∷ rest) less (this_one, later) =
+    (omega, all_from_less low high rest less later)
+
+pub below_all :
+    (level : ℕ) (debts : List Obligation) → AllFrom (suc level) debts → IsBelowAll level debts
+below_all _ [] _ = tt
+below_all level (_ ∷ rest) each = (each.0, below_all level rest each.1)
+
+-- What a thread owes is above the level, or else the call is partial and it owes nothing.
+pub owes_above : (wanted : Wanted) (floor : Floor) (level : ℕ) (t : Thread)
+    → Offers (needs_for wanted floor) t
+    → (wanted.is_total ≡ true → level ≤ floor.level)
+    → AllFrom (suc level) t.owes
+owes_above (record { is_total = false; .. }) _ level _ offers _ =
+    subst (AllFrom (suc level)) (sym offers.0) tt
+owes_above (record { is_total = true; .. }) floor level t offers low =
+    let less = low refl in all_from_less (suc level) (suc floor.level) t.owes omega offers.0
+
+pub may_wait_for : (wanted : Wanted) (floor : Floor) (level : ℕ) (t : Thread)
+    → Offers (needs_for wanted floor) t
+    → (wanted.is_total ≡ true → MayTake level (suc floor.level))
+    → IsBelowAll (suc level) t.owes
+may_wait_for wanted floor level t offers may =
+    below_all (suc level) t.owes
+      (owes_above wanted floor (suc level) t offers λ e. let less = may e in omega)
+
+pub all_from_with : (level : ℕ) (debt : Debt) (others : List Obligation)
+    → level ≤ debt.level
+    → AllFrom (suc level) others
+    → AllFrom (suc level) (owed_with debt others)
+all_from_with level debt others low above =
+    elim debt.is_owed as (λ b. AllFrom (suc level) (cond b (obligation_for debt ∷ others) others)) [
+      | true ↦ (omega only low, above)
+      | false ↦ above
+    ]
+
+pub all_from_both : (level : ℕ) (these those : List Obligation)
+    → AllFrom level these
+    → AllFrom level those
+    → AllFrom level (these ++ those)
+all_from_both _ [] _ _ later = later
+all_from_both level (_ ∷ rest) those (this_one, others) later =
+    (this_one, all_from_both level rest those others later)
+
+pub owed_on_top : (debt : Debt) (these those : List Obligation)
+    → owed_with debt (these ++ those) ≡ owed_with debt these ++ those
+owed_on_top debt these those =
+    let o = obligation_for debt in
+    elim debt.is_owed
+      as (λ b. cond b (o ∷ these ++ those) (these ++ those) ≡ cond b (o ∷ these) these ++ those) [
+        | true ↦ refl
+        | false ↦ refl
+      ]
+
+in_either_order : (a b : Obligation) (p q : Bool) (these those : List Obligation)
+    → SameDebts these (cond q (b ∷ those) those)
+    → SameDebts
+        (cond p (a ∷ these) these)
+        (cond q (b ∷ cond p (a ∷ those) those) (cond p (a ∷ those) those))
+in_either_order _ _ false _ _ _ later = later
+in_either_order _ _ true false _ _ later = record {
+  forth = λ o. elim [ inl e ↦ inl e | inr h ↦ inr (later.forth o h) ];
+  back = λ o. elim [ inl e ↦ inl e | inr h ↦ inr (later.back o h) ];
+}
+in_either_order _ _ true true _ _ later = record {
+  forth = λ o. elim [
+    | inl e ↦ inr (inl e)
+    | inr h ↦ elim (later.forth o h) [ inl e ↦ inl e | inr k ↦ inr (inr k) ]
+  ];
+  back = λ o. elim [
+    | inl e ↦ inr (later.back o (inl e))
+    | inr (inl e) ↦ inl e
+    | inr (inr h) ↦ inr (later.back o (inr h))
+  ];
+}
+
+-- For releasing a lock that isn't the newest.
+pub owed_under : (newer older : Debt) (these those : List Obligation)
+    → SameDebts these (owed_with older those)
+    → SameDebts (owed_with newer these) (owed_with older (owed_with newer those))
+owed_under newer older =
+    in_either_order (obligation_for newer) (obligation_for older) newer.is_owed older.is_owed
+
+-- ---- Paying a debt, if it is owed
+
+same_first : (m n : ℕ) {rest : Bool} → (eqb m n && rest) ≡ true → (m ≡ n) × (rest ≡ true)
+same_first m n {rest} both =
+    let (first, later) = both_true (eqb m n) rest both in ((eqb-eq-true_iff m n).0 first, later)
+
+same_sole : (a b : Option ℕ) → sole_number a ≡ sole_number b → a ≡ b
+same_sole none none _ = refl
+same_sole (some m) (some n) same = let it : m ≡ n = omega in ap some it
+same_sole none (some _) clash = absurd (omega only clash)
+same_sole (some _) none clash = absurd (omega only clash)
+
+same_promise : (a b : Obligation) → is_same_promise a b ≡ true → a ≡ b
+same_promise a b all =
+    let x = sole_number a.futex.sole in
+    let y = sole_number b.futex.sole in
+    let last = eqb a.futex.place b.futex.place && eqb x y in
+    let counts = eqb a.futex.credits b.futex.credits && last in
+    let levels = eqb a.futex.level b.futex.level && counts in
+    let futex = eqb a.futex.address b.futex.address && levels in
+    let name = same_first a.name b.name {rest = futex} all in
+    let address = same_first a.futex.address b.futex.address {rest = levels} name.1 in
+    let level = same_first a.futex.level b.futex.level {rest = counts} address.1 in
+    let credits = same_first a.futex.credits b.futex.credits {rest = last} level.1 in
+    let place = same_first a.futex.place b.futex.place {rest = eqb x y} credits.1 in
+    let sole = same_sole a.futex.sole b.futex.sole ((eqb-eq-true_iff x y).0 place.1) in
+    λ i. record {
+      name = name.0 i;
+      futex = record {
+        address = address.0 i;
+        level = level.0 i;
+        place = place.0 i;
+        sole = sole i;
+        credits = credits.0 i;
+      };
+    }
+
+listed_or_not : (o : Obligation) (all : List Obligation)
+    → SameDebts all (o ∷ all_but o all) ⊎ (all_but o all ≡ all)
+listed_or_not _ [] = inr refl
+listed_or_not o (first ∷ rest) =
+    let left = λ (b : Bool). cond b rest (first ∷ all_but o rest) in
+    (elim (is_same_promise o first)
+        as (λ b.
+          is_same_promise o first ≡ b
+          → SameDebts (first ∷ rest) (o ∷ left b) ⊎ (left b ≡ first ∷ rest)) [
+            | true ↦ λ same. inl (
+                subst (λ it. SameDebts (it ∷ rest) (o ∷ rest)) (same_promise o first same) in_order)
+            | false ↦ λ _. elim (listed_or_not o rest) [
+              | inr same ↦ inr (ap (λ all. first ∷ all) same)
+              | inl later ↦ inl (record {
+                forth = λ it h. elim h [
+                  | inl here ↦ inr (inl here)
+                  | inr there ↦ elim (later.forth it there) [
+                    | inl paid ↦ inl paid
+                    | inr kept ↦ inr (inr kept)
+                  ]
+                ];
+                back = λ it h. elim h [
+                  | inl paid ↦ inr (later.back it (inl paid))
+                  | inr other ↦ elim other [
+                    | inl here ↦ inl here
+                    | inr kept ↦ inr (later.back it (inr kept))
+                  ]
+                ];
+              })
+            ]
+          ])
+      refl
+
+-- A function that is `releasing` has these two cases.
+pub owes_or_not :
+    (it : Account) (debt : Debt) → Owes it debt (paying debt it).owes ⊎ (paying debt it ≡ it)
+owes_or_not it debt =
+    let o = obligation_for debt in
+    let left = λ (b : Bool). cond b (all_but o it.owes) it.owes in
+    elim debt.is_owed
+      as (λ b. SameDebts it.owes (cond b (o ∷ left b) (left b)) ⊎ (owing_only (left b) it ≡ it)) [
+        | false ↦ inr refl
+        | true ↦ elim (listed_or_not o it.owes) [
+          | inl listed ↦ inl listed
+          | inr same ↦ inr (ap (λ all. owing_only all it) same)
+        ]
+      ]

@@ -1,0 +1,428 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a derivation is chosen from.
+
+ghost { from Rattle.body.specs.Internal.Readers use HasName, HasNames };
+ghost { from Rattle.body.specs.Ranges use HasPlace, OperandIn, RvalueIn };
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.body.specs.Types.Function use Function };
+ghost { from Rattle.derivation.specs.Handles.Lookups use AreFor };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::lookups::{Call, Lookups};
+use base::{ItemId, Name, Span};
+use body::{
+    Arm, Arms, CalleeId, Function, Home, Operand, Operands, Place, Point, Ranged, Rvalue, Site,
+    Statement, Variable,
+};
+use types::{
+    Access, Definition, Form, Head, Item, ItemKind, Items, Lifetime, ProofView, Ty, Variant,
+};
+use walk::Preorder;
+
+/// A typed body, and the items that it may mention.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    items: &'a Items,
+    closures: &'a [Item],
+    function: &'a Function,
+    macros: &'a [(Name, Span)],
+}
+
+impl<'a> Source<'a> {
+    /// `closures` has the items that the function's closures add.
+    pub fn new(items: &'a Items, closures: &'a [Item], function: &'a Function) -> Self
+        ensures { result.function.now ≡ function.now }
+    {
+        Source {
+            items,
+            closures,
+            function,
+            macros: &[],
+        }
+    }
+
+    /// Takes each macro that is called, and what it wrote. A call comes before any that it is inside.
+    pub fn with_macros(self, macros: &'a [(Name, Span)]) -> Self
+        ensures { result.function.now ≡ self.function.now }
+    {
+        Source { macros, ..self }
+    }
+
+    #[inline]
+    pub fn function(&self) -> &'a Function
+        ensures { result.now ≡ self.now.function.now }
+    {
+        self.function
+    }
+
+    pub fn closures(&self) -> &'a [Item] {
+        self.closures
+    }
+
+    pub(crate) fn find(&self, id: ItemId) -> Option<&'a Item> {
+        for item in self.closures {
+            if item.id() == id {
+                return Some(item);
+            }
+        }
+        self.items.find(id)
+    }
+}
+
+/// The same, once the body's handles are known to be its own.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a> {
+    source: Source<'a>,
+    function: Ranged<'a>,
+    lookups: &'a Lookups<'a>,
+    ghost has_names: { HasNames (read function) },
+    ghost has_lookups: { AreFor (read function) lookups.now },
+}
+
+impl<'a> Reader<'a> {
+    ghost {
+      from Rattle.body.specs.Ranges use
+        HasCallee, HasKeys, HasPoint, HasType, HasVariable, IsInside, StatementIn
+    };
+    ghost { from Rattle.body.specs.Storage use within };
+    ghost { from Rattle.derivation.specs.Handles.Lookups use ArmsFit, Fits, HasCall, HasReceiver };
+    ghost { from Rattle.derivation.specs.Handles.Reader use body_in };
+    ghost { from RattleLemmas.Quantifiers use All };
+
+    #[inline]
+    pub(crate) fn new(source: Source<'a>, function: Ranged<'a>, lookups: &'a Lookups<'a>) -> Self
+        requires names { HasNames (read function) }
+        requires lookups { AreFor (read function) lookups.now }
+        ensures { body_in result ≡ read function }
+    {
+        Reader {
+            source,
+            function,
+            lookups,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn function(&self) -> Ranged<'a>
+        ensures { read result ≡ body_in self.now }
+    {
+        self.function
+    }
+
+    /// The statement, with what was tested of it.
+    #[inline]
+    pub(crate) fn statement(&self, point: Point) -> Statement
+        requires { HasPoint (body_in self.now) point }
+        ensures has { StatementIn (body_in self.now) result }
+        ensures fits { Fits (body_in self.now) self.now.lookups.now result }
+    {
+        *self.function.statement(point)
+    }
+
+    #[inline]
+    pub(crate) fn is_inside_operator(&self, point: Point) -> bool {
+        self.lookups.is_inside_operator(point)
+    }
+
+    pub(crate) fn call(&self, callee: CalleeId, operands: Operands) -> Call<'a>
+        requires callee { HasCallee (body_in self.now) callee }
+        requires operands { IsInside (body_in self.now).tables.operands operands.field-0 }
+        requires receiver { HasReceiver (body_in self.now) self.now.lookups.now callee operands }
+        ensures { HasCall (body_in self.now) result }
+    {
+        self.lookups.call(self.function, callee, operands)
+    }
+
+    /// A switch's arms.
+    pub(crate) fn first_key(&self, place: Place, arms: Arms, position: usize) -> Option<u64>
+        requires place { HasPlace (body_in self.now) place }
+        requires arms { IsInside (body_in self.now).tables.arms arms.field-0 }
+        requires fit {
+            ArmsFit
+              (body_in self.now)
+              self.now.lookups.now place
+              (within (body_in self.now).tables.arms arms.field-0)
+        }
+    {
+        let _ = self.lookups.of_place(self.function, place);
+        let arm = *self.function.arms(arms).get(position)?;
+        Some(self.function.keys(arm)[0])
+    }
+
+    /// The macro whose call a statement is in.
+    pub(crate) fn macro_at(&self, point: Point) -> Option<&'a str>
+        requires { HasPoint (body_in self.now) point }
+    {
+        self.macro_around(self.function.site(point))
+    }
+
+    /// The macro whose call a variable is declared in.
+    pub(crate) fn macro_of(&self, variable: Variable) -> Option<&'a str>
+        requires { HasVariable (body_in self.now) variable }
+    {
+        self.macro_around(self.function.declaration(variable).site)
+    }
+
+    fn macro_around(&self, site: Site) -> Option<&'a str> {
+        for (name, written) in self.source.macros {
+            if written.start() <= site.span().start() && end_of(site.span()) <= end_of(*written) {
+                return Some(name.as_str());
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn site_name(&self, point: Point) -> &'a str
+        requires { HasPoint (body_in self.now) point }
+    {
+        self.name_at(self.function.site(point))
+    }
+
+    /// A block's or a loop's, without its quote.
+    pub(crate) fn label_at(&self, point: Point) -> Option<&'a str>
+        requires { HasPoint (body_in self.now) point }
+    {
+        self.site_name(point).strip_prefix("'")
+    }
+
+    #[inline]
+    pub(crate) fn whole(&self, variable: Variable) -> Place
+        requires { HasVariable (body_in self.now) variable }
+        ensures { HasPlace (body_in self.now) result }
+    {
+        self.function.places().of(variable)
+    }
+
+    /// A string's or a promoted value's is empty, since those are only numbered.
+    pub(crate) fn static_name(&self, id: ItemId) -> &'a str {
+        match self.source.items.find(id) {
+            Some(item) if !item.name().contains("-") => item.name(),
+            _ => "",
+        }
+    }
+
+    pub(crate) fn is_temporary(&self, variable: Variable) -> bool
+        requires { HasVariable (body_in self.now) variable }
+    {
+        !self.function.declaration(variable).site.has_name()
+    }
+
+    /// A temporary's is empty.
+    #[inline]
+    pub(crate) fn name_of(&self, variable: Variable) -> &'a str
+        requires { HasVariable (body_in self.now) variable }
+    {
+        self.name_at(self.function.declared_at(variable))
+    }
+
+    /// A macro's own variable counts as a temporary, so renaming one renames no caller's goal.
+    fn name_at(&self, site: Site) -> &'a str
+        requires { HasName (body_in self.now) site }
+    {
+        let name = self.function.name(site);
+        if name.contains("!") && !name.starts_with("'") && self.macro_around(site).is_some() {
+            ""
+        } else {
+            name
+        }
+    }
+
+    #[inline]
+    pub(crate) fn head_of(&self, place: Place) -> Head
+        requires { HasPlace (body_in self.now) place }
+    {
+        self.function
+            .table()
+            .head_at(self.function.places().ty(place))
+    }
+
+    pub(crate) fn definition_of(&self, place: Place) -> Option<&'a Definition>
+        requires { HasPlace (body_in self.now) place }
+    {
+        match self.lookups.of_place(self.function, place).item?.kind() {
+            ItemKind::Type(definition) => Some(definition),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn type_name(&self, place: Place) -> &'a str
+        requires { HasPlace (body_in self.now) place }
+    {
+        match self.lookups.of_place(self.function, place).item {
+            Some(item) if self.source.items.find(item.id()).is_some() => item.name(),
+            Some(_) => "closure",
+            None => "",
+        }
+    }
+
+    pub(crate) fn meaning_of(&self, place: Place) -> ProofView
+        requires { HasPlace (body_in self.now) place }
+    {
+        match self.definition_of(place) {
+            Some(definition) => definition.proof_view(),
+            None => ProofView::Plain,
+        }
+    }
+
+    pub(crate) fn variant_count(&self, place: Place) -> Option<u32>
+        requires { HasPlace (body_in self.now) place }
+    {
+        self.lookups.of_place(self.function, place).variants
+    }
+
+    pub(crate) fn has_variants(&self, place: Place, count: usize) -> bool
+        requires { HasPlace (body_in self.now) place }
+    {
+        matches!(self.variant_count(place), Some(it) if it as usize == count)
+    }
+
+    /// The variant that a switch's arms leave out, if there is just one.
+    pub(crate) fn only_unlisted(&self, place: Place, arms: &[Arm]) -> Option<u32>
+        requires place { HasPlace (body_in self.now) place }
+        requires arms { All (HasKeys (body_in self.now)) arms.now }
+    {
+        let mut found = None;
+        for variant in 0..self.variant_count(place)? {
+            if !self.is_listed(variant as u64, arms) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(variant);
+            }
+        }
+        found
+    }
+
+    fn is_listed(&self, key: u64, arms: &[Arm]) -> bool
+        requires { All (HasKeys (body_in self.now)) arms.now }
+    {
+        for arm in arms {
+            if self.function.keys(*arm).contains(&key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn variant_of(&self, place: Place, index: usize) -> Option<&'a Variant>
+        requires { HasPlace (body_in self.now) place }
+    {
+        self.definition_of(place)?.variants().get(index)
+    }
+
+    /// A tuple's fields have none.
+    pub(crate) fn field_name(&self, whole: Place, variant: u32, index: u32) -> Option<&'a str>
+        requires { HasPlace (body_in self.now) whole }
+    {
+        let fields = self.variant_of(whole, variant as usize)?;
+        if fields.form() == Form::Braces {
+            Some(fields.fields().get(index as usize)?.name())
+        } else {
+            None
+        }
+    }
+
+    /// Whether it may hold a `&mut`, whose lender will want its last value.
+    pub(crate) fn may_borrow_uniquely(&self, ty: Ty) -> bool
+        requires { HasType (body_in self.now) ty }
+    {
+        let table = self.function.table();
+        let mut walk = Preorder::new(ty);
+        while let Some(part) = walk.next() {
+            match table.head_at(part) {
+                Head::Reference(Access::Unique | Access::Pinned) => return true,
+                Head::Reference(Access::Shared) | Head::Pointer { .. } | Head::Function { .. } => {}
+                Head::Named(_) if !table.lifetimes_at(part).is_empty() => {
+                    if self.lookups.of_type(self.function, part).access != Some(Access::Shared) {
+                        return true;
+                    }
+                }
+                _ => walk.enter(table.children_at(part)),
+            }
+        }
+        false
+    }
+
+    /// Whether one of a variable's lifetimes is inside a `dyn` or a function pointer.
+    pub(crate) fn is_in_dyn_or_fn(&self, variable: Variable, position: usize) -> bool
+        requires { HasVariable (body_in self.now) variable }
+    {
+        let (table, mut each) = (self.function.table(), Vec::new());
+        let mut walk = Preorder::new((self.function.declaration(variable).ty, false));
+        while let Some((ty, is_below)) = walk.next() {
+            let is_inside = is_below
+                || matches!(table.head_at(ty), Head::Dyn | Head::Function { .. });
+            for lifetime in table.lifetimes_at(ty) {
+                if !matches!(*lifetime, Lifetime::HigherRanked { .. }) {
+                    each.push(is_inside);
+                }
+            }
+            walk.enter_with(table.children_at(ty), is_inside);
+        }
+        each.get(position).copied().unwrap_or(true)
+    }
+
+    /// The `it` of `*it`, if that is a `&` in a local.
+    pub(crate) fn shared_local_before(&self, place: Place) -> Option<Variable>
+        requires { HasPlace (body_in self.now) place }
+        ensures { IfSome result (HasVariable (body_in self.now)) }
+    {
+        let places = self.function.places();
+        let (pointer, _) = places.split(place)?;
+        let variable = places.root(pointer);
+        if places.split(pointer).is_none()
+            && self.head_of(pointer) == Head::Reference(Access::Shared)
+            && self.function.declaration(variable).home == Home::InLocal
+        {
+            Some(variable)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn access_of(&self, pointer: Place) -> Option<Access>
+        requires { HasPlace (body_in self.now) pointer }
+    {
+        self.lookups.of_place(self.function, pointer).access
+    }
+}
+
+#[inline]
+pub(crate) fn is_owning(access: Access) -> bool {
+    matches!(access, Access::Owning | Access::OwningPinned)
+}
+
+pub(crate) fn place_in(value: Rvalue) -> Option<Place>
+    ensures { (body : Function) → RvalueIn body value → IfSome result (HasPlace body) }
+{
+    match value {
+        Rvalue::Read(place)
+        | Rvalue::Take(place)
+        | Rvalue::VariantOf(place)
+        | Rvalue::Address(place) => Some(place),
+        Rvalue::Borrow(_, place) | Rvalue::Reborrow(place) => Some(place),
+        _ => None,
+    }
+}
+
+pub(crate) fn first_operand(value: Rvalue) -> Option<Operand>
+    ensures { (body : Function) → RvalueIn body value → IfSome result (OperandIn body) }
+{
+    match value {
+        Rvalue::Binary(_, Operand::Constant(..), operand) | Rvalue::Binary(_, operand, _) => Some(
+            operand,
+        ),
+        Rvalue::Operand(operand) | Rvalue::Unary(_, operand) | Rvalue::Cast(operand) => Some(
+            operand,
+        ),
+        Rvalue::Repeat(operand, _) | Rvalue::ToSlice(operand, _) => Some(operand),
+        _ => None,
+    }
+}
+
+fn end_of(span: Span) -> u64 {
+    span.start() as u64 + span.len() as u64
+}

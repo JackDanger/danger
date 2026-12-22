@@ -1,0 +1,562 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a goal's uses and bounds to what a call needs.
+
+mod Calls {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleContracts.Bounds {𝓁} use Found, all_found, generic_impl, generic_method_at, satisfying
+from RattleContracts.Forms.Facts use by_fact
+from RattleDenotation.Expressions use method_of
+from RattleDescriptions.Callable {𝓁} use
+    AllOutlive, Callable, Regions, clauses_at, first_regions, header_at, meet_all, row_at
+from RattleDescriptions.Calls use Floor, Receiver, Wanted, alive_for, no_cost
+from RattleDescriptions.Clauses {𝓁} use Clauses, Starred, header_for
+from RattleDescriptions.Function {𝓁} use
+    Constraint, FunctionContract, HasTriples, Size, at_floor, bounds_at, callee_at, cycle_floor,
+    cycle_offer, finds_alive, for_lifetimes, generic_method_is, lasts_the_call, limited, method_has,
+    method_is, no_lower_than, partial_offer, permissions_if, if_outlived, ranked_offer, relaxed,
+    total_below, while_alive
+from RattleDescriptions.Mode {𝓁} use
+    IsBelow, IsEnoughFor, first_order, ranked_floor, relax, throughout
+from RattleDescriptions.Use {𝓁} use Basics, IsOffered, Use, UsesHold, mir_impl, mir_type, type_depth
+from RattleLanguage.Syntax use Impl, TypeDefinition
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleOwnership.Formula {𝓁} use Bound, Row
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Proofs.Lifetime use ⊑_trans
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stage use IsAlive
+from RattleOwnership.Stored.Setting {𝓁} use Declared, by_permission
+from RattleSep.Measure use as_deep
+from RattleSep.Statements.Known use Extends, Known, known_part, nothing_extends
+from RattleSpecs.Bounds {𝓁} use AllSatisfied, generic_method, provided
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Forms.Header {𝓁, 𝓁} use RowsOf, allowed, contract_at, header, read_off, triple_at
+from RattleSpecs.Forms.Picking {𝓁, 𝓁} use Contract
+from RattleSpecs.Spec {𝓁} use AreGranted
+from RattleStatements.Goal {𝓁} use AreMet, Budget, IsMet, MayRoam, at_height, own_floor, within_size
+from RattleStatements.Mode {𝓁} use deep_above
+from RattleStatements.Proofs.Floors {𝓁} use
+    alive_above, alive_for_less, at_any_cost, below_trans, bounds_floor, relax_both, same_floor,
+    to_first_order, ⪯_trans
+from RattleTriples.Permissions use Permissions
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_meet
+from RattleTypes.Stage use still_alive
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+meet_all_both : {α β : Lifetime} (all : List Lifetime) → α ⊑ β → meet_all all α ⊑ meet_all all β
+meet_all_both [] h = h
+meet_all_both {α} (κ ∷ rest) h =
+    ⊑_meet (meet_left κ (meet_all rest α))
+      (⊑_trans (meet_right κ (meet_all rest α)) (meet_all_both rest h))
+
+abbrev pub types_used : List Use → ℕ → Option TypeDefinition
+types_used [] _ = none
+types_used (mir_type own it ∷ rest) id = elim (eqb own id) [
+  | true ↦ some it
+  | false ↦ types_used rest id
+]
+types_used (_ ∷ rest) id = types_used rest id
+
+abbrev pub impls_used : List Use → ℕ → Option Impl
+impls_used [] _ = none
+impls_used (mir_impl own it ∷ rest) id = elim (eqb own id) [
+  | true ↦ some it
+  | false ↦ impls_used rest id
+]
+impls_used (_ ∷ rest) id = impls_used rest id
+
+abbrev pub depth_used : List Use → ℕ
+depth_used [] = 0
+depth_used (type_depth depth ∷ _) = depth
+depth_used (_ ∷ rest) = depth_used rest
+
+pub one_more : {X : Type 0} (table : ℕ → Option X) (own id : ℕ) (it : X) (later : Option X)
+    → table own ≡ some it
+    → Extends later (table id)
+    → Extends (elim (eqb own id) as (λ _. Option X) [ true ↦ some it | false ↦ later ]) (table id)
+one_more {X} table own id it later has others =
+    (elim (eqb own id)
+        as (λ b.
+          eqb own id ≡ b
+          → Extends (elim b as (λ _. Option X) [ true ↦ some it | false ↦ later ]) (table id)) [
+            | true ↦ λ e _ found. ap table {x = id} {y = own} (grind only e) ∙ has ∙ found
+            | false ↦ λ _. others
+          ])
+      refl
+
+abbrev pub Choices : (is_total : Bool) → Floor → Type 0
+Choices is_total floor =
+    (wanted : Wanted) × (own : Floor) × IsBelow (first_order floor) own
+    × (wanted.is_total ≡ true → is_total ≡ true)
+
+pub first_triple :
+    (receiver : Receiver) (parameters : List Concrete) (result : Concrete) (Ghost : Type 𝓁)
+    (clauses : Ghost → Clauses) (bounds : List Bound) (permissions : Option Permissions)
+    (starred : Option (Starred Ghost))
+    → let h = header_for receiver parameters result Ghost clauses starred in
+      triple_at
+        (header (record h.signature { bounds = bounds; permissions = permissions }) h.conjuncts)
+        0
+      ≡ some (contract_at h 0)
+first_triple _ _ _ _ _ _ _ none = refl
+first_triple _ _ _ _ _ _ _ (some _) = refl
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  mod _ (G : Basics) (callees : ℕ) where
+    pub used_types : (uses : List Use)
+        → UsesHold G callees uses
+        → (id : ℕ) → Extends (types_used uses id) (S.declarations.types id)
+    used_types [] _ id = nothing_extends (S.declarations.types id)
+    used_types (mir_type own it ∷ rest) hold id =
+        one_more S.declarations.types own id it (types_used rest id) hold.0.lower
+          (used_types rest hold.1 id)
+    used_types (_ ∷ rest) hold id = used_types rest hold.1 id
+
+    pub used_impls : (uses : List Use)
+        → UsesHold G callees uses
+        → (id : ℕ) → Extends (impls_used uses id) (S.declarations.impls id)
+    used_impls [] _ id = nothing_extends (S.declarations.impls id)
+    used_impls (mir_impl own it ∷ rest) hold id =
+        one_more S.declarations.impls own id it (impls_used rest id) hold.0.lower
+          (used_impls rest hold.1 id)
+    used_impls (_ ∷ rest) hold id = used_impls rest hold.1 id
+
+    pub used_depth : (uses : List Use)
+        → UsesHold G callees uses
+        → depth_used uses ≤ S.declarations.limits.max_type_depth
+    used_depth [] _ = omega
+    used_depth (type_depth _ ∷ _) hold = hold.0.lower
+    used_depth (_ ∷ rest) hold = used_depth rest hold.1
+
+    abbrev pub known_by : (uses : List Use) → UsesHold G callees uses → Known
+    known_by uses hold = record {
+      types = types_used uses;
+      impls = impls_used uses;
+      has_types = used_types uses hold;
+      has_impls = used_impls uses hold;
+      depth = depth_used uses;
+      has_depth = used_depth uses hold;
+    }
+
+  abbrev pub goal_contract :
+      (f : FunctionContract) → Option (Size f) → Budget → f.Generics → Contract
+  goal_contract f size B g =
+      contract_at
+        (header_at (within_size f size B.size g (f.at_generics S.declarations g).callable) B.wanted
+          (own_floor B))
+        0
+
+  -- The callee has c's triples from this floor up, and total ones only if `is_total`.
+  pub record IsCallable (is_total : Bool) (floor : Floor) (f : Callee) (c : Callable)
+      : Type (𝓁 + 1) where
+    pub rows : (wanted : Wanted) (own : Floor)
+        → IsBelow floor own
+        → (wanted.is_total ≡ true → is_total ≡ true)
+        → Declared f (row_at c wanted own)
+
+  pub declared_at : {floor : Floor} {f : Callee} {c : Callable} (wanted : Wanted)
+      → IsCallable wanted.is_total floor f c
+      → Declared f (row_at c wanted floor)
+  declared_at {floor} wanted it = it.rows wanted floor (same_floor floor) λ e. e
+
+  pub at_first_order : {is_total : Bool} {floor : Floor} {f : Callee} {c : Callable}
+      → IsCallable is_total floor f c
+      → (wanted : Wanted) (own : Floor) → IsBelow (first_order floor) own
+      → (wanted.is_total ≡ true → is_total ≡ true)
+      → Declared f (row_at c wanted own)
+  at_first_order {floor} it wanted own below =
+      it.rows wanted (record own { generic = floor.generic }) (at_any_cost floor.generic below)
+
+  pub callable_above : {is_total : Bool} {low high : Floor} {f : Callee} {c : Callable}
+      → IsBelow low high
+      → IsCallable is_total low f c
+      → IsCallable is_total high f c
+  callable_above below it = record {
+    rows = λ wanted own more. it.rows wanted own (below_trans below more);
+  }
+
+  -- ---- Bounds
+
+  pub met_alive : {G : Basics} {is_total : Bool} {floor : Floor} {stage : ℕ}
+      → IsAlive stage (alive_for is_total floor)
+      → IsMet G is_total floor (finds_alive stage)
+  met_alive it = record { satisfied = by_fact it }
+
+  mod _ (G : Basics) (is_total : Bool) where
+    method_row : {floor : Floor} (w : Concrete) (trait index : ℕ) (c : Callable)
+        → IsMet G is_total floor (method_is w trait index c)
+        → (i : Choices is_total floor)
+        → Found (method_of S.declarations w trait index []) (row_at c i.0 i.1)
+    method_row {floor} w trait index c met =
+        generic_method_at w trait index (Choices is_total floor) (λ _. []) (λ i. row_at c i.0 i.1)
+          met.satisfied
+
+    pub other_row :
+        {floor : Floor} (w : Concrete) (trait index : ℕ) (c : Callable) (is_given : Bool)
+        (rows : Wanted → Floor → Row)
+        → IsMet G is_total floor (method_has w trait index c is_given rows)
+        → (i : Choices is_total floor)
+        → Found
+            (method_of S.declarations w trait index [])
+            (cond is_given (rows i.0 i.1) (row_at c i.0 i.1))
+    other_row {floor} w trait index c is_given rows met =
+        generic_method_at w trait index (Choices is_total floor) (λ _. [])
+          (λ i. cond is_given (rows i.0 i.1) (row_at c i.0 i.1)) met.satisfied
+
+    pub by_impl_with_rows :
+        {floor : Floor} {f : Callee} (K : Known) (w : Concrete) (trait index : ℕ) (c : Callable)
+        (rows : Wanted → Floor → Row)
+        → ((i : Choices is_total floor) → Declared f (rows i.0 i.1))
+        → method_of (known_part K) w trait index [] ≡ some f
+        → IsMet G is_total floor (method_has w trait index c true rows)
+    by_impl_with_rows {floor} {f} K w trait index _ rows declared e = record {
+      satisfied =
+          generic_impl w trait index K (Choices is_total floor) (λ _. []) (λ i. rows i.0 i.1)
+            (λ _. f) (λ _. e) declared;
+    }
+
+    mod _ (floor : Floor) (count : ℕ) (c : Regions → Constraint) where
+      abbrev pub IsMetAt : Regions → Type (𝓁 + 1)
+      IsMetAt κ = IsMet G is_total (while_alive (first_regions count κ) floor) (c κ)
+
+      pub met_for_all : ((κ : Regions) → IsMetAt κ) → IsMet G is_total floor (for_lifetimes count c)
+      met_for_all met = record {
+        satisfied = record {
+          fact = λ κ. (met κ).satisfied.fact;
+          each = λ z. (met z.1.0).satisfied.each (z.0, z.1.1);
+          unpins = λ i. (met i.0).satisfied.unpins i.1;
+        };
+      }
+
+      pub met_for_one : IsMet G is_total floor (for_lifetimes count c) → (κ : Regions) → IsMetAt κ
+      met_for_one met κ = record {
+        satisfied = record {
+          fact = met.satisfied.fact κ;
+          each = λ z. met.satisfied.each (z.0, (κ, z.1));
+          unpins = λ i. met.satisfied.unpins (κ, i);
+        };
+      }
+
+    mod _ (floor : Floor) (pairs : List (Lifetime × Lifetime)) (c : Constraint) where
+      pub met_if_outlived :
+          (AllOutlive pairs → IsMet G is_total floor c)
+          → IsMet G is_total floor (if_outlived pairs c)
+      met_if_outlived met = record {
+        satisfied = record {
+          fact = λ h. (met h).satisfied.fact;
+          each = λ z. (met z.1.0).satisfied.each (z.0, z.1.1);
+          unpins = λ i. (met i.0).satisfied.unpins i.1;
+        };
+      }
+
+      pub met_since :
+          IsMet G is_total floor (if_outlived pairs c) → AllOutlive pairs → IsMet G is_total floor c
+      met_since met h = record {
+        satisfied = record {
+          fact = met.satisfied.fact h;
+          each = λ z. met.satisfied.each (z.0, (h, z.1));
+          unpins = λ i. met.satisfied.unpins (h, i);
+        };
+      }
+
+    pub met_above : {low high : Floor} (c : Constraint)
+        → IsBelow low high
+        → IsMet G is_total low c
+        → IsMet G is_total high c
+    unfolding generic_method
+    met_above {high} (method_is w trait index c) below met = record {
+      satisfied =
+          all_found (Choices is_total high) (λ _. method_of S.declarations w trait index [])
+            (λ i. row_at c i.0 i.1)
+            λ i.
+              method_row w trait index c met
+                (i.0, i.1, below_trans (at_any_cost no_cost below) i.2, i.3);
+    }
+    met_above {high} (method_has w trait index c is_given rows) below met = record {
+      satisfied =
+          all_found (Choices is_total high) (λ _. method_of S.declarations w trait index [])
+            (λ i. cond is_given (rows i.0 i.1) (row_at c i.0 i.1))
+            λ i. other_row w trait index c is_given rows met (i.0, i.1, below_trans (at_any_cost no_cost below) i.2, i.3);
+    }
+    met_above (generic_method_is _ _ _) below met = record {
+      satisfied = record {
+        fact = met.satisfied.fact;
+        unpins = met.satisfied.unpins;
+        each = λ i. met.satisfied.each (i.0,
+            record {
+              is_needed = i.1.is_needed;
+              beside = i.1.beside;
+              ghosts = i.1.ghosts;
+              wanted = i.1.wanted;
+              is_allowed = i.1.is_allowed;
+              given = i.1.given;
+              is_above = below_trans below i.1.is_above;
+              measure = i.1.measure;
+              is_enough = ⪯_trans (below.generic i.1.given.measure) i.1.is_enough;
+            });
+      };
+    }
+    met_above (lasts_the_call _) below met = record {
+      satisfied = by_fact (⊑_trans below.during met.satisfied.fact.lower);
+    }
+    met_above (no_lower_than _) below met = record {
+      satisfied = by_fact (below_trans met.satisfied.fact.lower below);
+    }
+    met_above {low} {high} (finds_alive stage) below met = met_alive (
+        still_alive stage (alive_for is_total low) (alive_for is_total high)
+          (alive_above is_total low high below.alive) met.satisfied.fact.lower)
+    met_above {low} {high} (relaxed how c) below met = record {
+      satisfied =
+          (met_above {low = relax how low} {high = relax how high} c
+            (relax_both how below) (record { satisfied = met.satisfied })).satisfied;
+    }
+    met_above {low} {high} (for_lifetimes count c) below met = met_for_all high count c λ κ.
+        let all = first_regions count κ in
+        met_above {low = while_alive all low} {high = while_alive all high} (c κ)
+          (record {
+            measure = below.measure;
+            generic = below.generic;
+            during = meet_all_both all below.during;
+            alive = below.alive;
+            depth = below.depth;
+          })
+          (met_for_one low count c met κ)
+    met_above {low} {high} (if_outlived pairs c) below met =
+        met_if_outlived high pairs c
+          λ h. met_above {low = low} {high = high} c below (met_since low pairs c met h)
+    met_above _ _ met = record { satisfied = met.satisfied }
+
+    pub all_met_above : {low high : Floor} (constraints : List Constraint)
+        → IsBelow low high
+        → AreMet G is_total low constraints
+        → AreMet G is_total high constraints
+    all_met_above [] _ _ = tt
+    all_met_above (c ∷ rest) below met = (met_above c below met.0, all_met_above rest below met.1)
+
+    pub as_bounds : (floor : Floor) (constraints : List Constraint)
+        → AreMet G is_total floor constraints
+        → AllSatisfied (bounds_at G.markers is_total floor constraints)
+    as_bounds _ [] _ = tt
+    as_bounds floor (_ ∷ rest) met = (met.0.satisfied, as_bounds floor rest met.1)
+
+    pub from_bounds : (floor : Floor) (constraints : List Constraint)
+        → AllSatisfied (bounds_at G.markers is_total floor constraints)
+        → AreMet G is_total floor constraints
+    from_bounds _ [] _ = tt
+    from_bounds floor (_ ∷ rest) met = (record { satisfied = met.0 }, from_bounds floor rest met.1)
+
+    -- An impl in view meets a bound. The equation is `refl`.
+    pub by_impl :
+        {floor : Floor} {f : Callee} {c : Callable} (K : Known) (w : Concrete) (trait index : ℕ)
+        → IsCallable is_total floor f c
+        → method_of (known_part K) w trait index [] ≡ some f
+        → IsMet G is_total floor (method_is w trait index c)
+    by_impl {floor} {f} {c} K w trait index it e = record {
+      satisfied =
+          generic_impl w trait index K (Choices is_total floor) (λ _. []) (λ i. row_at c i.0 i.1)
+            (λ _. f) (λ _. e) λ i. at_first_order it i.0 i.1 i.2 i.3;
+    }
+
+  met_for_less : {is_total less : Bool} (G : Basics) (floor : Floor) (c : Constraint)
+      → (less ≡ true → is_total ≡ true)
+      → IsMet G is_total floor c
+      → IsMet G less floor c
+  unfolding generic_method
+  met_for_less {is_total} {less} G floor (method_is w trait index c) weaker met = record {
+    satisfied =
+        all_found (Choices less floor) (λ _. method_of S.declarations w trait index [])
+          (λ i. row_at c i.0 i.1)
+          λ i. method_row G is_total w trait index c met (i.0, i.1, i.2, λ e. weaker (i.3 e));
+  }
+  met_for_less {is_total} {less} G floor (method_has w trait index c is_given rows) weaker met = record {
+    satisfied =
+        all_found (Choices less floor) (λ _. method_of S.declarations w trait index [])
+          (λ i. cond is_given (rows i.0 i.1) (row_at c i.0 i.1))
+          λ i. other_row G is_total w trait index c is_given rows met (i.0, i.1, i.2, λ e. weaker (i.3 e));
+  }
+  met_for_less _ _ (generic_method_is _ _ _) weaker met = record {
+    satisfied = record {
+      fact = met.satisfied.fact;
+      unpins = λ i. absurd i;
+      each = λ i. met.satisfied.each (i.0,
+          record {
+            is_needed = i.1.is_needed;
+            beside = i.1.beside;
+            ghosts = i.1.ghosts;
+            wanted = i.1.wanted;
+            is_allowed = λ e. (weaker (i.1.is_allowed e).0, (i.1.is_allowed e).1);
+            given = i.1.given;
+            is_above = i.1.is_above;
+            measure = i.1.measure;
+            is_enough = i.1.is_enough;
+          });
+    };
+  }
+  met_for_less {is_total} {less} _ floor (finds_alive stage) weaker met = met_alive (
+      still_alive stage (alive_for is_total floor) (alive_for less floor)
+        (alive_for_less is_total less floor weaker) met.satisfied.fact.lower)
+  met_for_less {is_total} {less} G floor (relaxed how c) weaker met = record {
+    satisfied =
+        (met_for_less {is_total = is_total} {less = less} G (relax how floor) c weaker
+            (record { satisfied = met.satisfied })).satisfied;
+  }
+  met_for_less {is_total} {less} G floor (for_lifetimes count c) weaker met =
+      met_for_all G less floor count c λ κ.
+        met_for_less {is_total = is_total} {less = less} G
+          (while_alive (first_regions count κ) floor) (c κ) weaker
+          (met_for_one G is_total floor count c met κ)
+  met_for_less {is_total} {less} G floor (if_outlived pairs c) weaker met =
+      met_if_outlived G less floor pairs c λ h.
+        met_for_less {is_total = is_total} {less = less} G floor c weaker
+          (met_since G is_total floor pairs c met h)
+  met_for_less _ _ _ _ met = record { satisfied = met.satisfied }
+
+  pub all_met_for_less :
+      {is_total less : Bool} (G : Basics) (floor : Floor) (constraints : List Constraint)
+      → (less ≡ true → is_total ≡ true)
+      → AreMet G is_total floor constraints
+      → AreMet G less floor constraints
+  all_met_for_less _ _ [] _ _ = tt
+  all_met_for_less G floor (c ∷ rest) weaker met =
+      (met_for_less G floor c weaker met.0, all_met_for_less G floor rest weaker met.1)
+
+  pub for_shorter : {G : Basics} {is_total : Bool} {floor : Floor} {α κ : Lifetime} {c : Constraint}
+      → α ⊑ κ
+      → IsMet G is_total floor (relaxed (throughout κ) c)
+      → IsMet G is_total floor (relaxed (throughout α) c)
+  for_shorter {G} {is_total} {floor} {α} {κ} {c} within met =
+      let same = same_floor floor in
+      let below : IsBelow (record floor { during = κ }) (record floor { during = α }) = record {
+        measure = same.measure;
+        during = within;
+        alive = same.alive;
+        depth = as_deep;
+        generic = same.generic;
+      } in
+      record {
+        satisfied = (met_above G is_total c below (record { satisfied = met.satisfied })).satisfied;
+      }
+
+  -- A bound that holds while its types live holds during the call.
+  pub while_it_lasts :
+      {G : Basics} {is_total : Bool} {floor : Floor} {κ : Lifetime} {c : Constraint}
+      → IsMet G is_total floor (lasts_the_call κ)
+      → IsMet G is_total floor (relaxed (throughout κ) c)
+      → IsMet G is_total floor c
+  while_it_lasts {floor = floor} lasts met = record {
+    satisfied = (for_shorter {α = floor.during} lasts.satisfied.fact.lower met).satisfied;
+  }
+
+  pub method_found :
+      {G : Basics} {floor : Floor} {w : Concrete} {trait index : ℕ} {c : Callable} (wanted : Wanted)
+      → IsMet G wanted.is_total floor (method_is w trait index c)
+      → Found (method_of S.declarations w trait index []) (row_at c wanted floor)
+  method_found {G} {floor} {w} {trait} {index} {c} wanted met =
+      method_row G wanted.is_total w trait index c met
+        (wanted, floor, to_first_order floor (same_floor floor), λ e. e)
+
+  -- ---- Callees
+
+  pub with_permission : {f : Callee} (p : Option Permissions) (row : Row)
+      → AreGranted p
+      → Declared f (allowed p row)
+      → Declared f row
+  with_permission none _ _ it = it
+  with_permission (some p) row granted it = by_permission p row it granted
+
+  mod _ (G : Basics) (f : FunctionContract) (g : f.Generics) where
+    pub from_offer :
+        (IsEnough : f.Generics → Wanted → Floor → Floor → Type 0) (is_total : Bool)
+        (witnesses floor : Floor)
+        → ((row : Row)
+            → RowsOf
+                (HasTriples f S.declarations G.markers IsEnough)
+                (callee_at f S.declarations g)
+                row
+            → Declared (callee_at f S.declarations g) row)
+        → ((wanted : Wanted) (own : Floor)
+            → IsBelow floor own
+            → (wanted.is_total ≡ true → is_total ≡ true)
+            → IsEnough g wanted witnesses own)
+        → MayRoam f
+        → AreMet G is_total witnesses (f.at_generics S.declarations g).constraints
+        → IsCallable is_total floor
+            (callee_at f S.declarations g)
+            (f.at_generics S.declarations g).callable
+    from_offer IsEnough is_total witnesses floor listed enough granted met = record {
+      rows = λ wanted own below weaker.
+          let it = f.at_generics S.declarations g in
+          let c = it.callable in
+          let bounds = bounds_at G.markers wanted.is_total witnesses it.constraints in
+          let p = permissions_if f.is_confined in
+          satisfying bounds (row_at c wanted own)
+            (with_permission p (provided bounds (row_at c wanted own)) granted (
+              listed _ (
+                read_off (at_floor g wanted witnesses own (enough wanted own below weaker)) 0 (
+                  first_triple c.receiver c.parameters c.result c.Ghost
+                    (λ x. clauses_at (c.stated x) wanted own) bounds p c.starred))))
+            (as_bounds G wanted.is_total witnesses it.constraints
+              (all_met_for_less G witnesses it.constraints weaker met));
+    }
+
+  -- A callee of a lower rank is one height above its witnesses.
+  pub called :
+      {is_total : Bool} (G : Basics) (f : FunctionContract) (g : f.Generics) (witnesses : Floor)
+      → IsOffered G.markers f.id (ranked_offer f) witnesses.rank
+      → MayRoam f
+      → AreMet G is_total witnesses (f.at_generics S.declarations g).constraints
+      → IsCallable is_total
+          (ranked_floor witnesses.rank witnesses)
+          (callee_at f S.declarations g)
+          (f.at_generics S.declarations g).callable
+  unfolding ranked_offer
+  called {is_total} G f g witnesses it =
+      let raise = ranked_floor witnesses.rank in
+      from_offer G f g (λ _ _. IsEnoughFor witnesses.rank raise) is_total witnesses
+        (raise witnesses) (it.rows (f.at_generics S.declarations g).generic_args)
+        λ _ _ below _. (below, deep_above witnesses.is_deep below.depth)
+
+  not_total : (is_total : Bool) → (is_total ≡ true → false ≡ true) → false ≡ is_total
+  not_total true weaker = weaker refl
+  not_total false _ = refl
+
+  pub called_partially : (G : Basics) (f : FunctionContract) (g : f.Generics) (witnesses : Floor)
+      → IsOffered G.markers f.id (partial_offer f) 0
+      → MayRoam f
+      → AreMet G false witnesses (f.at_generics S.declarations g).constraints
+      → IsCallable false witnesses
+          (callee_at f S.declarations g)
+          (f.at_generics S.declarations g).callable
+  unfolding partial_offer
+  called_partially G f g witnesses it =
+      from_offer G f g (λ _ wanted low own. (false ≡ wanted.is_total) × IsBelow low own) false
+        witnesses witnesses (it.rows (f.at_generics S.declarations g).generic_args)
+        λ wanted _ below weaker. (not_total wanted.is_total weaker, below)
+
+  -- A callee in the same cycle takes no witness above the caller's own, and is at height 0.
+  pub called_again :
+      {is_total : Bool} (G : Basics) (f : FunctionContract) (size : Size f) (g : f.Generics)
+      (B : Budget) (during : Lifetime)
+      → IsOffered G.markers f.id (cycle_offer f size) (suc B.callees)
+      → MayRoam f
+      → AreMet G is_total (bounds_floor B during) (f.at_generics S.declarations g).constraints
+      → IsCallable is_total
+          (at_height B during B.witnesses.level 0)
+          (callee_at f S.declarations g)
+          (total_below (size.of g) B.size (f.at_generics S.declarations g).callable)
+  unfolding cycle_offer
+  called_again {is_total} G f size g B during it =
+      from_offer G (limited f size) (g, B.size)
+        (λ x _. IsEnoughFor (suc B.callees) (cycle_floor (suc B.callees) x.1)) is_total
+        (bounds_floor B during) (at_height B during B.witnesses.level 0)
+        (it.rows (f.at_generics S.declarations g).generic_args)
+        λ _ _ below _. (below, deep_above B.is_deep below.depth)

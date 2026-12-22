@@ -1,0 +1,153 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas about the kernel's lists of threads and signals.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Group use AreApart, all_let_through, listing
+from RattleLanguage.Options use is_some
+from X86.Init use eqBits, eqNat, if◌then◌else◌, ◌!=◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use and_left, and_right, by_cases, by_option
+use X86.Std.List
+use X86.Std.Option
+use X86User.Linux.State
+from X86User.Linux.State use KernelTask, KernelTask-new, SeccompFilter-allowAll, State
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use all_of_mem, of_find?
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, ◌≡◌
+
+pub listing_thread : (tasks : List KernelTask) (slot : ℕ) (it : KernelTask)
+    → listing tasks slot ≡ some it
+    → it.thread ≡ slot
+listing_thread [] _ it found = absurd (none-ne-some it found)
+listing_thread (first ∷ rest) slot it found = grind_qf (listing_thread rest slot it)
+
+is_counted : (it : ℕ) (items : List ℕ) → it ∈ items → 1 ≤ List.countP (◌== it) items
+is_counted _ _ ◌∈◌.head = grind_qf
+is_counted it (_ ∷ rest) (◌∈◌.tail member) = grind_qf only (is_counted it rest member)
+
+pub once_is_apart :
+    (items : List ℕ) → ((it : ℕ) → it ∈ items → List.countP (◌== it) items ≤ 1) → AreApart items
+once_is_apart [] _ = List.Pairwise.nil
+once_is_apart (first ∷ rest) once =
+    List.Pairwise.cons
+      (λ other member same. grind_qf only (same, once first ◌∈◌.head, is_counted other rest member))
+      (once_is_apart rest λ it member. grind_qf only (once it (◌∈◌.tail member)))
+
+abbrev pub updated : (slot : ℕ) → (KernelTask → KernelTask) → List KernelTask → List KernelTask
+updated slot f tasks = List.map (λ (it : KernelTask). if it.thread == slot then f it else it) tasks
+
+abbrev pub removed : (slot : ℕ) → List KernelTask → List KernelTask
+removed slot tasks = List.filter (λ it. it.thread != slot) tasks
+
+mod _ (slot : ℕ) (f : KernelTask → KernelTask)
+    (same_thread : (it : KernelTask) → (f it).thread ≡ it.thread) where
+  pub updated_own : (tasks : List KernelTask)
+      → listing (updated slot f tasks) slot ≡ Option.map f (listing tasks slot)
+  updated_own [] = refl
+  updated_own (first ∷ rest) = grind_qf only (updated_own rest, same_thread first)
+
+  pub updated_other : (other : ℕ)
+      → other ≢ slot
+      → (tasks : List KernelTask) → listing (updated slot f tasks) other ≡ listing tasks other
+  updated_other _ _ [] = refl
+  updated_other other differ (first ∷ rest) =
+      grind_qf only (differ, updated_other other differ rest, same_thread first)
+
+pub updated_lets_through : (slot : ℕ) (f : KernelTask → KernelTask)
+    → ((it : KernelTask) → (f it).seccomp ≡ it.seccomp)
+    → (tasks : List KernelTask) (number : ℕ) (args : List U64)
+    → all_let_through tasks number args ≡ true
+    → all_let_through (updated slot f tasks) number args ≡ true
+updated_lets_through _ _ _ [] _ _ _ = refl
+updated_lets_through slot f same (first ∷ rest) number args holds =
+    let first_passes : Option.isNone (first.seccomp number args) ≡ true = and_left _ _ holds in
+    let later = updated_lets_through slot f same rest number args (and_right _ _ holds) in
+    by_cases (first.thread == slot) (λ own. rw (own, same first, first_passes) later)
+      λ other. rw (other, first_passes) later
+
+pub own_lets_through : (kernel : State) (slot number : ℕ) (args : List U64)
+    → all_let_through kernel.tasks number args ≡ true
+    → Option.isNone ((State.task kernel slot).seccomp number args) ≡ true
+unfolding State.task KernelTask-new SeccompFilter-allowAll
+own_lets_through kernel slot _ _ holds =
+    by_option (listing kernel.tasks slot) (λ missing. rw missing)
+      λ _ found. rw found (all_of_mem _ (of_find? _ kernel.tasks found).0 holds)
+
+pub removed_own : (slot : ℕ) (tasks : List KernelTask) → listing (removed slot tasks) slot ≡ none
+removed_own _ [] = refl
+removed_own slot (first ∷ rest) = grind_qf (removed_own slot rest)
+
+pub removed_other : (slot other : ℕ)
+    → other ≢ slot
+    → (tasks : List KernelTask) → listing (removed slot tasks) other ≡ listing tasks other
+removed_other _ _ _ [] = refl
+removed_other slot other differ (first ∷ rest) = grind_qf (removed_other slot other differ rest)
+
+pub contains_without : (slot other : ℕ) (threads : List ℕ)
+    → List.contains (List.filter (◌!= slot) threads) other
+      ≡ (other != slot && List.contains threads other)
+contains_without _ _ [] = grind_qf
+contains_without slot other (first ∷ rest) = grind_qf (contains_without slot other rest)
+
+mod _ {A : Type 0} (test other : A → Bool) where
+  pub all_filter :
+      (items : List A) → List.all items test ≡ true → List.all (List.filter other items) test ≡ true
+  all_filter [] _ = refl
+  all_filter (first ∷ rest) holds = grind_qf (all_filter rest)
+
+  pub all_erase :
+      (items : List A) → List.all items test ≡ true → List.all (List.eraseP other items) test ≡ true
+  all_erase [] _ = refl
+  all_erase (first ∷ rest) holds = grind_qf (all_erase rest)
+
+  pub any_filter :
+      (items : List A) → List.any (List.filter other items) test ≡ true → List.any items test ≡ true
+  any_filter [] holds = holds
+  any_filter (first ∷ rest) holds = grind_qf (any_filter rest)
+
+  pub any_erase :
+      (items : List A) → List.any (List.eraseP other items) test ≡ true → List.any items test ≡ true
+  any_erase [] holds = holds
+  any_erase (first ∷ rest) holds = grind_qf (any_erase rest)
+
+  pub filter_keeps_any :
+      ((it : A) → test it ≡ true → other it ≡ true)
+      → (items : List A) → List.any (List.filter other items) test ≡ List.any items test
+  filter_keeps_any _ [] = refl
+  filter_keeps_any each (first ∷ rest) = grind_qf only (each first, filter_keeps_any each rest)
+
+  pub erase_keeps_any : (known : A → Bool)
+      → ((it : A) → known it ≡ true → test it ≡ true → other it ≡ false)
+      → (items : List A) → List.all items known ≡ true
+      → List.any (List.eraseP other items) test ≡ List.any items test
+  erase_keeps_any _ _ [] _ = refl
+  erase_keeps_any known each (first ∷ rest) holds =
+      grind_qf only (holds, each first, erase_keeps_any known each rest)
+
+  -- `other` implies `test` among the known items.
+  mod _ (known : A → Bool)
+      (each : (it : A) → known it ≡ true → other it ≡ true → test it ≡ true) where
+    pub none_passes : (items : List A)
+        → List.all items known ≡ true
+        → List.any items test ≡ false
+        → List.any items other ≡ false
+    none_passes [] _ _ = refl
+    none_passes (first ∷ rest) holds fails =
+        grind_qf only (holds, fails, each first, none_passes rest)
+
+pub same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+same_or_not _ _ = omega
+
+pub the_value :
+    {A : Type 0} (found : Option A) → is_some found ≡ true → (it : A) × (found ≡ some it)
+the_value (some it) _ = (it, refl)
+the_value none never = absurd (false≢true never)
+
+pub none_or_some : {A : Type 0} (found : Option A) → (found ≡ none) ⊎ (is_some found ≡ true)
+none_or_some none = inl refl
+none_or_some (some _) = inr refl

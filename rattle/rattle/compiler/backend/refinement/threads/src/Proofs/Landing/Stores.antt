@@ -1,0 +1,541 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Plain stores, and stores that reach memory.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from RattleLanguage.Value use BlockId
+from RattleMachine.History use Location, Message
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Patch, patched
+from RattleThreads.Proofs.Landing.Facts use
+    Has, either_true, never_both, none_or_some, not_both, patched_at, patched_off, same_or_not,
+    same_some, true_or_false
+from RattleThreads.Proofs.Landing.Invariant use
+    AnyPuts, Bars, Final, HasWritten, IsCoherent, IsSettled, Release, Scene, UnlistedPuts, Unseen,
+    final_of_equal, final_of_same, written_is_unsettled
+from RattleThreads.Proofs.Landing.Views use listed_puts, write_bars, write_is_alone
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- One store is due at each time.
+abbrev pub IsOrderly : (Puts : ThreadId → (due address value : ℕ) → Type 0) → Type 0
+IsOrderly Puts =
+    (id other : ThreadId) (due a b m n : ℕ)
+    → Puts id due a m
+    → Puts other due b n
+    → (id ≡ other) × (a ≡ b → m ≡ n)
+
+mod _ (scene : Scene) (holds : IsCoherent scene) where
+  -- The same scene, described another way.
+  pub coherent_restated :
+      (Puts : ThreadId → ℕ → ℕ → ℕ → Type 0) (Firm : ThreadId → ℕ → ℕ → Type 0)
+      (Listed : Location → Release → Type 0) (Settled : Location → Message → Type 0)
+      → ((id : ThreadId) (due address n : ℕ) → scene.Puts id due address n → Puts id due address n)
+      → ((id : ThreadId) (due address n : ℕ) → Puts id due address n → scene.Puts id due address n)
+      → ((id : ThreadId) (due stamp : ℕ) → scene.Firm id due stamp → Firm id due stamp)
+      → ((location : Location) (it : Release) → scene.Listed location it → Listed location it)
+      → ((location : Location) (it : Release) → Listed location it → scene.Listed location it)
+      → ((location : Location) (it : Message)
+          → scene.Settled location it
+          → (same : Message) × Settled location same)
+      → ((location : Location) (it : Message) → Settled location it → IsSettled scene location it)
+      → IsCoherent (record scene { Puts = Puts; Firm = Firm; Listed = Listed; Settled = Settled })
+  coherent_restated Puts Firm Listed Settled to_puts from_puts to_firm to_listed from_listed
+        to_settled from_settled =
+      record {
+        bounded = holds.bounded;
+        one_place = holds.one_place;
+        flat = λ address.
+            final_of_same (AnyPuts Puts address) (holds.flat address)
+              (λ _ _ it. (it.0, to_puts _ _ _ _ it.1)) λ _ _ it. (it.0, from_puts _ _ _ _ it.1);
+        guarded = λ id due address n new puts placed has.
+            elim (holds.guarded id due address n new (from_puts _ _ _ _ puts) placed has) [
+              | inl bars ↦ inl bars
+              | inr (is_atomic, (it, listed, by, when)) ↦
+                  inr (is_atomic, (it, to_listed _ _ listed, by, when))
+            ];
+        loose_alone = λ id other due theirs address a b one two.
+            elim (holds.loose_alone id other due theirs address a b (from_puts _ _ _ _ one)
+              (from_puts _ _ _ _ two)) [
+                | inl same ↦ inl same
+                | inr firm ↦ inr (firm.0, to_firm _ _ _ firm.1)
+              ];
+        held = holds.held;
+        held_apart = holds.held_apart;
+        held_calm = λ id other it due address n held placed has puts.
+            holds.held_calm id other it due address n held placed has (from_puts _ _ _ _ puts);
+        settled = λ location message it.
+            let old = from_settled location message it in
+            record {
+              placed = old.placed;
+              value = λ address has.
+                  let found = old.value address has in
+                  (found.0,
+                    final_of_same (UnlistedPuts Puts (Listed location) address) found.1
+                      (λ _ _ puts. ((puts.0.0, to_puts _ _ _ _ puts.0.1),
+                        λ release listed. puts.1 release (from_listed _ _ listed)))
+                      λ _ _ puts. ((puts.0.0, from_puts _ _ _ _ puts.0.1),
+                        λ release listed. puts.1 release (to_listed _ _ listed)),
+                    found.2);
+              view = old.view;
+              trimmed = old.trimmed;
+              not_held = old.not_held;
+            };
+        listed = λ location it listed.
+            let old = holds.listed location it (from_listed _ _ listed) in
+            record {
+              settled = to_settled location old.settled.0 old.settled.1;
+              has_bytes = old.has_bytes;
+              value = λ address has.
+                  let found = old.value address has in (found.0, to_puts _ _ _ _ found.1, found.2);
+              is_late = λ id due address n has puts.
+                  elim (old.is_late id due address n has (from_puts _ _ _ _ puts)) [
+                    | inl early ↦ inl early
+                    | inr (release, also, by, when) ↦ inr (release, to_listed _ _ also, by, when)
+                  ];
+              access = old.access;
+              unseen = old.unseen;
+              view = old.view;
+              firm = (old.firm.0, to_firm _ _ _ old.firm.1, old.firm.2);
+              shape = old.shape;
+            };
+      }
+
+  -- Memory changes where nothing is buffered and there are no messages.
+  pub coherent_poked : (ram flat : ℕ → ℕ)
+      → ((address : ℕ)
+          → ((ram address ≡ scene.ram address) × (flat address ≡ scene.flat address))
+            ⊎ ((ram address ≡ flat address)
+                × ((due n : ℕ) → ¬ (AnyPuts scene.Puts address due n))
+                × ((block : BlockId)
+                    → scene.Place address block
+                    → (id : ThreadId) × HasWritten scene id block address)))
+      → IsCoherent (record scene { ram = ram; flat = flat })
+  coherent_poked ram flat changes = record {
+    bounded = holds.bounded;
+    one_place = holds.one_place;
+    flat = λ address. elim (changes address) [
+      | inl same ↦ final_of_equal same.0 same.1 (holds.flat address)
+      | inr poked ↦ inr (poked.1, poked.0)
+    ];
+    guarded = holds.guarded;
+    loose_alone = holds.loose_alone;
+    held = holds.held;
+    held_apart = holds.held_apart;
+    held_calm = holds.held_calm;
+    settled = λ location message it.
+        let old = holds.settled location message it in
+        record {
+          placed = old.placed;
+          value = λ address has.
+              let found = old.value address has in
+              elim (changes address) [
+                | inl same ↦ (found.0, final_of_equal same.0 refl found.1, found.2)
+                | inr poked ↦
+                    let wrote = poked.2 _ (old.placed address has) in
+                    absurd (written_is_unsettled old wrote.0 address has wrote.1)
+              ];
+          view = old.view;
+          trimmed = old.trimmed;
+          not_held = old.not_held;
+        };
+    listed = λ location it listed.
+        let old = holds.listed location it listed in
+        record {
+          settled = old.settled;
+          has_bytes = old.has_bytes;
+          value = old.value;
+          is_late = old.is_late;
+          access = old.access;
+          unseen = old.unseen;
+          view = old.view;
+          firm = old.firm;
+          shape = old.shape;
+        };
+  }
+
+abbrev pub AlsoPuts :
+    Scene → ThreadId → (due : ℕ) → Patch → ThreadId → (due address value : ℕ) → Type 0
+AlsoPuts scene id due patch other theirs address n =
+    scene.Puts other theirs address n ⊎ ((other ≡ id) × (theirs ≡ due) × (patch address ≡ some n))
+
+mod _ (scene : Scene) (holds : IsCoherent scene) (id : ThreadId) (due : ℕ) (patch : Patch) where
+  pub flat_off_patch : (address : ℕ)
+      → patch address ≡ none
+      → Final
+          (AnyPuts (AlsoPuts scene id due patch) address)
+          (scene.ram address)
+          (scene.flat address)
+  flat_off_patch address empty =
+      final_of_same (AnyPuts (AlsoPuts scene id due patch) address) (holds.flat address)
+        (λ _ _ it. (it.0, inl it.1))
+        λ _ _ it. elim it.1 [ inl old ↦ (it.0, old) | inr new ↦ absurd (not_both empty new.2) ]
+
+  pub flat_is_patched : (address : ℕ)
+      → ((other : ThreadId) (theirs m n : ℕ)
+          → patch address ≡ some n
+          → scene.Puts other theirs address m
+          → theirs ≤ due)
+      → Final
+          (AnyPuts (AlsoPuts scene id due patch) address)
+          (scene.ram address)
+          (patched patch scene.flat address)
+  flat_is_patched address is_last = elim (none_or_some (patch address)) [
+    | inl empty ↦
+        final_of_equal refl (patched_off patch scene.flat address empty)
+          (flat_off_patch address empty)
+    | inr (n, found) ↦ inl (due,
+        (id, inr (refl, refl, found ∙ ap some (sym (patched_at patch scene.flat address found)))),
+        λ theirs m it. elim it.1 [
+          | inl old ↦ is_last it.0 theirs m n found old
+          | inr new ↦ omega new.1
+        ])
+  ]
+
+  pub coherent_stored :
+      ((theirs address n : ℕ) → scene.Puts id theirs address n → theirs < due)
+      → (calm : (other : ThreadId) (theirs address m n : ℕ)
+          → patch address ≡ some n
+          → scene.Puts other theirs address m
+          → other ≡ id)
+        (wrote : (address n : ℕ) (block : BlockId)
+          → patch address ≡ some n
+          → scene.Place address block
+          → HasWritten scene id block address)
+      → IsCoherent
+          (record scene { Puts = AlsoPuts scene id due patch; flat = patched patch scene.flat })
+  coherent_stored is_last calm wrote =
+      let apart : (location : Location) (message : Message) (address n : ℕ)
+          → scene.Settled location message
+          → Has location address
+          → ¬ (patch address ≡ some n) =
+        λ location message address n it has found.
+          let settled = holds.settled location message it in
+          written_is_unsettled settled id address has
+            (wrote address n _ found (settled.placed address has)) in
+      record {
+        bounded = holds.bounded;
+        one_place = holds.one_place;
+        flat = λ address. flat_is_patched address λ other theirs m n found puts. omega (
+            is_last theirs address m
+              (subst (λ it. scene.Puts it theirs address m) (calm _ _ _ _ _ found puts) puts));
+        guarded = λ other theirs address n new. elim [
+          | inl old ↦ holds.guarded other theirs address n new old
+          | inr (own, _, found) ↦ λ placed has. inl (
+              subst⁻¹ (λ it. Bars scene.known it theirs new) own
+                (write_bars scene holds id theirs address new (wrote address n _ found placed) has))
+        ];
+        loose_alone = λ one two first second address a b. elim [
+          | inl mine ↦ elim [
+            | inl theirs ↦ holds.loose_alone one two first second address a b mine theirs
+            | inr (own, _, found) ↦ inl (own ∙ sym (calm _ _ _ _ _ found mine))
+          ]
+          | inr (own, _, found) ↦ elim [
+            | inl theirs ↦ inl (calm _ _ _ _ _ found theirs ∙ sym own)
+            | inr also ↦ inl (also.0 ∙ sym own)
+          ]
+        ];
+        held = holds.held;
+        held_apart = holds.held_apart;
+        held_calm = λ one other it theirs address n held placed has. elim [
+          | inl old ↦ holds.held_calm one other it theirs address n held placed has old
+          | inr (own, _, found) ↦
+              own
+              ∙ write_is_alone scene holds id one address it (wrote address n _ found placed) held
+                  has
+        ];
+        settled = λ location message it.
+            let old = holds.settled location message it in
+            record {
+              placed = old.placed;
+              value = λ address has.
+                  let found = old.value address has in
+                  (found.0,
+                    final_of_same
+                      (UnlistedPuts (AlsoPuts scene id due patch) (scene.Listed location) address)
+                      found.1 (λ _ _ puts. ((puts.0.0, inl puts.0.1), puts.1))
+                      λ _ n puts. elim puts.0.1 [
+                        | inl earlier ↦ ((puts.0.0, earlier), puts.1)
+                        | inr new ↦ absurd (apart location message address n it has new.2)
+                      ],
+                    found.2);
+              view = old.view;
+              trimmed = old.trimmed;
+              not_held = old.not_held;
+            };
+        listed = λ location it listed.
+            let old = holds.listed location it listed in
+            record {
+              settled = old.settled;
+              has_bytes = old.has_bytes;
+              value = λ address has.
+                  let found = old.value address has in (found.0, inl found.1, found.2);
+              is_late = λ other theirs address n has. elim [
+                | inl earlier ↦ old.is_late other theirs address n has earlier
+                | inr new ↦ absurd (apart location old.settled.0 address n old.settled.1 has new.2)
+              ];
+              access = old.access;
+              unseen = old.unseen;
+              view = old.view;
+              firm = old.firm;
+              shape = old.shape;
+            };
+      }
+
+-- ## Reaching memory
+
+-- The first of some stores lands, and may stay among them.
+final_drained : {Stores : ℕ → ℕ → Type 0} {first last : ℕ} (due n : ℕ) (Rest : ℕ → ℕ → Type 0)
+    → Final Stores first last
+    → Stores due n
+    → ((other m : ℕ) → Stores other m → due ≤ other × (other ≡ due → m ≡ n))
+    → ((other m : ℕ) → Rest other m → Stores other m)
+    → ((other m : ℕ) → Stores other m → ¬ (other ≡ due) → Rest other m)
+    → Rest due n ⊎ ((other m : ℕ) → Rest other m → ¬ (other ≡ due))
+    → Final Rest n last
+final_drained _ _ _ (inr (never, _)) puts _ _ _ _ = absurd (never _ _ puts)
+final_drained {last} due n Rest (inl (latest, puts, is_last)) _ is_first from to stays =
+    elim (same_or_not latest due) [
+      | inr differs ↦ inl (latest, to _ _ puts differs, λ other m it. is_last other m (from _ _ it))
+      | inl same ↦
+          let equal = (is_first _ _ puts).1 same in
+          elim stays [
+            | inl kept ↦ inl (due, subst⁻¹ (Rest due) equal kept,
+                λ other m it. omega (is_last other m (from _ _ it)))
+            | inr gone ↦
+                inr
+                  (λ other m it.
+                      gone other m it
+                        (omega (is_last other m (from _ _ it), (is_first other m (from _ _ it)).0)),
+                    sym equal)
+          ]
+    ]
+
+abbrev pub Remains : (due : ℕ) (stays : Bool) (other : ℕ) → Type 0
+Remains due stays other = other ≡ due → stays ≡ true
+
+abbrev pub after_draining : Scene → (due : ℕ) → Patch → (stays publishes : Bool) → Scene
+after_draining scene due patch stays publishes = record scene {
+  known.landed =
+      λ number. scene.known.landed number || publishes && scene.known.released due number;
+  ram = patched patch scene.ram;
+  Puts = λ id other address n. scene.Puts id other address n × Remains due stays other;
+  Firm = λ id other stamp. scene.Firm id other stamp × Remains due stays other;
+  Listed = λ location it. scene.Listed location it × ¬ (it.due ≡ due);
+  Settled = λ location message.
+      (scene.Settled location message
+        × ((it : Release) → scene.Listed location it → ¬ (it.due ≡ due)))
+      ⊎ ((it : Release) × scene.Listed location it × (it.due ≡ due) × (it.message ≡ message));
+}
+
+mod _ (scene : Scene) (holds : IsCoherent scene) (id : ThreadId) (due : ℕ) (patch : Patch)
+    (stays publishes : Bool)
+    (is_buffered : (address n : ℕ) → patch address ≡ some n → scene.Puts id due address n)
+    (is_all : (other : ThreadId) (theirs address n : ℕ)
+      → scene.Puts other theirs address n
+      → theirs ≡ due
+      → patch address ≡ some n)
+    (is_first_there : (other : ThreadId) (theirs address m n : ℕ)
+      → patch address ≡ some n
+      → scene.Puts other theirs address m
+      → due ≤ theirs)
+    (if_listed : (location : Location) (it : Release)
+      → scene.Listed location it
+      → it.due ≡ due
+      → publishes ≡ true)
+    (if_published : publishes ≡ true
+      → (stays ≡ false)
+        × ((other : ThreadId) (theirs address n : ℕ)
+            → scene.Puts other theirs address n
+            → due ≤ theirs)) where
+  abbrev after : Scene
+  after = after_draining scene due patch stays publishes
+
+  is_later : (other : ThreadId) (theirs address n : ℕ)
+      → after.Puts other theirs address n
+      → publishes ≡ true
+      → due < theirs
+  is_later other theirs address n puts published =
+      let facts = if_published published in
+      elim (same_or_not theirs due) [
+        | inl same ↦ absurd (never_both (puts.1 same) facts.0)
+        | inr differs ↦ omega (facts.1 other theirs address n puts.0)
+      ]
+
+  newly_landed : (number : ℕ)
+      → after.known.landed number ≡ true
+      → (scene.known.landed number ≡ true)
+        ⊎ ((publishes ≡ true) × (scene.known.released due number ≡ true))
+  newly_landed number it = elim (either_true _ _ it) [
+    | inl old ↦ inl old
+    | inr new ↦ inr (grind_qf only new, grind_qf only new)
+  ]
+
+  still_unseen : (owner : ThreadId) (number theirs later : ℕ)
+      → Unseen scene.known owner number theirs
+      → Unseen scene.known owner number later
+      → (publishes ≡ true → due < later)
+      → Unseen after.known owner number theirs
+  still_unseen _ number _ later unseen longer is_after = record {
+    not_landed = λ it. elim (newly_landed number it) [
+      | inl old ↦ unseen.not_landed old
+      | inr new ↦ omega (is_after new.0, longer.till_due due new.1)
+    ];
+    by_others = unseen.by_others;
+    till_due = unseen.till_due;
+  }
+
+  -- This is for any set of stores that includes the one that lands.
+  final_after : (Among : ℕ → Type 0) (address last : ℕ)
+      → Among due
+      → Final (λ other n. AnyPuts scene.Puts address other n × Among other) (scene.ram address) last
+      → Final (λ other n. AnyPuts after.Puts address other n × Among other) (after.ram address) last
+  final_after Among address last among before = elim (none_or_some (patch address)) [
+    | inl empty ↦ final_of_equal (patched_off patch scene.ram address empty) refl (
+        final_of_same (λ other n. AnyPuts after.Puts address other n × Among other) before
+          (λ other n it. ((it.0.0, (it.0.1,
+              λ same. absurd (not_both empty (is_all _ _ _ _ it.0.1 same)))),
+            it.1))
+          λ _ _ it. ((it.0.0, it.0.1.0), it.1))
+    | inr (n, found) ↦ final_of_equal (patched_at patch scene.ram address found) refl (
+        final_drained due n (λ other m. AnyPuts after.Puts address other m × Among other) before
+          ((id, is_buffered address n found), among)
+          (λ other m it. (is_first_there _ _ _ _ _ found it.0.1,
+            λ same. same_some (is_all _ _ _ _ it.0.1 same) found))
+          (λ _ _ it. ((it.0.0, it.0.1.0), it.1))
+          (λ _ _ it differs. ((it.0.0, (it.0.1, λ same. absurd (differs same))), it.1))
+          (elim (true_or_false stays) [
+            | inl kept ↦ inl ((id, (is_buffered address n found, λ _. kept)), among)
+            | inr gone ↦ inr λ _ _ it same. never_both (it.0.1.1 same) gone
+          ]))
+  ]
+
+  newly_settled : (location : Location) (it : Release)
+      → scene.Listed location it
+      → it.due ≡ due
+      → IsSettled after location it.message
+  newly_settled location it listed same =
+      let old = holds.listed location it listed in
+      let settled = holds.settled location old.settled.0 old.settled.1 in
+      let published = if_listed location it listed same in
+      record {
+        placed = settled.placed;
+        value = λ address has.
+            let found = old.value address has in
+            (found.0,
+              inr
+                (λ other n puts.
+                    let later = is_later _ other address n puts.0.1 published in
+                    elim (old.is_late _ other address n has puts.0.1.0) [
+                      | inl early ↦ omega
+                      | inr (release, also, _, when) ↦ puts.1 release (also, λ equal. omega) when
+                    ],
+                  patched_at patch scene.ram address (is_all _ _ _ _ found.1 same)),
+              found.2);
+        view = λ number seen.
+            let released =
+              ap (λ at_time. scene.known.released at_time number) (sym same)
+              ∙ (old.view number seen).1 in
+            grind_qf only (released, published);
+        trimmed = old.shape.0;
+        not_held = settled.not_held;
+      }
+
+  pub coherent_drained :
+      ((location : Location) (old : Message)
+        → scene.Settled location old
+        → (new : Message) × (after_draining scene due patch stays publishes).Settled location new)
+      → IsCoherent (after_draining scene due patch stays publishes)
+  coherent_drained still_settled = record {
+    bounded = record {
+      views = holds.bounded.views;
+      landed = λ number it. elim (newly_landed number it) [
+        | inl old ↦ holds.bounded.landed _ old
+        | inr new ↦ holds.bounded.released _ _ new.1
+      ];
+      released = holds.bounded.released;
+    };
+    one_place = holds.one_place;
+    flat = λ address.
+        final_of_same (AnyPuts after.Puts address)
+          (final_after (λ _. Unit {0}) address (scene.flat address) tt
+            (final_of_same (λ other n. AnyPuts scene.Puts address other n × Unit {0})
+              (holds.flat address) (λ _ _ it. (it, tt)) λ _ _ it. it.0))
+          (λ _ _ it. it.0) λ _ _ it. (it, tt);
+    guarded = λ other theirs address n new puts placed has.
+        let later = is_later other theirs address n puts in
+        elim (holds.guarded other theirs address n new puts.0 placed has) [
+          | inl (number, old, found, clash, unseen) ↦ inl (number, old, found, clash,
+              still_unseen other number theirs theirs unseen unseen later)
+          | inr (is_atomic, (it, listed, by, when)) ↦ inr (is_atomic, (it,
+              (listed, λ same. omega (later (if_listed _ it listed same))), by, when))
+        ];
+    loose_alone = λ one two first second address a b mine theirs.
+        elim (holds.loose_alone one two first second address a b mine.0 theirs.0) [
+          | inl same ↦ inl same
+          | inr firm ↦ inr (firm.0, (firm.1, mine.1))
+        ];
+    held = λ owner it held.
+        let old = holds.held owner it held in
+        (old.0, (old.1.0, old.1.1,
+          λ theirs.
+            still_unseen owner old.1.0 theirs (suc due) (old.1.2 theirs) (old.1.2 (suc due))
+              λ _. omega));
+    held_apart = holds.held_apart;
+    held_calm = λ one other it theirs address n held placed has puts.
+        holds.held_calm one other it theirs address n held placed has puts.0;
+    settled = λ location message. elim [
+      | inr (it, listed, same, equal) ↦
+          subst (IsSettled after location) equal (newly_settled location it listed same)
+      | inl (it, unlisted) ↦
+          let old = holds.settled location message it in
+          record {
+            placed = old.placed;
+            value = λ address has.
+                let found = old.value address has in
+                (found.0,
+                  final_of_same (UnlistedPuts after.Puts (after.Listed location) address)
+                    (final_after
+                      (λ other.
+                        (release : Release)
+                        → scene.Listed location release
+                        → ¬ (release.due ≡ other))
+                      address found.0 unlisted found.1)
+                    (λ _ _ puts. (puts.0, λ release listed. puts.1 release listed.0))
+                    λ _ _ puts.
+                      (puts.0, λ release listed. puts.1 release (listed, unlisted release listed)),
+                  found.2);
+            view = λ number seen. rw (old.view number seen);
+            trimmed = old.trimmed;
+            not_held = old.not_held;
+          }
+    ];
+    listed = λ location it listed.
+        let old = holds.listed location it listed.0 in
+        let remains : Remains due stays it.due = λ same. absurd (listed.1 same) in
+        record {
+          settled = still_settled location old.settled.0 old.settled.1;
+          has_bytes = old.has_bytes;
+          value = λ address has.
+              let found = old.value address has in (found.0, (found.1, remains), found.2);
+          is_late = λ other theirs address n has puts.
+              elim (old.is_late other theirs address n has puts.0) [
+                | inl early ↦ inl early
+                | inr (release, also, by, when) ↦ inr (release, (also,
+                      λ same.
+                        omega
+                          (is_later other theirs address n puts (if_listed _ release also same))),
+                    by, when)
+              ];
+          access = old.access;
+          unseen =
+              still_unseen _ _ it.due it.due old.unseen old.unseen
+                (is_later it.thread it.due _ _ ((listed_puts old).1, remains));
+          view = old.view;
+          firm = (old.firm.0, (old.firm.1, remains), old.firm.2);
+          shape = old.shape;
+        };
+  }

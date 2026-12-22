@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whether the kernel is going to start a sleeper's wait again.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleFunction.Processor use Processor
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Host, Label, Phase, Process, asleep
+from RattleThreads.Proofs.Endless.Flatten use Eventually, backwards
+from RattleThreads.Proofs.Endless.Timeline use
+    IsFirm, IsOver, IsSettled, Move, Sleep, Timeline, WontRestart, awake, firm, firm_stays,
+    restarting, sleep_in, sleep_of, summary_of, tentative
+from RattleThreads.Proofs.Foresight use KeepsProphecy, phase_of
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Keeps : (before after : Sleep) (old new : Bool) → Type 0
+Keeps restarting _ _ _ = Unit
+Keeps awake _ _ _ = Unit
+Keeps _ tentative old new = new ≡ old
+Keeps _ firm old new = (old ≡ false) × (new ≡ false)
+Keeps _ restarting old _ = old ≡ true
+Keeps _ awake old _ = old ≡ false
+
+sleeper_keeps : (may_retry : Bool) (after : Option Phase) (old new : Bool)
+    → Keeps tentative (sleep_of after) old new
+    → KeepsProphecy (some (asleep may_retry)) after old new
+sleeper_keeps _ (some (asleep true)) _ _ holds = holds
+sleeper_keeps _ _ _ _ holds = holds
+
+keeps_prophecy : (before after : Option Phase) (old new : Bool)
+    → Keeps (sleep_of before) (sleep_of after) old new
+    → KeepsProphecy before after old new
+keeps_prophecy (some (asleep true)) after old new holds = sleeper_keeps true after old new holds
+keeps_prophecy (some (asleep false)) after old new holds =
+    sleeper_keeps false after old new (as_tentative (sleep_of after) holds)
+  where
+    as_tentative : (it : Sleep) → Keeps firm it old new → Keeps tentative it old new
+    as_tentative tentative same = same
+    as_tentative _ same = same
+keeps_prophecy _ _ _ _ _ = tt
+
+mod _ (sleep : ℕ → Sleep) (Over : ℕ → Type 0) where
+  -- The outcome of a tentative sleep.
+  data Resolves (will_retry : Bool) : (time : ℕ) → Type 0 where
+    never : {time : ℕ} → Over time → Resolves will_retry time
+    not_yet : {time : ℕ}
+        → sleep (suc time) ≡ tentative
+        → Resolves will_retry (suc time)
+        → Resolves will_retry time
+    at_once : {time : ℕ}
+        → IsSettled (sleep (suc time))
+        → Keeps tentative (sleep (suc time)) will_retry false
+        → Resolves will_retry time
+
+  abbrev Predicts : (time : ℕ) → Sleep → (will_retry : Bool) → Type 0
+  Predicts time tentative will_retry = Resolves will_retry time
+  Predicts _ _ will_retry = will_retry ≡ false
+
+  settled_predicts : (time : ℕ) (it : Sleep) → IsSettled it → Predicts time it false
+  settled_predicts _ tentative is_settled = absurd is_settled
+  settled_predicts _ _ _ = refl
+
+  predicts : (time : ℕ) (it : Sleep)
+      → (will_retry : Bool) × Resolves will_retry time
+      → (will_retry : Bool) × Predicts time it will_retry
+  predicts _ tentative found = found
+  predicts _ _ _ = (false, refl)
+
+  resolves_by : (time : ℕ) (next : Sleep)
+      → sleep (suc time) ≡ next
+      → (will_retry : Bool) × Predicts (suc time) next will_retry
+      → (will_retry : Bool) × Resolves will_retry time
+  resolves_by time tentative same found = (found.0, not_yet same found.1)
+  resolves_by time firm same _ = (false,
+      at_once (subst IsSettled (sym same) tt)
+        (subst (λ it. Keeps tentative it false false) (sym same) (refl, refl)))
+  resolves_by time restarting same _ = (true,
+      at_once (subst IsSettled (sym same) tt)
+        (subst (λ it. Keeps tentative it true false) (sym same) refl))
+  resolves_by time awake same _ = (false,
+      at_once (subst IsSettled (sym same) tt)
+        (subst (λ it. Keeps tentative it false false) (sym same) refl))
+
+  still_resolves : {time : ℕ} (old : Bool)
+      → Resolves old time
+      → (Over time → Over (suc time))
+      → sleep (suc time) ≡ tentative
+      → Resolves old (suc time)
+  still_resolves _ (never is_over) stays_over _ = never (stays_over is_over)
+  still_resolves _ (not_yet _ later) _ _ = later
+  still_resolves _ (at_once is_settled _) _ same = absurd (subst IsSettled same is_settled)
+
+  still_predicts : (time : ℕ) (it : Sleep) (old : Bool)
+      → (Over time → Over (suc time))
+      → sleep (suc time) ≡ it
+      → Predicts time it old
+      → Predicts (suc time) it old
+  still_predicts _ tentative old stays_over same holds = still_resolves old holds stays_over same
+  still_predicts _ _ _ _ _ holds = holds
+
+  mod _ (ends_soon : (now : ℕ) → Eventually (λ time. Over time ⊎ IsSettled (sleep time)) now) where
+    prediction : (now : ℕ) → (will_retry : Bool) × Predicts now (sleep now) will_retry
+    prediction now =
+        let last = ends_soon now in
+        backwards (λ time. (will_retry : Bool) × Predicts time (sleep time) will_retry)
+          (λ time next. predicts time (sleep time) (resolves_by time (sleep (suc time)) refl next))
+          now last.0 last.1
+          (elim last.2 [
+            | inl is_over ↦ predicts last.0 (sleep last.0) (false, never is_over)
+            | inr is_settled ↦ (false, settled_predicts last.0 (sleep last.0) is_settled)
+          ])
+
+    mod _
+        (stands_still : (time : ℕ)
+          → Over time
+          → Over (suc time) × (sleep (suc time) ≡ sleep time)) where
+      abbrev Next : (time : ℕ) (before after : Sleep) (old : Bool) → Type 0
+      Next time before after old =
+          (new : Bool) × Keeps before after old new × Predicts (suc time) after new
+
+      after_tentative : {time : ℕ} (old : Bool)
+          → Resolves old time
+          → sleep time ≡ tentative
+          → Next time tentative (sleep (suc time)) old
+      after_tentative {time} old (never is_over) same =
+          let still = stands_still time is_over in
+          subst (λ it. Next time tentative it old) (sym (still.1 ∙ same)) (old, refl, never still.0)
+      after_tentative {time} old (not_yet same later) _ =
+          subst (λ it. Next time tentative it old) (sym same) (old, refl, later)
+      after_tentative {time} _ (at_once is_settled holds) _ =
+          (false, holds, settled_predicts (suc time) (sleep (suc time)) is_settled)
+
+      after_firm : (time : ℕ) (after : Sleep) (old : Bool)
+          → WontRestart after
+          → old ≡ false
+          → Next time firm after old
+      after_firm _ firm _ _ is_false = (false, (is_false, refl), refl)
+      after_firm _ awake _ _ is_false = (false, is_false, refl)
+      after_firm _ _ _ can't _ = absurd can't
+
+      next_prediction : (time : ℕ) (before : Sleep) (old : Bool)
+          → sleep time ≡ before
+          → (IsFirm before → WontRestart (sleep (suc time)))
+          → Predicts time before old
+          → Next time before (sleep (suc time)) old
+      next_prediction _ tentative old same _ holds = after_tentative old holds same
+      next_prediction time firm old _ wont holds =
+          after_firm time (sleep (suc time)) old (wont tt) holds
+      next_prediction time _ _ _ _ _ = let found = prediction (suc time) in (found.0, tt, found.1)
+
+mod _ {processor : Processor} (host : Host processor) (line : Timeline host) where
+  abbrev sleep_at : ThreadId → (time : ℕ) → Sleep
+  sleep_at id time = sleep_in (line.state time) id
+
+  pub record HasRetries (time : ℕ) (will_retry : ThreadId → Bool) : Type 0 where
+    each : (id : ThreadId)
+        → Predicts (sleep_at id) (IsOver line.mark) time (sleep_at id time) (will_retry id)
+
+  pub some_retries : (time : ℕ) → (will_retry : ThreadId → Bool) × HasRetries time will_retry
+  some_retries time =
+      let found =
+        λ (id : ThreadId). prediction (sleep_at id) (IsOver line.mark) (line.resolves id) time in
+      (λ id. (found id).0, record { each = λ id. (found id).1 })
+
+  firm_after :
+      (now : Process processor) (mark : Option Label) (after : Process processor) (id : ThreadId)
+      → Move host now mark after
+      → IsFirm (sleep_in now id)
+      → WontRestart (sleep_in after id)
+  firm_after now none _ id same is_firm =
+      subst (λ (it : Process processor). WontRestart (sleep_in it id)) same
+        (firm_stays (sleep_in now id) is_firm)
+  firm_after now (some _) _ id step is_firm =
+      (summary_of host now step.0 step.2).stays_firm id is_firm
+
+  pub pausing : (time : ℕ) → line.mark time ≡ none → line.state time ≡ line.state (suc time)
+  pausing time is_pause =
+      subst (λ it. Move host (line.state time) it (line.state (suc time))) is_pause (line.move time)
+
+  pub next_retries : (time : ℕ) (old : ThreadId → Bool)
+      → HasRetries time old
+      → (new : ThreadId → Bool) × HasRetries (suc time) new
+        × ((id : ThreadId)
+            → KeepsProphecy
+                (phase_of ((line.state time).tasks id))
+                (phase_of ((line.state (suc time)).tasks id))
+                (old id)
+                (new id))
+  next_retries time old holds =
+      let found = λ (id : ThreadId).
+        next_prediction (sleep_at id) (IsOver line.mark) (line.resolves id)
+          (λ end is_over. (λ later ordered. is_over later omega,
+            ap (λ (it : Process processor). sleep_in it id)
+              (sym (pausing end (is_over end omega)))))
+          time (sleep_at id time) (old id) refl
+          (firm_after (line.state time) (line.mark time) (line.state (suc time)) id
+            (line.move time))
+          (holds.each id) in
+      (λ id. (found id).0, record { each = λ id. (found id).2 },
+        λ id.
+          keeps_prophecy (phase_of ((line.state time).tasks id))
+            (phase_of ((line.state (suc time)).tasks id)) (old id) (found id).0 (found id).1)
+
+  pub paused_retries : (time : ℕ) (old : ThreadId → Bool)
+      → HasRetries time old
+      → line.state time ≡ line.state (suc time)
+      → HasRetries (suc time) old
+  paused_retries time old holds same = record {
+    each = λ id.
+        still_predicts (sleep_at id) (IsOver line.mark) time (sleep_at id (suc time)) (old id)
+          (λ is_over later ordered. is_over later omega) refl
+          (subst
+            (λ (it : Process processor).
+              Predicts (sleep_at id) (IsOver line.mark) time (sleep_in it id) (old id))
+            same (holds.each id));
+  }

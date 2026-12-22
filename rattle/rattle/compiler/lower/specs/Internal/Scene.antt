@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an emitter lowers, as the spec sees it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+use Rattle.body.specs.Coroutines as coroutines
+from Rattle.body.specs.Erasure use LangItems
+from Rattle.body.specs.Internal.Paths use is_indexed
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use Convention, plain
+use Rattle.body.specs.Meaning as body
+from Rattle.body.specs.Meaning use numbers
+from Rattle.body.specs.Storage use Stored, stored
+use Rattle.body.specs.Syntax
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use place-Place as Place
+from Rattle.lower.specs.Internal.Erasures.Erasing use Tracks
+from Rattle.lower.specs.Known use Known, known_of
+from Rattle.lower.specs.Lang use lang_of
+from Rattle.lower.specs.Lowers use listing, numbering, typed_coroutine_with, typed_with
+from Rattle.lower.specs.Order use coroutine_uses, function_uses, reached_from
+from Rattle.lower.types use
+    emitter-Emitter as Emitter, emitter-Temporaries as Temporaries, emitter-flags-Flags as Flags,
+    emitter-frame-Frame as Frame, erasure-Erasure as Erasure
+from Rattle.types.types use table-Ty as Ty
+from RattleLemmas.Quantifiers use All, Contains
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+pub record Scene : Type 0 where
+  pub known : Known
+  pub function : Function
+  pub uses : List Ty
+  pub spare : List Types.Term
+  pub convention : Convention
+
+mod _ (s : Scene) where
+  abbrev pub lang : LangItems
+  lang = lang_of s.known s.function.table
+
+  unfoldable pub typed : Syntax.Function
+  typed = typed_with s.known s.function s.uses s.spare
+
+  abbrev pub number : Ty → ℕ
+  number = numbering s.known s.function s.uses s.spare
+
+  abbrev pub seen : List Ty
+  seen = reached_from s.known s.function.generics s.function.table s.uses
+
+  abbrev pub tables : Stored
+  tables = stored s.function.tables
+
+  abbrev pub place : Place → Syntax.Place
+  place = body.place_of number tables
+
+abbrev pub temporaries_from : ℕ → Temporaries
+temporaries_from cursor = record {
+  cursor = cursor;
+  table = cursor + 1;
+  count = cursor + 2;
+  tag = cursor + 3;
+  unit = cursor + 4;
+  raw = cursor + 5;
+  element = cursor + 6;
+  other_element = cursor + 7;
+}
+
+abbrev pub linked : (fuel : ℕ) (next : List (Option ℕ)) → Option ℕ → List ℕ
+linked zero _ _ = []
+linked (suc _) _ None = []
+linked (suc fuel) next (Some flag) = flag ∷ linked fuel next (get_or next flag None)
+
+abbrev pub flags_rooted_at : Stored → (variable flag : ℕ) → List Place → List ℕ
+flags_rooted_at _ _ _ [] = []
+flags_rooted_at it variable flag (first ∷ rest) =
+    let is_there : _ = elim (get_elem? it.places first.field-0) [
+      | Some entry ↦ eqb entry.root.field-0 variable
+      | None ↦ false
+    ] in
+    cond is_there [ flag ] [] ++ flags_rooted_at it variable (flag + 1) rest
+
+-- The fuel is one more than the longest list, so each list ends.
+abbrev pub LinksFlags : Stored → Flags → Type 0
+LinksFlags it flags =
+    (variable : ℕ)
+    → linked (suc (length it.flagged)) flags.next (get_or flags.first variable None)
+      ≡ flags_rooted_at it variable 0 it.flagged
+
+abbrev pub FlagsNoElement : (number : Ty → ℕ) → Stored → Type 0
+FlagsNoElement number it = All (λ at. is_indexed (body.place_of number it at) ≡ false) it.flagged
+
+-- With no frame, what needs one aborts.
+abbrev pub HasFrame : Scene → Option Frame → Type 0
+HasFrame s None =
+    (s.convention.on_return ≡ plain.on_return) × (s.convention.on_note ≡ plain.on_note)
+HasFrame s (Some frame) =
+    let c = frame.coroutine.now in
+    let typed_c = typed_coroutine_with s.known c s.spare in
+    (c.function ≡ s.function)
+    × (s.uses ≡ coroutine_uses s.known c)
+    × (s.convention ≡ coroutines.convention (lang s) typed_c)
+    × (numbers frame.fields ≡ coroutines.unshared (lang s) typed_c)
+
+abbrev pub IsErasureOf : Scene → Function → Erasure → Type 0
+IsErasureOf s f it =
+    (f ≡ s.function)
+    × Tracks s.known s.function.generics s.function.table
+        (listing s.known s.function s.uses s.spare) (seen s) it
+
+abbrev pub Covers : Scene → Type 0
+Covers s = All (Contains (seen s)) (function_uses s.function)
+
+pub record Fits (s : Scene) (it : Emitter) : Type 0 where
+  pub known : known_of it.items.now it.local_items.all.now ≡ s.known
+  pub erasure : IsErasureOf s it.function.function.now it.erasure.now
+  pub covers : Covers s
+  pub first_variable : it.first_variable ≡ s.convention.first_variable
+  pub temporaries :
+      it.temporaries ≡ temporaries_from (Lower.cursor_local (lang s) (typed s) s.convention)
+  pub frame : HasFrame s it.frame
+  pub flags : LinksFlags (tables s) it.work.flags
+  pub flags_no_element : FlagsNoElement (number s) (tables s)
+
+pub record Starts (s : Scene) (its : Known) (f : Function) (erased : Erasure) (first : ℕ)
+    : Type 0 where
+  pub known : its ≡ s.known
+  pub erasure : IsErasureOf s f erased
+  pub covers : Covers s
+  pub first_variable : first ≡ s.convention.first_variable
+  pub has_no_frame : HasFrame s None

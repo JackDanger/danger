@@ -1,0 +1,480 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The plan of a function that has no wrapper, from the layout of its locals.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Addr, Base, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_rules.specs.Lemmas.Function.Starting use result_address
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Homes use
+    IsHome, IsPlan, Piece, Plan, at_register, in_area, is_for_open, is_overlaid, nowhere, uses
+from Rattle.o3_tracking.specs.Known use base, types
+from Rattle.to_mid.specs.Internal.Calls.Parameters use IsPassedAs
+from Rattle.to_mid.specs.Internal.Code use Before
+use Rattle.to_mid.specs.Internal.Locals
+from Rattle.to_mid.specs.Internal.Locals use AreLocals, IsLocal, IsSorted, Stays
+from Rattle.to_mid.specs.Internal.Moves use IsValue, pieces_in
+from Rattle.to_mid.specs.Internal.Slots use
+    IsInArea, IsNear, IsSlot, fixed, is_area, is_from_own, is_shared_in, stays_in
+from Rattle.to_mid.specs.Internal.Statements use IsReady, home_of, register_in
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.specs.Internal.Words.Kinds use
+    covers_slot, covers_word, is_number_kind, is_scalar_kind
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use Extends, same_home, same_pieces, still_value
+from Rattle.to_mid.specs.Lemmas.Building.Lists use get_elem?-map
+from Rattle.to_mid.specs.Lemmas.Values.Closed use
+    area_home, home_is_value, home_size, laid_home, register_of_home
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, value-Source as Source,
+    value-Value as Home
+from Rattle.x64_refinement.specs.Convention use by_address, padded
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleLanguage.Bytes use overlap, range
+from RattleLanguage.Proofs.Options use index_in_bounds
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-none, length, length-map
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use
+    Option, Option as prelude-Option, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The pass has the locals that were laid out, and has gone on from there.
+pub record HasLocals (pass : Lowering) (laid : Builder) : Type 0 where
+  pub locals : AreLocals pass.layouts.now laid pass.zone pass.types pass.homes
+  pub has_homes : length pass.homes ≡ length pass.types
+  pub has_reserved : pass.reserved ≡ count laid
+  pub extends : Extends laid pass.out
+  pub has_result : (it : Reg)
+      → pass.result_address ≡ Some it
+      → (pass.reserved ≤ it.id) × (it.id < count pass.out)
+
+-- ## The pass is ready
+
+numbers_are_scalars : (kind : Kind) → is_number_kind kind ≡ true → is_scalar_kind kind ≡ true
+numbers_are_scalars (Kind.Scalar _) _ = refl
+numbers_are_scalars _ never = never
+
+mod _ (layouts : Layouts) (laid : Builder) (local total : ℕ) (shape : ShapeId) where
+  home_is_near : (home : Home)
+      → IsLocal layouts laid local (local + total) (2 * total) 0 shape home
+      → IsNear home
+  home_is_near record { source = Source.Memory _; .. } (_, (is_large, offset, is_at, _)) start
+        same =
+      (offset, cc only (same, is_at), omega only (rw is_at at is_large))
+  home_is_near _ _ _ never = absurd (cc only never)
+
+  sorted_slot : (ty : Ty)
+      → (answers_of layouts).shape ty ≡ Some shape
+      → IsSorted layouts ty shape
+      → covers_slot layouts (ty_of ty) ≡ true
+      → let size = ((answers_of layouts).layout shape).size in
+        (size ≤ 16) × (Locals.is_word layouts shape size ≡ covers_word (ty_of ty))
+  sorted_slot (Ty.Term _) has_shape _ covered =
+      let is_pair = rw has_shape at covered in
+      (grind_qf only is_pair,
+        grind_qf only (is_pair, numbers_are_scalars ((answers_of layouts).kind shape)))
+  sorted_slot Ty.Unit _ sorted _ = (omega only (sorted.1 refl).0, (sorted.1 refl).1)
+  sorted_slot ty _ sorted covered =
+      let is_it : covers_word (ty_of ty) ≡ true = grind_qf only covered in
+      (grind_qf only (sorted.0 is_it), sorted.0 is_it ∙ sym is_it)
+
+  slot_of_home : (home : Home) (is_scalar : Bool)
+      → IsLocal layouts laid local (local + total) (2 * total) 0 shape home
+      → let size = ((answers_of layouts).layout shape).size in
+        (size ≤ 16) × (Locals.is_word layouts shape size ≡ is_scalar)
+        → IsSlot local total is_scalar home.size (pieces_in laid home)
+  slot_of_home record { source = Source.Pieces _; .. } _ (_, it) (is_small, same) =
+      rw (it.has_size.0, ← same) (it.pieces.is_slot total refl is_small)
+  slot_of_home record { source = Source.Memory _; .. } _ (_, (is_large, _, _, _)) (is_small, _) =
+      absurd (omega only (is_large, is_small))
+  slot_of_home record { source = Source.Bits _; .. } _ (_, never) _ = absurd never
+
+mod _ {pass : Lowering} {laid : Builder} (has : HasLocals pass laid) where
+  abbrev total : ℕ
+  total = length pass.types
+
+  is_value : (local : ℕ) (home : Home) → get_elem? pass.homes local ≡ some home → IsValue laid home
+  is_value local home found =
+      let own = has.locals.each local home found in
+      home_is_value pass.layouts.now laid local total own.shape home
+        (index_in_bounds pass.types local own.ty own.has_type, has.locals.registers) own.is_local
+
+  pub ready_at_start :
+      ((table : Reg) → pass.table ≡ Some table → table.id < count pass.out) → IsReady pass
+  ready_at_start has_table = record {
+    has_registers = omega only (has.locals.registers, has.has_reserved, has.extends.registers,
+        length-map pass.types ty_of);
+    has_homes = has.has_homes ∙ sym (length-map pass.types ty_of);
+    homes = λ local home found.
+        let own = has.locals.each local home found in
+        (still_value has.extends home (is_value local home found), own.is_local.0,
+          home_is_near pass.layouts.now laid local total own.shape home own.is_local);
+    are_large = λ local home _ found is_memory.
+        (rw is_memory at (has.locals.each local home found).is_local.1).0.0;
+    slots = λ local ty home has_type found covered.
+        let own = has.locals.each local home found in
+        let same : ty_of own.ty ≡ ty =
+          some-injective _ _
+            (sym (get_elem?-map ty_of pass.types local own.ty own.has_type) ∙ has_type) in
+        rw (length-map pass.types ty_of, same_pieces has.extends home (is_value local home found),
+            ← same)
+          (slot_of_home pass.layouts.now laid local total own.shape home _ own.is_local (
+            sorted_slot pass.layouts.now laid local total own.shape own.ty own.has_shape
+              own.is_sorted (rw same covered)));
+    has_table = has_table;
+    has_result = λ it found. (has.has_result it found).1;
+  }
+
+  -- ## The plan
+
+  abbrev pub planned : Option Home → Homes.Home
+  planned (some home) = laid_home laid home
+  planned none = nowhere
+
+  abbrev pub is_result : prelude-Option Reg → (register : ℕ) → Bool
+  is_result (Some it) register = eqb register it.id
+  is_result None _ = false
+
+  abbrev pub plan_of : Plan
+  plan_of = record {
+    home = λ local. planned (get_elem? pass.homes local);
+    is_open = λ _. false;
+    is_pinned = λ register. is_result pass.result_address register || stays_in pass.homes register;
+    table = none;
+    result = register_in pass.result_address;
+    cedes = λ _. none;
+    mirrors = λ _. none;
+  }
+
+  pub not_result : (register : ℕ) (found : prelude-Option Reg)
+      → pass.result_address ≡ found
+      → (register < pass.reserved)
+        ⊎ (count pass.out ≤ register)
+        ⊎ ¬ (register_in found ≡ some register)
+      → is_result found register ≡ false
+  not_result _ None _ _ = refl
+  not_result register (Some it) same differs =
+      by_test (eqb register it.id)
+        (λ equal.
+          let is_it : it.id ≡ register = grind_qf only equal in
+          elim differs [
+            | inl early ↦ absurd (omega only (early, is_it, has.has_result it same))
+            | inr (inl late) ↦ absurd (omega only (late, is_it, has.has_result it same))
+            | inr (inr other) ↦ absurd (other (ap some is_it))
+          ])
+        λ it. it
+
+  pub record IsStaying (local : ℕ) : Type 0 where
+    pub home : Home
+    pub ty : Ty
+    pub shape : ShapeId
+    pub has_home : get_elem? pass.homes local ≡ some home
+    pub has_type : get_elem? pass.types local ≡ some ty
+    pub has_shape : (answers_of pass.layouts.now).shape ty ≡ Some shape
+    pub stays : Stays pass.layouts.now pass.zone local shape home
+
+  pub staying : (local : ℕ) → stays_in pass.homes local ≡ true → IsStaying local
+  staying local = by_home _ refl
+    where
+      by_home : (found : Option Home)
+          → get_elem? pass.homes local ≡ found
+          → is_from_own local found ≡ true
+          → IsStaying local
+      by_home
+            (some record {
+              source = Source.Memory record { base = Base.Reg own; index = index; disp = disp };
+              start = start;
+              size = size;
+            })
+            found is_own =
+          let (_, offset, is_at, _) = (has.locals.each local _ found).is_local.1 in
+          elim (has.locals.anchored local offset own _ found (ap Source.Memory is_at)) [
+            | inl (_, (is_anchor, _)) ↦ absurd (
+                grind_qf only (rw is_anchor at is_own, has.locals.has_anchor, has.has_homes,
+                  index_in_bounds pass.homes local _ found))
+            | inr (inr inside) ↦
+                let same : own.id ≡ inside.parameter = cc only inside.is_at in
+                absurd (grind_qf only (is_own, same, inside.is_late))
+            | inr (inl (ty, shape, has_type, has_shape, stays)) ↦ record {
+              home = _;
+              ty = ty;
+              shape = shape;
+              has_home = found;
+              has_type = has_type;
+              has_shape = has_shape;
+              stays = stays;
+            }
+          ]
+      by_home _ _ never = absurd (false≢true never)
+
+  pub are_by_address : (local : ℕ)
+      → stays_in pass.homes local ≡ true
+      → (ty : Ty) × (get_elem? pass.types local ≡ some ty)
+        × IsPassedAs pass.layouts.now ty by_address
+  are_by_address local stays =
+      let own = staying local stays in
+      (own.ty, own.has_type, inr (own.shape, own.has_shape, sym own.stays.2))
+
+  pub does_not_stay : (register : ℕ) → total ≤ register → stays_in pass.homes register ≡ false
+  does_not_stay register late =
+      rw (get_elem?-eq-none pass.homes (omega only (late, has.has_homes))) refl
+
+  pub not_pinned : (register : ℕ)
+      → total ≤ register
+      → (register < pass.reserved)
+        ⊎ (count pass.out ≤ register)
+        ⊎ ¬ (register_in pass.result_address ≡ some register)
+      → plan_of.is_pinned register ≡ false
+  not_pinned register late differs =
+      rw (not_result register _ refl differs, does_not_stay register late) refl
+
+  record Uses (local register : ℕ) : Type 0 where
+    home : Home
+    has_home : get_elem? pass.homes local ≡ some home
+    is_used : uses (laid_home laid home) register ≡ true
+
+  used : (local register : ℕ) (found : Option Home)
+      → get_elem? pass.homes local ≡ found
+      → uses (planned found) register ≡ true
+      → Uses local register
+  used _ _ (some home) same is_used = record { home = home; has_home = same; is_used = is_used }
+  used _ _ none _ never = absurd (cc only never)
+
+  pub register_used : (local register : ℕ)
+      → uses (plan_of.home local) register ≡ true
+      → local < total
+        × ((register ≡ local)
+            ⊎ (register ≡ local + total)
+            ⊎ ((2 * total ≤ register) × (register < count laid)))
+  register_used local register is_used =
+      let it = used local register _ refl is_used in
+      let own = has.locals.each local it.home it.has_home in
+      (index_in_bounds pass.types local own.ty own.has_type,
+        register_of_home pass.layouts.now laid local total own.shape it.home register own.is_local
+          it.is_used)
+
+  is_home : (local : ℕ) (found : Option Home)
+      → get_elem? pass.homes local ≡ found
+      → IsHome plan_of.is_pinned (planned found)
+  is_home _ none _ = tt
+  is_home local (some record { source = Source.Pieces run; start = start; size = size }) same =
+      let own = has.locals.each local _ same in
+      let pieces = own.is_local.1.pieces in
+      (pieces.are_apart,
+        λ i piece found.
+          let (small, where_) = pieces.each i piece found in
+          let exists = index_in_bounds pass.types local own.ty own.has_type in
+          let is_other : stays_in pass.homes piece.register ≡ false = elim where_ [
+            | inl is_own ↦ rw (is_own, same) refl
+            | inr further ↦
+                does_not_stay piece.register (omega only (further, has.locals.registers))
+          ] in
+          (small,
+            rw (is_other,
+                not_result piece.register _ refl
+                  (inl (omega only (where_, has.has_reserved, has.locals.registers, exists))))
+              refl))
+  is_home local (some record { source = Source.Bits _; .. }) same =
+      absurd (has.locals.each local _ same).is_local.1
+  is_home _ (some record { source = Source.Memory record { base = Base.Area; .. }; .. }) _ = tt
+  is_home _ _ _ = tt
+
+  piece_used : (home : Home) (register local : ℕ)
+      → get_elem? pass.homes local ≡ some home
+      → uses (laid_home laid home) register ≡ true
+      → (index : ℕ) × (piece : Piece) × (get_elem? (pieces_in laid home) index ≡ some piece)
+        × (eqb piece.register register ≡ true)
+  piece_used record { source = Source.Pieces _; .. } register _ _ is_used =
+      any_found (λ (other : Piece). eqb other.register register) _ is_used
+  piece_used record { source = Source.Memory record { base = Base.Area; .. }; .. } _ _ _ never =
+      absurd (cc only never)
+  piece_used _ _ _ _ never = absurd (cc only never)
+
+  never_shared : (a b register : ℕ) → a < b → Uses a register → ¬ (Uses b register)
+  never_shared a b register is_before first second =
+      let (i, x, is_x, same_x) = piece_used first.home register a first.has_home first.is_used in
+      let (j, y, is_y, same_y) = piece_used second.home register b second.has_home second.is_used in
+      has.locals.differ a b i j first.home second.home x y is_before first.has_home second.has_home
+        is_x is_y (grind_qf only (same_x, same_y))
+
+  pub pinned_result : (found : prelude-Option Reg) (register : ℕ)
+      → register_in found ≡ some register
+      → is_result found register ≡ true
+  pinned_result (Some _) _ same = grind_qf only same
+  pinned_result None _ never = absurd (cc only never)
+
+  is_closed : (found : Option Home) → false ≡ is_for_open (planned found)
+  is_closed (some record { source = Source.Memory record { base = Base.Area; .. }; .. }) = refl
+  is_closed _ = refl
+
+  pub is_plan_of : IsPlan plan_of
+  is_plan_of = record {
+    homes = λ local. is_home local _ refl;
+    registers_differ = λ a b register in_a in_b.
+        let first = used a register _ refl in_a in
+        let second = used b register _ refl in_b in
+        let order : (a ≡ b) ⊎ (a < b) ⊎ (b < a) = omega only in
+        elim order [
+          | inl same ↦ same
+          | inr (inl before) ↦ absurd (never_shared a b register before first second)
+          | inr (inr after) ↦ absurd (never_shared b a register after second first)
+        ];
+    knows_open = λ local. is_closed (get_elem? pass.homes local);
+    pins_table = λ _ never. absurd (cc only never);
+    pins_result = λ register found. rw (pinned_result pass.result_address register found) refl;
+  }
+
+  pub is_unused : (register : ℕ)
+      → pass.reserved ≤ register
+      → (local : ℕ) → uses (plan_of.home local) register ≡ false
+  is_unused register late local =
+      by_test (uses (plan_of.home local) register)
+        (λ is_used. absurd (
+          omega only
+            (register_used local register is_used, late, has.has_reserved, has.locals.registers)))
+        λ it. it
+
+  pub is_direct : (local register offset : ℕ) (found : Option Home)
+      → get_elem? pass.homes local ≡ found
+      → ¬ (planned found ≡ at_register register offset)
+  is_direct _ _ _ (some record { source = Source.Memory record { base = Base.Area; .. }; .. }) _
+        never =
+      cc only never
+  is_direct _ _ _ _ _ never = cc only never
+
+  pub spares_anchor : (local : ℕ) → uses (plan_of.home local) pass.zone.anchor.id ≡ false
+  spares_anchor local =
+      by_test (uses (plan_of.home local) pass.zone.anchor.id)
+        (λ is_used.
+          let it = used local _ _ refl is_used in
+          let (index, piece, found, same) = piece_used it.home _ local it.has_home it.is_used in
+          absurd
+            (has.locals.spare local index it.home piece it.has_home found (grind_qf only same)))
+        λ it. it
+
+  pub has_own_place : (local : ℕ) → is_overlaid (plan_of.home local) ≡ false
+  has_own_place local = by_home (get_elem? pass.homes local)
+    where
+      by_home : (found : Option Home) → is_overlaid (planned found) ≡ false
+      by_home (some record { source = Source.Memory record { base = Base.Area; .. }; .. }) = refl
+      by_home _ = refl
+
+  abbrev IsInFrame : Home → Type 0
+  IsInFrame home = (start : Addr) → home.source ≡ Source.Memory start → is_area start.base ≡ true
+
+  in_frame : (local : ℕ) (home : Home)
+      → get_elem? pass.homes local ≡ some home
+      → IsInFrame home
+      → (laid_home laid home ≡ home_of laid home) × IsInArea home
+  in_frame _ record { source = Source.Memory record { base = Base.Reg _; .. }; .. } _ never =
+      absurd (false≢true (never _ refl))
+  in_frame local record { source = Source.Memory record { base = Base.Area; .. }; .. } found _ =
+      let (is_large, offset, is_at, _) = (has.locals.each local _ found).is_local.1 in
+      (refl, λ start same. (offset, cc only (same, is_at), omega only (rw is_at at is_large)))
+  in_frame _ _ _ _ = (refl, λ _ never. absurd (cc only never))
+
+  still_home : (later : Builder)
+      → Extends pass.out later
+      → (local : ℕ) (home : Home) → get_elem? pass.homes local ≡ some home
+      → IsInFrame home
+      → (laid_home laid home ≡ home_of later home) × IsInArea home
+  still_home _ extends local home found inside =
+      let was = is_value local home found in
+      let (same, within) = in_frame local home found inside in
+      (same
+          ∙ sym (
+              same_home extends home (still_value has.extends home was)
+              ∙ same_home has.extends home was),
+        within)
+
+  near : (local : ℕ) (home : Home) → get_elem? pass.homes local ≡ some home → IsNear home
+  near local home found =
+      let own = has.locals.each local home found in
+      home_is_near pass.layouts.now laid local total own.shape home own.is_local
+
+  pub own_home : (later : Builder)
+      → Extends pass.out later
+      → (local : ℕ) (home : Home) → get_elem? pass.homes local ≡ some home
+      → is_shared_in (fixed pass) local ≡ false
+      → (laid_home laid home ≡ home_of later home) × IsInArea home
+  own_home later extends local home found is_own =
+      still_home later extends local home found λ start is_memory.
+        let (_, is_at, _) = near local home found start is_memory in
+        grind_qf only (rw (found, is_memory, is_at) at is_own)
+
+  pub home_without_room : (later : Builder)
+      → Extends pass.out later
+      → (pass.zone.room ≡ 0) × (pass.zone.parameters ≡ 0)
+      → (local : ℕ) (home : Home) → get_elem? pass.homes local ≡ some home
+      → (laid_home laid home ≡ home_of later home) × IsInArea home
+  home_without_room later extends no_room local home found =
+      still_home later extends local home found λ start is_memory.
+        let (offset, is_at, has_bytes) = near local home found start is_memory in
+        by_base start.base offset (is_memory ∙ ap Source.Memory is_at) has_bytes.0
+    where
+      by_base : (own : Base) (offset : ℕ)
+          → home.source ≡ Source.Memory (Locals.at_base own offset)
+          → 0 < home.size
+          → is_area own ≡ true
+      by_base Base.Area _ _ _ = refl
+      by_base (Base.Reg register) offset is_at has_bytes =
+          absurd (elim (has.locals.anchored local offset register home found is_at) [
+            | inl (_, (_, inside)) ↦ omega only (no_room.0, has_bytes, inside)
+            | inr (inl (_, _, _, _, (early, _, _))) ↦ omega only (no_room.1, early)
+            | inr (inr inside) ↦ omega only (no_room.1, inside.is_late)
+          ])
+
+  mod _ {graph : Graph} {code : Code} (before : Before graph laid code) where
+    pub record InArea (local offset : ℕ) : Type 0 where
+      pub home : Home
+      pub has_home : get_elem? pass.homes local ≡ some home
+      pub is_at : home.source ≡ Source.Memory (Locals.in_area offset)
+      pub fits : (offset + padded home.size ≤ laid.depth) × (0 < graph.area)
+
+    pub in_area_found : (local offset : ℕ) (found : Option Home)
+        → get_elem? pass.homes local ≡ found
+        → planned found ≡ in_area offset
+        → InArea local offset
+    in_area_found _ _ none _ never = absurd (cc only never)
+    in_area_found local offset (some home) same is_home =
+        let own = has.locals.each local home same in
+        let (is_at, fits, has_area) =
+          area_home pass.layouts.now laid local total own.shape before home offset own.is_local
+            is_home in
+        record {
+          home = home;
+          has_home = same;
+          is_at = is_at;
+          fits =
+              (rw (home_size pass.layouts.now laid local total own.shape before home own.is_local).0
+                  fits,
+                has_area);
+        }
+
+    pub areas_differ : (a b x y : ℕ) (first : InArea a x) (second : InArea b y)
+        → (pass.zone.end ≤ x) × (pass.zone.end ≤ y)
+        → (a ≡ b)
+          ⊎ (overlap (range x (padded first.home.size)) (range y (padded second.home.size)) ≡ false)
+    areas_differ a b x y first second past =
+        let order : (a ≡ b) ⊎ (a < b) ⊎ (b < a) = omega only in
+        elim order [
+          | inl same ↦ inl same
+          | inr (inl earlier) ↦ inr (
+              grind_qf only (
+                has.locals.apart a b x y first.home second.home graph code earlier first.has_home
+                  second.has_home first.is_at second.is_at before past.1))
+          | inr (inr later) ↦ inr (
+              grind_qf only (
+                has.locals.apart b a y x second.home first.home graph code later second.has_home
+                  first.has_home second.is_at first.is_at before past.0))
+        ]

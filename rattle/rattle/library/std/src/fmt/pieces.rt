@@ -1,0 +1,498 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `write!` and `format_args!` build: a format string whose type lists its holes, so that writing it calls no
+//! `dyn`. It is public only for those macros.
+
+use crate::fmt::formatter::Options;
+use crate::fmt::integer::Radix;
+use crate::fmt::packed::Count;
+use crate::fmt::{Binary, Debug, Display, Formatter, LowerExp, LowerHex, Octal, Pointer, Result};
+use crate::fmt::{UpperExp, UpperHex, Write};
+use crate::string::String;
+pub use crate::fmt::Alignment;
+
+/// Every writer takes every format string, and every start of one. This isn't a generic method of `P`, since nested
+/// ones are slow to prove.
+pub trait Takes<P>: Write {
+    ghost shows: { P → Option specs.fmt.Text } = { λ _. None };
+    /// Whether each hole's impl says what it `shows`, so that only the writer causes an error.
+    ghost is_faithful: { P → Bool } = { λ _. false };
+
+    fn write_pieces(pieces: &P, f: &mut Formatter<'_, Self>) -> Result
+        ensures passes { is_faithful pieces.now ≡ true → specs.fmt.Passes Self-Write.failed f.old f.new result }
+        ensures writes {
+            specs.fmt.is_stated (shows pieces.now) ≡ true
+              → specs.fmt.WritesSome Self-Write.written Self-Write.failed (specs.fmt.Fits (shows pieces.now))
+                  f.old f.new result
+        };
+
+    /// The text, if there are no holes. Then a writer needs no `Formatter`.
+    #[inline]
+    fn whole_text(_pieces: &P) -> Option<&'static str>
+        ensures value { elim result [ Some text ↦ specs.fmt.Fits (shows _pieces.now) text.now | None ↦ ⊤ ] }
+    {
+        None
+    }
+}
+
+/// Tells a format string with no holes from the others.
+pub trait Pieces {
+    /// The whole text, if there are no holes.
+    ghost literal: { Self → Option (List ℕ) };
+
+    fn as_literal(&self) -> Option<&'static str>
+        ensures { elim result [ Some text ↦ Some text.now | None ↦ None ] ≡ literal self.now };
+}
+
+/// The text before the first hole.
+#[derive(Drop)]
+pub struct Start {
+    pub text: &'static str,
+}
+
+impl<W: Write> Takes<Start> for W {
+    ghost shows = { λ it. Some (specs.fmt.exactly it.text.now) };
+    ghost is_faithful = { λ _. true };
+
+    #[inline]
+    fn write_pieces(start: &Start, f: &mut Formatter<'_, W>) -> Result {
+        f.write_any(start.text)
+    }
+
+    #[inline]
+    fn whole_text(start: &Start) -> Option<&'static str> {
+        Some(start.text)
+    }
+}
+
+impl Pieces for Start {
+    ghost literal = { λ it. Some it.text.now };
+
+    #[inline]
+    fn as_literal(&self) -> Option<&'static str> {
+        Some(self.text)
+    }
+}
+
+/// Some pieces, a hole, and the text after it. `O` is `Options` or `()`, since those are large and most holes have none.
+#[derive(Drop)]
+pub struct Hole<P, T, O = ()> {
+    pub before: P,
+    pub value: T,
+    pub options: O,
+    pub after: &'static str,
+}
+
+impl<P, T: Display, W: Takes<P>> Takes<Hole<P, T>> for W {
+    ghost shows = {
+        λ it. specs.fmt.hole_text (W-Takes.shows it.before) (T-Display.shows it.value) it.after.now
+    };
+    ghost is_faithful = { λ it. W-Takes.is_faithful it.before && specs.fmt.is_stated (T-Display.shows it.value) };
+
+    fn write_pieces(hole: &Hole<P, T>, f: &mut Formatter<'_, W>) -> Result {
+        <W as Takes<P>>::write_pieces(&hole.before, f)?;
+        show(&hole.value, Options::new(), f)?;
+        f.write_any(hole.after)
+    }
+}
+
+impl<P, T: Display, W: Takes<P>> Takes<Hole<P, T, Options>> for W {
+    ghost is_faithful = { λ it. W-Takes.is_faithful it.before && specs.fmt.is_stated (T-Display.shows it.value) };
+
+    fn write_pieces(hole: &Hole<P, T, Options>, f: &mut Formatter<'_, W>) -> Result {
+        <W as Takes<P>>::write_pieces(&hole.before, f)?;
+        show(&hole.value, hole.options, f)?;
+        f.write_any(hole.after)
+    }
+}
+
+impl<P, T, O> Pieces for Hole<P, T, O> {
+    ghost literal = { λ _. None };
+
+    fn as_literal(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+#[inline]
+fn show<T: Display, W: Write>(value: &T, options: Options, f: &mut Formatter<'_, W>) -> Result
+    ensures passes {
+        specs.fmt.is_stated (T-Display.shows value.now) ≡ true → specs.fmt.Passes W-Write.failed f.old f.new result
+    }
+    ensures shows {
+        specs.fmt.has_no_options options.width options.precision options.debug_radix
+            (options.has_plus || options.is_alternate) ≡ true
+          → specs.fmt.is_stated (T-Display.shows value.now) ≡ true
+          → specs.fmt.WritesSome W-Write.written W-Write.failed (specs.fmt.Fits (T-Display.shows value.now))
+              f.old f.new result
+    }
+{
+    let outer = f.replace_options(options);
+    let outcome = T::fmt_to(value, f);
+    f.replace_options(outer);
+    outcome
+}
+
+#[derive(Drop)]
+pub struct Arguments<P, O = ()> {
+    pub pieces: P,
+    /// Those of the next hole.
+    pub options: O,
+}
+
+impl<'a, P, W: Takes<P>> Takes<&'a Arguments<P>> for W {
+    ghost shows = { λ it. W-Takes.shows it.now.pieces };
+    ghost is_faithful = { λ it. W-Takes.is_faithful it.now.pieces };
+
+    fn write_pieces(arguments: &&'a Arguments<P>, f: &mut Formatter<'_, W>) -> Result {
+        <W as Takes<P>>::write_pieces(&arguments.pieces, f)
+    }
+
+    #[inline]
+    fn whole_text(arguments: &&'a Arguments<P>) -> Option<&'static str> {
+        <W as Takes<P>>::whole_text(&arguments.pieces)
+    }
+}
+
+impl<P> Display for Arguments<P>
+where
+    String: Takes<P>,
+{
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        <String as Takes<P>>::write_pieces(&self.pieces, f)
+    }
+}
+
+impl<P> Debug for Arguments<P>
+where
+    String: Takes<P>,
+{
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        <String as Takes<P>>::write_pieces(&self.pieces, f)
+    }
+}
+
+/// It panics if an impl returned an error, since writing to a `String` gives it no reason to.
+#[partial]
+pub fn format<A: Drop>(arguments: A) -> String
+where
+    String: Takes<A>,
+    ensures {
+        specs.fmt.is_stated (String-Takes.shows arguments) ≡ true
+          → specs.fmt.is_stated (String-Write.failed []) ≡ true
+          → specs.fmt.AppendsSome String-Write.written (specs.fmt.Fits (String-Takes.shows arguments)) [] result
+    }
+{
+    let mut text = String::new();
+    let mut f = Formatter::new(&mut text, Options::new());
+    let outcome = <String as Takes<A>>::write_pieces(&arguments, &mut f);
+    f.close();
+    if let Err(_) = outcome {
+        super::impl_failed();
+    }
+    text
+}
+
+/// Any `Arguments`, whatever its holes.
+pub trait AnyArguments {
+    fn write_all_pieces(&self, f: &mut Formatter<'_>) -> Result;
+    fn as_str(&self) -> Option<&'static str>;
+}
+
+impl<P: Pieces> AnyArguments for Arguments<P>
+where
+    String: Takes<P>,
+{
+    fn write_all_pieces(&self, f: &mut Formatter<'_>) -> Result {
+        <String as Takes<P>>::write_pieces(&self.pieces, f)
+    }
+
+    fn as_str(&self) -> Option<&'static str> {
+        self.pieces.as_literal()
+    }
+}
+
+impl<'a, W: Write> Takes<&'a dyn AnyArguments> for W {
+    #[partial]
+    fn write_pieces(arguments: &&'a dyn AnyArguments, f: &mut Formatter<'_, W>) -> Result {
+        Display::fmt_to(arguments, f)
+    }
+}
+
+impl Display for &dyn AnyArguments {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        self.write_all_pieces(f)
+    }
+}
+
+impl Debug for &dyn AnyArguments {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        self.write_all_pieces(f)
+    }
+}
+
+impl Arguments<Start> {
+    #[inline]
+    pub fn new(start: &'static str) -> Self
+        ensures { result.pieces.text.now ≡ start.now }
+    {
+        Arguments {
+            pieces: Start { text: start },
+            options: (),
+        }
+    }
+}
+
+/// Defines a wrapper that shows a value by one of the other traits, and the method that adds its hole.
+macro_rules! hole_for {
+    ($trait_name:ident, $wrapper:ident, $method:ident) => {
+        pub struct $wrapper<'a, T> {
+            pub value: &'a T,
+        }
+
+        unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for $wrapper<'a, T> {
+            #[inline]
+            fn drop(&mut self);
+        }
+
+        impl<P, O> Arguments<P, O> {
+            pub fn $method<'a, T: $trait_name>(
+                self,
+                value: &'a T,
+                after: &'static str,
+            ) -> Arguments<Hole<P, $wrapper<'a, T>, O>>
+                ensures {
+                    (result.pieces.before ≡ self.pieces)
+                    × (result.pieces.value.value.now ≡ value.now)
+                    × (result.pieces.options ≡ self.options)
+                    × (result.pieces.after.now ≡ after.now)
+                }
+            {
+                let Arguments { pieces: before, options } = self;
+                Arguments { pieces: Hole { before, value: $wrapper { value }, options, after }, options: () }
+            }
+        }
+    };
+}
+
+hole_for!(Debug, ByDebug, debug);
+hole_for!(Binary, ByBinary, binary);
+hole_for!(Octal, ByOctal, octal);
+hole_for!(LowerHex, ByLowerHex, lower_hex);
+hole_for!(UpperHex, ByUpperHex, upper_hex);
+hole_for!(LowerExp, ByLowerExp, lower_exp);
+hole_for!(UpperExp, ByUpperExp, upper_exp);
+hole_for!(Pointer, ByPointer, pointer);
+
+impl<T: Debug> Display for ByDebug<'_, T> {
+    ghost shows = { λ it. T-Debug.shows.text it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: Binary> Display for ByBinary<'_, T> {
+    ghost shows = { λ it. T-Binary.shows it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: Octal> Display for ByOctal<'_, T> {
+    ghost shows = { λ it. T-Octal.shows it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: LowerHex> Display for ByLowerHex<'_, T> {
+    ghost shows = { λ it. T-LowerHex.shows it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: UpperHex> Display for ByUpperHex<'_, T> {
+    ghost shows = { λ it. T-UpperHex.shows it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: LowerExp> Display for ByLowerExp<'_, T> {
+    ghost shows = { λ it. T-LowerExp.shows it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: UpperExp> Display for ByUpperExp<'_, T> {
+    ghost shows = { λ it. T-UpperExp.shows it.value.now };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<T: Pointer> Display for ByPointer<'_, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
+
+impl<P, O> Arguments<P, O> {
+    pub fn display<'a, T: Display>(
+        self,
+        value: &'a T,
+        after: &'static str,
+    ) -> Arguments<Hole<P, &'a T, O>>
+        ensures {
+            (result.pieces.before ≡ self.pieces)
+            × (result.pieces.value.now ≡ value.now)
+            × (result.pieces.options ≡ self.options)
+            × (result.pieces.after.now ≡ after.now)
+        }
+    {
+        let Arguments {
+            pieces: before,
+            options,
+        } = self;
+        Arguments {
+            pieces: Hole {
+                before,
+                value,
+                options,
+                after,
+            },
+            options: (),
+        }
+    }
+}
+
+impl<P> Arguments<P> {
+    /// The text, if there are no holes.
+    pub fn as_str(&self) -> Option<&'static str>
+    where
+        P: Pieces,
+        ensures { elim result [ Some text ↦ Some text.now | None ↦ None ] ≡ P-Pieces.literal self.now.pieces }
+    {
+        self.pieces.as_literal()
+    }
+
+    /// `Display`'s says nothing of the text.
+    #[partial]
+    pub fn to_string(&self) -> String
+    where
+        String: Takes<P>,
+        ensures {
+            specs.fmt.is_stated (String-Takes.shows self.now.pieces) ≡ true
+              → specs.fmt.is_stated (String-Write.failed []) ≡ true
+              → specs.fmt.AppendsSome String-Write.written (specs.fmt.Fits (String-Takes.shows self.now.pieces))
+                  [] result
+        }
+    {
+        let mut text = String::new();
+        let mut f = Formatter::new(&mut text, Options::new());
+        let outcome = <String as Takes<P>>::write_pieces(&self.pieces, &mut f);
+        f.close();
+        if let Err(_) = outcome {
+            super::impl_failed();
+        }
+        text
+    }
+
+    #[inline]
+    fn into_parts(self) -> (P, Options)
+        ensures { result.0 ≡ self.pieces }
+    {
+        let Arguments {
+            pieces,
+            options: (),
+        } = self;
+        (pieces, Options::new())
+    }
+}
+
+impl<P> Arguments<P, Options> {
+    #[inline]
+    fn into_parts(self) -> (P, Options)
+        ensures { result.0 ≡ self.pieces }
+    {
+        let Arguments { pieces, options } = self;
+        (pieces, options)
+    }
+}
+
+/// Defines the methods that set the next hole's options.
+macro_rules! option_methods {
+    ($($O:ty),*) => {$(
+        impl<P> Arguments<P, $O> {
+            pub fn align(self, fill: char, alignment: Alignment) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                let (pieces, options) = self.into_parts();
+                let placing = options.placing.with_alignment(alignment);
+                Arguments { pieces, options: Options { fill, placing, ..options } }
+            }
+
+            pub fn flags(self, has_plus: bool, is_alternate: bool, has_zero: bool) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                let (pieces, options) = self.into_parts();
+                let placing = options.placing.with_zero(has_zero);
+                Arguments { pieces, options: Options { has_plus, is_alternate, placing, ..options } }
+            }
+
+            pub fn width(self, width: usize) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                let (pieces, options) = self.into_parts();
+                Arguments { pieces, options: Options { width: Count::of(width), ..options } }
+            }
+
+            pub fn width_from(self, width: &usize) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                self.width(*width)
+            }
+
+            pub fn precision(self, precision: usize) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                let (pieces, options) = self.into_parts();
+                Arguments { pieces, options: Options { precision: Count::of(precision), ..options } }
+            }
+
+            pub fn precision_from(self, precision: &usize) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                self.precision(*precision)
+            }
+
+            pub fn in_lower_hex(self) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                let (pieces, options) = self.into_parts();
+                Arguments { pieces, options: Options { debug_radix: Some(Radix::LowerHex), ..options } }
+            }
+
+            pub fn in_upper_hex(self) -> Arguments<P, Options>
+                ensures { result.pieces ≡ self.pieces }
+            {
+                let (pieces, options) = self.into_parts();
+                Arguments { pieces, options: Options { debug_radix: Some(Radix::UpperHex), ..options } }
+            }
+        }
+    )*};
+}
+
+option_methods!((), Options);

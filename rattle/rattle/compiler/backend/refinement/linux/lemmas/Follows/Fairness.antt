@@ -1,0 +1,641 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A fair run of the model gives a fair run of the middle machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Executable use IsNeverKilled, Process, linux_with, outside, was_killed
+from Rattle.linux.specs.Lemmas.Follows.Doomed use IsDoomed, IsEnding, signal_is_doomed, stays_doomed
+from Rattle.linux.specs.Lemmas.Follows.Frame use by_number, real_of, sees_itself
+from Rattle.linux.specs.Lemmas.Follows.Modeled use is_blocked, some_seat, when_blocked
+from Rattle.linux.specs.Lemmas.Follows.Relation use IsThread, RealThread
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Scene, Setup, host_of, linux_of, processor_of
+from Rattle.linux.specs.Lemmas.Follows.Stages use
+    Drains, Link, RealMachine, Stage, Summary, closed, commits_itself, committer, is_absent, live,
+    not_doomed, over, signaled, summary_of
+from Rattle.linux.specs.Observe use LinuxEvent
+from RattleBehavior.Behavior use HangingCalls
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Store
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task
+from RattleThreads.Runs use FairRun, is_advance_of, is_landing_of, may_stay
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Memory-ordered
+from X86.Machine.Memory use Agent, Memory
+from X86.Proofs.Basics use by_cases, by_option
+from X86.State.Regs use UserRegs
+use X86.Std.List
+from X86User.Linux.Interface use interface
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Monad use M
+from X86User.Linux.Signal.Pending use State-signalPending
+from X86User.Linux.State use State
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Closed
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.KernelProg use KernelReq, KernelReq-Ans, ask
+from X86User.Machine.Pins use Thread-contest
+from X86User.Machine.Properties use Closed-Fair, Closed-blocked
+from X86User.Machine.Step use
+    KernelAnswer, KernelStep, Step, StepLabel, UserMachine-afterExec, UserMachine-afterFork,
+    UserStep
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Machine.UserMachine use
+    Pins, Thread, Threads-get, Threads-set, UserMachine, seenBy, setThread
+from X86User.Proofs.Lent use Step-threads
+from X86User.Proofs.Threads use
+    CanStart-free, Threads-get_nil, Threads-get_set_ne, Threads-get_set_same, Threads-lt_length
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, true≢false, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A dying thread
+
+not_free : (threads : List RealThread) (slot new : ℕ)
+    → is_absent (Threads-get threads slot) ≡ false
+    → Threads-get threads new ≡ Thread.absent
+    → slot ≢ new
+not_free threads slot new is_there free same =
+    true≢false (ap is_absent (sym (ap (Threads-get threads) same ∙ free)) ∙ is_there)
+
+mod _ {config : UserConfig} {linux : Kernel interface State} {real : UserMachine interface State}
+    {mover : ℕ} (slot : ℕ) (is_there : is_absent (Threads-get real.threads slot) ≡ false) where
+  answer_keeps :
+      {asked : KernelReq interface State} {found : KernelReq-Ans asked} {event : Option LinuxEvent}
+      {after : UserMachine interface State}
+      → KernelAnswer config linux real mover asked found event after
+      → Threads-get after.threads slot ≡ Threads-get real.threads slot
+  unfolding setThread UserMachine-afterFork UserMachine-afterExec
+  answer_keeps (KernelAnswer.spawn {j} can) =
+      Threads-get_set_ne real.threads j slot _
+        (not_free real.threads slot j is_there (CanStart-free can))
+  answer_keeps (KernelAnswer.fork {j} _ _ can _) =
+      Threads-get_set_ne real.threads j slot _
+        (not_free real.threads slot j is_there (CanStart-free can))
+  answer_keeps _ = refl
+
+  others_stay_doomed :
+      {pins : Pins} {rest : M UserRegs} {event : Option LinuxEvent}
+      {after : UserMachine interface State}
+      → KernelStep config linux real mover pins rest event after
+      → slot ≢ mover
+      → IsDoomed (Threads-get real.threads slot)
+      → IsDoomed (Threads-get after.threads slot)
+  unfolding setThread
+  others_stay_doomed (KernelStep.endAll _) _ _ = subst IsDoomed (sym (Threads-get_nil slot)) tt
+  others_stay_doomed (KernelStep.answer {t} given) differ doomed =
+      subst IsDoomed (sym (Threads-get_set_ne t.threads mover slot _ differ ∙ answer_keeps given))
+        doomed
+  others_stay_doomed _ differ doomed =
+      subst IsDoomed (sym (Threads-get_set_ne real.threads mover slot _ differ)) doomed
+
+contest_keeps : (bytes : List ℕ) (thread : RealThread)
+    → IsDoomed thread
+    → IsDoomed (Thread-contest bytes thread)
+unfolding Thread-contest
+contest_keeps _ (Thread.inKernel _ _) doomed = doomed
+contest_keeps _ _ doomed = doomed
+
+signal_dooms :
+    (allocator : Allocator) {config : UserConfig} {real : UserMachine interface State} {mover : ℕ}
+    {old new : RealThread} {label : StepLabel interface} {after : Memory ℕ}
+    → UserStep x86Isa config (linux_with allocator) real mover old label new after
+    → (slot : ℕ) → signaled label.0 ≡ some slot
+    → (mover ≡ slot) × IsDoomed new
+signal_dooms allocator {mover} (UserStep.signal {u} _) slot same =
+    (some-injective mover slot same, signal_is_doomed allocator mover u)
+signal_dooms _ _ slot never = absurd (none-ne-some slot never)
+
+mod _ (allocator : Allocator) {config : UserConfig} {real : UserMachine interface State}
+    (slot : ℕ) where
+  becomes_doomed : {label : StepLabel interface} {after : UserMachine interface State}
+      → Step x86Isa config (linux_with allocator) real label after
+      → signaled label.0 ≡ some slot
+      → IsDoomed (Threads-get after.threads slot)
+  unfolding setThread
+  becomes_doomed (Step.user {i} {new} _ step) same =
+      let (is_mover, doomed) = signal_dooms allocator step slot same in
+      subst IsDoomed
+        (sym (Threads-get_set_same real.threads i new)
+          ∙ ap (Threads-get (Threads-set real.threads i new)) is_mover)
+        doomed
+  becomes_doomed _ never = absurd (none-ne-some slot never)
+
+  remains_doomed : {label : StepLabel interface} {after : UserMachine interface State}
+      → Step x86Isa config (linux_with allocator) real label after
+      → (is_absent (Threads-get real.threads slot) ≡ false)
+        × IsEnding (seenBy (linux_with allocator) real slot).kernel
+      → IsDoomed (Threads-get real.threads slot)
+      → IsDoomed (Threads-get after.threads slot) × (committer label.0 ≢ some slot)
+  unfolding setThread seenBy
+  remains_doomed (Step.user {i} {new} is_here step) _ doomed =
+      let differ : slot ≢ i = λ same.
+        not_doomed step (subst IsDoomed (ap (Threads-get real.threads) same ∙ is_here) doomed) in
+      (subst IsDoomed (sym (Threads-get_set_ne real.threads i slot new differ)) doomed,
+        λ same. differ (sym (commits_itself step slot same)))
+  remains_doomed {after} (Step.kernel {i} is_here step _) (is_there, ending) doomed =
+      (by_number slot i
+          (λ same.
+            subst (λ it. IsDoomed (Threads-get after.threads it)) (sym same)
+              (stays_doomed step
+                (subst (λ it. IsEnding (seenBy (linux_with allocator) real it).kernel) same ending)
+                (subst IsDoomed (ap (Threads-get real.threads) same ∙ is_here) doomed)))
+          λ differ.
+            others_stay_doomed {real = seenBy (linux_with allocator) real i} slot is_there step
+              differ doomed,
+        none-ne-some slot)
+  remains_doomed step _ doomed =
+      let (bytes, same) = Step-threads step slot in
+      (subst IsDoomed (sym same) (contest_keeps bytes (Threads-get real.threads slot) doomed),
+        none-ne-some slot)
+
+machine_part :
+    {config : UserConfig} {linux : Kernel interface State} (may_hang : HangingCalls)
+    {before after : Process} {label : Closed.Label}
+    → Closed.Step x86Isa config linux (outside may_hang) before label after
+    → (event : Option LinuxEvent) × Step x86Isa config linux before.machine
+        (label.activity, event)
+        after.machine
+machine_part _ (Closed.Step.ofMachine step) = (_, step)
+machine_part _ (Closed.Step.ofWorld _ _) = (none, Step.stutter)
+machine_part _ (Closed.Step.sync step _) = (_, step)
+
+-- ## One stage
+
+find_seat : (seats : ℕ → Option ThreadId) (id : ThreadId) (limit : ℕ)
+    → ((slot : ℕ) × slot < limit × (seats slot ≡ some id))
+      ⊎ ((slot : ℕ) → slot < limit → seats slot ≢ some id)
+find_seat _ _ zero = inr λ _ never. absurd omega
+find_seat seats id (suc last) = elim (find_seat seats id last) [
+  | inl (slot, below, found) ↦ inl (slot, omega, found)
+  | inr none_below ↦
+      let missing =
+        λ (not_last : seats last ≢ some id) (slot : ℕ) (below : slot < suc last)
+            (found : seats slot ≡ some id).
+          by_number slot last (λ same. not_last (ap seats (sym same) ∙ found))
+            λ differ. none_below slot omega found in
+      by_option (seats last) (λ free. inr (missing λ found. none-ne-some id (sym free ∙ found)))
+        λ other held.
+          by_number other id (λ same. inl (last, omega, held ∙ ap some same))
+            λ differ. inr (missing λ found. differ (some-injective other id (sym held ∙ found)))
+]
+
+blocked_is : (linux : Kernel interface State) (may_hang : HangingCalls) (whole : Process) (slot : ℕ)
+    → Closed-blocked linux (outside may_hang) whole slot
+      ≡ is_blocked may_hang
+          (seenBy linux whole.machine slot).kernel
+          (Threads-get whole.threads slot)
+unfolding Closed-blocked
+blocked_is linux may_hang whole slot = each (Threads-get whole.threads slot) refl
+  where
+    each : (thread : RealThread)
+        → Threads-get whole.threads slot ≡ thread
+        → Closed-blocked linux (outside may_hang) whole slot
+          ≡ is_blocked may_hang (seenBy linux whole.machine slot).kernel thread
+    each (Thread.inKernel _ (ask (KernelReq.block _) _)) same = rw same
+    each _ same = rw same
+
+own_kernel : {setup : Setup} {real : RealMachine} {now : Scene setup}
+    → real ≡ real_of real.threads real.mem now
+    → IsScene now
+    → (slot : ℕ) → (seenBy (linux_of setup) real slot).kernel ≡ now.kernel
+own_kernel {setup} {real} is_real scene slot =
+    ap (λ (it : RealMachine). (seenBy (linux_of setup) it slot).kernel) is_real
+    ∙ ap (λ (it : RealMachine). it.kernel) (sees_itself real.threads real.mem scene slot)
+
+mod _ {setup : Setup} {real : RealMachine} {events : List LinuxEvent} where
+  abbrev SeatOf : Stage setup real events → ThreadId → Type 0
+  SeatOf stage id = (slot : ℕ) × ((summary_of stage).seats slot ≡ some id)
+
+  is_listed : (stage : Stage setup real events) (slot : ℕ) (id : ThreadId)
+      → (summary_of stage).seats slot ≡ some id
+      → slot < List.length real.threads
+  is_listed (live now retired _ _ tied _ _) slot id seated =
+      Threads-lt_length real.threads slot λ gone.
+        let free = subst (λ it. IsThread now slot it (retired slot)) gone (tied.each slot) in
+        none-ne-some id (sym free.1 ∙ seated)
+  is_listed (over _ _) _ id never = absurd (none-ne-some id never)
+
+  seat_or_not : (stage : Stage setup real events) (id : ThreadId)
+      → (summary_of stage).is_ending ≡ false
+      → SeatOf stage id
+        ⊎ (((summary_of stage).process.tasks id ≡ Task.absent)
+            × ((summary_of stage).process.memory.buffers id ≡ []))
+  seat_or_not (live now retired is_real has_events tied safe has_heard) id goes_on =
+      elim (find_seat now.seats id (List.length real.threads)) [
+        | inl (slot, _, found) ↦ inl (slot, found)
+        | inr unlisted ↦
+            let nowhere = λ (slot : ℕ) (found : now.seats slot ≡ some id).
+              unlisted slot
+                (is_listed (live now retired is_real has_events tied safe has_heard) slot id found)
+                found in
+            let alive =
+              by_option now.kernel.groupExit (λ (it : now.kernel.groupExit ≡ none). it)
+                λ _ ending. absurd (true≢false (ap is_some (sym ending) ∙ goes_on)) in
+            elim (tied.scene.seating.all_seated alive id) [
+              | inl gone ↦ inr (gone, tied.matches.unseated id nowhere)
+              | inr (slot, found) ↦ absurd (nowhere slot found)
+            ]
+      ]
+  seat_or_not (over _ _) _ never = absurd (true≢false never)
+
+  blocked_may_stay :
+      (stage : Stage setup real events) (may_hang : HangingCalls) (slot : ℕ) (id : ThreadId)
+      → (summary_of stage).seats slot ≡ some id
+      → is_blocked may_hang
+          (seenBy (linux_of setup) real slot).kernel
+          (Threads-get real.threads slot)
+        ≡ true
+      → ((summary_of stage).is_ending ≡ false)
+        × (may_stay may_hang ((summary_of stage).process.tasks id) ≡ true)
+  blocked_may_stay (live now retired is_real _ tied safe _) may_hang slot id seated blocked =
+      elim (when_blocked tied safe slot (retired slot) may_hang (Threads-get real.threads slot)
+        (tied.each slot)
+        (ap (λ it. is_blocked may_hang it (Threads-get real.threads slot))
+            (sym (own_kernel is_real tied.scene slot))
+          ∙ blocked)) [
+            | inl free ↦ absurd (none-ne-some id (sym free ∙ seated))
+            | inr (who, found, alive, still) ↦ (ap is_some alive,
+                ap (λ it. may_stay may_hang (now.process.tasks it))
+                    (some-injective id who (sym seated ∙ found))
+                  ∙ still)
+          ]
+  blocked_may_stay (over _ _) _ _ id never _ = absurd (none-ne-some id never)
+
+  seated_while_ending : (stage : Stage setup real events) (slot : ℕ) (id : ThreadId)
+      → (summary_of stage).seats slot ≡ some id
+      → (summary_of stage).is_ending ≡ true
+      → (is_absent (Threads-get real.threads slot) ≡ false)
+        × IsEnding (seenBy (linux_of setup) real slot).kernel
+  seated_while_ending (live now retired is_real _ tied _ _) slot id seated ending =
+      (is_there (Threads-get real.threads slot) (tied.each slot),
+        subst IsEnding (sym (own_kernel is_real tied.scene slot)) ending)
+    where
+      is_there :
+          (thread : RealThread) → IsThread now slot thread (retired slot) → is_absent thread ≡ false
+      is_there Thread.absent it = absurd (none-ne-some id (sym it.1 ∙ seated))
+      is_there _ _ = refl
+  seated_while_ending (over _ _) _ id never _ = absurd (none-ne-some id never)
+
+  no_seats_left :
+      was_killed (closed setup real events) ≡ false
+      → (stage : Stage setup real events) → ((slot : ℕ) → (summary_of stage).seats slot ≡ none)
+      → is_some (summary_of stage).process.ended ≡ true
+  no_seats_left _ (live _ _ _ _ tied _ _) free =
+      let (slot, id, seated) = some_seat tied.scene in
+      absurd (none-ne-some id (sym (free slot) ∙ seated))
+  no_seats_left unkilled (over _ ended) _ = ap is_some ended.ended ∙ rw unkilled
+
+ending_is_pending :
+    (kernel : State) (slot : ℕ) → IsEnding kernel → State-signalPending kernel slot ≡ true
+unfolding State-signalPending
+ending_is_pending kernel _ ending =
+    by_option kernel.groupExit (λ alive. absurd (false≢true (ap is_some (sym alive) ∙ ending)))
+      λ _ it. rw it
+
+from_then_on : (Holds : ℕ → Type 0) (start : ℕ)
+    → Holds start
+    → ((time : ℕ) → start ≤ time → Holds time → Holds (suc time))
+    → (time : ℕ) → start ≤ time
+    → Holds time
+from_then_on Holds start first _ zero order =
+    subst Holds (let same : start ≡ 0 = omega in same) first
+from_then_on Holds start first keeps (suc time) order =
+    by_number start (suc time) (λ same. subst Holds same first)
+      λ differ. keeps time omega (from_then_on Holds start first keeps time omega)
+
+-- ## A run
+
+mod _ {setup : Setup} (may_hang : HangingCalls) (state : ℕ → Process) (label : ℕ → Closed.Label)
+    (step : (time : ℕ)
+      → Closed.Step x86Isa setup.chip.config
+          (linux_of setup)
+          (outside may_hang)
+          (state time)
+          (label time)
+          (state (suc time)))
+    (fair : Closed-Fair (linux_of setup) (outside may_hang) state label)
+    (unkilled : IsNeverKilled λ time. closed setup (state time).machine (state time).trace)
+    (stage : (time : ℕ) → Stage setup (state time).machine (state time).trace)
+    (labels : ℕ → List Middle.Label)
+    (link : (time : ℕ)
+      → Link
+          (summary_of (stage time))
+          (label time).activity
+          (labels time)
+          (summary_of (stage (suc time))))
+    (drains : (time : ℕ)
+      → (summary_of (stage (suc time))).is_ending ≡ false
+      → Drains
+          (state time).mem
+          (state (suc time)).mem
+          (summary_of (stage time))
+          (labels time)) where
+  abbrev at : ℕ → Summary setup
+  at time = summary_of (stage time)
+
+  abbrev Eventually : (start : ℕ) → (ℕ → Type 0) → Type 0
+  Eventually start Holds = (later : ℕ) × start ≤ later × Holds later
+
+  if_blocked : (time slot : ℕ) (id : ThreadId)
+      → (at time).seats slot ≡ some id
+      → Closed-blocked (linux_of setup) (outside may_hang) (state time) slot ≡ true
+      → ((at time).is_ending ≡ false) × (may_stay may_hang ((at time).process.tasks id) ≡ true)
+  if_blocked time slot id seated blocked =
+      blocked_may_stay (stage time) may_hang slot id seated
+        (sym (blocked_is (linux_of setup) may_hang (state time) slot) ∙ blocked)
+
+  -- ### A process that is ending does end
+
+  mod _ (start : ℕ) (ending : (at start).is_ending ≡ true) where
+    still_ending : (time : ℕ) → start ≤ time → (at time).is_ending ≡ true
+    still_ending =
+        from_then_on (λ time. (at time).is_ending ≡ true) start ending
+          λ time _ it. ((link time).keeps_ending it).0
+
+    still_free : (slot first : ℕ)
+        → start ≤ first
+        → (at first).seats slot ≡ none
+        → (time : ℕ) → first ≤ time
+        → (at time).seats slot ≡ none
+    still_free slot first order free =
+        from_then_on (λ time. (at time).seats slot ≡ none) first free
+          λ time after. ((link time).keeps_ending (still_ending time omega)).1 slot
+
+    unless_seated : (slot time : ℕ)
+        → ((id : ThreadId) → (at time).seats slot ≢ some id)
+        → (at time).seats slot ≡ none
+    unless_seated slot time never =
+        by_option ((at time).seats slot) (λ it. it) λ id seated. absurd (never id seated)
+
+    never_blocked : (slot time : ℕ)
+        → start ≤ time
+        → Closed-blocked (linux_of setup) (outside may_hang) (state time) slot ≡ true
+        → (at time).seats slot ≡ none
+    never_blocked slot time order blocked = unless_seated slot time λ id seated.
+        true≢false (sym (still_ending time order) ∙ (if_blocked time slot id seated blocked).0)
+
+    doomed_leaves : (slot first : ℕ)
+        → start ≤ first
+        → IsDoomed (Threads-get (state first).threads slot)
+        → Eventually first λ time. (at time).seats slot ≡ none
+    doomed_leaves slot first order doomed =
+        let one_more =
+          λ (time : ℕ) (after : first ≤ time) (id : ThreadId)
+              (seated : (at time).seats slot ≡ some id).
+            remains_doomed setup.allocator slot (machine_part may_hang (step time)).1
+              (seated_while_ending (stage time) slot id seated (still_ending time omega)) in
+        let always =
+          from_then_on
+            (λ time.
+              ((at time).seats slot ≡ none) ⊎ IsDoomed (Threads-get (state time).threads slot))
+            first (inr doomed)
+            λ time after so_far.
+              by_option ((at time).seats slot)
+                (λ free. inl (still_free slot time omega free (suc time) omega))
+                λ id seated. elim so_far [
+                  | inl free ↦ absurd (none-ne-some id (sym free ∙ seated))
+                  | inr it ↦ inr (one_more time after id seated it).0
+                ] in
+        let (later, after, turn) = fair.runs slot first in
+        (later, after,
+          elim turn [
+            | inl commits ↦ elim (always later after) [
+              | inl free ↦ free
+              | inr it ↦
+                  unless_seated slot later
+                    λ id seated. (one_more later after id seated it).1 (ap committer commits)
+            ]
+            | inr blocked ↦ never_blocked slot later omega blocked
+          ])
+
+    slot_empties :
+        (slot first : ℕ) → start ≤ first → Eventually first λ time. (at time).seats slot ≡ none
+    slot_empties slot first order =
+        let (later, after, turn) = fair.delivers slot first in
+        elim turn [
+          | inl signals ↦
+              let (last, then_on, free) = doomed_leaves slot (suc later) omega (
+                becomes_doomed setup.allocator slot (machine_part may_hang (step later)).1
+                  (ap signaled signals)) in
+              (last, omega, free)
+          | inr (inl quiet) ↦ (later, after,
+              unless_seated slot later λ id seated. true≢false (
+                sym (
+                  ending_is_pending _ slot
+                    (seated_while_ending (stage later) slot id seated (still_ending later omega)).1)
+                ∙ quiet))
+          | inr (inr blocked) ↦ (later, after, never_blocked slot later omega blocked)
+        ]
+
+    all_empty : (count : ℕ)
+        → Eventually start λ time. (slot : ℕ) → slot < count → (at time).seats slot ≡ none
+    all_empty zero = (start, omega, λ _ never. absurd omega)
+    all_empty (suc last) =
+        let (first, order, others) = all_empty last in
+        let (later, after, free) = slot_empties last first order in
+        (later, omega,
+          λ slot below.
+            by_number slot last (λ same. ap (at later).seats same ∙ free)
+              λ differ. still_free slot first order (others slot omega) later after)
+
+    does_end : Eventually start λ time. is_some (at time).process.ended ≡ true
+    does_end =
+        let (later, order, free) = all_empty (List.length (state start).threads) in
+        (later, order,
+          no_seats_left (unkilled later) (stage later) λ slot.
+            by_option ((at start).seats slot) (λ it. still_free slot start omega it later order)
+              λ id seated. free slot (is_listed (stage start) slot id seated))
+
+  -- ### Threads
+
+  mod _ (id : ThreadId) (start : ℕ) where
+    abbrev HasTurn : Type 0
+    HasTurn = Eventually start λ time.
+        is_some (at time).process.ended
+          || any (is_advance_of id) (labels time)
+          || may_stay may_hang ((at time).process.tasks id)
+        ≡ true
+
+    turn_at : (time : ℕ)
+        → start ≤ time
+        → (is_some (at time).process.ended ≡ true)
+          ⊎ (any (is_advance_of id) (labels time) ≡ true)
+          ⊎ (may_stay may_hang ((at time).process.tasks id) ≡ true)
+        → HasTurn
+    turn_at time order why = (time, order, one_of _ _ _ why)
+      where
+        one_of : (a b c : Bool) → (a ≡ true) ⊎ (b ≡ true) ⊎ (c ≡ true) → a || b || c ≡ true
+        one_of _ _ _ it = grind_qf only it
+
+    turn_or_seat : (time : ℕ) → start ≤ time → HasTurn ⊎ SeatOf (stage time) id
+    turn_or_seat time order =
+        by_cases (at time).is_ending
+          (λ ending.
+            let (later, after, ended) = does_end time ending in
+            inl (turn_at later omega (inl ended)))
+          λ goes_on. elim (seat_or_not (stage time) id goes_on) [
+            | inl seat ↦ inr seat
+            | inr gone ↦ inl (
+                turn_at time order
+                  (inr (inr (ap (may_stay {processor = processor_of setup} may_hang) gone.0))))
+          ]
+
+    mod _ (slot : ℕ) where
+      -- If `is_fresh`, the task hasn't yet retired the instruction that the thread is on.
+      abbrev Waiting : (is_fresh : Bool) (time : ℕ) → Type 0
+      Waiting is_fresh time =
+          HasTurn
+          ⊎ (((at time).seats slot ≡ some id) × (is_fresh ≡ true → (at time).retired slot ≡ false))
+
+      then_waiting : (is_fresh : Bool) (time : ℕ)
+          → start ≤ time
+          → (at time).seats slot ≡ some id
+          → (is_fresh ≡ true → (at (suc time)).retired slot ≡ false)
+          → Waiting is_fresh (suc time)
+      then_waiting _ time order seated fresh = elim (turn_or_seat (suc time) omega) [
+        | inl turn ↦ inl turn
+        | inr (other, found) ↦
+            inr
+              (ap (at (suc time)).seats (sym ((link time).keeps_seats slot other id seated found))
+                  ∙ found,
+                fresh)
+      ]
+
+      keeps_waiting : (is_fresh : Bool) (time : ℕ)
+          → start ≤ time
+          → Waiting is_fresh time
+          → Waiting is_fresh (suc time)
+      keeps_waiting _ _ _ (inl turn) = inl turn
+      keeps_waiting false time order (inr it) =
+          then_waiting false time order it.0 λ never. absurd (false≢true never)
+      keeps_waiting true time order (inr it) =
+          elim ((link time).on_retiring slot id it.0 (it.1 refl)) [
+            | inl advances ↦ inl (turn_at time order (inr (inl advances)))
+            | inr fresh ↦ then_waiting true time order it.0 λ _. fresh
+          ]
+
+      next_commit : (is_fresh : Bool) (first : ℕ)
+          → start ≤ first
+          → Waiting is_fresh first
+          → HasTurn ⊎ ((is_fresh ≢ true) × Eventually start (Waiting true))
+      next_commit is_fresh first order waiting =
+          let (later, after, turn) = fair.runs slot first in
+          elim (from_then_on (Waiting is_fresh) first waiting
+            (λ time next. keeps_waiting is_fresh time omega) later after) [
+              | inl found ↦ inl found
+              | inr (seated, fresh) ↦ elim turn [
+                | inl commits ↦
+                    let (reset, moved) = (link later).on_commit slot id seated commits in
+                    by_cases is_fresh
+                      (λ on. inl (
+                        turn_at later omega (
+                          inr (inl (
+                            ap (λ it. it || any (is_advance_of id) (labels later)) (sym (fresh on))
+                            ∙ moved)))))
+                      λ off. inr (λ on. false≢true (sym off ∙ on), (suc later, omega,
+                        then_waiting true later omega seated λ _. reset))
+                | inr blocked ↦
+                    inl
+                      (turn_at later omega (inr (inr (if_blocked later slot id seated blocked).1)))
+              ]
+            ]
+
+    has_turn : HasTurn
+    has_turn = elim (turn_or_seat start omega) [
+      | inl turn ↦ turn
+      | inr (slot, seated) ↦
+          elim (next_commit slot false start omega
+            (inr (seated, λ never. absurd (false≢true never)))) [
+              | inl turn ↦ turn
+              | inr (_, (first, order, waiting)) ↦
+                  elim (next_commit slot true first order waiting) [
+                    | inl turn ↦ turn
+                    | inr again ↦ absurd (again.0 refl)
+                  ]
+            ]
+    ]
+
+    -- ### Stores
+
+    abbrev Lands : Type 0
+    Lands = Eventually start λ time.
+        is_some (at time).process.ended
+          || any (is_landing_of id) (labels time)
+          || eqb (length ((at time).process.memory.buffers id)) 0
+        ≡ true
+
+    lands_at : (time : ℕ)
+        → start ≤ time
+        → (is_some (at time).process.ended ≡ true)
+          ⊎ (any (is_landing_of id) (labels time) ≡ true)
+          ⊎ ((at time).process.memory.buffers id ≡ [])
+        → Lands
+    lands_at time order why = (time, order, one_of _ _ _ why)
+      where
+        one_of : (a b : Bool) (queue : List Store)
+            → (a ≡ true) ⊎ (b ≡ true) ⊎ (queue ≡ [])
+            → a || b || eqb (length queue) 0 ≡ true
+        one_of _ _ _ it = grind_qf only it
+
+    unless_ending : (time : ℕ) → start ≤ time → ((at time).is_ending ≡ false → Lands) → Lands
+    unless_ending time order = by_cases (at time).is_ending λ ending.
+        let (later, after, ended) = does_end time ending in lands_at later omega (inl ended)
+
+    lands_or_seat : (time : ℕ) → start ≤ time → Lands ⊎ SeatOf (stage time) id
+    lands_or_seat time order =
+        by_cases (at time).is_ending
+          (λ ending.
+            inl (unless_ending time order λ never. absurd (true≢false (sym ending ∙ never))))
+          λ goes_on. elim (seat_or_not (stage time) id goes_on) [
+            | inl seat ↦ inr seat
+            | inr gone ↦ inl (lands_at time order (inr (inr gone.1)))
+          ]
+
+    store_lands : Lands
+    store_lands = elim (lands_or_seat start omega) [
+      | inl done ↦ done
+      | inr (slot, first) ↦
+          let (later, after, lost) = fair.drains slot start in
+          let always =
+            from_then_on (λ time. Lands ⊎ ((at time).seats slot ≡ some id)) start (inr first)
+              λ time order. elim [
+                | inl done ↦ inl done
+                | inr seated ↦ elim (lands_or_seat (suc time) omega) [
+                  | inl done ↦ inl done
+                  | inr (other, found) ↦ inr (
+                      ap (at (suc time)).seats
+                        (sym ((link time).keeps_seats slot other id seated found))
+                      ∙ found)
+                ]
+              ] in
+          let next : suc later ≡ later + 1 = omega in
+          elim (always later after) [
+            | inl done ↦ done
+            | inr seated ↦ unless_ending (suc later) omega λ goes_on. lands_at later after (
+                inr (
+                  drains later goes_on slot id seated (
+                    ap (λ time. Memory-ordered (state time).mem (Agent.processor slot)) next
+                    ∙ lost)))
+          ]
+    ]
+
+  pub middle_run :
+      (run : FairRun (host_of setup) may_hang) × (run.state ≡ λ time.
+      (summary_of (stage time)).process)
+  middle_run =
+      (record {
+        state = λ time. (at time).process;
+        labels = labels;
+        steps = λ time. (link time).steps;
+        to_threads = has_turn;
+        to_stores = store_lands;
+      },
+        refl)

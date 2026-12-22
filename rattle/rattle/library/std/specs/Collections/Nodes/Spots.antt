@@ -1,0 +1,125 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a search of a tree stops. No public contract cites these.
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.std.specs.Collections.BTree use Ascends, BelongsAt, altered
+from Rattle.std.specs.Collections.Nodes.Balance use IsBalanced, IsTree, own
+from Rattle.std.specs.Collections.Nodes.Places use IsAt, IsWithin, Reaches
+from Rattle.std.specs.Collections.RawTree use Searches
+from Rattle.std.specs.Collections.Nodes use LeadsTo, Node, shape_of
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use MutValue, RefValue
+from native.List use drop, length, set, take
+from std.Bool use Bool, false, true
+from std.List use List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- In one node. A spot counts gaps and keys alike, so the first gap is 0 and the first key is 1.
+
+abbrev pub spot_of : Result ℕ ℕ → ℕ
+spot_of (Ok index) = 2 * index + 1
+spot_of (Err index) = 2 * index
+
+abbrev pub Tells : (spot index : ℕ) → Ordering → Type 0
+Tells spot index Less = spot ≤ 2 * index
+Tells spot index Equal = spot ≡ 2 * index + 1
+Tells spot index Greater = 2 * index + 2 ≤ spot
+
+-- A closure says on which side of each key the spot is.
+pub record Seeks {ℓ} {K : Type 0} (gives : RefValue K → Ordering → Type ℓ) (keys : List K) (spot : ℕ) : Type ℓ where
+  pub inside : spot ≤ 2 * length keys
+  pub tells : (index : ℕ) (key : RefValue K) (answer : Ordering)
+      → HasAt keys index key.now → gives key answer → Tells spot index answer
+
+-- ---- In a tree, where it stops at a place in some node's row
+mod _ {K V : Type 0} where
+  abbrev pub IsIn : Node K V → (row : List (K × V)) → Result ℕ ℕ → (position : ℕ) → Type 0
+  IsIn root row (Ok here) position =
+      (index : ℕ) × (entry : K × V)
+      × HasAt row here entry × HasAt root.all index entry × IsAt 10 (shape_of root) position index
+  IsIn _ _ (Err _) _ = Unit {0}
+
+  abbrev pub IsRight : (query : K → Ordering) → Node K V → (row : List (K × V)) → Result ℕ ℕ → (position : ℕ) → Type 0
+  IsRight query _ row (Ok here) _ = (entry : K × V) → HasAt row here entry → query entry.0 ≡ Equal
+  IsRight query root _ (Err _) position = BelongsAt query root.all (root.rank position)
+
+  -- What a change at that place does to the tree.
+  abbrev pub AltersAt :
+      (query : K → Ordering) → MutValue (Node K V) → MutValue (List (K × V)) → Result ℕ ℕ → (is_leaf : Bool) → Type 0
+  AltersAt query root row (Ok here) is_leaf =
+      ((entry : K × V) (added : Option (K × V)) (value : V)
+        → HasAt row.old here entry → row.new ≡ set row.old here (entry.0, value)
+        → root.new.all ≡ altered query added (some value) root.old.all)
+      × (is_leaf ≡ true → row.new ≡ take here row.old ++ drop (suc here) row.old
+          → root.new.all ≡ altered query none none root.old.all)
+  AltersAt query root row (Err here) _ =
+      (added : K × V) → row.new ≡ take here row.old ++ added ∷ drop here row.old
+      → root.new.all ≡ altered query (some added) (some added.1) root.old.all
+
+  -- A node of the tree may go from one count of entries to the other, with no split or merge.
+  abbrev pub MayResize : (root : Node K V) (old new : ℕ) → Type 0
+  MayResize root old new = new ≤ 63 × (0 < length root.below → min old 15 ≤ new)
+
+  -- Replacing one of a part's entries replaces one of the tree's.
+  abbrev pub SetsAlike : MutValue (Node K V) → (old new : List (K × V)) → Type 0
+  SetsAlike root old new =
+      (here : ℕ) (was is : K × V) → HasAt old here was → new ≡ set old here is
+      → (index : ℕ) × HasAt root.old.all index was × (root.new.all ≡ set root.old.all index is)
+
+  -- The tree has lent one node's row, and changes in no other way.
+  abbrev pub LendsRow : MutValue (Node K V) → MutValue (List (K × V)) → (is_leaf : Bool) → Type 0
+  LendsRow root row is_leaf =
+      (row.new ≡ row.old → root.new ≡ root.old)
+      × (length row.new ≡ length row.old → IsTree (shape_of root.new))
+      × (is_leaf ≡ true → MayResize root.old (length row.old) (length row.new) → IsTree (shape_of root.new))
+      × ((is_leaf ≡ true) ⊎ (length row.new ≡ length row.old)
+        → length root.new.all + length row.old ≡ length root.old.all + length row.new)
+      × length row.old ≤ 63
+      × (length row.new ≡ length row.old → shape_of root.new ≡ shape_of root.old)
+      × SetsAlike root row.old row.new
+
+-- A part at the front or the back of a list.
+abbrev pub beside : {A : Type 0} (is_first : Bool) (part others : List A) → List A
+beside true part others = part ++ others
+beside false part others = others ++ part
+
+-- ---- On the way down
+
+pub record LendsNode {K V : Type 0} (root node : MutValue (Node K V)) : Type 0 where
+  pub height : ℕ
+  pub narrow : own (shape_of node.old) ≤ 63
+  pub balanced : IsBalanced height (shape_of node.old)
+  pub forked : 0 < height → 0 < length root.old.below
+  pub same : node.new ≡ node.old → root.new ≡ root.old
+  pub same_shape : shape_of node.new ≡ shape_of node.old → shape_of root.new ≡ shape_of root.old
+  pub sets : SetsAlike root node.old.all node.new.all
+  pub counts : length root.new.all + length node.old.all ≡ length root.old.all + length node.new.all
+  pub is_tree :
+      IsBalanced height (shape_of node.new) → MayResize root.old (own (shape_of node.old)) (own (shape_of node.new))
+      → IsTree (shape_of root.new)
+
+-- A search has come down from the root to this tree, by a `Path` with these digits.
+pub record Descends {ℓ} {K V : Type 0} (gives : RefValue K → Ordering → Type ℓ) (root tree : Node K V)
+    (digits shift : ℕ) : Type ℓ where
+  pub height : ℕ
+  pub spare : ℕ
+  pub earlier : ℕ
+  pub room : 6 * height ≤ shift
+  pub top : shift ≤ 57
+  pub narrow : own (shape_of tree) ≤ 63
+  pub balanced : IsBalanced height (shape_of tree)
+  pub reaches : Reaches (shape_of root) (shape_of tree) (suc (height + spare)) digits shift earlier
+  pub within : IsWithin root.all tree.all earlier
+  pub ascends : (cmp : K → K → Ordering) → Ascends cmp root.all → Ascends cmp tree.all
+  pub leads : (cmp : K → K → Ordering) (query : K → Ordering)
+      → Searches gives cmp query → LeadsTo cmp query root tree digits shift
+
+abbrev pub AltersBelow : {K V : Type 0} (query : K → Ordering) (root node : MutValue (Node K V)) → Type 0
+AltersBelow {K} {V} query root node =
+    (added : Option (K × V)) (value : Option V)
+    → node.new.all ≡ altered query added value node.old.all → root.new.all ≡ altered query added value root.old.all

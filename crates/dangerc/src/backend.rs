@@ -1,0 +1,698 @@
+mod batch;
+pub(crate) use batch::Results as CheckResults;
+mod host;
+mod locations;
+mod remote;
+pub(super) use remote::RemoteBuild;
+pub(crate) use host::{BuildHost, Capture};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+pub(super) const LIBRARY_SCRIPT: &str = include_str!("../../../scripts/rattle-library.sh");
+const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
+const VERDICT_SCRIPT: &str = include_str!("../../../scripts/rattle-verdict.sh");
+const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    Rustc,
+    Go,
+    Rattle,
+    RattleO3,
+    Llvm,
+}
+
+impl Backend {
+    pub fn parse(name: &str) -> Result<Backend, String> {
+        match name {
+            "rustc" => Ok(Backend::Rustc),
+            "go" => Ok(Backend::Go),
+            "rattle" => Ok(Backend::Rattle),
+            "rattle-o3" => Ok(Backend::RattleO3),
+            "llvm" => Ok(Backend::Llvm),
+            other => Err(format!("no back end {other}: use rustc, go, rattle, rattle-o3 or llvm")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Rustc => "rustc",
+            Backend::Go => "go",
+            Backend::Rattle => "rattle",
+            Backend::RattleO3 => "rattle-o3",
+            Backend::Llvm => "llvm",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Explorer {
+    Prototype,
+    Mir,
+}
+
+impl Explorer {
+    pub fn parse(name: &str) -> Result<Explorer, String> {
+        match name {
+            "local" | "prototype" => Ok(Explorer::Prototype),
+            "mir" => Ok(Explorer::Mir),
+            other => Err(format!("no explorer {other}: use local (prototype) or mir")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    X86_64,
+    Aarch64,
+}
+
+impl Target {
+    pub fn parse(name: &str) -> Result<Target, String> {
+        match name {
+            "x86_64" | "x86-64" => Ok(Target::X86_64),
+            "aarch64" | "arm64" => Ok(Target::Aarch64),
+            other => Err(format!("no target {other}: use x86_64 or aarch64")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::X86_64 => "x86_64",
+            Target::Aarch64 => "aarch64",
+        }
+    }
+
+    pub fn host() -> Target {
+        if std::env::consts::ARCH == "aarch64" {
+            Target::Aarch64
+        } else {
+            Target::X86_64
+        }
+    }
+}
+
+/// One native build of a single-file program (or a Rattle crate directory with sibling modules and proofs/).
+pub struct Build<'a> {
+    pub source: &'a Path,
+    /// Optional crate directory holding sibling `.rt`/`.rs`/`.dg` modules and optional `proofs/`/`specs/`.
+    pub project_root: Option<&'a Path>,
+    pub crate_name: &'a str,
+    pub variants: &'a [String],
+    pub backend: Backend,
+    pub target: Target,
+    /// Integer overflow wraps instead of panicking, as in Rust's release builds.
+    pub release: bool,
+    /// The processor the code may assume, or the back end's default.
+    pub target_cpu: Option<&'a str>,
+    /// Rattle proves the program safe before the build, and a failed proof fails it.
+    pub verdict: bool,
+    pub output: &'a Path,
+}
+
+/// Default target architecture when `--target` is not passed.
+/// Local Rattle builds default to the host architecture (e.g. AArch64 on Apple Silicon),
+/// while remote builds via `DANGER_BUILD_HOST` keep defaulting to x86-64.
+pub fn default_target(backend: Backend) -> Target {
+    match backend {
+        Backend::Rustc | Backend::Go => Target::host(),
+        Backend::Rattle | Backend::RattleO3 if BuildHost::is_local() => Target::host(),
+        Backend::Rattle | Backend::RattleO3 | Backend::Llvm => Target::X86_64,
+    }
+}
+
+/// A release build for x86-64 with a Rattle or LLVM back end, whose executable is compiled from the
+/// MIR that the verdict proved, carries a verdict unless `--unproved` says otherwise.
+pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bool {
+    release && target == Target::X86_64 && !matches!(backend, Backend::Rustc | Backend::Go)
+}
+
+impl Build<'_> {
+    #[cfg(test)]
+    pub fn run(&self) -> Result<(), String> {
+        self.compile("2021", &[], false)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.verdict
+            && self.target == Target::Aarch64
+            && matches!(self.backend, Backend::Rattle | Backend::RattleO3)
+        {
+            return Err(format!(
+                "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
+                self.backend.name()
+            ));
+        }
+        if self.backend == Backend::Rustc && self.target != Target::host() {
+            return Err(format!(
+                "the rustc back end builds for this machine only; for {} use --backend llvm --target {}",
+                self.target.name(),
+                self.target.name()
+            ));
+        }
+        if self.verdict && self.backend == Backend::Rustc {
+            return Err("rustc gives no verdict: a verdict's executable is compiled from the MIR it proved, so --verdict needs rattle, rattle-o3 or llvm".to_string());
+        }
+        if self.backend == Backend::Rustc && self.source.extension().is_some_and(|e| e == "rt") {
+            return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn execute(&self, edition: &str, args: &[String]) -> Result<std::process::ExitCode, String> {
+        self.validate()?;
+        self.remote_build(edition, false)?.execute(args)
+    }
+
+    pub fn compile(&self, edition: &str, rust_options: &[&str], verbose: bool) -> Result<(), String> {
+        self.validate()?;
+        if let Some(dir) = self.output.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let started = Instant::now();
+        match self.backend {
+            Backend::Rustc => self.rustc(edition, rust_options)?,
+            _ => write_executable(self.output, &self.remote_build(edition, false)?.download(false)?)?,
+        }
+        if verbose {
+            eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
+        } else if self.backend != Backend::Rustc {
+            eprintln!("danger: {}", self.describe());
+        }
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        let target = match self.target {
+            Target::X86_64 => "",
+            Target::Aarch64 => " aarch64",
+        };
+        let proof = if self.verdict { " with a verdict" } else if self.backend != Backend::Rustc { " (unproved)" } else { "" };
+        format!("{}{target}{proof}", self.backend.name())
+    }
+
+    fn rustc_command(&self, edition: &str, options: &[&str]) -> Command {
+        let mut rustc = Command::new("rustc");
+        let checks = if self.release { "off" } else { "on" };
+        rustc.args(["--edition", edition, "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
+        if self.release || options.is_empty() {
+            rustc.arg("-O");
+        }
+        rustc.args(options);
+        rustc.arg("-C").arg(format!("overflow-checks={checks}")).arg("-C").arg(format!("debug-assertions={checks}"));
+        if let Some(cpu) = self.target_cpu {
+            rustc.arg("-C").arg(format!("target-cpu={cpu}"));
+        }
+        rustc.arg("-o");
+        rustc.arg(self.output).arg(self.source);
+        for v in self.variants {
+            rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
+        }
+        rustc
+    }
+
+    fn no_rustc(e: std::io::Error) -> String {
+        format!("cannot run rustc: {e}. Install Rust from https://rustup.rs and put rustc on PATH.")
+    }
+
+    /// Only standalone checks capture diagnostics. Builds and interactive
+    /// checks keep their normal streaming behavior.
+    pub fn type_check_output(&self, edition: &str, options: &[&str]) -> Result<std::process::Output, String> {
+        self.validate()?;
+        if self.backend != Backend::Rustc {
+            return self.remote_build(edition, true)?.check_library();
+        }
+        if let Some(dir) = self.output.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        self.rustc_command(edition, options).output().map_err(Self::no_rustc)
+    }
+
+    fn rustc(&self, edition: &str, options: &[&str]) -> Result<(), String> {
+        let status = self.rustc_command(edition, options).status().map_err(Self::no_rustc)?;
+        if !status.success() {
+            return Err(format!("rustc rejected {}", self.source.display()));
+        }
+        Ok(())
+    }
+
+    /// Use the same no-link protocol as an alternate Cargo library build.
+    /// The host returns a compilation receipt, never executable bytes.
+    pub fn compile_library(&self, edition: &str, verbose: bool) -> Result<(), String> {
+        self.validate()?;
+        let started = Instant::now();
+        self.remote_build(edition, true)?.download(true)?;
+        if verbose {
+            eprintln!("danger: Rattle library {:.2} s", started.elapsed().as_secs_f64());
+        }
+        Ok(())
+    }
+
+    /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
+    /// shell, which builds it there and writes the executable to standard output.
+    fn remote_build(&self, edition: &str, library: bool) -> Result<RemoteBuild, String> {
+        let edition_flag = match edition {
+            "2021" => String::new(),
+            "2015" | "2018" | "2024" => format!(" --edition {edition}"),
+            _ => return Err("unsupported Rust edition".into()),
+        };
+        let host = BuildHost::choose()?;
+        for variant in self.variants {
+            validate_feature_name("variant", variant)?;
+        }
+        let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
+        let release = if self.release { " --release" } else { "" };
+        let cpu = match self.target_cpu {
+            Some(cpu) if cpu.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') => format!(" --target-cpu {cpu}"),
+            Some(cpu) => return Err(format!("no target CPU {cpu}")),
+            None => String::new(),
+        };
+        let proof = if self.verdict { "-verdict" } else { "" };
+        let name = self.crate_name;
+        let stem = format!("{name}-{}-{}{}{proof}", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let build_dir = format!("$builds/{stem}.XXXXXX");
+        let host = host.with_locations(locations::Locations::standalone(&stem, name, self.source, self.project_root));
+        let mut script = format!(
+            "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
+             trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
+             cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
+             cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n"
+        );
+        let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
+        let crate_dir_flag = if self.project_root.is_some() { " --crate-dir \"$dir/crate\"" } else { "" };
+        let level = match self.backend {
+            Backend::RattleO3 => " -O3".to_string(),
+            Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
+            _ => String::new(),
+        };
+        let lib = if library { " --lib" } else { "" };
+        script += &if self.verdict {
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
+        } else {
+            format!(
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
+                backend = self.backend.name(),
+                target = self.target.name(),
+            )
+        };
+        Ok(RemoteBuild {
+            host,
+            script,
+            output: name.to_owned(),
+            description: if library {
+                format!("Rattle library build of {}", self.source.display())
+            } else {
+                format!("{} build of {}", self.describe(), self.source.display())
+            },
+            target: self.target,
+        })
+    }
+}
+
+/// Stage files beside their final destination and replace atomically. Never
+/// follow an existing symlink or truncate a concurrent build's partial file.
+fn stage_executable(dest: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), String> {
+    use std::fs::{self, File};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let mut name = dest.as_os_str().to_owned();
+    name.push(format!(".{}.partial", std::process::id()));
+    let partial = PathBuf::from(name);
+    let create = || -> std::io::Result<()> {
+        let mut file = File::create_new(&partial)?;
+        let commit = || -> std::io::Result<()> {
+            write(&mut file)?;
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            drop(file);
+            fs::rename(&partial, dest)
+        };
+        let result = commit();
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result
+    };
+    create().map_err(|e| format!("cannot write {}: {e}", dest.display()))
+}
+
+pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    stage_executable(path, |file| file.write_all(bytes))
+}
+
+pub fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
+    let mut input = std::fs::File::open(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    stage_executable(dest, |file| std::io::copy(&mut input, file).map(|_| ()))
+}
+
+/// An archive is only needed for multi-file inputs or a Rattle project.
+fn pack_sources(root: &Path, files: &[PathBuf]) -> Result<String, String> {
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(root).arg("-czf").arg("-");
+    #[cfg(target_os = "macos")]
+    tar.env("COPYFILE_DISABLE", "1");
+    tar.arg("--");
+    for rel in files {
+        tar.arg(rel);
+    }
+    let output = tar.output().map_err(|e| format!("cannot run tar to pack {}: {e}", root.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "tar failed while packing {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(base64_encode(&output.stdout))
+}
+
+fn collect_proofs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?.is_symlink() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') { continue; }
+        if path.is_dir() {
+            if matches!(name, "target" | "build") || name.starts_with("bazel-") {
+                continue;
+            }
+            collect_proofs(root, &path, out)?;
+        } else if path.is_file() && path.extension().is_some_and(|e| e == "antt") {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + bytes.len() / 57 + 2);
+    let mut column = 0;
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = chunk.get(1).copied().unwrap_or(0) as u32;
+        let c = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (a << 16) | (b << 8) | c;
+        let quad = [
+            TABLE[((n >> 18) & 0x3f) as usize],
+            TABLE[((n >> 12) & 0x3f) as usize],
+            if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] } else { b'=' },
+            if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] } else { b'=' },
+        ];
+        for ch in quad {
+            out.push(ch as char);
+            column += 1;
+            if column == 76 {
+                out.push('\n');
+                column = 0;
+            }
+        }
+    }
+    if column != 0 {
+        out.push('\n');
+    }
+    out
+}
+
+/// One model-checking run through the Rattle fork's MIR explorer (`rattle mir` +
+/// `rattle interpret --explore`), via local `DANGER_TOOLCHAIN` or `DANGER_BUILD_HOST`.
+pub struct Explore<'a> {
+    pub source: &'a Path,
+    /// Optional crate directory holding sibling `.rt`/`.rs`/`.dg` modules and optional `proofs/`/`specs/`.
+    pub project_root: Option<&'a Path>,
+    pub crate_name: &'a str,
+    /// True for `.dg` files (`rattle mir --danger-model` + `danger: explore` option probe),
+    /// false for `.rt` files/crates (`rattle mir` + direct `rattle interpret --explore`).
+    pub danger_model: bool,
+    /// Compile the library and the model alike, then let the interpreter
+    /// load the unwind facts emitted beside each MIR input.
+    pub unwinds: bool,
+    pub edition: &'a str,
+    pub variants: &'a [String],
+    pub model: Option<&'a str>,
+    pub spec: Option<&'a str>,
+    pub fine: bool,
+    pub passthrough: &'a [String],
+    /// Stream progress on stderr. The explorer writes its final report on stdout.
+    pub stream: bool,
+}
+
+pub struct ExploreOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Write exact source bytes, even without a final newline. The returned shell
+/// word quotes the user-provided path separately from the host's scratch path.
+fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &str) -> Result<String, String> {
+    let folder = root.or_else(|| source.parent());
+    let mut files = Vec::new();
+    if let Some(dir) = folder.filter(|_| matches!(source.extension().and_then(|e|e.to_str()), Some("rs" | "rt"))) {
+        let sources = crate::cargo::direct_files(dir, source)?;
+        files = sources.files;
+        if let Some(entry) = sources.linked_entry {
+            let file = if source.ends_with("src/lib.rt") { "lib.rt" } else { "main.rt" };
+            let encoded = base64_encode(entry.as_bytes());
+            script.push_str(&format!(
+                "mkdir -p \"$dir/crate/src\"\nbase64 -d > \"$dir/crate/src/{file}\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
+            ));
+        }
+    }
+    if let Some(root) = root {
+        for tree in ["proofs", "specs", "lemmas"] {
+            let dir = root.join(tree);
+            if !dir.is_symlink() && dir.is_dir() {
+                collect_proofs(root, &dir, &mut files)?;
+            }
+        }
+    }
+    if let Some(root) = folder.filter(|_| root.is_some() || files.len() > 1) {
+        let rel = source.strip_prefix(root).map_err(|_| format!("{} is not inside {}", source.display(), root.display()))?;
+        let rel = rel.to_str().ok_or("expected a UTF-8 source path")?;
+        #[cfg(windows)]
+        let normalized = rel.replace('\\', "/");
+        #[cfg(windows)]
+        let rel = normalized.as_str();
+        files.sort();
+        files.dedup();
+        if !files.is_empty() {
+            let encoded = pack_sources(root, &files)?;
+            script.push_str(&format!(
+                "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
+                 tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
+            ));
+        }
+        Ok(format!("\"$dir/crate/\"{}", shell_quote(rel)))
+    } else {
+        let input = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+        let encoded = base64_encode(&input);
+        let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
+        let file = format!("\"$dir/{name}.{ext}\"");
+        script.push_str(&format!("base64 -d > {file} <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"));
+        Ok(file)
+    }
+}
+
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
+}
+
+pub(crate) fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+        Ok(())
+    } else {
+        Err(format!("invalid {kind} name `{name}`"))
+    }
+}
+
+impl Explore<'_> {
+    fn host(&self) -> Result<BuildHost, String> {
+        let stem = format!("explore-{}", self.crate_name);
+        Ok(BuildHost::choose()?.with_locations(locations::Locations::standalone(
+            &stem, self.crate_name, self.source, self.project_root,
+        )))
+    }
+
+    pub fn run(&self) -> Result<ExploreOutput, String> {
+        let host = self.host()?;
+        let output = host.run(self.build_script()?, if self.stream { Capture::Stdout } else { Capture::Both })?;
+        Ok(output.into())
+    }
+
+    pub(crate) fn run_cases(&self, cases: &[crate::cli::report::Case]) -> Result<CheckResults, String> {
+        let host = self.host()?;
+        let (setup, run) = self.script_parts("\"$@\"")?;
+        host.check_cases(setup, &run, self.crate_name, cases)
+    }
+
+    pub(crate) fn build_script(&self) -> Result<String, String> {
+        let options = batch::features(self.crate_name, self.variants, self.model, self.spec)?;
+        let options = options.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let (mut setup, run) = self.script_parts(&options)?;
+        setup.push_str(&run);
+        Ok(setup)
+    }
+
+    fn script_parts(&self, options: &str) -> Result<(String, String), String> {
+        let panic = if self.unwinds { " --panic unwind" } else { "" };
+        let name = self.crate_name;
+        validate_feature_name("crate", name)?;
+        let mut mir_flags = Vec::new();
+        if self.danger_model {
+            mir_flags.push("--danger-model".to_string());
+        }
+        if self.danger_model || self.source.extension().is_some_and(|ext| ext == "rs") {
+            mir_flags.push("--edition".to_string());
+            mir_flags.push(format!("{name}/{}", self.edition));
+        }
+        let mut no_liveness = false;
+        let mut has_no_model_heap = false;
+        let mut has_fine = false;
+        let mut extra = Vec::new();
+        for arg in self.passthrough {
+            if arg == "--no-liveness" {
+                no_liveness = true;
+                continue;
+            }
+            if arg == "--no-model-heap" || arg == "--model-heap" {
+                has_no_model_heap = true;
+            }
+            if arg == "--fine" {
+                has_fine = true;
+            }
+            extra.push(shell_quote(arg));
+        }
+
+        let mut defaults = Vec::new();
+        if self.fine && !has_fine {
+            defaults.push("--fine".to_string());
+        }
+
+        let mut script = format!(
+            "set -euo pipefail\n\
+             builds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\n\
+             mkdir -p \"$builds\"\n\
+             dir=$(mktemp -d \"$builds/explore-{name}.XXXXXX\")\n\
+             trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             fork_root=${{DANGER_FORK_ROOT:-$HOME/danger-fork}}\n\
+             rattle=${{RATTLE:-$fork_root/rattle/rattle/build/rattle}}\n\
+             sources=${{RATTLE_SOURCES:-$fork_root/rattle/rattle}}\n\
+             bazel_library=${{RATTLE_LIBRARY:-$sources/bazel-bin/library}}\n\
+             mir_llvm=${{MIR_LLVM:-$fork_root/mir-llvm}}\n\
+             [ -x \"$rattle\" ] || {{ echo \"no Rattle compiler at $rattle. Set RATTLE on the build host.\" >&2; exit 1; }}\n\
+             build_mode=debug\nbackend=\ndanger_model={model}\nunwinds={unwinds}\npanic_options=({panic_options})\n\
+             cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
+             source \"$dir/rattle-library.sh\"\nheap=()\n",
+            model = if self.danger_model { "1" } else { "" },
+            unwinds = if self.unwinds { "1" } else { "" },
+            panic_options = panic.trim_start(),
+        );
+        if !has_no_model_heap {
+            script.push_str("if [[ $rattle_help == *--model-heap* ]]; then heap=('--model-heap'); fi\n");
+        }
+
+        let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
+        let setup = script;
+        let mut script = String::new();
+        let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let defaults_str = defaults.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let extra_str = extra.join(" ");
+
+        script += &format!(
+            "out=\"$dir/out\"\nmkdir -p \"$out\"\n\
+             library_interfaces=() library_mir=()\n\
+             for crate in \"${{crates[@]}}\"; do\n\
+               library_interfaces+=(--interface \"$library/$crate/$crate.rti\" --codegen-interface \"$library/$crate/$crate.rtc\")\n\
+               library_mir+=(\"$library/$crate/$crate.rtm\")\n\
+             done\n\
+             \"$rattle\" mir{panic} {mir_flags_str} {options} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" {remote_source}\n"
+        );
+
+        if self.danger_model {
+            script += &format!(
+                "\"$rattle\" interpret --explore{panic} --replay 0 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
+                 explore_opts=$(danger_model_options \"$out/{name}.run\" \"$out/{name}.err\")\n\
+                 if [[ $rattle_help != *--daemon* ]]; then\n\
+                   explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--daemon [^ ]+//g')\n\
+                 fi\n"
+            );
+            if no_liveness {
+                script += "explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--leads-to [^ ]+//g; s/--eventually-always [^ ]+//g')\n";
+            }
+            script += "read -r -a parsed_opts <<< \"$explore_opts\"\n";
+        } else {
+            script += "parsed_opts=()\n";
+        }
+
+        script += &format!(
+            "\"$rattle\" interpret --explore{panic} ${{heap[@]+\"${{heap[@]}}\"}} {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
+        );
+        Ok((setup, script))
+    }
+}
+
+fn is_native_macos_binary(path: &Path, target: Target) -> bool {
+    if !cfg!(target_os = "macos") || target != Target::host() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    let cpu = match target {
+        Target::Aarch64 => [0x0c, 0x00, 0x00, 0x01],
+        Target::X86_64 => [0x07, 0x00, 0x00, 0x01],
+    };
+    header[0..4] == [0xcf, 0xfa, 0xed, 0xfe]
+        && header[4..8] == cpu
+        && header[12..16] == [0x02, 0x00, 0x00, 0x00]
+}
+
+/// Run a native program by absolute path (even when the user wrote -o tool).
+pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String]) -> Result<std::process::ExitCode, String> {
+    let binary = path.canonicalize().map_err(|e| format!("cannot find {}: {e}", path.display()))?;
+    let mut cmd = if backend == Backend::Rustc || is_native_macos_binary(&binary, target) {
+        Command::new(&binary)
+    } else if let Some(wrapper) = std::env::var_os("DANGER_RUNNER").filter(|v| !v.is_empty()) {
+        let mut cmd = Command::new(wrapper);
+        cmd.arg(&binary);
+        cmd
+    } else if !cfg!(target_os = "linux") {
+        return Err(format!("built {} for {} Linux. Run it on Linux, add --on-host, or set DANGER_RUNNER to an executable that accepts the binary path and arguments.", path.display(), target.name()));
+    } else if target != Target::host() {
+        let mut cmd = Command::new(format!("qemu-{}", target.name()));
+        cmd.arg(&binary);
+        cmd
+    } else {
+        Command::new(&binary)
+    };
+    let status = cmd.args(args).status().map_err(|e| {
+        let runner = cmd.get_program().to_string_lossy();
+        let hint = if runner.starts_with("qemu-") { ". Install qemu-user or set DANGER_RUNNER." } else { "" };
+        format!("cannot run {runner}: {e}{hint}")
+    })?;
+    Ok(std::process::ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+impl From<std::process::Output> for ExploreOutput {
+    fn from(output: std::process::Output) -> Self {
+        Self {
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}

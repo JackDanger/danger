@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- How vector floating-point instructions use MXCSR.
+use X86.Arith.FloatArith.{
+  LaneFn, Precision-control, Precision-rounding, Rounding-apply, flushedEarly,
+}
+use X86.Arith.FloatCompare.{Precision-format}
+use X86.Arith.Ieee.{FloatFormat-width, FloatResult, FloatResult-after}
+use X86.Arith.Lanes.{setLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{floatOperandReloaded, halfFaultFlagsFree}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Nat, [], eqBits, eqNat, false, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.Simd.VecMemory.{activeAmong, activeLanes}
+use X86.Insn.Simd.VecOperand.{
+  readScalar, readSource, readVec, writeLanes, writeOrRestart, writeScalar,
+}
+use X86.Sem.Progress.{commitProgress}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, beforeFault, cpu, maybe, modifyRegs, onFault, persist, pure, quirk, raise, regs, shows,
+  usuallyIf, void, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Exception}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{
+  FloatException, FloatException-all, FloatException-isEarly, Mxcsr, eqFloatException,
+}
+use X86.State.Mxcsr.FloatException.{denormal, inexact, overflow, underflow}
+use X86.State.Regs.{VReg}
+use X86.Std.List
+use X86.Syntax.LaneSize.{Precision-lane}
+use X86.Syntax.Operand.{
+  Encoding, FloatScalar, FloatSource, Packed, Rounding, Scalar, Unary, VecSource, eqEncoding,
+}
+use X86.Syntax.Operand.VecSource.{broadcast, mem, reg}
+use X86.Syntax.Simd.{Precision}
+use X86.Syntax.Simd.Precision.{bfloat16}
+use X86.Syntax.VecShape.{
+  FloatScalar-source, FloatSource-rounding, FloatSource-source, Operands, Packed-operands,
+  Packed-rounding, Scalar-operands, Scalar-rounding, Shape-bits, Unary-operands, Unary-rounding,
+}
+
+-- Record exceptions in MXCSR, and fault if one is unmasked. An unmasked operand exception
+-- hides the exceptions of rounding. SDM 1 11.5.
+unfoldable pub raiseSimdExceptions : (raised : List FloatException) → Rounding → Sem Unit
+raiseSimdExceptions raised Rounding.sae = pure tt
+raiseSimdExceptions raised (Rounding.static _) = pure tt
+raiseSimdExceptions raised Rounding.masked =
+    modifyRegs λ s. record s { mxcsr = Mxcsr.flagging s.mxcsr raised }
+raiseSimdExceptions raised Rounding.mxcsr = do
+  r ← regs
+  let early = List.filter FloatException-isEarly raised
+  let recorded = if List.all early (Table.get r.mxcsr.masked) then raised else early
+  modifyRegs λ s. record s { mxcsr = Mxcsr.flagging s.mxcsr recorded }
+  when (! List.all recorded (Table.get r.mxcsr.masked)) do
+    commitProgress
+    raise (if r.cr4.osxmmexcpt then Exception.simdError else Exception.invalidOpcode)
+
+-- Compute the lanes into `x` and report their exceptions together. A 16-bit overflow or underflow
+-- that faults may also raise what it would if masked. On Intel an underflow does unless
+-- `halfFaultFlagsFree`, with `needsDenormal` only for a denormal operand. SDM 2 VCVTPS2PH and
+-- VCVTSI2SH.
+unfoldable pub computeLanesOn :
+    {n w : Nat} (needsDenormal : Bool) (rounding : Rounding) (lanes : List Nat) (x : Bits n)
+    (f : Mxcsr → Nat → FloatResult w)
+    → Sem (Bits n)
+computeLanesOn {w} needsDenormal rounding lanes x f = do
+  let c = Rounding-apply (← regs).mxcsr rounding
+  let results = List.map (f c) lanes
+  let raised = List.flatMap (λ y. y.raised) results
+  let asMasked : Nat → Sem (List Nat) = λ i. do
+    let own = (f c i).raised
+    let usual =
+        (← quirk Quirk.halfUnderflowAsMasked)
+        && ! List.contains own overflow
+        && (List.contains own denormal || ! needsDenormal)
+    let outOfRange = List.any own (List.contains [ overflow, underflow ])
+    pure (if (← usuallyIf halfFaultFlagsFree usual outOfRange) then [ i ] else [])
+  let doubtful = if w == 16 && ! List.contains raised inexact then lanes else []
+  let more = List.map (f (Mxcsr.allMasked c)) (List.flatten (← Sem.mapM asMasked doubtful))
+  raiseSimdExceptions (raised ++ List.flatMap (λ y. y.raised) more) rounding
+  pure (setLanes x (List.zip lanes (List.map (λ y. y.value) results)))
+
+unfoldable pub computeLanes :
+    {n w : Nat} (rounding : Rounding) (lanes : List Nat) (x : Bits n)
+    (f : Mxcsr → Nat → FloatResult w)
+    → Sem (Bits n)
+computeLanes rounding lanes x f = computeLanesOn false rounding lanes x f
+
+unfoldable pub VecSource-mayReload : VecSource → Sem Bool
+VecSource-mayReload (reg _) = pure false
+VecSource-mayReload (mem _) = shows floatOperandReloaded
+VecSource-mayReload (broadcast _) = shows floatOperandReloaded
+
+-- Each flag may be set for good, without a fault.
+unfoldable pub mayFlag : (raised : List FloatException) → Rounding → Sem Unit
+mayFlag raised Rounding.mxcsr =
+    Sem.forM (λ e. maybe (persist λ r. record r { mxcsr = Mxcsr.flagging r.mxcsr [ e ] })) raised
+mayFlag raised Rounding.masked =
+    Sem.forM (λ e. maybe (persist λ r. record r { mxcsr = Mxcsr.flagging r.mxcsr [ e ] })) raised
+mayFlag raised Rounding.sae = pure tt
+mayFlag raised (Rounding.static _) = pure tt
+
+-- Read `src`, perhaps twice, and compute. The first value decides the operand exceptions, and
+-- may leave its flags if the second differs or faults.
+unfoldable pub computeFrom :
+    {n w k : Nat} (rounding : Rounding) (lanes : List Nat) (x : Bits n)
+    (read : VecSource → Sem (Bits k)) (src : VecSource) (f : Bits k → Mxcsr → Nat → FloatResult w)
+    → Sem (Bits n)
+computeFrom rounding lanes x read src f = do
+  first ← read src
+  if (← VecSource-mayReload src)
+      then do
+        let masked = Mxcsr.allMasked (← regs).mxcsr
+        let raised = List.flatMap (λ i. (f first masked i).raised) lanes
+        let flag = mayFlag (List.filter (List.contains raised) FloatException-all) rounding
+        second ← beforeFault (read src) flag
+        when (first != second) flag
+        computeLanes rounding lanes x λ c i. FloatResult-after (f second c i) (f first c i)
+      else computeLanes rounding lanes x (f first)
+
+-- Lane `i` is computed by `f i`.
+unfoldable pub Operands-runEachLane :
+    (v : Operands) (encoded : Rounding) (p : Precision) (f : Nat → LaneFn p) → Sem Unit
+Operands-runEachLane v encoded p f = do
+  let w = FloatFormat-width (Precision-format p)
+  old ← readVec (Shape-bits v.shape) v.dst
+  x ← readVec (Shape-bits v.shape) v.left
+  writeLanes v.shape v.dst
+      (← computeFrom (Precision-rounding encoded p) (← activeLanes v.shape) x
+        (readSource v.shape (Shape-bits v.shape)) v.right
+        λ y c i.
+          f i (Precision-control c p) (Bits.lane old w i) (Bits.lane x w i) (Bits.lane y w i))
+
+-- Whether the processor does what the manual prints, as bit 0 of its result for `u` records.
+unfoldable pub follows : (u : ChipResult) → Sem Bool
+follows u = do pure (Bits.bit ((← cpu).result u 1 []) 0)
+
+-- The lanes are computed by `printed` if the processor follows `r`.
+unfoldable pub Operands-runBfloat16 :
+    (v : Operands) (r : ChipResult) (usual printed : LaneFn bfloat16) → Sem Unit
+Operands-runBfloat16 v r usual printed = do
+  let f = if (← follows r) then printed else usual
+  Operands-runEachLane v Rounding.sae bfloat16 λ _. f
+
+unfoldable pub Operands-runLanes :
+    (v : Operands) (encoded : Rounding) (p : Precision) → LaneFn p → Sem Unit
+Operands-runLanes v encoded bfloat16 f =
+    Operands-runBfloat16 v ChipResult.bf16FlushesEarly f (flushedEarly f)
+Operands-runLanes v encoded p f = Operands-runEachLane v encoded p λ _. f
+
+-- The other lanes of the result come from `upper`.
+unfoldable pub Operands-runLowest :
+    (v : Operands) (encoded : Rounding) (upper : Operands → VReg) (p : Precision) (f : LaneFn p)
+    → Sem Unit
+Operands-runLowest v encoded upper p f = do
+  let w = FloatFormat-width (Precision-format p)
+  old ← readVec w v.dst
+  x ← readVec w v.left
+  lanes ← activeAmong [ 0 ] v.shape.masking
+  writeScalar v.shape v.dst
+      (← computeFrom (Precision-rounding encoded p) lanes (← readVec 128 (upper v))
+        (readScalar v.shape) v.right λ y c _. f (Precision-control c p) old x (Bits.zext w y))
+
+unfoldable pub Scalar-run : (v : Scalar FloatScalar) (p : Precision) (f : LaneFn p) → Sem Unit
+Scalar-run v p f =
+    Operands-runLowest (Scalar-operands FloatScalar-source (Precision-lane p) v) (Scalar-rounding v)
+      (λ x. x.left) p f
+
+unfoldable pub Packed-run : (v : Packed FloatSource) (p : Precision) (f : LaneFn p) → Sem Unit
+Packed-run v p f =
+    Operands-runLanes (Packed-operands FloatSource-source (Precision-lane p) v) (Packed-rounding v)
+      p f
+
+unfoldable pub Unary-run : (v : Unary FloatSource) (p : Precision) (f : LaneFn p) → Sem Unit
+Unary-run v p f =
+    Operands-runLanes (Unary-operands FloatSource-source (Precision-lane p) v)
+      (Unary-rounding FloatSource-rounding v) p f
+
+-- Flag the exceptions that `m` raises when all are masked.
+unfoldable pub flagAsMasked : {n : Nat} (m : Sem (Bits n)) → Sem Unit
+flagAsMasked m = do
+  let masked = (← regs).mxcsr.masked
+  modifyRegs λ r. record r { mxcsr = Mxcsr.allMasked r.mxcsr }
+  void m
+  modifyRegs λ r. record r { mxcsr.masked = masked }
+
+-- Read both sources and write the vector that `f` computes. A legacy form that faults may first
+-- flag what it would raise if all were masked, and start again.
+unfoldable pub Operands-runWhole :
+    (v : Operands) (f : (left right : Bits (Shape-bits v.shape)) → Sem (Bits (Shape-bits v.shape)))
+    → Sem Unit
+Operands-runWhole v f = do
+  right ← readSource v.shape (Shape-bits v.shape) v.right
+  let result = f (← readVec (Shape-bits v.shape) v.left) right
+  onFault (do writeOrRestart v.shape.encoding (writeLanes v.shape v.dst (← result)))
+      λ e. do
+        when (v.shape.encoding == Encoding.legacy) (flagAsMasked result)
+        writeOrRestart v.shape.encoding (raise e)

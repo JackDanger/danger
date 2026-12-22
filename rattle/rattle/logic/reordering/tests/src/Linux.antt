@@ -1,0 +1,106 @@
+-- Modified by Jack Danger for Danger, 2026
+-- Every program that a verdict is about can have its `close`s counted at their requests.
+
+from Prim.Native.String use String
+from RattleCallTable.Linux.External.Signature use Result
+from RattleDenotation.Platform use Event, Exchange, Footprint, SystemCall
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Crates use CrateCode, link
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, find, only_if
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, uninit
+from RattleLinux.Proofs use
+    Indirect, Row, as_computed, by_list, call_of, computed, indirect_call, indirect_calls,
+    indirect_row, last_calls, rows
+from RattleLinux.SystemCalls use end_by_signal, exit_group, linux_calls, report, same_name
+from RattleLinux.Translation use Kind, call_with
+from RattleReordering.Early use CanReorder, MayBeEarly
+from RattleReordering.Proofs.Claims use named
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+abbrev IfAny : {A : Type 0} → (A → Type 0) → Option A → Type 0
+IfAny P (some a) = P a
+IfAny _ none = Unit {0}
+
+abbrev closing : SystemCall
+closing = call_with (λ _. true) Result.zero [ Kind.narrow ]
+
+abbrev Unfilled : Option Footprint → Type 0
+Unfilled = IfAny λ (it : Footprint). it.filled ≡ []
+
+fills_nothing :
+    (operands : List Value) → Unfilled (closing.footprint (λ _. uninit) (λ _. uninit) operands)
+fills_nothing (Value.int u32 (pos n) ∷ rest) =
+    let it : Footprint = record { arguments = [ n ]; sent = []; filled = [] } in
+    elim (eqb (length (Value.int u32 (pos n) ∷ rest)) 1)
+      as (λ b. Unfilled (bind (only_if b it) λ (same : Footprint). some same)) [
+        | true ↦ refl
+        | false ↦ tt
+      ]
+fills_nothing _ = tt
+
+close_may_be_early : MayBeEarly closing
+close_may_be_early = record {
+  goes_on = refl;
+  fills_nothing = λ _ _ operands _ is. subst Unfilled is (fills_nothing operands);
+  may_fail = λ _. refl;
+}
+
+abbrev Forgets : SystemCall → Type 0
+Forgets row = (trace : List Event) (call : Exchange) → row.allows trace call ≡ row.allows [] call
+
+abbrev entry_in : List (String × SystemCall) → String → Option (String × SystemCall)
+entry_in all name = find (λ (it : String × SystemCall). same_name it.0 name) all
+
+abbrev Finds : (SystemCall → Type 0) → Option (String × SystemCall) → Type 0
+Finds Fact found = IfAny Fact (bind found λ it. some it.1)
+
+one_more : (name : String) (first : String × SystemCall) (rest : List (String × SystemCall))
+    → Forgets first.1
+    → Finds Forgets (entry_in rest name)
+    → Finds Forgets (entry_in (first ∷ rest) name)
+one_more name first rest forgets later =
+    elim (same_name first.0 name)
+      as (λ b. Finds Forgets (cond b (some first) (entry_in rest name))) [
+        | true ↦ forgets
+        | false ↦ later
+      ]
+
+each_forgets : (it : Indirect) → Forgets (indirect_call it)
+each_forgets (by_list _) = λ _ _. refl
+each_forgets _ = λ _ _. refl
+
+by_hand : (all : List Indirect) (name : String) → Finds Forgets (entry_in (last_calls all) name)
+by_hand [] name = one_more name ("exit_group", exit_group) [] (λ _ _. refl) tt
+by_hand (first ∷ rest) name =
+    one_more name ((indirect_row first).name, indirect_call first) (last_calls rest)
+      (each_forgets first) (by_hand rest name)
+
+abbrev table_of : List Row → List (String × SystemCall)
+table_of all = map (λ (it : Row). (it.name, call_of it)) all ++ last_calls indirect_calls
+
+any_row : (all : List Row) (name : String) → Finds Forgets (entry_in (table_of all) name)
+any_row [] name = by_hand indirect_calls name
+any_row (first ∷ rest) name =
+    one_more name (first.name, call_of first) (table_of rest) (λ _ _. refl) (any_row rest name)
+
+pub on_linux : (limits : _) (crates : List CrateCode)
+    → CanReorder (link x86_64 limits linux_calls crates) (is_named "close")
+on_linux _ _ = record {
+  ignores_the_trace = λ name _ found. subst (IfAny Forgets) (as_computed name ∙ found) (
+      one_more name ("report", report) (("end_by_signal", end_by_signal) ∷ table_of rows)
+        (λ _ _. refl)
+        (one_more name ("end_by_signal", end_by_signal) (table_of rows) (λ _ _. refl)
+          (any_row rows name)));
+  early_rows = λ name _ found is_it. subst (IfAny MayBeEarly) (as_computed name ∙ found) (
+      subst (λ it. Finds MayBeEarly (entry_in computed it)) (named "close" name is_it)
+        close_may_be_early);
+  an_error_fits = refl;
+}

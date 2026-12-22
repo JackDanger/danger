@@ -1,0 +1,256 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the few x86-64 instructions that probes use, at a known address.
+//!
+//! The backend's assembler has only what its theorem covers, so it lacks `rdtsc` and the stack's
+//! instructions.
+
+#![dialect(Rust)]
+
+use crate::format::{push, write};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Register(u8);
+
+pub const RAX: Register = Register(0);
+pub const RCX: Register = Register(1);
+pub const RDX: Register = Register(2);
+pub const RBX: Register = Register(3);
+pub const RSP: Register = Register(4);
+pub const RSI: Register = Register(6);
+pub const RDI: Register = Register(7);
+pub const R8: Register = Register(8);
+pub const R9: Register = Register(9);
+pub const R10: Register = Register(10);
+pub const R11: Register = Register(11);
+pub const R15: Register = Register(15);
+
+#[derive(Clone, Copy)]
+pub struct Operation(u8);
+
+pub const ADD: Operation = Operation(0);
+pub const AND: Operation = Operation(4);
+pub const SUB: Operation = Operation(5);
+pub const CMP: Operation = Operation(7);
+
+#[derive(Clone, Copy)]
+pub struct Condition(pub u8);
+
+pub const BELOW: Condition = Condition(2);
+pub const NOT_BELOW: Condition = Condition(3);
+pub const NOT_EQUAL: Condition = Condition(5);
+pub const LESS: Condition = Condition(12);
+
+/// A jump whose target is yet to be written.
+pub struct Forward(usize);
+
+pub const JUMP_BYTES: usize = 5;
+
+/// Every address that it is given has to be within 2 GiB.
+pub struct Code {
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+impl Code {
+    pub fn new(start: usize) -> Self {
+        Code {
+            start,
+            bytes: Vec::new(),
+        }
+    }
+
+    pub fn here(&self) -> usize {
+        self.start + self.bytes.len()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Pads to where a routine should start, and gives that address.
+    pub fn routine(&mut self) -> usize {
+        while self.here() % 16 != 0 {
+            self.bytes.push(0xcc);
+        }
+        self.here()
+    }
+
+    /// The distance to `target` from the end of an instruction, which has `rest` bytes after these.
+    pub fn distance(&mut self, target: usize, rest: usize) {
+        let distance = target.wrapping_sub(self.here() + 4 + rest);
+        push(&mut self.bytes, 4, distance as u64);
+    }
+
+    fn number(&mut self, number: i32) {
+        push(&mut self.bytes, 4, number as u64);
+    }
+
+    fn with_register(&mut self, opcode: u8, first: u8, second: Register) {
+        self.raw(&[
+            0x48 | first >> 3 << 2 | second.0 >> 3,
+            opcode,
+            0xc0 | (first & 7) << 3 | second.0 & 7,
+        ]);
+    }
+
+    fn with_memory(
+        &mut self,
+        is_wide: bool,
+        opcode: &[u8],
+        first: u8,
+        base: Register,
+        offset: i32,
+    ) {
+        self.raw(&[0x40 | (is_wide as u8) << 3 | first >> 3 << 2 | base.0 >> 3]);
+        self.raw(opcode);
+        let is_short = offset >= -128 && offset < 128;
+        self.raw(&[(if is_short { 0x40 } else { 0x80 }) | (first & 7) << 3 | base.0 & 7]);
+        if base == RSP {
+            self.raw(&[0x24]);
+        }
+        push(&mut self.bytes, if is_short { 1 } else { 4 }, offset as u64);
+    }
+
+    pub fn copy(&mut self, to: Register, from: Register) {
+        self.with_register(0x8b, to.0, from);
+    }
+
+    pub fn set(&mut self, to: Register, number: i32) {
+        self.with_register(0xc7, 0, to);
+        self.number(number);
+    }
+
+    pub fn set_address(&mut self, to: Register, address: usize) {
+        self.raw(&[0x48 | to.0 >> 3 << 2, 0x8d, (to.0 & 7) << 3 | 5]);
+        self.distance(address, 0);
+    }
+
+    pub fn set_sum(&mut self, to: Register, base: Register, offset: i32) {
+        self.with_memory(true, &[0x8d], to.0, base, offset);
+    }
+
+    pub fn load(&mut self, to: Register, base: Register, offset: i32) {
+        self.with_memory(true, &[0x8b], to.0, base, offset);
+    }
+
+    pub fn store(&mut self, base: Register, offset: i32, from: Register) {
+        self.with_memory(true, &[0x89], from.0, base, offset);
+    }
+
+    pub fn store_32(&mut self, base: Register, offset: i32, from: Register) {
+        self.with_memory(false, &[0x89], from.0, base, offset);
+    }
+
+    pub fn store_16(&mut self, base: Register, offset: i32, number: u16) {
+        self.raw(&[0x66]);
+        self.with_memory(false, &[0xc7], 0, base, offset);
+        push(&mut self.bytes, 2, number as u64);
+    }
+
+    pub fn apply(&mut self, operation: Operation, to: Register, from: Register) {
+        self.with_register(operation.0 << 3 | 3, to.0, from);
+    }
+
+    pub fn apply_number(&mut self, operation: Operation, to: Register, number: i32) {
+        self.with_register(0x81, operation.0, to);
+        self.number(number);
+    }
+
+    pub fn multiply(&mut self, to: Register, number: i32) {
+        self.with_register(0x69, to.0, to);
+        self.number(number);
+    }
+
+    pub fn shift_left(&mut self, to: Register, count: u8) {
+        self.with_register(0xc1, 4, to);
+        self.raw(&[count]);
+    }
+
+    pub fn shift_right(&mut self, to: Register, count: u8) {
+        self.with_register(0xc1, 5, to);
+        self.raw(&[count]);
+    }
+
+    /// `lock xadd`.
+    pub fn fetch_add(&mut self, base: Register, offset: i32, with: Register) {
+        self.raw(&[0xf0]);
+        self.with_memory(true, &[0x0f, 0xc1], with.0, base, offset);
+    }
+
+    /// `lock cmpxchg`, which expects what `rax` has.
+    pub fn compare_exchange(&mut self, base: Register, offset: i32, with: Register) {
+        self.raw(&[0xf0]);
+        self.with_memory(true, &[0x0f, 0xb1], with.0, base, offset);
+    }
+
+    pub fn push(&mut self, registers: &[Register]) {
+        for register in registers {
+            self.on_stack(0x50, *register);
+        }
+    }
+
+    /// Undoes a `push` of the same list.
+    pub fn pop(&mut self, registers: &[Register]) {
+        for register in registers.iter().rev() {
+            self.on_stack(0x58, *register);
+        }
+    }
+
+    fn on_stack(&mut self, opcode: u8, register: Register) {
+        if register.0 >= 8 {
+            self.raw(&[0x41]);
+        }
+        self.raw(&[opcode | register.0 & 7]);
+    }
+
+    pub fn call(&mut self, target: usize) {
+        self.raw(&[0xe8]);
+        self.distance(target, 0);
+    }
+
+    pub fn jump(&mut self, target: usize) {
+        self.raw(&[0xe9]);
+        self.distance(target, 0);
+    }
+
+    pub fn jump_if(&mut self, condition: Condition, target: usize) {
+        self.raw(&[0x0f, 0x80 | condition.0]);
+        self.distance(target, 0);
+    }
+
+    pub fn skip_if(&mut self, condition: Condition) -> Forward {
+        self.jump_if(condition, 0);
+        Forward(self.bytes.len())
+    }
+
+    pub fn land(&mut self, jump: Forward) {
+        let distance = self.bytes.len() - jump.0;
+        write(&mut self.bytes, jump.0 - 4, 4, distance as u64);
+    }
+
+    pub fn ret(&mut self) {
+        self.raw(&[0xc3]);
+    }
+
+    /// It changes `rcx` and `r11` too.
+    pub fn system_call(&mut self, number: i32) {
+        self.set(RAX, number);
+        self.raw(&[0x0f, 0x05]);
+    }
+
+    /// `rdtsc`, which gives its halves in `rax` and `rdx`.
+    pub fn read_ticks(&mut self) {
+        self.raw(&[0x0f, 0x31]);
+    }
+
+    /// `rep movsb`, which copies `rcx` bytes from `rsi` to `rdi`.
+    pub fn copy_bytes(&mut self) {
+        self.raw(&[0xf3, 0xa4]);
+    }
+}

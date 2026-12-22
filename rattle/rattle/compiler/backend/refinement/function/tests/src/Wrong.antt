@@ -1,0 +1,456 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Wrong code doesn't meet `Implements`. Each is refuted from one ordinary call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Op, atomic, for_frame, for_tables, on_memory, on_world, plain,
+    reserve
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use Implements, IsExit
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsRoutine, at_builtin, finds_exposed, finds_thread_local, is_fence,
+    is_writable, maps, perform_local, resumed, touched_after
+from RattleFunction.Processor use Access, Cpu, Routine, Setting, plain, program_in, writes
+from RattleFunction.Proofs.Blocks use store_writes
+from RattleFunction.Proofs.Compose use WholeSimulation, functions_compose
+from RattleFunction.Proofs.Moves use may_follow_shared, public_is_shared
+from RattleFunction.Simulation use
+    InSync, Reaches, State, aborts, arrives, assumes, by_atomic, by_cache, by_finding,
+    by_instruction, by_memory, by_routine, by_step, faults, panics, plain_rights
+from RattleFunctionTests.Entry use
+    alone, blank, first_cpu, first_state, is_an_entry, is_the_only_one, memory_with, no_cache_words,
+    the_call, to_value, well_formed, zeros
+from RattleFunctionTests.Goes use Activation, FromTop, implements
+from RattleFunctionTests.Programs use unlock
+from RattleFunctionTests.Rules use
+    after_store, finishes, given_well_formed, is_undefined, may_store, opens, runs, stores
+from RattleFunctionTests.Toy use
+    Instruction, Permits, PointsToCode, Registers, abort_address, access_of, constant, execute,
+    fetch, jump, nothing, r0, r1, r2, read_memory, reference, return, toy, two, write_memory
+from RattleFunctionTests.Trees use does, has_reserved, setting_is_linked, store_byte, takes_two
+from RattleInstances.Thread use ThreadStep, reserves, returns
+from RattleLanguage.Bytes use Bytes, Range, digits, from_offset, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, load, store
+from RattleLanguage.Value use Pointer, Value, byte, no_provenance, ptr, uninit, unit
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use access_at, plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Why no moves help
+--
+-- Each tree below reserves its frame and makes one plain access. Then it makes an atomic one, or
+-- returns. Code that aborts at the first reserve is right, so none of these goes to the abort.
+
+abbrev last_reserve : Node (Op ⊕ Call) Value Computation
+last_reserve = op (inl (reserve for_tables)) λ _. pure unit
+
+abbrev is_expected : Thread → Bool
+is_expected (at_node (op (inl (on_world (plain (load _ _ _)))) _) _) = true
+is_expected (at_node (op (inl (on_world (plain (store _ _ _ _)))) _) _) = true
+is_expected (at_node (op (inl (on_world (atomic _ _ _ _))) _) _) = true
+is_expected (at_node (op (inl (reserve for_frame)) _) _) = true
+is_expected (at_node (op (inl (reserve for_tables)) _) _) = true
+is_expected (at_node (ret _) _) = true
+is_expected _ = false
+
+no_fault : (thread : Thread) → is_expected thread ≡ true → ¬ (HasFaulted thread)
+no_fault (at_node fault _) never _ = false≢true never
+no_fault _ _ never = never
+
+finds_nothing : {setting : Setting} {thread : Thread} {address : ℕ} {rest : Pointer → Thread}
+    → Finds setting thread address rest
+    → false ≡ is_expected thread
+finds_nothing finds_exposed = refl
+finds_nothing (finds_thread_local _) = refl
+
+calls_nothing : {o : Builtin} {routine : Routine} {arguments : List Value}
+    → IsRoutine o routine arguments
+    → (rest : BuiltinAnswer o → Computation) (callers : List Caller)
+    → false ≡ is_expected (at_builtin o rest callers)
+calls_nothing maps _ _ = refl
+calls_nothing _ _ _ = refl
+
+-- `contents` and `touched` are what the plain access leaves.
+mod _ (code : List Instruction) (body : List Value → Computation) (contents : Bytes)
+    (touched : List History.Access) where
+  abbrev HasStored : Type 0
+  HasStored = contents 8192 ≡ byte 1 no_provenance
+
+  abbrev SoFar : Cpu Registers → Type 0
+  SoFar cpu =
+      (blank ≡ cpu.bytes)
+      × (HasStored ⊎ (length cpu.registers.saved ≡ 1))
+      × (eqb cpu.registers.now.pc abort_address ≡ false)
+
+  -- The code never writes to memory or aborts. It doesn't return either, unless MIR has stored.
+  data Dawdles : Cpu Registers → Type 0 where
+    spins : {cpu : Cpu Registers} → SoFar cpu → cpu ≡ execute code cpu → Dawdles cpu
+    is_refused : {cpu : Cpu Registers}
+        → SoFar cpu
+        → (target : Range)
+        → (access_of (fetch code cpu) cpu ≡ some (writes target))
+          × (ltb 0 target.size ≡ true)
+          × (false ≡ is_writable (alone body) (memory_with zeros) [] (target.start + 0))
+          × (false ≡ is_writable (alone body) (memory_with contents) touched (target.start + 0))
+        → Dawdles cpu
+    goes_on : {cpu : Cpu Registers} → SoFar cpu → Dawdles (execute code cpu) → Dawdles cpu
+
+  so_far : {cpu : Cpu Registers} → Dawdles cpu → SoFar cpu
+  so_far (spins holds _) = holds
+  so_far (is_refused holds _ _) = holds
+  so_far (goes_on holds _) = holds
+
+  abbrev IsLate : Thread → (taken : ℕ) → Type 0
+  IsLate (at_node (op (inl (on_world (atomic _ _ _ _))) _) _) _ = HasStored
+  IsLate (at_node (op (inl (reserve for_tables)) rest) callers) taken =
+      (at_node (ret unit) [ pure ] ≡ resumed (rest tt) callers) × taken ≤ 2
+  IsLate (at_node (ret value) [ caller ]) taken = (ret value ≡ root (caller value)) × taken ≤ 3
+  IsLate (at_node (ret _) []) _ = Unit
+  IsLate _ _ = ⊥
+
+  abbrev IsAccessing : Thread → Type 0
+  IsAccessing (at_node (op (inl (on_world (plain o))) rest) callers) =
+      (answer : MemoryAnswer o) × ((choice : MemoryChoice o)
+        → perform_local (memory_with zeros) o choice 0 ≡ done (answer, memory_with contents))
+      × (touched ≡ touched_after (plain_access o answer) [])
+      × (is_expected (resumed (rest answer) callers) ≡ true)
+      × IsLate (resumed (rest answer) callers) 2
+  IsAccessing _ = ⊥
+
+  abbrev IsEarly : Thread → (taken : ℕ) → Type 0
+  IsEarly (at_node (op (inl (reserve for_frame)) rest) callers) taken =
+      (0 ≡ taken)
+      × (is_expected (resumed (rest tt) callers) ≡ true)
+      × IsAccessing (resumed (rest tt) callers)
+  IsEarly (at_node (op (inl (on_world (plain o))) rest) callers) taken =
+      (1 ≡ taken) × IsAccessing (at_node (op (inl (on_world (plain o))) rest) callers)
+  IsEarly _ _ = ⊥
+
+  still_early :
+      (thread : Thread) (taken : ℕ) → 1 ≡ taken → IsAccessing thread → IsEarly thread taken
+  still_early (at_node (op (inl (on_world (plain _))) _) _) _ same accessing = (same, accessing)
+  still_early _ _ _ never = absurd never
+
+  record IsLost (now : State (toy code)) : Type 0 where
+    expected : is_expected now.thread ≡ true
+    stage :
+        (IsEarly now.thread now.steps × (memory_with zeros ≡ now.memory) × ([] ≡ now.touched))
+        ⊎ (IsLate now.thread now.steps
+            × (memory_with contents ≡ now.memory)
+            × (touched ≡ now.touched))
+    few_steps : now.steps ≤ 4
+    dawdles : Dawdles now.cpu
+
+  is_stale : (now : State (toy code))
+      → HasStored
+      → memory_with contents ≡ now.memory
+      → blank ≡ now.cpu.bytes
+      → ¬ (InSync (toy code) (alone body) now)
+  is_stale now has_stored same_memory same_bytes in_sync =
+      let Describes = PointsToCode (alone body).image in
+      let agree : Agree Describes (memory_with contents) blank =
+        subst⁻¹ (λ (pair : Memory × (ℕ → ℕ)). Agree Describes pair.0 pair.1)
+          (λ i. (same_memory i, same_bytes i)) in_sync in
+      let wrong : 0 ≡ 1 =
+        (subst (λ stored. Encodes Describes (memory_with contents) stored 0) has_stored
+          (agree 0 _ 8192 refl refl)).0 in
+      grind_qf only wrong
+
+  after_move : {before after : Thread} (taken : ℕ)
+      → ThreadStep (program_in (alone body)) before after
+      → (IsEarly before taken → (is_expected after ≡ true) × IsEarly after (suc taken) × taken ≤ 3)
+        × (IsLate before taken → (is_expected after ≡ true) × IsLate after (suc taken) × taken ≤ 3)
+  after_move taken (returns _ _ []) = (λ never. absurd never,
+      λ late.
+        subst
+          (λ own.
+            (is_expected (at_node own []) ≡ true) × IsLate (at_node own []) (suc taken) × taken ≤ 3)
+          late.0 (refl, tt, late.1))
+  after_move taken (reserves for_frame rest callers) =
+      (λ early. (early.1,
+          still_early (resumed (rest tt) callers) (suc taken) (omega only early.0) early.2,
+          omega only early.0),
+        λ never. absurd never)
+  after_move taken (reserves for_tables _ _) = (λ never. absurd never,
+      λ late.
+        subst (λ own. (is_expected own ≡ true) × IsLate own (suc taken) × taken ≤ 3) late.0
+          (refl, (sym (root-node (ret unit)), omega only late.1), omega only late.1))
+  after_move _ _ = (λ never. absurd never, λ never. absurd never)
+
+  late_atomic : {memory : Memory} {thread : Thread} {access : Access} (taken : ℕ)
+      → IsAtomic (alone body) memory thread access
+      → ¬ (IsEarly thread taken) × (IsLate thread taken → HasStored)
+  late_atomic _ (is_fence _) = (λ never. never, λ never. absurd never)
+  late_atomic _ _ = (λ never. never, λ has_stored. has_stored)
+
+  next_instruction : (now : State (toy code))
+      → IsLost now
+      → (cpu : Cpu Registers) → Dawdles cpu
+      → Permits (plain_rights (toy code) (alone body) now) (access_of (fetch code cpu) cpu)
+      → Dawdles (execute code cpu)
+  next_instruction _ _ _ (spins holds same) _ = subst Dawdles same (spins holds same)
+  next_instruction _ _ _ (goes_on _ rest) _ = rest
+  next_instruction now lost _ (is_refused _ target (is_write, is_positive, early, late)) permits =
+      let writable =
+        subst (Permits (plain_rights (toy code) (alone body) now)) is_write permits 0
+          (grind_qf only is_positive) in
+      absurd (false≢true (elim lost.stage [
+        | inl (_, same_memory, same_touched) ↦
+            early
+            ∙ (λ i. is_writable (alone body) (same_memory i) (same_touched i) (target.start + 0))
+            ∙ writable
+        | inr (_, same_memory, same_touched) ↦
+            late
+            ∙ (λ i. is_writable (alone body) (same_memory i) (same_touched i) (target.start + 0))
+            ∙ writable
+      ]))
+
+  no_atomic : {access : Access} (now : State (toy code))
+      → IsLost now
+      → IsAtomic (alone body) now.memory now.thread access
+      → ¬ (InSync (toy code) (alone body) now)
+  no_atomic now lost is_at in_sync = elim lost.stage [
+    | inl early ↦ (late_atomic now.steps is_at).0 early.0
+    | inr late ↦
+        is_stale now ((late_atomic now.steps is_at).1 late.0) late.1 (so_far lost.dawdles).0 in_sync
+  ]
+
+  stays_lost : {Goal : State (toy code) → Type 0} {now : State (toy code)}
+      → Reaches (toy code) (alone body) Goal now
+      → IsLost now
+      → (later : State (toy code)) × Goal later × IsLost later
+  stays_lost {now} (arrives goal) lost = (now, goal, lost)
+  stays_lost {now} (faults has_faulted) lost =
+      absurd (no_fault now.thread lost.expected has_faulted)
+  stays_lost (panics is_at _) _ = absurd (none-ne-some _ is_at)
+  stays_lost {now} (aborts is_at _) lost =
+      let is_there = some-injective abort_address now.cpu.registers.now.pc is_at in
+      absurd (grind_qf only (is_there, (so_far lost.dawdles).2))
+  stays_lost {now} (assumes rest) lost =
+      let has_blanks = (so_far lost.dawdles).0 in
+      let holds : (own : Bytes)
+          → memory_with own ≡ now.memory
+          → IsWellFormed (alone body) now.memory now.cpu.bytes =
+        λ own same.
+          subst (λ (pair : Memory × (ℕ → ℕ)). IsWellFormed (alone body) pair.0 pair.1)
+            (λ i. (same i, has_blanks i)) (well_formed body own blank λ _. omega) in
+      stays_lost
+        (rest
+          (elim lost.stage [ inl early ↦ holds zeros early.1 | inr late ↦ holds contents late.1 ],
+            no_updates, λ address _ i. sym has_blanks i address))
+        lost
+  stays_lost {now} (by_instruction permits rest) lost =
+      stays_lost (rest (execute code now.cpu) refl) (record {
+        expected = lost.expected;
+        stage = lost.stage;
+        few_steps = lost.few_steps;
+        dawdles = next_instruction now lost now.cpu lost.dawdles permits;
+      })
+  stays_lost (by_cache {access} _ is_word _ _ _ _) _ = absurd (no_cache_words body access is_word)
+  stays_lost {now} (by_step move rest) lost = elim lost.stage [
+    | inl (early, same_memory, same_touched) ↦
+        let (expected, is_early, few) = (after_move now.steps move).0 early in
+        stays_lost rest (record {
+          expected = expected;
+          stage = inl (is_early, same_memory, same_touched);
+          few_steps = grind_qf only few;
+          dawdles = lost.dawdles;
+        })
+    | inr (late, same_memory, same_touched) ↦
+        let (expected, still_late, few) = (after_move now.steps move).1 late in
+        stays_lost rest (record {
+          expected = expected;
+          stage = inr (still_late, same_memory, same_touched);
+          few_steps = grind_qf only few;
+          dawdles = lost.dawdles;
+        })
+  ]
+  stays_lost {now} (by_memory {o} {next} {callers} is_at choice _ _ rest) lost = elim lost.stage [
+    | inr late ↦ absurd (subst (λ thread. IsLate thread now.steps) is_at late.0)
+    | inl (early, same_memory, same_touched) ↦
+        let (is_first, accessing) = subst (λ thread. IsEarly thread now.steps) is_at early in
+        let (answer, went, touches, expected, late) = accessing in
+        stays_lost
+          (rest 0 answer (memory_with contents)
+            (ap (λ memory. perform_local memory o choice 0) (sym same_memory) ∙ went choice))
+          (record {
+            expected = expected;
+            stage =
+                inr
+                  (subst (λ taken. IsLate (resumed (next answer) callers) (suc taken)) is_first
+                      late,
+                    refl, touches ∙ λ i. touched_after (plain_access o answer) (same_touched i));
+            few_steps = grind_qf only is_first;
+            dawdles = lost.dawdles;
+          })
+  ]
+  stays_lost (by_finding finds _ _) lost = absurd (false≢true (finds_nothing finds ∙ lost.expected))
+  stays_lost {now} (by_atomic is_at in_sync _ _) lost = absurd (no_atomic now lost is_at in_sync)
+  stays_lost (by_routine {next} {callers} is_at is_routine _ _) lost = absurd (false≢true
+        (calls_nothing is_routine next callers ∙ ap is_expected (sym is_at) ∙ lost.expected))
+
+  never_exits : (now : State (toy code))
+      → IsLost now
+      → ¬ (IsExit (toy code) (alone body) the_call (first_state code body) now)
+  never_exits now lost exits = elim lost.stage [
+    | inl early ↦ subst (λ thread. IsEarly thread now.steps) exits.is_returning early.0
+    | inr late ↦ elim ((so_far lost.dawdles).1) [
+      | inl has_stored ↦
+          is_stale now has_stored late.1 (so_far lost.dawdles).0 exits.is_return.in_sync
+      | inr is_inside_call ↦
+          let wrong : 0 ≡ 1 = (λ i. length (exits.is_return.returns.2 i).saved) ∙ is_inside_call in
+          grind_qf only wrong
+    ]
+  ]
+
+  -- MIR would have to move forever.
+  no_simulation :
+      (simulation : WholeSimulation
+        (toy code)
+        (alone body)
+        (first_state code body)
+        (IsExit (toy code) (alone body) the_call (first_state code body)))
+      (rounds : ℕ) (now : State (toy code))
+      → simulation.Invariant now
+      → IsLost now
+      → ¬ (5 ≤ now.steps + rounds)
+  no_simulation _ zero _ _ lost many = grind_qf only (many, lost.few_steps)
+  no_simulation simulation (suc rounds) now holds lost many =
+      let (later, goal, still_lost) = stays_lost (simulation.is_kept now holds) lost in
+      elim goal [
+        | inl exits ↦ never_exits later still_lost exits
+        | inr (moved, still_holds) ↦
+            no_simulation simulation rounds later still_holds still_lost
+              (grind_qf only (many, moved.0))
+      ]
+
+  refute :
+      IsAccessing (resumed (body the_call.arguments) [ pure ])
+        × (is_expected (resumed (body the_call.arguments) [ pure ]) ≡ true)
+      → Dawdles first_cpu
+      → Implements (toy code) (alone body) 0
+      → ⊥
+  refute (early, expected) dawdles claimed =
+      let simulation =
+        functions_compose (is_the_only_one code body claimed) the_call (first_state code body)
+          (is_an_entry code body) in
+      let first : Node (Op ⊕ Call) Value Computation =
+        op (inl (reserve for_frame)) λ _. body the_call.arguments in
+      no_simulation simulation 5 (first_state code body) simulation.at_start
+        (record {
+          expected = ap (λ top. is_expected (at_node top [ pure ])) (root-node first);
+          stage =
+              inl
+                (subst⁻¹ (λ top. IsEarly (at_node top [ pure ]) 0) (root-node first)
+                    (refl, expected, early),
+                  refl, refl);
+          few_steps = omega;
+          dawdles = dawdles;
+        })
+        omega
+
+-- ## The examples
+
+-- *value = 1
+abbrev stores_one : Value → Value → Computation
+stores_one (ptr value) _ = store_byte value 1 (node last_reserve)
+stores_one _ _ = node fault
+
+-- let _ = *value
+abbrev only_reads : Value → Value → Computation
+only_reads (ptr value) _ = does (on_memory (load value 1 1)) λ _. pure unit
+only_reads _ _ = node fault
+
+abbrev with_one : Bytes
+with_one = overwrite (range 8192 1) (digits 1 no_provenance) zeros
+
+abbrev touched_by : (is_write : Bool) → List History.Access
+touched_by is_write = touched_after (access_at to_value 1 is_write false) []
+
+abbrev IsWrong : List Instruction → (Value → Value → Computation) → Type 1
+IsWrong code body = Implements (toy code) (alone (takes_two body)) 0 → ⊥
+
+never_stores : (code : List Instruction)
+    → Dawdles code (takes_two stores_one) with_one (touched_by true) first_cpu
+    → IsWrong code stores_one
+never_stores code =
+    refute code (takes_two stores_one) with_one (touched_by true)
+      (simp root-node ((tt, λ _. refl, refl, refl, (refl, omega)), refl))
+
+-- The right code does meet it.
+stores_it :
+    (it : Activation
+      [ constant r2 1, write_memory 1 r0 r2, return ]
+      (alone (takes_two stores_one))
+      0
+      (takes_two stores_one))
+    → FromTop it
+stores_it it _ _ _ _ memory touched _ (two (reference value is_public) _) keeps =
+    let setting = alone (takes_two stores_one) in
+    let is_shared = public_is_shared (PointsToCode setting.image) memory value is_public.1 in
+    opens (
+      given_well_formed λ holds.
+        stores (may_follow_shared setting memory value is_shared) λ stored is_stored.
+          let (kept, _, has) =
+            after_store it keeps holds value 1 1 1 stored is_shared omega is_stored in
+          let (id, _, points, _) =
+            store_writes memory value 1 1 (digits 1 no_provenance) stored omega is_stored in
+          runs tt (
+            runs
+              (λ i less. may_store setting stored touched value 1 id points.0 i less (has i less))
+              (opens (has_reserved (opens
+                  (runs tt (finishes value.address kept (λ _. refl) nothing (refl, refl))))))))
+stores_it _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+pub the_right_code :
+    Implements
+      (toy [ constant r2 1, write_memory 1 r0 r2, return ])
+      (alone (takes_two stores_one))
+      0
+the_right_code =
+    implements (takes_two stores_one) (setting_is_linked [ (0, takes_two stores_one) ])
+      (λ _ _ _. refl) (λ _ _ _. refl) stores_it
+
+pub spinning : IsWrong [ jump 0 ] stores_one
+spinning = never_stores [ jump 0 ] (spins (refl, inl refl, refl) refl)
+
+pub dropping_a_store : IsWrong [ return ] stores_one
+dropping_a_store =
+    never_stores [ return ] (goes_on (refl, inl refl, refl) (spins (refl, inl refl, refl) refl))
+
+-- This would be right with one thread, since it writes back what it read.
+pub inventing_a_store : IsWrong [ read_memory 1 r0 r2, write_memory 1 r0 r2, return ] only_reads
+inventing_a_store =
+    refute [ read_memory 1 r0 r2, write_memory 1 r0 r2, return ] (takes_two only_reads) zeros
+      (touched_by false)
+      (simp root-node ((overwrite (range 0 1) (from_offset 8192 zeros) λ _. uninit, λ _. refl, refl,
+          refl, (refl, omega)),
+        refl))
+      (goes_on (refl, inr refl, refl)
+        (is_refused (refl, inr refl, refl) (range 8192 1) (refl, refl, refl, refl)))
+
+-- So would this, which is `an_unlock`'s code with its two stores exchanged.
+abbrev unlocks_early : List Instruction
+unlocks_early = [ constant r2 0, write_memory 4 r1 r2, constant r2 1, write_memory 1 r0 r2, return ]
+
+pub storing_after_a_release : IsWrong unlocks_early unlock
+storing_after_a_release =
+    refute unlocks_early (takes_two unlock) with_one (touched_by true)
+      (simp root-node ((tt, λ _. refl, refl, refl, refl), refl))
+      (goes_on (refl, inl refl, refl)
+        (is_refused (refl, inl refl, refl) (range 8196 4) (refl, refl, refl, refl)))

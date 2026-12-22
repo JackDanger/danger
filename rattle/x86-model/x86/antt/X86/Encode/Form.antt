@@ -1,0 +1,346 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A form is one way to write an instruction: an opcode, one of its encodings, and operands.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{Size16To32, Size16Up, eqSize16To32, eqSize16Up}
+use X86.Config.Config.{CpuModel-avx10Version, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Feature.{apxNciNddNf, avx10}
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{TupleType-unscaled}
+use X86.Decode.Head
+use X86.Decode.Head.{
+  Dialect, Dialect-apx, Dialect-is64Bit, Head, MandatoryPrefix, MandatoryPrefix-rep,
+  eqMandatoryPrefix, maxLength,
+}
+use X86.Decode.Head.MandatoryPrefix.{np, p66}
+use X86.Decode.Line.{Encodings, Variant, WBit, When, eqWhen}
+use X86.Decode.Line.WBit.{size32, size64, w0, w1, wig}
+use X86.Decode.Line.When.{
+  amd, apx, avx10Aux, avx10v2, digit, has, hasUnless512, intel, lengthIn, locked, mandatory, memory,
+  modrm, noRep, noRex2, not64, only64, register, rexB,
+}
+use X86.Encode.Address.{Writing, addressBytes, modrmBytes, withSib}
+use X86.Encode.Operands.{
+  Need, Operands, RegField, RegField-fits, RegField-needsRex, RegField-number, RmField,
+  RmField-base, RmField-baseNumber, RmField-indexNumber, RmField-isMemory, RmField-isRegister,
+  RmField-register, RmField-vectorIndex, join,
+}
+use X86.Encode.Operands.Need.{
+  either, encoding, fails, holds, impossible, mmx, noRounding, notEncoding, notMmx, tracked,
+}
+use X86.Encode.Operands.RegField.{plain}
+use X86.Encode.Prefixes.{bit3, bit4, byte, headBytes, headValid}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqBool, eqNat, eqOption, false, max, modNat,
+  mulNat, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌/◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Mode
+use X86.State.Mxcsr.{RoundMode-toBits}
+use X86.State.Regs.{Seg, eqSeg}
+use X86.State.Regs.Seg.{ds}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{Encoding, Length, Length-code, Rep, Rounding, eqEncoding, eqLength, eqRep}
+use X86.Syntax.Operand.Length.{v128, v512}
+
+pub record Form : Type 0 where
+  pub opcode : Nat
+  pub variant : Variant
+  pub operands : Operands
+
+-- ## What the conditions of an opcode put in its fields
+
+unfoldable pub prefixIn : List When → MandatoryPrefix
+prefixIn [] = np
+prefixIn (mandatory p ∷ _) = p
+prefixIn (_ ∷ rest) = prefixIn rest
+
+unfoldable pub setsW : When → Bool
+setsW (When.w w1) = true
+setsW (When.w size64) = true
+setsW _ = false
+
+unfoldable pub regBits : When → Option RegField
+regBits (digit n) = some (plain n)
+regBits (modrm n) = some (plain (n / 8 % 8))
+regBits _ = none
+
+unfoldable pub rmBits : When → Option RmField
+rmBits (modrm n) = some (RmField.reg (plain (n % 8)))
+rmBits register = some (RmField.reg (plain 0))
+rmBits _ = none
+
+unfoldable pub shortest : When → Option Length
+shortest (lengthIn lengths) = List.head? lengths
+shortest _ = none
+
+unfoldable pub opcodeKey : (f : Form) → Nat
+opcodeKey f = f.opcode + f.operands.low
+
+unfoldable pub reg : (f : Form) → RegField
+reg f =
+    Option.getD (Option.or f.operands.reg (List.findSome? regBits f.variant.conditions)) (plain 0)
+
+-- With no r/m operand and none fixed by the opcode, there is no ModRM byte.
+unfoldable pub rm : (f : Form) → RmField
+rm f =
+    Option.getD (Option.or f.operands.rm (List.findSome? rmBits f.variant.conditions))
+      (RmField.inOpcode (plain 0))
+
+unfoldable pub vvvv : (f : Form) → RegField
+vvvv f = Option.getD (Option.or f.operands.vvvv (RmField-vectorIndex (rm f))) (plain 0)
+
+unfoldable pub length : (f : Form) → Length
+length f =
+    Option.getD (Option.or f.operands.length (List.findSome? shortest f.variant.conditions)) v128
+
+unfoldable pub lengthBits : (f : Form) → Bits 2
+lengthBits f = elim f.operands.rounding [
+  | some (Rounding.static mode) ↦ RoundMode-toBits mode
+  | some _ ↦ 0 # 2
+  | none ↦ Bits.ofNat 2 (Length-code (length f))
+]
+
+-- The segment, unless it is the usual one.
+unfoldable pub segOverride : (f : Form) → Option Seg
+segOverride f = Option.filter (◌!= DecodeM.usualSeg (RmField-base (rm f))) f.operands.seg
+
+-- The map number of an opcode written as in the maps (`0x0F38F9`, `0x04F6`).
+unfoldable pub mapOf : (opcode : Nat) → Nat
+mapOf opcode =
+    Option.getD (List.lookup (opcode / 256) [ (0x0F, 1), (0x0F38, 2), (0x0F3A, 3) ]) (opcode / 256)
+
+unfoldable pub upper : (n : Nat) → Nat
+upper n = 8 * bit3 n + 16 * bit4 n
+
+-- The prefixes and opcode. Upper bits of register numbers choose REX or REX2; in map 4 and under
+-- VEX and EVEX, `pp` stands for 66, F3 or F2.
+unfoldable pub head : (d : Dialect) (f : Form) → Head
+head d f =
+    let o = f.operands in
+    let map = mapOf (opcodeKey f) in
+    let legacy = f.variant.encoding == Encoding.legacy in
+    let p = prefixIn f.variant.conditions in
+    let otherSize =
+      Option.any (λ s. (s == Size16To32.b16) != (Mode.codeSize d.mode == Size16Up.b16)) o.size in
+    let pp = if legacy then np else if otherSize then p66 else p in
+    let w = o.w || List.any f.variant.conditions setsW in
+    let top =
+      max (RegField-number (reg f))
+        (max (RmField-baseNumber (rm f)) (RmField-indexNumber (rm f))) in
+    let rex2 = legacy && (16 ≤ᵇ top || List.contains f.variant.conditions When.rex2) in
+    record {
+      lock = o.lock;
+      prefix66 = (legacy || map == 4) && (otherSize || p == p66);
+      prefix67 = Option.any (◌!= Mode.codeSize d.mode) o.addressSize;
+      prefix3E = o.noTrack || segOverride f == some ds;
+      rep =
+          if legacy then Option.getD o.rep (MandatoryPrefix-rep p)
+          else if map == 4 then MandatoryPrefix-rep pp
+          else Rep.none;
+      seg = if o.noTrack && (d.allSegments || ! Dialect-is64Bit d) then some ds else segOverride f;
+      encoding = f.variant.encoding;
+      rex =
+          map == 4
+          || rex2
+          || (legacy
+              && (w
+                  || 8 ≤ᵇ top
+                  || RegField-needsRex (reg f)
+                  || RegField-needsRex (RmField-register (rm f))));
+      rex2 = rex2;
+      w = w;
+      r = upper (RegField-number (reg f));
+      x = 8 * bit3 (RmField-indexNumber (rm f));
+      b = upper (RmField-baseNumber (rm f));
+      x4 = 16 * bit4 (RmField-indexNumber (rm f));
+      vvvv = RegField-number (vvvv f) % 16;
+      v4 = 16 * bit4 (RegField-number (vvvv f));
+      pp = pp;
+      ll = lengthBits f;
+      aaa = Option.getD o.mask (0 # 3);
+      z = o.zeroing;
+      evexB = o.broadcast || Option.isSome o.rounding;
+      nd = o.nd;
+      map = map;
+      opcode = byte (opcodeKey f);
+      modrm = none;
+    }
+
+-- A recorded ModRM byte fixes the width of the displacement and whether SIB follows.
+unfoldable pub writing : (least : Nat) (d : Dialect) (f : Form) (sib : Bool) → Writing
+writing least d f sib = record {
+  dispUnit = DecodeM.dispScale (head d f) f.variant.tuple;
+  least = Option.getD (Option.map (λ x. Bits.field x 6 2) f.operands.recorded) least;
+  sib = sib || Bits.field (Option.getD f.operands.recorded (0 # 11)) 0 3 == 4;
+}
+
+unfoldable pub operandBytes : (least : Nat) (d : Dialect) (f : Form) → Option (List Byte)
+operandBytes least d f = elim (rm f) [
+  | RmField.inOpcode _ ↦ some []
+  | RmField.reg r ↦ some (
+      modrmBytes (RegField-number (reg f))
+        (record { modBits = 3; rm = RegField-number r % 8; rest = [] }))
+  | RmField.mem origin disp sib ↦ Option.map (modrmBytes (RegField-number (reg f))) (
+      addressBytes (Dialect-is64Bit d) (Option.getD f.operands.addressSize (Mode.codeSize d.mode))
+        (writing least d f sib) disp origin)
+  | RmField.vsib base index scale disp ↦
+      Option.map (modrmBytes (RegField-number (reg f)))
+        (withSib (writing least d f true) scale index disp base)
+]
+
+unfoldable pub wAllows : (d : Dialect) (w : Bool) → WBit → Bool
+wAllows d w wig = true
+wAllows d w w0 = ! w
+wAllows d w w1 = w
+wAllows d w size32 = ! (Dialect-is64Bit d && w)
+wAllows d w size64 = Dialect-is64Bit d && w
+
+-- With rounding control, EVEX.L'L holds the rounding mode and the length reads as 512 bits.
+unfoldable pub shownLength : (f : Form) → Length
+shownLength f = if Option.isSome f.operands.rounding then v512 else length f
+
+unfoldable pub meets : (d : Dialect) (f : Form) → When → Bool
+meets d f (mandatory p) = Head.mandatory (head d f) == p
+meets d f noRep = (head d f).rep == Rep.none
+meets d f (When.w bit) = wAllows d (head d f).w bit
+meets d f rexB = (head d f).b != 0
+meets d f locked = f.operands.lock
+meets d f When.rex2 = (head d f).rex2
+meets d f noRex2 = ! (head d f).rex2
+meets d f apx = Dialect-apx d
+meets d f (digit n) = RegField-number (reg f) % 8 == n
+meets d f (modrm n) =
+    ! RmField-isMemory (rm f)
+    && 0xC0 + 8 * (RegField-number (reg f) % 8) + RegField-number (RmField-register (rm f)) % 8 == n
+meets d f register = ! RmField-isMemory (rm f)
+meets d f memory = RmField-isMemory (rm f)
+meets d f only64 = Dialect-is64Bit d
+meets d f not64 = ! Dialect-is64Bit d
+meets d f (lengthIn lengths) = List.contains lengths (shownLength f)
+meets d f (has feature) = CpuModel-has d.cpu feature
+meets d f (hasUnless512 feature) = shownLength f == v512 || CpuModel-has d.cpu feature
+meets d f avx10v2 = 2 ≤ᵇ CpuModel-avx10Version d.cpu
+meets d f avx10Aux =
+    2 ≤ᵇ CpuModel-avx10Version d.cpu
+    || (CpuModel-has d.cpu avx10 && CpuModel-has d.cpu Feature.avx10Aux)
+meets d f amd = CpuModel-hasQuirk d.cpu Quirk.amdEncodings
+meets d f intel = ! CpuModel-hasQuirk d.cpu Quirk.amdEncodings
+
+unfoldable pub isMmx : (h : Head) → Bool
+isMmx h = h.encoding == Encoding.legacy && Head.mandatory h == np
+
+unfoldable pub grants : (d : Dialect) (f : Form) → Need → Bool
+grants d f (holds c) = meets d f c
+grants d f (fails c) = ! meets d f c
+grants d f (either c e) = meets d f c || meets d f e
+grants d f (encoding e) = f.variant.encoding == e
+grants d f (notEncoding e) = f.variant.encoding != e
+grants d f mmx = isMmx (head d f)
+grants d f notMmx = ! isMmx (head d f)
+grants d f noRounding = Option.isNone f.operands.rounding
+grants d f tracked = ! (head d f).prefix3E
+grants d f impossible = false
+
+-- NOTRACK shares prefix 3E with DS, so it must leave the segment as it is.
+unfoldable pub segmentFits : (h : Head) (f : Form) → Bool
+segmentFits h f =
+    ! f.operands.noTrack
+    || Option.all (λ s. Option.all (◌== s) h.seg && Option.all (◌== ds) (segOverride f))
+        f.operands.seg
+
+-- Only a memory operand of a kind that has lanes can be broadcast.
+unfoldable pub broadcastFits : (f : Form) → Bool
+broadcastFits f =
+    ! f.operands.broadcast
+    || (RmField-isMemory (rm f) && Option.isSome (DecodeM.broadcastBytes f.variant.tuple))
+
+-- Rounding control needs a register operand and, if there is a length, 512 bits.
+unfoldable pub roundingFits : (f : Form) → Bool
+roundingFits f =
+    Option.isNone f.operands.rounding
+    || (RmField-isRegister (rm f) && Option.all (◌== v512) f.operands.length)
+
+-- The dialect can encode these fields, and every condition and need of the form holds.
+unfoldable pub valid : (d : Dialect) (f : Form) → Bool
+valid d f =
+    let h = head d f in
+    headValid d h
+    && List.all f.variant.conditions (meets d f)
+    && List.all f.operands.needs (grants d f)
+    && List.all [ reg f, RmField-register (rm f), vvvv f ] (RegField-fits d h)
+    && Option.all (RegField-fits d h) (RmField-vectorIndex (rm f))
+    && segmentFits h f
+    && broadcastFits f
+    && roundingFits f
+
+-- `least` is the narrowest displacement allowed: none if possible (0), at least one byte (1) or
+-- full width (2).
+unfoldable pub bytes : (least : Nat) (d : Dialect) (f : Form) → Option (List Byte)
+bytes least d f = Option.bind (operandBytes least d f) λ operands.
+    let all = headBytes (head d f) ++ operands ++ f.operands.imm in
+    let recorded = Bits.zext 3 (head d f).opcode +++ List.headD operands (0 # 8) in
+    if valid d f && Option.all (◌== recorded) f.operands.recorded && List.length all ≤ᵇ maxLength
+    then some all
+    else none
+
+-- The ways to state an opcode, as in the decoder's maps. Operands come in the order of reading.
+
+unfoldable pub op : (code : Nat) (conditions : List When) (parts : List Operands) → List Form
+op code conditions parts = [
+  record {
+    opcode = code;
+    variant = record {
+      encoding = Encoding.legacy;
+      conditions = conditions;
+      tuple = TupleType-unscaled;
+    };
+    operands = join parts;
+  },
+]
+
+unfoldable pub map4 : (code : Nat) (conditions : List When) (parts : List Operands) → List Form
+map4 code conditions parts = [
+  record {
+    opcode = code;
+    variant = record {
+      encoding = Encoding.evex;
+      conditions = lengthIn [ v128 ] ∷ conditions;
+      tuple = TupleType-unscaled;
+    };
+    operands = join parts;
+  },
+]
+
+-- A legacy opcode and its twin in map 4, with the same conditions.
+unfoldable pub withApx :
+    (code moved : Nat) (conditions : List When) (parts : List Operands) → List Form
+withApx code moved conditions parts = op code conditions parts ++ map4 moved conditions parts
+
+unfoldable pub promoted : (code : Nat) (conditions : List When) → List Operands → List Form
+promoted code conditions = map4 code (noRep ∷ has apxNciNddNf ∷ conditions)
+
+unfoldable pub vectorIf :
+    (conditions : List When) (p : MandatoryPrefix) (code : Nat) (encodings : List Encodings)
+    (parts : List Operands)
+    → List Form
+vectorIf conditions p code encodings parts =
+    List.map
+      (λ (v : Variant). record {
+        opcode = code;
+        variant = record v { conditions = conditions ++ v.conditions };
+        operands = join parts;
+      })
+      (List.flatMap (λ e. e p) encodings)
+
+unfoldable pub vector : MandatoryPrefix → Nat → List Encodings → List Operands → List Form
+vector = vectorIf []
+
+unfoldable pub onlyIf : (b : Bool) (forms : List Form) → List Form
+onlyIf b forms = if b then forms else []

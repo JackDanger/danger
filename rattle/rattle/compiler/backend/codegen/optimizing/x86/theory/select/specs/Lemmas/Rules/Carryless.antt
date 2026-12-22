@@ -1,0 +1,335 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Size, Vreg
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+from Rattle.mid.specs.Meaning use Regs as Words, operand
+from Rattle.mid.types use BinOp, Inst as MidInst, Operand, Reg-Type as Reg
+from Rattle.selected.specs.Lemmas.Kit use
+    Keeps, Keeps-then, Runs-append, Runs-map, StaysVector, Tidy, runs-op
+from Rattle.selected.specs.Lemmas.Registers use OnlyX, only_x_Keeps
+from Rattle.selected.specs.Lemmas.Values use Bin-Gives, bin_of
+from Rattle.selected.specs.Selected use Becomes, Live, Moment, Runs
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+from Rattle.x64.specs.Packed use align_val, clmul_val
+from Rattle.x64.types use Op-Type as Op, Xm, vector-Whole as Whole
+from Rattle.x64_refinement.specs.Lemmas.Scalars.BitPlaces use
+    bit_from_places, from_places-lt, is_from_places, low_bit, same_count
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Places use cut_product
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Masks use one_bit_more, times_nothing
+from Rattle.x64_select_theory.specs.At use Choice
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg
+from Rattle.x64_select_theory.specs.Lemmas.Operands use lands_here
+from Rattle.x64_select_theory.specs.Lemmas.Rules.FloatKit use exec_from_xmm
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Lanes use exec_Whole
+from Rattle.x64_theory.specs.Lemmas.Packed use align_law, whole-lt
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bits use bit_at, carryless_product
+from RattleLemmas.Processor use set_flags, set_gpr, set_vec
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits
+from RattleX86Words.Proofs.Bits use bit-eq-test_bit, bit-zero
+from RattleX86Words.Proofs.Words use toNat-lane, toNat-shl, toNat-xor, toNat-zero, toNat-zext_wider
+from X86.Arith.Crypto.Polynomial use mul as clmul_bits
+from X86.Arith.Crypto.Words use xorAll
+from X86.Base.Bits use Bits, bit, lane, ofNat, onePositions, toNat, zext
+from X86.Decode.SimdField use halfAt
+from X86.Init use ◌<<<◌, ◌^^^◌
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Std.List use filter, foldl, range'
+from X86.Syntax.VecShape use Half-index
+from native.Bits use
+    bit_xor-zero, bit_xor_assoc, digit_laws, eq_of_test_bit-eq, test_bit, test_bit-div-two-pow,
+    test_bit_def, zero-bit_xor
+from native.Bool use eqb
+from native.Nat use div-div-eq-div-mul, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub clmul_op : Vreg → Vreg → Op
+clmul_op x y = Op.Vector (Whole.Clmul 0) x x (Xm.Xmm y)
+
+abbrev pub upper_op : Vreg → Op
+upper_op x = Op.Vector (Whole.Align 8) x x (Xm.Xmm x)
+
+abbrev pub upper_code : Bool → Vreg → List LowInst
+upper_code false x = []
+upper_code true x = [ Inst.Op (upper_op x) ]
+
+abbrev pub clmul_code : Bool → Vreg → Vreg → List LowInst
+clmul_code high x y = Inst.Op (clmul_op x y) ∷ upper_code high x
+
+low_half : (i : ℕ) → Half-index (halfAt (ofNat 8 0) i) ≡ 0
+unfolding halfAt Half-index
+low_half i = rw (bit-zero 8 i) refl
+
+half_value : (x i : ℕ)
+    → toNat (lane (ofNat 128 x) 64 (Half-index (halfAt (ofNat 8 0) i))) ≡ x % 2 ^ 64
+half_value x i =
+    ap (λ k. toNat (lane (ofNat 128 x) 64 k)) (low_half i)
+      ∙ toNat-lane (ofNat 128 x) 64 0
+      ∙ rw (toNat_ofNat 128 x) (eq_of_test_bit-eq _ _ λ j. simp digit_laws grind_qf)
+
+from_low : (a r start count : ℕ)
+    → a < 2 ^ 128
+    → carryless_product 128 a (r % 2 ^ suc count) * 2 ^ start % 2 ^ 128
+      ≡ bit_xor (cond (test_bit r 0) (a * 2 ^ start % 2 ^ 128) 0)
+          (carryless_product 128 a (r / 2 % 2 ^ count) * 2 ^ suc start % 2 ^ 128)
+from_low a r start count small =
+    let y = r % 2 ^ suc count in
+    let rest = carryless_product 128 a (r / 2 % 2 ^ count) in
+    let half : y / 2 ≡ r / 2 % 2 ^ count = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf in
+    let low : test_bit y 0 ≡ test_bit r 0 = simp digit_laws grind_qf in
+    let lowest : bit_at y 0 ≡ test_bit r 0 = sym (test_bit_def y 0) ∙ low in
+    let step : carryless_product 128 a y ≡ bit_xor (rest * 2 % 2 ^ 128) (cond (test_bit r 0) a 0) =
+      sym (one_bit_more 128 a y small)
+        ∙ ap₂ (λ h l. bit_xor (carryless_product 128 a h * 2 % 2 ^ 128) (cond l a 0)) half lowest in
+    ap (λ it. it * 2 ^ start % 2 ^ 128) step
+      ∙ eq_of_test_bit-eq _ _ λ place.
+          let shift : test_bit rest (place - start - 1) ≡ test_bit rest (place - suc start) =
+            ap (test_bit rest) (omega only) in
+          simp digit_laws (grind_qf shift)
+
+mod _ (A B : Bits 64) where
+  shifted_xor : (count start : ℕ) (word : Bits 128)
+      → toNat
+          (foldl (λ x y. x ^^^ y) word
+            (map (λ i. zext 128 A <<< i) (filter (bit B) (range' start count))))
+        ≡ bit_xor (toNat word)
+            (carryless_product 128 (toNat A) (toNat B / 2 ^ start % 2 ^ count) * 2 ^ start % 2 ^ 128)
+  shifted_xor zero start word =
+      let none :
+          carryless_product 128 (toNat A) (toNat B / 2 ^ start % 2 ^ 0) * 2 ^ start % 2 ^ 128 ≡ 0 =
+        ap (λ it. carryless_product 128 (toNat A) it * 2 ^ start % 2 ^ 128) {y = 0} (omega only)
+          ∙ ap (λ it. it * 2 ^ start % 2 ^ 128) (sym (times_nothing 128 (toNat A)))
+          ∙ omega only in
+      sym (ap (bit_xor (toNat word)) none ∙ bit_xor-zero (toNat word))
+  shifted_xor (suc count) start word =
+      let a = toNat A in
+      let r = toNat B / 2 ^ start in
+      let s = a * 2 ^ start % 2 ^ 128 in
+      let rest =
+        carryless_product 128 a (toNat B / 2 ^ suc start % 2 ^ count) * 2 ^ suc start % 2 ^ 128 in
+      let next : r / 2 ≡ toNat B / 2 ^ suc start = rw (div-div-eq-div-mul, pow-suc 2 start) refl in
+      let lowest : test_bit r 0 ≡ bit B start =
+        test_bit-div-two-pow start (toNat B) 0
+          ∙ ap (test_bit (toNat B)) {y = start} (omega only)
+          ∙ sym (bit-eq-test_bit B start) in
+      let moved :
+          carryless_product 128 a (r % 2 ^ suc count) * 2 ^ start % 2 ^ 128
+          ≡ bit_xor (cond (bit B start) s 0) rest =
+        from_low a r start count (omega only (toNat_lt A))
+          ∙ ap₂
+              (λ t h. bit_xor (cond t s 0)
+                (carryless_product 128 a (h % 2 ^ count) * 2 ^ suc start % 2 ^ 128))
+              lowest next in
+      by_test (bit B start)
+        (λ is_set.
+          let shifted : toNat (zext 128 A <<< start) ≡ s =
+            toNat-shl (zext 128 A) start
+              ∙ ap (λ it. it * 2 ^ start % 2 ^ 128) (toNat-zext_wider 128 A (omega only)) in
+          rw is_set (
+            shifted_xor count (suc start) (word ^^^ (zext 128 A <<< start))
+              ∙ ap (λ it. bit_xor it rest)
+                  (toNat-xor word (zext 128 A <<< start) ∙ ap (bit_xor (toNat word)) shifted)
+              ∙ bit_xor_assoc (toNat word) s rest
+              ∙ ap (bit_xor (toNat word)) (sym (rw is_set at moved))))
+        λ is_clear.
+          rw is_clear (
+            shifted_xor count (suc start) word
+              ∙ ap (bit_xor (toNat word)) (sym ((rw is_clear at moved) ∙ zero-bit_xor rest)))
+
+pub clmul_law : (a b : ℕ) → clmul_val 0 a b ≡ carryless_product 128 (a % 2 ^ 64) (b % 2 ^ 64)
+unfolding clmul_val clmul_bits xorAll onePositions
+clmul_law a b =
+    let A = lane (ofNat 128 a) 64 (Half-index (halfAt (ofNat 8 0) 0)) in
+    let B = lane (ofNat 128 b) 64 (Half-index (halfAt (ofNat 8 0) 4)) in
+    let product = carryless_product 128 (toNat A) (toNat B / 2 ^ 0 % 2 ^ 64) in
+    let below : product < 2 ^ 128 = from_places-lt 128 _ in
+    let whole : product * 2 ^ 0 % 2 ^ 128 ≡ product = omega only below in
+    let factor : toNat B / 2 ^ 0 % 2 ^ 64 ≡ b % 2 ^ 64 =
+      ap (λ it. it / 2 ^ 0 % 2 ^ 64) (half_value b 4) ∙ omega only in
+    shifted_xor A B 64 0 (ofNat 128 0)
+      ∙ ap (bit_xor (toNat (ofNat 128 0))) whole
+      ∙ ap (λ it. bit_xor it product) (toNat-zero 128)
+      ∙ zero-bit_xor product
+      ∙ ap₂ (carryless_product 128) (half_value a 0) factor
+
+pub cut_low : (n a b : ℕ) → n ≤ 128 → carryless_product 128 a b % 2 ^ n ≡ carryless_product n a b
+cut_low n a b short = sym (cut_product n 128 a b short)
+
+pub low_places : (n a b : ℕ)
+    → carryless_product n (a % 2 ^ n) (b % 2 ^ n) ≡ carryless_product n a b
+low_places n a b =
+    is_from_places n (carryless_product n (a % 2 ^ n) (b % 2 ^ n)) _ (from_places-lt n _)
+      λ place inside.
+        bit_from_places n _ place inside
+          ∙ ap (λ it. eqb (it % 2) 1)
+              (same_count (place + 1)
+                (λ i. bit_at (a % 2 ^ n) i && bit_at (b % 2 ^ n) (place - i))
+                (λ i. bit_at a i && bit_at b (place - i))
+                λ i lower.
+                  ap₂ ◌&&◌ (low_bit n a i (omega only (inside, lower)))
+                    (low_bit n b (place - i) (omega only (inside, lower))))
+
+pub upper_law : (v : ℕ) → v < 2 ^ 128 → align_val 8 v v % 2 ^ 64 ≡ v / 2 ^ 64
+upper_law v small = omega only (align_law 8 v v small small)
+
+bits_le : (s : Size) → bits (size s) ≤ 128
+bits_le Size.S32 = omega only
+bits_le Size.S64 = omega only
+
+only_x_set : (t : Regs) (m : Mem) (n v : ℕ) → OnlyX n t (from_core t (set_vec (core t m) n v))
+only_x_set t m n v = record {
+  general = λ q. refl;
+  vector = λ q h. update_other t.vec n v q h;
+  arguments = λ k. refl;
+  outgoing = λ k. refl;
+}
+
+mod _ (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+  abbrev pub Loaded :
+      Live → Reg → Vreg → Vreg → Operand → Operand → Words → Mem → Regs → Regs → Mem → Type 0
+  Loaded after d first second x y ρ m t t₁ m₁ =
+      (m₁ ≡ m)
+      × Keeps κ after d.id t t₁
+      × (t₁.vec first.n % 2 ^ 64 ≡ operand ρ x)
+      × (t₁.vec second.n % 2 ^ 64 ≡ operand ρ y)
+
+  pub clmul_low_lem :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (s : Size) (d : Reg) (x y : Operand)
+      (first second : Vreg) (pre : List LowInst)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → ¬ (StaysVector κ after d.id first.n)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first'.
+          Runs pre t m λ t₁ m₁. Loaded after d first second x y ρ m t t₁ m₁)
+      → Becomes π G L κ past live
+          (MidInst.Bin BinOp.ClmulLow s d x y)
+          ((pre ++ clmul_code false first second) ++ [ Inst.Op (Op.FromXmm s (vreg d) first) ])
+          after
+  clmul_low_lem past live after tidy s d x y first second pre l c free more loads =
+      lands_here π G L κ past live after tidy (MidInst.Bin BinOp.ClmulLow s d x y)
+        (bin_of BinOp.ClmulLow s x y) d (pre ++ clmul_code false first second)
+        (Op.FromXmm s (vreg d) first) l c (Bin-Gives BinOp.ClmulLow s d x y) more
+        λ area ρ m t first' p st q.
+          Runs-append pre (clmul_code false first second) t m _ (
+            Runs-map pre t m _ _
+              (λ t₁ m₁ h.
+                let a = t₁.vec first.n in
+                let b = t₁.vec second.n in
+                let v = clmul_val 0 a b in
+                let c₂ = set_vec (core t₁ m₁) first.n v in
+                let t₂ = from_core t₁ c₂ in
+                let n = bits (size s) in
+                let value : t₂.vec first.n % 2 ^ n ≡ bin_of BinOp.ClmulLow s x y area ρ m =
+                  ap (λ k. k % 2 ^ n)
+                      (update_same t₁.vec first.n v
+                        ∙ clmul_law a b
+                        ∙ ap₂ (carryless_product 128) h.2 h.3)
+                    ∙ cut_low n (operand ρ x) (operand ρ y) (bits_le s)
+                    ∙ sym (low_places n (operand ρ x) (operand ρ y)) in
+                runs-op (clmul_op first second) [] t₁ m₁ _ c₂
+                  (exec_Whole (Whole.Clmul 0) first first second (core t₁ m₁))
+                  (h.0,
+                    (Keeps-then κ after d.id h.1
+                        (only_x_Keeps κ after d.id first.n free (only_x_set t₁ m₁ first.n v)),
+                      (core t₂ m₁).flags,
+                      exec_from_xmm s (vreg d) first (core t₂ m₁)
+                        ∙ ap
+                            (λ k.
+                              some
+                                (set_gpr (set_flags (core t₂ m₁) (core t₂ m₁).flags) (vreg d).n
+                                  k))
+                            value)))
+              (loads area ρ m t first' p st))
+
+  pub clmul_high_lem :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (d : Reg) (x y : Operand)
+      (first second : Vreg) (pre : List LowInst)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → ¬ (StaysVector κ after d.id first.n)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first'.
+          Runs pre t m λ t₁ m₁. Loaded after d first second x y ρ m t t₁ m₁)
+      → Becomes π G L κ past live
+          (MidInst.Bin BinOp.ClmulHigh Size.S64 d x y)
+          ((pre ++ clmul_code true first second)
+            ++ [ Inst.Op (Op.FromXmm Size.S64 (vreg d) first) ])
+          after
+  clmul_high_lem past live after tidy d x y first second pre l c free more loads =
+      lands_here π G L κ past live after tidy (MidInst.Bin BinOp.ClmulHigh Size.S64 d x y)
+        (bin_of BinOp.ClmulHigh Size.S64 x y) d (pre ++ clmul_code true first second)
+        (Op.FromXmm Size.S64 (vreg d) first) l c (Bin-Gives BinOp.ClmulHigh Size.S64 d x y) more
+        λ area ρ m t first' p st q.
+          Runs-append pre (clmul_code true first second) t m _ (
+            Runs-map pre t m _ _
+              (λ t₁ m₁ h.
+                let a = t₁.vec first.n in
+                let b = t₁.vec second.n in
+                let v = clmul_val 0 a b in
+                let c₂ = set_vec (core t₁ m₁) first.n v in
+                let t₂ = from_core t₁ c₂ in
+                let w = align_val 8 (t₂.vec first.n) (t₂.vec first.n) in
+                let c₃ = set_vec (core t₂ m₁) first.n w in
+                let t₃ = from_core t₂ c₃ in
+                let product :
+                    v ≡ carryless_product 128 (operand ρ x % 2 ^ 64) (operand ρ y % 2 ^ 64) =
+                  clmul_law a b
+                    ∙ ap₂ (carryless_product 128) (omega only h.2) (omega only h.3) in
+                let lower : t₂.vec first.n ≡ v = update_same t₁.vec first.n v in
+                let value : t₃.vec first.n % 2 ^ 64 ≡ bin_of BinOp.ClmulHigh Size.S64 x y area ρ m =
+                  ap (λ k. k % 2 ^ 64) (update_same t₂.vec first.n w)
+                    ∙ ap (λ k. align_val 8 k k % 2 ^ 64) lower
+                    ∙ upper_law v (whole-lt (Whole.Clmul 0) a b)
+                    ∙ ap (λ k. k / 2 ^ 64) product in
+                runs-op (clmul_op first second) [ Inst.Op (upper_op first) ] t₁ m₁ _ c₂
+                  (exec_Whole (Whole.Clmul 0) first first second (core t₁ m₁))
+                  (runs-op (upper_op first) [] t₂ m₁ _ c₃
+                    (exec_Whole (Whole.Align 8) first first first (core t₂ m₁))
+                    (h.0,
+                      (Keeps-then κ after d.id h.1
+                          (Keeps-then κ after d.id
+                            (only_x_Keeps κ after d.id first.n free (only_x_set t₁ m₁ first.n v))
+                            (only_x_Keeps κ after d.id first.n free (only_x_set t₂ m₁ first.n w))),
+                        (core t₃ m₁).flags,
+                        exec_from_xmm Size.S64 (vreg d) first (core t₃ m₁)
+                          ∙ ap
+                              (λ k.
+                                some
+                                  (set_gpr (set_flags (core t₃ m₁) (core t₃ m₁).flags)
+                                    (vreg d).n k))
+                              value))))
+              (loads area ρ m t first' p st))
+
+  pub clmul_lem :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (high : Bool) (s : Size) (d : Reg)
+      (x y : Operand) (first second : Vreg) (pre : List LowInst)
+      → (high ≡ true → s ≡ Size.S64)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → ¬ (StaysVector κ after d.id first.n)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first'.
+          Runs pre t m λ t₁ m₁. Loaded after d first second x y ρ m t t₁ m₁)
+      → Becomes π G L κ past live
+          (MidInst.Bin (cond high BinOp.ClmulHigh BinOp.ClmulLow) s d x y)
+          ((pre ++ clmul_code high first second) ++ [ Inst.Op (Op.FromXmm s (vreg d) first) ])
+          after
+  clmul_lem past live after tidy false s d x y first second pre wide l c free more loads =
+      clmul_low_lem past live after tidy s d x y first second pre l c free more loads
+  clmul_lem past live after tidy true s d x y first second pre wide l c free more loads =
+      rw (wide refl) (clmul_high_lem past live after tidy d x y first second pre l c free more loads)

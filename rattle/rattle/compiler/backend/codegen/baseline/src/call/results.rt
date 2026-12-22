@@ -1,0 +1,198 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a call gives back, at both ends.
+
+ghost { from Rattle.assembler.specs.Assembler use ForEach };
+ghost { from Rattle.assembler.specs.Labels use IsMade };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { from Rattle.x64_backend.specs.Bounds use height };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Emits };
+ghost { from Rattle.x64_backend.specs.Meaning use passing_from };
+ghost { from Rattle.x64_backend.specs.Results use StoreAt, StoreIfMore };
+ghost { use Rattle.x64_refinement.specs.Convention };
+ghost { use Rattle.x64_refinement.specs.Internal.Call as spec };
+ghost { use Rattle.x64_refinement.specs.Internal.Frame };
+ghost { from RattleLemmas.Results use OnOk };
+
+use crate::call::slots::result_register;
+use crate::codegen::Codegen;
+use crate::frame::{RESULT, Repr, at, plus};
+use crate::generic::SIZE;
+use crate::refusal::Refusal;
+use crate::signature::Passing;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::Xmm::Xmm0;
+use assembler::{Address, Condition, Label, Precision};
+use mir::{Local, Operand, TermIndex};
+
+impl<'a> Codegen<'a> {
+    pub(super) fn take_result(&mut self, local: Local, passing: Passing) -> Result<(), Refusal>
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.TakeResult plan local (passing_from passing)))
+        }
+    {
+        match passing {
+            Passing::Nothing => {}
+            Passing::Word => self.receive_word(local, 0)?,
+            Passing::TwoWords => {
+                self.receive_word(local, 0)?;
+                self.emit(Mov(Rax, Reg(Rdx)));
+                self.receive_word(local, 8)?;
+            }
+            Passing::ManyWords(count) => self.receive_words(local, count.min(7) as u32)?,
+            Passing::Float => {
+                self.emit(FromXmm(Precision::Double, Rax, Xmm0));
+                self.receive_word(local, 0)?;
+            }
+
+            // The callee wrote only a scalar's own bytes, so it isn't extended yet.
+            Passing::Address => {
+                let home = self.local_home(local)?;
+                if let Repr::Scalar(_) = home.repr {
+                    self.read(local, home.address)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_by_size(&mut self, local: Local) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. spec.TakeBySize plan local)) }
+    {
+        match self.local_home(local)?.repr {
+            Repr::Scalar(_) => self.receive_word(local, 0)?,
+            Repr::Open(term) => self.take_if_small(term, local)?,
+            other => self.take_result(local, Passing::of_result(other))?,
+        }
+        Ok(())
+    }
+
+    /// Even an empty buffer has room for a word.
+    fn take_if_small(&mut self, term: TermIndex, local: Local) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan. spec.TakeBySizeAs plan (Frame.open_repr term) local))
+        }
+    {
+        let done = self.asm.new_label();
+        let to_done = done.label();
+
+        self.load_table(R10, term)?;
+        self.emit(Mov(R10, Mem(at(R10, SIZE))));
+        self.jump_if(R10, Condition::Above, Imm(56), to_done);
+        let bytes = self.local_bytes(R11, local)?;
+        self.store(bytes, Rax);
+        self.store_while_more(bytes, to_done);
+        self.asm.bind(done);
+        Ok(())
+    }
+
+    /// `r10` has the size, and the first word is stored.
+    fn store_while_more(&mut self, bytes: Address, done: Label)
+        requires { (height bytes ≡ 0) × IsMade self.old.asm done }
+        ensures { Adds self.old self.new (ForEach 6 (StoreIfMore bytes done)) }
+    {
+        for index in 0..6 {
+            let next = index + 1;
+            self.jump_if(R10, Condition::BelowOrEqual, Imm(8 * next as i32), done);
+            self.store(plus(bytes, 8 * next), result_register(next));
+        }
+    }
+
+    fn receive_words(&mut self, local: Local, count: u32) -> Result<(), Refusal>
+        requires { count ≤ 7 }
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.ReceiveWords plan local count))
+        }
+    {
+        let bytes = self.local_bytes(R11, local)?;
+        self.store_words(bytes, count);
+        Ok(())
+    }
+
+    fn store_words(&mut self, bytes: Address, count: u32)
+        requires { (height bytes ≡ 0) × (count ≤ 7) }
+        ensures { Adds self.old self.new (ForEach count (StoreAt bytes)) }
+    {
+        for index in 0..count {
+            self.store(plus(bytes, 8 * index), result_register(index));
+        }
+    }
+
+    /// Stores `rax` as eight of a local's bytes.
+    pub fn receive_word(&mut self, local: Local, offset: u32) -> Result<(), Refusal>
+        requires { offset ≤ 8 }
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.ReceiveWord plan local offset))
+        }
+    {
+        self.extend_if_scalar(self.local_home(local)?.repr);
+
+        let bytes = self.local_bytes(R11, local)?;
+        self.store(plus(bytes, offset), Rax);
+        Ok(())
+    }
+
+    pub fn return_value(&mut self, value: Operand) -> Result<(), Refusal>
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.ReturnValue plan (operand_of value)))
+        }
+    {
+        self.put_result(self.result, value)?;
+        self.leave();
+        Ok(())
+    }
+
+    pub fn leave(&mut self)
+        ensures { Adds self.old self.new spec.Leave }
+    {
+        self.emit(Lea(Rsp, at(Rbp, 8)));
+        self.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+        self.emit(Ret);
+    }
+
+    fn put_result(&mut self, passing: Passing, value: Operand) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.PutResult plan (passing_from passing) (operand_of value)))
+        }
+    {
+        match passing {
+            Passing::Nothing => {}
+            Passing::Word => self.word_of(Rax, value, 0)?,
+            Passing::TwoWords => {
+                self.word_of(Rax, value, 0)?;
+                self.word_of(Rdx, value, 8)?;
+            }
+            Passing::ManyWords(count) => self.load_words(value, count.min(7) as u32)?,
+            Passing::Float => {
+                self.word_of(Rax, value, 0)?;
+                self.emit(ToXmm(Xmm0, Rax));
+            }
+            Passing::Address => {
+                self.emit(Mov(Rdi, Mem(RESULT)));
+                self.write(at(Rdi, 0), value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_words(&mut self, value: Operand, count: u32) -> Result<(), Refusal>
+        requires { count ≤ 7 }
+        ensures {
+            OnOk result (
+              Emits self.old self.new λ plan. ForEach count λ index.
+                spec.WordOf plan (Convention.result_register index) (operand_of value) (8 * index))
+        }
+    {
+        for index in 0..count {
+            self.word_of(result_register(index), value, 8 * index)?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,384 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A witness's recipe, and its rows.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use holds_of, impl_of
+from RattleLanguage.Options use all, bind, traverse
+from RattleLanguage.Syntax use Generics, Impl, Ty, generic
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, a_const, add_terms, array_of, concrete_type,
+    environment_by, from_args, instance_of, lookup, maybe_uninit_of, part_of, scalar, simd_of,
+    to_args, witness_of
+from RattleLanguage.Value use fits
+from RattleTableRuntime.Contents use
+    depth_limit, is_witness_value, lists_for, lists_of, own_slots, resolved_word
+from RattleTableRuntime.Keys use a_slot, head_for
+from RattleTableRuntime.Language use Name, is_witness
+from RattleTableRuntime.Meaning use Caller, Memory, Postcondition, in_cache
+from RattleTableRuntime.Proofs.Rules use Yields, enter
+from RattleTableRuntime.Proofs.Steps.Decoding use as_numbers, indexed
+from RattleTableRuntime.Proofs.Steps.Frames use IsWordFor
+from RattleTableRuntime.Proofs.Steps.Lists use Agrees, agrees, either_way
+from RattleTableRuntime.Proofs.Steps.Recipes use
+    WitnessAt, address_part, counts_of, element_of_map, head_at, impl_units, to_args-from_args,
+    witness_at
+from RattleTableRuntime.Protocol use HasPosition, IsCache, has_code, in_block
+from RattleTableRuntime.Runtime use Calls
+from RattleTables.Encoding use HasEntries, HasRow, HasUnit, number_entries, past
+from RattleTables.Format use impl_header
+from RattleTables.Metadata use all_fields
+from RattleTables.Proofs.Lists use element_at, inspect, is_in_at
+from RattleTables.Recipe use AreDestinations, Computes, MethodRow, Row, of_impl
+from RattleTables.Steps use
+    CanFollow, HaveValues, Source, Step, destinations, is_term, no_progress, values_after
+from RattleTables.Table use IsIn, Item, Table, impl_item, or_zero, value_table
+from RattleTables.View use Represents, View
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) where
+  -- It is a witness, and has all its arguments.
+  abbrev pub is_complete : Concrete → Bool
+  is_complete (witness_of id arguments) =
+      holds_of (declarations.impls id)
+        λ impl. eqb (length (from_args arguments)) impl.generics.parameter_count
+  is_complete _ = false
+
+  pub lacks_parts : (depth index : ℕ) (value : Concrete)
+      → is_complete value ≡ false
+      → part_of declarations depth value index ≡ none
+  lacks_parts zero _ _ _ = refl
+  lacks_parts (suc _) _ (scalar _) _ = refl
+  lacks_parts (suc _) _ (instance_of _ _) _ = refl
+  lacks_parts (suc _) _ (a_const _) _ = refl
+  lacks_parts (suc _) _ (array_of _ _) _ = refl
+  lacks_parts (suc _) _ (simd_of _ _) _ = refl
+  lacks_parts (suc _) _ (maybe_uninit_of _) _ = refl
+  lacks_parts (suc _) _ (witness_of id _) lacks = elim (inspect (declarations.impls id)) [
+    | inl it ↦ grind_qf only it
+    | inr it ↦ grind_qf only (it.1, lacks)
+  ]
+
+  pub complete_is_witness :
+      (value : Concrete) → is_complete value ≡ true → is_witness_value value ≡ true
+  complete_is_witness (scalar _) wrong = wrong
+  complete_is_witness (instance_of _ _) wrong = wrong
+  complete_is_witness (a_const _) wrong = wrong
+  complete_is_witness (array_of _ _) wrong = wrong
+  complete_is_witness (simd_of _ _) wrong = wrong
+  complete_is_witness (maybe_uninit_of _) wrong = wrong
+  complete_is_witness (witness_of _ _) _ = refl
+
+  -- An item's arguments and terms, with parts followed up to a depth.
+  abbrev pub terms_within : Generics → List Concrete → (depth : ℕ) → Environment
+  terms_within generics arguments depth =
+      add_terms declarations.target (part_of declarations depth) generics.terms (map some arguments)
+
+  pub has_terms : (generics : Generics) (arguments : List Concrete) (depth : ℕ)
+      → length arguments ≡ generics.parameter_count
+      → environment_by declarations.target (part_of declarations depth) generics arguments
+        ≡ some (terms_within generics arguments depth)
+  has_terms _ _ _ as_many = grind_qf only as_many
+
+pub in_map : {A B : Type 0} (f : A → B) (list : List A) (index : ℕ) (a : A)
+    → get_elem? list index ≡ some a
+    → IsIn (f a) (map f list)
+in_map f list index _ found =
+    is_in_at (map f list) index
+      (element_of_map f list index ∙ ap (λ it. bind it λ own. some (f own)) found)
+
+pub in_front_or_back :
+    {A : Type 0} (a : A) (front back : List A) → IsIn a front ⊎ IsIn a back → IsIn a (front ++ back)
+in_front_or_back _ [] _ = elim [ inl wrong ↦ absurd wrong | inr there ↦ there ]
+in_front_or_back a (_ ∷ rest) back = elim [
+  | inl (inl here) ↦ inl here
+  | inl (inr later) ↦ inr (in_front_or_back a rest back (inl later))
+  | inr there ↦ inr (in_front_or_back a rest back (inr there))
+]
+
+mod _ (caller : Caller) where
+  -- After these steps, the sources hold `values` at each depth.
+  pub record IsRow (table : Table) (steps : List Step) (sources : List Source)
+      (values : (depth : ℕ) → Option (List Concrete)) : Type 0 where
+    pub are_terms : all is_term steps ≡ true
+    pub can_follow :
+        CanFollow caller.executable.program.declarations
+          (depth_limit caller.executable)
+          table steps no_progress
+          λ last.
+            HaveValues caller.executable.program.declarations
+              (depth_limit caller.executable)
+              table last sources
+    pub agrees : Agrees caller.is_linked table steps no_progress
+    pub gives : (depth : ℕ)
+        → values_after caller.executable.program.declarations depth table steps sources
+          ≡ values depth
+
+  pub as_row :
+      (owner : List Concrete → Table) (generics : Generics) (arguments : List Concrete)
+      (table : Table)
+      → owner arguments ≡ table
+      → length arguments ≡ generics.parameter_count
+      → (steps : List Step) (sources : List Source) (types : List Ty)
+      → Computes caller.executable.program.declarations owner generics steps sources types
+      → Agrees caller.is_linked table steps no_progress
+      → IsRow table steps sources λ depth.
+        traverse
+          (concrete_type caller.executable.program.declarations.target
+            (terms_within caller.executable.program.declarations generics arguments depth))
+          types
+  as_row owner generics arguments _ same as_many steps sources types right =
+      let at = λ (depth : ℕ).
+        right.1 depth arguments
+          (terms_within caller.executable.program.declarations generics arguments depth)
+          (has_terms caller.executable.program.declarations generics arguments depth as_many) in
+      subst
+        (λ own.
+          Agrees caller.is_linked own steps no_progress
+          → IsRow own steps sources λ depth.
+            traverse
+              (concrete_type caller.executable.program.declarations.target
+                (terms_within caller.executable.program.declarations generics arguments depth))
+              types)
+        same
+        λ fine. record {
+          are_terms = right.0;
+          can_follow = (at (depth_limit caller.executable)).0;
+          agrees = fine;
+          gives = λ depth. (at depth).1;
+        }
+
+  pub slot_position : (item : Item) (recipe count : ℕ) (table : Table)
+      → caller.executable.recipe_address item ≡ some recipe
+      → head_for caller.executable table ≡ some recipe
+      → has_code table ≡ false
+      → HasUnit caller.executable (past recipe 2) count
+      → (index : ℕ) → index < count
+      → HasPosition caller.is_linked table (a_slot index)
+  slot_position item recipe _ _ has_recipe has_head no_code has_count index inside =
+      in_block recipe has_head
+        (subst⁻¹ (λ n. index < n)
+          ((counts_of caller.is_linked item recipe has_recipe).1 ∙ ap or_zero has_count) inside)
+        λ wrong. absurd (cc only (wrong, no_code))
+
+  pub record PartRow (view : View) (address recipe : ℕ) (witness : Concrete) (index : ℕ)
+      : Type 0 where
+    pub row : Row
+    pub has_row : HasRow caller.executable recipe (index + impl_header) row
+    pub values : (depth : ℕ) → Option (List Concrete)
+    pub is_row : IsRow (value_table witness) row.steps [ row.result ] values
+    pub is_part : (depth : ℕ)
+        → values depth
+          ≡ bind
+              (part_of caller.executable.program.declarations (suc depth) witness index)
+              λ it. some [ it ]
+    pub word :
+        IsWordFor caller view address
+          (value_table witness)
+          (a_slot index)
+          (resolved_word witness index)
+
+  mod _ {view : View} {address : ℕ} {witness : Concrete}
+      (it : WitnessAt caller.is_linked view address witness) where
+    pub has_impl : impl_of caller.executable.program.declarations witness ≡ some it.at.impl
+    has_impl = ap (impl_of caller.executable.program.declarations) it.is_witness ∙ it.at.is_declared
+
+    pub count_of_parts : own_slots caller.executable witness ≡ length it.at.impl.parts
+    count_of_parts =
+        ap (own_slots caller.executable) it.is_witness ∙ grind_qf only it.at.is_declared
+
+    pub complete_if :
+        is_complete caller.executable.program.declarations witness
+        ≡ eqb (length (from_args it.arguments)) it.at.impl.generics.parameter_count
+    complete_if =
+        ap (is_complete caller.executable.program.declarations) it.is_witness
+        ∙ ap
+            (λ own.
+              holds_of own λ (impl : Impl).
+                eqb (length (from_args it.arguments)) impl.generics.parameter_count)
+            it.at.is_declared
+
+    mod _ (is_whole : is_complete caller.executable.program.declarations witness ≡ true) where
+      pub has_all_arguments : length (from_args it.arguments) ≡ it.at.impl.generics.parameter_count
+      has_all_arguments = grind_qf only (sym complete_if ∙ is_whole)
+
+      pub witness_row : (steps : List Step) (sources : List Source) (types : List Ty)
+          → IsIn steps (lists_of (of_impl it.at.parts it.at.methods it.at.impl.constants))
+          → Computes caller.executable.program.declarations
+              (λ own. value_table (witness_of it.id (to_args own)))
+              it.at.impl.generics steps sources types
+          → IsRow (value_table witness) steps sources λ depth.
+            traverse
+              (concrete_type caller.executable.program.declarations.target (
+                terms_within caller.executable.program.declarations it.at.impl.generics
+                  (from_args it.arguments)
+                  depth))
+              types
+      witness_row steps sources types is_own right =
+          let lists : lists_for caller.is_linked (value_table witness)
+              ≡ lists_of (of_impl it.at.parts it.at.methods it.at.impl.constants) =
+            ap (λ own. lists_for caller.is_linked (value_table own)) it.is_witness
+            ∙ ap lists_of it.at.contents in
+          as_row (λ own. value_table (witness_of it.id (to_args own))) it.at.impl.generics
+            (from_args it.arguments) (value_table witness)
+            (ap value_table (ap (witness_of it.id) (to_args-from_args it.arguments) ∙ sym it.is_witness))
+            has_all_arguments steps sources types right
+            (agrees caller.is_linked (value_table witness) (length it.at.parts) it.at.word_count
+              (λ index after inside. record {
+                has_position =
+                    slot_position (impl_item it.id) _ _ (value_table witness) it.has_recipe it.has_head refl
+                      (impl_units caller.is_linked it.at).words index inside;
+                has_role = grind_qf only (count_of_parts, it.at.is_recipe.as_many.0, after);
+                if_global = λ wrong. absurd (cc only wrong);
+              })
+              steps (subst⁻¹ (IsIn steps) lists is_own)
+              (subst⁻¹
+                (λ own.
+                  AreDestinations (length it.at.parts) it.at.word_count
+                    (destinations (all_fields own)))
+                lists it.at.is_recipe.writes)
+              (inl right.0))
+
+      part_is_term : (depth index : ℕ)
+          → part_of caller.executable.program.declarations (suc depth) witness index
+            ≡ bind (get_elem? it.at.impl.parts index) (
+                lookup (
+                  terms_within caller.executable.program.declarations it.at.impl.generics
+                    (from_args it.arguments)
+                    depth))
+      part_is_term depth index =
+          ap (λ own. part_of caller.executable.program.declarations (suc depth) own index)
+            it.is_witness
+          ∙ ap
+              (λ own. bind own λ (impl : Impl).
+                bind
+                  (environment_by caller.executable.program.declarations.target
+                    (part_of caller.executable.program.declarations depth) impl.generics
+                    (from_args it.arguments))
+                  λ all. bind (get_elem? impl.parts index) (lookup all))
+              it.at.is_declared
+          ∙ ap (λ own. bind own λ all. bind (get_elem? it.at.impl.parts index) (lookup all))
+              (has_terms caller.executable.program.declarations it.at.impl.generics
+                (from_args it.arguments) depth has_all_arguments)
+
+      pub no_such_part : (index : ℕ)
+          → length it.at.impl.parts ≤ index
+          → (depth : ℕ) → part_of caller.executable.program.declarations depth witness index ≡ none
+      no_such_part _ _ zero = refl
+      no_such_part index outside (suc depth) =
+          part_is_term depth index
+          ∙ ap
+              (λ own. bind own (
+                lookup (
+                  terms_within caller.executable.program.declarations it.at.impl.generics
+                    (from_args it.arguments) depth)))
+              (get_elem?-eq-none it.at.impl.parts outside)
+
+      pub part_row :
+          Represents view address witness
+          → (index : ℕ) → index < length it.at.impl.parts
+          → PartRow view address (address_part it.n) witness index
+      part_row is_table index inside =
+          let term = element_at it.at.impl.parts index inside in
+          let row = element_at it.at.parts index (omega only (inside, it.at.is_recipe.as_many.0)) in
+          let terms =
+            terms_within caller.executable.program.declarations it.at.impl.generics
+              (from_args it.arguments) in
+          record {
+            row = row.0;
+            has_row =
+                subst (λ n. HasRow caller.executable (address_part it.n) n row.0)
+                  (as_numbers (impl_header + index) (index + impl_header) omega)
+                  (it.at.has.part index row.0 row.1);
+            values = λ depth.
+                traverse (concrete_type caller.executable.program.declarations.target (terms depth))
+                  [ generic term.0 ];
+            is_row =
+                witness_row row.0.steps [ row.0.result ] [ generic term.0 ]
+                  (in_front_or_back row.0.steps (map (λ (own : Row). own.steps) it.at.parts)
+                    (map (λ (own : MethodRow). own.steps) it.at.methods)
+                    (inl (in_map (λ (own : Row). own.steps) it.at.parts index row.0 row.1)))
+                  (it.at.is_recipe.part index row.0 term.0 row.1 term.1);
+            is_part = λ depth.
+                ap (λ own. bind own λ (value : Concrete). some [ value ])
+                  (sym (
+                    part_is_term depth index ∙ ap (λ own. bind own (lookup (terms depth))) term.1));
+            word = record {
+              is_table = is_table;
+              has_position =
+                  slot_position (impl_item it.id) _ _ (value_table witness) it.has_recipe it.has_head refl
+                    (impl_units caller.is_linked it.at).words index
+                    (omega only (inside, it.at.is_recipe.as_many.0, it.at.is_recipe.as_many.2));
+              has_role = grind_qf only (count_of_parts, inside, ap is_witness_value it.is_witness);
+            };
+          }
+
+  pub number_at_spec : {room : ℕ} (memory : Memory) (recipe at n : ℕ)
+      → 0 < room
+      → HasEntries caller.executable recipe (number_entries n) at
+      → n < 2 ^ 64
+      → Yields caller room Name.number_at [ at ] memory n
+  number_at_spec memory recipe at n has_room listed fits Then goes_on =
+      let it = indexed caller.executable recipe at (number_entries n) (λ _. Unit) listed in
+      let same : n ≡ ((n / 2 ^ 48 * 0x10000 + n / 2 ^ 32 % 2 ^ 16) * 0x10000 + n / 2 ^ 16 % 2 ^ 16)
+              * 0x10000
+            + n % 2 ^ 16 =
+        omega in
+      enter caller has_room (refl, (_, it.1.1.1.0, (_, it.1.1.0, (_, it.1.0, (_, it.0,
+        (omega only (same, fits), subst (λ own. Then own memory) same goes_on))))))
+
+  mod _ (memory : Memory) (is_cache : IsCache caller.is_linked memory.tables) (address : ℕ)
+      (value : Concrete) (is_table : Represents memory.tables.view address value) where
+    pub is_witness_spec : {room : ℕ}
+        → 0 < room
+        → {Then : Postcondition} → ((n : ℕ) → n ≡ cond (is_witness_value value) 1 0 → Then n memory)
+        → Calls caller room is_witness [ address ] memory Then
+    is_witness_spec has_room goes_on =
+        let it = head_at caller.is_linked is_cache value is_table in
+        enter caller has_room (refl,
+          λ _. (it.n, in_cache it.has_word,
+            (λ small. goes_on 0 (grind_qf only (it.tells.if_small small)),
+            λ large.
+              let kind = it.tells.if_large large in
+              (kind.0, kind.1, (λ other. goes_on 0 (grind_qf only (kind.2, other)),
+                λ same. goes_on 1 (grind_qf only (kind.2, same)))))))
+
+    pub impl_of_spec : {room : ℕ}
+        → 2 ≤ room
+        → (is_complete caller.executable.program.declarations value ≡ false → caller.MayAbort)
+        → {Then : Postcondition}
+        → ((it : WitnessAt caller.is_linked memory.tables.view address value)
+            → is_complete caller.executable.program.declarations value ≡ true
+            → Then (address_part it.n) memory)
+        → Calls caller room Name.impl_of [ address ] memory Then
+    impl_of_spec has_room may_abort goes_on = enter caller (omega only has_room) (refl,
+        λ _ _. is_witness_spec (omega only has_room) λ _ tells.
+          (λ no.
+              may_abort
+                (elim (either_way (is_complete caller.executable.program.declarations value)) [
+                  | inl whole ↦ absurd (
+                      grind_qf only
+                        (complete_is_witness caller.executable.program.declarations value whole,
+                          tells, no))
+                  | inr lacks ↦ lacks
+                ]),
+            λ yes.
+              let it =
+                witness_at caller.is_linked is_cache value is_table (grind_qf only (tells, yes)) in
+              let count = it.at.impl.generics.parameter_count in
+              (it.n, in_cache it.has_word, (count, (impl_units caller.is_linked it.at).arguments,
+                (λ any.
+                  let last = it.key (count - 1) (omega only any) in
+                  (omega only any, (last.0, in_cache last.1,
+                    (λ awaited. may_abort (complete_if it ∙ grind_qf only (last.2, awaited, any)),
+                    λ given.
+                      goes_on it (complete_if it ∙ grind_qf only (last.2, given, it.are_few))))),
+                λ no_arguments.
+                  goes_on it (complete_if it ∙ grind_qf only (no_arguments, it.are_few)))))))

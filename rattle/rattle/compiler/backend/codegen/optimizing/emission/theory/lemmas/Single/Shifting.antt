@@ -1,0 +1,276 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A shifted operation does above the frame what the operation does below it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use factor
+from Rattle.o3_emission.specs.Stances use
+    Both, Either, IsLower, IsShifted, ShiftsAddress, ShiftsSource, ShiftsTarget, Spares,
+    SparesAddress, SparesSource, SparesTarget
+from Rattle.x64.specs.Exec use Dst, Micro, Src, exec_op, meaning
+from Rattle.x64.specs.State use Core, address, rsp
+from Rattle.x64.types use Coding, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_layout_theory.specs.Agrees use ran_op
+from Rattle.x64_layout_theory.specs.Laid use Each
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use
+    address_of, gpr, literal, mask, mem, perform, read, read_all, to_gpr, to_mem, to_vec, to_whole,
+    vec, whole, write, write_all
+from RattleLemmas.Memory use update
+from RattleLemmas.Options use Simulated
+from RattleLemmas.Processor use set_flags, set_high
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Options use
+    Simulated-bind, Simulated-bind_same, Simulated-only_if, Simulated_found
+from RattleLemmas.Words use displace
+from native.Decide use ℕ_discrete
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+pub updates_swap : (registers : ℕ → ℕ) (first second old new : ℕ)
+    → ¬ (first ≡ second)
+    → update (update registers first old) second new
+      ≡ update (update registers second new) first old
+updates_swap registers first second old new apart = fun_ext λ number.
+    elim (ℕ_discrete number first) [
+      | yes same ↦ rw same (
+          update_other _ second new first apart
+          ∙ update_same registers first old
+          ∙ sym (update_same _ first old))
+      | no other ↦ elim (ℕ_discrete number second) [
+        | yes same ↦ rw same (
+            update_same _ second new
+            ∙ sym (update_same registers second new)
+            ∙ sym (update_other _ first old second λ equal. apart (sym equal)))
+        | no neither ↦
+            update_other _ second new number neither
+            ∙ update_other registers first old number other
+            ∙ sym (update_other registers second new number neither)
+            ∙ sym (update_other _ first old number other)
+      ]
+    ]
+
+abbrev pub with_rsp : (pointer : ℕ) → Core → Core
+with_rsp pointer core = record core { gpr = update core.gpr rsp pointer }
+
+pub record AreShifted (top : ℕ) (old new : Micro) : Type 0 where
+  pub computes : new.run ≡ old.run
+  pub reads : Both (Either top SparesSource (ShiftsSource top)) old.reads new.reads
+  pub writes : Both (Either top SparesTarget (ShiftsTarget top)) old.writes new.writes
+
+all_stay : {A : Type 0} (top : ℕ) (Stays : A → Type 0) (Shifts : A → A → Type 0) (list : List A)
+    → Each Stays list
+    → Both (Either top Stays Shifts) list list
+all_stay _ _ _ [] _ = tt
+all_stay top Stays Shifts (_ ∷ rest) (first, more) =
+    (inl (first, refl), all_stay top Stays Shifts rest more)
+
+pub spared : (top : ℕ) (it : Op) → Spares it → AreShifted top (meaning it) (meaning it)
+spared top _ (reads, writes) = record {
+  computes = refl;
+  reads = all_stay top SparesSource (ShiftsSource top) _ reads;
+  writes = all_stay top SparesTarget (ShiftsTarget top) _ writes;
+}
+
+pub shifted :
+    {top : ℕ} {old new : Op} → IsShifted top old new → AreShifted top (meaning old) (meaning new)
+shifted it = record { computes = it.computes; reads = it.reads; writes = it.writes }
+
+pub past_lower : (word top old : ℕ) (new : ℤ)
+    → top < 2 ^ 32
+    → IsLower top old new
+    → displace (word + top) new ≡ displace word (pos old)
+past_lower _ _ _ (pos _) _ lower = omega
+past_lower _ _ _ (negsuc _) small lower = omega
+
+mod _ (top pointer : ℕ) (registers : ℕ → ℕ) (is_higher : registers rsp + top ≡ pointer)
+    (small : top < 2 ^ 32) where
+  abbrev higher : ℕ → ℕ
+  higher = update registers rsp pointer
+
+  address_stays : (it : Mem) → SparesAddress it → address higher it ≡ address registers it
+  address_stays (Mem.Base base _) other = rw (update_other registers rsp pointer base.n other) refl
+  address_stays (Mem.Indexed base index _ _) (other, apart) =
+      rw (update_other registers rsp pointer base.n other,
+          update_other registers rsp pointer index.n apart)
+        refl
+  address_stays (Mem.Scaled index _ _) apart =
+      rw (update_other registers rsp pointer index.n apart) refl
+
+  address_shifts :
+      (old new : Mem) → ShiftsAddress top old new → address higher new ≡ address registers old
+  address_shifts (Mem.Base _ (pos old)) (Mem.Base _ new) (is_rsp, same, lower, _) =
+      rw (same, is_rsp, update_same registers rsp pointer, ← is_higher)
+        (past_lower (registers rsp) top old new small lower)
+  address_shifts (Mem.Indexed _ index scale (pos old)) (Mem.Indexed _ _ _ new)
+        (is_rsp, apart, (same, at, by), lower, _) =
+      let scaled = registers index.n * factor scale in
+      let regrouped : pointer + scaled ≡ registers rsp + scaled + top = omega only is_higher in
+      rw (same, at, by, is_rsp, update_same registers rsp pointer,
+          update_other registers rsp pointer index.n apart, regrouped)
+        (past_lower (registers rsp + scaled) top old new small lower)
+  address_shifts _ _ never = absurd never
+
+  abbrev IsRaised : Core → Core → Type 0
+  IsRaised after other = other ≡ with_rsp pointer after
+
+  writes : (core : Core) (old new : Dst) (value : ℕ)
+      → Either top SparesTarget (ShiftsTarget top) old new
+      → Simulated IsRaised
+          (write registers core old value)
+          (write higher (with_rsp pointer core) new value)
+  writes core (to_gpr number) _ value (inl (other, same)) = rw same (
+      ap (λ all. record core { gpr = all })
+        (updates_swap core.gpr rsp number pointer value λ equal. other (sym equal)))
+  writes _ (to_mem place _) _ _ (inl (spares, same)) =
+      rw (same, address_stays place spares) (Simulated-only_if IsRaised _ _ _ _ λ may. (may, refl))
+  writes _ (to_vec _) _ _ (inl (_, same)) = rw same refl
+  writes _ (to_whole _) _ _ (inl (_, same)) = rw same refl
+  writes _ _ _ _ (inl (never, _)) = absurd never
+  writes _ (to_mem old _) (to_mem new _) _ (inr (same, shifts)) =
+      rw (same, address_shifts old new shifts)
+        (Simulated-only_if IsRaised _ _ _ _ λ may. (may, refl))
+  writes _ _ _ _ (inr never) = absurd never
+
+  writes_all : (old new : List Dst) (values : List ℕ) (core : Core)
+      → Both (Either top SparesTarget (ShiftsTarget top)) old new
+      → Simulated IsRaised
+          (write_all registers old values core)
+          (write_all higher new values (with_rsp pointer core))
+  writes_all [] [] _ _ _ = refl
+  writes_all (_ ∷ _) (_ ∷ _) [] _ _ = tt
+  writes_all (old ∷ rest) (new ∷ more) (value ∷ values) core (first, others) =
+      Simulated-bind IsRaised IsRaised _ _ _ _ (writes core old new value first)
+        λ after _ same. rw same (writes_all rest more values after others)
+  writes_all _ _ _ _ never = absurd never
+
+mod _ (top pointer : ℕ) (core : Core) (is_higher : core.gpr rsp + top ≡ pointer)
+    (small : top < 2 ^ 32) where
+  reads : (old new : Src)
+      → Either top SparesSource (ShiftsSource top) old new
+      → read (with_rsp pointer core) new ≡ read core old
+  reads (gpr number) _ (inl (other, same)) =
+      rw same (ap some (update_other core.gpr rsp pointer number other))
+  reads (mem place _) _ (inl (spares, same)) =
+      rw (same, address_stays top pointer core.gpr is_higher small place spares) refl
+  reads (address_of place) _ (inl (spares, same)) =
+      rw (same, address_stays top pointer core.gpr is_higher small place spares) refl
+  reads (vec _) _ (inl (_, same)) = rw same refl
+  reads (whole _ _) _ (inl (_, same)) = rw same refl
+  reads (mask _) _ (inl (_, same)) = rw same refl
+  reads (literal _) _ (inl (_, same)) = rw same refl
+  reads _ _ (inl (never, _)) = absurd never
+  reads (mem old _) (mem new _) (inr (same, shifts)) =
+      rw (same, address_shifts top pointer core.gpr is_higher small old new shifts) refl
+  reads (address_of old) (address_of new) (inr shifts) =
+      rw (address_shifts top pointer core.gpr is_higher small old new shifts) refl
+  reads _ _ (inr never) = absurd never
+
+  reads_all : (old new : List Src)
+      → Both (Either top SparesSource (ShiftsSource top)) old new
+      → read_all (with_rsp pointer core) new ≡ read_all core old
+  reads_all [] [] _ = refl
+  reads_all (old ∷ rest) (new ∷ more) (first, others) =
+      rw (reads old new first, reads_all rest more others) refl
+  reads_all _ _ never = absurd never
+
+  performs : (old new : Micro)
+      → AreShifted top old new
+      → Simulated
+          (λ after other. other ≡ with_rsp pointer after)
+          (perform old core)
+          (perform new (with_rsp pointer core))
+  unfolding perform
+  performs old new alike =
+      rw (reads_all old.reads new.reads alike.reads, alike.computes)
+        (Simulated-bind_same _ (read_all core old.reads) _ _ λ values.
+          Simulated-bind_same _ (old.run values core.flags) _ _ λ result.
+            writes_all top pointer core.gpr is_higher small old.writes new.writes result.0
+              (set_flags core result.1) alike.writes)
+
+  performs_shifted : (old new : Op) (after : Core)
+      → AreShifted top (meaning old) (meaning new)
+      → exec_op old core ≡ some after
+      → exec_op new (with_rsp pointer core) ≡ some (with_rsp pointer after)
+  performs_shifted old new after alike ran =
+      let (_, found, same) =
+        Simulated_found _ _ _ after (performs (meaning old) (meaning new) alike) ran in
+      found ∙ ap some same
+
+  pub ran_shifted : (coding : Coding) (old new : Op) (after : Core)
+      → AreShifted top (meaning old) (meaning new)
+      → ran_op coding old core ≡ some after
+      → ran_op coding new (with_rsp pointer core) ≡ some (with_rsp pointer after)
+  ran_shifted Coding.Vex old new after alike ran = performs_shifted old new after alike ran
+  ran_shifted Coding.Plain old new after alike ran = by_result _ refl ran
+    where
+      by_result : (result : Option Core)
+          → exec_op old core ≡ result
+          → (result >>= λ done. some (set_high done core.high)) ≡ some after
+          → ran_op Coding.Plain new (with_rsp pointer core) ≡ some (with_rsp pointer after)
+      by_result none _ never = absurd (none-ne-some _ never)
+      by_result (some done) found same =
+          rw (performs_shifted old new done alike found, ← some-injective _ _ same) refl
+
+-- ## Operations with no operand in the frame
+
+abbrev pub IsOffFrame : Mem → Type 0
+IsOffFrame (Mem.Base base _) = ¬ (base.n ≡ rsp)
+IsOffFrame (Mem.Indexed base _ _ _) = ¬ (base.n ≡ rsp)
+IsOffFrame _ = Unit
+
+abbrev pub ReadsOffFrame : Src → Type 0
+ReadsOffFrame (mem place _) = IsOffFrame place
+ReadsOffFrame (address_of place) = IsOffFrame place
+ReadsOffFrame _ = Unit
+
+abbrev pub WritesOffFrame : Dst → Type 0
+WritesOffFrame (to_mem place _) = IsOffFrame place
+WritesOffFrame _ = Unit
+
+mod _ (top : ℕ) where
+  is_on_frame : (old new : Mem) → ShiftsAddress top old new → ¬ IsOffFrame old
+  is_on_frame (Mem.Base _ (pos _)) (Mem.Base _ _) shifts other = other shifts.0
+  is_on_frame (Mem.Indexed _ _ _ (pos _)) (Mem.Indexed _ _ _ _) shifts other = other shifts.0
+  is_on_frame _ _ never _ = absurd never
+
+  source_stays : (old new : Src) → ShiftsSource top old new → ¬ ReadsOffFrame old
+  source_stays (mem old _) (mem new _) shifts = is_on_frame old new shifts.1
+  source_stays (address_of old) (address_of new) shifts = is_on_frame old new shifts
+  source_stays _ _ never = absurd never
+
+  target_stays : (old new : Dst) → ShiftsTarget top old new → ¬ WritesOffFrame old
+  target_stays (to_mem old _) (to_mem new _) shifts = is_on_frame old new shifts.1
+  target_stays _ _ never = absurd never
+
+  none_shift :
+      {A : Type 0} (Stays IsOff : A → Type 0) (Shifts : A → A → Type 0)
+      (apart : (old new : A) → Shifts old new → ¬ IsOff old) (old new : List A)
+      → Each IsOff old
+      → Both (Either top Stays Shifts) old new
+      → (new ≡ old) × Each Stays old
+  none_shift _ _ _ _ [] [] _ _ = (refl, tt)
+  none_shift Stays IsOff Shifts apart (_ ∷ rest) (_ ∷ more) (_, offs) (inl (stays, same), others) =
+      let (all_same, all_stay) = none_shift Stays IsOff Shifts apart rest more offs others in
+      (ap₂ ◌∷◌ same all_same, (stays, all_stay))
+  none_shift _ _ _ apart (old ∷ _) (new ∷ _) (off, _) (inr shifts, _) =
+      absurd (apart old new shifts off)
+  none_shift _ _ _ _ _ _ _ never = absurd never
+
+  pub means_the_same : (old new : Op)
+      → Each ReadsOffFrame (meaning old).reads × Each WritesOffFrame (meaning old).writes
+      → IsShifted top old new
+      → (meaning new ≡ meaning old) × Spares old
+  means_the_same old new (reads_off, writes_off) alike =
+      let (reads, spares_reads) =
+        none_shift SparesSource ReadsOffFrame (ShiftsSource top) source_stays _ _ reads_off
+          alike.reads in
+      let (writes, spares_writes) =
+        none_shift SparesTarget WritesOffFrame (ShiftsTarget top) target_stays _ _ writes_off
+          alike.writes in
+      (λ i. record { reads = reads i; writes = writes i; run = alike.computes i }, (spares_reads,
+        spares_writes))

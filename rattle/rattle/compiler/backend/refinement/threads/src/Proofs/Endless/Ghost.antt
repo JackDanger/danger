@@ -1,0 +1,328 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's state at each time of a timeline, and the steps that it takes in between.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    HangingCalls, Shows, Snapshot, Status, has_aborted, is_running, running
+from RattleBehavior.Budget use Usage, usage_after
+from RattleDenotation.Denotation use goes_on
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Source, StartsIn
+from RattleInstances.Fairness use missed_writes, mover
+from RattleInstances.Machine use Step, pauses
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use user_abort
+from RattleMachine.Fairness use in_calls, is_runnable
+from RattleMachine.History use Message
+from RattleMachine.Machine use State
+from RattleMachine.Proofs.Progress use progress
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Machine use Host, Label, Process, advancing
+from RattleThreads.Proofs.Endless.Dues use
+    HasDues, by_assigned, next_dues, no_dues, not_yet_due, old_or_last, paused_dues
+from RattleThreads.Proofs.Endless.Flatten use Route
+from RattleThreads.Proofs.Endless.Growth use HasHistory
+from RattleThreads.Proofs.Endless.Retries use HasRetries, next_retries, paused_retries, some_retries
+from RattleThreads.Proofs.Endless.Timeline use Advances, Move, Timeline, is_marked, summary_of
+from RattleThreads.Proofs.Foresight use
+    Foresight, Retags, Tag, Tags, adds_tag, drops_tag, keeps_tags
+from RattleThreads.Proofs.Forward use
+    Forward, IsRecent, Stretch, history_length, no_stretch, starts_with
+from RattleThreads.Proofs.Past use HasPast, no_past, past_after
+from RattleThreads.Runs use is_advance_of
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_move_of : ThreadId → Option (ThreadId × Thread) → Bool
+is_move_of id (some it) = eqb id it.0
+is_move_of _ none = false
+
+past_after_stretch :
+    {source : Source} {MayMiss : Message → Type 0} {first last : State} {used at_end : Usage}
+    {movers : List ThreadId}
+    → Stretch source MayMiss first used movers last at_end
+    → HasPast source first used
+    → HasPast source last at_end
+past_after_stretch no_stretch past = past
+past_after_stretch (starts_with step _ rest) past = past_after_stretch rest (past_after step past)
+
+mod _ (source : Source) where
+  pub record MirEdge (MayMiss : Message → Type 0) (before : State × Usage)
+      (who : Option (ThreadId × Thread)) (after : State × Usage) : Type 0 where
+    pub step : Step source.program before.0 after.0
+    pub is_mover : mover step ≡ who
+    pub is_used : usage_after source.config (mover step) before.1 ≡ after.1
+    pub misses :
+        (i : ℕ) (write : Message) → get_elem? (missed_writes step) i ≡ some write → MayMiss write
+
+  pub mir_pause :
+      (MayMiss : Message → Type 0) (here : State × Usage) → MirEdge MayMiss here none here
+  mir_pause _ here = record {
+    step = pauses here.0;
+    is_mover = refl;
+    is_used = refl;
+    misses = λ _ write found. absurd (none-ne-some write found);
+  }
+
+  same_movers :
+      (id : ThreadId) (who : Option (ThreadId × Thread)) (movers : List ThreadId) (later : Bool)
+      → any (eqb id) movers ≡ later
+      → any (eqb id) (elim who as (λ _. List ThreadId) [ some it ↦ it.0 ∷ movers | none ↦ movers ])
+        ≡ is_move_of id who || later
+  same_movers id (some it) _ _ same = ap (λ rest. eqb id it.0 || rest) same
+  same_movers _ none _ _ same = same
+
+  mod _ (Recent MayMiss : Message → Type 0)
+      (weaken : (write : Message) → Recent write → MayMiss write) where
+    stretch_route : {first last : State} {used at_end : Usage} {movers : List ThreadId}
+        → Stretch source Recent first used movers last at_end
+        → (marks : List (Option (ThreadId × Thread))) × Route
+            (MirEdge MayMiss)
+            (first, used)
+            marks
+            (last, at_end)
+          × ((id : ThreadId) → any (eqb id) movers ≡ any (is_move_of id) marks)
+    stretch_route no_stretch = ([], refl, λ _. refl)
+    stretch_route {used} (starts_with {next} {movers} step recent rest) =
+        let (marks, route, same) = stretch_route rest in
+        let who = mover step in
+        (who ∷ marks, ((next, usage_after source.config who used),
+            record {
+              step = step;
+              is_mover = refl;
+              is_used = refl;
+              misses = λ i write found. weaken write (recent i write found);
+            },
+            route),
+          λ id. same_movers id who movers (any (is_move_of id) marks) (same id))
+
+-- Each store that is due from `limit` on was made after MIR's first `n` accesses.
+abbrev pub AreFresh : (n limit : ℕ) → Tags → Type 0
+AreFresh n limit tags =
+    (id : ThreadId) (i : ℕ) (tag : Tag)
+    → get_elem? (tags id) i ≡ some tag
+    → n ≤ tag.stamp ⊎ tag.due < limit
+
+stay_fresh : {old : Tags} {id : ThreadId} {stamp before after : ℕ} {new : Tags} (n limit : ℕ)
+    → Retags old id stamp before after new
+    → n ≤ stamp
+    → AreFresh n limit old
+    → AreFresh n limit new
+stay_fresh _ _ (keeps_tags _) _ fresh = fresh
+stay_fresh {old} {id} {stamp} n limit (adds_tag _ due _) is_late fresh =
+    let last : Tag = record { due = due; stamp = stamp } in
+    by_assigned
+      (λ _ (own : List Tag).
+        (i : ℕ) (tag : Tag) → get_elem? own i ≡ some tag → n ≤ tag.stamp ⊎ tag.due < limit)
+      old id (old id ++ [ last ])
+      (λ i tag found. elim (old_or_last (old id) last i tag found) [
+        | inl earlier ↦ fresh id i tag earlier
+        | inr (_, same) ↦ inl (subst (λ (it : Tag). n ≤ it.stamp) same is_late)
+      ])
+      λ other _. fresh other
+stay_fresh {old} {id} n limit (drops_tag _ _ rest is_own _) _ fresh =
+    by_assigned
+      (λ _ (own : List Tag).
+        (i : ℕ) (tag : Tag) → get_elem? own i ≡ some tag → n ≤ tag.stamp ⊎ tag.due < limit)
+      old id rest
+      (λ i tag found.
+        fresh id (suc i) tag (ap (λ (it : List Tag). get_elem? it (suc i)) is_own ∙ found))
+      λ other _. fresh other
+
+abbrev IsRunning : Status → Type 0
+IsRunning running = Unit
+IsRunning _ = ⊥
+
+running_history : {state : State} {status : Status} {trace : List Event} (n : ℕ)
+    → Shows state status trace
+    → IsRunning status
+    → HasHistory n state
+    → n ≤ history_length state
+running_history _ is_running _ long = long
+running_history _ (has_aborted {kind = user_abort}) never _ = absurd never
+running_history _ _ never _ = absurd never
+
+only_actor_advances :
+    {processor : Processor} (now : Process processor) (id other : ThreadId) (label : Label)
+    → Advances now id label
+    → ¬ (other ≡ id)
+    → ¬ (is_advance_of other label ≡ true)
+only_actor_advances _ id other (advancing own) facts differs does =
+    differs (grind only (facts.0, does))
+only_actor_advances _ _ _ _ _ _ never = false≢true never
+
+mod _ {processor : Processor} {host : Host processor} {source : Source} {first : Process processor}
+    (forward : Forward host source first) (line : Timeline host) where
+  pub record Ghost (time : ℕ) : Type 0 where
+    pub foresight : Foresight
+    pub bound : ℕ
+    pub state : State
+    pub used : Usage
+    pub measures : ThreadId → forward.Measure
+    pub related : forward.Related (line.state time) foresight state used measures
+    pub past : HasPast source state used
+    pub dues : HasDues host line time bound foresight.tags
+    pub retries : HasRetries host line time foresight.will_retry
+
+  abbrev pub MayMissAt : (time : ℕ) → Ghost time → Message → Type 0
+  MayMissAt time now write =
+      (n limit : ℕ) → limit ≤ time → AreFresh n limit now.foresight.tags → n ≤ write.access
+
+  abbrev pub Rested : List (Option (ThreadId × Thread)) → (after : State) → ThreadId → Type 0
+  Rested marks after id =
+      (any (is_move_of id) marks ≡ true)
+      ⊎ ((may_hang : HangingCalls) → is_runnable (in_calls may_hang) after id ≡ false)
+
+  abbrev pub GetsOn :
+      Option Label
+      → List (Option (ThreadId × Thread))
+      → (after : State) → ThreadId
+      → (old new : forward.Measure) → Type 0
+  GetsOn mark marks after id old new =
+      Rested marks after id
+      ⊎ forward.Less new old
+      ⊎ ((new ≡ old) × ¬ (is_marked (is_advance_of id) mark ≡ true))
+
+  pub record Link (time : ℕ) (now : Ghost time) (mark : Option Label) : Type 0 where
+    pub next : Ghost (suc time)
+    pub marks : List (Option (ThreadId × Thread))
+    pub route :
+        Route
+          (MirEdge source (MayMissAt time now))
+          (now.state, now.used)
+          marks
+          (next.state, next.used)
+    pub gets_on :
+        (id : ThreadId) → GetsOn mark marks next.state id (now.measures id) (next.measures id)
+    pub stays_fresh : (n limit : ℕ)
+        → HasHistory n now.state
+        → AreFresh n limit now.foresight.tags
+        → AreFresh n limit next.foresight.tags
+
+  link_of : (time : ℕ) (now : Ghost time) (mark : Option Label)
+      → line.mark time ≡ mark
+      → Move host (line.state time) mark (line.state (suc time))
+      → Link time now mark
+  link_of time now none is_pause same = record {
+    next = record {
+      foresight = now.foresight;
+      bound = now.bound;
+      state = now.state;
+      used = now.used;
+      measures = now.measures;
+      related =
+          subst (λ it. forward.Related it now.foresight now.state now.used now.measures) same
+            now.related;
+      past = now.past;
+      dues = paused_dues host line time now.bound now.foresight.tags now.dues is_pause same;
+      retries = paused_retries host line time now.foresight.will_retry now.retries same;
+    };
+    marks = [];
+    route = refl;
+    gets_on = λ _. inr (inr (refl, false≢true));
+    stays_fresh = λ _ _ _ fresh. fresh;
+  }
+  link_of time now (some label) is_step (id, goes_on, step) =
+      let here = line.state time in
+      let facts = summary_of host here id step in
+      let (bound, tags, retags, dues) =
+        next_dues host line time now.bound now.foresight.tags now.dues id label
+          (history_length now.state) is_step facts in
+      let (will_retry, predicted, kept) =
+        next_retries host line time now.foresight.will_retry now.retries in
+      let new : Foresight = record { tags = tags; will_retry = will_retry } in
+      let (last, at_end, movers, measure, stretch, related, progress) =
+        forward.follows here (line.state (suc time)) now.foresight new now.state now.used
+          now.measures id label now.related goes_on step
+          (record { retags = retags; retries = kept }) in
+      let may_miss : (write : Message)
+          → IsRecent now.foresight.tags write
+          → MayMissAt time now write =
+        λ write recent n limit is_past fresh.
+          let (other, i, tag, found, is_newer) = recent in
+          elim (fresh other i tag found) [
+            | inl is_late ↦ omega
+            | inr is_early ↦ omega (
+                not_yet_due host line time now.bound now.foresight.tags now.dues label is_step other
+                  i tag found)
+          ] in
+      let (marks, route, same) =
+        stretch_route source (IsRecent now.foresight.tags) (MayMissAt time now) may_miss stretch in
+      let seen : Snapshot = record { status = running; trace = here.trace; ledger = here.ledger } in
+      let shown =
+        forward.looks_alike here now.foresight now.state now.used now.measures now.related seen
+          (record {
+            status = goes_on;
+            trace = refl;
+            asked = λ resource. omega;
+            refused_maps = λ _. omega;
+            refused_threads = omega;
+          }) in
+      record {
+        next = record {
+          foresight = new;
+          bound = bound;
+          state = last;
+          used = at_end;
+          measures = assigned now.measures id measure;
+          related = related;
+          past = past_after_stretch stretch now.past;
+          dues = dues;
+          retries = predicted;
+        };
+        marks = marks;
+        route = route;
+        gets_on =
+            by_assigned (λ other. GetsOn (some label) marks last other (now.measures other))
+              now.measures id measure
+              (elim progress [
+                | inl has_moved ↦ inl (inl (sym (same id) ∙ has_moved))
+                | inr (inl rests) ↦ inl (inr rests)
+                | inr (inr (inl less)) ↦ inr (inl less)
+                | inr (inr (inr (equal, idle))) ↦
+                    inr (inr (equal, λ does. false≢true (sym idle ∙ does)))
+              ])
+              λ other differs.
+                inr (inr (refl, only_actor_advances here id other label facts.advances differs));
+        stays_fresh = λ n limit long. stay_fresh n limit retags (running_history n shown.0 tt long);
+      }
+
+  pub link : (time : ℕ) (now : Ghost time) → Link time now (line.mark time)
+  link time now = link_of time now (line.mark time) refl (line.move time)
+
+  mod _ (starts : line.state 0 ≡ first) where
+    pub first_ghost : (it : Ghost 0) × StartsIn source it.state × ((λ _. 0) ≡ it.used)
+    first_ghost =
+        let (will_retry, predicted) = some_retries host line 0 in
+        let (state, measures, is_start, related) = forward.at_start will_retry in
+        let foresight : Foresight = record { tags = λ _. []; will_retry = will_retry } in
+        let used : Usage = λ _. 0 in
+        (record {
+          foresight = foresight;
+          bound = 0;
+          state = state;
+          used = used;
+          measures = measures;
+          related =
+              subst (λ it. forward.Related it foresight state used measures) (sym starts) related;
+          past = no_past is_start;
+          dues = no_dues host line λ id.
+              ap (λ (it : Process processor). it.memory.buffers id) starts
+              ∙ forward.starts_drained id;
+          retries = predicted;
+        },
+          is_start, refl)
+
+    abbrev pub ghost_at : (time : ℕ) → Ghost time
+    ghost_at zero = first_ghost.0
+    ghost_at (suc time) = (link time (ghost_at time)).next

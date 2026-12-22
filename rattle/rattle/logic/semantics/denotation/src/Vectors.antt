@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operations on vectors mean. Most are a list of scalar actions, one for each lane.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use
+    Action, Context, as_bool, as_number, as_pointer, concrete, gives, has_type, performs,
+    type_layout
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, offset_by, read
+from RattleDenotation.Operations use on_memory
+from RattleDenotation.Sha256 use rounds, schedule
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Options use bind, is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mask, Operand, Rvalue, Ty, VectorOp, all_ones_if, each_lane, first_lanes, fold,
+    from_array, gather, get_lane, int, lane_indices, load, masked_load, masked_store, reinterpret,
+    scatter, select, set_bits, set_lane, sha256_rounds, sha256_schedule, shuffle, shuffle_by, simd,
+    swizzle, to_array, to_bitmask, to_bools, top_bits, true_lanes, u32, u64, unit, works_on_lanes
+from RattleLanguage.Types use array_of, same_type, scalar, simd_of
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, bool, from_bits, from_values, int, is_signed, to_bits, to_values,
+    unit, width
+from RattleTrees.Node use ret
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Plan : Type 0 where
+  pub lanes : List (Option Action)
+  pub result : List Value → Value  -- from what those actions give
+
+abbrev pub just : Value → Option Plan
+just value = some (record { lanes = []; result = λ _. value })
+
+abbrev pub just_words : List ℕ → Option Plan
+just_words words = just (
+    aggregate (simd_of (scalar (int u32)) (length words)) 0
+      (to_values (map (λ n. int u32 (pos n)) words)))
+
+abbrev pub for_lanes : (count : ℕ) → ((lane : ℕ) → Option Action) → List (Option Action)
+for_lanes zero _ = []
+for_lanes (suc count) action = action 0 ∷ for_lanes count λ lane. action (suc lane)
+
+pub record Vector : Type 0 where
+  pub lane_type : Ty
+  pub values : List Value
+
+abbrev pub as_vector : Value → Option Vector
+as_vector (aggregate (simd_of (scalar ty) _) _ values) =
+    some (record { lane_type = ty; values = from_values values })
+as_vector _ = none
+
+-- A lane of a vector that has `count` of them. Anything else stands for itself.
+abbrev pub lane_of : (count lane : ℕ) → Value → Option Value
+lane_of count lane value = elim (as_vector value) [
+  | some it ↦ cond (eqb (length it.values) count) (get_elem? it.values lane) none
+  | none ↦ some value
+]
+
+abbrev pub as_index : Value → Option ℕ
+as_index (int _ (pos n)) = some n
+as_index _ = none
+
+abbrev pub top_bit : Value → Option Bool
+top_bit (int ty n) = some (leb (2 ^ (width ty - 1)) (to_bits ty n))
+top_bit _ = none
+
+abbrev pub as_all_ones : Ty → Action → Option Action
+as_all_ones (Ty.int ty) (ret (bool holds)) =
+    gives (int ty (from_bits ty (cond holds (2 ^ width ty - 1) 0)))
+as_all_ones _ _ = none
+
+abbrev pub fold_from : BinaryOp → Value → List Value → Option Value
+fold_from _ so_far [] = some so_far
+fold_from operator so_far (next ∷ rest) =
+    bind (binary_value operator so_far next) λ value. fold_from operator value rest
+
+-- The operand, if any, whose NaNs need bits.
+abbrev pub becomes_bytes : VectorOp → Option Operand
+becomes_bytes (reinterpret source) = some source
+becomes_bytes (masked_store _ _ source) = some source
+becomes_bytes (scatter _ _ source) = some source
+becomes_bytes _ = none
+
+abbrev pub bitmask : List Bool → ℕ
+bitmask [] = 0
+bitmask (first ∷ rest) = cond first 1 0 + 2 * bitmask rest
+
+mod _ (context : Context) (locals : Locals) (destination : Ty) (nans : ℕ) where
+  abbrev pub read_vector : Operand → Option Vector
+  read_vector source = bind (read context locals source) as_vector
+
+  abbrev pub read_lane : Operand → (count lane : ℕ) → Option Value
+  read_lane source count lane = bind (read context locals source) (lane_of count lane)
+
+  abbrev pub read_lane_as : Ty → Operand → (count lane : ℕ) → Option Value
+  read_lane_as ty source count lane =
+      bind (read_lane source count lane) λ value. only_if (has_type context value ty) value
+
+  abbrev pub is_active : Mask → (count lane : ℕ) → Option Bool
+  is_active (true_lanes source) count lane = bind (read_lane source count lane) as_bool
+  is_active (top_bits source) count lane = bind (read_lane source count lane) top_bit
+  is_active (set_bits source) _ lane = bind (read context locals source) (elim [
+    | int ty (pos bits) ↦
+        only_if (not (is_signed ty) && ltb lane (width ty)) (eqb (bits / 2 ^ lane % 2) 1)
+    | _ ↦ none
+  ])
+  is_active (first_lanes source) _ lane =
+      bind (bind (read context locals source) as_index) λ active. some (ltb lane active)
+
+  abbrev pub in_lane : Rvalue → (count lane : ℕ) → Option Action
+  in_lane rvalue count lane =
+      cond (works_on_lanes rvalue)
+        (evaluate context (λ local. bind (locals local) (lane_of count lane)) rvalue) none
+
+  -- Where a lane is in memory. It only has to be aligned as a scalar is.
+  abbrev pub lane_pointer :
+      (is_scattered : Bool) (pointer : Operand) (count lane size : ℕ) → Option Pointer
+  lane_pointer true source count lane _ = bind (read_lane source count lane) as_pointer
+  lane_pointer false source _ lane size =
+      bind (bind (read context locals source) as_pointer)
+        λ first. some (offset_by first (lane * size))
+
+  -- Makes a vector of the destination's type.
+  abbrev pub build : ((lane_type : Ty) (count lane : ℕ) → Option Action) → Option Plan
+  build action = bind (concrete context destination) (elim [
+    | simd_of (scalar ty) count ↦ some (record {
+      lanes = for_lanes count (action ty count);
+      result = λ values. aggregate (simd_of (scalar ty) count) 0 (to_values values);
+    })
+    | _ ↦ none
+  ])
+
+  abbrev pub shuffled : (first second : Operand) → ((count lane : ℕ) → Option ℕ) → Option Plan
+  shuffled first second index_for = build λ _ count lane. do
+    a ← read_vector first
+    b ← read_vector second
+    index ← index_for count lane
+    cond (same_type (scalar a.lane_type) (scalar b.lane_type))
+        (get_elem? (a.values ++ b.values) index >>= gives) none
+
+  abbrev pub loads : (is_scattered : Bool) → Mask → (pointer fallback : Operand) → Option Plan
+  loads is_scattered mask pointer fallback = build λ ty count lane. do
+    active ← is_active mask count lane
+    other ← read_lane_as ty fallback count lane
+    layout ← type_layout context ty
+    address ← lane_pointer is_scattered pointer count lane layout.size
+    cond active (performs (on_memory (load address layout.size layout.align)) layout.decode)
+        (gives other)
+
+  abbrev pub stores : (is_scattered : Bool) → Mask → (pointer source : Operand) → Option Plan
+  stores is_scattered mask pointer source = do
+    it ← read_vector source
+    layout ← type_layout context it.lane_type
+    let count = length it.values
+    let lanes = for_lanes count λ lane. do
+      active ← is_active mask count lane
+      address ← lane_pointer is_scattered pointer count lane layout.size
+      bytes ← bind (get_elem? it.values lane) (layout.encode (nans / 256 ^ (lane * layout.size)))
+      cond active
+          (performs (on_memory (store address layout.size layout.align bytes)) λ _. some unit)
+          (gives unit)
+    some (record { lanes = lanes; result = λ _. unit })
+
+  abbrev pub read_numbers : IntTy → Operand → Option (List ℕ)
+  read_numbers ty source = bind (read_vector source) λ it. traverse (as_number ty) it.values
+
+  abbrev pub read_words : (count : ℕ) → Operand → Option (List ℕ)
+  read_words count source =
+      bind (read_numbers u32 source) λ words. only_if (eqb (length words) count) words
+
+  abbrev pub plan_for : VectorOp → Option Plan
+  plan_for (each_lane rvalue) = build λ _. in_lane rvalue
+  plan_for (all_ones_if test) =
+      build λ ty count lane. bind (in_lane test count lane) (as_all_ones ty)
+  plan_for lane_indices =
+      build λ ty _ lane. elim ty [ Ty.int own ↦ gives (int own (pos lane)) | _ ↦ none ]
+  plan_for (select mask on_true on_false) = build λ ty count lane. do
+    active ← is_active mask count lane
+    a ← read_lane_as ty on_true count lane
+    b ← read_lane_as ty on_false count lane
+    gives (cond active a b)
+  plan_for (fold operator start source) = do
+    it ← read_vector source
+    first ← read context locals start
+    total ← fold_from operator first it.values
+    some (record {
+      lanes = [ gives_in (binary_mode operator) total ];
+      result = λ values. native.List.get_or values 0 unit;
+    })
+  plan_for (get_lane source position) = do
+    it ← read_vector source
+    index ← bind (read context locals position) as_index
+    get_elem? it.values index >>= just
+  plan_for (set_lane source position new) = build λ ty count lane. do
+    index ← bind (read context locals position) as_index
+    old ← read_lane_as ty source count lane
+    value ← read context locals new
+    cond (ltb index count) (gives (cond (eqb lane index) value old)) none
+  plan_for (shuffle first second indices) =
+      shuffled first second
+        λ count lane. cond (eqb (length indices) count) (get_elem? indices lane) none
+  plan_for (shuffle_by first second indices) =
+      shuffled first second λ count lane. bind (read_lane indices count lane) as_index
+  plan_for (swizzle block table indices) = build λ ty count lane. do
+    it ← read_vector table
+    index ← bind (read_lane indices count lane) as_index
+    nothing ← elim it.lane_type as (λ _. Option Value) [
+      | Ty.int own ↦ some (int own (pos 0))
+      | _ ↦ none
+    ]
+    entries ← elim block as (λ _. Option (List Value)) [
+      | some size ↦
+          only_if (eqb (length it.values) count && eqb (count % size) 0)
+            (take size (drop (lane / size * size) it.values))
+      | none ↦ some it.values
+    ]
+    gives (native.List.get_or entries index nothing)
+  plan_for (to_bitmask mask) = do
+    active ← bind (read_vector mask) λ it.
+        traverse {B = Bool} (elim [ bool holds ↦ some holds | other ↦ top_bit other ]) it.values
+    cond (leb (length active) 64) (just (int u64 (pos (bitmask active)))) none
+  plan_for (to_bools mask) =
+      build λ _ count lane. bind (is_active mask count lane) λ active. gives (bool active)
+  plan_for (from_array source) = bind (read context locals source) (elim [
+    | aggregate (array_of lane count) _ values ↦ just (aggregate (simd_of lane count) 0 values)
+    | _ ↦ none
+  ])
+  plan_for (to_array source) = bind (read context locals source) (elim [
+    | aggregate (simd_of lane count) _ values ↦ just (aggregate (array_of lane count) 0 values)
+    | _ ↦ none
+  ])
+  plan_for (reinterpret source) = do
+    it ← read_vector source
+    old ← type_layout context (simd it.lane_type (length it.values))
+    new ← type_layout context destination
+    value ← read context locals source >>= old.encode nans >>= new.decode
+    cond (eqb old.size new.size && is_some (as_vector value)) (just value) none
+  plan_for (masked_load mask pointer fallback) = loads false mask pointer fallback
+  plan_for (gather mask pointers fallback) = loads true mask pointers fallback
+  plan_for (masked_store mask pointer source) = stores false mask pointer source
+  plan_for (scatter mask pointers source) = stores true mask pointers source
+  plan_for (sha256_rounds state words) = do
+    variables ← read_words 8 state
+    sums ← read_words 4 words
+    just_words (rounds variables sums)
+  plan_for (sha256_schedule words) =
+      bind (read_words 16 words) λ earlier. just_words (schedule earlier)

@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where each instruction of assembled code lies.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Follows use HasBytes, HasCode, IsAt, total_size
+from Rattle.assembly_theory.specs.Lemmas.Numbers use is_less, split_and
+from Rattle.x86_processor.specs.Instruction use Host
+use RattleAssembly.Encoding
+from RattleAssembly.Encoding use
+    can_encode, can_encode_all, encode, encode_all, has_label, is_label, offset_of
+from RattleAssembly.Machine use Instruction, after_label, label, ret
+from RattleFunction.Processor use Image
+from native.Bool use ltb
+from native.List use get_or, length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+length-encode : (code : List Instruction) (it : Instruction) (end : ℕ)
+    → length (encode code it end) ≡ Encoding.size_of it
+length-encode _ ret _ = refl
+length-encode _ _ _ = refl
+
+length-encode_all : (code part : List Instruction) (start : ℕ)
+    → length (encode_all code part start) ≡ total_size part
+length-encode_all _ [] _ = refl
+length-encode_all code (it ∷ rest) start =
+    let end = start + Encoding.size_of it in
+    omega (length-append (encode code it end) (encode_all code rest end), length-encode code it end,
+      length-encode_all code rest end)
+
+get-left : (a b : List ℕ) (j : ℕ) → j < length a → get_or (a ++ b) j 0 ≡ get_or a j 0
+get-left [] _ _ _given = absurd omega
+get-left (_ ∷ _) _ zero _ = refl
+get-left (_ ∷ a) b (suc j) _given = get-left a b j omega
+
+get-right : (a b : List ℕ) (j : ℕ) → get_or (a ++ b) (j + length a) 0 ≡ get_or b j 0
+get-right [] _ j = let same : j + 0 ≡ j = omega in rw same
+get-right (_ ∷ a) b j =
+    let same : j + suc (length a) ≡ suc (j + length a) = omega in rw same (get-right a b j)
+
+has_parts : (image : Image) (start : ℕ) (a b : List ℕ)
+    → HasBytes image start (a ++ b)
+    → HasBytes image start a × HasBytes image (start + length a) b
+has_parts _ start a b whole =
+    (record {
+      each = λ j is_in. rw (← get-left a b j is_in) (whole.each j (omega (length-append a b)));
+      is_low = omega (whole.is_low, length-append a b);
+    },
+      record {
+        each = λ j _is_in.
+            let same : start + length a + j ≡ start + (j + length a) = omega in
+            rw (same, ← get-right a b j) (whole.each (j + length a) (omega (length-append a b)));
+        is_low = omega (whole.is_low, length-append a b);
+      })
+
+total_size-append : (a b : List Instruction) → total_size (a ++ b) ≡ total_size a + total_size b
+total_size-append [] _ = omega
+total_size-append (_ ∷ a) b = omega (total_size-append a b)
+
+append_one : (a : List Instruction) (it : Instruction) (b : List Instruction)
+    → a ++ it ∷ b ≡ (a ++ [ it ]) ++ b
+append_one [] _ _ = refl
+append_one (first ∷ a) it b = ap (λ rest. first ∷ rest) (append_one a it b)
+
+pub at_start : (start : ℕ) (code : List Instruction) → IsAt start code code start
+at_start _ _ = record { before = []; splits = refl; is_after = omega }
+
+pub at_next : {start pc : ℕ} {code rest : List Instruction} {it : Instruction}
+    → IsAt start code (it ∷ rest) pc
+    → IsAt start code rest (pc + Encoding.size_of it)
+at_next {rest} {it} here = record {
+  before = here.before ++ [ it ];
+  splits = here.splits ∙ append_one here.before it rest;
+  is_after = omega (here.is_after, total_size-append here.before [ it ]);
+}
+
+after_label-step : (n : ℕ) (it : Instruction) (rest : List Instruction)
+    → after_label n (it ∷ rest) ≡ cond (is_label n it) rest (after_label n rest)
+after_label-step _ (label _) _ = refl
+after_label-step _ _ _ = refl
+
+label_size : (n : ℕ) (it : Instruction) → is_label n it ≡ true → Encoding.size_of it ≡ 0
+label_size _ (label _) _ = refl
+label_size _ _ is_it = absurd (cc only is_it)
+
+pub at_label : (start n : ℕ) (code : List Instruction)
+    → has_label n code ≡ true
+    → IsAt start code (after_label n code) (start + offset_of n code)
+at_label _ _ [] has = absurd (cc only has)
+at_label start n (it ∷ rest) has = rw (after_label-step n it rest) (
+    by_cases (is_label n it)
+      (λ is_it.
+        rw is_it
+          (record { before = [ it ]; splits = refl; is_after = omega (label_size n it is_it) }))
+      λ is_other.
+        let later = at_label start n rest (grind_qf only (has, is_other)) in
+        rw is_other (record {
+          before = it ∷ later.before;
+          splits = ap (λ others. it ∷ others) later.splits;
+          is_after = omega later.is_after;
+        }))
+
+mod _ {host : Host} {image : Image} {start : ℕ} {code : List Instruction}
+    (has_code : HasCode host image start code) where
+  is_assembled :
+      (can_encode_all host.uses_avx512 code code ≡ true)
+      × total_size code < 2 ^ 31
+      × HasBytes image start (encode_all code code 0)
+  is_assembled =
+      let all = encode_all code code 0 in
+      let (passes, same) =
+        chosen (can_encode_all host.uses_avx512 code code && ltb (length all) (2 ^ 31)) all
+          has_code.assembles in
+      let (can, is_short) = split_and {a = can_encode_all host.uses_avx512 code code} passes in
+      (can, omega (is_less {a = length all} {b = 2 ^ 31} is_short, length-encode_all code code 0),
+        subst⁻¹ (HasBytes image start) same has_code.has_bytes)
+    where
+      chosen : (passes : Bool) (all : List ℕ)
+          → cond passes (some all) none ≡ some has_code.bytes
+          → (passes ≡ true) × (all ≡ has_code.bytes)
+      chosen true _ same = (refl, cc only same)
+      chosen false _ same = absurd (cc only same)
+
+  pub is_near : {rest : List Instruction} {pc : ℕ}
+      → IsAt start code rest pc
+      → start ≤ pc × pc < start + 2 ^ 31 × pc < 2 ^ 47
+  is_near {rest} here = omega (here.is_after, ap total_size here.splits,
+      total_size-append here.before rest, is_assembled.1, is_assembled.2.is_low,
+      length-encode_all code code 0)
+
+  within_part :
+      (before : List Instruction) (it : Instruction) (rest : List Instruction) (from offset : ℕ)
+      → offset ≡ from + total_size before
+      → can_encode_all host.uses_avx512 code (before ++ it ∷ rest) ≡ true
+      → HasBytes image (start + from) (encode_all code (before ++ it ∷ rest) from)
+      → (can_encode host.uses_avx512 code it ≡ true)
+        × HasBytes image (start + offset) (encode code it (offset + Encoding.size_of it))
+  within_part [] _ _ from offset _given can has =
+      let same : offset ≡ from = omega in ((split_and can).0, rw same (has_parts image _ _ _ has).0)
+  within_part (first ∷ before) it rest from offset _given can has =
+      let end = from + Encoding.size_of first in
+      let same : start + end ≡ start + from + length (encode code first end) =
+        omega (length-encode code first end) in
+      within_part before it rest end offset omega (split_and can).1
+        (rw same (has_parts image _ _ _ has).1)
+
+  pub has_instruction : {it : Instruction} {rest : List Instruction} {pc : ℕ}
+      → IsAt start code (it ∷ rest) pc
+      → (can_encode host.uses_avx512 code it ≡ true)
+        × HasBytes image pc (encode code it (pc - start + Encoding.size_of it))
+  has_instruction {it} {rest} {pc} here =
+      let same : start + 0 ≡ start = omega in
+      let found =
+        within_part here.before it rest 0 (pc - start) (omega here.is_after)
+          (rw (← here.splits) is_assembled.0) (rw (← here.splits, same) is_assembled.2) in
+      (found.0,
+        subst (λ at. HasBytes image at (encode code it (pc - start + Encoding.size_of it)))
+          (omega here.is_after) found.1)

@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the steps of a rewrite add up.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.mir.specs.Bodies use Body as Packed, body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use
+    after_statement, after_written, branch_is_scoped, in_arms
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Taming use
+    branch_is_tame, tame_after, tame_after_one, tame_deeper
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Typing use
+    branch_is_typed, test_in, typed_after, typed_after_one
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use
+    rewrites_branch, writes_around, writes_both, writes_inside, writes_nothing
+from Rattle.mir_optimizer.specs.Steps.Ghosts use Ghosts
+from Rattle.mir_optimizer.specs.Steps.Rewriting use
+    Did, Facts, IsReady, of_arms, of_body, of_statement
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use IsTyped, OperandIn, StaysTyped, TypeIn
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, IsScoped, StaysScoped, below
+from Rattle.mir_optimizer.specs.Traversal.Taming use AddsNoExit, IsTame
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsBranchOf, Rewrites, Rules, Wrote, new_storage, rewrite_block, rewrite_loop, rewrite_next,
+    rewrite_nothing, rewrite_storage
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    Closes, after_writing, arm_bodies, new_branch, text
+from Rattle.mir_optimizer.types use walk-Branch as Branch, writer-Writer as Writer
+from RattleDenotation.Coroutine use append
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Statement, Ty, block, loop, skip, with_storage, ◌⨾◌
+from RattleMirOptimizer.Matching use next_pair, no_pairs
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+record Give (first second both : Facts) : Type 1 where
+  follows : (rules : Rules) → first.Follows rules → second.Follows rules → both.Follows rules
+  fits : (count : ℕ) → first.Fits count → second.Fits count → both.Fits count
+  tame : (more : ℕ) → first.Tame more → second.Tame more → both.Tame more
+  typed : (from to : ℕ) → first.Typed from to → second.Typed from to → both.Typed from to
+
+abbrev no_facts : Facts
+no_facts = record { Follows = λ _. ⊤; Fits = λ _. ⊤; Tame = λ _. ⊤; Typed = λ _ _. ⊤ }
+
+abbrev pub of_test : (old new : Operand) → Facts
+of_test old new = record {
+  Follows = λ rules. rules.Test old new;
+  Fits = λ count. IsAllowed (below count) new;
+  Tame = λ _. ⊤;
+  Typed = λ from to. OperandIn from old → OperandIn to new;
+}
+
+abbrev pub of_storage : Local → Ty → Local × Written → (old new : Writer) → Facts
+of_storage pointer ty kept old new = record {
+  Follows = λ rules. Wrote old new λ before. rules.Storage pointer ty before kept;
+  Fits = λ count. (kept.0 < count) × StaysScoped old new count;
+  Tame = λ _. AddsNoExit old new;
+  Typed = λ from to. TypeIn from ty → TypeIn to (ty_of kept.1) × StaysTyped old new to;
+}
+
+abbrev pub Opens : (old new : Writer) (outer : Packed) → Type 0
+Opens old new outer = (text new ≡ skip) × (outer ≡ old.body)
+
+wrote_nothing :
+    {rules : Rules} {depth : ℕ} {new : Body} → Rewrites rules depth skip new → new ≡ skip
+wrote_nothing rewrite_nothing = refl
+
+mod _ {R : Type 0} (it : Ghosts R) where
+  did_both : {a b c : R} {first second : Facts} (both : Facts)
+      → Did it a b first
+      → Did it b c second
+      → Give first second both
+      → Did it a c both
+  did_both _ first second give = record {
+    learns = λ w h.
+        let (h, later) = second.learns w h in
+        let (h, earlier) = first.learns w h in (h, give.follows _ earlier later);
+    items = grind_qf only (first.items, second.items);
+    steady = (second.steady.0, second.steady.1 ∙ first.steady.1);
+    room = λ count h.
+        let (h, later) = second.room count h in
+        let (h, earlier) = first.room count h in (h, give.fits count earlier later);
+    tame = λ more h.
+        let (h, later) = second.tame more h in
+        let (h, earlier) = first.tame more h in (h, give.tame more earlier later);
+    reads = λ count h. first.reads count (second.reads count h);
+    typed = λ from to h.
+        let (h, later) = second.typed from to h in
+        let (h, earlier) = first.typed from to h in (h, give.typed from to earlier later);
+  }
+
+  did_nothing : (now : R) → it.scoping.IsSound now → Did it now now no_facts
+  did_nothing _ sound = record {
+    learns = λ _ h. (h, tt);
+    items = grind_qf;
+    steady = (sound, refl);
+    room = λ _ h. (h, tt);
+    tame = λ _ h. (h, tt);
+    reads = λ _ h. h;
+    typed = λ _ _ h. (h, tt);
+  }
+
+  pub ready_for_part :
+      {now : R} {InEach : (Statement → Type 0) → Type 0} {Tame : Type 0}
+      (InPart : (Statement → Type 0) → Type 0) {PartIsTame : Type 0}
+      → IsReady it now InEach Tame
+      → ((P : Statement → Type 0) → InEach P → InPart P)
+      → PartIsTame
+      → IsReady it now InPart PartIsTame
+  ready_for_part _ ready part tame = record {
+    sound = ready.sound;
+    names = part _ ready.names;
+    tame = tame;
+    typed = λ count h. part _ (ready.typed count h);
+  }
+
+  pub still_ready :
+      {old new : R} {facts : Facts} {InEach : (Statement → Type 0) → Type 0} {Tame : Type 0}
+      → Did it old new facts
+      → IsReady it old InEach Tame
+      → IsReady it new InEach Tame
+  still_ready did ready = record {
+    sound = did.steady.0;
+    names = rw did.steady.1 ready.names;
+    tame = ready.tame;
+    typed = λ count h. ready.typed count (did.reads count h);
+  }
+
+  mod _ (depth : ℕ) where
+    pub did_empty_body : (now : R) (out : Writer)
+        → it.scoping.IsSound now
+        → Did it now now (of_body depth skip out out)
+    did_empty_body now out sound =
+        did_both _ (did_nothing now sound) (did_nothing now sound) record {
+          follows = λ _ _ _. (skip, writes_nothing (text out), rewrite_nothing);
+          fits = λ _ _ _ h. h;
+          tame = λ _ _ _ h. h;
+          typed = λ _ _ _ _ _ h. h;
+        }
+
+    pub did_body : {a b c : R} (first : Statement) (rest : Body) (x y z : Writer)
+        → Did it a b (of_statement depth first x y)
+        → Did it b c (of_body depth rest y z)
+        → Did it a c (of_body depth (first ⨾ rest) x z)
+    did_body _ _ x _ _ first rest = did_both _ first rest record {
+      follows =
+          λ _ u v. (append u.0 v.0, writes_both (text x) u.0 v.0 u.1 v.1, rewrite_next u.2 v.2);
+      fits = λ _ u v h. v (u h);
+      tame = λ _ u v h. v (u h);
+      typed = λ _ _ u v all h. v all.2 (u (all.0, all.1) h);
+    }
+
+    pub did_alone : {a b c : R} (first : Statement) (x y z : Writer)
+        → Did it a b (of_statement depth first x y)
+        → Did it b c (of_body depth skip y z)
+        → Did it a c (of_statement depth first x z)
+    did_alone _ _ y _ first rest = did_both _ first rest record {
+      follows = λ _ u v.
+          (u.0, (rw (wrote_nothing v.2) at v.1) ∙ sym (writes_nothing (text y)) ∙ u.1, u.2);
+      fits = λ _ u v h. v (u h);
+      tame = λ _ u v h. v (u h);
+      typed = λ _ _ u v all h. v tt (u all h);
+    }
+
+    pub did_block : {a b : R} (inner : Body) (w x y z : Writer) (outer : Packed)
+        → Opens w x outer
+        → Did it a b (of_body (suc depth) inner x y)
+        → Closes y z outer block
+        → Did it a b (of_statement depth (block inner) w z)
+    did_block _ _ _ _ _ _ opens did closes = did_both _ did (did_nothing _ did.steady.0) record {
+      follows = λ _ u _. (block u.0 ⨾ skip,
+          writes_around (λ body. block body ⨾ skip) u.0 (opens.0, ap body_of opens.1) u.1 closes,
+          rewrite_block u.2);
+      fits = λ count u _ h.
+          after_statement count _ _ closes ((tt, tt), u (rw opens.0 tt)) (rw opens.1 h);
+      tame = λ _ u _ h.
+          tame_after_one _ _ _ closes (tame_deeper _ _ _ (omega only) (u (rw opens.0 tt)))
+            (rw opens.1 h);
+      typed = λ _ to u _ given h.
+          typed_after_one to _ _ closes (tt, u given.1 (rw opens.0 tt)) (rw opens.1 h);
+    }
+
+    pub did_loop : {a b : R} (inner : Body) (w x y z : Writer) (outer : Packed)
+        → Opens w x outer
+        → Did it a b (of_body (suc depth) inner x y)
+        → Closes y z outer loop
+        → Did it a b (of_statement depth (loop inner) w z)
+    did_loop _ _ _ _ _ _ opens did closes = did_both _ did (did_nothing _ did.steady.0) record {
+      follows = λ _ u _. (loop u.0 ⨾ skip,
+          writes_around (λ body. loop body ⨾ skip) u.0 (opens.0, ap body_of opens.1) u.1 closes,
+          rewrite_loop u.2);
+      fits = λ count u _ h.
+          after_statement count _ _ closes ((tt, tt), u (rw opens.0 tt)) (rw opens.1 h);
+      tame = λ _ u _ h.
+          tame_after_one _ _ _ closes (tame_deeper _ _ _ (omega only) (u (rw opens.0 tt)))
+            (rw opens.1 h);
+      typed = λ _ to u _ given h.
+          typed_after_one to _ _ closes (tt, u given.1 (rw opens.0 tt)) (rw opens.1 h);
+    }
+
+    pub did_storage :
+        {a b c : R} (pointer : Local) (ty : Ty) (kept : Local × Written) (inner : Body)
+        (v w x y z : Writer) (outer : Packed)
+        → Opens v w outer
+        → Did it a b (of_storage pointer ty kept w x)
+        → Did it b c (of_body depth inner x y)
+        → Closes y z outer (with_storage kept.0 (ty_of kept.1))
+        → Did it a c (of_statement depth (with_storage pointer ty inner) v z)
+    did_storage _ _ kept _ _ w _ _ _ _ opens first did closes = did_both _ first did record {
+      follows = λ _ u v. (new_storage kept (append u.0 v.0),
+          writes_around (new_storage kept) (append u.0 v.0) (opens.0, ap body_of opens.1)
+            (writes_both (text w) u.0 v.0 u.1 v.1) closes,
+          rewrite_storage u.2 v.2);
+      fits = λ count u v h.
+          after_statement count _ _ closes (((u.0, tt), tt), v (u.1 (rw opens.0 tt)))
+            (rw opens.1 h);
+      tame = λ _ u v h. tame_after_one _ _ _ closes (v (u _ (rw opens.0 tt))) (rw opens.1 h);
+      typed = λ _ to u v given h.
+          typed_after_one to _ _ closes ((u given.0).0, v given.1 ((u given.0).1 (rw opens.0 tt)))
+            (rw opens.1 h);
+    }
+
+    pub did_branch :
+        {a b c : R} {s : Statement} (original : Branch) (test : Operand) (arms : List Body)
+        (x y : Writer)
+        → IsBranchOf s original
+        → Did it a b (of_test (operand_of original.test) test)
+        → Did it b c (of_arms depth (arm_bodies original) arms)
+        → text y ≡ after_writing (new_branch test original arms) (text x)
+        → Did it a c (of_statement depth s x y)
+    did_branch original test arms _ _ is first did writes = did_both _ first did record {
+      follows = λ rules u v.
+          (new_branch test original arms, writes, rewrites_branch rules depth is test arms u v);
+      fits = λ count u v. after_written count _ _ writes (branch_is_scoped count _ original _ u v);
+      tame = λ _ _ v. tame_after _ _ _ writes (branch_is_tame _ _ original _ v);
+      typed = λ from to u v given. typed_after to _ _ writes (
+          branch_is_typed to _ original _ (u (test_in from is given.0)) (v (in_arms _ is given.1)));
+    }
+
+    pub did_no_arms : (now : R) → it.scoping.IsSound now → Did it now now (of_arms depth [] [])
+    did_no_arms now sound = did_both _ (did_nothing now sound) (did_nothing now sound) record {
+      follows = λ _ _ _. no_pairs;
+      fits = λ _ _ _. tt;
+      tame = λ _ _ _. tt;
+      typed = λ _ _ _ _ _. tt;
+    }
+
+    pub did_arms : {a b c : R} (first : Body) (rest more : List Body) (x y : Writer)
+        → text x ≡ skip
+        → Did it a b (of_body depth first x y)
+        → Did it b c (of_arms depth rest more)
+        → Did it a c (of_arms depth (first ∷ rest) (text y ∷ more))
+    did_arms _ _ _ _ _ empty first rest = did_both _ first rest record {
+      follows = λ _ u v. rw (writes_inside u.0 empty u.1) (next_pair u.2 v);
+      fits = λ _ u v. (u (rw empty tt), v);
+      tame = λ _ u v. (u (rw empty tt), v);
+      typed = λ _ _ u v all. (u all.0 (rw empty tt), v all.1);
+    }

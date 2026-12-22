@@ -1,0 +1,147 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks an allocation, with its common tails written once.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.abi_theory.specs.Signed use places_at };
+ghost { from Rattle.equation_func.specs.Views use StateOk };
+ghost { from Rattle.refusal.types use Outcome };
+ghost { from Rattle.wide_low.specs.Graph use graph };
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_low.specs.Meaning use meaning };
+ghost { from Rattle.wide_run.specs.Run use ◌⊑◌ };
+
+use ids::Signatures;
+use low_func::target::FuncOf;
+use low_pairs::Paired;
+use machine::Reg;
+use refusal::{Outcome, Refusal};
+
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub shares: bool,
+    /// Whether to keep the allocation as it was when its shared form is refused.
+    pub falls_back: bool,
+    /// A register that holds no value, which the allocation may point into its frame.
+    pub base: Option<Reg>,
+}
+
+/// Whether `after` is an allocation of `before`.
+pub fn check_allocation<level l, M: Paired>(
+    sigs: &Signatures,
+    before: &FuncOf<M>,
+    after: &FuncOf<M>,
+    base: Option<Reg>,
+    equations: &mut equation_func::Tables,
+) -> Outcome
+where
+    l >= 1,
+    logic l
+    requires { Sized before.now × Sized after.now × StateOk equations.old.state }
+    ensures refines {
+        result ≡ Outcome.Ok
+        → (after.now.id.id ≡ before.now.id.id)
+          × (meaning (places_at sigs.now) (graph M-Machine.target before.now)
+              ⊑ meaning (places_at sigs.now) (graph M-Machine.target after.now))
+    }
+    ensures state_ok { StateOk equations.new.state }
+{
+    if check_alloc::holds::<M>(before, after, sigs, base, equations) {
+        Outcome::Ok
+    } else {
+        Outcome::Refused {
+            why: reason(equations),
+            detail: equations.refused_at(),
+        }
+    }
+}
+
+fn reason(equations: &equation_func::Tables) -> Refusal {
+    if equations.is_full() {
+        Refusal::TooLarge
+    } else {
+        Refusal::SearchRefused
+    }
+}
+
+/// The check read each block whole, so it would fill its tables again.
+fn had_no_room(checked: Outcome) -> bool {
+    matches!(
+        checked,
+        Outcome::Refused {
+            why: Refusal::TooLarge,
+            ..
+        }
+    )
+}
+
+/// The same, once the blocks of `after` share their tails. The check reads `whole`, which has
+/// each block written out.
+fn check_shared<level l, M: Paired>(
+    sigs: &Signatures,
+    before: &FuncOf<M>,
+    after: &mut FuncOf<M>,
+    whole: &mut FuncOf<M>,
+    tails: &mut tails::Scratch<M::Cond>,
+    base: Option<Reg>,
+    equations: &mut equation_func::Tables,
+) -> Outcome
+where
+    l >= 1,
+    logic l
+    requires { Sized before.now × Sized after.old × Sized whole.old × StateOk equations.old.state }
+    ensures refines {
+        result ≡ Outcome.Ok
+        → (after.new.id.id ≡ before.now.id.id)
+          × (meaning (places_at sigs.now) (graph M-Machine.target before.now)
+              ⊑ meaning (places_at sigs.now) (graph M-Machine.target after.new))
+    }
+    ensures sized { Sized after.new × Sized whole.new × StateOk equations.new.state }
+{
+    if !tails::share::<M>(after, whole, tails) {
+        return Outcome::Refused {
+            why: Refusal::SearchRefused,
+            detail: 0,
+        };
+    }
+    check_allocation::<M>(sigs, before, whole, base, equations)
+}
+
+/// An allocation that was found, with its tails shared, or else, if the options allow it, as it
+/// was.
+pub fn share_and_check<level l, M: Paired>(
+    options: Options,
+    sigs: &Signatures,
+    before: &FuncOf<M>,
+    after: &mut FuncOf<M>,
+    whole: &mut FuncOf<M>,
+    tails: &mut tails::Scratch<M::Cond>,
+    equations: &mut equation_func::Tables,
+) -> Outcome
+where
+    l >= 1,
+    logic l
+    requires { Sized before.now × Sized after.old × Sized whole.old × StateOk equations.old.state }
+    ensures refines {
+        result ≡ Outcome.Ok
+        → (after.new.id.id ≡ before.now.id.id)
+          × (meaning (places_at sigs.now) (graph M-Machine.target before.now)
+              ⊑ meaning (places_at sigs.now) (graph M-Machine.target after.new))
+    }
+    ensures sized { Sized after.new × Sized whole.new × StateOk equations.new.state }
+{
+    tails.was_refused = false;
+    if !options.shares {
+        return check_allocation::<M>(sigs, before, after, options.base, equations);
+    }
+    let shared = check_shared::<M>(sigs, before, after, whole, tails, options.base, equations);
+    if matches!(shared, Outcome::Ok) || !options.falls_back || had_no_room(shared) {
+        return shared;
+    }
+    tails.was_refused = true;
+    tails::undo(after, tails);
+    check_allocation::<M>(sigs, before, after, options.base, equations)
+}

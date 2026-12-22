@@ -1,0 +1,324 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A flat block: how its rows split, and what comes in ahead of its end.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.check_reshape.specs.Paths use code_at
+from Rattle.ids.types use Run
+from Rattle.mid.specs.Graph use Code, Graph, Line, graph, line_of, plain
+from Rattle.mid.types use Func, Inst
+from Rattle.simplify.specs.Checks.Hoisting use Total
+from Rattle.simplify.specs.Flattening use
+    AllCheap, Flat, Flattening, NoPhiMove, pushed, rows_of, speculated, writes_phi
+from Rattle.simplify.specs.Kept use Good, SsaBy
+from Rattle.simplify.specs.Lemmas.Checking.HoistChecked use total_runs
+from Rattle.simplify.specs.Lemmas.Flattening.FlatBlocks use Fs, Gt, T, on
+from Rattle.simplify.specs.Lemmas.Flattening.FlatOnce use Line-plain, own, spec_phi
+from Rattle.simplify.specs.Lemmas.Flattening.FlatPlace use am, code₀, fa, mid_at, spec_view
+from Rattle.simplify.specs.Lemmas.Flattening.FlatReads use Flat-line, line_view
+from Rattle.simplify.specs.Lemmas.Flattening.FlatRows use
+    IsTail, Tailing, at_mem, map_fwd, pushed_at, split_rows, t_move, t_nil, t_nop
+from Rattle.simplify.specs.Lemmas.Flattening.FlatShape use
+    no_Reg_start, phi_none, phi_true, total_pure
+from Rattle.simplify.specs.Lemmas.Flattening.FlatStand use line_reads_lem
+from Rattle.simplify.specs.Lemmas.Flattening.FlatWalk use Added, Ahead, a_comes, a_nil, a_nop
+from Rattle.simplify.specs.View use Analyzed, order_of, parent_of, phi_of
+from Rattle.simplify.types use analyses-Analyses as Analyses, ssa-roles-Roles as Roles
+from Rattle.simplify_theory.specs.Uses use output
+from Rattle.walk_theory.specs.Formed use LineAt
+from Rattle.walk_theory.specs.Lemmas.Defined use Bool-cases
+from Rattle.walk_theory.specs.Lemmas.Lines use Pure-of, writes_one
+from Rattle.walk_theory.specs.Walked use writes, ◌∈◌
+from native.Decide use ℕ_discrete
+from native.List use get_elem?
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_move : Inst → Bool
+is_move Inst.Nop = false
+is_move (Inst.Move v₁ v₂) = true
+is_move (Inst.Bin v₁ v₂ v₃ v₄ v₅) = false
+is_move (Inst.Div v₁ v₂ v₃ v₄ v₅) = false
+is_move (Inst.Un v₁ v₂ v₃ v₄) = false
+is_move (Inst.Zext v₁ v₂ v₃) = false
+is_move (Inst.Sext v₁ v₂ v₃ v₄) = false
+is_move (Inst.AssumeFits v₁ v₂ v₃) = false
+is_move (Inst.AssumeIs v₂ v₃ v₁) = false
+is_move (Inst.Set v₁ v₂) = false
+is_move (Inst.Select v₁ v₂ v₃ v₄) = false
+is_move (Inst.Lea v₁ v₂) = false
+is_move (Inst.Load v₁ v₂ v₃) = false
+is_move (Inst.Store v₁ v₂ v₃) = false
+is_move (Inst.Copy v₁ v₂ v₃ v₄) = false
+is_move (Inst.Bulk v₁ v₂ v₃ v₄) = false
+is_move (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) = false
+is_move (Inst.Three v₁ v₃ v₄ v₅ v₂) = false
+is_move (Inst.Block v₁ hi v₃ v₄ v₅ v₂) = false
+is_move (Inst.Lanes v₁ v₂ v₃ v₄ v₅) = false
+is_move (Inst.Address v₃ v₂) = false
+is_move (Inst.FloatNeg v₁ v₂ v₃) = false
+is_move (Inst.IntToFloat v₁ v₂ v₃ v₄) = false
+is_move (Inst.FloatToInt v₁ v₂ v₃ v₄) = false
+is_move (Inst.FloatToFloat v₁ v₂ v₃) = false
+is_move (Inst.Call v₁ v₂ v₃) = false
+is_move (Inst.Havoc v₁) = false
+
+-- a line that ran ahead is no move, if it was none
+pub spec_no_Move :
+    (roles : Roles) (z y : Inst) → y ≡ speculated z → NoPhiMove roles z → NoPhiMove roles y
+spec_no_Move roles z y e nr d s q = elim (spec_view z) [
+  | inl same ↦ nr d s (sym same ∙ sym e ∙ q)
+  | inr v ↦ let (wd, d₂, s₂, is_z, sp) = v in absurd (true≢false (ap is_move (sym q ∙ e ∙ sp)))
+]
+
+-- what a line writes, by its output
+pub out_writes : (f : Func) (x : Inst) (d : ℕ) → output x ≡ some d → d ∈ writes (line_of f x)
+out_writes f x d e = elim (line_view f x) [
+  | inl p ↦ rw (p, writes, e) (Memᴰ.head refl)
+  | inr u ↦ absurd (none-ne-some d (sym u ∙ e))
+]
+
+-- the rows of a tail
+pub Tailing-at : (roles : Roles) (xs : List Inst)
+    → Tailing roles xs
+    → (j : ℕ) (z : Inst) → get_elem? xs j ≡ some z
+    → IsTail roles z
+Tailing-at roles [] t_nil j z e = absurd (none-ne-some z e)
+Tailing-at roles (Inst.Nop ∷ xs) (t_nop t) zero z e = inl (sym (some-injective _ z e))
+Tailing-at roles (Inst.Nop ∷ xs) (t_nop t) (suc j) z e = Tailing-at roles xs t j z e
+Tailing-at roles (Inst.Move d o ∷ xs) (t_move d₂ o₂ a has t) zero z e =
+    inr (d, o, a, sym (some-injective _ z e), has)
+Tailing-at roles (Inst.Move d o ∷ xs) (t_move d₂ o₂ a has t) (suc j) z e =
+    Tailing-at roles xs t j z e
+Tailing-at roles (Inst.Bin _ _ _ _ _ ∷ xs) x9 j z e = elim x9 [ ]
+Tailing-at roles (Inst.Three _ _ _ _ _ ∷ xs) x9 j z e = elim x9 [ ]
+Tailing-at roles (Inst.Block _ hi _ _ _ _ ∷ xs) x9 j z e = elim x9 [ ]
+Tailing-at roles (Inst.Div _ _ _ _ _ ∷ xs) x10 j z e = elim x10 [ ]
+Tailing-at roles (Inst.Un _ _ _ _ ∷ xs) x10 j z e = elim x10 [ ]
+Tailing-at roles (Inst.Zext _ _ _ ∷ xs) x10 j z e = elim x10 [ ]
+Tailing-at roles (Inst.Sext _ _ _ _ ∷ xs) x12 j z e = elim x12 [ ]
+Tailing-at roles (Inst.AssumeFits _ _ _ ∷ xs) x12 j z e = elim x12 [ ]
+Tailing-at roles (Inst.AssumeIs _ _ _ ∷ xs) x12 j z e = elim x12 [ ]
+Tailing-at roles (Inst.Set _ _ ∷ xs) x12 j z e = elim x12 [ ]
+Tailing-at roles (Inst.Select _ _ _ _ ∷ xs) x15 j z e = elim x15 [ ]
+Tailing-at roles (Inst.Lea _ _ ∷ xs) x14 j z e = elim x14 [ ]
+Tailing-at roles (Inst.Load _ _ _ ∷ xs) x16 j z e = elim x16 [ ]
+Tailing-at roles (Inst.Store _ _ _ ∷ xs) x17 j z e = elim x17 [ ]
+Tailing-at roles (Inst.Copy _ _ _ _ ∷ xs) x19 j z e = elim x19 [ ]
+Tailing-at roles (Inst.Bulk _ _ _ _ ∷ xs) x19 j z e = elim x19 [ ]
+Tailing-at roles (Inst.FloatBin _ _ _ _ _ ∷ xs) x21 j z e = elim x21 [ ]
+Tailing-at roles (Inst.Lanes _ _ _ _ _ ∷ xs) x9 j z e = elim x9 [ ]
+Tailing-at roles (Inst.Address _ _ ∷ xs) x9 j z e = elim x9 [ ]
+Tailing-at roles (Inst.FloatNeg _ _ _ ∷ xs) x20 j z e = elim x20 [ ]
+Tailing-at roles (Inst.IntToFloat _ _ _ _ ∷ xs) x22 j z e = elim x22 [ ]
+Tailing-at roles (Inst.FloatToInt _ _ _ _ ∷ xs) x23 j z e = elim x23 [ ]
+Tailing-at roles (Inst.FloatToFloat _ _ _ ∷ xs) x23 j z e = elim x23 [ ]
+Tailing-at roles (Inst.Call _ _ _ ∷ xs) x24 j z e = elim x24 [ ]
+Tailing-at roles (Inst.Havoc _ ∷ xs) x23 j z e = elim x23 [ ]
+
+pushed_app : (roles : Roles) (s : Inst → Inst) (xs ys : List Inst)
+    → pushed roles s (xs ++ ys) ≡ pushed roles s xs ++ pushed roles s ys
+pushed_app roles s [] ys = refl
+pushed_app roles s (x ∷ xs) ys = elim (Bool-cases (writes_phi roles (s x))) [
+  | inl t ↦ rw (t, pushed_app roles s xs ys) refl
+  | inr u ↦ rw (u, pushed_app roles s xs ys) refl
+]
+
+-- rows that write no phi register stay
+pushed_free : (roles : Roles) (xs : List Inst)
+    → ((i : ℕ) (x : Inst) → get_elem? xs i ≡ some x → writes_phi roles x ≡ false)
+    → pushed roles (λ x. x) xs ≡ xs
+pushed_free roles [] h = refl
+pushed_free roles (x ∷ xs) h = rw (h 0 x refl, pushed_free roles xs λ i z e. h (suc i) z e) refl
+
+-- a row of the tail that stays is a Nop
+pub tail_nop : (roles : Roles) (tail : List Inst)
+    → Tailing roles tail
+    → (n : ℕ) (y : Inst) → get_elem? (pushed roles (λ x. x) tail) n ≡ some y
+    → y ≡ Inst.Nop
+tail_nop roles tail t n y e =
+    let (j, z, at, is_y, w, kept) = pushed_at roles (λ x. x) tail n y e in
+    elim (Tailing-at roles tail t j z at) [
+      | inl u ↦ is_y ∙ u
+      | inr v ↦
+          let (d, o, a, is_z, has) = v in
+          absurd (true≢false (sym (rw (is_z, writes_phi, has) refl) ∙ w))
+    ]
+
+pub split_pushed : (roles : Roles) (pre tail : List Inst)
+    → ((i : ℕ) (x : Inst) → get_elem? pre i ≡ some x → writes_phi roles x ≡ false)
+    → pushed roles (λ x. x) (pre ++ tail) ≡ pre ++ pushed roles (λ x. x) tail
+split_pushed roles pre tail h =
+    pushed_app roles (λ x. x) pre tail
+    ∙ ap (λ (l : List Inst). l ++ pushed roles (λ x. x) tail) (pushed_free roles pre h)
+
+mod _ (f₀ f : Func) (a : Analyses) (roles : Roles) (i : ℕ) (H : Flattening f₀ f a roles i)
+    (good : Good f₀) (A : Analyzed a f₀) (S : SsaBy f₀ a roles) where
+  abbrev rows₀ : ℕ → List Inst
+  rows₀ = own f₀ f a roles i H good A S
+
+  line₀ : (b k : ℕ) (x : Inst)
+      → b < f₀.nblocks
+      → get_elem? (rows₀ b) k ≡ some x
+      → LineAt (graph f₀) b k (line_of f₀ x)
+  line₀ b k x near at =
+      (code_at f₀ b, code₀ f₀ f a roles i H good A b near, map_fwd (line_of f₀) (rows₀ b) k x at)
+
+  -- a row that writes a phi register is a move, and so is what comes after it, or a Nop
+  writer_IsTail : (b k : ℕ) (x : Inst)
+      → b ∈ order_of a
+      → b < f₀.nblocks
+      → get_elem? (rows₀ b) k ≡ some x
+      → writes_phi roles x ≡ true
+      → IsTail roles x
+  writer_IsTail b k x inside near at w =
+      let (d, a₁, out, has) = phi_true roles x w in
+      let (d₂, s, is_y, is_r, (a₂, has₂)) =
+        S.0.join-writes b k d (line_of f₀ x) a₁ inside (line₀ b k x near at) (out_writes f₀ x d out)
+          has in
+      inr (d₂, s, a₂, Line-plain f₀ x (Inst.Move d₂ s) is_y, rw is_r has₂)
+
+  after_IsTail : (b k n : ℕ) (x y : Inst)
+      → b ∈ order_of a
+      → b < f₀.nblocks
+      → k < n
+      → get_elem? (rows₀ b) k ≡ some x
+      → get_elem? (rows₀ b) n ≡ some y
+      → writes_phi roles x ≡ true
+      → IsTail roles y
+  after_IsTail b k n x y inside near l at at₂ w =
+      let (d, a₁, out, has) = phi_true roles x w in
+      let ends =
+        S.0.join-writes b k d (line_of f₀ x) a₁ inside (line₀ b k x near at) (out_writes f₀ x d out)
+          has in
+      elim (S.0.ends_last b k n d (line_of f₀ x) (line_of f₀ y) inside l (line₀ b k x near at)
+        (line₀ b n y near at₂) ends) [
+          | inl u ↦
+              let (r, (d₂, s, is_y, is_r, (a₂, has₂))) = u in
+              inr (d₂, s, a₂, Line-plain f₀ y (Inst.Move d₂ s) is_y, rw is_r has₂)
+          | inr u ↦ inl (Line-plain f₀ y Inst.Nop u)
+        ]
+
+  -- the rows of a block of the walk: those that write no phi register, and then its end
+  pub rows_split : (b : ℕ)
+      → b ∈ order_of a
+      → b < f₀.nblocks
+      → (pre : List Inst) × (tail : List Inst) × (rows₀ b ≡ pre ++ tail)
+        × ((n : ℕ) (x : Inst) → get_elem? pre n ≡ some x → writes_phi roles x ≡ false)
+        × Tailing roles tail
+  rows_split b inside near =
+      split_rows roles (rows₀ b) (λ k x at w. writer_IsTail b k x inside near at w)
+        λ k n x y l at at₂ w. after_IsTail b k n x y inside near l at at₂ w
+
+  abbrev Gt₀ : Graph
+  Gt₀ = Gt f₀ f a roles i H good A S
+
+  -- a line that may run ahead, at a row of the flat block, with what it reads standing before it
+  mod _ (b : ℕ) (F : Flat f₀ f a.graph roles b) (inside : b ∈ order_of a) (near : b < f₀.nblocks)
+      (is_flat : fa f₀ f a roles i H good A b ≡ some F)
+      (free_b : am f₀ f a roles i H good A b ≡ false) where
+    abbrev c : Code
+    c = code_at f₀ b
+
+    abbrev c' : Code
+    c' = code_at f b
+
+    pub at₀ : get_elem? (graph f₀).blocks b ≡ some c
+    at₀ = code₀ f₀ f a roles i H good A b near
+
+    pub at₁ : get_elem? Gt₀.blocks b ≡ some c'
+    at₁ = rw free_b at (mid_at f₀ f a roles i H good A b near)
+
+    abbrev pub Ah : Inst → ℕ → ℕ → Type 0
+    Ah y d k =
+        Ahead (graph f₀) Gt₀ (phi_of roles) (order_of a) (parent_of a)
+          (Fs f₀ f a roles i H good A S) (on f₀ f a roles i H good A S)
+          (T f₀ f a roles i H good A S) b c c' inside at₀ at₁ y d k
+
+    pub ahead_of_lem : (k : ℕ) (y : Inst)
+        → Total y
+        → NoPhiMove roles y
+        → writes_phi roles y ≡ false
+        → get_elem? (rows_of f F.run) k ≡ some y
+        → (d : ℕ) × Ah y d k
+    ahead_of_lem k y t nr w at =
+        let (d, pure) = total_pure y t in
+        let (p, computes, out) = Pure-of y d pure in
+        let wrote : d ∈ writes (plain y) = rw (writes_one y d out) (Memᴰ.head refl) in
+        let line_y = Flat-line f₀ f a roles i H good A S b k F y is_flat near free_b at in
+        let plain_y : line_of f y ≡ plain y = elim (line_view f y) [
+          | inl e ↦ e
+          | inr u ↦ absurd (none-ne-some d (sym u ∙ out))
+        ] in
+        let free : phi_of roles d ≡ none = phi_none roles y d w out in
+        let start = no_Reg_start (phi_of roles) b y nr in
+        (d,
+          record {
+            total = total_runs y d t pure;
+            pure = pure;
+            free = free;
+            no_start = start;
+            reads =
+                line_reads_lem f₀ f a roles i H good A S b k d y inside
+                  (subst (λ (v : Line). LineAt Gt₀ b k v) plain_y line_y) wrote free start;
+          })
+
+    -- the lines of an arm that run ahead
+    pub arm_elem : (r : Run)
+        → AllCheap f₀ roles r
+        → (n : ℕ) (y : Inst) → get_elem? (pushed roles speculated (rows_of f₀ r)) n ≡ some y
+        → (y ≡ Inst.Nop) ⊎ (Total y × NoPhiMove roles y × (writes_phi roles y ≡ false))
+    arm_elem r cheap n y at =
+        let (j, z, at_z, is_y, w, kept) = pushed_at roles speculated (rows_of f₀ r) n y at in
+        elim (cheap z (at_mem (rows_of f₀ r) j z at_z)) [
+          | inl nop ↦ inl (is_y ∙ rw nop refl)
+          | inr u ↦ elim u [
+            | inl t ↦ absurd (true≢false (sym t ∙ sym (spec_phi f₀ f a roles i H good A S z) ∙ w))
+            | inr v ↦
+                let (wf, total, nr) = v in
+                inr (rw is_y total, spec_no_Move roles z y is_y nr, rw is_y w)
+          ]
+        ]
+
+    -- each row that comes ahead of the block's end
+    pub Added-of : (ws : List Inst) (k' : ℕ)
+        → ((n : ℕ) (y : Inst)
+            → get_elem? ws n ≡ some y
+            → (y ≡ Inst.Nop) ⊎ ((d : ℕ) × Ah y d (k' + n)))
+        → Added
+            (graph f₀)
+            Gt₀
+            (phi_of roles)
+            (order_of a)
+            (parent_of a)
+            (Fs f₀ f a roles i H good A S)
+            (on f₀ f a roles i H good A S)
+            (T f₀ f a roles i H good A S)
+            b c c' inside at₀ at₁ k'
+            (map (line_of f) ws)
+    Added-of [] k' h = a_nil
+    Added-of (y ∷ ys) k' h =
+        let rest = Added-of ys (k' + 1) λ n z e. shift_elem n z (h (suc n) z e) in
+        elim (h 0 y refl) [
+          | inl nop ↦ rw nop (a_nop rest)
+          | inr w ↦
+              let (d, g) = w in
+              let (p, computes, out) = Pure-of y d g.pure in
+              let plain_y : line_of f y ≡ plain y = elim (line_view f y) [
+                | inl e ↦ e
+                | inr u ↦ absurd (none-ne-some d (sym u ∙ out))
+              ] in
+              let k_zero : k' + 0 ≡ k' = omega in
+              rw plain_y (a_comes y d (subst (Ah y d) k_zero g) rest)
+        ]
+      where
+        shift_elem : (n : ℕ) (z : Inst)
+            → (z ≡ Inst.Nop) ⊎ ((d : ℕ) × Ah z d (k' + suc n))
+            → (z ≡ Inst.Nop) ⊎ ((d : ℕ) × Ah z d ((k' + 1) + n))
+        shift_elem n z (inl u) = inl u
+        shift_elem n z (inr w) =
+            let e : k' + suc n ≡ (k' + 1) + n = omega in inr (w.0, subst (Ah z w.0) e w.1)

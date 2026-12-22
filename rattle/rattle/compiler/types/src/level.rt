@@ -1,0 +1,689 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Universe levels. Only proofs use them, so unification and MIR leave them out.
+
+ghost { from Rattle.types.specs.Formats.Levels.Level use format as format_of_Level };
+ghost { from Rattle.types.specs.Formats.Levels.LevelBound use format as format_of_Bound };
+ghost {
+  from Rattle.types.specs.Formats.Levels.LevelLevelArguments use format as format_of_LevelArguments
+};
+ghost {
+  from Rattle.types.specs.Formats.Levels.LevelLevelParameter use format as format_of_LevelParameter
+};
+ghost {
+  from Rattle.types.specs.Formats.Levels.LevelLevelParameters use
+    format as format_of_LevelParameters
+};
+ghost { from Rattle.types.specs.Formats.Levels.LevelRows use format as format_of_Rows };
+ghost { from Rattle.types.specs.Internal.Levels use are_intact, never_fall_from, rows_are_intact };
+ghost { from RattleLemmas.Options use is_none };
+
+use crate::List;
+use base::checked::to_u32;
+use base::{Boxed, ItemId, Name, SmallVec};
+use encoding::{DecodeError, Decoder, Encode, Encoder};
+use limits::{MAX_LEVELS, MAX_LEVEL_OFFSET};
+
+/// The greatest of a number and of some levels, each with a number added. Equal levels are `==`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Level {
+    /// The number. It is 0 if some level has at least that much added, and so is never below it.
+    constant: u8,
+    /// One more than what is added to the logic's level, or 0 if that level has no part in it.
+    logic: u8,
+    /// The same for each of the item's further levels, in a byte each.
+    declared: u64,
+    /// Whether it is an unknown. Then `declared` holds the unknown's number, and the others are 0.
+    is_inferred: bool,
+}
+
+impl Level {
+    pub const ZERO: Level = Level {
+        constant: 0,
+        logic: 0,
+        declared: 0,
+        is_inferred: false,
+    };
+
+    /// The level at which the crate's proofs stand.
+    pub const LOGIC: Level = Level {
+        constant: 0,
+        logic: 1,
+        declared: 0,
+        is_inferred: false,
+    };
+
+    /// It is `None` past the limit. So are `declared` and `plus`.
+    pub fn number(value: u32) -> Option<Level> {
+        Level::ZERO.plus(value)
+    }
+
+    /// The further level with this index.
+    pub fn declared(index: u32) -> Option<Level> {
+        if index >= MAX_LEVELS {
+            return None;
+        }
+        Some(Level::ZERO.with_declared(index, 1))
+    }
+
+    /// An unknown, for a pass that infers levels. Nothing can be added to one.
+    pub fn inferred(number: u32) -> Level {
+        Level {
+            declared: u64::from(number),
+            is_inferred: true,
+            ..Level::ZERO
+        }
+    }
+
+    pub fn as_inferred(self) -> Option<u32> {
+        if self.is_inferred {
+            u32::try_from(self.declared).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn plus(self, more: u32) -> Option<Level> {
+        if self.is_inferred {
+            return if more == 0 { Some(self) } else { None };
+        }
+        let mut sum = Level {
+            constant: add(self.constant, more, MAX_LEVEL_OFFSET)?,
+            logic: add_to_term(self.logic, more)?,
+            ..Level::ZERO
+        };
+        for index in 0..MAX_LEVELS {
+            sum = sum.with_declared(index, add_to_term(self.term(index), more)?);
+        }
+        Some(sum.normal())
+    }
+
+    /// The level that is this much less, if each of its parts shows that there is one.
+    pub fn minus(self, less: u32) -> Option<Level> {
+        if self.is_inferred || (self.is_number() && self.constant() < less) {
+            return if less == 0 { Some(self) } else { None };
+        }
+        let mut difference = Level {
+            constant: u8::try_from(self.constant().saturating_sub(less)).ok()?,
+            logic: take_from_term(self.logic, less)?,
+            ..Level::ZERO
+        };
+        for index in 0..MAX_LEVELS {
+            difference = difference.with_declared(index, take_from_term(self.term(index), less)?);
+        }
+        Some(difference.normal())
+    }
+
+    /// Whether it is at most `other`, whatever the levels in them are.
+    pub fn is_at_most(self, other: Level) -> bool {
+        self.max(other) == other
+    }
+
+    pub fn is_number(self) -> bool {
+        self.logic == 0 && self.declared == 0 && !self.is_inferred
+    }
+
+    pub fn without_constant(self) -> Level {
+        Level {
+            constant: 0,
+            ..self
+        }
+    }
+
+    /// Neither may be an unknown.
+    pub fn max(self, other: Level) -> Level {
+        let mut greater = Level {
+            constant: self.constant.max(other.constant),
+            logic: self.logic.max(other.logic),
+            ..Level::ZERO
+        };
+        for index in 0..MAX_LEVELS {
+            greater = greater.with_declared(index, self.term(index).max(other.term(index)));
+        }
+        greater.normal()
+    }
+
+    pub fn constant(self) -> u32 {
+        u32::from(self.constant)
+    }
+
+    /// What it adds to the logic's level, if that has a part in it.
+    pub fn above_logic(self) -> Option<u32> {
+        u32::from(self.logic).checked_sub(1)
+    }
+
+    /// The same for a further level.
+    pub fn above_declared(self, index: u32) -> Option<u32> {
+        u32::from(self.term(index)).checked_sub(1)
+    }
+
+    /// The index of the further level that it is, with nothing added.
+    pub fn as_declared(self) -> Option<u32> {
+        match self.as_raised()? {
+            (index, 0) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// The same, and what is added to it.
+    pub fn as_raised(self) -> Option<(u32, u32)> {
+        let index = self.declared.trailing_zeros() / 8;
+        let added = self.above_declared(index)?;
+        if Level::declared(index)?.plus(added) == Some(self) {
+            Some((index, added))
+        } else {
+            None
+        }
+    }
+
+    /// With these for the further levels, and `bare` for each that has none. It is `None` if one that
+    /// it needs is, if it is more than just an unknown, or past the limit.
+    pub fn at(self, arguments: &[Option<Level>], bare: Option<Level>) -> Option<Level> {
+        if self.is_inferred {
+            return Some(self);
+        } else if let Some(index) = self.as_declared() {
+            return arguments.get(index as usize).copied().unwrap_or(bare);
+        }
+        let mut instance = Level {
+            declared: 0,
+            ..self
+        };
+        for index in 0..MAX_LEVELS {
+            if let Some(more) = self.above_declared(index) {
+                let argument = arguments.get(index as usize).copied().unwrap_or(bare)?;
+                if argument.is_inferred {
+                    return None;
+                }
+                instance = instance.max(argument.plus(more)?);
+            }
+        }
+        Some(instance)
+    }
+
+    fn term(self, index: u32) -> u8 {
+        if self.is_inferred {
+            return 0;
+        }
+        let moved = self.declared.checked_shr(index.saturating_mul(8));
+        (moved.unwrap_or(0) % 256) as u8
+    }
+
+    /// The term has to be empty.
+    fn with_declared(self, index: u32, term: u8) -> Level {
+        let moved = u64::from(term).checked_shl(index.saturating_mul(8));
+        Level {
+            declared: self.declared | moved.unwrap_or(0),
+            ..self
+        }
+    }
+
+    fn normal(self) -> Level {
+        let mut greatest = self.logic;
+        for index in 0..MAX_LEVELS {
+            greatest = greatest.max(self.term(index));
+        }
+        if self.constant < greatest {
+            Level {
+                constant: 0,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
+impl Encode for Level {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_Level };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.constant.encode(out);
+        self.logic.encode(out);
+        self.declared.encode(out);
+        self.is_inferred.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Level {
+            constant: u8::decode(input)?,
+            logic: u8::decode(input)?,
+            declared: u64::decode(input)?,
+            is_inferred: bool::decode(input)?,
+        })
+    }
+}
+
+fn add(value: u8, more: u32, limit: u32) -> Option<u8> {
+    let sum = u32::from(value).checked_add(more)?;
+    if sum <= limit {
+        u8::try_from(sum).ok()
+    } else {
+        None
+    }
+}
+
+fn add_to_term(term: u8, more: u32) -> Option<u8> {
+    if term == 0 {
+        Some(0)
+    } else {
+        add(term, more, MAX_LEVEL_OFFSET + 1)
+    }
+}
+
+fn take_from_term(term: u8, less: u32) -> Option<u8> {
+    if term == 0 {
+        Some(0)
+    } else if u32::from(term) > less {
+        u8::try_from(u32::from(term) - less).ok()
+    } else {
+        None
+    }
+}
+
+/// Each of these levels, with those arguments. See [`Level::at`].
+#[inline(always)]
+pub fn levels_at(
+    levels: &[Option<Level>],
+    arguments: &[Option<Level>],
+    bare: Option<Level>,
+) -> SmallVec<Option<Level>> {
+    let mut instances = SmallVec::new();
+    for &level in levels {
+        instances.push(match level {
+            Some(it) => it.at(arguments, bare),
+            None => None,
+        });
+    }
+    instances
+}
+
+/// A level that an item binds, other than the logic's. It is at most the logic's level.
+#[derive(Drop, PartialEq)]
+pub struct LevelParameter {
+    name: Name,
+    binder: ItemId,
+    least: Level,
+}
+
+impl LevelParameter {
+    pub fn new(name: Name, binder: ItemId, least: Level) -> Self {
+        LevelParameter {
+            name,
+            binder,
+            least,
+        }
+    }
+
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+
+    /// The item that binds it, which the items that inherit it keep.
+    pub fn binder(&self) -> ItemId {
+        self.binder
+    }
+
+    /// The greatest `E` of a `where m >= E`. It names only earlier levels.
+    pub fn least(&self) -> Level {
+        self.least
+    }
+}
+
+impl Clone for LevelParameter {
+    ghost { from Rattle.core.specs.Traits.Clone use always };
+
+    ghost is_clone = { λ it clone. clone ≡ it };
+    ghost exact = { always };
+
+    #[total]
+    fn clone(&self) -> Self {
+        LevelParameter {
+            name: self.name.clone(),
+            binder: self.binder,
+            least: self.least,
+        }
+    }
+}
+
+impl Encode for LevelParameter {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_LevelParameter };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.name.encode(out);
+        self.binder.encode(out);
+        self.least.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(LevelParameter {
+            name: Name::decode(input)?,
+            binder: ItemId::decode(input)?,
+            least: Level::decode(input)?,
+        })
+    }
+}
+
+/// The levels that an item binds, with those of its block. Few items have any.
+#[derive(Drop, PartialEq)]
+pub struct LevelParameters {
+    bound: Option<Boxed<Bound>>,
+}
+
+#[derive(Clone, Drop, PartialEq)]
+struct Bound {
+    logic: Option<Name>,
+    least: Level,
+    further: List<LevelParameter>,
+    inherited: u32,
+    logic_position: Option<u32>,
+}
+
+impl Encode for Bound {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_Bound };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.logic.encode(out);
+        self.least.encode(out);
+        self.further.encode(out);
+        self.inherited.encode(out);
+        self.logic_position.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Bound {
+            logic: Option::decode(input)?,
+            least: Level::decode(input)?,
+            further: List::decode(input)?,
+            inherited: u32::decode(input)?,
+            logic_position: Option::decode(input)?,
+        })
+    }
+}
+
+impl LevelParameters {
+    pub fn none() -> Self {
+        LevelParameters { bound: None }
+    }
+
+    /// `logic_position` is where the logic's level is among those that the item itself binds.
+    pub fn new(
+        logic: Option<Name>,
+        least: Level,
+        further: Vec<LevelParameter>,
+        inherited: u32,
+        logic_position: Option<u32>,
+    ) -> Self {
+        if logic.is_none() && further.is_empty() {
+            return LevelParameters::none();
+        }
+        let bound = Bound {
+            logic,
+            least,
+            further: List::from_vec(further),
+            inherited,
+            logic_position,
+        };
+        LevelParameters {
+            bound: Some(Boxed::new(bound)),
+        }
+    }
+
+    pub(crate) fn for_part(&self, is_member: bool) -> Self {
+        let mut levels = self.clone();
+        if let Some(boxed) = &mut levels.bound {
+            let bound = boxed.get_mut();
+            bound.logic_position = None;
+            bound.inherited = if is_member { bound.further.len() } else { 0 };
+        }
+        levels
+    }
+
+    pub(crate) fn logic(&self) -> Option<&Name> {
+        self.bound.as_ref()?.get().logic.as_ref()
+    }
+
+    pub(crate) fn least(&self) -> Level {
+        match &self.bound {
+            Some(bound) => bound.get().least,
+            None => Level::ZERO,
+        }
+    }
+
+    pub(crate) fn further(&self) -> &[LevelParameter] {
+        match &self.bound {
+            Some(bound) => bound.get().further.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub(crate) fn inherited(&self) -> u32 {
+        match &self.bound {
+            Some(bound) => bound.get().inherited,
+            None => 0,
+        }
+    }
+
+    pub(crate) fn logic_position(&self) -> Option<u32> {
+        self.bound.as_ref()?.get().logic_position
+    }
+}
+
+impl Clone for LevelParameters {
+    ghost { from Rattle.core.specs.Traits.Clone use always };
+
+    ghost is_clone = { λ it clone. clone ≡ it };
+    ghost exact = { always };
+
+    #[total]
+    fn clone(&self) -> Self {
+        LevelParameters {
+            bound: self.bound.clone(),
+        }
+    }
+}
+
+impl Encode for LevelParameters {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_LevelParameters };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.bound.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(LevelParameters {
+            bound: Option::decode(input)?,
+        })
+    }
+}
+
+/// The level arguments of some numbered things, such as a table's types. Few have any.
+#[derive(Drop, PartialEq)]
+pub struct LevelArguments {
+    /// It is `None` if there would be no rows.
+    rows: Option<Boxed<Rows>>,
+}
+
+#[derive(Clone, Drop, PartialEq)]
+struct Rows {
+    /// The number of what has each, in ascending order.
+    owners: List<u32>,
+    arguments: List<Option<Level>>,
+}
+
+impl LevelArguments {
+    pub fn new() -> Self {
+        LevelArguments { rows: None }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ is_none self.now.rows }
+    {
+        self.rows.is_none()
+    }
+
+    #[inline]
+    pub fn of(&self, owner: u32) -> &[Option<Level>] {
+        match &self.rows {
+            Some(rows) => rows.get().of(owner),
+            None => &[],
+        }
+    }
+
+    /// Whether each is given.
+    pub fn are_known(&self) -> bool {
+        match &self.rows {
+            Some(rows) => !rows.get().arguments.as_slice().contains(&None),
+            None => true,
+        }
+    }
+
+    /// Whether `add` could have made it. Only a damaged file gives one that it couldn't.
+    pub(crate) fn is_intact(&self) -> bool
+        ensures { result ≡ are_intact self.now }
+    {
+        match &self.rows {
+            Some(rows) => rows.get().is_intact(),
+            None => true,
+        }
+    }
+
+    /// The owner has to come after each that has some.
+    #[inline]
+    pub fn add(&mut self, owner: u32, arguments: &[Option<Level>]) {
+        if !arguments.is_empty() {
+            self.rows
+                .get_or_insert_with(|| Boxed::new(Rows::new()))
+                .get_mut()
+                .add(owner, arguments);
+        }
+    }
+
+    /// Keeps those of the first `len` owners.
+    #[inline]
+    pub fn truncate(&mut self, len: u32) {
+        if let Some(rows) = &mut self.rows {
+            rows.get_mut().truncate(len);
+            if rows.get().owners.is_empty() {
+                self.rows = None;
+            }
+        }
+    }
+}
+
+impl Clone for LevelArguments {
+    ghost { from Rattle.core.specs.Traits.Clone use always };
+
+    ghost is_clone = { λ it clone. clone ≡ it };
+    ghost exact = { always };
+
+    #[total]
+    fn clone(&self) -> Self {
+        LevelArguments {
+            rows: self.rows.clone(),
+        }
+    }
+}
+
+impl Encode for LevelArguments {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_LevelArguments };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.rows.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(LevelArguments {
+            rows: Option::decode(input)?,
+        })
+    }
+}
+
+impl Rows {
+    fn new() -> Self {
+        Rows {
+            owners: List::new(),
+            arguments: List::new(),
+        }
+    }
+
+    fn of(&self, owner: u32) -> &[Option<Level>] {
+        let owners = self.owners.as_slice();
+        let start = owners.partition_point(|it| *it < owner);
+        let end = owners.partition_point(|it| *it <= owner);
+        self.arguments.as_slice().get(start..end).unwrap_or(&[])
+    }
+
+    fn is_intact(&self) -> bool
+        ensures { result ≡ rows_are_intact self.now }
+    {
+        self.owners.len() == self.arguments.len() && never_fall(self.owners.as_slice())
+    }
+
+    fn add(&mut self, owner: u32, arguments: &[Option<Level>]) {
+        for &argument in arguments {
+            self.owners.push(owner);
+            self.arguments.push(argument);
+        }
+    }
+
+    fn truncate(&mut self, len: u32) {
+        let kept = to_u32(self.owners.as_slice().partition_point(|it| *it < len));
+        self.owners.truncate(kept);
+        self.arguments.truncate(kept);
+    }
+}
+
+impl Encode for Rows {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_Rows };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.owners.encode(out);
+        self.arguments.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Rows {
+            owners: List::decode(input)?,
+            arguments: List::decode(input)?,
+        })
+    }
+}
+
+fn never_fall(all: &[u32]) -> bool
+    ensures { result ≡ never_fall_from 0 all.now }
+{
+    let (mut least, mut numbers) = (0, all);
+    while let Some((&first, rest)) = numbers.split_first() {
+        if first < least {
+            return false;
+        }
+        (least, numbers) = (first, rest);
+    }
+    true
+}

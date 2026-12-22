@@ -1,0 +1,343 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+// Modified by Jack Danger for Danger, 2026
+
+//! Resolving names. Each method is that of `BodyScope`.
+
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Grows, HasAnyTy, HasId, HasItem, HasMethod, HasTy, HasTys, HasValue
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::Context;
+use base::{ItemId, SmallVec, Span};
+use resolve::{BodyScope, Error, Method, Outside, Value};
+use syntax::{Block, GenericArgument, Path, Segment, Type};
+use types::{Access, Head, Item, Scalar, Ty};
+
+type Outcome<T> = Result<T, (Span, Error)>;
+
+impl<'src> Context<'src> {
+    #[inline]
+    pub(crate) fn scope(&self) -> &BodyScope<'src> {
+        &self.scope
+    }
+
+    #[inline]
+    pub(crate) fn set_offset(&mut self, offset: u32)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.set_offset(offset);
+    }
+
+    pub(crate) fn enter_own_header(&mut self)
+        ensures { Grows self.old self.new }
+    {
+        self.scope.enter_own_header(&mut self.inference);
+    }
+
+    pub(crate) fn is_in_library(&self) -> bool {
+        self.scope.is_in_library()
+    }
+
+    #[inline]
+    pub(crate) fn note_read(&mut self, id: ItemId)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.note_read(id);
+    }
+
+    #[inline]
+    pub(crate) fn enter_block(&mut self, block: Block<'src>) -> Result<Outside, Error>
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.enter_block(block)
+    }
+
+    #[inline]
+    pub(crate) fn leave_block(&mut self, outside: Outside)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.leave_block(outside);
+    }
+
+    #[inline]
+    pub(crate) fn hides_variable(&mut self, name: &str) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.hides_variable(name)
+    }
+
+    #[inline]
+    pub(crate) fn is_item_pattern(&mut self, name: &str) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.is_item_pattern(name)
+    }
+
+    #[inline]
+    pub(crate) fn is_impl_name(&mut self, written: Type<'src>) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.is_impl_name(written)
+    }
+
+    #[inline]
+    pub(crate) fn goes_through_type(&mut self, path: Path<'src>) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.goes_through_type(path)
+    }
+
+    /// Those that may take a type with this head, or a reference to one.
+    pub(crate) fn likely_methods(&mut self, name: &str, head: Head) -> SmallVec<Method<'src>>
+        ensures { (self.new ≡ self.old) × All (HasMethod self.new) result }
+    {
+        if !self.solver.imported().is_empty() {
+            return self.trait_methods(name);
+        }
+        let heads = [
+            head,
+            Head::Reference(Access::Shared),
+            Head::Reference(Access::Unique),
+            Head::Reference(Access::Pinned),
+            Head::Reference(Access::Owning),
+            Head::Reference(Access::OwningPinned),
+        ];
+        let (assumed, mut methods) = (self.solver.assumed_traits(), SmallVec::new());
+        self.scope
+            .add_methods_for_heads(name, (&heads, &assumed), &mut methods);
+        methods
+    }
+
+    #[inline]
+    pub(crate) fn trait_methods(&mut self, name: &str) -> SmallVec<Method<'src>>
+        ensures { (self.new ≡ self.old) × All (HasMethod self.new) result }
+    {
+        let mut methods = SmallVec::new();
+        self.scope.add_trait_methods(name, &mut methods);
+        methods
+    }
+
+    #[inline]
+    pub(crate) fn unsized_method(
+        &mut self,
+        trait_id: ItemId,
+        shared: Ty,
+        name: &str,
+    ) -> Result<Option<Method<'src>>, Error>
+        requires { HasTy self.old shared }
+        ensures { (self.new ≡ self.old) × IfOk result (λ it. IfSome it (HasMethod self.new)) }
+    {
+        self.scope
+            .unsized_method(&self.inference, trait_id, shared, name)
+    }
+
+    #[inline]
+    pub(crate) fn unsized_methods(
+        &mut self,
+        trait_id: ItemId,
+        shared: Ty,
+        name: &str,
+    ) -> Result<SmallVec<Method<'src>>, Error>
+        requires { HasTy self.old shared }
+        ensures { (self.new ≡ self.old) × IfOk result (All (HasMethod self.new)) }
+    {
+        self.scope
+            .unsized_methods(&self.inference, trait_id, shared, name)
+    }
+
+    #[inline]
+    pub(crate) fn inherent_methods(&mut self, name: &str, ty: Ty) -> SmallVec<Method<'src>>
+        requires { HasTy self.old ty }
+        ensures { (self.new ≡ self.old) × All (HasMethod self.new) result }
+    {
+        // A hidden type has its `dyn`'s traits, whether or not they are in scope.
+        let owner = match self.hider_of(ty) {
+            Some(object) => object,
+            None => ty,
+        };
+        let mut methods = SmallVec::new();
+        self.scope
+            .add_inherent_methods(&self.inference, name, owner, &mut methods);
+        methods
+    }
+
+    #[inline]
+    pub(crate) fn names_lifetime(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        resolve::names_lifetime(&self.inference, ty)
+    }
+
+    #[inline]
+    pub(crate) fn names_lifetime_or_level(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        resolve::names_lifetime_or_level(&self.inference, ty)
+    }
+
+    pub(crate) fn resolve_method_prefix(
+        &mut self,
+        method: &Item,
+        segment: Segment<'src>,
+    ) -> Outcome<usize>
+        ensures { self.new ≡ self.old }
+    {
+        self.scope
+            .resolve_method_prefix(&self.inference, method, segment)
+    }
+
+    pub(crate) fn method_as_written(
+        &mut self,
+        method: &Item,
+        arguments: &[Ty],
+        written: &[Ty],
+    ) -> Option<Ty>
+        requires { HasTys self.old arguments.now × HasTys self.old written.now }
+        ensures { Grows self.old self.new × HasAnyTy self.new result }
+    {
+        self.scope
+            .written_method(&mut self.inference, method, arguments, written)
+    }
+
+    #[inline]
+    pub(crate) fn instance_as_written(&mut self, id: ItemId, arguments: &[Ty]) -> Option<Ty>
+        requires { HasTys self.old arguments.now × HasId self.old id }
+        ensures { Grows self.old self.new × HasAnyTy self.new result }
+    {
+        self.scope
+            .written_instance(&mut self.inference, id, arguments)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_length(&mut self, count: syntax::Expr<'src>) -> Outcome<Ty>
+        ensures { Grows self.old self.new × IfOk result (HasTy self.new) }
+    {
+        self.scope.resolve_length(&mut self.inference, count)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_constant(&mut self, value: syntax::Expr<'src>, ty: Scalar) -> Outcome<Ty>
+        ensures { Grows self.old self.new × IfOk result (HasTy self.new) }
+    {
+        self.scope.resolve_constant(&mut self.inference, value, ty)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_const_argument(
+        &mut self,
+        written: GenericArgument<'src>,
+        ty: Scalar,
+    ) -> Outcome<Ty>
+        ensures { Grows self.old self.new × IfOk result (HasTy self.new) }
+    {
+        self.scope
+            .resolve_const_argument(&mut self.inference, written, ty)
+    }
+
+    // These may leave new goals.
+
+    #[inline]
+    pub(crate) fn resolve_type(&mut self, written: Type<'src>) -> Outcome<Ty>
+        ensures { Grows self.old self.new × IfOk result (HasTy self.new) }
+    {
+        self.scope
+            .resolve_type(&mut self.inference, &mut self.goals.added, written)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_value(&mut self, path: Path<'src>) -> Outcome<Value>
+        ensures { Grows self.old self.new × IfOk result (HasValue self.new) }
+    {
+        self.scope
+            .resolve_value(&mut self.inference, &mut self.goals.added, path)
+    }
+
+    pub(crate) fn resolve_owner(&mut self, path: Path<'src>) -> Outcome<Ty>
+        ensures { Grows self.old self.new × IfOk result (HasTy self.new) }
+    {
+        self.scope
+            .resolve_owner(&mut self.inference, &mut self.goals.added, path)
+    }
+
+    pub(crate) fn traits_with(&self, name: &str) -> Vec<ItemId> {
+        self.scope.traits_with(name)
+    }
+
+    pub(crate) fn rule_out(&mut self, traits: Vec<ItemId>)
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.rule_out(traits);
+    }
+
+    pub(crate) fn resolve_member(&mut self, path: Path<'src>, owner: Ty) -> Outcome<Value>
+        requires { HasTy self.old owner }
+        ensures { Grows self.old self.new × IfOk result (HasValue self.new) }
+    {
+        self.scope
+            .resolve_member(&mut self.inference, &mut self.goals.added, path, owner)
+    }
+
+    #[inline]
+    pub(crate) fn open_origin(&mut self, path: Path<'src>) -> Option<ItemId>
+        ensures { self.new ≡ self.old }
+    {
+        self.scope.open_origin(path)
+    }
+
+    #[inline]
+    pub(crate) fn assumes_within(&self, origin: ItemId, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.scope.assumes_within(&self.inference, origin, ty)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_in_form(&mut self, path: Path<'src>, form: ItemId) -> Outcome<Value>
+        ensures { Grows self.old self.new × IfOk result (HasValue self.new) }
+    {
+        self.scope
+            .resolve_in_form(&mut self.inference, &mut self.goals.added, path, form)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_braced(&mut self, path: Path<'src>) -> Outcome<Value>
+        ensures { Grows self.old self.new × IfOk result (HasValue self.new) }
+    {
+        self.scope
+            .resolve_braced(&mut self.inference, &mut self.goals.added, path)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_method_arguments(
+        &mut self,
+        method: &Item,
+        inherited: &[Ty],
+        segment: Segment<'src>,
+    ) -> Outcome<SmallVec<Ty>>
+        requires { HasItem self.old method.now × HasTys self.old inherited.now }
+        ensures { Grows self.old self.new × IfOk result (HasTys self.new) }
+    {
+        self.scope.resolve_method_arguments(
+            &mut self.inference,
+            &mut self.goals.added,
+            method,
+            inherited,
+            segment,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn require_promised(&mut self, written: Type<'src>, reals: &[Ty]) -> Outcome<()>
+        requires { HasTys self.old reals.now }
+        ensures { Grows self.old self.new }
+    {
+        self.scope
+            .require_promised(&mut self.inference, &mut self.goals.added, written, reals)
+    }
+}

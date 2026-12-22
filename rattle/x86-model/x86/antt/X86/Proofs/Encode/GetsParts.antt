@@ -1,0 +1,600 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Single fields that can be written.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat}
+use X86.Base.Size.{Size, Size16To32, Size16Up, eqSize, eqSize16To32, eqSize16Up}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{usualSeg}
+use X86.Decode.Field as DecField
+use X86.Decode.Head
+use X86.Decode.Line.{When}
+use X86.Encode.Address as EncAddress
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.GeneralField
+use X86.Encode.Operands.{
+  Need, Operands, RegField, RegField-fits as Operands-RegField-fits,
+  RegField-needsRex as Operands-RegField-needsRex, RegField-number as Operands-RegField-number,
+  RmField, RmField-base as Operands-RmField-base, RmField-baseNumber as Operands-RmField-baseNumber,
+  RmField-indexNumber as Operands-RmField-indexNumber,
+  RmField-isMemory as Operands-RmField-isMemory, RmField-isRegister as Operands-RmField-isRegister,
+  RmField-register as Operands-RmField-register,
+  RmField-vectorIndex as Operands-RmField-vectorIndex, blank as Operands-blank,
+  join as Operands-join, merge as Operands-merge,
+}
+use X86.Encode.Prefixes
+use X86.Encode.SystemField
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divBits, divNat, eqBits, eqBool, eqFin, eqList,
+  eqNat, eqOption, eqPair, false, inl, inr, modBits, modNat, mulBits, mulNat, none, refl, some,
+  subBits, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌==◌, ◌∷◌,
+  ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌,
+}
+use X86.Proofs.Basics.{beq_self, by_cases}
+use X86.Proofs.Encode.Address.{
+  Within, addressSizeOf, field_lt, length_toBytes, long_of_b64, short_of_b16, within_low,
+}
+use X86.Proofs.Encode.Feed.{bits, none_ne, some_inj}
+use X86.Proofs.Encode.Select.{lengthOf, test}
+use X86.Proofs.Encode.Slots as S
+use X86.Proofs.Encode.Slots.{
+  Slot, Slots, align, eqSlot, immSlots, inRmSlots, marked, maskSlots, memSlots, regSlots, sizeSlots,
+  widens,
+}
+use X86.Proofs.Encode.Yields.{
+  Gives, Gives-blank, Gives-merge, Gives-need, Gives-widen, Granted, Ok, Ok-blank, Ok-start, RegOk,
+  RmOk, RmOk-mono, Seen, VvvvOk, all_one, evexOnly, lasting, rmBytes,
+}
+use X86.State.Mode
+use X86.State.Regs.{Gpr, Gpr-number, Seg}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Tracking}
+use X86.Syntax.Operand.{
+  AddrOrigin, Cond, Encoding, Length, Length-code, Lock, Masking, Reg, Rep, Rounding, Writemask,
+  eqEncoding, eqLock,
+}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+unfoldable pub byteSlots : Slots
+byteSlots = [ Slot.size, Slot.w, Slot.low, Slot.low2 ]
+
+unfoldable pub opcodeSlots : Slots
+opcodeSlots = [ Slot.rm, Slot.low, Slot.low8 ]
+
+unfoldable pub roundSlots : Slots
+roundSlots = [ Slot.rounding, Slot.static, Slot.modrm ]
+
+unfoldable pub slots : Unit {0}
+unfolding byteSlots opcodeSlots roundSlots S.fieldSlots S.keep S.fields S.lows S.align S.implies
+    S.wellFormed S.RmField-bare S.Need-legacy S.Need-never S.isStatic S.stable S.Need-steady
+    S.marked S.seq S.apart S.follows S.widens
+slots = tt
+
+numbers : Unit {0}
+unfolding bits Prefixes.bit3 Prefixes.bit4 Operands-RegField-number Operands-RegField-fits
+    Operands-RegField-needsRex Operands-RmField-register Operands-RmField-base
+    Operands-RmField-baseNumber Operands-RmField-indexNumber
+numbers = tt
+
+parts : Unit {0}
+unfolding slots lasting test Operands-blank Operands-merge Operands-join Operands-RmField-isMemory
+    Operands-RmField-isRegister Operands-RmField-vectorIndex EncField.needing
+parts = tt
+
+abbrev pub OnRegister : (w : Seen) → Type 0
+OnRegister w = Bits.field w.m 6 2 ≡ 3
+
+abbrev pub Rounds : (w : Seen) → Type 0
+Rounds w = w.h.evexB ≡ true × OnRegister w
+
+pub the : {α : Type 0} {a : α} (P : α → Type 0) (k : P a) (x : α) (a' : some a ≡ some x) → P x
+the P k x e = subst P (some_inj e) k
+
+pub joined : (m : Byte) (lo r : Nat) (t : r % 8 ≡ 0 × r < 32) → Within (Bits.field m lo 3 + r) r
+unfolding Prefixes.bit3 Prefixes.bit4
+joined m lo r t = grind_qf (field_lt m lo)
+
+pub low_bits : (m : Byte) (r : Nat) (t : r % 8 ≡ 0 × r < 32)
+    → (Bits.field m 0 3 + r) % 8 ≡ Bits.field m 0 3
+      × (Bits.field m 0 3 + r) % 16 % 8 ≡ Bits.field m 0 3
+low_bits m r t = omega (field_lt m 0)
+
+pub evex_of : (w : Seen) (e : w.h.aaa ≢ 0 # 3 ⊎ (w.h.z ≡ true ⊎ w.h.evexB ≡ true))
+    → w.h.encoding ≡ Encoding.evex
+evex_of w e = grind_qf (evexOnly w)
+
+pub RmOk-reg :
+    {w : Seen} {r : RegField} {l : Bool} {s : Size16Up}
+    (f : Operands-RegField-fits w.d w.h r ≡ true)
+    (b : Within (Operands-RmField-baseNumber (RmField.reg r)) w.h.b)
+    (x : Within (Operands-RmField-indexNumber (RmField.reg r)) (w.h.x + w.h.x4))
+    (k : l ≡ false → OnRegister w × Operands-RegField-number r % 8 ≡ Bits.field w.m 0 3)
+    → RmOk w l s (RmField.reg r) 0
+unfolding parts rmBytes Operands-RmField-register
+RmOk-reg f b x k = record {
+  fits = f;
+  base = b;
+  index = x;
+  vector = λ _. none_ne;
+  short = (_, (refl, omega));
+  kind = λ e _. ap (λ n. n == 3) (k e).0;
+  exact = λ e _. (_, (refl, (omega, (sym (k e).0, (k e).1))));
+}
+
+pub RmOk-small :
+    {w : Seen} {n : Nat} {l : Bool} {s : Size16Up} (lt : n < 8)
+    (k : l ≡ false → OnRegister w × n ≡ Bits.field w.m 0 3)
+    → RmOk w l s (RmField.reg (RegField.plain n)) 0
+unfolding Operands-RegField-number Operands-RegField-fits Operands-RmField-baseNumber
+    Operands-RmField-indexNumber
+RmOk-small {n} lt k =
+    RmOk-reg refl (within_low n lt _) (within_low 0 omega _) λ e. ((k e).0, omega ((k e).1))
+
+general : (sz : Size) (g : Reg sz)
+    → let r = EncField.register g in
+      (Operands-RmField-baseNumber (RmField.reg r) ≡ Operands-RegField-number r)
+      × (Operands-RmField-indexNumber (RmField.reg r) ≡ 0)
+unfolding numbers EncField.register EncField.gpr
+general Size.b8 (Reg.low r) =
+    by_cases (Gpr-number r / 4 == 1) (λ e. rw e (refl, refl)) λ e. rw e (refl, refl)
+general _ (Reg.high r) = (refl, refl)
+general _ (Reg.low r) = (refl, refl)
+
+pub RmOk-register :
+    {sz : Size} {w : Seen} {l : Bool} {s : Size16Up} (g : Reg sz)
+    (f : Operands-RegField-fits w.d w.h (EncField.register {sz = sz} g) ≡ true)
+    (e : Operands-RegField-number (EncField.register {sz = sz} g) ≡ Bits.field w.m 0 3 + w.h.b)
+    (k : l ≡ false → OnRegister w)
+    → RmOk w l s (RmField.reg (EncField.register {sz = sz} g)) 0
+RmOk-register {sz} {w} g f e k =
+    RmOk-reg f (rw ((general sz g).0, e) (joined w.m 0 w.h.b w.parsed.tidy.b))
+      (rw (general sz g).1 (within_low 0 omega _))
+      λ c. (k c, rw e (low_bits w.m w.h.b w.parsed.tidy.b).0)
+
+vector : (d : Head.Dialect) (h : Head.Head) (low : Nat)
+    → low < 8
+    → (h.b % 8 ≡ 0) × (h.b < 32)
+    → (h.x ≡ 0) ⊎ (h.x ≡ 8)
+    → (h.x4 ≡ 0) ⊎ (h.x4 ≡ 16)
+    → let n =
+        Bits.toNat (
+          Bits.ofNat 5 ((low + h.b) % 16 + (if h.encoding == Encoding.evex then 2 * h.x else 0))) in
+      (Operands-RegField-fits d h (RegField.vec n) ≡ true)
+      × Within (n % 16) h.b
+      × Within (n / 16 * 8) (h.x + h.x4)
+      × (n % 8 ≡ low)
+unfolding numbers
+vector d h low a b x y = grind_qf
+
+pub RmOk-vec : {w : Seen} {l : Bool} {s : Size16Up} (k : OnRegister w)
+    → RmOk w l s
+        (RmField.reg (RegField.vec (Bits.toNat (
+            Bits.ofNat 5 (
+              (Bits.field w.m 0 3 + w.h.b) % 16
+              + (if w.h.encoding == Encoding.evex then 2 * w.h.x else 0))))))
+        0
+unfolding Operands-RegField-number Operands-RmField-baseNumber Operands-RmField-indexNumber
+RmOk-vec {w} k =
+    let v = vector w.d w.h _ (field_lt w.m 0) w.parsed.tidy.b w.parsed.tidy.x w.parsed.tidy.x4 in
+    RmOk-reg v.0 v.1 v.2 λ _. (k, v.3)
+
+pub RmOk-anyRsp :
+    {w : Seen} {l : Bool} {s : Size16Up} (k : OnRegister w) (e : 4 ≡ Bits.field w.m 0 3 + w.h.b)
+    (v : w.h.encoding ≡ Encoding.evex) (x : w.h.x ≢ 0)
+    → RmOk w l s (RmField.reg (RegField.vec 20)) 0
+unfolding Prefixes.bit3 Prefixes.bit4 Operands-RegField-fits Operands-RegField-number
+    Operands-RmField-baseNumber Operands-RmField-indexNumber
+RmOk-anyRsp {w} k e v x =
+    RmOk-reg (rw v) (within_low 4 omega _) (omega (w.parsed.tidy.x, w.parsed.tidy.x4))
+      λ _. (k, omega w.parsed.tidy.b)
+
+pub RmOk-opcode :
+    {w : Seen} {r : RegField} {l : Bool} {s : Size16Up}
+    (f : Operands-RegField-fits w.d w.h r ≡ true) (b : Within (Operands-RegField-number r) w.h.b)
+    → RmOk w l s (RmField.inOpcode r) 0
+unfolding parts rmBytes Operands-RmField-register Operands-RmField-baseNumber
+    Operands-RmField-indexNumber
+RmOk-opcode f b = record {
+  fits = f;
+  base = b;
+  index = within_low 0 omega _;
+  vector = λ _. none_ne;
+  short = (_, (refl, omega));
+  kind = λ _ e. absurd cc;
+  exact = λ _ e. absurd cc;
+}
+
+pub RmOk-anyMemory : {w : Seen} {s : Size16Up}
+    → RmOk w true s (RmField.mem (AddrOrigin.regs (some Gpr.rbx) none) (0 # 0x40) false) 0
+unfolding parts rmBytes Operands-RmField-register numbers Gpr-number EncAddress.baseOf
+    EncAddress.indexOf EncAddress.addressBytes EncAddress.address16 EncAddress.address32
+    EncAddress.rm16 EncAddress.displaced Prefixes.flag
+RmOk-anyMemory {w} {s} = record {
+  fits = refl;
+  base = within_low 3 omega _;
+  index = within_low 0 omega _;
+  vector = λ _. none_ne;
+  short = (_, (short s, omega));
+  kind = λ e. absurd cc;
+  exact = λ e. absurd cc;
+}
+  where
+    short : (s : Size16Up)
+        → EncAddress.addressBytes
+            (Head.Dialect-is64Bit w.d)
+            s
+            (record { dispUnit = DecodeM.dispScale w.h w.v.tuple; least = 0; sib = false })
+            (0 # 64)
+            (AddrOrigin.regs (some Gpr.rbx) none)
+          ≡ some (record { modBits = 0; rm = if s == Size16Up.b16 then 7 else 3; rest = [] })
+    short Size16Up.b16 = refl
+    short _ = refl
+
+pub RegOk-small : (w : Seen) (n : Nat) (lt : n < 8) → RegOk w (RegField.plain n)
+unfolding Operands-RegField-fits Operands-RegField-number
+RegOk-small w n lt = (refl, within_low n lt _)
+
+lower : (w : Seen) → w.h.encoding ≢ Encoding.evex → w.h.rex2 ≡ false → w.h.r < 16
+unfolding Prefixes.headValid Prefixes.escapeValid
+lower w a b = grind_qf (w.parsed.valid, w.parsed.tidy.legacy)
+
+pub RegOk-vec : (w : Seen) (n : Nat) (x : Within n w.h.r)
+    → RegOk w (RegField.vec (Bits.toNat (Bits.ofNat 5 (n % (if w.h.rex2 then 16 else 32)))))
+unfolding numbers
+RegOk-vec w n x = grind_qf (lower w)
+
+pub VvvvOk-read : (w : Seen)
+    → (if Head.Dialect-is64Bit w.d then w.h.vvvv + w.h.v4 else (w.h.vvvv + w.h.v4) % 8) < 32
+      × VvvvOk w (
+          RegField.vec
+            (if Head.Dialect-is64Bit w.d then w.h.vvvv + w.h.v4 else (w.h.vvvv + w.h.v4) % 8))
+unfolding numbers
+VvvvOk-read w = grind_qf (w.parsed.tidy.vvvv, w.parsed.tidy.v4, w.parsed.vvvv, w.parsed.v4, w.high)
+
+pub VvvvOk-small : (w : Seen) (n : Nat) (x : VvvvOk w (RegField.vec n))
+    → VvvvOk w (RegField.plain (Bits.toNat (Bits.ofNat 3 n)))
+unfolding numbers
+VvvvOk-small w n x = grind_qf
+
+pub VvvvOk-index : (w : Seen) (n : Nat) (lt : n < 16)
+    → VvvvOk w (RegField.vec (Bits.toNat (Bits.ofNat 5 (n + w.h.v4)) / 16 * 16))
+unfolding numbers
+VvvvOk-index w n lt = grind_qf (w.parsed.tidy.v4, w.parsed.v4)
+
+empty : (w : Seen) (T : Slots) (n : Nat) → align T ≡ 1 → Ok w T Operands-blank n
+empty w T n = Ok-blank
+
+abbrev Room : Seen → Bool → Size16Up → Option RmField → Nat → Nat → Type 0
+Room w l s o used n = (k : Nat) × ((k + used ≤ n) × ((x : RmField) → o ≡ some x → RmOk w l s x k))
+
+room : {w : Seen} {l : Bool} {s : Size16Up} {x : RmField} {n : Nat}
+    → RmOk w l s x n
+    → Room w l s (some x) 0 n
+room {w} {l} {s} {n} k = (n, (omega, the (λ x. RmOk w l s x n) k))
+
+noRm : (w : Seen) (s : Size16Up) (used n : Nat) → used ≤ n → Room w false s none used n
+noRm w s used n k = (0, (omega, λ _. none_ne))
+
+pub Gives-up :
+    {w : Seen} {T U : Slots} {o : Operands} {n : Nat} (g : Gives w T o n)
+    (k : widens none T U ≡ true)
+    → Gives w U o n
+Gives-up g k = Gives-widen {e = none} k (λ _. none_ne) g none_ne
+
+pub Gives-needing :
+    {w : Seen} {T : Slots} {o : Operands} {n : Nat} (c : Need) (g : Gives w T o n)
+    (x : Granted w [] c) (e : marked [] (EncField.needing c) ≡ true)
+    → Gives w T (Operands-merge (EncField.needing c) o) n
+unfolding slots
+Gives-needing {w} {T} {o} {n} c g x e =
+    subst (Gives w T (Operands-merge (EncField.needing c) o)) omega
+      (Gives-merge (Gives-need c x e) g refl)
+
+pub Gives-require : {w : Seen} {b : Bool} (e : b ≡ true) → Gives w [] (EncField.require b) 0
+unfolding EncField.require
+Gives-require e = rw e Gives-blank
+
+pub Gives-size :
+    {w : Seen} (s : Size16To32)
+    (k : (s == Size16To32.b16) != (Mode.codeSize w.d.mode == Size16Up.b16) ≡ true
+      → w.h.prefix66 ≡ true)
+    → Gives w sizeSlots (EncField.opSize16or32 s) 0
+unfolding parts EncField.opSize16or32
+Gives-size {w} s k = record {
+  only = assumption;
+  ok = assumption (empty w sizeSlots 0 refl,
+      the {a = s}
+        (λ t.
+          (t == Size16To32.b16) != (Mode.codeSize w.d.mode == Size16Up.b16) ≡ true
+          → w.h.prefix66 ≡ true)
+        k);
+}
+
+pub Gives-wide : {w : Seen} (a : Head.Dialect-is64Bit w.d ≡ true) (b : w.h.w ≡ true)
+    → Gives w [ Slot.w ] (EncField.opSize Size16Up.b64) 0
+unfolding parts EncField.opSize
+Gives-wide {w} a b = record {
+  only = assumption;
+  ok = assumption (empty w [ Slot.w ] 0 refl,
+      all_one (Granted w [ Slot.w ]) {a = Need.holds When.only64} (refl, a));
+}
+
+pub Gives-lowBit : {w : Seen}
+    → Gives w
+        [ Slot.low, Slot.low2 ]
+        (record Operands-blank { low = Prefixes.flag (Bits.bit w.h.opcode 0) })
+        0
+unfolding parts Prefixes.flag
+Gives-lowBit {w} = record {
+  only = by_cases (Bits.bit w.h.opcode 0) (λ e. rw e assumption) λ e. rw e assumption;
+  ok = Ok-start unfold bits in grind_qf;
+}
+
+cond_code : (c : Byte) → EncField.condCode (DecField.condOf (Bits.field c 0 4)) ≡ Bits.toNat c % 16
+unfolding bits EncField.condCode DecField.condOf
+cond_code c = grind_qf
+
+pub Gives-cond : {w : Seen}
+    → Gives w
+        [ Slot.low, Slot.low16 ]
+        (EncField.cond (DecField.condOf (Bits.field w.h.opcode 0 4)))
+        0
+unfolding parts EncField.cond
+Gives-cond {w} = record { only = only _; ok = Ok-start (cond_code w.h.opcode) }
+  where
+    only : (c : Cond) → S.Only [ Slot.low, Slot.low16 ] (EncField.cond c)
+    only Cond.overflow = unfold EncField.condCode in assumption
+    only _ = unfold EncField.condCode in assumption
+
+pub Gives-addressSize :
+    {w : Seen} → Gives w [ Slot.addr ] (EncField.addressSize (addressSizeOf w.d w.h.prefix67)) 0
+unfolding parts EncField.addressSize
+Gives-addressSize {w} = go _ refl
+  where
+    plain : (s : Size16Up)
+        → addressSizeOf w.d w.h.prefix67 ≡ s
+        → Gives w [ Slot.addr ] (record Operands-blank { addressSize = some s }) 0
+    plain s e = record {
+      only = assumption;
+      ok = assumption (empty w [ Slot.addr ] 0 refl, noRm w s 0 0 omega,
+          the {a = s} (λ t. t ≢ Mode.codeSize w.d.mode → w.h.prefix67 ≡ true)
+            unfold addressSizeOf in grind_qf);
+    }
+
+    go : (s : Size16Up)
+        → addressSizeOf w.d w.h.prefix67 ≡ s
+        → Gives w [ Slot.addr ] (EncField.addressSize s) 0
+    go Size16Up.b16 e =
+        Gives-needing (Need.holds When.not64) (plain _ e) (refl, ap !◌ (short_of_b16 _ _ e)) refl
+    go Size16Up.b32 e = plain _ e
+    go Size16Up.b64 e =
+        Gives-needing (Need.holds When.only64) (plain _ e) (refl, long_of_b64 _ _ e) refl
+
+pub Gives-dataSeg :
+    {w : Seen} → Gives w [ Slot.seg ] (EncField.dataSeg (Option.getD w.h.seg Seg.ds)) 0
+unfolding parts EncField.dataSeg
+Gives-dataSeg {w} = record {
+  only = assumption;
+  ok = assumption (empty w [ Slot.seg ] 0 refl,
+      the {a = Option.getD w.h.seg Seg.ds} (λ s. s ≡ Option.getD w.h.seg Seg.ds) refl);
+}
+
+pub Gives-rep : {w : Seen} (x : Rep) (k : x ≢ Rep.none → w.h.rep ≢ Rep.none)
+    → Gives w [ Slot.rep ] (GeneralField.rep x) 0
+unfolding parts GeneralField.rep
+Gives-rep {w} x k = record {
+  only = assumption;
+  ok =
+      assumption
+        (empty w [ Slot.rep ] 0 refl, the {a = x} (λ r. r ≢ Rep.none → w.h.rep ≢ Rep.none) k);
+}
+
+pub Gives-noTrack : {w : Seen} (k : w.h.prefix3E ≡ true × Option.getD w.h.seg Seg.ds ≡ Seg.ds)
+    → Gives w [ Slot.noTrack ] (GeneralField.tracking Tracking.noTrack) 0
+unfolding parts GeneralField.tracking
+Gives-noTrack {w} k = record {
+  only = assumption;
+  ok = assumption (empty w [ Slot.noTrack ] 0 refl, k);
+}
+
+pub Gives-lock : {w : Seen} (x : Lock) (k : x == Lock.locked ≡ true → w.h.lock ≡ true)
+    → Gives w [ Slot.lock ] (EncField.lock x) 0
+unfolding parts EncField.lock
+Gives-lock {w} x k = record { only = assumption; ok = assumption (empty w [ Slot.lock ] 0 refl, k) }
+
+pub Gives-length : {w : Seen} (x : Length) (k : Length-code x ≡ lengthOf w.h w.m)
+    → Gives w [ Slot.length ] (EncField.length x) 0
+unfolding parts EncField.length
+Gives-length {w} x k = record {
+  only = assumption;
+  ok =
+      assumption
+        (empty w [ Slot.length ] 0 refl, the {a = x} (λ l. Length-code l ≡ lengthOf w.h w.m) k);
+}
+
+pub Gives-recorded : {w : Seen}
+    → Gives w
+        [ Slot.recorded, Slot.modrm ]
+        (SystemField.x87Opcode (BitVec.append (Bits.zext 3 w.h.opcode) w.m))
+        0
+unfolding parts SystemField.x87Opcode
+Gives-recorded {w} =
+    let x = BitVec.append (Bits.zext 3 w.h.opcode) w.m in
+    record {
+      only = assumption;
+      ok = assumption (empty w [ Slot.recorded, Slot.modrm ] 0 refl, the {a = x} (λ y. y ≡ x) refl);
+    }
+
+pub Gives-reg : {w : Seen} (r : RegField) (k : RegOk w r) → Gives w regSlots (EncField.inReg r) 0
+unfolding parts EncField.inReg
+Gives-reg {w} r k = record {
+  only = assumption;
+  ok = assumption (empty w regSlots 0 refl, the {a = r} (RegOk w) k);
+}
+
+pub Gives-vvvv :
+    {w : Seen} (r : RegField) (k : VvvvOk w r) → Gives w [ Slot.vvvv ] (EncField.inVvvv r) 0
+unfolding parts EncField.inVvvv
+Gives-vvvv {w} r k = record {
+  only = assumption;
+  ok = assumption (empty w [ Slot.vvvv ] 0 refl, the {a = r} (VvvvOk w) k);
+}
+
+pub Gives-maskBits :
+    {w : Seen} {x : Option (Bits 3)} (k : Option.getD x (0 # 3) ≢ 0 # 3 → w.h.aaa ≢ 0 # 3)
+    → Gives w [ Slot.mask ] (record Operands-blank { mask = x }) 0
+unfolding parts
+Gives-maskBits {w} {x} k =
+    let m : (Option.getD x (0 # 3) ≢ 0 # 3) ⊎ (false ≡ true) → w.h.encoding ≡ Encoding.evex = elim [
+      | inl e ↦ evex_of w (inl (k e))
+      | inr e ↦ absurd cc
+    ] in
+    record { only = assumption; ok = assumption (empty w [ Slot.mask ] 0 refl, m) }
+
+pub Gives-zeroing : {w : Seen} (x : Writemask) (k : w.h.z ≡ true)
+    → Gives w maskSlots (EncField.masking (Masking.zero x)) 0
+unfolding parts EncField.masking EncField.mergeMask
+Gives-zeroing {w} x k = record {
+  only = assumption;
+  ok = assumption (empty w maskSlots 0 refl, evex_of w (inr (inl k)));
+}
+
+pub Gives-rounding : {w : Seen} {x : Rounding} (k : Rounds w)
+    → Gives w roundSlots (record Operands-blank { rounding = some x }) 0
+unfolding parts
+Gives-rounding {w} k = record { only = assumption; ok = assumption (empty w roundSlots 0 refl, k) }
+
+pub Gives-longest :
+    {w : Seen} (k : Rounds w) → Gives w [ Slot.length ] (EncField.length Length.v512) 0
+unfolding lengthOf
+Gives-longest k = Gives-length _ (rw (k.0, k.1))
+
+pub Gives-ndBit :
+    {w : Seen} (k : w.h.nd ≡ true) → Gives w [ Slot.nd ] (record Operands-blank { nd = true }) 0
+unfolding parts
+Gives-ndBit {w} k = record { only = assumption; ok = assumption (empty w [ Slot.nd ] 0 refl, k) }
+
+pub Gives-notMmx : {w : Seen} (k : Form.isMmx w.h ≡ false)
+    → Gives w [ Slot.split ] (EncField.needing Need.notMmx) 0
+unfolding parts
+Gives-notMmx {w} k = record {
+  only = assumption;
+  ok = assumption (empty w [ Slot.split ] 0 refl,
+      all_one (Granted w [ Slot.split ]) {a = Need.notMmx} (k, refl));
+}
+
+pub Gives-bytes : {w : Seen} {n : Nat} {xs : List Byte} (k : List.length xs ≤ n)
+    → Gives w immSlots (record Operands-blank { imm = xs }) n
+unfolding parts
+Gives-bytes {w} {n} k = record {
+  only = assumption;
+  ok = assumption (empty w immSlots n refl, noRm w (Mode.codeSize w.d.mode) _ n k);
+}
+
+pub Gives-unsigned :
+    {w : Seen} {n : Nat} (v : Bits n) → Gives w immSlots (EncField.unsigned v) (n / 8)
+unfolding EncField.unsigned
+Gives-unsigned {n} v = Gives-bytes (omega (length_toBytes n v))
+
+pub Gives-narrowed :
+    {w : Seen} {n : Nat} (bits : Nat) {v : Bits n} (e : Bits.zext n (Bits.zext bits v) ≡ v)
+    → Gives w immSlots (EncField.narrowed bits v) (bits / 8)
+unfolding slots EncField.narrowed Operands-join
+Gives-narrowed {w} k {v} e = subst (Gives w immSlots (EncField.narrowed k v)) omega (
+    Gives-merge (Gives-unsigned (Bits.zext k v))
+      (Gives-merge (Gives-require (ap (λ x. x == v) e ∙ beq_self v)) Gives-blank refl) refl)
+
+pub Gives-inRm :
+    {w : Seen} {r : RegField} (k : RmOk w false (Mode.codeSize w.d.mode) (RmField.reg r) 0)
+    → Gives w inRmSlots (EncField.inRm r) 0
+unfolding parts EncField.inRm Operands-RmField-base
+Gives-inRm {w} k = record { only = assumption; ok = assumption (empty w inRmSlots 0 refl, room k) }
+
+pub Gives-looseRm :
+    {w : Seen} {r : RegField} (k : RmOk w true (Mode.codeSize w.d.mode) (RmField.reg r) 0)
+    → Gives w (Slot.loose ∷ inRmSlots) (EncField.inRm r) 0
+unfolding parts EncField.inRm Operands-RmField-base
+Gives-looseRm {w} k = record {
+  only = assumption;
+  ok = assumption (empty w (Slot.loose ∷ inRmSlots) 0 refl, room k);
+}
+
+pub Gives-anyRegister : {w : Seen} → Gives w (Slot.loose ∷ inRmSlots) EncField.anyRegister 0
+unfolding EncField.anyRegister EncField.inRm
+Gives-anyRegister = Gives-looseRm (RmOk-small omega λ e. absurd cc)
+
+pub Gives-anyMemory : {w : Seen} → Gives w (Slot.loose ∷ memSlots) EncField.anyMemory 0
+unfolding parts EncField.anyMemory EncField.memoryAt EncAddress.baseOf Operands-RmField-base
+Gives-anyMemory {w} =
+    let b : false ≡ true → false ≡ (w.h.evexB && Option.isSome (DecodeM.broadcastBytes w.v.tuple)) =
+      λ e. absurd cc in
+    record {
+      only = assumption;
+      ok = assumption (empty w (Slot.loose ∷ memSlots) 0 refl,
+          room (RmOk-anyMemory {w = w} {s = Mode.codeSize w.d.mode}), b);
+    }
+
+pub Gives-inOpcode :
+    {w : Seen} (r : RegField) (f : Operands-RegField-fits w.d w.h r ≡ true)
+    (e : Operands-RegField-number r ≡ Bits.field w.h.opcode 0 3 + w.h.b)
+    → Gives w opcodeSlots (EncField.inOpcode r) 0
+unfolding parts EncField.inOpcode Operands-RegField-number Operands-RmField-base
+Gives-inOpcode {w} r f e =
+    let n = Operands-RegField-number r in
+    let low : n % 8 ≡ Bits.toNat w.h.opcode % 8 =
+      ap (λ z. z % 8) e ∙ (low_bits w.h.opcode w.h.b w.parsed.tidy.b).0 ∙ unfold bits in omega in
+    let start : Ok w opcodeSlots (record Operands-blank { low = n % 8 }) 0 = Ok-start low in
+    let k : RmOk w false (Mode.codeSize w.d.mode) (RmField.inOpcode r) 0 =
+      RmOk-opcode f (rw e (joined w.h.opcode 0 w.h.b w.parsed.tidy.b)) in
+    record {
+      only = record { formed = refl; within = refl; marked = listed n };
+      ok = assumption (start, room k);
+    }
+  where
+    listed : (n : Nat) → marked opcodeSlots (EncField.inOpcode (RegField.plain n)) ≡ true
+    listed n = grind_qf
+
+-- An operand in memory.
+unfoldable pub Gives-addressed : (s : Size16Up) (seg : Seg) (x : RmField) (b : Bool) → Operands
+Gives-addressed s seg x b = record (EncField.addressSize s) {
+  seg = some seg;
+  rm = some x;
+  broadcast = b;
+}
+
+pub Gives-address :
+    {w : Seen} {T : Slots} {n : Nat} {s : Size16Up} {x : RmField} {b : Bool}
+    (e : s ≡ addressSizeOf w.d w.h.prefix67) (k : RmOk w false s x n)
+    (c : List.contains T Slot.broadcast ≡ true
+      → b ≡ Operands-RmField-isMemory x
+          && (w.h.evexB && Option.isSome (DecodeM.broadcastBytes w.v.tuple)))
+    (a : align T ≡ 1)
+    → Ok w T (Gives-addressed s (Option.getD w.h.seg (usualSeg (Operands-RmField-base x))) x b) n
+unfolding Gives-addressed EncField.addressSize EncField.needing Operands-blank
+Gives-address {w} {T} {n} {s} {x} {b} e k c a = go s (sym e) (RmOk-mono k λ _. refl)
+  where
+    seg : Seg
+    seg = Option.getD w.h.seg (usualSeg (Operands-RmField-base x))
+
+    sized : (t : Size16Up)
+        → addressSizeOf w.d w.h.prefix67 ≡ t
+        → Ok w [ Slot.addr ] (EncField.addressSize t) 0
+    sized t q =
+        subst (λ u. Ok w [ Slot.addr ] (EncField.addressSize u) 0) q (Gives-addressSize {w = w}).ok
+
+    go : (t : Size16Up)
+        → addressSizeOf w.d w.h.prefix67 ≡ t
+        → RmOk w (List.contains T Slot.loose) t x n
+        → Ok w T (Gives-addressed t seg x b) n
+    go Size16Up.b16 q r = assumption (empty w T n a, (sized _ q).addr,
+        the {a = seg} (λ y. y ≡ seg) refl, room r,
+        all_one (Granted w T) {a = Need.holds When.not64} ((sized _ q).needs _ List.head))
+    go Size16Up.b32 q r =
+        assumption (empty w T n a, (sized _ q).addr, the {a = seg} (λ y. y ≡ seg) refl, room r)
+    go Size16Up.b64 q r = assumption (empty w T n a, (sized _ q).addr,
+        the {a = seg} (λ y. y ≡ seg) refl, room r,
+        all_one (Granted w T) {a = Need.holds When.only64} ((sized _ q).needs _ List.head))

@@ -1,0 +1,239 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finding the macro that a path names.
+
+use super::Found;
+use super::bodies::{Local, local_at};
+use super::imports::{BlockImport, through_blocks};
+use super::whereabouts::{Whereabouts, module_path};
+use crate::collect::blocks::Blocks;
+use crate::names::{Namespace, Position, Target, dollar_crate};
+use crate::{Definitions, Error};
+use base::{ItemId, Name, Span};
+use expansion::{Conditions, Expander, Macro, Origins, Question, Scope};
+use syntax::{Input, Origin, ParsedFile};
+
+/// Finds macros from one module.
+#[derive(Drop)]
+pub(super) struct Finder<'d> {
+    definitions: &'d Definitions,
+    home: ItemId,
+    /// If it is for a body, that body's blocks with items.
+    pub(super) blocks: Blocks,
+    /// The innermost of those around the call, or else `home`.
+    module: ItemId,
+    place: Option<Position>,
+    /// The item's own macros, and where the call is among them.
+    locals: &'d [Local],
+    position: u32,
+    /// The item's own, if its blocks have no modules yet.
+    imports: &'d [BlockImport],
+    /// If it is for a body, what the paths of that body's items start with.
+    pub(super) body: Option<String>,
+    pub(super) whereabouts: Option<Whereabouts<'d>>,
+    pub(super) found: Vec<Found>,
+    pub(super) reads: Vec<ItemId>,
+    /// If not, they count as a header's.
+    pub(super) are_reads_kept: bool,
+    /// Why the first path that led to none did.
+    failure: Option<Error>,
+}
+
+impl<'d> Finder<'d> {
+    pub(super) fn new(
+        definitions: &'d Definitions,
+        module: ItemId,
+        place: Option<Position>,
+        locals: &'d [Local],
+        imports: &'d [BlockImport],
+    ) -> Self {
+        Finder {
+            definitions,
+            home: module,
+            blocks: Blocks::none(),
+            module,
+            place,
+            locals,
+            position: 0,
+            imports,
+            whereabouts: None,
+            body: None,
+            found: Vec::new(),
+            reads: Vec::new(),
+            are_reads_kept: false,
+            failure: None,
+        }
+    }
+
+    /// Such a macro may be used only as one of `locals`, which know the variables that it sees.
+    fn is_in_own_body(&self, id: ItemId) -> bool {
+        let Some(prefix) = &self.body else {
+            return false;
+        };
+        matches!(self.definitions.paths.get(id), Some(path) if path.starts_with(prefix.as_str()))
+    }
+
+    pub(super) fn into_found(self) -> Vec<Found> {
+        let Finder { found, .. } = self;
+        found
+    }
+
+    pub(super) fn explain(&self, error: expansion::Error) -> Error {
+        let reason = self.failure.unwrap_or(Error::UnknownName);
+        if error == expansion::Error::UnknownMacro && reason != Error::UnknownName {
+            reason
+        } else {
+            Error::Macro(error)
+        }
+    }
+
+    pub(super) fn follow(&mut self, path: &[(Name, Origin)]) -> Result<ItemId, Error> {
+        let (names, mut reached) = (self.definitions.names(), self.module);
+        for index in 0..path.len() {
+            let (name, origin) = (path[index].0.as_str(), path[index].1);
+            let namespace = if index + 1 == path.len() {
+                Namespace::Macros
+            } else {
+                Namespace::Types
+            };
+
+            self.note_reads(reached, name, path.len() == 1);
+            let target = if index == 0 {
+                self.first(name, origin, namespace)
+            } else {
+                names.next(self.module, reached, name, namespace)
+            };
+            reached = target?.id();
+        }
+        self.note_read(reached);
+        Ok(reached)
+    }
+
+    /// A glob can't hide an outer name, a crate or the prelude from a call.
+    fn first(&self, name: &str, origin: Origin, namespace: Namespace) -> Result<Target, Error> {
+        let (names, is_alone) = (self.definitions.names(), namespace == Namespace::Macros);
+        if let Some(root) = dollar_crate(origin, namespace) {
+            return Ok(root);
+        }
+
+        let mut found = names.first(self.module, name, namespace);
+        if is_alone {
+            found = names.with_rules(self.module, self.place, name, found);
+        }
+        let target = found?;
+        if names.glob_hides(self.module, name, namespace)
+            && !(is_alone && names.sees_rules(self.module, self.place, name, target.id()))
+        {
+            return Err(Error::AmbiguousName);
+        }
+        Ok(target)
+    }
+
+    /// What `std`'s macro with this name adds next to an item, or `alloc`'s if the crate has no `std`.
+    pub(super) fn beside(
+        &mut self,
+        name: &str,
+        arguments: Input<'_>,
+        span: Span,
+    ) -> Result<(ParsedFile, Origins), (Span, expansion::Error)> {
+        let definitions = self.definitions;
+        for library in ["std", "alloc"] {
+            if definitions.krate() == library || definitions.names().dependency(library).is_some() {
+                let limits = definitions.items().limits();
+                return Expander::beside(self, library, name, arguments, span, limits);
+            }
+        }
+        Err((span, expansion::Error::UnknownMacro))
+    }
+
+    /// It tries the item's own imports first.
+    fn guess(&mut self, path: &[(Name, Origin)]) -> Result<ItemId, Error> {
+        for outer in &through_blocks(self.imports, self.position, path) {
+            if let Ok(id) = self.follow(outer) {
+                return Ok(id);
+            }
+        }
+        self.follow(path)
+    }
+
+    /// A name alone is looked for in the outer modules too, and any name around a block.
+    fn note_reads(&mut self, mut module: ItemId, name: &str, is_alone: bool) {
+        self.note_read(module.child(name));
+        while (is_alone || self.definitions.names().is_block(module))
+            && let Some(parent) = self.definitions.names().parent(module)
+        {
+            module = parent;
+            self.note_read(module.child(name));
+        }
+    }
+
+    fn note_read(&mut self, key: ItemId) {
+        self.reads.push(key);
+        if !self.are_reads_kept {
+            self.definitions.header_reads.note(key);
+        }
+    }
+}
+
+impl<'d> Scope<'d> for Finder<'d> {
+    fn conditions(&self) -> Conditions<'d> {
+        let definitions = self.definitions;
+        definitions
+            .settings
+            .conditions_in(definitions.names(), self.home)
+    }
+
+    fn answer(&self, question: &Question) -> Result<String, expansion::Error> {
+        if matches!(question, Question::Module) {
+            return Ok(module_path(self.definitions, self.home));
+        }
+        match &self.whereabouts {
+            Some(it) => it.answer(question),
+            None => Err(expansion::Error::NeedsSource),
+        }
+    }
+
+    fn macros_from(&self, name: &str, is_marked: bool) -> Vec<String> {
+        let module = self.home.child(name);
+        self.definitions.uncertain_macros.leaving(module, is_marked)
+    }
+
+    fn move_to(&mut self, call: Span) {
+        self.position = call.start();
+        self.module = match self.blocks.at(call.start()) {
+            Some(path) => path.id(),
+            None => self.home,
+        };
+    }
+
+    fn find(&mut self, path: Vec<(Name, Origin)>) -> Option<&'d Macro> {
+        if path.len() == 1
+            && let Some(local) = local_at(self.locals, path[0].0.as_str(), self.position)
+        {
+            return Some(local);
+        }
+
+        match self.guess(&path) {
+            Ok(id) if self.is_in_own_body(id) => None,
+            Ok(id) => {
+                self.found.push(Found {
+                    path,
+                    id,
+                    call: self.position,
+                });
+                let definitions = self.definitions;
+                let rules = definitions.macros.get(&id)?.rules();
+                if rules.is_none() {
+                    let error = Error::Macro(expansion::Error::MalformedRules);
+                    self.failure = self.failure.or(Some(error));
+                }
+                rules
+            }
+            Err(error) => {
+                self.failure = self.failure.or(Some(error));
+                None
+            }
+        }
+    }
+}

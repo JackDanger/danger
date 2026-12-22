@@ -1,0 +1,444 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for a round, and for a word of the schedule.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use Writes, stored_writes
+from Rattle.assembler.specs.Machine use Core, set_register, stored
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Mov, R8, R9, Rax, Rbp, Rcx, Rdx, Reg, Register, ShiftImm, Shr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Sha256 use
+    Double, FirstSum, Majority, NextWord, NthRound, NthWord, Round, Sigma, XorRotation, word_in
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap, at_address, go
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Lanes use
+    HasLanes, fewer_lanes, is_lane, lanes_at, lanes_from, run_apply, run_load_lane, run_store_sum,
+    still_lanes, with_earlier, with_lane, with_word
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Words use
+    added, chosen, doubled, first_sum, low, low_sigma, majority, new_a, new_e, new_word, shifted,
+    sigma
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    Place, Stores, same_bytes, same_rbp, stores_of, then_stores
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use Changes, IsSpare, is_among, keeps_spare
+from RattleDenotation.Sha256 use add32, maj, next, round, round_of, temp1, temp2, word
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub scratch : List Register
+scratch = [ Rax, Rcx, Rdx, R8, R9 ]
+
+kept_rbp :
+    {written : List Register} {s t : Core} → Changes written s t → t.register Rbp ≡ s.register Rbp
+kept_rbp changes = ap (λ (k : Kept). k.rbp) changes.keeps
+
+kept_lanes : {written : List Register} {s t : Core} {start count : ℕ} {words : ℕ → ℕ}
+    → Changes written s t
+    → HasLanes start count words s.bytes
+    → HasLanes start count words t.bytes
+kept_lanes {start} {count} {words} changes =
+    subst⁻¹ (HasLanes start count words) (same_bytes changes)
+
+-- The code computes and stores, and then does so again.
+stored_twice :
+    {written : List Register} {s t last : Core} (u : Core) (start size a first b second : ℕ)
+    → Changes written s t
+    → kept u ≡ record (kept t) { bytes = stored 4 a first t.bytes }
+    → ((start ≤ a) × (a + 4 ≤ start + size)) × (start ≤ b) × (b + 4 ≤ start + size)
+    → ((r : Register) → is_among r scratch ≡ false → last.register r ≡ s.register r)
+    → kept last ≡ record (kept u) { bytes = stored 4 b second u.bytes }
+    → Stores start size scratch s last
+stored_twice {s} {t} u _ _ a first b second computes stores are_inside others again = record {
+  keeps =
+      again
+      ∙ ap (λ (k : Kept). record k { bytes = stored 4 b second u.bytes }) stores
+      ∙ ap (λ (k : Kept). record k { bytes = stored 4 b second u.bytes }) computes.keeps
+      ∙ ap (λ bytes. record (kept s) { bytes = bytes }) (sym (ap (λ (k : Kept). k.bytes) again));
+  others = others;
+  writes = record {
+    keeps = λ it is_outside.
+        ap (λ (k : Kept). k.bytes it) again
+        ∙ (stored_writes 4 b second u.bytes).keeps it (omega only (is_outside, are_inside))
+        ∙ ap (λ (k : Kept). k.bytes it) stores
+        ∙ (stored_writes 4 a first t.bytes).keeps it (omega only (is_outside, are_inside))
+        ∙ ap (λ (k : Kept). k.bytes it) computes.keeps;
+  };
+}
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} where
+  run_shift : (r source : Register) (amount : ℕ) {middle : ℕ}
+      → Is (Mov r (Reg source)) at from middle
+      → Is (ShiftImm Shr r amount) at middle to
+      → IsSpare r
+      → ((t : Core)
+          → Changes [ r ] s t
+          → t.register r ≡ shifted (s.register source) amount
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_shift r source _ moves shifts is_spare rest = go moves tt tt refl (
+      go shifts tt tt refl (
+        rest _
+          (record {
+            keeps =
+                keeps_spare r is_spare _ (set_register r (s.register source) s)
+                ∙ keeps_spare r is_spare _ s;
+            others = λ other is_kept. grind_qf only is_kept;
+          })
+          (grind_qf only)))
+
+  run_xor_rotation : (r : Register) (amount : ℕ)
+      → XorRotation r amount at from to
+      → IsSpare r
+      → is_among r [ Rax ] ≡ false
+      → ((t : Core)
+          → Changes [ r, Rax ] s t
+          → t.register r ≡ bit_xor (s.register r) (shifted (s.register Rdx) amount)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_xor_rotation r _ code is_spare is_other rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        go code.rest.rest tt tt refl (
+          rest _
+            (record {
+              keeps = keeps_spare r is_spare _ s;
+              others = λ other is_kept. grind_qf only is_kept;
+            })
+            (grind_qf only is_other))))
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {address : Address} {start count : ℕ}
+    (place : Place this h Rbp value address start (4 * count)) (has_base : s.register Rbp ≡ value)
+    {words : ℕ → ℕ} (has : HasLanes start count words s.bytes) where
+  run_double : (index : ℕ)
+      → Double (word_in address index) at from to
+      → index < count
+      → ((t : Core)
+          → Changes [ Rax, Rdx ] s t
+          → t.register Rax ≡ words index
+          → t.register Rdx ≡ doubled (words index)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_double index code is_inside rest =
+      run_load_lane place has_base index is_inside has code.first (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go code.rest.rest.rest tt tt refl (
+              rest _ (record { keeps = refl; others = λ r is_kept. grind_qf only is_kept }) refl
+                refl))))
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {address : Address} {start count : ℕ}
+    (place : Place this h Rbp value address start (4 * count)) (has_base : s.register Rbp ≡ value)
+    {words : ℕ → ℕ} (has : HasLanes start count words s.bytes) where
+  run_sigma : (r : Register) (index first second last : ℕ) (last_rotates : Bool)
+      → Sigma r (word_in address index) first second last last_rotates at from to
+      → index < count
+      → (first < 32) × (second < 32) × (last < 32)
+      → IsSpare r
+      → is_among r [ Rax, Rdx ] ≡ false
+      → ((t : Core)
+          → Changes [ r, Rax, Rdx ] s t
+          → low (t.register r) ≡ sigma first second last last_rotates (words index)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_sigma r index first second last last_rotates code is_inside are_short is_spare is_other rest =
+      let x = words index in
+      let not_rax : is_among r [ Rax ] ≡ false = grind_qf only is_other in
+      let not_rdx : (is_among Rdx [ r ] ≡ false) × (is_among Rdx [ r, Rax ] ≡ false) =
+        grind_qf only is_other in
+      run_double place has_base has index code.first is_inside λ t doubles has_one has_two.
+        run_shift r (cond last_rotates Rdx Rax) last code.rest.first code.rest.rest.first is_spare
+          λ u shifts is_shifted.
+            run_xor_rotation r first code.rest.rest.rest.first is_spare not_rax λ v early is_early.
+              run_xor_rotation r second code.rest.rest.rest.rest is_spare not_rax λ w late is_late.
+                let at_first = shifts.others Rdx not_rdx.0 ∙ has_two in
+                let at_second = early.others Rdx not_rdx.1 ∙ at_first in
+                let at_last : t.register (cond last_rotates Rdx Rax)
+                    ≡ cond last_rotates (doubled x) x =
+                  grind_qf only (has_one, has_two) in
+                rest w
+                  (record {
+                    keeps = late.keeps ∙ early.keeps ∙ shifts.keeps ∙ doubles.keeps;
+                    others = λ other is_kept. grind_qf only (is_kept, late.others other,
+                        early.others other, shifts.others other, doubles.others other);
+                  })
+                  (ap low (
+                      is_late
+                      ∙ ap₂ bit_xor
+                          (is_early
+                            ∙ ap₂ bit_xor (is_shifted ∙ ap (λ it. shifted it last) at_last)
+                                (ap (λ it. shifted it first) at_first))
+                          (ap (λ it. shifted it second) at_second))
+                    ∙ low_sigma first second last last_rotates x (is_lane has index is_inside)
+                        are_short)
+
+-- ## Rounds
+
+-- The window has the variables from its second word on.
+abbrev round_after : (words : ℕ → ℕ) (kw : ℕ) → List ℕ
+round_after words =
+    round_of (words 1) (words 2) (words 3) (words 4) (words 5) (words 6) (words 7) (words 8)
+
+are_new : (words : ℕ → ℕ) (kw i : ℕ)
+    → i < 8
+    → let sum = temp1 (words 5) (words 6) (words 7) (words 8) kw in
+      with_word
+        (with_word words 4 (add32 (words 4) sum))
+        0
+        (add32 sum (temp2 (words 1) (words 2) (words 3)))
+        (0 + i)
+      ≡ word (round_after words kw) i
+are_new _ _ zero _ = refl
+are_new _ _ (suc zero) _ = refl
+are_new _ _ (suc (suc zero)) _ = refl
+are_new _ _ (suc (suc (suc zero))) _ = refl
+are_new _ _ (suc (suc (suc (suc zero)))) _ = refl
+are_new _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+are_new _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+are_new _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+are_new _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) never = absurd (omega only never)
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {window : Address} {start : ℕ}
+    (place : Place this h Rbp value window start (4 * 9)) (has_base : s.register Rbp ≡ value)
+    {words : ℕ → ℕ} (has : HasLanes start 9 words s.bytes) where
+  run_majority :
+      Majority window at from to
+      → ((t : Core)
+          → Changes [ Rax, Rcx, R9 ] s t
+          → t.register Rax ≡ maj (words 1) (words 2) (words 3)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_majority code rest =
+      let later = code.rest.rest.rest in
+      run_load_lane place has_base 1 (omega only) has code.first (
+        run_apply place has_base 2 (omega only) has code.rest.first tt λ _.
+          go code.rest.rest.first tt tt refl (
+            run_load_lane place has_base 1 (omega only) has later.first (
+              run_apply place has_base 2 (omega only) has later.rest.first tt λ _.
+                run_apply place has_base 3 (omega only) has later.rest.rest.first tt λ _.
+                  go later.rest.rest.rest tt tt refl (
+                    rest _ (record { keeps = refl; others = λ r is_kept. grind_qf only is_kept })
+                      (majority (words 1) (words 2) (words 3))))))
+
+  run_first_sum : {sums : Address} {elsewhere : ℕ} {constants : ℕ → ℕ} (index : ℕ)
+      → FirstSum window (word_in sums index) at from to
+      → Place this h Rbp value sums elsewhere (4 * 4)
+      → HasLanes elsewhere 4 constants s.bytes
+      → index < 4
+      → ((t : Core)
+          → Changes [ Rax, Rcx, Rdx, R8 ] s t
+          → low (t.register R8) ≡ temp1 (words 5) (words 6) (words 7) (words 8) (constants index)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_first_sum {constants} index code of_sums has_sums is_inside rest =
+      run_sigma place has_base has R8 5 6 11 25 true code.first (omega only) (omega only) refl refl
+        λ t changes is_sigma.
+          let base = kept_rbp changes ∙ has_base in
+          let still = kept_lanes changes has in
+          let later = code.rest.rest.rest.rest in
+          run_load_lane place base 6 (omega only) still code.rest.first (
+            run_apply place base 7 (omega only) still code.rest.rest.first tt λ _.
+              run_apply place base 5 (omega only) still code.rest.rest.rest.first tt λ _.
+                run_apply place base 7 (omega only) still later.first tt λ _.
+                  run_apply place base 8 (omega only) still later.rest.first tt λ _.
+                    run_apply of_sums base index is_inside (kept_lanes changes has_sums)
+                      later.rest.rest.first tt
+                      λ _. go later.rest.rest.rest tt tt refl (
+                        rest _
+                          (record {
+                            keeps = changes.keeps;
+                            others = λ r is_kept. grind_qf only (is_kept, changes.others r);
+                          })
+                          (first_sum (t.register R8) _ (words 8) (constants index)
+                            ∙ ap₂
+                                (λ rotations choice.
+                                  add32 (add32 (add32 (words 8) rotations) choice)
+                                    (constants index))
+                                is_sigma
+                                (chosen (words 5) (words 6) (words 7) (is_lane has 5 (omega only))
+                                  (is_lane has 7 (omega only))))))
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {window : Address} {start : ℕ}
+    (place : Place this h Rbp value window start (4 * 9)) (has_base : s.register Rbp ≡ value)
+    {words : ℕ → ℕ} (has : HasLanes start 9 words s.bytes) where
+  run_round : {sums : Address} {elsewhere : ℕ} {constants : ℕ → ℕ} (index : ℕ)
+      → Round window (word_in sums index) at from to
+      → Place this h Rbp value sums elsewhere (4 * 4)
+      → HasLanes elsewhere 4 constants s.bytes
+      → index < 4
+      → ((t : Core)
+          → Stores start 36 scratch s t
+          → HasLanes start 8 (word (round_after words (constants index))) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_round {constants} index code of_sums has_sums is_inside rest =
+      let sum = temp1 (words 5) (words 6) (words 7) (words 8) (constants index) in
+      let e = add32 (words 4) sum in
+      let a = add32 sum (temp2 (words 1) (words 2) (words 3)) in
+      let later = code.rest.rest.rest in
+      run_first_sum place has_base has index code.first of_sums has_sums is_inside λ t first is_sum.
+        let base = kept_rbp first ∙ has_base in
+        let before = kept_lanes first has in
+        let between =
+          with_lane before 4 9 (added (words 4) (t.register R8)) e (inl (omega only))
+            (new_e (words 4) (t.register R8) ∙ ap (add32 (words 4)) is_sum) in
+        run_load_lane place base 4 (omega only) before code.rest.first (
+          run_store_sum {count = 9} place base 4 (omega only) code.rest.rest.first (
+            run_sigma place base between R9 1 2 13 22 true later.first (omega only) (omega only)
+              refl refl
+              λ u second is_sigma.
+                let has_sum : u.register R8 ≡ t.register R8 = second.others R8 refl in
+                go later.rest.first tt tt refl (
+                  run_majority place (kept_rbp second ∙ base) (kept_lanes second between)
+                    later.rest.rest.first
+                    λ v third is_most.
+                      let has_both : v.register R8 ≡ added (u.register R8) (u.register R9) =
+                        third.others R8 refl in
+                      let is_a : low (added (v.register Rax) (v.register R8)) ≡ a =
+                        ap (λ it. low (added (v.register Rax) it)) has_both
+                        ∙ new_a (v.register Rax) (u.register R8) (u.register R9)
+                        ∙ ap₂ add32 (ap low has_sum ∙ is_sum) (ap₂ add32 is_sigma is_most) in
+                      let after =
+                        with_lane (kept_lanes third (kept_lanes second between)) 0 9 _ a
+                          (inl (omega only)) is_a in
+                      run_store_sum {count = 9} place (kept_rbp third ∙ kept_rbp second ∙ base) 0
+                        (omega only) later.rest.rest.rest
+                        (rest _
+                          (stored_twice v start 36 (start + 4 * 4) _ (start + 4 * 0) _ first
+                            (third.keeps ∙ second.keeps) (omega only)
+                            (λ r is_kept.
+                              grind_qf only
+                                (is_kept, first.others r, second.others r, third.others r))
+                            refl)
+                          (lanes_from after 0 start 8 _ (omega only)
+                            (are_new words (constants index)))))))
+
+-- The variables after this many rounds.
+abbrev pub after_rounds : (count : ℕ) (variables : List ℕ) (constants : ℕ → ℕ) → List ℕ
+after_rounds zero variables _ = variables
+after_rounds (suc count) variables constants =
+    round (after_rounds count variables constants) (constants count)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {s : Core} {value : ℕ} {variables sums : Address} {start elsewhere : ℕ}
+    (place : Place this h Rbp value variables start (4 * 12))
+    (of_sums : Place this h Rbp value sums elsewhere (4 * 4)) (are_apart : elsewhere + 16 ≤ start)
+    (has_base : s.register Rbp ≡ value) (state : List ℕ) {constants : ℕ → ℕ}
+    (has : HasLanes (start + 4 * 4) 8 (word state) s.bytes)
+    (has_sums : HasLanes elsewhere 4 constants s.bytes) where
+  pub run_rounds : (count from to : ℕ)
+      → ForEach count (NthRound variables sums) at from to
+      → count ≤ 4
+      → ((t : Core)
+          → Stores start 48 scratch s t
+          → HasLanes (start + 4 * (4 - count)) 8 (word (after_rounds count state constants)) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_rounds zero _ _ code _ rest =
+      at_address code
+        (rest s (stores_of start 48 (record { keeps = refl; others = λ _ _. refl })) has)
+  run_rounds (suc index) from to code is_few rest =
+      run_rounds index from _ code.first (omega only is_few) λ t stores so_far.
+        let window = start + 4 * (3 - index) in
+        run_round (lanes_at {count = 12} place (3 - index) 9 (omega only))
+          (same_rbp stores ∙ has_base) (with_earlier so_far (omega only is_few)) index code.rest
+          of_sums (still_lanes has_sums stores.writes (inl are_apart)) is_few
+          λ u more new.
+            rest u
+              (then_stores start 48 scratch stores more (omega only)
+                λ _ is_kept. (is_kept, is_kept))
+              (subst (λ it. HasLanes it 8 (word (after_rounds (suc index) state constants)) u.bytes)
+                {x = window} {y = start + 4 * (4 - suc index)} (omega only) new)
+
+-- ## The schedule
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {earlier : Address} {start : ℕ}
+    (place : Place this h Rbp value earlier start (4 * 17)) (has_base : s.register Rbp ≡ value)
+    {words : ℕ → ℕ} (has : HasLanes start 16 words s.bytes) where
+  run_next_word :
+      NextWord earlier at from to
+      → ((t : Core) (new : ℕ)
+          → Stores (start + 4 * 16) 4 scratch s t
+          → t.bytes ≡ stored 4 (start + 4 * 16) new s.bytes
+          → low new ≡ next (words 14) (words 9) (words 1) (words 0)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_next_word code rest =
+      let sixteen = fewer_lanes {count = 17} place 16 (omega only) in
+      let later = code.rest.rest.rest in
+      run_sigma sixteen has_base has R8 14 17 19 10 false code.first (omega only) (omega only) refl
+        refl
+        λ t first is_high.
+          let base = kept_rbp first ∙ has_base in
+          run_sigma sixteen base (kept_lanes first has) R9 1 7 18 3 false code.rest.first
+            (omega only) (omega only) refl refl
+            λ u second is_early.
+              let last_base = kept_rbp second ∙ base in
+              let still = kept_lanes second (kept_lanes first has) in
+              let new = added (added (words 0) (words 9)) (added (u.register R8) (u.register R9)) in
+              let same = same_bytes second ∙ same_bytes first in
+              go code.rest.rest.first tt tt refl (
+                run_load_lane sixteen last_base 0 (omega only) still later.first (
+                  run_apply sixteen last_base 9 (omega only) still later.rest.first tt λ _.
+                    run_store_sum {count = 17} place last_base 16 (omega only) later.rest.rest (
+                      rest _ new
+                        (record {
+                          keeps =
+                              ap
+                                (λ (k : Kept). record k {
+                                  bytes = stored 4 (start + 4 * 16) new u.bytes;
+                                })
+                                (second.keeps ∙ first.keeps);
+                          others =
+                              λ r is_kept. grind_qf only (is_kept, first.others r, second.others r);
+                          writes =
+                              subst (λ old. Writes (start + 4 * 16) 4 old _) same
+                                (stored_writes 4 (start + 4 * 16) new u.bytes);
+                        })
+                        (ap (stored 4 (start + 4 * 16) new) same)
+                        (new_word (words 0) (words 9) (u.register R8) (u.register R9)
+                          ∙ ap₂ (λ high early. add32 (add32 (add32 high (words 9)) early) (words 0))
+                              (ap low (second.others R8 refl) ∙ is_high) is_early))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {s : Core} {value : ℕ} {schedule : Address} {start : ℕ}
+    (place : Place this h Rbp value schedule start (4 * 20)) (has_base : s.register Rbp ≡ value)
+    (words : ℕ → ℕ) (has : HasLanes start 16 words s.bytes)
+    (follows : (i : ℕ)
+      → i < 4
+      → next (words (i + 14)) (words (i + 9)) (words (i + 1)) (words (i + 0))
+        ≡ words (16 + i)) where
+  pub run_next_words : (count from to : ℕ)
+      → ForEach count (NthWord schedule) at from to
+      → count ≤ 4
+      → ((t : Core)
+          → Stores start 80 scratch s t
+          → HasLanes start (16 + count) words t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_next_words zero _ _ code _ rest =
+      at_address code
+        (rest s (stores_of start 80 (record { keeps = refl; others = λ _ _. refl })) has)
+  run_next_words (suc index) from to code is_few rest =
+      run_next_words index from _ code.first (omega only is_few) λ t stores so_far.
+        run_next_word (lanes_at {count = 20} place index 17 (omega only is_few))
+          (same_rbp stores ∙ has_base)
+          (lanes_from so_far index _ 16 (λ i. words (index + i)) (omega only) λ _ _. refl) code.rest
+          λ u new more is_stored is_new.
+            let longer =
+              with_lane so_far (16 + index) (16 + suc index) new (words (16 + index))
+                (inr (omega only)) (is_new ∙ follows index is_few) in
+            rest u
+              (then_stores start 80 scratch stores more (omega only is_few)
+                λ _ is_kept. (is_kept, is_kept))
+              (subst⁻¹ (HasLanes start (16 + suc index) words)
+                (is_stored ∙ ap (λ a. stored 4 a new t.bytes) (omega only))
+                (record { each = λ i is_inside. longer.each i is_inside ∙ grind_qf only }))

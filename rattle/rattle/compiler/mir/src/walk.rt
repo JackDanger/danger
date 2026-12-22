@@ -1,0 +1,334 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Ways to go through nested bodies without recursing.
+
+ghost { from Rattle.mir.specs.Bodies use TakesStatement, arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Internal.Later use TakesFilled };
+ghost { from Rattle.mir.specs.Left use all_left, bodies_left, last_tag, tagged_left };
+ghost {
+  from Rattle.mir.specs.Walks use
+    Leaves, TakesBody, TakesFirst, TakesTagged, TakesUntagged, all_in_body, bodies_in,
+    bodies_in_arms, in_arms, in_body, in_statement
+};
+ghost { from RattleLanguage.Syntax use skip };
+
+use crate::later::Later;
+use crate::{Arm, Body, Element, List, Statement};
+use stack::Stack;
+use std::mem::replace;
+
+/// For a pass with work to do where a body ends. It keeps what it needs for that in a frame.
+#[derive(Drop)]
+pub struct Walk<'a, F> {
+    /// What is left of the innermost body.
+    rest: Body<'a>,
+    /// Each frame, with what is left of the body around it.
+    open: Stack<(F, Body<'a>)>,
+}
+
+impl<'a, F: Drop> Walk<'a, F> {
+    #[inline]
+    pub fn new(body: Body<'a>) -> Self
+        ensures rest { result.rest ≡ body }
+        ensures open { result.open ≡ [] }
+    {
+        Walk {
+            rest: body,
+            open: Stack::new(),
+        }
+    }
+
+    /// The innermost body's next statement.
+    #[inline(always)]
+    pub fn next(&mut self) -> Option<Statement<'a>>
+        ensures steps { TakesStatement self.old.rest result self.new.rest }
+        ensures open { self.new.open ≡ self.old.open }
+    {
+        self.rest.next()
+    }
+
+    /// What is left of the innermost body.
+    #[inline(always)]
+    pub fn rest(&self) -> Body<'a>
+        ensures { result ≡ self.now.rest }
+    {
+        self.rest.copy()
+    }
+
+    /// Goes on with these statements, in place of what was left of the innermost body.
+    #[inline(always)]
+    pub fn go_to(&mut self, rest: Body<'a>)
+        ensures { self.new ≡ record self.old { rest = rest } }
+    {
+        self.rest = rest;
+    }
+
+    #[inline]
+    pub fn enter(&mut self, inner: Body<'a>, frame: F)
+        ensures rest { self.new.rest ≡ inner }
+        ensures open { self.new.open ≡ (frame, self.old.rest) ∷ self.old.open }
+    {
+        let outer = replace(&mut self.rest, inner);
+        self.open.push((frame, outer));
+    }
+
+    /// Drops what is left of the innermost body, and goes on after it.
+    #[inline]
+    pub fn leave(&mut self) -> Option<F>
+        ensures { Leaves self.old.open result self.new.rest self.new.open }
+    {
+        let (frame, outer) = self.open.pop()?;
+        self.rest = outer;
+        Some(frame)
+    }
+}
+
+/// The bodies that a pass has yet to go through, each with a tag.
+#[derive(Drop)]
+pub struct BodyList<'a, T: Copy> {
+    /// The arms left of the last `pop`. They wait here so that `pop` never allocates.
+    begun: Option<Later<'a, T>>,
+    later: Stack<Later<'a, T>>,
+}
+
+impl<'a, T: Copy> BodyList<'a, T> {
+    #[inline]
+    pub fn new() -> Self
+        ensures { bodies_left result ≡ [] }
+    {
+        BodyList {
+            begun: None,
+            later: Stack::new(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, body: Body<'a>, tag: T)
+        ensures { bodies_left self.new ≡ (body_of body, tag) ∷ bodies_left self.old }
+    {
+        self.push_arms(List::empty(), body, tag);
+    }
+
+    /// The bodies inside this statement come next.
+    #[inline]
+    pub fn enter(&mut self, statement: &Statement<'a>, tag: T)
+        ensures {
+            bodies_left self.new ≡ bodies_in tag (statement_of statement.now) (bodies_left self.old)
+        }
+    {
+        match statement {
+            Statement::Block(inner) => self.push(inner.copy(), tag),
+            Statement::Loop(inner) => self.push(inner.copy(), tag),
+            Statement::WithStorage(_, _, inner) => self.push(inner.copy(), tag),
+            Statement::WithWitness(_, _, _, _, inner) => self.push(inner.copy(), tag),
+            Statement::Cond(_, on_true, on_false) => {
+                self.push(on_false.copy(), tag);
+                self.push(on_true.copy(), tag);
+            }
+            Statement::Switch(_, arms, last) => self.push_arms(arms.copy(), last.copy(), tag),
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<(Body<'a>, T)>
+        ensures { TakesBody (bodies_left self.old) result (bodies_left self.new) }
+    {
+        let Later {
+            mut arms,
+            last,
+            tag,
+        } = match take(&mut self.begun) {
+            Some(begun) => begun,
+            None => self.later.pop()?,
+        };
+        match arms.next() {
+            Some(arm) => {
+                self.begun = Some(Later { arms, last, tag });
+                Some((arm.body, tag))
+            }
+            None => Some((last, tag)),
+        }
+    }
+
+    #[inline(always)]
+    fn push_arms(&mut self, arms: List<'a, Arm<'a>>, last: Body<'a>, tag: T)
+        ensures {
+            bodies_left self.new
+            ≡ bodies_in_arms tag (arms_with body_of arms last) (bodies_left self.old)
+        }
+    {
+        if let Some(begun) = take(&mut self.begun) {
+            self.later.push(begun);
+        }
+        self.later.push(Later { arms, last, tag });
+    }
+
+    #[inline(always)]
+    fn pop_filled(&mut self) -> Option<(Body<'a>, T)>
+        ensures { TakesFilled (bodies_left self.old) result (bodies_left self.new) }
+    {
+        'bodies: loop {
+            let (body, tag) = self.pop()?;
+            if !body.is_empty() {
+                return Some((body, tag));
+            }
+        }
+    }
+}
+
+/// Like `Option::take`, but it leaves an empty slot untouched.
+#[inline(always)]
+fn take<T>(slot: &mut Option<T>) -> Option<T>
+    ensures value { result ≡ slot.old }
+    ensures after { slot.new ≡ None }
+{
+    if slot.is_some() { slot.take() } else { None }
+}
+
+/// Gives statements in written order, each with a tag. It goes only into those that it is told to.
+#[derive(Drop)]
+pub struct Preorder<'a, T: Copy> {
+    body: Body<'a>,
+    tag: T,
+    later: BodyList<'a, T>,
+}
+
+impl<'a, T: Copy> Preorder<'a, T> {
+    #[inline]
+    pub fn new(body: Body<'a>, tag: T) -> Self
+        ensures { tagged_left result ≡ in_body tag (body_of body) [] }
+    {
+        Preorder {
+            body,
+            tag,
+            later: BodyList::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self) -> Option<(Statement<'a>, T)>
+        ensures { TakesTagged (tagged_left self.old) result (tagged_left self.new) }
+    {
+        match self.next_untagged() {
+            Some(statement) => Some((statement, self.tag())),
+            None => None,
+        }
+    }
+
+    /// Gives the statement alone, which avoids copying it. `tag` then gives its tag.
+    #[inline(always)]
+    pub fn next_untagged(&mut self) -> Option<Statement<'a>>
+        ensures {
+            TakesUntagged (tagged_left self.old) result (last_tag self.new) (tagged_left self.new)
+        }
+    {
+        if self.body.is_empty() {
+            self.refill();
+        }
+        self.body.next()
+    }
+
+    /// Takes the next body that has a statement, if there is one.
+    fn refill(&mut self)
+        requires { body_of self.old.body ≡ skip }
+        ensures same { tagged_left self.new ≡ tagged_left self.old }
+        ensures filled { body_of self.new.body ≡ skip → bodies_left self.new.later ≡ [] }
+    {
+        if let Some((body, tag)) = self.later.pop_filled() {
+            self.body = body;
+            self.tag = tag;
+        }
+    }
+
+    #[inline]
+    pub fn tag(&self) -> T
+        ensures { result ≡ last_tag self.now }
+    {
+        self.tag
+    }
+
+    /// The statements inside this one come next, with this tag.
+    #[inline(always)]
+    pub fn enter(&mut self, statement: &Statement<'a>, tag: T)
+        ensures {
+            tagged_left self.new
+            ≡ in_statement tag (statement_of statement.now) (tagged_left self.old)
+        }
+    {
+        match statement {
+            Statement::Block(inner) => self.enter_body(inner.copy(), tag),
+            Statement::Loop(inner) => self.enter_body(inner.copy(), tag),
+            Statement::WithStorage(_, _, inner) => self.enter_body(inner.copy(), tag),
+            Statement::WithWitness(_, _, _, _, inner) => self.enter_body(inner.copy(), tag),
+            Statement::Cond(_, on_true, on_false) => {
+                self.enter_body(on_false.copy(), tag);
+                self.enter_body(on_true.copy(), tag);
+            }
+            Statement::Switch(_, arms, last) => self.enter_arms(arms.copy(), last.copy(), tag),
+            _ => {}
+        }
+    }
+
+    pub fn enter_body(&mut self, inner: Body<'a>, tag: T)
+        ensures { tagged_left self.new ≡ in_body tag (body_of inner) (tagged_left self.old) }
+    {
+        if !self.body.is_empty() {
+            self.later.push(self.body.copy(), self.tag);
+        }
+        self.body = inner;
+        self.tag = tag;
+    }
+
+    fn enter_arms(&mut self, arms: List<'a, Arm<'a>>, last: Body<'a>, tag: T)
+        ensures {
+            tagged_left self.new
+            ≡ in_arms tag (arms_with body_of arms last) (tagged_left self.old)
+        }
+    {
+        let rest = replace(&mut self.body, Body::empty());
+        if !rest.is_empty() {
+            self.later.push(rest, self.tag);
+        }
+        self.later.push_arms(arms, last, tag);
+    }
+}
+
+/// Every statement of a body, each before those inside it.
+#[derive(Drop)]
+pub struct AllStatements<'a> {
+    walk: Preorder<'a, ()>,
+}
+
+impl<'a> AllStatements<'a> {
+    #[inline]
+    pub fn new(body: Body<'a>) -> Self
+        ensures { all_left result ≡ all_in_body (body_of body) [] }
+    {
+        AllStatements {
+            walk: Preorder::new(body, ()),
+        }
+    }
+}
+
+impl<'a, level l> Iterator<l> for AllStatements<'a> {
+    type Item = Statement<'a>;
+
+    ghost next_gives = {
+        λ old first new. Lift {0, l} (TakesFirst (all_left old) first (all_left new))
+    };
+
+    ghost { use Rattle.mir.specs.Bounds as bounds };
+
+    ghost remaining = { record { at_most = λ it. length (all_left it); shrinks = λ _ _ _ step _. bounds.fewer_items step.lower } };
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Statement<'a>> {
+        let next = self.walk.next_untagged();
+        if let Some(statement) = &next {
+            self.walk.enter(statement, ());
+        }
+        next
+    }
+}

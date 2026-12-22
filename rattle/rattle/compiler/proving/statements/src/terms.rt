@@ -1,0 +1,793 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the types and witnesses of a scope as terms.
+
+pub(crate) mod built_in;
+mod erasure;
+pub(crate) mod shared;
+
+ghost { from Rattle.statements.specs.Slots use least_path };
+ghost { from Rattle.statements.specs.Subjects use BacksSlot };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::code::hidden_source;
+use crate::names::{Library, Named, apply_all, logic, quote_id, quote_index};
+use crate::scope::implicit::at_levels;
+use crate::scope::{Arguments, Form, Picked, Region, Scope, Shape, Slot, Slots, Sort, Value};
+use crate::traits::families::stand_ins;
+use crate::traits::on_account::no_rule;
+use crate::writing::{
+    After, Draft, Instance, Wanted, argument, concrete, draft, draft_list, members, source,
+};
+use crate::{Error, Feature, Flaw};
+use antt::Term;
+use base::ItemId;
+use drafts::Writer;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use types::{Head, HeadRef, ItemRef, KindRef, OwnerRef, TraitRef};
+
+/// No method's definition has this name, since `super` is a keyword.
+pub(crate) const NO_PROMISES_BELOW: &str = "super-promising_nothing";
+
+/// Which of an item's slots a definition takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// What a clause sees: each type's values, the constants and the bounds' members.
+    Plain,
+    /// Only each type's values, and the constants.
+    Values,
+    /// Only each type's values, which is all that a struct's or an enum's depend on.
+    Types,
+    /// What a type's identity depends on, which is all but the members.
+    Identity,
+    All,
+}
+
+impl Selection {
+    pub fn has(self, sort: Sort) -> bool {
+        match sort {
+            Sort::Type | Sort::ByLifetimes | Sort::Family => true,
+            Sort::Const => self != Selection::Types,
+            Sort::TypeGhosts => !matches!(self, Selection::Values | Selection::Types),
+            Sort::Decoder | Sort::DynIsTotal => self == Selection::Plain,
+            Sort::AnyDyn
+            | Sort::PointerMeasure
+            | Sort::IsGiven
+            | Sort::Unconditional
+            | Sort::HiddenLifetime => self == Selection::All,
+            Sort::Members
+            | Sort::FamilyMembers
+            | Sort::Contract
+            | Sort::PointerIsTotal
+            | Sort::OuterGhosts
+            | Sort::Rule
+            | Sort::DynDrop => matches!(self, Selection::Plain | Selection::All),
+            Sort::Lifetime | Sort::Witness | Sort::Kept | Sort::Invariants | Sort::FamilyWitness =>
+                self.has_sources(),
+        }
+    }
+
+    /// Whether a type is a whole `SourceType`.
+    pub fn has_sources(self) -> bool {
+        matches!(self, Selection::Identity | Selection::All)
+    }
+}
+
+/// Where the slots are, in the term that is being built.
+#[derive(Clone, Copy, Debug)]
+pub enum Binding {
+    /// The selected slots are consecutive variables, from this one.
+    Curried(Selection, usize),
+    /// This variable is the item's `Generics` record.
+    Record(usize),
+}
+
+#[derive(Clone)]
+pub struct Terms<'a> {
+    pub item: ItemRef<'a>,
+    pub scope: Scope<'a>,
+    pub binding: Binding,
+    /// The variable for the program's `Declarations`, which only a `SourceType` needs.
+    pub declarations: usize,
+    /// The variable for a call's `Regions`, and the index there of a bound's first bound lifetime.
+    pub regions: (usize, u32),
+    /// How many function types are around the type that is being written. Each binds its `Regions`.
+    pub function_types: u32,
+    /// Types that the item has no slot for, each with a variable for its contract or ghost parameters. Only a
+    /// proof has any. It may also list an impl for `Brand`, with a variable for its members.
+    pub chosen: Vec<(Value<'a>, usize)>,
+    /// Those of them that are total function pointers, each with a variable for its measure.
+    pub total_pointers: Vec<(Value<'a>, usize)>,
+    /// The variable for the function's own ghost parameters, which its closures take.
+    pub own_ghosts: Option<usize>,
+    /// In a proof, how long its bounds hold. It stands for the lifetime of a type variable that has none.
+    pub the_call: Region,
+    /// In a proof, the parameter of each opened `dyn`'s hidden type, with that `dyn`'s lifetime.
+    pub opened_lives: Vec<(u32, Region)>,
+    /// How many impls' members are being written, each as an argument of the last.
+    pub open_impls: u32,
+    /// The outermost is first.
+    pub(crate) picked: Vec<Picked<'a>>,
+    pub(crate) opened: Vec<crate::scope::Opened<'a>>,
+    /// What `find_slot` has found, since each search follows every earlier slot's path.
+    pub(crate) found: Vec<(Value<'a>, Slot)>,
+    /// The scopes of the items that it has cited.
+    pub(crate) scopes: BTreeMap<ItemId, Arc<Scope<'a>>>,
+    /// While a type's values are being declared, the crate's types that have a `Model` or an `Owns`.
+    pub(crate) described: Vec<base::ItemId>,
+    pub(crate) taken: Taken,
+    pub(crate) is_erasing: bool,
+    /// The item is a trait, whose methods are being written for its group.
+    pub(crate) is_in_group: bool,
+    /// If this is set, a `dyn` with no bounds stands for a hidden type, whose values are seen or not.
+    /// With it comes the variable for the table's tag.
+    pub sees_hidden: Option<(bool, usize)>,
+    /// If the item is a default body with a mark or an allowance, the methods that its bound on `Self` lacks.
+    pub unassumed: Vec<types::FunctionRef<'a>>,
+    /// See `Summaries::unused_bounds`.
+    pub unused_bounds: Vec<u32>,
+    /// A proof may have these, to find which generics each closure uses.
+    pub closures: Option<&'a crate::Summaries>,
+    /// See `Summaries::outliving`.
+    pub outliving: Vec<u32>,
+    /// In a proof, what is known of the functions that it calls.
+    pub summaries: Option<&'a crate::Summaries>,
+    /// In a proof, the impls' methods that have a triple on the thread's account.
+    pub changing: Vec<base::ItemId>,
+    /// Only a proof's terms may. See `shared.rt`.
+    pub shares_parts: bool,
+    parts: Vec<shared::Parts<'a>>,
+}
+
+/// It isn't derived, so that a proof sees one call and not each field's drop.
+impl<'a> Drop for Terms<'a> {
+    fn drop(&mut self);
+}
+
+impl<'a> Terms<'a> {
+    /// The plain slots start out as the outermost variables.
+    pub fn new(item: ItemRef<'a>) -> Result<Self, Error> {
+        Terms::in_scope(item, Scope::new(item)?)
+    }
+
+    pub(crate) fn in_scope(item: ItemRef<'a>, scope: Scope<'a>) -> Result<Self, Error> {
+        Ok(Terms {
+            item,
+            scope,
+            binding: Binding::Curried(Selection::Plain, 0),
+            declarations: 0,
+            regions: (0, 0),
+            function_types: 0,
+            chosen: Vec::new(),
+            total_pointers: Vec::new(),
+            own_ghosts: None,
+            the_call: Region::Static,
+            opened_lives: Vec::new(),
+            open_impls: 0,
+            found: Vec::new(),
+            scopes: BTreeMap::new(),
+            picked: Vec::new(),
+            opened: Vec::new(),
+            described: Vec::new(),
+            taken: Taken::Nowhere,
+            is_erasing: false,
+            is_in_group: false,
+            sees_hidden: None,
+            unassumed: Vec::new(),
+            unused_bounds: Vec::new(),
+            summaries: None,
+            closures: None,
+            outliving: Vec::new(),
+            changing: Vec::new(),
+            shares_parts: false,
+            parts: Vec::new(),
+        })
+    }
+
+    /// Makes the selected slots the variables from `first` on, and returns their binders.
+    pub fn bind(&mut self, selection: Selection, first: usize) -> Result<Named, Error> {
+        self.bind_some(selection, first, self.scope.slots().len())
+    }
+
+    /// The same, for only the first `count` slots.
+    pub fn bind_some(
+        &mut self,
+        selection: Selection,
+        first: usize,
+        count: usize,
+    ) -> Result<Named, Error> {
+        self.binding = Binding::Curried(selection, first);
+
+        let (slots, mut binders) = (self.scope.slots.clone(), Named::new());
+        for slot in slots.first(count) {
+            if selection.has(slot.sort) {
+                let ty = self.type_of_slot(&slots, slot, selection)?;
+                binders.push(&self.binder_of(slot, selection), ty);
+            }
+        }
+        Ok(binders)
+    }
+
+    /// Its name, with an identity if it is what a clause sees of a generic.
+    pub(crate) fn binder_of(&self, slot: &Slot, selection: Selection) -> String {
+        let is_seen = slot.sort == Sort::Const
+            || slot.sort == Sort::Type && !selection.has_sources();
+        match slot.path.as_slice() {
+            [index] if is_seen => drafts::as_parameter(&slot.name, self.item, *index),
+            _ => slot.name.clone(),
+        }
+    }
+
+    /// The same, for the plain slot of this name.
+    pub fn binder_named(&self, name: &str) -> String {
+        for slot in self.scope.slots() {
+            if slot.name.as_str() == name {
+                return self.binder_of(slot, Selection::Plain);
+            }
+        }
+        String::from(name)
+    }
+
+    pub(crate) fn binder_of_self(&self) -> String {
+        match self.item.kind() {
+            KindRef::Function(it) if let OwnerRef::Impl(owner) = it.owner() => drafts::as_self(
+                owner.item(),
+            ),
+            _ => drafts::as_self(self.item),
+        }
+    }
+
+    pub(crate) fn draft_cite(
+        &mut self,
+        library: Library,
+        item: ItemRef<'a>,
+        part: &str,
+        at: &Arguments<'a>,
+        selection: Selection,
+    ) -> Result<Draft<'a>, Error> {
+        let mut term = at_levels(library.cite(item, part), &at.levels);
+        if selection.has_sources() {
+            term = term.apply(Term::Local(self.declarations));
+        }
+        let instance = self.instance(item, at, selection)?;
+        Ok(apply_to_slots(term, &instance, instance.scope.slots().len()))
+    }
+
+    pub(crate) fn draft_cite_trait(
+        &mut self,
+        witness: &Value<'a>,
+        part: &str,
+    ) -> Result<Draft<'a>, Error> {
+        let (of, at) = self.scope.bound_of(witness)?;
+        let instance = self.instance(of.item(), &at, Selection::Plain)?;
+        Ok(apply_to_slots(
+            at_levels(Library::Contracts.cite(of.item().path(), part), &at.levels),
+            &instance,
+            instance.scope.slots().len().saturating_sub(1),
+        ))
+    }
+
+    /// The members that promise nothing, with each bound below at its own such members.
+    pub(crate) fn draft_no_promises(&mut self, witness: &Value<'a>) -> Result<Draft<'a>, Error> {
+        let (of, at) = self.scope.bound_of(witness)?;
+        if !of.has_defaults_below() {
+            return self.draft_cite_trait(witness, "promising_nothing");
+        }
+
+        let instance = self.instance(of.item(), &at, Selection::Plain)?;
+        let cited = Library::Contracts.cite(of.item().path(), NO_PROMISES_BELOW);
+        let mut applied = draft(at_levels(cited, &at.levels));
+        for slot in instance.scope.slots() {
+            if Selection::Plain.has(slot.sort) && !has_members_of_self(of, slot) {
+                applied = applied.apply(argument(&instance, slot));
+            }
+        }
+        Ok(applied)
+    }
+
+    /// The type and the body of `super-promising_nothing`, for the scope's trait.
+    pub(crate) fn no_promises_below(
+        &mut self,
+        of: TraitRef<'a>,
+        witness: &Value<'a>,
+        parameters: usize,
+    ) -> Result<(Term, Term), Error> {
+        self.binding = Binding::Curried(Selection::Plain, 0);
+        let (mut ty, mut body) = (
+            self.cite_trait(witness, "Members")?,
+            self.cite_trait(witness, "promising_nothing")?,
+        );
+
+        let (slots, own) = (self.scope.slots.clone(), self.scope.own());
+        for slot in slots.first(parameters).iter().rev() {
+            if has_members_of_self(of, slot) {
+                let part = self.scope.follow(&slot.path, &own)?;
+                let (one, other) = (
+                    self.draft_no_promises(&part)?,
+                    self.draft_no_promises(&part)?,
+                );
+                ty = Term::let_in(&slot.name, self.write(one)?, ty);
+                body = Term::let_in(&slot.name, self.write(other)?, body);
+            } else if Selection::Plain.has(slot.sort) {
+                ty = Term::pi(
+                    &slot.name,
+                    self.type_of_slot(&slots, slot, Selection::Plain)?,
+                    ty,
+                );
+                body = Term::lambda(&slot.name, body);
+            }
+        }
+        Ok((ty, body))
+    }
+
+    pub(crate) fn draft_members(&mut self, witness: &Value<'a>) -> Result<Draft<'a>, Error> {
+        let first = self.scope.first_route(witness);
+        let witness = &first;
+        match witness.shape() {
+            Shape::Assumed(_) if self.is_in_data() => Err(Error::Unsupported(Feature::OtherType)),
+            Shape::Assumed(_) if let Some(it) = &self.scope.applied(witness) =>
+                self.draft_applied_members(it),
+            Shape::Assumed(_) if let Some((it, bound)) = self.find_opened(witness) =>
+                if it.always_returns {
+                    self.draft_cite_trait(witness, "always_returning")
+                } else if it.is_given(bound.subject) {
+                    self.draft_cite_trait(witness, "promising_nothing")
+                } else {
+                    self.draft_promised_members(&it.object, bound)
+                },
+            Shape::Assumed(_) if self.future_opened_by(witness).is_some() => self.draft_cite_trait(
+                witness,
+                "promising_nothing",
+            ),
+            Shape::Assumed(_) if self.is_picked(witness) => self.draft_picked_members(witness),
+            Shape::Assumed(_) => Ok(draft(self.slot_of(witness, Sort::Members))),
+            _ if let Some(it) = witness.as_impl() => {
+                if let Some(chosen) = self.choice_for(witness) {
+                    return Ok(draft(chosen));
+                }
+                if self.open_impls >= self.scope.items().get().limits().search_depth() {
+                    return Err(Error::AtSearchLimit);
+                }
+                let members = self.draft_cite(
+                    Library::Contracts,
+                    it.item(),
+                    "members",
+                    &witness.arguments(),
+                    Selection::Plain,
+                )?;
+
+                let outer = self.surroundings();
+                self.open_impls = self.open_impls.saturating_add(1);
+                Ok(members.then(After::Restore(outer)))
+            }
+            _ => self.draft_built_in_members(witness),
+        }
+    }
+
+    /// The name that keeps a witness's ghost members.
+    fn draft_kept(&mut self, witness: &Value<'a>) -> Result<Draft<'a>, Error> {
+        match witness.shape() {
+            Shape::Assumed(_) if self.is_in_data() => Ok(draft(self.slot_of(witness, Sort::Kept))),
+            _ => Ok(
+                self.draft_cite_trait(witness, "kept")?
+                    .apply(members(witness)),
+            ),
+        }
+    }
+
+    fn is_in_data(&self) -> bool {
+        self.scope.has_only_witnesses
+    }
+
+    pub(crate) fn draft_concrete(&mut self, value: &Value<'a>) -> Result<Draft<'a>, Error> {
+        match value.shape() {
+            Shape::Assumed(_) if let Some(it) = &self.scope.applied(value) =>
+                self.draft_applied_concrete(it),
+            Shape::Assumed(_) => Ok(draft(self.slot_of(value, Sort::Witness))),
+            Shape::Built(Head::Impl(id)) => Ok(self.draft_witness_of(id, &value.arguments())),
+            Shape::Built(Head::BuiltIn(_) | Head::DynTable) => self.draft_built_in_concrete(value),
+            _ if self.is_constant(value) => Ok(draft(logic("a_const").apply(self.constant(
+                value,
+            )?))),
+            _ => Ok(draft(logic("concrete_of")).apply(source(value).project("name"))),
+        }
+    }
+
+    pub(crate) fn draft_witness_of(&mut self, id: ItemId, arguments: &Arguments<'a>) -> Draft<'a> {
+        let passed = draft(logic("to_args")).apply(self.draft_generic_args(arguments));
+        draft(logic("witness_of").apply(quote_id(id))).apply(passed)
+    }
+
+    pub(crate) fn draft_generic_args(&mut self, arguments: &Arguments<'a>) -> Draft<'a> {
+        let mut passed = Vec::new();
+        for value in &arguments.values {
+            match self.is_marker(value) {
+                Ok(true) => {}
+                Ok(false) => passed.push(concrete(value)),
+                Err(fault) => return Draft::Written(Err(fault)),
+            }
+        }
+        draft_list(passed)
+    }
+
+    /// What `Self` is, if the item is a function of an impl.
+    pub fn self_type(&mut self) -> Result<Option<Value<'a>>, Error> {
+        let KindRef::Function(function) = self.item.kind() else {
+            return Ok(None);
+        };
+        let OwnerRef::Impl(owner) = function.owner() else {
+            return Ok(None);
+        };
+        let own = self.scope.own();
+        Ok(Some(self.scope.evaluate(owner.self_ty(), &own)?))
+    }
+
+    pub fn is_marker(&mut self, value: &Value<'a>) -> Result<bool, Error> {
+        let found = self.scope.stated_trait(value)?;
+        Ok(found.is_some_and(|of| of.get().is_marker()))
+    }
+
+    pub fn constant(&self, value: &Value<'a>) -> Result<Term, Error> {
+        match value.form() {
+            Form::Variable(slot) => Ok(self.variable(slot)),
+            Form::Other(HeadRef::Plain(Head::Number(number))) => Ok(Term::Number(*number)),
+            _ => Err(Error::Unsupported(Feature::OtherType)),
+        }
+    }
+
+    /// The bounds whose methods its item may call. A constant calls nothing but other constants.
+    pub fn callable_bounds(&self) -> Vec<Value<'a>> {
+        if self.item.get().constant().is_some() {
+            Vec::new()
+        } else {
+            self.scope.assumed()
+        }
+    }
+
+    pub fn lifetime(&self, region: Region) -> Result<Term, Error> {
+        let (regions, first_bound) = self.regions;
+        Ok(match region {
+            Region::Static => logic("nil"),
+            Region::Slot(slot) => self.slot(slot)?,
+            Region::OfCall(index) => Term::Local(regions).apply(quote_index(index)),
+            Region::Bound { depth, index } if depth < self.function_types => Term::Innermost(
+                depth as usize,
+            ).apply(quote_index(index)),
+            Region::Bound { index, .. } => Term::Local(regions).apply(quote_index(
+                first_bound.saturating_add(index),
+            )),
+            Region::Local(level) => Term::Local(level),
+            Region::Argument(index) => self.argument_lifetime(index),
+            Region::Listed(level, index) => Term::Local(level).apply(quote_index(index)),
+        })
+    }
+
+    /// The methods that the item doesn't assume of one of its bounds.
+    pub(crate) fn unassumed_of(&mut self, witness: &Value<'a>) -> Vec<types::FunctionRef<'a>> {
+        let Some(default) = self.unassumed.first() else {
+            return Vec::new();
+        };
+        let count = default.item().generics().inherited() as usize;
+        match self.scope.own().values.get(count.saturating_sub(1)) {
+            Some(own) if own.is(witness) => self.unassumed.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a type's slot holds a whole `SourceType`.
+    pub fn has_sources(&self) -> bool {
+        match self.binding {
+            Binding::Curried(selection, _) => selection.has_sources(),
+            Binding::Record(_) => true,
+        }
+    }
+
+    pub fn slot(&self, index: usize) -> Result<Term, Error> {
+        let slot = self.scope.slots().get(index);
+        Ok(self.variable(slot.ok_or(Error::IllFormed(Flaw::MissingSlot))?))
+    }
+
+    /// What stands for one of the scope's slots.
+    pub fn variable(&self, slot: &Slot) -> Term {
+        if let Some(picked) = self.picked_slot(slot.index) {
+            return picked;
+        }
+        if let Some(opened) = self.opened_slot(slot.index) {
+            return opened;
+        }
+
+        match self.binding {
+            Binding::Record(level) => Term::project(Term::Local(level), &slot.name),
+            Binding::Curried(selection, first) => {
+                let earlier = self
+                    .scope
+                    .slots()
+                    .iter()
+                    .take(slot.index)
+                    .filter(|other| selection.has(other.sort))
+                    .count();
+                Term::Local(first.saturating_add(earlier))
+            }
+        }
+    }
+
+    pub(crate) fn is_constant(&self, value: &Value<'a>) -> bool {
+        match value.form() {
+            Form::Variable(slot) => slot.sort == Sort::Const,
+            form => matches!(form, Form::Other(HeadRef::Plain(Head::Number(_)))),
+        }
+    }
+
+    /// Like `F-FnOnce`.
+    pub fn bound_name(&mut self, witness: &Value<'a>) -> Result<String, Error> {
+        let slot = self.find_slot(witness, Sort::Witness)?;
+        let name = slot.name.as_str();
+        Ok(String::from(name.strip_suffix("-witness").unwrap_or(name)))
+    }
+
+    fn slot_of(&mut self, witness: &Value<'a>, sort: Sort) -> Result<Term, Error>
+        requires { 0 < least_path sort }
+    {
+        let slot = self.find_slot(witness, sort)?;
+        Ok(self.variable(&slot))
+    }
+
+    pub(crate) fn find_slot(&mut self, witness: &Value<'a>, sort: Sort) -> Result<Slot, Error>
+        requires { 0 < least_path sort }
+    {
+        let witness = witness.general();
+        for (other, slot) in &self.found {
+            if slot.sort == sort && other.is(&witness) {
+                return Ok(slot.clone());
+            }
+        }
+
+        let own = self.scope.own();
+        for slot in self.scope.slots_of(sort) {
+            if self.scope.follow(&slot.path, &own)?.is(&witness) {
+                self.found.push((witness, slot.clone()));
+                return Ok(slot);
+            }
+        }
+
+        Err(if self.is_marker(&witness)? {
+            Error::MethodOfMarker
+        } else if self.scope.is_left_out(&witness) {
+            Error::Unsupported(Feature::BoundOnCycle)
+        } else if self.scope.applied(&witness).is_some() {
+            Error::Unsupported(Feature::BoundAtOtherLifetimes)
+        } else {
+            Error::IllFormed(Flaw::MissingSlot)
+        })
+    }
+
+    pub(crate) fn type_of_slot(
+        &mut self,
+        slots: &Slots<'a>,
+        slot: &Slot,
+        selection: Selection,
+    ) -> Result<Term, Error>
+        requires { BacksSlot slots.now slot.now }
+    {
+        let (sort, path) = (slot.sort, slot.path.as_slice());
+        Ok(match sort {
+            Sort::Const => logic("ℕ"),
+            Sort::Lifetime | Sort::HiddenLifetime => logic("Lifetime"),
+            Sort::Type if selection.has_sources() => logic("SourceType"),
+            Sort::ByLifetimes if selection.has_sources() => logic("ByLifetimes"),
+            Sort::Type | Sort::ByLifetimes => Term::Universe(0),
+            Sort::Witness => logic("Concrete"),
+            Sort::Kept => logic("Name"),
+            Sort::Invariants => logic("Predicate"),
+            Sort::Family | Sort::FamilyWitness | Sort::FamilyMembers | Sort::IsGiven =>
+                self.type_of_family_slot(sort, path)?,
+            Sort::Members => {
+                let own = self.scope.own();
+                let witness = self.scope.follow(path, &own)?;
+                self.cite_trait(&witness, "Members")?
+            }
+            Sort::Rule => {
+                let own = self.scope.own();
+                let (witness, index) = self.scope.ruled(path, &own)?;
+                self.type_of_rule(&witness, index)?
+            }
+            Sort::Unconditional => {
+                let own = self.scope.own();
+                let witness = self.scope.follow(path, &own)?;
+                self.type_of_unconditional(&witness)?
+            }
+            _ => self.type_of_implicit(slots, sort, path)?,
+        })
+    }
+
+    pub(crate) fn draft_argument(
+        &mut self,
+        other: &Instance<'a>,
+        slot: &Slot,
+    ) -> Result<Draft<'a>, Error>
+        requires { BacksSlot other.now.scope.slots slot.now }
+    {
+        let (sort, path, at) = (slot.sort, slot.path.as_slice(), &other.at);
+        match (sort, path) {
+            (Sort::Family | Sort::FamilyWitness | Sort::FamilyMembers | Sort::IsGiven, _) => {
+                return self.draft_family_argument(sort, path, at, other.selection);
+            }
+            (Sort::Lifetime, [index]) => {
+                return Ok(draft(self.lifetime(at.region(types::Lifetime::Declared(*index))?)));
+            }
+            (
+                Sort::Type
+                | Sort::ByLifetimes
+                | Sort::Const
+                | Sort::Witness
+                | Sort::HiddenLifetime
+                | Sort::Members
+                | Sort::Kept,
+                _,
+            ) => {}
+            (Sort::Invariants, _) => return self.draft_invariants(other.scope.item(), at),
+            (Sort::Rule, _) => {
+                let (witness, index) = self.scope.ruled(path, at)?;
+                return self.draft_rule(&witness, index);
+            }
+            (Sort::Unconditional, _) => {
+                let witness = self.scope.follow(path, at)?;
+                return self.draft_unconditional(&witness);
+            }
+            _ => return self.draft_implicit_argument(&other.scope, sort, path, at),
+        }
+
+        let value = if sort == Sort::ByLifetimes {
+            let mut opened = at.clone();
+            self.scope.open_witnesses(other.scope.item(), &mut opened)?;
+            self.scope.follow(path, &opened)?
+        } else {
+            self.scope.follow(path, at)?
+        };
+        match sort {
+            Sort::Type if other.selection.has_sources() => self.draft_source(&value),
+            // An opaque type can tell a slot from one that is rebuilt, so a slot is passed on whole.
+            Sort::ByLifetimes if other.selection.has_sources() => match value.form() {
+                Form::Variable(own)
+                    if own.sort == sort && other.scope.takes_the_same(slot, &value) => Ok(draft(
+                    self.variable(own),
+                )),
+                _ => self.draft_by_lifetimes(&value),
+            },
+            Sort::Type | Sort::ByLifetimes => self.draft_value_type(&value, None),
+            Sort::Const => Ok(draft(self.constant(&value))),
+            Sort::Witness => self.draft_concrete(&value),
+            Sort::HiddenLifetime => {
+                let narrowed = self.narrowed_life(&other.scope, slot.index, at)?;
+                Ok(draft(if narrowed.is_empty() {
+                    self.hidden_lifetime(&value)
+                } else {
+                    self.meet(&narrowed)
+                }))
+            }
+            Sort::Kept => self.draft_kept(&value),
+            _ => {
+                self.scope.check_routes(&other.scope, path, at)?;
+                self.draft_members(&value)
+            }
+        }
+    }
+
+    pub(crate) fn surroundings(&self) -> Surroundings {
+        Surroundings {
+            function_types: self.function_types,
+            open_impls: self.open_impls,
+            taken: self.taken,
+            is_erasing: self.is_erasing,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, outer: Surroundings) {
+        self.function_types = outer.function_types;
+        self.open_impls = outer.open_impls;
+        self.taken = outer.taken;
+        self.is_erasing = outer.is_erasing;
+    }
+
+    fn draft_whole(&mut self, wanted: Wanted<'a>) -> Draft<'a> {
+        match &wanted {
+            Wanted::ValueType(ty, early) => draft(self.draft_value_type(ty, *early)),
+            Wanted::Source(ty) => draft(self.draft_source(ty)),
+            Wanted::SourceUnderRegions(ty) => self.draft_under_regions(source(ty)),
+            Wanted::Concrete(value) => draft(self.draft_concrete(value)),
+            Wanted::Erasure(value) => self.draft_erasure(value),
+            Wanted::ErasureOfStandIns(types) => self.draft_path(draft(stand_ins(types))),
+            Wanted::Members(witness) => draft(self.draft_members(witness)),
+            Wanted::ExactMembers(witness) => draft(self.draft_exact_members(witness)),
+            Wanted::Dropping(witness) => draft(self.draft_dropping(witness)),
+            Wanted::Dropped(witness) => draft(self.draft_dropped(witness)),
+            Wanted::Unconditional(call) => draft(self.draft_forwarded(call)),
+            Wanted::Argument(it) => draft(self.draft_argument(&it.instance, &it.slot)),
+            Wanted::ArgumentUnderRegions(it) => self.draft_under_regions(argument(
+                &it.instance,
+                &it.slot,
+            )),
+        }
+    }
+}
+
+impl<'a> Writer for Terms<'a> {
+    type Wanted = Wanted<'a>;
+
+    type After = After<'a>;
+
+    type Error = Error;
+
+    fn draft(&mut self, wanted: Wanted<'a>) -> Draft<'a> {
+        self.draft_sharing(wanted)
+    }
+
+    fn resume(&mut self, after: After<'a>, written: Result<Term, Error>) -> Draft<'a> {
+        match &after {
+            After::Restore(outer) => self.restore(*outer),
+            After::EndPicking => self.end_picking(),
+            After::OrForwarded(call) if matches!(&written, Err(error) if !error.is_final()) => {
+                return draft(self.draft_further(call));
+            }
+            After::OrForwarded(call) => return draft(written.map(|own| call.law(own))),
+            After::Hidden { is_seen } => {
+                return draft(written.map(|_| hidden_source(*is_seen, logic("no_model"))));
+            }
+            After::Keep(view, value) => {
+                return draft(written.map(|it| self.keep_part(*view, value, it)));
+            }
+            After::NoRule { parameters } => return draft(written.map(|_| no_rule(*parameters))),
+        }
+        draft(written)
+    }
+}
+
+/// The fields of [`Terms`] that change for a part of a term.
+#[derive(Clone, Copy)]
+pub struct Surroundings {
+    function_types: u32,
+    open_impls: u32,
+    taken: Taken,
+    is_erasing: bool,
+}
+
+/// Whether one of a trait's slots has the members of its own witness, or of a part of that.
+fn has_members_of_self(of: TraitRef<'_>, slot: &Slot) -> bool
+    ensures { IsTrue result → 0 < length slot.now.path }
+{
+    let [first, ..] = slot.path.as_slice() else {
+        return false;
+    };
+    let last = of.item().generics().parameters().len().saturating_sub(1);
+    slot.sort == Sort::Members && *first as usize == last
+}
+
+/// Applies it to an argument for each selected slot among the other item's first `count`.
+fn apply_to_slots<'a>(function: Term, other: &Arc<Instance<'a>>, count: usize) -> Draft<'a> {
+    let mut applied = draft(function);
+    for slot in other.scope.slots.first(count) {
+        if other.selection.has(slot.sort) {
+            applied = applied.apply(argument(other, slot));
+        }
+    }
+    applied
+}
+
+pub(crate) fn apply_named(function: Term, arguments: Vec<(String, Term)>) -> Term {
+    apply_all(
+        function,
+        arguments.into_iter().map(|(_, term)| term).collect(),
+    )
+}
+
+/// Where each `Region::Argument` is, in the term that is being built.
+#[derive(Clone, Copy)]
+pub(crate) enum Taken {
+    /// The term doesn't depend on them.
+    Nowhere,
+    Local(usize),
+    /// Just outside `function_types`, and this many other variables.
+    Innermost(u32),
+}

@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Reading and writing registers, flags and the interrupt controller.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{free}
+use X86.Init.{Bool, List, Nat, [], false, !◌, if◌then◌else◌, ◌&&◌, ◌||◌, ◌∷◌}
+use X86.Machine.ApicRules.{Apic-deliverable, Apic-eoi, Apic-raced}
+use X86.Machine.Request.{PlatformReq, Req}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, ask, askPlatform, cpu, modifyRegs, pure, regs, shows, startRegs, when,
+  whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Apic.{Apic, VectorSet-highest, priorityClass}
+use X86.State.Control.{
+  Flag, Flags, Flags-get, Flags-ofBits, Flags-only, Flags-set, Flags-toBits, SystemFlags,
+  SystemFlags-ofBits,
+}
+use X86.State.Regs.{Gpr, eqGpr}
+use X86.State.Regs.Gpr.{rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp}
+use X86.State.Uintr.{Uintr}
+use X86.Std.List
+use X86.Std.Option
+
+unfoldable pub gpr : (g : Gpr) → Sem (Bits 64)
+gpr g = do pure (Table.get (← regs).gpr g)
+
+unfoldable pub setGpr : (g : Gpr) (v : Bits 64) → Sem Unit
+setGpr g v = modifyRegs λ r. record r { gpr = Table.set r.gpr g v }
+
+unfoldable pub setFlags : (f : Flags → Flags) → Sem Unit
+setFlags f = modifyRegs λ r. record r { flags = f r.flags }
+
+unfoldable pub setFlag : (flag : Flag) (b : Bool) → Sem Unit
+setFlag flag b = setFlags λ f. Flags-set f b flag
+
+-- Give `flags` any values, or the processor's own function of the old flags, the width and the
+-- operands.
+unfoldable pub undefine :
+    (u : ChipResult) {n : Nat} (operands : List (Bits n)) (flags : List Flag) → Sem Unit
+undefine u {n} operands flags = do
+  if (← shows (free u)) then Sem.forM (λ flag. do setFlag flag (← anyBool)) flags else do
+    let inputs = Bits.toNat (Flags-toBits (← startRegs).flags) ∷ n ∷ List.map Bits.toNat operands
+    let own = Flags-ofBits ((← cpu).result u 64 inputs)
+    Sem.forM (λ flag. setFlag flag (Flags-get own flag)) flags
+
+unfoldable pub setOnlyFlag : (flag : Flag) (b : Bool) → Sem Unit
+setOnlyFlag flag b = setFlags (Flags-only flag b)
+
+unfoldable pub forgetUpperHalf : (g : Gpr) → Sem Unit
+forgetUpperHalf g = do setGpr g (Bits.splice (← gpr g) 32 (← anyBits 32))
+
+unfoldable pub usuallyKeepUpperHalves : (d : Choice) → Sem Unit
+usuallyKeepUpperHalves d = do
+  whenShown d (Sem.forM forgetUpperHalf [ rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi ])
+
+unfoldable pub setSystemFlags : (f : SystemFlags → SystemFlags) → Sem Unit
+setSystemFlags f = modifyRegs λ r. record r { systemFlags = f r.systemFlags }
+
+unfoldable pub setRflags : (v : Bits 64) → Sem Unit
+setRflags v =
+    modifyRegs λ r. record r { flags = Flags-ofBits v; systemFlags = SystemFlags-ofBits v }
+
+unfoldable pub setUintr : (f : Uintr → Uintr) → Sem Unit
+setUintr f = modifyRegs λ r. record r { uintr = f r.uintr }
+
+unfoldable pub writeApic : (f : Apic → Apic) → Sem Unit
+writeApic f = ask (Req.writeApic f)
+
+unfoldable pub writeEoi : Sem Unit
+writeEoi = do
+  a ← ask Req.readApic
+  writeApic Apic-eoi
+  let level = Option.filter (λ vector. Bits.bit a.tmr (Bits.toNat vector)) (VectorSet-highest a.isr)
+  when (! a.suppressEoiBroadcast)
+      (Sem.forM (λ vector. askPlatform (PlatformReq.eoi vector)) (List.ofOption level))
+
+unfoldable pub setMonitored : (line : Loc) → Sem Unit
+setMonitored line = modifyRegs λ r. record r { monitored = line }
+
+-- Write the task priority. The write races with an offered interrupt that it newly masks.
+unfoldable pub setTpr : (v : Bits 8) → Sem Unit
+setTpr v = do
+  let old = (← regs).cr8
+  modifyRegs λ r. record r { cr8 = priorityClass v }
+  writeApic λ a.
+      let offered = Option.map priorityClass (Apic-deliverable a) in
+      let raced =
+        (Apic-raced a || Option.any (Bits.ult old) offered)
+        && Option.all (λ x. Bits.ule x (priorityClass v)) offered in
+      record a {
+        subPriority = Bits.slice v 0 4;
+        priorityRaced = raced;
+        priorityReset = false;
+        priorityMoved = false;
+      }

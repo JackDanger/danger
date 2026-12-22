@@ -1,0 +1,331 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value that goes straight to where the next statement stores it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, meaning
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use Alters
+from Rattle.o3_rules.specs.Lemmas.Following use as_tree, knowing, later_again, unless_fault
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Reading.Values.Accesses use at_storing
+from Rattle.o3_rules.specs.Lemmas.Values.Accesses use Aborts, FindsPlace, HasLayout, IsStored
+from Rattle.o3_rules.specs.Lemmas.Values.Accessing use IsBehind, at_valid, then_store
+from Rattle.o3_rules.specs.Lemmas.Values.Giving use finds_by_giving
+from Rattle.o3_rules.specs.Lemmas.Values.Putting use IsDue
+from Rattle.o3_rules.specs.Lemmas.Writing use settled_after_write
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Homes use IsAtHome, IsImage
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, base, size_of, this, types, with_value
+from Rattle.o3_tracking.specs.Numbers use CanGive
+from Rattle.o3_tracking.specs.Places use Found
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden, AreOfOthers
+from Rattle.o3_tracking.specs.Statements use At, Continues, Does, IsLater, reader_of
+from Rattle.o3_tracking.specs.Within use Taken
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Context use Action, has_type
+from RattleDenotation.Denotation use
+    Flow, and_then, exiting, finish_with, normally, returning, run_action, run_body
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Body, Local, Place, Ty, copy, skip, store, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTables.Stored use Tables
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use Tree, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use []
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Mid needn't have the local's value.
+abbrev pub IsNowhere : Run → Local → Type 0
+IsNowhere it local =
+    (now : MirState) (regs : Regs) (bytes : Bytes) (image : Mir.Bytes)
+    → IsAtHome (Stands (this it) now) (base it) it.pin regs bytes (it.plan.home local)
+        (size_of it local) image
+
+pub shows_nowhere :
+    {it : Run} {known : Known} {now : MirState} (target : Local) (value : Value) (image : Mir.Bytes)
+    (regs : Regs) (bytes : Bytes)
+    → IsNowhere it target
+    → AreOfOthers known.loans target
+    → Shows it known now regs bytes
+    → Shows it (with_value known target value image) now regs bytes
+shows_nowhere {now = now} target _ image regs bytes nowhere others (agrees, has) = (agrees,
+    record {
+      values = λ local own found.
+          by_test (eqb local target)
+            (λ same.
+              let is_it : local ≡ target = grind_qf only same in
+              rw (same, is_it) (nowhere now regs bytes image))
+            λ differs. rw differs (has.values local own (rw differs at found));
+      pins = has.pins;
+      keeps = has.keeps;
+      lent = λ loan listed.
+          let old = has.lent loan listed in
+          let differs : eqb loan.local target ≡ false = grind_qf only (others loan listed) in
+          record {
+            points = λ own register buffer found is_it.
+                old.points own register buffer (rw differs at found) is_it;
+            has_image = rw differs old.has_image;
+          };
+    })
+
+abbrev pub given_before : (it : Run) (target : Local)
+    → Body
+    → (action : Locals → Option Action) → Locals
+    → Tree (Op ⊕ Call) Flow
+given_before it target body action locals =
+    (run_action (action locals) >>= finish_with it.context (types it) locals target)
+    >>= and_then (run_body it.context (types it) body)
+
+abbrev pub given_and_stored : (it : Run) (target : Local)
+    → Place
+    → (action : Locals → Option Action) → Locals
+    → Tree (Op ⊕ Call) Flow
+given_and_stored it target place = given_before it target (store place (copy target) ⨾ skip)
+
+-- It does so where what is known has come about in some way.
+abbrev pub DoesAfter : (it : Run)
+    → Scope
+    → (Was : Known → Type 0) (run : Locals → Tree (Op ⊕ Call) Flow) (from to : Code) → Type 1
+DoesAfter it scope Was run from to =
+    (points : Points (meaning it.graph)) (rest : Flow → Computation) (known : Known)
+    (now : MirState)
+    → IsSettled it scope known now
+    → Was known
+    → Continues it scope [] points rest known now to
+    → At it points (run known.locals >>= rest) now from (Shows it known now)
+
+pub does_anyway : {it : Run} {scope : Scope} {run : Locals → Tree (Op ⊕ Call) Flow} (from to : Code)
+    → DoesAfter it scope (λ _. Unit) run from to
+    → Does it scope [] run from to
+does_anyway _ _ does = record {
+  runs = λ points rest known now settled. does points rest known now settled tt;
+}
+
+mod _ {it : Run} {scope : Scope} {code : Code} (taken : Taken) (target : Local)
+    (action : Locals → Option Action) (IsGiven : Known → Value → Type 0)
+    (IsMade : Known → Value → Mir.Bytes → Type 0)
+    (fits : (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area))
+    (is_idle : (scope.owned target ≡ none) × IsNowhere it target × AreOfOthers scope.loans target)
+    (makes : (known : Known) (now : MirState) (value : Value)
+      → IsGiven known value
+      → IsDue it scope target known now value
+      → (image : Mir.Bytes) × IsImage it.context.declarations value image
+        × IsMade known value image) where
+  abbrev pub Gives : Type 0
+  Gives =
+      (known : Known) (now : MirState)
+      → IsSettled it scope known now
+      → CanGive (IsGiven known) (action known.locals)
+
+  abbrev pub WasMade : Known → Type 0
+  WasMade known =
+      (first : Known) × (value : Value) × (image : Mir.Bytes) × IsMade first value image
+      × (known ≡ with_value first target value image)
+
+  -- MIR assigns the local while Mid stands still.
+  gives_nowhere :
+      (body : Body) (points : Points (meaning it.graph)) (rest : Flow → Computation) (known : Known)
+      (now : MirState)
+      → IsSettled it scope known now
+      → CanGive (IsGiven known) (action known.locals)
+      → ((value : Value) (image : Mir.Bytes) (later : MirState)
+          → IsMade known value image
+          → IsLater it known now known later
+          → IsSettled it scope (with_value known target value image) later
+          → At it points
+              (run_body it.context (types it) body (update known.locals target value) >>= rest)
+              later code
+              (Shows it (with_value known target value image) later))
+      → At it points
+          (given_before it target body action known.locals >>= rest)
+          now code
+          (Shows it known now)
+  gives_nowhere body points rest known now settled gives then =
+      let (is_free, nowhere, others) = is_idle in
+      let finish = finish_with it.context (types it) known.locals target in
+      let onward = λ (flow : Flow). and_then (run_body it.context (types it) body) flow >>= rest in
+      as_tree (bind_assoc _ _ rest ∙ bind_assoc (run_action (action known.locals)) finish onward) (
+        knowing _ (λ _ _ shows. (shows, tt))
+          (finds_by_giving {taken = taken} (IsGiven known) (λ value. finish value >>= onward)
+            (action known.locals) gives points scope (λ _ _ _. Unit) (omega only fits)
+            (λ _ _ _ _ _ _ _ _. tt) settled (λ _ _ _. tt)
+            λ value later is_later still given.
+              let changed = update known.locals target value in
+              let typed : Ty → Option Locals =
+                λ ty. only_if (has_type it.context value ty) changed in
+              let ending : Locals → Option Flow = λ locals. some (normally locals) in
+              unless_fault (bind (bind (get_elem? (types it) target) typed) ending) onward
+                λ flow found. at_valid still.is_laid_out λ any_bytes valid.
+                  let written =
+                    bind_found (bind (get_elem? (types it) target) typed) ending found in
+                  let (ty, exists, checks) =
+                    bind_found (get_elem? (types it) target) typed written.1 in
+                  let checked = only_if_found (has_type it.context value ty) changed checks in
+                  let same : flow ≡ normally changed =
+                    sym (some-injective _ flow written.2) ∙ ap normally (sym checked.1) in
+                  let (image, is_image, is_made) = makes known later value given (record {
+                    is_settled = still;
+                    any_bytes = any_bytes;
+                    is_valid = valid;
+                    ty = ty;
+                    exists = exists;
+                    is_typed = checked.0;
+                  }) in
+                  as_tree (ap onward same) (
+                    knowing _
+                      (λ regs bytes shows.
+                        shows_nowhere target value image regs bytes nowhere
+                          (rw still.has_loans others) shows.0.0)
+                      (then value image later is_made is_later (
+                        settled_after_write it scope target value image ty is_free exists checked.0
+                          is_image still)))))
+
+  -- Nothing needs the value.
+  pub idling_rule : Gives → Does it scope [] (given_before it target skip action) code code
+  idling_rule gives = record {
+    runs = λ points rest known now settled continues.
+        gives_nowhere skip points rest known now settled (gives known now settled)
+          λ value image later _ is_later still. as_tree (pure-bind _ rest) (
+            continues _ code (with_value known target value image) later
+              (record {
+                slots = is_later.slots;
+                frames = is_later.frames;
+                memory = is_later.memory;
+                tables = is_later.tables;
+              })
+              still (refl, refl));
+  }
+
+  -- The code of what follows makes the value where it goes.
+  pub deferring_rule : (body : Body) (to : Code)
+      → Gives
+      → DoesAfter it scope WasMade (run_body it.context (types it) body) code to
+      → Does it scope [] (given_before it target body action) code to
+  deferring_rule body _ gives does = record {
+    runs = λ points rest known now settled continues.
+        gives_nowhere body points rest known now settled (gives known now settled)
+          λ value image later is_made is_later still.
+            does points rest (with_value known target value image) later still
+              (known, value, image, is_made, refl)
+              λ left at final end again. continues left at final end (
+                later_again is_later (record {
+                  slots = again.slots;
+                  frames = again.frames;
+                  memory = again.memory;
+                  tables = again.tables;
+                }));
+  }
+
+mod _ {it : Run} {scope : Scope} {from middle to : Code} (taken more : Taken) (target : Local)
+    (place : Place) (action : Locals → Option Action) (IsGiven : Known → Value → Type 0)
+    (IsMade : Known → Value → Mir.Bytes → Type 0)
+    (Located : Known → Found → Tables → Regs → Bytes → Type 0) where
+  -- What MIR has done when Mid starts to write.
+  pub record Relayed (found : Found) (size : ℕ) (before later : MirState) : Type 0 where
+    pub first : Known
+    pub value : Value
+    pub image : Mir.Bytes
+    pub is_made : IsMade first value image
+    pub is_stored : IsStored it (with_value first target value image) place (copy target) found size
+    pub is_behind :
+        IsBehind it (with_value first target value image) found.0.address size before later
+
+  abbrev pub last :
+      {found : Found} {size : ℕ} {before later : MirState} → Relayed found size before later → Known
+  last own = with_value own.first target own.value own.image
+
+  pub relaying_rule : (Was : Known → Type 0)
+      → (scope.depth ≤ taken.depth)
+        × (taken.registers ≤ more.registers)
+        × (taken.depth ≤ more.depth)
+        × (more.depth ≤ it.call.scene.area)
+      → (scope.owned target ≡ none)
+        × IsNowhere it target
+        × AreOfOthers scope.loans target
+        × AreHidden scope.loans
+      → ((known : Known) (now : MirState)
+          → IsSettled it scope known now
+          → Was known
+          → CanGive (IsGiven known) (action known.locals))
+      → ((known : Known) (now : MirState) (value : Value)
+          → IsGiven known value
+          → IsDue it scope target known now value
+          → (image : Mir.Bytes) × IsImage it.context.declarations value image
+            × IsMade known value image)
+      → Aborts it scope from place
+      → FindsPlace it scope from place taken middle (HasLayout it) Located
+      → ((found : Found) (size : ℕ) (before later : MirState)
+            (own : Relayed found size before later)
+          → Alters it more middle to
+              (last own)
+              later
+              (λ address. in_range (range found.0.address size) address ≡ true)
+              (λ regs bytes.
+                Shows it (last own) before regs bytes
+                × Located (last own) found before.tables regs bytes)
+              λ _ _ _ new. (i : ℕ)
+                → i < size
+                → Stands (this it) before (own.image i) (new (found.0.address + i)))
+      → DoesAfter it scope Was (given_and_stored it target place action) from to
+  relaying_rule _ fits is_idle gives makes aborts finds writes =
+      λ points rest known now settled was continues.
+        gives_nowhere taken target action IsGiven IsMade (omega only fits)
+          (is_idle.0, is_idle.1, is_idle.2) makes (store place (copy target) ⨾ skip) points rest
+          known now settled (gives known now settled was)
+          λ value image later is_made is_later still.
+            let next = with_value known target value image in
+            let is_target : eqb target target ≡ true = grind_qf only in
+            let ends =
+              λ (flow : Flow). and_then (run_body it.context (types it) skip) flow >>= rest in
+            as_tree (bind_assoc _ _ rest) (
+              at_storing {it = reader_of it} [] place (copy target) scope.loans (omega only fits)
+                aborts points ends next later
+                (λ start spot size align after ready stored then.
+                  knowing _ (λ _ _ shows. (shows, tt))
+                    (then_store (Located next spot) spot.0 more size align _ after (omega only fits)
+                      (rw ready.has_loans is_idle.3)
+                      (finds next start _ spot ready stored.locates (ap is_some stored.has_layout))
+                      (λ before final behind. rw is_target (
+                        writes spot size before final (record {
+                          first = known;
+                          value = value;
+                          image = image;
+                          is_made = is_made;
+                          is_stored = stored;
+                          is_behind = behind;
+                        })))
+                      points scope (λ _ _ _. Unit) (omega only fits) (λ _ _ _ _ _ _ _ _. tt) ready
+                      (λ _ _ _. tt)
+                      λ _ final again is_settled _.
+                        knowing _ (λ _ _ shows. shows.0.0) (then next final again is_settled refl)))
+                still
+                λ left code final end again is_settled leaves.
+                  let since = later_again is_later (record {
+                    slots = again.slots;
+                    frames = again.frames;
+                    memory = again.memory;
+                    tables = again.tables;
+                  }) in
+                  as_tree (skips left rest) (continues left code final end since is_settled leaves))
+    where
+      skips : (flow : Flow) (rest : Flow → Computation)
+          → (and_then (run_body it.context (types it) skip) flow >>= rest) ≡ rest flow
+      skips (normally _) rest = pure-bind _ rest
+      skips (exiting _ _) rest = pure-bind _ rest
+      skips (returning _) rest = pure-bind _ rest

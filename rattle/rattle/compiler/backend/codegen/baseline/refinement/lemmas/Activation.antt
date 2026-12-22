@@ -1,0 +1,594 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of a function, and the claim that it goes on to reach a goal.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Is, Label, Placement, RefersToLabel, RefersToSymbol, label_address
+from Rattle.assembler.specs.Follows use Allows, core_of, range_of
+from Rattle.assembler.specs.Lemmas.Running use
+    AfterReserves, AreWords, From, Goal, World, already, assume_valid, assume_words,
+    forget_instruction, has_aborted, has_faulted, label_is_low, may_read, pass_reserves, past_frame,
+    past_table, rights_of, run_any, run_branch, run_call, run_jump, same_address, same_core,
+    symbol_is_low, the_processor
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, byte_count, destination, execute, is_known, push,
+    set_register, source_access, test
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use Holds, Signature
+pub from Rattle.x64_refinement.specs.Host use EndsCall, Host, StartsCall, context_with, runner_of
+from Rattle.x64_refinement.specs.Instructions use
+    Alu, Bits64, Bits8, Call, CallIndirect, Condition, EqualWide, Imul, Instruction, Jump, JumpIf,
+    Load, LoadWide, Locked, Mem, Mov, R15, Rax, Relative, Ret, Rsp, Source, Store, StoreWide, Width
+from Rattle.x64_refinement.specs.Internal.Forms use form_of
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, ShapeId
+from Rattle.x64_refinement.specs.Internal.Instance use KnowsScopes
+from Rattle.x64_refinement.specs.Internal.Shapes use AreSound
+from Rattle.x64_refinement.specs.Internal.TableRuntime use IsRunningOut
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use
+    HasForm, HasParts, length-add_terms, length-somes, term_has_form, term_has_parts
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, holds_weaken, represents_weaken
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use context_of, or_fault, reserving
+from RattleDenotation.Intrinsics use waiting
+from RattleDenotation.Operations use for_frame, for_tables, reserve
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed, has_byte
+from RattleFunction.Cache use Cache, Purpose, Updates, no_updates, then_update
+from RattleFunction.Frames use Frame
+from RattleFunction.Function use CallSite
+from RattleFunction.Operations use HasFaulted, is_writable, resumed
+use RattleFunction.Processor as Target
+from RattleFunction.Processor use Access, reads, updates, writes
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Proofs.Frame use Grows, grows_reflexive, grows_transitive, stays_public
+from RattleFunction.Simulation use State, the_cache
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Layout use both_true, has_bytes
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Function, FunctionId, FunctionRef, Local, Statement, Term, TermIndex, function_pointer
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, add_terms, instantiate, lookup, part_of
+from RattleLanguage.Value use
+    Byte, Callee, Provenance, Value, no_provenance, to_block, to_function, uninit
+use RattleMachine.History
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Block, Memory, access
+use RattleTables.Prepared
+from RattleTables.Proofs.Growing use still_describes
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn
+from RattleTables.View use Extends
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The same, for whichever function is the callee.
+abbrev pub EndsOwnCall : {linked : Linked} (host : Host linked)
+    → CallSite
+    → (start now : State (the_processor (runner_of host))) → Type 0
+EndsOwnCall host site start now =
+    (f : Function)
+    → host.setting.program.functions site.callee.id ≡ some f
+    → EndsCall host f site start now
+
+mod _ {linked : Linked} (host : Host linked) (callee : Callee) (f : Function)
+    (environment : Environment) where
+  -- This is the callee, and not one of its scopes.
+  pub record IsWholeOf : Type 0 where
+    pub has_function : host.setting.program.functions callee.id ≡ some f
+    pub has_context :
+        context_of host.setting.program.declarations f callee.generic_args
+        ≡ some (context_with host environment)
+
+  abbrev pub HasPointers : Type 0
+  HasPointers =
+      (id : FunctionId) (local : Local)
+      → IsIn (Statement.assign local (function_pointer (FunctionRef.function id [])))
+          (body_uses f.body)
+      → host.linking.IsConstant (
+          to_function (linked.address (Symbol.Descriptors id) + 8)
+            (record { id = id; generic_args = [] }))
+
+  -- What a statement needs, which also holds of the body of a `with_witness`.
+  pub record IsPartOf : Type 0 where
+    pub has_length : length environment ≡ f.generics.parameter_count + length f.generics.terms
+    pub has_form : (term : TermIndex) (ty : Concrete) (index : ℕ) (it : Term)
+        → term ≡ f.generics.parameter_count + index
+        → get_elem? f.generics.terms index ≡ some it
+        → lookup environment term ≡ some ty
+        → HasForm (form_of it) ty
+    pub has_parts : (term : TermIndex) (ty : Concrete) (index : ℕ) (it : Term)
+        → term ≡ f.generics.parameter_count + index
+        → get_elem? f.generics.terms index ≡ some it
+        → lookup environment term ≡ some ty
+        → HasParts host.setting.program.declarations.target environment it ty
+    pub has_pointer : HasPointers
+    pub has_result : (whole : Function) (context : Context) (value : Value)
+        → host.setting.program.functions callee.id ≡ some whole
+        → context_of host.setting.program.declarations whole callee.generic_args ≡ some context
+        → has_type (context_with host environment) value f.result ≡ true
+        → has_type context value whole.result ≡ true
+
+pub whole_is_part :
+    {linked : Linked} {host : Host linked} {callee : Callee} {f : Function}
+    {environment : Environment}
+    → IsWholeOf host callee f environment
+    → IsPartOf host callee f environment
+whole_is_part {host} {callee} {f} {environment} whole =
+    let declarations = host.setting.program.declarations in
+    let part = part_of declarations declarations.limits.max_type_depth in
+    let given : Environment = map some callee.generic_args in
+    let (own, instantiates, is_own) =
+      bind_found (instantiate declarations f.generics callee.generic_args)
+        (λ it. some (context_with host it)) whole.has_context in
+    let (has_count, is_added) =
+      only_if_found (eqb (length callee.generic_args) f.generics.parameter_count)
+        (add_terms declarations.target part f.generics.terms given) instantiates in
+    let same : own ≡ environment =
+      ap {B = Environment}
+        (λ (found : Option Context). elim found [ some context ↦ context.environment | none ↦ [] ])
+        is_own in
+    let has_given : length given ≡ f.generics.parameter_count =
+      grind_qf only (has_count, length-somes callee.generic_args) in
+    record {
+      has_length = omega only (ap length (is_added ∙ same), has_given,
+          length-add_terms declarations.target part f.generics.terms given);
+      has_form = λ term ty index inner is_at is_term has_value.
+          term_has_form declarations.target part f.generics.terms given index term inner ty
+            (omega only (is_at, has_given)) is_term
+            (ap (λ it. lookup it term) (is_added ∙ same) ∙ has_value);
+      has_parts = λ term ty index inner is_at is_term has_value.
+          subst (λ it. HasParts declarations.target it inner ty) (is_added ∙ same)
+            (term_has_parts declarations.target part f.generics.terms given index term inner ty
+              (omega only (is_at, has_given)) is_term
+              (ap (λ it. lookup it term) (is_added ∙ same) ∙ has_value));
+      has_pointer =
+          λ id local. host.has_table_runtime.data_agree.has_pointer _ id f local whole.has_function;
+      has_result = λ other context value is_other has_other is_typed.
+          let same_function = some-injective f other (sym whole.has_function ∙ is_other) in
+          let same_context = some-injective (context_with host environment) context (
+            sym whole.has_context
+            ∙ ap (λ it. context_of declarations it callee.generic_args) same_function
+            ∙ has_other) in
+          (λ i. has_type (sym same_context i) value (sym same_function i).result) ∙ is_typed;
+    }
+
+-- Inside a `with_witness`, the plan and the environment are the scope's.
+pub record Activation (linked : Linked) : Type 1 where
+  pub host : Host linked
+  pub plan : Plan
+  pub site : CallSite
+  pub start : State (the_processor (runner_of host))
+  pub environment : Environment
+  pub Describes : ShapeId → Concrete → Type 0
+  pub is_entry : StartsCall host site start
+  pub is_valid : IsWellFormed host.setting start.memory start.cpu.bytes
+  pub is_part : IsPartOf host site.callee plan.f environment
+  pub has_shapes : AreSound plan.shapes (context_with host environment) Describes
+  pub has_scopes : KnowsScopes host.linking.executable linked plan environment
+  pub has_system_calls : plan.system_call_id ≡ host.linking.system_call_id
+  pub has_signatures : (id : FunctionId) (signature : Signature)
+      → plan.signatures id ≡ some signature
+      → host.linking.declared id ≡ signature
+  pub lends : Bool  -- whether the plan's spare locals may have values
+
+-- What the thread shares with others, as it last saw it.
+pub record Shared : Type 0 where
+  pub memory : Memory
+  pub tables : Tables
+
+-- The reserves that MIR hasn't yet passed. It waits at them while the code may still run out.
+pub record Reserves : Type 0 where
+  pub frame : Bool
+  pub table : Bool
+
+abbrev pub no_reserves : Reserves
+no_reserves = record { frame = false; table = false }
+
+abbrev pub behind : Reserves → Computation → Computation
+behind waiting tree = reserving waiting.frame for_frame (reserving waiting.table for_tables tree)
+
+mod _ (Holds : Thread → Type 0) (callers : List Caller) where
+  behind_frame : (is_needed : Bool) (tree : Computation)
+      → AfterReserves Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (reserving is_needed for_frame tree) callers)
+  behind_frame false _ later = later
+  behind_frame true tree later =
+      subst⁻¹ (λ n. AfterReserves Holds (at_node n callers))
+        (root-node (op (inl (reserve for_frame)) λ _. tree)) (past_frame (λ _. tree) callers later)
+
+  behind_table : (is_needed : Bool) (tree : Computation)
+      → AfterReserves Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (reserving is_needed for_tables tree) callers)
+  behind_table false _ holds = holds
+  behind_table true tree holds =
+      subst⁻¹ (λ n. AfterReserves Holds (at_node n callers))
+        (root-node (op (inl (reserve for_tables)) λ _. tree)) (past_table (λ _. tree) callers holds)
+
+  pub stays_behind : (waiting : Reserves) (tree : Computation)
+      → AfterReserves Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (behind waiting tree) callers)
+  stays_behind waiting tree later =
+      behind_frame waiting.frame _ (behind_table waiting.table tree later)
+
+  pub is_behind : (waiting : Reserves) (tree : Computation)
+      → Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (behind waiting tree) callers)
+  is_behind waiting tree holds = stays_behind waiting tree (already holds)
+
+pub may_run_out : (callers : List Caller) (tree : Computation) (frame table : Bool)
+    → frame || table ≡ true
+    → AfterReserves IsRunningOut
+        (resumed (behind (record { frame = frame; table = table }) tree) callers)
+may_run_out callers tree true table _ = already (inl (
+      ap (λ n. runs_out (at_node n callers))
+        (root-node (op (inl (reserve for_frame)) λ _. reserving table for_tables tree))))
+may_run_out callers tree false true _ = already (inr (
+      ap (λ n. runs_out (at_node n callers)) (root-node (op (inl (reserve for_tables)) λ _. tree))))
+may_run_out _ _ false false never = absurd (cc only never)
+
+-- MIR's state, apart from the thread itself.
+pub record Heap : Type 0 where
+  pub shared : Shared
+  pub touched : List History.Access
+  pub reserves : Reserves
+
+abbrev pub passed : Heap → Heap
+passed h = record h { reserves = no_reserves }
+
+-- The code may build a table.
+abbrev pub MayBuild : Heap → Type 0
+MayBuild h = h.reserves.frame || h.reserves.table ≡ true
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub IsWhole : Type 0
+  IsWhole = IsWholeOf this.host this.site.callee this.plan.f this.environment
+
+  abbrev pub the_context : Context
+  the_context = context_with this.host this.environment
+
+  abbrev pub the_declarations : Declarations
+  the_declarations = this.host.setting.program.declarations
+
+  abbrev pub entry_core : Core
+  entry_core = core_of this.host.chip this.start.cpu
+
+  abbrev pub frame_base : ℕ
+  frame_base = entry_core.register Rsp - 8
+
+  abbrev pub stack_limit : ℕ
+  stack_limit = entry_core.register R15
+
+  abbrev pub DescribedIn : Tables → Provenance → Type 0
+  DescribedIn tables =
+      Prepared.Describes this.host.linking.executable tables.view this.host.linking.IsConstant
+
+  abbrev pub PublicIn : Shared → Provenance → Type 0
+  PublicIn shared = IsPublic (DescribedIn shared.tables) shared.memory
+
+  abbrev pub HoldsIn : Shared → Value → (actual : ℕ → ℕ) → Type 0
+  HoldsIn shared = Holds the_declarations (Encodes (DescribedIn shared.tables) shared.memory)
+
+  pub record Advances (old new : Shared) : Type 0 where
+    pub memory : Grows this.host.setting old.memory new.memory
+    pub tables : Extends old.tables.view new.tables.view
+
+  abbrev pub world_at : List Frame → Computation → Heap → World (runner_of this.host)
+  world_at frames tree h = record {
+    thread = resumed (behind h.reserves tree) this.site.callers;
+    memory = h.shared.memory;
+    frames = frames;
+    touched = h.touched;
+    tables = h.shared.tables;
+  }
+
+  abbrev pub CanRead : Heap → (address size : ℕ) → Type 0
+  CanRead h address size =
+      (a : ℕ) → address ≤ a → a < address + size → may_read (world_at [] (node fault) h) a ≡ true
+
+  abbrev pub CanWrite : Heap → (address size : ℕ) → Type 0
+  CanWrite h address size =
+      (a : ℕ)
+      → address ≤ a
+      → a < address + size
+      → is_writable this.host.setting h.shared.memory h.touched a ≡ true
+
+  -- What doesn't change while one statement runs.
+  pub record Aim : Type 1 where
+    pub goal : Goal (runner_of this.host)
+    pub frames : List Frame
+
+mod _ {linked : Linked} {this : Activation linked} where
+  -- The goal is reached, with this much left of the function's tree and the code at `pc`.
+  pub record At (aim : Aim this) (tree : Computation) (h : Heap) (pc : ℕ) (s : Core) : Type 0 where
+    pub from : From aim.goal (world_at this aim.frames tree h) pc s
+
+  pub advances_reflexive : {shared : Shared} → Advances this shared shared
+  advances_reflexive = record { memory = grows_reflexive; tables = same_view _ }
+
+  pub advances_transitive :
+      {a b c : Shared} → Advances this a b → Advances this b c → Advances this a c
+  advances_transitive first second = record {
+    memory = grows_transitive first.memory second.memory;
+    tables = first.tables then second.tables;
+  }
+
+  pub still_public : {old new : Shared}
+      → Advances this old new
+      → (it : Provenance) → PublicIn this old it
+      → PublicIn this new it
+  still_public _ no_provenance _ = tt
+  still_public {old} advances (to_block id) is_public =
+      stays_public (DescribedIn this old.tables) advances.memory (to_block id) is_public
+  still_public advances it is_public =
+      still_describes advances.tables this.host.linking.executable this.host.linking.IsConstant it
+        is_public
+
+  pub still_represents : {old new : Shared}
+      → Advances this old new
+      → (word : ℕ) (value : Value) → Represents (PublicIn this old) word value
+      → Represents (PublicIn this new) word value
+  still_represents advances word value = represents_weaken word value (still_public advances)
+
+  pub still_encodes : {old new : Shared}
+      → Advances this old new
+      → (it : Byte) (n : ℕ) → Encodes (DescribedIn this old.tables) old.memory it n
+      → Encodes (DescribedIn this new.tables) new.memory it n
+  still_encodes _ uninit _ _ = tt
+  still_encodes advances (Byte.byte _ provenance) _ (same, is_public) =
+      (same, still_public advances provenance is_public)
+
+  pub still_holds : {old new : Shared} {value : Value} {actual : ℕ → ℕ}
+      → Advances this old new
+      → HoldsIn this old value actual
+      → HoldsIn this new value actual
+  still_holds advances = holds_weaken (still_encodes advances)
+
+pub updates_extend : {linked : Linked} (host : Host linked) {by : Purpose → Bool} (old new : Tables)
+    → Updates (the_cache (the_processor (runner_of host)) host.setting) by old new
+    → Extends old.view new.view
+      × Updates (the_cache (the_processor (runner_of host)) host.setting) (λ _. true) old new
+updates_extend host old _ no_updates = (same_view old.view, no_updates)
+updates_extend host old _ (then_update earlier callee _ is_update) =
+    let (extends, any_updates) = updates_extend host old _ earlier in
+    (extends then host.linking.growth.extends _ _ is_update,
+      then_update any_updates callee refl is_update)
+
+pub updates_transitive : {cache : Cache Tables} {by : Purpose → Bool} {a b c : Tables}
+    → Updates cache by a b
+    → Updates cache by b c
+    → Updates cache by a c
+updates_transitive first no_updates = first
+updates_transitive first (then_update earlier callee is_by is_update) =
+    then_update (updates_transitive first earlier) callee is_by is_update
+
+mod _ {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ}
+    {s : Core} where
+  pub along : {tree same : Computation} → tree ≡ same → At aim same h pc s → At aim tree h pc s
+  along equal rest = subst⁻¹ (λ t. At aim t h pc s) equal rest
+
+  pub at_address :
+      {tree : Computation} {other : ℕ} → other ≡ pc → At aim tree h other s → At aim tree h pc s
+  at_address same rest = record { from = same_address same rest.from }
+
+  pub at_core : {tree : Computation} {t : Core} → t ≡ s → At aim tree h pc t → At aim tree h pc s
+  at_core same rest = record { from = same_core same rest.from }
+
+  pub assuming : {tree : Computation}
+      → (IsWellFormed this.host.setting h.shared.memory s.bytes → AreWords s → At aim tree h pc s)
+      → At aim tree h pc s
+  assuming rest = record {
+    from = assume_valid λ valid. assume_words λ words. (rest valid.well_formed words).from;
+  }
+
+  -- MIR passes its reserves before any other move.
+  pub past_reserves : {tree : Computation} → At aim tree (passed h) pc s → At aim tree h pc s
+  past_reserves {tree} rest =
+      let w = world_at this aim.frames tree h in
+      let IsPast : Thread → Type 0 = λ thread. resumed tree this.site.callers ≡ thread in
+      record {
+        from =
+            pass_reserves aim.goal w pc s IsPast
+              (λ _ is_past.
+                subst (λ thread. From aim.goal (record w { thread = thread }) pc s) is_past
+                  rest.from)
+              (is_behind IsPast this.site.callers h.reserves tree refl);
+      }
+
+  pub at_fault : At aim (node fault) h pc s
+  at_fault = past_reserves (record {
+    from =
+        has_faulted (subst⁻¹ (λ n. HasFaulted (at_node n this.site.callers)) (root-node fault) tt);
+  })
+
+  -- Where the tree faults there is nothing to prove.
+  pub unless_fault : {A : Type 0} (option : Option A) {next : A → Computation}
+      → ((a : A) → option ≡ some a → At aim (next a) h pc s)
+      → At aim (or_fault option >>= next) h pc s
+  unless_fault none {next} rest = along (fault-bind next) at_fault
+  unless_fault (some a) {next} rest = along (pure-bind a next) (rest a refl)
+
+-- The code may abort here.
+pub record MayStop {linked : Linked} {this : Activation linked} (aim : Aim this)
+    (tree : Computation) (h : Heap) : Type 0 where
+  pub stops : (pc : ℕ) (s : Core)
+      → this.host.setting.image.entry Target.overflow ≡ some pc
+      → At aim tree h pc s
+
+pub frame_overflows :
+    {linked : Linked} {this : Activation linked} {aim : Aim this} {tree : Computation} {h : Heap}
+    → h.reserves.frame ≡ true
+    → MayStop aim tree h
+frame_overflows {this} {tree} {h} is_waiting =
+    let next = reserving h.reserves.table for_tables tree in
+    record {
+      stops = λ _ _ is_at. record {
+        from = has_aborted is_at (
+            inr (inl (
+              ap
+                (λ is_needed.
+                  runs_out (resumed (reserving is_needed for_frame next) this.site.callers))
+                is_waiting
+              ∙ ap (λ n. runs_out (at_node n this.site.callers))
+                  (root-node (op (inl (reserve for_frame)) λ _. next)))));
+      };
+    }
+
+abbrev HasBytes : Option Access → Type 0
+HasBytes none = Unit
+HasBytes (some access) = 0 < (range_of access).size
+
+pub byte_count-bounds : (w : Width) → (0 < byte_count w) × (byte_count w ≤ 8)
+byte_count-bounds Bits8 = omega
+byte_count-bounds _ = omega
+
+source_has_bytes : (source : Source) (s : Core) → HasBytes (source_access source s)
+source_has_bytes (Mem _) _ = omega
+source_has_bytes _ _ = tt
+
+access_has_bytes : (i : Instruction) (s : Core) → HasBytes (access_of i s)
+access_has_bytes (Mov _ source) s = source_has_bytes source s
+access_has_bytes (Alu _ _ source) s = source_has_bytes source s
+access_has_bytes (Imul _ source) s = source_has_bytes source s
+access_has_bytes (Load _ w _) _ = (byte_count-bounds w).0
+access_has_bytes (Store w _ _) _ = (byte_count-bounds w).0
+access_has_bytes (Locked _ w _ _) _ = (byte_count-bounds w).0
+access_has_bytes (LoadWide _) _ = omega
+access_has_bytes (StoreWide _) _ = omega
+access_has_bytes (EqualWide _) _ = omega
+access_has_bytes (Relative Call _) _ = (byte_count-bounds Bits64).0
+access_has_bytes (CallIndirect _) _ = (byte_count-bounds Bits64).0
+access_has_bytes Ret _ = (byte_count-bounds Bits64).0
+access_has_bytes _ _ = tt
+
+-- Whether an instruction may make its access.
+abbrev pub MayAccess : {linked : Linked} → Activation linked → Heap → Option Access → Type 0
+MayAccess _ _ none = Unit
+MayAccess this h (some (reads part)) = CanRead this h part.start part.size
+MayAccess this h (some (writes part)) = CanWrite this h part.start part.size
+MayAccess _ _ (some (updates _)) = ⊥
+
+mod _ {linked : Linked} (this : Activation linked) (h : Heap) {bytes : ℕ → ℕ}
+    (well_formed : IsWellFormed this.host.setting h.shared.memory bytes) where
+  pub can_read_of_write :
+      (address size : ℕ) → CanWrite this h address size → CanRead this h address size
+  can_read_of_write _ _ can_write a is_above is_below =
+      by_test
+        (any (λ (it : History.Access). it.writes && in_range it.location.addresses a) h.touched)
+        (λ is_written.
+          let (index, it, is_at, has_it) =
+            any_found (λ (it : History.Access). it.writes && in_range it.location.addresses a)
+              h.touched is_written in
+          grind_qf only (can_write a is_above is_below,
+            any_at (λ (other : History.Access). in_range other.location.addresses a) h.touched index
+              it is_at (both_true x86_64 it.writes (in_range it.location.addresses a) has_it).1))
+        λ is_not. grind_qf only (is_not, can_write a is_above is_below)
+
+  pub readable_is_low :
+      (address size : ℕ) → CanRead this h address size → 0 < size → IsUserAddress (address + size)
+  readable_is_low address size can_read is_some_byte =
+      let last = address + size - 1 in
+      omega only (is_some_byte,
+        well_formed.is_mapped last (
+          by_test (any (λ (it : Block). has_byte last it && not it.writable) h.shared.memory)
+            (λ is_constant.
+              let (id, it, is_at, has_it) = any_found _ h.shared.memory is_constant in
+              grind_qf only (
+                any_at (has_byte last) h.shared.memory id it is_at (both_true x86_64 _ _ has_it).0))
+            λ is_not.
+              grind_qf only
+                (is_not, can_read last (omega only is_some_byte) (omega only is_some_byte))))
+
+  allows_access : (access : Option Access)
+      → HasBytes access
+      → MayAccess this h access
+      → Allows (rights_of (world_at this [] (node fault) h)) access
+  allows_access none _ _ = tt
+  allows_access (some (reads part)) has_bytes can_read = record {
+    each = can_read;
+    is_low = readable_is_low part.start part.size can_read has_bytes;
+  }
+  allows_access (some (writes part)) has_bytes can_write = record {
+    each = can_write;
+    is_low =
+        readable_is_low part.start part.size (can_read_of_write part.start part.size can_write)
+          has_bytes;
+  }
+  allows_access (some (updates _)) _ never = absurd never
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} where
+  pub go_any : {i : Instruction}
+      → Is i at from to
+      → CanExecute i to s
+      → MayAccess this h (access_of i s)
+      → ((result : ℕ)
+          → MayGive i s result
+          → At aim tree h (destination i to s) (execute i to result s))
+      → At aim tree h from s
+  go_any {i} code can_execute may_access rest = assuming λ well_formed _. record {
+    from =
+        run_any code can_execute
+          (allows_access this h well_formed _ (access_has_bytes i s) may_access)
+          λ result may_give. (rest result may_give).from;
+  }
+
+  -- For an instruction that has only one result. The equation holds by `refl`.
+  pub go : {i : Instruction}
+      → Is i at from to
+      → CanExecute i to s
+      → MayAccess this h (access_of i s)
+      → ◌≡◌ {A = ℕ → Core} (λ result. execute i to result s) (λ _. execute i to 0 s)
+      → At aim tree h (destination i to s) (execute i to 0 s)
+      → At aim tree h from s
+  go {i} code can_execute may_access is_fixed rest = go_any code can_execute may_access λ result _.
+      subst⁻¹ (λ (f : ℕ → Core). At aim tree h (destination i to s) (f result)) is_fixed rest
+
+  pub go_call : {symbol : Symbol}
+      → RefersToSymbol Call symbol at from to
+      → 8 ≤ s.register Rsp
+      → CanWrite this h (s.register Rsp - 8) 8
+      → ((junk : ℕ) → At aim tree h (at.image.address symbol) (push to (set_register Rax junk s)))
+      → At aim tree h from s
+  go_call {symbol} code has_room can_write rest = assuming λ well_formed _. record {
+    from =
+        run_call code (symbol_is_low at.image symbol) has_room
+          (allows_access this h well_formed (some (writes (range (s.register Rsp - 8) 8)))
+            (byte_count-bounds Bits64).0 can_write)
+          λ junk. forget_instruction (rest junk).from;
+  }
+
+  pub go_jump : (label : Label)
+      → RefersToLabel Jump label at from to
+      → At aim tree h (label_address at label) s
+      → At aim tree h from s
+  go_jump label code rest = record {
+    from = run_jump code (label_is_low at label) (forget_instruction rest.from);
+  }
+
+  pub go_branch : (c : Condition) (label : Label)
+      → RefersToLabel (JumpIf c) label at from to
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → At aim tree h (label_address at label) s)
+      → (test c s.flags ≡ false → At aim tree h to s)
+      → At aim tree h from s
+  go_branch c label code known taken not_taken = record {
+    from =
+        run_branch code (label_is_low at label) known (λ holds. (taken holds).from)
+          λ fails. (not_taken fails).from;
+  }

@@ -1,0 +1,1 @@
+λ A. ⟨i⟩ V i A A record {0 = λ x. x; 1 = λ b. record {0 = record {0 = b; 1 = ⟨x⟩ b}; 1 = λ f. ⟨k⟩ record {0 = hcom 0 1 A [k = 0 ↦ m. hcom 1 0 A [m = 0 ↦ n. b | m = 1 ↦ n. f.1 @ n] b | k = 1 ↦ m. b] b; 1 = ⟨l⟩ hcom 0 1 A [k = 0 ↦ m. hcom 1 l A [m = 0 ↦ n. b | m = 1 ↦ n. f.1 @ n] b | k = 1 ↦ m. b | l = 1 ↦ m. b] b}}}

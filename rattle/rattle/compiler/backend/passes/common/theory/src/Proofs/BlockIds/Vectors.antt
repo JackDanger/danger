@@ -1,0 +1,347 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Vector operations don't look at ids.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Action, Context, as_number, concrete
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use on_memory
+from RattleDenotation.Sha256 use next, rounds, schedule
+from RattleDenotation.Vectors use
+    Plan, Vector, as_all_ones, as_index, as_vector, build, fold_from, for_lanes, in_lane, is_active,
+    just, just_words, lane_of, lane_pointer, loads, plan_for, read_lane, read_lane_as, read_numbers,
+    read_vector, read_words, shuffled, stores, top_bit
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Local, Mask, Operand, Rvalue, Ty, VectorOp, all_ones_if, each_lane,
+    first_lanes, fold, from_array, gather, get_lane, lane_indices, masked_load, masked_store,
+    reinterpret, scatter, select, set_bits, set_lane, sha256_rounds, sha256_schedule, shuffle,
+    shuffle_by, simd, swizzle, to_array, to_bitmask, to_bools, top_bits, true_lanes, u32,
+    works_on_lanes
+from RattleLanguage.Types use array_of, scalar, simd_of
+from RattleLanguage.Value use
+    BlockId, Value, aggregate, bool, from_values, int, next_value, to_values, unit
+from RattleMirOptimizer.BlockIds use KeepsApart, in_pointer, in_value, in_values
+from RattleMirOptimizer.Proofs.BlockIds.Expressions use
+    Acts, bool_stays, choice_moves, evaluate_moves, fields_move, for_layout, given, giving,
+    giving_in, if_typed, number_stays, performing, pointer_moves, reading, same_result, values_move
+from RattleMirOptimizer.Proofs.BlockIds.Operators use binary_moves
+from RattleMirOptimizer.Proofs.BlockIds.Options use
+    Alike, Becomes, Moved, as_is, both_none, both_some, by_alike, by_test, each_stays, either_way,
+    element_moves, equal, moves_to, same, together, unmoved, unmoved_path, via, ◌>>=◌
+from RattleTrees.Node use ret
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or-map, length, length-map, map-drop, map-take, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub data AllAct (f : BlockId → BlockId) : List (Option Action) → List (Option Action) → Type 0 where
+  no_actions : AllAct f [] []
+  next_action : {a b : Option Action} {rest others : List (Option Action)}
+      → Alike (Acts f) a b
+      → AllAct f rest others
+      → AllAct f (a ∷ rest) (b ∷ others)
+
+pub record Plans (f : BlockId → BlockId) (a b : Plan) : Type 0 where
+  pub lanes : AllAct f a.lanes b.lanes
+  pub result :
+      (values : List Value) → b.result (map (in_value f) values) ≡ in_value f (a.result values)
+
+mod _ (f : BlockId → BlockId) where
+  abbrev in_vector : Vector → Vector
+  in_vector it = record it { values = map (in_value f) it.values }
+
+  vector_moves : (v : Value) → Moved in_vector (as_vector v) (as_vector (in_value f v))
+  vector_moves (aggregate (simd_of (scalar _) _) _ values) = moves_to (rw (fields_move f values))
+  vector_moves _ = both_none
+
+  lane_moves : (count lane : ℕ) (v : Value)
+      → Moved (in_value f) (lane_of count lane v) (lane_of count lane (in_value f v))
+  lane_moves _ lane (aggregate (simd_of (scalar _) _) _ values) =
+      rw (fields_move f values, length-map)
+        (either_way _ (element_moves (in_value f) (from_values values) lane) both_none)
+  lane_moves _ _ _ = moves_to refl
+
+  index_stays : (v : Value) → Moved unmoved (as_index v) (as_index (in_value f v))
+  index_stays unit = same
+  index_stays _ = same
+
+  top_bit_stays : (v : Value) → Moved unmoved (top_bit v) (top_bit (in_value f v))
+  top_bit_stays unit = same
+  top_bit_stays _ = same
+
+  just_moves : {a b : Value} → b ≡ in_value f a → Alike (Plans f) (just a) (just b)
+  just_moves e = both_some (record { lanes = no_actions; result = λ _. e })
+
+  words_stay : (words : List ℕ) → Alike (Plans f) (just_words words) (just_words words)
+  words_stay words =
+      just_moves (ap (aggregate (simd_of (scalar (Ty.int u32)) (length words)) 0) (go words))
+    where
+      go : (words : List ℕ)
+          → let it = to_values (map (λ n. int u32 (pos n)) words) in it ≡ in_values f it
+      go [] = refl
+      go (n ∷ rest) = ap (next_value (int u32 (pos n))) (go rest)
+
+  in_all_lanes : (count : ℕ) {k l : ℕ → Option Action}
+      → ((lane : ℕ) → Alike (Acts f) (k lane) (l lane))
+      → AllAct f (for_lanes count k) (for_lanes count l)
+  in_all_lanes zero _ = no_actions
+  in_all_lanes (suc count) each = next_action (each 0) (in_all_lanes count λ lane. each (suc lane))
+
+  all_ones_moves :
+      (ty : Ty) (a b : Action) → Acts f a b → Alike (Acts f) (as_all_ones ty a) (as_all_ones ty b)
+  all_ones_moves (Ty.int ty) _ _ (same_result {a} e) = rw e (of_value a)
+    where
+      of_value : (v : Value)
+          → Alike
+              (Acts f)
+              (as_all_ones (Ty.int ty) (ret v))
+              (as_all_ones (Ty.int ty) (ret (in_value f v)))
+      of_value (bool _) = giving refl
+      of_value _ = both_none
+  all_ones_moves _ _ _ _ = both_none
+
+  fold_moves : (operator : BinaryOp) (start : Value) (values : List Value)
+      → Moved
+          (in_value f)
+          (fold_from operator start values)
+          (fold_from operator (in_value f start) (map (in_value f) values))
+  fold_moves _ _ [] = moves_to refl
+  fold_moves operator start (next ∷ rest) =
+      via (binary_moves f operator start next) >>= λ v. fold_moves operator v rest
+
+mod _ (f : BlockId → BlockId) (apart : KeepsApart f) (context : Context) (old new : Locals)
+    (each : (x : Local) → Moved (in_value f) (old x) (new x)) (destination : Ty) (nans : ℕ) where
+  -- One part of an operation, before and after renumbering.
+  abbrev Both : {A : Type 0} → (A → A → Type 0) → (Locals → Option A) → Type 0
+  Both R part = Alike R (part old) (part new)
+
+  operand_moves : (source : Operand) → Both (Becomes (in_value f)) λ it. read context it source
+  operand_moves = reading f apart context old new each
+
+  reading_vector : (source : Operand)
+      → Both (Becomes (in_vector f)) λ it. read_vector context it destination nans source
+  reading_vector source = via (operand_moves source) >>= vector_moves f
+
+  reading_lane : (source : Operand) (count lane : ℕ)
+      → Both (Becomes (in_value f)) λ it. read_lane context it destination nans source count lane
+  reading_lane source count lane = via (operand_moves source) >>= lane_moves f count lane
+
+  reading_lane_as : (ty : Ty) (source : Operand) (count lane : ℕ)
+      → Both
+          (Becomes (in_value f))
+          λ it. read_lane_as context it destination nans ty source count lane
+  reading_lane_as ty source count lane =
+      via (reading_lane source count lane) >>= λ v. if_typed f apart context v ty
+
+  activity_stays : (mask : Mask) (count lane : ℕ)
+      → Both (Becomes unmoved) λ it. is_active context it destination nans mask count lane
+  activity_stays (true_lanes source) count lane =
+      via (reading_lane source count lane) >>= bool_stays f
+  activity_stays (top_bits source) count lane =
+      via (reading_lane source count lane) >>= top_bit_stays f
+  activity_stays (set_bits source) _ _ =
+      via (operand_moves source) >>= elim [ int _ _ ↦ same | _ ↦ both_none ]
+  activity_stays (first_lanes source) _ _ =
+      via (via (operand_moves source) >>= index_stays f) >>= λ _. same
+
+  lane_pointer_moves : (is_scattered : Bool) (source : Operand) (count lane size : ℕ)
+      → Both
+          (Becomes (in_pointer f))
+          λ it. lane_pointer context it destination nans is_scattered source count lane size
+  lane_pointer_moves true source count lane _ =
+      via (reading_lane source count lane) >>= pointer_moves f
+  lane_pointer_moves false source _ _ _ =
+      via (via (operand_moves source) >>= pointer_moves f) >>= λ _. moves_to refl
+
+  building : {k l : Ty → ℕ → ℕ → Option Action}
+      → ((ty : Ty) (count lane : ℕ) → Alike (Acts f) (k ty count lane) (l ty count lane))
+      → Alike
+          (Plans f)
+          (build context old destination nans k)
+          (build context new destination nans l)
+  building lanes = as_is (concrete context destination) >>= elim [
+    | simd_of (scalar ty) count ↦ both_some (record {
+      lanes = in_all_lanes f count (lanes ty count);
+      result = λ values. ap (aggregate (simd_of (scalar ty) count) 0) (values_move f values);
+    })
+    | _ ↦ both_none
+  ]
+
+  shuffling : (first second : Operand) {k l : ℕ → ℕ → Option ℕ}
+      → ((count lane : ℕ) → Moved unmoved (k count lane) (l count lane))
+      → Alike
+          (Plans f)
+          (shuffled context old destination nans first second k)
+          (shuffled context new destination nans first second l)
+  shuffling first second indices = building λ _ count lane. do
+    a ← via (reading_vector first)
+    b ← via (reading_vector second)
+    index ← via (indices count lane)
+    either_way _ (given f (of_both a.values b.values index)) both_none
+    where
+      of_both : (a b : List Value) (i : ℕ)
+          → Moved
+              (in_value f)
+              (get_elem? (a ++ b) i)
+              (get_elem? (map (in_value f) a ++ map (in_value f) b) i)
+      of_both [] b i = element_moves (in_value f) b i
+      of_both (_ ∷ _) _ zero = moves_to refl
+      of_both (_ ∷ a) b (suc i) = of_both a b i
+
+  loading : (is_scattered : Bool) (mask : Mask) (source fallback : Operand)
+      → Both (Plans f) λ it. loads context it destination nans is_scattered mask source fallback
+  loading is_scattered mask source fallback = building λ ty count lane. do
+    active ← via (activity_stays mask count lane)
+    _ ← via (reading_lane_as ty fallback count lane)
+    for_layout f apart context ty λ layout blind. do
+      p ← via (lane_pointer_moves is_scattered source count lane layout.size)
+      either_way active
+          (performing f (on_memory (load p layout.size layout.align)) tt blind.decodes)
+          (giving refl)
+
+  storing : (is_scattered : Bool) (mask : Mask) (target source : Operand)
+      → Both (Plans f) λ it. stores context it destination nans is_scattered mask target source
+  storing is_scattered mask target source = do
+    it ← via (reading_vector source)
+    for_layout f apart context it.lane_type λ layout blind.
+        let count = length it.values in
+        rw (length-map it.values (in_value f)) (
+          of_count count λ lane. do
+            active ← via (activity_stays mask count lane)
+            p ← via (lane_pointer_moves is_scattered target count lane layout.size)
+            bytes ← via (
+                via (element_moves (in_value f) it.values lane)
+                >>= blind.encodes (nans / 256 ^ (lane * layout.size)))
+            either_way active
+                (performing f (on_memory (store p layout.size layout.align bytes)) tt
+                  λ _. moves_to {a = unit} refl)
+                (giving {a = unit} refl))
+    where
+      of_count : (n : ℕ) {k l : ℕ → Option Action}
+          → ((lane : ℕ) → Alike (Acts f) (k lane) (l lane))
+          → Alike
+              (Plans f)
+              (some (record { lanes = for_lanes n k; result = λ _. unit }))
+              (some (record { lanes = for_lanes n l; result = λ _. unit }))
+      of_count n lanes = both_some (record { lanes = in_all_lanes f n lanes; result = λ _. refl })
+
+  numbers_stay : (ty : IntTy) (source : Operand)
+      → Both (Becomes unmoved) λ it. read_numbers context it destination nans ty source
+  numbers_stay ty source = do
+    it ← via (reading_vector source)
+    equal (
+        each_stays (in_value f) {k = as_number ty} (λ v. unmoved_path (number_stays f ty v))
+          it.values)
+
+  reading_words : (count : ℕ) (source : Operand)
+      → Both (Becomes unmoved) λ it. read_words context it destination nans count source
+  reading_words _ source = via (numbers_stay u32 source) >>= λ _. same
+
+  in_one_lane : (rvalue : Rvalue) (count lane : ℕ)
+      → Both (Acts f) λ it. in_lane context it destination nans rvalue count lane
+  in_one_lane rvalue count lane =
+      either_way (works_on_lanes rvalue)
+        (evaluate_moves f apart context (λ x. bind (old x) (lane_of count lane))
+          (λ x. bind (new x) (lane_of count lane)) (λ x. via (each x) >>= lane_moves f count lane)
+          rvalue)
+        both_none
+
+  pub plan_moves : (operation : VectorOp)
+      → Alike
+          (Plans f)
+          (plan_for context old destination nans operation)
+          (plan_for context new destination nans operation)
+  plan_moves (each_lane rvalue) = building λ _. in_one_lane rvalue
+  plan_moves (all_ones_if test) =
+      building λ ty count lane. by_alike (in_one_lane test count lane) (all_ones_moves f ty)
+  plan_moves lane_indices = building (elim [ Ty.int _ ↦ λ _ _. giving refl | _ ↦ λ _ _. both_none ])
+  plan_moves (select mask on_true on_false) = building λ ty count lane. do
+    active ← via (activity_stays mask count lane)
+    a ← via (reading_lane_as ty on_true count lane)
+    b ← via (reading_lane_as ty on_false count lane)
+    giving (choice_moves f active a b)
+  plan_moves (fold operator start source) = do
+    it ← via (reading_vector source)
+    first ← via (operand_moves start)
+    total ← via (fold_moves f operator first it.values)
+    both_some (record {
+      lanes = next_action (giving_in f (binary_mode operator) total) no_actions;
+      result = λ values. get_or-map values unit 0 (in_value f);
+    })
+  plan_moves (get_lane source position) = do
+    it ← via (reading_vector source)
+    index ← via (via (operand_moves position) >>= index_stays f)
+    via (element_moves (in_value f) it.values index) >>= λ _. just_moves f refl
+  plan_moves (set_lane source position replacement) = building λ ty count lane. do
+    index ← via (via (operand_moves position) >>= index_stays f)
+    kept ← via (reading_lane_as ty source count lane)
+    v ← via (operand_moves replacement)
+    either_way (ltb index count) (giving (choice_moves f (eqb lane index) v kept)) both_none
+  plan_moves (shuffle first second _) = shuffling first second λ _ _. same
+  plan_moves (shuffle_by first second indices) =
+      shuffling first second λ count lane. via (reading_lane indices count lane) >>= index_stays f
+  plan_moves (swizzle size table indices) = building λ _ count lane. do
+    it ← via (reading_vector table)
+    index ← via (via (reading_lane indices count lane) >>= index_stays f)
+    nothing ← via (zero_stays it.lane_type)
+    entries ← via (entries_move it.values count lane size)
+    giving (get_or-map entries nothing index (in_value f))
+    where
+      zero_stays : (ty : Ty)
+          → let it : Option Value = elim ty [ Ty.int own ↦ some (int own (pos 0)) | _ ↦ none ] in
+            Moved (in_value f) it it
+      zero_stays (Ty.int _) = moves_to refl
+      zero_stays _ = both_none
+
+      entries_move : (values : List Value) (count lane : ℕ) (size : Option ℕ)
+          → let entries : List Value → Option (List Value) = λ values. elim size [
+            | some size ↦
+                only_if
+                  (eqb (length values) count && eqb (count % size) 0)
+                  (take size (drop (lane / size * size) values))
+            | none ↦ some values
+          ] in
+            Moved (map (in_value f)) (entries values) (entries (map (in_value f) values))
+      entries_move _ _ _ none = moves_to refl
+      entries_move _ _ _ (some _) =
+          rw (length-map, ← map-drop, ← map-take) (either_way _ (moves_to refl) both_none)
+  plan_moves (to_bitmask mask) = do
+    _ ← via (
+        via (reading_vector mask) >>= λ it. equal (
+          each_stays (in_value f) {B = Bool}
+            {k = elim [ bool holds ↦ some holds | other ↦ top_bit other ]}
+            (elim [ unit ↦ refl | _ ↦ refl ]) it.values))
+    either_way _ (just_moves f refl) both_none
+  plan_moves (to_bools mask) =
+      building λ _ count lane. via (activity_stays mask count lane) >>= λ _. giving refl
+  plan_moves (from_array source) =
+      via (operand_moves source)
+      >>= elim [ aggregate (array_of _ _) _ _ ↦ just_moves f refl | _ ↦ both_none ]
+  plan_moves (to_array source) =
+      via (operand_moves source)
+      >>= elim [ aggregate (simd_of _ _) _ _ ↦ just_moves f refl | _ ↦ both_none ]
+  plan_moves (reinterpret source) = do
+    it ← via (reading_vector source)
+    rw (length-map it.values (in_value f)) (
+        for_layout f apart context (simd it.lane_type (length it.values)) λ from first.
+          for_layout f apart context destination λ to second. do
+            v ← via (via (via (operand_moves source) >>= first.encodes nans) >>= second.decodes)
+            by_test (ap (λ b. eqb from.size to.size && b) (together (vector_moves f v)))
+                (just_moves f refl))
+  plan_moves (masked_load mask source fallback) = loading false mask source fallback
+  plan_moves (gather mask source fallback) = loading true mask source fallback
+  plan_moves (masked_store mask target source) = storing false mask target source
+  plan_moves (scatter mask target source) = storing true mask target source
+  plan_moves (sha256_rounds state words) = do
+    variables ← via (reading_words 8 state)
+    sums ← via (reading_words 4 words)
+    words_stay f (rounds variables sums)
+  plan_moves (sha256_schedule words) =
+      via (reading_words 16 words) >>= λ earlier. words_stay f (schedule earlier)

@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk knows of an operation on `f32` that it writes as a line on lanes, and back.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.lanes_theory.specs.Lane use ZeroKept, lane, result
+from Rattle.machine.types use Float, Width
+from Rattle.mid.specs.Floats use arith as floating
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, LaneOp, Operand, Reg-Type as Reg, VectorOp
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Told.Steps use Holding, Word
+from Rattle.simplify.specs.Walk.Told.Tables use Has, Live, ToldAt, out_of, values_of
+from Rattle.simplify.specs.Walk.Told.Units use Anywhere, Defined, IsWord, Under_scope
+from Rattle.simplify.specs.Walk.Values use KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-lanes-Line as Line, walk-state-Walk as Walk,
+    walk-tables-value_table-OnFloats as OnFloats, walk-tables-values-Values as Values
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Fits
+from Rattle.walk_theory.specs.Facts use Fact, Names, current
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.wide_run.specs.Run use Floats, Mem
+from RattleIeee.Float use binary32
+from RattleLemmas.Widths use w32
+from RattleLemmas.Words use truncate
+from std.Bool use Bool
+from std.List use List, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- what is known of the operand says that it fits 32 bits
+abbrev pub Low : Values → Operand → Type 0
+Low v o = (k : Known) × KnownIs k v o × Fits w32 (k_of k)
+
+-- the operation leaves 0 in a high lane of two zeros
+pub data OneLane : LaneOp → Type 0 where
+  kept : {op : LaneOp} → ZeroKept op → OneLane op
+  turned : OneLane (LaneOp.Each BinOp.Xor)
+
+-- the line takes its two low lanes, and the high lanes of its operands are 0
+abbrev pub Single : Values → Line → Type 0
+Single v l = OneLane l.op × (l.w ≡ Width.W32) × Low v l.lhs × Low v l.rhs
+
+-- the line that stands for an operation on `f32`
+abbrev pub float_line : OnFloats → Line
+float_line x = record {
+  op = LaneOp.Float x.op;
+  w = Width.W32;
+  lhs = Operand.Reg x.lhs;
+  rhs = Operand.Reg x.rhs;
+}
+
+-- what as_line says
+abbrev pub Raised : Walk → OnFloats → Option Line → Type 0
+Raised w x Option.none = Unit {0}
+Raised w x (Option.some l) = (x.f ≡ Float.F32) × (l ≡ float_line x) × Single (values_of w) l
+
+-- what as_float says
+abbrev pub Restored : Walk → Line → Option OnFloats → Type 0
+Restored w l Option.none = Unit {0}
+Restored w l (Option.some x) =
+    (x.f ≡ Float.F32)
+    × (l.op ≡ LaneOp.Float x.op)
+    × (l.lhs ≡ Operand.Reg x.lhs)
+    × (l.rhs ≡ Operand.Reg x.rhs)
+    × Single (values_of w) l
+
+-- the low lane of the line of an operation on `f32`, whatever the operation left in the other
+abbrev pub masked_word : OnFloats → Word
+masked_word x area ρ m =
+    some
+      (truncate w32 (result m.space.floats (LaneOp.Float x.op) Width.W32 (ρ x.lhs.id) (ρ x.rhs.id)))
+
+abbrev pub low_line : Operand → Operand → Line
+low_line a o = record { op = LaneOp.Each BinOp.And; w = Width.W32; lhs = a; rhs = o }
+
+abbrev pub and_word : Operand → Word
+and_word a area ρ m =
+    some (result m.space.floats (LaneOp.Each BinOp.And) Width.W32 (operand ρ a) 0xffffffff)
+
+-- what unmasked says: the line keeps the low lane of the line of x
+abbrev pub Unmasked : Walk → Line → Option OnFloats → Type 0
+Unmasked w l Option.none = Unit {0}
+Unmasked w l (Option.some x) =
+    (x.f ≡ Float.F32)
+    × (l.op ≡ LaneOp.Each BinOp.And)
+    × IsWord w l.rhs 0xffffffff
+    × Defined w l.lhs (Option.some (float_line x))
+    × Low (values_of w) (Operand.Reg x.lhs)
+
+-- what as_float says
+abbrev pub Restoring : Walk → Line → Option OnFloats → Type 0
+Restoring w l Option.none = Unit {0}
+Restoring w l (Option.some x) = Restored w l (Option.some x) ⊎ Unmasked w l (Option.some x)
+
+-- the line that turns the sign of a float of 32 bits, and the word that it gives
+abbrev pub sign_line : Reg → Operand → Line
+sign_line a o = record { op = LaneOp.Each BinOp.Xor; w = Width.W32; lhs = Operand.Reg a; rhs = o }
+
+abbrev pub sign_of : Float → ℕ
+sign_of Float.F32 = 0x80000000
+sign_of Float.F64 = 0x8000000000000000
+
+abbrev pub sign_word : Float → Reg → Word
+sign_word f a area ρ m =
+    some (result m.space.floats (LaneOp.Each BinOp.Xor) Width.W32 (ρ a.id) (sign_of f))
+
+-- lane k of r is the low lane of x
+abbrev pub LaneIn : Walk → Reg → ℕ → Option Operand → Type 0
+LaneIn w x k Option.none = Unit {0}
+LaneIn w x k (Option.some r) =
+    Live (out_of w) r
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc (Operand.Reg x)
+        → Has sc r
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+              → lane Width.W32 (ρ' x.id) 0 ≡ lane Width.W32 (operand ρ' r) k))
+
+-- the low lane of the line's word is lane k of its first operand
+abbrev pub TakesLane : Line → ℕ → Type 0
+TakesLane l k =
+    (φ : Floats) (ρ : Regs) (x : ℕ)
+    → lane Width.W32 (result φ l.op l.w x (operand ρ l.rhs)) 0 ≡ lane Width.W32 x k
+
+-- r has the high lane of a
+abbrev pub HighIn : Walk → Operand → Operand → Type 0
+HighIn w a r =
+    Live (out_of w) r
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc a
+        → Has sc r
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under fs area ρ ρ' ε m
+              → lane Width.W32 (operand ρ' a) 1 ≡ lane Width.W32 (operand ρ' r) 1))
+
+-- the operation on `f32` wrote a, and its first operand fit 32 bits
+abbrev pub FloatIs : Walk → Operand → Option OnFloats → Type 0
+FloatIs w a Option.none = Unit {0}
+FloatIs w a (Option.some x) =
+    Live (out_of w) (Operand.Reg x.lhs)
+    × Live (out_of w) (Operand.Reg x.rhs)
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc a
+        → Has sc (Operand.Reg x.lhs)
+          × Has sc (Operand.Reg x.rhs)
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under fs area ρ ρ' ε m
+              → (ρ' x.lhs.id < 2 ^ 32)
+                × (operand ρ' a
+                    ≡ floating m.space.floats x.op binary32 (ρ' x.lhs.id)
+                        (truncate w32 (ρ' x.rhs.id)))))
+
+-- the zip with 0 that keeps the low lane of r
+abbrev pub cleared_line : Operand → Line
+cleared_line r = record {
+  op = LaneOp.Vector VectorOp.ZipLow;
+  w = Width.W32;
+  lhs = r;
+  rhs = Operand.Imm 0;
+}
+
+-- a zip with 0 of r wrote a
+abbrev pub Cleared : Walk → Operand → Option Operand → Type 0
+Cleared w a Option.none = Unit {0}
+Cleared w a (Option.some r) = Defined w a (Option.some (cleared_line r))
+
+-- r has the low lane of a, and is in scope where a is
+abbrev pub SameLow : Walk → Operand → Operand → Type 0
+SameLow w a r =
+    Under_scope w a r
+    × Anywhere w (Holding a) λ area ρ m. truncate w32 (operand ρ r) ≡ truncate w32 (operand ρ a)
+
+-- the line of the operation of x on two words
+abbrev pub words_line : OnFloats → Operand → Operand → Line
+words_line x a b = record { op = LaneOp.Float x.op; w = Width.W32; lhs = a; rhs = b }
+
+-- the low lane of the line, with 0 above it
+abbrev pub cleared_word : Line → Word
+cleared_word l area ρ m =
+    some (truncate w32 (result m.space.floats l.op l.w (operand ρ l.lhs) (operand ρ l.rhs)))
+
+-- x with another second operand
+abbrev pub with_rhs : OnFloats → Reg → OnFloats
+with_rhs x b = record { op = x.op; f = x.f; lhs = x.lhs; rhs = b }
+
+-- y is x, or x on a float of 32 bits with a second operand that has the same low lane
+abbrev pub PastZip : Walk → OnFloats → OnFloats → Type 0
+PastZip w x y =
+    Live (out_of w) (Operand.Reg y.lhs)
+    × Live (out_of w) (Operand.Reg y.rhs)
+    × ((y ≡ x)
+        ⊎ ((b : Reg) × (y ≡ with_rhs x b)
+            × (x.f ≡ Float.F32)
+            × SameLow w (Operand.Reg x.rhs) (Operand.Reg b)))

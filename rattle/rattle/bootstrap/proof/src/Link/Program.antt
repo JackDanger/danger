@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The items link, and Linux loads them where the hints say.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Elf use MapsBody, Sections, bounds_of, headers_with
+use Rattle.link.specs.Internal.Sections as Spec
+from Rattle.link.specs.Lemmas.Alignment use aligned_for_less, divides_more
+from Rattle.link.specs.Lemmas.Bytes use HasAt-left, HasAt-move, HasAt-right, HasAt-self
+from Rattle.link.specs.Lemmas.Lists use All-map_iff, flat_map-map, zeros-index
+from Rattle.link.specs.Lemmas.Mapping use headers_are_static_pie, headers_map_body
+from Rattle.link.specs.Lemmas.Sections use
+    inside_or_apart, is_cache-section, is_code-section, rights_in-own
+from Rattle.link.specs.Link use definitions_of, is_cache, is_code
+from Rattle.link.specs.Loading use IsStaticPie, WhenLoaded
+from Rattle.link.specs.Memory use HasItem, HasProgram, bytes_at, pointer_entries
+from Rattle.link.specs.Placement use
+    AreTogether, FitsEachCopy, IsInRange, end_of_item, start_of_item
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.link.specs.Types.SectionWidest use fallback
+from Rattle.link.types use
+    Bss, Data, Pointers, Tables, Text, ThreadLocals, section-Section as Section
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Cache, Code, Constant, FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart,
+    PointersEnd, PointersStart, Start, ThreadLocal, Variable, symbol-Marker as Marker,
+    symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets
+from RattleLemmas.Lists use flat_map, get_or_zero
+from RattleLemmas.Proofs.Quantifiers use All_split
+from RattleLemmas.Quantifiers use All, AllPairs
+from RattleLemmas.Tests use MatchBool
+from RattleMini.Item use Item
+from RattleMini.Linker.Directory use Entry, Hints, end_of_image, marker_offset, offset_of, start_of
+from RattleMini.Linker.Header use after_headers, header_page
+from RattleMini.Linker.Slots use file_bytes, is_in_file, suits_section
+from RattleMiniProof.Link.Claim use definition_for, whole
+from RattleMiniProof.Link.Entries use all_entries, entries_in
+from RattleMiniProof.Link.Items use
+    HasItems, IsLaid, are_laid, ascend, definitions, locals_are_counted, pointers_are_in_data,
+    size_in
+from RattleMiniProof.Link.Pieces use pointers_at
+from RattleMiniProof.Link.Sections use HasSections
+from RattleMiniProof.Link.Slots use contents_at
+from X86User.Linux.Execve.Loaded use ProcessImage
+from native.List use
+    get_or-eq_default, get_or-map_of_lt, length, length-map, length-replicate, replicate
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub AllPairs-map : {A B : Type 0} (R : B → B → Type 0) (f : A → B) (xs : List A)
+    → AllPairs (λ a b. R (f a) (f b)) xs
+    → AllPairs R (map f xs)
+AllPairs-map _ _ [] _ = λ _ _ _ _ never. absurd (omega only never)
+AllPairs-map R f (x ∷ xs) each = λ i j d before inside.
+    let within : j < length (x ∷ xs) = omega only (inside, length-map (x ∷ xs) f) in
+    rw (get_or-map_of_lt (x ∷ xs) x d i f (omega only (before, within)),
+        get_or-map_of_lt (x ∷ xs) x d j f within)
+      (each i j x before within)
+
+mod _ (hints : Hints) where
+  -- An item that isn't in the file is zeros.
+  in_file_or_zeros : (start : ℕ) (contents : Contents)
+      → ((is_in_file (Spec.section_of contents) ≡ true)
+          × (bytes_at (offset_of hints) start contents ≡ file_bytes hints start contents))
+        ⊎ ((is_in_file (Spec.section_of contents) ≡ false)
+            × (bytes_at (offset_of hints) start contents ≡ replicate (size_of contents) 0))
+  in_file_or_zeros _ (Code _) = inl (refl, refl)
+  in_file_or_zeros _ (Constant _) = inl (grind_qf, refl)
+  in_file_or_zeros _ (Variable _) = inl (refl, refl)
+  in_file_or_zeros _ _ = inr (refl, refl)
+
+  is_past_file : (section : Section)
+      → HasItems section
+      → is_in_file section ≡ false
+      → start_of hints.sizes Bss ≤ start_of hints.sizes section
+  is_past_file Bss _ _ = omega
+  is_past_file ThreadLocals _ _ = omega
+  is_past_file Pointers never _ = absurd never
+  is_past_file Tables never _ = absurd never
+  is_past_file _ _ never = absurd (cc only never)
+
+  mod _ (is_small : end_of_image hints.sizes + 8 * 4096 < 2 ^ 31) where
+    abbrev pub sizes : Sizes
+    sizes = record {
+      pointers = hints.sizes.pointers;
+      rodata = hints.sizes.rodata;
+      text = hints.sizes.text;
+      variables = hints.sizes.variables;
+      bss = hints.sizes.bss;
+      tables = 0;
+      thread_locals = hints.sizes.locals;
+      align = 4096;
+      widest = fallback;
+      aligns = ((omega, refl), omega, omega);
+      fits = omega only is_small;
+    }
+
+    same_section : (section : Section)
+        → HasItems section
+        → (start_of hints.sizes section ≡ Spec.start_of sizes section)
+          × (size_in hints section ≡ Spec.size_in sizes section)
+    same_section Pointers never = absurd never
+    same_section _ _ = (refl, refl)
+
+  pub at_marker : (it : Marker) → offset_of hints (Symbol.Marker it) ≡ marker_offset hints.sizes it
+  unfolding offset_of
+  at_marker LoadAddress = omega
+  at_marker PointersStart = omega
+  at_marker PointersEnd = omega
+  at_marker LocalsStart = omega
+  at_marker FirstLocal = omega
+  at_marker LocalsEnd = omega
+  at_marker LocalsAlign = omega
+
+  pub is_inside : (symbol : Symbol) → offset_of hints symbol ≤ end_of_image hints.sizes
+  unfolding offset_of
+  is_inside _ = omega
+
+  abbrev IsInSection : Section → (start end : ℕ) → Type 0
+  IsInSection section start end =
+      (start_of hints.sizes section ≤ start)
+      × (end ≤ start_of hints.sizes section + size_in hints section)
+
+  between_markers : (section : Section) (start end : ℕ)
+      → HasItems section
+      → IsInSection section start end
+      → (section ≡ ThreadLocals)
+        ⊎ ((4096 + hints.sizes.pointers ≤ start) × (end ≤ start_of hints.sizes ThreadLocals))
+  between_markers ThreadLocals _ _ _ _ = inl refl
+  between_markers Pointers _ _ never _ = absurd never
+  between_markers Tables _ _ never _ = absurd never
+  between_markers _ _ _ _ inside = inr (omega only inside)
+
+  is_in_range : (start end : ℕ) (contents : Contents)
+      → HasItems (Spec.section_of contents)
+      → IsInSection (Spec.section_of contents) start end
+      → IsInRange (offset_of hints) start end contents
+  is_in_range _ _ (ThreadLocal _ _) _ inside =
+      omega only (inside, at_marker LocalsStart, at_marker LocalsEnd)
+  is_in_range start end (Constant value) has inside =
+      elim (between_markers _ start end has inside) [
+        | inl never ↦ absurd (grind_qf only never)
+        | inr it ↦ omega only (it, at_marker PointersEnd, at_marker LocalsStart)
+      ]
+  is_in_range _ _ (Cache _ _) never _ = absurd never
+  is_in_range _ _ _ _ inside = omega only (inside, at_marker PointersEnd, at_marker LocalsStart)
+
+  fits_each_copy : (start : ℕ) (contents : Contents)
+      → IsInSection (Spec.section_of contents) start (start + size_of contents)
+      → 4096 % align_of contents ≡ 0
+      → suits_section hints (Spec.section_of contents) start (size_of contents) (align_of contents)
+        ≡ true
+      → FitsEachCopy (offset_of hints) start contents
+  fits_each_copy start (ThreadLocal _ align) inside divides suits =
+      rw (at_marker FirstLocal, at_marker LocalsAlign, at_marker LocalsStart, at_marker LocalsEnd)
+        (inside.0, divides, grind_qf only suits, omega only inside)
+  fits_each_copy _ _ _ _ _ = tt
+
+mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
+    (define : Item → (offset : ℕ) → Option Contents) {bytes : List ℕ}
+    (it : HasSections hints runtime define bytes) where
+  abbrev the_sizes : Sizes
+  the_sizes = sizes hints it.is_small
+
+  abbrev entry : ℕ
+  entry = offset_of hints (Symbol.Runtime Start)
+
+  abbrev the_definitions : List Definition
+  the_definitions = definitions hints runtime define
+
+  abbrev items : List Definition
+  items = definitions_of [ whole hints runtime define ]
+
+  pub one_object : items ≡ the_definitions
+  one_object = append-nil the_definitions
+
+  pub each : (P : Definition → Type 0)
+      → ((at : Entry)
+          → IsLaid hints runtime define it.body at
+          → P (definition_for hints runtime define at))
+      → All P items
+  each P holds = subst⁻¹ (All P) one_object (
+      (All-map_iff P (definition_for hints runtime define) (all_entries hints)).1
+        λ k d inside. holds _ (are_laid hints runtime define it k d inside))
+
+  pub are_in_order :
+      AllPairs
+        (λ a b.
+          (end_of_item (offset_of hints) a ≤ start_of_item (offset_of hints) b)
+          × (start_of_item (offset_of hints) a < start_of_item (offset_of hints) b))
+        items
+  are_in_order = rw one_object (
+      AllPairs-map
+        (λ a b.
+          (end_of_item (offset_of hints) a ≤ start_of_item (offset_of hints) b)
+          × (start_of_item (offset_of hints) a < start_of_item (offset_of hints) b))
+        (definition_for hints runtime define) (all_entries hints)
+        λ i j d before inside. omega only (ascend hints runtime define it i j d before inside,
+          (are_laid hints runtime define it i d (omega only (before, inside))).is_fine.starts,
+          (are_laid hints runtime define it j d inside).is_fine.starts))
+
+  abbrev sections : Sections
+  sections = record { table = 1024; count = 4; names = 3 }
+
+  has_parts :
+      HasAt bytes 0 (headers_with (bounds_of the_sizes) entry sections)
+      × HasAt bytes 4096 it.body
+  unfolding header_page replicate
+  has_parts =
+      let page = header_page hints.sizes entry in
+      let all = subst⁻¹ (λ file. HasAt file 0 (page ++ it.body)) it.is_file (HasAt-self _) in
+      let long : 0 + length page ≡ 4096 = refl in
+      (HasAt-left (headers_with (bounds_of the_sizes) entry sections)
+          (after_headers (start_of hints.sizes Text) (start_of hints.sizes Data))
+          (HasAt-left page it.body all),
+        HasAt-move (HasAt-right page it.body all) long)
+
+  mod _ (has_entry : entry < end_of_image hints.sizes) where
+    pub is_static_pie : IsStaticPie bytes
+    is_static_pie =
+        headers_are_static_pie {sizes = the_sizes} sections
+          (record { size = it.has_length; has_entry = has_entry }) has_parts.0 has_parts.1
+
+    maps_body : All (λ n. n < 256) bytes → WhenLoaded bytes (MapsBody the_sizes entry it.body)
+    maps_body are_bytes =
+        headers_map_body {sizes = the_sizes} sections
+          (record { size = it.has_length; has_entry = has_entry }) has_parts.0 has_parts.1
+          (All_split (λ n. n < 256) _ it.body (subst (All λ n. n < 256) it.is_file are_bytes)).1
+
+  mod _ {process : ProcessImage} (maps : MapsBody the_sizes entry it.body process) where
+    zeros_past_body : (start size : ℕ)
+        → start_of hints.sizes Bss ≤ start
+        → (i : ℕ) → get_or_zero it.body (start - 4096 + i) ≡ get_or_zero (replicate size 0) i
+    zeros_past_body start size past i =
+        get_or-eq_default it.body 0 {n = start - 4096 + i} (omega only (past, it.has_length))
+        ∙ sym (zeros-index size i)
+
+    has_own_bytes : (at : Entry)
+        → IsLaid hints runtime define it.body at
+        → let own = bytes_at (offset_of hints) at.offset (contents_at hints runtime define at) in
+          (length own ≡ size_of (contents_at hints runtime define at))
+          × ((i : ℕ)
+              → i < length own
+              → get_or_zero it.body (at.offset - 4096 + i) ≡ get_or_zero own i)
+    has_own_bytes at laid =
+        let contents = contents_at hints runtime define at in
+        let in_section = ap is_in_file laid.is_fine.in_section in
+        elim (in_file_or_zeros hints at.offset contents) [
+          | inl (is_in, same) ↦
+              let (has, long) = laid.is_written (in_section ∙ is_in) in rw same (long, has.byte)
+          | inr (is_out, same) ↦ rw same (length-replicate _ _,
+              λ i _.
+                zeros_past_body at.offset (size_of contents)
+                  (omega only (laid.is_within,
+                    is_past_file hints laid.section laid.has_items (in_section ∙ is_out)))
+                  i)
+        ]
+
+    has_item : (at : Entry)
+        → IsLaid hints runtime define it.body at
+        → HasItem (offset_of hints) process maps.base (definition_for hints runtime define at)
+    has_item at laid =
+        let contents = contents_at hints runtime define at in
+        let fine = laid.is_fine in
+        let (long, same) = has_own_bytes at laid in
+        let (positive, divides, small, aligned, sixteen) = fine.is_aligned in
+        let (starts, sized) = same_section hints it.is_small laid.section laid.has_items in
+        let inside : IsInSection hints laid.section at.offset (at.offset + size_of contents) =
+          omega only laid.is_within in
+        record {
+          has_bytes =
+              rw (fine.starts, ← rights_in-own contents, ← fine.in_section)
+                (maps.has_part laid.section at.offset _ (omega only (starts, inside))
+                  (omega only (starts, sized, inside, long)) same);
+          has_size = rw fine.starts long;
+          is_aligned = rw fine.starts aligned;
+          starts_a_slot = inr (rw fine.starts sixteen);
+          base_is_aligned =
+              aligned_for_less maps.base (align_of contents) 4096 (positive, divides) (omega, refl)
+                small maps.is_aligned.0;
+          fits_each_copy = rw fine.starts (
+              fits_each_copy hints at.offset contents (rw (← fine.in_section) inside)
+                (divides_more (align_of contents) 4096 (positive, divides) (omega, refl) small)
+                (rw (← fine.in_section) fine.suits_it));
+          is_in_range = rw fine.starts (
+              is_in_range hints at.offset _ contents (rw (← fine.in_section) laid.has_items)
+                (rw (← fine.in_section) inside));
+          reaches = λ _. omega only (it.is_small, at_marker hints LocalsEnd);
+        }
+
+    abbrev IsSeparate : (test : Contents → Bool) → Section → Definition → Type 0
+    IsSeparate test section own =
+        let start = Spec.start_of the_sizes section in
+        let end = Spec.end_of the_sizes section in
+        MatchBool (test own.contents)
+          ((start ≤ start_of_item (offset_of hints) own)
+            × (end_of_item (offset_of hints) own ≤ end))
+          ((end_of_item (offset_of hints) own ≤ start)
+            ⊎ (end ≤ start_of_item (offset_of hints) own))
+
+    abbrev are_together : (test : Contents → Bool) (section : Section)
+        → ((own : Contents) → test own ≡ Spec.same_section section (Spec.section_of own))
+        → (4096 + hints.sizes.pointers ≤ Spec.start_of the_sizes section)
+          × (Spec.end_of the_sizes section ≤ start_of hints.sizes ThreadLocals)
+        → AreTogether test (offset_of hints) items
+    are_together test section is_test in_range = record {
+      start = Spec.start_of the_sizes section;
+      end = Spec.end_of the_sizes section;
+      is_in_range = omega only (in_range, at_marker hints PointersEnd, at_marker hints LocalsStart);
+      separates = each (IsSeparate test section) λ at laid.
+          let (starts, sized) = same_section hints it.is_small laid.section laid.has_items in
+          rw (is_test (contents_at hints runtime define at), laid.is_fine.starts,
+              ← laid.is_fine.in_section)
+            (inside_or_apart the_sizes section laid.section _ _
+              (omega only (starts, sized, laid.is_within)));
+    }
+
+    lists_pointers :
+        flat_map (pointer_entries (offset_of hints)) items
+        ≡ flat_map (pointers_at hints runtime define) (entries_in hints Data)
+    lists_pointers =
+        ap (flat_map (pointer_entries (offset_of hints))) one_object
+        ∙ flat_map-map (pointer_entries (offset_of hints)) (definition_for hints runtime define)
+            (all_entries hints)
+        ∙ pointers_are_in_data hints runtime define it
+
+    abbrev has_program : HasProgram [ whole hints runtime define ] process
+    has_program = record {
+      base = maps.base;
+      offset = offset_of hints;
+      has_bounds = record {
+        is_aligned =
+            rw (at_marker hints LocalsStart, at_marker hints LocalsEnd)
+              (maps.is_aligned.0, omega, omega);
+        has_locals = omega only (at_marker hints LocalsStart, at_marker hints LocalsEnd);
+        has_first_local =
+            rw
+              (at_marker hints LocalsAlign, at_marker hints FirstLocal, at_marker hints LocalsStart)
+              (omega only maps.is_aligned.0);
+        first = omega only (at_marker hints LoadAddress, at_marker hints PointersStart);
+        last = λ symbol _. omega only (is_inside hints symbol, at_marker hints LocalsEnd);
+        is_above_null = maps.is_above_null;
+        in_user_space = omega only (maps.in_user_space, at_marker hints LocalsEnd);
+      };
+      has_items = each (HasItem (offset_of hints) process maps.base) has_item;
+      are_disjoint = λ i j d before inside. inl (are_in_order i j d before inside).0;
+      has_labels = λ k d inside is_label is_empty _. absurd (
+          omega only (is_empty,
+            each (λ own. is_code own.contents ≡ true → 0 < size_of own.contents)
+              (λ _ laid. laid.is_fine.has_code) k d (omega only inside) is_label));
+      has_text = are_together is_code Text is_code-section omega;
+      has_cache = are_together is_cache Tables is_cache-section omega;
+      cache_is_zeros =
+          let start = Spec.start_of the_sizes Tables in
+          let size = Spec.end_of the_sizes Tables - start in
+          maps.has_part Tables start (replicate size 0) omega (rw length-replicate omega)
+            λ i _. zeros_past_body start size omega i;
+      locals_are_zeros =
+          let start = Spec.start_of the_sizes ThreadLocals in
+          let size = Spec.locals_end the_sizes - start in
+          rw (at_marker hints LocalsStart, at_marker hints LocalsEnd)
+            (maps.has_part ThreadLocals start (replicate size 0) omega (rw length-replicate omega)
+              λ i _. zeros_past_body start size omega i);
+      locals_are_tight = rw (at_marker hints LocalsStart, at_marker hints LocalsEnd, one_object,
+          locals_are_counted hints runtime define it);
+      is_small = omega only (it.is_small, at_marker hints LocalsEnd);
+      has_pointers =
+          rw (at_marker hints PointersStart, at_marker hints PointersEnd, lists_pointers)
+            (maps.has_part Pointers 4096 _ omega (omega only it.has_pointers.1)
+                λ i inside. ap (get_or_zero it.body) (omega only) ∙ it.has_pointers.0.byte i inside,
+              omega only it.has_pointers.1);
+      starts = maps.starts;
+    }
+
+  pub loads :
+      entry < end_of_image hints.sizes
+      → All (λ n. n < 256) bytes
+      → WhenLoaded bytes λ process.
+        (own : HasProgram [ whole hints runtime define ] process) × HasOffsets
+          (λ symbol offset. offset ≡ offset_of hints symbol)
+          own.offset
+  loads has_entry are_bytes boot launch process valid formed =
+      (has_program (maps_body has_entry are_bytes boot launch process valid formed), λ _ _. refl)

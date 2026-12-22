@@ -1,0 +1,422 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Starts each step of a crate as soon as what it needs is there.
+//!
+//! A chain of interfaces keeps few threads busy, so its steps go first, and bodies fill the rest.
+
+use super::crates::{Crate, Interfaces};
+use super::jobs::{self, Below, Compiled, Exchange, Finish, Finished, Input, Opened, Parsed};
+use cli::arguments::Level;
+use cli::disk;
+use driver::{Loaded, Scratches};
+use limits::{
+    CompilationConfig, EffortConfig, MIN_SHARED_ITEMS, SOURCE_BYTES_OF_A_BRIEF_BUILD,
+    SOURCE_BYTES_PER_THREAD_COST,
+};
+use mir_library::Layouts;
+use pool::{Agenda, Pool, Started};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem;
+
+/// The most that a crate adds. See [`Step`].
+pub const STEPS_PER_CRATE: usize = 5;
+
+#[derive(Drop)]
+pub struct Schedule<'a> {
+    limits: CompilationConfig,
+    effort: EffortConfig,
+    scratches: Scratches,
+    level: Level,
+    /// How many the pool has or is about to have, and the most that it may.
+    threads: usize,
+    most_threads: usize,
+    started: Option<&'a Started>,
+    /// Of the crates that are open.
+    source_bytes: usize,
+    /// Of those that are resolved. Macros may have written them.
+    items: usize,
+    /// The most urgent comes first.
+    ready: BTreeMap<Rank, Step<'a>>,
+    waiting: HashMap<&'a str, Waiting<'a>>,
+    /// The waiting crates that depend on each name.
+    dependents: HashMap<&'a str, Vec<&'a str>>,
+    interfaces: HashMap<&'a str, Interfaces>,
+    built: HashSet<&'a str>,
+    /// Those that came from files, with their crates' positions and paths.
+    packed: Vec<(usize, &'a str, Layouts)>,
+    bases: Vec<Base<'a>>,
+    /// Those in opening a crate or in its interface, by its position.
+    errors: BTreeMap<usize, String>,
+    finished: Vec<Finished>,
+}
+
+/// A stage, an order within it, and the crate's position.
+type Rank = (u8, usize, usize);
+
+const OPENING: u8 = 0;
+
+const EXCHANGING: u8 = 1;
+
+const FINISHING: u8 = 2;
+
+#[derive(Drop)]
+struct Waiting<'a> {
+    /// It is `None` until the crate is opened.
+    parsed: Option<Parsed<'a>>,
+    /// How many of its dependencies have yet to give their interfaces, and one for its base.
+    missing: usize,
+}
+
+/// The built crates that some crate's dependencies start with, which are loaded once.
+#[derive(Drop)]
+struct Base<'a> {
+    names: &'a [&'a str],
+    /// Of the first crate that has it.
+    rank: Rank,
+    is_started: bool,
+    loaded: Option<Option<Loaded>>,
+    dependents: Vec<&'a str>,
+}
+
+#[derive(Drop)]
+pub enum Step<'a> {
+    Open(&'a Crate<'a>, CompilationConfig, EffortConfig, Scratches),
+    Load(&'a [&'a str], Vec<Interfaces>),
+    Exchange(Exchange<'a>),
+    Finish(Finish<'a>),
+    /// The pool gets this many threads.
+    Grow(usize, &'a Started),
+}
+
+#[derive(Drop)]
+pub enum Done<'a> {
+    Opened(&'a Crate<'a>, Result<Opened<'a>, String>),
+    Loaded(&'a [&'a str], Option<Loaded>),
+    Exchanged(
+        &'a Crate<'a>,
+        Result<(Parsed<'a>, Option<Interfaces>), String>,
+    ),
+    Finished(Finished),
+    Grown,
+}
+
+impl<'a> Schedule<'a> {
+    #[never_panics]
+    pub fn new(limits: CompilationConfig, effort: EffortConfig, level: Level) -> Self {
+        Schedule {
+            limits,
+            effort,
+            scratches: Scratches::new(),
+            level,
+            threads: 1,
+            most_threads: 1,
+            started: None,
+            source_bytes: 0,
+            items: 0,
+            ready: BTreeMap::new(),
+            waiting: HashMap::new(),
+            dependents: HashMap::new(),
+            interfaces: HashMap::new(),
+            built: HashSet::new(),
+            packed: Vec::new(),
+            bases: Vec::new(),
+            errors: BTreeMap::new(),
+            finished: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn let_grow(&mut self, started: &'a Started, threads: usize, most: usize) {
+        (self.started, self.threads, self.most_threads) = (Some(started), threads, most);
+    }
+
+    /// Once every crate is finished.
+    #[never_panics]
+    pub fn leave(mut self, pool: &Pool) {
+        if self.source_bytes < SOURCE_BYTES_OF_A_BRIEF_BUILD && self.items < MIN_SHARED_ITEMS {
+            pool.set_brief(true);
+        }
+        parallel::leave(pool, self.scratches.take_all());
+        let interfaces = std::mem::replace(&mut self.interfaces, HashMap::new());
+        let interfaces: Vec<Interfaces> = interfaces.into_values().collect();
+        parallel::leave(pool, vec![self]);
+        parallel::leave(pool, interfaces);
+    }
+
+    #[never_panics]
+    pub fn add(&mut self, listed: &'a Crate<'a>) {
+        let open = Step::Open(listed, self.limits, self.effort, self.scratches.share());
+        add_step(&mut self.ready, on_chain(listed), open);
+        if listed.built().is_some() {
+            self.built.insert(listed.name);
+            return;
+        }
+
+        let mut missing = usize::from(self.waits_for_base(listed));
+        for &name in &listed.dependencies {
+            if !self.interfaces.contains_key(&name) {
+                missing = missing.saturating_add(1);
+                self.add_dependent(name, listed.name);
+            }
+        }
+        let parsed = None;
+        self.waiting
+            .insert(listed.name, Waiting { parsed, missing });
+        self.start_bases();
+    }
+
+    #[never_panics]
+    fn add_dependent(&mut self, name: &'a str, dependent: &'a str) {
+        self.dependents.entry(name).or_default().push(dependent);
+    }
+
+    #[never_panics]
+    fn base_of(&self, listed: &'a Crate<'a>) -> &'a [&'a str] {
+        let names = listed.dependencies.as_slice();
+        let count = names
+            .iter()
+            .take_while(|it| self.built.contains(*it))
+            .count();
+        names.split_at(count.min(names.len())).0
+    }
+
+    #[never_panics]
+    fn waits_for_base(&mut self, listed: &'a Crate<'a>) -> bool {
+        let names = self.base_of(listed);
+        if let Some(base) = self.bases.iter_mut().find(|it| it.names == names) {
+            if base.loaded.is_none() {
+                base.dependents.push(listed.name);
+            }
+            return base.loaded.is_none();
+        }
+
+        self.bases.push(Base {
+            names,
+            rank: (OPENING, 0, listed.position),
+            is_started: false,
+            loaded: None,
+            dependents: vec![listed.name],
+        });
+        true
+    }
+
+    #[never_panics]
+    fn start_bases(&mut self) {
+        for base in self.bases.iter_mut().filter(|it| !it.is_started) {
+            let built = Interfaces::of_each(base.names, &self.interfaces);
+            if built.len() == base.names.len() {
+                base.is_started = true;
+                add_step(&mut self.ready, base.rank, Step::Load(base.names, built));
+            }
+        }
+    }
+
+    #[never_panics]
+    fn loaded(&mut self, names: &'a [&'a str], loaded: Option<Loaded>) {
+        if let Some(base) = self.bases.iter_mut().find(|it| it.names == names) {
+            base.loaded = Some(loaded);
+            let dependents = mem::replace(&mut base.dependents, Vec::new());
+            self.release(dependents);
+        }
+    }
+
+    /// Gives what came of each crate in order. Whatever the threads did, the first error is that of the
+    /// first crate with one, as if each had waited for those before it.
+    #[never_panics]
+    pub fn take_finished(&mut self) -> Result<Vec<Result<Compiled, String>>, String> {
+        self.note_damage();
+        let mut finished = mem::replace(&mut self.finished, Vec::new());
+        finished.sort_unstable_by_key(|it| it.0);
+        if let Some((position, error)) = self.errors.pop_first()
+            && !finished.iter().any(|it| it.0 < position && it.1.is_err())
+        {
+            return Err(error);
+        }
+        Ok(finished.into_iter().map(|it| it.1).collect())
+    }
+
+    /// It shows only when an item is first used, and counts as an error in opening the crate.
+    #[never_panics]
+    fn note_damage(&mut self) {
+        for (position, stem, layouts) in &self.packed {
+            if layouts.is_damaged() {
+                let error = disk::damaged(&format!("{stem}.rtc"));
+                self.errors.insert(*position, error);
+            }
+        }
+    }
+
+    /// The largest goes first, so that the threads end at about the same time.
+    #[never_panics]
+    fn add_finish(&mut self, input: Input<'a>, size: usize, position: usize) {
+        let level = self.level;
+        add_step(
+            &mut self.ready,
+            (FINISHING, usize::MAX - size, position),
+            Step::Finish(Finish { input, level }),
+        );
+    }
+
+    #[never_panics]
+    fn opened(&mut self, opened: Opened<'a>) {
+        match opened {
+            Opened::Source(parsed) => {
+                let name = parsed.listed.name;
+                self.add_source(parsed.size());
+                if let Some(waiting) = self.waiting.get_mut(&name) {
+                    waiting.parsed = Some(parsed);
+                }
+                self.start_if_ready(name);
+            }
+            Opened::Built(listed, stem, interfaces) => {
+                if let Some(it) = &interfaces {
+                    self.packed
+                        .push((listed.position, stem, it.layouts.clone()));
+                }
+                self.publish(listed.name, interfaces.clone());
+                self.start_bases();
+                let input = Input::Built(listed.position, stem, self.limits, interfaces);
+                self.add_finish(input, usize::MAX, listed.position);
+            }
+        }
+    }
+
+    #[never_panics]
+    fn add_source(&mut self, bytes: usize) {
+        self.source_bytes = self.source_bytes.saturating_add(bytes);
+        let wanted = threads_for(self.source_bytes, self.most_threads);
+        if wanted > self.threads
+            && let Some(started) = self.started
+        {
+            self.threads = wanted;
+            let grow = Step::Grow(wanted, started);
+            add_step(&mut self.ready, (OPENING, 1, wanted), grow);
+        }
+    }
+
+    #[never_panics]
+    fn publish(&mut self, name: &'a str, interfaces: Option<Interfaces>) {
+        let Some(interfaces) = interfaces else {
+            return;
+        };
+        self.interfaces.insert(name, interfaces);
+        let dependents = self.dependents.remove(&name);
+        self.release(dependents.unwrap_or(Vec::new()));
+    }
+
+    /// Each of these waits for one thing less.
+    #[never_panics]
+    fn release(&mut self, dependents: Vec<&'a str>) {
+        for dependent in dependents {
+            if let Some(waiting) = self.waiting.get_mut(&dependent) {
+                waiting.missing = waiting.missing.saturating_sub(1);
+            }
+            self.start_if_ready(dependent);
+        }
+    }
+
+    #[never_panics]
+    fn start_if_ready(&mut self, name: &'a str) {
+        let Some(waiting) = self.waiting.get_mut(&name) else {
+            return;
+        };
+        if waiting.missing > 0 {
+            return;
+        }
+        let Some(parsed) = waiting.parsed.take() else {
+            return;
+        };
+
+        let listed = parsed.listed;
+        let names = self.base_of(listed);
+        let base = self.bases.iter().find(|it| it.names == names);
+        let below = Below {
+            all: Interfaces::of_each(&listed.dependencies, &self.interfaces),
+            given: Interfaces::of_each(&listed.given, &self.interfaces),
+            loaded: base.and_then(|it| it.loaded.clone().flatten()),
+        };
+        let exchange = Exchange { parsed, below };
+        add_step(&mut self.ready, on_chain(listed), Step::Exchange(exchange));
+    }
+}
+
+/// The work is shared, but each thread costs something, and more the more threads wait for the kernel's lock
+/// on memory. So the sum is least where the count is the cube root of the work over that cost.
+#[never_panics]
+fn threads_for(source_bytes: usize, most: usize) -> usize {
+    let work = source_bytes / SOURCE_BYTES_PER_THREAD_COST;
+    let mut threads = 1usize;
+    while threads < most && threads.saturating_mul(threads).saturating_mul(threads) < work {
+        threads += 1;
+    }
+    threads
+}
+
+/// No two steps have the same rank.
+#[never_panics]
+fn add_step<'a>(ready: &mut BTreeMap<Rank, Step<'a>>, rank: Rank, step: Step<'a>) {
+    drop(ready.insert(rank, step));
+}
+
+/// The crate with the longest chain above it goes first.
+#[never_panics]
+fn on_chain(listed: &Crate<'_>) -> Rank {
+    (EXCHANGING, usize::MAX - listed.height, listed.position)
+}
+
+impl<'a> Agenda for Schedule<'a> {
+    type Job = Step<'a>;
+
+    type Done = Done<'a>;
+
+    #[total]
+    fn ready(&self) -> usize {
+        self.ready.len()
+    }
+
+    #[never_panics]
+    fn take(&mut self) -> Option<Step<'a>> {
+        Some(self.ready.pop_first()?.1)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn run(step: Step<'a>, pool: &Pool) -> Done<'a> {
+        match step {
+            Step::Open(listed, limits, effort, scratches) => Done::Opened(
+                listed,
+                jobs::open(listed, limits, effort, scratches, pool),
+            ),
+            Step::Load(names, built) => Done::Loaded(names, jobs::load_built(&built)),
+            Step::Exchange(exchange) => Done::Exchanged(exchange.parsed.listed, exchange.run(pool)),
+            Step::Finish(finish) => Done::Finished(finish.run(pool)),
+            Step::Grow(threads, started) => {
+                pool.grow(threads, started);
+                Done::Grown
+            }
+        }
+    }
+
+    #[never_panics]
+    fn finish(&mut self, done: Done<'a>) {
+        match done {
+            Done::Opened(_, Ok(opened)) => self.opened(opened),
+            Done::Opened(listed, Err(error)) => {
+                self.errors.insert(listed.position, error);
+            }
+            Done::Loaded(names, loaded) => self.loaded(names, loaded),
+            Done::Exchanged(listed, Ok((parsed, own))) => {
+                self.publish(listed.name, own);
+                self.items = self.items.saturating_add(parsed.items());
+                let size = parsed.size();
+                self.add_finish(Input::Source(parsed), size, listed.position);
+            }
+            Done::Exchanged(listed, Err(error)) => {
+                self.errors.insert(listed.position, error);
+            }
+            Done::Finished(finished) => self.finished.push(finished),
+            Done::Grown => {}
+        }
+    }
+}

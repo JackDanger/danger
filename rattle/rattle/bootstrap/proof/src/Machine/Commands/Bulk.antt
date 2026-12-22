@@ -1,0 +1,288 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moving, filling and spreading, once the registers have their operands.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Below, Rax, Rdi, Rdx, Rsi
+from Rattle.assembler.specs.Lemmas.Bytes use load-one
+from Rattle.assembler.specs.Lemmas.Running use
+    AreWords, From, Goal, Runner, World, may_read, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use jump_size, size_of, ◌++◌
+from RattleMini.Commands use either_way, filling, spreading
+from RattleMini.Streams use all_down, all_filled, all_up, bytes_up, down, fill, up
+from RattleMiniProof.Machine.Commands.Steps use CanTouch, go, go_load, may_write, saved
+from RattleMiniProof.Machine.Commands.Streams use Finds, run_all, run_bytes, starts
+from RattleMiniProof.Machine.Commands.Written use Written
+from RattleMiniProof.Machine.Placed use
+    At, ends_low, first_of, jumps, past, past-join, rest_of, unlabeled
+from RattleMiniProof.Machine.X64.Steps use step_branch, step_jump
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq-sub-mod, mod-eq_of_lt
+from std.Bool use Bool
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+repeats : (byte i : ℕ) → byte < 256 → i < 8 → word_bytes (wrap (byte * 0x0101010101010101)) i ≡ byte
+repeats _ zero is_byte _ = omega only is_byte
+repeats _ (suc zero) is_byte _ = omega only is_byte
+repeats _ (suc (suc zero)) is_byte _ = omega only is_byte
+repeats _ (suc (suc (suc zero))) is_byte _ = omega only is_byte
+repeats _ (suc (suc (suc (suc zero)))) is_byte _ = omega only is_byte
+repeats _ (suc (suc (suc (suc (suc zero))))) is_byte _ = omega only is_byte
+repeats _ (suc (suc (suc (suc (suc (suc zero)))))) is_byte _ = omega only is_byte
+repeats _ (suc (suc (suc (suc (suc (suc (suc zero))))))) is_byte _ = omega only is_byte
+repeats _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ never = absurd (omega only never)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
+  abbrev pub Writes : (s : Core) (target size : ℕ) (wanted : ℕ → ℕ) (pc : ℕ) → Type 0
+  Writes s target size wanted pc =
+      (t : Core)
+      → saved t ≡ saved s
+      → Written target 0 size wanted s.bytes t.bytes
+      → From goal w pc t
+
+  mod _ (s : Core) (target source size from : ℕ) (can_write : CanTouch (may_write w) target size)
+      (can_read : CanTouch (may_read w) source size)
+      (has : (s.register Rdi ≡ target) × (s.register Rsi ≡ source) × (s.register Rdx ≡ size)) where
+    abbrev old : ℕ → ℕ
+    old i = s.bytes (source + i) % 256
+
+    pub copies_up :
+        (size ≡ 0) ⊎ (target ≤ source) ⊎ (source + size ≤ target)
+        → At linked.text all_up from
+        → Writes s target size old (past all_up from)
+        → From goal w from s
+    unfolding all_up bytes_up
+    copies_up reads_first code rest =
+        let finds : (more : ℕ) → Finds goal w s target size source old up more =
+          λ more count now fits written i inside.
+            ap (λ n. n % 256)
+              (written.keeps (source + count + i) (omega only (reads_first, inside, fits))
+                ∙ ap s.bytes {x = source + count + i} {y = source + (count + i)} (omega only)) in
+        run_all goal w s target size source old can_write up from code (can_read, finds 8)
+          (can_read, finds 1) rest s
+          (starts goal w s target size source old up (omega only has) (omega only has))
+
+  copies_down : (s : Core) (target source size from : ℕ)
+      → CanTouch (may_write w) target size
+      → CanTouch (may_read w) source size
+      → (s.register Rdi ≡ target + size)
+        × (s.register Rsi ≡ source + size)
+        × (s.register Rdx ≡ size)
+      → source ≤ target
+      → At linked.text all_down from
+      → Writes s target size (λ i. s.bytes (source + i) % 256) (past all_down from)
+      → From goal w from s
+  unfolding all_down
+  copies_down s target source size from can_write can_read has is_below code rest =
+      let old = λ (i : ℕ). s.bytes (source + i) % 256 in
+      let finds : (more : ℕ) → Finds goal w s target size source old down more =
+        λ more count now fits written i inside.
+          let start = size - (count + more) in
+          ap (λ n. n % 256)
+            (written.keeps (source + start + i) (omega only (is_below, inside, fits))
+              ∙ ap s.bytes {x = source + start + i} {y = source + (start + i)} (omega only)) in
+      run_all goal w s target size source old can_write down from code (can_read, finds 8)
+        (can_read, finds 1) rest s
+        (starts goal w s target size source old down (omega only has) (omega only has))
+
+  pub moves_either_way : (s : Core) (target source size from : ℕ)
+      → AreWords s
+      → CanTouch (may_write w) target size
+      → CanTouch (may_read w) source size
+      → (s.register Rdi ≡ target) × (s.register Rsi ≡ source) × (s.register Rdx ≡ size)
+      → At linked.text either_way from
+      → Writes s target size (λ i. s.bytes (source + i) % 256) (past either_way from)
+      → From goal w from s
+  unfolding either_way ◌++◌
+  moves_either_way s target source size from words can_write can_read has code rest =
+      let c1 = rest_of code in
+      let c2 = rest_of c1 in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      let c6 = rest_of c5 in
+      let c7 = rest_of c6 in
+      let gap = wrap (s.register Rdi + wrap (2 ^ 64 - (s.register Rsi + 0))) in
+      let jump_sized = (jumps {at = unlabeled linked} _ (first_of c5)).0 in
+      let are_words : (target < 2 ^ 64) × (source < 2 ^ 64) =
+        omega only (has, words.register Rdi, words.register Rsi) in
+      go _ (first_of code) tt tt refl (
+        go _ (first_of c1) tt tt refl (
+          go _ (first_of c2) tt tt refl (
+            step_branch Below (size_of all_up + jump_size) _ (first_of c3)
+              (λ sized. omega only (sized, jump_sized)) (ends_low (first_of c5)) refl
+              (λ is_near.
+                let near : gap < s.register Rdx = grind_qf only is_near in
+                let some_bytes : 0 < size = omega only (near, has) in
+                let low = can_write.is_low some_bytes in
+                let also_low = can_read.is_low some_bytes in
+                go _ (first_of c6) tt tt refl (
+                  go _ (first_of c7) tt tt refl (
+                    copies_down _ target source size _ can_write can_read
+                      (omega only (has, low, also_low)) (omega only (near, has, low, also_low))
+                      (rest_of c7)
+                      λ t keeps written. same_address (omega only) (rest t keeps written))))
+              λ is_far.
+                let far : s.register Rdx ≤ gap = grind_qf only is_far in
+                copies_up _ target source size _ can_write can_read has
+                  (omega only (far, has, are_words)) (first_of c4)
+                  λ t keeps written.
+                    step_jump _ _ (first_of c5) (λ sized. omega only sized) (ends_low code)
+                      (rest t keeps written))))
+
+  pub fills : (s : Core) (target size from : ℕ)
+      → CanTouch (may_write w) target size
+      → (s.register Rdi ≡ target) × (s.register Rdx ≡ size)
+      → At linked.text filling from
+      → Writes s target size (λ _. s.register Rax % 256) (past filling from)
+      → From goal w from s
+  unfolding filling all_filled
+  fills s target size from can_write has code rest =
+      let c1 = rest_of code in
+      let c2 = rest_of c1 in
+      let byte = s.register Rax % 256 in
+      let word = wrap (byte * 0x0101010101010101) in
+      let can_go : (i j : ℕ) → i < 8 → word_bytes word i ≡ byte =
+        λ i _. repeats byte i (omega only) in
+      go _ (first_of code) tt tt refl (
+        go _ (first_of c1) tt tt refl (
+          go _ (first_of c2) tt tt refl (
+            run_all goal w _ target size word (λ _. byte) can_write fill _ (rest_of c2) can_go
+              can_go
+              (λ t keeps written.
+                same_address (rw (past-join, past-join, past-join) refl) (rest t keeps written))
+              _ (starts goal w _ target size word (λ _. byte) fill (omega only has) refl))))
+
+  -- The copies after the first are written.
+  abbrev pub Spreads : (s : Core) (source size count pc : ℕ) → Type 0
+  Spreads s source size count pc =
+      (t : Core)
+      → saved t ≡ saved s
+      → Written source 0 (size * count) (λ i. s.bytes (source + i % size) % 256) s.bytes t.bytes
+      → From goal w pc t
+
+  finds_earlier : (s : Core) (source size left more : ℕ)
+      → ((address : ℕ) → s.bytes address < 256)
+      → more ≤ size
+      → Finds goal w s (source + size) left source (λ i. s.bytes (source + i % size) % 256) up more
+  finds_earlier s source size _ more are_bytes is_short count now _ written i inside =
+      by_test (ltb (count + i) size)
+        (λ is_first.
+          let first : count + i < size = grind_qf only is_first in
+          ap (λ n. n % 256)
+            (written.keeps (source + count + i) (omega only first)
+              ∙ ap s.bytes {x = source + count + i} {y = source + (count + i) % size}
+                  (omega only (mod-eq_of_lt first))))
+        λ is_later.
+          let later : size ≤ count + i = grind_qf only is_later in
+          ap (λ a. now a % 256) {x = source + count + i} {y = source + size + (count + i - size)}
+            (omega only later)
+          ∙ ap (λ n. n % 256)
+              (written.each (count + i - size) (omega only) (omega only (later, inside, is_short)))
+          ∙ ap (λ n. s.bytes (source + n) % 256 % 256) (sym (mod-eq-sub-mod later))
+          ∙ omega only
+
+  with_first : (source size count : ℕ) (old new : ℕ → ℕ)
+      → ((address : ℕ) → old address < 256)
+      → Written (source + size) 0 (size * count) (λ i. old (source + i % size) % 256) old new
+      → Written source 0 (size * suc count) (λ i. old (source + i % size) % 256) old new
+  with_first source size count old new are_bytes written = record {
+    keeps = λ a outside. written.keeps a (omega only outside);
+    each = λ i _ inside.
+        by_test (ltb i size)
+          (λ is_first.
+            let first : i < size = grind_qf only is_first in
+            written.keeps (source + i) (omega only first)
+            ∙ omega only (are_bytes (source + i))
+            ∙ ap (λ n. old (source + n) % 256) (sym (mod-eq_of_lt first)))
+          λ is_later.
+            let later : size ≤ i = grind_qf only is_later in
+            ap new {x = source + i} {y = source + size + (i - size)} (omega only later)
+            ∙ written.each (i - size) (omega only) (omega only (later, inside))
+            ∙ ap (λ n. old (source + n) % 256) (sym (mod-eq-sub-mod later));
+  }
+
+  part_of : {test : ℕ → Bool} {base whole : ℕ} (start size : ℕ)
+      → CanTouch test base whole
+      → start + size ≤ whole
+      → CanTouch test (base + start) size
+  part_of start size can fits = record {
+    each = λ a above below. can.each a (omega only above) (omega only (below, fits));
+    is_low = λ some_bytes. omega only (fits, can.is_low (omega only (some_bytes, fits)));
+  }
+
+  pub spreads : (s : Core) (source size count from : ℕ)
+      → ((address : ℕ) → s.bytes address < 256)
+      → 0 < size
+      → CanTouch (may_write w) source (size * suc count)
+      → CanTouch (may_read w) source (size * suc count)
+      → s.register Rsi ≡ source
+      → At linked.text (spreading size (suc count)) from
+      → Spreads s source size (suc count) (past (spreading size (suc count)) from)
+      → From goal w from s
+  unfolding spreading all_up bytes_up
+  spreads s source size count from are_bytes is_some can_write can_read has =
+      let wanted = λ (i : ℕ). s.bytes (source + i % size) % 256 in
+      let left = size * count in
+      let fewer : size * (suc count - 1) ≡ left = ap (size *◌) (omega only) in
+      let whole : size * suc count ≡ size + left = omega only in
+      let low = can_write.is_low (omega only (is_some, whole)) in
+      let can_write_rest = part_of size left can_write (omega only whole) in
+      let can_read_rest : CanTouch (may_read w) source left = record {
+        each = λ a above below. can_read.each a above (omega only (below, whole));
+        is_low = λ _. omega only (low, whole);
+      } in
+      let finds = λ (more : ℕ). finds_earlier s source size left more are_bytes in
+      by_test (eqb size 1)
+        (λ is_one.
+          let one : size ≡ 1 = grind_qf only is_one in
+          rw is_one λ code rest.
+            let c1 = rest_of code in
+            let c2 = rest_of c1 in
+            go _ (first_of code) tt tt refl (
+              go_load 0 (first_of c1) can_read (omega only (whole, one)) (omega only (has, low)) (
+                go _ (first_of c2) tt tt refl (
+                  fills _ source (size * suc count) _ can_write (has, rw one (omega only))
+                    (rest_of c2)
+                    λ t keeps written. same_address (rw (past-join, past-join, past-join) refl) (
+                      rest t keeps (record {
+                        keeps = written.keeps;
+                        each = λ i above below.
+                            written.each i above below
+                            ∙ omega only (load-one (source + 0) s.bytes)
+                            ∙ ap (λ n. s.bytes (source + n) % 256) {x = 0} {y = i % size}
+                                (rw one (omega only));
+                      }))))))
+        λ not_one. rw not_one (
+          by_test (ltb size 8)
+            (λ is_small. rw is_small λ code rest.
+              let c1 = rest_of code in
+              go _ (first_of code) tt tt refl (
+                go _ (first_of c1) tt tt refl (
+                  run_bytes goal w _ (source + size) left source wanted can_write_rest up _
+                    (rest_of c1) (can_read_rest, finds 1 is_some)
+                    (λ t keeps written. same_address (rw (past-join, past-join) refl) (
+                      rest t keeps
+                        (with_first source size count s.bytes t.bytes are_bytes written)))
+                    0 _
+                    (starts goal w _ (source + size) left source wanted up
+                      (omega only (has, low, whole), fewer) (omega only has)))))
+            λ is_large. rw is_large λ code rest.
+              let c1 = rest_of code in
+              go _ (first_of code) tt tt refl (
+                go _ (first_of c1) tt tt refl (
+                  run_all goal w _ (source + size) left source wanted can_write_rest up _
+                    (rest_of c1) (can_read_rest, finds 8 (grind_qf only is_large))
+                    (can_read_rest, finds 1 is_some)
+                    (λ t keeps written. same_address (rw (past-join, past-join) refl) (
+                      rest t keeps
+                        (with_first source size count s.bytes t.bytes are_bytes written)))
+                    _
+                    (starts goal w _ (source + size) left source wanted up
+                      (omega only (has, low, whole), fewer) (omega only has)))))

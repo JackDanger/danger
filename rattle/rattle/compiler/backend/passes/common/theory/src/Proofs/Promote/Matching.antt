@@ -1,0 +1,634 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the target's locals match the source's locals and private blocks.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Context use Action, Context, concrete
+from RattleDenotation.Expressions use Locals, update, with_field, with_place
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Information use AreBytes
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Local, Operand, Place, Ty, constant, copy, deref, field_of
+from RattleLanguage.Types use Concrete, array_of
+from RattleLanguage.Value use BlockId, Pointer, Value, ptr
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Promote use
+    Implies, IsLaidOut, Known, Names, Promotion, Steps, Storage, a_field, an_element, are_kept,
+    is_kept, the_storage
+from RattleMirOptimizer.Promote.Parts use
+    Fits, HasNoPlace, InStructs, Part, TagFits, Uses, field_type, no_part, split, stays,
+    variant_count, whole
+from RattleMirOptimizer.Proofs.Hiding.Known use bytes_within
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Held, IsWithin, KnowsBytes, KnowsValue, Private, Secrets
+from RattleMirOptimizer.Proofs.Locals.Elements use repeat_at
+use RattleMirOptimizer.Proofs.Locals.Simulation
+from RattleMirOptimizer.Proofs.Locals.WithBody use AreTyped, typed_update
+from RattleMirOptimizer.Proofs.Promote.Assignments use accepts, both_hold, compared, update-other
+from RattleMirOptimizer.Proofs.Promote.Avoiding use KnowsOthers, others_update, others_within
+from RattleMirOptimizer.Proofs.Promote.Fields use
+    EndsInside, IsLaid, Within, field_ends, field_facts, field_is_found, offset_in, one_field,
+    split_is_named
+from RattleMirOptimizer.Proofs.Promote.Holding use
+    Holds, InStaying, IsActive, Moment, SameOutside, Site, TagHolds, field_site, holds_around,
+    moment, nothing_stays, staying_is_within, still_holds
+from RattleMirOptimizer.Proofs.Promote.Moves use same_element, stays_inside
+from RattleMirOptimizer.Proofs.Promote.Reads use ReadAlike
+from RattleMirOptimizer.Proofs.Promote.Sparing use Spares
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub root_site : Storage → (address : ℕ) → Site
+root_site storage address = record { type = storage.type; steps = []; address = address }
+
+-- The pointers to promoted storage, which name private blocks.
+abbrev pub is_free : Promotion → Local → Bool
+is_free it x = cond (is_kept it x) false (ltb x (length it.old_types))
+
+abbrev pub held_as : (source target : Bytes) → Held
+held_as source target = record { source = source; target = target }
+
+-- The target's block has the bytes of what stays.
+abbrev pub Shares : Promotion → Storage → (address : ℕ) (source target : Bytes) → Type 0
+Shares it storage address source target =
+    (i : ℕ) → InStaying it.frame storage.part (root_site storage address) i → source i ≡ target i
+
+pub record Stored (it : Promotion) (facts : Known) (now : Secrets) (new old : Locals)
+    (pointer : Local) : Type 0 where
+  pub id : BlockId
+  pub contents : Bytes
+  pub theirs : Bytes
+  pub address : ℕ
+  pub storage : Storage
+  pub has_block : now.own id ≡ some (held_as contents theirs)
+  pub shares : Shares it storage address contents theirs
+  pub points : old pointer ≡ some (ptr (pointer_into id address))
+  pub same_pointer : new pointer ≡ old pointer
+  pub is_old : pointer < length it.old_types
+  pub is_promoted : it.storage pointer ≡ some storage
+  pub laid : IsLaid it.frame.context.declarations storage.type
+  pub ends : EndsInside it.frame.context.declarations storage.type address
+  pub are_bytes : AreBytes contents
+  pub is_known : KnowsBytes now.known contents
+  pub holds :
+      Holds it.frame storage.part (root_site storage address) (moment contents new (facts pointer))
+
+abbrev pub AreApart : List Local → Locals → Type 0
+AreApart pointers old =
+    (i j p q id a b : ℕ)
+    → get_elem? pointers i ≡ some p
+    → get_elem? pointers j ≡ some q
+    → old p ≡ some (ptr (pointer_into id a))
+    → old q ≡ some (ptr (pointer_into id b))
+    → p ≡ q
+
+pub record Matching (it : Promotion) (pointers : List Local) (facts : Known) (now : Secrets)
+    (new old : Locals) : Type 0 where
+  pub kept : (x : Local) → is_kept it x ≡ true → new x ≡ old x
+  pub stored : (position pointer : ℕ)
+      → get_elem? pointers position ≡ some pointer
+      → Stored it facts now new old pointer
+  pub apart : AreApart pointers old
+  pub typed : AreTyped it.frame.context it.old_types old
+  pub known : KnowsOthers (is_free it) now.known old
+
+-- The part that a place names, and how to put it back once it has changed.
+pub record Focus (it : Promotion) (pointers : List Local) (facts : Known) (now : Secrets)
+    (new old : Locals) (pointer : Local) (place : Place) (steps : Steps) (part : Part)
+    (ty : Concrete) : Type 0 where
+  pub position : ℕ
+  pub in_scope : get_elem? pointers position ≡ some pointer
+  pub root : Stored it facts now new old pointer
+  pub address : ℕ
+  pub fits : Fits it.frame part ty
+  pub laid : IsLaid it.frame.context.declarations ty
+  pub ends : EndsInside it.frame.context.declarations ty address
+  pub uses : (x : Local) → Uses part x → Uses root.storage.part x
+  pub holds :
+      Holds it.frame part
+        (record { type = ty; steps = steps; address = address })
+        (moment root.contents new (facts pointer))
+  pub finds : (next : Pointer → Concrete → Option Action)
+      → with_place it.frame.context old place next ≡ next (pointer_into root.id address) ty
+  pub finds_too : (next : Pointer → Concrete → Option Action)
+      → with_place it.frame.context new place next ≡ next (pointer_into root.id address) ty
+  pub in_structs : InStructs part
+  pub lifts : (i : ℕ)
+      → InStaying it.frame part (record { type = ty; steps = steps; address = address }) i
+      → InStaying it.frame root.storage.part (root_site root.storage root.address) i
+  pub narrows : (i : ℕ)
+      → Within it.frame.context.declarations ty address i
+      → InStaying it.frame root.storage.part (root_site root.storage root.address) i
+      → InStaying it.frame part (record { type = ty; steps = steps; address = address }) i
+  pub put_back : (later : Moment)
+      → let at : Site = record { type = ty; steps = steps; address = address } in
+        SameOutside it.frame part at (moment root.contents new (facts pointer)) later
+        → Holds it.frame part at later
+        → Holds it.frame root.storage.part (root_site root.storage root.address) later
+
+-- Where a place lies in promoted storage.
+pub record Located (it : Promotion) (facts : Known) (now : Secrets) (new old : Locals)
+    (pointer : Local) (place : Place) (ty : Concrete) : Type 0 where
+  pub root : Stored it facts now new old pointer
+  pub address : ℕ
+  pub laid : IsLaid it.frame.context.declarations ty
+  pub finds : (next : Pointer → Concrete → Option Action)
+      → with_place it.frame.context old place next ≡ next (pointer_into root.id address) ty
+
+abbrev pub located :
+    {it : Promotion} {pointers : List Local} {facts : Known} {now : Secrets} {new old : Locals}
+    {pointer : Local} {place : Place} {steps : Steps} {part : Part} {ty : Concrete}
+    → Focus it pointers facts now new old pointer place steps part ty
+    → Located it facts now new old pointer place ty
+located here = record {
+  root = here.root;
+  address = here.address;
+  laid = here.laid;
+  finds = here.finds;
+}
+
+pub accepted_fits : (context : Context) (types : List Ty) (x : Local) (value : Value)
+    → accepts context types x value ≡ true
+    → Simulation.Fits context types x value
+accepted_fits context types x value typed = by_type (get_elem? types x) refl
+  where
+    allows : Option Ty → Bool
+    allows found = is_some (
+        bind (bind (bind found (concrete context)) (layout_of context.declarations))
+          λ layout. layout.encode 0 value)
+
+    by_type :
+        (found : Option Ty) → get_elem? types x ≡ found → Simulation.Fits context types x value
+    by_type (some ty) p = record { ty = ty; found = p; typed = ap allows (sym p) ∙ typed }
+    by_type none p = absurd (false≢true (ap allows (sym p) ∙ typed))
+
+mod _ {it : Promotion} (plan : IsLaidOut it) where
+  pub kept_is_old : (x : Local) → is_kept it x ≡ true → x < length it.old_types
+  kept_is_old x kept =
+      grind_qf only (both_hold (ltb x (length it.old_types)) (not (is_some (it.storage x))) kept).0
+
+  pub kept_is_early : (x : Local) → is_kept it x ≡ true → x < it.frame.scratch
+  kept_is_early x kept = omega only (kept_is_old x kept, plan.scratch_is_new)
+
+  pub kept_isnt_promoted : (x pointer : Local) (storage : Storage)
+      → is_kept it x ≡ true
+      → it.storage pointer ≡ some storage
+      → x ≡ pointer
+      → ⊥
+  kept_isnt_promoted x _ _ kept promoted e = false≢true (
+      ap (λ (o : Option Storage). not (is_some o)) (sym (ap it.storage e ∙ promoted))
+      ∙ (both_hold (ltb x (length it.old_types)) (not (is_some (it.storage x))) kept).1)
+
+  pub kept_isnt_free : (x : Local) → is_kept it x ≡ true → is_free it x ≡ false
+  kept_isnt_free x kept = λ i. cond (kept i) false (ltb x (length it.old_types))
+
+  pub kept_are_spared :
+      (sources : List Operand) → are_kept it sources ≡ true → All (Spares (is_free it)) sources
+  kept_are_spared [] _ = tt
+  kept_are_spared (copy x ∷ rest) kept =
+      let both = both_hold (is_kept it x) (are_kept it rest) kept in
+      (kept_isnt_free x both.0, kept_are_spared rest both.1)
+  kept_are_spared (constant _ _ ∷ rest) kept = (tt, kept_are_spared rest kept)
+
+  pub still_stored :
+      {facts fewer : Known} {now later : Secrets} {new old newer older : Locals} {pointer : Local}
+      (was : Stored it facts now new old pointer)
+      → later.own was.id ≡ now.own was.id
+      → IsWithin now.known later.known
+      → older pointer ≡ old pointer
+      → newer pointer ≡ new pointer
+      → ((x : Local) → Uses was.storage.part x → newer x ≡ new x)
+      → ((steps : Steps) (n : ℕ) → fewer pointer steps n ≡ true → facts pointer steps n ≡ true)
+      → Stored it fewer later newer older pointer
+  still_stored {facts} {fewer} {now} {later} {new} {newer} {pointer} was blocks within points also
+        locals implies =
+      record {
+        id = was.id;
+        contents = was.contents;
+        theirs = was.theirs;
+        address = was.address;
+        storage = was.storage;
+        has_block = blocks ∙ was.has_block;
+        shares = was.shares;
+        points = points ∙ was.points;
+        same_pointer = also ∙ was.same_pointer ∙ sym points;
+        is_old = was.is_old;
+        is_promoted = was.is_promoted;
+        laid = was.laid;
+        ends = was.ends;
+        are_bytes = was.are_bytes;
+        is_known = bytes_within now.known later.known within was.contents was.is_known;
+        holds =
+            still_holds it.frame was.storage.part (root_site was.storage was.address)
+              (moment was.contents new (facts pointer)) (moment was.contents newer (fewer pointer))
+              (plan.fits pointer was.storage was.is_promoted) was.laid
+              (record {
+                bytes = λ _ _. refl;
+                locals = locals;
+                facts = λ steps n _. implies steps n;
+              })
+              was.holds;
+      }
+
+  -- Another storage's locals have changed.
+  pub stored_beside :
+      {facts fewer : Known} {now later : Secrets} {new old newer older : Locals} {pointer : Local}
+      (changed : Local) (storage : Storage) (was : Stored it facts now new old pointer)
+      → it.storage changed ≡ some storage
+      → changed < length it.old_types
+      → (pointer ≡ changed → ⊥)
+      → later.own was.id ≡ now.own was.id
+      → IsWithin now.known later.known
+      → older pointer ≡ old pointer
+      → ((x : Local)
+          → x < it.frame.scratch
+          → (Uses storage.part x → ⊥)
+          → (x ≡ changed → ⊥)
+          → newer x ≡ new x)
+      → ((steps : Steps) (n : ℕ) → fewer pointer steps n ≡ true → facts pointer steps n ≡ true)
+      → Stored it fewer later newer older pointer
+  stored_beside {pointer} changed storage was promoted is_old differs blocks within points locals =
+      still_stored was blocks within points
+        (locals pointer (omega only (was.is_old, plan.scratch_is_new))
+          (λ uses.
+            omega only (was.is_old, (plan.parts_are_new changed pointer storage promoted uses).0))
+          differs)
+        λ x uses.
+          let is_new = plan.parts_are_new pointer x was.storage was.is_promoted uses in
+          locals x is_new.1
+            (λ also.
+              differs (
+                plan.apart pointer changed x was.storage storage was.is_promoted promoted uses
+                  also))
+            λ same. omega only (same, is_new.0, is_old)
+
+  mod _ {pointers : List Local} {facts : Known} {now : Secrets} {new old : Locals}
+      (matching : Matching it pointers facts now new old) where
+    pub reads_alike : (sources : List Operand)
+        → are_kept it sources ≡ true
+        → ReadAlike it.frame.context new old sources
+    reads_alike [] _ = tt
+    reads_alike (copy x ∷ rest) kept =
+        let both = both_hold (is_kept it x) (are_kept it rest) kept in
+        (matching.kept x both.0, reads_alike rest both.1)
+    reads_alike (constant _ _ ∷ rest) kept = (refl, reads_alike rest kept)
+
+    -- The target has used scratch locals, and less may be known.
+    pub matching_less : {fewer : Known} {newer : Locals}
+        → Implies facts fewer
+        → ((x : Local) → x < it.frame.scratch → newer x ≡ new x)
+        → Matching it pointers fewer now newer old
+    matching_less implies same = record {
+      kept = λ x kept. same x (kept_is_early x kept) ∙ matching.kept x kept;
+      stored = λ position pointer found.
+          let was = matching.stored position pointer found in
+          still_stored was refl (λ _ p. p) refl
+            (same pointer (omega only (was.is_old, plan.scratch_is_new)))
+            (λ x uses. same x (plan.parts_are_new pointer x was.storage was.is_promoted uses).1)
+            (implies pointer);
+      apart = matching.apart;
+      typed = matching.typed;
+      known = matching.known;
+    }
+
+    -- Only locals that are kept have changed, and more blocks may be named.
+    pub matching_after : (later : Secrets) (newer older : Locals)
+        → later.own ≡ now.own
+        → IsWithin now.known later.known
+        → ((x : Local) → is_kept it x ≡ true → newer x ≡ older x)
+        → ((x : Local) → is_kept it x ≡ false → x < length it.old_types → older x ≡ old x)
+        → ((x : Local) → is_kept it x ≡ false → x < it.frame.scratch → newer x ≡ new x)
+        → AreTyped it.frame.context it.old_types older
+        → KnowsOthers (is_free it) later.known older
+        → Matching it pointers facts later newer older
+    matching_after _ _ older same_own within kept old_frame new_frame typed known = record {
+      kept = kept;
+      stored = λ position pointer found.
+          let was = matching.stored position pointer found in
+          still_stored was (λ i. same_own i was.id) within (unchanged position pointer found)
+            (new_frame pointer (not_kept was) (omega only (was.is_old, plan.scratch_is_new)))
+            (λ x uses.
+              let is_new = plan.parts_are_new pointer x was.storage was.is_promoted uses in
+              new_frame x (grind_qf only is_new.0) is_new.1)
+            λ _ _ p. p;
+      apart = λ i j p q id a b has_p has_q at_p at_q.
+          matching.apart i j p q id a b has_p has_q (sym (unchanged i p has_p) ∙ at_p)
+            (sym (unchanged j q has_q) ∙ at_q);
+      typed = typed;
+      known = known;
+    }
+      where
+        not_kept :
+            {pointer : Local} → Stored it facts now new old pointer → is_kept it pointer ≡ false
+        not_kept {pointer} was = by_test (is_kept it pointer) refl
+          where
+            by_test : (test : Bool) → is_kept it pointer ≡ test → is_kept it pointer ≡ false
+            by_test false p = p
+            by_test true p =
+                absurd (kept_isnt_promoted pointer pointer was.storage p was.is_promoted refl)
+
+        unchanged : (position pointer : ℕ)
+            → get_elem? pointers position ≡ some pointer
+            → older pointer ≡ old pointer
+        unchanged position pointer found =
+            let was = matching.stored position pointer found in
+            old_frame pointer (not_kept was) was.is_old
+
+    pub matching_update : (later : Secrets) (x : Local) (value : Value)
+        → later.own ≡ now.own
+        → IsWithin now.known later.known
+        → is_kept it x ≡ true
+        → accepts it.frame.context it.old_types x value ≡ true
+        → KnowsValue later.known value
+        → Matching it pointers facts later (update new x value) (update old x value)
+    matching_update later x value same_own within is_kept_too typed known =
+        let differs = λ (y : Local) (p : is_kept it y ≡ false) (e : y ≡ x).
+          false≢true (sym p ∙ ap (is_kept it) e ∙ is_kept_too) in
+        matching_after later _ _ same_own within
+          (λ y kept. ap (cond {A = Option Value} (eqb y x) (some value)) (matching.kept y kept))
+          (λ y p _. update-other old x y value (differs y p))
+          (λ y p _. update-other new x y value (differs y p))
+          (typed_update matching.typed (accepted_fits it.frame.context it.old_types x value typed))
+          (others_update (is_free it) later.known old x value
+            (others_within (is_free it) now.known later.known old within matching.known) known)
+
+    pub matching_later : (later : Secrets)
+        → later.own ≡ now.own
+        → IsWithin now.known later.known
+        → Matching it pointers facts later new old
+    matching_later later same_own within =
+        matching_after later new old same_own within matching.kept (λ _ _ _. refl) (λ _ _ _. refl)
+          matching.typed
+          (others_within (is_free it) now.known later.known old within matching.known)
+
+    -- One storage has other contents, locals or facts.
+    pub matching_changed :
+        (position pointer : ℕ) (was : Stored it facts now new old pointer) (contents theirs : Bytes)
+        (own : Private) (newer : Locals) (other_facts : Known)
+        → get_elem? pointers position ≡ some pointer
+        → own was.id ≡ some (held_as contents theirs)
+        → Shares it was.storage was.address contents theirs
+        → ((id : BlockId) → (id ≡ was.id → ⊥) → own id ≡ now.own id)
+        → ((x : Local) → x < it.frame.scratch → (Uses was.storage.part x → ⊥) → newer x ≡ new x)
+        → ((other : Local) (steps : Steps) (n : ℕ)
+            → (other ≡ pointer → ⊥)
+            → other_facts other steps n ≡ true
+            → facts other steps n ≡ true)
+        → AreBytes contents
+        → KnowsBytes now.known contents
+        → Holds it.frame was.storage.part
+            (root_site was.storage was.address)
+            (moment contents newer (other_facts pointer))
+        → Matching it pointers other_facts (record now { own = own }) newer old
+    matching_changed position pointer was contents theirs own newer other_facts in_scope has_block
+          shares others same implies valid known holds =
+        record {
+          kept = λ x kept.
+              same x (kept_is_early x kept) (λ uses. omega only (kept_is_old x kept,
+                (plan.parts_are_new pointer x was.storage was.is_promoted uses).0))
+              ∙ matching.kept x kept;
+          stored = λ i other found. elim (compared other pointer) [
+            | inl e ↦ subst⁻¹ (Stored it other_facts (record now { own = own }) newer old) e changed
+            | inr differs ↦
+                let also = matching.stored i other found in
+                stored_beside pointer was.storage also was.is_promoted was.is_old differs
+                  (others also.id λ e. differs (
+                    matching.apart i position other pointer was.id also.address was.address found
+                      in_scope (also.points ∙ λ k. some (ptr (pointer_into (e k) also.address)))
+                      was.points))
+                  (λ _ p. p) refl (λ x early unused _. same x early unused)
+                  λ steps n. implies other steps n differs
+          ];
+          apart = matching.apart;
+          typed = matching.typed;
+          known = matching.known;
+        }
+      where
+        changed : Stored it other_facts (record now { own = own }) newer old pointer
+        changed = record {
+          id = was.id;
+          contents = contents;
+          theirs = theirs;
+          address = was.address;
+          storage = was.storage;
+          has_block = has_block;
+          shares = shares;
+          points = was.points;
+          same_pointer =
+              same pointer (omega only (was.is_old, plan.scratch_is_new)) (λ uses.
+                omega only (was.is_old,
+                  (plan.parts_are_new pointer pointer was.storage was.is_promoted uses).0))
+              ∙ was.same_pointer;
+          is_old = was.is_old;
+          is_promoted = was.is_promoted;
+          laid = was.laid;
+          ends = was.ends;
+          are_bytes = valid;
+          is_known = known;
+          holds = holds;
+        }
+
+    field_focus :
+        {pointer : Local} {place : Place} {steps : Steps} {tag : Option Local}
+        {fields : ℕ → ℕ → Part} {ty : Concrete} (variant index : ℕ) (inner : Concrete)
+        → Focus it pointers facts now new old pointer place steps (split tag fields) ty
+        → not (is_some tag) || facts pointer steps variant ≡ true
+        → field_type it.frame.context.declarations ty variant index ≡ some inner
+        → Focus it pointers facts now new old pointer
+            (field_of place variant index)
+            (steps ++ [ (variant, index) ])
+            (fields variant index)
+            inner
+    field_focus {pointer} {place} {steps} {tag} {fields} {ty} variant index inner outer tested
+          found =
+        let declarations = it.frame.context.declarations in
+        let named = split_is_named declarations ty outer.fits.can_split outer.laid in
+        let at : Site = record { type = ty; steps = steps; address = outer.address } in
+        let at_present = moment outer.root.contents new (facts pointer) in
+        let active =
+          is_active tag at at_present tested outer.holds.0 outer.fits.tag_fits
+            (field_facts declarations named variant index inner found).1 in
+        record {
+          position = outer.position;
+          in_scope = outer.in_scope;
+          root = outer.root;
+          address = outer.address + offset_in declarations ty variant index;
+          fits = outer.fits.fields_fit variant index inner found;
+          laid = (field_facts declarations named variant index inner found).0;
+          ends = omega only (outer.ends, field_ends declarations named variant index inner found);
+          uses = λ x uses. outer.uses x (inr (variant, index, uses));
+          holds = outer.holds.1 variant index inner active found;
+          finds = λ next.
+              outer.finds (with_field it.frame.context old variant index next)
+              ∙ field_is_found declarations named it.frame.context.environment old variant index
+                  outer.root.id outer.address inner next found;
+          finds_too = λ next.
+              outer.finds_too (with_field it.frame.context new variant index next)
+              ∙ field_is_found declarations named it.frame.context.environment new variant index
+                  outer.root.id outer.address inner next found;
+          in_structs = structs_inside tag at outer.root.contents active outer.in_structs;
+          lifts = λ i deeper.
+              outer.lifts i
+                (goes_out tag at outer.root.contents active outer.in_structs i found deeper);
+          narrows = λ i within staying.
+              goes_in tag at outer.root.contents active outer.fits outer.laid found i within (
+                outer.narrows i
+                  ((field_facts declarations named variant index inner found).2 outer.address i
+                    within)
+                  staying);
+          put_back = λ later same holds.
+              let around =
+                holds_around it.frame tag fields at variant index inner at_present later outer.fits
+                  outer.laid
+                  (λ x uses.
+                    (plan.parts_are_new pointer x outer.root.storage outer.root.is_promoted
+                      (outer.uses x uses)).1)
+                  found active outer.holds same holds in
+              outer.put_back later around.0 around.1;
+        }
+      where
+        is_active : (tag : Option Local) (at : Site) (now : Moment)
+            → not (is_some tag) || now.facts at.steps variant ≡ true
+            → TagHolds it.frame tag at now
+            → TagFits it.frame tag at.type
+            → variant < variant_count it.frame.context.declarations at.type
+            → IsActive it.frame tag at now.contents variant
+        is_active none _ _ _ _ one exists = omega only (one, exists)
+        is_active (some _) _ _ known holds _ _ = holds.1 variant known
+
+        without_place : (part : Part) → HasNoPlace part → InStructs part
+        without_place stays never = absurd never
+        without_place (split none inside) each = λ i. without_place (inside 0 i) (each 0 i)
+        without_place (split (some _) _) each = each
+        without_place (whole _) _ = tt
+        without_place no_part _ = tt
+
+        structs_inside : (tag : Option Local) (at : Site) (contents : Bytes)
+            → IsActive it.frame tag at contents variant
+            → InStructs (split tag fields)
+            → InStructs (fields variant index)
+        structs_inside none _ _ first each = rw first (each index)
+        structs_inside (some _) _ _ _ each =
+            without_place (fields variant index) (each variant index)
+
+        goes_out : (tag : Option Local) (at : Site) (contents : Bytes)
+            → IsActive it.frame tag at contents variant
+            → InStructs (split tag fields)
+            → (i : ℕ) → field_type it.frame.context.declarations at.type variant index ≡ some inner
+            → InStaying it.frame
+                (fields variant index)
+                (field_site it.frame at variant index inner)
+                i
+            → InStaying it.frame (split tag fields) at i
+        goes_out none _ _ first _ _ has deeper = (index, inner, rw first at has, rw first at deeper)
+        goes_out (some _) at _ _ each i _ deeper =
+            nothing_stays it.frame (fields variant index)
+              (field_site it.frame at variant index inner) i (each variant index) deeper
+
+        goes_in : (tag : Option Local) (at : Site) (contents : Bytes)
+            → IsActive it.frame tag at contents variant
+            → Fits it.frame (split tag fields) at.type
+            → IsLaid it.frame.context.declarations at.type
+            → field_type it.frame.context.declarations at.type variant index ≡ some inner
+            → (i : ℕ)
+            → Within it.frame.context.declarations inner
+                (field_site it.frame at variant index inner).address
+                i
+            → InStaying it.frame (split tag fields) at i
+            → InStaying it.frame
+                (fields variant index)
+                (field_site it.frame at variant index inner)
+                i
+        goes_in (some _) _ _ _ _ _ _ _ _ never = absurd never
+        goes_in none at _ first fits laid has i mine (j, other, found, deeper) =
+            let declarations = it.frame.context.declarations in
+            let named = split_is_named declarations at.type fits.can_split laid in
+            let theirs =
+              staying_is_within it.frame (fields 0 j) (field_site it.frame at 0 j other) i
+                (fits.fields_fit 0 j other found) (field_facts declarations named 0 j other found).0
+                deeper in
+            let own = rw first at has in
+            let e =
+              one_field declarations named 0 j index at.address i other inner found own theirs
+                (rw first at mine) in
+            let is =
+              some-injective other inner
+                (sym found ∙ ap (field_type declarations at.type 0) e ∙ own) in
+            rw first (
+              coe 0 1
+                (k. InStaying it.frame (fields 0 (e k)) (field_site it.frame at 0 (e k) (is k)) i)
+                deeper)
+
+    pub focus : {pointer : Local} {place : Place} {steps : Steps} {part : Part} {ty : Concrete}
+        → Names it pointers facts pointer place steps part ty
+        → Focus it pointers facts now new old pointer place steps part ty
+    focus {pointer} (the_storage ty storage position in_scope promoted is_type) =
+        let root = matching.stored position pointer in_scope in
+        let e = some-injective root.storage storage (sym root.is_promoted ∙ promoted) in
+        let has_type : concrete it.frame.context ty ≡ some root.storage.type =
+          is_type ∙ ap some (ap (λ (s : Storage). s.type) (sym e)) in
+        subst
+          (λ (s : Storage).
+            Focus it pointers facts now new old pointer (deref (copy pointer) ty) [] s.part s.type)
+          e
+          (record {
+            position = position;
+            in_scope = in_scope;
+            root = root;
+            address = root.address;
+            fits = plan.fits pointer root.storage root.is_promoted;
+            laid = root.laid;
+            ends = root.ends;
+            uses = λ _ uses. uses;
+            holds = root.holds;
+            finds = λ _. simp (root.points, has_type);
+            finds_too = λ _. simp (root.same_pointer ∙ root.points, has_type);
+            in_structs = plan.in_structs pointer root.storage root.is_promoted;
+            lifts = λ _ staying. staying;
+            narrows = λ _ _ staying. staying;
+            put_back = λ _ _ holds. holds;
+          })
+    focus (a_field variant index inner names tested found) =
+        field_focus variant index inner (focus names) tested found
+    focus {pointer} (an_element {steps} {tag} {element} {count} {index} names moves) =
+        let outer = focus names in
+        let own =
+          field_focus 0 index element outer (untagged tag outer.fits.tag_fits)
+            (repeat_at element count index (stays_inside moves)) in
+        record {
+          position = own.position;
+          in_scope = own.in_scope;
+          root = own.root;
+          address = own.address;
+          fits = own.fits;
+          laid = own.laid;
+          ends = own.ends;
+          uses = own.uses;
+          holds = own.holds;
+          finds = λ next.
+              same_element it.frame.context old outer.root.id outer.address outer.laid outer.ends
+                outer.finds moves next
+              ∙ own.finds next;
+          finds_too = λ next.
+              same_element it.frame.context new outer.root.id outer.address outer.laid outer.ends
+                outer.finds_too moves next
+              ∙ own.finds_too next;
+          in_structs = own.in_structs;
+          lifts = own.lifts;
+          narrows = own.narrows;
+          put_back = own.put_back;
+        }
+      where
+        untagged : (tag : Option Local)
+            → TagFits it.frame tag (array_of element count)
+            → not (is_some tag) || facts pointer steps 0 ≡ true
+        untagged none _ = refl
+        untagged (some _) fits = absurd (false≢true fits.0)

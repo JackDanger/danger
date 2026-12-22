@@ -1,0 +1,293 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Division and remainder of 128-bit integers, with their signs.
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, bit, wrap
+from Rattle.x64_refinement.specs.Instructions use R10, R11, R8, R9, Rax, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Long use
+    DivideMagnitudes, LongQuotient, LongRemainder, SaturateQuotient, is_saturating
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, at_address, go
+from Rattle.x64_refinement.specs.Lemmas.Copies use by_when
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Division use both, run_divide_naturals
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Negating use mask_of, negated_if, run_negate_if
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Registers use is_long_result, wraps
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use
+    HasOperands, HasWords, WithPair, run_sign_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-rem
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use
+    fill, is_negative, long, long_ends, negative_by_top, word
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, magnitude, negsuc, pos, ℤ, ◌%ℤ◌, ◌/ℤ◌
+from RattleLanguage.Operators use clamp, int_result, quotient
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Mode, Operand, i128, saturating, u128
+from RattleLanguage.Value use Value, fits, int
+from RattleMachine.Thread use Computation
+from native.Bool use leb
+from native.Nat use div-le_self
+from std.Bool use Bool, cond, false, true, xor, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev is_below_zero : ℤ → Bool
+is_below_zero n = ltb_ℤ n (pos 0)
+
+sign_mask : (signed : Bool) (n : ℤ)
+    → fits (long signed) n ≡ true
+    → fill signed (word n 1) ≡ mask_of (is_below_zero n)
+sign_mask signed n does_fit =
+    ap mask_of (sym (negative_by_top signed 1 n (long_ends signed n does_fit)))
+
+without_sign : (n : ℤ) → negated_if (is_below_zero n) n ≡ pos (magnitude n)
+without_sign (pos n) = let test : is_below_zero (pos n) ≡ false = grind_qf only in rw test
+without_sign (negsuc n) = let test : is_below_zero (negsuc n) ≡ true = grind_qf only in rw test
+
+is_small : (signed : Bool) (n : ℤ) → fits (long signed) n ≡ true → magnitude n < 2 ^ 128
+is_small true (pos _) does_fit = grind_qf only does_fit
+is_small _ (pos _) does_fit = grind_qf only does_fit
+is_small _ (negsuc _) does_fit = grind_qf only does_fit
+
+masks_differ : (x y : Bool) → bit_xor (mask_of x) (mask_of y) ≡ mask_of (xor x y)
+unfolding xor
+masks_differ true true = refl
+masks_differ true false = refl
+masks_differ false true = refl
+masks_differ false false = refl
+
+signs : (m n : ℕ) → (is_below_zero (pos m) ≡ false) × (is_below_zero (negsuc n) ≡ true)
+signs _ _ = grind_qf only
+
+signed_quotient : (a b : ℤ)
+    → negated_if (xor (is_below_zero a) (is_below_zero b)) (pos (magnitude a / magnitude b))
+      ≡ a /ℤ b
+unfolding xor
+signed_quotient (pos m) (pos n) = rw ((signs m 0).0, (signs n 0).0)
+signed_quotient (pos m) (negsuc n) = rw ((signs m n).0, (signs m n).1)
+signed_quotient (negsuc m) (pos n) = rw ((signs n m).0, (signs n m).1)
+signed_quotient (negsuc m) (negsuc n) = rw ((signs 0 m).1, (signs 0 n).1)
+
+signed_remainder :
+    (a b : ℤ) → negated_if (is_below_zero a) (pos (magnitude a % magnitude b)) ≡ a %ℤ b
+signed_remainder (pos m) _ = rw (signs m 0).0
+signed_remainder (negsuc m) _ = rw (signs 0 m).1
+
+has_divisor : (b : ℤ) (if_none : Option Value) {result : Value}
+    → cond (eqb_ℤ b (pos 0)) none if_none ≡ some result
+    → (0 < magnitude b) × (if_none ≡ some result)
+has_divisor (pos zero) _ gives = absurd (cc only gives)
+has_divisor (pos (suc n)) _ gives =
+    let test : eqb_ℤ (pos (suc n)) (pos 0) ≡ false = grind_qf only in (omega only, rw test at gives)
+has_divisor (negsuc n) _ gives =
+    let test : eqb_ℤ (negsuc n) (pos 0) ≡ false = grind_qf only in (omega only, rw test at gives)
+
+natural_fits : (a b : ℤ) → fits u128 a ≡ true → fits u128 b ≡ true → clamp u128 (a /ℤ b) ≡ a /ℤ b
+natural_fits (pos m) (pos n) p _ =
+    let test : fits u128 (pos (m / n)) ≡ true = grind_qf only (p, div-le_self m n) in rw test
+natural_fits (negsuc _) _ p _ = absurd (grind_qf only p)
+natural_fits _ (negsuc _) _ q = absurd (grind_qf only q)
+
+fits-clamp : (signed : Bool) (n : ℤ) → fits (long signed) (clamp (long signed) n) ≡ true
+fits-clamp true n = grind_qf only
+fits-clamp false n = grind_qf only
+
+abbrev Saturated : (x y more : ℕ) → ℤ → Type 0
+Saturated x y more =
+    HasWords (wrap (x + more + 0)) (wrap (y + more + bit (leb (2 ^ 64) (x + more + 0))))
+
+by_masks :
+    (x y : Bool) → bit_and (mask_of x) (bit_xor (mask_of y) (2 ^ 64 - 1)) ≡ cond y 0 (mask_of x)
+by_masks true true = refl
+by_masks true false = refl
+by_masks false true = refl
+by_masks false false = refl
+
+saturates_by_size : (differ : Bool) (size : ℕ)
+    → size ≤ 2 ^ 127
+    → let q = negated_if differ (pos size) in
+      Saturated (word q 0) (word q 1) (cond differ 0 (fill true (word q 1))) (clamp i128 q)
+saturates_by_size true zero _ = (refl, refl)
+saturates_by_size true (suc _) is_near = grind_qf only is_near
+saturates_by_size false _ is_near = grind_qf only is_near
+
+at_most_half : (n : ℤ) → fits i128 n ≡ true → magnitude n ≤ 2 ^ 127
+at_most_half (pos _) does_fit = grind_qf only does_fit
+at_most_half (negsuc _) does_fit = grind_qf only does_fit
+
+natural_words : (high low n : ℕ)
+    → (low < 2 ^ 64) × (high < 2 ^ 64)
+    → high * 2 ^ 64 + low ≡ n
+    → HasWords low high (pos n)
+natural_words _ _ _ are_words same = omega only (are_words, same)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (signed : Bool) (a b : ℤ)
+    (left right : Operand)
+    (operands : HasOperands scope locals h s signed left right a (long signed) b) where
+  run_divide_magnitudes :
+      DivideMagnitudes signed at from to
+      → 0 < magnitude b
+      → ((t : Core)
+          → kept t ≡ kept s
+          → (t.register R10 ≡ mask_of (is_below_zero a))
+            × (t.register R11 ≡ mask_of (is_below_zero b))
+          → HasWords (t.register Rax) (t.register Rdx) (pos (magnitude a / magnitude b))
+          → HasWords (t.register Rsi) (t.register Rdi) (pos (magnitude a % magnitude b))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_divide_magnitudes code is_positive rest =
+      let signs = code.first in
+      let first_mask : fill signed (s.register Rdx) ≡ mask_of (is_below_zero a) =
+        ap (fill signed) operands.first.has_words.1 ∙ sign_mask signed a operands.first.does_fit in
+      let second_mask : fill signed (s.register R9) ≡ mask_of (is_below_zero b) =
+        ap (fill signed) operands.has_words.1 ∙ sign_mask signed b operands.does_fit in
+      run_sign_of at _ R10 Rdx signed signs.first λ _.
+        run_sign_of at _ R11 R9 signed signs.rest.first λ _.
+          run_negate_if at _ Rax Rdx R10 _ a signs.rest.rest.first tt operands.first.has_words
+            first_mask
+            λ t first has_dividend.
+              run_negate_if at _ R8 R9 R11 _ b signs.rest.rest.rest tt
+                (first.others R8 refl ∙ operands.has_words.0,
+                  first.others R9 refl ∙ operands.has_words.1)
+                (first.others R11 refl ∙ second_mask)
+                λ u second has_divisor.
+                  let dividend : both Rdx Rax u ≡ magnitude a =
+                    omega only (rw (without_sign a) at has_dividend, second.others Rax refl,
+                      second.others Rdx refl, is_small signed a operands.first.does_fit) in
+                  let divisor : both R9 R8 u ≡ magnitude b =
+                    omega only
+                      (rw (without_sign b) at has_divisor, is_small signed b operands.does_fit) in
+                  run_divide_naturals at to code.rest
+                    (λ v divided has. assuming λ _ words.
+                      rest v (divided.keeps ∙ second.keeps ∙ first.keeps)
+                        (divided.others R10 refl
+                            ∙ second.others R10 refl
+                            ∙ first.others R10 refl
+                            ∙ first_mask,
+                          divided.others R11 refl
+                            ∙ second.others R11 refl
+                            ∙ first.others R11 refl
+                            ∙ second_mask)
+                        (natural_words _ _ _ (words.register Rax, words.register Rdx)
+                          (rw (dividend, divisor) at has.0))
+                        (natural_words _ _ _ (words.register Rsi, words.register Rdi)
+                          (rw (dividend, divisor) at has.1)))
+                    (omega only (divisor, is_positive))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (result : Value)
+    (rest : WithPair scope locals h aim tree to result) where
+  run_saturate_quotient : (differ : Bool) (size : ℕ)
+      → SaturateQuotient at from to
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → size ≤ 2 ^ 127
+      → HasWords (s.register Rax) (s.register Rdx) (negated_if differ (pos size))
+      → s.register R10 ≡ mask_of differ
+      → some (int i128 (clamp i128 (negated_if differ (pos size)))) ≡ some result
+      → At aim tree h from s
+  run_saturate_quotient differ size code ready is_near has_words has_mask gives =
+      let q = negated_if differ (pos size) in
+      run_sign_of at _ R8 Rdx true code.first λ _. go code.rest.first tt tt refl (
+        go code.rest.rest.first tt tt refl (
+          go code.rest.rest.rest.first tt tt refl (
+            go code.rest.rest.rest.rest.first tt tt refl (
+              go code.rest.rest.rest.rest.rest refl tt refl (
+                rest _ ready (
+                  is_long_result _ _ _ true result _ gives (fits-clamp true q) (
+                    rw (has_words.0, has_words.1, has_mask,
+                        by_masks (is_negative true (word q 1)) differ)
+                      (saturates_by_size differ size is_near))))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (a b : ℤ) (result : Value)
+    (left right : Operand) (rest : WithPair scope locals h aim tree to result) where
+  unsaturated : (mode : Mode) (signed : Bool) (t : Core)
+      → HasOperands scope locals h s signed left right a (long signed) b
+      → signed && is_saturating mode ≡ false
+      → int_result mode (long signed) (a /ℤ b) ≡ some result
+      → Ready scope scope.bottom locals h.shared (kept t)
+      → HasWords (t.register Rax) (t.register Rdx) (a /ℤ b)
+      → At aim tree h to t
+  unsaturated saturating true _ _ never _ _ _ = absurd (cc only never)
+  unsaturated saturating false t operands _ gives ready has_words =
+      let same = natural_fits a b operands.first.does_fit operands.does_fit in
+      rest t ready
+        (is_long_result _ _ _ false result _ gives (fits-clamp false (a /ℤ b)) (rw same has_words))
+  unsaturated mode signed t _ _ gives ready has_words =
+      rest t ready (wraps _ _ _ signed result mode _ gives (λ same. cc only same) has_words)
+
+  saturated : (mode : Mode) (signed : Bool) (start : ℕ) (t : Core)
+      → HasOperands scope locals h s signed left right a (long signed) b
+      → signed && is_saturating mode ≡ true
+      → int_result mode (long signed) (a /ℤ b) ≡ some result
+      → Ready scope scope.bottom locals h.shared (kept t)
+      → (let differ = xor (is_below_zero a) (is_below_zero b) in
+          HasWords
+            (t.register Rax)
+            (t.register Rdx)
+            (negated_if differ (pos (magnitude a / magnitude b)))
+          × (t.register R10 ≡ mask_of differ))
+      → SaturateQuotient at start to
+      → At aim tree h start t
+  saturated saturating true start _ operands _ gives ready has code =
+      run_saturate_quotient at start to result rest _ _ code ready
+        (omega only
+          (at_most_half a operands.first.does_fit, div-le_self (magnitude a) (magnitude b)))
+        has.0 has.1 (rw (signed_quotient a b) gives)
+  saturated saturating false _ _ _ never _ _ _ _ = absurd (cc only never)
+  saturated _ true _ _ _ never _ _ _ _ = absurd (cc only never)
+  saturated _ false _ _ _ never _ _ _ _ = absurd (cc only never)
+
+  mod _ (signed : Bool)
+      (operands : HasOperands scope locals h s signed left right a (long signed) b) where
+    pub run_quotient : (mode : Mode)
+        → LongQuotient mode signed at from to
+        → quotient mode (long signed) a b ≡ some result
+        → At aim tree h from s
+    run_quotient mode code gives =
+        let (is_positive, is_result) = has_divisor b _ gives in
+        let differ = xor (is_below_zero a) (is_below_zero b) in
+        run_divide_magnitudes at from _ signed a b left right operands code.first is_positive
+          λ t keeps masks has_quotient _.
+            let has_mask : bit_xor (t.register R10) (t.register R11) ≡ mask_of differ =
+              rw (masks.0, masks.1) (masks_differ _ _) in
+            go code.rest.first tt tt refl (
+              run_negate_if at _ Rax Rdx R10 differ (pos (magnitude a / magnitude b))
+                code.rest.rest.first tt has_quotient has_mask
+                λ u changes has.
+                  let ready =
+                    subst⁻¹ (Ready scope scope.bottom locals h.shared) (changes.keeps ∙ keeps)
+                      operands.first.ready in
+                  by_when (signed && is_saturating mode) _ at _ to code.rest.rest.rest
+                    (λ is_not ends. at_address ends (
+                      unsaturated mode signed u operands is_not is_result ready
+                        (rw (signed_quotient a b) at has)))
+                    λ is.
+                      saturated mode signed _ u operands is is_result ready
+                        (has, changes.others R10 refl ∙ has_mask))
+
+    pub run_remainder : (mode : Mode)
+        → LongRemainder signed at from to
+        → bind (quotient mode (long signed) a b) (λ _. some (int (long signed) (a %ℤ b)))
+          ≡ some result
+        → At aim tree h from s
+    run_remainder mode code gives =
+        let (_, divides, is_result) = bind_found (quotient mode (long signed) a b) _ gives in
+        run_divide_magnitudes at from _ signed a b left right operands code.first
+          (has_divisor b _ divides).0
+          λ t keeps masks _ has_remainder. go code.rest.first tt tt refl (
+            go code.rest.rest.first tt tt refl (
+              run_negate_if at to Rax Rdx R10 (is_below_zero a) (pos (magnitude a % magnitude b))
+                code.rest.rest.rest tt has_remainder masks.0
+                λ u changes has.
+                  rest u
+                    (subst⁻¹ (Ready scope scope.bottom locals h.shared) (changes.keeps ∙ keeps)
+                      operands.first.ready)
+                    (is_long_result _ _ _ signed result _ is_result
+                      (fits-rem (long signed) a b operands.first.does_fit)
+                      (rw (signed_remainder a b) at has))))

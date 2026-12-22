@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code for one line, a step at a time. A step starts where some registers of each file are in use,
+-- and may take new ones. It relates the registers before it to those after it, so steps are joined
+-- with no regard to how each is spelled.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.mid.specs.Graph use Line
+from Rattle.mid.specs.Meaning use Effect, Regs as Words, effect, operand
+from Rattle.mid.types use Inst as MidInst, Operand
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Selected use Fit, Live, Past, Runs
+from Rattle.wide_low.specs.Meaning use Regs
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Run use AreBytes, Mem
+from RattleLemmas.Tests use Passes
+from std.Bool use Bool
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- what stays while a line is selected: the file of each register of Mid, the words below the area,
+-- and the lines before
+pub record Scene : Type 0 where
+  pub class : ℕ → Class
+  pub outgoing : ℕ
+  pub earlier : List Line
+
+-- Mid's side of a moment
+pub record Above : Type 0 where
+  pub scene : Scene
+  pub area : ℕ
+  pub regs : Words
+  pub memory : Mem
+
+-- Low's side: the registers, of which those below n, and the vector ones below x, are in use
+pub record Below {O C : Type 0} (τ : Target O C) : Type 0 where
+  pub regs : Regs τ
+  pub n : ℕ
+  pub x : ℕ
+
+abbrev pub above : Scene → ℕ → Words → Mem → Above
+above v area ρ m = record { scene = v; area = area; regs = ρ; memory = m }
+
+abbrev pub word_of : Above → Operand → ℕ
+word_of u a = operand u.regs a
+
+-- the vector registers of the machine itself, which no register of Mid lives in
+abbrev pub RealV : {O C : Type 0} → Target O C → ℕ → Type 0
+RealV τ g = g < τ.first
+
+mod _ {O C : Type 0} {τ : Target O C} where
+  abbrev pub under : Regs τ → ℕ → ℕ → Below τ
+  under t n x = record { regs = t; n = n; x = x }
+
+  -- a register in use holds the word: a general one whole, and a vector one in its low half
+  abbrev pub Has : ℕ → ℕ → Below τ → Type 0
+  Has g v w = (g < w.n) × (w.regs.gpr g ≡ v)
+
+  abbrev pub HasV : ℕ → ℕ → Below τ → Type 0
+  HasV g v w = (g < w.x) × (w.regs.vec g % 2 ^ 64 ≡ v)
+
+  abbrev pub HasHigh : ℕ → ℕ → Below τ → Type 0
+  HasHigh g v w = (g < w.x) × (w.regs.vec g / 2 ^ 64 ≡ v)
+
+  -- the register r of Mid holds the word, where k gives the classes
+  abbrev pub HasIn : (ℕ → Class) → Class → ℕ → ℕ → Below τ → Type 0
+  HasIn k Class.Int r v w = Has (τ.first + r) v w
+  HasIn k Class.Float r v w = HasV (τ.first + r) v w
+  HasIn k Class.Low r v w = HasV (τ.first + r) v w
+  HasIn k Class.High r v w = k (r - 1) ≡ Class.Low → HasHigh (τ.first + (r - 1)) v w
+
+  -- w' has what w has in the registers that were in use but for the general ones of A and the
+  -- vector ones of B, and in the flags if fl says so
+  pub record Moved (fl : Bool) (A B : ℕ → Type 0) (w w' : Below τ) : Type 0 where
+    pub more : w.n ≤ w'.n
+    pub more_vectors : w.x ≤ w'.x
+    pub general : (g : ℕ) → g < w.n → ¬ (A g) → w'.regs.gpr g ≡ w.regs.gpr g
+    pub vector : (g : ℕ) → g < w.x → ¬ (B g) → w'.regs.vec g ≡ w.regs.vec g
+    pub arguments : (k : ℕ) → w'.regs.ins k ≡ w.regs.ins k
+    pub outgoing : (k : ℕ) → w'.regs.outs k ≡ w.regs.outs k
+    pub flags : Passes fl → w'.regs.flags ≡ w.regs.flags
+
+  abbrev pub Later : Bool → Below τ → Below τ → Type 0
+  Later fl = Moved fl (λ g. ⊥) λ g. ⊥
+
+  abbrev pub But : Bool → ℕ → Below τ → Below τ → Type 0
+  But fl d = Moved fl (λ g. g ≡ d) λ g. ⊥
+
+  abbrev pub ButV : Bool → ℕ → Below τ → Below τ → Type 0
+  ButV fl d = Moved fl (λ g. ⊥) λ g. g ≡ d
+
+  abbrev pub Scratch : Bool → Below τ → Below τ → Type 0
+  Scratch fl = Moved fl (λ g. ⊥) (RealV τ)
+
+mod _ {O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- what holds at every moment
+  pub record Now (u : Above) (w : Below τ) : Type 0 where
+    pub happened : Past χ.floats u.area u.scene.earlier u.regs u.memory
+    pub real : (τ.first ≤ w.n) × (τ.first ≤ w.x)
+    pub stack : (w.regs.gpr τ.isa.sp + 8 * u.scene.outgoing) % 2 ^ 64 ≡ u.area
+    pub fit : Fit w.regs
+    pub bytes : AreBytes u.memory.at
+
+  abbrev pub Values : Live → Above → Below τ → Type 0
+  Values live u w = (r : ℕ) → Passes (live r) → HasIn u.scene.class (u.scene.class r) r (u.regs r) w
+
+  -- a step: its scene, the registers of Mid that it reads, how many registers are in use before and
+  -- after, and its code
+  pub record Step : Type 0 where
+    pub scene : Scene
+    pub live : Live
+    pub n : ℕ
+    pub x : ℕ
+    pub n' : ℕ
+    pub x' : ℕ
+    pub code : List (Inst O)
+
+-- where P holds the code runs, and leaves R
+pub record Emits {O C : Type 0} {τ : Target O C} {χ : Chip τ} (s : Step χ)
+    (P : Above → Below τ → Type 0) (R : Above → Below τ → Below τ → Mem → Type 0) : Type 0 where
+  pub run : (area : ℕ) (ρ : Words) (m : Mem) (t : Regs τ)
+      → Now χ (above s.scene area ρ m) (under t s.n s.x)
+      → Values χ s.live (above s.scene area ρ m) (under t s.n s.x)
+      → P (above s.scene area ρ m) (under t s.n s.x)
+      → Runs s.code t m
+          λ t' m'. R (above s.scene area ρ m) (under t s.n s.x) (under t' s.n' s.x') m'
+
+-- ---- what the steps leave
+mod _ {O C : Type 0} {τ : Target O C} where
+  abbrev pub Always : Above → Below τ → Type 0
+  Always u w = Unit {0}
+
+  -- only new registers are written
+  pub record Readied (fl : Bool) (R : Above → Below τ → Below τ → Type 0) (u : Above)
+      (w w' : Below τ) (m' : Mem) : Type 0 where
+    pub memory : m' ≡ u.memory
+    pub later : Later fl w w'
+    pub says : R u w w'
+
+  -- new registers and real vector registers are written
+  pub record Scratched (fl : Bool) (R : Above → Below τ → Below τ → Type 0) (u : Above)
+      (w w' : Below τ) (m' : Mem) : Type 0 where
+    pub memory : m' ≡ u.memory
+    pub later : Scratch fl w w'
+    pub says : R u w w'
+
+  -- and the general register g, or the vector one, whose word R speaks of
+  pub record Setting (fl : Bool) (g : ℕ) (R : Above → Below τ → ℕ → Type 0) (u : Above)
+      (w w' : Below τ) (m' : Mem) : Type 0 where
+    pub memory : m' ≡ u.memory
+    pub but : But fl g w w'
+    pub says : R u w (w'.regs.gpr g)
+
+  pub record SettingV (fl : Bool) (g : ℕ) (R : Above → Below τ → ℕ → Type 0) (u : Above)
+      (w w' : Below τ) (m' : Mem) : Type 0 where
+    pub memory : m' ≡ u.memory
+    pub but : ButV fl g w w'
+    pub says : R u w (w'.regs.vec g % 2 ^ 64)
+
+-- the line is not stuck
+abbrev pub Acts : MidInst → Above → Type 0
+Acts i u = (e : Effect) × (effect u.area u.regs u.memory i ≡ some e)

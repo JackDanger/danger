@@ -1,0 +1,330 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! `layout`'s `Types`, and what keeps its handles from one step to the next.
+
+ghost {
+  from Rattle.interpreter.specs.Holding use
+    AreKept, CanCall, Fits, Grows, HasCount, HasShape, IsField, IsLaidOut, IsSettled, IsViewed,
+    IsWithin, Knows, Names, Owns, Sized
+};
+ghost { from Rattle.layout.specs.Interpreting use Known, Shows };
+ghost { from Rattle.layout.types use concrete-Concrete as Concrete, types-View as View };
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+use crate::choices::Choices;
+use crate::language::value::{Callee, Pointer, Symbol, Value};
+use crate::machine::symbols::Symbols;
+use crate::machine::world::Spawned;
+use crate::outcome::Fault;
+use base::ItemId;
+use layout::{Concrete, Environment, Error, ItemMap, Layout, Shape, Tag, View};
+use mir::{Declaration, Form, Generics, TypeDefinition};
+use std::marker::Model;
+
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Types<'a, level l> logic l {
+    known: layout::Types<'a>,
+    symbols: Symbols,
+    /// The thread that the last statement spawned.
+    spawned: Option<Spawned>,
+    /// What the entry returned.
+    returned: Option<Value>,
+    max_elements: u64,
+    ghost invariant: {
+        (AreKept {l}) known symbols spawned returned
+    },
+}
+
+impl<'a> Model for Types<'a> {
+    ghost Value = { Known };
+
+    ghost Types = {
+        λ known symbols spawned returned max_elements. known
+    };
+}
+
+impl<'a> Types<'a> {
+    pub(crate) fn new(items: &'a ItemMap, max_elements: u64) -> Self {
+        Types {
+            known: layout::Types::new(items),
+            symbols: Symbols::new(),
+            spawned: None,
+            returned: None,
+            max_elements,
+        }
+    }
+
+    /// What a pointer to a function or a table names.
+    pub(crate) fn symbol_of(&self, pointer: Pointer) -> Option<&Symbol> {
+        self.symbols.symbol(pointer)
+    }
+
+    pub(crate) fn max_elements(&self) -> u64 {
+        self.max_elements
+    }
+
+    pub(crate) fn declaration(&self, id: ItemId) -> Option<Declaration<'a>> {
+        self.known.declaration(id)
+    }
+
+    /// Only a struct or an enum has one.
+    pub(crate) fn definition<level l>(&self, ty: Concrete) -> Option<TypeDefinition<'a>>
+        logic l
+        requires { (Owns {l}) self.now ty × (IsLaidOut {l}) self.now ty }
+    {
+        let View::Instance(id) = self.known.view(ty) else {
+            return None;
+        };
+        match self.known.declaration(id) {
+            Some(Declaration::Type(definition)) => Some(definition),
+            _ => unreachable!(),
+        }
+    }
+
+    /// A union's: any bytes are a value of it, as of a `maybe_uninit`.
+    pub(crate) fn is_overlaid<level l>(&self, ty: Concrete) -> bool
+        logic l
+        requires { (Owns {l}) self.now ty × (IsLaidOut {l}) self.now ty }
+    {
+        matches!(self.definition(ty), Some(it) if it.repr.form == Form::Overlaid)
+    }
+
+    pub(crate) fn view<level l>(&self, handle: Concrete) -> View
+        logic l
+        requires { (Owns {l}) self.now handle }
+        ensures viewed { (IsViewed {l}) self.now handle result }
+        ensures shows { Shows self.now handle result }
+    {
+        self.known.show();
+        self.known.view(handle)
+    }
+
+    pub(crate) fn shape<level l>(&self, ty: Concrete) -> &Shape
+        logic l
+        requires { (HasShape {l}) self.now ty }
+    {
+        self.known.kept_shape(ty)
+    }
+
+    /// Does nothing, but tells the caller's proof that a type with fields has a shape.
+    pub(crate) fn has_shape<level l>(&self, ty: Concrete)
+        logic l
+        ensures {
+            (variant count : ℕ)
+            → (HasCount {l}) self.now ty variant count
+            → (IsLaidOut {l}) self.now ty
+            → (HasShape {l}) self.now ty
+        }
+    {
+        self.known.show();
+    }
+
+    pub(crate) fn tag<level l>(&self, ty: Concrete) -> Tag
+        logic l
+        requires { (HasShape {l}) self.now ty }
+        ensures { (IsWithin {l}) self.now ty result.offset result.size }
+    {
+        self.known.show();
+        self.known.kept_shape(ty).tag()
+    }
+
+    pub(crate) fn variant_of_tag<level l>(&self, ty: Concrete, number: u64) -> Option<u32>
+        logic l
+        requires { (HasShape {l}) self.now ty }
+        ensures { IfSome result λ variant. (count : ℕ) × (HasCount {l}) self.now ty variant count }
+    {
+        self.known.show();
+        self.known.kept_shape(ty).variant_of_tag(number)
+    }
+
+    pub(crate) fn field_count<level l>(&self, ty: Concrete, variant: u32) -> Option<u64>
+        logic l
+        requires { (HasShape {l}) self.now ty }
+        ensures counted { IfSome result ((HasCount {l}) self.now ty variant) }
+        ensures found { (count : ℕ) → (HasCount {l}) self.now ty variant count → is_some result ≡ true }
+    {
+        self.known.show();
+        self.known.kept_shape(ty).field_count(variant)
+    }
+
+    /// A field's offset and type.
+    pub(crate) fn field<level l>(
+        &self,
+        ty: Concrete,
+        variant: u32,
+        index: u64,
+    ) -> Option<(u64, Concrete)>
+        logic l
+        requires { (HasShape {l}) self.now ty }
+        ensures inside { IfSome result ((IsField {l}) self.now ty) }
+        ensures found {
+            (count : ℕ)
+            → (HasCount {l}) self.now ty variant count
+            → (is_some result ≡ true) ↔ (index < count)
+        }
+    {
+        self.known.show();
+        self.known.kept_shape(ty).field(variant, index)
+    }
+
+    pub(crate) fn argument_count<level l>(&self, witness: Concrete) -> Result<usize, Error>
+        logic l
+        requires { (Owns {l}) self.now witness }
+    {
+        self.known.argument_count(witness)
+    }
+
+    pub(crate) fn argument<level l>(&self, witness: Concrete, index: u32) -> Result<Concrete, Error>
+        logic l
+        requires { (Owns {l}) self.now witness }
+        ensures { IfOk result ((Owns {l}) self.now) }
+    {
+        self.known.argument(witness, index)
+    }
+
+    pub(crate) fn arguments_of<level l>(&self, handle: Concrete) -> Vec<Concrete>
+        logic l
+        requires { (Owns {l}) self.now handle }
+        ensures { All ((Owns {l}) self.now) result }
+    {
+        self.known.arguments_of(handle)
+    }
+
+    pub(crate) fn array<level l>(&mut self, element: Concrete, length: u64) -> Concrete
+        logic l
+        requires { (Owns {l}) self.old element }
+        ensures grows { (Grows {l}) self.old self.new }
+        ensures value { (Owns {l}) self.new result × (HasCount {l}) self.new result 0 length }
+    {
+        self.known.array(element, length)
+    }
+
+    pub(crate) fn simd<level l>(&mut self, lane: Concrete, count: u64) -> Concrete
+        logic l
+        requires { (Owns {l}) self.old lane }
+        ensures grows { (Grows {l}) self.old self.new }
+        ensures value { (Owns {l}) self.new result × (HasCount {l}) self.new result 0 count }
+    {
+        self.known.simd(lane, count)
+    }
+
+    pub(crate) fn part<level l>(&mut self, witness: Concrete, index: u32) -> Result<Concrete, Error>
+        logic l
+        requires { (Owns {l}) self.old witness }
+        ensures grows { (Grows {l}) self.old self.new }
+        ensures value { IfOk result ((Owns {l}) self.new) }
+    {
+        self.known.part(witness, index)
+    }
+
+    pub(crate) fn method<level l>(
+        &mut self,
+        witness: Concrete,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Result<(ItemId, Vec<Concrete>), Error>
+        logic l
+        requires { (Owns {l}) self.old witness }
+        ensures grows { (Grows {l}) self.old self.new }
+        ensures value { IfOk result λ it. All ((Owns {l}) self.new) it.1 }
+    {
+        self.known.method(witness, trait_id, index)
+    }
+
+    pub(crate) fn layout<level l>(&mut self, ty: Concrete) -> Result<Layout, Error>
+        logic l
+        requires { (Owns {l}) self.old ty }
+        ensures grows { (Grows {l}) self.old self.new }
+        ensures value { IfOk result λ it. (IsLaidOut {l}) self.new ty × (Sized {l}) self.new ty it.size }
+        ensures element {
+            (element : Concrete) (count : ℕ)
+            → Shows self.old ty (View.Array element count)
+            → 0 < count
+            → OnOk result ((IsLaidOut {l}) self.new element)
+        }
+    {
+        let found = self.known.layout(ty);
+        self.known.show();
+        found
+    }
+
+    pub(crate) fn instantiate<level l>(
+        &mut self,
+        generics: &Generics<'_>,
+        arguments: &[Concrete],
+    ) -> Result<Environment, Error>
+        logic l
+        requires { All ((Owns {l}) self.old) arguments.now }
+        ensures grows { (Grows {l}) self.old self.new }
+        ensures value { IfOk result ((Knows {l}) self.new) }
+    {
+        self.known.instantiate(generics, arguments)
+    }
+
+    pub(crate) fn any_pointer<level l>(&mut self, symbol: Symbol, choices: &mut Choices) -> Pointer
+        logic l
+        requires { (Names {l}) self.old symbol }
+        ensures { self.new ≡ self.old }
+    {
+        self.symbols.any_pointer(symbol, choices)
+    }
+
+    pub(crate) fn as_callee<level l>(&self, pointer: Pointer) -> Result<Callee, Fault>
+        logic l
+        ensures { IfOk result ((CanCall {l}) self.now) }
+    {
+        self.symbols.as_callee(pointer)
+    }
+
+    pub(crate) fn as_c_callee<level l>(&self, pointer: Pointer) -> Result<Callee, Fault>
+        logic l
+        ensures { IfOk result ((CanCall {l}) self.now) }
+    {
+        self.symbols.as_c_callee(pointer)
+    }
+
+    pub(crate) fn as_witness<level l>(&self, pointer: Pointer) -> Result<Concrete, Fault>
+        logic l
+        ensures { IfOk result ((Owns {l}) self.now) }
+    {
+        self.symbols.as_witness(pointer)
+    }
+
+    pub(crate) fn keep_spawned<level l>(&mut self, spawned: Spawned)
+        logic l
+        requires { (CanCall {l}) self.old spawned.callee }
+        ensures { self.new ≡ self.old }
+    {
+        self.spawned = Some(spawned);
+    }
+
+    pub(crate) fn take_spawned<level l>(&mut self) -> Option<Spawned>
+        logic l
+        ensures same { self.new ≡ self.old }
+        ensures value { IfSome result λ it. (CanCall {l}) self.new it.callee }
+    {
+        self.spawned.take()
+    }
+
+    pub(crate) fn keep_returned<level l>(&mut self, value: Value)
+        logic l
+        requires { (Fits {l}) self.old value × (IsSettled {l}) self.old value }
+        ensures { self.new ≡ self.old }
+    {
+        self.returned = Some(value);
+    }
+
+    pub(crate) fn take_returned<level l>(&mut self) -> Option<Value>
+        logic l
+        ensures same { self.new ≡ self.old }
+        ensures value { IfSome result λ it. (Fits {l}) self.new it × (IsSettled {l}) self.new it }
+    {
+        self.returned.take()
+    }
+}

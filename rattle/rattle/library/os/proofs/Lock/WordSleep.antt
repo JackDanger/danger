@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the claimer sleeps on a lock's word, and its excuse for trying again.
+mod WordSleep {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.os.crate.proofs.Lock.Promising {𝓁} use with_level
+from Rattle.os.crate.proofs.Lock.StatusOps {𝓁} use status_back, status_said
+from Rattle.os.crate.proofs.Lock.Statuses {𝓁} use carried_objective, carries_numbers
+from Rattle.os.crate.proofs.Lock.WordSteps {𝓁} use marks_are_closed, same_claimer
+from Rattle.os.specs.Lemmas.Lock.Basics {𝓁} use four_bytes, has_ledger, not_both
+from Rattle.os.specs.Lock.Promising use HasLevel, InOrder, MayBlock, fpromised, level_or_zero
+from Rattle.os.specs.Lock.Statuses use
+    Status, Writes, fcarried, is_mark, status_in, status_number, status_of, writes_in
+from Rattle.os.specs.Lock.Word use
+    Claimer, Holder, Terms, UnmarkedSince, Word, fclaimer, fexact_word, fleft_by, fprotocol,
+    fstill_held, fwatching, holder_futex, leaked, live, nobody, turn_debt
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Views use ⊆_trans, ◌⊆◌
+from RattleContracts.AtomicSteps {𝓁} use waiter_keeping, waiter_shows
+from RattleDenotation.Operations use Request, on_world
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Atom {𝓁} use has_promise, is_due, is_never_woken
+from RattleOwnership.Formula {𝓁} use fatom, ◌⋆◌
+from RattleOwnership.Formula.Binders use ftruth
+from RattleOwnership.Lifetime use ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use int_type, or_else, type_size
+from RattleSep.Derived {𝓁} use anything
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Blocking {𝓁} use WaitAccessor, timed_wait_rule, wait_freely, wait_in_bed
+from RattleSep.Operations.Ledger {𝓁} use
+    may_sleep_on, never_woken_objective, promise_objective, will_wake_objective
+from RattleSep.Operations.Ledger.Settling {𝓁} use forsaken_unheard
+from RattleSep.Operations.Requests {𝓁} use requesting
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.State.Messages {𝓁} use HoldNumbers, Position
+from RattleSep.State.Wait {𝓁} use AreNumbers, number_in
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, along, assoc, assuming, at_join, at_mono, at_split, comm, first, forget, from_view,
+    itself, mono, second, to_view, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right, or_objective
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, cases, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Fold use Allows, Fold, may_deadlock
+from RattleTriples.Memory {𝓁} use obligations
+from RattleTriples.Milestones {𝓁} use excused, heard, its_own, paid_for
+from RattleTriples.Obligations use
+    Futex, News, Obligation, Patience, PrecedesAll, Tells, is_kept, no_milestone
+from RattleTriples.Rule {𝓁} use Claim
+from RattleTriples.Triple {𝓁} use Triple
+from RattleTypes.Rules.Borrows {𝓁} use ghost
+from RattleTypes.Rules.Loans {𝓁} use on_ledger
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub in_order : (level : Option ℕ) (bound : ℕ) (f : Futex) (O : List Obligation)
+    → HasLevel level
+    → InOrder level bound O
+    → f.level ≡ level_or_zero level
+    → f.place ≤ bound
+    → PrecedesAll f O
+in_order none _ _ _ has _ _ _ = absurd has
+in_order (some _) _ _ [] _ _ _ _ = tt
+in_order (some level) bound f (_ ∷ rest) _ later is_level is_bounded =
+    (elim later.0 [
+      | inl above ↦ inl (omega only (above, is_level))
+      | inr (equal, after) ↦ inr (is_level ∙ equal, omega only (after, is_bounded))
+    ],
+      in_order (some level) bound f rest tt later.1 is_level is_bounded)
+
+pub leveled_or_free : (level : Option ℕ) (bound : ℕ) (fold : Fold) (O : List Obligation)
+    → MayBlock level fold
+    → InOrder level bound O
+    → HasLevel level ⊎ ((may_deadlock fold ≡ true) × (O ≡ []))
+leveled_or_free none _ _ _ may owes_nothing = inr (may, owes_nothing)
+leveled_or_free (some _) _ _ _ _ _ = inl tt
+
+abbrev pub patience_with : Word → Holder → Patience
+patience_with w (live d) = (is_kept (turn_debt w d), 0)
+patience_with _ (leaked credits) = (no_milestone, credits)
+patience_with _ nobody = (no_milestone, 0)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- To read a mark is to pass over every write since the last one.
+  passes_over :
+      (V : View) (since : ℕ) (passed : List Message) (found : Message) (older : List Message)
+      → true ≡ is_mark (status_in found)
+      → All (λ (m : Message). V m.access ≡ false) passed
+      → UnmarkedSince since (writes_in (passed ++ found ∷ older))
+      → V since ≡ false
+  passes_over _ _ [] _ _ marked _ unmarked = absurd (not_both marked unmarked.0)
+  passes_over V since (_ ∷ rest) found older marked unseen unmarked = elim unmarked.1 [
+    | inl e ↦ ap V (sym e) ∙ unseen.0
+    | inr earlier ↦ passes_over V since rest found older marked unseen.1 earlier
+  ]
+
+  abbrev pub with_frame : {p : Pointer} {P Q : Assertion} (F : Assertion)
+      → Objective F
+      → WaitAccessor p P Q
+      → WaitAccessor p (P ∗ F) (Q ∗ F)
+  with_frame F is_objective a = record {
+    Rest = λ V x. a.Rest V x ∗ F;
+    opens = λ V. by do
+      begin [ "outer", "mine" ]
+      have [ "mine" ] [ "mine", "frame" ] (at_split _ _ _ ⨾ mono itself (from_view _ is_objective))
+      update [ "outer", "mine" ] [ "word" ] (a.opens V)
+      x ← obtain "word" itself
+      facts ← obtain "word" itself
+      finish [ "word", "frame" ] (choosing _ x (choosing _ facts (assoc _ _ _)));
+    closes = λ V W x grows. by do
+      begin [ "word", "rest", "frame" ]
+      update [ "word", "rest" ] [ "outer", "mine" ] (a.closes V W x grows)
+      finish [ "outer", "mine", "frame" ]
+          (mono itself (mono itself (to_view W is_objective) ⨾ at_join _ _ _));
+  }
+
+  pub may_sleep_objective : (f : Futex) (woken : View) → Objective (may_sleep_on f woken)
+  may_sleep_objective _ _ =
+      or_objective
+        (exists_objective λ _.
+          or_objective (promise_objective _ _)
+            (exists_objective λ _. exists_objective λ _. will_wake_objective _ _))
+        (never_woken_objective _ _)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (w : Word) (T : Terms {𝓁}) where
+  while_marked : (h : Holder) (c : Claimer) (t : Status) (woken : View)
+      → HasLevel w.level
+      → true ≡ is_mark t
+      → true ≡ is_mark c.mark
+      → mean (fleft_by w T h c t) ⊢ may_sleep_on (holder_futex w h) woken
+  while_marked nobody _ t _ _ marked _ =
+      for_each λ e. absurd (not_both e (marks_are_closed t marked))
+  while_marked (leaked credits) _ _ _ has _ _ = for_each λ _.
+      with_level (fatom (is_never_woken (level_or_zero w.level) credits)) w.level has ⨾ on_right _
+  while_marked (live d) _ _ _ has marked is_watching = for_each λ z.
+      first _
+      ⨾ first _
+      ⨾ along (λ b. mean (fpromised w.level (turn_debt w d) b)) (sym (z.4 marked is_watching))
+      ⨾ with_level (fatom (has_promise (turn_debt w d) true)) w.level has
+      ⨾ choosing _ d.promised (on_left _)
+      ⨾ on_left _
+
+  wake_is_coming : (c : Claimer) (t : Status) (access : ℕ) (older : Writes) (woken : View)
+      → HasLevel w.level
+      → true ≡ is_mark c.mark
+      → ((since : ℕ) → UnmarkedSince since ((t, access) ∷ older) → ¬ (eqb since ⊆ woken))
+      → mean (fprotocol w T t access older) ∗ mean (fclaimer w T c)
+        ⊢ may_sleep_on (holder_futex w c.watched) woken
+  wake_is_coming c t access older woken has marked is_unseen = by do
+    from [ "word", "mine" ]
+    z ← obtain "word" itself
+    have [ "word" ] [ "_", "claimer", "rest" ] itself
+    e ← learn [ "claimer", "mine" ] (same_claimer w T z.1 c)
+    have [ "rest" ] [ "left", "watching" ]
+        (along (λ x. mean (fleft_by w T z.0 x t ⋆ fwatching w T z.0 x t access older)) e)
+    cases "watching" itself do
+      stands ← obtain "watching" itself
+      exact [ "left" ] (
+          while_marked z.0 c t woken has (marked ∙ ap is_mark (sym (stands marked).1)) marked
+          ⨾ along (λ h. may_sleep_on (holder_futex w h) woken) (stands marked).0)
+    moved ← obtain "watching" itself
+    exact [ "watching" ] (
+        with_level (fatom (is_due (turn_debt w moved.0) (eqb moved.1))) w.level has
+        ⨾ choosing _ (moved.0).promised
+            (choosing _ (eqb moved.1) (give (is_unseen moved.1 moved.3)) ⨾ on_right _)
+        ⨾ on_left _
+        ⨾ along (λ h. may_sleep_on (holder_futex w h) woken) moved.2)
+
+  if_it_sleeps :
+      (c : Claimer) (V woken : View) (messages : List Message)
+      (position : Position (join V woken) messages)
+      → HasLevel w.level
+      → true ≡ is_mark c.mark
+      → number_in position.found ≡ some (status_number c.mark)
+      → mean (fcarried w.pointer w.start (fprotocol w T) messages) ∗ mean (fclaimer w T c)
+        ⊢ may_sleep_on (holder_futex w c.watched) woken
+  if_it_sleeps _ _ _ [] _ _ _ _ = first _ ⨾ anything
+  if_it_sleeps c V woken (m ∷ older) position has marked is_expected = for_each_beside _ _ λ z.
+      let finds_mark : true ≡ is_mark (status_in position.found) =
+        marked
+        ∙ ap is_mark (sym (ap (λ n. status_of (or_else 0 n)) is_expected ∙ status_back c.mark)) in
+      mono itself (to_view _ (variable_objective _ _ _ _))
+      ⨾ at_join _ _ _
+      ⨾ at_mono _ (
+          wake_is_coming c z.0.0 m.access (writes_in older) woken has marked
+            λ since unmarked is_seen.
+              let unseen =
+                passes_over (join V woken) since position.passed position.found position.older
+                  finds_mark position.unseen
+                  (subst (UnmarkedSince since)
+                    (ap (λ t. (t, m.access) ∷ writes_in older)
+                        (sym (status_said w.pointer z.0.0 m z.0.1))
+                      ∙ ap writes_in position.parts)
+                    unmarked) in
+              not_both (sym ((⊆_trans is_seen (⊆_right V woken)).each since grind)) (sym unseen))
+      ⨾ from_view _ (may_sleep_objective _ _)
+
+  abbrev pub Sleeps : Claim → Token → Claimer → List Obligation → Type (𝓁 + 2)
+  Sleeps claim τ c O =
+      Triple claim
+        (((mean (fexact_word w T) ∗ alive τ ∗ emp) ∗ mean (fclaimer w T c))
+          ∗ obligations claim.thread O)
+        (requesting (Request.wait w.pointer (status_number c.mark) false))
+        λ _. (alive τ ∗ mean (fclaimer w T c)) ∗ obligations claim.thread O
+
+  pub sleeping_on_word : {claim : Claim} (τ : Token) (c : Claimer) ⦃allowed : Allows claim.fold (on_world (Request.wait w.pointer (status_number c.mark) false))⦄ (O : List Obligation)
+      → τ.lifetime ⊑ w.lifetime
+      → true ≡ is_mark c.mark
+      → (holder_futex w c.watched).place ≤ c.bound
+      → MayBlock w.level claim.fold
+      → InOrder w.level c.bound O
+      → Sleeps claim τ c O
+  sleeping_on_word {claim} τ c O lasts marked is_bounded may later =
+      let J = fcarried w.pointer w.start (fprotocol w T) in
+      let numbers : (messages : List Message) → mean (J messages) ⊢ truth (AreNumbers messages) =
+        λ messages.
+          carries_numbers w.pointer w.start (fprotocol w T) messages
+          ⨾ along (λ size. truth (HoldNumbers size messages)) four_bytes in
+      let kept = type_size (int_type u32) in
+      let waiter =
+        with_frame (mean (fclaimer w T c)) (variable_objective _ _ _ _)
+          (waiter_keeping kept (int_type u32) w.pointer w.start J τ emp lasts four_bytes numbers) in
+      elim (leveled_or_free w.level c.bound claim.fold O may later) [
+        | inr (is_partial, owes_nothing) ↦
+            subst (λ debts. Sleeps claim τ c debts) (sym owes_nothing)
+              (wait_freely waiter (status_number c.mark) has_ledger is_partial)
+        | inl has ↦
+            let f = holder_futex w c.watched in
+            let is_here =
+              elim c.watched
+                as (λ h.
+                  ((holder_futex w h).address ≡ w.pointer.address)
+                  × ((holder_futex w h).level ≡ level_or_zero w.level)) [
+                    | nobody ↦ (refl, refl)
+                    | live _ ↦ (refl, refl)
+                    | leaked _ ↦ (refl, refl)
+                  ] in
+            wait_in_bed waiter (status_number c.mark) claim false has_ledger
+              (record { futex = f; owes = O }) true is_here.0
+              (λ _. (in_order w.level c.bound f O has later is_here.1 is_bounded,
+                λ V woken x position is_expected.
+                  mono
+                    (waiter_shows kept (int_type u32) w.pointer w.start J τ emp lasts four_bytes
+                        numbers V x
+                      ⨾ first _
+                      ⨾ from_view _
+                          (carried_objective w.pointer w.start (fprotocol w T) x.messages))
+                    itself
+                  ⨾ if_it_sleeps c V woken x.messages position has marked is_expected))
+              λ _. forget
+      ]
+
+  -- A timed wait needs no promise.
+  pub yielding_on_word : {claim : Claim} (τ : Token) (expected : ℕ)
+      ⦃allowed : Allows claim.fold (on_world (Request.wait w.pointer expected true))⦄
+      (O : List Obligation)
+      → τ.lifetime ⊑ w.lifetime
+      → Triple claim ((mean (fexact_word w T) ∗ alive τ ∗ emp) ∗ obligations claim.thread O)
+          (requesting (Request.wait w.pointer expected true))
+          λ _. alive τ ∗ obligations claim.thread O
+  yielding_on_word τ expected O lasts =
+      timed_wait_rule
+        (waiter_keeping (type_size (int_type u32)) (int_type u32) w.pointer w.start
+          (fcarried w.pointer w.start (fprotocol w T)) τ emp lasts four_bytes
+          λ messages.
+            carries_numbers w.pointer w.start (fprotocol w T) messages
+            ⨾ along (λ size. truth (HoldNumbers size messages)) four_bytes)
+        expected has_ledger (record { futex = holder_futex w nobody; owes = O }) refl
+
+  pub excused_by :
+      (me : ℕ) (O : List Obligation) (bound : ℕ) (news : News) (h : Holder) (Q : Assertion)
+      → HasLevel w.level
+      → InOrder w.level bound O
+      → (holder_futex w h).place ≤ bound
+      → heard news ∗ mean (fstill_held w T news h) ∗ obligations me O ∗ Q
+        ⇛ excused me (patience_with w h) news (obligations me O ∗ Q)
+  excused_by _ _ _ _ nobody _ _ _ _ = entailed (second _ ⨾ first _ ⨾ anything)
+  excused_by me O bound news (live d) Q has later is_bounded = by do
+    begin [ "_", "held", "debts" ]
+    unheard ←
+        obtain "held" (with_level (ftruth (¬ (Tells news (is_kept (turn_debt w d))))) w.level has)
+    finish [ "debts" ] (
+        choosing _
+          (record {
+            milestone = is_kept (turn_debt w d);
+            source = its_own refl;
+            unheard = unheard;
+            owes = O;
+            allowed = in_order w.level bound (turn_debt w d).futex O has later refl is_bounded;
+          })
+          (mono itself (assuming _ _ _ (comm _ _)) ⨾ add_emp))
+  excused_by me O bound news (leaked credits) Q has later _ = by do
+    begin [ "news", "held", "debts" ]
+    update [ "news", "held" ] [ "receipt" ] (
+        entailed (
+          mono itself
+            (with_level (fatom (is_never_woken (level_or_zero w.level) credits)) w.level has))
+        ▸ ghost _ (on_ledger (forsaken_unheard (level_or_zero w.level) credits news)))
+    z ← obtain "receipt" itself
+    cases "receipt" itself do
+      i ← obtain "receipt" itself
+      finish [ "receipt", "debts" ] (
+          choosing _
+            (record {
+              milestone = is_kept z.0;
+              source = paid_for i.0 (subst (λ n. i.0 < n) (z.2).has_credits i.1);
+              unheard = z.1;
+              owes = O;
+              allowed =
+                  in_order w.level bound (z.0).futex O has later (z.2).has_level
+                    (omega only (z.2).is_first);
+            })
+            (mono itself (mono itself (assuming _ _ _ (comm _ _)))))
+    sole ← obtain "receipt" itself
+    absurd (not_both (ap is_some (sym sole)) (ap is_some (sym (z.2).is_paid)))

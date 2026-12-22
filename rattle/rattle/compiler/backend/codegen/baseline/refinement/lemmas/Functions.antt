@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's code simulates its MIR, in every direct call.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment, HasLabels, Label, Placement
+from Rattle.assembler.specs.Lemmas.Running use state_of, the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Frame use Plan
+from Rattle.x64_refinement.specs.Internal.Prologue use PrologueCode
+from Rattle.x64_refinement.specs.Internal.Statement use EntryCode, FunctionCode, function_nesting
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, EndsCall, Host, StartsCall, along, at_fault, runner_of, world_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Results use after_call, after_call_aside
+from Rattle.x64_refinement.specs.Lemmas.Control.Continuations use
+    ContinuationIn, Continues, Fits, Invariant, InvariantOf, Position, after_a_call,
+    after_a_call_aside, at_loop, at_retry, block_ends, body_follows, body_tree, continues_at,
+    continues_before, continues_in_block, continues_in_loop, continues_in_scope,
+    continues_in_storage, continues_to_return, function_ends, goal_from, goal_in, goes_on,
+    may_retry, return_follows, scope_ends, statement_tree, storage_ends, turn_ends
+from Rattle.x64_refinement.specs.Lemmas.Control.Coroutines use coroutine_correct
+from Rattle.x64_refinement.specs.Lemmas.Control.Labels use AlwaysRuns
+from Rattle.x64_refinement.specs.Lemmas.Control.Placing use stores_temporary
+from Rattle.x64_refinement.specs.Lemmas.Control.Stages use Base, Stage, at_stage, restaged
+from Rattle.x64_refinement.specs.Lemmas.Control.Statements use body_correct, statement_correct
+from Rattle.x64_refinement.specs.Lemmas.Control.Storage use aiming
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Assignment use takes_old_value
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.FetchLoop use from_head
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Scope
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Entered use
+    BodyReaches, Entered, IsPlanned, activation_of, after_body, outermost
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Return use return_correct
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Start use prologue_correct
+from RattleDenotation.Coroutine use Coroutine
+from RattleDenotation.Denotation use Flow, normally, or_fault, returning
+from RattleFunction.Function use BothMoved, CallSite, CallsThen, Simulation, routine_of
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Proofs.Frame use Slots
+from RattleFunction.Simulation use Reaches, State, arrives
+from RattleLanguage.Options use only_if
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use BlockId, fits
+from RattleMachine.Thread use Computation
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) (this : Activation at.image) where
+  ends : (origin : State (the_processor (runner_of this.host))) (scope : Scope this) (to : ℕ)
+      → ((id : BlockId) → scope.blocks id ≡ none)
+      → Continues at this
+          (goal_from at this origin)
+          (record { scope = scope; frames = this.start.frames; exits = [] })
+          to
+          (after_body this)
+  ends origin _ _ has_no_blocks (returning value) h pc s it =
+      let own = restaged this it.stage in
+      along (ap (λ b. or_fault (only_if b value)) (sym it.same_typing)) (record {
+        from =
+            (return_correct at {aim = aiming own (goal_from at this origin) this.start.frames}
+              {h = h} it.end it.ready
+              (λ id. ap (λ (blocks : Slots). blocks id) it.has_blocks ∙ has_no_blocks id) refl
+              it.source value it.code λ _ is_exit. inl is_exit).from;
+      })
+  ends _ _ _ _ _ _ _ _ _ = at_fault
+
+mod _ (at : Placement) (base : Base at.image) where
+  continues :
+      (origin : State (the_processor (runner_of base.host))) {stage : Stage base}
+      {here : Position at (at_stage base stage)} {to : ℕ} {rest : Flow → Computation}
+      → ContinuationIn at base stage here to rest
+      → Continues at (at_stage base stage) (goal_from at (at_stage base stage) origin) here to rest
+  continues origin {stage} (function_ends scope to has_no_blocks) =
+      ends at (at_stage base stage) origin scope to has_no_blocks
+  continues origin {stage} (body_follows here nesting body from to rest code fits after) =
+      continues_before at (at_stage base stage) origin here to rest (continues origin after) from
+        (body_tree at (at_stage base stage) body)
+        λ locals h s.
+          body_correct at (at_stage base stage) origin body here nesting from to code fits s rest
+            after (continues origin after) locals h
+  continues origin {stage} (return_follows here local last from end to rest code after) =
+      continues_to_return at (at_stage base stage) origin here to rest (continues origin after)
+        local last from end code
+  continues origin {stage} (goes_on here from to rest goes after) =
+      continues_at at (at_stage base stage) origin here to rest (continues origin after) from goes
+  continues origin {stage} (block_ends here label from to rest binds after) =
+      continues_in_block at (at_stage base stage) origin here to rest (continues origin after) label
+        from binds
+  continues origin {stage} (turn_ends here nesting body from to rest code fits after) =
+      continues_in_loop at (at_stage base stage) origin here to rest (continues origin after)
+        nesting body from code fits after
+  continues origin {stage} (storage_ends here ty saved it from to rest code after) =
+      continues_in_storage at (at_stage base stage) origin here to rest (continues origin after) ty
+        saved it from code
+  continues origin
+        (scope_ends {stage} here nesting inside it targets size first last from to rest detours code
+          fits after) =
+      continues_in_scope at (at_stage base stage) origin here to rest (continues origin after)
+        nesting inside it targets size fits first last from detours code
+
+  is_kept_inside : {now : State (the_processor (runner_of base.host))}
+      → InvariantOf at base now
+      → Reaches
+          (the_processor (runner_of base.host))
+          base.host.setting
+          (goal_in at base now).Holds
+          now
+  is_kept_inside
+        (at_loop {stage} here nesting body from to rest code fits after locals h s registers steps
+          instructions shows ready) =
+      let now =
+        state_of
+          (world_at (at_stage base stage) here.frames
+            (statement_tree at (at_stage base stage) (Mir.loop body) locals >>= rest) h)
+          registers s.bytes steps instructions in
+      (statement_correct at (at_stage base stage) now (Mir.loop body) here nesting from to code fits
+          s rest after (continues now after) locals h ready).from.reaches
+        registers steps instructions shows (omega only)
+  is_kept_inside
+        (at_retry {stage} here target middle to rest code after locals tree h _ s registers steps
+          instructions shows head) =
+      let now =
+        state_of (world_at (at_stage base stage) here.frames tree h) registers s.bytes steps
+          instructions in
+      let aim = aiming (at_stage base stage) (goal_from at (at_stage base stage) now) here.frames in
+      (from_head at here.scope locals middle _ aim
+          (takes_old_value at aim here.scope to target locals rest
+            (λ changed later t ready.
+              continues now after (normally changed) later to t (refl, ready))
+            middle code)
+          (may_retry at (at_stage base stage) now here to rest after target locals middle code)
+          {h = h} head).from.reaches
+        registers steps instructions shows (omega only)
+  is_kept_inside (after_a_call {stage} here to rest now after has_returned) =
+      after_call at
+        (aiming (at_stage base stage) (goal_from at (at_stage base stage) now) here.frames)
+        here.scope to rest now has_returned (omega only)
+        λ locals h s ready. continues now after (normally locals) h to s (refl, ready)
+  is_kept_inside
+        (after_a_call_aside {stage} here local pointer ty size shape last from to rest now facts
+          code after has_returned) =
+      let aim = aiming (at_stage base stage) (goal_from at (at_stage base stage) now) here.frames in
+      after_call_aside at aim here.scope local _ from _ now has_returned (omega only)
+        λ locals value h s can_hold ready holds.
+          stores_temporary at aim here.scope from to local pointer ty size shape last facts code
+            locals value h s rest can_hold ready holds
+            λ changed later t still. continues now after (normally changed) later to t (refl, still)
+
+mod _ (at : Placement) (this : Activation at.image) where
+  entry_correct : (here : Position at this) (entry : Option Coroutine) (from to : ℕ)
+      → EntryCode this.plan entry at from to
+      → Fits at this here (function_nesting this.plan) (body_uses this.plan.f.body)
+      → (end : ℕ) × AlwaysRuns at this this.start here from end (body_tree at this this.plan.f.body)
+  entry_correct here none from to code = λ fits. (to,
+      body_correct at this this.start this.plan.f.body here (function_nesting this.plan) from to
+        code fits)
+  entry_correct here (some coroutine) from to code =
+      subst⁻¹
+        (λ (f : Mir.Function).
+          Fits at this here (function_nesting this.plan) (body_uses f.body)
+          → (end : ℕ) × AlwaysRuns at this this.start here from end (body_tree at this f.body))
+        code.fact.0
+        λ fits. (_,
+          coroutine_correct at this this.start here coroutine code.fact.1 code.code.0 from to
+            code.code.1 fits)
+
+  runs_body : (from to : ℕ)
+      → this.lends ≡ false
+      → EntryCode this.plan this.plan.coroutine at from to
+      → BodyReaches this (goal_from at this this.start) from
+  runs_body from to keeps_spares code places h s budget ready =
+      let scope = outermost this places in
+      let (end, runs) =
+        entry_correct (record { scope = scope; frames = this.start.frames; exits = [] })
+          this.plan.coroutine from to code
+          (record {
+            has_depth = refl;
+            can_exit = record { each = λ _ _ is_target. absurd (cc only is_target) };
+            is_running = budget;
+            keeps_spares = keeps_spares;
+            has_outcome = refl;
+            are_named = record { each = λ _ listed. listed };
+          }) in
+      runs s (after_body this) (function_ends scope end λ _. refl)
+        (ends at this this.start scope end λ _. refl) _ h ready
+
+mod _ {linked : Linked} (host : Host linked) (plan : Plan) (site : CallSite)
+    (start : State (the_processor (runner_of host))) (planned : IsPlanned host site.callee.id plan)
+    (offset : Label → ℕ) (base : ℕ) (has_label : HasLabels linked base offset) where
+  abbrev placed : Placement
+  placed = record { image = linked; base = base; offset = offset; has_label = has_label }
+
+  abbrev IsRunning : State (the_processor (runner_of host)) → Type 0
+  IsRunning now =
+      (start ≡ now)
+      ⊎ ((entered : Entered host plan site start) × Invariant placed (activation_of entered planned)
+            now)
+
+  abbrev Progresses : (now next : State (the_processor (runner_of host))) → Type 0
+  Progresses now next =
+      let processor = the_processor (runner_of host) in
+      EndsCall host plan.f site start next
+      ⊎ (BothMoved processor host.setting now next
+          × (IsRunning next ⊎ CallsThen processor host.setting IsRunning next))
+
+  progresses :
+      (entered : Entered host plan site start)
+      (origin next : State (the_processor (runner_of host)))
+      → (goal_from placed (activation_of entered planned) origin).Holds next
+      → Progresses origin next
+  progresses _ _ _ (inl is_exit) = inl (is_exit plan.f planned.has_function)
+  progresses entered _ _ (inr (has_moved, inl holds)) = inr (has_moved, inl (inr (entered, holds)))
+  progresses entered _ _ (inr (has_moved, inr (callee, is_entry, returns))) =
+      inr (has_moved, inr (callee, is_entry, λ after is_exit. inr (entered, returns after is_exit)))
+
+  forgets :
+      (entered : Entered host plan site start) (origin now : State (the_processor (runner_of host)))
+      → Reaches
+          (the_processor (runner_of host))
+          host.setting
+          (goal_from placed (activation_of entered planned) origin).Holds
+          now
+      → Reaches (the_processor (runner_of host)) host.setting (Progresses origin) now
+  forgets entered origin now reaches =
+      reaches_then 0 0 (λ next _ _ holds. arrives (progresses entered origin next holds)) reaches
+        (omega only) (omega only)
+
+pub direct_call_simulates :
+    {linked : Linked} (host : Host linked) (plan : Plan) (site : CallSite)
+    (start : State (the_processor (runner_of host)))
+    → IsPlanned host site.callee.id plan
+    → HasFragment linked
+        (linked.address (Symbol.Function site.callee.id))
+        (FunctionCode plan site.callee.id)
+    → site.way ≡ 0
+    → StartsCall host site start
+    → Simulation
+        (the_processor (runner_of host))
+        host.setting start
+        (EndsCall host plan.f site start)
+direct_call_simulates {linked} host plan site start planned code is_direct is_entry =
+    let entry = linked.address (Symbol.Function site.callee.id) in
+    let at : Placement = record {
+      image = linked;
+      base = entry;
+      offset = code.offset;
+      has_label = code.has_label;
+    } in
+    let middle = code.meets.middle in
+    let body = code.meets.rest in
+    let Next = Progresses host plan site start planned body.offset middle body.has_label in
+    let forget = forgets host plan site start planned body.offset middle body.has_label in
+    let has_entry : host.setting.image.entry (routine_of site) ≡ some entry =
+      rw is_direct (host.is_linked.entry (routine_of (record site { way = 0 }))) in
+    let is_at : entry ≡ host.chip.program_counter start.cpu.registers =
+      cc only (has_entry, is_entry.is_call.is_at) in
+    record {
+      Invariant = IsRunning host plan site start planned body.offset middle body.has_label;
+      at_start = inl refl;
+      is_kept = λ now. elim [
+        | inl is_start ↦
+            subst (λ it. Reaches (the_processor (runner_of host)) host.setting (Next it) it)
+              is_start
+              (prologue_correct at host plan site start planned is_entry is_direct
+                (record {
+                  Holds = Next start;
+                  steps = start.steps;
+                  instructions = start.instructions;
+                })
+                middle
+                (subst (λ from. PrologueCode plan site.callee.id at from middle) is_at
+                  code.meets.first)
+                (λ entered places h s budget ready. record {
+                  from = record {
+                    reaches = λ registers steps instructions shows counts. forget entered start _ (
+                        (runs_body
+                            (placed host plan site start planned body.offset middle body.has_label)
+                            (activation_of entered planned) middle _ refl body.meets.first places h
+                            s budget ready).from.reaches
+                          registers steps instructions shows counts);
+                  };
+                })
+                (omega only))
+        | inr (entered, holds) ↦ forget entered now now (is_kept_inside _ _ holds)
+      ];
+    }

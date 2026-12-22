@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runs of instructions that spread a lane, take a half or join two.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Calculated use Applies
+from Rattle.flat.specs.Internal.Writing.Effects use IsGiven, IsMoved
+from Rattle.flat.specs.Internal.Writing.Forms use IsWidth, IsXmm
+from Rattle.flat.specs.Internal.Writing.Moving use holder
+from Rattle.flat.specs.Internal.Writing.Vectors use FetchesWhole, HoldsWhole
+from Rattle.flat.specs.Lemmas.Writing.Effects.VectorValues use
+    high_comes_down, joins_high, joins_low, spreads_low
+from Rattle.flat.specs.Lemmas.Writing.Effects.Vectors use Halves, Joins, Spreads, Tops
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    gpr_kept, reaches_less, reaches_then, spares_less, spares_then, spent_is_scratch
+from Rattle.flat.specs.Lemmas.Writing.Lines.Wholes use Gives, Makes, moved_alike, whole
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Operators use lane_of, width_of
+from Rattle.flat_ir.specs.Program use Program
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.specs.Sizes use width
+from Rattle.x64.specs.Packed use lane_val
+from Rattle.x64.specs.Shuffles use broadcast_val, signs_val
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Vectors use four
+from Rattle.x64.types use vector-LaneOp as LaneOp
+from RattleLemmas.Widths use w64
+from X86.Syntax.Operand use Length
+from native.Bool use eqb
+from native.Nat use div-one
+from std.Bool use false
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ (program : Program) (op : Op) (first second : Place) (given : IsGiven program op first second)
+    (to : ℕ) where
+  pub spreads : (kind : op.kind ≡ Kind.Broadcast) (cut : ℕ → ℕ) (early late : List Line)
+      → IsWidth op.width
+      → ((it : ℕ) → cut it % 256 ^ op.width ≡ it % 256 ^ op.width)
+      → Makes to (λ core. cut (core.gpr (holder first 0))) early
+      → Makes to (λ core. broadcast_val Length.v128 (width (lane_of op.width)) (whole core to)) late
+      → Spreads program op first second given to kind (early ++ late)
+  spreads _ _ _ _ is_width same takes makes place core low fits _ =
+      reaches_then (takes place core low fits tt) λ middle (spares, has).
+        reaches_less (makes place middle low spares.0.fits tt) λ _ (spared, made).
+          (spares_less _ (spares_then spares spared λ _ is. is) λ _ is. grind_qf only is,
+            λ it is. made ∙ spreads_low op.width _ it is_width (rw (has, same) is))
+
+  mod _ (kind : op.kind ≡ Kind.Signs) (early : List Line)
+      (gives : Gives to
+        (λ core. signs_val Length.v128 (width_of op.width) (whole core (holder first 31)))
+        early) where
+    pub keeps_tops : op.x ≡ 0 → Tops program op first second given to kind early
+    keeps_tops zero place core low fits _ =
+        reaches_less (gives place core low fits tt)
+          λ _ (spares, has). (spares_less _ spares λ _ is. grind_qf only is, rw zero has)
+
+    pub flips_tops : (late : List Line)
+        → ¬ (op.x ≡ 0)
+        → Applies 6 4 to (Place.Constant 0xFFFF) late
+        → Tops program op first second given to kind (early ++ late)
+    flips_tops _ other applies place core low fits _ =
+        let test : eqb op.x 0 ≡ false = grind_qf only other in
+        reaches_then (gives place core low fits tt) λ middle (spares, has).
+          reaches_less (applies place middle low spares.0.fits (tt, tt, tt)) λ _ (spared, made).
+            (spares_then (spares_less _ spares λ _ is. grind_qf only is) spared λ _ is. is,
+              rw test (rw has at (made _ refl)))
+
+  mod _ (kind : op.kind ≡ Kind.GetLane) where
+    pub takes_low : (lines : List Line)
+        → op.x ≡ 0
+        → Gives to (λ core. whole core (holder first 31) % 2 ^ 64) lines
+        → Halves program op first second given to kind lines
+    takes_low _ zero gives place core low fits _ =
+        reaches_less (gives place core low fits tt)
+          λ _ (spares, has). (spares_less _ spares λ _ is. grind_qf only is, rw (zero, div-one) has)
+
+    pub takes_high : (early late : List Line)
+        → op.x ≡ 1
+        → Makes 31 (λ core. four 0xEE (whole core (holder first 31))) early
+        → Gives to (λ core. whole core 31 % 2 ^ 64) late
+        → Halves program op first second given to kind (early ++ late)
+    takes_high _ _ one makes gives place core low fits _ =
+        reaches_then (makes place core low fits tt) λ middle (spares, has).
+          reaches_less (gives place middle low spares.0.fits tt) λ _ (spared, gave).
+            (spares_then (spares_less _ spares λ _ is. grind_qf only is) spared
+                λ _ is. grind_qf only is,
+              rw one (rw has at gave ∙ high_comes_down _))
+
+  mod _ (kind : op.kind ≡ Kind.SetLane) (is_word : holder second 0 < 16) where
+    abbrev taken : Core → ℕ
+    taken core = core.gpr (holder second 0)
+
+    pub joins_above : (fetching taking last : List Line)
+        → (op.x ≡ 1) × IsXmm to × ¬ (to ≡ 30)
+        → FetchesWhole to first fetching
+        → Makes 30 taken taking
+        → Makes to (λ core. lane_val LaneOp.UnpackLow w64 (whole core to) (whole core 30)) last
+        → Joins program op first second given to kind to (fetching ++ taking ++ last)
+    joins_above fetching taking _ (one, is_xmm, apart) fetches takes makes place core low fits can =
+        rw (append_assoc fetching taking) (
+          reaches_then (fetches place core low fits can) λ early (spares, fetched).
+            reaches_then (takes place early low spares.0.fits tt) λ late (spared, has).
+              reaches_less (makes place late low spared.0.fits tt) λ _ (last, made).
+                let kept = spared.0.vectors to is_xmm (grind_qf only apart) in
+                let word = gpr_kept spares.0 _ is_word (grind_qf only (is_word, is_xmm)) in
+                (spares_then
+                    (spares_then (spares_less _ spares λ _ is. grind_qf only is) spared
+                      λ _ is. grind_qf only is)
+                    last λ _ is. grind_qf only is,
+                  whole early to, λ moved. fetched (moved_alike 31 to first (omega, omega) moved),
+                  rw one (rw (kept, has, word) at made ∙ joins_low _ _)))
+
+    pub joins_nothing : (lines : List Line)
+        → (op.x ≡ 0) × ¬ IsMoved 31 first
+        → Makes to taken lines
+        → Joins program op first second given to kind to lines
+    joins_nothing _ (zero, stays) takes place core low fits _ =
+        reaches_less (takes place core low fits tt) λ _ (spares, has).
+          (spares_less _ spares λ _ is. grind_qf only is, 0, λ moved. absurd (stays moved),
+            rw zero (omega only (has, fits.0 (holder second 0))))
+
+    pub joins_below : (holding taking doubling last : List Line)
+        → (op.x ≡ 0) × IsXmm (holder first 31) × ¬ (holder first 31 ≡ 30)
+        → HoldsWhole first 31 holding
+        → Makes 30 taken taking
+        → Makes 30 (λ core. lane_val LaneOp.UnpackLow w64 (whole core 30) (whole core 30)) doubling
+        → Makes 30
+            (λ core. lane_val LaneOp.UnpackHigh w64 (whole core 30) (whole core (holder first 31)))
+            last
+        → Joins program op first second given to kind 30 (holding ++ taking ++ doubling ++ last)
+    joins_below holding taking doubling _ (zero, is_xmm, apart) holds takes doubles makes place core
+          low fits can =
+        rw (append_assoc (holding ++ taking) doubling, append_assoc holding taking)
+          (reaches_then (holds place core low fits can) λ one (spares, held).
+            let only = spares_less [ 31 ] spares (spent_is_scratch first 31) in
+            reaches_then (takes place one low spares.0.fits tt) λ two (spared, has).
+              reaches_then (doubles place two low spared.0.fits tt) λ three (still, twice).
+                reaches_less (makes place three low still.0.fits tt) λ _ (last, made).
+                  let both = spares_then spared still λ _ is. is in
+                  let kept = both.0.vectors _ is_xmm (grind_qf only apart) in
+                  let word = gpr_kept only.0 _ is_word (grind_qf only is_word) in
+                  let low_half = rw (has, word) at twice ∙ joins_low _ _ in
+                  (spares_then
+                      (spares_then (spares_less _ only λ _ is. grind_qf only is) both
+                        λ _ is. grind_qf only is)
+                      last λ _ is. grind_qf only is,
+                    whole one (holder first 31), held,
+                    rw zero (omega only (rw kept at made ∙ joins_high _ _, low_half))))

@@ -1,0 +1,453 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Finding a thread local, making one, and marking one as destroyed.
+mod Finding {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Ghost {𝓁} use variable
+from RattleAssertions.Quantifiers use given, truth
+from RattleAssertions.Shares use Piece, half, whole
+from RattleDenotation.Operations use find_thread_local
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Types use Declarations, lookup
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance
+from RattleMachine.History use History
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, ThreadId, allocate, find_block, new_block, pointer_into, static,
+    thread_local
+from RattleMemory.Result use Result, done, ◌>>=◌ as and_with
+from RattleMemory.ThreadLocals use is_copy_of
+from RattleSep.Assertion {𝓁} use ⊆_least
+from RattleSep.Ghost {𝓁} use agree, reset
+from RattleSep.Memory {𝓁} use untouched_later
+from RattleSep.Obtaining use learn
+from RattleSep.State.Accessing {𝓁} use with_block
+from RattleSep.State.Allocating {𝓁} use
+    Placed, allocate_cases, block_of, core_add, core_knows, get_snoc, heap_apart, heap_together,
+    labels_of, unborn
+from RattleSep.State.Blocks {𝓁} use block_access, described
+from RattleSep.State.Spans {𝓁} use bytes_close
+from RattleSep.State.Steps {𝓁} use heap_step, stepped
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, along, applied, assoc, assoc', at_join, at_mono, both_objective, drop_emp, first,
+    itself, mono, second, to_view, ◌⨾◌
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, exists_objective, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use located
+from RattleTriples.Memory {𝓁} use
+    Machine, ThreadLocal, allocation, beside_allocations, bytes_at, in_use, local_allocation,
+    thread_locals
+from RattleTriples.State {𝓁} use heap_state
+from RattleTriples.State.Blocks {𝓁} use
+    Complete, Labels, StaticsPlaced, label_by, label_of, lasting_state, local_in, local_with,
+    locals_state
+from RattleTriples.State.Bytes {𝓁} use shape_of, shapes
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub find_block_cases : (test : Block → Bool) (n : ℕ) (memory : Memory)
+    → ((find_block test n memory ≡ none)
+        × ((b : BlockId) (it : Block) → get_elem? memory b ≡ some it → test it ≡ false))
+      ⊎ ((b : BlockId) × (it : Block) × (find_block test n memory ≡ some (b + n, it))
+          × (get_elem? memory b ≡ some it)
+          × (test it ≡ true))
+find_block_cases test n [] = inl (refl, λ b it e. absurd (cc only e))
+find_block_cases test n (head ∷ rest) = elim (bool_cases (test head)) [
+  | inl passes ↦
+      let zero_more : n ≡ 0 + n = omega in
+      inr (0, head,
+        ap answer passes ∙ ap {B = Option (BlockId × Block)} (λ k. some (k, head)) zero_more, refl,
+        passes)
+  | inr fails ↦ elim (find_block_cases test (n + 1) rest) [
+    | inl h ↦ inl (ap answer fails ∙ h.0,
+        elim [
+          | zero ↦ λ it e. let is : it ≡ head = cc only e in ap test is ∙ fails
+          | suc b ↦ h.1 b
+        ])
+    | inr h ↦
+        let one_more : h.0 + (n + 1) ≡ suc h.0 + n = omega in
+        inr (suc h.0, h.1,
+          ap answer fails ∙ h.2 ∙ ap {B = Option (BlockId × Block)} (λ k. some (k, h.1)) one_more,
+          h.3, h.4)
+  ]
+]
+  where
+    bool_cases : (t : Bool) → (t ≡ true) ⊎ (t ≡ false)
+    bool_cases true = inl refl
+    bool_cases false = inr refl
+
+    answer : Bool → Option (BlockId × Block)
+    answer t = cond t (some (n, head)) (find_block test (n + 1) rest)
+
+copy_kind : (id : StaticId) (me : ThreadId) (it : Block) (kind : BlockKind)
+    → is_copy_of id me (record it { kind = kind }) ≡ true
+    → kind ≡ thread_local id me
+copy_kind id me it (thread_local own owner) e =
+    let both : (own ≡ id) × (owner ≡ me) = grind only e in λ i. thread_local (both.0 i) (both.1 i)
+copy_kind id me it _ e = absurd (cc only e)
+
+pub local_label : {id : StaticId} {me : ThreadId} (memory : Memory) (b : BlockId) (it : Block)
+    → get_elem? memory b ≡ some it
+    → it.kind ≡ thread_local id me
+    → label_of (shapes memory b) ≡ some (thread_local id me, it.addresses)
+local_label memory b it got kind =
+    ap (λ o. label_of (shape_of o)) got ∙ ap (λ k. label_by k it.addresses) kind
+
+listed_id : (id : StaticId) (found : ThreadLocal) (locals : List ThreadLocal)
+    → local_with id locals ≡ some found
+    → found.id ≡ id
+listed_id id found [] e = absurd (cc only e)
+listed_id id found (l ∷ rest) e = by_head (listed_id id found rest) (eqb l.id id) refl e
+  where
+    by_head :
+        (local_with id rest ≡ some found → found.id ≡ id)
+        → (t : Bool) → eqb l.id id ≡ t
+        → cond t (some l) (local_with id rest) ≡ some found
+        → found.id ≡ id
+    by_head further true here h =
+        let is : found ≡ l = cc only h in
+        let same_id : l.id ≡ id = grind only here in ap (λ (k : ThreadLocal). k.id) is ∙ same_id
+    by_head further false _ h = further h
+
+abbrev pointer_or : Pointer → Option ThreadLocal → Pointer
+pointer_or default none = default
+pointer_or _ (some l) = l.pointer
+
+abbrev relabeled : Labels → BlockId → BlockKind × Range → Labels
+relabeled labels b label j = cond (eqb j b) (some label) (labels j)
+
+which_label : (labels : Labels) (b : BlockId) (new x : BlockKind × Range) (j : BlockId)
+    → relabeled labels b new j ≡ some x
+    → ((j ≡ b) × (new ≡ x)) ⊎ (¬ (j ≡ b) × (labels j ≡ some x))
+which_label labels b new x j = by_test (eqb j b) refl
+  where
+    by_test : (t : Bool)
+        → eqb j b ≡ t
+        → cond t (some new) (labels j) ≡ some x
+        → ((j ≡ b) × (new ≡ x)) ⊎ (¬ (j ≡ b) × (labels j ≡ some x))
+    by_test true here e = inl (grind only here, cc only e)
+    by_test false away e = inr (λ is. grind only (away, is), e)
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  abbrev pub listed_locals : ThreadId → List ThreadLocal → Assertion
+  listed_locals me = variable M.locals me (half whole)
+
+  abbrev pub local_allocations : ThreadId → List ThreadLocal → Assertion
+  local_allocations me locals = beside_allocations me locals emp
+
+  beside_out : (me : ThreadId) (P : Assertion) (locals : List ThreadLocal)
+      → beside_allocations me locals P ⊢ local_allocations me locals ∗ P
+  beside_out me P [] = add_emp
+  beside_out me P (l ∷ rest) = mono itself (beside_out me P rest) ⨾ assoc' _ _ _
+
+  beside_in : (me : ThreadId) (P : Assertion) (locals : List ThreadLocal)
+      → local_allocations me locals ∗ P ⊢ beside_allocations me locals P
+  beside_in me P [] = drop_emp
+  beside_in me P (l ∷ rest) = assoc _ _ _ ⨾ mono itself (beside_in me P rest)
+
+  pub locals_apart : (me : ThreadId) (locals : List ThreadLocal)
+      → thread_locals me locals ⊢ local_allocations me locals ∗ listed_locals me locals
+  unfolding thread_locals
+  locals_apart me locals = beside_out me (listed_locals me locals) locals
+
+  pub locals_together : (me : ThreadId) (locals : List ThreadLocal)
+      → local_allocations me locals ∗ listed_locals me locals ⊢ thread_locals me locals
+  unfolding thread_locals
+  locals_together me locals = beside_in me (listed_locals me locals) locals
+
+  pub allocation_objective :
+      (kind : BlockKind) (p : Pointer) (size : ℕ) → Objective (allocation kind p size)
+  unfolding allocation
+  allocation_objective kind p size = exists_objective λ _. variable_objective _ _ _ _
+
+  beside_objective : {P : Assertion} (me : ThreadId)
+      → Objective P
+      → (locals : List ThreadLocal) → Objective (beside_allocations me locals P)
+  beside_objective me o [] = o
+  beside_objective me o (l ∷ rest) =
+      both_objective (allocation_objective _ _ _) (beside_objective me o rest)
+
+  pub thread_locals_objective :
+      (me : ThreadId) (locals : List ThreadLocal) → Objective (thread_locals me locals)
+  unfolding thread_locals
+  thread_locals_objective me locals =
+      beside_objective {P = listed_locals me locals} me (variable_objective _ _ _ _) locals
+
+  pub to_described : (kind : BlockKind) (b : BlockId) (r : Range)
+      → allocation kind (pointer_into b r.start) r.size ⊢ described b (in_use (kind, r))
+  unfolding allocation
+  to_described kind b r = for_each λ z.
+      let e = z.1 in let is : z.0 ≡ b = cc only e in along (λ j. described j (in_use (kind, r))) is
+
+  from_described : (kind : BlockKind) (b : BlockId) (r : Range)
+      → described b (in_use (kind, r)) ⊢ allocation kind (pointer_into b r.start) r.size
+  unfolding allocation
+  from_described kind b r = choosing _ (b, refl) itself
+
+  my_list : (lists : ThreadId → List ThreadLocal) (me : ThreadId) (new : List ThreadLocal)
+      → M.locals.owns (λ t _ _. some (half whole, lists t))
+        ⊢ listed_locals me (lists me)
+          ∗ (listed_locals me new
+              -∗ M.locals.owns λ t _ _. some (half whole, cond (eqb t me) new (lists t)))
+  unfolding variable
+  my_list lists me new =
+      block_access M.locals (λ t. some (half whole, lists t))
+        (λ t. some (half whole, cond (eqb t me) new (lists t))) me (some (half whole, lists me))
+        (some (half whole, new)) refl
+        λ t.
+          elim (eqb t me)
+            as (λ u.
+              ◌≡◌ {A = Piece (List ThreadLocal)}
+                (cond u (some (half whole, new)) (some (half whole, lists t)))
+                (some (half whole, cond u new (lists t)))) [ true ↦ refl | false ↦ refl ]
+
+  pub heap_lists : (memory : Memory) (h : History) (me : ThreadId) (locals : List ThreadLocal)
+      → heap_state memory h ∗ listed_locals me locals
+        ⊢ truth (Complete (labels_of memory) me locals)
+  unfolding locals_state
+  heap_lists memory h me locals = by do
+    from [ "state", "mine" ]
+    _ ← obtain "state" (heap_apart _ _ ⨾ second _)
+    lists ← obtain "state" itself
+    complete ← obtain "state" itself
+    e ← learn [ "state", "mine" ] (mono (my_list lists me [] ⨾ first _) itself ⨾ agree _ _ _ _ _ _)
+    exact [] (give (subst (Complete (labels_of memory) me) e (complete me)))
+
+  -- The block b becomes this thread's only copy of a thread local.
+  lasting_relabel :
+      (labels : Labels) (b : BlockId) (r : Range) (id : StaticId) (me : ThreadId)
+      (old new : List ThreadLocal)
+      → ((item : StaticId) (q : Range) → ¬ (labels b ≡ some (static item, q)))
+      → ((j : BlockId) (q : Range) → labels j ≡ some (thread_local id me, q) → j ≡ b)
+      → Complete labels me old
+      → ((j : StaticId)
+          → local_with j new ≡ cond (eqb id j) (some (local_in b r id)) (local_with j old))
+      → Update emp
+          (lasting_state labels ∗ listed_locals me old)
+          (lasting_state (relabeled labels b (thread_local id me, r)) ∗ listed_locals me new)
+  unfolding locals_state
+  lasting_relabel labels b r id me old new not_static only_copy was_complete lookup = by do
+    begin [ "state", "mine" ]
+    placed ← obtain "state" itself
+    lists ← obtain "state" itself
+    complete ← obtain "state" itself
+    have [ "state" ] [ "theirs", "back" ] (my_list lists me new)
+    update [ "theirs", "mine" ] [ "theirs", "mine" ] (reset _ _ _ _ new)
+    have [ "back", "theirs" ] [ "state" ] (applied _)
+    finish [ "state", "mine" ] (
+        mono
+          (choosing _ (still_placed placed) (
+            choosing _ (λ t. cond (eqb t me) new (lists t))
+              (give λ t. still_complete t (lists t) (complete t) (eqb t me) refl)))
+          itself)
+    where
+      label : BlockKind × Range
+      label = (thread_local id me, r)
+
+      still_placed : StaticsPlaced labels → StaticsPlaced (relabeled labels b label)
+      still_placed placed item p e =
+          let (there, unique) = placed item p e in
+          let differ : ¬ (there.0 ≡ b) =
+            λ is. not_static item there.1 (sym (ap labels is) ∙ there.2) in
+          let away : eqb there.0 b ≡ false = grind only differ in
+          ((there.0, there.1, ap (λ t. cond t (some label) (labels there.0)) away ∙ there.2),
+            λ j q h. elim (which_label labels b label (static item, q) j h) [
+              | inl u ↦
+                  let clash : ◌≡◌ {A = BlockKind} (thread_local id me) (static item) =
+                    λ i. (u.1 i).0 in
+                  absurd (cc only clash)
+              | inr u ↦ unique j q u.1
+            ])
+
+      mine_complete : Complete (relabeled labels b label) me new
+      mine_complete j q item h = elim (which_label labels b label (thread_local item me, q) j h) [
+        | inl u ↦
+            let kinds : ◌≡◌ {A = BlockKind} (thread_local id me) (thread_local item me) =
+              λ i. (u.1 i).0 in
+            let ids : id ≡ item = cc only kinds in
+            let here : eqb id item ≡ true = grind only ids in
+            let entries : ◌≡◌ {A = Option ThreadLocal}
+                (cond (eqb id item) (some (local_in b r id)) (local_with item old))
+                (some (local_in j q item)) =
+              λ i.
+                cond (here i) (some (local_in (sym u.0 i) (u.1 i).1 (ids i)))
+                  (local_with item old) in
+            lookup item ∙ entries
+        | inr u ↦
+            let differ : ¬ (item ≡ id) = λ is.
+              u.0 (only_copy j q (subst (λ k. labels j ≡ some (thread_local k me, q)) is u.1)) in
+            let away : eqb id item ≡ false = grind only differ in
+            lookup item
+            ∙ ap (λ t. cond t (some (local_in b r id)) (local_with item old)) away
+            ∙ was_complete j q item u.1
+      ]
+
+      still_complete : (t : ThreadId) (theirs : List ThreadLocal)
+          → Complete labels t theirs
+          → (u : Bool) → eqb t me ≡ u
+          → Complete (relabeled labels b label) t (cond u new theirs)
+      still_complete t theirs _ true here =
+          let is : me ≡ t = grind only here in
+          subst (λ k. Complete (relabeled labels b label) k new) is mine_complete
+      still_complete t theirs complete false away = λ j q item h.
+          elim (which_label labels b label (thread_local item t, q) j h) [
+            | inl u ↦
+                let kinds : ◌≡◌ {A = BlockKind} (thread_local id me) (thread_local item t) =
+                  λ i. (u.1 i).0 in
+                let is : me ≡ t = cc only kinds in absurd (grind only (is, away))
+            | inr u ↦ complete j q item u.1
+          ]
+
+  labels_with : (memory later : Memory) (b : BlockId) (it : Block) (label : BlockKind × Range)
+      → ((j : ℕ) → get_elem? later j ≡ with_block (get_elem? memory) b it j)
+      → some label ≡ label_of (some it)
+      → relabeled (labels_of memory) b label ≡ labels_of later
+  labels_with memory later b it label e is =
+      λ i j. (pushed j (eqb j b) ∙ ap (λ o. label_of (shape_of o)) (sym (e j))) i
+    where
+      pushed : (j : BlockId) (t : Bool)
+          → cond t (some label) (labels_of memory j)
+            ≡ label_of (shape_of (cond t (some it) (get_elem? memory j)))
+      pushed j true = is
+      pushed j false = refl
+
+  one_allocation : (me : ThreadId) (id : StaticId) (found : ThreadLocal) (locals : List ThreadLocal)
+      → local_with id locals ≡ some found
+      → local_allocations me locals ⊢ local_allocation me found
+  one_allocation me id found [] e = absurd (cc only e)
+  one_allocation me id found (l ∷ rest) e =
+      by_head (one_allocation me id found rest) (eqb l.id id) e
+    where
+      by_head :
+          (local_with id rest ≡ some found → local_allocations me rest ⊢ local_allocation me found)
+          → (t : Bool) → cond t (some l) (local_with id rest) ≡ some found
+          → local_allocations me (l ∷ rest) ⊢ local_allocation me found
+      by_head further true h =
+          let is : l ≡ found = cc only h in first _ ⨾ along (local_allocation me) is
+      by_head further false h = second _ ⨾ further h
+
+  mod _ ⦃D : Declarations⦄ (me : ThreadId) (w : World) (id : StaticId) (size align address : ℕ)
+      (locals : List ThreadLocal) where
+    abbrev answered : Result (Pointer × Memory) → Result (Pointer × World)
+    answered r = and_with r λ found. done (found.0, record w { memory = found.1 })
+
+    abbrev zeroed : Block
+    zeroed = new_block (thread_local id me) (range address size) λ _. byte 0 no_provenance
+
+    abbrev after_search : Option (BlockId × Block) → Result (Pointer × World)
+    after_search o = answered (elim o as (λ _. Result (Pointer × Memory)) [
+      | some found ↦ done (pointer_into found.0 found.1.addresses.start, w.memory)
+      | none ↦ allocate D.target zeroed align w.memory
+    ])
+
+    pub heap_find_old : (found : ThreadLocal)
+        → local_with id locals ≡ some found
+        → Update emp (heap_state w.memory w.history ∗ thread_locals me locals) (
+            heap_step me w
+              (λ p. given (found.pointer ≡ p) (thread_locals me locals))
+              (perform D.target me (find_thread_local id size align) address w))
+    unfolding allocation
+    heap_find_old found listed = by do
+      begin [ "heap", "locals" ]
+      let Φ = λ (p : Pointer). given (found.pointer ≡ p) (thread_locals me locals)
+      complete ← learn [ "heap", "locals" ] (
+          mono itself (locals_apart me locals ⨾ second _) ⨾ heap_lists w.memory w.history me locals)
+      elim (find_block_cases (is_copy_of id me) 0 w.memory) [
+        | inl missing ↦ do
+          z ←
+              obtain "locals"
+                (locals_apart me locals ⨾ first _ ⨾ one_allocation me id found locals listed)
+          d ← learn [ "heap", "locals" ] (
+              mono (heap_apart _ _ ⨾ first _) itself
+              ⨾ core_knows w.memory w.history z.0 (thread_local found.id me)
+                  (range found.pointer.address found.size))
+          let fails : (eqb found.id id && eqb me me) ≡ false = missing.1 z.0 (block_of d) d.got
+          let is = listed_id id found locals listed
+          absurd (grind only (fails, is))
+        | inr z ↦
+            let kind = copy_kind id me z.1 z.1.kind z.4 in
+            let p = pointer_into z.0 z.1.addresses.start in
+            let is : found.pointer ≡ p = ap (pointer_or p) (
+              sym listed ∙ complete z.0 z.1.addresses id (local_label w.memory z.0 z.1 z.3 kind)) in
+            let no_offset : z.0 + 0 ≡ z.0 = omega in
+            finish [ "heap", "locals" ] (
+              mono itself (to_view _ (thread_locals_objective me locals) ⨾ at_mono _ (give is))
+              ⨾ stepped me w Φ p w.memory w.history
+                  (ap after_search z.2 ∙ ap (λ k. after_search (some (k, z.1))) no_offset) refl)
+      ]
+
+    abbrev pub new_local : Pointer → Assertion
+    new_local p = given (Placed p size align) (
+        bytes_at whole p size (λ _. byte 0 no_provenance)
+        ∗ thread_locals me (record { id = id; pointer = p; size = size } ∷ locals))
+
+    pub heap_find_new :
+        local_with id locals ≡ none
+        → Update emp (heap_state w.memory w.history ∗ thread_locals me locals) (
+            heap_step me w new_local
+              (perform D.target me (find_thread_local id size align) address w))
+    heap_find_new unlisted = by do
+      begin [ "heap", "locals" ]
+      have [ "locals" ] [ "allocations", "list" ] (locals_apart me locals)
+      complete ← learn [ "heap", "list" ] (heap_lists w.memory w.history me locals)
+      let no_copy : (j : BlockId) (q : Range)
+            → ¬ (labels_of w.memory j ≡ some (thread_local id me, q)) =
+          λ j q e. let clash = sym unlisted ∙ complete j q id e in cc only clash
+      elim (find_block_cases (is_copy_of id me) 0 w.memory) [
+        | inr z ↦
+            let kind = copy_kind id me z.1 z.1.kind z.4 in
+            absurd (no_copy z.0 z.1.addresses (local_label w.memory z.0 z.1 z.3 kind))
+        | inl missing ↦ elim (allocate_cases zeroed align w.memory) [
+          | inl refused ↦ finish [] (
+              along (heap_step me w new_local)
+                (sym (ap after_search missing.0 ∙ ap answered refused)))
+          | inr made ↦ do
+            let b = length w.memory
+            let r = range address size
+            let p = pointer_into b address
+            let kind : BlockKind = thread_local id me
+            let later = w.memory ++ [ zeroed ]
+            let more : List ThreadLocal = local_in b r id ∷ locals
+            let V = w.history.views me
+            have [ "heap" ] [ "core", "lasting" ] (heap_apart _ _)
+            update [ "core" ] [ "core", "token", "values", "rights", "addresses" ] (
+                core_add w.memory w.history kind r (λ _. byte 0 no_provenance) true made.2
+                  λ _ _. refl)
+            have [ "rights" ] [ "rights" ]
+                (untouched_later {W = V} whole (located b address size) ⊆_least)
+            have [ "values", "rights", "addresses" ] [ "bytes" ]
+                (bytes_close {id = b} whole p size (λ _. byte 0 no_provenance) V refl)
+            update [ "lasting", "list" ] [ "lasting", "list" ] (
+                lasting_relabel (labels_of w.memory) b r id me locals more
+                  (λ item q e.
+                    let clash = sym (ap (λ o. label_of (shape_of o)) (unborn w.memory)) ∙ e in
+                    cc only clash)
+                  (λ j q e. absurd (no_copy j q e)) complete λ _. refl)
+            have [ "core", "lasting" ] [ "heap" ] (
+                mono itself (
+                  along lasting_state
+                    (labels_with w.memory later b zeroed (kind, r) (get_snoc zeroed w.memory) refl))
+                ⨾ heap_together later w.history)
+            have [ "token", "allocations", "list" ] [ "locals" ] (
+                mono (from_described kind b r) itself
+                ⨾ assoc' _ _ _
+                ⨾ locals_together me more
+                ⨾ to_view V (thread_locals_objective me more))
+            finish [ "heap", "bytes", "locals" ] (
+                mono itself (at_join _ _ _ ⨾ at_mono _ (give made.1))
+                ⨾ stepped me w new_local p later w.history
+                    (ap after_search missing.0 ∙ ap answered made.0) refl)
+        ]
+      ]

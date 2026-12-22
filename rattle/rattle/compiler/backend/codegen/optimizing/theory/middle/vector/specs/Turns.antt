@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A block that is a loop, and what k turns of it come to. Each line writes a register of its own,
+-- so the registers after a turn tell what every line of it gave.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, branch, plain
+from Rattle.mid.specs.Meaning use Regs, address, effect, operand, set, test
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify_theory.specs.Uses use All, OfReg, inputs, output
+from Rattle.wide_run.specs.Processor use Within
+from Rattle.wide_run.specs.Run use AreBytes, Mem, perm_of, refill
+from RattleLemmas.Memory use allowed, can_write
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Row : Type 0 where
+  skips : Row
+  gives : Reg → Inst → Row  -- a line that sets the register and reads no memory
+  carries : Reg → Reg → Row  -- the first takes what the turn before left in the second
+  loads : Width → Reg → Addr → Row
+  stores : Width → Addr → Operand → Row
+
+abbrev pub inst_of : Row → Inst
+inst_of skips = Inst.Nop
+inst_of (gives d i) = i
+inst_of (carries d p) = Inst.Move d (Operand.Reg p)
+inst_of (loads w d a) = Inst.Load w d a
+inst_of (stores w a v) = Inst.Store w a v
+
+abbrev pub Unwritten : List Row → ℕ → Type 0
+Unwritten rows r = All (λ x. output (inst_of x) ≢ some r) rows
+
+-- what the row reads is written by no row from it on
+abbrev pub Settled : Row → List Row → Type 0
+Settled x later = All (OfReg (Unwritten (x ∷ later))) (inputs (inst_of x))
+
+-- the line sets d, to the same word in any memory of the processor
+abbrev pub Pure : Reg → Inst → Type 0
+Pure d i =
+    (output i ≡ some d.id)
+    × ((area : ℕ) (ρ : Regs) (m n : Mem)
+        → n.space ≡ m.space
+        → effect area ρ n i ≡ effect area ρ m i)
+    × ((area : ℕ) (ρ : Regs) (m : Mem)
+        → (effect area ρ m i ≡ none) ⊎ ((v : ℕ) × (effect area ρ m i ≡ some (set d.id v))))
+
+-- the row among those before it, the latest first, and those after it
+abbrev pub InOrder : List Row → Row → List Row → Type 0
+InOrder earlier skips later = Unit {0}
+InOrder earlier (gives d i) later = Pure d i × Settled (gives d i) later × Unwritten later d.id
+InOrder earlier (carries d p) later = Unwritten earlier p.id × Unwritten later d.id
+InOrder earlier (loads w d a) later = Settled (loads w d a) later × Unwritten later d.id
+InOrder earlier (stores w a v) later = Settled (stores w a v) later
+
+abbrev pub Orderly : List Row → List Row → Type 0
+Orderly earlier [] = Unit {0}
+Orderly earlier (x ∷ later) = InOrder earlier x later × Orderly (x ∷ earlier) later
+
+-- a row takes the register from the turn before
+abbrev pub Carried : List Row → ℕ → Type 0
+Carried rows r = (u : ℕ) × (d p : Reg) × (get_elem? rows u ≡ some (carries d p)) × (p.id ≡ r)
+
+pub record Loop : Type 0 where
+  pub head : ℕ
+  pub exit : ℕ
+  pub rows : List Row
+  pub again : Test
+
+abbrev pub turn : Loop → Code
+turn l = (map (λ x. plain (inst_of x)) l.rows, branch l.again l.head l.exit)
+
+-- the registers before the first turn, after it, and so on
+abbrev pub Files : Type 0
+Files = ℕ → Regs
+
+-- the bytes that a row touches, and whether it writes them
+abbrev pub access : Row → Option (Addr × ℕ)
+access skips = none
+access (gives d i) = none
+access (carries d p) = none
+access (loads w d a) = some (a, bytes (width w))
+access (stores w a v) = some (a, bytes (width w))
+
+abbrev pub IsStore : Row → Type 0
+IsStore skips = ⊥
+IsStore (gives d i) = ⊥
+IsStore (carries d p) = ⊥
+IsStore (loads w d a) = ⊥
+IsStore (stores w a v) = Unit {0}
+
+mod _ (l : Loop) (area : ℕ) (m₀ : Mem) where
+  -- What the row did to the registers in turn j, whatever the memory held.
+  abbrev pub Says : Files → ℕ → Row → Type 0
+  Says F j skips = Unit {0}
+  Says F j (gives d i) = effect area (F (suc j)) m₀ i ≡ some (set d.id (F (suc j) d.id))
+  Says F j (carries d p) = F (suc j) d.id ≡ F j p.id
+  Says F j (loads w d a) = F (suc j) d.id ≤ 2 ^ bits (width w) - 1
+  Says F j (stores w a v) = Unit {0}
+
+  -- What the row did in memory in turn j. A load gave what the memory held before the first turn.
+  abbrev pub Touched : Files → ℕ → Row → Type 0
+  Touched F j skips = Unit {0}
+  Touched F j (gives d i) = Unit {0}
+  Touched F j (carries d p) = Unit {0}
+  Touched F j (loads w d a) =
+      effect area (F (suc j)) m₀ (Inst.Load w d a) ≡ some (set d.id (F (suc j) d.id))
+  Touched F j (stores w a v) =
+      (address area (F (suc j)) a + bytes (width w) < 2 ^ 64)
+      × Passes (allowed can_write (perm_of m₀) (bytes (width w)) (address area (F (suc j)) a))
+
+  -- the turns before j are done, and the rows before t of turn j
+  pub record Upto (F : Files) (j t : ℕ) : Type 0 where
+    pub turns : (i u : ℕ) (x : Row) → i < j → get_elem? l.rows u ≡ some x → Says F i x
+    pub rows : (u : ℕ) (x : Row) → u < t → get_elem? l.rows u ≡ some x → Says F j x
+    pub kept : (i r : ℕ) → i ≤ suc j → Unwritten l.rows r → F i r ≡ F 0 r
+
+  -- what the rows that Q names did in the turns before j, and before row t of turn j
+  abbrev pub Seen : (ℕ → Type 0) → Files → ℕ → ℕ → Type 0
+  Seen Q F j t =
+      (i u : ℕ) (x : Row)
+      → Q u
+      → (i < j) ⊎ ((i ≡ j) × (u < t))
+      → get_elem? l.rows u ≡ some x
+      → Touched F i x
+
+  -- place t j is where row t reads or writes in turn j, of k turns from ρ₀, where the rows that Q
+  -- names did what they are seen to
+  abbrev pub Located : ℕ → Regs → (ℕ → ℕ → ℕ) → (ℕ → Type 0) → Type 0
+  Located k ρ₀ place Q =
+      (F : Files) (j t n : ℕ) (x : Row) (a : Addr)
+      → F 0 ≡ ρ₀
+      → j < k
+      → Upto F j t
+      → Seen Q F j t
+      → get_elem? l.rows t ≡ some x
+      → access x ≡ some (a, n)
+      → address area (F (suc j)) a ≡ place t j
+
+  -- What a store writes no other store writes, and no load reads that comes after it in either
+  -- order: by turns, or by rows.
+  abbrev pub Apart : ℕ → (ℕ → ℕ → ℕ) → Type 0
+  Apart k place =
+      (s t i j n o : ℕ) (x y : Row) (a b : Addr)
+      → i < k
+      → j < k
+      → get_elem? l.rows s ≡ some x
+      → get_elem? l.rows t ≡ some y
+      → IsStore x
+      → access x ≡ some (a, n)
+      → access y ≡ some (b, o)
+      → (i < j) ⊎ (s < t)
+      → (z : ℕ) → Within (place s i) n z
+      → Within (place t j) o z
+      → ⊥
+
+  -- no turn of a store meets any turn of a row that Q names, in either order
+  abbrev pub Clears : ℕ → (ℕ → ℕ → ℕ) → (ℕ → Type 0) → Type 0
+  Clears k place Q =
+      (s t i j n o : ℕ) (x y : Row) (a b : Addr)
+      → i < k
+      → j < k
+      → get_elem? l.rows s ≡ some x
+      → get_elem? l.rows t ≡ some y
+      → IsStore x
+      → access x ≡ some (a, n)
+      → access y ≡ some (b, o)
+      → Q t
+      → (z : ℕ) → Within (place s i) n z
+      → Within (place t j) o z
+      → ⊥
+
+  -- each of the k turns goes round again
+  abbrev pub Repeats : ℕ → Regs → (ℕ → Type 0) → Type 0
+  Repeats k ρ₀ Q =
+      (F : Files) (j : ℕ)
+      → F 0 ≡ ρ₀
+      → j < k
+      → Upto F (suc j) 0
+      → Seen Q F (suc j) 0
+      → test (F (suc j)) l.again ≡ true
+
+  -- m is m₀ but for what the stores among the first t rows wrote in the k turns
+  pub record Painted (k : ℕ) (F : Files) (t : ℕ) (m : Mem) : Type 0 where
+    pub rest : m ≡ refill m₀ m.at m₀.world
+    pub small : AreBytes m.at
+    pub wrote : (u j b : ℕ) (w : Width) (a : Addr) (v : Operand)
+        → u < t
+        → j < k
+        → get_elem? l.rows u ≡ some (stores w a v)
+        → b < bytes (width w)
+        → m.at (address area (F (suc j)) a + b) ≡ operand (F (suc j)) v / 256 ^ b % 256
+    pub others : (z : ℕ)
+        → ((u j : ℕ) (w : Width) (a : Addr) (v : Operand)
+            → u < t
+            → j < k
+            → get_elem? l.rows u ≡ some (stores w a v)
+            → Within (address area (F (suc j)) a) (bytes (width w)) z
+            → ⊥)
+        → m.at z ≡ m₀.at z
+
+  -- k turns ran, and place says where they read and wrote
+  pub record Ran (k : ℕ) (F : Files) : Type 0 where
+    pub upto : Upto F k 0
+    pub touched : (i u : ℕ) (x : Row) → i < k → get_elem? l.rows u ≡ some x → Touched F i x
+    pub place : ℕ → ℕ → ℕ
+    pub placed : (j t n : ℕ) (x : Row) (a : Addr)
+        → j < k
+        → get_elem? l.rows t ≡ some x
+        → access x ≡ some (a, n)
+        → address area (F (suc j)) a ≡ place t j
+    pub apart : Apart k place
+    pub bytes : AreBytes m₀.at

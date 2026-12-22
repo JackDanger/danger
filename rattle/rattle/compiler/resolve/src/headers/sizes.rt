@@ -1,0 +1,557 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The dialect's impls that are for, or dereference to, something with no size.
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, items_of };
+ghost { from Rattle.resolve.specs.Terms use IsBound };
+ghost { from Rattle.types.specs.Ranges use Grows };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::families::check_plain_type;
+use super::impls::associated::with_binding;
+use crate::error::{Outcome, at};
+use crate::resolver::Shape;
+use crate::scope::sizes::{first_child, named_sized};
+use crate::scope::{Elision, Scope, access_of, is_self};
+use crate::terms::{TraitBound, trait_of};
+use crate::{Definitions, Error, Feature};
+use base::{ItemId, Span};
+use syntax::{GenericArgument, ItemKind as Written, Polarity, Predicate, Type};
+use traits::may_match;
+use types::proved::Inference;
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Lifetime, Owner, Parameter, Receiver, Ty};
+use walk::Preorder;
+
+/// Nothing holds such an impl's associated types. And it goes with its trait, so that every crate that
+/// could call it has it.
+pub(super) fn check_unsized_impl(
+    definitions: &Definitions,
+    written: syntax::Impl<'_>,
+    trait_id: ItemId,
+) -> Outcome<()> {
+    let is_index = definitions.items().lang(LangItem::Index) == Some(trait_id);
+    let is_to_owned = matches!(
+        definitions.items().find(trait_id),
+        Some(it) if it.is_in_library() && it.name() == "ToOwned"
+    );
+    let is_local = definitions.is_local(trait_id);
+    if written.polarity() == Polarity::Positive
+        && written.name().is_none()
+        && (!has_other_members(written) || is_index || is_to_owned || is_local)
+    {
+        Ok(())
+    } else {
+        Err((
+            written.self_type().span(),
+            Error::Unsupported(Feature::UnsizedImpl),
+        ))
+    }
+}
+
+fn has_other_members(written: syntax::Impl<'_>) -> bool {
+    for index in 0..written.members().len() {
+        if matches!(
+            written.members().element(index).kind(),
+            Written::TypeAlias { .. } | Written::Ghost { .. }
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Nothing else compares such an impl with its trait. A call checks its receiver against the trait's, and
+/// takes all else from the impl. So the receiver has to be the same, and no bound may be left out.
+pub(super) fn check_unsized_method(
+    items: &Items,
+    owner: ItemId,
+    method: &Item,
+    written: syntax::Function<'_>,
+) -> Outcome<()> {
+    let Some(trait_id) = unsized_trait(items, owner) else {
+        return Ok(());
+    };
+    let span = written.name().span();
+    let Some(declared) = items.find_child(trait_id, method.name()) else {
+        return Err((span, Error::UnknownMember));
+    };
+
+    if let ItemKind::Function(signature) = declared.kind()
+        && matches!(signature.owner(), Owner::Trait(..))
+        && signature.receiver() == written_receiver(written)
+        && own_bounds(items, declared) == own_bounds(items, method)
+    {
+        return Ok(());
+    }
+    Err((span, Error::UnlikeTraitMethod))
+}
+
+/// The trait that an impl is of, if it is for `str` or `[T]`.
+pub(crate) fn unsized_trait(items: &Items, owner: ItemId) -> Option<ItemId> {
+    let item = items.find(owner)?;
+    match item.kind() {
+        ItemKind::Impl(it) if it.implements().is_none() && !item.is_impl_for_dyn() => it.unsized_trait(),
+        _ => None,
+    }
+}
+
+/// `self` by value is refused earlier.
+fn written_receiver(written: syntax::Function<'_>) -> Option<Receiver> {
+    match written.parameters().get(0)? {
+        syntax::Parameter::Receiver { access, .. } => Some(Receiver::Reference(access_of(access)?)),
+        _ => None,
+    }
+}
+
+/// The trait of each of a method's own bounds, and how many types that bound gives, sorted. Only the
+/// impl's takes its function pointers to be `Unconditional`, so that is left out.
+fn own_bounds(items: &Items, method: &Item) -> Vec<(u64, usize)> {
+    let (table, mut inherited) = (method.own_table(), method.generics().inherited());
+    let mut bounds = Vec::new();
+    for parameter in method.generics().parameters() {
+        if inherited > 0 {
+            inherited -= 1;
+        } else if let Parameter::Witness(bound) = parameter
+            && let Some(trait_id) = trait_of(table.head_at(*bound))
+            && items.lang(LangItem::Unconditional) != Some(trait_id)
+        {
+            bounds.push((trait_id.to_bits(), table.children_at(*bound).len()));
+        }
+    }
+    bounds.sort();
+    bounds
+}
+
+/// A `Sized` that could be false would decide where the impl applies, so it can't just be dropped.
+pub(super) fn check_sized_clauses(written: syntax::Impl<'_>, has_maybe_sized: bool) -> Outcome<()> {
+    for index in 0..written.predicates().len() {
+        if let Predicate::Bounded {
+            subject: GenericArgument::Type(subject),
+            bounds,
+            ..
+        } = written.predicates().element(index)
+            && has_sized(bounds)
+            && (!is_name(subject) || (has_maybe_sized && is_self(subject)))
+        {
+            return Err((subject.span(), Error::SizeBound));
+        }
+    }
+    Ok(())
+}
+
+fn has_sized<'s>(bounds: syntax::List<'s, syntax::Bound<'s>>) -> bool {
+    for index in 0..bounds.len() {
+        if named_sized(bounds.element(index)).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_name(written: Type<'_>) -> bool {
+    matches!(written.kind(), syntax::TypeKind::Path(path) if path.as_ident().is_some())
+}
+
+/// What an impl of `Deref` or `DerefMut` implements instead, if its target is `str` or `[T]`.
+pub(super) fn unsized_deref<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Impl<'a>,
+    bound: TraitBound,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires bound { IsBound (items_of scope.old) types.old.table bound }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    let lang = scope.items().present(bound.trait_id).lang();
+    let Some(self_ty) = first_child(types, bound.ty) else {
+        return Ok(None);
+    };
+    let span = written.self_type().span();
+
+    if lang == Some(LangItem::DerefMut) && scope.settings().unsized_syntax {
+        if has_impl(scope.definitions(), types, LangItem::DerefSlice, self_ty) {
+            return Ok(Some(lang_bound(scope, types, span, LangItem::DerefSliceMut, self_ty)?));
+        }
+        if let Some(mut_bound) = deref_unsized_mut_to(scope, types, span, self_ty)? {
+            return Ok(Some(mut_bound));
+        }
+        // Its `Deref` may be yet to come.
+        if !scope.definitions().is_last_resort()
+            && !has_impl(scope.definitions(), types, LangItem::Deref, self_ty)
+        {
+            return Err((span, Error::Unavailable));
+        }
+    }
+
+    if lang == Some(LangItem::Index)
+        && !scope.has_unsized_self
+        && scope.settings().unsized_syntax
+        && let Some(output) = only_output(written)
+        && scope.is_text_or_slice(output)
+        && let Some(&idx_ty) = types.children(bound.ty).get(1)
+    {
+        return Ok(Some(index_to(scope, types, self_ty, idx_ty, output)?));
+    }
+
+    if lang == Some(LangItem::Deref)
+        && let Some(target) = only_target(written)
+    {
+        if scope.is_text_or_slice(target) {
+            return Ok(Some(deref_to(scope, types, self_ty, target)?));
+        }
+        if scope.settings().unsized_syntax
+            && (scope.unsized_name(target).is_some()
+                || scope.bare_dyn(target).is_some()
+                || scope.custom_dst(types, target).is_some())
+        {
+            return Ok(Some(deref_unsized_to(scope, types, self_ty, target)?));
+        }
+    }
+    Ok(None)
+}
+
+fn deref_unsized_mut_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    span: Span,
+    self_ty: Ty,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    let items = scope.items();
+    let Some(deref_id) = items.lang(LangItem::DerefUnsized) else {
+        return Ok(None);
+    };
+    let mut matched = None;
+    for &id in scope.definitions().impls(Some(deref_id), types.head(self_ty)).as_slice() {
+        if may_match(
+            items.present(id).own_table(),
+            items.present_impl(id).self_ty(),
+            types,
+            self_ty,
+        ) {
+            matched = Some(id);
+            break;
+        }
+    }
+    let Some(impl_id) = matched else {
+        return Ok(None);
+    };
+    let impl_item = items.present(impl_id);
+    let Some(header) = items.present_impl(impl_id).implements() else {
+        return Ok(None);
+    };
+    let table = impl_item.own_table();
+    let mut ref_ty = None;
+    for &child in table.children_at(header) {
+        if matches!(table.head_at(child), Head::Binding(_))
+            && let Some(&rhs) = table.children_at(child).first()
+        {
+            ref_ty = Some(rhs);
+            break;
+        }
+    }
+    let Some(ref_ty) = ref_ty else {
+        return Ok(None);
+    };
+    let lifetime = scope.add_lifetime("__deref");
+    let mut_ty = match table.head_at(ref_ty) {
+        Head::Named(id) if items.find(id).and_then(|it| it.lang()) == Some(LangItem::RefDyn) => {
+            let Some(&obj) = table.children_at(ref_ty).first() else {
+                return Ok(None);
+            };
+            let Some(mut_dyn) = items.known_lang(LangItem::MutDyn) else {
+                return Err((span, Error::MissingLangItem(LangItem::MutDyn)));
+            };
+            let copied_obj = crate::terms::Arguments::new().apply(types, table, obj);
+            types.make(Head::Named(mut_dyn), &[lifetime], &[copied_obj])
+        }
+        Head::Named(id) if id == ItemId::root("core").child("slice").child("CustomDstRef") => {
+            let children = table.children_at(ref_ty);
+            if children.len() != 2 {
+                return Ok(None);
+            }
+            let mut_id = ItemId::root("core").child("slice").child("CustomDstMut");
+            if items.find_known(mut_id).is_none() {
+                return Ok(None);
+            }
+            let dst = crate::terms::Arguments::new().apply(types, table, children[0]);
+            let elem = crate::terms::Arguments::new().apply(types, table, children[1]);
+            types.make(Head::Named(mut_id), &[lifetime], &[dst, elem])
+        }
+        _ => return Ok(None),
+    };
+    let Some(trait_id) = scope.lang_trait(LangItem::DerefUnsizedMut) else {
+        return Err((span, Error::MissingLangItem(LangItem::DerefUnsizedMut)));
+    };
+    let head = Head::Bound {
+        trait_id,
+        binds: 0,
+        has_self: true,
+    };
+    let ty = types.make(scope.items().counted(types, head, 1), &[lifetime], &[self_ty]);
+    let bound = TraitBound { trait_id, ty };
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Mut") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(Some(bound.like(with_binding(types, bound.ty, part, mut_ty))))
+}
+
+fn deref_unsized_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    self_ty: Ty,
+    target: Type<'a>,
+) -> Outcome<TraitBound>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (IsBound (items_of scope.old) types.new.table) }
+{
+    let span = target.span();
+    let lifetime = scope.add_lifetime("__deref");
+    let ref_ty = if let Some(name) = scope.unsized_name(target) {
+        at(span, scope.reference_form(types, name, lifetime))?
+    } else if let Some(bounds) = scope.bare_dyn(target) {
+        scope.set_elision(Elision::Forbidden);
+        scope.shared_dyn_at(types, span, lifetime, bounds)?
+    } else if let Some((dst, elem)) = scope.custom_dst(types, target) {
+        let ref_id = ItemId::root("core").child("slice").child("CustomDstRef");
+        if scope.items().find_known(ref_id).is_none() {
+            return Err((span, Error::Unsized));
+        }
+        types.make(Head::Named(ref_id), &[lifetime], &[dst, elem])
+    } else {
+        return Err((span, Error::Unsized));
+    };
+
+    let Some(trait_id) = scope.lang_trait(LangItem::DerefUnsized) else {
+        return Err((span, Error::MissingLangItem(LangItem::DerefUnsized)));
+    };
+    let head = Head::Bound {
+        trait_id,
+        binds: 0,
+        has_self: true,
+    };
+    let ty = types.make(scope.items().counted(types, head, 1), &[lifetime], &[self_ty]);
+    let bound = TraitBound { trait_id, ty };
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Ref") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(bound.like(with_binding(types, bound.ty, part, ref_ty)))
+}
+
+fn deref_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    self_ty: Ty,
+    target: Type<'a>,
+) -> Outcome<TraitBound>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (IsBound (items_of scope.old) types.new.table) }
+{
+    let span = target.span();
+    let syntax::TypeKind::Slice(inner) = target.kind() else {
+        return Ok(lang_bound(scope, types, span, LangItem::DerefStr, self_ty)?);
+    };
+
+    scope.set_elision(Elision::Forbidden);
+    let element = scope.ty(types, inner)?;
+    let bound = lang_bound(scope, types, span, LangItem::DerefSlice, self_ty)?;
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Elem") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(bound.like(with_binding(types, bound.ty, part, element)))
+}
+
+fn index_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    self_ty: Ty,
+    idx_ty: Ty,
+    output: Type<'a>,
+) -> Outcome<TraitBound>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (IsBound (items_of scope.old) types.new.table) }
+{
+    let span = output.span();
+    let ops_idx = ItemId::root("core").child("ops").child("index");
+    let syntax::TypeKind::Slice(inner) = output.kind() else {
+        let trait_id = ops_idx.child("IndexStr");
+        if scope.items().find_known(trait_id).is_none() {
+            return Err((span, Error::Unsized));
+        }
+        return Ok(TraitBound::new(scope.items(), types, trait_id, &[self_ty, idx_ty]));
+    };
+
+    let trait_id = ops_idx.child("IndexSlice");
+    if scope.items().find_known(trait_id).is_none() {
+        return Err((span, Error::Unsized));
+    }
+    scope.set_elision(Elision::Forbidden);
+    let element = scope.ty(types, inner)?;
+    let bound = TraitBound::new(scope.items(), types, trait_id, &[self_ty, idx_ty]);
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Elem") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(bound.like(with_binding(types, bound.ty, part, element)))
+}
+
+fn only_output(written: syntax::Impl<'_>) -> Option<Type<'_>> {
+    let mut found = None;
+    for index in 0..written.members().len() {
+        let member = written.members().element(index);
+        if let Written::TypeAlias {
+            name,
+            generics,
+            ty,
+            ..
+        } = member.kind()
+        {
+            if found.is_some()
+                || name.as_str() != "Output"
+                || !generics.is_empty()
+                || check_plain_type(member).is_err()
+            {
+                return None;
+            }
+            found = Some(ty?);
+        }
+    }
+    found
+}
+
+fn lang_bound(
+    scope: &Scope<'_>,
+    types: &mut Inference,
+    span: Span,
+    lang: LangItem,
+    self_ty: Ty,
+) -> Outcome<TraitBound>
+    requires { Has types.old.table self_ty }
+    ensures keeps { Grows types.old.table types.new.table }
+    ensures has { IfOk result (IsBound (items_of scope.now) types.new.table) }
+{
+    match scope.lang_trait(lang) {
+        Some(trait_id) => Ok(TraitBound::new(scope.items(), types, trait_id, &[self_ty])),
+        None => Err((span, Error::MissingLangItem(lang))),
+    }
+}
+
+/// The `T` of `type Target = T;`, if the impl has no other type.
+fn only_target(written: syntax::Impl<'_>) -> Option<Type<'_>> {
+    let mut found = None;
+    for index in 0..written.members().len() {
+        let member = written.members().element(index);
+        if let Written::TypeAlias {
+            name,
+            generics,
+            ty,
+            ..
+        } = member.kind()
+        {
+            if found.is_some()
+                || name.as_str() != "Target"
+                || !generics.is_empty()
+                || check_plain_type(member).is_err()
+            {
+                return None;
+            }
+            found = Some(ty?);
+        }
+    }
+    found
+}
+
+fn has_impl(definitions: &Definitions, types: &Inference, lang: LangItem, ty: Ty) -> bool
+    requires { Has types.now.table ty }
+{
+    let Some(trait_id) = definitions.items().lang(lang) else {
+        return false;
+    };
+    let (items, impls) = (
+        definitions.items(),
+        definitions.impls(Some(trait_id), types.head(ty)),
+    );
+    for &id in impls.as_slice() {
+        if may_match(
+            items.present(id).own_table(),
+            items.present_impl(id).self_ty(),
+            types,
+            ty,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What each pointer in a header would be, if the `?Sized` parameter behind it had no size.
+pub(super) fn wide_heads(
+    definitions: &Definitions,
+    types: &Inference,
+    header: Ty,
+    maybe_sized: &[u32],
+) -> Vec<ItemId>
+    requires { Has types.now.table header }
+{
+    let mut heads = Vec::new();
+    if maybe_sized.is_empty() {
+        return heads;
+    }
+
+    let mut walk = Preorder::new(header);
+    while let Some(part) = walk.next() {
+        if has_argument_among(types, part, maybe_sized) {
+            push_wide(definitions, types.head(part), &mut heads);
+        }
+        walk.enter(types.children(part));
+    }
+    heads
+}
+
+fn has_argument_among(types: &Inference, ty: Ty, parameters: &[u32]) -> bool
+    requires { Has types.now.table ty }
+{
+    for &argument in types.children(ty) {
+        if matches!(types.head(argument), Head::Parameter(index) if parameters.contains(&index)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_wide(definitions: &Definitions, pointer: Head, heads: &mut Vec<ItemId>) {
+    let items = definitions.items();
+    if pointer == Head::Reference(Access::Shared) {
+        heads.extend(items.lang(LangItem::RefDyn));
+        heads.extend(items.lang(LangItem::RefSlice));
+        heads.extend(items.lang(LangItem::RefStr));
+    } else if pointer == Head::Reference(Access::Unique) {
+        heads.extend(items.lang(LangItem::MutDyn));
+        heads.extend(items.lang(LangItem::MutSlice));
+    }
+
+    for form in definitions.forms.all() {
+        let thin = match form.shape {
+            Shape::Reference => Head::Reference(Access::Shared),
+            _ => Head::Named(form.origin),
+        };
+        if thin == pointer {
+            heads.push(form.target);
+        }
+    }
+}

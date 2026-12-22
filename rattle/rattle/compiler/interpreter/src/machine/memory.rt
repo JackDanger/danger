@@ -1,0 +1,730 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Memory is a set of blocks. A pointer can access only the block that its provenance names. See
+//! `Memory.antt`.
+
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::choices::Choices;
+use crate::language::bytes::{Byte, Range};
+use crate::language::value::{BlockId, Pointer};
+use crate::machine::view::ThreadId;
+use crate::machine::lazy_statics::{FIRST_STATIC, LazyStatics, SPACING, start_of};
+use crate::outcome::{Fault, require};
+use base::ItemId;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+pub(crate) const PAGE_SIZE: u64 = 4096;
+
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) enum BlockKind {
+    Stack,
+    Pages,
+    Static,
+    ThreadLocal,
+}
+
+/// Some of a block's bytes.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct Location {
+    pub(crate) block: BlockId,
+    pub(crate) addresses: Range,
+}
+
+impl Location {
+    pub(crate) fn new(pointer: Pointer, size: u64) -> Result<Location, Fault> {
+        Ok(Location {
+            block: pointer.block()?,
+            addresses: Range {
+                start: pointer.address,
+                size,
+            },
+        })
+    }
+
+    pub(crate) fn pointer(self) -> Pointer {
+        Pointer::into_block(self.block, self.addresses.start)
+    }
+}
+
+/// The bytes of a block up to the last one that was written, in chunks that copies of the block
+/// share until one of them writes the chunk.
+#[derive(Clone, Default, Drop)]
+pub(crate) struct Written {
+    /// Each holds `CHUNK` bytes, but the last, which holds the rest.
+    pub(crate) chunks: Vec<Arc<Vec<Byte>>>,
+    length: usize,
+}
+
+pub(crate) const CHUNK: usize = 512;
+
+impl Written {
+    fn of(bytes: Vec<Byte>) -> Self {
+        let length = bytes.len();
+        let chunks = bytes.chunks(CHUNK).map(|chunk| Arc::new(chunk.to_vec())).collect();
+        Written { chunks, length }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.length
+    }
+
+    pub(crate) fn get(&self, offset: usize) -> Option<Byte> {
+        self.chunks.get(offset / CHUNK)?.get(offset % CHUNK).copied()
+    }
+
+    /// Writes the bytes at the offset, with `initial` in any gap before them.
+    fn write(&mut self, offset: usize, new: &[Byte], initial: Byte) {
+        let end = offset.saturating_add(new.len()).max(self.length);
+        while self.length < end {
+            let room = CHUNK - self.length % CHUNK;
+            let added = room.min(end - self.length);
+            if room == CHUNK {
+                self.chunks.push(Arc::new(vec![initial; added]));
+            } else if let Some(last) = self.chunks.last_mut() {
+                Arc::make_mut(last).resize(self.length % CHUNK + added, initial);
+            }
+            self.length += added;
+        }
+        let mut at = offset;
+        let mut rest = new;
+        while !rest.is_empty() {
+            let within = at % CHUNK;
+            let count = rest.len().min(CHUNK - within);
+            let Some(chunk) = self.chunks.get_mut(at / CHUNK) else {
+                return;
+            };
+            if let (Some(target), Some(source)) = (
+                Arc::make_mut(chunk).get_mut(within..within + count),
+                rest.get(..count),
+            ) {
+                target.copy_from_slice(source);
+            }
+            rest = rest.get(count..).unwrap_or(&[]);
+            at += count;
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Block {
+    pub(crate) kind: BlockKind,
+    pub(crate) addresses: Range,
+    /// The bytes up to the last one that was written. The rest take no room.
+    pub(crate) written: Written,
+    /// The parts of a mapping that have been unmapped.
+    pub(crate) holes: Vec<Range>,
+    pub(crate) is_exposed: bool,
+    pub(crate) is_writable: bool,
+    /// What the block is called in the hash of a state, which, unlike its id, two runs agree on.
+    pub(crate) name: u64,
+    ghost ends: { addresses.start + addresses.size < 2 ^ 64 - 1 },
+}
+
+impl Block {
+    pub(crate) fn initial_byte(&self) -> Byte {
+        match self.kind {
+            BlockKind::Stack | BlockKind::Static => Byte::Uninit,
+            BlockKind::Pages | BlockKind::ThreadLocal => Byte::new(0),
+        }
+    }
+
+    fn has_address(&self, address: u64) -> bool {
+        self.offsets(Range {
+            start: address,
+            size: 1,
+        })
+        .is_ok()
+    }
+
+    /// Where in the block these addresses are.
+    fn offsets(&self, addresses: Range) -> Result<Range, Fault>
+        ensures { IfOk result λ it. (it.size ≡ addresses.size) × (it.start + it.size < 2 ^ 64) }
+    {
+        require(addresses.is_inside(self.addresses), Fault::OutOfBounds)?;
+        require(
+            !self.holes.iter().any(|hole| hole.overlaps(addresses)),
+            Fault::UseAfterFree,
+        )?;
+        Ok(Range {
+            start: addresses.start - self.addresses.start,
+            size: addresses.size,
+        })
+    }
+
+    fn read(&self, addresses: Range) -> Result<Vec<Byte>, Fault>
+        ensures { IfOk result λ it. length it ≡ addresses.size }
+    {
+        let offsets = self.offsets(addresses)?;
+        let initial = self.initial_byte();
+
+        let mut bytes = Vec::with_capacity(offsets.size as usize);
+        for offset in offsets.start..offsets.start + offsets.size {
+            bytes.push(self.written.get(offset as usize).unwrap_or(initial));
+        }
+        Ok(bytes)
+    }
+
+    fn write(&mut self, start: u64, new: &[Byte]) -> Result<(), Fault> {
+        let offsets = self.offsets(Range {
+            start,
+            size: new.len() as u64,
+        })?;
+        require(self.is_writable, Fault::ReadOnly)?;
+
+        let initial = self.initial_byte();
+        self.written.write(offsets.start as usize, new, initial);
+        Ok(())
+    }
+
+    /// Any run of a mapping's pages can be unmapped, and its last page may be short. Gives whether
+    /// that was the whole block.
+    fn unmap(&mut self, hole: Range) -> Result<bool, Fault> {
+        self.offsets(hole)?;
+        let ends_a_page = hole.size.is_multiple_of(PAGE_SIZE) || hole.end() == self.addresses.end();
+        let is_pages = self.kind == BlockKind::Pages
+            && hole.start.is_multiple_of(PAGE_SIZE)
+            && ends_a_page;
+        require(is_pages, Fault::InvalidFree)?;
+
+        self.holes.push(hole);
+        Ok(hole == self.addresses)
+    }
+}
+
+/// The live blocks, in parts that the copies of a world share until a block of the part is added,
+/// removed or written, so that a copy costs a pointer for each part.
+#[derive(Clone, Drop)]
+pub(crate) struct Blocks {
+    parts: Vec<Arc<HashMap<BlockId, Arc<Block>>>>,
+    count: usize,
+}
+
+pub(crate) type Part = HashMap<BlockId, Arc<Block>>;
+
+const PARTS: usize = 64;
+
+const MAPPING_TOP: u64 = 0x7000_0000_0000;
+
+impl Blocks {
+    fn new() -> Self {
+        let mut parts = Vec::new();
+        for _ in 0..PARTS {
+            parts.push(Arc::new(HashMap::new()));
+        }
+        Blocks { parts, count: 0 }
+    }
+
+    fn part_of(id: BlockId) -> usize {
+        id as usize % PARTS
+    }
+
+    /// Adds the blocks and chunks of bytes not yet in `blocks` and `chunks`, by allocation, and
+    /// gives how many bytes of chunks and of chunk tables they added.
+    pub(crate) fn census(&self, blocks: &mut HashSet<usize>, chunks: &mut HashSet<usize>) -> (usize, usize) {
+        let mut chunk_bytes = 0usize;
+        let mut table_bytes = 0usize;
+        for part in self.parts.iter() {
+            for block in part.values() {
+                if !blocks.insert(Arc::as_ptr(block).addr()) {
+                    continue;
+                }
+                table_bytes = table_bytes.saturating_add(block.written.chunks.len().saturating_mul(8));
+                for chunk in block.written.chunks.iter() {
+                    if chunks.insert(Arc::as_ptr(chunk).addr()) {
+                        chunk_bytes = chunk_bytes.saturating_add(chunk.len().saturating_mul(16));
+                    }
+                }
+            }
+        }
+        (chunk_bytes, table_bytes)
+    }
+
+    pub(crate) fn get(&self, id: &BlockId) -> Option<&Arc<Block>> {
+        self.parts.get(Self::part_of(*id))?.get(id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: &BlockId) -> Option<&mut Arc<Block>> {
+        let part = self.parts.get_mut(Self::part_of(*id))?;
+        if !part.contains_key(id) {
+            return None;
+        }
+        Arc::make_mut(part).get_mut(id)
+    }
+
+    pub(crate) fn insert(&mut self, id: BlockId, block: Arc<Block>) {
+        if let Some(part) = self.parts.get_mut(Self::part_of(id)) {
+            if Arc::make_mut(part).insert(id, block).is_none() {
+                self.count = self.count.saturating_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: &BlockId) -> Option<Arc<Block>> {
+        let part = self.parts.get_mut(Self::part_of(*id))?;
+        if !part.contains_key(id) {
+            return None;
+        }
+        let removed = Arc::make_mut(part).remove(id);
+        if removed.is_some() {
+            self.count = self.count.saturating_sub(1);
+        }
+        removed
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn parts(&self) -> &[Arc<Part>] {
+        &self.parts
+    }
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Memory {
+    pub(crate) blocks: Blocks,
+    /// Those that aren't empty and aren't statics, by their first address. Shared across snapshots
+    /// until a block is allocated or freed.
+    by_address: Arc<BTreeMap<u64, BlockId>>,
+    /// The statics that aren't empty, by their first address. They are never freed, so the copies
+    /// of a world share them.
+    static_addresses: Arc<BTreeMap<u64, BlockId>>,
+    next_id: BlockId,
+    last_freed: u64,
+    last_unmapped: u64,
+    /// Under a script, where the next fresh mapping ends: mappings go down from here, as a host
+    /// places them, and unmapping the lowest raises it again.
+    mapping_top: u64,
+    max_block_bytes: u64,
+    has_refused: bool,
+    pub(crate) lazy: LazyStatics,
+    /// For each thread, which of its slots name a live block, as a bitset of 64-bit words.
+    slots: Arc<Vec<Vec<u64>>>,
+}
+
+/// How a new block is named.
+#[derive(Clone, Copy)]
+pub(crate) enum Naming {
+    /// By the lowest slot of the thread's that no live block has, so that a thread that frees what
+    /// it allocated names its next blocks as it did before.
+    Slot(ThreadId),
+    /// By what it is, such as a static, which only one block at a time is.
+    Fixed(u64),
+}
+
+const SLOT_NAME: u64 = 1 << 63;
+
+/// The name of the block of a static or a thread's copy of one: a hash of what it is, kept apart
+/// from the names of slots.
+#[total]
+pub(crate) fn fixed_name(kind: u64, owner: u64, id: u64) -> u64 {
+    let mut hash = kind.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ owner;
+    hash = (hash ^ (hash >> 31)).wrapping_mul(0xff51_afd7_ed55_8ccd) ^ id;
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    (hash ^ (hash >> 29)) & !SLOT_NAME
+}
+
+#[total]
+fn slot_name(thread: ThreadId, slot: usize) -> u64 {
+    SLOT_NAME | ((thread as u64 & 0x7fff_ffff) << 32) | (slot as u64 & 0xffff_ffff)
+}
+
+fn check_alignment(pointer: Pointer, align: u64) -> Result<(), Fault> {
+    require(pointer.address.is_multiple_of(align), Fault::Misaligned)
+}
+
+impl Memory {
+    pub(crate) fn new(max_block_bytes: u64) -> Self {
+        Memory {
+            blocks: Blocks::new(),
+            by_address: Arc::new(BTreeMap::new()),
+            static_addresses: Arc::new(BTreeMap::new()),
+            next_id: 0,
+            last_freed: 0,
+            last_unmapped: 0,
+            mapping_top: MAPPING_TOP,
+            max_block_bytes,
+            has_refused: false,
+            lazy: LazyStatics::new(),
+            slots: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Whether a block was ever too large.
+    pub(crate) fn has_refused(&self) -> bool {
+        self.has_refused
+    }
+
+    /// The last block that has any of these addresses.
+    pub(crate) fn overlapping(&self, addresses: Range) -> Option<BlockId> {
+        let candidates = [
+            self.by_address.range(..addresses.end()).next_back(),
+            self.static_addresses.range(..addresses.end()).next_back(),
+        ];
+        for (_, id) in candidates.into_iter().flatten() {
+            if let Some(block) = self.blocks.get(id) {
+                if block.addresses.overlaps(addresses) {
+                    return Some(*id);
+                }
+            }
+        }
+        None
+    }
+
+    /// A block may go anywhere that is aligned, not null and clear of the live blocks. Chance would
+    /// never reuse an address, so this often tries the one that was freed last.
+    ///
+    /// With a script, whether a mapping reuses the address unmapped last is a choice the explorer
+    /// enumerates, and any other block, or a mapping that can't reuse it, goes somewhere fresh.
+    fn choose_addresses(
+        &self,
+        kind: BlockKind,
+        size: u64,
+        align: u64,
+        choices: &mut Choices,
+    ) -> Option<Range>
+        ensures { IfSome result λ it. it.start + it.size < 2 ^ 64 - 1 }
+    {
+        if choices.is_scripted() {
+            if kind == BlockKind::Pages {
+                if let Some(addresses) = self.fits(self.last_unmapped, size, align) {
+                    if choices.pick(2) == 1 {
+                        return Some(addresses);
+                    }
+                }
+                let below = self.mapping_top.saturating_sub(size);
+                let start = below.saturating_sub(below.checked_rem(align).unwrap_or(0));
+                if let Some(addresses) = self.fits(start, size, align) {
+                    return Some(addresses);
+                }
+            }
+            for _ in 0..limits::MAX_PLACEMENT_ATTEMPTS {
+                if let Some(addresses) = self.fits(choices.bits(), size, align) {
+                    return Some(addresses);
+                }
+            }
+            return None;
+        }
+        for _ in 0..limits::MAX_PLACEMENT_ATTEMPTS {
+            let near = if choices.one_in(2) {
+                self.last_freed
+            } else {
+                choices.bits()
+            };
+            if let Some(addresses) = self.fits(near, size, align) {
+                return Some(addresses);
+            }
+        }
+        None
+    }
+
+    /// The aligned addresses at or after `near`, if they are not null and clear of the live blocks.
+    fn fits(&self, near: u64, size: u64, align: u64) -> Option<Range>
+        ensures { IfSome result λ it. it.start + it.size < 2 ^ 64 - 1 }
+    {
+        let start = near.checked_next_multiple_of(align).unwrap_or(0);
+        let addresses = Range { start, size };
+        if start > 0 && addresses.end() < u64::MAX && self.overlapping(addresses).is_none() {
+            Some(addresses)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a block can have this size. A refusal is remembered.
+    pub(crate) fn admits(&mut self, size: u64) -> bool {
+        let is_too_large = size > self.max_block_bytes;
+        self.has_refused |= is_too_large;
+        !is_too_large
+    }
+
+    pub(crate) fn name_of(&self, id: BlockId) -> Option<u64> {
+        self.find(id).map(|block| block.name)
+    }
+
+    pub(crate) fn find(&self, id: BlockId) -> Option<&Block> {
+        match self.blocks.get(&id) {
+            Some(block) => Some(block),
+            None => self.lazy.kept.get(&id).map(|block| &**block),
+        }
+    }
+
+    /// The lazy static that a pointer is into, if it has no bytes yet.
+    pub(crate) fn unread_static(&self, pointer: Pointer) -> Option<(ItemId, BlockId)> {
+        let block = pointer.block().ok()?;
+        let id = self.lazy.id_of(block)?;
+        match self.find(block) {
+            Some(_) => None,
+            None => Some((id, block)),
+        }
+    }
+
+    /// Gives a lazy static its bytes, or gives `None` if there is no room.
+    pub(crate) fn fill_static(
+        &mut self,
+        id: BlockId,
+        bytes: Vec<Byte>,
+        has_cell: bool,
+    ) -> Option<()> {
+        let addresses = Range {
+            start: start_of(id),
+            size: bytes.len() as u64,
+        };
+        if addresses.size > SPACING || addresses.end() == u64::MAX {
+            return None;
+        }
+
+        // A pointer to a function or a table means nothing in another run, and another run may be
+        // barred from reading a cell.
+        let has_symbol = bytes.iter().any(|it| it.is_of_symbol());
+        let block = Block {
+            kind: BlockKind::Static,
+            addresses,
+            written: Written::of(bytes),
+            holes: Vec::new(),
+            is_exposed: false,
+            is_writable: false,
+            name: fixed_name(3, 0, self.lazy.id_of(id).map_or(id as u64, |item| item.to_bits())),
+        };
+        if has_symbol || has_cell {
+            self.blocks.insert(id, Arc::new(block));
+        } else {
+            Arc::make_mut(&mut self.lazy.kept).insert(id, Arc::new(block));
+        }
+        Some(())
+    }
+
+    /// Gives `None` if there is no room.
+    pub(crate) fn allocate(
+        &mut self,
+        kind: BlockKind,
+        size: u64,
+        align: u64,
+        choices: &mut Choices,
+        naming: Naming,
+    ) -> Option<Location> {
+        if !self.admits(size) || self.next_id >= FIRST_STATIC {
+            return None;
+        }
+
+        let addresses = self.choose_addresses(kind, size, align, choices)?;
+        if kind == BlockKind::Pages && addresses.start < self.mapping_top {
+            self.mapping_top = addresses.start;
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1)?;
+
+        let block = Block {
+            kind,
+            addresses,
+            written: Written::default(),
+            holes: Vec::new(),
+            is_exposed: false,
+            is_writable: true,
+            name: match naming {
+                Naming::Slot(thread) => self.take_slot(thread),
+                Naming::Fixed(name) => name,
+            },
+        };
+        self.blocks.insert(id, Arc::new(block));
+        if size > 0 && kind == BlockKind::Static {
+            Arc::make_mut(&mut self.static_addresses).insert(addresses.start, id);
+        } else if size > 0 {
+            Arc::make_mut(&mut self.by_address).insert(addresses.start, id);
+        }
+        Some(Location {
+            block: id,
+            addresses,
+        })
+    }
+
+    /// Only a whole block can be freed, and only in the way that it was allocated.
+    pub(crate) fn deallocate(
+        &mut self,
+        kind: BlockKind,
+        pointer: Pointer,
+        size: u64,
+    ) -> Result<(), Fault> {
+        let block = self
+            .blocks
+            .remove(&pointer.block()?)
+            .ok_or(Fault::UseAfterFree)?;
+        let addresses = Range {
+            start: pointer.address,
+            size,
+        };
+        require(
+            block.kind == kind && block.addresses == addresses,
+            Fault::InvalidFree,
+        )?;
+
+        if size > 0 {
+            Arc::make_mut(&mut self.by_address).remove(&pointer.address);
+        }
+        if kind == BlockKind::Pages {
+            self.last_unmapped = pointer.address;
+            if pointer.address == self.mapping_top {
+                self.mapping_top = pointer.address.saturating_add(size);
+            }
+        } else {
+            self.last_freed = pointer.address;
+        }
+        self.free_slot(block.name);
+        Ok(())
+    }
+
+    fn take_slot(&mut self, thread: ThreadId) -> u64 {
+        let slots = Arc::make_mut(&mut self.slots);
+        while slots.len() <= thread {
+            slots.push(Vec::new());
+        }
+        let Some(words) = slots.get_mut(thread) else {
+            return slot_name(thread, usize::MAX);
+        };
+        for (word_index, word) in words.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
+                *word |= 1u64.wrapping_shl(bit as u32);
+                return slot_name(thread, word_index * 64 + bit);
+            }
+        }
+        let slot = words.len() * 64;
+        words.push(1u64);
+        slot_name(thread, slot)
+    }
+
+    fn free_slot(&mut self, name: u64) {
+        if name & SLOT_NAME == 0 {
+            return;
+        }
+        let thread = ((name >> 32) & 0x7fff_ffff) as ThreadId;
+        let slot = (name & 0xffff_ffff) as usize;
+        let word_index = slot / 64;
+        let mask = 1u64.wrapping_shl((slot % 64) as u32);
+        let is_set = self
+            .slots
+            .get(thread)
+            .and_then(|words| words.get(word_index))
+            .is_some_and(|word| (*word & mask) != 0);
+        if !is_set {
+            return;
+        }
+        if let Some(words) = Arc::make_mut(&mut self.slots).get_mut(thread)
+            && let Some(word) = words.get_mut(word_index)
+        {
+            *word &= !mask;
+        }
+    }
+
+    pub(crate) fn unmap(&mut self, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        let block = self
+            .blocks
+            .get_mut(&pointer.block()?)
+            .ok_or(Fault::UseAfterFree)?;
+        if Arc::make_mut(block).unmap(Range {
+            start: pointer.address,
+            size,
+        })? {
+            self.deallocate(BlockKind::Pages, pointer, size)?;
+        }
+        Ok(())
+    }
+
+    /// An access of no bytes only has to be aligned.
+    pub(crate) fn load(&self, pointer: Pointer, size: u64, align: u64) -> Result<Vec<Byte>, Fault>
+        ensures { IfOk result λ it. length it ≡ size }
+    {
+        check_alignment(pointer, align)?;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+
+        let block = self.find(pointer.block()?).ok_or(Fault::UseAfterFree)?;
+        block.read(Range {
+            start: pointer.address,
+            size,
+        })
+    }
+
+    /// Checks that a write to these bytes would succeed, without copying any shared block or chunk.
+    pub(crate) fn check_writable(
+        &self,
+        pointer: Pointer,
+        size: u64,
+        align: u64,
+    ) -> Result<(), Fault> {
+        check_alignment(pointer, align)?;
+        if size == 0 {
+            return Ok(());
+        }
+
+        let id = pointer.block()?;
+        match self.blocks.get(&id) {
+            Some(block) => {
+                block.offsets(Range {
+                    start: pointer.address,
+                    size,
+                })?;
+                require(block.is_writable, Fault::ReadOnly)
+            }
+            None if id >= FIRST_STATIC => Err(Fault::ReadOnly),
+            None => Err(Fault::UseAfterFree),
+        }
+    }
+
+    pub(crate) fn store(
+        &mut self,
+        pointer: Pointer,
+        align: u64,
+        bytes: &[Byte],
+    ) -> Result<(), Fault> {
+        check_alignment(pointer, align)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let id = pointer.block()?;
+        match self.blocks.get_mut(&id) {
+            Some(block) => Arc::make_mut(block).write(pointer.address, bytes),
+            None if id >= FIRST_STATIC => Err(Fault::ReadOnly),
+            None => Err(Fault::UseAfterFree),
+        }
+    }
+
+    pub(crate) fn make_read_only(&mut self, id: BlockId) {
+        if let Some(block) = self.blocks.get_mut(&id) {
+            Arc::make_mut(block).is_writable = false;
+        }
+    }
+
+    pub(crate) fn expose(&mut self, pointer: Pointer) {
+        if let Ok(id) = pointer.block()
+            && let Some(block) = self.blocks.get_mut(&id)
+            && !block.is_exposed
+        {
+            Arc::make_mut(block).is_exposed = true;
+        }
+    }
+
+    /// A cast from an address gets the provenance of the exposed block that it is inside, or none.
+    pub(crate) fn find_exposed(&self, address: u64) -> Pointer {
+        if let Some(id) = self.overlapping(Range {
+            start: address,
+            size: 1,
+        })
+            && let Some(block) = self.blocks.get(&id)
+            && block.is_exposed
+            && block.has_address(address)
+        {
+            return Pointer::into_block(id, address);
+        }
+        Pointer::without_provenance(address)
+    }
+}

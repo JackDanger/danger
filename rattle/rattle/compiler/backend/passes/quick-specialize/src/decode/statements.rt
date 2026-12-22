@@ -1,0 +1,599 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads bodies, and the statements that direct control.
+
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { from Rattle.mir.types use body-Statement as Statement_variants_ };
+ghost { from Rattle.specializer.specs.Internal.Building use IsBlockAt, IsWhole };
+ghost {
+  from Rattle.specializer.specs.Internal.Decoding use
+    AddsArms, AddsKeys, CanDecodeInto, Extended, HasMarks, SameCounts, StartsWith, Step, covering
+};
+ghost {
+  from Rattle.specializer.specs.Internal.Nested.Reading use
+    ByResuming, CanEndArm, CanOpenArm, CanRead, GoesOnTo, HasRead, Opens, Resumes, reading
+};
+ghost { from Rattle.specializer.types use decode-statements-Open as Open };
+ghost { from Rattle.specializer_rules.specs.Decoded use ReadsBody, ReadsStatement };
+ghost { from Rattle.stack.specs.Machine use Goes };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use reverse };
+
+use super::actions::{copy_leaf, read_assign, read_call, read_store};
+use super::values::read_operand;
+use super::{Decoder, type_term};
+use crate::builder::{Arms, Builder, control};
+use crate::code::{COND, Op, Store, instruction, marker};
+use crate::mapping::vectors::can_copy;
+use mir::{Arm, Body, List, Local, Operand, Statement, Ty};
+use stack::Machine;
+
+#[never_panics]
+pub(super) fn read_body<'a, level l>(b: &mut Builder<'a>, d: &mut Decoder, body: Body<'a>)
+where
+    l >= 1,
+    logic l
+    requires can { CanDecodeInto b.old d.old.targets }
+    requires marks { HasMarks b.old d.old }
+    ensures whole { Extended d.old.targets b.old b.new [] }
+    ensures targets { d.new.targets ≡ d.old.targets }
+    ensures counts { SameCounts b.old b.new d.old d.new }
+    ensures step {
+        Step Unit Unit b.old b.new d.old d.new λ scene source watched old new.
+          ReadsBody scene source watched (reverse d.old.targets) old new (body_of body)
+    }
+{
+    let mut reader = Reader { b, d };
+    stack::run(&mut reader, body);
+}
+
+#[derive(Drop)]
+struct Reader<'r, 'a> {
+    b: &'r mut Builder<'a>,
+    d: &'r mut Decoder,
+}
+
+/// A statement that waits for a body. A storage, a block or a loop has the position of its row.
+#[derive(Drop)]
+enum Open<'a> {
+    /// A condition whose test is a constant.
+    Taken,
+    Storage(u32),
+    Block(u32),
+    /// Also the floor around the loop.
+    Loop(u32, u32),
+    /// With the arms after this one.
+    Arm(Arms, List<'a, Arm<'a>>, Body<'a>),
+    /// The same, where the last of them stands for the default: the next one, and the others.
+    Covering(Arms, Arm<'a>, List<'a, Arm<'a>>),
+    LastArm(Arms),
+}
+
+#[derive(Drop)]
+struct Frame<'a> {
+    waiting: Open<'a>,
+    rest: Body<'a>,
+}
+
+/// The body that a statement has to read before it goes on.
+type Inside<'a> = Option<(Body<'a>, Open<'a>)>;
+
+type Next<'a> = stack::Step<Body<'a>, Frame<'a>, ()>;
+
+impl<'a> Machine<Body<'a>> for Reader<'_, 'a> {
+    ghost { from Rattle.specializer.specs.Internal.Nested.Reading use reader };
+
+    type Frame = Frame<'a>;
+
+    type Value = ();
+
+    ghost contract = { reader };
+
+    #[inline(always)]
+    #[never_panics]
+    fn start(&mut self, body: Body<'a>) -> Next<'a> {
+        read_statements(self.b, self.d, body)
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn resume(&mut self, frame: Frame<'a>, _value: ()) -> Next<'a> {
+        let inside = after_body(self.b, self.d, frame.waiting);
+        go_on(self.b, inside, frame.rest)
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn read_statements<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    mut body: Body<'a>,
+) -> Next<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures { Goes reading (b.old, d.old) body (b.new, d.new) result }
+{
+    loop {
+        let rest = body.clone();
+        let Some(statement) = body.next() else {
+            return Next::Done(());
+        };
+        if !read_leaf(b, d, &statement, rest) {
+            let inside = open_statement(b, d, statement);
+            return go_on(b, inside, body);
+        }
+        if !b.is_reachable {
+            return Next::Done(());
+        }
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn go_on<'a, level l>(b: &Builder<'a>, inside: Inside<'a>, rest: Body<'a>) -> Next<'a>
+where
+    l >= 1,
+    logic l
+    ensures { (d : _) → GoesOnTo (b.now, d) inside rest result }
+{
+    match inside {
+        Some((inner, waiting)) => Next::Call(inner, Frame { waiting, rest }),
+        None if b.is_reachable => Next::Tail(rest),
+        None => Next::Done(()),
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn after_body<'a, level l>(b: &mut Builder<'a>, d: &mut Decoder, waiting: Open<'a>) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { (old : _) × (s : _) × ByResuming (HasRead old s) waiting (b.old, d.old) }
+    ensures { Resumes waiting (b.old, d.old) (b.new, d.new) result }
+{
+    match waiting {
+        Open::Taken => None,
+        Open::Storage(position) => after_storage(b, position),
+        Open::Block(position) => after_block(b, d, position),
+        Open::Loop(position, outer) => after_loop(b, d, position, outer),
+        Open::Arm(arms, keyed, otherwise) => open_arm(b, arms, keyed, otherwise),
+        Open::Covering(arms, next, rest) => open_covering_arm(b, arms, next, rest),
+        Open::LastArm(arms) => after_last_arm(b, arms),
+    }
+}
+
+/// Whether it has read the statement, which `rest` starts with.
+#[never_panics]
+fn read_leaf<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    statement: &Statement<'a>,
+    rest: Body<'a>,
+) -> bool
+where
+    l >= 1,
+    logic l
+    requires ready { CanRead (b.old, d.old) }
+    requires starts { StartsWith (body_of rest) (statement_of statement.now) }
+    ensures read { result ≡ true → HasRead (b.old, d.old) statement.now (b.new, d.new) }
+    ensures left { result ≡ false → (b.new ≡ b.old) × (d.new ≡ d.old) }
+{
+    match statement {
+        Statement::Assign(target, rvalue) => read_assign(b, d, *target, rvalue, rest),
+        Statement::Call(target, callee, arguments) => {
+            read_call(b, d, *target, callee, arguments, rest);
+        }
+        Statement::Store(place, value) => read_store(b, d, place, *value),
+        Statement::Bulk(target, _, _) => copy_leaf(b, d, *target, rest, false),
+        Statement::Vector(target, op) if can_copy(op) => copy_leaf(b, d, *target, rest, false),
+        Statement::Exit(depth) => read_exit(b, d, *depth),
+        Statement::Return(value) => read_return(b, d, *value),
+        Statement::Abort(kind) => b.stop(marker(Op::Abort(*kind), 0)),
+        Statement::Unreachable => b.stop(marker(Op::Unreachable, 0)),
+        Statement::Label(_) => {}
+        _ => return false,
+    }
+    true
+}
+
+#[never_panics]
+fn read_exit<level l>(b: &mut Builder<'_>, d: &mut Decoder, depth: u32)
+where
+    l >= 1,
+    logic l
+    requires { CanDecodeInto b.old d.old.targets }
+    ensures whole { Extended d.old.targets b.old b.new [] }
+    ensures targets { d.new.targets ≡ d.old.targets }
+    ensures counts { SameCounts b.old b.new d.old d.new }
+    ensures step {
+        Step Unit Unit b.old b.new d.old d.new λ scene source watched old new.
+          ReadsStatement scene source watched (reverse d.old.targets) old new (Syntax.exit depth)
+    }
+{
+    if depth < d.targets.len() {
+        control::exit(b, d.targets.item(d.targets.len() - depth - 1));
+    } else {
+        d.is_supported = false;
+    }
+}
+
+#[never_panics]
+fn read_return<level l>(b: &mut Builder<'_>, d: &mut Decoder, value: Operand)
+where
+    l >= 1,
+    logic l
+    requires { CanDecodeInto b.old d.old.targets }
+    ensures whole { Extended d.old.targets b.old b.new [] }
+    ensures targets { d.new.targets ≡ d.old.targets }
+    ensures counts { SameCounts b.old b.new d.old d.new }
+    ensures step {
+        Step Unit Unit b.old b.new d.old d.new λ scene source watched old new.
+          ReadsStatement scene source watched
+            (reverse d.old.targets)
+            old new
+            (Syntax.return (operand_of value))
+    }
+{
+    let value = read_operand(b, d, value);
+    b.stop(instruction(Op::Return, 0, value, 0, 0));
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_statement<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    statement: Statement<'a>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures { Opens (b.old, d.old) statement (b.new, d.new) result }
+{
+    match statement {
+        Statement::WithStorage(pointer, ty, body) => open_storage(b, d, pointer, ty, body),
+        Statement::Block(body) => open_block(b, d, body),
+        Statement::Loop(body) => open_loop(b, d, body),
+        Statement::Cond(test, on_true, on_false) => open_cond(b, d, test, on_true, on_false),
+        Statement::Switch(test, keyed, otherwise) => open_any_switch(b, d, test, keyed, otherwise),
+        _ => {
+            d.is_supported = false;
+            None
+        }
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_storage<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    pointer: Local,
+    ty: Ty,
+    body: Body<'a>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures {
+        Opens (b.old, d.old) (Statement_variants_.WithStorage pointer ty body) (b.new, d.new) result
+    }
+{
+    let Some(variable) = b.variables.find(pointer) else {
+        d.is_supported = false;
+        return None;
+    };
+    let ty = type_term(&b.terms, d, ty);
+    let position = b.out.push(instruction(Op::Storage, variable.ty, 0, 0, ty));
+    b.set(pointer, position);
+    Some((body, Open::Storage(position)))
+}
+
+#[inline(always)]
+#[never_panics]
+fn after_storage<'a, level l>(b: &mut Builder<'a>, position: u32) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    ensures { (d : _) → Resumes (Open.Storage position) (b.old, d) (b.new, d) result }
+{
+    b.out.push(marker(Op::EndStorage, position));
+    None
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_block<'a, level l>(b: &mut Builder<'a>, d: &mut Decoder, body: Body<'a>) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures { Opens (b.old, d.old) (Statement_variants_.Block body) (b.new, d.new) result }
+{
+    let position = control::open_block(b);
+    d.targets.push(position);
+    Some((body, Open::Block(position)))
+}
+
+#[inline(always)]
+#[never_panics]
+fn after_block<'a, level l>(b: &mut Builder<'a>, d: &mut Decoder, position: u32) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { IsWhole b.old × IsBlockAt b.old position }
+    ensures { Resumes (Open.Block position) (b.old, d.old) (b.new, d.new) result }
+{
+    d.targets.pop();
+    control::close_block(b, position);
+    None
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_loop<'a, level l>(b: &mut Builder<'a>, d: &mut Decoder, body: Body<'a>) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures { Opens (b.old, d.old) (Statement_variants_.Loop body) (b.new, d.new) result }
+{
+    let (position, outer) = (control::open_loop(b), b.floor);
+    b.floor = b.out.len();
+    d.loops = d.loops.wrapping_add(1);
+    d.targets.push(position);
+    Some((body, Open::Loop(position, outer)))
+}
+
+#[inline(always)]
+#[never_panics]
+fn after_loop<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    position: u32,
+    outer: u32,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    ensures { Resumes (Open.Loop position outer) (b.old, d.old) (b.new, d.new) result }
+{
+    d.targets.pop();
+    control::close_loop(b, position);
+    b.floor = outer;
+    d.loops = d.loops.wrapping_sub(1);
+    None
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_cond<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    test: Operand,
+    on_true: Body<'a>,
+    on_false: Body<'a>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures {
+        Opens
+          (b.old, d.old)
+          (Statement_variants_.Cond test on_true on_false)
+          (b.new, d.new)
+          result
+    }
+{
+    let test = read_operand(b, d, test);
+    if let Some(bits) = b.bits(test) {
+        return Some((if bits != 0 { on_true } else { on_false }, Open::Taken));
+    }
+    let mut arms = control::open_switch(b, test, 2, COND);
+    arms = control::next_arm(b, arms);
+    Some((on_true, Open::Arm(arms, List::empty(), on_false)))
+}
+
+/// A default that faults needs no arm, and the last of the others then needs no test.
+#[inline(always)]
+#[never_panics]
+fn open_any_switch<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    test: Operand,
+    keyed: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures {
+        Opens
+          (b.old, d.old)
+          (Statement_variants_.Switch test keyed otherwise)
+          (b.new, d.new)
+          result
+    }
+{
+    let mut rest = keyed.clone();
+    if keyed.len() > 1
+        && faults(&otherwise)
+        && let Some(first) = rest.next()
+    {
+        return open_covering(b, d, test, first, rest);
+    }
+    open_switch(b, d, test, keyed, otherwise)
+}
+
+#[inline(always)]
+#[never_panics]
+fn faults(body: &Body<'_>) -> bool
+    ensures { IsTrue result → StartsWith (body_of body.now) Syntax.unreachable }
+{
+    match body.clone().next() {
+        Some(Statement::Unreachable) => true,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_covering<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    test: Operand,
+    arm: Arm<'a>,
+    rest: List<'a, Arm<'a>>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures {
+        (otherwise : _)
+        → StartsWith (body_of otherwise) Syntax.unreachable
+        → Opens
+            (b.old, d.old)
+            (Statement_variants_.Switch test (arm ∷ rest) otherwise)
+            (b.new, d.new)
+            result
+    }
+{
+    let (test, first) = (read_operand(b, d, test), b.store.arms.len());
+    read_covering_keys(&mut b.store, &arm, rest.clone());
+
+    let count = b.store.arms.since(first).len;
+    let arms = control::open_switch(b, test, count, first);
+    open_covering_arm(b, arms, arm, rest)
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_covering_arm<'a, level l>(
+    b: &mut Builder<'a>,
+    arms: Arms,
+    arm: Arm<'a>,
+    mut rest: List<'a, Arm<'a>>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanOpenArm b.old arms }
+    ensures { (d : _) → Resumes (Open.Covering arms arm rest) (b.old, d) (b.new, d) result }
+{
+    let more = control::next_arm(b, arms);
+    match rest.next() {
+        Some(next) => Some((arm.body, Open::Covering(more, next, rest))),
+        None => Some((arm.body, Open::LastArm(more))),
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_switch<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    test: Operand,
+    keyed: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanRead (b.old, d.old) }
+    ensures {
+        Opens
+          (b.old, d.old)
+          (Statement_variants_.Switch test keyed otherwise)
+          (b.new, d.new)
+          result
+    }
+{
+    let (test, first) = (read_operand(b, d, test), b.store.arms.len());
+    read_all_keys(&mut b.store, keyed.clone());
+
+    let count = b.store.arms.since(first).len;
+    let arms = control::open_switch(b, test, count, first);
+    open_arm(b, arms, keyed, otherwise)
+}
+
+#[inline(always)]
+#[never_panics]
+fn open_arm<'a, level l>(
+    b: &mut Builder<'a>,
+    arms: Arms,
+    mut keyed: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanOpenArm b.old arms }
+    ensures {
+        (d : _) → Resumes (Open.Arm arms keyed otherwise) (b.old, d) (b.new, d) result
+    }
+{
+    let more = control::next_arm(b, arms);
+    match keyed.next() {
+        Some(arm) => Some((arm.body, Open::Arm(more, keyed, otherwise))),
+        None => Some((otherwise, Open::LastArm(more))),
+    }
+}
+
+#[inline(always)]
+#[never_panics]
+fn after_last_arm<'a, level l>(b: &mut Builder<'a>, arms: Arms) -> Inside<'a>
+where
+    l >= 1,
+    logic l
+    requires { CanEndArm b.old arms }
+    ensures { (d : _) → Resumes (Open.LastArm arms) (b.old, d) (b.new, d) result }
+{
+    control::close_switch(b, arms);
+    None
+}
+
+#[never_panics]
+fn read_all_keys<'a>(store: &mut Store<'_>, mut keyed: List<'a, Arm<'a>>)
+    ensures { (otherwise : _) → AddsArms store.old store.new (arms_with body_of keyed otherwise) }
+{
+    while let Some(arm) = keyed.next() {
+        read_keys(store, arm.keys.clone());
+    }
+    read_keys(store, List::empty());
+}
+
+#[never_panics]
+fn read_covering_keys<'a>(store: &mut Store<'_>, first: &Arm<'a>, mut rest: List<'a, Arm<'a>>)
+    ensures { AddsArms store.old store.new (covering first.now rest) }
+{
+    let mut keys = first.keys.clone();
+    while let Some(next) = rest.next() {
+        read_keys(store, keys);
+        keys = next.keys.clone();
+    }
+    read_keys(store, List::empty());
+}
+
+#[never_panics]
+fn read_keys(store: &mut Store<'_>, mut keys: List<'_, u128>)
+    ensures { AddsKeys store.old store.new keys }
+{
+    let start = store.keys.len();
+    while let Some(key) = keys.next() {
+        store.keys.push(key);
+    }
+    let keys = store.keys.since(start);
+    store.arms.push(keys);
+}

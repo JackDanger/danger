@@ -1,0 +1,369 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that acts in line performs Low's call.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Machine use wrap
+from Rattle.ids.types use FnId
+from Rattle.o3_emission.specs.Internal.Holds use Does, Holds
+from Rattle.o3_emission.specs.Internal.Setup use
+    AreMatched, CodeAt, Setup, ShownAt, Stands, address_at, body_rsp, frame, layout, low, measure,
+    raised, scene, seen, thread_register
+from Rattle.o3_emission.specs.Internal.Tracks use HasReserved, Room, Tracks
+from Rattle.o3_emission.specs.Lemmas.Calls.Clobbering use junk_of, tracks_resumed
+from Rattle.o3_emission.specs.Lemmas.Calls.InLine.Rows use OnlyResults
+from Rattle.o3_emission.specs.Lemmas.Geometry use
+    area_is_below, is_spill_at, opened_is_below, top_is
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_emission.specs.Lemmas.Saved use same_on
+from Rattle.o3_emission.specs.Lemmas.Showing use is_inside
+from Rattle.o3_emission.specs.Lemmas.Standing use
+    Flows, IsSetting, base_stays, known_flows, lowered, raised_fits, raised_other, raised_rsp,
+    shown_lowered, stands_low
+from Rattle.o3_emission.specs.Rewritten use Matches, register
+from Rattle.o3_emission.specs.Stances use Level, base_register
+from Rattle.o3_interface.specs.Boundary use IsAfter, IsAt
+from Rattle.o3_interface.specs.Emitted use Performs, Runs
+from Rattle.o3_interface.specs.Frame use KeepsSpills, is_spill
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.o3_interface.specs.Names use Action, Callee, is_jump
+from Rattle.wide_low.specs.Lemmas.Calls use after_in_line, forget_flags
+from Rattle.wide_low.specs.Meaning use put, receive_all, state, step, word_in
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Where, gpr
+from Rattle.wide_run.specs.Processor use word_at
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.wide_x64_low.specs.Low use LowEnd, LowInst, Regs
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64_layout_theory.specs.Lemmas.Junk use got-flags, got_masks
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes_alike, update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, false≢true, not
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Setup) where
+  -- What code in line needs of the registers.
+  pub record Sees (registers : Regs) (core : Core) : Type 0 where
+    pub fits : IsWellFormed core
+    pub gprs :
+        (number : ℕ) → number < 32 → ¬ (number ≡ rsp) → core.gpr number ≡ registers.gpr number
+    pub thread_pointer : core.gpr thread_register ≡ wrap it.x86.setting.thread_pointer
+
+  -- Of the registers that `core` had, only the result's has changed.
+  pub record Resumed (core : Core) (places : List Where) (results : List ℕ) (bytes : Bytes)
+      (address : ℕ) (cpu : Cpu Registers) : Type 0 where
+    pub last : Core
+    pub is_shown : ShownAt it address last cpu
+    pub has_bytes : last.mem ≡ bytes
+    pub fits : IsWellFormed last
+    pub registers : (number : ℕ) → ¬ (number ≡ rax) → last.gpr number ≡ core.gpr number
+    pub only_results : OnlyResults places core last
+    pub vectors : (last.vec ≡ core.vec) × (last.high ≡ core.high)
+    pub keeps_spills : KeepsSpills (frame it) 0 core.mem last.mem
+    pub has_results : results ≡ map (word_at last) places
+
+  mod _ (callee : Callee) (action : Action) (words : List ℕ) (places : List Where) where
+    abbrev pub Resumes : Core → (next : ℕ) (before : Cpu Registers) → Type 0
+    Resumes core next before =
+        (results : List ℕ) (after : Cpu Registers) (readable writable : ℕ → Bool)
+        → IsAfter (frame it) callee words before results after action
+        → AreBytes after.bytes
+        → Runs (scene it) readable writable (λ _. Resumed core places results after.bytes next) 0
+            after
+
+    -- The code from `here` gets to the boundary, and from the far side to `next`.
+    pub record Acts (here next : ℕ) (core : Core) : Type 0 where
+      pub stays : is_jump action ≡ false
+      pub out : (cpu : Cpu Registers) (bytes : Bytes) (readable writable : ℕ → Bool)
+          → ShownAt it here core cpu
+          → Runs
+              (scene it)
+              readable writable
+              (λ _ before.
+                ((address : ℕ) → before.bytes address ≡ core.mem address)
+                × IsAt (frame it) callee words action bytes before
+                × Resumes core next before)
+              0 cpu
+
+  mod _ (callee : FnId) where
+    abbrev pub ActsFor : Regs → (here next : ℕ) → Core → Type 0
+    ActsFor registers =
+        Acts (it.names.callee callee.id) (it.names.callee callee.id).action
+          (map (word_in registers registers.outs) (it.places callee.id).params)
+          (it.places callee.id).results
+
+    abbrev pub IsMatched : Type 0
+    IsMatched =
+        Matches (it.names.callee callee.id).action (it.names.callee callee.id) (it.places callee.id)
+
+    abbrev pub AlwaysActs : (here next : ℕ) → Type 0
+    AlwaysActs here next =
+        (registers : Regs) (core : Core)
+        → IsMatched
+        → Sees registers core
+        → ActsFor registers here next core
+
+  -- The same, of the cores that layout's theory sees.
+  record Kept (core : Core) (places : List Where) (last : Core) : Type 0 where
+    fits : IsWellFormed last
+    registers : (number : ℕ) → ¬ (number ≡ rax) → last.gpr number ≡ core.gpr number
+    only_results : OnlyResults places core last
+    vectors : (last.vec ≡ core.vec) × (last.high ≡ core.high)
+    keeps_spills : KeepsSpills (frame it) 0 core.mem last.mem
+
+  lowering_keeps_results : (core last : Core) (places : List Where)
+      → OnlyResults places core last
+      → map (word_at (lowered it last)) places ≡ map (word_at last) places
+  lowering_keeps_results _ last _ (inl answers) =
+      rw (answers, update_other last.gpr rsp (body_rsp it) rax λ same. omega) refl
+  lowering_keeps_results _ _ _ (inr (nothing, _)) = rw nothing refl
+
+  kept_below :
+      {core : Core} {places : List Where} {results : List ℕ} {bytes : Bytes} {address : ℕ}
+      {cpu : Cpu Registers} (level : Level)
+      → Room it
+      → core.gpr rsp ≡ body_rsp it
+      → (resumed : Resumed (raised it level core) places results bytes address cpu)
+      → Kept core places (lowered it resumed.last)
+  kept_below {core} level room has_rsp resumed =
+      let last = resumed.last in
+      let other = update_other last.gpr rsp (body_rsp it) in
+      record {
+        fits =
+            IsWellFormed-set_gpr last rsp _ resumed.fits
+              (omega only (stands_low it room Level.below));
+        registers = λ number apart. elim (ℕ_discrete number rsp) [
+          | yes same ↦ rw same (update_same last.gpr rsp _ ∙ sym has_rsp)
+          | no not_rsp ↦
+              other number not_rsp
+              ∙ resumed.registers number apart
+              ∙ raised_other it level core number not_rsp
+        ];
+        only_results = elim resumed.only_results [
+          | inl answers ↦ inl answers
+          | inr (nothing, same) ↦ inr (nothing,
+              other rax (λ never. omega) ∙ same ∙ raised_other it level core rax λ never. omega)
+        ];
+        vectors = resumed.vectors;
+        keeps_spills = resumed.keeps_spills;
+      }
+
+  -- Low's registers once the code has left the processor with the core `last`.
+  abbrev answered : Regs → (places : List Where) (last : Core) → Regs
+  answered registers places last =
+      receive_all (forget_flags registers (junk_of (layout it) last)) places
+        (map (word_at last) places)
+
+  mod _ {callee : FnId} (registers : Regs) {first : ℕ → ℕ} {core : Core} where
+    performs :
+        {here next new_rank rank : ℕ} {lines : List LowInst} {end : LowEnd} {bytes : Bytes}
+        (cpu : Cpu Registers) (held : Held)
+        → ActsFor callee registers here next core
+        → ShownAt it here core cpu
+        → ((address : ℕ) → is_spill (frame it) address ≡ false → core.mem address ≡ bytes address)
+        → new_rank < rank
+        → (it.places callee.id).in_line ≡ not (is_jump (it.names.callee callee.id).action)
+        → ((results : List ℕ) (now : Bytes) (later : Cpu Registers)
+              (resumed : Resumed core (it.places callee.id).results results now next later)
+            → Holds it new_rank
+                (state
+                  (lines, end)
+                  (answered registers (it.places callee.id).results (lowered it resumed.last))
+                  first)
+                resumed.last.mem later)
+        → Performs (frame it) (low it) (Holds it) rank held bytes cpu (
+            step it.places it.function
+              (Inst.Call callee ∷ lines)
+              end registers first
+              (seen it held bytes))
+    unfolding step
+    performs {new_rank = new_rank} {lines = lines} {end} {bytes} cpu _ acts shown has_bytes falls
+          is_told holds readable writable _ _ =
+        runs_then (acts.out cpu bytes readable writable shown) λ _ _ _ (same, is_at, resumes).
+          Runs.arrives (
+            inr ((λ address outside. same address ∙ has_bytes address outside, is_at),
+              λ jumps. absurd (false≢true (sym acts.stays ∙ jumps)),
+              λ results after _ is_after may_read may_write _. Runs.assumes λ sane _.
+                runs_then (resumes results after may_read may_write is_after sane.has_bytes)
+                  λ _ later _ resumed.
+                    let junk = junk_of (layout it) (lowered it resumed.last) in
+                    Runs.arrives (junk, new_rank, inr falls,
+                      rw
+                        (after_in_line (it.places callee.id) registers junk
+                          (is_told ∙ ap not acts.stays))
+                        (subst₂
+                          (λ words now.
+                            Holds it new_rank
+                              (state (lines, end)
+                                (receive_all (forget_flags registers junk)
+                                  (it.places callee.id).results words)
+                                first)
+                              now later)
+                          (lowering_keeps_results core resumed.last _ resumed.only_results
+                            ∙ sym resumed.has_results)
+                          resumed.has_bytes (holds results after.bytes later resumed)))))
+
+  has_thread_pointer : (core : Core)
+      → Room it
+      → HasReserved it core
+      → core.gpr thread_register ≡ wrap it.x86.setting.thread_pointer
+  has_thread_pointer _ room reserved = reserved.0 ∙ room.entered.is_called.has_thread_pointer
+
+  mod _ {core last : Core} {places : List Where} (kept : Kept core places last) where
+    keeps_rsp : last.gpr rsp ≡ core.gpr rsp
+    keeps_rsp = kept.registers rsp omega
+
+    keeps_saved : map last.gpr callee_saved ≡ map core.gpr callee_saved
+    keeps_saved = same_on rax _ _ callee_saved kept.registers refl
+
+    mod _ {registers : Regs} {first : ℕ → ℕ} {old : Bytes}
+        (tracks : Tracks it registers first old core) where
+      keeps_outgoing : (k : ℕ)
+          → k < (layout it).outgoing
+          → load_bytes last.mem 8 (core.gpr rsp + 8 * k)
+            ≡ load_bytes core.mem 8 (core.gpr rsp + 8 * k)
+      keeps_outgoing k small =
+          let at = core.gpr rsp + 8 * k in
+          let room = tracks.room in
+          load_bytes_alike last.mem core.mem 8 at at λ j inside. kept.keeps_spills (at + j) omega (
+            is_spill_at it room (at + j) (omega only (tracks.has_rsp, room.is_deep))
+              (omega only (inside, small, tracks.has_rsp, area_is_below it room,
+                opened_is_below it room, top_is it))
+              (inl (omega only (inside, small, tracks.has_rsp))))
+
+      -- With any general registers that are the processor's.
+      tracks_with : (general : ℕ → ℕ)
+          → last.gpr rax ≡ general rax
+          → ((number : ℕ) → ¬ (number ≡ rax) → general number ≡ registers.gpr number)
+          → Tracks it
+              (record (forget_flags registers (junk_of (layout it) last)) { gpr = general })
+              first last.mem last
+      unfolding junk_of
+      tracks_with general has_result others =
+          let agrees = tracks.agrees in
+          tracks_resumed it registers first old core last kept.fits keeps_rsp keeps_saved tracks
+            (λ address _. kept.keeps_spills address omega) _
+            (record {
+              gprs = λ number real. elim (ℕ_discrete number rax) [
+                | yes same ↦ rw same has_result
+                | no other ↦
+                    kept.registers number other
+                    ∙ agrees.gprs number real
+                    ∙ sym (others number other)
+              ];
+              xmms = λ number real. rw kept.vectors.0 (agrees.xmms number real);
+              highs = λ number real. rw kept.vectors.1 (agrees.highs number real);
+              flags = sym (got-flags (layout it) last kept.fits);
+              masks = sym (got_masks (layout it) last kept.fits);
+              cells = λ k. others (32 + k) omega;
+              vectors = λ _. refl;
+              uppers = λ _. refl;
+              ins = refl;
+              outs = λ k small. rw keeps_rsp (agrees.outs k small ∙ sym (keeps_outgoing k small));
+            })
+
+      tracks_answered : Tracks it (answered registers places last) first last.mem last
+      tracks_answered = elim kept.only_results [
+        | inl answers ↦ rw answers (
+            tracks_with (update registers.gpr rax (last.gpr rax))
+              (sym (update_same registers.gpr rax _)) (update_other registers.gpr rax _))
+        | inr (nothing, same) ↦
+            rw nothing (tracks_with registers.gpr (same ∙ tracks.agrees.gprs rax omega) λ _ _. refl)
+      ]
+
+  -- The processor tracks `before`, and the code acts as Low does from `registers`.
+  acts_from :
+      {i j rank : ℕ} {callee : FnId} {lines : List LowInst} {end : LowEnd} {before : Regs}
+      {first : ℕ → ℕ} {bytes : Bytes} {core : Core} (registers : Regs) (cpu : Cpu Registers)
+      (held : Held) (rest : CodeAt it j lines end)
+      → measure it j rest < rank
+      → Flows it i j × ¬ IsSetting it i
+      → AreMatched it (Inst.Call callee ∷ lines)
+      → Tracks it before first bytes core
+      → Stands it i core cpu
+      → ((now : Core)
+          → Sees before now
+          → ActsFor callee registers (address_at it i) (address_at it j) now)
+      → ((last : Core)
+          → Kept core (it.places callee.id).results last
+          → Tracks it (answered registers (it.places callee.id).results last) first last.mem last)
+      → Performs (frame it) (low it) (Holds it) rank held bytes cpu (
+          step it.places it.function
+            (Inst.Call callee ∷ lines)
+            end registers first
+            (seen it held bytes))
+  acts_from {before = before} {core = core} registers cpu held rest falls flowing matched tracks
+        stands acts answers =
+      let level = stands.level in
+      let other = raised_other it level core in
+      let sees : Sees before (raised it level core) = record {
+        fits = raised_fits it level core tracks.room tracks.agrees.fits;
+        gprs = λ number real apart. other number apart ∙ tracks.agrees.gprs number real;
+        thread_pointer =
+            other thread_register (λ same. omega)
+            ∙ has_thread_pointer core tracks.room tracks.reserved;
+      } in
+      performs registers cpu held (acts _ sees) stands.is_shown
+        (λ address outside. tracks.agrees.usable address (rw outside tt)) falls matched.0.1
+        λ _ _ _ resumed.
+          let kept = kept_below level tracks.room tracks.has_rsp resumed in
+          is_inside it rest matched.1 (answers _ kept) (record {
+            level = level;
+            is_known = known_flows it flowing.0 stands.is_known;
+            has_base =
+                base_stays it flowing.0.2 flowing.1 (λ _ _. kept.registers base_register omega)
+                  stands.has_base;
+            is_shown =
+                shown_lowered it level resumed.last
+                  (resumed.registers rsp omega ∙ raised_rsp it level core) resumed.is_shown;
+          })
+
+  pub acting_does :
+      {i j rank : ℕ} {callee : FnId} {lines : List LowInst} {end : LowEnd}
+      (rest : CodeAt it j lines end)
+      → measure it j rest < rank
+      → (IsMatched callee → Flows it i j × ¬ IsSetting it i)
+      → AlwaysActs callee (address_at it i) (address_at it j)
+      → Does it i (Inst.Call callee ∷ lines) end rank
+  acting_does rest falls flowing acts = record {
+    out = λ registers _ _ _ cpu held matched tracks stands _.
+        acts_from registers cpu held rest falls (flowing matched.0.0) matched tracks stands
+          (λ now sees. acts registers now matched.0.0 sees) λ _ kept. tracks_answered kept tracks;
+  }
+
+  -- The result takes the place of a word that only Low has put in `rax`.
+  pub acts_over :
+      {i j rank : ℕ} {callee : FnId} {lines : List LowInst} {end : LowEnd} {before : Regs}
+      {first : ℕ → ℕ} {bytes : Bytes} {core : Core} (word : ℕ) (cpu : Cpu Registers) (held : Held)
+      (rest : CodeAt it j lines end)
+      → let registers = put before (Loc.Gpr (register rax)) word in
+        measure it j rest < rank
+        → Flows it i j × ¬ IsSetting it i
+        → AreMatched it (Inst.Call callee ∷ lines)
+        → Tracks it before first bytes core
+        → Stands it i core cpu
+        → (it.places callee.id).results ≡ [ gpr rax ]
+        → ((now : Core)
+            → Sees before now
+            → ActsFor callee registers (address_at it i) (address_at it j) now)
+        → Performs (frame it) (low it) (Holds it) rank held bytes cpu (
+            step it.places it.function
+              (Inst.Call callee ∷ lines)
+              end registers first
+              (seen it held bytes))
+  acts_over {before = before} word cpu held rest falls flowing matched tracks stands results acts =
+      let aimed = update before.gpr rax word in
+      acts_from _ cpu held rest falls flowing matched tracks stands acts λ last kept. rw results (
+        tracks_with kept tracks (update aimed rax (last.gpr rax)) (sym (update_same aimed rax _))
+          λ number other.
+            update_other aimed rax _ number other ∙ update_other before.gpr rax word number other)

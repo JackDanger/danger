@@ -1,0 +1,72 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first half of a cycle, in which the processor fetches and decodes an instruction.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleLemmas.Memory use can_fetch
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Environment use Environment, HasBytes, context_of, permits
+from RattleX86Execution.Trees use Allows
+from RattleX86Execution.User use user_access
+from X86.Base.Address use Contents, Loc
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Init use List, Option, false, some, true, ◌≡◌
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Sem.Sem use Sem
+from X86.State.Interrupt use Exception
+from X86.State.Regs use InterruptShadow, Regs
+from X86.State.Translation use Access, AccessKind, PageFaultCause, Translation
+from X86.Std.List use get?, length, map
+from X86.Syntax.Instr use Instr
+
+-- The memory has this code from `first` on, and may run it.
+abbrev pub IsCode : Environment → (memory : ℕ → ℕ) (first : ℕ) → List Byte → Type 0
+IsCode env memory first code =
+    (index : ℕ) (byte : Byte)
+    → get? code index ≡ some byte
+    → (can_fetch (env.permissions (first + index)) ≡ true) × (toNat byte ≡ memory (first + index))
+
+-- The processor is at this instruction, which ends at `next`.
+pub record IsAt (env : Environment) (regs : Regs) (memory : Contents) (instruction : Instr)
+    (next : ℕ) : Type 0 where
+  pub bytes : List Byte
+  pub decodes : Decodes env.cpu bytes instruction
+  pub ends : next ≡ toNat regs.rip + length bytes
+  pub mem : ℕ → ℕ
+  pub has_bytes : HasBytes env mem memory
+  pub is_code : IsCode env mem (toNat regs.rip) bytes
+
+abbrev pub after_fetch : Regs → (next : Bits 64) → Regs
+after_fetch regs next = record regs {
+  user.rip = next;
+  user.systemFlags.rf = false;
+  hidden.interruptShadow = InterruptShadow.none;
+}
+
+-- The tree only translates addresses and fetches code, until `rest` is left or a page is out. Each
+-- of our logics can skip such a part, so we follow the model through a fetch just once.
+pub data TreeLeadsTo {A : Type 0} (env : Environment) (memory : Contents) (rest : Prog A)
+    : Prog A → Type 0 where
+  arrives : {tree : Prog A} → tree ≡ rest → TreeLeadsTo env memory rest tree
+  pages : {address : Bits 64} {kind : AccessKind} {cause : PageFaultCause}
+      → permits kind (env.permissions (toNat address)) ≡ true
+      → env.MayPage
+      → TreeLeadsTo env memory rest
+          (Prog.exit (Exit.raise (Exception.pageFault address (user_access kind) cause)))
+  translates : {address : Bits 64} {access : Access} {next : Translation → Prog A}
+      → Allows env.space (Req.translate address access)
+      → ((found : Translation)
+          → env.space.Translates address access found
+          → TreeLeadsTo env memory rest (next found))
+      → TreeLeadsTo env memory rest (Prog.ask (Req.translate address access) next)
+  fetches : {places : Loc} {next : Option (List Byte) → Prog A}
+      → Allows env.space (Req.fetch places)
+      → TreeLeadsTo env memory rest (next (some (map (Table.get memory) places)))
+      → TreeLeadsTo env memory rest (Prog.ask (Req.fetch places) next)
+
+pub record LeadsTo {A : Type 0} (env : Environment) (memory : Contents) (action : Sem A)
+    (regs : Regs) (rest : Sem A) (after : Regs) : Type 0 where
+  pub out : TreeLeadsTo env memory (rest (context_of env) after) (action (context_of env) regs)

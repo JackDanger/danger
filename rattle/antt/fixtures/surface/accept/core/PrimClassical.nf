@@ -1,0 +1,1 @@
+(X : Type 0) → ((x : X) → (y : X) → (x' : Path X x y) → (y' : Path X x y) → Path (Path X x y) x' y') → (Y : X → Type 0) → ((x : X) → (x' : Y x) → (y : Y x) → (x'' : Path (Y x) x' y) → (y' : Path (Y x) x' y) → Path (Path (Y x) x' y) x'' y') → ((x : X) → ∥ Y x ∥₁) → ∥ ((x : X) → Y x) ∥₁

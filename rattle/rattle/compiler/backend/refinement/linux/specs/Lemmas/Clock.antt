@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading a clock by calling the vDSO.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.linux.specs.Lemmas.Services use
+    Resumes, checked_call, register, service_at, service_with
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use from_bits
+from RattleThreads.Kernel use Service, Transfer, finds_transfer
+from RattleThreads.Machine use code_bytes
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Regs use r12, r13, r14, r15, rax, rbp, rbx, rdi, rsi, rsp
+from native.Bool use leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+pub record Clock : Type 0 where
+  pub is_entry : (address : ℕ) → Bool
+  pub returns_to : ℕ  -- the executable calls it from one place
+
+abbrev pub is_at_clock : Clock → Image → Registers → Bool
+is_at_clock clock image registers =
+    clock.is_entry (toNat registers.rip) && not (is_some (code_bytes image (toNat registers.rip)))
+
+-- The model lets it use a page of stack, which includes the return address.
+abbrev pub clock_transfer : Clock → (id buffer stack : ℕ) → Transfer
+clock_transfer clock id buffer stack = record {
+  name = "clock_gettime";
+  arguments = [ id ];
+  sent = [];
+  unshown = 0;
+  filled = [ range buffer 16 ];
+  lent = some (record { bytes = range (stack - 4088) 4096; returns_to = clock.returns_to });
+}
+
+-- For a clock above 23, the model lets it make a system call with any arguments.
+abbrev pub clock_service : Clock → (id buffer stack : ℕ) → Option Service
+clock_service clock id buffer stack =
+    only_if (leb id 23 && leb 4088 stack)
+      (finds_transfer λ _. some (clock_transfer clock id buffer stack))
+
+abbrev pub service_in : Clock → Image → Registers → Option Service
+service_in clock image registers =
+    cond (is_at_clock clock image registers)
+      (clock_service clock (register registers rdi) (register registers rsi)
+        (register registers rsp))
+      (service_at image registers)
+
+-- It returns a C `int`.
+pub record HasReadClock (clock : Clock) (before : Registers) (result : ℤ) (after : Registers)
+    : Type 0 where
+  pub is_back : toNat after.rip ≡ clock.returns_to
+  pub has_result : from_bits i32 (register after rax % 2 ^ 32) ≡ result
+  pub pops : register after rsp ≡ (register before rsp + 8) % 2 ^ 64
+  pub keeps_others :
+      map (Table.get after.gpr) [ rbx, rbp, r12, r13, r14, r15 ]
+      ≡ map (Table.get before.gpr) [ rbx, rbp, r12, r13, r14, r15 ]
+  pub keeps_vectors : (after.vec ≡ before.vec) × (after.mask ≡ before.mask)
+
+abbrev pub ResumesIf : Clock → (was_at_clock : Bool) → Registers → ℤ → Registers → Type 0
+ResumesIf clock true = HasReadClock clock
+ResumesIf _ false = Resumes
+
+abbrev pub ResumesIn :
+    Clock → Image → (before : Registers) (result : ℤ) (after : Registers) → Type 0
+ResumesIn clock image before = ResumesIf clock (is_at_clock clock image before) before
+
+pub is_not_at_clock : (clock : Clock) (image : Image) (registers : Registers) {service : Service}
+    → service_at image registers ≡ some service
+    → is_at_clock clock image registers ≡ false
+unfolding service_at
+is_not_at_clock clock image registers {service} = with_any (checked_call image registers)
+  where
+    with_any : (call : Option Service)
+        → service_with image registers call ≡ some service
+        → is_at_clock clock image registers ≡ false
+    with_any _ found = grind_qf only found

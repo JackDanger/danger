@@ -1,0 +1,652 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The image of a loaded executable, and what is true of each item in it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Detours use all_direct, one_is_near
+use Rattle.assembler.specs.Loaded as Assembled
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use test
+from Rattle.link.specs.Link use CanLink, definitions_of, is_cache, is_from_linux
+use Rattle.link.specs.Loading
+from Rattle.link.specs.Loading use HasBytes
+from Rattle.link.specs.Memory use HasItem, HasProgram, initial_bytes, rights_of
+from Rattle.link.specs.Placement use IsInRange, start_of_item
+use Rattle.object.specs.Code as Machine
+from Rattle.object.specs.Code use relocate
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Lemmas.Relocate use relocate-shift
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    LocalsEnd, LocalsStart, PointersEnd, PointersStart, Settings, contents-Contents as Kinds,
+    relocation-Relocation as Relocation, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Inputs use IsInputBounds, bounds_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime_theory.specs.Lemmas.Environment use
+    lists_are_below, lists_start, ram_of, segment_is_below, strings_are_above, strings_are_below,
+    strings_start, top_is_low
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Strings use
+    is_either, lists_symbol, near_field_is_inside, strings_symbol, targets_are_linked
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use
+    IsIn, get_or-zeros, holds_of_one, index_is_in, length-replicate, one_passes, which_passes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
+    Misses, PointerFits, Spans, all_miss, entries_of, filling_is_pointwise, lists_items,
+    others_miss, pointers_miss
+from Rattle.runtime_theory.specs.Lemmas.Runs use passes, symbol_is_low
+from Rattle.runtime_theory.specs.Lemmas.Start use
+    Entry, HasEntries, Space, filled_in, load_address, told_bytes, with_settings
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Loaded use MappedVdso
+from RattleFunction.Processor use Image, Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any, only_if
+from RattleLanguage.Syntax use StaticId
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All
+use X86.Base.Table
+use X86User.Abi.Elf
+from X86User.Linux.Execve.Loaded use
+    Launch, ProcessImage, ProcessImage-Valid, ProcessImage-byteAt, ProcessImage-rsp
+from X86User.Linux.State use Boot, UserPage-promised
+from X86User.Machine.AddressSpace use Mapping-allows, lookup
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, bind, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+ram_holds :
+    {process : ProcessImage} {boot : Boot} {file : Elf.File} {launch : Launch} {address n : ℕ}
+    {rights : Loading.Rights}
+    → ProcessImage-Valid process boot file launch
+    → Loading.HasByte process address rights n
+    → ram_of process address ≡ n
+unfolding ProcessImage-byteAt lookup Mapping-allows UserPage-promised
+ram_holds valid has =
+    let (_, page, contents, _) = valid.segments has.segment has.offset has.is_listed has.contains in
+    rw (← has.is_at, Table.get_ofFn, rw has.has_rights.0 at page, contents) has.is_byte
+
+-- The program never writes these.
+abbrev pub is_fixed : Contents → Bool
+is_fixed (Kinds.Code _) = true
+is_fixed (Kinds.Constant _) = true
+is_fixed _ = false
+
+abbrev pub is_per_thread : Contents → Bool
+is_per_thread (Kinds.ThreadLocal _ _) = true
+is_per_thread _ = false
+
+abbrev pub is_local : (id : StaticId) (size align : ℕ) → Symbol → Contents → Bool
+is_local id size align (Symbols.ThreadLocal own) (Kinds.ThreadLocal own_size own_align) =
+    eqb own id && eqb own_size size && eqb own_align align
+is_local _ _ _ _ _ = false
+
+pub record Mapped : Type 0 where
+  pub objects : List Object
+  pub process : ProcessImage
+  pub boot : Boot
+  pub file : Elf.File
+  pub launch : Launch
+  pub is_valid : ProcessImage-Valid process boot file launch
+  pub program : HasProgram objects process
+  pub has_strings : program.offset strings_symbol ≡ strings_start is_valid - program.base
+  pub has_lists : program.offset lists_symbol ≡ lists_start is_valid - program.base
+  pub can_link : CanLink objects
+  pub pointers_fit :
+      All
+        (λ it. All (PointerFits (size_of it.contents)) (pointers_of it.contents))
+        (definitions_of objects)
+  pub tables : ℕ
+  pub settings : Definition
+  pub has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings
+  pub input_bounds : (it : Definition) × IsIn (definitions_of objects) it × IsInputBounds it
+  pub instances : Instances
+  pub vdso : MappedVdso process
+
+mod _ (mapped : Mapped) where
+  abbrev pub items : List Definition
+  items = definitions_of mapped.objects
+
+  abbrev pub address_of : Symbol → ℕ
+  address_of symbol = mapped.program.base + mapped.program.offset symbol
+
+  abbrev pub place_of : Definition → Range
+  place_of it = range (address_of (symbol_of it)) (size_of it.contents)
+
+  abbrev pub between : (start end : ℕ) → Range
+  between start end = range (mapped.program.base + start) (end - start)
+
+  abbrev pub text_range : Range
+  text_range = between mapped.program.has_text.start mapped.program.has_text.end
+
+  abbrev pub pointers_range : Range
+  pointers_range =
+      between (mapped.program.offset (Symbols.Marker PointersStart))
+        (mapped.program.offset (Symbols.Marker PointersEnd))
+
+  abbrev pub cache_range : Range
+  cache_range = between mapped.program.has_cache.start mapped.program.has_cache.end
+
+  abbrev pub locals_range : Range
+  locals_range =
+      range (address_of (Symbols.Marker LocalsStart))
+        (address_of (Symbols.Marker LocalsEnd) - address_of (Symbols.Marker LocalsStart))
+
+  abbrev pub settings_range : Range
+  settings_range = range (address_of (Symbols.Runtime Settings)) 112
+
+  abbrev pub slots_range : Range
+  slots_range = range (end_of settings_range) 16
+
+  abbrev pub bounds_range : Range
+  bounds_range = range (address_of bounds_symbol) 48
+
+  -- What Linux put on its own stack.
+  abbrev pub first_stack : Range
+  first_stack =
+      let start = ProcessImage-rsp mapped.process in range start (mapped.process.stackTop - start)
+
+  unfoldable pub in_an_item : (test : Contents → Bool) (address : ℕ) → Bool
+  in_an_item test address =
+      any (λ (it : Definition). test it.contents && in_range (place_of it) address) items
+
+  abbrev pub is_from_file : (address : ℕ) → Bool
+  is_from_file address =
+      in_an_item (λ _. true) address
+      || in_range pointers_range address
+      || in_range cache_range address
+      || in_range locals_range address
+
+  abbrev pub is_present : (address : ℕ) → Bool
+  is_present address =
+      is_from_file address || in_range first_stack address || in_range mapped.vdso.bytes address
+
+  -- Nothing writes to `argc`. But it is the byte after `main`'s stack, and so part of its region.
+  abbrev pub may_be_written : (address : ℕ) → Bool
+  may_be_written address =
+      in_an_item (λ it. (rights_of it).may_write) address
+      || in_range cache_range address
+      || in_range locals_range address
+      || eqb address first_stack.start
+
+  abbrev pub all_entries : List Entry
+  all_entries = flat_map (entries_of mapped.program.base mapped.program.offset) items
+
+  -- The file's bytes once the pointers are filled in.
+  abbrev pub final_ram : (address : ℕ) → ℕ
+  final_ram = filled_in mapped.program.base all_entries (ram_of mapped.process)
+
+  -- What one item holds by then, from its definition alone.
+  abbrev pub final_bytes : Definition → (address : ℕ) → ℕ
+  final_bytes it =
+      filled_in mapped.program.base (entries_of mapped.program.base mapped.program.offset it)
+        λ address. get_or (initial_bytes mapped.program.offset it) (address - (place_of it).start) 0
+
+  abbrev pub settings_bytes : Space → (address : ℕ) → ℕ
+  settings_bytes space = with_settings settings_range.start space (told_bytes space)
+
+  -- The settings are constants once they are filled in.
+  abbrev pub image_of : Space → (symbol_for : Routine → Option Symbol) → Image
+  image_of space symbol_for = record {
+    bytes = λ address.
+        cond (in_an_item is_fixed address) (some (final_ram address))
+          (only_if (in_range settings_range address) (settings_bytes space address));
+    code = text_range;
+    entry = λ routine. bind (symbol_for routine) λ symbol. some (address_of symbol);
+    static_address = λ id. address_of (Symbols.Static id);
+    thread_local_offset = λ id size align.
+        only_if (any (λ (it : Definition). is_local id size align (symbol_of it) it.contents) items)
+          (address_of (Symbols.ThreadLocal id));
+    cache_words = cache_range;
+    table_space = range space.start space.table_size;
+    instance = mapped.instances;
+  }
+
+  abbrev pub image_end : ℕ
+  image_end = address_of (Symbols.Marker LocalsEnd)
+
+  pub stack_is_above : image_end ≤ first_stack.start
+  stack_is_above =
+      let bounds = mapped.program.has_bounds in
+      let last =
+        mapped.program.locals_are_zeros.byte (locals_range.size - 1)
+          (rw length-replicate (omega only bounds.has_locals)) in
+      omega only (last.is_at, bounds.has_locals,
+        segment_is_below mapped.is_valid last.segment last.offset last.is_listed last.contains)
+
+  pub strings_are_placed :
+      (address_of strings_symbol ≡ strings_start mapped.is_valid)
+      × (image_end ≤ address_of strings_symbol)
+  strings_are_placed =
+      omega only (mapped.has_strings, stack_is_above, strings_are_above mapped.is_valid)
+
+  pub lists_are_placed : address_of lists_symbol ≡ lists_start mapped.is_valid
+  lists_are_placed = omega only (mapped.has_lists, stack_is_above)
+
+  abbrev pub linked_of : Linked
+  linked_of =
+      let bounds = mapped.program.has_bounds in
+      record {
+        text = λ address.
+            only_if (in_range text_range address && in_an_item is_fixed address)
+              (final_ram address);
+        address = address_of;
+        start = mapped.program.base;
+        end = address_of strings_symbol;
+        has_symbol = λ symbol.
+            by_test (is_from_linux symbol)
+              (λ is. elim (is_either symbol is) [
+                | inl same ↦ omega only (ap address_of same)
+                | inr same ↦ omega only (ap address_of same, lists_are_placed, strings_are_placed,
+                    lists_are_below mapped.is_valid)
+              ])
+              λ is_linked. omega only (bounds.last symbol is_linked, strings_are_placed);
+        in_user_space =
+            omega only
+              (strings_are_placed, strings_are_below mapped.is_valid, top_is_low mapped.is_valid);
+      }
+
+  -- ## Items
+
+  pub ram_has : {address n : ℕ} {rights : Loading.Rights}
+      → Loading.HasByte mapped.process address rights n
+      → ram_of mapped.process address ≡ n
+  ram_has = ram_holds mapped.is_valid
+
+  spans_of : {address : ℕ} {rights : Loading.Rights} {bytes : List ℕ}
+      → HasBytes mapped.process address rights bytes
+      → Spans (ram_of mapped.process) address bytes
+  spans_of has i inside = ram_has (has.byte i inside)
+
+  pub record Owns (it : Definition) (address : ℕ) : Type 0 where
+    pub is_item : IsIn items it
+    pub is_inside : ((place_of it).start ≤ address) × (address < end_of (place_of it))
+
+  pub which_item : (test : Contents → Bool) (address : ℕ)
+      → in_an_item test address ≡ true
+      → (it : Definition) × Owns it address × (test it.contents ≡ true)
+  unfolding in_an_item
+  which_item test address found =
+      let (it, is_item, passes) =
+        which_passes (λ (it : Definition). test it.contents && in_range (place_of it) address) items
+          found in
+      (it, record { is_item = is_item; is_inside = grind_qf only passes }, grind_qf only passes)
+
+  pub is_in_item : {it : Definition} {address : ℕ} (test : Contents → Bool)
+      → Owns it address
+      → test it.contents ≡ true
+      → in_an_item test address ≡ true
+  unfolding in_an_item
+  is_in_item {address} test owns passes =
+      one_passes (λ (it : Definition). test it.contents && in_range (place_of it) address) items
+        owns.is_item (grind_qf only (passes, owns.is_inside))
+
+  pub has_item : {it : Definition}
+      → IsIn items it
+      → HasItem mapped.program.offset mapped.process mapped.program.base it
+  has_item =
+      holds_of_one (HasItem mapped.program.offset mapped.process mapped.program.base)
+        mapped.program.has_items
+
+  abbrev pub AreApart : Definition → Definition → Type 0
+  AreApart a b =
+      (end_of (place_of a) ≤ (place_of b).start) ⊎ (end_of (place_of b) ≤ (place_of a).start)
+
+  indices_are_apart : (i j : ℕ) (d : Definition)
+      → i < length items
+      → j < length items
+      → ¬ (i ≡ j)
+      → AreApart (get_or items i d) (get_or items j d)
+  indices_are_apart i j d has_i has_j differs =
+      let order : (i < j) ⊎ (j < i) = omega only differs in
+      elim order [
+        | inl before ↦ omega only (mapped.program.are_disjoint i j d before has_j)
+        | inr after ↦ omega only (mapped.program.are_disjoint j i d after has_i)
+      ]
+
+  pub same_or_apart : {a b : Definition} → IsIn items a → IsIn items b → (a ≡ b) ⊎ AreApart a b
+  same_or_apart {a} first second =
+      let cases : (first.index ≡ second.index) ⊎ ¬ (first.index ≡ second.index) = omega in
+      elim cases [
+        | inl same ↦ inl (sym (first.is_at a) ∙ ap (λ i. get_or items i a) same ∙ second.is_at a)
+        | inr differs ↦ inr (
+            rw (first.is_at a, second.is_at a) at
+              (indices_are_apart first.index second.index a first.is_index second.is_index differs))
+      ]
+
+  pub not_in_other_item : {it : Definition} {address : ℕ} (test : Contents → Bool)
+      → Owns it address
+      → test it.contents ≡ false
+      → in_an_item test address ≡ false
+  not_in_other_item {address} test owns fails =
+      let never : ¬ (in_an_item test address ≡ true) = λ found.
+        let (_, also_owns, passes) = which_item test address found in
+        elim (same_or_apart owns.is_item also_owns.is_item) [
+          | inl same ↦ cc only (ap (λ (it : Definition). test it.contents) same, fails, passes)
+          | inr apart ↦ omega only (apart, owns.is_inside, also_owns.is_inside)
+        ] in
+      grind_qf only never
+
+  pub item_is_inside : {it : Definition}
+      → IsIn items it
+      → (end_of pointers_range ≤ (place_of it).start) × (end_of (place_of it) ≤ image_end)
+  item_is_inside {it} is_item =
+      let offset = mapped.program.offset in
+      let either : (start end : ℕ) (contents : Contents)
+          → IsInRange offset start end contents
+          → (offset (Symbols.Marker PointersEnd) ≤ start)
+            × (end ≤ offset (Symbols.Marker LocalsEnd)) =
+        λ _ _. elim [
+          | Kinds.ThreadLocal _ _ ↦ λ inside.
+              omega only
+                (inside, mapped.program.has_text.is_in_range, mapped.program.has_bounds.has_locals)
+          | _ ↦ λ inside. omega only (inside, mapped.program.has_bounds.has_locals)
+        ] in
+      omega only
+        (either _ _ it.contents (has_item is_item).is_in_range, mapped.program.has_pointers.1)
+
+  item_misses : (address k : ℕ) (d : Definition)
+      → k < length items
+      → (address < (place_of (get_or items k d)).start)
+        ⊎ (end_of (place_of (get_or items k d)) ≤ address)
+      → Misses mapped.program.base mapped.program.offset address (get_or items k d)
+  item_misses address k d inside outside =
+      let it = get_or items k d in
+      pointers_miss mapped.program.base mapped.program.offset
+        (start_of_item mapped.program.offset it) (size_of it.contents) address outside
+        (pointers_of it.contents) (mapped.pointers_fit k d inside)
+
+  pub item_holds :
+      {it : Definition} {address : ℕ} → Owns it address → final_ram address ≡ final_bytes it address
+  item_holds {it} {address} owns =
+      let is_item = owns.is_item in
+      let i = address - (place_of it).start in
+      let is_first : ram_of mapped.process address
+          ≡ get_or (initial_bytes mapped.program.offset it) i 0 =
+        ap (ram_of mapped.process) (omega only owns.is_inside)
+        ∙ spans_of (has_item is_item).has_bytes i
+            (omega only (owns.is_inside, (has_item is_item).has_size)) in
+      let is_own =
+        others_miss mapped.program.base mapped.program.offset address items is_item.index it
+          is_item.is_index
+          (λ k d inside differs. item_misses address k d inside (
+            omega only
+              (rw (is_item.is_at d) at
+                  (indices_are_apart k is_item.index d inside is_item.is_index differs),
+                owns.is_inside)))
+          (ram_of mapped.process) in
+      (rw (is_item.is_at it) at is_own)
+      ∙ filling_is_pointwise mapped.program.base
+          (entries_of mapped.program.base mapped.program.offset it) (ram_of mapped.process)
+          (λ at. get_or (initial_bytes mapped.program.offset it) (at - (place_of it).start) 0)
+          address is_first
+
+  pub constant_is_in_image :
+      {it : Definition} {address : ℕ} (space : Space) (symbol_for : Routine → Option Symbol)
+      → Owns it address
+      → is_fixed it.contents ≡ true
+      → (image_of space symbol_for).bytes address ≡ some (final_bytes it address)
+  constant_is_in_image _ _ owns fixed = rw (is_in_item is_fixed owns fixed, item_holds owns)
+
+  pub local_has_offset :
+      {it : Definition} (space : Space) (symbol_for : Routine → Option Symbol) (id : StaticId)
+      (size align : ℕ)
+      → IsIn items it
+      → symbol_of it ≡ Symbols.ThreadLocal id
+      → it.contents ≡ Kinds.ThreadLocal size align
+      → (image_of space symbol_for).thread_local_offset id size align
+        ≡ some (address_of (Symbols.ThreadLocal id))
+  local_has_offset _ _ id size align is_item has_symbol has_contents = rw (
+      one_passes (λ (it : Definition). is_local id size align (symbol_of it) it.contents) items
+        is_item (rw (has_symbol, has_contents) (grind_qf only tt)))
+
+  pub has_no_pointer : (address : ℕ)
+      → ((it : Definition) → Owns it address → pointers_of it.contents ≡ [])
+      → (bytes : ℕ → ℕ) → filled_in mapped.program.base all_entries bytes address ≡ bytes address
+  has_no_pointer address no_pointers =
+      all_miss mapped.program.base mapped.program.offset address items λ k d is_index.
+        let place = place_of (get_or items k d) in
+        let cases : ((place.start ≤ address) × (address < end_of place))
+            ⊎ (address < place.start)
+            ⊎ (end_of place ≤ address) =
+          omega in
+        elim cases [
+          | inl inside ↦ λ _. rw (
+              no_pointers _
+                (record { is_item = index_is_in items k d is_index; is_inside = inside }))
+          | inr outside ↦ item_misses address k d is_index outside
+        ]
+
+  pub owns_settings :
+      (address : ℕ) → in_range settings_range address ≡ true → Owns mapped.settings address
+  owns_settings _ inside =
+      let (has_symbol, has_contents) = mapped.has_settings.1 in
+      record {
+        is_item = mapped.has_settings.0;
+        is_inside = grind_qf only (inside, ap address_of has_symbol, ap size_of has_contents);
+      }
+
+  pub owns_slots :
+      (address : ℕ) → in_range slots_range address ≡ true → Owns mapped.settings address
+  owns_slots _ inside =
+      let (has_symbol, has_contents) = mapped.has_settings.1 in
+      record {
+        is_item = mapped.has_settings.0;
+        is_inside = grind_qf only (inside, ap address_of has_symbol, ap size_of has_contents);
+      }
+
+  pub owns_tables : (address : ℕ)
+      → in_range (range (end_of slots_range) mapped.tables) address ≡ true
+      → Owns mapped.settings address
+  owns_tables _ inside =
+      let (has_symbol, has_contents) = mapped.has_settings.1 in
+      record {
+        is_item = mapped.has_settings.0;
+        is_inside = grind_qf only (inside, ap address_of has_symbol, ap size_of has_contents);
+      }
+
+  pub is_not_settings : {it : Definition} {address : ℕ}
+      → Owns it address
+      → ¬ (it ≡ mapped.settings)
+      → in_range settings_range address ≡ false
+  is_not_settings {address} owns differs =
+      let never : ¬ (in_range settings_range address ≡ true) = λ inside.
+        elim (same_or_apart owns.is_item mapped.has_settings.0) [
+          | inl same ↦ differs same
+          | inr apart ↦ omega only (apart, owns.is_inside, (owns_settings address inside).is_inside)
+        ] in
+      grind_qf only never
+
+  pub is_below_stack :
+      {it : Definition} {address : ℕ} → Owns it address → in_range first_stack address ≡ false
+  is_below_stack owns =
+      grind_qf only (stack_is_above, owns.is_inside, (item_is_inside owns.is_item).1)
+
+  pub same_owner : {a b : Definition} {address : ℕ} → Owns a address → Owns b address → a ≡ b
+  same_owner first second = elim (same_or_apart first.is_item second.is_item) [
+    | inl same ↦ same
+    | inr apart ↦ absurd (omega only (apart, first.is_inside, second.is_inside))
+  ]
+
+  pub owns_bounds :
+      (address : ℕ) → in_range bounds_range address ≡ true → Owns mapped.input_bounds.0 address
+  owns_bounds _ inside = record {
+    is_item = mapped.input_bounds.1;
+    is_inside =
+        grind_qf only
+          (inside, ap address_of mapped.input_bounds.2.0, ap size_of mapped.input_bounds.2.1);
+  }
+
+  pub is_not_bounds :
+      (address : ℕ) → ¬ (Owns mapped.input_bounds.0 address) → in_range bounds_range address ≡ false
+  is_not_bounds address is_not =
+      let never : ¬ (in_range bounds_range address ≡ true) =
+        λ inside. is_not (owns_bounds address inside) in
+      grind_qf only never
+
+  pub settings_are_not_bounds :
+      {address : ℕ} → Owns mapped.settings address → in_range bounds_range address ≡ false
+  settings_are_not_bounds {address} owns = is_not_bounds address λ also.
+      cc only (
+        sym mapped.has_settings.1.0 ∙ ap symbol_of (same_owner owns also) ∙ mapped.input_bounds.2.0)
+
+  pub settings_are_not_code :
+      (address : ℕ) → in_range text_range address && in_range settings_range address ≡ false
+  settings_are_not_code address =
+      let is_item = mapped.has_settings.0 in
+      let apart =
+        rw (is_item.is_at mapped.settings, mapped.has_settings.1.1) at
+          (mapped.program.has_text.separates is_item.index mapped.settings is_item.is_index) in
+      grind_qf only (apart, ap address_of mapped.has_settings.1.0)
+
+  pub is_outside_cache : {it : Definition} {address : ℕ}
+      → Owns it address
+      → is_cache it.contents ≡ false
+      → in_range cache_range address ≡ false
+  is_outside_cache {it} owns is_other = grind_qf only (owns.is_inside,
+      rw (owns.is_item.is_at it, is_other) at
+        (mapped.program.has_cache.separates owns.is_item.index it owns.is_item.is_index))
+
+  pub is_outside_locals : {it : Definition} {address : ℕ}
+      → Owns it address
+      → is_per_thread it.contents ≡ false
+      → in_range locals_range address ≡ false
+  is_outside_locals {it} owns is_shared =
+      let offset = mapped.program.offset in
+      let below : (start end : ℕ) (contents : Contents)
+          → is_per_thread contents ≡ false
+          → IsInRange offset start end contents
+          → end ≤ offset (Symbols.Marker LocalsStart) =
+        λ _ _. elim [ Kinds.ThreadLocal _ _ ↦ λ never. cc only never | _ ↦ λ _ inside. inside.1 ] in
+      grind_qf only
+        (owns.is_inside, below _ _ it.contents is_shared (has_item owns.is_item).is_in_range)
+
+  pub locals_are_zeros :
+      (address : ℕ) → in_range locals_range address ≡ true → final_ram address ≡ 0
+  locals_are_zeros address inside =
+      let i = address - locals_range.start in
+      let bounds : (locals_range.start + i ≡ address) × (i < locals_range.size) =
+        grind_qf only inside in
+      let has_none : (contents : Contents)
+          → ¬ (is_per_thread contents ≡ false)
+          → pointers_of contents ≡ [] =
+        elim [ Kinds.ThreadLocal _ _ ↦ λ _. refl | _ ↦ λ never. absurd (never refl) ] in
+      has_no_pointer address
+        (λ it owns.
+          has_none it.contents λ is_shared. cc only (inside, is_outside_locals owns is_shared))
+        (ram_of mapped.process)
+      ∙ ap (ram_of mapped.process) (sym bounds.0)
+      ∙ spans_of mapped.program.locals_are_zeros i (rw length-replicate (omega only bounds.1))
+      ∙ get_or-zeros _ i
+
+  pub cache_is_zeros : (address : ℕ) → in_range cache_range address ≡ true → final_ram address ≡ 0
+  cache_is_zeros address inside =
+      let i = address - cache_range.start in
+      let bounds : (cache_range.start + i ≡ address) × (i < cache_range.size) =
+        grind_qf only inside in
+      let either : (contents : Contents)
+          → (is_cache contents ≡ false) ⊎ (pointers_of contents ≡ []) =
+        elim [ Kinds.Cache _ _ ↦ inr refl | _ ↦ inl refl ] in
+      all_miss mapped.program.base mapped.program.offset address items
+        (λ k d is_index. elim (either (get_or items k d).contents) [
+          | inl is_other ↦ item_misses address k d is_index (
+              omega only (bounds, rw is_other at (mapped.program.has_cache.separates k d is_index)))
+          | inr no_pointers ↦ λ _. rw no_pointers
+        ])
+        (ram_of mapped.process)
+      ∙ ap (ram_of mapped.process) (sym bounds.0)
+      ∙ spans_of mapped.program.cache_is_zeros i (rw length-replicate bounds.1)
+      ∙ get_or-zeros cache_range.size i
+
+  pub has_entries : (ram : ℕ → ℕ)
+      → ((address : ℕ)
+          → in_range pointers_range address ≡ true
+          → ram address ≡ ram_of mapped.process address)
+      → HasEntries linked_of is_present may_be_written ram all_entries
+  has_entries ram same =
+      let bounds = mapped.program.has_bounds in
+      let start = address_of (Symbols.Marker PointersStart) in
+      let end = address_of (Symbols.Marker PointersEnd) in
+      let is_base : load_address linked_of ≡ mapped.program.base = omega only bounds.first in
+      let has_pointers : (contents : Contents)
+          → 0 < length (pointers_of contents)
+          → (rights_of contents).may_write ≡ true =
+        λ _ some_pointers. grind_qf only some_pointers in
+      rw is_base (
+        lists_items mapped.program.base mapped.program.offset is_present may_be_written ram start
+          end
+          (record {
+            each = λ _ above below. grind_qf only (above, below);
+            is_low = omega only (symbol_is_low linked_of (Symbols.Marker PointersEnd),
+                symbol_is_low linked_of (Symbols.Marker PointersStart));
+          })
+          (symbol_is_low linked_of) items
+          (λ k d is_index.
+            let is_item = index_is_in items k d is_index in
+            let inside = item_is_inside is_item in
+            (mapped.pointers_fit k d is_index, omega only inside,
+              λ some_pointers. record {
+                each = λ _ above below. rw (
+                    is_in_item (λ it. (rights_of it).may_write)
+                      (record { is_item = is_item; is_inside = (above, below) })
+                      (has_pointers (get_or items k d).contents some_pointers));
+                is_low = omega only (inside, bounds.has_locals, bounds.in_user_space);
+              }))
+          start (omega only mapped.program.has_pointers.1)
+          λ i inside.
+            same _ (grind_qf only (inside, mapped.program.has_pointers.1))
+            ∙ spans_of mapped.program.has_pointers.0 i inside)
+
+  pub code_is_loaded : {it : Definition} (code : Machine.Code)
+      → IsIn items it
+      → it.contents ≡ Kinds.Code code
+      → Assembled.IsLoaded linked_of (address_of (symbol_of it)) code
+  code_is_loaded {it} code is_item is_code =
+      let offset = mapped.program.offset in
+      let start = start_of_item offset it in
+      let size : size_of it.contents ≡ length code.bytes = ap size_of is_code in
+      let relocated = rw is_code at (has_item is_item).has_size in
+      let in_text =
+        rw (is_item.is_at it, is_code) at
+          (mapped.program.has_text.separates is_item.index it is_item.is_index) in
+      let is_low : start + length code.bytes ≤ offset (Symbols.Marker LocalsEnd) =
+        omega only
+          (in_text, mapped.program.has_text.is_in_range, mapped.program.has_bounds.has_locals) in
+      let base = address_of (symbol_of it) in
+      let HasText = λ (all : List (Relocation Symbol)).
+        Assembled.HasText linked_of.text base (relocate address_of base all code.bytes) in
+      let has_text : HasText code.relocations =
+        rw (relocate-shift mapped.program.base offset start code.relocations code.bytes) (record {
+          in_user_space = omega only (is_low, relocated, mapped.program.has_bounds.in_user_space);
+          byte = λ i below.
+              let address = mapped.program.base + start + i in
+              let owns : Owns it address = record {
+                is_item = is_item;
+                is_inside = omega only (below, relocated, size);
+              } in
+              let is_text : in_range text_range address ≡ true =
+                grind_qf only (in_text, below, relocated) in
+              let is_index : address - (mapped.program.base + start) ≡ i = omega in
+              rw (is_text, is_in_item is_fixed owns (ap is_fixed is_code), item_holds owns, is_code,
+                is_index);
+        }) in
+      record {
+        detours = λ _. none;
+        is_inside = omega only (is_low, strings_are_placed);
+        has_text = subst⁻¹ HasText (all_direct base code.relocations) has_text;
+        reaches = λ k default is_index near _.
+            let is_small =
+              (rw is_code at (has_item is_item).reaches)
+                (one_is_near code.relocations k default is_index near) in
+            let is_linked =
+              (rw is_code at (targets_are_linked mapped.can_link is_item).0) k default is_index in
+            omega only (is_small, is_low,
+              near_field_is_inside offset start code.relocations code.bytes (omega only relocated) k
+                default is_index near,
+              mapped.program.has_bounds.last (get_or code.relocations k default).target is_linked);
+      }

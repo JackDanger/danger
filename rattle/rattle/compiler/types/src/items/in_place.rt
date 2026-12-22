@@ -1,0 +1,168 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The constants that code reads where they lie, instead of making a copy at each use, and the
+//! statics that nothing writes.
+
+use crate::{Access, Head, Item, ItemKind, Items, LangItem, ProofView, Ty};
+use base::ItemId;
+use std::collections::HashMap;
+use walk::{Postorder, Step};
+
+/// The name, inside a constant, of the static that holds its value. Lowering has the same.
+pub const VALUE: &str = "constant-value";
+
+/// A type in an item's table.
+#[derive(Clone, Copy)]
+struct Part {
+    item: ItemId,
+    ty: Ty,
+    /// An array's length once the walk has entered it, and otherwise 1.
+    repeats: u64,
+}
+
+impl Part {
+    fn new(item: ItemId, ty: Ty) -> Self {
+        Part {
+            item,
+            ty,
+            repeats: 1,
+        }
+    }
+}
+
+impl Items {
+    /// Whether it is a constant with a long array in it, and no cell, drop, raw pointer or code. Its
+    /// own crate sees the most of its type, and so says yes if any other does.
+    pub fn is_read_in_place(&self, constant: &Item) -> bool {
+        let (&ItemKind::Const(ty), Some((owner, _))) = (constant.kind(), constant.constant()) else {
+            return false;
+        };
+        let generics = constant.generics();
+        if self.is_in_table(owner)
+            || generics.parameter_count() > 0
+            || generics.lifetime_count() > 0
+        {
+            return false;
+        }
+
+        self.most_repeated(Part::new(constant.id(), ty), true)
+            .is_some_and(|count| {
+                count > limits::MAX_COPIED_ELEMENTS && count <= limits::MAX_ELEMENTS_IN_PLACE
+            })
+    }
+
+    /// Whether it is a static of plain data that isn't `static mut`. A type with an `impl Owns`
+    /// doesn't count here, since it may use its bytes as a cell does.
+    pub fn is_read_only(&self, id: ItemId) -> bool {
+        if let Some(item) = self.find(id)
+            && !item.is_mutable_static()
+            && !item.is_foreign_static()
+            && let &ItemKind::Static(ty) = item.kind()
+            && let Some(count) = self.most_repeated(Part::new(id, ty), false)
+        {
+            return count <= limits::MAX_ELEMENTS_IN_PLACE;
+        }
+        false
+    }
+
+    /// How many times arrays repeat the most repeated part, which is at least 1. It is `None` unless
+    /// the type is plain data that doesn't mention itself.
+    fn most_repeated(&self, whole: Part, allows_owns: bool) -> Option<u64> {
+        // A part has no count while its own parts are visited.
+        let mut counts: HashMap<(ItemId, Ty), Option<u64>> = HashMap::new();
+        let mut walk = Postorder::new(whole);
+        loop {
+            match walk.step() {
+                Step::Enter(part) => match counts.get(&(part.item, part.ty)).copied() {
+                    Some(count) => walk.finish(count?),
+                    None => {
+                        counts.insert((part.item, part.ty), None);
+                        let mut inner = Vec::new();
+                        let repeats = self.add_parts(part, allows_owns, &mut inner)?;
+                        walk.open(Part { repeats, ..part }, &inner);
+                    }
+                },
+                Step::Leave(part) => {
+                    let inner = walk.results().iter().copied().max().unwrap_or(1);
+                    let count = inner.saturating_mul(part.repeats).max(1);
+                    counts.insert((part.item, part.ty), Some(count));
+                    walk.finish(count);
+                }
+                Step::Done => return Some(walk.result()),
+            }
+        }
+    }
+
+    /// The static of such a constant, for the bodies that borrow it.
+    pub fn static_behind(&self, constant: ItemId) -> Option<Item> {
+        let item = self.find(constant)?;
+        Item::try_new(
+            item.path().child(VALUE),
+            item.visibility(),
+            None,
+            item.table().clone(),
+            item.generics().clone(),
+            ItemKind::Static(item.constant_ty()?),
+        )
+    }
+
+    /// Gives how many times it holds each part that it adds, or `None` unless the rest is plain data.
+    fn add_parts(&self, part: Part, allows_owns: bool, inner: &mut Vec<Part>) -> Option<u64> {
+        let table = self.find(part.item)?.own_table();
+        if !table.has(part.ty) {
+            return None;
+        }
+
+        let (children, mut repeats) = (table.children_at(part.ty), 1);
+        match table.head_at(part.ty) {
+            Head::Number(_)
+            | Head::Parameter(_)
+            | Head::Reference(Access::Shared)
+            | Head::Scalar(_) => return Some(1),
+            Head::Tuple => {}
+            Head::Array => {
+                let length = *children.get(1)?;
+                if !table.has(length) {
+                    return None;
+                }
+                let Head::Number(number) = table.head_at(length) else {
+                    return None;
+                };
+                repeats = number;
+            }
+            Head::Named(id) => self.add_fields(id, allows_owns, inner)?,
+            _ => return None,
+        }
+
+        for &ty in children {
+            inner.push(Part::new(part.item, ty));
+        }
+        Some(repeats)
+    }
+
+    fn add_fields(&self, item: ItemId, allows_owns: bool, inner: &mut Vec<Part>) -> Option<()> {
+        let found = self.find(item)?;
+        let ItemKind::Type(definition) = found.kind() else {
+            return None;
+        };
+        match found.lang() {
+            Some(LangItem::RefSlice | LangItem::RefStr | LangItem::RefCStr) => return Some(()),
+            _ if !allows_owns && definition.proof_view() == ProofView::Custom => return None,
+            None | Some(LangItem::Option | LangItem::Result) if !definition.has_written_drop() => {}
+            _ => return None,
+        }
+
+        definition.variants().first()?;
+        for variant in definition.variants() {
+            if variant.has_hidden_fields() {
+                return None;
+            }
+            for field in variant.fields() {
+                inner.push(Part::new(item, field.ty()));
+            }
+        }
+        Some(())
+    }
+}

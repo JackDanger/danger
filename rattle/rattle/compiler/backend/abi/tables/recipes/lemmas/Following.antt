@@ -1,0 +1,229 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Following a list of steps, one at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.recipes.specs.Lemmas.Results use IsAllowed, World, action_of, computed, value_in
+from Rattle.recipes.types use graph-Operation as Operation
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee
+from RattleLists.Cases use none_or_some, not_none, same_some
+from RattleTables.Requests use FieldPath
+from RattleTables.Steps use
+    Action, CanFollow, CanTake, Found, Progress, Source, Step, a_scalar, after_step, after_steps,
+    applying_with_code, assigns, copies_by, result_of
+from RattleTables.Table use IsIn
+from native.List use get_or, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (world : World) where
+  abbrev pub AreAllowed : List (Callee × FunctionId) → Type 0
+  AreAllowed copies = (it : Callee × FunctionId) → IsIn it copies → IsIn it.1 (world.copies it.0)
+
+  abbrev pub after_one : Progress → Step → Option Progress
+  after_one = after_step world.declarations world.depth world.owner
+
+  abbrev pub after_all : List Step → Progress → Option Progress
+  after_all = after_steps world.declarations world.depth world.owner
+
+  -- No step fails unless `Fails` holds.
+  pub data Follows (Fails : Type 0) (Then : Progress → Type 0) : List Step → Progress → Type 0 where
+    is_done : {now : Progress} → Then now → Follows Fails Then [] now
+    goes_by : {first : Step} {rest : List Step} {now : Progress}
+        → CanTake world.declarations world.depth world.owner now first
+        → (after_one now first ≡ none → Fails)
+        → ((next : Progress)
+            → after_one now first ≡ some next
+            → AreAllowed now.copies
+            → AreAllowed next.copies)
+        → ((next : Progress) → after_one now first ≡ some next → Follows Fails Then rest next)
+        → Follows Fails Then (first ∷ rest) now
+
+  pub takes_step :
+      {Fails : Type 0} {Then : Progress → Type 0} {first : Step} {rest : List Step} {now : Progress}
+      → CanTake world.declarations world.depth world.owner now first
+      → (after_one now first ≡ none → Fails)
+      → ((next : Progress)
+          → after_one now first ≡ some next
+          → (AreAllowed now.copies → AreAllowed next.copies) × Follows Fails Then rest next)
+      → Follows Fails Then (first ∷ rest) now
+  takes_step can fails goes =
+      goes_by can fails (λ next same. (goes next same).0) λ next same. (goes next same).1
+
+  abbrev pub copies_in : Progress → Action → Found → List (Callee × FunctionId)
+  copies_in = copies_by world.declarations world.depth world.owner
+
+  pub follows_both :
+      {Fails Other : Type 0} {Between Then : Progress → Type 0} {now : Progress}
+      (first second : List Step)
+      → Follows Fails Between first now
+      → (Fails → Other)
+      → ((between : Progress) → Between between → Follows Other Then second between)
+      → Follows Other Then (first ++ second) now
+  follows_both [] _ (is_done done) _ then_on = then_on _ done
+  follows_both (_ ∷ rest) second (goes_by can fails allows goes) weaker then_on =
+      goes_by can (λ wrong. weaker (fails wrong)) allows
+        λ next same. follows_both rest second (goes next same) weaker then_on
+
+  mod _ {Fails : Type 0} {Then : Progress → Type 0} where
+    pub can_follow : {Other : Progress → Type 0} {now : Progress} (steps : List Step)
+        → Follows Fails Then steps now
+        → ((last : Progress) → Then last → Other last)
+        → CanFollow world.declarations world.depth world.owner steps now Other
+    can_follow [] (is_done done) weaker = weaker _ done
+    can_follow (_ ∷ rest) (goes_by can _ _ goes) weaker =
+        (can, λ next same. can_follow rest (goes next same) weaker)
+
+    pub outcome : {now : Progress} (steps : List Step)
+        → Follows Fails Then steps now
+        → ((after_all steps now ≡ none) × Fails)
+          ⊎ ((last : Progress) × (after_all steps now ≡ some last) × Then last)
+    outcome {now} [] (is_done done) = inr (now, refl, done)
+    outcome {now} (first ∷ rest) (goes_by _ fails _ goes) =
+        elim (none_or_some (after_one now first)) [
+          | inl wrong ↦ inl (λ i. bind (wrong i) (after_all rest), fails wrong)
+          | inr (next, same) ↦
+              let moves : after_all (first ∷ rest) now ≡ after_all rest next =
+                λ i. bind (same i) (after_all rest) in
+              elim (outcome rest (goes next same)) [
+                | inl (wrong, why) ↦ inl (moves ∙ wrong, why)
+                | inr (last, ends, done) ↦ inr (last, moves ∙ ends, done)
+              ]
+        ]
+
+    pub stays_allowed : {now last : Progress} (steps : List Step) (count : ℕ)
+        → Follows Fails Then steps now
+        → AreAllowed now.copies
+        → after_all (take count steps) now ≡ some last
+        → AreAllowed last.copies
+    stays_allowed [] zero _ allowed same =
+        subst (λ (it : Progress). AreAllowed it.copies) (same_some same) allowed
+    stays_allowed [] (suc _) _ allowed same =
+        subst (λ (it : Progress). AreAllowed it.copies) (same_some same) allowed
+    stays_allowed (_ ∷ _) zero _ allowed same =
+        subst (λ (it : Progress). AreAllowed it.copies) (same_some same) allowed
+    stays_allowed {now} (first ∷ rest) (suc count) (goes_by _ _ allows goes) allowed ends =
+        elim (none_or_some (after_one now first)) [
+          | inl wrong ↦
+              absurd (not_none ((λ i. bind (sym wrong i) (after_all (take count rest))) ∙ ends))
+          | inr (next, same) ↦
+              stays_allowed rest count (goes next same) (allows next same allowed)
+                ((λ i. bind (sym same i) (after_all (take count rest))) ∙ ends)
+        ]
+
+  -- ## One action
+
+  pub record Acts (now : Progress) (action : Action) (result : Option Found) : Type 0 where
+    pub can : (destination : Source)
+        → CanTake world.declarations world.depth world.owner now (assigns destination action)
+    pub gives : result_of world.declarations world.depth world.owner now action ≡ result
+    pub copies : (found : Found) → result ≡ some found → AreAllowed (copies_in now action found)
+
+  mod _ (now : Progress) where
+    first_value : (inputs : List Source) (values : List Concrete)
+        → traverse (value_in world now) inputs ≡ some values
+        → value_in world now (get_or inputs 0 (a_scalar 0))
+          ≡ some (get_or values 0 (scalar Ty.unit))
+    first_value [] _ same = λ i. some (get_or (same_some same i) 0 (scalar Ty.unit))
+    first_value (first ∷ rest) values same = grind_qf only same
+
+    pub acts :
+        (operation : Operation) (source : Source) (inputs : List Source) (path : FieldPath)
+        (subject : Concrete) (values : List Concrete)
+        → value_in world now source ≡ some subject
+        → traverse (value_in world now) inputs ≡ some values
+        → IsAllowed world operation values
+        → Acts now
+            (action_of operation source inputs path)
+            (computed world operation subject values path)
+    acts (Operation.Named _) _ _ _ _ _ _ two _ = record {
+      can = λ _. rw two;
+      gives = rw two;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.Impl _) _ _ _ _ _ _ two _ = record {
+      can = λ _. rw two;
+      gives = rw two;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.Function _) _ _ _ _ _ _ two _ = record {
+      can = λ _. rw two;
+      gives = rw two;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.WithCode id copy) _ _ _ _ _ _ two allowed = record {
+      can = λ _. rw two;
+      gives = rw two;
+      copies = λ _ same.
+          subst
+            (λ (found : Found). AreAllowed (copies_in now (applying_with_code id copy []) found))
+            (same_some same)
+            λ it among. elim among [
+              | inl here ↦
+                  subst⁻¹ (λ (own : Callee × FunctionId). IsIn own.1 (world.copies own.0)) here
+                    allowed
+              | inr wrong ↦ absurd wrong
+            ];
+    }
+    acts Operation.MoreArguments _ _ _ _ _ one two _ = record {
+      can = λ _. rw (one, two);
+      gives = rw (one, two);
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts Operation.Array _ inputs _ _ values one two _ = record {
+      can = λ _. rw (one, first_value inputs values two);
+      gives = rw (one, first_value inputs values two);
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts Operation.Simd _ inputs _ _ values one two _ = record {
+      can = λ _. rw (one, first_value inputs values two);
+      gives = rw (one, first_value inputs values two);
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts Operation.MaybeUninit _ _ _ _ _ one _ _ = record {
+      can = λ _. rw one;
+      gives = rw one;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.Const _) _ _ _ _ _ _ _ _ = record {
+      can = λ _. refl;
+      gives = refl;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.Part _) _ _ _ _ _ one _ _ = record {
+      can = λ _. rw one;
+      gives = rw one;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.ArgumentOf _) _ _ _ _ _ _ _ wrong = absurd wrong
+    acts (Operation.Constant _) _ _ _ _ _ one _ _ = record {
+      can = λ _. rw one;
+      gives = rw one;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts (Operation.Method _) _ _ _ _ _ one two _ = record {
+      can = λ _. rw (one, two);
+      gives = rw (one, two);
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts Operation.Vtable _ _ _ _ _ one _ _ = record {
+      can = λ _. rw one;
+      gives = rw one;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts Operation.Offset _ _ _ _ _ one _ _ = record {
+      can = λ _. rw one;
+      gives = rw one;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }
+    acts Operation.Field _ _ _ _ _ one _ _ = record {
+      can = λ _. rw one;
+      gives = rw one;
+      copies = λ _ _ _ wrong. absurd wrong;
+    }

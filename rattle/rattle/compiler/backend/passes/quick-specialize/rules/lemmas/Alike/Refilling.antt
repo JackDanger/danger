@@ -1,0 +1,476 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A leaf is put together again from other operands and terms, taken in order.
+
+from Prim.Native.Nat use suc
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Intrinsic, Local, Mask, Mode, Operand, Rvalue, Statement, Ty, VectorOp,
+    align_from, all_ones_if, assign, atomic_load, atomic_store, binary, bit_cast, black_box, bulk,
+    c_function_pointer, call, cast, choose_bits, compare_exchange, deref, each_lane, fetch,
+    first_lanes, fold, from_array, from_table, function, function_pointer, get_lane, indirect,
+    indirect_c, intrinsic, is_same, known, lane_indices, load, method, mul_add, operand,
+    reinterpret, repeat, rounding_cast, saturating_cast, set_bits, set_lane, sha256_rounds,
+    sha256_schedule, shuffle, shuffle_by, size_from, static_pointer, swap, swizzle, table_part,
+    table_pointer, thread_local_pointer, to_array, to_bitmask, to_bools, top_bits, transmute,
+    true_lanes, truncating_cast, unaligned, unary, vector, wide
+from RattleSpecializer.Leaves use
+    Mention, Parts, argument_parts, arguments_parts, callee_parts, gap, inside, intrinsic_parts,
+    lane_parts, leaf_parts, mask_left, of_term, of_type, parts, rvalue_parts, target_of, tested_by,
+    vector_parts
+from RattleSpecializer.Meaning use Each
+from RattleSpecializer.Proofs.Pairs use each_split
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub SameKind : (new old : Mention) → Type 0
+SameKind (of_type _) (of_type _) = Unit
+SameKind (of_term _) (of_term _) = Unit
+SameKind _ _ = ⊥
+
+abbrev pub AsMany : List Operand → List Operand → Type 0
+AsMany = Each λ _ _. Unit
+
+abbrev Refills : {A : Type 0} → (A → Parts A) → A → Type 0
+Refills {A} apart old =
+    (operands : List Operand) (mentions : List Mention)
+    → AsMany operands (apart old).operands
+    → Each SameKind mentions (apart old).mentions
+    → (new : A) × (apart new ≡ parts (apart old).left operands mentions)
+
+refill_argument : (old : GenericArg) → Refills argument_parts old
+refill_argument (known _) [] [ of_term index ] _ _ = (known index, refl)
+refill_argument (from_table _) [ a ] [] _ _ = (from_table a, refl)
+refill_argument (table_part _ index) [ a ] [] _ _ = (table_part a index, refl)
+refill_argument (known _) (_ ∷ _) _ never _ = absurd never
+refill_argument (known _) [] [] _ never = absurd never
+refill_argument (known _) [] (of_type _ ∷ _) _ never = absurd never.0
+refill_argument (known _) [] (of_term _ ∷ _ ∷ _) _ never = absurd never.1
+refill_argument _ [] _ never _ = absurd never
+refill_argument _ (_ ∷ _ ∷ _) _ never _ = absurd never.1
+refill_argument _ [ _ ] (_ ∷ _) _ never = absurd never
+
+-- Two things side by side.
+refill_both :
+    {A B : Type 0} (f : A → Parts A) (g : B → Parts B) (a : A) (b : B) (operands : List Operand)
+    (mentions : List Mention)
+    → Refills f a
+    → Refills g b
+    → AsMany operands ((f a).operands ++ (g b).operands)
+    → Each SameKind mentions ((f a).mentions ++ (g b).mentions)
+    → (x : A) × (y : B) × ((f x).left ≡ (f a).left)
+      × ((g y).left ≡ (g b).left)
+      × ((f x).operands ++ (g y).operands ≡ operands)
+      × ((f x).mentions ++ (g y).mentions ≡ mentions)
+refill_both f g a b operands mentions first second p q =
+    let (o, o', is, r, r') = each_split _ operands (f a).operands (g b).operands p in
+    let (m, m', also, s, s') = each_split SameKind mentions (f a).mentions (g b).mentions q in
+    let (x, u) = first o m r s in
+    let (y, v) = second o' m' r' s' in
+    (x, y, λ i. (u i).left, λ i. (v i).left, (λ i. (u i).operands ++ (v i).operands) ∙ sym is,
+      (λ i. (u i).mentions ++ (v i).mentions) ∙ sym also)
+
+refill_arguments : (old : List GenericArg) → Refills arguments_parts old
+refill_arguments [] [] [] _ _ = ([], refl)
+refill_arguments [] (_ ∷ _) _ never _ = absurd never
+refill_arguments [] [] (_ ∷ _) _ never = absurd never
+refill_arguments (first ∷ rest) operands mentions p q =
+    let (x, y, a, b, c, d) =
+      refill_both argument_parts arguments_parts first rest operands mentions
+        (refill_argument first) (refill_arguments rest) p q in
+    (x ∷ y, λ i. parts (a i ∷ b i) (c i) (d i))
+
+refill_callee : (old : FunctionRef) → Refills callee_parts old
+refill_callee (function id arguments) operands mentions p q =
+    let (new, is) = refill_arguments arguments operands mentions p q in
+    (function id new, λ i. parts (function id (is i).left) (is i).operands (is i).mentions)
+refill_callee (method witness trait index arguments) operands mentions p q =
+    let (x, y, a, b, c, d) =
+      refill_both argument_parts arguments_parts witness arguments operands mentions
+        (refill_argument witness) (refill_arguments arguments) p q in
+    (method x trait index y, λ i. parts (method (a i) trait index (b i)) (c i) (d i))
+refill_callee (indirect _) [ a ] [] _ _ = (indirect a, refl)
+refill_callee (indirect_c _) [ a ] [] _ _ = (indirect_c a, refl)
+refill_callee _ [] _ never _ = absurd never
+refill_callee _ (_ ∷ _ ∷ _) _ never _ = absurd never.1
+refill_callee _ [ _ ] (_ ∷ _) _ never = absurd never
+
+abbrev types_in : List Mention → List Ty
+types_in (of_type ty ∷ rest) = ty ∷ types_in rest
+types_in _ = []
+
+only_types : (new old : List Mention)
+    → Each SameKind new old
+    → old ≡ map of_type (types_in old)
+    → (types : List Ty) × (new ≡ map of_type types) × (length types ≡ length old)
+only_types [] [] _ _ = ([], refl, refl)
+only_types (of_type ty ∷ new) (of_type _ ∷ old) each is =
+    let (types, p, q) = only_types new old each.1 (cc only is) in
+    (ty ∷ types, ap (λ it. of_type ty ∷ it) p, ap suc q)
+only_types (of_term _ ∷ _) (of_type _ ∷ _) never _ = absurd never.0
+only_types _ (of_term _ ∷ _) _ never = absurd (cc only never)
+only_types [] (of_type _ ∷ _) never _ = absurd never
+only_types (_ ∷ _) [] never _ = absurd never
+
+abbrev retyped : Intrinsic → List Ty → Intrinsic
+retyped (wide op _) (ty ∷ _) = wide op ty
+retyped (Intrinsic.select _) (ty ∷ _) = Intrinsic.select ty
+retyped (repeat _) (ty ∷ _) = repeat ty
+retyped (black_box _) (ty ∷ _) = black_box ty
+retyped (transmute _ _) (from ∷ to ∷ _) = transmute from to
+retyped (atomic_load order _) (ty ∷ _) = atomic_load order ty
+retyped (atomic_store order _) (ty ∷ _) = atomic_store order ty
+retyped (swap order _) (ty ∷ _) = swap order ty
+retyped (compare_exchange order _) (ty ∷ _) = compare_exchange order ty
+retyped (fetch op order _) (ty ∷ _) = fetch op order ty
+retyped it _ = it
+
+has_only_types : (it : Intrinsic)
+    → (intrinsic_parts it).mentions ≡ map of_type (types_in (intrinsic_parts it).mentions)
+has_only_types (wide _ _) = refl
+has_only_types _ = refl
+
+is_retyped : (it : Intrinsic) (types : List Ty)
+    → length types ≡ length (intrinsic_parts it).mentions
+    → intrinsic_parts (retyped it types) ≡ parts (intrinsic_parts it).left [] (map of_type types)
+is_retyped (wide _ _) [] p = grind_qf only p
+is_retyped _ [] p = grind_qf only p
+is_retyped (wide _ _) [ _ ] _ = refl
+is_retyped _ [ _ ] p = grind_qf only p
+is_retyped (wide _ _) [ _, _ ] p = grind_qf only p
+is_retyped _ [ _, _ ] p = grind_qf only p
+is_retyped (wide _ _) (_ ∷ _ ∷ _ ∷ _) p = grind_qf only p
+is_retyped _ (_ ∷ _ ∷ _ ∷ _) p = grind_qf only p
+
+abbrev RefillsIf : {A : Type 0} → (A → Option (Parts A)) → Option (Parts A) → Type 0
+RefillsIf _ none = Unit
+RefillsIf {A} apart (some old) =
+    (operands : List Operand) (mentions : List Mention)
+    → AsMany operands old.operands
+    → Each SameKind mentions old.mentions
+    → (new : A) × (apart new ≡ some (parts old.left operands mentions))
+
+three : (a b c : Operand) (all : List Operand)
+    → AsMany all [ a, b, c ]
+    → (x : Operand) × (y : Operand) × (z : Operand) × ([ x, y, z ] ≡ all)
+three _ _ _ [ x, y, z ] _ = (x, y, z, refl)
+three _ _ _ [] never = absurd never
+three _ _ _ [ _ ] never = absurd never.1
+three _ _ _ [ _, _ ] never = absurd never.1.1
+three _ _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _) never = absurd never.1.1.1
+
+just_one : (a : Operand) (all : List Operand) → AsMany all [ a ] → (x : Operand) × ([ x ] ≡ all)
+just_one _ [ x ] _ = (x, refl)
+just_one _ [] never = absurd never
+just_one _ (_ ∷ _ ∷ _) never = absurd never.1
+
+one_type : (a : Ty) (all : List Mention)
+    → Each SameKind all [ of_type a ]
+    → (x : Ty) × ([ of_type x ] ≡ all)
+one_type _ [ of_type x ] _ = (x, refl)
+one_type _ [] never = absurd never
+one_type _ (of_term _ ∷ _) never = absurd never.0
+one_type _ (of_type _ ∷ _ ∷ _) never = absurd never.1
+
+two_types : (a b : Ty) (all : List Mention)
+    → Each SameKind all [ of_type a, of_type b ]
+    → (x : Ty) × (y : Ty) × ([ of_type x, of_type y ] ≡ all)
+two_types _ _ [ of_type x, of_type y ] _ = (x, y, refl)
+two_types _ _ [] never = absurd never
+two_types _ _ (of_term _ ∷ _) never = absurd never.0
+two_types _ _ [ of_type _ ] never = absurd never.1
+two_types _ _ (of_type _ ∷ of_term _ ∷ _) never = absurd never.1.0
+two_types _ _ (of_type _ ∷ of_type _ ∷ _ ∷ _) never = absurd never.1.1
+
+no_items : {A : Type 0} (R : A → A → Type 0) (all : List A) → Each R all [] → [] ≡ all
+no_items _ [] _ = refl
+no_items _ (_ ∷ _) never = absurd never
+
+converted : (make : Ty → Ty → Operand → Rvalue) {left : Rvalue} (from to : Ty) (a : Operand)
+    → ((s t : Ty) (x : Operand)
+        → rvalue_parts (make s t x) ≡ some (parts left [ x ] [ of_type s, of_type t ]))
+    → RefillsIf rvalue_parts (some (parts left [ a ] [ of_type from, of_type to ]))
+converted make {left} from to a apart operands mentions p q =
+    let (x, is) = just_one a operands p in
+    let (s, t, also) = two_types from to mentions q in
+    (make s t x, apart s t x ∙ λ i. some (parts left (is i) (also i)))
+
+unchanged : (it : Rvalue)
+    → rvalue_parts it ≡ some (parts it [] [])
+    → RefillsIf rvalue_parts (some (parts it [] []))
+unchanged it apart operands mentions p q = (it,
+    apart ∙ λ i.
+      some (parts it (no_items (λ _ _. Unit) operands p i) (no_items SameKind mentions q i)))
+
+refill_rvalue : (old : Rvalue) → RefillsIf rvalue_parts (rvalue_parts old)
+refill_rvalue (mul_add mode _ _ _ _) = λ operands mentions p q.
+    let (x, y, z, is) = three _ _ _ operands p in
+    let (types, also, count) = only_types mentions _ q refl in
+    by_type mode x y z operands mentions is types also count
+  where
+    by_type : (mode : Mode) (x y z : Operand) (operands : List Operand) (mentions : List Mention)
+        → [ x, y, z ] ≡ operands
+        → (types : List Ty) → mentions ≡ map of_type types
+        → length types ≡ 1
+        → (new : Rvalue) × (rvalue_parts new
+            ≡ some (parts (mul_add mode Ty.unit gap gap gap) operands mentions))
+    by_type mode x y z _ _ is [ ty ] also _ = (mul_add mode ty x y z,
+        λ i. some (parts (mul_add mode Ty.unit gap gap gap) (is i) (sym also i)))
+    by_type _ _ _ _ _ _ _ [] _ never = absurd (omega only never)
+    by_type _ _ _ _ _ _ _ (_ ∷ _ ∷ _) _ never = absurd (omega only never)
+refill_rvalue (saturating_cast _ _ _) = converted saturating_cast _ _ _ λ _ _ _. refl
+refill_rvalue (bit_cast _ _ _) = converted bit_cast _ _ _ λ _ _ _. refl
+refill_rvalue (rounding_cast mode _ _ _) = converted (rounding_cast mode) _ _ _ λ _ _ _. refl
+refill_rvalue (choose_bits format _) = λ operands mentions p q.
+    let (x, is) = just_one _ operands p in
+    (choose_bits format x,
+      λ i. some (parts (choose_bits format gap) (is i) (no_items SameKind mentions q i)))
+refill_rvalue (size_from a) = λ operands mentions p q.
+    let (x, is) = refill_argument a operands mentions p q in
+    (size_from x, λ i. some (parts (size_from (is i).left) (is i).operands (is i).mentions))
+refill_rvalue (align_from a) = λ operands mentions p q.
+    let (x, is) = refill_argument a operands mentions p q in
+    (align_from x, λ i. some (parts (align_from (is i).left) (is i).operands (is i).mentions))
+refill_rvalue (is_same a b) = λ operands mentions p q.
+    let (x, y, s, t, u, v) =
+      refill_both argument_parts argument_parts a b operands mentions (refill_argument a)
+        (refill_argument b) p q in
+    (is_same x y, λ i. some (parts (is_same (s i) (t i)) (u i) (v i)))
+refill_rvalue (c_function_pointer id) = unchanged (c_function_pointer id) refl
+refill_rvalue (table_pointer index) = λ operands mentions p q.
+    let (x, is) = refill_argument (known index) operands mentions p q in
+    by_argument x operands mentions is
+  where
+    by_argument : (x : GenericArg) (operands : List Operand) (mentions : List Mention)
+        → argument_parts x ≡ parts (known 0) operands mentions
+        → (new : Rvalue) × (rvalue_parts new ≡ some (parts (table_pointer 0) operands mentions))
+    by_argument (known term) _ _ is =
+        (table_pointer term, λ i. some (parts (table_pointer 0) (is i).operands (is i).mentions))
+    by_argument _ _ _ never = absurd (cc only (ap (λ (it : Parts GenericArg). it.left) never))
+refill_rvalue (static_pointer id) = unchanged (static_pointer id) refl
+refill_rvalue (thread_local_pointer id) = unchanged (thread_local_pointer id) refl
+refill_rvalue (function_pointer callee) = λ operands mentions p q.
+    let (x, is) = refill_callee callee operands mentions p q in
+    (function_pointer x,
+      λ i. some (parts (function_pointer (is i).left) (is i).operands (is i).mentions))
+refill_rvalue (intrinsic name _) = λ operands mentions _ q.
+    let (types, also, count) = only_types mentions _ q (has_only_types name) in
+    let is = is_retyped name types count in
+    (intrinsic (retyped name types) operands,
+      λ i. some (parts (intrinsic (is i).left []) operands (((λ j. (is j).mentions) ∙ sym also) i)))
+refill_rvalue (load (unaligned (deref a ty))) = λ operands mentions p q.
+    let (x, is) = just_one a operands p in
+    let (own, also) = one_type ty mentions q in
+    (load (unaligned (deref x own)),
+      λ i. some (parts (load (unaligned (deref gap Ty.unit))) (is i) (also i)))
+refill_rvalue _ = tt
+
+-- ## Vectors
+
+two : (a b : Operand) (all : List Operand)
+    → AsMany all [ a, b ]
+    → (x : Operand) × (y : Operand) × ([ x, y ] ≡ all)
+two _ _ [ x, y ] _ = (x, y, refl)
+two _ _ [] never = absurd never
+two _ _ [ _ ] never = absurd never.1
+two _ _ (_ ∷ _ ∷ _ ∷ _) never = absurd never.1.1
+
+abbrev is_shared : Rvalue → Bool
+is_shared (mul_add _ _ _ _ _) = true
+is_shared (saturating_cast _ _ _) = true
+is_shared (bit_cast _ _ _) = true
+is_shared (rounding_cast _ _ _ _) = true
+is_shared (choose_bits _ _) = true
+is_shared (intrinsic _ _) = true
+is_shared _ = false
+
+abbrev IfShared : Rvalue → Option (Parts Rvalue) → Type 0
+IfShared e (some it) = is_shared it.left ≡ true → lane_parts e ≡ some it
+IfShared _ none = Unit
+
+same_in_lanes : (e : Rvalue) → IfShared e (rvalue_parts e)
+same_in_lanes (mul_add _ _ _ _ _) = λ _. refl
+same_in_lanes (saturating_cast _ _ _) = λ _. refl
+same_in_lanes (bit_cast _ _ _) = λ _. refl
+same_in_lanes (rounding_cast _ _ _ _) = λ _. refl
+same_in_lanes (choose_bits _ _) = λ _. refl
+same_in_lanes (intrinsic _ _) = λ _. refl
+same_in_lanes (size_from _) = λ never. absurd (false≢true never)
+same_in_lanes (align_from _) = λ never. absurd (false≢true never)
+same_in_lanes (is_same _ _) = λ never. absurd (false≢true never)
+same_in_lanes (c_function_pointer _) = λ never. absurd (false≢true never)
+same_in_lanes (table_pointer _) = λ never. absurd (false≢true never)
+same_in_lanes (static_pointer _) = λ never. absurd (false≢true never)
+same_in_lanes (thread_local_pointer _) = λ never. absurd (false≢true never)
+same_in_lanes (function_pointer _) = λ never. absurd (false≢true never)
+same_in_lanes (load (unaligned (deref _ _))) = λ never. absurd (false≢true never)
+same_in_lanes _ = tt
+
+as_shared : (old : Parts Rvalue)
+    → is_shared old.left ≡ true
+    → RefillsIf rvalue_parts (some old)
+    → RefillsIf lane_parts (some old)
+as_shared _ shared refills operands mentions p q =
+    let (new, is) = refills operands mentions p q in
+    (new, subst (IfShared new) is (same_in_lanes new) shared)
+
+lane_converted : (make : Ty → Ty → Operand → Rvalue) {left : Rvalue} (from to : Ty) (a : Operand)
+    → ((s t : Ty) (x : Operand)
+        → lane_parts (make s t x) ≡ some (parts left [ x ] [ of_type s, of_type t ]))
+    → RefillsIf lane_parts (some (parts left [ a ] [ of_type from, of_type to ]))
+lane_converted make {left} from to a apart operands mentions p q =
+    let (x, is) = just_one a operands p in
+    let (s, t, also) = two_types from to mentions q in
+    (make s t x, apart s t x ∙ λ i. some (parts left (is i) (also i)))
+
+refill_lane : (old : Rvalue) → RefillsIf lane_parts (lane_parts old)
+refill_lane (operand a) = λ operands mentions p q.
+    let (x, is) = just_one a operands p in
+    (operand x, λ i. some (parts (operand gap) (is i) (no_items SameKind mentions q i)))
+refill_lane (unary op ty a) = λ operands mentions p q.
+    let (x, is) = just_one a operands p in
+    let (own, also) = one_type ty mentions q in
+    (unary op own x, λ i. some (parts (unary op Ty.unit gap) (is i) (also i)))
+refill_lane (binary op ty a b) = λ operands mentions p q.
+    let (x, y, is) = two a b operands p in
+    let (own, also) = one_type ty mentions q in
+    (binary op own x y, λ i. some (parts (binary op Ty.unit gap gap) (is i) (also i)))
+refill_lane (cast _ _ _) = lane_converted cast _ _ _ λ _ _ _. refl
+refill_lane (truncating_cast _ _ _) = lane_converted truncating_cast _ _ _ λ _ _ _. refl
+refill_lane (mul_add mode ty a b c) = as_shared _ refl (refill_rvalue (mul_add mode ty a b c))
+refill_lane (saturating_cast s t a) = as_shared _ refl (refill_rvalue (saturating_cast s t a))
+refill_lane (bit_cast s t a) = as_shared _ refl (refill_rvalue (bit_cast s t a))
+refill_lane (rounding_cast mode s t a) = as_shared _ refl (refill_rvalue (rounding_cast mode s t a))
+refill_lane (choose_bits format a) = as_shared _ refl (refill_rvalue (choose_bits format a))
+refill_lane (intrinsic name all) = as_shared _ refl (refill_rvalue (intrinsic name all))
+refill_lane _ = tt
+
+refill_inside :
+    {A B : Type 0} (inner : A → Option (Parts A)) (outer : B → Option (Parts B)) (make : A → B)
+    (found : Option (Parts A))
+    → ((a : A) → outer (make a) ≡ inside make (inner a))
+    → RefillsIf inner found
+    → RefillsIf outer (inside make found)
+refill_inside _ _ _ none _ _ = tt
+refill_inside _ _ make (some _) apart refills = λ operands mentions p q.
+    let (new, is) = refills operands mentions p q in (make new, apart new ∙ ap (inside make) is)
+
+abbrev testing : Mask → Operand → Mask
+testing (true_lanes _) = true_lanes
+testing (top_bits _) = top_bits
+testing (set_bits _) = set_bits
+testing (first_lanes _) = first_lanes
+
+tests : (mask : Mask) (x : Operand)
+    → (mask_left (testing mask x) ≡ mask_left mask) × (tested_by (testing mask x) ≡ x)
+tests (true_lanes _) _ = (refl, refl)
+tests (top_bits _) _ = (refl, refl)
+tests (set_bits _) _ = (refl, refl)
+tests (first_lanes _) _ = (refl, refl)
+
+mod _ {left : VectorOp} where
+  of_one : (make : Operand → VectorOp) (a : Operand)
+      → ((x : Operand) → vector_parts (make x) ≡ some (parts left [ x ] []))
+      → RefillsIf vector_parts (some (parts left [ a ] []))
+  of_one make a apart operands mentions p q =
+      let (x, is) = just_one a operands p in
+      (make x, apart x ∙ λ i. some (parts left (is i) (no_items SameKind mentions q i)))
+
+  of_two : (make : Operand → Operand → VectorOp) (a b : Operand)
+      → ((x y : Operand) → vector_parts (make x y) ≡ some (parts left [ x, y ] []))
+      → RefillsIf vector_parts (some (parts left [ a, b ] []))
+  of_two make a b apart operands mentions p q =
+      let (x, y, is) = two a b operands p in
+      (make x y, apart x y ∙ λ i. some (parts left (is i) (no_items SameKind mentions q i)))
+
+  of_three : (make : Operand → Operand → Operand → VectorOp) (a b c : Operand)
+      → ((x y z : Operand) → vector_parts (make x y z) ≡ some (parts left [ x, y, z ] []))
+      → RefillsIf vector_parts (some (parts left [ a, b, c ] []))
+  of_three make a b c apart operands mentions p q =
+      let (x, y, z, is) = three a b c operands p in
+      (make x y z, apart x y z ∙ λ i. some (parts left (is i) (no_items SameKind mentions q i)))
+
+refill_vector : (old : VectorOp) → RefillsIf vector_parts (vector_parts old)
+refill_vector (each_lane e) =
+    refill_inside lane_parts vector_parts each_lane (lane_parts e) (λ _. refl) (refill_lane e)
+refill_vector (all_ones_if e) =
+    refill_inside lane_parts vector_parts all_ones_if (lane_parts e) (λ _. refl) (refill_lane e)
+refill_vector lane_indices = λ operands mentions p q. (lane_indices,
+    λ i.
+      some
+        (parts lane_indices (no_items (λ _ _. Unit) operands p i) (no_items SameKind mentions q i)))
+refill_vector (VectorOp.select mask _ _) =
+    of_three (λ x. VectorOp.select (testing mask x)) _ _ _
+      λ x _ _. rw ((tests mask x).0, (tests mask x).1)
+refill_vector (to_bools mask) =
+    of_one (λ x. to_bools (testing mask x)) _ λ x. rw ((tests mask x).0, (tests mask x).1)
+refill_vector (fold op _ _) = of_two (fold op) _ _ λ _ _. refl
+refill_vector (get_lane _ _) = of_two get_lane _ _ λ _ _. refl
+refill_vector (set_lane _ _ _) = of_three set_lane _ _ _ λ _ _ _. refl
+refill_vector (shuffle _ _ indices) = of_two (λ x y. shuffle x y indices) _ _ λ _ _. refl
+refill_vector (shuffle_by _ _ _) = of_three shuffle_by _ _ _ λ _ _ _. refl
+refill_vector (swizzle block _ _) = of_two (swizzle block) _ _ λ _ _. refl
+refill_vector (to_bitmask _) = of_one to_bitmask _ λ _. refl
+refill_vector (from_array _) = of_one from_array _ λ _. refl
+refill_vector (to_array _) = of_one to_array _ λ _. refl
+refill_vector (reinterpret _) = of_one reinterpret _ λ _. refl
+refill_vector (sha256_rounds _ _) = of_two sha256_rounds _ _ λ _ _. refl
+refill_vector (sha256_schedule _) = of_one sha256_schedule _ λ _. refl
+refill_vector _ = tt
+
+-- ## Statements
+
+pub refilled :
+    (old : Statement) (it : Parts Statement) (target : Local) (operands : List Operand)
+    (mentions : List Mention)
+    → leaf_parts old ≡ some it
+    → AsMany operands it.operands
+    → Each SameKind mentions it.mentions
+    → (new : Statement) × (leaf_parts new ≡ some (parts it.left operands mentions))
+      × (target_of new ≡ target)
+refilled (assign _ e) it target operands mentions = by_parts (rvalue_parts e) (refill_rvalue e)
+  where
+    by_parts : (found : Option (Parts Rvalue))
+        → RefillsIf rvalue_parts found
+        → elim found [
+          | some own ↦ some (parts (assign 0 own.left) own.operands own.mentions)
+          | none ↦ none
+        ]
+          ≡ some it
+        → AsMany operands it.operands
+        → Each SameKind mentions it.mentions
+        → (new : Statement) × (leaf_parts new ≡ some (parts it.left operands mentions))
+          × (target_of new ≡ target)
+    by_parts none _ never = absurd (none-ne-some it never)
+    by_parts (some own) refills is = rw (← some-injective _ it is) λ p q.
+        let (new, apart) = refills operands mentions p q in (assign target new, rw apart refl, refl)
+refilled (bulk _ op _) it target operands mentions = λ is. rw (← some-injective _ it is) λ _ q.
+    (bulk target op operands,
+      λ i. some (parts (bulk 0 op []) operands (no_items SameKind mentions q i)), refl)
+refilled (vector _ op) it target operands mentions = by_parts (vector_parts op) (refill_vector op)
+  where
+    by_parts : (found : Option (Parts VectorOp))
+        → RefillsIf vector_parts found
+        → inside (vector 0) found ≡ some it
+        → AsMany operands it.operands
+        → Each SameKind mentions it.mentions
+        → (new : Statement) × (leaf_parts new ≡ some (parts it.left operands mentions))
+          × (target_of new ≡ target)
+    by_parts none _ never = absurd (none-ne-some it never)
+    by_parts (some own) refills is = rw (← some-injective _ it is) λ p q.
+        let (new, apart) = refills operands mentions p q in
+        (vector target new, ap (inside (vector 0)) apart, refl)
+refilled (call _ callee arguments) it target operands mentions = λ is.
+    rw (← some-injective _ it is) λ p q.
+      let (early, late, all, r, _) =
+        each_split _ operands (callee_parts callee).operands arguments p in
+      let (name, apart) = refill_callee callee early mentions r q in
+      (call target name late,
+        (λ i.
+            some (parts (call 0 (apart i).left []) ((apart i).operands ++ late) (apart i).mentions))
+          ∙ λ i. some (parts (call 0 (callee_parts callee).left []) (sym all i) mentions),
+        refl)
+refilled _ it _ _ _ = λ never. absurd (none-ne-some it never)

@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a discard does to the table of pages.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use Rewrites, by_cases, contains_is
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Updates use
+    edited_page, page_updates, rest_of, updated_page
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    IsPlainPage, StackIsFixed, frame_for, is_fixed, layout_with
+from RattleLanguage.Options use is_some
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, !◌, ◌!=◌, ◌==◌
+from X86.State.Translation use AccessKind
+use X86.Std.List
+use X86.Std.Option
+from X86User.Linux.Mm.FileMap use MmState-showsFile
+from X86User.Linux.Mm.Freed use MmState-unsealedStack, zeroPages
+from X86User.Linux.Mm.Madvise use MmState-discardable, startDiscard
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.Pages use
+    MmState-anonymousAt, MmState-asLoaded, MmState-isImmovable, MmState-isStack,
+    MmState-loadedOrGained, MmState-stackOrFree, MmState-surelyFree, MmState-surelyUnmapped,
+    PageState-settled, editPages, endDiscard, updatePages, updateTotals
+from X86User.Linux.State use
+    MmState, PageRange, PageState, UserPage, UserPage-promised, VdsoMap, eqPageState
+from X86User.Machine.AddressSpace use Mapping-allows
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+all_in_range : (test : ℕ → Bool) (count first : ℕ)
+    → ((page : ℕ) → first ≤ page × page < first + count → test page ≡ true)
+    → List.all (List.range' first count) test ≡ true
+all_in_range _ zero _ _ = refl
+all_in_range test (suc count) first holds =
+    rw (holds first omega, all_in_range test count (suc first) λ page inside. holds page omega)
+
+none_in_range : (test : ℕ → Bool) (count first : ℕ)
+    → ((index : ℕ) → index < first + count → test index ≡ false)
+    → List.filter test (List.range' first count) ≡ []
+none_in_range _ zero _ _ = refl
+none_in_range test (suc count) first fails =
+    rw (fails first omega) (none_in_range test count (suc first) λ index below. fails index omega)
+
+fails_at_first : (test : ℕ → Bool) (count first : ℕ)
+    → 0 < count
+    → test first ≡ false
+    → List.all (List.range' first count) test ≡ false
+fails_at_first _ zero _ never _ = absurd omega
+fails_at_first _ (suc _) _ _ fails = rw fails
+
+pub entry_behind : (found : Option UserPage) {frame : ℕ}
+    → frame_for AccessKind.write found ≡ some frame
+    → (entry : UserPage) × (found ≡ some entry)
+      × (entry.writable ≡ true)
+      × ¬ (entry.state ≡ PageState.guarding)
+      × (entry.frame ≡ frame)
+unfolding frame_for UserPage-promised Mapping-allows
+entry_behind none never = absurd (none-ne-some _ never)
+entry_behind (some entry) granted = (entry, refl, grind_qf only granted,
+    λ guarded. grind_qf only (rw guarded at granted), grind_qf only granted)
+
+is_no_guard :
+    (state : PageState) → ¬ (state ≡ PageState.guarding) → state != PageState.guarding ≡ true
+is_no_guard PageState.guarding other = absurd (other refl)
+is_no_guard _ _ = refl
+
+settles_no_guard : (state : PageState)
+    → ¬ (state ≡ PageState.guarding)
+    → ¬ (PageState-settled state ≡ PageState.guarding)
+unfolding PageState-settled
+settles_no_guard PageState.guarding other = absurd (other refl)
+settles_no_guard _ _ = λ never. cc only never
+
+-- Plain pages get other states, and perhaps fresh frames.
+pub record Refills (vdso : VdsoMap) (part : PageRange) (old new : MmState) : Type 0 where
+  pub entry : ℕ → Option UserPage
+  pub rewrites : Rewrites part entry (layout_with vdso old) (layout_with vdso new)
+  pub none_new :
+      (page : ℕ) → is_some (entry page) ≡ true → is_some (Table.get old.pages page) ≡ true
+  pub are_plain :
+      (page : ℕ) → PageRange.contains part page ≡ true → IsPlainPage (layout_with vdso new) page
+  pub same_fixed :
+      (new.immovable ≡ old.immovable)
+      × (new.initialFrames ∷ new.stack.frames ≡ old.initialFrames ∷ old.stack.frames)
+  pub no_fewer : old.nextFrame ≤ new.nextFrame
+  pub same_rest : (rest_of new ≡ rest_of old) × (new.allocHistory ≡ old.allocHistory)
+
+mod _ (vdso : VdsoMap) (part : PageRange) (mm : MmState)
+    (plain : (page : ℕ)
+      → PageRange.contains part page ≡ true
+      → IsPlainPage (layout_with vdso mm) page) where
+  mod _ (unshared : mm.shared ≡ Table.const false) where
+    is_anonymous :
+        (page : ℕ) → PageRange.contains part page ≡ true → MmState-anonymousAt mm page ≡ true
+    unfolding MmState-anonymousAt MmState-isImmovable Table.get Table.const
+    is_anonymous page inside =
+        let it = plain page inside in rw (it.is_there, unshared, it.is_loose.0)
+
+    pub may_discard : MmState-discardable mm part ≡ true
+    unfolding MmState-discardable
+    may_discard = all_in_range _ part.count part.first λ page bounds.
+        let inside : PageRange.contains part page ≡ true =
+          grind_qf only (contains_is part page, bounds) in
+        let it = plain page inside in
+        rw (it.is_there, is_no_guard _ it.has_no_guard, is_anonymous page inside) (grind_qf only)
+
+  pub edits : (f : ℕ → UserPage → PageState)
+      → ((page : ℕ) (it : UserPage)
+          → ¬ (it.state ≡ PageState.guarding)
+          → ¬ (f page it ≡ PageState.guarding))
+      → Refills vdso part mm (editPages part (λ page it. record it { state = f page it }) mm)
+  edits f no_guard =
+      let pages = edited_page part (λ page (it : UserPage). record it { state = f page it }) mm in
+      record {
+        entry = λ page.
+            Option.map (λ (it : UserPage). record it { state = f page it })
+              (Table.get mm.pages page);
+        rewrites = record {
+          same_vdso = unfold page_updates in refl;
+          pages = pages;
+          exact = λ _ _. unfold page_updates in refl;
+        };
+        none_new = λ _ found. grind_qf only found;
+        are_plain = λ page inside.
+            let it = plain page inside in
+            record {
+              entry = record it.entry { state = f page it.entry };
+              is_there = rw (pages page, inside, it.is_there);
+              is_writable = it.is_writable;
+              has_no_guard = no_guard page it.entry it.has_no_guard;
+              is_loose = unfold page_updates in it.is_loose;
+            };
+        same_fixed = unfold page_updates in (refl, refl);
+        no_fewer = unfold page_updates in omega;
+        same_rest = unfold page_updates in (refl, refl);
+      }
+
+  pub ends_discard : Refills vdso part mm (endDiscard part mm)
+  unfolding endDiscard
+  ends_discard = edits (λ _ it. PageState-settled it.state) λ _ it. settles_no_guard it.state
+
+  mod _ (alone : (mm.shared ≡ Table.const false) × (mm.files ≡ [])) (some_page : 0 < part.count)
+      (stack_is_fixed : StackIsFixed (layout_with vdso mm))
+      (are_early : (frame : ℕ)
+        → is_fixed (layout_with vdso mm) frame ≡ true
+        → frame < mm.nextFrame) where
+    is_no_stack : MmState-stackOrFree mm part ≡ false
+    unfolding MmState-stackOrFree MmState-isStack MmState-loadedOrGained MmState-surelyFree
+        MmState-surelyUnmapped
+    is_no_stack =
+        fails_at_first _ part.count part.first some_page
+          let it = plain part.first (grind_qf only (contains_is part part.first, some_page)) in
+            rw it.is_there (grind_qf only (it.is_loose.0, stack_is_fixed it.entry.frame))
+
+    abbrev fresh : (page : ℕ) → Option UserPage
+    fresh page =
+        Option.map
+          (λ (it : UserPage).
+            cond (MmState-asLoaded mm page) it
+              (record it { frame = mm.nextFrame + page - part.first }))
+          (Table.get mm.pages page)
+
+    zeroed_page : (page : ℕ)
+        → Table.get (zeroPages part mm).pages page
+          ≡ cond (PageRange.contains part page) (fresh page) (Table.get mm.pages page)
+    unfolding zeroPages MmState-asLoaded updatePages updateTotals
+    zeroed_page page = rw alone.1 (updated_page part (λ at _. fresh at) mm page)
+
+    fixes_no_more :
+        ((zeroPages part mm).immovable ≡ mm.immovable)
+        × ((zeroPages part mm).stack.frames ≡ mm.stack.frames)
+    unfolding zeroPages page_updates
+    fixes_no_more =
+        rw is_no_stack
+          (rw (
+              none_in_range _ part.count 0 λ index below.
+                let inside : PageRange.contains part (part.first + index) ≡ true =
+                  grind_qf only (contains_is part (part.first + index), below) in
+                grind_qf only (is_anonymous alone.0 (part.first + index) inside)),
+            refl)
+
+    zeroes : Refills vdso part mm (zeroPages part mm)
+    zeroes =
+        let next : (zeroPages part mm).nextFrame ≡ mm.nextFrame + part.count =
+          unfold zeroPages in refl in
+        record {
+          entry = fresh;
+          rewrites = record {
+            same_vdso = unfold zeroPages page_updates in refl;
+            pages = zeroed_page;
+            exact = λ _ _. unfold zeroPages page_updates in refl;
+          };
+          none_new = λ _ found. grind_qf only found;
+          are_plain = λ page inside.
+              let it = plain page inside in
+              let frame = mm.nextFrame + page - part.first in
+              let bounds : part.first ≤ page × page < part.first + part.count =
+                grind_qf only (contains_is part page, inside) in
+              by_cases (MmState-asLoaded mm page)
+                (λ loaded. record {
+                  entry = it.entry;
+                  is_there = rw (zeroed_page page, inside, it.is_there, loaded);
+                  is_writable = it.is_writable;
+                  has_no_guard = it.has_no_guard;
+                  is_loose = rw (fixes_no_more.0, next) (it.is_loose.0, omega only it.is_loose.1);
+                })
+                λ other. record {
+                  entry = record it.entry { frame = frame };
+                  is_there = rw (zeroed_page page, inside, it.is_there, other);
+                  is_writable = it.is_writable;
+                  has_no_guard = it.has_no_guard;
+                  is_loose =
+                      rw (fixes_no_more.0, next)
+                        (grind_qf only (are_early frame, bounds), omega only bounds);
+                };
+          same_fixed = (fixes_no_more.0, rw fixes_no_more.1 unfold zeroPages page_updates in refl);
+          no_fewer = omega only next;
+          same_rest = unfold zeroPages page_updates in (refl, refl);
+        }
+
+refills_twice : {vdso : VdsoMap} {part : PageRange} {first second third : MmState}
+    → Refills vdso part first second
+    → Refills vdso part second third
+    → Refills vdso part first third
+refills_twice {part} {first} {third} one two = record {
+  entry = λ page.
+      cond (PageRange.contains part page) (Table.get third.pages page) (Table.get first.pages page);
+  rewrites = record {
+    same_vdso = two.rewrites.same_vdso ∙ one.rewrites.same_vdso;
+    pages = λ page. grind_qf only (one.rewrites.pages page, two.rewrites.pages page);
+    exact = λ page outside. two.rewrites.exact page outside ∙ one.rewrites.exact page outside;
+  };
+  none_new = λ page found. grind_qf only (found, one.rewrites.pages page, two.rewrites.pages page,
+      one.none_new page, two.none_new page);
+  are_plain = two.are_plain;
+  same_fixed = (two.same_fixed.0 ∙ one.same_fixed.0, two.same_fixed.1 ∙ one.same_fixed.1);
+  no_fewer = omega only (one.no_fewer, two.no_fewer);
+  same_rest = (two.same_rest.0 ∙ one.same_rest.0, two.same_rest.1 ∙ one.same_rest.1);
+}
+
+pub starts_to_discard : (vdso : VdsoMap) (part : PageRange) (mm : MmState)
+    → ((page : ℕ) → PageRange.contains part page ≡ true → IsPlainPage (layout_with vdso mm) page)
+    → (mm.shared ≡ Table.const false) × (mm.files ≡ [])
+    → 0 < part.count
+    → StackIsFixed (layout_with vdso mm)
+    → ((frame : ℕ) → is_fixed (layout_with vdso mm) frame ≡ true → frame < mm.nextFrame)
+    → Refills vdso part mm (startDiscard part mm)
+unfolding startDiscard
+starts_to_discard vdso part mm plain alone some_page stack_is_fixed are_early =
+    let marked = edits vdso part mm plain _ λ _ _ other. grind_qf only other in
+    refills_twice marked (
+      zeroes vdso part _ marked.are_plain (unfold page_updates in alone) some_page
+        (unfold page_updates in stack_is_fixed) unfold page_updates in are_early)

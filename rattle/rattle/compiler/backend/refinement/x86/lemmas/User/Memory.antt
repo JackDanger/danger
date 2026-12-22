@@ -1,0 +1,527 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread's requests do to memory, on both sides.
+
+from Prim.Native.Nat use ℕ, ◌/◌, ◌<◌
+from Rattle.x86_processor.specs.Lemmas.User.Matches use
+    AreValid, BufferMatches, IsCurrent, IsPatchFor, IsStoreFor, MemoryMatches, Pages, both_empty,
+    leftover, place_of, same_store
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Proofs.Tests use
+    and_of_both, by_equality, cond_of_false, cond_of_true, eqb_self, not-eqb_of_ne
+from RattleLists.Cases use both_true, both_true as and_right, by_test, same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, Holds, IsWithin, Patch, Store, after_action, assigned, locks, no_patch, patched,
+    seen_by, stores, through
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Proofs.Solo.Systems use by_option
+from RattleThreads.Runs use is_buffered
+from RattleX86Process.Memory use AllPrefetched
+from RattleX86Process.Proofs.Memory use
+    AllPrefetched-land, AllPrefetched-noteWrites, AllPrefetched-set, byteAfter_unwritten,
+    byteAfter_written, get-view, get-view_unwritten, get-write_unwritten
+from RattleX86Words.Proofs.Equality use get-set_of_ne
+from RattleX86Words.Proofs.Lists use contains_of_mem, mem_of_contains, not-mem-nil
+from X86.Base.Address use
+    ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, Loc, Loc-Value,
+    Loc-change, Loc-place, PAddr, byteAfter, newBytes, oldBytes
+from X86.Base.Bits use Byte, ofNat, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Profile use Profile
+from X86.Init use eqBits, eqNat, ◌++◌, ◌==◌, ◌∈◌
+from X86.Machine.Memory use
+    Agent, Agent-isProcessor, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite, BufferedFence,
+    Fence, MemEvent, Memory, Prefetched, RmwKind, RmwKind-noticed, Serve, StoreKind, canRmw,
+    drained, enqueue, eqAgent, eqRmwKind, land, noteWrites, overwrite, setBuffer, setPrefetched,
+    view
+from X86.Proofs.Basics use get_set_same, map_congr_left
+from X86.Proofs.Bytes use
+    Contents-get_write, Loc-newBytes_change, Loc-oldBytes_change, Unqueued, drained_empty,
+    fetch_fresh, seenBy_drained
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+use X86.Std.List as L
+from X86User.Proofs.Basics use mem_filter, mem_right
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub patch_for : Pages → Bytes → Patch
+patch_for pages bytes address =
+    cond (pages.is_present address && L.contains (Bytes-loc bytes) (place_of pages address))
+      (some (toNat (byteAfter (place_of pages address) (ofNat 8 0) bytes))) none
+
+abbrev pub is_string : StoreKind → Bool
+is_string StoreKind.string = true
+is_string _ = false
+
+abbrev pub after_fence : Buffered → ThreadId → Fence → Buffered
+after_fence middle id (Fence.buffered _) =
+    after_action middle id (stores (record { patch = no_patch; is_unordered = false }))
+after_fence middle _ _ = middle
+
+pub assigned_own :
+    {A : Type 0} (table : ThreadId → A) (id : ThreadId) (new : A) → assigned table id new id ≡ new
+assigned_own table id new = cond_of_true _ _ _ (eqb_self id)
+
+pub assigned_other :
+    {A : Type 0} (table : ThreadId → A) (id : ThreadId) (new : A) (other : ThreadId)
+    → other ≢ id
+    → assigned table id new other ≡ table other
+assigned_other table id new other differs = cond_of_false _ _ _ (not-eqb_of_ne other id differs)
+
+pub same_slot : (a b : ℕ) → ◌≡◌ {A = Agent ℕ} (Agent.processor a) (Agent.processor b) → a ≡ b
+same_slot a b same = cc
+
+-- ## Patches
+
+rewriting_keeps : (contents : Contents) (bytes : Bytes) (it : PAddr)
+    → Contents-holds contents bytes ≡ true
+    → byteAfter it (Table.get contents it) bytes ≡ Table.get contents it
+unfolding byteAfter Contents-holds
+rewriting_keeps _ [] _ _ = refl
+rewriting_keeps contents (first ∷ rest) it holds =
+    let later = rewriting_keeps contents rest it ((and_right _ _ holds).1) in
+    by_test (it == first.0)
+      (λ hit.
+        let same : first.1 ≡ Table.get contents it = sym (
+          ap (Table.get contents) (eqNat.eq_of_beq it first.0 hit)
+          ∙ eqBits.eq_of_beq _ _ ((both_true _ _ holds).0)) in
+        rw (hit, same) later)
+      λ miss. rw miss later
+
+mod _ {pages : Pages} (valid : AreValid pages) where
+  pub patch_for_is_right : (bytes : Bytes)
+      → ((it : PAddr)
+          → it ∈ Bytes-loc bytes
+          → (address : ℕ) × (place_of pages address ≡ it) × (pages.is_present address ≡ true))
+      → IsPatchFor pages bytes (patch_for pages bytes)
+  unfolding patch_for
+  patch_for_is_right bytes placed =
+      let test = λ (address : ℕ).
+        pages.is_present address && L.contains (Bytes-loc bytes) (place_of pages address) in
+      record {
+        is_present = λ address written.
+            by_test (test address) (λ passes. (both_true _ _ passes).0)
+              λ fails. absurd (false≢true (sym (ap is_some (cond_of_false _ _ _ fails)) ∙ written));
+        has_all = λ it listed.
+            let found = placed it listed in
+            (found.0, found.1,
+              ap is_some (
+                cond_of_true (test found.0) _ _ (
+                  and_of_both _ _ found.2
+                    (contains_of_mem (subst⁻¹ (◌∈ Bytes-loc bytes) found.1 listed)))));
+        has_only = λ address n written.
+            by_test (test address)
+              (λ passes.
+                let listed =
+                  mem_of_contains (Bytes-loc bytes) (place_of pages address)
+                    ((and_right _ _ passes).1) in
+                (listed,
+                  λ old.
+                    ap toNat (byteAfter_written bytes _ listed old (ofNat 8 0))
+                    ∙ same_some (sym (cond_of_true _ _ _ passes) ∙ written)))
+              λ fails. absurd (false≢true (ap is_some (sym (cond_of_false _ _ _ fails) ∙ written)));
+      }
+
+  pub is_patched : (bytes : Bytes) (patch : Patch)
+      → IsPatchFor pages bytes patch
+      → (address : ℕ) → pages.is_present address ≡ true
+      → place_of pages address ∈ Bytes-loc bytes
+      → is_some (patch address) ≡ true
+  is_patched bytes patch right address present listed =
+      let found = right.has_all _ listed in
+      subst (λ it. is_some (patch it) ≡ true)
+        (valid.has_no_aliases found.0 address (right.is_present found.0 found.2) present found.1)
+        found.2
+
+  byte_is_patched : (bytes : Bytes) (patch : Patch)
+      → IsPatchFor pages bytes patch
+      → (old_byte : Byte) (old : ℕ → ℕ) (address : ℕ) → pages.is_present address ≡ true
+      → toNat old_byte ≡ old address
+      → toNat (byteAfter (place_of pages address) old_byte bytes) ≡ patched patch old address
+  byte_is_patched bytes patch right old_byte old address present same =
+      by_option (patch address)
+        (λ missing. rw missing (
+          ap toNat (
+            byteAfter_unwritten bytes _ old_byte λ listed.
+              false≢true
+                (sym (ap is_some missing) ∙ is_patched bytes patch right address present listed))
+          ∙ same))
+        λ n written. rw written ((right.has_only address n written).1 old_byte)
+
+  pub patch_is_written : (bytes : Bytes) (patch : Patch)
+      → IsPatchFor pages bytes patch
+      → (contents : Contents) (old : ℕ → ℕ) (address : ℕ) → pages.is_present address ≡ true
+      → toNat (Table.get contents (place_of pages address)) ≡ old address
+      → toNat (Table.get (Contents-write contents bytes) (place_of pages address))
+        ≡ patched patch old address
+  patch_is_written bytes patch right contents old address present same =
+      ap toNat (Contents-get_write contents bytes _)
+      ∙ byte_is_patched bytes patch right _ old address present same
+
+  pub patch_is_held : (bytes : Bytes) (patch : Patch)
+      → IsPatchFor pages bytes patch
+      → (contents : Contents) → Contents-holds contents bytes ≡ true
+      → Holds (λ address. toNat (Table.get contents (place_of pages address))) patch
+  patch_is_held bytes patch right contents holds address n written =
+      sym (ap toNat (rewriting_keeps contents bytes _ holds))
+      ∙ (right.has_only address n written).1 _
+
+  pub patch_has_bytes : (bytes : Bytes) (patch : Patch)
+      → IsPatchFor pages bytes patch
+      → (address n : ℕ) → patch address ≡ some n
+      → n < 256
+  patch_has_bytes bytes patch right address n written =
+      omega ((right.has_only address n written).1 (ofNat 8 0),
+        toNat_lt (byteAfter (place_of pages address) (ofNat 8 0) bytes))
+
+  pub is_store_for_fence : (fence : BufferedFence)
+      → IsStoreFor pages
+          (BufferEntry.fence fence)
+          (record { patch = no_patch; is_unordered = false })
+  unfolding BufferEntry-bytes BufferEntry-isWrite Bytes-loc
+  is_store_for_fence _ = record {
+    patch = record {
+      is_present = λ _ never. absurd (false≢true never);
+      has_all = λ _ listed. elim listed [ ];
+      has_only = λ _ _ never. absurd (false≢true (ap is_some never));
+    };
+    is_writable = λ _ never. absurd (false≢true never);
+    is_ordered = refl;
+    is_unordered = λ never. never;
+  }
+
+  -- ## Buffers
+
+  through_matches : {entries : List BufferEntry} {queue : List Store}
+      → BufferMatches pages entries queue
+      → (old_byte : Byte) (ram : ℕ → ℕ) (address : ℕ) → pages.is_present address ≡ true
+      → toNat old_byte ≡ ram address
+      → toNat
+          (L.foldl (byteAfter (place_of pages address)) old_byte (L.map BufferEntry-bytes entries))
+        ≡ through queue ram address
+  through_matches both_empty _ _ _ _ same = same
+  through_matches (same_store first rest) old_byte ram address present same =
+      through_matches rest _ _ address present
+        (byte_is_patched _ _ first.patch old_byte ram address present same)
+  through_matches (leftover rest) old_byte ram address present same =
+      through_matches rest old_byte ram address present same
+
+  pub store_of_entry : {entries : List BufferEntry} {queue : List Store}
+      → BufferMatches pages entries queue
+      → (entry : BufferEntry) → entry ∈ entries
+      → (it : Store) × IsStoreFor pages entry it
+        × ((test : Store → Bool) → test it ≡ true → any test queue ≡ true)
+  store_of_entry both_empty _ listed = elim listed [ ]
+  store_of_entry (same_store {it} first _) _ ◌∈◌.head = (it, first, λ test passes. rw passes)
+  store_of_entry (same_store {it} _ rest) entry (◌∈◌.tail listed) =
+      let found = store_of_entry rest entry listed in
+      (found.0, found.1, λ test passes. grind_qf only (found.2 test passes))
+  store_of_entry (leftover rest) entry listed =
+      let found = store_of_entry rest entry listed in
+      (found.0, found.1, λ test passes. grind_qf only (found.2 test passes))
+
+  -- ## Memory
+
+  mod _ {seat : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+      (matches : MemoryMatches pages seat real middle) where
+    pub agent_is_seated : (agent : Agent ℕ)
+        → (Table.get real.buffer agent ≡ [])
+          ⊎ ((slot : ℕ) × (id : ThreadId) × (agent ≡ Agent.processor slot) × (seat slot ≡ some id))
+    agent_is_seated (Agent.device device) = inl (matches.devices device)
+    agent_is_seated (Agent.processor slot) =
+        by_option (seat slot) (λ free. inl (matches.free_slots slot free))
+          λ id seated. inr (slot, id, refl, seated)
+
+    -- A buffered byte is a writable one, and the same thread has it buffered on the other side.
+    pub buffered_address : (agent : Agent ℕ) (entry : BufferEntry)
+        → entry ∈ Table.get real.buffer agent
+        → (it : PAddr) → it ∈ Bytes-loc (BufferEntry-bytes entry)
+        → (address : ℕ) × (place_of pages address ≡ it)
+          × (pages.is_writable address ≡ true)
+          × (slot : ℕ) × (id : ThreadId) × (agent ≡ Agent.processor slot)
+          × (seat slot ≡ some id)
+          × (is_buffered middle id address ≡ true)
+    buffered_address agent entry listed it inside = elim (agent_is_seated agent) [
+      | inl empty ↦ absurd (not-mem-nil (subst (entry ∈◌) empty listed))
+      | inr (slot, id, own, seated) ↦
+          let found =
+            store_of_entry (matches.buffers slot id seated) entry
+              (subst (λ a. entry ∈ Table.get real.buffer a) own listed) in
+          let placed = found.1.patch.has_all it inside in
+          (placed.0, placed.1, found.1.is_writable placed.0 placed.2, slot, id, own, seated,
+            found.2 (λ (other : Store). is_some (other.patch placed.0)) placed.2)
+    ]
+
+    pub image_is_unqueued : (agent : Agent ℕ) (address : ℕ)
+        → is_some (code_bytes pages.image address) ≡ true
+        → Unqueued real agent (place_of pages address)
+    image_is_unqueued agent address in_image entry listed inside =
+        let found = buffered_address agent entry listed _ inside in
+        let constant = valid.image_is_constant address in_image in
+        let same =
+          valid.has_no_aliases found.0 address (valid.writable_is_present found.0 found.2)
+            constant.0 found.1 in
+        false≢true (sym constant.1 ∙ sym (ap pages.is_writable same) ∙ found.2)
+
+    pub view_has_image : (agent : Agent ℕ) (address byte : ℕ)
+        → code_bytes pages.image address ≡ some byte
+        → toNat (Table.get (view real agent) (place_of pages address)) ≡ byte
+    view_has_image agent address byte found =
+        ap toNat
+          (get-view_unwritten real agent _ (image_is_unqueued agent address (ap is_some found)))
+        ∙ matches.ram address (valid.image_is_constant address (ap is_some found)).0
+        ∙ matches.has_image address byte found
+
+    pub copies_match : (copies : Table (Agent ℕ) (List Prefetched))
+        → AllPrefetched (IsCurrent pages) copies
+        → MemoryMatches pages seat (record real { prefetched = copies }) middle
+    copies_match _ current = record {
+      ram = matches.ram;
+      has_image = matches.has_image;
+      copies = current;
+      one_seat = matches.one_seat;
+      buffers = matches.buffers;
+      drained = matches.drained;
+      free_slots = matches.free_slots;
+      devices = matches.devices;
+      unseated = matches.unseated;
+      spare_frames = matches.spare_frames;
+    }
+
+    pub fewer_copies_match : (agent : Agent ℕ) (kept : List Prefetched)
+        → ((it : Prefetched) → it ∈ kept → it ∈ Table.get real.prefetched agent)
+        → MemoryMatches pages seat (setPrefetched real agent kept) middle
+    unfolding setPrefetched
+    fewer_copies_match agent kept fewer = copies_match _ (
+        AllPrefetched-set (IsCurrent pages) _ agent kept matches.copies
+          λ it listed. matches.copies agent it (fewer it listed))
+
+    pub ram_matches : (bytes : Bytes) (patch : Patch)
+        → IsPatchFor pages bytes patch
+        → IsWithin patch pages.is_writable
+        → MemoryMatches pages seat
+            (record real { contents = Contents-write real.contents bytes })
+            (record middle { ram = patched patch middle.ram })
+    ram_matches bytes patch right writable = record {
+      ram = λ address present.
+          patch_is_written bytes patch right _ middle.ram address present
+            (matches.ram address present);
+      has_image = λ address byte found.
+          by_option (patch address) (λ missing. rw missing (matches.has_image address byte found))
+            λ _ written. absurd (false≢true (
+                sym (valid.image_is_constant address (ap is_some found)).1
+                ∙ writable address (ap is_some written)));
+      copies = matches.copies;
+      one_seat = matches.one_seat;
+      buffers = matches.buffers;
+      drained = matches.drained;
+      free_slots = matches.free_slots;
+      devices = matches.devices;
+      unseated = matches.unseated;
+      spare_frames = λ it spare.
+          ap toNat (
+            get-write_unwritten _ bytes it λ listed.
+              let found = right.has_all it listed in
+              let same : pages.frame_of (found.0 / 4096) ≡ it / 4096 = omega found.1 in
+              false≢true (
+                sym (valid.none_is_spare found.0 (right.is_present found.0 found.2))
+                ∙ ap pages.is_spare same
+                ∙ spare))
+          ∙ matches.spare_frames it spare;
+    }
+
+    mod _ (slot : ℕ) (id : ThreadId) (seated : seat slot ≡ some id) where
+      pub buffer_matches : (entries : List BufferEntry) (queue : List Store)
+          → BufferMatches pages entries queue
+          → (entries ≡ [] → queue ≡ [])
+          → MemoryMatches pages seat
+              (record real { buffer = Table.set real.buffer (Agent.processor slot) entries })
+              (record middle { buffers = assigned middle.buffers id queue })
+      buffer_matches entries queue same if_empty =
+          let elsewhere =
+            λ (agent : Agent ℕ). get-set_of_ne real.buffer (Agent.processor slot) agent entries in
+          let each : (other : ℕ) (its : ThreadId)
+              → seat other ≡ some its
+              → let own =
+                  Table.get (Table.set real.buffer (Agent.processor slot) entries)
+                    (Agent.processor other) in
+                BufferMatches pages own (assigned middle.buffers id queue its)
+                × (own ≡ [] → assigned middle.buffers id queue its ≡ []) =
+            λ other its there.
+              by_equality its id
+                (λ is_own.
+                  rw (matches.one_seat other slot id (there ∙ ap some is_own) seated, is_own,
+                      get_set_same real.buffer (Agent.processor slot) entries, eqb_self id)
+                    (same, if_empty))
+                λ differs.
+                  rw (not-eqb_of_ne its id differs,
+                      elsewhere (Agent.processor other) λ here. differs (same_some
+                          (sym there ∙ ap seat (same_slot other slot here) ∙ seated)))
+                    (matches.buffers other its there, matches.drained other its there) in
+          record {
+            ram = matches.ram;
+            has_image = matches.has_image;
+            copies = matches.copies;
+            one_seat = matches.one_seat;
+            buffers = λ other its there. (each other its there).0;
+            drained = λ other its there. (each other its there).1;
+            free_slots = λ other free.
+                elsewhere (Agent.processor other) (λ here.
+                  false≢true (ap is_some (sym free ∙ ap seat (same_slot other slot here) ∙ seated)))
+                ∙ matches.free_slots other free;
+            devices = λ device.
+                elsewhere (Agent.device device) (λ never. cc never) ∙ matches.devices device;
+            unseated = λ its nowhere.
+                assigned_other middle.buffers id queue its
+                  (λ is_own. nowhere slot (seated ∙ ap some (sym is_own)))
+                ∙ matches.unseated its nowhere;
+            spare_frames = matches.spare_frames;
+          }
+
+      pub view_matches : (address : ℕ)
+          → pages.is_present address ≡ true
+          → toNat (Table.get (view real (Agent.processor slot)) (place_of pages address))
+            ≡ seen_by middle id address
+      view_matches address present =
+          ap toNat (get-view real (Agent.processor slot) _)
+          ∙ through_matches (matches.buffers slot id seated) _ middle.ram address present
+              (matches.ram address present)
+
+  pub append_matches : {entries later_entries : List BufferEntry} {queue later : List Store}
+      → BufferMatches pages entries queue
+      → BufferMatches pages later_entries later
+      → BufferMatches pages (entries ++ later_entries) (queue ++ later)
+  append_matches both_empty second = second
+  append_matches (same_store first rest) second = same_store first (append_matches rest second)
+  append_matches (leftover rest) second = leftover (append_matches rest second)
+
+  mod _ {seat : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+      (matches : MemoryMatches pages seat real middle) (slot : ℕ) (id : ThreadId)
+      (seated : seat slot ≡ some id) where
+    pub enqueue_matches : (entry : BufferEntry) (it : Store)
+        → IsStoreFor pages entry it
+        → MemoryMatches pages seat
+            (enqueue real (Agent.processor slot) entry)
+            (after_action middle id (stores it))
+    unfolding enqueue setBuffer
+    enqueue_matches entry it right =
+        buffer_matches matches slot id seated _ _
+          (append_matches (matches.buffers slot id seated) (same_store right both_empty))
+          λ empty. absurd (not-mem-nil (subst (entry ∈◌) empty (mem_right _ ◌∈◌.head)))
+
+    pub store_matches : {profile : Profile} {kind : StoreKind} {bytes : Bytes} {after : Memory ℕ}
+        → Serve profile real (Agent.processor slot) (MemEvent.store kind bytes) after
+        → (it : Store) → IsStoreFor pages (BufferEntry.write kind bytes) it
+        → MemoryMatches pages seat after (after_action middle id (stores it))
+    unfolding noteWrites setPrefetched
+    store_matches (Serve.store kind bytes) it right =
+        let buffered = enqueue_matches _ it right in
+        copies_match buffered _ (
+          AllPrefetched-noteWrites (IsCurrent pages)
+            (enqueue real (Agent.processor slot) (BufferEntry.write kind bytes)) buffered.copies
+            (Agent.processor slot) kind (Bytes-loc bytes))
+
+    served_update : {profile : Profile} {changes : List ByteUpdate} {after : Memory ℕ}
+        → Serve profile real (Agent.processor slot) (MemEvent.rmw RmwKind.lock changes) after
+        → (found patch : Patch) → IsPatchFor pages (newBytes changes) patch
+        → IsWithin patch pages.is_writable
+        → (drained real (Agent.processor slot) ≡ true)
+          × (Contents-holds real.contents (oldBytes changes) ≡ true)
+          × MemoryMatches pages seat after (after_action middle id (locks found patch))
+    unfolding canRmw noteWrites setPrefetched land overwrite
+    served_update (Serve.rmw _ changes is_ready current) _ patch right writable =
+        let noticed =
+          Agent-isProcessor (Agent.processor slot)
+          && ◌==◌ ⦃i = eqRmwKind⦄ RmwKind.lock RmwKind.lock in
+        (is_ready, current,
+          copies_match (ram_matches matches _ patch right writable) _ (
+            AllPrefetched-noteWrites (IsCurrent pages) (land real noticed (newBytes changes))
+              (AllPrefetched-land (IsCurrent pages) real matches.copies noticed (newBytes changes))
+              (Agent.processor slot) StoreKind.plain (RmwKind-noticed changes RmwKind.lock)))
+
+    pub update_matches :
+        {profile : Profile} (loc : Loc) (old new : Loc-Value loc) {after : Memory ℕ}
+        → Serve profile real
+            (Agent.processor slot)
+            (MemEvent.rmw RmwKind.lock (Loc-change loc old new))
+            after
+        → (found patch : Patch) → IsPatchFor pages (Loc-place loc new) patch
+        → IsWithin patch pages.is_writable
+        → (middle.buffers id ≡ [])
+          × (view real (Agent.processor slot) ≡ real.contents)
+          × (Contents-holds real.contents (Loc-place loc old) ≡ true)
+          × MemoryMatches pages seat after (after_action middle id (locks found patch))
+    update_matches loc old new served found patch right writable =
+        let facts =
+          served_update served found patch
+            (subst⁻¹ (λ bytes. IsPatchFor pages bytes patch) (Loc-newBytes_change loc old new)
+              right)
+            writable in
+        (matches.drained slot id seated (drained_empty real _ facts.0),
+          seenBy_drained real _ facts.0,
+          sym (ap (Contents-holds real.contents) (Loc-oldBytes_change loc old new)) ∙ facts.1,
+          facts.2)
+
+    pub fence_matches : {profile : Profile} {fence : Fence} {after : Memory ℕ}
+        → Serve profile real (Agent.processor slot) (MemEvent.fence fence) after
+        → MemoryMatches pages seat after (after_fence middle id fence)
+    fence_matches (Serve.buffered kind) = enqueue_matches _ _ (is_store_for_fence kind)
+    fence_matches (Serve.lfence _) = matches
+    fence_matches (Serve.drain _) = matches
+    fence_matches Serve.discardPrefetch =
+        fewer_copies_match matches _ [] λ _ listed. elim listed [ ]
+    fence_matches Serve.discardRewritten =
+        fewer_copies_match matches _ _ λ _ listed. (mem_filter _ _ listed).0
+
+    -- A fetch finds the image's bytes, as it would in any memory that has them.
+    pub fetch_matches :
+        {profile : Profile} {loc : Loc} {found : Option (List Byte)} {after : Memory ℕ}
+        → Serve profile real (Agent.processor slot) (MemEvent.fetch loc found) after
+        → ((it : PAddr)
+            → it ∈ loc
+            → (address : ℕ) × (place_of pages address ≡ it)
+              × (is_some (code_bytes pages.image address) ≡ true))
+        → MemoryMatches pages seat after middle
+          × ((contents : Contents)
+              → Holds
+                  (λ address. toNat (Table.get contents (place_of pages address)))
+                  (code_bytes pages.image)
+              → found ≡ some (L.map (Table.get contents) loc))
+    fetch_matches {loc} served in_image =
+        let agent : Agent ℕ = Agent.processor slot in
+        let is_seen : (it : PAddr) (value : Byte)
+            → it ∈ loc
+            → IsCurrent pages (it, value)
+            → value ≡ Table.get (view real agent) it =
+          λ it value listed current.
+            let placed = in_image it listed in
+            by_option ((code_bytes pages.image) placed.0)
+              (λ missing. absurd (false≢true (sym (ap is_some missing) ∙ placed.2)))
+              λ byte has_byte. BitVec.ext _ _ (
+                current placed.0 byte has_byte placed.1
+                ∙ sym (view_has_image matches agent placed.0 byte has_byte)
+                ∙ ap (λ a. toNat (Table.get (view real agent) a)) placed.1) in
+        let result =
+          fetch_fresh real agent served
+            (λ prefetched held y inside listed.
+              is_seen y.0 y.1 listed (matches.copies agent prefetched held y inside))
+            λ it listed.
+              let placed = in_image it listed in
+              subst (Unqueued real agent) placed.1
+                (image_is_unqueued matches agent placed.0 placed.2) in
+        (subst⁻¹ (λ it. MemoryMatches pages seat it middle) result.1.2
+            (fewer_copies_match matches agent result.1.0 result.1.1),
+          λ contents has_image.
+            result.0
+            ∙ ap some (
+                map_congr_left _ _ loc λ it listed. sym (
+                  is_seen it (Table.get contents it) listed λ address byte has_byte here.
+                    sym (ap (λ a. toNat (Table.get contents a)) here)
+                    ∙ has_image address byte has_byte)))

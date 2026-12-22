@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A contract sees a vector or a mask as the list of its lanes.
+
+use Prim.Native.Nat as Nat
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+pub from RattleDenotation.Vectors use bitmask
+use RattleIeee.Arithmetic
+use RattleIeee.Compare
+from RattleIeee.Convert use of_int
+pub from RattleIeee.Convert use rounded
+pub from RattleIeee.Float use Float, canonicalize as forget_nan_bits
+from RattleIeee.Float use Format, binary32, binary64, neg as negated, with_sign
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, magnitude, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Operators use bitwise, clamp, wrap
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Value use from_bits, max_value, min_value, to_bits, width
+unfoldable pub from RattleOwnership.Slice.Masks use low_bits, select_lanes
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+pub from native.List use get_elem?, get_or, replicate, set
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+pub from std.List use foldl, map, zip_with
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub zip_with3 : {A : Type 0} → (A → A → A → A) → (a b c : List A) → List A
+zip_with3 {A} f a b c = zip_with (λ (g : A → A) z. g z) (zip_with f a b) c
+
+-- ---- Where lanes come from
+
+mod _ {A : Type 0} (count : ℕ) (lanes : List A) where
+  abbrev pub HasLanes : (lane : ℕ → A) → Type 0
+  HasLanes lane = (i : ℕ) → i < count → get_elem? lanes i ≡ some (lane i)
+
+  abbrev pub Picks : (source : List A) (index : ℕ → ℕ) → Type 0
+  Picks source index = (i : ℕ) → i < count → get_elem? lanes i ≡ get_elem? source (index i)
+
+  -- A lane that isn't enabled, or whose index is past the source's end, is the fallback's.
+  abbrev pub Gathers :
+      (source : List A) (is_enabled : ℕ → Bool) (index : ℕ → ℕ) (fallback : List A) → Type 0
+  Gathers source is_enabled index fallback =
+      (i : ℕ)
+      → i < count
+      → get_elem? lanes i
+        ≡ cond (is_enabled i && ltb (index i) (length source))
+            (get_elem? source (index i))
+            (get_elem? fallback i)
+
+-- Where a turn's lane is in two vectors laid end to end, when each gives one in turn.
+abbrev pub in_turn : (count turn : ℕ) → ℕ
+in_turn count turn = cond (eqb (turn % 2) 0) (turn / 2) (count + turn / 2)
+
+abbrev pub are_below : (limit : ℕ) (indices : List ℕ) → Bool
+are_below _ [] = true
+are_below limit (first ∷ rest) = ltb first limit && are_below limit rest
+
+-- Each lane takes `size` bytes, with its lowest first.
+abbrev pub HasBytes : (size count : ℕ) (lanes bytes : List ℕ) → Type 0
+HasBytes size count lanes bytes =
+    (i : ℕ) → i < count → take size (drop (size * i) bytes) ≡ little_endian size (get_or lanes i 0)
+
+-- ---- Integers
+
+-- What the operations do in one lane.
+pub record Lane (A : Type 0) : Type 0 where
+  pub add : A → A → A
+  pub sub : A → A → A
+  pub mul : A → A → A
+  pub saturating_add : A → A → A
+  pub saturating_sub : A → A → A
+  pub min : A → A → A
+  pub max : A → A → A
+  pub and : A → A → A
+  pub or : A → A → A
+  pub xor : A → A → A
+  pub shl : A → A → A
+  pub shr : A → A → A
+  pub not : A → A
+  pub abs : A → A
+  -- A cast goes through the number, and keeps its low bits.
+  pub to_number : A → ℤ
+  pub from_number : ℤ → A
+  pub eq : A → A → Bool
+  pub lt : A → A → Bool
+  pub le : A → A → Bool
+  pub zero : A
+  pub one : A
+  pub all_ones : A
+  pub least : A
+  pub greatest : A
+
+abbrev pub unsigned : (bits : ℕ) → Lane ℕ
+unsigned bits = record {
+  add = λ x y. (x + y) % 2 ^ bits;
+  sub = λ x y. (x + 2 ^ bits - y) % 2 ^ bits;
+  mul = λ x y. x * y % 2 ^ bits;
+  saturating_add = λ x y. Nat.min (x + y) (2 ^ bits - 1);
+  saturating_sub = λ x y. x - y;
+  min = Nat.min;
+  max = Nat.max;
+  and = bit_and;
+  or = bit_or;
+  xor = bit_xor;
+  shl = λ x y. x * 2 ^ (y % bits) % 2 ^ bits;
+  shr = λ x y. x / 2 ^ (y % bits);
+  not = λ x. 2 ^ bits - 1 - x;
+  abs = λ x. x;
+  to_number = pos;
+  from_number = λ n. modulo n (2 ^ bits);
+  eq = eqb;
+  lt = ltb;
+  le = leb;
+  zero = 0;
+  one = 1;
+  all_ones = 2 ^ bits - 1;
+  least = 0;
+  greatest = 2 ^ bits - 1;
+}
+
+abbrev pub signed : IntTy → Lane ℤ
+signed ty = record {
+  add = λ x y. wrap ty (x +ℤ y);
+  sub = λ x y. wrap ty (x -ℤ y);
+  mul = λ x y. wrap ty (x *ℤ y);
+  saturating_add = λ x y. clamp ty (x +ℤ y);
+  saturating_sub = λ x y. clamp ty (x -ℤ y);
+  min = λ x y. cond (ltb_ℤ y x) y x;
+  max = λ x y. cond (ltb_ℤ x y) y x;
+  and = bitwise bit_and ty;
+  or = bitwise bit_or ty;
+  xor = bitwise bit_xor ty;
+  shl = λ x y. wrap ty (x *ℤ pos (2 ^ modulo y (width ty)));
+  shr = λ x y. floor_div x (2 ^ modulo y (width ty));
+  not = λ x. from_bits ty (2 ^ width ty - 1 - to_bits ty x);
+  abs = λ x. wrap ty (pos (magnitude x));
+  to_number = λ x. x;
+  from_number = wrap ty;
+  eq = eqb_ℤ;
+  lt = ltb_ℤ;
+  le = leb_ℤ;
+  zero = pos 0;
+  one = pos 1;
+  all_ones = negsuc 0;
+  least = min_value ty;
+  greatest = max_value ty;
+}
+
+abbrev pub u8 : Lane ℕ
+u8 = unsigned 8
+
+abbrev pub u16 : Lane ℕ
+u16 = unsigned 16
+
+abbrev pub u32 : Lane ℕ
+u32 = unsigned 32
+
+abbrev pub u64 : Lane ℕ
+u64 = unsigned 64
+
+abbrev pub i8 : Lane ℤ
+i8 = signed IntTy.i8
+
+abbrev pub i16 : Lane ℤ
+i16 = signed IntTy.i16
+
+abbrev pub i32 : Lane ℤ
+i32 = signed IntTy.i32
+
+abbrev pub i64 : Lane ℤ
+i64 = signed IntTy.i64
+
+-- ---- Floats
+
+-- The lanes, with every NaN as the canonical one.
+abbrev pub floats : List Float → List Float
+floats = map forget_nan_bits
+
+pub record FloatLane : Type 0 where
+  pub add : Float → Float → Float
+  pub sub : Float → Float → Float
+  pub mul : Float → Float → Float
+  pub div : Float → Float → Float
+  pub mul_add : Float → Float → Float → Float
+  pub neg : Float → Float
+  pub abs : Float → Float
+  pub sqrt : Float → Float
+  pub floor : Float → Float
+  pub ceil : Float → Float
+  pub trunc : Float → Float
+  pub round : Float → Float
+  pub eq : Float → Float → Bool
+  pub lt : Float → Float → Bool
+  pub le : Float → Float → Bool
+  pub minus_zero : Float
+  pub one : Float
+
+abbrev pub float : Format → FloatLane
+float format = record {
+  add = Arithmetic.add format;
+  sub = Arithmetic.sub format;
+  mul = Arithmetic.mul format;
+  div = Arithmetic.div format;
+  mul_add = Arithmetic.mul_add format;
+  neg = negated;
+  abs = with_sign false;
+  sqrt = Arithmetic.sqrt format;
+  floor = Arithmetic.to_whole Arithmetic.toward_negative format;
+  ceil = Arithmetic.to_whole Arithmetic.toward_positive format;
+  trunc = Arithmetic.to_whole Arithmetic.toward_zero format;
+  round = Arithmetic.to_whole Arithmetic.ties_away format;
+  eq = Compare.eq;
+  lt = Compare.lt;
+  le = Compare.le;
+  -- A sum starts from -0, which changes no number.
+  minus_zero = negated (of_int format (pos 0));
+  one = of_int format (pos 1);
+}
+
+abbrev pub f32 : FloatLane
+f32 = float binary32
+
+abbrev pub f64 : FloatLane
+f64 = float binary64
+
+abbrev pub nearest_to_unsigned : Format → ℕ → Float
+nearest_to_unsigned format n = of_int format (pos n)
+
+abbrev pub nearest_to_signed : Format → ℤ → Float
+nearest_to_signed = of_int
+
+-- ---- Masks
+
+-- Which of a mask's lanes are set.
+abbrev pub bools : List ℤ → List Bool
+bools = map λ lane. ltb_ℤ lane (pos 0)
+
+abbrev pub is_set : List Bool → (lane : ℕ) → Bool
+is_set mask lane = get_or mask lane false
+
+abbrev pub both : Bool → Bool → Bool
+both x y = x && y
+
+abbrev pub either : Bool → Bool → Bool
+either x y = x || y
+
+abbrev pub differ : Bool → Bool → Bool
+differ x y = not (beq x y)
+
+abbrev pub any : List Bool → Bool
+any [] = false
+any (first ∷ rest) = first || any rest
+
+abbrev pub all : List Bool → Bool
+all [] = true
+all (first ∷ rest) = first && all rest
+
+-- How many come before the first that is set.
+abbrev pub leading_unset : List Bool → ℕ
+leading_unset (false ∷ rest) = suc (leading_unset rest)
+leading_unset _ = 0

@@ -1,0 +1,365 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A vector that is being edited in place.
+
+use super::Vec;
+use core::alloc::Allocator;
+use core::marker::Model;
+use core::mem::{self, size_of};
+use core::ops::{DerefSlice, DerefSliceMut};
+use core::slot::{self, Slot};
+use crate::alloc::Global;
+use crate::intrinsics;
+
+/// In bytes.
+const SMALL: usize = 16;
+
+/// Three runs of elements, with empty slots between them. The middle one is what is left to visit.
+///
+/// ```text
+/// | front |      | middle |    | tail |
+/// 0       kept   start    end  tail
+/// ```
+#[derive(Drop)]
+pub struct Gap<T, A: Allocator = Global> {
+    slots: Vec<Slot<T>, A>,
+    kept: usize,
+    start: usize,
+    end: usize,
+    tail: usize,
+
+    ghost has_runs: { specs.runs.HasRuns slots kept start end tail },
+}
+
+impl<T, A: Allocator> Model for Gap<T, A> {
+    ghost Value = { specs.runs.Runs T };
+    ghost Gap = { λ slots kept start end tail. specs.runs.runs slots kept start end tail };
+}
+
+// Some of these read a bound that they don't use, since a proof knows only of those that they fit in a `usize`.
+impl<T, A: Allocator> Gap<T, A> {
+    #[inline]
+    pub(super) fn new(elements: Vec<T, A>, start: usize, end: usize) -> Gap<T, A>
+        requires { start ≤ end × end ≤ length elements }
+        ensures { result ≡ specs.runs.cut elements start end }
+    {
+        Gap { slots: elements.into_slots(), kept: start, start, end, tail: end }
+    }
+
+    #[inline]
+    pub fn whole(elements: Vec<T, A>) -> Gap<T, A>
+        ensures { (result.front ≡ []) × (result.middle ≡ elements) × (result.tail ≡ []) }
+    {
+        Gap::tight(elements)
+    }
+
+    #[inline]
+    pub(super) fn tight(elements: Vec<T, A>) -> Gap<T, A>
+        ensures whole { (result.front ≡ []) × (result.middle ≡ elements) × (result.tail ≡ []) }
+        ensures room { result.room ≡ 0 }
+    {
+        let len = elements.len();
+        Gap::new(elements, 0, len)
+    }
+
+    /// Moves the runs together.
+    #[inline]
+    pub fn close(self) -> Vec<T, A>
+        ensures { result ≡ self.front ++ self.middle ++ self.tail }
+    {
+        let Gap { mut slots, kept, start, end, tail } = self;
+        let len = slots.len();
+        let kept = move_down(&mut slots, kept, start, end);
+        let kept = move_down(&mut slots, kept, tail, len);
+        first_values(slots, kept)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.middle }
+    {
+        self.end - self.start
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.middle) 0 }
+    {
+        self.start == self.end
+    }
+
+    #[inline]
+    pub(super) fn kept(&self) -> usize
+        ensures { result ≡ length self.now.front }
+    {
+        self.kept
+    }
+
+    #[inline]
+    pub(super) fn is_tight(&self) -> bool
+        ensures { result ≡ eqb self.now.room 0 }
+    {
+        self.kept == self.start
+    }
+
+    pub fn middle(&self) -> &[T]
+        ensures { result.now ≡ self.now.middle }
+    {
+        run(self.slots.deref(), self.start, self.end)
+    }
+
+    #[inline]
+    pub(super) fn first(&self) -> &T
+        requires { 0 < length self.now.middle }
+        ensures { self.now.middle ≡ result.now ∷ drop 1 self.now.middle }
+    {
+        self.slots[self.start].get()
+    }
+
+    #[inline]
+    pub(super) fn last_kept(&self) -> &T
+        requires { 0 < length self.now.front }
+        ensures { specs.slot.get_elem? self.now.front (length self.now.front - 1) ≡ Some result.now }
+    {
+        self.slots[self.kept - 1].get()
+    }
+
+    #[inline]
+    pub fn first_mut(&mut self) -> &mut T
+        requires { 0 < length self.old.middle }
+        ensures value { self.old.middle ≡ result.old ∷ drop 1 self.old.middle }
+        ensures writes_back { self.new.middle ≡ result.new ∷ drop 1 self.old.middle }
+        ensures keeps { (self.new.front ≡ self.old.front) × (self.new.tail ≡ self.old.tail) }
+        ensures room { self.new.room ≡ self.old.room }
+    {
+        self.slots[self.start].get_mut()
+    }
+
+    /// The first of the middle, and the last of the front.
+    #[inline]
+    pub(super) fn neighbors_mut(&mut self) -> (&mut T, &mut T)
+        requires { 0 < length self.old.front × 0 < length self.old.middle }
+        ensures { specs.runs.AreAsLong self.old self.new × (self.new.room ≡ self.old.room) }
+    {
+        let (before, after) = self.slots.deref_mut().split_at_mut(self.start);
+        (after[0].get_mut(), before[self.kept - 1].get_mut())
+    }
+
+    #[inline]
+    pub(super) fn take_first(&mut self) -> T
+        requires { 0 < length self.old.middle }
+        ensures takes { self.old.middle ≡ result ∷ self.new.middle }
+        ensures keeps { (self.new.front ≡ self.old.front) × (self.new.tail ≡ self.old.tail) × 0 < self.new.room }
+        ensures room { self.new.room ≡ self.old.room + 1 }
+    {
+        let (start, _end) = (self.start, self.end);
+        self.start = start + 1;
+        self.slots[start].take()
+    }
+
+    #[inline]
+    pub(super) fn take_last(&mut self) -> T
+        requires { 0 < length self.old.middle }
+        ensures takes { self.old.middle ≡ self.new.middle ++ [ result ] }
+        ensures keeps { (self.new.front ≡ self.old.front) × (self.new.tail ≡ self.old.tail) }
+    {
+        self.end -= 1;
+        self.slots[self.end].take()
+    }
+
+    #[inline]
+    pub fn drop_first(&mut self)
+    where
+        T: Drop,
+        requires { 0 < length self.old.middle }
+        ensures takes { self.new.middle ≡ drop 1 self.old.middle }
+        ensures keeps { (self.new.front ≡ self.old.front) × (self.new.tail ≡ self.old.tail) }
+        ensures room { 0 < self.new.room }
+    {
+        let (start, _end) = (self.start, self.end);
+        self.start = start + 1;
+        self.slots[start].clear();
+    }
+
+    #[inline]
+    pub(super) fn drop_middle(&mut self)
+    where
+        T: Drop,
+        ensures takes { self.new.middle ≡ [] }
+        ensures keeps { (self.new.front ≡ self.old.front) × (self.new.tail ≡ self.old.tail) }
+    {
+        drop_run(self.slots.deref_mut(), self.start, self.end);
+        self.start = self.tail;
+        self.end = self.tail;
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, value: T)
+        requires { 0 < self.old.room }
+        ensures pushes { self.new.front ≡ self.old.front ++ [ value ] }
+        ensures keeps { (self.new.middle ≡ self.old.middle) × (self.new.tail ≡ self.old.tail) }
+        ensures room { self.new.room + 1 ≡ self.old.room }
+    {
+        let (kept, _start) = (self.kept, self.start);
+        self.kept = kept + 1;
+        self.slots[kept].put(value);
+    }
+
+    /// The first of the middle becomes the last of the front.
+    #[inline]
+    pub fn keep_first(&mut self)
+        requires { 0 < length self.old.middle }
+        ensures pushes { self.new.front ≡ self.old.front ++ take 1 self.old.middle }
+        ensures takes { self.new.middle ≡ drop 1 self.old.middle }
+        ensures keeps { self.new.tail ≡ self.old.tail }
+    {
+        if self.kept != self.start { self.move_first() } else { self.pass_first() }
+    }
+
+    #[inline]
+    pub(super) fn move_first(&mut self)
+        requires { 0 < length self.old.middle }
+        ensures pushes { self.new.front ≡ self.old.front ++ take 1 self.old.middle }
+        ensures takes { self.new.middle ≡ drop 1 self.old.middle }
+        ensures keeps { (self.new.tail ≡ self.old.tail) × (self.new.room ≡ self.old.room) }
+    {
+        let value = self.take_first();
+        self.push(value);
+    }
+
+    /// Keeps the first of the middle where it is.
+    #[inline]
+    pub(super) fn pass_first(&mut self)
+        requires { 0 < length self.old.middle × (self.old.room ≡ 0) }
+        ensures pushes { self.new.front ≡ self.old.front ++ take 1 self.old.middle }
+        ensures takes { self.new.middle ≡ drop 1 self.old.middle }
+        ensures keeps { (self.new.tail ≡ self.old.tail) × (self.new.room ≡ 0) }
+    {
+        let (start, _end) = (self.start, self.end);
+        self.kept = start + 1;
+        self.start = start + 1;
+    }
+
+    /// Keeps or drops the first of the middle. A small one moves either way, so that plain data takes no branch.
+    #[inline]
+    pub(super) fn settle_first(&mut self, is_kept: bool)
+    where
+        T: Drop,
+        requires { 0 < length self.old.middle × 0 < self.old.room }
+        ensures pushes {
+            self.new.front ≡ cond is_kept (self.old.front ++ take 1 self.old.middle) self.old.front
+        }
+        ensures takes { self.new.middle ≡ drop 1 self.old.middle }
+        ensures keeps { (self.new.tail ≡ self.old.tail) × 0 < self.new.room }
+    {
+        if !is_kept && size_of::<T>() > SMALL {
+            return self.drop_first();
+        }
+        let (kept, start, _end) = (self.kept, self.start, self.end);
+        let slots = self.slots.deref_mut();
+        let value = slots[start].take();
+        slots[kept].put(value);
+        if is_kept { self.kept = kept + 1 } else { slots[kept].clear() }
+        self.start = start + 1;
+    }
+
+    /// Makes room after the front, by moving the tail up. Any of the middle that is left leaks.
+    pub(super) fn widen(&mut self, count: usize)
+        ensures keeps { (self.new.front ≡ self.old.front) × (self.new.middle ≡ []) × (self.new.tail ≡ self.old.tail) }
+        ensures room { count ≤ self.new.room }
+    {
+        let len = self.slots.len();
+        self.slots.add_slots(count);
+
+        let tail = self.slots.len() - (len - self.tail);
+        slot::move_within(self.slots.deref_mut(), self.tail, tail, len - self.tail);
+        self.start = tail;
+        self.end = tail;
+        self.tail = tail;
+    }
+}
+
+#[inline]
+pub(super) fn run<T>(slots: &[Slot<T>], start: usize, end: usize) -> &[T]
+    requires { specs.runs.IsRun slots.now start end }
+    ensures { result.now ≡ specs.runs.run slots.now start end }
+{
+    slot::values(slots.split_at(end).0.split_at(start).1)
+}
+
+#[inline]
+pub(super) fn drop_run<#[may_dangle] T: Drop>(slots: &mut [Slot<T>], mut start: usize, end: usize)
+    requires { specs.runs.IsRun slots.old start end }
+    ensures { specs.runs.KeepsAround slots.old slots.new start end }
+    ensures drops { specs.vec.All (specs.runs.run slots.old start end) T-Drop.dropped }
+    total_if { specs.vec.All (specs.runs.run slots.old start end) (T-Drop.drop-total_if this-call) }
+    panics_only_if {
+        specs.vec.Any (specs.runs.run slots.old start end) (λ value. T-Drop.drop-allows this-call value panic)
+    }
+    spec defaults {
+        record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+    }
+{
+    if !mem::needs_drop::<T>() {
+        return;
+    }
+    while start != end {
+        slots[start].clear();
+        start += 1;
+    }
+}
+
+#[inline]
+pub(super) fn first_values<T, A: Allocator>(mut slots: Vec<Slot<T>, A>, len: usize) -> Vec<T, A>
+    requires { specs.runs.IsRun slots 0 len }
+    ensures { result ≡ specs.runs.run slots 0 len }
+{
+    slots.set_slot_count(len);
+    slots.into_values()
+}
+
+/// Moves a run down to follow the first `kept` slots, and returns where it then ends.
+#[inline]
+fn move_down<T, A: Allocator>(slots: &mut Vec<Slot<T>, A>, kept: usize, start: usize, end: usize) -> usize
+    requires { specs.runs.IsRun slots.old 0 kept × kept ≤ start × specs.runs.IsRun slots.old start end }
+    ensures len { (result ≡ kept + (end - start)) × (length slots.new ≡ length slots.old) }
+    ensures joins {
+        specs.runs.run slots.new 0 result ≡ specs.runs.run slots.old 0 kept ++ specs.runs.run slots.old start end
+    }
+    ensures keeps { specs.runs.KeepsAround slots.old slots.new kept end }
+{
+    if start == end {
+        return kept;
+    }
+    if kept == start {
+        return end;
+    }
+    slot::move_within(slots.deref_mut(), start, kept, end - start);
+    kept + (end - start)
+}
+
+/// Nothing can see that the place is empty meanwhile, since a panic aborts.
+#[inline]
+pub(super) fn replace_with<T, F: FnOnce(T) -> T>(place: &mut T, work: F)
+    requires { F-FnOnce.pre work place.old }
+    ensures { F-FnOnce.post work place.old place.new }
+    total_if { F-FnOnce.call_once-total_if this-call work place.old }
+    panics_only_if { F-FnOnce.call_once-allows this-call work place.old panic }
+    spec defaults { record { ends = λ bounds. (bounds.0).0 _ _; panics = λ cause. inl (inl (_, (_, cause))) } }
+{
+    let place: *mut T = place;
+    let value = apply(work, unsafe { intrinsics::load(place) });
+    unsafe { intrinsics::store(place, value) };
+}
+
+/// This keeps the call of a closure out of the proof by hand.
+#[inline]
+fn apply<T, F: FnOnce(T) -> T>(work: F, value: T) -> T
+    requires { F-FnOnce.pre work value }
+    ensures { F-FnOnce.post work value result }
+    total_if { F-FnOnce.call_once-total_if this-call work value }
+    panics_only_if { F-FnOnce.call_once-allows this-call work value panic }
+{
+    work(value)
+}

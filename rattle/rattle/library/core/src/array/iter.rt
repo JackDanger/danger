@@ -1,0 +1,179 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Iterating over an array.
+
+use crate::iter::FusedIterator;
+use crate::marker::Model;
+use crate::mem;
+use crate::slice::{Iter, IterMut};
+use crate::slot::{self, Slot};
+
+impl<'a, T, const N: usize> IntoIterator for &'a [T; N] {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it.now };
+    ghost sized = { specs.remaining.as_shared };
+
+    fn into_iter(self) -> Iter<'a, T> {
+        let items: &'a [T] = self;
+        items.iter()
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a mut [T; N] {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+
+    ghost into_iter_gives = { specs.iter.LendsAll };
+
+    fn into_iter(self) -> IterMut<'a, T> {
+        let items: &'a mut [T] = self;
+        items.iter_mut()
+    }
+}
+
+impl<T, const N: usize> IntoIterator for [T; N] {
+    type Item = T;
+    type IntoIter = IntoIter<T, N>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it };
+    ghost sized = { specs.remaining.as_itself length };
+
+    #[inline]
+    fn into_iter(self) -> IntoIter<T, N> {
+        IntoIter { left: Window { start: 0, end: N, items: slot::from_array(self) } }
+    }
+}
+
+pub struct IntoIter<T, const N: usize> {
+    left: Window<T, N>,
+}
+
+/// The elements that are left.
+#[derive(Drop)]
+struct Window<T, const N: usize> {
+    start: usize,
+    end: usize,
+    items: [Slot<T>; N],
+
+    ghost inside: { start ≤ end × end ≤ N },
+    ghost full: { specs.slot.AreFullIn items start end },
+}
+
+impl<T: Clone, const N: usize> Clone for Window<T, N> {
+    fn clone(&self) -> Window<T, N> {
+        let mut items = slot::empty_array::<T, N>();
+        let mut index = self.start;
+        while index != self.end {
+            let item = T::clone(self.items[index].get());
+            items[index].put(item);
+            index += 1;
+        }
+        Window { start: self.start, end: self.end, items }
+    }
+}
+
+/// A contract sees the items that are left.
+impl<T, const N: usize> Model for IntoIter<T, N> {
+    ghost Value = { List T };
+    ghost IntoIter = { λ left. specs.slots.held left.items left.start (left.end - left.start) };
+}
+
+impl<T, const N: usize> IntoIter<T, N> {
+    pub fn as_slice(&self) -> &[T] {
+        let items: &[Slot<T>] = &self.left.items;
+        slot::values(items.split_at(self.left.end).0.split_at(self.left.start).1)
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        let items: &mut [Slot<T>] = &mut self.left.items;
+        slot::values_mut(items.split_at_mut(self.left.end).0.split_at_mut(self.left.start).1)
+    }
+}
+
+impl<T, const N: usize> Iterator for IntoIter<T, N> {
+    type Item = T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let index = self.left.start;
+
+        // The first test adds nothing, but its constant lets a short loop be unrolled.
+        if index >= N || index == self.left.end {
+            return None;
+        }
+        self.left.start = index + 1;
+        Some(self.left.items[index].take_whole())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.left.end - self.left.start;
+        (len, Some(len))
+    }
+
+    fn count(self) -> usize
+    where
+        Self: Drop,
+    {
+        self.len()
+    }
+}
+
+impl<T, const N: usize> FusedIterator for IntoIter<T, N> {}
+
+impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLast };
+    ghost remaining_back = { specs.remaining.from_last λ it. it };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        if self.left.start == self.left.end {
+            return None;
+        }
+        let index = self.left.end - 1;
+        self.left.end = index;
+        Some(self.left.items[index].take_whole())
+    }
+}
+
+impl<T, const N: usize> ExactSizeIterator for IntoIter<T, N> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.left.end - self.left.start
+    }
+}
+
+impl<T: Clone, const N: usize> Clone for IntoIter<T, N> {
+    fn clone(&self) -> IntoIter<T, N> {
+        IntoIter { left: self.left.clone() }
+    }
+}
+
+impl<T: Drop, const N: usize> Drop for IntoIter<T, N> {
+    #[inline]
+    fn drop(&mut self) {
+        let (start, end) = (self.left.start, self.left.end);
+        self.left.start = end;
+        clear(&mut self.left.items, start, end);
+    }
+}
+
+#[inline]
+fn clear<T: Drop>(slots: &mut [Slot<T>], mut index: usize, end: usize)
+    requires inside { index ≤ end × end ≤ length slots.old }
+    requires full { specs.slot.AreFullIn slots.old index end }
+{
+    if !mem::needs_drop::<T>() {
+        return;
+    }
+    while index != end {
+        slots[index].clear();
+        index += 1;
+    }
+}

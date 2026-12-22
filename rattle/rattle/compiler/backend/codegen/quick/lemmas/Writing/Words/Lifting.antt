@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shifts, counts, extensions, insertions and symbols, from numbers to words.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Calculated use Applies, Calculates, IsHeld, Turns, turn_of
+from Rattle.flat.specs.Internal.Writing.Effects use Computes, IsGiven, operand_for, word_at
+use Rattle.flat.specs.Internal.Writing.Forms
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsSize, bits_of, extension, instruction, rm_of, shift_by_of, size_of
+from Rattle.flat.specs.Internal.Writing.Moving use FetchesLow, Holds, Offers, holder, offered
+from Rattle.flat.specs.Lemmas.Folds.Numbers use
+    IsShift, down, more_bytes, signed_down, up, which_shift
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use
+    counts, shifts_by, swaps_bytes, takes_symbol
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    IsApart, gpr_kept, reaches_less, reaches_then, spares_less, spares_then, spent_is_scratch,
+    still_readable, word_kept, word_register
+from Rattle.flat.specs.Lemmas.Writing.Words.Bytes use Joins
+from Rattle.flat.specs.Lemmas.Writing.Words.Given use suited_fits
+from Rattle.flat.specs.Lemmas.Writing.Words.Inserting use extends, widened
+from Rattle.flat.specs.Lemmas.Writing.Words.Offered use
+    after_offer, by_size, held_is_apart, held_is_word, holder_is_word, is_moved
+from Rattle.flat.specs.Lemmas.Writing.Words.Parts use IsEnough
+from Rattle.flat.specs.Lemmas.Writing.Words.Results use
+    by_constant_shift, by_count, by_extension, by_insertion, by_rotation, by_shift, computes_by,
+    plain_result
+from Rattle.flat.specs.Lemmas.Writing.Words.Steps use size_fits
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Lemmas.Equations use symbol_result
+from Rattle.flat_ir.specs.Operators use count_of, shift_of, width_of
+from Rattle.flat_ir.specs.Program use Program, op_at, symbol_at
+from Rattle.flat_ir.types use Kind, Op as Flat-Op
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Lines use Line, address_of
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.types use BinOp, UnOp
+from Rattle.x64.specs.Bitwise use bits_val, three_val
+from Rattle.x64.specs.Places use put
+from Rattle.x64.specs.Values use swap_val
+from Rattle.x64.types use Op-Type as Op, Rm, UnaryOp
+from Rattle.x64_select_theory.specs.Lemmas.Rules.BitOps use ones_in_lem
+from Rattle.x64_theory.specs.Lemmas.Shifts use
+    bits_lzcnt, bits_popcnt, bits_tzcnt, three_sarx, three_shlx, three_shrx
+from Rattle.x64_theory.specs.Lemmas.Unary use swap32_is, swap64_is
+from RattleLemmas.Widths use Width, bits, w32, w64
+from RattleLemmas.Words use low_part
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, not
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+is_turn : {x : ℕ} {it : BinOp} → IsShift x it → turn_of x ≡ it
+is_turn up = refl
+is_turn down = refl
+is_turn signed_down = refl
+
+three_agrees : {x : ℕ} {it : BinOp}
+    → IsShift x it
+    → (w : Width) (a b c : ℕ) → (a < 2 ^ bits w) × (b < 2 ^ bits w)
+    → b % bits w ≡ c % bits w
+    → three_val (shift_by_of x) w a b ≡ bin it w a c
+unfolding bin
+three_agrees up w a b _ (one, other) same = three_shlx w a b one other ∙ rw same
+three_agrees down w a b _ (one, other) same = three_shrx w a b one other ∙ rw same
+three_agrees signed_down w a b _ (one, other) same = three_sarx w a b one other ∙ rw same
+
+bits_agree : (x : ℕ)
+    → IsIn x [ 0xB8, 0xBC, 0xBD ]
+    → (it : UnOp) → count_of x ≡ some it
+    → (w : Width) (a : ℕ) → a < 2 ^ bits w
+    → bits_val (bits_of x) w a ≡ un it w a
+unfolding un
+bits_agree _ (inl same) it found w a fits =
+    rw (← some-injective _ it (rw same at found), same)
+      (bits_popcnt w a fits ∙ ones_in_lem (bits w) a fits)
+bits_agree _ (inr (inl same)) it found w a fits =
+    rw (← some-injective _ it (rw same at found), same) (bits_tzcnt w a fits)
+bits_agree _ (inr (inr (inl same))) it found w a fits =
+    rw (← some-injective _ it (rw same at found), same) (bits_lzcnt w a fits)
+bits_agree _ (inr (inr (inr never))) _ _ _ _ _ = elim never [ ]
+
+swap_agrees : (a bytes : ℕ)
+    → IsSize bytes
+    → let w = width (Forms.width_of bytes) in
+      put w a (swap_val w a) ≡ un UnOp.SwapBytes (width_of bytes) (a % 256 ^ bytes)
+unfolding un
+swap_agrees a = by_size _ (swap32_is a) (swap64_is a)
+
+plus_is : (a b : ℕ) → bin BinOp.Add w64 (a % 256 ^ 8) (b % 256 ^ 8) ≡ (a + b) % 2 ^ 64
+unfolding bin
+plus_is _ _ = omega only
+
+offer_is_apart : (place : Place) → IsHeld place → IsApart [ 11 ] (offered place 0)
+offer_is_apart (Place.Register own) held =
+    held_is_apart (Place.Register own) 11 held (inr (inl refl))
+offer_is_apart (Place.Slot _) _ = λ is. omega only is
+offer_is_apart _ _ = (omega only, λ is. omega only is)
+
+mod _ (program : Program) (op : Flat-Op) (first second : Place) (to : ℕ) (is_word : to < 16) where
+  abbrev IsShifted : (x count n : ℕ) → Type 0
+  IsShifted x count n =
+      (it : BinOp)
+      → shift_of op.x ≡ some it
+      → n ≡ bin it (width_of op.width) (x % 256 ^ op.width) count
+
+  abbrev IsTurned : (code x y n : ℕ) → Type 0
+  IsTurned code x _ n = n ≡ bin (turn_of code) (width_of op.width) (x % 256 ^ op.width) op.d
+
+  turns_fetched : (code count : ℕ) (one other : List Line)
+      → (count % 64 ≡ op.d) × (0 < op.d)
+      → FetchesLow to first op.width one
+      → Turns code op.width to count other
+      → Calculates first second [ to ] to (λ _ _. Unit) (IsTurned code) (one ++ other)
+  turns_fetched _ _ _ _ (is_count, positive) fetches turns place core are_low fits may =
+      reaches_then (fetches place core are_low fits may.0) λ middle (spares, has).
+        reaches_less (turns place middle are_low spares.0.fits tt) λ _ (more, by).
+          (spares_then spares more λ _ is. is,
+            by (inl (omega only (is_count, positive)))
+              ∙ rw (is_count, has (is_moved to is_word first)))
+
+  pub computes_constant_shift : (count : ℕ) (one other : List Line)
+      → IsGiven program op first second × (op.kind ≡ Kind.Shift) × (op.b ≡ 0)
+      → (count % 64 ≡ op.d) × (0 < op.d)
+      → FetchesLow to first op.width one
+      → Turns op.x op.width to count other
+      → Computes program op first second to to (one ++ other)
+  computes_constant_shift count one other (given, kind, by_constant) counts fetches turns =
+      computes_by to to (λ _ _. Unit) (IsTurned op.x)
+        (turns_fetched op.x count one other counts fetches turns) (is_word, is_word)
+        (λ _ is. omega only is)
+        λ step. (tt,
+          λ n fits by.
+            by_constant_shift program op first second step kind by_constant given.has_true_class n
+              fits (suited_fits program op.a first step.core given.has_first step.fits,
+                λ it found. by ∙ rw (is_turn (which_shift op.x it found))))
+
+  pub computes_rotation : (count : ℕ) (one other : List Line)
+      → op.kind ≡ Kind.Rotate
+      → (count % 64 ≡ op.d) × (0 < op.d)
+      → FetchesLow to first op.width one
+      → Turns 0 op.width to count other
+      → Computes program op first second to to (one ++ other)
+  computes_rotation count one other kind counts fetches turns =
+      computes_by to to (λ _ _. Unit) (IsTurned 0)
+        (turns_fetched 0 count one other counts fetches turns) (is_word, is_word)
+        (λ _ is. omega only is) λ step. (tt, by_rotation program op first second step kind)
+
+  pub computes_shift : (one other : List Line)
+      → (op.kind ≡ Kind.Shift) × ¬ (op.b ≡ 0) × IsSize op.width
+      → IsHeld first × IsHeld second
+      → Offers first 0 one
+      → Holds second 11 other
+      → Computes program op first second to to (
+          one
+          ++ (other
+              ++ [ instruction (
+                    Op.Three
+                      (shift_by_of op.x)
+                      (size_of op.width)
+                      (register to)
+                      (rm_of (operand_for (offered first 0)))
+                      (register (holder second 11))) ]))
+  computes_shift _ _ (kind, by_value, is_size) (value, count) offers holding =
+      let own = holder second 11 in
+      let own_is_word = holder_is_word 11 (omega only) second (held_is_word second count) in
+      computes_by {changed = [ to, 0, 11 ]} to to (λ _ _. Unit) (λ x y. IsShifted x (y % 256))
+        (λ place core are_low fits may.
+          let x = word_at core first in
+          let y = word_at core second in
+          after_offer 0 (omega only) first offers (held_is_word first value) (are_low, fits, may.0)
+            λ middle got.
+              let still = still_readable got.spares.0 (λ is. omega only is) second may.1 in
+              reaches_then (holding place middle are_low got.spares.0.fits still)
+                λ later (spent, has).
+                  let spares = spares_less [ 11 ] spent (spent_is_scratch second 11) in
+                  let held : later.gpr own ≡ y =
+                    sym (word_register later own own_is_word)
+                    ∙ has (is_moved 11 (omega only) second)
+                    ∙ word_kept got.spares second (held_is_apart second 0 count (inl refl)) in
+                  let small : y < 2 ^ 64 = rw (← held) (spares.0.fits.0 own) in
+                  reaches_less
+                    (shifts_by place later spares.0.fits to is_word _ _ _ own (
+                      got.finds_later _ 11 later (size_fits _ is_size) spares
+                        (offer_is_apart first value, omega only)))
+                    λ _ sets.
+                      (spares_then
+                          (spares_then (spares_less [ to, 0, 11 ] got.spares λ _ is. omega only is)
+                            spares λ _ is. omega only is)
+                          sets.spares λ _ is. omega only is,
+                        λ it found.
+                          let which = which_shift op.x it found in
+                          sets.has
+                          ∙ rw held (
+                              by_size
+                                (λ bytes.
+                                  let w = size (size_of bytes) in
+                                  three_val (shift_by_of op.x) w (low_part w x) (low_part w y)
+                                  ≡ bin it (width_of bytes) (x % 256 ^ bytes) (y % 256))
+                                (three_agrees which w32 _ _ _ (omega only, omega only) (omega only))
+                                (three_agrees which w64 x y _ (got.fits, small) (omega only)
+                                  ∙ ap (λ a. bin it w64 a (y % 256)) (sym (mod-eq_of_lt got.fits)))
+                                op.width is_size)))
+        (is_word, is_word) (λ _ is. omega only is)
+        λ step. (tt, by_shift program op first second step kind by_value)
+
+  pub computes_extension : (is_signed : Bool) (one : List Line)
+      → IsGiven program op first second × (op.kind ≡ Kind.Extend) × IsHeld first
+      → is_signed ≡ not (eqb op.x 0)
+      → Offers first 0 one
+      → Computes program op first second to to
+          (one ++ [ instruction (extension to (operand_for (offered first 0)) op.width is_signed) ])
+  computes_extension is_signed _ (given, kind, held) sign offers =
+      let narrow : (op.width ≡ 1) ⊎ (op.width ≡ 2) ⊎ (op.width ≡ 4) =
+        grind_qf only (rw kind at given.is_valid) in
+      computes_by {changed = [ to, 0 ]} to to (λ _ _. Unit)
+        (λ x _ n. n ≡ widened x op.width is_signed)
+        (λ place core are_low fits may.
+          after_offer 0 (omega only) first offers (held_is_word first held) (are_low, fits, may.0)
+            λ middle got.
+              reaches_less
+                (extends first 0 to (omega only, is_word) place core middle op.width is_signed
+                  narrow got)
+                λ _ sets.
+                  (spares_then (spares_less [ to, 0 ] got.spares λ _ is. omega only is) sets.spares
+                      λ _ is. omega only is,
+                    sets.has))
+        (is_word, is_word) (λ _ is. omega only is)
+        λ step. (tt,
+          λ n fits same.
+            by_extension program op first second step kind given.has_true_class n fits
+              (grind_qf only (same, sign)))
+
+  pub computes_count : (one : List Line)
+      → (op.kind ≡ Kind.Count) × IsIn op.x [ 0xB8, 0xBC, 0xBD ] × IsSize op.width
+      → IsHeld first
+      → Offers first 0 one
+      → Computes program op first second to to (
+          one
+          ++ [ instruction (
+                Op.Bits
+                  (bits_of op.x)
+                  (size_of op.width)
+                  (register to)
+                  (rm_of (operand_for (offered first 0)))) ])
+  computes_count _ (kind, among, is_size) held offers =
+      computes_by {changed = [ to, 0 ]} to to (λ _ _. Unit)
+        (λ x _ n.
+          (it : UnOp)
+          → count_of op.x ≡ some it
+          → n ≡ un it (width_of op.width) (x % 256 ^ op.width))
+        (λ place core are_low fits may.
+          let x = word_at core first in
+          after_offer 0 (omega only) first offers (held_is_word first held) (are_low, fits, may.0)
+            λ middle got.
+              reaches_less
+                (counts place middle got.spares.0.fits to is_word _ _ _
+                  (got.finds _ (size_fits _ is_size)))
+                λ _ sets.
+                  (spares_then (spares_less [ to, 0 ] got.spares λ _ is. omega only is) sets.spares
+                      λ _ is. omega only is,
+                    λ it found.
+                      sets.has
+                      ∙ by_size
+                          (λ bytes.
+                            let w = size (size_of bytes) in
+                            bits_val (bits_of op.x) w (low_part w x)
+                            ≡ un it (width_of bytes) (x % 256 ^ bytes))
+                          (bits_agree op.x among it found w32 _ (omega only))
+                          (bits_agree op.x among it found w64 x got.fits
+                            ∙ ap (un it w64) (sym (mod-eq_of_lt got.fits)))
+                          op.width is_size))
+        (is_word, is_word) (λ _ is. omega only is)
+        λ step. (tt, by_count program op first second step kind)
+
+  pub computes_swap : (one : List Line)
+      → (op.kind ≡ Kind.Count) × (op.x ≡ 0xC8) × IsSize op.width
+      → FetchesLow to first op.width one
+      → Computes program op first second to to (
+          one
+          ++ [ instruction
+                (Op.Unary UnaryOp.Swap (Forms.width_of op.width) (Rm.Reg (register to))) ])
+  computes_swap _ (kind, which, is_size) fetches =
+      computes_by to to (λ _ _. Unit)
+        (λ x _ n. n ≡ un UnOp.SwapBytes (width_of op.width) (x % 256 ^ op.width))
+        (λ place core are_low fits may.
+          reaches_then (fetches place core are_low fits may.0) λ middle (spares, has).
+            reaches_less (swaps_bytes place middle spares.0.fits to is_word _) λ _ sets.
+              (spares_then spares sets.spares λ _ is. is,
+                sets.has
+                  ∙ swap_agrees (middle.gpr to) op.width is_size
+                  ∙ ap (un UnOp.SwapBytes (width_of op.width)) (
+                      ap (λ n. n % 256 ^ op.width) (sym (word_register middle to is_word))
+                      ∙ has (is_moved to is_word first))))
+        (is_word, is_word) (λ _ is. omega only is)
+        λ step. (tt,
+          λ n fits same.
+            by_count program op first second step kind n fits
+              λ it found. rw (← some-injective _ it (rw which at found)) same)
+
+  abbrev pub AreWithin : (x y : ℕ) → Type 0
+  AreWithin x y =
+      (x < 256 ^ (op_at program op.a).class)
+      × (y < 256 ^ (op_at program op.b).class)
+      × (op.width < 8)
+
+  pub is_enough : (taken : ℕ)
+      → (taken ≡ op.width)
+        ⊎ ((taken ≡ 8) × (¬ (op.d ≡ 0) ⊎ ((op_at program op.b).class ≤ op.width)))
+      → (x y : ℕ) → AreWithin x y
+      → IsEnough taken op.width (eqb op.d 0) y
+  is_enough _ (inl same) _ _ _ = inl same
+  is_enough _ (inr (all, inl drops)) _ _ _ = inr (all, inl (grind_qf only drops))
+  is_enough _ (inr (all, inr short)) _ y within = inr (all, inr (more_bytes y _ _ short within.1))
+
+  pub is_clean :
+      ((op_at program op.a).class ≤ op.x) × (op.x ≤ 8)
+      → (x y : ℕ) → AreWithin x y
+      → (x < 256 ^ op.x) × (x < 2 ^ 64)
+  is_clean (short, few) x _ within =
+      let small = more_bytes x _ _ short within.0 in (small, more_bytes x _ 8 few small)
+
+  pub computes_insertion : (own : ℕ) (lines : List Line)
+      → IsGiven program op first second × (op.kind ≡ Kind.Insert) × ((own ≡ to) ⊎ (own ≡ 0))
+      → Calculates first second
+          [ own, 11 ]
+          own AreWithin
+          (λ x y. Joins x op.x op.width y (eqb op.d 0))
+          lines
+      → Computes program op first second to own lines
+  computes_insertion own _ (given, kind, either) inserts =
+      computes_by to own AreWithin (λ x y. Joins x op.x op.width y (eqb op.d 0)) inserts
+        (omega only (either, is_word), is_word) (λ _ is. omega only (is, either))
+        λ step. by_insertion program op first second step kind given.has_true_class
+
+  pub computes_symbol :
+      (op.kind ≡ Kind.Symbol) × (op.x ≡ 0)
+      → Computes program op first second to to [ address_of to (symbol_at program op.c) ]
+  computes_symbol (kind, global) = (omega only is_word, refl,
+      λ symbol word placement now place core are_low fits (_, _, (named, _, found, has)).
+        let is_plain = sym (symbol_result program placement now symbol op kind) ∙ found in
+        reaches_less (takes_symbol place core fits to is_word _ (are_low _)) λ _ sets.
+          let (spells, small) =
+            plain_result program placement now op word _ _ (rw kind) has
+              (sym (some-injective _ _ is_plain))
+              (sets.has
+                ∙ rw (global, named op.c) (omega only (are_low (symbol_at program op.c)))) in
+          record {
+            spares = spares_less _ sets.spares λ _ is. omega only is;
+            spells = spells;
+            fits = small;
+          })
+
+  pub computes_local : (other : List Line)
+      → (op.kind ≡ Kind.Symbol) × ¬ (op.x ≡ 0) × ¬ (to ≡ 14)
+      → Applies 0 8 to (Place.Register 14) other
+      → Computes program op first second to to ([ address_of to (symbol_at program op.c) ] ++ other)
+  computes_local _ (kind, local, elsewhere) applies = (omega only is_word, refl,
+      λ symbol word placement now place core are_low fits (_, _, (named, pointer, found, has)).
+        let is_plain = sym (symbol_result program placement now symbol op kind) ∙ found in
+        let adds : eqb op.x 0 ≡ false = grind_qf only local in
+        reaches_then (takes_symbol place core fits to is_word _ (are_low _)) λ middle sets.
+          let kept = gpr_kept sets.spares.0 14 (omega only) λ is. omega only (is, elsewhere) in
+          reaches_less (applies place middle are_low sets.spares.0.fits (tt, tt, tt))
+            λ _ (more, by).
+              let (spells, small) =
+                plain_result program placement now op word _ _ (rw kind) has
+                  (sym (some-injective _ _ is_plain))
+                  (by BinOp.Add refl
+                    ∙ plus_is _ _
+                    ∙ rw (sets.has, kept, pointer, adds, named op.c)) in
+              record {
+                spares =
+                    spares_then (spares_less _ sets.spares λ _ is. omega only is) more
+                      λ _ is. omega only is;
+                spells = spells;
+                fits = small;
+              })

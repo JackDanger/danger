@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a proof may assume of where blocks go.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Operations use plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, end_of, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use Target, address_space, x86_64
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Pointer, byte, no_provenance, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use
+    Block, Memory, allocate, holds_static, is_clear_of, new_block, pages, pointer_into, static
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattlePruning.Pruned use context_in, static_terms
+from RattlePruningTests.Exploring use AfterRequest, Then
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+pub then_bind : {A B : Type 0} (first : Result A) (next : A → Result B) (P : B → Type 0)
+    → Then first (λ a. Then (next a) P)
+    → Then (first >>= next) P
+then_bind (done _) _ _ it = it
+then_bind undefined _ _ never = never
+then_bind impossible _ _ _ = tt
+
+then_require : {B : Type 0} (test : Bool) (next : Unit {0} → Result B) (P : B → Type 0)
+    → test ≡ true
+    → Then (next tt) P
+    → Then (require test >>= next) P
+then_require _ next P holds it = subst⁻¹ (λ test. Then (require test >>= next) P) holds it
+
+then_required : {A B : Type 0} (found : Option A) (a : A) (next : A → Result B) (P : B → Type 0)
+    → found ≡ some a
+    → Then (next a) P
+    → Then (required found >>= next) P
+then_required _ _ next P is it = subst⁻¹ (λ found. Then (required found >>= next) P) is it
+
+assuming : {A : Type 0} (a b c : Bool) (result : A) (P : A → Type 0)
+    → (a ≡ true → b ≡ true → c ≡ true → P result)
+    → Then (assume a >> (assume b >> (assume c >> done result))) P
+assuming true true true _ _ it = it refl refl refl
+assuming true true false _ _ _ = tt
+assuming true false _ _ _ _ = tt
+assuming false _ _ _ _ _ = tt
+
+pub record Fits (target : Target) (new : Block) (align : ℕ) (memory : Memory) : Type 0 where
+  pub not_null : 0 < new.addresses.start
+  pub aligned : new.addresses.start % align ≡ 0
+  pub inside : end_of new.addresses < address_space target
+  pub clear : all (is_clear_of new.addresses) memory ≡ true
+
+pub then_allocate :
+    (target : Target) (new : Block) (align : ℕ) (memory : Memory) (P : Pointer × Memory → Type 0)
+    → (Fits target new align memory
+        → P (pointer_into (length memory) new.addresses.start, memory ++ [ new ]))
+    → Then (allocate target new align memory) P
+then_allocate target new align memory P it =
+    assuming (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+      (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory) _
+      P
+      λ a b c. it (record {
+        not_null = grind_qf only a;
+        aligned = grind_qf only a;
+        inside = grind_qf only b;
+        clear = c;
+      })
+
+is_impossible : {A : Type 0} (result : Result A) → Then result (λ _. ⊥) → result ≡ impossible
+is_impossible (done _) never = absurd never
+is_impossible undefined never = absurd never
+is_impossible impossible _ = refl
+
+if_impossible :
+    {A : Type 0} (P : A → Type 0) (result : Result A) → result ≡ impossible → Then result P
+if_impossible P _ is = subst⁻¹ (λ result. Then result P) is tt
+
+cannot_map : (target : Target) (size address : ℕ) (world : World)
+    → ¬ (
+        Fits target
+          (new_block pages (range address size) λ _. byte 0 no_provenance)
+          target.page_size world.memory)
+    → perform target 0 (plain (map_pages size)) (some address) world ≡ impossible
+cannot_map target size address world never =
+    let none_fits = is_impossible _ (
+      then_allocate target (new_block pages (range address size) λ _. byte 0 no_provenance)
+        target.page_size world.memory (λ _. ⊥) never) in
+    rw none_fits
+
+pub has_no_place : (size address : ℕ) (world : World) (P : Option Pointer × World → Type 0)
+    → ¬ (
+        Fits x86_64
+          (new_block pages (range address size) λ _. byte 0 no_provenance)
+          4096 world.memory)
+    → AfterRequest (plain (map_pages size)) (some address) world P
+has_no_place size address world P never = record {
+  holds = if_impossible P _ (cannot_map x86_64 size address world never);
+}
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev pub block_for : Static → (size : ℕ) → Bytes → Block
+  block_for item size bytes =
+      let addresses = range (placement.of_static item.id) size in
+      record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+        writable = item.writable;
+      }
+
+  abbrev terms_of : Static → Option Environment
+  terms_of = static_terms program
+
+  abbrev pub Contents : Type 0
+  Contents = Static → Context → Layout → Option Bytes
+
+  abbrev pub no_contents : Contents
+  no_contents _ _ _ = some λ _. uninit
+
+  abbrev pub first_contents : Contents
+  first_contents item context layout =
+      bind (value_of_constant program placement item.id context item.initial)
+        (layout.encode (placement.of_nans item.id))
+
+  mod _ (contents : Contents) (item : Static) (memory : Memory) where
+    abbrev placed : Layout → Bytes → Result Memory
+    placed own found =
+        allocate program.declarations.target (block_for item own.size found) own.align memory
+        >>= λ allocated. done allocated.1
+
+    abbrev filled : Environment → Layout → Result Memory
+    filled own found = required (contents item (context_in program own) found) >>= placed found
+
+    abbrev laid_out : Environment → Result Memory
+    laid_out own = required (type_layout (context_in program own) item.type) >>= filled own
+
+  pub then_static :
+      (contents : Contents) (item : Static) (memory : Memory) (terms : Environment)
+      (layout : Layout) (bytes : Bytes) (P : Memory → Type 0)
+      → let context : Context = record {
+        declarations = program.declarations;
+        environment = terms;
+      } in
+        all (λ old. not (holds_static item.id old)) memory ≡ true
+        → instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+          ≡ some terms
+        → type_layout context item.type ≡ some layout
+        → contents item context layout ≡ some bytes
+        → (Fits program.declarations.target (block_for item layout.size bytes) layout.align memory
+            → P (memory ++ [ block_for item layout.size bytes ]))
+        → Then (add_static program placement contents item memory) P
+  then_static contents item memory terms layout bytes P fresh has_terms has_layout has_bytes it =
+      then_require _ (λ _. required (terms_of item) >>= laid_out contents item memory) P fresh
+        (then_required _ terms (laid_out contents item memory) P has_terms (
+          then_required _ layout (filled contents item memory terms) P has_layout (
+            then_required _ bytes (placed contents item memory layout) P has_bytes (
+              then_bind
+                (allocate program.declarations.target (block_for item layout.size bytes)
+                  layout.align memory)
+                (λ allocated. done allocated.1) P
+                (then_allocate program.declarations.target (block_for item layout.size bytes)
+                  layout.align memory (λ allocated. P allocated.1) it)))))
+
+  pub then_initial : (P : Memory → Type 0)
+      → Then (add_statics program placement no_contents program.statics []) (λ _. Unit)
+      → Then (add_statics program placement first_contents program.statics []) P
+      → Then (initial_memory program placement) P
+  then_initial P first second =
+      then_bind (add_statics program placement no_contents program.statics [])
+        (λ _. add_statics program placement first_contents program.statics []) P
+        (by_first (add_statics program placement no_contents program.statics []) first)
+    where
+      by_first : (result : Result Memory)
+          → Then result (λ _. Unit)
+          → Then result
+              λ _. Then (add_statics program placement first_contents program.statics []) P
+      by_first (done _) _ = second
+      by_first undefined never = never
+      by_first impossible _ = tt
+
+  pub then_next :
+      (contents : Contents) (item : Static) (rest : std.List.List Static) (memory : Memory)
+      (P : Memory → Type 0)
+      → Then
+          (add_static program placement contents item memory)
+          (λ larger. Then (add_statics program placement contents rest larger) P)
+      → Then (add_statics program placement contents (item ∷ rest) memory) P
+  then_next contents item rest memory P =
+      then_bind (add_static program placement contents item memory)
+        (λ larger. add_statics program placement contents rest larger) P

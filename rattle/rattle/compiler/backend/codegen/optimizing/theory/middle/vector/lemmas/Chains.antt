@@ -1,0 +1,322 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A way round a loop, run many turns at a time: the target's block holds the lines of a whole turn
+-- and the count, and the source walks the way, test by test.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Expanded use Agree, Ahead, halts, runs
+from Rattle.expand_theory.specs.Lemmas.Effects use write_bytes
+from Rattle.expand_theory.specs.Lemmas.Rules use same_inputs
+from Rattle.lower_theory.specs.Rules use straight
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, apply, effect, finish, goto, havoc, nothing, set, state, step, test, write
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Blocks use next
+from Rattle.simplify_theory.specs.Lemmas.Uses use Same, same_next
+from Rattle.simplify_theory.specs.Uses use All, end_inputs
+from Rattle.vector_theory.specs.Chains use Counted, Way, fast_code, less, more, rows_to, value_of
+from Rattle.vector_theory.specs.Exposed use calm, exposed
+from Rattle.vector_theory.specs.Lemmas.Across use straight-append
+from Rattle.vector_theory.specs.Lemmas.Ahead use Ahead-after, Ahead-branch
+from Rattle.vector_theory.specs.Lemmas.Exposed use
+    Certain, and_parts, certain, end_Needed, exposed_at, first_exposes, straight-Alike
+from Rattle.vector_theory.specs.Lemmas.Places.Counters use equal_or-not
+from Rattle.wide_run.specs.Run use AreBytes, Mem, go, stuck as halt
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use truncate, wrapping_add
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true
+from std.List use List, [], append-nil, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+not-zero : (a : ℕ) → a ≢ 0 → not (eqb a 0) ≡ true
+not-zero a ne = by (eqb a 0) refl
+  where
+    by : (o : Bool) → eqb a 0 ≡ o → not o ≡ true
+    by true e = absurd (ne (eq_of_eqb _ _ e))
+    by false e = refl
+
+-- the source's end goes to the block that next names
+pub End-step : (G : Graph) (e : End) (ρ : Regs) (area : ℕ) (m : Mem) (l : ℕ) (b : Code)
+    → next e ρ ≡ some l
+    → get_elem? G.blocks l ≡ some b
+    → step G [] e ρ area m ≡ go (λ z. state b ρ area) m
+unfolding step finish
+End-step G e ρ area m l b p found =
+    on e p
+    ∙ ap (λ (o : Option Code). elim o [ none ↦ halt | some y ↦ go (λ z. state y ρ area) m ]) found
+  where
+    on : (x : End) → next x ρ ≡ some l → step G [] x ρ area m ≡ goto G ρ area m (some l)
+    on (jump y) q = ap (goto G ρ area m) q
+    on (branch t a b) q = ap (goto G ρ area m) q
+    on (switch r cases o) q = ap (goto G ρ area m) q
+    on (return vs) q = absurd (none-ne-some l q)
+    on stuck q = absurd (none-ne-some l q)
+
+mod _ (old : ℕ → Bool) (G G' : Graph) (t : State) (n : Mem) (area : ℕ) where
+  -- what the source does at one line
+  on_effect : (i : Inst) (ls : List Line) (e : End) (ρ : Regs) (m : Mem)
+      → AreBytes m.at
+      → ((ρ₁ : Regs) (m₁ : Mem)
+          → straight area (plain i ∷ ls) ρ m ≡ some (ρ₁, m₁)
+          → AreBytes m₁.at
+          → Ahead old G G' t n (state ([], e) ρ₁ area) m₁)
+      → (o : Option Effect) → effect area ρ m i ≡ o
+      → Certain o
+      → ((ρ₀ : Regs) (m₀ : Mem)
+          → AreBytes m₀.at
+          → ((ρ₁ : Regs) (m₁ : Mem)
+              → straight area ls ρ₀ m₀ ≡ some (ρ₁, m₁)
+              → AreBytes m₁.at
+              → Ahead old G G' t n (state ([], e) ρ₁ area) m₁)
+          → Ahead old G G' t n (state (ls, e) ρ₀ area) m₀)
+      → Ahead old G G' t n (state (plain i ∷ ls, e) ρ area) m
+  unfolding straight step
+  on_effect i ls e ρ m small k none q c rest = halts (ap (apply (ls, e) ρ area m) q)
+  on_effect i ls e ρ m small k (some nothing) q c rest =
+      runs (state (ls, e) ρ area) m (ap (apply (ls, e) ρ area m) q)
+        (rest ρ m small λ ρ₁ m₁ s b. k ρ₁ m₁ (rw q s) b)
+  on_effect i ls e ρ m small k (some (set d v)) q c rest =
+      runs (state (ls, e) (update ρ d v) area) m (ap (apply (ls, e) ρ area m) q)
+        (rest (update ρ d v) m small λ ρ₁ m₁ s b. k ρ₁ m₁ (rw q s) b)
+  on_effect i ls e ρ m small k (some (havoc d)) q c rest = absurd c
+  on_effect i ls e ρ m small k (some (write w)) q c rest =
+      runs (state (ls, e) ρ area) w (ap (apply (ls, e) ρ area m) q)
+        (rest ρ w (write_bytes area ρ m w i small q) λ ρ₁ m₁ s b. k ρ₁ m₁ (rw q s) b)
+
+  -- the source runs calm lines alone, and halts or reaches their end
+  pub source_lines : (ls : List Line) (e : End) (ρ : Regs) (m : Mem)
+      → Passes (calm ls)
+      → AreBytes m.at
+      → ((ρ₁ : Regs) (m₁ : Mem)
+          → straight area ls ρ m ≡ some (ρ₁, m₁)
+          → AreBytes m₁.at
+          → Ahead old G G' t n (state ([], e) ρ₁ area) m₁)
+      → Ahead old G G' t n (state (ls, e) ρ area) m
+  unfolding straight step
+  source_lines [] e ρ m quiet small k = k ρ m refl small
+  source_lines (plain i ∷ ls) e ρ m quiet small k =
+      let (first, rest) = and_parts _ _ quiet in
+      on_effect i ls e ρ m small k (effect area ρ m i) refl (certain area ρ m i first)
+        λ ρ₁ m₁ small₁ k₁. source_lines ls e ρ₁ m₁ rest small₁ k₁
+  source_lines (call g args results ∷ ls) e ρ m quiet small k = absurd quiet
+
+mod _ (G G' : Graph) (O : Regs → ℕ → Type 0) (n last : ℕ) (at : ℕ → ℕ) (code : ℕ → Code)
+    (way : Way G O n last at code) (first : Code)
+    (at_first : get_elem? G.blocks (at 0) ≡ some first) where
+  abbrev pub old : ℕ → Bool
+  old = exposed G
+
+  code_at : (j : ℕ) → j ≤ n → (b : Code) × (get_elem? G.blocks (at j) ≡ some b)
+  code_at j le = elim (dec_lt j n) [
+    | yes less ↦ (code j, way.found j less)
+    | no same ↦ let is : j ≡ n = omega in (first, rw (is, way.back) at_first)
+  ]
+
+  -- the lines after link last add nothing
+  rows_end : (k : ℕ) → last < k → k ≤ n → rows_to code k ≡ rows_to code (suc last)
+  rows_end zero low high = absurd omega
+  rows_end (suc k) low high = elim (dec_lt last k) [
+    | yes more ↦ rw (way.bare k more omega) (append-nil (rows_to code k) ∙ rows_end k more omega)
+    | no same ↦ let is : k ≡ last = omega in rw is refl
+  ]
+
+  mod _ (t : State) (n₀ : Mem) (area : ℕ) (σ₀ : Regs) where
+    -- the source runs the lines of link j, and the target's side keeps count of them
+    one_link : (j : ℕ)
+        → j < n
+        → (ρ σ : Regs) (m : Mem) → Agree old ρ σ
+        → AreBytes m.at
+        → straight area (rows_to code j) σ₀ n₀ ≡ some (σ, m)
+        → ((ρ₁ σ₁ : Regs) (m₁ : Mem)
+            → Agree old ρ₁ σ₁
+            → AreBytes m₁.at
+            → straight area (rows_to code (suc j)) σ₀ n₀ ≡ some (σ₁, m₁)
+            → Ahead old G G' t n₀ (state ([], (code j).1) ρ₁ area) m₁)
+        → Ahead old G G' t n₀ (state (code j) ρ area) m
+    one_link j below ρ σ m agree small ran k =
+        let c = code j in
+        source_lines old G G' t n₀ area c.0 c.1 ρ m (way.quiet j below) small λ ρ₁ m₁ went small₁.
+          let (σ₁, ran₁, agree₁) =
+            straight-Alike old area c.0 ρ σ ρ₁ m m₁
+              (λ r how. elim how [
+                | inl o ↦ agree r o
+                | inr read ↦
+                    agree r (exposed_at G r (at j) c (way.found j below) (first_exposes r c read))
+              ])
+              went in
+          k ρ₁ σ₁ m₁ agree₁ small₁ (straight-append area (rows_to code j) c.0 σ₀ σ n₀ m ran ∙ ran₁)
+
+    mod _ (stop : ℕ) (near : stop ≤ n) (end : Code)
+        (at_end : get_elem? G.blocks (at stop) ≡ some end)
+        (pass : (j : ℕ)
+          → j < stop
+          → (σ₁ : Regs) (m₁ : Mem) → straight area (rows_to code (suc j)) σ₀ n₀ ≡ some (σ₁, m₁)
+          → next (code j).1 σ₁ ≡ some (at (suc j))) where
+      abbrev Rest : Type 0
+      Rest =
+          (ρ₁ σ₁ : Regs) (m₁ : Mem)
+          → Agree old ρ₁ σ₁
+          → AreBytes m₁.at
+          → straight area (rows_to code stop) σ₀ n₀ ≡ some (σ₁, m₁)
+          → Ahead old G G' t n₀ (state end ρ₁ area) m₁
+
+      -- the source walks the links from j up to stop
+      links : (d j : ℕ)
+          → j + d ≡ stop
+          → (b : Code) → get_elem? G.blocks (at j) ≡ some b
+          → (ρ σ : Regs) (m : Mem) → Agree old ρ σ
+          → AreBytes m.at
+          → straight area (rows_to code j) σ₀ n₀ ≡ some (σ, m)
+          → Rest
+          → Ahead old G G' t n₀ (state b ρ area) m
+      links zero j all b found ρ σ m agree small ran rest =
+          let is : j ≡ stop = omega in
+          let same : end ≡ b =
+            some-injective _ _
+              (sym at_end ∙ ap (λ (x : ℕ). get_elem? G.blocks (at x)) (sym is) ∙ found) in
+          rw (← same) (rest ρ σ m agree small (rw (← is) ran))
+      links (suc d) j all b found ρ σ m agree small ran rest =
+          let below : j < n = omega in
+          let c = code j in
+          let is : b ≡ c = some-injective _ _ (sym found ∙ way.found j below) in
+          rw is (
+            one_link j below ρ σ m agree small ran λ ρ₁ σ₁ m₁ agree₁ small₁ whole.
+              let target = pass j omega σ₁ m₁ whole in
+              let read = end_Needed old c λ r u. exposed_at G r (at j) c (way.found j below) u in
+              let source : next c.1 ρ₁ ≡ some (at (suc j)) =
+                same_next area ρ₁ σ₁ c.1 (same_inputs old area ρ₁ σ₁ _ agree₁ read) ∙ target in
+              let (b₂, found₂) = code_at (suc j) omega in
+              runs (state b₂ ρ₁ area) m₁ (End-step G c.1 ρ₁ area m₁ _ b₂ source found₂)
+                (links d (suc j) omega b₂ found₂ ρ₁ σ₁ m₁ agree₁ small₁ whole rest))
+
+  mod _ (left : Reg) (fast after : ℕ) (counted : Counted O (rows_to code n) left)
+      (new : Passes (old left.id) → ⊥)
+      (at_fast : get_elem? G'.blocks fast ≡ some (fast_code (rows_to code n) left fast after))
+      (e : End) (ends : (code last).1 ≡ e) (at_after : get_elem? G'.blocks after ≡ some ([], e))
+      (area : ℕ)
+      (both : (m : Mem) (ρ σ : Regs)
+        → AreBytes m.at
+        → Agree old ρ σ
+        → All (Same area ρ σ) (end_inputs e)
+        → Ahead old G G' (state ([], e) σ area) m (state ([], e) ρ area) m) where
+    abbrev pub F : Code
+    F = fast_code (rows_to code n) left fast after
+
+    one_less : (σ : Regs) (m : Mem) (k : ℕ)
+        → suc k < 2 ^ 64
+        → value_of σ (Operand.Reg left) 0 ≡ suc k
+        → straight area [ less left ] σ m ≡ some (update σ left.id k, m)
+    unfolding straight effect bin
+    one_less σ m k short count =
+        let v : wrapping_add w64 (truncate w64 (σ left.id)) 18446744073709551615 ≡ k = omega in
+        rw v refl
+
+    no_more : (σ : Regs) → test (update σ left.id 0) (more left) ≡ false
+    unfolding compare
+    no_more σ = rw (update_same σ left.id 0) refl
+
+    some_more :
+        (σ : Regs) (k : ℕ) → suc k < 2 ^ 64 → test (update σ left.id (suc k)) (more left) ≡ true
+    unfolding compare
+    some_more σ k short = rw (update_same σ left.id (suc k)) (not-zero (truncate w64 (suc k)) omega)
+
+    kept_new : (ρ σ : Regs) (k : ℕ) → Agree old ρ σ → Agree old ρ (update σ left.id k)
+    kept_new ρ σ k agree = λ r o. agree r o ∙ sym (update_other σ left.id k r λ e. new (rw (← e) o))
+
+    -- the last turn: the source stops at the end of link last, the target runs the same lines and
+    -- goes there
+    last_turn : (ρ σ : Regs) (m : Mem)
+        → value_of σ (Operand.Reg left) 0 ≡ 1
+        → O σ 1
+        → Agree old ρ σ
+        → AreBytes m.at
+        → Ahead old G G' (state F σ area) m (state first ρ area) m
+    unfolding straight
+    last_turn ρ σ m count room agree small =
+        let c = code last in
+        let inside = way.tested in
+        links (state F σ area) m area σ last omega c (way.found last inside)
+          (λ j l σ₁ m₁ ran. way.decides j omega (λ e. omega) area σ σ₁ m m₁ ran room) last 0 omega
+          first at_first ρ σ m agree small refl
+          λ ρ₁ σ₁ m₁ agree₁ small₁ ran₁.
+            one_link (state F σ area) m area σ last inside ρ₁ σ₁ m₁ agree₁ small₁ ran₁
+              λ ρ₂ σ₂ m₂ agree₂ small₂ ran₂.
+                let ran₃ : straight area (rows_to code n) σ m ≡ some (σ₂, m₂) =
+                  rw (rows_end n omega omega) ran₂ in
+                let held : value_of σ₂ (Operand.Reg left) 0 ≡ 1 =
+                  counted.kept area σ σ₂ m m₂ ran₃ ∙ count in
+                let σ₃ = update σ₂ left.id 0 in
+                let agree₃ = kept_new ρ₂ σ₂ 0 agree₂ in
+                let read =
+                  end_Needed old c λ r u. exposed_at G r (at last) c (way.found last inside) u in
+                let inputs = rw ends at (same_inputs old area ρ₂ σ₃ _ agree₃ read) in
+                Ahead-after old G G' ([ less left ], branch (more left) fast after) (rows_to code n)
+                  area σ σ₂ m m₂ _ m₂ ran₃
+                  (Ahead-after old G G' ([], branch (more left) fast after) [ less left ] area σ₂ σ₃
+                    m₂ m₂ _ m₂ (one_less σ₂ m₂ 0 omega held)
+                    (Ahead-branch old G G' (more left) fast after after ([], e) area σ₃ m₂ _ m₂
+                      (rw (no_more σ₂) refl) at_after
+                      (rw ends (both m₂ ρ₂ σ₃ small₂ agree₃ inputs))))
+
+    -- a turn with more to come: the source goes round, and the target's test sends it round too
+    more_turn : (k : ℕ) (ρ σ : Regs) (m : Mem)
+        → suc (suc k) < 2 ^ 64
+        → value_of σ (Operand.Reg left) 0 ≡ suc (suc k)
+        → O σ (suc (suc k))
+        → Agree old ρ σ
+        → AreBytes m.at
+        → ((ρ₁ σ₁ : Regs) (m₁ : Mem)
+            → Agree old ρ₁ σ₁
+            → AreBytes m₁.at
+            → O σ₁ (suc k)
+            → σ₁ left.id ≡ suc k
+            → Ahead old G G' (state F σ₁ area) m₁ (state first ρ₁ area) m₁)
+        → Ahead old G G' (state F σ area) m (state first ρ area) m
+    unfolding straight
+    more_turn k ρ σ m short count room agree small again =
+        let two = counted.two k σ room in
+        links (state F σ area) m area σ n omega first (rw way.back at_first)
+          (λ j l σ₁ m₁ ran. elim (equal_or-not j last) [
+            | inl is ↦ rw is (way.passes area σ σ₁ m m₁ (rw (← is) ran) two)
+            | inr ne ↦ way.decides j l ne area σ σ₁ m m₁ ran (counted.one σ two)
+          ])
+          n 0 omega first at_first ρ σ m agree small refl
+          λ ρ₁ σ₁ m₁ agree₁ small₁ ran.
+            let held : value_of σ₁ (Operand.Reg left) 0 ≡ suc (suc k) =
+              counted.kept area σ σ₁ m m₁ ran ∙ count in
+            let σ₂ = update σ₁ left.id (suc k) in
+            Ahead-after old G G' ([ less left ], branch (more left) fast after) (rows_to code n)
+              area σ σ₁ m m₁ _ m₁ ran
+              (Ahead-after old G G' ([], branch (more left) fast after) [ less left ] area σ₁ σ₂ m₁
+                m₁ _ m₁ (one_less σ₁ m₁ (suc k) short held)
+                (Ahead-branch old G G' (more left) fast after fast F area σ₂ m₁ _ m₁
+                  (rw (some_more σ₁ k omega) refl) at_fast
+                  (again ρ₁ σ₂ m₁ (kept_new ρ₁ σ₁ (suc k) agree₁) small₁
+                    (counted.off (suc k) (suc k) σ₁ (counted.turn k area σ σ₁ m m₁ ran room))
+                    (update_same σ₁ left.id (suc k)))))
+
+    -- each turn of the target's block is a way round in the source, and the last stops at the end
+    -- of link last
+    pub round : (k : ℕ) (ρ σ : Regs) (m : Mem)
+        → suc k < 2 ^ 64
+        → value_of σ (Operand.Reg left) 0 ≡ suc k
+        → O σ (suc k)
+        → Agree old ρ σ
+        → AreBytes m.at
+        → Ahead old G G' (state F σ area) m (state first ρ area) m
+    round zero ρ σ m short count room agree small = last_turn ρ σ m count room agree small
+    round (suc k) ρ σ m short count room agree small =
+        more_turn k ρ σ m short count room agree small
+          λ ρ₁ σ₁ m₁ a b o is. round k ρ₁ σ₁ m₁ omega omega o a b

@@ -1,0 +1,988 @@
+//! A single interpretation of checker output for humans and JSON consumers.
+use super::quoted;
+use crate::backend::ExploreOutput;
+use crate::{verdict_of, Invocation, Verdict};
+use std::io::IsTerminal;
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// Even syntax and setup errors must be readable by clients that requested
+/// JSON. Arguments after -- belong to the program, test runner or checker.
+pub(crate) fn error(message: &str) {
+    let mut args = std::env::args_os().skip(1);
+    let command = args
+        .find(|a| !a.as_encoded_bytes().starts_with(b"+"))
+        .unwrap_or_default();
+    let name = super::projects::alias(command.to_str().unwrap_or(""));
+    if matches!(name, "check" | "test" | "doctor")
+        && args.take_while(|v| v != "--").any(|v| v == "--json")
+    {
+        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":2,\"error\":{}}}", quoted(name), quoted(message));
+    }
+    eprintln!("error: {message}");
+}
+
+fn command_text(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_./:+-=".contains(c))
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn proof_args(args: &mut Vec<String>, inv: &Invocation) {
+    if inv.prove {
+        args.push("--prove".into());
+        if let Some(arch) = inv.arch {
+            args.extend(["--arch".into(), arch.slug().into()]);
+        }
+        if inv.strict {
+            args.push("--strict".into());
+        }
+    }
+}
+
+pub(crate) fn unwind_notice(inv: &Invocation) -> String {
+    let mut args = vec![
+        "danger".into(),
+        inv.command.clone(),
+        inv.file.to_string_lossy().into_owned(),
+        "--explorer".into(),
+        "mir".into(),
+    ];
+    proof_args(&mut args, inv);
+    for variant in &inv.variants {
+        args.extend(["--variant".into(), variant.clone()]);
+    }
+    for (flag, value) in [
+        ("--model", &inv.model),
+        ("--spec", &inv.spec),
+        ("--module", &inv.module),
+    ] {
+        if let Some(value) = value {
+            args.extend([flag.into(), value.clone()]);
+        }
+    }
+    if inv.fine {
+        args.push("--fine".into());
+    }
+    format!(
+        "The local checker cannot follow caught panics. No verdict was produced.\n  Run `{}` with the experimental MIR explorer.\n  To check your setup, run `danger doctor --backend rattle`.",
+        command_text(&args)
+    )
+}
+
+// Keep the initial diagnostic, which long counterexamples can push
+// off the end of the twelve lines shown before a replay command.
+fn excerpt(output: &str) -> Vec<&str> {
+    let mut lines = output.lines().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    if lines.len() > 12 {
+        lines.splice(3..lines.len() - 9, ["…"]);
+    }
+    lines
+}
+
+fn interrupted(code: i32) -> Option<&'static str> {
+    match code {
+        124 => Some("The checker timed out. No verdict was produced."),
+        137 | 143 => Some("The checker was terminated. No verdict was produced. Check the host's resource limits or try a smaller model."),
+        _ => None,
+    }
+}
+
+pub(crate) struct Case {
+    pub mode: &'static str,
+    pub variants: Vec<String>,
+    pub model: Option<String>,
+    pub spec: Option<String>,
+    pub expected: Verdict,
+}
+
+fn string(value: Option<&str>) -> String {
+    value.map(quoted).unwrap_or_else(|| "null".to_owned())
+}
+
+fn list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|v| quoted(v))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl Case {
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = self.variants.iter().map(|v| format!("+{v}")).collect();
+        if let Some(m) = &self.model {
+            parts.push(format!("model {m}"));
+        }
+        if let Some(s) = &self.spec {
+            parts.push(format!("spec {s}"));
+        }
+        if parts.is_empty() {
+            "default".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+struct Outcome {
+    status: &'static str,
+    verdict: Option<Verdict>,
+    states: Option<usize>,
+    retry_limit: Option<usize>,
+}
+
+impl Outcome {
+    fn read(output: &ExploreOutput) -> Self {
+        // Never count a compiler panic, a truncated pipe, or an incomplete
+        // exploration as an expected failure. Require the final status too.
+        let summary = output
+            .stdout
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("RESULT: "))
+            .unwrap_or("");
+        let word = summary.split([',', ' ']).next().unwrap_or("");
+        let (status, verdict) = match (output.exit_code, word) {
+            (0, "PASS") => ("pass", Some(Verdict::Pass)),
+            (1, "FAIL")
+                if output
+                    .stdout
+                    .lines()
+                    .any(|s| s.starts_with("the run faulted: ")) =>
+            {
+                // A fault in the interpreter can include a recorded panic
+                // in the trace. It cannot confirm an expected assertion.
+                ("error", None)
+            }
+            (1, "FAIL") => (
+                "fail",
+                verdict_of(&output.stdout).filter(|v| *v != Verdict::Pass),
+            ),
+            (_, "INCOMPLETE") => ("incomplete", None),
+            (_, "REFUSED") => ("refused", None),
+            _ => ("error", None),
+        };
+        let states: Option<usize> = summary
+            .split(", ")
+            .find_map(|field| field.strip_suffix(" states")?.parse().ok())
+            .or_else(|| {
+                output.stdout.lines().find_map(|line| {
+                    let numbers = line
+                        .strip_prefix("explored ")
+                        .or_else(|| line.strip_prefix("stopped after "))?;
+                    numbers.split_whitespace().next()?.parse().ok()
+                })
+            });
+        // Preemption bounds and partial replays can also be INCOMPLETE.
+        // Suggest a larger search only for an actual state cutoff.
+        let state_cutoff = status == "incomplete"
+            && (summary.starts_with("INCOMPLETE, the state bound was reached")
+                || output.stdout.lines().any(|s| {
+                    s.starts_with("stopped after ")
+                        && (s.contains(" states; the newest is reached by")
+                            || s.ends_with(" states, the bound that --max-states sets"))
+                }));
+        let retry_limit = states
+            .filter(|_| state_cutoff)
+            .and_then(|n| n.checked_add(1)?.checked_next_power_of_two());
+        Self {
+            status,
+            verdict,
+            states,
+            retry_limit,
+        }
+    }
+    fn json(&self, output: &ExploreOutput, trace: bool) -> String {
+        let state = self.states.map_or_else(|| "null".into(), |n| n.to_string());
+        let verdict = self.verdict.as_ref().map(ToString::to_string);
+        let mut json = format!(
+            "\"outcome\":{},\"verdict\":{},\"states\":{state},\"exit_code\":{}",
+            quoted(self.status),
+            string(verdict.as_deref()),
+            output.exit_code
+        );
+        if let Some(reason) = interrupted(output.exit_code) {
+            json.push_str(&format!(",\"error\":{}", quoted(reason)));
+        }
+        if trace {
+            json.push_str(&format!(
+                ",\"stdout\":{},\"stderr\":{}",
+                quoted(&output.stdout),
+                quoted(&output.stderr)
+            ));
+        }
+        json
+    }
+}
+
+/// Keep JSON replay arguments exact. In a human report a repeat with the
+/// same limit would just stop at the same state.
+fn replay_hint(mut args: Vec<String>, retry_limit: Option<usize>) -> String {
+    let Some(limit) = retry_limit else {
+        return format!("Replay with {}", command_text(&args));
+    };
+    let split = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut options = args.split_off(split).into_iter().skip(1);
+    let mut keep = Vec::new();
+    while let Some(arg) = options.next() {
+        if arg == "--max-states" {
+            options.next();
+        } else if !arg.starts_with("--max-states=") {
+            keep.push(arg);
+        }
+    }
+    args.extend(["--max-states".into(), limit.to_string()]);
+    if !keep.is_empty() {
+        args.push("--".into());
+        args.extend(keep);
+    }
+    format!(
+        "No verdict. Try a higher state limit with {}",
+        command_text(&args)
+    )
+}
+
+/// A successful type check must never be mistaken for a schedule verdict.
+pub(crate) fn type_check(
+    inv: &Invocation,
+    backend: crate::Backend,
+    library: bool,
+    source: &std::path::Path,
+    output: std::process::Output,
+) -> ExitCode {
+    let error = if output.status.success() {
+        None
+    } else {
+        let message = if backend == crate::Backend::Rustc {
+            super::projects::standalone_error(
+                format!("rustc rejected {}", source.display()),
+                source,
+                "check",
+            )
+        } else {
+            format!("Rattle library check failed ({})", output.status)
+        };
+        Some(message)
+    };
+    let code = if error.is_some() { 2 } else { 0 };
+    type_result(
+        &inv.file,
+        backend.name(),
+        Some(library),
+        &inv.variants,
+        output,
+        code,
+        error,
+    )
+}
+
+/// Cargo may check many kinds of targets in one invocation. Only --lib
+/// selects a library unambiguously. Keep the actual Cargo exit code.
+pub(crate) fn cargo_check(
+    manifest: &std::path::Path,
+    library: bool,
+    output: std::process::Output,
+) -> ExitCode {
+    let code = output
+        .status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(2);
+    let error =
+        (!output.status.success()).then(|| format!("cargo check failed ({})", output.status));
+    type_result(
+        manifest,
+        "cargo",
+        library.then_some(true),
+        &[],
+        output,
+        code,
+        error,
+    )
+}
+
+fn type_result(
+    input: &std::path::Path,
+    compiler: &str,
+    library: Option<bool>,
+    variants: &[String],
+    output: std::process::Output,
+    code: u8,
+    error: Option<String>,
+) -> ExitCode {
+    let outcome = if output.status.success() {
+        "type_checked"
+    } else {
+        "error"
+    };
+    let library = match library {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    println!(
+        "{{\"version\":1,\"command\":\"check\",\"kind\":\"type_check\",\"input\":{},\"compiler\":{},\"library\":{},\"variants\":[{}],\"outcome\":{},\"verdict\":null,\"states\":null,\"exit_code\":{},\"stdout\":{},\"stderr\":{},\"error\":{}}}",
+        quoted(&input.to_string_lossy()), quoted(compiler), library, list(variants),
+        quoted(outcome), code, quoted(&String::from_utf8_lossy(&output.stdout)),
+        quoted(&String::from_utf8_lossy(&output.stderr)), string(error.as_deref())
+    );
+    ExitCode::from(code)
+}
+
+/// A deliberately bad variant is useful on the first run. Point to its
+/// declaration without deciding the outcome before the checker runs.
+pub(crate) fn local_intro(inv: &Invocation, source: &crate::Source) {
+    if inv.json {
+        return;
+    }
+    if let Some(module) = &inv.module {
+        eprintln!("Checking {module} locally in isolation, without Cargo dependencies.");
+    }
+    if inv.variants.is_empty() || inv.spec.is_some() {
+        return;
+    }
+    let selected = inv
+        .variants
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let Some(expectation) = source
+        .program
+        .expectations
+        .iter()
+        .find(|case| inv.model == case.model && selected == case.variants.iter().collect())
+    else {
+        return;
+    };
+    if expectation.verdict == Verdict::Pass {
+        return;
+    }
+    let file = std::env::current_dir()
+        .ok()
+        .and_then(|dir| source.file.strip_prefix(dir).ok())
+        .unwrap_or(&source.file);
+    let show = file.to_string_lossy();
+    if show.chars().any(char::is_control) {
+        return;
+    }
+    let replay = format!("danger test {}", super::shell_arg(&show));
+    eprintln!(
+        "{} expects `{}` for {}.",
+        show.escape_default(),
+        expectation.verdict,
+        inv.variants.join(" + ")
+    );
+    eprintln!(
+        "A failure still exits with code 1. Use `{replay}` to check the expected outcomes.\n"
+    );
+}
+
+pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> ExitCode {
+    checked_model(inv, explorer, output, None)
+}
+
+fn proof_result(inv: &Invocation, proof: Option<&crate::formal::Proof>) -> Result<String, String> {
+    if !inv.prove {
+        return Ok(String::new());
+    }
+    let proof = proof.ok_or("--prove: no inductive proof for the selected model")?;
+    proof.ensure_current()?;
+    if inv.json {
+        Ok(format!(",\"proof\":{}", proof.report.to_json()))
+    } else {
+        print!("{}", proof.report.to_text(inv.optimize || inv.verbose));
+        Ok(String::new())
+    }
+}
+
+pub(crate) fn checked_model(
+    inv: &Invocation,
+    explorer: &str,
+    output: ExploreOutput,
+    proof: Option<&crate::formal::Proof>,
+) -> ExitCode {
+    // Induction cannot stand in for an explorer that returned no verdict.
+    if inv.prove && output.exit_code == 0 && Outcome::read(&output).status != "pass" {
+        error("--prove: the explorer exited successfully without a passing verdict");
+        return ExitCode::from(2);
+    }
+    let proof = match proof_result(inv, proof) {
+        Ok(field) => field,
+        Err(message) => {
+            error(&message);
+            return ExitCode::from(2);
+        }
+    };
+    if inv.json {
+        let result = Outcome::read(&output);
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},\"options\":[{}],{}{proof} }}",
+            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
+        if output.exit_code == 0 && result.status != "pass" {
+            return ExitCode::from(2);
+        }
+    } else {
+        // MIR progress is streamed on stderr during the search. Show the
+        // final trace once, even when this is a single-module check.
+        print!("{}", output.stdout);
+        if let Some(reason) = interrupted(output.exit_code) {
+            eprintln!("danger: {reason}");
+        } else if let Some(limit) = Outcome::read(&output).retry_limit {
+            eprintln!("danger: No verdict. Retry with a higher state limit, for example --max-states {limit}.");
+        }
+    }
+    ExitCode::from(output.exit_code as u8)
+}
+
+/// A transient status line only on an interactive terminal. Captured
+/// output and JSON must contain completed results only.
+pub(crate) struct Progress(pub bool);
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.0 {
+            eprint!("\r\x1b[2K");
+        }
+    }
+}
+
+pub(crate) struct Report<'a> {
+    inv: &'a Invocation,
+    explorer: &'static str,
+    color: bool,
+    results: Vec<String>,
+    total: usize,
+    failed: usize,
+    missing_verdicts: usize,
+    pub skipped: usize,
+    pub deferred: usize,
+}
+
+impl<'a> Report<'a> {
+    pub fn start(inv: &'a Invocation, explorer: &'static str) -> Self {
+        let color = std::io::stdout().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+        if !inv.json {
+            let engine = if explorer == "mir" {
+                "MIR explorer"
+            } else if crate::cargo::manifest_of(&inv.file).is_some() {
+                "standalone .dg files, without Cargo dependencies"
+            } else {
+                "local checker"
+            };
+            let action = if inv.list { "Test plan for" } else { "Testing" };
+            if inv.command == "test" {
+                println!("{action} {}  ({engine})", inv.file.display());
+            }
+        }
+        Self {
+            inv,
+            explorer,
+            color,
+            results: Vec::new(),
+            total: 0,
+            failed: 0,
+            missing_verdicts: 0,
+            skipped: 0,
+            deferred: 0,
+        }
+    }
+
+    // Assemble argv directly, without flattening paths and options into a shell string.
+    fn replay(&self, module: Option<&str>, case: &Case) -> Vec<String> {
+        let inv = self.inv;
+        let mut args = vec![
+            "danger".into(),
+            "check".into(),
+            inv.file.to_string_lossy().into_owned(),
+        ];
+        if self.explorer == "mir" {
+            args.extend(["--explorer".into(), "mir".into()]);
+        } else if module.is_some() {
+            args.extend(["--explorer".into(), "local".into()]);
+        }
+        proof_args(&mut args, inv);
+        if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
+            args.push("--fine".into());
+        }
+        if inv.lib {
+            args.push("--lib".into());
+        }
+        args.extend(inv.selection.arguments());
+        for (flag, value) in [
+            ("--module", module),
+            ("--model", case.model.as_deref()),
+            ("--spec", case.spec.as_deref()),
+            ("--bin", inv.bin.as_deref()),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag.into(), value.into()]);
+            }
+        }
+        for variant in &case.variants {
+            args.extend(["--variant".into(), variant.clone()]);
+        }
+        if !inv.passthrough.is_empty() {
+            args.push("--".into());
+            args.extend(inv.passthrough.iter().cloned());
+        }
+        args
+    }
+
+    fn fields(&self, module: Option<&str>, case: &Case) -> String {
+        format!("\"module\":{},\"mode\":{},\"variants\":[{}],\"model\":{},\"spec\":{},\"expected\":{},\"replay\":[{}]",
+            string(module),quoted(case.mode),list(&case.variants),string(case.model.as_deref()),string(case.spec.as_deref()),
+            quoted(&case.expected.to_string()),list(&self.replay(module,case)))
+    }
+
+    /// A default run has no expected failures. Report every module, including
+    /// setup errors, without losing counterexamples from earlier modules.
+    pub fn begin_defaults(&self, total: usize) {
+        let inv = self.inv;
+        let local = self.explorer == "local";
+        let mode = if inv.fine { "fine" } else { "coarse" };
+        if !inv.json {
+            println!("Checking {total} models  ·  default variants  ·  {mode} steps");
+            if local {
+                println!("Running each model locally. This checks its schedules in isolation.\n");
+            } else {
+                println!("Running each model in its Cargo package with the MIR explorer.\n");
+            }
+        }
+    }
+
+    pub fn defaults(
+        mut self,
+        modules: &[(String, std::path::PathBuf)],
+        proof: Option<&crate::formal::Proof>,
+        mut run: impl FnMut(&str, &std::path::Path) -> Result<ExploreOutput, String>,
+    ) -> ExitCode {
+        let inv = self.inv;
+        let local = self.explorer == "local";
+        let mode = if inv.fine { "fine" } else { "coarse" };
+        let case = Case {
+            mode,
+            variants: Vec::new(),
+            model: None,
+            spec: None,
+            expected: Verdict::Pass,
+        };
+        let total = modules.len();
+        let short = !inv.json && crate::cargo::models::current_package(&inv.file);
+        let mut status = "pass";
+        let mut exit = 0u8;
+        let mut priority = 0;
+        let mut passed = 0;
+        let mut complete = true;
+        for (module, path) in modules {
+            let name = crate::cargo::models::label(module);
+            let progress = Progress(
+                self.color && std::io::stderr().is_terminal() && !inv.json && !inv.verbose,
+            );
+            if progress.0 {
+                eprint!("  Checking {name}");
+            }
+            let started = std::time::Instant::now();
+            let output = run(module, path).unwrap_or_else(|message| ExploreOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: message,
+            });
+            let elapsed = started.elapsed();
+            drop(progress);
+            let outcome = Outcome::read(&output);
+            let ok = outcome.verdict == Some(Verdict::Pass);
+            passed += usize::from(ok);
+            complete &= outcome.verdict.is_some();
+            let (rank, code) = match outcome.status {
+                "pass" => (0, 0),
+                "fail" => (1, 1),
+                "incomplete" => (2, 2),
+                "refused" => (3, 3),
+                _ => (4, 2),
+            };
+            if rank > priority {
+                priority = rank;
+                status = outcome.status;
+                exit = code;
+            }
+            let mut replay = self.replay(Some(name), &case);
+            if inv.json {
+                self.results.push(format!(
+                    "{{\"module\":{},\"mode\":{},\"elapsed_ms\":{},\"replay\":[{}],{}}}",
+                    quoted(name),
+                    quoted(mode),
+                    elapsed.as_millis(),
+                    list(&replay),
+                    outcome.json(&output, !ok)
+                ));
+                continue;
+            }
+            let mark = match outcome.status {
+                "pass" => "PASS",
+                "fail" => "FAIL",
+                "refused" => "REFUSED",
+                "incomplete" => "INCOMPLETE",
+                _ => "ERROR",
+            };
+            let states = outcome
+                .states
+                .map_or(String::new(), |n| format!("  {n} states"));
+            let timing = if inv.verbose {
+                format!("  {:.2}s", elapsed.as_secs_f64())
+            } else {
+                String::new()
+            };
+            let color = if self.color {
+                if ok {
+                    "\x1b[32m"
+                } else {
+                    "\x1b[31m"
+                }
+            } else {
+                ""
+            };
+            let reset = if self.color { "\x1b[0m" } else { "" };
+            println!("  {color}{mark}{reset}  {name}{states}{timing}");
+            if !ok {
+                // At the state limit MIR calls its path to the newest state a
+                // counterexample. It hasn't found a failing schedule.
+                if outcome.retry_limit.is_none() || inv.verbose {
+                    for line in output
+                        .stdout
+                        .lines()
+                        .chain(output.stderr.lines())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        println!("        {line}");
+                    }
+                }
+                if let Some(reason) = interrupted(output.exit_code) {
+                    println!("        {reason}");
+                }
+                if short {
+                    replay.remove(2);
+                }
+                println!("        {}", replay_hint(replay, outcome.retry_limit));
+            }
+        }
+        let failed = total - passed;
+        let proof = match proof_result(inv, proof) {
+            Ok(field) => field,
+            Err(message) => {
+                error(&message);
+                return ExitCode::from(2);
+            }
+        };
+        if inv.json {
+            let verdict = if exit == 0 { Some("pass") } else { None };
+            println!("{{\"version\":1,\"command\":\"check\",\"kind\":\"model_checks\",\"input\":{},\"explorer\":{},\"outcome\":{},\"verdict\":{},\"states\":null,\"exit_code\":{exit},\"passed\":{passed},\"failed\":{failed},\"complete\":{complete},\"results\":[{}]{proof}}}",
+                quoted(&inv.file.to_string_lossy()),quoted(self.explorer),quoted(status),string(verdict),self.results.join(","));
+        } else {
+            println!("\n{passed} of {total} models passed within the checked bounds.");
+            if exit == 0 {
+                let path = if short {
+                    String::new()
+                } else {
+                    format!(
+                        " {}",
+                        command_text(&[inv.file.to_string_lossy().into_owned()])
+                    )
+                };
+                let explorer = if inv.explorer.is_some() {
+                    format!(" --explorer {}", self.explorer)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "Run `danger test{path}{explorer}` to check expected results for each variant."
+                );
+                if local {
+                    println!("Run `danger check{path} --cargo` to type-check the Rust package.");
+                }
+            }
+        }
+        ExitCode::from(exit)
+    }
+
+    pub fn plan(&mut self, module: Option<&str>, case: &Case) {
+        self.total += 1;
+        if self.inv.json {
+            self.results
+                .push(format!("{{{}}}", self.fields(module, case)));
+        } else {
+            println!(
+                "  {}  →  {}",
+                command_text(&self.replay(module, case)),
+                case.expected
+            );
+        }
+    }
+
+    pub fn batch(
+        &mut self,
+        module: Option<&str>,
+        cases: &[Case],
+        check: impl FnOnce() -> Result<crate::backend::CheckResults, String>,
+    ) -> Result<(), String> {
+        let active = self.color && std::io::stderr().is_terminal() && !self.inv.json;
+        let progress = Progress(active);
+        if active {
+            eprint!(
+                "  Checking {} expectations with the MIR explorer",
+                cases.len()
+            );
+        }
+        let outputs = check()?;
+        drop(progress);
+        for (case, (output, elapsed)) in cases.iter().zip(outputs) {
+            self.record(module, case, output, elapsed);
+        }
+        Ok(())
+    }
+
+    pub fn checking(&self, case: &Case) -> Progress {
+        let active =
+            self.color && std::io::stderr().is_terminal() && !self.inv.json && !self.inv.verbose;
+        if active {
+            eprint!("  Checking {}  {}", case.describe(), case.mode);
+        }
+        Progress(active)
+    }
+
+    pub fn record(
+        &mut self,
+        module: Option<&str>,
+        case: &Case,
+        output: ExploreOutput,
+        elapsed: Duration,
+    ) {
+        let outcome = Outcome::read(&output);
+        let ok = outcome.verdict.as_ref() == Some(&case.expected);
+        self.total += 1;
+        if !ok {
+            self.failed += 1;
+        }
+        if outcome.verdict.is_none() {
+            self.missing_verdicts += 1;
+        }
+        if self.inv.json {
+            self.results.push(format!(
+                "{{{},\"matched\":{ok},\"elapsed_ms\":{},{} }}",
+                self.fields(module, case),
+                elapsed.as_millis(),
+                outcome.json(&output, !ok)
+            ));
+            return;
+        }
+        let mark = match (ok, self.color) {
+            (true, true) => "\x1b[32mok\x1b[0m",
+            (true, false) => "ok",
+            (false, true) => "\x1b[31mFAIL\x1b[0m",
+            (false, false) => "FAIL",
+        };
+        let mut name = case.describe();
+        if let Some(module) = module {
+            name = format!("{module}  {name}");
+        }
+        let mode = if case.spec.is_some() { "" } else { case.mode };
+        let actual = outcome
+            .verdict
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| outcome.status.into());
+        let verdict = if ok {
+            actual
+        } else {
+            format!("expected {}, got {actual}", case.expected)
+        };
+        let states = outcome
+            .states
+            .map_or_else(String::new, |n| format!("  {n} states"));
+        let timing = if self.inv.verbose {
+            format!("  {:.2}s", elapsed.as_secs_f64())
+        } else {
+            String::new()
+        };
+        println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
+        if !ok {
+            if outcome.retry_limit.is_none() || self.inv.verbose {
+                let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
+                for line in excerpt(&combined) {
+                    println!("    | {line}");
+                }
+            }
+            if let Some(reason) = interrupted(output.exit_code) {
+                println!("    {reason}");
+            }
+            println!(
+                "    {}",
+                replay_hint(self.replay(module, case), outcome.retry_limit)
+            );
+        }
+    }
+
+    pub fn finish(self) -> ExitCode {
+        if self.inv.list {
+            if self.inv.json {
+                println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"planned\":{},\"skipped\":{},\"deferred\":{},\"cases\":[{}]}}",
+                    quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.total,self.skipped,self.deferred,self.results.join(","));
+            } else {
+                println!(
+                    "{} planned, {} skipped, {} deferred. No checks were run.",
+                    self.total, self.skipped, self.deferred
+                );
+            }
+            return ExitCode::SUCCESS;
+        }
+        let passed = self.total - self.failed;
+        let complete = self.missing_verdicts == 0 && self.skipped == 0 && self.deferred == 0;
+        if self.inv.json {
+            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"results\":[{}]}}",
+                quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.failed,self.skipped,self.deferred,self.results.join(","));
+        } else {
+            let mut summary = format!("{passed} matched, {} failed", self.failed);
+            if self.skipped > 0 {
+                summary.push_str(&format!(", {} skipped by --quick", self.skipped));
+            }
+            if self.deferred > 0 {
+                summary.push_str(&format!(", {} deferred", self.deferred));
+            }
+            println!("{summary}");
+            if self.deferred > 0 {
+                println!("{}", unwind_notice(self.inv));
+            }
+        }
+        if self.failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_failures_keep_the_diagnostic_and_the_summary() {
+        assert_eq!(excerpt("\nreason\n\nresult\n"), ["reason", "result"]);
+        let output = format!("reason\n{}result", "line\n".repeat(14));
+        let kept = excerpt(&output);
+        assert_eq!(kept[0], "reason");
+        assert_eq!(kept[3], "…");
+        assert_eq!(kept.last(), Some(&"result"));
+    }
+
+    #[test]
+    fn only_a_state_cutoff_suggests_a_larger_limit() {
+        let retry = |text: &str| {
+            Outcome::read(&ExploreOutput {
+                exit_code: 1,
+                stdout: text.into(),
+                stderr: String::new(),
+            })
+            .retry_limit
+        };
+        assert_eq!(
+            retry("stopped after 200001 states; the newest is reached by\nRESULT: INCOMPLETE, 200001 states"),
+            Some(262144)
+        );
+        assert_eq!(
+            retry("stopped after 32 states, the bound that --max-states sets\nRESULT: INCOMPLETE, 32 states"),
+            Some(64)
+        );
+        assert_eq!(
+            retry("stopped after 2 states, the bound that --max-states sets\nRESULT: INCOMPLETE, the state bound was reached (0.1s)"),
+            Some(4)
+        );
+        for reason in [
+            "stopped after the script's 10 picks",
+            "explored 100 distinct states, every run with at most 4 preemptions",
+        ] {
+            assert_eq!(
+                retry(&format!("{reason}\nRESULT: INCOMPLETE, 100 states")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn retry_preserves_other_options_and_replaces_the_limit_once() {
+        let args = [
+            "danger",
+            "check",
+            "my crate",
+            "--module",
+            "queue",
+            "--",
+            "--max-states=2",
+            "--depth-first",
+            "--max-states",
+            "9",
+        ]
+        .map(String::from)
+        .to_vec();
+        let exact = replay_hint(args.clone(), None);
+        assert!(exact.ends_with("--max-states=2 --depth-first --max-states 9"));
+        let retry = replay_hint(args, Some(16));
+        assert!(
+            retry.ends_with(
+                "danger check 'my crate' --module queue --max-states 16 -- --depth-first"
+            ),
+            "{retry}"
+        );
+    }
+
+    #[test]
+    fn unwind_barriers_are_distinct_from_panics_and_interpreter_faults() {
+        let read = |reason: &str| {
+            Outcome::read(&ExploreOutput {
+            exit_code: 1,
+            stdout: format!("{reason}\nCounterexample:\ndanger: expect barrier\npanicked at handler.dg:3:5\nRESULT: FAIL, 5 states"),
+            stderr: String::new(),
+        })
+        };
+        let abort = "the run aborted (UserAbort), as a failed assertion or a panic does";
+        let barrier = read(&format!(
+            "{abort}; a panic aborts at a barrier: a linear value is live at the call"
+        ));
+        assert_eq!(barrier.verdict, Some(Verdict::Barrier));
+        assert_eq!(read(abort).verdict, Some(Verdict::Assertion));
+        let fault = read("the run faulted: MisplacedCheck");
+        assert_eq!(fault.status, "error");
+        assert_eq!(fault.verdict, None);
+    }
+
+    #[test]
+    fn incomplete_or_failed_tool_never_counts_as_an_expected_violation() {
+        for (code, text) in [
+            (1, "thread 'main' panicked at compiler.rs"),
+            (1, "RESULT: PASS, 10 states"),
+            (1, "BARRIER ABORT: linear value\nRESULT: INCOMPLETE"),
+            (0, "INVARIANT VIOLATED: `foo`\nRESULT: FAIL"),
+            (2, "ASSERTION FAILED\nRESULT: INCOMPLETE, 23 states"),
+            (1, "RESULT: PASS\nRESULT: INCOMPLETE, 1 states"),
+        ] {
+            let out = ExploreOutput {
+                exit_code: code,
+                stdout: text.into(),
+                stderr: "".into(),
+            };
+            assert_eq!(Outcome::read(&out).verdict, None);
+        }
+    }
+}

@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The cache itself: finding a table, or making it if nobody has. `Protocol.antt` has the idea.
+
+from Prim.Native.Nat use suc, ℕ, ◌^◌
+from RattleTableRuntime.Language use
+    Expression, Procedure, Statement, adopt, announce, cache_size, cache_start, entry, fetch,
+    finish, if_else, intern, key_word, masked, maximum, measure_key, mixed, no_room, operation,
+    past, pause, place_block, return, scratch, search, settle, skip, target, touch_ahead,
+    words_above, words_below, ◌⨾◌
+from RattleTableRuntime.Notation use
+    #, call, compare_exchange, for, procedure, read, slot, when, word, ◌!=◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌:=◌, ◌<◌, ◌==◌, ◌≤◌
+from RattleTableRuntime.Operands use address_in, constant_table, repeat, return_call, unit
+from RattleTableRuntime.Scratch use draft, drafted, first_run, key_words, second_run
+from RattleTables.Format use
+    argument_count_unit, bytes_per_root, code_slot, code_unit, const_head, depth_unit,
+    first_address, first_argument, first_link, impl_kind, kind_unit, layout_slots, marked,
+    max_nesting, maybe_uninit_head, method_count_unit, part_count_unit, plain_kind, scope_kind,
+    simd_head, type_kind, vtable_flag, word_count_unit
+from std.List use List, [], ◌∷◌
+
+abbrev pub root_count : Expression
+root_count = cache_size / # bytes_per_root + # 1
+
+-- The counter and the roots.
+abbrev pub index_size : Expression
+index_size = # 64 + # 8 * root_count
+
+-- Sets the key to one run of arguments.
+abbrev pub set_key : (frame at count : Expression) → Statement
+set_key frame at count = draft first_run [ frame, at, count ] ⨾ draft (suc (suc second_run)) [ # 0 ]
+
+abbrev pub short_key : (count : ℕ) → List Expression → Statement
+short_key count arguments =
+    draft key_words arguments ⨾ set_key (# 0) (scratch + # 8 * # key_words) (# count)
+
+abbrev pub run_count : (run : ℕ) → Expression
+run_count run = drafted (suc (suc run))
+
+-- A witness that awaits more arguments has ones for them.
+abbrev pub key_word_procedure : Procedure
+key_word_procedure = procedure 1 3 λ index frame at value.
+    if_else (index < run_count first_run)
+      (frame := drafted first_run ⨾ at := drafted (suc first_run))
+      (index := index - run_count first_run
+        ⨾ when (run_count second_run ≤ index) (return (# 1))
+        ⨾ frame := drafted second_run
+        ⨾ at := drafted (suc second_run))
+    ⨾ when (frame == # 0) (return (word at index))
+    ⨾ return_call value fetch [ frame, entry at index ]
+
+-- ## Blocks
+
+abbrev pub words_below_procedure : Procedure
+words_below_procedure = procedure 1 0 λ head.
+    when (# vtable_flag ≤ head) (return (unit (head - # vtable_flag) method_count_unit))
+    ⨾ head := address_in head
+    ⨾ when (# first_address ≤ head) (return (unit head word_count_unit))
+    ⨾ when (head ≤ # maybe_uninit_head) (return (# layout_slots))
+    ⨾ when (head == # const_head) (return (# 0))
+    ⨾ return (# 1)
+
+-- Not counting the header.
+abbrev pub words_above_procedure : Procedure
+words_above_procedure = procedure 1 0 λ head.
+    when (# vtable_flag ≤ head) (return (unit (head - # vtable_flag) part_count_unit + # 1))
+    ⨾ head := address_in head
+    ⨾ when (# first_address ≤ head) (return (unit head argument_count_unit))
+    ⨾ when (head ≤ # simd_head) (return (# 2))
+    ⨾ when (head ≤ # const_head) (return (# 1))
+    ⨾ return (# 0)
+
+-- Tries to make this link's block the next.
+abbrev pub announce_procedure : Procedure
+announce_procedure = procedure 3 2 λ link head used below above.
+    call below words_below [ head ]
+    ⨾ call above words_above [ head ]
+    ⨾ above := used + below + # first_argument + above
+    ⨾ link := (link - cache_start) / # 8
+    ⨾ when (cache_size < index_size + above * # 8) no_room
+    ⨾ when (# (2 ^ 32) ≤ operation maximum above link) no_room
+    ⨾ compare_exchange above (word cache_start (# 0)) used (link * # (2 ^ 32) + used)
+    ⨾ return (# 0)
+
+-- Gives the announced link's block, and puts it there if nobody has.
+abbrev pub place_block_procedure : Procedure
+place_block_procedure = procedure 2 3 λ link used seen table old.
+    read seen (word link (# 0))
+    ⨾ when (seen < # marked) (return seen)
+    ⨾ call table words_below [ seen - # marked ]
+    ⨾ table := cache_start + index_size + (used + table) * # 8
+    ⨾ compare_exchange old (word table (# 0)) (# 0) (seen - # marked)
+    ⨾ compare_exchange old (word link (# 0)) seen table
+    ⨾ return table
+
+-- As the cache comes to a new page, one thread writes to a later one. Threads that fault on a page
+-- together can keep the kernel busy for a long time.
+abbrev pub touch_ahead_procedure : Procedure
+touch_ahead_procedure = procedure 2 0 λ old new.
+    when (old / # 512 == new / # 512) (return (# 0))
+    ⨾ new := index_size + (new + # 8192) * # 8
+    ⨾ when (new + # 8 ≤ cache_size)
+        (compare_exchange old (word (cache_start + new) (# 0)) (# 0) (# 0))
+    ⨾ return (# 0)
+
+abbrev pub finish_procedure : Procedure
+finish_procedure = procedure 1 3 λ state used table above.
+    used := operation masked state (# 0xFFFF_FFFF)
+    ⨾ call table place_block [ cache_start + state / # (2 ^ 32) * # 8, used ]
+    ⨾ call above words_above [ word table (# 0) ]
+    ⨾ above := (table - (cache_start + index_size)) / # 8 + # first_argument + above
+    ⨾ compare_exchange table (word cache_start (# 0)) state (operation maximum used above)
+    ⨾ when (table == state) (call table touch_ahead [ used, operation maximum used above ])
+    ⨾ return (# 0)
+
+-- Lets another thread get ahead, for some tens of microseconds. Threads that build the same tables in
+-- step would fight over every word.
+abbrev pub pause_procedure : Procedure
+pause_procedure = procedure 0 1 λ i. for i (# 30000) skip ⨾ return (# 0)
+
+-- Gives the link's block, which may be for another key.
+abbrev pub settle_procedure : Procedure
+settle_procedure = procedure 2 3 λ link head turn seen state. repeat turn (
+    read seen (word link (# 0))
+    ⨾ if_else (seen == # 0)
+        (compare_exchange seen (word link (# 0)) (# 0) (head + # marked)
+          ⨾ when (seen != # 0) (call state pause []))
+        (when (seen < # marked) (return seen)
+          ⨾ if_else (turn == # 0) (call state pause []) (
+              read state (word cache_start (# 0))
+              ⨾ if_else (state < # (2 ^ 32)) (call state announce [ link, seen - # marked, state ])
+                  (call state finish [ state ]))))
+
+-- ## Keys
+
+-- Gives the key's depth, times 2^32, plus its hash. A table is deeper than its arguments, which
+-- bounds a walk through them.
+abbrev pub measure_key_procedure : Procedure
+measure_key_procedure = procedure 2 4 λ head count hash depth i value.
+    hash := operation mixed (# 0) head
+    ⨾ depth := # 0
+    ⨾ for i count (
+        call value key_word [ i ]
+        ⨾ hash := operation mixed hash value
+        ⨾ when (head != # const_head) (
+            when (value != # 1)
+              (depth := operation maximum depth (word value (# 0) / # depth_unit + # 1))))
+    ⨾ when (# max_nesting < depth) no_room
+    ⨾ when (# vtable_flag ≤ head) (depth := # 0)
+    ⨾ return (depth * # (2 ^ 32) + hash / # (2 ^ 32))
+
+-- Tries to give a block this key's arguments, and says whether it has them.
+abbrev pub adopt_procedure : Procedure
+adopt_procedure = procedure 2 3 λ table count i value seen.
+    for i count (
+      call value key_word [ i ]
+      ⨾ read seen (word table (i + # first_argument))
+      ⨾ when (seen != value) (
+          when (seen != # 0) (return (# 0))
+          ⨾ compare_exchange seen (word table (i + # first_argument)) (# 0) value
+          ⨾ when (word table (i + # first_argument) != value) (return (# 0))))
+    ⨾ return (# 1)
+
+-- The hash, as a fraction, picks a root. Then each of its bits picks one of two links.
+abbrev pub search_procedure : Procedure
+search_procedure = procedure 3 4 λ head count hash link turn table found.
+    link := cache_start + # 64 + # 8 * (hash * root_count / # (2 ^ 32))
+    ⨾ repeat turn (
+        call table settle [ link, head ]
+        ⨾ when (word table (# 0) == head)
+            (call found adopt [ table, count ] ⨾ when (found == # 1) (return table))
+        ⨾ link := table + (hash % # 2 + # first_link) * # 8
+        ⨾ hash := hash / # 2)
+
+-- Gives the table with that head, and that many words of the key. Only a descriptor has code.
+abbrev pub intern_procedure : Procedure
+intern_procedure = procedure 3 2 λ head count code n table.
+    call n measure_key [ head, count ]
+    ⨾ call table search
+        [ n / # (2 ^ 32) * # depth_unit + head, count, operation masked n (# 0xFFFF_FFFF) ]
+    -- The proof names the table at one of these steps.
+    ⨾ if_else (code == # 0) (read n (word table (# 0))) (
+        read n (slot table (# code_slot))
+        ⨾ when (n == # 0) (compare_exchange n (slot table (# code_slot)) (# 0) code))
+    ⨾ return table
+
+-- Gives an item's table for the key. A new descriptor gets `code`, unless that is zero. A function
+-- with no thunk can't have one, and a plain function's is a constant.
+abbrev pub apply_procedure : Procedure
+apply_procedure = procedure 2 4 λ recipe code count given kind value.
+    count := unit recipe argument_count_unit
+    ⨾ given := run_count first_run + run_count second_run
+    ⨾ kind := unit recipe kind_unit
+    ⨾ when (given != count) (when (count < given) no_room ⨾ when (kind != # impl_kind) no_room)
+    ⨾ when (kind == # type_kind) (when (count == # 0) (return (constant_table recipe)))
+    ⨾ when (# scope_kind ≤ kind) (return_call value intern [ recipe, count, # 0 ])
+    ⨾ value := target recipe (# code_unit)
+    ⨾ when (value == past recipe (# code_unit)) no_room
+    ⨾ when (kind == # plain_kind) (return (value + # 8))
+    ⨾ when (code == # 0) (code := value)
+    ⨾ return_call value intern [ recipe, count, code ]
+
+abbrev pub fill_procedure : Procedure
+fill_procedure =
+    procedure 3 1
+      λ table index value old. compare_exchange old (slot table index) (# 0) value ⨾ return (# 0)

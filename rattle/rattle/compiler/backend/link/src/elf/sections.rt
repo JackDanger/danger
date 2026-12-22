@@ -1,0 +1,200 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The section headers, which tools read and Linux doesn't.
+
+ghost {
+  from Rattle.link.specs.TheConstants use
+    elf-format-SECTION_BYTES as SECTION_BYTES, section-PAGE_BYTES as PAGE_BYTES
+};
+
+use super::format::*;
+use super::{
+    BUILD_ID_OFFSET, DYNAMIC_OFFSET, DYNSTR_OFFSET, DYNSYM_OFFSET, HASH_OFFSET, HEADERS_END,
+    SymbolTable,
+};
+use crate::section::{PAGE_BYTES, POINTER_ENTRY_BYTES, Section, Sizes};
+
+// Positions in the list of `sections`.
+const DYNSYM_INDEX: u16 = 2;
+
+const DYNSTR_INDEX: u16 = 5;
+
+const STRTAB_INDEX: u16 = 14;
+
+pub const SHSTRTAB_INDEX: u16 = 15;
+
+pub const SECTION_COUNT: u16 = 16;
+
+/// Our own sections follow `.dynstr`, in order.
+pub fn index_of(section: Section) -> u16 {
+    DYNSTR_INDEX + 1 + section as u8 as u16
+}
+
+/// Every section. The last one holds their names, and starts out empty.
+fn sections(sizes: &Sizes, symbols: &SymbolTable) -> [Header; SECTION_COUNT as usize] {
+    let page = PAGE_BYTES;
+    let writable = SHF_ALLOC | SHF_WRITE;
+    let executable = SHF_ALLOC | SHF_EXECINSTR;
+
+    // In the file, the symbols begin where the zeros do in memory.
+    let symtab = sizes.start(Section::Bss);
+    let strtab = symtab + symbols.entries.len() as u64;
+    let shstrtab = strtab + symbols.names.len() as u64;
+
+    [
+        Header::new("", SHT_NULL, 0, 0),
+        Header::new(".note.gnu.build-id", SHT_NOTE, SHF_ALLOC, 4).between(
+            BUILD_ID_OFFSET,
+            DYNSYM_OFFSET,
+        ),
+        Header::new(".dynsym", SHT_DYNSYM, SHF_ALLOC, 8)
+            .with_entries(SYMBOL_BYTES, DYNSTR_INDEX)
+            .between(DYNSYM_OFFSET, HASH_OFFSET),
+        Header::new(".hash", SHT_HASH, SHF_ALLOC, 4)
+            .with_entries(4, DYNSYM_INDEX)
+            .between(HASH_OFFSET, DYNAMIC_OFFSET),
+        Header::new(".dynamic", SHT_DYNAMIC, SHF_ALLOC, 8)
+            .with_entries(DYNAMIC_ENTRY_BYTES, DYNSTR_INDEX)
+            .between(DYNAMIC_OFFSET, DYNSTR_OFFSET),
+        Header::new(".dynstr", SHT_STRTAB, SHF_ALLOC, 1).between(DYNSTR_OFFSET, HEADERS_END),
+        Header::new(".rela.dyn", SHT_RELA, SHF_ALLOC, 8)
+            .with_entries(POINTER_ENTRY_BYTES, DYNSYM_INDEX)
+            .over(sizes, Section::Pointers),
+        Header::new(".rodata", SHT_PROGBITS, SHF_ALLOC, page).over(sizes, Section::Rodata),
+        Header::new(".text", SHT_PROGBITS, executable, page).over(sizes, Section::Text),
+        Header::new(".data", SHT_PROGBITS, writable, page).over(sizes, Section::Data),
+        Header::new(".bss", SHT_NOBITS, writable, page).over(sizes, Section::Bss),
+        Header::new(".bss.tables", SHT_NOBITS, writable, page).over(sizes, Section::Tables),
+        Header::new(".bss.thread", SHT_NOBITS, writable, page).between(
+            sizes.start(Section::ThreadLocals),
+            sizes.locals_end(),
+        ),
+        Header::new(".symtab", SHT_SYMTAB, 0, 8)
+            .with_entries(SYMBOL_BYTES, STRTAB_INDEX)
+            .between(symtab, strtab),
+        Header::new(".strtab", SHT_STRTAB, 0, 1).between(strtab, shstrtab),
+        Header::new(".shstrtab", SHT_STRTAB, 0, 1).between(shstrtab, shstrtab),
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    name: &'static str,
+    kind: u32,
+    flags: u64,
+    alignment: u64,
+    entry_size: u64,
+    link: u16,
+    offset: u64,
+    size: u64,
+    ghost is_small: { (length name.now < 32) × (offset < 2 ^ 46) },
+}
+
+impl Header {
+    fn new(name: &'static str, kind: u32, flags: u64, alignment: u64) -> Self
+        requires { length name.now < 32 }
+    {
+        Header {
+            name,
+            kind,
+            flags,
+            alignment,
+            entry_size: 0,
+            link: 0,
+            offset: 0,
+            size: 0,
+        }
+    }
+
+    /// Makes this a table, whose entries refer to the section numbered `link`.
+    fn with_entries(mut self, entry_size: u64, link: u16) -> Self {
+        self.entry_size = entry_size;
+        self.link = link;
+        self
+    }
+
+    fn between(mut self, offset: u64, end: u64) -> Self
+        requires { (offset ≤ end) × (offset < 2 ^ 46) }
+    {
+        self.offset = offset;
+        self.size = end - offset;
+        self
+    }
+
+    fn over(self, sizes: &Sizes, section: Section) -> Self {
+        self.between(sizes.start(section), sizes.end(section))
+    }
+
+    fn write(&self, name_offset: u32, out: &mut Vec<u8>)
+        ensures { length out.new ≡ length out.old + SECTION_BYTES }
+    {
+        let is_loaded = self.flags & SHF_ALLOC != 0;
+        let address = if is_loaded { self.offset } else { 0 };
+
+        // A symbol table counts its local symbols. Ours have only the null one.
+        let is_symbol_table = self.kind == SHT_SYMTAB || self.kind == SHT_DYNSYM;
+        let info = if is_symbol_table { 1 } else { 0 };
+
+        put_u32s(out, &[name_offset, self.kind]);
+        put_u64s(out, &[self.flags, address, self.offset, self.size]);
+        put_u32s(out, &[self.link as u32, info]);
+        put_u64s(out, &[self.alignment, self.entry_size]);
+    }
+}
+
+/// The end of the file: the sections' names, and then their headers.
+#[derive(Drop)]
+pub struct SectionTable {
+    names: Vec<u8>,
+    headers: Vec<u8>,
+    offset: u64,
+    ghost fits: { length names + length headers ≤ PAGE_BYTES },
+}
+
+impl SectionTable {
+    pub fn new(sizes: &Sizes, symbols: &SymbolTable) -> Self {
+        let mut names = Vec::new();
+        let mut headers = Vec::new();
+        let mut names_end = 0;
+
+        for mut section in sections(sizes, symbols) {
+            let name_offset = names.len() as u32;
+            names.extend_from_slice(section.name.as_bytes());
+            names.push(0);
+
+            if section.name == ".shstrtab" {
+                section.size = names.len() as u64;
+                names_end = section.offset + section.size;
+            }
+            section.write(name_offset, &mut headers);
+        }
+
+        // The headers are aligned to 8 bytes.
+        let padding = names_end.wrapping_neg() % 8;
+        names.append(&mut vec![0; padding as usize]);
+
+        SectionTable {
+            names,
+            headers,
+            offset: names_end + padding,
+        }
+    }
+
+    /// Where the headers are in the file.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures { length result ≤ PAGE_BYTES }
+    {
+        let SectionTable {
+            mut names,
+            mut headers,
+            ..
+        } = self;
+        names.append(&mut headers);
+        names
+    }
+}

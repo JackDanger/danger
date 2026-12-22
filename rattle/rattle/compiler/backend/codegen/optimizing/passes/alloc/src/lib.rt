@@ -1,0 +1,270 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Register allocation: a search for a register, a spill slot or both for each virtual register.
+//! `check_alloc` decides whether its answer is used, so this pass must only be safe and end.
+//!
+//! Writes sink to edges (`edges`), live ranges are found (`liveness`), and the sides of moves join in
+//! bundles (`coalesce`). Each round assigns registers by cost (`costs`, `assign`), splits a bundle
+//! over a tree of regions where that pays (`splitter`), and spills the rest. From the second round,
+//! `clusters` of accesses to a spilled bundle ask for registers too. The search ends when `rewrite`
+//! finds a register for each reload, and `sweep` then drops what repeats.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod accesses;
+mod assign;
+mod carried;
+mod clusters;
+mod coalesce;
+mod constants;
+mod costs;
+mod edges;
+mod graph;
+mod liveness;
+mod names;
+mod occupancy;
+mod operands;
+mod order;
+mod prices;
+mod regions;
+mod rewrite;
+mod shape;
+mod splits;
+mod splitter;
+mod sweep;
+mod vregs;
+
+ghost { from Rattle.register_alloc.specs.Input use Calls, Numbered, Shaped };
+ghost { from Rattle.register_alloc.specs.Ranges use Ranged, ScratchSized };
+ghost {
+  from Rattle.register_alloc.specs.TheConstants use
+    order-POINTS as POINTS, vregs-MAX_VREGS as MAX_VREGS
+};
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_low.specs.TheConstants use BLOCKS };
+
+use assign::SlotEnds;
+use ids::Signatures;
+use low_func::target::{FuncOf, Machine};
+use occupancy::Occupancy;
+use refusal::{Outcome, Refusal};
+use wide_low::Func;
+
+/// How many times the search may try. It tries again when a reload finds no free register, and once
+/// to give clusters their registers.
+const MAX_ROUNDS: u32 = 12;
+
+#[derive(Clone, Copy)]
+pub struct Choices {
+    /// Whether a live range may be split between a register and a slot.
+    pub splits: bool,
+    /// Callee-saved registers that take nothing but the caller's value.
+    pub spared: u64,
+    /// One of those, or none. The caller's value leaves it where code uses the frame.
+    pub base: u64,
+}
+
+/// The tables that the pass works in, made once and lent for each function.
+#[derive(Drop)]
+pub struct Scratch {
+    pub order: order::Order,
+    pub vregs: vregs::VRegs,
+    pub names: names::Names,
+    pub liveness: liveness::Liveness,
+    pub queue: assign::Queue,
+    /// Registers in use at each point whatever is assigned.
+    pub fixed: Occupancy,
+    /// Caller-saved registers that some bundle's hint asks for.
+    pub hinted: Occupancy,
+    /// `fixed` plus this round's assignments.
+    pub taken: Occupancy,
+    /// Scratch for packing spill slots.
+    pub slots: Occupancy,
+    pub reserved: [u64; order::POINTS],
+    pub carried: carried::Carried,
+    pub clusters: clusters::Clusters,
+    pub splitter: splitter::Splitter,
+    pub turns: coalesce::Turns,
+    pub cursors: coalesce::Cursors,
+    pub edges: edges::Edges,
+    pub sweep: sweep::Sweep,
+}
+
+fn refused(why: Refusal) -> Outcome {
+    Outcome::Refused { why, detail: 0 }
+}
+
+fn finished<O, C>(out: &Func<O, C>) -> Outcome {
+    if out.full {
+        refused(Refusal::TooLarge)
+    } else {
+        Outcome::Ok
+    }
+}
+
+/// Numbers the instructions and lists what they name. Returns the number of program points.
+fn read<M: Machine>(f: &FuncOf<M>, sigs: &Signatures, s: &mut Scratch) -> u32
+    requires { Shaped f.now × Calls sigs.now f.now × Ranged s.old.vregs × ScratchSized s.old }
+    ensures {
+        Numbered f.now s.new.order
+        × (s.new.vregs ≡ s.old.vregs)
+        × (result ≤ POINTS)
+        × ScratchSized s.new
+    }
+{
+    s.names.fill::<M>(f, sigs, &s.vregs);
+    order::fill(f, &mut s.order)
+}
+
+/// Clears the clusters, splits and reservations, and marks the physical registers.
+fn begin<M: Machine>(f: &FuncOf<M>, sigs: &Signatures, points: u32, s: &mut Scratch)
+    requires {
+        Shaped f.now
+        × Calls sigs.now f.now
+        × Numbered f.now s.old.order
+        × Ranged s.old.vregs
+        × (points ≤ POINTS)
+        × ScratchSized s.old
+    }
+    ensures { (s.new.order ≡ s.old.order) × (s.new.vregs ≡ s.old.vregs) × ScratchSized s.new }
+{
+    s.clusters.clear();
+    s.splitter.clear(f.nblocks, s.vregs.count);
+    s.fixed.clear_groups(points);
+    liveness::physicals::<M>(f, sigs, &s.order, &s.vregs, &s.names, &mut s.fixed);
+    for point in 0..points as usize {
+        s.reserved[point] = 0;
+    }
+}
+
+fn assign_registers(nblocks: usize, points: u32, s: &mut Scratch)
+    requires {
+        (nblocks ≤ BLOCKS)
+        × (points ≤ POINTS)
+        × Ranged s.old.vregs
+        × (s.old.queue.len ≤ MAX_VREGS)
+        × ScratchSized s.old
+    }
+    ensures {
+        Ranged s.new.vregs
+        × (s.new.queue.len ≤ MAX_VREGS)
+        × (s.new.order ≡ s.old.order)
+        × ScratchSized s.new
+    }
+{
+    s.taken.copy(&s.fixed, points);
+    s.splitter.next_round(nblocks, s.vregs.count);
+    s.queue.registers(
+        &s.hinted,
+        &mut s.vregs,
+        &mut s.clusters,
+        &mut s.splitter,
+        &mut s.taken,
+    );
+}
+
+/// `spare` is room for the function with its moves sent to edges.
+pub fn allocate<M: Machine>(
+    f: &FuncOf<M>,
+    sigs: &Signatures,
+    choices: Choices,
+    counts: &[u8],
+    spare: &mut FuncOf<M>,
+    out: &mut FuncOf<M>,
+    s: &mut Scratch,
+) -> Outcome
+    requires { Sized spare.old × Sized out.old × ScratchSized s.old }
+    ensures { Sized spare.new × Sized out.new × ScratchSized s.new }
+{
+    if !vregs::fits(f) {
+        return refused(Refusal::TooLarge);
+    }
+    if !shape::fits::<M>(f, sigs) {
+        return refused(Refusal::Internal);
+    }
+    s.vregs.clear::<M>(f, choices.spared);
+    let points = read::<M>(f, sigs, s);
+    // `spare` has the registers of `f`.
+    if s.edges
+        .sink::<M>(f, sigs, &s.order, &s.vregs, &s.names, spare)
+        && vregs::fits(spare)
+        && shape::fits::<M>(spare, sigs)
+    {
+        let points = read::<M>(spare, sigs, s);
+        return search::<M>(spare, sigs, choices, counts, points, out, s);
+    }
+    search::<M>(f, sigs, choices, counts, points, out, s)
+}
+
+/// The first round finds the clusters of what it spills, and writes nothing if it finds any. Spills
+/// and reservations carry over from one round to the next.
+fn search<M: Machine>(
+    f: &FuncOf<M>,
+    sigs: &Signatures,
+    choices: Choices,
+    counts: &[u8],
+    points: u32,
+    out: &mut FuncOf<M>,
+    s: &mut Scratch,
+) -> Outcome
+    requires {
+        Shaped f.now
+        × Calls sigs.now f.now
+        × Numbered f.now s.old.order
+        × Ranged s.old.vregs
+        × (points ≤ POINTS)
+        × Sized out.old
+        × ScratchSized s.old
+    }
+    ensures { Sized out.new × ScratchSized s.new }
+{
+    liveness::virtuals::<M>(
+        f,
+        sigs,
+        &s.names,
+        &mut s.order,
+        &mut s.vregs,
+        &mut s.liveness,
+    );
+    if s.vregs.full || s.names.full {
+        return refused(Refusal::TooLarge);
+    }
+    begin::<M>(f, sigs, points, s);
+    liveness::base::vacate::<M>(f, sigs, &s.order, choices.base, &mut s.fixed);
+    s.splitter
+        .survey::<M>(f, sigs, &s.order, choices.splits, counts);
+    coalesce::coalesce(
+        f,
+        &s.order,
+        &s.splitter.regions,
+        &mut s.turns,
+        &mut s.cursors,
+        &mut s.vregs,
+    );
+    constants::fill::<M>(f, &s.names, &mut s.vregs);
+    costs::fill::<M>(f, sigs, &s.names, &s.splitter.regions, &mut s.vregs);
+    s.splitter.fill::<M>(f, sigs, &s.order, &s.vregs, &s.names);
+    s.hinted.clear(points);
+    assign::prepare(&mut s.vregs, &s.fixed, &mut s.hinted, &mut s.queue);
+    let mut ends = SlotEnds {
+        gprs: M::first_virtual(),
+        xmms: M::first_virtual(),
+    };
+    let mut spread = 0;
+    for round in 0..MAX_ROUNDS {
+        spread |= rewrite::spread(round, points, spread, &mut s.reserved, &mut s.fixed);
+        assign_registers(f.nblocks, points, s);
+        s.queue.slots(points, &mut s.vregs, &mut s.slots, &mut ends);
+        if round == 0 {
+            s.clusters.fill::<M>(f, sigs, &s.order, &s.vregs, &s.names);
+            s.clusters.queue(&s.splitter);
+        }
+        if (round > 0 || s.clusters.nkeys == 0) && rewrite::rewrite::<M>(f, sigs, ends, out, s) {
+            s.sweep.run::<M>(sigs, &s.order, s.vregs.files, out);
+            return finished(out);
+        }
+    }
+    refused(Refusal::SearchRefused)
+}

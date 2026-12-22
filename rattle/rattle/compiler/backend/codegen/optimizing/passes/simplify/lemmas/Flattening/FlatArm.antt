@@ -1,0 +1,451 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arm of a flat block: its head lines ran in the flat block, what it reads stands there or
+-- among its own lines.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, Line, call, graph, line_of, plain
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify.specs.Flattening use Cheap, NoPhiMove, speculated, writes_phi
+from Rattle.simplify.specs.Lemmas.Flattening.FlatEnd use Head, h_fits, h_line, h_nil, h_nop
+from Rattle.simplify.specs.Lemmas.Flattening.FlatOnce use Line-plain
+from Rattle.simplify.specs.Lemmas.Flattening.FlatPlace use spec_view
+from Rattle.simplify.specs.Lemmas.Flattening.FlatReads use line_view
+from Rattle.simplify.specs.Lemmas.Flattening.FlatRows use at_mem
+from Rattle.simplify.specs.Lemmas.Flattening.FlatShape use phi_none, total_pure
+from Rattle.simplify.specs.Lemmas.Flattening.FlatStand use Above-view, regs_of_lem
+from Rattle.simplify.specs.View use order_of, parent_of, phi_of
+from Rattle.simplify.types use analyses-Analyses as Analyses, ssa-roles-Roles as Roles
+from Rattle.simplify_theory.specs.Uses use All, inputs, line_inputs, output
+from Rattle.walk_theory.specs.Defined use Before, Scoped, pure_out, regs_of_all, same_fact
+from Rattle.walk_theory.specs.Facts use Fact, is
+from Rattle.walk_theory.specs.Formed use LineAt, Names, Starts, WrittenAt, line, param, skeleton
+from Rattle.walk_theory.specs.Lemmas.Defined use all_of
+from Rattle.walk_theory.specs.Lemmas.Frames use Computes
+from Rattle.walk_theory.specs.Lemmas.Lines use Pure-of, only_one, writes_one
+from Rattle.walk_theory.specs.Walked use Above, Tree, Visible, writes, ◌∈◌
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], map, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_move_line : Line → Bool
+is_move_line (plain (Inst.Move d s)) = true
+is_move_line (plain Inst.Nop) = false
+is_move_line (plain (Inst.Bin v₁ v₂ v₃ v₄ v₅)) = false
+is_move_line (plain (Inst.Div v₁ v₂ v₃ v₄ v₅)) = false
+is_move_line (plain (Inst.Un v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.Zext v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.Sext v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.AssumeFits v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.AssumeIs v₂ v₃ v₁)) = false
+is_move_line (plain (Inst.Set v₁ v₂)) = false
+is_move_line (plain (Inst.Select v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.Lea v₁ v₂)) = false
+is_move_line (plain (Inst.Load v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.Store v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.Copy v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.Bulk v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.FloatBin v₁ v₂ v₃ v₄ v₅)) = false
+is_move_line (plain (Inst.Three v₁ v₃ v₄ v₅ v₂)) = false
+is_move_line (plain (Inst.Block v₁ hi v₃ v₄ v₅ v₂)) = false
+is_move_line (plain (Inst.Lanes v₁ v₂ v₃ v₄ v₅)) = false
+is_move_line (plain (Inst.Address v₃ v₂)) = false
+is_move_line (plain (Inst.FloatNeg v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.IntToFloat v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.FloatToInt v₁ v₂ v₃ v₄)) = false
+is_move_line (plain (Inst.FloatToFloat v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.Call v₁ v₂ v₃)) = false
+is_move_line (plain (Inst.Havoc v₁)) = false
+is_move_line (call g args results) = false
+
+mod _ (f₀ : Func) (roles : Roles) (a : Analyses)
+    (Fs : Scoped (graph f₀) (phi_of roles) (order_of a) (parent_of a)) (b w k : ℕ)
+    (Arm-in : w ∈ order_of a) (pos : 0 < w) (par : parent_of a w ≡ some b)
+    (stands_b : (r q : ℕ)
+      → phi_of roles r ≡ none
+      → WrittenAt (graph f₀) (phi_of roles) (order_of a) r b (some q)
+      → q < k) where
+  -- what a line of the arm reads: an earlier line of the arm wrote it, or it stands before the
+  -- block's row k
+  pub arm_read : (j r : ℕ) (x : Line) (o : Operand)
+      → LineAt (graph f₀) w j x
+      → ¬ Starts (graph f₀) (phi_of roles) w x
+      → o ∈ line_inputs x
+      → Names o r
+      → ((j₂ : ℕ) × (j₂ < j)
+          × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j₂)
+          × (phi_of roles r ≡ none))
+        ⊎ Before (graph f₀) (phi_of roles) (order_of a) (parent_of a) b k r
+  arm_read j r x o line_x no_start m nm =
+      let (free, v) = Fs.reads w j r x o Arm-in line_x no_start m nm in
+      let (a₀, w₀, W, ab, lt) = v in by a₀ w₀ W ab lt free
+    where
+      by : (a₀ : ℕ) (w₀ : Option ℕ)
+          → WrittenAt (graph f₀) (phi_of roles) (order_of a) r a₀ w₀
+          → Above (skeleton (parent_of a)) a₀ w
+          → (a₀ ≡ w → (q : ℕ) → w₀ ≡ some q → q < j)
+          → phi_of roles r ≡ none
+          → ((j₂ : ℕ) × (j₂ < j)
+              × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j₂)
+              × (phi_of roles r ≡ none))
+            ⊎ Before (graph f₀) (phi_of roles) (order_of a) (parent_of a) b k r
+      by a₀ w₀ (param m₀) ab lt free = elim (Above-view ab) [
+        | inl e ↦ absurd (omega e)
+        | inr st ↦
+            let same_p : st.parent ≡ b = some-injective _ b (sym st.of ∙ par) in
+            elim (Above-view (rw same_p at st.above)) [
+              | inl e ↦ inr (free, (0, none, param m₀, inr (e, λ n u. absurd (none-ne-some n u))))
+              | inr st₂ ↦ inr (free, (0, none, param m₀, inl st₂))
+            ]
+      ]
+      by a₀ w₀ (line {b = a₁} {i = q} {x = x₁} m₀ row₀ wrote) ab lt free = elim (Above-view ab) [
+        | inl e ↦ inl (q, lt e q refl,
+            subst (λ (z : ℕ). WrittenAt (graph f₀) (phi_of roles) (order_of a) r z (some q)) e
+              (line m₀ row₀ wrote),
+            free)
+        | inr st ↦
+            let same_p : st.parent ≡ b = some-injective _ b (sym st.of ∙ par) in
+            let W = line {b = a₁} {i = q} {x = x₁} m₀ row₀ wrote in
+            elim (Above-view (rw same_p at st.above)) [
+              | inl e ↦
+                  let less : q < k = stands_b r q free (
+                    subst (λ (z : ℕ). WrittenAt (graph f₀) (phi_of roles) (order_of a) r z (some q))
+                      e W) in
+                  inr (free, (a₁, some q, W,
+                    inr (e, λ n u. subst (λ (z : ℕ). z < k) (some-injective q n u) less)))
+              | inr st₂ ↦ inr (free, (a₁, some q, W, inl st₂))
+            ]
+      ]
+
+  -- two lines of one row are one
+  row_one : (j : ℕ) (x y : Line) → LineAt (graph f₀) w j x → LineAt (graph f₀) w j y → x ≡ y
+  row_one j x y (c, at, e) (c₂, at₂, e₂) =
+      let same : c ≡ c₂ = some-injective c c₂ (sym at ∙ at₂) in
+      some-injective x y (sym e ∙ subst (λ (v : Code). get_elem? v.0 j ≡ some y) (sym same) e₂)
+
+  -- what is written at a row of the arm is what that row's line writes
+  written_row_at : (v r j : ℕ) (x : Line)
+      → v ≡ w
+      → LineAt (graph f₀) w j x
+      → WrittenAt (graph f₀) (phi_of roles) (order_of a) r v (some j)
+      → r ∈ writes x
+  written_row_at v r j x same line_x (line {b = a₁} {i = q} {x = x₁} m₀ row₀ wrote) =
+      rw (row_one j x x₁ line_x (subst (λ (u : ℕ). LineAt (graph f₀) u j x₁) same row₀)) wrote
+
+  written_row : (r j : ℕ) (x : Line)
+      → LineAt (graph f₀) w j x
+      → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+      → r ∈ writes x
+  written_row r j x line_x h = written_row_at w r j x refl line_x h
+
+  mod _ (T : Tree) (K : List Fact)
+      (seenK : (r : ℕ)
+        → Before (graph f₀) (phi_of roles) (order_of a) (parent_of a) b k r
+        → Visible T b K (same_fact r))
+      (rows : List Inst)
+      (line_at_lem : (j : ℕ) (x : Inst)
+        → get_elem? rows j ≡ some x
+        → LineAt (graph f₀) w j (line_of f₀ x))
+      (cheap : (z : Inst) → z ∈ rows → Cheap roles z)
+      (tell : (j d : ℕ) (z : Inst)
+        → get_elem? rows j ≡ some z
+        → pure_out (speculated z) ≡ some d
+        → writes_phi roles z ≡ false
+        → is d (speculated z) ∈ K) where
+    pub record Heads (ds : List ℕ) (xs : List Line) (top : ℕ) : Type 0 where
+      pub ds₂ : List ℕ
+      pub head : Head T b K ds xs ds₂
+      pub all_in : (r j : ℕ)
+          → j < top
+          → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+          → phi_of roles r ≡ none
+          → r ∈ ds₂
+      pub all-at : (r : ℕ)
+          → r ∈ ds₂
+          → (j : ℕ) × (j < top)
+            × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+            × (phi_of roles r ≡ none)
+
+    read_ok : (q r : ℕ) (ds : List ℕ) (x : Line) (o : Operand)
+        → LineAt (graph f₀) w q x
+        → ¬ Starts (graph f₀) (phi_of roles) w x
+        → o ∈ line_inputs x
+        → Names o r
+        → ((r₂ j : ℕ)
+            → j < q
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) r₂ w (some j)
+            → phi_of roles r₂ ≡ none
+            → r₂ ∈ ds)
+        → (r ∈ ds) ⊎ Visible T b K (same_fact r)
+    read_ok q r ds x o line_x ns m nm in_ds = elim (arm_read q r x o line_x ns m nm) [
+      | inl u ↦ let (j₂, less, W, free) = u in inl (in_ds r j₂ less W free)
+      | inr u ↦ inr (seenK r u)
+    ]
+
+    -- a line that comes after the others of the head writes none of their registers
+    new_reg : (q d : ℕ) (ds : List ℕ)
+        → phi_of roles d ≡ none
+        → WrittenAt (graph f₀) (phi_of roles) (order_of a) d w (some q)
+        → ((r : ℕ)
+            → r ∈ ds
+            → (j : ℕ) × (j < q)
+              × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+              × (phi_of roles r ≡ none))
+        → All (λ r. ¬ (r ≡ d)) ds
+    new_reg q d ds free W at_ds = all_of _ ds λ r m e.
+        let (j, less, W₂, f₂) = at_ds r m in
+        let o =
+          Fs.once d w w (some j) (some q) free
+            (subst (λ (z : ℕ). WrittenAt (graph f₀) (phi_of roles) (order_of a) z w (some j)) e W₂)
+            W in
+        let same : j ≡ q = some-injective j q o.1 in omega
+
+    head_step : (q d : ℕ) (ds : List ℕ) (x : Line)
+        → LineAt (graph f₀) w q x
+        → writes x ≡ d ∷ []
+        → phi_of roles d ≡ none
+        → ((r j : ℕ)
+            → j < q
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+            → phi_of roles r ≡ none
+            → r ∈ ds)
+        → (r j : ℕ) → j < q + 1
+        → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+        → phi_of roles r ≡ none
+        → r ∈ d ∷ ds
+    head_step q d ds x line_x wr free in_ds r j l W f₂ = elim (ℕ_discrete j q) [
+      | yes e ↦
+          let wrote = written_row r q x line_x (
+            subst (λ (z : ℕ). WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some z)) e W) in
+          rw (only_one r d (rw wr at wrote)) (Memᴰ.head refl)
+      | no ne ↦ Memᴰ.tail (in_ds r j omega W f₂)
+    ]
+
+    Heads-done : (x : Inst) (xs : List Inst) (q : ℕ) (ds : List ℕ)
+        → Heads ds (line_of f₀ x ∷ map (line_of f₀) xs) ((q + 1) + length xs)
+        → Heads ds (map (line_of f₀) (x ∷ xs)) (q + length (x ∷ xs))
+    Heads-done x xs q ds h = record {
+      ds₂ = h.ds₂;
+      head = h.head;
+      all_in = λ r j l W f₂. h.all_in r j omega W f₂;
+      all-at = λ r m. let (j, l, W, f₂) = h.all-at r m in (j, omega, W, f₂);
+    }
+
+    Heads-nop : (xs : List Line) (top : ℕ) (ds : List ℕ)
+        → Heads ds xs top
+        → Heads ds (plain Inst.Nop ∷ xs) top
+    Heads-nop xs top ds R = record {
+      ds₂ = R.ds₂;
+      head = h_nop R.head;
+      all_in = R.all_in;
+      all-at = R.all-at;
+    }
+
+    Heads-Line : (x : Inst) (d : ℕ) (xs : List Line) (top : ℕ) (ds : List ℕ)
+        → Computes x
+        → output x ≡ some d
+        → is d x ∈ K
+        → All (λ r. (r ∈ ds) ⊎ Visible T b K (same_fact r)) (regs_of_all (inputs x))
+        → All (λ r. ¬ (r ≡ d)) ds
+        → Heads (d ∷ ds) xs top
+        → Heads ds (plain x ∷ xs) top
+    Heads-Line x d xs top ds comp out told reads apart R = record {
+      ds₂ = R.ds₂;
+      head = h_line x d comp out told reads apart R.head;
+      all_in = R.all_in;
+      all-at = R.all-at;
+    }
+
+    Heads-fits : (wd : Width) (d₀ a₀ : Reg) (xs : List Line) (top : ℕ) (ds : List ℕ)
+        → is d₀.id (Inst.Zext wd d₀ a₀) ∈ K
+        → (a₀.id ∈ ds) ⊎ Visible T b K (same_fact a₀.id)
+        → All (λ r. ¬ (r ≡ d₀.id)) ds
+        → Heads (d₀.id ∷ ds) xs top
+        → Heads ds (plain (Inst.AssumeFits wd d₀ a₀) ∷ xs) top
+    Heads-fits wd d₀ a₀ xs top ds told read apart R = record {
+      ds₂ = R.ds₂;
+      head = h_fits wd d₀ a₀ told read apart R.head;
+      all_in = R.all_in;
+      all-at = R.all-at;
+    }
+
+    -- what the walk of the rest is given, at a line that writes d
+    abbrev Rest : ℕ → ℕ → List ℕ → List Inst → Type 0
+    Rest q d ds xs = Heads (d ∷ ds) (map (line_of f₀) xs) ((q + 1) + length xs)
+
+    -- a line that ran ahead as it is
+    as_line : (x : Inst) (q d : ℕ) (ds : List ℕ) (xs : List Inst)
+        → get_elem? rows q ≡ some x
+        → writes_phi roles x ≡ false
+        → speculated x ≡ x
+        → pure_out x ≡ some d
+        → NoPhiMove roles x
+        → ((r j : ℕ)
+            → j < q
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+            → phi_of roles r ≡ none
+            → r ∈ ds)
+        → ((r : ℕ)
+            → r ∈ ds
+            → (j : ℕ) × (j < q)
+              × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+              × (phi_of roles r ≡ none))
+        → (phi_of roles d ≡ none
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) d w (some q)
+            → writes (line_of f₀ x) ≡ d ∷ []
+            → Rest q d ds xs)
+        → Heads ds (line_of f₀ x ∷ map (line_of f₀) xs) ((q + 1) + length xs)
+    as_line x q d ds xs row_q nf same pure nr in_ds at_ds more =
+        let line_x = line_at_lem q x row_q in
+        let (p, comp, out) = Pure-of x d pure in
+        let plain_x : line_of f₀ x ≡ plain x = elim (line_view f₀ x) [
+          | inl e ↦ e
+          | inr e ↦ absurd (none-ne-some d (sym e ∙ out))
+        ] in
+        let wr : writes (line_of f₀ x) ≡ d ∷ [] = rw plain_x (writes_one x d out) in
+        let f₃ = phi_none roles x d nf out in
+        let W : WrittenAt (graph f₀) (phi_of roles) (order_of a) d w (some q) =
+          line Arm-in line_x (rw wr (Memᴰ.head refl)) in
+        let told : is d x ∈ K =
+          subst (λ (v₂ : Inst). is d v₂ ∈ K) same (tell q d x row_q (rw same pure) nf) in
+        let ns : ¬ Starts (graph f₀) (phi_of roles) w (line_of f₀ x) = λ st.
+          let (n, (d₂, s, is_y, is_r, has)) = st in
+          none-ne-some (w, d₂.id)
+            (sym (nr d₂ s (Line-plain f₀ x (Inst.Move d₂ (Operand.Reg s)) is_y)) ∙ rw is_r has) in
+        let reads : All (λ r. (r ∈ ds) ⊎ Visible T b K (same_fact r)) (regs_of_all (inputs x)) =
+          all_of _ (regs_of_all (inputs x)) λ r m.
+            let (o, k₂, nm) = regs_of_lem (inputs x) r m in
+            read_ok q r ds (line_of f₀ x) o line_x ns (rw plain_x k₂) nm in_ds in
+        rw plain_x (
+          Heads-Line x d (map (line_of f₀) xs) ((q + 1) + length xs) ds comp out told reads
+            (new_reg q d ds f₃ W at_ds) (more f₃ W wr))
+
+    -- an AssumeFits that ran ahead as a Zext
+    as_fits : (wd : Width) (d₀ a₀ : Reg) (q : ℕ) (ds : List ℕ) (xs : List Inst)
+        → get_elem? rows q ≡ some (Inst.AssumeFits wd d₀ a₀)
+        → writes_phi roles (Inst.AssumeFits wd d₀ a₀) ≡ false
+        → ((r j : ℕ)
+            → j < q
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+            → phi_of roles r ≡ none
+            → r ∈ ds)
+        → ((r : ℕ)
+            → r ∈ ds
+            → (j : ℕ) × (j < q)
+              × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+              × (phi_of roles r ≡ none))
+        → (phi_of roles d₀.id ≡ none
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) d₀.id w (some q)
+            → Rest q d₀.id ds xs)
+        → Heads ds (plain (Inst.AssumeFits wd d₀ a₀) ∷ map (line_of f₀) xs) ((q + 1) + length xs)
+    as_fits wd d₀ a₀ q ds xs row_q nf in_ds at_ds more =
+        let x = Inst.AssumeFits wd d₀ a₀ in
+        let line_x = line_at_lem q x row_q in
+        let f₃ = phi_none roles x d₀.id nf refl in
+        let W : WrittenAt (graph f₀) (phi_of roles) (order_of a) d₀.id w (some q) =
+          line Arm-in line_x (Memᴰ.head refl) in
+        let told : is d₀.id (Inst.Zext wd d₀ a₀) ∈ K = tell q d₀.id x row_q refl nf in
+        let ns : ¬ Starts (graph f₀) (phi_of roles) w (line_of f₀ x) = λ st.
+          let (n, (d₂, s, is_y, is_r, has)) = st in
+          absurd (true≢false (sym (ap is_move_line is_y))) in
+        let read : (a₀.id ∈ ds) ⊎ Visible T b K (same_fact a₀.id) =
+          read_ok q a₀.id ds (line_of f₀ x) (Operand.Reg a₀) line_x ns (Memᴰ.head refl) refl
+            in_ds in
+        Heads-fits wd d₀ a₀ (map (line_of f₀) xs) ((q + 1) + length xs) ds told read
+          (new_reg q d₀.id ds f₃ W at_ds) (more f₃ W)
+
+    pub head_of : (xs : List Inst) (q : ℕ) (ds : List ℕ)
+        → ((n : ℕ) (z : Inst) → get_elem? xs n ≡ some z → get_elem? rows (q + n) ≡ some z)
+        → ((n : ℕ) (z : Inst) → get_elem? xs n ≡ some z → writes_phi roles z ≡ false)
+        → ((r j : ℕ)
+            → j < q
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+            → phi_of roles r ≡ none
+            → r ∈ ds)
+        → ((r : ℕ)
+            → r ∈ ds
+            → (j : ℕ) × (j < q)
+              × WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+              × (phi_of roles r ≡ none))
+        → Heads ds (map (line_of f₀) xs) (q + length xs)
+    head_of [] q ds at free in_ds at_ds = record {
+      ds₂ = ds;
+      head = h_nil;
+      all_in = λ r j l W f₂. in_ds r j omega W f₂;
+      all-at = λ r m. let (j, l, W, f₂) = at_ds r m in (j, omega, W, f₂);
+    }
+    head_of (x ∷ xs) q ds at free in_ds at_ds =
+        let e₀ : q + 0 ≡ q = omega in
+        let row_q : get_elem? rows q ≡ some x =
+          subst (λ (z : ℕ). get_elem? rows z ≡ some x) e₀ (at 0 x refl) in
+        let at₂ : (n : ℕ) (z : Inst)
+            → get_elem? xs n ≡ some z
+            → get_elem? rows ((q + 1) + n) ≡ some z =
+          λ n z u.
+            let s : q + suc n ≡ (q + 1) + n = omega in
+            subst (λ (v : ℕ). get_elem? rows v ≡ some z) s (at (suc n) z u) in
+        let free₂ : (n : ℕ) (z : Inst) → get_elem? xs n ≡ some z → writes_phi roles z ≡ false =
+          λ n z u. free (suc n) z u in
+        let nf = free 0 x refl in
+        let more : (d : ℕ)
+            → phi_of roles d ≡ none
+            → WrittenAt (graph f₀) (phi_of roles) (order_of a) d w (some q)
+            → writes (line_of f₀ x) ≡ d ∷ []
+            → Rest q d ds xs =
+          λ d f₃ W wr.
+            head_of xs (q + 1) (d ∷ ds) at₂ free₂
+              (head_step q d ds (line_of f₀ x) (line_at_lem q x row_q) wr f₃ in_ds)
+              λ r m. elim (Memᴰ.cases_cons m) [
+                | inl e ↦ (q, omega, rw e W, rw e f₃)
+                | inr n ↦ let (j, l, W₂, f₂) = at_ds r n in (j, omega, W₂, f₂)
+              ] in
+        Heads-done x xs q ds (elim (cheap x (at_mem rows q x row_q)) [
+          | inl nop ↦
+              let in_ds₂ : (r j : ℕ)
+                  → j < q + 1
+                  → WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some j)
+                  → phi_of roles r ≡ none
+                  → r ∈ ds =
+                λ r j l W f₂. elim (ℕ_discrete j q) [
+                  | yes e ↦ absurd (Memᴰ.not-nil (
+                        rw nop at (
+                          written_row r q (line_of f₀ x) (line_at_lem q x row_q) (
+                            subst
+                              (λ (z : ℕ).
+                                WrittenAt (graph f₀) (phi_of roles) (order_of a) r w (some z))
+                              e W))))
+                  | no ne ↦ in_ds r j omega W f₂
+                ] in
+              subst
+                (λ (v : Inst). Heads ds (line_of f₀ v ∷ map (line_of f₀) xs) ((q + 1) + length xs))
+                (sym nop)
+                (Heads-nop (map (line_of f₀) xs) ((q + 1) + length xs) ds (
+                  head_of xs (q + 1) ds at₂ free₂ in_ds₂
+                    λ r m. let (j, l, W, f₂) = at_ds r m in (j, omega, W, f₂)))
+          | inr u ↦ elim u [
+            | inl t ↦ absurd (true≢false (sym t ∙ nf))
+            | inr v ↦
+                let (wf, total, nr) = v in
+                elim (spec_view x) [
+                  | inl same ↦
+                      let (d, pure) = total_pure x (rw same at total) in
+                      as_line x q d ds xs row_q nf same pure nr in_ds at_ds (more d)
+                  | inr s₂ ↦
+                      let (wd, d₀, a₀, is_x, sp) = s₂ in
+                      subst
+                        (λ (v₂ : Inst).
+                          Heads ds (line_of f₀ v₂ ∷ map (line_of f₀) xs) ((q + 1) + length xs))
+                        (sym is_x)
+                        (as_fits wd d₀ a₀ q ds xs (rw is_x at row_q) (rw is_x at nf) in_ds at_ds
+                          λ f₃ W.
+                            subst (λ (v₂ : Inst). Rest q d₀.id ds xs) is_x
+                              (more d₀.id f₃ W (rw is_x refl)))
+                ]
+          ]
+        ])

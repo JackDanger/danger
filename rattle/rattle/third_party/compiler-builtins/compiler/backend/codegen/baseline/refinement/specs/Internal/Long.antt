@@ -1,0 +1,491 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- The code that `src/long.rt` and `src/long/bits.rt` emit.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Given, Is, Label, Nothing, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use bit
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Address, Alu, AluOp, And, Below, BelowOrEqual, Bits, BitsOp,
+    Cmov, Cmp, Condition, Div, Equal, Imul, Jump, JumpIf, Lzcnt, Mem, Mov, Mul, NotEqual, Or,
+    Popcnt, R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Reg, Register, Rsi, Sbb, Set, Shift,
+    ShiftImm, Shl, Shr, Sub, Tzcnt, Xor
+from Rattle.x64_refinement.specs.Internal.Call use WordOf
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    IsScalar, JumpWhen, LoadWord, Never, Spill, StoreScalar, StoreWord, Using, as_scalar, has_sign,
+    operand_repr, small, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, an_int, below, deeper, home, is_long, is_signed_long, local_repr, plus
+from Rattle.x64_refinement.specs.Internal.Number.Float use Mask, SetBit
+from Rattle.x64_refinement.specs.Internal.Number.Integer use
+    CarrylessProduct, Funnel, MoveByMask, Ordering, Reverse, SignOf, all_ones, less
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Mode, Operand, UnaryOp, abs, add, bit_and, bit_deposit, bit_extract, bit_nand,
+    bit_or, bit_xor, carryless_mul, count_ones, div, eq, ge, gt, le, leading_zeros, lt, mul, ne,
+    neg, rem, reverse_bits, rotate_left, rotate_right, saturating, shl, shr, strict, sub,
+    swap_bytes, three_way, trailing_zeros, u64
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+
+-- ## In registers
+
+abbrev pub StorePair : (to : Address) → Fragment
+StorePair to = StoreWord to Rax ▹ StoreWord (plus to 8) Rdx
+
+abbrev pub LoadPair : (from : Address) → Fragment
+LoadPair from = Is (Mov Rax (Mem from)) ▹ Is (Mov Rdx (Mem (plus from 8)))
+
+abbrev pub JumpIfLong : (key : ℕ) → Label → Fragment
+JumpIfLong key label =
+    LoadWord Rcx (word_at key 0)
+    ▹ LoadWord Rsi (word_at key 8)
+    ▹ Is (Alu Xor Rcx (Reg Rax))
+    ▹ Is (Alu Xor Rsi (Reg Rdx))
+    ▹ Is (Alu Or Rcx (Reg Rsi))
+    ▹ RefersToLabel (JumpIf Equal) label
+
+abbrev pub InvertPair : Fragment
+InvertPair = Is (Alu Xor Rax all_ones) ▹ Is (Alu Xor Rdx all_ones)
+
+abbrev pub AddHalves : Fragment
+AddHalves = Is (Alu Add Rax (Reg Rdx)) ▹ Is (Mov Rdx (small 0))
+
+abbrev pub CountZeros : BitsOp → (first second : Register) → Fragment
+CountZeros operator first second =
+    Is (Bits operator first first)
+    ▹ Is (Bits operator second second)
+    ▹ Is (Mov Rcx (small 0))
+    ▹ Is (Alu Cmp first (small 64))
+    ▹ Is (Cmov NotEqual second Rcx)
+    ▹ AddHalves
+
+abbrev pub NegateIf : (low high sign : Register) → Fragment
+NegateIf low high sign =
+    Is (Alu Xor low (Reg sign))
+    ▹ Is (Alu Xor high (Reg sign))
+    ▹ Is (Alu Sub low (Reg sign))
+    ▹ Is (Alu Sbb high (Reg sign))
+
+abbrev pub OnPairs : (low high : AluOp) → Fragment
+OnPairs low high = Is (Alu low Rax (Reg R8)) ▹ Is (Alu high Rdx (Reg R9))
+
+abbrev pub MultiplyPairs : Fragment
+MultiplyPairs =
+    Is (Imul R9 (Reg Rax))
+    ▹ Is (Imul Rdx (Reg R8))
+    ▹ Is (Alu Add R9 (Reg Rdx))
+    ▹ Is (Mul R8)
+    ▹ Is (Alu Add Rdx (Reg R9))
+
+abbrev pub IsLess :
+    (to left_low left_high right_low right_high : Register) (signed : Bool) → Fragment
+IsLess to left_low left_high right_low right_high signed =
+    Is (Mov to (small 0))
+    ▹ Is (Mov Rcx (Reg left_high))
+    ▹ Is (Alu Cmp left_low (Reg right_low))
+    ▹ Is (Alu Sbb Rcx (Reg right_high))
+    ▹ Is (Set (less signed) to)
+
+abbrev pub TakeRightIf : Condition → Fragment
+TakeRightIf condition = Is (Cmov condition Rax R8) ▹ Is (Cmov condition Rdx R9)
+
+abbrev pub UseComparison : BinaryOp → Fragment
+UseComparison eq = SetBit Equal
+UseComparison ne = SetBit NotEqual
+UseComparison lt = SetBit Below
+UseComparison le = SetBit BelowOrEqual
+UseComparison gt = SetBit Above
+UseComparison ge = SetBit AboveOrEqual
+UseComparison three_way = Ordering false
+UseComparison (BinaryOp.min _) = TakeRightIf Above
+UseComparison (BinaryOp.max _) = TakeRightIf Below
+UseComparison _ = Never
+
+abbrev pub LongComparison : BinaryOp → (signed : Bool) → Fragment
+LongComparison operator signed =
+    IsLess Rsi R8 R9 Rax Rdx signed
+    ▹ IsLess Rdi Rax Rdx R8 R9 signed
+    ▹ Is (Alu Cmp Rsi (Reg Rdi))
+    ▹ UseComparison operator
+
+abbrev pub TakeSigns : (signed : Bool) → Fragment
+TakeSigns signed =
+    SignOf R10 Rdx signed ▹ SignOf R11 R9 signed ▹ NegateIf Rax Rdx R10 ▹ NegateIf R8 R9 R11
+
+abbrev pub ByOneWord : Fragment
+ByOneWord =
+    Is (Mov Rax (Reg Rdi))
+    ▹ Is (Mov Rdx (small 0))
+    ▹ Is (Div R8)
+    ▹ Is (Mov Rdi (Reg Rax))
+    ▹ Is (Mov Rax (Reg Rsi))
+    ▹ Is (Div R8)
+    ▹ Is (Mov Rsi (Reg Rdx))
+    ▹ Is (Mov Rdx (Reg Rdi))
+    ▹ Is (Mov Rdi (small 0))
+
+abbrev pub FlipCount : Fragment
+FlipCount = Is (Mov Rdx (small 63)) ▹ Is (Alu Sub Rdx (Reg Rcx)) ▹ Is (Mov Rcx (Reg Rdx))
+
+abbrev pub RaiseDivisor : Fragment
+RaiseDivisor =
+    Is (Bits Lzcnt Rcx R9)
+    ▹ Is (Shift Shl R9)
+    ▹ FlipCount
+    ▹ Is (Mov Rax (Reg R8))
+    ▹ Is (ShiftImm Shr Rax 1)
+    ▹ Is (Shift Shr Rax)
+    ▹ Is (Alu Add R9 (Reg Rax))
+
+abbrev pub HalveDividend : Fragment
+HalveDividend =
+    Is (Mov Rax (Reg Rsi))
+    ▹ Is (ShiftImm Shr Rax 1)
+    ▹ Is (Mov Rdx (Reg Rdi))
+    ▹ Is (ShiftImm Shl Rdx 63)
+    ▹ Is (Alu Add Rax (Reg Rdx))
+    ▹ Is (Mov Rdx (Reg Rdi))
+    ▹ Is (ShiftImm Shr Rdx 1)
+
+abbrev pub GuessQuotient : Fragment
+GuessQuotient =
+    Is (Div R9)
+    ▹ Is (Shift Shr Rax)
+    ▹ FlipCount
+    ▹ Is (Shift Shr R9)
+    ▹ Is (Alu Sub Rax (small 1))
+    ▹ Is (Alu Adc Rax (small 0))
+
+abbrev pub TakeProduct : Fragment
+TakeProduct =
+    Is (Mov Rcx (Reg Rax))
+    ▹ Is (Mul R8)
+    ▹ Is (Alu Sub Rsi (Reg Rax))
+    ▹ Is (Alu Sbb Rdi (Reg Rdx))
+    ▹ Is (Mov Rax (Reg Rcx))
+    ▹ Is (Imul Rax (Reg R9))
+    ▹ Is (Alu Sub Rdi (Reg Rax))
+
+abbrev pub TrySubtracting : Fragment
+TrySubtracting =
+    Is (Mov Rax (Reg Rcx))
+    ▹ Is (Alu Add Rax (small 1))
+    ▹ Is (Mov Rdx (small 0))
+    ▹ Is (Alu Sub Rsi (Reg R8))
+    ▹ Is (Alu Sbb Rdi (Reg R9))
+
+abbrev pub AddBack : Fragment
+AddBack = Is (Mov Rax (Reg Rcx)) ▹ Is (Alu Add Rsi (Reg R8)) ▹ Is (Alu Adc Rdi (Reg R9))
+
+abbrev pub DivideNaturals : Fragment
+DivideNaturals = WithLabel λ wide. WithLabel λ done.
+    Is (Mov Rsi (Reg Rax))
+    ▹ Is (Mov Rdi (Reg Rdx))
+    ▹ JumpWhen R9 NotEqual (small 0) wide
+    ▹ ByOneWord
+    ▹ RefersToLabel Jump done
+    ▹ Binds wide
+    ▹ RaiseDivisor
+    ▹ HalveDividend
+    ▹ GuessQuotient
+    ▹ TakeProduct
+    ▹ TrySubtracting
+    ▹ RefersToLabel (JumpIf AboveOrEqual) done
+    ▹ AddBack
+    ▹ Binds done
+
+abbrev pub DivideMagnitudes : (signed : Bool) → Fragment
+DivideMagnitudes signed = TakeSigns signed ▹ DivideNaturals
+
+abbrev pub is_saturating : Mode → Bool
+is_saturating saturating = true
+is_saturating _ = false
+
+abbrev pub SaturateQuotient : Fragment
+SaturateQuotient =
+    SignOf R8 Rdx true
+    ▹ Is (Alu Xor R10 all_ones)
+    ▹ Is (Alu And R8 (Reg R10))
+    ▹ Is (Mov R9 (Reg R8))
+    ▹ OnPairs Add Adc
+
+abbrev pub LongQuotient : Mode → (signed : Bool) → Fragment
+LongQuotient mode signed =
+    DivideMagnitudes signed
+    ▹ Is (Alu Xor R10 (Reg R11))
+    ▹ NegateIf Rax Rdx R10
+    ▹ When (signed && is_saturating mode) SaturateQuotient
+
+abbrev pub LongRemainder : (signed : Bool) → Fragment
+LongRemainder signed =
+    DivideMagnitudes signed ▹ Is (Mov Rax (Reg Rsi)) ▹ Is (Mov Rdx (Reg Rdi)) ▹ NegateIf Rax Rdx R10
+
+abbrev pub MoveWordBy : (mask : Register) (deposits : Bool) (to : Register) → Fragment
+MoveWordBy mask deposits to = Is (Mov Rcx (Reg mask)) ▹ MoveByMask deposits ▹ Is (Mov to (Reg Rax))
+
+-- ## In temporaries of four words
+
+abbrev pub widened : (depth : ℕ) → ℕ
+widened depth = deeper depth 32 8
+
+-- The temporary that is taken at this depth.
+abbrev pub four_words : (depth : ℕ) → Address
+four_words depth = below Rbp (widened depth)
+
+abbrev pub nth_word : Address → (index : ℕ) → Address
+nth_word words index = plus words (index * 8)
+
+abbrev pub OnWord : (first rest : AluOp) (to from : Address) (index : ℕ) → Fragment
+OnWord first rest to from index =
+    Is (Mov Rax (Mem (nth_word to index)))
+    ▹ Is (Alu (cond (eqb index 0) first rest) Rax (Mem (nth_word from index)))
+    ▹ StoreWord (nth_word to index) Rax
+
+abbrev pub OnWords : (first rest : AluOp) (to from : Address) (count : ℕ) → Fragment
+OnWords first rest to from count = ForEach count (OnWord first rest to from)
+
+abbrev pub MultiplyWords : (carries : Bool) → Fragment
+MultiplyWords carries = cond carries (Is (Mul Rcx)) CarrylessProduct
+
+abbrev pub AddPartialProduct :
+    (carries : Bool) (left right total part : Address) (i j : ℕ) → Fragment
+AddPartialProduct carries left right total part i j =
+    Is (Mov Rax (Mem (plus left (8 * i))))
+    ▹ Is (Mov Rcx (Mem (plus right (8 * j))))
+    ▹ MultiplyWords carries
+    ▹ StorePair part
+    ▹ OnWords (cond carries Add Xor) (cond carries Adc Xor) (plus total (8 * (i + j))) part
+        (4 - i - j)
+
+abbrev pub factor_words : (carries : Bool) → ℕ
+factor_words carries = cond carries 4 2
+
+abbrev pub AddRow : (carries : Bool) (left right total part : Address) (i : ℕ) → Fragment
+AddRow carries left right total part i =
+    ForEach (min (factor_words carries) (4 - i)) (AddPartialProduct carries left right total part i)
+
+abbrev pub WrapLongAndTest : (exact : Address) (signed : Bool) → Fragment
+WrapLongAndTest exact signed =
+    LoadPair exact
+    ▹ SignOf Rsi Rdx signed
+    ▹ Is (Mov Rdi (Reg Rsi))
+    ▹ Is (Alu Xor Rsi (Mem (plus exact 16)))
+    ▹ Is (Alu Xor Rdi (Mem (plus exact 24)))
+    ▹ Is (Alu Or Rsi (Reg Rdi))
+
+-- `signed` is the type's, and `read_signed` says how the four words are read.
+abbrev pub NarrowLong : (exact : Address) → Mode → (signed read_signed : Bool) → Fragment
+NarrowLong exact saturating signed read_signed =
+    Is (Mov Rcx (Mem (plus exact 24)))
+    ▹ SignOf R8 Rcx read_signed
+    ▹ Is (Alu Xor R8 all_ones)
+    ▹ Is (Mov R9 (Reg R8))
+    ▹ Mask Xor R9 (cond signed (2 ^ 63) 0)
+    ▹ WrapLongAndTest exact signed
+    ▹ TakeRightIf NotEqual
+NarrowLong exact _ _ _ = LoadPair exact
+
+abbrev pub ClearPair : (to : Address) → Fragment
+ClearPair to = Is (Mov Rax (small 0)) ▹ Is (Mov Rdx (small 0)) ▹ StorePair to
+
+-- Where `Combine` leaves its result.
+abbrev pub combined : (depth : ℕ) → BinaryOp → (left : Address) → Address
+combined _ (add _) left = left
+combined _ (sub _) left = left
+combined depth _ _ = four_words depth
+
+-- The depth after `Combine`, and after `ExactLong`.
+abbrev pub combined_depth : (depth : ℕ) → BinaryOp → ℕ
+combined_depth depth (add _) = depth
+combined_depth depth (sub _) = depth
+combined_depth depth _ = widened (widened depth)
+
+abbrev pub exact_depth : (depth : ℕ) → BinaryOp → ℕ
+exact_depth depth = combined_depth (widened (widened depth))
+
+abbrev pub is_shl : BinaryOp → Bool
+is_shl (shl _) = true
+is_shl _ = false
+
+abbrev pub is_shr : BinaryOp → Bool
+is_shr (shr _) = true
+is_shr _ = false
+
+abbrev pub goes_left : BinaryOp → Bool
+goes_left (shl _) = true
+goes_left rotate_left = true
+goes_left _ = false
+
+mod _ (plan : Plan) where
+  abbrev pub is_long_operand : Operand → Bool
+  is_long_operand source = is_long plan.shapes (operand_repr plan source)
+
+  abbrev pub is_signed_operand : Operand → Bool
+  is_signed_operand source =
+      let repr = operand_repr plan source in
+      cond (is_long_operand source) (is_signed_long plan.shapes repr) (has_sign (as_scalar repr))
+
+  abbrev pub LoadLong : (low high : Register) → Operand → Fragment
+  LoadLong low high source =
+      let repr = operand_repr plan source in
+      WordOf plan low source 0
+      ▹ cond (is_long_operand source) (WordOf plan high source 8)
+          (Given (IsScalar repr) (SignOf high low (has_sign (as_scalar repr))))
+
+  abbrev pub StoreLong : Local → Fragment
+  StoreLong local =
+      cond (is_long plan.shapes (local_repr plan local)) (StorePair (home plan local))
+        (StoreScalar plan local)
+
+  abbrev pub Widen : (depth : ℕ) (signed : Bool) → Fragment
+  Widen depth signed =
+      Using plan (widened depth) Nothing
+      ▹ StorePair (four_words depth)
+      ▹ SignOf Rsi Rdx signed
+      ▹ StoreWord (plus (four_words depth) 16) Rsi
+      ▹ StoreWord (plus (four_words depth) 24) Rsi
+
+  abbrev pub WidenOperand : (depth : ℕ) → Operand → Fragment
+  WidenOperand depth source = LoadLong Rax Rdx source ▹ Widen depth (is_signed_operand source)
+
+  abbrev pub LongFunnel : (depth : ℕ) (to_the_left : Bool) (both : Address) → Fragment
+  LongFunnel depth to_the_left both =
+      let three = record both { base = Rsi } in
+      Is (Mov Rsi (Reg Rcx))
+      ▹ Is (ShiftImm Shr Rsi 6)
+      ▹ Is (Alu Xor Rsi (small (bit to_the_left)))
+      ▹ Is (ShiftImm Shl Rsi 3)
+      ▹ Is (Alu Add Rsi (Reg Rbp))
+      ▹ Spill plan depth Rcx
+      ▹ LoadPair (plus three 8)
+      ▹ Funnel to_the_left (an_int u64)
+      ▹ Is (Mov Rdi (Reg Rax))
+      ▹ Is (Mov Rcx (Mem (below Rbp (deeper depth 8 8))))
+      ▹ LoadPair three
+      ▹ Funnel to_the_left (an_int u64)
+      ▹ Is (Mov Rdx (Reg Rdi))
+
+  abbrev pub LongShift : (depth : ℕ) → BinaryOp → (signed : Bool) → Fragment
+  LongShift depth operator signed =
+      Widen depth signed
+      ▹ When (not (is_shr operator)) (StorePair (plus (four_words depth) 16))
+      ▹ When (is_shl operator) (ClearPair (four_words depth))
+      ▹ LongFunnel (widened depth) (goes_left operator) (four_words depth)
+
+  abbrev pub ShiftByRight : (depth : ℕ) → BinaryOp → (signed : Bool) → Fragment
+  ShiftByRight depth operator signed =
+      Is (Mov Rcx (Reg R8)) ▹ Is (Alu And Rcx (small 127)) ▹ LongShift depth operator signed
+
+  abbrev pub LongDeposit : (depth : ℕ) (value : Operand) → Fragment
+  LongDeposit depth value =
+      MoveWordBy R8 true R10
+      ▹ LoadLong Rax Rdx value
+      ▹ Is (Bits Popcnt Rcx R8)
+      ▹ LongShift depth (shr strict) false
+      ▹ MoveWordBy R9 true Rdx
+      ▹ Is (Mov Rax (Reg R10))
+
+  abbrev pub LongExtract : (depth : ℕ) (value : Operand) → Fragment
+  LongExtract depth value =
+      MoveWordBy R8 false R10
+      ▹ WordOf plan Rax value 8
+      ▹ MoveWordBy R9 false Rax
+      ▹ Is (Mov Rdx (small 0))
+      ▹ Is (Bits Popcnt Rcx R8)
+      ▹ LongShift depth (shl strict) false
+      ▹ Is (Alu Or Rax (Reg R10))
+
+  -- Its result is in `four_words depth`.
+  abbrev pub LongProduct : (depth : ℕ) (left right : Address) (carries : Bool) → Fragment
+  LongProduct depth left right carries =
+      Is (Mov Rax (small 0))
+      ▹ Is (Mov Rdx (small 0))
+      ▹ Widen depth false
+      ▹ Widen (widened depth) false
+      ▹ ForEach (factor_words carries)
+          (AddRow carries left right (four_words depth) (four_words (widened depth)))
+
+  abbrev pub Combine : (depth : ℕ) → BinaryOp → (left right : Address) → Fragment
+  Combine _ (add _) left right = OnWords Add Adc left right 4
+  Combine _ (sub _) left right = OnWords Sub Sbb left right 4
+  Combine depth (mul _) left right = LongProduct depth left right true
+  Combine depth _ left right = LongProduct depth left right false
+
+  -- `exact_long` emits the first of these and gives the second.
+  abbrev pub ExactLong : (depth : ℕ) → BinaryOp → (left right : Operand) → Fragment
+  ExactLong depth operator left right =
+      WidenOperand depth left
+      ▹ WidenOperand (widened depth) right
+      ▹ Combine (widened (widened depth)) operator (four_words depth) (four_words (widened depth))
+
+  abbrev pub exact_words : (depth : ℕ) → BinaryOp → Address
+  exact_words depth operator = combined (widened (widened depth)) operator (four_words depth)
+
+  abbrev pub Saturate :
+      (depth : ℕ) → BinaryOp → (signed read_signed : Bool) (left right : Operand) → Fragment
+  Saturate depth operator signed read_signed left right =
+      ExactLong depth operator left right
+      ▹ NarrowLong (exact_words depth operator) saturating signed read_signed
+
+  abbrev pub CarrylessPairs : (depth : ℕ) (left right : Operand) → Fragment
+  CarrylessPairs depth left right =
+      ExactLong depth carryless_mul left right ▹ LoadPair (exact_words depth carryless_mul)
+
+  -- ## Operators
+
+  abbrev pub ReversePair : UnaryOp → Operand → Fragment
+  ReversePair operator source =
+      LoadLong Rdx Rax source ▹ Reverse operator Rax ▹ Reverse operator Rdx
+
+  -- The `match` in `long_unary`.
+  abbrev pub PairUnaryAs : (signed : Bool) (depth : ℕ) → UnaryOp → Operand → Fragment
+  PairUnaryAs _ _ UnaryOp.not _ = InvertPair
+  PairUnaryAs _ _ neg _ = Is (Mov Rcx all_ones) ▹ NegateIf Rax Rdx Rcx
+  PairUnaryAs signed depth (abs mode) _ =
+      SignOf Rcx Rdx true
+      ▹ NegateIf Rax Rdx Rcx
+      ▹ Widen depth false
+      ▹ NarrowLong (four_words depth) mode signed false
+  PairUnaryAs _ _ leading_zeros _ = CountZeros Lzcnt Rdx Rax
+  PairUnaryAs _ _ trailing_zeros _ = CountZeros Tzcnt Rax Rdx
+  PairUnaryAs _ _ count_ones _ = Is (Bits Popcnt Rax Rax) ▹ Is (Bits Popcnt Rdx Rdx) ▹ AddHalves
+  PairUnaryAs _ _ swap_bytes source = ReversePair swap_bytes source
+  PairUnaryAs _ _ reverse_bits source = ReversePair reverse_bits source
+  PairUnaryAs _ _ _ _ = Never
+
+  abbrev pub PairUnary : (depth : ℕ) → UnaryOp → Operand → Fragment
+  PairUnary depth operator source = PairUnaryAs (is_signed_operand source) depth operator source
+
+  abbrev pub LongUnary : (depth : ℕ) → UnaryOp → Operand → Fragment
+  LongUnary depth operator source = LoadLong Rax Rdx source ▹ PairUnary depth operator source
+
+  -- The `match` in `long_binary`.
+  abbrev pub PairBinary : (depth : ℕ) → BinaryOp → (signed : Bool) (left right : Operand) → Fragment
+  PairBinary depth (add saturating) signed left right =
+      Saturate depth (add saturating) signed signed left right
+  PairBinary depth (sub saturating) signed left right =
+      Saturate depth (sub saturating) signed true left right
+  PairBinary depth (mul saturating) signed left right =
+      Saturate depth (mul saturating) signed signed left right
+  PairBinary depth carryless_mul _ left right = CarrylessPairs depth left right
+  PairBinary _ (add _) _ _ _ = OnPairs Add Adc
+  PairBinary _ (sub _) _ _ _ = OnPairs Sub Sbb
+  PairBinary _ (mul _) _ _ _ = MultiplyPairs
+  PairBinary _ (div mode) signed _ _ = LongQuotient mode signed
+  PairBinary _ (rem _) signed _ _ = LongRemainder signed
+  PairBinary _ bit_and _ _ _ = OnPairs And And
+  PairBinary _ bit_or _ _ _ = OnPairs Or Or
+  PairBinary _ bit_xor _ _ _ = OnPairs Xor Xor
+  PairBinary _ bit_nand _ _ _ = OnPairs And And ▹ InvertPair
+  PairBinary depth bit_deposit _ left _ = LongDeposit depth left
+  PairBinary depth bit_extract _ left _ = LongExtract depth left
+  PairBinary depth (shl mode) signed _ _ = ShiftByRight depth (shl mode) signed
+  PairBinary depth (shr mode) signed _ _ = ShiftByRight depth (shr mode) signed
+  PairBinary depth rotate_left signed _ _ = ShiftByRight depth rotate_left signed
+  PairBinary depth rotate_right signed _ _ = ShiftByRight depth rotate_right signed
+  PairBinary _ operator signed _ _ = LongComparison operator signed
+
+  abbrev pub LongBinary : (depth : ℕ) → BinaryOp → (signed : Bool) (left right : Operand) → Fragment
+  LongBinary depth operator signed left right =
+      LoadLong Rax Rdx left ▹ LoadLong R8 R9 right ▹ PairBinary depth operator signed left right

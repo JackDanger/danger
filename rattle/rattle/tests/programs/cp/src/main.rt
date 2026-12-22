@@ -1,0 +1,99 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Copies the file `in` to the file `out`. `named` takes the paths as arguments.
+
+#![never_panics]
+
+use std::fs::logged::Logged;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
+
+fn can_copy(source: &Metadata, target: &Metadata) -> bool
+    ensures { result ≡ specs.can_copy source.now target.now }
+{
+    let is_same = source.dev() == target.dev() && source.ino() == target.ino();
+    !is_same && !source.is_dir()
+}
+
+/// Two paths may name one file, and then emptying the target would destroy the source.
+fn empty(from: &mut File, to: &mut File) -> io::Result<()>
+    requires claim { specs.IsClaim File-ghosts.allows }
+    requires opened { specs.JustOpened from.old.session to.old.session }
+    ensures stay { specs.IsSame from.old.session from.new.session × specs.IsSame to.old.session to.new.session }
+    ensures emptied {
+        specs.UnlessRefused result from.old.session.run to.new.session (specs.InStep from.new.session to.new.session)
+    }
+{
+    let source = Logged::metadata(from)?;
+    let target = Logged::metadata(to)?;
+    if !can_copy(&source, &target) {
+        return Err(io::Error::from(ErrorKind::InvalidInput));
+    }
+    Logged::set_len(to, 0)
+}
+
+/// A write may take only some of the bytes.
+fn write_all(to: &mut File, mut bytes: &[u8]) -> io::Result<()>
+    requires claim { specs.IsClaim File-ghosts.allows }
+    requires was_read { specs.ComesNext to.old.session bytes.now }
+    ensures stays { specs.IsSame to.old.session to.new.session }
+    ensures wrote {
+        specs.UnlessRefused result to.old.session.run to.new.session
+          (specs.Wrote to.old.session bytes.now to.new.session [])
+    }
+{
+    while bytes.len() > 0 {
+        let written = to.write(bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+fn copy_all(from: &mut File, to: &mut File) -> io::Result<()>
+    requires claim { specs.IsClaim File-ghosts.allows }
+    requires opened { specs.JustOpened from.old.session to.old.session }
+    ensures stay { specs.IsSame from.old.session from.new.session × specs.IsSame to.old.session to.new.session }
+    ensures copied {
+        specs.UnlessRefused result from.old.session.run to.new.session (specs.AtEnd from.new.session to.new.session)
+    }
+{
+    empty(from, to)?;
+
+    let mut buffer = [0; 4096];
+    loop {
+        let count = from.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        write_all(to, buffer.split_at(count).0)?;
+    }
+}
+
+/// Each `?` drops the files that are open, which closes them.
+fn copy() -> io::Result<()>
+    requires io { length io.old ≡ 0 }
+    always io { specs.Kept specs.Copying io.log }
+    ensures io { specs.Finished result (specs.progress this-call.ends io.new) }
+{
+    let mut from = File::open("in")?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true);
+    let mut to = options.open("out")?;
+    copy_all(&mut from, &mut to)?;
+    to.close()?;
+    Ok(())
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Kept specs.Copying io.log }
+    ensures io { specs.Exits result io.log }
+{
+    match copy() {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

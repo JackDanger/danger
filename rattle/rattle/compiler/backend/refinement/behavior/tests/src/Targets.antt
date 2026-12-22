@@ -1,0 +1,180 @@
+-- Given A's update, MIR runs `fetch_or` as `Contended.antt`'s loop on x86-64, and as its one step
+-- on a target that has it.
+
+from Prim.Native.Nat use bit_or, ℕ
+from RattleBehaviorTests.Contended use
+    Line, adding, broken, by_value, changing, fetching, finished, lines, loading, one_step_or,
+    polling, retrying, spawning, storing, trying
+from RattleBehaviorTests.Exploring use invocation_of
+from RattleDenotation.Denotation use by_tries, or_fault, run_rvalue
+from RattleDenotation.Operations use
+    AtomicOp, Builtin, Call, Op, atomic, atomic_load, on_world, update_if
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Syntax use BinaryOp, Intrinsic, Operand, Ty, acquire_release, fetch, intrinsic
+from RattleLanguage.Target use Target, little_endian, x86_64
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault, map_children, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, bind_assoc, fault-bind, generate_unique, iterate_unfold, pure-bind, root-generate,
+    root-node, root_injective, step-bind, trigger-bind
+from RattleTrees.Tree use Tree, generate, iterate, node, pure, root, step, trigger, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (x flag : Pointer) where
+  abbrev from : Line → Computation
+  from = generate (lines x flag)
+
+  abbrev setting_bit : Bytes → Bytes
+  setting_bit = changing λ n. bit_or n 1
+
+  abbrev on_x : (o : AtomicOp) → (Op ⊕ Call).Operation
+  on_x o = inl (on_world (atomic acquire_release o x 4))
+
+  -- ## The parts of `by_tries`
+
+  abbrev decides : (expected : ℕ) (found : Bytes) (n : ℕ) → Tree (Op ⊕ Call) (Bytes ⊎ Bytes)
+  decides expected found n = pure (cond (eqb n expected) (inr found) (inl found))
+
+  abbrev checks : (expected : ℕ) (found : Bytes) → Tree (Op ⊕ Call) (Bytes ⊎ Bytes)
+  checks expected found = or_fault (read_number little_endian 4 found) >>= decides expected found
+
+  abbrev attempts : (expected : ℕ) → Tree (Op ⊕ Call) (Bytes ⊎ Bytes)
+  attempts expected = trigger (on_x (update_if expected setting_bit)) >>= checks expected
+
+  abbrev one_round : (guess : Bytes) → Tree (Op ⊕ Call) (Bytes ⊎ Bytes)
+  one_round guess = or_fault (read_number little_endian 4 guess) >>= attempts
+
+  abbrev after_round : Bytes ⊎ Bytes → Computation
+  after_round result = again one_round result >>= λ _. from storing
+
+  abbrev in_mir : Line → Computation
+  in_mir loading = by_tries x86_64 acquire_release setting_bit x 4 >>= λ _. from storing
+  in_mir (trying expected) = attempts expected >>= after_round
+  in_mir (retrying expected) = step (attempts expected >>= after_round)
+  in_mir broken = node fault
+  in_mir line = from line
+
+  abbrev by_held : Option ℕ → (ℕ → Line) → Computation
+  by_held held then = in_mir (elim held [ some n ↦ then n | none ↦ broken ])
+
+  unless_broken : (held : Option ℕ) (first : ℕ → Tree (Op ⊕ Call) (Bytes ⊎ Bytes)) (then : ℕ → Line)
+      → ((n : ℕ) → held ≡ some n → (first n >>= after_round) ≡ in_mir (then n))
+      → (or_fault held >>= first >>= after_round) ≡ by_held held then
+  unless_broken (some n) first _ same =
+      ap (λ tree. tree >>= after_round) (pure-bind n first) ∙ same n refl
+  unless_broken none first _ _ =
+      ap (λ tree. tree >>= after_round) (fault-bind first) ∙ fault-bind after_round
+
+  goes_round : (guess : Bytes)
+      → (iterate one_round guess >>= λ _. from storing) ≡ in_mir (by_value guess trying broken)
+  goes_round guess =
+      ap (λ (tree : Tree (Op ⊕ Call) Bytes). tree >>= λ _. from storing)
+        (iterate_unfold one_round guess)
+      ∙ bind_assoc (one_round guess) (again one_round) (λ _. from storing)
+      ∙ unless_broken (read_number little_endian 4 guess) attempts trying λ _ _. refl
+
+  after_try : (found : Bytes) (n : ℕ) (wins : Bool)
+      → read_number little_endian 4 found ≡ some n
+      → after_round (cond wins (inr found) (inl found)) ≡ in_mir (cond wins storing (retrying n))
+  after_try found _ true _ = pure-bind found λ _. from storing
+  after_try found _ false is_number =
+      step-bind (iterate one_round found) (λ _. from storing)
+      ∙ ap step (goes_round found ∙ ap (λ held. by_held held trying) is_number)
+
+  same_root :
+      (tree : Computation) (o : (Op ⊕ Call).Operation)
+      (first second : (Op ⊕ Call).Answer o → Computation)
+      → tree ≡ (trigger o >>= first)
+      → ((answer : (Op ⊕ Call).Answer o) → first answer ≡ second answer)
+      → root tree ≡ op o second
+  same_root _ o first second same each =
+      ap root (same ∙ trigger-bind o first) ∙ root-node (op o first) ∙ λ i.
+      op o λ answer. each answer i
+
+  follows : (line : Line) → root (in_mir line) ≡ map_children in_mir (lines x flag line)
+  follows loading =
+      same_root (in_mir loading) (on_x atomic_load)
+        (λ guess. iterate one_round guess >>= λ _. from storing)
+        (λ guess. in_mir (by_value guess trying broken))
+        (bind_assoc (trigger (on_x atomic_load)) (iterate one_round) λ _. from storing) goes_round
+  follows (trying expected) =
+      let o = on_x (update_if expected setting_bit) in
+      let then : ℕ → Line = λ n. cond (eqb n expected) storing (retrying n) in
+      same_root (in_mir (trying expected)) o (λ found. checks expected found >>= after_round)
+        (λ found. in_mir (by_value found then broken))
+        (bind_assoc (trigger o) (checks expected) after_round)
+        λ found.
+          unless_broken (read_number little_endian 4 found) (decides expected found) then
+            λ n is_number.
+              pure-bind (cond (eqb n expected) (inr found) (inl found)) after_round
+              ∙ after_try found n (eqb n expected) is_number
+  follows (retrying _) = root-node _
+  follows broken = root-node fault
+  follows spawning =
+      let same : (started : Bool)
+          → from (cond started polling finished) ≡ in_mir (cond started polling finished) =
+        elim [ true ↦ refl | false ↦ refl ] in
+      root-generate (lines x flag) spawning ∙ λ i.
+      op (inl (Builtin.spawn (invocation_of 1) 0)) λ started. same started i
+  follows polling =
+      let then : ℕ → Line = λ n. cond (eqb n 0) adding finished in
+      let either : (is_zero : Bool)
+          → from (cond is_zero adding finished) ≡ in_mir (cond is_zero adding finished) =
+        elim [ true ↦ refl | false ↦ refl ] in
+      let same : (held : Option ℕ)
+          → from (elim held [ some n ↦ then n | none ↦ broken ]) ≡ by_held held then =
+        elim [
+          | some n ↦ either (eqb n 0)
+          | none ↦
+              root_injective {t = from broken} {u = node fault}
+                (root-generate (lines x flag) broken ∙ sym (root-node fault))
+        ] in
+      root-generate (lines x flag) polling ∙ λ i.
+      op (inl (on_world (atomic acquire_release atomic_load flag 4)))
+        λ old. same (read_number little_endian 4 old) i
+  follows line = root-generate (lines x flag) line
+
+  -- ## A's code, by intrinsic and target
+
+  -- A ignores the result.
+  abbrev ors_then_stores : Target → Intrinsic → List Operand → Computation
+  ors_then_stores target name operands =
+      run_rvalue target (intrinsic name operands)
+        (some (op (on_x (fetching λ n. bit_or n 1)) λ _. some Value.unit))
+      >>= λ _. from storing
+
+  ignoring : (tree : Tree (Op ⊕ Call) Bytes)
+      → (tree >>= (λ _. pure Value.unit) >>= λ _. from storing) ≡ (tree >>= λ _. from storing)
+  ignoring tree = bind_assoc tree (λ _. pure Value.unit) (λ _. from storing) ∙ λ i.
+      tree >>= λ _. pure-bind Value.unit (λ _. from storing) i
+
+  in_one_step :
+      (trigger (on_x (fetching λ n. bit_or n 1)) >>= (λ _. pure Value.unit) >>= λ _. from storing)
+      ≡ from one_step_or
+  in_one_step =
+      let o = on_x (fetching λ n. bit_or n 1) in
+      ignoring (trigger o)
+      ∙ trigger-bind o (λ _. from storing)
+      ∙ root_injective {t = node (op o λ _. from storing)} {u = from one_step_or}
+          (root-node (op o λ _. from storing) ∙ sym (root-generate (lines x flag) one_step_or))
+
+  mod _ (ty : Ty) (operands : List Operand) where
+    fetch_loops_on_x86 :
+        ors_then_stores x86_64 (fetch BinaryOp.bit_or acquire_release ty) operands ≡ from loading
+    fetch_loops_on_x86 =
+        ignoring (by_tries x86_64 acquire_release setting_bit x 4)
+        ∙ generate_unique (lines x flag) in_mir follows loading
+
+    fetch_can_be_one_step :
+        ors_then_stores
+          (record x86_64 { has_fetch = λ _ _. true })
+          (fetch BinaryOp.bit_or acquire_release ty)
+          operands
+        ≡ from one_step_or
+    fetch_can_be_one_step = in_one_step

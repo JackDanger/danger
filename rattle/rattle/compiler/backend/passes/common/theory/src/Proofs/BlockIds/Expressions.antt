@@ -1,0 +1,629 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Expressions don't look at ids.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use
+    Action, Context, as_bits, as_bool, as_number, as_pointer, concrete, gives, has_type, performs,
+    type_layout, usize_value, with_layout
+from RattleDenotation.Expressions use
+    Locals, any_pointer, as_witness, callee_too_deep, cast_by, evaluate, gives_in, needed_align,
+    offset_by, part_too_deep, read, read_any, read_as, read_callee, read_generic, read_known,
+    read_pointee, unless_too_deep, with_bits, with_field, with_place
+from RattleDenotation.Intrinsics use
+    as_c_callee, as_callee, as_word, atomic_layout, atomically, fetched, in_one_block,
+    intrinsic_action, moved_by
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Op, abort, advise_file, atomic, atomic_load, atomic_store, call,
+    compare_exchange, fence, find_thread_local, map_file, on_memory, on_world, remap_pages, spawn,
+    swap, system_call, update, wait, wake
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use has_overlaid_fields, layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout, scalar_layout
+from RattleLanguage.MemoryOp use expose, find_exposed, find_static, load, map_pages, unmap_pages
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, reinterpreted_value, rounded_value, saturated_value,
+    truncated_value, unary_mode
+from RattleLanguage.Options use bind, only_if, repeat, traverse
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionRef, GenericArg, IntTy, Intrinsic, Local, Mode, Operand, Ordering, Place,
+    Rvalue, Ty, addr, address_of, advise_file, align_from, align_of, any_nan, atomic_load,
+    atomic_store, binary, bit_cast, black_box, c_function_pointer, can_fetch, cast, choose_bits,
+    compare_exchange, const_value, constant, construct, copy, deref, distance, element_of,
+    expose_provenance, extract, fence, fetch, field_of, from_table, function, function_pointer,
+    funnel_shl, funnel_shr, further, indirect, indirect_c, intrinsic, is_same, known, load,
+    map_file, map_pages, method, mul_add, offset, operand, prefetch, remap_pages, rounding_cast,
+    saturating_cast, select, size_from, size_of, spawn, spin_loop, static_pointer, swap,
+    system_call, table_part, table_pointer, thread_local_pointer, transmute, truncating_cast,
+    type_overflow, u32, u64, unaligned, unary, unmap_pages, variant_at, variant_of, wait, wake,
+    wide, with_addr, with_exposed_provenance
+from RattleLanguage.Target use has_intrinsic
+from RattleLanguage.Types use
+    Concrete, array_of, instantiate, maybe_uninit_of, scalar, simd_of, variants_of
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, Values, aggregate, any_bytes, bool, byte, from_values,
+    has_nan, have_nan, int, maybe_nan, next_value, no_provenance, no_values, ptr, to_block,
+    to_c_function, to_function, to_table, to_values, uninit, unit
+from RattleMirOptimizer.BlockIds use
+    KeepsApart, in_byte, in_pointer, in_provenance, in_value, in_values
+from RattleMirOptimizer.Proofs.BlockIds.Layouts use
+    Blind, layout_is_blind, read_number_stays, scalar_is_blind, union_value_moves, variant_alike
+from RattleMirOptimizer.Proofs.BlockIds.Operators use
+    Commuting, binary_moves, cast_moves, constant_moves, funnel_moves, mul_add_moves,
+    reinterpreted_moves, right_is_blind, rounded_moves, saturated_moves, truncated_moves,
+    unary_moves, wide_moves
+from RattleMirOptimizer.Proofs.BlockIds.Options use
+    Alike, Moved, as_is, both_none, both_some, by_alike, by_test, each_moves, either_way,
+    element_moves, equal, if_found, in_any_case, moves_to, same, together, unmoved, unmoved_path,
+    via, ◌>>=◌
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use
+    Commutes, choice_number, in_bytes, in_operation
+from RattleMirOptimizer.Proofs.BlockIds.Trees use in_answer
+from RattleTrees.Node use Arity, Choice, choose, op, ret, ω, ◌⊕◌
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, ◌≡◌
+
+pub data Acts (f : BlockId → BlockId) : Action → Action → Type 0 where
+  same_result : {a b : Value} → b ≡ in_value f a → Acts f (ret a) (ret b)
+  same_choice : (arity : Arity) {k l : Choice arity → Option Value}
+      → ((a b : Choice arity)
+          → choice_number arity b ≡ choice_number arity a
+          → Moved (in_value f) (k a) (l b))
+      → Acts f (choose arity k) (choose arity l)
+  same_operation :
+      (o : (Op ⊕ Call).Operation) (k : (Op ⊕ Call).Answer o → Option Value)
+      (l : (Op ⊕ Call).Answer (in_operation f o) → Option Value)
+      → Commutes f o
+      → ((a : (Op ⊕ Call).Answer o) → Moved (in_value f) (k a) (l (in_answer f o a)))
+      → Acts f (op o k) (op (in_operation f o) l)
+
+pub giving :
+    {f : BlockId → BlockId} {a b : Value} → b ≡ in_value f a → Alike (Acts f) (gives a) (gives b)
+giving e = both_some (same_result e)
+
+mod _ (f : BlockId → BlockId) where
+  pub copies_move : (v : Value) (n : ℕ)
+      → to_values (repeat n (in_value f v)) ≡ in_values f (to_values (repeat n v))
+  copies_move _ zero = refl
+  copies_move v (suc n) = ap (next_value (in_value f v)) (copies_move v n)
+
+  pub performing :
+      (o : Builtin) {k : BuiltinAnswer o → Option Value}
+      {l : (Op ⊕ Call).Answer (in_operation f (inl o)) → Option Value}
+      → Commutes f (inl o)
+      → ((a : BuiltinAnswer o) → Moved (in_value f) (k a) (l (in_answer f (inl o) a)))
+      → Alike (Acts f) (performs o k) (some (op (in_operation f (inl o)) l))
+  performing o {k} {l} commutes each = both_some (same_operation (inl o) k l commutes each)
+
+  choosing : {k l : ℕ → Option Value}
+      → ((n : ℕ) → Moved (in_value f) (k n) (l n))
+      → Alike (Acts f) (some (choose ω k)) (some (choose ω l))
+  choosing {k} {l} each =
+      both_some (same_choice ω λ a _ e. subst⁻¹ (λ n. Moved (in_value f) (k a) (l n)) e (each a))
+
+  pub values_move :
+      (list : List Value) → to_values (map (in_value f) list) ≡ in_values f (to_values list)
+  values_move [] = refl
+  values_move (first ∷ rest) = ap (next_value (in_value f first)) (values_move rest)
+
+  pub fields_move :
+      (values : Values) → from_values (in_values f values) ≡ map (in_value f) (from_values values)
+  fields_move no_values = refl
+  fields_move (next_value first rest) = ap (λ it. in_value f first ∷ it) (fields_move rest)
+
+  field_value_moves : (values : Values) (i : ℕ)
+      → Moved
+          (in_value f)
+          (get_elem? (from_values values) i)
+          (get_elem? (from_values (in_values f values)) i)
+  field_value_moves values i =
+      rw (fields_move values) (element_moves (in_value f) (from_values values) i)
+
+  pub pointer_moves : (v : Value) → Moved (in_pointer f) (as_pointer v) (as_pointer (in_value f v))
+  pointer_moves (ptr _) = moves_to refl
+  pointer_moves _ = both_none
+
+  pub bool_stays : (v : Value) → Moved unmoved (as_bool v) (as_bool (in_value f v))
+  bool_stays unit = same
+  bool_stays _ = same
+
+  pub bits_stay : (v : Value) → Moved unmoved (as_bits v) (as_bits (in_value f v))
+  bits_stay unit = same
+  bits_stay _ = same
+
+  pub number_stays :
+      (ty : IntTy) (v : Value) → Moved unmoved (as_number ty v) (as_number ty (in_value f v))
+  number_stays _ unit = same
+  number_stays _ _ = same
+
+  word_stays : (context : Context) (v : Value)
+      → Moved unmoved (as_word context v) (as_word context (in_value f v))
+  word_stays _ unit = same
+  word_stays _ _ = same
+
+  pub witness_stays : (v : Value) → Moved unmoved (as_witness v) (as_witness (in_value f v))
+  witness_stays (ptr record { provenance = no_provenance; .. }) = same
+  witness_stays _ = same
+
+  callee_stays : (v : Value) → Moved unmoved (as_callee v) (as_callee (in_value f v))
+  callee_stays (ptr record { provenance = no_provenance; .. }) = same
+  callee_stays _ = same
+
+  c_callee_stays : (v : Value) → Moved unmoved (as_c_callee v) (as_c_callee (in_value f v))
+  c_callee_stays (ptr record { provenance = no_provenance; .. }) = same
+  c_callee_stays _ = same
+
+  bits_move : (v : Value) → Alike (Acts f) (with_bits v) (with_bits (in_value f v))
+  bits_move (maybe_nan _ (some _)) = giving refl
+  bits_move (maybe_nan _ none) = choosing λ _. moves_to refl
+  bits_move _ = both_none
+
+  pub giving_in :
+      (mode : Mode) (v : Value) → Alike (Acts f) (gives_in mode v) (gives_in mode (in_value f v))
+  giving_in any_nan v = bits_move v
+  giving_in _ _ = giving refl
+
+  pub given :
+      {o p : Option Value} → Moved (in_value f) o p → Alike (Acts f) (bind o gives) (bind p gives)
+  given it = via it >>= λ _. giving refl
+
+  pub choice_moves :
+      (c : Bool) (a b : Value) → cond c (in_value f a) (in_value f b) ≡ in_value f (cond c a b)
+  choice_moves true _ _ = refl
+  choice_moves false _ _ = refl
+
+  overflowing : let it = performs (abort type_overflow) absurd in Alike (Acts f) it it
+  overflowing = performing (abort type_overflow) tt λ a. absurd a
+
+mod _ (f : BlockId → BlockId) (apart : KeepsApart f) (context : Context) where
+  pub type_is_blind : (ty : Option Concrete) (layout : Layout)
+      → bind ty (layout_of context.declarations) ≡ some layout
+      → Blind f layout
+  type_is_blind (some ty) layout found =
+      layout_is_blind f apart context.declarations ty layout found
+  type_is_blind none layout found = absurd (none-ne-some layout found)
+
+  pub for_layout : {B : Type 0} {R : B → B → Type 0} {k l : Layout → Option B} (ty : Ty)
+      → ((layout : Layout) → Blind f layout → Alike R (k layout) (l layout))
+      → Alike R (bind (type_layout context ty) k) (bind (type_layout context ty) l)
+  for_layout ty next =
+      if_found (type_layout context ty)
+        λ layout found. next layout (type_is_blind (concrete context ty) layout found)
+
+  pub type_stays :
+      (v : Value) (ty : Ty) → has_type context (in_value f v) ty ≡ has_type context v ty
+  type_stays v ty = together (for_layout ty λ _ blind. blind.encodes 0 v)
+
+  pub if_typed : (v : Value) (ty : Ty)
+      → Moved
+          (in_value f)
+          (only_if (has_type context v ty) v)
+          (only_if (has_type context (in_value f v) ty) (in_value f v))
+  if_typed v ty = by_test (type_stays v ty) (moves_to refl)
+
+  pub laid_out : (ty : Concrete) {k l : Layout → Option Action}
+      → ((layout : Layout) → Blind f layout → Alike (Acts f) (k layout) (l layout))
+      → Alike (Acts f) (with_layout context ty k) (with_layout context ty l)
+  laid_out ty {k} {l} next = go (layout_of context.declarations ty) refl
+    where
+      go : (found : Option Layout)
+          → layout_of context.declarations ty ≡ found
+          → Alike
+              (Acts f)
+              (elim found [ some it ↦ k it | none ↦ performs (abort type_overflow) absurd ])
+              (elim found [ some it ↦ l it | none ↦ performs (abort type_overflow) absurd ])
+      go (some layout) e = next layout (layout_is_blind f apart context.declarations ty layout e)
+      go none _ = overflowing f
+
+  for_atomic : {k l : Layout → Option Action} (ty : Ty)
+      → ((layout : Layout) → Blind f layout → Alike (Acts f) (k layout) (l layout))
+      → Alike (Acts f) (bind (atomic_layout context ty) k) (bind (atomic_layout context ty) l)
+  for_atomic {k} {l} ty next =
+      by_alike blind λ a b it. subst (λ x. Alike (Acts f) (k a) (l x)) it.0 (next a it.1)
+    where
+      Both : Layout → Layout → Type 0
+      Both a b = (a ≡ b) × Blind f a
+
+      small : (found : Option Layout)
+          → (elim found as (λ _. Type 0) [ some layout ↦ Blind f layout | none ↦ Unit ])
+          → let it = bind found λ layout.
+            only_if (leb layout.size context.declarations.target.max_atomic_size) layout in
+            Alike Both it it
+      small none _ = both_none
+      small (some _) it = either_way _ (both_some (refl, it)) both_none
+
+      blind : Alike Both (atomic_layout context ty) (atomic_layout context ty)
+      blind = in_any_case (concrete context ty) (elim [
+        | scalar Ty.unit ↦ both_none
+        | scalar (Ty.float _) ↦ both_none
+        | scalar (Ty.maybe_nan _) ↦ both_none
+        | scalar it ↦
+            small (scalar_layout context.declarations.target it)
+              (scalar_is_blind f apart context.declarations.target it)
+        | _ ↦ both_none
+      ])
+
+  one_block_stays :
+      (p q : Provenance) → in_one_block (in_provenance f p) (in_provenance f q) ≡ in_one_block p q
+  one_block_stays (to_block a) (to_block b) = apart a b
+  one_block_stays _ _ = refl
+
+  fetched_is_blind : (operator : BinaryOp) (old v : Value)
+      → fetched context operator old (in_value f v) ≡ fetched context operator old v
+  fetched_is_blind operator (ptr p) v =
+      rw (right_is_blind f operator (usize_value context p.address) v)
+  fetched_is_blind operator old v = right_is_blind f operator old v
+
+  fetched_moves : (operator : BinaryOp) (old v : Value)
+      → Moved
+          (in_value f)
+          (fetched context operator old v)
+          (fetched context operator (in_value f old) v)
+  fetched_moves _ (ptr _) _ = via same >>= λ _. moves_to refl
+  fetched_moves operator old v =
+      subst (Moved (in_value f) (binary_value operator old v))
+        (right_is_blind f operator (in_value f old) v) (binary_moves f operator old v)
+
+  fetch_moves : (operator : BinaryOp) (order : Ordering) (layout : Layout) (p : Pointer) (v : Value)
+      → Blind f layout
+      → let action = λ (p : Pointer) (v : Value).
+        let change = λ (old : Bytes).
+          bind (bind (layout.decode old) λ it. fetched context operator it v) (layout.encode 0) in
+        bind (cond (can_fetch operator) (change λ _. byte 0 no_provenance) none) λ _.
+          atomically context order layout p
+            (update λ old. elim (change old) [ some new ↦ new | none ↦ λ _. uninit ])
+            layout.decode in
+        Alike (Acts f) (action p v) (action (in_pointer f p) (in_value f v))
+  fetch_moves operator order layout p v blind = simp fetched_is_blind (
+      via same >>= λ _.
+      performing f (on_world (atomic order (update λ old. or_uninit (change old)) p layout.size))
+        (λ old. commutes (changes old)) blind.decodes)
+    where
+      change : Bytes → Option Bytes
+      change old =
+          bind (bind (layout.decode old) λ it. fetched context operator it v) (layout.encode 0)
+
+      or_uninit : Option Bytes → Bytes
+      or_uninit found = elim found [ some new ↦ new | none ↦ λ _. uninit ]
+
+      changes : (old : Bytes) → Moved (in_bytes f) (change old) (change (in_bytes f old))
+      changes old =
+          via (via (blind.decodes old) >>= λ it. fetched_moves operator it v) >>= blind.encodes 0
+
+      commutes :
+          {o q : Option Bytes} → Moved (in_bytes f) o q → or_uninit q ≡ in_bytes f (or_uninit o)
+      commutes both_none = refl
+      commutes (both_some it) = it.path
+
+  mutual
+    pub nan_stays : (v : Value) → has_nan (in_value f v) ≡ has_nan v
+    nan_stays (aggregate _ _ fields) = nans_stay fields
+    nan_stays _ = refl
+
+    nans_stay : (values : Values) → have_nan (in_values f values) ≡ have_nan values
+    nans_stay no_values = refl
+    nans_stay (next_value first rest) = rw (nan_stays first, nans_stay rest)
+
+  intrinsic_moves : (name : Intrinsic) (operands : List Value)
+      → Alike
+          (Acts f)
+          (intrinsic_action context name operands)
+          (intrinsic_action context name (map (in_value f) operands))
+  intrinsic_moves (wide operator _) operands = do
+    ty ← via same
+    fields ← via (wide_moves f operator operands)
+    giving (ap (aggregate ty 0) (values_move f fields))
+  intrinsic_moves funnel_shl operands = given f (funnel_moves f true operands)
+  intrinsic_moves funnel_shr operands = given f (funnel_moves f false operands)
+  intrinsic_moves (select ty) [ bool c, a, b ] =
+      by_test (rw (type_stays a ty, type_stays b ty)) (giving (choice_moves f c a b))
+  intrinsic_moves (Intrinsic.repeat ty) [ v ] = as_is (concrete context ty) >>= elim [
+    | array_of element count ↦ if_found (layout_of context.declarations element) λ layout found. do
+      _ ← via ((layout_is_blind f apart context.declarations element layout found).encodes 0 v)
+      giving (ap (aggregate (array_of element count) 0) (copies_move f v count))
+    | _ ↦ both_none
+  ]
+  intrinsic_moves (transmute from to) [ v ] = for_layout from λ old first.
+      for_layout to λ new second.
+        let each = λ (nans : ℕ).
+          either_way (eqb old.size new.size)
+            (by_alike {k = new.decode} {l = new.decode} (first.encodes nans v)
+              λ a _ it. rw it.path (second.decodes a))
+            both_none in
+        rw (nan_stays v) (either_way (has_nan v) (choosing f each) (given f (each 0)))
+  intrinsic_moves (black_box ty) [ v ] = by_test (type_stays v ty) (giving refl)
+  intrinsic_moves prefetch [ ptr _ ] = giving refl
+  intrinsic_moves spin_loop [] = giving refl
+  intrinsic_moves offset [ ptr _, int _ _ ] = either_way _ (giving refl) both_none
+  intrinsic_moves distance [ ptr p, ptr q ] =
+      by_test (rw (one_block_stays p.provenance q.provenance)) (giving refl)
+  intrinsic_moves addr [ ptr _ ] = giving refl
+  intrinsic_moves with_addr [ ptr _, v ] = via (number_stays f _ v) >>= λ _. giving refl
+  intrinsic_moves expose_provenance [ ptr p ] =
+      performing f (on_memory (expose p)) tt λ _. moves_to refl
+  intrinsic_moves with_exposed_provenance [ v ] = do
+    address ← via (number_stays f _ v)
+    performing f (on_memory (find_exposed address)) tt λ _. moves_to refl
+  intrinsic_moves map_pages [ v ] = do
+    size ← via (number_stays f _ v)
+    performing f (on_memory (map_pages size)) tt
+        (elim [ some _ ↦ moves_to refl | none ↦ moves_to refl ])
+  intrinsic_moves unmap_pages [ ptr p, v ] = do
+    size ← via (number_stays f _ v)
+    performing f (on_memory (unmap_pages p size)) tt λ _. moves_to refl
+  intrinsic_moves remap_pages [ ptr p, old, new ] = do
+    size ← via (number_stays f _ old)
+    new_size ← via (number_stays f _ new)
+    performing f (on_world (remap_pages p size new_size)) tt
+        (elim [ some _ ↦ moves_to refl | none ↦ moves_to refl ])
+  intrinsic_moves map_file [ descriptor, at, value ] = do
+    file ← via (number_stays f _ descriptor)
+    start ← via (number_stays f _ at)
+    size ← via (number_stays f _ value)
+    performing f (on_world (map_file file start size)) tt
+        (elim [ some _ ↦ moves_to refl | none ↦ moves_to refl ])
+  intrinsic_moves advise_file [ ptr p, value, kind ] = do
+    size ← via (number_stays f _ value)
+    advice ← via (number_stays f _ kind)
+    performing f (on_world (advise_file p size advice)) tt λ _. moves_to refl
+  intrinsic_moves (atomic_load order ty) [ ptr p ] = for_atomic ty λ layout blind.
+      performing f (on_world (atomic order atomic_load p layout.size)) tt blind.decodes
+  intrinsic_moves (atomic_store order ty) [ ptr p, v ] = for_atomic ty λ layout blind. do
+    new ← via (blind.encodes 0 v)
+    performing f (on_world (atomic order (atomic_store new) p layout.size)) tt λ _. moves_to refl
+  intrinsic_moves (swap order ty) [ ptr p, v ] = for_atomic ty λ layout blind. do
+    new ← via (blind.encodes 0 v)
+    performing f (on_world (atomic order (swap new) p layout.size)) tt blind.decodes
+  intrinsic_moves (compare_exchange order ty) [ ptr p, old, v ] = for_atomic ty λ layout blind. do
+    expected ← via (
+        via (blind.encodes 0 old) >>= λ bytes.
+        equal (read_number_stays f context.declarations.target.endianness layout.size bytes))
+    new ← via (blind.encodes 0 v)
+    performing f (on_world (atomic order (compare_exchange expected new) p layout.size)) tt
+        blind.decodes
+  intrinsic_moves (fetch operator order ty) [ ptr p, v ] =
+      for_atomic ty λ layout. fetch_moves operator order layout p v
+  intrinsic_moves fence [] = performing f (on_world fence) tt λ _. moves_to refl
+  intrinsic_moves spawn [ entry, ptr p, v ] = do
+    callee ← via (callee_stays f entry)
+    size ← via (number_stays f u64 v)
+    performing f (spawn (call callee [ ptr p ] (scalar Ty.unit)) size) tt λ _. moves_to refl
+  intrinsic_moves wait [ ptr p, v ] = do
+    expected ← via (number_stays f u32 v)
+    performing f (on_world (wait p expected false)) tt λ _. moves_to refl
+  intrinsic_moves wait [ ptr p, v, timeout ] = do
+    _ ← via (number_stays f u64 timeout)
+    expected ← via (number_stays f u32 v)
+    performing f (on_world (wait p expected true)) tt λ _. moves_to refl
+  intrinsic_moves wake [ ptr p ] =
+      performing f (on_world (wake p.address none)) tt λ _. moves_to refl
+  intrinsic_moves wake [ ptr p, v ] = do
+    count ← via (number_stays f u32 v)
+    performing f (on_world (wake p.address (some count))) tt λ _. moves_to refl
+  intrinsic_moves (system_call name) operands =
+      performing f (system_call name operands) tt λ _. moves_to refl
+  intrinsic_moves _ _ = both_none
+
+  mod _ (old new : Locals) (each : (x : Local) → Moved (in_value f) (old x) (new x)) where
+    pub reading :
+        (source : Operand) → Moved (in_value f) (read context old source) (read context new source)
+    reading (copy x) = each x
+    reading (constant ty bits) = do
+      v ← via (
+          in_any_case (concrete context ty) (elim [
+            | scalar it ↦ constant_moves f it bits
+            | maybe_uninit_of inner ↦ for_layout ty λ layout _.
+                either_way _ (moves_to (ap (any_bytes inner) (blank layout.size))) both_none
+            | _ ↦ both_none
+          ]))
+      if_typed v ty
+      where
+        blank : (n : ℕ) → repeat n uninit ≡ map (in_byte f) (repeat n uninit)
+        blank zero = refl
+        blank (suc n) = ap (λ it. uninit ∷ it) (blank n)
+
+    pub reading_all : (sources : List Operand)
+        → Moved
+            (map (in_value f))
+            (traverse (read context old) sources)
+            (traverse (read context new) sources)
+    reading_all = each_moves (in_value f) reading
+
+    reading_as : (ty : Ty) (source : Operand)
+        → Moved (in_value f) (read_as context old ty source) (read_as context new ty source)
+    reading_as ty source = via (reading source) >>= λ v. if_typed v ty
+
+    pub reading_by : {A : Type 0} {g : A → A} {view : Value → Option A}
+        → ((v : Value) → Moved g (view v) (view (in_value f v)))
+        → (source : Operand)
+        → Moved g (bind (read context old source) view) (bind (read context new source) view)
+    reading_by moves source = via (reading source) >>= moves
+
+    pub generic_stays : (it : GenericArg)
+        → Moved unmoved (read_generic context old it) (read_generic context new it)
+    generic_stays (known _) = same
+    generic_stays (from_table source) = reading_by (witness_stays f) source
+    generic_stays (table_part source _) = via (reading_by (witness_stays f) source) >>= λ _. same
+
+    any_stays :
+        (it : GenericArg) → Moved unmoved (read_any context old it) (read_any context new it)
+    any_stays it = via (generic_stays it) >>= λ _. same
+
+    known_stays : read_known context new ≡ read_known context old
+    known_stays = fun_ext (elim [ known _ ↦ refl | _ ↦ refl ])
+
+    pub target_stays :
+        (it : FunctionRef) → Moved unmoved (read_callee context old it) (read_callee context new it)
+    target_stays (function _ _) = rw known_stays same
+    target_stays (method source _ _ _) = via (generic_stays source) >>= λ _. rw known_stays same
+    target_stays (indirect source) = reading_by (callee_stays f) source
+    target_stays (indirect_c source) = reading_by (c_callee_stays f) source
+
+    pointee_stays : (it : FunctionRef)
+        → Moved unmoved (read_pointee context old it) (read_pointee context new it)
+    pointee_stays (indirect_c _) = both_none
+    pointee_stays it = target_stays it
+
+    pub depth_stays :
+        (it : GenericArg) → part_too_deep context new it ≡ part_too_deep context old it
+    depth_stays (table_part source _) = rw (unmoved_path (reading_by (witness_stays f) source))
+    depth_stays _ = refl
+
+    pub callee_depth_stays :
+        (it : FunctionRef) → callee_too_deep context new it ≡ callee_too_deep context old it
+    callee_depth_stays (method source _ _ _) =
+        rw (depth_stays source, unmoved_path (generic_stays source))
+    callee_depth_stays _ = refl
+
+    field_moves : (variant index : ℕ) {k l : Pointer → Concrete → Option Action}
+        → ((p q : Pointer) (ty : Concrete) → q ≡ in_pointer f p → Alike (Acts f) (k p ty) (l q ty))
+        → (p : Pointer) (ty : Concrete)
+        → Alike
+            (Acts f)
+            (with_field context old variant index k p ty)
+            (with_field context new variant index l (in_pointer f p) ty)
+    field_moves variant index next p ty = laid_out ty λ _ _. do
+      shape ← as_is (shape_of context.declarations ty)
+      field ← as_is (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index)
+      variants ← as_is (variants_of context.declarations ty)
+      inner ← as_is (bind (get_elem? variants variant) λ types. get_elem? types index)
+      next (offset_by p field.offset) _ inner refl
+
+    pub place_moves : (place : Place) (k l : Pointer → Concrete → Option Action)
+        → ((p : Pointer) (ty : Concrete) → Alike (Acts f) (k p ty) (l (in_pointer f p) ty))
+        → Alike (Acts f) (with_place context old place k) (with_place context new place l)
+    place_moves (deref source _) _ _ next = do
+      p ← via (reading_by (pointer_moves f) source)
+      via same >>= next p
+    place_moves (field_of place variant index) k l next =
+        place_moves place _ _
+          (field_moves variant index {k = k} {l = l} λ p _ ty e. rw e (next p ty))
+    place_moves (further place source) _ _ next = do
+      count ← via (reading_by (word_stays f context) source)
+      place_moves place _ _
+          λ p ty. laid_out ty λ layout _. next (moved_by context p (count *ℤ pos layout.size)) ty
+    place_moves (unaligned place) k l next = place_moves place k l next
+    place_moves (element_of place source) k l next = do
+      index ← via (reading_by (number_stays f _) source)
+      let inside = field_moves 0 index {k = k} {l = l} λ p _ ty e. rw e (next p ty)
+      place_moves place _ _ λ p. elim [
+        | array_of element count ↦ inside p (array_of element count)
+        | simd_of lane count ↦ inside p (simd_of lane count)
+        | _ ↦ both_none
+      ]
+
+    cast_by_moves : (convert : Ty → Value → Option Value) (from to : Ty) (source : Operand)
+        → ((ty : Ty) → Commuting f (convert ty))
+        → Moved
+            (in_value f)
+            (cast_by context old convert from to source)
+            (cast_by context new convert from to source)
+    cast_by_moves _ from to source moves = do
+      v ← via (reading_as from source)
+      in_any_case (concrete context to) (elim [ scalar ty ↦ moves ty v | _ ↦ both_none ])
+
+    if_shallow : {b c : Bool} {o p : Option Action}
+        → c ≡ b
+        → Alike (Acts f) o p
+        → Alike (Acts f) (unless_too_deep b o) (unless_too_deep c p)
+    if_shallow {b} e it = rw e (either_way b (overflowing f) it)
+
+    pointing : (provenance : ℕ → Provenance)
+        → ((n : ℕ) → provenance n ≡ in_provenance f (provenance n))
+        → Alike (Acts f) (any_pointer context old provenance) (any_pointer context new provenance)
+    pointing provenance stays =
+        both_some (same_choice _ λ a b e. moves_to (rw (e, ← stays (a.0 + 1))))
+
+    pub evaluate_moves : (rvalue : Rvalue)
+        → Alike (Acts f) (evaluate context old rvalue) (evaluate context new rvalue)
+    evaluate_moves (operand source) = given f (reading source)
+    evaluate_moves (unary operator ty source) =
+        via (via (reading_as ty source) >>= unary_moves f operator)
+        >>= giving_in f (unary_mode operator)
+    evaluate_moves (binary operator ty left right) = do
+      a ← via (reading_as ty left)
+      b ← via (reading right)
+      via (binary_moves f operator a b) >>= giving_in f (binary_mode operator)
+    evaluate_moves (mul_add mode ty left right addend) = do
+      a ← via (reading_as ty left)
+      b ← via (reading right)
+      c ← via (reading addend)
+      via (mul_add_moves f mode a b c) >>= giving_in f mode
+    evaluate_moves (cast from to source) =
+        given f (cast_by_moves cast_value from to source (cast_moves f))
+    evaluate_moves (truncating_cast from to source) =
+        given f (cast_by_moves truncated_value from to source (truncated_moves f))
+    evaluate_moves (saturating_cast from to source) =
+        given f (cast_by_moves saturated_value from to source (saturated_moves f))
+    evaluate_moves (rounding_cast mode from to source) =
+        via (cast_by_moves (rounded_value mode) from to source (rounded_moves f mode))
+        >>= giving_in f mode
+    evaluate_moves (bit_cast from to source) =
+        given f (cast_by_moves reinterpreted_value from to source (reinterpreted_moves f))
+    evaluate_moves (choose_bits format source) =
+        via (reading_as (Ty.maybe_nan format) source) >>= bits_move f
+    evaluate_moves (construct _ variant sources) = do
+      ty ← via same
+      fields ← via (reading_all sources)
+      either_way (has_overlaid_fields context.declarations ty)
+        (given f
+          (rw (values_move f fields)
+            (union_value_moves f apart context.declarations ty variant (to_values fields))))
+        (giving (ap (aggregate ty variant) (values_move f fields)))
+    evaluate_moves (extract source _ index) = via (reading source) >>= elim [
+      | aggregate _ _ fields ↦ either_way _ (given f (field_value_moves f fields index)) both_none
+      | _ ↦ both_none
+    ]
+    evaluate_moves (variant_of source) =
+        via (reading source) >>= elim [ aggregate _ _ _ ↦ giving refl | _ ↦ both_none ]
+    evaluate_moves (load place) = place_moves place _ _ λ p ty. laid_out ty λ layout blind.
+        performing f (on_memory (load p layout.size (needed_align place layout.align))) tt
+          blind.decodes
+    evaluate_moves (address_of place) = place_moves place _ _ λ _ _. giving refl
+    evaluate_moves (variant_at place) = place_moves place _ _ λ p ty. laid_out ty λ _ _. do
+      shape ← via same
+      performing f (on_memory (load (offset_by p shape.tag.start) shape.tag.size _)) tt λ bytes.
+          via (variant_alike f apart context.declarations.target shape bytes) >>= λ _. moves_to refl
+    evaluate_moves (size_of ty) = as_is (concrete context ty) >>= λ own.
+        laid_out own λ it _. giving {a = usize_value context it.size} refl
+    evaluate_moves (align_of ty) = as_is (concrete context ty) >>= λ own.
+        laid_out own λ it _. giving {a = usize_value context it.align} refl
+    evaluate_moves (size_from source) =
+        if_shallow (depth_stays source)
+          (via (via (generic_stays source) >>= λ _. same) >>= λ _. giving refl)
+    evaluate_moves (align_from source) =
+        if_shallow (depth_stays source)
+          (via (via (generic_stays source) >>= λ _. same) >>= λ _. giving refl)
+    evaluate_moves (function_pointer target) =
+        if_shallow (callee_depth_stays target)
+          (via (pointee_stays target) >>= λ callee. pointing (λ n. to_function n callee) λ _. refl)
+    evaluate_moves (c_function_pointer id) = pointing (λ n. to_c_function n id) λ _. refl
+    evaluate_moves (table_pointer _) = via same >>= λ it. pointing (λ n. to_table n it) λ _. refl
+    evaluate_moves (static_pointer id) =
+        performing f (on_memory (find_static id)) tt λ _. moves_to refl
+    evaluate_moves (thread_local_pointer id) = do
+      item ← as_is (
+          cond context.declarations.target.has_thread_locals (context.declarations.thread_locals id)
+            none)
+      environment ←
+          as_is (
+            instantiate context.declarations (record { parameter_count = 0; terms = item.terms })
+              [])
+      layout ← as_is (type_layout (record context { environment = environment }) item.type)
+      performing f (on_world (find_thread_local id layout.size layout.align))
+          {l = λ p. some (ptr p)} tt λ p. moves_to {a = ptr p} refl
+    evaluate_moves (const_value _) = via same >>= λ _. giving refl
+    evaluate_moves (is_same left right) = if_shallow (depth_stays left) (
+        via (any_stays left) >>= λ _.
+        if_shallow (depth_stays right) (via (any_stays right) >>= λ _. giving refl))
+    evaluate_moves (intrinsic name sources) =
+        either_way (has_intrinsic context.declarations.target name)
+          (via (reading_all sources) >>= intrinsic_moves name) both_none

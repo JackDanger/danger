@@ -1,0 +1,512 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's operation on memory goes first, and lets the code touch those bytes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, assume_valid, state_of, the_processor, use_memory
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, wrap
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsPublic, IsWellFormed, has_byte, is_private, is_visible
+use RattleFunction.Frames as Stack
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use Finds, IsShared, resumed, touched_after
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    any_at, by_equality, by_test, load_is_possible, set_changes, store_is_possible, store_writes
+from RattleFunction.Proofs.Frame use
+    Grows, callers_stay_private, change_grows, frame_after_others, grows_reflexive, is_callers
+from RattleFunction.Proofs.Moves use
+    frame_after_store, has_reached_bytes, loaded_from, mapped_done, may_follow_shared,
+    public_is_shared, store_keeps_bytes, store_keeps_private
+from RattleFunction.Simulation use
+    Reaches, State, Synchronizes, after_step, by_finding, synchronizes
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+use RattleLanguage.MemoryOp as Mir
+from RattleLanguage.Options use any
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance
+use RattleMachine.History
+from RattleMachine.Thread use Computation, Thread
+from RattleMachine.World use access_at
+from RattleMemory.Memory use Block, Memory, block_id, load_bytes, store_bytes
+from RattleMemory.Result use done
+from RattleMiniProof.Activation.Changes use
+    IsOwn, IsScratch, arguments_top, is_ordered, is_unreachable, with_others_changes, with_scratch
+from RattleMiniProof.Activation.Trees use at_root, world_on
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, At, Described, Heap, IsFrame, IsLaidOut, PublicIn, Scope, encoding_in,
+    frame_pointer, is_temporary, rights_in, the_start, world_at
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleTrees.Node use op
+from RattleTrees.Tree use node
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use cond, false, false≢true, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Synchronizing
+
+mod _ {linked : Linked} {this : Activation linked} where
+  -- MIR can't reach this function's bytes, or its callers'.
+  pub record IsHidden (scope : Scope this) (memory : Memory) : Type 0 where
+    pub ours : (address : ℕ)
+        → IsOwn this address ⊎ IsScratch this scope address
+        → is_private this.host.setting memory address ≡ true
+    pub callers : (address : ℕ)
+        → arguments_top this ≤ address
+        → is_callers (the_start this) address ≡ true
+        → is_private this.host.setting memory address ≡ true
+
+  pub is_hidden : {scope : Scope this} {memory : Memory} {bytes some_bytes : ℕ → ℕ}
+      → IsLaidOut this scope memory bytes
+      → IsWellFormed this.host.setting memory some_bytes
+      → IsHidden scope memory
+  is_hidden frame well_formed = record {
+    ours = is_unreachable frame well_formed;
+    callers = callers_stay_private frame.in_frame well_formed;
+  }
+
+-- Just after synchronizing, the thread has touched nothing.
+abbrev pub afresh : Memory → Heap
+afresh memory = record { memory = memory; touched = [] }
+
+pub synchronizing :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    (Then : State (the_processor (runner_of this.host)) → Type 0)
+    (now later : State (the_processor (runner_of this.host)))
+    → Synchronizes (the_processor (runner_of this.host)) this.host.setting now later
+    → IsFrame this scope locals now.memory now.cpu.bytes
+    → IsHidden scope now.memory
+    → ((after : Memory) (bytes : ℕ → ℕ)
+        → Grows this.host.setting now.memory after
+        → IsFrame this scope locals after bytes
+        → IsWellFormed this.host.setting after bytes
+        → ((address : ℕ)
+            → IsOwn this address ⊎ IsScratch this scope address
+            → bytes address ≡ now.cpu.bytes address)
+        → Then (record now { memory = after; cpu.bytes = bytes; tables = tt; touched = [] }))
+    → Then later
+synchronizing {this} Then now _ (synchronizes {memory} {bytes} becomes _ in_sync valid) frame hidden
+      rest =
+    let grows : Grows this.host.setting now.memory memory = record {
+      keeps = becomes.same_addresses;
+    } in
+    let same = λ (address : ℕ) (is_ours : _).
+      becomes.same_private_bytes address refl (hidden.ours address is_ours) in
+    rest memory bytes grows
+      (with_others_changes frame memory bytes grows
+        (frame_after_others frame.is_laid_out.in_frame (Described this) hidden.callers becomes
+          (λ _ _ _. refl) in_sync)
+        λ address is_own. same address (inl is_own))
+      valid.0 same
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {frames : List Stack.Frame} (h : Heap) {pc : ℕ} {s : Core} {scope : Scope this}
+    {locals : Locals} (frame : IsFrame this scope locals h.memory s.bytes) where
+  pub go_finding : (thread : Thread) (address : ℕ) (next : Pointer → Computation)
+      → Finds this.host.setting thread address (λ it. resumed (next it) this.site.callers)
+      → frames_after thread frames ≡ frames
+      → ((after : Memory) (bytes : ℕ → ℕ) (provenance : Provenance)
+          → IsFrame this scope locals after bytes
+          → PublicIn this after provenance
+          → At this goal frames
+              (next (record { address = address; provenance = provenance }))
+              (afresh after)
+              pc
+              (record s { bytes = bytes }))
+      → From goal (world_on this frames thread h) pc s
+  go_finding thread address next finds same_frames rest =
+      assume_valid {runner = runner_of this.host} λ valid. record {
+        reaches = λ registers steps count shows counts.
+            by_finding finds frame.is_laid_out.in_frame.agree λ later provenance synchronized.
+              let found =
+                resumed (next (record { address = address; provenance = provenance }))
+                  this.site.callers in
+              synchronizing
+                (λ it.
+                  IsPublic (Described this) it.memory provenance
+                  → Reaches (the_processor (runner_of this.host)) this.host.setting goal.Holds
+                      (after_step _ this.host.setting it found it.memory))
+                _ later synchronized frame (is_hidden frame.is_laid_out valid.well_formed)
+                λ after bytes _ new_frame _ _ is_public.
+                  subst⁻¹
+                    (λ now.
+                      Reaches (the_processor (runner_of this.host)) this.host.setting goal.Holds (
+                        state_of (world_on this now found (afresh after)) registers bytes
+                          (suc steps) count))
+                    same_frames
+                    ((rest after bytes provenance new_frame is_public).from.reaches registers
+                      (suc steps) count
+                      (record {
+                        is_at = shows.is_at;
+                        register = shows.register;
+                        xmm = shows.xmm;
+                        wide = shows.wide;
+                        flags = shows.flags;
+                      })
+                      (omega only counts));
+      }
+
+-- ## Loads and stores
+
+-- These bytes are in MIR's blocks.
+pub record AreMirs (memory : Memory) (address size : ℕ) : Type 0 where
+  pub each : (a : ℕ) → address ≤ a → a < address + size → any (has_byte a) memory ≡ true
+
+is_touched : (pointer : Pointer) (id : BlockId) (size a : ℕ) (touched : List History.Access)
+    → block_id pointer ≡ some id
+    → in_range (range pointer.address size) a ≡ true
+    → (any
+          (λ (it : History.Access). in_range it.location.addresses a)
+          (touched_after (access_at pointer size false false) touched)
+        ≡ true)
+      × (any
+            (λ (it : History.Access). it.writes && in_range it.location.addresses a)
+            (touched_after (access_at pointer size true false) touched)
+          ≡ true)
+      × (any
+            (λ (it : History.Access). in_range it.location.addresses a)
+            (touched_after (access_at pointer size true false) touched)
+          ≡ true)
+is_touched pointer id size a touched has_id inside = (rw has_id (grind_qf only inside),
+    rw has_id (grind_qf only inside), rw has_id (grind_qf only inside))
+
+-- No block moves.
+contents_change :
+    (setting : Setting) (memory : Memory) (id : BlockId) (block : Block) (contents : ℕ → Byte)
+    → get_elem? memory id ≡ some block
+    → let after = set memory id (record block { contents = contents }) in
+      Grows setting memory after × Grows setting after memory
+contents_change setting memory id block contents found =
+    let new = record block { contents = contents } in
+    let changes = set_changes memory id block new found in
+    (change_grows {setting = setting} changes λ it is_it.
+        let same : block ≡ it = cc only (found, is_it) in
+        (ap (λ (b : Block). b.kind) same, ap (λ (b : Block). b.addresses) same),
+      record {
+        keeps = λ other it is_it visible.
+            by_equality other id
+              (λ same.
+                let is_new : new ≡ it =
+                  some-injective _ _
+                    (sym changes.here ∙ ap (get_elem? (set memory id new)) (sym same) ∙ is_it) in
+                (block, ap (get_elem? memory) same ∙ found, ap (λ (b : Block). b.kind) is_new,
+                  ap (λ (b : Block). b.addresses) is_new))
+              λ differs. elim (changes.elsewhere other differs) [
+                | inl same ↦ (it, sym same ∙ is_it, refl, refl)
+                | inr (_, filler) ↦ absurd (false≢true (
+                      ap (is_visible setting) (some-injective _ it (sym filler ∙ is_it)) ∙ visible))
+              ];
+      })
+
+-- MIR has used this byte since it last synchronized.
+abbrev pub IsTouched : List History.Access → (address : ℕ) → Type 0
+IsTouched touched address =
+    any (λ (it : History.Access). in_range it.location.addresses address) touched ≡ true
+
+still_touched : (access : Option History.Access) (touched : List History.Access) (a : ℕ)
+    → IsTouched touched a
+    → IsTouched (touched_after access touched) a
+still_touched none _ _ was = was
+still_touched (some _) _ _ was = grind_qf only was
+
+is_unwrapped : {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} {address size : ℕ}
+    → IsWellFormed setting memory bytes
+    → AreMirs memory address size
+    → 0 < size
+    → wrap address ≡ address
+is_unwrapped {address} well_formed are_mirs is_positive = omega only (
+    well_formed.is_mapped address
+      (grind_qf only (are_mirs.each address (omega only) (omega only is_positive))))
+
+are_mirs_wrapped : {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} {address size : ℕ}
+    → IsWellFormed setting memory bytes
+    → AreMirs memory address size
+    → AreMirs memory (wrap address) size
+are_mirs_wrapped well_formed are_mirs = record {
+  each = λ a low high.
+      let same = is_unwrapped well_formed are_mirs (omega only (low, high)) in
+      are_mirs.each a (omega only (same, low)) (omega only (same, high));
+}
+
+pub mirs_are_low : {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} {address size : ℕ}
+    → IsWellFormed setting memory bytes
+    → AreMirs memory address size
+    → 0 < size
+    → address + size < 2 ^ 47
+mirs_are_low {address} {size} well_formed are_mirs is_positive = omega only (is_positive,
+    well_formed.is_mapped (address + size - 1) (
+      grind_qf only
+        (are_mirs.each (address + size - 1) (omega only is_positive) (omega only is_positive))))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {memory : Memory}
+    (hidden : IsHidden scope memory) {address size : ℕ}
+    (are_mirs : AreMirs memory address size) where
+  pub is_not_mirs :
+      (a : ℕ) → IsOwn this a ⊎ IsScratch this scope a → (a < address) ⊎ (address + size ≤ a)
+  is_not_mirs a is_ours =
+      by_test (in_range (range address size) a)
+        (λ inside. absurd (
+          grind_qf only
+            (hidden.ours a is_ours, are_mirs.each a (grind_qf only inside) (grind_qf only inside))))
+        λ outside. grind_qf only outside
+
+  pub mirs_are_apart : (start count : ℕ)
+      → ((a : ℕ) → start ≤ a → a < start + count → IsOwn this a ⊎ IsScratch this scope a)
+      → (size ≡ 0) ⊎ (count ≡ 0) ⊎ (start + count ≤ address) ⊎ (address + size ≤ start)
+  mirs_are_apart start count is_ours =
+      let cases : ((size ≡ 0) ⊎ (count ≡ 0) ⊎ (start + count ≤ address) ⊎ (address + size ≤ start))
+          ⊎ ((start ≤ address) × (address < start + count) × (0 < size))
+          ⊎ ((address ≤ start) × (start < address + size) × (0 < count)) =
+        omega in
+      elim cases [
+        | inl apart ↦ apart
+        | inr (inl inside) ↦
+            absurd (omega only (inside, is_not_mirs address (is_ours address inside.0 inside.1)))
+        | inr (inr around) ↦
+            absurd
+              (omega only (around, is_not_mirs start (is_ours start omega (omega only around))))
+      ]
+
+  -- The temporaries and the word with the image's address are no part of them.
+  pub is_aside : (a : ℕ)
+      → address ≤ a
+      → a < address + size
+      → (is_temporary this a ≡ false) × (in_range (range (frame_pointer this - 8) 8) a ≡ false)
+  is_aside a low high =
+      let order = is_ordered this in
+      (by_test (is_temporary this a)
+          (λ inside. absurd (
+            omega only (low, high,
+              is_not_mirs a (
+                inr (inl (
+                  grind_qf only (inside, order.has_reserve, order.has_frame, order.has_plan,
+                    scope.has_top)))))))
+          λ outside. outside,
+        by_test (in_range (range (frame_pointer this - 8) 8) a)
+          (λ inside. absurd (
+            omega only (low, high,
+              is_not_mirs a (
+                inl (inr
+                  (grind_qf only (inside, order.has_return, order.has_frame, order.has_plan)))))))
+          λ outside. outside)
+
+  pub touched_is_readable : (touched : List History.Access)
+      → ((a : ℕ) → address ≤ a → a < address + size → IsTouched touched a)
+      → AllIn (rights_in this (record { memory = memory; touched = touched })).may_read address size
+  touched_is_readable _ are_touched a low high =
+      grind_qf only (are_mirs.each a low high, are_touched a low high, (is_aside a low high).0)
+
+mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope : Scope this}
+    {locals : Locals} (frame : IsFrame this scope locals h.memory s.bytes)
+    (well_formed : IsWellFormed this.host.setting h.memory s.bytes) (pointer : Pointer)
+    (is_public : PublicIn this h.memory pointer.provenance) (size align : ℕ) where
+  pub is_shared : IsShared h.memory pointer
+  is_shared = public_is_shared (Described this) h.memory pointer is_public
+
+  -- MIR has loaded these bytes.
+  pub record HasLoaded (loaded : Bytes) (touched : List History.Access) : Type 0 where
+    pub is_low : 0 < size → wrap pointer.address ≡ pointer.address
+    pub are_mirs : AreMirs h.memory (wrap pointer.address) size
+    pub are_touched :
+        (a : ℕ) → wrap pointer.address ≤ a → a < wrap pointer.address + size → IsTouched touched a
+    pub keeps_touched : (a : ℕ) → IsTouched h.touched a → IsTouched touched a
+    pub stands : (i : ℕ)
+        → i < size
+        → encoding_in this h.memory (loaded i) (s.bytes (wrap pointer.address + i))
+
+  has_loaded : (loaded : Bytes)
+      → load_bytes h.memory pointer size align ≡ done loaded
+      → HasLoaded loaded (touched_after (access_at pointer size false false) h.touched)
+  has_loaded loaded loads =
+      let found = loaded_from h.memory pointer size align loaded is_shared loads in
+      let are_mirs : AreMirs h.memory pointer.address size = record {
+        each = λ a low high.
+            let (id, block, _, is_block, has, _) =
+              found (a - pointer.address) (omega only (low, high)) in
+            let is_address : pointer.address + (a - pointer.address) ≡ a = omega only low in
+            any_at (has_byte a) h.memory id block is_block
+              (subst (λ b. has_byte b block ≡ true) is_address has);
+      } in
+      record {
+        is_low = is_unwrapped well_formed are_mirs;
+        are_mirs = are_mirs_wrapped well_formed are_mirs;
+        are_touched = λ a low high.
+            let same = is_unwrapped well_formed are_mirs (omega only (low, high)) in
+            let (id, _, has_id, _, _, _) = found 0 (omega only (low, high)) in
+            (is_touched pointer id size a h.touched has_id (grind_qf only (same, low, high))).0;
+        keeps_touched = still_touched _ h.touched;
+        stands = λ i inside.
+            let (id, block, _, is_block, has, is_loaded) = found i inside in
+            let stands =
+              subst (λ it. encoding_in this h.memory it (s.bytes (pointer.address + i))) is_loaded
+                (frame.is_laid_out.in_frame.agree id block _ is_block has) in
+            subst⁻¹ (λ a. encoding_in this h.memory (loaded i) (s.bytes (a + i)))
+              (is_unwrapped well_formed are_mirs (omega only inside)) stands;
+      }
+
+  pub after_loading :
+      {goal : Goal (runner_of this.host)} {frames : List Stack.Frame} {pc : ℕ}
+      (next : Bytes → Computation)
+      → ((loaded : Bytes) (touched : List History.Access)
+          → HasLoaded loaded touched
+          → At this goal frames (next loaded) (record h { touched = touched }) pc s)
+      → At this goal frames (node (op (inl (on_memory (Mir.load pointer size align))) next)) h pc s
+  after_loading {goal} {frames} {pc} next rest =
+      let touched = touched_after (access_at pointer size false false) h.touched in
+      at_root _ (
+        use_memory (Mir.load pointer size align) next this.site.callers refl tt
+          (may_follow_shared this.host.setting h.memory pointer is_shared)
+          (λ _. load_is_possible h.memory pointer size align)
+          λ _ answer memory gives.
+            let (loaded, loads, same) =
+              mapped_done (load_bytes h.memory pointer size align) (λ (it : Bytes). (it, h.memory))
+                (answer, memory) gives in
+            subst
+              (λ (it : Bytes × Memory).
+                From goal
+                  (world_at this frames (next it.0) (record { memory = it.1; touched = touched }))
+                  pc s)
+              same (rest loaded touched (has_loaded loaded loads)).from)
+
+  -- MIR has stored these bytes, and the code is yet to.
+  pub record HasStored (encoded : Bytes) (memory : Memory) (touched : List History.Access)
+      : Type 0 where
+    pub are_mirs : AreMirs memory (wrap pointer.address) size
+    pub hidden : IsHidden scope memory
+    pub can_write :
+        AllIn
+          (rights_in this (record { memory = memory; touched = touched })).may_write
+          (wrap pointer.address)
+          size
+    pub grows : Grows this.host.setting h.memory memory × Grows this.host.setting memory h.memory
+    pub keeps_bytes : (a : ℕ) → any (has_byte a) memory ≡ any (has_byte a) h.memory
+    pub keeps_touched : (a : ℕ) → IsTouched h.touched a → IsTouched touched a
+    pub catches_up : (new : ℕ → ℕ)
+        → ((i : ℕ)
+            → i < size
+            → encoding_in this h.memory (encoded i) (new (wrap pointer.address + i)))
+        → ((a : ℕ)
+            → (new a ≡ s.bytes a)
+              ⊎ ((wrap pointer.address ≤ a) × (a < wrap pointer.address + size))
+              ⊎ IsScratch this scope a)
+        → IsFrame this scope locals memory new
+
+  has_stored : (encoded : Bytes) (memory : Memory)
+      → 0 < size
+      → store_bytes h.memory pointer size align encoded ≡ done memory
+      → HasStored encoded memory (touched_after (access_at pointer size true false) h.touched)
+  has_stored encoded memory is_positive stores =
+      let (id, block, points, is_set) =
+        store_writes h.memory pointer size align encoded memory is_positive stores in
+      let has_bytes = (has_reached_bytes h.memory pointer size id block is_shared points).1 in
+      let are_mirs : AreMirs h.memory pointer.address size = record {
+        each = λ a low high.
+            any_at (has_byte a) h.memory id block points.1
+              (has_bytes a (grind_qf only (low, high)));
+      } in
+      let same = is_unwrapped well_formed are_mirs is_positive in
+      let part = range pointer.address size in
+      let keeps = store_keeps_bytes h.memory pointer size align encoded memory is_positive stores in
+      let private =
+        store_keeps_private this.host.setting h.memory pointer size align encoded memory is_positive
+          stores in
+      let old = is_hidden frame.is_laid_out well_formed in
+      let hidden : IsHidden scope memory = record {
+        ours = λ a is_ours. private a ∙ old.ours a is_ours;
+        callers = λ a above is. private a ∙ old.callers a above is;
+      } in
+      let still : AreMirs memory (wrap pointer.address) size = record {
+        each = λ a low high. keeps a ∙ (are_mirs_wrapped well_formed are_mirs).each a low high;
+      } in
+      record {
+        are_mirs = still;
+        hidden = hidden;
+        can_write = λ a low high.
+            let inside : in_range part a ≡ true = grind_qf only (same, low, high) in
+            grind_qf only (still.each a low high, is_aside hidden still a low high,
+              (is_touched pointer id size a h.touched points.0 inside).1);
+        grows =
+            subst (λ it. Grows this.host.setting h.memory it × Grows this.host.setting it h.memory)
+              is_set
+              (contents_change this.host.setting h.memory id block
+                (overwrite part encoded block.contents) points.1);
+        keeps_bytes = keeps;
+        keeps_touched = still_touched _ h.touched;
+        catches_up = λ new stands elsewhere.
+            let between : ℕ → ℕ = λ a. cond (in_range part a) (s.bytes a) (new a) in
+            let scratched =
+              with_scratch frame well_formed between λ a. grind_qf only (elsewhere a, same) in
+            let (in_frame, grows, _) =
+              frame_after_store scratched.is_laid_out.in_frame well_formed pointer size align
+                encoded memory new is_shared is_positive stores
+                (λ a inside.
+                  let is_address : wrap pointer.address + (a - pointer.address) ≡ a =
+                    grind_qf only (same, inside) in
+                  subst (λ b. encoding_in this h.memory (encoded (a - pointer.address)) (new b))
+                    is_address (stands (a - pointer.address) (grind_qf only inside)))
+                λ a outside. grind_qf only outside in
+            with_others_changes scratched memory new grows in_frame
+              λ a is_own. grind_qf only (is_not_mirs old are_mirs a (inl is_own));
+      }
+
+  stores_nothing : (encoded : Bytes) (memory : Memory)
+      → eqb size 0 ≡ true
+      → store_bytes h.memory pointer size align encoded ≡ done memory
+      → h.memory ≡ memory
+  stores_nothing encoded memory is_empty stores =
+      by_test (eqb (Prim.Native.Nat.◌%◌ pointer.address align) 0)
+        (λ is_aligned. cc only (rw (is_aligned, is_empty) at stores))
+        λ is_not. absurd (cc only (rw is_not at stores))
+
+  by_size : (encoded : Bytes) (memory : Memory)
+      → store_bytes h.memory pointer size align encoded ≡ done memory
+      → HasStored encoded memory (touched_after (access_at pointer size true false) h.touched)
+  by_size encoded memory stores =
+      by_test (eqb size 0)
+        (λ is_empty.
+          subst
+            (λ it.
+              HasStored encoded it (touched_after (access_at pointer size true false) h.touched))
+            (stores_nothing encoded memory is_empty stores)
+            (record {
+              are_mirs = record {
+                each = λ _ low high. absurd (grind_qf only (is_empty, low, high));
+              };
+              hidden = is_hidden frame.is_laid_out well_formed;
+              can_write = λ _ low high. absurd (grind_qf only (is_empty, low, high));
+              grows = (grows_reflexive, grows_reflexive);
+              keeps_bytes = λ _. refl;
+              keeps_touched = still_touched _ h.touched;
+              catches_up = λ new _ elsewhere.
+                  with_scratch frame well_formed new λ a. grind_qf only (elsewhere a, is_empty);
+            }))
+        λ is_not. has_stored encoded memory (grind_qf only is_not) stores
+
+  pub after_storing :
+      {goal : Goal (runner_of this.host)} {frames : List Stack.Frame} {pc : ℕ} (encoded : Bytes)
+      (next : Unit {0} → Computation)
+      → ((memory : Memory) (touched : List History.Access)
+          → HasStored encoded memory touched
+          → At this goal frames (next tt) (record { memory = memory; touched = touched }) pc s)
+      → At this goal frames
+          (node (op (inl (on_memory (Mir.store pointer size align encoded))) next))
+          h pc s
+  after_storing encoded next rest = at_root _ (
+      use_memory (Mir.store pointer size align encoded) next this.site.callers refl tt
+        (may_follow_shared this.host.setting h.memory pointer is_shared)
+        (λ _. store_is_possible h.memory pointer size align encoded)
+        λ _ answer memory gives.
+          let (changed, stores, same) =
+            mapped_done {B = Unit {0} × Memory} (store_bytes h.memory pointer size align encoded)
+              (λ it. (tt, it)) (answer, memory) gives in
+          (rest memory _ (
+            by_size encoded memory
+              (stores ∙ ap (λ (it : Unit {0} × Memory). done it.1) same))).from)

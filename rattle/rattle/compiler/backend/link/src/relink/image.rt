@@ -1,0 +1,526 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where everything is in an executable, and what room is left.
+
+use super::changes::is_label;
+use super::{Patch, spare};
+use crate::Rope;
+use crate::elf::{self, BUILD_ID_VALUE_OFFSET, SYMBOL_BYTES, symbols};
+use crate::layout::Layout;
+use crate::section::{POINTER_ENTRY_BYTES, Section};
+use limits::{SPARE_NAME_BYTES, SPARE_SYMBOLS};
+use object::{Contents, Declaration, Definition, Field, Marker, Object, Runtime, Symbol};
+use std::collections::HashMap;
+use std::hash::{FoldHasher, Hasher};
+
+/// Every item's room starts and ends at a multiple of this.
+const SLOT_ALIGNMENT: u64 = 16;
+
+/// An executable is loaded at a multiple of this. Only its headers can ask for more.
+const LOAD_ALIGNMENT: u64 = 4096;
+
+/// `jmp`, with a distance of four bytes.
+const JUMP_OPCODE: u8 = 0xe9;
+
+const MARKERS: [Marker; 7] = [
+    Marker::LoadAddress,
+    Marker::PointersStart,
+    Marker::PointersEnd,
+    Marker::LocalsStart,
+    Marker::LocalsEnd,
+    Marker::FirstLocal,
+    Marker::LocalsAlign,
+];
+
+#[derive(Drop)]
+pub struct Image {
+    items: HashMap<u128, (Declaration, Slot)>,
+    markers: HashMap<u128, u64>,
+    spare_code: Room,
+    spare_data: Room,
+    spare_zeros: Room,
+    spare_slots: Room,
+    spare_pointers: Room,
+    spare_entries: Vec<Entry>,
+    /// What an entry in the list of pointers fills if it isn't in use.
+    unused_word: u64,
+    /// Where `.symtab` and `.strtab` are in the file.
+    entries: u64,
+    names: u64,
+    build_id: u64,
+    patches: Vec<Patch>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Slot {
+    pub object: usize,
+    /// Where references lead. For a function that has moved, it is a jump to its body.
+    pub address: u64,
+    pub body: Room,
+    /// Its entries in the list of pointers.
+    pub pointers: Room,
+    section: Section,
+    entry: Option<Entry>,
+}
+
+/// A loaded byte's address is also its offset in the file.
+#[derive(Clone, Copy)]
+pub struct Room {
+    pub start: u64,
+    pub len: u64,
+}
+
+const NO_ROOM: Room = Room { start: 0, len: 0 };
+
+/// A position in `.symtab`, and one in `.strtab`.
+#[derive(Clone, Copy)]
+struct Entry {
+    index: u32,
+    name: u32,
+}
+
+/// How far a walk over the definitions is in the symbol table and in the list of pointers.
+#[derive(Clone, Copy)]
+struct Cursor {
+    entry: Entry,
+    pointer: u64,
+}
+
+impl Room {
+    fn take(&mut self, len: u64, align: u64) -> Option<Room> {
+        let start = self.start.checked_next_multiple_of(align)?;
+        let end = start.checked_add(len)?;
+
+        self.len = self.start.checked_add(self.len)?.checked_sub(end)?;
+        self.start = end;
+        Some(Room { start, len })
+    }
+}
+
+impl Image {
+    /// `file` was linked from `objects`, the last of which is the spare room. Gives `None` if it can't be patched.
+    pub fn new(objects: &[Object], layout: &Layout<'_>, file: &Rope) -> Option<Self> {
+        // The first run has the whole link's build id, and both tables begin with a null entry.
+        let mut image = Image::empty(layout, hash(0, file.runs().first()?.parts().0));
+        let mut next = Cursor {
+            entry: Entry { index: 1, name: 1 },
+            pointer: layout.sizes().start(Section::Pointers),
+        };
+
+        for (position, object) in objects.iter().enumerate() {
+            image.record_object(position, object, layout, &mut next)?;
+        }
+
+        image.names = image.offset_of(next.entry);
+        image.find_room()?;
+        Some(image)
+    }
+
+    fn empty(layout: &Layout<'_>, build_id: u64) -> Self {
+        Image {
+            items: HashMap::with_capacity(layout.item_count()),
+            markers: markers_of(layout),
+            spare_code: NO_ROOM,
+            spare_data: NO_ROOM,
+            spare_zeros: NO_ROOM,
+            spare_slots: NO_ROOM,
+            spare_pointers: NO_ROOM,
+            spare_entries: Vec::new(),
+            unused_word: 0,
+            entries: layout.sizes().start(Section::Bss),
+            names: 0,
+            build_id,
+            patches: Vec::new(),
+        }
+    }
+
+    fn record_object(
+        &mut self,
+        position: usize,
+        object: &Object,
+        layout: &Layout<'_>,
+        next: &mut Cursor,
+    ) -> Option<()> {
+        'batches: for batch in object.batches() {
+            if ends_in_label(batch.definitions()) {
+                return None;
+            }
+            'definitions: for it in batch.definitions() {
+                self.record(position, it, address_in(layout, it.symbol())?, next)?;
+            }
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn record(
+        &mut self,
+        object: usize,
+        definition: &Definition,
+        address: u64,
+        next: &mut Cursor,
+    ) -> Option<()> {
+        let (contents, start) = (definition.contents(), *next);
+        *next = start.after(definition)?;
+
+        let slot = Slot {
+            object,
+            address,
+            body: Room {
+                start: address,
+                len: room_after(contents)?,
+            },
+            pointers: Room {
+                start: start.pointer,
+                len: next.pointer.wrapping_sub(start.pointer),
+            },
+            section: Section::of(contents),
+            entry: if symbols::is_listed(definition) {
+                Some(start.entry)
+            } else {
+                None
+            },
+        };
+        self.insert(definition, slot)
+    }
+
+    fn find_room(&mut self) -> Option<()> {
+        self.spare_code = self.take(spare::symbol(spare::CODE))?.body;
+        self.spare_data = self.take(spare::symbol(spare::DATA))?.body;
+        self.spare_zeros = self.take(spare::symbol(spare::ZEROS))?.body;
+        self.spare_slots = self.take(spare::symbol(spare::SLOTS))?.body;
+
+        let word = self.take(spare::symbol(spare::POINTERS))?;
+        self.spare_pointers = word.pointers;
+        self.unused_word = word.address;
+        self.find_entries()
+    }
+
+    fn find_entries(&mut self) -> Option<()> {
+        for index in spare::FIRST_SYMBOL..spare::FIRST_SYMBOL + SPARE_SYMBOLS {
+            let entry = self.take(spare::symbol(index))?.entry?;
+            self.spare_entries.push(entry);
+        }
+        Some(())
+    }
+
+    pub fn slot(&self, symbol: Symbol) -> Option<Slot> {
+        Some(self.items.get(&symbol.key())?.1)
+    }
+
+    pub fn declaration(&self, symbol: Symbol) -> Option<&Declaration> {
+        Some(&self.items.get(&symbol.key())?.0)
+    }
+
+    pub fn marker(&self, symbol: Symbol) -> Option<u64> {
+        self.markers.get(&symbol.key()).copied()
+    }
+
+    pub fn take(&mut self, symbol: Symbol) -> Option<Slot> {
+        let (_, slot) = self.items.remove(&symbol.key())?;
+        Some(slot)
+    }
+
+    /// Gives `None` if its symbol is already defined.
+    #[inline(always)]
+    pub fn insert(&mut self, definition: &Definition, slot: Slot) -> Option<()> {
+        let earlier = self.items.insert(
+            definition.symbol().key(),
+            (definition.declaration().clone(), slot),
+        );
+        if earlier.is_none() { Some(()) } else { None }
+    }
+
+    pub fn replace(&mut self, definition: &Definition, slot: Slot) {
+        self.items.insert(
+            definition.symbol().key(),
+            (definition.declaration().clone(), slot),
+        );
+    }
+
+    /// `next` is the address of the function right after it, if there is one.
+    pub fn place(
+        &mut self,
+        object: usize,
+        definition: &Definition,
+        old: Option<Slot>,
+        next: Option<u64>,
+    ) -> Option<Slot> {
+        let (symbol, contents) = (definition.symbol(), definition.contents());
+        let section = Section::of(contents);
+        let earlier = old.unwrap_or(Slot {
+            object,
+            address: 0,
+            body: NO_ROOM,
+            pointers: NO_ROOM,
+            section,
+            entry: None,
+        });
+
+        if matches!(earlier.section, Section::ThreadLocals) || is_fixed(symbol) {
+            return None;
+        }
+
+        let (address, body) = if is_label(definition) {
+            place_label(symbol, next)?
+        } else {
+            self.place_body(symbol, contents, earlier)?
+        };
+        // The file's header has the start's address, and any object may use it without an import.
+        if matches!(symbol, Symbol::Runtime(_)) && address != earlier.address {
+            return None;
+        }
+        let pointers = self.place_pointers(entry_bytes(contents)?, earlier.pointers)?;
+        Some(Slot {
+            object,
+            address,
+            body,
+            pointers,
+            section,
+            entry: earlier.entry,
+        })
+    }
+
+    /// A function keeps its address, since it may have any number of callers. A recipe is data, which
+    /// can't leave a jump behind.
+    fn place_body(
+        &mut self,
+        symbol: Symbol,
+        contents: &Contents,
+        old: Slot,
+    ) -> Option<(u64, Room)> {
+        if LOAD_ALIGNMENT.checked_rem(contents.align())? != 0 {
+            return None;
+        }
+        if fits(contents, old) {
+            return Some((old.address, old.body));
+        }
+
+        let body = self.take_room(contents)?;
+        let is_code = matches!(
+            symbol,
+            Symbol::Function(_) | Symbol::Thunk(_) | Symbol::Runtime(_)
+        ) && matches!(contents, Contents::Code(_));
+        if !is_code || old.body.len == 0 || !matches!(old.section, Section::Text) {
+            return Some((body.start, body));
+        }
+
+        self.patch(old.address, jump(old.address, body.start));
+        Some((old.address, body))
+    }
+
+    /// What is being edited will probably grow again, so it gets half as much again.
+    fn take_room(&mut self, contents: &Contents) -> Option<Room> {
+        let size = contents.size().max(1) as u64;
+        let len = size
+            .checked_add(size / 2)?
+            .checked_next_multiple_of(SLOT_ALIGNMENT)?;
+        let align = contents.align().max(SLOT_ALIGNMENT);
+
+        match contents {
+            Contents::Code(_) => self.spare_code.take(len, align),
+            Contents::Constant(_) | Contents::Variable(_) => self.spare_data.take(len, align),
+            Contents::Zeroed(..) => self.spare_zeros.take(len, align),
+            Contents::Cache(..) => self.spare_slots.take(len, align),
+            Contents::ThreadLocal(..) => None,
+        }
+    }
+
+    fn place_pointers(&mut self, len: u64, old: Room) -> Option<Room> {
+        if len <= old.len {
+            return Some(old);
+        }
+
+        self.write_pointers(old, Vec::new());
+        self.spare_pointers.take(len, 1)
+    }
+
+    /// The rest of the room gets entries that do nothing.
+    pub fn write_pointers(&mut self, room: Room, mut entries: Vec<u8>) {
+        let unused = room.len.saturating_sub(entries.len() as u64) / POINTER_ENTRY_BYTES;
+        for _ in 0..unused {
+            elf::write_pointer_entry(&mut entries, self.unused_word, self.unused_word);
+        }
+        self.patch(room.start, entries);
+    }
+
+    /// Updates its entry in the symbol table.
+    pub fn list(&mut self, definition: &Definition, slot: Slot) -> Option<()> {
+        if !symbols::is_listed(definition) {
+            self.unlist(slot);
+            return Some(());
+        }
+
+        let entry = match slot.entry {
+            Some(entry) => entry,
+            None => self.take_entry(definition, slot)?,
+        };
+
+        let mut bytes = Vec::new();
+        symbols::write_entry(&mut bytes, definition, entry.name, slot.body.start);
+        self.patch(self.offset_of(entry), bytes);
+        Some(())
+    }
+
+    pub fn unlist(&mut self, slot: Slot) {
+        if let Some(entry) = slot.entry {
+            self.patch(self.offset_of(entry), vec![0; SYMBOL_BYTES as usize]);
+        }
+    }
+
+    fn take_entry(&mut self, definition: &Definition, slot: Slot) -> Option<Entry> {
+        let (entry, mut name) = (self.spare_entries.pop()?, Vec::new());
+        symbols::write_name(&mut name, definition);
+        name.truncate(SPARE_NAME_BYTES);
+        self.patch(self.names.wrapping_add(entry.name as u64), name);
+
+        self.take(definition.symbol())?;
+        self.insert(
+            definition,
+            Slot {
+                entry: Some(entry),
+                ..slot
+            },
+        )?;
+        Some(entry)
+    }
+
+    fn offset_of(&self, entry: Entry) -> u64 {
+        self.entries.wrapping_add(entry.index as u64 * SYMBOL_BYTES)
+    }
+
+    pub fn patch(&mut self, offset: u64, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.patches.push(Patch { offset, bytes });
+        }
+    }
+
+    /// The patches so far, with one that gives the executable a new build id.
+    pub fn take_patches(&mut self) -> Vec<Patch> {
+        let mut patches = std::mem::replace(&mut self.patches, Vec::new());
+        if !patches.is_empty() {
+            self.build_id = hash_all(self.build_id, patches.as_slice());
+            patches.push(Patch {
+                offset: BUILD_ID_VALUE_OFFSET,
+                bytes: self.build_id.to_le_bytes().to_vec(),
+            });
+        }
+        patches
+    }
+}
+
+impl Cursor {
+    #[inline(always)]
+    fn after(self, definition: &Definition) -> Option<Cursor> {
+        let pointer = self
+            .pointer
+            .checked_add(entry_bytes(definition.contents())?)?;
+        if !symbols::is_listed(definition) {
+            return Some(Cursor {
+                entry: self.entry,
+                pointer,
+            });
+        }
+
+        let name = self
+            .entry
+            .name
+            .checked_add(u32::try_from(symbols::name_size(definition)).ok()?)?;
+        Some(Cursor {
+            entry: Entry {
+                index: self.entry.index.checked_add(1)?,
+                name,
+            },
+            pointer,
+        })
+    }
+}
+
+#[inline(always)]
+fn entry_bytes(contents: &Contents) -> Option<u64> {
+    (contents.pointers().len() as u64).checked_mul(POINTER_ENTRY_BYTES)
+}
+
+#[inline(always)]
+fn address_in(layout: &Layout<'_>, symbol: Symbol) -> Option<u64> {
+    if layout.defines(symbol) {
+        Some(layout.address(symbol))
+    } else {
+        None
+    }
+}
+
+fn markers_of(layout: &Layout<'_>) -> HashMap<u128, u64> {
+    let mut all = HashMap::new();
+    for marker in MARKERS {
+        all.insert(
+            Symbol::Marker(marker).key(),
+            layout.address(Symbol::Marker(marker)),
+        );
+    }
+    all
+}
+
+/// How many bytes a whole link leaves from an item's address on.
+#[inline(always)]
+fn room_after(contents: &Contents) -> Option<u64> {
+    (contents.size() as u64).checked_next_multiple_of(SLOT_ALIGNMENT)
+}
+
+/// Such a label stands for code in a later batch, and so can change when its own batch doesn't.
+fn ends_in_label(definitions: &[Definition]) -> bool {
+    for definition in definitions.iter().rev() {
+        if let Contents::Code(_) = definition.contents() {
+            return is_label(definition);
+        }
+    }
+    false
+}
+
+/// Of the runtime, only the start code changes, with the tables that it makes.
+fn is_fixed(symbol: Symbol) -> bool {
+    match symbol {
+        Symbol::Runtime(Runtime::Start) => false,
+        Symbol::Runtime(_) | Symbol::Marker(_) => true,
+        _ => false,
+    }
+}
+
+fn place_label(symbol: Symbol, next: Option<u64>) -> Option<(u64, Room)> {
+    let Symbol::Thunk(_) = symbol else {
+        return None;
+    };
+    Some((next?, NO_ROOM))
+}
+
+/// A constant may be where the program can write.
+fn fits(contents: &Contents, old: Slot) -> bool {
+    let is_allowed = old.section.holds(contents)
+        || matches!(
+            (old.section, contents),
+            (Section::Data, Contents::Constant(_))
+        );
+    let is_aligned = old.body.start.checked_rem(contents.align()) == Some(0);
+    is_allowed && is_aligned && 0 < old.body.len && contents.size() as u64 <= old.body.len
+}
+
+fn jump(from: u64, to: u64) -> Vec<u8> {
+    let mut bytes = vec![JUMP_OPCODE];
+    bytes.extend_from_slice(&Field::Near.value(from.wrapping_add(1), to).to_le_bytes());
+    bytes
+}
+
+fn hash_all(mut id: u64, patches: &[Patch]) -> u64 {
+    for it in patches {
+        id = hash(id ^ it.offset(), it.bytes());
+    }
+    id
+}
+
+fn hash(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hasher = FoldHasher::default();
+    hasher.write_u64(seed);
+    hasher.write(bytes);
+    hasher.finish()
+}

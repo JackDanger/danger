@@ -1,0 +1,675 @@
+-- A program that maps one page, and aborts if that is refused. A greedy one first tries for more than
+-- Linux can give, and is content if it gets that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Allows, Behavior, Explains, Explanation, IsSafe, MayAsk, Shows, Snapshot, Source, StartsIn,
+    Status, exited, has_aborted, has_returned, is_running, refusals_in
+from RattleBehavior.Budget use
+    Resource, Usage, asks, bytes_for, mapped_bytes, new_threads, unmappings, usage, usage_after
+from RattleBehaviorTests.OneCall use main, never_hangs, roomy, success, world_with
+from RattleBehaviorTests.Tidy use
+    inputs_if, is_tidy, nothing_to_clean, starts_tidy, stays_tidy, world_in
+from RattleDenotation.Operations use
+    Call, Op, abort, for_frame, on_memory, on_world, plain, remap_pages, reserve, spawn
+from RattleDenotation.Platform use Event, SystemCall, calls_in, map_refused
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use AbortKind, heap_overflow, stack_overflow, user_abort
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Value use Pointer, Value, byte, no_provenance
+from RattleMachine.Fairness use Run, access_count, missed_writes, mover
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, aborted, cleans_up, ending, exhausts, first_step, halted,
+    halts, is_asleep, moves, no_steps, pauses, performs, returned, running, runs_out, schedules,
+    trace_of, violates, wakes_up
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use Memory, is_clear_of, new_block, pages
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub after_map : Option Pointer → Computation
+after_map none = node (op (inl (abort heap_overflow)) absurd)
+after_map (some _) = pure success
+
+abbrev pub mapping_page : Node (Op ⊕ Call) Value Computation
+mapping_page = op (inl (on_memory (map_pages 4096))) after_map
+
+abbrev pub reserving : Node (Op ⊕ Call) Value Computation
+reserving = op (inl (reserve for_frame)) λ _. node mapping_page
+
+abbrev size_for : (is_greedy : Bool) → ℕ
+size_for is_greedy = cond is_greedy (2 ^ 62) 4096
+
+abbrev next_for : (is_greedy : Bool) → Option Pointer → Computation
+next_for false = after_map
+next_for true = elim [ none ↦ node mapping_page | some _ ↦ pure success ]
+
+abbrev first_map : (is_greedy : Bool) → Node (Op ⊕ Call) Value Computation
+first_map is_greedy = op (inl (on_memory (map_pages (size_for is_greedy)))) (next_for is_greedy)
+
+abbrev pub is_page : (size : ℕ) → Bool
+is_page size = eqb size 4096
+
+-- ## What holds at each step
+
+abbrev IsFresh : World → Type 0
+IsFresh world =
+    (memory : Memory) × (events : List Event) × (is_tidy memory ≡ true)
+    × (world_in memory events ≡ world)
+
+abbrev has_mapped : Result (Option Pointer × World) → Bool
+has_mapped (done (answer, world)) =
+    eqb (length world.sleepers) 0 && is_some answer && is_tidy world.memory
+has_mapped impossible = true
+has_mapped undefined = false
+
+always_maps : (is_greedy : Bool) (address : ℕ) (memory : Memory) (events : List Event)
+    → is_tidy memory ≡ true
+    → has_mapped (
+        perform x86_64 0
+          (plain (map_pages (size_for is_greedy)))
+          (some address)
+          (world_in memory events))
+      ≡ true
+always_maps is_greedy address memory _ tidy =
+    let addresses = range address (size_for is_greedy) in
+    let still =
+      stays_tidy memory (new_block pages addresses λ _. byte 0 no_provenance)
+      ∙ ap (λ it. it && true) tidy in
+    by_cases (ltb 0 address && eqb (address % 4096) 0)
+      (λ aligned.
+        by_cases (ltb (end_of addresses) (address_space x86_64))
+          (λ fits.
+            by_cases (all (is_clear_of addresses) memory) (λ clear. rw (aligned, fits, clear) still)
+              λ taken. rw (aligned, fits, taken))
+          λ beyond. rw (aligned, beyond))
+      λ unaligned. rw unaligned
+  where
+    by_cases : {Goal : Type 0} (test : Bool) → (test ≡ true → Goal) → (test ≡ false → Goal) → Goal
+    by_cases true if_so _ = if_so refl
+    by_cases false _ if_not = if_not refl
+
+page_counts :
+    (events : List Event) → 1 ≤ refusals_in is_page (λ _. false) (events ++ [ map_refused 4096 ])
+page_counts [] = omega
+page_counts (_ ∷ rest) = omega (page_counts rest)
+
+abbrev AtStage : Thread → World → Type 0
+AtStage (at_node (op (inr invocation) next) callers) world =
+    (main ≡ invocation) × ([ pure ] ≡ next ∷ callers) × IsFresh world
+AtStage (at_node (op (inl (reserve for_frame)) next) callers) world =
+    ((is_greedy : Bool) × (first_map is_greedy ≡ root (next tt)))
+    × ([ pure ] ≡ callers)
+    × IsFresh world
+AtStage (at_node (op (inl (on_world (plain (map_pages size)))) next) callers) world =
+    (is_greedy : Bool) × (size_for is_greedy ≡ size)
+    × (next_for is_greedy ≡ next)
+    × ([ pure ] ≡ callers)
+    × IsFresh world
+AtStage (at_node (op (inl (abort _)) _) _) world = 1 ≤ refusals_in is_page (λ _. false) world.trace
+AtStage (at_node (ret value) [ next ]) world =
+    (success ≡ value) × (is_tidy world.memory ≡ true) × (pure ≡ next)
+AtStage (at_node (ret value) []) world = (success ≡ value) × (is_tidy world.memory ≡ true)
+AtStage _ _ = ⊥
+
+-- What the thread has yet to ask for.
+abbrev still_wants : Thread → ℕ
+still_wants (at_node (op (inr _) _) _) = 4096
+still_wants (at_node (op (inl (on_world _)) _) _) = 4096
+still_wants (at_node (op (inl (reserve _)) _) _) = 4096
+still_wants _ = 0
+
+abbrev maps_left : Thread → ℕ
+maps_left (at_node (op (inr _) _) _) = 2
+maps_left (at_node (op (inl (on_world (plain (map_pages size)))) _) _) = cond (is_page size) 1 2
+maps_left (at_node (op (inl (reserve _)) _) _) = 2
+maps_left _ = 0
+
+abbrev left_in : State → ℕ
+left_in (running [ thread ] _) = maps_left thread
+left_in _ = 0
+
+two_at_most : (thread : Thread) → 0 + maps_left thread ≤ 2
+two_at_most (at_node (op (inl (on_world (plain (map_pages _)))) _) _) = grind_qf
+two_at_most _ = omega
+
+two_left : (state : State) → left_in state ≤ 2
+two_left (running [ thread ] _) = omega (two_at_most thread)
+two_left _ = omega
+
+one_fewer : (is_greedy : Bool) (answer : Option Pointer) (callers : List Caller)
+    → 1 + maps_left (at_node (root (next_for is_greedy answer)) callers)
+      ≤ cond (is_page (size_for is_greedy)) 1 2
+one_fewer true none callers =
+    subst (λ top. 1 + maps_left (at_node top callers) ≤ 2) (sym (root-node mapping_page)) omega
+one_fewer true (some _) callers =
+    subst (λ top. 1 + maps_left (at_node top callers) ≤ 2) (sym (root-node _)) omega
+one_fewer false none callers =
+    subst (λ top. 1 + maps_left (at_node top callers) ≤ 1) (sym (root-node _)) omega
+one_fewer false (some _) callers =
+    subst (λ top. 1 + maps_left (at_node top callers) ≤ 1) (sym (root-node _)) omega
+
+abbrev Invariant : State → (asked : ℕ) → Type 0
+Invariant (running [ thread ] world) asked =
+    (length world.sleepers ≡ 0) × AtStage thread world × asked + still_wants thread ≤ 4096
+Invariant (halted (aborted kind) trace) _ =
+    (kind ≡ stack_overflow) ⊎ (1 ≤ refusals_in is_page (λ _. false) trace)
+Invariant (halted (returned value) _) _ = success ≡ value
+Invariant _ _ = ⊥
+
+abbrev pub HasOverflowed : State → Type 0
+HasOverflowed (halted (aborted kind) _) = kind ≡ stack_overflow
+HasOverflowed _ = ⊥
+
+needs_only_stack : (thread : Thread) (world : World) (kind : AbortKind)
+    → AtStage thread world
+    → runs_out thread ≡ some kind
+    → kind ≡ stack_overflow
+needs_only_stack (at_node (op (inl (reserve for_frame)) _) _) _ kind _ same =
+    sym (some-injective stack_overflow kind same)
+needs_only_stack (at_node (op (inl (on_world (plain (map_pages _)))) _) _) _ kind _ never =
+    absurd (none-ne-some kind never)
+needs_only_stack (at_node (op (inl (on_world _)) _) _) _ _ never _ = absurd never
+needs_only_stack (at_node (op (inl (reserve _)) _) _) _ _ never _ = absurd never
+needs_only_stack _ _ kind _ never = absurd (none-ne-some kind never)
+
+is_awake : (world : World) (id : ℕ) → length world.sleepers ≡ 0 → is_asleep world id ≡ false
+is_awake record { sleepers = []; .. } _ _ = refl
+is_awake record { sleepers = _ ∷ _; .. } _ never = absurd grind_qf
+
+mod _ (platform : (name : String) → Option SystemCall) (is_greedy : Bool) where
+  abbrev pub one_page : Program
+  one_page = record {
+    declarations = record {
+      target = x86_64;
+      limits = record { max_type_depth = 128 };
+      types = λ _. none;
+      impls = λ _. none;
+      thread_locals = λ _. none;
+      any_trait = 0;
+    };
+    functions = λ _. none;
+    statics = [];
+    system_calls = platform;
+    foreign = λ _ _ _. node (first_map is_greedy);
+  }
+
+mod _ (platform : (name : String) → Option SystemCall) (is_greedy is_launched : Bool) where
+  abbrev program : Program
+  program = one_page platform is_greedy
+
+  abbrev pub page_source : Source
+  page_source = record {
+    program = program;
+    main = main;
+    config = record roomy { inputs = inputs_if is_launched };
+  }
+
+  abbrev asked_by : Thread → ℕ
+  asked_by thread = asks page_source.config thread mapped_bytes
+
+  mod _ (asked : ℕ) where
+    abbrev AfterAsking : (greedy : Bool) → Result (Option Pointer × World) → Type 0
+    AfterAsking greedy (done (answer, world)) =
+        Invariant (running [ at_node (root (next_for greedy answer)) [ pure ] ] world)
+          (asked + bytes_for (size_for greedy))
+    AfterAsking _ impossible = Unit
+    AfterAsking _ undefined = ⊥
+
+    mod _ (few : asked + 4096 ≤ 4096) where
+      is_content : (more : ℕ) (world : World)
+          → more ≤ 4096
+          → eqb (length world.sleepers) 0 && true && is_tidy world.memory ≡ true
+          → Invariant (running [ at_node (root (pure success)) [ pure ] ] world) (asked + more)
+      is_content more world small fine =
+          subst (λ top. Invariant (running [ at_node top [ pure ] ] world) (asked + more))
+            (sym (root-node _))
+            (grind_qf only fine, (refl, grind_qf only fine, refl), omega (few, small))
+
+      after_grant : (greedy : Bool) (result : Result (Option Pointer × World))
+          → has_mapped result ≡ true
+          → AfterAsking greedy result
+      after_grant true (done (some _, world)) fine = is_content 0 world omega fine
+      after_grant false (done (some _, world)) fine = is_content 4096 world omega fine
+      after_grant _ impossible _ = tt
+      after_grant _ _ never = absurd (grind_qf only never)
+
+      after_answer : (greedy : Bool) (choice : Option ℕ) (memory : Memory) (events : List Event)
+          → is_tidy memory ≡ true
+          → AfterAsking greedy (
+              perform x86_64 0
+                (plain (map_pages (size_for greedy)))
+                choice
+                (world_in memory events))
+      after_answer true none memory events tidy =
+          subst
+            (λ top.
+              Invariant
+                (running [ at_node top [ pure ] ]
+                  (world_in memory (events ++ [ map_refused (2 ^ 62) ])))
+                (asked + 0))
+            (sym (root-node mapping_page))
+            (refl, (false, refl, refl, refl, (memory, _, tidy, refl)), omega few)
+      after_answer false none memory events _ =
+          subst
+            (λ top.
+              Invariant
+                (running [ at_node top [ pure ] ]
+                  (world_in memory (events ++ [ map_refused 4096 ])))
+                (asked + 4096))
+            (sym (root-node _)) (refl, page_counts events, omega few)
+      after_answer greedy (some address) memory events tidy =
+          after_grant greedy _ (always_maps greedy address memory events tidy)
+
+    after_move : (world : World) {before after : Thread}
+        → ThreadStep program before after
+        → Invariant (running [ before ] world) asked
+        → Invariant (running [ after ] world) (asked + asked_by before)
+    after_move world (calls invocation next callers) (awake, stage, few) =
+        subst
+          (λ it.
+            Invariant (running [ at_node (root (enter program it)) (next ∷ callers) ] world)
+              (asked + 0))
+          stage.0
+          (subst (λ top. Invariant (running [ at_node top (next ∷ callers) ] world) (asked + 0))
+            (sym (root-node _))
+            (awake, ((is_greedy, sym (root-node (first_map is_greedy))), stage.1, stage.2), omega))
+    after_move world (reserves for_frame _ callers) (awake, stage, few) =
+        subst (λ top. Invariant (running [ at_node top callers ] world) (asked + 0)) stage.0.1
+          (awake, (stage.0.0, refl, refl, stage.1, stage.2), omega)
+    after_move world (returns value next []) (awake, stage, few) =
+        subst
+          (λ (it : Caller). Invariant (running [ at_node (root (it value)) [] ] world) (asked + 0))
+          stage.2
+          (subst (λ top. Invariant (running [ at_node top [] ] world) (asked + 0))
+            (sym (root-node _)) (awake, (stage.0, stage.1), omega))
+    after_move _ (returns _ _ (_ ∷ _)) holds = absurd holds.1
+    after_move _ _ holds = absurd holds.1
+
+    at_ending : (world : World) (thread : Thread) (outcome : Outcome)
+        → ending 0 thread ≡ some outcome
+        → AtStage thread world
+        → Invariant (halted outcome world.trace) asked
+    at_ending world (at_node (ret _) []) _ same stage =
+        subst (λ it. Invariant (halted it world.trace) asked) (some-injective _ _ same) stage.0
+    at_ending world (at_node (op (inl (abort _)) _) _) _ same stage =
+        subst (λ it. Invariant (halted it world.trace) asked) (some-injective _ _ same) (inr stage)
+    at_ending _ (at_node fault _) _ _ never = absurd never
+    at_ending _ _ outcome never _ = absurd (none-ne-some outcome never)
+
+  after_own_step : (asked : ℕ) (only : Thread) (world : World) {thread : Thread} {after : State}
+      → StepBy program [ only ] world 0 thread after
+      → Invariant (running [ thread ] world) asked
+      → Invariant after (asked + asked_by thread)
+  after_own_step asked _ world (moves move) holds = after_move asked world move holds
+  after_own_step _ _ world (halts thread outcome same) holds =
+      at_ending _ world thread outcome same holds.1
+  after_own_step asked _ _ (performs (plain (map_pages size)) next callers choice answer after went)
+        (_, (greedy, same_size, same_next, same_callers, (memory, events, tidy, same_world)), few) =
+      let holds =
+        subst (AfterAsking asked greedy)
+          ((λ i. perform x86_64 0 (plain (map_pages (same_size i))) choice (same_world i)) ∙ went)
+          (after_answer asked few greedy choice memory events tidy) in
+      let same : (at_node (root (next_for greedy answer)) [ pure ], size_for greedy)
+          ≡ (at_node (root (next answer)) callers, size) =
+        λ i. (at_node (root (same_next i answer)) (same_callers i), same_size i) in
+      subst (λ (it : Thread × ℕ). Invariant (running [ it.0 ] after) (asked + bytes_for it.1)) same
+        holds
+  after_own_step asked _ _ (violates (plain (map_pages _)) _ _ choice went)
+        (_, (greedy, same_size, _, _, (memory, events, tidy, same_world)), few) =
+      subst (AfterAsking asked greedy)
+        ((λ i. perform x86_64 0 (plain (map_pages (same_size i))) choice (same_world i)) ∙ went)
+        (after_answer asked few greedy choice memory events tidy)
+  after_own_step _ _ world (exhausts thread may) holds =
+      inl (needs_only_stack thread world _ holds.1 may)
+  after_own_step _ _ world (cleans_up _ id o found) holds =
+      absurd (none-ne-some o (nothing_to_clean world.memory id id holds.1.1 ∙ found))
+  after_own_step _ _ _ _ holds = absurd holds.1
+
+  after_step : {before after : State} (move : Step program before after) (used : Usage)
+      → Invariant before (used mapped_bytes)
+      → Invariant after (usage_after page_source.config (mover move) used mapped_bytes)
+  after_step (schedules [ only ] world zero thread found _ move) used holds =
+      after_own_step (used mapped_bytes) only world move (
+        subst (λ it. Invariant (running [ it ] world) (used mapped_bytes))
+          (some-injective only thread found) holds)
+  after_step (schedules [ _ ] _ (suc _) thread never _ _) _ _ = absurd (none-ne-some thread never)
+  after_step (wakes_up [ _ ] world id asleep) _ holds =
+      absurd (false≢true (sym (is_awake world id holds.0) ∙ asleep))
+  after_step (pauses _) _ holds = holds
+  after_step _ _ never = absurd never
+
+  at_start : (state : State) → StartsIn page_source state → Invariant state 0
+  at_start state starts =
+      let (memory, tidy, same) = starts_tidy program is_launched main state starts in
+      subst (λ first. Invariant first 0) same (refl, (refl, refl, (memory, [], tidy, refl)), omega)
+
+  -- ## It is safe
+
+  after_steps : {before after : State}
+      → Steps program before after
+      → (used : Usage) → Invariant before (used mapped_bytes)
+      → (asked : ℕ) × Invariant after asked
+  after_steps (no_steps _) used holds = (used mapped_bytes, holds)
+  after_steps (first_step move rest) used holds =
+      after_steps rest (usage_after page_source.config (mover move) used)
+        (after_step move used holds)
+
+  pub one_page_is_safe : IsSafe page_source
+  one_page_is_safe outcome events (first, starts, steps) =
+      let last = after_steps steps (λ _. 0) (at_start first starts) in
+      ∣ is_shown last.0 outcome last.1 ∣₁
+    where
+      is_shown : (asked : ℕ) (it : Outcome)
+          → Invariant (halted it events) asked
+          → (status : Status) × (shown : List Event) × Shows (halted it events) status shown
+      is_shown _ (returned _) same = (exited 0, calls_in events,
+          subst (λ value. Shows (halted (returned value) events) (exited 0) (calls_in events)) same
+            has_returned)
+      is_shown _ (aborted _) _ = (_, _, has_aborted)
+      is_shown _ _ never = absurd never
+
+  -- ## What it allows
+
+  abort_needs_refusal : {state : State} {status : Status} {shown : List Event} (asked : ℕ)
+      → Shows state status shown
+      → Invariant state asked
+      → status ≡ Status.overflowed
+      → HasOverflowed state ⊎ (1 ≤ refusals_in is_page (λ _. false) (trace_of state))
+  abort_needs_refusal _ has_aborted (inr refused) _ = inr refused
+  abort_needs_refusal _ has_aborted (inl is_stack) _ = inl is_stack
+  abort_needs_refusal _ _ _ never = absurd (cc never)
+
+  panic_needs_refusal : {state : State} {status : Status} {shown : List Event} (asked : ℕ)
+      → Shows state status shown
+      → Invariant state asked
+      → status ≡ Status.panicked
+      → 1 ≤ refusals_in is_page (λ _. false) (trace_of state)
+  panic_needs_refusal _ has_aborted (inr refused) _ = refused
+  panic_needs_refusal _ (has_aborted {kind = user_abort}) (inl never) _ = absurd (cc never)
+  panic_needs_refusal _ _ _ never = absurd (cc never)
+
+  wants_enough : (thread : Thread) (world : World)
+      → AtStage thread world
+      → asked_by thread ≤ still_wants thread
+  wants_enough (at_node (op (inl (on_world (plain (map_pages _)))) _) _) _ stage =
+      grind_qf only stage.1
+  wants_enough (at_node (op (inl (on_world (remap_pages _ _ _))) _) _) _ never = absurd never
+  wants_enough (at_node (op (inl (spawn _ _)) _) _) _ never = absurd never
+  wants_enough _ _ _ = omega
+
+  asks_for_little :
+      {state : State} {status : Status} {shown : List Event} (earlier asked : Resource → ℕ)
+      → Shows state status shown
+      → Invariant state (earlier mapped_bytes)
+      → status ≡ Status.running
+      → MayAsk page_source.config state earlier asked
+      → asked mapped_bytes ≤ 4096
+  asks_for_little _ _ (is_running {threads = [ thread ]} {world}) holds _ may =
+      grind_qf (may mapped_bytes, holds.2, wants_enough thread world holds.1)
+  asks_for_little _ _ is_running never _ _ = absurd never
+  asks_for_little _ _ (has_aborted {kind = user_abort}) _ never _ = absurd (cc never)
+  asks_for_little _ _ _ _ never _ = absurd (cc never)
+
+  wants_no_thread : (thread : Thread) (world : World)
+      → AtStage thread world
+      → asks page_source.config thread new_threads ≡ 0
+  wants_no_thread (at_node (op (inl (spawn _ _)) _) _) _ never = absurd never
+  wants_no_thread (at_node (op (inl (on_world (plain (map_pages _)))) _) _) _ _ = refl
+  wants_no_thread _ _ _ = refl
+
+  adds_no_thread :
+      {before after : State} (move : Step program before after) (used : Usage) (asked : ℕ)
+      → Invariant before asked
+      → usage_after page_source.config (mover move) used new_threads ≡ used new_threads
+  adds_no_thread (schedules [ only ] world zero own found _ _) _ _ holds = omega (
+      wants_no_thread own world
+        (subst (λ it. AtStage it world) (some-injective only own found) holds.1))
+  adds_no_thread (schedules [ _ ] _ (suc _) own never _ _) _ _ _ = absurd (none-ne-some own never)
+  adds_no_thread (schedules _ _ _ _ _ _ _) _ _ never = absurd never
+  adds_no_thread _ _ _ _ = refl
+
+  asks_for_no_more :
+      {state : State} {status : Status} {shown : List Event} (earlier asked : Resource → ℕ)
+      → Shows state status shown
+      → Invariant state (earlier mapped_bytes)
+      → status ≡ Status.running
+      → MayAsk page_source.config state earlier asked
+      → asked new_threads ≤ earlier new_threads
+  asks_for_no_more _ _ (is_running {threads = [ thread ]} {world}) holds _ may =
+      grind_qf (may new_threads, wants_no_thread thread world holds.1)
+  asks_for_no_more _ _ is_running never _ _ = absurd never
+  asks_for_no_more _ _ (has_aborted {kind = user_abort}) _ never _ = absurd (cc never)
+  asks_for_no_more _ _ _ _ never _ = absurd (cc never)
+
+  abbrev advised_by : Thread → ℕ
+  advised_by thread = asks page_source.config thread unmappings
+
+  wants_few : (thread : Thread) (world : World)
+      → AtStage thread world
+      → advised_by thread ≤ maps_left thread
+  wants_few (at_node (op (inl (on_world (plain (map_pages _)))) _) _) _ _ = grind_qf
+  wants_few (at_node (op (inl (on_world _)) _) _) _ never = absurd never
+  wants_few (at_node (op (inl (spawn _ _)) _) _) _ never = absurd never
+  wants_few _ _ _ = omega
+
+  spends_own : (asked : ℕ) (only : Thread) (world : World) {thread : Thread} {after : State}
+      → StepBy program [ only ] world 0 thread after
+      → Invariant (running [ thread ] world) asked
+      → advised_by thread + left_in after ≤ maps_left thread
+  spends_own _ _ _ (moves (calls invocation next callers)) _ =
+      two_at_most (at_node (root (enter program invocation)) (next ∷ callers))
+  spends_own _ _ _ (moves (reserves _ next callers)) _ =
+      two_at_most (at_node (root (next tt)) callers)
+  spends_own _ _ _ (moves (returns value _ [])) (_, stage, _) =
+      subst (λ (it : Caller). 0 + maps_left (at_node (root (it value)) []) ≤ 0) stage.2
+        (subst (λ top. 0 + maps_left (at_node top []) ≤ 0) (sym (root-node _)) omega)
+  spends_own _ _ _ (moves _) holds = absurd holds.1
+  spends_own _ _ world (halts thread _ _) holds = omega (wants_few thread world holds.1)
+  spends_own _ _ _ (performs (plain (map_pages size)) next callers _ answer _ _)
+        (_, (greedy, same_size, same_next, _, _), _) =
+      subst
+        (λ (it : Computation × ℕ).
+          1 + maps_left (at_node (root it.0) callers) ≤ cond (is_page it.1) 1 2)
+        (λ i. (same_next i answer, same_size i)) (one_fewer greedy answer callers)
+  spends_own _ _ world (violates (plain (map_pages size)) next callers _ _) holds =
+      omega (wants_few (at_node (op (inl (on_memory (map_pages size))) next) callers) world holds.1)
+  spends_own _ _ world (exhausts thread _) holds = omega (wants_few thread world holds.1)
+  spends_own _ _ world (cleans_up _ id o found) holds =
+      absurd (none-ne-some o (nothing_to_clean world.memory id id holds.1.1 ∙ found))
+  spends_own _ _ _ _ holds = absurd holds.1
+
+  spends : {before after : State} (move : Step program before after) (used : Usage)
+      → Invariant before (used mapped_bytes)
+      → usage_after page_source.config (mover move) used unmappings + left_in after
+        ≤ used unmappings + left_in before
+  spends (schedules [ only ] world zero thread found _ move) used holds =
+      let same = some-injective only thread found in
+      omega (ap maps_left same,
+        spends_own (used mapped_bytes) only world move
+          (subst (λ it. Invariant (running [ it ] world) (used mapped_bytes)) same holds))
+  spends (schedules [ _ ] _ (suc _) thread never _ _) _ _ = absurd (none-ne-some thread never)
+  spends (wakes_up [ _ ] world id asleep) _ holds =
+      absurd (false≢true (sym (is_awake world id holds.0) ∙ asleep))
+  spends (pauses _) _ _ = omega
+  spends _ _ never = absurd never
+
+  asks_within :
+      {state : State} {status : Status} {shown : List Event} (earlier asked : Resource → ℕ)
+      → Shows state status shown
+      → Invariant state (earlier mapped_bytes)
+      → status ≡ Status.running
+      → MayAsk page_source.config state earlier asked
+      → asked unmappings ≤ earlier unmappings + left_in state
+  asks_within _ _ (is_running {threads = [ thread ]} {world}) holds _ may =
+      grind_qf (may unmappings, wants_few thread world holds.1)
+  asks_within _ _ is_running never _ _ = absurd never
+  asks_within _ _ (has_aborted {kind = user_abort}) _ never _ = absurd (cc never)
+  asks_within _ _ _ _ never _ = absurd (cc never)
+
+  mod _ (run : Run program) (starts : StartsIn page_source (run.state 0)) where
+    abbrev used_at : ℕ → Usage
+    used_at = usage page_source.config run
+
+    always : (time : ℕ) → Invariant (run.state time) (used_at time mapped_bytes)
+    always zero = at_start (run.state 0) starts
+    always (suc time) = after_step (run.step time) (used_at time) (always time)
+
+    never_spawns : (time : ℕ) → used_at time new_threads ≡ 0
+    never_spawns zero = refl
+    never_spawns (suc time) =
+        adds_no_thread (run.step time) (used_at time) (used_at time mapped_bytes) (always time)
+        ∙ never_spawns time
+
+    maps_twice : (time : ℕ) → used_at time unmappings + left_in (run.state time) ≤ 2
+    maps_twice zero = omega (two_left (run.state 0))
+    maps_twice (suc time) =
+        omega (spends (run.step time) (used_at time) (always time), maps_twice time)
+
+    pub explained_panic : (time : ℕ) (seen : Snapshot)
+        → Explains page_source run time seen
+        → seen.status ≡ Status.panicked
+        → 1 ≤ seen.ledger.refused_maps is_page
+    explained_panic time _ explains same =
+        omega (panic_needs_refusal (used_at time mapped_bytes) explains.0 (always time) same,
+          explains.2 is_page)
+
+    explained_abort_was_refused : (time : ℕ) (seen : Snapshot)
+        → Explains page_source run time seen
+        → seen.status ≡ Status.overflowed
+        → HasOverflowed (run.state time) ⊎ (1 ≤ seen.ledger.refused_maps is_page)
+    explained_abort_was_refused time _ explains same =
+        elim (abort_needs_refusal (used_at time mapped_bytes) explains.0 (always time) same) [
+          | inl is_stack ↦ inl is_stack
+          | inr refused ↦ inr (omega (refused, explains.2 is_page))
+        ]
+
+  mod _ {behavior : Behavior} (why : Explanation page_source never_hangs behavior) where
+    pub aborts_only_if_refused : (time : ℕ)
+        → (behavior time).status ≡ Status.overflowed
+        → HasOverflowed (why.run.state (why.clock time))
+          ⊎ (1 ≤ (behavior time).ledger.refused_maps is_page)
+    aborts_only_if_refused time =
+        explained_abort_was_refused why.run why.starts (why.clock time) (behavior time)
+          (why.explains time)
+
+    pub asks_for_no_thread : (time : ℕ)
+        → (behavior time).status ≡ Status.running
+        → (behavior time).ledger.asked new_threads ≡ 0
+    asks_for_no_thread time same =
+        let now = why.clock time in
+        omega (never_spawns why.run why.starts now,
+          asks_for_no_more (usage page_source.config why.run now) (behavior time).ledger.asked
+            (why.explains time).0 (always why.run why.starts now) same (why.explains time).1)
+
+    pub asks_for_one_page : (time : ℕ)
+        → (behavior time).status ≡ Status.running
+        → (behavior time).ledger.asked mapped_bytes ≤ 4096
+    asks_for_one_page time same =
+        let now = why.clock time in
+        asks_for_little (usage page_source.config why.run now) (behavior time).ledger.asked
+          (why.explains time).0 (always why.run why.starts now) same (why.explains time).1
+
+    -- A map earns one, and there are at most two maps.
+    pub asks_for_two_unmappings : (time : ℕ)
+        → (behavior time).status ≡ Status.running
+        → (behavior time).ledger.asked unmappings ≤ 2
+    asks_for_two_unmappings time same =
+        let now = why.clock time in
+        omega (maps_twice why.run why.starts now,
+          asks_within (usage page_source.config why.run now) (behavior time).ledger.asked
+            (why.explains time).0 (always why.run why.starts now) same (why.explains time).1)
+
+-- ## An honest refusal
+
+mod _ (platform : (name : String) → Option SystemCall) where
+  abbrev mapping : Thread
+  mapping = at_node mapping_page [ pure ]
+
+  abbrev giving_up : Thread
+  giving_up = at_node (root (after_map none)) [ pure ]
+
+  abbrev state_at : ℕ → State
+  state_at zero = running [ new_thread main ] (world_with [])
+  state_at (suc zero) = running [ at_node reserving [ pure ] ] (world_with [])
+  state_at (suc (suc zero)) = running [ mapping ] (world_with [])
+  state_at (suc (suc (suc zero))) = running [ giving_up ] (world_with [ map_refused 4096 ])
+  state_at _ = halted (aborted heap_overflow) [ map_refused 4096 ]
+
+  abbrev step_at : (time : ℕ) → Step (one_page platform false) (state_at time) (state_at (suc time))
+  step_at zero = schedules _ _ 0 _ refl refl (
+      moves (
+        subst (λ top. ThreadStep (one_page platform false) (new_thread main) (at_node top [ pure ]))
+          (root-node _) (calls main pure [])))
+  step_at (suc zero) = schedules _ _ 0 _ refl refl (
+      moves (
+        subst
+          (λ top.
+            ThreadStep (one_page platform false) (at_node reserving [ pure ])
+              (at_node top [ pure ]))
+          (root-node mapping_page) (reserves for_frame _ [ pure ])))
+  step_at (suc (suc zero)) = schedules _ _ 0 mapping refl refl (
+      performs (plain (map_pages 4096)) after_map [ pure ] none none
+        (world_with [ map_refused 4096 ]) refl)
+  step_at (suc (suc (suc zero))) = schedules _ _ 0 _ refl refl (
+      halts giving_up (aborted heap_overflow)
+        (ap (λ top. ending 0 (at_node top [ pure ])) (root-node _)))
+  step_at _ = pauses _
+
+  nothing_missed : (time : ℕ) → missed_writes (step_at time) ≡ []
+  nothing_missed (suc (suc (suc (suc _)))) = refl
+  nothing_missed _ = refl
+
+  abbrev refused : Snapshot
+  refused = record {
+    status = Status.overflowed;
+    trace = [];
+    ledger = record {
+      asked = elim [ mapped_bytes ↦ 4096 | _ ↦ 0 ];
+      refused_maps = λ has_size. cond (has_size 4096) 1 0;
+      refused_threads = 0;
+    };
+  }
+
+  giving_up_is_right : Allows (page_source platform false false) never_hangs λ _. refused
+  giving_up_is_right =
+      let run : Run (one_page platform false) = record { state = state_at; step = step_at } in
+      ∣ record {
+        run = run;
+        starts =
+            (record {
+              of_static = λ _. 0;
+              of_nans = λ _. 0;
+              of_function = λ _ _. (0, omega);
+              of_table = λ _ _. (0, omega);
+            },
+              refl);
+        is_fair = record {
+          to_threads =
+              λ _ now. (suc (suc (suc (suc now))), omega, λ never. absurd (false≢true never));
+          to_writes = λ now. (0,
+              λ time _.
+                ap (all λ (write : Message). leb (access_count (state_at now)) write.access)
+                  (nothing_missed time));
+        };
+        clock = λ time. suc (suc (suc (suc time)));
+        never_goes_back = λ time. omega;
+        never_stops = λ target. (target, omega);
+        explains = λ time. (has_aborted, tt, λ _. omega, λ _. omega);
+      } ∣₁

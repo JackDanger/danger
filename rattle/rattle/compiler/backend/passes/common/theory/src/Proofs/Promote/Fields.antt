@@ -1,0 +1,911 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What a struct or an enum in memory has to do with its fields.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action
+from RattleDenotation.Expressions use Locals, holds_of, with_field
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, from_offset, in_order, in_range, overwrite, range, read_digits,
+    read_number
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout, in_niche, is_byte
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, decode_aggregate, decode_fields, encode_fields, field_niche,
+    field_range, index_of_tag, is_number, read_variant, tag_of_variant, variant_of_tag, with_tag
+from RattleLanguage.Options use all, any, bind, is_some
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside, same_number, same_type_iff
+from RattleLanguage.Proofs.Copying use copies_lose, stores_bytes
+from RattleLanguage.Proofs.EveryLayout use Decoded, decoded
+from RattleLanguage.Proofs.Information use AreBytes, ByteBelow
+from RattleLanguage.Proofs.Layout use
+    Apart, Avoids, Covered, GoodVariant, any_found, both_true, covered_outside, field_avoids,
+    layout_sound, no_such_tag, range_found
+from RattleLanguage.Proofs.Options use All, all_at, bind_found
+from RattleLanguage.Proofs.Usable.Checks use
+    all_clear_of, holds_the_niche, holds_the_tags, is_recognized, niches_of, same_range
+from RattleLanguage.Target use Endianness, Target, address_space, big_endian, little_endian
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, GenericArgs, array_of, instance_of
+from RattleLanguage.Value use
+    Byte, Pointer, Value, Values, aggregate, byte, next_value, no_values, uninit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Promote.Parts use can_split, field_type, field_types, is_enum, variant_count
+from RattleMirOptimizer.Proofs.Promote.Assignments use compared
+from RattleMirOptimizer.Proofs.Promote.Layouts use
+    LaysOut, Opened, Pairwise, Shaped, enum_keeps, keeps_layouts, layout_is_local, next_pair,
+    no_pairs, opened, opened_array, same_field, shaped, split_keeps
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from native.Nat use zero-div
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The values are those that `at` finds for each field, given its index.
+abbrev pub FieldValues : {A : Type 0} (at : ℕ → A → Option Value) → List A → Values → Type 0
+FieldValues _ [] no_values = Unit
+FieldValues at (first ∷ rest) (next_value value others) =
+    (at 0 first ≡ some value) × FieldValues (λ i. at (suc i)) rest others
+FieldValues _ _ _ = ⊥
+
+pub shifted : (address offset : ℕ) (contents : Bytes)
+    → from_offset offset (from_offset address contents) ≡ from_offset (address + offset) contents
+shifted address offset contents =
+    fun_ext λ i. ap contents let e : address + (offset + i) ≡ address + offset + i = omega in e
+
+byte_refl : (b : Byte) → ByteBelow b b
+byte_refl uninit = refl
+byte_refl (byte _ _) = (refl, inr refl)
+
+digit_grows : (less more : Byte) (n : ℕ)
+    → ByteBelow less more
+    → byte_number less ≡ some n
+    → byte_number more ≡ some n
+digit_grows uninit _ n _ found = absurd (none-ne-some n found)
+digit_grows (byte _ _) uninit _ below _ = absurd below
+digit_grows (byte _ _) (byte _ _) _ below found = ap some (sym below.0) ∙ found
+
+digits_grow : (size : ℕ) (less more : Bytes) (n : ℕ)
+    → ((i : ℕ) → ByteBelow (less i) (more i))
+    → read_digits size less ≡ some n
+    → read_digits size more ≡ some n
+digits_grow zero _ _ _ _ found = found
+digits_grow (suc size) less more _ below found =
+    let rest = read_digits size λ i. less (suc i) in
+    let (low, first, later) =
+      bind_found (byte_number (less 0)) (λ low. bind rest λ high. some (low + 256 * high)) found in
+    let (high, others, is) = bind_found rest (λ high. some (low + 256 * high)) later in
+    rw (digits_grow size (λ i. less (suc i)) (λ i. more (suc i)) high (λ i. below (suc i)) others,
+        digit_grows (less 0) (more 0) low (below 0) first)
+      is
+
+number_grows : (order : Endianness) (size : ℕ) (less more : Bytes) (n : ℕ)
+    → ((i : ℕ) → ByteBelow (less i) (more i))
+    → read_number order size less ≡ some n
+    → read_number order size more ≡ some n
+number_grows little_endian size less more n below = digits_grow size less more n below
+number_grows big_endian size less more n below =
+    digits_grow size (in_order big_endian size less) (in_order big_endian size more) n
+      λ i. below (size - 1 - i)
+
+pair_at : {A B : Type 0} {R : A → B → Type 0} {left : List A} {right : List B} (i : ℕ) (a : A)
+    → Pairwise R left right
+    → get_elem? left i ≡ some a
+    → (b : B) × (get_elem? right i ≡ some b) × R a b
+pair_at _ a no_pairs found = absurd (none-ne-some a found)
+pair_at {R} zero a (next_pair {b} first _) found =
+    (b, refl, subst (λ it. R it b) (some-injective _ a found) first)
+pair_at (suc i) a (next_pair _ rest) found = pair_at i a rest found
+
+row_at : {A B : Type 0} {R : A → B → Type 0} {left : List (List A)} {right : List (List B)} (i : ℕ)
+    → Pairwise (Pairwise R) left right
+    → ((row : List B) × (get_elem? right i ≡ some row)
+        × (i < length left)
+        × Pairwise R (get_or left i []) row)
+      ⊎ ((get_elem? right i ≡ none) × (get_or left i [] ≡ []))
+row_at _ no_pairs = inr (refl, refl)
+row_at zero (next_pair {b} first _) = inl (b, refl, omega, first)
+row_at (suc i) (next_pair _ rest) = elim (row_at i rest) [
+  | inl (row, found, inside, pairs) ↦ inl (row, found, omega only inside, pairs)
+  | inr it ↦ inr it
+]
+
+pub some_found : {A : Type 0} (o : Option A) → is_some o ≡ true → (a : A) × (o ≡ some a)
+some_found (some a) _ = (a, refl)
+some_found none wrong = absurd (false≢true wrong)
+
+mod _ (target : Target) where
+  pub covered_at : (fields : List Field) (index i : ℕ) (field : Field)
+      → get_elem? fields index ≡ some field
+      → in_range (field_range field) i ≡ true
+      → Covered target fields i
+  covered_at [] _ _ field found _ = none-ne-some field found
+  covered_at (first ∷ _) zero i field found inside =
+      inl (ap (λ it. in_range (field_range it) i) (some-injective first field found) ∙ inside)
+  covered_at (_ ∷ rest) (suc index) i field found inside =
+      inr (covered_at rest index i field found inside)
+
+  one_owner : (fields : List Field) (j k i : ℕ) (a b : Field)
+      → Apart target fields
+      → get_elem? fields j ≡ some a
+      → get_elem? fields k ≡ some b
+      → in_range (field_range a) i ≡ true
+      → in_range (field_range b) i ≡ true
+      → j ≡ k
+  one_owner [] _ _ _ a _ _ found _ _ _ = absurd (none-ne-some a found)
+  one_owner (_ ∷ _) zero zero _ _ _ _ _ _ _ _ = refl
+  one_owner (first ∷ rest) zero (suc k) i a b apart p q in_a in_b = absurd (false≢true (
+        sym (apart.0 i (covered_at rest k i b q in_b))
+        ∙ ap (λ it. in_range (field_range it) i) (some-injective first a p)
+        ∙ in_a))
+  one_owner (first ∷ rest) (suc j) zero i a b apart p q in_a in_b = absurd (false≢true (
+        sym (apart.0 i (covered_at rest j i a p in_a))
+        ∙ ap (λ it. in_range (field_range it) i) (some-injective first b q)
+        ∙ in_b))
+  one_owner (_ ∷ rest) (suc j) (suc k) i a b apart p q in_a in_b =
+      ap suc (one_owner rest j k i a b apart.1 p q in_a in_b)
+
+  abbrev Decodes : Bytes → Field → Type 0
+  Decodes bytes field =
+      (value : Value) × (field.layout.decode (from_offset field.offset bytes) ≡ some value)
+
+  first_decoded : (field : Field) (rest : List Field) (bytes : Bytes) (values : Values)
+      → decode_fields (field ∷ rest) bytes ≡ some values
+      → (it : Decodes bytes field) × (others : Values) × (decode_fields rest bytes ≡ some others)
+        × (next_value it.0 others ≡ values)
+  first_decoded field rest bytes values found =
+      let (value, first, more) =
+        bind_found (field.layout.decode (from_offset field.offset bytes))
+          (λ value. bind (decode_fields rest bytes) λ others. some (next_value value others))
+          found in
+      let (others, later, is) =
+        bind_found (decode_fields rest bytes) (λ others. some (next_value value others)) more in
+      ((value, first), others, later, some-injective _ values is)
+
+  each_decodes : (fields : List Field) (bytes : Bytes) (values : Values)
+      → decode_fields fields bytes ≡ some values
+      → All (Decodes bytes) fields
+  each_decodes [] _ _ _ = tt
+  each_decodes (field ∷ rest) bytes values found =
+      let (it, others, later, _) = first_decoded field rest bytes values found in
+      (it, each_decodes rest bytes others later)
+
+  all_decode : (fields : List Field) (bytes : Bytes)
+      → All (Decodes bytes) fields
+      → (values : Values) × (decode_fields fields bytes ≡ some values)
+  all_decode [] _ _ = (no_values, refl)
+  all_decode (_ ∷ rest) bytes ((value, first), each) =
+      let (others, later) = all_decode rest bytes each in
+      (next_value value others, rw (later, first))
+
+  values_found :
+      {R : Concrete → Field → Type 0} {types : List Concrete} {fields : List Field}
+      (at : ℕ → Concrete → Option Value) (bytes : Bytes) (values : Values)
+      → Pairwise R types fields
+      → ((i : ℕ) (ty : Concrete) (field : Field)
+          → get_elem? fields i ≡ some field
+          → R ty field
+          → at i ty ≡ field.layout.decode (from_offset field.offset bytes))
+      → decode_fields fields bytes ≡ some values
+      → FieldValues at types values
+  values_found at _ values no_pairs _ found =
+      subst (FieldValues at []) (some-injective no_values values found) tt
+  values_found at bytes values (next_pair {a} {b} {left} {right} first rest) each found =
+      let (it, others, later, is) = first_decoded b right bytes values found in
+      subst (FieldValues at (a ∷ left)) is (each 0 a b refl first ∙ it.1,
+        values_found (λ i. at (suc i)) bytes others rest (λ i. each (suc i)) later)
+
+  by_index : {A : Type 0} (P : A → Type 0) (list : List A)
+      → ((i : ℕ) (a : A) → get_elem? list i ≡ some a → P a)
+      → All P list
+  by_index _ [] _ = tt
+  by_index P (first ∷ rest) each = (each 0 first refl, by_index P rest λ i. each (suc i))
+
+  -- A variant that has no tag is found only as the untagged one.
+  found_untagged : (n first variant : ℕ) (tags : List (Option ℕ)) (otherwise : Option ℕ)
+      → index_of_tag n first tags otherwise ≡ some variant
+      → ((i : ℕ) → first + i ≡ variant → bind (get_elem? tags i) (λ it. it) ≡ none)
+      → otherwise ≡ some variant
+  found_untagged _ _ _ [] _ found _ = found
+  found_untagged n first variant (tag ∷ rest) otherwise found untagged =
+      go (is_number n tag) refl found λ later.
+        found_untagged n (first + 1) variant rest otherwise later
+          λ i e. untagged (suc i) (omega only e)
+    where
+      go : (b : Bool)
+          → is_number n tag ≡ b
+          → cond b (some first) (index_of_tag n (first + 1) rest otherwise) ≡ some variant
+          → (index_of_tag n (first + 1) rest otherwise ≡ some variant → otherwise ≡ some variant)
+          → otherwise ≡ some variant
+      go true e here _ = absurd (false≢true (
+            ap (is_number n) (sym (untagged 0 (omega only (some-injective first variant here))))
+            ∙ e))
+      go false _ there later = later there
+
+  -- If every field is valid and nothing else has changed, neither has the variant.
+  variant_stays : (shape : Shape) (variant : ℕ) (fields : List Field) (old new : Bytes) (n : ℕ)
+      → is_recognized shape variant fields (tag_of_variant shape variant) ≡ true
+      → All (λ field. Avoids target (field_niche field) new) fields
+      → ((i : ℕ) → (Covered target fields i → ⊥) → new i ≡ old i)
+      → read_number target.endianness shape.tag.size (from_offset shape.tag.start old) ≡ some n
+      → variant_of_tag shape n ≡ some variant
+      → read_variant shape target (from_offset shape.tag.start new) ≡ some variant
+  variant_stays shape variant fields old new n recognized valid outside has_tag has_variant =
+      go (tag_of_variant shape variant) refl recognized
+    where
+      niches : (fields : List Field)
+          → All (λ field. Avoids target (field_niche field) new) fields
+          → All (λ gap. Avoids target gap new) (map field_niche fields)
+      niches [] _ = tt
+      niches (_ ∷ rest) each = (each.0, niches rest each.1)
+
+      is_clear : (a b c d e f : Bool) → a && b && c && d && e && f ≡ true → d ≡ true
+      is_clear a b c d e f holds = grind_qf only holds
+
+      has_niche : (a b c : Bool) → not a || b && c ≡ true → a ≡ true → b ≡ true
+      has_niche a b c holds is = grind_qf only (holds, is)
+
+      go : (tag : Option ℕ)
+          → tag_of_variant shape variant ≡ tag
+          → is_recognized shape variant fields tag ≡ true
+          → read_variant shape target (from_offset shape.tag.start new) ≡ some variant
+      go (some own) _ holds =
+          let clear =
+            is_clear (ltb own (256 ^ shape.tag.size)) (is_number variant (variant_of_tag shape own))
+              (not (is_number variant shape.untagged)) (all_clear_of shape.tag fields)
+              (same_range shape.tag shape.niche.bytes) (not (in_niche shape.niche own)) holds in
+          let same =
+            same_number target.endianness shape.tag.size (from_offset shape.tag.start new)
+              (from_offset shape.tag.start old)
+              λ i small. outside (shape.tag.start + i) λ covered. grind_qf only (small,
+                covered_outside target shape.tag fields (shape.tag.start + i) clear covered) in
+          ap (λ it. bind it (variant_of_tag shape)) (same ∙ has_tag) ∙ has_variant
+      go none e holds =
+          let untagged : shape.untagged ≡ some variant =
+            found_untagged n 0 variant shape.tags shape.untagged has_variant
+              λ i is. ap (tag_of_variant shape) (let it : i ≡ variant = omega only is in it) ∙ e in
+          let (gap, (m, reads, avoids), hosts) =
+            any_found target (λ gap. Avoids target gap new) (holds_the_tags shape)
+              (niches_of fields) ((0, refl, refl), niches fields valid)
+              (has_niche (is_number variant shape.untagged)
+                (any (holds_the_tags shape) (niches_of fields))
+                (any (holds_the_niche shape) (niches_of fields)) holds (rw untagged grind_qf)) in
+          let (there, tags) =
+            both_true target (same_range gap.bytes shape.tag)
+              (all (elim [ some it ↦ in_niche gap it | none ↦ true ]) shape.tags) hosts in
+          ap
+            (λ (r : Range).
+              bind (read_number target.endianness r.size (from_offset r.start new))
+                (variant_of_tag shape))
+            (sym (range_found target gap.bytes shape.tag there))
+          ∙ ap (λ it. bind it (variant_of_tag shape)) reads
+          ∙ no_such_tag target gap m 0 shape.tags shape.untagged avoids tags
+          ∙ untagged
+
+mod _ (declarations : Declarations) where
+  abbrev pub IsLaid : Concrete → Type 0
+  IsLaid ty = is_some (layout_of declarations ty) ≡ true
+
+  abbrev pub size_in : Option Layout → ℕ
+  size_in (some layout) = layout.size
+  size_in none = 0
+
+  -- No address in it wraps.
+  abbrev pub EndsInside : Concrete → (address : ℕ) → Type 0
+  EndsInside ty address =
+      address + size_in (layout_of declarations ty) < address_space declarations.target
+
+  abbrev pub field_in : Option Shape → (variant index : ℕ) → Option Field
+  field_in found variant index =
+      bind found λ shape. bind (get_elem? shape.variants variant) λ fields. get_elem? fields index
+
+  pub offset_in : Concrete → (variant index : ℕ) → ℕ
+  offset_in ty variant index = elim (field_in (shape_of declarations ty) variant index) [
+    | some it ↦ it.offset
+    | none ↦ 0
+  ]
+
+  abbrev pub Within : Concrete → (address i : ℕ) → Type 0
+  Within ty address i = (address ≤ i) × (i < address + size_in (layout_of declarations ty))
+
+  abbrev pub value_at : Concrete → (address : ℕ) → Bytes → Option Value
+  value_at ty address contents =
+      bind (layout_of declarations ty) λ layout. layout.decode (from_offset address contents)
+
+  abbrev pub tag_at : Concrete → (address : ℕ) → Bytes → Option ℕ
+  tag_at ty address contents = bind (shape_of declarations ty) λ shape.
+      read_variant shape declarations.target
+        (from_offset shape.tag.start (from_offset address contents))
+
+  abbrev pub is_typed : Concrete → Value → Bool
+  is_typed ty value = is_some (bind (layout_of declarations ty) λ layout. layout.encode 0 value)
+
+  abbrev pub are_typed : List Concrete → Values → Bool
+  are_typed [] no_values = true
+  are_typed (ty ∷ types) (next_value value values) = is_typed ty value && are_typed types values
+  are_typed _ _ = false
+
+  fields_typed : {types : List Concrete} {fields : List Field} (values : Values)
+      → Pairwise (LaysOut declarations) types fields
+      → is_some (encode_fields 0 fields values) ≡ are_typed types values
+  fields_typed (next_value value values) (next_pair {b} {right} laid rest) =
+      rw (← fields_typed values rest, laid, zero-div (256 ^ b.offset))
+        (both (b.layout.encode 0 value) (encode_fields 0 right values))
+    where
+      both : (p q : Option Bytes)
+          → is_some (bind p λ x. bind q λ y. some (overwrite (field_range b) x y))
+            ≡ is_some p && is_some q
+      both none _ = refl
+      both _ none = refl
+      both _ _ = refl
+  fields_typed _ no_pairs = refl
+  fields_typed _ _ = refl
+
+  pub value_is_local : (ty : Concrete) (address : ℕ) (old new : Bytes)
+      → ((i : ℕ) → Within ty address i → new i ≡ old i)
+      → value_at ty address new ≡ value_at ty address old
+  value_is_local ty address old new = go (layout_of declarations ty) refl
+    where
+      go : (found : Option Layout)
+          → layout_of declarations ty ≡ found
+          → ((i : ℕ) → (address ≤ i) × (i < address + size_in found) → new i ≡ old i)
+          → (bind found λ it. it.decode (from_offset address new))
+            ≡ bind found λ it. it.decode (from_offset address old)
+      go none _ _ = refl
+      go (some layout) e same =
+          (layout_is_local declarations ty layout e).same _ _
+            λ i small. same (address + i) (omega, omega only small)
+
+  pub value_stored :
+      (ty : Concrete) (layout : Layout) (address nans : ℕ) (contents bytes : Bytes) (value : Value)
+      → layout_of declarations ty ≡ some layout
+      → layout.encode nans value ≡ some bytes
+      → AreBytes contents
+      → let new = overwrite (range address layout.size) bytes contents in
+        (value_at ty address new ≡ some value)
+        × AreBytes new
+        × ((i : ℕ) → (Within ty address i → ⊥) → new i ≡ contents i)
+  value_stored ty layout address nans contents bytes value e encodes valid =
+      let r = range address layout.size in
+      rw e
+        (((layout_sound declarations ty layout e).round_trip value nans bytes
+            (from_offset address (overwrite r bytes contents)) encodes
+            (overwrite_inside r bytes contents)).0,
+          λ i.
+            elim (in_range r i)
+              as (λ b.
+                is_byte (elim b [ true ↦ bytes (i - address) | false ↦ contents i ]) ≡ true) [
+                  | true ↦
+                      stores_bytes declarations ty layout e nans value bytes encodes (i - address)
+                  | false ↦ valid i
+                ],
+          λ i outside. overwrite_outside r bytes contents i (grind_qf only outside))
+
+  avoids_niche : (ty : Concrete) (layout : Layout) (bytes : Bytes) (value : Value)
+      → layout_of declarations ty ≡ some layout
+      → AreBytes bytes
+      → layout.decode bytes ≡ some value
+      → Avoids declarations.target layout.niche bytes
+  avoids_niche ty layout bytes value e valid decodes =
+      let (nans, (copy, encodes, below)) =
+        copies_lose declarations ty layout e bytes value valid decodes in
+      let mixed : Bytes = λ i. cond (ltb i layout.size) (copy i) (bytes i) in
+      let (n, reads, outside) =
+        ((layout_sound declarations ty layout e).round_trip value nans copy mixed encodes
+          λ i small. grind_qf only small).1 in
+      let start = layout.niche.bytes.start in
+      (n,
+        number_grows declarations.target.endianness layout.niche.bytes.size
+          (from_offset start mixed) (from_offset start bytes) n
+          (λ i.
+            either copy (start + i) (ltb (start + i) layout.size)
+              λ small. below (start + i) (grind_qf only small))
+          reads,
+        outside)
+    where
+      either : (copy : Bytes) (i : ℕ) (b : Bool)
+          → (b ≡ true → ByteBelow (copy i) (bytes i))
+          → ByteBelow (cond b (copy i) (bytes i)) (bytes i)
+      either _ _ true below = below refl
+      either _ i false _ = byte_refl (bytes i)
+
+  -- A struct or an enum that has a layout.
+  pub record Named (ty : Concrete) : Type 0 where
+    pub layout : Layout
+    pub has_layout : layout_of declarations ty ≡ some layout
+    pub it : Opened declarations ty layout
+
+  -- Any composite type (including packed structs and unions) that has a layout.
+  pub record NamedShape (ty : Concrete) : Type 0 where
+    pub layout : Layout
+    pub has_layout : layout_of declarations ty ≡ some layout
+    pub it : Shaped declarations ty layout
+
+  pub is_shaped : (id : ℕ) (arguments : GenericArgs)
+      → IsLaid (instance_of id arguments)
+      → NamedShape (instance_of id arguments)
+  is_shaped id arguments laid =
+      let (layout, e) = some_found (layout_of declarations (instance_of id arguments)) laid in
+      record {
+        layout = layout;
+        has_layout = e;
+        it = shaped declarations id arguments layout e;
+      }
+
+  mod _ {ty : Concrete} (own : NamedShape ty) where
+    shaped_offset_is : (variant index : ℕ) (fields : List Field) (field : Field)
+        → get_elem? own.it.shape.variants variant ≡ some fields
+        → get_elem? fields index ≡ some field
+        → offset_in ty variant index ≡ field.offset
+    unfolding offset_in
+    shaped_offset_is _ _ _ _ p q = simp (own.it.has_shape, p, q)
+
+    shaped_types_are :
+        (variant : ℕ) → field_types declarations ty variant ≡ get_or own.it.types variant []
+    shaped_types_are _ = rw own.it.has_types
+
+    shaped_count_is : variant_count declarations ty ≡ length own.it.types
+    shaped_count_is = rw own.it.has_types
+
+    record ShapedPlaced (variant index : ℕ) (inner : Concrete) : Type 0 where
+      fields : List Field
+      field : Field
+      has_fields : get_elem? own.it.shape.variants variant ≡ some fields
+      has_field : get_elem? fields index ≡ some field
+      inner_layout : Layout
+      laid : layout_of declarations inner ≡ some inner_layout
+      same_size : field.layout.size ≡ inner_layout.size
+      exists : variant < variant_count declarations ty
+
+    shaped_placed : (variant index : ℕ) (inner : Concrete)
+        → field_type declarations ty variant index ≡ some inner
+        → ShapedPlaced variant index inner
+    shaped_placed variant index inner found =
+        let has_type : get_elem? (get_or own.it.types variant []) index ≡ some inner =
+          ap (λ it. get_elem? it index) (sym (shaped_types_are variant)) ∙ found in
+        elim (row_at variant own.it.fields) [
+          | inl (fields, has_fields, exists, pairs) ↦
+              let (field, has_field, (inner_layout, laid, same_size)) =
+                pair_at index inner pairs has_type in
+              record {
+                fields = fields;
+                field = field;
+                has_fields = has_fields;
+                has_field = has_field;
+                inner_layout = inner_layout;
+                laid = laid;
+                same_size = same_size;
+                exists = omega only (exists, shaped_count_is);
+              }
+          | inr (_, empty) ↦
+              absurd (none-ne-some inner (ap (λ it. get_elem? it index) (sym empty) ∙ has_type))
+        ]
+
+    pub shaped_field_facts : (variant index : ℕ) (inner : Concrete)
+        → field_type declarations ty variant index ≡ some inner
+        → IsLaid inner
+          × (variant < variant_count declarations ty)
+          × ((address i : ℕ)
+              → Within inner (address + offset_in ty variant index) i
+              → Within ty address i)
+    shaped_field_facts variant index inner found =
+        let it = shaped_placed variant index inner found in
+        let ends =
+          own.it.holds_fields variant index it.fields it.field it.has_fields it.has_field in
+        let off = shaped_offset_is variant index it.fields it.field it.has_fields it.has_field in
+        (ap is_some it.laid, it.exists,
+          λ address i inside.
+            (omega only inside.0,
+              omega only (inside.0, inside.1, ap size_in it.laid, it.same_size, off, ends,
+                own.it.size, ap size_in own.has_layout)))
+
+    pub shaped_field_is_found :
+        (environment : Environment) (locals : Locals) (variant index id address : ℕ)
+        (inner : Concrete) (next : Pointer → Concrete → Option Action)
+        → field_type declarations ty variant index ≡ some inner
+        → with_field
+            (record { declarations = declarations; environment = environment })
+            locals variant index next
+            (pointer_into id address)
+            ty
+          ≡ next (pointer_into id (address + offset_in ty variant index)) inner
+    shaped_field_is_found _ _ variant index _ _ inner _ found =
+        let it = shaped_placed variant index inner found in
+        let has_type =
+          row own.it.types variant
+            (ap (λ it. get_elem? it index) (sym (shaped_types_are variant)) ∙ found) in
+        simp (own.has_layout, own.it.has_shape, it.has_fields, it.has_field, own.it.has_types,
+          has_type, shaped_offset_is variant index it.fields it.field it.has_fields it.has_field)
+      where
+        row : (types : List (List Concrete)) (i : ℕ)
+            → get_elem? (get_or types i []) index ≡ some inner
+            → (bind (get_elem? types i) λ it. get_elem? it index) ≡ some inner
+        row [] _ found = found
+        row (_ ∷ _) zero found = found
+        row (_ ∷ rest) (suc i) found = row rest i found
+
+  pub is_named : (id : ℕ) (arguments : GenericArgs)
+      → keeps_layouts declarations (instance_of id arguments) ≡ true
+      → IsLaid (instance_of id arguments)
+      → Named (instance_of id arguments)
+  is_named id arguments keeps laid =
+      let (layout, e) = some_found (layout_of declarations (instance_of id arguments)) laid in
+      record {
+        layout = layout;
+        has_layout = e;
+        it = opened declarations id arguments layout keeps e;
+      }
+
+  pub split_is_named : (ty : Concrete) → can_split declarations ty ≡ true → IsLaid ty → Named ty
+  split_is_named (instance_of id arguments) splits laid =
+      is_named id arguments (split_keeps declarations (instance_of id arguments) splits) laid
+  split_is_named (array_of element count) _ laid =
+      let (layout, e) = some_found (layout_of declarations (array_of element count)) laid in
+      record {
+        layout = layout;
+        has_layout = e;
+        it = opened_array declarations element count layout e;
+      }
+  split_is_named _ wrong _ = absurd (false≢true wrong)
+
+  pub enum_is_named : (ty : Concrete) → is_enum declarations ty ≡ true → IsLaid ty → Named ty
+  enum_is_named (instance_of id arguments) enum laid =
+      is_named id arguments (enum_keeps declarations (instance_of id arguments) enum) laid
+  enum_is_named _ wrong _ = absurd (false≢true wrong)
+
+  pub enum_facts : (ty : Concrete)
+      → is_enum declarations ty ≡ true
+      → (1 < variant_count declarations ty)
+        × (variant_count declarations ty ≤ 2 ^ 32)
+        × ((address : ℕ) → tag_at ty address (λ _. uninit) ≡ none)
+  enum_facts ty = go (variant_count declarations ty) (shape_of declarations ty) _
+    where
+      unreadable :
+          (order : Endianness) (size : ℕ) → 0 < size → read_number order size (λ _. uninit) ≡ none
+      unreadable _ zero wrong = absurd (omega only wrong)
+      unreadable little_endian (suc _) _ = refl
+      unreadable big_endian (suc _) _ = refl
+
+      go : (count : ℕ) (found : Option Shape) (plain : Bool)
+          → ltb 1 count && leb count (2 ^ 32) && holds_of found (λ shape. ltb 0 shape.tag.size)
+              && plain
+            ≡ true
+          → (1 < count)
+            × (count ≤ 2 ^ 32)
+            × (ℕ → (bind found λ shape. read_variant shape declarations.target λ _. uninit) ≡ none)
+      go count none _ holds = absurd (grind_qf only holds)
+      go count (some shape) _ holds = (grind_qf only holds, grind_qf only holds,
+          λ _. rw (unreadable declarations.target.endianness shape.tag.size (grind_qf only holds)))
+
+  mod _ {ty : Concrete} (own : Named ty) where
+    offset_is : (variant index : ℕ) (fields : List Field) (field : Field)
+        → get_elem? own.it.shape.variants variant ≡ some fields
+        → get_elem? fields index ≡ some field
+        → offset_in ty variant index ≡ field.offset
+    unfolding offset_in
+    offset_is _ _ _ _ p q = simp (own.it.has_shape, p, q)
+
+    good : (variant : ℕ) (fields : List Field)
+        → get_elem? own.it.shape.variants variant ≡ some fields
+        → GoodVariant declarations.target own.it.shape variant fields
+    good = own.it.is_good.variant
+
+    types_are : (variant : ℕ) → field_types declarations ty variant ≡ get_or own.it.types variant []
+    types_are _ = rw own.it.has_types
+
+    count_is : variant_count declarations ty ≡ length own.it.types
+    count_is = rw own.it.has_types
+
+    record Placed (variant index : ℕ) (inner : Concrete) : Type 0 where
+      fields : List Field
+      field : Field
+      has_fields : get_elem? own.it.shape.variants variant ≡ some fields
+      has_field : get_elem? fields index ≡ some field
+      laid : layout_of declarations inner ≡ some field.layout
+      exists : variant < variant_count declarations ty
+
+    placed : (variant index : ℕ) (inner : Concrete)
+        → field_type declarations ty variant index ≡ some inner
+        → Placed variant index inner
+    placed variant index inner found =
+        let has_type : get_elem? (get_or own.it.types variant []) index ≡ some inner =
+          ap (λ it. get_elem? it index) (sym (types_are variant)) ∙ found in
+        elim (row_at variant own.it.fields) [
+          | inl (fields, has_fields, exists, pairs) ↦
+              let (field, has_field, laid) = pair_at index inner pairs has_type in
+              record {
+                fields = fields;
+                field = field;
+                has_fields = has_fields;
+                has_field = has_field;
+                laid = laid;
+                exists = omega only (exists, count_is);
+              }
+          | inr (_, empty) ↦
+              absurd (none-ne-some inner (ap (λ it. get_elem? it index) (sym empty) ∙ has_type))
+        ]
+
+    in_field : (variant index address i : ℕ) (inner : Concrete) (it : Placed variant index inner)
+        → Within inner (address + offset_in ty variant index) i
+        → in_range (field_range it.field) (i - address) ≡ true
+    in_field variant index address i _ it inside = grind_qf only (inside, ap size_in it.laid,
+        offset_is variant index it.fields it.field it.has_fields it.has_field)
+
+    pub field_ends : (variant index : ℕ) (inner : Concrete)
+        → field_type declarations ty variant index ≡ some inner
+        → offset_in ty variant index + size_in (layout_of declarations inner)
+          ≤ size_in (layout_of declarations ty)
+    field_ends variant index inner found =
+        let it = placed variant index inner found in
+        omega only (own.it.holds_fields variant index it.fields it.field it.has_fields it.has_field,
+          offset_is variant index it.fields it.field it.has_fields it.has_field, ap size_in it.laid,
+          ap size_in own.has_layout, own.it.size)
+
+    pub field_facts : (variant index : ℕ) (inner : Concrete)
+        → field_type declarations ty variant index ≡ some inner
+        → IsLaid inner
+          × (variant < variant_count declarations ty)
+          × ((address i : ℕ)
+              → Within inner (address + offset_in ty variant index) i
+              → Within ty address i)
+    field_facts variant index inner found =
+        let it = placed variant index inner found in
+        (ap is_some it.laid, it.exists,
+          λ address i inside.
+            let small = (good variant it.fields it.has_fields).inside (i - address) (
+              covered_at declarations.target it.fields index (i - address) it.field it.has_field
+                (in_field variant index address i inner it inside)) in
+            (omega only inside.0,
+              omega only (small, inside.0, own.it.size, ap size_in own.has_layout)))
+
+    pub one_field : (variant j k address i : ℕ) (a b : Concrete)
+        → field_type declarations ty variant j ≡ some a
+        → field_type declarations ty variant k ≡ some b
+        → Within a (address + offset_in ty variant j) i
+        → Within b (address + offset_in ty variant k) i
+        → j ≡ k
+    one_field variant j k address i a b has_a has_b in_a in_b =
+        let p = placed variant j a has_a in
+        let q = placed variant k b has_b in
+        one_owner declarations.target p.fields j k (i - address) p.field q.field
+          (good variant p.fields p.has_fields).apart p.has_field
+          (ap (λ it. get_elem? it k)
+              (some-injective p.fields q.fields (sym p.has_fields ∙ q.has_fields))
+            ∙ q.has_field)
+          (in_field variant j address i a p in_a) (in_field variant k address i b q in_b)
+
+    pub field_is_found :
+        (environment : Environment) (locals : Locals) (variant index id address : ℕ)
+        (inner : Concrete) (next : Pointer → Concrete → Option Action)
+        → field_type declarations ty variant index ≡ some inner
+        → with_field
+            (record { declarations = declarations; environment = environment })
+            locals variant index next
+            (pointer_into id address)
+            ty
+          ≡ next (pointer_into id (address + offset_in ty variant index)) inner
+    field_is_found _ _ variant index _ _ inner _ found =
+        let it = placed variant index inner found in
+        let has_type =
+          row own.it.types variant
+            (ap (λ it. get_elem? it index) (sym (types_are variant)) ∙ found) in
+        simp (own.has_layout, own.it.has_shape, it.has_fields, it.has_field, own.it.has_types,
+          has_type, offset_is variant index it.fields it.field it.has_fields it.has_field)
+      where
+        row : (types : List (List Concrete)) (i : ℕ)
+            → get_elem? (get_or types i []) index ≡ some inner
+            → (bind (get_elem? types i) λ it. get_elem? it index) ≡ some inner
+        row [] _ found = found
+        row (_ ∷ _) zero found = found
+        row (_ ∷ rest) (suc i) found = row rest i found
+
+    pub tag_is_local : (address : ℕ) (old new : Bytes)
+        → ((i : ℕ) → Within ty address i → new i ≡ old i)
+        → tag_at ty address new ≡ tag_at ty address old
+    tag_is_local address old new same =
+        rw own.it.has_shape
+          let tag = own.it.shape.tag in
+            ap (λ it. bind it (variant_of_tag own.it.shape))
+              (same_number declarations.target.endianness tag.size
+                (from_offset tag.start (from_offset address new))
+                (from_offset tag.start (from_offset address old))
+                λ i small. same (address + (tag.start + i)) (omega,
+                  omega only
+                    (small, own.it.size, ap size_in own.has_layout, own.it.is_good.tag_inside)))
+
+    decoded_at : (address : ℕ) (contents : Bytes) (value : Value)
+        → value_at ty address contents ≡ some value
+        → (it : Decoded declarations.target ty own.it.shape (from_offset address contents) value)
+          × (tag_at ty address contents ≡ some it.variant)
+          × (it.variant < variant_count declarations ty)
+          × Pairwise (LaysOut declarations) (field_types declarations ty it.variant) it.fields
+    decoded_at address contents value found =
+        let bytes = from_offset address contents in
+        let it = decoded declarations.target ty own.it.shape bytes value (
+          own.it.decodes bytes value (
+            ap (λ it. bind it λ (layout : Layout). layout.decode bytes) (sym own.has_layout)
+            ∙ found)) in
+        elim (row_at it.variant own.it.fields) [
+          | inl (fields, has_fields, exists, pairs) ↦ (it,
+              rw own.it.has_shape
+                (ap (λ n. bind n (variant_of_tag own.it.shape)) it.has_tag ∙ it.has_variant),
+              omega only (exists, count_is),
+              subst⁻¹ (λ types. Pairwise (LaysOut declarations) types it.fields)
+                (types_are it.variant)
+                (subst (Pairwise (LaysOut declarations) (get_or own.it.types it.variant []))
+                  (some-injective fields it.fields (sym has_fields ∙ it.has_fields)) pairs))
+          | inr (missing, _) ↦ absurd (none-ne-some it.fields (sym missing ∙ it.has_fields))
+        ]
+
+    field_value :
+        (variant index address : ℕ) (inner : Concrete) (fields : List Field) (field : Field)
+        (contents : Bytes)
+        → get_elem? own.it.shape.variants variant ≡ some fields
+        → get_elem? fields index ≡ some field
+        → layout_of declarations inner ≡ some field.layout
+        → value_at inner (address + offset_in ty variant index) contents
+          ≡ field.layout.decode (from_offset field.offset (from_offset address contents))
+    field_value variant index address _ fields field contents p q laid =
+        rw (offset_is variant index fields field p q, laid)
+          (ap field.layout.decode (sym (shifted address field.offset contents)))
+
+    pub taken_apart : (address : ℕ) (contents : Bytes) (value : Value)
+        → value_at ty address contents ≡ some value
+        → (variant : ℕ) × (values : Values) × (aggregate ty variant values ≡ value)
+          × (tag_at ty address contents ≡ some variant)
+          × (variant < variant_count declarations ty)
+          × FieldValues
+              (λ index inner. value_at inner (address + offset_in ty variant index) contents)
+              (field_types declarations ty variant)
+              values
+          × (can_split declarations ty ≡ true
+              → is_typed ty (aggregate ty variant values)
+                ≡ are_typed (field_types declarations ty variant) values)
+    taken_apart address contents value found =
+        let (it, has_tag, exists, pairs) = decoded_at address contents value found in
+        (it.variant, it.values, it.is_value, has_tag, exists,
+          values_found declarations.target
+            (λ index inner. value_at inner (address + offset_in ty it.variant index) contents)
+            (from_offset address contents) it.values pairs
+            (λ index inner field.
+              field_value it.variant index address inner it.fields field contents it.has_fields)
+            it.has_values,
+          λ splits.
+            let all = aggregate ty it.variant it.values in
+            let encodes : is_some
+                  ((aggregate_layout declarations.target ty own.it.shape).encode 0 all)
+                ≡ is_some (encode_fields 0 it.fields it.values) =
+              rw ((same_type_iff ty ty).1 refl, it.has_fields)
+                (tagged it.variant it.tag it.has_variant (encode_fields 0 it.fields it.values)
+                  (tag_of_variant own.it.shape it.variant) refl) in
+            ap (λ o. is_some (bind o λ (layout : Layout). layout.encode 0 all)) own.has_layout
+            ∙ ap (λ (encode : ℕ → Value → Option Bytes). is_some (encode 0 all))
+                (own.it.is_plain splits).1
+            ∙ encodes
+            ∙ fields_typed it.values pairs)
+      where
+        tagged : (variant n : ℕ)
+            → variant_of_tag own.it.shape n ≡ some variant
+            → (bytes : Option Bytes) (tag : Option ℕ) → tag_of_variant own.it.shape variant ≡ tag
+            → is_some (bind bytes λ it. with_tag declarations.target ty own.it.shape variant it tag)
+              ≡ is_some bytes
+        tagged _ _ _ none _ _ = refl
+        tagged _ _ _ (some _) (some _) _ = refl
+        tagged variant n has_variant (some _) none e =
+            rw
+              (found_untagged declarations.target n 0 variant own.it.shape.tags
+                  own.it.shape.untagged has_variant
+                  λ i is.
+                    ap (tag_of_variant own.it.shape) (let it : i ≡ variant = omega only is in it)
+                    ∙ e,
+                let it : eqb variant variant ≡ true = grind_qf in it)
+
+    -- Changing a field to another valid value keeps the whole valid, and in its variant.
+    pub still_valid :
+        (variant index address : ℕ) (inner : Concrete) (old new : Bytes) (value : Value)
+        → can_split declarations ty ≡ true
+        → field_type declarations ty variant index ≡ some inner
+        → value_at ty address old ≡ some value
+        → tag_at ty address old ≡ some variant
+        → AreBytes new
+        → let at = address + offset_in ty variant index in
+          ((i : ℕ) → (Within inner at i → ⊥) → new i ≡ old i)
+          → (is_some (value_at inner at old) ≡ true → is_some (value_at inner at new) ≡ true)
+          → (tag_at ty address new ≡ some variant) × (is_some (value_at ty address new) ≡ true)
+    still_valid variant index address inner old new value splits found decodes has_tag valid outside
+          stays =
+        let (it, own_tag, _, pairs) = decoded_at address old value decodes in
+        let is_variant = some-injective it.variant variant (sym own_tag ∙ has_tag) in
+        let same_fields : it.fields ≡ place.fields = some-injective _ _ (
+          sym it.has_fields ∙ ap (get_elem? own.it.shape.variants) is_variant ∙ place.has_fields) in
+        let before =
+          subst (All (Decodes target (from_offset address old))) same_fields
+            (each_decodes target it.fields (from_offset address old) it.values it.has_values) in
+        let typed = subst (All HasLayout) same_fields (all_typed pairs) in
+        let after = λ (i : ℕ) (field : Field) (has : get_elem? place.fields i ≡ some field).
+          each i field has (all_at HasLayout place.fields i field typed has)
+            (all_at _ place.fields i field before has) (compared i index) in
+        let (values, has_values) =
+          all_decode target place.fields bytes
+            (by_index target (Decodes target bytes) place.fields after) in
+        let reads =
+          variant_stays target own.it.shape variant place.fields (from_offset address old) bytes
+            it.tag (good variant place.fields place.has_fields).recognized
+            (by_index target _ place.fields λ i field has.
+              let (its_type, laid) = all_at HasLayout place.fields i field typed has in
+              field_avoids target field bytes (
+                avoids_niche its_type field.layout (from_offset field.offset bytes)
+                  (after i field has).0 laid (λ j. valid (address + (field.offset + j)))
+                  (after i field has).1))
+            (λ i uncovered. outside (address + i) λ inside. uncovered (
+              covered_at target place.fields index i place.field place.has_field (in_own i inside)))
+            it.has_tag (it.has_variant ∙ ap some is_variant) in
+        (rw own.it.has_shape reads, rw own.has_layout (whole_decodes values reads has_values))
+      where
+        target : Target
+        target = declarations.target
+
+        bytes : Bytes
+        bytes = from_offset address new
+
+        place : Placed variant index inner
+        place = placed variant index inner found
+
+        HasLayout : Field → Type 0
+        HasLayout field = (its_type : Concrete) × LaysOut declarations its_type field
+
+        all_typed : {types : List Concrete} {fields : List Field}
+            → Pairwise (LaysOut declarations) types fields
+            → All HasLayout fields
+        all_typed no_pairs = tt
+        all_typed (next_pair {a} first rest) = ((a, first), all_typed rest)
+
+        in_own : (i : ℕ)
+            → Within inner (address + offset_in ty variant index) (address + i)
+            → in_range (field_range place.field) i ≡ true
+        in_own i inside =
+            ap (in_range (field_range place.field)) (let e : i ≡ address + i - address = omega in e)
+            ∙ in_field variant index address (address + i) inner place inside
+
+        each : (i : ℕ) (field : Field)
+            → get_elem? place.fields i ≡ some field
+            → HasLayout field
+            → Decodes target (from_offset address old) field
+            → (i ≡ index) ⊎ (i ≡ index → ⊥)
+            → Decodes target bytes field
+        each i field has _ (was, decoded) (inl e) =
+            let here : get_elem? place.fields index ≡ some field =
+              ap (get_elem? place.fields) (sym e) ∙ has in
+            let laid : layout_of declarations inner ≡ some field.layout =
+              place.laid
+              ∙ ap (λ (it : Field). let o : Option Layout = some it.layout in o)
+                  (some-injective place.field field (sym place.has_field ∙ here)) in
+            let is = λ (contents : Bytes).
+              field_value variant index address inner place.fields field contents place.has_fields
+                here laid in
+            some_found _ (ap is_some (sym (is new)) ∙ stays (ap is_some (is old ∙ decoded)))
+        each i field has (its_type, laid) (was, decoded) (inr other) = (was,
+            same_field target field bytes (from_offset address old)
+                (layout_is_local declarations its_type field.layout laid)
+                (λ j in_it. outside (address + j) λ inside. other (
+                  one_owner target place.fields i index j field place.field
+                    (good variant place.fields place.has_fields).apart has place.has_field in_it
+                    (in_own j inside)))
+              ∙ decoded)
+
+        whole_decodes : (values : Values)
+            → read_variant own.it.shape target (from_offset own.it.shape.tag.start bytes)
+              ≡ some variant
+            → decode_fields place.fields bytes ≡ some values
+            → is_some (own.layout.decode bytes) ≡ true
+        whole_decodes _ reads has_values =
+            ap (λ (decode : Bytes → Option Value). is_some (decode bytes))
+              (own.it.is_plain splits).0
+            ∙ let it : is_some (decode_aggregate target ty own.it.shape bytes) ≡ true =
+                simp (reads, place.has_fields, has_values) in
+              it

@@ -1,0 +1,652 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Finds places.
+
+ghost { from Rattle.body.specs.Erasure use is_packed, is_slice };
+ghost { use Rattle.body.specs.Lowering as Lower };
+ghost { use Rattle.body.specs.Meaning as body };
+ghost { from Rattle.body.specs.Ranges use HasPlace, HasType };
+ghost { from Rattle.body.specs.Structure use IsReadable, IsStored, IsWritable };
+ghost { from Rattle.body.specs.Syntax use reborrow, replace, write };
+ghost { from Rattle.body.types use statement-Statement as stored_Statement_ };
+ghost { from Rattle.lower.specs.Internal.Causes use LacksIn };
+ghost {
+  from Rattle.lower.specs.Internal.Emitting use
+    AddsField, Emits, Finds, FindsKey, Keeps, MayName, Uses, Writes, is_lang_type, location_of,
+    type_id_of
+};
+ghost {
+  from Rattle.lower.specs.Internal.Placing use
+    ForEachReading, HasFormOf, IsMemory, IsNoField, Splits, field_of, has_odd_elements, names_slice,
+    words_into
+};
+ghost {
+  from Rattle.lower.specs.Internal.Ready use
+    CanSwitchOn, IsInBody, IsReady, KnowsType, body_in, lang_in_use, world_in
+};
+ghost {
+  from Rattle.lower.specs.Internal.Scene use
+    Fits, Scene, lang, lang as lang_in, number, place as at, tables, typed
+};
+ghost { from Rattle.lower.specs.Known use known_of };
+ghost { from Rattle.mir.specs.Meaning use place_of, project, ty_of };
+ghost { from Rattle.types.types use lang-LangItem as LangItem };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLanguage.Syntax use copy, deref };
+ghost { from RattleLemmas.Results use IfErr, IfOk, IsOk, MatchResult, OnOk };
+ghost { from std.Option use some };
+
+use super::{Emitter, calls, values};
+use crate::Error;
+use crate::built_in::BuiltIn;
+use base::ItemId;
+use body::{Home, Place, RangedPlaces, Step};
+use mir::{BinaryOp, List, Local, Mode, Operand, Projection, Rvalue, Statement};
+use stack::Stack;
+use types::{Head, ItemKind, LangItem, Ty};
+
+#[derive(Clone, Copy)]
+pub(super) enum Location {
+    Variable(Local),
+    Field(Local, u32, u32),
+    /// A pointer and its pointee, followed by the emitter's `projections`.
+    Memory(Local, mir::Ty),
+}
+
+/// Writes the statements that find the place.
+pub(super) fn locate(emitter: &mut Emitter<'_, '_, '_>, place: Place) -> Result<Location, Error>
+    requires ready { IsReady emitter.old }
+    requires has { HasPlace (body_in emitter.old) place }
+    requires readable {
+        IsReadable (world_in emitter.old) (lang_in_use emitter.old) (body_in emitter.old) place
+    }
+    ensures form { IfOk result (HasFormOf emitter.old place) }
+    ensures finds {
+        MatchResult result
+          (λ found.
+            Finds emitter.old emitter.new found
+              (λ s. Lower.locate (lang_in s) (typed s) s.convention (at s place)))
+          (λ _. ⊥)
+    }
+{
+    let mut current = place;
+    let mut path = Stack::new();
+    while let Some((parent, step)) = emitter.function.places().split(current) {
+        path.push((step, current));
+        current = parent;
+    }
+
+    let mut found = locate_variable(emitter, current);
+    while let Some((step, part)) = path.pop() {
+        found = locate_part(emitter, found, current, step, part);
+        current = part;
+    }
+    Ok(found)
+}
+
+fn locate_variable(emitter: &mut Emitter<'_, '_, '_>, place: Place) -> Location
+    requires ready { IsReady emitter.old }
+    requires splits { Splits (body_in emitter.old).tables.places place None }
+    ensures form { HasFormOf emitter.old place result }
+    ensures finds {
+        Finds emitter.old emitter.new result
+          (λ s. Lower.locate (lang_in s) (typed s) s.convention (at s place))
+    }
+{
+    let places = emitter.function.places();
+    let ty = places.ty(place);
+    let variable = places.root(place);
+    let own = emitter.local(variable);
+
+    if emitter.function.declaration(variable).home == Home::InLocal {
+        return Location::Variable(own);
+    }
+    through(emitter, own, ty)
+}
+
+/// Finds `place`, one `step` from `parent`, which is at `base`.
+fn locate_part(
+    emitter: &mut Emitter<'_, '_, '_>,
+    base: Location,
+    parent: Place,
+    step: Step,
+    place: Place,
+) -> Location
+    requires ready { IsReady emitter.old }
+    requires splits { Splits (body_in emitter.old).tables.places place (Some (parent, step)) }
+    requires readable {
+        IsReadable (world_in emitter.old) (lang_in_use emitter.old) (body_in emitter.old) place
+    }
+    requires form { HasFormOf emitter.old parent base }
+    ensures form { HasFormOf emitter.old place result }
+    ensures finds {
+        (start : _)
+        → Finds start emitter.old base
+            (λ s. Lower.locate (lang_in s) (typed s) s.convention (at s parent))
+        → Finds start emitter.new result
+            (λ s. Lower.locate (lang_in s) (typed s) s.convention (at s place))
+    }
+{
+    let places = emitter.function.places();
+    let ty = places.ty(place);
+
+    match step {
+        Step::Deref => follow(emitter, base, places.ty(parent), ty),
+        Step::Field(index) => select_in(emitter, base, places.ty(parent), 0, index),
+        Step::Payload { variant, index } => {
+            select_in(emitter, base, places.ty(parent), variant, index)
+        }
+        Step::Element(index) if is_slice(emitter, places.ty(parent)) => {
+            let element = in_slice(emitter, base, emitter.local(index), ty);
+            by_address(emitter, element, parent, ty)
+        }
+        Step::Element(index) => {
+            let position = Operand::Copy(emitter.local(index));
+            emitter.work.projections.push(Projection::Element(position));
+            by_address(emitter, base, parent, ty)
+        }
+    }
+}
+
+pub(super) fn load(emitter: &mut Emitter<'_, '_, '_>, to: Local, source: Location)
+    ensures writes {
+        Writes emitter.old emitter.new (λ s.
+          Lower.load_into (lang_in s) (typed s) s.convention to (location_of emitter.old source))
+    }
+    ensures projections { emitter.new.work.projections ≡ emitter.old.work.projections }
+{
+    match source {
+        Location::Variable(local) => emitter.set(to, Rvalue::Operand(Operand::Copy(local))),
+        Location::Field(local, variant, index) => {
+            emitter.set(to, Rvalue::Extract(Operand::Copy(local), variant, index))
+        }
+        Location::Memory(pointer, ty) => emitter.work.out.push(&Statement::Assign(
+            to,
+            Rvalue::Load(behind(pointer, ty, &emitter.work.projections)),
+        )),
+    }
+}
+
+pub(super) fn point_at(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    place: Place,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires has { HasPlace (body_in emitter.old) place }
+    requires stored {
+        IsStored (world_in emitter.old) (lang_in_use emitter.old) (body_in emitter.old) place
+    }
+    ensures emits {
+        Emits emitter.old emitter.new result
+          (λ s. Lower.point_at (lang_in s) (typed s) s.convention to (at s place))
+    }
+    ensures is_ok { IsOk result }
+{
+    let Location::Memory(pointer, ty) = locate(emitter, place)? else {
+        unreachable!();
+    };
+    emitter.work.out.push(&Statement::Assign(
+        to,
+        Rvalue::AddressOf(behind(pointer, ty, &emitter.work.projections)),
+    ));
+    Ok(())
+}
+
+pub(super) fn write(
+    emitter: &mut Emitter<'_, '_, '_>,
+    place: Place,
+    source: body::Operand,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires in_body { IsInBody emitter.old (stored_Statement_.Write place source) }
+    ensures emits {
+        Emits emitter.old emitter.new result (λ s.
+          Lower.lower_statement
+            (lang_in s)
+            (typed s)
+            s.convention
+            (write (at s place) (body.operand_of (number s) (tables s) source)))
+    }
+    ensures is_ok { IsOk result }
+{
+    let value = values::operand(emitter, source);
+    match locate(emitter, place)? {
+        Location::Variable(local) => emitter.set(local, Rvalue::Operand(value)),
+        Location::Memory(pointer, ty) => emitter.work.out.push(&Statement::Store(
+            behind(pointer, ty, &emitter.work.projections),
+            value,
+        )),
+        Location::Field(..) => unreachable!(),
+    }
+    Ok(())
+}
+
+/// The drop leaves the place's address in the cursor.
+pub(super) fn replace(
+    emitter: &mut Emitter<'_, '_, '_>,
+    place: Place,
+    source: body::Operand,
+    witness: Ty,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires in_body { IsInBody emitter.old (stored_Statement_.Replace place source witness) }
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        MayName emitter.old LangItem.Drop
+        → Uses emitter.old [ witness ]
+        → Emits emitter.old emitter.new result (λ s.
+          Lower.lower_statement (lang_in s) (typed s) s.convention (
+            replace (at s place) (body.operand_of (number s) (tables s) source) (number s witness)))
+    }
+    ensures cause { IfErr result (LacksIn emitter.old LangItem.Drop) }
+{
+    calls::call_drop(emitter, place, witness)?;
+    let (ty, value) = (
+        emitter.erasure.ty(emitter.function.places().ty(place)),
+        values::operand(emitter, source),
+    );
+    emitter.work.out.push(&Statement::Store(behind(emitter.temporaries.cursor, ty, &[]), value));
+    Ok(())
+}
+
+/// The local that a switch on this place tests.
+pub(super) fn key_of(emitter: &mut Emitter<'_, '_, '_>, place: Place) -> Result<Local, Error>
+    requires ready { IsReady emitter.old }
+    requires switchable { CanSwitchOn emitter.old place }
+    ensures { MatchResult result (λ key. FindsKey emitter.old emitter.new place key) (λ _. ⊥) }
+{
+    let places = emitter.function.places();
+    if let Head::Scalar(_) = emitter.function.table().head_at(places.ty(place)) {
+        return Ok(emitter.local(places.root(place)));
+    }
+    load_tag(emitter, emitter.temporaries.tag, place)?;
+    Ok(emitter.temporaries.tag)
+}
+
+pub(super) fn load_tag(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    place: Place,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires has { HasPlace (body_in emitter.old) place }
+    requires writable {
+        IsWritable (world_in emitter.old) (lang_in_use emitter.old) (body_in emitter.old) place
+    }
+    ensures emits {
+        Emits emitter.old emitter.new result (λ s.
+          Lower.with_place
+            (lang_in s)
+            (typed s)
+            s.convention
+            (at s place)
+            (Lower.tag_into (lang_in s) (typed s) s.convention to))
+    }
+    ensures is_ok { IsOk result }
+{
+    match locate(emitter, place)? {
+        Location::Variable(local) => emitter.set(to, Rvalue::VariantOf(Operand::Copy(local))),
+        Location::Memory(pointer, ty) => emitter.work.out.push(&Statement::Assign(
+            to,
+            Rvalue::VariantAt(behind(pointer, ty, &emitter.work.projections)),
+        )),
+        Location::Field(..) => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Copies a slice's or a `dyn`'s two words.
+pub(super) fn reborrow(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    ty: Ty,
+    place: Place,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires has { HasPlace (body_in emitter.old) place }
+    requires writable {
+        IsWritable (world_in emitter.old) (lang_in_use emitter.old) (body_in emitter.old) place
+    }
+    requires has_type { HasType (body_in emitter.old) ty }
+    requires known { KnowsType emitter.old.erasure.now ty }
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        Uses emitter.old [ ty ]
+        → Emits emitter.old emitter.new result (λ s.
+          Lower.lower_rvalue
+            (lang_in s)
+            (typed s)
+            s.convention to
+            (number s ty)
+            (reborrow (at s place)))
+    }
+    ensures is_ok { IsOk result }
+{
+    let (first, second) = (
+        emitter.temporaries.cursor,
+        if is_slice(emitter, ty) {
+            emitter.temporaries.count
+        } else {
+            emitter.temporaries.table
+        },
+    );
+    let whole = locate(emitter, place)?;
+    load_words(emitter, whole, second);
+
+    emitter.set(
+        to,
+        Rvalue::Construct(
+            emitter.erasure.ty(ty),
+            0,
+            List::new(&[Operand::Copy(first), Operand::Copy(second)]),
+        ),
+    );
+    Ok(())
+}
+
+pub(super) fn is_lang_type(emitter: &Emitter<'_, '_, '_>, ty: Ty, lang: LangItem) -> bool
+    requires has { HasType (body_in emitter.now) ty }
+    ensures {
+        result ≡ is_lang_type
+          (known_of emitter.now.items.now emitter.now.local_items.all.now)
+          emitter.now.function.function.now.table ty lang
+    }
+{
+    match emitter.function.table().head_at(ty) {
+        Head::Named(id) => emitter.items.lang(lang) == Some(id),
+        _ => false,
+    }
+}
+
+fn is_slice(emitter: &Emitter<'_, '_, '_>, ty: Ty) -> bool
+    requires has { HasType (body_in emitter.now) ty }
+    ensures names { result ≡ names_slice emitter.now ty }
+    ensures value {
+        Uses emitter.now [ ty ]
+        → (s : Scene) → Fits s emitter.now
+        → result ≡ is_slice (lang_in s) (typed s).table (number s ty)
+    }
+{
+    is_lang_type(emitter, ty, LangItem::RefSlice) || is_lang_type(emitter, ty, LangItem::MutSlice)
+}
+
+fn follow(emitter: &mut Emitter<'_, '_, '_>, source: Location, pointer: Ty, pointee: Ty) -> Location
+    requires pointer { KnowsType emitter.old.erasure.now pointer }
+    requires pointee { KnowsType emitter.old.erasure.now pointee }
+    ensures memory { IsMemory result }
+    ensures finds {
+        Finds emitter.old emitter.new result (λ s.
+          Lower.follow
+            (lang_in s)
+            (typed s)
+            s.convention
+            (number s pointer)
+            (number s pointee)
+            (Mir.skip, location_of emitter.old source))
+    }
+{
+    if let Location::Variable(local) = source {
+        return through(emitter, local, pointee);
+    }
+    let to = if matches!(emitter.erasure.ty(pointer), mir::Ty::RawPointer) {
+        emitter.temporaries.raw
+    } else {
+        emitter.temporaries.cursor
+    };
+    load(emitter, to, source);
+    through(emitter, to, pointee)
+}
+
+/// The subtractions fault unless the index is below the length, since `Further` wraps.
+fn in_slice(emitter: &mut Emitter<'_, '_, '_>, slice: Location, index: Local, ty: Ty) -> Location
+    requires whole { IsNoField slice }
+    requires known { KnowsType emitter.old.erasure.now ty }
+    ensures memory { IsMemory result }
+    ensures keeps { Keeps emitter.old emitter.new }
+    ensures finds {
+        (x : _)
+        → index ≡ emitter.old.first_variable + x
+        → Finds emitter.old emitter.new result (λ s.
+          Lower.in_slice
+            (lang_in s)
+            (typed s)
+            s.convention x
+            (number s ty)
+            (Mir.skip, location_of emitter.old slice))
+    }
+{
+    let (cursor, count) = (emitter.temporaries.cursor, emitter.temporaries.count);
+    load_words(emitter, slice, count);
+    for amount in [Operand::Copy(index), Operand::Constant(mir::Ty::Usize, 1)] {
+        emitter.set(
+            count,
+            Rvalue::Binary(
+                BinaryOp::Sub(Mode::Strict),
+                mir::Ty::Usize,
+                Operand::Copy(count),
+                amount,
+            ),
+        );
+    }
+
+    let element = through(emitter, cursor, ty);
+    emitter
+        .work
+        .projections
+        .push(Projection::Further(Operand::Copy(index)));
+    element
+}
+
+/// The pointer goes in the cursor. It is loaded last, since the cursor may lead to both words.
+fn load_words(emitter: &mut Emitter<'_, '_, '_>, whole: Location, second: Local)
+    requires whole { IsNoField whole }
+    ensures {
+        Writes emitter.old emitter.new (λ s. words_into s second (location_of emitter.old whole))
+    }
+{
+    let rest = select(emitter, whole, 0, 1);
+    load(emitter, second, rest);
+    emitter.work.projections.pop();
+    let start = select(emitter, whole, 0, 0);
+    load(emitter, emitter.temporaries.cursor, start);
+}
+
+/// Goes on from the address of an element of `whole`.
+fn by_address(
+    emitter: &mut Emitter<'_, '_, '_>,
+    element: Location,
+    whole: Place,
+    ty: Ty,
+) -> Location
+    requires memory { IsMemory element }
+    requires has { HasPlace (body_in emitter.old) whole }
+    requires known { KnowsType emitter.old.erasure.now ty }
+    ensures memory { IsMemory result }
+    ensures finds {
+        Finds emitter.old emitter.new result (λ s.
+          Lower.by_address
+            (lang_in s)
+            (typed s)
+            s.convention
+            (Lower.element_local (lang_in s) (typed s) s.convention (at s whole))
+            (number s ty)
+            (Mir.skip, location_of emitter.old element))
+    }
+{
+    let Location::Memory(pointer, pointee) = element else {
+        unreachable!();
+    };
+    let to = if has_odd_elements(emitter.function.places(), whole) {
+        emitter.temporaries.other_element
+    } else {
+        emitter.temporaries.element
+    };
+    emitter.work.out.push(&Statement::Assign(
+        to,
+        Rvalue::AddressOf(behind(pointer, pointee, &emitter.work.projections)),
+    ));
+    through(emitter, to, ty)
+}
+
+fn through(emitter: &mut Emitter<'_, '_, '_>, pointer: Local, pointee: Ty) -> Location
+    requires known { KnowsType emitter.old.erasure.now pointee }
+    ensures memory { IsMemory result }
+    ensures finds {
+        Finds emitter.old emitter.new result (λ s.
+          some
+            (Mir.skip, Lower.behind (lang_in s) (typed s) s.convention pointer (number s pointee)))
+    }
+{
+    emitter.work.projections.clear();
+    Location::Memory(pointer, emitter.erasure.ty(pointee))
+}
+
+fn select(emitter: &mut Emitter<'_, '_, '_>, whole: Location, variant: u32, index: u32) -> Location
+    requires whole { IsNoField whole }
+    ensures form { result ≡ field_of whole variant index }
+    ensures projections { AddsField emitter.old emitter.new whole variant index }
+    ensures finds {
+        Finds emitter.old emitter.new result (λ s.
+          Lower.select
+            (lang_in s)
+            (typed s)
+            s.convention variant index
+            (Mir.skip, location_of emitter.old whole))
+    }
+{
+    match whole {
+        Location::Variable(local) => Location::Field(local, variant, index),
+        Location::Memory(..) => {
+            emitter
+                .work
+                .projections
+                .push(Projection::Field(variant, index));
+            whole
+        }
+        Location::Field(..) => unreachable!(),
+    }
+}
+
+/// A field of a `repr(packed)` struct in memory goes through MIR's `Unaligned`, so that each load
+/// and store of it, or of its parts, takes any address. `ty` is the whole's type.
+fn select_in(
+    emitter: &mut Emitter<'_, '_, '_>,
+    whole: Location,
+    ty: Ty,
+    variant: u32,
+    index: u32,
+) -> Location
+    requires whole { IsNoField whole }
+    requires has { HasType (body_in emitter.old) ty }
+    ensures form { result ≡ field_of whole variant index }
+    ensures finds {
+        Uses emitter.old [ ty ]
+        → Finds emitter.old emitter.new result (λ s.
+          Lower.select_in
+            (lang_in s)
+            (typed s)
+            s.convention
+            (is_packed (lang_in s) (typed s).table (number s ty))
+            variant index
+            (Mir.skip, location_of emitter.old whole))
+    }
+{
+    let found = select(emitter, whole, variant, index);
+    if unaligns(emitter, whole, ty) {
+        emitter.work.projections.push(Projection::Unaligned);
+    }
+    found
+}
+
+/// Whether a field of `whole`, whose type is `ty`, may be at any address.
+fn unaligns(emitter: &Emitter<'_, '_, '_>, whole: Location, ty: Ty) -> bool
+    requires has { HasType (body_in emitter.now) ty }
+    ensures memory { result ≡ true → IsMemory whole }
+    ensures value {
+        Uses emitter.now [ ty ]
+        → (s : Scene) → Fits s emitter.now
+        → IsMemory whole
+        → result ≡ is_packed (lang_in s) (typed s).table (number s ty)
+    }
+{
+    match whole {
+        Location::Memory(..) => is_packed(emitter, ty),
+        _ => false,
+    }
+}
+
+fn is_packed(emitter: &Emitter<'_, '_, '_>, ty: Ty) -> bool
+    requires has { HasType (body_in emitter.now) ty }
+    ensures value {
+        Uses emitter.now [ ty ]
+        → (s : Scene) → Fits s emitter.now
+        → result ≡ is_packed (lang_in s) (typed s).table (number s ty)
+    }
+{
+    match type_id_of(emitter, ty) {
+        Some(id) => is_packed_item(emitter, id),
+        None => false,
+    }
+}
+
+/// The id that the spec's table names the type by. A never type and a tuple have their built-in
+/// ids, whose items are looked up as any other's.
+fn type_id_of(emitter: &Emitter<'_, '_, '_>, ty: Ty) -> Option<ItemId>
+    requires has { HasType (body_in emitter.now) ty }
+    ensures { result ≡ type_id_of emitter.now.function.function.now.table ty }
+{
+    let table = emitter.function.table();
+    match table.head_at(ty) {
+        Head::Named(id) => Some(id),
+        Head::Never => Some(BuiltIn::Never.id()),
+        Head::Tuple => Some(BuiltIn::Tuple(table.children_at(ty).len()).id()),
+        _ => None,
+    }
+}
+
+fn is_packed_item(emitter: &Emitter<'_, '_, '_>, id: ItemId) -> bool
+    ensures {
+        result ≡ (known_of emitter.now.items.now emitter.now.local_items.all.now).is_packed id
+    }
+{
+    match emitter.items.find(id) {
+        Some(item) => match item.kind() {
+            ItemKind::Type(definition) => definition.pack() > 0,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether the path has an odd number of `Element` steps.
+fn has_odd_elements(places: RangedPlaces<'_>, place: Place) -> bool
+    requires has { HasPlace places.of.function.now place }
+    ensures {
+        ForEachReading places.of.function.now.tables.places.entries
+          (λ read. result ≡ has_odd_elements (read place))
+    }
+{
+    let (mut current, mut is_odd) = (place, false);
+    while let Some((parent, step)) = places.split(current) {
+        is_odd = is_odd != matches!(step, Step::Element(_));
+        current = parent;
+    }
+    is_odd
+}
+
+pub(super) fn behind<'t>(
+    pointer: Local,
+    ty: mir::Ty,
+    projections: &'t [Projection],
+) -> mir::Place<'t>
+    ensures { place_of result ≡ project (deref (copy pointer) (ty_of ty)) projections.now }
+{
+    mir::Place {
+        pointer: Operand::Copy(pointer),
+        ty,
+        projections: List::new(projections),
+    }
+}

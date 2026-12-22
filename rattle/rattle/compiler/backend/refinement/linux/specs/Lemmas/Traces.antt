@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A step of MIR only adds to the trace, so it lowers no count of calls.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Invocation, Request, RequestAnswer, atomic, await_reply, plain
+from RattleDenotation.Platform use Buffer, Event, Exchange, OpenCall, SystemCall
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Blocks use when_done
+from RattleGuarantees.Calls use calls_of, count
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, map_pages
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Machine use
+    State, Step, calls_platform, halted, halts, pauses, performs, schedules, spawn_fails, start,
+    stopped, trace_of
+from RattleMachine.World use
+    RequestChoice, World, before_seq_cst, fill_buffers, perform, perform_atomic, perform_plain,
+    refusals, start_call
+from RattleMemory.Memory use Memory, MemoryChoice, ThreadId
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub count_in : (Exchange → Bool) → List Event → ℕ
+count_in test trace = count test (calls_of trace)
+
+counts_more : (test : Exchange → Bool) (trace more : List Event)
+    → count_in test trace ≤ count_in test (trace ++ more)
+counts_more _ [] _ = omega
+counts_more test (Event.replied _ _ ∷ rest) more = omega (counts_more test rest more)
+counts_more test (_ ∷ rest) more = counts_more test rest more
+
+abbrev pub is_request : Event → Bool
+is_request (Event.requested _ _) = true
+is_request _ = false
+
+-- An operation on the world adds no request to the trace.
+mod _ (Holds : List Event → Type 0) (target : Target) (me : ThreadId)
+    (with_more : (trace : List Event) (event : Event)
+      → is_request event ≡ false
+      → Holds trace
+      → Holds (trace ++ [ event ])) where
+  abbrev Has : World → Type 0
+  Has world = Holds world.trace
+
+  abbrev Gives : (A : Type 0) → A × World → Type 0
+  Gives _ result = Has result.1
+
+  after_refusals : (o : MemoryOp) (answer : MemoryAnswer o) (trace : List Event)
+      → Holds trace
+      → Holds (refusals o answer trace)
+  after_refusals (map_pages size) none trace it = with_more trace (Event.map_refused size) refl it
+  after_refusals _ _ _ it = it
+
+  after_plain : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+      → Has world
+      → IfDone (perform_plain target me o choice world) (Gives _)
+  after_plain o _ world has =
+      grind λ (answer : MemoryAnswer o). after_refusals o answer world.trace has
+
+  after_atomic : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → Has world
+      → IfDone (perform_atomic target me o pointer size age world) (Gives _)
+  after_atomic o pointer size age world has = grind_qf
+
+  after_filling : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+      → Has world
+      → IfDone (fill_buffers target me buffers received world) Has
+  after_filling [] _ _ has = grind_qf
+  after_filling (_ ∷ rest) _ _ has = grind (after_filling rest)
+
+  after_request : (request : Request) (choice : RequestChoice request) (world : World)
+      → Has world
+      → IfDone (perform target me request choice world) (Gives _)
+  after_request (plain o) choice world has = after_plain o choice world has
+  after_request (atomic _ o pointer size) age world has =
+      grind_qf (after_atomic o pointer size age world has,
+        after_atomic o pointer size age (before_seq_cst target me o world) has)
+  after_request (await_reply it) (received, _) world has =
+      grind (after_filling it.filled received world has, with_more)
+  after_request _ _ _ has = grind
+
+  pub after_performing :
+      (request : Request) (choice : RequestChoice request) (world : World)
+      {answer : RequestAnswer request} {after : World}
+      → perform target me request choice world ≡ done (answer, after)
+      → Holds world.trace
+      → Holds after.trace
+  after_performing request choice world same has =
+      when_done (Gives _) _ same (after_request request choice world has)
+
+pub logs_request :
+    (target : Target) (me : ThreadId) (row : Option SystemCall) (name : String)
+    (operands : List Value) (junk : ℕ → ℕ) (world : World) {it : OpenCall} {after : World}
+    → start_call target me row name operands junk world ≡ done (it, after)
+    → world.trace ++ [ Event.requested me it.request ] ≡ after.trace
+logs_request target me row name operands junk world same =
+    when_done
+      (λ (result : OpenCall × World).
+        world.trace ++ [ Event.requested me result.0.request ] ≡ result.1.trace)
+      _ same grind_qf
+
+pub names_request :
+    (target : Target) (me : ThreadId) (row : Option SystemCall) (name : String)
+    (operands : List Value) (junk : ℕ → ℕ) (world : World) {it : OpenCall} {after : World}
+    → start_call target me row name operands junk world ≡ done (it, after)
+    → it.request.name ≡ name
+names_request target me row name operands junk world same =
+    when_done (λ (result : OpenCall × World). result.0.request.name ≡ name) _ same grind_qf
+
+pub either_way : (Holds : State → Type 0) (stops : Bool) (last next : State)
+    → Holds last
+    → Holds next
+    → Holds (cond stops last next)
+either_way _ true _ _ holds _ = holds
+either_way _ false _ _ _ holds = holds
+
+pub count_grows : (test : Exchange → Bool) {program : Program} {before after : State}
+    → Step program before after
+    → count_in test (trace_of before) ≤ count_in test (trace_of after)
+count_grows test {program} (schedules _ world me _ _ _ (performs request _ _ choice _ _ same)) =
+    after_performing (λ trace. count_in test world.trace ≤ count_in test trace)
+      program.declarations.target me
+      (λ trace event _ has. omega (has, counts_more test trace [ event ])) request choice world same
+      omega
+count_grows test {program}
+      (schedules _ world me _ _ _ (calls_platform name operands _ _ junk it _ same)) =
+    let grows =
+      subst (λ trace. count_in test world.trace ≤ count_in test trace)
+        (logs_request program.declarations.target me (program.system_calls name) name operands junk
+          world same)
+        (counts_more test world.trace _) in
+    either_way (λ state. count_in test world.trace ≤ count_in test (trace_of state)) it.row.exits _
+      _ grows grows
+count_grows test (schedules _ world _ _ _ _ (spawn_fails _ _ _)) = counts_more test world.trace _
+count_grows _ _ = omega
+
+-- A program that has stopped had this property of its trace just before its last request.
+abbrev pub HeldBeforeExit : (Holds : List Event → Type 0) → State → Type 0
+HeldBeforeExit Holds (halted stopped trace) =
+    (earlier : List Event) × (last : Event) × (earlier ++ [ last ] ≡ trace) × Holds earlier
+HeldBeforeExit _ _ = Unit
+
+mod _ (Holds : List Event → Type 0) where
+  pub no_exit_at_start : (main : Invocation) (memory : Result Memory) (state : State)
+      → start main memory ≡ some state
+      → HeldBeforeExit Holds state
+  no_exit_at_start _ impossible state never = absurd (none-ne-some state never)
+  no_exit_at_start _ _ _ same = subst (HeldBeforeExit Holds) (some-injective _ _ same) tt
+
+  pub before_exit : {program : Program} {before after : State}
+      → Step program before after
+      → Holds (trace_of before)
+      → HeldBeforeExit Holds before
+      → HeldBeforeExit Holds after
+  before_exit {program}
+        (schedules _ world me _ _ _ (calls_platform name operands _ _ junk it _ same)) holds _ =
+      either_way (HeldBeforeExit Holds) it.row.exits _ _ (world.trace, _,
+          logs_request program.declarations.target me (program.system_calls name) name operands junk
+            world same,
+          holds)
+        tt
+  before_exit (schedules _ _ me _ _ _ (halts thread stopped ends)) _ _ = absurd (grind_qf only ends)
+  before_exit (pauses _) _ held = held
+  before_exit _ _ _ = tt

@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operators compute, on numbers that are already cut to their width.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.machine.types use Float, FloatUn, Width as Lane-Width
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, DivOp, FloatOp, UnOp
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64.specs.Bitwise use shift_val
+from Rattle.x64.specs.Shuffles use signs_val
+from Rattle.x64.specs.Vectors use four
+from Rattle.x64.types use
+    ShiftOp, vector-FloatLaneOp as FloatLaneOp, vector-LaneOp as LaneOp,
+    vector-PackedOp as PackedOp, vector-Whole as Whole
+from RattleIeee.Bits use hid, nan_bits, of_bits, ones, top
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLemmas.Floats use quieted
+from RattleLemmas.Lanes use map_lanes
+from RattleLemmas.Tests use differ
+from RattleLemmas.Widths use Width, sign_place, w16, w32, w64, w8
+from RattleLemmas.Words use sign_bit, sign_extend, wrapping_sub
+from X86.Syntax.Operand use Length
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub width_of : (bytes : ℕ) → Width
+width_of bytes = cond (eqb bytes 1) w8 (cond (eqb bytes 2) w16 (cond (eqb bytes 4) w32 w64))
+
+abbrev pub format_of : (bytes : ℕ) → Format
+format_of bytes = cond (eqb bytes 4) binary32 binary64
+
+abbrev pub is_wide : (bytes : ℕ) → Bool
+is_wide bytes = eqb bytes 4 || eqb bytes 8
+
+abbrev pub is_width : (bytes : ℕ) → Bool
+is_width bytes = eqb bytes 1 || eqb bytes 2 || is_wide bytes
+
+-- A signed offset of 32 bits, as a word.
+abbrev pub widened : ℕ → ℕ
+widened = sign_extend w32 w64
+
+-- ## By x86's numbers
+
+abbrev pub alu_of : ℕ → Option BinOp
+alu_of x =
+    get_or
+      [ some BinOp.Add, some BinOp.Or, none, none, some BinOp.And, some BinOp.Sub, some BinOp.Xor ]
+      x none
+
+abbrev pub shift_of : ℕ → Option BinOp
+shift_of x =
+    get_or [ none, none, none, none, some BinOp.Shl, some BinOp.Shr, none, some BinOp.Sar ] x none
+
+abbrev pub division_of : ℕ → Option DivOp
+division_of x =
+    get_or [ some DivOp.Div, some DivOp.SignedDiv, some DivOp.Rem, some DivOp.SignedRem ] x none
+
+abbrev pub count_of : ℕ → Option UnOp
+count_of x = cond (eqb x 0xB8) (some UnOp.CountOnes) (
+    cond (eqb x 0xBC) (some UnOp.TrailingZeros)
+      (cond (eqb x 0xBD) (some UnOp.LeadingZeros) (cond (eqb x 0xC8) (some UnOp.SwapBytes) none)))
+
+abbrev pub float_operator_of : ℕ → Option FloatOp
+float_operator_of x = cond (eqb x 0x58) (some FloatOp.Add) (
+    cond (eqb x 0x59) (some FloatOp.Mul)
+      (cond (eqb x 0x5C) (some FloatOp.Sub) (cond (eqb x 0x5E) (some FloatOp.Div) none)))
+
+-- The square root by its opcode, and the roundings by the byte that follows theirs.
+abbrev pub function_of : ℕ → Option FloatUn
+function_of x = cond (eqb x 0x51) (some FloatUn.Sqrt) (
+    cond (eqb x 8) (some FloatUn.RoundEven) (
+      cond (eqb x 9) (some FloatUn.Floor)
+        (cond (eqb x 10) (some FloatUn.Ceil) (cond (eqb x 11) (some FloatUn.Trunc) none))))
+
+-- An odd condition is the negation of the even one below it.
+abbrev pub or_negated : (condition : ℕ) → Option Bool → Option Bool
+or_negated _ none = none
+or_negated condition (some holds) = some (cond (eqb (condition % 2) 1) (not holds) holds)
+
+-- Whether the difference of the signed numbers has lost its sign.
+abbrev pub overflows : Width → (left right : ℕ) → Bool
+overflows w left right =
+    differ (sign_bit w left) (sign_bit w right)
+    && differ (sign_bit w left) (sign_bit w (wrapping_sub w left right))
+
+abbrev pub words_test : (condition : ℕ) → Width → (left right : ℕ) → Option Bool
+words_test condition w left right =
+    let by = λ (it : Cond). some (compare it w left right) in
+    or_negated condition (
+      get_or [ some (overflows w left right), by Cond.Ult, by Cond.Eq, by Cond.Ule, none, none,
+          by Cond.Slt, by Cond.Sle ]
+        (condition / 2) none)
+
+-- A NaN sets the flags for below, equal and parity.
+abbrev pub floats_test : (condition : ℕ) → Format → (left right : ℕ) → Option Bool
+floats_test condition f left right =
+    let unordered = nan_bits f left || nan_bits f right in
+    let below = unordered || lt (of_bits f left) (of_bits f right) in
+    let equal = unordered || eq (of_bits f left) (of_bits f right) in
+    or_negated condition (
+      get_or [ none, some below, some equal, some (below || equal), none, some unordered ]
+        (condition / 2) none)
+
+-- The NaN that an invalid operation gives.
+abbrev pub indefinite : Format → ℕ
+indefinite f = top f + ones f * hid f + hid f / 2
+
+-- What x86-64 chooses where the standard doesn't. It is `x64_select_theory`'s `choices`.
+unfoldable pub x86_floats : Floats
+x86_floats = record {
+  nan =
+      λ f a b. cond (nan_bits f a) (quieted f a) (cond (nan_bits f b) (quieted f b) (indefinite f));
+  nan3 = λ f a b c.
+      cond (nan_bits f a) (quieted f a)
+        (cond (nan_bits f b) (quieted f b) (cond (nan_bits f c) (quieted f c) (indefinite f)));
+  above = λ f w a. 2 ^ sign_place w;
+}
+
+abbrev pub lane_of : (bytes : ℕ) → Lane-Width
+lane_of bytes =
+    cond (eqb bytes 1) Lane-Width.W8
+      (cond (eqb bytes 2) Lane-Width.W16 (cond (eqb bytes 4) Lane-Width.W32 Lane-Width.W64))
+
+abbrev pub wholes : (width : ℕ) → List Whole
+wholes width =
+    let lanes = λ (op : LaneOp). Whole.Lanes op (lane_of width) in
+    let all = λ (op : ShiftOp). Whole.ShiftAll op (lane_of width) in
+    let by = λ (op : ShiftOp). Whole.ShiftBy op (lane_of width) in
+    let floats = λ (op : FloatLaneOp). Whole.Floats op (cond (eqb width 4) Float.F32 Float.F64) in
+    [ lanes LaneOp.Add, lanes LaneOp.Sub, lanes LaneOp.Mul, lanes LaneOp.Eq, lanes LaneOp.Gt,
+      lanes LaneOp.MinSigned, lanes LaneOp.MaxSigned, lanes LaneOp.MinUnsigned,
+      lanes LaneOp.MaxUnsigned, lanes LaneOp.AddClamped, lanes LaneOp.SubClamped,
+      lanes LaneOp.AddClampedSigned, lanes LaneOp.SubClampedSigned, Whole.Packed PackedOp.Andps,
+      Whole.Packed PackedOp.Andnps, Whole.Packed PackedOp.Orps, Whole.Packed PackedOp.Xorps,
+      Whole.Packed PackedOp.Pshufb, lanes LaneOp.UnpackLow, lanes LaneOp.UnpackHigh,
+      lanes LaneOp.Magnitude, lanes LaneOp.Extend, Whole.Packed PackedOp.Packsswb,
+      Whole.Packed PackedOp.Packssdw, Whole.Packed PackedOp.Packuswb,
+      Whole.Packed PackedOp.Packusdw, Whole.Packed PackedOp.Pmuludq, Whole.Packed PackedOp.Pmuldq,
+      Whole.Packed PackedOp.Pmulhuw, Whole.Packed PackedOp.Pmulhw, Whole.Packed PackedOp.Psadbw,
+      all ShiftOp.Shl, all ShiftOp.Shr, all ShiftOp.Sar, by ShiftOp.Shl, by ShiftOp.Shr,
+      by ShiftOp.Sar, floats FloatLaneOp.Add, floats FloatLaneOp.Sub, floats FloatLaneOp.Mul,
+      floats FloatLaneOp.Div, floats FloatLaneOp.Min, floats FloatLaneOp.Max, floats FloatLaneOp.Eq,
+      floats FloatLaneOp.Lt, floats FloatLaneOp.Le, floats FloatLaneOp.Ne,
+      floats (FloatLaneOp.Of FloatUn.Sqrt), Whole.Packed PackedOp.Cvtdq2ps,
+      Whole.Packed PackedOp.Cvttps2dq, Whole.Packed PackedOp.Cvtps2pd,
+      Whole.Packed PackedOp.Cvtpd2ps, Whole.Packed PackedOp.Cvtdq2pd,
+      Whole.Packed PackedOp.Cvttpd2dq, Whole.Spread (lane_of width),
+      floats (FloatLaneOp.Of FloatUn.Trunc), floats (FloatLaneOp.Of FloatUn.Floor),
+      floats (FloatLaneOp.Of FloatUn.Ceil) ]
+
+abbrev pub listed_whole : (code width : ℕ) → Option Whole
+listed_whole code width = get_elem? (wholes width) code
+
+-- The codes from 64 on skip so many bytes of both operands.
+abbrev pub whole_of : (code width : ℕ) → Option Whole
+whole_of code width = cond (leb 64 code) (some (Whole.Align (code - 64))) (listed_whole code width)
+
+-- The top bit of each lane, or the opposite of those of sixteen.
+abbrev pub tops : (x width whole : ℕ) → ℕ
+tops x width whole =
+    let signs = signs_val Length.v128 (width_of width) whole in
+    cond (eqb x 0) signs (bin BinOp.Xor w32 (signs % 256 ^ 4) 0xFFFF)
+
+abbrev pub lane_shift_of : ℕ → ShiftOp
+lane_shift_of x = cond (eqb x 4) ShiftOp.Shl (cond (eqb x 5) ShiftOp.Shr ShiftOp.Sar)
+
+abbrev pub by_constant : (x width constant whole : ℕ) → ℕ
+by_constant x width constant = cond (eqb x 0) (four constant) (
+    map_lanes 16 (width_of width)
+      λ lane. shift_val (lane_shift_of x) (width_of width) lane constant)

@@ -1,0 +1,238 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The structure that a typed body is meant to have. The compiler doesn't establish all of it:
+-- admission tests less, and leaves out such rules as `may_keep` and `take_turns`.
+--
+-- Lifetimes, mutability and whether a place is empty are left to the borrow checker.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.body.specs.Coroutines use awaits, members
+from Rattle.body.specs.Erasure use LangItems, is_slice
+from Rattle.body.specs.Moves use is_within, same_place
+from Rattle.body.specs.Syntax use
+    Arms, Body, Coroutine, Function, Operand, Place, Rvalue, Statement, Variable, address, arm,
+    assign, await, binary, block, borrow, branch, call, cast, construct, copy, deref, drop, element,
+    exit, field, function, home_of, in_frame, in_local, indirect, loop, move, on_stack, operand,
+    otherwise, payload, read, reborrow, repeat, replace, return, root_of, scope, seq, skip,
+    statements, switch, take, to_pointer, to_slice, type_of, unary, unpack, variable, variant_of,
+    write
+from Rattle.body.specs.Types use Term, Ty, owning, owning_pinned, reference, scalar, term_at
+from RattleLanguage.Options use all, any, bind, is_some, without
+from native.Bool use eqb, ltb
+from native.List use length, take as first_few
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+
+abbrev has : List Variable → Variable → Bool
+has xs x = any (eqb x) xs
+
+abbrev are_same : List Variable → List Variable → Bool
+are_same [] [] = true
+are_same (x ∷ xs) (y ∷ ys) = eqb x y && are_same xs ys
+are_same _ _ = false
+
+abbrev below : ℕ → List Variable
+below zero = []
+below (suc x) = below x ++ [ x ]
+
+abbrev pub stops : Statement → Bool
+stops = elim [ return _ ↦ true | await _ _ _ _ _ _ _ ↦ true | _ ↦ false ]
+
+abbrev has_states_from : ℕ → List Statement → Bool
+has_states_from _ [] = true
+has_states_from next (await _ _ _ _ state _ _ ∷ rest) =
+    eqb state next && has_states_from (next + 1) rest
+has_states_from next (_ ∷ rest) = has_states_from next rest
+
+mod _ (lang : LangItems) (f : Function) (is_coroutine : Bool) where
+  abbrev pub term_of : Place → Option Term
+  term_of place = bind (type_of f place) (term_at f.table)
+
+  abbrev pub is_owned : Place → Bool
+  is_owned (variable _) = true
+  is_owned (deref base _) = is_owned base && elim (term_of base) [
+    | some (reference _ owning _) ↦ true
+    | some (reference _ owning_pinned _) ↦ true
+    | _ ↦ false
+  ]
+  is_owned (field base _ _) = is_owned base
+  is_owned (payload base _ _ _) = is_owned base
+  is_owned (element _ _ _) = false
+
+  -- Emptying a part of a flagged place would leave that neither full nor empty.
+  abbrev pub can_empty : Place → Bool
+  can_empty place =
+      is_owned place
+      && not (
+          is_within (λ whole. any (same_place whole) f.flagged && not (same_place whole place))
+            place)
+
+  -- Dropping such a place whole would leave that part's flag set.
+  abbrev has_flagged_part : Place → Bool
+  has_flagged_part place =
+      any (λ it. is_within (same_place place) it && not (same_place place it)) f.flagged
+
+  -- A place has an address unless it is a local or a field of one.
+  abbrev pub has_address : Place → Bool
+  has_address (variable x) = elim (home_of f x) [ some in_local ↦ false | _ ↦ true ]
+  has_address (field base _ _) = has_address base
+  has_address (payload base _ _ _) = has_address base
+  has_address _ = true
+
+  abbrev pub has_one_flag : Place → Bool
+  has_one_flag place =
+      can_empty place
+      && has_address place
+      && eqb (length (without (λ it. not (same_place place it)) f.flagged)) 1
+
+  mod _ (in_scope : List Variable) where
+    abbrev pub is_local : Variable → Bool
+    is_local x =
+        has in_scope x
+        && not (has_address (variable x))
+        && not (any (λ place. eqb x (root_of place)) f.flagged)
+
+    abbrev is_operand : Operand → Bool
+    is_operand (copy x) = is_local x
+    is_operand (move x) = is_local x
+    is_operand _ = true
+
+    abbrev pub is_local_place : Place → Bool
+    is_local_place (variable x) = is_local x
+    is_local_place _ = false
+
+    -- A field of a local can only be read.
+    abbrev pub is_whole_or_stored : Place → Bool
+    is_whole_or_stored (variable _) = true
+    is_whole_or_stored place = has_address place
+
+    abbrev pub is_place : Place → Bool
+    is_place (variable x) = has in_scope x
+    is_place (deref base _) = is_place base
+    is_place (field base _ _) = is_place base && is_whole_or_stored base
+    is_place (payload base _ _ _) = is_place base && is_whole_or_stored base
+    is_place (element base index _) =
+        let is_in_slice : Bool = elim (type_of f base) [
+          | some ty ↦ is_slice lang f.table ty
+          | _ ↦ false
+        ] in
+        is_local index
+        && is_place base
+        && cond is_in_slice (is_whole_or_stored base) (has_address base)
+
+    abbrev pub is_writable : Place → Bool
+    is_writable place = is_place place && is_whole_or_stored place
+
+    abbrev pub is_stored : Place → Bool
+    is_stored place = is_place place && has_address place
+
+    abbrev pub is_rvalue : Rvalue → Bool
+    is_rvalue (read place) = is_place place
+    is_rvalue (take place) = is_place place && can_empty place
+    is_rvalue (borrow owning place) = is_stored place && can_empty place
+    is_rvalue (borrow owning_pinned place) = is_stored place && can_empty place
+    is_rvalue (borrow _ place) = is_stored place
+    is_rvalue (address place) = is_stored place
+    is_rvalue (variant_of place) = is_writable place
+    is_rvalue (reborrow place) = is_writable place
+    is_rvalue (operand a) = is_operand a
+    is_rvalue (unary _ a) = is_operand a
+    is_rvalue (binary _ a b) = is_operand a && is_operand b
+    is_rvalue (cast a) = is_operand a
+    is_rvalue (construct _ fields) = all is_operand fields
+    is_rvalue (repeat a _) = is_operand a
+    is_rvalue (to_slice a _) = is_operand a
+    is_rvalue (to_pointer (function id _)) = not (is_some (lang.intrinsics id))
+    is_rvalue _ = true
+
+    -- A statement with no body inside it.
+    abbrev is_step : Statement → Bool
+    is_step (assign x value) = is_local x && is_rvalue value
+    is_step (call x callee operands) =
+        is_local x
+        && all is_operand operands
+        && elim callee [ indirect pointer ↦ is_local pointer | _ ↦ true ]
+    is_step (write place value) = is_writable place && is_operand value
+    is_step (replace place value _) = is_stored place && is_operand value
+    is_step (unpack place _) = is_place place && can_empty place
+    is_step (drop place _) = is_stored place && can_empty place && not (has_flagged_part place)
+    is_step (return value) = is_operand value
+    is_step _ = true
+
+    -- An `await` keeps all that is in memory, and none of that is on the stack.
+    abbrev may_keep : List Variable → Bool
+    may_keep kept =
+        all (λ x. has in_scope x && elim (home_of f x) [ some on_stack ↦ false | _ ↦ true ]) kept
+        && all (λ x. has kept x || not (has_address (variable x))) in_scope
+
+  abbrev mutual
+    pub is_statement : (in_scope : List Variable) (targets : ℕ) → Statement → Bool
+    is_statement xs targets (scope more body) = is_body (more ++ xs) targets body
+    is_statement xs targets (branch condition on_true on_false) =
+        is_operand xs condition && is_body xs targets on_true && is_body xs targets on_false
+    is_statement xs targets (switch place arms) = are_arms xs targets arms && elim (term_of place) [
+      | some (scalar _) ↦ is_local_place xs place
+      | _ ↦ is_writable xs place
+    ]
+    is_statement xs targets (block body) = is_body xs (targets + 1) body
+    is_statement xs targets (loop body) = is_body xs (targets + 1) body
+    is_statement _ targets (exit depth) = ltb depth targets
+    is_statement xs _ (await x future polled _ _ kept on_cancel) =
+        is_coroutine
+        && is_local xs x
+        && is_local xs polled
+        && is_stored xs (variable future)
+        && may_keep xs kept
+        && is_body xs 0 on_cancel
+        && not (any stops (statements on_cancel))
+    is_statement xs _ other = is_step xs other
+
+    pub is_body : List Variable → ℕ → Body → Bool
+    is_body _ _ skip = true
+    is_body xs targets (seq _ first rest) = is_statement xs targets first && is_body xs targets rest
+
+    pub are_arms : List Variable → ℕ → Arms → Bool
+    are_arms xs targets (otherwise body) = is_body xs targets body
+    are_arms xs targets (arm _ body rest) = is_body xs targets body && are_arms xs targets rest
+
+  abbrev pub is_well_formed : Bool
+  is_well_formed =
+      let parameters = below f.parameter_count in
+      all has_one_flag f.flagged
+      && has_states_from 1 (statements f.body)
+      && all (λ x. not (has_address (variable x))) parameters
+      && is_body parameters 0 f.body
+
+abbrev declared_by : Statement → List Variable
+declared_by = elim [ scope xs _ ↦ xs | _ ↦ [] ]
+
+-- No `await` keeps two of these variables, and no two in the frame are in scope at once.
+abbrev take_turns : Function → List Variable → Bool
+take_turns f sharing =
+    let residents =
+      without (λ x. elim (home_of f x) [ some in_frame ↦ false | _ ↦ true ]) sharing in
+    let among = λ (these xs : List Variable). length (without (λ x. not (has these x)) xs) in
+    let count = λ (it : Statement). among residents (declared_by it) in
+    all
+      (elim [
+        | scope xs body ↦
+            eqb (among residents xs) 0
+            || eqb (among residents xs) 1 && all (λ it. eqb (count it) 0) (statements body)
+        | await _ _ _ _ _ kept _ ↦ ltb (among sharing kept) 2
+        | _ ↦ true
+      ])
+      (statements f.body)
+
+abbrev pub is_well_formed_coroutine : LangItems → Coroutine → Bool
+is_well_formed_coroutine lang c =
+    let parameters = below c.function.parameter_count in
+    let has_field = has (c.fields ++ members c.shared) in
+    is_well_formed lang c.function true
+    && is_body lang c.function false parameters 0 c.on_cancel
+    && not (any (λ place. has parameters (root_of place)) c.function.flagged)
+    && not (any stops (statements c.on_cancel))
+    && all (λ (it : Ty × List Variable). take_turns c.function it.1) c.shared
+    && are_same (first_few (length parameters) c.fields) parameters
+    && all (λ (it : List Variable × Body). all has_field it.0) (awaits (statements c.function.body))

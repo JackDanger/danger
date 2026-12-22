@@ -1,0 +1,726 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The chunks of a constant stand for its value.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use digits-word_bytes, eq_of_same_type
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes
+from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite
+from RattleLanguage.Layout use
+    Layout, capped_layout, extent_of, layout_of, layout_within, shape_from
+from RattleLanguage.Layout.Rules use Arrangement, Extent
+from RattleLanguage.Layout.Scalars use int_layout, maybe_uninit_layout, pointer_layout
+from RattleLanguage.Layout.Shapes use Field, elements, is_number, with_tag
+from RattleLanguage.Options use all, bind, is_some, pair_up, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use
+    eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use
+    Constant, Constants, IntTy, StaticId, Ty, aggregate_constant, function_constant, next_constant,
+    no_constants, non_null, raw_pointer, repeat_constant, scalar_constant, static_constant,
+    table_constant, TypeDefinition
+from RattleLanguage.Target use Target, little_endian, x86_64
+from RattleLanguage.Types use
+    Concrete, Environment, instance_of, lookup, maybe_uninit_of, same_type, scalar, variants_of
+from RattleLanguage.Value use
+    BlockId, Callee, Provenance, Value, Values, aggregate, any_bytes, byte, from_bits, next_value,
+    no_provenance, no_values, ptr, to_block, to_function, to_table, to_values, uninit, width
+from RattleMachine.Statics use Placement, position_of, value_of_constant, values_of_constants
+from RattleMini.Chunks use
+    Chunk, Piece, copies, is_zero, lay, literal, pointer, repeated, sorted, total, zeros
+from RattleMini.Data use
+    all_closed, as_elements, by_semantics, chunks_of, closed, digits, elements_of, fields_of,
+    if_same, is_int, is_pointer, is_restricted, points, scalar_chunks, spelled, tag_pieces
+from RattleMini.Item use Item, Places, descriptor_item, static_item, table_item
+from RattleMini.Layouts use arrangement, extent
+from RattleMiniProof.Data.Chunks use
+    IsAmong, among_back, among_front, are_zeros, byte_at, in_back, in_first, in_front, is_laid,
+    stays_among, total-append, total-repeated
+from RattleMiniProof.Data.Encoding use
+    Fit, blank_encodes, blank_stands, digits_are_bytes, fields_encode, is_plain, is_run, is_spelled,
+    length-digits, paired, traversed
+from RattleMiniProof.Encodings.Choosing use deeper_keeps
+from RattleMiniProof.Objects.Layouts use arrangement_is, extent_agrees, packing
+from RattleMiniProof.Objects.Levels use arrangement_is_within
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+uncapped_row : (layouts : List Layout) → map (capped_layout none) layouts ≡ layouts
+uncapped_row [] = refl
+uncapped_row (layout ∷ rest) = λ i. layout ∷ uncapped_row rest i
+
+uncapped_layouts : (layouts : List (List Layout))
+    → map (map (capped_layout none)) layouts ≡ layouts
+uncapped_layouts [] = refl
+uncapped_layouts (row ∷ rest) = λ i. uncapped_row row i ∷ uncapped_layouts rest i
+
+no_pack : (pack : Option ℕ) → is_some pack ≡ false → pack ≡ none
+no_pack none _ = refl
+no_pack (some _) never = absurd (cc only never)
+
+mod _ (program : Program) (placement : Placement program.declarations.target) (inside : StaticId)
+    (is_listed : StaticId → Bool) (places : Places) (address : Item → ℕ) (Stands : Encoding) where
+  abbrev pub MayName : Provenance → Type 0
+  MayName provenance = (n : ℕ) → Stands (byte n provenance) n
+
+  -- MIR puts each function, table and static where the pointers point.
+  pub record AreRight : Type 0 where
+    pub is_for_x86 : program.declarations.target ≡ x86_64
+    pub plain : MayName no_provenance
+    pub blank : (n : ℕ) → Stands uninit n
+    pub is_mapped :
+        (item : Item) → is_some (places item) ≡ true → (0 < address item) × (address item < 2 ^ 48)
+    pub function : (callee : Callee)
+        → is_some (places (descriptor_item callee)) ≡ true
+        → let origin = (placement.of_function inside callee).0 + 1 in
+          (origin ≡ address (descriptor_item callee) + 8) × MayName (to_function origin callee)
+    pub table : (witness : Concrete)
+        → is_some (places (table_item witness)) ≡ true
+        → let origin = (placement.of_table inside witness).0 + 1 in
+          (origin ≡ address (table_item witness) + 0) × MayName (to_table origin witness)
+    pub static : (id : StaticId)
+        → is_listed id ≡ true
+        → is_some (places (static_item id)) ≡ true
+        → (position : BlockId) × (position_of id program.statics ≡ some position)
+          × (placement.of_static id ≡ address (static_item id))
+          × MayName (to_block position)
+
+  pub record Represents (layout : Layout) (value : Value) (chunks : List Chunk) : Type 0 where
+    pub size : total chunks ≡ layout.size
+    pub bytes : Bytes
+    pub encodes : layout.encode 0 value ≡ some bytes
+    pub each : (i : ℕ) → i < layout.size → Stands (bytes i) (byte_at address chunks i)
+
+  mod _ (right : AreRight) (environment : Environment) where
+    abbrev context : Context
+    context = record { declarations = program.declarations; environment = environment }
+
+    abbrev value_of : Constant → Option Value
+    value_of = value_of_constant program placement inside context
+
+    abbrev values_of : Constants → Option Values
+    values_of = values_of_constants program placement inside context
+
+    abbrev Gives : Constant → Layout → List Chunk → Type 0
+    Gives it layout chunks =
+        (value : Value) × (value_of it ≡ some value) × Represents layout value chunks
+
+    is_same : {A : Type 0} (ty : Ty) (wanted : Concrete) (next : Option A) (a : A)
+        → if_same is_listed places context ty wanted (λ _. next) ≡ some a
+        → (concrete context ty ≡ some wanted) × (next ≡ some a)
+    is_same ty wanted next a found =
+        let (own, is_own, more) = bind_found (concrete context ty) _ found in
+        by_test (same_type own wanted)
+          (λ same. (is_own ∙ ap some (eq_of_same_type own wanted same), rw same at more))
+          λ differ. absurd (cc only (rw differ at more))
+
+    mutual
+      is_closed : (it : Constant) (value : Value)
+          → closed is_listed places context it ≡ some value
+          → value_of it ≡ some value
+      is_closed (scalar_constant _ _) _ found = found
+      is_closed (aggregate_constant ty variant fields) _ found =
+          let (own, is_own, more) = bind_found (concrete context ty) _ found in
+          let (values, are_values, same) =
+            bind_found (all_closed is_listed places context fields) _ more in
+          rw (is_own, are_closed fields values are_values) same
+      is_closed _ _ never = absurd (cc only never)
+
+      are_closed : (them : Constants) (values : Values)
+          → all_closed is_listed places context them ≡ some values
+          → values_of them ≡ some values
+      are_closed no_constants _ found = found
+      are_closed (next_constant first rest) _ found =
+          let (value, is_value, more) =
+            bind_found (closed is_listed places context first) _ found in
+          let (values, are_values, same) =
+            bind_found (all_closed is_listed places context rest) _ more in
+          rw (is_closed first value is_value, are_closed rest values are_values) same
+
+    semantics_gives : (ty : Concrete) (it : Constant) (chunks : List Chunk) (layout : Layout)
+        → by_semantics is_listed places context ty it ≡ some chunks
+        → layout_of program.declarations ty ≡ some layout
+        → Gives it layout chunks
+    semantics_gives ty it _ layout found has_layout =
+        let (bytes, has_bytes, more) = bind_found _ _ (rw has_layout at found) in
+        let (value, is_value, encodes) =
+          bind_found (closed is_listed places context it) _ has_bytes in
+        let (numbers, are_numbers, same) = bind_found (spelled layout.size bytes) _ more in
+        let (has_length, each) =
+          is_spelled Stands right.plain right.blank layout.size bytes numbers are_numbers in
+        subst (Gives it layout) (some-injective _ _ same) (value, is_closed it value is_value,
+          record {
+            size = omega only has_length;
+            bytes = bytes;
+            encodes = encodes;
+            each = λ i early.
+                subst⁻¹ (Stands (bytes i))
+                  (in_first address (literal numbers) [] i (omega only (early, has_length)))
+                  (each i early);
+          })
+
+    blank_gives : (inner : Concrete) (ty : Ty) (bits : ℕ) (chunks : List Chunk) (layout : Layout)
+        → scalar_chunks is_listed places context (maybe_uninit_of inner) ty bits ≡ some chunks
+        → layout_of program.declarations (maybe_uninit_of inner) ≡ some layout
+        → Gives (scalar_constant ty bits) layout chunks
+    blank_gives inner ty bits _ layout found has_layout =
+        let depth = program.declarations.limits.max_type_depth in
+        let (is_type, more) = is_same ty (maybe_uninit_of inner) _ _ found in
+        let (room, has_room, last) = bind_found (extent program.declarations inner) _ more in
+        let (no_bits, same) = only_if_found (eqb bits 0) [ zeros room.size ] last in
+        let (own, has_own, is_layout) =
+          bind_found (layout_within program.declarations depth inner) _ has_layout in
+        let is_extent : some room ≡ some (extent_of own) =
+          sym has_room
+          ∙ extent_agrees program.declarations inner
+          ∙ ap (λ (it : Option Layout). bind it λ one. some (extent_of one))
+              ((deeper_keeps program.declarations depth inner).keeps own has_own) in
+        let has_size : room.size ≡ own.size =
+          ap (λ (it : Extent). it.size) (some-injective _ _ is_extent) in
+        let whole = has_layout ∙ sym is_layout in
+        subst (λ it. Gives (scalar_constant ty bits) it _) (some-injective _ _ is_layout)
+          (subst (Gives (scalar_constant ty bits) (maybe_uninit_layout inner own)) same
+            (any_bytes inner (repeat own.size uninit),
+              rw (is_type, whole, no_bits, blank_encodes inner own),
+              record {
+                size = omega only has_size;
+                bytes = _;
+                encodes = blank_encodes inner own;
+                each = λ i _. blank_stands Stands right.plain right.blank own.size i _;
+              }))
+
+    is_that_int : (wanted : IntTy) (found : Option Concrete)
+        → is_int wanted found ≡ true
+        → found ≡ some (scalar (Ty.int wanted))
+    is_that_int wanted (some (scalar (Ty.int own))) same =
+        ap (λ it. some (scalar (Ty.int it))) (eq_of_eqb_IntTy own wanted same)
+    is_that_int _ (some (scalar _)) never = absurd (cc only never)
+    is_that_int _ (some _) never = absurd (cc only never)
+    is_that_int _ none never = absurd (cc only never)
+
+    int_gives : (own : IntTy) (ty : Ty) (bits : ℕ) (chunks : List Chunk) (layout : Layout)
+        → scalar_chunks is_listed places context (scalar (Ty.int own)) ty bits ≡ some chunks
+        → layout_of program.declarations (scalar (Ty.int own)) ≡ some layout
+        → Gives (scalar_constant ty bits) layout chunks
+    int_gives own ty bits chunks layout found has_layout =
+        by_test (is_int own (concrete context ty))
+          (λ is_it.
+            let size = width own / 8 in
+            let target = program.declarations.target in
+            let (is_small, same) =
+              only_if_found (ltb bits (2 ^ width own)) [ literal (digits size bits) ]
+                (rw is_it at found) in
+            let below : bits < 2 ^ width own = grind_qf only is_small in
+            let value = Value.int own (from_bits own bits) in
+            let encodes : (int_layout target own).encode 0 value
+                ≡ some (Bytes.digits bits no_provenance) =
+              rw (eqb_IntTy_refl own, fits-from_bits own bits below,
+                to_bits-from_bits own bits below, right.is_for_x86) in
+            let counted = length-digits size bits in
+            subst (λ it. Gives (scalar_constant ty bits) it chunks) (some-injective _ _ has_layout)
+              (subst (Gives (scalar_constant ty bits) (int_layout target own)) same (value,
+                rw (is_that_int own (concrete context ty) is_it, is_small, encodes),
+                record {
+                  size = omega only counted;
+                  bytes = Bytes.digits bits no_provenance;
+                  encodes = encodes;
+                  each = λ i early.
+                      rw (digits-word_bytes bits no_provenance i,
+                          in_first address (literal (digits size bits)) [] i
+                            (omega only (early, counted)),
+                          digits_are_bytes size bits i early)
+                        (right.plain (word_bytes bits i));
+                })))
+          λ is_not. absurd (cc only (rw is_not at found))
+
+    scalar_gives : (wanted : Concrete) (ty : Ty) (bits : ℕ) (chunks : List Chunk) (layout : Layout)
+        → scalar_chunks is_listed places context wanted ty bits ≡ some chunks
+        → layout_of program.declarations wanted ≡ some layout
+        → Gives (scalar_constant ty bits) layout chunks
+    scalar_gives (maybe_uninit_of inner) ty bits = blank_gives inner ty bits
+    scalar_gives (scalar (Ty.int own)) ty bits = int_gives own ty bits
+    scalar_gives (scalar own) ty bits = semantics_gives (scalar own) (scalar_constant ty bits)
+    scalar_gives _ _ _ = λ _ _ never. absurd (cc only never)
+
+    pointer_of : (wanted : Concrete) (layout : Layout)
+        → is_pointer wanted ≡ true
+        → layout_of program.declarations wanted ≡ some layout
+        → (lowest : ℕ) × (lowest < 2) × (pointer_layout x86_64 lowest ≡ layout)
+    pointer_of (scalar raw_pointer) _ _ found = (0, omega,
+        ap (λ (it : Target). pointer_layout it 0) (sym right.is_for_x86) ∙ some-injective _ _ found)
+    pointer_of (scalar non_null) _ _ found = (1, omega,
+        ap (λ (it : Target). pointer_layout it 1) (sym right.is_for_x86) ∙ some-injective _ _ found)
+    pointer_of (scalar _) _ never _ = absurd (cc only never)
+    pointer_of _ _ never _ = absurd (cc only never)
+
+    is_placed : (wanted : Concrete) (item : Item) (addend : ℕ) (chunks : List Chunk)
+        → points places wanted item addend ≡ some chunks
+        → is_some (places item) ≡ true
+    is_placed _ item addend _ found =
+        let (passes, _) = only_if_found _ [ pointer item addend ] found in grind_qf only passes
+
+    pointer_represents :
+        (wanted : Concrete) (item : Item) (addend : ℕ) (chunks : List Chunk) (layout : Layout)
+        (at : ℕ) (provenance : Provenance)
+        → points places wanted item addend ≡ some chunks
+        → layout_of program.declarations wanted ≡ some layout
+        → at ≡ address item + addend
+        → MayName provenance
+        → Represents layout (ptr (record { address = at; provenance = provenance })) chunks
+    pointer_represents wanted item addend chunks layout at provenance found has_layout is_at names =
+        let (passes, same) = only_if_found _ [ pointer item addend ] found in
+        let (lowest, is_low, is_layout) =
+          pointer_of wanted layout (grind_qf only passes) has_layout in
+        let mapped = right.is_mapped item (is_placed wanted item addend chunks found) in
+        let is_small : addend < 2 ^ 31 = grind_qf only passes in
+        let test : leb lowest at && ltb at (256 ^ 8) ≡ true =
+          grind_qf only (is_low, mapped, is_small, is_at) in
+        let value = ptr (record { address = at; provenance = provenance }) in
+        subst (λ it. Represents it value chunks) is_layout
+          (subst (Represents (pointer_layout x86_64 lowest) value) same (record {
+            size = refl;
+            bytes = Bytes.digits at provenance;
+            encodes = rw test;
+            each = λ i early.
+                rw (digits-word_bytes at provenance i,
+                    in_first address (pointer item addend) [] i early, ← is_at)
+                  (names (word_bytes at i));
+          }))
+
+    -- The machine's bytes from `start` on are those of the chunks.
+    abbrev Shows : (actual : ℕ → ℕ) (start : ℕ) → List Chunk → Type 0
+    Shows actual start chunks =
+        (i : ℕ) → i < total chunks → actual (start + i) ≡ byte_at address chunks i
+
+    shown : {layout : Layout} {value : Value} {chunks : List Chunk} (actual : ℕ → ℕ) (start : ℕ)
+        → Represents layout value chunks
+        → Shows actual start chunks
+        → (bytes : Bytes) × (layout.encode 0 value ≡ some bytes)
+          × ((i : ℕ) → i < layout.size → Stands (bytes i) (actual (start + i)))
+    shown _ _ it shows = (it.bytes, it.encodes,
+        λ i early.
+          subst⁻¹ (Stands (it.bytes i)) (shows i (omega only (early, it.size))) (it.each i early))
+
+    shows_both : (actual : ℕ → ℕ) (start : ℕ) (a b : List Chunk)
+        → Shows actual start (a ++ b)
+        → Shows actual start a × Shows actual (start + total a) b
+    shows_both actual start a b shows =
+        (λ i early. shows i (omega only (early, total-append a b)) ∙ in_front address a b i early,
+          λ i early.
+            let same : start + total a + i ≡ start + (total a + i) = omega in
+            ap actual same
+            ∙ shows (total a + i) (omega only (early, total-append a b))
+            ∙ in_back address a b i)
+
+    mod _ (inner : Layout) (value : Value) (one : List Chunk) (it : Represents inner value one)
+        (actual : ℕ → ℕ) where
+      abbrev FitRun : (count start : ℕ) → Type 0
+      FitRun count start =
+          Fit Stands right.plain right.blank actual (elements inner start count)
+            (to_values (repeat count value))
+
+      copies_fit : (count start : ℕ) → Shows actual start (copies count one) → FitRun count start
+      copies_fit zero _ _ = tt
+      copies_fit (suc count) start shows =
+          let (first, rest) = shows_both actual start one (copies count one) shows in
+          (shown actual start it first, copies_fit count (start + inner.size) (rw it.size at rest))
+
+      zeros_fit :
+          all is_zero one ≡ true → ((i : ℕ) → actual i ≡ 0) → (count start : ℕ) → FitRun count start
+      zeros_fit _ _ zero _ = tt
+      zeros_fit are blank (suc count) start =
+          (shown actual start it λ i _. blank (start + i) ∙ sym (are_zeros address one i are),
+            zeros_fit are blank count (start + inner.size))
+
+    shows_itself : (chunks : List Chunk) → Shows (byte_at address chunks) 0 chunks
+    shows_itself chunks i _ = let same : 0 + i ≡ i = omega in ap (byte_at address chunks) same
+
+    repeated_fits : (inner : Layout) (value : Value) (one : List Chunk)
+        → Represents inner value one
+        → (count : ℕ)
+        → Fit Stands right.plain right.blank
+            (byte_at address (repeated count one))
+            (elements inner 0 count)
+            (to_values (repeat count value))
+    repeated_fits inner value one it count =
+        by_test (all is_zero one)
+          (λ are. rw are (
+            zeros_fit inner value one it _ are
+              (λ i. are_zeros address [ zeros (count * total one) ] i refl) count 0))
+          λ are_not. rw are_not (
+            copies_fit inner value one it (byte_at address (copies count one)) count 0
+              (shows_itself (copies count one)))
+
+    run_represents :
+        (whole element : Concrete) (count : ℕ) (layout : Layout) (values : Values)
+        (chunks : List Chunk) (is_elements : as_elements whole ≡ some (element, count))
+        (has_layout : layout_of program.declarations whole ≡ some layout)
+        → let run = is_run program.declarations whole element count layout is_elements has_layout in
+          total chunks ≡ count * run.inner.size
+          → Fit Stands right.plain right.blank
+              (byte_at address chunks)
+              (elements run.inner 0 count)
+              values
+          → Represents layout (aggregate whole 0 values) chunks
+    run_represents whole element count layout values chunks is_elements has_layout size fit =
+        let run = is_run program.declarations whole element count layout is_elements has_layout in
+        let (bytes, encodes, each) =
+          fields_encode Stands right.plain right.blank _ (elements run.inner 0 count) values fit in
+        record {
+          size = size ∙ sym run.size;
+          bytes = bytes;
+          encodes = run.encodes values bytes encodes;
+          each = λ i _. each i;
+        }
+
+    abbrev ShowsAll : (actual : ℕ → ℕ) → List Piece → Type 0
+    ShowsAll actual pieces = (it : Piece) → IsAmong it pieces → Shows actual it.0 it.1
+
+    is_tagged :
+        (ty : Concrete) (shape : Arrangement) (layouts : List (List Layout)) (variant : ℕ)
+        (tag : List Piece) (actual : ℕ → ℕ) (bytes : Bytes)
+        → tag_pieces shape variant ≡ some tag
+        → ShowsAll actual tag
+        → ((i : ℕ) → Stands (bytes i) (actual i))
+        → (found : Option ℕ) → bind (get_elem? shape.tags variant) (λ it. it) ≡ found
+        → (whole : Bytes) × (with_tag program.declarations.target ty
+              (shape_from shape layouts)
+              variant bytes found
+            ≡ some whole)
+          × ((i : ℕ) → Stands (whole i) (actual i))
+    is_tagged _ shape _ variant _ _ bytes has_tag _ each none is_found =
+        let (is_untagged, _) =
+          only_if_found (is_number variant shape.untagged) [] (rw is_found at has_tag) in
+        (bytes, rw is_untagged, each)
+    is_tagged _ shape _ _ _ actual bytes has_tag shows each (some n) is_found =
+        let piece : Piece = (shape.tag.start, [ literal (digits shape.tag.size n) ]) in
+        let is_piece = some-injective _ _ (rw is_found at has_tag) in
+        let holds = shows piece (subst (IsAmong piece) is_piece (inl refl)) in
+        let counted = length-digits shape.tag.size n in
+        (overwrite shape.tag (number_bytes little_endian shape.tag.size n no_provenance) bytes,
+          rw right.is_for_x86,
+          λ i.
+            by_test (in_range shape.tag i)
+              (λ within.
+                let j = i - shape.tag.start in
+                let bounds : (shape.tag.start + j ≡ i) × (j < shape.tag.size) =
+                  grind_qf only within in
+                let is_digit : actual i ≡ word_bytes n j =
+                  ap actual (sym bounds.0)
+                  ∙ holds j (omega only (bounds, counted))
+                  ∙ in_first address (literal (digits shape.tag.size n)) [] j
+                      (omega only (bounds, counted))
+                  ∙ digits_are_bytes shape.tag.size n j bounds.1 in
+                rw (within, digits-word_bytes n no_provenance j, is_digit)
+                  (right.plain (word_bytes n j)))
+              λ outside. rw outside (each i))
+
+    abbrev as_field : ℕ → Layout → Field
+    as_field offset layout = record { offset = offset; layout = layout }
+
+    abbrev AreFit : List ℕ → List Layout → List Piece → Values → Type 0
+    AreFit offsets layouts pieces values =
+        (actual : ℕ → ℕ)
+        → ShowsAll actual pieces
+        → Fit Stands right.plain right.blank actual (pair_up as_field offsets layouts) values
+
+    -- A type that the fast path lays out is not packed.
+    unpacked : (ty : Concrete)
+        → is_restricted is_listed places context ty ≡ false
+        → packing program.declarations ty ≡ none
+    unpacked (instance_of id arguments) free = go (program.declarations.types id) refl
+      where
+        go : (found : Option TypeDefinition)
+            → program.declarations.types id ≡ found
+            → packing program.declarations (instance_of id arguments) ≡ none
+        go none is = rw is
+        go (some definition) is =
+            rw is (no_pack definition.repr.pack (grind_qf only (rw is at free)))
+    unpacked _ _ = refl
+
+    is_free : (ty : Concrete)
+        → is_restricted is_listed places context ty ≡ false
+        → (shape : Arrangement) (layouts : List (List Layout)) (layout : Layout)
+        → arrangement program.declarations ty ≡ some shape
+        → RattleLanguage.Layout.shape_of program.declarations ty ≡ some (shape_from shape layouts)
+        → layout_of program.declarations ty ≡ some layout
+        → (layout.size ≡ shape.extent.size)
+          × ((variant : ℕ) (values : Values)
+              → layout.encode 0 (aggregate ty variant values)
+                ≡ RattleLanguage.Layout.Shapes.encode_variant program.declarations.target ty
+                    (shape_from shape layouts)
+                    0 variant values)
+    is_free (instance_of id arguments) free shape layouts layout _ has_shape has_layout =
+        let (definition, is_defined, _) = bind_found (program.declarations.types id) _ has_layout in
+        let no_bounds : (it : Option (ℕ × ℕ)) → is_some it ≡ false → it ≡ none = elim [
+          | none ↦ λ _. refl
+          | some _ ↦ λ never. absurd (cc only never)
+        ] in
+        let plainly = rw is_defined at free in
+        is_plain program.declarations id arguments definition layout (shape_from shape layouts)
+          is_defined (no_bounds definition.repr.valid (grind_qf only plainly))
+          (grind_qf only plainly)
+          has_layout has_shape
+    is_free ty _ _ _ _ found _ _ =
+        let never = sym (arrangement_is_within program.declarations ty) ∙ found in
+        absurd (cc only never)
+
+    variant_represents :
+        (ty : Concrete) (variant : ℕ) (layout : Layout) (shape : Arrangement)
+        (all_layouts : List (List Layout)) (offsets : List ℕ) (layouts : List Layout)
+        (pieces tag : List Piece) (values : Values) (chunks : List Chunk)
+        → (layout.size ≡ shape.extent.size)
+          × (layout.encode 0 (aggregate ty variant values)
+              ≡ RattleLanguage.Layout.Shapes.encode_variant program.declarations.target ty
+                  (shape_from shape all_layouts)
+                  0 variant values)
+        → get_elem? shape.offsets variant ≡ some offsets
+        → get_elem? all_layouts variant ≡ some layouts
+        → AreFit offsets layouts pieces values
+        → tag_pieces shape variant ≡ some tag
+        → lay 0 shape.extent.size (sorted (tag ++ pieces)) ≡ some chunks
+        → Represents layout (aggregate ty variant values) chunks
+    variant_represents ty variant layout shape all_layouts offsets layouts pieces tag values chunks
+          plain has_offsets has_layouts fit has_tag is_whole =
+        let laid = is_laid address 0 shape.extent.size (sorted (tag ++ pieces)) chunks is_whole in
+        let actual = byte_at address chunks in
+        let shows : ShowsAll actual (tag ++ pieces) = λ it among i early.
+          let same : it.0 + i ≡ it.0 - 0 + i = omega in
+          ap actual same
+          ∙ (laid.each it i (stays_among it (tag ++ pieces) (omega only early) among) early).1 in
+        let (bytes, encodes, each) =
+          fields_encode Stands right.plain right.blank actual (pair_up as_field offsets layouts)
+            values (fit actual λ it among. shows it (among_back it tag pieces among)) in
+        let (whole, is_encoded, stands) =
+          is_tagged ty shape all_layouts variant tag actual bytes has_tag
+            (λ it among. shows it (among_front it tag pieces among)) each _ refl in
+        let has_fields =
+          paired (pair_up as_field) shape.offsets all_layouts variant offsets layouts has_offsets
+            has_layouts in
+        record {
+          size = omega only (laid.size, plain.0);
+          bytes = whole;
+          encodes = plain.1 ∙ rw (has_fields, encodes) is_encoded;
+          each = λ i _. stands i;
+        }
+
+    both_found :
+        {A B C : Type 0} {first : Option A} {second : Option B} {a : A} {b : B} (f : A → B → C)
+        → first ≡ some a
+        → second ≡ some b
+        → bind first (λ x. bind second λ y. some (f x y)) ≡ some (f a b)
+    both_found f is_a is_b = λ i. bind (is_a i) λ x. bind (is_b i) λ y. some (f x y)
+
+    one_found : {A C : Type 0} {first : Option A} {a : A} (f : A → C)
+        → first ≡ some a
+        → bind first (λ x. some (f x)) ≡ some (f a)
+    one_found f is_a = λ i. bind (is_a i) λ x. some (f x)
+
+    mutual
+      pub gives : (it : Constant) (wanted : Concrete) (chunks : List Chunk) (layout : Layout)
+          → chunks_of is_listed places context wanted it ≡ some chunks
+          → layout_of program.declarations wanted ≡ some layout
+          → (value : Value) × (value_of_constant program placement inside
+                (record { declarations = program.declarations; environment = environment })
+                it
+              ≡ some value)
+            × Represents layout value chunks
+      gives (scalar_constant ty bits) wanted chunks layout found has_layout =
+          scalar_gives wanted ty bits chunks layout found has_layout
+      gives (aggregate_constant ty variant fields) wanted chunks layout found has_layout =
+          let (is_type, more) = is_same ty wanted _ chunks found in
+          (elim (as_elements wanted)
+              as (λ kind.
+                as_elements wanted ≡ kind
+                → Gives (aggregate_constant ty variant fields) layout chunks) [
+                  | some (element, count) ↦ λ is_elements.
+                      let rest = rw is_elements at more in
+                      by_test (eqb variant 0)
+                        (λ first.
+                          let run =
+                            is_run program.declarations wanted element count layout is_elements
+                              has_layout in
+                          let (values, are_values, size, fit) =
+                            elements_give fields element count chunks run.inner (rw first at rest)
+                              run.has_inner in
+                          let is_first : variant ≡ 0 = grind_qf only first in
+                          (aggregate wanted 0 values,
+                            both_found (λ own all. aggregate own variant all) is_type are_values
+                              ∙ ap (λ n. some (aggregate wanted n values)) is_first,
+                            run_represents wanted element count layout values chunks is_elements
+                              has_layout size
+                              (fit (byte_at address chunks) 0 (shows_itself chunks))))
+                        λ other. absurd (cc only (rw other at rest))
+                  | none ↦ λ is_other.
+                      let rest = rw is_other at more in
+                      by_test (is_restricted is_listed places context wanted)
+                        (λ limited.
+                          semantics_gives wanted (aggregate_constant ty variant fields) chunks
+                            layout (rw limited at rest) has_layout)
+                        λ free.
+                          let (shape, has_shape, a) =
+                            bind_found (arrangement program.declarations wanted) _
+                              (rw free at rest) in
+                          let (offsets, has_offsets, b) =
+                            bind_found (get_elem? shape.offsets variant) _ a in
+                          let (types, has_types, c) = bind_found _ _ b in
+                          let (listed, is_listed_so, is_variant) =
+                            bind_found (variants_of program.declarations wanted) _ has_types in
+                          let (pieces, has_pieces, e) =
+                            bind_found (fields_of is_listed places context offsets types fields) _
+                              c in
+                          let (tag, has_tag, is_whole) =
+                            bind_found (tag_pieces shape variant) _ e in
+                          let (variants, all_layouts, has_variants, are_layouts, capped_shape) =
+                            arrangement_is program.declarations wanted shape has_shape in
+                          let is_shape =
+                            capped_shape
+                            ∙ ap
+                                (λ pack.
+                                  some
+                                    (shape_from shape
+                                      (map (map (capped_layout pack)) all_layouts)))
+                                (unpacked wanted free)
+                            ∙ ap (λ layouts. some (shape_from shape layouts))
+                                (uncapped_layouts all_layouts) in
+                          let same = some-injective _ _ (sym is_listed_so ∙ has_variants) in
+                          let (layouts, has_layouts, are_own) =
+                            traversed _ variants all_layouts variant types are_layouts
+                              (rw same at is_variant) in
+                          let (values, are_values, fit) =
+                            fields_give fields offsets types pieces layouts has_pieces are_own in
+                          let plain =
+                            is_free wanted free shape all_layouts layout has_shape is_shape
+                              has_layout in
+                          (aggregate wanted variant values,
+                            both_found (λ own all. aggregate own variant all) is_type are_values,
+                            variant_represents wanted variant layout shape all_layouts offsets
+                              layouts pieces tag values chunks (plain.0, plain.1 variant values)
+                              has_offsets has_layouts fit has_tag is_whole)
+                ])
+            refl
+      gives (repeat_constant ty count element) wanted chunks layout found has_layout =
+          let (is_type, more) = is_same ty wanted _ chunks found in
+          let (kind, is_elements, rest) = bind_found (as_elements wanted) _ more in
+          by_test (eqb count kind.1)
+            (λ counts.
+              let is_count : kind.1 ≡ count = grind_qf only counts in
+              let has_count : as_elements wanted ≡ some (kind.0, count) =
+                is_elements ∙ ap (λ n. some (kind.0, n)) is_count in
+              let run =
+                is_run program.declarations wanted kind.0 count layout has_count has_layout in
+              let (one, is_one, same) =
+                bind_found (chunks_of is_listed places context kind.0 element) _
+                  (rw counts at rest) in
+              let (value, is_value, it) = gives element kind.0 one run.inner is_one run.has_inner in
+              (aggregate wanted 0 (to_values (repeat count value)),
+                both_found (λ own (each : Value). aggregate own 0 (to_values (repeat count each)))
+                  is_type is_value,
+                subst (Represents layout _) (some-injective _ _ same) (
+                  run_represents wanted kind.0 count layout _ (repeated count one) has_count
+                    has_layout (total-repeated count one ∙ ap (λ n. count * n) it.size)
+                    (repeated_fits run.inner value one it count))))
+            λ differs. absurd (cc only (rw differs at rest))
+      gives (function_constant id indices) wanted chunks layout found has_layout =
+          let (arguments, are_arguments, more) =
+            bind_found (traverse (lookup environment) indices) _ found in
+          let callee : Callee = record { id = id; generic_args = arguments } in
+          let (is_at, names) = right.function callee (is_placed wanted _ 8 chunks more) in
+          (_, rw are_arguments,
+            pointer_represents wanted _ 8 chunks layout _ _ more has_layout is_at names)
+      gives (table_constant index) wanted chunks layout found has_layout =
+          let (witness, is_witness, more) = bind_found (lookup environment index) _ found in
+          let (is_at, names) = right.table witness (is_placed wanted _ 0 chunks more) in
+          (_, rw is_witness,
+            pointer_represents wanted _ 0 chunks layout _ _ more has_layout is_at names)
+      gives (static_constant id offset) wanted chunks layout found has_layout =
+          by_test (is_listed id)
+            (λ listed.
+              let more = rw listed at found in
+              let (position, is_position, is_at, names) =
+                right.static id listed (is_placed wanted _ offset chunks more) in
+              (_, rw is_position,
+                pointer_represents wanted _ offset chunks layout (placement.of_static id + offset)
+                  (to_block position) more has_layout (ap (λ n. n + offset) is_at) names))
+            λ unlisted. absurd (cc only (rw unlisted at found))
+
+      elements_give :
+          (them : Constants) (ty : Concrete) (count : ℕ) (chunks : List Chunk) (inner : Layout)
+          → elements_of is_listed places context ty count them ≡ some chunks
+          → layout_of program.declarations ty ≡ some inner
+          → (values : Values) × (values_of them ≡ some values)
+            × (total chunks ≡ count * inner.size)
+            × ((actual : ℕ → ℕ) (start : ℕ)
+                → Shows actual start chunks
+                → Fit Stands right.plain right.blank actual (elements inner start count) values)
+      elements_give no_constants _ count _ inner found _ =
+          let (is_none, same) = only_if_found (eqb count 0) [] found in
+          let no_count : count ≡ 0 = grind_qf only is_none in
+          (no_values, refl, omega only (ap total same, ap (λ n. n * inner.size) no_count),
+            λ _ _ _. rw no_count tt)
+      elements_give (next_constant _ _) _ zero _ _ never _ = absurd (cc only never)
+      elements_give (next_constant first rest) ty (suc fewer) _ inner found has_inner =
+          let (one, is_one, more) =
+            bind_found (chunks_of is_listed places context ty first) _ found in
+          let (others, are_others, same) =
+            bind_found (elements_of is_listed places context ty fewer rest) _ more in
+          let (value, is_value, it) = gives first ty one inner is_one has_inner in
+          let (values, are_values, size, fit) =
+            elements_give rest ty fewer others inner are_others has_inner in
+          let is_whole = some-injective _ _ same in
+          (next_value value values, both_found next_value is_value are_values,
+            omega only (ap total is_whole, total-append one others, size, it.size),
+            λ actual start shows.
+              let (front, back) =
+                shows_both actual start one others (subst⁻¹ (Shows actual start) is_whole shows) in
+              (shown actual start it front, fit actual (start + inner.size) (rw it.size at back)))
+
+      fields_give :
+          (them : Constants) (offsets : List ℕ) (types : List Concrete) (pieces : List Piece)
+          (layouts : List Layout)
+          → fields_of is_listed places context offsets types them ≡ some pieces
+          → traverse
+              (layout_within program.declarations program.declarations.limits.max_type_depth)
+              types
+            ≡ some layouts
+          → (values : Values) × (values_of them ≡ some values)
+            × AreFit offsets layouts pieces values
+      fields_give no_constants [] _ _ _ _ _ = (no_values, refl, λ _ _. tt)
+      fields_give no_constants (_ ∷ _) _ _ _ never _ =
+          absurd (grind_qf only (only_if_found _ [] never).0)
+      fields_give (next_constant _ _) [] _ _ _ never _ = absurd (cc only never)
+      fields_give (next_constant _ _) (_ ∷ _) [] _ _ never _ = absurd (cc only never)
+      fields_give (next_constant first rest) (offset ∷ later) (ty ∷ others) whole layouts found
+            laid =
+          let depth = program.declarations.limits.max_type_depth in
+          let (one, is_one, more) =
+            bind_found (chunks_of is_listed places context ty first) _ found in
+          let (pieces, are_pieces, same) =
+            bind_found (fields_of is_listed places context later others rest) _ more in
+          let (own, has_own, a) = bind_found (layout_within program.declarations depth ty) _ laid in
+          let (owns, have_own, is_list) =
+            bind_found (traverse (layout_within program.declarations depth) others) _ a in
+          let (value, is_value, it) =
+            gives first ty one own is_one
+              ((deeper_keeps program.declarations depth ty).keeps own has_own) in
+          let (values, are_values, fit) =
+            fields_give rest later others pieces owns are_pieces have_own in
+          (next_value value values, both_found next_value is_value are_values,
+            subst (λ all. AreFit (offset ∷ later) all whole (next_value value values))
+              (some-injective _ _ is_list)
+              (subst (λ all. AreFit (offset ∷ later) (own ∷ owns) all (next_value value values))
+                (some-injective _ _ same)
+                λ actual shows. (shown actual offset it (shows (offset, one) (inl refl)),
+                  fit actual λ piece among. shows piece (inr among))))

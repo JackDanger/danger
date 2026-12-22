@@ -1,0 +1,492 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Solving the goals that are pending, and failing those that have no solution.
+
+ghost {
+  from Rattle.typeck.specs.Ids use Grows, HasExpr, HasGoal, HasItem, HasTrait, HasTy, HasTys
+};
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::checker::Checker;
+use crate::sleepers::{Role, Sleepers};
+use crate::tried::Tried;
+use crate::{Callee, Error, Expr, ExprKind, Feature};
+use base::{ItemId, SmallVec, Span};
+use std::collections::HashMap;
+use traits::Progress;
+use types::{Goal, Head, Item, Ty};
+use walk::{Preorder, Seen};
+
+/// Trying this many stuck goals again costs less than letting them sleep.
+const FEW_GOALS: usize = 8;
+
+impl Checker<'_> {
+    /// Solves goals until those that are left all wait on unknowns.
+    #[inline(always)]
+    pub(crate) fn solve(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.has_unsolved() {
+            self.solve_pending();
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_unsolved(&self) -> bool {
+        !self.cx.pending().is_empty() || !self.undecided.is_empty()
+    }
+
+    #[inline(never)]
+    fn solve_pending(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        // Each goal or operator may take two rounds of its own. Those that they lead to may never end.
+        let count = self.cx.pending().len().saturating_add(self.undecided.len());
+        let half = count.saturating_add(self.cx.search_depth() as usize);
+        for _ in 0..half.saturating_add(half).saturating_add(1) {
+            let has_advanced = self.solve_each() || self.decide_operators() || self.deduce_each();
+            if !has_advanced || !self.has_unsolved() {
+                self.merge_repeated_goals();
+                return self.let_goals_sleep();
+            }
+            if self.cx.pending().len() > half.saturating_mul(count.saturating_add(1)) {
+                break;
+            }
+        }
+        self.has_given_up = true;
+        self.cx.give_up();
+    }
+
+    /// A bound on `(T, T)` leads to two on `T`, so the stuck goals of a type with shared parts could
+    /// double again and again.
+    #[inline]
+    fn merge_repeated_goals(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let asleep = self.stuck_goals.len();
+        if self.cx.pending().len() <= asleep.saturating_add(limits::UNREMEMBERED_NODES as usize) {
+            return;
+        }
+
+        let (goals, mut first) = (self.cx.take_pending(), HashMap::new());
+        for index in 0..goals.len() {
+            let (span, goal) = goals[index];
+            if index < asleep || !self.merge_goal(&mut first, span, goal) {
+                self.cx.add_goal(span, goal);
+            }
+        }
+    }
+
+    /// Whether it now shares the witness of a pending goal that asks the same at this place. `first`
+    /// has their positions, by place, trait and unknown.
+    fn merge_goal(
+        &mut self,
+        first: &mut HashMap<(u32, ItemId, u32), usize>,
+        span: Span,
+        goal: Goal,
+    ) -> bool
+        requires { HasGoal self.old.cx goal }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let Goal::Holds { bound, witness } = goal else {
+            return false;
+        };
+        let (Head::Bound { trait_id, .. }, &[subject]) = self.cx.node(bound) else {
+            return false;
+        };
+        let (Head::Unknown(unknown), Head::Unknown(_)) = (
+            self.cx.head(subject),
+            self.cx.head(witness),
+        ) else {
+            return false;
+        };
+
+        let key = (span.start(), trait_id, unknown);
+        let Some(&position) = first.get(&key) else {
+            first.insert(key, self.cx.pending().len());
+            return false;
+        };
+        match self.cx.pending().get(position) {
+            Some(
+                &(
+                    _,
+                    Goal::Holds {
+                        witness: earlier,
+                        ..
+                    },
+                ),
+            ) => self.cx.unify(earlier, witness),
+            _ => false,
+        }
+    }
+
+    /// Fits each stuck bound to the only impl that could meet it. Returns whether that set an unknown.
+    fn deduce_each(&mut self) -> bool
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut has_learned = self.deduce_woken();
+        let mut index = self.stuck_goals.len();
+        while let Some(&(_, goal)) = self.cx.pending().get(index) {
+            if self.deduce(goal) {
+                has_learned = true;
+            }
+            index += 1;
+        }
+        has_learned
+    }
+
+    fn deduce(&mut self, goal: Goal) -> bool
+        requires { HasGoal self.old.cx goal }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Goal::Holds { bound, .. } = goal else {
+            return false;
+        };
+        if self.has_given_up || self.tried.gives_nothing(&self.cx, goal) || self.has_to_wait(goal) {
+            return false;
+        }
+        if !self.may_mean_other_trait(bound) && self.cx.deduce(bound) {
+            return true;
+        }
+        self.tried.gave_nothing(&self.cx, goal);
+        false
+    }
+
+    /// The solver has just tried them, so they go back to sleep unless something is learned.
+    fn deduce_woken(&mut self) -> bool
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (mut start, mut has_learned) = (0, false);
+        while let Some(id) = self.stuck_goals.next_awake(&self.cx, start) {
+            has_learned = self.deduce_or_sleep(id, has_learned);
+            start = id.saturating_add(1);
+        }
+        has_learned
+    }
+
+    fn deduce_or_sleep(&mut self, id: usize, has_learned: bool) -> bool
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Some(&(_, goal)) = self.cx.pending().get(id) else {
+            return has_learned;
+        };
+        if self.deduce(goal) || has_learned {
+            return true;
+        }
+        self.let_sleep(id, goal);
+        false
+    }
+
+    #[inline]
+    fn let_goals_sleep(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if self.cx.pending().len() <= FEW_GOALS || self.is_finishing {
+            return;
+        }
+        while let Some(&(_, goal)) = self.cx.pending().get(self.stuck_goals.len()) {
+            let id = self.stuck_goals.add();
+            self.let_sleep(id, goal);
+        }
+    }
+
+    fn let_sleep(&mut self, id: usize, goal: Goal)
+        requires { HasGoal self.old.cx goal }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let unknowns = self.unknowns_of(goal);
+        self.stuck_goals.wait_for(&self.cx, id, unknowns.as_slice());
+    }
+
+    fn unknowns_of(&self, goal: Goal) -> SmallVec<(u32, Role)>
+        requires { HasGoal self.now.cx goal }
+    {
+        match goal {
+            Goal::Holds { bound, witness } => self.unknowns_in(bound, witness),
+            Goal::Part { witness, ty, .. } => {
+                let mut all = self.unknowns_in(witness, ty);
+                if let Head::Unknown(sought) = self.cx.head(ty) {
+                    all.push((sought, Role::Sought));
+                }
+                all
+            }
+        }
+    }
+
+    pub(crate) fn unknowns_in(&self, first: Ty, second: Ty) -> SmallVec<(u32, Role)>
+        requires { HasTy self.now.cx first × HasTy self.now.cx second }
+    {
+        let (mut parts, mut seen) = (Preorder::over(&[first, second]), Seen::new());
+        let mut found = SmallVec::new();
+        while let Some(part) = parts.next() {
+            if let Head::Unknown(unknown) = self.cx.head(part) {
+                found.push((unknown, Role::of(self.cx.unknown_kind(part))));
+            } else if seen.is_new(self.cx.resolve(part)) {
+                parts.enter(self.cx.children(part));
+            }
+        }
+        found
+    }
+
+    /// The pending goals that haven't slept yet.
+    pub(crate) fn recent_goals(&self) -> &[(Span, Goal)]
+        ensures { All (λ it. HasGoal self.now.cx it.1) result.now }
+    {
+        let all = self.cx.pending();
+        &all[self.stuck_goals.len().min(all.len())..]
+    }
+
+    /// Leaves no goal asleep, and none in the list that is done.
+    pub(crate) fn wake_goals(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        self.tried = Tried::new();
+        if self.stuck_goals.len() == 0 {
+            return;
+        }
+        let goals = self.cx.take_pending();
+        for id in 0..goals.len() {
+            let (span, goal) = goals[id];
+            if !self.stuck_goals.is_done(id) {
+                self.cx.add_goal(span, goal);
+            }
+        }
+        self.stuck_goals = Sleepers::new();
+    }
+
+    /// `value.view()` and `T::from` take their trait's arguments from the one bound in scope, though a
+    /// blanket impl may have others.
+    pub(crate) fn follow_bound(&mut self, trait_id: ItemId, arguments: &[Ty])
+        requires { HasTrait self.old.cx trait_id × HasTys self.old.cx arguments.now }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        // A trait's parameters are `Self`, its arguments and its witness.
+        let count = self.cx.item(trait_id).generics().parameters().len();
+        if count > 2
+            && let Some(given) = arguments.get(..count - 1)
+            && matches!(arguments.get(count - 1), Some(&witness) if self.cx.unknown_kind(witness).is_some())
+        {
+            let bound = self.cx.bound(trait_id, true, given);
+            if !self.may_mean_other_trait(bound) {
+                self.cx.follow_assumption(bound);
+            }
+        }
+    }
+
+    /// The same, unless another of the member's bounds could have a say.
+    pub(crate) fn follow_sole_bound(&mut self, member: &Item, arguments: &[Ty])
+        requires { HasItem self.old.cx member.now × HasTys self.old.cx arguments.now }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if arguments.len() > 2
+            && let Some(trait_id) = self.cx.sole_deciding_trait(member)
+        {
+            self.follow_bound(trait_id, arguments);
+        }
+    }
+
+    /// Returns whether any goal was settled.
+    fn solve_each(&mut self) -> bool
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut goals = self.cx.take_pending();
+        let has_settled = self.solve_woken(goals.as_slice());
+        let count = goals.len();
+        let mut kept = self.stuck_goals.len().min(count);
+        for index in kept..count {
+            let (span, goal) = goals[index];
+            if !self.settle_goal(span, goal) {
+                goals[kept] = (span, goal);
+                kept += 1;
+            }
+        }
+        goals.truncate(kept);
+        self.cx.restore_pending(goals);
+        has_settled || kept < count
+    }
+
+    #[inline]
+    fn solve_woken(&mut self, goals: &[(Span, Goal)]) -> bool
+        requires { All (λ it. HasGoal self.old.cx it.1) goals.now }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (mut start, mut has_settled) = (0, false);
+        while let Some(id) = self.stuck_goals.next_awake(&self.cx, start) {
+            if let Some(&(span, goal)) = goals.get(id)
+                && self.settle_goal(span, goal)
+            {
+                self.stuck_goals.finish(id);
+                has_settled = true;
+            }
+            start = id.saturating_add(1);
+        }
+        has_settled
+    }
+
+    /// Returns false if the goal has to wait.
+    fn settle_goal(&mut self, span: Span, goal: Goal) -> bool
+        requires { HasGoal self.old.cx goal }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.tried.is_stuck(&self.cx, goal) || self.has_to_wait(goal) {
+            return false;
+        }
+
+        let progress = self.cx.solve(goal);
+        match progress {
+            Progress::Stuck => self.watch(span, goal),
+            Progress::Solved => self.cx.defer(span),
+            Progress::Failed => self.fail(span, goal),
+            Progress::GaveUp => self.give_up(span, goal),
+        }
+        progress != Progress::Stuck
+    }
+
+    fn watch(&mut self, span: Span, goal: Goal)
+        requires { HasGoal self.old.cx goal }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let unknowns = self.unknowns_of(goal);
+        self.tried.add(&self.cx, goal, unknowns.as_slice());
+        if let Goal::Holds { bound, witness } = goal
+            && self.cx.invites_guess(bound)
+            && !self.is_watched(witness)
+        {
+            let preferred = self.cx.preferred_assumption(bound);
+            self.cx.keep_contested(span, witness, preferred);
+        }
+    }
+
+    fn is_watched(&self, witness: Ty) -> bool {
+        for &(_, other, _) in self.cx.contested() {
+            if other == witness {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A guess from an assumption would depend on the order of the goals. So where one is possible,
+    /// the body itself has to lead to an assumption, without any number's default.
+    pub(crate) fn check_contested(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if self.cx.settings().constants_as_methods {
+            return;
+        }
+        if !self.cx.has_reported()
+            && let Some(span) = self.first_contested().or(self.first_contested_operator())
+        {
+            self.report(span, Error::Unsupported(Feature::ContestedBound));
+        }
+    }
+
+    fn first_contested(&self) -> Option<Span> {
+        for &(span, witness, preferred) in self.cx.contested() {
+            let agrees = match preferred {
+                Some(assumed) => self.cx.resolve(witness) == assumed,
+                None => matches!(self.cx.head(witness), Head::Parameter(_) | Head::Part(_)),
+            };
+            if !agrees {
+                return Some(span);
+            }
+        }
+
+        for &(span, goal) in self.cx.pending() {
+            if let Goal::Holds { bound, .. } = goal
+                && let Head::Bound { trait_id, .. } = self.cx.head(bound)
+                && self.cx.leads_to_contest(trait_id, false)
+                && (self.has_open_type(bound) || self.cx.may_reach_assumption(bound))
+            {
+                return Some(span);
+            }
+        }
+
+        for &call in self.cx.contested_calls() {
+            if self.may_contradict_guess(call) {
+                return Some(self.cx.span(call));
+            }
+        }
+        if self.cx.assumes_around_number()
+            && let Some(span) = self.first_around_open_number()
+        {
+            return Some(span);
+        }
+        if self.cx.may_guess_number() {
+            self.first_open_number()
+        } else {
+            None
+        }
+    }
+
+    fn may_contradict_guess(&self, call: Expr) -> bool
+        requires { HasExpr self.now.cx call }
+    {
+        let ExprKind::Call(Callee::Item(_, types), _) = self.cx.kind(call) else {
+            return true;
+        };
+        for &argument in self.cx.types(types) {
+            if self.cx.may_contradict_guess(argument) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    fn give_up(&mut self, span: Span, goal: Goal)
+        requires { HasGoal self.old.cx goal }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        self.cx.drop_new_goals();
+        self.report(span, Error::Unsupported(Feature::ComplexBound));
+
+        let (Goal::Holds {
+            witness: unknown,
+            ..
+        }
+        | Goal::Part { ty: unknown, .. }) = goal;
+        let error = self.error_type();
+        self.cx.unify(unknown, error);
+    }
+
+    #[cold]
+    fn fail(&mut self, span: Span, goal: Goal)
+        requires { HasGoal self.old.cx goal }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        self.cx.drop_new_goals();
+
+        let (subject, unknown) = match goal {
+            Goal::Holds { bound, witness } => (bound, witness),
+            Goal::Part { witness, ty, .. } => (witness, ty),
+        };
+        if !self.cx.has_error(subject) {
+            let is_hidden = matches!(goal, Goal::Part { .. }) && self.cx.is_from_dyn(subject);
+            self.report(
+                span,
+                if is_hidden {
+                    Error::Unsupported(Feature::ProjectionThroughDyn)
+                } else if self.is_other_impl(goal) {
+                    Error::OtherImpl
+                } else {
+                    Error::UnsatisfiedBound(subject)
+                },
+            );
+        }
+        let error = self.error_type();
+        self.cx.unify(unknown, error);
+    }
+
+    /// Whether the goal is for a part that is a witness, and not an associated type.
+    fn is_other_impl(&self, goal: Goal) -> bool
+        requires { HasGoal self.now.cx goal }
+    {
+        let Goal::Part { ty, .. } = goal else {
+            return false;
+        };
+        matches!(self.cx.head(ty), Head::Impl(_)) || self.cx.is_assumed_witness(ty)
+    }
+}

@@ -1,0 +1,125 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A visit that keeps a list of the entries that it still has to visit.
+
+from Rattle.lower.specs.Internal.Erasures.Erasing use
+    Advances, BeginsPlan, HasEntry, IsVisited, Plan, Stops, TracksPlan, Waits, contents
+from Rattle.lower.specs.Known use Known
+from Rattle.lower.specs.Lemmas.Erasing.Compound use compound_reads
+from Rattle.lower.specs.Lemmas.Erasing.Order use visit_new, visit_seen, visits_extend, visits_see
+from Rattle.lower.specs.Lemmas.Erasing.Visiting use begins_sooner, explains_later
+from Rattle.lower.specs.Order use reads, visit
+from Rattle.lower.specs.Terms use Listing, children
+from Rattle.lower.types use context-Error as Error, erasure-Erasure as Erasure
+from Rattle.types.specs.Layout.Storage use Table, nodes
+from Rattle.types.specs.Table use ChildrenComeFirst
+from Rattle.types.types use item-Generics as Generics, table-Ty as Ty
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Quantifiers use All, Contains
+from std.List use IsPrefix, List, [], append_assoc, foldl, foldl-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (known : Known) (generics : Generics) (table : Table) where
+  visits_seen : (seen roots : List Ty)
+      → All (Contains seen) roots
+      → foldl (visit known generics table) seen roots ≡ seen
+  visits_seen _ [] _ = refl
+  visits_seen seen (root ∷ roots) each =
+      ap (λ it. foldl (visit known generics table) it roots)
+        (visit_seen known generics table seen root (All-head (Contains seen) root roots each))
+      ∙ visits_seen seen roots (All-tail (Contains seen) root roots each)
+
+  -- Visiting what a new entry reads first changes nothing.
+  reads_can_go_first :
+      ChildrenComeFirst (nodes table)
+      → (seen : List Ty) (ty : Ty) → (Contains seen ty → ⊥)
+      → visit known generics table
+          (foldl (visit known generics table) seen (reads known generics table ty))
+          ty
+        ≡ visit known generics table seen ty
+  reads_can_go_first ordered seen ty absent =
+      let read = reads known generics table ty in
+      let below = foldl (visit known generics table) seen read in
+      let (comes_last, still_absent) = visit_new known generics table ordered seen ty absent in
+      (visit_new known generics table ordered below ty still_absent).0
+      ∙ ap (λ it. it ++ [ ty ]) (visits_seen below read (visits_see known generics table read seen))
+      ∙ sym comes_last
+
+-- Visiting `left` from `now` ends where visiting `roots` from `old` does.
+pub record HasLeft (known : Known) (table : Table) (roots : List Ty) (old : Erasure)
+    (left : List Ty) (now : Erasure) : Type 0 where
+  pub at : (generics : Generics) (plan : Plan) (seen : List Ty)
+      → let then = foldl (visit known generics table) seen roots in
+        BeginsPlan known generics table plan then
+        → TracksPlan known generics table plan seen old
+        → (so_far : List Ty) × TracksPlan known generics table plan so_far now
+          × (foldl (visit known generics table) so_far left ≡ then)
+
+mod _ {known : Known} {table : Table} {roots : List Ty} {old : Erasure} where
+  pub none_left :
+      {now : Erasure} → HasLeft known table roots old [] now → Advances known table roots old now
+  none_left left = record {
+    at = λ generics plan seen begins tracks.
+        let (_, tracked, ends) = left.at generics plan seen begins tracks in rw (← ends) tracked;
+  }
+
+  mod _ {ty : Ty} {rest : List Ty} {now : Erasure}
+      (left : HasLeft known table roots old (ty ∷ rest) now) where
+    next_is_early : (generics : Generics) (so_far then : List Ty)
+        → foldl (visit known generics table) so_far (ty ∷ rest) ≡ then
+        → IsPrefix (visit known generics table so_far ty) then
+    next_is_early generics so_far _ ends =
+        let next = visit known generics table so_far ty in
+        subst (IsPrefix next) ends (visits_extend known generics table rest next)
+
+    pub one_less_left : {new : Erasure}
+        → Advances known table [ ty ] now new
+        → HasLeft known table roots old rest new
+    one_less_left added = record {
+      at = λ generics plan seen begins tracks.
+          let (so_far, tracked, ends) = left.at generics plan seen begins tracks in
+          let early = next_is_early generics so_far _ ends in
+          (visit known generics table so_far ty,
+            added.at generics plan so_far (begins_sooner known generics table plan _ _ early begins)
+              tracked,
+            ends);
+    }
+
+    pub stops_with_some_left : {error : Error}
+        → Stops known table [ ty ] now (λ _. ⊥) error
+        → Stops known table roots old (λ _. ⊥) error
+    stops_with_some_left {error} stops = record {
+      at = λ generics plan seen begins tracks.
+          let (so_far, tracked, ends) = left.at generics plan seen begins tracks in
+          let early = next_is_early generics so_far _ ends in
+          let begins_there = begins_sooner known generics table plan _ _ early begins in
+          elim (stops.at generics plan so_far begins_there tracked) [
+            | inl explained ↦ inl (explains_later known generics table _ _ error early explained)
+            | inr other ↦ inr other
+          ];
+    }
+
+    pub reads_are_left : {new : Erasure}
+        → HasEntry now ty (λ it. IsVisited it → ⊥)
+        → Waits known table ty now new
+        → HasLeft known table roots old (children table ty ++ (contents table ty ++ ty ∷ rest)) new
+    reads_are_left (erased, found, unvisited) waits = record {
+      at = λ generics plan seen begins tracks.
+          let step = visit known generics table in
+          let (so_far, tracked, ends) = left.at generics plan seen begins tracks in
+          let read =
+            compound_reads known generics table ty
+              (waits.is_compound generics plan so_far tracked) in
+          let absent : Contains so_far ty → ⊥ =
+            λ there. unvisited ((tracked.each_entry ty erased found).is_seen.1 there) in
+          (so_far, subst (TracksPlan known generics table plan so_far) (sym waits.stays) tracked,
+            ap (foldl step so_far) (
+                sym (append_assoc (children table ty) (contents table ty) (ty ∷ rest))
+                ∙ ap (λ it. it ++ ty ∷ rest) (sym read))
+              ∙ foldl-append step so_far (reads known generics table ty) (ty ∷ rest)
+              ∙ ap (λ it. foldl step it rest)
+                  (reads_can_go_first known generics table tracked.is_ordered so_far ty absent)
+              ∙ ends);
+    }

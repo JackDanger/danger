@@ -1,0 +1,636 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lines for each operation on vectors do.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Accessing use Addresses
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanReadWhole, Computes, Has, IsGiven, IsMoved, Runs, Spares, Suits, scratch, whole_at, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsMemory, IsWidth, IsXmm, instruction, mem_of, xmm
+from Rattle.flat.specs.Internal.Writing.Moving use Holds, holder, spent
+from Rattle.flat.specs.Internal.Writing.Vectors use
+    ComputesWhole, FetchesWhole, HoldsWhole, IsFloatPlace, LoadsWhole, StoresWhole, YieldsWhole
+from Rattle.flat.specs.Lemmas.Writing.Effects.VectorValues use
+    SpellsWhole, cancels, sets_high_half, sets_low_half, spelled_vector, spells_high_half,
+    spells_vector, spreads_low, spreads_zero
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Forms.Vectors use is_listed
+from Rattle.flat.specs.Lemmas.Writing.Lines.Floating use
+    loads_vector, spreads_constant, stores_vector
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    AreAmong, address_kept, float_register, keeps_then, reaches_less, reaches_then, register_fits,
+    spares_less, spares_then, spent_is_scratch, word_register
+from Rattle.flat.specs.Lemmas.Writing.Lines.Sides use
+    is_float_place, is_on, is_word_place, loads_fewer, word_holder, word_is_moved
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use
+    after, fits_class, has_number, has_word, spells_parts, spells_plain, spells_unknown,
+    spells_unless_blank
+from Rattle.flat.specs.Lemmas.Writing.Lines.Wholes use
+    Makes, holder_is_float, moved_alike, still_readable_whole, whole, whole_kept
+from Rattle.flat.types use emit-Place as Place, encode-Rm as Rm
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    broadcast_result, get_lane_result, lanes_by_result, lanes_result, set_lane_result, signs_result
+from Rattle.flat_ir.specs.Meaning use State, is_as, number, value, vector, word
+from Rattle.flat_ir.specs.Operators use
+    by_constant, is_width, lane_of, tops, whole_of, wholes, width_of
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, has_lanes, is_lane, nothing, op_at, takes_constant
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Shows use Spells, register_word
+from Rattle.flat_machine.specs.Lines use Line, spreads
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64.specs.Shuffles use broadcast_val
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Op-Type as Machine-Op, vector-PackedOp as PackedOp, vector-Whole as Whole
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleTables.Table use IsIn
+from X86.Syntax.Operand use Length
+from native.Bool use eqb, leb
+from native.List use get_elem?-eq-get_or, get_or, length
+from native.Nat use div-one, mod-eq_of_lt, mod-mod, zero-add
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub lanes_exist :
+    (code width : ℕ) → has_lanes code width ≡ true → (by : Whole) × (whole_of code width ≡ some by)
+lanes_exist code width has =
+    by_test (leb 64 code) (λ aligns. (Whole.Align (code - 64), rw aligns refl))
+      λ listed.
+        let inside : code < length (wholes width) =
+          grind_qf only (is_listed code width has listed) in
+        (get_or (wholes width) code (Whole.Align 0),
+          rw listed (get_elem?-eq-get_or (wholes width) (Whole.Align 0) inside))
+
+-- ## Operands
+
+mod _ (program : Program)
+    (any_is_zero : op_at program 0 ≡ record nothing { kind = Kind.Constant; class = 0 }) (index : ℕ)
+    (place : Place) (suits : Suits program index place)
+    (side : is_on program any_is_zero index true ≡ true) where
+  pub is_apart : (own : ℕ) → place ≡ Place.Register own → IsXmm own × ¬ IsIn own scratch
+  is_apart own same =
+      let holds = rw same at (is_float_place program any_is_zero index place suits side) in
+      grind_qf only holds
+
+  pub is_whole_place : IsFloatPlace place
+  is_whole_place = by_place place refl
+    where
+      by_place : (it : Place) → place ≡ it → IsFloatPlace it
+      by_place (Place.Register own) same = (is_apart own same).0
+      by_place _ _ = tt
+
+  pub holder_is_apart : ¬ (holder place 31 ≡ 30)
+  holder_is_apart = by_place place refl
+    where
+      by_place : (it : Place) → place ≡ it → ¬ (holder it 31 ≡ 30)
+      by_place (Place.Register own) same = let apart = is_apart own same in grind_qf only apart
+      by_place _ _ = omega only
+
+  pub any_stays : index ≡ 0 → ¬ IsMoved 31 place
+  any_stays is_any = by_place place refl
+    where
+      by_place : (it : Place) → place ≡ it → ¬ IsMoved 31 it
+      by_place (Place.Register _) same _ =
+          cc only (rw (is_any, any_is_zero) at (rw same at suits).0)
+      by_place (Place.Slot _) same _ = cc only (rw (is_any, any_is_zero) at (rw same at suits))
+      by_place _ _ never = omega only never
+
+  is_classed : (it : Place) → place ≡ it → IsMoved 31 it → (op_at program index).class ≡ 16
+  is_classed (Place.Register _) same _ =
+      let gives = (rw same at suits).0 in
+      let later : ¬ (index ≡ 0) = λ first. cc only (rw (first, any_is_zero) at gives) in
+      grind_qf only (later, side)
+  is_classed (Place.Slot _) same _ =
+      let gives = rw same at suits in
+      let later : ¬ (index ≡ 0) = λ first. cc only (rw (first, any_is_zero) at gives) in
+      grind_qf only (later, side)
+  is_classed _ _ never = absurd (omega only never)
+
+  mod _ {placement : Placement} {now : State} {core : Core}
+      (has : Has program placement now core index place) where
+    pub is_readable : CanReadWhole core place
+    is_readable = by_place place refl
+      where
+        by_place : (it : Place) → place ≡ it → CanReadWhole core it
+        by_place (Place.Slot offset) same =
+            rw same at (has.above (is_classed (Place.Slot offset) same tt)).0
+        by_place _ _ = tt
+
+    -- `ANY` isn't moved, and any number spells it.
+    pub is_brought : (it : Word) (actual : ℕ)
+        → IsWellFormed core
+        → value program placement now index ≡ some it
+        → (IsMoved 31 place → actual ≡ whole_at core place)
+        → SpellsWhole actual it
+    is_brought it actual fits found brought = by_place place refl
+      where
+        as_moved :
+            IsMoved 31 place
+            → whole_at core place % 2 ^ 64 ≡ word_at core place
+            → SpellsWhole actual it
+        as_moved moved low =
+            rw (brought moved)
+              (rw low (has.spells it found).0, (has.above (is_classed place refl moved)).1 it found)
+
+        as_any : index ≡ 0 → SpellsWhole actual it
+        as_any is_any =
+            rw (← some-injective unknown it (rw is_any at found))
+              (spells_unknown _, λ _ _. (refl, λ _ never. cc))
+
+        by_place : (own : Place) → place ≡ own → SpellsWhole actual it
+        by_place (Place.Register own) same =
+            let is_float = (is_apart own same).0 in
+            let number : own % 16 ≡ own - 16 = omega only is_float in
+            as_moved (rw same tt) (rw same (sym (rw number at (float_register core own is_float))))
+        by_place (Place.Slot _) same = as_moved (rw same tt) (
+            rw same (
+              sym (loads_fewer core.mem fits.2 16 8 _ omega)
+              ∙ mod-eq_of_lt (load_bytes-lt core.mem fits.2 8 _)))
+        by_place (Place.Constant _) same =
+            as_any (rw same at (is_float_place program any_is_zero index place suits side))
+        by_place (Place.Frame _) same =
+            as_any (rw same at (is_float_place program any_is_zero index place suits side))
+
+    pub is_vector : (actual n : ℕ)
+        → IsWellFormed core × (actual < 2 ^ 128)
+        → vector program placement now index ≡ some n
+        → (IsMoved 31 place → actual ≡ whole_at core place)
+        → n ≡ actual
+    is_vector actual n (fits, small) found brought =
+        after (only_if (is_as program placement true index) tt) _ found λ _ _ found.
+          after (value program placement now index) _ found λ it is_value found.
+            spelled_vector actual it n small (is_brought it actual fits is_value brought) found
+
+-- ## Operations
+
+mod _ (program : Program) (op : Op) (first second : Place) (given : IsGiven program op first second)
+    (to : ℕ) where
+  abbrev is_float : (index : ℕ) → Type 0
+  is_float index = is_on program given.any_is_zero index true ≡ true
+
+  may_change : (register : ℕ)
+      → (register ≡ to) ⊎ IsIn register scratch
+      → AreAmong [ register ] (to ∷ scratch)
+  may_change _ either _ is = grind_qf only (either, is)
+
+  held_spares : {old new : Core} (from : Place) (spare : ℕ)
+      → IsIn spare scratch
+      → Spares (spent from spare) old new
+      → Spares (to ∷ scratch) old new
+  held_spares from spare is spares =
+      spares_less _ (spares_less [ spare ] spares (spent_is_scratch from spare))
+        (may_change spare (inr is))
+
+  pub yields : {old new : Core} {result : ℕ} {it : Word}
+      → Spares (to ∷ scratch) old new
+      → SpellsWhole (whole new result) it
+      → YieldsWhole program op first second to result it old new
+  yields spares spells = record { spares = spares; spells = spells.0; above = spells.1 }
+
+  mod _ (kind : op.kind ≡ Kind.Lanes) where
+    pub lanes_sides : is_float op.a × is_float op.b × (op.class ≡ 16)
+    lanes_sides = grind_qf only (rw kind at given.has_right_sides)
+
+    second_survives : (result : ℕ) (old new : Core)
+        → IsXmm result
+        → (second ≡ Place.Register result → first ≡ Place.Register result)
+        → Spares [ result ] old new
+        → (IsMoved result first → whole new result ≡ whole_at old first)
+        → whole_at new second ≡ whole_at old second
+    second_survives result old new is_xmm shares spares fetched = by_place second refl
+      where
+        by_place : (place : Place) → second ≡ place → whole_at new place ≡ whole_at old place
+        by_place (Place.Register own) is_it =
+            by_test (eqb own result)
+              (λ same.
+                let is_result : own ≡ result = grind_qf only same in
+                let both = shares (rw is_result at is_it) in
+                rw is_result (fetched (rw both tt) ∙ ap (whole_at old) both))
+              λ other.
+                let apart =
+                  is_apart program given.any_is_zero op.b second given.has_second lanes_sides.1 own
+                    is_it in
+                spares.0.vectors own apart.0 (grind_qf only other)
+        by_place place _ =
+            whole_kept (grind_qf only is_xmm) spares place λ _ never. absurd (cc only never)
+
+    pub computes_lanes : (result : ℕ) (by : Whole) (fetching holding last : List Line)
+        → whole_of op.x op.width ≡ some by
+        → IsXmm result × ((result ≡ to) × ¬ (result ≡ 30) ⊎ (result ≡ 31))
+        → (second ≡ Place.Register result → first ≡ Place.Register result)
+        → FetchesWhole result first fetching
+        → HoldsWhole second 30 holding
+        → Makes result
+            (λ core. whole_val by (whole core result) (whole core (holder second 30)))
+            last
+        → ComputesWhole program op first second to result (fetching ++ holding ++ last)
+    computes_lanes result by fetching holding _ is_by (is_xmm, which) shares fetches holds makes =
+        let own = may_change result (grind_qf only which) in
+        (is_xmm,
+          λ symbol it placement now place core are_low fits (has_a, has_b, found).
+            after (vector program placement now op.a) _
+              (rw is_by at (sym (lanes_result program placement now symbol op kind) ∙ found))
+              λ left is_left found.
+                after (vector program placement now op.b) _ found λ right is_right found.
+                  rw (append_assoc fetching holding, ← some-injective _ it found)
+                    (reaches_then
+                      (fetches place core are_low fits (
+                        is_readable program given.any_is_zero op.a first given.has_first
+                          lanes_sides.0 has_a))
+                      λ one (spares, fetched).
+                        reaches_then
+                          (holds place one are_low spares.0.fits (
+                            still_readable_whole (grind_qf only is_xmm) spares.0 second (
+                              is_readable program given.any_is_zero op.b second given.has_second
+                                lanes_sides.1 has_b)))
+                          λ two (spared, held).
+                            reaches_less (makes place two are_low spared.0.fits tt)
+                              λ new (last, made).
+                                let kept : whole two result ≡ whole one result =
+                                  spared.0.vectors result is_xmm λ is.
+                                    let it = spent_is_scratch second 30 result is in
+                                    grind_qf only (it, which) in
+                                let has_left =
+                                  is_vector program given.any_is_zero op.a first given.has_first
+                                    lanes_sides.0 has_a (whole two result) left
+                                    (fits, spared.0.fits.1 _) is_left
+                                    λ moved.
+                                      kept
+                                      ∙ fetched
+                                          (moved_alike 31 result first (omega, omega) moved) in
+                                let has_right =
+                                  is_vector program given.any_is_zero op.b second given.has_second
+                                    lanes_sides.1 has_b (whole two (holder second 30)) right
+                                    (fits, spared.0.fits.1 _) is_right
+                                    λ moved.
+                                      held (moved_alike 31 30 second (omega, omega) moved)
+                                      ∙ second_survives result core one is_xmm shares spares
+                                          fetched in
+                                yields
+                                  (spares_then
+                                    (spares_then (spares_less _ spares own)
+                                      (held_spares second 30 grind_qf spared) λ _ is. is)
+                                    last own)
+                                  (rw (made, has_left, has_right) (spells_vector _))))
+
+  mod _ (kind : op.kind ≡ Kind.LanesBy) where
+    pub constant_sides : is_float op.a × (op.class ≡ 16) × (takes_constant op ≡ true)
+    constant_sides = grind_qf only (rw kind at given.has_right_sides, rw kind at given.is_valid)
+
+    pub computes_by_constant : (holding last : List Line)
+        → IsXmm to
+        → HoldsWhole first 31 holding
+        → Makes to (λ core. by_constant op.x op.width op.d (whole core (holder first 31))) last
+        → ComputesWhole program op first second to to (holding ++ last)
+    computes_by_constant _ _ is_xmm holds makes = (is_xmm,
+        λ symbol it placement now place core are_low fits (has_a, _, found).
+          after (vector program placement now op.a) _
+            (sym (lanes_by_result program placement now symbol op kind) ∙ found)
+            λ bits is_bits found. rw (← some-injective _ it found) (
+              reaches_then
+                (holds place core are_low fits (
+                  is_readable program given.any_is_zero op.a first given.has_first constant_sides.0
+                    has_a))
+                λ one (spares, held).
+                  reaches_less (makes place one are_low spares.0.fits tt) λ new (last, made).
+                    let same =
+                      is_vector program given.any_is_zero op.a first given.has_first
+                        constant_sides.0 has_a _ bits (fits, spares.0.fits.1 _) is_bits held in
+                    yields
+                      (spares_then (held_spares first 31 grind_qf spares) last
+                        (may_change to (inl refl)))
+                      (rw (made, same) (spells_vector _))))
+
+  mod _ (kind : op.kind ≡ Kind.Broadcast) where
+    pub broadcast_sides :
+        (is_on program given.any_is_zero op.a false ≡ true) × (op.class ≡ 16) × IsWidth op.width
+    broadcast_sides = grind_qf only (rw kind at given.has_right_sides, rw kind at given.is_valid)
+
+    -- The lines after the word is held spread what they take of it.
+    abbrev pub Spreads : List Line → Type 0
+    Spreads =
+        Runs (λ _ _. Unit)
+          λ _ old new.
+            Spares [ to, 30 ] old new
+            × ((it : ℕ)
+                → it ≡ old.gpr (holder first 0) % 256 ^ op.width
+                → whole new to ≡ broadcast_val Length.v128 (width_of op.width) it)
+
+    pub computes_broadcast : (holding rest : List Line)
+        → IsXmm to
+        → Holds first 0 holding
+        → Spreads rest
+        → ComputesWhole program op first second to to (holding ++ rest)
+    computes_broadcast _ _ is_xmm holds fills =
+        let is_word =
+          word_holder 0 omega first (
+            is_word_place program given.any_is_zero op.a first given.has_first broadcast_sides.0) in
+        (is_xmm,
+          λ symbol it placement now place core are_low fits (has_a, _, found).
+            after (only_if (is_width op.width) tt) _
+              (sym (broadcast_result program placement now symbol op kind) ∙ found)
+              λ _ _ found.
+                after (number program placement now op.width op.a) _ found λ lane is_lane found.
+                  rw (← some-injective _ it found) (
+                    reaches_then (holds place core are_low fits has_a.can_read)
+                      λ one (spares, held).
+                        reaches_less (fills place one are_low spares.0.fits tt)
+                          λ new (last, made).
+                            let has : one.gpr (holder first 0) ≡ word_at core first =
+                              sym (word_register one _ is_word)
+                              ∙ held (word_is_moved 0 omega first) in
+                            let same =
+                              has_number has_a op.width lane (omega only broadcast_sides.2)
+                                is_lane in
+                            yields
+                              (spares_then (held_spares first 0 grind_qf spares) last
+                                λ _ is. grind_qf only is)
+                              (rw (made lane (rw has same)) (spells_vector _))))
+
+    pub computes_spread : (bits : ℕ)
+        → IsXmm to
+        → first ≡ Place.Constant bits
+        → ComputesWhole program op first second to to [ spreads (lane_of op.width) (to - 16) bits ]
+    computes_spread bits is_xmm constant = (is_xmm,
+        λ symbol it placement now place core _ fits (has_a, _, found).
+          after (only_if (is_width op.width) tt) _
+            (sym (broadcast_result program placement now symbol op kind) ∙ found)
+            λ _ _ found.
+              after (number program placement now op.width op.a) _ found λ lane is_lane found.
+                rw (← some-injective _ it found) (
+                  reaches_less (spreads_constant place core fits to is_xmm (lane_of op.width) bits)
+                    λ new (spares, made).
+                      let same =
+                        has_number has_a op.width lane (omega only broadcast_sides.2) is_lane in
+                      let alike =
+                        spreads_low op.width bits lane broadcast_sides.2 (rw constant at same) in
+                      yields (spares_less _ spares λ _ is. grind_qf only is)
+                        (rw (made, alike) (spells_vector _))))
+
+    pub computes_zero : (lines : List Line)
+        → IsXmm to
+        → first ≡ Place.Constant 0
+        → Makes to (λ core. whole_val (Whole.Packed PackedOp.Xorps) (whole core to) (whole core to))
+            lines
+        → ComputesWhole program op first second to to lines
+    computes_zero _ is_xmm constant makes = (is_xmm,
+        λ symbol it placement now place core are_low fits (has_a, _, found).
+          after (only_if (is_width op.width) tt) _
+            (sym (broadcast_result program placement now symbol op kind) ∙ found)
+            λ _ _ found.
+              after (number program placement now op.width op.a) _ found λ lane is_lane found.
+                rw (← some-injective _ it found) (
+                  reaches_less (makes place core are_low fits tt) λ new (spares, made).
+                    let same =
+                      has_number has_a op.width lane (omega only broadcast_sides.2) is_lane in
+                    let alike =
+                      spreads_low op.width 0 lane broadcast_sides.2 (rw constant at same) in
+                    let none = sym (spreads_zero op.width broadcast_sides.2) ∙ alike in
+                    yields (spares_less _ spares λ _ is. grind_qf only is)
+                      (rw (made ∙ cancels _ ∙ none) (spells_vector _))))
+
+  mod _ (kind : op.kind ≡ Kind.Signs) where
+    pub signs_sides : is_float op.a × (op.class ≤ 8) × IsIn op.width [ 1, 4, 8 ]
+    signs_sides = grind_qf only (rw kind at given.has_right_sides, rw kind at given.is_valid)
+
+    abbrev pub Tops : List Line → Type 0
+    Tops =
+        Runs (λ _ _. Unit)
+          λ _ old new.
+            Spares [ to, 11 ] old new
+            × (register_word new to ≡ tops op.x op.width (whole old (holder first 31)))
+
+    pub computes_signs : (holding last : List Line)
+        → to < 16
+        → HoldsWhole first 31 holding
+        → Tops last
+        → Computes program op first second to to (holding ++ last)
+    computes_signs _ _ is_word holds gives = (omega only is_word, refl,
+        λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, classed)).
+          after (only_if (is_width op.width) tt) _
+            (sym (signs_result program placement now symbol op kind) ∙ found)
+            λ _ _ found. after (vector program placement now op.a) _ found λ bits is_bits found.
+              let is_it = some-injective _ it found in
+              reaches_then
+                (holds place core are_low fits (
+                  is_readable program given.any_is_zero op.a first given.has_first signs_sides.0
+                    has_a))
+                λ one (spares, held).
+                  reaches_less (gives place one are_low spares.0.fits tt) λ new (last, gave).
+                    let same =
+                      is_vector program given.any_is_zero op.a first given.has_first signs_sides.0
+                        has_a _ bits (fits, spares.0.fits.1 _) is_bits held in
+                    let spells : Spells (register_word new to) it =
+                      rw (← is_it, gave, same) (spells_plain _ _ refl) in
+                    record {
+                      spares = rw kind (
+                          spares_then (held_spares first 31 grind_qf spares) last
+                            λ _ is. grind_qf only is);
+                      spells = spells;
+                      fits =
+                          fits_class program placement now op _ _ it (rw kind refl) classed
+                            (ap (λ (own : Word). (own 0).bits) (sym is_it))
+                            (register_fits new to last.0.fits, spells);
+                    })
+
+  mod _ (kind : op.kind ≡ Kind.GetLane) where
+    pub get_sides : is_float op.a × (op.class ≡ 8) × (op.width ≡ 8) × (op.x ≤ 1)
+    get_sides = grind_qf only (rw kind at given.has_right_sides, rw kind at given.is_valid,
+        rw kind at given.has_true_class)
+
+    -- The lines after the vector is held take its half.
+    abbrev pub Halves : List Line → Type 0
+    Halves =
+        Runs (λ _ _. Unit)
+          λ _ old new.
+            Spares [ to, 31 ] old new
+            × (register_word new to ≡ whole old (holder first 31) / 2 ^ (64 * op.x) % 2 ^ 64)
+
+    pub computes_half : (holding rest : List Line)
+        → to < 16
+        → HoldsWhole first 31 holding
+        → Halves rest
+        → Computes program op first second to to (holding ++ rest)
+    computes_half _ _ is_word holds halves =
+        let (side, class, width, small) = get_sides in
+        (omega only is_word, refl,
+          λ symbol it placement now place core are_low fits (has_a, _, (_, _, found, _)).
+            after (only_if (is_lane op && is_as program placement true op.a) tt) _
+              (sym (get_lane_result program placement now symbol op kind) ∙ found)
+              λ _ _ found. after (value program placement now op.a) _ found λ own is_value found.
+                rw (← some-injective _ it found) (
+                  reaches_then
+                    (holds place core are_low fits
+                      (is_readable program given.any_is_zero op.a first given.has_first side has_a))
+                    λ one (spares, held).
+                      reaches_less (halves place one are_low spares.0.fits tt) λ new (last, has).
+                        let actual = whole one (holder first 31) in
+                        let (low, above) =
+                          is_brought program given.any_is_zero op.a first given.has_first side has_a
+                            own actual fits is_value held in
+                        let half : Word = λ index. own (op.x * 8 + index) in
+                        let part : Spells (register_word new to) half =
+                          by_test (eqb op.x 0)
+                            (λ is.
+                              let zero : op.x ≡ 0 = grind_qf only is in
+                              let same : own ≡ λ index. own (0 * 8 + index) =
+                                fun_ext λ index. ap own (sym (zero-add index)) in
+                              rw (has, zero, div-one actual)
+                                (subst (Spells (actual % 2 ^ 64)) same low))
+                            λ other.
+                              let one : op.x ≡ 1 = grind_qf only (other, small) in
+                              rw (has, one) (spells_high_half actual own above) in
+                        record {
+                          spares = rw kind (
+                              spares_then (held_spares first 31 grind_qf spares) last
+                                λ _ is. grind_qf only is);
+                          spells = rw width (
+                              spells_unless_blank 8 _ half (low_part 8 half (plain 0)) (
+                                spells_parts 8 _ _ 0 half (plain 0) (part, refl)
+                                  (spells_plain 0 0 refl,
+                                    λ _ late early. absurd (omega only (late, early)))));
+                          fits = rw class (register_fits new to last.0.fits);
+                        }))
+
+  mod _ (kind : op.kind ≡ Kind.SetLane) where
+    pub set_sides :
+        ¬ (op.width ≡ 16)
+        → is_float op.a
+          × (is_on program given.any_is_zero op.b false ≡ true)
+          × (op.class ≡ 16)
+          × (op.width ≡ 8)
+          × (op.x ≤ 1)
+    set_sides narrow =
+        grind_qf only (narrow, rw kind at given.has_right_sides, rw kind at given.is_valid)
+
+    -- The lines after the word is held join it to the other half, which may be `ANY`'s.
+    abbrev pub Joins : (result : ℕ) → List Line → Type 0
+    Joins result =
+        Runs (λ _ core. CanReadWhole core first)
+          λ _ old new.
+            Spares [ to, 30, 31 ] old new
+            × (rest : ℕ) × (IsMoved 31 first → rest ≡ whole_at old first)
+            × let half = old.gpr (holder second 0) % 2 ^ 64 in
+              whole new result
+              ≡ cond (eqb op.x 0) (half + 2 ^ 64 * (rest / 2 ^ 64 % 2 ^ 64))
+                  (rest % 2 ^ 64 + 2 ^ 64 * half)
+
+    pub computes_join : (result : ℕ) (holding rest : List Line)
+        → IsXmm result × ¬ (op.width ≡ 16)
+        → Holds second 0 holding
+        → Joins result rest
+        → ComputesWhole program op first second to result (holding ++ rest)
+    computes_join result _ _ (is_xmm, narrow) holds joins =
+        let (side, other_side, _, width, small) = set_sides narrow in
+        let is_word =
+          word_holder 0 omega second
+            (is_word_place program given.any_is_zero op.b second given.has_second other_side) in
+        (is_xmm,
+          λ symbol it placement now place core are_low fits (has_a, has_b, found).
+            after (only_if (is_lane op && is_as program placement true op.a) tt) _
+              (sym (set_lane_result program placement now symbol op kind (rw width refl)) ∙ found)
+              λ _ _ found. after (value program placement now op.a) _ found λ own is_value found.
+                after (word program placement now op.b) _ found λ half is_half found.
+                  rw (← some-injective _ it (rw width at found)) (
+                    reaches_then (holds place core are_low fits has_b.can_read)
+                      λ one (spares, held).
+                        let spared = spares_less [ 0 ] spares (spent_is_scratch second 0) in
+                        reaches_less
+                          (joins place one are_low spares.0.fits (
+                            still_readable_whole grind_qf spared.0 first (
+                              is_readable program given.any_is_zero op.a first given.has_first side
+                                has_a)))
+                          λ new (last, other, is_other, made).
+                            let kept = whole_kept grind_qf spared first λ register is.
+                              let apart =
+                                is_apart program given.any_is_zero op.a first given.has_first side
+                                  register is in
+                              (apart.0, grind_qf only apart) in
+                            let (low, above) =
+                              is_brought program given.any_is_zero op.a first given.has_first side
+                                has_a own other fits is_value λ moved. is_other moved ∙ kept in
+                            let has : one.gpr (holder second 0) ≡ word_at core second =
+                              sym (word_register one _ is_word)
+                              ∙ held (word_is_moved 0 omega second) in
+                            let spells : Spells (one.gpr (holder second 0)) half =
+                              rw has (has_word has_b half is_half).0 in
+                            yields
+                              (spares_then (held_spares second 0 grind_qf spares) last
+                                λ _ is. grind_qf only is)
+                              (by_test (eqb op.x 0)
+                                (λ is.
+                                  let zero : op.x ≡ 0 = grind_qf only is in
+                                  rw (rw is at made, zero, ← mod-mod (other / 2 ^ 64) (2 ^ 64))
+                                    (sets_low_half _ _ own half spells
+                                      (spells_high_half other own above)))
+                                λ not.
+                                  let one : op.x ≡ 1 = grind_qf only (not, small) in
+                                  rw (rw not at made, one, ← mod-mod other (2 ^ 64))
+                                    (sets_high_half _ _ own half low spells))))
+
+  -- ## Memory
+
+  pub loads_whole : (it : Rm) (before : List Line)
+      → IsXmm to
+      → Addresses program op first second it before
+      → LoadsWhole program op first second to
+          (before ++ [ instruction (Machine-Op.VecLoad (xmm to) (mem_of it)) ])
+  loads_whole it _ is_xmm addresses at placement now place core are_low fits
+        (has_a, has_b, (is_at, may)) =
+      let number : to % 16 ≡ to - 16 = omega only is_xmm in
+      reaches_then (addresses at placement now place core are_low fits (has_a, has_b, is_at))
+        λ one (spares, names).
+          reaches_less
+            (loads_vector place one spares.0.fits to is_xmm (mem_of it)
+              (rw names (omega only may.0)) (rw (names, spares.0.rights) may.1))
+            λ new sets.
+              yields
+                (spares_then (spares_less _ spares λ _ is. inr is) sets.spares
+                  (may_change to (inl refl)))
+                (rw (← number, sets.has, names, spares.1) (spells_vector _))
+
+  pub stores_whole : (it : Rm) (stored : Place) (before holding : List Line)
+      → IsMemory it
+      → Suits program op.c stored × is_float op.c
+      → Addresses program op first second it before
+      → HoldsWhole stored 31 holding
+      → StoresWhole program op first second stored (
+          before
+          ++ holding
+          ++ [ instruction (Machine-Op.VecStore (mem_of it) (xmm (holder stored 31))) ])
+  stores_whole it stored before holding is_memory (suits, side) addresses holds at placement now
+        place core are_low fits (has_a, has_b, (is_at, may, reads)) =
+      let is_xmm =
+        holder_is_float stored 31 (is_whole_place program given.any_is_zero op.c stored suits side)
+          (omega, omega) in
+      let number : holder stored 31 % 16 ≡ holder stored 31 - 16 = omega only is_xmm in
+      rw (append_assoc before holding) (
+        reaches_then (addresses at placement now place core are_low fits (has_a, has_b, is_at))
+          λ one (spares, names).
+            reaches_then
+              (holds place one are_low spares.0.fits
+                (still_readable_whole grind_qf spares.0 stored reads))
+              λ two (spared, held).
+                let only = spares_less [ 31 ] spared (spent_is_scratch stored 31) in
+                let still =
+                  address_kept only.0 it is_memory (grind_qf only is_memory)
+                    (inr (grind_qf only is_memory))
+                  ∙ names in
+                reaches_less
+                  (stores_vector place two spared.0.fits (holder stored 31) (mem_of it)
+                    (rw still (omega only may.0))
+                    (rw (still, spared.0.rights, spares.0.rights) may.1))
+                  λ new (keeps, written).
+                    (keeps_then (keeps_then spares.0 only.0 λ _ is. grind_qf only is) keeps
+                        λ _ never. absurd never,
+                      λ moved byte. rw (written, still, number, held moved,
+                        whole_kept grind_qf spares stored
+                          (is_apart program given.any_is_zero op.c stored suits side),
+                        spared.1, spares.1)))

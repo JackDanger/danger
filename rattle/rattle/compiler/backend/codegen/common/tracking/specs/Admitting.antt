@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What code that knows only the compiler's layouts needs of a statement.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.o3_tracking.specs.Homes use address_of, is_seen, seen_at
+from Rattle.o3_tracking.specs.Known use IsClear, Run, base, is_home_of, is_read_at, types
+from Rattle.o3_tracking.specs.Operands use operand_type
+from Rattle.o3_tracking.specs.Reading.Vectors use inputs_of
+from Rattle.o3_tracking.specs.Within use AreUsed
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at
+from Rattle.x64_refinement.specs.Internal.Uses use statement_uses
+from RattleDenotation.Context use concrete
+from RattleLanguage.Options use all, bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+mod _ (is_open : Local → Bool) where
+  abbrev pub is_closed : Operand → Bool
+  is_closed (Mir.copy local) = not (is_open local)
+  is_closed (Mir.constant _ _) = true
+
+  abbrev pub place_is_closed : Place → Bool
+  place_is_closed (Mir.deref pointer _) = is_closed pointer
+  place_is_closed (Mir.field_of place _ _) = place_is_closed place
+  place_is_closed (Mir.element_of place index) = place_is_closed place && is_closed index
+  place_is_closed (Mir.further place count) = place_is_closed place && is_closed count
+  place_is_closed (Mir.unaligned place) = place_is_closed place
+
+  abbrev pub argument_is_closed : GenericArg → Bool
+  argument_is_closed (Mir.known _) = true
+  argument_is_closed (Mir.from_table pointer) = is_closed pointer
+  argument_is_closed (Mir.table_part pointer _) = is_closed pointer
+
+  abbrev pub name_is_closed : FunctionRef → Bool
+  name_is_closed (Mir.function _ arguments) = all argument_is_closed arguments
+  name_is_closed (Mir.method witness _ _ arguments) =
+      argument_is_closed witness && all argument_is_closed arguments
+  name_is_closed (Mir.indirect pointer) = is_closed pointer
+  name_is_closed (Mir.indirect_c pointer) = is_closed pointer
+
+  abbrev pub rvalue_is_closed : Rvalue → Bool
+  rvalue_is_closed (Mir.operand source) = is_closed source
+  rvalue_is_closed (Mir.unary _ _ source) = is_closed source
+  rvalue_is_closed (Mir.binary _ _ left right) = is_closed left && is_closed right
+  rvalue_is_closed (Mir.mul_add _ _ a b c) = is_closed a && is_closed b && is_closed c
+  rvalue_is_closed (Mir.cast _ _ source) = is_closed source
+  rvalue_is_closed (Mir.truncating_cast _ _ source) = is_closed source
+  rvalue_is_closed (Mir.saturating_cast _ _ source) = is_closed source
+  rvalue_is_closed (Mir.bit_cast _ _ source) = is_closed source
+  rvalue_is_closed (Mir.rounding_cast _ _ _ source) = is_closed source
+  rvalue_is_closed (Mir.choose_bits _ source) = is_closed source
+  rvalue_is_closed (Mir.construct _ _ fields) = all is_closed fields
+  rvalue_is_closed (Mir.extract source _ _) = is_closed source
+  rvalue_is_closed (Mir.variant_of source) = is_closed source
+  rvalue_is_closed (Mir.load place) = place_is_closed place
+  rvalue_is_closed (Mir.address_of place) = place_is_closed place
+  rvalue_is_closed (Mir.variant_at place) = place_is_closed place
+  rvalue_is_closed (Mir.size_from argument) = argument_is_closed argument
+  rvalue_is_closed (Mir.align_from argument) = argument_is_closed argument
+  rvalue_is_closed (Mir.is_same left right) = argument_is_closed left && argument_is_closed right
+  rvalue_is_closed (Mir.function_pointer name) = name_is_closed name
+  rvalue_is_closed (Mir.intrinsic _ operands) = all is_closed operands
+  rvalue_is_closed _ = true
+
+  -- This doesn't look into the bodies. The pass declines the statements that are left out.
+  abbrev pub statement_is_closed : Statement → Bool
+  statement_is_closed (Mir.assign local rvalue) = not (is_open local) && rvalue_is_closed rvalue
+  statement_is_closed (Mir.store place source) = place_is_closed place && is_closed source
+  statement_is_closed (Mir.vector local operation) =
+      not (is_open local) && all is_closed (inputs_of local operation)
+  statement_is_closed (Mir.bulk local _ operands) = not (is_open local) && all is_closed operands
+  statement_is_closed (Mir.call local name arguments) =
+      not (is_open local) && name_is_closed name && all is_closed arguments
+  statement_is_closed (Mir.read_constant local witness _ _) =
+      not (is_open local) && argument_is_closed witness
+  statement_is_closed (Mir.with_storage pointer _ _) = not (is_open pointer)
+  statement_is_closed (Mir.cond condition _ _) = is_closed condition
+  statement_is_closed (Mir.switch source _) = is_closed source
+  statement_is_closed (Mir.return source) = is_closed source
+  statement_is_closed _ = true
+
+  -- As `statement_is_closed`, but for the local that it writes.
+  abbrev pub reads_are_closed : Statement → Bool
+  reads_are_closed (Mir.assign _ rvalue) = rvalue_is_closed rvalue
+  reads_are_closed (Mir.call _ name arguments) = name_is_closed name && all is_closed arguments
+  reads_are_closed other = statement_is_closed other
+
+  abbrev pub flag_is_closed : Mir.Intrinsic → List Operand → Bool
+  flag_is_closed (Mir.Intrinsic.select _) (flag ∷ _) = is_closed flag
+  flag_is_closed _ _ = true
+
+  abbrev pub inputs_are_closed : Rvalue → Bool
+  inputs_are_closed (Mir.load place) = place_is_closed place
+  inputs_are_closed (Mir.address_of place) = place_is_closed place
+  inputs_are_closed (Mir.variant_at place) = place_is_closed place
+  inputs_are_closed (Mir.intrinsic name operands) = flag_is_closed name operands
+  inputs_are_closed _ = true
+
+  -- What the code for open types reads as words.
+  abbrev pub words_are_closed : Statement → Bool
+  words_are_closed (Mir.assign _ rvalue) = inputs_are_closed rvalue
+  words_are_closed (Mir.store place _) = place_is_closed place
+  words_are_closed (Mir.call _ name _) = name_is_closed name
+  words_are_closed _ = true
+
+abbrev pub is_looked_up : Rvalue → Bool
+is_looked_up (Mir.size_of _) = true
+is_looked_up (Mir.align_of _) = true
+is_looked_up (Mir.size_from _) = true
+is_looked_up (Mir.align_from _) = true
+is_looked_up (Mir.const_value _) = true
+is_looked_up (Mir.is_same _ _) = true
+is_looked_up (Mir.function_pointer _) = true
+is_looked_up (Mir.c_function_pointer _) = true
+is_looked_up (Mir.table_pointer _) = true
+is_looked_up (Mir.static_pointer _) = true
+is_looked_up (Mir.thread_local_pointer _) = true
+is_looked_up (Mir.intrinsic _ _) = true
+is_looked_up _ = false
+
+-- Its rule doesn't promise to leave MIR's memory alone.
+abbrev pub is_loud : Statement → Bool
+is_loud (Mir.assign _ rvalue) = is_looked_up rvalue
+is_loud (Mir.exit _) = false
+is_loud (Mir.return _) = false
+is_loud (Mir.label _) = false
+is_loud (Mir.abort _) = false
+is_loud Mir.unreachable = false
+is_loud _ = true
+
+mod _ (it : Run) (target : Local) where
+  abbrev pub IsWritten : Type 0
+  IsWritten = is_seen (it.plan.home target) ≡ false
+
+  -- The code may write the whole of the target's home.
+  pub record IsFree : Type 0 where
+    pub is_closed : it.plan.is_open target ≡ false
+    pub is_written : IsWritten
+    pub is_clear : IsClear it target
+
+  abbrev pub field_offset : Operand → (variant index : ℕ) → Option ℕ
+  field_offset whole variant index =
+      bind (concrete it.context (operand_type (types it) whole))
+        λ own. bind (field_at it.context.declarations own variant index) λ field. some field.0
+
+  -- The other local's value starts this far into the target's home.
+  abbrev pub LiesAt : (other offset : ℕ) → Type 0
+  LiesAt other offset =
+      (start : ℕ) × (address_of (base it) it.pin (it.plan.home target) ≡ some start)
+      × (seen_at (it.plan.home other) ≡ some (start + offset))
+
+  abbrev pub IsClearOf : (other : Local) → Type 0
+  IsClearOf other =
+      (address : ℕ) → is_read_at it other address ≡ true → ¬ (is_home_of it target address ≡ true)
+
+  -- The code may copy the operand's bytes to the target's home.
+  pub record IsFreeFor (source : Operand) : Type 0 where
+    pub is_closed : it.plan.is_open target ≡ false
+    pub is_written : IsWritten
+    pub is_clear :
+        IsClear it target ⊎ ((other : Local) × (source ≡ Mir.copy other) × LiesAt other 0)
+
+  pub record HasInPlace (variant : ℕ) (fields : List Operand) : Type 0 where
+    pub each : (index other : ℕ)
+        → get_elem? fields index ≡ some (Mir.copy other)
+        → IsClearOf other
+          ⊎ ((offset : ℕ) × (field_offset (Mir.copy target) variant index ≡ some offset)
+              × LiesAt other offset)
+    pub are_fields : (other address : ℕ)
+        → is_read_at it other address ≡ true
+        → is_home_of it target address ≡ true
+        → (index : ℕ) × (get_elem? fields index ≡ some (Mir.copy other))
+
+  -- What the target's home shares with other values is already where it belongs.
+  abbrev pub IsInPlace : Rvalue → Type 0
+  IsInPlace (Mir.operand (Mir.copy source)) = LiesAt source 0
+  IsInPlace (Mir.extract (Mir.copy source) variant index) =
+      (start : ℕ) × (offset : ℕ) × (seen_at (it.plan.home source) ≡ some start)
+      × (field_offset (Mir.copy source) variant index ≡ some offset)
+      × (address_of (base it) it.pin (it.plan.home target) ≡ some (start + offset))
+  IsInPlace (Mir.construct _ variant fields) = HasInPlace variant fields
+  IsInPlace _ = ⊥
+
+abbrev pub Spares : Run → Statement → Type 0
+Spares it (Mir.assign local rvalue) =
+    IsWritten it local × (IsClear it local ⊎ IsInPlace it local rvalue)
+Spares it (Mir.vector local _) = IsWritten it local × IsClear it local
+Spares it (Mir.bulk local _ _) = IsWritten it local × IsClear it local
+Spares it (Mir.call local _ _) = IsWritten it local × IsClear it local
+Spares _ _ = Unit
+
+pub record Admits (it : Run) (statement : Statement) : Type 0 where
+  pub is_used : AreUsed it (statement_uses statement)
+  pub is_closed : statement_is_closed it.plan.is_open statement ≡ true
+  pub spares : Spares it statement
+
+-- Whatever the generic arguments are, a constant of this type is uninitialized.
+abbrev pub IsUninitTerm : Mir.Generics → Mir.TermIndex → Type 0
+IsUninitTerm generics term =
+    (index : ℕ) × (inner : Mir.Ty) × (term ≡ generics.parameter_count + index)
+    × (get_elem? generics.terms index ≡ some (Mir.type_term (Mir.maybe_uninit inner)))

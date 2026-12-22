@@ -1,0 +1,242 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A function's contract is its description's at the same generics, which only have to be repacked.
+
+use crate::ignoring;
+use antt::Term;
+use base::ItemPath;
+use statements::{Error, Feature, Named, Selection, Sort, Summaries, Terms, logic, member_names};
+use types::{ClosedItems, ItemRef, KindRef, LangItem, TraitRef};
+
+pub fn is_its_contract(item: ItemRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    Ok(
+        Named::new()
+            .with("has_id", logic("refl"))
+            .with("is_as_confined", logic("refl"))
+            .with(
+                "generics",
+                ignoring(1, generics_from_choice(item, summaries)?),
+            )
+            .with("has_instance", ignoring(2, logic("refl")))
+            .into_record(),
+    )
+}
+
+/// The lifetimes and the types that its contract doesn't assume to last through a call.
+pub fn dangling_lifetimes(item: ItemRef<'_>, summaries: &Summaries) -> Result<Vec<String>, Error> {
+    let mut terms = Terms::new(item)?;
+    terms.unused_bounds = summaries.unused_bounds(item.id());
+    let constraints = statements::constraints_of(&mut terms)?;
+
+    let mut names = Vec::new();
+    for (index, slot) in terms.scope.slots().iter().enumerate() {
+        let lasts = constraints.iter().any(|it| match it {
+            statements::Constraint::LastsTheCall(found) => found.index == index,
+            statements::Constraint::TypeLives(found, _) => found.slot.index == index,
+            _ => false,
+        });
+        if matches!(
+            slot.sort,
+            Sort::Lifetime | Sort::HiddenLifetime | Sort::Type | Sort::ByLifetimes
+        ) && !lasts
+        {
+            names.push(slot.name.clone());
+        }
+    }
+    Ok(names)
+}
+
+/// The bounds whose methods its contract doesn't assume.
+pub fn idle_bounds(item: ItemRef<'_>) -> Result<Vec<String>, Error> {
+    let (mut terms, mut names) = (Terms::new(item)?, Vec::new());
+    for (_, witness) in &statements::idle_bounds(&mut terms)? {
+        names.push(terms.bound_name(witness)?);
+    }
+    Ok(names)
+}
+
+/// For rows.
+pub fn has_more_too(item: ItemRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    Ok(
+        Named::new()
+            .with("plain", is_its_contract(item, summaries)?)
+            .with("has_more", ignoring(2, logic("refl")))
+            .into_record(),
+    )
+}
+
+/// For a step, whose crate proves in `proofs/`, under `f-reads`, that its arguments give its pointer
+/// and address, and under `f-step` that it stays inside one block.
+pub fn is_its_step(item: ItemRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    let proofs = ItemPath::root("Rattle").child(item.krate()).child("crate").child("proofs");
+    let name = descriptions::name_of(item.get());
+    Ok(Named::new()
+        .with("plain", is_its_contract(item, summaries)?)
+        .with("reads", Term::global(&proofs, &format!("{name}-reads")))
+        .with("stays", Term::global(&proofs, &format!("{name}-step")))
+        .into_record())
+}
+
+pub fn is_its_spec(item: ItemRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    let specified = summaries
+        .required(item.id())?
+        .library()
+        .cite(item.get(), "specified");
+    let found = Term::project(specified, "at_generics")
+        .apply(Term::Local(1))
+        .apply(generics_from_choice(item, summaries)?);
+
+    let has_spec = Named::new()
+        .with("conjuncts", Term::project(found, "conjuncts"))
+        .with("is_it", logic("refl"))
+        .with(
+            "gives",
+            ignoring(5, logic("later_facts").apply(Term::Innermost(0))),
+        );
+
+    Ok(
+        Named::new()
+            .with("has_id", logic("refl"))
+            .with("is_as_confined", logic("refl"))
+            .with(
+                "generics",
+                ignoring(1, generics_from_choice(item, summaries)?),
+            )
+            .with("has_instance", ignoring(2, has_spec.into_record()))
+            .into_record(),
+    )
+}
+
+pub fn is_its_io_contract(item: ItemRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    Ok(
+        Named::new()
+            .with("has_id", logic("refl"))
+            .with("is_as_confined", logic("refl"))
+            .with(
+                "generics",
+                ignoring(
+                    2,
+                    Term::pair(generics_from_choice(item, summaries)?, Term::Local(1)),
+                ),
+            )
+            .with("has_instance", ignoring(3, logic("refl")))
+            .into_record(),
+    )
+}
+
+/// The function's `Generics` record, under `λ choice.`. A choice has a variable of each slot's name.
+fn generics_from_choice(function: ItemRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    let unknown = Error::Unsupported(Feature::OtherType);
+    let variables = descriptions::variables_of(function, &statements::late_lifetimes(function))
+        .ok()
+        .ok_or(unknown)?;
+
+    let (mut terms, other) = (Terms::new(function)?, Terms::new(function)?);
+    let mut fields = Named::new();
+
+    for slot in other.scope.slots() {
+        if !Selection::All.has(slot.sort) {
+            continue;
+        }
+
+        let wanted = variable_for(other.scope.slots(), slot);
+        let position = variables
+            .iter()
+            .position(|name| *name == wanted)
+            .ok_or(unknown)?;
+        let own = terms.scope.own();
+
+        let declared = match slot.sort {
+            Sort::Members => {
+                let witness = terms.scope.follow(&slot.path, &own)?;
+                Some(terms.scope.bound_of(&witness)?.0)
+            }
+            Sort::Contract => {
+                let subject = terms.subject_at(&other.scope, &slot.path, &own)?;
+                subject.as_bound().map(|(of, _)| of)
+            }
+            Sort::DynDrop => drop_trait(function.items()),
+            _ => None,
+        };
+        let value = match slot.sort {
+            _ if let Some(of) = declared => members_from_choice(summaries, of, position, false)?,
+            Sort::FamilyMembers => {
+                let of = terms.trait_of_family_members(&slot.path)?;
+                let members = members_from_choice(summaries, of, position, true)?;
+                Named::new().with("at", ignoring(2, members)).into_record()
+            }
+            Sort::Rule => {
+                let index = *slot.path.last().ok_or(unknown)?;
+                chosen(position).apply(Term::Number(index as u64))
+            }
+            Sort::IsGiven => Term::project(chosen(position), "is_given"),
+            Sort::Witness if is_family(&mut terms, &slot.path)? => Term::project(
+                chosen(position),
+                "witness",
+            ),
+            _ => chosen(position),
+        };
+        fields.push(&slot.name, value);
+    }
+    Ok(fields.into_record())
+}
+
+/// One variable has all of a bound's rules.
+fn variable_for(all: &[statements::Slot], slot: &statements::Slot) -> String {
+    if slot.sort == Sort::Rule {
+        for bound in all {
+            if bound.sort == Sort::Members
+                && bound.path.len().saturating_add(1) == slot.path.len()
+                && slot.path.starts_with(&bound.path)
+            {
+                return descriptions::rules_of(&bound.name);
+            }
+        }
+    }
+    slot.name.clone()
+}
+
+fn is_family(terms: &mut Terms<'_>, path: &[u32]) -> Result<bool, Error>
+    requires { 0 < length path.now }
+{
+    let own = terms.scope.own();
+    let witness = terms.scope.follow(path, &own)?;
+    Ok(terms.scope.is_family(&witness))
+}
+
+fn members_from_choice(
+    summaries: &Summaries,
+    of: TraitRef<'_>,
+    position: usize,
+    is_of_family: bool,
+) -> Result<Term, Error> {
+    let mut fields = Named::new();
+    for name in &member_names(summaries, of)? {
+        let members = if is_of_family {
+            Term::project(chosen(position), "at")
+                .apply(Term::Innermost(1))
+                .apply(Term::Innermost(0))
+        } else {
+            chosen(position)
+        };
+        fields.push(name, Term::project(members, name));
+    }
+    Ok(fields.with("is-large", logic("large")).into_record())
+}
+
+fn chosen(position: usize) -> Term {
+    let mut rest = Term::Local(0);
+    for _ in 0..position {
+        rest = Term::project(rest, "1");
+    }
+    Term::project(rest, "0")
+}
+
+fn drop_trait<'a>(items: ClosedItems<'a>) -> Option<TraitRef<'a>> {
+    let KindRef::Trait(it) = items.lang(LangItem::Drop)?.kind() else {
+        return None;
+    };
+    Some(it)
+}

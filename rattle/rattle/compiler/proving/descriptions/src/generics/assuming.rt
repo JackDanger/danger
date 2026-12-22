@@ -1,0 +1,544 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Binds what a bound brings, which includes the bounds in its trait.
+
+ghost { from Rattle.descriptions.specs.Internal.Binders use ArePlain, Grows };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::by_lifetimes::{PassingOver, lifetimes_taken};
+use super::families::{AtPicked, Picking};
+use super::lives::mentions_its_life;
+use super::routes::Route;
+use super::{Assumed, Binder, Generics};
+use crate::Error;
+use crate::futures::is_of_future;
+use crate::outlives::is_relied_on;
+use crate::terms::{cite, word};
+use crate::values::{Arguments, Node, Region, Value, Values, bindings, fixed_within, if_described};
+use antt::Term;
+use base::ItemId;
+use std::sync::Arc;
+use types::{BoundRef, FamilyRef, KindRef, LangItem, PartRef, TypeRef};
+use walk::OwnedPreorder;
+
+/// What led to a bound.
+#[derive(Clone, Copy)]
+pub(super) struct Nesting {
+    /// How many other bounds, and how many lifetimes those bind.
+    depth: usize,
+    binds: u32,
+    /// How many lifetimes the associated type that it is on takes.
+    pub(super) arguments: usize,
+    /// Which of `Lives::provisos` that type has.
+    pub(super) provisos: Option<usize>,
+    /// The nearest of their traits that shares its members. Those have this bound's in their type.
+    sharing: Option<ItemId>,
+    /// If one of those is kept apart, the id of the witness that it is a part of.
+    group: Option<u64>,
+    may_use_impls: bool,
+    /// Where the last one's impl is in `Values::known`, if that is known.
+    known: Option<usize>,
+}
+
+impl Nesting {
+    /// For a bound that isn't one of the last trait's own parts.
+    pub(super) fn unrelated(mut self) -> Self {
+        self.sharing = None;
+        self.without_impls()
+    }
+
+    fn without_impls(mut self) -> Self {
+        self.may_use_impls = false;
+        self.known = None;
+        self
+    }
+}
+
+/// A bound that has its witness, but not yet all that it binds.
+#[derive(Drop)]
+pub(super) struct Opened<'a> {
+    declared: BoundRef<'a>,
+    is_declared: bool,
+    /// What the names of its variables start with.
+    stem: String,
+    name: String,
+    arguments: Arguments<'a>,
+    fixed: Vec<(Vec<usize>, Value<'a>)>,
+    pub(super) subject: Value<'a>,
+    pub(super) witness: Value<'a>,
+    /// Its trait's arguments, and then its witness.
+    pub(super) inside: Arguments<'a>,
+    /// For the bounds in its trait.
+    pub(super) deeper: Nesting,
+}
+
+/// A step of `assume`. The jobs that one leads to run before those that already wait.
+#[derive(Drop)]
+pub(super) enum Job<'a> {
+    BindPart(Arc<Opened<'a>>, usize, PartRef<'a>),
+    AddPart(Value<'a>, Value<'a>),
+    AddBound(Value<'a>, BoundRef<'a>, Arguments<'a>, Nesting),
+    EndPassingOver(PassingOver),
+    AssumeFamilyBounds(Arc<Opened<'a>>),
+    AskTables(Vec<(Value<'a>, usize)>),
+    BindItself(Arc<Opened<'a>>),
+    /// With its table, and how many types it takes after the first.
+    StartTypeFamily(Arc<Opened<'a>>, FamilyRef<'a>, Value<'a>, usize),
+    PickParameters(Picking<'a>),
+    AskTypeFamily(Picking<'a>, AtPicked<'a>),
+    ListBound(Value<'a>),
+}
+
+impl<'a> Generics<'a> {
+    /// Binds one of the item's own bounds, and gives its witness.
+    pub(super) fn assume(&mut self, declared: BoundRef<'a>) -> Result<Value<'a>, Error>
+        ensures { IfOk result λ _. Grows self.old self.new }
+    {
+        let provisos = self.provisos_of(declared);
+        let outermost = Nesting {
+            depth: 0,
+            binds: 0,
+            arguments: 0,
+            provisos: Some(
+                self.lives
+                    .add_provisos(&mut self.values, provisos, &self.own)?,
+            ),
+            sharing: None,
+            group: None,
+            known: None,
+            may_use_impls: self
+                .item
+                .may_use_impls(base::checked::to_u32(self.own.values.len())),
+        };
+        let (witness, jobs) = self.open(declared, &self.own.clone(), &[], outermost)?;
+        let mut agenda = OwnedPreorder::over(jobs);
+        while let Some(job) = agenda.next() {
+            match job {
+                Job::BindPart(opened, index, part) => agenda.enter(self.bind_part(
+                    &opened, index, part,
+                )?),
+                Job::AddPart(owner, part) => self.values.add_part(&owner, &part),
+                Job::AddBound(owner, bound, at, nesting) => agenda.enter(self.add_bound(
+                    &owner,
+                    bound,
+                    &at,
+                    &[],
+                    nesting.unrelated(),
+                )?),
+                Job::EndPassingOver(before) => self.end_passing_over(before),
+                Job::AssumeFamilyBounds(opened) => agenda.enter(self.assume_family_bounds(
+                    &opened,
+                )?),
+                Job::AskTables(tables) => self.ask_tables(tables)?,
+                Job::BindItself(opened) => agenda.enter(self.bind_itself(&opened)?),
+                Job::StartTypeFamily(opened, family, table, others) => agenda.enter(
+                    self.start_type_family(opened, family, table, others)?,
+                ),
+                Job::PickParameters(picking) => agenda.enter(self.pick_parameters(picking)?),
+                Job::AskTypeFamily(picking, picked) => self.ask_type_family(&picking, picked)?,
+                Job::ListBound(witness) => self.bounds.push(witness),
+            }
+        }
+        Ok(witness)
+    }
+
+    /// The bound's witness, and the jobs that bind the rest. The bounds that led to this one fix the parts
+    /// in `given`.
+    pub(super) fn open(
+        &mut self,
+        declared: BoundRef<'a>,
+        outside: &Arguments<'a>,
+        given: &[(Vec<usize>, Value<'a>)],
+        nesting: Nesting,
+    ) -> Result<(Value<'a>, Vec<Job<'a>>), Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it.1 }
+    {
+        let (depth, outer) = (nesting.depth, nesting.binds);
+        let (bound, of, binds) = (declared.ty, declared.of, declared.binds);
+        if binds > 0 && outer > 0 {
+            return Err(Error::NotDescribedYet);
+        }
+
+        let mut at = outside.clone();
+        at.taken = lifetimes_taken(declared);
+        if !at.taken.is_empty() && nesting.arguments > 0 {
+            return Err(Error::NotDescribedYet);
+        }
+        let deeper = Nesting {
+            depth: self.trail.enter(depth, of)?,
+            binds: binds.max(outer),
+            arguments: nesting.arguments.max(at.taken.len()),
+            provisos: nesting.provisos,
+            sharing: if of.shares_members() {
+                Some(of.id())
+            } else {
+                nesting.sharing
+            },
+            group: nesting.group,
+            may_use_impls: nesting.may_use_impls,
+            known: nesting.known,
+        };
+
+        let (subject, arguments) = self
+            .values
+            .first_and_arguments(bound, declared.subject, &at)?;
+        let stem = self.family_name.clone().unwrap_or(self.name_for(&subject));
+        let name = self.name_bound(&stem, of, depth == 0);
+        let witness = self
+            .values
+            .add(Node::Bound(name.clone(), of, vec![subject.clone()]));
+        let mut inside = arguments.clone();
+        inside.values.push(witness.clone());
+
+        let mut fixed = Vec::new();
+        for (route, ty) in bindings(bound) {
+            fixed.push((route, fixed_value(&mut self.values, ty, &at)?));
+        }
+        for (route, value) in given {
+            fixed.push((route.clone(), value.clone()));
+        }
+
+        let opened = Arc::new(Opened {
+            declared,
+            is_declared: depth == 0,
+            stem,
+            name,
+            arguments,
+            fixed,
+            subject,
+            witness: witness.clone(),
+            inside,
+            deeper,
+        });
+        let mut jobs = Vec::new();
+        for (index, part) in of.parts().into_iter().enumerate().skip(1) {
+            jobs.push(Job::BindPart(opened.clone(), index, part));
+        }
+        jobs.push(Job::AssumeFamilyBounds(opened.clone()));
+        jobs.push(Job::BindItself(opened));
+        Ok((witness, jobs))
+    }
+
+    /// Its witness becomes a part of `owner`.
+    fn add_bound(
+        &mut self,
+        owner: &Value<'a>,
+        bound: BoundRef<'a>,
+        at: &Arguments<'a>,
+        given: &[(Vec<usize>, Value<'a>)],
+        nesting: Nesting,
+    ) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        let (witness, mut jobs) = self.open(bound, at, given, nesting)?;
+        jobs.push(Job::AddPart(owner.clone(), witness));
+        Ok(jobs)
+    }
+
+    fn bind_part(
+        &mut self,
+        opened: &Opened<'a>,
+        index: usize,
+        part: PartRef<'a>,
+    ) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        let (within, taken) = (fixed_within(&opened.fixed, index), opened.deeper.arguments);
+        let mut jobs = Vec::new();
+        let value = match (part, within.first()) {
+            (PartRef::Family(family), value) => {
+                let (family, 0) = (if_described(family)?, taken) else {
+                    return Err(Error::NotDescribedYet);
+                };
+                self.bind_family(family, opened, value.map(|it| it.1.clone()))
+            }
+            (PartRef::Type(_), Some((_, value))) => {
+                self.binders.push((String::from("_"), Binder::Fixed));
+                value.clone()
+            }
+            (PartRef::Type(part), None) => {
+                let name = self.name_type(format!("{}-{part}", opened.stem));
+                self.lives
+                    .owners
+                    .push((name.clone(), opened.witness.clone()));
+                self.bind_open_type(name, taken)
+            }
+            (PartRef::Witness(inner), fixed) if opened.declared.of.leaves_out(index) => match fixed
+            {
+                Some((route, value)) if route.is_empty() => value.clone(),
+                _ => self.values.left_out(inner.of),
+            },
+            (PartRef::Witness(inner), Some((route, value))) if route.is_empty() => {
+                jobs = self.pass_over(inner, &opened.inside, opened.deeper.without_impls())?;
+                value.clone()
+            }
+            (PartRef::Witness(inner), _) => {
+                let mut nesting = opened.deeper;
+                if opened.declared.of.keeps_apart(index) {
+                    nesting.group = Some(opened.witness.id());
+                    nesting = nesting.without_impls();
+                }
+                if nesting.may_use_impls {
+                    let (of, at) = (opened.declared.of, &opened.inside);
+                    nesting.known = self.values.known_part(nesting.known, of, index, inner, at)?;
+                }
+                return self.add_bound(&opened.witness, inner, &opened.inside, &within, nesting);
+            }
+        };
+        jobs.push(Job::AddPart(opened.witness.clone(), value));
+        Ok(jobs)
+    }
+
+    fn bind_itself(&mut self, opened: &Arc<Opened<'a>>) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        let (item, taken) = (opened.declared.of.item(), opened.deeper.arguments);
+        let (subject, witness) = (&opened.subject, &opened.witness);
+        self.reserved.retain(|other| *other != opened.name);
+        self.note_called(opened);
+
+        let lang = self.assumed_as(opened);
+        match lang {
+            Some(LangItem::Unpin) => self.ask_marker("unpin", subject, taken)?,
+            Some(LangItem::FnPtr) => self.ask_marker("fn_ptr", subject, taken)?,
+            Some(LangItem::Copy) => self.ask_marker("copy", subject, taken)?,
+            Some(LangItem::Sync) => {
+                self.ask_marker("marked_sync", subject, taken)?;
+            }
+            Some(LangItem::Send) => {
+                // A contract doesn't assume `for<'a> &'a T: Send`.
+                if self.values.bound_count(&opened.arguments) == 0 {
+                    self.ask_marker("marked_send", subject, taken)?;
+                }
+            }
+            Some(LangItem::OnAccount) => {
+                self.on_account.push(subject.clone());
+                return self.bind_members(opened);
+            }
+            Some(LangItem::Unconditional) => self.unconditional.push(subject.clone()),
+            Some(LangItem::DynDrop) => {
+                let its_drop = cite(item.items().lang(LangItem::Drop).ok_or(Error::NoPlace)?)
+                    .at_levels(opened.arguments.describe_levels())
+                    .apply(self.values.describe(subject)?);
+                self.binders.push((
+                    format!("{}-Drop", opened.stem),
+                    Binder::Passed(Term::project(its_drop, "Members")),
+                ));
+            }
+            _ if self.values.is_marker(witness) => {}
+            _ => return self.bind_table(opened),
+        }
+        Ok(Vec::new())
+    }
+
+    fn bind_table(&mut self, opened: &Arc<Opened<'a>>) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        if opened.declared.of.item().lang() == Some(LangItem::Spelled) {
+            // Of a type such as `Vec<T>` or a `dyn` it is false, and the contract would say nothing.
+            if !matches!(opened.subject.ungiven(), Node::Type(name) if !self.is_a_dyn(name)) {
+                return Err(Error::NotDescribedYet);
+            }
+            self.mark("plain", &opened.subject);
+        }
+        self.bind_members(opened)
+    }
+
+    fn is_a_dyn(&self, parameter: &str) -> bool {
+        for (name, binder) in &self.binders {
+            if name.as_str() == parameter && matches!(binder, Binder::Droppable(..)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn note_called(&mut self, opened: &Opened<'a>)
+        ensures { Grows self.old self.new }
+    {
+        if let Some(
+            LangItem::Fn | LangItem::FnMut | LangItem::FnOnce | LangItem::DynFnOnce,
+        ) = opened.declared.of.item().lang()
+            && let Some(passed) = opened.arguments.values.get(1)
+        {
+            self.called.push((
+                opened.name.clone(),
+                opened.witness.clone(),
+                opened.subject.clone(),
+                passed.clone(),
+            ));
+        }
+
+        let of = opened.declared.of.item();
+        if super::exact_clones::is_about_clones(of) {
+            self.cloning.push(super::exact_clones::Cloning {
+                name: opened.name.clone(),
+                of,
+                witness: opened.witness.clone(),
+                subject: opened.subject.clone(),
+            });
+        }
+    }
+
+    /// `taken` is how many lifetimes the type takes.
+    fn ask_marker(
+        &mut self,
+        marker: &'static str,
+        ty: &Value<'a>,
+        taken: usize,
+    ) -> Result<(), Error>
+        ensures { Grows self.old self.new }
+    {
+        if taken == 0 {
+            self.mark(marker, ty);
+        } else {
+            let described = self.values.describe(ty)?;
+            self.ask_always(taken, word(&format!("being_{marker}")).apply(described));
+        }
+        Ok(())
+    }
+
+    /// A contract doesn't assume a marker that is for all lifetimes.
+    fn assumed_as(&self, opened: &Opened<'a>) -> Option<LangItem> {
+        let is_ranked = self.values.bound_count(&opened.arguments) > 0;
+        match opened.declared.of.item().lang() {
+            Some(LangItem::Copy | LangItem::Unpin | LangItem::FnPtr) if is_ranked => None,
+            Some(LangItem::Sync) if is_ranked => Some(LangItem::Send),
+            other => other,
+        }
+    }
+
+    fn bind_members(&mut self, opened: &Arc<Opened<'a>>) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        let (of, name, arguments) = (opened.declared.of, &opened.name, &opened.arguments);
+        let (subject, witness) = (&opened.subject, &opened.witness);
+        self.bind_life(opened);
+        let bound = self.bound_by_route(opened)?;
+        self.note_members(name, witness);
+        let binds = self.values.bound_count(arguments);
+
+        self.binders.push((
+            name.clone(),
+            Binder::Bound {
+                is_declared: opened.is_declared,
+                subject: subject.clone(),
+                binds,
+                arguments: opened.deeper.arguments,
+                bound,
+                assumed: Assumed {
+                    of,
+                    at: arguments.clone(),
+                    witness: witness.clone(),
+                    is_by_lifetimes: opened.deeper.arguments > 0,
+                    provisos: opened.deeper.provisos,
+                },
+            },
+        ));
+        self.asked.push((arguments.clone(), witness.clone()));
+        self.ask_generic_methods(
+            name,
+            of,
+            binds,
+            opened.deeper.arguments,
+            witness,
+            &opened.inside,
+        )?;
+
+        let mut jobs = Vec::new();
+        for (family, table) in self.values.families_of(witness)? {
+            if let Some(others) = family.get().type_count().checked_sub(1) {
+                jobs.push(Job::StartTypeFamily(opened.clone(), family, table, others));
+            }
+        }
+        jobs.push(Job::ListBound(witness.clone()));
+        Ok(jobs)
+    }
+
+    /// A later route to a bound has the members of the first.
+    fn bound_by_route(&mut self, opened: &Opened<'a>) -> Result<Term, Error>
+        ensures { Grows self.old self.new }
+    {
+        let bound = self
+            .values
+            .of_trait(&opened.arguments, &opened.witness, "")?;
+        let Some(reason) = opened.deeper.sharing else {
+            return Ok(bound);
+        };
+        let route = Route {
+            reason,
+            group: opened.deeper.group,
+            known: opened.deeper.known,
+            of: opened.declared.of,
+            at: opened.arguments.clone(),
+            witness: opened.witness.clone(),
+        };
+        match &self.add_route(route)? {
+            Some(first) => Ok(
+                word("at_members")
+                    .apply(bound)
+                    .apply(self.values.members(first)?),
+            ),
+            None => Ok(bound),
+        }
+    }
+
+    fn bind_life(&mut self, opened: &Opened<'a>)
+        ensures { Grows self.old self.new }
+    {
+        let (of, name) = (opened.declared.of, format!("{}-lifetime", opened.name));
+        // A future's type and impls aren't functions, but their statements mention this lifetime too.
+        let function = match self.item.kind() {
+            KindRef::Function(it) => Some(it),
+            _ if is_of_future(self.item) => None,
+            _ => return,
+        };
+        let is_own = self.own.values.len() >= self.item.generics().inherited() as usize;
+        let (item, parameter) = (self.item, self.own.values.len());
+        let may_dangle = self.lives.note_dangling(item, parameter, &opened.witness);
+        if item.varying_bounds().contains(&parameter) {
+            self.lives.varying.push(opened.witness.clone());
+        }
+
+        let is_for_the_call = function.is_some_and(|it| it.is_method()) && is_own
+            || may_dangle
+            || opened.deeper.arguments > 0
+            || self.components(&[], &opened.arguments.values).has_others;
+
+        if is_for_the_call
+            && !self.is_on_static(&opened.witness, &opened.arguments)
+            && (mentions_its_life(of) || self.is_outliving_parameter(&opened.subject))
+        {
+            self.lives.of_witnesses.push((
+                opened.subject.clone(),
+                opened.witness.clone(),
+                Region::Named(name.clone()),
+            ));
+            self.binders.push((name, Binder::Life));
+        }
+        if function.is_some() && is_relied_on(of) {
+            let clause = Binder::Outliving(opened.subject.clone(), opened.witness.clone());
+            self.binders.push((String::from("_"), clause));
+        }
+    }
+}
+
+/// What a bound fixes an associated type to.
+fn fixed_value<'a>(
+    values: &mut Values<'a>,
+    ty: TypeRef<'a>,
+    at: &Arguments<'a>,
+) -> Result<Value<'a>, Error> {
+    if ty.is_generic_binding() {
+        values.value_of_binding(ty, at)
+    } else {
+        values.evaluate(ty, at)
+    }
+}

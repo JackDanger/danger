@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a kept instruction computes, and that any such instruction may go.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.specializer_passes.specs.Compacts use new_c
+from Rattle.specializer_passes.specs.Lemmas.Alike use is_plain
+from Rattle.specializer_passes.specs.Lemmas.Selecting use rank_grows
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Moving use
+    IsMoved, IsTracked, anew, moved_list, moved_operand, moved_pointer, renamed, renamed_place
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Setup use
+    Sweep, is_tracked, moving, name, names_variable, new, of_variable, renaming, used_is_kept
+from RattleDenotation.Context use type_layout
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place, Rvalue, Ty
+from RattleMirOptimizer.Copying use is_pure
+use RattleMirOptimizer.Matching as M
+from RattleMirOptimizer.Matching use SameRvalue, next_pair, no_pairs
+from RattleMirOptimizer.Operands use root_type
+from RattleMirOptimizer.Renaming use matching, same_constant, same_copy
+from RattleSpecializer.Code use Instruction, Op, reads_a, reads_b
+from RattleSpecializer.Meaning use
+    Computes, Frame, IsOperand, IsType, PointsTo, Steps, at, by_folding, by_pointer, to_element,
+    to_field, to_further, variable
+from native.List use length
+from std.Bool use cond, true
+from std.List use [], map, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (it : Frame) where
+  mutual
+    pub root_is_laid_out : {value term : ℕ} {place : Place}
+        → PointsTo it value term place
+        → is_some (type_layout it.context (root_type place)) ≡ true
+    root_is_laid_out (by_pointer _ (_, _, is, _, laid_out)) =
+        (λ i. is_some (bind (is i) (layout_of it.context.declarations))) ∙ laid_out
+    root_is_laid_out (by_folding _ _ step _) = step_is_laid_out step
+
+    pub step_is_laid_out : {i : Instruction} {place : Place}
+        → Steps it i place
+        → is_some (type_layout it.context (root_type place)) ≡ true
+    step_is_laid_out (to_field _ points) = root_is_laid_out points
+    step_is_laid_out (to_element _ points _) = root_is_laid_out points
+    step_is_laid_out (to_further _ points _) = root_is_laid_out points
+
+  pub type_is_laid_out :
+      (term : ℕ) (ty : Ty) → IsType it term ty → is_some (type_layout it.context ty) ≡ true
+  type_is_laid_out _ _ (_, _, is, _, laid_out) =
+      (λ i. is_some (bind (is i) (layout_of it.context.declarations))) ∙ laid_out
+
+  pub computes_purely :
+      (i : Instruction) (op : Op) (e : Rvalue) → Computes it i op e → is_pure it.context e ≡ true
+  computes_purely _ Op.literal _ (_, _, _, _, _, _, same) = rw same
+  computes_purely i Op.size_of _ (ty, typed, same) = rw same (type_is_laid_out i.c ty typed)
+  computes_purely i Op.align_of _ (ty, typed, same) = rw same (type_is_laid_out i.c ty typed)
+  computes_purely _ Op.const_value _ (_, _, same) = rw same
+  computes_purely _ Op.get _ (_, same) = rw same
+  computes_purely _ (Op.unary _) _ (_, _, _, _, same) = rw same
+  computes_purely _ (Op.binary _) _ (_, _, (_, _, _, _, same)) = rw same
+  computes_purely _ Op.cast _ (_, _, (_, _, _, _, same)) = rw same
+  computes_purely _ Op.truncating_cast _ (_, _, (_, _, _, _, same)) = rw same
+  computes_purely _ Op.addr _ (_, _, same) = rw same
+  computes_purely _ Op.with_addr _ (_, _, (_, _, same)) = rw same
+  computes_purely _ Op.construct _ (_, _, _, _, same) = rw same
+  computes_purely _ Op.extract _ (_, _, same) = rw same
+  computes_purely _ Op.variant_of _ (_, _, same) = rw same
+  computes_purely _ Op.load _ (_, points, same) = rw same (root_is_laid_out points)
+  computes_purely _ Op.variant_at _ (_, points, same) = rw same (root_is_laid_out points)
+  computes_purely _ _ _ never = absurd never
+
+mod _ (s : Sweep) where
+  abbrev moving_as : Op → Instruction → Instruction
+  moving_as op it = record it {
+    a = cond (reads_a op) (anew s it.a) it.a;
+    b = cond (reads_b op) (anew s it.b) it.b;
+    c = new_c s.old.store s.old.listing s.plan op it.c;
+  }
+
+  pub record Becomes (here : ℕ) (it : Instruction) (op : Op) (e : Rvalue) : Type 0 where
+    pub value : Rvalue
+    pub is_computed : Computes (new s) it op value
+    pub is_alike : SameRvalue (matching (renaming s here)) e value
+    pub is_plain_now : is_plain value ≡ true
+    pub was_plain : is_plain e ≡ true
+
+  becomes : {here : ℕ} {it : Instruction} {op : Op} {e : Rvalue} (value : Rvalue)
+      → Computes (new s) it op value
+      → SameRvalue (matching (renaming s here)) e value
+      → is_plain value ≡ true
+      → is_plain e ≡ true
+      → Becomes here it op e
+  becomes value computed alike now was = record {
+    value = value;
+    is_computed = computed;
+    is_alike = alike;
+    is_plain_now = now;
+    was_plain = was;
+  }
+
+  mod _ (here : ℕ) (inside : here < length s.old.listing) (used : s.plan.is_used here ≡ true) where
+    abbrev it : Instruction
+    it = at s.old here
+
+    has : IsMoved s here it
+    has = (s.checked here inside).moves (used_is_kept s here used)
+
+    first : {op : Op} {a : Operand}
+        → it.op ≡ op
+        → reads_a op ≡ true
+        → IsOperand s.old it.a a
+        → IsOperand (new s) (anew s it.a) (renamed s a) × IsTracked s a
+    first is reads = moved_operand s inside (has.first (ap reads_a is ∙ reads))
+
+    second : {op : Op} {a : Operand}
+        → it.op ≡ op
+        → reads_b op ≡ true
+        → IsOperand s.old it.b a
+        → IsOperand (new s) (anew s it.b) (renamed s a) × IsTracked s a
+    second is reads = moved_operand s inside (has.second (ap reads_b is ∙ reads))
+
+    moved_value : (op : Op) {e : Rvalue}
+        → it.op ≡ op
+        → Computes s.old it op e
+        → Becomes here (moving_as op it) op e
+    moved_value Op.literal _ (ty, typed, low, high, is_low, is_high, same) = rw same (
+        becomes _ (ty, typed, low, high, is_low, is_high, refl)
+          (M.same_operand (same_constant refl)) refl refl)
+    moved_value Op.size_of _ (ty, typed, same) =
+        rw same (becomes _ (ty, typed, refl) (M.same_size_of refl) refl refl)
+    moved_value Op.align_of _ (ty, typed, same) =
+        rw same (becomes _ (ty, typed, refl) (M.same_align_of refl) refl refl)
+    moved_value Op.const_value _ (index, term, same) =
+        rw same (becomes _ (index, term, refl) (M.same_const_value refl) refl refl)
+    moved_value Op.get is (within, same) =
+        let live = s.liveness.gets here is used in
+        let is_read = s.liveness.is_read here it.c live in
+        let tracked : is_tracked s here (variable s.old it.c) ≡ true =
+          of_variable s.old (s.liveness.is_live here) s.plan.is_used it.c within ∙ live in
+        rw same (
+          becomes (Mir.operand (Mir.copy (name s (variable s.old it.c))))
+            (rank_grows s.plan.is_read it.c s.old.variable_count is_read within,
+              ap (λ x. Mir.operand (Mir.copy x)) (names_variable s it.c within))
+            (M.same_operand (same_copy (rw tracked))) refl refl)
+    moved_value (Op.unary op) is (ty, a, typed, given, same) =
+        let (new_a, tracked) = first is refl given in
+        rw same (
+          becomes (Mir.unary op ty (renamed s a)) (ty, renamed s a, typed, new_a, refl)
+            (M.same_unary refl (tracked here)) refl refl)
+    moved_value (Op.binary op) is (b, other, (ty, a, typed, given, same)) =
+        let (new_a, tracked) = first is refl given in
+        let (new_b, known) = second is refl other in
+        rw same (
+          becomes (Mir.binary op ty (renamed s a) (renamed s b))
+            (renamed s b, new_b, (ty, renamed s a, typed, new_a, refl))
+            (M.same_binary refl (tracked here) (known here)) refl refl)
+    moved_value Op.cast is (to, target, (ty, a, typed, given, same)) =
+        let (new_a, tracked) = first is refl given in
+        rw same (
+          becomes (Mir.cast ty to (renamed s a)) (to, target, (ty, renamed s a, typed, new_a, refl))
+            (M.same_cast refl refl (tracked here)) refl refl)
+    moved_value Op.truncating_cast is (to, target, (ty, a, typed, given, same)) =
+        let (new_a, tracked) = first is refl given in
+        rw same (
+          becomes (Mir.truncating_cast ty to (renamed s a))
+            (to, target, (ty, renamed s a, typed, new_a, refl))
+            (M.same_truncating_cast refl refl (tracked here)) refl refl)
+    moved_value Op.addr is (a, given, same) =
+        let (new_a, tracked) = first is refl given in
+        rw same (
+          becomes (Mir.intrinsic Mir.addr [ renamed s a ]) (renamed s a, new_a, refl)
+            (M.same_intrinsic (M.untyped refl) (next_pair (tracked here) no_pairs)) refl refl)
+    moved_value Op.with_addr is (b, other, (a, given, same)) =
+        let (new_a, tracked) = first is refl given in
+        let (new_b, known) = second is refl other in
+        rw same (
+          becomes (Mir.intrinsic Mir.with_addr [ renamed s a, renamed s b ])
+            (renamed s b, new_b, (renamed s a, new_a, refl))
+            (M.same_intrinsic (M.untyped refl)
+              (next_pair (tracked here) (next_pair (known here) no_pairs)))
+            refl refl)
+    moved_value Op.construct is (ty, fields, typed, given, same) =
+        let (listed, tracked) = moved_list s inside is has refl given in
+        rw same (
+          becomes (Mir.construct ty it.c (map (renamed s) fields))
+            (ty, map (renamed s) fields, typed, listed, refl) (M.same_construct refl (tracked here))
+            refl refl)
+    moved_value Op.extract is (a, given, same) =
+        let (new_a, tracked) = first is refl given in
+        rw same (
+          becomes (Mir.extract (renamed s a) (it.b / 2 ^ 16) (it.b % 2 ^ 16))
+            (renamed s a, new_a, refl) (M.same_extract (tracked here)) refl refl)
+    moved_value Op.variant_of is (a, given, same) =
+        let (new_a, tracked) = first is refl given in
+        rw same (
+          becomes (Mir.variant_of (renamed s a)) (renamed s a, new_a, refl)
+            (M.same_variant_of (tracked here)) refl refl)
+    moved_value Op.load is (place, points, same) =
+        let (moved_to, tracked) = moved_pointer s inside (has.first (ap reads_a is)) points in
+        rw same (
+          becomes (Mir.load (renamed_place s place)) (renamed_place s place, moved_to, refl)
+            (M.same_load (tracked here)) refl refl)
+    moved_value Op.variant_at is (place, points, same) =
+        let (moved_to, tracked) = moved_pointer s inside (has.first (ap reads_a is)) points in
+        rw same (
+          becomes (Mir.variant_at (renamed_place s place)) (renamed_place s place, moved_to, refl)
+            (M.same_variant_at (tracked here)) refl refl)
+    moved_value _ _ never = absurd never
+
+    pub computes_again : {e : Rvalue}
+        → Computes s.old (at s.old here) (at s.old here).op e
+        → Becomes here (moving s (at s.old here)) (at s.old here).op e
+    computes_again = moved_value it.op refl

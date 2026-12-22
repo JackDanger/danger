@@ -1,0 +1,484 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calling the routines that build tables.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use Writes, load-stored, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    From, call_ends_low, forget_instruction, run_call, symbol_is_low, the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, push, set_register
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Mem, Mov, Rax, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Generic use CallRoutine, TableRoutine, finding_method
+from Rattle.x64_refinement.specs.Internal.TableRuntime use
+    ArePrivate, HasCalled, IsBack, KeepsBytes, WaitsToBuild, WillStop, asker_for, routine_address,
+    routine_for
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, IsWhole, MayBuild, Shared, at_core, behind,
+    frame_base, may_run_out, runner_of, stack_limit, stays_behind, still_encodes, the_context,
+    the_declarations, updates_extend, world_at
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable, with_others_changes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use is_hidden
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsOwn, IsScratch, Kept, Ready, Scope, bounds, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsTable, reads_at, run_load_known, same_declarations, seeing_cache
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Expressions use Locals, method_of
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte
+from RattleFunction.Cache use Updates, no_updates
+from RattleFunction.Frames use Frame, call_frame
+from RattleFunction.Operations use HasFaulted, IsOverflowing, resumed
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use InFrame, Slots, grows_reflexive, is_spill, no_slots
+from RattleFunction.Simulation use the_cache
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Options use any, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use TraitId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleTables.Executable use IsSharedWord
+use RattleTables.Prepared
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Proofs.Lists use value_in
+from RattleTables.Queries use IsAnswer, MayAsk, Query, method_query
+use RattleTables.Reads
+from RattleTables.Requests use has_method
+from RattleTables.Stored use Tables
+from RattleTables.Table use or_zero, vtable
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub seeing : Tables → Heap → Heap
+seeing tables h = record h { shared = record h.shared { tables = tables } }
+
+-- The thread uses the cache on behalf of this call.
+abbrev pub IsRunning : {linked : Linked} → Activation linked → List Frame → Type 0
+IsRunning this frames = (index : ℕ) × (get_elem? frames index ≡ some call_frame)
+
+-- The words from this address on are the tables of these generic arguments.
+abbrev pub ListsTables : Shared → (start : ℕ) (bytes : ℕ → ℕ) → List Concrete → Type 0
+ListsTables shared start bytes values =
+    (index : ℕ) (value : Concrete)
+    → get_elem? values index ≡ some value
+    → IsTable shared (load 8 (start + 8 * index) bytes) value
+
+mod _ {linked : Linked} (this : Activation linked) (h : Heap) (k : Kept) where
+  pub record CanCall : Type 0 where
+    pub has_room : (stack_limit this ≤ k.rsp) × (k.rsp ≤ frame_base this)
+    pub is_free : ArePrivate this.host.setting h.shared.memory this.host.setting.stack.start k.rsp
+
+  -- A routine has returned, and has changed only the cache and the stack below `rsp`.
+  pub record HasServed (tables : Tables) (after : Kept) : Type 0 where
+    pub updates :
+        Updates
+          (the_cache (the_processor (runner_of this.host)) this.host.setting)
+          (λ _. true)
+          h.shared.tables tables
+    pub registers : after ≡ record k { bytes = after.bytes }
+    pub same_bytes : (address : ℕ)
+        → ((k.rsp ≤ address) × (address < end_of this.host.setting.stack))
+          ⊎ (any (has_byte address) h.shared.memory ≡ true)
+        → after.bytes address ≡ k.bytes address
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {shared : Shared} {k : Kept} (ready : Ready scope rsp locals shared k) where
+  pub rsp_is_below :
+      (k.rsp ≤ frame_base this)
+      × ((address : ℕ)
+          → IsOwn scope address
+          → (k.rsp ≤ address) × (address < end_of this.host.setting.stack))
+  rsp_is_below =
+      let is_scope = ready.frame.is_scope in
+      (omega only (ready.has_rsp, is_scope.has_bottom.1, scope.places.is_ordered),
+        λ address. elim [
+          | inl inside ↦ omega only (inside, ready.has_rsp, is_scope.has_bottom.1,
+              scope.places.is_ordered, scope.places.has_locals, bounds this)
+          | inr (inl inside) ↦
+              omega only (inside, ready.has_rsp, is_scope.has_bottom.1, bounds this)
+          | inr (inr (inr (inr (_, _, (inside, _))))) ↦
+              omega only
+                (inside, ready.has_rsp, is_scope.has_bottom.1, scope.places.is_ordered, bounds this)
+          | inr (inr (inr (inl (local, is_out, inside)))) ↦ omega only (inside,
+              (is_scope.has_outcome local is_out).2.is_above, ready.has_rsp, is_scope.has_bottom.1,
+              scope.places.is_ordered, bounds this)
+          | inr (inr (inl (n, is_pinned))) ↦ elim (is_scope.has_pinned address n is_pinned).0 [
+            | inl inside ↦ omega only (inside, ready.has_rsp, is_scope.has_bottom.1,
+                is_scope.has_depth, scope.places.is_ordered, bounds this)
+            | inr inside ↦ omega only (inside, ready.has_rsp, scope.places.is_ordered, bounds this)
+          ]
+        ])
+
+pub can_call_from :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {k : Kept} {bytes : ℕ → ℕ} (h : Heap)
+    → Ready scope rsp locals h.shared k
+    → IsWellFormed this.host.setting h.shared.memory bytes
+    → CanCall this h k
+can_call_from _ ready well_formed = record {
+  has_room = (omega only ready.has_rsp, (rsp_is_below ready).0);
+  is_free = λ address low high.
+      is_unreachable ready.frame well_formed address
+        (inr (inl (low, omega only (high, ready.has_rsp))));
+}
+
+pub only_scratch :
+    {linked : Linked} {this : Activation linked} (scope : Scope this) (start size : ℕ)
+    {old new : ℕ → ℕ}
+    → Writes start size old new
+    → ((a : ℕ) → start ≤ a → a < start + size → IsScratch scope a)
+    → (a : ℕ) → (new a ≡ old a) ⊎ IsScratch scope a
+only_scratch _ start size changes is_scratch a =
+    by_test (in_range (range start size) a)
+      (λ is_inside. inr (is_scratch a (grind_qf only is_inside) (grind_qf only is_inside)))
+      λ is_outside. inl (changes.keeps a (grind_qf only is_outside))
+
+pub kept_when_back : (back : ℕ) (s t : Core)
+    → 8 ≤ s.register Rsp
+    → IsBack (push back s) t
+    → kept t ≡ record (kept s) { bytes = t.bytes }
+kept_when_back _ s t has_room (has_rsp, same) =
+    let same_rsp : t.register Rsp ≡ s.register Rsp = omega only (has_room, has_rsp) in
+    let with_saved : List ℕ → Kept = λ saved. record {
+      bytes = t.bytes;
+      rsp = s.register Rsp;
+      rbp = get_or saved 1 0;
+      others = [ get_or saved 0 0, get_or saved 2 0, get_or saved 3 0, get_or saved 4 0,
+          get_or saved 5 0 ];
+    } in
+    ap (λ rsp. record (kept t) { rsp = rsp }) same_rsp ∙ ap with_saved same
+
+mod _ {linked : Linked} {this : Activation linked} {h : Heap} {k after : Kept} {tables : Tables}
+    (served : HasServed this h k tables after) where
+  pub served_advances : Advances this h.shared (seeing tables h).shared
+  served_advances = record {
+    memory = grows_reflexive;
+    tables = (updates_extend this.host _ _ served.updates).0;
+  }
+
+  pub served_in_frame : {blocks : Slots}
+      → k.rsp ≤ frame_base this
+      → InFrame (the_start this) (DescribedIn this h.shared.tables) blocks h.shared.memory k.bytes
+      → InFrame (the_start this) (DescribedIn this tables) blocks h.shared.memory after.bytes
+  served_in_frame is_below it = record {
+    agree = λ id block address is_at has_it.
+        subst⁻¹ (Encodes (DescribedIn this tables) h.shared.memory (block.contents address))
+          (served.same_bytes address (inr (any_at (has_byte address) _ id block is_at has_it)))
+          (still_encodes served_advances (block.contents address) _
+            (it.agree id block address is_at has_it));
+    grows = it.grows;
+    blocks = it.blocks;
+    are_new = it.are_new;
+    keeps_callers = λ address is_above is_theirs.
+        let is_inside : address < end_of this.host.setting.stack = grind_qf only is_theirs in
+        served.same_bytes address
+          (inl (omega only (is_below, is_above, (bounds this).2), is_inside))
+        ∙ it.keeps_callers address is_above is_theirs;
+  }
+
+  pub served_ready : {scope : Scope this} {rsp : ℕ} {locals : Locals}
+      → Ready scope rsp locals h.shared k
+      → Ready scope rsp locals (seeing tables h).shared after
+  served_ready {scope} {rsp} {locals} ready =
+      let order = rsp_is_below ready in
+      subst⁻¹ (Ready scope rsp locals (seeing tables h).shared) served.registers (record {
+        frame =
+            with_others_changes ready.frame (seeing tables h).shared after.bytes served_advances
+              (served_in_frame order.0 ready.frame.in_frame) served.updates
+              λ address is_own. served.same_bytes address (inl (order.1 address is_own));
+        has_rsp = ready.has_rsp;
+        has_rbp = ready.has_rbp;
+        keeps_others = ready.keeps_others;
+      })
+
+pub is_linked_function : {linked : Linked} (this : Activation linked) ⦃whole : IsWhole this⦄
+    → (this.host.linking.executable.program.functions this.site.callee.id ≡ some this.plan.f)
+      × (context_of this.host.linking.executable.program.declarations this.plan.f
+            this.site.callee.generic_args
+          ≡ some (the_context this))
+is_linked_function this ⦃whole⦄ =
+    (ap (λ (program : Program). program.functions this.site.callee.id)
+          this.host.has_table_runtime.data_agree.has_program
+        ∙ whole.has_function,
+      ap (λ declarations. context_of declarations this.plan.f this.site.callee.generic_args)
+          (same_declarations this)
+        ∙ whole.has_context)
+
+pub both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ holds = (refl, holds)
+both_true false _ holds = absurd (cc only holds)
+
+-- The words of the stack that a routine may read.
+abbrev lent_word : Range → (bytes : ℕ → ℕ) (address : ℕ) → Option ℕ
+lent_word part bytes address =
+    only_if (leb part.start address && leb (address + 8) (end_of part)) (load 8 address bytes)
+
+lends : (list count : ℕ) (bytes : ℕ → ℕ) (index : ℕ)
+    → index < count
+    → lent_word (range list (8 * count)) bytes (list + 8 * index)
+      ≡ some (load 8 (list + 8 * index) bytes)
+lends list count bytes index is_inside =
+    let is_lent : leb list (list + 8 * index) && leb (list + 8 * index + 8) (list + 8 * count)
+        ≡ true =
+      grind_qf only is_inside in
+    ap (λ b. only_if b (load 8 (list + 8 * index) bytes)) is_lent
+
+only_lends : (setting : Setting) (memory : Memory) (rsp list size : ℕ) (bytes : ℕ → ℕ)
+    → (rsp ≤ list) × ArePrivate setting memory list (list + size)
+    → (address n : ℕ) → lent_word (range list size) bytes address ≡ some n
+    → (rsp ≤ address) × ArePrivate setting memory address (address + 8) × (load 8 address bytes ≡ n)
+only_lends _ _ _ list size bytes (is_above, is_hidden) address _ is_lent =
+    let (is_inside, same) =
+      only_if_found (leb list address && leb (address + 8) (list + size)) (load 8 address bytes)
+        is_lent in
+    (grind_qf only (is_inside, is_above),
+      λ a low high. is_hidden a (grind_qf only (is_inside, low)) (grind_qf only (is_inside, high)),
+      same)
+
+mod _ {linked : Linked} {this : Activation linked} {h : Heap} (to : ℕ) (s : Core)
+    (can_call : CanCall this h (kept s)) where
+  pub has_served : (tables : Tables) (t : Core)
+      → Updates
+          (the_cache (the_processor (runner_of this.host)) this.host.setting)
+          (λ _. true)
+          h.shared.tables tables
+      → IsBack (push to s) t
+      → KeepsBytes this.host.setting h.shared.memory (push to s) t
+      → HasServed this h (kept s) tables (kept t)
+  has_served _ t has_grown is_back same_bytes =
+      let has_room : 8 ≤ s.register Rsp = omega only (can_call.has_room, (bounds this).0) in
+      let pushes = stored_writes 8 (s.register Rsp - 8) to s.bytes in
+      record {
+        updates = has_grown;
+        registers = kept_when_back to s t has_room is_back;
+        same_bytes = λ address. elim [
+          | inl is_above ↦
+              same_bytes address (inl (omega only is_above))
+              ∙ pushes.keeps address (inr (omega only (is_above, has_room)))
+          | inr is_mirs ↦
+              same_bytes address (inr is_mirs)
+              ∙ pushes.keeps address (
+                  by_test (ltb address (s.register Rsp - 8))
+                    (λ is_lower. inl (grind_qf only is_lower))
+                    λ is_higher.
+                      by_test (ltb address (s.register Rsp))
+                        (λ is_pushed. absurd (
+                          grind_qf only (is_mirs,
+                            can_call.is_free address
+                              (grind_qf only (is_higher, can_call.has_room, (bounds this).0))
+                              (grind_qf only is_pushed))))
+                        λ is_above. inr (grind_qf only (is_above, has_room)))
+        ];
+      }
+
+mod _ {linked : Linked} (this : Activation linked) (tree : Computation) (h : Heap) where
+  abbrev pub Allows : (builds : Bool) → Type 0
+  Allows builds =
+      WaitsToBuild builds (resumed (behind h.reserves tree) this.site.callers)
+        (resumed tree this.site.callers)
+
+  pub allows_nothing : Allows false
+  allows_nothing = record {
+    may_run_out = λ never. absurd (cc only never);
+    may_abort =
+        stays_behind (λ it. IsOverflowing it ⊎ HasFaulted it) this.site.callers h.reserves tree;
+  }
+
+  pub allows_building : MayBuild h → Allows true
+  allows_building may_build = record {
+    may_run_out =
+        λ _. may_run_out this.site.callers tree h.reserves.frame h.reserves.table may_build;
+    may_abort = allows_nothing.may_abort;
+  }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) (s : Core) (can_call : CanCall this h (kept s)) where
+  pub calling : (routine : TableRoutine)
+      → CallRoutine routine at from to
+      → ((junk : ℕ)
+          → HasCalled this.host.setting h.shared.memory to (push to (set_register Rax junk s))
+          → From aim.goal
+              (world_at this aim.frames tree h)
+              (routine_address at.image routine)
+              (push to (set_register Rax junk s)))
+      → At aim tree h from s
+  calling _ code rest =
+      let is_low = call_ends_low code in
+      record {
+        from =
+            run_call code (symbol_is_low at.image _)
+              (omega only (can_call.has_room, (bounds this).0))
+              (record {
+                each = λ a low high. rw (
+                    can_call.is_free a (omega only (low, can_call.has_room, (bounds this).0))
+                      (omega only (high, can_call.has_room, (bounds this).0)));
+                is_low = omega only (can_call.has_room, bounds this);
+              })
+              λ junk. forget_instruction (
+                rest junk (record {
+                  has_room = omega only (can_call.has_room, bounds this);
+                  is_free = λ a low high.
+                      can_call.is_free a low
+                        (omega only (high, can_call.has_room, (bounds this).0));
+                  goes_back =
+                      (omega only (load-stored 8 (s.register Rsp - 8) to s.bytes, is_low), is_low);
+                }));
+      }
+
+  pub serve : (builds : Bool) (query : Query) (routine : TableRoutine) (word : ℕ → Option ℕ)
+      → CallRoutine routine at from to
+      → routine_for query ≡ some routine
+      → IsRunning this aim.frames
+      → Allows this tree h builds
+      → ((address n : ℕ)
+          → word address ≡ some n
+          → (s.register Rsp ≤ address)
+            × ArePrivate this.host.setting h.shared.memory address (address + 8)
+            × (load 8 address s.bytes ≡ n))
+      → MayAsk this.host.linking.executable h.shared.tables.view
+          (asker_for word builds (resumed tree this.site.callers))
+          query
+          (s.register Rdi)
+          (s.register Rsi)
+          (s.register Rdx)
+          (s.register Rcx)
+      → ((tables : Tables) (t : Core)
+          → HasServed this h (kept s) tables (kept t)
+          → IsAnswer this.host.linking.executable tables.view query
+              (s.register Rsi)
+              (t.register Rax)
+          → At aim tree (seeing tables h) to t)
+      → At aim tree h from s
+  serve builds query routine word code is_for (index, is_running) allows is_lent may_ask rest =
+      calling routine code λ junk called.
+        let has_room : 8 ≤ s.register Rsp = omega only (can_call.has_room, (bounds this).0) in
+        let pushes = stored_writes 8 (s.register Rsp - 8) to s.bytes in
+        this.host.has_table_runtime.answers aim.goal (world_at this aim.frames tree h) to
+          (push to (set_register Rax junk s)) query routine word called
+          (this.site.callee, index, is_running) is_for builds (resumed tree this.site.callers)
+          allows
+          (λ address n is_word.
+            let (is_above, is_hidden, has_word) = is_lent address n is_word in
+            (omega only (is_above, has_room), is_hidden,
+              load_unchanged 8 address pushes (inr (omega only (is_above, has_room))) ∙ has_word))
+          may_ask
+          λ tables t answer updates is_back same_bytes.
+            (rest tables t (has_served to s can_call tables t updates is_back same_bytes)
+              answer).from
+
+  pub call_method : (witness : Concrete) (trait : TraitId) (more : List Concrete)
+      → CallRoutine finding_method at from to
+      → IsRunning this aim.frames
+      → Allows this tree h true
+      → h.shared.tables.view.table_at (s.register Rdi) ≡ some (vtable witness)
+      → has_method (the_declarations this) witness trait (s.register Rsi) ≡ true
+      → (method_of (the_declarations this) witness trait (s.register Rsi) more ≡ none
+          → WillStop (resumed tree this.site.callers))
+      → (s.register Rcx ≡ length more) × s.register Rcx < 2 ^ 47
+      → (s.register Rsp ≤ s.register Rdx)
+        × ArePrivate this.host.setting h.shared.memory
+            (s.register Rdx)
+            (s.register Rdx + 8 * length more)
+      → ListsTables h.shared (s.register Rdx) s.bytes more
+      → ((tables : Tables) (t : Core) (callee : Callee)
+          → HasServed this h (kept s) tables (kept t)
+          → method_of (the_declarations this) witness trait (s.register Rsi) more ≡ some callee
+          → Prepared.CanCall this.host.linking.executable tables.view (t.register Rax) callee
+          → At aim tree (seeing tables h) to t)
+      → At aim tree h from s
+  call_method witness trait more code is_running allows is_vtable is_declared may_abort has_count
+        is_hidden lists rest =
+      let same =
+        ap (λ declarations. method_of declarations witness trait (s.register Rsi) more)
+          (same_declarations this) in
+      serve true (method_query witness trait more) finding_method
+        (lent_word (range (s.register Rdx) (8 * length more)) s.bytes) code refl is_running allows
+        (only_lends this.host.setting h.shared.memory (s.register Rsp) (s.register Rdx)
+          (8 * length more) s.bytes is_hidden)
+        (refl, is_vtable,
+          ap (λ declarations. has_method declarations witness trait (s.register Rsi))
+              (same_declarations this)
+            ∙ is_declared,
+          λ missing. may_abort (sym same ∙ missing), has_count,
+          λ index value found. (load 8 (s.register Rdx + 8 * index) s.bytes,
+            lends (s.register Rdx) (length more) s.bytes index
+              (TableLists.is_inside more index found),
+            lists index value found))
+        λ tables t served (callee, is_found, can_call).
+          rest tables t callee served (sym same ∙ is_found) can_call
+
+  -- Another thread may be filling the word.
+  pub run_load_shared : (into : Register) (word : Address) (address : ℕ)
+      → Is (Mov into (Mem word)) at from to
+      → IsRunning this aim.frames
+      → ((0 < address) × (address < 2 ^ 47) → effective word s ≡ address)
+      → Reads.CanRead this.host.linking.executable h.shared.tables.view address
+      → ((tables : Tables) (bytes : ℕ → ℕ)
+          → HasServed this h (kept s) tables (record (kept s) { bytes = bytes })
+          → At aim tree
+              (seeing tables h)
+              to
+              (set_register into (or_zero (tables.view.word address)) (record s { bytes = bytes })))
+      → At aim tree h from s
+  run_load_shared into word address code (index, is_running) is_at (inl (is_shared, is_awaited))
+        rest =
+      seeing_cache λ cache.
+        let placed = cache.are_tables.is_placed in
+        let same = is_at (elim is_shared.1 [
+          | inl inside ↦ omega only (inside, placed.cache_fits)
+          | inr inside ↦ omega only (inside, placed.words_fit)
+        ]) in
+        record {
+          from =
+              this.host.has_table_runtime.reads_slot aim.goal (world_at this aim.frames tree h)
+                at.base at.offset at.has_label from to s into word code
+                (omega only (can_call.has_room, bounds this)) can_call.is_free
+                (this.site.callee, index, is_running)
+                (subst⁻¹ (IsSharedWord this.host.linking.executable) same is_shared)
+                (subst⁻¹ (Reads.IsAwaited this.host.linking.executable h.shared.tables.view) same
+                  is_awaited)
+                λ tables bytes n is_word updates same_bytes.
+                  (at_core
+                    (ap (λ it. set_register into it (record s { bytes = bytes }))
+                      (sym (is_word ∙ ap (λ a. or_zero (tables.view.word a)) same)))
+                    (rest tables bytes (record {
+                      updates = updates;
+                      registers = refl;
+                      same_bytes = same_bytes;
+                    }))).from;
+        }
+  run_load_shared into word address code _ is_at (inr exists) rest = seeing_cache λ cache.
+      let (n, is_filled) = value_in (h.shared.tables.view.word address) exists in
+      let (is_low, can_read, has_word) = cache.word address n is_filled in
+      run_load_known s _ code
+        (reads_at this h s word address _ (is_at is_low) can_read
+          (has_word ∙ ap or_zero (sym is_filled)))
+        (rest h.shared.tables s.bytes
+          (record { updates = no_updates; registers = refl; same_bytes = λ _ _. refl }))
+
+pub can_call_at_start : {linked : Linked} (this : Activation linked) (h : Heap) (s : Core)
+    → InFrame (the_start this) (DescribedIn this h.shared.tables) no_slots h.shared.memory s.bytes
+    → IsWellFormed this.host.setting h.shared.memory s.bytes
+    → stack_limit this ≤ s.register Rsp
+    → s.register Rsp ≤ frame_base this
+    → CanCall this h (kept s)
+can_call_at_start this _ _ in_frame well_formed has_room is_below = record {
+  has_room = (has_room, is_below);
+  is_free = λ address low high.
+      is_spill in_frame well_formed address (omega only (high, is_below, (bounds this).2))
+        (grind_qf only (low, high, is_below, (bounds this).2, (bounds this).3))
+        λ _ _ wrong. absurd (cc only wrong);
+}

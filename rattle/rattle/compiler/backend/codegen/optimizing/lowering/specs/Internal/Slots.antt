@@ -1,0 +1,378 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Locals that fit in two registers. Local `n` has register `n`, and the one that many locals later.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.machine.types use Width
+from Rattle.mid.types use Addr, Base, Index, Operand as Word, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.Items.ItemGenerics use Generics
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, rvalue-Operand as Operand, ty-Ty as Ty
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.o3_words.types use Int
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.to_mid.specs.Internal.Code use Fragment, Writes
+from Rattle.to_mid.specs.Internal.Moves use IsValue, pieces_in
+from Rattle.to_mid.specs.Internal.Shared.Lending use loans_of
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.specs.Internal.Values use is_compound, is_pointer_type, is_unit
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_slot, covers_word, is_unit_type
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, loans-Loan as Loan, operator-long-Long as Long,
+    place-pieces-Zone as Zone, scalar-Scalar as Scalar, shared-spots-Spot as Spot,
+    value-Source as Source, value-Value as Home
+from Rattle.x64_backend.types use signature-Signatures as Signatures
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, fits, width
+from RattleLemmas.Words use low_part as low
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub int_of : Width → (signed : Bool) → prelude-Option Scalar
+int_of width signed = Some (Scalar.Int (record { width = width; signed = signed }))
+
+-- This is `None` unless the type is a Boolean, a pointer or an integer of up to 64 bits.
+abbrev pub scalar_of : Mir.Ty → prelude-Option Scalar
+scalar_of Mir.bool = Some Scalar.Bool
+scalar_of Mir.usize = int_of Width.W64 false
+scalar_of Mir.raw_pointer = int_of Width.W64 false
+scalar_of Mir.non_null = int_of Width.W64 false
+scalar_of Mir.isize = int_of Width.W64 true
+scalar_of (Mir.int Mir.u8) = int_of Width.W8 false
+scalar_of (Mir.int Mir.u16) = int_of Width.W16 false
+scalar_of (Mir.int Mir.u32) = int_of Width.W32 false
+scalar_of (Mir.int Mir.u64) = int_of Width.W64 false
+scalar_of (Mir.int Mir.i8) = int_of Width.W8 true
+scalar_of (Mir.int Mir.i16) = int_of Width.W16 true
+scalar_of (Mir.int Mir.i32) = int_of Width.W32 true
+scalar_of (Mir.int Mir.i64) = int_of Width.W64 true
+scalar_of _ = None
+
+abbrev pub is_integral : Scalar → Bool
+is_integral Scalar.Bool = true
+is_integral (Scalar.Int _) = true
+is_integral _ = false
+
+abbrev pub operate : Scalar → BinaryOp → ℕ → ℕ → ℕ
+operate (Scalar.Int int) = Words.operate int
+operate _ = Words.on_bools
+
+abbrev pub as_int : Scalar → Int
+as_int (Scalar.Int int) = int
+as_int _ = Words.u8
+
+abbrev pub width_for : prelude-Option Scalar → Width
+width_for (Some (Scalar.Int int)) = int.width
+width_for None = Width.W64
+width_for _ = Width.W8
+
+abbrev pub cast_in : Mode → (from to : Mir.Ty) → Mir.Operand → Mir.Rvalue
+cast_in Mode.Wrapping = Mir.truncating_cast
+cast_in Mode.Saturating = Mir.saturating_cast
+cast_in _ = Mir.cast
+
+abbrev pub register_of : (local : ℕ) → Reg
+register_of local = record { id = local }
+
+abbrev pub IsCovered : Value → Type 0
+IsCovered (Value.bool _) = Unit
+IsCovered (Value.int ty n) = (leb (width ty) 64 ≡ true) × (fits ty n ≡ true)
+IsCovered (Value.ptr pointer) = pointer.address < 2 ^ 64
+IsCovered Value.unit = Unit
+IsCovered (Value.aggregate _ _ _) = Unit
+IsCovered (Value.any_bytes _ _) = Unit
+IsCovered _ = ⊥
+
+abbrev pub is_pointer : Value → Bool
+is_pointer (Value.ptr _) = true
+is_pointer _ = false
+
+pub record HasSort (ty : Mir.Ty) (value : Value) : Type 0 where
+  pub of_unit : is_unit value ≡ is_unit_type ty
+  pub is_plain : is_compound value ≡ false
+  pub of_pointer : is_pointer value ≡ is_pointer_type ty
+
+-- The word has the operand's bits, unless reading the operand faults.
+abbrev pub IsWordFor : Mir.Operand → Word → Type 0
+IsWordFor (Mir.copy local) word = word ≡ Word.Reg (register_of local)
+IsWordFor (Mir.constant _ bits) word = bits < 2 ^ 64 → word ≡ Word.Imm bits
+
+abbrev pub types_of : Lowering → List Mir.Ty
+types_of pass = map ty_of pass.types
+
+abbrev pub IsSlot : (local total : ℕ) (is_scalar : Bool) (size : ℕ) → List Homes.Piece → Type 0
+IsSlot local _ true size pieces = pieces ≡ [ record { offset = 0; size = size; register = local } ]
+IsSlot local total false size pieces =
+    pieces ≡ take ((size + 7) / 8) [
+      record { offset = 0; size = 8; register = local },
+      record { offset = 8; size = 8; register = local + total },
+    ]
+
+abbrev pub IsInArea : Home → Type 0
+IsInArea home =
+    (start : Addr)
+    → home.source ≡ Source.Memory start
+    → (offset : ℕ) × (start ≡ record { base = Base.Area; index = Index.None; disp = pos offset })
+      × ((0 < home.size) × (offset + home.size < 2 ^ 31))
+
+abbrev pub IsNear : Home → Type 0
+IsNear home =
+    (start : Addr)
+    → home.source ≡ Source.Memory start
+    → (offset : ℕ) × (start ≡ record { base = start.base; index = Index.None; disp = pos offset })
+      × ((0 < home.size) × (offset + home.size < 2 ^ 31))
+
+pub record IsReady (pass : Lowering) : Type 0 where
+  pub has_registers :
+      (2 * length (types_of pass) ≤ pass.reserved) × (pass.reserved ≤ count pass.out)
+  pub has_homes : length pass.homes ≡ length (types_of pass)
+  pub homes : (local : ℕ) (home : Home)
+      → get_elem? pass.homes local ≡ some home
+      → IsValue pass.out home × (home.start ≡ 0) × IsNear home
+  pub are_large : (local : ℕ) (home : Home) (start : Addr)
+      → get_elem? pass.homes local ≡ some home
+      → home.source ≡ Source.Memory start
+      → 16 < home.size
+  -- A local that fits has its own registers, as `new_local` lays them out.
+  pub slots : (local : ℕ) (ty : Mir.Ty) (home : Home)
+      → get_elem? (types_of pass) local ≡ some ty
+      → get_elem? pass.homes local ≡ some home
+      → covers_slot pass.layouts.now ty ≡ true
+      → IsSlot local (length (types_of pass)) (covers_word ty) home.size (pieces_in pass.out home)
+  pub has_table : (table : Reg) → pass.table ≡ Some table → table.id < count pass.out
+  pub has_result : (it : Reg) → pass.result_address ≡ Some it → it.id < count pass.out
+
+-- What no statement's code changes.
+pub record Fixed : Type 0 where
+  pub types : List Ty
+  pub layouts : Layouts
+  pub homes : List Home
+  pub reserved : ℕ
+  pub result_address : prelude-Option Reg
+  pub signatures : Signatures
+  pub generics : Generics
+  pub unread : List Bool
+  pub lent : List Bool
+  pub roots : List (prelude-Option ℕ)
+  pub mirrors : List (prelude-Option ℕ)
+  pub zone : Zone
+  pub ceding : List (prelude-Option Spot)
+
+abbrev pub fixed : Lowering → Fixed
+fixed pass = record {
+  types = pass.types;
+  layouts = pass.layouts.now;
+  homes = pass.homes;
+  reserved = pass.reserved;
+  result_address = pass.result_address;
+  signatures = pass.signatures.now;
+  generics = pass.generics.now;
+  unread = pass.unread;
+  lent = pass.lent;
+  roots = pass.roots;
+  mirrors = pass.mirrors;
+  zone = pass.zone;
+  ceding = pass.ceding;
+}
+
+abbrev pub is_unread : Fixed → (local : ℕ) → Bool
+is_unread basis local = get_or basis.unread local false
+
+abbrev pub is_area : Base → Bool
+is_area Base.Area = true
+is_area _ = false
+
+abbrev pub is_from_own : (local : ℕ) → Option Home → Bool
+is_from_own local (some record { source = Source.Memory record { base = Base.Reg own; .. }; .. }) =
+    eqb own.id local
+is_from_own _ _ = false
+
+-- The parameter is read where its argument is, and its own register has the address.
+abbrev pub stays_in : List Home → (local : ℕ) → Bool
+stays_in homes local = is_from_own local (get_elem? homes local)
+
+abbrev pub is_writable : Zone → Base → Bool
+is_writable _ Base.Area = true
+is_writable zone (Base.Reg register) = eqb register.id zone.anchor.id
+
+abbrev pub is_below : (zone : ℕ) → Addr → Bool
+is_below zone record { base = base; index = Index.None; disp = pos offset } =
+    not (is_area base) || ltb offset zone
+is_below _ _ = false
+
+abbrev pub is_in_zone : (zone : ℕ) → Option Home → Bool
+is_in_zone zone (some record { source = Source.Memory start; .. }) = is_below zone start
+is_in_zone _ _ = false
+
+-- Other locals may use the bytes of its home.
+abbrev pub is_shared_in : Fixed → (local : ℕ) → Bool
+is_shared_in basis local = is_in_zone basis.zone.end (get_elem? basis.homes local)
+
+-- It has a size and no place.
+abbrev pub is_bare : Home → Bool
+is_bare record { source = Source.Pieces run; size = size; .. } = eqb run.len 0 && ltb 16 size
+is_bare _ = false
+
+abbrev pub is_bare_in : Fixed → (local : ℕ) → Bool
+is_bare_in basis local = elim (get_elem? basis.homes local) [
+  | some home ↦ is_bare home
+  | None ↦ false
+]
+
+-- Its own register points to its value, in memory that MIR sees.
+abbrev pub is_lent_in : Fixed → (local : ℕ) → Bool
+is_lent_in basis local =
+    (get_or basis.lent local false || is_bare_in basis local)
+    && not (is_unread basis local)
+    && not (is_shared_in basis local)
+    && ltb local (length basis.homes)
+
+-- It points to storage in the shadow, whose bytes a spare local may have.
+abbrev pub is_rooted_in : Fixed → (local : ℕ) → Bool
+is_rooted_in basis local =
+    elim (get_or basis.roots local None) [ Some _ ↦ true | None ↦ false ]
+    && not (get_or basis.lent local false || is_bare_in basis local)
+    && not (is_shared_in basis local)
+
+abbrev pub is_hidden_in : Fixed → (local : ℕ) → Bool
+is_hidden_in basis local = is_unread basis local || is_rooted_in basis local
+
+-- Only some statements may name it.
+abbrev pub is_special_in : Fixed → (local : ℕ) → Bool
+is_special_in basis local = is_lent_in basis local || is_rooted_in basis local
+
+-- It has no home of its own.
+abbrev pub is_left_out : Fixed → (local : ℕ) → Bool
+is_left_out basis local = is_shared_in basis local || is_bare_in basis local
+
+-- Its value isn't always in a home.
+abbrev pub is_away_in : Fixed → (local : ℕ) → Bool
+is_away_in basis local = is_shared_in basis local || is_special_in basis local
+
+-- The part of the area that its storage takes from the local that fills it.
+abbrev pub cedes_in : Fixed → (pointer : ℕ) → Option Range
+cedes_in basis pointer = elim (get_or basis.ceding pointer None) [
+  | Some spot ↦ cond (is_away_in basis pointer) none (some (range spot.start spot.size))
+  | None ↦ none
+]
+
+abbrev pub is_root_of : Fixed → (pointer spare : ℕ) → Bool
+is_root_of basis pointer spare =
+    elim (get_or basis.roots pointer None) [ Some own ↦ eqb own spare | None ↦ false ]
+    && is_rooted_in basis pointer
+
+-- The pointer to the storage whose bytes the local has. No statement names such a local.
+abbrev pub mirror_in : Fixed → (spare : ℕ) → Option ℕ
+mirror_in basis spare = elim (get_or basis.mirrors spare None) [
+  | Some pointer ↦
+      cond
+        (is_root_of basis pointer spare
+          && is_shared_in basis spare
+          && not (stays_in basis.homes spare))
+        (some pointer) none
+  | None ↦ none
+]
+
+abbrev pub is_spare_in : Fixed → (local : ℕ) → Bool
+is_spare_in basis local = is_some (mirror_in basis local)
+
+-- What only the walk over statements changes.
+pub record Course : Type 0 where
+  pub loans : List Loan
+  pub exits : List Loans
+  pub given : List ℕ
+  pub resume_points : List (prelude-Option Label)
+
+abbrev pub targets_in : Lowering → List Label
+targets_in pass = map (λ it. it.target) pass.exits
+
+-- The loans that hold at each target.
+abbrev pub exits_in : Lowering → List Loans
+exits_in pass = map (λ it. loans_of it.loans) pass.exits
+
+abbrev pub course : Lowering → Course
+course pass = record {
+  loans = pass.loans;
+  exits = exits_in pass;
+  given = pass.given;
+  resume_points = pass.resume_points;
+}
+
+pub record Setting : Type 0 where
+  pub fixed : Fixed
+  pub targets : List Label
+  pub table : prelude-Option Reg
+  pub slots : Slots
+  pub owned : List (ℕ × Ty)
+  pub course : Course
+
+-- What code that builds no table leaves alone.
+abbrev pub setting : Lowering → Setting
+setting pass = record {
+  fixed = fixed pass;
+  targets = targets_in pass;
+  table = pass.table;
+  slots = pass.slots;
+  owned = pass.owned;
+  course = course pass;
+}
+
+abbrev pub Emits : (old new : Lowering) → Fragment → Type 0
+Emits old new Written = (setting new ≡ setting old) × Writes old.out new.out Written
+
+abbrev pub is_open : Mir.Ty → Bool
+is_open (Mir.generic _) = true
+is_open _ = false
+
+abbrev pub word_for : Operand → Word
+word_for (Operand.Copy local) = Word.Reg (register_of local)
+word_for (Operand.Constant _ bits) = Word.Imm bits
+word_for (Operand.WideConstant _ bits) = Word.Imm (bits % 2 ^ 64)
+
+abbrev pub operand_type : List Mir.Ty → Mir.Operand → Mir.Ty
+operand_type types (Mir.copy local) = get_or types local Mir.bool
+operand_type _ (Mir.constant ty _) = ty
+
+abbrev pub second_word : (total : ℕ) → Operand → Word
+second_word total (Operand.Copy local) = Word.Reg (register_of (local + total))
+second_word _ _ = Word.Imm 0
+
+abbrev pub pair_for : (total : ℕ) → Operand → Long
+pair_for total source = record { low = word_for source; high = second_word total source }
+
+mod _ (layouts : Layouts) where
+  abbrev pub shape_size : prelude-Option ShapeId → ℕ
+  shape_size (Some shape) = ((answers_of layouts).layout shape).size
+  shape_size None = 0
+
+  abbrev pub words_in : Mir.Ty → ℕ
+  words_in (Mir.generic index) = (shape_size ((answers_of layouts).shape (Ty.Term index)) + 7) / 8
+  words_in ty = cond (is_unit_type ty) 0 1
+
+  abbrev pub words_for : List Mir.Ty → List Operand → List Word
+  words_for _ [] = []
+  words_for types (first ∷ rest) =
+      take (words_in (operand_type types (operand_of first)))
+        [ word_for first, second_word (length types) first ]
+      ++ words_for types rest
+
+  abbrev pub registers_for : List Mir.Ty → (local : ℕ) → List Reg
+  registers_for types local =
+      take (words_in (get_or types local Mir.bool))
+        [ register_of local, register_of (local + length types) ]

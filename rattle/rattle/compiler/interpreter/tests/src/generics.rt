@@ -1,0 +1,699 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Generic code, witnesses, `dyn` and statics.
+//!
+//! ```text
+//! trait Shape { fn area(&self) -> u64; fn measure<U>() -> usize; }
+//! struct DynBox { data: *mut (), table: &Table }
+//! struct Pair<T>(T, T);
+//! struct Ring<T, const N: usize> { start: u8, items: [T; N] }
+//! struct Endless(Endless);
+//! impl Shape for u64 { .. }  // "Square", which has that side
+//! impl<T: Shape> Shape for Pair<T> { .. }  // "PairShape"
+//! ```
+
+use crate::build::*;
+use interpreter::{Fault, Options, Outcome, Program};
+use mir::GenericArg::{FromTable, Known, TablePart};
+use mir::ImplConstant::{ConstParameter, Forwarded, InStatic};
+use mir::{
+    AbortKind, BinaryOp, Constant, ConstantBuf, Declaration, FunctionRef, GenericArg, Generics,
+    Impl, ImplConstant, Intrinsic, List, Method, MethodBuf, Operand, Rvalue, Statement, Static,
+    Term, TermIndex, Ty,
+};
+
+const T: Ty = Ty::Term(0);
+
+const AREA: u32 = 0;
+
+const MEASURE: u32 = 1;
+
+const OVERFLOW: Outcome = Outcome::Aborted(AbortKind::TypeOverflow);
+
+fn method<'a>(witness: GenericArg, index: u32, generic_args: &'a [GenericArg]) -> FunctionRef<'a> {
+    FunctionRef::Method(witness, id("Shape"), index, List::new(generic_args))
+}
+
+fn named<'a>(name: &str, arguments: &'a [TermIndex]) -> Term<'a> {
+    Term::Named(id(name), List::new(arguments))
+}
+
+/// `fn erase<T: Shape>(value: T) -> Box<dyn Shape>`
+fn erase() -> Code {
+    let mut f = Code::generic("erase", 2, Ty::Term(2));
+    let dyn_box = f.ty(named("DynBox", &[]));
+    let value = f.parameter(T);
+    let size = f.bind(U64, Rvalue::SizeOf(T));
+    let contents = f.intrinsic(Ty::RawPointer, Intrinsic::MapPages, &[size]);
+    f.store(contents, T, value);
+    let table = f.bind(Ty::NonNull, Rvalue::TablePointer(1));
+    let boxed = f.construct(dyn_box, 0, &[contents, table]);
+    f.returns(boxed);
+    f
+}
+
+/// `fn consume(boxed: Box<dyn Shape>) -> u64 { boxed.area() }`
+fn consume() -> Code {
+    let mut f = Code::new("consume", U64);
+    let dyn_box = f.ty(named("DynBox", &[]));
+    let boxed = f.parameter(dyn_box);
+    let contents = f.bind(Ty::NonNull, Rvalue::Extract(boxed, 0, 0));
+    let table = f.bind(Ty::NonNull, Rvalue::Extract(boxed, 0, 1));
+    let area = f.call(U64, method(FromTable(table), AREA, &[]), &[contents]);
+    let size = f.bind(U64, Rvalue::SizeFrom(TablePart(table, 0)));
+    f.intrinsic(Ty::Unit, Intrinsic::UnmapPages, &[contents, size]);
+    f.returns(area);
+    f
+}
+
+fn square_area() -> Code {
+    let mut f = Code::new("square_area", U64);
+    let shape = f.parameter(Ty::NonNull);
+    let side = f.load(shape, U64);
+    let area = f.binary(MUL, side, side);
+    f.returns(area);
+    f
+}
+
+fn pair_area() -> Code {
+    let mut f = Code::generic("pair_area", 2, U64);
+    let pair = f.ty(named("Pair", &[0]));
+    let shape = f.parameter(Ty::NonNull);
+    let (first, second) = (f.field(shape, pair, 0, 0), f.field(shape, pair, 0, 1));
+    let a = f.call(U64, method(Known(1), AREA, &[]), &[first]);
+    let b = f.call(U64, method(Known(1), AREA, &[]), &[second]);
+    let area = f.binary(ADD, a, b);
+    f.returns(area);
+    f
+}
+
+/// `fn measure<U>() -> usize { size_of::<U>() }`
+fn pair_measure() -> Code {
+    let mut f = Code::generic("pair_measure", 3, U64);
+    let size = f.bind(U64, Rvalue::SizeOf(Ty::Term(2)));
+    f.returns(size);
+    f
+}
+
+/// Polymorphic recursion, which has a meaning but endlessly many instances:
+///
+/// ```text
+/// fn grow<T: Shape>(value: T, n: u64) -> Box<dyn Shape> {
+///     if n == 0 { erase(value) } else { grow(Pair(value, value), n - 1) }
+/// }
+/// ```
+fn grow() -> Code {
+    let mut f = Code::generic("grow", 2, Ty::Term(2));
+    let dyn_box = f.ty(named("DynBox", &[]));
+    let (pair, pair_shape) = (f.named("Pair", &[0]), f.witness("PairShape", &[0, 1]));
+    let (value, n) = (f.parameter(T), f.parameter(U64));
+    f.begin(Scope::IfEqual(n, 0));
+    let erased = f.call(dyn_box, function("erase", &[Known(0), Known(1)]), &[value]);
+    f.returns(erased);
+    f.end();
+    let doubled = f.construct(Ty::Term(pair), 0, &[value, value]);
+    let smaller = f.binary(SUB, n, long(1));
+    let grown = f.call(
+        dyn_box,
+        function("grow", &[Known(pair), Known(pair_shape)]),
+        &[doubled, smaller],
+    );
+    f.returns(grown);
+    f
+}
+
+/// Each method gets all of the impl's arguments, and its one part is its last term.
+pub fn declare_impl(program: &mut Program, name: &str, generics: Generics<'_>, functions: &[&str]) {
+    let arguments: Vec<TermIndex> = (0..generics.parameter_count).collect();
+    let mut methods = MethodBuf::new();
+    for function in functions {
+        methods.push(&Method {
+            function: id(function),
+            arguments: List::new(&arguments),
+        });
+    }
+
+    let count = u32::try_from(generics.terms.len()).expect("too many terms");
+    let parts = [
+        generics
+            .parameter_count
+            .saturating_add(count)
+            .saturating_sub(1),
+    ];
+    let item = Impl {
+        trait_id: id("Shape"),
+        generics,
+        parts: List::new(&parts),
+        constants: List::empty(),
+        methods: methods.as_list(),
+    };
+    declare(program, name, Declaration::Impl(item));
+}
+
+fn declare_types(program: &mut Program) {
+    declare_type(
+        program,
+        "DynBox",
+        over(0, &[]),
+        &[&[Ty::NonNull, Ty::NonNull]],
+    );
+    declare_type(program, "Pair", over(1, &[]), &[&[T, T]]);
+    declare_type(
+        program,
+        "Ring",
+        over(2, &[Term::Array(0, 1)]),
+        &[&[U8, Ty::Term(2)]],
+    );
+    declare_type(
+        program,
+        "Endless",
+        over(0, &[named("Endless", &[])]),
+        &[&[T]],
+    );
+}
+
+fn linked(main: Code) -> Program {
+    let mut program = link(vec![
+        main,
+        erase(),
+        consume(),
+        square_area(),
+        pair_area(),
+        pair_measure(),
+        grow(),
+    ]);
+    declare_types(&mut program);
+    declare_impl(
+        &mut program,
+        "Square",
+        over(0, &[Term::Type(U64)]),
+        &["square_area"],
+    );
+    declare_impl(
+        &mut program,
+        "PairShape",
+        over(2, &[named("Pair", &[0])]),
+        &["pair_area", "pair_measure"],
+    );
+    program
+}
+
+const SIDE: GenericArg = Known(0);
+
+const SQUARE: GenericArg = Known(1);
+
+const PAIR_SHAPE: TermIndex = 2;
+
+const SHORT: GenericArg = Known(3);
+
+const DYN_BOX: Ty = Ty::Term(4);
+
+/// A `main` with the terms that those constants name.
+fn start() -> Code {
+    let mut f = Code::new("main", U64);
+    let (side, square) = (f.term(Term::Type(U64)), f.witness("Square", &[]));
+    f.witness("PairShape", &[side, square]);
+    f.term(Term::Type(U16));
+    f.named("DynBox", &[]);
+    f
+}
+
+fn calling(mut f: Code, callee: FunctionRef<'_>, arguments: &[Operand]) -> Program {
+    let number = f.call(U64, callee, arguments);
+    f.returns(number);
+    linked(f)
+}
+
+#[test]
+#[unconfined]
+fn polymorphic_recursion() {
+    let mut f = start();
+    let boxed = f.call(
+        DYN_BOX,
+        function("grow", &[SIDE, SQUARE]),
+        &[long(3), long(2)],
+    );
+    gives(&calling(f, function("consume", &[]), &[boxed]), 36);
+}
+
+/// Puts the table of `Pair<u64>` in local 0, and then calls something.
+fn with_a_table(callee: FunctionRef<'_>) -> Program {
+    let mut f = start();
+    f.bind(Ty::NonNull, Rvalue::TablePointer(PAIR_SHAPE));
+    calling(f, callee, &[])
+}
+
+#[test]
+#[unconfined]
+fn generic_methods() {
+    let (witness, table) = (Known(PAIR_SHAPE), FromTable(Operand::Copy(0)));
+    gives(&with_a_table(method(witness, MEASURE, &[SHORT])), 2);
+    gives(&with_a_table(method(table, MEASURE, &[SHORT])), 2);
+    faults(
+        &with_a_table(FunctionRef::Method(witness, id("Other"), MEASURE, List::new(&[SHORT]))),
+        Fault::UnknownMethod,
+    );
+}
+
+#[test]
+#[unconfined]
+fn a_witness_that_lacks_arguments_has_no_methods() {
+    let mut f = start();
+    let partial = Known(f.witness("PairShape", &[]));
+    faults(
+        &calling(f, method(partial, MEASURE, &[SHORT]), &[]),
+        Fault::UnknownMethod,
+    );
+}
+
+#[test]
+#[unconfined]
+fn a_table_is_no_generic_argument() {
+    let (witness, table) = (Known(PAIR_SHAPE), FromTable(Operand::Copy(0)));
+    gives(
+        &with_a_table(function("pair_measure", &[SIDE, witness, SHORT])),
+        2,
+    );
+    faults(
+        &with_a_table(function("pair_measure", &[SIDE, table, SHORT])),
+        Fault::InvalidGenericArgument,
+    );
+}
+
+/// `size_of::<Ring<u16, 3>>() * 3`
+#[test]
+#[unconfined]
+fn const_arguments() {
+    let mut f = Code::new("main", U64);
+    let (item, count) = (f.term(Term::Type(U16)), f.term(Term::Const(3)));
+    let ring = f.ty(named("Ring", &[item, count]));
+    let (size, n) = (
+        f.bind(U64, Rvalue::SizeOf(ring)),
+        f.bind(U64, Rvalue::ConstValue(count)),
+    );
+    let product = f.binary(MUL, size, n);
+    f.returns(product);
+    gives(&linked(f), 24);
+}
+
+/// `impl Family for Rings { type Of<T> = Ring<T, 3>; }`, and the size of its `Of<u16>`.
+#[test]
+#[unconfined]
+fn generic_associated_types() {
+    let mut f = Code::new("main", U64);
+    let (rings, item) = (f.witness("Rings", &[]), f.term(Term::Type(U16)));
+    let of = f.term(Term::Part(rings, 0));
+    let applied = f.term(Term::Apply(of, List::new(&[item])));
+    let ring = f.ty(Term::Part(applied, 0));
+    let size = f.bind(U64, Rvalue::SizeOf(ring));
+    f.returns(size);
+
+    let mut program = linked(f);
+    declare_impl(
+        &mut program,
+        "Rings",
+        over(0, &[Term::Impl(id("Of"), List::new(&[]))]),
+        &[],
+    );
+    declare_impl(
+        &mut program,
+        "Of",
+        over(1, &[Term::Const(3), named("Ring", &[0, 1])]),
+        &[],
+    );
+    gives(&program, 8);
+}
+
+/// ```text
+/// impl Family for Once { type Of<T> = Marker<T>; }
+/// impl<F: Family> Family for Twice<F> { type Of<T> = F::Of<F::Of<T>>; }
+/// fn measure<F: Family>() -> usize { size_of::<F::Of<u16>>() }
+/// ```
+#[unconfined]
+fn measuring_twice(levels: u32) -> Vec<Outcome> {
+    let mut measure = Code::generic("measure", 1, U64);
+    let (of, item) = (
+        measure.term(Term::Part(0, 0)),
+        measure.term(Term::Type(U16)),
+    );
+    let applied = measure.term(Term::Apply(of, List::new(&[item])));
+    let nested = measure.ty(Term::Part(applied, 0));
+    let size = measure.bind(U64, Rvalue::SizeOf(nested));
+    measure.returns(size);
+
+    let mut f = Code::new("main", U64);
+    let mut family = f.witness("Once", &[]);
+    for _ in 0..levels {
+        family = f.witness("Twice", &[family]);
+    }
+    let size = f.call(U64, function("measure", &[Known(family)]), &[]);
+    f.returns(size);
+
+    let mut program = link(vec![f, measure]);
+    declare_type(&mut program, "Marker", over(1, &[]), &[&[]]);
+    let (once, twice) = (
+        [Term::Impl(id("OnceOf"), List::new(&[]))],
+        [Term::Impl(id("TwiceOf"), List::new(&[0]))],
+    );
+    declare_impl(&mut program, "Once", over(0, &once), &[]);
+    declare_impl(
+        &mut program,
+        "OnceOf",
+        over(1, &[named("Marker", &[0])]),
+        &[],
+    );
+    declare_impl(&mut program, "Twice", over(1, &twice), &[]);
+    let both = [
+        Term::Part(0, 0),
+        Term::Apply(2, List::new(&[1])),
+        Term::Part(3, 0),
+        Term::Apply(2, List::new(&[4])),
+        Term::Part(5, 0),
+    ];
+    declare_impl(&mut program, "TwiceOf", over(2, &both), &[]);
+    outcomes(&program, Options::new(), 1)
+}
+
+#[test]
+#[unconfined]
+fn an_associated_type_may_have_too_many_parts() {
+    assert!(measuring_twice(8) == vec![Outcome::Returned(0)]);
+    assert!(measuring_twice(50) == vec![Outcome::Aborted(AbortKind::TableOverflow)]);
+}
+
+/// Opens the table of `Pair<u64>` as this trait, and copies a value of the type that it hides. Then
+/// it may open the table again, and read that variable.
+fn opening(name: &str, is_reopened: bool) -> Program {
+    let mut f = start();
+    let table = f.bind(Ty::NonNull, Rvalue::TablePointer(PAIR_SHAPE));
+    let (page, size) = (f.map_pages(16), f.variable(U64));
+    let (witness, hidden, value) = (5, Ty::Term(6), Operand::Copy(3));
+
+    f.begin(Scope::Witness(table, id(name), witness));
+    f.set(value, Rvalue::Load(at(page, hidden)));
+    f.set(size, Rvalue::SizeOf(hidden));
+    f.end();
+    if is_reopened {
+        f.begin(Scope::Witness(table, id(name), witness));
+        f.store(page, hidden, value);
+    }
+    f.returns(size);
+    linked(f)
+}
+
+#[test]
+#[unconfined]
+fn a_dyn_is_opened_for_one_scope() {
+    gives(&opening("Shape", false), 16);
+    faults(&opening("Shape", true), Fault::UnassignedLocal(3));
+    faults(&opening("Other", false), Fault::InvalidGenericArgument);
+}
+
+/// Compares the table of `Pair<u64>` with a witness, in a program whose `Any` has this name.
+fn compare_ids(other: GenericArg, any_trait: &str) -> Program {
+    let mut f = start();
+    let table = f.bind(Ty::NonNull, Rvalue::TablePointer(PAIR_SHAPE));
+    let is_same = f.bind(Ty::Bool, Rvalue::IsSame(FromTable(table), other));
+    let number = f.bind(U64, Rvalue::Cast(Ty::Bool, U64, is_same));
+    f.returns(number);
+
+    let mut program = linked(f);
+    program.set_any_trait(id(any_trait));
+    program
+}
+
+#[test]
+#[unconfined]
+fn only_witnesses_of_any_compare() {
+    gives(&compare_ids(Known(PAIR_SHAPE), "Shape"), 1);
+    gives(&compare_ids(SQUARE, "Shape"), 0);
+    faults(&compare_ids(SQUARE, "Any"), Fault::InvalidGenericArgument);
+}
+
+/// Reads a constant of `Wrapper<Base, 3>`, which has one of each kind.
+fn reading_constant(name: &str, index: u32) -> Program {
+    let mut f = Code::new("main", U64);
+    let (base, count) = (f.witness("Base", &[]), f.term(Term::Const(3)));
+    let (wrapper, value) = (f.witness("Wrapper", &[base, count]), f.variable(U64));
+    f.push(Statement::ReadConstant(local(value), Known(wrapper), id(name), index));
+    f.returns(value);
+
+    let mut program = linked(f);
+    declare_static(&mut program, "FIVE", U64, Constant::Scalar(U64, 5), false);
+    declare_static(&mut program, "SEVEN", U64, Constant::Scalar(U64, 7), false);
+    declare_constants(&mut program, "Base", 0, &[InStatic(id("SEVEN"))]);
+    declare_constants(
+        &mut program,
+        "Wrapper",
+        2,
+        &[
+            InStatic(id("FIVE")),
+            Forwarded(0, id("Base"), 0),
+            ConstParameter(1),
+        ],
+    );
+    program
+}
+
+/// The impl's trait has the same name.
+fn declare_constants(
+    program: &mut Program,
+    name: &str,
+    parameter_count: u32,
+    constants: &[ImplConstant],
+) {
+    let item = Impl {
+        trait_id: id(name),
+        generics: over(parameter_count, &[]),
+        parts: List::empty(),
+        constants: List::new(constants),
+        methods: List::empty(),
+    };
+    declare(program, name, Declaration::Impl(item));
+}
+
+#[test]
+#[unconfined]
+fn associated_constants() {
+    gives(&reading_constant("Wrapper", 0), 5);
+    gives(&reading_constant("Wrapper", 1), 7);
+    gives(&reading_constant("Wrapper", 2), 3);
+    faults(&reading_constant("Wrapper", 3), Fault::UnknownConstant);
+    faults(&reading_constant("Base", 0), Fault::UnknownConstant);
+}
+
+#[test]
+#[unconfined]
+fn a_term_with_no_value_aborts() {
+    let mut f = start();
+    f.term(Term::Part(PAIR_SHAPE, 1));
+    ends(&linked(f), &[OVERFLOW]);
+}
+
+/// What is printed before the abort, if the type with no layout is a local's or a later storage's.
+#[unconfined]
+fn printed_first(is_local: bool) -> Vec<u8> {
+    let mut f = Code::new("main", U64);
+    let endless = f.ty(named("Endless", &[]));
+    let buffer = f.map_pages(1);
+    f.system_call("write", &[long(1), buffer, long(1)]);
+    if is_local {
+        f.variable(endless)
+    } else {
+        f.storage(endless)
+    };
+
+    let run = linked(f).run(id("main"), &[], &Options::new());
+    assert_eq!(run.outcome(), OVERFLOW);
+    run.stdout().to_vec()
+}
+
+#[unconfined]
+#[test]
+fn a_local_overflows_at_entry_and_storage_at_its_use() {
+    assert_eq!(printed_first(true).len(), 0);
+    assert_eq!(printed_first(false).len(), 1);
+}
+
+/// Passes this argument for a `u64`, to a function with a local of this type.
+fn entering(argument: Operand, term: Term<'_>) -> Program {
+    let mut callee = Code::new("callee", U64);
+    callee.parameter(U64);
+    let ty = callee.ty(term);
+    callee.variable(ty);
+
+    let mut f = Code::new("main", U64);
+    f.call(U64, function("callee", &[]), &[argument]);
+    link(vec![f, callee])
+}
+
+#[test]
+#[unconfined]
+fn entry_checks_terms_then_arguments_then_layouts() {
+    ends(&entering(UNIT, Term::Part(9, 0)), &[OVERFLOW]);
+    faults(
+        &entering(UNIT, Term::FixedSimd(U8, 3)),
+        Fault::WrongArguments,
+    );
+    ends(&entering(long(0), Term::FixedSimd(U8, 3)), &[OVERFLOW]);
+}
+
+fn declare_static(
+    program: &mut Program,
+    name: &str,
+    ty: Ty,
+    initial: Constant<'_>,
+    writable: bool,
+) {
+    let terms = [
+        Term::Type(U64),
+        Term::Impl(id("Square"), List::new(&[])),
+        named("DynBox", &[]),
+    ];
+    let item = Static {
+        id: id(name),
+        terms: List::new(&terms),
+        ty,
+        initial,
+        writable,
+    };
+    declare(program, name, Declaration::Static(item));
+}
+
+/// ```text
+/// static SHAPE: &dyn Shape = &SIDE;
+/// static SIDE: u64 = 5;
+/// fn main() -> u64 { SIDE += 1; SHAPE.area() }
+/// ```
+fn bump_side(is_writable: bool) -> Program {
+    let mut f = start();
+    let side = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("SIDE")));
+    let old = f.load(side, U64);
+    let new = f.binary(ADD, old, long(1));
+    f.store(side, U64, new);
+    let pointer = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("SHAPE")));
+    let shape = f.load(pointer, DYN_BOX);
+    let contents = f.bind(Ty::NonNull, Rvalue::Extract(shape, 0, 0));
+    let table = f.bind(Ty::NonNull, Rvalue::Extract(shape, 0, 1));
+    let mut program = calling(f, method(FromTable(table), AREA, &[]), &[contents]);
+
+    let mut fields = ConstantBuf::new();
+    fields.push(&Constant::Static(id("SIDE"), 0));
+    fields.push(&Constant::Table(1));
+    declare_static(
+        &mut program,
+        "SHAPE",
+        Ty::Term(2),
+        Constant::Aggregate(Ty::Term(2), 0, fields.as_constants()),
+        false,
+    );
+    declare_static(
+        &mut program,
+        "SIDE",
+        U64,
+        Constant::Scalar(U64, 5),
+        is_writable,
+    );
+    program
+}
+
+#[test]
+#[unconfined]
+fn statics() {
+    gives(&bump_side(true), 36);
+    faults(&bump_side(false), Fault::ReadOnly);
+
+    let mut twice = bump_side(true);
+    declare_static(&mut twice, "SIDE", U64, Constant::Scalar(U64, 5), true);
+    faults(&twice, Fault::DuplicateStatic(id("SIDE")));
+}
+
+#[test]
+#[unconfined]
+fn a_static_may_be_too_large() {
+    let terms = [Term::FixedArray(U8, 1 << 31)];
+    let item = Static {
+        id: id("HUGE"),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial: Constant::Scalar(U8, 0),
+        writable: false,
+    };
+    let mut program = linked(start());
+    declare(&mut program, "HUGE", Declaration::Static(item));
+    ends(&program, &[Outcome::NoRoomForStatic(id("HUGE"))]);
+}
+
+fn with_zeros(element: Ty, count: u64) -> Program {
+    let (mut zero, mut array) = (ConstantBuf::new(), ConstantBuf::new());
+    zero.push(&Constant::Scalar(element, 0));
+    array.push_repeat(Ty::Term(0), count, &mut zero);
+
+    let mut f = start();
+    f.returns(long(1));
+    let (mut program, terms) = (linked(f), [Term::FixedArray(element, count)]);
+    for initial in array.as_constants() {
+        let item = Static {
+            id: id("ZEROS"),
+            terms: List::new(&terms),
+            ty: Ty::Term(0),
+            initial,
+            writable: false,
+        };
+        declare(&mut program, "ZEROS", Declaration::Static(item));
+    }
+    program
+}
+
+#[test]
+#[unconfined]
+fn a_static_may_repeat_too_often() {
+    gives(&with_zeros(U8, 1000), 1);
+    gives(&with_zeros(Ty::Unit, 1 << 40), 1);
+    ends(&with_zeros(U8, 1 << 29), &[Outcome::NoRoomForArray]);
+}
+
+#[test]
+#[unconfined]
+fn a_table_has_one_address_within_a_static() {
+    let mut f = Code::new("main", Ty::Bool);
+    let first = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("TABLES")));
+    let second = f.map_address(first, ADD, 8);
+    let (a, b) = (f.load(first, U64), f.load(second, U64));
+    let is_same = f.bind(Ty::Bool, Rvalue::Binary(BinaryOp::Eq, U64, a, b));
+    f.returns(is_same);
+
+    let mut fields = ConstantBuf::new();
+    fields.push(&Constant::Table(1));
+    fields.push(&Constant::Table(1));
+    let mut program = linked(f);
+    declare_static(
+        &mut program,
+        "TABLES",
+        Ty::Term(2),
+        Constant::Aggregate(Ty::Term(2), 0, fields.as_constants()),
+        false,
+    );
+    gives(&program, 1);
+}
+
+/// `static ERASE: fn(u64) -> Box<dyn Shape> = erase::<u64>;`
+#[test]
+#[unconfined]
+fn a_generic_function_in_one_word() {
+    let mut f = start();
+    let pointer = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("ERASE")));
+    let erase = f.load(pointer, Ty::NonNull);
+    let boxed = f.call(DYN_BOX, FunctionRef::Indirect(erase), &[long(4)]);
+
+    let mut program = calling(f, function("consume", &[]), &[boxed]);
+    declare_static(
+        &mut program,
+        "ERASE",
+        Ty::NonNull,
+        Constant::Function(id("erase"), List::new(&[0, 1])),
+        false,
+    );
+    gives(&program, 16);
+}

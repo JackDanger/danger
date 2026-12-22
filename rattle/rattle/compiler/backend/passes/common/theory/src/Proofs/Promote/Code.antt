@@ -1,0 +1,731 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the code that gathers, scatters and starts a part does. None of it performs an operation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, as_bits, concrete, gives, has_type
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use Flow, normally, run_action, run_body
+from RattleDenotation.Expressions use Locals, evaluate, read, scalar_value, update
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use has_overlaid_fields, layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Rvalue, Ty, assign, constant, construct, copy, extract, operand, skip,
+    u32, variant_of, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Value, Values, aggregate, fits, from_values, int, next_value, no_values, to_values, uninit
+from RattleMirOptimizer.Promote.Parts use
+    Constructs, Fits, ForEach, ForFields, ForVariants, Gathers, HasNoPlace, HasType, Initializes,
+    IsBelow, NewLocals, Part, Scatters, TagFits, Uses, arm_for, field_type, field_types, no_part,
+    split, stays, variant_count, whole, with_tag
+from RattleMirOptimizer.Proofs.Locals.Aggregates use aggregate_not_overlaid, aggregate_type
+from RattleMirOptimizer.Proofs.Promote.Assignments use
+    IsPlain, accepts, assigning, both_hold, run_body-append, run_body-assign, update-other,
+    update-same
+from RattleMirOptimizer.Proofs.Promote.Branches use one_switch_runs, tag_bits
+from RattleMirOptimizer.Proofs.Promote.Fields use
+    FieldValues, IsLaid, are_typed, enum_facts, field_facts, is_typed, some_found, split_is_named,
+    taken_apart
+from RattleMirOptimizer.Proofs.Promote.Holding use
+    Holds, IsActive, Moment, Site, TagHolds, field_site, moment, still_holds, tag_in, value_in
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Below : (floor : Local) (old new : Locals) → Type 0
+Below floor old new = (x : Local) → x < floor → new x ≡ old x
+
+read_below : (context : Context) (source : Operand) (floor : Local) (old new : Locals)
+    → IsBelow source floor
+    → Below floor old new
+    → read context new source ≡ read context old source
+read_below _ (copy x) _ _ _ early same = same x early
+read_below _ (constant _ _) _ _ _ _ _ = refl
+
+pub record Runs (frame : NewLocals) (code : Body) (before after : Locals) : Type 0 where
+  pub path : run_body frame.context frame.types code before ≡ pure (normally after)
+
+mod _ {frame : NewLocals} where
+  pub runs_skip : {locals : Locals} → Runs frame skip locals locals
+  runs_skip = record { path = refl }
+
+  runs_as : {code other : Body} {before after : Locals}
+      → code ≡ other
+      → Runs frame other before after
+      → Runs frame code before after
+  runs_as {before} {after} e = subst⁻¹ (λ it. Runs frame it before after) e
+
+  pub runs_first : {first : Body} {before after : Locals} (rest : Body)
+      → Runs frame first before after
+      → run_body frame.context frame.types (append first rest) before
+        ≡ run_body frame.context frame.types rest after
+  runs_first {first} {before} rest runs =
+      rw (run_body-append frame.context frame.types first rest before, runs.path, pure-bind)
+
+  pub runs_both : {first rest : Body} {a b c : Locals}
+      → Runs frame first a b
+      → Runs frame rest b c
+      → Runs frame (append first rest) a c
+  runs_both {rest} p q = record { path = runs_first rest p ∙ q.path }
+
+  pub runs_assign : (x : Local) (e : Rvalue) (locals : Locals) (value : Value)
+      → IsPlain frame.context frame.types e
+      → evaluate frame.context locals e ≡ gives value
+      → accepts frame.context frame.types x value ≡ true
+      → Runs frame (assign x e ⨾ skip) locals (update locals x value)
+  runs_assign x e locals value quiet evaluates typed = record {
+    path =
+        run_body-assign frame.context frame.types x e skip locals quiet
+        ∙ ap (λ action. run_action action >>= assigning frame.context frame.types locals x skip)
+            evaluates
+        ∙ pure-bind value (assigning frame.context frame.types locals x skip)
+        ∙ ap
+            (λ b.
+              cond {A = Code Flow} b (pure (normally (update locals x value)))
+                (node RattleTrees.Node.fault))
+            typed;
+  }
+
+mod _ (frame : NewLocals) where
+  abbrev declarations : Declarations
+  declarations = frame.context.declarations
+
+  pub accepted : (x : Local) (ty : Concrete) (value : Value)
+      → HasType frame x ty
+      → is_typed declarations ty value ≡ true
+      → accepts frame.context frame.types x value ≡ true
+  accepted _ _ _ has typed = rw has typed
+
+  tag_is_typed : (variant : ℕ)
+      → variant < 2 ^ 32
+      → is_typed declarations (scalar (Ty.int u32)) (int u32 (pos variant)) ≡ true
+  tag_is_typed variant small = grind_qf only small
+
+  -- The code for the value's own variant runs.
+  in_variant :
+      (tag : Option Local) (ty : Concrete) (Own : ℕ → Body → Type 0) (code : Body) (variant : ℕ)
+      → TagFits frame tag ty
+      → variant < variant_count declarations ty
+      → ForVariants frame tag ty Own code
+      → (own : Body) × Own variant own
+        × ((before after : Locals)
+            → ((x : Local) → tag ≡ some x → before x ≡ some (int u32 (pos variant)))
+            → Runs frame own before after
+            → Runs frame code before after)
+  in_variant none _ Own code variant one exists it = (code,
+      subst (λ n. Own n code) (let e : 0 ≡ variant = omega only (one, exists) in e) it,
+      λ _ _ _ runs. runs)
+  in_variant (some tag) ty _ _ variant (enum, _) exists (arms, e, each) = (arm_for arms variant,
+      each variant exists,
+      λ before _ holds runs. runs_as e (record {
+        path =
+            one_switch_runs frame.context frame.types before (copy tag) arms variant (
+              ap (λ it. bind it as_bits) (holds tag refl)
+              ∙ tag_bits variant (omega only (exists, (enum_facts declarations ty enum).1)))
+            ∙ runs.path;
+      }))
+
+  all_typed : (at : ℕ → Concrete → Option Value) (types : List Concrete) (values : Values)
+      → ((i : ℕ) (ty : Concrete) (value : Value)
+          → get_elem? types i ≡ some ty
+          → at i ty ≡ some value
+          → is_typed declarations ty value ≡ true)
+      → FieldValues at types values
+      → are_typed declarations types values ≡ true
+  all_typed _ [] no_values _ _ = refl
+  all_typed at (ty ∷ types) (next_value value values) each found =
+      rw (all_typed (λ i. at (suc i)) types values (λ i. each (suc i)) found.1,
+        each 0 ty value refl found.0)
+  all_typed _ _ _ _ found = absurd found
+
+  pub one_typed :
+      (at : ℕ → Concrete → Option Value) (types : List Concrete) (values : Values) (i : ℕ)
+      (ty : Concrete)
+      → FieldValues at types values
+      → are_typed declarations types values ≡ true
+      → get_elem? types i ≡ some ty
+      → (value : Value) × (get_elem? (from_values values) i ≡ some value)
+        × (at i ty ≡ some value)
+        × (is_typed declarations ty value ≡ true)
+  one_typed _ [] _ _ ty _ _ has = absurd (none-ne-some ty has)
+  one_typed _ (_ ∷ _) no_values _ _ found _ _ = absurd found
+  one_typed at (first ∷ types) (next_value value values) zero ty found typed has =
+      let e = sym (some-injective first ty has) in
+      (value, refl, ap (at 0) e ∙ found.0,
+        ap (λ it. is_typed declarations it value) e
+          ∙ (both_hold (is_typed declarations first value) (are_typed declarations types values)
+              typed).0)
+  one_typed at (first ∷ types) (next_value value values) (suc i) ty found typed has =
+      one_typed (λ i. at (suc i)) types values i ty found.1
+        (both_hold (is_typed declarations first value) (are_typed declarations types values)
+          typed).1
+        has
+
+  pub extracted :
+      (locals : Locals) (source : Operand) (ty : Concrete) (variant i : ℕ) (values : Values)
+      (field : Value)
+      → read frame.context locals source ≡ some (aggregate ty variant values)
+      → get_elem? (from_values values) i ≡ some field
+      → evaluate frame.context locals (extract source variant i) ≡ gives field
+  extracted _ _ _ variant _ _ _ reads has =
+      let same : eqb variant variant ≡ true = grind_qf only (refl {a = variant}) in
+      simp (reads, same, has)
+
+  -- ---- Putting a value together
+
+  mod _ (base : Locals) where
+    abbrev Gives : (floor : Local) → Value → Operand → Body → Type 0
+    Gives floor value result code =
+        (before : Locals)
+        → Below frame.scratch base before
+        → (after : Locals) × Runs frame code before after
+          × Below floor before after
+          × (read frame.context after result ≡ some value)
+
+    abbrev pub Assigns : (floor : Local) → Value → Local → Body → Type 0
+    Assigns floor value target code =
+        (before : Locals)
+        → Below frame.scratch base before
+        → (after : Locals) × Runs frame code before (update after target value)
+          × Below floor before after
+
+    in_local : (floor x : Local) (value : Value) (result : Operand) (code : Body)
+        → result ≡ copy x
+        → floor ≤ x
+        → Assigns floor value x code
+        → Gives floor value result code
+    in_local floor x value _ _ e late assigns before same =
+        let (after, runs, kept) = assigns before same in
+        (update after x value, runs,
+          λ y early.
+            update-other after x y value (λ is. omega only (is, early, late)) ∙ kept y early,
+          ap (read frame.context (update after x value)) e ∙ update-same after x x value refl)
+
+    fields_given :
+        (Own : ℕ → Concrete → Local → Operand → Body → Type 0) (at : ℕ → Concrete → Option Value)
+        (types : List Concrete) (values : Values) (results : List Operand) (floor : Local)
+        (code : Body)
+        → ((i : ℕ) (ty : Concrete) (floor : Local) (value : Value) (result : Operand) (own : Body)
+            → get_elem? types i ≡ some ty
+            → at i ty ≡ some value
+            → frame.scratch ≤ floor
+            → Own i ty floor result own
+            → Gives floor value result own)
+        → frame.scratch ≤ floor
+        → FieldValues at types values
+        → ForFields frame Own types floor results code
+        → (before : Locals) → Below frame.scratch base before
+        → (after : Locals) × Runs frame code before after
+          × Below floor before after
+          × (traverse (read frame.context after) results ≡ some (from_values values))
+    fields_given _ _ [] no_values [] _ _ _ _ _ e before _ =
+        (before, runs_as e runs_skip, λ _ _. refl, refl)
+    fields_given Own at (ty ∷ types) (next_value value values) (result ∷ results) floor _ each late
+          found (own, later, higher, first, rises, below, rest, e) before same =
+        let (middle, runs, kept, reads) =
+          each 0 ty floor value result own refl found.0 late first before same in
+        let (after, more, still, others) =
+          fields_given (λ i. Own (suc i)) (λ i. at (suc i)) types values results higher later
+            (λ i. each (suc i)) (omega only (late, rises)) found.1 rest middle
+            λ x early. kept x (omega only (early, late)) ∙ same x early in
+        (after, runs_as e (runs_both runs more),
+          λ x early. still x (omega only (early, rises)) ∙ kept x early,
+          rw (others, read_below frame.context result higher middle after below still ∙ reads))
+    fields_given _ _ [] no_values (_ ∷ _) _ _ _ _ _ never _ _ = absurd never
+    fields_given _ _ (_ ∷ _) (next_value _ _) [] _ _ _ _ _ never _ _ = absurd never
+    fields_given _ _ _ _ _ _ _ _ _ never _ _ _ = absurd never
+
+    constructed :
+        (Own : ℕ → Concrete → Local → Operand → Body → Type 0) (at : ℕ → Concrete → Option Value)
+        (ty : Concrete) (variant : ℕ) (values : Values) (floor target : Local) (code : Body)
+        → ((i : ℕ) (inner : Concrete) (floor : Local) (value : Value) (result : Operand)
+              (own : Body)
+            → field_type declarations ty variant i ≡ some inner
+            → at i inner ≡ some value
+            → frame.scratch ≤ floor
+            → Own i inner floor result own
+            → Gives floor value result own)
+        → frame.scratch ≤ floor
+        → FieldValues at (field_types declarations ty variant) values
+        → accepts frame.context frame.types target (aggregate ty variant values) ≡ true
+        → Constructs frame
+            (ForFields frame Own (field_types declarations ty variant) floor)
+            ty variant target code
+        → Assigns floor (aggregate ty variant values) target code
+    constructed Own at ty variant values floor target _ each late found typed
+          (results, first, name, fields, is_type, e) before same =
+        let (after, runs, kept, reads) =
+          fields_given Own at (field_types declarations ty variant) values results floor first each
+            late found fields before same in
+        let not_overlaid : has_overlaid_fields declarations ty ≡ false =
+          let (encoded, is_enc) = some_found _ typed in
+          let (layout, h_layout, encodes) =
+            bind_found (bind (bind (get_elem? frame.types target) (concrete frame.context)) (layout_of declarations)) _ is_enc in
+          let (own, _, is_layout) =
+            bind_found (bind (get_elem? frame.types target) (concrete frame.context)) _ h_layout in
+          let is_of_own : is_some (bind (layout_of declarations own) λ l. l.encode 0 (aggregate ty variant values)) ≡ true =
+            ap (λ x. is_some (bind x λ l. l.encode 0 (aggregate ty variant values))) is_layout
+            ∙ ap is_some encodes in
+          let same_ty : own ≡ ty =
+            aggregate_type declarations ty variant values own (record { is_typed = is_of_own }) in
+          aggregate_not_overlaid declarations ty variant values
+            (record {
+              is_typed = subst (λ t. is_some (bind (layout_of declarations t) λ l. l.encode 0 (aggregate ty variant values)) ≡ true) same_ty is_of_own;
+            }) in
+        (after,
+          runs_as e (
+            runs_both runs (
+              runs_assign target (construct name variant results) after
+                (aggregate ty variant values) (refl, refl)
+                (simp (is_type, reads, back values, not_overlaid))
+                typed)),
+          kept)
+      where
+        back : (values : Values) → to_values (from_values values) ≡ values
+        back no_values = refl
+        back (next_value first rest) = ap (next_value first) (back rest)
+
+  active_at : (tag : Option Local) (at : Site) (contents : Bytes) (variant : ℕ)
+      → TagFits frame tag at.type
+      → tag_in frame at contents ≡ some variant
+      → variant < variant_count declarations at.type
+      → IsActive frame tag at contents variant
+  active_at none _ _ _ one _ exists = omega only (one, exists)
+  active_at (some _) _ _ _ _ reads _ = reads
+
+  held_is_typed : (part : Part) (at : Site) (now : Moment) (value : Value)
+      → HasNoPlace part
+      → Fits frame part at.type
+      → IsLaid declarations at.type
+      → Holds frame part at now
+      → value_in frame at now.contents ≡ some value
+      → is_typed declarations at.type value ≡ true
+  held_is_typed (whole _) _ _ value _ _ _ holds found = (holds.0 value found).1
+  held_is_typed (split tag fields) at now value free fits laid holds found =
+      let named = split_is_named declarations at.type fits.can_split laid in
+      let (variant, values, is, reads, exists, each, typed) =
+        taken_apart declarations named at.address now.contents value found in
+      ap (is_typed declarations at.type) (sym is)
+      ∙ typed fits.can_split
+      ∙ all_typed (λ i inner. value_in frame (field_site frame at variant i inner) now.contents)
+          (field_types declarations at.type variant) values
+          (λ i inner field has.
+            held_is_typed (fields variant i) (field_site frame at variant i inner) now field
+              (free variant i) (fits.fields_fit variant i inner has)
+              (field_facts declarations named variant i inner has).0
+              (holds.1 variant i inner
+                (active_at tag at now.contents variant fits.tag_fits reads exists) has))
+          each
+  held_is_typed stays _ _ _ never _ _ _ _ = absurd never
+  held_is_typed no_part _ _ _ _ fits _ _ _ = absurd fits
+
+  pub gathered :
+      (part : Part) (at : Site) (now : Moment) (value : Value) (floor target : Local) (code : Body)
+      → HasNoPlace part
+      → Fits frame part at.type
+      → IsLaid declarations at.type
+      → ((x : Local) → Uses part x → x < frame.scratch)
+      → frame.scratch ≤ floor
+      → Holds frame part at now
+      → value_in frame at now.contents ≡ some value
+      → accepts frame.context frame.types target value ≡ true
+      → Gathers frame part at.type floor target code
+      → Assigns now.locals floor value target code
+  gathered (whole x) _ _ value _ target _ _ _ _ small _ holds found typed e = λ before same.
+      (before,
+        runs_as e (
+          runs_assign target (operand (copy x)) before value (refl, refl)
+            (ap (λ it. bind it gives) (same x (small x refl) ∙ (holds.0 value found).0)) typed),
+        λ _ _. refl)
+  gathered (split tag fields) at now value floor target code free fits laid small late holds found
+        typed gathers =
+      λ before same.
+        let named = split_is_named declarations at.type fits.can_split laid in
+        let (variant, values, is, reads, exists, each, _) =
+          taken_apart declarations named at.address now.contents value found in
+        let Own =
+          λ (variant index : ℕ) (inner : Concrete) (floor : Local) (result : Operand) (own : Body).
+            (x : Local) × (result ≡ copy x)
+            × (floor ≤ x)
+            × HasType frame x inner
+            × Gathers frame (fields variant index) inner floor x own in
+        let (own, constructs, chosen) =
+          in_variant tag at.type
+            (λ variant.
+              Constructs frame
+                (ForFields frame (Own variant) (field_types declarations at.type variant) floor)
+                at.type variant target)
+            code variant fits.tag_fits exists gathers in
+        let (after, runs, kept) =
+          constructed now.locals (Own variant)
+            (λ i inner. value_in frame (field_site frame at variant i inner) now.contents) at.type
+            variant values floor target own
+            (λ i inner higher field result piece has decodes rises (x, e, fresh, has_type, it).
+              let site = field_site frame at variant i inner in
+              let fit = fits.fields_fit variant i inner has in
+              let is_laid = (field_facts declarations named variant i inner has).0 in
+              let held =
+                holds.1 variant i inner
+                  (active_at tag at now.contents variant fits.tag_fits reads exists) has in
+              in_local now.locals higher x field result piece e fresh (
+                gathered (fields variant i) site now field higher x piece (free variant i) fit
+                  is_laid (λ y uses. small y (inr (variant, i, uses))) rises held decodes
+                  (accepted x inner field has_type (
+                    held_is_typed (fields variant i) site now field (free variant i) fit is_laid
+                      held decodes))
+                  it))
+            late each (ap (accepts frame.context frame.types target) is ∙ typed) constructs before
+            same in
+        (after,
+          subst (λ it. Runs frame code before (update after target it)) is
+            (chosen before _
+              (λ x e.
+                same x (small x (inl e))
+                ∙ ((subst (λ it. TagHolds frame it at now) e holds.0).0 variant reads).0)
+              runs),
+          kept)
+  gathered stays _ _ _ _ _ _ never _ _ _ _ _ _ _ _ = absurd never
+  gathered no_part _ _ _ _ _ _ _ fits _ _ _ _ _ _ _ = absurd fits
+
+  -- ---- Setting a part's locals
+
+  -- From locals that are `Ready`, the code makes the part hold. It changes no others below `floor`.
+  abbrev pub Sets :
+      (floor : Local) (Ready : Locals → Type 0) (Changes : Local → Type 0) (Done : Locals → Type 0)
+      → Body
+      → Type 0
+  Sets floor Ready Changes Done code =
+      (before : Locals)
+      → Ready before
+      → (after : Locals) × Runs frame code before after
+        × Done after
+        × ((x : Local) → x < floor → (Changes x → ⊥) → after x ≡ before x)
+
+  abbrev pub HoldsAfresh : Part → Site → Bytes → Locals → Type 0
+  HoldsAfresh part at contents locals = Holds frame part at (moment contents locals λ _ _. false)
+
+  mod _ (floor : Local) (Ready : Locals → Type 0) where
+    each_set :
+        (Own : ℕ → Concrete → Body → Type 0) (Changes : ℕ → Local → Type 0)
+        (Done : ℕ → Concrete → Locals → Type 0) (types : List Concrete) (code : Body)
+        → ((i j : ℕ) (x : Local) → Changes i x → (x < floor) × (Changes j x → i ≡ j))
+        → ((i : ℕ) (a b : Locals)
+            → ((x : Local) → x < floor → (Changes i x → ⊥) → b x ≡ a x)
+            → Ready a
+            → Ready b)
+        → ((i : ℕ) (ty : Concrete) (a b : Locals)
+            → get_elem? types i ≡ some ty
+            → ((x : Local) → Changes i x → b x ≡ a x)
+            → Done i ty a
+            → Done i ty b)
+        → ((i : ℕ) (ty : Concrete) (own : Body)
+            → get_elem? types i ≡ some ty
+            → Own i ty own
+            → Sets floor Ready (Changes i) (Done i ty) own)
+        → ForEach Own types code
+        → Sets floor Ready
+            (λ x. (i : ℕ) × Changes i x)
+            (λ after. (i : ℕ) (ty : Concrete) → get_elem? types i ≡ some ty → Done i ty after)
+            code
+    each_set _ _ _ [] _ _ _ _ _ e = λ before _.
+        (before, runs_as e runs_skip, λ _ ty has. absurd (none-ne-some ty has), λ _ _ _. refl)
+    each_set Own Changes Done (ty ∷ types) _ apart ready lasts each (own, later, first, rest, e) =
+        λ before is_ready.
+          let (middle, runs, done, kept) = each 0 ty own refl first before is_ready in
+          let (after, more, others, still) =
+            each_set (λ i. Own (suc i)) (λ i. Changes (suc i)) (λ i. Done (suc i)) types later
+              (λ i j x mine.
+                let it = apart (suc i) (suc j) x mine in (it.0, λ theirs. omega only (it.1 theirs)))
+              (λ i. ready (suc i)) (λ i. lasts (suc i)) (λ i. each (suc i)) rest middle
+              (ready 0 before middle kept is_ready) in
+          let remains =
+            lasts 0 ty middle after refl
+              (λ x mine.
+                still x (apart 0 0 x mine).0
+                  λ (j, theirs). omega only ((apart 0 (suc j) x mine).1 theirs))
+              done in
+          (after, runs_as e (runs_both runs more),
+            elim [
+              | zero ↦
+                  λ other has. subst (λ it. Done 0 it after) (some-injective ty other has) remains
+              | suc i ↦ others i
+            ],
+            λ x early unchanged.
+              still x early (λ (i, it). unchanged (suc i, it))
+              ∙ kept x early λ it. unchanged (0, it))
+
+    fields_set :
+        (Own : ℕ → Concrete → Body → Type 0) (tag : Option Local) (fields : ℕ → ℕ → Part)
+        (at : Site) (contents : Bytes) (variant : ℕ) (code : Body)
+        → Fits frame (split tag fields) at.type
+        → IsLaid declarations at.type
+        → ((x : Local) → Uses (split tag fields) x → x < floor)
+        → ((a b : Locals)
+            → ((x : Local) → x < floor → (Uses (split tag fields) x → ⊥) → b x ≡ a x)
+            → Ready a
+            → Ready b)
+        → ((i : ℕ) (inner : Concrete) (own : Body)
+            → field_type declarations at.type variant i ≡ some inner
+            → Own i inner own
+            → Sets floor Ready
+                (Uses (fields variant i))
+                (HoldsAfresh (fields variant i) (field_site frame at variant i inner) contents)
+                own)
+        → ForEach Own (field_types declarations at.type variant) code
+        → Sets floor Ready
+            (λ x. (i : ℕ) × Uses (fields variant i) x)
+            (λ after. (i : ℕ) (inner : Concrete)
+              → field_type declarations at.type variant i ≡ some inner
+              → HoldsAfresh (fields variant i) (field_site frame at variant i inner) contents after)
+            code
+    fields_set Own _ fields at contents variant code fits laid small ready =
+        each_set Own (λ i. Uses (fields variant i))
+          (λ i inner. HoldsAfresh (fields variant i) (field_site frame at variant i inner) contents)
+          (field_types declarations at.type variant) code
+          (λ i j x mine. (small x (inr (variant, i, mine)),
+            λ theirs. (fits.fields_are_apart variant i variant j x mine theirs).1))
+          (λ i a b same.
+            ready a b λ x early unused. same x early λ uses. unused (inr (variant, i, uses)))
+          λ i inner a b has same.
+            still_holds frame (fields variant i) (field_site frame at variant i inner)
+              (moment contents a λ _ _. false) (moment contents b λ _ _. false)
+              (fits.fields_fit variant i inner has)
+              (field_facts declarations (split_is_named declarations at.type fits.can_split laid)
+                variant i inner has).0
+              (record { bytes = λ _ _. refl; locals = same; facts = λ _ _ _ known. known })
+
+  abbrev pub IsApartFrom : Part → Operand → Type 0
+  IsApartFrom part (copy x) = Uses part x → ⊥
+  IsApartFrom _ (constant _ _) = Unit
+
+  read_apart : (part : Part) (source : Operand) (floor : Local) (a b : Locals)
+      → IsBelow source floor
+      → IsApartFrom part source
+      → ((x : Local) → x < floor → (Uses part x → ⊥) → b x ≡ a x)
+      → read frame.context b source ≡ read frame.context a source
+  read_apart _ (copy x) _ _ _ early unused same = same x early unused
+  read_apart _ (constant _ _) _ _ _ _ _ _ = refl
+
+  tag_set :
+      (tag : Option Local) (ty : Concrete) (source : Operand) (variant : ℕ) (values : Values)
+      (before : Locals)
+      → TagFits frame tag ty
+      → variant < variant_count declarations ty
+      → read frame.context before source ≡ some (aggregate ty variant values)
+      → (tagged : Locals) × ((x : Local) → tag ≡ some x → tagged x ≡ some (int u32 (pos variant)))
+        × ((x : Local) → (tag ≡ some x → ⊥) → tagged x ≡ before x)
+        × ((rest : Body) (after : Locals)
+            → Runs frame rest tagged after
+            → Runs frame (with_tag frame tag source rest) before after)
+  tag_set none _ _ _ _ before _ _ _ =
+      (before, λ x never. absurd (none-ne-some x never), λ _ _. refl, λ _ _ runs. runs)
+  tag_set (some tag) ty source variant _ before (enum, has_type) exists reads =
+      let value : Value = int u32 (pos variant) in
+      (update before tag value,
+        λ x e. update-same before tag x value (sym (some-injective tag x e)),
+        λ x other. update-other before tag x value λ e. other (ap some (sym e)),
+        λ _ _. runs_both (
+          runs_assign tag (variant_of source) before value (refl, refl) (rw reads)
+            (accepted tag _ value has_type
+              (tag_is_typed variant (omega only (exists, (enum_facts declarations ty enum).1))))))
+
+  pub scattered :
+      (part : Part) (at : Site) (contents : Bytes) (value : Value) (floor : Local)
+      (source : Operand) (code : Body)
+      → Fits frame part at.type
+      → IsLaid declarations at.type
+      → ((x : Local) → Uses part x → x < floor)
+      → IsBelow source floor
+      → IsApartFrom part source
+      → value_in frame at contents ≡ some value
+      → is_typed declarations at.type value ≡ true
+      → Scatters frame part at.type floor source code
+      → Sets floor
+          (λ before. read frame.context before source ≡ some value)
+          (Uses part)
+          (HoldsAfresh part at contents)
+          code
+  scattered (whole x) at _ value _ source _ fits _ _ _ _ found typed e = λ before reads.
+      (update before x value,
+        runs_as e (
+          runs_assign x (operand source) before value (refl, refl) (ap (λ it. bind it gives) reads)
+            (accepted x at.type value fits typed)),
+        (λ other has.
+            let is = some-injective value other (sym found ∙ has) in
+            (update-same before x x value refl ∙ ap some is,
+              ap (is_typed declarations at.type) (sym is) ∙ typed),
+          λ _ _ _. ap is_some found, inr (ap is_some found),
+          λ _ _ _ _ never. absurd (false≢true never)),
+        λ y _ other. update-other before x y value λ e. other (sym e))
+  scattered (split tag fields) at contents value floor source _ fits laid small below apart found
+        typed (rest, e, scatters) =
+      λ before reads.
+        let named = split_is_named declarations at.type fits.can_split laid in
+        let (variant, values, is, has_tag, exists, each, by_fields) =
+          taken_apart declarations named at.address contents value found in
+        let Ready = λ (locals : Locals).
+          read frame.context locals source ≡ some (aggregate at.type variant values) in
+        let Own = λ (variant index : ℕ) (inner : Concrete) (own : Body).
+          (x : Local) × (later : Body) × (floor ≤ x)
+          × HasType frame x inner
+          × (own ≡ (assign x (extract source variant index) ⨾ later))
+          × Scatters frame (fields variant index) inner (suc x) (copy x) later in
+        let is_ready : Ready before = reads ∙ ap some (sym is) in
+        let stays = read_apart (split tag fields) source floor in
+        let (tagged, holds_tag, others, start) =
+          tag_set tag at.type source variant values before fits.tag_fits exists is_ready in
+        let (own, for_each, chosen) =
+          in_variant tag at.type
+            (λ variant. ForEach (Own variant) (field_types declarations at.type variant)) rest
+            variant fits.tag_fits exists scatters in
+        let (after, runs, held, kept) =
+          fields_set floor Ready (Own variant) tag fields at contents variant own fits laid small
+            (λ a b same was. stays a b below apart same ∙ was)
+            (λ i inner _ has (x, later, fresh, has_type, is_code, it) locals ready.
+              let (field, is_field, decodes, field_typed) =
+                one_typed (λ i inner. value_in frame (field_site frame at variant i inner) contents)
+                  (field_types declarations at.type variant) values i inner each
+                  (sym (by_fields fits.can_split) ∙ ap (is_typed declarations at.type) is ∙ typed)
+                  has in
+              let within = λ (y : Local) (uses : Uses (fields variant i) y).
+                small y (inr (variant, i, uses)) in
+              let (last, more, holds, same) =
+                scattered (fields variant i) (field_site frame at variant i inner) contents field
+                  (suc x) (copy x) later (fits.fields_fit variant i inner has)
+                  (field_facts declarations named variant i inner has).0
+                  (λ y uses. omega only (within y uses, fresh)) (omega only fresh)
+                  (λ uses. omega only (within x uses, fresh)) decodes field_typed it
+                  (update locals x field) (update-same locals x x field refl) in
+              (last,
+                runs_as is_code (
+                  runs_both
+                    (runs_assign x (extract source variant i) locals field (refl, refl)
+                      (extracted locals source at.type variant i values field ready is_field)
+                      (accepted x inner field has_type field_typed))
+                    more),
+                holds,
+                λ y early unused.
+                  same y (omega only (early, fresh)) unused
+                  ∙ update-other locals x y field λ is. omega only (is, early, fresh)))
+            for_each tagged
+            (stays before tagged below apart (λ x _ unused. others x λ it. unused (inl it))
+              ∙ is_ready) in
+        (after, runs_as e (start rest after (chosen tagged after holds_tag runs)),
+          (tag_held tag variant after has_tag λ x it.
+              kept x (small x (inl it)) (λ (i, uses). fits.tag_is_apart variant i x uses it)
+              ∙ holds_tag x it,
+            λ other i inner active.
+              subst
+                (λ n.
+                  field_type declarations at.type n i ≡ some inner
+                  → HoldsAfresh (fields n i) (field_site frame at n i inner) contents after)
+                (the_active tag variant other fits.tag_fits has_tag exists active) (held i inner)),
+          λ x early unused.
+            kept x early (λ (i, uses). unused (inr (variant, i, uses)))
+            ∙ others x λ it. unused (inl it))
+    where
+      tag_held : (tag : Option Local) (variant : ℕ) (after : Locals)
+          → tag_in frame at contents ≡ some variant
+          → ((x : Local) → tag ≡ some x → after x ≡ some (int u32 (pos variant)))
+          → TagHolds frame tag at (moment contents after λ _ _. false)
+      tag_held none _ _ _ _ = tt
+      tag_held (some x) variant _ has_tag holds =
+          (λ other reads.
+              (holds x refl
+                  ∙ ap (λ n. let it : Option Value = some (int u32 (pos n)) in it)
+                      (some-injective variant other (sym has_tag ∙ reads)),
+                ap is_some found),
+            λ _ never. absurd (false≢true never))
+
+      the_active : (tag : Option Local) (variant other : ℕ)
+          → TagFits frame tag at.type
+          → tag_in frame at contents ≡ some variant
+          → variant < variant_count declarations at.type
+          → IsActive frame tag at contents other
+          → variant ≡ other
+      the_active none _ _ one _ exists first = omega only (one, exists, first)
+      the_active (some _) variant other _ has_tag _ reads =
+          some-injective variant other (sym has_tag ∙ reads)
+  scattered stays _ _ _ _ _ _ _ _ _ _ _ _ _ e =
+      λ before _. (before, runs_as e runs_skip, tt, λ _ _ _. refl)
+  scattered no_part _ _ _ _ _ _ fits _ _ _ _ _ _ _ = absurd fits
+
+  constant_is_typed : (name : Ty) (ty : Concrete) (value : Value)
+      → concrete frame.context name ≡ some ty
+      → scalar_value frame.context name 0 ≡ some value
+      → is_typed declarations ty value ≡ true
+  constant_is_typed name ty _ is_type reads =
+      let (own, _, checked) =
+        bind_found _ (λ it. only_if (has_type frame.context it name) it) reads in
+      let (holds, same) = only_if_found (has_type frame.context own name) own checked in
+      ap (is_typed declarations ty) (sym same)
+      ∙ ap (λ o. is_some (bind (bind o (layout_of declarations)) λ (it : Layout). it.encode 0 own))
+          (sym is_type)
+      ∙ holds
+
+  pub started : (part : Part) (at : Site) (code : Body)
+      → Fits frame part at.type
+      → IsLaid declarations at.type
+      → ((x : Local) → Uses part x → x < frame.scratch)
+      → Initializes frame part at.type code
+      → Sets frame.scratch (λ _. Unit) (Uses part) (HoldsAfresh part at λ _. uninit) code
+  started (whole _) at _ _ _ _ (inl (faults, e)) = λ before _. (before, runs_as e runs_skip,
+      (λ value found. absurd (none-ne-some value (sym faults ∙ found)),
+        λ variant enum reads. absurd (
+          none-ne-some variant (sym ((enum_facts declarations at.type enum).2 at.address) ∙ reads)),
+        inl λ _ _. refl, λ _ _ _ _ never. absurd (false≢true never)),
+      λ _ _ _. refl)
+  started (whole x) at _ fits _ _ (inr (name, value, is_type, found, reads, e)) = λ before _.
+      let typed = constant_is_typed name at.type value is_type reads in
+      (update before x value,
+        runs_as e (
+          runs_assign x (operand (constant name 0)) before value (refl, refl)
+            (ap (λ it. bind it gives) reads) (accepted x at.type value fits typed)),
+        (λ other has.
+            let is = some-injective value other (sym found ∙ has) in
+            (update-same before x x value refl ∙ ap some is,
+              ap (is_typed declarations at.type) (sym is) ∙ typed),
+          λ _ _ _. ap is_some found, inl λ _ _. refl, λ _ _ _ _ never. absurd (false≢true never)),
+        λ y _ other. update-other before x y value λ e. other (sym e))
+  started (split none fields) at code fits laid small starts = λ before _.
+      let (after, runs, held, kept) =
+        fields_set frame.scratch (λ _. Unit) (λ i inner. Initializes frame (fields 0 i) inner) none
+          fields at (λ _. uninit) 0 code fits laid small (λ _ _ _ _. tt)
+          (λ i inner own has.
+            started (fields 0 i) (field_site frame at 0 i inner) own (fits.fields_fit 0 i inner has)
+              (field_facts declarations (split_is_named declarations at.type fits.can_split laid) 0
+                i inner has).0
+              λ x uses. small x (inr (0, i, uses)))
+          starts before tt in
+      (after, runs, (tt,
+          λ _ i inner first.
+            subst⁻¹
+              (λ n.
+                field_type declarations at.type n i ≡ some inner
+                → HoldsAfresh (fields n i) (field_site frame at n i inner) (λ _. uninit) after)
+              first (held i inner)),
+        λ x early unused. kept x early λ (i, uses). unused (inr (0, i, uses)))
+  started (split (some _) _) at _ fits _ _ e = λ before _.
+      let never = λ (variant : ℕ) (reads : tag_in frame at (λ _. uninit) ≡ some variant).
+        none-ne-some variant
+          (sym ((enum_facts declarations at.type fits.tag_fits.0).2 at.address) ∙ reads) in
+      (before, runs_as e runs_skip, ((λ variant reads. absurd (never variant reads),
+            λ _ known. absurd (false≢true known)),
+          λ variant _ _ reads _. absurd (never variant reads)),
+        λ _ _ _. refl)
+  started stays _ _ _ _ _ e = λ before _. (before, runs_as e runs_skip, tt, λ _ _ _. refl)
+  started no_part _ _ fits _ _ _ = absurd fits

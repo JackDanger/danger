@@ -1,0 +1,332 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The way back to user code: a call gets its result or starts again, signals are taken, and the
+-- thread resumes or ends.
+use X86.Base.Bits
+use X86.Base.Table
+use X86.Init.{
+  Bool, Nat, Option, [], addNat, eqBits, eqNat, eqOption, false, mulNat, none, some, subBits, suc,
+  true, zero, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Regs.{UserRegs, eqGpr}
+use X86.State.Regs.Gpr.{rax, rsp}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Errno.{
+  EINTR, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno,
+}
+use X86User.Abi.Flags.{has}
+use X86User.Abi.Signal.{SA_RESETHAND, SA_RESTART, SIGSEGV, SIGSTOP, SIG_DFL, SI_KERNEL, Signo}
+use X86User.Abi.Sysno
+use X86User.Abi.Sysno.Sysno.{
+  clock_nanosleep, futex, kill, nanosleep, poll, restart_syscall, rt_sigprocmask, rt_sigqueueinfo,
+}
+use X86User.Linux.Choose.{choose}
+use X86User.Linux.Exit.{exitGroup, exitThread}
+use X86User.Linux.External.Marshal.{disjointFrom}
+use X86User.Linux.Interface.{ExitStatus, KernelChoice, Notice, SigInfo}
+use X86User.Linux.Interface.Chance.{notMigrated, orphaned, signalStolen, signalUnnoticed}
+use X86User.Linux.Mm.Freed.{fillingFreed}
+use X86User.Linux.Monad.{
+  M, anyBits, block, callNumber, chance, demand, drain, errnoOf, forM, modifyState, negErrno,
+  notify, syscallArgs, void, when,
+}
+use X86User.Linux.Rseq.{refreshRseq, rseqAreaBytes, updateRseqCpu}
+use X86User.Linux.Signal.Frame.{Overlay, State-sigframeRoom, findsRoom, setupSigframe}
+use X86User.Linux.Signal.Pending.{
+  State-checked, State-disposition, State-effectiveDisposition, State-mustDeliver, State-nextSignal,
+  State-recipients, State-signalPending, State-unblocked, changeMask, checkTimer, dequeueSignal,
+  eqDisposition, forceSignal, nameWoken, setHandler, setSigpending, sigset, takeAtOnce, timerOf,
+}
+use X86User.Linux.Signal.Pending.Disposition.{handle, ignore, kill, stop}
+use X86User.Linux.State
+use X86User.Linux.State.{KernelTask, Restart, Sigaction, State, ThreadGroup-dying, updateTask}
+use X86User.Machine.Entry.{clobber}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, getModifyState, request}
+use X86User.Machine.KernelProg.{KernelReq, pure, ◌>>=◌, ◌>>◌}
+
+unfoldable pub clobberOnReturn : (u : UserRegs) → M UserRegs
+clobberOnReturn u = do pure (clobber u (← anyBits 896))
+
+-- Return to user code.
+unfoldable pub returnLive : (i : Nat) (u : UserRegs) (x : State) → M UserRegs
+returnLive i u x = do refreshRseq i x; clobberOnReturn u
+
+-- The thread ends if the process is dying. Otherwise the result is the state.
+unfoldable pub unlessGroupExit : (i : Nat) → M State
+unlessGroupExit i = do
+  x ← get
+  elim x.groupExit [ none ↦ pure x | some status ↦ exitThread i status ]
+
+unfoldable pub exitToUser : (i : Nat) (u : UserRegs) → M UserRegs
+exitToUser i u = do returnLive i u (← unlessGroupExit i)
+
+-- Return without taking what is due, and name a thread that was woken for it.
+unfoldable pub exitLeaving : (i : Nat) (u : UserRegs) → M UserRegs
+exitLeaving i u = do
+  x ← unlessGroupExit i
+  forM (nameWoken i x)
+      (List.filter (λ g. g.processDirected && List.contains (State-recipients x g) i) x.pending)
+  returnLive i u x
+
+-- ## Taking signals
+
+-- The signals to take now: none if the thread is to end. Without `takeAll`, those that stop or are
+-- ignored stay pending.
+unfoldable pub State-deliverable : (x : State) (i : Nat) (takeAll : Bool) → U64
+State-deliverable x i takeAll =
+    let idle : Signo → Bool =
+      λ signo. List.contains [ ignore, stop ] (State-effectiveDisposition x signo) in
+    if ThreadGroup-dying x.group then 0 # 64
+    else if takeAll then State-unblocked x i
+    else State-unblocked x i &&& ~~~ sigset (List.filter idle (List.map (λ g. g.signo) x.pending))
+
+-- A handler may be for one use.
+unfoldable pub spendHandler : (g : SigInfo) (x : State) → State
+spendHandler g x =
+    if State-disposition x g.signo == handle && has (Table.get x.actions g.signo).flags SA_RESETHAND
+    then setHandler g.signo SIG_DFL x
+    else x
+
+-- Join a stop if `takeAll`, or take the next signal. Taking STOP stops the process at once.
+unfoldable pub dequeueForDelivery : (i : Nat) (takeAll : Bool) (x : State) → State
+dequeueForDelivery i takeAll x =
+    let set = State-deliverable x i takeAll in
+    let next = State-nextSignal x i set in
+    let untimed = Option.filter (λ y. timerOf y == none) next in
+    let taken = List.foldr spendHandler (dequeueSignal i set x) (List.ofOption untimed) in
+    let halts = Option.any (λ y. State-effectiveDisposition x y.signo == stop) next in
+    let stops = Option.any (λ y. y.signo == SIGSTOP) next in
+    let join : State → State =
+      λ y. record y { halting = i ∷ y.halting; stopped = y.stopped || stops } in
+    if takeAll && x.stopped then join x else if halts then join taken else taken
+
+-- The state that gives the action for a signal taken in `x`. For a timer Linux reads the action
+-- later.
+unfoldable pub lookUpAction : (g : SigInfo) (x : State) → M State
+lookUpAction g x = if Option.isSome (timerOf g) then getModifyState (spendHandler g) else pure x
+
+-- The thread has taken a signal that stops. Nothing stops if CONT has emptied `halting` meanwhile.
+-- Only STOP stops an orphaned group.
+unfoldable pub stopProcess : (i : Nat) (signo : Signo) → M Unit
+stopProcess i signo = do
+  let holds = ! (← chance orphaned) || signo == SIGSTOP
+  modifyState λ x. record x {
+    halting = List.filter (◌!= i) x.halting;
+    stopped = x.stopped || (holds && List.contains x.halting i);
+  }
+
+-- Wait for the next CONT. Linux may still have to update the `rseq` area.
+unfoldable pub waitWhileStopped : (i : Nat) → M Unit
+waitWhileStopped i = do
+  x ← get
+  request (KernelReq.unpin λ y. ! disjointFrom (State.task x i).rseq rseqAreaBytes y)
+  refreshRseq i x
+  drain
+  notify Notice.halted
+  block λ x. ThreadGroup-dying x.group || ! List.contains x.halting i
+
+-- A lost frame brings SEGV. If it was for SEGV, that handler is dropped.
+unfoldable pub loseFrame : (i : Nat) (signo : Signo) (u : UserRegs) → M UserRegs
+loseFrame i signo u = do
+  modifyState λ x.
+      forceSignal i SIGSEGV SI_KERNEL (0 # 256)
+        (if signo == SIGSEGV then setHandler SIGSEGV SIG_DFL x else x)
+  pure u
+
+unfoldable pub startHandler :
+    (i : Nat) (a : Sigaction) (g : SigInfo) (trap : Overlay) (u : UserRegs) → M UserRegs
+startHandler i a g trap u = do
+  drain
+  x ← get
+  refreshRseq i x
+  room ← findsRoom i a (Table.get u.gpr rsp)
+  let frame = [ State-sigframeRoom x i a (Table.get u.gpr rsp) ]
+  v ←
+      if room
+      then fillingFreed x.mm frame (λ _. frame) (setupSigframe i a g trap u)
+      else loseFrame i g.signo u
+  refreshRseq i x
+  pure v
+
+-- This also clears the marks of having been woken.
+unfoldable pub restoreSavedMask : (i : Nat) (x : State) → State
+restoreSavedMask i x =
+    changeMask i
+      (λ (t : KernelTask). record t {
+        blocked = Option.getD t.savedMask t.blocked;
+        savedMask = none;
+        sigpending = false;
+        recounted = false;
+        settled = true;
+      })
+      (record x { spuriouslyWoken = List.filter (◌!= i) x.spuriouslyWoken })
+
+unfoldable pub restoreMaskAndReturn : (i : Nat) (u : UserRegs) → M UserRegs
+restoreMaskAndReturn i u = do modifyState (restoreSavedMask i); exitToUser i u
+
+-- If the mask changes or a signal has come for this thread, `more` takes what is due.
+unfoldable pub restoreMaskThen : (i : Nat) (u : UserRegs) (more : M UserRegs) → M UserRegs
+restoreMaskThen i u more = do
+  x ← getModifyState (restoreSavedMask i)
+  if Option.any (◌!= (State.task x i).blocked) (State.task x i).savedMask || State-mustDeliver x i
+      then do refreshRseq i x; more
+      else exitLeaving i u
+
+-- A thread that may have been woken for nothing may leave what other threads can take.
+unfoldable pub leavesSignals : (i : Nat) (x : State) → M Bool
+leavesSignals i x =
+    if List.contains x.spuriouslyWoken i && ! State-mustDeliver x i
+    then chance signalStolen
+    else pure false
+
+-- Signals that came after the thread took one may be left, unless the handler changes the mask.
+unfoldable pub leavesAfterTaking : (i : Nat) (mask : U64) → M Bool
+leavesAfterTaking i mask = do
+  x ← get
+  if (State.task x i).blocked == mask
+        && Option.isSome (State-nextSignal x i (State-unblocked x i))
+        && ! State-mustDeliver x i
+      then chance signalStolen
+      else pure false
+
+-- The registers to go on with, given the first handler.
+abbrev pub Resume : Type 0
+Resume = Option Sigaction → UserRegs
+
+-- Each turn takes a signal or, only if `takeAll`, waits out a stop. Later frames pile up on the
+-- first. `after` runs when the turns are used up.
+unfoldable pub deliverLoop :
+    (i : Nat) (trap : Overlay) (takeAll : Bool) (after : Resume → M UserRegs) (regs : Resume)
+    (left : Nat)
+    → M UserRegs
+deliverLoop i trap takeAll after regs zero = after regs
+deliverLoop i trap takeAll after regs (suc left) = do
+  void (unlessGroupExit i)
+  let loop : Resume → M UserRegs = λ r. deliverLoop i trap takeAll after r left
+  let take = dequeueForDelivery i takeAll
+  x ← if takeAll then getModifyState take else takeAtOnce i (λ y. State-deliverable y i false) take
+  if takeAll && x.stopped
+      then do waitWhileStopped i; loop regs
+      else elim (State-nextSignal x i (State-deliverable x i takeAll)) [
+        | none ↦ restoreMaskThen i (regs none) (loop λ _. regs none)
+        | some g ↦ do
+          elim (← (if takeAll then checkTimer g else pure (State-checked x g))) [
+            | none ↦ loop regs
+            | some info ↦ do
+              y ← lookUpAction g x
+              elim (State-effectiveDisposition y g.signo) [
+                | ignore ↦ loop regs
+                | stop ↦ do stopProcess i g.signo; loop regs
+                | kill ↦ exitGroup i (ExitStatus.killed g.signo)
+                | handle ↦ do
+                  let a = Table.get y.actions g.signo
+                  demand (! (State.task y i).hasTiles)
+                  u ← startHandler i a info trap (regs (some a))
+                  let more = loop λ _. u
+                  if (← leavesAfterTaking i (State.task y i).blocked)
+                      then restoreMaskThen i u more
+                      else more
+              ]
+          ]
+      ]
+
+-- Turns enough for what is pending: each signal may bring SEGV or a stop.
+unfoldable pub State-deliveryFuel : (x : State) → Nat
+State-deliveryFuel x = 2 * List.length x.pending + 2
+
+-- More signals may come. If they use up the turns, the thread gets last turns, enough for what is
+-- then pending.
+unfoldable pub deliver : (i : Nat) (trap : Overlay) (regs : Resume) → M UserRegs
+deliver i trap regs = do
+  let last : Resume → M UserRegs = λ rest. do
+    deliverLoop i trap false (λ r. restoreMaskAndReturn i (r none)) rest
+        (State-deliveryFuel (← get))
+  deliverLoop i trap true last regs (State-deliveryFuel (← get) + (← choose KernelChoice.retries))
+
+unfoldable pub deliverSignal : (i : Nat) (u : UserRegs) → M UserRegs
+deliverSignal i u = deliver i [] λ _. u
+
+unfoldable pub deliverOrLeave : (i : Nat) (x : State) (regs : Resume) → M UserRegs
+deliverOrLeave i x regs = do
+  if (← leavesSignals i x) && ! (State.task x i).recounted
+      then restoreMaskThen i (regs none) (deliverSignal i (regs none))
+      else deliver i [] regs
+
+-- ## After a call
+
+unfoldable pub setRestart : (i : Nat) (r : Restart) → State → State
+setRestart i r = updateTask i λ t. record t { restartBlock = r }
+
+-- Step back over SYSCALL (two bytes), to repeat the call or to make `restart_syscall`.
+unfoldable pub rewindSyscall : (u : UserRegs) (code : Errno) → UserRegs
+rewindSyscall u code =
+    let timed = Bits.ofNat 64 (Sysno.number restart_syscall) in
+    let number = if code == ERESTART_RESTARTBLOCK then timed else Table.get u.gpr rax in
+    record u { rip = u.rip - 2 # 64; gpr = Table.set u.gpr rax number }
+
+-- The results that ask to repeat any call.
+abbrev pub asksToRepeat : (code : Errno) → Bool
+asksToRepeat code = List.contains [ ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND ] code
+
+-- The waits that `restart_syscall` repeats.
+unfoldable pub timedWait : (u : UserRegs) → Bool
+timedWait u = Sysno.among [ poll, nanosleep, futex, clock_nanosleep ] (callNumber u)
+
+-- A call that was cut short starts again, or fails with EINTR if `code` and the first handler say
+-- so.
+unfoldable pub handleRestart : (i : Nat) (u : UserRegs) (code : Errno) → M UserRegs
+handleRestart i u code = do
+  let again = rewindSyscall u code
+  let fails : Sigaction → Bool =
+      λ a. code != ERESTARTNOINTR && ! (code == ERESTARTSYS && has a.flags SA_RESTART)
+  let keep = setRestart i (Restart.again (Table.get u.gpr rax) (syscallArgs u))
+  x ← getModifyState λ y. if code == ERESTART_RESTARTBLOCK then keep y else y
+  deliverOrLeave i x λ handler.
+      if Option.any fails handler
+      then record u { gpr = Table.set u.gpr rax (negErrno EINTR) }
+      else again
+
+-- Take a due signal, or return. A thread that was woken may leave it to others if it `waited`.
+-- A thread that returns is no longer `spuriouslyWoken`.
+unfoldable pub exitOrDeliver : (i : Nat) (u : UserRegs) (waited : Bool) (x : State) → M UserRegs
+exitOrDeliver i u waited x =
+    if (State.task x i).sigpending && waited then deliverOrLeave i x (λ _. u)
+    else if (State.task x i).sigpending || State-mustDeliver x i then deliverSignal i u
+    else if List.contains x.spuriouslyWoken i then restoreMaskThen i u (deliverSignal i u)
+    else if State-signalPending x i then exitLeaving i u
+    else exitToUser i u
+
+-- Whether a thread that lives on finds a cause to look for signals.
+unfoldable pub looksForSignals : (i : Nat) → M Bool
+looksForSignals i = do
+  x ← get
+  if ! ThreadGroup-dying x.group && (State-signalPending x i || List.contains x.spuriouslyWoken i)
+      then (do pure (! (← chance signalUnnoticed)))
+      else pure false
+
+-- The call starts again or gets its result. A signal may come after Linux has looked for signals,
+-- during work left for the way back. Linux then updates the `rseq` area first.
+unfoldable pub syscallReturn : (i : Nat) (u : UserRegs) (result : U64) → M UserRegs
+syscallReturn i u result = do
+  x ← get
+  let code = errnoOf result
+  let restarts = asksToRepeat code || (code == ERESTART_RESTARTBLOCK && timedWait u)
+  let waited = ! Sysno.among [ kill, rt_sigqueueinfo, rt_sigprocmask ] (callNumber u)
+  if (State.task x i).sigpending && restarts then handleRestart i u code else do
+    refreshRseq i x
+    exitOrDeliver i (record u { gpr = Table.set u.gpr rax result }) waited x
+
+-- After `rseq`, Linux fills a new area before or after it takes the signals that it finds.
+unfoldable pub rseqReturn : (i : Nat) (u : UserRegs) (result : U64) → M UserRegs
+rseqReturn i u result = do
+  x ← get
+  let t = State.task x i
+  let fill = when (result == 0 # 64 && t.rseq != 0 # 64) (updateRseqCpu i x t.rseq t.rseqLen)
+  late ← chance notMigrated
+  when (! late) fill
+  when (← looksForSignals i) (modifyState (setSigpending i))
+  v ← syscallReturn i u result
+  when late fill
+  pure v

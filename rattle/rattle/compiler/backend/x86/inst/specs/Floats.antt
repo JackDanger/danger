@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The values of the operations on floats: the x86 model's own, under the MXCSR that a process starts with.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.machine.types use FloatUn, Vreg
+from Rattle.x64.specs.Flags use Flags, blank, known
+from Rattle.x64.specs.Places use Micro, Src
+from Rattle.x64.types use FloatOp, vector-FloatLaneOp as FloatLaneOp
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLemmas.Floats use other_format
+from RattleLemmas.Instructions use gives, reading2, to_vec, vec
+from RattleLemmas.Widths use Width, bits, width_of
+from RattleLemmas.Words use replace_low
+from X86.Arith.Convert use Conversion-apply, Fraction-control, convertFloat, floatToInt
+use X86.Arith.FloatArith
+from X86.Arith.FloatArith use FloatOp-apply, FloatPredicate-apply, LaneFn
+from X86.Arith.FloatCompare use FloatOrder-flags, Precision-format
+use X86.Arith.Ieee
+from X86.Arith.Ieee use FloatFormat-width, FloatOrder, FloatValue
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toInt, toNat
+use X86.Base.Size
+from X86.Base.Size use Size16Up
+from X86.Insn.Simd.SimdMath use FloatUnaryOp-lane
+from X86.State.Mxcsr use RoundMode, initial
+from X86.Syntax.General use Sign
+from X86.Syntax.LaneSize use
+    Conversion-source, Conversion-target, SsePrecision-ieee, SsePrecision-precision
+from X86.Syntax.Simd use
+    CompareKind, Conversion, FloatOp as Binary, FloatPredicate, FloatUnaryOp, FmaOp, FmaOrder,
+    Fraction, IeeePrecision, Inexact, Precision, SsePrecision
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+
+-- ---- formats and operations in the model's syntax
+
+abbrev pub sse : Format → SsePrecision
+sse binary32 = SsePrecision.single
+sse binary64 = SsePrecision.double
+
+abbrev pub ieee : Format → IeeePrecision
+ieee f = SsePrecision-ieee (sse f)
+
+abbrev pub precision : Format → Precision
+precision f = SsePrecision-precision (sse f)
+
+abbrev pub layout : Format → Ieee.FloatFormat
+layout f = Precision-format (precision f)
+
+abbrev pub wide : Format → ℕ
+wide f = FloatFormat-width (layout f)
+
+abbrev pub to_whole : RoundMode → FloatUnaryOp
+to_whole mode =
+    FloatUnaryOp.round
+      (record { places = ofNat 4 0; mode = some mode; inexact = Inexact.suppressed })
+
+-- Only `Eq`, `Lt`, `Le` and `Ne` are tests.
+abbrev pub predicate : FloatLaneOp → FloatPredicate
+predicate FloatLaneOp.Eq = record {
+  less = false;
+  equal = true;
+  greater = false;
+  unordered = false;
+  kind = CompareKind.quiet;
+}
+predicate FloatLaneOp.Lt = record {
+  less = true;
+  equal = false;
+  greater = false;
+  unordered = false;
+  kind = CompareKind.signaling;
+}
+predicate FloatLaneOp.Le = record {
+  less = true;
+  equal = true;
+  greater = false;
+  unordered = false;
+  kind = CompareKind.signaling;
+}
+predicate _ = record {
+  less = true;
+  equal = false;
+  greater = true;
+  unordered = true;
+  kind = CompareKind.quiet;
+}
+
+-- No instruction rounds ties away from zero, so this has no bytes.
+unfoldable pub ties_away : ℕ → FloatValue → FloatValue
+ties_away step (FloatValue.finite s u) = FloatValue.finite s ((2 * u + step) / (2 * step) * step)
+ties_away step v = v
+
+abbrev pub unary_fn : FloatUn → (p : Precision) → LaneFn p
+unary_fn FloatUn.Sqrt p = FloatArith.squareRoot p
+unary_fn FloatUn.Trunc p = FloatUnaryOp-lane (to_whole RoundMode.towardZero) p false
+unary_fn FloatUn.Floor p = FloatUnaryOp-lane (to_whole RoundMode.down) p false
+unary_fn FloatUn.Ceil p = FloatUnaryOp-lane (to_whole RoundMode.up) p false
+unary_fn FloatUn.RoundEven p = FloatUnaryOp-lane (to_whole RoundMode.nearest) p false
+unary_fn FloatUn.Round p = λ c _ _.
+    let t = Precision-format p in Ieee.unary t c λ v. Ieee.exactly (ties_away (Ieee.one t) v)
+
+abbrev pub lane_fn : FloatLaneOp → (p : Precision) → LaneFn p
+lane_fn FloatLaneOp.Add p = FloatOp-apply p Binary.add
+lane_fn FloatLaneOp.Mul p = FloatOp-apply p Binary.mul
+lane_fn FloatLaneOp.Sub p = FloatOp-apply p Binary.sub
+lane_fn FloatLaneOp.Div p = FloatOp-apply p Binary.div
+lane_fn FloatLaneOp.Min p = FloatOp-apply p Binary.min
+lane_fn FloatLaneOp.Max p = FloatOp-apply p Binary.max
+lane_fn (FloatLaneOp.Of u) p = unary_fn u p
+lane_fn test p = FloatPredicate-apply (predicate test) p
+
+abbrev pub in_lanes : FloatOp → FloatLaneOp
+in_lanes FloatOp.Add = FloatLaneOp.Add
+in_lanes FloatOp.Mul = FloatLaneOp.Mul
+in_lanes FloatOp.Sub = FloatLaneOp.Sub
+in_lanes FloatOp.Div = FloatLaneOp.Div
+in_lanes (FloatOp.Of u) = FloatLaneOp.Of u
+
+abbrev pub fused_fn : (p : Precision) → LaneFn p
+fused_fn p = FloatArith.FmaOrder-apply FmaOp.fmadd p FmaOrder.o231
+
+abbrev pub ints_to : Format → Conversion
+ints_to f = Conversion.fromInt Sign.signed Size16Up.b32 (ieee f)
+
+abbrev pub to_ints : Format → Conversion
+to_ints f = Conversion.toInt Fraction.truncated (ieee f) Sign.signed Size16Up.b32
+
+abbrev pub across : Format → Conversion
+across f = Conversion.float (ieee (other_format f)) (ieee f)
+
+abbrev pub to_doubles : Bool → Conversion
+to_doubles true = ints_to binary64
+to_doubles false = across binary64
+
+-- ---- one float
+
+unfoldable pub float_lane : FloatLaneOp → Format → ℕ → ℕ → ℕ
+float_lane o f a b =
+    let w = ofNat (wide f) in toNat (lane_fn o (precision f) initial (w 0) (w a) (w b)).value
+
+abbrev pub arith : FloatOp → Format → ℕ → ℕ → ℕ
+arith o = float_lane (in_lanes o)
+
+-- a * b + c
+unfoldable pub fused : Format → ℕ → ℕ → ℕ → ℕ
+fused f a b c =
+    let w = ofNat (wide f) in toNat (fused_fn (precision f) initial (w c) (w a) (w b)).value
+
+unfoldable pub order : Format → ℕ → ℕ → FloatOrder
+order f a b =
+    Ieee.compare (Ieee.unpack (layout f) initial (ofNat (wide f) a))
+      (Ieee.unpack (layout f) initial (ofNat (wide f) b))
+
+unfoldable pub compare_flags : Format → ℕ → ℕ → Flags
+compare_flags f a b = known (FloatOrder-flags (order f a b) blank)
+
+unfoldable pub to_int : Format → Width → ℕ → ℕ
+to_int f w a =
+    toNat
+      (floatToInt (layout f) (Fraction-control initial Fraction.truncated) (bits w)
+        (ofNat (wide f) a) Sign.signed).value
+
+unfoldable pub of_int : Format → Width → ℕ → ℕ
+of_int f w a = toNat (Ieee.ofInt (layout f) initial (toInt (ofNat (bits w) a))).value
+
+-- from the other format
+unfoldable pub to_format : Format → ℕ → ℕ
+to_format f a =
+    toNat
+      (convertFloat (precision (other_format f)) (precision f) initial
+        (ofNat (wide (other_format f)) a)).value
+
+-- ---- the lanes of n bytes
+
+abbrev pub by_lanes : (n : ℕ) (f : Format) → LaneFn (precision f) → ℕ → ℕ → ℕ → ℕ
+by_lanes n f g old a b =
+    let at : ℕ → ℕ → Bits (wide f) = λ x. lane (ofNat (8 * n) x) (wide f) in
+    toNat (ofLanes (8 * n) (wide f) λ i. (g initial (at old i) (at a i) (at b i)).value)
+
+unfoldable pub float_lanes : ℕ → FloatLaneOp → Format → ℕ → ℕ → ℕ
+float_lanes n o f a b = by_lanes n f (lane_fn o (precision f)) 0 a b
+
+unfoldable pub fused_lanes : ℕ → Format → ℕ → ℕ → ℕ → ℕ
+fused_lanes n f a b c = by_lanes n f (fused_fn (precision f)) c a b
+
+-- the first `count` lanes
+unfoldable pub converted : Conversion → ℕ → ℕ → ℕ
+converted k count a =
+    let from = Size.bits (Conversion-source k) in
+    let to = Size.bits (Conversion-target k) in
+    toNat (
+      ofLanes (count * to) to
+        λ i. (Conversion-apply initial to (lane (ofNat (count * from) a) from i) k).value)
+
+abbrev pub doubled : Bool → ℕ → ℕ
+doubled ints = converted (to_doubles ints) 4
+
+-- d gets the register x, its low float replaced by a function of that float and another place
+abbrev pub scalar : Format → Vreg → Vreg → Src → (ℕ → ℕ → ℕ) → Micro
+scalar t d x p k =
+    reading2 (vec x.n) p [ to_vec d.n ]
+      λ a b f. gives (replace_low (width_of t) a (k (a % 2 ^ bits (width_of t)) b)) f

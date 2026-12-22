@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the allocator's tables mean.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Swept use HasTables, SharesExist, life_at, life_of, swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use allocate-Allocator as Allocator, builder-Builder as Builder
+from Rattle.flat_ir.specs.Program use Placement, Program, mentions
+from Rattle.flat_machine.specs.Allocated use Homes, IsAllocated, Layout
+from Rattle.flat_machine.specs.Live use Item, defines, may_wait, uses, variable
+from RattleLanguage.Options use any, only_if, without
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub saved_in : (used : ℕ) → List ℕ
+saved_in used = without (λ register. eqb (used / 2 ^ register % 2) 0) [ 3, 5, 12, 13 ]
+
+abbrev pub AreAscending : List (ℕ × ℕ) → Type 0
+AreAscending (first ∷ second ∷ rest) = (first.1 ≤ second.1) × AreAscending (second ∷ rest)
+AreAscending _ = Unit
+
+abbrev pub all_may_wait : Program → (count : ℕ) → Bool
+all_may_wait _ zero = true
+all_may_wait program (suc count) = all_may_wait program count && may_wait program count
+
+mod _ (b : Builder) (s : Sweeper) (a : Allocator) where
+  abbrev pub is_framed : Bool
+  is_framed = not (eqb a.frame_size 0) || ltb 0 (length a.calls)
+
+  abbrev pub frame_size : ℕ
+  frame_size =
+      let above = 8 * length (saved_in a.used) + 8 in
+      cond is_framed ((a.frame_size + above + 15) / 16 * 16 - above) 0
+
+  abbrev pub checks_late : Bool
+  checks_late =
+      eqb (length a.calls) 0 && leb frame_size 3072 && all_may_wait (program_of b) (length b.ops)
+
+  abbrev pub layout : Layout
+  layout = record {
+    saved = saved_in a.used;
+    is_framed = is_framed;
+    checks_late = checks_late;
+    size = frame_size;
+    stack_slots = s.stack_slots;
+    first = a.first;
+    may_turn = ltb 0 b.latest_loop;
+  }
+
+  abbrev pub is_reloaded : (call life : ℕ) → Bool
+  is_reloaded call life =
+      any (λ (it : ℕ × ℕ). eqb it.0 life && ltb it.1 call) a.reloaded
+      && ltb call (life_at b s life).end
+      && not (eqb (life_at b s life).register 255)
+
+  -- The lives that the tables and the operations name are in the table of lives.
+  pub record LivesExist : Type 0 where
+    pub shared : SharesExist s
+    pub reloaded : (it : ℕ × ℕ) → IsIn it a.reloaded → it.0 < length s.lives
+    pub variables : (position number : ℕ)
+        → uses (swept b s) position (variable number)
+            || defines (swept b s) position (variable number)
+          ≡ true
+        → number < length s.assigned
+
+  -- `source` says where the reloaded life at this index of the list is loaded from.
+  pub record IsPlacedBy (source : (index life : ℕ) → ℕ) (IsListed : Type 0) : Type 0 where
+    pub homes : Homes
+    pub placement : Placement
+    pub is_allocated : IsAllocated (swept b s) homes layout placement
+    pub has_tables : HasTables b s
+    pub lives_exist : LivesExist
+    pub has_lives : homes.life ≡ life_of b s
+    pub has_reloads : (homes.is_reloaded ≡ is_reloaded) × AreAscending a.reloaded
+    pub has_homes : (position : ℕ) (it : Item)
+        → homes.is_live position it
+            || defines (swept b s) position it
+            || uses (swept b s) position it
+          ≡ true
+        → let life = life_at b s (life_of b s it) in
+          (homes.register (life_of b s it) ≡ only_if (not (eqb life.register 255)) life.register)
+          × (homes.slot (life_of b s it) ≡ only_if (not (eqb life.slot 0xffffffff)) life.slot)
+    pub has_reloaded_homes : (call index : ℕ) (entry : ℕ × ℕ)
+        → get_elem? a.reloaded index ≡ some entry
+        → is_reloaded call entry.0 ≡ true
+        → let life = life_at b s entry.0 in
+          (homes.register entry.0 ≡ some life.register)
+          × (homes.source entry.0 ≡ some (source index entry.0))
+          × (homes.slot entry.0 ≡ only_if (not (eqb life.slot 0xffffffff)) life.slot)
+    pub is_listed : IsListed
+    pub has_offsets : (object : ℕ)
+        → mentions (swept b s) object ≡ true
+        → get_elem? a.offsets object ≡ some (a.first + placement.offset object)
+
+  -- Each life that is reloaded still has its slot.
+  abbrev pub IsScanned : Type 0
+  IsScanned = IsPlacedBy (λ _ life. (life_at b s life).slot) Unit
+
+  abbrev pub IsPlaced : Type 0
+  IsPlaced =
+      IsPlacedBy (λ index _. get_or a.sources index 0xffffffff)
+        (length a.sources ≡ length a.reloaded)

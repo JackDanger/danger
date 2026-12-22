@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When searches may be put before chains of tests.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Passes.Replacing use IsBare
+from Rattle.flat.specs.Passes.Tracing use bits_of
+from Rattle.flat_ir.specs.Program use
+    Binds, Program, SameHeader, has_third, is_jump_to, is_label, op_at
+from Rattle.flat_ir.types use Kind, Op
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub is_idle : Kind → Bool
+is_idle Kind.Nothing = true
+is_idle Kind.Constant = true
+is_idle Kind.Label = true
+is_idle _ = false
+
+-- The operations to put before `start`, which find where a chain of tests of `value` leads.
+pub record Search : Type 0 where
+  pub op : (index : ℕ) → Op
+  pub len : ℕ
+  pub start : ℕ
+  pub value : ℕ
+  pub width : ℕ
+  -- Where the new program has the first operation, and the value.
+  pub base : ℕ
+  pub new_value : ℕ
+  -- Labels from this one on are the searches' own.
+  pub first_label : ℕ
+  pub owner : (label : ℕ) → ℕ
+  pub landing : (label : ℕ) → ℕ
+  -- Where the old program has a label.
+  pub place : (label : ℕ) → ℕ
+
+mod _ (search : Search) where
+  abbrev pub is_taken : Op → (number : ℕ) → Bool
+  is_taken op number =
+      let key = bits_of (search.op (op.b - search.base)) % 256 ^ search.width in
+      cond (eqb op.x 3) (leb key number) (cond (eqb op.x 4) (eqb number key) (not (eqb number key)))
+
+  -- Where the old program is to go on, for this number.
+  unfoldable pub exit_from : (number fuel index : ℕ) → ℕ
+  exit_from _ zero _ = search.start
+  exit_from number (suc fuel) index =
+      let op = search.op index in
+      let inside = exit_from number fuel (search.landing op.c) in
+      let away = cond (ltb op.c search.first_label) (search.place op.c) inside in
+      let next = exit_from number fuel (suc index) in
+      cond (leb search.len index) search.start (elim op.kind [
+        | Kind.Jump ↦ away
+        | Kind.Branch ↦ cond (is_taken op number) away next
+        | _ ↦ next
+      ])
+
+  abbrev pub exit : (number : ℕ) → ℕ
+  exit number = exit_from number search.len 0
+
+  mod _ (old : Program) where
+    pub record IsTest (position : ℕ) : Type 0 where
+      pub kind : (op_at old position).kind ≡ Kind.Branch
+      pub value :
+          ((op_at old position).a ≡ search.value) × ((op_at old position).width ≡ search.width)
+      pub key :
+          let it = op_at old (op_at old position).b in
+          (0 < (op_at old position).b) × (it.kind ≡ Kind.Constant) × (it.class ≤ 8)
+
+    abbrev pub key_at : (position : ℕ) → ℕ
+    key_at position = bits_of (op_at old (op_at old position).b) % 256 ^ search.width
+
+    -- A number that is none of the keys so far comes here, and the search sends no key past
+    -- its test.
+    pub data IsOnPath : (position : ℕ) → Type 0 where
+      begins : IsOnPath search.start
+      passes : {position : ℕ}
+          → IsOnPath position
+          → is_idle (op_at old position).kind ≡ true
+          → position < length old.ops
+          → IsOnPath (suc position)
+      falls : {position : ℕ}
+          → IsOnPath position
+          → IsTest position × ((op_at old position).x ≡ 4)
+          → exit (key_at position) ≤ position
+          → IsOnPath (suc position)
+      hops : {position : ℕ} (to : ℕ)
+          → IsOnPath position
+          → IsTest position × ((op_at old position).x ≡ 5)
+          → exit (key_at position) ≤ position
+          → (position < to) × (is_label (op_at old position).c (op_at old to) ≡ true)
+          → IsOnPath to
+
+    abbrev pub Aims : (index label : ℕ) → Type 0
+    Aims index label =
+        (label < search.first_label)
+          × IsOnPath (search.place label)
+          × (is_label label (op_at old (search.place label)) ≡ true)
+        ⊎ (search.first_label ≤ label)
+          × ((index < search.landing label) × (search.landing label < search.len))
+          × (is_label label (search.op (search.landing label)) ≡ true)
+
+    pub data IsPart (index : ℕ) (op : Op) : Type 0 where
+      constant : op.kind ≡ Kind.Constant → IsBare op → bits_of op < 256 ^ op.class → IsPart index op
+      label :
+          op.kind ≡ Kind.Label
+          → IsBare op
+          → (search.first_label ≤ op.c)
+            × (search.landing op.c ≡ index)
+            × (search.owner op.c ≡ search.start)
+          → IsPart index op
+      jump : op.kind ≡ Kind.Jump → IsBare op → Aims index op.c → IsPart index op
+      branch :
+          op.kind ≡ Kind.Branch
+          → (op.a ≡ search.new_value)
+            × (op.width ≡ search.width)
+            × ((op.x ≡ 3) ⊎ (op.x ≡ 4) ⊎ (op.x ≡ 5))
+          → (search.base ≤ op.b)
+            × (op.b < search.base + index)
+            × ((search.op (op.b - search.base)).kind ≡ Kind.Constant)
+          → Aims index op.c
+          → IsPart index op
+
+    pub record Suits : Type 0 where
+      pub starts : IsTest search.start
+      pub is_word : (op_at old search.value).class ≤ 8
+      pub parts : (index : ℕ)
+          → index < search.len
+          → let op = search.op index in IsPart index op × (op.c < 2 ^ 32) × (op.d < 2 ^ 32)
+
+-- A search for each position, most of which are empty.
+pub record Searches : Type 0 where
+  pub op : (start index : ℕ) → Op
+  pub len : (start : ℕ) → ℕ
+  pub value : (start : ℕ) → ℕ
+  pub width : (start : ℕ) → ℕ
+  pub first_label : ℕ
+  pub owner : (label : ℕ) → ℕ
+  pub landing : (label : ℕ) → ℕ
+  pub place : (label : ℕ) → ℕ
+  -- Where the new program has an old operation.
+  pub shift : (position : ℕ) → ℕ
+
+mod _ (all : Searches) where
+  abbrev pub base : (start : ℕ) → ℕ
+  base start = all.shift start - all.len start
+
+  abbrev pub search_at : (start : ℕ) → Search
+  search_at start = record {
+    op = all.op start;
+    len = all.len start;
+    start = start;
+    value = all.value start;
+    width = all.width start;
+    base = base start;
+    new_value = all.shift (all.value start);
+    first_label = all.first_label;
+    owner = all.owner;
+    landing = all.landing;
+    place = all.place;
+  }
+
+  abbrev pub moved : Op → Op
+  moved op = record op {
+    a = all.shift op.a;
+    b = all.shift op.b;
+    c = cond (has_third op.kind) (all.shift op.c) op.c;
+  }
+
+  abbrev pub MakesRoom : Type 0
+  MakesRoom =
+      (all.shift 0 ≡ 0)
+      × ((position : ℕ)
+          → all.shift (suc position) ≡ suc (all.shift position) + all.len (suc position))
+
+pub record Inserts (old new : Program) : Type 0 where
+  pub all : Searches
+  pub room : MakesRoom all
+  pub suits : (start : ℕ) → 0 < all.len start → Suits (search_at all start) old
+  pub header : SameHeader old new
+  pub floats : new.is_float ≡ old.is_float
+  pub size : (length new.ops ≡ all.shift (length old.ops)) × (length new.ops < 2 ^ 31)
+  pub outside : (position : ℕ) → op_at new (all.shift position) ≡ moved all (op_at old position)
+  pub inside : (start index : ℕ)
+      → index < all.len start
+      → op_at new (base all start + index) ≡ all.op start index
+  pub labels_are_old : (label position : ℕ)
+      → Binds old position label ⊎ (is_jump_to label (op_at old position) ≡ true)
+      → label < all.first_label

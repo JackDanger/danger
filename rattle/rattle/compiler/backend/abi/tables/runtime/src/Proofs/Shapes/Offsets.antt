@@ -1,0 +1,661 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Filling a struct's or an enum's offsets and tag words.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use shape_from, shape_of
+from RattleLanguage.Layout.Rules use
+    Arrangement, Plan, cases_from, has_no_values, round_up, tag_size
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape, tag_of_variant, variant_of_tag
+from RattleLanguage.Options use all, bind, is_some, pair_up
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use IntTy, Ty, TypeDefinition, TypeId
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use GenericArgs, instance_of
+from RattleTableRuntime.Language use
+    Statement, fill, fill_offsets, fill_tag, fill_variants, variant_start, ◌⨾◌
+from RattleTableRuntime.Layouts use fill_tag_procedure
+from RattleTableRuntime.Layouts.Plans use no_tag, plan_word, tag_in_front, tag_in_niche
+from RattleTableRuntime.Meaning use Caller, HasWord, Runs, in_scratch
+from RattleTableRuntime.Proofs.Rules use counts, enter
+from RattleTableRuntime.Proofs.Shapes.Arrangements use
+    fixed_tag_size, map_at, offset_by_plan, offset_content, offsets_by, plan_by_size, plan_for,
+    shape_by_plan
+from RattleTableRuntime.Proofs.Shapes.Cases use field_of
+from RattleTableRuntime.Proofs.Shapes.Definitions use
+    extents_at, field_layouts, from_map_at, is_among_all, layout_for
+from RattleTableRuntime.Proofs.Shapes.Drafts use
+    Directs, IsDraft, Words, directions_in, frames_in, in_draft, is_scratch, with_words
+from RattleTableRuntime.Proofs.Shapes.Enums use magnitude_of, plan_of
+from RattleTableRuntime.Proofs.Shapes.Fields use end_after, end_after_more, end_after_none
+from RattleTableRuntime.Proofs.Shapes.Fills use AreFlags, field_of_shape
+from RattleTableRuntime.Proofs.Shapes.Headers use IsOwnType, Updates, fill_word, words_of_named
+from RattleTableRuntime.Proofs.Shapes.Members use AreLaidOut, extents, own_enum
+from RattleTableRuntime.Proofs.Shapes.Most use most
+from RattleTableRuntime.Proofs.Shapes.Numbers use Yields, aligned_spec, yields
+from RattleTableRuntime.Proofs.Shapes.Plans use guest_start_spec
+from RattleTableRuntime.Proofs.Shapes.Rows use
+    HasVariant, has_header, has_variant, is_index, is_own_word, tags_are_apart
+from RattleTableRuntime.Proofs.Shapes.Tagging use
+    HasRepr, chosen_width, front_words, has_no_bytes, has_own_discriminants, niche_words,
+    only_variant, paired_count, untagged_words
+from RattleTableRuntime.Proofs.Shapes.Tags use largest_magnitude_spec
+from RattleTableRuntime.Proofs.Shapes.Variants use Enum, HasEnum, in_field_spec
+from RattleTableRuntime.Proofs.Steps.Recipes use TypeAt, moved_word
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls, Tries
+from RattleTableRuntime.Scratch use align_slot, item_frame, scratch_words, size_slot
+from RattleTableRuntime.TypeWords use IsFirstTag, IsLayoutWord, IsPacked
+from RattleTables.Encoding use past
+from RattleTables.Format use enum_flag, layout_slots, no_variant
+from RattleTables.Metadata use AreTagWords, HasDiscriminants, all_fields, first_field
+from RattleTables.Proofs.Lists use element_at, is_inside
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Recipe use is_enum
+from RattleTables.Stored use Tables
+from RattleTables.Table use or_zero, slot_at, word_at
+from RattleTables.View use Extends, View
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, get_or, length, length-map
+from std.Bool use cond, not, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A proof can name the rest of a body, if several branches lead there.
+abbrev pub but_first : Statement → Statement
+but_first (_ ⨾ rest) = rest
+but_first other = other
+
+same_field : {A : Type 0} (variants : List (List A)) (a i b j : ℕ) (first second : List A)
+    → get_elem? variants a ≡ some first
+    → get_elem? variants b ≡ some second
+    → i < length first
+      × j < length second
+      × (first_field variants a + i ≡ first_field variants b + j)
+    → (a ≡ b) × (i ≡ j)
+same_field [] _ _ _ _ first _ found _ _ = absurd (none-ne-some first found)
+same_field (_ ∷ _) zero _ zero _ _ _ _ _ facts = omega only facts
+same_field (own ∷ _) zero _ (suc _) _ first _ found _ facts =
+    absurd (omega only (facts, ap length (some-injective own first found)))
+same_field (own ∷ _) (suc _) _ zero _ _ second _ found facts =
+    absurd (omega only (facts, ap length (some-injective own second found)))
+same_field (_ ∷ rest) (suc a) i (suc b) j first second one other facts =
+    omega only (same_field rest a i b j first second one other (omega only facts))
+
+paired_at : {A B C : Type 0} (f : A → B → C) (left : List A) (right : List B) (i : ℕ) (c : C)
+    → get_elem? (pair_up f left right) i ≡ some c
+    → (a : A) × (b : B) × (get_elem? right i ≡ some b) × (f a b ≡ c)
+paired_at f (a ∷ _) (b ∷ _) zero c found = (a, b, refl, some-injective (f a b) c found)
+paired_at f (_ ∷ left) (_ ∷ right) (suc i) c found = paired_at f left right i c found
+paired_at _ _ _ _ c found = absurd (none-ne-some c found)
+
+-- A shape has no more fields than it has layouts for.
+pub shape_field : (own : Arrangement) (layouts : List (List Layout)) (v index : ℕ) (field : Field)
+    → field_of_shape (shape_from own layouts) v index ≡ some field
+    → (list : List Layout) × (get_elem? layouts v ≡ some list) × index < length list
+shape_field own layouts v index field found =
+    let pair : ℕ → Layout → Field = λ offset layout. record { offset = offset; layout = layout } in
+    let (fields, has_fields, has_field) =
+      bind_found (get_elem? (shape_from own layouts).variants v) (λ list. get_elem? list index)
+        found in
+    let (offsets, list, has_list, same) =
+      paired_at (pair_up pair) own.offsets layouts v fields has_fields in
+    (list, has_list,
+      omega only (is_inside fields index has_field, ap length same, paired_count pair offsets list))
+
+same_first_tag : (shape : Shape) (a b : ℕ) → IsFirstTag shape a → IsFirstTag shape b → a ≡ b
+same_first_tag _ _ _ (inl one) (inl other) = one.1 ∙ sym other.1
+same_first_tag _ _ _ (inl plain) (inr tagged) = absurd (grind_qf only (plain.0, tagged.0, tagged.1))
+same_first_tag _ _ _ (inr tagged) (inl plain) = absurd (grind_qf only (plain.0, tagged.0, tagged.1))
+same_first_tag shape a b (inr one) (inr other) = elim (dec_lt one.2 other.2) [
+  | yes lower ↦ absurd (none-ne-some a (sym (other.4 one.2 lower) ∙ one.3))
+  | no not_lower ↦ elim (dec_lt other.2 one.2) [
+    | yes higher ↦ absurd (none-ne-some b (sym (one.4 other.2 higher) ∙ other.3))
+    | no not_higher ↦
+        let same : one.2 ≡ other.2 = omega only (not_lower, not_higher) in
+        some-injective a b (sym one.3 ∙ ap (tag_of_variant shape) same ∙ other.3)
+  ]
+]
+
+mod _ (caller : Caller) {id : TypeId} {recipe : ℕ} (at : TypeAt caller.is_linked id recipe)
+    (arguments : GenericArgs) (view : View) (depth : ℕ)
+    (laid_out : AreLaidOut caller at arguments view depth
+      (length (all_fields at.definition.variants))) where
+  abbrev it : TypeDefinition
+  it = at.definition
+
+  abbrev enum : Enum
+  enum = own_enum caller at arguments view depth laid_out
+
+  abbrev layouts : List (List Layout)
+  layouts = field_layouts caller.executable.program.declarations id arguments it
+
+  abbrev pub shape_for : Plan → Shape
+  shape_for plan =
+      shape_by_plan plan (cases_from at.definition.repr 0 (extents caller at arguments))
+        (field_layouts caller.executable.program.declarations id arguments at.definition)
+
+  -- The plan has passed its checks.
+  pub record IsAccepted (table : ℕ) (frames : List ℕ) (plan : Plan) : Type 1 where
+    pub own : IsOwnType caller view table (instance_of id arguments)
+    pub known : (tables : Tables)
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → (words : Words) → frames_in words ≡ frames
+        → HasEnum caller (with_words tables words) table enum
+    pub has_recipe : (words : Words) → frames_in words ≡ frames → words (suc item_frame) ≡ recipe
+    pub is_chosen : plan_of (fixed_tag_size it.repr.tag) enum.cases ≡ plan
+    pub has_shape :
+        shape_of caller.executable.program.declarations (instance_of id arguments)
+        ≡ some (shape_for plan)
+    pub is_small : (v index offset : ℕ)
+        → offset_content (shape_for plan) v index ≡ some offset
+        → offset ≤ max_type_size x86_64
+
+  declared_field : (plan : Plan) (v index : ℕ) (field : Field)
+      → field_of_shape (shape_for plan) v index ≡ some field
+      → (fields : List Ty) × (get_elem? it.variants v ≡ some fields)
+        × index < length fields
+        × first_field it.variants v + index < length (all_fields it.variants)
+  declared_field plan v index field found =
+      let (list, has_list, inside) =
+        shape_field
+          (record {
+            extent = record {
+              size = plan.size;
+              align = plan.align;
+              inhabited = not (all has_no_values enum.cases);
+              niche = plan.niche;
+            };
+            offsets = map (offsets_by plan) enum.cases;
+            tag = plan.tag;
+            tags = map plan.tag_of enum.cases;
+            untagged = plan.untagged;
+          })
+          layouts v index field found in
+      let (fields, has_fields, same) =
+        from_map_at (map (layout_for caller.executable.program.declarations id arguments it))
+          it.variants v has_list in
+      let within : index < length fields = omega only (inside, ap length same,
+        length-map fields (layout_for caller.executable.program.declarations id arguments it)) in
+      (fields, has_fields, within,
+        is_inside (all_fields it.variants) _ (
+          is_among_all caller.executable.program.declarations id arguments it v index has_fields
+            (element_at fields index within).1))
+
+  abbrev IsMember : TypeDefinition → Shape → (index n : ℕ) → Type 0
+  IsMember own shape index n =
+      ((v number : ℕ) (field : Field)
+        → field_of_shape shape v number ≡ some field
+        → index ≡ layout_slots + first_field own.variants v + number
+        → n ≡ field.offset)
+      × (index ≡ layout_slots + length (all_fields own.variants) → IsFirstTag shape n)
+      × (index ≡ layout_slots + length (all_fields own.variants) + 1 → IsPacked shape n)
+
+  mod _ {table : ℕ} {frames : List ℕ} {plan : Plan} (accepted : IsAccepted table frames plan)
+      (words : Words) (framed : frames_in words ≡ frames) where
+    in_frame : {tables : Tables}
+        → HasWord caller
+            (with_words tables words)
+            (word_at caller.scratch_address (suc item_frame))
+            recipe
+    in_frame = in_scratch (suc item_frame) (is_scratch refl) refl (accepted.has_recipe words framed)
+
+    fill_member : {tables : Tables} {room : ℕ} (index value : ℕ)
+        → 0 < room
+          × layout_slots ≤ index
+          × index < layout_slots + length (all_fields it.variants) + cond (is_enum it) 2 0
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → IsMember it (shape_for plan) index value
+        → (IsMember it (shape_for plan) index 0 → value ≡ 0)
+        → Updates caller tables words room fill [ table, index, value ] λ _ later.
+          (n : ℕ) × (later.word (slot_at table index) ≡ some n)
+          × IsMember it (shape_for plan) index n
+    fill_member index value deep is_cache grows is_member if_zero = record {
+      next = λ done.
+          let as_member : (later : View) (n : ℕ)
+              → IsLayoutWord caller.executable.program.declarations (instance_of id arguments) later
+                  table index n
+              → IsMember it (shape_for plan) index n =
+            λ _ n is_word.
+              let own = is_word.if_member deep.1 in
+              subst (λ one. IsMember it one index n)
+                (some-injective own.shape _ (sym own.is_named.1 ∙ accepted.has_shape))
+                (subst (λ one. IsMember one own.shape index n)
+                  (some-injective own.definition it (sym own.is_named.0 ∙ at.is_declared))
+                  (own.if_offset, own.if_first, own.if_packed)) in
+          (fill_word caller accepted.own index
+              (omega only (deep.2, words_of_named caller id arguments it at.is_declared)) value
+              deep.0 is_cache grows
+              (record {
+                if_extent = λ low. absurd (omega only (low, deep.1));
+                if_info = λ low. absurd (omega only (low, deep.1));
+                if_member = λ _. record {
+                  definition = it;
+                  shape = shape_for plan;
+                  is_named = (at.is_declared, accepted.has_shape);
+                  if_offset = is_member.0;
+                  if_first = is_member.1;
+                  if_packed = is_member.2;
+                };
+              })
+              λ later empty. if_zero (as_member later 0 empty)).next
+            λ result later later_cache step (n, has_word, is_word).
+              done result later later_cache step (n, has_word, as_member later.view n is_word);
+    }
+
+    abbrev HasOffsets : View → (v count : ℕ) → Type 0
+    HasOffsets now v count =
+        (k : ℕ) (field : Field)
+        → k < count
+        → let number = get_or (enum.at v).order k k in
+          field_of_shape (shape_for plan) v number ≡ some field
+          → now.word (slot_at table (layout_slots + first_field it.variants v + number))
+            ≡ some field.offset
+
+    fill_offsets_spec : {tables : Tables} {room : ℕ} (v : ℕ)
+        → v < enum.count
+        → 2 < room
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → Updates caller tables words room fill_offsets
+            [ table, v, plan.start (enum.at v) ]
+            λ _ later. HasOffsets later v (length (enum.at v).extents)
+    fill_offsets_spec {tables} v inside deep is_cache grows = record {
+      next = λ done.
+          let case = enum.at v in
+          let (fields, has_fields) = element_at it.variants v inside in
+          let same_count =
+            (extents_at caller.executable.program.declarations id arguments it v fields
+              has_fields).0 in
+          let row =
+            subst⁻¹ (HasVariant caller at v) same_count
+              (has_variant caller at v fields has_fields) in
+          enter caller (omega only deep) (refl,
+            λ _ any_index any_n. (_, in_frame, (_, in_frame, (_, row.has_position,
+              (omega only row.fits,
+              counts (length case.extents)
+                (λ i.
+                  (n end : ℕ) × (now : Tables) × (end ≡ end_after case.order case.extents
+                      (plan.start case) i)
+                  × IsCache caller.is_linked now
+                  × Extends tables.view now.view
+                  × HasOffsets now.view v i)
+                (λ _ state. ([ table, v, state.1, past recipe row.position, any_index, state.0 ],
+                  with_words state.2 words))
+                (any_n, plan.start case, tables, sym (end_after_none case.order case.extents _),
+                  is_cache, same_view _, λ _ _ before. absurd (omega only before))
+                (λ _ _ _ limit. (_, row.has_count, limit))
+                (λ i (_, end, now, is_end, now_cache, so_far, earlier) within _ again.
+                  let known = accepted.known now now_cache (grows then so_far) words framed in
+                  let number = get_or case.order i i in
+                  let own = field_of case i in
+                  let small = ((enum.is_enum.is_case v inside).is_bounded i within).is_small in
+                  let has_offset =
+                    offset_by_plan enum plan layouts v i _ inside within
+                      (map_at
+                        (map (layout_for caller.executable.program.declarations id arguments it))
+                        it.variants v has_fields)
+                      (length-map fields
+                          (layout_for caller.executable.program.declarations id arguments it)
+                        ∙ sym same_count)
+                    ∙ λ j. some (round_up (sym is_end j) own.align) in
+                  let low = accepted.is_small v number _ has_offset in
+                  let (list, has_list, further) =
+                    bind_found (get_elem? (shape_for plan).variants v)
+                      (λ one. bind (get_elem? one number) λ (found : Field). some found.offset)
+                      has_offset in
+                  let (field, has_field, is_offset) =
+                    bind_found (get_elem? list number) (λ (found : Field). some found.offset)
+                      further in
+                  let is_field : field_of_shape (shape_for plan) v number ≡ some field =
+                    ap (λ (found : Option (List Field)). bind found λ one. get_elem? one number)
+                      has_list
+                    ∙ has_field in
+                  let same_offset = some-injective field.offset _ is_offset in
+                  let place = declared_field plan v number field is_field in
+                  (in_field_spec known v inside i align_slot within (omega only deep)).next (
+                    (aligned_spec caller (omega only (deep, small, low))).next (_, row.first, (_,
+                      row.order i within, (omega only (place.3, (has_header caller at).are_few),
+                      (fill_member _ _ (omega only (deep, place.3)) now_cache (grows then so_far)
+                          (λ other index one found same.
+                              let also = declared_field plan other index one found in
+                              let alike =
+                                same_field it.variants v number other index place.0 also.0 place.1
+                                  also.1 (place.2, also.2, omega only same) in
+                              sym same_offset
+                              ∙ ap (λ (it : Field). it.offset)
+                                  (some-injective field one (
+                                    sym is_field
+                                    ∙ ap₂ (field_of_shape (shape_for plan)) alike.0 alike.1
+                                    ∙ found)),
+                            λ same. absurd (omega only (same, place.3)),
+                            λ same. absurd (omega only (same, place.3)))
+                          λ empty.
+                            sym (empty.0 v number field is_field (omega only) ∙ same_offset)).next
+                        λ _ later later_cache step (n, has_word, is_member).
+                          (in_field_spec
+                              (accepted.known later later_cache ((grows then so_far) then step)
+                                words framed)
+                              v inside i size_slot within (omega only deep)).next
+                            (omega only (low, small),
+                              again (own.size, round_up end own.align + own.size, later,
+                                (λ j. round_up (is_end j) own.align + own.size)
+                                  ∙ sym (end_after_more case.order case.extents _ i),
+                                later_cache, so_far then step,
+                                λ k one before found. elim (ℕ_discrete k i) [
+                                  | yes same ↦
+                                      let alike = ap (λ j. get_or case.order j j) same in
+                                      let index : layout_slots
+                                            + first_field it.variants v
+                                            + get_or case.order k k
+                                          ≡ first_field it.variants v + number + layout_slots =
+                                        omega only alike in
+                                      ap (λ j. later.view.word (slot_at table j)) index
+                                      ∙ has_word
+                                      ∙ λ j. some (is_member.0 v _ one found (sym index) j)
+                                  | no other ↦
+                                      step.word _ _
+                                        (earlier k one (omega only (before, other)) found)
+                                ])))))))
+                λ state. done 0 state.2 state.4 state.5 state.6)))));
+    }
+
+    abbrev pub HasAllOffsets : View → (count : ℕ) → Type 0
+    HasAllOffsets now count =
+        (v index : ℕ) (field : Field)
+        → v < count
+        → field_of_shape (shape_for plan) v index ≡ some field
+        → now.word (slot_at table (layout_slots + first_field at.definition.variants v + index))
+          ≡ some field.offset
+
+    pub fill_variants_spec : {tables : Tables} {room : ℕ}
+        → 7 < room
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → Directs (directions_in words) plan
+        → Updates caller tables words room fill_variants
+            [ table, length at.definition.variants ]
+            λ _ later. (v : ℕ) → HasAllOffsets later (suc v)
+    fill_variants_spec {tables} {room} deep is_cache grows directs = record {
+      next = λ done. enter caller (omega only deep) (refl,
+          λ any_index any_n.
+            counts enum.count
+              (λ v.
+                ℕ
+                × (now : Tables) × IsCache caller.is_linked now
+                × Extends tables.view now.view
+                × HasAllOffsets now.view v)
+              (λ _ state. ([ table, enum.count, any_index, state.0 ], with_words state.1 words))
+              (any_n, tables, is_cache, same_view _, λ _ _ _ before. absurd (omega only before))
+              (λ _ _ _ limit. limit)
+              (λ v (_, now, now_cache, so_far, earlier) inside _ again.
+                (variant_start_spec now v inside now_cache (grows then so_far)).next (
+                  (fill_offsets_spec v inside (omega only deep) now_cache (grows then so_far)).next
+                    λ n later later_cache step filled. again (n, later, later_cache,
+                      so_far then step,
+                      λ other index field before. elim (ℕ_discrete v other) [
+                        | yes same ↦
+                            subst
+                              (λ own.
+                                field_of_shape (shape_for plan) own index ≡ some field
+                                → later.view.word (
+                                    slot_at table
+                                      (layout_slots + first_field it.variants own + index))
+                                  ≡ some field.offset)
+                              same
+                              λ found.
+                                let place = declared_field plan v index field found in
+                                let (k, within, is_index) =
+                                  (enum.is_enum.is_case v inside).is_order.position index (
+                                    omega only (place.2,
+                                      (extents_at caller.executable.program.declarations id
+                                        arguments it v place.0 place.1).0)) in
+                                subst
+                                  (λ own.
+                                    field_of_shape (shape_for plan) v own ≡ some field
+                                    → later.view.word (
+                                        slot_at table
+                                          (layout_slots + first_field it.variants v + own))
+                                      ≡ some field.offset)
+                                  is_index (filled k field within) found
+                        | no differs ↦ λ found.
+                            step.word _ _
+                              (earlier other index field (omega only (before, differs)) found)
+                      ])))
+              λ state. done 0 state.1 state.2 state.3 λ _ v index field _ found.
+                state.4 v index field
+                  (is_inside it.variants v (declared_field plan v index field found).1) found);
+    }
+      where
+        variant_start_spec : (now : Tables) (v : ℕ)
+            → v < enum.count
+            → IsCache caller.is_linked now
+            → Extends view now.view
+            → Yields caller
+                (with_words now words)
+                (room - 1)
+                variant_start
+                [ table, v ]
+                (plan.start (enum.at v))
+        variant_start_spec now v inside now_cache so_far = yields caller (omega only deep) λ _ done.
+            (refl,
+              λ _. (_, in_draft 12 refl,
+                (λ plain. (_, in_draft 9 refl, done _ (directs.in_front plain (enum.at v))),
+                λ in_niche.
+                  let own = directs.with_niche (omega only in_niche) in
+                  (_, in_draft 10 refl,
+                    (guest_start_spec now frames (accepted.known now now_cache so_far) words framed
+                        v inside (omega only deep, own.0.0)).next
+                      (done _ (own.1 (enum.at v)))))))
+
+    pub record HasTags (now : View) (flags : ℕ) : Type 0 where
+      pub are_flags : AreFlags flags
+      pub unless_enum :
+          flags ≡ 0
+          → (plan.tag.size ≡ 0)
+            × ((variant : ℕ) → variant_of_tag (shape_for plan) 0 ≡ some variant → variant ≡ 0)
+      pub if_enum :
+          flags ≡ enum_flag
+          → (first : ℕ) × (packed : ℕ) × (now.word
+                (slot_at table (layout_slots + length (all_fields it.variants)))
+              ≡ some first)
+            × (now.word (slot_at table (layout_slots + length (all_fields it.variants) + 1))
+                ≡ some packed)
+            × AreTagWords plan.tag.size first packed (shape_for plan)
+      pub if_explicit : enum_flag < flags → HasDiscriminants it.repr (shape_for plan) (eqb flags 28)
+
+    front_width :
+        plan.untagged ≡ none
+        → 0 < plan.tag.size
+        → (plan.tag.size ≡ cond
+              (is_some it.repr.tag)
+              (fixed_tag_size it.repr.tag)
+              (tag_size x86_64 enum.cases))
+          × (fixed_tag_size it.repr.tag ≡ 0 → 1 < length enum.cases)
+    front_width =
+        subst (HasWidth it.repr.tag)
+          (sym (plan_by_size it.repr.tag enum.cases) ∙ accepted.is_chosen) (by_tag it.repr.tag)
+      where
+        HasWidth : Option IntTy → Plan → Type 0
+        HasWidth tag own =
+            own.untagged ≡ none
+            → 0 < own.tag.size
+            → (own.tag.size ≡ cond (is_some tag) (fixed_tag_size tag) (tag_size x86_64 enum.cases))
+              × (fixed_tag_size tag ≡ 0 → 1 < length enum.cases)
+
+        by_tag : (tag : Option IntTy) → HasWidth tag (plan_for tag enum.cases)
+        by_tag (some _) _ positive = (refl, λ empty. absurd (omega only (empty, positive)))
+        by_tag none lacks positive =
+            let own = chosen_width enum.cases lacks positive in (own.0, λ _. own.1)
+
+    pub fill_tag_spec : {tables : Tables} {room : ℕ} (old : Words)
+        → 8 < room
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → IsDraft (length at.definition.variants) old plan
+        → directions_in words ≡ directions_in old
+        → Updates caller tables words room fill_tag [ table ] λ flags later. HasTags later flags
+    fill_tag_spec {tables} {room} old deep is_cache grows is_draft alike = record {
+      next = λ {Then} done.
+          let header = has_header caller at in
+          let is_few : (length layouts ≡ enum.count) × enum.count < no_variant =
+            (length-map it.variants
+                (map (layout_for caller.executable.program.declarations id arguments it)),
+              header.are_few.0) in
+          let among = is_draft.are_among in
+          let has_repr : HasRepr it.repr enum = record {
+            is_word = is_own_word caller at;
+            differ = tags_are_apart caller at;
+          } in
+          let width = λ (kind : old plan_word ≡ tag_in_front).
+            front_width (among.if_front kind).0
+              (omega only (is_draft.tag.1, (among.if_front kind).1)) in
+          let drafted =
+            λ (index : ℕ) (test : ltb index scratch_words ≡ true) (same : words index ≡ old index).
+              let own : HasWord caller (with_words tables words)
+                  (word_at caller.scratch_address index) (old index) =
+                in_scratch index (is_scratch test) refl same in
+              own in
+          let has_kind = drafted 12 refl λ j. (alike j).kind in
+          let host_is_low : old 10 < no_variant = elim (ℕ_discrete (old 12) 0) [
+            | yes kind ↦ omega only (is_few.1, (among.if_none kind).1)
+            | no tagged ↦ elim (ℕ_discrete (old 12) 1) [
+              | yes kind ↦ omega only (is_draft.tag.2 ∙ ap or_zero (among.if_front kind).0)
+              | no other ↦ omega only (is_few.1, (among.if_niche (omega only (tagged, other))).1)
+            ]
+          ] in
+          let fields = length (all_fields it.variants) in
+          let fills : is_enum it ≡ true
+              → (first packed : ℕ)
+              → IsFirstTag (shape_for plan) first × IsPacked (shape_for plan) packed
+              → fields + layout_slots < 2 ^ 64
+                × Calls caller (room - 1) fill [ table, fields + layout_slots, first ]
+                    (with_words tables words)
+                    λ _ middle.
+                      fields + layout_slots + 1 < 2 ^ 64
+                      × Calls caller (room - 1) fill [ table, fields + layout_slots + 1, packed ]
+                          middle λ _ last. Then enum_flag last =
+            λ tagged first packed are_right. (omega only header.are_few,
+              (fill_member _ first (grind_qf only (deep, tagged)) is_cache grows
+                  (λ v index field found same.
+                      absurd (omega only (same, (declared_field plan v index field found).3)),
+                    λ _. are_right.0, λ same. absurd (omega only same))
+                  λ empty.
+                    same_first_tag (shape_for plan) first 0 are_right.0 (empty.1 (omega only))).next
+                λ _ _ middle_cache step (own_first, has_first, is_first).
+                  (omega only header.are_few,
+                    (fill_member _ packed (grind_qf only (deep, tagged)) middle_cache
+                        (grows then step)
+                        (λ v index field found same.
+                            absurd (omega only (same, (declared_field plan v index field found).3)),
+                          λ same. absurd (omega only same), λ _. are_right.1)
+                        λ empty.
+                          grind_qf only (are_right.1.if_zero, (empty.2 (omega only)).if_zero)).next
+                      λ _ last last_cache more (own_packed, has_packed, is_packed).
+                        done enum_flag last last_cache (step then more) (record {
+                          are_flags = inr (inl refl);
+                          unless_enum = λ wrong. absurd (omega only wrong);
+                          if_explicit = λ wrong. absurd (omega only wrong);
+                          if_enum = λ _. (own_first, own_packed,
+                              moved_word caller.is_linked last_cache
+                                {a = slot_at table (fields + layout_slots)} (omega only)
+                                (more.word _ _ has_first),
+                              moved_word caller.is_linked last_cache
+                                {a = slot_at table (fields + layout_slots + 1)} (omega only)
+                                has_packed,
+                              (is_packed.2 (omega only)).are_words own_first
+                                (is_first.1 (omega only)));
+                        }))) in
+          enter caller (omega only deep) (refl,
+            λ a b c d.
+              let Rest : Type 0 =
+                Runs caller (Calls caller (room - 1)) (Tries caller (room - 1)) Then
+                  (but_first fill_tag_procedure.body) (λ _ _. ⊥) [ table, a, b, c, d ]
+                  (with_words tables words) in
+              let rest : is_enum it ≡ true → Rest = λ tagged. (_,
+                drafted 10 refl λ j. (alike j).host, (omega only host_is_low, (_, has_kind,
+                (λ kind. (_, in_frame, (_, header.flags,
+                  (λ _.
+                    (largest_magnitude_spec (accepted.known tables is_cache grows words framed) 1
+                        (omega only deep)).next
+                      let own =
+                          has_own_discriminants enum plan layouts old is_draft is_few kind it.repr
+                            has_repr (width kind).0 in
+                        (λ unsigned. (omega only,
+                            done 12 tables is_cache (same_view _) (record {
+                              are_flags = inr (inr (inl refl));
+                              unless_enum = λ wrong. absurd (omega only wrong);
+                              if_enum = λ wrong. absurd (omega only wrong);
+                              if_explicit = λ _.
+                                  subst (λ n. HasDiscriminants it.repr (shape_for plan) (ltb 0 n))
+                                    unsigned own;
+                            })),
+                          λ signed. (omega only,
+                            done 28 tables is_cache (same_view _) (record {
+                              are_flags = inr (inr (inr refl));
+                              unless_enum = λ wrong. absurd (omega only wrong);
+                              if_enum = λ wrong. absurd (omega only wrong);
+                              if_explicit = λ _.
+                                  let test : ltb 0 (most (magnitude_of enum.at 1) enum.count)
+                                      ≡ true =
+                                    grind_qf only signed in
+                                  subst (HasDiscriminants it.repr (shape_for plan)) test own;
+                            }))),
+                  λ implicit. (_, in_frame, (_, header.variants, (omega only is_few.1, (_, in_frame,
+                    (_, header.fields,
+                    fills tagged _ _ (
+                      front_words enum plan layouts old is_draft is_few kind it.repr has_repr
+                        (width kind).0 (is_index caller at implicit)))))))))),
+                λ elsewhere. (_, has_kind,
+                  (λ has_tag.
+                    let kind : tag_in_niche ≤ old 12 = omega only (elsewhere, has_tag) in
+                    (_, drafted 15 refl λ j. (alike j).first_tag, (_,
+                      drafted 14 refl λ j. (alike j).wanted, (_,
+                      drafted 13 refl λ j. (alike j).lowest,
+                      (omega only (host_is_low, is_few.1, (among.if_niche kind).3), (_, in_frame,
+                      (_, header.fields,
+                      fills tagged _ _
+                        (niche_words enum plan layouts old is_draft is_few kind))))))),
+                  λ kind. (_, in_frame, (_, header.fields,
+                    fills tagged _ _
+                      (untagged_words enum plan layouts old is_draft is_few kind))))))))) in
+              (_, in_frame, (_, header.variants,
+                (λ single. (_, in_frame, (_, header.tag_size,
+                  (λ free.
+                    let kind : old 12 ≡ no_tag = elim (ℕ_discrete (old 12) 0) [
+                      | yes same ↦ same
+                      | no tagged ↦ elim (ℕ_discrete (old 12) 1) [
+                        | yes front ↦
+                            absurd
+                              (omega only (single, (width front).1 free, enum.is_enum.has_count))
+                        | no other ↦
+                            let own = among.if_niche (omega only (tagged, other)) in
+                            absurd (omega only (single, own.1, own.2, own.3, own.4))
+                      ]
+                    ] in
+                    done 0 tables is_cache (same_view _) (record {
+                      are_flags = inl refl;
+                      if_enum = λ wrong. absurd (omega only wrong);
+                      if_explicit = λ wrong. absurd (omega only wrong);
+                      unless_enum = λ _. (has_no_bytes enum plan layouts old is_draft is_few kind,
+                          λ v found. omega only (single, (among.if_none kind).1,
+                            only_variant enum plan layouts old is_draft is_few kind 0 v found));
+                    }),
+                  λ given. rest (
+                    elim it.repr.tag
+                        as (λ tag.
+                          ¬ (fixed_tag_size tag ≡ 0)
+                          → is_some tag || not (eqb (length it.variants) 1) ≡ true) [
+                            | some _ ↦ λ _. refl
+                            | none ↦ λ wrong. absurd (wrong refl)
+                          ]
+                      given)))),
+                λ several. rest (grind_qf only several)))));
+    }

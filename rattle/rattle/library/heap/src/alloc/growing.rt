@@ -1,0 +1,105 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Resizing a block that has pages of its own. A null result leaves the block as it was.
+
+use core::operations::{
+    addr, copy_bytes, copy_nonoverlapping, load, remap_pages, store, with_addr,
+};
+use super::{END, header_of, kept, lent};
+use crate::size::MAPPING_UNIT;
+
+/// It leaves a size under `moves_under` to the caller, if a smaller mapping would do.
+#[inline(never)]
+pub unsafe fn grow(
+    block: *mut u8,
+    size: usize,
+    new_size: usize,
+    align: usize,
+    moves_under: usize,
+) -> *mut u8
+    ghost prefix: { specs.allocator.Prefix }
+    requires { specs.IsAlignment align × prefix.size ≤ new_size }
+    requires* { specs.growing.in_mapping prefix align block size }
+    ensures* { specs.growing.grown (specs.growing.in_mapping prefix align) block size result new_size }
+{
+    let address = unsafe { addr(block) };
+    let header = header_of(address);
+    let end = unsafe { load(with_addr(block, header + END) as *const *mut u8) };
+    let room = unsafe { addr(end) } - address;
+    lent::note_resize(address, room, new_size);
+    if is_worth_moving(room, moves_under, new_size) {
+        return 0 as *mut u8;
+    }
+    if new_size <= room {
+        return block;
+    }
+
+    // A kept block's pages are ready, which saves more than the copy costs.
+    let new = kept::take_roomy(new_size, align);
+    if unsafe { addr(new) } == 0 {
+        return unsafe { remap(block, size, new_size, align) };
+    }
+    unsafe {
+        copy_nonoverlapping(new, block, size);
+        kept::keep(block, size);
+    }
+    new
+}
+
+/// Pages can't be remapped to fewer. A copy holds both blocks for a moment, so it has to be small.
+fn is_worth_moving(room: usize, moves_under: usize, new_size: usize) -> bool {
+    new_size < moves_under && new_size < room / 4 && room / 3 > MAPPING_UNIT / 2
+}
+
+unsafe fn remap(block: *mut u8, size: usize, new_size: usize, align: usize) -> *mut u8
+    ghost prefix: { specs.allocator.Prefix }
+    requires { specs.IsAlignment align × size ≤ new_size }
+    requires* { specs.growing.in_mapping prefix align block size }
+    ensures* { specs.growing.grown (specs.growing.in_mapping prefix align) block size result new_size }
+{
+    let address = unsafe { addr(block) };
+    let header = header_of(address);
+    let old = unsafe { load(with_addr(block, header) as *const *mut u8) };
+    let end = unsafe { load(with_addr(block, header + END) as *const *mut u8) };
+    let offset = address - unsafe { addr(old) };
+    let most = !0 - offset;
+    if align > most || new_size > most - align {
+        return 0 as *mut u8;
+    }
+
+    let needed = offset + align + new_size;
+    if needed > !0 - MAPPING_UNIT {
+        return 0 as *mut u8;
+    }
+    let padded = needed + (MAPPING_UNIT - 1);
+    let total = padded - padded % MAPPING_UNIT;
+    let start = unsafe { remap_pages(old, addr(end) - addr(old), total) };
+    if unsafe { addr(start) } == 0 {
+        return start;
+    }
+
+    let found = unsafe { addr(start) } + offset;
+    let latest = found + align - 1;
+    let address = latest - (latest & (align - 1));
+    let header = header_of(address);
+    let end = unsafe { with_addr(start, addr(start) + total) };
+    unsafe {
+        move_up(with_addr(start, found), address, size);
+        store(with_addr(start, header) as *mut *mut u8, start);
+        store(with_addr(start, header + END) as *mut *mut u8, end);
+    }
+    unsafe { with_addr(start, address) }
+}
+
+/// A remapped block has to move only if its alignment is more than a page.
+unsafe fn move_up(block: *mut u8, address: usize, size: usize)
+    ghost prefix: { specs.allocator.Prefix }
+    requires* { specs.growing.below prefix block address size }
+    ensures* { specs.growing.moved_up prefix block address size }
+{
+    if unsafe { addr(block) } == address {
+        return;
+    }
+    unsafe { copy_bytes(with_addr(block, address), block, size) }
+}

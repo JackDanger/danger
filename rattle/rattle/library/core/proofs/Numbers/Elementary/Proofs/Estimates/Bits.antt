@@ -1,0 +1,463 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A lane in range is widened exactly, and an estimate that is sure is narrowed to the nearest `f32`.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.core.crate.proofs.Numbers.Elementary.Proofs.Exp.Scale use powers_mono
+from Rattle.core.crate.proofs.Numbers.Elementary.Proofs.Lanes.Wide use narrows, widens
+from Rattle.core.crate.proofs.Numbers.Elementary.Proofs.Lanes.Words use
+    masked, narrowed_is, of_bits-flipped, surely_clear, to_bits-neg
+from Rattle.core.crate.proofs.Numbers.Elementary.Proofs.Narrow.Below use below_by_bits
+from Rattle.core.crate.proofs.Numbers.Elementary.Proofs.Reduce.Steps use to_abs
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Basics use size_val, zero_exponent
+from Rattle.core.specs.Numbers.Elementary.Estimates use
+    AreLimits, Inside, IsProper, IsSure, OnBits, OnBitsOfTwo, Serves, ServesTwo, is_between,
+    largest, narrowed_if_moderate, signed
+from Rattle.core.specs.Numbers.Elementary.Lanes use Relation
+use Rattle.core.specs.Numbers.Elementary.Models.Floats as Floats
+from Rattle.core.specs.Numbers.Elementary.Models.Wide use narrowed, widened
+from Rattle.core.specs.Numbers.Simd use u32, u64
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use
+    Float, binary32, binary64, canonicalize, fin, fits, inf, nan, of_bits, rounded, to_bits,
+    with_sign
+from RattleFloats.Proofs.Compare use le_iff, lt_iff
+from RattleFloats.Proofs.ErrorFree use Good, canonicalize_finite, with_sign-fits
+from RattleFloats.Proofs.Patterns use of_bits_normal
+from RattleFloats.Proofs.RoundRat use same_val
+from RattleFloats.Rounds use bit
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+from RattleFloats.Tracking use tests
+from RattleFloats.Value use IsFinite, step, val
+from RattleIntegers.Integer use pos, ℤ
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits, of_bits-to_bits, to_bits-lt, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Fits use fits_widens
+from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one
+from native.Bool use ltb
+from reals.Rational.Dec use T
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use abs, nat, ℚ, ◌≤◌
+from reals.Rational.RatLaws use nat_mono
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ---- Arguments
+
+abbrev least : Float
+least = of_bits binary32 0x0f4ad2f8
+
+all_three : (a b c : Bool) → ((a && b) && c) ≡ true → T a × T b × T c
+all_three true true true _ = (tt, tt, tt)
+all_three true true false never = absurd (false≢true never)
+all_three true false _ never = absurd (false≢true never)
+all_three false _ _ never = absurd (false≢true never)
+
+is_finite : (low high x : Float)
+    → IsFinite low
+    → IsFinite high
+    → T (F.le low x)
+    → T (F.le x high)
+    → IsFinite x
+is_finite (nan _ _ _) _ _ never _ _ _ = absurd never
+is_finite (inf _) _ _ never _ _ _ = absurd never
+is_finite (fin _ _ _) (nan _ _ _) _ _ never _ _ = absurd never
+is_finite (fin _ _ _) (inf _) _ _ never _ _ = absurd never
+is_finite (fin _ _ _) (fin _ _ _) (nan _ _ _) _ _ never _ = absurd never
+is_finite (fin _ _ _) (fin _ _ _) (inf true) _ _ never _ = absurd never
+is_finite (fin _ _ _) (fin _ _ _) (inf false) _ _ _ never = absurd never
+is_finite (fin _ _ _) (fin _ _ _) (fin _ _ _) _ _ _ _ = tt
+
+by_sign : (P : Float → Type 0) (x : Float)
+    → IsFinite x
+    → ((s : Bool) (m : ℕ) (e : ℤ) → P (fin s m e))
+    → P x
+by_sign _ (nan _ _ _) never _ = absurd never
+by_sign _ (inf _) never _ = absurd never
+by_sign _ (fin s m e) _ it = it s m e
+
+inside : (by_size : Bool) (low high x : Float)
+    → T (fits binary32 x)
+    → AreLimits low high
+    → is_between by_size low high x ≡ true
+    → IsFinite x × Inside (val low) (val high) (cond by_size (with_sign false x) x)
+inside by_size low high x fit (Low, High, _, _) usual = go by_size x fit usual
+  where
+    of_number : (y : Float)
+        → T (fits binary32 y)
+        → ((F.le least (with_sign false y) && F.le (canonicalize low) y)
+            && F.le y (canonicalize high))
+          ≡ true
+        → Inside (val low) (val high) y
+    of_number y held passes =
+        let (large, first, second) = all_three _ _ _ passes in
+        let above = subst (λ z. T (F.le z y)) (canonicalize_finite low Low) first in
+        let below = subst (λ z. T (F.le y z)) (canonicalize_finite high High) second in
+        let Y = is_finite low high y Low High above below in
+        let floor : bit 97 ≤ val least = unfold tests in tt in
+        record {
+          fit = held;
+          good = (Y, fits_widens y held);
+          range =
+              (by_sign (λ z. T (F.le least (with_sign false z)) → bit 97 ≤ abs (val z)) y Y
+                  (λ s m e t.
+                    lin ((le_iff least (fin false m e) tt tt).0 t & floor & size_val s m e)
+                      (reify atom) unfold follows in tt)
+                  large,
+                (le_iff low y Low Y).0 above, (le_iff y high Y High).0 below);
+        }
+
+    go : (b : Bool) (y : Float)
+        → T (fits binary32 y)
+        → is_between b low high y ≡ true
+        → IsFinite y × Inside (val low) (val high) (cond b (with_sign false y) y)
+    go _ (nan _ _ _) _ never = absurd (false≢true never)
+    go true (inf _) _ passes = absurd (of_number (inf false) (unfold fits in tt) passes).good.0
+    go false (inf s) held passes = absurd (of_number (inf s) held passes).good.0
+    go true (fin s m e) held passes =
+        (tt, of_number (fin false m e) (with_sign-fits binary32 false (fin s m e) held) passes)
+    go false (fin s m e) held passes = (tt, of_number (fin s m e) held passes)
+
+mod _ (m : ℕ) (e : ℤ) where
+  abbrev size : ℕ
+  size = to_bits binary32 (fin false m e)
+
+  negative : to_bits binary32 (fin true m e) ≡ size + 2 ^ 31
+  negative = omega
+
+  widened_is : (s : Bool)
+      → Inside (Q.neg largest) largest (fin s m e)
+      → N.◌<◌ size 0x7f800000 × (widened size ≡ fin false m e)
+  widened_is s it =
+      let x = fin false m e in
+      let limit = of_bits binary32 0x7f000000 in
+      let fit = with_sign-fits binary32 false (fin s m e) it.fit in
+      let top : nat (2 ^ 127) ≤ val limit = unfold tests in tt in
+      let facts = it.range.0 & to_abs _ largest (it.range.1, it.range.2) & size_val s m e & top in
+      let below =
+        subst T (below_by_bits x limit fit (of_bits-fits binary32 0x7f000000) omega)
+          ((lt_iff x limit tt tt).1 (lin facts (reify atom) unfold follows in tt)) in
+      let few =
+        go size
+          (subst (λ n. N.◌<◌ n (2 ^ 32)) negative
+            (to_bits-lt binary32 _ (with_sign-fits binary32 true x fit)))
+          below in
+      let wide = widens size few in
+      let all = facts & ap val (of_bits-to_bits binary32 x fit) in
+      (few,
+        sym (
+          same_val binary64 x _ (fits_widens x fit) wide.good.1
+            (lin facts (reify atom) unfold follows in tt)
+            (elim wide.value [
+              | inl is ↦ lin (all & is) (reify atom) unfold follows in tt
+              | inr small ↦ lin (all & small) (reify atom) unfold follows in tt
+            ])))
+    where
+      go : (n : ℕ)
+          → N.◌<◌ (n + 2 ^ 31) (2 ^ 32)
+          → T (ltb (n % 2 ^ 31) 0x7f000000)
+          → N.◌<◌ n 0x7f800000
+      go n short below = grind_qf
+
+moved : (b : ℕ)
+    → N.◌<◌ b (2 ^ 32)
+    → u64.and (u64.add b 0x380000000) 0x47fffffff ≡ b % 2 ^ 31 + N.◌*◌ (b / 2 ^ 31) (2 ^ 34)
+moved b short =
+    let sum = u64.add b 0x380000000 in
+    let high : bit_and sum 0x47fffffff / 2 ^ 31 ≡ bit_and (sum / 2 ^ 31) 8 =
+      bit_and-div-two-pow 31 sum 0x47fffffff in
+    let low : bit_and sum 0x47fffffff % 2 ^ 31 ≡ sum % 2 ^ 31 % 2 ^ 31 =
+      bit_and-mod-two-pow 31 sum 0x47fffffff ∙ bit_and-two-pow-sub-one 31 (sum % 2 ^ 31) in
+    omega only (high, low, masked (sum / 2 ^ 31) 8 3 1 (refl, refl), short)
+
+signed_is : (x : Float) → Inside (Q.neg largest) largest x → signed (to_bits binary32 x) ≡ x
+signed_is (nan _ _ _) it = absurd it.good.0
+signed_is (inf _) it = absurd it.good.0
+signed_is (fin false m e) it =
+    let (few, is) = widened_is m e false it in
+    ap widened {y = size m e} (moved (size m e) (omega only few) ∙ omega only few) ∙ is
+signed_is (fin true m e) it =
+    let (few, is) = widened_is m e true it in
+    let x = fin true m e in
+    let flipped = to_bits-neg (fin false m e) (with_sign-fits binary64 false x it.good.1) in
+    let spelled = ap (to_bits binary64) (sym is) ∙ (widens (size m e) few).spelled in
+    ap signed (negative m e)
+    ∙ ap (λ b. canonicalize (of_bits binary64 b)) (go (size m e) _ _ few spelled flipped)
+    ∙ ap canonicalize (of_bits-to_bits binary64 x it.good.1)
+  where
+    go : (n plus minus : ℕ)
+        → N.◌<◌ n 0x7f800000
+        → plus ≡ N.◌*◌ n (2 ^ 29) + 0x3800000000000000
+        → minus ≡ (plus + 2 ^ 63) % 2 ^ 64
+        → u64.add
+            (u64.shl (u64.and (u64.add (n + 2 ^ 31) 0x380000000) 0x47fffffff) 29)
+            0x3800000000000000
+          ≡ minus
+    go n plus minus short first second = let carried = moved (n + 2 ^ 31) omega in omega
+
+pub wider : {a b c d : ℚ} {x : Float} → Inside a b x → (c ≤ a) × (b ≤ d) → Inside c d x
+wider it ends = record {
+  fit = it.fit;
+  good = it.good;
+  range = lin (it.range & ends) (reify atom) unfold follows in tt;
+}
+
+-- ---- Estimates
+
+size_bits : (y : Float)
+    → T (fits binary64 y)
+    → of_bits binary64 (to_bits binary64 y % 2 ^ 63) ≡ with_sign false y
+size_bits y fit =
+    let short = to_bits-lt binary64 _ (with_sign-fits binary64 true y fit) in
+    ap (of_bits binary64) {x = to_bits binary64 y % 2 ^ 63}
+      {y = to_bits binary64 (with_sign false y)} (omega only (signs y, short))
+    ∙ of_bits-to_bits binary64 _ (with_sign-fits binary64 false y fit)
+  where
+    signs : (z : Float)
+        → let plus = to_bits binary64 (with_sign false z) in
+          (to_bits binary64 (with_sign true z) ≡ plus + 2 ^ 63)
+          × (to_bits binary64 z % 2 ^ 63 ≡ plus % 2 ^ 63)
+    signs (nan false _ _) = (omega, refl)
+    signs (nan true _ _) = (omega, omega)
+    signs (inf false) = (refl, refl)
+    signs (inf true) = (refl, refl)
+    signs (fin false _ _) = (omega, refl)
+    signs (fin true _ _) = (omega, omega)
+
+proper : (r : Float)
+    → T (fits binary32 r)
+    → let bits = to_bits binary32 r % 2 ^ 31 in N.◌<◌ 0 bits × N.◌<◌ bits 0x7f800000 → IsProper r
+proper (nan false q p) fit range = absurd (
+    omega only (range,
+      to_bits-lt binary32 (nan true q p) (with_sign-fits binary32 true (nan false q p) fit)))
+proper (nan true q p) fit range =
+    absurd (omega only (range, to_bits-lt binary32 (nan true q p) fit))
+proper (inf false) _ range = absurd omega
+proper (inf true) _ range = absurd omega
+proper (fin s (suc m) e) _ _ = (s, m, e, refl)
+proper (fin s zero e) fit range =
+    let same =
+      ap (λ z. to_bits binary32 (fin s 0 z) % 2 ^ 31)
+        (zero_exponent s e (fits_widens (fin s 0 e) fit))
+      ∙ none s in
+    absurd (omega only (range, same))
+  where
+    none : (t : Bool) → to_bits binary32 (fin t 0 (pos 0)) % 2 ^ 31 ≡ 0
+    none false = refl
+    none true = refl
+
+abbrev IsModerate : ℕ → Type 0
+IsModerate c = N.◌≤◌ 898 (c % 2 ^ 63 / 2 ^ 52) × N.◌≤◌ (c % 2 ^ 63 / 2 ^ 52) 1147
+
+narrows_surely : (y : Float)
+    → T (fits binary64 y)
+    → let it = narrowed_if_moderate (to_bits binary64 y) in
+      it.1 ≡ true
+      → IsSure y
+        × N.◌<◌ it.0 (2 ^ 32)
+        × (of_bits binary32 it.0 ≡ rounded binary32 y)
+        × IsProper (rounded binary32 y)
+unfolding narrowed_if_moderate
+narrows_surely y fit sure =
+    let b = to_bits binary64 y in
+    let (clear, field, short, range) = go b (to_bits-lt binary64 y fit) sure in
+    let k = N.◌-◌ (b % 2 ^ 63 / 2 ^ 52) 1 in
+    let n = b % 2 ^ 52 + 2 ^ 52 in
+    let parts = fields b field in
+    let (Size, value) =
+      subst (λ z. Good z × (val z ≡ Q.◌*◌ (nat n) (step binary64 k)))
+        (ap (of_bits binary64) parts.0 ∙ size_bits y fit)
+        (of_bits_normal k n parts.1 parts.2 (omega only parts.4)) in
+    let (Y, same) = unsigned y Size.0 in
+    let low = powers_mono 897 k (2 ^ 1074) parts.3 in
+    let high = powers_mono k 1146 (2 ^ 1074) parts.4 in
+    let sizes : bit 125 ≤ abs (val y) × abs (val y) ≤ nat (2 ^ 126) =
+      lin
+        (same
+          & value
+          & low
+          & high
+          & nat_mono _ _ parts.1 ✕ low
+          & nat_mono n (2 ^ 53) (omega only parts.2) ✕ low
+          & nat_mono _ _ parts.1
+          & nat_mono n (2 ^ 53) (omega only parts.2))
+        (reify atom) unfold follows in tt in
+    let is = narrows y (Y, fit) sizes clear in
+    (((Y, fit), sizes.0, surely_clear y clear), short, is,
+      subst IsProper is (
+        proper _ (of_bits-fits binary32 (narrowed b).0) (
+          subst (λ c. N.◌<◌ 0 (c % 2 ^ 31) × N.◌<◌ (c % 2 ^ 31) 0x7f800000)
+            (sym (to_bits-of_bits binary32 _ short)) range)))
+  where
+    go : (c : ℕ)
+        → N.◌<◌ c (2 ^ 64)
+        → (narrowed_if_moderate c).1 ≡ true
+        → let bits = (narrowed c).0 in
+          ((narrowed c).1 ≡ true)
+          × IsModerate c
+          × N.◌<◌ bits (2 ^ 32)
+          × (N.◌<◌ 0 (bits % 2 ^ 31) × N.◌<◌ (bits % 2 ^ 31) 0x7f800000)
+    go c few passes =
+        let high = (c + 0x0800000010040000) % 2 ^ 64 / 2 ^ 32 in
+        let test : N.◌<◌ ((N.◌*◌ high 2 % 2 ^ 32 + 0x7fa00000) % 2 ^ 32) 0x1f200000 =
+          grind_qf only passes in
+        let sum = c % 2 ^ 63 + 0x0800000010040000 in
+        let ends : N.◌≤◌ 0x4030000000000000 sum × N.◌<◌ sum 0x4fc0000000000000 =
+          omega only (test, few) in
+        let facts = (narrowed_is c).0 & ends & few in
+        (grind_qf only passes, omega only ends, omega only facts, omega only facts)
+
+    fields : (c : ℕ)
+        → IsModerate c
+        → let k = N.◌-◌ (c % 2 ^ 63 / 2 ^ 52) 1 in
+          let n = c % 2 ^ 52 + 2 ^ 52 in
+          (N.◌*◌ k (2 ^ 52) + n ≡ c % 2 ^ 63)
+          × N.◌≤◌ (2 ^ 52) n
+          × N.◌<◌ n (2 ^ 53)
+          × N.◌≤◌ 897 k
+          × N.◌≤◌ k 1146
+    fields c moderate = omega
+
+    unsigned : (z : Float)
+        → IsFinite (with_sign false z)
+        → IsFinite z × (abs (val z) ≡ val (with_sign false z))
+    unsigned (nan _ _ _) never = absurd never
+    unsigned (inf _) never = absurd never
+    unsigned (fin s m e) _ = (tt, size_val s m e)
+
+-- ---- Both
+
+number : (result r : Float) → IsProper r → canonicalize result ≡ canonicalize r → r ≡ result
+number result r (s, m, e, is) same = sym is ∙ go result (same ∙ ap canonicalize (sym is))
+  where
+    go : (z : Float) → canonicalize z ≡ fin s (suc m) e → fin s (suc m) e ≡ z
+    go (nan _ _ _) never = absurd (subst IsFinite (sym never) tt)
+    go (inf _) it = sym it
+    go (fin _ _ _) it = sym it
+
+abbrev pub sign_of : (is_odd : Bool) → Float → ℕ
+sign_of is_odd x = cond is_odd (u32.and (to_bits binary32 x) 0x80000000) 0
+
+pub guessed : (is_odd : Bool) (low high : Float) (Gives : Relation) (x result : Float) (bits : ℕ)
+    → T (fits binary32 x)
+    → is_between is_odd low high x ≡ true
+    → OnBits is_odd low high Gives (u32.add (to_bits binary32 x) (sign_of is_odd x)) bits
+    → (narrowed_if_moderate bits).1 ≡ true
+    → canonicalize result
+      ≡ Floats.from_bits (u32.add (narrowed_if_moderate bits).0 (sign_of is_odd x))
+    → Gives x result
+unfolding Serves
+guessed is_odd low high Gives x result bits fit usual (y, held, spelled, (limits, serves)) sure is =
+    let own = (narrowed_if_moderate bits).0 in
+    let r = rounded binary32 y in
+    let (Sure, short, near, Proper) =
+      subst
+        (λ b.
+          let it = narrowed_if_moderate b in
+          it.1 ≡ true → IsSure y × N.◌<◌ it.0 (2 ^ 32) × (of_bits binary32 it.0 ≡ r) × IsProper r)
+        spelled (narrows_surely y held) sure in
+    let (X, range) = inside is_odd low high x fit limits usual in
+    let Served = λ (b : Bool) (z w : Float).
+      Inside (val low) (val high) z
+      → IsSure w
+      → IsProper (rounded binary32 w)
+      → Gives z (rounded binary32 w) × (b ≡ true → Gives (F.neg z) (F.neg (rounded binary32 w))) in
+    let at =
+      λ (b : Bool) (start z : Float) (served : Served b start (canonicalize y))
+          (it : Inside (val low) (val high) z) (same : start ≡ z).
+        subst₂ (Served b) same (canonicalize_finite y Sure.0.0) served it Sure Proper in
+    let kept =
+      λ (z : Float) (sign : ℕ) (none : sign ≡ 0)
+          (same : canonicalize result ≡ Floats.from_bits (u32.add own sign)).
+        subst (Gives z) (
+          number result r Proper (
+            same
+            ∙ ap Floats.from_bits {x = u32.add own sign} {y = own} (omega only (none, short))
+            ∙ ap canonicalize near)) in
+    let Goal = λ (b : Bool) (z : Float).
+      let start = u32.add (to_bits binary32 z) (sign_of b z) in
+      Served b (cond b (widened start) (signed start)) (canonicalize y)
+      → Inside (val low) (val high) (cond b (with_sign false z) z)
+      → canonicalize result ≡ Floats.from_bits (u32.add own (sign_of b z))
+      → Gives z result in
+    let ends = limits.2 & limits.3 in
+    cases Goal is_odd x X
+      (λ served it same.
+        kept x 0 refl same
+          (at false _ x served it (
+            ap signed {x = u32.add (to_bits binary32 x) 0} {y = to_bits binary32 x}
+              (omega only (to_bits-lt binary32 x fit))
+            ∙ signed_is x (wider it ends))).0)
+      (λ m e served it same.
+        let (few, wide) = widened_is m e false (wider it ends) in
+        let (sign, start) = plus (size m e) few in
+        kept _ _ sign same (at true _ _ served it (ap widened start ∙ wide)).0)
+      (λ m e served it same.
+        let (few, wide) = widened_is m e false (wider it ends) in
+        let (sign, start) = minus (size m e) _ few (negative m e) in
+        let (s, n, d, shape) = Proper in
+        subst (Gives (fin true m e))
+          (number result (F.neg r) (not s, n, d, ap F.neg shape)
+            (same
+              ∙ ap (λ z. Floats.from_bits (u32.add own z)) sign
+              ∙ ap canonicalize (of_bits-flipped own short ∙ ap F.neg near)))
+          ((at true _ _ served it (ap widened start ∙ wide)).1 refl))
+      serves range is
+  where
+    cases : (P : Bool → Float → Type 0) (b : Bool) (z : Float)
+        → IsFinite z
+        → P false z
+        → ((m : ℕ) (e : ℤ) → P true (fin false m e))
+        → ((m : ℕ) (e : ℤ) → P true (fin true m e))
+        → P b z
+    cases _ false _ _ it _ _ = it
+    cases _ true (nan _ _ _) never _ _ _ = absurd never
+    cases _ true (inf _) never _ _ _ = absurd never
+    cases _ true (fin false m e) _ _ it _ = it m e
+    cases _ true (fin true m e) _ _ _ it = it m e
+
+    plus : (n : ℕ)
+        → N.◌<◌ n 0x7f800000
+        → (u32.and n 0x80000000 ≡ 0) × (u32.add n (u32.and n 0x80000000) ≡ n)
+    plus n few = let top = masked n 0x80000000 31 1 (refl, refl) in omega
+
+    minus : (n b : ℕ)
+        → N.◌<◌ n 0x7f800000
+        → b ≡ n + 2 ^ 31
+        → (u32.and b 0x80000000 ≡ 2 ^ 31) × (u32.add b (u32.and b 0x80000000) ≡ n)
+    minus n b few sum = let top = masked b 0x80000000 31 1 (refl, refl) in omega
+
+pub guessed_of_two : (low : Float) (Gives : Float → Relation) (x y result : Float) (bits : ℕ)
+    → T (fits binary32 x)
+    → T (fits binary32 y)
+    → let high = of_bits binary32 0x7e967699 in
+      is_between false low high x ≡ true
+      → is_between false (of_bits binary32 0xfe967699) high y ≡ true
+      → OnBitsOfTwo low Gives (to_bits binary32 x) (to_bits binary32 y) bits
+      → (narrowed_if_moderate bits).1 ≡ true
+      → canonicalize result ≡ Floats.from_bits (narrowed_if_moderate bits).0
+      → Gives x y result
+unfolding ServesTwo
+guessed_of_two low Gives x y result bits X Y first second (z, held, spelled, (limits, serves)) sure
+      is =
+    let high = of_bits binary32 0x7e967699 in
+    let (Sure, _, near, Proper) =
+      narrows_surely z held (ap (λ b. (narrowed_if_moderate b).1) spelled ∙ sure) in
+    let others : AreLimits (of_bits binary32 0xfe967699) high = unfold tests in (tt, tt, tt, tt) in
+    let A = (inside false low high x X limits first).1 in
+    let B = wider (inside false _ high y Y others second).1 (others.2, others.3) in
+    let Served = λ (a b c : Float).
+      Inside (val low) largest a
+      → Inside (Q.neg largest) largest b
+      → IsSure c
+      → Gives a b (rounded binary32 c) in
+    subst (Gives x y)
+      (number result _ Proper (
+        is
+        ∙ ap (λ b. Floats.from_bits (narrowed_if_moderate b).0) (sym spelled)
+        ∙ ap canonicalize near))
+      (subst (Served x y) (canonicalize_finite z Sure.0.0)
+        (subst₂ (λ a b. Served a b (canonicalize z)) (signed_is x (wider A (limits.2, limits.3)))
+          (signed_is y B) serves)
+        (wider A (lin limits.3 (reify atom) unfold follows in tt)) B Sure)

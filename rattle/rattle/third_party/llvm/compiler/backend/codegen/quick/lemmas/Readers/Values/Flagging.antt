@@ -1,0 +1,189 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- A choice by the bits of a word gives each lane what its bit names.
+
+from Prim.Native.Nat use
+    bit_and, bit_and as Bits-bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Operating.Flags use Fits, Follows, bits_for, is_set, places_for
+from Rattle.flat.specs.Internal.Operating.Floating use TakesWhole
+from Rattle.flat.specs.Internal.Operating.Long use on
+from Rattle.flat.specs.Internal.Operating.Picks use HasBytes, picked_by
+from Rattle.flat.specs.Internal.Operating.Slow use DoesVector
+from Rattle.flat.specs.Internal.Operating.Vectors use Unpacks
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Floating use lane_is_small, same_scalar
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Lanes use both, equal
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Spreading use lane_bits
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Threes use three_at_once
+from Rattle.flat.specs.Lemmas.Readers.Values.Sides use has_bit
+from Rattle.flat.types use
+    data-Datum as Datum, data-Lowerer as Lowerer, data-Type as Written-Type,
+    lanes-sides-Side as Side, lanes-tasks-Each as Each, lanes-tasks-Task as Task
+from Rattle.flat_ir.specs.Lemmas.Numbers use among_cases, by_width
+from Rattle.flat_ir.specs.Operators use is_width, lane_of
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.lanes_theory.specs.Lemmas.Words use lane_whole
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.o3_lanes.specs.Lanes use in_number
+from Rattle.o3_lanes.specs.Lemmas.Numbers use byte_in_number
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use same_number
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Widths use bytes
+from RattleLists.Cases use by_test
+from native.Bits use bit_and-le_right, zero-bit_and
+from native.Bool use eq_of_all_below, eqb
+from native.Nat use div-eq_of_lt, mod-eq_of_lt, one-le-pow, pow-suc
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+same_and : (x y : ℕ) → Bits-bit_and x y ≡ bit_and x y
+same_and _ _ = refl
+
+bit_in_byte : (x index : ℕ)
+    → index < 16
+    → word_bytes x (index / 8) / 2 ^ (index % 8) % 2 ≡ in_number Width.W64 x 0 / 2 ^ index % 2
+bit_in_byte x index inside =
+    let P = λ (i : ℕ). word_bytes x (i / 8) / 2 ^ (i % 8) % 2 ≡ x % 2 ^ 64 / 2 ^ i % 2 in
+    let low : in_number Width.W64 x 0 ≡ x % 2 ^ 64 = lane_whole x in
+    rw low (
+      among_cases P [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ] (omega only,
+          (omega only, (omega only, (omega only, (omega only, (omega only, (omega only, (omega only,
+          (omega only, (omega only, (omega only, (omega only, (omega only, (omega only, (omega only,
+          (omega only, tt))))))))))))))))
+        index (grind_qf only inside))
+
+abbrev HasTables : (size : ℕ) → Type 0
+HasTables size =
+    (bytes (width (lane_of size)) ≡ size)
+    × ((place : ℕ)
+        → place < 16
+        → word_bytes (places_for size) place ≡ cond (eqb (place % size) 0) (place / size / 8) 128)
+    × ((index : ℕ)
+        → index < 16 / size
+        → in_number (lane_of size) (bits_for size) index ≡ 2 ^ (index % 8))
+    × ((index i : ℕ)
+        → index < 16 / size
+        → i < size
+        → let place = index * size + i in
+          (place < 16) × (place / size ≡ index) × (place % size ≡ i))
+    × (bits_for size < 2 ^ 128)
+    × (256 ≤ 256 ^ size)
+
+has_tables : (size : ℕ) → is_width size ≡ true → HasTables size
+unfolding lane
+has_tables =
+    let places = λ (size : ℕ).
+      eq_of_all_below 16 (word_bytes (places_for size))
+        λ place. cond (eqb (place % size) 0) (place / size / 8) 128 in
+    let bits = λ (size : ℕ).
+      eq_of_all_below (16 / size) (in_number (lane_of size) (bits_for size))
+        λ index. 2 ^ (index % 8) in
+    by_width HasTables
+      (refl, places 1 refl, bits 1 refl, λ _ _ p q. omega only (p, q), omega only, omega only)
+      (refl, places 2 refl, bits 2 refl, λ _ _ p q. omega only (p, q), omega only, omega only)
+      (refl, places 4 refl, bits 4 refl, λ _ _ p q. omega only (p, q), omega only, omega only)
+      (refl, places 8 refl, bits 8 refl, λ _ _ p q. omega only (p, q), omega only, omega only)
+
+few_bits : (index : ℕ) → 2 ^ (index % 8) < 256
+few_bits index =
+    let P = λ (i : ℕ). 2 ^ i < 256 in
+    among_cases P [ 0, 1, 2, 3, 4, 5, 6, 7 ] (omega only, (omega only, (omega only, (omega only,
+        (omega only, (omega only, (omega only, (omega only, tt))))))))
+      (index % 8) (grind_qf only)
+
+one_byte : (byte i : ℕ) → byte < 256 → word_bytes byte i ≡ cond (eqb i 0) byte 0
+one_byte _ zero small = omega only small
+one_byte byte (suc i) small =
+    let later : eqb (suc i) 0 ≡ false = grind_qf only in
+    rw later (
+      ap (◌% 256) (div-eq_of_lt (omega only (small, pow-suc 256 i, one-le-pow i 256 (omega only)))))
+
+mod _ (size x picked index : ℕ) (sized : is_width size ≡ true) (inside : index < 16 / size)
+    (has : HasBytes picked (picked_by (places_for size) x)) where
+  has_byte : in_number (lane_of size) picked index ≡ word_bytes x (index / 8)
+  has_byte =
+      let (same, places, _, parts, _, room) = has_tables size sized in
+      let byte = word_bytes x (index / 8) in
+      let small : byte < 256 = omega only in
+      same_number size _ _
+        (subst (λ it. in_number (lane_of size) picked index < 256 ^ it) same
+          (lane_is_small (lane_of size) picked index))
+        (omega only (small, room))
+        λ i within.
+          let (below, lane, part) = parts index i inside within in
+          let near : (index / 8 < 128) × (index / 8 % 16 ≡ index / 8) =
+            grind_qf only (sized, inside) in
+          byte_in_number (lane_of size) picked index i (rw same within)
+          ∙ rw (same, one_byte byte i small)
+              (has (index * size + i) below
+                ∙ rw (places (index * size + i) below, lane, part)
+                    (by_test (eqb i 0) (λ first. rw first (grind_qf only near))
+                      λ later. rw later refl))
+
+  pub marks :
+      picked < 2 ^ 128
+      → let own = bits_for size in
+        in_number (lane_of size) (on 3 size (on 13 size picked own) own) index
+        ≡ ones_if (width (lane_of size)) (is_set x index)
+  marks long =
+      let (_, _, bits, _, short, room) = has_tables size sized in
+      let own = bits_for size in
+      let bit = 2 ^ (index % 8) in
+      let byte = word_bytes x (index / 8) in
+      let small : bit_and byte bit < 256 ^ size =
+        omega only (bit_and-le_right byte bit, few_bits index, room) in
+      let kept : in_number (lane_of size) (on 13 size picked own) index ≡ bit_and byte bit =
+        both size sized index inside picked own long short
+        ∙ rw (has_byte, bits index inside, same_and byte bit)
+            (mod-eq_of_lt (lane_bits size _ sized small)) in
+      equal size sized index inside (on 13 size picked own) own
+      ∙ ap (ones_if (width (lane_of size))) (
+          ap₂ eqb kept (bits index inside)
+          ∙ has_bit byte (index % 8)
+          ∙ ap (λ it. eqb it 1) (bit_in_byte x index (grind_qf only (sized, inside))))
+
+-- ## The whole vector
+
+pub follows_at_once :
+    (old one two three four new : Lowerer) (made a b c : Side) (first second third whole : ℕ)
+    (result : Datum)
+    → TakesWhole old one a first
+    → TakesWhole one two b second
+    → TakesWhole two three c third
+    → Follows three four whole made.lane.size first second third
+    → Unpacks four new whole result
+    → (ty : Written-Type) → Fits made a b c
+    → DoesVector old new (Task.Builds Each.Follows) ty made a b c result
+follows_at_once old one two three four new made a b c first second third whole result takes also
+      lastly (f, operates, each) unpacks ty (wide, (alone, eight), beside, beside_too) =
+    let sized : is_width made.lane.size ≡ true = grind_qf only wide in
+    let counted : made.count ≡ 16 / made.lane.size = grind_qf only wide in
+    let two_at_least : 2 ≤ made.count = grind_qf only wide in
+    three_at_once Each.Follows f old one two three four new made a b c first second third whole
+      result takes also lastly operates unpacks ty
+      (wide, grind_qf only (alone, eight), grind_qf only (wide, beside),
+        grind_qf only (wide, beside_too))
+      (λ _ fair.
+        (λ index inside. (fair index (omega only (rw eight at inside, two_at_least))).0,
+          λ index inside. (fair index (rw counted (rw beside.1 at inside))).1,
+          λ index inside. (fair index (rw counted (rw beside_too.1 at inside))).2))
+      λ inputs fair x y z ((x_long, has_x), (y_long, has_y), (z_long, has_z)) index inside.
+        let within = rw counted at inside in
+        let flags : in_number Width.W64 x 0 ≡ inputs.x.bits index =
+          (rw eight at (has_x 0 (rw eight (omega only))))
+          ∙ same_scalar a inputs.x index (omega only alone) (fair 0 (omega only two_at_least)).0
+              (fair index inside).0 in
+        each x y z index (sized, within) (x_long, y_long, z_long)
+        ∙ rw (flags, rw beside.1 at (has_y index (rw beside.1 within)),
+            rw beside_too.1 at (has_z index (rw beside_too.1 within)))

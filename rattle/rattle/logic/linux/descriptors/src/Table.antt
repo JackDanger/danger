@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linux's table of descriptors, in which each number is unique at any time. A call acts on a number
+-- in one step, as if under a lock, at some time between its request and its reply.
+--
+-- No contract or verdict assumes it. The compiler's theorem proves it of an executable's runs.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, is_refusal, replied, requested
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use any
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- What each call does to the table
+--
+-- Any other call leaves it alone. So a call that gives descriptors in another way, such as `recvmsg`
+-- with control data, or removes them, such as `close_range`, has to be listed here before a program
+-- may make it. All threads share the table.
+
+mod _ (request : SystemRequest) where
+  abbrev pub is_among : List String → Bool
+  is_among = any λ (name : String). is_named name request.name
+
+  abbrev pub argument : (index : ℕ) → ℕ
+  argument index = get_or request.arguments index 0
+
+  -- `signalfd4` has that name only if it is passed -1, and then it returns a new one.
+  abbrev pub is_like_openat : Bool
+  is_like_openat = is_among [ "open", "openat2", "creat", "dup", "socket", "accept", "accept4",
+      "epoll_create", "epoll_create1", "eventfd", "eventfd2", "timerfd_create", "inotify_init",
+      "inotify_init1", "memfd_create", "mq_open", "pidfd_open", "pidfd_getfd", "open_tree",
+      "open_tree_attr", "fsopen", "fsmount", "fspick", "fcntl_dupfd", "fcntl_dupfd_cloexec",
+      "signalfd4", "landlock_create_ruleset", "accept4_no_address" ]
+
+  abbrev pub returns_one : Bool
+  returns_one = is_named "openat" request.name || is_like_openat
+
+  abbrev pub fills_two : Bool
+  fills_two = is_among [ "pipe", "pipe2", "socketpair" ]
+
+  -- It removes the number that it is passed, and then gives it. A copy onto itself does nothing.
+  abbrev pub replaces_one : Bool
+  replaces_one = is_among [ "dup2", "dup3" ] && not (eqb (argument 0) (argument 1))
+
+  abbrev pub is_close_of : (descriptor : ℕ) → Bool
+  is_close_of n = is_among [ "close" ] && eqb (argument 0) n
+
+  abbrev pub may_remove : (descriptor : ℕ) → Bool
+  may_remove n = is_close_of n || replaces_one && eqb (argument 1) n
+
+-- The descriptors in a buffer, which take four bytes each, lowest first.
+abbrev pub numbers_in : (bytes : List ℕ) → List ℕ
+numbers_in (a ∷ b ∷ c ∷ d ∷ rest) = (a + 256 * (b + 256 * (c + 256 * d))) ∷ numbers_in rest
+numbers_in _ = []
+
+mod _ (call : Exchange) where
+  abbrev pub given_otherwise : List ℕ
+  given_otherwise =
+      cond (replaces_one call.request) [ argument call.request 1 ]
+        (cond (fills_two call.request) (numbers_in (get_or call.received 0 [])) [])
+
+  abbrev pub given_if : (result : ℤ) → List ℕ
+  given_if (pos n) = cond (returns_one call.request) [ n ] given_otherwise
+  given_if (negsuc _) = []
+
+  abbrev pub given : List ℕ
+  given = given_if call.result
+
+  -- `close` removes its number even if it fails.
+  abbrev pub acted_on : List ℕ
+  acted_on = cond (is_among call.request [ "close" ]) [ argument call.request 0 ] given
+
+-- ---- The table
+
+abbrev pub Descriptors : Type 0
+Descriptors = ℕ → Bool
+
+pub data Progress : Type 0 where
+  idle : Progress
+  -- A call that never gets its reply may still act.
+  under_way : (call : Exchange) (numbers_left : List ℕ) → Progress
+
+pub record Table : Type 0 where
+  pub live : Descriptors
+  pub calls : (thread : ℕ) → Progress
+
+abbrev pub with_live : Table → (descriptor : ℕ) → Bool → Table
+with_live now n it = record now { live = λ other. cond (eqb n other) it (now.live other) }
+
+abbrev pub with_call : Table → (thread : ℕ) → Progress → Table
+with_call now thread it = record now {
+  calls = λ other. cond (eqb thread other) it (now.calls other);
+}
+
+pub data Step (now : Table) : (shown : List Event) (next : Table) → Type 0 where
+  requests : (thread : ℕ) (call : Exchange)
+      → Step now
+          [ requested thread call.request ]
+          (with_call now thread (under_way call (acted_on call)))
+  -- A number that is given wasn't live, unless the call asked to replace it.
+  acts : (thread n : ℕ) (call : Exchange) (before after : List ℕ)
+      → now.calls thread ≡ under_way call (before ++ n ∷ after)
+      → (may_remove call.request n ≡ false → now.live n ≡ false)
+      → Step now [] (
+          with_call
+            (with_live now n (not (is_close_of call.request n)))
+            thread
+            (under_way call (before ++ after)))
+  replies : (thread : ℕ) (call : Exchange)
+      → now.calls thread ≡ under_way call []
+      → Step now [ replied thread call ] (with_call now thread idle)
+  ignores : (event : Event) → is_refusal event ≡ true → Step now [ event ] now
+
+pub data Runs : Table → List Event → Type 0 where
+  stops : {now : Table} → Runs now []
+  steps : {now next : Table} {shown rest : List Event}
+      → Step now shown next
+      → Runs next rest
+      → Runs now (shown ++ rest)
+
+abbrev pub IsRunFrom : (inherited : Descriptors) (trace : List Event) → Type 0
+IsRunFrom inherited = Runs (record { live = inherited; calls = λ _. idle })

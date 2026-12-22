@@ -1,0 +1,562 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The lifetimes that make a body well typed, for the proof generator.
+
+mod code;
+pub(crate) mod objects;
+mod solved;
+
+ghost { from Rattle.borrowck.specs.Ids.Facts use IsLoan, IsStep };
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows, HasOrigin, IsInstance, KeepsOrigins };
+ghost { from Rattle.borrowck.specs.Ids.Walk use Agree };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::facts::graph::{Control, Step};
+use crate::facts::places::Projection;
+use crate::facts::{Facts, Trace};
+use crate::ids::{LoanId, OriginId, StepId};
+use crate::loans::Loan;
+use crate::loans::escapes::{Escape, Escapes};
+use crate::loans::liveness::{Liveness, StepSet};
+use crate::loans::paths::holders_by_path;
+use crate::origins::Holder;
+use crate::regions::{Region, Regions, Relations};
+use crate::signature::lifetime_of;
+use crate::tables::Tables;
+use crate::{LoanKind, Subject};
+use base::{Id, IdVec, SmallVec};
+use body::{Point, Variable};
+pub use solved::Solved;
+
+/// A lifetime that the function begins and ends. Each loan has one, and they count from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalLifetime(u32);
+
+impl LocalLifetime {
+    pub fn index(self) -> u32
+        ensures { result ≡ self.field-0 }
+    {
+        self.0
+    }
+}
+
+/// An origin ends with the first of its atoms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atom {
+    /// It lasts for the call, and the type parameters outlive it. A generic function has it in each origin
+    /// that doesn't reach the caller.
+    Call,
+    /// In a generic function, an origin that outlives one of the caller's lifetimes but equals none has this
+    /// in place of `Call`. It may end with anything that all such lifetimes end with.
+    Reaches(types::Lifetime),
+    Parameter(u32),
+    Local(LocalLifetime),
+}
+
+/// A lifetime that a variable's type or a call leaves to be inferred.
+#[derive(Clone, Copy)]
+pub struct Origin {
+    id: OriginId,
+    live: Option<StepSet>,
+    is_covariant: bool,
+    is_used_by_drop: bool,
+}
+
+/// A place in the control flow.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment(u32);
+
+/// An origin has the atom at these steps, or at all of them.
+#[derive(Clone, Copy)]
+struct Hold {
+    atom: Atom,
+    steps: Option<StepSet>,
+}
+
+#[derive(Drop)]
+struct Statement {
+    before: Moment,
+    during: Moment,
+    after: Moment,
+    callee: SmallVec<Origin>,
+    loan: Option<LocalLifetime>,
+}
+
+#[derive(Drop)]
+pub struct Solution {
+    statements: IdVec<Point, Statement>,
+    /// Each variable's origins, and where its value is still to be used.
+    variables: IdVec<Variable, (SmallVec<Origin>, Option<StepSet>)>,
+
+    /// By origin, up to the last that holds anything.
+    holds: Vec<Vec<Hold>>,
+    liveness: Liveness,
+    loan_count: u32,
+    depends_on_path: bool,
+    /// Where the caller has a loan that it gets only on some paths.
+    given: Vec<(LocalLifetime, StepSet)>,
+
+    assumed: Vec<(Subject, types::Lifetime)>,
+    needed: Vec<(u32, types::Lifetime)>,
+    varies_in_code: Option<Point>,
+    is_lenient: bool,
+    /// What the hidden types in the variables' types may borrow, each live with its variable.
+    hidden: Vec<Origin>,
+}
+
+impl Solution {
+    /// Whether a later use or drop of its variable needs it.
+    #[inline]
+    pub fn is_live(&self, origin: Origin, moment: Moment) -> bool {
+        match origin.live {
+            Some(steps) => self.includes(steps, moment),
+            None => false,
+        }
+    }
+
+    pub fn is_covariant(&self, origin: Origin) -> bool {
+        origin.is_covariant
+    }
+
+    pub fn is_used_by_drop(&self, origin: Origin) -> bool {
+        origin.is_used_by_drop
+    }
+
+    /// The loans come last, and each kind is in order.
+    #[inline]
+    pub fn push_atoms(&self, origin: Origin, moment: Moment, atoms: &mut Vec<Atom>) {
+        // The list ends with the last origin that holds anything.
+        let Some(holds) = self.holds.get(origin.id.index() as usize) else {
+            return;
+        };
+        for &hold in holds.iter().rev() {
+            if self.is_in_force(hold, moment) {
+                atoms.push(hold.atom);
+            }
+        }
+    }
+
+    /// The loans of each opened `dyn` whose hidden type still has a value to use or drop.
+    pub fn push_hidden_atoms(&self, moment: Moment, atoms: &mut Vec<Atom>) {
+        for &origin in &self.hidden {
+            if self.is_live(origin, moment) {
+                self.push_atoms(origin, moment, atoms);
+            }
+        }
+    }
+
+    pub fn local_lifetime_count(&self) -> u32 {
+        self.loan_count
+    }
+
+    /// Whether some loan had to be followed path by path. If not, an origin has the same atoms at
+    /// every moment.
+    #[inline]
+    pub fn depends_on_path(&self) -> bool {
+        self.depends_on_path
+    }
+
+    pub fn is_given_to_caller(&self, local: LocalLifetime, moment: Moment) -> bool {
+        for (loan, steps) in self.given.as_slice() {
+            if *loan == local && self.includes(*steps, moment) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The bounds that a closure's body assumes, and that its maker shows. The first outlives the second.
+    pub fn assumed_bounds(&self) -> &[(Subject, types::Lifetime)] {
+        self.assumed.as_slice()
+    }
+
+    /// Each lifetime parameter that the body needs to outlive another, with that other.
+    pub fn needed_bounds(&self) -> &[(u32, types::Lifetime)] {
+        self.needed.as_slice()
+    }
+
+    /// A statement that is well typed only if a lifetime varies inside a function's type. No proof can follow
+    /// such a solution.
+    pub fn varies_in_code(&self) -> Option<Point> {
+        self.varies_in_code
+    }
+
+    /// Whether a closure or a returned `impl Trait` outlives a lifetime in its type. A proof can follow only
+    /// some such solutions.
+    pub fn is_lenient(&self) -> bool {
+        self.is_lenient
+    }
+
+    #[inline]
+    fn includes(&self, steps: StepSet, moment: Moment) -> bool {
+        self.liveness.contains(steps, Id::new(moment.0))
+    }
+
+    #[inline]
+    fn is_in_force(&self, hold: Hold, moment: Moment) -> bool {
+        match (hold.atom, hold.steps) {
+            (Atom::Local(local), Some(steps)) => {
+                self.includes(steps, moment) && !self.is_given_to_caller(local, moment)
+            }
+            _ => true,
+        }
+    }
+}
+
+// Building a solution
+
+impl Solution {
+    /// The loans in `by_path` are held only where they have flowed to.
+    pub(crate) fn new(
+        facts: &Facts,
+        relations: &mut Relations,
+        by_path: &[LoanId],
+        assumed: Vec<(Subject, types::Lifetime)>,
+    ) -> Self
+        requires agree { Agree facts.now relations.old.tables }
+        requires traced { relations.old.tables.traces ≡ facts.now.points }
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        let mut solution = Solution {
+            statements: IdVec::new(),
+            variables: IdVec::with_capacity(facts.variable_count() as usize),
+            holds: Vec::new(),
+            liveness: Liveness::new(),
+            loan_count: facts.loan_count(),
+            depends_on_path: !by_path.is_empty(),
+            given: Vec::new(),
+            assumed,
+            needed: Vec::new(),
+            varies_in_code: None,
+            is_lenient: relations.unheld.is_tracked,
+            hidden: Vec::new(),
+        };
+
+        solution.add_variables(facts, relations);
+        solution.add_hidden(facts, relations);
+        let mut statements = IdVec::new();
+        for index in 0..relations.tables.trace_count() {
+            statements.push(solution.statement_of(facts, relations, relations.tables.trace(index)));
+        }
+
+        solution.varies_in_code = code::fix_in_code(facts, relations, solution.assumed_bounds());
+        objects::shorten_objects(relations);
+        bound_raw_borrows(facts, relations);
+
+        // An origin's atoms are read last first.
+        let count = facts.loan_count();
+        for later in 0..count {
+            let id = Id::new(count - 1 - later);
+            let (loan, local) = (facts.loan(id), LocalLifetime(id.index()));
+            if solution.add_loan(facts, relations, loan, local, by_path.contains(&id)) {
+                let borrow = Id::new(facts.step(loan.issued).point.index());
+                statements.at_mut(borrow).loan = Some(local);
+            }
+        }
+        solution.add_parameters(relations);
+        solution.statements = statements;
+        solution
+    }
+
+    fn solve(&mut self, facts: &Facts, relations: &Relations, id: OriginId) -> Origin
+        requires agree { Agree facts.now relations.now.tables }
+        requires id { HasOrigin relations.now.tables id }
+    {
+        let Holder::Local {
+            local,
+            is_covariant,
+            is_used_by_drop,
+        } = relations.tables.holder(id)
+        else {
+            return Origin {
+                id,
+                live: None,
+                is_covariant: true,
+                is_used_by_drop: false,
+            };
+        };
+        Origin {
+            id,
+            live: Some(self.liveness.of(facts, local, is_used_by_drop)),
+            is_covariant,
+            is_used_by_drop,
+        }
+    }
+
+    fn list_lifetimes(
+        &mut self,
+        facts: &Facts,
+        relations: &Relations,
+        regions: Regions,
+        list: &mut SmallVec<Origin>,
+    )
+        requires agree { Agree facts.now relations.now.tables }
+        requires regions { regions.end ≤ relations.now.tables.regions }
+    {
+        let mut rest = regions;
+        while let Some(id) = rest.pop_front() {
+            if let Region::Origin(origin) = relations.tables.region(id)
+                && matches!(relations.subject(origin), Subject::Lifetime(_))
+            {
+                list.push(self.solve(facts, relations, origin));
+            }
+        }
+    }
+
+    fn add_hidden(&mut self, facts: &Facts, relations: &Relations)
+        requires { Agree facts.now relations.now.tables }
+    {
+        for &index in &relations.hidden {
+            if index < relations.tables.next_origin().index() {
+                let origin = self.solve(facts, relations, Id::new(index));
+                self.hidden.push(origin);
+            }
+        }
+    }
+
+    fn add_variables(&mut self, facts: &Facts, relations: &Relations)
+        requires { Agree facts.now relations.now.tables }
+    {
+        for index in 0..facts.variable_count() {
+            let (mut list, mut used) = (SmallVec::new(), None);
+            if let Some(id) = facts.local_of(Variable::from_index(index)) {
+                let local = facts.local(id);
+                let (regions, is_parameter) = (
+                    facts.place(local.root).regions,
+                    local.scope.start().index() == 0,
+                );
+                if !is_parameter {
+                    self.list_lifetimes(facts, relations, regions, &mut list);
+                }
+                if !regions.is_empty() {
+                    used = Some(self.liveness.of(facts, id, true));
+                }
+            }
+            self.variables.push((list, used));
+        }
+    }
+
+    fn statement_of(&mut self, facts: &Facts, relations: &Relations, trace: Trace) -> Statement
+        requires agree { Agree facts.now relations.now.tables }
+        requires callee { IsInstance relations.now.tables trace.callee }
+    {
+        let Trace {
+            before,
+            during,
+            after,
+            callee,
+        } = trace;
+
+        let (mut list, mut arguments) = (SmallVec::new(), callee.arguments);
+        self.list_lifetimes(facts, relations, callee.lifetimes, &mut list);
+        while let Some(argument) = arguments.pop_front() {
+            let regions = relations.argument_regions(argument);
+            self.list_lifetimes(facts, relations, regions, &mut list);
+        }
+        Statement {
+            before: moment_of(before),
+            during: moment_of(during),
+            after: moment_of(after),
+            callee: list,
+            loan: None,
+        }
+    }
+
+    /// Says whether the loan gets a lifetime of its own.
+    fn add_loan(
+        &mut self,
+        facts: &Facts,
+        relations: &mut Relations,
+        loan: Loan,
+        local: LocalLifetime,
+        is_by_path: bool,
+    ) -> bool
+        requires agree { Agree facts.now relations.old.tables }
+        requires loan { IsLoan facts.now loan }
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        if matches!(loan.kind, LoanKind::Matched | LoanKind::Reserved) {
+            return false;
+        } else if is_by_path {
+            self.spread_by_path(facts, relations, loan, local);
+        } else if reaches_caller(relations, loan.origin, None) {
+            return false;
+        } else {
+            self.spread(relations, Atom::Local(local), loan.origin);
+        }
+        true
+    }
+
+    fn spread(&mut self, relations: &mut Relations, atom: Atom, from: OriginId)
+        requires { HasOrigin relations.old.tables from }
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        relations.tables.start_search(from);
+        while let Some(origin) = relations.tables.next_found() {
+            self.add_hold(origin, atom, None);
+            relations.tables.search_forward();
+        }
+    }
+
+    /// An origin that equals one of the caller's gets no other parameter, so it is written as that one is.
+    fn add_parameters(&mut self, relations: &mut Relations)
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        let escapes = Escapes::new(&mut relations.tables);
+        // The first named origin is `'static`.
+        let mut named = relations.tables.named_origins().end().index();
+        while named > 1 {
+            named -= 1;
+            let (from, parameter) = (Id::new(named), named - 1);
+            relations.tables.start_search(from);
+            while let Some(origin) = relations.tables.next_found() {
+                if !matches!(escapes.of(origin), Escape::Equals(_))
+                    || escapes.of(origin) == escapes.of(from)
+                {
+                    self.add_hold(origin, Atom::Parameter(parameter), None);
+                    relations.tables.search_forward();
+                } else if let Escape::Equals(shorter) = escapes.of(origin) {
+                    self.needed.push((parameter, lifetime_of(shorter)));
+                }
+            }
+        }
+
+        if !relations.tables.own().arguments.is_empty() {
+            for index in 0..relations.tables.next_origin().index() {
+                if escapes.of(Id::new(index)) == Escape::Stays {
+                    self.add_hold(Id::new(index), Atom::Call, None);
+                }
+            }
+            self.add_reached(&mut relations.tables, &escapes);
+        }
+    }
+
+    fn add_reached(&mut self, tables: &mut Tables, escapes: &Escapes)
+        requires { length escapes.now.by_origin ≡ tables.old.origins }
+        ensures { KeepsOrigins tables.old tables.new }
+    {
+        let mut named = tables.named_origins().end().index();
+        while named > 0 {
+            named -= 1;
+            let chosen = Id::new(named);
+            tables.start_search(chosen);
+            while let Some(origin) = tables.next_found() {
+                if matches!(escapes.of(origin), Escape::Outlives(_)) {
+                    self.add_hold(origin, Atom::Reaches(lifetime_of(chosen)), None);
+                }
+                tables.search_backward();
+            }
+        }
+    }
+
+    #[cold]
+    fn spread_by_path(
+        &mut self,
+        facts: &Facts,
+        relations: &Relations,
+        loan: Loan,
+        local: LocalLifetime,
+    )
+        requires agree { Agree facts.now relations.now.tables }
+        requires loan { IsLoan facts.now loan }
+    {
+        let found = holders_by_path(facts, &relations.tables, &mut self.liveness, loan);
+        for index in 0..found.len() {
+            let origin = Id::new(index);
+            match (found.get(origin), relations.tables.holder(origin)) {
+                (Some(steps), Holder::Caller) => self.given.push((local, steps)),
+                (Some(steps), _) => self.add_hold(origin, Atom::Local(local), Some(steps)),
+                (None, _) => {}
+            }
+        }
+    }
+
+    fn add_hold(&mut self, origin: OriginId, atom: Atom, steps: Option<StepSet>) {
+        let index = origin.index() as usize;
+        while self.holds.len() <= index {
+            self.holds.push(Vec::new());
+        }
+        self.holds[index].push(Hold { atom, steps });
+    }
+}
+
+fn moment_of(step: StepId) -> Moment {
+    Moment(step.index())
+}
+
+fn equate_in_code(relations: &mut Relations)
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    while let Some((from, to, step)) = relations.tables.pop_in_code() {
+        if let (Region::Origin(one), Region::Origin(other)) = (
+            relations.tables.region(from),
+            relations.tables.region(to),
+        ) {
+            relations.tables.add_flow(one, other, step);
+            relations.tables.add_flow(other, one, step);
+        }
+    }
+}
+
+/// Nothing limits a borrow through a raw pointer, so its author would have to prove it for `'static`. It
+/// ends instead with each lifetime parameter that it needn't outlast.
+fn bound_raw_borrows(facts: &Facts, relations: &mut Relations)
+    requires { Agree facts.now relations.old.tables }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let mut steps = facts.steps();
+    while let Some(step) = steps.pop_front() {
+        let Some(reference) = raw_borrow_at(facts, facts.step(step)) else {
+            continue;
+        };
+        let origin = relations.origin_at(reference, 0);
+        for index in 1..relations.tables.named_origins().end().index() {
+            let parameter = Id::new(index);
+            if !reaches_caller(relations, origin, Some(parameter)) {
+                relations.tables.add_flow(parameter, origin, step);
+            }
+        }
+    }
+}
+
+/// The regions of the reference that it makes, which are one more than its place's.
+fn raw_borrow_at(facts: &Facts, step: Step) -> Option<Regions>
+    requires { IsStep facts.now step }
+    ensures { IfSome result (λ it. (it.start < it.end) × (it.end ≤ facts.now.regions)) }
+{
+    let (Control::Define(local), mut accesses) = (step.control, step.accesses) else {
+        return None;
+    };
+    let reference = facts.place(facts.local(local).root).regions;
+
+    while let Some(id) = accesses.pop_front() {
+        let mut place = facts.place(facts.access(id).place);
+        let is_borrowed = place.regions.len() < reference.len();
+        while is_borrowed
+            && place.is_aliased
+            && place.projection != Projection::Deref(types::Access::Shared)
+        {
+            if matches!(place.projection, Projection::RawDeref { .. }) {
+                return Some(reference);
+            }
+            place = facts.place(place.parent);
+        }
+    }
+    None
+}
+
+fn reaches_caller(relations: &mut Relations, from: OriginId, except: Option<OriginId>) -> bool
+    requires from { HasOrigin relations.old.tables from }
+    requires except { IfSome except (HasOrigin relations.old.tables) }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    relations.tables.start_search(from);
+    while let Some(origin) = relations.tables.next_found() {
+        if matches!(relations.tables.holder(origin), Holder::Caller) && Some(origin) != except {
+            return true;
+        }
+        relations.tables.search_forward();
+    }
+    false
+}

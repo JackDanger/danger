@@ -1,0 +1,129 @@
+name: Publish native Danger
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New version (X.Y.Z)
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  VERSION: ${{ inputs.version }}
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: macos-15, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+          - {os: windows-2025, target: x86_64-pc-windows-msvc}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Allow sparse checkout when tree contains Unix-only filenames
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.protectNTFS false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            bench
+            crates
+            examples
+            scripts
+            tools
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Build, stage and test the installed CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustc -vV | grep -F "host: $TARGET"
+          DANGER_RELEASE_VERSION="$VERSION" cargo build --release --locked -p dangerc
+          REQUIRE_GO_CHECKER=1 bash scripts/stage-cli.sh
+          stage="danger-$VERSION"
+          # Independently gate packaging even if a staging shell exits early.
+          suffix=''
+          if [[ $TARGET == *windows* ]]; then suffix='.exe'; fi
+          for asset in bin/danger bin/danger-go-check lib/danger/demo/atomic lib/danger/demo/racy lib/danger/counter; do
+            test -s "$stage/$asset$suffix"
+          done
+          tar -czf "danger-$VERSION-$TARGET.tar.gz" "$stage"
+          file="danger-$VERSION-$TARGET.tar.gz"
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$file" > sums
+          else
+            shasum -a 256 "$file" > sums
+          fi
+          bash install.sh --version "$VERSION" --prefix "$PWD/test install" --archive "$file" --sums sums
+          bash scripts/smoke-installed.sh "$PWD/test install"
+          if [[ $TARGET != *windows* ]]; then bash scripts/test-installer.sh "$VERSION" "$file" sums; fi
+      - name: Check the native PowerShell installer and completions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $PWD "ps install"
+          $filename = "danger-$env:VERSION-$env:TARGET.tar.gz"
+          $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+          'bad hash' | Set-Content -Path bad-sums
+          try {
+            ./install.ps1 -Prefix $prefix -Archive $filename -Sums bad-sums -Version $env:VERSION -NoPath
+            throw 'Installer accepted an invalid checksum'
+          } catch {
+            if ($_.Exception.Message -notmatch 'Checksum mismatch') { throw }
+          }
+          foreach ($run in 1,2) {
+            ./install.ps1 -Prefix $prefix -Archive $filename -Sums sums -Version $env:VERSION -NoPath
+          }
+          if ($before -ne [Environment]::GetEnvironmentVariable('Path', 'User')) { throw 'Unexpected PATH edit' }
+          $env:PATH = "$prefix/bin;$env:PATH"
+          if ("$(danger demo)" -notmatch 'The atomic counter passed') { throw 'PowerShell demo failed' }
+          if ("$(danger build --help)" -notmatch 'Usage: danger build') { throw 'PowerShell help failed' }
+          # Exercise a native Windows host command that reads a script on
+          # stdin, without relying on sh from the runner's Git installation.
+          $env:DANGER_BUILD_HOST = 'more >NUL && echo danger-probe ready'
+          $probe = danger doctor --backend rattle --probe --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$probe.ok) { throw "Native Windows probe failed" }
+          Remove-Item Env:DANGER_BUILD_HOST
+          danger completions powershell | Out-String | Invoke-Expression
+          $line = "danger +stable b --ba"
+          $result = (TabExpansion2 $line $line.Length).CompletionMatches.CompletionText
+          if ($result -notcontains "--backend") { throw "Toolchain completion failed" }
+          $line = "danger build --backend ra"
+          $result = (TabExpansion2 $line $line.Length).CompletionMatches.CompletionText
+          if ($result -notcontains "rattle-o3") { throw "PowerShell completion failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: danger-*.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish only after all five installed builds pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(danger-*.tar.gz)
+          test "${#files[@]}" = 5
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Danger $VERSION" --notes "Run the precompiled lost-update demo without Rust. Build, check, run and test existing Cargo projects or standalone Rust files. Run danger in a project for commands specific to its layout. Standalone type checks, model checks and model tests support --json. Use --rattle-deps for local Rattle libraries declared in BUILD.bazel. Rattle and LLVM require a configured Linux toolchain." \
+            SHA256SUMS "${files[@]}"

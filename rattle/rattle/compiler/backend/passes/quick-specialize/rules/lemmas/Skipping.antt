@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps that the old side takes alone, which may read private blocks.
+
+from Prim.Native.Nat use ◌+◌
+from Rattle.specializer_rules.specs.Following use Sees, Widens
+from Rattle.specializer_rules.specs.Lemmas.Sharing use
+    action_stays, result_stays, widens_further, widens_refl
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Op, on_memory, on_world, plain, reserve
+from RattleLanguage.Bytes use from_offset, range
+from RattleLanguage.MemoryOp use find_static, load
+from RattleLanguage.Value use BlockId, Provenance, Value, to_block, uninit
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use reply
+from RattleMirOptimizer.Proofs.Copying.Pure use Quiet, any_choice
+from RattleMirOptimizer.Proofs.Hiding.Confined use Confined, StaysIn
+from RattleMirOptimizer.Proofs.Hiding.Known use
+    bytes_within, joined, joined_left, joined_right, overwrite_is_known, reply_within
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    acting_alone, drop_choice, hides_at, hides_fault, loading
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Carries, Held, Hides, IsWithin, Known, KnowsBytes, KnowsOperation, KnowsProvenance, KnowsReply,
+    Relation, Secrets, knowing, read_private
+from RattleMirOptimizer.Proofs.Promote.Accesses use source_gets
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting, is_optional
+from RattleTrees.Node use choose, fault, map_children, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub sees_known : (now : Secrets) → Sees now now.known
+sees_known _ _ known = inl known
+
+pub still_sees : (now : Secrets) (seen more : Known)
+    → Sees now seen
+    → IsWithin now.known more
+    → Sees (knowing now more) (joined more seen)
+still_sees now seen more sees within id found = by_test (more.has id) refl
+  where
+    by_test : (b : Bool)
+        → more.has id ≡ b
+        → (more.has id ≡ true)
+          ⊎ ((contents : Held) × (now.own id ≡ some contents)
+              × KnowsBytes (joined more seen) contents.source)
+    by_test true p = inl p
+    by_test false p = elim (sees id (grind_qf only (p, found))) [
+      | inl known ↦ inl (within id known)
+      | inr (contents, own, known) ↦ inr (contents, own,
+          bytes_within seen (joined more seen) (joined_right more seen) contents.source known)
+    ]
+
+seen_pointer : (now : Secrets) (seen : Known) (it : Provenance)
+    → Sees now seen
+    → KnowsProvenance seen it
+    → KnowsProvenance now.known it
+      ⊎ ((id : BlockId) × (it ≡ to_block id)
+          × (contents : Held) × (now.own id ≡ some contents)
+          × KnowsBytes seen contents.source)
+seen_pointer _ _ (to_block id) sees found = elim (sees id found) [
+  | inl known ↦ inl known
+  | inr (contents, own, known) ↦ inr (id, refl, contents, own, known)
+]
+seen_pointer _ _ _ _ _ = inl tt
+
+mod _ {setting : Setting} {A B : Type 0} {Q : Relation A B} {now : Secrets} {t : Code A} where
+  in_public : (seen : Known) (o : Builtin) (s : BuiltinAnswer o → Code B)
+      → is_optional o ≡ true
+      → KnowsOperation now.known (inl o)
+      → ((more : Known) (answer : BuiltinAnswer o)
+          → Widens now more
+          → Carries now.known.stored more
+          → KnowsReply (joined more seen) (reply (inl o) answer)
+          → Hides setting Q (knowing now more) t (s answer))
+      → Hides setting Q now t (node (op (inl o) s))
+  in_public seen o s optional knows rest =
+      acting_alone o s optional knows λ more answer grows known carries.
+        rest more answer (widens_further (widens_refl now) grows) carries
+          (reply_within more (joined more seen) (joined_left more seen) _ known)
+
+  source_asks_seen : (seen : Known) (o : Builtin) (s : BuiltinAnswer o → Code B)
+      → Sees now seen
+      → is_optional o ≡ true
+      → KnowsOperation seen (inl o)
+      → ((more : Known) (answer : BuiltinAnswer o)
+          → Widens now more
+          → Carries now.known.stored more
+          → KnowsReply (joined more seen) (reply (inl o) answer)
+          → Hides setting Q (knowing now more) t (s answer))
+      → Hides setting Q now t (node (op (inl o) s))
+  source_asks_seen seen (on_world (plain (load pointer size align))) s sees _ knows rest =
+      elim (seen_pointer now seen pointer.provenance sees knows) [
+        | inl known ↦ in_public seen (on_memory (load pointer size align)) s refl known rest
+        | inr (id, is, contents, own, known) ↦
+            let wider = joined now.known seen in
+            hides_at refl
+              (λ i.
+                node
+                  (op (inl (on_memory (load (record pointer { provenance = is i }) size align))) s))
+              (loading id contents pointer.address size align s own (
+                rest now.known (read_private contents.source pointer.address size) (widens_refl now)
+                  (λ _ p. p)
+                  (overwrite_is_known wider (range 0 size)
+                    (from_offset pointer.address contents.source) (λ _. uninit)
+                    (λ i.
+                      bytes_within seen wider (joined_right now.known seen) contents.source known
+                        (pointer.address + i))
+                    λ _. tt)))
+      ]
+  source_asks_seen seen (on_world (plain (find_static id))) s _ optional _ rest =
+      in_public seen (on_memory (find_static id)) s optional tt rest
+  source_asks_seen seen (reserve room) s _ optional _ rest =
+      in_public seen (reserve room) s optional tt rest
+  source_asks_seen _ _ _ _ never _ _ = absurd (false≢true never)
+
+mod _ {setting : Setting} {A B : Type 0} {Q : Relation A B} {now : Secrets} {t : Code A}
+    {P : Known → Value → Type 0} (seen : Known) (sees : Sees now seen) (g : Value → Code B)
+    (within : (more : Known) (value : Value) → P seen value → P (joined more seen) value)
+    (rest : (more : Known) (value : Value)
+      → Widens now more
+      → Carries now.known.stored more
+      → P (joined more seen) value
+      → Hides setting Q (knowing now more) t (g value)) where
+  pub source_skips : (action : Option Action)
+      → Quiet action
+      → Confined P seen (run_action action)
+      → Hides setting Q now t (run_action action >>= g)
+  source_skips none _ _ = hides_at refl (fault-bind g) hides_fault
+  source_skips (some action) quiet confined = by_action action quiet (action_stays action confined)
+    where
+      by_action : (it : Action)
+          → Quiet (some it)
+          → StaysIn P confined.Holds seen (map_children or_fault it)
+          → Hides setting Q now t (run_action (some it) >>= g)
+      by_action fault _ _ = hides_at refl (fault-bind g) hides_fault
+      by_action (ret value) _ h =
+          hides_at refl (pure-bind value g)
+            (rest now.known value (widens_refl now) (λ _ p. p) (within now.known value h))
+      by_action (choose arity k) _ h =
+          let choice = any_choice arity in
+          hides_at refl (node-bind {E = Op ⊕ Call} (choose arity λ c. or_fault (k c)) g) (
+            drop_choice arity (λ c. or_fault (k c) >>= g) choice
+              (source_gets (k choice) g λ value is.
+                rest now.known value (widens_refl now) (λ _ p. p)
+                  (within now.known value
+                    (result_stays confined seen (k choice) value (h choice) is))))
+      by_action (op (inl o) k) optional h =
+          hides_at refl (node-bind {E = Op ⊕ Call} (op (inl o) λ x. or_fault (k x)) g) (
+            source_asks_seen seen o (λ x. or_fault (k x) >>= g) sees optional.out h.0
+              λ more answer widens carries known. source_gets (k answer) g λ value is.
+                rest more value widens carries (
+                  result_stays confined (joined more seen) (k answer) value
+                    (h.1 (joined more seen) answer (joined_right more seen) known) is))
+      by_action (op (inr _) _) never _ = absurd (false≢true never.out)

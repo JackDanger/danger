@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that waits, or is in a system call, does so in MIR too.
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use HangingCalls
+from RattleFunction.Processor use Processor
+from RattleFunction.Simulation use State
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use in_calls, is_runnable
+from RattleMachine.Machine use has_ended, is_asleep, is_blocked, running
+from RattleMachine.Proofs.Progress use by_option
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use Sleeper
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Build use Region
+from RattleThreads.Kernel use Transfer, transfers, waits
+from RattleThreads.Machine use
+    Process, Task, abandoned, absent, answered, asking, asleep, copying, entered, executing,
+    holding, in_kernel, ready, withdrawn, working
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Protocol use Spare, is_ahead
+from RattleThreads.Proofs.Steps.Background use behaves_as
+from RattleThreads.Proofs.Steps.Invariant use
+    Awaits, Core, Delay, Ghost, IsIn, IsLiving, Premises, awaits, leaving, living, slice_of, unborn
+from RattleThreads.Proofs.Steps.Moves use IsAwake
+from RattleThreads.Proofs.Steps.Sleepers use Naps, any_same, is_awake
+from RattleThreads.Proofs.Steps.Tidy use tidy_task
+from RattleThreads.Runs use is_stuck, may_stay
+from RattleTrees.Node use ret
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {now : Process processor}
+    {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  abbrev rests_at : Thread → Bool
+  rests_at thread =
+      cond (is_asleep ghost.world id) (is_blocked ghost.world id) (has_ended id thread)
+
+  abbrev pub IsAtRest : Type 0
+  IsAtRest = (thread : Thread) → get_elem? ghost.threads id ≡ some thread → rests_at thread ≡ true
+
+  pub ended_is_at_rest : (value : Value)
+      → ¬ (id ≡ 0)
+      → get_elem? ghost.threads id ≡ some (at_node (ret value) [])
+      → IsAwake given id ghost
+      → IsAtRest
+  ended_is_at_rest value not_main returned_it awake = λ thread found.
+      subst (λ it. rests_at it ≡ true)
+        (some-injective (at_node (ret value) []) thread (sym returned_it ∙ found))
+        (grind_qf only (not_main, is_awake id ghost.world awake))
+
+  pub stuck_is_at_rest : (task : Task processor) (will_retry : Bool)
+      → is_stuck task ≡ true
+      → now.tasks id ≡ tidy_task task will_retry
+      → IsAtRest
+  stuck_is_at_rest absent _ _ is_at = elim (behaves_as given id core absent is_at) [
+    | living never ↦ absurd never
+    | leaving value not_main returned_it awake _ ↦ ended_is_at_rest value not_main returned_it awake
+    | unborn _ missing _ _ _ _ ↦ λ thread found. absurd (none-ne-some thread (sym missing ∙ found))
+  ]
+  stuck_is_at_rest (in_kernel registers (waits address expected none) (asleep false)) _ _ is_at =
+      elim (behaves_as given id core
+        (in_kernel registers (waits address expected none) (asleep true)) is_at) [
+          | living (_, _, timeout, same, naps, _, _) ↦
+              let untimed : not (is_some timeout) ≡ true = grind_qf only same in
+              let blocked : is_blocked ghost.world id ≡ true =
+                ap (λ (it : Naps). it λ sleeper. not sleeper.has_timeout) naps ∙ untimed in
+              let sleeping : is_asleep ghost.world id ≡ true =
+                any_same (λ (it : Sleeper). eqb it.thread id) (λ it. eqb it.thread id && true)
+                  (λ it. grind_qf only tt) ghost.world.sleepers
+                ∙ ap (λ (it : Naps). it λ _. true) naps in
+              λ thread _.
+                ap (λ it. cond it (is_blocked ghost.world id) (has_ended id thread)) sleeping
+                ∙ blocked
+          | leaving _ _ _ _ never ↦ absurd never
+          | unborn _ _ _ _ is_absent _ ↦ absurd (grind_qf only is_absent)
+        ]
+  stuck_is_at_rest _ _ never _ = absurd (false≢true never)
+
+  pub rest_is_not_runnable :
+      IsAtRest
+      → (may_hang : HangingCalls)
+      → is_runnable (in_calls may_hang) (running ghost.threads ghost.world) id ≡ false
+  rest_is_not_runnable rests may_hang =
+      by_option (get_elem? ghost.threads id) (λ missing. rw missing)
+        λ thread found. rw found (
+          idle (is_asleep ghost.world id) (is_blocked ghost.world id) (in_calls may_hang thread)
+            (has_ended id thread) (rests thread found))
+    where
+      idle : (a b c d : Bool) → cond a b d ≡ true → not (cond a b (c || d)) ≡ false
+      idle a b c d either = grind_qf only either
+
+  may_wait :
+      {region : Region} {spare : Spare} {registers : processor.Registers} {state : State processor}
+      {it : Transfer} {sent : List (List ℕ)}
+      → Awaits given id region spare registers state sent (transfers it)
+      → IsIn (slice_of ghost id) region spare state
+      → IsAwake given id ghost
+      → (may_hang : HangingCalls) → may_hang it.name it.arguments ≡ true
+      → is_runnable (in_calls may_hang) (running ghost.threads ghost.world) id ≡ false
+  may_wait (awaits _ _ _ _ _ _ _ _ is_at _ _ _ _ _ _) is_in awake _ hangs =
+      let found = is_in.thread ∙ ap some is_at in
+      rw found (
+        idle (is_asleep ghost.world id) (is_blocked ghost.world id) _ _
+          (is_awake id ghost.world awake) hangs)
+    where
+      idle : (a b c d : Bool) → a ≡ false → c ≡ true → not (cond a b (c || d)) ≡ false
+      idle a b c d is_up holds = grind_qf only (is_up, holds)
+
+  pub stays_alike : (may_hang : HangingCalls) (task : Task processor) (will_retry : Bool)
+      → may_stay may_hang task ≡ true
+      → now.tasks id ≡ tidy_task task will_retry
+      → is_runnable (in_calls may_hang) (running ghost.threads ghost.world) id ≡ false
+  stays_alike may_hang (in_kernel registers (transfers it) (asking sent)) _ hangs is_at =
+      elim (behaves_as given id core (in_kernel registers (transfers it) (asking sent)) is_at) [
+        | living waiting ↦ may_wait waiting.has_asked waiting.is_in waiting.awake may_hang hangs
+        | leaving _ _ _ _ never ↦ absurd never
+        | unborn _ _ _ _ is_absent _ ↦ absurd (grind_qf only is_absent)
+      ]
+  stays_alike may_hang task will_retry stuck is_at =
+      rest_is_not_runnable (stuck_is_at_rest task will_retry stuck is_at) may_hang
+
+  living_is_awake : (task : Task processor)
+      → IsLiving given id (delays id) (slice_of ghost id) (now.stable id) task
+      → (spare : Spare) → ghost.spares id ≡ some spare
+      → is_ahead spare ≡ true
+      → IsAwake given id ghost
+  living_is_awake (ready _) it _ _ _ = it.awake
+  living_is_awake (executing _ _) it _ _ _ = it.awake
+  living_is_awake (in_kernel _ _ entered) it _ _ _ = it.awake
+  living_is_awake (in_kernel _ _ working) (inl it) _ _ _ = it.2.awake
+  living_is_awake (in_kernel _ _ working) (inr it) _ _ _ = it.4
+  living_is_awake (in_kernel _ _ (holding _)) it _ _ _ = it.2.awake
+  living_is_awake (in_kernel _ _ (asking _)) it _ _ _ = it.awake
+  living_is_awake (in_kernel _ _ (copying _ _)) it _ _ _ = it.awake
+  living_is_awake (in_kernel _ _ withdrawn) it _ _ _ = it.1.2.awake
+  living_is_awake (in_kernel _ _ abandoned) it _ _ _ = it.1.awake
+  living_is_awake (in_kernel _ _ (answered _)) it spare has ahead =
+      it.awake (ap is_ahead (some-injective it.spare spare (sym it.is_in.has_spare ∙ has)) ∙ ahead)
+  living_is_awake (in_kernel _ _ (asleep _)) it spare has ahead =
+      it.5.awake
+        (ap is_ahead (some-injective it.5.spare spare (sym it.5.is_in.has_spare ∙ has)) ∙ ahead)
+  living_is_awake absent never _ _ _ = absurd never
+
+  -- A sleeper hasn't begun its next step.
+  pub ahead_is_awake : (spare : Spare)
+      → ghost.spares id ≡ some spare
+      → is_ahead spare ≡ true
+      → is_asleep ghost.world id ≡ false
+  ahead_is_awake spare has ahead = is_awake id ghost.world (elim (core.behaves id) [
+    | living it ↦ living_is_awake (now.tasks id) it spare has ahead
+    | leaving _ _ _ awake _ ↦ awake
+    | unborn _ _ _ awake _ _ ↦ awake
+  ])

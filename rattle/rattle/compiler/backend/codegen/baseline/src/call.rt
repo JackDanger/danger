@@ -1,0 +1,664 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls and returns.
+
+ghost { from Rattle.assembler.specs.Assembler use Given };
+ghost { from Rattle.assembler.specs.Labels use IsMade };
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, generic_arg_of, operand_of };
+ghost { from Rattle.mir.types use rvalue-Operand as Operand };
+ghost { from Rattle.x64_backend.specs.Bounds use height };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, EmitsUsing };
+ghost { from Rattle.x64_backend.specs.Meaning use passing_from, repr_from, signature_from };
+ghost {
+  from Rattle.x64_backend.specs.Frames.Slots use
+    LoadIfScalar, first_argument, slot_from, stack_place, taken_from
+};
+ghost { use Rattle.x64_refinement.specs.Convention };
+ghost { use Rattle.x64_refinement.specs.Internal.Call as spec };
+ghost { use Rattle.x64_refinement.specs.Internal.Codegen as shared };
+ghost { use Rattle.x64_refinement.specs.Internal.Frame };
+ghost {
+  from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, local_repr, passing_of, returning_of, type_repr
+};
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+pub mod address;
+mod results;
+mod site;
+pub mod slots;
+
+use crate::call::address::{
+    address_of, closed_argument, expect_argument, expect_result, load_if_lent, local_address,
+};
+use crate::call::slots::{Slot, Slots, float_register, outgoing_slot};
+use crate::codegen::Codegen;
+use crate::frame::{Repr, at, at_depth, plus};
+use crate::generic::{CODE, SIZE, is_empty, skip_unless_scalar};
+use crate::long::values::load_constant;
+use crate::refusal::Refusal;
+use crate::signature::{Passing, Signature};
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Condition, Label, Register, RelativeOp};
+use base::ItemId;
+use limits::MAX_OFFSET;
+use mir::{FunctionRef, GenericArg, List, Local, Operand, TermIndex, Ty};
+use object::Symbol;
+
+pub const WORD_REGISTERS: [Register; 6] = [Rdi, Rsi, Rdx, Rcx, R8, R9];
+
+/// This many arguments fit in registers, even if each takes two.
+const ALWAYS_IN_REGISTERS: usize = 3;
+
+impl<'a> Codegen<'a> {
+    pub fn call(
+        &mut self,
+        local: Local,
+        callee: FunctionRef<'_>,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.CallCode plan self.old.depth local
+                  (function_ref_of callee)
+                  (map operand_of arguments)))
+        }
+    {
+        let count = count_of(&arguments);
+        if count > MAX_OFFSET as usize / 16 {
+            return Err(Refusal::LargeFrame);
+        }
+
+        self.make_call(local, callee, arguments)?;
+        self.free_room(count);
+        Ok(())
+    }
+
+    fn make_call(
+        &mut self,
+        local: Local,
+        callee: FunctionRef<'_>,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.MakeCall plan self.old.depth local
+                  (function_ref_of callee)
+                  (map operand_of arguments)))
+        }
+    {
+        match callee {
+            FunctionRef::Function(id, generic_args) => {
+                if !is_empty(&generic_args) {
+                    self.call_site(local, id, generic_args, arguments)?;
+                    return Ok(());
+                }
+
+                let passing = self.pass_closed(local, arguments)?;
+                self.asm.refer(RelativeOp::Call, Symbol::Function(id));
+                self.take_result(local, passing)?;
+            }
+            FunctionRef::IndirectC(pointer) => {
+                let passing = self.pass_closed(local, arguments)?;
+                self.load_scalar(Rax, pointer)?;
+                self.emit(CallIndirect(Rax));
+                self.take_result(local, passing)?;
+            }
+
+            FunctionRef::Indirect(pointer) => {
+                self.load_scalar(Rax, pointer)?;
+                self.call_through(local, arguments)?;
+            }
+            FunctionRef::Method(witness, trait_id, index, generic_args) => {
+                self.method_descriptor(witness, trait_id, index, generic_args)?;
+                self.call_through(local, arguments)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn call_generic(
+        &mut self,
+        local: Local,
+        id: ItemId,
+        signature: &Signature,
+        generic_args: List<'_, GenericArg>,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires is_generic { generic_args ≡ first_argument generic_args ∷ drop 1 generic_args }
+        requires fits { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.CallGeneric plan
+                  (some (signature_from signature.now))
+                  self.old.depth local id
+                  (map generic_arg_of generic_args)
+                  (map operand_of arguments)))
+        }
+    {
+        self.load_site(R10, id, generic_args)?;
+        self.call_declared(local, id, signature, arguments)?;
+        Ok(())
+    }
+
+    fn call_declared(
+        &mut self,
+        local: Local,
+        id: ItemId,
+        signature: &Signature,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.CallDirectly plan self.old.depth local id
+                  (signature_from signature.now)
+                  (map operand_of arguments)))
+        }
+    {
+        self.pass_declared(local, signature, arguments)?;
+        self.asm.refer(RelativeOp::Call, Symbol::Function(id));
+        self.take_result(local, signature.result())?;
+        Ok(())
+    }
+
+    /// Calls through the descriptor in `rax`, with one word for each argument.
+    pub fn call_through(
+        &mut self,
+        local: Local,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.CallThrough plan self.old.depth local (map operand_of arguments)))
+        }
+    {
+        self.emit(Mov(R10, Reg(Rax)));
+        self.pass_words(local, arguments)?;
+
+        self.emit(Mov(Rax, Mem(at(R10, CODE))));
+        self.emit(CallIndirect(Rax));
+        self.take_by_size(local)?;
+        Ok(())
+    }
+
+    pub fn make_room(&mut self, count: usize)
+        requires { 16 * count ≤ MAX_OFFSET }
+        ensures { Adds self.old self.new (spec.MakeRoom count) }
+    {
+        if count > ALWAYS_IN_REGISTERS {
+            self.emit(Lea(Rsp, at(Rsp, at_depth(stack_room(count)).offset)));
+            self.check_stack();
+        }
+    }
+
+    pub fn free_room(&mut self, count: usize)
+        requires { 16 * count ≤ MAX_OFFSET }
+        ensures { Adds self.old self.new (spec.FreeRoom count) }
+    {
+        if count > ALWAYS_IN_REGISTERS {
+            self.emit(Lea(Rsp, at(Rsp, stack_room(count) as i32)));
+        }
+    }
+
+    /// Passes a generic function's arguments as its signature says.
+    fn pass_declared(
+        &mut self,
+        local: Local,
+        signature: &Signature,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PassDirectly plan self.old.depth local
+                  (signature_from signature.now)
+                  (map operand_of arguments)))
+        }
+    {
+        self.make_room(count_of(&arguments));
+        self.pass_each_declared(signature.parameters(), arguments)?;
+        self.point_at_result(signature.result(), local)?;
+        Ok(())
+    }
+
+    fn pass_each_declared(
+        &mut self,
+        passings: &[Passing],
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PassEach plan self.old.depth Convention.none_taken
+                  (map passing_from passings.now)
+                  (map operand_of arguments)))
+        }
+    {
+        let mut slots = Slots::new();
+        let mut left = passings;
+        for argument in arguments {
+            let Some((&passing, rest)) = left.split_first() else {
+                return Err(Refusal::IllTyped);
+            };
+            self.pass(&mut slots, passing, argument)?;
+            left = rest;
+        }
+
+        if !left.is_empty() {
+            return Err(Refusal::IllTyped);
+        }
+        Ok(())
+    }
+
+    /// Passes any other function's by the caller's own types, and says how the result comes back.
+    fn pass_closed(
+        &mut self,
+        local: Local,
+        arguments: List<'_, Operand>,
+    ) -> Result<Passing, Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PassDirectly plan self.old.depth local
+                  (spec.callers_signature plan local (map operand_of arguments))
+                  (map operand_of arguments)))
+        }
+        ensures closed {
+            IfOk result λ it. (plan : Plan)
+              → Agrees plan self.old
+              → spec.AreClosed plan local (map operand_of arguments)
+                × (passing_from it ≡ returning_of (type_repr plan local))
+        }
+    {
+        self.make_room(count_of(&arguments));
+
+        self.expect_own_type(local)?;
+        let passing = self.pass_each_closed(local, arguments)?;
+        self.point_at_result(passing, local)?;
+        Ok(passing)
+    }
+
+    pub fn pass_each_closed(
+        &mut self,
+        local: Local,
+        arguments: List<'_, Operand>,
+    ) -> Result<Passing, Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PassEach plan self.old.depth Convention.none_taken
+                  (spec.callers_signature plan local (map operand_of arguments)).parameters
+                  (map operand_of arguments)))
+        }
+        ensures closed {
+            IfOk result λ it. (plan : Plan)
+              → Agrees plan self.old
+              → spec.AreClosed plan local (map operand_of arguments)
+                × (passing_from it ≡ returning_of (type_repr plan local))
+        }
+    {
+        let mut slots = Slots::new();
+        for argument in arguments {
+            let passing = closed_argument(self, argument)?;
+            self.pass(&mut slots, passing, argument)?;
+        }
+        let returned = self.type_repr(local)?;
+        self.closed_passing(returned)?;
+        Ok(Passing::of_result(returned))
+    }
+
+    #[inline(always)]
+    fn closed_passing(&self, repr: Repr) -> Result<Passing, Refusal>
+        ensures passing { IfOk result λ it. passing_from it ≡ passing_of (repr_from repr) }
+        ensures closed {
+            OnOk result ((plan : Plan) → Agrees plan self.now → spec.IsClosed plan (repr_from repr))
+        }
+    {
+        let Repr::Open(term) = repr else {
+            return Ok(Passing::of(repr));
+        };
+        let Some(_) = self.layouts().shape(Ty::Term(term)) else {
+            return Err(Refusal::IllTyped);
+        };
+        Ok(Passing::of(repr))
+    }
+
+    fn point_at_result(&mut self, passing: Passing, local: Local) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                Given
+                  (spec.SuitsResult (passing_from passing) (local_repr plan local))
+                  (spec.PointAtResult plan (passing_from passing) local)))
+        }
+    {
+        expect_result(passing, self.operand_repr(Operand::Copy(local))?)?;
+
+        match passing {
+            Passing::Address => local_address(self, R11, local)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn pass(
+        &mut self,
+        slots: &mut Slots,
+        passing: Passing,
+        argument: Operand,
+    ) -> Result<(), Refusal>
+        requires { 8 * slots.old.stack + 16 ≤ MAX_OFFSET }
+        ensures stack { OnOk result (slots.new.stack ≤ slots.old.stack + 2) }
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                Given
+                  (spec.Suits
+                    (passing_from passing)
+                    (shared.operand_repr plan (operand_of argument)))
+                  (spec.Pass plan self.old.depth
+                    (taken_from slots.old)
+                    (passing_from passing)
+                    (operand_of argument))))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ spec.pass_depth plan self.old.depth
+                  (passing_from passing)
+                  (operand_of argument))
+        }
+        ensures taken {
+            OnOk result (
+              taken_from slots.new
+              ≡ Convention.after_argument (passing_from passing) (taken_from slots.old))
+        }
+    {
+        expect_argument(self, passing, argument)?;
+        self.pass_as(slots, passing, argument)?;
+        Ok(())
+    }
+
+    fn pass_as(
+        &mut self,
+        slots: &mut Slots,
+        passing: Passing,
+        argument: Operand,
+    ) -> Result<(), Refusal>
+        requires { 8 * slots.old.stack + 16 ≤ MAX_OFFSET }
+        ensures stack { OnOk result (slots.new.stack ≤ slots.old.stack + 2) }
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.Pass plan self.old.depth
+                  (taken_from slots.old)
+                  (passing_from passing)
+                  (operand_of argument)))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ spec.pass_depth plan self.old.depth
+                  (passing_from passing)
+                  (operand_of argument))
+        }
+        ensures taken {
+            OnOk result (
+              taken_from slots.new
+              ≡ Convention.after_argument (passing_from passing) (taken_from slots.old))
+        }
+    {
+        match passing {
+            Passing::Nothing => {}
+            Passing::ManyWords(_) => return Err(Refusal::IllTyped),
+            Passing::Word => self.pass_part(slots.next_word(), argument, 0)?,
+            Passing::Float => self.pass_part(slots.next(Passing::Float), argument, 0)?,
+            Passing::TwoWords => {
+                self.pass_part(slots.next_word(), argument, 0)?;
+                self.pass_part(slots.next_word(), argument, 8)?;
+            }
+            Passing::Address => {
+                let slot = slots.next_word();
+                address_of(self, slot.carrier(), argument)?;
+                self.deliver(slot);
+            }
+        }
+        Ok(())
+    }
+
+    fn pass_part(&mut self, slot: Slot, argument: Operand, offset: u32) -> Result<(), Refusal>
+        requires slot { 8 * stack_place slot < MAX_OFFSET }
+        requires offset { offset ≤ 8 }
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.PassPart plan (slot_from slot) (operand_of argument) offset))
+        }
+    {
+        self.word_of(slot.carrier(), argument, offset)?;
+        self.deliver(slot);
+        Ok(())
+    }
+
+    fn pass_words(&mut self, local: Local, arguments: List<'_, Operand>) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.PassWords plan self.old.depth local (map operand_of arguments)))
+        }
+    {
+        self.make_room(count_of(&arguments));
+        self.pass_each_word(arguments)?;
+        self.point_at_result(Passing::of_result(self.local_home(local)?.repr), local)?;
+        Ok(())
+    }
+
+    fn pass_each_word(&mut self, arguments: List<'_, Operand>) -> Result<(), Refusal>
+        requires { 16 * length arguments ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PassEachWord plan self.old.depth Convention.none_taken
+                  (map operand_of arguments)))
+        }
+    {
+        let mut slots = Slots::new();
+        for argument in arguments {
+            let slot = slots.next_word();
+            self.one_word(slot.carrier(), argument)?;
+            self.deliver(slot);
+        }
+        Ok(())
+    }
+
+    fn one_word(&mut self, to: Register, argument: Operand) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.OneWord plan
+                  (shared.operand_repr plan (operand_of argument))
+                  self.old.depth to
+                  (operand_of argument)))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ spec.word_depth plan
+                  (shared.operand_repr plan (operand_of argument))
+                  self.old.depth
+                  (operand_of argument))
+        }
+    {
+        if let Operand::Copy(local) = argument
+            && let Some(home) = self.loan(local)
+        {
+            self.emit(Mov(to, Mem(home.address)));
+            load_if_lent(self, home.repr, to)?;
+            return Ok(());
+        }
+        match (self.operand_repr(argument)?, argument) {
+            (Repr::Scalar(_), _) => self.load_scalar(to, argument)?,
+            (Repr::Open(term), Operand::Copy(local)) => {
+                local_address(self, to, local)?;
+                self.load_if_scalar(term, to)?;
+            }
+            _ => address_of(self, to, argument)?,
+        }
+        Ok(())
+    }
+
+    fn load_if_scalar(&mut self, term: TermIndex, to: Register) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. LoadIfScalar plan term to)) }
+    {
+        let done = self.asm.new_label();
+        let to_done = done.label();
+
+        self.skip_unless_scalar(term, to_done)?;
+        self.emit(Mov(to, Mem(at(to, 0))));
+        self.asm.bind(done);
+        Ok(())
+    }
+
+    /// Jumps unless a local's open type turns out to be a scalar that fits a word.
+    fn skip_unless_scalar(&mut self, term: TermIndex, done: Label) -> Result<(), Refusal>
+        requires { IsMade self.old.asm done }
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.SkipUnlessScalar plan term done))
+        }
+    {
+        self.load_table(R11, term)?;
+        skip_unless_scalar(&mut self.asm, R11, R11, done);
+
+        self.load_table(R11, term)?;
+        self.emit(Mov(R11, Mem(at(R11, SIZE))));
+        self.jump_if(R11, Condition::Above, Imm(8), done);
+        Ok(())
+    }
+
+    fn deliver(&mut self, slot: Slot)
+        requires { 8 * stack_place slot < MAX_OFFSET }
+        ensures { Adds self.old self.new (spec.Deliver (slot_from slot)) }
+    {
+        match slot {
+            Slot::Word(_) => {}
+            Slot::Float(index) => self.emit(ToXmm(float_register(index), Rax)),
+            Slot::Stack(index) => self.store(outgoing_slot(index), Rax),
+        }
+    }
+
+    /// Loads eight of an operand's bytes. Every local is padded to a multiple of that.
+    pub fn word_of(&mut self, to: Register, operand: Operand, offset: u32) -> Result<(), Refusal>
+        requires { offset ≤ 48 }
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.WordOf plan to (operand_of operand) offset))
+        }
+    {
+        self.word_of_as(self.operand_repr(operand)?, to, operand, offset)?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn word_of_as(
+        &mut self,
+        repr: Repr,
+        to: Register,
+        operand: Operand,
+        offset: u32,
+    ) -> Result<(), Refusal>
+        requires { offset ≤ 48 }
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.WordOfAs plan (repr_from repr) to (operand_of operand) offset))
+        }
+    {
+        match (repr, operand) {
+            (Repr::Scalar(_), _) => self.load_scalar(to, operand)?,
+            (Repr::Unit | Repr::Fixed(..) | Repr::Open(_), Operand::Copy(local)) => {
+                self.local_word(to, local, offset)?
+            }
+            (Repr::Open(term), _) => self.expect_maybe_uninit(term)?,
+            (Repr::Fixed(..), Operand::Constant(_, bits)) => {
+                load_constant(self, repr, to, bits as u128, offset)
+            }
+            (Repr::Fixed(..), Operand::WideConstant(_, bits)) => {
+                load_constant(self, repr, to, bits, offset)
+            }
+            (Repr::Unit, _) => {}
+        }
+        Ok(())
+    }
+
+    fn local_word(&mut self, to: Register, local: Local, offset: u32) -> Result<(), Refusal>
+        requires { offset ≤ 48 }
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                spec.WordOfAs plan Frame.unit_repr to (operand_of (Operand.Copy local)) offset))
+        }
+    {
+        let bytes = self.local_bytes(to, local)?;
+        self.emit(Mov(to, Mem(plus(bytes, offset))));
+        Ok(())
+    }
+
+    /// Where a local's bytes are. For an open type, that takes a register.
+    pub fn local_bytes(&mut self, scratch: Register, local: Local) -> Result<Address, Refusal>
+        ensures emits {
+            OnOk result (Emits self.old self.new (λ plan. shared.FindLocal plan scratch local))
+        }
+        ensures address {
+            IfOk result λ it.
+              (plan : Plan) → Agrees plan self.old → it ≡ shared.local_address plan scratch local
+        }
+        ensures height { IfOk result λ it. height it ≡ 0 }
+        ensures frame { self.new.frame ≡ self.old.frame }
+    {
+        let home = self.local_home(local)?;
+
+        if let Repr::Open(_) = home.repr {
+            self.load_buffer(scratch, local)?;
+            return Ok(at(scratch, 0));
+        }
+        Ok(home.address)
+    }
+}
+
+#[inline(always)]
+pub fn count_of(arguments: &List<'_, Operand>) -> usize
+    ensures { result ≡ length (map operand_of arguments.now) }
+{
+    arguments.len()
+}
+
+/// Enough stack for any call with this many arguments.
+fn stack_room(count: usize) -> u32
+    requires { 16 * count ≤ MAX_OFFSET }
+    ensures value { result ≡ spec.stack_room count }
+    ensures fits { result ≤ MAX_OFFSET }
+{
+    16 * count.saturating_sub(ALWAYS_IN_REGISTERS) as u32
+}

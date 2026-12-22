@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the stack pointer stands, and how an operation is written when the frame lies below it.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
+from Rattle.machine.types use Size
+from Rattle.x64.specs.Exec use Dst, Src, meaning
+from Rattle.x64.specs.State use rsp
+from Rattle.x64.types use Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_layout_theory.specs.Laid use Each
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Instructions use
+    address_of, gpr, literal, mask, mem, to_gpr, to_mem, to_vec, to_whole, vec, whole
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The stack pointer is below the frame, or above it as at the entry. Some code takes both. In a run
+-- of pushes or pops it is `height` above its place below the frame.
+pub data Stance : Type 0 where
+  framed bare either : Stance
+  stacking : (is_popping : Bool) (height : ℕ) → Stance
+
+-- Where it is in one run of the code.
+pub data Level : Type 0 where
+  below above : Level
+  between : (height : ℕ) → Level
+
+abbrev pub is_bare : Stance → Bool
+is_bare bare = true
+is_bare (stacking _ _) = true
+is_bare _ = false
+
+abbrev pub is_raised : Level → Bool
+is_raised below = false
+is_raised _ = true
+
+abbrev pub allows : Stance → Level → Bool
+allows framed below = true
+allows bare above = true
+allows either below = true
+allows either above = true
+allows (stacking _ height) (between same) = eqb height same
+allows _ _ = false
+
+-- The second allows what the first does.
+abbrev pub flows : (from to : Stance) → Bool
+flows (stacking _ _) _ = false
+flows _ either = true
+flows framed framed = true
+flows bare bare = true
+flows _ _ = false
+
+-- The stack pointer goes up by a pop, or down by a push.
+abbrev pub rises : (from to : Stance) → Bool
+rises framed bare = true
+rises framed (stacking _ _) = true
+rises (stacking true _) _ = true
+rises _ _ = false
+
+abbrev pub sinks : (from to : Stance) → Bool
+sinks bare framed = true
+sinks bare (stacking _ _) = true
+sinks (stacking false _) _ = true
+sinks _ _ = false
+
+-- What holds on each way to an item.
+pub record Known : Type 0 where
+  pub stance : Stance
+  pub is_checked : Bool  -- the frame ends above the stack's limit
+  pub is_based : Bool  -- `rbp` points into the frame, or this item makes it
+
+-- A signal's handler leaves this many bytes below the stack pointer alone.
+abbrev pub red_zone : ℕ
+red_zone = 128
+
+-- ## Operations that don't name the stack pointer
+
+abbrev pub SparesAddress : Mem → Type 0
+SparesAddress (Mem.Base base _) = ¬ (base.n ≡ rsp)
+SparesAddress (Mem.Indexed base index _ _) = ¬ (base.n ≡ rsp) × ¬ (index.n ≡ rsp)
+SparesAddress (Mem.Scaled index _ _) = ¬ (index.n ≡ rsp)
+
+abbrev pub SparesSource : Src → Type 0
+SparesSource (gpr number) = ¬ (number ≡ rsp)
+SparesSource (mem address _) = SparesAddress address
+SparesSource (address_of address) = SparesAddress address
+SparesSource (vec _) = Unit
+SparesSource (whole _ _) = Unit
+SparesSource (mask _) = Unit
+SparesSource (literal _) = Unit
+SparesSource _ = ⊥
+
+abbrev pub SparesTarget : Dst → Type 0
+SparesTarget (to_gpr number) = ¬ (number ≡ rsp)
+SparesTarget (to_mem address _) = SparesAddress address
+SparesTarget (to_vec _) = Unit
+SparesTarget (to_whole _) = Unit
+SparesTarget _ = ⊥
+
+abbrev pub Spares : Op → Type 0
+Spares it = Each SparesSource (meaning it).reads × Each SparesTarget (meaning it).writes
+
+-- ## Operations on the frame, from a stack pointer that is `top` higher
+
+abbrev pub Both : {A : Type 0} (Holds : A → A → Type 0) → List A → List A → Type 0
+Both _ [] [] = Unit
+Both Holds (first ∷ rest) (other ∷ more) = Holds first other × Both Holds rest more
+Both _ _ _ = ⊥
+
+mod _ (top : ℕ) where
+  abbrev pub IsLower : (old : ℕ) (new : ℤ) → Type 0
+  IsLower old (pos new) = new + top ≡ old
+  IsLower old (negsuc new) = suc new + old ≡ top
+
+  -- An index may reach all of the frame.
+  abbrev pub ShiftsAddress : (old new : Mem) → Type 0
+  ShiftsAddress (Mem.Base base (pos old)) (Mem.Base same new) =
+      (base.n ≡ rsp) × (same ≡ base) × IsLower old new × (top ≤ old + red_zone)
+  ShiftsAddress (Mem.Indexed base index scale (pos old)) (Mem.Indexed same at by new) =
+      (base.n ≡ rsp)
+      × ¬ (index.n ≡ rsp)
+      × ((same ≡ base) × (at ≡ index) × (by ≡ scale))
+      × IsLower old new
+      × (top ≤ red_zone)
+  ShiftsAddress _ _ = ⊥
+
+  abbrev pub ShiftsSource : (old new : Src) → Type 0
+  ShiftsSource (mem old size) (mem new same) = (same ≡ size) × ShiftsAddress old new
+  ShiftsSource (address_of old) (address_of new) = ShiftsAddress old new
+  ShiftsSource _ _ = ⊥
+
+  abbrev pub ShiftsTarget : (old new : Dst) → Type 0
+  ShiftsTarget (to_mem old size) (to_mem new same) = (same ≡ size) × ShiftsAddress old new
+  ShiftsTarget _ _ = ⊥
+
+  abbrev pub Either : {A : Type 0} (Stays : A → Type 0) (Shifts : A → A → Type 0) → A → A → Type 0
+  Either Stays Shifts old new = (Stays old × (new ≡ old)) ⊎ Shifts old new
+
+  -- A pointer may reach all of the frame too.
+  abbrev pub TakesNoFarAddress : Op → Type 0
+  TakesNoFarAddress (Op.Lea _ _ address) = SparesAddress address ⊎ (top ≤ red_zone)
+  TakesNoFarAddress _ = Unit
+
+  pub record IsShifted (old new : Op) : Type 0 where
+    pub computes : (meaning new).run ≡ (meaning old).run
+    pub reads : Both (Either SparesSource ShiftsSource) (meaning old).reads (meaning new).reads
+    pub writes : Both (Either SparesTarget ShiftsTarget) (meaning old).writes (meaning new).writes
+    pub is_near : TakesNoFarAddress old
+
+-- ## Operations on the frame, from a register that is `base` above the stack pointer
+
+abbrev pub base_register : ℕ
+base_register = 5
+
+abbrev pub WritesOther : (number : ℕ) → Dst → Type 0
+WritesOther number (to_gpr written) = ¬ (written ≡ number)
+WritesOther _ _ = Unit
+
+mod _ (base : ℕ) where
+  abbrev pub sets_base : Op → Bool
+  sets_base (Op.Lea Size.S64 to (Mem.Base from (pos distance))) =
+      eqb to.n base_register && eqb from.n rsp && eqb distance base
+  sets_base _ = false
+
+  abbrev pub RebasesAddress : (old new : Mem) → Type 0
+  RebasesAddress (Mem.Base from (pos old)) (Mem.Base to new) =
+      (from.n ≡ rsp) × (to.n ≡ base_register) × IsLower base old new
+  RebasesAddress (Mem.Indexed from index scale (pos old)) (Mem.Indexed to at by new) =
+      (from.n ≡ rsp) × (to.n ≡ base_register) × ((at ≡ index) × (by ≡ scale)) × IsLower base old new
+  RebasesAddress _ _ = ⊥
+
+  abbrev pub RebasesSource : (old new : Src) → Type 0
+  RebasesSource (mem old size) (mem new same) = (same ≡ size) × RebasesAddress old new
+  RebasesSource (address_of old) (address_of new) = RebasesAddress old new
+  RebasesSource _ _ = ⊥
+
+  abbrev pub RebasesTarget : (old new : Dst) → Type 0
+  RebasesTarget (to_mem old size) (to_mem new same) = (same ≡ size) × RebasesAddress old new
+  RebasesTarget _ _ = ⊥
+
+  abbrev pub SameOr : {A : Type 0} (Rebases : A → A → Type 0) → A → A → Type 0
+  SameOr Rebases old new = (new ≡ old) ⊎ Rebases old new
+
+  pub record IsRebased (old new : Op) : Type 0 where
+    pub computes : (meaning new).run ≡ (meaning old).run
+    pub reads : Both (SameOr RebasesSource) (meaning old).reads (meaning new).reads
+    pub writes : Both (SameOr RebasesTarget) (meaning old).writes (meaning new).writes
+    pub keeps_rsp : Each (WritesOther rsp) (meaning old).writes

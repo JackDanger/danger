@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for `Finds`, and for a line that calls.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, assign, meaning, operand, state, step
+from Rattle.mid.types use Operand
+from Rattle.o3_interface.specs.Lowered use IsFrom, MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Following use by_computing, is_now
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use assuming
+from Rattle.o3_rules.specs.Lemmas.Machine.Loops use having_moved, knowing_more
+pub from Rattle.o3_rules.specs.Lemmas.Reading.Within use
+    both_last, finds_given, finds_learning, finds_less, finds_next, finds_seeing, finds_then,
+    lasts_longer, seeing, still_early
+from Rattle.o3_rules.specs.Lemmas.Writing use
+    Changes, kept_is_own, loan_after_call, locals_after_call, read_in_spot, scratch_is_own,
+    shows_after_scratch
+from Rattle.o3_tracking.specs.Activation use Ends, Goes, Passed, setting, the_start
+pub from Rattle.o3_tracking.specs.Activation use Sees
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, KeepsTheirBytes, Known, Run, Scope, Shows, base, is_home_of, is_spot_of, this
+from Rattle.o3_tracking.specs.Statements use At, Computes, Facts
+use Rattle.o3_tracking.specs.Tracks
+from Rattle.o3_tracking.specs.Within use Finds, IsEarly, IsTemporary, Lasts, Leaves, Taken
+from Rattle.wide_run.specs.Run use Bytes, call
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Operations use resumed
+from RattleLanguage.Syntax use Local
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## A line that calls
+
+abbrev pub AllOf : (ℕ → Type 0) → List ℕ → Type 0
+AllOf _ [] = Unit
+AllOf Holds (first ∷ rest) = Holds first × AllOf Holds rest
+
+pub all_imply :
+    {P Q : ℕ → Type 0} (list : List ℕ) → AllOf P list → ((n : ℕ) → P n → Q n) → AllOf Q list
+all_imply [] _ _ = tt
+all_imply (first ∷ rest) all each = (each first all.0, all_imply rest all.1 each)
+
+pub assign_other : (regs : Regs) (results words : List ℕ) (register : ℕ)
+    → AllOf (λ result. ¬ (register ≡ result)) results
+    → assign regs results words register ≡ regs register
+assign_other _ [] _ _ _ = refl
+assign_other regs (result ∷ results) [] register differs =
+    assign_other (update regs result 0) results [] register differs.1
+    ∙ update_other regs result 0 register differs.0
+assign_other regs (result ∷ results) (word ∷ words) register differs =
+    assign_other (update regs result word) results words register differs.1
+    ∙ update_other regs result word register differs.0
+
+mod _ {it : Run} {points : Points (meaning it.graph)} {now : MirState} {tree : Computation} where
+  -- Mid's state comes to be known.
+  pub at_call :
+      {Holds : Facts} (number : ℕ) (operands : List Operand) (results : List ℕ) (to : Code)
+      → ((regs : Regs) (bytes : Bytes)
+          → Holds regs bytes
+          → now.thread ≡ resumed tree it.call.site.callers
+          → Ends (this it) points false now bytes (
+              call number
+                (map (operand regs) operands)
+                λ words _. state to (assign regs results words) (base it)))
+      → At it points tree now (Mid.call number operands results ∷ to.0, to.1) Holds
+  unfolding step
+  at_call _ _ _ _ ends = record {
+    goes = λ is_running.
+        Tracks.by_stopping
+          λ _ bytes (regs, same, holds). rw same (ends regs bytes holds is_running);
+  }
+
+  -- The call is back.
+  pub after_call : {Holds : Facts} {to : Code} (mir : Bool) (regs : Regs) (bytes : Bytes)
+      → At it points tree now to Holds
+      → Holds regs bytes
+      → now.thread ≡ resumed tree it.call.site.callers
+      → Goes (this it) points mir true now (IsFrom (λ _. state to regs (base it)) bytes)
+  after_call mir regs bytes at holds is_running =
+      knowing_more it.call.frame (meaning it.graph) _ _
+        (λ _ _ (_, is_state, same). (regs, is_state, rw same holds))
+        (having_moved it.call.frame (meaning it.graph) _ mir true (at.goes is_running))
+
+mod _ (it : Run) (scope : Scope) {known : Known} {now later : MirState} {any_bytes : Bytes}
+    (valid : IsWellFormed (setting it.call) now.memory any_bytes)
+    (settled : IsSettled it scope known now) (may_change : ℕ → Bool) {bytes new : Bytes}
+    (passed : Passed (this it) known.slots may_change now bytes later new) where
+  pub shows_after_call : (regs : Regs)
+      → ((local : Local) (address : ℕ)
+          → is_home_of it local address ≡ true
+          → may_change address ≡ false)
+      → ((local : Local) (address : ℕ)
+          → is_spot_of it local address ≡ true
+          → may_change address ≡ false)
+      → ((address n : ℕ) → it.kept address ≡ some n → may_change address ≡ false)
+      → ((address : ℕ) → (the_start it.call).top ≤ address → may_change address ≡ false)
+      → KeepsTheirBytes known now bytes new
+      → Shows it known now regs bytes
+      → Shows it known later regs new
+  shows_after_call regs homes spots kept callers keeps shows = (passed.agrees,
+      record {
+        values = λ local value.
+            locals_after_call it scope valid settled may_change passed regs local value
+              (homes local)
+              (λ address is_read. spots local address (read_in_spot it local address is_read))
+              shows.1;
+        pins = shows.1.pins;
+        keeps = λ address n is_kept.
+            let own = kept_is_own it scope valid settled address n is_kept in
+            passed.keeps address own.is_hidden own.is_seen (kept address n is_kept)
+            ∙ shows.1.keeps address n is_kept;
+        lent = λ loan listed.
+            loan_after_call it scope valid settled may_change passed regs loan listed keeps
+              (λ address _. callers address)
+              (λ lender address _ is_home. homes lender address is_home.0)
+              (λ lender address is_spot. spots lender address is_spot.0) (shows.1.lent loan listed);
+      })
+
+  pub leaves_after_call : (taken : Taken) (regs : Regs) (results words : List ℕ)
+      → taken.depth ≤ it.call.scene.area
+      → AllOf (λ result. taken.registers ≤ result) results
+      → ((address : ℕ) → address < base it + taken.depth → may_change address ≡ false)
+      → Leaves it scope taken now regs bytes later (assign regs results words) new
+  leaves_after_call taken regs results words fits fresh spared = record {
+    memory = passed.memory;
+    tables = passed.tables;
+    registers = λ register early.
+        assign_other regs results words register
+          (all_imply results fresh λ _ late same. omega only (early, late, same));
+    temporaries = λ address above below.
+        let own = scratch_is_own it scope valid settled address (omega only (above, below, fits)) in
+        passed.keeps address own.is_hidden own.is_seen (spared address below);
+  }
+
+-- Temporaries get the results.
+pub shows_after_results :
+    (it : Run) (scope : Scope) {known : Known} {now : MirState} {any_bytes bytes : Bytes}
+    (regs : Regs) (results words : List ℕ)
+    → IsWellFormed (setting it.call) now.memory any_bytes
+    → IsSettled it scope known now
+    → AllOf (IsTemporary it) results
+    → Shows it known now regs bytes
+    → Shows it known now (assign regs results words) bytes
+shows_after_results it scope regs results words valid settled temporaries shows =
+    shows_after_scratch it scope valid settled shows (record {
+      registers = λ register matters _. assign_other regs results words register (
+          all_imply results temporaries λ _ temporary same. elim matters [
+            | inl pinned ↦ grind_qf only (pinned, temporary.0, same)
+            | inr (local, used) ↦ grind_qf only (used, temporary.1 local, same)
+          ]);
+      memory = λ _. inl refl;
+    })
+
+-- ## What lasts
+
+pub same_operand : (taken : Taken) (regs new_regs : Regs) (it : Operand)
+    → ((register : ℕ) → register < taken.registers → new_regs register ≡ regs register)
+    → IsEarly taken it
+    → operand new_regs it ≡ operand regs it
+same_operand _ _ _ (Operand.Reg register) same is_early = same register.id is_early
+same_operand _ _ _ (Operand.Imm _) _ _ = refl
+
+pub operand_lasts : (it : Run) (scope : Scope) (taken : Taken) (source : Operand) (word : ℕ)
+    → IsEarly taken source
+    → Lasts it scope taken λ _ regs _. operand regs source ≡ word
+operand_lasts _ _ taken source _ early _ regs _ _ new_regs _ leaves has =
+    same_operand taken regs new_regs source leaves.registers early ∙ has
+
+-- ## Finding
+
+mod _ {it : Run} {known : Known} {now : MirState} {tree : Computation} where
+  -- Code that makes no call.
+  pub finds_by_computing : {taken : Taken} {from to : Code} {Given : Facts} (Gives : Facts)
+      → ((scope : Scope) (any_bytes : Bytes) (First Then : Facts)
+          → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+          → IsSettled it scope known now
+          → IsWellFormed (setting it.call) now.memory any_bytes
+          → ((regs : Regs) (bytes : Bytes)
+              → First regs bytes
+              → Shows it known now regs bytes × Given regs bytes)
+          → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new : Bytes)
+              → First regs bytes
+              → Changes it scope (λ _. false) (λ _. ⊥) regs bytes new_regs new
+              → Leaves it scope taken now regs bytes now new_regs new
+              → Gives new_regs new
+              → Then new_regs new)
+          → Computes it now from to First Then)
+      → Finds it taken from to known now tree Given {Answer = Unit {0}}
+          (λ _. tree)
+          (λ _ _. Unit)
+          λ _ _. Gives
+  finds_by_computing Gives computes points scope Extra fits lasts settled given rest = record {
+    goes = λ is_running. assuming (this it) settled.is_laid_out λ any_bytes valid.
+        (by_computing
+            (computes scope any_bytes _ _ fits settled valid
+              (λ regs bytes shows. (shows.0, given regs bytes shows))
+              λ regs bytes new_regs new shows changes leaves gives.
+                ((shows_after_scratch it scope valid settled shows.0 changes,
+                    lasts now regs bytes now new_regs new leaves shows.1),
+                  gives))
+            (rest tt now is_now settled tt)).goes
+          is_running;
+  }

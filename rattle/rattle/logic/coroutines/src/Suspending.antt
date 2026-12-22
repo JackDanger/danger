@@ -1,0 +1,336 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A coroutine's body is proved from top to bottom, as any other body is.
+--
+-- Each label is a place where that proof could also have started. So one pass over the body shows that
+-- it can be resumed or dropped at each label, given whatever the pass held when it got there.
+mod Suspending {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use ◌or◌
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use whole
+from RattleCoroutines.Proofs.Resuming {𝓁} use
+    RunsPart, after_skip, before_skip, by_arm, innermost_cut, out_of_join, out_of_loop, out_to_cut,
+    up_to_cut
+from RattleDenotation.Coroutine use inside
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    Arms, Body, Place, Rvalue, Statement, assign, block, copy, loop, seq, skip, switch, u32
+from RattleLanguage.Value use Pointer, Value, to_bits
+from RattleOwnership.Formula {𝓁} use Formula, feither, fpoints, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use int_type
+from RattleSep.Statements.Accesses {𝓁} use LoadsInto, loading
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Cut, Executes, Stack, about, before_body, before_join, executing, execution_laws,
+    from_settled, in_function, in_loop, settled, to_go_on, to_run
+from RattleSep.Statements.Rules {𝓁} use
+    HasValues, executes_given, join_rule, knows_fewer, loop_statement_rule
+use RattleSep.Statements.Symbolic as Symbolic
+from RattleSep.Statements.Symbolic use Assigned, chosen_arm, local_value, operand_in
+from RattleSep.Triple {𝓁} use Descends
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first, itself, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each_beside, there_is
+from RattleSpecs.Proofs.SepScript {𝓁} use have, held, started, taking, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleTriples.Fold use IsTotal
+from RattleTriples.Milestones {𝓁} use free
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+-- What a suspended coroutine owns, given its model.
+abbrev pub States : Type (𝓁 + 1)
+States = Model → Formula
+
+abbrev pub state_value : ℕ → Value
+state_value k = Value.int u32 (pos k)
+
+abbrev pub fin_state : (tag : Pointer) → ℕ → Formula
+fin_state tag k = fpoints (int_type u32) whole tag (state_value k)
+
+-- A body that starts by switching on the state, as those that resume and drop a coroutine do.
+pub record Dispatch : Type 0 where
+  pub tag : Place
+  pub local : ℕ
+  pub arms : Arms
+
+abbrev pub dispatching : Dispatch → Body
+dispatching d = seq (assign d.local (Rvalue.load d.tag)) (seq (switch (copy d.local) d.arms) skip)
+
+abbrev pub arm_for : Dispatch → ℕ → Body
+arm_for d k = chosen_arm (to_bits u32 (pos k)) d.arms
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- One call of such a body.
+  pub record Entry (tag : Pointer) : Type (𝓁 + 2) where
+    pub call : Activation
+    pub arguments : Assigned
+    -- What the caller passes besides the coroutine.
+    pub passed : Assertion
+    pub body : Dispatch
+    pub finds_tag :
+        LoadsInto call.frame arguments body.local body.tag (int_type u32) (int_type u32) tag
+    pub keeps : (a : Symbolic.Typed) → HasValues ((body.local, a) ∷ arguments) arguments
+
+  abbrev pub Enters : {tag : Pointer} → Entry tag → Assertion → Type (𝓁 + 2)
+  Enters e P =
+      Executes e.call (P ∗ e.passed) e.arguments
+        (settled to_go_on (before_body (dispatching e.body) in_function))
+
+  -- A call that resumes a coroutine whose model is `now`, and one that drops it as `dropped`.
+  pub record Resume : Type (𝓁 + 2) where
+    pub tag : Pointer
+    pub resuming : Entry tag
+    pub dropping : Entry tag
+    pub now : Model
+    pub dropped : Model
+    pub states : States
+
+  abbrev pub MayStop : Resume → (state : ℕ) → States → Type (𝓁 + 1)
+  MayStop c k P = (m : Model) → mean (fin_state c.tag k ⋆ P m) ⊢ mean (c.states m)
+
+  -- The innermost loop or join around some code, and what runs when control starts in that code.
+  pub record Enclosing : Type (𝓁 + 2) where
+    pub cut : Stack
+    pub code : Body → Body
+
+  abbrev pub outermost : Enclosing
+  outermost = record { cut = in_function; code = λ part. part }
+
+  abbrev pub enclosing : Stack → (Body → Body) → Enclosing
+  enclosing s code = record { cut = innermost_cut s; code = code }
+
+  abbrev pub then_loop : Stack → (code : Body → Body) (body part : Body) → Body
+  then_loop s code body part = code (up_to_cut s (seq (block part) (seq (loop body) skip)))
+
+  abbrev pub IsProved : Activation → Enclosing → Type (𝓁 + 2)
+  IsProved X e =
+      (P : Assertion) (A : Assigned) (part : Body)
+      → RunsPart X P A part e.cut
+      → RunsPart X P A (e.code part) in_function
+
+  -- A proof of `Goal` for some code, whose labels add the states Y.
+  pub record Suspends (c : Resume) (e : Enclosing) (Y : States) (Goal : Type (𝓁 + 2))
+      : Type (𝓁 + 2) where
+    pub it :
+        ((m : Model) → mean (Y m) ⊢ mean (c.states m))
+        → Goal
+          × Enters c.dropping (mean (Y c.dropped))
+          × (IsProved c.resuming.call e → Enters c.resuming (mean (Y c.now)))
+
+  mod _ {tag : Pointer} (e : Entry tag) where
+    pub enters_any :
+        {I : Type 0} (Φ : I → Assertion) → ((i : I) → Enters e (Φ i)) → Enters e (exists Φ)
+    enters_any Φ each =
+        (execution_laws e.call).weaken _ (exists λ i. Φ i ∗ e.passed)
+          (e.arguments, settled to_go_on (before_body (dispatching e.body) in_function))
+          (for_each_beside _ _ λ i. choosing _ i itself) (executes_given each)
+
+    pub enters_either : (P Q : Assertion) → Enters e P → Enters e Q → Enters e (P or Q)
+    unfolding ◌or◌
+    enters_either P Q p q = enters_any (λ b. cond b P Q) (elim [ true ↦ p | false ↦ q ])
+
+    pub enters_arm : (k : ℕ) (P : Assertion)
+        → RunsPart e.call
+            (mean (fin_state tag k) ∗ P ∗ e.passed)
+            e.arguments
+            (arm_for e.body k)
+            in_function
+        → Enters e (mean (fin_state tag k) ∗ P)
+    enters_arm k P h =
+        let a : Symbolic.Typed = (int_type u32, state_value k) in
+        let A = (e.body.local, a) ∷ e.arguments in
+        let found : operand_in A (copy e.body.local) ≡ some a = λ i.
+          elim (eqb_itself e.body.local i) [
+            | true ↦ some a
+            | false ↦ local_value e.arguments e.body.local
+          ] in
+        started {M = executing e.call}
+          {g = (e.arguments, settled to_go_on (before_body (dispatching e.body) in_function))}
+          [ "state", "passed" ] (mean (fin_state tag k) ∗ P, (e.passed, tt))
+          do
+            have [ "state" ] [ "tag", "state" ] itself
+            loading whole (state_value k) "tag" e.finds_tag itself
+            taking [ "tag", "state", "passed" ] (
+                by_arm (copy e.body.local) e.body.arms u32 (state_value k) _ found (
+                  before_skip in_function _ (record {
+                    it = λ begun l knows _.
+                        strengthen (first _)
+                          (h.it begun l (knows_fewer e.arguments (e.keeps a) knows) tt);
+                  })))
+      where
+        eqb_itself : (n : ℕ) → eqb n n ≡ true
+        eqb_itself n = grind_qf
+
+  mod _ {c : Resume} where
+    -- The theorem. A proof of the whole body covers every state.
+    pub from_every_state : {Goal : Type (𝓁 + 2)}
+        → Suspends c outermost c.states Goal
+        → Enters c.resuming (mean (c.states c.now)) × Enters c.dropping (mean (c.states c.dropped))
+    from_every_state h =
+        let (_, drops, resumes) = h.it λ _. itself in (resumes λ _ _ _ it. it, drops)
+
+    -- ---- Any rule for ordinary code applies, through these four.
+
+    mod _ {e : Enclosing} where
+      pub without_labels : {Goal : Type (𝓁 + 2)} → Goal → Suspends c e (λ _. ffalse) Goal
+      without_labels h = record {
+        it = λ _.
+            (h, enters_any c.dropping _ λ x. absurd x, λ _. enters_any c.resuming _ λ x. absurd x);
+      }
+
+      pub by_rule :
+          {Y : States} {A B : Type (𝓁 + 2)} → (A → B) → Suspends c e Y A → Suspends c e Y B
+      by_rule rule h = record {
+        it = λ stored. let (a, drops, resumes) = h.it stored in (rule a, drops, resumes);
+      }
+
+      pub for_every : {I : Type 0} {Y : I → States} {Goal : I → Type (𝓁 + 2)}
+          → ((i : I) → Suspends c e (Y i) (Goal i))
+          → Suspends c e (λ m. fsome I λ i. Y i m) ((i : I) → Goal i)
+      for_every {I} {Y} each = record {
+        it = λ stored.
+            let one = λ (i : I). (each i).it λ m. there_is (λ j. mean (Y j m)) i ⨾ stored m in
+            (λ i. (one i).0, enters_any c.dropping (λ i. mean (Y i c.dropped)) λ i. (one i).1,
+              λ outer. enters_any c.resuming (λ i. mean (Y i c.now)) λ i. (one i).2 outer);
+      }
+
+      pub side_by_side : {Y Z : States} {A B : Type (𝓁 + 2)}
+          → Suspends c e Y A
+          → Suspends c e Z B
+          → Suspends c e (λ m. feither (Y m) (Z m)) (A × B)
+      side_by_side {Y} {Z} one other = record {
+        it = λ stored.
+            let a = one.it λ m. on_left (mean (Z m)) ⨾ stored m in
+            let b = other.it λ m. on_right (mean (Y m)) ⨾ stored m in
+            ((a.0, b.0), enters_either c.dropping _ _ a.1 b.1,
+              λ outer. enters_either c.resuming _ _ (a.2 outer) (b.2 outer));
+      }
+
+    -- ---- Joins and loops. Each has the premises of the ordinary rule.
+
+    mod _ {s : Stack} {code : Body → Body} where
+      pub around_join :
+          {Y Z : States} {P : Assertion} {A : Assigned} {statement : Statement} (cut : Cut)
+          → Suspends c
+              (enclosing (before_join cut s) λ part. code (up_to_cut s part))
+              Y
+              (Executes c.resuming.call P A (settled (to_run statement) (before_join cut s)))
+          → Suspends c (enclosing s code) Z (
+              (g : cut.Ghost)
+              → Executes c.resuming.call
+                  (cut.holds g ∗ held cut.kept)
+                  (cut.assigned g)
+                  (settled to_go_on s))
+          → Suspends c
+              (enclosing s code)
+              (λ m. feither (Y m) (Z m))
+              (Executes c.resuming.call P A (about (to_run statement) s))
+      around_join {Y} {Z} cut inside after = record {
+        it = λ stored.
+            let a = inside.it λ m. on_left (mean (Z m)) ⨾ stored m in
+            let b = after.it λ m. on_right (mean (Y m)) ⨾ stored m in
+            (join_rule cut a.0 b.0, enters_either c.dropping _ _ a.1 b.1,
+              λ outer.
+                enters_either c.resuming _ _
+                  (a.2 λ Q B part h. outer Q B _ (
+                    out_to_cut s part
+                      (out_of_join cut s part (λ g. from_settled to_go_on s (b.0 g)) h)))
+                  (b.2 outer));
+      }
+
+      pub around_loop :
+          {A : Assigned} {body : Body} (cut : Cut) (Next : cut.Ghost → cut.Ghost → Type 0)
+          {Y : cut.Ghost → States}
+          → ((g : cut.Ghost) → Descends Next g)
+            ⊎ (¬ (IsTotal c.resuming.call.claim.fold)
+                × ((g : cut.Ghost)
+                    → cut.holds g ∗ held cut.kept
+                      ⊢ free c.resuming.call.claim.thread (cut.holds g ∗ held cut.kept)))
+          → ((g : cut.Ghost)
+              → Suspends c
+                  (enclosing (in_loop (record cut { Allowed = Next g }) s) (then_loop s code body))
+                  (Y g)
+                  (Executes c.resuming.call (cut.holds g ∗ held cut.kept) (cut.assigned g) (
+                    settled to_go_on
+                      (before_body body (in_loop (record cut { Allowed = Next g }) s)))))
+          → (g : cut.Ghost) → HasValues A (cut.assigned g)
+          → Suspends c
+              (enclosing s code)
+              (λ m. fsome cut.Ghost λ h. Y h m)
+              (Executes c.resuming.call
+                (cut.holds g ∗ held cut.kept)
+                A
+                (about (to_run (loop body)) s))
+      around_loop {A} {body} cut Next {Y} descends each g has = record {
+        it = λ stored.
+            let one =
+              λ (h : cut.Ghost). (each h).it λ m. there_is (λ j. mean (Y j m)) h ⨾ stored m in
+            let looped = λ (B : Assigned).
+              loop_statement_rule {X = c.resuming.call} {A = B} {s = s} {body = body} cut Next
+                descends λ h. (one h).0 in
+            (looped A g has, enters_any c.dropping (λ h. mean (Y h c.dropped)) λ h. (one h).1,
+              λ outer.
+                enters_any c.resuming (λ h. mean (Y h c.now))
+                  λ h. (one h).2 λ Q B part rest. outer Q B _ (
+                    out_to_cut s _ (
+                      out_of_loop (record cut { Allowed = Next h }) body s part
+                        (λ j. looped (cut.assigned j) j refl) rest)));
+      }
+
+    -- ---- Labels
+
+    mod _ {code : Body → Body} (s : Stack) where
+      -- The state k owns P. Resuming it goes on at s, and dropping it runs that state's arm. The code on
+      -- both sides of the label learns that it may stop with P.
+      pub at_label : {Y : States} (k : ℕ) (P : States)
+          → code (up_to_cut s skip) ≡ arm_for c.resuming.body k
+          → Executes c.dropping.call
+              (mean (fin_state c.tag k) ∗ mean (P c.dropped) ∗ c.dropping.passed)
+              c.dropping.arguments
+              (settled to_go_on (before_body (arm_for c.dropping.body k) in_function))
+          → Suspends c (enclosing s code) Y (
+              MayStop c k P
+              → Executes c.resuming.call
+                  (mean (fin_state c.tag k) ∗ mean (P c.now) ∗ c.resuming.passed)
+                  c.resuming.arguments
+                  (settled to_go_on s))
+          → Suspends c
+              (enclosing s code)
+              (λ m. feither (fin_state c.tag k ⋆ P m) (Y m))
+              (MayStop c k P
+                × Executes c.resuming.call
+                    (mean (fin_state c.tag k) ∗ mean (P c.now) ∗ c.resuming.passed)
+                    c.resuming.arguments
+                    (settled to_go_on s))
+      at_label {Y} k P is_arm cancels rest = record {
+        it = λ stored.
+            let a = rest.it λ m. on_right (mean (fin_state c.tag k ⋆ P m)) ⨾ stored m in
+            let Q = mean (fin_state c.tag k) ∗ mean (P c.now) ∗ c.resuming.passed in
+            let may : MayStop c k P = λ m. on_left (mean (Y m)) ⨾ stored m in
+            ((may, a.0 may),
+              enters_either c.dropping _ _
+                (enters_arm c.dropping k (mean (P c.dropped)) (from_settled to_go_on _ cancels))
+                a.1,
+              λ outer.
+                enters_either c.resuming _ _
+                  (enters_arm c.resuming k (mean (P c.now)) (
+                    subst (λ part. RunsPart c.resuming.call Q c.resuming.arguments part in_function)
+                      is_arm
+                      (outer Q _ _
+                        (out_to_cut s skip (after_skip s (from_settled to_go_on s (a.0 may)))))))
+                  (a.2 outer));
+      }

@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each part of a call in a generic function does.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.mid.types use Addr, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Target
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Invoking use AreHanded, IsHanded, Lands, TakeAlike, TakesAlike
+from Rattle.o3_tracking.specs.Known use Known, Run, Scope, types
+from Rattle.o3_tracking.specs.Shared.Borrowing use Outlasts
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreApartFrom, AreHidden, Loan, Loans
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Calls use Adds, IsListed
+from Rattle.to_mid.specs.Internal.Calls.Invoking use Prepares
+from Rattle.to_mid.specs.Internal.Control.Walking use IsClosed, Serves, Walks
+from Rattle.to_mid.specs.Internal.Shared.Closing use WalksOpen
+from Rattle.to_mid.specs.Internal.Shared.Lending use source_of
+from Rattle.to_mid.specs.Internal.Shared.Orders use
+    HasRoom, IsThere, IsTyped, Order, Ordered, PointsAt, Room, Way, applied
+from Rattle.to_mid.specs.Internal.Shared.Steps use IsSharing
+from Rattle.to_mid.specs.Internal.Slots use fixed
+from Rattle.to_mid.specs.Internal.Statements use loans_in
+from Rattle.to_mid.types use
+    call-arguments-Arguments as Arguments, function-Lowering as Lowering, loans-Source as Source,
+    shared-Shared as Shared
+from Rattle.x64_refinement.specs.Convention use Passing
+from RattleDenotation.Expressions use read
+from RattleLanguage.Options use traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], map, ◌++◌
+from std.Option use Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- What a walk may change, and this code doesn't.
+pub record IsStill (old new : Lowering) (before : Shared) : Type 0 where
+  pub loans : IsSharing old before → loans_in new ≡ loans_in old
+  pub points : new.resume_points ≡ old.resume_points
+
+abbrev pub TellsTerm : Lowering → Shared → Operand → prelude-Option Mir.TermIndex → Type 1
+TellsTerm pass shared source None =
+    shared.is_generic ≡ true → IsClosed pass shared (operand_of source)
+TellsTerm pass shared source (Some term) =
+    (it : Run) (local : ℕ)
+    → shared.is_generic ≡ true
+    → Serves it (fixed pass) shared
+    → source ≡ Operand.Copy local
+    → (it.plan.is_open local ≡ true) × (get_elem? (types it) local ≡ some (Mir.generic term))
+
+-- ## Arguments
+
+mod _ (old new : Lowering) (before after : Shared) where
+  pub record HandsOne (arguments more : Arguments) (way : Way) (source : Operand) : Type 1 where
+    pub listed : Passing
+    pub words : List Word
+    pub adds : Adds arguments more listed words
+    pub is_still : IsStill old new before
+    pub hands :
+        IsSharing old before
+        → Walks old new before after λ it _ from to. (known : Known) (value : Value)
+            → IsTyped it known × AreAmong (loans_in old) known.loans
+            → read it.context known.locals (operand_of source) ≡ some value
+            → TakesAlike listed (way value)
+              × ((now : MirState)
+                  → Prepares it
+                      (taken_by old.out)
+                      from to known now
+                      (IsHanded it known old.out.depth (taken_by new.out) (way value) value words))
+
+  pub record HandsAll (arguments : Arguments) (ways : List Way) (sources : List Operand)
+      : Type 1 where
+    pub listed : List Passing
+    pub lists : IsListed arguments.slots arguments.locations listed
+    pub count : length ways ≡ length sources
+    pub is_still : IsStill old new before
+    pub hands :
+        IsSharing old before
+        → Walks old new before after λ it _ from to. (known : Known) (values others : List Value)
+            → IsTyped it known × AreAmong (loans_in old) known.loans
+            → traverse (read it.context known.locals) (map operand_of sources) ≡ some values
+            → TakeAlike listed (applied ways values)
+              × ((now : MirState)
+                  → Prepares it (taken_by old.out) from to known now (
+                      AreHanded it known old.out.depth
+                        (taken_by new.out)
+                        (applied ways values)
+                        (values ++ others)
+                        arguments.words))
+
+  -- A generic callee may be given more operands than it takes.
+  abbrev pub HandsFirst : Arguments → List Passing → List Operand → Type 1
+  HandsFirst arguments passings sources =
+      (first : List Operand) × (others : List Operand) × (sources ≡ first ++ others)
+      × HandsAll arguments (map (λ passing _. passing) passings) first
+
+-- ## The result
+
+abbrev pub place_in : prelude-Option (Addr × Source) → Room
+place_in (Some room) = Some (room.0, source_of room.1)
+place_in None = None
+
+pub record FindsRoom (old new : Lowering) (before after : Shared) (local : ℕ) (room : Room)
+    : Type 1 where
+  pub is_still : IsStill old new before
+  pub is_there : IsThere new.out room
+  pub finds :
+      IsSharing old before
+      → Walks old new before after λ it _ from to.
+        (start : ℕ) × HasRoom it local room start
+        × ((known : Known) (now : MirState)
+            → Prepares it (taken_by old.out) from to known now (PointsAt it room start))
+
+abbrev pub OutlastRoom : Loans → Room → Type 0
+OutlastRoom loans (Some room) = (loan : Loan) → IsIn loan loans → Outlasts loan room.1
+OutlastRoom _ None = Unit
+
+pub record ForgetsLent (old new : Loans) (local : ℕ) (room : Room) : Type 0 where
+  pub are_among : AreAmong new old
+  pub are_hidden : AreHidden new
+  pub are_apart : AreApartFrom new local
+  pub outlast : OutlastRoom new room
+
+mod _ (old new : Lowering) (before after : Shared) (local : ℕ)
+    (room : prelude-Option (Addr × Source)) where
+  abbrev pub LandsWhen :
+      Target → (descriptor : Word) → Arguments → (Needs : Passing → Type 0) → Type 1
+  LandsWhen target descriptor arguments Needs =
+      (new.resume_points ≡ old.resume_points)
+      × (IsSharing old before
+          → IsThere old.out (place_in room)
+          → Walks old new before after λ it _ from to.
+            (scope : Scope) (known : Known) (now : MirState)
+            (order : Order it local (place_in room) target descriptor arguments)
+            → (scope.depth ≤ old.out.depth) × (scope.owned local ≡ none)
+            → IsTyped it known × AreAmong (loans_in old) known.loans
+            → Needs order.passing
+            → Lands it scope [] (λ _. loans_in new) local (taken_by old.out) from to known now
+                (Ordered order known scope.depth) order.callee order.values order.ty)
+
+  abbrev pub LandsDirectly :
+      Mir.FunctionId → (descriptor : Word) → Arguments → (returned : Passing) → Type 1
+  LandsDirectly id descriptor arguments returned =
+      LandsWhen (Target.Symbol (Symbol.Function id)) descriptor arguments (◌≡ returned)
+
+  abbrev pub LandsThrough : (descriptor : Word) → Arguments → Type 1
+  LandsThrough descriptor arguments = LandsWhen Target.Descriptor descriptor arguments λ _. Unit
+
+-- ## Statements
+
+abbrev pub CallsFrom : (old new : Lowering) (before after : Shared) (local : ℕ)
+    → Mir.FunctionRef
+    → List Operand
+    → Type 1
+CallsFrom old new before after local name sources =
+    WalksOpen old new before after (Mir.call local name (map operand_of sources))

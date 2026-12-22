@@ -1,0 +1,732 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Keeps the crate's resolved items up to date.
+//!
+//! The passes read them directly, so the engine doesn't see those reads. Each batch instead records the
+//! names that it looked up, and `resolve` says which of them a change affects.
+//! TODO(prove-changes): that this misses nothing is only tested. A one-shot build doesn't rely on it.
+
+mod below;
+pub(crate) mod reals;
+mod updating;
+
+ghost { from Rattle.driver.specs.Inputs use HasBatch };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::batch::{Batches, Groups, Kind, Member};
+use crate::constants::{Computing, Found, find_computable, resolve_and_compute};
+use crate::error::{Diagnostic, Error, Failure, Rule};
+use crate::imports::Imported;
+use crate::known::known;
+use crate::macros;
+use crate::outputs::errors_of;
+use crate::passes::locations::AllLines;
+use crate::query::{Key, Value};
+use crate::session::Session;
+use base::{ItemId, KeyFilter, Span};
+use limits::{CompilationConfig, EffortConfig};
+use parallel::{Shards, cheap_cuts, concat, unzip};
+use pool::Pool;
+use resolve::{
+    Bounded, Changes, Definitions, Expansion, Interface, Location, Rounds, Source, Transcript,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use syntax::ParsedFile;
+use traits::Impls;
+use traits::proved::{check_item, find_witnesses};
+use types::proved::Inference;
+use types::{ClosedItems, Edits, Flaw, Head, Item, ItemKind, Items, LangItem};
+use updating::{Update, note_changes, recompute_values, update_in_place};
+
+#[derive(Drop)]
+pub struct Scope {
+    pub(crate) definitions: Definitions,
+    pub(crate) impls: Impls,
+    /// Each comes after the one that it is in.
+    pub(crate) expansions: Vec<Expansion>,
+    pub(crate) computing: Computing,
+    /// Whether [`crate::scope::reals::reveal`] has run on it.
+    pub(crate) is_revealed: bool,
+    /// The items with their real types, if the crate returns any `impl Trait`.
+    pub(crate) revealed: Option<Items>,
+    /// These are added once the crate has resolved.
+    pub(crate) lines: AllLines,
+    dependencies: Vec<Interface>,
+}
+
+/// The items of a module's file or of an expansion, in runs.
+#[derive(Drop)]
+pub struct FileMembers {
+    id: ItemId,
+    file: Arc<ParsedFile>,
+    runs: Vec<Vec<Member>>,
+}
+
+impl FileMembers {
+    fn new(id: ItemId, file: &Arc<ParsedFile>) -> Self {
+        FileMembers {
+            id,
+            file: file.clone(),
+            runs: Vec::new(),
+        }
+    }
+}
+
+pub type Members = Vec<FileMembers>;
+
+impl Scope {
+    pub fn empty(krate: &str, limits: CompilationConfig, effort: EffortConfig) -> Self {
+        let definitions = Definitions::empty(krate, 1, effort);
+        Scope {
+            impls: Impls::new(definitions.items()),
+            definitions,
+            expansions: Vec::new(),
+            computing: Computing::new(Imported::new(&[]), limits),
+            is_revealed: false,
+            revealed: None,
+            lines: AllLines::none(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    /// What lowering reads. A dependency's real types are among the definitions already.
+    pub fn revealed_items(&self) -> &Items {
+        match &self.revealed {
+            Some(items) => items,
+            None => self.definitions.items(),
+        }
+    }
+
+    pub fn has_dependencies(&self, dependencies: &[Interface]) -> bool {
+        are_shared(&self.dependencies, dependencies)
+    }
+
+    /// The built-in items, such as tuples, go with the crate that defines `Drop`, as an empty batch that
+    /// has that crate's own id.
+    pub fn built_ins(&self) -> Option<ItemId> {
+        let is_core = self
+            .definitions
+            .is_local(self.definitions.items().lang(LangItem::Drop)?);
+        if is_core {
+            Some(ItemId::root(self.definitions.krate()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Session {
+    /// Checks the syntax and the names of everything but the bodies.
+    pub fn resolve(&mut self, pool: &Pool) -> Result<(), Vec<Diagnostic>> {
+        if !self.is_edited() {
+            return Ok(());
+        }
+        self.forget_id_tests();
+        check_syntax(self, None)?;
+        let alone = pool.alone();
+        let (whole_pool, pool) = (pool, self.for_headers(pool, &alone));
+
+        let update = update_in_place(self, pool).map_err(|failure| errors_of(self, failure))?;
+        if update == Update::Refused {
+            self.are_outputs_kept = false;
+            self.note_new_imports();
+            self.record_impls_asked();
+            let (scope, members) = resolve_and_compute(self, pool, whole_pool)?;
+            check_library(self, &scope.definitions)?;
+            replace_scope(self, scope, &members, pool)?;
+        }
+        self.edited = Some(Vec::new());
+        let may_move = !self.are_outputs_kept;
+        // A new scope has had its values computed again.
+        if may_move && self.mark_moved() && update != Update::Refused {
+            recompute_values(self);
+        }
+        if update == Update::Bodies {
+            return Ok(());
+        }
+
+        let mut generators = self.batches_of(&[Kind::AsyncFunctions]);
+        self.add_built_ins(&mut generators);
+        generators.append(&mut computable_batches(self));
+        if !matches!(self.find(Key::Generators), Some(old) if old.ids() == generators.as_slice()) {
+            self.forget_outputs();
+            self.engine.set(Key::Generators, Value::Ids(generators));
+        }
+        Ok(())
+    }
+
+    /// Call this before the scope changes.
+    fn forget_id_tests(&mut self) {
+        self.are_built_ins_free = false;
+        self.claims.forget_passing();
+    }
+
+    /// A batch that is kept from an earlier round has asked too, so this is never cleared.
+    fn record_impls_asked(&mut self) {
+        if matches!(self.passes.mode, engine::Mode::Incremental) && !self.asked.records() {
+            let mut items = 0usize;
+            for module in &self.modules {
+                items = items.saturating_add(module.file().file().items().len());
+            }
+            self.asked = KeyFilter::for_items(items);
+        }
+    }
+
+    /// Resolves the crate, and says whether all of its outputs would come out as they last did.
+    pub fn keeps_outputs(&mut self, pool: &Pool) -> bool {
+        self.are_outputs_kept = false;
+        self.resolve(pool).is_ok() && self.are_outputs_kept
+    }
+
+    /// Resolves the crate, and adds the headers that only proofs need. Call this once, before anything
+    /// else, and ask for no interface or edit afterwards.
+    pub fn resolve_for_proofs(&mut self, pool: &Pool) -> Result<(), Vec<Diagnostic>> {
+        self.resolve(pool)?;
+        // The second call keeps nothing, and the items are about to change.
+        self.keep_constants();
+        self.forget_id_tests();
+        if let Err((id, error)) = self.passes.scope.definitions.add_inherited(pool) {
+            return Err(errors_of(self, Failure::at_item(id, Error::Resolve(error))));
+        }
+        close(&mut self.passes.scope.definitions, &self.imported, pool)
+    }
+
+    /// The steps on headers are too short to share in a small crate.
+    pub(crate) fn for_headers<'p>(&self, pool: &'p Pool, alone: &'p Pool) -> &'p Pool {
+        let mut bytes = 0usize;
+        for module in &self.modules {
+            bytes = bytes.saturating_add(module.source().as_str().len());
+            if bytes >= limits::BYTES_TO_RESOLVE_IN_PARALLEL {
+                return pool;
+            }
+        }
+        alone
+    }
+}
+
+/// These may hold statics that the source doesn't name, or another crate's linked functions.
+fn computable_batches(session: &Session) -> Vec<ItemId>
+    ensures { All (HasBatch session.now.engine.inputs) result }
+{
+    let mut makers = definitions_in(session.items());
+    makers.extend_from_slice(&session.passes.scope.computing.items);
+
+    let mut batches = Vec::new();
+    for &id in &makers {
+        if let Some(batch) = session.passes.batch_with(id) {
+            batches.push(batch);
+        }
+    }
+    batches.sort_unstable();
+    batches.dedup();
+    batches
+}
+
+fn definitions_in(items: &Items) -> Vec<ItemId> {
+    let mut found = Vec::new();
+    for item in items.added() {
+        if item.defines().is_some() {
+            found.push(item.id());
+        }
+    }
+    found
+}
+
+pub fn are_shared(these: &[Interface], those: &[Interface]) -> bool {
+    these.len() == those.len()
+        && these
+            .iter()
+            .zip(those.iter())
+            .all(|(a, b)| a.is_shared_with(b))
+}
+
+fn check_library(session: &Session, definitions: &Definitions) -> Result<(), Vec<Diagnostic>> {
+    if session.may_be_library || !definitions.claims_to_be_library() {
+        return Ok(());
+    }
+    let (root, error) = (
+        ItemId::root(definitions.krate()),
+        Error::Resolve(resolve::Error::NotLibrary),
+    );
+    Err(vec![Diagnostic::new(root, Span::new(0, 0), error)])
+}
+
+/// An uncertain module's errors count only once the definitions are known to have it.
+fn check_syntax(
+    session: &Session,
+    definitions: Option<&Definitions>,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+    for (index, module) in session.modules.iter().enumerate() {
+        if !module.is_certain() && !matches!(definitions, Some(it) if it.has_source(index)) {
+            continue;
+        }
+        for (span, error) in module.errors() {
+            errors.push(Diagnostic::new(module.id(), *span, error.clone()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn sources_of(session: &Session) -> Vec<Source<'_>> {
+    let mut sources = Vec::new();
+    for module in &session.modules {
+        sources.push(
+            source(module.id(), module.file())
+                .with_extension(module.extension())
+                .with_left_out(module.is_left_out())
+                .with_uncertain(!module.is_certain())
+                .with_named(module.named())
+                .with_asked(module.is_asked())
+                .with_surroundings(module.surroundings())
+                .with_configuration(&session.configuration),
+        );
+    }
+    sources
+}
+
+/// The modules whose files the macros ask for, and those that are declared.
+pub(crate) fn unread(session: &Session, pool: &Pool) -> (Vec<resolve::Unread>, HashSet<ItemId>) {
+    let (sources, rounds) = (sources_of(session), Rounds::repeating(None));
+    let resolved = resolve::resolve_from(
+        resolve::Setup {
+            loaded: session.loaded.as_ref().map(|it| &it.types),
+            asked: &KeyFilter::none(),
+        },
+        pool,
+        session.name.as_str(),
+        &sources,
+        &session.dependencies,
+        Some(HashMap::new()),
+        Bounded::new(),
+        &rounds,
+        session.passes.effort,
+    );
+
+    let mut declared = HashSet::new();
+    for (index, module) in session.modules.iter().enumerate() {
+        if resolved.definitions.has_source(index) {
+            declared.insert(module.id());
+        }
+    }
+    (resolved.unread, declared)
+}
+
+/// `computed` has the numbers that earlier rounds found, and `written` what their macros wrote. The
+/// first round that leaves a number to compute fills that in. A round that adds to `bounded` has to be
+/// done again.
+pub fn resolve_round(
+    session: &Session,
+    pool: &Pool,
+    computed: HashMap<Head, u64>,
+    bounded: &mut Bounded,
+    written: &mut Option<Transcript>,
+) -> Result<(Scope, Members), Vec<Diagnostic>> {
+    let is_first = computed.is_empty();
+    // Each round computes these again.
+    let mut computable: Vec<Found> = computed.keys().map(|head| Found::StandIn(*head)).collect();
+    let rounds = Rounds::repeating(written.clone());
+
+    let (sources, mut members) = (sources_of(session), Vec::new());
+    for module in &session.modules {
+        members.push(FileMembers::new(module.id(), module.file()));
+    }
+
+    let resolve::Resolved {
+        mut definitions,
+        locations,
+        expansions,
+        errors,
+        impls,
+        ..
+    } = resolve::resolve_from(
+        resolve::Setup {
+            loaded: session.loaded.as_ref().map(|it| &it.types),
+            asked: &session.asked,
+        },
+        pool,
+        session.name.as_str(),
+        &sources,
+        &session.dependencies,
+        Some(computed),
+        bounded.clone(),
+        &rounds,
+        session.passes.effort,
+    );
+    check_syntax(session, Some(&definitions))?;
+
+    // A later round may fail only because it guessed a number.
+    if is_first {
+        *bounded = definitions.bounded().clone();
+    }
+    for expansion in &expansions {
+        members.push(FileMembers::new(expansion.id, &expansion.file));
+    }
+    let modules = Modules {
+        root: ItemId::root(session.name.as_str()),
+    };
+    let (Some(impls), true) = (impls, errors.is_empty()) else {
+        return Err(macros::Placer::new(session, &expansions, &definitions).place_all(&in_modules(
+            &modules, &errors,
+        )));
+    };
+
+    let (edits, mut unmet) = complete_all(definitions.items(), &impls, &modules, &locations, pool);
+    definitions.items_mut().edit_all(pool, edits);
+    for (file, run) in all_runs(&locations, pool) {
+        let Some(members) = members.get_mut(file) else {
+            return Err(vec![modules.broken(Rule::FilesAreSources)]);
+        };
+        members.runs.push(run);
+    }
+
+    let marked = lang_items_in(definitions.items(), &members);
+    let mut refused = check_families(definitions.items(), &marked);
+    if !refused.is_empty() {
+        unmet.append(&mut refused);
+        return Err(macros::Placer::new(session, &expansions, &definitions).place_all(&unmet));
+    }
+    close(&mut definitions, &session.imported, pool)?;
+
+    let misdeclared = match check_lang_items(definitions.items(), &marked) {
+        Ok(errors) => errors,
+        // An impl that lacks a witness is ill kinded. It is reported, or a later round finds the witness.
+        Err(_) if !unmet.is_empty() => Vec::new(),
+        Err(id) => vec![ill_kinded(&definitions, &impls, &modules, &locations, id)],
+    };
+    if !misdeclared.is_empty() {
+        return Err(macros::Placer::new(session, &expansions, &definitions).place_all(&misdeclared));
+    }
+
+    for found in all_computable(definitions.items(), &locations, pool) {
+        computable.append(&mut found.map_err(|rule| vec![modules.broken(rule)])?);
+    }
+    let mut computing = Computing::new(session.imported.clone(), session.passes.limits);
+    computing.unmet = unmet;
+    if !computable.is_empty() {
+        computing.add_all(&computable, &locations);
+    }
+
+    if written.is_none() && computing.has_stand_ins() {
+        *written = Transcript::of(&rounds, &expansions);
+    }
+
+    let dependencies = session.dependencies.clone();
+    Ok((
+        Scope {
+            definitions,
+            impls,
+            expansions,
+            computing,
+            is_revealed: false,
+            revealed: None,
+            lines: AllLines::none(),
+            dependencies,
+        },
+        members,
+    ))
+}
+
+fn close(
+    definitions: &mut Definitions,
+    imported: &Imported,
+    pool: &Pool,
+) -> Result<(), Vec<Diagnostic>> {
+    let error = match definitions.close(pool) {
+        Ok(()) if imported.has_distinct_ids(definitions) => return Ok(()),
+        Ok(()) => resolve::Error::IdCollision,
+        Err((_, error)) => error,
+    };
+    Err(vec![Diagnostic::new(
+        ItemId::root(definitions.krate()),
+        Span::new(0, 0),
+        Error::Resolve(error)
+    )])
+}
+
+/// Each with its module and its start.
+fn lang_items_in(items: &Items, files: &[FileMembers]) -> Vec<(ItemId, ItemId, Span)> {
+    let mut marked = Vec::new();
+    for file in files {
+        for run in &file.runs {
+            for member in run {
+                if items
+                    .find(member.id)
+                    .is_some_and(|item| item.lang().is_some())
+                {
+                    marked.push((member.id, file.id, Span::new(member.span.start(), 0)));
+                }
+            }
+        }
+    }
+    marked
+}
+
+/// A derived impl of a trait with a generic associated type would leave the items unclosed.
+fn check_families(items: &Items, marked: &[(ItemId, ItemId, Span)]) -> Vec<Diagnostic> {
+    let mut errors = Vec::new();
+    for &(id, module, start) in marked {
+        if let Some(item) = items.find(id)
+            && matches!(item.kind(), ItemKind::Trait(it) if it.has_family())
+        {
+            errors.push(Diagnostic::new(module, start, Error::FamilyInLangItem));
+        }
+    }
+    errors
+}
+
+/// It fails with an item that is ill kinded, since no header has been checked yet.
+fn check_lang_items(
+    items: &Items,
+    marked: &[(ItemId, ItemId, Span)],
+) -> Result<Vec<Diagnostic>, ItemId> {
+    // Making handles reads every item, and few crates have a lang item.
+    let Some(&(_, module, start)) = marked.first() else {
+        return Ok(Vec::new());
+    };
+    let closed = match ClosedItems::new(items) {
+        Ok(closed) => closed,
+        Err((id, Flaw::IllKinded)) => return Err(id),
+        Err(_) => {
+            let error = Error::Resolve(resolve::Error::DanglingMention);
+            return Ok(vec![Diagnostic::new(module, start, error)]);
+        }
+    };
+
+    let mut errors = Vec::new();
+    for &(id, module, start) in marked {
+        if let Some(item) = closed.find(id)
+            && let Err(mismatch) = lang_items::check(item)
+        {
+            errors.push(Diagnostic::new(module, start, Error::LangItem(mismatch)));
+        }
+    }
+    Ok(errors)
+}
+
+/// In the words of the check of its header, if that refuses it.
+fn ill_kinded(
+    definitions: &Definitions,
+    impls: &Impls,
+    modules: &Modules,
+    locations: &[Location<'_>],
+    id: ItemId,
+) -> Diagnostic {
+    let items = definitions.items();
+    for location in locations {
+        if location.id == id
+            && let Ok(_) = known(items, id)
+            && let Err((at, error)) = check_item(items, impls, &mut Inference::new(), id)
+        {
+            let start = Span::new(location.item.span().start(), 0);
+            let error = crate::passes::solver_error(items, at, error);
+            return Diagnostic::new(location.source, start, error);
+        }
+    }
+
+    let error = if definitions.is_local(id) {
+        crate::passes::ILL_FORMED
+    } else {
+        Error::Resolve(resolve::Error::DamagedInterface)
+    };
+    Diagnostic::new(modules.root, Span::new(0, 0), error)
+}
+
+fn complete_all(
+    items: &Items,
+    impls: &Impls,
+    modules: &Modules,
+    locations: &[Location<'_>],
+    pool: &Pool,
+) -> (Vec<Edits<Item>>, Vec<Diagnostic>) {
+    let cuts = cheap_cuts(pool, locations.len());
+    let (edits, unmet) = unzip(pool.map(
+        &cuts,
+        |cut|
+            requires { cut.now.end ≤ length locations.now }
+        { complete_impls(items, impls, modules, cut.within(locations)) },
+    ));
+    (edits, concat(unmet))
+}
+
+fn all_runs(locations: &[Location<'_>], pool: &Pool) -> Vec<(usize, Vec<Member>)> {
+    let cuts = cheap_cuts(pool, locations.len());
+    concat(pool.map(
+        &cuts,
+        |cut|
+            requires { cut.now.end ≤ length locations.now }
+        { runs_by_file(cut.within(locations)) },
+    ))
+}
+
+fn all_computable(
+    items: &Items,
+    locations: &[Location<'_>],
+    pool: &Pool,
+) -> Vec<Result<Vec<Found>, Rule>> {
+    let cuts = cheap_cuts(pool, locations.len());
+    pool.map(
+        &cuts,
+        |cut|
+            requires { cut.now.end ≤ length locations.now }
+        { find_computable(items, cut.within(locations)) },
+    )
+}
+
+/// Where an error of the whole crate goes.
+#[derive(Drop)]
+struct Modules {
+    root: ItemId,
+}
+
+impl Modules {
+    fn diagnostic(&self, source: Option<ItemId>, span: Span, error: Error) -> Diagnostic {
+        Diagnostic::new(source.unwrap_or(self.root), span, error)
+    }
+
+    fn broken(&self, rule: Rule) -> Diagnostic {
+        Diagnostic::new(self.root, Span::new(0, 0), Error::Internal(rule))
+    }
+}
+
+fn in_modules(modules: &Modules, errors: &[resolve::Diagnostic]) -> Vec<Diagnostic> {
+    let mut located = Vec::new();
+    for it in errors {
+        located.push(modules.diagnostic(it.source, it.span, Error::Resolve(it.error)));
+    }
+    located
+}
+
+/// A body can't use an impl that lacks a witness, so that error comes first.
+fn complete_impls(
+    items: &Items,
+    impls: &Impls,
+    modules: &Modules,
+    locations: &[Location<'_>],
+) -> (Edits<Item>, Vec<Diagnostic>) {
+    let (mut edits, mut unmet, mut inference) = (Edits::new(), Vec::new(), Inference::new());
+    for location in locations {
+        let Ok(item) = known(items, location.id) else {
+            unmet.push(modules.broken(Rule::IdsAreItems));
+            continue;
+        };
+        if matches!(item.kind(), ItemKind::Impl(_))
+            && !find_witnesses(items, impls, &mut inference, location.id, &mut edits)
+        {
+            let reached = inference.limit_reached();
+            let error = match check_item(items, impls, &mut inference, location.id) {
+                Ok(()) => reached.map_or(traits::Error::Internal, traits::Error::Reached),
+                Err((_, error)) => error,
+            };
+            let start = Span::new(location.item.span().start(), 0);
+            unmet.push(Diagnostic::new(
+                location.source,
+                start,
+                crate::passes::solver_error(items, location.id, error),
+            ));
+        }
+    }
+    if inference.take_flaw() {
+        unmet.push(modules.broken(Rule::TypesFit));
+    }
+    (edits, unmet)
+}
+
+/// Cuts the locations wherever the file changes.
+fn runs_by_file(locations: &[Location<'_>]) -> Vec<(usize, Vec<Member>)> {
+    let (mut runs, mut run, mut file) = (Vec::new(), Vec::new(), 0usize);
+    for location in locations {
+        if location.file != file && !run.is_empty() {
+            runs.push((file, std::mem::replace(&mut run, Vec::new())));
+        }
+        file = location.file;
+        run.push(Member::at(location));
+    }
+    if !run.is_empty() {
+        runs.push((file, run));
+    }
+    runs
+}
+
+fn replace_scope(
+    session: &mut Session,
+    scope: Scope,
+    members: &[FileMembers],
+    pool: &Pool,
+) -> Result<(), Vec<Diagnostic>> {
+    if matches!(session.passes.mode, engine::Mode::Incremental) {
+        session.choose_batch_size(item_count(members));
+    }
+    let (batches, items) = (&session.batches, scope.definitions.items());
+    let mut grouped = Vec::new();
+    'files: for file in pool.map(members, |file| batches_of_file(batches, items, file)) {
+        grouped.push(file.map_err(|failure| errors_of(session, failure))?);
+    }
+
+    session.forget_outputs();
+    let old = std::mem::replace(&mut session.passes.scope, scope);
+    let was_used = !session.batches.files.is_empty() || session.interface.is_some();
+
+    session.batches.built_ins = None;
+    let mut removed: HashSet<ItemId> = session.batches.files.keys().copied().collect();
+    for (module, file, groups) in grouped {
+        removed.remove(&module);
+        if session.passes.scope.own_batch() == Some(module) {
+            session.set_built_ins(module, &file);
+        }
+        session.store_batches(module, file, groups);
+    }
+    for module in removed.iter() {
+        session.remove_file(*module);
+    }
+    fill_batch_of(session, members, pool);
+
+    if was_used {
+        let changes = Changes::between(&old.definitions, &session.passes.scope.definitions);
+        note_changes(session, &changes);
+        recompute_values(session);
+    }
+    session.keep_constants();
+    Ok(())
+}
+
+/// The files' batches are stored already.
+fn fill_batch_of(session: &mut Session, members: &[FileMembers], pool: &Pool) {
+    let shared = &*session;
+    let owners = pool.map(
+        members,
+        |file: &FileMembers| -> Vec<(ItemId, ItemId)>
+            ensures { All (λ it. HasBatch shared.now.engine.inputs it.1) result }
+        { shared.batch_of_each(file.id) },
+    );
+    session.passes.batch_of = Shards::filled(pool, session.items().shard_count(), &owners);
+}
+
+fn item_count(members: &[FileMembers]) -> usize {
+    let mut count = 0usize;
+    for file in members {
+        for run in &file.runs {
+            count = count.saturating_add(run.len());
+        }
+    }
+    count
+}
+
+fn batches_of_file(
+    batches: &Batches,
+    items: &Items,
+    members: &FileMembers,
+) -> Result<(ItemId, Arc<ParsedFile>, Groups), Failure> {
+    let groups = batches.group(items, &members.runs)?;
+    Ok((members.id, members.file.clone(), groups))
+}
+
+fn source(module: ItemId, file: &Arc<ParsedFile>) -> Source<'_> {
+    Source::new(module, file)
+}

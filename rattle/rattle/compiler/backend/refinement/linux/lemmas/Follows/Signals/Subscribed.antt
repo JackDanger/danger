@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every thread blocks the signals that the process has subscribed to.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.linux.specs.Executable use Subscription, hear, subscription_at
+from Rattle.linux.specs.Lemmas.Follows.Group use Blocks, KeepsHeld, is_held, may_hold
+from Rattle.linux.specs.Lemmas.Follows.Signals.Held use is_blockable
+from Rattle.linux.specs.Observe use LinuxEvent
+from RattleX86Words.Proofs.Bits use bit-and, bit-or
+from X86.Init use ◌#◌, ◌|||◌, ◌∈◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from X86User.Abi.Signal use
+    SIGCONT, SIGILL, SIGKILL, SIGPIPE, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, Signo
+from X86User.Linux.Execve.Loaded use Launch
+from X86User.Linux.Interface use Notice, Request, Request-Reply, WorldAction
+from X86User.Linux.Signal.Pending use blockable, sigismember
+from X86User.Linux.State use KernelTask
+use X86User.Machine.Interface
+from X86User.Machine.Interface use OrError, U64
+from X86User.Proofs.Basics use all_of_forall
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], foldl, foldl-append, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub heard : (first : Subscription) → List LinuxEvent → Subscription
+heard first events = foldl hear first events
+
+pub heard_after : (first : Subscription) (events : List LinuxEvent) (last : LinuxEvent)
+    → heard first (events ++ [ last ]) ≡ hear (heard first events) last
+heard_after first events last = foldl-append hear first events [ last ]
+
+abbrev Covers : List KernelTask → (task_count : ℕ) → Subscription → Type 0
+Covers tasks task_count it =
+    ((signo : Signo) → sigismember it.signals signo ≡ true → is_held tasks signo ≡ true)
+    × (it.has_threads ≡ false → task_count ≡ 1)
+
+pub record IsSubscribed (first : Subscription) (events : List LinuxEvent) (tasks : List KernelTask)
+    (task_count : ℕ) : Type 0 where
+  pub covers : Covers tasks task_count (heard first events)
+
+lacks_the_rest :
+    List.any
+      [ SIGILL, SIGTRAP, SIGKILL, SIGPIPE, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU ]
+      (sigismember (0xffff_ffff_0800_4a07 # 64))
+    ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all
+lacks_the_rest = refl
+
+pub subscribed_at_first : (launch : Launch) (main : KernelTask)
+    → main.blocked ≡ blockable launch.blocked
+    → IsSubscribed (subscription_at launch) [] [ main ] 1
+unfolding sigismember
+subscribed_at_first launch main same = record {
+  covers =
+      (λ signo member.
+          let both =
+            sym (bit-and launch.blocked (0xffff_ffff_0800_4a07 # 64) (signo - 1)) ∙ member in
+          let may : may_hold signo ≡ true = grind_qf only (both, lacks_the_rest) in
+          grind_qf only (may, both,
+            ap (λ mask. sigismember mask signo) same
+              ∙ is_blockable launch.blocked signo (grind_qf only may, grind_qf only may)),
+        λ _. refl);
+}
+
+mod _ {first : Subscription} {events : List LinuxEvent} {tasks : List KernelTask} {task_count : ℕ}
+    (old : IsSubscribed first events tasks task_count) where
+  pub still_subscribed : {new : List KernelTask} {count : ℕ}
+      → KeepsHeld tasks new
+      → task_count ≡ count
+      → IsSubscribed first events new count
+  still_subscribed kept same = record {
+    covers = (λ signo member. kept signo (old.covers.0 signo member),
+        λ alone. sym same ∙ old.covers.1 alone);
+  }
+
+  hears : (last : LinuxEvent) (count : ℕ)
+      → Covers tasks count (hear (heard first events) last)
+      → IsSubscribed first (events ++ [ last ]) tasks count
+  hears last count it = record {
+    covers = subst (Covers tasks count) (sym (heard_after first events last)) it;
+  }
+
+  pub hears_nothing : {last : LinuxEvent}
+      → hear (heard first events) last ≡ heard first events
+      → IsSubscribed first (events ++ [ last ]) tasks task_count
+  hears_nothing {last} same =
+      hears last task_count (subst (Covers tasks task_count) (sym same) old.covers)
+
+  pub hears_act : (action : WorldAction)
+      → IsSubscribed first (events ++ [ Interface.act action ]) tasks task_count
+  hears_act (WorldAction.signal pid details) =
+      hears (Interface.act (WorldAction.signal pid details)) task_count old.covers
+  hears_act _ = hears_nothing refl
+
+  pub hears_reply : (slot : ℕ) (asked : Request) (found : Request-Reply asked)
+      → IsSubscribed first (events ++ [ Interface.reply slot asked found ]) tasks task_count
+  hears_reply slot Request.threadId (OrError.ok number) =
+      hears (Interface.reply slot Request.threadId (OrError.ok number)) task_count old.covers
+  hears_reply _ _ _ = hears_nothing refl
+
+  pub hears_start : (slot new : ℕ) (number : U64) (count : ℕ)
+      → IsSubscribed first
+          (events ++ [ Interface.notice slot (Notice.started new number) ])
+          tasks count
+  hears_start slot new number count =
+      hears (Interface.notice slot (Notice.started new number)) count
+        (old.covers.0, λ never. absurd (true≢false never))
+
+  pub hears_block : (slot how : ℕ) (set : U64)
+      → ((signo : Signo) → sigismember set signo ≡ true → may_hold signo ≡ true)
+      → (task_count ≡ 1 → (it : KernelTask) → it ∈ tasks → Blocks set it)
+      → IsSubscribed first
+          (events ++ [ Interface.notice slot (Notice.sigprocmask how set) ])
+          tasks task_count
+  hears_block slot how set may blocks =
+      let before = heard first events in
+      let more : Subscription = record before { signals = before.signals ||| set } in
+      let cases : (test : Bool)
+          → before.has_threads ≡ test
+          → Covers tasks task_count (cond test (record before { has_blocked_late = true }) more) =
+        elim [
+          | true ↦ λ _. old.covers
+          | false ↦ λ alone.
+              (λ signo member.
+                  by_cases (sigismember before.signals signo) (old.covers.0 signo) λ off.
+                    let is_new : sigismember set signo ≡ true =
+                      unfold sigismember in
+                      grind_qf only (off, member, bit-or before.signals set (signo - 1)) in
+                    λ i.
+                      may signo is_new i
+                      && all_of_forall (λ (it : KernelTask). sigismember it.blocked signo) tasks
+                          (λ it listed. (blocks (old.covers.1 alone) it listed signo is_new).1) i,
+                old.covers.1)
+        ] in
+      hears (Interface.notice slot (Notice.sigprocmask how set)) task_count
+        (cases before.has_threads refl)

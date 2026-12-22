@@ -1,0 +1,144 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The signatures that intrinsics and system calls have to be declared with.
+
+ghost { from Rattle.types.specs.Table use Has };
+
+use types::proved::Inference;
+use types::{Head, Implementation, IntTy, Items, LangItem, Scalar, Ty};
+
+/// What lowering relies on about a type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Is {
+    Unit,
+    Never,
+    Bool,
+    U32,
+    U64,
+    Usize,
+    Isize,
+    OtherInteger,
+    Pointer,
+    Function,
+    /// The first type parameter.
+    A,
+    /// The second.
+    B,
+    Other,
+}
+
+pub(crate) fn has_its_signature(
+    items: &Items,
+    types: &Inference,
+    implementation: &Implementation,
+    signature: Ty,
+) -> bool
+    requires { Has types.now.table signature }
+{
+    match implementation {
+        Implementation::Intrinsic(name) => {
+            fits(name.as_str(), &classify_all(items, types, signature))
+        }
+        Implementation::SystemCall(_) => fits_system_call(&classify_all(items, types, signature)),
+        _ => true,
+    }
+}
+
+/// The result comes first. Lowering refuses a call to an intrinsic that it doesn't know.
+fn fits(name: &str, found: &[Is]) -> bool {
+    let expected: &[Is] = match name.strip_suffix("_seq_cst").unwrap_or(name) {
+        "abort" | "heap_overflow" => &[Is::Never],
+        "size_of" | "align_of" => &[Is::Usize],
+        "uninit" => &[Is::A],
+        "forget" => &[Is::Unit, Is::A],
+        "table_of" => &[Is::Pointer],
+        "is_same" => &[Is::Bool, Is::Pointer, Is::Pointer],
+
+        "abs" | "sqrt" => &[Is::A, Is::A],
+        "ceil" | "floor" | "round" | "round_ties_even" | "trunc" => &[Is::A, Is::A],
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul" => &[Is::A, Is::A, Is::A],
+        "carryless_mul" => &[Is::A, Is::A, Is::A],
+        "count_ones" | "leading_zeros" | "trailing_zeros" => &[Is::A, Is::A],
+        "rotate_left" | "rotate_right" => &[Is::A, Is::A, Is::U32],
+        "mul_add" => &[Is::A, Is::A, Is::A, Is::A],
+        "select" => &[Is::A, Is::Bool, Is::A, Is::A],
+        "black_box" => &[Is::A, Is::A],
+        "retype" | "bit_cast" | "choose_bits" | "transmute" => &[Is::B, Is::A],
+        "truncating_cast" | "saturating_cast" | "rounding_cast" => &[Is::B, Is::A],
+
+        "load" | "atomic_load" => &[Is::A, Is::Pointer],
+        "store" | "atomic_store" => &[Is::Unit, Is::Pointer, Is::A],
+        "load_unaligned" => &[Is::A, Is::Pointer],
+        "store_unaligned" => &[Is::Unit, Is::Pointer, Is::A],
+        "swap" | "fetch_add" => &[Is::A, Is::Pointer, Is::A],
+        "fetch_and" | "fetch_or" | "fetch_xor" => &[Is::A, Is::Pointer, Is::A],
+        "compare_exchange" => &[Is::A, Is::Pointer, Is::A, Is::A],
+
+        "addr" | "size_from" | "align_from" => &[Is::Usize, Is::Pointer],
+        "stage" => &[Is::U64, Is::Pointer],
+        "with_addr" => &[Is::Pointer, Is::Pointer, Is::Usize],
+        "offset" => &[Is::Pointer, Is::Pointer, Is::Isize],
+        "distance" => &[Is::Isize, Is::Pointer, Is::Pointer],
+        "copy_bytes" | "copy_nonoverlapping" => &[Is::Unit, Is::Pointer, Is::Pointer, Is::Usize],
+        "fill_bytes" => &[Is::Unit, Is::Pointer, Is::OtherInteger, Is::Usize],
+        "inputs" => &[Is::Pointer],
+        "map_pages" => &[Is::Pointer, Is::Usize],
+        "unmap_pages" => &[Is::Unit, Is::Pointer, Is::Usize],
+        "remap_pages" => &[Is::Pointer, Is::Pointer, Is::Usize, Is::Usize],
+        "drop_in_place" => &[Is::Unit, Is::Pointer],
+        "drop_from" => &[Is::Unit, Is::Pointer, Is::Pointer],
+
+        "spin_loop" | "fence" => &[Is::Unit],
+        "spawn" => &[Is::Bool, Is::Function, Is::Pointer, Is::U64],
+        "wait" if found.len() == 3 => &[Is::Unit, Is::Pointer, Is::U32],
+        "wait" => &[Is::Unit, Is::Pointer, Is::U32, Is::U64],
+        "wake" if found.len() == 2 => &[Is::Unit, Is::Pointer],
+        "wake" => &[Is::Unit, Is::Pointer, Is::U32],
+        _ => return true,
+    };
+    found == expected
+}
+
+/// It takes integers and pointers, and gives an `isize`.
+fn fits_system_call(found: &[Is]) -> bool {
+    for &it in found {
+        if !matches!(
+            it,
+            Is::U32 | Is::U64 | Is::Usize | Is::Isize | Is::OtherInteger | Is::Pointer
+        ) {
+            return false;
+        }
+    }
+    found.first().copied() == Some(Is::Isize)
+}
+
+fn classify_all(items: &Items, types: &Inference, signature: Ty) -> Vec<Is>
+    requires { Has types.now.table signature }
+{
+    let mut found = Vec::new();
+    for &ty in types.children(signature) {
+        found.push(classify(items, types.head(ty)));
+    }
+    found
+}
+
+fn classify(items: &Items, head: Head) -> Is {
+    match head {
+        Head::Scalar(Scalar::Unit) => Is::Unit,
+        Head::Never => Is::Never,
+        Head::Scalar(Scalar::Bool) => Is::Bool,
+        Head::Scalar(Scalar::Int(IntTy::U32)) => Is::U32,
+        Head::Scalar(Scalar::Int(IntTy::U64)) => Is::U64,
+        Head::Scalar(Scalar::Int(IntTy::Usize)) => Is::Usize,
+        Head::Scalar(Scalar::Int(IntTy::Isize)) => Is::Isize,
+        Head::Scalar(Scalar::Int(_)) => Is::OtherInteger,
+        Head::Pointer { .. } => Is::Pointer,
+        Head::Named(id) if items.lang(LangItem::NonNull) == Some(id) => Is::Pointer,
+        Head::Function { .. } => Is::Function,
+        Head::Parameter(0) => Is::A,
+        Head::Parameter(1) => Is::B,
+        _ => Is::Other,
+    }
+}

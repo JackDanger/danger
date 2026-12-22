@@ -1,0 +1,305 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a generic argument's table.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Lemmas.Running use already
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_flags, set_register
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, Rax
+from Rattle.x64_refinement.specs.Internal.Codegen use LoadScalar
+from Rattle.x64_refinement.specs.Internal.Frame use above
+from Rattle.x64_refinement.specs.Internal.Generic use LoadWitness, OverflowIf, TableOf, arguments_in
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, Shared, assuming, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-above, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsTable, SeesCache, reads_above, run_load_known, run_load_table, same_declarations,
+    seeing_cache, table_is_not_null
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    IsRunning, can_call_from, run_load_shared, seeing, served_advances
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_overflow_if, will_stop
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use
+    Locals, as_witness, holds_of, impl_of, part_too_deep, read_generic
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use is_inside
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use GenericArg, Impl, Operand, from_table, known, table_part
+from RattleLanguage.Types use Concrete, Declarations, lookup, part_of, witness_of
+from RattleLanguage.Value use Value, ptr, to_table
+from RattleMachine.Thread use Computation
+from RattleTables.Format use first_part
+from RattleTables.Prepared use HasMethods, IsDyn, IsPart
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Reads use AreTables
+from RattleTables.Table use or_zero, value_table, vtable, word_at
+from RattleTables.View use View
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- MIR aborts if the argument is too deep, and otherwise finds it.
+pub record IsFoundOrAborts {linked : Linked} (this : Activation linked) (tree : Computation)
+    (locals : Locals) (argument : GenericArg) : Type 0 where
+  pub if_too_deep :
+      part_too_deep (the_context this) locals argument ≡ true
+      → IsOverflowing (resumed tree this.site.callers)
+  pub is_found :
+      part_too_deep (the_context this) locals argument ≡ false
+      → is_some (read_generic (the_context this) locals argument) ≡ true
+
+-- What `TableOf` finds.
+abbrev pub IsArgument :
+    {linked : Linked} → Activation linked → View → GenericArg → (table : ℕ) → Concrete → Type 0
+IsArgument _ view (known _) table value = view.table_at table ≡ some (value_table value)
+IsArgument this view (from_table _) table value =
+    HasMethods this.host.linking.executable view table value
+IsArgument this view (table_part _ _) table value =
+    IsPart this.host.linking.executable view table value
+
+abbrev pub is_term : GenericArg → Bool
+is_term (known _) = true
+is_term _ = false
+
+pub as_vtable :
+    {linked : Linked} (this : Activation linked) (view : View) (argument : GenericArg) (table : ℕ)
+    (value : Concrete)
+    → is_term argument ≡ false
+    → is_some (impl_of (the_declarations this) value) ≡ true
+    → IsArgument this view argument table value
+    → HasMethods this.host.linking.executable view table value
+as_vtable _ _ (known _) _ _ never _ _ = absurd (cc only never)
+as_vtable _ _ (from_table _) _ _ _ _ it = it
+as_vtable _ _ (table_part _ _) _ (witness_of _ _) _ _ it = it
+as_vtable _ _ (table_part _ _) _ _ _ never _ = absurd (cc only never)
+
+pub held : {A : Type 0} (option : Option A) (test : A → Bool)
+    → holds_of option test ≡ true
+    → (a : A) × (option ≡ some a) × (test a ≡ true)
+held (some a) _ holds = (a, refl, holds)
+held none _ never = absurd (cc only never)
+
+part_is_not_null : {linked : Linked} {this : Activation linked} {h : Heap} {bytes : ℕ → ℕ}
+    → SeesCache this h bytes
+    → (address : ℕ) (value : Concrete)
+    → IsPart this.host.linking.executable h.shared.tables.view address value
+    → 0 < address
+part_is_not_null cache address (witness_of _ _) it =
+    omega only (cache.are_tables.tables address _ it.is_vtable).0
+part_is_not_null cache address _ it = table_is_not_null cache address _ it.0
+
+zero_unless_set : (word : Option ℕ) → ¬ ((n : ℕ) × (word ≡ some n) × 0 < n) → or_zero word ≡ 0
+zero_unless_set none _ = refl
+zero_unless_set (some zero) _ = refl
+zero_unless_set (some (suc n)) never = absurd (never (suc n, refl, omega only))
+
+pub points_to_table :
+    {linked : Linked} (this : Activation linked) (shared : Shared) (word : ℕ) (value : Value)
+    (witness : Concrete)
+    → Represents (PublicIn this shared) word value
+    → as_witness value ≡ some witness
+    → IsDyn this.host.linking.executable shared.tables.view word witness
+points_to_table this shared word
+      (ptr record { address = address; provenance = to_table origin own }) _ represents is_witness =
+    let (is_origin, same) = only_if_found (eqb address origin) own is_witness in
+    let is_word : word ≡ origin = represents.1 ∙ grind_qf only is_origin in
+    subst (IsDyn this.host.linking.executable shared.tables.view word) same (
+      subst⁻¹ (λ a. IsDyn this.host.linking.executable shared.tables.view a own) is_word
+        represents.2)
+points_to_table _ _ _ _ _ _ is_witness = absurd (cc only is_witness)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_load_pointer : (source : Operand) (witness : Concrete)
+      → LoadScalar this.plan Rax source at from to
+      → read_generic (the_context this) locals (from_table source) ≡ some witness
+      → ((word : ℕ)
+          → IsDyn this.host.linking.executable h.shared.tables.view word witness
+          → At aim tree h to (set_register Rax word s))
+      → At aim tree h from s
+  run_load_pointer source witness code is_found rest =
+      let (value, has_value, is_witness) =
+        bind_found (Expressions.read (the_context this) locals source) as_witness is_found in
+      run_load_scalar at to ready Rax source value code has_value λ word represents.
+        rest word (points_to_table this h.shared word value witness represents is_witness)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (to : ℕ) (s : Core) {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s))
+    (is_running : IsRunning this aim.frames) where
+  -- The vtable's word is zero, and so the code aborts.
+  run_missing_part : (word : ℕ) (witness : Concrete) (impl : Impl) (index pc : ℕ)
+      → (Is (Mov Rax (Mem (above Rax (32 + 8 * index)))) ▹ OverflowIf Rax 0) at pc to
+      → h.shared.tables.view.table_at word ≡ some (vtable witness)
+      → (impl_of (the_declarations this) witness ≡ some impl) × index < length impl.parts
+      → part_of (the_declarations this) (the_declarations this).limits.max_type_depth witness index
+        ≡ none
+      → IsOverflowing (resumed tree this.site.callers)
+      → At aim tree h pc (set_register Rax word s)
+  run_missing_part word witness impl index _ code is_vtable is_declared missing aborts =
+      assuming λ well_formed _. seeing_cache λ cache.
+        let address = word_at word (first_part + index) in
+        let is_empty =
+          λ (view : View) (all : AreTables this.host.linking.executable view)
+              (is_at : view.table_at word ≡ some (vtable witness)).
+            (all.tables word (vtable witness) is_at).2.too_deep impl index
+              (ap (λ it. impl_of it witness) (same_declarations this) ∙ is_declared.0) is_declared.1
+              (ap (λ (it : Declarations). part_of it it.limits.max_type_depth witness index)
+                  (same_declarations this)
+                ∙ missing) in
+        run_load_shared at code.middle (set_register Rax word s) (can_call_from h ready well_formed)
+          Rax _ address code.first is_running
+          (λ is_low.
+            effective-above Rax (32 + 8 * index) (set_register Rax word s) (omega only is_low)
+            ∙ omega only)
+          (is_empty _ cache.are_tables is_vtable).0
+          λ tables bytes served. seeing_cache λ (now : SeesCache this (seeing tables h) bytes).
+            run_overflow_if at to _ Rax 0 code.rest omega (λ _. will_stop (already (inl aborts)))
+              λ _ never. absurd (never (
+                  zero_unless_set (tables.view.word address)
+                    (is_empty _ now.are_tables
+                      ((served_advances served).tables.table_at _ _ is_vtable)).1))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s))
+    (is_running : IsRunning this aim.frames) where
+  pub run_table_of : (argument : GenericArg)
+      → TableOf this.plan argument at from to
+      → IsFoundOrAborts this tree locals argument
+      → ((value : Concrete) (t : Core)
+          → kept t ≡ kept s
+          → (part_too_deep (the_context this) locals argument ≡ false)
+            × (read_generic (the_context this) locals argument ≡ some value)
+          → IsArgument this h.shared.tables.view argument (t.register Rax) value
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_table_of (known term) code mir rest =
+      let (value, has_value) =
+        TableLists.value_in (lookup this.environment term) (mir.is_found refl) in
+      run_load_table at to ready Rax term value code has_value
+        λ table. rest value (set_register Rax table s) refl (refl, has_value)
+  run_table_of (from_table source) code mir rest =
+      let (witness, has_witness) =
+        TableLists.value_in (read_generic (the_context this) locals (from_table source))
+          (mir.is_found refl) in
+      run_load_pointer at to ready source witness code has_witness
+        λ word it. rest witness (set_register Rax word s) refl (refl, has_witness) it.own
+  run_table_of (table_part source index) code mir rest =
+      elim (TableLists.inspect (read_generic (the_context this) locals (from_table source))) [
+        | inl missing ↦
+            let wrong : false ≡ true = rw missing at (mir.is_found (rw missing)) in
+            absurd (cc only wrong)
+        | inr (witness, has_witness) ↦
+            let part_in = λ (it : Declarations) (whole : Concrete).
+              part_of it it.limits.max_type_depth whole index in
+            let is_part : read_generic (the_context this) locals (table_part source index)
+                ≡ part_in (the_declarations this) witness =
+              ap (λ found. bind found (part_in (the_declarations this))) has_witness in
+            let deep = λ (part whole : Option Concrete).
+              not (is_some part)
+              && holds_of (bind whole (impl_of (the_declarations this)))
+                  λ impl. ltb index (length impl.parts) in
+            let is_deep =
+              λ (part : Option Concrete) (same : part_in (the_declarations this) witness ≡ part).
+                ap (λ it. deep it (read_generic (the_context this) locals (from_table source)))
+                  (is_part ∙ same)
+                ∙ ap (deep part) has_witness in
+            run_load_pointer at _ ready source witness code.first has_witness λ word it.
+              elim (TableLists.inspect (part_in (the_declarations this) witness)) [
+                | inl missing ↦
+                    by_test (part_too_deep (the_context this) locals (table_part source index))
+                      (λ holds.
+                        let (impl, has_impl, is_inside) =
+                          held (impl_of (the_declarations this) witness)
+                            (λ impl. ltb index (length impl.parts))
+                            (sym (is_deep none missing) ∙ holds) in
+                        run_missing_part at to s ready is_running word witness impl index _
+                          code.rest it.own.is_vtable (has_impl, grind_qf only is_inside) missing
+                          (mir.if_too_deep holds))
+                      λ is_shallow.
+                        let wrong : false ≡ true =
+                          sym (ap is_some (is_part ∙ missing)) ∙ mir.is_found is_shallow in
+                        absurd (cc only wrong)
+                | inr (value, found) ↦ seeing_cache λ (cache : SeesCache this h s.bytes).
+                    let (n, is_filled, is_it) =
+                      it.part index value
+                        (ap (λ own. part_in own witness) (same_declarations this) ∙ found) in
+                    let t = set_register Rax word s in
+                    run_load_known t n code.rest.first
+                      (reads_above t cache Rax (32 + 8 * index) n
+                        (ap h.shared.tables.view.word (omega only) ∙ is_filled))
+                      (run_overflow_if at to (set_register Rax n t) Rax 0 code.rest.rest omega
+                        (λ is_zero.
+                          absurd (omega only (is_zero, part_is_not_null cache n value is_it)))
+                        λ flags _.
+                          rest value (set_flags flags (set_register Rax n t)) refl
+                            (is_deep (some value) found, is_part ∙ found) is_it)
+              ]
+      ]
+
+mod _ {linked : Linked} {this : Activation linked} (aim : Aim this) (tree : Computation) (h : Heap)
+    (to : ℕ) (s : Core) (locals : Locals) where
+  abbrev pub TakesWitness : GenericArg → Type 0
+  TakesWitness argument =
+      (value : Concrete) (t : Core)
+      → kept t ≡ kept s
+      → (part_too_deep (the_context this) locals argument ≡ false)
+        × (read_generic (the_context this) locals argument ≡ some value)
+      → IsTable h.shared (t.register Rax) value
+      → At aim tree h to t
+
+mod _ {linked : Linked} (this : Activation linked) (locals : Locals) where
+  abbrev pub IsWitness : GenericArg → Type 0
+  IsWitness argument =
+      (value : Concrete)
+      → (part_too_deep (the_context this) locals argument ≡ false)
+        × (read_generic (the_context this) locals argument ≡ some value)
+      → is_some (impl_of (the_declarations this) value) ≡ true
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s))
+    (is_running : IsRunning this aim.frames) where
+  run_dyn_witness : (argument : GenericArg)
+      → is_term argument ≡ false
+      → (TableOf this.plan argument ▹ Is (Mov Rax (Mem (arguments_in Rax)))) at from to
+      → IsFoundOrAborts this tree locals argument
+      → IsWitness this locals argument
+      → TakesWitness aim tree h to s locals argument
+      → At aim tree h from s
+  run_dyn_witness argument is_dyn code mir is_witness rest =
+      run_table_of at _ ready is_running argument code.first mir λ value t same is_found it.
+        seeing_cache λ cache.
+          let own =
+            as_vtable this h.shared.tables.view argument (t.register Rax) value is_dyn
+              (is_witness value is_found) it in
+          let (table, is_filled, is_table) =
+            (cache.are_tables.tables _ (vtable value) own.is_vtable).2.has_witness in
+          run_load_known t table code.rest (reads_above t cache Rax 24 table is_filled)
+            (rest value (set_register Rax table t) same is_found is_table)
+
+  pub run_load_witness : (argument : GenericArg)
+      → LoadWitness this.plan argument at from to
+      → IsFoundOrAborts this tree locals argument
+      → IsWitness this locals argument
+      → TakesWitness aim tree h to s locals argument
+      → At aim tree h from s
+  run_load_witness (known term) code mir _ rest =
+      run_table_of at to ready is_running (known term) code mir rest
+  run_load_witness (from_table source) code mir is_witness rest =
+      run_dyn_witness (from_table source) refl code mir is_witness rest
+  run_load_witness (table_part source index) code mir is_witness rest =
+      run_dyn_witness (table_part source index) refl code mir is_witness rest

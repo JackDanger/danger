@@ -1,0 +1,218 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+use core::marker::Model;
+use crate::fmt::Debug;
+use crate::fs::file::{self, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY, READING};
+use crate::fs::path::Terminated;
+use crate::fs::{AsPath, File};
+use crate::io::{self, Error, Message, message};
+use crate::os::unix::fs::OpenOptionsExt;
+
+const O_EXCL: u32 = 0o200;
+const O_APPEND: u32 = 0o2000;
+const O_ASYNC: u32 = 0o20000;
+const O_DIRECT: u32 = 0o40000;
+const O_TMPFILE: u32 = 0o20000000;
+
+const O_ACCMODE: u32 = 3;
+
+#[derive(Clone, Debug, Drop)]
+pub struct OpenOptions {
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+    create: bool,
+    create_new: bool,
+    mode: u32,
+    custom: u32,
+}
+
+impl Model for OpenOptions {
+    ghost Value = { specs.control.Options };
+    ghost OpenOptions = {
+        λ read write append truncate create create_new mode custom. record {
+          read = read; write = write; append = append; truncate = truncate; create = create;
+          create_new = create_new; mode = mode; custom = custom;
+        }
+    };
+}
+
+impl OpenOptions {
+    pub fn new() -> OpenOptions
+        ensures { result ≡ specs.control.no_options }
+    {
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+            mode: 0o666,
+            custom: 0,
+        }
+    }
+
+    pub fn read(&mut self, read: bool) -> &mut OpenOptions
+        ensures { (result.old ≡ record self.old { read = read }) × (self.new ≡ result.new) }
+    {
+        self.read = read;
+        self
+    }
+
+    pub fn write(&mut self, write: bool) -> &mut OpenOptions
+        ensures { (result.old ≡ record self.old { write = write }) × (self.new ≡ result.new) }
+    {
+        self.write = write;
+        self
+    }
+
+    /// Each write goes to the end of the file. This implies `write`.
+    pub fn append(&mut self, append: bool) -> &mut OpenOptions
+        ensures { (result.old ≡ record self.old { append = append }) × (self.new ≡ result.new) }
+    {
+        self.append = append;
+        self
+    }
+
+    pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions
+        ensures { (result.old ≡ record self.old { truncate = truncate }) × (self.new ≡ result.new) }
+    {
+        self.truncate = truncate;
+        self
+    }
+
+    pub fn create(&mut self, create: bool) -> &mut OpenOptions
+        ensures { (result.old ≡ record self.old { create = create }) × (self.new ≡ result.new) }
+    {
+        self.create = create;
+        self
+    }
+
+    /// Fails if the path exists, even as a broken link. This overrides `create` and `truncate`.
+    pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions
+        ensures { (result.old ≡ record self.old { create_new = create_new }) × (self.new ≡ result.new) }
+    {
+        self.create_new = create_new;
+        self
+    }
+
+    /// It fails with `ETXTBSY`, and leaves the file as it was, if the options write, append or truncate and
+    /// `fs::map_file` has mapped the file.
+    #[partial]
+    #[unconfined]
+    pub fn open<P: AsPath + Drop>(&self, path: P) -> io::Result<File>
+        panics_only_if {
+            P-AsPath.to_path-allows this-call (record { now = path }) panic ⊎ P-Drop.drop-allows this-call path panic
+        }
+        requires io {
+            (specs.control.are_valid self.now ≡ true)
+            × specs.fs.IsPath (P-AsPath.text path)
+            × specs.mapped.MayOpenChecked File-ghosts.allows this-call.ends io.old (specs.control.flags self.now)
+                (specs.control.mode_of self.now) (P-AsPath.text path ++ [ 0 ])
+        }
+        always io { specs.fs.Follows File-ghosts.allows io.log }
+        ensures io {
+            specs.mapped.OpensChecked (λ error. error) this-call.ends io.old io.new (specs.control.flags self.now)
+              (specs.control.mode_of self.now) (P-AsPath.text path ++ [ 0 ]) result
+        }
+    {
+        if let Some(message) = self.refusal() {
+            return Err(Error::with_message(message));
+        }
+
+        let (flags, mode) = self.for_linux();
+        file::open_checked(Terminated::new(path), flags, mode)
+    }
+
+    fn refusal(&self) -> Option<&'static Message>
+        ensures valid { specs.control.are_valid self.now ≡ true → result ≡ None }
+        ensures may_add { result ≡ None → specs.control.may_add self.now.custom ≡ true }
+    {
+        let (writes, creates) = (self.write || self.append, self.create || self.create_new);
+        let truncates = self.truncate && !self.create_new;
+        if (!writes && (creates || truncates)) || (self.append && truncates) {
+            return Some(message!(InvalidInput, "creating or truncating a file requires write or append access"));
+        }
+        if !writes && !self.read {
+            return Some(message!(InvalidInput, "must specify at least one of read, write, or append access"));
+        }
+        if has_flag(self.custom, O_ASYNC) || has_flag(self.custom, O_DIRECT) {
+            return Some(message!(InvalidInput, "asynchronous signals and direct access aren't supported"));
+        }
+        None
+    }
+
+    fn for_linux(&self) -> (u32, u32)
+        requires { specs.control.may_add self.now.custom ≡ true }
+        ensures may_open { specs.fs.may_open result.0 result.1 ≡ true }
+        ensures flags { result.0 ≡ specs.control.flags self.now }
+        ensures mode {
+            result.1 ≡ cond (specs.control.creates self.now || specs.control.needs_mode self.now.custom) self.now.mode 0
+        }
+    {
+        let (writes, creates) = (self.write || self.append, self.create || self.create_new);
+        let access = if !writes { 0 } else if self.read { O_RDWR } else { O_WRONLY };
+        let others = with_choices(access, self.create_new, self.truncate && !self.create_new, self.append);
+        flags_and_mode(others, creates, self.mode, self.custom)
+    }
+}
+
+impl File {
+    pub fn options() -> OpenOptions
+        ensures { result ≡ specs.control.no_options }
+    {
+        OpenOptions::new()
+    }
+
+    /// Opens it to read and write, and fails if it exists.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn create_new<P: AsPath + Drop>(path: P) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).create_new(true).open(path.as_ref())
+    }
+}
+
+impl OpenOptionsExt for OpenOptions {
+    fn mode(&mut self, mode: u32) -> &mut OpenOptions {
+        self.mode = mode;
+        self
+    }
+
+    fn custom_flags(&mut self, flags: i32) -> &mut OpenOptions {
+        self.custom = flags.cast_unsigned() & !O_ACCMODE;
+        self
+    }
+}
+
+fn with_choices(access: u32, is_new: bool, truncates: bool, appends: bool) -> u32
+    requires { access < 3 }
+    ensures { result ≡ access + cond is_new 0x80 0 + cond truncates 0x200 0 + cond appends 0x400 0 }
+{
+    let exclusion = if is_new { O_EXCL } else { 0 };
+    let truncation = if truncates { O_TRUNC } else { 0 };
+    let appending = if appends { O_APPEND } else { 0 };
+    access + exclusion + truncation + appending
+}
+
+fn flags_and_mode(others: u32, create: bool, mode: u32, custom: u32) -> (u32, u32)
+    requires others { others < 2048 × others % 512 < 256 × others % 128 < 3 }
+    requires custom { specs.control.may_add custom ≡ true }
+    ensures may_open { specs.fs.may_open result.0 result.1 ≡ true }
+    ensures flags { result.0 ≡ bit_or custom (0x80100 + cond create 0x40 0 + others) }
+    ensures mode { result.1 ≡ cond (create || specs.control.needs_mode custom) mode 0 }
+{
+    let chosen = READING + if create { O_CREAT } else { 0 } + others;
+    let needs_mode = create || has_flag(custom, O_CREAT) || has_flag(custom, O_TMPFILE);
+    (custom | chosen, if needs_mode { mode } else { 0 })
+}
+
+fn has_flag(flags: u32, flag: u32) -> bool
+    requires { 0 < flag }
+    ensures { result ≡ eqb (flags / flag % 2) 1 }
+{
+    flags / flag % 2 == 1
+}

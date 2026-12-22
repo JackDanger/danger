@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storage whose bytes are in the spot of a spare local.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.types use Addr
+from Rattle.mir.specs.Meaning use place_of
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from Rattle.mir.types use
+    body-Statement as Statement-variants, rvalue-Operand as Operand,
+    rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_tracking.specs.Admitting use IsFree, is_closed, place_is_closed
+from Rattle.o3_tracking.specs.Known use Run, Scope, lending, size_of
+from Rattle.o3_tracking.specs.Places use root_pointer
+from Rattle.o3_tracking.specs.Reaching use Aborts
+use Rattle.o3_tracking.specs.Shared.Laid
+from Rattle.o3_tracking.specs.Shared.Laid use FindsLaid, IsLaid, MayFill
+from Rattle.o3_tracking.specs.Shared.Loans use AreOfOthers, Loan, Loans
+from Rattle.o3_tracking.specs.Shared.Open use own_loan
+from Rattle.o3_tracking.specs.Shared.Spots use AreOwn
+from Rattle.o3_tracking.specs.Statements use Passes, leaving, run_reserved
+from Rattle.to_mid.specs.Internal.Asking use AsksMore
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Control.Ceding use IsBesideCeded
+from Rattle.to_mid.specs.Internal.Control.Hiding use CanHide
+from Rattle.to_mid.specs.Internal.Control.Lending use AreCarried, IsLending
+from Rattle.to_mid.specs.Internal.Control.Overlays use
+    AreApart, AreSpotted, IsSpot, LiesAt, Overlays, start_of
+from Rattle.to_mid.specs.Internal.Operands use HasShape
+from Rattle.to_mid.specs.Internal.Places use is_based
+from Rattle.to_mid.specs.Internal.Slots use Fixed, is_spare_in, mirror_in, setting
+from Rattle.to_mid.specs.Internal.Statements use
+    Achieves, Fits, IsReady, MayWrite, fixed, loans_in, owned_in, scope_of
+from Rattle.to_mid.specs.Internal.Temporaries use count, is_earlier_address
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, place-pieces-Zone as Zone, shared-spots-Spot as Spot
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IfSome
+from RattleTables.Table use IsIn
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, some, some as Some
+from std.Path use ◌≡◌
+
+-- The spot is that of the spare local that has the bytes of the pointer's storage.
+pub record IsRoot (pass : Lowering) (pointer : ℕ) (spot : Spot) : Type 0 where
+  pub is_spot : IsSpot (fixed pass) spot
+  pub is_mirrored : mirror_in (fixed pass) spot.local ≡ some pointer
+  pub is_open : is_some (owned_in pass.owned pointer) ≡ true
+
+abbrev pub OwnsSpares : Fixed → List (ℕ × Ty) → Type 0
+OwnsSpares basis owned = (local : ℕ) → is_some (owned_in owned local) ≡ is_spare_in basis local
+
+-- What a function's body starts with.
+pub record Start : Type 0 where
+  pub loans : Loans
+  pub owned : List (ℕ × Ty)
+
+abbrev pub starting : Lowering → Start → Scope
+starting pass first = record (scope_of pass) { loans = first.loans; owned = owned_in first.owned }
+
+abbrev pub IsStart : Fixed → Start → Type 0
+IsStart basis first = AreSpotted basis first.loans × OwnsSpares basis first.owned
+
+abbrev pub IsApartFrom : Lowering → (written : Spot) (keeps_own : Bool) (local : ℕ) → Type 0
+IsApartFrom pass written keeps_own local =
+    (other : Spot)
+    → IsSpot (fixed pass) other
+    → other.local ≡ local
+    → ((keeps_own ≡ true) × (local ≡ written.local)) ⊎ AreApart written other
+
+abbrev pub AreClearOf : Lowering → prelude-Option Spot → (keeps_own : Bool) → Loans → Type 0
+AreClearOf pass written keeps_own loans =
+    IfSome written
+      λ spot. (loan : Loan) → IsIn loan loans → IsApartFrom pass spot keeps_own loan.local
+
+abbrev pub is_access : Statement → Bool
+is_access (Statement-variants.Assign _ (Rvalue-variants.Load _)) = true
+is_access (Statement-variants.Store _ _) = true
+is_access _ = false
+
+abbrev pub is_store : Mir.Statement → Bool
+is_store (Mir.store _ _) = true
+is_store _ = false
+
+abbrev pub without_root : Mir.Place → Mir.Place
+without_root (Mir.deref _ ty) = Mir.deref (Mir.constant Mir.raw_pointer 0) ty
+without_root (Mir.field_of place variant index) = Mir.field_of (without_root place) variant index
+without_root (Mir.element_of place index) = Mir.element_of (without_root place) index
+without_root (Mir.further place count) = Mir.further (without_root place) count
+without_root (Mir.unaligned place) = Mir.unaligned (without_root place)
+
+abbrev pub HasRoot : Mir.Statement → (pointer : ℕ) → Type 0
+HasRoot (Mir.assign _ (Mir.load place)) pointer = root_pointer place ≡ Mir.copy pointer
+HasRoot (Mir.store place _) pointer = root_pointer place ≡ Mir.copy pointer
+HasRoot _ _ = ⊥
+
+abbrev pub rest_is_closed : (is_open : ℕ → Bool) → Mir.Statement → Bool
+rest_is_closed is_open (Mir.assign _ (Mir.load place)) =
+    place_is_closed is_open (without_root place)
+rest_is_closed is_open (Mir.store place source) =
+    place_is_closed is_open (without_root place) && is_closed is_open source
+rest_is_closed _ _ = true
+
+-- What the view gives a load or a store through such a pointer.
+abbrev pub MayReach : Lowering → (before : Loans) → Spot → Mir.Statement → Run → Type 0
+MayReach _ _ _ (Mir.assign target _) it = IsFree it target
+MayReach pass before spot _ it =
+    MayFill it (lending (scope_of pass) before) spot.local (start_of it spot)
+    × ((loan : Loan)
+        → IsIn loan before
+        → ¬ (loan.local ≡ spot.local)
+        → Laid.IsBeside it spot.local loan)
+
+abbrev pub IsSpotOf : Run → Zone → Spot → Type 0
+IsSpotOf it zone spot =
+    LiesAt it zone spot.base spot.start (padded spot.size) × (spot.size ≡ size_of it spot.local)
+
+-- The code runs with the loans that the pass holds apart. The spare local passes.
+abbrev pub UsesLaid :
+    (old new : Lowering) (before after : Loans) (pointer : ℕ) → Spot → Mir.Statement → Type 1
+UsesLaid old new before after pointer spot statement =
+    MayWrite old statement
+    → HasRoot statement pointer
+    → IsReady old
+    → (is_passed : ℕ → Bool) → is_passed spot.local ≡ true
+    → AreCarried (fixed old) is_passed before
+    → (AreCarried (fixed old) is_passed after × AsksMore old new)
+      × Achieves old new λ it _ from to.
+        IsLending it (fixed old)
+        → IsLaid it (lending (scope_of old) before) pointer spot.local (start_of it spot)
+        → IsSpotOf it old.zone spot
+        → rest_is_closed it.plan.is_open statement ≡ true
+        → MayReach old before spot statement it
+        → Passes it (lending (scope_of old) before) [] (leaving after [])
+            (run_reserved it statement) from to
+
+-- The bytes are already where the statement puts them, so only the loans change.
+abbrev pub PassesOn : (old new : Lowering) (pointer : ℕ) → Mir.Statement → Type 1
+PassesOn old new pointer statement =
+    (new ≡ record old { loans = new.loans })
+    × (MayWrite old statement
+        → HasRoot statement pointer
+        → AreOwn (loans_in old)
+        → AreOwn (loans_in new)
+          × ((it : Run) (graph : Graph) (code : _)
+              → Fits it graph old
+              → Overlays it (fixed old)
+              → Passes it (scope_of old) [] (leaving (loans_in new) []) (run_reserved it statement)
+                  code code))
+
+-- ## The pieces of such code
+
+abbrev pub IsWhole : Lowering → Place → Spot → Type 0
+IsWhole pass place spot =
+    (place.projections ≡ [])
+    × (shape : ShapeId) × ((answers_of pass.layouts.now).shape place.ty ≡ Some shape)
+    × (((answers_of pass.layouts.now).layout shape).size ≡ spot.size)
+
+abbrev pub HasSize : Lowering → Operand → (size : ℕ) → Type 0
+HasSize pass source size =
+    (shape : ShapeId) × HasShape pass source shape
+    × (((answers_of pass.layouts.now).layout shape).size ≡ size)
+
+abbrev pub Shares : Lowering → (local : ℕ) → Spot → Type 0
+Shares pass local spot =
+    IsSpot (fixed pass) (record spot { local = local }) × ¬ (local ≡ spot.local)
+
+pub data IsInPlace (pass : Lowering) (statement : Statement) (spot : Spot) (taker : ℕ)
+    : Type 0 where
+  taken : (place : Place)
+      → statement ≡ Statement-variants.Assign taker (Rvalue-variants.Load place)
+      → IsWhole pass place spot × Shares pass taker spot
+      → IsIn (own_loan spot.local) (loans_in pass)
+      → IsInPlace pass statement spot taker
+  given : (place : Place) (source : ℕ)
+      → (statement ≡ Statement-variants.Store place (Operand.Copy source)) × (taker ≡ spot.local)
+      → IsWhole pass place spot × Shares pass source spot
+      → IsIn (own_loan source) (loans_in pass)
+      → IsInPlace pass statement spot taker
+
+pub record FindsInSpot (old new : Lowering) (place : Place) (spot : Spot) (there : Addr)
+    : Type 1 where
+  pub same : setting new ≡ setting old
+  pub is_there : is_earlier_address (count new.out) there ≡ true
+  pub is_based : is_based there ≡ true
+  pub finds :
+      IsReady old
+      → Achieves old new λ it _ from to. (scope : Scope) (pointer : ℕ)
+          → root_pointer (place_of place) ≡ Mir.copy pointer
+          → IsLaid it scope pointer spot.local (start_of it spot)
+          → IsSpotOf it old.zone spot
+          → place_is_closed it.plan.is_open (without_root (place_of place)) ≡ true
+          → Aborts it scope from (place_of place)
+            × FindsLaid it scope from
+                (place_of place)
+                (taken_by old.out)
+                to pointer
+                (start_of it spot)
+                there
+
+abbrev pub MayLay : Lowering → (pointer : ℕ) → Mir.Ty → Spot → Type 0
+MayLay pass pointer ty spot =
+    ((can : CanHide pass.layouts.now ty) × (((answers_of pass.layouts.now).layout can.shape).size
+        ≡ spot.size))
+    × AreOfOthers (loans_in pass) pointer
+    × IsBesideCeded pass spot

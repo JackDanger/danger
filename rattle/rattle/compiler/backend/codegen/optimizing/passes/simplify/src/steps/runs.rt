@@ -1,0 +1,128 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The step that puts one test before a run of checks.
+
+ghost { from Rattle.equation_func.specs.Views use StateOk };
+ghost { from Rattle.mid.specs.TheConstants use BLOCKS, REGS };
+ghost { from Rattle.simplify.specs.Bounds.Lent use Ready as Ready_, Stepped };
+ghost { from Rattle.simplify.specs.View use Analyzed };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::analyses::marks;
+use crate::branches::copies::has_room;
+use crate::branches::runs::{RUNS, Runs};
+use crate::ssa::roles::Role;
+use crate::steps::keep::{Stopped, is_ssa_so_far, keep_if_hoisted, keep_if_reshaped};
+use crate::steps::numbering::number_with_ranges;
+use crate::steps::rebuilding::build_with_preheaders;
+use crate::steps::start_copy;
+use crate::unroll::measure::note_writers;
+use crate::values::ranges::Phis;
+use crate::walk::state::Stage;
+use crate::{Scratch, edit};
+use equation_func::Tables as Equations;
+use ids::{Class, Label};
+use mid::{BLOCKS, Func, REGS};
+use mid_func::build;
+
+fn add_rooms(f: &mut Func, spare: &mut Func, s: &mut Scratch, runs: &Runs)
+    requires {
+        Ready_ f.old spare.old s.old
+        × Analyzed s.old.analyses f.old
+        × (f.old.nregs + 64 ≤ REGS)
+        × (runs.now.count ≤ 64)
+    }
+    ensures { Stepped f.old f.new spare.new s.new }
+{
+    let count = runs.count;
+    for k in 0..count {
+        s.roles.of[f.nregs + k] = Role::Value;
+    }
+    if is_ssa_so_far(f, s) {
+        edit::begin(f, spare);
+        edit::name_blocks(f, spare);
+        for counter in 0..count {
+            build::fresh(spare, Class::Int);
+        }
+        for b in 0..f.nblocks {
+            runs.copy_with_room(f, spare, Label { id: b as u32 });
+        }
+        keep_if_hoisted(f, spare, s);
+    }
+}
+
+/// Each step goes on only from what the one before has kept.
+fn add_gates(f: &mut Func, spare: &mut Func, s: &mut Scratch, runs: &Runs, rooms: usize)
+    requires { Ready_ f.old spare.old s.old }
+    ensures { Stepped f.old f.new spare.new s.new }
+{
+    if f.nregs <= rooms {
+        return;
+    }
+    start_copy(f, spare, s);
+    runs.add_gates(spare, &mut s.origins);
+    keep_if_reshaped(f, spare, s);
+}
+
+fn copy_runs(
+    f: &mut Func,
+    spare: &mut Func,
+    s: &mut Scratch,
+    runs: &Runs,
+    gates: usize,
+    rooms: usize,
+)
+    requires { Ready_ f.old spare.old s.old × (gates + 128 ≤ BLOCKS) × (rooms ≤ REGS) }
+    ensures { Stepped f.old f.new spare.new s.new }
+{
+    if f.nblocks <= gates {
+        return;
+    }
+    start_copy(f, spare, s);
+    runs.copy(f, spare, &mut s.origins, gates, rooms);
+    keep_if_reshaped(f, spare, s);
+}
+
+/// Returns whether it found a run. The function is then no longer in SSA form.
+fn split_runs(f: &mut Func, spare: &mut Func, s: &mut Scratch) -> bool
+    requires { Ready_ f.old spare.old s.old × Analyzed s.old.analyses f.old }
+    ensures { Stepped f.old f.new spare.new s.new × Analyzed s.new.analyses f.new }
+{
+    let (gates, rooms) = (f.nblocks, f.nregs);
+    if s.stopped || !has_room(f) || gates + 2 * RUNS > BLOCKS || rooms + RUNS > REGS {
+        return false;
+    }
+    note_writers(f, &mut s.unroll);
+    marks::clear(&mut s.marks, gates);
+    let runs = Runs::find(f, &s.analyses, &s.unroll, &mut s.marks);
+    if runs.count == 0 {
+        return false;
+    }
+    add_rooms(f, spare, s, &runs);
+    add_gates(f, spare, s, &runs, rooms);
+    copy_runs(f, spare, s, &runs, gates, rooms);
+    s.analyses.update(f);
+    true
+}
+
+pub fn test_ahead(
+    f: &mut Func,
+    spare: &mut Func,
+    s: &mut Scratch,
+    eq: &mut Equations,
+) -> Result<(), Stopped>
+    requires { Ready_ f.old spare.old s.old × StateOk eq.old.state × Analyzed s.old.analyses f.old }
+    ensures {
+        Stepped f.old f.new spare.new s.new
+        × StateOk eq.new.state
+        × IfOk result (λ _. Analyzed s.new.analyses f.new)
+    }
+{
+    if !split_runs(f, spare, s) {
+        return Ok(());
+    }
+    build_with_preheaders(f, spare, s, eq)?;
+    number_with_ranges(f, spare, s, Stage::Last, Phis::New);
+    Ok(())
+}

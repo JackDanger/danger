@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A result that rounds a number near the value is the nearest float, unless both are near a tie.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Elementary use signed
+from Rattle.rounding.crate.proofs.Balls use
+    counts, embedding, lifted, lowered, rat-neg, real-mul, unit
+from Rattle.rounding.crate.proofs.Lines use order
+from Rattle.rounding.crate.proofs.Search use IsNear, IsShort
+use RattleFloats.Ieee as F
+from RattleFloats.Proofs.Exact use Multiple, fl-val
+from RattleFloats.Proofs.Held use
+    Held, Held-of_Multiple, Multiple-nat, Multiple-zero_step, Multiple_above, Multiple_of_larger,
+    abs_cases, binade, fl_nearest
+from RattleFloats.Proofs.Real use rat-add, rat-mul, rat_mono, rat_pos, rat_reflects, total
+from RattleFloats.Proofs.Results use round_rat_of_fl
+from RattleFloats.Proofs.RoundRat use
+    round_rat-//, round_rat-neg, round_rat-val, round_rat_between, round_rat_over
+from RattleFloats.Proofs.Rounding use fewer_steps, fl-fl, fl_mono, fl_nonneg, step_pos
+from RattleFloats.Proofs.Rounds use bounds_of_Within
+from RattleFloats.Rounds use Rounds, RoundsWithin, bit, round_rat
+use RattleFloats.Solve.Rat as S
+from RattleFloats.Solve.Real use alike, atom, follows, lin, multiple, of_≡, to_≡, ◌&◌, ◌✕◌
+use RattleFloats.Value as V
+from RattleFloats.Value use IsFinite, fl, step, val
+from RattleIeee.Float use Float, binary32, fin
+from RattleIntegers.Integer use ℤ
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Nat use mul-le-mul_right, pow-add
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use
+    In, abs, neg, rat, whole, 𝟙, ◌*◌ as ◌*ℝ◌, ◌+◌ as ◌+ℝ◌, ◌-◌ as ◌-ℝ◌, ◌≤±◌, ◌≤◌ as ◌≤ℝ◌
+from reals.Field.Size use abs-≤, whole-pos, whole-suc, ≤±-abs, ≤±_self
+from reals.Rational.Dec use T
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use
+    nat, ℚ, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌//◌, ◌<◌ as ◌<ℚ◌, ◌≤◌ as ◌≤ℚ◌
+from reals.Rational.RatFacts use nat-suc
+from reals.Rational.RatLaws use //-mul, //_nonneg, nat-add, nat_mono, ℚ_algebra, ≤_dec
+use reals.Solver.Order as Order
+from std.Bool use Bool, false, true
+from std.HLevel use Stable
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub place : ℕ → ℚ
+place n = n // unit
+
+abbrev pub AreDigits : (m k : ℕ) → Type 0
+AreDigits m k = (m < 2 ^ 24) × ((k ≡ 0) ⊎ (2 ^ 23 ≤ m))
+
+abbrev pub IsTie : ℕ → Type 0
+IsTie n = (m : ℕ) × (k : ℕ) × AreDigits m k × (n ≡ (2 * m + 1) * 2 ^ (k + 106))
+
+abbrev pub IsFloat : ℕ → Type 0
+IsFloat n = (m : ℕ) × (k : ℕ) × AreDigits m k × (n ≡ 2 * m * 2 ^ (k + 106))
+
+pub short_tie : {n : ℕ} → IsTie n → IsShort n × (2 ^ 106 ≤ n)
+short_tie (m, k, digits, is) = ((2 * m + 1, k + 106, omega only digits.0, is),
+    omega only (is, two-pow-le-two-pow 106 (k + 106) omega))
+
+pub short_float : {n : ℕ} → IsFloat n → IsShort n × (0 < n → 2 ^ 106 ≤ n)
+short_float (m, k, digits, is) = ((2 * m, k + 106, omega only digits.0, is),
+    λ positive. elim (order m 0) [
+      | inl h ↦ omega only (is, positive, mul-le-mul_right (2 ^ (k + 106)) h)
+      | inr h ↦
+          omega only
+            (is, mul-le-mul_right (2 ^ (k + 106)) h, two-pow-le-two-pow 106 (k + 106) omega)
+    ])
+
+pub place-is : (n : ℕ) → rat {R = ℝ} (place n) *ℝ whole unit ≡ whole n
+place-is n = sym (rat-mul _ _) ∙ ap rat (//-mul n unit omega)
+
+pub same_rat : {p q : ℚ} → (rat {R = ℝ} p ≤ℝ rat q) × (rat {R = ℝ} q ≤ℝ rat p) → p ≡ q
+same_rat h = S.lin (rat_reflects _ _ h.0 & rat_reflects _ _ h.1) (reify atom) unfold follows in tt
+
+-- Half a step is this many units.
+pub steps : (m k : ℕ)
+    → whole unit *ℝ rat {R = ℝ} (nat m *ℚ step binary32 k)
+      ≡ whole 2 *ℝ whole m *ℝ whole (2 ^ (k + 106))
+steps m k =
+    let one : rat {R = ℝ} (step binary32 k) *ℝ whole (2 ^ 149) ≡ whole (2 ^ k) =
+      sym (rat-mul _ _) ∙ ap rat (//-mul (2 ^ k) (2 ^ 149) omega) in
+    to_≡ (
+      lin
+        (of_≡ (rat-mul (nat m) (step binary32 k))
+          & multiple (whole m) (of_≡ one)
+          & multiple (whole m) (of_≡ (ap whole (pow-add 2 k 106) ∙ real-mul (2 ^ k) (2 ^ 106))))
+        (reify atom) unfold follows in tt)
+
+tie_units : (m k : ℕ)
+    → whole {R = ℝ} ((2 * m + 1) * 2 ^ (k + 106))
+      ≡ (whole 2 *ℝ whole m +ℝ 𝟙) *ℝ whole (2 ^ (k + 106))
+tie_units m k = simp embedding
+
+pub weakly : {p q : ℚ} → p <ℚ q → p ≤ℚ q
+weakly {p} {q} h = rat_reflects p q (total _ _ λ it. h (rat_reflects q p it))
+
+own_size : (a : ℚ) → Q.𝟘 ≤ℚ a → Q.abs a ≡ a
+own_size a h = elim (abs_cases a) [
+  | inl it ↦ it.1
+  | inr it ↦ S.lin (h & it.0 & it.1) (reify atom) unfold follows in tt
+]
+
+fewer : (k m n : ℕ) → nat m *ℚ step binary32 k ≤ℚ nat n *ℚ step binary32 k → m ≤ n
+fewer k m n h = elim (order m n) [
+  | inl it ↦ it
+  | inr it ↦ absurd (
+      step_pos binary32 k
+        (S.lin (h & fewer_steps binary32 k n m it) (reify atom) unfold follows in tt))
+]
+
+counted :
+    (k : ℕ) (a : ℚ) → Q.𝟘 ≤ℚ a → Multiple binary32 k a → (m : ℕ) × (a ≡ nat m *ℚ step binary32 k)
+counted k a h (p, n, is) =
+    let sum : nat p ≡ nat (p - n) +ℚ nat n =
+      ap nat {y = p - n + n}
+        (omega only (fewer k n p (S.lin (h & is) (reify atom) unfold follows in tt)))
+      ∙ nat-add _ _ in
+    (p - n, S.lin (is & S.multiple (step binary32 k) sum) (reify atom) unfold follows in tt)
+
+digits_of : (a : ℚ)
+    → Q.𝟘 ≤ℚ a
+    → Held binary32 a
+    → (m : ℕ) × (k : ℕ) × AreDigits m k × (a ≡ nat m *ℚ step binary32 k)
+digits_of a h held =
+    let (k, within) = binade binary32 a in
+    let (m, is) = counted k a h (
+      Multiple_of_larger binary32 k a a within held (S.lin tt (reify atom) unfold follows in tt)) in
+    let size = own_size a h in
+    let few : m < 2 ^ 24 = elim (order (2 ^ 24) m) [
+      | inl it ↦ absurd (within.0 (
+            S.lin (size & is & nat_mono _ _ it ✕ //_nonneg (2 ^ k) (2 ^ 149)) (reify atom)
+              unfold follows in tt))
+      | inr it ↦ it
+    ] in
+    let many : (k ≡ 0) ⊎ (2 ^ 23 ≤ m) = elim within.1 [
+      | inl it ↦ inl it
+      | inr it ↦ inr (fewer k _ m (S.lin (it & size & is) (reify atom) unfold follows in tt))
+    ] in
+    (m, k, (few, many), is)
+
+-- No float lies between two neighbors.
+not_between : (m k : ℕ) (h : ℚ)
+    → AreDigits m k
+    → Held binary32 h
+    → (h ≤ℚ nat m *ℚ step binary32 k) ⊎ (nat (suc m) *ℚ step binary32 k ≤ℚ h)
+not_between m k h digits held = elim (≤_dec h (nat m *ℚ step binary32 k)) [
+  | inl it ↦ inl it
+  | inr over ↦
+      let wide : Q.𝟘 ≤ℚ step binary32 k = //_nonneg _ _ in
+      let above = weakly over in
+      let positive : Q.𝟘 ≤ℚ h =
+        S.lin (above & wide ✕ //_nonneg m 1) (reify atom) unfold follows in tt in
+      let (n, is) = counted k h positive (elim digits.1 [
+        | inl it ↦ subst (λ j. Multiple binary32 j h) (sym it) (Multiple-zero_step binary32 h held)
+        | inr it ↦ Multiple_above binary32 k h held (
+            S.lin (above & own_size h positive & nat_mono _ _ it ✕ wide) (reify atom)
+              unfold follows in tt)
+      ]) in
+      elim (order n m) [
+        | inl it ↦ inl (S.lin (is & nat_mono _ _ it ✕ wide) (reify atom) unfold follows in tt)
+        | inr it ↦ inr (S.lin (is & nat_mono _ _ it ✕ wide) (reify atom) unfold follows in tt)
+      ]
+]
+
+pub tie_is_apart : {n : ℕ} (h : ℚ)
+    → IsTie n
+    → Held binary32 h
+    → ¬ (whole unit *ℝ rat {R = ℝ} h -ℝ whole n ≤± rat (1 // (2 ^ 26)) *ℝ whole n)
+tie_is_apart {n} h (m, k, digits, is) held close =
+    let known =
+      close
+      & of_≡ (ap whole is ∙ tie_units m k)
+      & lifted m (2 ^ 24) (omega only digits.0) ✕ counts (2 ^ (k + 106)) in
+    whole-pos ℝ _ (two-pow-pos (k + 106)) (elim (not_between m k h digits held) [
+      | inl it ↦ lin (known & rat_mono _ _ it & of_≡ (steps m k)) (reify atom) unfold follows in tt
+      | inr it ↦
+          lin
+            (known
+              & rat_mono _ _ it
+              & of_≡ (steps (suc m) k)
+              & multiple (whole (2 ^ (k + 106))) (of_≡ (whole-suc m)))
+            (reify atom) unfold follows in tt
+    ])
+
+tie_between : (lo hi : ℚ)
+    → (Q.𝟘 ≤ℚ lo) × (lo ≤ℚ hi)
+    → ¬ (fl binary32 lo ≡ fl binary32 hi)
+    → (n : ℕ) × IsTie n × In (whole unit *ℝ rat lo) (whole unit *ℝ rat hi) (whole {R = ℝ} n)
+tie_between lo hi (positive, ordered) differ =
+    let a = fl binary32 lo in
+    let b = fl binary32 hi in
+    let (m, k, digits, is) = digits_of a (fl_nonneg binary32 lo positive) (fl-fl binary32 lo) in
+    let c = nat (suc m) *ℚ step binary32 k in
+    let wide : Q.𝟘 ≤ℚ step binary32 k = //_nonneg _ _ in
+    let gap = is & S.multiple (step binary32 k) (nat-suc m) in
+    let held : Held binary32 c = Held-of_Multiple binary32 k c (Multiple-nat binary32 k (suc m)) (
+      S.lin
+        (own_size c (S.lin (wide ✕ //_nonneg (suc m) 1) (reify atom) unfold follows in tt)
+          & nat_mono _ _ digits.0 ✕ wide)
+        (reify atom) unfold follows in tt) in
+    let next : c ≤ℚ b = elim (not_between m k b digits (fl-fl binary32 hi)) [
+      | inl it ↦ absurd (differ
+            (S.lin (it & is & fl_mono binary32 lo hi ordered) (reify atom) unfold follows in tt))
+      | inr it ↦ it
+    ] in
+    let first =
+      (nearer a c lo (fl_nearest binary32 lo c held)).0
+        λ it. step_pos binary32 k (S.lin (it & gap) (reify atom) unfold follows in tt) in
+    let second =
+      (nearer b a hi (fl_nearest binary32 hi a (fl-fl binary32 lo))).1
+        λ it. step_pos binary32 k (S.lin (it & next & gap) (reify atom) unfold follows in tt) in
+    let sum = nat m *ℚ step binary32 k +ℚ c in
+    ((2 * m + 1) * 2 ^ (k + 106), (m, k, digits, refl),
+      lin
+        (rat_mono (lo +ℚ lo) sum (S.lin (first & is) (reify atom) unfold follows in tt)
+          & rat_mono sum (hi +ℚ hi) (S.lin (second & next & is) (reify atom) unfold follows in tt)
+          & of_≡ (rat-add lo lo)
+          & of_≡ (rat-add hi hi)
+          & of_≡ (rat-add (nat m *ℚ step binary32 k) c)
+          & of_≡ (steps m k)
+          & of_≡ (steps (suc m) k)
+          & of_≡ (tie_units m k)
+          & multiple (whole (2 ^ (k + 106))) (of_≡ (whole-suc m)))
+        (reify atom) unfold follows in tt)
+  where
+    nearer : (a b x : ℚ)
+        → Q.abs (a -ℚ x) ≤ℚ Q.abs (b -ℚ x)
+        → (a <ℚ b → x +ℚ x ≤ℚ a +ℚ b) × (b <ℚ a → a +ℚ b ≤ℚ x +ℚ x)
+    nearer a b x h =
+        let within : (a -ℚ x ≤ℚ Q.abs (a -ℚ x)) × (x -ℚ a ≤ℚ Q.abs (a -ℚ x)) =
+          elim (abs_cases (a -ℚ x)) [
+            | inl it ↦ S.lin (it.0 & it.1) (reify atom) unfold follows in tt
+            | inr it ↦ S.lin (it.0 & it.1) (reify atom) unfold follows in tt
+          ] in
+        elim (abs_cases (b -ℚ x)) [
+          | inl it ↦ (λ _. S.lin (h & within & it.1) (reify atom) unfold follows in tt,
+              λ less. absurd (less (S.lin (h & within & it.1) (reify atom) unfold follows in tt)))
+          | inr it ↦
+              (λ less. absurd (less (S.lin (h & within & it.1) (reify atom) unfold follows in tt)),
+                λ _. S.lin (h & within & it.1) (reify atom) unfold follows in tt)
+        ]
+
+pub record Doubt (v : ℝ) (r : Float) : Type 0 where
+  pub is_negative : Bool
+  pub tie : ℕ
+  pub is_tie : IsTie tie
+  pub is_moderate : tie ≤ 2 ^ 385
+  pub estimate : ℚ
+  pub is_rounded : round_rat binary32 estimate ≡ r
+  pub are_near : IsNear (signed is_negative v) tie × IsNear (signed is_negative (rat estimate)) tie
+
+pub rounds_stable : (v : ℝ) (r : Float) → Stable (Rounds binary32 v r)
+unfolding Rounds
+rounds_stable v r h k = h λ it. it k
+
+pub rounds_between : {v : ℝ} {r : Float} (lo hi : ℚ)
+    → (round_rat binary32 lo ≡ r) × (round_rat binary32 hi ≡ r)
+    → In (rat lo) (rat hi) v
+    → Rounds binary32 v r
+unfolding Rounds
+rounds_between lo hi (a, b) (c, d) k = k (lo, hi, c, d, a, b)
+
+-- The numbers within a part in 2 ^ 51 of a size.
+abbrev below : ℚ → ℚ
+below a = (2 ^ 51 - 1) // (2 ^ 51) *ℚ a
+
+abbrev above : ℚ → ℚ
+above a = (2 ^ 51 + 1) // (2 ^ 51) *ℚ a
+
+alike_or_tie : (a : ℚ)
+    → Q.𝟘 <ℚ a
+    → ¬ (round_rat binary32 (below a) ≡ round_rat binary32 (above a))
+    → (n : ℕ) × IsTie n
+      × (n ≤ 2 ^ 385)
+      × In (whole unit *ℝ rat (below a)) (whole unit *ℝ rat (above a)) (whole {R = ℝ} n)
+alike_or_tie a positive differ =
+    let sign = weakly positive in
+    let (n, tie, between) =
+      tie_between (below a) (above a) (S.lin sign (reify atom) unfold follows in tt) λ e. differ (
+        round_rat_of_fl binary32 _ _
+          (λ it. positive (
+            Order.mul_cancel ℚ_algebra a Q.𝟘 a positive
+              (S.lin it (reify atom) unfold follows in tt)))
+          e) in
+    let huge = λ (b : ℚ) (h : nat (2 ^ 128) ≤ℚ b).
+      round_rat_over binary32 _ b (//_nonneg _ _) h (round_rat-// binary32 (2 ^ 128) 1 omega) in
+    elim (≤_dec (nat (2 ^ 128)) (below a)) [
+      | inl it ↦ absurd (differ
+            (huge _ it ∙ sym (huge (above a) (S.lin it (reify atom) unfold follows in tt))))
+      | inr it ↦
+          let most = weakly it in
+          (n, tie,
+            lowered _ _ (
+              lin
+                (between
+                  & rat_mono (above a) (nat (2 ^ 129))
+                      (S.lin most (reify atom) unfold follows in tt))
+                (reify atom) unfold follows in tt),
+            between)
+    ]
+
+pub signed_rat : (s : Bool) (q : ℚ) → signed s (rat (V.signed s q)) ≡ rat q
+signed_rat false _ = refl
+signed_rat true q =
+    let it : neg (rat {R = ℝ} (Q.neg q)) ≡ rat q =
+      to_≡ (lin (of_≡ (rat-neg q)) (reify atom) unfold follows in tt) in
+    it
+
+of_size : (s : Bool) (a : ℚ) (v : ℝ)
+    → Q.𝟘 <ℚ a
+    → signed s v -ℝ rat a ≤± rat (3 // (2 ^ 53)) *ℝ rat a
+    → ¬ Rounds binary32 v (round_rat binary32 (V.signed s a))
+    → Doubt v (round_rat binary32 (V.signed s a))
+of_size s a v positive close misses =
+    let sign = total _ _ (rat_pos a positive) in
+    let ends =
+      of_≡ (rat-mul ((2 ^ 51 - 1) // (2 ^ 51)) a) & of_≡ (rat-mul ((2 ^ 51 + 1) // (2 ^ 51)) a) in
+    let (n, tie, moderate, between) = alike_or_tie a positive λ e.
+      let own =
+        round_rat_between binary32 _ a _
+          (rat_reflects _ _ (lin (sign & ends) (reify atom) unfold follows in tt))
+          (rat_reflects _ _ (lin (sign & ends) (reify atom) unfold follows in tt)) e in
+      misses (
+        by_sign s (sym own) (sym (own ∙ e))
+          (lin (sign & close & ends) (reify atom) unfold follows in tt)) in
+    record {
+      is_negative = s;
+      tie = n;
+      is_tie = tie;
+      is_moderate = moderate;
+      estimate = V.signed s a;
+      is_rounded = refl;
+      are_near =
+          lin (close & ends & between & of_≡ (signed_rat s a)) (reify atom) unfold follows in tt;
+    }
+  where
+    mirrored : (b : ℚ)
+        → (b ≡ Q.𝟘 → a ≤ℚ Q.𝟘)
+        → round_rat binary32 b ≡ round_rat binary32 a
+        → round_rat binary32 (Q.neg b) ≡ round_rat binary32 (Q.neg a)
+    mirrored b apart e =
+        round_rat-neg binary32 b (λ it. positive (apart it))
+        ∙ ap F.neg e
+        ∙ sym (round_rat-neg binary32 a λ it. positive (S.lin it (reify atom) unfold follows in tt))
+
+    by_sign : (s : Bool)
+        → round_rat binary32 (below a) ≡ round_rat binary32 a
+        → round_rat binary32 (above a) ≡ round_rat binary32 a
+        → In (rat (below a)) (rat (above a)) (signed s v)
+        → Rounds binary32 v (round_rat binary32 (V.signed s a))
+    by_sign false lo hi h = rounds_between _ _ (lo, hi) h
+    by_sign true lo hi h =
+        let h : In (rat (below a)) (rat (above a)) (neg v) = h in
+        rounds_between _ _ (mirrored _ (λ it. S.lin it (reify atom) unfold follows in tt) hi,
+            mirrored _ (λ it. S.lin it (reify atom) unfold follows in tt) lo)
+          (lin (h & of_≡ (rat-neg (below a)) & of_≡ (rat-neg (above a))) (reify atom)
+            unfold follows in tt)
+
+pub rounds_but_for_doubt : (v : ℝ) (r : Float)
+    → RoundsWithin binary32 52 v r
+    → (Doubt v r → Rounds binary32 v r)
+    → Rounds binary32 v r
+unfolding RoundsWithin
+rounds_but_for_doubt v r h settled = rounds_stable v r λ misses. h λ (q, within, e).
+    let close = bounds_of_Within 52 v q within in
+    let size = λ (c : ℝ) (it : rat q ≤± c).
+      abs-≤ v (c +ℝ rat (bit 52) *ℝ abs v) (lin (close & it) (reify atom) unfold follows in tt) in
+    let doubt =
+      λ (s : Bool) (a : ℚ) (is : V.signed s a ≡ q) (positive : Q.𝟘 <ℚ a)
+          (near : signed s v -ℝ rat a ≤± rat (3 // (2 ^ 53)) *ℝ rat a).
+        let is = ap (round_rat binary32) is ∙ e in
+        misses (settled (
+          subst (Doubt v) is
+            (of_size s a v positive near λ it. misses (subst (Rounds binary32 v) is it)))) in
+    elim (≤_dec q Q.𝟘) [
+      | inr positive ↦ doubt false q refl positive (
+          lin (close & size (rat q) (≤±_self _ (total _ _ (rat_pos q positive))) & ≤±-abs v)
+            (reify atom) unfold follows in tt)
+      | inl at_most ↦
+          let known =
+            close
+            & rat_mono _ _ at_most
+            & ≤±-abs v
+            & size (neg (rat q)) (lin (rat_mono _ _ at_most) (reify atom) unfold follows in tt) in
+          elim (≤_dec Q.𝟘 q) [
+            | inl at_least ↦ misses (
+                rounds_between q q (e, e)
+                  (lin (known & rat_mono _ _ at_least) (reify atom) unfold follows in tt))
+            | inr negative ↦
+                doubt true (Q.neg q) (S.ring (reify atom) unfold alike in tt)
+                  (λ it. negative (S.lin it (reify atom) unfold follows in tt))
+                  (lin (known & of_≡ (rat-neg q)) (reify atom) unfold follows in tt)
+          ]
+    ]
+
+-- ---- A float's size
+
+pub record HasSize (x : Float) (is_negative : Bool) (n : ℕ) : Type 0 where
+  pub is : val x ≡ V.signed is_negative (place n)
+  pub is_float : IsFloat n
+  pub is_held : Held binary32 (place n)
+  pub is_moderate : n ≤ 2 ^ 384
+  pub is_rounded : 0 < n → round_rat binary32 (V.signed is_negative (place n)) ≡ x
+
+pub size_of :
+    (s : Bool) (m : ℕ) (e : ℤ) → T (F.fits binary32 (fin s m e)) → (n : ℕ) × HasSize (fin s m e) s n
+size_of s m e own =
+    let x = fin false m e in
+    let fit : T (F.fits binary32 x) = unfold F.fits in own in
+    let sign : Q.𝟘 ≤ℚ val x = unfold val in //_nonneg _ _ in
+    let split : val (fin s m e) ≡ V.signed s (val x) = unfold val in refl in
+    let held : Held binary32 (val x) = fl-val binary32 x fit tt in
+    let (d, k, digits, is) = digits_of (val x) sign held in
+    let n = 2 * d * 2 ^ (k + 106) in
+    let units : whole {R = ℝ} (2 * d * 2 ^ (k + 106))
+        ≡ whole 2 *ℝ whole d *ℝ whole (2 ^ (k + 106)) =
+      simp embedding in
+    let is : val x ≡ place n =
+      is
+      ∙ same_rat (
+          lin (of_≡ (steps d k) & of_≡ (place-is n) & of_≡ units) (reify atom)
+            unfold follows in tt) in
+    let real = of_≡ (ap (rat {R = ℝ}) is) & of_≡ (place-is n) in
+    let rounds = λ (positive : 0 < n). round_rat-val binary32 x fit λ it.
+      whole-pos ℝ n positive (lin (real & rat_mono _ _ it) (reify atom) unfold follows in tt) in
+    (n,
+      record {
+        is = split ∙ ap (V.signed s) is;
+        is_float = (d, k, digits, refl);
+        is_held = subst (Held binary32) is held;
+        is_moderate = elim (order n (2 ^ 384)) [
+          | inl it ↦ it
+          | inr it ↦ absurd (
+              subst IsFinite
+                (sym (rounds (omega only it))
+                  ∙ round_rat_over binary32 (nat (2 ^ 128)) (val x) (//_nonneg _ _)
+                      (rat_reflects _ _ (
+                        lin (real & lifted (2 ^ 384) n (omega only it)) (reify atom)
+                          unfold follows in tt))
+                      (round_rat-// binary32 (2 ^ 128) 1 omega))
+                tt)
+        ];
+        is_rounded = λ positive.
+            by_sign s (place n)
+              (λ it.
+                whole-pos ℝ n positive
+                  (lin (real & of_≡ (ap (rat {R = ℝ}) it)) (reify atom) unfold follows in tt))
+              (ap (round_rat binary32) (sym is) ∙ rounds positive);
+      })
+  where
+    by_sign : (s : Bool) (q : ℚ)
+        → ¬ (q ≡ Q.𝟘)
+        → round_rat binary32 q ≡ fin false m e
+        → round_rat binary32 (V.signed s q) ≡ fin s m e
+    by_sign false _ _ h = h
+    by_sign true q apart h = round_rat-neg binary32 q apart ∙ ap F.neg h

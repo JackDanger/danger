@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The rules of paging and interrupts: monotone in the profile, and equal to their interpreter.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.Choice.{earlierVectorFirst, earlyWalkFault}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Exec.Paging.{
+  AcceptOracle, FillOracle, Tlb-consult, Tlb-fill, Tlb-setDirty, Tlb-translate, TranslateOracle,
+  WalkResult-page?, WalkResult-table?, accept, guardThen,
+}
+use X86.Exec.Paging.AcceptOracle.{
+  diverted, earlier, extInt, ignoredInit, init, nmi, sipi, user, vector,
+}
+use X86.Exec.Paging.FillOracle.{extend, setAccessed}
+use X86.Exec.Paging.TranslateOracle.{cached, fault, noWalk, outsideRam, setDirty}
+use X86.Init.{Bool, Nat, Option, false, none, refl, some, true, ◌#◌, ◌↔◌, ◌∈◌, ◌≡◌}
+use X86.Machine.Accept.{Accept, Accepted, Regs-masks}
+use X86.Machine.Accept.Accept.{
+  diverted, earlier, extInt, external, ignoredInit, init, nmi, sipi, spurious, user,
+}
+use X86.Machine.ApicRules.{Apic-deliverable}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry.{PageEntry, eqPageLevel}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Page, PhysFrame, Walk, Walk-failed, WalkResult}
+use X86.Proofs.Basics.{
+  Always, always_bind, always_get?, always_if, always_none, always_some, and_left, and_right,
+  by_cases, by_option, get?_of_mem,
+}
+use X86.State.Apic.{Apic}
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{Access, Translation}
+use X86.Std.Option
+use std.Path.{ap}
+
+module _ {α : Type 0} where
+  pub provided_true : (b : Bool) (a : α) → b ≡ true → guardThen b a ≡ some a
+  unfolding guardThen
+  provided_true b a h = ap (λ c. guardThen c a) h
+
+  pub always_provided :
+      {P : α → Type 0} (b : Bool) (a : α) → (b ≡ true → P a) → Always P (guardThen b a)
+  unfolding guardThen
+  always_provided true a f = always_some (f refl)
+  always_provided false a f = always_none
+
+  pub always_table? : {P : α → Type 0} (f : WalkResult) (k : PhysFrame → Option α)
+      → ((x : PhysFrame) → f ≡ WalkResult.table x → Always P (k x))
+      → Always P (Option.bind (WalkResult-table? f) k)
+  unfolding WalkResult-table?
+  always_table? (WalkResult.table x) k g = g x refl
+  always_table? _ k g = always_none
+
+  pub always_page? : {P : α → Type 0} (f : WalkResult) (k : Page → Option α)
+      → ((x : Page) → f ≡ WalkResult.page x → Always P (k x))
+      → Always P (Option.bind (WalkResult-page? f) k)
+  unfolding WalkResult-page?
+  always_page? (WalkResult.page x) k g = g x refl
+  always_page? _ k g = always_none
+
+pub Tlb-Fill-mono :
+    {p q : Profile} {cpu : CpuModel} {r : Paging} {t : Tlb} {m : MemEvent} {t' : Tlb}
+    → Profile.Le p q
+    → Tlb.Fill p cpu r t m t'
+    → Tlb.Fill q cpu r t m t'
+Tlb-Fill-mono le (Tlb.Fill.extend w tb la x h1 h2 h3) = Tlb.Fill.extend w tb la x h1 h2 h3
+Tlb-Fill-mono le (Tlb.Fill.setAccessed w tb la x h1 h2 h3 h4 h5) =
+    Tlb.Fill.setAccessed w tb la x h1 h2 h3 h4 h5
+Tlb-Fill-mono le (Tlb.Fill.failEarly w tb la x h0 h1 h2 h3) =
+    Tlb.Fill.failEarly w tb la x (grind_qf (le earlyWalkFault true)) h1 h2 h3
+
+pub Tlb-Translate-mono :
+    {p q : Profile} {cpu : CpuModel} {isRam : PAddr → Bool} {r : Paging} {la : Bits 64}
+    {acc : Access} {t : Tlb} {e : Option MemEvent} {a : Translation} {t' : Tlb}
+    → Profile.Le p q
+    → Tlb.Translate p cpu isRam r la acc t e a t'
+    → Tlb.Translate q cpu isRam r la acc t e a t'
+Tlb-Translate-mono le (Tlb.Translate.unpaged h) = Tlb.Translate.unpaged h
+Tlb-Translate-mono le (Tlb.Translate.tableOutsideRam w tb other h1 h2 h3) =
+    Tlb.Translate.tableOutsideRam w tb other h1 h2 h3
+Tlb-Translate-mono le (Tlb.Translate.hit w pg h1 h2 h3 h4 h5) =
+    Tlb.Translate.hit w pg h1 h2 h3 h4 h5
+Tlb-Translate-mono le (Tlb.Translate.setDirty w last tb pg x h1 h2 h3 h4 h5 h6 h7) =
+    Tlb.Translate.setDirty w last tb pg x h1 h2 h3 h4 h5 h6 h7
+Tlb-Translate-mono le (Tlb.Translate.fault w tb x cause h1 h2 h3) =
+    Tlb.Translate.fault w tb x cause h1 h2 h3
+Tlb-Translate-mono le (Tlb.Translate.stalePermissions w cause h0 h1 h2 h3 h4) =
+    Tlb.Translate.stalePermissions w cause (le _ _ h0) h1 h2 h3 h4
+Tlb-Translate-mono le (Tlb.Translate.staleFailure w cause h1 h2 h3 h4) =
+    Tlb.Translate.staleFailure w cause h1 h2 h3 h4
+
+pub Tlb-SetDirty-mono :
+    {p q : Profile} {cpu : CpuModel} {r : Paging} {la : Bits 64} {acc : Access} {t : Tlb}
+    {m : MemEvent} {t' : Tlb}
+    → Profile.Le p q
+    → Tlb.SetDirty p cpu r la acc t m t'
+    → Tlb.SetDirty q cpu r la acc t m t'
+Tlb-SetDirty-mono le (Tlb.SetDirty.dirty o w tb pg now x h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11) =
+    Tlb.SetDirty.dirty o w tb pg now x (le _ _ h0) h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
+
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (t : Tlb) where
+  fill_always : (x : PageEntry) (c : FillOracle)
+      → Always (λ y. Tlb.Fill p cpu r t y.0 y.1) (Tlb-fill p cpu r t x c)
+  unfolding Tlb-fill
+  fill_always x (extend k la) = always_get? _ k _ λ w held. always_table? _ _ λ tb found.
+      always_provided _ _ λ h.
+        by_cases (Walk-failed (Walk.next w cpu r la x))
+          (λ f. Tlb.Fill.failEarly w tb la x grind_qf held found f)
+          λ f. Tlb.Fill.extend w tb la x held found f
+  fill_always x (setAccessed k la) = always_get? _ k _ λ w held. always_table? _ _ λ tb found.
+      always_provided _ _ λ h. Tlb.Fill.setAccessed w tb la x held found grind_qf grind_qf grind_qf
+
+  fill_complete : {m : MemEvent} {t' : Tlb}
+      → Tlb.Fill p cpu r t m t'
+      → (x : PageEntry) × (c : FillOracle) × (Tlb-fill p cpu r t x c ≡ some (m, t'))
+  unfolding Tlb-fill WalkResult-table?
+  fill_complete (Tlb.Fill.extend w tb la x held found h3) =
+      let k = get?_of_mem held in (x, extend k.0 la, rw (k.1, found) (provided_true _ _ grind_qf))
+  fill_complete (Tlb.Fill.setAccessed w tb la x held found h3 h4 h5) =
+      let k = get?_of_mem held in
+      (x, setAccessed k.0 la, rw (k.1, found) (provided_true _ _ grind_qf))
+  fill_complete (Tlb.Fill.failEarly w tb la x h0 held found h3) =
+      let k = get?_of_mem held in (x, extend k.0 la, rw (k.1, found) (provided_true _ _ grind_qf))
+
+  pub Tlb-fill_iff : (m : MemEvent) (t' : Tlb)
+      → Tlb.Fill p cpu r t m t'
+        ↔ ((x : PageEntry) × (c : FillOracle) × (Tlb-fill p cpu r t x c ≡ some (m, t')))
+  Tlb-fill_iff m t' = (fill_complete, λ h. (fill_always h.0 h.1).holds (m, t') h.2)
+
+refusal_of_permits : (w : Walk) (r : Paging) (acc : Access)
+    → Walk.permits w r acc ≡ true
+    → Walk.faultCause w r acc ≡ none
+unfolding Walk.permits
+refusal_of_permits w r acc h = grind_qf
+
+by_found : {A : Type 0} (f : WalkResult)
+    → ((x : PhysFrame) → f ≡ WalkResult.table x → A)
+    → ((x : Page) → f ≡ WalkResult.page x → A)
+    → ((b : Bool) → f ≡ WalkResult.failed b → A)
+    → A
+by_found (WalkResult.table x) g h k = g x refl
+by_found (WalkResult.page x) g h k = h x refl
+by_found (WalkResult.failed b) g h k = k b refl
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (la : Bits 64)
+    (acc : Access) (t : Tlb) where
+  consult_always : (w : Walk)
+      → w ∈ Tlb.lookup t r la
+      → Always
+          (λ y. Tlb.Translate p cpu isRam r la acc t none y.0 y.1)
+          (Tlb-consult p cpu isRam r la acc t w)
+  unfolding Tlb-consult
+  consult_always w held =
+      by_option (Walk.faultCause w r acc)
+        (λ allowed.
+          by_found w.result
+            (λ tb found.
+              rw (allowed, found)
+                (always_provided _ _
+                  λ h. Tlb.Translate.tableOutsideRam w tb la held found grind_qf))
+            (λ pg found.
+              simp (allowed, found)
+                (always_provided _ _
+                  λ h. Tlb.Translate.hit w pg held found grind_qf grind_qf (and_right _ _ h)))
+            λ _ found. rw (allowed, found) always_none)
+        λ cause refused. rw refused (
+          always_provided _ _ λ h.
+            by_cases (Walk-failed w)
+              (λ f. Tlb.Translate.staleFailure w cause held f grind_qf refused)
+              λ f. Tlb.Translate.stalePermissions w cause grind_qf held f grind_qf refused)
+
+  translate_always : (x : PageEntry) (c : TranslateOracle)
+      → Always
+          (λ y. Tlb.Translate p cpu isRam r la acc t y.0 y.1 y.2)
+          (Tlb-translate p cpu isRam r la acc t x c)
+  unfolding Tlb-translate
+  translate_always x noWalk = always_provided _ _ λ h. Tlb.Translate.unpaged grind_qf
+  translate_always x (cached k) =
+      always_get? _ k _
+        λ w held. always_bind _ _ λ y h. always_some ((consult_always w held).holds y h)
+  translate_always x (setDirty k) = always_get? _ k _ λ w held. always_table? _ _ λ tb found.
+      always_page? _ _ λ pg leaf.
+        always_provided _ _
+          λ h. Tlb.Translate.setDirty w _ tb pg x held found grind_qf grind_qf refl leaf grind_qf
+  translate_always x (fault k) = always_get? _ k _ λ w held. always_table? _ _ λ tb found.
+      always_bind _ _
+        λ cause refused. always_some (Tlb.Translate.fault w tb x cause held found refused)
+  translate_always x (outsideRam k other) = always_get? _ k _ λ w held.
+      always_table? _ _ λ tb found.
+        always_provided _ _ λ h. Tlb.Translate.tableOutsideRam w tb other held found grind_qf
+  translate_always x _ = always_none
+
+  pub Tlb-translate_sound :
+      (x : PageEntry) (c : TranslateOracle) (e : Option MemEvent) (a : Translation) (t' : Tlb)
+      → Tlb-translate p cpu isRam r la acc t x c ≡ some (e, a, t')
+      → Tlb.Translate p cpu isRam r la acc t e a t'
+  Tlb-translate_sound x c e a t' h = (translate_always x c).holds (e, a, t') h
+
+  pub Tlb-translate_complete : {e : Option MemEvent} {a : Translation} {t' : Tlb}
+      → Tlb.Translate p cpu isRam r la acc t e a t'
+      → (x : PageEntry) × (c : TranslateOracle) × (Tlb-translate p cpu isRam r la acc t x c
+          ≡ some (e, a, t'))
+  unfolding Tlb-translate Tlb-consult WalkResult-table? WalkResult-page? guardThen
+  Tlb-translate_complete (Tlb.Translate.unpaged h) = (0 # 64, noWalk, rw h)
+  Tlb-translate_complete (Tlb.Translate.tableOutsideRam w tb other held h2 h3) =
+      let k = get?_of_mem held in (0 # 64, outsideRam k.0 other, rw (k.1, h2, h3))
+  Tlb-translate_complete (Tlb.Translate.hit w pg held h2 h0 h3 h4) =
+      let k = get?_of_mem held in
+      (0 # 64, cached k.0, simp (k.1, refusal_of_permits w r acc h3, h2, h0, h3, h4))
+  Tlb-translate_complete (Tlb.Translate.setDirty w last tb pg x held h2 h3 h4 h5 h6 h7) =
+      let k = get?_of_mem held in (x, setDirty k.0, simp (k.1, ← h5, h2, h6, h3, h4, h7))
+  Tlb-translate_complete (Tlb.Translate.fault w tb x cause held h2 h3) =
+      let k = get?_of_mem held in (x, fault k.0, rw (k.1, h3, h2))
+  Tlb-translate_complete (Tlb.Translate.stalePermissions w cause h0 held h2 h4 h3) =
+      let k = get?_of_mem held in (0 # 64, cached k.0, rw (k.1, h3, h2, h0, h4))
+  Tlb-translate_complete (Tlb.Translate.staleFailure w cause held h2 h3 h4) =
+      let k = get?_of_mem held in (0 # 64, cached k.0, rw (k.1, h4, h2, h3))
+
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (la : Bits 64) (acc : Access) (t : Tlb) where
+  mark_always : (x : PageEntry) (j k : Nat)
+      → Always (λ y. Tlb.SetDirty p cpu r la acc t y.0 y.1) (Tlb-setDirty p cpu r la acc t x j k)
+  unfolding Tlb-setDirty
+  mark_always x j k = always_get? _ j _ λ old oldHeld. always_page? _ _ λ pg oldFound.
+      always_get? _ k _ λ w held. always_table? _ _ λ tb found. always_page? _ _ λ now leaf.
+        always_provided _ _ λ h.
+          Tlb.SetDirty.dirty old w tb pg now x grind_qf oldHeld oldFound grind_qf grind_qf grind_qf
+            grind_qf held found grind_qf leaf (and_right _ _ h)
+
+  mark_complete : {m : MemEvent} {t' : Tlb}
+      → Tlb.SetDirty p cpu r la acc t m t'
+      → (x : PageEntry) × (j : Nat) × (k : Nat) × (Tlb-setDirty p cpu r la acc t x j k
+          ≡ some (m, t'))
+  unfolding Tlb-setDirty WalkResult-table? WalkResult-page? guardThen
+  mark_complete (Tlb.SetDirty.dirty o w tb pg now x h0 oldHeld h2 h3 h4 h6 h5 held h7 h8 h9 h10) =
+      let j = get?_of_mem oldHeld in
+      let k = get?_of_mem held in
+      (x, j.0, k.0, simp (j.1, k.1, h2, h9, h7, h0, h3, h4, h6, h5, h8, h10))
+
+  pub Tlb-mark_iff : (m : MemEvent) (t' : Tlb)
+      → Tlb.SetDirty p cpu r la acc t m t' ↔ (
+          (x : PageEntry) × (j : Nat) × (k : Nat) × (Tlb-setDirty p cpu r la acc t x j k
+            ≡ some (m, t')))
+  Tlb-mark_iff m t' = (mark_complete, λ h. (mark_always h.0 h.1 h.2).holds (m, t') h.3)
+
+module _ (p : Profile) (r : Regs) (a : Apic) where
+  accept_always : (c : AcceptOracle) → Always (λ x. Accept p r a x.0 x.1) (accept p r a c)
+  unfolding accept
+  accept_always init = always_provided _ _ λ h. init (and_left _ _ h) (and_right _ _ h)
+  accept_always (diverted x) = always_provided _ _ (diverted x)
+  accept_always ignoredInit =
+      always_provided _ _ λ h. ignoredInit grind_qf grind_qf grind_qf (and_right _ _ h)
+  accept_always sipi =
+      always_bind _ _ λ page h. always_provided _ _ λ x. sipi page (and_left _ _ x) h grind_qf
+  accept_always nmi = always_provided _ _ λ h. nmi (and_left _ _ h) (and_right _ _ h)
+  accept_always user = always_provided _ _ λ h. user (and_left _ _ h) (and_right _ _ h)
+  accept_always extInt = always_bind _ _ λ v pending. always_provided _ _ λ h. extInt v h pending
+  accept_always (earlier w) = always_bind _ _ λ v top.
+      always_provided _ _ λ h. earlier v w grind_qf grind_qf top grind_qf grind_qf (and_right _ _ h)
+  accept_always vector =
+      always_if (Option.all (Regs-masks r) (Apic-deliverable a)) _ _
+        (λ u. always_provided _ _ λ h. spurious (and_left _ _ h) u (and_right _ _ h))
+        λ u.
+          always_bind _ _
+            λ v offered. always_provided _ _ λ h. external v h offered (rw offered at u)
+
+  accept_complete : {ev : Accepted} {a' : Apic}
+      → Accept p r a ev a'
+      → (c : AcceptOracle) × (accept p r a c ≡ some (ev, a'))
+  unfolding accept guardThen
+  accept_complete (external v h1 h2 h3) = (vector, rw (h2, h3, h1))
+  accept_complete (earlier v w h0 h1 h2 h3 h4 h5) = (earlier w, rw (h2, h0, h1, h3, h4, h5))
+  accept_complete (spurious h1 h2 h3) = (vector, rw (h2, h1, h3))
+  accept_complete (extInt v h1 h2) = (extInt, simp (h2, h1))
+  accept_complete (user h1 h2) = (user, rw (h1, h2))
+  accept_complete (nmi h1 h2) = (nmi, rw (h1, h2))
+  accept_complete (init h1 h2) = (init, rw (h1, h2))
+  accept_complete (ignoredInit h0 h1 h2 h3) = (ignoredInit, rw (h0, h1, h2, h3))
+  accept_complete (sipi page h0 h x) = (sipi, simp (h, h0, x))
+  accept_complete (diverted x h) = (diverted x, rw h)
+
+  pub accept_iff : (ev : Accepted) (a' : Apic)
+      → Accept p r a ev a' ↔ ((c : AcceptOracle) × (accept p r a c ≡ some (ev, a')))
+  accept_iff ev a' = (accept_complete, λ h. (accept_always h.0).holds (ev, a') h.1)
+
+pub Accept-mono : {p q : Profile} {r : Regs} {a : Apic} {e : Accepted} {b : Apic}
+    → (Profile.allows p earlierVectorFirst ≡ true → Profile.allows q earlierVectorFirst ≡ true)
+    → Accept p r a e b
+    → Accept q r a e b
+Accept-mono le (external v x y z) = external v x y z
+Accept-mono le (earlier u v w x y z j k) = earlier u v (le w) x y z j k
+Accept-mono le (spurious x y z) = spurious x y z
+Accept-mono le (extInt v x y) = extInt v x y
+Accept-mono le (nmi x y) = nmi x y
+Accept-mono le (user x y) = user x y
+Accept-mono le (init x y) = init x y
+Accept-mono le (ignoredInit w x y z) = ignoredInit w x y z
+Accept-mono le (sipi v x y z) = sipi v x y z
+Accept-mono le (diverted v x) = diverted v x

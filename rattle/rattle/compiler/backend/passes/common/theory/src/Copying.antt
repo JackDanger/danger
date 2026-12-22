@@ -1,0 +1,408 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Specializing, inlining and sweeping. Each copies a body into a new function under a renaming.
+--
+-- The rules say what a copy may do, and a heuristic chooses among them.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, BulkOp, Function, FunctionId, FunctionRef, Intrinsic, Local, Operand,
+    Place, Rvalue, Statement, Ty, VectorOp, abort, addr, address_of, align_from, align_of, arm,
+    assign, block, bulk, call, copy, distance, each_lane, exit, function_pointer, funnel_shl,
+    funnel_shr, intrinsic, is_same, label, load, local_types, loop, masked_store, offset, operand,
+    otherwise, return, scatter, size_from, size_of, skip, store, switch, thread_local_pointer,
+    transmute, unreachable, variant_at, vector, wide, with_addr, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Matching use Pairs, SameCallee, SamePlace, SameRvalue
+from RattleMirOptimizer.Operands use root_type
+from RattleMirOptimizer.Renaming use
+    Renaming, SameOperand, SameType, known_callee, matching, new_context, old_context
+from RattleMirOptimizer.Vectors use SameVector
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The callee that each new function stands for.
+abbrev pub Instances : Type 0
+Instances = FunctionId → Option Callee
+
+-- The function that is being written.
+pub record Host : Type 0 where
+  pub program : Program  -- as it was before the pass
+  pub instances : Instances
+  pub terms : Environment
+  pub types : List Ty
+
+-- What the copy of a `return` does.
+pub data Returning : Type 0 where
+  to_caller : Returning
+  by_exit : (result : Local) → Returning  -- it leaves the block around an inlined body
+  never : Returning  -- an inlined body with no block returns only at its end
+
+-- A function whose body is being copied into the host.
+pub record Guest : Type 0 where
+  pub terms : Environment
+  pub types : List Ty
+  pub local : Local → Option Local
+  pub is_dead : Local → Bool  -- the copy never reads it
+  pub first : Local  -- its locals' new names start here
+  pub returning : Returning
+
+abbrev pub guest_of :
+    Function
+    → Environment
+    → (Local → Option Local)
+    → (Local → Bool)
+    → (first : Local) → Returning
+    → Guest
+guest_of f terms local is_dead first returning = record {
+  terms = terms;
+  types = local_types f;
+  local = local;
+  is_dead = is_dead;
+  first = first;
+  returning = returning;
+}
+
+abbrev pub read_name : Guest → Local → Option Local
+read_name guest x = cond (guest.is_dead x) none (guest.local x)
+
+abbrev pub names : Host → Guest → Renaming
+names host guest = record {
+  declarations = host.program.declarations;
+  old_terms = guest.terms;
+  new_terms = host.terms;
+  local = read_name guest;
+}
+
+abbrev pub local_type : Context → List Ty → Local → Option Concrete
+local_type context types local = bind (get_elem? types local) (concrete context)
+
+-- The guest's locals get different new names, and keep their types.
+pub record IsPlaced (host : Host) (guest : Guest) : Type 0 where
+  pub in_range : (x y : Local) → guest.local x ≡ some y → guest.first ≤ y
+  pub apart : (x x' y : Local) → guest.local x ≡ some y → guest.local x' ≡ some y → x ≡ x'
+  pub typed : (x y : Local)
+      → x < length guest.types
+      → guest.local x ≡ some y
+      → local_type (old_context (names host guest)) guest.types x
+        ≡ local_type (new_context (names host guest)) host.types y
+
+-- At these generic arguments, a function has these terms and doesn't abort with `type_overflow`.
+pub record Starts (declarations : Declarations) (f : Function) (arguments : List Concrete)
+    (terms : Environment) : Type 0 where
+  pub has_terms : instantiate declarations f.generics arguments ≡ some terms
+  pub has_layouts : can_start (record { declarations = declarations; environment = terms }) f ≡ true
+
+-- A call that is inlined. The callee's locals follow the caller's.
+pub record Inlining (host : Host) (caller : Guest) (name : FunctionRef) : Type 0 where
+  pub callee : Callee
+  pub f : Function
+  pub terms : Environment
+  pub first : Local
+  pub has_block : Bool
+  pub is_named : known_callee (old_context (names host caller)) name ≡ some callee
+  pub is_defined : host.program.functions callee.id ≡ some f
+  pub starts : Starts host.program.declarations f callee.generic_args terms
+  pub is_later :
+      (caller.first ≤ first)
+      × ((x y : Local) → x < length caller.types → caller.local x ≡ some y → y < first)
+
+abbrev pub shifted : Function → Environment → (first : Local) → Returning → Guest
+shifted f terms first = guest_of f terms (λ x. some (first + x)) (λ _. false) first
+
+abbrev pub inlined : {host : Host} {caller : Guest} {name : FunctionRef}
+    → Inlining host caller name
+    → (result : Local) → Guest
+inlined it result = shifted it.f it.terms it.first (cond it.has_block (by_exit result) never)
+
+-- The end of an inlined body. Falling off it faults, so anything may follow.
+pub data Ends (r : Renaming) (result : Local) : (old new : Body) → Type 0 where
+  falls_off : (new : Body) → Ends r result skip new
+  last_return : {a b : Operand} (rest : Body)
+      → SameOperand r a b
+      → Ends r result (return a ⨾ rest) (assign result (operand b) ⨾ skip)
+
+abbrev pub in_block : Bool → Body → Body
+in_block true body = block body ⨾ skip
+in_block false body = body
+
+-- Assigns the arguments to the locals from this one on.
+abbrev pub passing : Local → List Operand → (rest : Body) → Body
+passing _ [] rest = rest
+passing local (argument ∷ others) rest =
+    assign local (operand argument) ⨾ passing (suc local) others rest
+
+abbrev pub is_pure_intrinsic : Intrinsic → Bool
+is_pure_intrinsic (wide _ _) = true
+is_pure_intrinsic funnel_shl = true
+is_pure_intrinsic funnel_shr = true
+is_pure_intrinsic (Intrinsic.select _) = true
+is_pure_intrinsic (Intrinsic.repeat _) = true
+is_pure_intrinsic (transmute _ _) = true
+is_pure_intrinsic offset = true
+is_pure_intrinsic distance = true
+is_pure_intrinsic addr = true
+is_pure_intrinsic with_addr = true
+is_pure_intrinsic _ = false
+
+-- Evaluating it changes nothing and can't abort, though it may fault.
+abbrev pub is_pure : Context → Rvalue → Bool
+is_pure context (load place) = is_some (type_layout context (root_type place))
+is_pure context (address_of place) = is_some (type_layout context (root_type place))
+is_pure context (variant_at place) = is_some (type_layout context (root_type place))
+is_pure context (size_of ty) = is_some (type_layout context ty)
+is_pure context (align_of ty) = is_some (type_layout context ty)
+is_pure _ (function_pointer (FunctionRef.function _ _)) = true
+is_pure _ (function_pointer _) = false
+is_pure _ (intrinsic name _) = is_pure_intrinsic name
+is_pure _ (size_from _) = false
+is_pure _ (align_from _) = false
+is_pure _ (is_same _ _) = false
+is_pure _ (thread_local_pointer _) = false
+is_pure _ _ = true
+
+abbrev pub is_pure_vector : Context → VectorOp → Bool
+is_pure_vector context (each_lane rvalue) = is_pure context rvalue
+is_pure_vector _ (masked_store _ _ _) = false
+is_pure_vector _ (scatter _ _ _) = false
+is_pure_vector _ _ = true
+
+abbrev pub is_skip : Body → Bool
+is_skip skip = true
+is_skip _ = false
+
+abbrev pub are_empty : Arms → Bool
+are_empty (arm _ body rest) = is_skip body && are_empty rest
+are_empty (otherwise body) = is_skip body
+
+-- Neither statement uses a `dyn`'s generic method, which builds tables when it runs.
+abbrev pub AreEarly : (old new : Statement) → Type 0
+AreEarly old new = (late_method old ≡ none) × (late_method new ≡ none)
+
+-- `depth` counts the guest's blocks and loops around the code.
+mutual
+  pub data Copies : Host → Guest → (depth : ℕ) (old new : Body) → Type 0 where
+    copy_nothing : {host : Host} {g : Guest} {depth : ℕ} → Copies host g depth skip skip
+    copy_next : {host : Host} {g : Guest} {depth : ℕ} {s t : Statement} {old new : Body}
+        → AreEarly s t
+        → CopiesStatement host g depth s t
+        → Copies host g depth old new
+        → Copies host g depth (s ⨾ old) (t ⨾ new)
+    -- Both statements want the same table first.
+    copy_late : {host : Host} {g : Guest} {depth : ℕ} {s t : Statement} {old new : Body}
+        → is_some (late_method s) ≡ true
+        → CopiesStatement host g depth s t
+        → Copies host g depth old new
+        → Copies host g depth (s ⨾ old) (t ⨾ new)
+    drop_label : {host : Host} {g : Guest} {depth number : ℕ} {old new : Body}
+        → Copies host g depth old new
+        → Copies host g depth (label number ⨾ old) new
+    drop_assignment :
+        {host : Host} {g : Guest} {depth : ℕ} {x : Local} {e : Rvalue} {old new : Body}
+        → g.is_dead x ≡ true
+        → is_pure (old_context (names host g)) e ≡ true
+        → Copies host g depth old new
+        → Copies host g depth (assign x e ⨾ old) new
+    drop_vector :
+        {host : Host} {g : Guest} {depth : ℕ} {x : Local} {operation : VectorOp} {old new : Body}
+        → g.is_dead x ≡ true
+        → is_pure_vector (old_context (names host g)) operation ≡ true
+        → Copies host g depth old new
+        → Copies host g depth (vector x operation ⨾ old) new
+    drop_cond :
+        {host : Host} {g : Guest} {depth : ℕ} {a : Operand} {on_true on_false old new : Body}
+        → Copies host g depth on_true skip
+        → Copies host g depth on_false skip
+        → Copies host g depth old new
+        → Copies host g depth (Statement.cond a on_true on_false ⨾ old) new
+    drop_switch :
+        {host : Host} {g : Guest} {depth : ℕ} {a : Operand} {arms empty : Arms} {old new : Body}
+        → CopiesArms host g depth arms empty
+        → are_empty empty ≡ true
+        → Copies host g depth old new
+        → Copies host g depth (switch a arms ⨾ old) new
+    join_assignment :
+        {host : Host} {g : Guest} {depth : ℕ} {temporary x y : Local} {e e' : Rvalue}
+        {old new : Body}
+        → AreEarly (assign temporary e) (assign y e')
+        → g.is_dead temporary ≡ true
+        → g.local x ≡ some y
+        → SameRvalue (matching (names host g)) e e'
+        → Copies host g depth old new
+        → Copies host g depth
+            (assign temporary e ⨾ assign x (operand (copy temporary)) ⨾ old)
+            (assign y e' ⨾ new)
+    -- A call states the type of its result, so here the two locals need the same one.
+    join_call :
+        {host : Host} {g : Guest} {depth : ℕ} {temporary x y : Local} {name name' : FunctionRef}
+        {olds news : List Operand} {old new : Body}
+        → AreEarly (call temporary name olds) (call y name' news)
+        → g.is_dead temporary ≡ true
+        → g.local x ≡ some y
+        → get_elem? g.types temporary ≡ get_elem? g.types x
+        → SameCallee (matching (names host g)) name name'
+        → Pairs (SameOperand (names host g)) olds news
+        → Copies host g depth old new
+        → Copies host g depth
+            (call temporary name olds ⨾ assign x (operand (copy temporary)) ⨾ old)
+            (call y name' news ⨾ new)
+    -- So does a vector statement.
+    join_vector :
+        {host : Host} {g : Guest} {depth : ℕ} {temporary x y : Local} {from to : VectorOp}
+        {old new : Body}
+        → g.is_dead temporary ≡ true
+        → g.local x ≡ some y
+        → get_elem? g.types temporary ≡ get_elem? g.types x
+        → SameVector (SameOperand (names host g)) (SameRvalue (matching (names host g))) from to
+        → Copies host g depth old new
+        → Copies host g depth
+            (vector temporary from ⨾ assign x (operand (copy temporary)) ⨾ old)
+            (vector y to ⨾ new)
+    inline_body :
+        {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {name : FunctionRef}
+        {olds news : List Operand} {start ending body last old new : Body}
+        (it : Inlining host g name)
+        → g.local x ≡ some y
+        → Pairs (SameOperand (names host g)) olds news
+        → IsPlaced host (inlined it y)
+        → it.f.body ≡ append start ending
+        → Copies host (inlined it y) 0 start body
+        → Ends (names host (inlined it y)) y ending last
+        → Copies host g depth old new
+        → Copies host g depth
+            (call x name olds ⨾ old)
+            (append (passing it.first news (in_block it.has_block (append body last))) new)
+    inline_return :
+        {host : Host} {g : Guest} {depth : ℕ} {y : Local} {a b : Operand} {old new : Body}
+        → g.returning ≡ by_exit y
+        → SameOperand (names host g) a b
+        → Copies host g depth (return a ⨾ old) (assign y (operand b) ⨾ exit depth ⨾ new)
+
+  pub data CopiesStatement : Host → Guest → (depth : ℕ) (old new : Statement) → Type 0 where
+    copy_assign : {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {e e' : Rvalue}
+        → g.local x ≡ some y
+        → SameRvalue (matching (names host g)) e e'
+        → CopiesStatement host g depth (assign x e) (assign y e')
+    copy_store : {host : Host} {g : Guest} {depth : ℕ} {p q : Place} {a b : Operand}
+        → SamePlace (matching (names host g)) p q
+        → SameOperand (names host g) a b
+        → CopiesStatement host g depth (store p a) (store q b)
+    copy_bulk :
+        {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {op : BulkOp} {olds news : List Operand}
+        → g.local x ≡ some y
+        → Pairs (SameOperand (names host g)) olds news
+        → CopiesStatement host g depth (bulk x op olds) (bulk y op news)
+    copy_vector : {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {old new : VectorOp}
+        → g.local x ≡ some y
+        → SameVector (SameOperand (names host g)) (SameRvalue (matching (names host g))) old new
+        → CopiesStatement host g depth (vector x old) (vector y new)
+    copy_call :
+        {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {old new : FunctionRef}
+        {olds news : List Operand}
+        → g.local x ≡ some y
+        → SameCallee (matching (names host g)) old new
+        → Pairs (SameOperand (names host g)) olds news
+        → CopiesStatement host g depth (call x old olds) (call y new news)
+    -- This turns a method of a known impl into its function.
+    call_directly :
+        {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {old new : FunctionRef}
+        {olds news : List Operand} (callee : Callee)
+        → known_callee (old_context (names host g)) old ≡ some callee
+        → known_callee (new_context (names host g)) new ≡ some callee
+        → g.local x ≡ some y
+        → Pairs (SameOperand (names host g)) olds news
+        → CopiesStatement host g depth (call x old olds) (call y new news)
+    call_instance :
+        {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {old : FunctionRef} {id : FunctionId}
+        {olds news : List Operand} (callee : Callee)
+        → known_callee (old_context (names host g)) old ≡ some callee
+        → host.instances id ≡ some callee
+        → g.local x ≡ some y
+        → Pairs (SameOperand (names host g)) olds news
+        → CopiesStatement host g depth (call x old olds) (call y (FunctionRef.function id []) news)
+    copy_with_storage :
+        {host : Host} {g : Guest} {depth : ℕ} {x y : Local} {s t : Ty} {old new : Body}
+        → g.local x ≡ some y
+        → SameType (names host g) s t
+        → Copies host g depth old new
+        → CopiesStatement host g depth (with_storage x s old) (with_storage y t new)
+    copy_cond : {host : Host} {g : Guest} {depth : ℕ} {a b : Operand} {old new old' new' : Body}
+        → SameOperand (names host g) a b
+        → Copies host g depth old new
+        → Copies host g depth old' new'
+        → CopiesStatement host g depth (Statement.cond a old old') (Statement.cond b new new')
+    copy_switch : {host : Host} {g : Guest} {depth : ℕ} {a b : Operand} {old new : Arms}
+        → SameOperand (names host g) a b
+        → CopiesArms host g depth old new
+        → CopiesStatement host g depth (switch a old) (switch b new)
+    copy_block : {host : Host} {g : Guest} {depth : ℕ} {old new : Body}
+        → Copies host g (suc depth) old new
+        → CopiesStatement host g depth (block old) (block new)
+    copy_loop : {host : Host} {g : Guest} {depth : ℕ} {old new : Body}
+        → Copies host g (suc depth) old new
+        → CopiesStatement host g depth (loop old) (loop new)
+    copy_exit : {host : Host} {g : Guest} {depth levels : ℕ}
+        → levels < depth
+        → CopiesStatement host g depth (exit levels) (exit levels)
+    copy_return : {host : Host} {g : Guest} {depth : ℕ} {a b : Operand}
+        → g.returning ≡ to_caller
+        → SameOperand (names host g) a b
+        → CopiesStatement host g depth (return a) (return b)
+    copy_label : {host : Host} {g : Guest} {depth number : ℕ}
+        → CopiesStatement host g depth (label number) (label number)
+    copy_abort : {host : Host} {g : Guest} {depth : ℕ} {kind : AbortKind}
+        → CopiesStatement host g depth (abort kind) (abort kind)
+    copy_unreachable :
+        {host : Host} {g : Guest} {depth : ℕ} → CopiesStatement host g depth unreachable unreachable
+
+  pub data CopiesArms : Host → Guest → (depth : ℕ) (old new : Arms) → Type 0 where
+    copy_arm :
+        {host : Host} {g : Guest} {depth : ℕ} {keys : List ℕ} {old new : Body} {olds news : Arms}
+        → Copies host g depth old new
+        → CopiesArms host g depth olds news
+        → CopiesArms host g depth (arm keys old olds) (arm keys new news)
+    copy_otherwise : {host : Host} {g : Guest} {depth : ℕ} {old new : Body}
+        → Copies host g depth old new
+        → CopiesArms host g depth (otherwise old) (otherwise new)
+
+abbrev pub host_of : Program → Instances → Function → Environment → Host
+host_of program instances f terms = record {
+  program = program;
+  instances = instances;
+  terms = terms;
+  types = local_types f;
+}
+
+-- `new` at its generic arguments is a copy of `old` at its own.
+pub record CopiesAt (program : Program) (instances : Instances) (old : Function)
+    (arguments : List Concrete) (new : Function) (new_arguments : List Concrete) : Type 0 where
+  pub old_terms : Environment
+  pub new_terms : Environment
+  pub local : Local → Option Local
+  pub is_dead : Local → Bool
+  pub old_starts : Starts program.declarations old arguments old_terms
+  pub new_starts : Starts program.declarations new new_arguments new_terms
+  pub keeps_parameters : (x : Local) → x < length old.parameters → local x ≡ some x
+  pub parts :
+      let host = host_of program instances new new_terms in
+      let guest = guest_of old old_terms local is_dead 0 to_caller in
+      Pairs (SameType (names host guest)) old.parameters new.parameters
+      × SameType (names host guest) old.result new.result
+      × IsPlaced host guest
+      × Copies host guest 0 old.body new.body
+
+-- `new` has no generic parameters, and is a copy of `old` at these generic arguments.
+abbrev pub CopiesFunction :
+    Program → Instances → (old : Function) (arguments : List Concrete) (new : Function) → Type 0
+CopiesFunction program instances old arguments new = CopiesAt program instances old arguments new []

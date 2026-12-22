@@ -1,0 +1,370 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing a branch, one arm at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir_optimizer.specs.Control.Arms use
+    ClosesArm, IsWithin, has_open, is_open, written_branch
+from Rattle.mir_optimizer.specs.Control.Points use
+    HasArms, Knows, Reading, arms_of, at_id, at_start, only
+from Rattle.mir_optimizer.specs.Control.Progress use AddsArm, Emits, HasWritten, State, depth_of
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use all_then
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Taming use branch_is_tame, tame_append
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use writes_inside
+from Rattle.mir_optimizer.specs.Lemmas.Control.Emits use same_point
+from Rattle.mir_optimizer.specs.Lemmas.Control.Points use grows_twice, same_points, still
+from Rattle.mir_optimizer.specs.Traversal.Taming use IsTame
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsBranchOf, cond_branch, first_arm, other_arms, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    after_writing, arm_bodies, first_body, keyed_bodies, new_branch, other_bodies, texts,
+    with_bodies
+from Rattle.mir_optimizer.types use
+    passes-control-arms-Arms as Arms, passes-control-arms-Open as Open,
+    passes-control-points-Around as Around, walk-Branch as Branch
+from RattleLanguage.Proofs.Options use All, index_in_bounds
+from RattleLanguage.Syntax use Body, Statement, arm, skip, switch, ◌⨾◌
+from RattleMirOptimizer.Control use
+    Implements, IsBranch, Point, bodies_of, branches, drops_branch, falls, is_cond, is_switch,
+    joins, start_of, with_bodies as with_each
+from RattleMirOptimizer.Copying use are_empty, is_skip
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right,
+    get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-append, length-map, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub after_drop : (list : List A) (count : ℕ) (first default : A) (rest : List A)
+      → drop count list ≡ first ∷ rest
+      → count < length list × (get_or list count default ≡ first) × (drop (suc count) list ≡ rest)
+  after_drop [] zero _ _ _ never = absurd (grind_qf only never)
+  after_drop [] (suc _) _ _ _ never = absurd (grind_qf only never)
+  after_drop (_ ∷ others) zero _ _ _ same = (omega, grind_qf only same, grind_qf only same)
+  after_drop (_ ∷ others) (suc count) first default rest same =
+      let it = after_drop others count first default rest same in (omega only it.0, it.1, it.2)
+
+abbrev TakesArm : Branch → Option Arm → Type 0
+TakesArm it None = arm_bodies it ≡ []
+TakesArm it (Some first) = arm_bodies it ≡ body_of first.body ∷ arm_bodies (other_arms it)
+
+takes_arm : (it : Branch) → TakesArm it (first_arm it)
+takes_arm record { on_true = Some _; .. } = refl
+takes_arm record { on_true = None; keyed = _ ∷ _; .. } = refl
+takes_arm record { on_true = None; keyed = []; otherwise = Some _; .. } = refl
+takes_arm record { on_true = None; keyed = []; otherwise = None; .. } = refl
+
+pub next_arm : (it : Branch) {first : Arm} {rest : Branch}
+    → Some first ≡ first_arm it
+    → rest ≡ other_arms it
+    → arm_bodies it ≡ body_of first.body ∷ arm_bodies rest
+next_arm it {first} is_first is_rest = subst (TakesArm it) (sym is_first) (takes_arm it) ∙ λ i.
+    body_of first.body ∷ arm_bodies (sym is_rest i)
+
+pub no_next_arm : (it : Branch) → None ≡ first_arm it → arm_bodies it ≡ []
+no_next_arm it is_over = subst (TakesArm it) (sym is_over) (takes_arm it)
+
+keyed_arms : (keyed : List Arm) (last : Packed)
+    → bodies_of (arms_with body_of keyed last) ≡ keyed_bodies keyed [ body_of last ]
+keyed_arms [] _ = refl
+keyed_arms (first ∷ rest) last = λ i. body_of first.body ∷ keyed_arms rest last i
+
+pub same_arms : {statement : Statement} {it : Branch}
+    → IsBranchOf statement it
+    → arms_of statement ≡ arm_bodies it
+same_arms (cond_branch _ _ _) = refl
+same_arms (switch_branch it last) = keyed_arms it.keyed last
+
+abbrev nth : List Body → ℕ → Body
+nth arms zero = first_body arms
+nth arms (suc i) = nth (other_bodies arms) i
+
+nth_is : (i : ℕ) (arms : List Body) → get_or arms i skip ≡ nth arms i
+nth_is zero [] = refl
+nth_is zero (_ ∷ _) = refl
+nth_is (suc i) [] = nth_is i []
+nth_is (suc i) (_ ∷ rest) = nth_is i rest
+
+rebuilt : (last : Packed) (keyed : List Arm) (arms : List Body)
+    → with_each (arms_with body_of keyed last) (nth arms) ≡ with_bodies keyed arms
+rebuilt _ [] _ = refl
+rebuilt last (first ∷ rest) arms =
+    λ i. arm first.keys (first_body arms) (rebuilt last rest (other_bodies arms) i)
+
+skipped : (body : Body) → is_skip body ≡ true → body ≡ skip
+skipped skip _ = refl
+skipped _ never = absurd (false≢true never)
+
+both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true a b = grind_qf
+
+all_skipped : (last : Packed) (keyed : List Arm) (arms : List Body)
+    → are_empty (with_bodies keyed arms) ≡ true
+    → (i : ℕ) → i < length (bodies_of (arms_with body_of keyed last))
+    → nth arms i ≡ skip
+all_skipped _ [] arms empty zero _ = skipped (first_body arms) empty
+all_skipped _ [] _ _ (suc i) never = absurd (omega only never)
+all_skipped _ (_ ∷ rest) arms empty zero _ =
+    skipped (first_body arms)
+      (both_true (is_skip (first_body arms)) (are_empty (with_bodies rest (other_bodies arms)))
+        empty).0
+all_skipped last (_ ∷ rest) arms empty (suc i) short =
+    all_skipped last rest (other_bodies arms)
+      (both_true (is_skip (first_body arms)) (are_empty (with_bodies rest (other_bodies arms)))
+        empty).1
+      i (omega only short)
+
+mod _ (n : ℕ) (end next : Point) (blocks exits : ℕ → Point) (arms : List Body) where
+  abbrev EachArm : List Body → Type 0
+  EachArm sources =
+      (i : ℕ)
+      → i < length sources
+      → Implements n end blocks (start_of n (get_or sources i skip) next exits) (get_or arms i skip)
+
+  kept_or_dropped : {statement : Statement} {sources : List Body} {rebuild : (ℕ → Body) → Statement}
+      → IsBranch statement sources rebuild
+      → EachArm sources
+      → (is_empty : Bool) → (is_empty ≡ true → (i : ℕ) → i < length sources → nth arms i ≡ skip)
+      → Implements n end blocks
+          (start_of n (statement ⨾ skip) next exits)
+          (cond is_empty skip (rebuild (nth arms) ⨾ skip))
+  kept_or_dropped {sources} is each = elim [
+    | false ↦ λ _. branches is (nth arms) one
+    | true ↦ λ empty. drops_branch is λ i old found.
+        subst (Implements n end blocks (start_of n old next exits))
+          (empty refl i (index_in_bounds sources i old found)) (one i old found)
+  ]
+    where
+      one : (i : ℕ) (old : Body)
+          → get_elem? sources i ≡ some old
+          → Implements n end blocks (start_of n old next exits) (nth arms i)
+      one i old found =
+          let short = index_in_bounds sources i old found in
+          let same =
+            some-injective (get_or sources i skip) old
+              (sym (get_elem?-eq-get_or sources skip short) ∙ found) in
+          coe 0 1 (j. Implements n end blocks (start_of n (same j) next exits) (nth_is i arms j))
+            (each i short)
+
+  implements_branch : {statement : Statement} {it : Branch}
+      → IsBranchOf statement it
+      → EachArm (arms_of statement)
+      → Implements n end blocks
+          (start_of n (statement ⨾ skip) next exits)
+          (new_branch (operand_of it.test) it arms)
+  implements_branch (cond_branch it on_true on_false) each =
+      let a = is_skip (nth arms 0) in
+      let b = is_skip (nth arms 1) in
+      kept_or_dropped (is_cond (operand_of it.test) (body_of on_true) (body_of on_false)) each
+        (a && b)
+        λ empty. elim [
+          | zero ↦ λ _. skipped (nth arms 0) (both_true a b empty).0
+          | suc zero ↦ λ _. skipped (nth arms 1) (both_true a b empty).1
+          | suc (suc i) ↦ λ never. absurd (omega only never)
+        ]
+  implements_branch (switch_branch it last) each =
+      let test = operand_of it.test in
+      let old = arms_with body_of it.keyed last in
+      let is_empty = are_empty (with_bodies it.keyed arms) in
+      subst
+        (λ new.
+          Implements n end blocks (start_of n (switch test old ⨾ skip) next exits)
+            (cond is_empty skip (switch test new ⨾ skip)))
+        (rebuilt last it.keyed arms)
+        (kept_or_dropped (is_switch test old) each is_empty (all_skipped last it.keyed arms))
+
+mod _ (P : Body → Type 0) where
+  pub none_written : (arms : List Packed) → length arms ≡ 0 → All P (texts arms)
+  none_written [] _ = tt
+  none_written (_ ∷ _) never = absurd omega
+
+  pub holds_of_any :
+      P skip → (arms : List Body) (index : ℕ) → All P arms → P (get_or arms index skip)
+  holds_of_any empty [] _ _ = empty
+  holds_of_any _ (_ ∷ _) zero h = h.0
+  holds_of_any empty (_ ∷ rest) (suc index) h = holds_of_any empty rest index h.1
+
+  pub holds_if_emptied :
+      P skip → (arms : List Body) (index : ℕ) → All P arms → All P (set arms index skip)
+  holds_if_emptied _ [] _ _ = tt
+  holds_if_emptied empty (_ ∷ _) zero h = (empty, h.1)
+  holds_if_emptied empty (_ ∷ rest) (suc index) h = (h.0, holds_if_emptied empty rest index h.1)
+
+written_is_tame : (depth : ℕ) (it : Branch) (arms : List Body) (which : Open)
+    → All (IsTame depth) arms
+    → IsTame depth (written_branch it arms which)
+written_is_tame depth it arms (Open.Only index) h =
+    tame_append depth _ (get_or arms index skip)
+      (branch_is_tame depth (operand_of it.test) it (set arms index skip)
+        (holds_if_emptied (IsTame depth) tt arms index h))
+      (holds_of_any (IsTame depth) tt arms index h)
+written_is_tame depth it arms _ h = branch_is_tame depth (operand_of it.test) it arms h
+
+pub no_arms :
+    {it : State} {around : Around} {sources : List Body} {fall : ℕ} {arms : Arms} {out : Body}
+    → length arms.bodies ≡ 0
+    → IsWithin arms.open_arms 0 × (out ≡ it.out)
+    → HasWritten it (record it { out = out }) around sources fall arms
+no_arms {arms} none_yet (within, same) = record {
+  tame = none_written _ arms.bodies none_yet;
+  same = same;
+  within = rw none_yet within;
+  grows = same_points;
+  marks = λ _ _ it. it;
+  stays = refl;
+  each = λ _ never. absurd (omega only (never, none_yet));
+}
+
+pub adds_arm :
+    {old inside : State} {out : Body} {goes_on : Bool} {before after : Arms} (with_new : Body)
+    (around : Around) (first_point : Option ℕ) (source : Body) (fall : ℕ)
+    → (with_new ≡ skip) × (out ≡ old.out)
+    → ClosesArm before after goes_on inside.out
+    → ((it : Statement)
+        → Knows old.points (HasArms first_point around it)
+        → length before.bodies < length (arms_of it)
+        → get_or (arms_of it) (length before.bodies) skip ≡ source
+        → Emits
+            (record old { out = with_new })
+            inside around.storages
+            (at_start around source)
+            (at_id fall)
+            goes_on)
+    → AddsArm old (record inside { out = out }) around first_point source fall before after
+adds_arm {old} {inside} {goes_on} {before} {after} _ around _ source fall (opens, is_back) closes
+      writes_it first statement rest knows is_next so_far =
+    let count = length before.bodies in
+    let done = texts before.bodies in
+    let (short, is_source, _) = after_drop (arms_of statement) count source skip rest is_next in
+    let it = writes_it statement (still knows so_far.grows) short is_source in
+    let now = closes.adds ∙ λ i. done ++ [ writes_inside it.written opens it.writes i ] in
+    let counted = length-map before.bodies body_of in
+    let longer : length after.bodies ≡ suc count = omega only (ap length now,
+      length-append done [ it.written ], counted, length-map after.bodies body_of) in
+    (record {
+      same = is_back ∙ so_far.same;
+      within = rw longer (closes.within so_far.within);
+      tame =
+          all_then (IsTame (depth_of first)) done it.written now so_far.tame
+            (subst (λ ids. IsTame (length ids) it.written) so_far.stays it.tame);
+      grows = grows_twice so_far.grows it.grows;
+      marks = λ reading blocks covers. so_far.marks reading blocks (it.marks reading blocks covers);
+      stays = it.stays ∙ so_far.stays;
+      each = λ i early reading fits blocks covers end is.
+          let Goal = λ (from to : Body).
+            Implements around.storages end blocks (at_start around from reading) to in
+          let which : i < count ⊎ (count ≡ i) = omega only (early, longer) in
+          let found = ap (λ list. get_or list i skip) now in
+          elim which [
+            | inl earlier ↦
+                subst (Goal (get_or (arms_of statement) i skip))
+                  (sym (
+                    found
+                    ∙ get_or-append done [ it.written ] skip i (omega only (earlier, counted))))
+                  (so_far.each i earlier reading (it.grows.keeps reading fits) blocks
+                    (it.marks reading blocks covers) end
+                    λ was_open.
+                      is (closes.opens i (ap (λ b. b || goes_on && eqb count i) was_open)))
+            | inr same ↦
+                let offset : i - length done ≡ 0 = omega only (same, counted) in
+                let from = sym is_source ∙ ap (λ j. get_or (arms_of statement) j skip) same in
+                let to = sym (
+                  found
+                  ∙ get_or-append_right done [ it.written ] skip i (omega only (same, counted))
+                  ∙ ap (λ j. get_or [ it.written ] j skip) offset) in
+                coe 0 1 (j. Goal (from j) (to j)) (
+                  it.does reading fits blocks covers end
+                    λ is_so. is (closes.opens i (grind_qf only (is_so, same))))
+          ];
+    },
+      longer)
+
+pub writes_branch :
+    {old new : State} {around : Around} {fall : ℕ} {arms : Arms} {statement : Statement}
+    {it : Branch} (out : Body)
+    → IsBranchOf statement it
+    → HasWritten old new around (arms_of statement) fall arms
+    → length arms.bodies ≡ length (arms_of statement)
+    → out ≡ after_writing (written_branch it (texts arms.bodies) arms.open_arms) new.out
+    → Emits old
+        (record new { out = out })
+        around.storages
+        (only around statement)
+        (at_id fall)
+        (has_open arms.open_arms)
+writes_branch {old} {new} {around} {fall} {arms} {statement} {it} _ is so_far all writes = record {
+  written = written_branch it done arms.open_arms;
+  writes = writes ∙ ap (after_writing (written_branch it done arms.open_arms)) so_far.same;
+  grows = so_far.grows;
+  marks = so_far.marks;
+  stays = so_far.stays;
+  tame = written_is_tame (depth_of old) it done arms.open_arms so_far.tame;
+  does = λ reading fits blocks covers end.
+      by_open reading blocks end arms.open_arms
+        λ i short. so_far.each i (omega only (short, all)) reading fits blocks covers;
+}
+  where
+    done : List Body
+    done = texts arms.bodies
+
+    source : Reading → ℕ → Point
+    source reading i = at_start around (get_or (arms_of statement) i skip) reading
+
+    by_open : (reading : Reading) (blocks : ℕ → Point) (end : Point) (which : Open)
+        → ((i : ℕ)
+            → i < length (arms_of statement)
+            → (own : Point) → (is_open which i ≡ true → own ≡ at_id fall reading)
+            → Implements around.storages own blocks (source reading i) (get_or done i skip))
+        → (has_open which ≡ true → end ≡ at_id fall reading)
+        → Implements around.storages end blocks
+            (only around statement reading)
+            (written_branch it done which)
+    by_open reading blocks end (Open.Only index) each if_open =
+        let between = cond (ltb index (length (arms_of statement))) (source reading index) end in
+        let counted : length done ≡ length (arms_of statement) =
+          length-map arms.bodies body_of ∙ all in
+        joins between _ (get_or done index skip)
+          (implements_branch around.storages between _ blocks _ (set done index skip) is λ i short.
+            let Goal = Implements around.storages between blocks (source reading i) in
+            let which : (index ≡ i) ⊎ (index < i ⊎ i < index) = omega only short in
+            elim which [
+              | inl same ↦
+                  subst Goal
+                    (sym (get_or-set_same done index skip skip (omega only (same, short, counted)))
+                      ∙ ap (λ j. get_or (set done index skip) j skip) same)
+                    (same_point around.storages {from = source reading i} {to = between}
+                      (sym λ j.
+                        cond
+                          ((ltb-eq-true_iff index (length (arms_of statement))).1
+                            (omega only (same, short)) j)
+                          (source reading (same j)) end)
+                      between blocks skip falls)
+              | inr other ↦
+                  let differ : index ≢ i = λ same. omega only (same, other) in
+                  subst Goal (sym (get_or-set-ne done index i skip skip differ)) (
+                    each i short between λ same. absurd (differ ((eqb-eq-true_iff index i).0 same)))
+            ])
+          let which : index < length (arms_of statement) ⊎ length (arms_of statement) ≤ index =
+              omega only counted in
+            let at_test = λ (test : Bool). cond test (source reading index) end in
+            elim which [
+              | inl short ↦
+                  same_point around.storages (ap at_test ((ltb-eq-true_iff _ _).1 short)) end blocks
+                    _ (each index short end λ _. if_open refl)
+              | inr late ↦
+                  same_point around.storages (ap at_test ((ltb-eq-false_iff _ _).1 late)) end blocks
+                    _
+                    (subst (Implements around.storages end blocks end)
+                      (sym (get_or-eq_default done skip {n = index} (omega only (late, counted))))
+                      falls)
+            ]
+    by_open _ blocks end _ each if_open =
+        implements_branch around.storages end _ blocks _ done is λ i short. each i short end if_open

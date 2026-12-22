@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Streams whose bytes are in memory. `source` is what a reader has left before a call, and `rest` after it.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.std.specs.System.Io.Streams use
+    Consuming, Done, Giving, Moving, Reading, Writing, count_in, through
+from RattleGenerated.Prelude use Err, Ok
+from RattleOwnership.References use MutValue, RefValue
+from native.List use drop, length, replicate, take
+from std.List use List, [], ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub Stays : {S : Type 0} → Giving S (Unit {0})
+Stays before result after = (result ≡ Ok tt) × (after ≡ before)
+
+-- ---- Reading
+
+abbrev pub Copies : Reading (List ℕ) ℕ
+Copies source old new result rest =
+    (result ≡ Ok (min (length source) (length old)))
+    × (new ≡ take (length old) source ++ drop (length source) old)
+    × (rest ≡ drop (length old) source)
+
+-- The start of the bytes, which is empty only if they are.
+abbrev pub Leads : (front bytes : List ℕ) → Type 0
+Leads front bytes = (back : List ℕ) × (bytes ≡ front ++ back) × (front ≡ [] → back ≡ [])
+
+abbrev pub CopiesFront : Reading (List ℕ) ℕ
+CopiesFront source old new result rest =
+    (front : List ℕ) × Leads front source
+    × Copies front old new result (drop (length old) front)
+    × (rest ≡ drop (count_in result) source)
+
+abbrev pub Fills : Reading (List ℕ) (Unit {0})
+Fills source old new (Ok _) rest =
+    length old ≤ length source
+    × (new ≡ take (length old) source)
+    × (rest ≡ drop (length old) source)
+Fills source old _ (Err error) rest = length source < length old × (error ≡ 0) × (rest ≡ [])
+
+abbrev pub Empties : Reading (List ℕ) ℕ
+Empties source old new result rest =
+    (result ≡ Ok (length source)) × (new ≡ old ++ source) × (rest ≡ [])
+
+-- It takes nothing if the bytes aren't text.
+abbrev pub EmptiesText : Reading (List ℕ) ℕ
+EmptiesText source old new result rest =
+    (IsUtf8 source × Empties source old new result rest)
+    ⊎ (¬ (IsUtf8 source) × (result ≡ Err 0) × (new ≡ old) × (rest ≡ source))
+
+abbrev pub ShowsFront : Giving (List ℕ) (RefValue (List ℕ))
+ShowsFront source (Ok front) rest = Leads front.now source × (rest ≡ source)
+ShowsFront _ (Err _) _ = ⊥
+
+abbrev pub Skips : Consuming (List ℕ)
+Skips source count rest = rest ≡ drop count source
+
+abbrev pub SkipsThrough : (delimiter : ℕ) → Giving (List ℕ) ℕ
+SkipsThrough delimiter source result rest =
+    let count = length (through delimiter source) in
+    (result ≡ Ok count) × (rest ≡ drop count source)
+
+abbrev pub TakesThrough : (delimiter : ℕ) → Reading (List ℕ) ℕ
+TakesThrough delimiter source old new result rest =
+    SkipsThrough delimiter source result rest × (new ≡ old ++ through delimiter source)
+
+-- ---- Writing
+
+abbrev pub Appends : Writing (List ℕ) ℕ
+Appends before bytes result after = (result ≡ Ok (length bytes)) × (after ≡ before ++ bytes)
+
+abbrev pub AppendsAll : Writing (List ℕ) (Unit {0})
+AppendsAll before bytes result after = (result ≡ Ok tt) × (after ≡ before ++ bytes)
+
+-- Whether all of the bytes fit.
+abbrev pub Fit : (bytes : List ℕ) (room : ℕ) → Done → Type 0
+Fit bytes room (Ok _) = length bytes ≤ room
+Fit bytes room (Err error) = room < length bytes × (error ≡ 0)
+
+-- The slice's lender gets the bytes that fit, and then what the rest of it ends as.
+abbrev pub UsesUp :
+    (before : MutValue (List ℕ)) (bytes : List ℕ) (after : MutValue (List ℕ)) → Type 0
+UsesUp before bytes after =
+    (after.old ≡ drop (length bytes) before.old)
+    × (before.new ≡ take (length before.old) bytes ++ after.new)
+
+-- ---- Cursors
+
+pub record Cursor (T : Type 0) : Type 0 where
+  pub inner : T
+  pub pos : ℕ
+
+mod _ {T : Type 0} where
+  abbrev pub at : Cursor T → ℕ → Cursor T
+  at cursor position = record cursor { pos = position }
+
+  -- A read sees the bytes from the position on, and leaves those from the new one on.
+  abbrev pub MovesTo : (holds : T → List ℕ → Type 0) (position : (bytes : List ℕ) → ℕ)
+      → Moving (List ℕ)
+      → Moving (Cursor T)
+  MovesTo holds position Takes before new after =
+      (bytes : List ℕ) × holds before.inner bytes
+      × (after ≡ at before (position bytes))
+      × Takes (drop before.pos bytes) new (drop after.pos bytes)
+
+  -- It moves by the count that the call returns.
+  abbrev pub Advances : (holds : T → List ℕ → Type 0) → Reading (List ℕ) ℕ → Reading (Cursor T) ℕ
+  Advances holds takes before old new result =
+      MovesTo holds (λ _. before.pos + count_in result) (λ source new. takes source old new result)
+        before new
+
+  -- If too little is left, it copies nothing and moves to the end.
+  abbrev pub FillsOrEnds : (holds : T → List ℕ → Type 0) → Reading (Cursor T) (Unit {0})
+  FillsOrEnds holds before old new result =
+      MovesTo holds
+        (λ bytes. elim result as (λ _. ℕ) [ Ok _ ↦ before.pos + length old | Err _ ↦ length bytes ])
+        (λ source new. Fills source old new result) before new
+
+-- As many of the bytes as fit replace those from the position on.
+abbrev pub overwrite : (position : ℕ) (bytes target : List ℕ) → List ℕ
+overwrite position bytes target =
+    take position target
+    ++ (take (length target - position) bytes ++ drop (position + length bytes) target)
+
+abbrev pub WritesWithin :
+    (position : ℕ) (old bytes : List ℕ) (new_position : ℕ) (new : List ℕ) → Type 0
+WritesWithin position old bytes new_position new =
+    (new ≡ overwrite position bytes old)
+    × (new_position ≡ position + min (length bytes) (length old - position))
+
+-- Zeros fill any gap before the position.
+abbrev pub WritesGrowing :
+    (position : ℕ) (old bytes : List ℕ) (new_position : ℕ) (new : List ℕ) → Type 0
+WritesGrowing position old bytes new_position new =
+    (new ≡ overwrite position bytes (old ++ replicate (position + length bytes - length old) 0))
+    × (new_position ≡ position + length bytes)

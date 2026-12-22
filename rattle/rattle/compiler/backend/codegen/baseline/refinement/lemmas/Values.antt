@@ -1,0 +1,700 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values in registers and in bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use bit, bit_count, byte_count, load, stored, test
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, type_size, word_bytes
+from Rattle.x64_refinement.specs.Internal.Codegen use has_sign, int_width, is_narrow, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_bool, a_float, an_int
+pub from Rattle.x64_refinement.specs.Internal.Value.Typing use value_size
+pub from Rattle.x64_refinement.specs.Internal.Value.Words use IsWordSized, Represents, scalar_of
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Processor use Encoding
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use modulo, negative_part, negsuc, pos, positive_part, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Bytes use Bytes, digits, is_inside, number_bytes
+from RattleLanguage.Floats use float_size, forget_nan, is_pattern, some_nan
+from RattleLanguage.Layout use
+    Layout, composite_layout, if_small, layout_of, layout_within, scalar_layout, shape_by
+from RattleLanguage.Layout.Scalars use
+    maybe_nan_layout, maybe_uninit_layout, pattern_bytes, pointer_layout, restricted, unit_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, is_number
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Floats use choices_are_nans, nans_are_choices
+from RattleLanguage.Proofs.Layout use both_true
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use
+    eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, fits_iff, to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, Ty, i128, non_null, raw_pointer, u128
+from RattleLanguage.Target use Target, address_space, little_endian, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, compare_concrete, instance_of, maybe_uninit_of, same_type,
+    scalar, simd_of
+from RattleLanguage.Value use
+    Byte, Provenance, Value, aggregate, any_bytes, bits_type, bool, eqb_Format, eqb_IntTy, fits,
+    float, from_bits, int, max_value, maybe_nan, min_value, no_provenance, ptr, to_bits, uninit,
+    unit, width
+from RattleMemory.Memory use Memory
+from native.Bool use leb, ltb
+from native.Nat use div-div-eq-div-mul, pow-succ'
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What `Extend` leaves in `rax`.
+abbrev pub extend : Scalar → (word : ℕ) → ℕ
+extend kind word =
+    let w = scalar_width kind in
+    cond (is_narrow w)
+      (cond (has_sign kind) (sign_extend (bit_count w) word) (word % 2 ^ bit_count w)) word
+
+pub represents_weaken : {Old New : Provenance → Type 0} (word : ℕ) (value : Value)
+    → ((it : Provenance) → Old it → New it)
+    → Represents Old word value
+    → Represents New word value
+represents_weaken _ (ptr pointer) stays (is_word, is_address, is_public) =
+    (is_word, is_address, stays pointer.provenance is_public)
+represents_weaken _ _ _ represents = represents
+
+pattern_is_word : (format : Format) (bits : ℕ) → is_pattern format bits ≡ true → bits < 2 ^ 64
+pattern_is_word binary32 _ has_pattern = grind_qf only has_pattern
+pattern_is_word binary64 _ has_pattern = grind_qf only has_pattern
+
+pub represents_word : (Public : Provenance → Type 0) (word : ℕ) (value : Value)
+    → Represents Public word value
+    → word < 2 ^ 64
+represents_word _ _ (bool _) represents = grind_qf only represents
+represents_word _ _ (int _ n) represents = omega only (represents.1, modulo-lt (2 ^ 64) omega n)
+represents_word _ _ (float format bits) represents =
+    omega only (represents.1, pattern_is_word format bits represents.0)
+represents_word _ word (maybe_nan format _) represents = pattern_is_word format word represents.0
+represents_word _ _ (ptr _) represents = represents.0
+represents_word _ _ _ never = absurd never
+
+pub size_of_layout : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → type_size declarations ty ≡ layout.size
+size_of_layout _ _ _ =
+    ap λ (found : Option Layout). elim found as (λ _. ℕ) [ some it ↦ it.size | none ↦ 0 ]
+
+mod _ {declarations : Declarations} {value : Value} where
+  pub holds_weaken : {Old New : Encoding} {actual : ℕ → ℕ}
+      → ((it : Byte) (n : ℕ) → Old it n → New it n)
+      → Holds declarations Old value actual
+      → Holds declarations New value actual
+  holds_weaken stays holds = record {
+    layout = holds.layout;
+    nans = holds.nans;
+    bytes = holds.bytes;
+    has_layout = holds.has_layout;
+    encodes = holds.encodes;
+    each = λ i is_inside. stays _ _ (holds.each i is_inside);
+  }
+
+  pub holds_moves : {Stands : Encoding} {old : ℕ → ℕ} (new : ℕ → ℕ)
+      → Holds declarations Stands value old
+      → ((i : ℕ) → i < value_size declarations value → new i ≡ old i)
+      → Holds declarations Stands value new
+  holds_moves {Stands} _ holds same = record {
+    layout = holds.layout;
+    nans = holds.nans;
+    bytes = holds.bytes;
+    has_layout = holds.has_layout;
+    encodes = holds.encodes;
+    each = λ i is_inside.
+        subst⁻¹ (Stands (holds.bytes i))
+          (same i (
+            subst⁻¹ (λ size. i < size)
+              (size_of_layout declarations (type_of value) holds.layout holds.has_layout)
+              is_inside))
+          (holds.each i is_inside);
+  }
+
+-- ## A value's own type
+
+pub eq_of_same_type : (a b : Concrete) → same_type a b ≡ true → a ≡ b
+eq_of_same_type a b = by_decision (compare_concrete a b)
+  where
+    by_decision : (decision : Dec (a ≡ b))
+        → (elim decision as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true
+        → a ≡ b
+    by_decision (yes same) _ = same
+    by_decision (no _) agrees = absurd (cc only agrees)
+
+pub eq_of_eqb_Format : (a b : Format) → eqb_Format a b ≡ true → a ≡ b
+eq_of_eqb_Format binary32 binary32 _ = refl
+eq_of_eqb_Format binary64 binary64 _ = refl
+eq_of_eqb_Format _ _ same = absurd (cc only same)
+
+pub cond_found : {A : Type 0} (test : Bool) (option : Option A) {a : A}
+    → cond test option none ≡ some a
+    → (test ≡ true) × (option ≡ some a)
+cond_found true _ found = (refl, found)
+cond_found false _ found = absurd (cc only found)
+
+abbrev IsOwnType : Value → Concrete → Type 0
+IsOwnType value ty =
+    (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+
+mod _ (target : Target) (nans : ℕ) (bytes : Bytes) where
+  type_of_scalar : (ty : Ty) (value : Value)
+      → bind (scalar_layout target ty) (λ layout. layout.encode nans value) ≡ some bytes
+      → IsOwnType value (scalar ty)
+  type_of_scalar Ty.unit unit _ = inl refl
+  type_of_scalar Ty.bool (bool _) _ = inl refl
+  type_of_scalar raw_pointer (ptr _) _ = inl refl
+  type_of_scalar non_null (ptr _) _ = inr (refl, refl)
+  type_of_scalar (Ty.int ty) (int own n) encodes = inl (
+      ap (λ it. scalar (Ty.int it))
+        (eq_of_eqb_IntTy own ty
+          (both_true target _ _ (only_if_found (eqb_IntTy own ty && fits ty n) _ encodes).0).0))
+  type_of_scalar (Ty.float format) (float own _) encodes = inl (
+      ap (λ it. scalar (Ty.float it))
+        (eq_of_eqb_Format own format (cond_found (eqb_Format own format) _ encodes).0))
+  type_of_scalar (Ty.maybe_nan format) (maybe_nan own none) encodes = inl (
+      ap (λ it. scalar (Ty.maybe_nan it))
+        (eq_of_eqb_Format own format (cond_found (eqb_Format own format) _ encodes).0))
+  type_of_scalar (Ty.maybe_nan format) (maybe_nan own (some _)) encodes = inl (
+      ap (λ it. scalar (Ty.maybe_nan it))
+        (eq_of_eqb_Format own format (cond_found (eqb_Format own format) _ encodes).0))
+  type_of_scalar _ _ encodes = absurd (cc only encodes)
+
+  type_of_bytes : (ty : Concrete) (inner : Layout) (value : Value)
+      → (maybe_uninit_layout ty inner).encode nans value ≡ some bytes
+      → type_of value ≡ maybe_uninit_of ty
+  type_of_bytes ty _ (any_bytes own _) encodes =
+      ap maybe_uninit_of (eq_of_same_type own ty (cond_found (same_type own ty) _ encodes).0)
+  type_of_bytes _ _ _ encodes = absurd (cc only encodes)
+
+  type_of_aggregate : (ty : Concrete) (shape : Shape) (value : Value)
+      → (aggregate_layout target ty shape).encode nans value ≡ some bytes
+      → type_of value ≡ ty
+  type_of_aggregate ty _ (aggregate own _ _) encodes =
+      eq_of_same_type own ty (cond_found (same_type own ty) _ encodes).0
+  type_of_aggregate _ _ _ encodes = absurd (cc only encodes)
+
+type_of_composite :
+    (declarations : Declarations) (ty : Concrete) (layout : Layout) (nans : ℕ) (value : Value)
+    (bytes : Bytes)
+    → composite_layout declarations
+        (λ field. layout_within declarations declarations.limits.max_type_depth field)
+        ty
+      ≡ some layout
+    → layout.encode nans value ≡ some bytes
+    → type_of value ≡ ty
+type_of_composite declarations ty _ nans value bytes has_layout encodes =
+    let (shape, _, same) =
+      bind_found
+        (bind
+          (shape_by declarations
+            (λ field. layout_within declarations declarations.limits.max_type_depth field) ty)
+          (if_small declarations))
+        _ has_layout in
+    type_of_aggregate declarations.target nans bytes ty shape value
+      (ap (λ found. bind found λ (it : Layout). it.encode nans value) same ∙ encodes)
+
+unrestricted :
+    (target : Target) (valid : Option (ℕ × ℕ)) (plain : Layout) (nans : ℕ) (value : Value)
+    (bytes : Bytes)
+    → (restricted target valid plain).encode nans value ≡ some bytes
+    → (own : Bytes) × (plain.encode nans value ≡ some own)
+unrestricted _ none _ _ _ bytes encodes = (bytes, encodes)
+unrestricted _ (some (_, _)) plain nans value _ encodes =
+    let (own, gives, _) = bind_found (plain.encode nans value) _ encodes in (own, gives)
+
+mod _ (declarations : Declarations) (layout : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
+    (encodes : layout.encode nans value ≡ some bytes) where
+  pub type_of_encoded : (ty : Concrete)
+      → layout_of declarations ty ≡ some layout
+      → (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+  type_of_encoded (scalar ty) has_layout =
+      type_of_scalar declarations.target nans bytes ty value
+        (ap (λ found. bind found λ (it : Layout). it.encode nans value) has_layout ∙ encodes)
+  type_of_encoded (maybe_uninit_of ty) has_layout =
+      let (inner, _, same) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth ty) _
+          has_layout in
+      inl (
+        type_of_bytes declarations.target nans bytes ty inner value
+          (ap (λ found. bind found λ (it : Layout). it.encode nans value) same ∙ encodes))
+  type_of_encoded (array_of element count) has_layout = inl (
+      type_of_composite declarations (array_of element count) layout nans value bytes has_layout
+        encodes)
+  type_of_encoded (simd_of lane count) has_layout = inl (
+      type_of_composite declarations (simd_of lane count) layout nans value bytes has_layout
+        encodes)
+  type_of_encoded (instance_of id arguments) has_layout =
+      let ty = instance_of id arguments in
+      let composite =
+        composite_layout declarations
+          (λ field. layout_within declarations declarations.limits.max_type_depth field) ty in
+      let (definition, _, is_instance) = bind_found (declarations.types id) _ has_layout in
+      let (narrowed, has_narrowed, is_hidden) =
+        bind_found
+          (bind composite
+            λ plain. some (restricted declarations.target definition.repr.valid plain))
+          _ is_instance in
+      let (plain, is_composite, is_restricted) = bind_found composite _ has_narrowed in
+      let encoded : Option Layout → Option Bytes =
+        λ found. bind found λ (it : Layout). it.encode nans value in
+      let (own, plain_encodes) =
+        unrestricted declarations.target definition.repr.valid plain nans value bytes
+          (ap encoded is_restricted ∙ ap encoded is_hidden ∙ encodes) in
+      inl (type_of_composite declarations ty plain nans value own is_composite plain_encodes)
+  type_of_encoded _ has_layout = absurd (cc only has_layout)
+
+-- A pointer that isn't null is stored as any other is.
+as_raw_pointer : (target : Target) (nans others : ℕ) (bytes : Bytes) (value : Value)
+    → (pointer_layout target 1).encode nans value ≡ some bytes
+    → (pointer_layout target 0).encode others value ≡ (pointer_layout target 1).encode others value
+as_raw_pointer target _ _ _ (ptr pointer) encodes =
+    let is_in_range =
+      (only_if_found (leb 1 pointer.address && ltb pointer.address (address_space target)) _
+        encodes).0 in
+    let same : leb 0 pointer.address && ltb pointer.address (address_space target)
+        ≡ leb 1 pointer.address && ltb pointer.address (address_space target) =
+      grind_qf only is_in_range in
+    ap
+      (λ test. only_if test (
+        number_bytes target.endianness (pointer_layout target 0).size pointer.address
+          pointer.provenance))
+      same
+as_raw_pointer _ _ _ _ _ _ = refl
+
+-- A value's own type has the layout of any type that it has, except for the null pointer's niche.
+pub own_layout :
+    (declarations : Declarations) (ty : Concrete) (layout : Layout) (nans : ℕ) (value : Value)
+    (bytes : Bytes)
+    → layout_of declarations ty ≡ some layout
+    → layout.encode nans value ≡ some bytes
+    → (own : Layout) × (layout_of declarations (type_of value) ≡ some own)
+      × (own.size ≡ layout.size)
+      × ((others : ℕ) → own.encode others value ≡ layout.encode others value)
+      × ((type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null)))
+own_layout declarations ty layout nans value bytes has_layout encodes =
+    elim (type_of_encoded declarations layout nans value bytes encodes ty has_layout) [
+      | inl same ↦
+          (layout, ap (layout_of declarations) same ∙ has_layout, refl, λ _. refl, inl same)
+      | inr (is_raw, is_non_null) ↦
+          let same : pointer_layout declarations.target 1 ≡ layout =
+            cc only (sym (ap (layout_of declarations) is_non_null) ∙ has_layout) in
+          (pointer_layout declarations.target 0, ap (layout_of declarations) is_raw,
+            ap (λ (it : Layout). it.size) same,
+            λ others.
+              as_raw_pointer declarations.target nans others bytes value
+                (ap (λ (it : Layout). it.encode nans value) same ∙ encodes)
+              ∙ ap (λ (it : Layout). it.encode others value) same,
+            inr (is_raw, is_non_null))
+    ]
+
+-- ## A word's bytes
+
+pub word_bytes-zero : (word : ℕ) → word_bytes word 0 ≡ word % 256
+word_bytes-zero _ = omega
+
+pub word_bytes-suc : (word i : ℕ) → word_bytes word (suc i) ≡ word_bytes (word / 256) i
+word_bytes-suc word i =
+    ap (λ n. word / n % 256) (pow-succ' 256 i)
+    ∙ ap (λ n. n % 256) (sym (div-div-eq-div-mul word 256 (256 ^ i)))
+
+pub digits-word_bytes : (n : ℕ) (provenance : Provenance) (i : ℕ)
+    → digits n provenance i ≡ Byte.byte (word_bytes n i) provenance
+digits-word_bytes n provenance zero = ap (λ it. Byte.byte it provenance) (sym (word_bytes-zero n))
+digits-word_bytes n provenance (suc i) =
+    digits-word_bytes (n / 256) provenance i
+    ∙ ap (λ it. Byte.byte it provenance) (sym (word_bytes-suc n i))
+
+same_digits : (a b a_high b_high : ℕ)
+    → a % 256 + 256 * a_high ≡ b % 256 + 256 * b_high
+    → (a % 256 ≡ b % 256) × (a_high ≡ b_high)
+same_digits _ _ _ _ same = omega only same
+
+pub bytes_of_low_part : (count a b : ℕ)
+    → a % 256 ^ count ≡ b % 256 ^ count
+    → (i : ℕ) → i < count
+    → word_bytes a i ≡ word_bytes b i
+bytes_of_low_part zero _ _ _ _ is_inside = absurd (omega only is_inside)
+bytes_of_low_part (suc count) a b same zero _ =
+    word_bytes-zero a
+    ∙ (same_digits a b _ _ (sym (low_bytes-suc count a) ∙ same ∙ low_bytes-suc count b)).0
+    ∙ sym (word_bytes-zero b)
+bytes_of_low_part (suc count) a b same (suc i) is_inside =
+    word_bytes-suc a i
+    ∙ bytes_of_low_part count (a / 256) (b / 256)
+        (same_digits a b _ _ (sym (low_bytes-suc count a) ∙ same ∙ low_bytes-suc count b)).1 i
+        (omega only is_inside)
+    ∙ sym (word_bytes-suc b i)
+
+pub low_part_of_bytes : (count a b : ℕ)
+    → ((i : ℕ) → i < count → word_bytes a i ≡ word_bytes b i)
+    → a % 256 ^ count ≡ b % 256 ^ count
+low_part_of_bytes zero _ _ _ = omega
+low_part_of_bytes (suc count) a b same =
+    let low = sym (word_bytes-zero a) ∙ same 0 omega ∙ word_bytes-zero b in
+    let high = low_part_of_bytes count (a / 256) (b / 256) λ i is_inside.
+      sym (word_bytes-suc a i) ∙ same (suc i) (omega only is_inside) ∙ word_bytes-suc b i in
+    low_bytes-suc count a
+    ∙ ap (λ n. n + 256 * (a / 256 % 256 ^ count)) low
+    ∙ ap (λ n. b % 256 + 256 * n) high
+    ∙ sym (low_bytes-suc count b)
+
+pub word_bytes-load : (count address i : ℕ) (bytes : ℕ → ℕ)
+    → i < count
+    → word_bytes (load count address bytes) i ≡ bytes (address + i) % 256
+unfolding load
+word_bytes-load zero _ _ _ is_inside = absurd (omega only is_inside)
+word_bytes-load (suc count) address zero bytes _ =
+    rw (word_bytes-zero (load (suc count) address bytes)) grind_qf
+word_bytes-load (suc count) address (suc i) bytes is_inside =
+    let high : load (suc count) address bytes / 256 ≡ load count (address + 1) bytes = omega in
+    let same : address + 1 + i ≡ address + suc i = omega in
+    word_bytes-suc _ i
+    ∙ ap (λ word. word_bytes word i) high
+    ∙ word_bytes-load count (address + 1) i bytes (omega only is_inside)
+    ∙ ap (λ a. bytes a % 256) same
+
+pub word_bytes-stored : (count address word i : ℕ) (bytes : ℕ → ℕ)
+    → i < count
+    → stored count address word bytes (address + i) ≡ word_bytes word i
+unfolding stored
+word_bytes-stored zero _ _ _ _ is_inside = absurd (omega only is_inside)
+word_bytes-stored (suc _) _ _ zero _ _ = grind_qf
+word_bytes-stored (suc count) address word (suc i) bytes is_inside =
+    let is_later : stored (suc count) address word bytes (address + suc i)
+        ≡ stored count (address + 1) (word / 256) bytes (address + 1 + i) =
+      grind_qf only tt in
+    is_later
+    ∙ word_bytes-stored count (address + 1) (word / 256) i bytes (omega only is_inside)
+    ∙ sym (word_bytes-suc word i)
+
+pub word_bytes-low :
+    (low high i : ℕ) → i < 8 → word_bytes (low + 2 ^ 64 * high) i ≡ word_bytes low i
+word_bytes-low _ _ zero _ = omega
+word_bytes-low _ _ (suc zero) _ = omega
+word_bytes-low _ _ (suc (suc zero)) _ = omega
+word_bytes-low _ _ (suc (suc (suc zero))) _ = omega
+word_bytes-low _ _ (suc (suc (suc (suc zero)))) _ = omega
+word_bytes-low _ _ (suc (suc (suc (suc (suc zero))))) _ = omega
+word_bytes-low _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+word_bytes-low _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+word_bytes-low _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) never =
+    absurd (omega only never)
+
+pub word_bytes-high :
+    (low high i : ℕ) → low < 2 ^ 64 → word_bytes (low + 2 ^ 64 * high) (8 + i) ≡ word_bytes high i
+word_bytes-high low high i is_low =
+    let word = low + 2 ^ 64 * high in
+    let shifted : word / 256 / 256 / 256 / 256 / 256 / 256 / 256 / 256 ≡ high = omega only is_low in
+    let later : 8 + i ≡ suc (suc (suc (suc (suc (suc (suc (suc i))))))) = omega only in
+    ap (word_bytes word) later
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ _
+    ∙ word_bytes-suc _ i
+    ∙ ap (λ it. word_bytes it i) shifted
+
+-- ## Scalars
+
+abbrev or_bool : Option Scalar → Scalar
+or_bool (some kind) = kind
+or_bool none = a_bool
+
+abbrev kind_size : Option Scalar → ℕ
+kind_size (some kind) = byte_count (scalar_width kind)
+kind_size none = 0
+
+pub int_size : (ty : IntTy) → IsWordSized ty → width ty / 8 ≡ byte_count (int_width ty)
+int_size u128 never = absurd never
+int_size i128 never = absurd never
+int_size _ _ = refl
+
+pub scalar_of_int : (ty : IntTy) (n : ℤ) (kind : Scalar)
+    → scalar_of (int ty n) ≡ some kind
+    → IsWordSized ty × (an_int ty ≡ kind)
+scalar_of_int u128 _ _ same = absurd (cc only same)
+scalar_of_int i128 _ _ same = absurd (cc only same)
+scalar_of_int _ _ _ same = (tt, cc only same)
+
+pub int_is_scalar : (ty : IntTy) (n : ℤ) → IsWordSized ty → scalar_of (int ty n) ≡ some (an_int ty)
+int_is_scalar u128 _ never = absurd never
+int_is_scalar i128 _ never = absurd never
+int_is_scalar _ _ _ = refl
+
+format_size : (format : Format) → float_size format ≡ byte_count (scalar_width (a_float format))
+format_size binary32 = refl
+format_size binary64 = refl
+
+abbrev int_modulus : IntTy → ℕ
+int_modulus ty = 256 ^ (width ty / 8)
+
+low_part_of_int : (ty : IntTy) (n : ℤ)
+    → IsWordSized ty
+    → modulo n (2 ^ 64) % int_modulus ty ≡ to_bits ty n % int_modulus ty
+low_part_of_int u128 _ never = absurd never
+low_part_of_int i128 _ never = absurd never
+low_part_of_int _ (pos _) _ = omega
+low_part_of_int _ (negsuc _) _ = omega
+
+abbrev ExtendsTo : ℤ → (word : ℕ) → IntTy → Type 0
+ExtendsTo n word ty =
+    word < 2 ^ 64
+    → (negative_part n ≤ negative_part (min_value ty))
+      × (positive_part n ≤ positive_part (max_value ty))
+    → word % int_modulus ty ≡ to_bits ty n % int_modulus ty
+    → extend (an_int ty) word ≡ modulo n (2 ^ 64)
+
+extend_int : (n : ℤ) (word : ℕ) (ty : IntTy) → IsWordSized ty → ExtendsTo n word ty
+unfolding sign_extend
+extend_int _ _ u128 never = absurd never
+extend_int _ _ i128 never = absurd never
+extend_int (pos _) _ _ _ = λ _a _b _c. grind_qf
+extend_int (negsuc _) _ _ _ = λ _a _b _c. grind_qf
+
+extend_float : (format : Format) (word bits : ℕ)
+    → word < 2 ^ 64
+    → is_pattern format bits ≡ true
+    → word % 256 ^ float_size format ≡ bits % 256 ^ float_size format
+    → extend (a_float format) word ≡ bits
+extend_float binary32 _ _ _ has_pattern same = grind_qf only (has_pattern, same)
+extend_float binary64 _ _ is_word has_pattern same = grind_qf only (is_word, has_pattern, same)
+
+eqb_Format_refl : (format : Format) → eqb_Format format format ≡ true
+eqb_Format_refl format = eqb_IntTy_refl (bits_type format)
+
+pattern_is_stored : (format : Format) (word : ℕ)
+    → is_pattern format word ≡ true
+    → (maybe_nan_layout x86_64 format).encode word (forget_nan format word)
+      ≡ pattern_bytes x86_64 format word
+pattern_is_stored format word has_pattern = by_kind (nan_bits format word) refl
+  where
+    by_kind : (has_no_bits : Bool)
+        → nan_bits format word ≡ has_no_bits
+        → (maybe_nan_layout x86_64 format).encode word
+            (maybe_nan format (only_if (not has_no_bits) word))
+          ≡ pattern_bytes x86_64 format word
+    by_kind true is_so =
+        ap (λ it. cond it (pattern_bytes x86_64 format (some_nan format word)) none)
+          (eqb_Format_refl format)
+        ∙ ap (pattern_bytes x86_64 format) (nans_are_choices format word has_pattern is_so)
+    by_kind false is_not =
+        ap
+          (λ it. cond it (cond (nan_bits format word) none (pattern_bytes x86_64 format word)) none)
+          (eqb_Format_refl format)
+        ∙ ap (λ it. cond it none (pattern_bytes x86_64 format word)) is_not
+
+-- A `maybe_nan` is stored as some pattern that stands for it.
+stored_pattern : (format : Format) (nans : ℕ) (bytes : Bytes) (bits : Option ℕ)
+    → (maybe_nan_layout x86_64 format).encode nans (maybe_nan format bits) ≡ some bytes
+    → (word : ℕ) × (pattern_bytes x86_64 format word ≡ some bytes)
+      × (bits ≡ only_if (not (nan_bits format word)) word)
+stored_pattern format nans _ none encodes = (some_nan format nans,
+    (cond_found (eqb_Format format format) _ encodes).1,
+    sym (
+      ap (λ has_no_bits. only_if (not has_no_bits) (some_nan format nans))
+        (choices_are_nans format nans)))
+stored_pattern format _ bytes (some bits) encodes =
+    let (is_stored, is_number) =
+      by_kind (nan_bits format bits) (cond_found (eqb_Format format format) _ encodes).1 in
+    (bits, is_stored, is_number)
+  where
+    by_kind : (has_no_bits : Bool)
+        → cond has_no_bits none (pattern_bytes x86_64 format bits) ≡ some bytes
+        → (pattern_bytes x86_64 format bits ≡ some bytes)
+          × (some bits ≡ only_if (not has_no_bits) bits)
+    by_kind true found = absurd (cc only found)
+    by_kind false found = (found, refl)
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  pub on_x86 : (ty : Ty) → layout_of declarations (scalar ty) ≡ scalar_layout x86_64 ty
+  on_x86 ty = ap (λ target. scalar_layout target ty) is_for_x86
+
+  mod _ (word : ℕ) (value : Value) (layout : Layout)
+      (has_layout : layout_of declarations (type_of value) ≡ some layout) where
+    holds_number : (nans n : ℕ) (provenance : Provenance) (test : Bool)
+        → layout.encode nans value
+          ≡ only_if test (number_bytes little_endian layout.size n provenance)
+        → test ≡ true
+        → word % 256 ^ layout.size ≡ n % 256 ^ layout.size
+        → IsPublic Describes memory provenance
+        → Holds declarations (Encodes Describes memory) value (word_bytes word)
+    holds_number nans n provenance _ encodes passes same is_public = record {
+      layout = layout;
+      nans = nans;
+      bytes = number_bytes little_endian layout.size n provenance;
+      has_layout = has_layout;
+      encodes =
+          encodes
+          ∙ ap (λ test. only_if test (number_bytes little_endian layout.size n provenance)) passes;
+      each = λ i is_inside.
+          subst⁻¹ (λ it. Encodes Describes memory it (word_bytes word i))
+            (digits-word_bytes n provenance i)
+            (bytes_of_low_part layout.size word n same i is_inside, is_public);
+    }
+
+    mod _ (holds : Holds declarations (Encodes Describes memory) value (word_bytes word)) where
+      same_layout : layout ≡ holds.layout
+      same_layout = cc only (sym has_layout ∙ holds.has_layout)
+
+      pub is_encoded : layout.encode holds.nans value ≡ some holds.bytes
+      is_encoded = ap (λ (it : Layout). it.encode holds.nans value) same_layout ∙ holds.encodes
+
+      pub held_number : (n : ℕ) (provenance : Provenance) (test : Bool)
+          → only_if test (number_bytes little_endian layout.size n provenance) ≡ some holds.bytes
+          → (test ≡ true)
+            × (word % 256 ^ layout.size ≡ n % 256 ^ layout.size)
+            × (0 < layout.size → IsPublic Describes memory provenance)
+      held_number n provenance test encodes = ((only_if_found test _ encodes).0,
+          low_part_of_bytes layout.size word n λ i is_inside. (each i is_inside).0,
+          λ has_bytes. (each 0 has_bytes).1)
+        where
+          each : (i : ℕ)
+              → i < layout.size
+              → (word_bytes word i ≡ word_bytes n i) × IsPublic Describes memory provenance
+          each i is_inside =
+              subst (λ it. Encodes Describes memory it (word_bytes word i))
+                (ap (λ (bytes : Bytes). bytes i) (sym (only_if_found test _ encodes).1)
+                  ∙ digits-word_bytes n provenance i)
+                (holds.each i (subst (λ (it : Layout). i < it.size) same_layout is_inside))
+
+  pub scalar_size : (value : Value) (kind : Scalar)
+      → scalar_of value ≡ some kind
+      → value_size declarations value ≡ byte_count (scalar_width kind)
+  scalar_size (bool _) _ same = ap kind_size same
+  scalar_size (int ty n) kind same =
+      let (is_sized, is_kind) = scalar_of_int ty n kind same in
+      int_size ty is_sized ∙ ap (λ it. kind_size (some it)) is_kind
+  scalar_size (float format _) _ same = format_size format ∙ ap kind_size same
+  scalar_size (maybe_nan format _) _ same = format_size format ∙ ap kind_size same
+  scalar_size (ptr _) _ same =
+      size_of_layout declarations (scalar raw_pointer) _ (on_x86 raw_pointer) ∙ ap kind_size same
+  scalar_size _ _ same = absurd (cc only same)
+
+  pub holds_unit : (actual : ℕ → ℕ) → Holds declarations (Encodes Describes memory) unit actual
+  holds_unit _ = record {
+    layout = unit_layout;
+    nans = 0;
+    bytes = λ _. uninit;
+    has_layout = refl;
+    encodes = refl;
+    each = λ _ _. tt;
+  }
+
+  pub holds_of_represents : (word : ℕ) (value : Value)
+      → Represents (IsPublic Describes memory) word value
+      → Holds declarations (Encodes Describes memory) value (word_bytes word)
+  holds_of_represents word (bool b) same =
+      holds_number word (bool b) _ (on_x86 Ty.bool) 0 (bit b) no_provenance true refl refl
+        (ap (λ n. n % 256 ^ 1) same) tt
+  holds_of_represents word (int ty n) (is_in_range, same, is_sized) =
+      holds_number word (int ty n) _ (on_x86 (Ty.int ty)) 0 (to_bits ty n) no_provenance
+        (eqb_IntTy ty ty && fits ty n) refl
+        (ap (λ it. it && fits ty n) (eqb_IntTy_refl ty) ∙ is_in_range)
+        (ap (λ it. it % int_modulus ty) same ∙ low_part_of_int ty n is_sized) tt
+  holds_of_represents word (float format bits) (has_pattern, same) =
+      holds_number word (float format bits) _ (on_x86 (Ty.float format)) 0 bits no_provenance
+        (is_pattern format bits)
+        (ap (λ it. cond it (pattern_bytes x86_64 format bits) none) (eqb_Format_refl format))
+        has_pattern (ap (λ it. it % 256 ^ float_size format) same) tt
+  holds_of_represents word (maybe_nan format bits) (has_pattern, same) =
+      holds_number word (maybe_nan format bits) _ (on_x86 (Ty.maybe_nan format)) word word
+        no_provenance (is_pattern format word)
+        (ap (λ it. (maybe_nan_layout x86_64 format).encode word (maybe_nan format it)) same
+          ∙ pattern_is_stored format word has_pattern)
+        has_pattern refl tt
+  holds_of_represents word (ptr pointer) (is_word, same, is_public) =
+      holds_number word (ptr pointer) _ (on_x86 raw_pointer) 0 pointer.address pointer.provenance
+        (leb 0 pointer.address && ltb pointer.address (256 ^ 8)) refl
+        (grind_qf only (is_word, same)) (ap (λ it. it % 256 ^ 8) same) is_public
+  holds_of_represents _ _ never = absurd never
+
+  -- Any integer, by its bits.
+  pub holds_bits : (ty : IntTy) (bits : ℕ)
+      → bits < 2 ^ width ty
+      → Holds declarations (Encodes Describes memory) (int ty (from_bits ty bits)) (word_bytes bits)
+  holds_bits ty bits is_small =
+      let n = from_bits ty bits in
+      holds_number bits (int ty n) _ (on_x86 (Ty.int ty)) 0 (to_bits ty n) no_provenance
+        (eqb_IntTy ty ty && fits ty n) refl
+        (ap (λ it. it && fits ty n) (eqb_IntTy_refl ty) ∙ fits-from_bits ty bits is_small)
+        (ap (λ it. it % int_modulus ty) (sym (to_bits-from_bits ty bits is_small))) tt
+
+  pub holds_int : (ty : IntTy) (n : ℤ) (word : ℕ)
+      → Holds declarations (Encodes Describes memory) (int ty n) (word_bytes word)
+        ↔ ((fits ty n ≡ true) × (word % 256 ^ (width ty / 8) ≡ to_bits ty n % 256 ^ (width ty / 8)))
+  holds_int ty n word =
+      (λ held.
+          let (passes, same, _) =
+            held_number word (int ty n) _ (on_x86 (Ty.int ty)) held (to_bits ty n) no_provenance
+              (eqb_IntTy ty ty && fits ty n)
+              (is_encoded word (int ty n) _ (on_x86 (Ty.int ty)) held) in
+          ((both_true x86_64 (eqb_IntTy ty ty) _ passes).1, same),
+        λ (is_in_range, same).
+          holds_number word (int ty n) _ (on_x86 (Ty.int ty)) 0 (to_bits ty n) no_provenance
+            (eqb_IntTy ty ty && fits ty n) refl
+            (ap (λ it. it && fits ty n) (eqb_IntTy_refl ty) ∙ is_in_range) same tt)
+
+  pub represents_of_holds : (word : ℕ) (value : Value) (kind : Scalar)
+      → scalar_of value ≡ some kind
+      → word < 2 ^ 64
+      → Holds declarations (Encodes Describes memory) value (word_bytes word)
+      → Represents (IsPublic Describes memory) (extend kind word) value
+  represents_of_holds word value _ is_scalar is_word holds =
+      subst (λ found. Represents (IsPublic Describes memory) (extend (or_bool found) word) value)
+        is_scalar (by_value value is_scalar holds)
+    where
+      by_value : (own : Value) {kind : Scalar}
+          → scalar_of own ≡ some kind
+          → Holds declarations (Encodes Describes memory) own (word_bytes word)
+          → Represents (IsPublic Describes memory) (extend (or_bool (scalar_of own)) word) own
+      by_value (bool b) _ held =
+          grind_qf only
+            (held_number word (bool b) _ (on_x86 Ty.bool) held (bit b) no_provenance true
+              (is_encoded word (bool b) _ (on_x86 Ty.bool) held)).1
+      by_value (int ty n) {kind} has_kind held =
+          let is_sized = (scalar_of_int ty n kind has_kind).0 in
+          let (passes, same, _) =
+            held_number word (int ty n) _ (on_x86 (Ty.int ty)) held (to_bits ty n) no_provenance
+              (eqb_IntTy ty ty && fits ty n)
+              (is_encoded word (int ty n) _ (on_x86 (Ty.int ty)) held) in
+          let is_in_range = (both_true x86_64 (eqb_IntTy ty ty) _ passes).1 in
+          subst⁻¹
+            (λ found.
+              Represents (IsPublic Describes memory) (extend (or_bool found) word) (int ty n))
+            (int_is_scalar ty n is_sized) (is_in_range,
+              extend_int n word ty is_sized is_word ((fits_iff ty n).0 is_in_range) same, is_sized)
+      by_value (float format bits) _ held =
+          let encodes =
+            (cond_found (eqb_Format format format) _
+              (is_encoded word (float format bits) _ (on_x86 (Ty.float format)) held)).1 in
+          let (has_pattern, same, _) =
+            held_number word (float format bits) _ (on_x86 (Ty.float format)) held bits
+              no_provenance (is_pattern format bits) encodes in
+          (has_pattern, extend_float format word bits is_word has_pattern same)
+      by_value (maybe_nan format bits) _ held =
+          let (stored_bits, encodes, stands) =
+            stored_pattern format held.nans held.bytes bits
+              (is_encoded word (maybe_nan format bits) _ (on_x86 (Ty.maybe_nan format)) held) in
+          let (has_pattern, same, _) =
+            held_number word (maybe_nan format bits) _ (on_x86 (Ty.maybe_nan format)) held
+              stored_bits no_provenance (is_pattern format stored_bits) encodes in
+          subst⁻¹ (λ it. Represents (IsPublic Describes memory) it (maybe_nan format bits))
+            (extend_float format word stored_bits is_word has_pattern same) (has_pattern, stands)
+      by_value (ptr pointer) _ held =
+          let (passes, same, is_public) =
+            held_number word (ptr pointer) _ (on_x86 raw_pointer) held pointer.address
+              pointer.provenance (leb 0 pointer.address && ltb pointer.address (256 ^ 8))
+              (is_encoded word (ptr pointer) _ (on_x86 raw_pointer) held) in
+          (is_word, grind_qf only (passes, same, is_word), is_public omega)
+      by_value _ has_kind _ = absurd (cc only has_kind)

@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All that a hash map needs of its table. No client needs these definitions.
+--
+-- The table defines these words, and nothing above it looks inside them:
+--   entries     what it holds, in the order of iteration
+--   room        how many more it takes before it has to grow
+--   IsUsed      a slot has an entry
+--   index_of    which of the entries that is
+--   ahead       the entries that a walk has yet to pass, when it is at a slot; at 0, all of them
+--   Holds       a slot has this entry
+--   Leads       a search for a hash tries a slot
+--
+-- Adding or removing an entry may move all the others.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Traits.Hash use IsFunction
+from Rattle.core.specs.Traits.Iterator.Counted use firsts
+pub from Rattle.std.specs.Collections.HashTable.Layout use
+    Holds, IsUsed, Leads, Raw, ahead, entries, index_of, room
+from Rattle.std.specs.Collections.Hashed use IsMap, Map, lookup
+from Rattle.std.specs.Collections.Hashed.Visiting use Extracting, Progress
+from RattleOwnership.References use MutValue, RefValue
+from native.List use length, set
+from std.Bool use Bool, false, true
+from std.List use Permᴰ, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+mod _ {K V : Type 0} where
+  abbrev pub size : Raw K V → ℕ
+  size raw = length (entries raw)
+
+  abbrev pub IsEmpty : Raw K V → Type 0
+  IsEmpty raw = (entries raw ≡ []) × ((slot : ℕ) (entry : K × V) → Holds raw slot entry → ⊥)
+
+  abbrev pub HasEntry : Raw K V → (slot : ℕ) → K × V → Type 0
+  HasEntry raw slot = HasAt (entries raw) (index_of raw slot)
+
+  abbrev pub borrowed : MutValue (Raw K V) → MutValue (Map K V)
+  borrowed raw = record { old = entries raw.old; new = entries raw.new }
+
+  abbrev pub progress : {F : Type 0} → Raw K V → (slot : ℕ) (test : F) → Progress K V F
+  progress raw slot test = record { map = entries raw; rest = ahead raw slot; test = test }
+
+  abbrev pub extracting :
+      {F : Type 0} → MutValue (Raw K V) → (slot : ℕ) (test : F) → Extracting K V F
+  extracting raw slot test = record { now = progress raw.old slot test; new = entries raw.new }
+
+  -- ---- Hashes
+
+  -- A search finds each entry by a number that its key may hash to.
+  pub record IsHashed {κ} (hash : K → ℕ → Type κ) (raw : Raw K V) : Type κ where
+    pub each : (slot : ℕ) (entry : K × V)
+        → Holds raw slot entry
+        → (number : ℕ) × hash entry.0 number × Leads raw number slot
+
+  -- The key was there before, and whatever led to it still does.
+  abbrev pub IsStillFound : (old new : Raw K V) (slot : ℕ) → K → Type 0
+  IsStillFound old new slot key =
+      (from : ℕ) × (entry : K × V) × Holds old from entry
+      × (entry.0 ≡ key)
+      × ((number : ℕ) → Leads old number from → Leads new number slot)
+
+  pub record KeepsHashes (old new : Raw K V) : Type 0 where
+    pub each : (slot : ℕ) (entry : K × V) → Holds new slot entry → IsStillFound old new slot entry.0
+
+  -- ---- Changes
+
+  pub record KeepsKeys (old new : Raw K V) : Type 0 where
+    pub keys : firsts (entries new) ≡ firsts (entries old)
+    pub hashes : KeepsHashes old new
+
+  pub record Puts (number : ℕ) (entry : K × V) (slot : ℕ) (old new : Raw K V) : Type 0 where
+    pub is_at : HasEntry new slot entry
+    pub moves : Permᴰ (entry ∷ entries old) (entries new)
+    pub hashes : (other : ℕ) (own : K × V)
+        → Holds new other own
+        → ((entry ≡ own) × Leads new number other) ⊎ IsStillFound old new other own.0
+
+  pub record Takes (slot : ℕ) (entry : K × V) (old new : Raw K V) : Type 0 where
+    pub was_at : HasEntry old slot entry
+    pub moves : Permᴰ (entries old) (entry ∷ entries new)
+    pub hashes : KeepsHashes old new
+
+  pub record Writes (slot : ℕ) (before after : K × V) (old new : Raw K V) : Type 0 where
+    pub was_at : HasEntry old slot before
+    pub sets : entries new ≡ set (entries old) (index_of old slot) after
+    pub is_used : IsUsed new slot
+    pub stays : index_of new slot ≡ index_of old slot
+    pub leads : (number other : ℕ) → Leads old number other → Leads new number other
+    pub holds : (other : ℕ) (own : K × V)
+        → Holds new other own
+        → ((after ≡ own) × Holds old other before) ⊎ Holds old other own
+
+  pub record Rehashes {κ} (hash : K → ℕ → Type κ) (old new : Raw K V) : Type κ where
+    pub moves : Permᴰ (entries old) (entries new)
+    pub hashes : IsHashed hash old → IsHashed hash new
+
+  -- ---- Keys with laws
+
+  mod _ (eq : K → K → Bool) (hash : K → ℕ → Type 0) where
+    pub record IsValid (raw : Raw K V) : Type 0 where
+      pub is_map : IsMap eq hash (entries raw)
+      pub is_hashed : IsHashed hash raw
+
+    abbrev pub IsKept : Raw K V → Type 0
+    IsKept raw = IsFunction hash → IsValid raw
+
+    abbrev pub IsNew : Raw K V → (key : K) (number : ℕ) → Type 0
+    IsNew raw key number =
+        hash key number × (IsFunction hash → lookup (entries raw) (eq key) ≡ none)
+
+-- ---- Keys without laws, which closures test and hash
+
+-- A borrowed table with a slot, or with a key and its hash.
+abbrev pub Occupied : (K V : Type 0) → Type 0
+Occupied K V = MutValue (Raw K V) × ℕ
+
+abbrev pub Vacant : (K V : Type 0) → Type 0
+Vacant K V = MutValue (Raw K V) × K × ℕ
+
+mod _ {κ} {K V : Type 0} (gives : RefValue K → Bool → Type κ) where
+  abbrev pub Finds : Raw K V → (slot : ℕ) → K × V → Type κ
+  Finds raw slot entry = HasEntry raw slot entry × gives (record { now = entry.0 }) true
+
+  -- Each key with this number fails the test, by whichever function the table is hashed.
+  pub record Misses (raw : Raw K V) (number : ℕ) : Type κ where
+    pub each : (hash : K → ℕ)
+        → IsHashed (λ key it. it ≡ hash key) raw
+        → (index : ℕ) (entry : K × V)
+        → HasAt (entries raw) index entry
+        → hash entry.0 ≡ number
+        → gives (record { now = entry.0 }) false
+
+  abbrev pub IsEntry :
+      (hash : K → ℕ → Type κ) (key : K) → MutValue (Raw K V) → Occupied K V ⊎ Vacant K V → Type κ
+  IsEntry _ _ raw (inl it) = (it.0 ≡ raw) × (entry : K × V) × Finds raw.old it.1 entry
+  IsEntry hash key raw (inr it) =
+      (it.0.new ≡ raw.new) × (it.1 ≡ key) × hash key it.2 × Misses raw.old it.2 × Rehashes hash raw.old it.0.old

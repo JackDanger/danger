@@ -1,0 +1,742 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A map whose keys are kept in order.
+
+mod block;
+mod building;
+mod by_key;
+mod by_position;
+mod cloning;
+mod edges;
+mod editing;
+mod entry;
+mod equality;
+mod extracting;
+mod fallible;
+mod iter;
+mod key_range;
+mod leaves;
+mod lending;
+mod merging;
+mod methods;
+mod node;
+mod position;
+mod ranges;
+mod raw;
+pub(crate) mod raw_entry;
+mod room;
+mod row;
+mod runs;
+mod search;
+mod shifting;
+mod sifting;
+mod sorted;
+mod walks;
+
+pub use entry::{Entry, OccupiedEntry, VacantEntry};
+pub use extracting::ExtractIf;
+pub(crate) use extracting::Untested;
+pub use iter::{Iter, IterMut, Keys, Range, RangeMut, Values, ValuesMut};
+pub use key_range::{Ends, KeyRange};
+pub(crate) use leaves::{FIRST, LAST};
+pub(crate) use node::MOST;
+pub(crate) use position::Position;
+pub(crate) use raw::RawMap;
+pub(crate) use sorted::Sorted;
+pub(crate) use walks::IntoEntries;
+
+use crate::collections::halves::{Firsts, Seconds};
+use crate::collections::ord_key::ByOrd;
+use crate::collections::{OrdKey, OrdQuery};
+use crate::fmt::{self, Debug, Formatter};
+use crate::vec::Vec;
+use core::clone::ExactClone;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::iter::FusedIterator;
+use core::marker::Model;
+use core::ops::Index;
+
+pub type IntoKeys<K, V> = Firsts<IntoIter<K, V>>;
+pub type IntoValues<K, V> = Seconds<IntoIter<K, V>>;
+
+/// A B-tree.
+#[keyed_by(Ord)]
+pub struct BTreeMap<K: Ord, V> {
+    pub(super) sorted: Sorted<K, V>,
+}
+
+impl<K: Ord, V> Model for BTreeMap<K, V> {
+    ghost Value = { specs.btree.BTreeMap K V };
+    ghost BTreeMap = { λ sorted. sorted.entries };
+}
+
+unsafe impl<#[may_dangle] K: Drop, #[may_dangle] V: Drop> Drop for BTreeMap<K, V>
+where
+    K: Ord,
+{
+    ghost dropped = { λ it. specs.dropping.AllEntries it K-Drop.dropped V-Drop.dropped };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if { specs.dropping.AllEntries self (K-Drop.drop-total_if this-call) (V-Drop.drop-total_if this-call) }
+        panics_only_if { specs.dropping.AnyPanics self (K-Drop.drop-allows this-call) (V-Drop.drop-allows this-call) }
+        spec defaults {
+            record {
+                ends = λ bounds _ it _. ((bounds.0).0 it.0, (bounds.1.0).0 it.1);
+                panics = λ (_, it, _, cause). elim cause [
+                    | inl key ↦ inl (inl (it.0, key))
+                    | inr value ↦ inr (inl (inl (it.1, value)))
+                ];
+            }
+        };
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    #[inline]
+    pub const fn new() -> BTreeMap<K, V>
+        ensures { specs.btree.entries result ≡ [] }
+    {
+        BTreeMap { sorted: Sorted { raw: RawMap::new() } }
+    }
+
+    /// Panics unless the keys ascend.
+    pub(crate) fn from_raw(raw: RawMap<K, V>) -> BTreeMap<K, V>
+        ensures { result ≡ raw.entries }
+        panics_only_if { ¬ (specs.raw_tree.IsValid K-Ord.cmp raw) ⊎ bounds-panic }
+    {
+        core::assert!(raw.is_valid());
+        BTreeMap { sorted: Sorted { raw } }
+    }
+
+    pub(crate) fn into_raw(self) -> RawMap<K, V>
+        ensures { (result.entries ≡ self) × specs.raw_tree.IsValid K-Ord.cmp result }
+    {
+        let BTreeMap { sorted: Sorted { raw } } = self;
+        raw
+    }
+
+    /// Frees an empty map, even if its keys and values can't be dropped.
+    pub fn destroy_empty(self)
+        requires { length (specs.btree.entries self) ≡ 0 }
+    {
+        self.into_raw().destroy_empty();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length (specs.btree.entries self.now) }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+        ensures fits { result < 2 ^ 63 }
+    {
+        self.sorted.raw.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length (specs.btree.entries self.now)) 0 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+    {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn first_key_value(&self) -> Option<(&K, &V)>
+        ensures {
+            elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ]
+            ≡ specs.btree.get_elem? (specs.btree.entries self.now) 0
+        }
+    {
+        self.sorted.raw.first_key_value()
+    }
+
+    #[inline]
+    pub fn last_key_value(&self) -> Option<(&K, &V)>
+        ensures {
+            let all = specs.btree.entries self.now in
+            elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ]
+            ≡ specs.btree.get_elem? all (length all - 1)
+        }
+    {
+        self.sorted.raw.last_key_value()
+    }
+
+    #[inline]
+    pub fn first_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>>
+        ensures { specs.entries.LendsEntry self 0 result }
+    {
+        self.sorted.end_entry(FIRST)
+    }
+
+    #[inline]
+    pub fn last_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>>
+        ensures { specs.entries.LendsEntry self (length (specs.btree.entries self.old) - 1) result }
+    {
+        self.sorted.end_entry(LAST)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, K, V>
+        ensures all { result ≡ specs.walking.all_of (specs.btree.entries self.now) }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+    {
+        self.sorted.raw.iter()
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V>
+        ensures lends { specs.iter.LendsAll self result }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures keys {
+            specs.btree.keys (specs.btree.entries self.new) ≡ specs.btree.keys (specs.btree.entries self.old)
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new }
+    {
+        self.sorted.raw.iter_mut()
+    }
+
+    #[inline]
+    pub fn keys(&self) -> Keys<'_, K, V>
+        ensures all { result ≡ specs.walking.all_of (specs.btree.keys (specs.btree.entries self.now)) }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+    {
+        self.sorted.raw.keys()
+    }
+
+    #[inline]
+    pub fn values(&self) -> Values<'_, K, V>
+        ensures all { result ≡ specs.walking.all_of (specs.btree.values (specs.btree.entries self.now)) }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+    {
+        self.sorted.raw.values()
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V>
+        ensures lends { specs.iter.LendsAll self result }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures keys {
+            specs.btree.keys (specs.btree.entries self.new) ≡ specs.btree.keys (specs.btree.entries self.old)
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new }
+    {
+        ValuesMut(self.iter_mut())
+    }
+
+    #[inline]
+    pub fn into_keys(self) -> IntoKeys<K, V>
+        ensures all { (result.left ≡ specs.btree.entries self) × specs.counted.IsExact result }
+        ensures fits { result.len < 2 ^ 64 }
+    {
+        self.into_raw().into_keys()
+    }
+
+    #[inline]
+    pub fn into_values(self) -> IntoValues<K, V>
+        ensures all { (result.left ≡ specs.btree.entries self) × specs.counted.IsExact result }
+        ensures fits { result.len < 2 ^ 64 }
+    {
+        self.into_raw().into_values()
+    }
+
+    #[inline]
+    pub fn get<Q: OrdQuery>(&self, key: Q) -> Option<&V>
+    where
+        K: OrdKey<Q>,
+        ensures {
+            specs.btree.seen result
+            ≡ specs.btree.lookup (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries self.now)
+        }
+    {
+        self.sorted.raw.get(key)
+    }
+
+    #[inline]
+    pub fn get_mut<Q: OrdQuery>(&mut self, key: Q) -> Option<&mut V>
+    where
+        K: OrdKey<Q>,
+        ensures { specs.btree.Lends K-Ord.cmp self.old self.new (specs.against Q-Ord.cmp K-Borrow.borrowed key) result }
+    {
+        self.sorted.raw.get_mut(key)
+    }
+
+    #[inline]
+    pub fn get_key_value<Q: OrdQuery>(&self, key: Q) -> Option<(&K, &V)>
+    where
+        K: OrdKey<Q>,
+        ensures key {
+            elim result [ Some it ↦ Some it.0.now | None ↦ None ]
+            ≡ specs.btree.lookup_key (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries self.now)
+        }
+        ensures value {
+            elim result [ Some it ↦ Some it.1.now | None ↦ None ]
+            ≡ specs.btree.lookup (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries self.now)
+        }
+    {
+        self.sorted.raw.get_key_value(key)
+    }
+
+    #[inline]
+    pub fn contains_key<Q: OrdQuery>(&self, key: Q) -> bool
+    where
+        K: OrdKey<Q>,
+        ensures { result ≡ specs.btree.has (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.now }
+    {
+        self.get(key).is_some()
+    }
+
+    /// Panics if the range starts above its end, unless the map is empty.
+    #[inline]
+    pub fn range<R: KeyRange<K> + Drop>(&self, range: R) -> Range<'_, K, V>
+        ensures all {
+            result
+            ≡ specs.key_ranges.in_range K-Ord.cmp (specs.btree.entries self.now) (R-KeyRange.start range)
+                (R-KeyRange.end range)
+        }
+        ensures fits { length result < 2 ^ 64 }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.now }
+        panics_only_if {
+            (specs.key_ranges.is_backward K-Ord.cmp (R-KeyRange.start range) (R-KeyRange.end range) ≡ true) ⊎ bounds-panic
+        }
+    {
+        self.sorted.raw.range(&range)
+    }
+
+    /// Panics as `range` does.
+    #[inline]
+    pub fn range_mut<R: KeyRange<K> + Drop>(&mut self, range: R) -> RangeMut<'_, K, V>
+        ensures lends {
+            specs.key_ranges.LendsRange K-Ord.cmp self (R-KeyRange.start range) (R-KeyRange.end range) result.rest
+        }
+        ensures fits { specs.iter.IsCounted result × result.len < 2 ^ 64 }
+        ensures keys {
+            specs.btree.keys (specs.btree.entries self.new) ≡ specs.btree.keys (specs.btree.entries self.old)
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new }
+        panics_only_if {
+            (specs.key_ranges.is_backward K-Ord.cmp (R-KeyRange.start range) (R-KeyRange.end range) ≡ true) ⊎ bounds-panic
+        }
+    {
+        let (start, end) = self.sorted.raw.gaps_of(&range);
+        self.sorted.raw.range_mut_between(start, end)
+    }
+}
+
+impl<K: Ord + Drop, V: Drop> BTreeMap<K, V> {
+    #[partial]
+    #[never_panics]
+    pub(crate) fn from_entries(entries: Vec<(K, V)>) -> BTreeMap<K, V>
+        ensures holds { specs.built.HoldsLasts K-Ord.cmp entries (specs.btree.entries result) }
+        ensures valid { specs.btree.IsValid K-Ord.cmp result }
+    {
+        BTreeMap { sorted: Sorted { raw: RawMap::from_entries(entries) } }
+    }
+
+    /// If the key is present, this keeps the stored key and returns the old value.
+    #[inline]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V>
+        ensures {
+            (result ≡ specs.btree.lookup (K-Ord.cmp key) (specs.btree.entries self.old))
+            × specs.btree.Alters K-Ord.cmp self.old self.new (K-Ord.cmp key) (Some (key, value)) (Some value)
+        }
+        ensures drops { (old : V) → result ≡ Some old → K-Drop.dropped key }
+    {
+        self.sorted.raw.insert(key, value)
+    }
+
+    /// As `insert`, but if memory runs out it gives the entry back, and the map stays as it was. Only a new key
+    /// needs memory.
+    #[inline]
+    pub fn try_put(&mut self, key: K, value: V) -> Result<Option<V>, (K, V)>
+        ensures puts {
+            (old : _) → result ≡ Ok old
+            → (old ≡ specs.btree.lookup (K-Ord.cmp key) (specs.btree.entries self.old))
+              × specs.btree.Alters K-Ord.cmp self.old self.new (K-Ord.cmp key) (Some (key, value)) (Some value)
+        }
+        ensures drops { (old : V) → result ≡ Ok (Some old) → K-Drop.dropped key }
+        ensures refused { (entry : _) → result ≡ Err entry → (entry ≡ (key, value)) × (self.new ≡ self.old) }
+        ensures absent { (entry : _) → result ≡ Err entry → specs.btree.has (K-Ord.cmp key) self.old ≡ false }
+    {
+        self.sorted.raw.try_put(key, value)
+    }
+
+    #[inline]
+    pub fn remove<Q: OrdQuery>(&mut self, key: Q) -> Option<V>
+    where
+        K: OrdKey<Q>,
+        ensures removes {
+            let query = specs.against Q-Ord.cmp K-Borrow.borrowed key in
+            (result ≡ specs.btree.lookup query (specs.btree.entries self.old))
+            × specs.btree.Alters K-Ord.cmp self.old self.new query None None
+        }
+        ensures gone { specs.btree.has (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.new ≡ false }
+        ensures drops {
+            (stored : K) → specs.btree.lookup_key (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.old ≡ Some stored
+            → K-Drop.dropped stored
+        }
+    {
+        self.sorted.raw.remove(key)
+    }
+
+    #[inline]
+    pub fn remove_entry<Q: OrdQuery>(&mut self, key: Q) -> Option<(K, V)>
+    where
+        K: OrdKey<Q>,
+        ensures key {
+            elim result [ Some it ↦ Some it.0 | None ↦ None ]
+            ≡ specs.btree.lookup_key (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries self.old)
+        }
+        ensures removes {
+            let query = specs.against Q-Ord.cmp K-Borrow.borrowed key in
+            (elim result [ Some it ↦ Some it.1 | None ↦ None ] ≡ specs.btree.lookup query (specs.btree.entries self.old))
+            × specs.btree.Alters K-Ord.cmp self.old self.new query None None
+        }
+    {
+        self.sorted.raw.remove_entry(key)
+    }
+
+    #[inline]
+    pub fn pop_first(&mut self) -> Option<(K, V)>
+        ensures { specs.iter.YieldsFirst (specs.btree.entries self.old) result (specs.btree.entries self.new) }
+    {
+        self.sorted.raw.pop_first()
+    }
+
+    #[inline]
+    pub fn pop_last(&mut self) -> Option<(K, V)>
+        ensures { specs.iter.YieldsLast (specs.btree.entries self.old) result (specs.btree.entries self.new) }
+    {
+        self.sorted.raw.pop_last()
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+        ensures { specs.btree.entries self.new ≡ [] }
+        ensures drops { specs.dropping.AllEntries self.old K-Drop.dropped V-Drop.dropped }
+    {
+        *self = BTreeMap::new();
+    }
+
+    pub fn entry(&mut self, key: K) -> Entry<'_, K, V>
+        ensures lends { specs.entries.map_of result ≡ self }
+        ensures is_for { specs.entries.IsFor K-Ord.cmp key result }
+    {
+        self.sorted.entry(key)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[inline]
+    pub fn retain<F: FnMut(&K, &mut V) -> bool + Unconditional + Drop>(&mut self, keep: F)
+        ensures value {
+            (after : F) × specs.sifting.Sifts F-FnMut.post keep self.old self.new after × F-Drop.dropped after
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new }
+    {
+        self.sorted.raw.keep_if(keep);
+    }
+
+    /// Inserts each of the other map's entries.
+    pub fn append(&mut self, other: &mut BTreeMap<K, V>)
+        ensures value {
+            specs.btree.entries self.new
+            ≡ specs.merging.all_inserted K-Ord.cmp (specs.btree.entries self.old) (specs.btree.entries other.old)
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new }
+        ensures empties { specs.btree.entries other.new ≡ [] }
+    {
+        self.sorted.raw.append_by(&mut other.sorted.raw, ByOrd);
+    }
+
+    /// Keeps the entries that are below the key, and returns the others.
+    #[partial]
+    #[never_panics]
+    #[inline]
+    pub fn split_off<Q: OrdQuery>(&mut self, key: Q) -> BTreeMap<K, V>
+    where
+        K: OrdKey<Q>,
+        ensures kept {
+            specs.btree.entries self.new
+            ≡ specs.key_ranges.below (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries self.old)
+        }
+        ensures moved {
+            specs.btree.entries result
+            ≡ specs.key_ranges.not_below (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries self.old)
+        }
+        ensures valid { specs.btree.IsValid K-Ord.cmp self.new × specs.btree.IsValid K-Ord.cmp result }
+    {
+        BTreeMap { sorted: Sorted { raw: self.sorted.raw.split_off(key) } }
+    }
+}
+
+impl<K: Ord + Clone + ExactClone, V: Clone> Clone for BTreeMap<K, V> {
+    ghost is_clone = {
+        λ original clone.
+          specs.clone.AreClones (specs.btree.IsEntryClone K-Clone.is_clone V-Clone.is_clone) original clone
+          × (specs.clone.IsEquality K-Clone.is_clone → specs.clone.IsEquality V-Clone.is_clone → clone ≡ original)
+    };
+    ghost exact = { specs.clone.given (specs.clone.both K-Clone.exact V-Clone.exact) λ each _ _ it. it.1 each.0 each.1 };
+
+    fn clone(&self) -> BTreeMap<K, V> {
+        BTreeMap { sorted: Sorted { raw: self.sorted.raw.duplicate() } }
+    }
+}
+
+/// A map compares and hashes as the list of its entries does.
+impl<K: Ord, V: PartialEq> PartialEq for BTreeMap<K, V> {
+    ghost eq = { specs.btree.map_eq K-PartialEq.eq V-PartialEq.eq };
+
+    fn eq(&self, other: &Self) -> bool {
+        // Starting two walks costs more than comparing a few entries.
+        if let Some(left) = self.sorted.raw.only_leaf()
+            && let Some(right) = other.sorted.raw.only_leaf()
+            && left.len() == right.len()
+        {
+            let (mut index, len) = (0, left.len());
+            while index < len {
+                let (one, another) = (left.at(index), right.at(index));
+                if !K::eq(one.0, another.0) || !V::eq(one.1, another.1) {
+                    return false;
+                }
+                index += 1;
+            }
+            return true;
+        }
+
+        let are_equal = |key: &K, their_key: &K, value: &V, their_value: &V| -> bool
+            ensures { result ≡ (K-PartialEq.eq key.now their_key.now && V-PartialEq.eq value.now their_value.now) }
+        { K::eq(key, their_key) && V::eq(value, their_value) };
+        self.sorted.raw.equals_by(&other.sorted.raw, &are_equal)
+    }
+}
+
+impl<K: Ord, V: Eq> Eq for BTreeMap<K, V> {}
+
+impl<K: Ord, V: PartialOrd> PartialOrd for BTreeMap<K, V> {
+    ghost partial_cmp = { specs.btree.map_partial_cmp K-PartialOrd.partial_cmp V-PartialOrd.partial_cmp };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let (mut ours, mut theirs) = (self.iter(), other.iter());
+        while let Some(one) = ours.next() {
+            let Some(another) = theirs.next() else { return Some(Ordering::Greater) };
+            match one.partial_cmp(&another) {
+                Some(Ordering::Equal) => {}
+                unequal => return unequal,
+            }
+        }
+        Some(if theirs.next().is_none() { Ordering::Equal } else { Ordering::Less })
+    }
+}
+
+impl<K: Ord, V: Ord> Ord for BTreeMap<K, V> {
+    ghost cmp = { specs.btree.map_cmp K-Ord.cmp V-Ord.cmp };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (mut ours, mut theirs) = (self.iter(), other.iter());
+        while let Some(one) = ours.next() {
+            let Some(another) = theirs.next() else { return Ordering::Greater };
+            match one.cmp(&another) {
+                Ordering::Equal => {}
+                unequal => return unequal,
+            }
+        }
+        if theirs.next().is_none() { Ordering::Equal } else { Ordering::Less }
+    }
+}
+
+impl<K: Ord + Hash, V: Hash> Hash for BTreeMap<K, V> {
+    ghost hash = { specs.btree.map_hash K-Hash.hash V-Hash.hash };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        let mut ours = self.iter();
+        while let Some(entry) = ours.next() {
+            K::hash(entry.0, state);
+            V::hash(entry.1, state);
+        }
+    }
+}
+
+impl<K: Ord + Debug, V: Debug> Debug for BTreeMap<K, V> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K: Ord, V> Default for BTreeMap<K, V> {
+    ghost is_default = { λ it. specs.btree.entries it ≡ [] };
+
+    fn default() -> BTreeMap<K, V> {
+        BTreeMap::new()
+    }
+}
+
+impl<K: Ord + Drop, V: Drop, const N: usize> From<[(K, V); N]> for BTreeMap<K, V> {
+    ghost from_gives = { λ items map. specs.built.HoldsLasts K-Ord.cmp items (specs.btree.entries map) };
+
+    #[partial]
+    #[never_panics]
+    fn from(items: [(K, V); N]) -> Self {
+        if N > MOST {
+            return BTreeMap::from_entries(Vec::from(items));
+        }
+        BTreeMap {
+            sorted: Sorted {
+                raw: RawMap::from_few(items, ByOrd),
+            },
+        }
+    }
+}
+
+impl<K: Ord + Drop, V: Drop> Extend<(K, V)> for BTreeMap<K, V> {
+    ghost extend_gives = {
+        λ before after. specs.built.KeepsStored K-Ord.cmp (specs.btree.entries before) (specs.btree.entries after)
+    };
+    ghost extend_one_gives = {
+        λ before item after. specs.btree.Alters K-Ord.cmp before after (K-Ord.cmp item.0) (Some item) (Some item.1)
+    };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = (K, V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        for (key, value) in items {
+            self.insert(key, value);
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut Self, item: (K, V)) {
+        let (key, value) = item;
+        collection.insert(key, value);
+    }
+}
+
+impl<K: Ord + Drop, V: Drop> FromIterator<(K, V)> for BTreeMap<K, V> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> BTreeMap<K, V>
+    where
+        I: IntoIterator<Item = (K, V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        BTreeMap::from_entries(items.into_iter().collect())
+    }
+}
+
+impl<K: Ord + OrdKey<Q>, V, Q: OrdQuery> Index<Q> for BTreeMap<K, V> {
+    type Output = V;
+
+    ghost index_gives = {
+        λ map key value.
+            specs.btree.lookup (specs.against Q-Ord.cmp K-Borrow.borrowed key) (specs.btree.entries map) ≡ Some value
+    };
+
+    /// Panics if the key is missing.
+    fn index(&self, key: Q) -> &V
+        panics_only_if {
+            (specs.btree.has (specs.against Q-Ord.cmp K-Borrow.borrowed key) self.now ≡ false) ⊎ bounds-panic
+        }
+    {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl<'a, K: Ord, V> IntoIterator for &'a mut BTreeMap<K, V> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+
+    ghost into_iter_gives = {
+        λ map made.
+          specs.iter.LendsAll map made × made.len < 2 ^ 64 × (specs.btree.keys map.new ≡ specs.btree.keys map.old)
+    };
+
+    fn into_iter(self) -> IterMut<'a, K, V> {
+        self.iter_mut()
+    }
+}
+
+impl<'a, K: Ord, V> IntoIterator for &'a BTreeMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+
+    ghost into_iter_gives = {
+        λ map made. (made ≡ specs.walking.all_of (specs.btree.entries map.now)) × made.len < 2 ^ 64
+    };
+
+    fn into_iter(self) -> Iter<'a, K, V> {
+        self.iter()
+    }
+}
+
+#[derive(Drop)]
+pub struct IntoIter<K, V> {
+    entries: IntoEntries<K, V>,
+}
+
+impl<K, V> Model for IntoIter<K, V> {
+    ghost Value = { specs.counted.Counted (K × V) };
+    ghost IntoIter = { λ entries. entries };
+}
+
+impl<K: Drop, V: Drop> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+
+    ghost next_gives = { specs.iter.Lifted (specs.counted.WhileExact specs.iter.YieldsFirst) };
+    ghost remaining = { specs.counted.from_first };
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<(K, V)> {
+        self.entries.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.entries.len();
+        (len, Some(len))
+    }
+
+    fn last(mut self) -> Option<(K, V)> {
+        self.next_back()
+    }
+}
+
+impl<K: Drop, V: Drop> FusedIterator for IntoIter<K, V> {}
+
+impl<K: Drop, V: Drop> DoubleEndedIterator for IntoIter<K, V> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.counted.WhileExact specs.iter.YieldsLast) };
+    ghost remaining_back = { specs.counted.from_last };
+
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<(K, V)> {
+        self.entries.next_back()
+    }
+}
+
+impl<K: Drop, V: Drop> ExactSizeIterator for IntoIter<K, V> {
+    ghost len_gives = { λ it len. len ≡ it.len };
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl<K: Ord + Drop, V: Drop> IntoIterator for BTreeMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = IntoIter<K, V>;
+
+    ghost into_iter_gives = {
+        λ map made. (made.left ≡ specs.btree.entries map) × specs.counted.IsExact made × made.len < 2 ^ 64
+    };
+
+    fn into_iter(self) -> IntoIter<K, V> {
+        self.into_raw().into_iter()
+    }
+}

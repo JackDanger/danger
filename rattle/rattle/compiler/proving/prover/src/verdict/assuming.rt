@@ -1,0 +1,426 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The last step for a program that calls foreign code. Its theorem has each import's contract as a hypothesis.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use super::layer::{Layer, layers_of};
+use super::staged::{self, Host, program_path};
+use super::{
+    add_interfaces, add_typing, find_too_deep, find_total_and_relaxed, main_of, mir_of, owners,
+    quoting,
+};
+use crate::code::{antt_name, define_function};
+use crate::instances::{Added, find_added};
+use crate::layers::stack;
+use crate::layouts::explain_untyped;
+use crate::layouts::typing::{header_lists, header_name, header_table};
+use crate::link::routines::{STAND_INS, stand_in_theorem};
+use crate::link::slices::{add_slices, cut_to_slices};
+use crate::link::{code_module, code_of};
+use crate::select::find_missing;
+use crate::target::{all_for_the_build, for_the_build};
+use crate::theorem::foreign::foreign_library;
+use crate::{Error, Prover, Theorem};
+use antt::{Fields, Module, Project, StoredInterface, Term};
+use base::{ItemId, Name};
+use codegen::{Named, Unit};
+use foreign::Crossing;
+use goals::Library;
+use limits::CompilationConfig;
+use mir::{BodyBuf, Function, List, PackedFunction, Statement};
+use quote::{cite, quote_id};
+use statements::list;
+use std::collections::BTreeSet;
+
+/// MIR that meets `main`'s contract, if each import meets its own.
+#[derive(Drop)]
+pub struct ConditionalVerdict {
+    crates: Vec<Unit>,
+    main: ItemId,
+    limits: CompilationConfig,
+    imports: Vec<Import>,
+    axioms: Vec<String>,
+}
+
+#[derive(Drop)]
+pub struct Import {
+    krate: Name,
+    function: Named<PackedFunction>,
+    crossing: Crossing,
+    symbol: Name,
+    text: Name,
+}
+
+impl ConditionalVerdict {
+    /// The proved crates' layers, and then the imports' functions.
+    #[total]
+    pub fn crates(&self) -> &[Unit] {
+        self.crates.as_slice()
+    }
+
+    #[total]
+    pub fn main(&self) -> ItemId {
+        self.main
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig {
+        self.limits
+    }
+
+    /// The theorem assumes the contracts of these, and of no others.
+    #[total]
+    pub fn imports(&self) -> &[Import] {
+        self.imports.as_slice()
+    }
+
+    /// Those of the logic that the proofs may use.
+    #[total]
+    pub fn axioms(&self) -> &[String] {
+        self.axioms.as_slice()
+    }
+}
+
+impl Import {
+    /// It calls the import's adapter. The program that is proved has no MIR at its id.
+    #[total]
+    pub fn function(&self) -> &Named<PackedFunction> {
+        &self.function
+    }
+
+    #[total]
+    pub fn crossing(&self) -> &Crossing {
+        &self.crossing
+    }
+
+    /// The name that the image knows it by.
+    #[total]
+    pub fn symbol(&self) -> &Name {
+        &self.symbol
+    }
+
+    /// Its declaration as written.
+    #[total]
+    pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl Prover {
+    /// Each theorem comes after those of its crate's dependencies. `proved` has each crate's interface.
+    pub fn check_assuming(
+        &self,
+        mut theorems: Vec<Theorem>,
+        proved: &[StoredInterface],
+        main_crate: &str,
+        limits: CompilationConfig,
+    ) -> Result<ConditionalVerdict, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        owners::check_program(&theorems)?;
+        cut_to_slices(&mut theorems);
+        let imports = find_imports(&theorems)?;
+
+        let mut missing = find_missing(&theorems, main_crate);
+        missing.retain(|error| !is_for_an_import(error, &imports));
+        missing.append(&mut find_too_deep(&theorems, limits));
+        missing.append(&mut find_total_and_relaxed(&theorems, main_crate));
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+
+        let stacked = stack(&theorems)?;
+        let added = find_added(&stacked).map_err(|error| vec![error])?;
+        let mut project = self.project();
+        add_interfaces(&mut project, proved);
+        add_slices(&mut project, &theorems, &added, &stacked);
+
+        let stand_ins = add_stand_ins(&mut project, &theorems, &imports);
+        let mut typed: Vec<&Theorem> = theorems.iter().collect();
+        typed.push(&stand_ins);
+        add_typing(&mut project, &typed, limits);
+
+        let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
+        let layers = layers_of(&stacked);
+        quoting::add_all(&mut project, &layers);
+        let program = program_theorem(
+            &theorems, added, &stacked, &layers, &imports, main_crate, limits,
+        );
+        project.add_module(program_path(), program);
+
+        let axioms = match self.check_generated(project) {
+            Ok(it) => it,
+            Err(errors) => return Err(explain_untyped(errors, &typed, limits)),
+        };
+
+        let mut crates = mir_of(layers);
+        let functions = imports.iter().map(|it| it.function.clone()).collect();
+        crates.push(Unit::new(functions, Vec::new()));
+        Ok(ConditionalVerdict {
+            crates,
+            main: main_of(main_crate),
+            limits,
+            imports,
+            axioms,
+        })
+    }
+}
+
+/// Those that the program's MIR or proofs name. antt refuses the link if one is left out.
+#[never_panics]
+fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
+    let (mut named, mut imports, mut errors) = (BTreeSet::new(), Vec::new(), Vec::new());
+    'naming: for theorem in theorems {
+        named.extend(theorem.mir.ids());
+        named.extend(theorem.named.as_slice().iter().copied());
+        named.extend(theorem.used.as_slice().iter().map(|it| it.0));
+    }
+
+    'crates: for theorem in theorems {
+        'foreign: for it in theorem.foreign.as_slice() {
+            if !named.contains(&it.id()) {
+                continue;
+            }
+            let (linkage, text) = it.item();
+            if linkage.is_some() && theorems.iter().any(|user| is_sliced_user(user, it.id())) {
+                let reason = Name::new("a sliced crate calls it");
+                errors.push(Error::NoAxiom(it.name().clone(), reason));
+            } else if let Some((function, bytes)) = linkage
+                && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
+                && let Some(symbol) = crossing.symbol().cloned()
+            {
+                imports.push(Import {
+                    krate: theorem.krate.clone(),
+                    function: Named::new(it.id(), it.name().clone(), function.clone()),
+                    crossing,
+                    symbol,
+                    text: text.clone(),
+                });
+            } else {
+                errors.push(Error::NoAxiom(it.name().clone(), text.clone()));
+            }
+        }
+
+        'assembly: for it in theorem.assembly.as_slice() {
+            if named.contains(&it.id()) {
+                errors.push(Error::NoAxiom(it.name().clone(), Name::new("it is an `asm fn`")));
+            }
+        }
+    }
+    if errors.is_empty() && imports.is_empty() {
+        Err(vec![Error::NoImports])
+    } else if errors.is_empty() {
+        Ok(imports)
+    } else {
+        Err(errors)
+    }
+}
+
+#[never_panics]
+fn is_sliced_user(theorem: &Theorem, id: ItemId) -> bool {
+    theorem.is_sliced && theorem.used.as_slice().iter().any(|it| it.0 == id)
+}
+
+#[never_panics]
+fn is_for_an_import(error: &Error, imports: &[Import]) -> bool {
+    let Error::NotProved(name, _) = error else {
+        return false;
+    };
+    imports
+        .iter()
+        .any(|it| it.function.name().as_str() == name.as_str())
+}
+
+/// Adds a crate that gives the imports their types. Only its type check reads this theorem.
+fn add_stand_ins(project: &mut Project, theorems: &[Theorem], imports: &[Import]) -> Theorem
+    panics_only_if { AnttMayPanic }
+{
+    let (mut src, mut headers) = (Module::new(), Module::new());
+    let (mut functions, mut defined) = (Vec::new(), Vec::new());
+    headers.take_level();
+
+    for it in imports {
+        let id = it.function.id();
+        let name = Name::from_string(format!("import-{}", functions.len()));
+        let function = Named::new(id, name, without_body(it.function.item()));
+        define_function(&mut src, &function);
+        functions.push(function);
+
+        headers.pass_on(
+            &Library::Headers.path(it.krate.as_str()),
+            &Name::from_string(header_name("function", id)),
+        );
+        'crates: for theorem in theorems {
+            defined.extend(
+                theorem
+                    .headers
+                    .as_slice()
+                    .iter()
+                    .find(|own| own.id() == id)
+                    .cloned(),
+            );
+        }
+    }
+
+    let mir = Unit::new(functions, Vec::new());
+    let (lists, named) = header_lists(STAND_INS, &mir, &defined);
+    let table = header_table(STAND_INS, &[], &mir, &defined);
+    let code = code_module(code_of(STAND_INS, &[], &mir), lists, table);
+    project.add_module(Library::Src.path(STAND_INS), src);
+    project.add_module(Library::Headers.path(STAND_INS), headers);
+    project.add_module(Library::Code.path(STAND_INS), code);
+    stand_in_theorem(mir, named)
+}
+
+#[never_panics]
+fn without_body(function: &PackedFunction) -> PackedFunction {
+    let (header, mut body) = (function.get(), BodyBuf::new());
+    body.push(&Statement::Unreachable);
+    PackedFunction::new(&Function {
+        generics: header.generics,
+        parameters: header.parameters,
+        result: header.result,
+        variables: List::empty(),
+        entry: header.entry,
+        body: body.as_body(),
+    })
+}
+
+#[never_panics]
+fn program_theorem(
+    theorems: &[Theorem],
+    added: Vec<Added>,
+    stacked: &[&Theorem],
+    layers: &[Layer],
+    imports: &[Import],
+    main_crate: &str,
+    limits: CompilationConfig,
+) -> Module {
+    let mut program = Module::new();
+    program.take_level();
+
+    define_axioms(&mut program, theorems, &added, stacked, imports, limits);
+
+    let host = Host {
+        limits,
+        has_routines: false,
+        has_imports: true,
+    };
+    staged::define_crates(&mut program, theorems, added);
+    let proof = staged::is_verified(&mut program, stacked, main_crate, &host);
+    let about = Term::lambda("code", statement(Term::Innermost(2), main_crate, limits));
+    let proof = Term::lambda("foreign", Term::lambda("axioms", proof));
+    let carried = quoting::carry(&mut program, layers, about, proof);
+    all_for_the_build(&mut program);
+
+    let stated = statement(quoting::code(layers), main_crate, limits);
+    program.define_opaque(
+        "theorem",
+        for_the_build(stated),
+        for_the_build(carried),
+        None,
+    );
+    program
+}
+
+/// `Axioms foreign` is a record, which says of each import that it keeps its contract.
+#[never_panics]
+fn define_axioms(
+    program: &mut Module,
+    theorems: &[Theorem],
+    added: &[Added],
+    stacked: &[&Theorem],
+    imports: &[Import],
+    limits: CompilationConfig,
+) {
+    let host = || cite("RattleLinuxHost", "Host", "linux_host").apply(staged::quote_limits(limits));
+    let (mut contracts, mut fields, mut each) = (
+        Vec::new(),
+        Fields::Empty,
+        Term::record_value(Fields::Empty),
+    );
+    for it in imports.iter().rev() {
+        let (krate, name) = (it.krate.as_str(), antt_name(it.function.name()));
+        let (field, contract) = (
+            format!("{krate}-{name}"),
+            || { Term::global(&foreign_library(krate), &name) },
+        );
+        let keeps = verified("Keeps")
+            .apply(host())
+            .apply(own("contents"))
+            .apply(Term::Innermost(0))
+            .apply(contract());
+        contracts.insert(0, contract());
+        fields = Fields::cons(&field, keeps, fields);
+        each = Term::pair(Term::project(Term::Innermost(0), &field), each);
+    }
+
+    let linked: Vec<&Theorem> = theorems.iter().collect();
+    let contents = linking("contents_of").apply(staged::staged_crates(stacked));
+    program.define("contents", goals::linking("Contents"), contents, None);
+    let axioms = staged::with_all_parts(
+        &linked,
+        added,
+        Term::lambda("foreign", Term::RecordType(Box::new(fields))),
+    );
+    program.define("Axioms", verified("Assumption"), axioms, None);
+
+    // The link takes them as a list.
+    let ty = staged::list_type(statements::logic("FunctionContract"));
+    program.define(
+        "assumed",
+        ty,
+        staged::with_all_parts(&linked, added, list(contracts)),
+        None,
+    );
+    let are_enough = linking("AreEnough")
+        .apply(own("Axioms"))
+        .apply(host())
+        .apply(own("contents"))
+        .apply(own("assumed"));
+    program.define_opaque(
+        "are_enough",
+        are_enough,
+        Term::lambda("foreign", Term::lambda("axioms", each)),
+        None,
+    );
+}
+
+/// `(foreign : ForeignCode) → Axioms foreign → IsVerifiedBeside foreign`, of `IsVerified`'s arguments.
+#[never_panics]
+fn statement(code: Term, main_crate: &str, limits: CompilationConfig) -> Term {
+    let contracts = statements::Library::Contracts.path(main_crate);
+    let is_verified = verified("IsVerifiedBeside")
+        .apply(Term::Innermost(1))
+        .apply(staged::target())
+        .apply(staged::quote_limits(limits))
+        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
+        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(code)
+        .apply(quote_id(main_of(main_crate)))
+        .apply(Term::global(&contracts, "main-guarantee"));
+    let given = Term::pi(
+        "axioms",
+        own("Axioms").apply(Term::Innermost(0)),
+        is_verified,
+    );
+    Term::pi("foreign", verified("ForeignCode"), given)
+}
+
+#[never_panics]
+fn own(name: &str) -> Term {
+    Term::global(&program_path(), name)
+}
+
+#[never_panics]
+fn verified(name: &str) -> Term {
+    cite("RattleForeign", "Verified", name)
+}
+
+#[never_panics]
+fn linking(name: &str) -> Term {
+    cite("RattleForeign", "Linking", name)
+}

@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Typed initializers, the constants that they are folded to, and a program to run them in.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.body.specs.Erasure use LangItems, erase, erase_table
+from Rattle.body.specs.Lowering use lower_function
+from Rattle.body.specs.Syntax use
+    Body, Declaration, Function, Home, Place, Site, Statement, assign, borrow, borrow_static, call,
+    cast, constant, construct, deref, drop, function, in_local, method, move, on_stack, reborrow,
+    repeat, return, scope, seq, skip, take, to_pointer, to_slice, to_table, variable, write
+from Rattle.body.specs.Types use
+    Arguments, Parameter, Table, Term, Ty, array, dyn, function_type, impl, named, number, pointer,
+    reference, scalar, shared, static, type_parameter, unique
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleMachineTests.Build use at, copy_of, fn, generic_fn, over, program as mir_program, ◌≔◌
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub from_sized : ℕ
+from_sized = 2
+
+-- Impl 0 drops a pair, 1 is the library's coercion to `&dyn`, and 2 a crate's to `Box<dyn>`.
+abbrev pub lang : LangItems
+lang = record {
+  drop = 0;
+  future = 1;
+  ref_slice = 1;
+  mut_slice = 2;
+  ref_dyn = 3;
+  mut_dyn = 4;
+  box_dyn = 5;
+  bare_pointers = [ 6 ];
+  vectors = [];
+  is_packed = λ _. false;
+  free_dyn = 9;
+  own_method = λ id _. some (id + 1);
+  intrinsics = λ _. none;
+}
+
+abbrev given : List Ty → Arguments
+given terms = record { lifetimes = []; terms = terms }
+
+abbrev site : Site
+site = record { start = 0; length = 0; name = "" }
+
+abbrev steps : List Statement → Body
+steps [] = skip
+steps (first ∷ rest) = seq site first (steps rest)
+
+abbrev below : {A : Type 0} → ℕ → List A → List ℕ
+below _ [] = []
+below next (_ ∷ rest) = next ∷ below (next + 1) rest
+
+-- All its variables are in one scope.
+abbrev initializer :
+    List Parameter
+    → List Term
+    → (result : Ty) (variables : List (Home × Ty)) (flagged : List Place) → List Statement
+    → Function
+initializer parameters terms result variables flagged body = record {
+  table = record {
+    lifetimes = [];
+    parameters = parameters;
+    outlives = [];
+    terms = terms;
+    in_mir = length terms;
+  };
+  parameter_count = 0;
+  result = result;
+  variables =
+      map
+        (λ (it : Home × Ty). record {
+          site = site;
+          ty = it.1;
+          is_mutable = true;
+          is_pinned = false;
+          home = it.0;
+        })
+        variables;
+  flagged = flagged;
+  must_move = [];
+  body = steps [ scope (below 0 variables) (steps body) ];
+}
+
+abbrev pub byte : Mir.Ty
+byte = Mir.int Mir.u8
+
+-- `{ let a = Pair(7, &OTHER); a }`, with a drop of `a` after the move.
+abbrev pub pair : (flagged : List Place) → Function
+pair flagged =
+    initializer [] [ scalar byte, reference static shared 0, named 0 (given []), impl 0 (given []) ]
+      2 [ (in_local, 1), (in_local, 2), (on_stack, 2), (in_local, 2) ] flagged
+      [ assign 0 (borrow_static 1), assign 1 (construct 0 [ constant 0 7, move 0 ]),
+        write (variable 2) (move 1), assign 3 (take (variable 2)), drop (variable 2) 3,
+        return (move 3) ]
+
+-- `[1; length]` as a `[u8; 2]`. Entry 1 is the number 2, and entry 2 the number 3.
+abbrev pub ones : (its_length : Ty) → Function
+ones its_length =
+    initializer [] [ scalar byte, number 2, number 3, array 0 1 ] 3 [ (in_local, 3) ] []
+      [ assign 0 (repeat (constant 0 1) its_length), return (move 0) ]
+
+-- `{ let m: &mut [u8] = &mut *(4096 as *mut [u8; 2]); m }` as a `&[u8]`.
+abbrev pub lent : Function
+lent =
+    initializer [] [ scalar byte, number 2, array 0 1, named 2 (given [ 0 ]), named 1 (given [ 0 ]),
+        reference static unique 2, pointer true 2, scalar Mir.usize ]
+      4 [ (in_local, 6), (in_local, 5), (in_local, 3), (in_local, 4) ] []
+      [ assign 0 (cast (constant 7 4096)), assign 1 (borrow unique (deref (variable 0) 2)),
+        assign 2 (to_slice (move 1) 1), assign 3 (reborrow (variable 2)), return (move 3) ]
+
+abbrev dyn_terms : List Term
+dyn_terms = [ scalar byte, reference static shared 0, dyn [] static, named 6 (given [ 0, 2 ]),
+    impl 7 (given []), named 3 (given [ 2 ]), impl 1 (given [ 0, 2 ]), named 0 (given []),
+    named 5 (given [ 2 ]), impl 2 (given [ 0, 2 ]) ]
+
+-- `&OTHER` as a `&dyn Trait`.
+abbrev pub object : Function
+object =
+    initializer [] dyn_terms 5 [ (in_local, 1), (in_local, 3), (in_local, 5) ] []
+      [ assign 0 (borrow_static 1), assign 1 (to_table 4 []),
+        call 2 (method 6 from_sized 0 (given [])) [ move 0, move 1 ], return (move 2) ]
+
+-- `Pair(7, &OTHER)` as a `Box<dyn Trait>`.
+abbrev pub boxed : Function
+boxed =
+    initializer [] dyn_terms 8 [ (in_local, 1), (in_local, 7), (in_local, 3), (in_local, 8) ] []
+      [ assign 0 (borrow_static 1), assign 1 (construct 0 [ constant 0 7, move 0 ]),
+        assign 2 (to_table 4 []), call 3 (method 9 from_sized 0 (given [])) [ move 1, move 2 ],
+        return (move 3) ]
+
+-- `show::<T>` as a `fn()`.
+abbrev pub generic : Function
+generic =
+    initializer [ type_parameter "T" ] [ scalar Mir.unit, function_type 0 [] 1 ] 2 [ (in_local, 2) ]
+      [] [ assign 0 (to_pointer (function 8 (given [ 0 ]))), return (move 0) ]
+
+-- `bits` as a `u8`.
+abbrev pub literal : (bits : ℕ) → Function
+literal bits = initializer [] [ scalar byte ] 0 [] [] [ return (constant 0 bits) ]
+
+-- It calls itself, and then returns 5.
+abbrev pub endless : Function
+endless =
+    initializer [] [ scalar byte ] 0 [ (in_local, 0) ] []
+      [ call 0 (function 0 (given [])) [], return (constant 0 5) ]
+
+-- It has static 2 overwritten, and then returns 5.
+abbrev pub meddling : Function
+meddling =
+    initializer [] [ scalar byte, scalar Mir.unit ] 0 [ (in_local, 1) ] []
+      [ call 0 (function 5 (given [])) [], return (constant 0 5) ]
+
+-- ## Constants
+
+abbrev pub aggregate : (term : ℕ) → List Mir.Constant → Mir.Constant
+aggregate term fields =
+    Mir.aggregate_constant (Mir.generic term) 0 (elim fields as (λ _. Mir.Constants) [
+      | [ a, b ] ↦ Mir.next_constant a (Mir.next_constant b Mir.no_constants)
+      | [ a, b, c ] ↦
+          Mir.next_constant a (Mir.next_constant b (Mir.next_constant c Mir.no_constants))
+      | _ ↦ Mir.no_constants
+    ])
+
+abbrev pub small : ℕ → Mir.Constant
+small = Mir.scalar_constant byte
+
+abbrev pub address_of : (id : ℕ) → Mir.Constant
+address_of id = Mir.static_constant id 0
+
+-- With the terms and the type that the statement asks for.
+abbrev pub holding : Function → Mir.Constant → Mir.Static
+holding f initial = record {
+  id = 0;
+  terms = map (λ _. Mir.type_term Mir.unit) f.table.parameters ++ (erase_table lang f.table).terms;
+  type = erase lang f.table f.result;
+  initial = initial;
+  writable = false;
+}
+
+-- ## The program
+
+abbrev struct : (parameter_count : ℕ) → List Mir.Ty → Mir.TypeDefinition
+struct count fields = record {
+  generics = over count [];
+  variants = [ fields ];
+  repr = Mir.default_repr;
+  hides_niche = false;
+}
+
+abbrev other : (id : ℕ) → Mir.Static
+other id = record { id = id; terms = []; type = byte; initial = small 9; writable = true }
+
+abbrev panics : Mir.Function
+panics = fn [ Mir.non_null ] Mir.unit [] λ _. Mir.abort Mir.user_abort ⨾ Mir.skip
+
+-- The next three are the library's, as `tests/statics/stdout` has them.
+
+abbrev scratch : List Mir.Ty
+scratch = [ Mir.usize, Mir.int Mir.u32, Mir.unit, Mir.raw_pointer, Mir.non_null, Mir.non_null ]
+
+abbrev coercion : (object : ℕ) → Mir.Body → Mir.Function
+coercion object body = record {
+  generics = over 2 [ Mir.named_term object [ 1 ], Mir.type_term Mir.non_null ];
+  parameters = [ Mir.non_null, Mir.non_null ];
+  result = Mir.generic 2;
+  variables =
+      [ Mir.generic 2, Mir.generic 2, Mir.generic 2, Mir.generic 2, Mir.non_null, Mir.non_null,
+        Mir.non_null, Mir.non_null ]
+      ++ scratch;
+  body =
+      6 ≔ copy_of 0
+      ⨾ 7 ≔ copy_of 1
+      ⨾ 5 ≔ Mir.construct (Mir.generic 2) 0 [ Mir.copy 6, Mir.copy 7 ]
+      ⨾ body;
+}
+
+-- `from_sized` to a `&dyn`.
+abbrev pub joins : (object : ℕ) → Mir.Function
+joins object =
+    coercion object
+      (4 ≔ copy_of 5 ⨾ 3 ≔ copy_of 4 ⨾ 2 ≔ copy_of 3 ⨾ Mir.return (Mir.copy 2) ⨾ Mir.skip)
+
+abbrev again : (to from : Mir.Local) → Mir.Body → Mir.Body
+again to from rest =
+    9 ≔ Mir.extract (Mir.copy from) 0 1
+    ⨾ 8 ≔ Mir.extract (Mir.copy from) 0 0
+    ⨾ to ≔ Mir.construct (Mir.generic 2) 0 [ Mir.copy 8, Mir.copy 9 ]
+    ⨾ rest
+
+-- `from_sized` to a `&mut dyn`.
+abbrev pub joins_mutably : (object : ℕ) → Mir.Function
+joins_mutably object =
+    coercion object (again 4 5 (again 3 4 (again 2 3 (Mir.return (Mir.copy 2) ⨾ Mir.skip))))
+
+-- `extern_fn_new`.
+abbrev pub wraps : (wrapper marker tuple : ℕ) → Mir.Function
+wraps wrapper marker tuple = record {
+  generics = over 1 [ Mir.named_term wrapper [ 0 ], Mir.named_term marker [ 0 ],
+      Mir.type_term Mir.unit, Mir.named_term tuple [ 3, 0 ] ];
+  parameters = [ Mir.non_null, Mir.generic 2 ];
+  result = Mir.generic 1;
+  variables = [ Mir.generic 1, Mir.non_null, Mir.non_null, Mir.non_null ] ++ scratch;
+  body =
+      3 ≔ Mir.address_of (Mir.field_of (at 0 (Mir.generic 4)) 0 0)
+      ⨾ 2 ≔ Mir.construct (Mir.generic 1) 0 [ Mir.copy 3, Mir.copy 1 ]
+      ⨾ Mir.return (Mir.copy 2)
+      ⨾ Mir.skip;
+}
+
+abbrev unwraps : Mir.Function
+unwraps =
+    generic_fn (over 2 [ Mir.named_term 5 [ 1 ] ]) [ Mir.named 0, Mir.non_null ] (Mir.generic 2)
+      [ Mir.generic 2, Mir.non_null ]
+      λ source table made start.
+        start ≔ Mir.extract (Mir.copy source) 0 1
+        ⨾ made ≔ Mir.construct (Mir.generic 2) 0 [ Mir.copy start, Mir.copy table ]
+        ⨾ Mir.return (Mir.copy made)
+        ⨾ Mir.skip
+
+abbrev overwrites : Mir.Function
+overwrites = fn [] Mir.unit [ Mir.non_null ] λ place.
+    place ≔ Mir.static_pointer 2
+    ⨾ Mir.store (at place byte) (Mir.constant byte 1)
+    ⨾ Mir.return (Mir.constant Mir.unit 0)
+    ⨾ Mir.skip
+
+-- Function 0 is the initializer.
+abbrev pub around : Option Mir.Function → Program
+around first =
+    let slice = struct 1 [ Mir.non_null, Mir.usize ] in
+    let wide = struct 1 [ Mir.non_null, Mir.non_null ] in
+    let types = [ struct 0 [ byte, Mir.non_null ], slice, slice, wide, wide, wide, wide,
+      struct 1 [], struct 2 [ Mir.generic 0, Mir.generic 1 ] ] in
+    let others = [ panics, joins 3, unwraps, wraps 6 7 8, overwrites ] in
+    record (mir_program x86_64 types []) {
+      functions = λ id. bind (get_elem? (first ∷ map some others) id) λ found. found;
+      statics = [ other 1, other 2 ];
+    }
+
+abbrev pub running : Function → Program
+running f = around (lower_function lang f)

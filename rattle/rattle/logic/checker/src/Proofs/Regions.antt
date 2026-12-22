@@ -1,0 +1,551 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the tests on regions mean, and what the laws give for any type or local.
+mod Regions {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleChecker.Goals {𝓁} use counted
+from RattleChecker.Meaning {𝓁} use
+    ArrayLaws, BoundsHold, DynLaws, ForEachBelow, Laws, PinLaws, Scene, SequenceLaws, SharedLaws,
+    SliceLaws, TypeLaws, TypeMeaning, Varies, atom_for, concrete_for, dyn_reference, key_lifetime,
+    lifetime_for, lifetime_of, lifetimes_of, meaning_of, mir_locals, name_of, picked, region_under,
+    scheme_name, type_meaning, without_dangling
+from RattleChecker.Places {𝓁} use holds_count, is_alive, is_named, may_hold
+from RattleChecker.Proofs.Tests {𝓁} use
+    by_truth, fewer, in_or_beyond, is_less, never_both, none_fewer, one_below, passed, region_is,
+    same_number, when_so
+from RattleChecker.Steps {𝓁} use State
+from RattleChecker.Tables {𝓁} use
+    Kind, LocalUse, Pinning, Region, Scheme, Sequence, TypeInfo, a_dyn_reference, a_flag,
+    a_mut_slice, a_pin_mut, a_pinned_dyn, a_scratch, a_shared_slice, a_value, all_regions,
+    an_address, an_array, applied_to, by_a_bound, element_count, holds_address, holds_value, info,
+    is_a_count, is_a_dyn_reference, is_a_flag, is_a_pin_mut, is_a_slice, is_an_address, is_an_array,
+    is_flag, is_subtype, is_value_of, is_within, kind, may_unpin, mir_of_local, no_sequence,
+    opaque_type, pins_its_dyn, region_for, varies
+from RattleChecker.Tests use Passes, Test, find, for_every, is, nth, passes
+from RattleDescriptions.Callable {𝓁} use Regions
+from RattleDescriptions.Heads use Variance, contravariant, covariant, unvarying
+from RattleDescriptions.Mode {𝓁} use beyond
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, Scalar
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Subtype, concrete_of
+from RattleOwnership.Proofs.Lifetime use ⊑_parent, ⊑_static, ⊑_trans
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use non_null_type
+from RattleSep.Statements.Scalars use usize_type
+from RattleSep.Statements.Symbolic use local_type, type_in
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_child, ⊑_meet, ⊑_refl
+from RattleTypes.Name {𝓁} use sub_refl
+from RattleTyping.Context {𝓁} use with_atoms
+from RattleTyping.Holders.Objects {𝓁} use IsUniqueDyn
+from RattleTyping.Loans {𝓁} use EndsBy, Key, Live, forever, has_key
+from RattleTyping.Proofs.Loans {𝓁} use each_of, one_of
+from RattleTyping.Ranges {𝓁} use any_owned
+from RattleTyping.Scalars {𝓁} use also
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub live_of : (atoms : Key → ℕ) → List Key → List Live
+live_of _ [] = []
+live_of atoms (key ∷ rest) = (key, atoms key) ∷ live_of atoms rest
+
+mod _ (each : Key → Lifetime) where
+  region_parts : (key : Key) (rest : Region)
+      → region_under each (key ∷ rest) ⊑ each key
+        × region_under each (key ∷ rest) ⊑ region_under each rest
+  region_parts key [] = (⊑_refl, ⊑_static)
+  region_parts key (k ∷ rest) = (meet_left _ _, meet_right _ _)
+
+  region_both : {α : Lifetime} (key : Key) (rest : Region)
+      → α ⊑ each key
+      → α ⊑ region_under each rest
+      → α ⊑ region_under each (key ∷ rest)
+  region_both key [] h _ = h
+  region_both key (_ ∷ _) h later = ⊑_meet h later
+
+  pub region_has : (region : Region) (key : Key)
+      → has_key region key ≡ true
+      → region_under each region ⊑ each key
+  region_has [] key e = never_both refl e
+  region_has (k ∷ rest) key e = elim (one_of (eqb key k) (has_key rest key) e) [
+    | inl here ↦
+        subst (λ j. region_under each (k ∷ rest) ⊑ each j) (sym (same_number key k here))
+          (region_parts k rest).0
+    | inr later ↦ ⊑_trans (region_parts k rest).1 (region_has rest key later)
+  ]
+
+  pub within_every : {α : Lifetime} (test : Key → Test) (region : Region)
+      → ((key : Key) → Passes (test key) → α ⊑ each key)
+      → Passes (for_every test region)
+      → α ⊑ region_under each region
+  within_every test [] _ _ = ⊑_static
+  within_every test (key ∷ rest) one h =
+      region_both key rest (one key h.0) (within_every test rest one h.1)
+
+  pub append_parts : (a b : Region)
+      → region_under each (a ++ b) ⊑ region_under each a
+        × region_under each (a ++ b) ⊑ region_under each b
+  append_parts [] b = (⊑_static, ⊑_refl)
+  append_parts (key ∷ a) b =
+      let parts = region_parts key (a ++ b) in
+      let later = append_parts a b in
+      (region_both key a parts.0 (⊑_trans parts.1 later.0), ⊑_trans parts.1 later.1)
+
+  pub append_both : {α : Lifetime} (a b : Region)
+      → α ⊑ region_under each a
+      → α ⊑ region_under each b
+      → α ⊑ region_under each (a ++ b)
+  append_both [] b _ h = h
+  append_both (key ∷ a) b first h =
+      region_both key (a ++ b) (⊑_trans first (region_parts key a).0)
+        (append_both a b (⊑_trans first (region_parts key a).1) h)
+
+  bound_gives : (bounds : List (Key × Key)) (region : Region) (key : Key)
+      → BoundsHold each bounds
+      → by_a_bound bounds region key ≡ true
+      → region_under each region ⊑ each key
+  bound_gives [] region key _ e = never_both refl e
+  bound_gives (it ∷ rest) region key hold e =
+      elim (one_of (eqb it.1 key && has_key region it.0) (by_a_bound rest region key) e) [
+        | inl here ↦
+            let both = each_of (eqb it.1 key) (has_key region it.0) here in
+            subst (λ j. region_under each region ⊑ each j) (same_number it.1 key both.0)
+              (⊑_trans (region_has region it.0 both.1) hold.0)
+        | inr later ↦ bound_gives rest region key hold.1 later
+      ]
+
+abbrev pub entered_lifetime : Regions → (positions : List ℕ) → Lifetime
+entered_lifetime _ [] = []
+entered_lifetime κ (position ∷ rest) = meet (lifetime_for κ position) (entered_lifetime κ rest)
+
+plus_none : (n : ℕ) → n ≡ n + 0
+plus_none n = omega
+
+pub none_plus : (n : ℕ) → 0 + n ≡ n
+none_plus n = omega
+
+pub plus_next : (m n : ℕ) → suc m + n ≡ m + suc n
+plus_next m n = omega
+
+pub live_within : (atoms : Key → ℕ) (keys : List Key) (τ : Token)
+    → let α = (with_atoms (live_of atoms keys) τ).lifetime in
+      α ⊑ τ.lifetime × ((key : Key) → has_key keys key ≡ true → α ⊑ [ atoms key ])
+live_within atoms [] τ = (⊑_refl, λ _ e. never_both refl e)
+live_within atoms (k ∷ rest) τ =
+    let later = live_within atoms rest τ in
+    (⊑_trans ⊑_parent later.0,
+      λ key e. elim (one_of (eqb key k) (has_key rest key) e) [
+        | inl here ↦
+            subst (λ j. (with_atoms (live_of atoms (k ∷ rest)) τ).lifetime ⊑ [ atoms j ])
+              (sym (same_number key k here)) (⊑_child ⊑_static)
+        | inr there ↦ ⊑_trans ⊑_parent (later.1 key there)
+      ])
+
+pub ends_with_caller : (atoms : Key → ℕ) (keys : List Key) (key : Key) (α : Lifetime)
+    → key ≡ forever
+    → EndsBy (live_of atoms keys) key α
+ends_with_caller atoms [] key α e = e
+ends_with_caller atoms (_ ∷ rest) key α e = inr (ends_with_caller atoms rest key α e)
+
+pub ends_with_atom : (atoms : Key → ℕ) (keys : List Key) (key : Key) (α : Lifetime)
+    → has_key keys key ≡ true
+    → α ⊑ [ atoms key ]
+    → EndsBy (live_of atoms keys) key α
+ends_with_atom atoms [] key α e _ = never_both refl e
+ends_with_atom atoms (k ∷ rest) key α e h = elim (one_of (eqb key k) (has_key rest key) e) [
+  | inl here ↦
+      let is_it = same_number key k here in inl (is_it, subst (λ j. α ⊑ [ atoms j ]) is_it h)
+  | inr later ↦ inr (ends_with_atom atoms rest key α later h)
+]
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (Z : Scene)
+    (type_count : length Z.types ≡ length Z.tables.types)
+    (each : ForEachBelow
+      (length Z.tables.types)
+      λ i. TypeLaws Z (info Z.tables i) (meaning_of Z.types i)) where
+  pub type_laws_at : (type : ℕ) → TypeLaws Z (info Z.tables type) (meaning_of Z.types type)
+  type_laws_at type =
+      let no_type = type_meaning λ _. Scalar Mir.Ty.unit in
+      let no_info = opaque_type Mir.Ty.unit [] false in
+      elim (in_or_beyond no_info Z.tables.types type) [
+        | inl h ↦ one_below _ (λ i. TypeLaws Z (info Z.tables i) (meaning_of Z.types i)) each type h
+        | inr beyond ↦ elim (in_or_beyond no_type Z.types type) [
+          | inl h ↦ none_fewer 0 (omega (beyond.0, type_count))
+          | inr also ↦
+              let unit_laws : TypeLaws Z no_info no_type = record {
+                erases = λ _. refl;
+                is_mir = refl;
+                subtypes = λ _ _ _. sub_refl _;
+                lengthens = tt;
+                copies = tt;
+                is_mut = tt;
+                as_shared = tt;
+                facts = λ _ _ _. any_owned _;
+                as_sequence = tt;
+                pins = tt;
+                releases = tt;
+                as_data = tt;
+                is_valid = λ _ _. tt;
+                is_scalar = tt;
+                is_char = tt;
+              } in
+              subst (TypeLaws Z (info Z.tables type)) also.1
+                (subst (λ it. TypeLaws Z it no_type) beyond.1 unit_laws)
+        ]
+      ]
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {Z : Scene} (laws : Laws Z) where
+  pub type_laws : (type : ℕ) → TypeLaws Z (info Z.tables type) (meaning_of Z.types type)
+  type_laws = type_laws_at Z laws.type_count laws.types
+
+  pub mir_is : (type named : ℕ)
+      → Passes (is_named Z.tables type named)
+      → type_in Z.typing.frame (info Z.tables named).mir ≡ some (concrete_for Z.types type)
+  mir_is type named h =
+      when_so _ h.1 (type_laws named).is_mir ∙ ap (λ n. some (concrete_for Z.types n)) (sym h.0)
+
+  pub array_law : (type : ℕ)
+      → is_an_array (info Z.tables type).sequence ≡ true
+      → ArrayLaws Z
+          (info Z.tables type)
+          (meaning_of Z.types type)
+          (counted Z.claims (element_count (info Z.tables type).sequence))
+  array_law type = by_sequence (info Z.tables type).sequence (type_laws type).as_sequence
+    where
+      by_sequence : (q : Sequence)
+          → SequenceLaws Z (info Z.tables type) (meaning_of Z.types type) q
+          → is_an_array q ≡ true
+          → ArrayLaws Z
+              (info Z.tables type)
+              (meaning_of Z.types type)
+              (counted Z.claims (element_count q))
+      by_sequence (an_array _) h _ = h
+      by_sequence no_sequence _ e = never_both refl e
+      by_sequence a_shared_slice _ e = never_both refl e
+      by_sequence a_mut_slice _ e = never_both refl e
+      by_sequence (a_dyn_reference _) _ e = never_both refl e
+      by_sequence a_pinned_dyn _ e = never_both refl e
+
+  pub slice_law : (is_mut : Bool) (type : ℕ)
+      → is_a_slice is_mut (info Z.tables type).sequence ≡ true
+      → SliceLaws Z (info Z.tables type) (meaning_of Z.types type) is_mut
+  slice_law is_mut type =
+      by_sequence is_mut (info Z.tables type).sequence (type_laws type).as_sequence
+    where
+      by_sequence : (b : Bool) (q : Sequence)
+          → SequenceLaws Z (info Z.tables type) (meaning_of Z.types type) q
+          → is_a_slice b q ≡ true
+          → SliceLaws Z (info Z.tables type) (meaning_of Z.types type) b
+      by_sequence _ (a_dyn_reference _) _ e = never_both refl e
+      by_sequence _ a_pinned_dyn _ e = never_both refl e
+      by_sequence true a_mut_slice h _ = h
+      by_sequence false a_shared_slice h _ = h
+      by_sequence false a_mut_slice _ e = never_both refl e
+      by_sequence true a_shared_slice _ e = never_both refl e
+      by_sequence _ no_sequence _ e = never_both refl e
+      by_sequence _ (an_array _) _ e = never_both refl e
+
+  pub dyn_law : (is_mut : Bool) (type : ℕ)
+      → is_a_dyn_reference is_mut (info Z.tables type).sequence ≡ true
+      → DynLaws Z (info Z.tables type) (meaning_of Z.types type) is_mut
+  dyn_law is_mut type =
+      by_sequence is_mut (info Z.tables type).sequence (type_laws type).as_sequence
+    where
+      by_sequence : (b : Bool) (q : Sequence)
+          → SequenceLaws Z (info Z.tables type) (meaning_of Z.types type) q
+          → is_a_dyn_reference b q ≡ true
+          → DynLaws Z (info Z.tables type) (meaning_of Z.types type) b
+      by_sequence true (a_dyn_reference true) h _ = h
+      by_sequence true a_pinned_dyn h _ = h
+      by_sequence false (a_dyn_reference false) h _ = h
+      by_sequence _ _ _ e = never_both refl e
+
+  pub is_unique_dyn : {it : TypeInfo} {T : TypeMeaning}
+      → DynLaws Z it T true
+      → IsUniqueDyn (dyn_reference Z it T λ _. []).id (pins_its_dyn it.sequence)
+  is_unique_dyn law = record { pointer = law.owns; pins = λ e. when_so _ e law.pins }
+
+  pub mut_name_is : (type : ℕ) (κ : Regions)
+      → (info Z.tables type).is_mut ≡ true
+      → (meaning_of Z.types type).name κ
+        ≡ Mut (κ 0) (scheme_name Z.types κ (info Z.tables type).referent)
+  mut_name_is type κ e = when_so _ e (type_laws type).is_mut κ
+
+  pub mut_erases :
+      (type : ℕ) → (info Z.tables type).is_mut ≡ true → concrete_for Z.types type ≡ non_null_type
+  mut_erases type e = ap concrete_of (mut_name_is type (λ _. []) e)
+
+  -- ---- Locals
+
+  local_at : (from count i : ℕ)
+      → i < count
+      → get_elem? (mir_locals Z.tables from count) i
+        ≡ some (mir_of_local Z.tables (find Z.tables.locals (from + i)))
+  local_at from zero i h = none_fewer i h
+  local_at from (suc count) zero _ =
+      ap (λ x. some (mir_of_local Z.tables (find Z.tables.locals x))) (plus_none from)
+  local_at from (suc count) (suc i) h =
+      local_at (suc from) count i (fewer i count h)
+      ∙ ap (λ x. some (mir_of_local Z.tables (find Z.tables.locals x))) (plus_next from i)
+
+  pub invariant_is : (type named : ℕ)
+      → type ≡ named
+      → (m : Model) (π : Ends)
+      → (meaning_of Z.types type).IsValid m π ≡ Z.claims.Invariant named m π
+  invariant_is type named e m π =
+      (λ i. (laws.same_claims type i).0 m π) ∙ λ i. Z.claims.Invariant (e i) m π
+
+  pub shared_laws : (type : ℕ)
+      → (info Z.tables type).is_shared ≡ true
+      → SharedLaws Z (info Z.tables type) (meaning_of Z.types type)
+  shared_laws type is_shared = when_so _ is_shared (type_laws type).as_shared
+
+  pub shared_erases :
+      (type : ℕ) → (info Z.tables type).is_shared ≡ true → concrete_for Z.types type ≡ non_null_type
+  shared_erases type is_shared = ap concrete_of ((shared_laws type is_shared).is_reference λ _. [])
+
+  pub local_is : (x : ℕ)
+      → ltb x Z.tables.local_count ≡ true
+      → local_type Z.typing.frame x
+        ≡ type_in Z.typing.frame (mir_of_local Z.tables (find Z.tables.locals x))
+  local_is x h =
+      ap (λ o. bind o (type_in Z.typing.frame))
+        (ap (λ all. get_elem? all x) laws.locals
+          ∙ local_at 0 Z.tables.local_count x (is_less x _ h)
+          ∙ ap (λ y. some (mir_of_local Z.tables (find Z.tables.locals y))) (none_plus x))
+
+  pub pin_mut_laws : (type : ℕ)
+      → is_a_pin_mut (info Z.tables type).pinning ≡ true
+      → PinLaws Z
+          (meaning_of Z.types type)
+          (info Z.tables type)
+          (a_pin_mut (may_unpin (info Z.tables type).pinning))
+  pin_mut_laws type = by_pinning (info Z.tables type).pinning (type_laws type).pins
+    where
+      by_pinning : (it : Pinning)
+          → PinLaws Z (meaning_of Z.types type) (info Z.tables type) it
+          → is_a_pin_mut it ≡ true
+          → PinLaws Z (meaning_of Z.types type) (info Z.tables type) (a_pin_mut (may_unpin it))
+      by_pinning (a_pin_mut _) h _ = h
+      by_pinning _ _ e = never_both refl e
+
+  pub pin_mut_erases : (type : ℕ)
+      → is_a_pin_mut (info Z.tables type).pinning ≡ true
+      → concrete_for Z.types type ≡ non_null_type
+  pin_mut_erases type e = ap concrete_of ((pin_mut_laws type e).1 λ _. [])
+
+  pub value_local : (x type : ℕ)
+      → Passes (holds_value Z.tables x type)
+      → (local_type Z.typing.frame x ≡ some (concrete_for Z.types type))
+        × (is_flag Z.tables x ≡ false)
+  value_local x type h =
+      let it = by_use (find Z.tables.locals x) h.1.0 in (local_is x h.0 ∙ it.0, it.1)
+    where
+      by_use : (u : LocalUse)
+          → Passes (
+              is_value_of type
+                ((info Z.tables type).is_mut
+                  || ((info Z.tables type).is_shared || is_a_pin_mut (info Z.tables type).pinning))
+                u)
+          → (type_in Z.typing.frame (mir_of_local Z.tables u) ≡ some (concrete_for Z.types type))
+            × (is_a_flag u ≡ false)
+      by_use (a_value its) e =
+          (mir_is type its (sym e, ap (λ n. (info Z.tables n).has_mir) e ∙ h.1.1), refl)
+      by_use an_address e =
+          (elim (one_of (info Z.tables type).is_mut
+              ((info Z.tables type).is_shared || is_a_pin_mut (info Z.tables type).pinning) e) [
+                | inl is_mut ↦ ap some (sym (mut_erases type is_mut))
+                | inr other ↦
+                    elim (one_of (info Z.tables type).is_shared
+                      (is_a_pin_mut (info Z.tables type).pinning) other) [
+                        | inl is_shared ↦ ap some (sym (shared_erases type is_shared))
+                        | inr is_pin_mut ↦ ap some (sym (pin_mut_erases type is_pin_mut))
+                      ]
+              ],
+            refl)
+      by_use (a_flag _) e = never_both refl e
+      by_use (a_scratch _) e = never_both refl e
+
+  pub count_local : (s : State) (x : ℕ)
+      → Passes (holds_count Z.tables s x)
+      → local_type Z.typing.frame x ≡ some usize_type
+  count_local s x h = local_is x h.0 ∙ by_use (find Z.tables.locals x) h.1.0
+    where
+      by_use : (u : LocalUse)
+          → is_a_count u ≡ true
+          → type_in Z.typing.frame (mir_of_local Z.tables u) ≡ some usize_type
+      by_use (a_scratch Mir.usize) _ = refl
+      by_use _ e = never_both refl e
+
+  pub address_local : (x : ℕ)
+      → Passes (holds_address Z.tables x)
+      → (local_type Z.typing.frame x ≡ some non_null_type) × (is_flag Z.tables x ≡ false)
+  address_local x h = let it = by_use (find Z.tables.locals x) h.1 in (local_is x h.0 ∙ it.0, it.1)
+    where
+      by_use : (u : LocalUse)
+          → is_an_address u ≡ true
+          → (type_in Z.typing.frame (mir_of_local Z.tables u) ≡ some non_null_type)
+            × (is_a_flag u ≡ false)
+      by_use an_address _ = (refl, refl)
+      by_use (a_value _) e = never_both refl e
+      by_use (a_flag _) e = never_both refl e
+      by_use (a_scratch _) e = never_both refl e
+
+  pub holding_local : (x type : ℕ)
+      → Passes (may_hold Z.tables x type)
+      → local_type Z.typing.frame x ≡ some (concrete_for Z.types type)
+  holding_local x type =
+      let it = info Z.tables type in
+      by_truth (passes (holds_address Z.tables x))
+        (λ b.
+          Passes (
+            cond b (is (it.is_mut || (it.is_shared || is_a_pin_mut it.pinning)))
+              (holds_value Z.tables x type))
+          → local_type Z.typing.frame x ≡ some (concrete_for Z.types type))
+        (λ e is_reference.
+          (address_local x (passed (holds_address Z.tables x) e)).0
+          ∙ elim (one_of it.is_mut (it.is_shared || is_a_pin_mut it.pinning) is_reference)
+              as (λ _. some non_null_type ≡ some (concrete_for Z.types type)) [
+                | inl is_mut ↦ ap some (sym (mut_erases type is_mut))
+                | inr h ↦ elim (one_of it.is_shared (is_a_pin_mut it.pinning) h) [
+                  | inl is_shared ↦ ap some (sym (shared_erases type is_shared))
+                  | inr is_pinning ↦ ap some (sym (pin_mut_erases type is_pinning))
+                ]
+              ])
+        λ _ h. (value_local x type h).0
+
+  -- ---- Lifetimes
+
+  mod _ (atoms : Key → ℕ) where
+    within_forever : {α : Lifetime} → α ⊑ key_lifetime Z atoms forever
+    within_forever {α} =
+        let is_a_parameter : true ≡ leb forever Z.tables.lifetime_count = grind in
+        subst (λ b. α ⊑ cond {A = Lifetime} b [] [ atom_for Z atoms forever ]) is_a_parameter
+          ⊑_static
+
+    with_forever :
+        (region : Region) → lifetime_of Z atoms region ⊑ lifetime_of Z atoms (forever ∷ region)
+    with_forever [] = within_forever
+    with_forever (_ ∷ _) = ⊑_meet within_forever ⊑_refl
+
+    pub within_means : (shorter longer : Region)
+        → Passes (is_within Z.tables shorter longer)
+        → lifetime_of Z atoms shorter ⊑ lifetime_of Z atoms longer
+    within_means shorter longer =
+        let each = key_lifetime Z atoms in
+        let all : Region = forever ∷ shorter in
+        within_every each (λ key. is (has_key shorter key || by_a_bound Z.tables.bounds all key))
+          longer
+          λ key e. elim (one_of (has_key shorter key) (by_a_bound Z.tables.bounds all key) e) [
+            | inl here ↦ region_has each shorter key here
+            | inr there ↦
+                ⊑_trans (with_forever shorter)
+                  (bound_gives each Z.tables.bounds all key (laws.bounds atoms) there)
+          ]
+
+    pub alive_means : (s : State) (region : Region)
+        → Passes (is_alive Z.tables s region)
+        → (with_atoms (live_of (atom_for Z atoms) s.alive) Z.token).lifetime
+          ⊑ lifetime_of Z atoms region
+    alive_means s region =
+        let count = Z.tables.lifetime_count in
+        let α = (with_atoms (live_of (atom_for Z atoms) s.alive) Z.token).lifetime in
+        let all = live_within (atom_for Z atoms) s.alive Z.token in
+        within_every (key_lifetime Z atoms)
+          (λ key.
+            is (cond (leb key count) (not (has_key Z.tables.dangling key)) (has_key s.alive key)))
+          region
+          λ key.
+            by_truth (leb key count)
+              (λ b.
+                cond b (not (has_key Z.tables.dangling key)) (has_key s.alive key) ≡ true
+                → α ⊑ cond b (lifetime_for Z.parameters key) [ atom_for Z atoms key ])
+              (λ e lasts.
+                ⊑_trans all.0
+                  (parameter_lasts key ((leb-eq-true_iff key count).0 e) (grind only lasts)))
+              λ _. all.1 key
+      where
+        parameter_lasts : (key : Key)
+            → key ≤ Z.tables.lifetime_count
+            → has_key Z.tables.dangling key ≡ false
+            → Z.token.lifetime ⊑ lifetime_for Z.parameters key
+        parameter_lasts zero _ _ = ⊑_static
+        parameter_lasts (suc i) h lasts =
+            subst (λ b. Z.token.lifetime ⊑ cond b [] (Z.parameters i)) lasts
+              (one_below _
+                (λ j. Z.token.lifetime ⊑ without_dangling Z.tables.dangling Z.parameters j)
+                laws.lasts i omega)
+
+    pub position_means : (regions : List Region) (position : ℕ)
+        → lifetime_for (lifetimes_of Z atoms regions) position
+          ≡ lifetime_of Z atoms (region_for regions position)
+    position_means regions zero = refl
+    position_means regions (suc _) = refl
+
+    pub scheme_means : (regions : List Region) (it : Scheme)
+        → picked (lifetimes_of Z atoms regions) it
+          ≡ lifetimes_of Z atoms (applied_to regions it).regions
+    scheme_means regions it = λ j i. each it.positions i j
+      where
+        each : (positions : List ℕ) (i : ℕ)
+            → lifetime_for (lifetimes_of Z atoms regions) (nth 0 positions i)
+              ≡ lifetime_of Z atoms (nth [] (map (region_for regions) positions) i)
+        each [] _ = refl
+        each (position ∷ _) zero = position_means regions position
+        each (_ ∷ rest) (suc i) = each rest i
+
+    pub scheme_name_is : (regions : List Region) (it : Scheme)
+        → scheme_name Z.types (lifetimes_of Z atoms regions) it
+          ≡ name_of Z atoms (applied_to regions it)
+    scheme_name_is regions it = ap (meaning_of Z.types it.type).name (scheme_means regions it)
+
+    pub entered_means : (regions : List Region) (positions : List ℕ)
+        → let α = lifetime_of Z atoms (all_regions regions positions) in
+          let ϝ = entered_lifetime (lifetimes_of Z atoms regions) positions in α ⊑ ϝ × ϝ ⊑ α
+    entered_means regions [] = (⊑_refl, ⊑_refl)
+    entered_means regions (position ∷ rest) =
+        let each = key_lifetime Z atoms in
+        let this = region_for regions position in
+        let α = lifetime_of Z atoms (all_regions regions (position ∷ rest)) in
+        let ϝ = entered_lifetime (lifetimes_of Z atoms regions) rest in
+        let parts = append_parts each this (all_regions regions rest) in
+        let later = entered_means regions rest in
+        subst (λ κ. α ⊑ meet κ ϝ × meet κ ϝ ⊑ α) (sym (position_means regions position))
+          (⊑_meet parts.0 (⊑_trans parts.1 later.0),
+            append_both each this (all_regions regions rest) (meet_left _ _)
+              (⊑_trans (meet_right _ _) later.1))
+
+    varies_means : (all : List Variance) (from to : ℕ → Region)
+        → Passes (varies Z.tables all from to)
+        → Varies all (λ i. lifetime_of Z atoms (from i)) λ i. lifetime_of Z atoms (to i)
+    varies_means [] from to _ = tt
+    varies_means (covariant ∷ rest) from to h = (within_means (to 0) (from 0) h.0,
+        varies_means rest (λ i. from (suc i)) (λ i. to (suc i)) h.1)
+    varies_means (contravariant ∷ rest) from to h = (within_means (from 0) (to 0) h.0,
+        varies_means rest (λ i. from (suc i)) (λ i. to (suc i)) h.1)
+    varies_means (unvarying ∷ rest) from to h =
+        (ap (lifetime_of Z atoms) (region_is (from 0) (to 0) h.0),
+          varies_means rest (λ i. from (suc i)) (λ i. to (suc i)) h.1)
+
+    pub subtype_means : (from to : Kind)
+        → Passes (is_subtype Z.tables from to)
+        → Subtype (name_of Z atoms from) (name_of Z atoms to)
+    subtype_means from to h =
+        subst (λ type. Subtype (name_of Z atoms from) (name_of Z atoms (kind type to.regions))) h.0
+          ((type_laws from.type).subtypes (lifetimes_of Z atoms from.regions)
+            (lifetimes_of Z atoms to.regions)
+            (varies_means (info Z.tables from.type).variances (nth [] from.regions)
+              (nth [] to.regions) h.1))

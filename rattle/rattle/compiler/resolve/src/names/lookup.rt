@@ -1,0 +1,250 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What the names of a path mean.
+
+use super::common::Binders;
+use super::{ALL_CRATES, Names, Namespace, Target};
+use crate::Error;
+use base::ItemId;
+use syntax::Origin;
+use types::Visibility;
+
+/// What a path's first name meant in a module. A body often follows one path twice.
+#[derive(Clone, Copy)]
+pub(crate) struct Found<'a> {
+    module: ItemId,
+    name: &'a str,
+    namespace: Namespace,
+    target: Target,
+}
+
+impl Names {
+    /// The same as [`Self::first`]. `latest` has to be of these names.
+    pub(crate) fn first_after<'a>(
+        &self,
+        latest: &mut Option<Found<'a>>,
+        module: ItemId,
+        name: &'a str,
+        namespace: Namespace,
+    ) -> Result<Target, Error> {
+        if let Some(it) = *latest
+            && it.module == module
+            && it.namespace == namespace
+            && it.name == name
+        {
+            return Ok(it.target);
+        }
+
+        let target = self.first(module, name, namespace)?;
+        *latest = Some(Found {
+            module,
+            name,
+            namespace,
+            target,
+        });
+        Ok(target)
+    }
+
+    /// What the first name of a path means in a module.
+    #[inline(always)]
+    pub(crate) fn first(
+        &self,
+        module: ItemId,
+        name: &str,
+        namespace: Namespace,
+    ) -> Result<Target, Error> {
+        let outside = match self.binders_of(module, name, namespace) {
+            Binders::None => self.outer_target(self.named_module(module), name, namespace),
+            Binders::Preludes => self.fallback(self.named_module(module), name, namespace),
+            Binders::Any => return self.search_first(module, name, namespace),
+        };
+        outside.ok_or(Error::UnknownName)
+    }
+
+    fn search_first(
+        &self,
+        module: ItemId,
+        name: &str,
+        namespace: Namespace,
+    ) -> Result<Target, Error> {
+        if let Some(binding) = self.get(module, name, namespace) {
+            return self.unless_parameter(module, binding.target);
+        }
+        match self.search_globs(module, name, namespace)? {
+            Some((target, _)) => self.unless_parameter(module, target),
+            None => self.first_outside(module, name, namespace),
+        }
+    }
+
+    /// Whether a glob gives this name its meaning in the module, though an outer scope gives it another. The
+    /// library's own meanings of a name don't count.
+    pub(crate) fn glob_hides(&self, module: ItemId, name: &str, namespace: Namespace) -> bool {
+        let mut scope = module;
+        while self.get(scope, name, namespace).is_none() {
+            if let Ok(Some((target, _))) = self.through_globs(scope, name, namespace) {
+                let outside = self.first_outside(scope, name, namespace);
+                if outside != Ok(target) {
+                    return outside != Err(Error::UnknownName)
+                        && !self.is_in_library(name, namespace, target);
+                }
+            }
+            let Some(outer) = self.around_block(scope) else {
+                break;
+            };
+            scope = outer;
+        }
+        false
+    }
+
+    /// Whether one of the library's roots or preludes has this name for the target.
+    fn is_in_library(&self, name: &str, namespace: Namespace, target: Target) -> bool {
+        let mut scopes = self.std_preludes.clone();
+        scopes.extend(self.prelude);
+        for library in ["core", "alloc", "std"] {
+            scopes.extend(self.dependency(library));
+        }
+        scopes.iter().any(
+            |it| matches!(self.get(*it, name, namespace), Some(found) if found.target == target),
+        )
+    }
+
+    /// The same as `first`, if the module didn't have it.
+    pub(crate) fn first_outside(
+        &self,
+        module: ItemId,
+        name: &str,
+        namespace: Namespace,
+    ) -> Result<Target, Error> {
+        let mut scope = module;
+        while let Some(outer) = self.around_block(scope) {
+            if let Some((target, _)) = self.member(outer, name, namespace)? {
+                return self.unless_parameter(outer, target);
+            }
+            scope = outer;
+        }
+        self.fallback(scope, name, namespace)
+            .ok_or(Error::UnknownName)
+    }
+
+    /// Refuses a generic parameter of a function that an item is in.
+    #[inline]
+    pub(crate) fn unless_parameter(&self, module: ItemId, target: Target) -> Result<Target, Error> {
+        if matches!(target, Target::Module(id) if id == module) && self.is_block(module) {
+            Err(Error::OuterParameter)
+        } else {
+            Ok(target)
+        }
+    }
+
+    /// What a name means in a named module that doesn't have it.
+    pub(crate) fn fallback(
+        &self,
+        module: ItemId,
+        name: &str,
+        namespace: Namespace,
+    ) -> Option<Target> {
+        if let Some(target) = self.outer_target(module, name, namespace) {
+            return Some(target);
+        }
+
+        for &prelude in &self.std_preludes {
+            // Importing the macro `vec` brings the module `vec` too.
+            if let Some(binding) = self.get(prelude, name, namespace)
+                && !matches!(binding.target, Target::Module(_))
+            {
+                return Some(self.loosened(module, None, name, namespace, binding.target));
+            }
+        }
+
+        let binding = self.get(self.prelude?, name, namespace)?;
+        if binding.visibility == Visibility::Public {
+            Some(self.loosened(module, None, name, namespace, binding.target))
+        } else {
+            None
+        }
+    }
+
+    /// What `parent::name` means in a module.
+    pub(crate) fn next(
+        &self,
+        module: ItemId,
+        parent: ItemId,
+        name: &str,
+        namespace: Namespace,
+    ) -> Result<Target, Error> {
+        let member = self.member(parent, name, namespace)?;
+        self.next_with(module, parent, name, namespace, member)
+    }
+
+    /// The same, given what [`Self::member`] finds.
+    #[inline(always)]
+    pub(crate) fn next_with(
+        &self,
+        module: ItemId,
+        parent: ItemId,
+        name: &str,
+        namespace: Namespace,
+        member: Option<(Target, Visibility)>,
+    ) -> Result<Target, Error> {
+        match member {
+            Some((target, visibility)) if self.can_see(module, visibility) => Ok(self.loosened(
+                module,
+                Some(parent),
+                name,
+                namespace,
+                target,
+            )),
+            Some(_) => Err(Error::Private),
+            None if name == "super" && namespace == Namespace::Types => Ok(Target::Module(
+                self.named_parent(parent).ok_or(Error::UnknownName)?,
+            )),
+            None if parent == ItemId::root(ALL_CRATES) => {
+                if namespace == Namespace::Types
+                    && let Some(krate) = self.crate_named(name)
+                {
+                    return Ok(Target::Module(krate));
+                }
+                if let Some((target, visibility)) = self.member(self.root, name, namespace)? {
+                    if self.can_see(module, visibility) {
+                        return Ok(self.loosened(module, Some(self.root), name, namespace, target));
+                    }
+                    return Err(Error::Private);
+                }
+                Err(Error::UnknownName)
+            }
+            None => Err(Error::UnknownName),
+        }
+    }
+
+    /// What comes before the preludes.
+    fn outer_target(&self, module: ItemId, name: &str, namespace: Namespace) -> Option<Target> {
+        match namespace {
+            Namespace::Types => Some(Target::Module(self.outer_module(module, name)?)),
+            Namespace::Macros => self.lent_macro(name),
+            Namespace::Values | Namespace::Rules => None,
+        }
+    }
+
+    /// One of a module's own names, or else one that its globs bring.
+    pub(crate) fn member(
+        &self,
+        parent: ItemId,
+        name: &str,
+        namespace: Namespace,
+    ) -> Result<Option<(Target, Visibility)>, Error> {
+        if let Some(binding) = self.get(parent, name, namespace) {
+            return Ok(Some((binding.target, binding.visibility)));
+        }
+        self.through_globs(parent, name, namespace)
+    }
+}
+
+/// The root that a `$crate` names.
+pub(crate) fn dollar_crate(origin: Origin, namespace: Namespace) -> Option<Target> {
+    match (origin, namespace) {
+        (Origin::Crate(root), Namespace::Types) => Some(Target::Module(root)),
+        _ => None,
+    }
+}

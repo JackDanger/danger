@@ -1,0 +1,604 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A derived `Clone`'s `is_clone`, in the words of core's `specs/Derive/Clones.antt`.
+//!
+//! The method is proved to ensure it, but would also ensure anything weaker. So a clause that
+//! cites it trusts this.
+
+use crate::data::built_in;
+use crate::data::derived::cycles::{holds, recurs};
+use crate::data::derived::{constructors, deriving_module, find_impl, part_of_tuple};
+use crate::data::values::field_name;
+use crate::names::{Library, Named, apply_all};
+use crate::scope::{Form, Scope, Shape, Value};
+use crate::stating::{Stated, Written};
+use crate::terms::{Selection, Terms};
+use crate::{Error, Feature, if_stated};
+use antt::Term;
+use base::{ItemPath, Name};
+use types::{
+    DataRef, Field, Head, HeadRef, LangItem, Origin, Parameter, TraitImplRef, TraitRef, Variant,
+};
+
+/// core has a lemma for each length of tuple up to this one.
+const MAX_EXACT_FIELDS: usize = 6;
+
+pub(crate) fn clone_word(of: TraitRef<'_>, name: &str) -> Term {
+    Term::global(&deriving_module(of).child("Clones"), name)
+}
+
+/// Whether a type's derived `clone` just copies it.
+pub fn clones_by_copy(ty: DataRef<'_>) -> bool {
+    for parameter in ty.item().generics().parameters() {
+        if matches!(parameter, Parameter::Type(_)) {
+            return false;
+        }
+    }
+    ty.item()
+        .items()
+        .get()
+        .find_child(ty.id(), "impl-Copy")
+        .is_some()
+}
+
+/// A model may hide its fields, and a recursive type's `is_clone` can't cite itself.
+pub fn relates_fields(ty: DataRef<'_>, has_model: bool) -> bool {
+    !has_model
+        && !ty.get().variants().is_empty()
+        && built_in(ty.item().lang()).is_none()
+        && !holds(ty, ty)
+}
+
+#[derive(Drop)]
+struct Cloning<'w, 'a> {
+    written: &'w Written<'a>,
+    terms: Terms<'a>,
+    of: TraitRef<'a>,
+    module: ItemPath,
+    ty: DataRef<'a>,
+    /// The type, at the impl's parameters.
+    whole: Value<'a>,
+    /// The witnesses whose `is_clone` has to be equality, for the whole's to be.
+    premises: Vec<Value<'a>>,
+    /// Whether some field's witness is unknown, or equal fields needn't make equal values. Then the only premise
+    /// is a false one.
+    is_inexact: bool,
+}
+
+#[derive(Drop)]
+struct Cloned<'a> {
+    field: &'a Field,
+    ty: Value<'a>,
+    witness: Option<Value<'a>>,
+    /// That witness and some of its parts, in prefix order, each with why its `is_clone` is equality.
+    reasons: Vec<(Value<'a>, Reason)>,
+}
+
+#[derive(Clone, Copy)]
+enum Reason {
+    Copied,
+    Premise(usize),
+    Itself,
+    InBox,
+    InList,
+    InOption,
+    InPair,
+}
+
+/// Defines `derived`, and for the method's proof `clone-relation` and `clone-steps`.
+pub(crate) fn define_clone<'a>(
+    written: &Written<'a>,
+    it: TraitImplRef<'a>,
+    stated: &mut Stated,
+) -> Result<(), Error> {
+    let (of, mut terms) = (it.bound.of, Terms::new(written.item)?);
+    let own = terms.scope.own();
+    let whole = terms.scope.evaluate(it.bound.subject, &own)?;
+    let Some(ty) = whole.as_data() else {
+        return define_tuple_clone(written, terms, of, &whole, stated);
+    };
+
+    let mut cloning = Cloning {
+        written,
+        terms,
+        of,
+        module: deriving_module(of).child("Clones"),
+        ty,
+        whole,
+        premises: Vec::new(),
+        is_inexact: written.summaries.is_unseen(ty.id()),
+    };
+    if clones_by_copy(ty) {
+        let (ty, body) = (cloning.of_self("Derived")?, cloning.of_self("by_copy")?);
+        return cloning.define("derived", ty, body, stated);
+    }
+
+    let variants = cloning.variants()?;
+    cloning.define_members(&variants, stated)?;
+    cloning.define_steps(&variants, stated)
+}
+
+/// A tuple's clone has a clone of each field.
+fn define_tuple_clone<'a>(
+    written: &Written<'a>,
+    mut terms: Terms<'a>,
+    of: TraitRef<'a>,
+    whole: &Value<'a>,
+    stated: &mut Stated,
+) -> Result<(), Error> {
+    if whole.shape() != Shape::Built(Head::Tuple) {
+        return Err(Error::Unsupported(Feature::DeriveOnType));
+    }
+
+    let (module, fields) = (
+        deriving_module(of).child("Clones"),
+        whole.arguments().values,
+    );
+    let (mut each, mut exacts) = (Vec::new(), Vec::new());
+    for (index, field) in fields.iter().enumerate() {
+        let witness = find_impl(&mut terms.scope, of, field)?;
+        if fields.len() <= MAX_EXACT_FIELDS {
+            exacts.push(Term::project(terms.members(&witness)?, "exact"));
+        }
+
+        let sides = vec![
+            part_of_tuple("this-original", index, fields.len()),
+            part_of_tuple("this-clone", index, fields.len()),
+        ];
+        let is_clone = Term::project(terms.members(&witness)?, "is_clone");
+        each.push(apply_all(is_clone, sides));
+    }
+
+    let mut all = each.pop().unwrap_or(Term::global(&module, "NoPremise"));
+    while let Some(earlier) = each.pop() {
+        all = Term::global(&module, "And").apply(earlier).apply(all);
+    }
+    let relation = Term::lambda("this-original", Term::lambda("this-clone", all));
+    let exact = if fields.len() <= MAX_EXACT_FIELDS {
+        apply_all(clone_word(of, &format!("tuple-{}", fields.len())), exacts)
+    } else {
+        clone_word(of, "unknown")
+    };
+    written.define(
+        stated,
+        Library::Contracts,
+        "derived",
+        terms.bind(Selection::Plain, 0)?,
+        Term::global(&module, "Derived").apply(terms.value_type(whole)?),
+        Named::new()
+            .with("is_clone", relation)
+            .with("exact", exact)
+            .into_record(),
+    );
+    Ok(())
+}
+
+impl<'w, 'a> Cloning<'w, 'a> {
+    // ---- How each field is cloned
+
+    fn variants(&mut self) -> Result<Vec<(&'a Variant, Vec<Cloned<'a>>)>, Error> {
+        let mut variants = Vec::new();
+        for (variant, declared) in self.ty.variants_with_fields() {
+            let mut fields = Vec::new();
+            for (field, ty) in &declared {
+                let ty = self.terms.scope.evaluate(*ty, &self.whole.arguments())?;
+                fields.push(self.cloned(*field, ty)?);
+            }
+            variants.push((variant, fields));
+        }
+        Ok(variants)
+    }
+
+    fn cloned(&mut self, field: &'a Field, ty: Value<'a>) -> Result<Cloned<'a>, Error> {
+        if let Some(witness) = if_stated(find_impl(&mut self.terms.scope, self.of, &ty))?
+            && if_stated(self.terms.members(&witness))?.is_some()
+            && let Some(reasons) = self.reasons_for(&witness)?
+        {
+            return Ok(Cloned {
+                field,
+                ty,
+                witness: Some(witness),
+                reasons,
+            });
+        }
+
+        self.is_inexact = true;
+        Ok(Cloned {
+            field,
+            ty,
+            witness: None,
+            reasons: Vec::new(),
+        })
+    }
+
+    /// A premise can't cite this impl, so a witness that recurs is taken apart.
+    fn reasons_for(
+        &mut self,
+        witness: &Value<'a>,
+    ) -> Result<Option<Vec<(Value<'a>, Reason)>>, Error> {
+        let (mut reasons, mut pending) = (Vec::new(), vec![witness.clone()]);
+        while let Some(next) = pending.pop() {
+            let reason = if is_for_copy(&next) {
+                Reason::Copied
+            } else if !recurs(&mut self.terms.scope, &next, self.of, self.ty)? {
+                Reason::Premise(self.premise_of(next.clone()))
+            } else if self.is_itself(&next) {
+                Reason::Itself
+            } else if let Some(container) = by_container(&next) {
+                let mut parts = clones_given_to(&next);
+                while let Some(part) = parts.pop() {
+                    pending.push(part);
+                }
+                container
+            } else {
+                return Ok(None);
+            };
+            reasons.push((next, reason));
+        }
+        Ok(Some(reasons))
+    }
+
+    fn is_itself(&self, witness: &Value<'a>) -> bool {
+        matches!(witness.as_impl(), Some(it) if it.id() == self.written.item.id())
+            && witness.arguments().has_values_of(&self.terms.scope.own())
+    }
+
+    fn premise_of(&mut self, witness: Value<'a>) -> usize {
+        for (index, other) in self.premises.iter().enumerate() {
+            if other.is_same_type(&witness) {
+                return index;
+            }
+        }
+
+        let index = self.premises.len();
+        self.premises.push(witness);
+        index
+    }
+
+    // ---- What the impl says
+
+    fn define_members(
+        &mut self,
+        variants: &[(&'a Variant, Vec<Cloned<'a>>)],
+        stated: &mut Stated,
+    ) -> Result<(), Error> {
+        let fields = match variants {
+            _ if !relates_fields(self.ty, stated.described.contains(&self.ty.id())) => self.of_self(
+                "Anything",
+            )?,
+            [(_, fields)] if !self.ty.get().is_enum() => self.relate_structs(fields)?,
+            _ => {
+                let mut cases = Named::new();
+                for (variant, fields) in variants {
+                    cases.push(variant.name(), self.relate_variant(*variant, fields)?);
+                }
+                let module = constructors(self.ty);
+                let by_cases = Term::Cases(module, Box::new(cases.into_fields()));
+                self.of_self("flipped")?
+                    .apply(Term::lambda("this-clone", by_cases))
+            }
+        };
+
+        let body = self
+            .of_self("by_fields")?
+            .apply(fields)
+            .apply(self.all_premises()?)
+            .apply(self.known_premises()?);
+        let ty = self.of_self("Derived")?;
+        self.define("derived", ty, body, stated)
+    }
+
+    fn relate_structs(&mut self, fields: &[Cloned<'a>]) -> Result<Term, Error> {
+        let mut each = Named::new();
+        for it in fields {
+            let name = field_name(it.field);
+            let sides = vec![
+                Term::project(variable("this-original"), &name),
+                Term::project(variable("this-clone"), &name),
+            ];
+            each.push(&name, apply_all(self.relation(it)?, sides));
+        }
+
+        let all = Term::RecordType(Box::new(each.into_fields()));
+        Ok(Term::lambda("this-original", Term::lambda("this-clone", all)))
+    }
+
+    /// A function of the original's fields: that the clone is this variant, of their clones.
+    fn relate_variant(&mut self, variant: &Variant, fields: &[Cloned<'a>]) -> Result<Term, Error> {
+        let (mut clones, mut each) = (Named::new(), Named::new());
+        for it in fields {
+            let (original, clone) = (side("original", it.field), side("clone", it.field));
+            let sides = vec![variable(&original), variable(&clone)];
+            each.push(&field_name(it.field), apply_all(self.relation(it)?, sides));
+            clones.push(&clone, self.terms.value_type(&it.ty)?);
+        }
+
+        let (name, at) = (format!("make-{}", variant.name()), self.whole.arguments());
+        let mut made = self.terms.cite(
+            Library::Contracts,
+            self.ty.item(),
+            &name,
+            &at,
+            Selection::Types,
+        )?;
+        for field in variant.fields() {
+            made = made.apply(variable(&side("clone", field)));
+        }
+
+        let is = self.word("Equal").apply(made).apply(variable("this-clone"));
+        let all = Term::RecordType(Box::new(each.into_fields()));
+        let mut term = clones.into_sigmas(self.word("And").apply(is).apply(all));
+        for field in variant.fields().iter().rev() {
+            term = Term::lambda(&side("original", field), term);
+        }
+        Ok(term)
+    }
+
+    fn relation(&mut self, it: &Cloned<'a>) -> Result<Term, Error> {
+        Ok(match &it.witness {
+            Some(witness) => Term::project(self.terms.members(witness)?, "is_clone"),
+            None => self.word("Anything").apply(self.terms.value_type(&it.ty)?),
+        })
+    }
+
+    fn all_premises(&mut self) -> Result<Term, Error> {
+        if self.is_inexact {
+            return Ok(self.word("Never"));
+        }
+
+        let mut each = Vec::new();
+        for witness in &self.premises {
+            let is_clone = Term::project(self.terms.members(witness)?, "is_clone");
+            each.push(Term::global(&self.module, "IsEquality").apply(is_clone));
+        }
+
+        let mut all = each.pop().unwrap_or(self.word("NoPremise"));
+        while let Some(earlier) = each.pop() {
+            all = self.word("And").apply(earlier).apply(all);
+        }
+        Ok(all)
+    }
+
+    /// A proof of those, if each field's impl has one.
+    fn known_premises(&mut self) -> Result<Term, Error> {
+        if self.is_inexact {
+            return Ok(self.word("unknown"));
+        }
+
+        let mut each = Vec::new();
+        for witness in &self.premises {
+            each.push(Term::project(self.terms.members(witness)?, "exact"));
+        }
+
+        let mut all = each.pop().unwrap_or(self.word("no_premise"));
+        while let Some(earlier) = each.pop() {
+            all = self.word("both").apply(earlier).apply(all);
+        }
+        Ok(all)
+    }
+
+    // ---- What the method's proof cites
+
+    /// Each variant has a record of steps, by field.
+    fn define_steps(
+        &mut self,
+        variants: &[(&'a Variant, Vec<Cloned<'a>>)],
+        stated: &mut Stated,
+    ) -> Result<(), Error> {
+        let (ty, body) = (
+            self.of_self("Relation")?,
+            Term::project(self.own("derived")?, "is_clone"),
+        );
+        self.define("clone-relation", ty, body, stated)?;
+
+        let premises = self.all_premises()?;
+        self.define("Premises", Term::Universe(0), premises, stated)?;
+
+        for (variant, fields) in variants {
+            let (mut types, mut steps) = (Named::new(), Named::new());
+            for it in fields {
+                let (ty, step) = self.step(it)?;
+                types.push(&field_name(it.field), ty);
+                steps.push(&field_name(it.field), step);
+            }
+
+            if !fields.is_empty() {
+                let ty = Term::RecordType(Box::new(types.into_fields()));
+                self.define(
+                    &format!("clone-steps-{}", variant.name()),
+                    ty,
+                    steps.into_record(),
+                    stated,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Its type, and then itself.
+    fn step(&mut self, it: &Cloned<'a>) -> Result<(Term, Term), Error> {
+        let of_field = vec![self.own("Premises")?, self.terms.value_type(&it.ty)?];
+        if it.witness.is_none() {
+            let never = Term::lambda("this-premises", variable("this-premises"));
+            return Ok((
+                apply_all(self.word("Skip"), of_field),
+                self.word("skip").apply(never),
+            ));
+        }
+
+        let equal = self.equality(&it.reasons)?;
+        Ok((
+            apply_all(self.word("Step"), of_field).apply(self.relation(it)?),
+            self.word("step")
+                .apply(Term::lambda("this-premises", equal)),
+        ))
+    }
+
+    fn equality(&mut self, reasons: &[(Value<'a>, Reason)]) -> Result<Term, Error> {
+        if self.is_inexact {
+            return Ok(for_each_clone(self.word("from_never").apply(variable("this-premises"))));
+        }
+
+        let mut proofs = Vec::new();
+        for (witness, reason) in reasons.iter().rev() {
+            let proof = self
+                .by_reason(*reason, &mut proofs)
+                .ok_or(Error::Unsupported(Feature::DeriveOnField))?;
+            if reasons.len() == 1 {
+                return Ok(proof);
+            }
+
+            let is_clone = Term::project(self.terms.members(witness)?, "is_clone");
+            proofs.push(self.word("equality_of").apply(is_clone).apply(proof));
+        }
+        proofs
+            .pop()
+            .ok_or(Error::Unsupported(Feature::DeriveOnField))
+    }
+
+    /// It takes its parts' proofs from the end of `parts`.
+    fn by_reason(&self, reason: Reason, parts: &mut Vec<Term>) -> Option<Term> {
+        let if_derived = self.word("rest").apply(variable("this-fact"));
+        Some(match reason {
+            Reason::Copied => for_each_clone(variable("this-fact")),
+            Reason::Premise(index) => self.premise(index),
+            Reason::Itself => for_each_clone(if_derived.apply(variable("this-premises"))),
+            Reason::InBox => parts.pop()?,
+            Reason::InList => self.word("all_equal").apply(parts.pop()?),
+            Reason::InOption => for_each_clone(if_derived.apply(parts.pop()?)),
+            Reason::InPair => self
+                .word("both_equal")
+                .apply(parts.pop()?)
+                .apply(parts.pop()?),
+        })
+    }
+
+    fn premise(&self, index: usize) -> Term {
+        let mut term = variable("this-premises");
+        for _ in 0..index {
+            term = self.word("rest").apply(term);
+        }
+        if index.saturating_add(1) < self.premises.len() {
+            term = self.word("first").apply(term);
+        }
+        term
+    }
+
+    // ---- Terms
+
+    fn word(&self, name: &str) -> Term {
+        Term::global(&self.module, name)
+    }
+
+    fn of_self(&mut self, name: &str) -> Result<Term, Error> {
+        let values = self.terms.value_type(&self.whole)?;
+        Ok(self.word(name).apply(values))
+    }
+
+    fn own(&mut self, part: &str) -> Result<Term, Error> {
+        let own = self.terms.scope.own();
+        self.terms.cite(
+            Library::Contracts,
+            self.written.item,
+            part,
+            &own,
+            Selection::Plain,
+        )
+    }
+
+    fn define(
+        &mut self,
+        part: &str,
+        ty: Term,
+        body: Term,
+        stated: &mut Stated,
+    ) -> Result<(), Error> {
+        let binders = self.terms.bind(Selection::Plain, 0)?;
+        self.written
+            .define(stated, Library::Contracts, part, binders, ty, body);
+        Ok(())
+    }
+}
+
+fn variable(name: &str) -> Term {
+    Term::Variable(Name::new(name))
+}
+
+fn side(which: &str, field: &Field) -> String {
+    format!("this-{which}-{}", field.position())
+}
+
+fn for_each_clone(path: Term) -> Term {
+    Term::lambda("_", Term::lambda("_", Term::lambda("this-fact", path)))
+}
+
+fn by_container(witness: &Value<'_>) -> Option<Reason> {
+    let subject = witness.as_impl()?.self_ty();
+    let HeadRef::Named(ty) = subject.head_ref() else {
+        return match subject.head() {
+            Head::Array => Some(Reason::InList),
+            Head::Tuple if subject.children().len() == 2 => Some(Reason::InPair),
+            _ => None,
+        };
+    };
+
+    match (ty.item().krate(), ty.item().name()) {
+        ("core", "Option") => Some(Reason::InOption),
+        ("alloc", "Box") => Some(Reason::InBox),
+        ("alloc", "Vec") => Some(Reason::InList),
+        _ => None,
+    }
+}
+
+/// The witnesses of `Clone` whose `exact` this one's is known to need.
+pub fn cloned_contents<'a>(
+    scope: &mut Scope<'a>,
+    witness: &Value<'a>,
+) -> Result<Vec<Value<'a>>, Error> {
+    let mut contents = Vec::new();
+    let Form::Impl(it) = witness.form() else {
+        return Ok(contents);
+    };
+    if it.bound.subject.head() == Head::Tuple || by_container(witness).is_some() {
+        return Ok(clones_given_to(witness));
+    }
+
+    let whole = scope.part(witness, 0)?;
+    if let Some(ty) = whole.as_data()
+        && it.implementation.get().origin() == Origin::Derived
+        && !clones_by_copy(ty)
+    {
+        for (_, declared) in ty.variants_with_fields() {
+            for (_, field) in &declared {
+                if let Some(field) = if_stated(scope.evaluate(*field, &whole.arguments()))?
+                    && let Some(found) = if_stated(find_impl(scope, it.bound.of, &field))?
+                {
+                    contents.push(found);
+                }
+            }
+        }
+    }
+    Ok(contents)
+}
+
+pub(super) fn is_for_copy(witness: &Value<'_>) -> bool {
+    matches!(witness.as_impl(), Some(it) if it.item().lang() == Some(LangItem::CloneForCopy))
+}
+
+/// The witnesses of `Clone` that an impl is given.
+pub(super) fn clones_given_to<'a>(witness: &Value<'a>) -> Vec<Value<'a>> {
+    let mut given = Vec::new();
+    let Some(it) = witness.as_impl() else {
+        return given;
+    };
+
+    let arguments = witness.arguments();
+    for (parameter, value) in it.item().parameters().iter().zip(arguments.values.iter()) {
+        if matches!(parameter, types::ParameterRef::Witness(bound) if bound.of.item().lang() == Some(LangItem::Clone))
+        {
+            given.push(value.clone());
+        }
+    }
+    given
+}

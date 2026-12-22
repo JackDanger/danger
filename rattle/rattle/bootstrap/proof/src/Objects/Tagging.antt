@@ -1,0 +1,242 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing a variant's tag.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use byte_count, stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Layout use Layout, is_vector, layout_within
+from RattleLanguage.Layout.Rules use Arrangement
+from RattleLanguage.Layout.Shapes use Shape, array_shape, tag_of_variant
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleMini.Layouts use arrangement
+from RattleMini.Objects use object, plus, set_tag, size, width_for, write_tag
+from RattleMini.Words use Command, Word, number, skip, store
+from RattleMiniProof.Encodings.Arrangement use tag_fits, tag_for-shape, tag_is_inside, tag_of_shape
+from RattleMiniProof.Encodings.Shapes use tag_bytes, tag_for
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, value
+from RattleMiniProof.Machine.Scene use CanRunIn, Is, Scene, after_in
+from RattleMiniProof.Objects.Addresses use plus_is
+from RattleMiniProof.Objects.Layouts use arrangement_found, is_type_size, size_found
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record IsTagged (scene : Scene) (command : Command) (start : ℕ) (part : Range) (tag : Option ℕ)
+    : Type 0 where
+  pub can_run : CanRunIn scene command
+  pub keeps : (address : ℕ)
+      → (tag ≡ none) ⊎ (address < start + part.start) ⊎ (start + part.start + part.size ≤ address)
+      → after_in scene command address ≡ scene.bytes address
+  pub has_tag : (n i : ℕ)
+      → tag ≡ some n
+      → i < part.size
+      → after_in scene command (start + (part.start + i)) ≡ word_bytes n i
+  pub are_bytes : (address : ℕ) → after_in scene command address < 256
+
+pub stored_are_bytes : (count address word : ℕ) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → (a : ℕ) → stored count address word bytes a < 256
+unfolding stored
+stored_are_bytes zero _ _ _ are_bytes a = are_bytes a
+stored_are_bytes (suc count) address word bytes are_bytes a =
+    let later =
+      stored_are_bytes count (address + 1) (Prim.Native.Nat.◌/◌ word 256) bytes are_bytes a in
+    by_test (eqb a address) (λ same. rw same omega) λ differs. rw differs later
+
+width_found : (n : ℕ) (w : Width) → width_for n ≡ some w → byte_count w ≡ n
+width_found n w found =
+    by_test (eqb n 8)
+      (λ is. let same : Bits64 ≡ w = cc only (rw is at found) in rw (← same) (grind_qf only is))
+      λ not_8.
+        by_test (eqb n 1)
+          (λ is.
+            let same : Bits8 ≡ w = cc only (rw (not_8, is) at found) in
+            rw (← same) (grind_qf only is))
+          λ not_1.
+            by_test (eqb n 4)
+              (λ is.
+                let same : Bits32 ≡ w = cc only (rw (not_8, not_1, is) at found) in
+                rw (← same) (grind_qf only is))
+              λ not_4.
+                by_test (eqb n 2)
+                  (λ is.
+                    let same : Bits16 ≡ w = cc only (rw (not_8, not_1, not_4, is) at found) in
+                    rw (← same) (grind_qf only is))
+                  λ not_2. absurd (cc only (rw (not_8, not_1, not_4, not_2) at found))
+
+fits_word : (w : Width) (n : ℕ) → n < 256 ^ byte_count w → n < 2 ^ 64
+fits_word Bits8 _ small = omega only small
+fits_word Bits16 _ small = omega only small
+fits_word Bits32 _ small = omega only small
+fits_word Bits64 _ small = omega only small
+
+skips : (scene : Scene) (start : ℕ) (part : Range) (tag : Option ℕ)
+    → (tag ≡ none) ⊎ (part.size ≡ 0)
+    → IsTagged scene skip start part tag
+unfolding CanRun after
+skips scene _ _ _ nothing = record {
+  can_run = tt;
+  keeps = λ _ _. refl;
+  has_tag = λ _ _ is_tag inside. elim nothing [
+    | inl no_tag ↦ absurd (cc only (no_tag, is_tag))
+    | inr empty ↦ absurd (omega only (empty, inside))
+  ];
+  are_bytes = scene.are_bytes;
+}
+
+stores : (scene : Scene) (w : Width) (to : Word) (start n : ℕ) (part : Range)
+    → byte_count w ≡ part.size
+    → n < 2 ^ 64
+    → Is scene to (start + part.start)
+    → AllIn scene.rights.may_write (start + part.start) part.size
+    → IsTagged scene (store w to (number n)) start part (some n)
+unfolding CanRun CanCompute after value
+stores scene w to start n part has_width small is_at may_write =
+    let is_word : value scene.frame scene.bytes (number n) ≡ n = omega only small in
+    let is_after : after_in scene (store w to (number n))
+        ≡ stored part.size (start + part.start) n scene.bytes =
+      λ i. stored (has_width i) (is_at.has_value i) (is_word i) scene.bytes in
+    record {
+      can_run = (is_at.can_compute, tt, rw (is_at.has_value, has_width) may_write);
+      keeps = λ address outside.
+          (λ i. is_after i address)
+          ∙ (stored_writes part.size (start + part.start) n scene.bytes).keeps address
+              (elim outside [ inl never ↦ absurd (cc only never) | inr apart ↦ apart ]);
+      has_tag = λ m i same inside.
+          let is_n : n ≡ m = cc only same in
+          let place : start + (part.start + i) ≡ start + part.start + i = omega only in
+          (λ j. is_after j (place j))
+          ∙ word_bytes-stored part.size (start + part.start) n i scene.bytes inside
+          ∙ ap (λ it. word_bytes it i) is_n;
+      are_bytes = λ address.
+          subst⁻¹ (λ (bytes : ℕ → ℕ). bytes address < 256) is_after
+            (stored_are_bytes part.size (start + part.start) n scene.bytes scene.are_bytes address);
+    }
+
+writes_tag :
+    (scene : Scene) (shape : Arrangement) (address : Word) (start : ℕ) (tag : Option ℕ)
+    (command : Command)
+    → write_tag shape address tag ≡ some command
+    → ((n : ℕ) → tag ≡ some n → n < 256 ^ shape.tag.size)
+    → start + shape.tag.start + shape.tag.size < 2 ^ 64
+    → Is scene address start
+    → AllIn scene.rights.may_write (start + shape.tag.start) shape.tag.size
+    → IsTagged scene command start shape.tag tag
+writes_tag scene shape _ start none command found _ _ _ _ =
+    let same : skip ≡ command = cc only found in
+    subst (λ it. IsTagged scene it start shape.tag none) same
+      (skips scene start shape.tag none (inl refl))
+writes_tag scene shape address start (some n) command found small is_low is_at may_write =
+    by_size shape.tag.size refl found
+  where
+    by_size : (bytes : ℕ)
+        → shape.tag.size ≡ bytes
+        → (elim bytes as (λ _. Option Command) [
+          | zero ↦ some skip
+          | suc k ↦
+              bind (width_for (suc k)) λ w. some (store w (plus address shape.tag.start) (number n))
+        ])
+          ≡ some command
+        → IsTagged scene command start shape.tag (some n)
+    by_size zero empty own =
+        let same : skip ≡ command = cc only own in
+        subst (λ it. IsTagged scene it start shape.tag (some n)) same
+          (skips scene start shape.tag (some n) (inr empty))
+    by_size (suc k) has_bytes own =
+        let (w, has_width, is_it) = bind_found (width_for (suc k)) _ own in
+        let same : store w (plus address shape.tag.start) (number n) ≡ command = cc only is_it in
+        let counts = width_found (suc k) w has_width ∙ sym has_bytes in
+        subst (λ it. IsTagged scene it start shape.tag (some n)) same
+          (stores scene w _ start n shape.tag counts (fits_word w n (rw counts (small n refl)))
+            (plus_is scene address start shape.tag.start (omega only is_low) is_at) may_write)
+
+mod _ (declarations : Declarations) where
+  no_tag_in : (found : Option Layout) (shape : Layout → Shape) (variant : ℕ)
+      → ((it : Layout) → (shape it).tags ≡ std.List.[])
+      → bind (bind found λ it. some (shape it)) (λ it. tag_of_variant it variant) ≡ none
+  no_tag_in none _ _ _ = refl
+  no_tag_in (some it) _ _ empty = rw (empty it)
+
+  pub array_has_no_tag : (element : Concrete) (count variant : ℕ)
+      → tag_for declarations (array_of element count) variant ≡ none
+  unfolding tag_for
+  array_has_no_tag element count variant =
+      no_tag_in (layout_within declarations declarations.limits.max_type_depth element)
+        (λ it. array_shape it count) variant λ _. refl
+
+  vector_has_no_tag : (lane : Concrete) (count variant : ℕ)
+      → tag_for declarations (simd_of lane count) variant ≡ none
+  unfolding tag_for
+  vector_has_no_tag lane count variant =
+      no_tag_in
+        (bind (only_if (is_vector lane count) lane)
+          (layout_within declarations declarations.limits.max_type_depth))
+        (λ it. record (array_shape it count) { align = Prim.Native.Nat.◌*◌ count it.size }) variant
+        λ _. refl
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) (scene : Scene)
+    (address : Word) (start whole variant : ℕ) (command : Command) (is_at : Is scene address start)
+    (is_low : start + whole < 2 ^ 64) (may_write : AllIn scene.rights.may_write start whole) where
+  abbrev Tags : Concrete → Type 0
+  Tags ty =
+      IsTagged scene command start (tag_bytes declarations ty) (tag_for declarations ty variant)
+
+  without_tag : (ty : Concrete)
+      → tag_for declarations ty variant ≡ none
+      → ◌≡◌ {A = Option Command} (some skip) (some command)
+      → Tags ty
+  without_tag ty no_tag found =
+      let same : skip ≡ command = cc only found in
+      subst
+        (λ it.
+          IsTagged scene it start (tag_bytes declarations ty) (tag_for declarations ty variant))
+        same (skips scene start _ _ (inl no_tag))
+
+  arranged : (ty : Concrete)
+      → size declarations ty ≡ some whole
+      → bind
+          (arrangement declarations ty)
+          (λ it. write_tag it address (bind (get_elem? it.tags variant) λ tag. tag))
+        ≡ some command
+      → Tags ty
+  arranged ty has_size found =
+      let (it, is_it, writes) = bind_found (arrangement declarations ty) _ found in
+      let (shape, has_shape, same_tag, same_tags, _) = arrangement_found declarations ty it is_it in
+      let part : it.tag ≡ tag_bytes declarations ty =
+        sym same_tag ∙ tag_of_shape declarations is_for_x86 ty shape has_shape in
+      let tag : bind (get_elem? it.tags variant) (λ own. own) ≡ tag_for declarations ty variant =
+        sym (
+          tag_for-shape declarations is_for_x86 ty shape has_shape variant
+          ∙ ap (λ all. bind (get_elem? all variant) λ (own : Option ℕ). own) same_tags) in
+      let (_, has_layout, _) = size_found declarations ty whole has_size in
+      let inside : it.tag.start + it.tag.size ≤ whole =
+        rw (part, ← is_type_size declarations ty whole has_size)
+          (tag_is_inside declarations is_for_x86 ty (ap is_some has_layout)) in
+      rw (← part, ← tag)
+        (writes_tag scene it address start _ command writes
+          (λ n is_n. rw part (tag_fits declarations is_for_x86 ty variant n (sym tag ∙ is_n)).0)
+          (omega only (inside, is_low)) is_at
+          λ a above below. may_write a (omega only above) (omega only (below, inside)))
+
+  pub set_tag_tags : (ty : Concrete)
+      → size declarations ty ≡ some whole
+      → set_tag declarations (object address ty) variant ≡ some command
+      → Tags ty
+  unfolding set_tag
+  set_tag_tags (array_of element count) _ found =
+      without_tag _ (array_has_no_tag declarations element count variant) found
+  set_tag_tags (simd_of lane count) _ found =
+      without_tag _ (vector_has_no_tag declarations lane count variant) found
+  set_tag_tags ty has_size found = arranged ty has_size found

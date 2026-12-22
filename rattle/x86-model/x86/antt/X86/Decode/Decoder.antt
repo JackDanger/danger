@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- From bytes to an instruction: `48 01 C8` is `add rax, rcx`.
+-- Bytes that fit no line are invalid, unless some processors run them or they may belong to an
+-- extension that the model omits.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  broadcastIgnored, clwbUnderVex, clzeroPrefixIgnored, highVectorIgnored, kernelPrefixIgnored,
+  pkruPrefixIgnored, rdpruPrefixIgnored, scalarVexLength, storeEvexBitIgnored, systemPrefixIgnored,
+  udSkipsOperand, waitPrefixIgnored, xcrPrefixIgnored, zeroingIgnored,
+}
+use X86.Config.Config.{CpuModel-hasLaterAvx10}
+use X86.Config.Feature
+use X86.Decode.DecodeM.{
+  DecodeM, PrefixField, TupleType-unscaled, amd, amdMayIgnore, broadcastBytes, change, changeHead,
+  consume, eqPrefixField, head, in64BitMode, invalid, mem, modrm, orLenient, pure, require,
+  reservedIf, skipOperand, state, ◌>>=◌, ◌>>◌,
+}
+use X86.Decode.DecodeM.PrefixField.{aaa, evexB, lock, nd, v4, vvvv, x4, z}
+use X86.Decode.Head
+use X86.Decode.Head.{Dialect, Head, MandatoryPrefix-rep, eqMandatoryPrefix, maxLength}
+use X86.Decode.Head.MandatoryPrefix.{np, p66, pF3}
+use X86.Decode.Line.{Line, Variant, When, When-holds}
+use X86.Decode.Line.When.{digit, has, intel, register}
+use X86.Decode.Map.Map0F.{map0FLines}
+use X86.Decode.Map.Map0F38.{map0F38Lines}
+use X86.Decode.Map.Map0F3A.{map0F3ALines}
+use X86.Decode.Map.Map4.{map4Lines}
+use X86.Decode.Map.Map5.{map5Lines}
+use X86.Decode.Map.Map6.{map6Lines}
+use X86.Decode.Map.Map7.{map7Lines}
+use X86.Decode.Map.OneByte.{oneByteLines}
+use X86.Decode.Map.X87Escape.{x87EscapeLines}
+use X86.Decode.Parser
+use X86.Decode.Parser.{Parser}
+use X86.Decode.Parser.Parser.{reserved, ret}
+use X86.Decode.Unmodelled.{Head-mayBeOmitted, unlessOmitted}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqList, eqNat, false, modNat, none, some, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{CacheInstr, Move}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Instr.Instr.{cache, move, opmask, simdCompare, simdMove, simdShuffle}
+use X86.Syntax.Operand.{Encoding, GprMem, Rep, eqEncoding, eqRep}
+use X86.Syntax.Simd.{SimdShuffle}
+use X86.Syntax.Simd.SimdMove.{extractps, movHalfStore, movToInt, movntdq, movntp, pextr}
+
+unfoldable pub lines : List Line
+lines =
+    oneByteLines ++ x87EscapeLines ++ map0FLines ++ map0F38Lines ++ map0F3ALines ++ map4Lines
+    ++ map5Lines ++ map6Lines ++ map7Lines
+
+-- The lines that can fit each opcode byte.
+unfoldable pub linesByByte : List (List Line)
+linesByByte =
+    List.map
+      (λ byte. List.filter (λ l. l.first % 256 ≤ᵇ byte && byte <ᵇ l.first % 256 + l.count) lines)
+      (List.range 256)
+
+unfoldable pub candidates : (h : Head) (ls : List Line) → List (Variant × DecodeM Instr)
+candidates h ls =
+    let escape = Head.opcodeKey h / 256 in
+    List.flatMap
+      (λ l. List.map (λ v. (v, l.read)) (List.filter (λ x. x.encoding == h.encoding) l.variants))
+      (List.filter (λ l. l.first / 256 == escape) ls)
+
+unfoldable pub allHold : List When → DecodeM Bool
+allHold [] = pure true
+allHold (c ∷ rest) = do elim (← When-holds c) [ true ↦ allHold rest | false ↦ pure false ]
+
+-- The choice under which zeroing is ignored.
+unfoldable pub zeroingChoice : Instr → Choice
+zeroingChoice (opmask _) = storeEvexBitIgnored
+zeroingChoice (simdCompare _) = storeEvexBitIgnored
+zeroingChoice (simdShuffle (SimdShuffle.vpshufbitqmb _)) = storeEvexBitIgnored
+zeroingChoice (simdMove (movHalfStore _ _ _ _ _)) = storeEvexBitIgnored
+zeroingChoice (simdMove (movntdq _ _ _)) = storeEvexBitIgnored
+zeroingChoice (simdMove (movntp _ _ _ _)) = storeEvexBitIgnored
+zeroingChoice (simdMove (pextr _ _ (GprMem.mem _) _ _)) = storeEvexBitIgnored
+zeroingChoice (simdMove (extractps _ (GprMem.mem _) _ _)) = storeEvexBitIgnored
+zeroingChoice (simdMove (movToInt _ _ (GprMem.mem _) _)) = storeEvexBitIgnored
+zeroingChoice _ = zeroingIgnored
+
+-- Every prefix field that is set was used. Some AMD processors ignore zeroing if the instruction
+-- takes no mask. AMD erratum 1339.
+unfoldable pub allUsed : (i : Instr) → DecodeM Unit
+allUsed i = do
+  let unused = (← state).unused
+  if unused == [ z ] then amdMayIgnore (zeroingChoice i) z else require (List.isEmpty unused)
+
+unfoldable pub firstFit : List (Variant × DecodeM Instr) → DecodeM Instr
+firstFit [] = invalid
+firstFit ((v, read) ∷ rest) = do
+  elim (← allHold v.conditions) [
+    | false ↦ firstFit rest
+    | true ↦ do change λ d. record d { tuple = v.tuple }; i ← read; allUsed i; pure i
+  ]
+
+unfoldable pub byLine : DecodeM Instr
+byLine = do h ← head; firstFit (candidates h (List.getD linesByByte (Bits.toNat h.opcode) []))
+
+-- ## Bytes that fit no line, yet run on some processors
+
+-- Outside 64-bit mode the fifth bit of `vvvv` or of a vector index is invalid or ignored.
+unfoldable pub checkHighRegister : DecodeM Unit
+checkHighRegister = do
+  if (← in64BitMode) || (← head).v4 == 0
+      then pure tt
+      else do amdMayIgnore highVectorIgnored v4; changeHead λ h. record h { v4 = 0 }
+
+-- The line, but fitting only a register operand.
+unfoldable pub onRegister : (x : Variant × DecodeM Instr) → Variant × DecodeM Instr
+onRegister x = (record x.0 { conditions = x.0.conditions ++ [ register ] }, x.1)
+
+-- AMD may ignore the broadcast bit on a register. AMD erratum 1339.
+unfoldable pub withoutBroadcast : DecodeM Instr
+withoutBroadcast = do
+  consume evexB
+  changeHead λ h. record h { evexB = false }
+  h ← head
+  i ← firstFit (List.map onRegister (candidates h (List.getD linesByByte (Bits.toNat h.opcode) [])))
+  require (Option.isSome (broadcastBytes (← state).tuple))
+  pure i
+
+-- AMD may ignore a 66, F2 or F3 prefix that selects no form of `0F 01`.
+unfoldable pub withoutPrefix : DecodeM Instr
+withoutPrefix = do
+  require (Head.opcodeKey (← head) == 0x0F01 && Head.mandatory (← head) != np)
+  changeHead λ h. record h { prefix66 = false; rep = Rep.none }
+  byLine
+
+-- The choice under which `onSomeAmd` applies.
+unfoldable pub amdChoice : DecodeM Choice
+amdChoice = do
+  h ← head
+  if h.evexB
+      then (let movesMask =
+            h.pp == pF3 && List.contains [ 0x0F3838, 0x0F3839 ] (Head.opcodeKey h) in
+          pure (if movesMask then storeEvexBitIgnored else broadcastIgnored))
+      else if Head.opcodeKey h == 0x0F01
+      then do
+        let own : List (List Nat × Choice) = [
+          ([ 0xCA, 0xCB, 0xD8, 0xD9, 0xDA, 0xDB, 0xDD, 0xDF ], kernelPrefixIgnored),
+          ([ 0xC8, 0xC9, 0xFA, 0xFB ], waitPrefixIgnored),
+          ([ 0xD0, 0xD1 ], xcrPrefixIgnored),
+          ([ 0xEE, 0xEF ], pkruPrefixIgnored),
+          ([ 0xFC ], clzeroPrefixIgnored),
+          ([ 0xFD ], rdpruPrefixIgnored),
+        ]
+        let m = Bits.toNat (← modrm)
+        pure (
+            Option.getD (Option.map (λ x. x.1) (List.find? (λ x. List.contains x.0 m) own))
+              systemPrefixIgnored)
+      else pure systemPrefixIgnored
+
+unfoldable pub onSomeAmd : DecodeM Instr
+onSomeAmd = do require (← amd); if (← head).evexB then withoutBroadcast else withoutPrefix
+
+-- CLWB under VEX or EVEX, which stands in for 66 and REX. Its other fields are ignored.
+unfoldable pub onSomeIntel : DecodeM Instr
+onSomeIntel = do
+  require (Head.opcodeKey (← head) == 0x0FAE && (← head).pp == p66)
+  require (← allHold [ intel, has Feature.clwb, digit 6 ])
+  pure (cache (CacheInstr.clwb (← mem)))
+
+-- VEX.L is set on a scalar floating-point instruction of map 0F, other than an estimate.
+unfoldable pub Head-isLongScalar : (h : Head) → Bool
+Head-isLongScalar h =
+    let scalar =
+      if MandatoryPrefix-rep h.pp == Rep.none
+      then [ 0x2E, 0x2F ]
+      else [ 0x10, 0x11, 0x2A, 0x2C, 0x2D, 0x51, 0x58, 0x59, 0x5A, 0x5C, 0x5D, 0x5E, 0x5F, 0xC2 ] in
+    h.encoding == Encoding.vex
+    && h.map == 1
+    && h.ll != 0 # 2
+    && List.contains scalar (Bits.toNat h.opcode)
+
+unfoldable pub decodeLenient : DecodeM Instr
+decodeLenient = do
+  let checked = do checkHighRegister; orLenient (← amdChoice) byLine onSomeAmd
+  i ← orLenient clwbUnderVex checked onSomeIntel
+  reservedIf scalarVexLength (Head-isLongScalar (← head))
+  pure i
+
+unfoldable pub Head-setFields : (h : Head) → List PrefixField
+Head-setFields h = List.filterMap (λ (x : PrefixField × Bool). if x.1 then some x.0 else none) [
+  (lock, h.lock),
+  (x4, h.x4 != 0 && ! h.rex2),
+  (vvvv, h.vvvv != 0),
+  (v4, h.v4 != 0),
+  (aaa, h.aaa != 0 # 3),
+  (z, h.z),
+  (evexB, h.evexB),
+  (nd, h.nd),
+]
+
+-- UD1 and UD0 act as UD2 with an operand.
+unfoldable pub Head-isUdWithOperand : (h : Head) → Bool
+Head-isUdWithOperand h =
+    h.encoding == Encoding.legacy && List.contains [ 0x0FB9, 0x0FFF ] (Head.opcodeKey h)
+
+unfoldable pub afterHead : (d : Dialect) (h : Head) → Parser Instr
+afterHead d h =
+    if Head-isUdWithOperand h
+    then reserved udSkipsOperand (
+        Parser.bind
+          (skipOperand (record {
+            dialect = d;
+            head = h;
+            tuple = TupleType-unscaled;
+            address = none;
+            unused = [];
+          }))
+          λ _. ret (move Move.ud2))
+    else Parser.bind
+        (unlessOmitted (Head-mayBeOmitted h d.cpu) (
+          decodeLenient (record {
+            dialect = d;
+            head = h;
+            tuple = TupleType-unscaled;
+            address = none;
+            unused = Head-setFields h;
+          })))
+        λ x. ret x.0
+
+unfoldable pub decode : (d : Dialect) → Parser Instr
+decode d =
+    let start = unlessOmitted (CpuModel-hasLaterAvx10 d.cpu) (Head.parse d maxLength Head.empty) in
+    Parser.upTo (Parser.bind start (afterHead d)) maxLength

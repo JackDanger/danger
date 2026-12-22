@@ -1,0 +1,280 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What selection is held to. Block b of Mid becomes block b of Low, and each line of Mid becomes
+-- some lines of Low in its place, perhaps none. A way to select a line is a lemma: it says that the
+-- lines of Low run, and leave the registers that are live after the line holding what Mid's hold.
+-- Such a lemma may use all that the lines before it in the block did, so an earlier line may be
+-- taken into a later one. What a block needs of the blocks after it is which registers are live at
+-- their starts.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Class, FnId
+from Rattle.mid.specs.Graph use
+    Code as MidCode, End as MidEnd, Graph as MidGraph, Line, branch, call, jump, plain, return,
+    stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs as Words, assign, effect, havoc, nothing, operand, set, target, test, write
+from Rattle.mid.types use Inst as MidInst, Operand
+from Rattle.selected.specs.Chip use Chip
+from Rattle.wide_low.specs.Graph use End, Graph
+from Rattle.wide_low.specs.Meaning use
+    Regs, State, above, after_call, core, finish, from_core, get, holds_bits, initial, put,
+    put_both, receive_all, word_in
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use
+    AreBytes, AreWords, Around, Bytes, Floats, Junk, Mem, go, refill, ret as back
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Tests use Passes as T
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {O C : Type 0} {τ : Target O C} where
+  -- ---- lines of Low that run to their end, whatever word each Havoc takes. A call is no such
+  -- line.
+  unfoldable pub Runs : List (Inst O) → Regs τ → Mem → ((Regs τ) → Mem → Type 0) → Type 0
+  Runs [] t m P = P t m
+  Runs (Inst.Nop ∷ ls) t m P = Runs ls t m P
+  Runs (Inst.Op op ∷ ls) t m P = elim (perform (τ.meaning op) (core t m)) [
+    | none ↦ ⊥
+    | some c ↦ Runs ls (from_core t c) (refill m c.mem m.world) P
+  ]
+  Runs (Inst.Move d s ∷ ls) t m P =
+      T (eqb (holds_bits d) (holds_bits s)) × Runs ls (put_both t d (get t s) (above t s)) m P
+  Runs (Inst.Call g ∷ ls) t m P = ⊥
+  Runs (Inst.Havoc d ∷ ls) t m P =
+      (z : Junk) → Runs ls (put_both t d (z 0 % 2 ^ holds_bits d) (z 1)) m P
+  Runs (Inst.Address d at ∷ ls) t m P = Runs ls (put t (Loc.Gpr d) (m.space.symbol at % 2 ^ 64)) m P
+
+-- ---- how a run of Mid with the float choices φ reached a point of a block: the lines before it,
+-- the latest first, led to these words and memory
+pub data Past (φ : Floats) (area : ℕ) : List Line → Words → Mem → Type 0 where
+  begun : (ρ : Words) (m : Mem) → m.space.floats ≡ φ → Past φ area [] ρ m
+  did : {past : List Line} {i : MidInst} {ρ : Words} {m : Mem}
+      → Past φ area past ρ m
+      → effect area ρ m i ≡ some nothing
+      → Past φ area (plain i ∷ past) ρ m
+  wrote : {past : List Line} {i : MidInst} {ρ : Words} {m : Mem} (d v : ℕ)
+      → Past φ area past ρ m
+      → effect area ρ m i ≡ some (set d v)
+      → Past φ area (plain i ∷ past) (update ρ d v) m
+  lost : {past : List Line} {i : MidInst} {ρ : Words} {m : Mem} (d v : ℕ)
+      → Past φ area past ρ m
+      → effect area ρ m i ≡ some (havoc d)
+      → v < 2 ^ 64
+      → Past φ area (plain i ∷ past) (update ρ d v) m
+  stored : {past : List Line} {i : MidInst} {ρ : Words} {m m' : Mem}
+      → Past φ area past ρ m
+      → effect area ρ m i ≡ some (write m')
+      → Past φ area (plain i ∷ past) ρ m'
+  called :
+      {past : List Line} {ρ : Words} {m : Mem} (g : ℕ) (args : List Operand) (results ws : List ℕ)
+      (at : Bytes) (w : Around)
+      → Past φ area past ρ m
+      → Past φ area (call g args results ∷ past) (assign ρ results ws) (refill m at w)
+
+mod _ {O C : Type 0} {τ : Target O C} where
+  -- each number fits what holds it
+  pub record Fit (t : Regs τ) : Type 0 where
+    pub general : (r : ℕ) → t.gpr r < 2 ^ 64
+    pub vector : (x : ℕ) → t.vec x < 2 ^ 128
+    pub arguments : (k : ℕ) → t.ins k < 2 ^ 64
+    pub outgoing : (k : ℕ) → t.outs k < 2 ^ 64
+
+-- ---- what selection chose
+abbrev pub Live : Type 0
+Live = ℕ → Bool
+
+pub record Choice {O C : Type 0} {τ : Target O C} (χ : Chip τ) : Type 0 where
+  pub regs : ℕ  -- Mid's registers are below this
+  pub fresh : ℕ  -- Low's registers from this number on are new ones
+  pub class : ℕ → Class  -- the file of each register of Mid
+  pub kept : ℕ → ℕ  -- the register that holds the nth saved register as it was at the entry
+  pub reached : ℕ → Bool  -- the blocks that have code
+  pub start : ℕ → Live  -- the registers live at the start of each
+  pub enter : List (Inst O)  -- the lines put before block 0's own
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} where
+  -- the lines that stand before a block's own
+  abbrev pub lead : Choice χ → ℕ → List (Inst O)
+  lead κ zero = κ.enter
+  lead κ (suc b) = []
+
+-- K holds of the words and the memory after a line with that effect
+abbrev pub Then : Words → Mem → Effect → (Words → Mem → Type 0) → Type 0
+Then ρ m nothing K = K ρ m
+Then ρ m (set d v) K = K (update ρ d v) m
+Then ρ m (havoc d) K = ⊥
+Then ρ m (write w) K = K ρ w
+
+-- where the next block is to be found
+abbrev pub next : MidEnd → Words → Option ℕ
+next (jump l) ρ = some l
+next (branch c a b) ρ = some (cond (test ρ c) a b)
+next (switch r cases o) ρ = target cases o (ρ r % 2 ^ 64)
+next (return values) ρ = none
+next stuck ρ = none
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (π : ℕ → Places) (G : MidGraph) (L : Graph τ)
+    (κ : Choice χ) where
+  -- ---- a register of Mid holds its word: whole in a general register, and in a vector
+  -- register in the low half, or in the high half of the one before it
+  abbrev pub Holds : Class → Regs τ → ℕ → ℕ → Type 0
+  Holds Class.Int t r v = t.gpr (τ.first + r) ≡ v
+  Holds Class.Float t r v = t.vec (τ.first + r) % 2 ^ 64 ≡ v
+  Holds Class.Low t r v = t.vec (τ.first + r) % 2 ^ 64 ≡ v
+  Holds Class.High t r v = κ.class (r - 1) ≡ Class.Low → t.vec (τ.first + (r - 1)) / 2 ^ 64 ≡ v
+
+  -- `Stands`: the two sides agree at a point of a block. first is the general registers as the call
+  -- began, and area where the function's area starts.
+  pub record Stands (live : Live) (ρ : Words) (area : ℕ) (m : Mem) (t : Regs τ) (first : ℕ → ℕ)
+      : Type 0 where
+    pub values : (r : ℕ) → T (live r) → Holds (κ.class r) t r (ρ r)
+    pub kept : (i : ℕ) → i < length τ.saved → t.gpr (κ.kept i) ≡ first (get_or τ.saved i 0)
+    pub stack : (t.gpr τ.isa.sp + 8 * L.outgoing) % 2 ^ 64 ≡ area
+    pub fit : Fit t
+    pub bytes : AreBytes m.at
+
+  -- what Low owes after a line of Mid with that effect
+  abbrev pub After : Live → Words → ℕ → Mem → Effect → (ℕ → ℕ) → Regs τ → Mem → Type 0
+  After live ρ area m nothing first t m' = (m' ≡ m) × Stands live ρ area m' t first
+  After live ρ area m (set d v) first t m' = (m' ≡ m) × Stands live (update ρ d v) area m' t first
+  After live ρ area m (havoc d) first t m' =
+      (m' ≡ m) × (v : ℕ) × (v < 2 ^ 64) × Stands live (update ρ d v) area m' t first
+  After live ρ area m (write w) first t m' = (m' ≡ w) × Stands live ρ area m' t first
+
+  -- ---- what a rule of selection proves, of a line or of a block's end. A `Moment` is any point
+  -- that the lines `past` can reach, with the two sides agreeing on the registers of `live`.
+  abbrev pub Moment :
+      List Line → Live → ((area : ℕ) → Words → Mem → Regs τ → (ℕ → ℕ) → Type 0) → Type 0
+  Moment past live P =
+      (area : ℕ) (ρ : Words) (m : Mem) (t : Regs τ) (first : ℕ → ℕ)
+      → Past χ.floats area past ρ m
+      → Stands live ρ area m t first
+      → P area ρ m t first
+
+  -- a line of Mid that does not call
+  abbrev pub Becomes : List Line → Live → MidInst → List (Inst O) → Live → Type 0
+  Becomes past live i code after = Moment past live λ area ρ m t first.
+      (e : Effect) → effect area ρ m i ≡ some e → Runs code t m (After after ρ area m e first)
+
+  -- two such lines, of which the first is no havoc
+  abbrev pub Joins : List Line → Live → MidInst → MidInst → List (Inst O) → Live → Type 0
+  Joins past live i j code after = Moment past live λ area ρ m t first.
+      (e : Effect)
+      → effect area ρ m i ≡ some e
+      → Then ρ m e λ ρ₁ m₁.
+        (e' : Effect)
+        → effect area ρ₁ m₁ j ≡ some e'
+        → Runs code t m (After after ρ₁ area m₁ e' first)
+
+  -- a call: `before` puts the words in their places, and `later` takes the answers from theirs
+  abbrev pub Passes :
+      List Line
+      → Live
+      → FnId
+      → List Operand
+      → List ℕ
+      → List (Inst O)
+      → List (Inst O)
+      → Live
+      → Type 0
+  Passes past live g args results before later after = Moment past live λ area ρ m t first.
+      Runs before t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × (map (word_in t₁ t₁.outs) (π g.id).params ≡ map (operand ρ) args)
+        × ((ws : List ℕ) (at : Bytes) (w : Around) (z : Junk)
+            → AreWords ws
+            → AreBytes at
+            → Runs later (receive_all (after_call (π g.id) t₁ z) (π g.id).results ws)
+                (refill m at w)
+                λ t₂ m₂. (m₂ ≡ refill m at w) × Stands after (assign ρ results ws) area m₂ t₂ first)
+
+  -- Low's end goes to block l, where the two sides agree on the registers live there, and nothing
+  -- jumps to block 0
+  abbrev pub Goes : End C → Words → ℕ → ℕ → Regs τ → (ℕ → ℕ) → Mem → Type 0
+  Goes e' ρ area l t first m =
+      (0 < l)
+      × T (κ.reached l)
+      × (k : Junk → State τ) × (finish π L e' t first m ≡ go k m)
+      × ((z : Junk)
+          → (get_elem? L.blocks l ≡ some ((k z).lines, (k z).end))
+            × Stands (κ.start l) ρ area m (k z).regs (k z).first)
+
+  abbrev pub Jumps : MidEnd → List (Inst O) → End C → Words → ℕ → Mem → Regs τ → (ℕ → ℕ) → Type 0
+  Jumps e code e' ρ area m t first =
+      (l : ℕ) (c : MidCode)
+      → next e ρ ≡ some l
+      → get_elem? G.blocks l ≡ some c
+      → Runs code t m λ t' m'. (m' ≡ m) × Goes e' ρ area l t' first m'
+
+  -- Where Mid's end goes to a block, Low runs to its own end and goes there. Where Mid returns, Low
+  -- returns the same words. Where Mid is stuck it owes nothing.
+  abbrev pub Closes : MidEnd → List (Inst O) → End C → Words → ℕ → Mem → Regs τ → (ℕ → ℕ) → Type 0
+  Closes (return values) code e' ρ area m t first =
+      Runs code t m λ t' m'. (m' ≡ m) × (finish π L e' t' first m' ≡ back (map (operand ρ) values))
+  Closes stuck code e' ρ area m t first = Unit {0}
+  Closes (jump l) code e' ρ area m t first = Jumps (jump l) code e' ρ area m t first
+  Closes (branch c a b) code e' ρ area m t first = Jumps (branch c a b) code e' ρ area m t first
+  Closes (switch r cases o) code e' ρ area m t first =
+      Jumps (switch r cases o) code e' ρ area m t first
+
+  -- ---- a block, from the point after the lines `past`, with `live` the registers the two sides
+  -- agree on
+  pub data Walk (e : MidEnd) (e' : End C)
+      : List Line → Live → List Line → List (Inst O) → Type 0 where
+    line :
+        {past : List Line} {live after : Live} {i : MidInst} {ls : List Line}
+        (code rest : List (Inst O))
+        → Becomes past live i code after
+        → Walk e e' (plain i ∷ past) after ls rest
+        → Walk e e' past live (plain i ∷ ls) (code ++ rest)
+    both :
+        {past : List Line} {live after : Live} {i j : MidInst} {ls : List Line}
+        (code rest : List (Inst O))
+        → Joins past live i j code after
+        → Walk e e' (plain j ∷ plain i ∷ past) after ls rest
+        → Walk e e' past live (plain i ∷ plain j ∷ ls) (code ++ rest)
+    calls :
+        {past : List Line} {live after : Live} {g : FnId} {args : List Operand} {results : List ℕ}
+        {ls : List Line} (before later rest : List (Inst O))
+        → Passes past live g args results before later after
+        → Walk e e' (call g.id args results ∷ past) after ls rest
+        → Walk e e' past live
+            (call g.id args results ∷ ls)
+            (before ++ (Inst.Call g ∷ (later ++ rest)))
+    closes : {past : List Line} {live : Live} {code : List (Inst O)}
+        → Moment past live (λ area ρ m t first. Closes e code e' ρ area m t first)
+        → Walk e e' past live [] code
+
+-- ---- the whole function
+pub record Selected {O C : Type 0} {τ : Target O C} (χ : Chip τ) (π : ℕ → Places) (G : MidGraph)
+    (L : Graph τ) : Type 0 where
+  pub choice : Choice χ
+  pub area : L.area ≡ G.area
+  -- Low's first lines make the two sides agree at block 0, for words in Mid's registers that some
+  -- junk gives
+  pub entry : (base : ℕ) (ws : List ℕ) (m : Mem) (y : Junk)
+      → base < 2 ^ 64
+      → AreWords ws
+      → AreBytes m.at
+      → (z : Junk) × Runs choice.enter (initial π L base ws y) m λ t m'.
+          (m' ≡ m)
+          × Stands π G L choice
+              (choice.start 0)
+              (assign (λ r. z r % 2 ^ 64) G.params ws)
+              base m' t
+              (initial π L base ws y).gpr
+  pub first : T (choice.reached 0)
+  pub blocks : (b : ℕ) (c : MidCode)
+      → T (choice.reached b)
+      → get_elem? G.blocks b ≡ some c
+      → (ls : List (Inst O)) × (e' : End C) × (get_elem? L.blocks b
+          ≡ some (lead choice b ++ ls, e'))
+        × Walk π G L choice c.1 e' [] (choice.start b) c.0 ls

@@ -1,0 +1,110 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a derive sees of a type.
+
+mod projections;
+
+use crate::Error;
+use crate::token::{Placed, Tokens, read};
+use crate::trace::Stamp;
+pub use projections::{Projection, projections_in};
+use syntax::{Input, Kind, Nonterminal, TokenBuf, TokenKind, Trace};
+
+/// The type without its derives or its ghost fields. If it `keeps_docs` and has no ghost field, each
+/// doc comment inside it becomes an attribute. Every token gets the trace of the `derive`.
+pub(crate) fn input_of(
+    item: Input<'_>,
+    keeps_docs: bool,
+    derive: Trace,
+) -> Result<TokenBuf, Error> {
+    let mut tokens = Tokens::new(
+        without_lone_brackets(without_ghost_fields(item, keeps_docs)?),
+        0,
+    )?;
+    tokens.set_stamp(Stamp::Fixed(derive));
+
+    let (mut out, mut index) = (TokenBuf::new(), 0);
+    while index < tokens.len() && tokens.is(index, TokenKind::Pound) {
+        let after = tokens.at(index + 1).after;
+        let name = if matches!(tokens.at(index + 2).kind, Kind::Open(_)) {
+            index + 3
+        } else {
+            index + 2
+        };
+        if tokens.spelling(name) != "derive" {
+            tokens.copy(index, after, &mut out);
+        }
+        index = after;
+    }
+    tokens.copy(index, tokens.len(), &mut out);
+    Ok(out)
+}
+
+fn without_ghost_fields(item: Input<'_>, keeps_docs: bool) -> Result<Vec<Placed>, Error> {
+    // A file's item has been parsed already.
+    if item.is_source() && !item.as_str().contains("ghost") {
+        return read_parts(item, vec![item], keeps_docs);
+    }
+    let piece = syntax::parse_piece(Nonterminal::Item, item).map_err(|(_, error)| Error::Syntax(
+        error,
+    ))?;
+    read_parts(item, piece.without_ghost_fields(), keeps_docs)
+}
+
+fn read_parts(
+    item: Input<'_>,
+    parts: Vec<Input<'_>>,
+    keeps_docs: bool,
+) -> Result<Vec<Placed>, Error> {
+    if keeps_docs
+        && parts.len() == 1
+        && let Some(documented) = &crate::docs::in_arguments(item, 0)?
+    {
+        return read(documented.input());
+    }
+
+    let mut list = Vec::new();
+    for part in parts {
+        add_part(part, &mut list)?;
+    }
+    Ok(list)
+}
+
+/// A part that starts with a comma follows a ghost field, which takes its comma with it.
+fn add_part(part: Input<'_>, list: &mut Vec<Placed>) -> Result<(), Error> {
+    let mut skips_comma = part.kind_after(0) == TokenKind::Comma;
+    for (position, token) in read(part)? {
+        if skips_comma && token.kind() == Kind::Plain(TokenKind::Comma) {
+            skips_comma = false;
+        } else {
+            list.push((position, token));
+        }
+    }
+    Ok(())
+}
+
+/// An item can start or end inside a fragment, as in `#[derive(D)] $item`.
+fn without_lone_brackets(list: Vec<Placed>) -> Vec<Placed> {
+    let (mut open, mut lone) = (Vec::new(), Vec::new());
+    for index in 0..list.len() {
+        match list[index].1.kind() {
+            Kind::Open(_) => open.push(index),
+            Kind::Close => {
+                if open.pop().is_none() {
+                    lone.push(index);
+                }
+            }
+            Kind::Plain(_) => {}
+        }
+    }
+    lone.append(&mut open);
+
+    let mut kept = Vec::with_capacity(list.len());
+    for (index, placed) in list.into_iter().enumerate() {
+        if !lone.contains(&index) {
+            kept.push(placed);
+        }
+    }
+    kept
+}

@@ -1,0 +1,433 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Straight-line code on `binary64`, and a test of how far it lies from a polynomial.
+--
+-- Each register's value is a polynomial in atoms. A rounding adds an atom for its error, so that a later
+-- step can cancel it. An atom's size is a number times a weight, which is a product of powers of scales.
+
+use Prim.Native.Nat as Nat
+from Prim.Native.Nat use suc, zero, ℕ
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary64, canonicalize, finite, fits
+from RattleFloats.Value use val
+use reals.Rational.Dec as Dec
+from reals.Rational.Rat use
+    abs, computes, is_zero, leb, nat, neg, nonpos, whole_part, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌//◌, ◌^◌
+use reals.Solver.Poly as Poly
+from reals.Solver.Poly use
+    Expr, Monomial, Poly, by_order, computed, con, lit, nil, norm, term, var, ⊖, ◌⊕◌, ◌⊗◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Weights
+
+-- A scale t is at most `most`, and 1 / t is at most `inverse`.
+pub record Range : Type 0 where
+  pub most : ℚ
+  pub inverse : ℚ
+
+-- For each scale t, the powers of t and of 1 / t.
+abbrev pub Powers : Type 0
+Powers = List (ℕ × ℕ)
+
+abbrev pub first : Powers → ℕ × ℕ
+first [] = (0, 0)
+first (p ∷ _) = p
+
+abbrev pub others : Powers → Powers
+others [] = []
+others (_ ∷ ps) = ps
+
+unfoldable pub times : Powers → Powers → Powers
+times [] q = q
+times (p ∷ ps) [] = p ∷ ps
+times (p ∷ ps) (q ∷ qs) = (Nat.◌+◌ p.0 q.0, Nat.◌+◌ p.1 q.1) ∷ times ps qs
+
+abbrev pub step_factor : Range → ℕ × ℕ → ℕ × ℕ → ℚ
+step_factor r p q =
+    let a = Nat.◌+◌ p.0 q.1 in
+    let b = Nat.◌+◌ q.0 p.1 in
+    let above = r.most ^ Nat.◌-◌ a b in
+    let below = r.inverse ^ Nat.◌-◌ b a in cond (Dec.leb b a) above below
+
+-- The weight of p is at most this many times that of q.
+unfoldable pub factor : List Range → Powers → Powers → ℚ
+factor [] p q = 𝟙
+factor (r ∷ rs) p q = step_factor r (first p) (first q) * factor rs (others p) (others q)
+
+-- Any choice is sound. This one takes the power that is the larger number.
+unfoldable pub join : List Range → Powers → Powers → Powers
+join [] p q = []
+join (r ∷ rs) p q =
+    let a = first p in
+    let b = first q in
+    let is_lower = Dec.leb (Nat.◌+◌ a.0 b.1) (Nat.◌+◌ b.0 a.1) in
+    cond (leb r.most 𝟙) (cond is_lower a b) (cond is_lower b a) ∷ join rs (others p) (others q)
+
+-- How many binary places keep `digits` digits of c, which isn't negative.
+abbrev pub places_for : ℕ → ℚ → ℕ
+places_for digits c =
+    Nat.◌-◌ (Nat.◌+◌ 1200 digits) (Nat.log2 (whole_part (c * nat (Nat.◌^◌ 2 1200))))
+
+-- A short number that is at least c.
+unfoldable pub up : ℚ → ℚ
+up c =
+    let s = Nat.◌^◌ 2 (places_for 40 c) in
+    let e = suc (whole_part (c * nat s)) // s in cond (nonpos c) c (cond (leb c e) e c)
+
+-- A short number near c.
+unfoldable pub short : ℚ → ℚ
+short c =
+    let s = Nat.◌^◌ 2 (places_for 130 (abs c)) in
+    let it = whole_part (abs c * nat s) // s in cond (nonpos c) (neg it) it
+
+-- ---- Polynomials. Unlike those of `Poly`, these operations leave fractions as they come.
+
+unfoldable pub merge : ℚ → Monomial → (Poly → Poly) → Poly → Poly
+merge c m k nil = term c m (k nil)
+merge c m k (term d n q) =
+    let l = term d n (merge c m k q) in
+    let e = cond (is_zero (c + d)) (k q) (term (c + d) m (k q)) in
+    let g = term c m (k (term d n q)) in by_order (Poly.order m n) l e g
+
+unfoldable pub plus : Poly → Poly → Poly
+plus nil = λ q. q
+plus (term c m p) = merge c m (plus p)
+
+unfoldable pub by_term : ℚ → Monomial → Poly → Poly
+by_term c m nil = nil
+by_term c m (term d n q) = term (c * d) (Poly.product m n) (by_term c m q)
+
+unfoldable pub product : Poly → Poly → Poly
+product nil q = nil
+product (term c m p) q = computed (by_term c m q) λ r. plus r (product p q)
+
+-- ---- Sizes of polynomials
+
+-- Its size lies from `least` to `most` times the weight.
+pub record Atom : Type 0 where
+  pub least : ℚ
+  pub most : ℚ
+  pub powers : Powers
+
+abbrev pub no_atom : Atom
+no_atom = record { least = 𝟘; most = 𝟘; powers = [] }
+
+unfoldable pub atom_at : List Atom → ℕ → Atom
+atom_at [] _ = no_atom
+atom_at (a ∷ _) zero = a
+atom_at (_ ∷ ats) (suc i) = atom_at ats i
+
+unfoldable pub of_monomial : List Atom → Monomial → Atom
+of_monomial ats [] = record { least = 𝟙; most = 𝟙; powers = [] }
+of_monomial ats (i ∷ m) =
+    let a = atom_at ats i in
+    let b = of_monomial ats m in
+    record { least = a.least * b.least; most = a.most * b.most; powers = times a.powers b.powers }
+
+abbrev pub term_size : List Range → List Atom → Powers → ℚ → Monomial → ℚ
+term_size rs ats p c m = let a = of_monomial ats m in abs c * a.most * factor rs a.powers p
+
+unfoldable pub poly_size : List Range → List Atom → Powers → Poly → ℚ
+poly_size rs ats p nil = 𝟘
+poly_size rs ats p (term c m rest) = up (term_size rs ats p c m + poly_size rs ats p rest)
+
+-- Of the terms that may be above 0.
+unfoldable pub main_powers : List Range → List Atom → Poly → Option Powers
+main_powers rs ats nil = none
+main_powers rs ats (term c m rest) =
+    let it = of_monomial ats m in
+    let later = main_powers rs ats rest in
+    let both : Powers = elim later [ some p ↦ join rs it.powers p | none ↦ it.powers ] in
+    cond (nonpos it.most) later (some both)
+
+unfoldable pub powers_of : List Range → List Atom → Poly → Powers
+powers_of rs ats e = elim (main_powers rs ats e) [ some p ↦ p | none ↦ [] ]
+
+unfoldable pub split : (ℚ → Monomial → Bool) → Poly → Poly × Poly
+split drops nil = (nil, nil)
+split drops (term c m rest) =
+    let r = split drops rest in
+    let s = short c in cond (drops c m) (r.0, term c m r.1) (term s m r.0, term (c + neg s) m r.1)
+
+unfoldable pub all_below : ℕ → Monomial → Bool
+all_below n [] = true
+all_below n (i ∷ m) = Dec.ltb i n && all_below n m
+
+unfoldable pub scoped : ℕ → Poly → Bool
+scoped n nil = true
+scoped n (term c m rest) = all_below n m && scoped n rest
+
+-- ---- Rules: the product of two atoms is a polynomial
+
+abbrev pub Rule : Type 0
+Rule = ℕ × ℕ × Poly
+
+unfoldable pub remove : ℕ → Monomial → Option Monomial
+remove i [] = none
+remove i (j ∷ m) =
+    let later : Option Monomial = elim (remove i m) [ some n ↦ some (j ∷ n) | none ↦ none ] in
+    cond (Dec.eqb i j) (some m) later
+
+abbrev pub remove_both : ℕ → ℕ → Monomial → Option Monomial
+remove_both i j m = elim (remove i m) [ some n ↦ remove j n | none ↦ none ]
+
+unfoldable pub by_rules : List Rule → ℚ → Monomial → Poly
+by_rules [] c m = term c m nil
+by_rules (r ∷ rules) c m = elim (remove_both r.0 r.1 m) [
+  | some n ↦ by_term c n r.2
+  | none ↦ by_rules rules c m
+]
+
+unfoldable pub pass : List Rule → Poly → Poly
+pass rules nil = nil
+pass rules (term c m rest) = computed (pass rules rest) (plus (by_rules rules c m))
+
+unfoldable pub passes : ℕ → List Rule → Poly → Poly
+passes zero rules p = p
+passes (suc k) rules p = passes k rules (pass rules p)
+
+-- ---- Code
+
+-- `keeps` says that a step keeps the errors of earlier steps apart. One that doesn't adds them to its own.
+pub data Step : Type 0 where
+  literal : Float → Step
+  negate twice : ℕ → Step
+  add sub mul : (keeps : Bool) → ℕ → ℕ → Step
+  fused : (keeps : Bool) → ℕ → ℕ → ℕ → Step
+  -- The expression, in atoms, is near 1 over the divisor.
+  div : (keeps : Bool) → ℕ → ℕ → Expr → Step
+  -- The second operand is 2 ^ k, or 1 over that.
+  scale : ℕ → ℕ → (k : ℕ) (is_down : Bool) → Step
+  -- The error of the sum that the third register holds. The fast form needs more: the monomial's term
+  -- shows that the first operand is the larger, or else the author shows that it leads.
+  sum_error : ℕ → ℕ → ℕ → Step
+  fast_sum_error : ℕ → ℕ → ℕ → Option Monomial → Step
+  -- Any code. Its author shows that it is this near the expression, which is in registers.
+  asked : (List Float → Float) → Expr → ℚ → Powers → Step
+
+unfoldable pub look {ℓ} : {A : Type ℓ} → A → List A → ℕ → A
+look d [] _ = d
+look d (x ∷ _) zero = x
+look d (_ ∷ xs) (suc i) = look d xs i
+
+abbrev pub zero_float : Float
+zero_float = F.of_bits binary64 0
+
+abbrev pub result : Step → List Float → Float
+result s xs =
+    let r = look zero_float xs in
+    elim s [
+      | literal x ↦ x
+      | negate a ↦ canonicalize (F.neg (r a))
+      | twice a ↦ F.add binary64 (r a) (r a)
+      | add _ a b ↦ F.add binary64 (r a) (r b)
+      | sub _ a b ↦ F.sub binary64 (r a) (r b)
+      | mul _ a b ↦ F.mul binary64 (r a) (r b)
+      | fused _ a b c ↦ F.mul_add binary64 (r a) (r b) (r c)
+      | div _ a b _ ↦ F.div binary64 (r a) (r b)
+      | scale a b _ _ ↦ F.mul binary64 (r a) (r b)
+      | sum_error a b _ ↦
+          let high = F.add binary64 (r a) (r b) in
+          let from_b = F.sub binary64 high (r a) in
+          F.add binary64 (F.sub binary64 (r a) (F.sub binary64 high from_b))
+            (F.sub binary64 (r b) from_b)
+      | fast_sum_error a b _ _ ↦
+          F.add binary64 (F.sub binary64 (r a) (F.add binary64 (r a) (r b))) (r b)
+      | asked f _ _ _ ↦ f xs
+    ]
+
+-- Each step adds a register at the end.
+unfoldable pub run : List Step → List Float → List Float
+run [] xs = xs
+run (s ∷ code) xs = run code (xs ++ [ result s xs ])
+
+-- ---- The test
+
+pub record Setting : Type 0 where
+  pub ranges : List Range
+  pub rules : List Rule
+  -- How often the rules are tried, how many atoms the author gave, and which terms are too small to keep.
+  pub rounds : ℕ
+  pub given : ℕ
+  pub small : ℚ
+
+pub record State : Type 0 where
+  pub count : ℕ
+  pub atoms : List Atom
+  pub registers : List Poly
+
+abbrev pub unit : ℚ
+unit = 1 // Nat.◌^◌ 2 53
+
+abbrev pub tiny : ℚ
+tiny = 1 // Nat.◌^◌ 2 1075
+
+abbrev pub big : ℚ
+big = nat (Nat.◌^◌ 2 1000)
+
+unfoldable pub filled : List Poly → Expr → Poly
+filled ps (var i) = look nil ps i
+filled ps (con c) = norm (con c)
+filled ps (lit a b) = norm (lit a b)
+filled ps (a ⊕ b) = plus (filled ps a) (filled ps b)
+filled ps (a ⊗ b) = computed (filled ps b) (product (filled ps a))
+filled ps (⊖ a) = by_term (neg 𝟙) [] (filled ps a)
+
+abbrev pub power_of_two : ℕ → Bool → ℚ
+power_of_two k is_down = cond is_down (1 // Nat.◌^◌ 2 k) (nat (Nat.◌^◌ 2 k))
+
+mod _ (g : Setting) (st : State) where
+  abbrev pub simplified : Poly → Poly
+  simplified = passes g.rounds g.rules
+
+  abbrev pub of_registers : Expr → Poly
+  of_registers e = simplified (filled st.registers e)
+
+  abbrev pub sized : Powers → Poly → ℚ
+  sized = poly_size g.ranges st.atoms
+
+  -- What a step computes before it rounds.
+  abbrev pub exact : Step → Poly
+  exact (literal x) = norm (con (val x))
+  exact (negate a) = of_registers (⊖ (var a))
+  exact (twice a) = of_registers (var a ⊕ var a)
+  exact (add _ a b) = of_registers (var a ⊕ var b)
+  exact (sub _ a b) = of_registers (var a ⊕ ⊖ (var b))
+  exact (mul _ a b) = of_registers (var a ⊗ var b)
+  exact (fused _ a b c) = of_registers (var a ⊗ var b ⊕ var c)
+  exact (div _ a _ e) = simplified (computed (norm e) (product (look nil st.registers a)))
+  exact (scale a b _ _) = of_registers (var a ⊗ var b)
+  exact (sum_error a b s) = of_registers (var a ⊕ var b ⊕ ⊖ (var s))
+  exact (fast_sum_error a b s _) = of_registers (var a ⊕ var b ⊕ ⊖ (var s))
+  exact (asked _ e _ _) = of_registers e
+
+  abbrev pub keeps : Step → Bool
+  keeps (add k _ _) = k
+  keeps (sub k _ _) = k
+  keeps (mul k _ _) = k
+  keeps (fused k _ _ _) = k
+  keeps (div k _ _ _) = k
+  keeps _ = true
+
+  -- How far 1 is from the divisor times the expression.
+  abbrev pub miss : ℕ → Expr → ℚ
+  miss b e = sized [] (
+      simplified (
+        plus (norm (con 𝟙))
+          (by_term (neg 𝟙) [] (computed (norm e) (product (look nil st.registers b))))))
+
+  -- How far the result is from that, in weights, if that has this size.
+  abbrev pub error : Step → Powers → ℚ → ℚ
+  error s p most =
+      let least = tiny * factor g.ranges [] p in
+      let rounds = unit * most + least in
+      elim s [
+        | add _ _ _ ↦ rounds
+        | sub _ _ _ ↦ rounds
+        | mul _ _ _ ↦ rounds
+        | fused _ _ _ _ ↦ rounds
+        | div _ _ b e ↦ let m = miss b e in (unit + m) * ((𝟙 + nat 2 * m) * most) + least
+        | scale _ _ _ _ ↦ least
+        | asked _ _ c q ↦ c * factor g.ranges q p
+        | _ ↦ 𝟘
+      ]
+
+  abbrev pub is_moderate : Poly → Bool
+  is_moderate e = leb (sized [] e) big
+
+  -- The term of m outweighs the rest of a, and b.
+  abbrev pub outweighs : Monomial → Poly → Poly → Bool
+  outweighs m a b =
+      let c = Poly.coefficient m a in
+      let it = of_monomial st.atoms m in
+      leb (sized it.powers (plus a (term (neg c) m nil)) + sized it.powers b) (abs c * it.least)
+
+  abbrev pub allows : Step → Poly → Bool
+  allows (literal x) _ = finite x && fits binary64 x
+  allows (negate _) _ = true
+  allows (div _ _ b e) it = leb (miss b e) (1 // 2) && leb (nat 2 * sized [] it) big
+  allows (scale _ b k is_down) it =
+      leb (sized [] (of_registers (var b ⊕ ⊖ (con (power_of_two k is_down))))) 𝟘 && is_moderate it
+  allows (sum_error a b _) _ =
+      is_moderate (look nil st.registers a) && is_moderate (look nil st.registers b)
+  allows (fast_sum_error a b _ (some m)) _ =
+      is_moderate (look nil st.registers a)
+      && outweighs m (look nil st.registers a) (look nil st.registers b)
+  allows (fast_sum_error a b _ none) _ =
+      is_moderate (look nil st.registers a) && is_moderate (look nil st.registers b)
+  allows (asked _ _ c _) _ = leb 𝟘 c
+  allows _ it = is_moderate it
+
+  abbrev pub drops : Bool → Powers → ℚ → Monomial → Bool
+  drops keep p c m =
+      leb (term_size g.ranges st.atoms p c m) g.small
+      || cond keep false (Dec.leb g.given (look 0 m 0))
+
+  abbrev pub pushed : Step → Powers → Poly → Poly × Poly → State
+  pushed s p it parts = record {
+    count = suc st.count;
+    atoms = st.atoms ++ [
+      record { least = 𝟘; most = up (error s p (sized p it) + sized p parts.1); powers = p },
+    ];
+    registers = st.registers ++ [ term 𝟙 [ st.count ] parts.0 ];
+  }
+
+  abbrev pub after : Step → Option State
+  after s = computed (exact s) λ it.
+      let p = powers_of g.ranges st.atoms it in
+      let parts = split (drops (keeps s) p) it in
+      cond (allows s it && scoped st.count parts.0) (some (pushed s p it parts)) none
+
+unfoldable pub track : Setting → List Step → State → Option State
+track g [] st = some st
+track g (s ∷ code) st = elim (after g st s) [ some next ↦ track g code next | none ↦ none ]
+
+-- An expression in registers is within `most` weights of one in the atoms that the author gave.
+pub record Claim : Type 0 where
+  pub computed : Expr
+  pub wanted : Expr
+  pub most : ℚ
+  pub powers : Powers
+
+abbrev pub distance : Setting → State → Claim → ℚ
+distance g st c =
+    sized g st c.powers
+      (simplified g st (plus (filled st.registers c.computed) (norm (⊖ c.wanted))))
+
+unfoldable pub all_hold : Setting → State → List Claim → Bool
+all_hold g st [] = true
+all_hold g st (c ∷ cs) =
+    scoped g.given (norm (⊖ c.wanted)) && leb (distance g st c) c.most && all_hold g st cs
+
+unfoldable pub rules_scoped : ℕ → List Rule → Bool
+rules_scoped n [] = true
+rules_scoped n (r ∷ rules) = Dec.ltb r.0 n && Dec.ltb r.1 n && scoped n r.2 && rules_scoped n rules
+
+unfoldable pub all_scoped : ℕ → List Poly → Bool
+all_scoped n [] = true
+all_scoped n (p ∷ ps) = scoped n p && all_scoped n ps
+
+unfoldable pub norms : List Expr → List Poly
+norms [] = []
+norms (e ∷ es) = norm e ∷ norms es
+
+abbrev pub start : Setting → List Atom → List Expr → State
+start g ats es = record { count = g.given; atoms = ats; registers = norms es }
+
+-- The arguments are these expressions in atoms.
+unfoldable pub accepts : Setting → List Atom → List Expr → List Step → List Claim → Bool
+accepts g ats es code cs =
+    rules_scoped g.given g.rules
+    && all_scoped g.given (norms es)
+    && elim (track g code (start g ats es)) [ some st ↦ all_hold g st cs | none ↦ false ]
+
+-- To unfold this is to unfold all that the test runs.
+unfoldable pub tests : Unit {0}
+unfolding computes val fits Poly.order Poly.insert Poly.product computed Poly.merge Poly.add
+    Poly.times Poly.mul norm Poly.coefficient times factor join up short merge plus by_term product
+    atom_at of_monomial poly_size main_powers powers_of split all_below scoped remove by_rules pass
+    passes look run filled track all_hold rules_scoped all_scoped norms accepts
+tests = tt

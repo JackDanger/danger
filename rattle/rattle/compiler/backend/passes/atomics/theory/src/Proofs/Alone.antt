@@ -1,0 +1,529 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With one thread, the history allows no race and no old value.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use AtomicOp, Request, RequestAnswer, atomic, plain, wait
+from RattleDenotation.Platform use OpenCall, SystemCall
+from RattleLanguage.Bytes use Bytes, is_inside, overlap, range, read_number
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use Access, empty_history
+use RattleMachine.Proofs.Progress as progress
+from RattleMachine.Proofs.Progress use Goes, Possible, checking, finishes, nothing_newer
+from RattleMachine.World use
+    RequestChoice, Sleeper, World, access_at, atomic_answer, may_write, needs_a_number, perform,
+    start_call, written
+from RattleMemory.Memory use Memory, access, block_id, load_bytes, store_bytes, write_block
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
+from RattleOneThread.Proofs.Contents use by_test
+from RattleOneThread.Proofs.Following use Site
+from RattleOneThread.Proofs.Simple use
+    Exact, Like, Refused, any_is_simple, bare, both_done, both_fault, both_impossible,
+    both_undefined, call_is_simple, finishing, newest, newest_is_simple, plain_is_simple, ruled_out,
+    simple, simple_atomic, simple_call, simple_plain
+from RattleOneThread.Proofs.Solo use Solo
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record IsAlone (world : World) : Type 0 where
+  pub solo : Solo world.memory world.history
+
+pub record Alike (new old : World) : Type 0 where
+  pub memory : new.memory ≡ old.memory
+  pub sleepers : new.sleepers ≡ old.sleepers
+  pub trace : new.trace ≡ old.trace
+  pub new_alone : IsAlone new
+  pub old_alone : IsAlone old
+
+pub starts_alone : (memory : Memory)
+    → IsAlone (record { memory = memory; history = empty_history; sleepers = []; trace = [] })
+starts_alone _ = record {
+  solo = record { sees_all = λ _ never. absurd (omega only never); latest = λ _. tt };
+}
+
+pub with_sleepers : (world : World) (sleepers : List Sleeper)
+    → IsAlone world
+    → IsAlone (record world { sleepers = sleepers })
+with_sleepers _ _ it = record { solo = it.solo }
+
+same_bare : {new old : World} → Alike new old → bare new ≡ bare old
+same_bare it = λ i. record {
+  memory = it.memory i;
+  history = empty_history;
+  sleepers = it.sleepers i;
+  trace = it.trace i;
+}
+
+alike_by : (new old : World)
+    → bare new ≡ bare old
+    → Solo new.memory new.history
+    → Solo old.memory old.history
+    → Alike new old
+alike_by _ _ same first second = record {
+  memory = λ i. (same i).memory;
+  sleepers = λ i. (same i).sleepers;
+  trace = λ i. (same i).trace;
+  new_alone = record { solo = first };
+  old_alone = record { solo = second };
+}
+
+abbrev IsDone : {A : Type 0} → Result A → Type 0
+IsDone (done _) = Unit
+IsDone _ = ⊥
+
+abbrev IsUndefined : {A : Type 0} → Result A → Type 0
+IsUndefined undefined = Unit
+IsUndefined _ = ⊥
+
+abbrev or_else : {A : Type 0} → A → Result A → A
+or_else _ (done a) = a
+or_else other _ = other
+
+done-injective : {A : Type 0} (a b : A) → done a ≡ done b → a ≡ b
+done-injective a _ same = ap (or_else a) same
+
+mod _ {A B : Type 0} {R : A → B → Type 0} where
+  done_left : {r : Result A} {s : Result B} {a : A}
+      → Exact R r s
+      → r ≡ done a
+      → (b : B) × (s ≡ done b) × R a b
+  done_left {a = a} (both_done own b like) is =
+      (b, refl, subst (λ it. R it b) (done-injective own a is) like)
+  done_left both_undefined never = absurd (subst IsDone (sym never) tt)
+  done_left both_impossible never = absurd (subst IsDone (sym never) tt)
+
+  done_right : {r : Result A} {s : Result B} {b : B}
+      → Exact R r s
+      → s ≡ done b
+      → (a : A) × (r ≡ done a) × R a b
+  done_right {b = b} (both_done a own like) is =
+      (a, refl, subst (R a) (done-injective own b is) like)
+  done_right both_undefined never = absurd (subst IsDone (sym never) tt)
+  done_right both_impossible never = absurd (subst IsDone (sym never) tt)
+
+  undefined_left : {r : Result A} {s : Result B} → Exact R r s → r ≡ undefined → s ≡ undefined
+  undefined_left both_undefined _ = refl
+  undefined_left _ never = absurd (subst IsUndefined (sym never) tt)
+
+  undefined_right : {r : Result A} {s : Result B} → Exact R r s → s ≡ undefined → r ≡ undefined
+  undefined_right both_undefined _ = refl
+  undefined_right _ never = absurd (subst IsUndefined (sym never) tt)
+
+mod _ {target : Target} {A B : Type 0} where
+  not_done : {r : Result A} {s : Result B} {a : A} → Refused target r s → ¬ (r ≡ done a)
+  not_done (ruled_out _) never = subst IsDone (sym never) tt
+  not_done both_fault never = subst IsDone (sym never) tt
+
+  refused_left : {r : Result A} {s : Result B} → Refused target r s → r ≡ undefined → s ≡ undefined
+  refused_left (ruled_out _) never = absurd (subst IsUndefined (sym never) tt)
+  refused_left both_fault _ = refl
+
+first_undefined : {A B : Type 0} (first : Result A) (next : A → Result B)
+    → ((a : A) → IsDone (next a))
+    → (first >>= next) ≡ undefined
+    → first ≡ undefined
+first_undefined (done a) _ ends never = absurd (subst IsDone never (ends a))
+first_undefined undefined _ _ _ = refl
+first_undefined impossible _ _ never = absurd (subst IsUndefined (sym never) tt)
+
+first_done : {A B : Type 0} (first : Result A) (next : A → Result B) (b : B)
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+first_done (done a) _ _ is = (a, refl, is)
+first_done undefined _ _ never = absurd (subst IsDone (sym never) tt)
+first_done impossible _ _ never = absurd (subst IsDone (sym never) tt)
+
+needing : {A B : Type 0} (found : Option A) (next : A → Result B)
+    → ((a : A) → Goes (next a))
+    → Goes (required found >>= next)
+needing (some a) _ rest = rest a
+needing none _ _ = record { is_possible = tt }
+
+store_is_possible : (memory : Memory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    → Goes (store_bytes memory pointer size align bytes)
+store_is_possible memory pointer size align bytes =
+    let accessed : Goes (access memory pointer size) = needing (block_id pointer) _ λ id.
+      needing (get_elem? memory id) _ λ block.
+        checking (block.live && is_inside (range pointer.address size) block.addresses) _
+          (checking (not (any (overlap (range pointer.address size)) block.holes)) _ finishes) in
+    let writes = access memory pointer size >>= write_block memory pointer size bytes in
+    checking (eqb (pointer.address % align) 0) _
+      (elim (eqb size 0) as (λ test. Goes (cond test (done memory) writes)) [
+        | true ↦ finishes
+        | false ↦
+            progress.after (access memory pointer size) _ accessed
+              λ found. checking found.1.writable _ finishes
+      ])
+
+mod _ (at : Site) (memory : Memory) where
+  abbrev IsAligned : Type 0
+  IsAligned = eqb (at.pointer.address % at.size) 0 ≡ true
+
+  also_aligned : IsAligned → eqb (at.pointer.address % at.align) 0 ≡ true
+  also_aligned it = (eqb-eq-true_iff _ 0).1 (at.is_aligned ((eqb-eq-true_iff _ 0).0 it))
+
+  same_load :
+      IsAligned
+      → load_bytes memory at.pointer at.size at.size ≡ load_bytes memory at.pointer at.size at.align
+  same_load it = rw (it, also_aligned it)
+
+  same_store : (bytes : Bytes)
+      → IsAligned
+      → store_bytes memory at.pointer at.size at.size bytes
+        ≡ store_bytes memory at.pointer at.size at.align bytes
+  same_store _ it = rw (it, also_aligned it)
+
+  load_undefined :
+      load_bytes memory at.pointer at.size at.align ≡ undefined
+      → load_bytes memory at.pointer at.size at.size ≡ undefined
+  load_undefined is =
+      by_test (eqb (at.pointer.address % at.size) 0) (λ it. same_load it ∙ is) λ not_so. rw not_so
+
+mod _ (target : Target) (at : Site) where
+  loaded_simply : (world : World) (end : Bytes × World)
+      → simple_plain target (load at.pointer at.size at.align) tt world ≡ done end
+      → (load_bytes world.memory at.pointer at.size at.align ≡ done end.0) × (end.1 ≡ world)
+  loaded_simply world end is =
+      let (result, performs, last) = first_done _ _ end is in
+      let (bytes, loads, same) = first_done _ _ result performs in
+      let first = done-injective (bytes, world.memory) result same in
+      let second = done-injective (result.0, record world { memory = result.1 }) end last in
+      (loads ∙ ap done ((λ i. (first i).0) ∙ λ i. (second i).0),
+        sym ((λ i. record world { memory = (first i).1 }) ∙ λ i. (second i).1))
+
+  stored_simply : (bytes : Bytes) (world : World) (end : Unit {0} × World)
+      → simple_plain target (store at.pointer at.size at.align bytes) tt world ≡ done end
+      → (store_bytes world.memory at.pointer at.size at.align bytes ≡ done end.1.memory)
+        × (end.1 ≡ record world { memory = end.1.memory })
+  stored_simply _ world end is =
+      let (result, performs, last) = first_done _ _ end is in
+      let (memory, stores, same) = first_done _ _ result performs in
+      let first = done-injective (tt, memory) result same in
+      let second = done-injective (result.0, record world { memory = result.1 }) end last in
+      let moved : result.1 ≡ end.1.memory = λ i. (second i).1.memory in
+      (stores ∙ ap done ((λ i. (first i).1) ∙ moved),
+        sym (λ i. (second i).1) ∙ λ i. record world { memory = moved i })
+
+  mod _ (o : AtomicOp) (world : World) (bytes : Bytes) where
+    abbrev last : Result (Bytes × World)
+    last =
+        finishing target at.pointer at.size bytes world (written target.endianness o at.size bytes)
+
+    passes : {A : Type 0} (first : Result A) (rest : Result (Bytes × World))
+        → Goes first
+        → (rest ≡ undefined) ⊎ (rest ≡ last)
+        → ((first >>= λ _. rest) ≡ undefined) ⊎ ((first >>= λ _. rest) ≡ last)
+    passes (done _) _ _ it = it
+    passes undefined _ _ _ = inl refl
+    passes impossible _ never _ = absurd never.is_possible
+
+    checks : (test : Bool) → Goes (require test)
+    checks true = finishes
+    checks false = record { is_possible = tt }
+
+    finds : (found : Option Access) → Goes (required found)
+    finds (some _) = finishes
+    finds none = record { is_possible = tt }
+
+    tries : (test : Bool)
+        → Goes (
+            cond test
+              (store_bytes world.memory at.pointer at.size at.size bytes)
+              (done world.memory))
+    tries true = store_is_possible world.memory at.pointer at.size at.size bytes
+    tries false = finishes
+
+    -- Once the load has gone through, the atomic faults or gets to its write.
+    described :
+        load_bytes world.memory at.pointer at.size at.align ≡ done bytes
+        → (simple_atomic target o at.pointer at.size world ≡ undefined)
+          ⊎ (IsAligned at world.memory × (simple_atomic target o at.pointer at.size world ≡ last))
+    described holds =
+        by_test (eqb (at.pointer.address % at.size) 0)
+          (λ aligned.
+            let loads = same_load at world.memory aligned ∙ holds in
+            elim (passes _ _ (finds (access_at at.pointer at.size false true)) (
+              passes _ _
+                (checks
+                  (not (needs_a_number o) || is_some (read_number target.endianness at.size bytes)))
+                (passes _ _ (tries (may_write o)) (inr refl)))) [
+                  | inl broken ↦ inl (rw loads broken)
+                  | inr it ↦ inr (aligned, rw loads it)
+                ])
+          λ not_so. inl (rw not_so)
+
+mod _ (target : Target) where
+  abbrev pub Faults : Request → World → Type 0
+  Faults request world =
+      (choice : RequestChoice request) × (perform target 0 request choice world ≡ undefined)
+
+  -- It misses no write.
+  abbrev pub Gives : (request : Request) → World → RequestAnswer request → (World → Type 0) → Type 0
+  Gives request world answer Then =
+      (choice : RequestChoice request) × (after : World) × (perform target 0 request choice world
+        ≡ done (answer, after))
+      × (passed_over world request choice ≡ [])
+      × Then after
+
+  passes_nothing : (request : Request) (choice : RequestChoice request) (world : World)
+      → passed_over world request (newest target request choice) ≡ []
+  passes_nothing (atomic _ _ pointer size) _ world = nothing_newer world pointer size
+  passes_nothing (wait pointer _ _) _ world = nothing_newer world pointer 4
+  passes_nothing _ _ _ = refl
+
+  mod _ (request : Request) (choice : RequestChoice request) (world : World) where
+    faults :
+        IsAlone world → simple target request choice (bare world) ≡ undefined → Faults request world
+    faults it simply = (newest target request choice,
+        undefined_right (newest_is_simple target request choice world it.solo) simply)
+
+    gives : (answer : RequestAnswer request) (end : World)
+        → IsAlone world
+        → simple target request choice (bare world) ≡ done (answer, end)
+        → Gives request world answer λ after. Like after end
+    gives _ _ it simply =
+        let (found, is, like) =
+          done_right (newest_is_simple target request choice world it.solo) simply in
+        (newest target request choice, found.1, is ∙ λ i. done (like.0 i, found.1),
+          passes_nothing request choice world, like.1)
+
+    follows : (answer : RequestAnswer request) (other : World)
+        → IsAlone world
+        → Solo other.memory other.history
+        → simple target request choice (bare world) ≡ done (answer, bare other)
+        → Gives request world answer (Alike other)
+    follows answer other it solo simply =
+        let (picked, after, is, misses, like) = gives answer (bare other) it simply in
+        (picked, after, is, misses, alike_by other after (sym like.0) solo like.1)
+
+  mod _ (new old : World) (alike : Alike new old) where
+    pub same_request :
+        (request : Request) (choice : RequestChoice request) (answer : RequestAnswer request)
+        (after : World)
+        → perform target 0 request choice new ≡ done (answer, after)
+        → Gives request old answer (Alike after)
+    same_request request choice answer after is =
+        elim (any_is_simple target request choice new alike.new_alone.solo) [
+          | inl exact ↦
+              let (middle, simply, like) = done_left exact is in
+              follows request choice old answer after alike.old_alone like.1.1 (
+                ap (simple target request choice) (sym (same_bare alike))
+                ∙ simply
+                ∙ sym λ i. done (like.0 i, like.1.0 i))
+          | inr refused ↦ absurd (not_done refused is)
+        ]
+
+    pub same_fault : (request : Request) → Faults request new → Faults request old
+    same_fault request (choice, is) =
+        let simply : simple target request choice (bare new) ≡ undefined =
+          elim (any_is_simple target request choice new alike.new_alone.solo) [
+            | inl exact ↦ undefined_left exact is
+            | inr refused ↦ refused_left refused is
+          ] in
+        faults request choice old alike.old_alone
+          (ap (simple target request choice) (sym (same_bare alike)) ∙ simply)
+
+    mod _ (row : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ) where
+      pub same_call : (opened : OpenCall) (after : World)
+          → start_call target 0 row name operands junk new ≡ done (opened, after)
+          → (other : World) × (start_call target 0 row name operands junk old
+              ≡ done (opened, other))
+            × Alike after other
+      same_call _ after is =
+          let (middle, first, like) =
+            done_left (call_is_simple target row name operands junk new alike.new_alone.solo) is in
+          let (other, second, like_too) =
+            done_right (call_is_simple target row name operands junk old alike.old_alone.solo)
+              (ap (simple_call target row name operands junk) (sym (same_bare alike)) ∙ first) in
+          (other.1, second ∙ λ i. done ((like_too.0 ∙ sym like.0) i, other.1),
+            alike_by after other.1 (like.1.0 ∙ sym like_too.1.0) like.1.1 like_too.1.1)
+
+      pub same_misuse :
+          start_call target 0 row name operands junk new ≡ undefined
+          → start_call target 0 row name operands junk old ≡ undefined
+      same_misuse is =
+          undefined_right (call_is_simple target row name operands junk old alike.old_alone.solo) (
+            ap (simple_call target row name operands junk) (sym (same_bare alike))
+            ∙ undefined_left (call_is_simple target row name operands junk new alike.new_alone.solo)
+                is)
+
+    mod _ (at : Site) (order : Ordering) (o : AtomicOp) where
+      abbrev pub Holds : World → Bytes → Type 0
+      Holds world bytes = load_bytes world.memory at.pointer at.size at.align ≡ done bytes
+
+      atomic_faults :
+          simple_atomic target o at.pointer at.size (bare old) ≡ undefined
+          → Faults (atomic order o at.pointer at.size) old
+      atomic_faults broken =
+          faults (atomic order o at.pointer at.size) 0 old alike.old_alone (rw broken)
+
+      gives_from : (bytes : Bytes) (end : World)
+          → simple_atomic target o at.pointer at.size (bare old) ≡ done (bytes, end)
+          → Gives
+              (atomic order o at.pointer at.size)
+              old
+              (atomic_answer o bytes)
+              λ after. Like after end
+      gives_from bytes end simply =
+          gives (atomic order o at.pointer at.size) 0 old (atomic_answer o bytes) end
+            alike.old_alone (rw simply)
+
+      atomic_gives : (bytes : Bytes) (other : World)
+          → IsAlone other
+          → simple_atomic target o at.pointer at.size (bare old) ≡ done (bytes, bare other)
+          → Gives (atomic order o at.pointer at.size) old (atomic_answer o bytes) (Alike other)
+      atomic_gives bytes other alone simply =
+          follows (atomic order o at.pointer at.size) 0 old (atomic_answer o bytes) other
+            alike.old_alone alone.solo (rw simply)
+
+      pub load_faults :
+          Faults (plain (load at.pointer at.size at.align)) new
+          → Faults (atomic order o at.pointer at.size) old
+      load_faults (_, is) =
+          let simply =
+            undefined_left
+              (plain_is_simple target (load at.pointer at.size at.align) tt new
+                alike.new_alone.solo)
+              is in
+          let plainly : load_bytes old.memory at.pointer at.size at.align ≡ undefined =
+            ap (λ memory. load_bytes memory at.pointer at.size at.align) (sym alike.memory)
+            ∙ first_undefined _ _ (λ _. tt) (first_undefined _ _ (λ _. tt) simply) in
+          atomic_faults (rw (load_undefined at old.memory plainly))
+
+      pub load_alone : (bytes : Bytes) (after : World)
+          → perform target 0 (plain (load at.pointer at.size at.align)) tt new ≡ done (bytes, after)
+          → Alike after old × Holds old bytes
+      load_alone bytes after is =
+          let (middle, simply, like) =
+            done_left
+              (plain_is_simple target (load at.pointer at.size at.align) tt new
+                alike.new_alone.solo)
+              is in
+          let (loaded, same) = loaded_simply target at (bare new) middle simply in
+          (alike_by after old (like.1.0 ∙ same ∙ same_bare alike) like.1.1 alike.old_alone.solo,
+            ap (λ memory. load_bytes memory at.pointer at.size at.align) (sym alike.memory)
+              ∙ loaded
+              ∙ ap done (sym like.0))
+
+      pub atomic_reads : (bytes : Bytes)
+          → Holds old bytes
+          → written target.endianness o at.size bytes ≡ none
+          → Faults (atomic order o at.pointer at.size) old
+            ⊎ Gives
+                (atomic order o at.pointer at.size)
+                old
+                (atomic_answer o bytes)
+                λ after. Alike new after × Holds after bytes
+      atomic_reads bytes holds keeps = elim (described target at o (bare old) bytes holds) [
+        | inl broken ↦ inl (atomic_faults broken)
+        | inr it ↦
+            let (choice, after, is, misses, alike_after) =
+              atomic_gives bytes old alike.old_alone
+                (it.1 ∙ ap (finishing target at.pointer at.size bytes (bare old)) keeps) in
+            inr (choice, after, is, misses,
+              (alike_by new after (same_bare alike ∙ same_bare alike_after) alike.new_alone.solo
+                alike_after.old_alone.solo,
+              subst (λ memory. load_bytes memory at.pointer at.size at.align ≡ done bytes)
+                alike_after.memory holds))
+      ]
+
+      pub atomic_goes : (bytes : Bytes)
+          → Holds old bytes
+          → Faults (atomic order o at.pointer at.size) old
+            ⊎ Gives (atomic order o at.pointer at.size) old (atomic_answer o bytes) λ _. Unit
+      atomic_goes bytes holds = by_change (written target.endianness o at.size bytes) refl
+        where
+          by_store : (changed : Bytes) (stored : Result Memory)
+              → store_bytes old.memory at.pointer at.size at.size changed ≡ stored
+              → simple_atomic target o at.pointer at.size (bare old)
+                ≡ finishing target at.pointer at.size bytes (bare old) (some changed)
+              → Faults (atomic order o at.pointer at.size) old
+                ⊎ Gives (atomic order o at.pointer at.size) old (atomic_answer o bytes) λ _. Unit
+          by_store _ (done memory) is simply =
+              let (choice, after, performs, misses, _) =
+                gives_from bytes (record (bare old) { memory = memory }) (simply ∙ rw is) in
+              inr (choice, after, performs, misses, tt)
+          by_store _ undefined is simply = inl (atomic_faults (simply ∙ rw is))
+          by_store changed impossible is _ = absurd (
+              subst Possible is
+                (store_is_possible old.memory at.pointer at.size at.size changed).is_possible)
+
+          by_change : (change : Option Bytes)
+              → written target.endianness o at.size bytes ≡ change
+              → Faults (atomic order o at.pointer at.size) old
+                ⊎ Gives (atomic order o at.pointer at.size) old (atomic_answer o bytes) λ _. Unit
+          by_change none keeps = elim (atomic_reads bytes holds keeps) [
+            | inl broken ↦ inl broken
+            | inr (choice, after, is, misses, _) ↦ inr (choice, after, is, misses, tt)
+          ]
+          by_change (some changed) writes = elim (described target at o (bare old) bytes holds) [
+            | inl broken ↦ inl (atomic_faults broken)
+            | inr it ↦
+                by_store changed _ refl
+                  (it.1 ∙ ap (finishing target at.pointer at.size bytes (bare old)) writes)
+          ]
+
+      pub store_faults : (bytes changed : Bytes)
+          → Holds old bytes
+          → written target.endianness o at.size bytes ≡ some changed
+          → Faults (plain (store at.pointer at.size at.align changed)) new
+          → Faults (atomic order o at.pointer at.size) old
+      store_faults bytes changed holds writes (_, is) =
+          let simply =
+            undefined_left
+              (plain_is_simple target (store at.pointer at.size at.align changed) tt new
+                alike.new_alone.solo)
+              is in
+          let plainly : store_bytes old.memory at.pointer at.size at.align changed ≡ undefined =
+            ap (λ memory. store_bytes memory at.pointer at.size at.align changed) (sym alike.memory)
+            ∙ first_undefined _ _ (λ _. tt) (first_undefined _ _ (λ _. tt) simply) in
+          elim (described target at o (bare old) bytes holds) [
+            | inl broken ↦ atomic_faults broken
+            | inr it ↦
+                let also = same_store at old.memory changed it.0 ∙ plainly in
+                atomic_faults (
+                  it.1 ∙ ap (finishing target at.pointer at.size bytes (bare old)) writes ∙ rw also)
+          ]
+
+      pub atomic_writes : (bytes changed : Bytes) (after : World)
+          → Holds old bytes
+          → written target.endianness o at.size bytes ≡ some changed
+          → perform target 0 (plain (store at.pointer at.size at.align changed)) tt new
+            ≡ done (tt, after)
+          → Faults (atomic order o at.pointer at.size) old
+            ⊎ Gives (atomic order o at.pointer at.size) old (atomic_answer o bytes) (Alike after)
+      atomic_writes bytes changed after holds writes is =
+          let (middle, simply, like) =
+            done_left
+              (plain_is_simple target (store at.pointer at.size at.align changed) tt new
+                alike.new_alone.solo)
+              is in
+          let (stored, same) = stored_simply target at changed (bare new) middle simply in
+          elim (described target at o (bare old) bytes holds) [
+            | inl broken ↦ inl (atomic_faults broken)
+            | inr it ↦
+                let also =
+                  same_store at old.memory changed it.0
+                  ∙ ap (λ memory. store_bytes memory at.pointer at.size at.align changed)
+                      (sym alike.memory)
+                  ∙ stored in
+                let ends : bare after ≡ record (bare old) { memory = middle.1.memory } =
+                  like.1.0 ∙ same ∙ λ i. record (same_bare alike i) { memory = middle.1.memory } in
+                inr (
+                  atomic_gives bytes after (record { solo = like.1.1 })
+                    (it.1
+                      ∙ ap (finishing target at.pointer at.size bytes (bare old)) writes
+                      ∙ rw also (ap (λ world. done (bytes, world)) (sym ends))))
+          ]

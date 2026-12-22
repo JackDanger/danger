@@ -1,0 +1,415 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a crate's theorem keeps of its foreign functions, for a verdict that assumes their contracts.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+use super::misread::{empty_comparison, misreading};
+use super::spelling::{spell, spell_definition};
+use crate::Crate;
+use crate::code::antt_name;
+use crate::hiding::Hiding;
+use antt::{Module, Project};
+use base::{IdVec, ItemId, ItemPath, Name, Span};
+use codegen::{Named, Unit};
+use descriptions::{Written, terms_around, texts_of};
+use foreign::Crossing;
+use goals::{Offer, Plan};
+use mir::PackedFunction;
+use statements::{Scope, Sort};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{
+    DataRef, Definition, FunctionRef, Head, HeadRef, Implementation, Item, ItemKind, KindRef,
+    LangItem, Origin, Owner, ProofView, Signature, TypeRef,
+};
+
+/// An import's function and its crossing's bytes, with its declaration. Or neither, and why no such verdict allows it.
+pub type Foreign = Named<(Option<Linkage>, Name)>;
+
+type Linkage = (PackedFunction, IdVec<(), u8>);
+
+/// Each foreign function's file, where it is written there, the text of its clauses, and whether those may use an
+/// import's terms.
+pub type Declarations = BTreeMap<ItemId, (u32, Span, Vec<String>, bool)>;
+
+const HAS_A_CLAIM: &str =
+    "a type in its header has an invariant, a `Model`, an `Owns` or another claim that its text doesn't show";
+
+const HAS_NO_LAYOUT: &str =
+    "its header reaches a tuple or a type with no `repr`, whose layout C doesn't know";
+
+const HAS_AN_UNSAFE_CELL: &str =
+    "its header reaches an `UnsafeCell`, and its axiom would say that it never writes a shared one";
+
+const HAS_TERMS: &str =
+    "an import around it gives terms, which its axiom wouldn't show; move one of them to another module";
+
+const ABOUT_CLAUSES: &str =
+    "// A clause can assume more than it reads. See \"With foreign code\" in docs/THREAT_MODEL.md.\n";
+
+#[never_panics]
+pub fn find_declarations(all: &BTreeMap<ItemId, Written<'_>>) -> Declarations {
+    let mut found = BTreeMap::new();
+    for written in all.values() {
+        if written.item.get().is_foreign_function() {
+            let texts = texts_of(*written);
+            let has_terms = !texts.is_empty() && !terms_around(*written).is_empty();
+            let declaration = (written.file, written.syntax.span(), texts, has_terms);
+            found.insert(written.item.id(), declaration);
+        }
+    }
+    found
+}
+
+/// It has each import's contract, and comes before `proofs/`.
+#[never_panics]
+pub fn foreign_library(krate: &str) -> ItemPath {
+    let own = ItemPath::root("Rattle").child(krate).child("crate");
+    own.child("foreign")
+}
+
+/// Adds the library of the imports' contracts, if there are any.
+pub fn add(
+    plan: &Plan<'_>,
+    source: &Crate<'_>,
+    whole: &Unit,
+    declarations: Declarations,
+    hiding: &mut Hiding,
+    project: &mut Project,
+) -> IdVec<(), Foreign>
+    panics_only_if { AnttMayPanic }
+{
+    let all = find_all(plan, source, whole, &declarations);
+    if let Some((path, contracts)) = state_contracts(plan, &all) {
+        project.export(&path);
+        hiding.add(project, path, contracts);
+    }
+    IdVec::from_vec(all)
+}
+
+#[never_panics]
+fn find_all(
+    plan: &Plan<'_>,
+    source: &Crate<'_>,
+    whole: &Unit,
+    declarations: &Declarations,
+) -> Vec<Foreign> {
+    let mut all = Vec::new();
+    for it in whole.functions() {
+        if let Some(item) = plan.items().find(it.id())
+            && let ItemKind::Function(signature) = item.kind()
+            && (signature.is_foreign() || signature.is_extern_c())
+        {
+            let kept = match (
+                heading(plan, item, signature),
+                misreading_of(plan, declarations, it.id()),
+                linkage_of(plan, item, it.item()),
+                text_of(source, declarations, it.id()),
+            ) {
+                (Err(reason), _, _, _) => (None, Name::new(reason)),
+                (_, Some(reason), _, _) => (None, Name::from_string(reason)),
+                (Ok(heading), None, Some(linkage), Some(text)) => (
+                    Some(linkage),
+                    Name::from_string(format!("{heading}{text}")),
+                ),
+                (Ok(_), None, _, _) => (None, Name::new("a macro wrote it")),
+            };
+            all.push(Named::new(it.id(), it.name().clone(), kept));
+        }
+    }
+
+    // It owns no more than a `&()`, so an axiom that took one would cover an address with no code.
+    if let Some(id) = plan.items().lang(LangItem::ExternFn)
+        && let Some(it) = whole.declaration(id)
+    {
+        let reason = Name::new("a pointer to a C function has no contract");
+        all.push(Named::new(id, it.name().clone(), (None, reason)));
+    }
+    all
+}
+
+/// Comments with what the axiom assumes beyond its declaration's text. Or why it can't be an axiom.
+#[never_panics]
+fn heading(plan: &Plan<'_>, item: &Item, signature: &Signature) -> Result<String, &'static str> {
+    if let Some(reason) = refusal(plan, item, signature) {
+        return Err(reason);
+    }
+    let Some(KindRef::Function(function)) = plan.closed().find(item.id()).map(|it| it.kind()) else {
+        return Err("it has no contract");
+    };
+    let reached = reached_types(function)?;
+
+    // An alias or an import may give a name another meaning.
+    let mut text = format!("// Its type is `{}`.\n", spell(function.ty()));
+    for data in reached {
+        text.push_str(&describe_type(data));
+    }
+    if let Implementation::Rust(path) = signature.implementation() {
+        text.push_str(&describe_path(plan, signature, path));
+    }
+    Ok(text)
+}
+
+#[never_panics]
+fn refusal(plan: &Plan<'_>, item: &Item, signature: &Signature) -> Option<&'static str> {
+    if !signature.is_foreign() {
+        return Some("foreign code may call it, and nothing holds that to its `requires`");
+    }
+    if matches!(signature.implementation(), Implementation::Pointed) {
+        return Some("it calls through a pointer, which has no contract");
+    }
+    let Some(callee) = plan.callee(item.id()) else {
+        return Some("it has no contract");
+    };
+
+    if callee.lacks_requires() {
+        Some("it is unsafe, and no `requires` says when it may be called")
+    } else if !matches!(callee.offers().as_slice(), [Offer::Plain])
+        || plan.level_count(item.id()) > 0
+    {
+        Some("its contract is about IO or locks, or takes a level")
+    } else if has_unwritten_generics(plan, item) {
+        Some("a proof would pick the contract or the ghost parameters of a type in its header")
+    } else {
+        None
+    }
+}
+
+#[never_panics]
+fn misreading_of(plan: &Plan<'_>, declarations: &Declarations, id: ItemId) -> Option<String> {
+    let (_, _, clauses, has_terms) = declarations.get(&id)?;
+    if *has_terms {
+        return Some(String::from(HAS_TERMS));
+    }
+
+    let parameters = &plan.callee(id)?.summary.parameters;
+    if let Some(KindRef::Function(function)) = plan.closed().find(id).map(|it| it.kind()) {
+        let values = values_of(function, parameters);
+        for clause in clauses {
+            if let Some(problem) = empty_comparison(clause, &values) {
+                return Some(problem);
+            }
+        }
+    }
+    misreading(clauses, parameters, plan.items())
+}
+
+#[never_panics]
+fn values_of<'n, 'a>(function: FunctionRef<'a>, names: &'n [Name]) -> Vec<(&'n str, TypeRef<'a>)> {
+    let signature = function.signature();
+    let mut values = vec![("result", signature.output)];
+    for (name, ty) in names.iter().zip(signature.parameters()) {
+        values.push((name.as_str(), ty));
+    }
+    values
+}
+
+#[never_panics]
+fn has_unwritten_generics(plan: &Plan<'_>, item: &Item) -> bool {
+    let Some(Ok(scope)) = plan.closed().find(item.id()).map(|it| Scope::new(it)) else {
+        return true;
+    };
+    scope.slots().iter().any(|slot| !matches!(slot.sort, Sort::Lifetime | Sort::HiddenLifetime))
+}
+
+/// The authors' types whose definitions say which arguments and results are valid, or why an axiom can't
+/// have one. core's and the language's types mean the same everywhere, and a raw pointer owns nothing.
+#[never_panics]
+fn reached_types<'a>(function: FunctionRef<'a>) -> Result<Vec<DataRef<'a>>, &'static str> {
+    // Only the library can name a lang item.
+    let option = function.item().items().lang(LangItem::Option);
+    let core = option.ok_or(HAS_A_CLAIM)?.krate();
+
+    // Its printed type shows a result of `!`.
+    let (mut pending, mut seen, mut reached) = (Vec::new(), BTreeSet::new(), Vec::new());
+    for ty in function.ty().children() {
+        if ty.head() != Head::Never {
+            pending.push(ty);
+        }
+    }
+
+    while let Some(ty) = pending.pop() {
+        match ty.head_ref() {
+            HeadRef::Plain(Head::Pointer { .. }) => continue,
+            HeadRef::Named(data) if owns_no_argument(data) => continue,
+            HeadRef::Named(data) => {
+                check_named(data, core)?;
+                if has_an_unwritten_tag(ty, data) {
+                    return Err(HAS_NO_LAYOUT);
+                }
+                if is_authored(data, core) && seen.insert(data.id()) {
+                    reached.push(data);
+                    for (_, mut fields) in data.variants() {
+                        pending.append(&mut fields);
+                    }
+                }
+            }
+            HeadRef::BuiltIn(_) => {}
+            HeadRef::Impl(it) if it.item().krate() == core => {}
+            HeadRef::Plain(
+                Head::Scalar(_)
+                | Head::Reference(_)
+                | Head::Array
+                | Head::MaybeUninit
+                | Head::Number(_)
+                | Head::Parameter(_),
+            ) => {}
+            HeadRef::Plain(Head::Tuple) => return Err(HAS_NO_LAYOUT),
+            _ => return Err(HAS_A_CLAIM),
+        }
+        pending.extend(ty.children());
+    }
+    Ok(reached)
+}
+
+#[never_panics]
+fn owns_no_argument(data: DataRef<'_>) -> bool {
+    matches!(data.item().lang(), Some(LangItem::NonNull | LangItem::PhantomData))
+}
+
+#[never_panics]
+fn check_named(data: DataRef<'_>, core: &str) -> Result<(), &'static str> {
+    // That impl may be an author's.
+    let suits_an_impl = !data.get().default_only().is_empty();
+
+    if suits_an_impl || data.get().variants().is_empty() {
+        Err(HAS_A_CLAIM)
+    } else if data.item().lang() == Some(LangItem::UnsafeCell) {
+        Err(HAS_AN_UNSAFE_CELL)
+    } else if !is_authored(data, core) {
+        Ok(())
+    } else if !is_just_its_fields(data) {
+        Err(HAS_A_CLAIM)
+    } else if !has_a_foreign_layout(data.get()) {
+        Err(HAS_NO_LAYOUT)
+    } else {
+        Ok(())
+    }
+}
+
+#[never_panics]
+fn is_just_its_fields(data: DataRef<'_>) -> bool {
+    data.get().origin() == Origin::Written
+        && data.get().proof_view() == ProofView::Plain
+        && !data
+            .get()
+            .variants()
+            .iter()
+            .any(|it| it.has_hidden_fields())
+}
+
+/// Lowering may reorder any other type's fields.
+#[never_panics]
+fn has_a_foreign_layout(definition: &Definition) -> bool {
+    definition.has_repr() || definition.is_transparent() || definition.rust_path().is_some()
+}
+
+/// Of the enums with no `repr`, C knows only an `Option` of a pointer that is never null.
+#[never_panics]
+fn has_an_unwritten_tag(ty: TypeRef<'_>, data: DataRef<'_>) -> bool {
+    let is_option = data.item().lang() == Some(LangItem::Option);
+    data.get().is_enum()
+        && !data.get().has_repr()
+        && !(is_option && matches!(ty.children().next(), Some(it) if is_never_null(it)))
+}
+
+#[never_panics]
+fn is_never_null(ty: TypeRef<'_>) -> bool {
+    match ty.head_ref() {
+        HeadRef::Plain(Head::Reference(_)) => true,
+        HeadRef::Named(data) => data.item().lang() == Some(LangItem::NonNull),
+        _ => false,
+    }
+}
+
+#[never_panics]
+fn is_authored(data: DataRef<'_>, core: &str) -> bool {
+    data.item().krate() != core && data.item().lang().is_none()
+}
+
+#[never_panics]
+fn describe_type(data: DataRef<'_>) -> String {
+    match data.get().rust_path() {
+        Some(path) => format!(
+            "// `{}` is a handle to a `{}`, and the axiom doesn't ask that its address be valid.\n",
+            data.item().path().as_str(),
+            path.as_str()
+        ),
+        None => format!("// It relies on `{}`.\n", spell_definition(data)),
+    }
+}
+
+/// A block's attribute may give part of the path.
+#[never_panics]
+fn describe_path(plan: &Plan<'_>, signature: &Signature, path: &Name) -> String {
+    match dropped_path(plan, signature) {
+        Some(dropped) => format!("// Drops a `{}`.\n", dropped.as_str()),
+        None => format!("// Calls `{}`.\n", path.as_str()),
+    }
+}
+
+/// The only foreign method is a foreign type's `drop`.
+#[never_panics]
+fn dropped_path<'a>(plan: &Plan<'a>, signature: &Signature) -> Option<&'a Name> {
+    let Owner::Impl(owner) = signature.owner() else {
+        return None;
+    };
+    let Head::Named(ty) = plan.items().find(owner)?.self_head()? else {
+        return None;
+    };
+    match plan.items().find(ty)?.kind() {
+        ItemKind::Type(definition) => definition.rust_path(),
+        _ => None,
+    }
+}
+
+/// The MIR has the crossing too, but as a static, which an author's could pass for.
+#[never_panics]
+fn linkage_of(plan: &Plan<'_>, item: &Item, function: &PackedFunction) -> Option<Linkage> {
+    let crossing = Crossing::new(plan.items(), item, codegen::without_body(function))?;
+    Some((function.clone(), IdVec::from_vec(crossing.into_bytes())))
+}
+
+#[never_panics]
+fn text_of(source: &Crate<'_>, declarations: &Declarations, id: ItemId) -> Option<String> {
+    let (file, span, clauses, _) = declarations.get(&id)?;
+    let (file, span) = (*file, *span);
+    if source.origin_of(file).is_some() {
+        return None;
+    }
+
+    let input = source.file(file)?.input();
+    let before = input.as_str().get(..span.start() as usize)?;
+    let indentation = before.get(before.trim_end_matches(' ').len()..)?;
+    let text = input
+        .part(span)?
+        .as_str()
+        .replace(&format!("\n{indentation}"), "\n");
+    let note = if clauses.iter().all(|it| it.as_str().trim() == "⊤") {
+        ""
+    } else {
+        ABOUT_CLAUSES
+    };
+    Some(format!("{note}{text}"))
+}
+
+#[never_panics]
+fn state_contracts(plan: &Plan<'_>, all: &[Foreign]) -> Option<(ItemPath, Module)> {
+    let (mut contracts, mut has_any) = (statements::module_for_any_target(), false);
+    for it in all {
+        if it.item().0.is_some()
+            && let Some(contract) = plan.contract(it.id(), Offer::Plain)
+        {
+            let ty = statements::logic("FunctionContract");
+            contracts.define(&antt_name(it.name()), ty, contract, None);
+            has_any = true;
+        }
+    }
+    if has_any {
+        Some((foreign_library(plan.krate()), contracts))
+    } else {
+        None
+    }
+}

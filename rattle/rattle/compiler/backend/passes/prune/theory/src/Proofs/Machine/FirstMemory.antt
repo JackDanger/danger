@@ -1,0 +1,534 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The old program can start with its hidden statics inside the hole.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range, end_of
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use address_space, max_type_size
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Pointer, uninit
+from RattleLists.Elements use at_end, front_or_end, is_below
+from RattleMachine.Statics use Placement, add_static, add_statics
+from RattleMemory.Memory use Block, Memory, allocate, has_address, is_clear_of, pointer_into, static
+from RattleMemory.Proofs.Memory use is_clear
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMirOptimizer.Proofs.Lists use snoc_length
+from RattlePruning.Proofs.Code.Encoding use overwrite_is_live
+from RattlePruning.Proofs.Live use LiveBytes, Scene, Unseen, Visible, hidden, old, old_context
+from RattlePruning.Proofs.Machine.Laid use
+    Holed, Laid, clear_of_both, clear_of_filled, clear_of_old, fills, lacks, lacks-snoc, lays,
+    still_holed
+from RattlePruning.Proofs.Machine.Restoring use clear_if, passes_at
+from RattlePruning.Proofs.Machine.Statics use LiveStatic, block_of, filling, laying, placing
+from RattlePruning.Proofs.Machine.Zeros use bytes_layout, bytes_terms, has_layout
+from RattlePruning.Proofs.Options use no_element
+from RattlePruning.Pruned use static_terms
+from RattlePruning.Vacated use
+    MayGo, Vacates, empties, keeps, none_left, opens, room_for, static_layout, zeros
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from native.Nat use mod-add-mod, mod-lt, mod_self
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The old machine gets as far, unless the old program is at fault.
+abbrev pub Begins : (Memory → Memory → Type 0) → (new old : Result Memory) → Type 0
+Begins Q (done a) old = (old ≡ undefined) ⊎ ((b : Memory) × (old ≡ done b) × Q a b)
+Begins _ undefined old = old ≡ undefined
+Begins _ impossible _ = Unit
+
+at_fault : {Q : Memory → Memory → Type 0} (it : Result Memory) → Begins Q it undefined
+at_fault (done _) = inl refl
+at_fault undefined = refl
+at_fault impossible = tt
+
+pub begins_then :
+    {P Q : Memory → Memory → Type 0} (new old : Result Memory) (next other : Memory → Result Memory)
+    → Begins P new old
+    → ((a b : Memory) → P a b → Begins Q (next a) (other b))
+    → Begins Q (new >>= next) (old >>= other)
+begins_then {Q} (done a) _ next other (inl faults) _ =
+    subst (λ it. Begins Q (next a) (it >>= other)) (sym faults) (at_fault (next a))
+begins_then {Q} (done a) _ next other (inr (b, is, holds)) rest =
+    subst (λ it. Begins Q (next a) (it >>= other)) (sym is) (rest a b holds)
+begins_then undefined _ _ other faults _ = ap (◌>>= other) faults
+begins_then impossible _ _ _ _ _ = tt
+
+abbrev assuming : (x y z : Bool) → Pointer × Memory → Result (Pointer × Memory)
+assuming x y z it = assume x >>= λ _. assume y >>= λ _. assume z >>= λ _. done it
+
+abbrev aligned : (next align : ℕ) → ℕ
+aligned next align = next + (align - next % align)
+
+is_aligned : (next align : ℕ) → 0 < align → aligned next align % align ≡ 0
+is_aligned next align positive =
+    let whole : next % align + (align - next % align) ≡ align = omega only (mod-lt next positive) in
+    sym (mod-add-mod next align (align - next % align)) ∙ ap (◌% align) whole ∙ mod_self align
+
+abbrev start_in : ℕ → Option Layout → ℕ
+start_in next (some layout) = aligned next layout.align
+start_in next none = next
+
+abbrev end_in : ℕ → Option Layout → ℕ
+end_in next (some layout) = aligned next layout.align + layout.size
+end_in next none = next
+
+mod _ (scene : Scene) (placement : Placement (old scene).target) where
+  abbrev source : Program
+  source = scene.source
+
+  -- Where each hidden static goes, one after another from `next`.
+  abbrev pub spots : (next : ℕ) → List Static → StaticId → ℕ
+  spots _ [] _ = 0
+  spots next (it ∷ rest) id =
+      let layout = static_layout (old scene) it in
+      cond (scene.shown it.id) (spots next rest id)
+        (cond (eqb it.id id) (start_in next layout) (spots (end_in next layout) rest id))
+
+  abbrev pub hole_start : List Static → ℕ
+  hole_start [] = 0
+  hole_start (it ∷ rest) = cond (scene.shown it.id) (hole_start rest) (placement.of_static it.id)
+
+  abbrev pub Marks : (first : ℕ) → List Static → Type 0
+  Marks first statics =
+      (i : ℕ) (it : Static)
+      → get_elem? statics i ≡ some it
+      → hidden scene (first + i) ≡ not (scene.shown it.id)
+
+  abbrev Hole : (has_hole : Bool) (next : ℕ) → List Static → (new was : Memory) → Type 0
+  Hole true next rest new was =
+      (hole : Range) × Holed scene hole next (room_for (old scene) scene.shown rest) new was
+  Hole false next rest new _ =
+      (next ≡ hole_start rest) × ((id : ℕ) → id < length new → Visible scene id)
+
+  pub record Finished (count : ℕ) (new was : Memory) : Type 0 where
+    pub laid : Laid scene new was
+    pub is_whole : length new ≡ count
+    pub has_hole : Bool
+    pub next : ℕ
+    pub hole : Hole has_hole next [] new was
+
+  mod _ (total : ℕ) (place : StaticId → ℕ)
+      (same_place : (id : StaticId) → scene.shown id ≡ true → placement.of_static id ≡ place id)
+      (contents : Static → Context → Layout → Option Bytes)
+      (are_live : (it : Static) (terms : Environment) (layout : Layout) (bytes : Bytes)
+        → LiveStatic scene it
+        → static_terms source it ≡ some terms
+        → type_layout (old_context scene terms) it.type ≡ some layout
+        → contents it (old_context scene terms) layout ≡ some bytes
+        → LiveBytes scene bytes)
+      (fill_zeros : (id : StaticId) (count : ℕ)
+        → (bytes : Bytes) × (contents
+              (zeros id count)
+              (old_context scene (bytes_terms count))
+              (bytes_layout (old scene).target count)
+            ≡ some bytes)) where
+    abbrev elsewhere : Placement (old scene).target
+    elsewhere = record placement { of_static = place }
+
+    record Stage (has_hole : Bool) (rest : List Static) (new was : Memory) : Type 0 where
+      next : ℕ
+      laid : Laid scene new was
+      count : length new + length rest ≡ total
+      hole : Hole has_hole next rest new was
+      marks : Marks (length new) rest
+      places : (id : StaticId)
+          → scene.shown id ≡ false
+          → lacks id was ≡ true
+          → place id ≡ spots next rest id
+
+    later_marks : (new : Memory) (a : Block) (it : Static) (rest : List Static)
+        → Marks (length new) (it ∷ rest)
+        → Marks (length (new ++ [ a ])) rest
+    later_marks new a _ _ marks i other found =
+        let same : length (new ++ [ a ]) + i ≡ length new + suc i =
+          omega only (snoc_length new a) in
+        rw same (marks (suc i) other found)
+
+    first_mark : (new : Memory) (it : Static) (rest : List Static)
+        → Marks (length new) (it ∷ rest)
+        → hidden scene (length new) ≡ not (scene.shown it.id)
+    first_mark new it _ marks =
+        let same : length new + 0 ≡ length new = omega in rw same at (marks 0 it refl)
+
+    -- The steps of `add_static` that only the old program's static decides.
+    both_lay :
+        {Q : Memory → Memory → Type 0} (it : Static) (new was : Memory) (other : Result Memory)
+        → ((terms : Environment) (layout : Layout) (bytes : Bytes)
+            → static_terms source it ≡ some terms
+            → type_layout (old_context scene terms) it.type ≡ some layout
+            → contents it (old_context scene terms) layout ≡ some bytes
+            → Begins Q other (placing source elsewhere it was layout bytes))
+        → Begins Q other
+            (required (static_terms source it) >>= laying source elsewhere it was contents)
+    both_lay {Q} it _ was other each = by_terms _ refl
+      where
+        by_bytes : (terms : Environment) (layout : Layout)
+            → static_terms source it ≡ some terms
+            → type_layout (old_context scene terms) it.type ≡ some layout
+            → (found : Option Bytes) → contents it (old_context scene terms) layout ≡ found
+            → Begins Q other (required found >>= placing source elsewhere it was layout)
+        by_bytes terms layout a b (some bytes) c = each terms layout bytes a b c
+        by_bytes _ _ _ _ none _ = at_fault other
+
+        by_layout : (terms : Environment)
+            → static_terms source it ≡ some terms
+            → (found : Option Layout) → type_layout (old_context scene terms) it.type ≡ found
+            → Begins Q other (required found >>= filling source elsewhere it was contents terms)
+        by_layout terms a (some layout) b = by_bytes terms layout a b _ refl
+        by_layout _ _ none _ = at_fault other
+
+        by_terms : (found : Option Environment)
+            → static_terms source it ≡ found
+            → Begins Q other (required found >>= laying source elsewhere it was contents)
+        by_terms (some terms) a = by_layout terms a _ refl
+        by_terms none _ = at_fault other
+
+    gets_to_placing :
+        (it : Static) (new : Memory) (terms : Environment) (layout : Layout) (bytes : Bytes)
+        → static_terms source it ≡ some terms
+        → type_layout (old_context scene terms) it.type ≡ some layout
+        → contents it (old_context scene terms) layout ≡ some bytes
+        → placing source placement it new layout bytes
+          ≡ (required (static_terms source it) >>= laying source placement it new contents)
+    gets_to_placing it new terms layout _ a b c = sym (
+        ap (λ found. required found >>= laying source placement it new contents) a
+        ∙ ap (λ found. required found >>= filling source placement it new contents terms) b
+        ∙ ap (λ found. required found >>= placing source placement it new layout) c)
+
+    -- The three things that an allocation assumes.
+    if_placed : {Q : Memory → Memory → Type 0} (a b : Block) (align other : ℕ) (new was : Memory)
+        → (ltb 0 a.addresses.start && eqb (a.addresses.start % align) 0 ≡ true
+            → ltb (end_of a.addresses) (address_space (old scene).target) ≡ true
+            → all (is_clear_of a.addresses) new ≡ true
+            → (ltb 0 b.addresses.start && eqb (b.addresses.start % other) 0 ≡ true)
+              × (ltb (end_of b.addresses) (address_space (old scene).target) ≡ true)
+              × (all (is_clear_of b.addresses) was ≡ true)
+              × Q (new ++ [ a ]) (was ++ [ b ]))
+        → Begins Q
+            (allocate (old scene).target a align new >>= λ it. done it.1)
+            (allocate (old scene).target b other was >>= λ it. done it.1)
+    if_placed {Q} a b align other new was each = by_tests _ _ _ each
+      where
+        by_tests : (x y z : Bool)
+            → (x ≡ true
+                → y ≡ true
+                → z ≡ true
+                → (ltb 0 b.addresses.start && eqb (b.addresses.start % other) 0 ≡ true)
+                  × (ltb (end_of b.addresses) (address_space (old scene).target) ≡ true)
+                  × (all (is_clear_of b.addresses) was ≡ true)
+                  × Q (new ++ [ a ]) (was ++ [ b ]))
+            → Begins Q
+                (assuming x y z (pointer_into (length new) a.addresses.start, new ++ [ a ])
+                  >>= λ it. done it.1)
+                (allocate (old scene).target b other was >>= λ it. done it.1)
+        by_tests false _ _ _ = tt
+        by_tests true false _ _ = tt
+        by_tests true true false _ = tt
+        by_tests true true true holds =
+            let (x, y, z, it) = holds refl refl refl in inr (was ++ [ b ], rw (x, y, z), it)
+
+    by_ids :
+        {Q : Memory → Memory → Type 0} (id : StaticId) (new was : Memory)
+        (next other : Result Memory)
+        → lacks id new ≡ lacks id was
+        → (lacks id was ≡ true → Begins Q next other)
+        → Begins Q (require (lacks id new) >>= λ _. next) (require (lacks id was) >>= λ _. other)
+    by_ids {Q} id new was next other same rest = rw same (by_test (lacks id was) rest)
+      where
+        by_test : (test : Bool)
+            → (test ≡ true → Begins Q next other)
+            → Begins Q (require test >>= λ _. next) (require test >>= λ _. other)
+        by_test true it = it refl
+        by_test false _ = refl
+
+    kept_hole :
+        {new was : Memory} (has_hole : Bool) (next : ℕ) (it : Static) (rest : List Static)
+        (a : Block)
+        → Laid scene new was
+        → scene.shown it.id ≡ true
+        → Visible scene (length new)
+        → Hole has_hole next (it ∷ rest) new was
+        → all (is_clear_of a.addresses) new ≡ true
+        → (all (is_clear_of a.addresses) was ≡ true)
+          × Hole has_hole next rest (new ++ [ a ]) (was ++ [ a ])
+    kept_hole {new} {was} true next _ rest a laid shown visible (hole, holed) clear =
+        let more = room_for (old scene) scene.shown rest in
+        let same : 0 + more ≡ more = omega in
+        let own : Holed scene hole next more new was = rw (shown, same) at holed in
+        (clear_of_both scene laid own a.addresses clear, (hole,
+          still_holed scene laid own a visible clear))
+    kept_hole {new} {was} false _ _ _ a laid shown visible (start, none_yet) clear =
+        (clear_of_old scene laid a.addresses
+            (λ id block _ is found _. absurd (false≢true
+                (sym (none_yet id (omega only (is_below was id found, laid.same_length))) ∙ is)))
+            λ id block _ found. passes_at (is_clear_of a.addresses) new id block clear found,
+          (rw shown at start,
+          λ id below.
+            elim (eqb id (length new)) as (λ test. eqb id (length new) ≡ test → Visible scene id) [
+              | true ↦ λ is. let last : id ≡ length new = grind_qf only is in rw last visible
+              | false ↦ λ is. none_yet id (grind_qf only (is, below, snoc_length new a))
+            ]
+              refl))
+
+    adds_kept : {has_hole : Bool} (it : Static) (rest : List Static) (new was : Memory)
+        → scene.shown it.id ≡ true
+        → LiveStatic scene it
+        → Stage has_hole (it ∷ rest) new was
+        → Begins
+            (Stage has_hole rest)
+            (add_static source placement contents it new)
+            (add_static source elsewhere contents it was)
+    adds_kept {has_hole} it rest new was shown live stage =
+        by_ids it.id new was _ _ (stage.laid.same_statics it.id) λ _.
+          both_lay it new was _ λ terms layout bytes a b c.
+            let block = block_of source elsewhere it was layout bytes in
+            let visible = first_mark new it rest stage.marks ∙ ap not shown in
+            let goal = λ (first : Result Memory).
+              Begins (Stage has_hole rest) first (placing source elsewhere it was layout bytes) in
+            subst goal (gets_to_placing it new terms layout bytes a b c) (
+              rw (same_place it.id shown) (
+                if_placed block block layout.align layout.align new was λ x y z.
+                  let (clear, hole) =
+                    kept_hole has_hole stage.next it rest block stage.laid shown visible stage.hole
+                      z in
+                  (x, y, clear,
+                    record {
+                      next = stage.next;
+                      laid =
+                          lays scene stage.laid block block refl
+                            (overwrite_is_live scene block.addresses bytes (λ _. uninit)
+                              (are_live it terms layout bytes live a b c) λ _. tt)
+                            (λ _. refl) λ never. absurd (false≢true (sym visible ∙ never));
+                      count = omega only (stage.count, snoc_length new block);
+                      hole = hole;
+                      marks = later_marks new block it rest stage.marks;
+                      places = λ id is lacking.
+                          rw shown at
+                            (stage.places id is (grind_qf only (lacking, lacks-snoc id was block)));
+                    })))
+
+    abbrev blank : Static → (count : ℕ) → Block
+    blank it count =
+        block_of source placement (zeros it.id count) [] (bytes_layout (old scene).target count)
+          (fill_zeros it.id count).0
+
+    -- The new program gets zeros, and the old one has room for its static from `stage.next` on.
+    adds_hidden :
+        {has_hole : Bool} (it : Static) (count : ℕ) (rest : List Static) (new was : Memory)
+        → MayGo (old scene) scene.shown it
+        → count ≤ max_type_size (old scene).target
+        → (stage : Stage has_hole (it ∷ rest) new was)
+        → (0 < placement.of_static it.id
+            → placement.of_static it.id + count < address_space (old scene).target
+            → all (is_clear_of (blank it count).addresses) new ≡ true
+            → (b : Block) (less : ℕ) → stage.next ≤ b.addresses.start
+            → end_of b.addresses + less ≤ stage.next + room_for (old scene) scene.shown (it ∷ rest)
+            → (0 < stage.next)
+              × (end_of b.addresses < address_space (old scene).target)
+              × (all (is_clear_of b.addresses) was ≡ true)
+              × ((hole : Range) × Holed scene hole
+                    (end_of b.addresses)
+                    less
+                    (new ++ [ blank it count ])
+                    (was ++ [ b ])))
+        → Begins
+            (Stage true rest)
+            (add_static source placement contents (zeros it.id count) new)
+            (add_static source elsewhere contents it was)
+    adds_hidden it count rest new was may small stage fits =
+        by_ids it.id new was _ _ (stage.laid.same_statics it.id) λ lacking.
+          both_lay it new was _ λ terms layout bytes a b c.
+            let block = block_of source elsewhere it was layout bytes in
+            let laid_out = bytes_layout (old scene).target count in
+            let (zero_bytes, filled) = fill_zeros it.id count in
+            let has = has_layout source it.id count may.has_arrays small in
+            let found : static_layout (old scene) it ≡ some layout =
+              ap (λ own. bind own λ (e : Environment). type_layout (old_context scene e) it.type) a
+              ∙ b in
+            let positive : 0 < layout.align = rw found at may.can_align in
+            let is_same : eqb it.id it.id ≡ true = grind_qf in
+            let spot : place it.id ≡ aligned stage.next layout.align =
+              rw (may.is_hidden, is_same, found) at (stage.places it.id may.is_hidden lacking) in
+            let more = room_for (old scene) scene.shown rest in
+            let room : room_for (old scene) scene.shown (it ∷ rest)
+                ≡ layout.size + layout.align + more =
+              rw (may.is_hidden, found) in
+            let stored = first_mark new it rest stage.marks ∙ ap not may.is_hidden in
+            let unseen : (own : Block)
+                → own.kind ≡ static it.id
+                → own.exposed ≡ false
+                → Unseen scene own =
+              λ _ kind p. record {
+                id = it.id;
+                is_static = kind;
+                is_hidden = may.is_hidden;
+                is_private = p;
+              } in
+            let goal = λ (first : Result Memory).
+              Begins (Stage true rest) first (placing source elsewhere it was layout bytes) in
+            subst goal
+              (gets_to_placing (zeros it.id count) new (bytes_terms count) laid_out zero_bytes refl
+                has filled)
+              (if_placed (blank it count) block laid_out.align layout.align new was λ x y z.
+                let (possible, inside, clear, hole) =
+                  fits (grind_qf only x) (grind_qf only y) z block more (omega only spot)
+                    (omega only (spot, room)) in
+                (grind_qf only (possible, spot, is_aligned stage.next layout.align positive),
+                  grind_qf only inside, clear,
+                  record {
+                    next = end_of block.addresses;
+                    laid =
+                        lays scene stage.laid (blank it count) block refl
+                          (overwrite_is_live scene (blank it count).addresses zero_bytes
+                            (λ _. uninit)
+                            (are_live (zeros it.id count) (bytes_terms count) laid_out zero_bytes
+                              (no_element, no_element) refl has filled)
+                            λ _. tt)
+                          (λ never. absurd (false≢true (sym never ∙ stored)))
+                          λ _. (unseen (blank it count) refl refl, unseen block refl refl);
+                    count = omega only (stage.count, snoc_length new (blank it count));
+                    hole = hole;
+                    marks = later_marks new (blank it count) it rest stage.marks;
+                    places = λ id is later.
+                        let both = lacks-snoc id was block in
+                        let differs : eqb it.id id ≡ false = grind_qf only (later, both) in
+                        rw spot (
+                          rw (may.is_hidden, differs, found) at
+                            (stage.places id is (grind_qf only (later, both))));
+                  }))
+
+    adds_all : {has_hole : Bool} {olds news : List Static} (new was : Memory)
+        → Vacates (old scene) scene.shown has_hole olds news
+        → ((it : Static) → IsIn it olds → scene.shown it.id ≡ true → LiveStatic scene it)
+        → Stage has_hole olds new was
+        → Begins
+            (Finished total)
+            (add_statics source placement contents news new)
+            (add_statics source elsewhere contents olds was)
+    adds_all {has_hole} _ was none_left _ stage = inr (was, refl,
+        record {
+          laid = stage.laid;
+          is_whole = omega only stage.count;
+          has_hole = has_hole;
+          next = stage.next;
+          hole = stage.hole;
+        })
+    adds_all new was (keeps {old = rest} it shown others) live stage =
+        begins_then _ _ _ _ (adds_kept it rest new was shown (live it (inl refl) shown) stage)
+          λ a b. adds_all a b others λ other listed. live other (inr listed)
+    adds_all new was (empties {old = rest} it may others) live stage =
+        let (hole, holed) = stage.hole in
+        let stored = first_mark new it rest stage.marks ∙ ap not may.is_hidden in
+        begins_then _ _ _ _
+          (adds_hidden it 0 rest new was may omega stage λ _ _ _ b less after before.
+            (omega only (holed.is_possible, holed.has_room),
+              omega only (holed.is_possible, holed.has_room, before),
+              clear_of_filled scene stage.laid holed b.addresses after (omega only before), (hole,
+              fills scene stage.laid holed (blank it 0) b less stored after before)))
+          λ a b. adds_all a b others λ other listed. live other (inr listed)
+    adds_all new was (opens {old = rest} it room may enough small others) live stage =
+        let (start, none_yet) = stage.hole in
+        let here : stage.next ≡ placement.of_static it.id = rw may.is_hidden at start in
+        let stored = first_mark new it rest stage.marks ∙ ap not may.is_hidden in
+        begins_then _ _ _ _
+          (adds_hidden it room rest new was may small stage λ x y z b less after before.
+            let a = blank it room in
+            let size : a.addresses.size ≡ room = omega in
+            let apart =
+              λ (id : ℕ) (other : Block) (address : ℕ) (found : get_elem? new id ≡ some other).
+                is_clear a.addresses other address
+                  (passes_at (is_clear_of a.addresses) new id other z found) in
+            let unseen =
+              λ (id : ℕ) (other : Block) (is : hidden scene id ≡ true)
+                  (found : get_elem? was id ≡ some other).
+                false≢true (
+                  sym (none_yet id (omega only (is_below was id found, stage.laid.same_length)))
+                  ∙ is) in
+            (omega only (x, here), omega only (y, here, before, enough),
+              clear_of_old scene stage.laid b.addresses
+                (λ id other _ is found _. absurd (unseen id other is found))
+                λ id other _ found. clear_if b.addresses other λ address within.
+                  apart id other address found
+                    (grind_qf only (within, size, here, after, before, enough)),
+              (a.addresses,
+              record {
+                at = length new;
+                is_hidden = stored;
+                block = a;
+                found = at_end new a;
+                takes = λ _ inside. grind_qf only inside;
+                is_possible = omega only (x, y, size);
+                has_room = omega only (here, after, before, enough, size);
+                apart = λ id other address is found. elim (front_or_end new a id found) [
+                  | inl earlier ↦ apart id other address earlier
+                  | inr (last, _) ↦ absurd (false≢true (sym (rw last at is) ∙ stored))
+                ];
+                within = λ id other address is found has. elim (front_or_end was b id found) [
+                  | inl earlier ↦ absurd (unseen id other is earlier)
+                  | inr (_, same) ↦
+                      let own : has_address b address ≡ true = rw same has in
+                      grind_qf only (own, here, after)
+                ];
+              })))
+          λ a b. adds_all a b others λ other listed. live other (inr listed)
+
+    pub adds_each : (olds news : List Static)
+        → Vacates (old scene) scene.shown false olds news
+        → ((it : Static) → IsIn it olds → scene.shown it.id ≡ true → LiveStatic scene it)
+        → length olds ≡ total
+        → Marks 0 olds
+        → ((id : StaticId) → scene.shown id ≡ false → place id ≡ spots (hole_start olds) olds id)
+        → Begins
+            (Finished total)
+            (add_statics source placement contents news [])
+            (add_statics source elsewhere contents olds [])
+    adds_each olds _ vacates live count marks places = adds_all [] [] vacates live (record {
+      next = hole_start olds;
+      laid = record {
+        same_length = refl;
+        same_statics = λ _. refl;
+        blocks = no_element;
+        same = λ _ _. refl;
+        unseen = λ _ block _. (λ never. absurd (none-ne-some block never),
+            λ never. absurd (none-ne-some block never));
+      };
+      count = omega only count;
+      hole = (refl, λ _ never. absurd (omega only never));
+      marks = marks;
+      places = λ id is _. places id is;
+    })
+
+  -- An address that an old block takes is in the hole.
+  pub is_taken : {count : ℕ} {new was : Memory}
+      → Finished count new was
+      → (id : ℕ) (block : Block) (address : ℕ) → hidden scene id ≡ true
+      → id < count
+      → get_elem? was id ≡ some block
+      → has_address block address ≡ true
+      → (hole : ℕ) × (other : Block) × (hidden scene hole ≡ true)
+        × (get_elem? new hole ≡ some other)
+        × (has_address other address ≡ true)
+  is_taken {new} {was} it id block address is below found has = by_hole it.has_hole it.hole
+    where
+      by_hole : (has_hole : Bool)
+          → Hole has_hole it.next [] new was
+          → (hole : ℕ) × (other : Block) × (hidden scene hole ≡ true)
+            × (get_elem? new hole ≡ some other)
+            × (has_address other address ≡ true)
+      by_hole true (_, holed) =
+          let inside = holed.within id block address is found has in
+          (holed.at, holed.block, holed.is_hidden, holed.found,
+            holed.takes address (grind_qf only (inside, holed.has_room)))
+      by_hole false (_, none_yet) =
+          absurd (false≢true (sym (none_yet id (omega only (below, it.is_whole))) ∙ is))

@@ -1,0 +1,463 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR that a derivation proves. A function's own has to compute to it.
+mod Lowering {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleAssertions.Assertion {𝓁} use seen
+from RattleChecker.Async.Lowering {𝓁} use task_code
+from RattleChecker.Function.Bodies use code_after, code_inside
+from RattleChecker.Operators {𝓁} use operator_code
+from RattleChecker.Steps {𝓁} use
+    Argument, Arms, Boxing, DropCall, Opening, PinStep, Projection, Seen, Step, Steps, Variable,
+    Where, WordLocals, arm, assign, begin_lifetime, behind_mut, behind_shared, block, borrow,
+    borrow_pinned, borrow_pinned_place, branch, branch_on_flag, break_invariant, by_hand, call,
+    call_in_place, call_with, close, construct, construct_valid, copied_slice, copy_dyn, copy_of,
+    copy_slice, cut, discard, drop_pin_field, drop_pinned, drop_place, drop_with, end_lifetime,
+    end_releasing, exit, extracted, fail_if, finish_pin_field, finish_pinned, follow_dyn,
+    follow_mut, follow_slice, give_up_all, guard_reference, guard_slice, in_field, in_task,
+    index_of_field, indexed, leave_to_caller, lend_dyn, lend_slice, lent_slice, list_values,
+    literal, loaded, loop, move_of, next, numbered, of_seen_array, of_seen_slice, of_slice,
+    on_stack, opening, operate, operate_wide, otherwise, panic, pass_on, pass_on_pinned,
+    reach_element, read, read_constant, read_dyn, read_length, read_pinned_tag, read_seen,
+    read_slice, read_tag, reborrow, reborrow_pinned, recall_behind, recall_facts, recall_in_each,
+    recall_invariant, recall_shape, release, release_and_write, release_dyn, release_part,
+    release_slice, repeat_value, replace_pinned, replace_place, replace_with, restore_in_each,
+    restore_invariant, retire, return, scope, seal_invariant, seen_slice, seen_tag, set_flag,
+    shape_behind, share, share_pinned_place, shorten, show_index, switch, tables_inside, take,
+    to_slice, under_flag, under_loan, unguard_reference, unguard_slice, unreachable,
+    variant_of_field, with_pin, write
+from RattleChecker.Tables {𝓁} use
+    Kind, Tables, call_rest, call_statement, callee, hand, info, referent_kind
+from RattleChecker.Tests use nth
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleOwnership.Values use or_else
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first
+from RattleTrees.Tree use step
+from RattleTyping.Scalars {𝓁} use wide_op
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Location : Type 0 where
+  held_in : (local : ℕ) → Location
+  at_place : Mir.Place → Location
+
+abbrev pub local_of : Location → ℕ
+local_of (held_in x) = x
+local_of (at_place _) = 0
+
+abbrev pub place_of : Location → Mir.Place
+place_of (held_in x) = Mir.deref (Mir.copy x) Mir.Ty.unit
+place_of (at_place it) = it
+
+abbrev pub operand_of : Argument → Mir.Operand
+operand_of (copy_of x) = Mir.copy x
+operand_of (move_of x) = Mir.copy x
+operand_of (literal ty bits) = Mir.constant ty bits
+
+abbrev pub dead_end : Mir.Body
+dead_end = Mir.seq Mir.unreachable Mir.skip
+
+abbrev pub tag_code : Location → Mir.Rvalue
+tag_code (held_in x) = Mir.variant_of (Mir.copy x)
+tag_code (at_place it) = Mir.variant_at it
+
+abbrev pub is_local : Option ℕ → (local : ℕ) → Bool
+is_local none _ = false
+is_local (some y) x = eqb x y
+
+abbrev pub is_a_word : WordLocals → (local : ℕ) → Bool
+is_a_word none _ = false
+is_a_word (some words) x = eqb x words.0 || eqb x words.1
+
+abbrev pub sets_it : Projection → (local : ℕ) → Bool
+sets_it (extracted _ to) x = eqb x to
+sets_it (loaded to) x = eqb x to
+sets_it (indexed words _ _ to) x = is_a_word words x || is_local to x
+sets_it _ _ = false
+
+abbrev pub sets_local : List Projection → (local : ℕ) → Bool
+sets_local [] _ = false
+sets_local (p ∷ path) x = sets_it p x || sets_local path x
+
+abbrev pub with_statements : List Mir.Statement → (rest : Mir.Body) → Mir.Body
+with_statements [] rest = rest
+with_statements (first ∷ others) rest = Mir.seq first (with_statements others rest)
+
+abbrev pub hand_code :
+    Option Mir.Statement → (following : Option (List Mir.Statement)) (rest : Mir.Body) → Mir.Body
+hand_code none _ rest = rest
+hand_code (some first) none rest = Mir.seq first rest
+hand_code (some first) (some others) rest = Mir.seq first (with_statements others rest)
+
+-- Its first statement, inside any blocks, does something.
+abbrev pub starts_working : Mir.Statement → Bool
+starts_working (Mir.block (Mir.seq first _)) =
+    cond (is_some (late_method first)) false (starts_working first)
+starts_working (Mir.block Mir.skip) = false
+starts_working (Mir.exit _) = false
+starts_working (Mir.label _) = false
+starts_working _ = true
+
+abbrev pub may_be_by_hand : Option Mir.Statement → Bool
+may_be_by_hand none = true
+may_be_by_hand (some it) = starts_working it
+
+abbrev pub word_at : Location → (index : ℕ) → Mir.Rvalue
+word_at (held_in x) i = Mir.extract (Mir.copy x) 0 i
+word_at (at_place it) i = Mir.load (Mir.field_of it 0 i)
+
+abbrev pub length_code : Variable → (rest : Mir.Body) → Location → Mir.Body
+length_code x rest l = Mir.seq (Mir.assign x (word_at l 1)) rest
+
+abbrev pub may_depend_on : (local : ℕ) → Mir.Place → Bool
+may_depend_on x (Mir.deref (Mir.copy y) _) = eqb y x
+may_depend_on x (Mir.field_of outer _ _) = may_depend_on x outer
+may_depend_on _ _ = true
+
+abbrev pub may_use : (local : ℕ) → Location → Bool
+may_use x (held_in y) = eqb y x
+may_use x (at_place it) = may_depend_on x it
+
+abbrev pub statement_count : Mir.Body → ℕ
+statement_count Mir.skip = 0
+statement_count (Mir.seq _ rest) = suc (statement_count rest)
+
+mod _ (P : Tables) where
+  abbrev pub root_location : Where → Location
+  root_location w = elim w.stored [
+    | none ↦ held_in w.variable
+    | some type ↦ at_place (Mir.deref (Mir.copy w.variable) (info P type).mir)
+  ]
+
+  abbrev pub further_on : (type index cursor : ℕ) → Mir.Place
+  further_on type index cursor =
+      Mir.further (Mir.deref (Mir.copy cursor) (info P type).mir) (Mir.copy index)
+
+  -- These fault unless the index is less than the count.
+  abbrev pub bounds_code : (index count : ℕ) (rest : Mir.Body) → Mir.Body
+  bounds_code index count rest =
+      let less = λ (amount : Mir.Operand).
+        Mir.assign count (Mir.binary (Mir.sub Mir.strict) Mir.usize (Mir.copy count) amount) in
+      Mir.seq (less (Mir.copy index)) (Mir.seq (less (Mir.constant Mir.usize 1)) rest)
+
+  abbrev pub indexed_place : WordLocals → (index type : ℕ) → Location → Mir.Place
+  indexed_place none index _ l = Mir.element_of (place_of l) (Mir.copy index)
+  indexed_place (some words) index type _ = further_on type index words.1
+
+  abbrev pub words_code : WordLocals → (index : ℕ) → Location → (rest : Mir.Body) → Mir.Body
+  words_code none _ _ rest = rest
+  words_code (some words) index l rest =
+      Mir.seq (Mir.assign words.0 (word_at l 1))
+        (Mir.seq (Mir.assign words.1 (word_at l 0)) (bounds_code index words.0 rest))
+
+  abbrev pub address_code : (to : Option ℕ) → Mir.Place → (rest : Mir.Body) → Mir.Body
+  address_code none _ rest = rest
+  address_code (some to) it rest = Mir.seq (Mir.assign to (Mir.address_of it)) rest
+
+  abbrev pub addressed : (to : Option ℕ) (type : ℕ) → Mir.Place → Mir.Place
+  addressed none _ it = it
+  addressed (some to) type _ = Mir.deref (Mir.copy to) (info P type).mir
+
+  abbrev pub location_past : Projection → Location → Location
+  location_past (in_field f) l =
+      at_place (Mir.field_of (place_of l) (variant_of_field f) (index_of_field f))
+  location_past (extracted _ to) _ = held_in to
+  location_past (loaded to) _ = held_in to
+  location_past (behind_mut type) l = at_place (Mir.deref (Mir.copy (local_of l)) (info P type).mir)
+  location_past (indexed words index type to) l =
+      at_place (addressed to type (indexed_place words index type l))
+
+  abbrev pub location_along : List Projection → Location → Location
+  location_along [] l = l
+  location_along (p ∷ path) l = location_along path (location_past p l)
+
+  abbrev pub projection_code : Projection → Location → (rest : Mir.Body) → Mir.Body
+  projection_code (extracted f to) l rest =
+      Mir.seq
+        (Mir.assign to
+          (Mir.extract (Mir.copy (local_of l)) (variant_of_field f) (index_of_field f)))
+        rest
+  projection_code (loaded to) l rest = Mir.seq (Mir.assign to (Mir.load (place_of l))) rest
+  projection_code (indexed words index type to) l rest =
+      words_code words index l (address_code to (indexed_place words index type l) rest)
+  projection_code _ _ rest = rest
+
+  abbrev pub path_code : List Projection → Location → (rest : Mir.Body) → Mir.Body
+  path_code [] _ rest = rest
+  path_code (p ∷ path) l rest = projection_code p l (path_code path (location_past p l) rest)
+
+  abbrev pub with_place : Where → (act : Location → Mir.Body) → Mir.Body
+  with_place w act =
+      path_code w.path (root_location w) (act (location_along w.path (root_location w)))
+
+  -- A field of a local has been extracted already.
+  abbrev pub load_code : Variable → (rest : Mir.Body) → Location → Mir.Body
+  load_code _ rest (held_in _) = rest
+  load_code x rest (at_place it) = Mir.seq (Mir.assign x (Mir.load it)) rest
+
+  abbrev pub seen_location : Seen → Location
+  seen_location (behind_shared x type fields) =
+      location_along (map in_field fields) (at_place (Mir.deref (Mir.copy x) (info P type).mir))
+  seen_location (under_loan _ w) = location_along w.path (root_location w)
+
+  abbrev pub with_seen : Seen → (act : Location → Mir.Body) → Mir.Body
+  with_seen (behind_shared x type fields) act = act (seen_location (behind_shared x type fields))
+  with_seen (under_loan _ w) act = with_place w act
+
+  abbrev pub assign_from :
+      Variable → (Mir.Place → Mir.Rvalue) → (rest : Mir.Body) → Location → Mir.Body
+  assign_from x value rest l = Mir.seq (Mir.assign x (value (place_of l))) rest
+
+  abbrev pub drop_code : DropCall → (rest : Mir.Body) → Location → Mir.Body
+  drop_code it rest l =
+      Mir.seq (Mir.assign it.address (Mir.address_of (place_of l)))
+        (Mir.seq (Mir.call it.result (callee P it.callee).name [ Mir.copy it.address ]) rest)
+
+  abbrev pub refill : DropCall → Kind → Argument → Mir.Statement
+  refill it stored a =
+      Mir.store (Mir.deref (Mir.copy it.address) (info P stored.type).mir) (operand_of a)
+
+  abbrev pub slice_code : Variable → Kind → (start count : ℕ) (rest : Mir.Body) → Mir.Body
+  slice_code x it start count =
+      Mir.seq
+        (Mir.assign x (Mir.construct (info P it.type).mir 0 [ Mir.copy start, Mir.copy count ]))
+
+  abbrev pub dyn_code : Variable → Kind → (table cursor : ℕ) (rest : Mir.Body) → Location → Mir.Body
+  dyn_code x it table cursor rest l =
+      Mir.seq (Mir.assign table (word_at l 1))
+        (Mir.seq (Mir.assign cursor (word_at l 0)) (slice_code x it cursor table rest))
+
+  abbrev pub pinning_code : Variable → Kind → (pointer : ℕ) → Mir.Statement
+  pinning_code x it pointer =
+      Mir.assign x
+        (Mir.address_of (Mir.deref (Mir.copy pointer) (info P (referent_kind P it).type).mir))
+
+  abbrev pub pin_code : PinStep → (rest : Mir.Body) → Mir.Body
+  pin_code (borrow_pinned x it _ pinned) rest = Mir.seq (pinning_code x it pinned) rest
+  pin_code (reborrow_pinned x it _ w cursor) rest =
+      with_place w (load_code cursor (Mir.seq (pinning_code x it cursor) rest))
+  pin_code (pass_on_pinned x it old) rest = Mir.seq (pinning_code x it old) rest
+  pin_code (drop_pinned x type it) rest = drop_code it rest (root_location (on_stack x type []))
+  pin_code (finish_pinned it) rest =
+      Mir.seq (Mir.call it.result (callee P it.callee).name [ Mir.copy it.address ]) rest
+  pin_code (borrow_pinned_place x _ _ w) rest =
+      Mir.seq (Mir.assign x (Mir.address_of (place_of (location_along w.path (root_location w)))))
+        rest
+  pin_code (share_pinned_place x _ _ w) rest =
+      Mir.seq (Mir.assign x (Mir.address_of (place_of (location_along w.path (root_location w)))))
+        rest
+  pin_code (drop_pin_field w it) rest = drop_code it rest (location_along w.path (root_location w))
+  pin_code (finish_pin_field w it _) rest =
+      drop_code it rest (location_along w.path (root_location w))
+  pin_code (read_pinned_tag x _ w _) rest =
+      Mir.seq (Mir.assign x (Mir.variant_at (place_of (location_along w.path (root_location w)))))
+        rest
+  pin_code (replace_pinned w stored a it) rest =
+      drop_code it (Mir.seq (refill it stored a) rest) (location_along w.path (root_location w))
+  pin_code _ rest = rest
+
+  abbrev pub element_address_of : (index : Variable) → Mir.Place → Mir.Rvalue
+  element_address_of index all = Mir.address_of (Mir.element_of all (Mir.copy index))
+
+  abbrev pub indexing_code :
+      Variable → (type index count cursor : ℕ) (rest : Mir.Body) → Location → Mir.Body
+  indexing_code x type index count cursor rest l = Mir.seq (Mir.assign count (word_at l 1)) (
+      Mir.seq (Mir.assign cursor (word_at l 0)) (
+        bounds_code index count
+          (Mir.seq (Mir.assign x (Mir.address_of (further_on type index cursor))) rest)))
+
+  abbrev pub seen_slice_code :
+      Variable → Kind → Seen → (count cursor : ℕ) (rest : Mir.Body) → Mir.Body
+  seen_slice_code x it seen count cursor rest = with_seen seen λ l.
+      let word = λ (i : ℕ). Mir.load (Mir.field_of (place_of l) 0 i) in
+      Mir.seq (Mir.assign count (word 1))
+        (Mir.seq (Mir.assign cursor (word 0)) (slice_code x it cursor count rest))
+
+  abbrev pub step_code : Step → (rest : Mir.Body) → Mir.Body
+  step_code (read x _ w) rest = with_place w (load_code x rest)
+  step_code (take x _ w) rest = with_place w (load_code x rest)
+  step_code (borrow x _ _ w) rest =
+      with_place w λ l. Mir.seq (Mir.assign x (Mir.address_of (place_of l))) rest
+  step_code (assign x _ a) rest = Mir.seq (Mir.assign x (Mir.operand (operand_of a))) rest
+  step_code (call x _ f _ arguments) rest =
+      Mir.seq
+        (call_statement (callee P f).pointer_use x (callee P f).name (map operand_of arguments))
+        (call_rest (callee P f).pointer_use x (map operand_of arguments) rest)
+  step_code (operate x _ o arguments) rest =
+      Mir.seq (Mir.assign x (operator_code o (nth (Mir.copy 0) (map operand_of arguments)))) rest
+  step_code (operate_wide x it how _ arguments) rest =
+      let name = Mir.wide (wide_op how) (info P it.type).mir in
+      Mir.seq (Mir.assign x (Mir.intrinsic name (map operand_of arguments))) rest
+  step_code (fail_if a failure) rest =
+      Mir.seq (Mir.Statement.cond (operand_of a) (step_code failure dead_end) Mir.skip) rest
+  step_code (construct x it k arguments) rest =
+      Mir.seq (Mir.assign x (Mir.construct (info P it.type).mir k (map operand_of arguments))) rest
+  step_code (construct_valid x it k arguments) rest =
+      Mir.seq (Mir.assign x (Mir.construct (info P it.type).mir k (map operand_of arguments))) rest
+  step_code (read_tag x _ w _) rest = with_place w λ l. Mir.seq (Mir.assign x (tag_code l)) rest
+  step_code (recall_facts _ _) rest = rest
+  step_code (write w _ a) rest =
+      with_place w λ l. Mir.seq (Mir.store (place_of l) (operand_of a)) rest
+  step_code (release_and_write w _ a) rest =
+      with_place w λ l. Mir.seq (Mir.store (place_of l) (operand_of a)) rest
+  step_code (pass_on x it old) rest =
+      let referent = Mir.deref (Mir.copy old) (info P (info P it.type).referent.type).mir in
+      Mir.seq (Mir.assign x (Mir.address_of referent)) rest
+  step_code (set_flag _ flag b) rest =
+      Mir.seq (Mir.assign flag (Mir.operand (Mir.constant Mir.Ty.bool (cond b 1 0)))) rest
+  step_code (under_flag _ flag _ step) rest =
+      Mir.seq (Mir.Statement.cond (Mir.copy flag) (step_code step Mir.skip) Mir.skip) rest
+  step_code (drop_place w it) rest = with_place w (drop_code it rest)
+  step_code (replace_place w stored a it) rest =
+      with_place w (drop_code it (Mir.seq (refill it stored a) rest))
+  step_code (call_with _ x _ f _ arguments) rest =
+      Mir.seq
+        (call_statement (callee P f).pointer_use x (callee P f).name (map operand_of arguments))
+        (call_rest (callee P f).pointer_use x (map operand_of arguments) rest)
+  step_code (drop_with _ w it) rest = with_place w (drop_code it rest)
+  step_code (replace_with _ w stored a it) rest =
+      with_place w (drop_code it (Mir.seq (refill it stored a) rest))
+  step_code (call_in_place w address x _ f _ arguments) rest = with_place w λ l.
+      Mir.seq (Mir.assign address (Mir.address_of (place_of l)))
+        (Mir.seq (Mir.call x (callee P f).name (Mir.copy address ∷ map operand_of arguments)) rest)
+  step_code (leave_to_caller _ _) rest = rest
+  step_code (by_hand n _) rest = hand_code (hand P n).code (hand P n).following rest
+  step_code (begin_lifetime _) rest = rest
+  step_code (retire _ _ _) rest = rest
+  step_code (end_lifetime _) rest = rest
+  step_code (release _) rest = rest
+  step_code (discard _) rest = rest
+  step_code (read_slice x it seen count cursor) rest = seen_slice_code x it seen count cursor rest
+  step_code (follow_slice x it y type path count cursor) rest =
+      seen_slice_code x it (behind_shared y type path) count cursor rest
+  step_code (release_slice _) rest = rest
+  step_code (reach_element x _ index _ (of_seen_array y type fields)) rest =
+      with_seen (behind_shared y type fields) (assign_from x (element_address_of index) rest)
+  step_code (reach_element x _ index _ (of_seen_slice _ seen type count cursor)) rest =
+      with_seen seen λ l. indexing_code x type index count cursor rest (at_place (place_of l))
+  step_code (reach_element x _ index _ (of_slice y from count cursor)) rest =
+      indexing_code x (referent_kind P from).type index count cursor rest (held_in y)
+  step_code (read_length x _ (copied_slice y _)) rest = length_code x rest (held_in y)
+  step_code (read_length x _ (seen_slice _ _ seen)) rest =
+      with_seen seen λ l. length_code x rest (at_place (place_of l))
+  step_code (read_length x _ (lent_slice w)) rest = with_place w (length_code x rest)
+  step_code (with_pin step) rest = pin_code step rest
+  step_code (list_values x it arguments) rest =
+      Mir.seq (Mir.assign x (Mir.construct (info P it.type).mir 0 (map operand_of arguments))) rest
+  step_code (read_constant x _ term) rest = Mir.seq (Mir.assign x (Mir.const_value term)) rest
+  step_code (repeat_value x it a _) rest =
+      Mir.seq
+        (Mir.assign x (Mir.intrinsic (Mir.Intrinsic.repeat (info P it.type).mir) [ operand_of a ]))
+        rest
+  step_code (to_slice x it _ y from count) rest =
+      let term = or_else 0 (info P (referent_kind P from).type).length_term in
+      Mir.seq (Mir.assign count (Mir.const_value term)) (slice_code x it y count rest)
+  step_code (lend_slice x it _ _ w count cursor) rest = with_place w λ l.
+      Mir.seq (Mir.assign count (word_at l 1))
+        (Mir.seq (Mir.assign cursor (word_at l 0)) (slice_code x it cursor count rest))
+  step_code (copy_dyn x it _ y table cursor) rest = dyn_code x it table cursor rest (held_in y)
+  step_code (lend_dyn x it _ _ w table cursor) rest = with_place w (dyn_code x it table cursor rest)
+  step_code (read_dyn x it seen table cursor) rest = seen_slice_code x it seen table cursor rest
+  step_code (follow_dyn x it y type path table cursor) rest =
+      seen_slice_code x it (behind_shared y type path) table cursor rest
+  step_code (release_dyn _) rest = rest
+  step_code (copy_slice x it _ y count cursor) rest =
+      Mir.seq (Mir.assign count (Mir.extract (Mir.copy y) 0 1)) (
+        Mir.seq (Mir.assign cursor (Mir.extract (Mir.copy y) 0 0))
+          (slice_code x it cursor count rest))
+  step_code (give_up_all _ _ _) rest = rest
+  step_code (end_releasing _ _) rest = rest
+  step_code (shorten _ _) rest = rest
+  step_code (break_invariant _) rest = rest
+  step_code (recall_invariant _ _) rest = rest
+  step_code (restore_invariant _ _) rest = rest
+  step_code (seal_invariant _ _ _) rest = rest
+  step_code (guard_reference _ _) rest = rest
+  step_code (unguard_reference _ _) rest = rest
+  step_code (guard_slice _ _) rest = rest
+  step_code (unguard_slice _ _) rest = rest
+  step_code (recall_in_each _ _ _ _) rest = rest
+  step_code (restore_in_each _ _ _ _) rest = rest
+  step_code (show_index _ _ _) rest = rest
+  step_code (release_part _) rest = rest
+  step_code (share x _ _ w) rest = with_place w (assign_from x Mir.address_of rest)
+  step_code (read_seen x _ seen) rest = with_seen seen (assign_from x Mir.load rest)
+  step_code (seen_tag x _ seen _) rest = with_seen seen (assign_from x Mir.variant_at rest)
+  step_code (reborrow x _ y type fields) rest =
+      with_seen (behind_shared y type fields) (assign_from x Mir.address_of rest)
+  step_code (follow_mut x _ y type fields) rest =
+      with_seen (behind_shared y type fields) (assign_from x Mir.load rest)
+  step_code (recall_behind _ _ _ _) rest = rest
+  step_code (recall_shape _ _) rest = rest
+  step_code (shape_behind _ _ _ _) rest = rest
+
+abbrev pub with_box : Opening → Option Boxing → (body : Mir.Body) → Mir.Body
+with_box _ none body = body
+with_box it (some box) body =
+    let fields = [ Mir.copy it.variable, operand_of box.allocator ] in
+    Mir.seq (Mir.assign box.owner (Mir.construct (info it.tables it.kind.type).mir 0 fields)) body
+
+abbrev pub opened_code : Opening → (original : Mir.Body) → Mir.Body
+opened_code it original =
+    code_after (statement_count (with_box it it.boxing Mir.skip))
+      (code_inside 0 (code_after 2 original))
+
+abbrev pub opening_code : Opening → (body rest : Mir.Body) → Mir.Body
+opening_code it body rest =
+    Mir.seq (Mir.assign it.variable (Mir.extract (operand_of it.source) 0 0)) (
+      Mir.seq (Mir.assign it.table (Mir.extract (operand_of it.source) 0 1)) (
+        Mir.seq
+          (Mir.with_witness (Mir.copy it.table) it.trait it.terms it.variables
+            (with_box it it.boxing body))
+          rest))
+
+-- Code that control can't reach has no steps, and is copied from the original.
+abbrev mutual
+  pub code : Tables → Steps → (original : Mir.Body) → Mir.Body
+  code P (next step rest) original =
+      step_code P step
+        (code P rest (code_after (statement_count (step_code P step Mir.skip)) original))
+  code P (numbered _ rest) original = code P rest original
+  code P (cut _ rest) original = code P rest original
+  code P (branch a on_true on_false _ rest) original =
+      Mir.seq
+        (Mir.Statement.cond (operand_of a) (code P on_true (code_inside 0 original))
+          (code P on_false (code_inside 1 original)))
+        (code P rest (code_after 1 original))
+  code P (branch_on_flag _ flag if_set if_clear _ rest) original =
+      Mir.seq
+        (Mir.Statement.cond (Mir.copy flag) (code P if_set (code_inside 0 original))
+          (code P if_clear (code_inside 1 original)))
+        (code P rest (code_after 1 original))
+  code P (switch a _ arms _ rest) original =
+      Mir.seq (Mir.switch (operand_of a) (arms_code P arms λ i. code_inside i original))
+        (code P rest (code_after 1 original))
+  code P (block body _ rest) original =
+      Mir.seq (Mir.block (code P body (code_inside 0 original)))
+        (code P rest (code_after 1 original))
+  code P (scope x it body _ rest) original =
+      Mir.seq (Mir.with_storage x (info P it.type).mir (code P body (code_inside 0 original)))
+        (code P rest (code_after 1 original))
+  code P (opening it body _ rest) original =
+      opening_code it (code (tables_inside P it) body (opened_code it original))
+        (code P rest (code_after 1 (code_after 2 original)))
+  code P (loop _ _ body) original =
+      Mir.seq (Mir.loop (code P body (code_inside 0 original))) (code_after 1 original)
+  code P (in_task step rest) original =
+      task_code P step
+        (code P rest (code_after (statement_count (task_code P step Mir.skip)) original))
+  code _ (close _) _ = Mir.skip
+  code _ (exit depth _) original = Mir.seq (Mir.exit depth) (code_after 1 original)
+  code _ (return a) original = Mir.seq (Mir.return (operand_of a)) (code_after 1 original)
+  code _ panic original = Mir.seq (Mir.abort Mir.user_abort) (code_after 1 original)
+  code _ unreachable original = original
+
+  pub arms_code : Tables → Arms → (originals : ℕ → Mir.Body) → Mir.Arms
+  arms_code P (arm keys body others) originals =
+      Mir.arm keys (code P body (originals 0)) (arms_code P others λ i. originals (suc i))
+  arms_code P (otherwise body) originals = Mir.otherwise (code P body (originals 0))

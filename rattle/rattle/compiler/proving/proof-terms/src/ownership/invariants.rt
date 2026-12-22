@@ -1,0 +1,818 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A type's invariant is a goal after a field has changed. Goals have it by the time that a field is used.
+//!
+//! Meanwhile each `&mut` that the value is behind has a guard.
+
+use crate::builder::{Builder, State};
+use crate::handles::steps::Join;
+use crate::handles::{Place, Statement, Variable};
+use crate::ownership::ancestors::Climb;
+use crate::ownership::values::Typed;
+use crate::terms::expr::{Expr, Exprs, Node};
+use crate::terms::instances::Type;
+use crate::walks::{Fold, Visit};
+use crate::{Role, Unsupported};
+use types::{Head, HeadRef, Parameter};
+
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct Guard<'a> {
+    reference: Place<'a>,
+    /// Then the place is an element, and the guard is on the statement's reference to it.
+    is_to_element: bool,
+    /// Of the lifetimes that it keeps from ending.
+    keys: Expr<'a>,
+}
+
+fn function_of<'a>(x: &'a Exprs, mut applied: Expr<'a>) -> Expr<'a> {
+    while let Node::Apply(function, _) = x.node(applied) {
+        applied = function;
+    }
+    applied
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn has_invariant(&self, head: Head) -> bool {
+        matches!(head, Head::Named(id) if self.plan.summaries().of_type(id).is_some())
+    }
+
+    /// Whether it has one that isn't of its values, since they aren't records of its fields.
+    pub(crate) fn has_invariant_by_variant(&self, head: HeadRef<'a>) -> bool {
+        self.has_invariant(head.get()) && self.has_constructors(head)
+    }
+
+    /// Gives a type's invariant its bounds' members, if it takes them.
+    pub(crate) fn with_bounds(&self, ty: &Type<'a>, invariant: Expr<'a>) -> Expr<'a> {
+        let HeadRef::Named(data) = ty.named else {
+            return invariant;
+        };
+        if !data.get().keeps_invariants() || !self.has_invariant(ty.head) {
+            return invariant;
+        }
+
+        let Ok((mut terms, value, variables)) = self.in_own_scope(ty) else {
+            return self.unstated();
+        };
+        let bounds = terms.bounds_of_type(data.item(), &value.arguments());
+        self.exprs
+            .apply(invariant, &[self.import_stated(bounds, &variables)])
+    }
+
+    fn holds(&self, ty: &Type<'a>) -> Expr<'a> {
+        let mut constants = Vec::new();
+        if let HeadRef::Named(data) = ty.named {
+            let parameters = data.item().generics().parameters();
+            for (parameter, part) in parameters.iter().zip(ty.parts.iter()) {
+                if matches!(parameter, Parameter::Const(_)) {
+                    constants.push(self.constant(part));
+                }
+            }
+        }
+        let holds = self.exprs.apply(self.with_readers("holds", ty), &constants);
+        self.with_bounds(ty, holds)
+    }
+
+    /// A function of a model and ends.
+    fn invariant_as_stated(&self, ty: &Type<'a>) -> Expr<'a> {
+        let (x, fixed) = (self.exprs, self.at_static(ty));
+        let claim = if self.has_invariant_by_variant(ty.named) {
+            x.apply(self.holds(&fixed), &[x.the("model")])
+        } else {
+            x.apply(
+                self.part_of_type(ty, "invariant"),
+                &[self.decode(&fixed, x.the("model"))],
+            )
+        };
+        x.function(&["model", "ends"], claim)
+    }
+
+    /// The author's `X-is_parametric`, as a function of a model and ends.
+    fn is_parametric(&self, ty: &Type<'a>) -> Option<Expr<'a>> {
+        let (x, HeadRef::Named(data)) = (self.exprs, ty.named) else {
+            return None;
+        };
+        let (proof, fixed) = (self.plan.parametric_proof(data)?, self.at_static(ty));
+
+        let (mut types, mut readers, mut constants) = (
+            vec![x.the("declarations")],
+            vec![x.ends()],
+            Vec::new(),
+        );
+        for (parameter, part) in data
+            .item()
+            .generics()
+            .parameters()
+            .iter()
+            .zip(fixed.parts.iter())
+        {
+            match parameter {
+                Parameter::Type(_) => {
+                    types.push(self.value_type(part));
+                    readers.push(self.reader(part));
+                }
+                Parameter::Const(_) => constants.push(self.constant(part)),
+                Parameter::Witness(_) => {}
+            }
+        }
+        constants.push(x.the("model"));
+
+        let at_types = x.apply(self.import(&proof, &[]), &types);
+        Some(x.function(
+            &["model", "ends"],
+            x.apply(x.apply(at_types, &readers), &constants),
+        ))
+    }
+
+    /// Makes the logic's `IsDeclared` speak of the invariant that goals have.
+    pub(crate) fn with_stated_invariant(&self, ty: &Type<'a>, declared: Expr<'a>) -> Expr<'a> {
+        match self.is_parametric(ty) {
+            Some(same) => self.exprs.call(
+                "declared_with",
+                &[
+                    self.own_givens(),
+                    declared,
+                    self.invariant_as_stated(ty),
+                    same,
+                ],
+            ),
+            None => declared,
+        }
+    }
+
+    /// A function of a model and ends.
+    pub(crate) fn invariant_of_models(&mut self, ty: &Type<'a>) -> Expr<'a> {
+        let (x, fixed, holds) = (self.exprs, self.at_static(ty), self.invariant_as_stated(ty));
+
+        // The logic's invariant sees a type parameter's models, where a goal's sees its values.
+        if !ty.parts.is_empty() && self.is_parametric(ty).is_none() {
+            let (description, name) = (self.description(&fixed), self.type_name(&fixed));
+            let same = x.call(
+                "IsValidJustIf",
+                &[self.own_givens(), description, name, holds],
+            );
+            let suffix = format!("generic-invariant-{}", self.declaration_count());
+            self.declare_inner(&suffix, Role::GenericInvariant, same, x.refl());
+        }
+        holds
+    }
+
+    /// What a value with these fields has to meet, unless its variant has no ghost field.
+    pub(crate) fn invariant_of(
+        &self,
+        ty: &Type<'a>,
+        whole: Typed<'a>,
+        variant: u32,
+        fields: &[Typed<'a>],
+    ) -> Option<Typed<'a>> {
+        let (x, head) = (self.exprs, ty.head);
+        if !self.has_invariant_by_variant(ty.named) {
+            return Some(Typed::apply(x, self.part_of_type(ty, "invariant"), &[whole]));
+        }
+
+        let Head::Named(id) = head else {
+            return None;
+        };
+        let name = self
+            .variant_in(self.definition(ty.named)?, variant)
+            .ok()?
+            .name();
+        for it in &self.plan.summaries().of_type(id)?.ghosts {
+            if it.name.as_str() == name {
+                return Some(Typed::apply(
+                    x,
+                    self.part_of_type(ty, &format!("invariant-{name}")),
+                    fields,
+                ));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn invariant_at(&mut self, place: Place<'a>) -> Option<Typed<'a>> {
+        let (ty, whole) = (self.type_of(place), self.value_at(place).typed);
+        if !self.has_invariant_by_variant(self.named_at(place)) {
+            return self.invariant_of(&ty, whole, 0, &[]);
+        }
+
+        let known = self.state.variant_at(place)?;
+        self.invariant_of(&ty, whole, known.variant, &known.fields)
+    }
+
+    pub(crate) fn ask_invariant_at(&mut self, place: Place<'a>, name: &str) -> Expr<'a> {
+        let Some(claim) = self.invariant_at(place) else {
+            return self.exprs.unit();
+        };
+        let variant = match self.state.variant_at(place) {
+            Some(known) => known.variant,
+            None => 0,
+        };
+        self.ask_invariant(name, self.named_at(place), variant, claim)
+    }
+
+    pub(crate) fn ask_invariant(
+        &mut self,
+        name: &str,
+        ty: HeadRef<'a>,
+        variant: u32,
+        claim: Typed<'a>,
+    ) -> Expr<'a> {
+        self.asked.advice = self.invariant_text(ty, variant);
+        let answer = self.ask(name, claim);
+        self.asked.advice = String::new();
+        answer
+    }
+
+    /// That variant's ghost fields, to print under a goal.
+    pub(crate) fn invariant_text(&self, ty: HeadRef<'a>, variant: u32) -> String {
+        let summaries = self.plan.summaries();
+        if let HeadRef::Named(data) = ty
+            && let Some(fields) = summaries.invariant_text(data.id(), variant as usize)
+        {
+            return format!("  -- the invariant of `{}` is ⟦{fields}⟧\n", data.item().name());
+        }
+        String::new()
+    }
+
+    /// Carries a proof between an enum's invariant and that of the variant that it is known to have.
+    fn across_variant(&mut self, lemma: &str, place: Place<'a>, proof: Expr<'a>) -> Expr<'a> {
+        let (x, ty) = (self.exprs, self.type_of(place));
+        match self.state.variant_at(place) {
+            Some(known) if self.variant_count(place) > 1 => x.call(
+                lemma,
+                &[
+                    self.holds(&ty),
+                    self.value_at(place).model,
+                    x.number(known.variant),
+                    known.proof,
+                    proof,
+                ],
+            ),
+            _ => proof,
+        }
+    }
+
+    pub(crate) fn is_broken_in(&self, state: &State<'a>, place: Place<'a>) -> bool {
+        for broken in &state.broken {
+            if self.is_like(*broken, place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_broken(&self, place: Place<'a>) -> bool {
+        self.is_broken_in(&self.state, place)
+    }
+
+    /// Whether it holds here, and goals don't have it yet.
+    pub(crate) fn is_new_invariant(&mut self, place: Place<'a>) -> bool {
+        if !self.has_invariant(self.head_of(place)) || self.is_broken(place) {
+            return false;
+        }
+
+        match self.invariant_at(place) {
+            Some(claim) => !self.is_known(claim.term),
+            None => false,
+        }
+    }
+
+    /// The last step gave it as a fact.
+    pub(crate) fn learn_invariant(&mut self, place: Place<'a>) {
+        let fact = self.assume("invariant");
+        if let Some(claim) = self.invariant_at(place) {
+            let fact = self.across_variant("at_variant", place, fact);
+            let entry = self.begin_entry(&format!("invariant_of-{}", self.place_name(place)));
+            self.add_fact(entry, "", claim, fact);
+        }
+    }
+
+    /// A derived `clone` has the invariant of its copy from the original's, if it just copies what that reads.
+    pub(crate) fn cloned_invariant(
+        &self,
+        head: Head,
+        variant: u32,
+        claim: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        let (Head::Named(ty), true) = (head, self.is_derived("clone")) else {
+            return None;
+        };
+
+        let (x, goal) = (self.exprs, self.exprs.as_written(claim));
+        for entry in &self.state.entries() {
+            for part in self.asked.parts.of(*entry) {
+                if function_of(x, part.ty) == function_of(x, goal) {
+                    let path = self.back_to_originals(ty, variant as usize, goal)?;
+                    return Some(x.call("backward", &[path, part.term]));
+                }
+            }
+        }
+        None
+    }
+
+    fn invariant_step(&mut self, name: &str, place: Place<'a>) -> Result<(), Unsupported> {
+        let ty = self.type_of(place);
+        self.note_opened(&ty);
+        let (number, found) = (self.type_number(&ty), self.locate(place, 0, false)?);
+        self.step(name, &[self.exprs.number(number), found]);
+        Ok(())
+    }
+
+    /// Before any use of the place.
+    pub(crate) fn recall_above(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        let climb = Climb::to_variable(self.function.places(), place);
+        for link in climb.links().iter().rev() {
+            self.recall_fields(link.parent)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recall_fields(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        if self.needs_opening(place) && self.state.broken.contains(&place) {
+            self.open_broken(place)?;
+        } else if self.needs_opening(place) {
+            self.open(place)?;
+        }
+        if self.is_new_invariant(place) {
+            self.invariant_step("recall_invariant", place)?;
+            self.learn_invariant(place);
+        }
+        Ok(())
+    }
+
+    /// Before a change to the place.
+    pub(crate) fn break_above(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        match self.function.places().split(place) {
+            Some((parent, _)) => self.break_from(parent),
+            None => Ok(()),
+        }
+    }
+
+    /// Before a change to a part of the place.
+    pub(crate) fn break_from(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        self.recall_above(place)?;
+        self.recall_fields(place)?;
+        // Testing a flag may have shown the checker that it isn't broken.
+        let places = self.function.places();
+        let has_flags = self
+            .function
+            .flagged()
+            .iter()
+            .any(|it| places.root(*it) == places.root(place));
+
+        let mut next = Some(place);
+        while let Some(parent) = next {
+            if self.has_invariant(self.head_of(parent)) && (has_flags || !self.is_broken(parent)) {
+                if !self.is_broken(parent) && self.array_around(parent).is_some() {
+                    self.recall_in_each(parent)?;
+                }
+                self.note_broken(parent)?;
+                let found = self.locate(parent, 0, false)?;
+                self.step("break_invariant", &[found]);
+            }
+            next = match places.split(parent) {
+                Some((above, _)) => Some(above),
+                None => None,
+            };
+        }
+        Ok(())
+    }
+
+    fn note_broken(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        if !self.is_broken(place) {
+            self.state.broken.push(place);
+        }
+        self.guard_above(place)
+    }
+
+    /// Guards each `&mut` that the place is behind.
+    pub(crate) fn guard_above(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        let mut next = place;
+        while let Some((parent, _)) = self.function.places().split(next) {
+            if self.element_at(next).is_some() {
+                return self.guard(next, true);
+            }
+            let is_slice = self.slice_access(self.named_at(parent)).is_some();
+            if self.is_mut(parent) || is_slice {
+                self.guard(parent, false)?;
+            }
+            next = parent;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_invariant(
+        &mut self,
+        place: Place<'a>,
+        name: &str,
+    ) -> Result<(), Unsupported> {
+        if !self.is_broken(place) {
+            return Ok(());
+        }
+
+        if self.array_around(place).is_some() {
+            self.restore_in_each(place, name)?;
+            self.note_mended(place, false);
+            return self.drop_idle_guards();
+        }
+        if self.has_invariant_by_variant(self.named_at(place))
+            && self.state.variant_at(place).is_none()
+        {
+            return self.unsupported(
+                "a broken invariant of a value whose fields a join or a loop has lost",
+            );
+        }
+
+        let fields = self.fields_to_assume(place);
+        if !fields.is_empty() {
+            return self.seal_invariant(place, name, &fields);
+        }
+
+        self.invariant_step("restore_invariant", place)?;
+        let goal = self.ask_invariant_at(place, name);
+        let goal = self.across_variant("from_variant", place, goal);
+        self.show(goal);
+        self.note_mended(place, false);
+        self.drop_idle_guards()
+    }
+
+    /// The innermost come first. With no name, each goal has its place's.
+    pub(crate) fn restore_inside(
+        &mut self,
+        whole: Place<'a>,
+        name: Option<&str>,
+    ) -> Result<(), Unsupported> {
+        let (mut fold, mut visit) = (Fold::new(), Visit::Enter(whole));
+        loop {
+            visit = match visit {
+                Visit::Enter(place) => fold.after(self.broken_parts(place), place),
+                Visit::Leave(place, _restored) => {
+                    self.restore_named(place, name)?;
+                    fold.value(())
+                }
+                Visit::Done(()) => return Ok(()),
+            };
+        }
+    }
+
+    fn restore_named(&mut self, place: Place<'a>, name: Option<&str>) -> Result<(), Unsupported> {
+        let own = format!("invariant_of-{}", self.place_name(place));
+        self.restore_invariant(place, name.unwrap_or(&own))
+    }
+
+    fn broken_parts(&self, whole: Place<'a>) -> Vec<Place<'a>> {
+        let mut parts = Vec::new();
+        for broken in &self.state.broken {
+            if !self.is_like(*broken, whole) && self.contains(whole, *broken) {
+                parts.push(*broken);
+            }
+        }
+        parts
+    }
+
+    /// Those of the place and its ancestors whose fields goals have only while its variant is known.
+    pub(crate) fn opened_for(&self, place: Place<'a>) -> Vec<Place<'a>> {
+        let (mut opened, mut next) = (Vec::new(), Some(place));
+        while let Some(it) = next {
+            if self.has_constructors(self.named_at(it)) {
+                opened.push(it);
+            }
+            next = if let Some((parent, _)) = self.function.places().split(it) {
+                Some(parent)
+            } else {
+                None
+            };
+        }
+        opened
+    }
+
+    /// Whether a join or a loop that changes it may no longer have what its invariant is about.
+    pub(crate) fn is_lost_by_change(&self, place: Place<'a>) -> bool {
+        !self.opened_for(place).is_empty() || self.array_around(place).is_some()
+    }
+
+    /// A join or a loop names only the whole values of these places, so their invariants are goals before it.
+    pub(crate) fn restore_before_cut(&mut self, places: &[Place<'a>]) -> Result<(), Unsupported> {
+        for place in places {
+            if !self.is_broken(*place) || self.is_taken_apart(&self.state, *place) {
+                continue;
+            }
+            if self.has_moved_field(*place) {
+                return self.unsupported(
+                    "a branch or a loop while a field that will be put back is moved out from under an invariant",
+                );
+            }
+            if self.array_around(*place).is_some() && self.is_changed_by_loan(*place) {
+                return self.unsupported(
+                    "a branch or a loop that changes an array while a field is lent from under an element's invariant; choose between the elements instead",
+                );
+            }
+            let earlier = self.asked.goals.len();
+            self.restore_inside(*place, None)?;
+            for goal in self.asked.goals.iter_mut().skip(earlier) {
+                goal.is_early = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_changed_by_loan(&self, place: Place<'a>) -> bool {
+        for loan in &self.state.loans {
+            if loan.is_unique && self.contains(place, loan.place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether it has lost a field that nothing puts back. Then its invariant is never asked for.
+    fn is_taken_apart(&self, state: &State<'a>, place: Place<'a>) -> bool {
+        for part in &state.maybe_moved {
+            if *part != place && self.contains(place, *part) && !self.is_put_back(place, *part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What one way into a join has taken apart counts as broken after it.
+    pub(crate) fn widen_taken_apart(&mut self, other: &State<'a>) {
+        for place in &other.broken {
+            if self.is_taken_apart(other, *place) && !self.state.broken.contains(place) {
+                self.state.broken.push(*place);
+            }
+        }
+    }
+
+    /// No step gives the shape of a broken struct. But only a recursive reader needs that.
+    fn open_broken(&mut self, place: Place<'a>) -> Result<(), Unsupported> {
+        if self.is_recursive(self.named_at(place)) {
+            return self.unsupported(
+                "a field of a recursive struct with an invariant, after a branch or a loop that took it apart",
+            );
+        }
+        let (name, model) = (
+            format!("fields_of-{}", self.place_name(place)),
+            self.value_at(place).model,
+        );
+        Ok(self.learn_variant(&name, place, 0, self.exprs.call("refl_at", &[model])))
+    }
+
+    fn is_put_back(&self, whole: Place<'a>, part: Place<'a>) -> bool {
+        for point in self.function.body().points() {
+            if let Statement::Write(written, _) = self.function.statement(point)
+                && !self.contains(written, whole)
+                && self.contains(written, part)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_moved_field(&self, place: Place<'a>) -> bool {
+        for part in &self.state.maybe_moved {
+            if *part != place && self.contains(place, *part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Those with nothing broken behind them.
+    pub(crate) fn drop_idle_guards(&mut self) -> Result<(), Unsupported> {
+        for it in self.state.guards.clone().iter().rev() {
+            if !self.is_broken_inside(it.reference) {
+                self.guard_step("unguard", *it)?;
+                self.state.guards.retain(|other| other != it);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_mended(&mut self, place: Place<'a>, with_parts: bool) {
+        let mut kept = Vec::new();
+        for it in &self.state.broken {
+            if !self.is_like(*it, place) && !(with_parts && self.contains(place, *it)) {
+                kept.push(*it);
+            }
+        }
+        self.state.broken = kept;
+    }
+
+    pub(crate) fn is_broken_inside(&self, place: Place<'a>) -> bool {
+        for other in &self.state.broken {
+            if self.contains(place, *other) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Guards
+
+    pub(crate) fn is_guarded_inside(&self, place: Place<'a>) -> bool {
+        for guard in &self.state.guards {
+            if self.contains(place, guard.reference) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn is_guarded_above(&self, place: Place<'a>) -> bool {
+        for guard in &self.state.guards {
+            if self.contains(guard.reference, place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn guard(&mut self, reference: Place<'a>, is_to_element: bool) -> Result<(), Unsupported> {
+        if self.state.guards.iter().any(|it| it.reference == reference
+            && it.is_to_element == is_to_element)
+        {
+            return Ok(());
+        }
+        let it = Guard {
+            reference,
+            is_to_element,
+            keys: self.keys_above(reference, is_to_element),
+        };
+        self.guard_step("guard", it)?;
+        self.state.guards.push(it);
+        Ok(())
+    }
+
+    fn guard_step(&mut self, verb: &str, it: Guard<'a>) -> Result<(), Unsupported> {
+        let x = self.exprs;
+        let local = match &self.element_at(it.reference) {
+            Some(element) if it.is_to_element => Some(element.local),
+            _ => None,
+        };
+        let (what, found) = match local {
+            Some(local) => (
+                "reference",
+                x.call("in_local", &[x.number(local), x.list(&[])]),
+            ),
+            _ if self.is_mut(it.reference) => ("reference", self.locate_reference(it.reference)?),
+            _ => ("slice", self.locate(it.reference, 0, false)?),
+        };
+        self.step(&format!("{verb}_{what}"), &[it.keys, found]);
+        Ok(())
+    }
+
+    /// The function's own lifetimes in this `&mut` and in those that it is behind.
+    fn keys_above(&mut self, reference: Place<'a>, is_to_element: bool) -> Expr<'a> {
+        let (climb, element) = self.climb_to_element(reference);
+        let (mut places, mut regions) = (Vec::new(), Vec::new());
+        if !is_to_element {
+            places.push(reference);
+        }
+        for link in climb.links() {
+            places.push(link.parent);
+        }
+        for place in &places {
+            let ty = self.type_of(*place);
+            if let Some(it) = ty.borrowed()
+                && !self.is_receiver(*place)
+            {
+                regions.push(it.lifetime);
+            }
+        }
+        if let Some(it) = &element {
+            regions.push(it.borrowed.lifetime);
+        }
+
+        let mut keys = Vec::new();
+        for region in &regions {
+            for key in &self.keys_in(*region) {
+                if self.is_local_key(*key) && !keys.contains(key) {
+                    keys.push(*key);
+                }
+            }
+        }
+        self.exprs.list(&keys)
+    }
+
+    /// Every way into a join or a loop has the guards that any of them needs.
+    pub(crate) fn guard_like(&mut self, other: &State<'a>) -> Result<(), Unsupported> {
+        for place in &other.broken {
+            if self
+                .state
+                .binding(self.function.places().root(*place))
+                .is_some()
+            {
+                self.note_broken(*place)?;
+            }
+        }
+        Ok(())
+    }
+
+    // A loop's head
+
+    /// The places with a broken invariant whose fields the loop's head won't have.
+    pub(crate) fn lost_at_head(&self, changed: &[Place<'a>]) -> Vec<Place<'a>> {
+        let mut lost = Vec::new();
+        for place in &self.state.broken {
+            if self.brings_fields(&self.state, *place) {
+                continue;
+            }
+            let mut named = self.opened_for(*place);
+            named.extend(self.array_around(*place));
+            for opened in &named {
+                for it in changed {
+                    if self.contains(*it, *opened) || self.contains(*opened, *it) {
+                        lost.push(*place);
+                    }
+                }
+            }
+        }
+        lost
+    }
+
+    /// No turn can restore the invariant of such a place, so it stays broken without its fields.
+    fn may_lack_a_part(&self, head: &Join<'a>, place: Place<'a>) -> bool {
+        for (part, state) in head.may_be() {
+            if *state == derivation::State::Moved && self.contains(place, part.place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn prepare_for_head(&mut self, context: &Join<'a>) -> Result<(), Unsupported> {
+        for (part, state) in context.may_be() {
+            let place = part.place;
+            match *state {
+                // A join may have lost it already.
+                _
+                    if self
+                        .state
+                        .binding(self.function.places().root(place))
+                        .is_none() => {}
+                derivation::State::InvariantBroken
+                    if self.has_invariant(self.head_of(place))
+                        && (!self.is_lost_by_change(place)
+                            || self.brings_fields(&self.state, place)
+                            || self.may_lack_a_part(context, place)) => self.note_broken(place)?,
+                derivation::State::Lent(access, local) => self.note_lent(
+                    self.pinned_by(place).unwrap_or(place),
+                    access,
+                    self.key(local.map(borrowck::Atom::Local)),
+                ),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a variable's broken invariants and guards to its loans. No payload of `full` has any.
+    pub(crate) fn with_breaks(
+        &self,
+        variable: Variable<'a>,
+        full: Option<Place<'a>>,
+        mut loans: Expr<'a>,
+    ) -> Expr<'a> {
+        let (x, places) = (self.exprs, self.function.places());
+        for place in &self.state.broken {
+            let is_packed = match full {
+                Some(whole) => self.is_left_in(*place, whole),
+                None => false,
+            };
+            if places.root(*place) == variable && !is_packed {
+                loans = x.apply(
+                    self.from_root(*place, x.call("with_broken", &[x.truth(true)])),
+                    &[loans],
+                );
+            }
+        }
+        for it in &self.state.guards {
+            if places.root(it.reference) == variable {
+                let change = x.call("guarded_with", &[it.keys]);
+                let change = if self.is_in_memory(it.reference) || !self.is_mut(it.reference) {
+                    x.call("on_contents", &[change])
+                } else {
+                    change
+                };
+                loans = x.apply(self.from_root(it.reference, change), &[loans]);
+            }
+        }
+        loans
+    }
+
+    pub(crate) fn with_guards(&self, state: Expr<'a>) -> Expr<'a> {
+        let mut all = Vec::new();
+        for it in &self.state.guards {
+            all.push(it.keys);
+        }
+        if all.is_empty() {
+            state
+        } else {
+            self.exprs
+                .call("guarded_state", &[self.exprs.list(&all), state])
+        }
+    }
+}

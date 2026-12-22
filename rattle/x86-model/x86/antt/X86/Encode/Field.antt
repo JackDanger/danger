@@ -1,0 +1,475 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Writers for the operand types. Each undoes the reader of the same name in `Decode`.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16To32, Size16Up, Size16Up-bits, Size32Up, bits as Size-bits, eqSize, eqSize16Up,
+}
+use X86.Base.Size.Size.{b16, b32, b64, b8}
+use X86.Base.Size.Size16Up.{b16, b32, b64}
+use X86.Config.Feature
+use X86.Decode.Line.{WBit}
+use X86.Decode.Line.When.{amd, has, not64, only64, w}
+use X86.Encode.Address.{signedBytes}
+use X86.Encode.Operands.{Need, Operands, RegField, RegField-number, RmField, blank, join}
+use X86.Encode.Prefixes.{byte}
+use X86.Init.{
+  Bool, Nat, Option, [], divNat, eqBits, eqNat, false, min, modNat, mulNat, none, some, true,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌*◌, ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.State.Mxcsr.{RoundMode, RoundMode-toBits}
+use X86.State.Regs.{Gpr, Gpr-number, KReg, MReg, Seg, VReg}
+use X86.Std.Option
+use X86.Syntax.General.{FlagEffect, RegMem16}
+use X86.Syntax.Operand.{
+  AddrOrigin, Address, Cond, Encoding, FloatScalar, FloatSource, GprMem, HighByte, Length, Lock,
+  MaskOperands, Masking, Merged, MmxMem, Ndd, OrMmx, Packed, Reg, RegImm, RegMem, RegMemImm,
+  RmwDest, RmwOperands, Rounding, Scalar, ScalarSource, TwoOperands, Unary, Unmasked, VecDest,
+  VecForm, VecMem, VecSource, VexLength, Vsib, Writemask, eqLock,
+}
+use X86.Syntax.Operand.Cond.{
+  above, aboveOrEqual, below, belowOrEqual, equal, greater, greaterOrEqual, less, lessOrEqual,
+  negative, noOverflow, nonNegative, notEqual, overflow, parityEven, parityOdd,
+}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.HighByte.{ah, bh, ch, dh}
+use X86.Syntax.Operand.Merged.{evex, legacy, vex}
+use X86.Syntax.Operand.Packed.{evex, legacy, vex}
+use X86.Syntax.Operand.Scalar.{evex, legacy, vex}
+use X86.Syntax.Operand.ScalarSource.{evex, legacy, vex}
+use X86.Syntax.Operand.Unary.{evex, legacy, vex}
+use X86.Syntax.Operand.Unmasked.{evex, legacy, vex}
+use X86.Syntax.Operand.VecForm.{evex, legacy, vex}
+use X86.Syntax.VecShape.{VexLength-length, Writemask-reg}
+
+unfoldable pub needing : (n : Need) → Operands
+needing n = record blank { needs = [ n ] }
+
+unfoldable pub impossible : Operands
+impossible = needing Need.impossible
+
+unfoldable pub require : (ok : Bool) → Operands
+require ok = if ok then blank else impossible
+
+-- ## Sizes
+
+unfoldable pub opSize16or32 : (s : Size16To32) → Operands
+opSize16or32 s = record blank { size = some s }
+
+unfoldable pub opSize : Size16Up → Operands
+opSize b16 = opSize16or32 Size16To32.b16
+opSize b32 = opSize16or32 Size16To32.b32
+opSize b64 = record (needing (Need.holds only64)) { w = true }
+
+unfoldable pub opSizeOrByte : Size → Operands
+opSizeOrByte b8 = blank
+opSizeOrByte b16 = record (opSize b16) { low = 1 }
+opSizeOrByte b32 = record (opSize b32) { low = 1 }
+opSizeOrByte b64 = record (opSize b64) { low = 1 }
+
+unfoldable pub opSize32or64 : Size32Up → Operands
+opSize32or64 Size32Up.b32 = needing (Need.holds (w WBit.size32))
+opSize32or64 Size32Up.b64 = opSize b64
+
+unfoldable pub tableOpSize : Size16Up → Operands
+tableOpSize b64 = needing (Need.holds only64)
+tableOpSize s = record (opSize s) { needs = [ Need.holds not64 ] }
+
+unfoldable pub stackOpSize : Size16Up → Operands
+stackOpSize b16 = opSize b16
+stackOpSize b32 = record (opSize b32) { needs = [ Need.holds not64 ] }
+stackOpSize b64 = needing (Need.holds only64)
+
+unfoldable pub branchOpSize : Size16Up → Operands
+branchOpSize b16 = record (opSize b16) { needs = [ Need.either not64 amd ] }
+branchOpSize s = stackOpSize s
+
+unfoldable pub length : (l : Length) → Operands
+length l = record blank { length = some l }
+
+unfoldable pub vexLength : (l : VexLength) → Operands
+vexLength l = length (VexLength-length l)
+
+-- ## Addresses
+
+unfoldable pub addressSize : Size16Up → Operands
+addressSize b16 = record (needing (Need.holds not64)) { addressSize = some b16 }
+addressSize b32 = record blank { addressSize = some b32 }
+addressSize b64 = record (needing (Need.holds only64)) { addressSize = some b64 }
+
+unfoldable pub dataSeg : (s : Seg) → Operands
+dataSeg s = record blank { seg = some s }
+
+unfoldable pub mem : (a : Address) → Operands
+mem a = record (addressSize a.addressSize) {
+  seg = some a.seg;
+  rm = some (RmField.mem a.origin a.disp false);
+}
+
+unfoldable pub vsib : (a : Vsib) → Operands
+vsib a = record (join [ require (a.addressSize != b16), addressSize a.addressSize ]) {
+  seg = some a.seg;
+  rm = some (RmField.vsib a.base (Bits.toNat a.index) a.scale a.disp);
+}
+
+unfoldable pub signed : {n : Nat} (bits : Nat) (v : Bits n) → Operands
+signed bits v = elim (signedBytes bits v) [
+  | some bytes ↦ record blank { imm = bytes }
+  | none ↦ impossible
+]
+
+unfoldable pub moffs : (a : Address) → Operands
+moffs a = elim a.origin [
+  | AddrOrigin.regs none none ↦
+      join [ addressSize a.addressSize, dataSeg a.seg, signed (Size16Up-bits a.addressSize) a.disp ]
+  | _ ↦ impossible
+]
+
+-- Operands for instructions that ignore them.
+unfoldable pub anyRegister : Operands
+anyRegister = record blank { rm = some (RmField.reg (RegField.plain 0)) }
+
+unfoldable pub memoryAt : (origin : AddrOrigin) → Operands
+memoryAt origin = record blank { rm = some (RmField.mem origin (0 # 64) false) }
+
+unfoldable pub anyMemory : Operands
+anyMemory = memoryAt (AddrOrigin.regs (some Gpr.rbx) none)
+
+-- ## Integer operands
+
+unfoldable pub inReg : (r : RegField) → Operands
+inReg r = record blank { reg = some r }
+
+unfoldable pub inRm : (r : RegField) → Operands
+inRm r = record blank { rm = some (RmField.reg r) }
+
+unfoldable pub inVvvv : (r : RegField) → Operands
+inVvvv r = record blank { vvvv = some r }
+
+unfoldable pub inOpcode : (r : RegField) → Operands
+inOpcode r = record blank { rm = some (RmField.inOpcode r); low = RegField-number r % 8 }
+
+unfoldable pub gpr : (r : Gpr) → RegField
+gpr r = RegField.gpr (Gpr-number r)
+
+unfoldable pub highNumber : HighByte → Nat
+highNumber ah = 4
+highNumber ch = 5
+highNumber dh = 6
+highNumber bh = 7
+
+unfoldable pub register : {sz : Size} → Reg sz → RegField
+register (Reg.high r) = RegField.noRex (highNumber r)
+register {sz} (Reg.low r) =
+    if sz != b8 then gpr r
+    else if Gpr-number r / 4 == 1 then RegField.withRex (Gpr-number r)
+    else RegField.plain (Gpr-number r)
+
+unfoldable pub reg : {sz : Size} (r : Reg sz) → Operands
+reg r = inReg (register r)
+
+unfoldable pub regGpr : (r : Gpr) → Operands
+regGpr r = inReg (gpr r)
+
+unfoldable pub vvvvGpr : (r : Gpr) → Operands
+vvvvGpr r = inVvvv (gpr r)
+
+unfoldable pub rmGpr : (r : Gpr) → Operands
+rmGpr r = inRm (gpr r)
+
+unfoldable pub opcodeGpr : (r : Gpr) → Operands
+opcodeGpr r = inOpcode (gpr r)
+
+unfoldable pub rmReg : {sz : Size} (r : Reg sz) → Operands
+rmReg r = inRm (register r)
+
+unfoldable pub opcodeReg : {sz : Size} (r : Reg sz) → Operands
+opcodeReg r = inOpcode (register r)
+
+unfoldable pub rm : {sz : Size} → RegMem sz → Operands
+rm (RegMem.reg r) = rmReg r
+rm (RegMem.mem a) = mem a
+
+unfoldable pub rmSource : {sz : Size} → RegMemImm sz → Operands
+rmSource (RegMemImm.reg r) = rmReg r
+rmSource (RegMemImm.mem a) = mem a
+rmSource (RegMemImm.imm _) = impossible
+
+unfoldable pub regMem16 : RegMem16 → Operands
+regMem16 (RegMem16.reg s r) = join [ opSize s, rmGpr r ]
+regMem16 (RegMem16.mem a) = mem a
+
+-- `anyRsp` is RSP with EVEX.X set, which are the bits of vector register 20.
+unfoldable pub vectorGpr : GprMem → Operands
+vectorGpr (GprMem.reg r) = rmGpr r
+vectorGpr (GprMem.mem _) = impossible
+vectorGpr GprMem.anyRsp = record (inRm (RegField.vec 20)) { needs = [ Need.holds amd ] }
+
+unfoldable pub gprMem : GprMem → Operands
+gprMem (GprMem.mem a) = mem a
+gprMem r = vectorGpr r
+
+unfoldable pub unsigned : {n : Nat} (v : Bits n) → Operands
+unsigned v = record blank { imm = Bits.toBytes v }
+
+-- The low bits of `v`, if the others are clear.
+unfoldable pub narrowed : {n : Nat} (bits : Nat) (v : Bits n) → Operands
+narrowed {n} bits v =
+    join [ unsigned (Bits.zext bits v), require (Bits.zext n (Bits.zext bits v) == v) ]
+
+unfoldable pub imm8 : (v : Byte) → Operands
+imm8 v = unsigned v
+
+unfoldable pub signedFor : (sz : Size) (v : Bits 64) → Operands
+signedFor sz v = signed (min (Size-bits sz) 32) v
+
+unfoldable pub imm : (sz : Size) (v : Bits (Size-bits sz)) → Operands
+imm sz v = signed (min (Size-bits sz) 32) v
+
+unfoldable pub signedImm8 : (sz : Size) (v : Bits (Size-bits sz)) → Operands
+signedImm8 sz v = signed 8 v
+
+unfoldable pub regSource : {sz : Size} → RegImm sz → Operands
+regSource (RegImm.reg r) = reg r
+regSource (RegImm.imm _) = impossible
+
+unfoldable pub immSource :
+    {sz : Size} (write : Bits (Size-bits sz) → Operands) → RegImm sz → Operands
+immSource write (RegImm.reg _) = impossible
+immSource write (RegImm.imm v) = write v
+
+unfoldable pub fullImm : {sz : Size} → RegImm sz → Operands
+fullImm {sz} = immSource (imm sz)
+
+unfoldable pub byteImm : {sz : Size} → RegImm sz → Operands
+byteImm {sz} = immSource (signedImm8 sz)
+
+unfoldable pub lock : (l : Lock) → Operands
+lock l = record blank { lock = l == Lock.locked }
+
+unfoldable pub rmwDest : {sz : Size} → RmwDest sz → Operands
+rmwDest (RmwDest.reg r) = rmReg r
+rmwDest (RmwDest.mem l a) = join [ lock l, mem a ]
+
+unfoldable pub rmOperands : {sz : Size} (right : RegImm sz → Operands) → TwoOperands sz → Operands
+rmOperands right (TwoOperands.reg left (RegMemImm.reg r)) =
+    join [ rmReg left, right (RegImm.reg r) ]
+rmOperands right (TwoOperands.reg left (RegMemImm.imm v)) =
+    join [ rmReg left, right (RegImm.imm v) ]
+rmOperands right (TwoOperands.reg _ (RegMemImm.mem _)) = impossible
+rmOperands right (TwoOperands.mem left r) = join [ mem left, right r ]
+
+unfoldable pub condCode : Cond → Nat
+condCode overflow = 0
+condCode noOverflow = 1
+condCode below = 2
+condCode aboveOrEqual = 3
+condCode equal = 4
+condCode notEqual = 5
+condCode belowOrEqual = 6
+condCode above = 7
+condCode negative = 8
+condCode nonNegative = 9
+condCode parityEven = 10
+condCode parityOdd = 11
+condCode less = 12
+condCode greaterOrEqual = 13
+condCode lessOrEqual = 14
+condCode greater = 15
+
+unfoldable pub cond : (c : Cond) → Operands
+cond c = record blank { low = condCode c }
+
+-- ## The two bits of APX
+
+unfoldable pub nd : Operands
+nd = record (needing (Need.holds (has Feature.apxNciNddNf))) { nd = true }
+
+unfoldable pub nf : Operands
+nf = record (needing (Need.holds (has Feature.apxNciNddNf))) { mask = some (4 # 3) }
+
+unfoldable pub flagEffect : FlagEffect → Operands
+flagEffect FlagEffect.set = blank
+flagEffect FlagEffect.keep = nf
+
+unfoldable pub ndd : {α : Type 0} {sz : Size} (same : α → Operands) → Ndd α (RegMem sz) → Operands
+ndd same (Ndd.inPlace x) = same x
+ndd same (Ndd.into dst src) = join [ nd, vvvvGpr dst, rm src ]
+
+unfoldable pub gprDest : Ndd Gpr Gpr → Operands
+gprDest (Ndd.inPlace dst) = regGpr dst
+gprDest (Ndd.into dst left) = join [ nd, vvvvGpr dst, regGpr left ]
+
+unfoldable pub unlocked : {sz : Size} → RmwOperands sz → TwoOperands sz
+unlocked (RmwOperands.reg dst src) = TwoOperands.reg dst src
+unlocked (RmwOperands.mem _ dst src) = TwoOperands.mem dst src
+
+unfoldable pub inPlace : {sz : Size} → RmwOperands sz → Operands
+inPlace (RmwOperands.reg _ _) = blank
+inPlace (RmwOperands.mem l _ _) = lock l
+
+unfoldable pub rmwOperands :
+    {sz : Size} (right : RegImm sz → Operands) (x : RmwOperands sz) → Operands
+rmwOperands right x = join [ rmOperands right (unlocked x), inPlace x ]
+
+unfoldable pub sources : {sz : Size} → Ndd (RmwOperands sz) (TwoOperands sz) → TwoOperands sz
+sources (Ndd.inPlace x) = unlocked x
+sources (Ndd.into _ x) = x
+
+-- What the operands add to their `sources`.
+unfoldable pub nddOperands : {sz : Size} → Ndd (RmwOperands sz) (TwoOperands sz) → Operands
+nddOperands (Ndd.inPlace x) = inPlace x
+nddOperands (Ndd.into dst _) = join [ nd, vvvvGpr dst ]
+
+-- ## Vector operands
+
+unfoldable pub vecReg : (v : VReg) → Operands
+vecReg v = inReg (RegField.vec (Bits.toNat v))
+
+unfoldable pub vvvvVec : (v : VReg) → Operands
+vvvvVec v = inVvvv (RegField.vec (Bits.toNat v))
+
+unfoldable pub vecRm : (v : VReg) → Operands
+vecRm v = inRm (RegField.vec (Bits.toNat v))
+
+unfoldable pub is4 : (v : VReg) → Operands
+is4 v = join [ imm8 (byte (16 * Bits.toNat v)), require (Bits.toNat v <ᵇ 16),
+    if Bits.toNat v <ᵇ 8 then blank else needing (Need.holds only64) ]
+
+unfoldable pub vecMem : VecMem → Operands
+vecMem (VecMem.reg v) = vecRm v
+vecMem (VecMem.mem a) = mem a
+
+unfoldable pub mmxReg : (m : MReg) → Operands
+mmxReg m = inReg (RegField.plain (Bits.toNat m.number))
+
+unfoldable pub mmxRm : (m : MReg) → Operands
+mmxRm m = inRm (RegField.plain (Bits.toNat m.number))
+
+unfoldable pub mmxMem : MmxMem → Operands
+mmxMem (MmxMem.reg m) = mmxRm m
+mmxMem (MmxMem.mem a) = mem a
+
+unfoldable pub maskReg : (k : KReg) → Operands
+maskReg k = inReg (RegField.plain (Bits.toNat k.number))
+
+unfoldable pub vvvvMask : (k : KReg) → Operands
+vvvvMask k = inVvvv (RegField.plain (Bits.toNat k.number))
+
+unfoldable pub maskRm : (k : KReg) → Operands
+maskRm k = inRm (RegField.plain (Bits.toNat k.number))
+
+unfoldable pub mergeMask : (k : Option Writemask) → Operands
+mergeMask k = record blank { mask = Option.map (λ x. (Writemask-reg x).number) k }
+
+unfoldable pub masking : Masking → Operands
+masking Masking.none = blank
+masking (Masking.merge k) = mergeMask (some k)
+masking (Masking.zero k) = record (mergeMask (some k)) { zeroing = true }
+
+unfoldable pub broadcast : (a : Address) → Operands
+broadcast a = record (mem a) { broadcast = true }
+
+unfoldable pub vecSource : VecSource → Operands
+vecSource (VecSource.reg v) = vecRm v
+vecSource (VecSource.mem a) = mem a
+vecSource (VecSource.broadcast a) = broadcast a
+
+unfoldable pub noEr : Rounding → Operands
+noEr Rounding.mxcsr = blank
+noEr _ = impossible
+
+unfoldable pub ignoredEr : Rounding → Operands
+ignoredEr = noEr
+
+unfoldable pub er : Rounding → Operands
+er (Rounding.static mode) = record blank { rounding = some (Rounding.static mode) }
+er r = noEr r
+
+unfoldable pub sae : Rounding → Operands
+sae Rounding.sae = record blank { rounding = some Rounding.sae }
+sae r = noEr r
+
+unfoldable pub modeByte : Option RoundMode → Byte
+modeByte (some mode) = Bits.zext 8 (RoundMode-toBits mode)
+modeByte none = 4 # 8
+
+unfoldable pub floatSource : (rounding : Rounding → Operands) → FloatSource → Operands
+floatSource rounding (FloatSource.reg r v) = join [ rounding r, vecRm v ]
+floatSource rounding (FloatSource.mem a) = mem a
+floatSource rounding (FloatSource.broadcast a) = broadcast a
+
+unfoldable pub floatScalar : (rounding : Rounding → Operands) → FloatScalar → Operands
+floatScalar rounding (FloatScalar.reg r v) = join [ rounding r, vecRm v ]
+floatScalar rounding (FloatScalar.mem a) = mem a
+
+unfoldable pub encoding : (e : Encoding) → Operands
+encoding e = needing (Need.encoding e)
+
+-- For the shapes that have no EVEX form.
+unfoldable pub invalid : {α : Type 0} (_ : α) → Operands
+invalid _ = impossible
+
+unfoldable pub form : {α : Type 0} (mask : α → Operands) → VecForm α → Operands
+form mask legacy = join [ encoding legacy ]
+form mask (vex l) = join [ encoding vex, vexLength l ]
+form mask (evex l k) = join [ encoding evex, length l, mask k ]
+
+unfoldable pub unary : {α : Type 0} (last : α → Operands) → Unary α → Operands
+unary last (legacy dst src) = join [ encoding legacy, vecReg dst, vecMem src ]
+unary last (vex l dst src) = join [ encoding vex, vexLength l, vecReg dst, vecMem src ]
+unary last (evex l k dst src) = join [ encoding evex, length l, masking k, vecReg dst, last src ]
+
+unfoldable pub packed : {α : Type 0} (last : α → Operands) → Packed α → Operands
+packed last (legacy dst right) = join [ encoding legacy, vecReg dst, vecMem right ]
+packed last (vex l dst left right) =
+    join [ encoding vex, vexLength l, vecReg dst, vvvvVec left, vecMem right ]
+packed last (evex l k dst left right) =
+    join [ encoding evex, length l, masking k, vecReg dst, vvvvVec left, last right ]
+
+unfoldable pub unmasked : Unmasked → Operands
+unmasked (legacy dst right) = join [ encoding legacy, vecReg dst, vecMem right ]
+unmasked (vex l dst left right) =
+    join [ encoding vex, vexLength l, vecReg dst, vvvvVec left, vecMem right ]
+unmasked (evex l dst left right) =
+    join [ encoding evex, length l, vecReg dst, vvvvVec left, vecMem right ]
+
+unfoldable pub scalarSource : (rounding : Rounding → Operands) → ScalarSource → Operands
+scalarSource rounding (legacy src) = join [ encoding legacy, vecMem src ]
+scalarSource rounding (vex src) = join [ encoding vex, vecMem src ]
+scalarSource rounding (evex src) = join [ encoding evex, floatScalar rounding src ]
+
+unfoldable pub scalar : {α : Type 0} (last : α → Operands) → Scalar α → Operands
+scalar last (legacy dst right) = join [ encoding legacy, vecReg dst, vecMem right ]
+scalar last (vex dst left right) = join [ encoding vex, vecReg dst, vvvvVec left, vecMem right ]
+scalar last (evex k dst left right) =
+    join [ encoding evex, masking k, vecReg dst, vvvvVec left, last right ]
+
+unfoldable pub vecDest : VecDest → Operands
+vecDest (VecDest.reg f dst src) = join [ form masking f, vecRm dst, vecReg src ]
+vecDest (VecDest.mem f dst src) = join [ form mergeMask f, mem dst, vecReg src ]
+
+unfoldable pub maskOperands : {α : Type 0} (last : α → Operands) (x : MaskOperands α) → Operands
+maskOperands last x =
+    join [ length x.length, mergeMask x.mask, maskReg x.dst, vvvvVec x.left, last x.right ]
+
+unfoldable pub merged :
+    {α β : Type 0} (mask : α → Operands) (dst : VReg → Operands) (src : β → Operands)
+    → Merged α β
+    → Operands
+merged mask dst src (legacy d s) = join [ encoding legacy, dst d, src s ]
+merged mask dst src (vex d left s) = join [ encoding vex, dst d, vvvvVec left, src s ]
+merged mask dst src (evex k d left s) = join [ encoding evex, mask k, dst d, vvvvVec left, src s ]
+
+unfoldable pub nothing : (_ : Unit {0}) → Operands
+nothing _ = blank
+
+unfoldable pub mergeInto : {β : Type 0} (src : β → Operands) → Merged Unit β → Operands
+mergeInto src = merged nothing vecReg src
+
+unfoldable pub orMmx : {α : Type 0} (operands : α → Operands) → OrMmx α → Operands
+orMmx operands (OrMmx.mmx dst src) = join [ needing Need.mmx, mmxReg dst, mmxMem src ]
+orMmx operands (OrMmx.vec x) = join [ needing Need.notMmx, operands x ]

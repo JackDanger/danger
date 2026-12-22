@@ -1,0 +1,714 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- No other thread can write what a thread has just stored, since none has seen the store.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, advise_file, atomic, await_reply, fence, find_thread_local,
+    map_file, on_world, plain, remap_pages, wait, wake
+from RattleDenotation.Platform use Buffer, Exchange, OpenCall, SystemCall
+from RattleLanguage.Bytes use Bytes, Range, from_list, overlap, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use BlockId, Pointer, Value, byte, fits, no_provenance, to_block, uninit
+from RattleMachine.History use
+    Access, History, Location, Message, View, after_wake, collide, conflict, insert_message, join,
+    learn, message_at_age, messages_at, publish, record_access, sees_conflicts, set_messages
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, is_file_advice, may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, send_buffers,
+    skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use
+    Memory, MemoryChoice, access, block_id, is_pages, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌
+from RattleMemory.ThreadLocals use own_copy
+from RattleMirOptimizer.Proofs.Discipline.Sleepers use done_parts
+from RattleMirOptimizer.Proofs.Hiding.Memories use snoc_old
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    IsWithin, Known, KnowsProvenance, Secrets, Stored, replaced, replacement, stored_after,
+    stored_by
+from RattleMirOptimizer.Proofs.Hiding.Stored use
+    HasBytes, Misses, after_read_only, kept_by_copy, kept_by_operation, kept_by_store, stores_bytes
+from RattleMirOptimizer.Proofs.Hiding.Tidy use was_found
+from RattleMirOptimizer.Proofs.Programs.Histories use Agree, SameMessages, last_element
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  result_of : {a b : A} → done a ≡ done b → a ≡ b
+  result_of p = cc only p
+
+required_true : (test : Bool) → require test ≡ done tt → test ≡ true
+required_true true _ = refl
+required_true false never = absurd (cc only never)
+
+-- ## Histories
+
+abbrev plain_write : Location → Access
+plain_write place = record { location = place; writes = true; is_atomic = false }
+
+abbrev AllLack : (number : ℕ) → List Message → Type 0
+AllLack _ [] = Unit
+AllLack number (first ∷ rest) = (first.view number ≡ false) × AllLack number rest
+
+pub record IsUnseen (owner : ℕ) (place : Location) (number : ℕ) (h : History) : Type 0 where
+  is_write : get_elem? h.accesses number ≡ some (plain_write place)
+  by_threads : (id : ℕ) → ¬ (id ≡ owner) → h.views id number ≡ false
+  by_messages : (other : Location) → AllLack number (h.messages other)
+  by_fences : h.fenced number ≡ false
+  by_wakers : (address : ℕ) → h.woken address number ≡ false
+
+mod _ (number : ℕ) where
+  element_lacks : (ms : List Message) (i : ℕ) (it : Message)
+      → AllLack number ms
+      → get_elem? ms i ≡ some it
+      → it.view number ≡ false
+  element_lacks [] _ it _ never = absurd (none-ne-some it never)
+  element_lacks (first ∷ _) zero it p q =
+      subst (λ (x : Message). x.view number ≡ false) (some-injective first it q) p.0
+  element_lacks (_ ∷ rest) (suc i) it p q = element_lacks rest i it p.1 q
+
+  found_lacks : (view : View) (age : ℕ) (ms : List Message) (it : Message)
+      → AllLack number ms
+      → message_at_age view age ms ≡ done it
+      → it.view number ≡ false
+  found_lacks _ age ms it p q = element_lacks ms age it p (grind_qf only q)
+
+  spliced_lack : (count : ℕ) (new : Message) (ms : List Message)
+      → new.view number ≡ false
+      → AllLack number ms
+      → AllLack number (take count ms ++ new ∷ drop count ms)
+  spliced_lack zero _ _ p q = (p, q)
+  spliced_lack (suc _) _ [] p _ = (p, tt)
+  spliced_lack (suc count) new (_ ∷ rest) p q = (q.0, spliced_lack count new rest p q.1)
+
+  inserted_lack : (new : Message) (age : ℕ) (ms inserted : List Message)
+      → new.view number ≡ false
+      → AllLack number ms
+      → insert_message new age ms ≡ done inserted
+      → AllLack number inserted
+  inserted_lack _ zero _ _ p q is = subst (AllLack number) (result_of is) (p, q)
+  inserted_lack new (suc age) ms inserted p q is =
+      let same : take (suc age) ms ++ new ∷ drop (suc age) ms ≡ inserted = grind_qf only is in
+      subst (AllLack number) same (spliced_lack (suc age) new ms p q)
+
+  current_lack : (place : Location) (current : Bytes) (h : History)
+      → AllLack number (h.messages place)
+      → AllLack number (messages_at place current h)
+  current_lack place current h = by_list (h.messages place)
+    where
+      by_list : (ms : List Message)
+          → AllLack number ms
+          → AllLack number (messages_at place current (record h { messages = λ _. ms }))
+      by_list [] _ = (refl, tt)
+      by_list (_ ∷ _) q = q
+
+  either_lack : (test : Bool) (ms ns : List Message)
+      → AllLack number ms
+      → AllLack number ns
+      → AllLack number (cond test ms ns)
+  either_lack true _ _ p _ = p
+  either_lack false _ _ _ q = q
+
+seen_or_apart : (view : View) (new old : Access) (first number : ℕ) (accesses : List Access)
+    → sees_conflicts view new first accesses ≡ true
+    → get_elem? accesses number ≡ some old
+    → view (first + number) ≡ false
+    → conflict old new ≡ false
+seen_or_apart _ _ old _ _ [] _ never _ = absurd (none-ne-some old never)
+seen_or_apart view new old first zero (head ∷ _) sees found unseen =
+    let here : view first ≡ false = ap view (omega only) ∙ unseen in
+    rw (← some-injective head old found) (grind_qf only (sees, here))
+seen_or_apart view new old first (suc number) (_ ∷ rest) sees found unseen =
+    seen_or_apart view new old (first + 1) number rest (grind_qf only sees) found
+      (ap view (omega only) ∙ unseen)
+
+mod _ {owner number : ℕ} {place : Location} {h : History} (it : IsUnseen owner place number h) where
+  unseen_learn : (me : ℕ) (view : View)
+      → (¬ (me ≡ owner) → view number ≡ false)
+      → IsUnseen owner place number (learn me view h)
+  unseen_learn _ _ lacks = record {
+    is_write = it.is_write;
+    by_threads = λ id differs. grind_qf only (differs, lacks, it.by_threads id differs);
+    by_messages = it.by_messages;
+    by_fences = it.by_fences;
+    by_wakers = it.by_wakers;
+  }
+
+  unseen_publish :
+      (view : View) → view number ≡ false → IsUnseen owner place number (publish view h)
+  unseen_publish _ lacks = record {
+    is_write = it.is_write;
+    by_threads = it.by_threads;
+    by_messages = it.by_messages;
+    by_fences = grind_qf only (lacks, it.by_fences);
+    by_wakers = it.by_wakers;
+  }
+
+  unseen_wake :
+      (me address : ℕ) → ¬ (me ≡ owner) → IsUnseen owner place number (after_wake me address h)
+  unseen_wake me _ differs = record {
+    is_write = it.is_write;
+    by_threads = it.by_threads;
+    by_messages = it.by_messages;
+    by_fences = it.by_fences;
+    by_wakers = λ other. grind_qf only (it.by_threads me differs, it.by_wakers other);
+  }
+
+  unseen_messages : (other : Location) (ms : List Message)
+      → AllLack number ms
+      → IsUnseen owner place number (set_messages other ms h)
+  unseen_messages _ ms lack = record {
+    is_write = it.is_write;
+    by_threads = it.by_threads;
+    by_messages = λ any. either_lack number _ ms (h.messages any) lack (it.by_messages any);
+    by_fences = it.by_fences;
+    by_wakers = it.by_wakers;
+  }
+
+  unseen_record : (me : ℕ) (new : Access) (k : History)
+      → record_access me new h ≡ done k
+      → IsUnseen owner place number k
+  unseen_record me new _ p =
+      let (_, _, last) = done_parts (require (sees_conflicts (h.views me) new 0 h.accesses)) _ p in
+      let early = index_in_bounds h.accesses number _ it.is_write in
+      subst (IsUnseen owner place number) (result_of last) (record {
+        is_write = snoc_old h.accesses number _ new it.is_write;
+        by_threads = λ id differs. grind_qf only (early, it.by_threads id differs);
+        by_messages = λ any. either_lack number _ [] (h.messages any) tt (it.by_messages any);
+        by_fences = it.by_fences;
+        by_wakers = it.by_wakers;
+      })
+
+  writes_elsewhere : (me : ℕ) (new : Access) (k : History)
+      → ¬ (me ≡ owner)
+      → record_access me new h ≡ done k
+      → new.writes ≡ true
+      → collide place new.location ≡ false
+  writes_elsewhere me new _ differs p writes =
+      let (_, sees, _) = done_parts (require (sees_conflicts (h.views me) new 0 h.accesses)) _ p in
+      grind_qf only (writes,
+        seen_or_apart (h.views me) new (plain_write place) 0 number h.accesses
+          (required_true _ sees) it.is_write
+          (ap (h.views me) (omega only) ∙ it.by_threads me differs))
+
+-- ## Worlds
+
+abbrev place_of : BlockId → Stored → Location
+place_of id it = record { block = id; addresses = it.part }
+
+pub record IsIntact (owner : ℕ) (id : BlockId) (it : Stored) (memory : Memory) (h : History)
+    : Type 0 where
+  number : ℕ
+  unseen : IsUnseen owner (place_of id it) number h
+  pub has_bytes : HasBytes id it memory
+
+abbrev InWorld : (owner : ℕ) → BlockId → Stored → World → Type 0
+InWorld owner id it w = IsIntact owner id it w.memory w.history
+
+abbrev noted : (me : ℕ) → Option Access → History → Result History
+noted me found h = elim found as (λ _. Result History) [
+  | some new ↦ record_access me new h
+  | none ↦ done h
+]
+
+mod _ (chip : Target) (me owner : ℕ) (id : BlockId) (it : Stored) where
+  abbrev Stays : (before after : World) → Type 0
+  Stays before after = InWorld owner id it before → InWorld owner id it after
+
+  world_of : {A : Type 0} {a b : A × World} → done a ≡ done b → Stays a.1 b.1
+  world_of p = subst (λ x. InWorld owner id it x.1) (result_of p)
+
+  abbrev with_unseen : {m : Memory} {h : History} (old : IsIntact owner id it m h) (k : History)
+      → IsUnseen owner (place_of id it) old.number k
+      → IsIntact owner id it m k
+  with_unseen old _ unseen = record {
+    number = old.number;
+    unseen = unseen;
+    has_bytes = old.has_bytes;
+  }
+
+  still_unseen : {number : ℕ} (found : Option Access) (h k : History)
+      → noted me found h ≡ done k
+      → IsUnseen owner (place_of id it) number h
+      → IsUnseen owner (place_of id it) number k
+  still_unseen (some new) _ k p old = unseen_record old me new k p
+  still_unseen {number} none _ _ p old =
+      subst (IsUnseen owner (place_of id it) number) (result_of p) old
+
+  plain_misses :
+      (o : MemoryOp) (choice : MemoryChoice o) (w : World) (after : MemoryAnswer o × World)
+      → perform_plain chip me o choice w ≡ done after
+      → ((answer : MemoryAnswer o) (k : History) (number : ℕ)
+          → IsUnseen owner (place_of id it) number w.history
+          → noted me (plain_access o answer) w.history ≡ done k
+          → Misses id it.part o)
+      → Stays w after.1
+  plain_misses o choice w _ p misses old =
+      let (result, performed, q) = done_parts (perform_memory chip o choice w.memory) _ p in
+      let found = plain_access o result.0 in
+      let (k, recorded, last) = done_parts (noted me found w.history) _ q in
+      world_of last (record {
+        number = old.number;
+        unseen = still_unseen found w.history k recorded old.unseen;
+        has_bytes =
+            kept_by_operation id it w.memory old.has_bytes chip o choice result
+              (misses result.0 k old.number old.unseen recorded) performed;
+      })
+
+  mod _ (differs : ¬ (me ≡ owner)) where
+    write_misses : {number : ℕ} (pointer : Pointer) (size : ℕ) (is_atomic : Bool) (h k : History)
+        → IsUnseen owner (place_of id it) number h
+        → noted me (access_at pointer size true is_atomic) h ≡ done k
+        → pointer.provenance ≡ to_block id
+        → overlap it.part (range pointer.address size) ≡ false
+    write_misses pointer size is_atomic h k unseen recorded is =
+        let new : Access = record {
+          location = record { block = id; addresses = range pointer.address size };
+          writes = true;
+          is_atomic = is_atomic;
+        } in
+        let here =
+          subst
+            (λ own.
+              noted me (access_at (record pointer { provenance = own }) size true is_atomic) h
+              ≡ done k)
+            is recorded in
+        grind_qf only (writes_elsewhere unseen me new k differs here refl)
+
+    plain_stays :
+        (o : MemoryOp) (choice : MemoryChoice o) (w : World) (after : MemoryAnswer o × World)
+        → perform_plain chip me o choice w ≡ done after
+        → Stays w after.1
+    plain_stays (store pointer size align bytes) choice w after p =
+        plain_misses (store pointer size align bytes) choice w after p
+          λ _ k _ unseen. write_misses pointer size false w.history k unseen
+    plain_stays o choice w after p = plain_misses o choice w after p λ _ _ _ _ _. tt
+
+    abbrev message_for : AtomicOp → (size : ℕ) → World → Bytes → History → Message
+    message_for o size w bytes history = record {
+      access = length w.history.accesses;
+      bytes = overwrite (range 0 size) bytes λ _. uninit;
+      view = history.views me;
+      is_update = reads o;
+    }
+
+    ending_stays :
+        (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (after : Bytes × World)
+        (current : Bytes) (as_read : Access) (found : Message) (acquired : History)
+        (messages : List Message) (stored : Option Bytes)
+        (old : IsIntact owner id it w.memory acquired)
+        → access_at pointer size false true ≡ some as_read
+        → AllLack old.number messages
+        → elim stored as (λ _. Result (Bytes × World)) [
+          | none ↦ record_access me as_read acquired >>= λ history.
+              done (found.bytes, record w { history = history })
+          | some bytes ↦ do
+            _ ← insert_message found age messages
+            history ← record_access me (record as_read { writes = true }) acquired
+            inserted ← insert_message (message_for o size w bytes history) age messages
+            memory ← store_bytes w.memory pointer size size (cond (eqb age 0) bytes current)
+            done (found.bytes,
+                record w {
+                  memory = memory;
+                  history = set_messages as_read.location inserted history;
+                })
+        ]
+          ≡ done after
+        → InWorld owner id it after.1
+    ending_stays _ _ _ _ _ _ _ as_read _ acquired _ none old _ _ p =
+        let (k, recorded, last) = done_parts (record_access me as_read acquired) _ p in
+        world_of last (with_unseen old k (unseen_record old.unseen me as_read k recorded))
+    ending_stays o pointer size age w _ current as_read found acquired messages (some bytes) old at
+          lack p =
+        let as_write = record as_read { writes = true } in
+        let (_, _, p1) = done_parts (insert_message found age messages) _ p in
+        let (k, recorded, p2) = done_parts (record_access me as_write acquired) _ p1 in
+        let new = message_for o size w bytes k in
+        let (inserted, placed, p3) = done_parts (insert_message new age messages) _ p2 in
+        let latest = cond (eqb age 0) bytes current in
+        let (memory, stored, last) =
+          done_parts (store_bytes w.memory pointer size size latest) _ p3 in
+        let unseen = unseen_record old.unseen me as_write k recorded in
+        let also : access_at pointer size true true ≡ some as_write = grind_qf only at in
+        world_of last (record {
+          number = old.number;
+          unseen = unseen_messages unseen as_read.location inserted (
+              inserted_lack old.number new age messages inserted (unseen.by_threads me differs) lack
+                placed);
+          has_bytes =
+              kept_by_store id it w.memory old.has_bytes pointer size size latest memory
+                (write_misses pointer size true acquired k old.unseen
+                  (ap (λ x. noted me x acquired) also ∙ recorded))
+                stored;
+        })
+
+    acquiring : (wanted : Bool) (view : View) (w : World) (old : InWorld owner id it w)
+        → view old.number ≡ false
+        → IsUnseen owner
+            (place_of id it)
+            old.number
+            (cond wanted (learn me view w.history) w.history)
+    acquiring true view _ old lacks = unseen_learn old.unseen me view λ _. lacks
+    acquiring false _ _ old _ = old.unseen
+
+    atomic_stays :
+        (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (after : Bytes × World)
+        → perform_atomic chip me o pointer size age w ≡ done after
+        → Stays w after.1
+    atomic_stays o pointer size age w after p old =
+        let (current, _, p1) = done_parts (load_bytes w.memory pointer size size) _ p in
+        let (as_read, at, p2) = done_parts (required (access_at pointer size false true)) _ p1 in
+        let messages = messages_at as_read.location current w.history in
+        let lack =
+          current_lack old.number as_read.location current w.history
+            (old.unseen.by_messages as_read.location) in
+        let (found, is_found, p3) =
+          done_parts (message_at_age (w.history.views me) age messages) _ p2 in
+        let (_, _, p4) =
+          done_parts
+            (require
+              (not (needs_a_number o) || is_some (read_number chip.endianness size found.bytes)))
+            _ p3 in
+        let (_, _, p5) =
+          done_parts
+            (cond (may_write o) (store_bytes w.memory pointer size size current) (done w.memory)) _
+            p4 in
+        let acquired = cond (reads o) (learn me found.view w.history) w.history in
+        ending_stays o pointer size age w after current as_read found acquired messages
+          (written chip.endianness o size found.bytes)
+          (with_unseen old acquired (
+            acquiring (reads o) found.view w old
+              (found_lacks old.number _ age messages found lack is_found)))
+          (was_found _ as_read at) lack p5
+
+    sending_stays :
+        (junk : ℕ → ℕ) (buffers : List Buffer) (w : World) (after : List (List ℕ) × World)
+        → send_buffers chip me junk buffers w ≡ done after
+        → Stays w after.1
+    sending_stays _ [] _ _ p old = world_of p old
+    sending_stays junk (buffer ∷ rest) w _ p old =
+        let o = load buffer.start buffer.size 1 in
+        let (loaded, a, q) = done_parts (perform_plain chip me o tt w) _ p in
+        let (others, b, r) = done_parts (send_buffers chip me junk rest loaded.1) _ q in
+        world_of r (sending_stays junk rest loaded.1 others b (plain_stays o tt w loaded a old))
+
+    filling_stays : (buffers : List Buffer) (received : List (List ℕ)) (w after : World)
+        → fill_buffers chip me buffers received w ≡ done after
+        → Stays w after
+    filling_stays [] received w _ p old =
+        subst (InWorld owner id it)
+          (result_of (done_parts (assume (eqb (length received) 0)) (λ _. done w) p).2) old
+    filling_stays (buffer ∷ rest) received w after p old =
+        let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+        let (_, _, p1) =
+          done_parts (assume (leb (length new) buffer.size && all is_byte new)) _ p in
+        let (was, _, p2) = done_parts (load_bytes w.memory buffer.start buffer.size 1) _ p1 in
+        let o =
+          store buffer.start buffer.size 1 (overwrite (range 0 (length new)) (from_list new) was) in
+        let (stored, a, p3) = done_parts (perform_plain chip me o tt w) _ p2 in
+        filling_stays rest (drop 1 received) stored.1 after p3 (plain_stays o tt w stored a old)
+
+    call_stays :
+        (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+        (w : World) (after : OpenCall × World)
+        → start_call chip me found name operands junk w ≡ done after
+        → Stays w after.1
+    call_stays found _ operands junk w after p old =
+        let (row, _, p1) = done_parts (required found) _ p in
+        let first = load (row.header operands).start (row.header operands).size 1 in
+        let (header, h, rest) = done_parts (perform_plain chip me first tt w) _ p1 in
+        let list = row.list header.0 operands in
+        let o = load list.start list.size 1 in
+        let (loaded, a, p2) = done_parts (perform_plain chip me o tt header.1) _ rest in
+        let (footprint, _, p3) =
+          done_parts (required (row.footprint header.0 loaded.0 operands)) _ p2 in
+        let (sent, b, p4) = done_parts (send_buffers chip me junk footprint.sent loaded.1) _ p3 in
+        let (_, _, p5) = done_parts (require (row.accepts sent.0)) _ p4 in
+        world_of p5 (
+          sending_stays junk footprint.sent loaded.1 sent b
+            (plain_stays o tt header.1 loaded a (plain_stays first tt w header h old)))
+
+    request_stays :
+        (request : Request) (choice : RequestChoice request) (w : World)
+        (after : RequestAnswer request × World)
+        → perform chip me request choice w ≡ done after
+        → Stays w after.1
+    request_stays (plain o) choice w after p = plain_stays o choice w after p
+    request_stays (remap_pages _ _ _) none _ _ p = λ old. world_of p old
+    request_stays (remap_pages pointer size new_size) (some address) w _ p = λ old.
+        let (found, _, p0) = done_parts (access w.memory pointer size) _ p in
+        let (_, _, p0') = done_parts (require found.1.writable) _ p0 in
+        let first = load pointer size 1 in
+        let (loaded, a, p1) = done_parts (perform_plain chip me first tt w) _ p0' in
+        let unmap = unmap_pages pointer size in
+        let (freed, b, p2) = done_parts (perform_plain chip me unmap tt loaded.1) _ p1 in
+        let new = map_pages new_size in
+        let (mapped, c, p3) = done_parts (perform_plain chip me new (some address) freed.1) _ p2 in
+        let (moved, _, p4) = done_parts (assumed mapped.0) _ p3 in
+        let last = store moved new_size 1 loaded.0 in
+        let (stored, d, p5) = done_parts (perform_plain chip me last tt mapped.1) _ p4 in
+        world_of p5 (
+          plain_stays last tt mapped.1 stored d (
+            plain_stays new (some address) freed.1 mapped c
+              (plain_stays unmap tt loaded.1 freed b (plain_stays first tt w loaded a old))))
+    request_stays (map_file _ _ _) none _ _ p = λ old. world_of p old
+    request_stays (map_file _ offset size) (some (address, contents)) w _ p = λ old.
+        let bytes = map (λ n. byte n no_provenance) contents in
+        let (_, _, p0) =
+          done_parts
+            (assume (
+                ltb 0 size
+                && eqb (offset % chip.page_size) 0
+                && eqb (length bytes) size
+                && all is_byte bytes))
+            _ p in
+        let new = map_pages size in
+        let (mapped, c, p1) = done_parts (perform_plain chip me new (some address) w) _ p0 in
+        let (pointer, _, p2) = done_parts (assumed mapped.0) _ p1 in
+        let last = store pointer size 1 (from_list bytes) in
+        let (stored, d, p3) = done_parts (perform_plain chip me last tt mapped.1) _ p2 in
+        let after = plain_stays last tt mapped.1 stored d (plain_stays new (some address) w mapped c old) in
+        world_of p3 (record {
+          number = after.number;
+          unseen = after.unseen;
+          has_bytes = after_read_only id it stored.1.memory after.has_bytes (block_id pointer);
+        })
+    request_stays (advise_file pointer size advice) _ w _ p = λ old.
+        let (found, _, p0) = done_parts (access w.memory pointer size) _ p in
+        let (_, _, p1) =
+          done_parts
+            (require (
+                is_file_advice advice
+                && not found.1.writable
+                && is_pages found.1.kind
+                && eqb (pointer.address % chip.page_size) 0))
+            _ p0 in
+        world_of p1 old
+    request_stays (atomic acquire_release o pointer size) age w _ p = λ old.
+        let (result, a, q) = done_parts (perform_atomic chip me o pointer size age w) _ p in
+        world_of q (atomic_stays o pointer size age w result a old)
+    request_stays (atomic seq_cst o pointer size) age w _ p = λ old.
+        let (_, _, p1) = done_parts (assume (skips_nothing_fenced w pointer size age)) _ p in
+        let before = before_seq_cst chip me o w in
+        let (result, a, q) = done_parts (perform_atomic chip me o pointer size age before) _ p1 in
+        let later = atomic_stays o pointer size age before result a (
+          with_unseen old before.history
+            (unseen_learn old.unseen me _ λ _. grind_qf only old.unseen.by_fences)) in
+        world_of q (
+          with_unseen later _
+            (unseen_publish later.unseen _ (grind_qf only (later.unseen.by_threads me differs))))
+    request_stays (find_thread_local static size align) address w _ p = λ old.
+        let (found, a, q) = done_parts (own_copy chip me static size align address w.memory) _ p in
+        world_of q (record {
+          number = old.number;
+          unseen = old.unseen;
+          has_bytes =
+              kept_by_copy id it w.memory old.has_bytes chip me static size align address found a;
+        })
+    request_stays fence _ w _ p = λ old. world_of p (
+        with_unseen old _ (
+          unseen_publish (unseen_learn old.unseen me w.history.fenced λ _. old.unseen.by_fences)
+            (w.history.views me) (old.unseen.by_threads me differs)))
+    request_stays (wait pointer _ _) age w _ p = λ old.
+        let (_, _, p1) = done_parts (assume (skips_nothing_fenced w pointer 4 age)) _ p in
+        let (current, _, p2) = done_parts (load_bytes w.memory pointer 4 4) _ p1 in
+        let (new, _, p3) = done_parts (required (access_at pointer 4 false true)) _ p2 in
+        let (found, _, p4) =
+          done_parts
+            (message_at_age (join (w.history.views me) (w.history.woken pointer.address)) age
+              (messages_at new.location current w.history))
+            _ p3 in
+        let (_, _, p5) = done_parts (required (read_number chip.endianness 4 found.bytes)) _ p4 in
+        let (k, recorded, last) = done_parts (record_access me new w.history) _ p5 in
+        world_of last (with_unseen old k (unseen_record old.unseen me new k recorded))
+    request_stays (wake address _) _ _ _ p =
+        λ old. world_of p (with_unseen old _ (unseen_wake old.unseen me address differs))
+    request_stays (await_reply call) (received, result) w _ p = λ old.
+        let whole : Exchange = record {
+          request = call.request;
+          received = received;
+          result = result;
+        } in
+        let (filled, a, p1) = done_parts (fill_buffers chip me call.filled received w) _ p in
+        let (_, _, p2) =
+          done_parts (assume (fits (signed_word chip) result && call.row.allows w.trace whole)) _
+            p1 in
+        world_of p2 (filling_stays call.filled received w filled a old)
+
+-- ## What a thread recalls
+
+abbrev pub IsRecalled : (owner : ℕ) → Known → Option Stored → Memory → History → Type 0
+IsRecalled owner known stored memory h =
+    (it : Stored) (id : BlockId)
+    → stored ≡ some it
+    → it.provenance ≡ to_block id
+    → (known.has id ≡ true) × IsIntact owner id it memory h
+
+-- A step of `me` leaves the others' stores intact.
+abbrev pub Spares : (me : ℕ) → Memory → History → Memory → History → Type 0
+Spares me memory h later k =
+    (owner : ℕ) (id : BlockId) (it : Stored)
+    → ¬ (me ≡ owner)
+    → IsIntact owner id it memory h
+    → IsIntact owner id it later k
+
+pub recalls_nothing : (owner : ℕ) (known : Known) (memory : Memory) (h : History)
+    → IsRecalled owner known none memory h
+recalls_nothing _ _ _ _ it _ never = absurd (none-ne-some it never)
+
+pub still_recalled :
+    {me owner : ℕ} {stored : Option Stored} {memory later : Memory} {h k : History}
+    (known more : Known)
+    → IsWithin known more
+    → Spares me memory h later k
+    → ¬ (owner ≡ me)
+    → IsRecalled owner known stored memory h
+    → IsRecalled owner more stored later k
+still_recalled {owner} _ _ within spares differs old it id p q =
+    (within id (old it id p q).0, spares owner id it (λ same. differs (sym same)) (old it id p q).1)
+
+mod _ (chip : Target) (me : ℕ) (w : World) where
+  pub request_spares :
+      (request : Request) (choice : RequestChoice request) (after : RequestAnswer request × World)
+      → perform chip me request choice w ≡ done after
+      → Spares me w.memory w.history after.1.memory after.1.history
+  request_spares request choice after p owner id it differs =
+      request_stays chip me owner id it differs request choice w after p
+
+  pub call_spares :
+      (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+      (after : OpenCall × World)
+      → start_call chip me found name operands junk w ≡ done after
+      → Spares me w.memory w.history after.1.memory after.1.history
+  call_spares found name operands junk after p owner id it differs =
+      call_stays chip me owner id it differs found name operands junk w after p
+
+  -- The thread's own step writes none of those bytes.
+  pub own_step :
+      (known more : Known) {stored : Option Stored} (o : MemoryOp) (choice : MemoryChoice o)
+      (after : MemoryAnswer o × World)
+      → perform_plain chip me o choice w ≡ done after
+      → IsWithin known more
+      → ((id : BlockId) (part : Range) → known.has id ≡ true → Misses id part o)
+      → IsRecalled me known stored w.memory w.history
+      → IsRecalled me more stored after.1.memory after.1.history
+  own_step _ _ o choice after p within misses old it id q is =
+      let (has, intact) = old it id q is in
+      (within id has,
+        plain_misses chip me me id it o choice w after p (λ _ _ _ _ _. misses id it.part has)
+          intact)
+
+-- A new thread starts with what its parent has seen.
+pub spawn_spares : (me child : ℕ) (memory : Memory) (h : History)
+    → Spares me memory h memory (learn child (h.views me) h)
+spawn_spares me child _ h _ _ _ differs old = record {
+  number = old.number;
+  unseen = unseen_learn old.unseen child (h.views me) λ _. old.unseen.by_threads me differs;
+  has_bytes = old.has_bytes;
+}
+
+none_has_next :
+    (e : ℕ → ℕ) (count : ℕ) (ms ns : List Message) → SameMessages e count ms ns → AllLack count ns
+none_has_next _ _ [] [] _ = tt
+none_has_next e count (_ ∷ ms) (_ ∷ ns) (first, _, rest) =
+    (first.view.bounded count (omega only), none_has_next e count ms ns rest)
+none_has_next _ _ _ _ never = absurd never
+
+just_stored :
+    (chip : Target) (me : ℕ) (w : World) {e : ℕ → ℕ} {h : History} (pointer : Pointer)
+    (size align : ℕ) (bytes : Bytes) (after : Unit {0} × World) (id : BlockId)
+    → Agree e 0 h w.history
+    → perform_plain chip me (store pointer size align bytes) tt w ≡ done after
+    → eqb size 0 ≡ false
+    → pointer.provenance ≡ to_block id
+    → InWorld me id (stored_by pointer size bytes) after.1
+just_stored chip me w {e} {h} pointer size align bytes _ id agree p full is =
+    let o = store pointer size align bytes in
+    let new = plain_write (place_of id (stored_by pointer size bytes)) in
+    let number = length w.history.accesses in
+    let (result, performed, q) = done_parts (perform_memory chip o tt w.memory) _ p in
+    let (k, recorded, last) =
+      done_parts (noted me (access_at pointer size true false) w.history) _ q in
+    let (memory, stored, same) =
+      done_parts (store_bytes w.memory pointer size align bytes) _ performed in
+    let here : record_access me new w.history ≡ done k =
+      subst
+        (λ own.
+          noted me (access_at (record pointer { provenance = own }) size true false) w.history
+          ≡ done k)
+        is recorded in
+    let (_, _, made) =
+      done_parts (require (sees_conflicts (w.history.views me) new 0 w.history.accesses)) _ here in
+    let views = agree.same in
+    world_of chip me me id (stored_by pointer size bytes) last (record {
+      number = number;
+      unseen = subst (IsUnseen me new.location number) (result_of made) (record {
+        is_write = last_element w.history.accesses new;
+        by_threads = λ other differs.
+            grind_qf only (differs, (views.views other).bounded number (omega only));
+        by_messages = λ any.
+            either_lack number _ [] (w.history.messages any) tt
+              (none_has_next e number (h.messages any) _ (views.messages any));
+        by_fences = views.fenced.bounded number (omega only);
+        by_wakers = λ address. (views.woken address).bounded number (omega only);
+      });
+      has_bytes =
+          subst (λ (x : Unit {0} × Memory). HasBytes id (stored_by pointer size bytes) x.1)
+            (result_of same)
+            (stores_bytes w.memory memory pointer size align bytes id full is stored);
+    })
+
+-- What the thread recalls after its own request.
+pub recalled_after :
+    (chip : Target) (me : ℕ) (w : World) {e : ℕ → ℕ} {h : History} (now : Secrets)
+    (known more : Known) (request : Request) (choice : RequestChoice request)
+    (after : RequestAnswer request × World)
+    → Agree e 0 h w.history
+    → perform chip me request choice w ≡ done after
+    → IsWithin known more
+    → ((it : Stored)
+        → replacement (inl (on_world request)) ≡ some (some it)
+        → KnowsProvenance known it.provenance)
+    → IsRecalled me known now.known.stored w.memory w.history
+    → IsRecalled me more (stored_after (inl (on_world request)) now) after.1.memory after.1.history
+recalled_after chip me w now known more (plain (store pointer size align bytes)) _ after agree p
+      within knows old =
+    by_test (eqb size 0) refl knows
+  where
+    new : Stored
+    new = stored_by pointer size bytes
+
+    by_test : (test : Bool)
+        → eqb size 0 ≡ test
+        → ((it : Stored)
+            → cond test none (some (some new)) ≡ some (some it)
+            → KnowsProvenance known it.provenance)
+        → IsRecalled me more
+            (replaced (cond test none (some (some new))) now.known.stored)
+            after.1.memory after.1.history
+    by_test true empty _ =
+        own_step chip me w known more (store pointer size align bytes) tt after p within
+          (λ _ _ _ _. grind_qf only empty) old
+    by_test false full named = λ it id same is.
+        let equal = some-injective new it same in
+        let also = ap (λ (x : Stored). x.provenance) equal ∙ is in
+        (within id (subst (KnowsProvenance known) also (named new refl)),
+          subst (λ x. InWorld me id x after.1) equal
+            (just_stored chip me w pointer size align bytes after id agree p full also))
+recalled_after chip me w _ known more (plain o) choice after _ p within _ old =
+    own_step chip me w known more o choice after p within (λ _ _ _. tt) old
+recalled_after _ me _ _ _ more _ _ after _ _ _ _ _ =
+    recalls_nothing me more after.1.memory after.1.history

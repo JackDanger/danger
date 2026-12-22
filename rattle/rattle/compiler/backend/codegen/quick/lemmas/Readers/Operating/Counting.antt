@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for a count of bits gives the word of MIR's value.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Scalars use
+    Counts, GivesNew, IsTypeOf, IsUnary, IsWordOf, combined, type_for, word_is
+from Rattle.flat.specs.Internal.Types use is_float
+from Rattle.flat.specs.Lemmas.Readers.Operating.Facts use so
+from Rattle.flat.specs.Lemmas.Readers.Operating.Values use same_type
+from Rattle.flat.types use builder-Builder as Builder, data-Type as Data-Type
+from Rattle.flat_ir.specs.Operators use is_width, width_of
+from Rattle.flat_rules.specs.Lemmas.Bytes use IsExtended
+from Rattle.flat_rules.specs.Lemmas.Counts use
+    few_places, is_above, is_under, same_leading, same_ones, same_trailing, stopped, wider_leading
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.types use BinOp, UnOp
+from Rattle.mir.types use operator-UnaryOp as UnaryOp
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use low_bits-to_word, to_word
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized, scalar_of_int
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bits use bit_at, count_places
+from RattleLanguage.Operators use count_bits
+from RattleLanguage.Proofs.Value use to_bits-lt
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, fits, to_bits, width
+from RattleLemmas.Bits use count_leading_zeros, count_ones, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use count_leading_zeros-le
+from RattleLemmas.Widths use bits, w32
+from native.Nat use mod-mod
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Narrow numbers
+
+abbrev pub IsNarrow : (bytes : ℕ) → Type 0
+IsNarrow bytes = (bytes ≡ 1) ⊎ (bytes ≡ 2)
+
+pub is_cut : (x bytes : ℕ) → IsExtended x bytes false (x % 256 ^ bytes)
+is_cut x bytes = record {
+  unsigned = λ _. refl;
+  low_bytes = mod-mod x (256 ^ bytes);
+  signed = λ never. absurd (cc only never);
+}
+
+pub narrow_ones : (bytes x : ℕ)
+    → IsNarrow bytes
+    → un UnOp.CountOnes w32 (x % 256 ^ bytes % 256 ^ 4)
+      ≡ un UnOp.CountOnes (width_of bytes) (x % 256 ^ bytes)
+unfolding un
+narrow_ones _ _ (inl same) = rw same (ap count_ones (omega only))
+narrow_ones _ _ (inr same) = rw same (ap count_ones (omega only))
+
+less_unused : (total more x : ℕ)
+    → (total + more ≡ 32) × (x < 2 ^ total) × (x < 2 ^ 32)
+    → combined 4 (count_leading_zeros 32 (x % 256 ^ 4)) more BinOp.Sub ≡ count_leading_zeros total x
+unfolding bin
+less_unused total more x (adds_up, small, fits) =
+    let whole : x % 256 ^ 4 ≡ x = omega only fits in
+    rw whole (
+      grind_qf only
+        (rw adds_up at (wider_leading total more x small), count_leading_zeros-le total x, adds_up))
+
+pub narrow_leading : (bytes x : ℕ)
+    → IsNarrow bytes
+    → combined 4 (un UnOp.LeadingZeros w32 (x % 256 ^ bytes % 256 ^ 4)) (32 - 8 * bytes) BinOp.Sub
+      ≡ un UnOp.LeadingZeros (width_of bytes) (x % 256 ^ bytes)
+unfolding un
+narrow_leading _ _ (inl same) = rw same (less_unused 8 24 _ (omega only))
+narrow_leading _ _ (inr same) = rw same (less_unused 16 16 _ (omega only))
+
+pub narrow_trailing : (bytes above x : ℕ)
+    → ((bytes ≡ 1) × (above ≡ 2 ^ 8)) ⊎ ((bytes ≡ 2) × (above ≡ 2 ^ 16))
+    → un UnOp.TrailingZeros w32 (combined 4 (x % 256 ^ bytes) above BinOp.Add % 256 ^ 4)
+      ≡ un UnOp.TrailingZeros (width_of bytes) (x % 256 ^ bytes)
+unfolding bin un
+narrow_trailing _ _ x (inl (same, is_above)) =
+    rw (same, is_above)
+      (ap (count_trailing_zeros 32) (omega only)
+        ∙ stopped 8 32 (x % 256 ^ 1) (omega only) (omega only))
+narrow_trailing _ _ x (inr (same, is_above)) =
+    rw (same, is_above)
+      (ap (count_trailing_zeros 32) (omega only)
+        ∙ stopped 16 32 (x % 256 ^ 2) (omega only) (omega only))
+
+-- ## MIR's values
+
+record IsSized (own : Mir.IntTy) : Type 0 where
+  is_width : is_width (min (width own / 8) 8) ≡ true
+  has_bits : bits (width_of (min (width own / 8) 8)) ≡ width own
+  has_range : 256 ^ min (width own / 8) 8 ≡ 2 ^ width own
+  holds_count : (count : ℕ)
+      → count ≤ width own
+      → (fits own (pos count) ≡ true) × (count ≡ to_word (pos count))
+
+is_sized : (own : Mir.IntTy) → IsWordSized own → IsSized own
+is_sized Mir.u128 never = absurd never
+is_sized Mir.i128 never = absurd never
+is_sized _ _ = record {
+  is_width = refl;
+  has_bits = refl;
+  has_range = refl;
+  holds_count = λ _ few. (grind_qf only few, grind_qf only few);
+}
+
+no_float : {A : Type 0} (ty : Data-Type) (own : Format)
+    → is_float ty.form ≡ false
+    → IsTypeOf ty (Value.float own 0)
+    → A
+no_float _ own is_not (kind, is_kind, same) =
+    let other : kind ≡ a_float own = cc only is_kind in
+    absurd (cc only (rw (same, other) at is_not))
+
+mod _ {old new : Builder} {result : ℕ} (ty : Data-Type) (value : ℕ) where
+  counts_places : (operator : UnOp) (test : ℕ → ℕ → Bool) (own : Mir.IntTy) (n : ℤ) (x : ℕ)
+      → Counts old new result operator (min ty.size 8) value
+      → IsTypeOf ty (Value.int own n)
+      → IsWordOf x (Value.int own n)
+      → ((bytes : ℕ)
+          → bits (width_of bytes) ≡ width own
+          → un operator (width_of bytes) (to_bits own n)
+            ≡ count_places (width own) (test (to_bits own n)))
+      → GivesNew old new result ty [ word_is value x ] (count_bits own n test)
+  counts_places _ test own n x counts (kind, is_kind, same) (_, is_x, sized) agrees _ found =
+      let typed = same ∙ ap type_for (sym (scalar_of_int own n kind is_kind).1) in
+      let it = is_sized own sized in
+      let count = count_places (width own) (test (to_bits own n)) in
+      let (in_range, is_word) = it.holds_count count (few_places _ _) in
+      rw (← some-injective _ _ found) ((same_type own n _ (kind, is_kind, same), refl),
+        record {
+          word = count;
+          is_word = (in_range, is_word, sized);
+          reaches =
+              so
+                (rw (typed, it.has_range, is_x, low_bits-to_word own n sized)
+                  (agrees (min (width own / 8) 8) it.has_bits))
+                (counts x (rw typed it.is_width));
+        })
+
+  mod _ (is_not : is_float ty.form ≡ false) where
+    pub counts_ones :
+        Counts old new result UnOp.CountOnes (min ty.size 8) value
+        → IsUnary old new result UnaryOp.CountOnes ty value
+    unfolding un
+    counts_ones counts (Value.int own n) x typed is_a =
+        counts_places UnOp.CountOnes bit_at own n x counts typed is_a
+          λ _ _. same_ones _ _ (to_bits-lt own n)
+    counts_ones _ (Value.float own _) _ typed _ = no_float ty own is_not typed
+    counts_ones _ (Value.maybe_nan own _) _ typed _ = no_float ty own is_not typed
+    counts_ones _ _ _ _ _ = λ _ never. absurd (cc only never)
+
+    pub counts_leading :
+        Counts old new result UnOp.LeadingZeros (min ty.size 8) value
+        → IsUnary old new result UnaryOp.LeadingZeros ty value
+    unfolding un
+    counts_leading counts (Value.int own n) x typed is_a =
+        counts_places UnOp.LeadingZeros is_above own n x counts typed is_a
+          λ _ same. rw same (same_leading _ _)
+    counts_leading _ (Value.float own _) _ typed _ = no_float ty own is_not typed
+    counts_leading _ (Value.maybe_nan own _) _ typed _ = no_float ty own is_not typed
+    counts_leading _ _ _ _ _ = λ _ never. absurd (cc only never)
+
+    pub counts_trailing :
+        Counts old new result UnOp.TrailingZeros (min ty.size 8) value
+        → IsUnary old new result UnaryOp.TrailingZeros ty value
+    unfolding un
+    counts_trailing counts (Value.int own n) x typed is_a =
+        counts_places UnOp.TrailingZeros is_under own n x counts typed is_a
+          λ _ same. rw same (same_trailing _ _)
+    counts_trailing _ (Value.float own _) _ typed _ = no_float ty own is_not typed
+    counts_trailing _ (Value.maybe_nan own _) _ typed _ = no_float ty own is_not typed
+    counts_trailing _ _ _ _ _ = λ _ never. absurd (cc only never)

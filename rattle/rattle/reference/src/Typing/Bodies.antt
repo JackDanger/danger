@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The typed tree of a function, a constant or a static. Start with `infer`.
+
+use Rattle.syntax.specs.Ast
+from Rattle.syntax.specs.Ast use Ast
+use Rattle.syntax.specs.Grammar as Grammar
+from Rattle.syntax.specs.Input use from_source
+from RattleReference.Checks.Operands use check_operands
+from RattleReference.Names.Items use
+    Body, Id, Parameter, a_constant, a_function, a_static, block_of, item
+from RattleReference.Prelude use
+    Bool, List, Result, [], any, attempt, done, expect, false, for_each, get, invalid, is_empty,
+    lift, list_of, map, modify, no_fuel, pure, require, some, starting_from, suc, true, try_map,
+    without, zero, ℕ, if◌then◌else◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Traits use ParamEnv, has_unknown, no_inference, normalize, solve_pending
+from RattleReference.Types use Ty
+from RattleReference.Typing.Expressions use expression
+from RattleReference.Typing.Tree use
+    Expr, Operation, Sort, Tree, TypedFunction, absent, apply, between, bind, binding, block, call,
+    case, closure, cons, declare, discard, do_finally, either, elements, equal_to, holds, if_else,
+    labeled, literal, local, loop, match, matches, nil, pointee, present, promoted, to_pointer,
+    variant, wild
+mod Bodies (env : ParamEnv) (here : Id) where
+from RattleReference.Typing.Coercions env use coerced
+from RattleReference.Typing.Control env here use Context
+from RattleReference.Typing.Operators env use finish_operation
+from RattleReference.Typing.Patterns env here use declare_all, pattern_of
+from RattleReference.Typing.Promotion env here use promote
+from RattleReference.Typing.Rules env use Checker, Rule, State, equate, instantiate, known, solver
+
+abbrev final : Ty → Rule Ty
+final type = known type >>= λ τ. if has_unknown τ then invalid "a type isn't known" else pure τ
+
+-- From the leaves up.
+mod _ (type : Ty → Rule Ty) (step : Expr → Rule Expr) where
+  abbrev in_operation : Operation → Rule Operation
+  in_operation (call id arguments) = do pure (call id (← try_map arguments type))
+  in_operation (to_pointer id arguments) = do pure (to_pointer id (← try_map arguments type))
+  in_operation other = pure other
+
+  abbrev walk : {s : Sort} → Tree s → Rule (Tree s)
+  walk absent = pure absent
+  walk (present a) = do pure (present (← walk a))
+  walk nil = pure nil
+  walk (cons a b) = do pure (cons (← walk a) (← walk b))
+  walk (local τ x) = do step (local (← type τ) x)
+  walk (literal τ it) = do step (literal (← type τ) it)
+  walk (apply τ how a) = do step (apply (← type τ) (← in_operation how) (← walk a))
+  walk (closure τ moves kind a b) = do step (closure (← type τ) moves kind (← walk a) (← walk b))
+  walk (block τ a b) = do step (block (← type τ) (← walk a) (← walk b))
+  walk (do_finally τ a b) = do step (do_finally (← type τ) (← walk a) (← walk b))
+  walk (if_else τ a b c) = do step (if_else (← type τ) (← walk a) (← walk b) (← walk c))
+  walk (match τ a b) = do step (match (← type τ) (← walk a) (← walk b))
+  walk (labeled τ label a) = do step (labeled (← type τ) label (← walk a))
+  walk (loop τ label a) = do step (loop (← type τ) label (← walk a))
+  walk (discard a) = do pure (discard (← walk a))
+  walk (declare a) = do pure (declare (← walk a))
+  walk (bind a b c) = do pure (bind (← walk a) (← walk b) (← walk c))
+  walk (holds a) = do pure (holds (← walk a))
+  walk (matches a b) = do pure (matches (← walk a) (← walk b))
+  walk (case a b c) = do pure (case (← walk a) (← walk b) (← walk c))
+  walk (wild τ) = do pure (wild (← type τ))
+  walk (binding τ x mode a) = do pure (binding (← type τ) x mode (← walk a))
+  walk (pointee τ a) = do pure (pointee (← type τ) (← walk a))
+  walk (between τ a inclusive b) = do pure (between (← type τ) (← walk a) inclusive (← walk b))
+  walk (equal_to τ a) = do pure (equal_to (← type τ) (← walk a))
+  walk (elements τ a b c) = do pure (elements (← type τ) (← walk a) (← walk b) (← walk c))
+  walk (either τ a b) = do pure (either (← type τ) (← walk a) (← walk b))
+  walk (variant τ which fields a) = do pure (variant (← type τ) which fields (← walk a))
+
+abbrev take_fallbacks : Rule Unit
+take_fallbacks = do for_each (← get).fallbacks λ (τ, default). attempt (equate τ default) >> done
+
+-- Fills in every unknown.
+abbrev write_back : {s : Sort} → Tree s → Rule (Tree s)
+write_back = walk final λ value. do
+  lift (check_operands env.items value)
+  let own : List (ℕ × Expr) = elim value [ apply _ (promoted n) (cons it _) ↦ [ (n, it) ] | _ ↦ [] ]
+  modify (λ it. record it { promoted = own ++ it.promoted }) >> pure value
+
+abbrev with_macros : (depth : ℕ) → Context → Ast Ast.expr → Checker
+with_macros zero _ _ = λ _. no_fuel
+with_macros (suc depth) Γ e = expression env here (λ Δ it. with_macros depth Δ it) Γ e
+
+-- The body is checked once. That goes in written order, except that closures come after a call's
+-- other arguments, and a `match`'s patterns before its arms. Fallbacks follow, and casts and overloaded operators are last.
+abbrev infer : List Parameter → (result : Ty) (is_async : Bool) → Ast Ast.expr → Rule TypedFunction
+infer parameters result is_async body = do
+  names ← declare_all (map (λ it. it.pattern) parameters)
+  patterns ← try_map parameters λ it. solver (normalize env it.type) >>= pattern_of names it.pattern
+  τ ← instantiate result
+  let Γ : Context = record { names = names; exits = []; result = some τ; is_async = is_async }
+  draft ← coerced τ (with_macros (suc env.items.effort.max_macro_depth) Γ body)
+  solver (solve_pending env)
+  take_fallbacks
+  value ← walk known (λ it. promote it >>= finish_operation) draft
+  solver (solve_pending env)
+  require (is_empty (← get).inference.pending) "a bound is ambiguous"
+  pure (record {
+    parameters = (← try_map patterns write_back);
+    body = (← write_back value);
+    promoted = (← get).promoted;
+  })
+
+-- `add_body` has dealt with these. Any other item in a body is refused.
+abbrev without_items : Ast (Ast.many Ast.statement) → Ast (Ast.many Ast.statement)
+without_items body =
+    if any (block_of here ==◌) (item env.items here).blocks
+    then Ast.to_many (without (elim [ Ast.item_statement _ ↦ true | _ ↦ false ]) (list_of body))
+    else body
+
+abbrev pub type_body : Result TypedFunction
+type_body = do
+  let start : State = record {
+    inference = no_inference;
+    fallbacks = [];
+    count = 0;
+    broken = [];
+    diverges = false;
+    promoted = [];
+  }
+  (source, _) ← starting_from start (elim (item env.items here).kind [
+    | a_function f ↦ elim f.body [
+      | Body.written source ↦ do
+        body ← expect "a syntax error" (Grammar.body (from_source source))
+        infer f.parameters f.result f.is_async (Ast.block (without_items body))
+      | _ ↦ invalid "no body"
+    ]
+    | a_constant τ (some value) ↦ infer [] τ false value
+    | a_static τ (some value) ↦ infer [] τ false value
+    | _ ↦ invalid {A = TypedFunction} "no body"
+  ])
+  pure source

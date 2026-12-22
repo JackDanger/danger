@@ -1,0 +1,425 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the types of places and values say of one another.
+
+from Prim.Native.Nat use suc, zero, ℕ
+use Rattle.specializer_rules.specs.Building
+from Rattle.specializer_rules.specs.Decoding use HasLayout, IsLaidOut, root_of
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Faults use none_after, none_when
+from Rattle.specializer_rules.specs.Lemmas.Reloading.Parts use has_fields, shaped
+from RattleDenotation.Context use
+    Action, Context, as_usize, concrete, gives, has_type, type_layout, with_layout
+from RattleDenotation.Expressions use
+    Locals, cast_by, evaluate, offset_by, read, read_as, with_field, with_place
+from RattleDenotation.Intrinsics use as_word
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use if_small, is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout, maybe_uninit_layout, scalar_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+from RattleLanguage.Operators use cast_value, truncated_value
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Proofs.EveryLayout use of_every_layout
+from RattleLanguage.Proofs.Layout use layout_sound
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use
+    Operand, Place, Ty, address_of, deref, element_of, field_of, further, unaligned
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, scalar, simd_of, variants_of
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, ptr
+from RattleMirOptimizer.Proofs.Copying.Pure use deeper
+from RattleMirOptimizer.Proofs.Locals.Simulation use Gives
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleMirOptimizer.Proofs.Promote.Layouts use Pairwise, next_pair, no_pairs
+from RattleMirOptimizer.Proofs.Renaming use kept_found
+from RattleMirOptimizer.Propagate use type_of_element, type_of_field, type_of_place
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+paired : {A B : Type 0} {R : A → B → Type 0} {left : List A} {right : List B}
+    → Pairwise R left right
+    → (index : ℕ) (a : A) → get_elem? left index ≡ some a
+    → (b : B) × R a b
+paired no_pairs _ a never = absurd (none-ne-some a never)
+paired {R = R} (next_pair {a = own} {b} first _) zero a found =
+    (b, subst (λ it. R it b) (some-injective own a found) first)
+paired (next_pair _ rest) (suc index) a found = paired rest index a found
+
+mod _ (context : Context) where
+  pub field_has_layout : (whole : Concrete) (variant index : ℕ) (part : Concrete)
+      → HasLayout context.declarations whole
+      → type_of_field context variant index whole ≡ some part
+      → HasLayout context.declarations part
+  field_has_layout whole variant index part laid found =
+      let (layout, has_layout) = some_found _ laid in
+      let (variants, has_variants, more) =
+        bind_found (variants_of context.declarations whole) _ found in
+      let (types, has_types, has_part) = bind_found (get_elem? variants variant) _ more in
+      let it =
+        shaped context.declarations whole layout (is_composite whole variants has_variants)
+          ?field_keeps_layouts has_layout in
+      let same = some-injective it.types variants (sym it.has_types ∙ has_variants) in
+      let (_, fields) =
+        paired it.fields variant types (ap (λ all. get_elem? all variant) same ∙ has_types) in
+      ap is_some (paired fields index part has_part).1
+    where
+      is_composite : (ty : Concrete) (variants : List (List Concrete))
+          → variants_of context.declarations ty ≡ some variants
+          → has_fields ty ≡ true
+      is_composite (instance_of _ _) _ _ = refl
+      is_composite (array_of _ _) _ _ = refl
+      is_composite (simd_of _ _) _ _ = refl
+      is_composite _ variants never = absurd (none-ne-some variants never)
+
+  has_shape : (whole : Concrete)
+      → is_some (
+          bind
+            (bind (shape_of context.declarations whole) (if_small context.declarations))
+            λ it. some (aggregate_layout context.declarations.target whole it))
+        ≡ true
+      → (shape : Shape) × (shape_of context.declarations whole ≡ some shape)
+  has_shape whole laid =
+      let (_, is_small, _) =
+        bind_found (bind (shape_of context.declarations whole) (if_small context.declarations)) _
+          (some_found _ laid).1 in
+      let (shape, found, _) = bind_found (shape_of context.declarations whole) _ is_small in
+      (shape, found)
+
+  pub element_has_layout : (whole part : Concrete)
+      → HasLayout context.declarations whole
+      → type_of_element whole ≡ some part
+      → HasLayout context.declarations part
+  element_has_layout (array_of element count) part laid found =
+      let (_, inner, _) =
+        bind_found
+          (layout_within context.declarations context.declarations.limits.max_type_depth element) _
+          (has_shape (array_of element count) laid).1 in
+      subst (HasLayout context.declarations) (some-injective element part found) (
+        ap is_some (
+          kept_found
+            (deeper context.declarations context.declarations.limits.max_type_depth element) inner))
+  element_has_layout (simd_of lane count) part laid found =
+      let within = layout_within context.declarations context.declarations.limits.max_type_depth in
+      let (_, tested, _) =
+        bind_found (bind (only_if (is_vector lane count) lane) within) _
+          (has_shape (simd_of lane count) laid).1 in
+      let (_, passes, inner) = bind_found (only_if (is_vector lane count) lane) within tested in
+      subst (HasLayout context.declarations) (some-injective lane part found) (
+        ap is_some (
+          kept_found (deeper context.declarations context.declarations.limits.max_type_depth lane)
+            (ap within (only_if_found (is_vector lane count) lane passes).1 ∙ inner)))
+  element_has_layout _ part _ never = absurd (none-ne-some part never)
+
+  pub place_has_layout : (place : Place) (found : Concrete)
+      → IsLaidOut context (root_of place)
+      → type_of_place context place ≡ some found
+      → HasLayout context.declarations found
+  place_has_layout (deref _ _) found laid is = laid found is
+  place_has_layout (field_of place variant index) found laid is =
+      let (whole, has_whole, has_part) = bind_found (type_of_place context place) _ is in
+      field_has_layout whole variant index found (place_has_layout place whole laid has_whole)
+        has_part
+  place_has_layout (element_of place _) found laid is =
+      let (whole, has_whole, has_part) = bind_found (type_of_place context place) _ is in
+      element_has_layout whole found (place_has_layout place whole laid has_whole) has_part
+  place_has_layout (further place _) found laid is = place_has_layout place found laid is
+  place_has_layout (unaligned place) found laid is = place_has_layout place found laid is
+
+  pub past_layout : (ty : Concrete) (next : Layout → Option Action)
+      → HasLayout context.declarations ty
+      → ((layout : Layout) → next layout ≡ none)
+      → with_layout context ty next ≡ none
+  past_layout ty next laid fails = let (layout, is) = some_found _ laid in rw is (fails layout)
+
+  mod _ (m : Locals) where
+    abbrev Fails : (Pointer → Concrete → Option Action) → Type 0
+    Fails next =
+        (pointer : Pointer) (ty : Concrete)
+        → HasLayout context.declarations ty
+        → next pointer ty ≡ none
+
+    field_fails : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+        → Fails next
+        → Fails (with_field context m variant index next)
+    field_fails variant index _ fails pointer ty laid = past_layout ty _ laid λ _.
+        none_after (shape_of context.declarations ty) _ λ shape.
+          none_after (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+            λ field. none_when (variants_of context.declarations ty) _ λ variants p.
+              none_when (bind (get_elem? variants variant) λ types. get_elem? types index) _
+                λ part q.
+                  fails (offset_by pointer field.offset) part
+                    (field_has_layout ty variant index part laid (rw p q))
+
+    pub nowhere : (place : Place) (next : Pointer → Concrete → Option Action)
+        → IsLaidOut context (root_of place)
+        → Fails next
+        → with_place context m place next ≡ none
+    nowhere (deref _ _) _ laid fails =
+        none_after _ _ λ pointer. none_when _ _ λ own p. fails pointer own (laid own p)
+    nowhere (field_of place variant index) next laid fails =
+        nowhere place _ laid (field_fails variant index next fails)
+    nowhere (unaligned place) next laid fails = nowhere place next laid fails
+    nowhere (element_of place _) next laid fails = none_after _ _ λ index.
+        nowhere place _ laid λ pointer. elim [
+          | array_of element count ↦ field_fails 0 index next fails pointer (array_of element count)
+          | simd_of lane count ↦ field_fails 0 index next fails pointer (simd_of lane count)
+          | _ ↦ λ _. refl
+        ]
+    nowhere (further place _) _ laid fails =
+        none_after _ _
+          λ _. nowhere place _ laid λ _ ty typed. past_layout ty _ typed λ _. fails _ ty typed
+
+mod _ (context : Context) (m : Locals) where
+  abbrev IsSettled : Option Action → Type 0
+  IsSettled found = (found ≡ none) ⊎ ((pointer : Pointer) × (found ≡ gives (ptr pointer)))
+
+  settled_when : {A : Type 0} (found : Option A) (next : A → Option Action)
+      → ((a : A) → found ≡ some a → IsSettled (next a))
+      → IsSettled (bind found next)
+  settled_when none _ _ = inl refl
+  settled_when (some a) _ p = p a refl
+
+  abbrev Settles : (Pointer → Concrete → Option Action) → Type 0
+  Settles next =
+      (pointer : Pointer) (ty : Concrete)
+      → HasLayout context.declarations ty
+      → IsSettled (next pointer ty)
+
+  settled_past_layout : (ty : Concrete) (next : Layout → Option Action)
+      → HasLayout context.declarations ty
+      → ((layout : Layout) → IsSettled (next layout))
+      → IsSettled (with_layout context ty next)
+  settled_past_layout _ _ laid p = let (layout, is) = some_found _ laid in rw is (p layout)
+
+  field_settles : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+      → Settles next
+      → Settles (with_field context m variant index next)
+  field_settles variant index _ settles pointer ty laid = settled_past_layout ty _ laid λ _.
+      settled_when (shape_of context.declarations ty) _ λ shape _.
+        settled_when (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          λ field _. settled_when (variants_of context.declarations ty) _ λ variants p.
+            settled_when (bind (get_elem? variants variant) λ types. get_elem? types index) _
+              λ part q.
+                settles (offset_by pointer field.offset) part
+                  (field_has_layout context ty variant index part laid (rw p q))
+
+  place_settles : (place : Place) (next : Pointer → Concrete → Option Action)
+      → IsLaidOut context (root_of place)
+      → Settles next
+      → IsSettled (with_place context m place next)
+  place_settles (deref _ _) _ laid settles =
+      settled_when _ _ λ pointer _. settled_when _ _ λ own p. settles pointer own (laid own p)
+  place_settles (field_of place variant index) next laid settles =
+      place_settles place _ laid (field_settles variant index next settles)
+  place_settles (unaligned place) next laid settles = place_settles place next laid settles
+  place_settles (element_of place a) next laid settles =
+      settled_when (bind (read context m a) (as_usize context)) _ λ index _.
+        place_settles place _ laid λ pointer. elim [
+          | array_of element count ↦
+              field_settles 0 index next settles pointer (array_of element count)
+          | simd_of lane count ↦ field_settles 0 index next settles pointer (simd_of lane count)
+          | _ ↦ λ _. inl refl
+        ]
+  place_settles (further place a) _ laid settles =
+      settled_when (bind (read context m a) (as_word context)) _ λ _ _.
+        place_settles place _ laid
+          λ _ ty typed. settled_past_layout ty _ typed λ _. settles _ ty typed
+
+  pub arrives_or_fails : (place : Place)
+      → IsLaidOut context (root_of place)
+      → (evaluate context m (address_of place) ≡ none)
+        ⊎ ((pointer : Pointer) × Gives context m (address_of place) (ptr pointer))
+  arrives_or_fails place laid =
+      elim (place_settles place _ laid λ pointer _ _. inr (pointer, refl)) [
+        | inl faults ↦ inl faults
+        | inr (pointer, is) ↦ inr (pointer, record { is_given = is })
+      ]
+
+-- ## Numbers
+
+abbrev plain_type : Value → Option Ty
+plain_type (Value.int ty _) = some (Ty.int ty)
+plain_type (Value.float format _) = some (Ty.float format)
+plain_type (Value.maybe_nan format _) = some (Ty.maybe_nan format)
+plain_type (Value.ptr _) = some Ty.raw_pointer
+plain_type _ = none
+
+record TakesPlain (target : Target) (layout : Layout) : Type 0 where
+  each : (x : Value) (ty : Ty)
+      → plain_type x ≡ some ty
+      → is_some (layout.encode 0 x) ≡ true
+      → is_some (bind (scalar_layout target ty) λ own. own.encode 0 x) ≡ true
+
+takes_plain : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → TakesPlain declarations.target layout
+takes_plain declarations = of_every_layout declarations (TakesPlain declarations.target) (record {
+  of_scalar = elim [
+    | Ty.int own ↦ record {
+      each = elim [
+        | Value.int ty _ ↦ λ _ is found. grind_qf only (is, found, eq_of_eqb_IntTy ty own)
+        | _ ↦ λ _ is found. grind_qf only (is, found)
+      ];
+    }
+    | Ty.unit ↦ record { each = λ _ _ is found. grind_qf only (is, found) }
+    | Ty.bool ↦ record { each = λ _ _ is found. grind_qf only (is, found) }
+    | Ty.float own ↦ record {
+      each = elim [
+        | Value.float format _ ↦ λ _ is found. grind_qf only (is, found)
+        | _ ↦ λ _ is found. grind_qf only (is, found)
+      ];
+    }
+    | Ty.maybe_nan own ↦ record {
+      each = elim [
+        | Value.maybe_nan format _ ↦ λ _ is found. grind_qf only (is, found)
+        | _ ↦ λ _ is found. grind_qf only (is, found)
+      ];
+    }
+    | Ty.raw_pointer ↦ record { each = λ _ _ is found. grind_qf only (is, found) }
+    | Ty.non_null ↦ record { each = λ _ _ is found. grind_qf only (is, found) }
+    | _ ↦ tt
+  ];
+  of_maybe_uninit = λ _ _ _. record { each = λ _ _ is found. grind_qf only (is, found) };
+  of_shape = λ _ _ _ _ _ _. record { each = λ _ _ is found. grind_qf only (is, found) };
+  of_restricted = λ _ _ _ plain _ _ it. record {
+    each = λ x ty is found. it.each x ty is (grind_qf only found);
+  };
+  with_niche = λ _ _ it. record { each = it.each };
+})
+
+mod _ (to : Ty) where
+  record IsPlain (found : Option Value) : Type 0 where
+    each : (x : Value) → found ≡ some x → plain_type x ≡ some to
+
+  not_found : IsPlain none
+  not_found = record { each = λ x never. absurd (none-ne-some x never) }
+
+  found_plain : (x : Value) → plain_type x ≡ some to → IsPlain (some x)
+  found_plain x is = record { each = λ y same. ap plain_type (sym (some-injective x y same)) ∙ is }
+
+  plain_if : (test : Bool) {a b : Option Value} → IsPlain a → IsPlain b → IsPlain (cond test a b)
+  plain_if true p _ = p
+  plain_if false _ q = q
+
+  plain_when : (test : Bool) (x : Value) → plain_type x ≡ some to → IsPlain (only_if test x)
+  plain_when true x is = found_plain x is
+  plain_when false _ _ = not_found
+
+cast_is_plain : (to : Ty) (a : Value) → IsPlain to (cast_value to a)
+cast_is_plain (Ty.int ty) (Value.int _ _) = plain_when _ _ _ refl
+cast_is_plain (Ty.int ty) (Value.bool _) = found_plain _ _ refl
+cast_is_plain (Ty.int _) (Value.float _ _) = plain_if _ _ (plain_when _ _ _ refl) (not_found _)
+cast_is_plain (Ty.int _) (Value.maybe_nan _ _) = plain_if _ _ (plain_when _ _ _ refl) (not_found _)
+cast_is_plain (Ty.float _) (Value.int _ _) = plain_if _ _ (plain_when _ _ _ refl) (not_found _)
+cast_is_plain (Ty.maybe_nan _) (Value.int _ _) = plain_if _ _ (found_plain _ _ refl) (not_found _)
+cast_is_plain (Ty.float _) (Value.float _ _) = plain_if _ _ (plain_when _ _ _ refl) (not_found _)
+cast_is_plain (Ty.float _) (Value.maybe_nan _ _) =
+    plain_if _ _ (plain_when _ _ _ refl) (not_found _)
+cast_is_plain (Ty.maybe_nan _) (Value.float _ _) = plain_if _ _ (found_plain _ _ refl) (not_found _)
+cast_is_plain (Ty.maybe_nan _) (Value.maybe_nan _ _) =
+    plain_if _ _ (found_plain _ _ refl) (not_found _)
+cast_is_plain _ (Value.int _ _) = not_found _
+cast_is_plain _ (Value.bool _) = not_found _
+cast_is_plain _ _ = not_found _
+
+truncated_is_plain : (to : Ty) (a : Value) → IsPlain to (truncated_value to a)
+truncated_is_plain (Ty.int _) (Value.int _ _) = found_plain _ _ refl
+truncated_is_plain (Ty.int _) (Value.bool _) = found_plain _ _ refl
+truncated_is_plain (Ty.int _) (Value.float _ _) = plain_if _ _ (not_found _) (plain_when _ _ _ refl)
+truncated_is_plain (Ty.int _) (Value.maybe_nan _ _) =
+    plain_if _ _ (not_found _) (plain_when _ _ _ refl)
+truncated_is_plain _ (Value.bool _) = not_found _
+truncated_is_plain _ _ = not_found _
+
+mod _ (context : Context) where
+  pub cast_has_type :
+      (convert : Ty → Value → Option Value) (m : Locals) (from to other : Ty) (a : Operand)
+      (x : Value)
+      → (convert ≡ cast_value) ⊎ (convert ≡ truncated_value)
+      → cast_by context m convert from to a ≡ some x
+      → has_type context x other ≡ true
+      → has_type context x to ≡ true
+  cast_has_type convert m from to other a x which found typed =
+      let (value, _, more) = bind_found (read_as context m from a) _ found in
+      let (own, is_own, converts) = bind_found (concrete context to) _ more in
+      let (layout, has_layout, encodes) =
+        bind_found (type_layout context other) _ (some_found _ typed).1 in
+      let (ty, _, laid) = bind_found (concrete context other) _ has_layout in
+      rw is_own (
+        by_type value own converts (takes_plain context.declarations ty layout laid)
+          (ap is_some encodes))
+    where
+      by_type : (value : Value) (own : Concrete) {layout : Layout}
+          → elim own as (λ _. Option Value) [ scalar ty ↦ convert ty value | _ ↦ none ] ≡ some x
+          → TakesPlain context.declarations.target layout
+          → is_some (layout.encode 0 x) ≡ true
+          → is_some (bind (layout_of context.declarations own) λ it. it.encode 0 x) ≡ true
+      by_type value (scalar ty) converts takes = takes.each x ty (elim which [
+        | inl same ↦ (cast_is_plain ty value).each x (sym (λ i. same i ty value) ∙ converts)
+        | inr same ↦ (truncated_is_plain ty value).each x (sym (λ i. same i ty value) ∙ converts)
+      ])
+      by_type _ _ never _ = absurd (none-ne-some x never)
+
+  pub address_has_type : (pointer : Pointer) (other : Ty)
+      → has_type context (ptr pointer) other ≡ true
+      → has_type context (ptr pointer) Ty.raw_pointer ≡ true
+  address_has_type pointer other typed =
+      let (layout, has_layout, encodes) =
+        bind_found (type_layout context other) _ (some_found _ typed).1 in
+      let (ty, _, laid) = bind_found (concrete context other) _ has_layout in
+      (takes_plain context.declarations ty layout laid).each (ptr pointer) Ty.raw_pointer refl
+        (ap is_some encodes)
+
+  pub aggregate_has_own_type : (own : Concrete) (variant : ℕ) (fields : Values) (ty : Ty)
+      → has_type context (aggregate own variant fields) ty ≡ true
+      → concrete context ty ≡ some own
+  aggregate_has_own_type own variant fields ty typed =
+      let (bytes, found) = some_found _ typed in
+      let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ found in
+      let (whole, is, laid) = bind_found (concrete context ty) _ has_layout in
+      is ∙ ap some (by_kind whole layout bytes laid encodes (has_fields whole) refl)
+    where
+      x : Value
+      x = aggregate own variant fields
+
+      unshaped : (whole : Concrete)
+          → has_fields whole ≡ false
+          → bind (layout_of context.declarations whole) (λ (it : Layout). it.encode 0 x) ≡ none
+      unshaped (instance_of _ _) never = absurd (false≢true (sym never))
+      unshaped (array_of _ _) never = absurd (false≢true (sym never))
+      unshaped (simd_of _ _) never = absurd (false≢true (sym never))
+      unshaped (scalar ty) _ =
+          elim ty
+            as (λ it.
+              bind (scalar_layout context.declarations.target it) (λ (own : Layout). own.encode 0 x)
+              ≡ none) [ Ty.unit ↦ refl | _ ↦ refl ]
+      unshaped (maybe_uninit_of inner) _ =
+          elim (layout_within context.declarations context.declarations.limits.max_type_depth inner)
+            as (λ found.
+              bind (bind found λ it. some (maybe_uninit_layout inner it))
+                (λ (own : Layout). own.encode 0 x)
+              ≡ none) [ some _ ↦ refl | none ↦ refl ]
+      unshaped _ _ = refl
+
+      by_kind : (whole : Concrete) (layout : Layout) (bytes : Bytes)
+          → layout_of context.declarations whole ≡ some layout
+          → layout.encode 0 x ≡ some bytes
+          → (test : Bool) → has_fields whole ≡ test
+          → whole ≡ own
+      by_kind whole layout bytes laid encodes true composite =
+          let it = shaped context.declarations whole layout composite ?encoded_keeps_layouts laid in
+          let decodes =
+            it.decodes bytes x
+              ((layout_sound context.declarations whole layout laid).round_trip x 0 bytes bytes
+                encodes λ _ _. refl).0 in
+          grind_qf only decodes
+      by_kind whole _ bytes laid encodes false plain =
+          absurd (none-ne-some bytes (sym (unshaped whole plain) ∙ rw laid encodes))

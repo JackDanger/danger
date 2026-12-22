@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Addresses that are computed again at each call that passes them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code, Graph, Line, call, plain
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Carried use Low, Reads
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, of_addr, output
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub computing : (register : ℕ) → Addr → Inst
+computing register address = Inst.Lea (record { id = register }) address
+
+-- It holds of each register that the address reads.
+abbrev pub OfParts : (ℕ → Type 0) → Addr → Type 0
+OfParts P address = All (OfReg P) (of_addr address [])
+
+-- For each register that only ever gets one address, that address.
+abbrev pub Plan : Type 0
+Plan = (register : ℕ) → Option Addr
+
+mod _ (plan : Plan) where
+  abbrev pub IsUnplanned : (register : ℕ) → Type 0
+  IsUnplanned register = plan register ≡ none
+
+  -- It holds of each register that a planned address reads.
+  abbrev pub OfRead : (ℕ → Type 0) → Type 0
+  OfRead P = (register : ℕ) (address : Addr) → plan register ≡ some address → OfParts P address
+
+  abbrev pub IsUnread : (register : ℕ) → Type 0
+  IsUnread register = OfRead λ read. ¬ (read ≡ register)
+
+  -- No line writes what a planned address reads.
+  abbrev pub Respects : Line → Type 0
+  Respects (plain it) =
+      (register : ℕ)
+      → output it ≡ some register
+      → IsUnread register
+        × ((address : Addr) → plan register ≡ some address → it ≡ computing register address)
+  Respects (call _ _ results) = All (λ result. IsUnplanned result × IsUnread result) results
+
+  -- The lines put addresses in new registers, from `fresh` on, and the call takes those.
+  pub data Passes
+      : (fresh : ℕ) (old : List Operand) → List Line → (new : List Operand) → Type 0 where
+    no_more : {fresh : ℕ} → Passes fresh [] [] []
+    as_it_is : {fresh : ℕ} {old new : List Operand} {lines : List Line} (it : Operand)
+        → Passes fresh old lines new
+        → Passes fresh (it ∷ old) lines (it ∷ new)
+    computed :
+        {fresh : ℕ} {old new : List Operand} {lines : List Line} (from to : Reg) (address : Addr)
+        → plan from.id ≡ some address
+        → fresh ≤ to.id
+        → Passes (suc to.id) old lines new
+        → Passes fresh
+            (Operand.Reg from ∷ old)
+            (plain (computing to.id address) ∷ lines)
+            (Operand.Reg to ∷ new)
+
+  -- The source's registers are below `count`.
+  mod _ (count : ℕ) where
+    pub data Recomputes : List Line → List Line → Type 0 where
+      ends : Recomputes [] []
+      stays : {old new : List Line} (it : Inst)
+          → Recomputes old new
+          → Recomputes (plain it ∷ old) (plain it ∷ new)
+      calls :
+          {old new before : List Line} {passed : List Operand} (callee : ℕ)
+          (arguments : List Operand) (results : List ℕ)
+          → Passes count arguments before passed
+          → Recomputes old new
+          → Recomputes
+              (call callee arguments results ∷ old)
+              (before ++ call callee passed results ∷ new)
+
+    -- The lines set each planned register from `first` on.
+    pub data SetsPlanned : (first : ℕ) → List Line → Type 0 where
+      all_set : {first : ℕ} → count ≤ first → SetsPlanned first []
+      skips : {first : ℕ} {lines : List Line}
+          → IsUnplanned first
+          → SetsPlanned (suc first) lines
+          → SetsPlanned first lines
+      sets : {first : ℕ} {lines : List Line} (address : Addr)
+          → plan first ≡ some address
+          → SetsPlanned (suc first) lines
+          → SetsPlanned first (plain (computing first address) ∷ lines)
+
+    -- Only the entry sets them, so that a read before the register's own line sees the address too.
+    abbrev pub first_set : (block : ℕ) → ℕ
+    first_set zero = 0
+    first_set (suc _) = count
+
+    pub record IsRecomputed (block : ℕ) (old new : Code) : Type 0 where
+      pub opening : List Line
+      pub lines : List Line
+      pub is : new ≡ (opening ++ lines, old.1)
+      pub opens : SetsPlanned (first_set block) opening
+      pub recomputes : Recomputes old.0 lines
+
+    pub record IsPlanned (code : Code) : Type 0 where
+      pub lines_are_low : All (Low count) code.0
+      pub end_is_low : Reads count (end_inputs code.1)
+      pub respects : All Respects code.0
+
+pub record Recomputed (old new : Graph) : Type 0 where
+  pub plan : Plan
+  pub count : ℕ
+  pub area : new.area ≡ old.area
+  pub parameters : new.params ≡ old.params
+  pub parameters_are_unplanned : All (IsUnplanned plan) old.params
+  pub read_are_unplanned : OfRead plan λ read. (read < count) × IsUnplanned plan read
+  pub blocks : (block : ℕ) (code : Code)
+      → get_elem? old.blocks block ≡ some code
+      → IsPlanned plan count code
+        × (changed : Code) × (get_elem? new.blocks block ≡ some changed)
+        × IsRecomputed plan count block code changed

@@ -1,0 +1,487 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What the rules say of all of a type's variants, by counting over them.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negative_part, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Layout.Rules use
+    Case, Plan, best_plan, cases_align, discriminants, fields_end, fits_in, has_no_values, largest,
+    last_best, longest_gap, place_in_order, present, round_up, smallest, tag_size, takes_no_room,
+    takes_the_end, with_no_tag, with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Layout.Scalars use niche
+from RattleLanguage.Options use all, only_if, without
+from RattleLanguage.Target use int_align, max_type_size, x86_64
+from RattleTableRuntime.Proofs.Shapes.Cases use
+    IsCase, align_is_small, end_grows, first_align, lists_map, size_by_fields
+from RattleTableRuntime.Proofs.Shapes.Fields use end_after, last_end_is
+from RattleTableRuntime.Proofs.Shapes.Gaps use before_gap, gap_of, longest_gap_is
+from RattleTableRuntime.Proofs.Shapes.Most use
+    Lists, all_at_most, all_by_largest, at_most_most, has_two, largest_is, last_best_at,
+    lists_in_order, lists_nothing, lists_without, most, most_at_most, most_of_more, most_of_none,
+    smallest_is, where_most, without_all, without_others
+from RattleTables.Proofs.Lists use is_inside
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record IsEnum (least : ℕ) (cases : List Case) (count : ℕ) (at : ℕ → Case) : Type 0 where
+  pub has_count : length cases ≡ count
+  pub are_few : count < 2 ^ 32
+  pub is_at : (v : ℕ) → v < count → get_elem? cases v ≡ some (at v)
+  pub has_index : (v : ℕ) → (at v).index ≡ v
+  pub is_case : (v : ℕ) → v < count → IsCase least (at v)
+
+abbrev pub is_absent : Case → Bool
+is_absent case = has_no_values case && all takes_no_room case.extents
+
+-- `fixed` is the size of the tag's type, or zero if it has none.
+abbrev pub plan_of : (fixed : ℕ) → List Case → Plan
+plan_of zero cases = best_plan x86_64 cases
+plan_of (suc size) cases = with_tag_in_front x86_64 cases (suc size)
+
+-- Where a variant's fields begin, if the tag is in those bytes of variant `host`.
+abbrev pub start_beside : (offset size host : ℕ) → Case → ℕ
+start_beside offset size host case =
+    cond (eqb case.index host || leb case.size offset) 0 (round_up (offset + size) case.align)
+
+abbrev pub narrowest_for : (bottom top : ℕ) → ℕ
+narrowest_for bottom top =
+    let fits : ℕ → Bool = λ count.
+      let limit = cond (eqb bottom 0) count (count / 2) in leb bottom limit && ltb top limit in
+    cond (fits (2 ^ 8)) 1 (cond (fits (2 ^ 16)) 2 (cond (fits (2 ^ 32)) 4 8))
+
+mod _ (cases : List Case) (host : Case) (lowest wanted : ℕ) where
+  abbrev pub niche_plan : Plan
+  niche_plan =
+      let gap = host.niche in
+      let left = gap.numbers.size - wanted in
+      let at_end = takes_the_end gap wanted in
+      record {
+        size = round_up host.size (cases_align x86_64 cases);
+        align = cases_align x86_64 cases;
+        start = start_beside gap.bytes.start gap.bytes.size host.index;
+        tag = gap.bytes;
+        tag_of = λ case.
+            only_if (in_range (range lowest wanted) case.index && not (eqb case.index host.index)) (
+              (gap.numbers.start + cond at_end left 0 + case.index - lowest)
+              % 256 ^ gap.bytes.size);
+        untagged = some host.index;
+        niche = niche gap.bytes (range (gap.numbers.start + cond at_end 0 wanted) left);
+      }
+
+  abbrev pub niche_if_it_fits : (guests_fit : Bool) → Option Plan
+  niche_if_it_fits guests_fit =
+      only_if (leb wanted host.niche.numbers.size && guests_fit) niche_plan
+
+abbrev pub better_of : (plain : Plan) → Option Plan → Plan
+better_of plain option = elim option [
+  | some other ↦
+      cond
+        (ltb other.size plain.size
+          || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size)
+        other plain
+  | none ↦ plain
+]
+
+mod _ (at : ℕ → Case) where
+  abbrev pub is_empty : (variant : ℕ) → Bool
+  is_empty v = has_no_values (at v)
+
+  abbrev pub values_in : (variant : ℕ) → ℕ
+  values_in v = cond (is_empty v) 0 1
+
+  abbrev pub end_from : (start variant : ℕ) → ℕ
+  end_from start v = end_after (at v).order (at v).extents start (length (at v).extents)
+
+  abbrev pub size_rank : (size variant : ℕ) → ℕ
+  size_rank size v = cond (eqb (at v).size size) v 0
+
+  abbrev pub present_rank : (except backwards variant : ℕ) → ℕ
+  present_rank except backwards v =
+      cond (is_absent (at v) || eqb v except) 0 (cond (eqb backwards 0) (v + 1) (2 ^ 32 - v))
+
+  abbrev pub magnitude_of : (is_negative variant : ℕ) → ℕ
+  magnitude_of is_negative v = cond (is_empty v) 0 (
+      cond (eqb is_negative 0) (positive_part (at v).discriminant)
+        (negative_part (at v).discriminant))
+
+  abbrev pub tag_among : (numbers variant : ℕ) → ℕ
+  tag_among numbers v = modulo (at v).discriminant numbers
+
+  abbrev pub end_beside : (offset size host variant : ℕ) → ℕ
+  end_beside offset size host v = start_beside offset size host (at v) + (at v).size
+
+pub modulo_fits : (n : ℤ) (numbers : ℕ) → 0 < numbers → modulo n numbers < numbers
+modulo_fits (pos n) _ positive = mod-lt n positive
+modulo_fits (negsuc _) numbers positive = omega
+
+mod _ {least count : ℕ} {cases : List Case} {at : ℕ → Case}
+    (is_enum : IsEnum least cases count at) where
+  lists_cases : Lists cases count (λ _. true) at
+  lists_cases = lists_in_order cases count at is_enum.has_count is_enum.is_at
+
+  at_index : (v : ℕ) (case : Case) → get_elem? cases v ≡ some case → v < count × (case ≡ at v)
+  at_index v case found =
+      let inside : v < count = omega only (is_enum.has_count, is_inside cases v found) in
+      (inside, cc only (found, is_enum.is_at v inside))
+
+  pub largest_case_is : (f : Case → ℕ) → most (λ v. f (at v)) count ≡ largest f cases
+  largest_case_is f = largest_is lists_cases f (λ v. f (at v)) λ _ _. refl
+
+  pub cases_align_is :
+      (max 1 (most (λ v. (at v).align) count) ≡ cases_align x86_64 cases)
+      × 0 < cases_align x86_64 cases
+      × cases_align x86_64 cases ≤ max_type_size x86_64
+  cases_align_is = omega only (largest_case_is λ case. case.align,
+      most_at_most (λ v. (at v).align) count (max_type_size x86_64)
+        λ v inside. omega only (align_is_small (is_enum.is_case v inside)))
+
+  pub inhabited_is : most (values_in at) count ≡ cond (all has_no_values cases) 0 1
+  inhabited_is =
+      largest_case_is (λ case. cond (has_no_values case) 0 1) ∙ all_by_largest has_no_values cases
+
+  -- ## Which variants are present
+
+  abbrev pub HasGuest : (host : ℕ) → Type 0
+  HasGuest host = (v : ℕ) × v < count × (is_absent (at v) || eqb v host ≡ false)
+
+  mod _ (last : ℕ) (is_last : most (present_rank at (2 ^ 32) 0) count ≡ last) where
+    last_is_present : ¬ (last ≡ 0) → last - 1 < count × (is_absent (at (last - 1)) ≡ false)
+    last_is_present positive =
+        let (v, inside, same) =
+          where_most (present_rank at (2 ^ 32) 0) count (omega only (positive, is_last)) in
+        let known : (last - 1 ≡ v) × (is_absent (at v) ≡ false) =
+          by_rank v (is_absent (at v)) (sym is_last ∙ same) in
+        (omega only (known.0, inside), ap (λ i. is_absent (at i)) known.0 ∙ known.1)
+      where
+        by_rank : (v : ℕ) (b : Bool)
+            → last ≡ cond (b || eqb v (2 ^ 32)) 0 (v + 1)
+            → (last - 1 ≡ v) × (b ≡ false)
+        by_rank v b same = grind_qf only (same, positive)
+
+    absent_unless : (except v : ℕ) (case : Case)
+        → most (present_rank at except 0) count ≡ 0
+        → get_elem? cases v ≡ some case
+        → ¬ (v ≡ except)
+        → is_absent case ≡ true
+    absent_unless except v case empty found other =
+        let (inside, same) = at_index v case found in
+        ap is_absent same
+        ∙ by_rank (is_absent (at v))
+            (omega only (empty, at_most_most (present_rank at except 0) count v inside))
+      where
+        by_rank : (b : Bool) → cond (b || eqb v except) 0 (v + 1) ≤ 0 → b ≡ true
+        by_rank b low = grind_qf only (low, other)
+
+    pub none_present : last ≡ 0 → present cases ≡ []
+    none_present empty = without_all is_absent cases λ v case found.
+        absent_unless (2 ^ 32) v case (is_last ∙ empty) found
+          (omega only (is_enum.are_few, (at_index v case found).0))
+
+    pub one_present :
+        ¬ (last ≡ 0)
+        → most (present_rank at (max last 1 - 1) 0) count ≡ 0
+        → last - 1 < count × (present cases ≡ [ at (last - 1) ])
+    one_present positive no_other =
+        let (inside, is_present) = last_is_present positive in
+        (inside,
+          without_others is_absent cases (last - 1) (at (last - 1))
+            (is_enum.is_at (last - 1) inside) is_present
+            λ v case found other.
+              absent_unless (max last 1 - 1) v case no_other found (omega only other))
+
+    pub two_present :
+        ¬ (most (present_rank at (max last 1 - 1) 0) count ≡ 0)
+        → 1 < length (present cases) × ((host : ℕ) → HasGuest host)
+    two_present has_other =
+        let (v, inside, same) =
+          where_most (present_rank at (max last 1 - 1) 0) count (omega only has_other) in
+        let (is_present, differs, positive) =
+          by_rank v (is_absent (at v)) (omega only (inside, is_enum.are_few))
+            (λ empty. has_other (same ∙ empty))
+            (subst (present_rank at (2 ^ 32) 0 v ≤◌) is_last
+              (at_most_most (present_rank at (2 ^ 32) 0) count v inside)) in
+        let (within, last_present) = last_is_present positive in
+        let lists = lists_without is_absent lists_cases in
+        (has_two (present cases) (at v) (at (last - 1)) (lists.has v inside (ap not is_present))
+            (lists.has (last - 1) within (ap not last_present))
+            λ one. differs (
+              sym (is_enum.has_index v)
+              ∙ ap (λ (case : Case). case.index) one
+              ∙ is_enum.has_index (last - 1)),
+          λ host. elim (ℕ_discrete v host) [
+            | yes is_host ↦ (last - 1, within,
+                guest (last - 1) host _ last_present (omega only (is_host, differs)))
+            | no is_guest ↦ (v, inside, guest v host _ is_present is_guest)
+          ])
+      where
+        by_rank : (v : ℕ) (b : Bool)
+            → v < 2 ^ 32
+            → ¬ (cond (b || eqb v (max last 1 - 1)) 0 (v + 1) ≡ 0)
+            → cond (b || eqb v (2 ^ 32)) 0 (v + 1) ≤ last
+            → (b ≡ false) × ¬ (v ≡ last - 1) × ¬ (last ≡ 0)
+        by_rank v b few ranked low = grind_qf only (few, ranked, low)
+
+        guest : (v host : ℕ) (b : Bool) → b ≡ false → ¬ (v ≡ host) → b || eqb v host ≡ false
+        guest v host b is_present other = grind_qf only (is_present, other)
+
+  -- ## A tag in front
+
+  lists_discriminants :
+      Lists (discriminants x86_64 cases) count (λ v. not (is_empty at v)) λ v. (at v).discriminant
+  lists_discriminants =
+      lists_map (λ (case : Case). case.discriminant) (lists_without has_no_values lists_cases)
+
+  swapped : (b : Bool) (n : ℕ) → cond b 0 n ≡ cond (not b) n 0
+  swapped true _ = refl
+  swapped false _ = refl
+
+  pub tag_size_is :
+      let size = narrowest_for (most (magnitude_of at 1) count) (most (magnitude_of at 0) count) in
+      let room = 32 - most (λ v. 32 - first_align (at v)) count in
+      tag_size x86_64 cases ≡ cond (leb room 16) (max size (min room 8)) size
+  tag_size_is =
+      let numbers = discriminants x86_64 cases in
+      let is_size =
+        narrowest (fits_in 1 numbers) (fits_in 2 numbers) (fits_in 4 numbers)
+        ∙ sym (
+            ap₂ narrowest_for
+              (largest_is lists_discriminants negative_part (magnitude_of at 1)
+                λ v _. swapped (is_empty at v) _)
+              (largest_is lists_discriminants positive_part (magnitude_of at 0)
+                λ v _. swapped (is_empty at v) _)) in
+      let is_room : smallest first_align 32 cases ≡ 32 - most (λ v. 32 - first_align (at v)) count =
+        omega only
+          (smallest_is lists_cases first_align 32 32 (λ v. 32 - first_align (at v)) λ _ _. refl,
+            at_most_limit cases) in
+      ap₂ widened is_room is_size
+      ∙ on_x86_64 (32 - most (λ v. 32 - first_align (at v)) count)
+          (narrowest_for (most (magnitude_of at 1) count) (most (magnitude_of at 0) count))
+    where
+      narrowest : (a b c : Bool)
+          → smallest
+              (λ (size : ℕ). size)
+              8
+              (let last : List ℕ = cond (not c) [] [ 4 ] in
+                let rest = cond (not b) last (2 ∷ last) in cond (not a) rest (1 ∷ rest))
+            ≡ cond a 1 (cond b 2 (cond c 4 8))
+      narrowest = elim [
+        | true ↦ elim [
+          | true ↦ elim [ true ↦ refl | false ↦ refl ]
+          | false ↦ elim [ true ↦ refl | false ↦ refl ]
+        ]
+        | false ↦ elim [
+          | true ↦ elim [ true ↦ refl | false ↦ refl ]
+          | false ↦ elim [ true ↦ refl | false ↦ refl ]
+        ]
+      ]
+
+      at_most_limit : (list : List Case) → smallest first_align 32 list ≤ 32
+      at_most_limit [] = omega
+      at_most_limit (_ ∷ rest) = omega only (at_most_limit rest)
+
+      widened : (room size : ℕ) → ℕ
+      widened room size =
+          cond (leb room 16 && eqb (int_align x86_64 room) room) (max size (min room 8)) size
+
+      on_x86_64 :
+          (room size : ℕ) → widened room size ≡ cond (leb room 16) (max size (min room 8)) size
+      on_x86_64 room size = grind_qf
+
+  pub last_byte_is : (start : ℕ)
+      → min (2 ^ 63) (max start (most (λ v. min (end_from at start v) (2 ^ 63)) count))
+        ≡ min (2 ^ 63) (
+            max start (
+              largest
+                (λ (case : Case). fields_end (place_in_order case.order start case.extents))
+                cases))
+  last_byte_is start =
+      up_to count omega
+      ∙ ap (λ n. min (2 ^ 63) (max start n))
+          (largest_case_is λ case. fields_end (place_in_order case.order start case.extents))
+    where
+      up_to : (n : ℕ)
+          → n ≤ count
+          → min (2 ^ 63) (max start (most (λ v. min (end_from at start v) (2 ^ 63)) n))
+            ≡ min (2 ^ 63) (
+                max start
+                  (most (λ v. fields_end (place_in_order (at v).order start (at v).extents)) n))
+      up_to zero _ = rw (most_of_none, most_of_none)
+      up_to (suc v) inside =
+          rw (most_of_more, most_of_more)
+            (omega only (up_to v (omega only inside),
+              last_end_is (at v).order (at v).extents (is_enum.is_case v inside).is_order start))
+
+  mod _ (numbers : ℕ) where
+    abbrev pub front_gap : Range
+    front_gap =
+        longest_gap numbers
+          (map (λ (discriminant : ℤ). modulo discriminant numbers) (discriminants x86_64 cases))
+
+    pub gap_of_no_tags : most (values_in at) count ≡ 0 → front_gap ≡ range 1 (numbers - 1)
+    gap_of_no_tags empty =
+        ap
+          (λ list.
+            longest_gap numbers (map (λ (discriminant : ℤ). modulo discriminant numbers) list))
+          (lists_nothing _ lists_discriminants λ v inside kept.
+            grind_qf only (kept, empty, at_most_most (values_in at) count v inside))
+
+    pub gap_of_tags :
+        0 < numbers
+        → ¬ (most (values_in at) count ≡ 0)
+        → let gap = most (gap_of numbers count (is_empty at) (tag_among at numbers)) count in
+          let before = before_gap numbers count (is_empty at) (tag_among at numbers) gap in
+          (front_gap ≡ range ((before + 1) % numbers) gap) × before < numbers
+    gap_of_tags positive inhabited =
+        let (v, inside, same) = where_most (values_in at) count (omega only inhabited) in
+        longest_gap_is numbers count (is_empty at) (tag_among at numbers) _
+          (lists_map (λ (discriminant : ℤ). modulo discriminant numbers) lists_discriminants)
+          (λ i. modulo_fits (at i).discriminant numbers positive) v inside
+          (grind_qf only (same, inhabited))
+
+  -- ## A tag in a niche
+
+  pub host_is :
+      0 < count
+      → let size = most (λ v. (at v).size) count in
+        let host = most (size_rank at size) count in
+        host < count
+        × ((at host).size ≡ size)
+        × (last_best (λ (case : Case). case.size) cases ≡ some (at host))
+  host_is positive =
+      let size = most (λ v. (at v).size) count in
+      let host = most (size_rank at size) count in
+      let (one, inside, has_size) = where_most (λ v. (at v).size) count (omega only positive) in
+      let (last, within, is_last) = where_most (size_rank at size) count (omega only positive) in
+      let known : host < count × ((at host).size ≡ size) =
+        grind_qf only
+          (inside, within, has_size, is_last, at_most_most (size_rank at size) count one inside) in
+      (known.0, known.1,
+        last_best_at (λ (case : Case). case.size) cases host (at host) (is_enum.is_at host known.0)
+          λ v case found.
+            let (below, same) = at_index v case found in
+            grind_qf only (known.1, ap (λ (it : Case). it.size) same,
+              at_most_most (λ i. (at i).size) count v below,
+              at_most_most (size_rank at size) count v below))
+
+  pub niche_plan_is : (host : ℕ)
+      → last_best (λ (case : Case). case.size) cases ≡ some (at host)
+      → HasGuest host
+      → let lowest = 2 ^ 32 - most (present_rank at host 1) count in
+        let end = most (present_rank at host 0) count in
+        let bytes = (at host).niche.bytes in
+        (most (present_rank at host 1) count ≤ 2 ^ 32 × lowest < end)
+        × (with_tag_in_niche x86_64 cases
+            ≡ niche_if_it_fits cases (at host) lowest (end - lowest) (
+                leb
+                  (most (end_beside at bytes.start bytes.size (at host).index) count)
+                  (round_up (at host).size (cases_align x86_64 cases))))
+  niche_plan_is host is_host (one, inside, is_guest) =
+      let guests =
+        map (λ (case : Case). case.index)
+          (without (λ (case : Case). eqb case.index (at host).index) (present cases)) in
+      let lists =
+        lists_map (λ (case : Case). case.index)
+          (lists_without (λ (case : Case). eqb case.index (at host).index)
+            (lists_without is_absent lists_cases)) in
+      let ranks : (f : ℕ → ℕ) (v : ℕ)
+          → cond (is_absent (at v) || eqb v host) 0 (f v)
+            ≡ cond (not (is_absent (at v)) && not (eqb (at v).index (at host).index))
+                (f (at v).index) 0 =
+        λ f v.
+          same_rank f (is_absent (at v)) v _ _ (is_enum.has_index v) (is_enum.has_index host) in
+      let ranked : (backwards : ℕ)
+          → cond (eqb backwards 0) (one + 1) (2 ^ 32 - one)
+            ≤ most (present_rank at host backwards) count =
+        λ backwards.
+          subst
+            (λ b.
+              cond b 0 (cond (eqb backwards 0) (one + 1) (2 ^ 32 - one))
+              ≤ most (present_rank at host backwards) count)
+            is_guest (at_most_most (present_rank at host backwards) count one inside) in
+      let is_lowest : smallest (λ n. n) (length cases) guests
+          ≡ 2 ^ 32 - most (present_rank at host 1) count =
+        omega only (inside, is_enum.has_count, is_enum.are_few, ranked 1,
+          smallest_is lists (λ n. n) (length cases) (2 ^ 32) (present_rank at host 1)
+            λ v _. ranks (λ n. 2 ^ 32 - n) v) in
+      let is_end : largest (λ n. n) guests + 1 ≡ most (present_rank at host 0) count =
+        omega only (ranked 0, one_more guests,
+          largest_is lists (λ n. n + 1) (present_rank at host 0) λ v _. ranks (λ n. n + 1) v) in
+      let ends : Case → ℕ = λ case.
+        start_beside (at host).niche.bytes.start (at host).niche.bytes.size (at host).index case
+        + case.size in
+      let size = round_up (at host).size (cases_align x86_64 cases) in
+      let fit = all_at_most ends size cases ∙ ap (λ n. leb n size) (sym (largest_case_is ends)) in
+      ((most_at_most (present_rank at host 1) count (2 ^ 32) λ v _. small_rank v _,
+          omega only (ranked 0, ranked 1)),
+        rw is_host
+          λ j. niche_if_it_fits cases (at host) (is_lowest j) (is_end j - is_lowest j) (fit j))
+    where
+      same_rank : (f : ℕ → ℕ) (b : Bool) (v index own : ℕ)
+          → index ≡ v
+          → own ≡ host
+          → cond (b || eqb v host) 0 (f v) ≡ cond (not b && not (eqb index own)) (f index) 0
+      same_rank f b v index own is_v is_own = grind_qf only (is_v, is_own)
+
+      small_rank : (v : ℕ) (b : Bool) → cond b 0 (2 ^ 32 - v) ≤ 2 ^ 32
+      small_rank v true = omega only inside
+      small_rank v false = omega only inside
+
+      one_more : (list : List ℕ) → max 1 (largest (λ n. n + 1) list) ≡ largest (λ n. n) list + 1
+      one_more [] = refl
+      one_more (_ ∷ rest) = omega only (one_more rest)
+
+  -- ## Every plan has room for each variant's fields
+
+  pub has_room_for : (fixed v : ℕ) → v < count → end_from at 0 v ≤ (plan_of fixed cases).size
+  has_room_for fixed v inside = elim fixed as (λ n. Fits (plan_of n cases)) [
+    | zero ↦
+        either (leb (length (present cases)) 1) (with_no_tag x86_64 cases) _
+          (omega only (is_largest, largest_case_is λ case. case.size))
+          (better (with_tag_in_niche x86_64 cases) in_niche)
+    | suc size ↦ in_front (suc size)
+  ]
+    where
+      Fits : Plan → Type 0
+      Fits plan = end_from at 0 v ≤ plan.size
+
+      is_largest : end_from at 0 v ≤ most (λ i. (at i).size) count
+      is_largest = omega only (size_by_fields (is_enum.is_case v inside),
+          at_most_most (λ i. (at i).size) count v inside)
+
+      either : (b : Bool) (one other : Plan) → Fits one → Fits other → Fits (cond b one other)
+      either true _ _ fits _ = fits
+      either false _ _ _ fits = fits
+
+      in_front : (size : ℕ) → Fits (with_tag_in_front x86_64 cases size)
+      in_front size =
+          let ends : Case → ℕ = λ case. fields_end (place_in_order case.order size case.extents) in
+          omega only
+            (end_grows (is_enum.is_case v inside) size (length (at v).extents) (omega only inside),
+              last_end_is (at v).order (at v).extents (is_enum.is_case v inside).is_order size,
+              largest_case_is ends, at_most_most (λ i. ends (at i)) count v inside)
+
+      AllFit : Option Plan → Type 0
+      AllFit (some plan) = Fits plan
+      AllFit none = Unit
+
+      if_any : (b : Bool) (plan : Plan) → Fits plan → AllFit (only_if b plan)
+      if_any true _ fits = fits
+      if_any false _ _ = tt
+
+      in_niche : AllFit (with_tag_in_niche x86_64 cases)
+      in_niche =
+          let (_, has_size, is_host) = host_is (omega only inside) in
+          rw is_host (if_any _ _ (omega only (has_size, is_largest)))
+
+      better : (other : Option Plan)
+          → AllFit other
+          → Fits (better_of (with_tag_in_front x86_64 cases (tag_size x86_64 cases)) other)
+      better (some plan) fits = either _ plan _ fits (in_front (tag_size x86_64 cases))
+      better none _ = in_front (tag_size x86_64 cases)

@@ -1,0 +1,783 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The search for rows that do the same work on neighboring halves.
+
+use crate::kinds::Kind;
+use crate::names::{HIGH_TWICE, packs};
+use crate::reading::{depth_of, insts_of, reads_of, writes_of};
+use crate::row_kinds::{is_havoc, may_store, stays, touches_memory, vector_dst, vector_src};
+use crate::walk::alone::is_zeroing;
+use crate::{How, NO_LOC, Role, Tables, as_row, at_row, follows, meet, put, read, walk_end};
+use ids::Signatures;
+use machine::{FloatUn, Vreg, Width};
+use wide_low::{BLOCKS, Loc, Term};
+use wide_x64_low::{FIRST_VIRTUAL, Func, Inst};
+use x64::{Cond, FloatLaneOp, LaneOp, Long, Op, PackedOp, Whole, Xm};
+use x64_halves::Seat;
+use x64_support::same_whole;
+
+/// A row's partner stands fewer than this many rows after it.
+const DISTANCE_LIMIT: usize = 24;
+
+/// The low word of the result comes from the first operand and the high word from the second.
+fn crosses(by: Whole) -> bool {
+    match by {
+        Whole::Packed { op } => packs(op),
+        Whole::Lanes { op, w } => {
+            (op == LaneOp::UnpackLow || op == LaneOp::UnpackHigh) && w == Width::W64
+        }
+        Whole::Floats { .. } | Whole::Align { .. } | Whole::ShiftBy { .. } => false,
+        Whole::ShiftAll { .. } | Whole::Spread { .. } | Whole::Clmul { .. } => false,
+    }
+}
+
+fn zips(low: Whole, high: Whole) -> bool {
+    if let Whole::Lanes {
+        op: LaneOp::UnpackLow,
+        w,
+    } = low
+    {
+        if let Whole::Lanes {
+            op: LaneOp::UnpackHigh,
+            w: w2,
+        } = high
+        {
+            return w == w2 && w != Width::W64;
+        }
+    }
+    false
+}
+
+fn zips_low(by: Whole) -> bool {
+    match by {
+        Whole::Lanes { op, w } => op == LaneOp::UnpackLow && w != Width::W64,
+        _ => false,
+    }
+}
+
+/// On 256 bits it is no operation on each half: it gives 128 bits, takes one count for all its
+/// lanes, or has no form above 128 bits.
+fn halves(by: Whole) -> bool {
+    match by {
+        Whole::Packed { op } => op == PackedOp::Cvtpd2ps || op == PackedOp::Cvttpd2dq,
+        Whole::ShiftAll { .. } | Whole::Spread { .. } | Whole::Clmul { .. } => true,
+        _ => false,
+    }
+}
+
+fn extends(by: Whole) -> bool {
+    match by {
+        Whole::Lanes { op, .. } => op == LaneOp::Extend,
+        Whole::Packed { op } => op == PackedOp::Cvtps2pd || op == PackedOp::Cvtdq2pd,
+        _ => false,
+    }
+}
+
+/// Whether it divides floats or takes their roots.
+pub fn is_slow(by: Whole) -> bool {
+    matches!(
+        by,
+        Whole::Floats {
+            op: FloatLaneOp::Div | FloatLaneOp::Of { op: FloatUn::Sqrt },
+            ..
+        }
+    )
+}
+
+fn loops_back(term: Term<Cond>, b: usize) -> bool {
+    match term {
+        Term::Jcc { yes, no, .. } => yes.id as usize == b || no.id as usize == b,
+        _ => false,
+    }
+}
+
+/// The fewest operations for which a block outside loops is searched. Fewer do not pay for the
+/// `vzeroupper` and the wider moves that the function then needs.
+const MIN_STRAIGHT: u32 = 12;
+
+/// The fewest vector stores for which any block is searched: a copy of 64 bytes takes half the
+/// lines, which pays for a `vzeroupper`.
+const MIN_STORES: u32 = 4;
+
+/// The fewest vector operations for each call in a block that calls. Each call needs its upper
+/// halves cleared first.
+const MIN_FOR_CALL: u32 = 24;
+
+/// Whether pairs may start all over the block. It has several vector stores. Or else one that calls
+/// does much vector work for each call, another in a loop does vector work or jumps to itself, and
+/// outside loops it does much vector work or takes the top bits of 32 bytes.
+pub fn takes_seeds(f: &Func, b: usize) -> bool {
+    let insts = insts_of(f, b);
+    let mut works: u32 = 0;
+    let mut stores: u32 = 0;
+    let mut calls: u32 = 0;
+    let mut signs = false;
+    for i in insts.first as usize..insts.first as usize + insts.len as usize {
+        match at_row(f, i) {
+            Inst::Call { .. } => calls = calls.saturating_add(1),
+            Inst::Op {
+                op: Op::Long {
+                    op: Long::Signs { w: Width::W8, .. },
+                },
+            } => {
+                signs = true;
+                works = works.saturating_add(1);
+            }
+            Inst::Op {
+                op: Op::Vector {
+                    by,
+                    first,
+                    src: Xm::Xmm { xmm },
+                    ..
+                },
+            } if is_zeroing(by, first, xmm) => {}
+            Inst::Op {
+                op: Op::Vector { .. } | Op::Long { .. } | Op::MixLanes { .. },
+            } => works = works.saturating_add(1),
+            Inst::Op {
+                op: Op::VecStore { .. },
+            } => stores = stores.saturating_add(1),
+            _ => {}
+        }
+    }
+    if stores >= MIN_STORES {
+        return true;
+    }
+    if calls > 0 {
+        return works / calls >= MIN_FOR_CALL;
+    }
+    if depth_of(f, b) == 0 {
+        return signs || works >= MIN_STRAIGHT;
+    }
+    works > 0 || (b < BLOCKS && loops_back(f.blocks[b].term, b))
+}
+
+/// Whether such a block loads, stores, widens or shuffles a vector, or with `hands` works on lanes.
+pub fn has_seed(hands: bool, f: &Func) -> bool {
+    for b in 0..f.nblocks {
+        if takes_seeds(f, b) {
+            let insts = insts_of(f, b);
+            for i in insts.first as usize..insts.first as usize + insts.len as usize {
+                match at_row(f, i) {
+                    Inst::Op {
+                        op: Op::VecLoad { .. },
+                    }
+                    | Inst::Op {
+                        op: Op::VecStore { .. }
+                        | Op::Vector {
+                            by: Whole::Packed {
+                                op: PackedOp::Pshufb,
+                            }
+                            | Whole::Lanes {
+                                op: LaneOp::UnpackHigh | LaneOp::Extend,
+                                ..
+                            },
+                            ..
+                        },
+                    } => return true,
+                    Inst::Op {
+                        op: Op::Pshufd { order, .. },
+                    } if order == HIGH_TWICE => return true,
+                    Inst::Op {
+                        op: Op::Vector { by, .. },
+                    } if is_slow(by) => return true,
+                    Inst::Op {
+                        op: Op::MixLanes { .. } | Op::Vector { .. },
+                    } if hands => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+impl Tables {
+    fn may_seat(&self, x: Vreg, y: Vreg) -> bool {
+        x.n != y.n
+            && x.n >= FIRST_VIRTUAL
+            && y.n >= FIRST_VIRTUAL
+            && self.is_alone(x)
+            && self.is_alone(y)
+    }
+
+    fn fits(&self, x: Vreg, y: Vreg) -> bool {
+        self.are_halves(x, y) || self.may_seat(x, y)
+    }
+
+    /// As sources: halves, one register, or two that may become halves.
+    fn serves(&self, x: Vreg, y: Vreg) -> bool {
+        self.fits(x, y) || (x.n == y.n && x.n >= FIRST_VIRTUAL)
+    }
+
+    pub fn seat(&mut self, x: Vreg, y: Vreg) {
+        if self.may_seat(x, y) {
+            put(
+                &mut self.check.seats.of,
+                x.n as usize,
+                Seat::Low { high: y.n },
+            );
+            put(
+                &mut self.check.seats.of,
+                y.n as usize,
+                Seat::High { low: x.n },
+            );
+        }
+    }
+
+    /// Whether a shuffle alone writes `y`, with the high word of `x`.
+    pub fn is_high_word(&self, f: &Func, x: Vreg, y: Vreg) -> bool {
+        if read(&self.defs, y.n as usize, 0) != 1 {
+            return false;
+        }
+        match at_row(f, read(&self.last, y.n as usize, 0) as usize) {
+            Inst::Op {
+                op: Op::Pshufd { src, order, .. },
+            } => src.n == x.n && order == HIGH_TWICE,
+            _ => false,
+        }
+    }
+
+    /// Whether both rows add to one number in all lanes, as a loop does that puts its counter there.
+    fn counts_on(&self, f: &Func, by: Whole, a: Vreg, a2: Vreg) -> bool {
+        let Whole::Lanes {
+            op: LaneOp::Add,
+            ..
+        } = by
+        else {
+            return false;
+        };
+        a.n == a2.n && self.is_alone(a) && self.is_spread(f, a)
+    }
+
+    fn vectors(&self, f: &Func, seeds: bool, first: Op, second: Op) -> Option<How> {
+        if let Op::Vector {
+            by,
+            dst,
+            first: a,
+            src: Xm::Xmm { xmm: b },
+        } = first
+        {
+            if let Op::Vector {
+                by: by2,
+                dst: dst2,
+                first: a2,
+                src: Xm::Xmm { xmm: b2 },
+            } = second
+            {
+                if !self.fits(dst, dst2) {
+                    return None;
+                }
+                let wanted = self.are_halves(dst, dst2);
+                if zips(by, by2) && a.n == a2.n && b.n == b2.n && (seeds || wanted) {
+                    return Some(How::Zip);
+                }
+                if !same_whole(by, by2) {
+                    return None;
+                }
+                if zips_low(by) && self.is_high_word(f, a, a2) && (seeds || wanted) {
+                    if self.is_zero(f, b) && self.is_zero(f, b2) {
+                        return Some(How::Zip);
+                    }
+                }
+                if halves(by) {
+                    return None;
+                }
+                if extends(by) {
+                    let is_pair = self.is_high_word(f, b, b2) && (seeds || wanted);
+                    return if is_pair { Some(How::Extend) } else { None };
+                }
+                if crosses(by) && self.are_halves(a, b) && self.are_halves(a2, b2) {
+                    return Some(How::Cross);
+                }
+                if let Whole::Align { .. } = by {
+                    // Two slides over three registers. `both` joins their two low sources.
+                    if b2.n == a.n && self.are_halves(a, a2) {
+                        return Some(How::Same);
+                    }
+                }
+                let led = wanted
+                    || self.are_halves(a, a2)
+                    || self.are_halves(b, b2)
+                    || (seeds && is_slow(by))
+                    || (seeds && (self.counts_on(f, by, a, a2) || self.counts_on(f, by, b, b2)));
+                if led && self.serves(a, a2) && self.serves(b, b2) {
+                    return Some(How::Same);
+                }
+            }
+        }
+        None
+    }
+
+    fn led(&self, dst: Vreg, dst2: Vreg, src: Vreg, src2: Vreg) -> bool {
+        let led = self.are_halves(dst, dst2) || self.are_halves(src, src2);
+        led && self.fits(dst, dst2) && self.serves(src, src2)
+    }
+
+    fn ops(&self, f: &Func, seeds: bool, first: Op, second: Op) -> Option<How> {
+        let same = match first {
+            Op::Vector { .. } => return self.vectors(f, seeds, first, second),
+            Op::VecLoad { dst, src } => match second {
+                Op::VecLoad {
+                    dst: dst2,
+                    src: src2,
+                } => {
+                    follows(src, src2)
+                        && self.fits(dst, dst2)
+                        && (seeds || self.are_halves(dst, dst2))
+                }
+                _ => false,
+            },
+            Op::VecStore { dst, src } => match second {
+                Op::VecStore {
+                    dst: dst2,
+                    src: src2,
+                } => {
+                    let sit = self.are_halves(src, src2) || self.are_halves(src2, src);
+                    follows(dst, dst2) && (sit || (seeds && self.serves(src, src2)))
+                }
+                _ => false,
+            },
+            Op::ShiftLanes {
+                op,
+                w,
+                dst,
+                src,
+                count,
+            } => match second {
+                Op::ShiftLanes {
+                    op: op2,
+                    w: w2,
+                    dst: dst2,
+                    src: src2,
+                    count: count2,
+                } => op == op2 && w == w2 && count == count2 && self.led(dst, dst2, src, src2),
+                _ => false,
+            },
+            Op::Pshufd { dst, src, order } => match second {
+                Op::Pshufd {
+                    dst: dst2,
+                    src: src2,
+                    order: order2,
+                } => order == order2 && self.led(dst, dst2, src, src2),
+                _ => false,
+            },
+            Op::MixLanes {
+                f,
+                dst,
+                first: a,
+                src: Xm::Xmm { xmm: b },
+            } => match second {
+                Op::MixLanes {
+                    f: f2,
+                    dst: dst2,
+                    first: a2,
+                    src: Xm::Xmm { xmm: b2 },
+                } => {
+                    let led = self.are_halves(dst, dst2)
+                        || self.are_halves(a, a2)
+                        || self.are_halves(b, b2);
+                    f == f2
+                        && self.fits(dst, dst2)
+                        && self.serves(a, a2)
+                        && self.serves(b, b2)
+                        && (seeds || led)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if same { Some(How::Same) } else { None }
+    }
+
+    /// How the rows join, in their order or, where they touch no memory, in the other. A line that
+    /// gets an arm in `in_order` or `ops` needs a kind in `kinds::kind_of`, or it is never asked
+    /// for.
+    fn how(&self, f: &Func, seeds: bool, first: Inst, second: Inst) -> Option<How> {
+        if let Some(how) = self.in_order(f, seeds, first, second) {
+            return Some(how);
+        }
+        if touches_memory(first) {
+            return None;
+        }
+        match self.in_order(f, false, second, first) {
+            Some(How::Same) => Some(How::Swapped),
+            _ => None,
+        }
+    }
+
+    fn in_order(&self, f: &Func, seeds: bool, first: Inst, second: Inst) -> Option<How> {
+        match first {
+            Inst::Op { op } => match second {
+                Inst::Op { op: other } => self.ops(f, seeds, op, other),
+                _ => None,
+            },
+            Inst::Move {
+                dst: Loc::Xmm { xmm: dst },
+                src: Loc::Xmm { xmm: src },
+            } => match second {
+                Inst::Move {
+                    dst: Loc::Xmm { xmm: dst2 },
+                    src: Loc::Xmm { xmm: src2 },
+                } => {
+                    if self.led(dst, dst2, src, src2) {
+                        Some(How::Same)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            Inst::Havoc {
+                dst: Loc::Xmm { xmm },
+            } => match second {
+                Inst::Havoc {
+                    dst: Loc::Xmm { xmm: other },
+                } => {
+                    if self.are_halves(xmm, other) {
+                        Some(How::Same)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether row `k` reads or writes what row `i` writes, or, unless `k` is `i`'s partner, writes
+    /// what `i` reads.
+    fn depends(
+        &mut self,
+        f: &Func,
+        sigs: &Signatures,
+        i: usize,
+        k: usize,
+        is_partner: bool,
+    ) -> bool {
+        writes_of(sigs, &at_row(f, i), &mut self.a);
+        reads_of(sigs, &at_row(f, k), &mut self.b);
+        if meet(&self.a, &self.b) {
+            return true;
+        }
+        writes_of(sigs, &at_row(f, k), &mut self.b);
+        if meet(&self.a, &self.b) {
+            return true;
+        }
+        reads_of(sigs, &at_row(f, i), &mut self.a);
+        !is_partner && meet(&self.a, &self.b)
+    }
+
+    /// Whether row `i` may move down to row `j`. With `hopes`, a single vector row between is taken
+    /// to move down too, since a later round may pair it.
+    fn may_wait(&mut self, f: &Func, sigs: &Signatures, i: usize, j: usize, hopes: bool) -> bool {
+        let stores = may_store(at_row(f, i));
+        let loads = touches_memory(at_row(f, i));
+        for k in i.saturating_add(1)..j {
+            let inst = at_row(f, k);
+            if let Inst::Call { .. } = inst {
+                return false;
+            }
+            if stores || (loads && (vector_dst(inst).is_none() || is_havoc(inst) || stays(inst))) {
+                return false;
+            }
+            let waits = match read(&self.roles, k, Role::Single) {
+                Role::First { second } => second as usize > j,
+                Role::Single => hopes && vector_dst(inst).is_some() && !stays(inst),
+                Role::Second { .. } => false,
+                Role::Lent => true,
+            };
+            if !waits && self.depends(f, sigs, i, k, false) {
+                return false;
+            }
+        }
+        !self.depends(f, sigs, i, j, true)
+    }
+
+    fn take(&mut self, one: Inst, other: Inst, how: How) {
+        let (first, second) = match how {
+            How::Swapped => (other, one),
+            _ => (one, other),
+        };
+        if let Some(x) = vector_dst(first) {
+            if let Some(y) = vector_dst(second) {
+                self.seat(x, y);
+            }
+        }
+        if let How::Cross | How::Zip | How::Extend = how {
+            return;
+        }
+        if let Inst::Op {
+            op: Op::Vector {
+                first: a,
+                src: Xm::Xmm { xmm: b },
+                ..
+            },
+        } = first
+        {
+            if let Inst::Op {
+                op: Op::Vector {
+                    first: a2,
+                    src: Xm::Xmm { xmm: b2 },
+                    ..
+                },
+            } = second
+            {
+                self.seat(a, a2);
+                self.seat(b, b2);
+            }
+        }
+        if let Inst::Op {
+            op: Op::MixLanes {
+                first: a,
+                src: Xm::Xmm { xmm: b },
+                ..
+            },
+        } = first
+        {
+            if let Inst::Op {
+                op: Op::MixLanes {
+                    first: a2,
+                    src: Xm::Xmm { xmm: b2 },
+                    ..
+                },
+            } = second
+            {
+                self.seat(a, a2);
+                self.seat(b, b2);
+            }
+        }
+        if let Some(x) = vector_src(first) {
+            if let Some(y) = vector_src(second) {
+                self.seat(x, y);
+            }
+        }
+    }
+
+    /// Seats again what each pair reads and writes.
+    pub fn seat_again(&mut self, f: &Func) {
+        for j in 0..f.ninsts {
+            if let Role::Second { first, how } = read(&self.roles, j, Role::Single) {
+                let one = at_row(f, first as usize);
+                self.take(one, at_row(f, j), how);
+            }
+        }
+    }
+
+    /// Whether the first operation that reads what the row loads widens it.
+    pub fn feeds_zip(&mut self, f: &Func, sigs: &Signatures, row: usize, end: usize) -> bool {
+        let Inst::Op {
+            op: Op::VecLoad { dst, .. },
+        } = at_row(f, row)
+        else {
+            return false;
+        };
+        self.b.len = 0;
+        self.b.vector(dst);
+        let from = row.saturating_add(1);
+        for k in from..walk_end(from, end) {
+            reads_of(sigs, &at_row(f, k), &mut self.a);
+            if meet(&self.a, &self.b) {
+                return match at_row(f, k) {
+                    Inst::Op {
+                        op: Op::Vector {
+                            by: Whole::Lanes { op, w },
+                            ..
+                        },
+                    } => op == LaneOp::Extend || (op == LaneOp::UnpackLow && w != Width::W64),
+                    _ => false,
+                };
+            }
+            writes_of(sigs, &at_row(f, k), &mut self.a);
+            if meet(&self.a, &self.b) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn is_single(&self, row: usize) -> bool {
+        match read(&self.roles, row, Role::Single) {
+            Role::Single => true,
+            _ => false,
+        }
+    }
+
+    fn pair(&mut self, i: usize, j: usize, how: How) {
+        put(&mut self.roles, i, Role::First { second: as_row(j) });
+        let first = as_row(i);
+        put(&mut self.roles, j, Role::Second { first, how });
+    }
+
+    /// Pairs row `i` with the first row up to `last` that can be its partner, if there is one.
+    fn find_partner(
+        &mut self,
+        f: &Func,
+        sigs: &Signatures,
+        i: usize,
+        last: usize,
+        seeds: bool,
+    ) -> bool {
+        let kind = read(&self.kinds, i, Kind::Other);
+        if kind == Kind::Other || kind == Kind::Half || !self.is_single(i) {
+            return false;
+        }
+        for j in i.saturating_add(1)..last {
+            if read(&self.kinds, j, Kind::Other) == kind && self.is_single(j) {
+                self.try_pair(f, sigs, i, j, seeds);
+                if !self.is_single(i) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn try_pair(&mut self, f: &Func, sigs: &Signatures, i: usize, j: usize, seeds: bool) {
+        let one = at_row(f, i);
+        let other = at_row(f, j);
+        if let Some(how) = self.how(f, seeds, one, other) {
+            if self.may_wait(f, sigs, i, j, true) {
+                self.take(one, other, how);
+                self.pair(i, j, how);
+            }
+        }
+    }
+
+    /// Pairs spread from row to row, so every second round goes `back` from the block's end.
+    /// Returns whether it found one.
+    pub fn find(&mut self, f: &Func, sigs: &Signatures, b: usize, sows: bool, back: bool) -> bool {
+        let mut found = false;
+        let seeds = sows && read(&self.seeds, b, false);
+        let first = insts_of(f, b).first as usize;
+        let end = first + insts_of(f, b).len as usize;
+        for k in first..end {
+            let i = if back { end - 1 - (k - first) } else { k };
+            let last = if end < i + DISTANCE_LIMIT {
+                end
+            } else {
+                i + DISTANCE_LIMIT
+            };
+            let hands = sows && read(&self.handed, i, false);
+            found |= self.find_partner(f, sigs, i, last, seeds || hands);
+        }
+        found
+    }
+
+    /// Marks each insert that the block came with, and seats its sources where pairs may start.
+    pub fn mark_lent(&mut self, f: &Func, b: usize) {
+        let seeds = read(&self.seeds, b, false);
+        let insts = insts_of(f, b);
+        for i in insts.first as usize..insts.first as usize + insts.len as usize {
+            if let Inst::Op {
+                op: Op::Long {
+                    op: Long::Insert { first, src, .. },
+                },
+            } = at_row(f, i)
+            {
+                if seeds {
+                    self.seat(first, src);
+                }
+                put(&mut self.roles, i, Role::Lent);
+            }
+        }
+    }
+
+    fn note_used(&mut self, x: Vreg, y: Vreg) {
+        if self.are_halves(x, y) {
+            put(&mut self.charged, x.n as usize, true);
+        }
+    }
+
+    /// Notes the halves that the two lists name at one place.
+    fn note_listed(&mut self) {
+        for k in 0..self.a.len {
+            if let Loc::Xmm { xmm: x } = read(&self.a.locs, k, NO_LOC) {
+                if let Loc::Xmm { xmm: y } = read(&self.b.locs, k, NO_LOC) {
+                    self.note_used(x, y);
+                    self.note_used(y, x);
+                }
+            }
+        }
+    }
+
+    /// Parts the halves that no pair writes together, but keeps those that two single loads fill.
+    pub fn part_idle(&mut self, f: &Func, sigs: &Signatures) {
+        for r in 0..f.nxmms {
+            put(&mut self.charged, r as usize, false);
+        }
+        for j in 0..f.ninsts {
+            if let Role::Second { first, .. } = read(&self.roles, j, Role::Single) {
+                writes_of(sigs, &at_row(f, first as usize), &mut self.a);
+                writes_of(sigs, &at_row(f, j), &mut self.b);
+                self.note_listed();
+            }
+        }
+        for r in 0..f.nxmms {
+            if let Seat::Low { high } = read(&self.check.seats.of, r as usize, Seat::New) {
+                if !read(&self.charged, r as usize, true) && !self.are_taken(r, high) {
+                    put(&mut self.check.seats.of, r as usize, Seat::Alone);
+                    put(&mut self.check.seats.of, high as usize, Seat::Alone);
+                }
+            }
+        }
+        for j in 0..f.ninsts {
+            if let Role::Second {
+                first,
+                how: How::Cross,
+            } = read(&self.roles, j, Role::Single)
+            {
+                let one = at_row(f, first as usize);
+                if !self.still_crosses(one, at_row(f, j)) {
+                    put(&mut self.roles, j, Role::Single);
+                    put(&mut self.roles, first as usize, Role::Single);
+                }
+            }
+        }
+    }
+
+    /// Whether the sources of each row of a crossing pair are still the halves of one register.
+    fn still_crosses(&self, first: Inst, second: Inst) -> bool {
+        let Inst::Op {
+            op: Op::Vector {
+                first: a,
+                src: Xm::Xmm { xmm: b },
+                ..
+            },
+        } = first
+        else {
+            return false;
+        };
+        let Inst::Op {
+            op: Op::Vector {
+                first: a2,
+                src: Xm::Xmm { xmm: b2 },
+                ..
+            },
+        } = second
+        else {
+            return false;
+        };
+        self.are_halves(a, b) && self.are_halves(a2, b2)
+    }
+
+    /// Parts each pair whose first row cannot wait, now that the pairs are settled.
+    /// Returns whether it parted one.
+    pub fn part_hasty(&mut self, f: &Func, sigs: &Signatures) -> bool {
+        let mut parted = false;
+        for back in 0..f.ninsts {
+            let i = f.ninsts - 1 - back;
+            if let Role::First { second } = read(&self.roles, i, Role::Single) {
+                if !self.may_wait(f, sigs, i, second as usize, false) {
+                    put(&mut self.roles, i, Role::Single);
+                    put(&mut self.roles, second as usize, Role::Single);
+                    parted = true;
+                }
+            }
+        }
+        parted
+    }
+}

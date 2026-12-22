@@ -1,0 +1,3228 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Native ARM64 Darwin runtime routines, Linux->Darwin syscall adapters, and Apple Silicon
+//! AAPCS64 FFI shim adapters (for `libantt_facade.dylib`).
+
+use crate::arm64::*;
+use crate::buf::*;
+use crate::darwin::*;
+use foreign::Crossing;
+use layout::{Concrete, Types, View};
+use mir::{Format, IntTy, Ty};
+
+pub fn rt_key(id: u64) -> ItemKey {
+    ItemKey {
+        kind: KIND_RUNTIME,
+        id,
+        extra: 0,
+    }
+}
+
+pub fn is_word_type(types: &mut Types<'_>, c: Concrete) -> bool {
+    match types.view(c) {
+        View::Scalar(Ty::Int(IntTy::U128 | IntTy::I128)) => false,
+        View::Scalar(_) => true,
+        // The internal ABI can carry a one-word wrapper in the same register
+        // as its contents. Do not read past a packed or zero-sized object.
+        _ => match types.layout(c) {
+            Ok(layout) => matches!(layout.size(), 1 | 2 | 4 | 8),
+            Err(_) => false,
+        },
+    }
+}
+
+// ---- Trap routines
+
+pub fn emit_trap(imm: u32) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.emit(brk(imm));
+    b
+}
+
+// ---- Darwin errno conversion (-1 -> -linux_errno)
+
+fn map_errno_one(b: &mut CodeBuf, darwin: u32, linux: u32) {
+    let skip = b.new_label();
+    b.emit(cmp_imm(X0, darwin));
+    b.b_cond(Cond::Ne, skip);
+    b.emit(movz(X0, linux, 0));
+    b.bind(skip);
+}
+
+fn map_darwin_errno_x0(b: &mut CodeBuf) {
+    map_errno_one(b, 35, 11);  // EAGAIN / EWOULDBLOCK
+    map_errno_one(b, 36, 115); // EINPROGRESS
+    map_errno_one(b, 37, 114); // EALREADY
+    map_errno_one(b, 41, 91);  // EPROTOTYPE
+    map_errno_one(b, 45, 95);  // ENOTSUP / EOPNOTSUPP
+    map_errno_one(b, 48, 98);  // EADDRINUSE
+    map_errno_one(b, 49, 99);  // EADDRNOTAVAIL
+    map_errno_one(b, 51, 101); // ENETUNREACH
+    map_errno_one(b, 54, 104); // ECONNRESET
+    map_errno_one(b, 57, 107); // ENOTCONN
+    map_errno_one(b, 60, 110); // ETIMEDOUT
+    map_errno_one(b, 61, 111); // ECONNREFUSED
+    map_errno_one(b, 62, 40);  // ELOOP
+    map_errno_one(b, 63, 36);  // ENAMETOOLONG
+    map_errno_one(b, 66, 39);  // ENOTEMPTY
+    map_errno_one(b, 77, 37);  // ENOLCK
+    map_errno_one(b, 78, 38);  // ENOSYS
+    map_errno_one(b, 102, 95); // EOPNOTSUPP
+}
+
+fn check_posix_error(b: &mut CodeBuf) {
+    let ok = b.new_label();
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, ok);
+    b.call_import(IMP_ERROR);
+    b.emit(ldr_uoff(Width::B32, X0, X0, 0));
+    map_darwin_errno_x0(b);
+    b.emit(neg_reg(X0, X0));
+    b.bind(ok);
+}
+
+// ---- Memory management routines
+
+pub fn emit_map_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let nz = b.new_label();
+    let ok = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.cbnz(X0, nz);
+    b.emit(movz(X0, 1, 0));
+    b.bind(nz);
+    b.emit(mov_reg(X1, X0));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));      // PROT_READ | PROT_WRITE
+    b.emit(movz(X3, 0x1002, 0)); // MAP_PRIVATE | MAP_ANON
+    b.emit(movn(X4, 0, 0));      // fd = -1
+    b.emit(movz(X5, 0, 0));      // offset = 0
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, ok);
+    b.emit(movz(X0, 0, 0));
+    b.bind(ok);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_unmap_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let done = b.new_label();
+    b.emit(cmp_imm(X1, 0));
+    b.b_cond(Cond::Eq, done);
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.call_import(IMP_MUNMAP);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.bind(done);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_remap_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -6));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(mov_sp(FP, SP));
+    b.emit(mov_reg(X19, X0)); // old_addr
+    b.emit(mov_reg(X20, X1)); // old_size
+    b.emit(mov_reg(X21, X2)); // new_size
+    b.emit(cmp_imm(X20, 0));
+    b.b_cond(Cond::Eq, fail);
+    b.emit(cmp_reg(X20, X21));
+    b.b_cond(Cond::Hi, fail);
+
+    b.emit(mov_reg(X1, X21));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Eq, fail);
+
+    b.emit(mov_reg(X22, X0));
+    b.emit(mov_reg(X10, X22));
+    b.emit(mov_reg(X11, X19));
+    b.emit(mov_reg(X12, X20));
+    b.emit_memcpy_up(X10, X11, X12);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_reg(X1, X20));
+    b.call_import(IMP_MUNMAP);
+    b.emit(mov_reg(X0, X22));
+    b.b(done);
+
+    b.bind(fail);
+    b.emit(movz(X0, 0, 0));
+    b.bind(done);
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 6));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// `fn(descriptor: u64, offset: u64, size: u64) -> *const u8` (private read-only `mmap`).
+pub fn emit_map_file() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.cbz(X2, fail);
+    // mmap(addr=0, len=size(X2), prot=PROT_READ(1), flags=MAP_PRIVATE(2), fd=X0, offset=X1)
+    b.emit(mov_reg(X4, X0)); // fd
+    b.emit(mov_reg(X5, X1)); // offset
+    b.emit(mov_reg(X1, X2)); // len
+    b.emit(movz(X0, 0, 0));  // addr = NULL
+    b.emit(movz(X2, 1, 0));  // PROT_READ
+    b.emit(movz(X3, 2, 0));  // MAP_PRIVATE
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, done);
+    b.bind(fail);
+    b.emit(movz(X0, 0, 0));
+    b.bind(done);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// `fn(start: *const u8, size: u64, advice: u64)`. Advice changes nothing that a program sees.
+pub fn emit_advise_file() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.emit(RET);
+    b
+}
+
+// ---- Synchronization (os_sync_wait_on_address / os_sync_wake_by_address)
+
+pub fn emit_wait() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let forever = b.new_label();
+    let do_yield = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.emit(uxt(Width::B8, X2, X2));
+    b.emit(cmp_imm(X2, 0));
+    b.b_cond(Cond::Eq, forever);
+
+    b.emit(cmp_imm(X3, 0));
+    b.b_cond(Cond::Eq, do_yield);
+    b.emit(mov_reg(X5, X3));
+    b.emit(uxt(Width::B32, X1, X1));
+    b.emit(movz(X2, 4, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 32, 0)); // OS_CLOCK_MACH_ABSOLUTE_TIME
+    b.call_import(IMP_WAIT_ADDR_TIMEOUT);
+    b.b(done);
+
+    b.bind(do_yield);
+    b.call_import(IMP_SCHED_YIELD);
+    b.b(done);
+
+    b.bind(forever);
+    b.emit(uxt(Width::B32, X1, X1));
+    b.emit(movz(X2, 4, 0));
+    b.emit(movz(X3, 0, 0));
+    b.call_import(IMP_WAIT_ADDR);
+
+    b.bind(done);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_wake() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let wake_one = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.emit(uxt(Width::B32, X1, X1));
+    b.emit(cmp_imm(X1, 1));
+    b.b_cond(Cond::Eq, wake_one);
+
+    b.emit(movz(X1, 4, 0));
+    b.emit(movz(X2, 0, 0));
+    b.call_import(IMP_WAKE_ALL);
+    b.b(done);
+
+    b.bind(wake_one);
+    b.emit(movz(X1, 4, 0));
+    b.emit(movz(X2, 0, 0));
+    b.call_import(IMP_WAKE_ANY);
+
+    b.bind(done);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+// ---- Thread spawning (`pthread_create` + ARM64 trampoline + per-thread TLS)
+
+pub fn emit_spawn() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail_early = b.new_label();
+    let skip_tls = b.new_label();
+    let tls_ok = b.new_label();
+    let have_stack = b.new_label();
+    let create_fail = b.new_label();
+    let ret_spawn = b.new_label();
+    let trampoline = b.new_label();
+    let no_tls_free = b.new_label();
+
+    b.emit(stp_pre(FP, LR, SP, -18));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(mov_sp(FP, SP));
+    b.emit(mov_reg(X19, X0)); // entry_desc
+    b.emit(mov_reg(X20, X1)); // arg
+    b.emit(mov_reg(X21, X2)); // stack_size
+
+    // Allocate 4096-byte launch block
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X1, 4096, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Eq, fail_early);
+
+    b.emit(mov_reg(X22, X0));
+    b.emit(movz(X23, 0, 0));
+    b.emit(movz(X24, 0, 0));
+
+    // Allocate per-thread TLS if locals_size > 0
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(cmp_imm(X9, 0));
+    b.b_cond(Cond::Eq, skip_tls);
+    b.emit(mov_reg(X1, X9));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, tls_ok);
+    b.b(skip_tls);
+
+    b.bind(tls_ok);
+    b.emit(mov_reg(X23, X0));
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_START), 0);
+    b.emit(add_reg(X9, BASE_REG, X9));
+    b.emit(sub_reg(X24, X23, X9));
+
+    b.bind(skip_tls);
+    // Fill launch block: [0]=entry_desc, [8]=arg, [16]=BaseReg, [24]=tls_delta, [32]=tls_base, [40]=tls_size, [48]=stack_size
+    b.emit(str_uoff(Width::B64, X19, X22, 0));
+    b.emit(str_uoff(Width::B64, X20, X22, 1));
+    b.emit(str_uoff(Width::B64, BASE_REG, X22, 2));
+    b.emit(str_uoff(Width::B64, X24, X22, 3));
+    b.emit(str_uoff(Width::B64, X23, X22, 4));
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(str_uoff(Width::B64, X9, X22, 5));
+
+    // pthread_attr_init(&attr at [SP+64])
+    b.emit(add_imm(X0, SP, 64));
+    b.call_import(IMP_PTHREAD_ATTR_INIT);
+
+    // Default stack = 8 MiB, min = 2 MiB, max = 16 TiB, so that rounding up can't wrap.
+    b.emit(cmp_imm(X21, 0));
+    b.b_cond(Cond::Ne, have_stack);
+    b.load_imm(X21, 0x80_0000);
+    b.bind(have_stack);
+    b.load_imm(X9, 0x0000_1000_0000_0000);
+    b.emit(cmp_reg(X21, X9));
+    b.b_cond(Cond::Hi, create_fail);
+    let min_stack_ok = b.new_label();
+    b.load_imm(X9, 0x20_0000);
+    b.emit(cmp_reg(X21, X9));
+    b.b_cond(Cond::Hs, min_stack_ok);
+    b.emit(mov_reg(X21, X9));
+    b.bind(min_stack_ok);
+    // Round stack size up to 16 KiB Apple Silicon page multiple!
+    b.load_imm(X9, 16383);
+    b.emit(add_reg(X21, X21, X9));
+    b.load_imm(X9, !16383u64);
+    b.emit(and_reg(X21, X21, X9));
+    b.emit(str_uoff(Width::B64, X21, X22, 6));
+
+    b.emit(add_imm(X0, SP, 64));
+    b.emit(mov_reg(X1, X21));
+    b.call_import(IMP_PTHREAD_ATTR_SETSTACKSIZE);
+    b.cbnz(X0, create_fail);
+
+    b.emit(add_imm(X0, SP, 128));
+    b.emit(add_imm(X1, SP, 64));
+    b.adr_label(X2, trampoline);
+    b.emit(mov_reg(X3, X22));
+    b.call_import(IMP_PTHREAD_CREATE);
+    b.emit(mov_reg(X19, X0));
+    b.emit(add_imm(X0, SP, 64));
+    b.call_import(IMP_PTHREAD_ATTR_DESTROY);
+
+    b.emit(cmp_imm(X19, 0));
+    b.b_cond(Cond::Ne, create_fail);
+    b.emit(movz(X0, 1, 0));
+    b.b(ret_spawn);
+
+    b.bind(create_fail);
+    b.emit(mov_reg(X0, X22));
+    b.emit(movz(X1, 4096, 0));
+    b.call_import(IMP_MUNMAP);
+
+    b.bind(fail_early);
+    b.emit(movz(X0, 0, 0));
+
+    b.bind(ret_spawn);
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 18));
+    b.emit(RET);
+
+    // ---- Thread trampoline (X0 = launch_block)
+    b.bind(trampoline);
+    b.emit(stp_pre(FP, LR, SP, -10));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(TLS_REG, BASE_REG, SP, 6));
+    b.emit(stp_off(LIMIT_REG, X23, SP, 8));
+    b.emit(mov_sp(FP, SP));
+    b.emit(mov_reg(X19, X0));
+    b.emit(ldr_uoff(Width::B64, BASE_REG, X19, 2));
+    b.emit(ldr_uoff(Width::B64, TLS_REG, X19, 3));
+    b.emit(ldr_uoff(Width::B64, X20, X19, 4));
+    b.emit(ldr_uoff(Width::B64, X21, X19, 5));
+    // Compute LimitReg = SP - (stack_size - 256 KiB)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 6));
+    b.load_imm(X10, 0x4_0000); // 256 KiB guard margin
+    b.emit(sub_reg(X9, X9, X10));
+    b.emit(sub_sp_reg(LIMIT_REG, SP, X9));
+
+    b.emit(ldr_uoff(Width::B64, X10, X19, 0)); // entry_desc
+    b.emit(ldr_uoff(Width::B64, X0, X19, 1));  // arg
+    b.emit(ldur(Width::B64, X16, X10, -8));    // *(entry_desc - 8)
+    b.emit(blr(X16));
+
+    b.emit(cmp_imm(X20, 0));
+    b.b_cond(Cond::Eq, no_tls_free);
+    b.emit(mov_reg(X0, X20));
+    b.emit(mov_reg(X1, X21));
+    b.call_import(IMP_MUNMAP);
+    b.bind(no_tls_free);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(movz(X1, 4096, 0));
+    b.call_import(IMP_MUNMAP);
+
+    b.emit(movz(X0, 0, 0));
+    b.emit(ldp_off(LIMIT_REG, X23, SP, 8));
+    b.emit(ldp_off(TLS_REG, BASE_REG, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 10));
+    b.emit(RET);
+
+    b.resolve_labels();
+    b
+}
+
+// ---- SystemCall adapters
+
+fn fix_dirfd(b: &mut CodeBuf, r: u32) {
+    let ok = b.new_label();
+    b.emit(uxt(Width::B32, r, r));
+    b.load_imm(X9, 0xFFFF_FF9C);
+    b.emit(cmp_reg(r, X9));
+    b.b_cond(Cond::Ne, ok);
+    b.emit(movn(r, 1, 0)); // -2 = Darwin AT_FDCWD
+    b.bind(ok);
+}
+
+fn map_flag(b: &mut CodeBuf, lbit: u64, dbit: u64) {
+    let skip = b.new_label();
+    b.load_imm(X11, lbit);
+    b.emit(and_reg(X11, X9, X11));
+    b.emit(cmp_imm(X11, 0));
+    b.b_cond(Cond::Eq, skip);
+    b.load_imm(X12, dbit);
+    b.emit(orr_reg(X10, X10, X12));
+    b.bind(skip);
+}
+
+fn emit_openat_body(b: &mut CodeBuf) {
+    b.emit(sub_imm(SP, SP, 32));
+    b.emit(stp_off(FP, LR, SP, 2));
+    b.emit(add_imm(FP, SP, 16));
+    b.emit(str_uoff(Width::B64, X3, SP, 0)); // variadic `mode` at [SP+0] on Apple Silicon!
+    fix_dirfd(b, X0);
+    b.emit(mov_reg(X9, X2));
+    b.emit(movz(X11, 3, 0));
+    b.emit(and_reg(X10, X9, X11)); // O_ACCMODE
+    map_flag(b, 0x40, 0x200);       // O_CREAT
+    map_flag(b, 0x80, 0x800);       // O_EXCL
+    map_flag(b, 0x200, 0x400);      // O_TRUNC
+    map_flag(b, 0x400, 0x8);        // O_APPEND
+    map_flag(b, 0x800, 0x4);        // O_NONBLOCK
+    map_flag(b, 0x1_0000, 0x10_0000);   // O_DIRECTORY
+    map_flag(b, 0x2_0000, 0x100);       // O_NOFOLLOW
+    map_flag(b, 0x8_0000, 0x100_0000);  // O_CLOEXEC
+    b.emit(mov_reg(X2, X10));
+    b.call_import(IMP_OPENAT);
+    check_posix_error(b);
+    b.emit(ldp_off(FP, LR, SP, 2));
+    b.emit(add_imm(SP, SP, 32));
+    b.emit(RET);
+}
+
+#[partial]
+fn emit_translate_stat_buf(b: &mut CodeBuf) {
+    // Zero 144 bytes at X20
+    let mut i: u32 = 0;
+    while i < 18 {
+        b.emit(str_uoff(Width::B64, XZR, X20, i));
+        i = i.wrapping_add(1);
+    }
+    b.emit(ldr_uoff(Width::B32, X9, X19, 0));
+    b.emit(str_uoff(Width::B64, X9, X20, 0)); // st_dev
+    b.emit(ldr_uoff(Width::B64, X9, X19, 1));
+    b.emit(str_uoff(Width::B64, X9, X20, 1)); // st_ino
+    b.emit(ldr_uoff(Width::B16, X9, X19, 3));
+    b.emit(str_uoff(Width::B64, X9, X20, 2)); // st_nlink
+    b.emit(ldr_uoff(Width::B16, X9, X19, 2));
+    b.emit(str_uoff(Width::B32, X9, X20, 6)); // st_mode
+    b.emit(ldr_uoff(Width::B32, X9, X19, 4));
+    b.emit(str_uoff(Width::B32, X9, X20, 7)); // st_uid
+    b.emit(ldr_uoff(Width::B32, X9, X19, 5));
+    b.emit(str_uoff(Width::B32, X9, X20, 8)); // st_gid
+    b.emit(ldr_uoff(Width::B32, X9, X19, 6));
+    b.emit(str_uoff(Width::B64, X9, X20, 5)); // st_rdev
+    b.emit(ldr_uoff(Width::B64, X9, X19, 12));
+    b.emit(str_uoff(Width::B64, X9, X20, 6)); // st_size
+    b.emit(ldr_uoff(Width::B32, X9, X19, 28));
+    b.emit(str_uoff(Width::B64, X9, X20, 7)); // st_blksize
+    b.emit(ldr_uoff(Width::B64, X9, X19, 13));
+    b.emit(str_uoff(Width::B64, X9, X20, 8)); // st_blocks
+    b.emit(ldr_uoff(Width::B64, X9, X19, 4));
+    b.emit(str_uoff(Width::B64, X9, X20, 9)); // st_atime
+    b.emit(ldr_uoff(Width::B64, X9, X19, 5));
+    b.emit(str_uoff(Width::B64, X9, X20, 10)); // st_atime_nsec
+    b.emit(ldr_uoff(Width::B64, X9, X19, 6));
+    b.emit(str_uoff(Width::B64, X9, X20, 11)); // st_mtime
+    b.emit(ldr_uoff(Width::B64, X9, X19, 7));
+    b.emit(str_uoff(Width::B64, X9, X20, 12)); // st_mtime_nsec
+    b.emit(ldr_uoff(Width::B64, X9, X19, 8));
+    b.emit(str_uoff(Width::B64, X9, X20, 13)); // st_ctime
+    b.emit(ldr_uoff(Width::B64, X9, X19, 9));
+    b.emit(str_uoff(Width::B64, X9, X20, 14)); // st_ctime_nsec
+}
+
+/// Shared body for Darwin `epoll_ctl_add` (`is_mod = false`) and `epoll_ctl_mod` (`is_mod = true`).
+/// On `MOD`, deletes both `EVFILT_READ` and `EVFILT_WRITE` with `EV_RECEIPT` first so that:
+/// - an unregistered fd returns `-ENOENT` without modifying the kqueue,
+/// - removed filters (e.g. `IN|OUT` -> `IN`) and stale `udata` are completely cleared, and
+/// - level <-> edge (`EV_CLEAR`) and `EPOLLONESHOT` (`EV_DISPATCH`) mode changes take effect.
+/// On `ADD`, an fd that is already registered is updated in place, where Linux returns `-EEXIST`:
+/// kqueue cannot tell whether a filter is registered without changing it.
+fn emit_kqueue_ctl_add_or_mod(b: &mut CodeBuf, is_mod: bool) {
+    let bad_ev = b.new_label();
+    let posix_err = b.new_label();
+    let no_et = b.new_label();
+    let no_oneshot = b.new_label();
+    let no_in = b.new_label();
+    let no_out = b.new_label();
+    let have_changes = b.new_label();
+    let two_changes = b.new_label();
+    let rb_read = b.new_label();
+    let rb_write = b.new_label();
+    let ret_rcpt_err_from_x22 = b.new_label();
+    let ret_rcpt_err = b.new_label();
+    let done = b.new_label();
+
+    // [SP+0..64):   ch[2] (two 32-byte kevents)
+    // [SP+64..128): rcpt[2] (for MOD delete receipts)
+    // [SP+128..144): saved FP, LR
+    // [SP+144..160): saved X19 (kq), X20 (fd)
+    // [SP+160..176): saved X21 (event ptr), X22
+    b.emit(sub_imm(SP, SP, 176));
+    b.emit(stp_off(FP, LR, SP, 16));
+    b.emit(stp_off(X19, X20, SP, 18));
+    b.emit(stp_off(X21, X22, SP, 20));
+    b.emit(add_imm(FP, SP, 128));
+
+    b.cbz(X3, bad_ev);
+    b.emit(sxt(Width::B32, X19, X0)); // kq
+    b.emit(sxt(Width::B32, X20, X2)); // fd
+    b.emit(mov_reg(X21, X3));         // 12-byte packed Linux epoll_event
+
+    if is_mod {
+        let del_ok = b.new_label();
+        // ch[0]: EVFILT_READ (-1), EV_DELETE | EV_RECEIPT (0x42)
+        b.emit(movz(X10, 0x0042, 0));
+        b.emit(str_uoff(Width::B64, X20, SP, 0));
+        b.emit(movz(X9, 0xffff, 0));
+        b.emit(str_uoff(Width::B16, X9, SP, 4));
+        b.emit(str_uoff(Width::B16, X10, SP, 5));
+        b.emit(str_uoff(Width::B32, XZR, SP, 3));
+        b.emit(str_uoff(Width::B64, XZR, SP, 2));
+        b.emit(str_uoff(Width::B64, XZR, SP, 3));
+
+        // ch[1]: EVFILT_WRITE (-2), EV_DELETE | EV_RECEIPT (0x42)
+        b.emit(str_uoff(Width::B64, X20, SP, 4));
+        b.emit(movz(X9, 0xfffe, 0));
+        b.emit(str_uoff(Width::B16, X9, SP, 20));
+        b.emit(str_uoff(Width::B16, X10, SP, 21));
+        b.emit(str_uoff(Width::B32, XZR, SP, 11));
+        b.emit(str_uoff(Width::B64, XZR, SP, 6));
+        b.emit(str_uoff(Width::B64, XZR, SP, 7));
+
+        // Pre-populate receipt data with ENOENT (2) so a short kevent return never reads garbage.
+        b.emit(movz(X9, 2, 0));
+        b.emit(str_uoff(Width::B64, X9, SP, 10)); // rcpt[0].data
+        b.emit(str_uoff(Width::B64, X9, SP, 14)); // rcpt[1].data
+
+        b.emit(mov_reg(X0, X19));
+        b.emit(mov_sp(X1, SP));
+        b.emit(movz(X2, 2, 0));
+        b.emit(add_imm(X3, SP, 64));
+        b.emit(movz(X4, 2, 0));
+        b.emit(movz(X5, 0, 0));
+        b.call_import(IMP_KEVENT);
+        b.emit(sxt(Width::B32, X0, X0));
+        b.emit(cmp_imm(X0, 0));
+        b.b_cond(Cond::Lt, posix_err);
+
+        // Require at least one of READ or WRITE to have been registered (receipt data == 0).
+        b.emit(ldr_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data
+        b.emit(ldr_uoff(Width::B64, X10, SP, 14)); // rcpt[1].data
+        b.cbz(X9, del_ok);
+        b.cbz(X10, del_ok);
+
+        // Neither existed: prefer a non-ENOENT error (e.g. EBADF) if present, else ENOENT (2).
+        b.emit(cmp_imm(X9, 2));
+        b.emit(csel(X0, X10, X9, Cond::Eq));
+        map_darwin_errno_x0(b);
+        b.emit(neg_reg(X0, X0));
+        b.b(done);
+        b.bind(del_ok);
+    }
+
+    // Load Linux 12-byte packed epoll_event: events at +0 (u32), data at +4 (u64).
+    b.emit(ldr_uoff(Width::B32, X9, X21, 0));
+    b.emit(ldur(Width::B64, X10, X21, 4));
+
+    // kevent flags: EV_ADD (0x1) | EV_ENABLE (0x4), + EV_CLEAR (0x20) for EPOLLET (bit 31),
+    // + EV_DISPATCH (0x80) for EPOLLONESHOT (bit 30).
+    b.emit(movz(X11, 0x05, 0));
+    b.emit(lsr_imm(X12, X9, 31));
+    b.cbz(X12, no_et);
+    b.emit(add_imm(X11, X11, 0x20));
+    b.bind(no_et);
+    b.emit(movz(X12, 0x4000, 1));
+    b.emit(and_reg(X12, X9, X12));
+    b.cbz(X12, no_oneshot);
+    b.emit(add_imm(X11, X11, 0x80));
+    b.bind(no_oneshot);
+
+    b.emit(mov_sp(X13, SP)); // kevent write cursor
+    b.emit(movz(X14, 0, 0)); // nchanges
+
+    // EPOLLIN (0x1) | EPOLLRDHUP (0x2000) -> EVFILT_READ (-1 = 0xffff)
+    b.emit(movz(X15, 0x2001, 0));
+    b.emit(and_reg(X15, X9, X15));
+    b.cbz(X15, no_in);
+    b.emit(str_uoff(Width::B64, X20, X13, 0));
+    b.emit(movz(X15, 0xffff, 0));
+    b.emit(str_uoff(Width::B16, X15, X13, 4));
+    b.emit(str_uoff(Width::B16, X11, X13, 5));
+    b.emit(str_uoff(Width::B32, XZR, X13, 3));
+    b.emit(str_uoff(Width::B64, XZR, X13, 2));
+    b.emit(str_uoff(Width::B64, X10, X13, 3));
+    b.emit(add_imm(X13, X13, 32));
+    b.emit(add_imm(X14, X14, 1));
+    b.bind(no_in);
+
+    // EPOLLOUT (0x4) -> EVFILT_WRITE (-2 = 0xfffe)
+    b.emit(movz(X15, 0x0004, 0));
+    b.emit(and_reg(X15, X9, X15));
+    b.cbz(X15, no_out);
+    b.emit(str_uoff(Width::B64, X20, X13, 0));
+    b.emit(movz(X15, 0xfffe, 0));
+    b.emit(str_uoff(Width::B16, X15, X13, 4));
+    b.emit(str_uoff(Width::B16, X11, X13, 5));
+    b.emit(str_uoff(Width::B32, XZR, X13, 3));
+    b.emit(str_uoff(Width::B64, XZR, X13, 2));
+    b.emit(str_uoff(Width::B64, X10, X13, 3));
+    b.emit(add_imm(X13, X13, 32));
+    b.emit(add_imm(X14, X14, 1));
+    b.bind(no_out);
+
+    // If neither READ nor WRITE was requested (e.g. events == 0), keep the fd registered as a
+    // disabled EVFILT_READ knote so later MOD/DEL succeed and invalid kq/fd still return -EBADF.
+    b.cbnz(X14, have_changes);
+    b.emit(str_uoff(Width::B64, X20, X13, 0));
+    b.emit(movz(X15, 0xffff, 0));
+    b.emit(str_uoff(Width::B16, X15, X13, 4));
+    b.emit(movz(X15, 0x0009, 0)); // EV_ADD | EV_DISABLE
+    b.emit(str_uoff(Width::B16, X15, X13, 5));
+    b.emit(str_uoff(Width::B32, XZR, X13, 3));
+    b.emit(str_uoff(Width::B64, XZR, X13, 2));
+    b.emit(str_uoff(Width::B64, X10, X13, 3));
+    b.emit(movz(X14, 1, 0));
+    b.bind(have_changes);
+    b.emit(cmp_imm(X14, 2));
+    b.b_cond(Cond::Eq, two_changes);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_sp(X1, SP));
+    b.emit(mov_reg(X2, X14));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.emit(sxt(Width::B32, X0, X0));
+    b.b(posix_err);
+
+    // When registering both EVFILT_READ and EVFILT_WRITE, request EV_RECEIPT so a partial
+    // failure (one filter installed, the other rejected) rolls back the installed filter.
+    b.bind(two_changes);
+    b.emit(add_imm(X11, X11, 0x40)); // EV_RECEIPT (bit 6, clear in X11)
+    b.emit(str_uoff(Width::B16, X11, SP, 5));  // ch[0].flags
+    b.emit(str_uoff(Width::B16, X11, SP, 21)); // ch[1].flags
+    b.emit(movz(X9, 22, 0)); // EINVAL default in case kevent returns < 2 receipts
+    b.emit(str_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data
+    b.emit(str_uoff(Width::B64, X9, SP, 14));  // rcpt[1].data
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_sp(X1, SP));
+    b.emit(movz(X2, 2, 0));
+    b.emit(add_imm(X3, SP, 64));
+    b.emit(movz(X4, 2, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.emit(sxt(Width::B32, X0, X0));
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Lt, posix_err);
+
+    b.emit(ldr_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data (EVFILT_READ)
+    b.emit(ldr_uoff(Width::B64, X10, SP, 14)); // rcpt[1].data (EVFILT_WRITE)
+    b.cbnz(X9, rb_write);
+    b.cbnz(X10, rb_read);
+    b.emit(movz(X0, 0, 0));
+    b.b(done);
+
+    // ch[0] (READ) succeeded and ch[1] (WRITE) failed: roll back READ, return -errno(ch[1]).
+    b.bind(rb_read);
+    b.emit(mov_reg(X22, X10));
+    b.emit(movz(X9, 0x0002, 0)); // EV_DELETE
+    b.emit(str_uoff(Width::B16, X9, SP, 5));
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_sp(X1, SP));
+    b.emit(movz(X2, 1, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.emit(mov_reg(X0, X22));
+    b.b(ret_rcpt_err);
+
+    // ch[0] (READ) failed: roll back WRITE if ch[1] succeeded, then return -errno(ch[0]).
+    b.bind(rb_write);
+    b.emit(mov_reg(X22, X9));
+    b.cbnz(X10, ret_rcpt_err_from_x22);
+    b.emit(movz(X9, 0x0002, 0)); // EV_DELETE
+    b.emit(str_uoff(Width::B16, X9, SP, 21));
+    b.emit(mov_reg(X0, X19));
+    b.emit(add_imm(X1, SP, 32));
+    b.emit(movz(X2, 1, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+    b.bind(ret_rcpt_err_from_x22);
+    b.emit(mov_reg(X0, X22));
+
+    b.bind(ret_rcpt_err);
+    map_darwin_errno_x0(b);
+    b.emit(neg_reg(X0, X0));
+    b.b(done);
+
+    b.bind(posix_err);
+    check_posix_error(b);
+    b.b(done);
+
+    b.bind(bad_ev);
+    b.emit(movn(X0, 13, 0)); // -14 (-EFAULT)
+
+    b.bind(done);
+    b.emit(ldp_off(X21, X22, SP, 20));
+    b.emit(ldp_off(X19, X20, SP, 18));
+    b.emit(ldp_off(FP, LR, SP, 16));
+    b.emit(add_imm(SP, SP, 176));
+    b.emit(RET);
+}
+
+/// Darwin `epoll_wait` / `epoll_pwait` backed by `_kevent`:
+/// - clamps `maxevents` to 64 (rejecting `<= 0` with `-EINVAL`),
+/// - coalesces simultaneous `EVFILT_READ` + `EVFILT_WRITE` events for the same fd into one
+///   12-byte packed Linux `epoll_event`,
+/// - avoids reporting `EPOLLHUP` on clean peer write-side shutdown (`EVFILT_READ` + `EV_EOF`
+///   with `fflags == 0` maps to `EPOLLIN | EPOLLRDHUP`, while `fflags != 0` sets `EPOLLERR |
+///   EPOLLHUP` and `EVFILT_WRITE` + `EV_EOF` sets `EPOLLHUP`), and
+/// - disables the sibling filter when `EV_DISPATCH` (`EPOLLONESHOT`) fires so an `IN|OUT`
+///   oneshot registration never fires a second time before `epoll_ctl_mod`.
+fn emit_kqueue_wait(b: &mut CodeBuf) {
+    let bad_ptr = b.new_label();
+    let bad_max = b.new_label();
+    let inf_timeout = b.new_label();
+    let do_kevent = b.new_label();
+    let on_err = b.new_label();
+    let pack_loop = b.new_label();
+    let chk_wr = b.new_label();
+    let chk_err = b.new_label();
+    let do_coalesce = b.new_label();
+    let coalesce_loop = b.new_label();
+    let merge_existing = b.new_label();
+    let append_new = b.new_label();
+    let chk_dispatch = b.new_label();
+    let next_kev = b.new_label();
+    let done = b.new_label();
+
+    // Stack frame = 2688 bytes (16-byte aligned, <= 4095):
+    // [SP+0..64):     saved FP, LR, X19..X24
+    // [SP+64..128):   timespec (16B) before kevent; disable_ch (32B) + disable_rcpt (32B) in loop
+    // [SP+128..640):  out_idents[64] (512B)
+    // [SP+640..2688): kev_buf[64] (2048B)
+    b.emit(sub_imm(SP, SP, 2688));
+    b.emit(stp_off(FP, LR, SP, 0));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(mov_sp(FP, SP));
+
+    b.emit(sxt(Width::B32, X2, X2));
+    b.emit(cmp_imm(X2, 0));
+    b.b_cond(Cond::Le, bad_max);
+    b.cbz(X1, bad_ptr);
+    b.emit(movz(X9, 64, 0));
+    b.emit(cmp_reg(X2, X9));
+    b.emit(csel(X2, X9, X2, Cond::Gt));
+
+    b.emit(mov_reg(X19, X1));         // caller's events_out (12B packed entries)
+    b.emit(sxt(Width::B32, X20, X0)); // kq
+    b.emit(mov_reg(X21, X2));         // clamped maxevents
+
+    // Convert timeout_ms (signed i32 in X3) -> NULL (if < 0) or timespec at SP+64.
+    b.emit(sxt(Width::B32, X3, X3));
+    b.emit(cmp_imm(X3, 0));
+    b.b_cond(Cond::Lt, inf_timeout);
+    b.emit(movz(X9, 1000, 0));
+    b.emit(udiv(X10, X3, X9));
+    b.emit(msub(X11, X10, X9, X3));
+    b.load_imm(X12, 1_000_000);
+    b.emit(mul(X11, X11, X12));
+    b.emit(str_uoff(Width::B64, X10, SP, 8)); // SP+64: tv_sec
+    b.emit(str_uoff(Width::B64, X11, SP, 9)); // SP+72: tv_nsec
+    b.emit(add_imm(X5, SP, 64));
+    b.b(do_kevent);
+    b.bind(inf_timeout);
+    b.emit(movz(X5, 0, 0));
+
+    b.bind(do_kevent);
+    b.emit(mov_reg(X0, X20));
+    b.emit(movz(X1, 0, 0));
+    b.emit(movz(X2, 0, 0));
+    b.emit(add_imm(X3, SP, 640));
+    b.emit(mov_reg(X4, X21));
+    b.call_import(IMP_KEVENT);
+    b.emit(sxt(Width::B32, X0, X0));
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Lt, on_err);
+    b.b_cond(Cond::Eq, done);
+
+    b.emit(mov_reg(X21, X0));       // remaining kevents
+    b.emit(movz(X22, 0, 0));        // out_count
+    b.emit(add_imm(X23, SP, 640));  // cur kevent ptr
+    b.bind(pack_loop);
+    b.emit(ldr_uoff(Width::B64, X9, X23, 0));  // ident
+    b.emit(ldr_uoff(Width::B16, X10, X23, 4)); // filter
+    b.emit(ldr_uoff(Width::B16, X11, X23, 5)); // flags
+    b.emit(ldr_uoff(Width::B32, X12, X23, 3)); // fflags
+    b.emit(ldr_uoff(Width::B64, X13, X23, 3)); // udata
+    b.emit(movz(X14, 0, 0));                   // Linux epoll events mask
+
+    // EVFILT_READ (0xffff) -> EPOLLIN (0x1); on EV_EOF set EPOLLRDHUP (0x2000),
+    // and only set EPOLLERR | EPOLLHUP (0x18) when fflags != 0 (e.g. ECONNRESET).
+    b.emit(movz(X1, 0xffff, 0));
+    b.emit(cmp_reg(X10, X1));
+    b.b_cond(Cond::Ne, chk_wr);
+    b.emit(add_imm(X14, X14, 1));
+    b.emit(movz(X1, 0x8000, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, chk_err);
+    b.emit(movz(X1, 0x2000, 0));
+    b.emit(orr_reg(X14, X14, X1));
+    b.cbz(X12, chk_err);
+    b.emit(movz(X1, 0x0018, 0));
+    b.emit(orr_reg(X14, X14, X1));
+    b.b(chk_err);
+
+    // EVFILT_WRITE (0xfffe) -> EPOLLOUT (0x4); on EV_EOF set EPOLLHUP (0x10),
+    // plus EPOLLERR (0x8) when fflags != 0.
+    b.bind(chk_wr);
+    b.emit(movz(X1, 0xfffe, 0));
+    b.emit(cmp_reg(X10, X1));
+    b.b_cond(Cond::Ne, chk_err);
+    b.emit(add_imm(X14, X14, 4));
+    b.emit(movz(X1, 0x8000, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, chk_err);
+    b.emit(movz(X1, 0x0010, 0));
+    b.emit(orr_reg(X14, X14, X1));
+    b.cbz(X12, chk_err);
+    b.emit(movz(X1, 0x0008, 0));
+    b.emit(orr_reg(X14, X14, X1));
+
+    // EV_ERROR (0x4000) -> EPOLLERR (0x8)
+    b.bind(chk_err);
+    b.emit(movz(X1, 0x4000, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, do_coalesce);
+    b.emit(movz(X1, 0x0008, 0));
+    b.emit(orr_reg(X14, X14, X1));
+
+    // Coalesce READ + WRITE events for the same fd into one epoll_event.
+    b.bind(do_coalesce);
+    b.emit(movz(X15, 0, 0));
+    b.emit(add_imm(X16, SP, 128)); // &out_idents[0]
+    b.emit(mov_reg(X17, X19));     // &events_out[0]
+    b.bind(coalesce_loop);
+    b.emit(cmp_reg(X15, X22));
+    b.b_cond(Cond::Hs, append_new);
+    b.emit(ldr_uoff(Width::B64, X1, X16, 0));
+    b.emit(cmp_reg(X1, X9));
+    b.b_cond(Cond::Eq, merge_existing);
+    b.emit(add_imm(X15, X15, 1));
+    b.emit(add_imm(X16, X16, 8));
+    b.emit(add_imm(X17, X17, 12));
+    b.b(coalesce_loop);
+
+    b.bind(merge_existing);
+    b.emit(ldr_uoff(Width::B32, X1, X17, 0));
+    b.emit(orr_reg(X1, X1, X14));
+    b.emit(str_uoff(Width::B32, X1, X17, 0));
+    b.b(chk_dispatch);
+
+    b.bind(append_new);
+    b.emit(str_uoff(Width::B64, X9, X16, 0));
+    b.emit(str_uoff(Width::B32, X14, X17, 0));
+    b.emit(stur(Width::B64, X13, X17, 4));
+    b.emit(add_imm(X22, X22, 1));
+
+    // When EPOLLONESHOT (EV_DISPATCH = 0x80) fires, disable the sibling filter as well.
+    b.bind(chk_dispatch);
+    b.emit(movz(X1, 0x0080, 0));
+    b.emit(and_reg(X1, X11, X1));
+    b.cbz(X1, next_kev);
+    b.emit(movz(X1, 0xffff, 0));
+    b.emit(movz(X14, 0xfffe, 0));
+    b.emit(cmp_reg(X10, X1));
+    b.emit(csel(X14, X14, X1, Cond::Eq)); // sibling filter
+    b.emit(str_uoff(Width::B64, X9, SP, 8));        // SP+64: ident
+    b.emit(str_uoff(Width::B16, X14, SP, 36));      // SP+72: filter
+    b.emit(movz(X1, 0x0048, 0));                    // EV_DISABLE | EV_RECEIPT
+    b.emit(str_uoff(Width::B16, X1, SP, 37));       // SP+74: flags
+    b.emit(str_uoff(Width::B32, XZR, SP, 19));      // SP+76: fflags
+    b.emit(str_uoff(Width::B64, XZR, SP, 10));      // SP+80: data
+    b.emit(str_uoff(Width::B64, XZR, SP, 11));      // SP+88: udata
+    b.emit(mov_reg(X0, X20));
+    b.emit(add_imm(X1, SP, 64));
+    b.emit(movz(X2, 1, 0));
+    b.emit(add_imm(X3, SP, 96));
+    b.emit(movz(X4, 1, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_KEVENT);
+
+    b.bind(next_kev);
+    b.emit(add_imm(X23, X23, 32));
+    b.emit(sub_imm(X21, X21, 1));
+    b.cbnz(X21, pack_loop);
+
+    b.emit(mov_reg(X0, X22));
+    b.b(done);
+
+    b.bind(on_err);
+    check_posix_error(b);
+    b.b(done);
+
+    b.bind(bad_ptr);
+    b.emit(movn(X0, 13, 0)); // -14 (-EFAULT)
+    b.b(done);
+
+    b.bind(bad_max);
+    b.emit(movn(X0, 21, 0)); // -22 (-EINVAL)
+
+    b.bind(done);
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_off(FP, LR, SP, 0));
+    b.emit(add_imm(SP, SP, 2688));
+    b.emit(RET);
+}
+
+pub fn emit_syscall(name: &str) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    if name == "last_os_error" {
+        b.emit(stp_pre(FP, LR, SP, -2));
+        b.emit(mov_sp(FP, SP));
+        b.call_import(IMP_ERROR);
+        b.emit(ldr_uoff(Width::B32, X0, X0, 0));
+        b.emit(ldp_post(FP, LR, SP, 2));
+        b.emit(RET);
+        return b;
+    }
+    match lookup_syscall(name) {
+        CallKind::Direct(slot) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Dirfd(slot) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X0);
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Dirfd2(slot) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X0);
+            fix_dirfd(&mut b, X2);
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Symlinkat => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X1);
+            b.call_import(IMP_SYMLINKAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Unlink => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movn(X0, 1, 0)); // -2 = Darwin AT_FDCWD
+            b.emit(movz(X2, 0, 0));
+            b.call_import(IMP_UNLINKAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Unlinkat => {
+            let skip = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X0);
+            b.emit(movz(X9, 0x200, 0));
+            b.emit(and_reg(X9, X2, X9));
+            b.emit(movz(X2, 0, 0));
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, skip);
+            b.emit(movz(X2, 0x80, 0));
+            b.bind(skip);
+            b.call_import(IMP_UNLINKAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Rename => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X3, X1));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movn(X0, 1, 0)); // -2 = Darwin AT_FDCWD
+            b.emit(movn(X2, 1, 0)); // -2 = Darwin AT_FDCWD
+            b.call_import(IMP_RENAMEAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Flock => {
+            // Darwin `int flock(int fd, int operation)` shares LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8 with Linux.
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(uxt(Width::B32, X0, X0));
+            b.emit(uxt(Width::B32, X1, X1));
+            b.call_import(IMP_FLOCK);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Exit => {
+            b.call_import(IMP_EXIT);
+            b.emit(brk(0));
+        }
+        CallKind::Open => {
+            b.emit(mov_reg(X3, X2));
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            b.load_imm(X0, 0xFFFF_FF9C);
+            emit_openat_body(&mut b);
+        }
+        CallKind::Openat => {
+            emit_openat_body(&mut b);
+        }
+        CallKind::Stat(slot) => {
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 192));
+            b.emit(stp_off(FP, LR, SP, 0));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X20, X1));
+            b.emit(add_imm(X19, SP, 32));
+            b.emit(mov_reg(X1, X19));
+            b.call_import(slot);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Ne, on_err);
+            emit_translate_stat_buf(&mut b);
+            b.emit(movz(X0, 0, 0));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_off(FP, LR, SP, 0));
+            b.emit(add_imm(SP, SP, 192));
+            b.emit(RET);
+        }
+        CallKind::Newfstatat => {
+            let do_fstatat = b.new_label();
+            let skip_nf = b.new_label();
+            let after_call = b.new_label();
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 192));
+            b.emit(stp_off(FP, LR, SP, 0));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X20, X2));
+            b.emit(add_imm(X19, SP, 32));
+            b.load_imm(X9, 0x1000);
+            b.emit(and_reg(X9, X3, X9));
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, do_fstatat);
+            b.emit(mov_reg(X1, X19));
+            b.call_import(IMP_FSTAT);
+            b.b(after_call);
+
+            b.bind(do_fstatat);
+            fix_dirfd(&mut b, X0);
+            b.emit(movz(X9, 0x100, 0));
+            b.emit(and_reg(X9, X3, X9));
+            b.emit(movz(X3, 0, 0));
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, skip_nf);
+            b.emit(movz(X3, 0x20, 0));
+            b.bind(skip_nf);
+            b.emit(mov_reg(X2, X19));
+            b.call_import(IMP_FSTATAT);
+
+            b.bind(after_call);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Ne, on_err);
+            emit_translate_stat_buf(&mut b);
+            b.emit(movz(X0, 0, 0));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_off(FP, LR, SP, 0));
+            b.emit(add_imm(SP, SP, 192));
+            b.emit(RET);
+        }
+        CallKind::Getdents64 => {
+            let on_le = b.new_label();
+            let rec_loop = b.new_label();
+            let copy_loop = b.new_label();
+            let copy_done = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 64));
+            b.emit(stp_off(FP, LR, SP, 0));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X19, X1));
+            b.emit(str_uoff(Width::B64, XZR, SP, 4));
+            b.emit(uxt(Width::B32, X2, X2));
+            b.emit(add_imm(X3, SP, 32));
+            b.call_import(IMP_GETDIRENTRIES64);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Le, on_le);
+
+            b.emit(mov_reg(X9, X19));
+            b.emit(add_reg(X10, X19, X0));
+            b.bind(rec_loop);
+            b.emit(cmp_reg(X9, X10));
+            b.b_cond(Cond::Hs, done);
+            b.emit(ldr_uoff(Width::B16, X11, X9, 8));
+            b.emit(cmp_imm(X11, 0));
+            b.b_cond(Cond::Eq, done);
+            b.emit(ldr_uoff(Width::B16, X12, X9, 9));
+            b.emit(ldr_uoff(Width::B8, X13, X9, 20));
+            b.emit(str_uoff(Width::B8, X13, X9, 18));
+            b.emit(add_imm(X14, X9, 21));
+            b.emit(add_imm(X15, X9, 19));
+            b.emit(add_imm(X12, X12, 1));
+
+            b.bind(copy_loop);
+            b.emit(cmp_imm(X12, 0));
+            b.b_cond(Cond::Eq, copy_done);
+            b.emit(ldr_uoff(Width::B8, X13, X14, 0));
+            b.emit(str_uoff(Width::B8, X13, X15, 0));
+            b.emit(add_imm(X14, X14, 1));
+            b.emit(add_imm(X15, X15, 1));
+            b.emit(sub_imm(X12, X12, 1));
+            b.b(copy_loop);
+
+            b.bind(copy_done);
+            b.emit(add_reg(X9, X9, X11));
+            b.b(rec_loop);
+
+            b.bind(on_le);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_off(FP, LR, SP, 0));
+            b.emit(add_imm(SP, SP, 64));
+            b.emit(RET);
+        }
+        CallKind::SchedAffinity => {
+            let gt0 = b.new_label();
+            let full_loop = b.new_label();
+            let after_full = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -4));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X19, X2));
+            b.emit(uxt(Width::B32, X20, X1));
+            b.emit(movz(X0, 58, 0)); // _SC_NPROCESSORS_ONLN
+            b.call_import(IMP_SYSCONF);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Gt, gt0);
+            b.emit(movz(X0, 1, 0));
+            b.bind(gt0);
+
+            b.emit(mov_reg(X9, X0));
+            b.emit(mov_reg(X10, X19));
+            b.emit(mov_reg(X11, X20));
+            b.bind(full_loop);
+            b.emit(cmp_imm(X9, 8));
+            b.b_cond(Cond::Lo, after_full);
+            b.emit(cmp_imm(X11, 0));
+            b.b_cond(Cond::Eq, after_full);
+            b.emit(movz(X12, 0xFF, 0));
+            b.emit(str_uoff(Width::B8, X12, X10, 0));
+            b.emit(add_imm(X10, X10, 1));
+            b.emit(sub_imm(X9, X9, 8));
+            b.emit(sub_imm(X11, X11, 1));
+            b.b(full_loop);
+
+            b.bind(after_full);
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, done);
+            b.emit(cmp_imm(X11, 0));
+            b.b_cond(Cond::Eq, done);
+            b.emit(movz(X12, 1, 0));
+            b.emit(lslv(X12, X12, X9));
+            b.emit(sub_imm(X12, X12, 1));
+            b.emit(str_uoff(Width::B8, X12, X10, 0));
+            b.emit(add_imm(X10, X10, 1));
+
+            b.bind(done);
+            b.emit(sub_reg(X0, X10, X19));
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_post(FP, LR, SP, 4));
+            b.emit(RET);
+        }
+        CallKind::Report => {
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movz(X0, 2, 0));
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(IMP_WRITE);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Clock => {
+            let skip = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(cmp_imm(X0, 1));
+            b.b_cond(Cond::Ne, skip);
+            b.emit(movz(X0, 6, 0));
+            b.bind(skip);
+            b.call_import(IMP_CLOCK_GETTIME);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Getrandom => {
+            let no_clamp = b.new_label();
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -4));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(cmp_imm(X1, 256));
+            b.b_cond(Cond::Ls, no_clamp);
+            b.emit(movz(X1, 256, 0));
+            b.bind(no_clamp);
+            b.emit(mov_reg(X19, X1));
+            b.call_import(IMP_GETENTROPY);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Ne, on_err);
+            b.emit(mov_reg(X0, X19));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_post(FP, LR, SP, 4));
+            b.emit(RET);
+        }
+        CallKind::Pipe2 => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(IMP_PIPE);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Getcwd => {
+            let on_null = b.new_label();
+            let scan = b.new_label();
+            let scan_done = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(IMP_GETCWD);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Eq, on_null);
+            b.emit(mov_reg(X9, X0));
+            b.bind(scan);
+            b.emit(ldr_uoff(Width::B8, X10, X9, 0));
+            b.emit(cmp_imm(X10, 0));
+            b.b_cond(Cond::Eq, scan_done);
+            b.emit(add_imm(X9, X9, 1));
+            b.b(scan);
+            b.bind(scan_done);
+            b.emit(sub_reg(X0, X9, X0));
+            b.emit(add_imm(X0, X0, 1));
+            b.b(done);
+            b.bind(on_null);
+            b.emit(movn(X0, 0, 0));
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Socket => {
+            // Translate Linux AF_INET6 (10) -> Darwin AF_INET6 (30), strip Linux
+            // SOCK_NONBLOCK/SOCK_CLOEXEC flags before `_socket`, enable SO_NOSIGPIPE
+            // on Darwin TCP sockets, and apply O_NONBLOCK / FD_CLOEXEC via `_fcntl`.
+            let not_v6 = b.new_label();
+            let on_err = b.new_label();
+            let skip_nosigpipe = b.new_label();
+            let check_nb = b.new_label();
+            let check_cloexec = b.new_label();
+            let ret_fd = b.new_label();
+            let done = b.new_label();
+
+            b.emit(sub_imm(SP, SP, 64));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(stp_off(X19, X20, SP, 4));
+            b.emit(stp_off(X21, X22, SP, 6));
+
+            // AF_INET6: Linux 10 -> Darwin 30
+            b.emit(cmp_imm(X0, 10));
+            b.b_cond(Cond::Ne, not_v6);
+            b.emit(movz(X0, 30, 0));
+            b.bind(not_v6);
+
+            b.emit(mov_reg(X19, X0)); // translated domain
+            b.emit(mov_reg(X20, X1)); // original type + Linux flags
+            b.emit(movz(X9, 0xff, 0));
+            b.emit(and_reg(X1, X1, X9));
+            b.call_import(IMP_SOCKET);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, on_err);
+            b.emit(mov_reg(X21, X0)); // fd
+
+            // Apply SO_NOSIGPIPE (0x1022) on AF_INET (2) / AF_INET6 (30) SOCK_STREAM (1).
+            b.emit(movz(X9, 0xff, 0));
+            b.emit(and_reg(X9, X20, X9));
+            b.emit(cmp_imm(X9, 1));
+            b.b_cond(Cond::Ne, check_nb);
+            b.emit(cmp_imm(X19, 2));
+            b.b_cond(Cond::Eq, skip_nosigpipe);
+            b.emit(cmp_imm(X19, 30));
+            b.b_cond(Cond::Ne, check_nb);
+            b.bind(skip_nosigpipe);
+            b.emit(movz(X9, 1, 0));
+            b.emit(str_uoff(Width::B32, X9, SP, 0));
+            b.emit(mov_reg(X0, X21));
+            b.emit(movz(X1, 0xffff, 0)); // Darwin SOL_SOCKET
+            b.emit(movz(X2, 0x1022, 0)); // Darwin SO_NOSIGPIPE
+            b.emit(mov_sp(X3, SP));
+            b.emit(movz(X4, 4, 0));
+            b.call_import(IMP_SETSOCKOPT);
+
+            // Apply O_NONBLOCK (Darwin 4) if Linux SOCK_NONBLOCK (0x800) was requested.
+            b.bind(check_nb);
+            b.emit(movz(X9, 0x800, 0));
+            b.emit(and_reg(X9, X20, X9));
+            b.cbz(X9, check_cloexec);
+            b.emit(movz(X10, 4, 0)); // Darwin O_NONBLOCK
+            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
+            b.emit(mov_reg(X0, X21));
+            b.emit(movz(X1, 4, 0)); // F_SETFL
+            b.call_import(IMP_FCNTL);
+
+            // Apply FD_CLOEXEC (1) if Linux SOCK_CLOEXEC (0x80000) was requested.
+            b.bind(check_cloexec);
+            b.emit(movz(X9, 0x0008, 1)); // 0x80000
+            b.emit(and_reg(X9, X20, X9));
+            b.cbz(X9, ret_fd);
+            b.emit(movz(X10, 1, 0)); // FD_CLOEXEC
+            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
+            b.emit(mov_reg(X0, X21));
+            b.emit(movz(X1, 2, 0)); // F_SETFD
+            b.call_import(IMP_FCNTL);
+
+            b.bind(ret_fd);
+            b.emit(mov_reg(X0, X21));
+            b.b(done);
+
+            b.bind(on_err);
+            check_posix_error(&mut b);
+
+            b.bind(done);
+            b.emit(ldp_off(X21, X22, SP, 6));
+            b.emit(ldp_off(X19, X20, SP, 4));
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 64));
+            b.emit(RET);
+        }
+        CallKind::SockaddrCall(imp, addr, len) => {
+            // Translate Linux sockaddr_in ([2, 0]) -> Darwin ([16, 2]) and Linux
+            // sockaddr_in6 ([10, 0]) -> Darwin ([28, 30]) into a stack copy while
+            // passing already-Darwin-formatted sockaddrs through unchanged.
+            let passthrough = b.new_label();
+            let copy_loop = b.new_label();
+            let check_v6 = b.new_label();
+            let not_unix = b.new_label();
+            let do_call = b.new_label();
+
+            b.emit(sub_imm(SP, SP, 160));
+            b.emit(stp_off(FP, LR, SP, 16));
+
+            b.cbz(addr, passthrough);
+            b.cbz(len, passthrough);
+            b.emit(cmp_imm(len, 128));
+            b.b_cond(Cond::Hi, passthrough);
+
+            // Copy the address to SP.
+            b.emit(mov_reg(X9, len));
+            b.emit(mov_reg(X10, addr));
+            b.emit(mov_sp(X11, SP));
+            b.bind(copy_loop);
+            b.emit(ldr_uoff(Width::B8, X12, X10, 0));
+            b.emit(str_uoff(Width::B8, X12, X11, 0));
+            b.emit(add_imm(X10, X10, 1));
+            b.emit(add_imm(X11, X11, 1));
+            b.emit(sub_imm(X9, X9, 1));
+            b.cbnz(X9, copy_loop);
+
+            b.emit(ldr_uoff(Width::B8, X9, SP, 0));
+            b.emit(ldr_uoff(Width::B8, X10, SP, 1));
+
+            // Linux AF_INET: len >= 16, b0 == 2, b1 == 0 -> [16, 2]. Linux ignores what follows the
+            // address, but Darwin wants its exact length.
+            b.emit(cmp_imm(len, 16));
+            b.b_cond(Cond::Lo, check_v6);
+            b.emit(cmp_imm(X9, 2));
+            b.b_cond(Cond::Ne, check_v6);
+            b.cbnz(X10, check_v6);
+            b.emit(movz(X11, 16, 0));
+            b.emit(movz(X12, 2, 0));
+            b.emit(str_uoff(Width::B8, X11, SP, 0));
+            b.emit(str_uoff(Width::B8, X12, SP, 1));
+            b.emit(movz(len, 16, 0));
+            b.b(do_call);
+
+            // AF_UNIX: b0 == 1, b1 == 0 -> [len, 1]
+            b.bind(check_v6);
+            b.emit(cmp_imm(X9, 1));
+            b.b_cond(Cond::Ne, not_unix);
+            b.cbnz(X10, do_call);
+            b.emit(str_uoff(Width::B8, len, SP, 0));
+            b.emit(str_uoff(Width::B8, X9, SP, 1));
+            b.b(do_call);
+            b.bind(not_unix);
+
+            // Linux AF_INET6: len >= 28, b0 == 10, b1 == 0 -> [28, 30]
+            b.emit(cmp_imm(len, 28));
+            b.b_cond(Cond::Lo, do_call);
+            b.emit(cmp_imm(X9, 10));
+            b.b_cond(Cond::Ne, do_call);
+            b.cbnz(X10, do_call);
+            b.emit(movz(X11, 28, 0));
+            b.emit(movz(X12, 30, 0));
+            b.emit(str_uoff(Width::B8, X11, SP, 0));
+            b.emit(str_uoff(Width::B8, X12, SP, 1));
+            b.emit(movz(len, 28, 0));
+
+            b.bind(do_call);
+            b.emit(mov_sp(addr, SP));
+
+            b.bind(passthrough);
+            b.call_import(imp);
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 16));
+            b.emit(add_imm(SP, SP, 160));
+            b.emit(RET);
+        }
+        CallKind::SockaddrResult(imp, addr, len) => {
+            // Darwin starts an address with its length and a one-byte family, and Linux with a
+            // two-byte family: [16, 2] -> [2, 0], [28, 30] -> [10, 0] and [n, 1] -> [1, 0].
+            let sized = b.new_label();
+            let keep_family = b.new_label();
+            let done = b.new_label();
+
+            b.emit(sub_imm(SP, SP, 48));
+            b.emit(stp_off(FP, LR, SP, 4));
+            b.emit(stp_off(addr, len, SP, 0));
+            // The buffer's size, which the call replaces with the address's whole length.
+            b.emit(movz(X9, 0, 0));
+            b.cbz(len, sized);
+            b.emit(ldr_uoff(Width::B32, X9, len, 0));
+            b.bind(sized);
+            b.emit(str_uoff(Width::B64, X9, SP, 2));
+
+            b.call_import(imp);
+            check_posix_error(&mut b);
+
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, done);
+            b.emit(ldp_off(X10, X11, SP, 0));
+            b.cbz(X10, done);
+            b.cbz(X11, done);
+            b.emit(ldr_uoff(Width::B64, X9, SP, 2));
+            b.emit(cmp_imm(X9, 2));
+            b.b_cond(Cond::Lo, done);
+            b.emit(ldr_uoff(Width::B32, X9, X11, 0));
+            b.emit(cmp_imm(X9, 2));
+            b.b_cond(Cond::Lo, done);
+
+            b.emit(ldr_uoff(Width::B8, X9, X10, 1));
+            b.emit(cmp_imm(X9, 30));
+            b.b_cond(Cond::Ne, keep_family);
+            b.emit(movz(X9, 10, 0));
+            b.bind(keep_family);
+            b.emit(str_uoff(Width::B8, X9, X10, 0));
+            b.emit(str_uoff(Width::B8, XZR, X10, 1));
+
+            b.bind(done);
+            b.emit(ldp_off(FP, LR, SP, 4));
+            b.emit(add_imm(SP, SP, 48));
+            b.emit(RET);
+        }
+        CallKind::Setsockopt(level, optname) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(movz(X1, level, 0));
+            b.emit(movz(X2, optname, 0));
+            b.call_import(IMP_SETSOCKOPT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Kqueue => {
+            let bad = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Le, bad);
+            b.call_import(IMP_KQUEUE);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.b(done);
+            b.bind(bad);
+            b.emit(movn(X0, 21, 0)); // -22 (-EINVAL)
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Kqueue1 => {
+            let bad = b.new_label();
+            let on_err = b.new_label();
+            let fcntl_err = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 48));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(stp_off(X19, X20, SP, 4));
+            b.emit(add_imm(FP, SP, 16));
+            b.emit(uxt(Width::B32, X19, X0)); // Linux epoll_create1 flags
+            // Only EPOLL_CLOEXEC (0x80000) is valid.
+            b.load_imm(X9, !0x8_0000u64);
+            b.emit(and_reg(X9, X19, X9));
+            b.cbnz(X9, bad);
+            b.call_import(IMP_KQUEUE);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, on_err);
+            b.emit(mov_reg(X20, X0));
+            b.cbz(X19, done);
+            b.emit(movz(X9, 1, 0)); // FD_CLOEXEC
+            b.emit(str_uoff(Width::B64, X9, SP, 0)); // Apple Silicon variadic arg
+            b.emit(mov_reg(X0, X20));
+            b.emit(movz(X1, 2, 0)); // F_SETFD
+            b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, fcntl_err);
+            b.emit(mov_reg(X0, X20));
+            b.b(done);
+            b.bind(fcntl_err);
+            check_posix_error(&mut b);
+            b.emit(mov_reg(X19, X0));
+            b.emit(mov_reg(X0, X20));
+            b.call_import(IMP_CLOSE);
+            b.emit(mov_reg(X0, X19));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.b(done);
+            b.bind(bad);
+            b.emit(movn(X0, 21, 0)); // -22 (-EINVAL)
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 4));
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 48));
+            b.emit(RET);
+        }
+        CallKind::KqueueCtlAdd => {
+            emit_kqueue_ctl_add_or_mod(&mut b, false);
+        }
+        CallKind::KqueueCtlMod => {
+            emit_kqueue_ctl_add_or_mod(&mut b, true);
+        }
+        CallKind::KqueueCtlDel => {
+            let on_kevent_err = b.new_label();
+            let del_ok = b.new_label();
+            let done = b.new_label();
+            // [SP+0..64): ch[2] (EV_DELETE | EV_RECEIPT for READ and WRITE)
+            // [SP+64..128): rcpt[2]
+            // [SP+128..144): saved FP, LR
+            b.emit(sub_imm(SP, SP, 144));
+            b.emit(stp_off(FP, LR, SP, 16));
+            b.emit(add_imm(FP, SP, 128));
+            b.emit(sxt(Width::B32, X0, X0)); // kq
+            b.emit(sxt(Width::B32, X2, X2)); // fd
+
+            // ch[0]: EVFILT_READ (-1), EV_DELETE | EV_RECEIPT (0x42)
+            b.emit(movz(X10, 0x0042, 0));
+            b.emit(str_uoff(Width::B64, X2, SP, 0));
+            b.emit(movz(X9, 0xffff, 0));
+            b.emit(str_uoff(Width::B16, X9, SP, 4));
+            b.emit(str_uoff(Width::B16, X10, SP, 5));
+            b.emit(str_uoff(Width::B32, XZR, SP, 3));
+            b.emit(str_uoff(Width::B64, XZR, SP, 2));
+            b.emit(str_uoff(Width::B64, XZR, SP, 3));
+
+            // ch[1]: EVFILT_WRITE (-2), EV_DELETE | EV_RECEIPT (0x42)
+            b.emit(str_uoff(Width::B64, X2, SP, 4));
+            b.emit(movz(X9, 0xfffe, 0));
+            b.emit(str_uoff(Width::B16, X9, SP, 20));
+            b.emit(str_uoff(Width::B16, X10, SP, 21));
+            b.emit(str_uoff(Width::B32, XZR, SP, 11));
+            b.emit(str_uoff(Width::B64, XZR, SP, 6));
+            b.emit(str_uoff(Width::B64, XZR, SP, 7));
+
+            // Pre-populate receipt data with ENOENT (2) so a short kevent return never reads garbage.
+            b.emit(movz(X9, 2, 0));
+            b.emit(str_uoff(Width::B64, X9, SP, 10)); // rcpt[0].data
+            b.emit(str_uoff(Width::B64, X9, SP, 14)); // rcpt[1].data
+
+            b.emit(mov_sp(X1, SP));
+            b.emit(movz(X2, 2, 0));
+            b.emit(add_imm(X3, SP, 64));
+            b.emit(movz(X4, 2, 0));
+            b.emit(movz(X5, 0, 0));
+            b.call_import(IMP_KEVENT);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, on_kevent_err);
+
+            // Succeed if either READ or WRITE existed (receipt data == 0).
+            b.emit(ldr_uoff(Width::B64, X9, SP, 10));  // rcpt[0].data
+            b.emit(ldr_uoff(Width::B64, X10, SP, 14)); // rcpt[1].data
+            b.cbz(X9, del_ok);
+            b.cbz(X10, del_ok);
+
+            // Neither existed: prefer a non-ENOENT error (e.g. EBADF) if present, else ENOENT (2).
+            b.emit(cmp_imm(X9, 2));
+            b.emit(csel(X0, X10, X9, Cond::Eq));
+            map_darwin_errno_x0(&mut b);
+            b.emit(neg_reg(X0, X0));
+            b.b(done);
+
+            b.bind(del_ok);
+            b.emit(movz(X0, 0, 0));
+            b.b(done);
+
+            b.bind(on_kevent_err);
+            check_posix_error(&mut b);
+
+            b.bind(done);
+            b.emit(ldp_off(FP, LR, SP, 16));
+            b.emit(add_imm(SP, SP, 144));
+            b.emit(RET);
+        }
+        CallKind::KqueueWait => {
+            emit_kqueue_wait(&mut b);
+        }
+        CallKind::IoctlFionbio => {
+            // Apple Silicon variadic ABI: 3rd arg (`int *on` in X2) passed at [SP].
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(add_imm(FP, SP, 16));
+            b.emit(str_uoff(Width::B64, X2, SP, 0));
+            b.emit(movz(X1, 0x667e, 0));
+            b.emit(movk(X1, 0x8004, 1)); // Darwin FIONBIO = 0x8004667e
+            b.call_import(IMP_IOCTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
+            b.emit(RET);
+        }
+        CallKind::FcntlDescriptor(command) => {
+            // On Apple ARM64, the optional argument of fcntl lives at [sp].
+            // F_GETFD only takes the two fixed arguments. Preserve the minimum
+            // descriptor for both dup commands, including atomic close-on-exec.
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(add_imm(FP, SP, 16));
+            if command != 1 {
+                b.emit(str_uoff(Width::B64, X2, SP, 0));
+            }
+            b.emit(movz(X1, command, 0));
+            b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
+            b.emit(RET);
+        }
+        CallKind::FcntlGetfl => {
+            let err = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(movz(X1, 3, 0)); // F_GETFL
+            b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, err);
+            // Translate Darwin file status flags cleanly to Linux bits without leaking Darwin bits.
+            b.emit(mov_reg(X9, X0));
+            b.emit(movz(X11, 3, 0));
+            b.emit(and_reg(X10, X9, X11));        // O_ACCMODE
+            map_flag(&mut b, 0x4, 0x800);         // O_NONBLOCK
+            map_flag(&mut b, 0x8, 0x400);         // O_APPEND
+            map_flag(&mut b, 0x40, 0x2000);       // O_ASYNC
+            map_flag(&mut b, 0x80, 0x10_1000);    // O_SYNC
+            map_flag(&mut b, 0x40_0000, 0x1000);  // O_DSYNC
+            b.emit(mov_reg(X0, X10));
+            b.b(done);
+            b.bind(err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::FcntlSetfl => {
+            let no_dsync_only = b.new_label();
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(add_imm(FP, SP, 16));
+            // Translate Linux file status flags to Darwin bits.
+            b.emit(mov_reg(X9, X2));
+            b.emit(movz(X10, 0, 0));
+            map_flag(&mut b, 0x800, 0x4);         // O_NONBLOCK
+            map_flag(&mut b, 0x400, 0x8);         // O_APPEND
+            map_flag(&mut b, 0x2000, 0x40);       // O_ASYNC
+            map_flag(&mut b, 0x10_0000, 0x80);    // O_SYNC
+            // Only set Darwin O_DSYNC when Linux O_DSYNC (0x1000) is set without O_SYNC (0x100000).
+            b.load_imm(X11, 0x10_1000);
+            b.emit(and_reg(X11, X9, X11));
+            b.load_imm(X12, 0x1000);
+            b.emit(cmp_reg(X11, X12));
+            b.b_cond(Cond::Ne, no_dsync_only);
+            b.load_imm(X12, 0x40_0000);
+            b.emit(orr_reg(X10, X10, X12));
+            b.bind(no_dsync_only);
+            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
+            b.emit(movz(X1, 4, 0)); // F_SETFL
+            b.call_import(IMP_FCNTL);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
+            b.emit(RET);
+        }
+        CallKind::Enosys => {
+            b.emit(movn(X0, 37, 0)); // -38 (-ENOSYS)
+            b.emit(RET);
+        }
+    }
+    b.resolve_labels();
+    b
+}
+
+// ---- LC_MAIN Entrypoint (`Start`)
+
+fn emit_count_list(b: &mut CodeBuf) {
+    let empty = b.new_label();
+    let str_loop = b.new_label();
+    let byte_loop = b.new_label();
+    let byte_done = b.new_label();
+    let done = b.new_label();
+
+    b.emit(cmp_imm(X9, 0));
+    b.b_cond(Cond::Eq, empty);
+    b.bind(str_loop);
+    b.emit(ldr_uoff(Width::B64, X10, X9, 0));
+    b.emit(cmp_imm(X10, 0));
+    b.b_cond(Cond::Eq, empty);
+    b.bind(byte_loop);
+    b.emit(ldr_uoff(Width::B8, X11, X10, 0));
+    b.emit(cmp_imm(X11, 0));
+    b.b_cond(Cond::Eq, byte_done);
+    b.emit(add_imm(X10, X10, 1));
+    b.emit(add_imm(X22, X22, 1));
+    b.b(byte_loop);
+    b.bind(byte_done);
+    b.emit(add_imm(X22, X22, 1));
+    b.emit(add_imm(X9, X9, 8));
+    b.emit(add_imm(X21, X21, 8));
+    b.b(str_loop);
+    b.bind(empty);
+    b.emit(add_imm(X21, X21, 8));
+    b.bind(done);
+}
+
+fn emit_copy_list(b: &mut CodeBuf) {
+    let empty = b.new_label();
+    let str_loop = b.new_label();
+    let byte_loop = b.new_label();
+    let byte_done = b.new_label();
+
+    b.emit(cmp_imm(X9, 0));
+    b.b_cond(Cond::Eq, empty);
+    b.bind(str_loop);
+    b.emit(ldr_uoff(Width::B64, X10, X9, 0));
+    b.emit(cmp_imm(X10, 0));
+    b.b_cond(Cond::Eq, empty);
+    b.emit(str_uoff(Width::B64, X24, X23, 0));
+    b.emit(add_imm(X23, X23, 8));
+    b.bind(byte_loop);
+    b.emit(ldr_uoff(Width::B8, X11, X10, 0));
+    b.emit(cmp_imm(X11, 0));
+    b.b_cond(Cond::Eq, byte_done);
+    b.emit(str_uoff(Width::B8, X11, X24, 0));
+    b.emit(add_imm(X10, X10, 1));
+    b.emit(add_imm(X24, X24, 1));
+    b.b(byte_loop);
+    b.bind(byte_done);
+    b.emit(str_uoff(Width::B8, XZR, X24, 0));
+    b.emit(add_imm(X24, X24, 1));
+    b.emit(add_imm(X9, X9, 8));
+    b.b(str_loop);
+    b.bind(empty);
+    b.emit(str_uoff(Width::B64, XZR, X23, 0));
+    b.emit(add_imm(X23, X23, 8));
+}
+
+pub fn emit_start(main_key: ItemKey) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let reloc_loop = b.new_label();
+    let reloc_done = b.new_label();
+    let mmap_ok = b.new_label();
+
+    // VERY FIRST instruction: BaseReg = VA of Start, then subtract start_offset -> image base!
+    b.emit(adr(BASE_REG, 0));
+    b.load_item_offset(X9, rt_key(MARKER_START_OFF), 0);
+    b.emit(sub_reg(BASE_REG, BASE_REG, X9));
+    b.emit(mov_reg(X19, X1)); // argv
+    b.emit(mov_reg(X20, X2)); // envp
+
+    // 1. Relocate all static pointers in [PointersStart .. PointersEnd)
+    b.load_item_addr(X9, rt_key(MARKER_POINTERS_START), 0);
+    b.load_item_addr(X10, rt_key(MARKER_POINTERS_END), 0);
+    b.bind(reloc_loop);
+    b.emit(cmp_reg(X9, X10));
+    b.b_cond(Cond::Eq, reloc_done);
+    b.emit(ldr_uoff(Width::B64, X11, X9, 0));
+    b.emit(ldr_uoff(Width::B64, X12, X9, 2));
+    b.emit(add_reg(X11, X11, BASE_REG));
+    b.emit(add_reg(X12, X12, BASE_REG));
+    b.emit(str_uoff(Width::B64, X12, X11, 0));
+    b.emit(add_imm(X9, X9, 24));
+    b.b(reloc_loop);
+    b.bind(reloc_done);
+
+    // 2. Copy argv & envp into mmap'd buffer and store 6 bounds in RT_BOUNDS (static 2001)
+    b.emit(movz(X21, 0, 0));
+    b.emit(movz(X22, 0, 0));
+    b.emit(mov_reg(X9, X19));
+    emit_count_list(&mut b);
+    b.emit(mov_reg(X9, X20));
+    emit_count_list(&mut b);
+
+    b.emit(add_reg(X1, X21, X22));
+    b.emit(add_imm(X1, X1, 16));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, mmap_ok);
+    b.emit(brk(2));
+    b.bind(mmap_ok);
+
+    b.emit(mov_reg(X23, X0));
+    b.emit(add_reg(X24, X0, X21));
+    b.load_item_addr(X14, rt_key(RT_BOUNDS), 0);
+    b.emit(str_uoff(Width::B64, X24, X14, 0));
+    b.emit(str_uoff(Width::B64, X23, X14, 3));
+    b.emit(mov_reg(X9, X19));
+    emit_copy_list(&mut b);
+    b.emit(str_uoff(Width::B64, X24, X14, 1));
+    b.emit(str_uoff(Width::B64, X23, X14, 4));
+    b.emit(mov_reg(X9, X20));
+    emit_copy_list(&mut b);
+    b.emit(str_uoff(Width::B64, X24, X14, 2));
+    b.emit(str_uoff(Width::B64, X23, X14, 5));
+
+    // 3. Init Rattle registers and call `main`
+    b.emit(movz(TLS_REG, 0, 0));
+    b.emit(movz(FP, 0, 0));
+    b.sub_const(LIMIT_REG, SP, 0x1E0_0000); // 30 MiB stack budget on main thread (32 MiB LC_MAIN stack)
+    b.call_item(main_key);
+
+    // 4. Exit with main's return status in X0
+    b.call_import(IMP_EXIT);
+    b.emit(brk(0));
+    b.resolve_labels();
+    b
+}
+
+// ---- ARM64 AAPCS64 Foreign Adapter (Darwin packed stack & Linux 8-byte stack slots)
+
+#[derive(Clone, Copy)]
+enum WordSrc {
+    /// Load value of Rattle param `r_idx` directly (scalar word in X0..X5 or stack).
+    RattleWord { r_idx: usize, width: Width },
+    /// The same for an `i8` or `i16`. Darwin's callee expects its caller to have extended the sign.
+    RattleSignedWord { r_idx: usize, width: Width },
+    /// High 32 bits of an 8-byte word Rattle param (2nd f32 lane of a 2x f32 HFA).
+    RattleWordHi32 { r_idx: usize },
+    /// Dereference `[rattle_param_ptr + offset]` reading `size` bytes (1..=8, byte-safe).
+    RattleDeref { r_idx: usize, offset: u64, size: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum CArgAction {
+    GprReg { dst_x: u32, src: WordSrc },
+    FpReg { dst_v: u32, is_double: bool, src: WordSrc },
+    StackWord { off: u64, size: u64, src: WordSrc },
+    StackCopy { off: u64, r_idx: usize, size: u64 },
+    CopyPtrToReg { dst_x: u32, copy_off: u64, r_idx: usize, size: u64 },
+    CopyPtrToStack { off: u64, copy_off: u64, r_idx: usize, size: u64 },
+}
+
+fn align_up_u64(v: u64, align: u64) -> u64 {
+    let a = align.max(1);
+    let mask = a.wrapping_sub(1);
+    v.wrapping_add(mask) & !mask
+}
+
+fn scalar_float_format(types: &Types<'_>, c: Concrete) -> Option<bool> {
+    match types.view(c) {
+        View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32)) => Some(false),
+        View::Scalar(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)) => Some(true),
+        _ => None,
+    }
+}
+
+/// Detect an AAPCS64 Homogeneous Floating-Point Aggregate (1..=4 fields all of `f32` or all of `f64`,
+/// packed without non-float fields or padding). Assumes `types.layout(root)` has already succeeded.
+#[partial]
+fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<(bool, usize)> {
+    if total_size == 0 || total_size > 32 {
+        return None;
+    }
+    if scalar_float_format(types, root).is_some() {
+        return None;
+    }
+    let mut stack: Vec<(u64, Concrete)> = Vec::new();
+    stack.push((0, root));
+    let mut is_double_opt: Option<bool> = None;
+    let mut count: usize = 0;
+
+    while let Some((off, ty)) = stack.pop() {
+        let sz = match types.layout(ty) {
+            Ok(l) => l.size(),
+            Err(_) => return None,
+        };
+        if sz == 0 {
+            continue;
+        }
+        match types.view(ty) {
+            View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32)) => {
+                if let Some(d) = is_double_opt {
+                    if d {
+                        return None;
+                    }
+                } else {
+                    is_double_opt = Some(false);
+                }
+                count = count.wrapping_add(1);
+                if count > 4 {
+                    return None;
+                }
+            }
+            View::Scalar(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)) => {
+                if let Some(d) = is_double_opt {
+                    if !d {
+                        return None;
+                    }
+                } else {
+                    is_double_opt = Some(true);
+                }
+                count = count.wrapping_add(1);
+                if count > 4 {
+                    return None;
+                }
+            }
+            View::Scalar(_) | View::Simd(..) | View::Const(_) | View::Witness(_) => {
+                return None;
+            }
+            View::MaybeUninit(inner) => {
+                stack.push((off, inner));
+            }
+            View::Array(elem, len) => {
+                if len > 4 {
+                    return None;
+                }
+                let elem_sz = match types.layout(elem) {
+                    Ok(l) => l.size(),
+                    Err(_) => return None,
+                };
+                let mut k = len;
+                while k > 0 {
+                    k = k.wrapping_sub(1);
+                    stack.push((off.wrapping_add(k.wrapping_mul(elem_sz)), elem));
+                }
+            }
+            View::Instance(_) => {
+                let Some(shape) = types.try_shape(ty) else {
+                    return None;
+                };
+                if shape.variant_count() != 1 || shape.tag().size() != 0 {
+                    return None;
+                }
+                let Some(fc) = shape.field_count(0) else {
+                    return None;
+                };
+                let mut k = fc;
+                while k > 0 {
+                    k = k.wrapping_sub(1);
+                    let Some((foff, fty)) = shape.field(0, k) else {
+                        return None;
+                    };
+                    stack.push((off.wrapping_add(foff), fty));
+                }
+            }
+        }
+    }
+
+    let is_double = is_double_opt?;
+    let elem_sz: u64 = if is_double { 8 } else { 4 };
+    if count >= 1 && count <= 4 && total_size == (count as u64).wrapping_mul(elem_sz) {
+        Some((is_double, count))
+    } else {
+        None
+    }
+}
+
+fn rattle_param_fp_off(r_idx: usize) -> i64 {
+    if r_idx < 6 {
+        (-16i64).wrapping_sub((r_idx as i64).wrapping_mul(8))
+    } else {
+        16i64.wrapping_add(((r_idx.wrapping_sub(6)) as i64).wrapping_mul(8))
+    }
+}
+
+/// Load `size` bytes (`1..=8`) from `[base + off]` into `dst` without reading past `base + off + size`.
+/// Uses `X11` as scratch when `size` is not 1/2/4/8.
+#[partial]
+fn emit_load_nbytes(b: &mut CodeBuf, dst: u32, base: u32, off: u64, size: u64) {
+    if size == 8 {
+        b.load_at(Width::B64, dst, base, off as i64);
+    } else if size == 4 {
+        b.load_at(Width::B32, dst, base, off as i64);
+    } else if size == 2 {
+        b.load_at(Width::B16, dst, base, off as i64);
+    } else if size == 1 {
+        b.load_at(Width::B8, dst, base, off as i64);
+    } else {
+        b.emit(movz(dst, 0, 0));
+        let mut bi: u64 = 0;
+        while bi < size && bi < 8 {
+            b.load_at(Width::B8, X11, base, off.wrapping_add(bi) as i64);
+            if bi > 0 {
+                b.emit(lsl_imm(X11, X11, bi.wrapping_mul(8) as u32));
+            }
+            b.emit(orr_reg(dst, dst, X11));
+            bi = bi.wrapping_add(1);
+        }
+    }
+}
+
+/// Store low `size` bytes (`1..=8`) of `src` into `[base + off]`. Uses `X11` as scratch if non-power-of-two.
+#[partial]
+fn emit_store_nbytes(b: &mut CodeBuf, src: u32, base: u32, off: u64, size: u64) {
+    if size == 8 {
+        b.store_at(Width::B64, src, base, off as i64);
+    } else if size == 4 {
+        b.store_at(Width::B32, src, base, off as i64);
+    } else if size == 2 {
+        b.store_at(Width::B16, src, base, off as i64);
+    } else if size == 1 {
+        b.store_at(Width::B8, src, base, off as i64);
+    } else {
+        let mut bi: u64 = 0;
+        while bi < size && bi < 8 {
+            if bi == 0 {
+                b.store_at(Width::B8, src, base, off as i64);
+            } else {
+                b.emit(lsr_imm(X11, src, bi.wrapping_mul(8) as u32));
+                b.store_at(Width::B8, X11, base, off.wrapping_add(bi) as i64);
+            }
+            bi = bi.wrapping_add(1);
+        }
+    }
+}
+
+/// Copy `size` bytes from `[src_base]` to `[dst_base + dst_off]`. Uses `X11` as scratch.
+#[partial]
+fn emit_memcpy_const(b: &mut CodeBuf, dst_base: u32, dst_off: u64, src_base: u32, size: u64) {
+    let mut off: u64 = 0;
+    while off.wrapping_add(8) <= size {
+        b.load_at(Width::B64, X11, src_base, off as i64);
+        b.store_at(Width::B64, X11, dst_base, dst_off.wrapping_add(off) as i64);
+        off = off.wrapping_add(8);
+    }
+    while off < size {
+        b.load_at(Width::B8, X11, src_base, off as i64);
+        b.store_at(Width::B8, X11, dst_base, dst_off.wrapping_add(off) as i64);
+        off = off.wrapping_add(1);
+    }
+}
+
+fn emit_load_word_src(b: &mut CodeBuf, src: WordSrc, dst: u32) {
+    match src {
+        WordSrc::RattleWord { r_idx, width } => {
+            b.load_at(Width::B64, dst, FP, rattle_param_fp_off(r_idx));
+            if !matches!(width, Width::B64) {
+                b.emit(uxt(width, dst, dst));
+            }
+        }
+        WordSrc::RattleSignedWord { r_idx, width } => {
+            b.load_at(Width::B64, dst, FP, rattle_param_fp_off(r_idx));
+            b.emit(sxt(width, dst, dst));
+        }
+        WordSrc::RattleWordHi32 { r_idx } => {
+            b.load_at(Width::B64, dst, FP, rattle_param_fp_off(r_idx));
+            b.emit(lsr_imm(dst, dst, 32));
+        }
+        WordSrc::RattleDeref { r_idx, offset, size } => {
+            b.load_at(Width::B64, X9, FP, rattle_param_fp_off(r_idx));
+            emit_load_nbytes(b, dst, X9, offset, size);
+        }
+    }
+}
+
+/// Emit an ARM64 AAPCS64 adapter bridging Rattle's internal ABI to an `extern "C"` / `extern "Rust"`
+/// foreign function in a dynamically linked library (`libSystem`/`libantt_facade.dylib` on macOS,
+/// `libc.so.6`/`libantt_facade.so`/custom `.so` on ARM64 Linux).
+///
+/// Handles integers, pointers, `bool` (masked on return), slices, opaque Rust `Box<T>`,
+/// `f32`/`f64` in `S0..S7`/`D0..D7`, HFAs (1..=4 floats), `u128`/`i128`, `#[repr(C)]` composites
+/// (`<=16 B` in registers and `>16 B` via caller-copy pointer / `X8` indirect return), and exact
+/// stack argument alignment (`8`-byte stride on Linux AAPCS64 vs natural packing on Darwin).
+#[partial]
+pub fn emit_foreign_adapter(
+    crossing: &Crossing,
+    types: &mut Types<'_>,
+    got_slot: u32,
+    is_linux: bool,
+) -> Result<CodeBuf, String> {
+    emit_foreign_adapter_with_reloc(crossing, types, got_slot, is_linux, false)
+}
+
+#[partial]
+pub fn emit_foreign_adapter_with_reloc(
+    crossing: &Crossing,
+    types: &mut Types<'_>,
+    got_slot: u32,
+    is_linux: bool,
+    relocatable: bool,
+) -> Result<CodeBuf, String> {
+    let header = crossing.header().get();
+    let mut g_args = Vec::new();
+    let mut g: u32 = 0;
+    while g < header.generics.parameter_count {
+        g_args.push(Concrete::scalar(Ty::Unit));
+        g = g.wrapping_add(1);
+    }
+    let env = types
+        .instantiate(&header.generics, &g_args)
+        .map_err(|_| String::from("arm64: foreign adapter instantiate failed"))?;
+
+    let mut actions: Vec<CArgAction> = Vec::new();
+    let mut ngrn: u32 = 0;
+    let mut nsrn: u32 = 0;
+    let mut nsaa: u64 = 0;
+    let mut copy_area_off: u64 = 0;
+
+    let mut r_idx: usize = 0;
+    for pty in header.parameters.clone() {
+        let is_darwin_variadic = !is_linux
+            && matches!(crossing.variadic_fixed(), Some(fixed) if r_idx >= fixed as usize);
+        if is_darwin_variadic {
+            ngrn = 8;
+            nsrn = 8;
+        }
+        let concrete = env
+            .resolve(pty)
+            .map_err(|_| String::from("arm64: foreign adapter param resolve failed"))?;
+        let layout = types
+            .layout(concrete)
+            .map_err(|_| String::from("arm64: foreign adapter param layout failed"))?;
+        let sz = layout.size();
+        let nat_align = layout.align().max(1);
+        let param_is_word = is_word_type(types, concrete);
+
+        if crossing.is_slice(r_idx) {
+            let mut part: u64 = 0;
+            while part < 2 {
+                let src = WordSrc::RattleDeref {
+                    r_idx,
+                    offset: part.wrapping_mul(8),
+                    size: 8,
+                };
+                if ngrn < 8 {
+                    actions.push(CArgAction::GprReg { dst_x: ngrn, src });
+                    ngrn = ngrn.wrapping_add(1);
+                } else {
+                    nsaa = align_up_u64(nsaa, 8);
+                    actions.push(CArgAction::StackWord {
+                        off: nsaa,
+                        size: 8,
+                        src,
+                    });
+                    nsaa = nsaa.wrapping_add(8);
+                }
+                part = part.wrapping_add(1);
+            }
+        } else if sz == 0 {
+            // Skip ZST
+        } else if let Some(is_double) = scalar_float_format(types, concrete) {
+            let w = if is_double { Width::B64 } else { Width::B32 };
+            let src = WordSrc::RattleWord { r_idx, width: w };
+            if nsrn < 8 {
+                actions.push(CArgAction::FpReg {
+                    dst_v: nsrn,
+                    is_double,
+                    src,
+                });
+                nsrn = nsrn.wrapping_add(1);
+            } else {
+                let align = if is_linux || is_darwin_variadic { 8 } else { sz };
+                let slot = if is_linux || is_darwin_variadic { 8 } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                actions.push(CArgAction::StackWord {
+                    off: nsaa,
+                    size: slot,
+                    src,
+                });
+                nsaa = nsaa.wrapping_add(slot);
+            }
+        } else if let Some((is_double, count)) = detect_hfa(types, concrete, sz) {
+            let elem_sz: u64 = if is_double { 8 } else { 4 };
+            let elem_w = if is_double { Width::B64 } else { Width::B32 };
+            if nsrn.wrapping_add(count as u32) <= 8 {
+                let mut k: usize = 0;
+                while k < count {
+                    let src = if param_is_word {
+                        if k == 0 {
+                            WordSrc::RattleWord {
+                                r_idx,
+                                width: elem_w,
+                            }
+                        } else {
+                            WordSrc::RattleWordHi32 { r_idx }
+                        }
+                    } else {
+                        WordSrc::RattleDeref {
+                            r_idx,
+                            offset: (k as u64).wrapping_mul(elem_sz),
+                            size: elem_sz,
+                        }
+                    };
+                    actions.push(CArgAction::FpReg {
+                        dst_v: nsrn.wrapping_add(k as u32),
+                        is_double,
+                        src,
+                    });
+                    k = k.wrapping_add(1);
+                }
+                nsrn = nsrn.wrapping_add(count as u32);
+            } else {
+                nsrn = 8;
+                let align = if is_linux { elem_sz.max(8) } else { elem_sz };
+                let slot = if is_linux { align_up_u64(sz, 8) } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                if param_is_word {
+                    actions.push(CArgAction::StackWord {
+                        off: nsaa,
+                        size: sz,
+                        src: WordSrc::RattleWord {
+                            r_idx,
+                            width: Width::from_bytes(sz),
+                        },
+                    });
+                } else {
+                    actions.push(CArgAction::StackCopy {
+                        off: nsaa,
+                        r_idx,
+                        size: sz,
+                    });
+                }
+                nsaa = nsaa.wrapping_add(slot);
+            }
+        } else if sz <= 8 {
+            let is_short_signed = matches!(
+                types.view(concrete),
+                View::Scalar(Ty::Int(IntTy::I8 | IntTy::I16))
+            );
+            let src = if param_is_word && is_short_signed {
+                WordSrc::RattleSignedWord {
+                    r_idx,
+                    width: Width::from_bytes(sz),
+                }
+            } else if param_is_word {
+                WordSrc::RattleWord {
+                    r_idx,
+                    width: Width::from_bytes(sz),
+                }
+            } else {
+                WordSrc::RattleDeref {
+                    r_idx,
+                    offset: 0,
+                    size: sz,
+                }
+            };
+            if ngrn < 8 {
+                actions.push(CArgAction::GprReg { dst_x: ngrn, src });
+                ngrn = ngrn.wrapping_add(1);
+            } else {
+                // On Linux AAPCS64 all stack args occupy 8-byte slots; on Darwin only
+                // fundamental scalars pack to natural alignment/size while composites use 8-byte slots.
+                let is_scalar = matches!(types.view(concrete), View::Scalar(_));
+                let align = if is_linux || is_darwin_variadic || !is_scalar { 8 } else { nat_align.min(8) };
+                let slot = if is_linux || is_darwin_variadic || !is_scalar { 8 } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                actions.push(CArgAction::StackWord {
+                    off: nsaa,
+                    size: slot,
+                    src,
+                });
+                nsaa = nsaa.wrapping_add(slot);
+            }
+        } else if sz <= 16 {
+            // Standard AAPCS64 (Linux) aligns 16-byte-aligned register args (u128/i128) to an
+            // even GPR (Rule C.8); Darwin ARM64 does not skip an odd GPR.
+            if is_linux && nat_align == 16 && (ngrn & 1) != 0 {
+                ngrn = ngrn.wrapping_add(1);
+            }
+            if ngrn.wrapping_add(2) <= 8 {
+                actions.push(CArgAction::GprReg {
+                    dst_x: ngrn,
+                    src: WordSrc::RattleDeref {
+                        r_idx,
+                        offset: 0,
+                        size: 8,
+                    },
+                });
+                actions.push(CArgAction::GprReg {
+                    dst_x: ngrn.wrapping_add(1),
+                    src: WordSrc::RattleDeref {
+                        r_idx,
+                        offset: 8,
+                        size: sz.wrapping_sub(8),
+                    },
+                });
+                ngrn = ngrn.wrapping_add(2);
+            } else {
+                ngrn = 8;
+                let align = nat_align.max(8);
+                nsaa = align_up_u64(nsaa, align);
+                actions.push(CArgAction::StackCopy {
+                    off: nsaa,
+                    r_idx,
+                    size: sz,
+                });
+                nsaa = nsaa.wrapping_add(align_up_u64(sz, 8));
+            }
+        } else {
+            // AAPCS64 Rule B.4: composite > 16 bytes passed by pointer to caller-allocated copy
+            let copy_align = nat_align.max(16);
+            copy_area_off = align_up_u64(copy_area_off, copy_align);
+            let this_copy = copy_area_off;
+            copy_area_off = copy_area_off.wrapping_add(align_up_u64(sz, 16));
+            if ngrn < 8 {
+                actions.push(CArgAction::CopyPtrToReg {
+                    dst_x: ngrn,
+                    copy_off: this_copy,
+                    r_idx,
+                    size: sz,
+                });
+                ngrn = ngrn.wrapping_add(1);
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                actions.push(CArgAction::CopyPtrToStack {
+                    off: nsaa,
+                    copy_off: this_copy,
+                    r_idx,
+                    size: sz,
+                });
+                nsaa = nsaa.wrapping_add(8);
+            }
+        }
+        r_idx = r_idx.wrapping_add(1);
+    }
+
+    let ret_concrete = env
+        .resolve(header.result)
+        .map_err(|_| String::from("arm64: foreign adapter result resolve failed"))?;
+    let ret_layout = types
+        .layout(ret_concrete)
+        .map_err(|_| String::from("arm64: foreign adapter result layout failed"))?;
+    let ret_sz = ret_layout.size();
+    let ret_is_word = is_word_type(types, ret_concrete);
+    let ret_is_bool = matches!(types.view(ret_concrete), View::Scalar(Ty::Bool));
+    let ret_float = scalar_float_format(types, ret_concrete);
+    let ret_hfa = if ret_float.is_none() {
+        detect_hfa(types, ret_concrete, ret_sz)
+    } else {
+        None
+    };
+    let ret_indirect_x8 = ret_sz > 16 && ret_hfa.is_none();
+
+    let c_stack_frame = align_up_u64(nsaa, 16);
+    let copy_frame = align_up_u64(copy_area_off, 16);
+    let total_frame = 64u64.wrapping_add(c_stack_frame).wrapping_add(copy_frame);
+
+    let mut b = CodeBuf::new();
+    b.relocatable = relocatable;
+    // Prologue: save FP/LR, spill X8 (RES_REG) at [FP-8], incoming X0..X5 at [FP-16..-56]
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.sub_const(SP, SP, total_frame);
+    b.store_at(Width::B64, RES_REG, FP, -8);
+    b.store_at(Width::B64, X0, FP, -16);
+    b.store_at(Width::B64, X1, FP, -24);
+    b.store_at(Width::B64, X2, FP, -32);
+    b.store_at(Width::B64, X3, FP, -40);
+    b.store_at(Width::B64, X4, FP, -48);
+    b.store_at(Width::B64, X5, FP, -56);
+
+    // 1. Perform all stack writes and >16 B argument copies first (before populating X0..X7)
+    let mut ai: usize = 0;
+    while ai < actions.len() {
+        if let Some(act) = actions.get(ai).copied() {
+            match act {
+                CArgAction::StackWord { off, size, src } => {
+                    emit_load_word_src(&mut b, src, X10);
+                    emit_store_nbytes(&mut b, X10, SP, off, size);
+                }
+                CArgAction::StackCopy { off, r_idx, size } => {
+                    b.load_at(Width::B64, X9, FP, rattle_param_fp_off(r_idx));
+                    emit_memcpy_const(&mut b, SP, off, X9, size);
+                }
+                CArgAction::CopyPtrToReg { copy_off, r_idx, size, .. } => {
+                    let sp_copy = c_stack_frame.wrapping_add(copy_off);
+                    b.load_at(Width::B64, X9, FP, rattle_param_fp_off(r_idx));
+                    emit_memcpy_const(&mut b, SP, sp_copy, X9, size);
+                }
+                CArgAction::CopyPtrToStack { off, copy_off, r_idx, size } => {
+                    let sp_copy = c_stack_frame.wrapping_add(copy_off);
+                    b.load_at(Width::B64, X9, FP, rattle_param_fp_off(r_idx));
+                    emit_memcpy_const(&mut b, SP, sp_copy, X9, size);
+                    b.add_const(X10, SP, sp_copy);
+                    b.store_at(Width::B64, X10, SP, off as i64);
+                }
+                CArgAction::GprReg { .. } | CArgAction::FpReg { .. } => {}
+            }
+        }
+        ai = ai.wrapping_add(1);
+    }
+
+    // 2. Populate outgoing FP registers (V0..V7) and GPRs (X0..X7)
+    ai = 0;
+    while ai < actions.len() {
+        if let Some(act) = actions.get(ai).copied() {
+            match act {
+                CArgAction::FpReg { dst_v, is_double, src } => {
+                    emit_load_word_src(&mut b, src, X10);
+                    b.emit(fmov_from_gpr(is_double, dst_v, X10));
+                }
+                CArgAction::GprReg { dst_x, src } => {
+                    emit_load_word_src(&mut b, src, arg_reg(dst_x as usize));
+                }
+                CArgAction::CopyPtrToReg { dst_x, copy_off, .. } => {
+                    let sp_copy = c_stack_frame.wrapping_add(copy_off);
+                    b.add_const(arg_reg(dst_x as usize), SP, sp_copy);
+                }
+                CArgAction::StackWord { .. }
+                | CArgAction::StackCopy { .. }
+                | CArgAction::CopyPtrToStack { .. } => {}
+            }
+        }
+        ai = ai.wrapping_add(1);
+    }
+
+    // If C returns >16 B composite indirectly, pass Rattle's RES_REG directly in X8!
+    if ret_indirect_x8 {
+        b.load_at(Width::B64, RES_REG, FP, -8);
+    }
+
+    // 3. Call foreign GOT slot
+    b.call_import(got_slot);
+
+    // 4. Write C return value into Rattle's return location
+    if ret_sz > 0 {
+        if let Some(is_double) = ret_float {
+            b.emit(fmov_to_gpr(is_double, X0, 0));
+        } else if let Some((is_double, count)) = ret_hfa {
+            let elem_sz: u64 = if is_double { 8 } else { 4 };
+            let elem_w = if is_double { Width::B64 } else { Width::B32 };
+            if ret_is_word {
+                b.emit(fmov_to_gpr(is_double, X0, 0));
+                if count == 2 && !is_double {
+                    b.emit(fmov_to_gpr(false, X9, 1));
+                    b.emit(lsl_imm(X9, X9, 32));
+                    b.emit(orr_reg(X0, X0, X9));
+                }
+            } else {
+                b.load_at(Width::B64, X9, FP, -8);
+                let mut k: usize = 0;
+                while k < count {
+                    b.emit(fmov_to_gpr(is_double, X10, k as u32));
+                    b.store_at(elem_w, X10, X9, (k as i64).wrapping_mul(elem_sz as i64));
+                    k = k.wrapping_add(1);
+                }
+            }
+        } else if ret_sz <= 8 {
+            if ret_is_bool {
+                b.emit(movz(X9, 1, 0));
+                b.emit(and_reg(X0, X0, X9));
+            } else if !ret_is_word {
+                b.load_at(Width::B64, X9, FP, -8);
+                emit_store_nbytes(&mut b, X0, X9, 0, ret_sz);
+            }
+        } else if ret_sz <= 16 {
+            b.load_at(Width::B64, X9, FP, -8);
+            emit_store_nbytes(&mut b, X0, X9, 0, 8);
+            emit_store_nbytes(&mut b, X1, X9, 8, ret_sz.wrapping_sub(8));
+        }
+        // ret_sz > 16 (non-HFA): C already wrote directly into [X8] (RES_REG)
+    }
+
+    // 5. Epilogue
+    b.emit(mov_sp(SP, FP));
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    Ok(b)
+}
+
+// ---- Shared Library Initialization (`RT_LIB_INIT`) & C-to-Rattle AAPCS64 Entry Trampolines
+
+/// Initialize `BASE_REG` for a shared library (`.so` on Linux, `.dylib` on macOS).
+///
+/// On Linux `.so`, `ld-linux-aarch64.so.1` already applies all `R_AARCH64_RELATIVE` entries
+/// in `.rela.dyn` at load time, so this only computes `BASE_REG = adr(0) - MARKER_LIB_INIT_OFF`.
+/// On macOS `.dylib`, when static pointer relocations are present, this also performs a
+/// thread-safe once-only relocation pass over `[PointersStart .. PointersEnd)` guarded by
+/// `RT_LIB_INIT_STATE` (`0 = uninit`, `1 = running`, `2 = done`).
+pub fn emit_lib_init(is_linux: bool, has_pointers: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+
+    // Word 0 MUST sit at image offset MARKER_LIB_INIT_OFF.
+    b.emit(adr(BASE_REG, 0));
+    b.load_item_offset(X9, rt_key(MARKER_LIB_INIT_OFF), 0);
+    b.emit(sub_reg(BASE_REG, BASE_REG, X9));
+
+    if !is_linux && has_pointers {
+        let retry = b.new_label();
+        let spin = b.new_label();
+        let done_clrex = b.new_label();
+        let reloc_loop = b.new_label();
+        let reloc_done = b.new_label();
+        let done = b.new_label();
+
+        b.load_item_addr(X9, rt_key(RT_LIB_INIT_STATE), 0);
+        b.emit(ldar(Width::B32, X10, X9));
+        b.emit(cmp_imm(X10, 2));
+        b.b_cond(Cond::Eq, done);
+
+        // Thread-safe ARMv8.0-A LL/SC once-only latch (0 -> 1 -> 2)
+        b.bind(retry);
+        b.emit(ldaxr(Width::B32, X10, X9));
+        b.emit(cmp_imm(X10, 2));
+        b.b_cond(Cond::Eq, done_clrex);
+        b.emit(cmp_imm(X10, 0));
+        b.b_cond(Cond::Ne, spin);
+        b.emit(movz(X11, 1, 0));
+        b.emit(stlxr(Width::B32, X12, X11, X9));
+        b.cbnz(X12, retry);
+
+        // Winner: relocate all static pointers in [PointersStart .. PointersEnd)
+        b.load_item_addr(X10, rt_key(MARKER_POINTERS_START), 0);
+        b.load_item_addr(X11, rt_key(MARKER_POINTERS_END), 0);
+        b.bind(reloc_loop);
+        b.emit(cmp_reg(X10, X11));
+        b.b_cond(Cond::Eq, reloc_done);
+        b.emit(ldr_uoff(Width::B64, X12, X10, 0));
+        b.emit(ldr_uoff(Width::B64, X13, X10, 2));
+        b.emit(add_reg(X12, X12, BASE_REG));
+        b.emit(add_reg(X13, X13, BASE_REG));
+        b.emit(str_uoff(Width::B64, X13, X12, 0));
+        b.emit(add_imm(X10, X10, 24));
+        b.b(reloc_loop);
+        b.bind(reloc_done);
+
+        b.emit(movz(X11, 2, 0));
+        b.emit(stlr(Width::B32, X11, X9));
+        b.b(done);
+
+        b.bind(spin);
+        b.emit(CLREX);
+        b.emit(YIELD);
+        b.b(retry);
+
+        b.bind(done_clrex);
+        b.emit(CLREX);
+
+        b.bind(done);
+    }
+
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+#[derive(Clone, Copy)]
+enum CInLoc {
+    Gpr(u32),
+    Fp(u32),
+    Stack { off: u64, size: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum EntryParamAction {
+    Zero { r_idx: usize },
+    Word { r_idx: usize, src: CInLoc, mask_bool: bool, width: Width },
+    Hfa2F32Word { r_idx: usize, lo: CInLoc, hi: CInLoc },
+    SliceBuf { r_idx: usize, buf_depth: u64, ptr_src: CInLoc, len_src: CInLoc },
+    SmallBuf { r_idx: usize, buf_depth: u64, src: CInLoc, size: u64 },
+    PairGprBuf { r_idx: usize, buf_depth: u64, lo_gpr: u32, hi_gpr: u32, size: u64 },
+    HfaRegBuf { r_idx: usize, buf_depth: u64, first_v: u32, count: usize, is_double: bool },
+    StackAddr { r_idx: usize, c_stack_off: u64 },
+    DirectPtr { r_idx: usize, src: CInLoc },
+}
+
+fn c_in_gpr_fp_off(k: u32) -> i64 {
+    (-96i64).wrapping_sub((k as i64).wrapping_mul(8))
+}
+
+fn c_in_fp_fp_off(k: u32) -> i64 {
+    (-160i64).wrapping_sub((k as i64).wrapping_mul(8))
+}
+
+fn emit_load_c_in(b: &mut CodeBuf, loc: CInLoc, dst: u32) {
+    match loc {
+        CInLoc::Gpr(k) => {
+            b.load_at(Width::B64, dst, FP, c_in_gpr_fp_off(k));
+        }
+        CInLoc::Fp(k) => {
+            b.load_at(Width::B64, dst, FP, c_in_fp_fp_off(k));
+        }
+        CInLoc::Stack { off, size } => {
+            emit_load_nbytes(b, dst, FP, 16u64.wrapping_add(off), size);
+        }
+    }
+}
+
+fn emit_entry_arg_val(b: &mut CodeBuf, act: EntryParamAction, dst: u32) {
+    match act {
+        EntryParamAction::Zero { .. } => {
+            b.emit(movz(dst, 0, 0));
+        }
+        EntryParamAction::Word { src, mask_bool, width, .. } => {
+            emit_load_c_in(b, src, dst);
+            if mask_bool {
+                b.emit(movz(X11, 1, 0));
+                b.emit(and_reg(dst, dst, X11));
+            } else if !matches!(width, Width::B64) {
+                b.emit(uxt(width, dst, dst));
+            }
+        }
+        EntryParamAction::Hfa2F32Word { lo, hi, .. } => {
+            emit_load_c_in(b, lo, dst);
+            b.emit(uxt(Width::B32, dst, dst));
+            emit_load_c_in(b, hi, X12);
+            b.emit(lsl_imm(X12, X12, 32));
+            b.emit(orr_reg(dst, dst, X12));
+        }
+        EntryParamAction::SliceBuf { buf_depth, .. }
+        | EntryParamAction::SmallBuf { buf_depth, .. }
+        | EntryParamAction::PairGprBuf { buf_depth, .. }
+        | EntryParamAction::HfaRegBuf { buf_depth, .. } => {
+            b.sub_const(dst, FP, buf_depth);
+        }
+        EntryParamAction::StackAddr { c_stack_off, .. } => {
+            b.add_const(dst, FP, 16u64.wrapping_add(c_stack_off));
+        }
+        EntryParamAction::DirectPtr { src, .. } => {
+            emit_load_c_in(b, src, dst);
+        }
+    }
+}
+
+fn entry_action_r_idx(act: EntryParamAction) -> usize {
+    match act {
+        EntryParamAction::Zero { r_idx }
+        | EntryParamAction::Word { r_idx, .. }
+        | EntryParamAction::Hfa2F32Word { r_idx, .. }
+        | EntryParamAction::SliceBuf { r_idx, .. }
+        | EntryParamAction::SmallBuf { r_idx, .. }
+        | EntryParamAction::PairGprBuf { r_idx, .. }
+        | EntryParamAction::HfaRegBuf { r_idx, .. }
+        | EntryParamAction::StackAddr { r_idx, .. }
+        | EntryParamAction::DirectPtr { r_idx, .. } => r_idx,
+    }
+}
+
+/// Emit an AAPCS64 C-to-Rattle entry trampoline for an exported `Role::Entry` function.
+///
+/// Preserves all AAPCS64 callee-saved registers (`FP`, `LR`, `X19..X28`), initializes Rattle's
+/// `BASE_REG` (via `RT_LIB_INIT` for `.so`/`.dylib`), `TLS_REG = 0`, and `LIMIT_REG` safely below
+/// `SP`, marshals C arguments (`X0..X7`, `V0..V7`, stack, `X8` indirect return) into Rattle's
+/// calling convention, invokes `target_key`, and marshals the return value back to C.
+#[partial]
+pub fn emit_export_trampoline(
+    crossing: &Crossing,
+    target_key: ItemKey,
+    types: &mut Types<'_>,
+    is_linux: bool,
+    short_branches: bool,
+    relocatable: bool,
+) -> Result<CodeBuf, String> {
+    let header = crossing.header().get();
+    let mut g_args = Vec::new();
+    let mut g: u32 = 0;
+    while g < header.generics.parameter_count {
+        g_args.push(Concrete::scalar(Ty::Unit));
+        g = g.wrapping_add(1);
+    }
+    let env = types
+        .instantiate(&header.generics, &g_args)
+        .map_err(|_| String::from("arm64: export trampoline instantiate failed"))?;
+
+    let mut actions: Vec<EntryParamAction> = Vec::new();
+    let mut ngrn: u32 = 0;
+    let mut nsrn: u32 = 0;
+    let mut nsaa: u64 = 0;
+    // Fixed save area occupies [FP - 224 .. FP]
+    let mut buf_cursor: u64 = 224;
+
+    let mut r_idx: usize = 0;
+    for pty in header.parameters.clone() {
+        let is_darwin_variadic = !is_linux
+            && matches!(crossing.variadic_fixed(), Some(fixed) if r_idx >= fixed as usize);
+        if is_darwin_variadic {
+            ngrn = 8;
+            nsrn = 8;
+        }
+        let concrete = env
+            .resolve(pty)
+            .map_err(|_| String::from("arm64: export trampoline param resolve failed"))?;
+        let layout = types
+            .layout(concrete)
+            .map_err(|_| String::from("arm64: export trampoline param layout failed"))?;
+        let sz = layout.size();
+        let nat_align = layout.align().max(1);
+        let param_is_word = is_word_type(types, concrete);
+
+        if crossing.is_slice(r_idx) {
+            let ptr_src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                let s = CInLoc::Stack { off: nsaa, size: 8 };
+                nsaa = nsaa.wrapping_add(8);
+                s
+            };
+            let len_src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                let s = CInLoc::Stack { off: nsaa, size: 8 };
+                nsaa = nsaa.wrapping_add(8);
+                s
+            };
+            buf_cursor = align_up_u64(buf_cursor.wrapping_add(16), 16);
+            actions.push(EntryParamAction::SliceBuf {
+                r_idx,
+                buf_depth: buf_cursor,
+                ptr_src,
+                len_src,
+            });
+        } else if sz == 0 {
+            actions.push(EntryParamAction::Zero { r_idx });
+        } else if let Some(is_double) = scalar_float_format(types, concrete) {
+            let w = if is_double { Width::B64 } else { Width::B32 };
+            let src = if nsrn < 8 {
+                let s = CInLoc::Fp(nsrn);
+                nsrn = nsrn.wrapping_add(1);
+                s
+            } else {
+                let align = if is_linux || is_darwin_variadic { 8 } else { sz };
+                let slot = if is_linux || is_darwin_variadic { 8 } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                let s = CInLoc::Stack { off: nsaa, size: sz };
+                nsaa = nsaa.wrapping_add(slot);
+                s
+            };
+            actions.push(EntryParamAction::Word {
+                r_idx,
+                src,
+                mask_bool: false,
+                width: w,
+            });
+        } else if let Some((is_double, count)) = detect_hfa(types, concrete, sz) {
+            let elem_sz: u64 = if is_double { 8 } else { 4 };
+            let elem_w = if is_double { Width::B64 } else { Width::B32 };
+            if nsrn.wrapping_add(count as u32) <= 8 {
+                let first_v = nsrn;
+                nsrn = nsrn.wrapping_add(count as u32);
+                if param_is_word {
+                    if count == 1 {
+                        actions.push(EntryParamAction::Word {
+                            r_idx,
+                            src: CInLoc::Fp(first_v),
+                            mask_bool: false,
+                            width: elem_w,
+                        });
+                    } else {
+                        actions.push(EntryParamAction::Hfa2F32Word {
+                            r_idx,
+                            lo: CInLoc::Fp(first_v),
+                            hi: CInLoc::Fp(first_v.wrapping_add(1)),
+                        });
+                    }
+                } else {
+                    buf_cursor = align_up_u64(buf_cursor.wrapping_add(sz), 16);
+                    actions.push(EntryParamAction::HfaRegBuf {
+                        r_idx,
+                        buf_depth: buf_cursor,
+                        first_v,
+                        count,
+                        is_double,
+                    });
+                }
+            } else {
+                nsrn = 8;
+                let align = if is_linux { elem_sz.max(8) } else { elem_sz };
+                let slot = if is_linux { align_up_u64(sz, 8) } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                if param_is_word {
+                    actions.push(EntryParamAction::Word {
+                        r_idx,
+                        src: CInLoc::Stack { off: nsaa, size: sz },
+                        mask_bool: false,
+                        width: Width::from_bytes(sz),
+                    });
+                } else {
+                    actions.push(EntryParamAction::StackAddr {
+                        r_idx,
+                        c_stack_off: nsaa,
+                    });
+                }
+                nsaa = nsaa.wrapping_add(slot);
+            }
+        } else if sz <= 8 {
+            let is_bool = matches!(types.view(concrete), View::Scalar(Ty::Bool));
+            let src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                let is_scalar = matches!(types.view(concrete), View::Scalar(_));
+                let align = if is_linux || is_darwin_variadic || !is_scalar { 8 } else { nat_align.min(8) };
+                let slot = if is_linux || is_darwin_variadic || !is_scalar { 8 } else { sz };
+                nsaa = align_up_u64(nsaa, align);
+                let s = CInLoc::Stack { off: nsaa, size: sz };
+                nsaa = nsaa.wrapping_add(slot);
+                s
+            };
+            if param_is_word {
+                actions.push(EntryParamAction::Word {
+                    r_idx,
+                    src,
+                    mask_bool: is_bool,
+                    width: Width::from_bytes(sz),
+                });
+            } else {
+                buf_cursor = align_up_u64(buf_cursor.wrapping_add(16), 16);
+                actions.push(EntryParamAction::SmallBuf {
+                    r_idx,
+                    buf_depth: buf_cursor,
+                    src,
+                    size: sz,
+                });
+            }
+        } else if sz <= 16 {
+            if is_linux && nat_align == 16 && (ngrn & 1) != 0 {
+                ngrn = ngrn.wrapping_add(1);
+            }
+            if ngrn.wrapping_add(2) <= 8 {
+                buf_cursor = align_up_u64(buf_cursor.wrapping_add(16), 16);
+                actions.push(EntryParamAction::PairGprBuf {
+                    r_idx,
+                    buf_depth: buf_cursor,
+                    lo_gpr: ngrn,
+                    hi_gpr: ngrn.wrapping_add(1),
+                    size: sz,
+                });
+                ngrn = ngrn.wrapping_add(2);
+            } else {
+                ngrn = 8;
+                let align = nat_align.max(8);
+                nsaa = align_up_u64(nsaa, align);
+                actions.push(EntryParamAction::StackAddr {
+                    r_idx,
+                    c_stack_off: nsaa,
+                });
+                nsaa = nsaa.wrapping_add(align_up_u64(sz, 8));
+            }
+        } else {
+            let src = if ngrn < 8 {
+                let s = CInLoc::Gpr(ngrn);
+                ngrn = ngrn.wrapping_add(1);
+                s
+            } else {
+                nsaa = align_up_u64(nsaa, 8);
+                let s = CInLoc::Stack { off: nsaa, size: 8 };
+                nsaa = nsaa.wrapping_add(8);
+                s
+            };
+            actions.push(EntryParamAction::DirectPtr { r_idx, src });
+        }
+        r_idx = r_idx.wrapping_add(1);
+    }
+
+    let param_count = r_idx;
+    let ret_concrete = env
+        .resolve(header.result)
+        .map_err(|_| String::from("arm64: export trampoline result resolve failed"))?;
+    let ret_layout = types
+        .layout(ret_concrete)
+        .map_err(|_| String::from("arm64: export trampoline result layout failed"))?;
+    let ret_sz = ret_layout.size();
+    let ret_is_word = is_word_type(types, ret_concrete);
+    let ret_float = scalar_float_format(types, ret_concrete);
+    let ret_hfa = if ret_float.is_none() {
+        detect_hfa(types, ret_concrete, ret_sz)
+    } else {
+        None
+    };
+    let ret_indirect_x8 = ret_sz > 16 && ret_hfa.is_none();
+
+    let ret_buf_depth = if ret_sz > 0 && !ret_is_word && !ret_indirect_x8 {
+        buf_cursor = align_up_u64(buf_cursor.wrapping_add(ret_sz), 16);
+        buf_cursor
+    } else {
+        0
+    };
+
+    let extra_rattle_args = if param_count > 6 {
+        (param_count.wrapping_sub(6) as u64).wrapping_mul(8)
+    } else {
+        0
+    };
+    let total_frame = align_up_u64(buf_cursor.wrapping_add(extra_rattle_args), 16);
+
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    b.relocatable = relocatable;
+
+    // 1. Prologue: save FP/LR, allocate frame, save X19..X28, X8, X0..X7, D0..D7
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.sub_const(SP, SP, total_frame);
+
+    b.emit(stp_off(X19, X20, FP, -2));
+    b.emit(stp_off(X21, X22, FP, -4));
+    b.emit(stp_off(X23, X24, FP, -6));
+    b.emit(stp_off(X25, TLS_REG, FP, -8));
+    b.emit(stp_off(BASE_REG, LIMIT_REG, FP, -10));
+
+    b.store_at(Width::B64, RES_REG, FP, -88);
+    let mut k: u32 = 0;
+    while k < 8 {
+        b.store_at(Width::B64, arg_reg(k as usize), FP, c_in_gpr_fp_off(k));
+        k = k.wrapping_add(1);
+    }
+    k = 0;
+    while k < 8 {
+        b.emit(fmov_to_gpr(true, X9, k));
+        b.store_at(Width::B64, X9, FP, c_in_fp_fp_off(k));
+        k = k.wrapping_add(1);
+    }
+
+    // 2. Initialize Rattle runtime registers (`BASE_REG`, `TLS_REG`, `LIMIT_REG`)
+    if !relocatable {
+        b.call_item(rt_key(RT_LIB_INIT));
+    }
+    b.emit(movz(TLS_REG, 0, 0));
+    // Set LIMIT_REG = saturating_sub(SP, 384 KiB) so Rattle stack checks succeed safely on
+    // both main threads and 512 KiB pthreads without risking stack overflow.
+    b.emit(mov_sp(X9, SP));
+    b.sub_const(X10, X9, 0x6_0000);
+    b.emit(cmp_reg(X9, X10));
+    b.emit(csel(LIMIT_REG, X10, XZR, Cond::Hi));
+
+    // 3. Materialize local parameter buffers & outgoing Rattle stack args (r_idx >= 6)
+    let mut ai: usize = 0;
+    while ai < actions.len() {
+        if let Some(act) = actions.get(ai).copied() {
+            match act {
+                EntryParamAction::SliceBuf { buf_depth, ptr_src, len_src, .. } => {
+                    emit_load_c_in(&mut b, ptr_src, X10);
+                    // C may pass NULL for an empty slice; normalize NULL to non-null aligned 4096.
+                    b.emit(cmp_imm(X10, 0));
+                    b.load_imm(X12, 4096);
+                    b.emit(csel(X10, X12, X10, Cond::Eq));
+                    b.sub_const(X9, FP, buf_depth);
+                    b.store_at(Width::B64, X10, X9, 0);
+                    emit_load_c_in(&mut b, len_src, X10);
+                    b.store_at(Width::B64, X10, X9, 8);
+                }
+                EntryParamAction::SmallBuf { buf_depth, src, size, .. } => {
+                    emit_load_c_in(&mut b, src, X10);
+                    b.sub_const(X9, FP, buf_depth);
+                    emit_store_nbytes(&mut b, X10, X9, 0, size);
+                }
+                EntryParamAction::PairGprBuf { buf_depth, lo_gpr, hi_gpr, size, .. } => {
+                    b.sub_const(X9, FP, buf_depth);
+                    b.load_at(Width::B64, X10, FP, c_in_gpr_fp_off(lo_gpr));
+                    emit_store_nbytes(&mut b, X10, X9, 0, 8);
+                    b.load_at(Width::B64, X10, FP, c_in_gpr_fp_off(hi_gpr));
+                    emit_store_nbytes(&mut b, X10, X9, 8, size.wrapping_sub(8));
+                }
+                EntryParamAction::HfaRegBuf { buf_depth, first_v, count, is_double, .. } => {
+                    let elem_sz: u64 = if is_double { 8 } else { 4 };
+                    let elem_w = if is_double { Width::B64 } else { Width::B32 };
+                    b.sub_const(X9, FP, buf_depth);
+                    let mut j: usize = 0;
+                    while j < count {
+                        b.load_at(
+                            Width::B64,
+                            X10,
+                            FP,
+                            c_in_fp_fp_off(first_v.wrapping_add(j as u32)),
+                        );
+                        b.store_at(elem_w, X10, X9, (j as i64).wrapping_mul(elem_sz as i64));
+                        j = j.wrapping_add(1);
+                    }
+                }
+                EntryParamAction::Zero { .. }
+                | EntryParamAction::Word { .. }
+                | EntryParamAction::Hfa2F32Word { .. }
+                | EntryParamAction::StackAddr { .. }
+                | EntryParamAction::DirectPtr { .. } => {}
+            }
+            let r_i = entry_action_r_idx(act);
+            if r_i >= 6 {
+                emit_entry_arg_val(&mut b, act, X10);
+                let sp_off = (r_i.wrapping_sub(6) as i64).wrapping_mul(8);
+                b.store_at(Width::B64, X10, SP, sp_off);
+            }
+        }
+        ai = ai.wrapping_add(1);
+    }
+
+    // 4. Populate Rattle register args (X0..X5) and RES_REG (X8)
+    ai = 0;
+    while ai < actions.len() {
+        if let Some(act) = actions.get(ai).copied() {
+            let r_i = entry_action_r_idx(act);
+            if r_i < 6 {
+                emit_entry_arg_val(&mut b, act, arg_reg(r_i));
+            }
+        }
+        ai = ai.wrapping_add(1);
+    }
+    if ret_indirect_x8 {
+        b.load_at(Width::B64, RES_REG, FP, -88);
+    } else if ret_sz > 0 && !ret_is_word {
+        b.sub_const(RES_REG, FP, ret_buf_depth);
+    }
+
+    // 5. Call the compiled Rattle function
+    b.call_item(target_key);
+
+    // 6. Marshal Rattle return value back to AAPCS64 C registers
+    if ret_sz > 0 {
+        if let Some(is_double) = ret_float {
+            b.emit(fmov_from_gpr(is_double, 0, X0));
+        } else if let Some((is_double, count)) = ret_hfa {
+            let elem_sz: u64 = if is_double { 8 } else { 4 };
+            let elem_w = if is_double { Width::B64 } else { Width::B32 };
+            if ret_is_word {
+                b.emit(fmov_from_gpr(is_double, 0, X0));
+                if count == 2 && !is_double {
+                    b.emit(lsr_imm(X9, X0, 32));
+                    b.emit(fmov_from_gpr(false, 1, X9));
+                }
+            } else {
+                b.sub_const(X9, FP, ret_buf_depth);
+                let mut j: usize = 0;
+                while j < count {
+                    b.load_at(elem_w, X10, X9, (j as i64).wrapping_mul(elem_sz as i64));
+                    b.emit(fmov_from_gpr(is_double, j as u32, X10));
+                    j = j.wrapping_add(1);
+                }
+            }
+        } else if ret_sz <= 8 {
+            if ret_is_word {
+                match types.view(ret_concrete) {
+                    View::Scalar(Ty::Bool | Ty::Int(IntTy::U8)) => {
+                        b.emit(uxt(Width::B8, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::U16)) => {
+                        b.emit(uxt(Width::B16, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::U32)) => {
+                        b.emit(uxt(Width::B32, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::I8)) => {
+                        b.emit(sxt(Width::B8, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::I16)) => {
+                        b.emit(sxt(Width::B16, X0, X0));
+                    }
+                    View::Scalar(Ty::Int(IntTy::I32)) => {
+                        b.emit(sxt(Width::B32, X0, X0));
+                    }
+                    _ => {}
+                }
+            } else {
+                b.sub_const(X9, FP, ret_buf_depth);
+                emit_load_nbytes(&mut b, X0, X9, 0, ret_sz);
+            }
+        } else if ret_sz <= 16 {
+            b.sub_const(X9, FP, ret_buf_depth);
+            emit_load_nbytes(&mut b, X0, X9, 0, 8);
+            emit_load_nbytes(&mut b, X1, X9, 8, ret_sz.wrapping_sub(8));
+        }
+        // ret_sz > 16 (non-HFA): Rattle already wrote directly into C's [X8] buffer!
+    }
+
+    // 7. Epilogue: restore callee-saved registers and return to C
+    b.emit(ldp_off(BASE_REG, LIMIT_REG, FP, -10));
+    b.emit(ldp_off(X25, TLS_REG, FP, -8));
+    b.emit(ldp_off(X23, X24, FP, -6));
+    b.emit(ldp_off(X21, X22, FP, -4));
+    b.emit(ldp_off(X19, X20, FP, -2));
+    b.emit(mov_sp(SP, FP));
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    Ok(b)
+}

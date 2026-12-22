@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instruction at the boundary makes the atomic access.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.o3_bytes.specs.Behaves use Syncs, under
+from Rattle.o3_emission.specs.Internal.Setup use Setup, ShownAt, frame
+from Rattle.o3_emission.specs.Lemmas.Calls.InLine.Acting use Resumes
+from Rattle.o3_emission.specs.Lemmas.Calls.InLine.Rows use Accessed, Accesses, OnlyResults, needs
+from Rattle.o3_emission.specs.Lemmas.Showing use shown_with_bytes
+from Rattle.o3_interface.specs.Boundary use IsAtAtomic
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use HasNoSpill, KeepsSpills
+from Rattle.o3_interface.specs.Names use
+    Atomic, Callee, access_of, atomic, atomic_load, release_store
+from Rattle.wide_run.specs.Places use Where
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst
+from Rattle.x86_processor.specs.Instruction use MayRun, Registers, Step, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+use RattleFunction.Processor
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Memory use allowed
+from RattleLemmas.Processor use set_mem
+from RattleLemmas.Proofs.Memory use allowed_of_each, store_bytes_outside
+from RattleLemmas.Tests use Passes
+from native.List use get_or
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+is_allowed : (image : Image) (operation : Atomic) (size : ℕ) (words : List ℕ)
+    → Passes (
+        allowed
+          (needs operation)
+          (permissions image (Processor.atomic (access_of size words operation)))
+          size
+          (get_or words 0 0))
+is_allowed image operation size words =
+    allowed_of_each (needs operation) _ size _
+      λ k inside. at_byte operation _ (grind_qf only inside)
+  where
+    at_byte : (operation : Atomic) (address : ℕ)
+        → in_range (range (get_or words 0 0) size) address ≡ true
+        → Passes (
+            needs operation
+              (permissions image (Processor.atomic (access_of size words operation)) address))
+    at_byte atomic_load address inside =
+        rw (inside, (permission_allows false (is_code image address) true).0) grind_qf
+    at_byte release_store _ inside = rw inside tt
+    at_byte _ _ inside = rw inside tt
+
+mod _ (it : Setup) (callee : Callee) {operation : Atomic} {size : ℕ} {words : List ℕ}
+    {places : List Where} {instruction : Inst} {here : ℕ} {core : Core} {cpu : Cpu Registers}
+    (next : ℕ) (accesses : Accesses operation size words places instruction core)
+    (syncs : Syncs it.x86.machine it.x86.setting.image here instruction next)
+    (shown : ShownAt it here core cpu) where
+  abbrev rights : Rights
+  rights = Processor.atomic (access_of size words operation)
+
+  record Steps (seen : Bytes) : Type 0 where
+    after : Core
+    accessed :
+        Accessed operation size words places
+          (under it.x86.machine it.x86.setting.image rights (set_mem core seen))
+          after
+    may_run : MayRun it.x86.machine it.x86.setting.image rights (record cpu { bytes = seen })
+    is_shown : (later : Cpu Registers)
+        → Step it.x86.machine it.x86.setting.image rights (record cpu { bytes = seen }) later
+        → ShownAt it next after later
+
+  steps : (seen : Bytes) → AreBytes seen → get_or words 0 0 % size ≡ 0 → Steps seen
+  steps seen are_bytes aligned =
+      let (after, ran, accessed) =
+        accesses.runs seen _ next are_bytes aligned
+          (is_allowed it.x86.setting.image operation size words) in
+      let (may_run, is_shown) =
+        syncs _ (set_mem core seen) (record cpu { bytes = seen }) _ (accesses.makes seen aligned)
+          (shown_with_bytes it shown (record cpu { bytes = seen }) refl) ran in
+      record { after = after; accessed = accessed; may_run = may_run; is_shown = is_shown }
+
+  pub is_at_atomic : IsAtAtomic (frame it) callee words operation size cpu
+  is_at_atomic seen _ are_bytes can_access =
+      let stepping = steps seen are_bytes can_access.is_aligned in
+      (stepping.may_run,
+        λ later step address.
+          (stepping.is_shown later step).bytes address
+          ∙ ap (λ (bytes : Bytes). bytes address) stepping.accessed.bytes)
+
+  spares_spills : (seen : Bytes) (stepping : Steps seen)
+      → HasNoSpill (frame it) (get_or words 0 0) size
+      → KeepsSpills (frame it) 0 seen stepping.after.mem
+  spares_spills seen stepping apart address _ spill =
+      ap (λ (bytes : Bytes). bytes address) stepping.accessed.bytes
+      ∙ store_bytes_outside seen size _ _ address (grind_qf only (apart address, spill))
+
+  -- `start` is the core at the call's first instruction.
+  pub resumes : (start : Core)
+      → ((number : ℕ) → ¬ (number ≡ rax) → core.gpr number ≡ start.gpr number)
+      → OnlyResults places start core
+      → (core.vec ≡ start.vec) × (core.high ≡ start.high)
+      → core.mem ≡ start.mem
+      → Resumes it callee (atomic operation size) words places start next cpu
+  resumes start registers only vectors bytes results after _ _ accessed are_bytes =
+      let stepping = steps accessed.seen accessed.are_bytes accessed.can_access.is_aligned in
+      let stepped = stepping.is_shown accessed.stepped accessed.step in
+      Runs.arrives (record {
+        last = set_mem stepping.after after.bytes;
+        is_shown = shown_with_bytes it stepped after accessed.same_registers;
+        has_bytes = refl;
+        fits = (stepping.accessed.fits.0, stepping.accessed.fits.1, are_bytes);
+        registers =
+            λ number other. stepping.accessed.registers number other ∙ registers number other;
+        only_results = elim stepping.accessed.only_results [
+          | inl answers ↦ inl answers
+          | inr (nothing, same) ↦ elim only [
+            | inl answers ↦ inl answers
+            | inr (_, earlier) ↦ inr (nothing, same ∙ earlier)
+          ]
+        ];
+        vectors =
+            (stepping.accessed.vectors.0 ∙ vectors.0, stepping.accessed.vectors.1 ∙ vectors.1);
+        keeps_spills = λ address from spill.
+            accessed.kept_after address from spill
+            ∙ stepped.bytes address
+            ∙ spares_spills accessed.seen stepping accessed.can_access.has_no_spill address from
+                spill
+            ∙ accessed.kept_before address from spill
+            ∙ shown.bytes address
+            ∙ ap (λ (now : Bytes). now address) bytes;
+        has_results = accessed.has_results ∙ sym (stepping.accessed.answers after.bytes);
+      })

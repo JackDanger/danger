@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copied leaf depends only on its form, what its operands read and its terms' values.
+--
+-- So it runs as a leaf whose operands are the locals from 0 up, and whose terms start at 1.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.specializer_rules.specs.Lemmas.Values.Reading use is_copied
+from RattleDenotation.Bulk use bulk_transfer
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use or_fault, run_action, run_rvalue, run_transfer
+from RattleDenotation.Expressions use Locals, read, read_known
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use Call, Op, call
+from RattleDenotation.Tables use if_late, late_method
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Intrinsic, Local, Operand, Rvalue, Statement, TermIndex, Ty, add,
+    align_from, assign, atomic_load, atomic_store, bit_cast, black_box, bulk, c_function_pointer,
+    call, choose_bits, compare_exchange, copy, deref, fetch, from_table, function, function_pointer,
+    generic, indirect, indirect_c, intrinsic, is_same, known, load, method, mul_add, repeat,
+    rounding_cast, saturating_cast, size_from, static_pointer, swap, table_part, table_pointer,
+    thread_local_pointer, transmute, unaligned, wide
+from RattleLanguage.Target use has_intrinsic
+from RattleLanguage.Types use Concrete, Environment, lookup
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Copying use local_type
+from RattleMirOptimizer.Proofs.Copying.Statements use callee_tree
+from RattleMirOptimizer.Proofs.Promote.Leaves use value_of
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleMirOptimizer.Proofs.Renaming use argument_at, callee_at, method_at, pointing
+from RattleSpecializer.Leaves use
+    Mention, Parts, arguments_parts, callee_parts, intrinsic_parts, leaf_parts, of_term, of_type,
+    target_of
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use trigger, ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub mentioned : Context → Mention → Option Concrete
+mentioned context (of_type ty) = concrete context ty
+mentioned context (of_term index) = lookup context.environment index
+
+abbrev pub item : {A : Type 0} → List (Option A) → ℕ → Option A
+item items index = bind (get_elem? items index) λ found. found
+
+-- ## Numbering
+
+abbrev pub copies : (first count : ℕ) → List Operand
+copies _ zero = []
+copies first (suc count) = copy first ∷ copies (suc first) count
+
+abbrev pub numbered_argument : TermIndex → Local → GenericArg → GenericArg
+numbered_argument term _ (known _) = known term
+numbered_argument _ local (from_table _) = from_table (copy local)
+numbered_argument _ local (table_part _ index) = table_part (copy local) index
+
+abbrev pub next_term : GenericArg → TermIndex → TermIndex
+next_term (known _) term = suc term
+next_term _ term = term
+
+-- Nothing reads a table among these.
+abbrev pub numbered_arguments : TermIndex → List GenericArg → List GenericArg
+numbered_arguments _ [] = []
+numbered_arguments term (first ∷ rest) =
+    numbered_argument term 0 first ∷ numbered_arguments (next_term first term) rest
+
+abbrev pub numbered_callee : FunctionRef → FunctionRef
+numbered_callee (function id arguments) = function id (numbered_arguments 1 arguments)
+numbered_callee (method witness trait index arguments) =
+    method (numbered_argument 1 0 witness) trait index
+      (numbered_arguments (next_term witness 1) arguments)
+numbered_callee it = it
+
+abbrev one_fewer : ℕ → ℕ
+one_fewer zero = zero
+one_fewer (suc count) = count
+
+-- The operands that follow the tables among these arguments.
+abbrev copies_after : List GenericArg → (first count : ℕ) → List Operand
+copies_after [] first count = copies first count
+copies_after (known _ ∷ rest) first count = copies_after rest first count
+copies_after (_ ∷ rest) first count = copies_after rest (suc first) (one_fewer count)
+
+abbrev tables_of : FunctionRef → List GenericArg
+tables_of (function _ arguments) = arguments
+tables_of (method witness _ _ arguments) = witness ∷ arguments
+tables_of (indirect pointer) = [ from_table pointer ]
+tables_of (indirect_c pointer) = [ from_table pointer ]
+
+abbrev pub numbered_intrinsic : Intrinsic → Intrinsic
+numbered_intrinsic (wide op _) = wide op (generic 1)
+numbered_intrinsic (Intrinsic.select _) = Intrinsic.select (generic 1)
+numbered_intrinsic (repeat _) = repeat (generic 1)
+numbered_intrinsic (black_box _) = black_box (generic 1)
+numbered_intrinsic (transmute _ _) = transmute (generic 1) (generic 2)
+numbered_intrinsic (atomic_load order _) = atomic_load order (generic 1)
+numbered_intrinsic (atomic_store order _) = atomic_store order (generic 1)
+numbered_intrinsic (swap order _) = swap order (generic 1)
+numbered_intrinsic (compare_exchange order _) = compare_exchange order (generic 1)
+numbered_intrinsic (fetch op order _) = fetch op order (generic 1)
+numbered_intrinsic it = it
+
+abbrev pub numbered_rvalue : Rvalue → (count : ℕ) → Rvalue
+numbered_rvalue (mul_add mode _ _ _ _) _ = mul_add mode (generic 1) (copy 0) (copy 1) (copy 2)
+numbered_rvalue (saturating_cast _ _ a) _ = saturating_cast (generic 1) (generic 2) a
+numbered_rvalue (bit_cast _ _ a) _ = bit_cast (generic 1) (generic 2) a
+numbered_rvalue (rounding_cast mode _ _ a) _ = rounding_cast mode (generic 1) (generic 2) a
+numbered_rvalue (size_from a) _ = size_from (numbered_argument 1 0 a)
+numbered_rvalue (align_from a) _ = align_from (numbered_argument 1 0 a)
+numbered_rvalue (is_same (known _) b) _ = is_same (known 1) (numbered_argument 2 0 b)
+numbered_rvalue (is_same a b) _ = is_same a (numbered_argument 1 1 b)
+numbered_rvalue (table_pointer _) _ = table_pointer 1
+numbered_rvalue (function_pointer callee) _ = function_pointer (numbered_callee callee)
+numbered_rvalue (intrinsic name _) count = intrinsic (numbered_intrinsic name) (copies 0 count)
+numbered_rvalue (load (unaligned (deref a _))) _ = load (unaligned (deref a (generic 1)))
+numbered_rvalue it _ = it
+
+abbrev pub numbered : (left : Statement) (count : ℕ) → Statement
+numbered (assign x e) count = assign x (numbered_rvalue e count)
+numbered (bulk x op _) count = bulk x op (copies 0 count)
+numbered (call x callee _) count =
+    call x (numbered_callee callee) (copies_after (tables_of callee) 0 count)
+numbered it _ = it
+
+-- ## Lists as locals and terms
+
+abbrev Lists : {A : Type 0} → List (Option A) → (first : ℕ) → List (Option A) → Type 0
+Lists _ _ [] = Unit
+Lists all first (it ∷ rest) = (item all first ≡ it) × Lists all (suc first) rest
+
+lists_later :
+    {A : Type 0} (head : Option A) (all : List (Option A)) (first : ℕ) (part : List (Option A))
+    → Lists all first part
+    → Lists (head ∷ all) (suc first) part
+lists_later _ _ _ [] _ = tt
+lists_later head all first (_ ∷ rest) h = (h.0, lists_later head all (suc first) rest h.1)
+
+lists_itself : {A : Type 0} (all : List (Option A)) → Lists all 0 all
+lists_itself [] = tt
+lists_itself (head ∷ rest) = (refl, lists_later head rest 0 rest (lists_itself rest))
+
+lists_first :
+    {A B : Type 0} (f : A → Option B) (all : List (Option B)) (first : ℕ) (part rest : List A)
+    → Lists all first (map f (part ++ rest))
+    → Lists all first (map f part)
+lists_first _ _ _ [] _ _ = tt
+lists_first f all first (_ ∷ more) rest h = (h.0, lists_first f all (suc first) more rest h.1)
+
+abbrev cons : {A : Type 0} → Option A → Option (List A) → Option (List A)
+cons first rest = bind first λ it. bind rest λ others. some (it ∷ others)
+
+mod _ (context : Context) (locals : Locals) (terms : Environment)
+    (values : List (Option Value)) where
+  abbrev plain : Context
+  plain = record context { environment = terms }
+
+  reads_copies : (sources : List Operand) (first : ℕ)
+      → Lists values first (map (read context locals) sources)
+      → traverse (read plain (item values)) (copies first (length sources))
+        ≡ traverse (read context locals) sources
+  reads_copies [] _ _ = refl
+  reads_copies (_ ∷ rest) first h = ap₂ cons h.0 (reads_copies rest (suc first) h.1)
+
+  reads_after : (tables : List GenericArg) (sources : List Operand) (first : ℕ)
+      → let all = (arguments_parts tables).operands ++ sources in
+        Lists values first (map (read context locals) all)
+        → traverse
+            (read plain (item values))
+            (copies_after (arguments_parts tables).left first (length all))
+          ≡ traverse (read context locals) sources
+  reads_after [] sources first h = reads_copies sources first h
+  reads_after (known _ ∷ rest) sources first h = reads_after rest sources first h
+  reads_after (_ ∷ rest) sources first h = reads_after rest sources (suc first) h.1
+
+  reads_terms : (arguments : List GenericArg) (first : ℕ)
+      → Lists terms first (map (mentioned context) (arguments_parts arguments).mentions)
+      → traverse
+          (read_known plain (item values))
+          (numbered_arguments first (arguments_parts arguments).left)
+        ≡ traverse (read_known context locals) arguments
+  reads_terms [] _ _ = refl
+  reads_terms (known _ ∷ rest) first h = ap₂ cons h.0 (reads_terms rest (suc first) h.1)
+  reads_terms (_ ∷ rest) first _ = refl
+
+  reads_callee : (name : FunctionRef)
+      → Lists terms 1 (map (mentioned context) (callee_parts name).mentions)
+      → Lists values 0 (map (read context locals) (callee_parts name).operands)
+      → callee_at plain (item values) (numbered_callee (callee_parts name).left)
+        ≡ callee_at context locals name
+  reads_callee (function id arguments) h _ = λ i.
+      (false, bind (reads_terms arguments 1 h i) λ it. some (record { id = id; generic_args = it }))
+  reads_callee (method (known _) trait index arguments) h _ =
+      λ i. method_at context.declarations trait index (false, h.0 i) (reads_terms arguments 2 h.1 i)
+  reads_callee (method (from_table _) trait index arguments) h p = λ i.
+      method_at context.declarations trait index
+        (argument_at context (λ _. p.0 i) (from_table (copy 0))) (reads_terms arguments 1 h i)
+  reads_callee (method (table_part _ part) trait index arguments) h p = λ i.
+      method_at context.declarations trait index
+        (argument_at context (λ _. p.0 i) (table_part (copy 0) part)) (reads_terms arguments 1 h i)
+  reads_callee (indirect _) _ p = λ i. callee_at context (λ _. p.0 i) (indirect (copy 0))
+  reads_callee (indirect_c _) _ p = λ i. callee_at context (λ _. p.0 i) (indirect_c (copy 0))
+
+  reads_arguments : (name : FunctionRef) (sources : List Operand)
+      → let all = (callee_parts name).operands ++ sources in
+        Lists values 0 (map (read context locals) all)
+        → traverse
+            (read plain (item values))
+            (copies_after (tables_of (callee_parts name).left) 0 (length all))
+          ≡ traverse (read context locals) sources
+  reads_arguments (function _ arguments) sources h = reads_after arguments sources 0 h
+  reads_arguments (method witness _ _ arguments) sources h =
+      reads_after (witness ∷ arguments) sources 0 h
+  reads_arguments (indirect pointer) sources h = reads_after [ from_table pointer ] sources 0 h
+  reads_arguments (indirect_c pointer) sources h = reads_after [ from_table pointer ] sources 0 h
+
+pub reads_all_copies :
+    (context : Context) (locals : Locals) (terms : Environment) (sources : List Operand)
+    → traverse
+        (read (record context { environment = terms }) (item (map (read context locals) sources)))
+        (copies 0 (length sources))
+      ≡ traverse (read context locals) sources
+reads_all_copies context locals terms sources =
+    let values = map (read context locals) sources in
+    reads_copies context locals terms values sources 0 (lists_itself values)
+
+is_late : (name : FunctionRef)
+    → ((if_late name ≡ none) × (if_late (numbered_callee (callee_parts name).left) ≡ none))
+      ⊎ ((if_late name ≡ some name)
+          × (if_late (numbered_callee (callee_parts name).left)
+              ≡ some (numbered_callee (callee_parts name).left)))
+is_late (method (known _) _ _ _) = inl (refl, refl)
+is_late (method _ _ _ (_ ∷ _)) = inr (refl, refl)
+is_late _ = inl (refl, refl)
+
+-- ## A leaf runs as its numbered form
+
+abbrev pub numbering : Context → List Ty → Local → List Mention → Context
+numbering context types x mentions = record context {
+  environment = local_type context types x ∷ map (mentioned context) mentions;
+}
+
+mod _ (context : Context) (types : List Ty) (locals : Locals) where
+  pub record RunsNumbered (it : Statement) (parts : Parts Statement) : Type 0 where
+    pub computes :
+        value_of
+          (numbering context types (target_of it) parts.mentions)
+          (some (generic 0))
+          (numbered parts.left (length parts.operands))
+          (item (map (read context locals) parts.operands))
+        ≡ value_of context (get_elem? types (target_of it)) it locals
+    pub asks :
+        is_some (late_method (numbered parts.left (length parts.operands)))
+        ≡ is_some (late_method it)
+
+  abbrev IfCopied : Statement → Option (Parts Statement) → Type 0
+  IfCopied it (some parts) = RunsNumbered it parts
+  IfCopied _ none = Unit
+
+  mod _ (x : Local) (name : FunctionRef) (values : List (Option Value))
+      (begins : Lists values 0 (map (read context locals) (callee_parts name).operands)) where
+    abbrev inner : Context
+    inner = numbering context types x (callee_parts name).mentions
+
+    abbrev renamed : FunctionRef
+    renamed = numbered_callee (callee_parts name).left
+
+    same_callee : callee_at inner (item values) renamed ≡ callee_at context locals name
+    same_callee =
+        let terms = map (mentioned context) (callee_parts name).mentions in
+        reads_callee context locals inner.environment values name
+          (lists_later _ terms 0 terms (lists_itself terms)) begins
+
+    asks_alike : is_some (if_late renamed) ≡ is_some (if_late name)
+    asks_alike = elim (is_late name) [
+      | inl (p, q) ↦ ap is_some (q ∙ sym p)
+      | inr (p, q) ↦ ap is_some q ∙ sym (ap is_some p)
+    ]
+
+  mod _ (x : Local) (sources : List Operand) where
+    abbrev all_values : List (Option Value)
+    all_values = map (read context locals) sources
+
+    same_values : (mentions : List Mention)
+        → traverse
+            (read (numbering context types x mentions) (item all_values))
+            (copies 0 (length sources))
+          ≡ traverse (read context locals) sources
+    same_values mentions =
+        reads_copies context locals (numbering context types x mentions).environment all_values
+          sources 0 (lists_itself all_values)
+
+    abbrev running : Intrinsic → Option (List Value) → Code Value
+    running name found = run_rvalue context.declarations.target (intrinsic name sources) (
+        cond (has_intrinsic context.declarations.target name)
+          (bind found (intrinsic_action context name)) none)
+
+    intrinsic_runs : (name : Intrinsic)
+        → IfCopied
+            (assign x (intrinsic name sources))
+            (leaf_parts (assign x (intrinsic name sources)))
+    intrinsic_runs (fetch (add mode) order ty) = record {
+      computes = ap (running (fetch (add mode) order ty)) (same_values [ of_type ty ]);
+      asks = refl;
+    }
+    intrinsic_runs name = record {
+      computes = ap (running name) (same_values (intrinsic_parts name).mentions);
+      asks = refl;
+    }
+
+  pointer_runs : (x : Local) (name : FunctionRef)
+      → IfCopied (assign x (function_pointer name)) (leaf_parts (assign x (function_pointer name)))
+  pointer_runs _ (indirect_c _) = record { computes = refl; asks = refl }
+  pointer_runs x name =
+      let values = map (read context locals) (callee_parts name).operands in
+      let asks = asks_alike x name values (lists_itself values) in
+      record {
+        computes =
+            ap (λ it. run_action (pointing context it))
+              (same_callee x name values (lists_itself values));
+        asks = asks;
+      }
+
+  rvalue_runs : (x : Local) (e : Rvalue) → IfCopied (assign x e) (leaf_parts (assign x e))
+  rvalue_runs x (intrinsic name sources) = intrinsic_runs x sources name
+  rvalue_runs x (function_pointer name) = pointer_runs x name
+  rvalue_runs _ (mul_add _ _ _ _ _) = search
+  rvalue_runs _ (saturating_cast _ _ _) = search
+  rvalue_runs _ (bit_cast _ _ _) = search
+  rvalue_runs _ (rounding_cast _ _ _ _) = search
+  rvalue_runs _ (choose_bits _ _) = search
+  rvalue_runs _ (size_from (known _)) = search
+  rvalue_runs _ (size_from _) = search
+  rvalue_runs _ (align_from (known _)) = search
+  rvalue_runs _ (align_from _) = search
+  rvalue_runs _ (is_same (known _) (known _)) = search
+  rvalue_runs _ (is_same (from_table _) (known _)) = search
+  rvalue_runs _ (is_same (table_part _ _) (known _)) = search
+  rvalue_runs _ (is_same _ _) = search
+  rvalue_runs _ (c_function_pointer _) = search
+  rvalue_runs _ (table_pointer _) = search
+  rvalue_runs _ (static_pointer _) = search
+  rvalue_runs _ (thread_local_pointer _) = search
+  rvalue_runs _ (load (unaligned (deref _ _))) = search
+  rvalue_runs _ _ = tt
+
+  leaf_runs : (it : Statement) → is_copied it ≡ true → IfCopied it (leaf_parts it)
+  leaf_runs (assign x e) _ = rvalue_runs x e
+  leaf_runs (bulk x op sources) _ = record {
+    computes =
+        ap
+          (λ (it : Option (List Value)).
+            or_fault (bind it (bulk_transfer context op)) >>= run_transfer)
+          (same_values x sources []);
+    asks = refl;
+  }
+  leaf_runs (call x name sources) _ =
+      let values = map (read context locals) ((callee_parts name).operands ++ sources) in
+      let begins =
+        lists_first (read context locals) values 0 (callee_parts name).operands sources
+          (lists_itself values) in
+      let terms = (numbering context types x (callee_parts name).mentions).environment in
+      record {
+        computes = λ i. callee_tree (same_callee x name values begins i) >>= λ callee.
+            or_fault (reads_arguments context locals terms values name sources (lists_itself _) i)
+            >>= λ arguments. or_fault (local_type context types x) >>= λ result.
+                trigger {E = Op ⊕ Call} (inr (call callee arguments result));
+        asks = asks_alike x name values begins;
+      }
+  leaf_runs _ never = absurd (false≢true never)
+
+  pub runs_numbered : (it : Statement) (parts : Parts Statement)
+      → is_copied it ≡ true
+      → leaf_parts it ≡ some parts
+      → RunsNumbered it parts
+  runs_numbered it _ copied found = subst (IfCopied it) found (leaf_runs it copied)

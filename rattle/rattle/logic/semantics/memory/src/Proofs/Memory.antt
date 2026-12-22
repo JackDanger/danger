@@ -1,0 +1,320 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each memory operation keeps each address in at most one block, and keeps freed blocks freed. A
+-- freed block can't be accessed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, overlap, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, access, allocate, block_id, deallocate, find_block,
+    has_address, holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes,
+    mark_exposed, new_block, pages, perform_memory, pointer_into, stack, store_bytes, unmap,
+    write_block
+from RattleMemory.Result use Result, assume, done, require, required, undefined, ◌>>=◌, ◌>>◌
+from native.Bool use all_below, eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IfDone : {A : Type 0} → Result A → (A → Type 0) → Type 0
+IfDone (done a) P = P a
+IfDone _ _ = Unit
+
+pub if_done-bind : {A B : Type 0} (P : B → Type 0) (first : Result A) (next : A → Result B)
+    → ((a : A) → first ≡ done a → IfDone (next a) P)
+    → IfDone (first >>= next) P
+if_done-bind _ (done a) _ rest = rest a refl
+if_done-bind _ _ _ _ = tt
+
+-- A block never grows or comes back to life.
+abbrev Succeeds : (new old : Block) → Type 0
+Succeeds new old =
+    ((a : ℕ) → has_address new a ≡ true → has_address old a ≡ true)
+    × (new.live ≡ true → old.live ≡ true)
+
+-- The only ways in which an operation changes memory.
+data Change (before : Memory) : Memory → Type 0 where
+  unchanged : Change before before
+  updated : (id : BlockId) (old new : Block)
+      → get_elem? before id ≡ some old
+      → Succeeds new old
+      → Change before (set before id new)
+  added : (new : Block)
+      → all (is_clear_of new.addresses) before ≡ true
+      → Change before (before ++ [ new ])
+
+mod _ (memory : Memory) where
+  access_finds : (pointer : Pointer) (size : ℕ)
+      → IfDone (access memory pointer size) λ found. get_elem? memory found.0 ≡ some found.1
+  access_finds pointer size = grind_qf
+
+  after_access : (pointer : Pointer) (size : ℕ) (next : BlockId × Block → Result Memory)
+      → ((id : BlockId) (block : Block)
+          → get_elem? memory id ≡ some block
+          → IfDone (next (id, block)) (Change memory))
+      → IfDone (access memory pointer size >>= next) (Change memory)
+  after_access pointer size next rest =
+      if_done-bind (Change memory) (access memory pointer size) next λ found is_found.
+        rest found.0 found.1 (
+          subst (λ r. IfDone {A = BlockId × Block} r λ f. get_elem? memory f.0 ≡ some f.1) is_found
+            (access_finds pointer size))
+
+  guarded : (b : Bool) (after : Memory)
+      → Change memory after
+      → IfDone (require b >> done after) (Change memory)
+  guarded true _ change = change
+  guarded false _ _ = tt
+
+  store_changes : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → IfDone (store_bytes memory pointer size align bytes) (Change memory)
+  store_changes pointer size align bytes =
+      if_done-bind (Change memory) (require (eqb (pointer.address % align) 0)) _ λ _ _.
+        elim (eqb size 0)
+          as (λ empty.
+            IfDone
+              (cond empty (done memory)
+                (access memory pointer size >>= write_block memory pointer size bytes))
+              (Change memory)) [
+                | true ↦ unchanged
+                | false ↦
+                    after_access pointer size (write_block memory pointer size bytes)
+                      λ id block found.
+                        guarded block.writable _
+                          (updated id block _ found (λ _ has. has, λ live. live))
+              ]
+
+  free_changes : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+      → IfDone (deallocate memory pointer size may_free) (Change memory)
+  free_changes pointer size may_free = after_access pointer size _ λ id block found.
+      guarded (eqb size block.addresses.size && may_free block.kind) _ (
+        updated id block (record block { live = false }) found
+          (λ _ has. absurd (false≢true has), λ live. absurd (false≢true live)))
+
+  allocate_changes : (target : Target) (new : Block) (align : ℕ)
+      → IfDone (allocate target new align memory) λ result. Change memory result.1
+  allocate_changes target new align =
+      by_tests (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+        (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
+        refl
+    where
+      by_tests : (a b clear : Bool)
+          → all (is_clear_of new.addresses) memory ≡ clear
+          → IfDone {A = Pointer × Memory}
+              (assume a
+                >> (assume b
+                    >> (assume clear
+                        >> done
+                            (pointer_into (length memory) new.addresses.start, memory ++ [ new ]))))
+              λ result. Change memory result.1
+      by_tests true true true is_clear = added new is_clear
+      by_tests _ _ _ _ = tt
+
+  expose_changes : (id : Option BlockId) → Change memory (mark_exposed id memory)
+  expose_changes none = unchanged
+  expose_changes (some id) = by_block (get_elem? memory id) refl
+    where
+      by_block : (found : Option Block)
+          → get_elem? memory id ≡ found
+          → Change memory (elim found [
+            | some block ↦ set memory id (record block { exposed = true })
+            | none ↦ memory
+          ])
+      by_block (some block) is_found = updated id block _ is_found (λ _ has. has, λ live. live)
+      by_block none _ = unchanged
+
+  answering : {A B : Type 0} (first : Result A) (memory_of : A → Memory) (answer : A → B)
+      → IfDone first (λ a. Change memory (memory_of a))
+      → IfDone {A = B × Memory}
+          (first >>= λ a. done (answer a, memory_of a))
+          λ result. Change memory result.1
+  answering (done _) _ _ change = change
+  answering _ _ _ _ = tt
+
+  operation_changes : (target : Target) (o : MemoryOp) (choice : MemoryChoice o)
+      → IfDone (perform_memory target o choice memory) λ result. Change memory result.1
+  operation_changes _ (load pointer size align) _ =
+      if_done-bind _ (load_bytes memory pointer size align) (λ bytes. done (bytes, memory))
+        λ _ _. unchanged
+  operation_changes _ (store pointer size align bytes) _ =
+      answering (store_bytes memory pointer size align bytes) (λ m. m) (λ _. tt)
+        (store_changes pointer size align bytes)
+  operation_changes target (allocate_stack size align) address =
+      allocate_changes target (new_block stack (range address size) λ _. uninit) align
+  operation_changes _ (free_stack pointer size) _ =
+      answering (deallocate memory pointer size is_stack) (λ m. m) (λ _. tt)
+        (free_changes pointer size is_stack)
+  operation_changes _ (free_thread_local pointer size) _ =
+      answering (deallocate memory pointer size is_thread_local) (λ m. m) (λ _. tt)
+        (free_changes pointer size is_thread_local)
+  operation_changes _ (map_pages _) none = unchanged
+  operation_changes target (map_pages size) (some address) =
+      let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+      answering (allocate target new target.page_size memory) (λ mapped. mapped.1)
+        (λ mapped. some mapped.0) (allocate_changes target new target.page_size)
+  operation_changes target (unmap_pages pointer size) _ =
+      answering (unmap memory pointer target.page_size size) (λ m. m) (λ _. tt)
+        (after_access pointer size _ λ id block found.
+          guarded
+            (is_pages block.kind
+              && eqb (pointer.address % target.page_size) 0
+              && (eqb (size % target.page_size) 0
+                  || eqb (pointer.address + size) (end_of block.addresses)))
+            _
+            (updated id block
+              (record block {
+                holes = range pointer.address size ∷ block.holes;
+                live = block.live && ltb size block.addresses.size;
+              })
+              found (λ a still. grind_qf only still, λ live. grind_qf only live)))
+  operation_changes _ (expose pointer) _ = expose_changes (block_id pointer)
+  operation_changes _ (find_exposed _) _ = unchanged
+  operation_changes _ (find_static id) _ =
+      if_done-bind _ (required (find_block (holds_static id) 0 memory))
+        (λ found. done (pointer_into found.0 found.1.addresses.start, memory)) λ _ _. unchanged
+
+get_after_set : (memory : Memory) (id other : BlockId) (old new : Block)
+    → get_elem? memory id ≡ some old
+    → get_elem? (set memory id new) other ≡ cond (eqb other id) (some new) (get_elem? memory other)
+get_after_set [] _ _ old _ found = absurd (none-ne-some old found)
+get_after_set (_ ∷ _) zero zero _ _ _ = refl
+get_after_set (_ ∷ rest) (suc id) (suc other) old new found =
+    grind_qf only (get_after_set rest id other old new found)
+get_after_set (_ ∷ _) _ _ _ _ _ = grind_qf
+
+get_after_add : (memory : Memory) (other : BlockId) (new : Block)
+    → get_elem? (memory ++ [ new ]) other
+      ≡ cond (eqb other (length memory)) (some new) (get_elem? memory other)
+get_after_add [] zero _ = refl
+get_after_add (_ ∷ rest) (suc other) new = grind_qf only (get_after_add rest other new)
+get_after_add _ _ _ = grind_qf
+
+all_passes : (test : Block → Bool) (memory : Memory) (id : BlockId) (block : Block)
+    → all test memory ≡ true
+    → get_elem? memory id ≡ some block
+    → test block ≡ true
+all_passes _ [] _ block _ found = absurd (none-ne-some block found)
+all_passes test (first ∷ rest) zero block passes found = grind_qf
+all_passes test (first ∷ rest) (suc id) block passes found =
+    all_passes test rest id block grind_qf found
+
+abbrev pub found_has : Option Block → ℕ → Bool
+found_has (some block) a = has_address block a
+found_has none _ = false
+
+abbrev pub Disjoint : Memory → Type 0
+Disjoint memory =
+    (i j : BlockId) (a : ℕ)
+    → found_has (get_elem? memory i) a ≡ true
+    → found_has (get_elem? memory j) a ≡ true
+    → i ≡ j
+
+-- A block may take any address that it had or that no block has.
+abbrev MayTake : Memory → BlockId → Block → Type 0
+MayTake memory id new =
+    (other : BlockId) (a : ℕ)
+    → has_address new a ≡ true
+    → found_has (get_elem? memory other) a ≡ true
+    → other ≡ id
+
+put_disjoint : (before after : Memory) (id : BlockId) (new : Block)
+    → ((other : BlockId)
+        → get_elem? after other ≡ cond (eqb other id) (some new) (get_elem? before other))
+    → MayTake before id new
+    → Disjoint before
+    → Disjoint after
+put_disjoint before after id new now may disjoint i j a has_i has_j =
+    by_ids (eqb i id) (eqb j id) refl refl (ap (λ o. found_has o a) (sym (now i)) ∙ has_i)
+      (ap (λ o. found_has o a) (sym (now j)) ∙ has_j)
+  where
+    by_ids : (b c : Bool)
+        → eqb i id ≡ b
+        → eqb j id ≡ c
+        → found_has (cond b (some new) (get_elem? before i)) a ≡ true
+        → found_has (cond c (some new) (get_elem? before j)) a ≡ true
+        → i ≡ j
+    by_ids true true is_i is_j _ _ = grind_qf only (is_i, is_j)
+    by_ids true false is_i _ first second = grind_qf only (is_i, may j a first second)
+    by_ids false true _ is_j first second = grind_qf only (is_j, may i a second first)
+    by_ids false false _ _ first second = disjoint i j a first second
+
+pub is_clear : (new : Range) (old : Block) (a : ℕ)
+    → is_clear_of new old ≡ true
+    → in_range new a ≡ true
+    → has_address old a ≡ false
+is_clear new old a clear within = by_overlap (old.live && overlap old.addresses new) refl
+  where
+    by_overlap : (b : Bool) → old.live && overlap old.addresses new ≡ b → has_address old a ≡ false
+    by_overlap false apart = grind_qf only (apart, within)
+    by_overlap true touches =
+        let each : all_below new.size (λ i. not (has_address old (new.start + i))) ≡ true =
+          rw touches at clear in
+        let same : a ≡ new.start + (a - new.start) = grind_qf only within in
+        grind_qf only (
+          ap (λ n. not (has_address old n)) same
+          ∙ native.Bool.of_all_below new.size _ each (a - new.start) (grind_qf only within))
+
+abbrev pub Freed : BlockId → Memory → Type 0
+Freed id memory = (block : Block) × (get_elem? memory id ≡ some block) × (block.live ≡ false)
+
+change_keeps_disjoint :
+    {before after : Memory} → Change before after → Disjoint before → Disjoint after
+change_keeps_disjoint unchanged disjoint = disjoint
+change_keeps_disjoint {before} (updated id old new found (fewer, _)) disjoint =
+    put_disjoint before _ id new (λ other. get_after_set before id other old new found)
+      (λ other a has also. disjoint other id a also (ap (λ o. found_has o a) found ∙ fewer a has))
+      disjoint
+change_keeps_disjoint {before} (added new clear) disjoint =
+    put_disjoint before _ (length before) new (λ other. get_after_add before other new)
+      (λ other a has also. absurd (apart other a has (get_elem? before other) refl also)) disjoint
+  where
+    apart : (other : BlockId) (a : ℕ)
+        → has_address new a ≡ true
+        → (found : Option Block) → get_elem? before other ≡ found
+        → ¬ (found_has found a ≡ true)
+    apart _ _ _ none _ also = false≢true also
+    apart other a has (some old) found also = false≢true (
+        sym (
+          is_clear new.addresses old a
+            (all_passes (is_clear_of new.addresses) before other old clear found)
+            (grind_qf only has))
+        ∙ also)
+
+change_keeps_freed : {before after : Memory} (freed_id : BlockId)
+    → Change before after
+    → Freed freed_id before
+    → Freed freed_id after
+change_keeps_freed _ unchanged freed = freed
+change_keeps_freed {before} k (updated id old new found (_, lived)) (block, has, dead) =
+    let now = get_after_set before id k old new found in
+    (cond (eqb k id) new block, grind_qf, grind_qf)
+change_keeps_freed {before} k (added new _) (block, has, dead) =
+    (block, grind_qf (get_after_add before k new, index_in_bounds before k block has), dead)
+
+mod _ (target : Target) (o : MemoryOp) (choice : MemoryChoice o) (before after : Memory)
+    (answer : MemoryAnswer o)
+    (performed : perform_memory target o choice before ≡ done (answer, after)) where
+  change : Change before after
+  change =
+      subst (λ r. IfDone {A = MemoryAnswer o × Memory} r λ result. Change before result.1) performed
+        (operation_changes before target o choice)
+
+  pub stays_disjoint : Disjoint before → Disjoint after
+  stays_disjoint = change_keeps_disjoint change
+
+  pub stays_freed : (id : BlockId) → Freed id before → Freed id after
+  stays_freed id = change_keeps_freed id change
+
+pub freed_is_undefined : (memory : Memory) (id : BlockId) (address size : ℕ)
+    → Freed id memory
+    → access memory (pointer_into id address) size ≡ undefined
+freed_is_undefined _ _ _ _ (_, found, dead) = rw (found, dead)

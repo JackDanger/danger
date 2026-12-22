@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the emitter's parts do to all sixteen bytes of an `xmm` register.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, CanReadWhole, Fetches, From, Has, IsMoved, KeepsBut, May, Runs, Spares, scratch,
+    whole_at, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsXmm
+from Rattle.flat.specs.Internal.Writing.Moving use holder, is_stored, spent
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Meaning use address, computed
+from Rattle.flat_ir.specs.Program use Program
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Shows use Spells, SpellsAbove
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Memory use can_read, can_write, load_bytes, store_bytes
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub gives_vector : Op → Bool
+gives_vector op = elim op.kind [
+  | Kind.Lanes ↦ true
+  | Kind.LanesBy ↦ true
+  | Kind.Broadcast ↦ true
+  | Kind.SetLane ↦ true
+  | Kind.Load ↦ eqb op.width 16
+  | _ ↦ false
+]
+
+abbrev pub IsFloatPlace : Place → Type 0
+IsFloatPlace (Place.Register own) = IsXmm own
+IsFloatPlace _ = Unit
+
+abbrev pub CanWriteWhole : Core → (slot : ℕ) → Type 0
+CanWriteWhole core slot = (slot < 2 ^ 31) × May can_write core 16 (core.gpr 4 + slot)
+
+-- ## Moves
+
+abbrev pub FetchesWhole : (to : ℕ) (from : Place) → List Line → Type 0
+FetchesWhole to from =
+    Runs (λ _ core. CanReadWhole core from)
+      λ _ old new. Spares [ to ] old new × (IsMoved to from → new.vec (to - 16) ≡ whole_at old from)
+
+abbrev pub Reloads : (register slot : ℕ) → List Line → Type 0
+Reloads register slot lines =
+    ((register < 16) × Fetches register (Place.Slot slot) lines)
+    ⊎ (IsXmm register × FetchesWhole register (Place.Slot slot) lines)
+
+abbrev pub HoldsWhole : (from : Place) (scratch : ℕ) → List Line → Type 0
+HoldsWhole from scratch =
+    Runs (λ _ core. CanReadWhole core from)
+      λ _ old new.
+        Spares (spent from scratch) old new
+        × (IsMoved scratch from → new.vec (holder from scratch - 16) ≡ whole_at old from)
+
+abbrev pub brought : Place → (is_word : Bool) (scratch : ℕ) → ℕ
+brought from is_word scratch = cond is_word scratch (holder from scratch)
+
+abbrev pub IsStrandPlace : (is_word : Bool) → Place → Type 0
+IsStrandPlace is_word from = is_word ≡ true → holder from 0 < 16
+
+-- A word goes in the low half.
+abbrev pub Brings : (from : Place) (is_word : Bool) (scratch : ℕ) → List Line → Type 0
+Brings from is_word scratch =
+    Runs (λ _ core. CanRead core from × (is_word ≡ false → CanReadWhole core from))
+      λ _ old new.
+        Spares [ 0, scratch ] old new
+        × ((is_word ≡ true → new.vec (scratch - 16) ≡ word_at old from % 2 ^ 64)
+            × (is_word ≡ false
+                → IsMoved scratch from
+                → new.vec (holder from scratch - 16) ≡ whole_at old from))
+
+pub record AssignedWhole (register slot : ℕ) (from : Place) (own : ℕ) (old new : Core)
+    : Type 0 where
+  pub keeps : KeepsBut [ register, 31 ] old new
+  pub whole : ℕ
+  pub fits : whole < 2 ^ 128
+  pub is_moved : IsMoved 31 from → whole ≡ whole_at old from
+  pub in_register : register < 32 → IsMoved 31 from → new.vec (register - 16) ≡ whole
+  pub in_slot :
+      new.mem ≡ cond (is_stored slot own) (store_bytes old.mem 16 (old.gpr 4 + slot) whole) old.mem
+
+-- `own` is the slot that already has the vector.
+abbrev pub AssignsWhole : (register slot : ℕ) (from : Place) (own : ℕ) → List Line → Type 0
+AssignsWhole register slot from own =
+    Runs (λ _ core. CanReadWhole core from × (is_stored slot own ≡ true → CanWriteWhole core slot))
+      λ _. AssignedWhole register slot from own
+
+-- ## Operations
+
+mod _ (program : Program) (op : Op) (first second : Place) where
+  pub record YieldsWhole (to result : ℕ) (word : Word) (old new : Core) : Type 0 where
+    pub spares : Spares (to ∷ scratch) old new
+    pub spells : Spells (new.vec (result - 16) % 2 ^ 64) word
+    pub above : SpellsAbove (new.vec (result - 16)) word
+
+  abbrev pub ComputesWhole : (to result : ℕ) → List Line → Type 0
+  ComputesWhole to result lines =
+      IsXmm result
+      × ((symbol : ℕ → ℕ) (word : Word)
+          → From program op first second
+              (λ placement now _ _. computed program placement now symbol op ≡ some word)
+              (λ _ _. YieldsWhole to result word) lines)
+
+  abbrev pub ComputesWholeWith : (third : Place) (to result : ℕ) → List Line → Type 0
+  ComputesWholeWith third to result lines =
+      IsXmm result
+      × ((symbol : ℕ → ℕ) (word : Word)
+          → From program op first second
+              (λ placement now _ core.
+                Has program placement now core op.c third
+                × (computed program placement now symbol op ≡ some word))
+              (λ _ _. YieldsWhole to result word) lines)
+
+  abbrev pub LoadsWhole : (to : ℕ) → List Line → Type 0
+  LoadsWhole to lines =
+      (at : ℕ)
+      → From program op first second
+          (λ placement now _ core.
+            (address program placement now op ≡ some at) × May can_read core 16 at)
+          (λ _ _ old.
+            YieldsWhole to to (low_part 16 (plain (load_bytes old.mem 16 at)) unknown) old)
+          lines
+
+  abbrev pub StoresWhole : (word : Place) → List Line → Type 0
+  StoresWhole word lines =
+      (at : ℕ)
+      → From program op first second
+          (λ placement now _ core.
+            (address program placement now op ≡ some at)
+            × May can_write core 16 at
+            × CanReadWhole core word)
+          (λ _ _ old new.
+            KeepsBut scratch old new
+            × (IsMoved 31 word
+                → (byte : ℕ) → new.mem byte ≡ store_bytes old.mem 16 at (whole_at old word) byte))
+          lines

@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An expression does the same in both programs.
+
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Context use Action, concrete, gives
+from RattleDenotation.Expressions use
+    Locals, cast_by, evaluate, part_too_deep, read, read_as, read_generic, unless_too_deep
+from RattleDenotation.Operations use find_thread_local, on_world
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Shapes use read_variant
+from RattleLanguage.Operators use binary_mode, unary_mode
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use GenericArg, Operand, Rvalue, StaticId, Ty, u32
+from RattleLanguage.Types use Environment, as_const, lookup, scalar
+from RattleLanguage.Value use Value, aggregate, int, ptr
+from RattlePruning.Names use in_argument, in_cast, in_operand, in_rvalue, in_thread_local, in_type
+from RattlePruning.Proofs.Code.Contexts use layouts_agree, type_layouts_agree, with_layouts_agree
+from RattlePruning.Proofs.Code.Intrinsics use intrinsics_agree
+from RattlePruning.Proofs.Code.Layouts use same_shape
+from RattlePruning.Proofs.Code.Operands use
+    all_reads_agree, any_witnesses_agree, from_values_is_live, generics_agree, pointees_agree,
+    reads_agree, same_callee_too_deep, same_part_too_deep, to_values_is_live, typed_reads_agree
+from RattlePruning.Proofs.Code.Operators use
+    binary_is_live, cast_is_live, gives_in_is_live, mul_add_is_live, reinterpreted_is_live,
+    rounded_is_live, saturated_is_live, truncated_is_live, unary_is_live, with_bits_is_live
+from RattlePruning.Proofs.Code.Places use places_agree
+from RattlePruning.Proofs.Code.Types use concrete_is_live, instances_agree, lookup_is_live
+from RattlePruning.Proofs.Live use
+    Agree, Chosen, Live, LiveAction, LiveLayout, LiveLocals, LiveNames, LiveTerms, LiveValue, Scene,
+    from_thread_local, new, new_context, old, old_context
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_cond, agree_none, agree_same, agree_some, every_gathered, every_head,
+    every_left, every_right, holds_at, if_found, no_element, whatever
+from RattlePruning.Selections use by_rvalue
+from RattleTables.Table use IsIn, gather
+from RattleTrees.Node use op
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+mod _ (scene : Scene) where
+  thread_locals_agree : (id : StaticId)
+      → Live scene id
+      → Agree
+          (λ it. LiveNames scene (in_thread_local it))
+          ((new scene).thread_locals id)
+          ((old scene).thread_locals id)
+  thread_locals_agree id live = record {
+    same = (scene.keeps id live).thread_local;
+    holds =
+        if_found (λ it. LiveNames scene (in_thread_local it)) _
+          λ it found. record { at = λ _ listed. from_thread_local scene id it live found listed };
+  }
+
+  pub same_local_layout : (id : StaticId)
+      → Live scene id
+      → layout_of_local (new scene) id ≡ layout_of_local (old scene) id
+  same_local_layout id live =
+      (agree_bind _ _ _ _ (thread_locals_agree id live) λ item own.
+        agree_bind _ _ _ _
+          (instances_agree scene (record { parameter_count = 0; terms = item.terms }) []
+            (every_left _ _ own) no_element)
+          λ inner is_live.
+            type_layouts_agree scene inner is_live item.type (every_right _ _ own)).same
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) (locals : Locals)
+    (live_locals : LiveLocals scene locals) where
+  reads : (source : Operand)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveValue scene)
+          (read (new_context scene terms) locals source)
+          (read (old_context scene terms) locals source)
+  reads = reads_agree scene terms live_terms locals live_locals
+
+  typed_reads : (ty : Ty) (source : Operand)
+      → LiveNames scene (in_type ty)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveValue scene)
+          (read_as (new_context scene terms) locals ty source)
+          (read_as (old_context scene terms) locals ty source)
+  typed_reads = typed_reads_agree scene terms live_terms locals live_locals
+
+  giving : (new old : Option Value)
+      → Agree (LiveValue scene) new old
+      → Agree (LiveAction scene) (bind new gives) (bind old gives)
+  giving _ _ it = agree_bind _ _ _ _ it λ _ live. agree_some _ live
+
+  casts_agree : (convert : Ty → Value → Option Value) (from to : Ty) (source : Operand)
+      → ((ty : Ty) (value : Value) → Holds (LiveValue scene) (convert ty value))
+      → LiveNames scene (in_cast from to source)
+      → Agree
+          (LiveValue scene)
+          (cast_by (new_context scene terms) locals convert from to source)
+          (cast_by (old_context scene terms) locals convert from to source)
+  casts_agree _ from to source converts names =
+      agree_bind _ _ _ _
+        (typed_reads from source (every_left _ _ (every_left _ _ names)) (every_right _ _ names))
+        λ value _.
+          agree_bind _ _ _ _ (whatever (concrete (old_context scene terms) to))
+            (elim [ scalar ty ↦ λ _. converts ty value | _ ↦ λ _. agree_none ])
+
+  unless_deep : (test test' : Bool) (new old : Option Action)
+      → test ≡ test'
+      → Agree (LiveAction scene) new old
+      → Agree (LiveAction scene) (unless_too_deep test new) (unless_too_deep test' old)
+  unless_deep _ _ _ _ same it =
+      agree_cond _ _ _ _ _ _ same (agree_some _ (tt, λ never. absurd never)) it
+
+  part_deep : (source : GenericArg)
+      → LiveNames scene (in_argument source)
+      → part_too_deep (new_context scene terms) locals source
+        ≡ part_too_deep (old_context scene terms) locals source
+  part_deep = same_part_too_deep scene terms live_terms locals live_locals
+
+  generic_layouts : (source : GenericArg)
+      → LiveNames scene (in_argument source)
+      → Agree
+          (LiveLayout scene)
+          (bind (read_generic (new_context scene terms) locals source) (layout_of (new scene)))
+          (bind (read_generic (old_context scene terms) locals source) (layout_of (old scene)))
+  generic_layouts source names =
+      agree_bind _ _ _ _ (generics_agree scene terms live_terms locals live_locals source names)
+        (layouts_agree scene)
+
+  operand_at : (sources : List Operand) (source : Operand)
+      → LiveNames scene (gather in_operand sources)
+      → IsIn source sources
+      → Agree
+          (LiveValue scene)
+          (read (new_context scene terms) locals source)
+          (read (old_context scene terms) locals source)
+  operand_at sources source names listed =
+      reads source ((every_gathered in_operand sources names).at source listed)
+
+  pub rvalues_agree : (rvalue : Rvalue)
+      → Chosen scene (by_rvalue rvalue)
+      → LiveNames scene (in_rvalue rvalue)
+      → Agree
+          (LiveAction scene)
+          (evaluate (new_context scene terms) locals rvalue)
+          (evaluate (old_context scene terms) locals rvalue)
+  rvalues_agree (Mir.operand source) _ names = giving _ _ (reads source names)
+  rvalues_agree (Mir.unary operator ty source) _ names =
+      agree_bind _ _ _ _
+        (agree_bind _ _ _ _ (typed_reads ty source (every_left _ _ names) (every_right _ _ names))
+          λ value _. unary_is_live scene operator value)
+        (gives_in_is_live scene (unary_mode operator))
+  rvalues_agree (Mir.binary operator ty left right) _ names =
+      let operands = every_right (in_type ty) _ names in
+      agree_bind _ _ _ _ (typed_reads ty left (every_left _ _ names) (every_left _ _ operands))
+        λ a _.
+          agree_bind _ _ _ _ (operand_at [ left, right ] right operands (inr (inl refl))) λ b _.
+            agree_bind _ _ _ _ (binary_is_live scene operator a b)
+              (gives_in_is_live scene (binary_mode operator))
+  rvalues_agree (Mir.mul_add mode ty left right addend) _ names =
+      let operands = every_right (in_type ty) _ names in
+      let sources = [ left, right, addend ] in
+      agree_bind _ _ _ _ (typed_reads ty left (every_left _ _ names) (every_left _ _ operands))
+        λ a _. agree_bind _ _ _ _ (operand_at sources right operands (inr (inl refl))) λ b _.
+          agree_bind _ _ _ _ (operand_at sources addend operands (inr (inr (inl refl)))) λ c _.
+            agree_bind _ _ _ _ (mul_add_is_live scene mode a b c) (gives_in_is_live scene mode)
+  rvalues_agree (Mir.cast from to source) _ names =
+      giving _ _ (casts_agree _ from to source (cast_is_live scene) names)
+  rvalues_agree (Mir.truncating_cast from to source) _ names =
+      giving _ _ (casts_agree _ from to source (truncated_is_live scene) names)
+  rvalues_agree (Mir.saturating_cast from to source) _ names =
+      giving _ _ (casts_agree _ from to source (saturated_is_live scene) names)
+  rvalues_agree (Mir.bit_cast from to source) _ names =
+      giving _ _ (casts_agree _ from to source (reinterpreted_is_live scene) names)
+  rvalues_agree (Mir.rounding_cast mode from to source) _ names =
+      agree_bind _ _ _ _ (casts_agree _ from to source (rounded_is_live scene mode) names)
+        (gives_in_is_live scene mode)
+  rvalues_agree (Mir.choose_bits format source) _ names =
+      agree_bind _ _ _ _ (typed_reads (Ty.maybe_nan format) source no_element names)
+        λ value _. with_bits_is_live scene value
+  rvalues_agree (Mir.construct ty _ sources) _ names =
+      agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms (every_left _ _ names))
+        λ _ own.
+          agree_bind _ _ _ _
+            (all_reads_agree scene terms live_terms locals live_locals sources
+              (every_right _ _ names))
+            λ fields live. agree_some _ (own, to_values_is_live scene fields live)
+  rvalues_agree (Mir.extract source _ index) _ names =
+      agree_bind _ _ _ _ (reads source names) (elim [
+        | aggregate _ _ fields ↦ λ live.
+            agree_cond _ _ _ _ _ _ refl
+              (giving _ _ (holds_at _ index (from_values_is_live scene fields live.1))) agree_none
+        | _ ↦ λ _. agree_none
+      ])
+  rvalues_agree (Mir.variant_of source) _ names =
+      agree_bind _ _ _ _ (reads source names)
+        (elim [ aggregate _ _ _ ↦ λ _. agree_some _ tt | _ ↦ λ _. agree_none ])
+  rvalues_agree (Mir.load place) _ names =
+      places_agree scene terms live_terms locals live_locals place _ _ names λ _ ty at live.
+        with_layouts_agree scene terms live_terms ty _ _ live λ _ it. agree_some _ (at, it.decodes)
+  rvalues_agree (Mir.address_of place) _ names =
+      places_agree scene terms live_terms locals live_locals place _ _ names
+        λ _ _ at _. agree_some _ at
+  rvalues_agree (Mir.variant_at place) _ names =
+      places_agree scene terms live_terms locals live_locals place _ _ names λ _ ty at live.
+        with_layouts_agree scene terms live_terms ty _ _ live λ _ _.
+          agree_bind _ _ _ _ (agree_same (same_shape scene ty live)) λ shape _. agree_some _ (at,
+            λ bytes _.
+              (agree_bind _ _ _ _ (whatever (read_variant shape (old scene).target bytes))
+                λ variant _. agree_some {P = LiveValue scene} (int u32 (pos variant)) tt).holds)
+  rvalues_agree (Mir.size_of ty) _ names =
+      agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms names)
+        λ own live. with_layouts_agree scene terms live_terms own _ _ live λ _ _. agree_some _ tt
+  rvalues_agree (Mir.align_of ty) _ names =
+      agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms names)
+        λ own live. with_layouts_agree scene terms live_terms own _ _ live λ _ _. agree_some _ tt
+  rvalues_agree (Mir.size_from source) _ names =
+      unless_deep _ _ _ _ (part_deep source names)
+        (agree_bind _ _ _ _ (generic_layouts source names) λ _ _. agree_some _ tt)
+  rvalues_agree (Mir.align_from source) _ names =
+      unless_deep _ _ _ _ (part_deep source names)
+        (agree_bind _ _ _ _ (generic_layouts source names) λ _ _. agree_some _ tt)
+  rvalues_agree (Mir.const_value index) _ _ =
+      agree_bind _ _ _ _ (whatever (bind (lookup terms index) as_const)) λ _ _. agree_some _ tt
+  rvalues_agree (Mir.is_same left right) _ names =
+      let any = any_witnesses_agree scene terms live_terms locals live_locals in
+      unless_deep _ _ _ _ (part_deep left (every_left _ _ names)) (
+        agree_bind _ _ _ _ (any left (every_left _ _ names)) λ _ _.
+          unless_deep _ _ _ _ (part_deep right (every_right _ _ names))
+            (agree_bind _ _ _ _ (any right (every_right _ _ names)) λ _ _. agree_some _ tt))
+  rvalues_agree (Mir.function_pointer name) chosen names =
+      unless_deep _ _ _ _
+        (same_callee_too_deep scene terms live_terms locals live_locals name chosen names)
+        (agree_bind _ _ _ _
+          (pointees_agree scene terms live_terms locals live_locals name chosen names)
+          λ _ live. agree_some _ λ _. live)
+  rvalues_agree (Mir.c_function_pointer _) _ names = agree_some _ λ _. every_head names
+  rvalues_agree (Mir.table_pointer index) _ _ =
+      agree_bind _ _ _ _ (lookup_is_live scene terms index live_terms)
+        λ _ live. agree_some _ λ _. live
+  rvalues_agree (Mir.static_pointer id) chosen _ =
+      agree_some _ (scene.covers.of_selection id (every_head chosen), λ _ it. it)
+  rvalues_agree (Mir.thread_local_pointer id) _ names =
+      agree_bind _ _ _ _
+        (agree_cond (old scene).target.has_thread_locals _ _ _ _ _ refl
+          (thread_locals_agree scene id (every_head names)) agree_none)
+        λ item own.
+          agree_bind _ _ _ _
+            (instances_agree scene (record { parameter_count = 0; terms = item.terms }) []
+              (every_left _ _ own) no_element)
+            λ inner live.
+              agree_bind _ _ _ _
+                (type_layouts_agree scene inner live item.type (every_right _ _ own))
+                λ layout _.
+                  agree_some
+                    (op (inl (on_world (find_thread_local id layout.size layout.align)))
+                      λ pointer. some (ptr pointer))
+                    (tt, λ _ it. it)
+  rvalues_agree (Mir.intrinsic name sources) _ names =
+      agree_cond _ _ _ _ _ _ refl
+        (agree_bind _ _ _ _
+          (all_reads_agree scene terms live_terms locals live_locals sources
+            (every_right _ _ names))
+          λ operands. intrinsics_agree scene terms live_terms name operands (every_left _ _ names))
+        agree_none

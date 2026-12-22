@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A program states its claim on logs, and these carry that to `File`'s ghost.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.std.specs.System.Files use AllowsClosing, WithFiles, MayMake, over, stage_of
+from Rattle.std.specs.System.Fs.Clauses use
+    Agree, Following, Ghost, IsOpenWith, IsOver, IsRead, IsWrite, MayDo, MayGoOn, MayStart,
+    OpenFile, Opened, PrintsOnce, Progress, ScansHeld, WritesHeld, allowed, file_for, if_ok, next,
+    no_run, progress
+from Rattle.std.specs.System.Fs.Mapped use OpensChecked
+from Rattle.std.specs.System.Io use bytes_in, bytes_out, bytes_read, count_of, decode
+from Rattle.std.specs.System.Io.Streams use Accepts, count_in
+from Rattle.std.specs.Lemmas.Io use read_adds_input, write_adds_output
+from Rattle.std.specs.Lemmas.StreamsKnown use IsOnRecord
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use GoesOn, MayBe, Run, Session, after, at_first
+from RattleDescriptions.Io.Sessions use Log, Preserves, Step, no_calls, then_call
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleOwnership.Model use number_of
+from RattleStatements.Io.Models use log_in, log_is
+from native.Bool use eqb
+from native.List use length, length-append, take
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub ghost_for {κ} : (Claim : Log → Type 0) → Ghost {κ}
+ghost_for Claim _ model = Lift {0, κ} (Claim (log_in model))
+
+abbrev pub Means {κ} : Ghost {κ} → (Claim : Log → Type 0) → Type κ
+Means ghost Claim = (log : Log) → (allowed ghost log → Claim log) × (Claim log → allowed ghost log)
+
+pub means_it {κ} : (Claim : Log → Type 0) → Means (ghost_for {κ} Claim) Claim
+means_it Claim log = (λ it. subst Claim (log_is log) it.lower,
+    λ it. record { lower = subst Claim (sym (log_is log)) it })
+
+mod _ {κ} (ghost : Ghost {κ}) (Claim : Log → Type 0) (means : Means ghost Claim) where
+  pub may_do : (file : Session) (Is : Exchange → Type 0)
+      → ((call : Exchange) → Is call → MayMake Claim file call)
+      → MayDo ghost file Is
+  may_do file _ may call now is is_now so_far tidy holds =
+      (means (then_call now file.id call)).1
+        (may call is now is_now (tidy, (means now).0 holds) so_far)
+
+  pub may_start : Claim no_calls → AllowsClosing Claim → MayStart ghost
+  may_start starts may = ((means no_calls).1 starts,
+      λ call now file descriptor is is_open tidy holds.
+        (means (then_call now file call)).1
+          (may now file descriptor call (tidy, (means now).0 holds) is_open (sym is)))
+
+  pub within_claim : (step : Step) → Preserves (Following ghost) step → Preserves (WithFiles Claim) step
+  within_claim step it = record {
+    at_first = (it.at_first.0, (means no_calls).0 it.at_first.1);
+    keeps = λ kept.
+        let after = it.keeps (kept.0, (means step.before).1 kept.1) in
+        (after.0, (means (then_call step.before step.session step.call)).0 after.1);
+  }
+
+-- ---- Leave for every call of one kind
+
+pub agrees {κ} : (ghost : Ghost {κ}) → Agree ghost ghost
+agrees _ _ = (λ it. it, λ it. it)
+
+mod _ {κ} (ghost : Ghost {κ}) (file : Session) (Is : Exchange → Type 0)
+    (may : MayGoOn ghost file Is) where
+  pub may_now : {Also : Exchange → Type 0} → ((call : Exchange) → Also call → Is call) → MayDo ghost file Also
+  may_now kind call now also is_now so_far =
+      may [] tt call now (kind call also) is_now (so_far ∙ sym (append-nil file.calls))
+
+  pub may_again : (made : Exchange) → Is made → MayGoOn ghost (after file made) Is
+  may_again made was later all call now is is_now so_far =
+      may (made ∷ later) (was, all) call now is is_now (so_far ∙ append_assoc file.calls [ made ] later)
+
+  pub may_as : (other : Ghost {κ}) → Agree ghost other → MayGoOn other file Is
+  may_as _ agree later all call now is is_now so_far tidy holds =
+      (agree (then_call now file.id call)).0
+        (may later all call now is is_now so_far tidy ((agree now).1 holds))
+
+abbrev pub printed : Option Session → List ℕ
+printed (some out) = bytes_out 1 out.calls
+printed none = []
+
+pub one_print : (out : Session) (given : List ℕ) (call : Exchange)
+    → IsWrite 1 given call
+    → 0 < length given
+    → bytes_out 1 (out.calls ++ [ call ]) ≡ bytes_out 1 out.calls ++ take (count_of call) given
+one_print out given call is any = write_adds_output {file = 1} {bytes = given} {before = out.calls} (record {
+  call = call;
+  is_next = refl;
+  name = λ i. (sym is.request i).name;
+  arguments = λ i. (sym is.request i).arguments;
+  not_empty = any;
+  sent = λ i. (sym is.request i).sent;
+  at_most = is.at_most;
+})
+
+same_count : (answer : ℤ) (call : Exchange)
+    → count_in (decode {A = Result ℕ ℕ} Ok Err answer) ≡ count_of (record call { result = answer })
+same_count (pos _) _ = refl
+same_count (negsuc _) _ = refl
+
+pub prints : (before : Option Session) (taken : List ℕ) (after : Option Session)
+    → Accepts (WritesHeld PrintsOnce) before taken after
+    → printed after ≡ printed before ++ taken
+prints (some _) _ (some _) (_, _, inl nothing, _, is) = grind append-nil
+prints (some out) _ (some _) (given, _, inr (call, any, write, added, answer), _, is) =
+    grind only (one_print out given call write any, same_count call.result call, added.0, answer, is)
+prints none _ _ (_, _, never, _, _) = absurd never
+prints (some _) _ none (_, _, never, _, _) = absurd never
+
+never_goes_on : (count : ℕ) (now : Log) → ¬ (GoesOn no_run count 0 at_first now)
+never_goes_on zero _ it = omega only (ap number_of it.0)
+never_goes_on (suc _) _ it = omega only (ap number_of it.2)
+
+pub no_log : (now : Log) → ¬ (MayBe no_run now)
+unfolding MayBe
+no_log now it = never_goes_on it.0 now it.1
+
+-- ---- Results
+
+abbrev pub Fails : Exchange → Type 0
+Fails call = (error : ℕ) × (call.result ≡ negsuc error)
+
+mod _ {E : Type 0} {result : Result ℕ E} (error : ℕ → E) where
+  pub was_ok : {count : ℕ} (answer : ℤ)
+      → result ≡ decode Ok (λ n. Err (error n)) answer
+      → result ≡ Ok count
+      → answer ≡ pos count
+  was_ok (pos _) is is_ok = cc only (is, is_ok)
+  was_ok (negsuc _) is is_ok = absurd (cc only (is, is_ok))
+
+  pub was_error : {e : E} (answer : ℤ)
+      → result ≡ decode Ok (λ n. Err (error n)) answer
+      → result ≡ Err e
+      → (n : ℕ) × (answer ≡ negsuc n)
+  was_error (pos _) is is_error = absurd (cc only (is, is_error))
+  was_error (negsuc n) _ _ = (n, refl)
+
+abbrev session_or : Session → Option OpenFile → Session
+session_or _ (some file) = file.session
+session_or other none = other
+
+its_session : (session : Session) (file : OpenFile) (answer : ℤ)
+    → file_for session answer ≡ some file
+    → session ≡ file.session
+its_session session _ (pos _) is = ap (session_or session) is
+its_session session _ (negsuc _) is = ap (session_or session) is
+
+its_error : (session : Session) (answer : ℤ)
+    → file_for session answer ≡ none
+    → (n : ℕ) × (answer ≡ negsuc n)
+its_error _ (pos _) is = absurd (cc only is)
+its_error _ (negsuc n) _ = (n, refl)
+
+its_descriptor : (session : Session) (file : OpenFile) (answer : ℤ)
+    → file_for session answer ≡ some file
+    → (n : ℕ) × (answer ≡ pos n)
+its_descriptor _ _ (pos n) _ = (n, refl)
+its_descriptor _ _ (negsuc _) is = absurd (cc only is)
+
+mod _ {E : Type 0} {result : Result OpenFile E} (error : ℕ → E) (dir : Progress)
+    (Is : Exchange → Type 0) (it : Opened error (next dir) Is result) where
+  pub did_open : {file : OpenFile} → result ≡ Ok file → after (next dir) it.0 ≡ file.session
+  did_open {file} is = its_session (after (next dir) it.0) file (it.0).result (it.3 ∙ ap if_ok is)
+
+  pub did_succeed : {file : OpenFile} → result ≡ Ok file → (n : ℕ) × ((it.0).result ≡ pos n)
+  did_succeed {file} is =
+      its_descriptor (after (next dir) it.0) file (it.0).result (it.3 ∙ ap if_ok is)
+
+  pub did_not_open : {e : E} → result ≡ Err e → Fails it.0
+  did_not_open is = its_error (after (next dir) it.0) (it.0).result (it.3 ∙ ap if_ok is)
+
+-- Opening reads a path and drops it.
+pub neither_panics {κ} : Lift {0, κ} ⊥ ⊎ Lift {0, κ} ⊥ → Lift {0, κ} ⊥
+neither_panics (inl never) = never
+neither_panics (inr never) = never
+
+-- ---- Every file is closed
+
+abbrev pub one_more : Progress → Progress
+one_more it = record it { opened = suc it.opened }
+
+pub counted : (run : Run) (old new : List Exchange) (call : Exchange)
+    → old ++ [ call ] ≡ new
+    → progress run new ≡ one_more (progress run old)
+counted run old new call is =
+    let longer : length new ≡ suc (length old) =
+      omega only (ap length is, length-append old [ call ]) in
+    λ i. record { run = run; opened = longer i }
+
+-- For a program whose own calls are all `openat`.
+abbrev pub AllClosed : Progress → Type 0
+AllClosed it =
+    (index : ℕ)
+    → index < it.opened
+    → (calls : List Exchange) × IsOver (record { run = it.run; id = suc index; calls = calls })
+
+abbrev pub IsSame : (old new : Session) → Type 0
+IsSame old new = (new.run ≡ old.run) × (new.id ≡ old.id)
+
+pub same_after :
+    {new : Session} (old : Session) (call : Exchange) → after old call ≡ new → IsSame old new
+same_after _ _ is = (λ i. (sym is i).run, λ i. (sym is i).id)
+
+pub still_same : (a b c : Session) → IsSame a b → IsSame b c → IsSame a c
+still_same _ _ _ first second = (second.0 ∙ first.0, second.1 ∙ first.1)
+
+pub over_if_failed : {flags mode : ℕ} {path : List ℕ} (call : Exchange)
+    → IsOpenWith flags mode path call
+    → Fails call
+    → stage_of [ call ] ≡ over
+over_if_failed call is fails i = stage_of [ record call { request = sym is i; result = fails.1 i } ]
+
+pub none_opened : (dir : Progress) → dir.opened ≡ 0 → AllClosed dir
+none_opened _ is _ below = absurd (omega only (is, below))
+
+pub one_more_closed : {new : Progress} (dir : Progress) (file : Session)
+    → new ≡ one_more dir
+    → AllClosed dir
+    → IsSame (next dir) file
+    → IsOver file
+    → AllClosed new
+one_more_closed dir file counts earlier same is_over = subst AllClosed (sym counts) λ index below.
+    (elim (eqb index dir.opened)
+        as (λ b.
+          eqb index dir.opened ≡ b
+          → (calls : List Exchange) × IsOver
+              (record { run = dir.run; id = suc index; calls = calls })) [
+                | true ↦ λ test.
+                    let is : dir.opened ≡ index = grind only test in
+                    let whole : file ≡ record {
+                      run = dir.run;
+                      id = suc index;
+                      calls = file.calls;
+                    } =
+                      λ i. record {
+                        run = same.0 i;
+                        id = (same.1 ∙ ap suc is) i;
+                        calls = file.calls;
+                      } in
+                    (file.calls, subst IsOver whole is_over)
+                | false ↦ λ test. earlier index (grind only (test, below))
+              ])
+      refl
+
+-- ---- Standard input
+
+one_scan : (input : Session) (size : ℕ) (call : Exchange)
+    → IsRead 0 size call
+    → 0 < size
+    → bytes_in 0 (input.calls ++ [ call ]) ≡ bytes_in 0 input.calls ++ bytes_read call
+one_scan input size call is any = read_adds_input {file = 0} {size = size} {before = input.calls} (record {
+  call = call;
+  is_next = refl;
+  name = λ i. (sym is.request i).name;
+  arguments = λ i. (sym is.request i).arguments;
+  not_empty = any;
+  at_most = is.at_most;
+  has_bytes = is.has_bytes;
+})
+
+-- It still holds that session, which has read just these bytes since.
+abbrev pub ScannedSince : (start : Session) → Option Session → List ℕ → Type 0
+ScannedSince start (some now) bytes =
+    IsSame start now × (bytes_in 0 now.calls ≡ bytes_in 0 start.calls ++ bytes)
+ScannedSince _ none _ = ⊥
+
+pub scans : (start : Session) → IsOnRecord ScansHeld (ScannedSince start)
+scans start (some _) _ _ _ (some _) so_far (inl (_, answer, same)) took =
+    let still = subst (λ now. ScannedSince start (some now) so_far) (sym same) took in
+    (still.0, grind only (still.1, answer, append-nil))
+scans start (some input) old _ _ (some now) _ (inr (call, any, read, added, begins, answer)) took =
+    (still_same start input now took.0 (same_after input call added.0),
+      grind only (one_scan input (length old) call read any, same_count call.result call, added.0,
+        begins, answer, took.1, append_assoc))
+scans _ none _ _ _ _ _ never _ = absurd never
+scans _ (some _) _ _ _ none _ never _ = absurd never
+
+-- A checked open adds one call to the directory's own list.
+pub opened_call : {E : Type 0} (error : ℕ → E) (run : Run) (old new : List Exchange) (flags mode : ℕ)
+    (path : List ℕ) {result : Result OpenFile E}
+    → OpensChecked error run old new flags mode path result
+    → (call : Exchange) × (old ++ [ call ] ≡ new)
+opened_call _ _ _ _ _ _ _ (inl opens) = (opens.0.0, opens.1)
+opened_call _ _ _ _ _ _ _ (inr (inl (_, opens, _))) = (opens.0.0, opens.1)
+opened_call _ _ _ _ _ _ _ (inr (inr (_, checked))) = (checked.opening, checked.is)
+
+-- A checked open that gave a file gave it in the next session.
+pub opened_next : {E : Type 0} (error : ℕ → E) (run : Run) (old new : List Exchange) (flags mode : ℕ)
+    (path : List ℕ) {result : Result OpenFile E} {file : OpenFile}
+    → OpensChecked error run old new flags mode path result
+    → result ≡ Ok file
+    → (file.session.run ≡ run) × (file.session.id ≡ suc (length old))
+opened_next error run old _ flags mode path (inl opens) is =
+    let same = did_open error (progress run old) (IsOpenWith flags mode path) opens.0 is in
+    (ap (λ (it : Session). it.run) (sym same), ap (λ (it : Session). it.id) (sym same))
+opened_next _ _ _ _ _ _ _ {file} (inr (inl (_, _, never))) is = absurd (never file is)
+opened_next _ run old _ _ _ _ {file} (inr (inr (_, checked))) is =
+    elim checked.outcome [
+      | inl (_, gave) ↦
+          let same : file ≡ record {
+              descriptor = checked.descriptor;
+              session = record (next (progress run old)) { calls = checked.opening ∷ checked.last };
+            } = cc only (is, gave) in
+          (ap (λ (it : OpenFile). it.session.run) same, ap (λ (it : OpenFile). it.session.id) same)
+      | inr (_, _, _, _, failed, _) ↦ absurd (cc only (is, failed))
+    ]

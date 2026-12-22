@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Saving and restoring the variables that an `await` keeps.
+
+from Prim.Native.Nat use ℕ
+use Rattle.body.specs.Coroutines as plan
+from Rattle.body.specs.Lowering use Convention, in_order, single, ◌+++◌, ◌≔◌
+use Rattle.body.specs.Syntax
+from Rattle.lower.specs.Internal.Framing use lives_in_frame, planned, save_one
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang
+from Rattle.lower.specs.Lemmas.Emitting.Fields use by_home
+from Rattle.lower.specs.Lemmas.Emitting.Plans use planned_convention
+from Rattle.lower.specs.Lemmas.Lists use by_test
+from Rattle.lower.specs.Lemmas.Sequences use followed_by
+from Rattle.lower.types use emitter-Emitter as Emitter
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IsSome
+from RattleLemmas.Tests use IsTrue
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+bind_then : {A : Type 0} (first : Option A) (part : A → Mir.Body) (rest : Mir.Body)
+    → bind first (λ a. some (part a +++ rest))
+      ≡ followed_by (bind first λ a. some (part a)) (some rest)
+bind_then none _ _ = refl
+bind_then (some _) _ _ = refl
+
+mod _ (s : Scene) (c : Syntax.Coroutine) where
+  abbrev pub pointing : (to x : ℕ) → Option Mir.Body
+  pointing to x = bind (plan.field_for (lang s) c x) λ slot. some (to ≔ Mir.address_of slot)
+
+  abbrev pub at_cursor : Mir.Ty → Mir.Place
+  at_cursor = Mir.deref (Mir.copy (plan.cursor (lang s) c))
+
+  at_home : (x : ℕ) (there elsewhere : Mir.Place → Mir.Body) (lives : Bool)
+      → lives_in_frame c.function x ≡ lives
+      → bind (plan.field_for (lang s) c x) (λ slot. some (elim (Syntax.home_of c.function x) [
+        | some Syntax.in_frame ↦ there slot
+        | _ ↦ elsewhere slot
+      ]))
+        ≡ bind (plan.field_for (lang s) c x) λ slot. some (cond lives (there slot) (elsewhere slot))
+  at_home x there elsewhere _ is = ap (bind (plan.field_for (lang s) c x)) λ i slot. some (
+      (by_home c.function x (there slot) (elsewhere slot)
+          ∙ ap (λ it. cond it (there slot) (elsewhere slot)) is)
+        i)
+
+  mod _ (x : ℕ) (ty : Mir.Ty) (is_local : get_elem? (plan.locals (lang s) c) x ≡ some ty) where
+    abbrev pub from_cursor : Mir.Body
+    from_cursor = plan.local_of (lang s) c x ≔ Mir.load (at_cursor ty)
+
+    abbrev pub to_cursor : Mir.Body
+    to_cursor = single (Mir.store (at_cursor ty) (Mir.copy (plan.local_of (lang s) c x)))
+
+    abbrev by_cursor : Mir.Body → Mir.Place → Mir.Body
+    by_cursor rest slot = plan.cursor (lang s) c ≔ Mir.address_of slot +++ rest
+
+    abbrev directly : Mir.Place → Mir.Body
+    directly slot = plan.local_of (lang s) c x ≔ Mir.address_of slot
+
+    pub saves_by_cursor :
+        lives_in_frame c.function x ≡ false
+        → save_one s c x ≡ followed_by (pointing (plan.cursor (lang s) c) x) (some to_cursor)
+    saves_by_cursor elsewhere =
+        rw (elsewhere, is_local)
+          (at_home x (λ _. Mir.skip) (by_cursor to_cursor) false elsewhere ∙ bind_then _ _ _)
+
+    pub restores_in_frame :
+        IsTrue (lives_in_frame c.function x)
+        → plan.restore (lang s) c x ≡ pointing (plan.local_of (lang s) c x) x
+    restores_in_frame there = rw is_local (at_home x directly (by_cursor from_cursor) true there)
+
+    pub restores_by_cursor :
+        lives_in_frame c.function x ≡ false
+        → plan.restore (lang s) c x
+          ≡ followed_by (pointing (plan.cursor (lang s) c) x) (some from_cursor)
+    restores_by_cursor elsewhere =
+        rw is_local (at_home x directly (by_cursor from_cursor) false elsewhere ∙ bind_then _ _ _)
+
+  -- What can be restored has a field and a local.
+  restored_is_saved : (x : ℕ) (body : Mir.Body)
+      → plan.restore (lang s) c x ≡ some body
+      → plan.save (lang s) c x ≡ save_one s c x
+  restored_is_saved x _ restores =
+      let (_, has_field, rest) = bind_found (plan.field_for (lang s) c x) _ restores in
+      let (_, is_local, _) = bind_found (get_elem? (plan.locals (lang s) c) x) _ rest in
+      by_test (lives_in_frame c.function x)
+        (λ there. rw (has_field, is_local) (ap some (by_home c.function x _ _) ∙ rw there refl))
+        λ elsewhere. sym (ap (λ it. cond it (some Mir.skip) (plan.save (lang s) c x)) elsewhere)
+
+  pub restored_are_saved : (xs : List ℕ) (body : Mir.Body)
+      → in_order (map (plan.restore (lang s) c) xs) ≡ some body
+      → in_order (map (plan.save (lang s) c) xs) ≡ in_order (map (save_one s c) xs)
+  restored_are_saved [] _ _ = refl
+  restored_are_saved (x ∷ rest) _ restores =
+      let (first, is_first, later) = bind_found (plan.restore (lang s) c x) _ restores in
+      let (others, are_others, _) =
+        bind_found (in_order (map (plan.restore (lang s) c) rest)) _ later in
+      ap₂ followed_by (restored_is_saved x first is_first)
+        (restored_are_saved rest others are_others)
+
+-- What `point_into_frame` writes.
+pub points_in_plan : {s : Scene} {it : Emitter}
+    → Fits s it
+    → IsSome it.frame
+    → (to x : ℕ)
+    → pointing s (planned s it) to x
+      ≡ bind (s.convention.frame_field x) λ slot. some (to ≔ Mir.address_of slot)
+points_in_plan fits has to x =
+    ap (λ (its : Convention). bind (its.frame_field x) λ slot. some (to ≔ Mir.address_of slot))
+      (sym (planned_convention fits has))

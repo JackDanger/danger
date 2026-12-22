@@ -1,0 +1,649 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Computes an item's values, by running their MIR in the interpreter. What a run needs is lowered on
+//! demand and outside the engine, so any pass on any thread can ask for a value.
+
+pub mod drops;
+mod program;
+
+use crate::checked::{Output, name_of};
+use crate::constants::Site;
+use crate::error::{Error, Stop};
+use crate::passes::{ILL_FORMED, built_ins, lower_derived, lower_in_order};
+use crate::scope::Scope;
+use crate::scope::reals::const_returner;
+use crate::scratch::Scratch;
+use base::{ItemId, Name};
+use drops::{is_derivable_drop, is_destructor};
+use field_order::{Orders, SimpleTypes};
+use interpreter::{Computation, Fault, Options, Outcome};
+use known::admit_item;
+use limits::{Limit, MIN_LOADING_STEPS, TRIAL_CREDIT, TRIAL_STEPS};
+use lower::{Context, Lowered};
+use mir::{AbortKind, Constant, Declaration, PackedDeclaration, PackedFunction};
+use program::PartialProgram;
+use std::collections::{HashMap, HashSet};
+use types::{ItemKind, Items, LangItem, Tested, WideBits};
+
+/// A batch reads this if it computes a value. Every change but one to a plain function's body touches it.
+pub fn evaluation_key() -> ItemId {
+    ItemId::root("const")
+}
+
+/// The same, for a batch that may depend on more than it has noted. Only these follow every change in
+/// a codegen interface.
+pub fn unnoted_key() -> ItemId {
+    ItemId::root("static")
+}
+
+/// A batch reads this if it needed the item to compute a value.
+pub fn evaluated_key(id: ItemId) -> ItemId {
+    id.child(EVALUATED)
+}
+
+pub const EVALUATED: &str = "const";
+
+const UNAVAILABLE: Error = Error::Resolve(resolve::Error::Unavailable);
+
+/// What earlier runs have loaded. Drop it before the scope changes.
+#[derive(Drop)]
+pub struct Loaded {
+    /// The items that were lowered with no failure.
+    outputs: HashMap<ItemId, Output>,
+    program: PartialProgram,
+    simple_types: SimpleTypes,
+    /// While an item is being lowered ahead, the steps that it and all that it needs may still cost.
+    allowance: Option<u64>,
+    /// The statics whose computing gave a NaN its bits.
+    with_chosen_nans: HashSet<ItemId>,
+}
+
+impl Loaded {
+    pub fn new(scope: &Scope) -> Self {
+        Loaded {
+            outputs: HashMap::new(),
+            program: PartialProgram::new(scope.computing.limits),
+            simple_types: SimpleTypes::new(),
+            allowance: None,
+            with_chosen_nans: HashSet::new(),
+        }
+    }
+
+    /// Whether running this constant's body on a processor does just what computing it did.
+    pub fn is_repeatable(&self, constant: ItemId) -> bool {
+        !self.with_chosen_nans.contains(&lower::value_id(constant))
+    }
+}
+
+/// A static that has yet to be declared.
+#[derive(Drop)]
+pub enum Pending {
+    /// It is only literals and constructors.
+    Folded(ItemId, PackedDeclaration),
+    /// The function returns its value.
+    Computed(Target, PackedFunction),
+}
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub id: ItemId,
+    pub writable: bool,
+    /// Whether computing it may read a static that holds a cell.
+    pub may_read_cells: bool,
+}
+
+impl Pending {
+    pub fn lower(
+        scratch: &mut lower::Scratch,
+        target: Target,
+        value: known::Function<'_>,
+    ) -> Result<Self, lower::Error> {
+        let mut out = Lowered::new();
+        match Context::static_item(value, target.id, target.writable, &mut out) {
+            Ok(()) => {
+                let (_, mut declarations) = out.into_parts();
+                let (id, declaration) = declarations.pop().ok_or(lower::Error::NotConstant)?;
+                return Ok(Pending::Folded(id, declaration));
+            }
+            Err(lower::Error::NotConstant | lower::Error::GenericStatic) => {}
+            Err(other) => return Err(other),
+        }
+
+        Context::function_with_openings(value, target.id, scratch, &mut out)?;
+        let (_, function) = out.functions().first().ok_or(lower::Error::NotConstant)?;
+        Ok(Pending::Computed(target, lower::closed(&function.get())))
+    }
+}
+
+/// The computing of one item's statics, in order.
+///
+/// The interpreter starts over whenever it lacks an item. To keep that from being quadratic, a run
+/// spends about as long as it has just wasted on loading ahead what its MIR mentions. An item that
+/// fails then, or costs too much, is left until the interpreter asks for it.
+///
+/// A long run may lack an item only near its end. So if any is untried, one run stops early.
+#[derive(Drop)]
+pub struct Run {
+    owner: ItemId,
+    /// In reverse order.
+    pending: Vec<Pending>,
+    current: Option<Target>,
+    /// The first of the owner's declarations in the output that the program lacks.
+    first_new: usize,
+    /// The first of the owner's functions in the output.
+    first_function: usize,
+    /// How far [`Run::find_kept`] has looked.
+    next_kept: usize,
+    /// An isolated run uses this instead of the shared program.
+    private: Option<Box<PartialProgram>>,
+    missed: HashSet<ItemId>,
+    /// Where the interpreter last stopped.
+    calls: Vec<String>,
+    /// The steps that it may spend on loading ahead.
+    credit: u64,
+    /// Whether a run has stopped early.
+    had_trial: bool,
+    /// Whether the interpreter asked for the item that is being lowered.
+    is_blocked: bool,
+}
+
+impl Run {
+    /// The owner's declarations and functions start at these positions in the output.
+    pub fn new(
+        owner: ItemId,
+        mut statics: Vec<Pending>,
+        first: usize,
+        first_function: usize,
+    ) -> Self {
+        statics.reverse();
+        Run {
+            owner,
+            pending: statics,
+            current: None,
+            first_new: first,
+            first_function,
+            next_kept: 0,
+            private: None,
+            missed: HashSet::new(),
+            calls: Vec::new(),
+            credit: 0,
+            had_trial: false,
+            is_blocked: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.current.is_none() && self.pending.is_empty()
+    }
+
+    /// Keeps its statics from other runs.
+    pub fn isolate(&mut self, scope: &Scope) {
+        self.private = Some(Box::new(PartialProgram::new(scope.computing.limits)));
+    }
+
+    /// Adds the statics to `out`, or gives an item to lower and pass to [`Run::end_loading`] first.
+    pub fn go_on<'a>(
+        &mut self,
+        scope: &'a Scope,
+        scratch: &mut Scratch,
+        tested: &mut Tested<'_>,
+        loaded: &mut Loaded,
+        out: &mut Lowered,
+    ) -> Result<Option<&'a Site>, Error> {
+        while let Some(target) = self.target(scope, scratch, loaded, out) {
+            self.is_blocked = false;
+            if let Some(site) = self.load_ahead(scope, scratch, tested, loaded) {
+                return Ok(Some(site));
+            }
+
+            self.is_blocked = true;
+            if let Some(missing) = self.attempt(scope, loaded, target, out)?
+                && !self.load_own(loaded, missing, out)
+                && let Some(site) = self.load_missing(scope, scratch, tested, loaded, missing)?
+            {
+                return Ok(Some(site));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The static to compute now. Those before it are in `out`.
+    fn target(
+        &mut self,
+        scope: &Scope,
+        scratch: &mut Scratch,
+        loaded: &mut Loaded,
+        out: &mut Lowered,
+    ) -> Option<Target> {
+        while self.current.is_none() {
+            match self.pending.pop()? {
+                Pending::Folded(id, declaration) => out.declare_packed(id, declaration),
+                Pending::Computed(target, function) => {
+                    scratch.evaluation_reads.push(target.id);
+                    match self.find_kept(scope, target.id) {
+                        Some(declaration) => out.declare_packed(target.id, declaration),
+                        None => self.start(loaded, target, function, out),
+                    }
+                }
+            }
+        }
+        self.current
+    }
+
+    /// A constant's statics were computed, in the same order, as the crate was resolved. Those of
+    /// a number inside it have the same ids, but other values.
+    fn find_kept(&mut self, scope: &Scope, id: ItemId) -> Option<PackedDeclaration> {
+        if self.private.is_some() || !scope.computing.final_values.contains(&self.owner) {
+            return None;
+        }
+
+        let kept = scope.computing.values.get(&self.owner)?.declarations();
+        while self.next_kept < kept.len() {
+            let (other, declaration) = &kept[self.next_kept];
+            self.next_kept += 1;
+            if *other == id {
+                return Some(declaration.clone());
+            }
+        }
+        None
+    }
+
+    fn start(&mut self, loaded: &mut Loaded, target: Target, entry: PackedFunction, out: &Lowered) {
+        let program = either(&mut self.private, &mut loaded.program);
+        program.add_entry(target.id, entry);
+        program.add_declarations(out, self.first_new);
+        self.first_new = out.declarations().len();
+        self.current = Some(target);
+    }
+
+    /// Adds the static to `out`, or gives the id that the interpreter lacked, unless it stopped early.
+    fn attempt(
+        &mut self,
+        scope: &Scope,
+        loaded: &mut Loaded,
+        target: Target,
+        out: &mut Lowered,
+    ) -> Result<Option<ItemId>, Error> {
+        let mut options = options_for(scope.definitions.items(), target);
+        if let Some(left) = loaded.allowance {
+            options.limits.max_constant_steps = options.limits.max_constant_steps.min(left);
+        }
+
+        let program = either(&mut self.private, &mut loaded.program);
+        let is_trial = loaded.allowance.is_none()
+            && !self.had_trial
+            && TRIAL_STEPS <= options.limits.max_constant_steps
+            && matches!(program.next_untried(), Some(id) if cost_of(scope, id) <= TRIAL_CREDIT);
+        if is_trial {
+            options.limits.max_constant_steps = TRIAL_STEPS;
+        }
+
+        let Computation {
+            value,
+            steps,
+            mut calls,
+            has_chosen_nan,
+        } = program.compute(target.id, target.writable, &options);
+        calls.retain(|name| !name.is_empty() && !name.starts_with("core::panicking::"));
+        calls.dedup();
+        self.calls = calls;
+
+        match loaded.allowance {
+            Some(left) => loaded.allowance = Some(left.saturating_sub(steps)),
+            None if value.is_err() => {
+                self.credit = self.credit.saturating_add(steps.max(MIN_LOADING_STEPS));
+            }
+            None => {}
+        }
+
+        let missing = match value {
+            Ok(declaration) if has_chosen_nan && is_only_a_check(&declaration) => {
+                return Err(stopped(Stop::Unrepeatable));
+            }
+            Ok(declaration) => {
+                out.declare_packed(target.id, declaration);
+                if has_chosen_nan {
+                    loaded.with_chosen_nans.insert(target.id);
+                }
+                self.current = None;
+                return Ok(None);
+            }
+            Err(Outcome::Undeclared(it) | Outcome::Faulted(Fault::UnknownItem(it))) => it,
+            Err(Outcome::Reached(Limit::ConstantSteps)) if is_trial => {
+                (self.had_trial, self.credit) = (true, self.credit.max(TRIAL_CREDIT));
+                return Ok(None);
+            }
+            Err(Outcome::Reached(limit)) => return Err(Error::Reached(limit)),
+            Err(Outcome::Aborted(AbortKind::TypeOverflow)) => return Err(Error::ConstantTooDeep),
+            Err(Outcome::Aborted(AbortKind::UserAbort)) => {
+                return Err(Error::Computing(Stop::Aborts, self.calls.clone()));
+            }
+            Err(other) => return Err(Error::Computing(Stop::Ended(other), self.calls.clone())),
+        };
+
+        if missing == target.id || !self.missed.insert(missing) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(Some(missing))
+    }
+
+    /// Adds a function that was made for the owner, such as an upcast. Says whether `id` is one.
+    /// The owner itself isn't, since a value that needs it is in a cycle.
+    fn load_own(&mut self, loaded: &mut Loaded, id: ItemId, out: &Lowered) -> bool {
+        for (own, function) in out.functions().iter().skip(self.first_function) {
+            if *own == id && id != self.owner {
+                either(&mut self.private, &mut loaded.program).add_function(id, function);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn load_missing<'a>(
+        &mut self,
+        scope: &'a Scope,
+        scratch: &mut Scratch,
+        tested: &mut Tested<'_>,
+        loaded: &mut Loaded,
+        id: ItemId,
+    ) -> Result<Option<&'a Site>, Error> {
+        if let Some(left) = loaded.allowance {
+            loaded.allowance = Some(left.checked_sub(cost_of(scope, id)).ok_or(UNAVAILABLE)?);
+        }
+
+        let outcome = self.load(scope, scratch, tested, loaded, id);
+        let found = outcome.map_err(|error| error.inside(&self.calls))?;
+        if let Some(site) = found
+            && !scratch.loading.insert(site.member.id)
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(found)
+    }
+
+    /// Loads what the MIR so far mentions, until the credit runs out or an item has to be lowered.
+    fn load_ahead<'a>(
+        &mut self,
+        scope: &'a Scope,
+        scratch: &mut Scratch,
+        tested: &mut Tested<'_>,
+        loaded: &mut Loaded,
+    ) -> Option<&'a Site> {
+        loop {
+            let program = either(&mut self.private, &mut loaded.program);
+            let id = program.next_untried()?;
+            self.credit = self.credit.checked_sub(cost_of(scope, id))?;
+            program.mark_tried(id);
+
+            if owner_of(scope, scratch, id) != self.owner
+                && let Ok(Some(site)) = self.load(scope, scratch, tested, loaded, id)
+                && scratch.loading.insert(site.member.id)
+            {
+                loaded.allowance = Some(self.credit);
+                return Some(site);
+            }
+        }
+    }
+
+    fn load<'a>(
+        &mut self,
+        scope: &'a Scope,
+        scratch: &mut Scratch,
+        tested: &mut Tested<'_>,
+        loaded: &mut Loaded,
+        id: ItemId,
+    ) -> Result<Option<&'a Site>, Error> {
+        let program = either(&mut self.private, &mut loaded.program);
+        let (outputs, simple_types) = (&loaded.outputs, &mut loaded.simple_types);
+        load(scope, scratch, tested, outputs, simple_types, id, program)
+    }
+
+    /// `own` is the item that [`Run::go_on`] gave, and `out` is what it was lowered to.
+    pub fn end_loading(
+        &mut self,
+        scratch: &mut Scratch,
+        loaded: &mut Loaded,
+        own: ItemId,
+        out: Output,
+    ) -> Result<(), Error> {
+        scratch.loading.remove(&own);
+        for it in out.declarations() {
+            note_static(scratch, own, it.id(), it.item());
+        }
+        note_statics(scratch, own, &out.lowered);
+        if let Some(reads) = &out.reads {
+            scratch.evaluation_reads.extend_from_slice(reads);
+        }
+
+        if !self.is_blocked {
+            self.credit = loaded.allowance.take().unwrap_or(0);
+        }
+        if out.failures.is_empty() {
+            either(&mut self.private, &mut loaded.program).add_output(&out);
+            loaded.outputs.insert(own, out);
+        } else if self.is_blocked && out.failures.iter().any(|it| it.needs_real_type()) {
+            return Err(Error::RealTypeUnknown);
+        } else if self.is_blocked {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
+    }
+}
+
+fn options_for(items: &Items, target: Target) -> Options {
+    let mut options = Options::new();
+    options.limits = *items.limits();
+    options.has_one_nan = true;
+    options.cell_type = items.lang(LangItem::UnsafeCell);
+    options.may_read_cells = target.may_read_cells;
+    options
+}
+
+/// In the interpreter's steps, counting one for each byte of source.
+fn cost_of(scope: &Scope, id: ItemId) -> u64 {
+    match scope.computing.sites.get(&id) {
+        Some(site) => MIN_LOADING_STEPS.max(site.member.span.len() as u64),
+        None => MIN_LOADING_STEPS,
+    }
+}
+
+/// The item whose lowering gives `id`.
+fn owner_of(scope: &Scope, scratch: &Scratch, id: ItemId) -> ItemId {
+    // An item may have the id of a static that an edit has removed.
+    match scope.computing.owners.get(&id).or(scratch.owners.get(&id)) {
+        Some(&owner) if scope.definitions.items().find(id).is_none() => owner,
+        _ => const_returner(scope, id).unwrap_or(id),
+    }
+}
+
+fn either<'a>(
+    private: &'a mut Option<Box<PartialProgram>>,
+    shared: &'a mut PartialProgram,
+) -> &'a mut PartialProgram {
+    match private {
+        Some(program) => &mut **program,
+        None => shared,
+    }
+}
+
+/// Adds `id` to the program, or gives the item that has to be lowered for it.
+fn load<'a>(
+    scope: &'a Scope,
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    outputs: &HashMap<ItemId, Output>,
+    simple_types: &mut SimpleTypes,
+    id: ItemId,
+    program: &mut PartialProgram,
+) -> Result<Option<&'a Site>, Error> {
+    let (items, mut out) = (scope.definitions.items(), Lowered::new());
+    let (computing, owner) = (&scope.computing, owner_of(scope, scratch, id));
+    scratch.evaluation_reads.push(id);
+
+    if let Some(found) = computing.imported.declaration(id) {
+        program.add_declaration(id, found.item());
+    } else if let Some(found) = computing.imported.body(id) {
+        program.add_named(found);
+    } else if let Some(file) = scope.lines.file(id) {
+        program.add_declaration(id, file);
+    } else if let Some(site) = computing.sites.get(&owner)
+        && site.is_computable
+    {
+        let own = site.member.id;
+        if let Some(lowered) = computing.values.get(&own) {
+            note_statics(scratch, own, lowered);
+            program.add_all(lowered);
+            return Ok(None);
+        }
+        if let Some(earlier) = outputs.get(&own) {
+            program.add_output(earlier);
+            return Ok(None);
+        }
+        return Ok(Some(site));
+    } else if is_derivable_drop(items, id) {
+        lower_derived(scope, scratch, tested, id, &mut out).map_err(|_| UNAVAILABLE)?;
+    } else if is_destructor(items, id) {
+        return Err(stopped(Stop::RunsDestructor(name_of(items, &[], id))));
+    } else if let Some(name) = plain_function(scope, id) {
+        // Only the name is known of a dependency's private function.
+        return Err(stopped(if name.as_str().ends_with("::drop") {
+            Stop::RunsDestructor(name)
+        } else {
+            Stop::NotComputable
+        }));
+    } else if let Some(item) = items.find(id)
+        && scope.definitions.is_local(id)
+    {
+        let orders = field_order::choose(items, item, simple_types);
+        declare(scratch, tested, id, orders, &mut out)?;
+    } else if items.find(id).is_none() && tested.items().find(id).is_some() {
+        // It is a part of a closure that some function returns, and those keep their fields' order.
+        declare(scratch, tested, id, None, &mut out)?;
+    } else if scope.built_ins().is_some() {
+        built_ins(tested, &mut out)?;
+    } else {
+        return Err(Error::Undeclared(name_of(items, &[], id)));
+    }
+
+    program.add_all(&out);
+    Ok(None)
+}
+
+/// A `const` block that each use runs again is computed as `[block; 0]`.
+fn is_only_a_check(declaration: &PackedDeclaration) -> bool {
+    if let Declaration::Static(it) = &declaration.get()
+        && let mir::Ty::Term(index) = it.ty
+    {
+        return matches!(it.terms.clone().nth(index as usize), Some(mir::Term::FixedArray(_, 0)));
+    }
+    false
+}
+
+fn stopped(stop: Stop) -> Error {
+    Error::Computing(stop, Vec::new())
+}
+
+fn declare(
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    id: ItemId,
+    orders: Option<Orders>,
+    out: &mut Lowered,
+) -> Result<(), Error> {
+    let mut marks = tested.marks();
+    let declared = admit_item(tested, &mut marks, id).ok_or(ILL_FORMED)?;
+    lower_in_order(declared, orders, &mut scratch.lower, out).map_err(|_| UNAVAILABLE)
+}
+
+/// The name of a function that isn't a `const fn`.
+fn plain_function(scope: &Scope, id: ItemId) -> Option<Name> {
+    let items = scope.definitions.items();
+    match items.find(id) {
+        Some(item) if matches!(item.kind(), ItemKind::Function(it) if !it.is_const()) => Some(
+            name_of(items, &[], id),
+        ),
+        Some(_) => None,
+        None => Some(scope.computing.imported.header(id)?.name().clone()),
+    }
+}
+
+/// An item's strings and promoted values have no sites of their own.
+fn note_statics(scratch: &mut Scratch, owner: ItemId, lowered: &Lowered) {
+    for (id, declaration) in lowered.declarations() {
+        note_static(scratch, owner, *id, declaration);
+    }
+}
+
+fn note_static(scratch: &mut Scratch, owner: ItemId, id: ItemId, declaration: &PackedDeclaration) {
+    if matches!(declaration.get(), Declaration::Static(_)) {
+        scratch.owners.insert(id, owner);
+    }
+}
+
+/// Those of the last static, if it holds a scalar.
+pub fn last_bits(lowered: &Lowered) -> Option<WideBits> {
+    bits_in(&lowered.declarations().last()?.1)
+}
+
+/// Whether the last static may have a non-null pointer to nothing, as an empty `Vec` does.
+pub fn last_has_address(lowered: &Lowered) -> bool {
+    if let Some((_, last)) = lowered.declarations().last()
+        && let Declaration::Static(it) = &last.get()
+        && has_non_null(it)
+    {
+        for part in it.initial.parts() {
+            if matches!(part, Constant::Scalar(mir::Ty::RawPointer, address) if address != 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The same for a cell. A proof can read an atomic, if that is the whole value.
+pub fn last_has_cell(lowered: &Lowered, cell: ItemId) -> bool {
+    if let Some((_, last)) = lowered.declarations().last()
+        && let Declaration::Static(it) = &last.get()
+        && !type_of_part(it, &it.initial).is_some_and(is_atomic)
+    {
+        for part in it.initial.parts() {
+            if type_of_part(it, &part) == Some(cell) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn type_of_part(computed: &mir::Static<'_>, part: &Constant<'_>) -> Option<ItemId> {
+    if let Constant::Aggregate(mir::Ty::Term(index), ..) = part
+        && let mir::Term::Named(id, _) = computed.terms.clone().nth(*index as usize)?
+    {
+        return Some(id);
+    }
+    None
+}
+
+fn is_atomic(ty: ItemId) -> bool {
+    let atomic = ItemId::root("core").child("sync").child("atomic");
+    ty == atomic.child("AtomicU32") || ty == atomic.child("plain").child("Atomic")
+}
+
+fn has_non_null(computed: &mir::Static<'_>) -> bool {
+    for term in computed.terms.clone() {
+        if matches!(term, mir::Term::Type(mir::Ty::NonNull)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bits_in(declaration: &PackedDeclaration) -> Option<WideBits> {
+    match &declaration.get() {
+        Declaration::Static(it) if let Constant::Scalar(_, bits) = &it.initial => Some(
+            WideBits::new(*bits),
+        ),
+        _ => None,
+    }
+}

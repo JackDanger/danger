@@ -1,0 +1,373 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of a process while it prepares its memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Status, deadlocked, is_running, running
+from RattleBehavior.Budget use Usage
+from RattleDenotation.Operations use Invocation, call
+use RattleDenotation.Program as Mir
+from RattleDenotation.Program use Program, tree_for
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Source
+from RattleInstances.Machine use exhausts, moves, schedules
+from RattleInstances.Program use bare, callee_of, or_instance, own_tree, picked
+from RattleInstances.Thread use ThreadStep, calls, chooses
+from RattleLanguage.Bytes use is_inside, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use FunctionId, stack_overflow
+from RattleMachine.History use Message, empty_history
+from RattleMachine.Machine use State, aborted, halted, running, runs_out
+from RattleMachine.Thread use Caller, at_node, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use Log, Store, seen_by
+from RattleThreads.Kernel use
+    Service, changes_pages, claims_stack, ends_process, maps, reads_size, remaps, sets_up, transfers
+from RattleThreads.Machine use
+    Host, MayBeAlone, Process, Task, absent, answered, copying, entered, executing, in_kernel,
+    is_new, working
+from RattleThreads.Needs use IsNeeded, to_claim_stack, to_end, to_read_size, to_set_up
+from RattleThreads.Proofs.Forward use Stretch, no_stretch, starts_with
+from RattleThreads.Proofs.Solo.Booting use
+    IsBooting, MainIs, MayBoot, Outcome, are_within, given_is_mapped, in_given, is_alone, rights_in
+from RattleThreads.Proofs.Solo.Ranks use Bound
+from RattleThreads.Proofs.Solo.Stretches use both_hold
+from RattleThreads.Runs use
+    AsksOnly, HasStatus, IsDelivered, IsSound, MayRead, MayWrite, is_being_filled, is_buffered,
+    is_leaving, is_pinned, is_stuck, is_unmapping, is_waiting_on, may_stay, service_of
+from RattleThreads.Start use IsPreparedIn, IsStart, Layouts
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub first_state : Source → (statics : Memory) → State
+first_state source statics =
+    running [ new_thread source.main ]
+      (record { memory = statics; history = empty_history; sleepers = []; trace = [] })
+
+abbrev is_transfer : Service → Bool
+is_transfer (transfers _) = true
+is_transfer _ = false
+
+none_of_four : (a b c d : Bool)
+    → a || b || c || d ≡ false
+    → ¬ (a ≡ true) × ¬ (b ≡ true) × ¬ (c ≡ true) × ¬ (d ≡ true)
+none_of_four a b c d all_fail = (grind_qf, grind_qf, grind_qf, grind_qf)
+
+needs_a_frame : (program : Program) (invocation : Invocation) (callers : List Caller)
+    → runs_out (at_node (root (Mir.enter program invocation)) callers) ≡ some stack_overflow
+needs_a_frame program (call callee arguments result) callers =
+    elim (program.functions callee.id)
+      as (λ found.
+        runs_out (at_node (root (tree_for program found (call callee arguments result))) callers)
+        ≡ some stack_overflow) [
+          | some _ ↦ ap (λ top. runs_out (at_node top callers)) (root-node _)
+          | none ↦ ap (λ top. runs_out (at_node top callers)) (root-node _)
+        ]
+
+-- `main` is called, and there is no room for its frame.
+pub overflows_at_once :
+    (source : Source) (statics : Memory) (MayMiss : Message → Type 0) (used : Usage)
+    → (more : List ThreadId) × (at_end : Usage) × Stretch source MayMiss
+        (first_state source statics)
+        used
+        (0 ∷ 0 ∷ more)
+        (halted (aborted stack_overflow) [])
+        at_end
+overflows_at_once source statics MayMiss _ =
+    let rest =
+      once_called source.main (source.program.instance (callee_of source.main))
+        (record { memory = statics; history = empty_history; sleepers = []; trace = [] }) _ in
+    (rest.0, rest.1,
+      starts_with (schedules _ _ 0 _ refl refl (moves (calls source.main pure [])))
+        (λ _ write never. absurd (none-ne-some write never)) rest.2)
+  where
+    once_called : (invocation : Invocation) (found : List FunctionId) (world : World) (used : Usage)
+        → (more : List ThreadId) × (at_end : Usage) × Stretch source MayMiss
+            (running
+              [ at_node (root (or_instance source.program found invocation)) [ pure ] ]
+              (record world { sleepers = []; trace = [] }))
+            used
+            (0 ∷ more)
+            (halted (aborted stack_overflow) [])
+            at_end
+    once_called invocation [] _ _ = ([], _,
+        starts_with
+          (schedules _ _ 0 _ refl refl
+            (exhausts _ (needs_a_frame (bare source.program) invocation [ pure ])))
+          (λ _ write never. absurd (none-ne-some write never)) no_stretch)
+    once_called (call callee arguments result) (id ∷ more) _ _ =
+        let tree = λ (choice : ℕ).
+          own_tree source.program (call (picked callee (id ∷ more) choice) arguments result) in
+        let chooses_own =
+          subst
+            (λ n.
+              ThreadStep source.program (at_node n [ pure ])
+                (at_node (root (own_tree source.program (call callee arguments result))) [ pure ]))
+            (sym (root-node (choose ω tree))) (chooses ω tree [ pure ] 0) in
+        ([ 0 ], _,
+          starts_with (schedules _ _ 0 _ refl refl (moves chooses_own))
+            (λ _ write never. absurd (none-ne-some write never))
+            (starts_with
+              (schedules _ _ 0 _ refl refl (
+                exhausts _
+                  (needs_a_frame (bare source.program) (call callee arguments result) [ pure ])))
+              (λ _ write never. absurd (none-ne-some write never)) no_stretch))
+
+mod _ {processor : Processor} {host : Host processor} (boot : MayBoot host) where
+  mod _ (now : Process processor) (bound : Bound (Outcome host))
+      (booting : IsBooting boot now bound) where
+    record IsQuiet (task : Task processor) : Type 0 where
+      pins_loaded : (address : ℕ) → is_pinned task address ≡ true → host.is_loaded address ≡ true
+      fills_loaded : (address : ℕ)
+          → is_being_filled task address ≡ true
+          → host.is_loaded_writable address ≡ true
+      keeps_pages : ¬ (changes_pages (service_of task) ≡ true)
+      waits_on_nothing : (address : ℕ) → ¬ (is_waiting_on task address ≡ true)
+      unmaps_no_byte : (address : ℕ) → ¬ (is_unmapping task address ≡ true)
+      transfers_nothing : ¬ (is_transfer (service_of task) ≡ true)
+
+    abbrev pub IsBusy : Task processor → Type 0
+    IsBusy task =
+        (is_leaving task ≡ false)
+        × (is_stuck task ≡ false)
+        × ((may_hang : HangingCalls) → may_stay may_hang task ≡ false)
+
+    pub main_is_busy : (task : Task processor) → MainIs boot now bound booting task → IsBusy task
+    main_is_busy (in_kernel _ (sets_up _) entered) _ = (refl, refl, λ _. refl)
+    main_is_busy (in_kernel _ (sets_up _) _) _ = (refl, refl, λ _. refl)
+    main_is_busy (in_kernel _ (reads_size _ _) _) _ = (refl, refl, λ _. refl)
+    main_is_busy (in_kernel _ (claims_stack _) _) _ = (refl, refl, λ _. refl)
+    main_is_busy (in_kernel _ (ends_process _) _) _ = (refl, refl, λ _. refl)
+    main_is_busy (in_kernel _ _ _) never = absurd never
+    main_is_busy absent never = absurd never
+    main_is_busy _ _ = (refl, refl, λ _. refl)
+
+    abbrev does_more : Task processor → (address : ℕ) → Bool
+    does_more task address =
+        changes_pages (service_of task)
+        || is_waiting_on task address
+        || is_unmapping task address
+        || is_transfer (service_of task)
+
+    quiet_if : (task : Task processor)
+        → ((address : ℕ) → does_more task address ≡ false)
+        → ((address : ℕ) → is_pinned task address ≡ true → host.is_loaded address ≡ true)
+        → ((address : ℕ)
+            → is_being_filled task address ≡ true
+            → host.is_loaded_writable address ≡ true)
+        → IsQuiet task
+    quiet_if task no_more loaded writable =
+        let parts = λ (address : ℕ).
+          none_of_four (changes_pages (service_of task)) (is_waiting_on task address)
+            (is_unmapping task address) (is_transfer (service_of task)) (no_more address) in
+        record {
+          pins_loaded = loaded;
+          fills_loaded = writable;
+          keeps_pages = (parts 0).0;
+          waits_on_nothing = λ address. (parts address).1;
+          unmaps_no_byte = λ address. (parts address).2;
+          transfers_nothing = (parts 0).3;
+        }
+
+    pins_nothing : (task : Task processor)
+        → ((address : ℕ) → does_more task address || is_pinned task address ≡ false)
+        → IsQuiet task
+    pins_nothing task idle =
+        quiet_if task (λ address. grind_qf only (idle address))
+          (λ address never. absurd (grind_qf only (never, idle address)))
+          λ address never. absurd (grind_qf only (never, idle address))
+
+    main_is_quiet : (task : Task processor) → MainIs boot now bound booting task → IsQuiet task
+    main_is_quiet (in_kernel _ (sets_up _) entered) it =
+        quiet_if _ (λ _. refl) (λ address pinned. it.0 address (grind_qf only pinned))
+          λ _ never. absurd (false≢true never)
+    main_is_quiet (in_kernel _ (sets_up _) working) it =
+        quiet_if _ (λ _. refl) (λ address pinned. it.0 address (grind_qf only pinned))
+          λ _ never. absurd (false≢true never)
+    main_is_quiet (in_kernel _ (sets_up _) (answered _)) _ = pins_nothing _ λ _. refl
+    main_is_quiet (in_kernel _ (sets_up _) _) never = absurd never
+    main_is_quiet (in_kernel _ (reads_size _ _) entered) it =
+        quiet_if _ (λ _. refl)
+          (λ address pinned. boot.writable_is_loaded address (it.0 address pinned)) it.0
+    main_is_quiet (in_kernel _ (reads_size _ _) (copying _ _)) it =
+        quiet_if _ (λ _. refl)
+          (λ address pinned. boot.writable_is_loaded address (it.2.0 address pinned)) it.2.0
+    main_is_quiet (in_kernel _ (reads_size _ _) (answered _)) _ = pins_nothing _ λ _. refl
+    main_is_quiet (in_kernel _ (reads_size _ _) _) never = absurd never
+    main_is_quiet (in_kernel _ (claims_stack _) _) _ = pins_nothing _ λ _. grind_qf only tt
+    main_is_quiet (in_kernel _ (ends_process _) entered) _ = pins_nothing _ λ _. refl
+    main_is_quiet (in_kernel _ _ _) never = absurd never
+    main_is_quiet _ _ = pins_nothing _ λ _. refl
+
+    is_quiet : (id : ThreadId) → IsQuiet (now.tasks id)
+    is_quiet zero = main_is_quiet (now.tasks 0) booting.is_preparing
+    is_quiet (suc n) =
+        subst IsQuiet (sym (booting.is_early.no_others n)) (pins_nothing absent λ _. refl)
+
+    only_main_pins :
+        (id : ThreadId) (address : ℕ) → is_pinned (now.tasks id) address ≡ true → id ≡ 0
+    only_main_pins zero _ _ = refl
+    only_main_pins (suc n) address pinned = absurd (false≢true
+          (ap (λ task. is_pinned task address) (sym (booting.is_early.no_others n)) ∙ pinned))
+
+    may_read_if : (id : ThreadId)
+        → 0 ≡ id
+        → (address : ℕ) → host.is_loaded address || in_given booting.given address ≡ true
+        → MayRead host now id address
+    may_read_if _ main address is_mapped = record {
+      is_mapped = grind_qf only (is_mapped, given_is_mapped boot booting.is_early address);
+      no_race = λ other filled. only_main_pins other address (grind_qf only filled) ∙ main;
+    }
+
+    may_write_if : (id : ThreadId)
+        → 0 ≡ id
+        → (address : ℕ) → host.is_loaded_writable address || in_given booting.given address ≡ true
+        → MayWrite host now id address
+    may_write_if _ main address is_mapped = record {
+      is_mapped = grind_qf only (is_mapped, given_is_mapped boot booting.is_early address);
+      no_race = λ other pinned. only_main_pins other address pinned ∙ main;
+    }
+
+    may_write_buffered : (id : ThreadId) (address : ℕ)
+        → is_buffered now.memory id address ≡ true
+        → MayWrite host now id address
+    may_write_buffered zero address is_in =
+        may_write_if 0 refl address (booting.stores_fit address is_in)
+    may_write_buffered (suc n) address never = absurd (false≢true (
+          ap (any λ (it : Store). is_some (it.patch address))
+            (sym (booting.is_early.no_other_stores n))
+          ∙ never))
+
+    is_main : (id : ThreadId) (registers : processor.Registers) (log : Log)
+        → now.tasks id ≡ executing registers log
+        → 0 ≡ id
+    is_main zero _ _ _ = refl
+    is_main (suc n) _ _ is_task =
+        absurd (false≢true (ap is_stuck (sym is_task ∙ booting.is_early.no_others n)))
+
+    claims_once : (id : ThreadId) (registers : processor.Registers) (probe : ℕ)
+        → now.tasks id ≡ in_kernel registers (claims_stack probe) entered
+        → (now.has_stack ≡ false) × (is_inside (range probe 8) host.stack_room ≡ true)
+    claims_once zero _ _ is_task =
+        let it = subst (MainIs boot now bound booting) is_task booting.is_preparing in
+        (booting.is_early.has_stack ∙ ap is_some it.0, it.1)
+    claims_once (suc n) _ _ is_task =
+        absurd (false≢true (ap is_stuck (sym is_task ∙ booting.is_early.no_others n)))
+
+    gets_no_pages : (task : Task processor) (address : ℕ)
+        → ¬ (changes_pages (service_of task) ≡ true)
+        → ¬ (is_new task address ≡ true)
+    gets_no_pages (in_kernel _ (maps _) _) _ keeps _ = keeps refl
+    gets_no_pages (in_kernel _ (remaps _ _) _) _ keeps _ = keeps refl
+    gets_no_pages (in_kernel _ _ (answered _)) _ _ never = false≢true never
+    gets_no_pages _ _ _ never = false≢true never
+
+    all_delivered : (id : ThreadId) (address : ℕ) → IsDelivered host now id address
+    all_delivered _ address other new =
+        absurd (gets_no_pages (now.tasks other) address (is_quiet other).keeps_pages new)
+
+    claims_alone : (id : ThreadId) (probe : ℕ) (other : ThreadId)
+        → service_of (now.tasks id) ≡ claims_stack probe
+        → (other ≡ id) ⊎ (now.tasks other ≡ absent)
+    claims_alone zero _ zero _ = inl refl
+    claims_alone _ _ (suc n) _ = inr (booting.is_early.no_others n)
+    claims_alone (suc n) _ zero never =
+        absurd (cc only (ap service_of (sym (booting.is_early.no_others n)) ∙ never))
+
+    pub booting_is_sound : (id : ThreadId) → IsSound host now id
+    booting_is_sound id = record {
+      instruction = λ registers log is_task.
+          let main = is_main id registers log is_task in
+          let it : MainIs boot now bound booting (executing registers log) =
+            subst (MainIs boot now bound booting) (ap now.tasks main ∙ is_task)
+              booting.is_preparing in
+          (rights_in boot it.1, it.0,
+            subst (λ own. MayBeAlone host (now.stable own) registers log (rights_in boot it.1) it.0)
+              main (is_alone boot registers log it),
+            λ address is_read.
+              may_read_if id main address ((are_within boot it.1).reads address is_read),
+            λ address is_written _.
+              may_write_if id main address ((are_within boot it.1).writes address is_written),
+            λ address _.
+              ap (λ (view : ℕ → ℕ). view address)
+                (it.5 ∙ sym booting.is_seen ∙ ap (seen_by now.memory) main),
+            λ address _. all_delivered id address);
+      update = λ registers _ log _ new is_task _ _ other address pinned. inl (
+          only_main_pins other address
+            (both_hold (is_some (new address)) (is_pinned (now.tasks other) address) pinned).1
+          ∙ is_main id registers log is_task);
+      is_set_up = λ _ never. absurd ((is_quiet id).transfers_nothing (ap is_transfer never));
+      has_stack = λ never. absurd ((is_quiet id).keeps_pages never);
+      claims_once = claims_once id;
+      discarding = λ _ _ _ is_task.
+          absurd ((is_quiet id).keeps_pages λ i. changes_pages (service_of (is_task i)));
+      still_leaving = λ _ _ _ is_task.
+          absurd ((is_quiet id).keeps_pages λ i. changes_pages (service_of (is_task i)));
+      remapping = λ _ _ _ is_task.
+          absurd ((is_quiet id).keeps_pages λ i. changes_pages (service_of (is_task i)));
+      main_stays = λ main.
+          ap (λ it. is_leaving (now.tasks it)) main
+          ∙ (main_is_busy (now.tasks 0) booting.is_preparing).0;
+      buffer = may_write_buffered id;
+      pins = λ address pinned.
+          may_read_if id (sym (only_main_pins id address pinned)) address
+            (rw ((is_quiet id).pins_loaded address pinned));
+      fills = λ address filled.
+          may_write_if id (sym (only_main_pins id address (grind_qf only filled))) address
+            (rw ((is_quiet id).fills_loaded address filled));
+      is_found = λ _ _ _ never.
+          absurd ((is_quiet id).transfers_nothing (ap (λ it. is_transfer (service_of it)) never));
+      lends = λ _ _ never.
+          absurd ((is_quiet id).transfers_nothing (ap (λ it. is_transfer (service_of it)) never));
+      gathered = λ _ _ _ never.
+          absurd ((is_quiet id).transfers_nothing (ap (λ it. is_transfer (service_of it)) never));
+      futex = λ address never. absurd ((is_quiet id).waits_on_nothing address never);
+      unmapping = λ address never. absurd ((is_quiet id).unmaps_no_byte address never);
+      uses_delivered = λ address _. all_delivered id address;
+      claims_alone = claims_alone id;
+    }
+
+    main_asks_for_needs : (source : Source) (task : Task processor)
+        → MainIs boot now bound booting task
+        → AsksOnly (IsNeeded source) task
+    main_asks_for_needs _ (in_kernel _ (sets_up _) entered) _ = to_set_up
+    main_asks_for_needs _ (in_kernel _ (reads_size _ _) entered) _ = to_read_size
+    main_asks_for_needs _ (in_kernel _ (claims_stack _) entered) _ = to_claim_stack
+    main_asks_for_needs _ (in_kernel _ (ends_process _) entered) _ = to_end
+    main_asks_for_needs _ (in_kernel _ _ entered) never = absurd never
+    main_asks_for_needs _ _ _ = tt
+
+    pub asks_for_needs :
+        (source : Source) (id : ThreadId) → AsksOnly (IsNeeded source) (now.tasks id)
+    asks_for_needs source zero = main_asks_for_needs source (now.tasks 0) booting.is_preparing
+    asks_for_needs source (suc n) =
+        subst (AsksOnly {processor = processor} (IsNeeded source))
+          (sym (booting.is_early.no_others n)) tt
+
+    pub is_still_running : (status : Status) → HasStatus now status → Status.running ≡ status
+    is_still_running running _ = refl
+    is_still_running deadlocked stuck =
+        absurd (false≢true (sym (main_is_busy (now.tasks 0) booting.is_preparing).1 ∙ stuck.1 0))
+    is_still_running status never =
+        absurd (none-ne-some status (sym booting.is_early.is_running ∙ never))
+
+abbrev pub can_boot :
+    {processor : Processor} {host : Host processor} {source : Source}
+    {layouts : Layouts host source} {first : Process processor}
+    → IsStart host layouts first
+    → MayBoot host
+can_boot {host} {layouts} {first} it = record {
+  Then = IsPreparedIn host layouts;
+  ledger = first.ledger;
+  code_is_fixed = it.code_is_fixed;
+  writable_is_loaded = it.writable_is_loaded;
+  requests_are_not_run = it.requests_are_not_run;
+}

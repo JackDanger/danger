@@ -1,0 +1,257 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Session;
+use body::{Callee, Function, Place, Point, Ranged, Rvalue, Statement, Step};
+use base::ItemId;
+use std::collections::HashSet;
+use types::{Access, Head, Implementation, Item, ItemKind};
+
+#[derive(Drop)]
+pub(crate) struct Miss {
+    pub reason: &'static str,
+    pub point: u32,
+}
+
+impl Session {
+    pub(crate) fn is_marked_unwinds(&self, id: ItemId) -> bool {
+        let Some((_, written)) = self.written(id) else {
+            return false;
+        };
+        let attributes = written.attributes();
+        (0..attributes.len()).any(|index| attributes.element(index).name().as_str() == "unwinds")
+    }
+
+    #[unconfined]
+    pub fn unwinds_refusals(&self) -> Vec<String> {
+        let mut refused = Vec::new();
+        let quiet = self.own_bodies_that_cannot_unwind();
+        for item in self.own_functions() {
+            if !self.is_marked_unwinds(item.id()) {
+                continue;
+            }
+            let miss = match self.try_typed_bodies(item.id()) {
+                Ok(Some((elaborated, _))) => {
+                    match elaborated.bodies().iter().find(|(id, _)| *id == item.id()) {
+                        Some((_, typed)) if typed.coroutine().is_some() => {
+                            Some(Miss { reason: "a coroutine's poll is a barrier", point: 0 })
+                        }
+                        Some((_, typed)) => self.unwinds_goal_misses(elaborated.items(), typed.function(), &quiet),
+                        None => Some(Miss { reason: "it has no body", point: 0 }),
+                    }
+                }
+                Ok(None) => Some(Miss { reason: "it has no body", point: 0 }),
+                Err(_) => Some(Miss { reason: "its body has errors", point: 0 }),
+            };
+            if let Some(miss) = miss {
+                refused.push(format!(
+                    "the #[unwinds] goal of `{}` does not check: {}, at statement {}",
+                    item.name(),
+                    miss.reason,
+                    miss.point
+                ));
+            }
+        }
+        refused
+    }
+
+    pub(crate) fn unwinds_goal_holds(&self, made: &[Item], id: ItemId, function: &Function, quiet: &HashSet<ItemId>) -> bool {
+        self.is_marked_unwinds(id) && self.unwinds_goal_misses(made, function, quiet).is_none()
+    }
+
+    pub(crate) fn unwinds_goal_misses(&self, made: &[Item], function: &Function, quiet: &HashSet<ItemId>) -> Option<Miss> {
+        let Some(ranged) = Ranged::new(function) else {
+            return Some(Miss { reason: "its body could not be read", point: 0 });
+        };
+        let mut breaks = Vec::new();
+        let mut calls = Vec::new();
+        let mut loops = Vec::new();
+        let mut index = 0u32;
+        let end = ranged.body().end().index();
+        let mut skip_next_branch = false;
+        while index < end {
+            let point = Point::from_index(index);
+            let statement = *ranged.statement(point);
+            if skip_next_branch {
+                skip_next_branch = false;
+                if let Statement::Branch(_, on_true, _) = statement {
+                    index = on_true.end().index();
+                    continue;
+                }
+            }
+            match statement {
+                Statement::Call(_, callee, _) => {
+                    let callee = ranged.callee(callee);
+                    if is_unwound_callee(callee) {
+                        skip_next_branch = true;
+                        index += 1;
+                        continue;
+                    }
+                    if self.may_unwind(made, callee, quiet) {
+                        calls.push(index);
+                    }
+                    if self.is_unsafe_callee(made, ranged, callee) {
+                        breaks.push(index);
+                    }
+                }
+                Statement::Drop(..) => calls.push(index),
+                Statement::Replace(place, _, _) => {
+                    calls.push(index);
+                    if self.is_guarded_place(made, ranged, place) {
+                        breaks.push(index);
+                    }
+                }
+                Statement::Write(place, _) | Statement::Unpack(place, _) => {
+                    if self.is_guarded_place(made, ranged, place) {
+                        breaks.push(index);
+                    }
+                }
+                Statement::Assign(_, rvalue) => {
+                    let place = match rvalue {
+                        Rvalue::Take(place) | Rvalue::Reborrow(place) => Some(place),
+                        Rvalue::Borrow(access, place) if access != Access::Shared => Some(place),
+                        _ => None,
+                    };
+                    if place.is_some_and(|place| self.is_guarded_place(made, ranged, place)) {
+                        breaks.push(index);
+                    }
+                }
+                Statement::Loop(_) => loops.push((index, ranged.end_of(point).index())),
+                Statement::Await(..) => return Some(Miss { reason: "it awaits", point: index }),
+                _ => {}
+            }
+            index += 1;
+        }
+        let first_break = breaks.first().copied();
+        for &call in &calls {
+            if first_break.is_some_and(|first| first < call) {
+                return Some(Miss { reason: "a call that may unwind comes after a guarded value may be broken", point: call });
+            }
+            let in_a_breaking_loop = loops.iter().any(|&(start, end)| {
+                start < call && call < end && breaks.iter().any(|&at| start < at && at < end)
+            });
+            if in_a_breaking_loop {
+                return Some(Miss { reason: "a call that may unwind is in a loop that may break a guarded value", point: call });
+            }
+        }
+        None
+    }
+
+    fn may_unwind(&self, made: &[Item], callee: Callee, quiet: &HashSet<ItemId>) -> bool {
+        match callee {
+            Callee::Function(id, _) => {
+                !(quiet.contains(&id) || self.is_intrinsic(made, id) || is_unwind_check(id))
+            }
+            _ => true,
+        }
+    }
+
+    fn is_intrinsic(&self, made: &[Item], id: ItemId) -> bool {
+        match self.find_made_or_own(made, id).map(|item| item.kind()) {
+            Some(ItemKind::Function(signature)) => {
+                matches!(signature.implementation(), Implementation::Intrinsic(_) | Implementation::SystemCall(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unsafe_callee(&self, made: &[Item], ranged: Ranged<'_>, callee: Callee) -> bool {
+        match callee {
+            Callee::Function(id, _) => self.has_unsafe_head(made, id),
+            Callee::Method { trait_id, index, .. } | Callee::DynMethod { trait_id, index, .. } => {
+                self.has_unsafe_method(made, trait_id, index)
+            }
+            Callee::Indirect(variable) => {
+                let ty = ranged.places().ty(ranged.places().of(variable));
+                matches!(ranged.table().head_at(ty), Head::Function { is_unsafe: true, .. })
+            }
+        }
+    }
+
+    fn is_guarded_place(&self, made: &[Item], ranged: Ranged<'_>, place: Place) -> bool {
+        let places = ranged.places();
+        let mut at = place;
+        while let Some((parent, step)) = places.split(at) {
+            let head = ranged.table().head_at(places.ty(parent));
+            let is_raw = matches!(step, Step::Deref) && matches!(head, Head::Pointer { .. });
+            let is_into_invariant = matches!(step, Step::Field(_) | Step::Payload { .. })
+                && matches!(head, Head::Named(id) if self.keeps_invariant(made, id));
+            if is_raw || is_into_invariant {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
+
+    pub(crate) fn own_bodies_that_cannot_unwind(&self) -> HashSet<ItemId> {
+        let mut all = Vec::new();
+        for item in self.own_functions() {
+            if let Ok(Some((elaborated, _))) = self.try_typed_bodies(item.id()) {
+                all.push(elaborated);
+            }
+        }
+        let mut quiet = HashSet::new();
+        loop {
+            let before = quiet.len();
+            for elaborated in &all {
+                for (id, typed) in elaborated.bodies() {
+                    if !quiet.contains(id)
+                        && typed.coroutine().is_none()
+                        && self.calls_only_quiet(elaborated.items(), typed.function(), &quiet)
+                    {
+                        quiet.insert(*id);
+                    }
+                }
+            }
+            if quiet.len() == before {
+                return quiet;
+            }
+        }
+    }
+
+    fn calls_only_quiet(&self, made: &[Item], function: &Function, quiet: &HashSet<ItemId>) -> bool {
+        let Some(ranged) = Ranged::new(function) else {
+            return false;
+        };
+        let mut index = 0u32;
+        let end = ranged.body().end().index();
+        let mut skip_next_branch = false;
+        while index < end {
+            let statement = *ranged.statement(Point::from_index(index));
+            if skip_next_branch {
+                skip_next_branch = false;
+                if let Statement::Branch(_, on_true, _) = statement {
+                    index = on_true.end().index();
+                    continue;
+                }
+            }
+            match statement {
+                Statement::Call(_, callee, _) => {
+                    let callee = ranged.callee(callee);
+                    if is_unwound_callee(callee) {
+                        skip_next_branch = true;
+                        index += 1;
+                        continue;
+                    }
+                    if self.may_unwind(made, callee, quiet) {
+                        return false;
+                    }
+                }
+                Statement::Drop(..) | Statement::Replace(..) | Statement::Await(..) => return false,
+                _ => {}
+            }
+            index += 1;
+        }
+        true
+    }
+}
+
+fn is_unwound_callee(callee: Callee) -> bool {
+    matches!(callee, Callee::Function(id, _) if id == ItemId::root("core").child("panicking").child("unwind").child("unwound"))
+}
+
+fn is_unwind_check(id: ItemId) -> bool {
+    let unwind = ItemId::root("core").child("panicking").child("unwind");
+    id == unwind.child("unwound") || id == unwind.child("resume")
+}

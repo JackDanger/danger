@@ -1,0 +1,519 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Guessing, from tokens alone, which calls write an item, and which ask where they are.
+//!
+//! A wrong no gets a body refused. A wrong yes expands it early, when its own modules aren't known.
+
+use crate::token::{Tokens, read, stays_joint};
+use crate::{Error, SavedMacro};
+use base::Name;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use syntax::{Input, Origin, TokenBuf, TokenKind, Words};
+
+/// The names of the macros that may write an item.
+#[derive(Clone, Drop)]
+pub struct Writers {
+    names: HashSet<String>,
+    /// Those of the macros that may lead to a `line!`, a `column!` or a `file!`.
+    askers: HashSet<String>,
+    /// For any other name, the macros whose rules have it.
+    users: HashMap<String, Vec<String>>,
+    /// More of those, which clones share.
+    shared_users: Option<Arc<HashMap<String, Vec<String>>>>,
+    /// And more: macros, each with the names in its rules. Few crates look through them.
+    shared_rules: Option<Arc<Vec<(String, Name)>>>,
+}
+
+impl Writers {
+    pub fn new() -> Self {
+        Writers {
+            names: HashSet::new(),
+            askers: HashSet::new(),
+            users: HashMap::new(),
+            shared_users: None,
+            shared_rules: None,
+        }
+    }
+
+    /// The same as adding each macro and each user to a new one, but this is cheap to clone.
+    pub fn to_share(macros: &[(&str, &SavedMacro)], users: &[(&str, &str)]) -> Self {
+        let (mut writers, mut waiting) = (Writers::new(), Vec::new());
+        'users: for &(used, user) in users {
+            writers.add_user(used, user);
+        }
+        'macros: for &(name, rules) in macros {
+            if rules.writes {
+                writers.insert(name);
+            } else {
+                waiting.push((String::from(name), rules.names.clone()));
+                if rules.asks {
+                    writers.insert_asker(name);
+                }
+            }
+        }
+        // Each round but the last takes one out.
+        'rounds: for _round in 0..macros.len() {
+            if !writers.take_users(&mut waiting) {
+                break;
+            }
+        }
+        'asking: for _round in 0..waiting.len() {
+            if !writers.add_askers(&waiting) {
+                break;
+            }
+        }
+
+        let users = std::mem::replace(&mut writers.users, HashMap::new());
+        writers.shared_users = Some(Arc::new(users));
+        writers.shared_rules = Some(Arc::new(waiting));
+        writers
+    }
+
+    /// Takes out those that name a writer, and says whether there were any.
+    fn take_users(&mut self, waiting: &mut Vec<(String, Name)>) -> bool {
+        let count = waiting.len();
+        for (name, names) in std::mem::replace(waiting, Vec::with_capacity(count)) {
+            if has_any(&self.names, names.as_str()) {
+                self.insert(&name);
+            } else {
+                waiting.push((name, names));
+            }
+        }
+        waiting.len() < count
+    }
+
+    /// Adds those that name an asker, and says whether there were any.
+    fn add_askers(&mut self, waiting: &[(String, Name)]) -> bool {
+        let count = self.askers.len();
+        for (name, names) in waiting {
+            if !self.askers.contains(name) && has_any(&self.askers, names.as_str()) {
+                self.insert_asker(name);
+            }
+        }
+        self.askers.len() > count
+    }
+
+    pub fn add(&mut self, name: &str, rules: &SavedMacro) {
+        if rules.writes || has_any(&self.names, rules.names.as_str()) {
+            return self.insert(name);
+        }
+        if rules.asks || has_any(&self.askers, rules.names.as_str()) {
+            self.insert_asker(name);
+        }
+        for used in rules.names.as_str().split(' ') {
+            self.wait_for(used, name);
+        }
+    }
+
+    /// Whether all names would write or ask as they do, if a macro that was added had other rules.
+    pub fn stay_with(&self, name: &str, old: &SavedMacro, new: &SavedMacro) -> bool {
+        if old.writes || new.writes {
+            return old.writes == new.writes;
+        }
+        if old.names == new.names {
+            return old.asks == new.asks;
+        }
+        let mut names = new.names.as_str().split(' ');
+        !new.asks && !self.may_write_or_ask(name) && !names.any(|it| self.may_write_or_ask(it))
+    }
+
+    /// Adds each `macro_rules!` in an input, however deep it is.
+    pub fn add_all(&mut self, input: Input<'_>) {
+        if may_define(input)
+            && let Ok(tokens) = &Tokens::of(input)
+        {
+            for index in definitions_in(tokens) {
+                let rules = tokens.at(tokens.at(index).after);
+                self.add_rules(tokens.spelling(index), tokens, rules.index, rules.after);
+            }
+        }
+    }
+
+    /// This is true of every body that may get an item from a call, and much faster than parsing one.
+    pub fn may_be_in(&self, body: Input<'_>) -> bool {
+        if body.is_source() {
+            return self.may_be_in_text(body.as_str());
+        }
+
+        // A name and its `!` may be in different pieces.
+        let (mut pieces, mut last) = (body.pieces(), "");
+        while let Some((text, _)) = pieces.next() {
+            if text.contains('$')
+                || self.may_be_in_text(text)
+                || (may_start_with_bang(text) && self.names.contains(last))
+            {
+                return true;
+            }
+            if !text.trim_end().is_empty() {
+                last = last_word(text);
+            }
+        }
+        false
+    }
+
+    fn may_be_in_text(&self, text: &str) -> bool {
+        let mut words = Words::of(text);
+        while let Some(word) = words.next() {
+            if is_item_word(word)
+                || (may_start_with_bang(words.rest()) && self.names.contains(word))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a call, or a macro's rules, may write an item.
+    pub fn may_write(&self, input: Input<'_>) -> bool {
+        (!input.is_source() || self.may_be_in_text(input.as_str()))
+            && matches!(&Tokens::of(input), Ok(tokens) if self.is_called_in(tokens))
+    }
+
+    /// This is true of every body whose calls may ask where they are, unless they may write an item too.
+    pub fn may_ask(&self, body: Input<'_>) -> bool {
+        if body.is_source() {
+            return self.may_ask_in(body.as_str());
+        }
+
+        let mut pieces = body.pieces();
+        while let Some((text, _)) = pieces.next() {
+            if self.may_ask_in(text) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn may_ask_in(&self, text: &str) -> bool {
+        let mut words = Words::of(text);
+        while let Some(word) = words.next() {
+            if may_follow_macro(words.rest())
+                && (is_asking_word(word) || self.askers.contains(word))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn may_write_or_ask(&self, name: &str) -> bool {
+        self.names.contains(name) || self.askers.contains(name)
+    }
+
+    /// Adds each other name that a `use` item may give a macro.
+    pub fn add_renames(&mut self, import: Input<'_>) {
+        for (old, new) in &renames(import) {
+            self.add_user(old.as_str(), new.as_str());
+        }
+    }
+
+    pub fn is_renamed_in(&self, import: Input<'_>) -> bool {
+        for (old, _) in &renames(import) {
+            if self.may_write_or_ask(old.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `user` may write an item if `used` may.
+    pub fn add_user(&mut self, used: &str, user: &str) {
+        if self.names.contains(used) {
+            return self.insert(user);
+        }
+        if self.askers.contains(used) {
+            self.insert_asker(user);
+        }
+        self.wait_for(used, user);
+    }
+
+    fn wait_for(&mut self, used: &str, user: &str) {
+        let mut users = self.users.remove(used).unwrap_or(Vec::new());
+        users.push(String::from(user));
+        self.users.insert(String::from(used), users);
+    }
+
+    fn is_called_in(&self, tokens: &Tokens) -> bool {
+        for index in 0..tokens.len() {
+            if starts_item(tokens, index)
+                || (is_call_at(tokens, index) && self.names.contains(tokens.spelling(index)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_among(&self, tokens: &Tokens, start: usize, end: usize) -> bool {
+        for index in start..end {
+            if starts_item(tokens, index) || self.names.contains(tokens.spelling(index)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn asks_among(&self, tokens: &Tokens, start: usize, end: usize) -> bool {
+        for index in start..end {
+            let word = tokens.spelling(index);
+            if (is_asking_word(word) && is_call_at(tokens, index)) || self.askers.contains(word) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn add_rules(&mut self, name: &str, tokens: &Tokens, start: usize, end: usize) {
+        if self.is_among(tokens, start, end) {
+            return self.insert(name);
+        }
+        if self.asks_among(tokens, start, end) {
+            self.insert_asker(name);
+        }
+        for index in start..end {
+            if is_name(tokens, index) {
+                self.wait_for(tokens.spelling(index), name);
+            }
+        }
+    }
+
+    /// Its users still wait, since it may yet turn out to write an item.
+    fn insert_asker(&mut self, name: &str) {
+        let mut pending = vec![String::from(name)];
+        while let Some(next) = pending.pop() {
+            if !self.askers.contains(&next) {
+                self.push_users(&next, &mut pending);
+                self.askers.insert(next);
+            }
+        }
+    }
+
+    fn push_users(&self, name: &str, all: &mut Vec<String>) {
+        if let Some(users) = self.users.get(name) {
+            all.extend_from_slice(users);
+        }
+        if let Some(shared) = &self.shared_users
+            && let Some(users) = shared.get(name)
+        {
+            all.extend_from_slice(users);
+        }
+        if let Some(shared) = &self.shared_rules {
+            push_rules_with(shared, name, all);
+        }
+    }
+
+    fn insert(&mut self, name: &str) {
+        let mut pending = vec![String::from(name)];
+        while let Some(next) = pending.pop() {
+            pending.append(&mut self.users.remove(&next).unwrap_or(Vec::new()));
+            if let Some(shared) = &self.shared_users
+                && let Some(users) = shared.get(&next)
+                && !self.names.contains(&next)
+            {
+                pending.extend_from_slice(users);
+            }
+            if let Some(shared) = &self.shared_rules
+                && !self.names.contains(&next)
+            {
+                push_rules_with(shared, &next, &mut pending);
+            }
+            self.names.insert(next);
+        }
+    }
+}
+
+fn has_any(set: &HashSet<String>, names: &str) -> bool {
+    names.split(' ').any(|it| set.contains(it))
+}
+
+fn push_rules_with(rules: &[(String, Name)], used: &str, out: &mut Vec<String>) {
+    for (user, names) in rules {
+        if names.as_str().split(' ').any(|it| it == used) {
+            out.push(user.clone());
+        }
+    }
+}
+
+fn is_name(tokens: &Tokens, index: usize) -> bool {
+    tokens.is(index, TokenKind::Identifier) && !tokens.is_dollar(index.saturating_sub(1))
+}
+
+/// Whether a macro's tokens may start an item, whether they ask where they are, and each name among them.
+pub(crate) fn summary(tokens: &Tokens) -> (bool, bool, String) {
+    let (mut writes, mut asks, mut names) = (false, false, Vec::new());
+    for index in 0..tokens.len() {
+        writes = writes || starts_item(tokens, index);
+        asks = asks || (is_asking_word(tokens.spelling(index)) && is_call_at(tokens, index));
+        if is_name(tokens, index) {
+            names.push(tokens.spelling(index));
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    (writes, asks, names.join(" "))
+}
+
+/// The names around each `as`.
+fn renames(import: Input<'_>) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    if (!import.is_source() || has_word(import.as_str(), "as"))
+        && let Ok(tokens) = &Tokens::of(import)
+    {
+        for index in 1..tokens.len() {
+            if tokens.is(index, TokenKind::As) {
+                found.push((
+                    String::from(tokens.spelling(index - 1)),
+                    String::from(tokens.spelling(index + 1)),
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// It is empty if the text ends with something else.
+fn last_word(text: &str) -> &str {
+    let (mut words, mut last) = (Words::of(text), "");
+    while let Some(word) = words.next() {
+        last = word;
+    }
+    if text.trim_end().ends_with(last) {
+        last
+    } else {
+        ""
+    }
+}
+
+fn has_word(text: &str, wanted: &str) -> bool {
+    let mut words = Words::of(text);
+    while let Some(word) = words.next() {
+        if word == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_call_at(tokens: &Tokens, index: usize) -> bool {
+    tokens.is(index, TokenKind::Identifier) && tokens.is(index.saturating_add(1), TokenKind::Bang)
+}
+
+fn starts_item(tokens: &Tokens, index: usize) -> bool {
+    let (before, after) = (
+        tokens.spelling(index.saturating_sub(1)),
+        tokens.spelling(index.saturating_add(1)),
+    );
+    match tokens.spelling(index) {
+        // It calls a macro that it is passed.
+        _ if before == "$" && after == "!" => true,
+        "const" => !matches!(before, "*" | "raw") && after != "{",
+        "fn" => after != "(",
+        // It writes none, but only an early expansion has the files.
+        "include_bytes" | "include_str" => after == "!",
+        word => is_item_word(word) && before != "$",
+    }
+}
+
+/// A comment may come before the `!`.
+fn may_start_with_bang(text: &str) -> bool {
+    matches!(text.trim_start().bytes().next(), Some(b'!' | b'/'))
+}
+
+/// A `!`, a rename, or the end of a piece.
+fn may_follow_macro(text: &str) -> bool {
+    let rest = text.trim_start();
+    rest.is_empty() || may_start_with_bang(rest) || rest.starts_with("as")
+}
+
+fn is_asking_word(word: &str) -> bool {
+    matches!(word, "column" | "file" | "line")
+}
+
+/// This is true of each word that `starts_item` knows.
+fn is_item_word(word: &str) -> bool {
+    matches!(
+        word,
+        "const"
+            | "enum"
+            | "fn"
+            | "impl"
+            | "include_bytes"
+            | "include_str"
+            | "macro_rules"
+            | "mod"
+            | "static"
+            | "struct"
+            | "trait"
+            | "type"
+            | "use"
+    )
+}
+
+/// The index of each name that follows a `macro_rules!`.
+fn definitions_in(tokens: &Tokens) -> Vec<usize> {
+    let mut names = Vec::new();
+    for index in 0..tokens.len() {
+        if tokens.spelling(index) == "macro_rules" && tokens.is(index + 1, TokenKind::Bang) {
+            names.push(index + 2);
+        }
+    }
+    names
+}
+
+/// The search for one byte is the faster.
+fn may_define(input: Input<'_>) -> bool {
+    input.as_str().contains('!') && input.as_str().contains("macro_rules")
+}
+
+pub(crate) fn add_defined(written: Input<'_>, names: &mut HashSet<String>) {
+    if may_define(written)
+        && let Ok(tokens) = &Tokens::of(written)
+    {
+        for index in definitions_in(tokens) {
+            names.insert(String::from(tokens.spelling(index)));
+        }
+    }
+}
+
+/// The name of each `mod name;` in these items, and whether it may have a `#[macro_use]`. Their brackets
+/// needn't match.
+pub(crate) fn declared_files(items: Input<'_>) -> Vec<(String, bool)> {
+    let mut files = Vec::new();
+    if items.as_str().contains("mod")
+        && let Ok(list) = &read(items)
+    {
+        let (mut latest, mut is_marked) = (("", ""), false);
+        for (_, token) in list {
+            let word = token.spelling();
+            if latest.0 == "mod" && word == ";" {
+                files.push((String::from(latest.1), is_marked));
+            }
+            is_marked = word == "macro_use" || (is_marked && word != ";");
+            latest = (latest.1, word);
+        }
+    }
+    files
+}
+
+/// A copy of an item from a body, in which no name can mean one of that body's variables.
+pub fn taken_out(item: Input<'_>) -> Result<TokenBuf, Error> {
+    let mut copy = TokenBuf::new();
+    if !item.has_local_origin() {
+        copy.append(item);
+        return Ok(copy);
+    }
+
+    let list = read(item)?;
+    for (index, placed) in list.iter().enumerate() {
+        let origin = match placed.1.origin() {
+            Origin::Local { mark, .. } => Origin::Mark(mark),
+            other => other,
+        };
+        let next = list.get(index.saturating_add(1));
+        copy.push_with(&placed.1, origin, stays_joint(placed, next));
+    }
+    Ok(copy)
+}

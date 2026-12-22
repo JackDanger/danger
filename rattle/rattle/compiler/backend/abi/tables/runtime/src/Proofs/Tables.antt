@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the cache's invariant says of a table, for the code that uses it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Types use a_const, instance_of, no_args
+from RattleLanguage.Value use fits
+from RattleTableRuntime.Contents use IsContent, is_slot
+from RattleTableRuntime.Keys use
+    IsCodeOf, IsKeyWord, Position, a_part, a_slot, const_in, count_above, count_below, head_for,
+    is_global, key_count, location
+from RattleTableRuntime.Proofs.Heads use IsFullHead, with_depth
+from RattleTableRuntime.Proofs.Words use
+    IsOutside, block_word, fits_in_block, global_content, global_is_inside, global_word, is_outside
+from RattleTableRuntime.Protocol use
+    HasPosition, HasRoom, IsCache, IsCached, IsKeyOf, IsWithin, Key, depth_of, in_block, in_globals,
+    word_of
+from RattleTables.Encoding use
+    HasRecipe, HasUnit, IsConstantAt, IsConstantTable, IsLinked, are_globals, is_plain_function,
+    is_plain_type, is_scalar, is_zero, past
+from RattleTables.Executable use Executable, IsNested, IsSharedWord, number_at
+from RattleTables.Format use
+    argument_count_unit, code_slot, const_head, depth_unit, first_address, first_argument, marked,
+    max_nesting, vtable_flag, table_unit, zero_const
+from RattleTables.Proofs.Lists use value_in
+from RattleTables.Recipe use Contents, of_code, of_impl, of_type
+from RattleTables.Stored use Block, Tables
+from RattleTables.Table use
+    Item, Table, descriptor, fields_of, function_item, globals, or_zero, scope_table, slot_at,
+    type_item, uncallable, value_table, vtable, word_at
+from RattleTables.View use Represents, View
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev pub or_uncallable : Option Table → Table
+or_uncallable (some table) = table
+or_uncallable none = uncallable
+
+not_global : (executable : Executable) (table : Table) (head : ℕ)
+    → head_for executable table ≡ some head
+    → is_global table ≡ false
+not_global _ (globals _) _ wrong = absurd (grind_qf only wrong)
+not_global _ (value_table _) _ _ = refl
+not_global _ (vtable _) _ _ = refl
+not_global _ (descriptor _) _ _ = refl
+not_global _ uncallable _ _ = refl
+not_global _ (fields_of _) _ _ = refl
+not_global _ (scope_table _ _ _) _ _ = refl
+
+abbrev RoomFor : (below key above : ℕ) → Position → Type 0
+RoomFor below _ _ (a_slot index) = index < below
+RoomFor _ key above (a_part index) = key ≤ 1 + index × 1 + index < above
+
+as_room : (executable : Executable) (head : ℕ) (position : Position)
+    → HasRoom executable head position
+    → RoomFor
+        (count_below executable head)
+        (key_count executable head)
+        (count_above executable head)
+        position
+as_room _ _ (a_slot _) has = has
+as_room _ _ (a_part _) has = has
+
+within : (address : ℕ) (table : Table) (below key above a b c : ℕ)
+    → is_global table ≡ false
+    → (below ≡ a) × (key ≡ b) × (above ≡ c)
+    → 8 * below ≤ address × (address % 8 ≡ 0)
+    → (position : Position) → RoomFor a b c position
+    → let at = location table address position in
+      (address ≤ at + 8 * below × at < address + 8 * (first_argument + above))
+      × (at % 8 ≡ 0)
+      × ((at < address) ⊎ (address + 24 + 8 * key ≤ at))
+within address table _ _ _ _ _ _ local same fits (a_slot index) has =
+    let is_at : location table address (a_slot index) ≡ slot_at address index =
+      grind_qf only local in
+    ((omega, omega), omega, inl omega)
+within _ _ _ _ _ _ _ _ _ same fits (a_part _) has = ((omega, omega), omega, inr omega)
+
+never : (option : Option ℕ) → bind {B = ℕ} option (λ _. none) ≡ none
+never none = refl
+never (some _) = refl
+
+abbrev pub depth_in : {executable : Executable} {view : View} {key : Key} {table : Table}
+    → IsKeyOf executable view key table
+    → ℕ
+depth_in {executable} it =
+    cond (ltb it.head vtable_flag) (depth_of it.heads (key_count executable it.head)) 0
+
+pub depth_fits : (head deepest : ℕ)
+    → deepest ≤ max_nesting
+    → let depth = cond (ltb head vtable_flag) deepest 0 in
+      depth ≤ max_nesting × (vtable_flag ≤ head → depth ≡ 0)
+depth_fits _ _ small = (grind_qf only small, λ large. grind_qf only large)
+
+-- Globals have only slots, and a plain function's descriptor has only its code.
+abbrev pub lacks_head : Table → Bool
+lacks_head (globals _) = true
+lacks_head (descriptor callee) = eqb (length callee.generic_args) 0
+lacks_head _ = false
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  pub full_key_head :
+      {view : View} {key : Key} {table : Table} (it : IsKeyOf executable view key table)
+      → IsFullHead linked it.head key.head
+  full_key_head {table} it =
+      let fits =
+        depth_fits it.head (depth_of it.heads (key_count executable it.head)) it.is_shallow in
+      subst⁻¹ (IsFullHead linked it.head) it.with_depth
+        (with_depth linked table it.head (depth_in it) it.has_head fits.0 fits.1)
+
+  pub has_no_head : {address : ℕ} {table : Table}
+      → IsConstantAt executable address table
+      → head_for executable table ≡ none
+  has_no_head (is_scalar _ _ _ _) = refl
+  has_no_head (is_zero _) = refl
+  has_no_head (is_plain_type id _ _ _ _ _ _) = never (executable.recipe_address (type_item id))
+  has_no_head (is_plain_function id _) = never (executable.recipe_address (function_item id))
+  has_no_head (are_globals _ _) = refl
+
+  pub constant_type : {id recipe position : ℕ}
+      → executable.recipe_address (type_item id) ≡ some recipe
+      → HasUnit executable (past recipe argument_count_unit) 0
+      → HasUnit executable (past recipe table_unit) position
+      → IsConstantTable executable (past recipe position) (instance_of id no_args)
+        × (number_at executable 8 (word_at (past recipe position) 1)
+            ≡ some (past recipe position - recipe))
+  constant_type {id} {recipe} {position} found plain has =
+      let it = linked.has_recipe (type_item id) recipe found in
+      let own = linked.recipe_of (type_item id) in
+      let piece = linked.has_table id recipe found (
+        ap or_zero (sym (has_count own.argument_count own.word_count own.contents it.1) ∙ plain)) in
+      subst
+        (λ n.
+          IsConstantTable executable (past recipe n) (instance_of id no_args)
+          × (number_at executable 8 (word_at (past recipe n) 1) ≡ some (past recipe n - recipe)))
+        (ap or_zero (sym piece.1 ∙ has)) (piece.3.0, piece.3.2)
+    where
+      has_count : (count words : ℕ) (contents : Contents)
+          → HasRecipe executable recipe
+              (record { argument_count = count; word_count = words; contents = contents })
+          → HasUnit executable (past recipe argument_count_unit) count
+      has_count _ _ (of_code _ _ _) it = it.header.1.0
+      has_count _ _ (of_impl _ _ _) it = it.header.1.0
+      has_count _ _ (of_type _ _ _) it = it.header.1.0
+
+  pub constant_head_word : {address : ℕ} {table : Table}
+      → IsConstantAt executable address table
+      → ((n : ℕ) × (number_at executable 8 address ≡ some n))
+        ⊎ ((lacks_head table ≡ true)
+            × (first_address ≤ address × address < 2 ^ 47)
+            × ((executable.shortcut_words.start ≤ address
+                  × address < end_of executable.shortcut_words)
+                ⊎ IsOutside executable (address - 8)))
+  constant_head_word (is_scalar index ty found is_at) =
+      inl (_, ap (number_at executable 8) is_at ∙ (linked.has_scalar index ty found).head)
+  constant_head_word (is_zero is_at) =
+      inl (_, ap (number_at executable 8) is_at ∙ linked.has_zero.0)
+  constant_head_word (is_plain_type _ _ _ found plain has is_at) =
+      inl (_, ap (number_at executable 8) is_at ∙ (constant_type found plain has).0.head)
+  constant_head_word {address} (is_plain_function id found) =
+      let it = linked.has_descriptor id address found in
+      let outside = is_outside linked 7 (slot_at address code_slot) it.0 it.2 in
+      inr (refl, (omega only outside.0, it.3), inr (omega only outside))
+  constant_head_word {address} (are_globals item found) =
+      let it =
+        global_is_inside linked item address 1 found omega
+          (linked.globals_fit item address found).2 in
+      inr (refl, omega only (it, linked.is_placed.words_fit), inl (omega only it))
+
+  constant_fits : {address : ℕ} {table : Table}
+      → IsConstantAt executable address table
+      → first_address ≤ address × address < 2 ^ 47
+  constant_fits {address} constant = elim (constant_head_word constant) [
+    | inl (n, has) ↦ let it = is_outside linked 7 address n has in (it.0, it.1)
+    | inr it ↦ it.1
+  ]
+
+  zero_word : {address : ℕ} {table : Table}
+      → IsConstantAt executable address table
+      → (n : ℕ) → table ≡ value_table (a_const n)
+      → number_at executable 8 (address + 24) ≡ some n
+  zero_word {address} (is_zero is_at) _ same =
+      let at : address + 24 ≡ word_at executable.built_in_address (zero_const + first_argument) =
+        omega only is_at in
+      ap (number_at executable 8) at ∙ linked.has_zero.1 ∙ ap const_in same
+  zero_word (is_scalar _ _ _ _) _ wrong = absurd (grind_qf only wrong)
+  zero_word (are_globals _ _) _ wrong = absurd (grind_qf only wrong)
+  zero_word (is_plain_type _ _ _ _ _ _ _) _ wrong = absurd (grind_qf only wrong)
+  zero_word (is_plain_function _ _) _ wrong = absurd (grind_qf only wrong)
+
+  globals_at : {address : ℕ} {table : Table}
+      → IsConstantAt executable address table
+      → (item : Item) → table ≡ globals item
+      → executable.globals_address item ≡ some address
+  globals_at (are_globals _ found) _ same = grind_qf only (found, same)
+  globals_at (is_scalar _ _ _ _) _ wrong = absurd (grind_qf only wrong)
+  globals_at (is_zero _) _ wrong = absurd (grind_qf only wrong)
+  globals_at (is_plain_type _ _ _ _ _ _ _) _ wrong = absurd (grind_qf only wrong)
+  globals_at (is_plain_function _ _) _ wrong = absurd (grind_qf only wrong)
+
+mod _ {executable : Executable} (linked : IsLinked executable) {tables : Tables}
+    (is_cache : IsCache linked tables) where
+  pub block_of : {address : ℕ} {table : Table}
+      → is_some (tables.block_at address) ≡ true
+      → (it : IsCached executable tables.view address table)
+      → (block : Block) × (tables.block_at address ≡ some block)
+        × (block.head ≡ it.key.head)
+        × IsFullHead linked it.is_key.head block.head
+  block_of {address} has_block it =
+      let block = value_in (tables.block_at address) has_block in
+      let same =
+        (fits_in_block linked is_cache block.1 address it.key.head (omega, omega)
+            it.matches.0).if_head
+          refl in
+      (block.0, block.1, sym same,
+        subst (IsFullHead linked it.is_key.head) same (full_key_head linked it.is_key))
+
+  pub record IsInCache (address : ℕ) (table : Table) : Type 0 where
+    pub head : ℕ
+    pub depth : ℕ
+    pub has_head : head_for executable table ≡ some head
+    pub head_word :
+        (tables.view.word address ≡ some (depth * depth_unit + head))
+        × depth * depth_unit + head < marked
+    pub is_inside :
+        executable.cache.start + 64 + 8 * count_below executable head ≤ address
+        × (address % 8 ≡ 0)
+        × address + 8 * (first_argument + count_above executable head) ≤ end_of executable.cache
+    pub key : (index : ℕ)
+        → index < key_count executable head
+        → (n : ℕ) × (tables.view.word (word_at address (first_argument + index)) ≡ some n)
+          × IsKeyWord tables.view table index n
+    pub code :
+        (n : ℕ) × IsCodeOf executable table n
+        × (0 < n → tables.view.word (slot_at address code_slot) ≡ some n)
+    pub is_nested : IsNested executable table
+
+  pub inspect_table : {address : ℕ} {table : Table}
+      → tables.view.table_at address ≡ some table
+      → IsConstantAt executable address table ⊎ IsInCache address table
+  inspect_table {address} {table} is_table = elim (is_cache.named address table is_table) [
+    | inl constant ↦ inl (linked.only_constants address table constant)
+    | inr (has_block, it) ↦
+        let own = block_of has_block it in
+        let full = own.3 in
+        let fits = (is_cache.blocks address own.0 own.1).fits in
+        inr (record {
+          head = it.is_key.head;
+          depth = depth_in it.is_key;
+          has_head = it.is_key.has_head;
+          head_word = (it.matches.0 ∙ ap some it.is_key.with_depth,
+              subst (λ n. n < marked) (own.2 ∙ it.is_key.with_depth) full.is_head.fits.1);
+          is_inside =
+              (subst (λ n. executable.cache.start + 64 + 8 * n ≤ address) full.below
+                  (omega only fits.0),
+                fits.1,
+                subst (λ n. address + 8 * (first_argument + n) ≤ end_of executable.cache) full.above
+                  fits.2);
+          key = λ index inside. (it.key.word index,
+              it.matches.1 index
+                (subst (λ n. index < n) (sym full.key ∙ ap (key_count executable) own.2) inside),
+              it.is_key.words index inside);
+          code = (it.code, it.is_code, it.has_code);
+          is_nested = it.is_nested;
+        })
+  ]
+
+  pub table_fits : {address : ℕ} {table : Table}
+      → tables.view.table_at address ≡ some table
+      → first_address ≤ address × address < 2 ^ 47
+  table_fits is_table = elim (inspect_table is_table) [
+    | inl constant ↦ constant_fits linked constant
+    | inr it ↦ (omega only (it.is_inside.0, linked.is_placed.cache_fits),
+        omega only (it.is_inside.2, linked.is_placed.cache_fits))
+  ]
+
+  pub const_word : {address : ℕ} (n : ℕ)
+      → Represents tables.view address (a_const n)
+      → tables.view.word (address + 24) ≡ some n
+  const_word {address} n is_table = elim (inspect_table is_table) [
+    | inl constant ↦ is_cache.has_constants.word _ _ (zero_word linked constant n refl)
+    | inr it ↦
+        let is_const : const_head ≡ it.head = grind_qf only it.has_head in
+        let key = it.key 0 (subst (λ head. 0 < key_count executable head) is_const omega) in
+        key.1 ∙ ap some (key.2.otherwise refl)
+  ]
+
+  pub cached : {address : ℕ} {table : Table} (head : ℕ)
+      → tables.view.table_at address ≡ some table
+      → head_for executable table ≡ some head
+      → (is_some (tables.block_at address) ≡ true) × IsCached executable tables.view address table
+  cached {address} {table} _ is_table has_head = elim (is_cache.named address table is_table) [
+    | inl constant ↦
+        let wrong =
+          sym has_head ∙ has_no_head linked (linked.only_constants address table constant) in
+        absurd (grind_qf only wrong)
+    | inr it ↦ it
+  ]
+
+  pub data IsOwnWord (address : ℕ) (table : Table) (position : Position) : Type 0 where
+    is_in_block : (block : Block)
+        → tables.block_at address ≡ some block
+        → is_global table ≡ false
+        → (let at = location table address position in
+            IsWithin executable address block at
+            × (at % 8 ≡ 0)
+            × ((at < address) ⊎ (address + 24 + 8 * key_count executable block.head ≤ at)))
+        → IsOwnWord address table position
+    is_in_globals : (item : Item) (index : ℕ)
+        → table ≡ globals item
+        → position ≡ a_slot index
+        → executable.globals_address item ≡ some address
+        → 0 < index
+        → index < (linked.recipe_of item).word_count
+        → IsOwnWord address table position
+
+  pub locate : {address : ℕ} {table : Table} {position : Position}
+      → HasPosition linked table position
+      → tables.view.table_at address ≡ some table
+      → IsOwnWord address table position
+  locate (in_globals {item} {index} low high) is_table = elim (inspect_table is_table) [
+    | inl constant ↦
+        is_in_globals item index refl refl (globals_at linked constant item refl) low high
+    | inr it ↦ absurd (grind_qf only it.has_head)
+  ]
+  locate {address} {table} {position} (in_block head has_head has_room _) is_table =
+      let it = cached head is_table has_head in
+      let own = block_of it.0 it.1 in
+      let full =
+        subst (λ n. IsFullHead linked n own.0.head)
+          (ap or_zero (sym it.1.is_key.has_head ∙ has_head)) own.3 in
+      let fits = (is_cache.blocks address own.0 own.1).fits in
+      let local = not_global executable table head has_head in
+      is_in_block own.0 own.1 local (
+        within address table (count_below executable own.0.head) (key_count executable own.0.head)
+          (count_above executable own.0.head) (count_below executable head)
+          (key_count executable head) (count_above executable head) local
+          (full.below, full.key, full.above) (omega only fits.0, fits.1) position
+          (as_room executable head position has_room))
+
+  pub is_unique : (table : Table) (a b : ℕ)
+      → tables.view.table_at a ≡ some table
+      → tables.view.table_at b ≡ some table
+      → a ≡ b
+  is_unique = is_cache.is_unique
+
+  mod _ {address : ℕ} {table : Table} {position : Position}
+      (is_table : tables.view.table_at address ≡ some table)
+      (has_position : HasPosition linked table position) where
+    pub content_of : {n : ℕ}
+        → tables.view.word (location table address position) ≡ some n
+        → IsContent linked tables.view table address position n
+    content_of {n} has = elim (locate has_position is_table) [
+      | is_in_block block has_block _ it ↦
+          let own = (fits_in_block linked is_cache has_block _ n it.0 has).if_own it.2 in
+          subst
+            (λ other.
+              HasPosition linked other position
+              → location table address position ≡ location other address position
+              → IsContent linked tables.view other address position n)
+            (ap or_uncallable (sym own.1 ∙ is_table)) (own.2 position) has_position refl
+      | is_in_globals item index is_item is_slot found low high ↦
+          transport (λ i. IsContent linked tables.view (sym is_item i) address (sym is_slot i) n)
+            (global_content linked is_cache item address index n found low high
+              (sym (λ i. tables.view.word (location (is_item i) address (is_slot i))) ∙ has))
+    ]
+
+    pub own_word :
+        IsSharedWord executable (location table address position)
+        × (word_of executable tables (location table address position)
+            ≡ or_zero (tables.view.word (location table address position)))
+    own_word = elim (locate has_position is_table) [
+      | is_in_block block has_block _ it ↦
+          block_word linked is_cache has_block (location table address position) it.0 it.1
+            λ child. omega only (child, it.2)
+      | is_in_globals item index is_item is_slot found low high ↦
+          subst⁻¹
+            (λ at.
+              IsSharedWord executable at
+              × (word_of executable tables at ≡ or_zero (tables.view.word at)))
+            (λ i. location (is_item i) address (is_slot i))
+            (global_word linked is_cache (word_at address (index - 1))
+              (global_is_inside linked item address index found low high))
+    ]

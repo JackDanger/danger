@@ -1,0 +1,508 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- No rvalue, store or vector operation awaits a reply, and only one intrinsic makes a system call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading, transfer_of
+from RattleDenotation.Context use
+    Action, Context, as_number, as_pointer, as_usize, concrete, gives, has_type, performs,
+    type_layout, with_layout
+from RattleDenotation.Expressions use
+    Locals, begin_storage, callee_too_deep, cast_by, end_storage, evaluate, gives_in, load_from,
+    offset_by, part_too_deep, read, read_any, read_as, read_generic, read_pointee, store_action,
+    union_value, with_bits, with_field, with_place
+from RattleDenotation.Intrinsics use
+    as_callee, as_struct, as_word, atomic_layout, fetched, in_one_block, intrinsic_action
+from RattleDenotation.Operations use Builtin, Invocation, await_reply, find_thread_local, on_world
+from RattleDenotation.Vectors use
+    Plan, Vector, as_all_ones, as_index, as_vector, build, fold_from, for_lanes, in_lane, is_active,
+    just, lane_of, lane_pointer, loads, plan_for, read_lane, read_lane_as, read_vector, read_words,
+    shuffled, stores, top_bit
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.Layout use Layout, has_overlaid_fields, layout_of, shape_of
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, funnel_value, mul_add_value, reinterpreted_value,
+    rounded_value, saturated_value, truncated_value, unary_mode, unary_value, wide_values
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    BulkOp, Intrinsic, Mask, Mode, Operand, Place, Rvalue, Ty, VectorOp, can_fetch, type_overflow,
+    u32, u64, works_on_lanes
+from RattleLanguage.Target use big_endian, has_intrinsic, signed_word
+from RattleLanguage.Types use Concrete, as_const, instantiate, lookup, same_type, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, byte, eqb_IntTy, from_values, has_nan, no_provenance, ptr, to_values
+from RattleTrees.Node use op, ret
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, none, some
+
+abbrev pub IsOrdinary : Builtin ⊎ Invocation → Type 0
+IsOrdinary (inl (on_world (await_reply _))) = ⊥
+IsOrdinary _ = Unit {0}
+
+abbrev pub IsNoIo : Builtin ⊎ Invocation → Type 0
+IsNoIo (inl (Builtin.system_call _ _)) = ⊥
+IsNoIo it = IsOrdinary it
+
+abbrev pub ActsOrdinarily : Action → Type 0
+ActsOrdinarily (op it _) = IsNoIo it
+ActsOrdinarily _ = Unit {0}
+
+abbrev pub UnlessIo : Rvalue → Type 0 → Type 0
+UnlessIo (Rvalue.intrinsic (Intrinsic.system_call _) _) _ = Unit {0}
+UnlessIo _ P = P
+
+pub unless_io : {P Q : Type 0} (it : Rvalue) → (P → Q) → UnlessIo it P → UnlessIo it Q
+unless_io (Rvalue.intrinsic (Intrinsic.system_call _) _) _ = λ _. tt
+unless_io _ change = change
+
+pub data IfAny {A : Type 0} (Fact : A → Type 0) : Option A → Type 0 where
+  absent : IfAny Fact none
+  present : {a : A} → Fact a → IfAny Fact (some a)
+
+mod _ {B : Type 0} {Fact : B → Type 0} where
+  pub knowing : {A : Type 0} {Known : A → Type 0} {first : Option A} {next : A → Option B}
+      → IfAny Known first
+      → ((a : A) → Known a → IfAny Fact (next a))
+      → IfAny Fact (bind first next)
+  knowing absent _ = absent
+  knowing (present {a} holds) each = each a holds
+
+  pub after : {A : Type 0} (first : Option A) {next : A → Option B}
+      → ((a : A) → IfAny Fact (next a))
+      → IfAny Fact (bind first next)
+  after none _ = absent
+  after (some a) each = each a
+
+  pub both : (b : Bool) {x y : Option B} → IfAny Fact x → IfAny Fact y → IfAny Fact (cond b x y)
+  both true x _ = x
+  both false _ y = y
+
+  pub if_so : (b : Bool) {x : Option B} → IfAny Fact x → IfAny Fact (cond b x none)
+  if_so b x = both b x absent
+
+abbrev pub Ordinary : Option Action → Type 0
+Ordinary = IfAny ActsOrdinarily
+
+giving : (value : Value) → Ordinary (gives value)
+giving _ = present tt
+
+a_thread_local : (id size align : ℕ)
+    → Ordinary (performs (on_world (find_thread_local id size align)) λ pointer. some (ptr pointer))
+a_thread_local _ _ _ = present tt
+
+any_bits : (value : Value) → Ordinary (with_bits value)
+any_bits (Value.maybe_nan _ (some _)) = present tt
+any_bits (Value.maybe_nan _ none) = present tt
+any_bits _ = absent
+
+in_mode : (mode : Mode) (value : Value) → Ordinary (gives_in mode value)
+in_mode Mode.any_nan value = any_bits value
+in_mode _ _ = present tt
+
+mod _ (context : Context) where
+  laid_out : (ty : Concrete) (next : Layout → Option Action)
+      → ((it : Layout) → Ordinary (next it))
+      → Ordinary (with_layout context ty next)
+  laid_out ty next each =
+      elim (layout_of context.declarations ty)
+        as (λ found. Ordinary (elim found as (λ _. Option Action) [
+          | some it ↦ next it
+          | none ↦ performs (Builtin.abort type_overflow) absurd
+        ])) [ some it ↦ each it | none ↦ present tt ]
+
+  an_intrinsic : (name : Intrinsic) (operands : List Value)
+      → UnlessIo (Rvalue.intrinsic name []) (Ordinary (intrinsic_action context name operands))
+  an_intrinsic (Intrinsic.wide how pair) operands =
+      after (bind (concrete context pair) (as_struct context))
+        λ _. after (wide_values how operands) λ _. present tt
+  an_intrinsic Intrinsic.funnel_shl operands = after (funnel_value true operands) giving
+  an_intrinsic Intrinsic.funnel_shr operands = after (funnel_value false operands) giving
+  an_intrinsic (Intrinsic.select ty) [ Value.bool _, a, b ] =
+      if_so (has_type context a ty && has_type context b ty) (present tt)
+  an_intrinsic (Intrinsic.repeat ty) [ value ] = after (concrete context ty) (elim [
+    | Concrete.array_of element _ ↦
+        after (layout_of context.declarations element)
+          λ layout. after (layout.encode 0 value) λ _. present tt
+    | _ ↦ absent
+  ])
+  an_intrinsic (Intrinsic.transmute from to) [ value ] = after (type_layout context from) λ old.
+      after (type_layout context to) λ new.
+        both (has_nan value) (present tt)
+          (after (cond (eqb old.size new.size) (bind (old.encode 0 value) new.decode) none) giving)
+  an_intrinsic (Intrinsic.black_box ty) [ value ] = if_so (has_type context value ty) (present tt)
+  an_intrinsic Intrinsic.prefetch [ ptr _ ] = present tt
+  an_intrinsic Intrinsic.spin_loop [] = present tt
+  an_intrinsic Intrinsic.offset [ ptr _, Value.int ty _ ] =
+      if_so (eqb_IntTy ty (signed_word context.declarations.target)) (present tt)
+  an_intrinsic Intrinsic.distance [ ptr to, ptr from ] =
+      if_so (in_one_block to.provenance from.provenance || eqb to.address from.address) (present tt)
+  an_intrinsic Intrinsic.addr [ ptr _ ] = present tt
+  an_intrinsic Intrinsic.with_addr [ ptr _, value ] = after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.expose_provenance [ ptr _ ] = present tt
+  an_intrinsic Intrinsic.with_exposed_provenance [ value ] =
+      after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.map_pages [ value ] = after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.unmap_pages [ ptr _, value ] =
+      after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.map_file [ descriptor, at, value ] =
+      after (as_usize context descriptor)
+        λ _. after (as_usize context at) λ _. after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.advise_file [ ptr _, value, kind ] =
+      after (as_usize context value) λ _. after (as_usize context kind) λ _. present tt
+  an_intrinsic Intrinsic.remap_pages [ ptr _, old, new ] =
+      after (as_usize context old) λ _. after (as_usize context new) λ _. present tt
+  an_intrinsic (Intrinsic.atomic_load _ ty) [ ptr _ ] =
+      after (atomic_layout context ty) λ _. present tt
+  an_intrinsic (Intrinsic.atomic_store _ ty) [ ptr _, value ] =
+      after (atomic_layout context ty) λ layout. after (layout.encode 0 value) λ _. present tt
+  an_intrinsic (Intrinsic.swap _ ty) [ ptr _, value ] =
+      after (atomic_layout context ty) λ layout. after (layout.encode 0 value) λ _. present tt
+  an_intrinsic (Intrinsic.compare_exchange _ ty) [ ptr _, old, new ] =
+      after (atomic_layout context ty) λ layout.
+        after
+          (bind (layout.encode 0 old)
+            (read_number context.declarations.target.endianness layout.size))
+          λ _. after (layout.encode 0 new) λ _. present tt
+  an_intrinsic (Intrinsic.fetch how _ ty) [ ptr _, value ] =
+      after (atomic_layout context ty) λ layout.
+        let old = layout.decode λ _. byte 0 no_provenance in
+        after
+          (cond (can_fetch how)
+            (bind (bind old λ it. fetched context how it value) (layout.encode 0)) none)
+          λ _. present tt
+  an_intrinsic Intrinsic.fence [] = present tt
+  an_intrinsic Intrinsic.spawn [ entry, ptr _, size ] =
+      after (as_callee entry) λ _. after (as_number u64 size) λ _. present tt
+  an_intrinsic Intrinsic.wait [ ptr _, expected ] = after (as_number u32 expected) λ _. present tt
+  an_intrinsic Intrinsic.wait [ ptr _, expected, time ] =
+      after (as_number u64 time) λ _. after (as_number u32 expected) λ _. present tt
+  an_intrinsic Intrinsic.wake [ ptr _ ] = present tt
+  an_intrinsic Intrinsic.wake [ ptr _, count ] = after (as_number u32 count) λ _. present tt
+  an_intrinsic (Intrinsic.system_call _) _ = tt
+  an_intrinsic _ _ = absent
+
+  once_read :
+      (name : Intrinsic) (sources : List Operand) (has_it : Bool) (found : Option (List Value))
+      → UnlessIo
+          (Rvalue.intrinsic name sources)
+          (Ordinary (cond has_it (bind found (intrinsic_action context name)) none))
+  once_read (Intrinsic.system_call _) _ _ _ = tt
+  once_read name _ has_it found = if_so has_it (after found (an_intrinsic name))
+
+  mod _ (locals : Locals) where
+    abbrev value_of : Operand → Option Value
+    value_of = read context locals
+
+    abbrev typed : Ty → Operand → Option Value
+    typed = read_as context locals
+
+    abbrev converted : (Ty → Value → Option Value) → (from to : Ty) → Operand → Option Value
+    converted = cast_by context locals
+
+    abbrev Everywhere : (Pointer → Concrete → Option Action) → Type 0
+    Everywhere next = (pointer : Pointer) (ty : Concrete) → Ordinary (next pointer ty)
+
+    a_field : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+        → Everywhere next
+        → Everywhere (with_field context locals variant index next)
+    a_field variant index _ each pointer ty = laid_out ty _ λ _.
+        after (shape_of context.declarations ty) λ shape.
+          after (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) λ field.
+            after (variants_of context.declarations ty) λ variants.
+              after (bind (get_elem? variants variant) λ types. get_elem? types index)
+                (each (offset_by pointer field.offset))
+
+    a_place : (place : Place) (next : Pointer → Concrete → Option Action)
+        → Everywhere next
+        → Ordinary (with_place context locals place next)
+    a_place (Place.deref source ty) _ each =
+        after (bind (value_of source) as_pointer)
+          λ pointer. after (concrete context ty) (each pointer)
+    a_place (Place.field_of place variant index) _ each =
+        a_place place _ (a_field variant index _ each)
+    a_place (Place.further place source) _ each =
+        after (bind (value_of source) (as_word context))
+          λ _. a_place place _ λ _ ty. laid_out ty _ λ _. each _ ty
+    a_place (Place.unaligned place) _ each = a_place place _ each
+    a_place (Place.element_of place source) _ each =
+        after (bind (value_of source) (as_usize context)) λ index. a_place place _ λ pointer. elim [
+          | Concrete.array_of element count ↦
+              a_field 0 index _ each pointer (Concrete.array_of element count)
+          | Concrete.simd_of lane count ↦
+              a_field 0 index _ each pointer (Concrete.simd_of lane count)
+          | _ ↦ absent
+        ]
+
+    pub an_rvalue : (it : Rvalue) → UnlessIo it (Ordinary (evaluate context locals it))
+    an_rvalue (Rvalue.operand source) = after (value_of source) giving
+    an_rvalue (Rvalue.unary how ty source) =
+        after (bind (typed ty source) (unary_value how)) (in_mode (unary_mode how))
+    an_rvalue (Rvalue.binary how ty left right) =
+        after (typed ty left)
+          λ a. after (value_of right) λ b. after (binary_value how a b) (in_mode (binary_mode how))
+    an_rvalue (Rvalue.mul_add mode ty left right addend) = after (typed ty left) λ a.
+        after (value_of right)
+          λ b. after (value_of addend) λ c. after (mul_add_value mode a b c) (in_mode mode)
+    an_rvalue (Rvalue.cast from to source) = after (converted cast_value from to source) giving
+    an_rvalue (Rvalue.truncating_cast from to source) =
+        after (converted truncated_value from to source) giving
+    an_rvalue (Rvalue.saturating_cast from to source) =
+        after (converted saturated_value from to source) giving
+    an_rvalue (Rvalue.rounding_cast mode from to source) =
+        after (converted (rounded_value mode) from to source) (in_mode mode)
+    an_rvalue (Rvalue.bit_cast from to source) =
+        after (converted reinterpreted_value from to source) giving
+    an_rvalue (Rvalue.choose_bits format source) =
+        after (typed (Ty.maybe_nan format) source) any_bits
+    an_rvalue (Rvalue.construct ty variant sources) = after (concrete context ty) λ own.
+        after (traverse value_of sources) λ fields.
+          both (has_overlaid_fields context.declarations own)
+            (after (union_value context.declarations own variant (to_values fields)) giving)
+            (present tt)
+    an_rvalue (Rvalue.extract source variant index) = after (value_of source) (elim [
+      | Value.aggregate _ own fields ↦
+          if_so (eqb own variant) (after (get_elem? (from_values fields) index) giving)
+      | _ ↦ absent
+    ])
+    an_rvalue (Rvalue.variant_of source) =
+        after (value_of source) (elim [ Value.aggregate _ _ _ ↦ present tt | _ ↦ absent ])
+    an_rvalue (Rvalue.load place) = a_place place _ λ _ ty. laid_out ty _ λ _. present tt
+    an_rvalue (Rvalue.address_of place) = a_place place _ λ _ _. present tt
+    an_rvalue (Rvalue.variant_at place) =
+        a_place place _
+          λ _ ty. laid_out ty _ λ _. after (shape_of context.declarations ty) λ _. present tt
+    an_rvalue (Rvalue.size_of ty) =
+        after (concrete context ty) λ own. laid_out own _ λ _. present tt
+    an_rvalue (Rvalue.align_of ty) =
+        after (concrete context ty) λ own. laid_out own _ λ _. present tt
+    an_rvalue (Rvalue.size_from source) = both (part_too_deep context locals source) (present tt) (
+        after (bind (read_generic context locals source) (layout_of context.declarations))
+          λ _. present tt)
+    an_rvalue (Rvalue.align_from source) = both (part_too_deep context locals source) (present tt) (
+        after (bind (read_generic context locals source) (layout_of context.declarations))
+          λ _. present tt)
+    an_rvalue (Rvalue.function_pointer callee) =
+        both (callee_too_deep context locals callee) (present tt)
+          (after (read_pointee context locals callee) λ _. present tt)
+    an_rvalue (Rvalue.c_function_pointer _) = present tt
+    an_rvalue (Rvalue.table_pointer index) =
+        after (lookup context.environment index) λ _. present tt
+    an_rvalue (Rvalue.static_pointer _) = present tt
+    an_rvalue (Rvalue.thread_local_pointer id) =
+        after
+          (cond context.declarations.target.has_thread_locals
+            (context.declarations.thread_locals id) none)
+          λ item.
+            after
+              (instantiate context.declarations (record { parameter_count = 0; terms = item.terms })
+                [])
+              λ environment.
+                after (type_layout (record context { environment = environment }) item.type)
+                  λ layout. a_thread_local id layout.size layout.align
+    an_rvalue (Rvalue.const_value index) =
+        after (bind (lookup context.environment index) as_const) λ _. present tt
+    an_rvalue (Rvalue.is_same left right) = both (part_too_deep context locals left) (present tt) (
+        after (read_any context locals left) λ _.
+          both (part_too_deep context locals right) (present tt)
+            (after (read_any context locals right) λ _. present tt))
+    an_rvalue (Rvalue.intrinsic name sources) =
+        once_read name sources (has_intrinsic context.declarations.target name)
+          (traverse value_of sources)
+
+    pub a_store : (place : Place) (source : Operand) (nans : ℕ)
+        → Ordinary (store_action context locals place source nans)
+    a_store place source nans = a_place place _ λ _ ty.
+        laid_out ty _ λ layout. after (bind (value_of source) (layout.encode nans)) λ _. present tt
+
+  pub a_load : (ty : Ty) (pointer : Pointer) → Ordinary (load_from context ty pointer)
+  a_load _ _ = after _ λ _. present tt
+
+  pub beginning : (ty : Ty) → Ordinary (begin_storage context ty)
+  beginning ty = after (concrete context ty) λ own. laid_out own _ λ _. present tt
+
+  pub finishing : (ty : Ty) (pointer : Value) → Ordinary (end_storage context ty pointer)
+  finishing ty pointer =
+      after (type_layout context ty) λ _. after (as_pointer pointer) λ _. present tt
+
+-- ---- Bulk memory
+
+abbrev pub TransfersOrdinarily : Transfer → Type 0
+TransfersOrdinarily (loading _ _ next) = (bytes : _) → TransfersOrdinarily (next bytes)
+TransfersOrdinarily (finally action) = Ordinary action
+
+one_transfer : (how : BulkOp) (first : Pointer) (second : Value) (size : ℕ)
+    → IfAny TransfersOrdinarily (transfer_of how first second size)
+one_transfer BulkOp.copy_bytes _ (ptr _) _ = present λ _. present tt
+one_transfer BulkOp.copy_nonoverlapping _ (ptr _) _ = if_so _ (present λ _. present tt)
+one_transfer BulkOp.fill_bytes _ _ _ = after _ λ _. present (present tt)
+one_transfer BulkOp.compare_bytes _ (ptr _) size = present λ left right.
+    after (read_number big_endian size left)
+      λ _. after (read_number big_endian size right) λ _. present tt
+one_transfer _ _ _ _ = absent
+
+pub a_transfer : (context : Context) (how : BulkOp) (operands : List Value)
+    → IfAny TransfersOrdinarily (bulk_transfer context how operands)
+a_transfer _ how [ ptr first, second, _ ] = after _ (one_transfer how first second)
+a_transfer _ _ _ = absent
+
+-- ---- Vectors
+
+abbrev pub AllOrdinary : List (Option Action) → Type 0
+AllOrdinary [] = Unit {0}
+AllOrdinary (first ∷ rest) = Ordinary first × AllOrdinary rest
+
+abbrev pub OrdinaryPlan : Option Plan → Type 0
+OrdinaryPlan = IfAny λ (it : Plan). AllOrdinary it.lanes
+
+every_lane : (count : ℕ) {action : ℕ → Option Action}
+    → ((lane : ℕ) → Ordinary (action lane))
+    → AllOrdinary (for_lanes count action)
+every_lane zero _ = tt
+every_lane (suc count) {action} each =
+    (each 0, every_lane count {action = λ lane. action (suc lane)} λ lane. each (suc lane))
+
+no_lanes : (value : Value) → OrdinaryPlan (just value)
+no_lanes _ = present tt
+
+without_result : (count : ℕ) (action : ℕ → Option Action)
+    → ((lane : ℕ) → Ordinary (action lane))
+    → OrdinaryPlan (some (record { lanes = for_lanes count action; result = λ _. Value.unit }))
+without_result count action each = present (every_lane count {action = action} each)
+
+if_on_lanes : (it : Rvalue) (action : Option Action)
+    → UnlessIo it (Ordinary action)
+    → Ordinary (cond (works_on_lanes it) action none)
+if_on_lanes (Rvalue.intrinsic (Intrinsic.system_call _) _) _ _ = absent
+if_on_lanes it _ is = if_so (works_on_lanes it) is
+
+all_ones : (ty : Ty) (action : Action) → Ordinary (as_all_ones ty action)
+all_ones (Ty.int _) (ret (Value.bool _)) = present tt
+all_ones _ _ = absent
+
+mod _ (context : Context) (locals : Locals) (destination : Ty) (nans : ℕ) where
+  abbrev vector_of : Operand → Option Vector
+  vector_of = read_vector context locals destination nans
+
+  abbrev lane_as : Ty → Operand → (count lane : ℕ) → Option Value
+  lane_as = read_lane_as context locals destination nans
+
+  abbrev active_in : Mask → (count lane : ℕ) → Option Bool
+  active_in = is_active context locals destination nans
+
+  abbrev address_in : (is_scattered : Bool) → Operand → (count lane size : ℕ) → Option Pointer
+  address_in = lane_pointer context locals destination nans
+
+  abbrev words_of : (count : ℕ) → Operand → Option (List ℕ)
+  words_of = read_words context locals destination nans
+
+  built : (action : Ty → (count lane : ℕ) → Option Action)
+      → ((ty : Ty) (count lane : ℕ) → Ordinary (action ty count lane))
+      → OrdinaryPlan (build context locals destination nans action)
+  built action each = after (concrete context destination) (elim [
+    | Concrete.simd_of (Concrete.scalar ty) count ↦
+        present (every_lane count {action = action ty count} (each ty count))
+    | _ ↦ absent
+  ])
+
+  a_shuffle : (first second : Operand) (index : (count lane : ℕ) → Option ℕ)
+      → OrdinaryPlan (shuffled context locals destination nans first second index)
+  a_shuffle first second index = built _ λ _ count lane. after (vector_of first) λ a.
+      after (vector_of second) λ b. after (index count lane) λ i.
+        if_so (same_type (Concrete.scalar a.lane_type) (Concrete.scalar b.lane_type))
+          (after (get_elem? (a.values ++ b.values) i) giving)
+
+  loading_lanes : (is_scattered : Bool) (mask : Mask) (pointer fallback : Operand)
+      → OrdinaryPlan (loads context locals destination nans is_scattered mask pointer fallback)
+  loading_lanes is_scattered mask pointer fallback = built _ λ ty count lane.
+      after (active_in mask count lane) λ active. after (lane_as ty fallback count lane) λ _.
+        after (type_layout context ty) λ layout.
+          after (address_in is_scattered pointer count lane layout.size)
+            λ _. both active (present tt) (present tt)
+
+  storing_lanes : (is_scattered : Bool) (mask : Mask) (pointer source : Operand)
+      → OrdinaryPlan (stores context locals destination nans is_scattered mask pointer source)
+  storing_lanes is_scattered mask pointer source = after (vector_of source) λ it.
+      after (type_layout context it.lane_type) λ layout.
+        let count = length it.values in
+        without_result count _ λ lane. after (active_in mask count lane) λ active.
+          after (address_in is_scattered pointer count lane layout.size) λ _.
+            after
+              (bind (get_elem? it.values lane) (layout.encode (nans / 256 ^ (lane * layout.size))))
+              λ _. both active (present tt) (present tt)
+
+  pub a_plan : (it : VectorOp) → OrdinaryPlan (plan_for context locals destination nans it)
+  a_plan (VectorOp.each_lane it) = built _ λ _ count lane.
+      let in_this_lane = λ (local : ℕ). bind (locals local) (lane_of count lane) in
+      if_on_lanes it (evaluate context in_this_lane it) (an_rvalue context in_this_lane it)
+  a_plan (VectorOp.all_ones_if test) =
+      built _ λ ty count lane.
+        after (in_lane context locals destination nans test count lane) (all_ones ty)
+  a_plan VectorOp.lane_indices =
+      built (λ ty _ lane. elim ty [ Ty.int own ↦ gives (Value.int own (pos lane)) | _ ↦ none ])
+        (elim [ Ty.int _ ↦ λ _ _. present tt | _ ↦ λ _ _. absent ])
+  a_plan (VectorOp.select mask on_true on_false) = built _ λ ty count lane.
+      after (active_in mask count lane) λ _.
+        after (lane_as ty on_true count lane)
+          λ _. after (lane_as ty on_false count lane) λ _. present tt
+  a_plan (VectorOp.fold how start source) = after (vector_of source) λ it.
+      after (read context locals start) λ first.
+        after (fold_from how first it.values) λ total. present (in_mode (binary_mode how) total, tt)
+  a_plan (VectorOp.get_lane source position) = after (vector_of source) λ it.
+      after (bind (read context locals position) as_index)
+        λ index. after (get_elem? it.values index) no_lanes
+  a_plan (VectorOp.set_lane source position new) = built _ λ ty count lane.
+      after (bind (read context locals position) as_index) λ index.
+        after (lane_as ty source count lane)
+          λ _. after (read context locals new) λ _. if_so (ltb index count) (present tt)
+  a_plan (VectorOp.shuffle first second _) = a_shuffle first second _
+  a_plan (VectorOp.shuffle_by first second _) = a_shuffle first second _
+  a_plan (VectorOp.swizzle block table indices) = built _ λ _ count lane.
+      after (vector_of table) λ it.
+        after (bind (read_lane context locals destination nans indices count lane) as_index) λ _.
+          after
+            (elim it.lane_type as (λ _. Option Value) [
+              | Ty.int own ↦ some (Value.int own (pos 0))
+              | _ ↦ none
+            ])
+            λ _.
+              after
+                (elim block as (λ _. Option (List Value)) [
+                  | some size ↦
+                      only_if (eqb (length it.values) count && eqb (count % size) 0)
+                        (take size (drop (lane / size * size) it.values))
+                  | none ↦ some it.values
+                ])
+                λ _. present tt
+  a_plan (VectorOp.to_bitmask mask) =
+      after
+        (bind (vector_of mask) λ it.
+          traverse {B = Bool} (elim [ Value.bool holds ↦ some holds | other ↦ top_bit other ])
+            it.values)
+        λ active. if_so (leb (length active) 64) (no_lanes _)
+  a_plan (VectorOp.to_bools mask) =
+      built _ λ _ count lane. after (active_in mask count lane) λ _. present tt
+  a_plan (VectorOp.from_array source) =
+      after (read context locals source)
+        (elim [ Value.aggregate (Concrete.array_of _ _) _ _ ↦ present tt | _ ↦ absent ])
+  a_plan (VectorOp.to_array source) =
+      after (read context locals source)
+        (elim [ Value.aggregate (Concrete.simd_of _ _) _ _ ↦ present tt | _ ↦ absent ])
+  a_plan (VectorOp.reinterpret source) = after (vector_of source) λ it.
+      after (type_layout context (Ty.simd it.lane_type (length it.values))) λ old.
+        after (type_layout context destination) λ new.
+          after (bind (bind (read context locals source) (old.encode nans)) new.decode)
+            λ value. if_so (eqb old.size new.size && is_some (as_vector value)) (no_lanes value)
+  a_plan (VectorOp.masked_load mask pointer fallback) = loading_lanes false mask pointer fallback
+  a_plan (VectorOp.gather mask pointers fallback) = loading_lanes true mask pointers fallback
+  a_plan (VectorOp.masked_store mask pointer source) = storing_lanes false mask pointer source
+  a_plan (VectorOp.scatter mask pointers source) = storing_lanes true mask pointers source
+  a_plan (VectorOp.sha256_rounds state words) =
+      after (words_of 8 state) λ _. after (words_of 4 words) λ _. no_lanes _
+  a_plan (VectorOp.sha256_schedule words) = after (words_of 16 words) λ _. no_lanes _

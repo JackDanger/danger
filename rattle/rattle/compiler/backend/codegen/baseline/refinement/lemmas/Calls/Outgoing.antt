@@ -1,0 +1,392 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The registers and stack words that a caller fills, and how it keeps those that it has filled.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use Writes, load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use register_number-injective
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, effective, load, register_number, set_bytes, set_flags, set_register, set_xmm,
+    stored, xmm_number
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Slot, Taken, after_argument, after_arguments, by_address, float_register, float_slot,
+    in_float, in_many_words, in_two_words, in_word, next_slot, next_word, not_passed, stack_slot,
+    take_next, take_slot, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use Address, R10, R11, Rax, Rbp, Register, Rsp
+from Rattle.x64_refinement.specs.Internal.Call use Deliver, carrier
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord
+from Rattle.x64_refinement.specs.Internal.Frame use above, locals_depth
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, Shared, assuming, at_address, at_core, frame_base, go
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsOwn, IsScratch, Kept, Ready, Scope, bounds, kept
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of
+from RattleMachine.Thread use Computation
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Slots
+
+-- At most `count` more slots are taken, and the stack is used only once the registers are full.
+abbrev pub TakesMore : (old new : Taken) (count : ℕ) → Type 0
+TakesMore old new count =
+    (old.words ≤ new.words)
+    × (old.floats ≤ new.floats)
+    × (old.stack ≤ new.stack)
+    × (new.words + new.stack ≤ old.words + old.stack + count)
+    × ((new.stack ≡ old.stack) ⊎ (6 ≤ new.words))
+
+abbrev pub IsNext : Taken → Slot → Type 0
+IsNext taken (word_slot index) = (index ≡ taken.words) × (index < 6)
+IsNext taken (float_slot index) = (index ≡ taken.floats) × (index < 8)
+IsNext taken (stack_slot index) = (index ≡ taken.stack) × (6 ≤ taken.words)
+
+pub word_is_next : (taken : Taken) → IsNext taken (next_word taken)
+word_is_next taken =
+    by_test (ltb taken.words 6) (λ fits. rw fits (refl, grind_qf only fits))
+      λ is_full. rw is_full (refl, grind_qf only is_full)
+
+pub float_is_next : (taken : Taken) → IsNext taken (next_slot in_float taken)
+float_is_next taken =
+    by_test (ltb taken.floats 8) (λ fits. rw fits (refl, grind_qf only fits))
+      λ is_full. rw is_full (word_is_next taken)
+
+pub takes_one :
+    (taken : Taken) (slot : Slot) → IsNext taken slot → TakesMore taken (take_slot slot taken) 1
+takes_one taken (word_slot _) is_next = omega only is_next
+takes_one taken (float_slot _) is_next = omega only is_next
+takes_one taken (stack_slot _) is_next = omega only is_next
+
+pub takes_a_word : (taken : Taken) → TakesMore taken (take_next in_word taken) 1
+takes_a_word taken = takes_one taken (next_word taken) (word_is_next taken)
+
+pub takes_two :
+    (passing : Passing) (taken : Taken) → TakesMore taken (after_argument passing taken) 2
+takes_two not_passed taken = omega only
+takes_two in_float taken = omega only (takes_one taken _ (float_is_next taken))
+takes_two in_two_words taken =
+    omega only (takes_a_word taken, takes_a_word (take_next in_word taken))
+takes_two in_word taken = omega only (takes_a_word taken)
+takes_two by_address taken = omega only (takes_a_word taken)
+takes_two (in_many_words _) taken = omega only (takes_a_word taken)
+
+pub takes_two_each : (passings : List Passing) (taken : Taken)
+    → TakesMore taken (after_arguments passings taken) (2 * length passings)
+takes_two_each [] taken = omega only
+takes_two_each (first ∷ rest) taken =
+    omega only (takes_two first taken, takes_two_each rest (after_argument first taken))
+
+-- ## Registers
+
+abbrev word_position : Register → ℕ
+word_position r = get_or [ 7, 3, 2, 7, 7, 7, 1, 0, 4, 5 ] (register_number r) 7
+
+position-word_register : (index : ℕ) → word_position (word_register index) ≡ min index 5
+position-word_register zero = refl
+position-word_register (suc zero) = refl
+position-word_register (suc (suc zero)) = refl
+position-word_register (suc (suc (suc zero))) = refl
+position-word_register (suc (suc (suc (suc zero)))) = refl
+position-word_register (suc (suc (suc (suc (suc _))))) = omega only
+
+number-float_register : (index : ℕ) → xmm_number (float_register index) ≡ min index 7
+number-float_register zero = refl
+number-float_register (suc zero) = refl
+number-float_register (suc (suc zero)) = refl
+number-float_register (suc (suc (suc zero))) = refl
+number-float_register (suc (suc (suc (suc zero)))) = refl
+number-float_register (suc (suc (suc (suc (suc zero))))) = refl
+number-float_register (suc (suc (suc (suc (suc (suc zero)))))) = refl
+number-float_register (suc (suc (suc (suc (suc (suc (suc _))))))) = omega only
+
+differs_by_position : (a b : Register)
+    → ¬ (word_position a ≡ word_position b)
+    → eqb (register_number a) (register_number b) ≡ false
+differs_by_position a b differ =
+    by_test (eqb (register_number a) (register_number b))
+      (λ same. absurd (differ (ap word_position (register_number-injective a b same)))) λ it. it
+
+-- The register holds nothing that the frame or the call needs yet.
+pub record IsFree (taken : Taken) (r : Register) : Type 0 where
+  pub keeps_frame : (word : ℕ) (s : Core) → kept (set_register r word s) ≡ kept s
+  pub keeps_r10 : eqb (register_number R10) (register_number r) ≡ false
+  pub keeps_rbp : eqb (register_number Rbp) (register_number r) ≡ false
+  pub keeps_words : (index : ℕ)
+      → index < taken.words
+      → eqb (register_number (word_register index)) (register_number r) ≡ false
+
+pub rax_is_free : (taken : Taken) → IsFree taken Rax
+rax_is_free taken = record {
+  keeps_frame = λ _ _. refl;
+  keeps_r10 = refl;
+  keeps_rbp = refl;
+  keeps_words = λ index _.
+      differs_by_position (word_register index) Rax (omega only (position-word_register index));
+}
+
+pub r11_is_free : (taken : Taken) → IsFree taken R11
+r11_is_free taken = record {
+  keeps_frame = λ _ _. refl;
+  keeps_r10 = refl;
+  keeps_rbp = refl;
+  keeps_words = λ index _.
+      differs_by_position (word_register index) R11 (omega only (position-word_register index));
+}
+
+pub word_is_not_rsp :
+    (index : ℕ) → eqb (register_number (word_register index)) (register_number Rsp) ≡ false
+word_is_not_rsp index =
+    differs_by_position (word_register index) Rsp (omega only (position-word_register index))
+
+abbrev IsCarrier : Register → Type 0
+IsCarrier r =
+    ((word : ℕ) (s : Core) → kept (set_register r word s) ≡ kept s)
+    × (map (λ other. eqb (register_number other) (register_number r)) [ R10, R11, Rbp ]
+        ≡ [ false, false, false ])
+
+is_carrier : (slot : Slot) → IsCarrier (carrier slot)
+is_carrier (word_slot (suc (suc (suc (suc (suc _)))))) = (λ _ _. refl, refl)
+is_carrier _ = (λ _ _. refl, refl)
+
+pub carrier_is_free :
+    (taken : Taken) (slot : Slot) → IsNext taken slot → IsFree taken (carrier slot)
+carrier_is_free taken (word_slot own) is_next =
+    let (keeps_frame, others) = is_carrier (word_slot own) in
+    record {
+      keeps_frame = keeps_frame;
+      keeps_r10 = ap (λ tests. get_or tests 0 true) others;
+      keeps_rbp = ap (λ tests. get_or tests 2 true) others;
+      keeps_words = λ index is_taken.
+          differs_by_position (word_register index) (word_register own) (
+            omega only
+              (position-word_register index, position-word_register own, is_taken, is_next));
+    }
+carrier_is_free taken _ _ = rax_is_free taken
+
+pub carrier_is_not_r11 :
+    (slot : Slot) → eqb (register_number R11) (register_number (carrier slot)) ≡ false
+carrier_is_not_r11 slot = ap (λ tests. get_or tests 1 true) (is_carrier slot).1
+
+-- ## What is settled
+
+-- A call that is being set up.
+pub record Making {linked : Linked} (this : Activation linked) : Type 0 where
+  pub scope : Scope this
+  pub rsp : ℕ
+  pub locals : Locals
+  pub heap : Heap
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) where
+  abbrev pub IsReadyFor : Core → Type 0
+  IsReadyFor s = Ready m.scope m.rsp m.locals m.heap.shared (kept s)
+
+  -- The address is above the outgoing words, and no later temporary takes it.
+  abbrev pub IsSettled : (depth address : ℕ) → Type 0
+  IsSettled depth address =
+      (m.scope.bottom ≤ address)
+      × ((address + this.plan.greatest_depth < frame_base this)
+          ⊎ (frame_base this ≤ address + depth))
+
+  pub record Keeps (depth : ℕ) (taken : Taken) (s t : Core) : Type 0 where
+    pub r10 : t.register R10 ≡ s.register R10
+    pub words : (index : ℕ)
+        → index < taken.words
+        → t.register (word_register index) ≡ s.register (word_register index)
+    pub floats : (index : ℕ)
+        → index < taken.floats
+        → t.xmm (float_register index) ≡ s.xmm (float_register index)
+    pub bytes : (address : ℕ)
+        → IsSettled depth address ⊎ ((m.rsp ≤ address) × (address < m.rsp + 8 * taken.stack))
+        → t.bytes address ≡ s.bytes address
+
+  abbrev pub outgoing : Core → Slot → ℕ
+  outgoing s (word_slot index) = s.register (word_register index)
+  outgoing s (float_slot index) = s.xmm (float_register index)
+  outgoing s (stack_slot index) = load 8 (m.rsp + 8 * index) s.bytes
+
+  -- The callee may be given these bytes.
+  pub record IsLendable (part : Range) : Type 0 where
+    pub is_inside : (m.scope.bottom ≤ part.start) × (end_of part ≤ end_of this.host.setting.stack)
+    pub each : (address : ℕ)
+        → (part.start ≤ address) × (address < end_of part)
+        → IsOwn m.scope address ⊎ IsScratch m.scope address
+
+mod _ {linked : Linked} {this : Activation linked} {m : Making this} {depth : ℕ} {taken : Taken}
+    {s : Core} where
+  pub keeps_reflexive : Keeps m depth taken s s
+  keeps_reflexive = record {
+    r10 = refl;
+    words = λ _ _. refl;
+    floats = λ _ _. refl;
+    bytes = λ _ _. refl;
+  }
+
+  pub keeps_then : {deep : ℕ} {more : Taken} {t u : Core} (count : ℕ)
+      → Keeps m depth taken s t
+      → Keeps m deep more t u
+      → depth ≤ deep
+      → TakesMore taken more count
+      → Keeps m depth taken s u
+  keeps_then count first second is_deeper takes = record {
+    r10 = second.r10 ∙ first.r10;
+    words = λ index is_taken.
+        second.words index (omega only (is_taken, takes.0)) ∙ first.words index is_taken;
+    floats = λ index is_taken.
+        second.floats index (omega only (is_taken, takes.1)) ∙ first.floats index is_taken;
+    bytes = λ address is_kept.
+        second.bytes address (omega only (is_kept, is_deeper, takes.2))
+        ∙ first.bytes address is_kept;
+  }
+
+  pub keeps_transitive :
+      {t u : Core} → Keeps m depth taken s t → Keeps m depth taken t u → Keeps m depth taken s u
+  keeps_transitive first second = keeps_then 0 first second (omega only) (omega only)
+
+  pub with_flags : {t : Core} (flags : Flags)
+      → Keeps m depth taken s t
+      → Keeps m depth taken s (set_flags flags t)
+  with_flags _ it = record { r10 = it.r10; words = it.words; floats = it.floats; bytes = it.bytes }
+
+  pub setting_keeps :
+      {r : Register} → IsFree taken r → (word : ℕ) → Keeps m depth taken s (set_register r word s)
+  setting_keeps free word = record {
+    r10 = ap (λ b. cond b word (s.register R10)) free.keeps_r10;
+    words = λ index is_taken.
+        ap (λ b. cond b word (s.register (word_register index))) (free.keeps_words index is_taken);
+    floats = λ _ _. refl;
+    bytes = λ _ _. refl;
+  }
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) where
+  pub still_ready : {taken : Taken} {r : Register} (s : Core)
+      → IsFree taken r
+      → (word : ℕ) → IsReadyFor m s
+      → IsReadyFor m (set_register r word s)
+  still_ready s free word ready =
+      subst⁻¹ (Ready m.scope m.rsp m.locals m.heap.shared) (free.keeps_frame word s) ready
+
+  pub kept_word : {depth : ℕ} {t u : Core} (taken : Taken) (slot : Slot)
+      → IsNext taken slot
+      → Keeps m depth (take_slot slot taken) t u
+      → outgoing m u slot ≡ outgoing m t slot
+  kept_word taken (word_slot index) is_next keeps = keeps.words index (omega only is_next)
+  kept_word taken (float_slot index) is_next keeps = keeps.floats index (omega only is_next)
+  kept_word {t} {u} taken (stack_slot index) is_next keeps =
+      load_cong 8 _ _ t.bytes u.bytes λ i is_byte.
+        ap (λ n. n % 256)
+          (keeps.bytes (m.rsp + 8 * index + i) (inr (omega only (is_next, is_byte))))
+
+-- Where the parts of a frame are, from the bottom up.
+pub frame_order :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {shared : Shared} {k : Kept}
+    → Ready scope rsp locals shared k
+    → (this.host.setting.stack.start + 8 ≤ rsp)
+      × (rsp ≤ scope.bottom)
+      × (scope.bottom ≤ scope.places.bottom)
+      × (scope.places.bottom + this.plan.greatest_depth ≤ frame_base this)
+      × (frame_base this ≤ end_of this.host.setting.stack)
+      × (frame_base this < 2 ^ 47)
+      × (locals_depth this.plan ≤ scope.depth)
+      × (scope.depth ≤ this.plan.greatest_depth)
+      × (k.rsp ≡ rsp)
+      × (k.rbp ≡ frame_base this)
+frame_order {this} {scope} ready =
+    let limits = bounds this in
+    omega only (limits.0, limits.2, limits.3, limits.4, scope.places.is_ordered,
+      ready.frame.is_scope.has_depth, ready.frame.is_scope.has_bottom.1, ready.has_rsp,
+      ready.has_rbp)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) {from : ℕ} (to : ℕ) (s : Core) (ready : IsReadyFor m s) where
+  pub run_store_scratch : (target : Address) (r : Register) (address : ℕ)
+      → StoreWord target r at from to
+      → effective target s ≡ address
+      → ((a : ℕ) → (address ≤ a) × (a < address + 8) → IsScratch m.scope a)
+      → ((bytes : ℕ → ℕ)
+          → IsReadyFor m (record s { bytes = bytes })
+          → Writes address 8 s.bytes bytes
+          → bytes ≡ stored 8 address (s.register r) s.bytes
+          → At aim tree m.heap to (record s { bytes = bytes }))
+      → At aim tree m.heap from s
+  run_store_scratch target r address code is_address is_scratch rest = assuming λ well_formed _.
+      let new = stored 8 address (s.register r) s.bytes in
+      let changes = stored_writes 8 address (s.register r) s.bytes in
+      let frame = with_scratch ready.frame well_formed new λ a.
+        by_test (leb address a && ltb a (address + 8))
+          (λ inside. inr (is_scratch a (grind_qf only inside)))
+          λ outside. inl (changes.keeps a (grind_qf only outside)) in
+      go code tt
+        (λ a low high. grind_qf only (
+          is_unreachable ready.frame well_formed a (
+            inr (
+              is_scratch a
+                (subst (λ start. (start ≤ a) × (a < start + 8)) is_address (low, high))))))
+        refl
+        (at_core (ap (λ start. set_bytes 8 start (s.register r) s) (sym is_address)) (
+          rest new
+            (record {
+              frame = frame;
+              has_rsp = ready.has_rsp;
+              has_rbp = ready.has_rbp;
+              keeps_others = ready.keeps_others;
+            })
+            changes refl))
+
+  pub run_deliver : (depth : ℕ) (taken : Taken) (slot : Slot)
+      → Deliver slot at from to
+      → IsNext taken slot
+      → m.rsp + 8 * (take_slot slot taken).stack ≤ m.scope.bottom
+      → ((t : Core)
+          → IsReadyFor m t
+          → Keeps m depth taken s t
+          → outgoing m t slot ≡ s.register (carrier slot)
+          → At aim tree m.heap to t)
+      → At aim tree m.heap from s
+  run_deliver depth taken (word_slot _) code _ _ rest =
+      at_address code (rest s ready keeps_reflexive refl)
+  run_deliver depth taken (float_slot own) code is_next _ rest =
+      let differs : (index : ℕ)
+          → index < taken.floats
+          → eqb (xmm_number (float_register index)) (xmm_number (float_register own)) ≡ false =
+        λ index is_taken.
+          grind_qf only
+            (number-float_register index, number-float_register own, is_taken, is_next) in
+      go code tt tt refl (
+        rest (set_xmm (float_register own) (s.register Rax) s) ready
+          (record {
+            r10 = refl;
+            words = λ _ _. refl;
+            floats = λ index is_taken.
+                ap (λ b. cond b (s.register Rax) (s.xmm (float_register index)))
+                  (differs index is_taken);
+            bytes = λ _ _. refl;
+          })
+          (grind_qf only tt))
+  run_deliver depth taken (stack_slot own) code is_next has_room rest = assuming λ _ words.
+      let order = frame_order ready in
+      let address = m.rsp + 8 * own in
+      run_store_scratch (above Rsp (8 * own)) Rax address code
+        (omega only (order, has_room, is_next))
+        (λ a inside. inl (omega only (inside, order.0, has_room, is_next)))
+        λ bytes now_ready changes is_stored.
+          rest (record s { bytes = bytes }) now_ready
+            (record {
+              r10 = refl;
+              words = λ _ _. refl;
+              floats = λ _ _. refl;
+              bytes = λ a is_kept. changes.keeps a (omega only (is_kept, has_room, is_next));
+            })
+            (ap (load 8 address) is_stored
+              ∙ load-stored 8 address (s.register Rax) s.bytes
+              ∙ omega only (words.register Rax))

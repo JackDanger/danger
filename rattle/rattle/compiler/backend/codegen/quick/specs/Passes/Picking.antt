@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When conditional moves may stand for branches that only pick the value of a variable.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Passes.Inserting use Searches, base
+from Rattle.flat.specs.Passes.Tracing use bits_of
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use
+    IsOperand, Program, is_among, is_jump_to, is_label, is_valid, kind_at, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub is_copied : Kind → Bool
+is_copied Kind.Get = true
+is_copied Kind.Address = true
+is_copied Kind.Alu = true
+is_copied Kind.Multiply = true
+is_copied Kind.Shift = true
+is_copied Kind.Compare = true
+is_copied _ = false
+
+-- All bytes of its result are known.
+abbrev pub is_whole : Op → Bool
+is_whole op = elim op.kind [
+  | Kind.Constant ↦ true
+  | Kind.Address ↦ true
+  | Kind.Alu ↦ true
+  | Kind.Multiply ↦ true
+  | Kind.Shift ↦ not (eqb op.b 0 && eqb op.x 5 && eqb op.width 8 && eqb (op.d % 8) 0)
+  | Kind.Compare ↦ true
+  | _ ↦ false
+]
+
+abbrev pub opposite : (condition : ℕ) → ℕ
+opposite condition = cond (eqb (condition % 2) 0) (condition + 1) (condition - 1)
+
+-- The values that a `Select` compares itself. The second may be its number instead.
+abbrev pub left_of : Op → ℕ
+left_of op = cond (eqb (op.x / 16) 2) op.b (cond (eqb (op.x / 16) 4) op.a op.c)
+
+abbrev pub right_of : Op → ℕ
+right_of op = cond (eqb (op.x / 16) 3) op.b (cond (eqb (op.x / 16) 5) op.a op.c)
+
+-- The old operations from the first branch up to `end`, which lead to the label `out`.
+pub record Span : Type 0 where
+  pub end : ℕ
+  pub variable : ℕ
+  pub out : ℕ
+  -- The new value that stands for this operation's.
+  pub twin : (position : ℕ) → ℕ
+  -- The new value that a run from here gives the variable, or zero once it has.
+  pub aim : (position : ℕ) → ℕ
+
+mod _ (old : Program) (start : ℕ) where
+  abbrev first : Op
+  first = op_at old start
+
+  abbrev pub IsTested : (index : ℕ) → Type 0
+  IsTested index = (index ≡ first.a) ⊎ (index ≡ first.b)
+
+  -- A run that gets past the first test knows so many bytes of the value.
+  pub data IsShown (index width : ℕ) : Type 0 where
+    fixed : kind_at old index ≡ Kind.Constant → IsShown index width
+    tested : IsTested index → width ≤ first.width → IsShown index width
+    fed : (result : ℕ)
+        → IsTested result × (kind_at old result ≡ Kind.Alu)
+        → (index ≡ (op_at old result).a) ⊎ (index ≡ (op_at old result).b)
+        → width ≤ (op_at old result).width
+        → IsShown index width
+
+mod _ (old : Program) (all : Searches) (last : (index : ℕ) → ℕ) (start : ℕ) where
+  -- The value that the variable gets. A `Set` and a `Jump` follow it.
+  abbrev pub root : ℕ
+  root = base all start + (all.len start - 3)
+
+  abbrev pub made : (name : ℕ) → Op
+  made name = all.op start (name - base all start)
+
+  abbrev pub IsMade : (before name : ℕ) → Type 0
+  IsMade before name = (base all start ≤ name) × (name < before)
+
+  -- A word from before the span, which may still be read.
+  abbrev pub IsOuter : (index name : ℕ) → Type 0
+  IsOuter index name =
+      (IsOperand old start index × (0 < index) × ((op_at old index).class ≤ 8))
+      × ((last index ≡ 0) ⊎ (start ≤ last index))
+      × (name ≡ all.shift index)
+
+  abbrev pub Names : (before name : ℕ) → Type 0
+  Names before name = IsMade before name ⊎ (index : ℕ) × IsOuter index name
+
+  abbrev pub IsSure : (before width name : ℕ) → Type 0
+  IsSure before width name =
+      IsMade before name × ((width ≡ 0) ⊎ (is_whole (made name) ≡ true))
+      ⊎ (index : ℕ) × IsOuter index name × IsShown old start index width
+
+  abbrev pub IsConstant : (before name : ℕ) → Type 0
+  IsConstant before name =
+      IsMade before name × ((made name).kind ≡ Kind.Constant)
+      ⊎ (index : ℕ) × IsOuter index name × (kind_at old index ≡ Kind.Constant)
+
+  abbrev pub IsFlag : (before name : ℕ) → Type 0
+  IsFlag before name = IsMade before name × ((made name).kind ≡ Kind.Compare)
+
+  abbrev pub CanTest : (name : ℕ) → Op → Type 0
+  CanTest name op =
+      (op.x ≡ 0) × IsFlag name op.c
+      ⊎ (¬ (op.x ≡ 0) × (is_among [ 1, 2, 3, 6, 7 ] (op.x % 16 / 2) ≡ true) × Names name op.c)
+        × IsSure name op.width (left_of op)
+        × ((op.x / 16 ≡ 1) ⊎ ¬ (op.x / 16 ≡ 1) × IsSure name op.width (right_of op))
+
+  -- It can run whichever way the old program goes.
+  abbrev pub IsSafeAs : (name : ℕ) → Op → Kind → Type 0
+  IsSafeAs _ _ Kind.Constant = Unit
+  IsSafeAs _ op Kind.Get = (op.class ≡ 8) × (old.is_float op.c ≡ false)
+  IsSafeAs name op Kind.Address =
+      (op.class ≡ 8) × IsSure name 8 op.a × ((op.b ≡ 0) ⊎ IsSure name 8 op.b)
+  IsSafeAs name op Kind.Alu = (op.class ≡ 8) × IsSure name op.width op.a × IsSure name op.width op.b
+  IsSafeAs name op Kind.Multiply =
+      (op.class ≡ 8) × IsSure name op.width op.a × IsSure name op.width op.b
+  IsSafeAs name op Kind.Shift =
+      (op.class ≡ 8) × IsSure name op.width op.a × ((op.b ≡ 0) ⊎ IsSure name 1 op.b)
+  IsSafeAs name op Kind.Compare =
+      (is_among [ 1, 2, 3, 6, 7 ] (op.x / 2) ≡ true)
+      × (IsSure name op.width op.a × IsSure name op.width op.b)
+      × (op.width ≡ 1 → IsConstant name op.b)
+  IsSafeAs name op Kind.Select =
+      (op.class ≡ 8) × (IsSure name 0 op.a × IsSure name 0 op.b) × CanTest name op
+  IsSafeAs _ _ _ = ⊥
+
+  abbrev pub IsSafe : (name : ℕ) → Type 0
+  IsSafe name = (is_valid (made name) ≡ true) × IsSafeAs name (made name) (made name).kind
+
+  mod _ (span : Span) where
+    abbrev pub Renames : (index name : ℕ) → Type 0
+    Renames index name = IsOuter index name ⊎ (start ≤ index) × (name ≡ span.twin index)
+
+    abbrev pub MayRename : (index name : ℕ) → Type 0
+    MayRename index name = (index ≡ 0) × (name ≡ 0) ⊎ Renames index name
+
+    -- The variable has its value, or keeps the one that it had.
+    abbrev pub IsSettled : (aim : ℕ) → Type 0
+    IsSettled aim =
+        (aim ≡ 0) ⊎ IsMade root aim × ((made aim).kind ≡ Kind.Get) × ((made aim).c ≡ span.variable)
+
+    abbrev pub Falls : (position aim : ℕ) → Type 0
+    Falls position aim =
+        (suc position < span.end) × (span.aim (suc position) ≡ aim)
+        ⊎ (is_label span.out (op_at old (suc position)) ≡ true) × IsSettled aim
+
+    abbrev pub Hops : (position label aim : ℕ) → Type 0
+    Hops position label aim =
+        (label ≡ span.out) × IsSettled aim
+        ⊎ (to : ℕ) × ((position < to) × (to < span.end))
+          × (is_label label (op_at old to) ≡ true)
+          × (span.aim to ≡ aim)
+
+    abbrev pub IsCopy : (position : ℕ) → Op → Type 0
+    IsCopy position op =
+        let new = made (span.twin position) in
+        ((op.class ≤ 8) × ¬ (span.aim position ≡ 0) × IsMade root (span.twin position))
+        × (new ≡ record op { a = new.a; b = new.b; class = new.class })
+        × (MayRename op.a new.a × MayRename op.b new.b)
+        × ((0 < last position) × (last position < span.end))
+
+    abbrev pub IsNumberOf : (index : ℕ) → Op → Type 0
+    IsNumberOf index select =
+        let op = op_at old index in
+        ((0 < index) × (op.kind ≡ Kind.Constant) × (op.class ≤ 8))
+        × (bits_of op % 256 ^ select.width ≡ widened select.d % 256 ^ select.width)
+
+    -- The test holds just if the branch isn't taken.
+    abbrev pub Opposes : (select op : Op) → Type 0
+    Opposes select op =
+        let flag = made select.c in
+        (select.x ≡ 0)
+          × ((flag.x ≡ opposite op.x) × (flag.width ≡ op.width))
+          × (Renames op.a flag.a × Renames op.b flag.b)
+        ⊎ (¬ (select.x ≡ 0) × (select.x % 16 ≡ opposite op.x) × (select.width ≡ op.width))
+          × Renames op.a (left_of select)
+          × ((select.x / 16 ≡ 1) × IsNumberOf op.b select
+              ⊎ ¬ (select.x / 16 ≡ 1) × Renames op.b (right_of select))
+
+    abbrev pub Chooses : (position : ℕ) → Op → Type 0
+    Chooses position op =
+        let select = made (span.aim position) in
+        (IsMade (suc root) (span.aim position) × (select.kind ≡ Kind.Select))
+        × Opposes select op
+        × Falls position select.a
+        × Hops position op.c select.b
+
+    -- What the old program does here is on the way to the value that is aimed at.
+    abbrev pub IsStepAs : (position : ℕ) → Op → Kind → Type 0
+    IsStepAs position _ Kind.Nothing = Falls position (span.aim position)
+    IsStepAs position op Kind.Label = ¬ (op.c ≡ span.out) × Falls position (span.aim position)
+    IsStepAs position op Kind.Constant =
+        (IsMade root (span.twin position) × (made (span.twin position) ≡ op))
+        × Falls position (span.aim position)
+    IsStepAs position op Kind.Set =
+        (op.c ≡ span.variable) × Renames op.a (span.aim position) × Falls position 0
+    IsStepAs position op Kind.Jump = Hops position op.c (span.aim position)
+    IsStepAs position op Kind.Branch = Chooses position op
+    IsStepAs position op kind =
+        (is_copied kind ≡ true) × IsCopy position op × Falls position (span.aim position)
+
+    abbrev pub IsStep : (position : ℕ) → Type 0
+    IsStep position = IsStepAs position (op_at old position) (kind_at old position)
+
+    abbrev pub EndsWell : Type 0
+    EndsWell =
+        let select = made root in
+        ((select.kind ≡ Kind.Select) × (is_valid select ≡ true) × (select.class ≡ 8))
+        × (Names root select.a × Names root select.b × CanTest root select)
+        × (made (root + 1) ≡ record nothing { kind = Kind.Set; a = root; c = span.variable })
+        × (made (root + 2) ≡ record nothing { kind = Kind.Jump; c = span.out })
+        × ((old.is_float span.variable ≡ false) × (span.variable < 2 ^ 32) × (span.out < 2 ^ 32))
+
+  pub record IsPick : Type 0 where
+    pub span : Span
+    pub starts : (kind_at old start ≡ Kind.Branch) × (span.aim start ≡ root) × (3 < all.len start)
+    pub is_inside : (start < span.end) × (span.end ≤ length old.ops)
+    pub are_safe : (name : ℕ) → IsMade root name → IsSafe name
+    pub ends : EndsWell span
+    pub are_steps : (position : ℕ) → start ≤ position → position < span.end → IsStep span position
+    pub leaves :
+        (from : ℕ) × ((start ≤ from) × (from < span.end))
+        × (is_jump_to span.out (op_at old from) ≡ true)

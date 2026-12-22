@@ -1,0 +1,1245 @@
+use crate::ast::{Only, Verdict};
+use crate::backend::{verdict_by_default, Backend, Build, Explore, Explorer, Target};
+use crate::{lexer, model, native, parser, sema};
+
+fn compile(source: &str) -> Result<(String, String), String> {
+    let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
+    let program = parser::parse(tokens).map_err(|e| e.to_string())?;
+    let native_program = program.for_build(Only::Native);
+    let (native_symbols, _) = sema::analyze(&native_program).map_err(|e| e.to_string())?;
+    let mut model_program = program.for_build(Only::Model);
+    let constraints = model_program.apply_model(None).map_err(|e| e.to_string())?;
+    let (symbols, infos) = sema::analyze(&model_program).map_err(|e| e.to_string())?;
+    let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, "test").map_err(|e| e.to_string())?;
+    Ok((native::standalone(&native_program, &native_symbols, "test"), model_rs))
+}
+
+fn compiles(source: &str) -> (String, String) {
+    compile(source).unwrap_or_else(|e| panic!("the program should compile: {e}"))
+}
+
+fn rejected(source: &str) -> String {
+    compile(source).expect_err("the program should be rejected")
+}
+
+fn rejected_with(source: &str, message: &str) {
+    let error = rejected(source);
+    assert!(error.contains(message), "expected `{message}` in: {error}");
+}
+
+#[test]
+fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_variants_as_features() {
+    let (native_rs, _) = compiles(
+        "variant loud;\nshared n: u64 = 0;\nproc p[i in 0..2] { let r: u64 = choose(0..u128::MAX) as u64; fetch n += 1 + r - r; }\n\
+         proc q { let v = load n until |v| v == 2; if loud { log!(\"loud {v}\"); } else { log!(\"quiet {v}\"); } }",
+    );
+    let dir = std::env::temp_dir().join(format!("dangerc-standalone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("test.rs");
+    std::fs::write(&source, &native_rs).unwrap();
+    for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
+        let output = dir.join(format!("test{}", variants.len()));
+        Build { source: &source, project_root: None, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, target_cpu: None, verdict: false, output: &output }
+            .run()
+            .unwrap();
+        let run = std::process::Command::new(&output).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+    }
+}
+
+#[test]
+fn aarch64_rattle_is_allowed_unproved_and_rejects_verdict() {
+    let source = std::path::Path::new("unused.rs");
+    for backend in [Backend::Rattle, Backend::RattleO3] {
+        let unproved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, target_cpu: None, verdict: false, output: source };
+        assert!(unproved.validate().is_ok());
+        let proved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: true, target_cpu: None, verdict: true, output: source };
+        assert!(proved.run().unwrap_err().contains("--verdict on aarch64"));
+    }
+    let foreign = if Target::host() == Target::X86_64 { Target::Aarch64 } else { Target::X86_64 };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, target_cpu: None, verdict: false, output: source };
+    assert!(rustc.run().unwrap_err().contains("builds for this machine only"));
+    assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));
+    assert!(Backend::parse("gcc").is_err());
+}
+
+#[test]
+fn a_release_build_for_x86_64_with_a_rattle_or_llvm_back_end_carries_a_verdict_and_rustc_gives_none() {
+    for backend in [Backend::Rattle, Backend::RattleO3, Backend::Llvm] {
+        assert!(verdict_by_default(backend, Target::X86_64, true));
+        assert!(!verdict_by_default(backend, Target::X86_64, false));
+    }
+    assert!(!verdict_by_default(Backend::Llvm, Target::Aarch64, true));
+    assert!(!verdict_by_default(Backend::Rustc, Target::X86_64, true));
+    let source = std::path::Path::new("unused.rs");
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None, verdict: true, output: source };
+    assert!(rustc.run().unwrap_err().contains("rustc gives no verdict"));
+}
+
+#[test]
+fn rattle_files_and_crate_dirs_are_accepted_and_reject_rustc() {
+    let dir = tempfile_dir("rattle-cli");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src").join("main.rt"), "fn main() {}\n").unwrap();
+
+    // Directory with src/main.rt is detected as a Rattle crate.
+    let inv_dir = crate::parse_args_from(["build", &dir.display().to_string()].into_iter().map(String::from)).unwrap();
+    let direct_dir = crate::direct_source_of(&inv_dir.file).unwrap();
+    assert!(direct_dir.is_rattle);
+    assert!(direct_dir.project_root.is_some());
+    assert!(direct_dir.source.ends_with("src/main.rt"));
+
+    // Direct .rt file under src/ detects the crate root and rejects --backend rustc.
+    let main_rt = dir.join("src").join("main.rt");
+    let inv_rustc = crate::parse_args_from(
+        ["build", &main_rt.display().to_string(), "--backend", "rustc"].into_iter().map(String::from),
+    )
+    .unwrap();
+    let direct_file = crate::direct_source_of(&inv_rustc.file).unwrap();
+    let err = crate::drive_direct_source(&inv_rustc, direct_file).unwrap_err();
+    assert!(err.contains("rustc cannot compile Rattle (.rt)"), "got: {err}");
+
+    // Standalone .rs file is accepted by danger build.
+    let hello_rs = dir.join("hello.rs");
+    std::fs::write(&hello_rs, "fn main() {}\n").unwrap();
+    let inv_rs = crate::parse_args_from(["build", &hello_rs.display().to_string()].into_iter().map(String::from)).unwrap();
+    let direct_rs = crate::direct_source_of(&inv_rs.file).unwrap();
+    assert!(!direct_rs.is_rattle);
+    assert!(direct_rs.project_root.is_none());
+    assert_eq!(direct_rs.crate_name, "hello");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_verdict_and_trust_deps_flags_are_validated() {
+    let dir = tempfile_dir("cargo-verdict-flags");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let inv = crate::parse_args_from(
+        ["build", &manifest.display().to_string(), "--backend", "llvm", "--verdict", "--trust-deps"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv.verdict, Some(true));
+    assert!(inv.trust_deps);
+
+    let inv_only_trust = crate::parse_args_from(
+        ["build", &manifest.display().to_string(), "--backend", "llvm", "--trust-deps"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let err = crate::drive_cargo(&inv_only_trust, manifest.clone()).unwrap_err();
+    assert!(err.contains("--trust-deps applies only with --verdict"), "got: {err}");
+
+    let inv_rustc_verdict = crate::parse_args_from(
+        ["build", &manifest.display().to_string(), "--backend", "rustc", "--verdict"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let err = crate::drive_cargo(&inv_rustc_verdict, manifest).unwrap_err();
+    assert!(err.contains("rustc gives no verdict"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("danger-test-{prefix}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+const MESSAGES: &str = "#[derive(Clone, Copy)]\nenum Msg { Ping, Pong }\n";
+const LINEAR: &str = "enum Job { Run { id: u64 }, Stop }\n";
+
+#[test]
+fn a_shared_atomic_read_outside_an_atomic_operation_is_rejected() {
+    rejected_with("shared x: u64 = 0;\nproc p { let y: u64 = x + 1; }", "shared `x` is used outside an atomic operation");
+}
+
+#[test]
+fn shared_state_that_is_neither_atomic_nor_locked_is_rejected() {
+    rejected_with("shared v: Vec<u64> = Vec::new();\nproc p { }", "shared state must be an atomic");
+}
+
+#[test]
+fn mutex_data_is_only_reachable_through_a_named_guard() {
+    rejected_with("shared m: Mutex<u64> = 0;\nproc p { let y: u64 = *m; }", "protected by its lock");
+    rejected_with("shared m: Mutex<u64> = 0;\nproc p { lock m { } }", "v3 names the guard");
+    compiles("shared m: Mutex<u64> = 0;\nproc p { lock g = m { *g += 1; } }");
+}
+
+#[test]
+fn aux_state_may_not_flow_into_real_code() {
+    rejected_with("aux g: u64 = 0;\nproc p { let y: u64 = g; }", "aux `g` is used by real code");
+}
+
+#[test]
+fn aux_code_may_not_assign_real_variables() {
+    rejected_with("shared x: u64 = 0;\nproc p { let mut y = load x; aux { y = 3; } }", "aux code assigns real variable `y`");
+}
+
+#[test]
+fn a_local_living_across_an_interleaving_point_needs_a_type_only_when_it_cannot_be_inferred() {
+    rejected_with("shared x: u64 = 0;\nproc p { let y = 1; store x = y; }", "`let y` needs a type");
+    compiles("shared x: u64 = 0;\nproc p { let y = load x; store x = y + 1; }");
+    compiles("shared x: u64 = 0;\nproc p { let r = cas x: 0 => 1; store x = 2; if r.is_ok() { } }");
+}
+
+#[test]
+fn leaving_a_lock_block_early_unlocks_it() {
+    let (native_rs, model_rs) = compiles("shared m: Mutex<u64> = 0;\nproc p { loop { lock g = m { if *g > 0 { break; } *g += 1; } } }");
+    assert_eq!(model_rs.matches("danger_rt::Pending::Unlock(0)").count(), 2, "the break and the block's end both unlock:\n{model_rs}");
+    assert!(native_rs.contains("__g.m.lock().unwrap()"));
+    assert!(!native_rs.contains("m__released"));
+}
+
+#[test]
+fn one_nested_wait_keeps_notifications_on_every_writer_of_its_mutex() {
+    let (rs, _) = compiles(
+        "shared m: Mutex<u64> = 0; shared other: Mutex<u64> = 0;
+         proc writer { lock g = m { *g += 1; } lock h = other { *h += 1; } }
+         proc reader { if true { lock x = m until *x > 0 { } } }",
+    );
+    assert_eq!(rs.matches("native::lock(&__g.m, &__g.m__released").count(), 2);
+    assert!(!rs.contains("other__released"));
+}
+
+#[test]
+fn without_defer_take_the_head_before_testing_guards() {
+    let (rs, _) = compiles(&format!(
+        "{MESSAGES}proc p mailbox<Msg> {{ receive {{ Msg::Ping if false => {{ }} _ => {{ }} }} }}"
+    ));
+    assert!(rs.contains("receive(__me, |_| true, None)"));
+    assert!(!rs.contains("peek(__m).clone()"));
+}
+
+#[test]
+fn aux_code_is_erased_from_the_native_build_and_kept_in_the_model() {
+    let (native_rs, model_rs) =
+        compiles("shared x: u64 = 0;\naux seen: u64 = 0;\nproc p { store x = 1; aux { seen += 1; } aux let before = seen; }");
+    assert!(!native_rs.contains("seen") && !native_rs.contains("before"), "native build mentions aux state:\n{native_rs}");
+    assert!(model_rs.contains("seen") && model_rs.contains("before"), "model build lost aux state");
+}
+
+#[test]
+fn every_atomic_operation_begins_a_step_and_local_code_joins_it() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { let a = load x; let b = a + 1; store x = b; }");
+    let boundaries = model_rs.matches("if !__first { break 'run Status::Ran; }").count();
+    assert_eq!(boundaries, 3, "entry, load and store should each start a step:\n{model_rs}");
+}
+
+#[test]
+fn operations_are_expressions_on_any_place() {
+    let (native_rs, model_rs) = compiles("shared x: [u64; 2] = [0, 0];\nproc p { if load x[0] + load x[1] == 0 { store x[1] = load x[0] + 1; } }");
+    assert!(native_rs.contains("__g.x[(0) as usize].load(std::sync::atomic::Ordering::SeqCst)"), "{native_rs}");
+    assert_eq!(model_rs.matches("if !__first { break 'run Status::Ran; }").count(), 5, "{model_rs}");
+}
+
+#[test]
+fn an_operation_after_a_short_circuit_is_rejected() {
+    rejected_with("shared x: u64 = 0;\nproc p { let b = true; if b && load x == 0 { } }", "follows `&&`, `||`, `|`, `?` or a closure, so it might not run");
+}
+
+#[test]
+fn model_only_and_native_only_items_go_to_their_own_build() {
+    let (native_rs, model_rs) = compiles("#[model] const N: usize = 2;\n#[native] const N: usize = 64;\nproc p { }");
+    assert!(native_rs.contains("const N : usize = 64"), "{native_rs}");
+    assert!(model_rs.contains("const N : usize = 2"), "{model_rs}");
+}
+
+#[test]
+fn a_model_block_sets_params_in_the_model_build_only() {
+    let (native_rs, model_rs) = compiles("param N: usize = 64;\nmodel { N = 2; }\nproc p { }");
+    assert!(native_rs.contains("pub const N: usize = 64;"), "{native_rs}");
+    assert!(model_rs.contains("pub const N: usize = 2;"), "{model_rs}");
+}
+
+#[test]
+fn a_model_constraint_reaches_the_checker() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nmodel { constraint x < 3; }\nproc p { loop { fetch x += 1; } }");
+    assert!(model_rs.contains("constraint 0") && model_rs.contains("x < 3"), "{model_rs}");
+}
+
+#[test]
+fn a_param_may_not_reach_a_const_or_a_type() {
+    rejected_with("param N: usize = 4;\nconst M: usize = N * 2;\nproc p { }", "differs between builds");
+    rejected_with("param N: usize = 4;\nfn f() -> [u64; N] { [0; N] }\nproc p { }", "is an array length in a type");
+    rejected_with("param N: usize = 4;\nparam M: usize = N;\nproc p { }", "reads another param");
+    compiles("param N: usize = 4;\nshared xs: [u64; N] = |k| k as u64;\nproc p { store xs[0] = 1; }");
+}
+
+#[test]
+fn a_variant_is_a_bool_selected_per_build() {
+    let (native_rs, model_rs) = compiles("variant fast;\nshared x: u64 = 0;\nproc p { if fast { store x = 1; } }\nexpect [fast] => pass;");
+    assert!(native_rs.contains("pub const fast: bool = cfg!(feature = \"fast\");"), "{native_rs}");
+    assert!(model_rs.contains("pub const fast: bool = cfg!(feature = \"fast\");"), "{model_rs}");
+    rejected_with("proc p { }\nexpect [slowly] => pass;", "which is not a `variant`");
+}
+
+#[test]
+fn v2_forms_are_rejected_with_their_v3_spelling() {
+    rejected_with("shared x: u64 = 0;\nproc p { if cfg!(feature = \"bug\") { } }", "is a variant in v3");
+    rejected_with("ghost g: u64 = 0;\nproc p { }", "`aux NAME: T = ..;`");
+    rejected_with("shared x: u64 = 0;\nproc p { ghost { } }", "is `aux {` in v3");
+    rejected_with(&format!("{MESSAGES}proc p mailbox<Msg> {{ send Msg::Ping to p; }}"), "is `send to TARGET: MESSAGE;` in v3");
+    rejected_with("shared x: u64 = 0;\nproc p { let v = fetch_add x, 1; }", "fetch S +=");
+    rejected_with("shared x: u64 = 0;\nproc p { }\nproperty q: x == 0 ~> x == 1;", "leads_to");
+    rejected_with("proc p mailbox(lossy) { }", "names its message type");
+}
+
+#[test]
+fn names_starting_with_two_underscores_are_reserved() {
+    rejected_with("proc p { let __x = 1; }", "reserved for the compiler");
+}
+
+#[test]
+fn cas_returns_a_result_and_emits_both_orderings() {
+    let (native_rs, model_rs) = compiles(
+        "shared x: u64 = 0;\nproc p { let a = cas@acqrel x: 0 => 1; let b = cas_weak@release/relaxed x: 1 => 2; aux { assert!(a.is_ok() || b.is_err()); } }",
+    );
+    assert!(
+        native_rs.contains("compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)"),
+        "one ordering implies the strongest failure ordering:\n{native_rs}"
+    );
+    assert!(native_rs.contains("compare_exchange_weak(1, 2, std::sync::atomic::Ordering::Release, std::sync::atomic::Ordering::Relaxed)"), "{native_rs}");
+    assert!(model_rs.contains("Ok(__old)") && model_rs.contains("Err(__seen)"), "{model_rs}");
+    assert!(model_rs.contains("__o.spurious = true"), "cas_weak may fail spuriously:\n{model_rs}");
+}
+
+#[test]
+fn every_ordering_is_emitted_exactly() {
+    let (native_rs, _) = compiles(
+        "shared x: u64 = 0;\nproc p { store@relaxed x = 1; store@release x = 2; let a = load@acquire x; let b = swap@acqrel x = a; let c = load@seqcst x; store x = b + c; }",
+    );
+    for ordering in ["Relaxed", "Release", "Acquire", "AcqRel", "SeqCst"] {
+        assert!(native_rs.contains(&format!("std::sync::atomic::Ordering::{ordering})")), "{ordering} missing:\n{native_rs}");
+    }
+}
+
+#[test]
+fn an_ordering_an_operation_cannot_have_is_rejected() {
+    rejected_with("shared x: u64 = 0;\nproc p { let a = load@release x; }", "a load cannot be `@release`");
+    rejected_with("shared x: u64 = 0;\nproc p { store@acquire x = 1; }", "a store cannot be `@acquire`");
+    rejected_with("shared x: u64 = 0;\nproc p { let a = cas@seqcst/release x: 0 => 1; }", "a `cas` cannot fail with `@release`");
+    rejected_with("shared x: u64 = 0;\nproc p { store@consume x = 1; }", "is not an ordering");
+    rejected_with("shared x: u64 = 0;\nproc p { store@relaxed/relaxed x = 1; }", "only `cas` takes two orderings");
+}
+
+#[test]
+fn fetch_add_and_sub_are_checked_for_overflow() {
+    let (native_rs, model_rs) = compiles("shared x: u64 = 0;\nproc p { let a = fetch x += 1; let b = fetch x -= 1; let c = fetch x |= 4; aux { assert!(a + b + c > 0); } }");
+    assert!(native_rs.contains("checked_add") && native_rs.contains("checked_sub"), "{native_rs}");
+    assert!(native_rs.contains("fetch_or(4"), "{native_rs}");
+    assert!(model_rs.contains("checked_add"), "{model_rs}");
+}
+
+#[test]
+fn a_weak_ordering_turns_on_the_robustness_test_unless_the_location_is_havoc() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store@relaxed x = 1; }");
+    assert!(model_rs.contains("__hb.access") && model_rs.contains("fn weak_orderings() -> bool { true }"), "{model_rs}");
+    let (_, model_rs) = compiles("#[model(havoc)]\nshared x: u64 = 0;\nproc p { store@relaxed x = 1; let v = load x; }");
+    assert!(!model_rs.contains("__hb"), "a havoc location is not tracked:\n{model_rs}");
+    assert!(model_rs.contains("__written"), "a havoc load returns any value ever written:\n{model_rs}");
+    rejected_with("#[model(havoc)]\nshared m: Mutex<u64> = 0;\nproc p { }", "applies to atomics");
+}
+
+#[test]
+fn a_message_no_arm_handles_is_a_failure_unless_deferred() {
+    let source = format!("{MESSAGES}proc p daemon mailbox<Msg> {{ receive {{ Msg::Ping => {{ }} defer Msg::Pong; }} }}");
+    let (native_rs, model_rs) = compiles(&source);
+    assert!(model_rs.contains("no arm handles"), "{model_rs}");
+    assert!(native_rs.contains("Msg :: Pong => false"), "a deferred message must stay queued natively:\n{native_rs}");
+}
+
+#[test]
+fn sends_are_typed_by_the_receivers_mailbox() {
+    let (native_rs, model_rs) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{ send to p: Msg::Ping; send to me: Msg::Pong; }}"));
+    for rs in [&native_rs, &model_rs] {
+        assert!(rs.contains("fn __addressed<M: __Envelope>(to: danger_rt::Pid<M>, message: M)"), "{rs}");
+        assert!(rs.contains("pub fn p() -> danger_rt::Pid<Msg>"), "{rs}");
+    }
+}
+
+#[test]
+fn receiving_or_sending_needs_a_mailbox() {
+    rejected_with(&format!("{MESSAGES}proc p {{ receive {{ Msg::Ping => {{ }} }} }}"), "needs a mailbox");
+    rejected_with(&format!("{MESSAGES}proc p mailbox<Msg> {{ send to q: Msg::Ping; }}\nproc q {{ }}"), "has no mailbox");
+}
+
+#[test]
+fn a_reply_type_makes_from_a_pid_and_binds_its_senders() {
+    let source = format!(
+        "{MESSAGES}#[derive(Clone, Copy)]\nenum Ack {{ Done }}\nproc server daemon mailbox<Msg, reply Ack> {{ receive {{ Msg::Ping from c => {{ send to c: Ack::Done; }} Msg::Pong => {{ }} }} }}\nproc client mailbox<Ack> {{ send to server: Msg::Ping; receive {{ Ack::Done => {{ }} }} }}"
+    );
+    let (_, model_rs) = compiles(&source);
+    assert!(model_rs.contains("let c: danger_rt::Pid<Ack> = danger_rt::Pid::new(__from);"), "{model_rs}");
+    rejected_with(
+        &format!("{MESSAGES}#[derive(Clone, Copy)]\nenum Ack {{ Done }}\nproc server daemon mailbox<Msg, reply Ack> {{ }}\nproc client mailbox<Msg> {{ send to server: Msg::Ping; }}"),
+        "whose senders must receive its replies",
+    );
+}
+
+#[test]
+fn the_sender_of_a_message_in_an_unordered_mailbox_is_unknown() {
+    rejected_with(&format!("{MESSAGES}proc p mailbox<Msg>(unordered) {{ receive {{ Msg::Ping from s => {{ }} }} }}"), "`from` needs the sender");
+}
+
+#[test]
+fn a_lossy_mailbox_needs_a_droppable_message() {
+    rejected_with(&format!("{LINEAR}proc p daemon mailbox<Job>(lossy) {{ }}"), "is linear: derive `Copy` or implement `Drop`");
+    compiles(&format!("{MESSAGES}proc p daemon mailbox<Msg>(lossy) {{ }}"));
+}
+
+#[test]
+fn an_arm_on_a_linear_message_may_not_discard_fields() {
+    rejected_with(&format!("{LINEAR}proc p daemon mailbox<Job> {{ receive {{ Job::Run {{ .. }} => {{ }} Job::Stop => {{ }} }} }}"), "is linear");
+    rejected_with(&format!("{LINEAR}proc p daemon mailbox<Job> {{ receive {{ Job::Run {{ id: _ }} => {{ }} Job::Stop => {{ }} }} }}"), "is linear");
+    compiles(&format!("{LINEAR}proc p daemon mailbox<Job> {{ receive {{ Job::Run {{ id }} => {{ }} Job::Stop => {{ }} }} }}"));
+}
+
+#[test]
+fn linear_messages_left_queued_are_reported_as_a_leak() {
+    let (_, model_rs) = compiles(&format!("{LINEAR}{MESSAGES}proc p daemon mailbox<Job> {{ }}\nproc q mailbox<Msg> {{ send to p: Job::Stop; }}"));
+    assert!(model_rs.contains("__Message::__0(_) => true, __Message::__1(_) => false"), "Job is linear and Msg is not:\n{model_rs}");
+    assert!(model_rs.contains("fn leaked(s: &State)"), "{model_rs}");
+}
+
+#[test]
+fn nested_locks_must_descend_in_level() {
+    let header = "shared a: Mutex<u64> level 2 = 0;\nshared b: Mutex<u64> level 1 = 0;\nshared c: Mutex<u64> = 0;\n";
+    compiles(&format!("{header}proc p {{ lock x = a {{ lock y = b {{ *y += *x; }} }} }}"));
+    rejected_with(&format!("{header}proc p {{ lock y = b {{ lock x = a {{ *y += *x; }} }} }}"), "a nested lock must have a strictly lower level");
+    rejected_with(&format!("{header}proc p {{ lock x = a {{ lock z = c {{ *z += *x; }} }} }}"), "has no level, and is taken while holding");
+    rejected_with(&format!("{header}proc p {{ lock x = a {{ lock y = a {{ }} }} }}"), "already locked here");
+    rejected_with("shared x: u64 level 1 = 0;\nproc p { }", "only a `Mutex` has a level");
+}
+
+#[test]
+fn a_leveled_lock_is_not_held_across_a_blocking_step() {
+    let header = format!("{MESSAGES}shared a: Mutex<u64> level 1 = 0;\nshared x: u64 = 0;\n");
+    rejected_with(&format!("{header}proc p mailbox<Msg> {{ lock g = a {{ receive {{ Msg::Ping => {{ }} Msg::Pong => {{ }} }} }} }}"), "a leveled lock");
+    rejected_with(&format!("{header}proc p {{ lock g = a {{ let v = load x until |v| v > 0; }} }}"), "a leveled lock");
+}
+
+#[test]
+fn total_code_takes_only_leveled_locks_and_handles_every_message() {
+    let header = format!("{MESSAGES}shared c: Mutex<u64> = 0;\n");
+    rejected_with(&format!("{header}#[total]\nproc p {{ lock g = c {{ }} }}"), "which has no level");
+    rejected_with(&format!("{header}#[total]\nproc p mailbox<Msg> {{ receive {{ Msg::Ping => {{ }} }} }}"), "Pong");
+    compiles(&format!("{header}#[total]\nproc p mailbox<Msg> {{ receive {{ Msg::Ping => {{ }} Msg::Pong => {{ }} }} }}"));
+}
+
+#[test]
+fn start_wakes_a_dormant_process_once() {
+    let (native_rs, model_rs) = compiles("proc w[k in 0..2] dormant { }\nproc boss { start w[1]; }");
+    assert!(native_rs.contains("__gates.wait(__me);") && native_rs.contains("__gates.open(pid::w((1) as usize).index(), \"w\");"), "{native_rs}");
+    assert!(model_rs.contains("was started twice"), "{model_rs}");
+    rejected_with("proc w { }\nproc boss { start w; }", "only a `dormant` process is started");
+    rejected_with("proc w[k in 0..2] dormant { }\nproc boss { start w; }", "member");
+}
+
+#[test]
+fn handler_contracts_and_machine_laws_are_checked_in_the_model() {
+    let source = format!(
+        "{MESSAGES}machine m daemon mailbox<Msg> {{\n var n: u64 = 0;\n ghost bounded: {{ n ≤ 10 }};\n start state A {{\n  on Msg::Ping requires {{ n < 10 }} ensures grows {{ n.old < n.new }} => {{ n += 1; }}\n  on Msg::Pong => {{ }}\n }}\n}}"
+    );
+    let (native_rs, model_rs) = compiles(&source);
+    assert!(model_rs.contains("grows") && model_rs.contains("bounded") && model_rs.contains("__old_n"), "{model_rs}");
+    assert!(model_rs.contains("__old_n = Default :: default ( ) ;"), "a checked snapshot is forgotten, so it does not split states:\n{model_rs}");
+    assert!(!native_rs.contains("__old_n"), "contracts are model-only:\n{native_rs}");
+    rejected_with(&format!("{MESSAGES}machine m daemon mailbox<Msg> {{ var n: u64 = 0; start state A {{ on Msg::Ping requires {{ n.old < 1 }} => {{ }} }} }}"), "cannot read `.old`");
+}
+
+#[test]
+fn a_loop_measure_must_decrease() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { let mut n: u64 = 3; while n > 0 invariant { n ≤ 3 } measure { n } { store x = n; n -= 1; } }");
+    assert!(model_rs.contains("__dg_measure_"), "{model_rs}");
+}
+
+#[test]
+fn eventually_always_is_a_persistence_property() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store x = 1; }\nproperty settles: eventually always x == 1;");
+    assert!(model_rs.contains("fn persistence()") && model_rs.contains("\"settles\""), "{model_rs}");
+}
+
+#[test]
+fn fairness_items_name_procs() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store x = 1; }\nfair strong p;");
+    assert!(model_rs.contains("fn is_strong(pid: usize) -> bool {\n        if pid >= pid::base_p()"), "{model_rs}");
+    rejected_with("proc p { }\nfair weak q;", "no proc or machine named `q`");
+}
+
+#[test]
+fn an_aligned_shared_item_gets_its_own_cache_line_natively() {
+    let (native_rs, _) = compiles("#[align(64)]\nshared x: u64 = 0;\nproc p { store x = 1; }");
+    assert!(native_rs.contains("#[repr(align(64))]") && native_rs.contains("__g.x.0.store"), "{native_rs}");
+    rejected_with("#[align(48)]\nshared x: u64 = 0;\nproc p { }", "power of two");
+}
+
+#[test]
+fn let_without_mut_is_immutable_natively() {
+    let (native_rs, _) = compiles("shared x: u64 = 0;\nproc p { let a = load x; let mut b = a; b += 1; store x = b; }");
+    assert!(native_rs.contains("let a = ") && native_rs.contains("let mut b = "), "{native_rs}");
+}
+
+#[test]
+fn the_race_verdict_needs_unsafe_cells_the_prototype_lacks() {
+    rejected_with("proc p { }\nexpect [] => race;", "`race` needs an `unsafe` cell");
+}
+
+#[test]
+fn a_transition_may_not_read_process_state() {
+    rejected_with("shared x: u64 = 0;\nproc p { store x = 1; }\ntransition t: p[0].done();", "may read only shared and aux state");
+}
+
+#[test]
+fn forall_and_labels_are_sugar_for_iterators_and_label_methods() {
+    let tokens = lexer::lex("forall n in node { !n.active } && w[0].at(cs)").unwrap();
+    let rewritten = lexer::render(&crate::sugar::quantify(&tokens).unwrap());
+    assert_eq!(rewritten, "( node ) . into_iter ( ) . all ( | n | { ! n . active } ) && w [ 0 ] . at_cs ( )");
+}
+
+#[test]
+fn clause_symbols_become_rust_operators() {
+    let tokens = lexer::lex("a ≤ b ∧ ¬c ⇒ x.old ≠ x.new").unwrap();
+    let mut olds = Vec::new();
+    let rewritten = lexer::render(&crate::sugar::clause_expr(&tokens, &mut olds).unwrap());
+    assert_eq!(rewritten, "! ( a <= b && ! c ) || ( __old_x != x )");
+    assert_eq!(olds, ["x"]);
+}
+
+#[test]
+fn goto_must_end_its_block() {
+    rejected_with(
+        &format!("{MESSAGES}machine m daemon mailbox<Msg> {{ start state A {{ on Msg::Ping => {{ goto B; send to m: Msg::Pong; }} }} state B {{ }} }}"),
+        "must be the last statement",
+    );
+}
+
+#[test]
+fn a_machine_needs_a_start_state() {
+    rejected_with(&format!("{MESSAGES}machine m mailbox<Msg> {{ state A {{ on Msg::Ping => {{ }} }} }}"), "needs a `start state`");
+}
+
+#[test]
+fn a_refinement_maps_every_spec_variable() {
+    rejected_with(
+        "aux g: u64 = 0;\nproc p { }\nspec S { var a: u64 = 0; var b: u64 = 0; action go() { a += 1; } }\nrefines S { a: g }",
+        "must map `b`",
+    );
+}
+
+#[test]
+fn a_waiting_load_names_its_value() {
+    rejected_with("shared x: u64 = 0;\nproc p { load x until x > 0; }", "names the loaded value");
+}
+
+#[test]
+fn the_panic_setting_opens_the_file_and_may_panic_needs_it() {
+    let tokens = crate::lexer::lex("#![panic(unwind)]\n#[may_panic]\nproc p { }\nexpect [] => barrier;").unwrap();
+    let program = crate::parser::parse(tokens).unwrap();
+    assert!(program.unwinds);
+    assert!(program.procs[0].may_panic);
+    assert_eq!(program.expectations[0].verdict, crate::ast::Verdict::Barrier);
+    rejected_with("#[may_panic]\nproc p { }", "needs `#![panic(unwind)]`");
+    rejected_with("#![panic(unwind)]\n#[total]\n#[may_panic]\nproc p { }", "takes no `#[may_panic]`");
+    rejected_with("#![panic(sometimes)]\nproc p { }", "the panic setting is");
+}
+
+#[test]
+fn panicked_reads_as_a_method_of_the_process() {
+    let tokens = lexer::lex("panicked(worker[i + 1]) || !panicked(p)").unwrap();
+    let rewritten = lexer::render(&crate::sugar::quantify(&tokens).unwrap());
+    assert!(rewritten.matches(". panicked ( )").count() == 2 && rewritten.starts_with("( worker ["), "{rewritten}");
+}
+
+#[test]
+fn native_worker_pairs_have_constant_indices_and_no_unused_runtime_tables() {
+    let (pair, _) = compiles("proc worker[i in 0..2] { let x = i; }");
+    for k in 0..2 {
+        assert!(pair.contains(&format!("(0) as usize + {k}usize)")));
+    }
+    assert!(!pair.contains("Mailboxes::new("));
+    assert!(!pair.contains("Gates::new("));
+    let (other, _) = compiles("proc worker[i in 1..3] { let x = i; }");
+    assert!(other.contains("for k in 0..pid::count_worker()"));
+}
+
+#[test]
+fn direct_repeated_payload_requires_only_in_bounds_copies() {
+    let source = "enum Packet { Bytes(Vec<u16>) }
+        proc p mailbox<Packet> {
+            let mut sum: u64 = 0;
+            for i in 0u64..2 {
+                send to p: Packet::Bytes(vec![i as u16; 1_024]);
+                receive { Packet::Bytes(buf) => {
+                    aux { assert!(buf[0] == i as u16); }
+                    sum += buf[0] as u64;
+                    sum ^= buf[1023] as u64;
+                } }
+            }
+        }";
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("let __dg_repeated: u16 = i as u16;"));
+    assert!(rs.contains("sum += __dg_repeated as u64;"));
+    assert!(rs.contains("sum ^= __dg_repeated as u64;"));
+    assert!(rs.contains("match Some((__me, __pending))"));
+    assert!(!model.contains("__dg_repeated"));
+    for other in [
+        source.replace("1_024", "0"),
+        source.replace("1023", "1024"),
+        source.replace("1023", "i as usize"),
+        source.replace("sum += buf[0] as u64;", "let p = &buf[0];"),
+        source.replace("sum ^= buf[1023] as u64;", "drop(buf);"),
+        source.replace("buf[0] as u64", "buf.len() as u64"),
+        source.replace("Bytes(buf) =>", "Bytes(buf) if true =>"),
+        source.replace("vec![i as u16; 1_024]", "vec![0u16, 1u16]"),
+        source.replace("i as u16; 1_024", "side_effect(); 1_024"),
+        format!("{source} proc q {{ send to p: Packet::Bytes(vec![1; 1024]); }}"),
+    ] {
+        let (native, _) = compiles(&other);
+        assert!(!native.contains("__dg_repeated"), "{other}");
+    }
+}
+
+#[test]
+fn private_inbox_requires_exclusive_sends_and_no_selective_waits() {
+    let inbox = "proc p mailbox<Msg> { send to p: Msg::Ping; receive { Msg::Ping => {} } }";
+    let (direct, _) = compiles(&format!("{MESSAGES}{inbox}"));
+    assert!(direct.contains("match Some((__me, __pending))"));
+    assert!(!direct.contains("Mailboxes::new("));
+    let (local, _) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{
+        send to p: Msg::Ping;
+        send to p: Msg::Pong;
+        receive {{ Msg::Ping => {{}} }}
+    }}"));
+    assert!(local.contains("__inbox.push_back((__me, __message))"));
+    assert!(local.contains("__inbox.pop_front().or_else(|| __mailboxes.receive"));
+    for other in [
+        "proc q { if true { send to p: Msg::Pong; } }",
+        "proc q { let to: Pid<Msg> = pid::p(); send to to: Msg::Ping; }",
+    ] {
+        let (shared, _) = compiles(&format!("{MESSAGES}{inbox}{other}"));
+        assert!(shared.contains("native::Streams::new("));
+        assert!(shared.contains("__mailboxes.send_fifo("));
+        assert!(shared.contains("__mailboxes.receive_fifo("));
+        if other.contains("let to") {
+            assert!(shared.contains("__mailboxes.send(__to"));
+        }
+    }
+    let (selective, _) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{
+        send to p: Msg::Ping;
+        receive {{ Msg::Ping => {{}} defer Msg::Pong; }}
+    }}"));
+    assert!(!selective.contains("__inbox."));
+    assert!(!selective.contains("native::Streams::new("));
+}
+
+#[test]
+fn a_single_selective_or_timed_site_rules_out_batching_for_the_whole_inbox() {
+    for fallback in [
+        "receive { Msg::Ping => {} defer Msg::Pong; }",
+        "receive { Msg::Ping => {} else => {} }",
+    ] {
+        let (rs, _) = compiles(&format!("{MESSAGES}
+            proc source {{ send to p: Msg::Pong; }}
+            proc p mailbox<Msg> {{
+                receive {{ _ => {{}} }}
+                if true {{ {fallback} }}
+            }}"));
+        assert!(rs.contains("__mailboxes.send("));
+        assert!(!rs.contains("__mailboxes.send_fifo("));
+        assert!(!rs.contains("__mailboxes.receive_fifo("));
+    }
+}
+
+#[test]
+fn only_single_owner_unconditional_range_locks_can_span_iterations() {
+    let body = "for i in 0..COUNT { lock n = count { *n += 1; } }";
+    let shared = "param COUNT: u64 = 3; shared count: Mutex<u64> = 0;";
+    let (fast, model) = compiles(&format!("{shared} proc p {{ {body} }}"));
+    assert!(fast.contains("let mut __held = __g.count.lock().unwrap();"));
+    assert!(fast.contains("__scope.as_deref_mut()"));
+    assert!(model.contains("danger_rt::Pending::Unlock(0)"));
+    for source in [
+        format!("{shared} proc p[k in 0..2] {{ {body} }}"),
+        format!("{shared} proc p {{ {body} }} proc q {{ if true {{ lock n = count {{ }} }} }}"),
+        format!("{shared} proc p {{ {body} lock n = count until *n > 0 {{ }} }}"),
+        format!("#![panic(unwind)]\n{shared} proc p {{ {body} }}"),
+    ] {
+        let (native, _) = compiles(&source);
+        assert!(!native.contains("__range"), "{source}");
+    }
+}
+
+#[test]
+fn pause_only_after_all_poll_exits_fail() {
+    let probe = |body: &str| {
+        let (rs, _) = compiles(&format!("shared a: bool = false; shared b: bool = false;
+            proc p {{ loop {{ {body} }} }}"));
+        rs.split("fn main()").next().unwrap().to_owned()
+    };
+    let first = "if load a { break; }";
+    let both = format!("{first} if !load b {{ break; }}");
+    let rs = probe(&both);
+    let (x86, arm) = rs.split_once("#[cfg(target_arch = \"aarch64\")]").unwrap();
+    assert_eq!(x86.matches("spin_loop()").count(), 7);
+    assert_eq!(arm.matches("spin_loop()").count(), 1);
+    assert!(arm.trim_start().starts_with("{ std::hint::spin_loop(); }"));
+    assert!(rs.contains("if __dg_retries >= 4"));
+    assert!(rs.contains("else { __dg_retries += 1; }"));
+    assert!(rs.contains("let mut __dg_retries = 0u8;"));
+    assert!(rs.rfind("break;").unwrap() < rs.find("spin_loop()").unwrap());
+    assert!(!probe(first).contains("spin_loop()"));
+    assert!(!probe(&format!("{both} store a = true;")).contains("spin_loop()"));
+}
+
+#[test]
+fn reduce_only_a_complete_run_of_unused_increments() {
+    let source = include_str!("../../../bench/agent/counter/counter.dg");
+    let (native, model) = compiles(source);
+    assert!(native.contains("!cfg!(debug_assertions) && !racy"));
+    assert!(native.contains("if ROUNDS != 0 { __g.count.fetch_add(ROUNDS,"));
+    assert!(!model.contains("fetch_add(ROUNDS,"));
+    for other in ["fetch count += 2;", "fetch count += 1; store count = 3;", "let old = fetch count += 1;"] {
+        assert!(!compiles(&source.replace("fetch count += 1;", other)).0.contains("fetch_add(ROUNDS,"));
+    }
+}
+
+#[test]
+fn precompute_closed_integer_folds_only() {
+    let src = "param LEN: u64 = 4;
+        fn total(base: u64) -> u64 {
+            let mut sum = base;
+            for pos in 0..LEN { sum = sum + pos; }
+            sum
+        }
+        proc p[k in 2..5] { let value = total(k as u64); }";
+    let (rs, model) = compiles(src);
+    assert!(rs.contains("2u64 => 8u64, 3u64 => 9u64, 4u64 => 10u64,"));
+    assert!(rs.contains("__dg_arg => total(__dg_arg)"));
+    assert!(!model.contains("__dg_arg"));
+    let empty = compiles(&src.replace("= 4;", "= 0;")).0;
+    assert!(empty.contains("2u64 => 2u64,"));
+    for expr in ["sum % 0", "sum + 18446744073709551615", "sum.rotate_left(1)", "sum + pos * 2"] {
+        assert!(!compiles(&src.replace("sum + pos", expr)).0.contains("__dg_arg"));
+    }
+    let wrapped = compiles(&src.replace("sum + pos", "sum.wrapping_sub(1)")).0;
+    assert!(wrapped.contains("2u64 => 18446744073709551614u64"));
+}
+
+#[test]
+fn bulk_send_only_for_pure_fifo_producers() {
+    let source = include_str!("../../../bench/native/stream.dg");
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("__mailboxes.send_fifo("));
+    assert!(rs.contains("__dg_next(__mailboxes, __me, &mut __inbox)"));
+    assert!(!rs.contains("__mailboxes.send_batch("));
+    assert!(!model.contains("__dg_next"));
+    assert!(!model.contains("send_batch("));
+    for change in [
+        source.replace("proc producer {", "proc producer[k in 0..2] {"),
+        format!("{source}\nproc p {{ if true {{ send to consumer: Item::Value(3); }} }}"),
+        format!("{source}\nproc p {{ let to: Pid<Item> = pid::consumer(); send to to: Item::Value(3); }}"),
+        source.replace("log!(", "send to consumer: Item::Value(0); log!("),
+    ] {
+        let native = compiles(&change).0;
+        assert!(native.contains("__mailboxes.send_batch("));
+        assert!(!native.contains("__dg_next"));
+    }
+    for change in [source.replace("Value(i)", "Value(i + 1)"),
+                   source.replace("proc producer {", "proc producer { let extra: u64 = 1;"),
+                   source.replace("mailbox<Item>", "mailbox<Item>(unordered)")] {
+        let native = compiles(&change).0;
+        assert!(!native.contains("__mailboxes.send_batch("));
+        assert!(!native.contains("__dg_next"));
+    }
+}
+
+#[test]
+fn a_range_preserves_the_actual_sender_across_receive_sites() {
+    let (source, _) = compiles(r#"
+        param first: u64 = 4;
+        enum Packet { Seq(u64) }
+        proc reader mailbox<Packet> {
+            receive { Packet::Seq(x) from who => { log!("start {who:?} {x}"); } }
+            for j in 1..first {
+                receive { Packet::Seq(x) from who => { log!("more {who:?} {x}"); } }
+            }
+        }
+        proc writer { for value in 0..first { send to reader: Packet::Seq(value); } }
+        expect [] => pass;
+    "#);
+    assert_eq!(source.matches("__dg_next(__mailboxes, __me, &mut __inbox)").count(), 2);
+    let dir = tempfile_dir("range");
+    let input = dir.join("range.rs");
+    let output = dir.join(format!("range{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&input, source).unwrap();
+    Build {
+        source: &input, project_root: None, crate_name: "range", variants: &[],
+        backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None,
+        verdict: false, output: &output,
+    }.run().unwrap();
+    let run = std::process::Command::new(&output).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout),
+        "start sender 1 0\nmore sender 1 1\nmore sender 1 2\nmore sender 1 3\n");
+}
+
+#[test]
+fn explorer_flag_parses_and_validates_for_check_and_test() {
+    assert_eq!(Explorer::parse("prototype"), Ok(Explorer::Prototype));
+    assert_eq!(Explorer::parse("mir"), Ok(Explorer::Mir));
+    assert_eq!(Explorer::parse("local").unwrap(), Explorer::Prototype);
+    assert!(Explorer::parse("bogus").unwrap_err().contains("use local (prototype) or mir"));
+
+    let inv_default = crate::parse_args_from(["check", "examples/peterson.dg"].into_iter().map(String::from)).unwrap();
+    assert_eq!(inv_default.explorer, None);
+
+    let inv_proto = crate::parse_args_from(
+        ["check", "examples/peterson.dg", "--explorer", "prototype"].into_iter().map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv_proto.explorer, Some(Explorer::Prototype));
+
+    let inv_mir = crate::parse_args_from(
+        [
+            "check",
+            "examples/peterson.dg",
+            "--explorer",
+            "mir",
+            "--variant",
+            "bug",
+            "--model",
+            "small",
+            "--spec",
+            "S",
+            "--fine",
+            "--",
+            "--max-states",
+            "5000",
+            "--sequential",
+            "--no-liveness",
+        ]
+        .into_iter()
+        .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv_mir.explorer, Some(Explorer::Mir));
+    assert_eq!(inv_mir.variants, vec!["bug"]);
+    assert_eq!(inv_mir.model.as_deref(), Some("small"));
+    assert_eq!(inv_mir.spec.as_deref(), Some("S"));
+    assert!(inv_mir.fine);
+    assert_eq!(inv_mir.passthrough, vec!["--max-states", "5000", "--sequential", "--no-liveness"]);
+
+    let inv_test = crate::parse_args_from(
+        ["test", "examples/peterson.dg", "--explorer", "mir", "--quick", "--", "--sequential"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv_test.explorer, Some(Explorer::Mir));
+    assert!(inv_test.quick);
+    assert_eq!(inv_test.passthrough, vec!["--sequential"]);
+
+    let err_build = crate::parse_args_from(
+        ["build", "examples/peterson.dg", "--explorer", "mir"].into_iter().map(String::from),
+    )
+    .err()
+    .unwrap();
+    assert!(err_build.contains("--explorer applies only to"), "got: {err_build}");
+
+    let err_bad = crate::parse_args_from(
+        ["check", "examples/peterson.dg", "--explorer", "bogus"].into_iter().map(String::from),
+    )
+    .err()
+    .unwrap();
+    assert!(err_bad.contains("no explorer bogus"), "got: {err_bad}");
+}
+
+#[test]
+fn check_accepts_rattle_files_and_crate_dirs_and_validates_options() {
+    let dir = tempfile_dir("rattle-check-cli");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let main_rt = dir.join("src").join("main.rt");
+    std::fs::write(&main_rt, "fn main() {}\n").unwrap();
+    let standalone_rt = dir.join("solo.rt");
+    std::fs::write(&standalone_rt, "fn main() {}\n").unwrap();
+    let standalone_rs = dir.join("solo.rs");
+    std::fs::write(&standalone_rs, "fn main() {}\n").unwrap();
+
+    // Directory with src/main.rt is accepted by `danger check`.
+    let inv_dir = crate::parse_args_from(
+        ["check", &dir.display().to_string(), "--", "--max-states", "1000", "--sequential"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let direct_dir = crate::direct_source_of(&inv_dir.file).unwrap();
+    assert!(direct_dir.is_rattle);
+    assert!(direct_dir.project_root.is_some());
+    assert_eq!(inv_dir.passthrough, vec!["--max-states", "1000", "--sequential"]);
+
+    // Direct .rt file is accepted by `danger check`.
+    let inv_rt = crate::parse_args_from(
+        ["check", &standalone_rt.display().to_string(), "--fine"].into_iter().map(String::from),
+    )
+    .unwrap();
+    assert!(inv_rt.fine);
+    assert!(crate::direct_source_of(&inv_rt.file).unwrap().is_rattle);
+
+    // Passing `--explorer prototype` on a .rt file is rejected cleanly.
+    let inv_rt_proto = crate::parse_args_from(
+        ["check", &main_rt.display().to_string(), "--explorer", "prototype"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let direct_rt = crate::direct_source_of(&inv_rt_proto.file).unwrap();
+    let err = crate::drive_direct_source(&inv_rt_proto, direct_rt).unwrap_err();
+    assert!(err.contains("prototype explorer checks .dg files only"), "got: {err}");
+
+    // Passing `--model` on a .rt file is rejected cleanly.
+    let inv_rt_model = crate::parse_args_from(
+        ["check", &main_rt.display().to_string(), "--model", "small"].into_iter().map(String::from),
+    )
+    .unwrap();
+    let direct_rt = crate::direct_source_of(&inv_rt_model.file).unwrap();
+    let err = crate::drive_direct_source(&inv_rt_model, direct_rt).unwrap_err();
+    assert!(err.contains("--model and --spec apply only to .dg files"), "got: {err}");
+
+    // Standalone files type-check with rustc unless explicitly explored.
+    let inv = crate::parse_args_from(["check", &standalone_rs.display().to_string()].into_iter().map(String::from)).unwrap();
+    assert_eq!(inv.explorer, None);
+    assert!(!crate::direct_source_of(&inv.file).unwrap().is_rattle);
+
+    // .rt file is rejected by `danger test`.
+    let err_test_rt = crate::parse_args_from(["test", &main_rt.display().to_string()].into_iter().map(String::from))
+        .err()
+        .unwrap();
+    assert!(err_test_rt.contains("`danger test` takes a .dg file"), "got: {err_test_rt}");
+
+    // A Rust-only Cargo package has no standalone Danger model to explore.
+    let cargo_dir = tempfile_dir("cargo-check-explorer");
+    let manifest = cargo_dir.join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let inv_cargo = crate::parse_args_from(
+        ["check", &manifest.display().to_string(), "--explorer", "prototype"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let err_cargo = crate::drive_cargo(&inv_cargo, manifest).unwrap_err();
+    assert!(err_cargo.contains("No .dg models") && err_cargo.contains("danger check --explorer mir"), "got: {err_cargo}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cargo_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mir_startup_requires_model_options_even_when_the_probe_exits_normally() {
+    let dir = tempfile_dir("model-options");
+    let run = dir.join("run");
+    let err = dir.join("err");
+    let script = crate::backend::LIBRARY_SCRIPT;
+    let start = script.find("danger_model_options() {").unwrap();
+    let body = &script[start..script[start..].find("\n}").unwrap() + start + 2];
+    let probe = || {
+        std::process::Command::new("bash")
+            .args(["-c", &format!("set -euo pipefail\n{body}\nopts=$(danger_model_options run err)\necho \"$opts\""), "probe"])
+            .current_dir(&dir).output().unwrap()
+    };
+    std::fs::write(&run, "RESULT: PASS\n").unwrap();
+    std::fs::write(&err, "").unwrap();
+    let empty = probe();
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("did not report model options"));
+    let flags = "--invariant a --leads-to p,q --fair A,B";
+    for (stream, other) in [(&run, &err), (&err, &run)] {
+        std::fs::write(other, "").unwrap();
+        std::fs::write(stream, format!("  its stderr:\ndanger: explore {flags}\n")).unwrap();
+        let found = probe();
+        assert!(found.status.success(), "{found:?}");
+        assert_eq!(String::from_utf8(found.stdout).unwrap().trim(), flags);
+    }
+}
+
+#[test]
+fn explore_script_wires_flags_for_dg_and_rattle() {
+    let dir = tempfile_dir("explore-script");
+    let dg = dir.join("peterson.dg");
+    std::fs::write(&dg, "proc p {}\n").unwrap();
+    let rt = dir.join("hello.rt");
+    std::fs::write(&rt, "fn main() {}\n").unwrap();
+
+    let dg_script = Explore {
+        source: &dg,
+        project_root: None,
+        crate_name: "peterson",
+        danger_model: true,
+        unwinds: true,
+        edition: "2021",
+        variants: &["bug".to_string()],
+        model: Some("small"),
+        spec: Some("Spec"),
+        fine: true,
+        passthrough: &[
+            "--max-states".to_string(),
+            "1234".to_string(),
+            "--sequential".to_string(),
+            "--no-liveness".to_string(),
+        ],
+        stream: true,
+    }
+    .build_script()
+    .unwrap();
+    assert!(dg_script.contains("unwinds=1\npanic_options=(--panic unwind)"));
+    assert!(dg_script.contains("\"$rattle\" mir --panic unwind "));
+    assert_eq!(dg_script.matches("interpret --explore --panic unwind ").count(), 2);
+    assert!(dg_script.contains("'--danger-model'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/2021'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/bug'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/small'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/danger_spec_Spec'"), "{dg_script}");
+    assert!(dg_script.contains("'--fine'"), "{dg_script}");
+    assert!(dg_script.contains("'--max-states' '1234'"), "{dg_script}");
+    assert!(dg_script.contains("'--sequential'"), "{dg_script}");
+    assert!(!dg_script.contains("'--no-liveness'"), "--no-liveness must be translated, not passed raw:\n{dg_script}");
+    assert!(dg_script.contains("s/--leads-to"), "{dg_script}");
+    assert_eq!(dg_script.matches("'--max-states'").count(), 1, "{dg_script}");
+
+    let rt_script = Explore {
+        source: &rt,
+        project_root: None,
+        crate_name: "hello",
+        danger_model: false,
+        unwinds: false,
+        edition: "2021",
+        variants: &[],
+        model: None,
+        spec: None,
+        fine: false,
+        passthrough: &[],
+        stream: true,
+    }
+    .build_script()
+    .unwrap();
+    assert!(rt_script.contains("unwinds=\npanic_options=()"));
+    assert!(!rt_script.contains("'--danger-model'"), "{rt_script}");
+    assert!(!rt_script.contains("explore_opts=$(danger_model_options"), "{rt_script}");
+    assert!(dg_script.contains("--replay 0 --model-heap"), "{dg_script}");
+    assert!(dg_script.contains("explore_opts=$(danger_model_options"), "{dg_script}");
+    assert!(rt_script.contains("$rattle_help == *--model-heap*"), "{rt_script}");
+    assert!(rt_script.contains("'--model-heap'"), "{rt_script}");
+    assert!(!rt_script.contains("--max-states"), "{rt_script}");
+
+    let rt_no_heap = Explore {
+        source: &rt,
+        project_root: None,
+        crate_name: "hello",
+        danger_model: false,
+        unwinds: false,
+        edition: "2021",
+        variants: &[],
+        model: None,
+        spec: None,
+        fine: false,
+        passthrough: &["--no-model-heap".to_string()],
+        stream: true,
+    }
+    .build_script()
+    .unwrap();
+    assert!(!rt_no_heap.contains("'--model-heap'"), "{rt_no_heap}");
+    assert!(rt_no_heap.contains("'--no-model-heap'"), "{rt_no_heap}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verdict_of_handles_mir_explorer_outputs() {
+    assert_eq!(
+        crate::verdict_of("INVARIANT VIOLATED: `peterson::__dg_invariant__mutual_exclusion`"),
+        Some(Verdict::Violates("mutual_exclusion".to_string()))
+    );
+    assert_eq!(
+        crate::verdict_of("LIVENESS VIOLATED: `peterson::__dg_from__no_starvation__0,peterson::__dg_to__no_starvation__0`"),
+        Some(Verdict::Violates("no_starvation".to_string()))
+    );
+    assert_eq!(crate::verdict_of("BARRIER ABORT: linear value live"), Some(Verdict::Barrier));
+    assert_eq!(
+        crate::verdict_of("thread 'main' panicked at 'attempt to add with overflow'"),
+        Some(Verdict::Overflow)
+    );
+    assert_eq!(crate::verdict_of("RESULT: PASS, 42 states, 80 transitions"), Some(Verdict::Pass));
+}
+
+#[test]
+fn interleaving_matches_scalar_execution_including_partial_groups() {
+    // Different arithmetic, bounds, names, reduction, and worker count from blocks.
+    let source = "param END: u64 = 22;
+        param STEPS: u64 = 301;
+        shared ticket: u64 = 3;
+        fn mix(seed: u64) -> u64 {
+            let mut x = seed;
+            for round in 0..STEPS {
+                x = x.wrapping_add(round) ^ seed;
+            }
+            x
+        }
+        proc drain {
+            let mut answer: u64 = 0;
+            loop {
+                let job = fetch ticket += 1;
+                if job >= END { break; }
+                answer ^= mix(job);
+            }
+            let stop = load ticket;
+            log!(\"{answer} {stop}\");
+        }
+        expect [] => pass;";
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("__dg_states"));
+    assert!(!model.contains("__dg_states"));
+    let dir = tempfile_dir("interleave");
+    let path = dir.join("independent.rs");
+    std::fs::write(&path, rs).unwrap();
+    let mut expected = 0u64;
+    for seed in 3u64..22 {
+        let mut x = seed;
+        for round in 0..301 { x = x.wrapping_add(round) ^ seed; }
+        expected ^= x;
+    }
+    for release in [false, true] {
+        let output = dir.join(format!("run-{release}{}", std::env::consts::EXE_SUFFIX));
+        Build { source: &path, project_root: None, crate_name: "independent", variants: &[],
+            backend: Backend::Rustc, target: Target::host(), release, target_cpu: None, verdict: false, output: &output }
+            .run().unwrap();
+        let result = std::process::Command::new(output).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), format!("{expected} 23"));
+    }
+    for changed in [source.replace("answer ^=", "store ticket = 1; answer ^="),
+                    source.replace(" ^ seed", " % seed"),
+                    source.replace("ticket += 1", "ticket += 2")] {
+        assert!(!compiles(&changed).0.contains("__dg_states"));
+    }
+}
+
+#[test]
+fn pack_only_a_closed_single_writer_single_reader_slot() {
+    let source = r#"
+        param END: u32 = 7;
+        param READS: u32 = 7;
+        shared available: bool = false;
+        shared data: u32 = 0;
+        proc sink {
+            let mut total: u32 = 0;
+            for j in 0..READS {
+                loop { let seen = load available; if seen { break; } }
+                let got = load data;
+                total += got;
+                store available = false;
+            }
+            log!("total {total}");
+        }
+        proc sender {
+            for n in 0..END {
+                loop { let busy = load available; if !busy { break; } }
+                store data = n;
+                store available = true;
+            }
+        }
+    "#;
+    let (native, checker) = compiles(source);
+    assert!(native.contains("__g.data.store(n + 1, std::sync::atomic::Ordering::SeqCst)"));
+    assert!(native.contains("if __dg_word != 0 { break __dg_word - 1; }"));
+    assert!(native.contains("__g.data.store(0, std::sync::atomic::Ordering::SeqCst)"));
+    assert!(native.contains("__g.available.store(false,"));
+    assert_eq!(native.matches("if __dg_spins < 64").count(), 2);
+    assert!(!checker.contains("__dg_word"));
+    assert!(!checker.contains("__dg_spins"));
+    let matched = source.replace("0..READS", "0..END");
+    let (fast, checker) = compiles(&matched);
+    assert!(fast.contains("let j = __dg_index;"));
+    assert!(fast.contains("let got = __dg_index;"));
+    assert!(!fast.contains("__dg_word"));
+    assert!(!checker.contains("__dg_batch"));
+    for fallback in [
+        format!("{source} proc observer {{ let old = load data; }}"),
+        source.replace("store data = n;", "store data = n + 1;"),
+        source.replace("total += got;", "let second = load data; total += second;"),
+        source.replace("store available = false;", "store available = true;"),
+        source.replace("store data = n;\n                store available = true;", "store available = true; store data = n;"),
+        source.replace("if !busy", "if busy"),
+        source.replace("available: bool = false", "available: bool = true"),
+        source.replace("sender {", "sender[k in 0..2] {"),
+        source.replace("0..END", "0..END + 0"),
+        source.replace("u32", "i32"),
+    ] {
+        let (rs, _) = compiles(&fallback);
+        assert!(!rs.contains("__dg_word"), "{fallback}");
+    }
+}
+
+#[test]
+fn keep_the_broken_publication_order_in_its_own_variant() {
+    let source = include_str!("../../../bench/agent/handoff/handoff.dg");
+    let (rs, _) = compiles(source);
+    assert_eq!(rs.matches("if !cfg!(debug_assertions) && !publish_early").count(), 2);
+    assert!(rs.contains("__g.slot.store(__dg_batch.start + 1,"));
+    assert!(rs.contains("while __g.slot.load("));
+    assert!(rs.contains("let value = __dg_index;"));
+    assert!(rs.contains("if publish_early {"));
+    assert!(rs.contains("if ! publish_early {"));
+}
+
+#[test]
+fn summarize_only_whole_ranges_with_local_reader_work() {
+    let source = include_str!("../../../bench/agent/handoff/handoff.dg");
+    for program in [
+        source.replace("1..ITEMS + 1", "ITEMS..ITEMS"),
+        source.replace("1..ITEMS + 1", "0..ITEMS"),
+        source.replace("sum += value;", "sum ^= value; sum |= i;"),
+    ] {
+        let (rs, checker) = compiles(&program);
+        assert_eq!(rs.matches("if __dg_batch.start < __dg_batch.end").count(), 2);
+        assert!(rs.contains("__g.slot.store(0,"));
+        assert!(!checker.contains("__dg_batch"));
+    }
+    for program in [
+        source.replacen("1..ITEMS + 1", "0..ITEMS", 1),
+        source.replacen("1..ITEMS + 1", "1..ITEMS", 1),
+        source.replace("1..ITEMS + 1", "1u64..3"),
+        source.replace("sum += value;", "log!(\"{value}\"); sum += value;"),
+        source.replace("sum += value;", "sum /= value;"),
+        source.replace("sum += value;", "sum += value; break;"),
+        source.replace("sum += value;", "sum += value; let other = load slot;"),
+        source.replace("let mut sum:", "log!(\"starting\"); let mut sum:"),
+        format!("{source} proc observer {{ let old = load slot; }}"),
+    ] {
+        let (rs, _) = compiles(&program);
+        assert!(!rs.contains("__dg_batch"), "{program}");
+    }
+}
+
+#[test]
+fn detects_dg_modules_requiring_mir_explorer() {
+    let mixed = include_str!("../../../examples/mixed_cargo/src/work_queue.dg");
+    let mixed_prog = parser::parse(lexer::lex(mixed).unwrap()).unwrap();
+    assert_eq!(mixed_prog.requires_mir_explorer().as_deref(), Some("submit"));
+
+    let standalone = include_str!("../../../bench/agent/counter/counter.dg");
+    let standalone_prog = parser::parse(lexer::lex(standalone).unwrap()).unwrap();
+    assert_eq!(standalone_prog.requires_mir_explorer(), None);
+}

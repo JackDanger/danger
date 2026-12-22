@@ -1,0 +1,527 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{Raw, body_size};
+use base::ItemId;
+use encoding::{DecodeErrorKind, Encode};
+use mir::{
+    AllStatements, Arm, ArmBuf, Body, BodyBuf, BulkOp, Constant, ConstantBuf, Constants,
+    Declaration, Entry, Function, FunctionRef, GenericArg, Generics, IntTy, Intrinsic, List,
+    Operand, PackedDeclaration, PackedFunction, Place, Preorder, Projection, Repr, Rvalue,
+    Statement, Static, StoredDeclaration, StoredFunction, SystemCall, Term, TermBuf, Ty,
+    TypeDefinition,
+};
+
+const U8: Ty = Ty::Int(IntTy::U8);
+
+/// A generic function with lists inside bodies, and a body inside a list.
+fn example(key: u128) -> PackedFunction {
+    let (id, x) = (ItemId::from_bits(7), Operand::Copy(0));
+
+    let mut terms = TermBuf::new();
+    terms.push(&Term::Named(id, List::new(&[0])));
+
+    let mut arm = BodyBuf::new();
+    let projections = [Projection::Field(0, 1), Projection::Element(x)];
+    let place = Place {
+        pointer: x,
+        ty: Ty::Term(1),
+        projections: List::new(&projections),
+    };
+    arm.push(&Statement::Assign(1, Rvalue::Load(place)));
+    arm.push(&Statement::Call(
+        1,
+        FunctionRef::Function(id, List::new(&[GenericArg::Known(1)])),
+        List::new(&[x, Operand::Constant(U8, 255)]),
+    ));
+
+    let mut body = BodyBuf::new();
+    let mut arms = ArmBuf::new();
+    arms.push(&Arm {
+        keys: List::new(&[key, 2]),
+        body: arm.as_body(),
+    });
+    body.push(&Statement::Switch(x, arms.as_list(), Body::empty()));
+    body.push(&Statement::Assign(
+        1,
+        Rvalue::Intrinsic(
+            Intrinsic::SystemCall(SystemCall::new(b"exit")),
+            List::new(&[x]),
+        ),
+    ));
+
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 1,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(&[Ty::NonNull]),
+        result: Ty::Unit,
+        variables: List::new(&[U8]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn print(body: Body, out: &mut String) {
+    for statement in body {
+        out.push_str(&format!("{statement:?}\n"));
+    }
+}
+
+#[test]
+fn reads_a_function() {
+    let packed = example(1);
+    assert_eq!(body_size(packed.get().body), 4);
+
+    let mut text = String::new();
+    print(packed.get().body, &mut text);
+    let Some(Statement::Switch(_, mut arms, _)) = packed.get().body.next() else {
+        panic!("no switch")
+    };
+    print(arms.next().expect("an arm").body, &mut text);
+
+    assert!(text.contains("Switch(Copy(0), [Arm { keys: [1, 2], body: .. }], ..)"));
+    assert!(text.contains("Intrinsic(SystemCall(exit), [Copy(0)])"));
+    assert!(text.contains("[Field(0, 1), Element(Copy(0))]"));
+    assert!(text.contains("[Known(1)]), [Copy(0), Constant(Int(U8), 255)]"));
+}
+
+#[test]
+fn saves_a_function() {
+    let bytes = encoding::to_bytes(&example(1));
+    let decoded: PackedFunction = encoding::from_bytes(&bytes).expect("a valid file");
+    assert!(decoded.is_same(&example(1)));
+    assert!(!decoded.is_same(&example(3)));
+    assert!(decoded.is_same(&PackedFunction::new(&decoded.get())));
+}
+
+fn with_body(body: &BodyBuf) -> PackedFunction {
+    PackedFunction::new(&Function {
+        body: body.as_body(),
+        ..example(1).get()
+    })
+}
+
+fn labels(count: u32) -> BodyBuf {
+    let mut body = BodyBuf::new();
+    for label in 0..count {
+        body.push(&Statement::Label(label));
+    }
+    body
+}
+
+fn copy_into(level: u32, inner: &BodyBuf) -> BodyBuf {
+    let (mut outer, mut arms, other) = (labels(level % 300), ArmBuf::new(), labels(level % 3));
+    let (x, body) = (Operand::Copy(0), inner.as_body());
+    match level % 7 {
+        0 => outer.push(&Statement::Block(body)),
+        1 => outer.push(&Statement::Loop(body)),
+        2 => outer.push(&Statement::WithStorage(level, U8, body)),
+        3 => outer.push(&Statement::Cond(x, body, other.as_body())),
+        4 => outer.push(&Statement::Switch(x, arms.as_list(), body)),
+        5 => {
+            let keys = List::new(&[5]);
+            arms.push(&Arm { keys, body });
+            outer.push(&Statement::Switch(x, arms.as_list(), other.as_body()));
+        }
+        _ => {
+            for statement in body {
+                outer.push(&statement);
+            }
+        }
+    }
+    outer.push(&Statement::Bulk(0, BulkOp::CopyBytes, List::new(&[x])));
+    outer
+}
+
+fn move_into(level: u32, inner: &mut BodyBuf) -> BodyBuf {
+    let (mut outer, mut arms, mut other) = (labels(level % 300), ArmBuf::new(), labels(level % 3));
+    let x = Operand::Copy(0);
+    match level % 7 {
+        0 => outer.push_block(inner),
+        1 => outer.push_loop(inner),
+        2 => outer.push_storage(level, U8, inner),
+        3 => outer.push_cond(x, inner, &mut other),
+        4 => outer.push_switch(x, &mut arms, inner),
+        5 => {
+            arms.push_arm(List::new(&[5]), inner);
+            outer.push_switch(x, &mut arms, &mut other);
+        }
+        _ => outer.append(inner),
+    }
+    outer.push(&Statement::Bulk(0, BulkOp::CopyBytes, List::new(&[x])));
+    outer
+}
+
+#[test]
+fn moves_the_bytes_that_it_would_copy() {
+    let (mut copied, mut moved) = (BodyBuf::new(), BodyBuf::new());
+    for level in 0..400 {
+        copied = copy_into(level, &copied);
+        moved = move_into(level, &mut moved);
+        assert!(with_body(&copied).is_same(&with_body(&moved)));
+    }
+}
+
+fn example_static() -> PackedDeclaration {
+    let mut fields = ConstantBuf::new();
+    fields.push(&Constant::Scalar(U8, 9));
+    PackedDeclaration::new(&Declaration::Static(Static {
+        id: ItemId::from_bits(1),
+        terms: List::new(&[Term::FixedArray(U8, 1)]),
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, fields.as_constants()),
+        writable: true,
+    }))
+}
+
+#[test]
+fn reads_a_static() {
+    let packed = example_static();
+    let Declaration::Static(item) = packed.get() else {
+        panic!("no static")
+    };
+    let Constant::Aggregate(_, _, mut fields) = item.initial else {
+        panic!("no aggregate")
+    };
+    assert!(matches!(fields.next(), Some(Constant::Scalar(_, 9))));
+}
+
+fn aggregate(variant: u32, fields: &ConstantBuf) -> Constant<'_> {
+    Constant::Aggregate(Ty::Term(0), variant, fields.as_constants())
+}
+
+fn numbers_in(constant: &Constant<'_>) -> Vec<u128> {
+    let mut numbers = Vec::new();
+    for part in constant.parts() {
+        numbers.push(match part {
+            Constant::Scalar(_, bits) => bits,
+            Constant::Aggregate(_, variant, _) => variant as u128,
+            Constant::Repeat(_, count, _) => count as u128,
+            _ => 0,
+        });
+    }
+    numbers
+}
+
+fn with_initial(fields: &ConstantBuf) -> PackedDeclaration {
+    PackedDeclaration::new(&Declaration::Static(Static {
+        id: ItemId::from_bits(1),
+        terms: List::empty(),
+        ty: U8,
+        initial: aggregate(0, fields),
+        writable: true,
+    }))
+}
+
+#[test]
+fn moves_the_fields_that_it_would_copy() {
+    let (mut copied, mut moved) = (ConstantBuf::new(), ConstantBuf::new());
+    for level in 0..400 {
+        let mut outer = ConstantBuf::new();
+        outer.push(&Constant::Table(level));
+        outer.push(&aggregate(level, &copied));
+        copied = outer;
+
+        let mut whole = ConstantBuf::new();
+        whole.push_aggregate(Ty::Term(0), level, &mut moved);
+        moved.push(&Constant::Table(level));
+        moved.append(&mut whole);
+        assert!(with_initial(&copied).is_same(&with_initial(&moved)));
+    }
+}
+
+#[test]
+fn lists_parts_before_their_fields() {
+    let (mut inner, mut outer) = (ConstantBuf::new(), ConstantBuf::new());
+    inner.push(&Constant::Scalar(U8, 3));
+    inner.push(&aggregate(4, &ConstantBuf::new()));
+    outer.push(&aggregate(2, &inner));
+    outer.push(&Constant::Scalar(U8, 5));
+
+    assert!(numbers_in(&aggregate(1, &outer)) == [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn lists_a_repeated_element_once() {
+    let (mut element, mut row, mut outer) = (
+        ConstantBuf::new(),
+        ConstantBuf::new(),
+        ConstantBuf::new(),
+    );
+    element.push(&Constant::Scalar(U8, 4));
+    row.push_repeat(Ty::Term(0), 3, &mut element);
+    outer.push_repeat(Ty::Term(1), 2, &mut row);
+    outer.push(&Constant::Scalar(U8, 5));
+
+    assert!(numbers_in(&aggregate(1, &outer)) == [1, 2, 3, 4, 5]);
+}
+
+fn are_copies(numbers: &[u128]) -> bool {
+    let mut all = ConstantBuf::new();
+    for &number in numbers {
+        all.push(&Constant::Scalar(U8, number));
+    }
+    all.as_constants().are_copies()
+}
+
+#[test]
+fn finds_copies() {
+    assert!(are_copies(&[7, 7]) && are_copies(&[7, 7, 7]));
+    assert!(!are_copies(&[]) && !are_copies(&[7]));
+    assert!(!are_copies(&[7, 7, 8]) && !are_copies(&[7, 8, 7, 8]));
+}
+
+/// The size of a static's file, and the numbers that are read back from it.
+fn saved(initial: Constant<'_>) -> (usize, Vec<u128>) {
+    let bytes = encoding::to_bytes(&PackedDeclaration::new(&Declaration::Static(Static {
+        id: ItemId::from_bits(1),
+        terms: List::empty(),
+        ty: U8,
+        initial,
+        writable: false,
+    })));
+    let decoded: PackedDeclaration = encoding::from_bytes(&bytes).expect("a valid file");
+    let Declaration::Static(item) = decoded.get() else {
+        panic!("no static")
+    };
+    (bytes.len(), numbers_in(&item.initial))
+}
+
+fn string(bytes: &[u8]) -> Constant<'_> {
+    Constant::Aggregate(Ty::Term(0), 0, Constants::from_bytes(bytes))
+}
+
+#[test]
+fn saves_a_string_as_its_bytes() {
+    assert!(saved(string(b"")).1 == [0]);
+    assert!(saved(string(&[255, 0, 7])).1 == [0, 255, 0, 7]);
+    assert!(saved(string(&[7; 1000])).0 < 1100);
+
+    assert_eq!(Constants::from_bytes(b"abc").len(), 3);
+    assert!(Constants::from_bytes(b"aaa").are_copies());
+    assert!(!Constants::from_bytes(b"aab").are_copies());
+}
+
+#[test]
+fn saves_a_number_at_each_width() {
+    for number in [
+        0,
+        u32::MAX as u128,
+        1 << 32,
+        u64::MAX as u128,
+        1 << 64,
+        u128::MAX,
+    ] {
+        assert!(saved(Constant::Scalar(U8, number)).1 == [number]);
+    }
+    assert!(saved(Constant::Scalar(U8, 7)).0 < saved(Constant::Scalar(U8, 1 << 32)).0);
+}
+
+#[test]
+fn lists_the_parts_of_a_deep_constant() {
+    let mut fields = ConstantBuf::new();
+    for _ in 0..1000 {
+        let mut outer = ConstantBuf::new();
+        outer.push(&aggregate(0, &fields));
+        outer.push(&Constant::Scalar(U8, 1));
+        fields = outer;
+    }
+
+    let numbers = numbers_in(&aggregate(0, &fields));
+    assert!(numbers.len() == 2001 && numbers[1000] == 0 && numbers[1001] == 1);
+}
+
+fn example_type(discriminant: i64) -> PackedDeclaration {
+    PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::empty(),
+        },
+        variants: List::new(&[List::new(&[U8])]),
+        repr: Repr {
+            discriminants: List::new(&[discriminant]),
+            ..Repr::default()
+        },
+        hides_niche: false,
+    }))
+}
+
+fn bytes_of<T: Encode>(item: &T) -> Vec<u8> {
+    let raw: Raw = encoding::from_bytes(&encoding::to_bytes(item)).expect("bytes");
+    raw.into_bytes()
+}
+
+fn decode<T: Encode>(bytes: &[u8]) -> Option<T> {
+    match encoding::from_bytes(&encoding::to_bytes(&Raw::new(bytes))) {
+        Ok(item) => Some(item),
+        Err(error) => {
+            assert!(matches!(error.kind(), DecodeErrorKind::InvalidValue));
+            None
+        }
+    }
+}
+
+fn changed(bytes: &[u8], at: usize, value: u8) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    *bytes.get_mut(at).expect("a byte") = value;
+    bytes
+}
+
+/// Where two items of one length differ last.
+fn difference(a: &[u8], b: &[u8]) -> usize {
+    let mut last = None;
+    for at in 0..a.len() {
+        if Some(&a[at]) != b.get(at) {
+            last = Some(at);
+        }
+    }
+    last.expect("a difference")
+}
+
+#[test]
+fn accepts_what_was_written() {
+    assert!(decode::<PackedFunction>(&bytes_of(&example(1))).is_some());
+    for item in [
+        example_static(),
+        example_type(i64::MIN),
+        example_type(i64::MAX),
+    ] {
+        let decoded = decode::<PackedDeclaration>(&bytes_of(&item)).expect("an item");
+        assert!(decoded.is_same(&item));
+    }
+}
+
+#[test]
+fn refuses_short_items() {
+    let function = bytes_of(&example(1));
+    for len in 0..function.len() {
+        assert!(decode::<PackedFunction>(&function[..len]).is_none());
+    }
+    let declaration = bytes_of(&example_static());
+    for len in 0..declaration.len() {
+        assert!(decode::<PackedDeclaration>(&declaration[..len]).is_none());
+    }
+}
+
+#[test]
+fn refuses_unknown_tags() {
+    let declaration = bytes_of(&example_static());
+    assert!(decode::<PackedDeclaration>(&changed(&declaration, 0, 255)).is_none());
+
+    // The arm's keys are followed by its body's count and length, and then a statement's tag.
+    let function = bytes_of(&example(1));
+    let nested_tag = difference(&function, &bytes_of(&example(3)))
+        .checked_add(3 + 5)
+        .expect("a place");
+    assert_eq!(function.get(nested_tag), Some(&0));
+    assert!(decode::<PackedFunction>(&changed(&function, nested_tag, 255)).is_none());
+
+    // The field ends with its tag, a type of two bytes and two more. One byte follows.
+    let field_tag = declaration.len().checked_sub(6).expect("a field");
+    assert!(decode::<PackedDeclaration>(&changed(&declaration, field_tag, 255)).is_none());
+}
+
+#[test]
+fn refuses_a_discriminant_out_of_range() {
+    let declaration = bytes_of(&example_type(i64::MAX));
+    let top = difference(&declaration, &bytes_of(&example_type(0)));
+    assert!(decode::<PackedDeclaration>(&changed(&declaration, top, 0x80)).is_none());
+}
+
+#[test]
+fn reads_whatever_it_accepts() {
+    let function = bytes_of(&example(1));
+    let mut accepted = 0usize;
+    for at in 0..function.len() {
+        for value in [0, 1, 2, 9, 40, 255] {
+            let Some(packed) = decode::<PackedFunction>(&changed(&function, at, value)) else {
+                continue;
+            };
+            accepted = accepted.saturating_add(1);
+            let mut text = format!("{:?}", packed.get());
+            body_size(packed.get().body);
+            for statement in packed.get().body {
+                if let Statement::Switch(_, arms, otherwise) = statement {
+                    arms.for_each(|arm| print(arm.body, &mut text));
+                    print(otherwise, &mut text);
+                }
+            }
+            print(packed.get().body, &mut text);
+        }
+    }
+    assert!(accepted > 0);
+}
+
+fn only(statement: &Statement<'_>) -> BodyBuf {
+    let mut body = BodyBuf::new();
+    body.push(statement);
+    body
+}
+
+#[test]
+fn walks_in_written_order_and_skips_what_is_not_entered() {
+    let (one, two, three) = (
+        only(&Statement::Label(1)),
+        only(&Statement::Label(2)),
+        only(&Statement::Label(3)),
+    );
+    let mut arms = ArmBuf::new();
+    for body in [Body::empty(), one.as_body()] {
+        arms.push(&Arm {
+            keys: List::empty(),
+            body,
+        });
+    }
+    let mut body = only(&Statement::Switch(Operand::Copy(0), arms.as_list(), two.as_body()));
+    body.push(&Statement::Loop(three.as_body()));
+    body.push(&Statement::Label(4));
+
+    let mut seen = Vec::new();
+    let mut walk = Preorder::new(body.as_body(), false);
+    for _ in 0..9 {
+        match walk.next() {
+            Some((Statement::Label(label), is_inside)) => seen.push((label, is_inside)),
+            Some((Statement::Loop(_), _)) | None => {}
+            Some((other, _)) => walk.enter(&other, true),
+        }
+    }
+    assert_eq!(seen, [(1, true), (2, true), (4, false)]);
+}
+
+#[test]
+fn walks_a_deep_body() {
+    let mut body = only(&Statement::Unreachable);
+    for _ in 0..5000 {
+        let mut outer = only(&Statement::Block(body.as_body()));
+        outer.push(&Statement::Unreachable);
+        body = outer;
+    }
+    let mut count = 0u32;
+    for _ in AllStatements::new(body.as_body()) {
+        count = count.wrapping_add(1);
+    }
+    assert_eq!(count, 10_001);
+}
+
+#[test]
+fn loading_refuses_what_decoding_does() {
+    let function = bytes_of(&example(1));
+    for at in 0..function.len() {
+        for value in [0, 1, 2, 9, 40, 255] {
+            let bytes = changed(&function, at, value);
+            let stored = decode::<StoredFunction>(&bytes).expect("any bytes");
+            match (stored.load(), decode::<PackedFunction>(&bytes)) {
+                (Ok(loaded), Some(decoded)) => assert!(loaded.is_same(&decoded)),
+                (loaded, decoded) => assert!(loaded.is_err() && decoded.is_none()),
+            }
+        }
+    }
+
+    let declaration = bytes_of(&example_static());
+    for len in 0..=declaration.len() {
+        let stored = decode::<StoredDeclaration>(&declaration[..len]).expect("any bytes");
+        assert_eq!(stored.load().is_ok(), len == declaration.len());
+    }
+}

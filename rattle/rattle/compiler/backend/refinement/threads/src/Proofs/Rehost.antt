@@ -1,0 +1,627 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pages that a process has mapped, and never unmaps, can be counted as part of its executable.
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use HangingCalls, Snapshot, Status, deadlocked
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Image, Processor, Rights
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Action, Holds, Log, assigned, lets_write, locks, seen_by
+from RattleThreads.Kernel use
+    Service, changes_pages, claims_stack, discards, found_in, remaps, unmaps, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Label, MayBeAlone, MayRetire, Phase, Process, ProcessStep, Task, UserStep,
+    abandons, absent, acts, answered, begins, by_kernel, by_user, charged, clobbers, clobbers_early,
+    copies, ends, entered, enters, executing, flushes, flushes_early, gathers, grants_pages,
+    grants_stack, grants_thread, has_advised, has_copied, has_discarded, has_set_up, has_told,
+    has_yielded, in_kernel, is_new, keeps_pages, leaves, moves_pages, ready, refuses_move,
+    refuses_pages, refuses_stack, refuses_thread, removes_pages, replies, reserves_pages, resumes,
+    retires, retries, sends, set_up, settles, skips_sleep, sleeps, sleeps_at, starts_discard,
+    stops_sleeping, takes_advice, tells_size, uses_stack, wakes_some, withdraws, woken_up, working
+from RattleThreads.Proofs.Foresight use Foresees, Foresight, KeepsProphecy, phase_of
+from RattleThreads.Proofs.Forward use Forward
+from RattleThreads.Proofs.MainStack use same_main_stack
+from RattleThreads.Runs use
+    AsksOnly, HasStatus, IsDelivered, IsSound, LooksLike, MayRead, MayWrite, is_being_filled,
+    is_leaving, is_pinned, is_stuck, is_unmapping, is_waiting_on, may_stay, service_of
+from RattleThreads.Start use HasSameCode, with_cache, with_pages
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev pub is_executing : {processor : Processor} → Task processor → Bool
+is_executing (executing _ _) = true
+is_executing _ = false
+
+was_executing : {processor : Processor} (is_woken : Bool) (task : Task processor)
+    → is_executing (cond is_woken (woken_up task) task) ≡ is_executing task
+was_executing false _ = refl
+was_executing true absent = refl
+was_executing true _ = refl
+
+mod _ {processor : Processor} (cache : Cache processor.Tables) where
+  abbrev pub converted : Task processor → Task (with_cache processor cache)
+  converted (ready registers) = ready registers
+  converted (executing start log) = executing start log
+  converted (in_kernel registers service phase) = in_kernel registers service phase
+  converted absent = absent
+
+  record Alike (task : Task processor) (other : Task (with_cache processor cache)) : Type 1 where
+    sleeping : (address : ℕ) → sleeps_at address task ≡ sleeps_at address other
+    waking : converted (woken_up task) ≡ woken_up other
+    service : service_of other ≡ service_of task
+    unmapping : is_unmapping other ≡ is_unmapping task
+    getting : is_new other ≡ is_new task
+    missing : other ≡ absent → task ≡ absent
+    pinning : is_pinned other ≡ is_pinned task
+    filling : is_being_filled other ≡ is_being_filled task
+    waiting : is_waiting_on other ≡ is_waiting_on task
+    leaving : is_leaving task ≡ is_leaving other
+    stuck : is_stuck other ≡ is_stuck task
+    staying : (may_hang : HangingCalls) → may_stay may_hang other ≡ may_stay may_hang task
+    phase : phase_of task ≡ phase_of other
+    asking : (Allowed : Service → Type 0) → AsksOnly Allowed other → AsksOnly Allowed task
+
+  is_alike : (task : Task processor) → Alike task (converted task)
+  is_alike absent = record {
+    sleeping = λ _. refl;
+    waking = refl;
+    service = refl;
+    unmapping = refl;
+    getting = refl;
+    missing = λ _. refl;
+    pinning = refl;
+    filling = refl;
+    waiting = refl;
+    leaving = refl;
+    stuck = refl;
+    staying = λ _. refl;
+    phase = refl;
+    asking = λ _ it. it;
+  }
+  is_alike _ = record {
+    sleeping = λ _. refl;
+    waking = refl;
+    service = refl;
+    unmapping = refl;
+    getting = refl;
+    missing = λ never. absurd (cc only never);
+    pinning = refl;
+    filling = refl;
+    waiting = refl;
+    leaving = refl;
+    stuck = refl;
+    staying = λ _. refl;
+    phase = refl;
+    asking = λ _ it. it;
+  }
+
+mod _ {processor : Processor} (cache : Cache processor.Tables) (pages : Range) where
+  -- The same tasks, and what is mapped apart from the pages.
+  pub record View (tasks : ThreadId → Task processor) (mapped : ℕ → Bool)
+      (stable : ThreadId → ℕ → Bool) : Type 0 where
+    pub own_tasks : ThreadId → Task (with_cache processor cache)
+    pub own_mapped : ℕ → Bool
+    pub own_stable : ThreadId → ℕ → Bool
+    pub same_tasks : (id : ThreadId) → converted cache (tasks id) ≡ own_tasks id
+    pub has_pages : (address : ℕ) → mapped address ≡ in_range pages address || own_mapped address
+    pub are_apart : (address : ℕ) → own_mapped address ≡ true → in_range pages address ≡ false
+    pub are_stable : (id : ThreadId) (address : ℕ)
+        → is_executing (tasks id) ≡ true
+        → in_range pages address || own_stable id address ≡ true
+        → stable id address ≡ true
+
+  abbrev pub ViewOf : Process processor → Type 0
+  ViewOf now = View now.tasks now.mapped now.stable
+
+  abbrev pub HasClaimed : Process processor → Type 0
+  HasClaimed now = (address : ℕ) → in_range now.main_stack address ≡ in_range pages address
+
+  abbrev pub viewed : (now : Process processor) → ViewOf now → Process (with_cache processor cache)
+  viewed now view = record {
+    tasks = view.own_tasks;
+    task_count = now.task_count;
+    memory = now.memory;
+    mapped = view.own_mapped;
+    leaving = λ address. not (in_range pages address) && now.leaving address;
+    stable = view.own_stable;
+    trace = now.trace;
+    ledger = now.ledger;
+    is_set_up = now.is_set_up;
+    has_stack = now.has_stack;
+    main_stack = range 0 0;
+    ended = now.ended;
+  }
+
+  mod _ {tasks : ThreadId → Task processor} {mapped : ℕ → Bool} {stable : ThreadId → ℕ → Bool}
+      (view : View tasks mapped stable) (id : ThreadId) where
+    alike_at : Alike cache (tasks id) (view.own_tasks id)
+    alike_at = subst (Alike cache (tasks id)) (view.same_tasks id) (is_alike cache (tasks id))
+
+    same_but : (task : Task processor) (other : ThreadId)
+        → converted cache (assigned tasks id task other)
+          ≡ assigned view.own_tasks id (converted cache task) other
+    same_but task other =
+        elim (eqb other id)
+          as (λ test.
+            converted cache (cond test task (tasks other))
+            ≡ cond test (converted cache task) (view.own_tasks other)) [
+              | true ↦ refl
+              | false ↦ view.same_tasks other
+            ]
+
+    executed_before : (task : Task processor)
+        → (is_executing task ≡ true → is_executing (tasks id) ≡ true)
+        → (other : ThreadId) → is_executing (assigned tasks id task other) ≡ true
+        → is_executing (tasks other) ≡ true
+    executed_before task before other does = grind_qf only (before, does)
+
+    abbrev retasked : (task : Task processor)
+        → (is_executing task ≡ true → is_executing (tasks id) ≡ true)
+        → View (assigned tasks id task) mapped stable
+    retasked task before = record {
+      own_tasks = assigned view.own_tasks id (converted cache task);
+      own_mapped = view.own_mapped;
+      own_stable = view.own_stable;
+      same_tasks = same_but task;
+      has_pages = view.has_pages;
+      are_apart = view.are_apart;
+      are_stable = λ other address does.
+          view.are_stable other address (executed_before task before other does);
+    }
+
+    abbrev paused : (task : Task processor)
+        → is_executing task ≡ false
+        → View (assigned tasks id task) mapped stable
+    paused task is_not = retasked task λ never. absurd (false≢true (sym is_not ∙ never))
+
+mod _ {processor : Processor} (host : Host processor) (cache : Cache processor.Tables)
+    (image : Image) (pages : Range) (same_code : HasSameCode processor host.image image) where
+  abbrev wider : Host (with_cache processor cache)
+  wider = with_pages host cache image pages
+
+  mod _ (now : Process processor) (view : ViewOf cache pages now) (id : ThreadId) where
+    abbrev seen : Process (with_cache processor cache)
+    seen = viewed cache pages now view
+
+    mod _ {start : processor.Registers} {log : Log}
+        (is_task : now.tasks id ≡ executing start log) where
+      alone_outside : (rights : Rights) (bytes : ℕ → ℕ)
+          → MayBeAlone wider (view.own_stable id) start log rights bytes
+          → MayBeAlone host (now.stable id) start log rights bytes
+      alone_outside rights bytes alone =
+          let stays = λ (address : ℕ). view.are_stable id address (ap is_executing is_task) in
+          record {
+            may_run = same_code.may_run rights _ alone.may_run;
+            can_read = λ address may. grind_qf only (alone.can_read address may, stays address);
+            can_write = λ address may. grind_qf only (alone.can_write address may, stays address);
+            reads_enough = λ address is_plain may.
+                alone.reads_enough address is_plain
+                  ((λ i. lets_write rights address || is_some (same_code.bytes i address)) ∙ may);
+            has_bytes = alone.has_bytes;
+            has_image = subst (Holds bytes) same_code.bytes alone.has_image;
+            replays = alone.replays;
+          }
+
+      retires_inside : (last : Action) (registers : processor.Registers)
+          → MayRetire host (now.stable id) start log last registers
+          → MayRetire wider (view.own_stable id) start log last registers
+      retires_inside _ _ may rights bytes alone =
+          let it = may rights bytes (alone_outside rights bytes alone) in
+          (it.0, λ replays. same_code.step rights _ _ (it.1 replays))
+
+    user_step : {task : Task processor} {label : Label} {after : Process processor}
+        → UserStep host now id task label after
+        → now.tasks id ≡ task
+        → (next : ViewOf cache pages after) × UserStep wider seen id
+            (converted cache task)
+            label
+            (viewed cache pages after next)
+    user_step (begins {start} no_service) _ =
+        (record {
+          own_tasks = assigned view.own_tasks id (executing start []);
+          own_mapped = view.own_mapped;
+          own_stable = assigned view.own_stable id view.own_mapped;
+          same_tasks = same_but cache pages view id (executing start []);
+          has_pages = view.has_pages;
+          are_apart = view.are_apart;
+          are_stable = λ other address.
+              elim (eqb other id)
+                as (λ test.
+                  is_executing (cond test (executing start []) (now.tasks other)) ≡ true
+                  → in_range pages address
+                      || cond test view.own_mapped (view.own_stable other) address
+                    ≡ true
+                  → cond test now.mapped (now.stable other) address ≡ true) [
+                    | true ↦ λ _ is_mapped. view.has_pages address ∙ is_mapped
+                    | false ↦ view.are_stable other address
+                  ];
+        },
+          begins no_service)
+    user_step (acts {start} {log} action can explained) is_task =
+        (retasked cache pages view id (executing start (action ∷ log)) λ _. ap is_executing is_task,
+          acts action can
+            λ rights bytes alone. explained rights bytes (alone_outside is_task rights bytes alone))
+    user_step (retires last registers can may) is_task =
+        (paused cache pages view id (ready registers) refl,
+          retires last registers can (retires_inside is_task last registers may))
+    user_step (enters {registers} {service} is_service) _ =
+        (paused cache pages view id
+            (in_kernel registers (found_in (seen_by now.memory id) service) entered) refl,
+          enters is_service)
+    user_step (resumes {after = registers} is_resumed) _ =
+        (paused cache pages view id (ready registers) refl, resumes is_resumed)
+    user_step leaves _ = (paused cache pages view id absent refl, leaves)
+
+    abbrev without : Range → Process (with_cache processor cache)
+    without part = record seen {
+      mapped = λ address. not (in_range (whole_pages part) address) && seen.mapped address;
+      stable =
+          λ other address. not (in_range (whole_pages part) address) && seen.stable other address;
+    }
+
+    kernel_step :
+        {registers : processor.Registers} {service : Service} {phase next : Phase}
+        {after : Process processor}
+        → KernelStep host now id registers service phase next after
+        → ((address : ℕ)
+            → is_unmapping {processor = processor} (in_kernel registers service phase) address
+              ≡ true
+            → in_range pages address ≡ false)
+          × ((probe : ℕ) → service ≡ claims_stack probe → ¬ (phase ≡ entered))
+          × ((part : Range) (size address : ℕ)
+              → service ≡ remaps part size
+              → phase ≡ entered
+              → in_range (whole_pages part) address ≡ true
+              → in_range pages address ≡ false)
+          × ((part : Range) (address : ℕ)
+              → service ≡ discards part
+              → phase ≡ entered
+              → in_range (whole_pages part) address ≡ true
+              → in_range pages address ≡ false)
+        → (later : ViewOf cache pages after) × KernelStep wider seen id registers service phase next
+            (viewed cache pages after later)
+    kernel_step (grants_pages {size} start aligned low high free) _ =
+        (record {
+          own_tasks = view.own_tasks;
+          own_mapped = λ address.
+              in_range (whole_pages (range start size)) address || view.own_mapped address;
+          own_stable = view.own_stable;
+          same_tasks = view.same_tasks;
+          has_pages = λ address. grind_qf only (view.has_pages address);
+          are_apart = λ address either.
+              grind_qf only (either, free address, view.has_pages address, view.are_apart address);
+          are_stable = view.are_stable;
+        },
+          grants_pages start aligned low high
+            λ address inside. grind_qf only (free address inside, view.has_pages address))
+    kernel_step {registers} (removes_pages {part} result drained) spares =
+        (record {
+          own_tasks = view.own_tasks;
+          own_mapped =
+              λ address. not (in_range (whole_pages part) address) && view.own_mapped address;
+          own_stable = λ other address.
+              not (in_range (whole_pages part) address) && view.own_stable other address;
+          same_tasks = view.same_tasks;
+          has_pages = λ address. grind_qf only (spares.0 address, view.has_pages address);
+          are_apart = λ address is_mapped. view.are_apart address (grind_qf only is_mapped);
+          are_stable = λ other address does either.
+              grind_qf only (either, spares.0 address, view.are_stable other address does);
+        },
+          subst
+            (λ leaving.
+              KernelStep wider seen id registers (unmaps part) entered (answered result)
+                (record (without part) {
+                  ledger = charged now.ledger (unmaps part);
+                  leaving = leaving;
+                }))
+            (fun_ext λ address. grind_qf only tt) (removes_pages result drained))
+    kernel_step {registers} (starts_discard {part} drained) spares =
+        let apart = λ (address : ℕ). spares.3 part address refl refl in
+        (record {
+          own_tasks = view.own_tasks;
+          own_mapped =
+              λ address. not (in_range (whole_pages part) address) && view.own_mapped address;
+          own_stable = λ other address.
+              not (in_range (whole_pages part) address) && view.own_stable other address;
+          same_tasks = view.same_tasks;
+          has_pages = λ address. grind_qf only (apart address, view.has_pages address);
+          are_apart = λ address is_mapped. view.are_apart address (grind_qf only is_mapped);
+          are_stable = λ other address does either.
+              grind_qf only (either, apart address, view.are_stable other address does);
+        },
+          subst
+            (λ leaving.
+              KernelStep wider seen id registers (discards part) entered working
+                (record (without part) { leaving = leaving }))
+            (fun_ext λ address. grind_qf only (apart address)) (starts_discard drained))
+    kernel_step (has_discarded result) _ = (view, has_discarded result)
+    kernel_step (moves_pages {part} {size} start aligned low high free) spares =
+        let old = in_range (whole_pages part) in
+        let new = in_range (whole_pages (range start size)) in
+        let apart = λ (address : ℕ). spares.2 part size address refl refl in
+        (record {
+          own_tasks = view.own_tasks;
+          own_mapped = λ address. new address || not (old address) && view.own_mapped address;
+          own_stable = λ other address.
+              not (old address && not (new address)) && view.own_stable other address;
+          same_tasks = view.same_tasks;
+          has_pages = λ address. grind_qf only (apart address, view.has_pages address);
+          are_apart = λ address either.
+              grind_qf only (either, apart address, free address, view.has_pages address,
+                view.are_apart address);
+          are_stable = λ other address does either.
+              grind_qf only (either, apart address, view.are_stable other address does);
+        },
+          moves_pages start aligned low high λ address inside.
+            grind_qf only (free address inside, apart address, view.has_pages address))
+    kernel_step (grants_thread child number drained forks) _ =
+        (paused cache pages view now.task_count (ready child) refl,
+          grants_thread child number drained forks)
+    kernel_step (wakes_some {address} is_woken result drained asleep enough) _ =
+        let same = λ (other : ThreadId). (alike_at cache pages view other).sleeping address in
+        (record {
+          own_tasks = λ other.
+              cond (is_woken other) (woken_up (view.own_tasks other)) (view.own_tasks other);
+          own_mapped = view.own_mapped;
+          own_stable = view.own_stable;
+          same_tasks = λ other.
+              elim (is_woken other)
+                as (λ test.
+                  converted cache (cond test (woken_up (now.tasks other)) (now.tasks other))
+                  ≡ cond test (woken_up (view.own_tasks other)) (view.own_tasks other)) [
+                    | true ↦ (alike_at cache pages view other).waking
+                    | false ↦ view.same_tasks other
+                  ];
+          has_pages = view.has_pages;
+          are_apart = view.are_apart;
+          are_stable = λ other at does.
+              view.are_stable other at
+                (sym (was_executing (is_woken other) (now.tasks other)) ∙ does);
+        },
+          wakes_some is_woken result drained (λ other woke. sym (same other) ∙ asleep other woke)
+            (elim enough [
+              | inl many ↦ inl many
+              | inr every ↦ inr λ other. every other ∙ same other
+            ]))
+    kernel_step reserves_pages _ = (view, reserves_pages)
+    kernel_step takes_advice _ = (view, takes_advice)
+    kernel_step (has_advised result) _ = (view, has_advised result)
+    kernel_step (refuses_pages error) _ = (view, refuses_pages error)
+    kernel_step (keeps_pages result drained) _ = (view, keeps_pages result drained)
+    kernel_step (refuses_move error) _ = (view, refuses_move error)
+    kernel_step (refuses_thread error) _ = (view, refuses_thread error)
+    kernel_step set_up _ = (view, set_up)
+    kernel_step (has_set_up drained) _ = (view, has_set_up drained)
+    kernel_step (tells_size wanted is_answer) _ = (view, tells_size wanted is_answer)
+    kernel_step (has_told is_answer) _ = (view, has_told is_answer)
+    kernel_step (grants_stack {probe} _ _) spares = absurd (spares.1 probe refl refl)
+    kernel_step refuses_stack _ = (view, refuses_stack)
+    kernel_step ends _ = (view, ends)
+    kernel_step (sleeps drained expected) _ = (view, sleeps drained expected)
+    kernel_step retries _ = (view, retries)
+    kernel_step settles _ = (view, settles)
+    kernel_step (skips_sleep result) _ = (view, skips_sleep result)
+    kernel_step (stops_sleeping result) _ = (view, stops_sleeping result)
+    kernel_step (has_yielded result) _ = (view, has_yielded result)
+    kernel_step gathers _ = (view, gathers)
+    kernel_step (uses_stack piece can inside) _ = (view, uses_stack piece can inside)
+    kernel_step sends _ = (view, sends)
+    kernel_step (replies row received result event same has_row allowed small fits) _ =
+        (view, replies row received result event same has_row allowed small fits)
+    kernel_step (copies piece can inside) _ = (view, copies piece can inside)
+    kernel_step (has_copied copied) _ = (view, has_copied copied)
+    kernel_step abandons _ = (view, abandons)
+    kernel_step (clobbers piece can inside) _ = (view, clobbers piece can inside)
+    kernel_step withdraws _ = (view, withdraws)
+    kernel_step (clobbers_early piece can inside) _ = (view, clobbers_early piece can inside)
+
+    has_task :
+        {task : Task processor} → now.tasks id ≡ task → view.own_tasks id ≡ converted cache task
+    has_task is_task = sym (view.same_tasks id) ∙ ap (converted cache) is_task
+
+    process_step : {label : Label} {after : Process processor}
+        → ProcessStep host now id label after
+        → IsSound wider seen id
+        → (next : ViewOf cache pages after) × ProcessStep wider seen id label
+            (viewed cache pages after next)
+    process_step (by_user is_task move) _ =
+        let it = user_step move is_task in (it.0, by_user (has_task is_task) it.1)
+    process_step (by_kernel {registers} {service} {next} is_task move) sound =
+        let it =
+          kernel_step move
+            (λ address does. grind_qf only (view.are_apart address,
+                sound.unmapping address (
+                  (λ i. (alike_at cache pages view id).unmapping i address)
+                  ∙ (λ i. is_unmapping (is_task i) address)
+                  ∙ does)),
+              λ probe is_claim has_entered.
+                grind_qf only
+                  (sound.claims_once registers probe
+                    (has_task (is_task ∙ λ i. in_kernel registers (is_claim i) (has_entered i)))).1,
+              λ part size address is_remap has_entered inside. view.are_apart address (
+                grind_qf only (
+                  (sound.remapping registers part size (
+                      has_task (
+                        is_task ∙ λ i. in_kernel registers (is_remap i) (has_entered i)))).is_mapped
+                    address inside)),
+              λ part address is_discard has_entered inside. view.are_apart address (
+                grind_qf only (
+                  sound.discarding registers part address
+                    (has_task (is_task ∙ λ i. in_kernel registers (is_discard i) (has_entered i)))
+                    inside))) in
+        (paused cache pages it.0 id (in_kernel registers service next) refl,
+          by_kernel (has_task is_task) it.1)
+    process_step (flushes oldest rest is_buffer) _ = (view, flushes oldest rest is_buffer)
+    process_step (flushes_early older patch newer stays is_buffer apart) _ =
+        (view, flushes_early older patch newer stays is_buffer apart)
+
+    reads_outside : (address : ℕ) → MayRead wider seen id address → MayRead host now id address
+    reads_outside address may = record {
+      is_mapped = grind_qf only (may.is_mapped, view.has_pages address);
+      no_race = λ other fills.
+          may.no_race other ((λ i. (alike_at cache pages view other).filling i address) ∙ fills);
+    }
+
+    writes_outside : (address : ℕ) → MayWrite wider seen id address → MayWrite host now id address
+    writes_outside address may = record {
+      is_mapped = grind_qf only (may.is_mapped, view.has_pages address);
+      no_race = λ other pins.
+          may.no_race other ((λ i. (alike_at cache pages view other).pinning i address) ∙ pins);
+    }
+
+    delivered_outside :
+        (address : ℕ) → IsDelivered wider seen id address → IsDelivered host now id address
+    delivered_outside address it other new =
+        it other ((λ i. (alike_at cache pages view other).getting i address) ∙ new)
+
+    never_claims :
+        IsSound wider seen id
+        → (registers : processor.Registers) (probe : ℕ)
+        → ¬ (now.tasks id ≡ in_kernel registers (claims_stack probe) entered)
+    never_claims sound registers probe is_task =
+        grind_qf only (sound.claims_once registers probe (has_task is_task)).1
+
+    sound_outside : HasClaimed cache pages now → IsSound wider seen id → IsSound host now id
+    sound_outside claimed sound =
+        let alike = alike_at cache pages view id in
+        record {
+          instruction = λ start log is_task.
+              let (rights, bytes, alone, reads, writes, sees, delivered) =
+                sound.instruction start log (has_task is_task) in
+              (rights, bytes, alone_outside is_task rights bytes alone,
+                λ address may. reads_outside address (reads address may),
+                λ address may is_plain. writes_outside address (writes address may is_plain), sees,
+                λ address may. delivered_outside address (delivered address may));
+          update = λ start registers log old new is_task can may other address pins.
+              sound.update start registers log old new (has_task is_task) can
+                (retires_inside is_task (locks old new) registers may) other address
+                ((λ i. is_some (new address) && (alike_at cache pages view other).pinning i address)
+                  ∙ pins);
+          is_set_up = λ it is_service. sound.is_set_up it (alike.service ∙ is_service);
+          has_stack = λ changes. sound.has_stack (ap changes_pages alike.service ∙ changes);
+          claims_once =
+              λ registers probe is_task. absurd (never_claims sound registers probe is_task);
+          main_stays = λ is_main. alike.leaving ∙ sound.main_stays is_main;
+          buffer = λ address is_in. writes_outside address (sound.buffer address is_in);
+          pins = λ address does.
+              reads_outside address (sound.pins address ((λ i. alike.pinning i address) ∙ does));
+          fills = λ address does.
+              writes_outside address (sound.fills address ((λ i. alike.filling i address) ∙ does));
+          is_found =
+              λ registers it find is_task. sound.is_found registers it find (has_task is_task);
+          lends = λ registers it is_task. sound.lends registers it (has_task is_task);
+          gathered =
+              λ registers it sent is_task. sound.gathered registers it sent (has_task is_task);
+          futex = λ address does.
+              reads_outside address (sound.futex address ((λ i. alike.waiting i address) ∙ does));
+          unmapping = λ address does. grind_qf only (view.has_pages address,
+              sound.unmapping address ((λ i. alike.unmapping i address) ∙ does));
+          discarding = λ registers part address is_task inside.
+              grind_qf only (sound.discarding registers part address (has_task is_task) inside,
+                claimed address, view.has_pages address, view.are_apart address);
+          still_leaving = λ registers part address is_task inside.
+              grind_qf only (sound.still_leaving registers part address (has_task is_task) inside);
+          remapping = λ registers part size is_task.
+              let may = sound.remapping registers part size (has_task is_task) in
+              record {
+                is_mapped = λ address inside. grind_qf only (may.is_mapped address inside,
+                    claimed address, view.has_pages address, view.are_apart address);
+                stays_low = elim may.stays_low [
+                  | inl fits ↦ inl fits
+                  | inr (above, is_above, is_there) ↦
+                      inr (above, is_above, grind_qf only (is_there, view.has_pages above))
+                ];
+              };
+          uses_delivered = λ address does. delivered_outside address (
+              sound.uses_delivered address
+                ((λ i. alike.pinning i address || alike.waiting i address) ∙ does));
+          claims_alone = λ probe other is_claim.
+              elim (sound.claims_alone probe other (alike.service ∙ is_claim)) [
+                | inl same ↦ inl same
+                | inr gone ↦ inr ((alike_at cache pages view other).missing gone)
+              ];
+        }
+
+    foresees_inside :
+        {stamp : ℕ} {old new : Foresight} (after : Process processor)
+        (next : ViewOf cache pages after)
+        → Foresees id stamp now after old new
+        → Foresees id stamp seen (viewed cache pages after next) old new
+    foresees_inside {old} {new} _ next foresees = record {
+      retags = foresees.retags;
+      retries = λ other.
+          transport
+            (λ i.
+              KeepsProphecy ((alike_at cache pages view other).phase i)
+                ((alike_at cache pages next other).phase i) (old.will_retry other)
+                (new.will_retry other))
+            (foresees.retries other);
+    }
+
+  mod _ (now : Process processor) (view : ViewOf cache pages now) where
+    status_inside :
+        (status : Status) → HasStatus now status → HasStatus (viewed cache pages now view) status
+    status_inside deadlocked stuck =
+        (stuck.0, λ id. (alike_at cache pages view id).stuck ∙ stuck.1 id)
+    status_inside _ has = has
+
+    looks_inside :
+        (shown : Snapshot) → LooksLike now shown → LooksLike (viewed cache pages now view) shown
+    looks_inside shown looks = record {
+      status = status_inside shown.status looks.status;
+      trace = looks.trace;
+      asked = looks.asked;
+      refused_maps = looks.refused_maps;
+      refused_threads = looks.refused_threads;
+    }
+
+  pub rehosted :
+      {source : Source} (first : Process processor) (view : ViewOf cache pages first)
+      (claimed : HasClaimed cache pages first)
+      (inner : Forward (with_pages host cache image pages) source (viewed cache pages first view))
+      → Forward host source first
+  rehosted first first_view claimed inner = record {
+    Measure = inner.Measure;
+    Less = inner.Less;
+    is_well_founded = inner.is_well_founded;
+    Related = λ now foresight state used measures.
+        (view : ViewOf cache pages now) × inner.Related (viewed cache pages now view) foresight
+          state used measures
+        × HasClaimed cache pages now;
+    starts_drained = inner.starts_drained;
+    at_start = λ will_retry.
+        let it = inner.at_start will_retry in (it.0, it.1, it.2, (first_view, it.3, claimed));
+    follows = λ now after old new state used measures id label related is_alive move foresees.
+        let before = viewed cache pages now related.0 in
+        let sound = inner.is_sound before old state used measures related.1 is_alive id in
+        let (next, step) = process_step now related.0 id move sound in
+        let same = same_main_stack move (never_claims now related.0 id sound) in
+        let (last, at_end, movers, measure, stretch, still, progress) =
+          inner.follows before (viewed cache pages after next) old new state used measures id label
+            related.1 is_alive step (foresees_inside now related.0 id after next foresees) in
+        (last, at_end, movers, measure, stretch,
+          (next, still, λ address. ap (λ it. in_range it address) same ∙ related.2 address),
+          progress);
+    is_sound = λ now foresight state used measures related is_alive id.
+        sound_outside now related.0 id related.2
+          (inner.is_sound _ foresight state used measures related.1 is_alive id);
+    is_needed = λ now foresight state used measures related past is_alive id.
+        (alike_at cache pages related.0 id).asking _
+          (inner.is_needed _ foresight state used measures related.1 past is_alive id);
+    looks_alike = λ now foresight state used measures related shown looks.
+        inner.looks_alike _ foresight state used measures related.1 shown
+          (looks_inside now related.0 shown looks);
+    rests_alike = λ now foresight state used measures related may_hang id rests.
+        inner.rests_alike _ foresight state used measures related.1 may_hang id (
+          ap (λ stays. is_some now.ended || stays)
+            ((alike_at cache pages related.0 id).staying may_hang)
+          ∙ rests);
+  }

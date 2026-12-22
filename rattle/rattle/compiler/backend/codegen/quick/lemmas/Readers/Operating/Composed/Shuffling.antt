@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The programs that turn bytes or bits round. The method is that of the optimizing backend.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Composed use
+    bits_turned, bytes_reversed, bytes_turned, crossed, exchanged, low_groups
+from Rattle.flat.specs.Lemmas.Readers.Operating.Composed.Steps use Evaluates
+from Rattle.flat_ir.specs.Operators use is_wide, width_of
+from Rattle.flat_rules.specs.Lemmas.Rotations use from_own_bits
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.types use UnOp
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use low_bits-to_word, to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bits use bit_at, bits_reversed, bytes_swapped, from_places
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleLanguage.Value use from_bits, to_bits, width
+from RattleLemmas.Proofs.Words use swap_bytes-lt
+from RattleLemmas.Widths use bits as Widths-bits, w64
+from RattleLemmas.Words use swap_bytes
+from native.Bits use
+    bit_or-lt-two-pow, digit_laws, test_bit, test_bit-div-two-pow, test_bit-mod-two-pow,
+    test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit_def
+from native.Bool use eqb, leb, ltb, of_all_below
+from native.Decide use dec_lt
+from native.Nat use mod-eq_of_lt, pow-add, pow-suc
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## One exchange
+
+-- The place whose bit comes here.
+abbrev partner : (bits mask place : ℕ) → ℕ
+partner bits mask place = cond (test_bit mask place) (bits + place) (place - bits)
+
+-- The place is in a low group, or just above one.
+abbrev alternates : (bits mask place : ℕ) → Bool
+alternates bits mask place =
+    let follows = leb bits place && test_bit mask (place - bits) in
+    ltb place 64 && cond (test_bit mask place) (not follows && ltb (bits + place) 64) follows
+
+crossed_bit : (bits mask x place : ℕ)
+    → bits < 64
+    → alternates bits mask place ≡ true
+    → test_bit (crossed bits mask x % 2 ^ 64) place ≡ test_bit x (partner bits mask place)
+unfolding bin
+crossed_bit bits _ _ _ short is_alternate =
+    let amount : bits % 64 ≡ bits = omega only short in
+    let whole : (256 ^ 8 ≡ 2 ^ 64) × (Widths-bits w64 ≡ 64) = (refl, refl) in
+    rw (whole.0, whole.1, amount) (simp digit_laws (grind_qf only is_alternate))
+
+pub crosses : (bytes bits mask x : ℕ)
+    → (bytes ≤ 8) × (bits < 8 * bytes)
+    → mask ≡ low_groups bits % 256 ^ min bytes 8
+    → crossed bits mask x ≡ exchanged bytes bits x % 2 ^ 64
+unfolding bin exchanged
+crosses bytes bits _ _ (few, short) is_mask =
+    let pairs : ltb bits (8 * bytes) ≡ true = grind_qf only short in
+    let all : min bytes 8 ≡ bytes = omega only few in
+    rw (is_mask, all, pairs)
+      (sym (mod-eq_of_lt (bit_or-lt-two-pow 64 _ _ (omega only) (omega only))))
+
+pub stays : (bytes bits x : ℕ) → x < 2 ^ 64 → 8 * bytes ≤ bits → x ≡ exchanged bytes bits x % 2 ^ 64
+unfolding exchanged
+stays bytes bits _ small long =
+    let no_pair : ltb bits (8 * bytes) ≡ false = grind_qf only long in
+    rw no_pair (sym (mod-eq_of_lt small))
+
+-- ## All the bytes
+
+pub turns_at_once : (bytes x : ℕ)
+    → is_wide bytes ≡ true
+    → un UnOp.SwapBytes (width_of bytes) (x % 256 ^ bytes) ≡ bytes_reversed bytes x % 2 ^ 64
+unfolding bytes_reversed un
+turns_at_once bytes x wide = rw wide (
+    by_test (eqb bytes 4)
+      (λ four.
+        let same : bytes ≡ 4 = grind_qf only four in
+        rw same (sym (mod-eq_of_lt (omega only (swap_bytes-lt 4 (x % 256 ^ 4))))))
+      λ other.
+        let same : bytes ≡ 8 = grind_qf only (wide, other) in
+        rw same (sym (mod-eq_of_lt (swap_bytes-lt 8 (x % 256 ^ 8)))))
+
+pub turns_by_halves : (bytes x : ℕ)
+    → is_wide bytes ≡ false
+    → exchanged bytes 8 x % 2 ^ 64 ≡ bytes_reversed bytes x % 2 ^ 64
+unfolding bytes_reversed
+turns_by_halves _ _ narrow = rw narrow
+
+abbrev other_end : (total place : ℕ) → ℕ
+other_end total place = total - 8 - place / 8 * 8 + place % 8
+
+byte_power : (count : ℕ) → 256 ^ count ≡ 2 ^ (8 * count)
+byte_power zero = refl
+byte_power (suc count) =
+    let more : 8 * count + 8 ≡ 8 * suc count = omega only in
+    pow-suc 256 count
+    ∙ ap (λ it. it * 256) (byte_power count)
+    ∙ sym (pow-add 2 (8 * count) 8)
+    ∙ ap (λ it. 2 ^ it) more
+
+swapped_bit : (count x place : ℕ)
+    → place < 8 * count
+    → test_bit (swap_bytes count x) place ≡ test_bit x (other_end (8 * count) place)
+unfolding swap_bytes
+swapped_bit zero _ _ never = absurd (omega only never)
+swapped_bit (suc count) x place inside =
+    let rest = swap_bytes count (x / 256) in
+    ap (λ it. test_bit (x % 256 * it + rest) place) (byte_power count)
+    ∙ elim (dec_lt place (8 * count)) [
+      | yes low ↦
+          test_bit-mul-two-pow-add_of_lt (8 * count) (x % 256) rest place low
+          ∙ swapped_bit count (x / 256) place low
+          ∙ test_bit-div-two-pow 8 x (other_end (8 * count) place)
+          ∙ ap (test_bit x) omega
+      | no high ↦
+          test_bit-mul-two-pow-add_of_le (8 * count) (x % 256) rest place
+            (omega only (swap_bytes-lt count (x / 256), byte_power count)) omega
+          ∙ test_bit-mod-two-pow 8 x (place - 8 * count)
+          ∙ ap₂ (λ is_low it. is_low && test_bit x it) {y = true} grind_qf omega
+    ]
+
+wide_bit : (bytes x place : ℕ)
+    → (place < 8 * bytes) × (place < 64) × (other_end (8 * bytes) place < 8 * bytes)
+    → test_bit (swap_bytes bytes (x % 256 ^ bytes) % 2 ^ 64) place
+      ≡ test_bit x (other_end (8 * bytes) place)
+wide_bit bytes x place (inside, short, near) =
+    let from = other_end (8 * bytes) place in
+    let tests : (ltb place 64 ≡ true) × (ltb from (8 * bytes) ≡ true) =
+      grind_qf only (short, near) in
+    test_bit-mod-two-pow 64 (swap_bytes bytes (x % 256 ^ bytes)) place
+    ∙ ap (λ it. it && test_bit (swap_bytes bytes (x % 256 ^ bytes)) place) tests.0
+    ∙ swapped_bit bytes (x % 256 ^ bytes) place inside
+    ∙ ap (λ it. test_bit (x % it) from) (byte_power bytes)
+    ∙ test_bit-mod-two-pow (8 * bytes) x from
+    ∙ ap (λ it. it && test_bit x from) tests.1
+
+-- ## Several
+
+data Move : Type 0 where
+  pairs_of : (bits : ℕ) → Move
+  all_bytes : Move
+
+mod _ (bytes : ℕ) where
+  abbrev mask_for : (bits : ℕ) → ℕ
+  mask_for bits = low_groups bits % 256 ^ bytes
+
+  abbrev before : (bits place : ℕ) → ℕ
+  before bits place = cond (ltb bits (8 * bytes)) (partner bits (mask_for bits) place) place
+
+  abbrev is_moved : (bits place : ℕ) → Bool
+  is_moved bits place =
+      cond (ltb bits (8 * bytes)) (ltb bits 64 && alternates bits (mask_for bits) place)
+        (ltb place 64)
+
+  exchanged_bit : (bits x place : ℕ)
+      → is_moved bits place ≡ true
+      → test_bit (exchanged bytes bits x % 2 ^ 64) place ≡ test_bit x (before bits place)
+  unfolding exchanged
+  exchanged_bit bits x place moved =
+      by_test (ltb bits (8 * bytes))
+        (λ pairs.
+          let both = rw pairs at moved in
+          rw pairs
+            (crossed_bit bits (mask_for bits) x place (grind_qf only both) (grind_qf only both)))
+        λ other. rw (other, test_bit-mod-two-pow 64 x place, rw other at moved)
+
+  reversed_bit : (x place : ℕ)
+      → cond (is_wide bytes) (ltb place (8 * bytes)) (is_moved 8 place) ≡ true
+      → test_bit (bytes_reversed bytes x % 2 ^ 64) place
+        ≡ test_bit x (cond (is_wide bytes) (other_end (8 * bytes) place) (before 8 place))
+  unfolding bytes_reversed un
+  reversed_bit x place moved =
+      by_test (is_wide bytes)
+        (λ wide.
+          let inside = rw wide at moved in
+          rw wide (
+            by_test (eqb bytes 4)
+              (λ four.
+                let same : bytes ≡ 4 = grind_qf only four in
+                rw same (wide_bit 4 x place (grind_qf only (inside, same))))
+              λ other.
+                let same : bytes ≡ 8 = grind_qf only (wide, other) in
+                rw same (wide_bit 8 x place (grind_qf only (inside, same)))))
+        λ narrow. rw narrow (exchanged_bit 8 x place (rw narrow at moved))
+
+  abbrev through : List Move → ℤ → ℤ
+  through [] n = n
+  through (pairs_of bits ∷ rest) n = through rest (pos (exchanged bytes bits (to_word n)))
+  through (all_bytes ∷ rest) n = through rest (pos (bytes_reversed bytes (to_word n)))
+
+  abbrev source : List Move → (place : ℕ) → ℕ
+  source [] place = place
+  source (pairs_of bits ∷ rest) place = before bits (source rest place)
+  source (all_bytes ∷ rest) place =
+      cond (is_wide bytes) (other_end (8 * bytes) (source rest place))
+        (before 8 (source rest place))
+
+  abbrev are_moved : List Move → (place : ℕ) → Bool
+  are_moved [] _ = true
+  are_moved (pairs_of bits ∷ rest) place = are_moved rest place && is_moved bits (source rest place)
+  are_moved (all_bytes ∷ rest) place =
+      are_moved rest place
+      && cond (is_wide bytes) (ltb (source rest place) (8 * bytes)) (is_moved 8 (source rest place))
+
+  bit_through : (levels : List Move) (n : ℤ) (place : ℕ)
+      → are_moved levels place ≡ true
+      → test_bit (to_word (through levels n)) place ≡ test_bit (to_word n) (source levels place)
+  bit_through [] _ _ _ = refl
+  bit_through (pairs_of bits ∷ rest) n place moved =
+      bit_through rest _ place (grind_qf only moved)
+      ∙ exchanged_bit bits (to_word n) (source rest place) (grind_qf only moved)
+  bit_through (all_bytes ∷ rest) n place moved =
+      bit_through rest _ place (grind_qf only moved)
+      ∙ reversed_bit (to_word n) (source rest place) (grind_qf only moved)
+
+abbrev comes_from : IntTy → List Move → (wanted : ℕ → ℕ) (place : ℕ) → Bool
+comes_from own levels wanted place =
+    let bytes = width own / 8 in
+    are_moved bytes levels place
+    && eqb (source bytes levels place) (wanted place)
+    && ltb (wanted place) (width own)
+
+is_shuffled : (own : IntTy) (levels : List Move) (wanted : ℕ → ℕ) (m : ℤ)
+    → IsWordSized own
+    → ((place : ℕ) → place < width own → comes_from own levels wanted place ≡ true)
+    → let bits = from_places (width own) λ place. bit_at (to_bits own m) (wanted place) in
+      from_bits own bits ≡ wrap own (through (width own / 8) levels m)
+is_shuffled own levels wanted m sized each =
+    let n = through (width own / 8) levels m in
+    ap (from_bits own) (
+      from_own_bits (width own) (to_word n) _ (λ place inside.
+        let holds = each place inside in
+        let near : ltb (wanted place) (width own) ≡ true = grind_qf only holds in
+        sym (test_bit_def (to_bits own m) (wanted place))
+        ∙ ap (λ bits. test_bit bits (wanted place)) (sym (low_bits-to_word own m sized))
+        ∙ test_bit-mod-two-pow (width own) (to_word m) (wanted place)
+        ∙ ap (λ it. it && test_bit (to_word m) (wanted place)) near
+        ∙ ap (test_bit (to_word m)) (grind_qf only holds)
+        ∙ sym (bit_through (width own / 8) levels m place (grind_qf only holds))
+        ∙ test_bit_def (to_word n) place)
+      ∙ low_bits-to_word own n sized)
+
+-- ## The programs
+
+abbrev other_byte : IntTy → (place : ℕ) → ℕ
+other_byte own place = width own - 8 - place / 8 * 8 + place % 8
+
+abbrev other_bit : IntTy → (place : ℕ) → ℕ
+other_bit own place = width own - 1 - place
+
+each_byte : (own : IntTy)
+    → IsWordSized own
+    → (place : ℕ) → place < width own
+    → comes_from own [ all_bytes ] (other_byte own) place ≡ true
+unfolding test_bit
+each_byte u128 never = absurd never
+each_byte i128 never = absurd never
+each_byte own _ = of_all_below (width own) (comes_from own [ all_bytes ] (other_byte own)) refl
+
+each_bit : (own : IntTy)
+    → IsWordSized own
+    → (place : ℕ) → place < width own
+    → comes_from own [ pairs_of 1, pairs_of 2, pairs_of 4, all_bytes ] (other_bit own) place ≡ true
+unfolding test_bit
+each_bit u128 never = absurd never
+each_bit i128 never = absurd never
+each_bit own _ =
+    of_all_below (width own)
+      (comes_from own [ pairs_of 1, pairs_of 2, pairs_of 4, all_bytes ] (other_bit own)) refl
+
+mod _ (own : IntTy) (m : ℤ) (sized : IsWordSized own) where
+  pub swaps_bytes :
+      Evaluates own bytes_turned m m (from_bits own (bytes_swapped (width own) (to_bits own m)))
+  swaps_bytes =
+      let levels : List Move = [ all_bytes ] in
+      rw (is_shuffled own levels (other_byte own) m sized (each_byte own sized))
+        (fits-wrap own (through (width own / 8) levels m), refl)
+
+  pub reverses_bits :
+      Evaluates own bits_turned m m (from_bits own (bits_reversed (width own) (to_bits own m)))
+  reverses_bits =
+      let levels : List Move = [ pairs_of 1, pairs_of 2, pairs_of 4, all_bytes ] in
+      rw (is_shuffled own levels (other_bit own) m sized (each_bit own sized))
+        (fits-wrap own (through (width own / 8) levels m), refl)

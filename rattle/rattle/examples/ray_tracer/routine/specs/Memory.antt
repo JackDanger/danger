@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores, in terms of one walker or one queue.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernel.specs.Steps use LANES, WORDS, Words, column, enqueue, put, put_lanes
+from Rattle.routine.specs.Call use HasFloats, HasQueues, HasWalkers
+from Rattle.routine.specs.Vectors use Has, Holds, by_lanes, packed, spread_word, word, wrapping
+from RattleAssembly.Proofs.Lanes use lane-first, lane-lt
+from RattleAssembly.Proofs.Running use stored
+from RattleAssembly.State use Size, lane, size32, size8
+from RattleIeee.Float use Float
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+pub stores_one : (size : Size) (index n : ℕ) (old : Words) (k : ℕ)
+    → stored size index 1 n old k ≡ cond (eqb k index) (lane size 0 n) (old k)
+unfolding stored
+stores_one _ _ _ _ _ = grind_qf
+
+pub put-same : {A : Type 0} (k : ℕ) (new : A) (old : ℕ → A) → put k new old k ≡ new
+unfolding put
+put-same _ _ _ = grind_qf
+
+put-at : (r : ℕ) (w : Words) (all : ℕ → Words) (n i : ℕ)
+    → put r w all n i ≡ cond (eqb n r) (w i) (all n i)
+unfolding put
+put-at r w all n i = by (eqb n r)
+  where
+    by : (test : Bool) → cond test w (all n) i ≡ cond test (w i) (all n i)
+    by true = refl
+    by false = refl
+
+-- ---- Walker r has become w, and the others are as they were.
+
+pub record Shows (all : ℕ → Words) (r : ℕ) (flat w : Words) : Type 0 where
+  pub own : (i : ℕ) → i < WORDS → (flat (WORDS * r + i) ≡ w i) × w i < 2 ^ 32
+  pub others : (n i : ℕ)
+      → n < 256 × i < WORDS
+      → ¬ (n ≡ r)
+      → (flat (WORDS * n + i) ≡ all n i) × all n i < 2 ^ 32
+
+pub opened : {all : ℕ → Words} {flat : Words}
+    → HasWalkers flat all
+    → (r : ℕ) → r < 256
+    → Shows all r flat (all r)
+opened h r small = record {
+  own = λ i few. h.at r i (small, few);
+  others = λ n i inside _. h.at n i inside;
+}
+
+mod _ {all : ℕ → Words} {r : ℕ} {flat w : Words} (h : Shows all r flat w) where
+  pub closed : HasWalkers flat (put r w all)
+  closed = record {
+    at = λ n i inside.
+        rw (put-at r w all n i) (grind_qf only (h.own i inside.1, h.others n i inside));
+  }
+
+  pub spreads :
+      (i : ℕ) → ltb i WORDS ≡ true → Has (packed λ _. word 0 (flat (WORDS * r + i))) λ _. w i
+  spreads i few = spread_word _ (omega only (h.own i (grind_qf only few)))
+
+  pub reads_lanes :
+      (i : ℕ) → i + LANES ≤ WORDS → Has (packed λ k. flat (WORDS * r + i + k)) λ k. w (i + k)
+  reads_lanes i room = wrapping _ λ k few. grind_qf only (h.own (i + k) (omega only (room, few)))
+
+  pub writes : (k : ℕ) {n x : ℕ}
+      → k < WORDS × (n % 2 ^ 32 ≡ x)
+      → Shows all r (stored size32 (WORDS * r + k) 1 n flat) (put k x w)
+  unfolding put
+  writes k {n} is = record {
+    own = λ i few. rw stores_one (grind_qf only (h.own i few, is, lane-first size32 0 n omega));
+    others = λ m i inside apart.
+        rw stores_one (grind_qf only (h.others m i inside apart, is.0, inside, apart));
+  }
+
+  pub writes_lanes : (k : ℕ) {n : ℕ} {x : Words}
+      → k + LANES ≤ WORDS
+      → Has n x
+      → Shows all r (stored size32 (WORDS * r + k) LANES n flat) (put_lanes k x w)
+  unfolding put_lanes stored
+  writes_lanes k {n} room has = record {
+    own = λ i few. grind_qf only (h.own i few, has.at (i - k), lane-lt size32 (i - k) n);
+    others = λ m i inside apart. grind_qf only (h.others m i inside apart, room, inside, apart);
+  }
+
+-- ---- The other arrays
+
+pub joins : {flat : Words} {all : ℕ → Words}
+    → HasQueues flat all
+    → (kind r : ℕ) {a b : ℕ}
+    → let n = all kind 255 in
+      n < 256 × (a % 256 ≡ r) × (b % 256 ≡ (n + 1) % 256)
+      → HasQueues
+          (stored size8 (256 * kind + 255) 1 b (stored size8 (256 * kind + n) 1 a flat))
+          (enqueue kind r all)
+unfolding enqueue
+joins h _ _ {a} {b} is = record {
+  at = λ n i inside.
+      simp (stores_one, put-at)
+        unfold put in
+          grind_qf only
+            (h.at n i inside, inside, is, lane-first size8 0 a omega, lane-first size8 0 b omega);
+}
+
+pub loads : {rows : ℕ} {flat : Words} {all : List (List (List Float))}
+    → HasFloats rows flat all
+    → (n : ℕ) → n < length all
+    → (row : ℕ) → ltb row rows ≡ true
+    → Holds (packed λ k. flat (LANES * rows * n + LANES * row + k)) λ k. column all n k row
+loads h n inside row few = by_lanes _ λ k small. h.at n row k (inside, grind_qf only few, small)

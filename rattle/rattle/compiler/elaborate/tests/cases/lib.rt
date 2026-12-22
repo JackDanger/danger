@@ -1,0 +1,175 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+mod levels;
+
+#[derive(Drop)]
+struct Guard<'a> { owned: Box<u8>, bytes: &'a [u8], one: &'a mut u8, pair: &'a (u8, u8) }
+
+trait Any {}
+impl Any for Guard<'_> {}
+
+fn later() {} //
+
+#[derive(Drop)]
+struct Cell(u8);
+impl Cell {
+    fn set(&mut self, _value: u8) {} //
+}
+
+// Only a written borrow or `ref` keeps a temporary past its `let`.
+fn written_borrow(lock: fn() -> Guard<'static>) { let _r = &lock().bytes[0]; later(); } // call element call drop
+fn coerced_to_dyn(lock: fn() -> Guard<'static>) { let _r: &dyn Any = &lock(); later(); } // call call call drop
+fn coerced_slice(lock: fn() -> Guard<'static>) { let _r: &[u8] = lock().bytes; later(); } // call drop call
+fn through_cast(lock: fn() -> Box<u8>) { let _r = &*(&lock() as &Box<u8>); later(); } // call drop call
+fn coerced_reference(lock: fn() -> Guard<'static>) { let _r: &u8 = lock().one; later(); } // call drop call
+fn default_binding_mode(lock: fn() -> Guard<'static>) { let (_a, _b) = lock().pair; later(); } // call drop call
+
+// A guard is tried once for each alternative that matches.
+fn overlapping(x: u8, c: bool) { match x { 1 | _ if c => {} _ => {} } } //
+fn overlapping_fields(x: (u8, u8), c: bool) { match x { (1, _) | (_, 1) if c => {} _ => {} } } //
+fn let_guard(x: u8, y: Option<u8>) { match x { 1 | _ if let Some(_) = y && let 0 = x => {} _ => {} } } // LetGuardOnAlternatives
+fn disjoint(x: Option<u8>, c: bool) { match x { None | Some(1 | 2..=3) if c => {} _ => {} } } //
+
+// An index is checked in its turn, even if its element is never used.
+fn unused(a: &[u8], i: usize) { let _ = a[i]; } // element
+fn unmatched(a: &[u8], i: usize) { match a[i] { _ => {} } } // element
+fn before_index(a: [[u8; 2]; 2], i: usize, f: fn() -> usize) -> u8 { a[i][f()] } // element call
+fn before_argument(mut a: [Cell; 2], i: usize, f: fn() -> u8) { a[i].set(f()) } // element call element call
+fn only_a_part(mut a: [(u8, Cell); 2], i: usize, f: fn() -> u8) { a[i].1.set(f()) } // call call
+fn used(a: [u8; 2], i: usize) -> u8 { a[i] } //
+
+fn raw_temporary(f: fn() -> (u8, u8)) { let _p = &raw const f().0; } // AddressOfTemporary
+
+// The closure takes both boxes, so they are dropped with it.
+fn captured_whole(p: (Box<u8>, Box<u8>)) { { let _c = || if let (_a, _) = p {}; } later(); } // drop call
+
+// A cast to the same type is no scope for temporaries.
+fn same_type(lock: fn() -> (Box<u8>, [u8; 1]), f: fn([u8; 1])) { f(lock().1 as [u8; 1]); } // call call drop
+
+// A future has values, though its type shows no variant.
+async fn pause() {} //
+fn ignored() { let _ = pause(); } // call drop
+fn no_arms() { match pause() {} } // NotExhaustive
+fn beside(c: bool) { match (c, pause()) { (true, _) => {} } } // NotExhaustive
+
+// An `await` that can't be reached keeps nothing.
+async fn unreached(p: (Box<u8>, u8)) { let (_a, _) = p; return; pause().await; } // drop
+
+// Besides its futures, a frame is the home only of what is still needed and costs too much to copy.
+async fn dead() { let a = [0u8; 99]; let _b = a; pause().await; } // call drop frame
+async fn large() { let a = [0u8; 99]; pause().await; let _b = a; } // call drop frame frame
+async fn in_turn() -> u8 { let a = 1u8; pause().await; let b = a; pause().await; b } // call drop call drop frame frame
+async fn crosses_two() -> u8 { let a = 1u8; pause().await; pause().await; a } // call drop call drop frame frame frame
+async fn tight_loop(mut a: bool) { pause().await; pause().await; while a { a = false; } } // call drop call drop frame frame
+async fn crowded(a: u8) -> [u8; 7] { let (b, c, d, e, f, g) = (a, a, a, a, a, a); pause().await; [a, b, c, d, e, f, g] } // call drop frame frame
+
+// What a move leaves in a box would be dropped before the box is, unless the box is a variable.
+fn part_of_box(b: Box<(Box<u8>, Box<u8>)>) -> Box<u8> { b.0 } // call drop
+fn part_of_field(mut p: Box<(Box<u8>, u8)>) { let _x = p.0; loop { p = Box::new((Box::new(p.1), 0)); } } // PartialMoveOutOfBox
+fn all_of_box(b: Box<(Box<u8>, u8)>) -> Box<u8> { b.0 } // call
+fn empty_variant(b: Box<Option<Box<u8>>>) { if let Some(_x) = *b {} } // call drop drop
+
+// An `else` counts even if its pattern always matches.
+fn captured_by_else(x: Box<u8>) { { let _c = || { let _y = 0u8 else { let _z = x; return }; }; } later(); } // drop call
+fn checked_else(p: (u8, u8)) { if let (_a, _) = p {} else { later() } } // call
+
+// Only a type's own impls may skip its `drop` without moving a field.
+struct Token(u8);
+impl Drop for Token {
+    fn drop(&mut self) {} //
+}
+fn only_looks(t: Token) { let Token(_n) = t; } // drop
+fn keeps_drop(t: Token) { let Token(..) = t; } // drop
+
+fn coerced_box(b: Box<dyn Any + Drop>) { let _: Box<dyn Any + Drop> = b; later(); } // drop call
+fn inferred_box(b: Box<dyn Any + Drop>) { let _: _ = b; later(); } // call drop
+
+// The two parts are dropped separately if the target jumps.
+fn target_jumps(a: &mut [(Box<u8>, Box<u8>)], f: fn() -> Box<u8>) { a[return] = (f(), f()); } // call call drop drop
+
+// The guard would freeze `r`, but only what it points to is captured.
+fn guard_in_closure(r: &(u8, bool)) { let _c = || match r { (_, false) if true => {} _ => {} }; } //
+
+// A write through a pointer takes `deref_mut` on the way to it, if every step has one.
+struct Both<T>(T);
+impl<T> core::ops::Deref for Both<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 } //
+}
+impl<T> core::ops::DerefMut for Both<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 } //
+}
+
+struct Shared<T>(T);
+impl<T> core::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 } //
+}
+
+fn shared_path(p: &Shared<*mut u8>) { unsafe { ***p = 5 } } // call
+fn mixed_path(p: &mut Both<Shared<*mut u8>>) { unsafe { ****p = 5 } } // PartlyMutablePath
+
+#[derive(Drop)]
+enum Lent<'a> { One(&'a Box<u8>), Zero }
+impl Lent<'_> {
+    fn by_name(f: fn() -> Box<u8>) { let _x = Lent::One(&f()); later(); } // call call drop
+}
+type Alias<'a> = Lent<'a>;
+fn by_alias(f: fn() -> Box<u8>) { let _x = Alias::One(&f()); later(); } // call drop call
+
+// A closure's result can hold the witness of another closure.
+#[derive(Drop)]
+struct Visitor<F: Fn(&u8)>(F);
+fn returns_a_visitor() { let _f = || Visitor(|_p: &u8| {}); } //
+
+// A `move` closure copies a field from any depth.
+struct Deep((u8, Box<u8>));
+impl Drop for Deep {
+    fn drop(&mut self) {} // drop
+}
+fn copies_a_deep_field(d: Deep) { { let _c = move || d.0.0; } later(); } // call drop
+
+// An `impl Owns` changes no drop.
+#[derive(Drop)]
+struct Owner(u8, Box<u8>);
+unsafe impl core::marker::Owns for Owner {}
+fn moves_nothing(o: Owner) { let Owner(_n, _) = o; later(); } // call drop
+
+// Each closure's type has the last one's eight times.
+fn growing_closures() { // ClosureTooLarge
+    let c = || {};
+    let all = (c, c, c, c, c, c, c, c); let c = move || { let _kept = all; };
+    let all = (c, c, c, c, c, c, c, c); let c = move || { let _kept = all; };
+    let all = (c, c, c, c, c, c, c, c); let c = move || { let _kept = all; };
+    let all = (c, c, c, c, c, c, c, c); let c = move || { let _kept = all; };
+    let all = (c, c, c, c, c, c, c, c); let c = move || { let _kept = all; };
+}
+
+// A closure's type can't contain itself, even through the signature of one that it captures.
+fn own_argument() { let f = |_p| {}; let g = move || { let _r = &f; }; f(g); } // ClosureInItself
+
+// Nine exits share one copy of nine drops, and the function's end has another.
+type B = Box<u8>;
+fn shared_drops(x: bool, _a: B, _b: B, _c: B, _d: B, _e: B, _f: B, _g: B, _h: B, _i: B) { // drop drop drop drop drop drop drop drop drop drop drop drop drop drop drop drop drop drop
+    if x { return } if x { return } if x { return } if x { return } if x { return }
+    if x { return } if x { return } if x { return } if x { return }
+}
+
+// Ten fields would need flags, so each arm drops its own.
+#[derive(Drop)]
+enum Wide { First(B, B, B, B, B, B), Second(B, B, B, B, B, B) }
+fn early_drops(it: Wide) { // call drop drop drop drop drop drop call drop drop drop drop drop drop
+    match it { Wide::First(_a, ..) => later(), Wide::Second(_a, ..) => later() }
+}
+
+// Not if the enum borrows.
+#[derive(Drop)]
+enum Borrowing<'a> { First(B, B, B, B, B, B), Second(B, B, B, B, B, B, &'a u8) }
+fn late_drops(it: Borrowing<'_>) { // call drop call drop drop drop drop drop drop drop drop drop drop drop
+    match it { Borrowing::First(_a, ..) => later(), Borrowing::Second(_a, ..) => later() }
+}
+
+// With only guarded arms, a `match` opens its box.
+enum Void {}
+fn all_guarded(b: &Box<Void>, c: bool) { match **b { _ if c => {} } } // call

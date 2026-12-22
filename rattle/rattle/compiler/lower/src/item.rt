@@ -1,0 +1,534 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Lowers types, impls, thread locals and foreign functions.
+
+ghost { from Rattle.lower.specs.Foreign use adapter_id, forwarder };
+ghost { from Rattle.lower.specs.Internal.Declaring use IsWrittenIn };
+ghost { from Rattle.lower.specs.Internal.Providing use Adds };
+ghost { from Rattle.lower.specs.Items use is_cell, repr_with };
+ghost { from Rattle.lower.specs.Lowers use OnlyGrows };
+ghost { from Rattle.lower.specs.OfImpls use written_type, written_witness };
+ghost { from Rattle.mir.specs.Items use repr_of, written_function_of };
+ghost { from Rattle.types.specs.Closure.Mentions use is_foreign };
+ghost { from Rattle.types.specs.Table use Has };
+ghost {
+  from Rattle.types.types use item-ItemKind as ItemKind, item-signature-Signature as Signature
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use Contains };
+
+use crate::built_in::terms_in;
+use crate::checked::{after, nth, to_u32};
+use crate::constants::{discriminants_of, tag_for};
+use crate::erasure::{Erasure, trait_in, trait_item};
+use crate::tags::stored_tag;
+use crate::upcasts::upcast;
+use crate::{Context, Error, Lowered, Scratch, foreign_call};
+use base::{ItemId, SmallVec};
+use foreign::Crossing;
+use mir::{Declaration, Form, List, Method, PackedFunction, TermIndex, ThreadLocal, TypeDefinition};
+use types::{
+    Access, Definition, Head, Impl, Implementation, Item, ItemKind, LangItem, Origin, Part, Scalar,
+    Table, Ty,
+};
+
+impl<'a> Context<'a> {
+    ghost { from Rattle.lower.specs.Foreign use Crosses };
+    ghost {
+      from Rattle.lower.specs.Internal.Declaring use CanDeclare, IsImplOf, IsValueOf, MayImplement
+    };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Erasable use IsStarted, StaysOn };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Describing use Describes };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Erasing use known_by };
+    ghost { from Rattle.lower.specs.Internal.Running use FillsParts, GivesImpl, LacksPart };
+    ghost { from Rattle.types.specs.Closure.Mentions use parts_of };
+    ghost {
+      from Rattle.lower.specs.Items use
+        GivesHeader, LacksTerms, LowersItem, RefusesHeader, RefusesItem
+    };
+    ghost { from Rattle.lower.specs.Order use values_use };
+    ghost { from Rattle.lower.specs.Internal.Members use member_for };
+    ghost { from Rattle.lower.specs.Known use as_impl, direct_method, known_of };
+    ghost { from Rattle.mir.types use item-Entry as Entry_variants_ };
+    ghost { from RattleLemmas.Quantifiers use All };
+    ghost { from RattleLemmas.Results use IfErr, IfOk, MatchResult, OnOk };
+    ghost { from RattleLemmas.Options use IfSome, IsSomeAnd };
+    ghost { from Rattle.types.specs.Items use find };
+    ghost { from Rattle.types.specs.Known use IsItem };
+    ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+
+    /// Adds the item's declaration, if MIR needs one that doesn't come from a body.
+    pub(crate) fn item_in(
+        &self,
+        item: &Item,
+        scratch: &mut Scratch,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires { CanDeclare self.now item.now }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures lowers { OnOk result (LowersItem (known_by self.now) item.now out.old out.new) }
+        ensures refuses { IfErr result (RefusesItem (known_by self.now) item.now) }
+        ensures impls {
+            IfSome (as_impl item.now) λ it. GivesImpl self.now item.now it out.old out.new result
+        }
+        ensures crosses { Crosses (known_by self.now) item.now out.old out.new result }
+    {
+        match item.kind() {
+            ItemKind::Type(definition) => self.definition(item, definition, scratch, out),
+            ItemKind::Impl(it) => self.trait_impl(item, it, scratch, out),
+            ItemKind::ThreadLocal(ty) => self.thread_local(item, *ty, out),
+            ItemKind::Function(it) => {
+                // A call passes even an intrinsic each generic argument.
+                if !it.has_body() {
+                    scratch
+                        .erasure
+                        .start(self, item.generics().parameters(), item.table())?;
+                }
+                if matches!(it.implementation(), Implementation::Upcast) {
+                    return upcast(self, item, it, scratch, out);
+                }
+                if !Crossing::is_needed(item) {
+                    return Ok(());
+                }
+                self.foreign_function(item, scratch, out)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A function's or a const's generics, parameters and result, with an empty body.
+    pub(crate) fn header_in(
+        &self,
+        item: &Item,
+        scratch: &mut Scratch,
+    ) -> Result<Option<PackedFunction>, Error>
+        requires { CanDeclare self.now item.now }
+        ensures gives { IfOk result (GivesHeader (known_by self.now) item.now) }
+        ensures refuses { IfErr result (RefusesHeader (known_by self.now) item.now) }
+        ensures plain { IfOk result λ it. IfSome it λ header. header.entry ≡ Entry_variants_.Start }
+    {
+        let signature = match item.kind() {
+            ItemKind::Function(it) => SmallVec::from_slice(item.table().children_at(it.ty())),
+            ItemKind::Const(ty) => SmallVec::from_slice(&[*ty]),
+            _ => return Ok(None),
+        };
+        let types = signature.as_slice();
+        self.erase_signature(item, types, &mut scratch.erasure, &mut scratch.locals)?;
+        Ok(Some(PackedFunction::new(&mir::Function {
+            generics: scratch.erasure.generics(),
+            parameters: List::new(after(&scratch.locals, 1)),
+            result: nth(&scratch.locals, 0),
+            variables: List::empty(),
+            entry: mir::Entry::Start,
+            body: mir::Body::empty(),
+        })))
+    }
+
+    /// A function's header whose variables are its parameters' pointees, each erased after the header's
+    /// own terms, and one letter for each parameter: `s` for a `&`, `u` for a `&mut`, `-` for any
+    /// other, whose variable is its own type. `None` if no parameter is a reference.
+    pub(crate) fn reference_header_in(
+        &self,
+        item: &Item,
+        scratch: &mut Scratch,
+    ) -> Result<Option<(String, PackedFunction)>, Error>
+        requires { CanDeclare self.now item.now }
+    {
+        let ItemKind::Function(it) = item.kind() else {
+            return Ok(None);
+        };
+        let table = item.table();
+        let signature = SmallVec::from_slice(table.children_at(it.ty()));
+        let types = signature.as_slice();
+        self.erase_signature(item, types, &mut scratch.erasure, &mut scratch.locals)?;
+        let (mut kinds, mut pointees, mut has_reference) = (String::new(), Vec::new(), false);
+        for index in 1..types.len() {
+            let ty = types[index];
+            let kind = match table.head_at(ty) {
+                Head::Reference(Access::Shared) => 's',
+                Head::Reference(Access::Unique) => 'u',
+                _ => '-',
+            };
+            let pointee = if kind == '-' {
+                nth(&scratch.locals, index)
+            } else {
+                has_reference = true;
+                scratch.erasure.add_type(self, table, nth(table.children_at(ty), 0))?
+            };
+            kinds.push(kind);
+            pointees.push(pointee);
+        }
+        if !has_reference {
+            return Ok(None);
+        }
+        Ok(Some((kinds, PackedFunction::new(&mir::Function {
+            generics: scratch.erasure.generics(),
+            parameters: List::new(after(&scratch.locals, 1)),
+            result: nth(&scratch.locals, 0),
+            variables: List::new(&pointees),
+            entry: mir::Entry::Start,
+            body: mir::Body::empty(),
+        }))))
+    }
+
+    fn erase_signature(
+        &self,
+        item: &Item,
+        types: &[Ty],
+        erasure: &mut Erasure,
+        erased: &mut Vec<mir::Ty>,
+    ) -> Result<(), Error>
+        requires item { CanDeclare self.now item.now }
+        requires types { All (IsValueOf self.now item.now) types.now }
+        ensures count { OnOk result (length erased.new ≡ length types.now) }
+        ensures describes {
+            let known = known_by self.now in
+            let uses = values_use item.now.table types.now in
+            MatchResult result
+              (λ _. Describes known item.now uses types.now erasure.new erased.new)
+              (LacksTerms known item.now uses)
+        }
+    {
+        let table = item.table();
+        erasure.start(self, item.generics().parameters(), table)?;
+
+        erased.clear();
+        for &ty in types {
+            erased.push(erasure.add_type(self, table, ty)?);
+        }
+        Ok(())
+    }
+
+    fn definition(
+        &self,
+        item: &Item,
+        definition: &Definition,
+        scratch: &mut Scratch,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires item { CanDeclare self.now item.now }
+        requires kind { item.now.kind ≡ ItemKind.«Type» definition.now }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures lowers { OnOk result (LowersItem (known_by self.now) item.now out.old out.new) }
+        ensures refuses { IfErr result (RefusesItem (known_by self.now) item.now) }
+    {
+        if matches!(
+            definition.origin(),
+            Origin::Coroutine(_) | Origin::Opaque(_)
+        ) {
+            return Ok(());
+        }
+        let (table, erasure) = (item.table(), &mut scratch.erasure);
+        erasure.start_declaration(self, item.generics().parameters(), table)?;
+
+        let (variants, fields) = (&mut scratch.variants, &mut scratch.locals);
+        variants.clear();
+        for variant in definition.variants() {
+            fields.clear();
+            for field in variant.fields() {
+                fields.push(erasure.add_type(self, table, field.ty())?);
+            }
+            variants.push(&List::new(fields));
+        }
+
+        let discriminants = discriminants_of(item.table(), definition)?;
+        out.declare(
+            item.id(),
+            &Declaration::Type(TypeDefinition {
+                generics: erasure.generics(),
+                variants: variants.as_list(),
+                repr: repr_with(definition, &discriminants),
+                hides_niche: is_cell(item),
+            }),
+        );
+        Ok(())
+    }
+
+    fn foreign_function(
+        &self,
+        item: &Item,
+        scratch: &mut Scratch,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires { CanDeclare self.now item.now }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures crosses { Crosses (known_by self.now) item.now out.old out.new result }
+    {
+        match foreign::fields_can_cross(self.items, item) {
+            Ok(true) => {}
+            Ok(false) => return Err(Error::FieldCannotCross),
+            Err(_) => return Err(Error::TooManyForeignTypes),
+        }
+        let Some(header) = self.header_in(item, scratch)? else {
+            return Ok(());
+        };
+
+        forward_if_foreign(item, &header, out);
+        foreign_call::declare_crossing(self.items, item, header, out);
+        Ok(())
+    }
+
+    fn thread_local(&self, item: &Item, ty: Ty, out: &mut Lowered) -> Result<(), Error>
+        requires item { CanDeclare self.now item.now }
+        requires kind { item.now.kind ≡ ItemKind.ThreadLocal ty }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures lowers { OnOk result (LowersItem (known_by self.now) item.now out.old out.new) }
+        ensures refuses { IfErr result (RefusesItem (known_by self.now) item.now) }
+    {
+        let erasure = Erasure::of_item(self, item)?;
+        out.declare(
+            item.id(),
+            &Declaration::ThreadLocal(ThreadLocal {
+                terms: erasure.generics().terms,
+                ty: erasure.ty(ty),
+            }),
+        );
+        Ok(())
+    }
+
+    fn trait_impl(
+        &self,
+        item: &Item,
+        it: &Impl,
+        scratch: &mut Scratch,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires item { CanDeclare self.now item.now }
+        requires kind { item.now.kind ≡ ItemKind.Impl it.now }
+        ensures grows { OnlyGrows out.old out.new }
+        ensures lowers { GivesImpl self.now item.now it.now out.old out.new result }
+    {
+        let Some(header) = it.implements() else {
+            return Ok(());
+        };
+        let trait_id = trait_in(item.table(), header).ok_or(Error::IncompleteImpl)?;
+        let (_, of) = trait_item(self, trait_id);
+        if of.is_marker() {
+            return Ok(());
+        } else if let Some(family) = self.view().as_family(trait_id) {
+            return self.family_impl(item, it, header, family, scratch, out);
+        }
+
+        let (table, erasure) = (item.table(), &mut scratch.erasure);
+        erasure.start_declaration(self, item.generics().parameters(), table)?;
+        let mut parts = self.impl_parts(item, it, trait_id, header, erasure)?;
+
+        // A default method first takes the trait's arguments, and then this impl as the witness.
+        let mut for_default = SmallVec::new();
+        for &argument in table.children_at(header) {
+            if !matches!(table.head_at(argument), Head::Binding(_)) {
+                for_default.push(erasure.add_term(self, table, argument)?);
+            }
+        }
+        // Those after `Self` are also further parts.
+        parts.extend_from_slice(after(for_default.as_slice(), 1));
+
+        let mut constants = Vec::new();
+        for &declared in of.constants() {
+            constants.push(self.impl_constant(item, declared, erasure)?);
+        }
+
+        let own = terms_in(0, erasure.generics().parameter_count);
+        for_default.push(erasure.make_term(Head::Impl(item.id()), &own));
+
+        let methods = &mut scratch.methods;
+        methods.clear();
+        for &declared in of.methods() {
+            methods.push(&match self.own_method(item.id(), it, declared) {
+                Some(function) => Method {
+                    function,
+                    arguments: List::new(&own),
+                },
+                None => Method {
+                    function: declared,
+                    arguments: List::new(for_default.as_slice()),
+                },
+            });
+        }
+
+        out.declare(
+            item.id(),
+            &Declaration::Impl(mir::Impl {
+                trait_id,
+                generics: erasure.generics(),
+                parts: List::new(parts.as_slice()),
+                methods: methods.as_list(),
+                constants: List::new(&constants),
+            }),
+        );
+        Ok(())
+    }
+
+    /// The function that a call through this impl can go straight to.
+    pub(crate) fn direct_method(
+        &self,
+        impl_id: ItemId,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Option<ItemId>
+        requires { MayImplement self.now impl_id trait_id index }
+        ensures {
+            result ≡ direct_method (known_of self.now.items.now self.now.local.now) impl_id index
+        }
+    {
+        let item = self.find(impl_id)?;
+        let ItemKind::Impl(it) = item.kind() else {
+            return None;
+        };
+        it.implements()?;
+
+        self.own_method(
+            impl_id,
+            it,
+            nth(trait_item(self, trait_id).1.methods(), index as usize),
+        )
+    }
+
+    /// The impl's function for a method, unless it takes the trait's default.
+    fn own_method(&self, impl_id: ItemId, it: &Impl, declared: ItemId) -> Option<ItemId>
+        requires { IsItem self.now.items.now declared }
+        ensures {
+            IsSomeAnd
+              (find self.now.items.now declared)
+              λ method. result ≡ member_for impl_id it.now method
+        }
+    {
+        let member = impl_id.child(self.listed(declared).name());
+        if it.members().contains(&member) {
+            Some(member)
+        } else {
+            None
+        }
+    }
+
+    /// A marker keeps its place among the parts, as `()`.
+    pub(crate) fn impl_parts(
+        &self,
+        item: &Item,
+        it: &Impl,
+        trait_id: ItemId,
+        header: Ty,
+        erasure: &mut Erasure,
+    ) -> Result<SmallVec<TermIndex>, Error>
+        requires item { IsImplOf self.now item.now it.now header trait_id }
+        requires ready { IsStarted self.now item.now.table item.now.generics erasure.old }
+        ensures ready { OnOk result (StaysOn self.now item.now.table erasure.old erasure.new) }
+        ensures fills {
+            let known = known_by self.now in
+            let global = find self.now.items.now in
+            IsSomeAnd (global trait_id) λ trait.
+              let parts = parts_of trait.kind in
+              MatchResult result
+                (FillsParts known global item.now it.now header trait parts erasure.old erasure.new)
+                (LacksPart known global item.now it.now header trait parts erasure.old)
+        }
+    {
+        let (table, mut parts) = (item.table(), SmallVec::new());
+        let (of, header_of) = trait_item(self, trait_id);
+        for declared in header_of.parts() {
+            let index = to_u32(parts.len());
+            let written = match *declared {
+                Part::Type(_) => written_part(table, header, index),
+                Part::Witness(bound) if self.has_table(of.table(), bound) => written_witness(
+                    it, index,
+                ),
+                Part::Witness(_) => {
+                    parts.push(erasure.make_term(Head::Scalar(Scalar::Unit), &[]));
+                    continue;
+                }
+                // The hidden impl, without the family's own arguments.
+                Part::Family(id) => {
+                    let (hidden, own) = (
+                        item.id().child(self.listed(id).name()),
+                        terms_in(0, erasure.generics().parameter_count),
+                    );
+                    parts.push(erasure.make_term(Head::Impl(hidden), &own));
+                    continue;
+                }
+            };
+            parts.push(erasure.add_term(self, table, written.ok_or(Error::IncompleteImpl)?)?);
+        }
+        Ok(parts)
+    }
+}
+
+fn repr_with<'t>(definition: &Definition, discriminants: &'t [i64]) -> mir::Repr<'t>
+    ensures { repr_of result ≡ repr_with definition.now discriminants.now }
+{
+    let mut repr = mir::Repr::default();
+    repr.discriminants = List::new(discriminants);
+    if let Some(tag) = stored_tag(definition) {
+        repr.tag = Some(tag_for(tag));
+    }
+    repr.align = definition.align() as u64;
+    if definition.is_never_zero() {
+        repr.valid = Some((1, u64::MAX));
+    }
+    if definition.pack() > 0 {
+        repr.pack = Some(definition.pack() as u64);
+    }
+    repr.form = if definition.is_union() {
+        mir::Form::Overlaid
+    } else if definition.has_c_payloads() {
+        mir::Form::CPayloads
+    } else {
+        mir::Form::Rust
+    };
+    repr
+}
+
+fn is_cell(item: &Item) -> bool
+    ensures { result ≡ is_cell item.now.lang }
+{
+    matches!(item.lang(), Some(LangItem::UnsafeCell))
+}
+
+fn forward_if_foreign(item: &Item, header: &PackedFunction, out: &mut Lowered)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds {
+        let forwards = forwarder (written_function_of header.now) (adapter_id item.now.path.text) in
+        (it : Signature)
+        → item.now.kind ≡ ItemKind.Function it
+        → Adds out.old out.new
+            (cond (is_foreign it.implementation) [ (item.now.path.id, forwards) ] [])
+            []
+    }
+{
+    if let ItemKind::Function(it) = item.kind()
+        && it.is_foreign()
+    {
+        let adapter = foreign::adapter_name(item.path().as_str());
+        foreign_call::define(item.id(), &header.get(), adapter.as_str(), out);
+    }
+}
+
+/// `Self`, or an associated type that the impl's header fixes.
+fn written_part(table: &Table, header: Ty, index: u32) -> Option<Ty>
+    requires { Has table.now header }
+    ensures written { IfSome result (IsWrittenIn table.now header) }
+    ensures value { result ≡ written_type table.now header index }
+{
+    if index == 0 {
+        return table.children_at(header).first().copied();
+    }
+    for &part in table.children_at(header) {
+        if table.head_at(part) == Head::Binding(index) {
+            return table.children_at(part).first().copied();
+        }
+    }
+    None
+}
+
+fn written_witness(it: &Impl, index: u32) -> Option<Ty>
+    ensures listed { IfSome result λ witness. Contains it.now.witnesses (index, witness) }
+    ensures value { result ≡ written_witness it.now index }
+{
+    for &(part, witness) in it.witnesses() {
+        if part == index {
+            return Some(witness);
+        }
+    }
+    None
+}

@@ -1,0 +1,350 @@
+// Modified by Anthropic, 2026-12-14
+
+//! A priority queue.
+
+mod drain;
+mod methods;
+pub(crate) mod sifting;
+
+use crate::fmt::{self, Debug, Formatter};
+use crate::vec::{self, Vec};
+use core::clone::ExactClone;
+use core::marker::Model;
+use core::mem;
+use core::slice;
+use core::slice::sort::{ByOrd, sift_down, sort_heap};
+use sifting::{is_cheaper_to_rebuild, lower_root, raise};
+
+pub use drain::Drain;
+pub use methods::PeekMut;
+
+pub type Iter<'a, T> = slice::Iter<'a, T>;
+pub type IntoIter<T> = vec::IntoIter<T>;
+
+/// The greatest element comes out first. Equal ones may not come out in the order that they went in.
+#[keyed_by(Ord)]
+pub struct BinaryHeap<T: Ord> {
+    elements: Vec<T>,
+
+    ghost order: { specs.binary_heap.IsHeap T-Ord.cmp elements },
+}
+
+impl<T: Ord> Model for BinaryHeap<T> {
+    ghost Value = { List T };
+    ghost BinaryHeap = { λ elements. elements };
+    ghost facts = { λ items. 2 * length items < specs.vec.address_space target × specs.vec.All {0} items T-facts };
+}
+
+unsafe impl<#[may_dangle] T: Drop + Ord> Drop for BinaryHeap<T> {
+    ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if { specs.vec.All self (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+        };
+}
+
+impl<T: Ord> BinaryHeap<T> {
+    pub const fn new() -> BinaryHeap<T>
+        ensures { result ≡ [] }
+    {
+        BinaryHeap { elements: Vec::new() }
+    }
+
+    pub fn with_capacity(capacity: usize) -> BinaryHeap<T>
+        ensures { result ≡ [] }
+    {
+        BinaryHeap { elements: Vec::with_capacity(capacity) }
+    }
+
+    /// The least element is first.
+    pub fn into_sorted_vec(self) -> Vec<T>
+        ensures { specs.cmp.Perm self result × specs.cmp.IsSorted T-Ord.cmp result }
+    {
+        let BinaryHeap { mut elements } = self;
+        sort_heap(elements.as_mut_slice(), ByOrd);
+        elements
+    }
+
+    pub fn clear(&mut self)
+    where
+        T: Drop,
+        ensures { self.new ≡ [] }
+    {
+        self.elements.clear();
+    }
+
+    pub fn push(&mut self, value: T)
+        ensures { specs.cmp.Perm self.new (value ∷ self.old) }
+    {
+        push_on(&mut self.elements, value);
+    }
+
+    pub fn pop(&mut self) -> Option<T>
+        ensures contents { specs.binary_heap.Takes self.old result self.new }
+        ensures greatest { specs.binary_heap.IsGreatest T-Ord.cmp self.old result }
+    {
+        pop_from(&mut self.elements)
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.elements.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.elements.is_empty()
+    }
+
+    pub fn peek(&self) -> Option<&T>
+        ensures found { specs.slice.Gets (0 < length self.now) (λ it. specs.slice.HasAt self.now 0 it.now) result }
+        ensures greatest {
+            specs.binary_heap.IsGreatest T-Ord.cmp self.now (elim result [ Some top ↦ Some top.now | None ↦ None ])
+        }
+    {
+        self.elements.as_slice().first()
+    }
+
+    /// These two give the elements in no promised order.
+    pub fn iter(&self) -> Iter<'_, T>
+        ensures { result ≡ self.now }
+    {
+        self.elements.as_slice().iter()
+    }
+
+    pub fn into_vec(self) -> Vec<T>
+        ensures { result ≡ self }
+    {
+        let BinaryHeap { elements } = self;
+        elements
+    }
+}
+
+impl<T: Ord> IntoIterator for BinaryHeap<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it };
+
+    fn into_iter(self) -> IntoIter<T> {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a, T: Ord> IntoIterator for &'a BinaryHeap<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it.now };
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+impl<T: Ord + Debug> Debug for BinaryHeap<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: Ord + Clone + ExactClone> Clone for BinaryHeap<T> {
+    ghost is_clone = { λ original clone. specs.clone.IsEquality T-Clone.is_clone → clone ≡ original };
+    ghost exact = { specs.clone.given T-Clone.exact λ keys _ _ it. it keys };
+
+    fn clone(&self) -> BinaryHeap<T> {
+        BinaryHeap { elements: self.elements.clone() }
+    }
+}
+
+impl<T: Ord> Default for BinaryHeap<T> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    fn default() -> BinaryHeap<T> {
+        BinaryHeap::new()
+    }
+}
+
+impl<'a, T: Ord + Copy + 'a> Extend<&'a T> for BinaryHeap<T> {
+    ghost extend_one_gives = { λ before item after. specs.cmp.Perm after (item.now ∷ before) };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = &'a T> + Drop,
+        I::IntoIter: Drop,
+    {
+        self.extend(items.into_iter().copied());
+    }
+
+    fn extend_one(collection: &mut BinaryHeap<T>, item: &'a T) {
+        collection.push(*item);
+    }
+}
+
+impl<T: Ord + Drop> Extend<T> for BinaryHeap<T> {
+    ghost extend_one_gives = { λ before item after. specs.cmp.Perm after (item ∷ before) };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let start = self.len();
+        push_each(&mut self.elements, items.into_iter());
+        mend_from(self.elements.as_mut_slice(), start);
+    }
+
+    fn extend_one(collection: &mut BinaryHeap<T>, item: T) {
+        collection.push(item);
+    }
+}
+
+impl<T: Ord> FromIterator<T> for BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> BinaryHeap<T>
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut elements: Vec<T> = Vec::new();
+        elements.extend(items);
+        Self::from(elements)
+    }
+}
+
+impl<T: Ord + Drop, const N: usize> From<[T; N]> for BinaryHeap<T> {
+    ghost from_gives = { λ elements heap. specs.cmp.Perm heap elements };
+
+    fn from(elements: [T; N]) -> BinaryHeap<T> {
+        Self::from(vec::from_array(elements))
+    }
+}
+
+impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
+    ghost from_gives = { λ elements heap. specs.cmp.Perm heap elements };
+
+    fn from(mut elements: Vec<T>) -> BinaryHeap<T> {
+        make_heap(elements.as_mut_slice());
+        BinaryHeap { elements }
+    }
+}
+
+impl<T: Ord> From<BinaryHeap<T>> for Vec<T> {
+    ghost from_gives = { λ heap elements. elements ≡ heap };
+
+    fn from(heap: BinaryHeap<T>) -> Vec<T> {
+        heap.into_vec()
+    }
+}
+
+// ---- The steps, on a vector whose order may be broken
+
+#[inline]
+fn push_on<T: Ord>(heap: &mut Vec<T>, value: T)
+    ensures contents { specs.cmp.Perm heap.new (value ∷ heap.old) }
+    ensures order {
+        specs.binary_heap.IsHeap T-Ord.cmp heap.old → specs.binary_heap.IsHeap T-Ord.cmp heap.new
+    }
+{
+    let place = heap.len();
+    heap.push(value);
+    raise(heap.as_mut_slice(), place, &mut ByOrd);
+}
+
+#[inline]
+fn pop_from<T: Ord>(heap: &mut Vec<T>) -> Option<T>
+    ensures contents { specs.binary_heap.Takes heap.old result heap.new }
+    ensures order {
+        specs.binary_heap.IsHeap T-Ord.cmp heap.old
+        → specs.binary_heap.IsHeap T-Ord.cmp heap.new × specs.binary_heap.IsGreatest T-Ord.cmp heap.old result
+    }
+{
+    let last = heap.pop()?;
+    if heap.is_empty() {
+        return Some(last);
+    }
+
+    let elements = heap.as_mut_slice();
+    let greatest = mem::replace(&mut elements[0], last);
+    let place = lower_root(elements, &mut ByOrd);
+    raise(elements, place, &mut ByOrd);
+    Some(greatest)
+}
+
+fn make_heap<T: Ord>(elements: &mut [T])
+    ensures contents { specs.cmp.Perm elements.new elements.old }
+    ensures order { specs.binary_heap.IsHeap T-Ord.cmp elements.new }
+{
+    let mut place = elements.len() / 2;
+    while place > 0 {
+        place -= 1;
+        lower(elements, place);
+    }
+}
+
+/// It puts the elements from `start` on in their places.
+fn mend_from<T: Ord>(elements: &mut [T], start: usize)
+    requires { start ≤ length elements.old }
+    ensures contents { specs.cmp.Perm elements.new elements.old }
+    ensures order {
+        specs.binary_heap.IsHeap T-Ord.cmp (take start elements.old) → specs.binary_heap.IsHeap T-Ord.cmp elements.new
+    }
+{
+    let len = elements.len();
+    if is_cheaper_to_rebuild(start, len) {
+        return make_heap(elements);
+    }
+    let mut place = start;
+    while place < len {
+        raise_in_front(elements, place);
+        place += 1;
+    }
+}
+
+#[inline]
+fn raise_in_front<T: Ord>(elements: &mut [T], place: usize)
+    requires { place < length elements.old }
+    ensures contents { specs.cmp.Perm elements.new elements.old }
+    ensures order {
+        specs.binary_heap.IsHeap T-Ord.cmp (take place elements.old)
+        → specs.binary_heap.IsHeap T-Ord.cmp (take (place + 1) elements.new)
+    }
+{
+    raise(elements.split_at_mut(place + 1).0, place, &mut ByOrd);
+}
+
+#[partial]
+#[never_panics]
+pub(crate) fn push_each<T, I: Iterator<Item = T> + Drop>(elements: &mut Vec<T>, items: I)
+    ensures { length elements.old ≤ length elements.new × (take (length elements.old) elements.new ≡ elements.old) }
+{
+    elements.reserve(items.size_hint().0);
+    for value in items {
+        elements.push(value);
+    }
+}
+
+fn lower<T: Ord>(elements: &mut [T], start: usize)
+    ensures contents { specs.cmp.Perm elements.new elements.old }
+    ensures order {
+        specs.sorting.IsHeapFrom T-Ord.cmp elements.old (start + 1)
+        → specs.sorting.IsHeapFrom T-Ord.cmp elements.new start
+    }
+{
+    if start >= elements.len() {
+        return;
+    }
+    sift_down(elements, start, &mut ByOrd);
+}

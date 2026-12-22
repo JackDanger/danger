@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The machine never gets stuck: a thread that hasn't returned has a step, and so has `main` always.
+-- So no claim about all runs holds just because a run stops short. An allocation may have
+-- no step but running out of room. A sleeper has to wake up first, which it always may.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, abort, advise_file, atomic, await_reply, find_thread_local,
+    map_file,
+    on_world, plain, remap_pages, reserve, spawn, system_call, wait, wake
+from RattleDenotation.Platform use Buffer, OpenCall, SystemCall
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use
+    Bytes, end_of, from_list, is_inside, overlap, overwrite, range, read_number
+from RattleLanguage.MemoryOp use
+    MemoryOp, allocate_stack, find_static, free_stack, free_thread_local, load, map_pages, store,
+    unmap_pages
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Syntax use AbortKind, acquire_release, i32, seq_cst
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, signed_word
+from RattleLanguage.Value use Pointer, Value, fits
+from RattleMachine.History use
+    Access, History, Location, Message, View, join, learn, message_at_age, messages_at,
+    record_access, sees_conflicts
+from RattleMachine.Machine use
+    State, StepBy, aborted, calls_platform, exhausts, faulted, halts, has_returned,
+    misuses_platform, moves, performs, returned, runs_out, spawns, violates
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, is_file_advice, latest_writes,
+    may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, send_buffers,
+    skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use
+    BlockKind, Memory, MemoryChoice, ThreadId, access, block_id, deallocate, find_block,
+    holds_static, is_pages, is_stack, is_thread_local, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleTrees.Node use choose, fault, fin, op, ret
+from native.Bool use eqb, leb
+from native.List use get_elem?, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub Possible : {A : Type 0} → Result A → Type 0
+Possible impossible = ⊥
+Possible _ = Unit
+
+-- As a record, so that the result can be inferred.
+pub record Goes {A : Type 0} (result : Result A) : Type 0 where
+  pub is_possible : Possible result
+
+pub finishes : {A : Type 0} {a : A} → Goes (done a)
+finishes = record { is_possible = tt }
+
+pub after : {A B : Type 0} (first : Result A) (next : A → Result B)
+    → Goes first
+    → ((a : A) → Goes (next a))
+    → Goes (first >>= next)
+after (done a) _ _ rest = rest a
+after undefined _ _ _ = record { is_possible = tt }
+after impossible _ stuck _ = absurd stuck.is_possible
+
+either : {A : Type 0} (b : Bool) (first second : Result A)
+    → Goes first
+    → Goes second
+    → Goes (cond b first second)
+either true _ _ goes _ = goes
+either false _ _ _ goes = goes
+
+pub by_option : {A Goal : Type 0} (found : Option A)
+    → (found ≡ none → Goal)
+    → ((a : A) → found ≡ some a → Goal)
+    → Goal
+by_option none missing _ = missing refl
+by_option (some a) _ present = present a refl
+
+pub checking : {B : Type 0} (b : Bool) (next : Unit {0} → Result B)
+    → Goes (next tt)
+    → Goes (require b >>= next)
+checking true _ goes = goes
+checking false _ _ = record { is_possible = tt }
+
+pub assuming : {B : Type 0} (b : Bool) (next : Unit {0} → Result B)
+    → b ≡ true
+    → Goes (next tt)
+    → Goes (assume b >>= next)
+assuming true _ _ goes = goes
+assuming false _ never _ = absurd (false≢true never)
+
+required_goes : {A : Type 0} (found : Option A) → Goes (required found)
+required_goes (some _) = finishes
+required_goes none = record { is_possible = tt }
+
+fits_a_word : (target : Target) (size : PointerSize) (result : ℤ)
+    → fits i32 result ≡ true
+    → fits (signed_word (record target { pointer_size = size })) result ≡ true
+fits_a_word _ bits32 _ small = small
+fits_a_word _ bits64 (pos n) small = grind_qf only small
+fits_a_word _ bits64 (negsuc n) small = grind_qf only small
+
+requiring : {B : Type 0} (b : Bool) (next : Unit {0} → Result B)
+    → ((u : Unit {0}) → Goes (next u))
+    → Goes (require b >>= next)
+requiring b next goes = checking b next (goes tt)
+
+needing : {A B : Type 0} (found : Option A) (next : A → Result B)
+    → ((a : A) → Goes (next a))
+    → Goes (required found >>= next)
+needing (some a) _ rest = rest a
+needing none _ _ = record { is_possible = tt }
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
+  access_goes : Goes (access memory pointer size)
+  access_goes = needing (block_id pointer) _ λ id. needing (get_elem? memory id) _ λ block.
+      checking (block.live && is_inside (range pointer.address size) block.addresses) _
+        (checking (not (any (overlap (range pointer.address size)) block.holes)) _ finishes)
+
+  pub load_goes : (align : ℕ) → Goes (load_bytes memory pointer size align)
+  load_goes align = checking (eqb (pointer.address % align) 0) _ (
+      either (eqb size 0) _ _ finishes
+        (after (access memory pointer size) _ access_goes λ _. finishes))
+
+  store_goes : (align : ℕ) (bytes : Bytes) → Goes (store_bytes memory pointer size align bytes)
+  store_goes align _ = checking (eqb (pointer.address % align) 0) _ (
+      either (eqb size 0) _ _ finishes (
+        after (access memory pointer size) _ access_goes
+          λ found. checking found.1.writable _ finishes))
+
+  free_goes : (may_free : BlockKind → Bool) → Goes (deallocate memory pointer size may_free)
+  free_goes may_free =
+      after (access memory pointer size) _ access_goes
+        λ found. checking (eqb size found.1.addresses.size && may_free found.1.kind) _ finishes
+
+pub record_goes :
+    (me : ThreadId) (new : Access) (history : History) → Goes (record_access me new history)
+record_goes me new history =
+    checking (sees_conflicts (history.views me) new 0 history.accesses) _ finishes
+
+-- The latest message can always be read.
+pub latest_goes : (view : View) (location : Location) (current : Bytes) (history : History)
+    → Goes (message_at_age view 0 (messages_at location current history))
+latest_goes view location current history = by_messages (history.messages location)
+  where
+    by_messages : (list : List Message)
+        → Goes (
+            message_at_age view 0
+              (messages_at location current (record history { messages = λ _. list })))
+    by_messages [] = finishes
+    by_messages (_ ∷ _) = finishes
+
+mod _ (target : Target) (me : ThreadId) (world : World) where
+  pub plain_goes : (o : MemoryOp) (choice : MemoryChoice o)
+      → Goes (perform_memory target o choice world.memory)
+      → Goes (perform_plain target me o choice world)
+  plain_goes o choice goes =
+      after (perform_memory target o choice world.memory) _ goes
+        λ result. after _ _ (logs (plain_access o result.0)) λ _. finishes
+    where
+      logs : (found : Option Access)
+          → Goes (elim found as (λ _. Result History) [
+            | some new ↦ record_access me new world.history
+            | none ↦ done world.history
+          ])
+      logs (some new) = record_goes me new world.history
+      logs none = finishes
+
+  pub plain_load : (pointer : Pointer) (size align : ℕ)
+      → Goes (perform_plain target me (load pointer size align) tt world)
+  plain_load pointer size align =
+      plain_goes (load pointer size align) tt
+        (after _ _ (load_goes world.memory pointer size align) λ _. finishes)
+
+  pub plain_store : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → Goes (perform_plain target me (store pointer size align bytes) tt world)
+  plain_store pointer size align bytes =
+      plain_goes (store pointer size align bytes) tt
+        (after _ _ (store_goes world.memory pointer size align bytes) λ _. finishes)
+
+mod _ (target : Target) (me : ThreadId) where
+  sending_goes :
+      (buffers : List Buffer) (world : World) → Goes (send_buffers target me (λ _. 0) buffers world)
+  sending_goes [] _ = finishes
+  sending_goes (buffer ∷ rest) world =
+      after _ _ (plain_load target me world buffer.start buffer.size 1)
+        λ loaded. after _ _ (sending_goes rest loaded.1) λ _. finishes
+
+  filling_goes :
+      (buffers : List Buffer) (world : World) → Goes (fill_buffers target me buffers [] world)
+  filling_goes [] _ = finishes
+  filling_goes (buffer ∷ rest) world = assuming (leb 0 buffer.size && true) _ grind_qf (
+      after _ _ (load_goes world.memory buffer.start buffer.size 1) λ old.
+        after _ _
+          (plain_store target me world buffer.start buffer.size 1
+            (overwrite (range 0 0) (from_list []) old))
+          λ stored. filling_goes rest stored.1)
+
+  call_goes : (found : Option SystemCall) (name : String) (operands : List Value) (world : World)
+      → Goes (start_call target me found name operands (λ _. 0) world)
+  call_goes found _ operands world = needing found _ λ row.
+      let first = row.header operands in
+      after _ _ (plain_load target me world first.start first.size 1) λ header.
+        let list = row.list header.0 operands in
+        after _ _ (plain_load target me header.1 list.start list.size 1) λ loaded.
+          needing (row.footprint header.0 loaded.0 operands) _ λ footprint.
+            after _ _ (sending_goes footprint.sent loaded.1)
+              λ sent. requiring (row.accepts sent.0) _ λ _. finishes
+
+  reply_goes : (it : OpenCall) (world : World)
+      → Goes (
+          perform target me
+            (await_reply it)
+            ([], (it.row.can_answer world.trace it.request).0)
+            world)
+  reply_goes it world =
+      let (result, small, allowed) = it.row.can_answer world.trace it.request in
+      after _ _ (filling_goes it.filled world) λ _.
+        assuming _ _ (λ i. fits_a_word target target.pointer_size result small i && allowed i)
+          finishes
+
+mod _ (target : Target) (me : ThreadId) (world : World) where
+  pub atomic_goes : (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+      → Goes (perform_atomic target me o pointer size 0 world)
+  atomic_goes o pointer size = after _ _ (load_goes world.memory pointer size size) λ current.
+      needing (access_at pointer size false true) _ λ as_read.
+        after _ _ (latest_goes (world.history.views me) as_read.location current world.history)
+          λ found.
+            requiring
+              (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)) _
+              λ _.
+                after _ _
+                  (either (may_write o) _ (done world.memory)
+                    (store_goes world.memory pointer size size current) finishes)
+                  λ _.
+                    let acquired =
+                      cond (reads o) (learn me found.view world.history) world.history in
+                    by_option (written target.endianness o size found.bytes)
+                      (λ only_reads.
+                        rw only_reads (after _ _ (record_goes me as_read acquired) λ _. finishes))
+                      λ bytes writes. rw writes (
+                        after _ _ (record_goes me (record as_read { writes = true }) acquired) λ _.
+                          after _ _ (store_goes world.memory pointer size size bytes) λ _. finishes)
+
+pub nothing_newer : (w : World) (p : Pointer) (size : ℕ) → latest_writes w p size 0 ≡ []
+nothing_newer w p size =
+    elim (access_at p size false true)
+      as (λ found.
+        ◌≡◌ {A = List Message}
+          (elim found [ some it ↦ take 0 (w.history.messages it.location) | none ↦ [] ]) []) [
+            | some _ ↦ refl
+            | none ↦ refl
+          ]
+
+mod _ (target : Target) (me : ThreadId) (world : World) where
+  pub skips_none :
+      (pointer : Pointer) (size : ℕ) → Goes (assume (skips_nothing_fenced world pointer size 0))
+  skips_none pointer size =
+      subst
+        (λ passed.
+          Goes (assume (all (λ (newer : Message). not (world.history.fenced newer.access)) passed)))
+        (sym (nothing_newer world pointer size)) finishes
+
+  pub seq_cst_goes : (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+      → Goes (perform target me (atomic seq_cst o pointer size) 0 world)
+  seq_cst_goes o pointer size = after _ _ (skips_none pointer size) λ _.
+      after _ _ (atomic_goes target me (before_seq_cst target me o world) o pointer size)
+        λ _. finishes
+
+  -- A request has a choice that gives it an outcome, unless it may run out of stack instead.
+  pub has_choice :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      → ((choice : RequestChoice request) × Goes (perform target me request choice world))
+        ⊎ ((kind : AbortKind) × (runs_out (at_node (op (inl (on_world request)) next) callers)
+              ≡ some kind))
+  has_choice (plain (allocate_stack _ _)) _ _ = inr (_, refl)
+  has_choice (find_thread_local _ _ _) _ _ = inr (_, refl)
+  has_choice (plain (load pointer size align)) _ _ =
+      inl (tt, plain_load target me world pointer size align)
+  has_choice (plain (store pointer size align bytes)) _ _ =
+      inl (tt, plain_store target me world pointer size align bytes)
+  has_choice (plain (free_stack pointer size)) _ _ = inl (tt,
+      plain_goes target me world (free_stack pointer size) tt
+        (after _ _ (free_goes world.memory pointer size is_stack) λ _. finishes))
+  has_choice (plain (free_thread_local pointer size)) _ _ = inl (tt,
+      plain_goes target me world (free_thread_local pointer size) tt
+        (after _ _ (free_goes world.memory pointer size is_thread_local) λ _. finishes))
+  has_choice (plain (unmap_pages pointer size)) _ _ = inl (tt,
+      plain_goes target me world (unmap_pages pointer size) tt (
+        after _ _
+          (after (access world.memory pointer size) _ (access_goes world.memory pointer size)
+            λ found.
+              checking
+                (is_pages found.1.kind
+                  && eqb (pointer.address % target.page_size) 0
+                  && (eqb (size % target.page_size) 0
+                      || eqb (pointer.address + size) (end_of found.1.addresses)))
+                _ finishes)
+          λ _. finishes))
+  has_choice (plain (map_pages size)) _ _ =
+      inl (none, plain_goes target me world (map_pages size) none finishes)
+  has_choice (plain (find_static id)) _ _ = inl (tt,
+      plain_goes target me world (find_static id) tt
+        (needing (find_block (holds_static id) 0 world.memory) _ λ _. finishes))
+  has_choice (atomic acquire_release o pointer size) _ _ =
+      inl (0, after _ _ (atomic_goes target me world o pointer size) λ _. finishes)
+  has_choice (atomic seq_cst o pointer size) _ _ = inl (0, seq_cst_goes o pointer size)
+  has_choice (wait pointer _ _) _ _ = inl (0,
+      after _ _ (skips_none pointer 4) λ _.
+        after _ _ (load_goes world.memory pointer 4 4) λ current.
+          needing (access_at pointer 4 false true) _ λ new.
+            after _ _
+              (latest_goes (join (world.history.views me) (world.history.woken pointer.address))
+                new.location current world.history)
+              λ found.
+                needing (read_number target.endianness 4 found.bytes) _
+                  λ _. after _ _ (record_goes me new world.history) λ _. finishes)
+  has_choice (remap_pages _ _ _) _ _ = inl (none, finishes)
+  has_choice (map_file _ _ _) _ _ = inl (none, finishes)
+  has_choice (advise_file pointer size advice) _ _ = inl (tt,
+      after (access world.memory pointer size) _ (access_goes world.memory pointer size) λ found.
+        checking
+          (is_file_advice advice
+            && not found.1.writable
+            && is_pages found.1.kind
+            && eqb (pointer.address % target.page_size) 0)
+          _ finishes)
+  has_choice (wake _ _) _ _ = inl (λ _. 0, finishes)
+  has_choice (await_reply it) _ _ =
+      inl (([], (it.row.can_answer world.trace it.request).0), reply_goes target me it world)
+  has_choice _ _ _ = inl (tt, finishes)
+
+mod _ (program : Program) (threads : List Thread) (world : World) (me : ThreadId) where
+  abbrev pub CanStep : Thread → Type 0
+  CanStep thread = (next : State) × StepBy program threads world me thread next
+
+  by_result :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (result : Result (RequestAnswer request × World))
+      → perform program.declarations.target me request choice world ≡ result
+      → Goes result
+      → CanStep (at_node (op (inl (on_world request)) next) callers)
+  by_result request next callers choice (done (answer, later)) is_done _ =
+      (_, performs request next callers choice answer later is_done)
+  by_result request next callers choice undefined is_undefined _ =
+      (_, violates request next callers choice is_undefined)
+  by_result _ _ _ _ impossible _ stuck = absurd stuck.is_possible
+
+  by_call :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (outcome : Result (OpenCall × World))
+      → start_call program.declarations.target me
+          (program.system_calls name)
+          name operands
+          (λ _. 0)
+          world
+        ≡ outcome
+      → Goes outcome
+      → CanStep (at_node (op (inl (system_call name operands)) next) callers)
+  by_call name operands next callers (done (it, later)) is_done _ =
+      (_, calls_platform name operands next callers (λ _. 0) it later is_done)
+  by_call name operands next callers undefined is_undefined _ =
+      (_, misuses_platform name operands next callers (λ _. 0) is_undefined)
+  by_call _ _ _ _ impossible _ stuck = absurd stuck.is_possible
+
+  pub progress : (thread : Thread) → eqb me 0 || not (has_returned thread) ≡ true → CanStep thread
+  progress (at_node (ret value) []) is_main =
+      let first : eqb me 0 ≡ true = grind_qf only is_main in
+      (_, halts _ (returned value) (rw first))
+  progress (at_node (ret value) (caller ∷ callers)) _ = (_, moves (returns value caller callers))
+  progress (at_node fault _) _ = (_, halts _ faulted refl)
+  progress (at_node (choose (fin n) next) callers) _ =
+      (_, moves (chooses (fin n) next callers (0, native.Nat.zero-lt-suc n)))
+  progress (at_node (choose arity next) callers) _ = (_, moves (chooses arity next callers 0))
+  progress (at_node (op (inr invocation) next) callers) _ =
+      (_, moves (calls invocation next callers))
+  progress (at_node (op (inl (reserve room)) next) callers) _ =
+      (_, moves (reserves room next callers))
+  progress (at_node (op (inl (abort kind)) _) _) _ = (_, halts _ (aborted kind) refl)
+  progress (at_node (op (inl (system_call name operands)) next) callers) _ =
+      by_call name operands next callers _ refl
+        (call_goes program.declarations.target me (program.system_calls name) name operands world)
+  progress (at_node (op (inl (spawn invocation _)) next) callers) _ =
+      (_, spawns invocation next callers)
+  progress (at_node (op (inl (on_world request)) next) callers) _ =
+      elim (has_choice program.declarations.target me world request next callers) [
+        | inl (choice, goes) ↦ by_result request next callers choice _ refl goes
+        | inr (kind, may) ↦ (_, exhausts {kind = kind} _ may)
+      ]

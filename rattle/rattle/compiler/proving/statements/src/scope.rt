@@ -1,0 +1,813 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An item's generic parameters, flattened into the variables that its statement binds.
+//!
+//! A bound becomes a variable for each associated type that it leaves open, then those of its
+//! supertraits, then its witness, and last the record of its members.
+
+mod ancestors;
+mod assuming;
+mod awaited;
+mod by_lifetimes;
+mod changing;
+mod evaluating;
+mod families;
+pub mod fitting;
+pub(crate) mod implicit;
+mod inner;
+mod levels;
+pub(crate) mod lifetimes;
+mod lives;
+mod naming;
+mod narrowing;
+mod opened;
+pub mod outlives;
+mod picked;
+pub(crate) mod related;
+mod routes;
+mod slots;
+mod values;
+
+ghost { from Rattle.statements.specs.Slots use HasPath };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::data::kept::{can_be_kept, keeps_invariants, names_of_types};
+use crate::names::is_of_closure;
+use crate::opaque::is_opaque;
+use crate::scope::implicit::is_droppable_dyn;
+use crate::scope::outlives::is_relied_on;
+use crate::{Error, Feature, Flaw, if_stated, late_lifetimes};
+pub(crate) use ancestors::Ancestors;
+use base::{ItemId, checked};
+pub(crate) use by_lifetimes::then;
+use drafts::Naming;
+pub(crate) use evaluating::{At, Frame, Next, Task};
+use evaluating::{UseOfBound, start_bound};
+pub(crate) use families::split_root;
+pub use families::{Applied, TypeFamily};
+pub(crate) use inner::inner_type_positions;
+pub use inner::type_parameters;
+pub use levels::{Level, LevelVariable, level_count, own_levels, unwritten_level};
+pub(crate) use opened::Opened;
+pub use opened::opened_variable;
+pub(crate) use picked::is_own_slot;
+pub use picked::{Picked, ghosts_variable, picked_lifetimes, picked_variable};
+pub use slots::TypeSlot;
+pub(crate) use slots::{Mention, Slots};
+use stack::{Step, run};
+use std::collections::BTreeMap;
+use types::{
+    BoundRef, ClosedItems, DataRef, FunctionRef, Head, HeadRef, ImplRef, ItemRef, KindRef,
+    LangItem, Lifetime, ParameterRef, PartRef, TraitImplRef, TraitRef, TypeRef,
+};
+use values::Node;
+pub use values::{Arguments, Form, Shape, Value, ValuesWithin};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Static,
+    Slot(usize),
+    /// One that the caller picks for each call. Only these count, so a method has its trait's numbers.
+    OfCall(u32),
+    /// Bound by a function type or a bound.
+    Bound {
+        depth: u32,
+        index: u32,
+    },
+    /// A variable of the term that is being built.
+    Local(usize),
+    /// One that an associated type takes.
+    Argument(u32),
+    /// In a proof, one of those that a variable lists.
+    Listed(usize, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    Lifetime,
+    Type,
+    /// An associated type that takes lifetimes.
+    ByLifetimes,
+    /// One that takes types, and the witness and members of one of its bounds.
+    Family,
+    FamilyWitness,
+    FamilyMembers,
+    /// Whether a method of such a bound is one of the arguments' own. Its path ends with the method.
+    IsGiven,
+    Const,
+    Witness,
+    /// See `outlives.rt`.
+    HiddenLifetime,
+    /// A trait's ghost members, and when each of its methods ends or panics.
+    Members,
+    /// In a struct or an enum, the name that keeps the ghost members of an `unsafe trait`.
+    Kept,
+    /// See `data/kept.rt`.
+    Invariants,
+    /// See `unconditional.rt`.
+    Unconditional,
+    /// See `on_account.rt`. Its path ends with the method.
+    Rule,
+
+    // `scope/implicit.rt` describes the rest.
+    /// Of a function pointer, or of one bound of a `dyn`.
+    Contract,
+    TypeGhosts,
+    Decoder,
+    /// The ghost parameters of the function that a closure is in.
+    OuterGhosts,
+    /// These two go with a function pointer's `Contract`.
+    PointerIsTotal,
+    PointerMeasure,
+    /// It takes the place of a type that is `DynDrop`.
+    AnyDyn,
+    DynIsTotal,
+    DynDrop,
+}
+
+#[derive(Drop)]
+pub struct Slot {
+    /// Among its scope's slots.
+    pub index: usize,
+    pub name: String,
+    pub sort: Sort,
+    /// The index of a lifetime or of a parameter, and then of each part on the way from it.
+    pub path: Vec<u32>,
+    pub ghost has_path: { HasPath sort path },
+}
+
+impl Clone for Slot {
+    ghost is_clone = {
+        λ slot clone. (clone.sort ≡ slot.sort) × (clone.path ≡ slot.path)
+    };
+
+    fn clone(&self) -> Self {
+        Slot {
+            index: self.index,
+            name: self.name.clone(),
+            sort: self.sort,
+            path: self.path.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Scope<'a> {
+    item: ItemRef<'a>,
+    items: ClosedItems<'a>,
+    /// How many values it has made.
+    count: usize,
+    /// Each assumed witness's, as its trait numbers them. They are added after it is made, and may mention it.
+    parts: BTreeMap<usize, Vec<Value<'a>>>,
+    /// In a struct or an enum, a bound has no parts or members.
+    pub(crate) has_only_witnesses: bool,
+    pub(crate) slots: Slots<'a>,
+    own: Arguments<'a>,
+    bounds: Vec<Value<'a>>,
+    /// By each witness's number.
+    routes: BTreeMap<usize, routes::Route<'a>>,
+    /// A new bound shares no members with the bounds before this one.
+    first_shared: usize,
+    /// Each assumed family that takes types, with its path.
+    tables: Vec<(Value<'a>, Vec<u32>)>,
+    applied: Vec<Applied<'a>>,
+    /// The names of the bounds whose slots are still to come.
+    reserved: Vec<String>,
+    naming: Naming,
+    /// The witnesses that their traits leave out. They have no slots or parts.
+    left_out: Vec<Value<'a>>,
+    /// A struct's or an enum's inner parts, each after its witness's number and its index there.
+    inner: Vec<(usize, u32, Value<'a>)>,
+    lives: lives::Lives<'a>,
+}
+
+impl<'a> Scope<'a> {
+    ghost { from Rattle.statements.specs.Slots use StandsAlone };
+    ghost { from Rattle.statements.specs.Subjects use BacksSlot };
+
+    /// Each early lifetime is a slot, and callers pick the others.
+    pub fn new(item: ItemRef<'a>) -> Result<Self, Error> {
+        Scope::with_bounds(item, is_data(item))
+    }
+
+    pub fn with_bounds(item: ItemRef<'a>, has_only_witnesses: bool) -> Result<Self, Error> {
+        let mut scope = Scope::with_parameters(item, has_only_witnesses, Naming::new())?;
+        let mut left = scope.naming.most_readings();
+        while let Some(naming) = scope.naming.end_header() {
+            if left == 0 {
+                return Err(Error::IllFormed(Flaw::UnsettledNames));
+            }
+            left -= 1;
+            scope = Scope::with_parameters(item, has_only_witnesses, naming)?;
+        }
+
+        if has_only_witnesses
+            && let KindRef::Type(ty) = item.kind()
+        {
+            scope.add_inner_parts(ty)?;
+        }
+        scope.lives.is_open = false;
+        if let Some(function) = lives::function_of(item) {
+            scope.add_lives(function)?;
+        }
+        if has_only_witnesses && keeps_invariants(item) {
+            scope.add_slot("Self-invariants", Sort::Invariants, &[0])?;
+        }
+        if has_only_witnesses || !is_data(item) {
+            scope.add_implicit(item)?;
+        }
+        if !is_data(item) && !matches!(item.kind(), KindRef::Trait(_)) {
+            scope.add_unconditional_laws()?;
+            scope.add_exact_laws()?;
+            scope.add_rules()?;
+        }
+        Ok(scope)
+    }
+
+    fn with_parameters(
+        item: ItemRef<'a>,
+        has_only_witnesses: bool,
+        naming: Naming,
+    ) -> Result<Self, Error> {
+        let mut scope = Scope {
+            item,
+            items: item.items(),
+            count: 0,
+            parts: BTreeMap::new(),
+            has_only_witnesses,
+            slots: Slots::new(),
+            own: Arguments {
+                values: Vec::new(),
+                regions: Vec::new(),
+                levels: own_levels(item),
+            },
+            bounds: Vec::new(),
+            routes: BTreeMap::new(),
+            first_shared: 0,
+            tables: Vec::new(),
+            applied: Vec::new(),
+            reserved: Vec::new(),
+            naming,
+            left_out: Vec::new(),
+            inner: Vec::new(),
+            lives: lives::Lives::new(lives::function_of(item).is_some()),
+        };
+        let mut regions = scope.add_lifetimes(item)?;
+        scope.own.regions.append(&mut regions);
+        if !is_data(item) {
+            scope.search_traits_of_bounds(item)?;
+        }
+
+        let written = match crate::scope::implicit::enclosing_function(item) {
+            Ok(Some(function)) => function.item(),
+            _ => item,
+        };
+        let apart = written.first_unshared_parameter();
+        let mut index = 0;
+        for parameter in &item.parameters() {
+            if apart == Some(index) {
+                scope.first_shared = scope.bounds.len();
+            }
+            if index == item.generics().inherited()
+                && matches!(item.kind(), KindRef::Function(it) if it.is_method())
+            {
+                scope.lives.close_at(scope.bounds.len());
+            }
+            scope.lives.begin_parameter(item, index as usize);
+            let value = match *parameter {
+                ParameterRef::Type(name) if is_droppable_dyn(item, index) => {
+                    scope.add_slot(&format!("{name}-is_total"), Sort::DynIsTotal, &[index])?;
+                    scope.add_slot(&format!("{name}-Drop"), Sort::DynDrop, &[index])?;
+                    scope.add_variable(&format!("{name}-dyn"), Sort::AnyDyn, &[index])?
+                }
+                // A capture's type parameter has its field's name, which one of its function's may have too.
+                ParameterRef::Type(name) if is_of_closure(item.path()) => {
+                    let suffix = if is_data(item) { "-type" } else { "" };
+                    let name = scope.unused_name(format!("{name}{suffix}"));
+                    scope.add_variable(&name, Sort::Type, &[index])?
+                }
+                ParameterRef::Type(name) => scope.add_variable(name, Sort::Type, &[index])?,
+                ParameterRef::Const(name) => scope.add_variable(name, Sort::Const, &[index])?,
+                ParameterRef::Witness(bound) if has_only_witnesses => scope.add_witness(
+                    bound,
+                    &[index],
+                )?,
+                ParameterRef::Witness(bound) if is_data(item) && !can_be_kept(bound) => {
+                    scope.reserved.append(&mut names_of_types(item, bound));
+                    scope.add_witness(bound, &[index])?
+                }
+                ParameterRef::Witness(bound) => scope.assume(
+                    bound,
+                    scope.own(),
+                    &[index],
+                    written.may_use_impls(index),
+                )?,
+            };
+            scope
+                .lives
+                .note_parameter(item, scope.own.values.len(), &value);
+            scope.own.values.push(value);
+            index = index.saturating_add(1);
+        }
+        Ok(scope)
+    }
+
+    fn add_lifetimes(&mut self, item: ItemRef<'a>) -> Result<Vec<Region>, Error> {
+        let (late, mut regions) = (late_lifetimes(item), Vec::new());
+        for index in 0..item.generics().lifetimes().len() {
+            let number = checked::to_u32(index);
+            let region = match late.iter().position(|it| *it == index) {
+                Some(position) => Region::OfCall(checked::to_u32(position)),
+                None => Region::Slot(
+                    self.add_slot(&lifetime_name(item, index), Sort::Lifetime, &[number])?
+                        .index,
+                ),
+            };
+
+            let stated = match crate::stated_lifetime(item.get(), number) {
+                Lifetime::Declared(own) if own == number => region,
+                Lifetime::Declared(earlier) => regions[earlier as usize],
+                Lifetime::Static => Region::Static,
+                _ => unreachable!(),
+            };
+            regions.push(stated);
+        }
+        Ok(regions)
+    }
+
+    pub(crate) fn item(&self) -> ItemRef<'a> {
+        self.item
+    }
+
+    pub fn items(&self) -> ClosedItems<'a> {
+        self.items
+    }
+
+    pub(crate) fn lang_item(&self, lang: LangItem) -> Result<ItemRef<'a>, Error> {
+        self.items.lang(lang).ok_or(Error::IncompleteCore)
+    }
+
+    /// For a closure's item, the function that has the closure.
+    #[total]
+    pub fn enclosing(&self) -> Option<FunctionRef<'a>> {
+        self.slots.find_outer()
+    }
+
+    pub fn slots(&self) -> &[Slot]
+        ensures { All (BacksSlot self.now.slots) result.now }
+    {
+        self.slots.all()
+    }
+
+    pub(crate) fn slots_of(&self, sort: Sort) -> Vec<Slot>
+        ensures { All (λ it. it.sort ≡ sort) result }
+    {
+        let mut found = Vec::new();
+        for slot in self.slots() {
+            if slot.sort == sort {
+                found.push(slot.clone());
+            }
+        }
+        found
+    }
+
+    /// The item's own parameters.
+    pub fn own(&self) -> Arguments<'a> {
+        self.own.clone()
+    }
+
+    /// A witness's `Self`, associated type or supertrait.
+    pub fn part(&mut self, witness: &Value<'a>, index: u32) -> Result<Value<'a>, Error> {
+        run(self, Task::Part(witness.clone(), index))
+    }
+
+    fn start_part<'c>(&mut self, witness: Value<'a>, index: u32) -> Result<Next<'c, 'a>, Error> {
+        let Form::Impl(it) = witness.form() else {
+            return Ok(Step::Done(self.held_part(&witness, index)));
+        };
+        let it = *it;
+
+        if let Some(family) = self.type_family(&witness, index) {
+            return self.start_root(family, Vec::new());
+        }
+        if let Some(family) = self.family_in(&witness, index)? {
+            let regions = by_lifetimes::arguments(family.lifetime_count());
+            return Ok(Step::Done(self.apply(&witness, index, &regions)));
+        }
+
+        let found = part_of_impl(it.implementation, index).ok_or(Error::IllFormed(
+            Flaw::ImplUnlikeTrait,
+        ))?;
+        let at = At::made(witness.arguments());
+        let part = PartOfImpl {
+            witness,
+            implemented: it.bound,
+            index,
+        };
+        Ok(Step::Call(
+            Task::Evaluate(found, at.clone()),
+            Frame::PartOfImpl(part, at),
+        ))
+    }
+
+    /// A part of a witness that isn't an impl.
+    fn held_part(&mut self, witness: &Value<'a>, index: u32) -> Result<Value<'a>, Error> {
+        match witness.form() {
+            _ if self.is_left_out(witness) => Err(Error::Unsupported(Feature::BoundOnCycle)),
+            Form::Assumed(_) if self.parts_of(witness).is_empty() => self.inner_part(
+                witness, index,
+            ),
+            Form::Assumed(_) => {
+                let found = self.parts_of(witness).get(index as usize).cloned();
+                Ok(self.at_lifetimes(&found.ok_or(Error::BoundsOutOfOrder)?, &witness.given()))
+            }
+            Form::BuiltIn(_, subject) if index == 0 => Ok(subject.clone()),
+            Form::BuiltIn(_, subject) => Ok(self.moved(
+                &output_of(subject)?,
+                subject.binders_inside(0),
+                0,
+            )),
+            Form::Other(HeadRef::Bound { .. }) => Ok(self.moved(
+                &part_of_object(witness, index)?,
+                1,
+                0,
+            )),
+            _ => Err(Error::Unsupported(Feature::BuiltInWitness)),
+        }
+    }
+
+    pub(crate) fn is_left_out(&self, witness: &Value<'a>) -> bool {
+        !self.left_out.is_empty() && witness.general().is_among(&self.left_out)
+    }
+
+    /// What another item's slot stands for, at these arguments.
+    pub fn follow(&mut self, path: &[u32], at: &Arguments<'a>) -> Result<Value<'a>, Error>
+        requires { 0 < length path.now }
+    {
+        let [first, parts @ ..] = path else {
+            unreachable!()
+        };
+
+        let mut value = at.value(*first as usize)?;
+        let mut rest = parts;
+        while let [index, later @ ..] = rest {
+            if let Some(lifetime) = self.applied_at(&value, *index, later) {
+                return self.applied_type(&value, *index, (at, lifetime));
+            }
+            value = self.part(&value, *index)?;
+            rest = later;
+        }
+        Ok(value)
+    }
+
+    /// The path of a witness that has no slot.
+    pub fn path_of_marker(&self, witness: &Value<'a>) -> Option<Vec<u32>> {
+        let mut pending = Vec::new();
+        for (index, value) in self.own.values.iter().enumerate().rev() {
+            pending.push((value.clone(), vec![checked::to_u32(index)]));
+        }
+
+        while let Some((value, path)) = pending.pop() {
+            if value.is(witness) {
+                return Some(path);
+            }
+            for (index, part) in self.parts_of(&value).iter().enumerate().skip(1) {
+                let mut longer = path.clone();
+                longer.push(checked::to_u32(index));
+                pending.push((part.clone(), longer));
+            }
+        }
+        None
+    }
+
+    /// A witness's trait, and the arguments of that trait, of which the last is the witness.
+    pub fn bound_of(&mut self, witness: &Value<'a>) -> Result<(TraitRef<'a>, Arguments<'a>), Error>
+        ensures { IfOk result (λ it. 0 < length it.1.values) }
+    {
+        let Form::Impl(it) = witness.form() else {
+            return held_bound(witness);
+        };
+
+        let mut arguments = self.evaluate_bound(it.bound, &witness.arguments())?;
+        arguments.values.push(witness.clone());
+        Ok((it.bound.of, arguments))
+    }
+
+    /// Its trait, if it is a witness whose bound can be stated.
+    pub(crate) fn stated_trait(
+        &mut self,
+        value: &Value<'a>,
+    ) -> Result<Option<TraitRef<'a>>, Error> {
+        Ok(if_stated(self.bound_of(value))?.map(|(of, _)| of))
+    }
+
+    pub(crate) fn witness_of(
+        &mut self,
+        it: TraitImplRef<'a>,
+        arguments: Arguments<'a>,
+    ) -> Value<'a> {
+        self.add_node(Form::Impl(it), arguments, &[])
+    }
+
+    pub(crate) fn scalar(&mut self, it: types::Scalar) -> Value<'a> {
+        self.add_node(
+            Form::Other(HeadRef::Plain(Head::Scalar(it))),
+            Arguments::none(),
+            &[],
+        )
+    }
+
+    pub(crate) fn type_of(&mut self, it: DataRef<'a>, arguments: Arguments<'a>) -> Value<'a> {
+        self.add_node(Form::Other(HeadRef::Named(it)), arguments, &[])
+    }
+
+    /// A struct's or an enum's identity depends on a bound's witness, and on the members that it keeps.
+    fn add_witness(&mut self, bound: BoundRef<'a>, path: &[u32]) -> Result<Value<'a>, Error>
+        requires { 0 < length path.now }
+    {
+        let of = bound.of;
+        if !of.get().is_marker() {
+            let name = self.unused_name(format!("{}-witness", of.item().name()));
+            self.add_slot(&name, Sort::Witness, path)?;
+        }
+
+        let mut arguments = Arguments::none();
+        arguments.levels = self.own.levels_of(bound.ty);
+        if is_relied_on(of) {
+            arguments = self.evaluate_bound(bound, &self.own())?;
+            let name = format!(
+                "{}-{}-kept",
+                self.name_for(&arguments.values[0]),
+                of.item().name()
+            );
+            self.add_slot(&self.unused_name(name), Sort::Kept, path)?;
+        }
+
+        let witness = self.add_node(Form::Assumed(of), arguments, &[]);
+        self.bounds.push(witness.clone());
+        Ok(witness)
+    }
+
+    /// A second `T-From` is `T-From-2`.
+    pub(crate) fn unused_name(&self, stem: String) -> String {
+        let (mut name, mut count) = (stem.clone(), 1usize);
+        while self.is_taken(&name) {
+            count = count.saturating_add(1);
+            name = drafts::numbered(&stem, count);
+        }
+        name
+    }
+
+    /// A bound that shares its members has a slot only for its witness.
+    fn is_taken(&self, name: &String) -> bool {
+        let witness = format!("{name}-witness");
+        self.reserved.contains(name)
+            || self.naming.sets_aside(name)
+            || self.slots().iter().any(|slot| {
+                slot.name == *name || slot.sort == Sort::Witness && slot.name == witness
+            })
+    }
+
+    fn add_variable(&mut self, name: &str, sort: Sort, path: &[u32]) -> Result<Value<'a>, Error>
+        requires { StandsAlone sort path.now }
+    {
+        let slot = self.add_slot(name, sort, path)?;
+        Ok(self.add_node(Form::Variable(slot), Arguments::none(), &[]))
+    }
+
+    pub(crate) fn add_slot(&mut self, name: &str, sort: Sort, path: &[u32]) -> Result<Slot, Error>
+        requires { StandsAlone sort path.now }
+        ensures { IfOk result λ it. it.sort ≡ sort }
+    {
+        if matches!(sort, Sort::Witness | Sort::FamilyWitness)
+            && self.slots().iter().filter(|it| it.sort == sort).count()
+                >= self.items.get().limits().max_implied_bounds
+        {
+            return Err(Error::Reached(limits::Limit::ImpliedBounds));
+        }
+        self.slots.add(name, sort, path)
+    }
+
+    pub(crate) fn add_node(
+        &mut self,
+        form: Form<'a>,
+        others: Arguments<'a>,
+        given: &[Region],
+    ) -> Value<'a> {
+        let Arguments {
+            values,
+            regions,
+            levels,
+        } = others;
+        Value::new(Node {
+            number: self.next_number(),
+            form,
+            others: values,
+            regions,
+            levels,
+            given: given.to_vec(),
+            general: None,
+            is_fitted: false,
+        })
+    }
+
+    pub(crate) fn value_count(&self) -> usize {
+        self.count
+    }
+
+    fn next_number(&mut self) -> usize {
+        let number = self.count;
+        match number.checked_add(1) {
+            Some(next) => self.count = next,
+            None => base::table_is_full(),
+        }
+        number
+    }
+
+    fn add_part(&mut self, witness: &Value<'a>, part: Value<'a>) {
+        let mut parts = self.parts.remove(&witness.number()).unwrap_or_default();
+        parts.push(part);
+        self.parts.insert(witness.number(), parts);
+    }
+
+    /// Only an assumed witness has any.
+    fn parts_of(&self, value: &Value<'a>) -> &[Value<'a>] {
+        match self.parts.get(&value.number()) {
+            Some(parts) => parts.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// How many other bounds it is a part of, directly or not.
+    pub(crate) fn depth_of_bound(&self, witness: &Value<'a>) -> usize {
+        let (mut inner, mut depth) = (witness.clone(), 0usize);
+        for outer in &self.bounds {
+            for part in self.parts_of(outer) {
+                if part.is(&inner) || inner.is_among(self.parts_of(part)) {
+                    inner = outer.clone();
+                    depth = depth.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        depth
+    }
+
+    /// Each bound's witness, after those of its supertraits.
+    pub fn assumed(&self) -> Vec<Value<'a>> {
+        self.bounds.clone()
+    }
+}
+
+/// A part that an impl gives as a type.
+#[derive(Drop)]
+pub(crate) struct PartOfImpl<'a> {
+    witness: Value<'a>,
+    implemented: BoundRef<'a>,
+    index: u32,
+}
+
+impl<'a> PartOfImpl<'a> {
+    /// A part that is a witness has to be fitted to the bound that the trait declares.
+    fn after_value<'c>(self, value: Value<'a>, at: At<'c, 'a>) -> Next<'c, 'a> {
+        if !matches!(value.shape(), Shape::Built(Head::Impl(_)))
+            && value.given().is_empty()
+            && value.is_fitted()
+        {
+            return Step::Done(Ok(value));
+        }
+        start_bound(self.implemented, at, UseOfBound::FitPart(self, value))
+    }
+
+    fn after_trait<'c>(self, value: Value<'a>, mut of_trait: Arguments<'a>) -> Next<'c, 'a> {
+        let declared = self
+            .implemented
+            .of
+            .parts()
+            .get(self.index as usize)
+            .copied();
+        let Some(PartRef::Witness(bound)) = declared else {
+            return Step::Done(Ok(value));
+        };
+        of_trait.values.push(self.witness.clone());
+        let usage = if bound.has_types_by_lifetimes() {
+            UseOfBound::FitAt(value, by_lifetimes::lifetimes_taken(bound))
+        } else {
+            UseOfBound::Fit(value)
+        };
+        start_bound(bound, At::made(of_trait), usage)
+    }
+}
+
+/// Like [`Scope::bound_of`], for a witness that isn't an impl.
+pub(crate) fn held_bound<'a>(witness: &Value<'a>) -> Result<(TraitRef<'a>, Arguments<'a>), Error>
+    ensures { IfOk result (λ it. 0 < length it.1.values) }
+{
+    let mut arguments = witness.arguments();
+    let of = match witness.form() {
+        Form::Assumed(of) => *of,
+        Form::BuiltIn(of, _) => {
+            arguments
+                .values
+                .truncate(of.item().generics().parameters().len().saturating_sub(1));
+            *of
+        }
+        _ => return Err(Error::Unsupported(Feature::BuiltInWitness)),
+    };
+
+    arguments.values.push(witness.clone());
+    Ok((of, arguments))
+}
+
+/// Of a built-in witness's parts after `Self`, only a function pointer's `Output` is known.
+fn output_of<'a>(subject: &Value<'a>) -> Result<Value<'a>, Error> {
+    subject
+        .arguments()
+        .values
+        .first()
+        .cloned()
+        .ok_or(Error::Unsupported(Feature::BuiltInWitness))
+}
+
+/// One of a `dyn`'s bounds stands for the witness in its table, as far as it has bindings.
+fn part_of_object<'a>(bound: &Value<'a>, index: u32) -> Result<Value<'a>, Error> {
+    for part in bound.others() {
+        if let Form::Binding(found, value) = part.form()
+            && *found == index
+        {
+            return Ok(value.clone());
+        }
+    }
+    Err(Error::Unsupported(Feature::BuiltInWitness))
+}
+
+/// `'a` is `lifetime-a`, and one that is elided has its number.
+pub(crate) fn lifetime_name(item: ItemRef<'_>, index: usize) -> String {
+    let name = item
+        .generics()
+        .lifetimes()
+        .get(index)
+        .map_or("", |name| name.as_str().trim_start_matches("'"));
+    if name.is_empty() || name == "_" {
+        format!("lifetime-{index}")
+    } else {
+        format!("lifetime-{name}")
+    }
+}
+
+pub(crate) fn is_data(item: ItemRef<'_>) -> bool {
+    matches!(item.kind(), KindRef::Type(_)) && !is_opaque(item.items().get(), item.id())
+}
+
+/// Each type that a bound fixes, after the index of each part on the way to it. For a generic
+/// associated type, it is the whole binding.
+pub fn bindings<'a>(bound: TypeRef<'a>) -> Vec<(Vec<u32>, TypeRef<'a>)> {
+    let mut all = Vec::new();
+    for child in bound.children() {
+        let (mut route, mut value) = (Vec::new(), child);
+        while let (Head::Binding(index), Some(inner)) = (value.head(), value.children().next()) {
+            route.push(index);
+            if value.is_generic_binding() {
+                break;
+            }
+            value = inner;
+        }
+        if !route.is_empty() {
+            all.push((route, value));
+        }
+    }
+    all
+}
+
+/// The `u8` of `Output = u8`.
+fn fixed_part<'a>(bound: TypeRef<'a>, index: u32) -> Option<TypeRef<'a>> {
+    for part in bound.children() {
+        if part.head() == Head::Binding(index) {
+            return part.children().next();
+        }
+    }
+    None
+}
+
+pub fn part_of_impl<'a>(implementation: ImplRef<'a>, index: u32) -> Option<TypeRef<'a>> {
+    if index == 0 {
+        return Some(implementation.self_ty());
+    }
+
+    for (part, witness) in implementation.witnesses() {
+        if part == index {
+            return Some(witness);
+        }
+    }
+    fixed_part(implementation.implements()?, index)
+}
+
+/// For an impl that nothing mentions, whose id is made from another's.
+pub(crate) fn find_impl<'a>(items: ClosedItems<'a>, id: ItemId) -> Option<TraitImplRef<'a>> {
+    let KindRef::Impl(it) = items.find(id)?.kind() else {
+        return None;
+    };
+    it.with_trait()
+}

@@ -1,0 +1,647 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- A word-level machine with atomic updates, and its agreement with `Tso`. A locked sequence happens
+-- at once when its read is made.
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  DecidableEq, List, Nat, Option, [], eqNat, eqOption, false, ne_of_beq_false, none, refl, some,
+  true, if◌then◌else◌, ◌++◌, ◌==◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌,
+}
+use X86.Machine.Memory.{Agent, eqAgent}
+use X86.Proofs.Basics.{beq_self, by_cases, eq_of_beq, foldl_append, get_set_other, get_set_same}
+use X86.Std.List
+use X86.Std.Option
+use X86.Theory.Ex86.{eventsOf}
+use X86.Theory.Tso
+use X86.Theory.Tso.{Tso, TsoEvent}
+use std.List.{append-nil, reverse-cons}
+use std.Path.{ap, ap₂, fun_ext, subst, sym, ◌∙◌}
+
+-- A `CellAccess` with its values as numbers.
+pub data WordAccess : Type 0 where
+  read : (a v : Nat) → WordAccess
+  write : (a v : Nat) → WordAccess
+  update : (a old new : Nat) → WordAccess
+  fence : WordAccess
+
+unfoldable pub WordAccess-toTso : WordAccess → List TsoEvent
+WordAccess-toTso (WordAccess.read a v) = [ TsoEvent.read a v ]
+WordAccess-toTso (WordAccess.write a v) = [ TsoEvent.write a v ]
+WordAccess-toTso (WordAccess.update a old new) =
+    [ TsoEvent.lock, TsoEvent.read a old, TsoEvent.write a new, TsoEvent.unlock ]
+WordAccess-toTso WordAccess.fence = [ TsoEvent.fence ]
+
+abbrev pub Write : Type 0
+Write = Nat × Nat
+
+abbrev pub Accesses : (π : Type 0) → Type 0
+Accesses π = Agent π → List WordAccess
+
+unfoldable pub put : (mem : Nat → Nat) (w : Write) → Nat → Nat
+put mem w = λ x. if x == w.0 then w.1 else mem x
+
+unfoldable pub flush : (mem : Nat → Nat) (b : List Write) → Nat → Nat
+flush mem b = List.foldl put mem b
+
+unfoldable pub upd :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (f : Agent π → α) (i : Agent π) (a : α)
+    → Agent π
+    → α
+upd f i a = λ j. if j == i then a else f j
+
+abbrev pub Queues : (π : Type 0) → Type 0
+Queues π = Agent π → List Write
+
+-- The accesses take memory to `F` with empty buffers.
+pub data Run {π : Type 0} ⦃eqπ : DecidableEq π⦄ (F : Nat → Nat)
+    : (Nat → Nat) → Queues π → Accesses π → Type 0 where
+  nil : {m : Nat → Nat} {q : Queues π} {g : Accesses π}
+      → m ≡ F
+      → ((i : Agent π) → q i ≡ [])
+      → ((i : Agent π) → g i ≡ [])
+      → Run F m q g
+  read :
+      {m : Nat → Nat} {q : Queues π} {g : Accesses π} (i : Agent π) (a : Nat) (r : List WordAccess)
+      → g i ≡ WordAccess.read a (flush m (q i) a) ∷ r
+      → Run F m q (upd g i r)
+      → Run F m q g
+  write :
+      {m : Nat → Nat} {q : Queues π} {g : Accesses π} (i : Agent π) (a v : Nat)
+      (r : List WordAccess)
+      → g i ≡ WordAccess.write a v ∷ r
+      → Run F m (upd q i (q i ++ [ (a, v) ])) (upd g i r)
+      → Run F m q g
+  update :
+      {m : Nat → Nat} {q : Queues π} {g : Accesses π} (i : Agent π) (a v : Nat)
+      (r : List WordAccess)
+      → g i ≡ WordAccess.update a (m a) v ∷ r
+      → q i ≡ []
+      → Run F (put m (a, v)) q (upd g i r)
+      → Run F m q g
+  fence : {m : Nat → Nat} {q : Queues π} {g : Accesses π} (i : Agent π) (r : List WordAccess)
+      → g i ≡ WordAccess.fence ∷ r
+      → q i ≡ []
+      → Run F m q (upd g i r)
+      → Run F m q g
+  dequeue :
+      {m : Nat → Nat} {q : Queues π} {g : Accesses π} (i : Agent π) (x : Write) (r : List Write)
+      → q i ≡ x ∷ r
+      → Run F (put m x) (upd q i r) g
+      → Run F m q g
+
+pub by_agent : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {P : Agent π → Type 0} (i : Agent π)
+    → P i
+    → ((j : Agent π) → j ≢ i → P j)
+    → (j : Agent π) → P j
+by_agent {π} {P} i same other j =
+    by_cases (j == i) (λ h. subst P (sym (eq_of_beq j i h)) same)
+      λ h. other j (ne_of_beq_false j i h)
+
+pub beq_false : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {i j : Agent π} → j ≢ i → (j == i) ≡ false
+beq_false {π} {i} {j} c = by_cases (j == i) (λ h. absurd (c (eq_of_beq j i h))) λ h. h
+
+pub set_other :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (t : Table (Agent π) α) (i : Agent π) (a : α)
+    (j : Agent π)
+    → j ≢ i
+    → Table.get (Table.set t i a) j ≡ Table.get t j
+set_other t i a j c = get_set_other t i j a (beq_false c)
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (f : Agent π → α) (i : Agent π)
+    (a : α) where
+  pub upd_same : upd f i a i ≡ a
+  unfolding upd
+  upd_same = ap (λ b. if b then a else f i) (beq_self i)
+
+  pub upd_other : (j : Agent π) → j ≢ i → upd f i a j ≡ f j
+  unfolding upd
+  upd_other j c = ap (λ b. if b then a else f j) (beq_false c)
+
+  pub upd_self : f i ≡ a → upd f i a ≡ f
+  upd_self h = fun_ext (by_agent i (upd_same ∙ sym h) upd_other)
+
+pub upd_upd :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (f : Agent π → α) (i : Agent π) (a b : α)
+    → upd (upd f i a) i b ≡ upd f i b
+upd_upd f i a b = fun_ext (
+    by_agent i (upd_same _ i b ∙ sym (upd_same f i b))
+      λ j c. upd_other _ i b j c ∙ upd_other f i a j c ∙ sym (upd_other f i b j c))
+
+drain_list :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F : Nat → Nat} {g : Accesses π} (i : Agent π)
+    (l : List Write) (m : Nat → Nat) (q : Queues π)
+    → q i ≡ l
+    → Run F (flush m l) (upd q i []) g
+    → Run F m q g
+unfolding flush
+drain_list i [] m q e h = rw (upd_self q i [] e) at h
+drain_list i (w ∷ l) m q e h =
+    dequeue i w l e
+      (drain_list i l (put m w) (upd q i l) (upd_same q i l) (rw (upd_upd q i l []) h))
+
+pub Run-drain :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F : Nat → Nat} (m : Nat → Nat) (q : Queues π)
+    {g : Accesses π} (i : Agent π)
+    → Run F (flush m (q i)) (upd q i []) g
+    → Run F m q g
+Run-drain m q i h = drain_list i (q i) m q refl h
+
+lookup_append : (a : Nat) (b c : List Write)
+    → List.lookup a (b ++ c) ≡ Option.or (List.lookup a b) (List.lookup a c)
+lookup_append a [] c = refl
+lookup_append a (w ∷ b) c = grind_qf (lookup_append a b c)
+
+lookup_reverse : (a : Nat) (w : Write) (b : List Write)
+    → List.lookup a (List.reverse (w ∷ b))
+      ≡ Option.or (List.lookup a (List.reverse b)) (List.lookup a [ w ])
+lookup_reverse a w b = ap (List.lookup a) (reverse-cons w b) ∙ lookup_append a _ _
+
+pub flush_lookup : (m : Nat → Nat) (b : List Write) (a : Nat)
+    → flush m b a ≡ Option.getD (List.lookup a (List.reverse b)) (m a)
+unfolding flush put
+flush_lookup m [] a = refl
+flush_lookup m (w ∷ b) a = flush_lookup (put m w) b a ∙ grind_qf (lookup_reverse a w b)
+
+pub lookup_none :
+    (b : List Write) (a : Nat) → List.lookup a (List.reverse b) ≡ none ↔ List.lookup a b ≡ none
+lookup_none [] a = (λ h. h, λ h. h)
+lookup_none (w ∷ b) a = (λ h. grind_qf (lookup_reverse a w b, (lookup_none b a).0),
+    λ h. grind_qf (lookup_reverse a w b, (lookup_none b a).1))
+
+abbrev pub Allows :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (F : Nat → Nat) (t : Tso π) (ev : Agent π → List TsoEvent)
+    → Type 0
+Allows {π} F t ev =
+    (h : List (Agent π × TsoEvent)) × (u : Tso π) × Lts.Trace Tso.lts t h u
+    × (u.mem ≡ F)
+    × ((i : Agent π) → (Table.get u.buffer i ≡ []) × (eventsOf i h ≡ ev i))
+
+pub eventsOf_cons :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (i j : Agent π) (e : α) (h : List (Agent π × α))
+    → eventsOf j ((i, e) ∷ h) ≡ (if j == i then e ∷ eventsOf j h else eventsOf j h)
+unfolding eventsOf
+eventsOf_cons i j e h =
+    by_cases (j == i) (λ c. rw (eq_of_beq j i c, beq_self i))
+      λ c. rw (c, beq_false λ (p : i ≡ j). ne_of_beq_false j i c (sym p))
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (i : Agent π) (e : α)
+    (h : List (Agent π × α)) where
+  pub eventsOf_same : eventsOf i ((i, e) ∷ h) ≡ e ∷ eventsOf i h
+  eventsOf_same = rw (eventsOf_cons i i e h, beq_self i)
+
+  pub eventsOf_other : (j : Agent π) → j ≢ i → eventsOf j ((i, e) ∷ h) ≡ eventsOf j h
+  eventsOf_other j c = rw (eventsOf_cons i j e h, beq_false c)
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F : Nat → Nat} {t t' : Tso π} (i : Agent π) where
+  Allows-event : {e : TsoEvent} {ev : Agent π → List TsoEvent} (ev' : Agent π → List TsoEvent)
+      → Tso.Step t i (some e) t'
+      → ev i ≡ e ∷ ev' i
+      → ((j : Agent π) → j ≢ i → ev j ≡ ev' j)
+      → Allows F t' ev'
+      → Allows F t ev
+  Allows-event {e} {ev} ev' s same other h =
+      let events : (j : Agent π) → eventsOf j ((i, e) ∷ h.0) ≡ ev j =
+        by_agent i (cc (eventsOf_same i e h.0, (h.4 i).1))
+          λ j c. cc (eventsOf_other i e h.0 j c, (h.4 j).1, other j c) in
+      ((i, e) ∷ h.0, h.1, Lts.Trace.event s h.2, h.3, λ j. ((h.4 j).0, events j))
+
+  Allows-silent :
+      {ev : Agent π → List TsoEvent} → Tso.Step t i none t' → Allows F t' ev → Allows F t ev
+  Allows-silent s h = (h.0, h.1, Lts.Trace.silent s h.2, h.3, h.4)
+
+readStep : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (t : Tso π) (i : Agent π) (a : Nat)
+    → Tso.unblocked t i ≡ true
+    → Tso.Step t i (some (TsoEvent.read a (flush t.mem (Table.get t.buffer i) a))) t
+readStep t i a u = rw (flush_lookup t.mem (Table.get t.buffer i) a) (found _ refl)
+  where
+    found : (o : Option Nat)
+        → List.lookup a (List.reverse (Table.get t.buffer i)) ≡ o
+        → Tso.Step t i (some (TsoEvent.read a (Option.getD o (t.mem a)))) t
+    found none h = Tso.Step.readMemory u ((lookup_none _ a).0 h)
+    found (some v) h = Tso.Step.readBuffer u h
+
+unblocked_own : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (t : Tso π) (i : Agent π)
+    → t.owner ≡ some i
+    → Tso.unblocked t i ≡ true
+unfolding Tso.unblocked
+unblocked_own t i o = ap (Option.all λ j. j == i) o ∙ beq_self i
+
+abbrev pub expand : List WordAccess → List TsoEvent
+expand = List.flatMap WordAccess-toTso
+
+abbrev issue : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (t : Tso π) (i : Agent π) (w : Write) → Tso π
+issue t i w = record t { buffer = Table.set t.buffer i (Table.get t.buffer i ++ [ w ]) }
+
+abbrev Buffers : (π : Type 0) → Type 0
+Buffers π = Table (Agent π) (List Write)
+
+abbrev Follows :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (F m : Nat → Nat) (q : Queues π) (g : Accesses π) → Type 0
+Follows {π} F m q g =
+    (b : Buffers π)
+    → ((i : Agent π) → q i ≡ Table.get b i)
+    → Allows F (record { mem = m; buffer = b; owner = none }) λ i. expand (g i)
+
+upd_set :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (q : Queues π) (b : Buffers π) (i : Agent π)
+    {l l' : List Write}
+    → ((j : Agent π) → q j ≡ Table.get b j)
+    → l ≡ l'
+    → (j : Agent π) → upd q i l j ≡ Table.get (Table.set b i l') j
+upd_set q b i {l} {l'} hq e =
+    by_agent i (upd_same q i l ∙ e ∙ sym (get_set_same b i l'))
+      λ j c. upd_other q i l j c ∙ hq j ∙ sym (set_other b i l' j c)
+
+Allows-access :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F : Nat → Nat} {t t' : Tso π} (g : Accesses π) (i : Agent π)
+    {e : TsoEvent} {x : WordAccess} {r : List WordAccess}
+    → Tso.Step t i (some e) t'
+    → g i ≡ x ∷ r
+    → WordAccess-toTso x ≡ [ e ]
+    → Allows F t' (λ j. expand (upd g i r j))
+    → Allows F t λ j. expand (g j)
+Allows-access g i {r = r} s hg one =
+    Allows-event i _ s (rw (upd_same g i r, hg, one)) λ j c. rw (upd_other g i r j c)
+
+follows_update :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F : Nat → Nat} (m : Nat → Nat) (q : Queues π)
+    (g : Accesses π) (i : Agent π) (a v : Nat) (r : List WordAccess)
+    → g i ≡ WordAccess.update a (m a) v ∷ r
+    → q i ≡ []
+    → Follows F (put m (a, v)) q (upd g i r)
+    → Follows F m q g
+unfolding WordAccess-toTso put
+follows_update {π} m q g i a v r hg e ih b hq =
+    let empty = sym (hq i) ∙ e in
+    let E = λ (j : Agent π). expand (upd g i r j) in
+    let l₃ = TsoEvent.unlock ∷ E i in
+    let l₂ = TsoEvent.write a v ∷ l₃ in
+    let l₁ = TsoEvent.read a (m a) ∷ l₂ in
+    let buffer = Table.set b i (Table.get b i ++ [ (a, v) ]) in
+    Allows-event i (upd E i l₁) (Tso.Step.lock refl) (rw (upd_same E i l₁, upd_same g i r, hg))
+      (λ j c. rw (upd_other E i l₁ j c, upd_other g i r j c))
+      (Allows-event i (upd E i l₂)
+        (Tso.Step.readMemory (unblocked_own _ i refl) (ap (List.lookup a) empty))
+        (rw (upd_same E i l₁, upd_same E i l₂))
+        (λ j c. rw (upd_other E i l₁ j c, upd_other E i l₂ j c))
+        (Allows-event i (upd E i l₃) (Tso.Step.write {a = a} {v = v})
+          (rw (upd_same E i l₂, upd_same E i l₃))
+          (λ j c. rw (upd_other E i l₂ j c, upd_other E i l₃ j c))
+          (Allows-silent i
+            (Tso.Step.propagate (unblocked_own _ i refl)
+              (get_set_same b i _ ∙ ap (◌++ [ (a, v) ]) empty))
+            (Allows-event i E (Tso.Step.unlock refl (get_set_same buffer i [])) (upd_same E i l₃)
+              (upd_other E i l₃)
+              (ih _ (
+                by_agent i (e ∙ sym (get_set_same buffer i []))
+                  λ j c. rw (set_other buffer i [] j c, set_other b i _ j c) (hq j)))))))
+
+pub Run-toTso : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F m : Nat → Nat} {q : Queues π} {g : Accesses π}
+    → Run F m q g
+    → (b : Table (Agent π) (List Write)) → ((i : Agent π) → q i ≡ Table.get b i)
+    → Allows F (record { mem = m; buffer = b; owner = none }) λ i. expand (g i)
+unfolding eventsOf WordAccess-toTso put Tso.unblocked
+Run-toTso (nil final e hg) b hq = ([], _, Lts.Trace.nil, final, λ i. (sym (hq i) ∙ e i, rw (hg i)))
+Run-toTso {g = g} (read i a r hg h) b hq =
+    Allows-access g i (readStep _ i a refl) (rw (hq i) at hg) refl (Run-toTso h b hq)
+Run-toTso {q = q} {g} (write i a v r hg h) b hq =
+    Allows-access g i Tso.Step.write hg refl
+      (Run-toTso h _ (upd_set q b i hq (ap (◌++ [ (a, v) ]) (hq i))))
+Run-toTso (update i a v r hg e h) b hq = follows_update _ _ _ i a v r hg e (Run-toTso h) b hq
+Run-toTso {g = g} (fence i r hg e h) b hq =
+    Allows-access g i (Tso.Step.fence (sym (hq i) ∙ e)) hg refl (Run-toTso h b hq)
+Run-toTso {q = q} (dequeue i x r e h) b hq =
+    Allows-silent i (Tso.Step.propagate refl (sym (hq i) ∙ e))
+      (Run-toTso h _ (upd_set q b i hq refl))
+
+-- How far the lock holder has got, as its remaining events, program and unissued write.
+pub data Phase (ev : List TsoEvent) (g : List WordAccess) (x : List Write) : Type 0 where
+  locked : (a o v : Nat) (r : List WordAccess)
+      → ev ≡ TsoEvent.read a o ∷ TsoEvent.write a v ∷ TsoEvent.unlock ∷ expand r
+      → g ≡ WordAccess.update a o v ∷ r
+      → x ≡ []
+      → Phase ev g x
+  read : (a v : Nat)
+      → ev ≡ TsoEvent.write a v ∷ TsoEvent.unlock ∷ expand g
+      → x ≡ [ (a, v) ]
+      → Phase ev g x
+  written : ev ≡ TsoEvent.unlock ∷ expand g → x ≡ [] → Phase ev g x
+
+abbrev pub History : (π : Type 0) → Type 0
+History π = List (Agent π × TsoEvent)
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (t : Tso π) (h : History π) where
+  abbrev pub Waiting : (q : Queues π) (g : Accesses π) (i : Agent π) → Type 0
+  Waiting q g i = (q i ≡ Table.get t.buffer i) × (eventsOf i h ≡ expand (g i))
+
+  abbrev pub Holding : (m : Nat → Nat) (q : Queues π) (g : Accesses π) (i : Agent π) → Type 0
+  Holding m q g i =
+      (q i ≡ [])
+      × (x : List Write) × Phase (eventsOf i h) (g i) x
+      × (m ≡ flush t.mem (Table.get t.buffer i ++ x))
+
+  pub record Ahead (m : Nat → Nat) (q : Queues π) (g : Accesses π) : Type 0 where
+    pub others : (i : Agent π) → t.owner ≢ some i → Waiting q g i
+    pub free : t.owner ≡ none → m ≡ t.mem
+    pub held : (i : Agent π) → t.owner ≡ some i → Holding m q g i
+
+  abbrev Continues : (F : Nat → Nat) → Type 0
+  Continues F = (m : Nat → Nat) (q : Queues π) (g : Accesses π) → Ahead m q g → Run F m q g
+
+-- The invariant after a step that changes only what belongs to agent `i`.
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {t : Tso π} {h : History π} {m : Nat → Nat}
+    {q q' : Queues π} {g g' : Accesses π} (inv : Ahead t h m q g) (i : Agent π) (t' : Tso π)
+    (h' : History π)
+    (buffers : (j : Agent π) → j ≢ i → Table.get t'.buffer j ≡ Table.get t.buffer j)
+    (history : (j : Agent π) → j ≢ i → eventsOf j h ≡ eventsOf j h')
+    (queues : (j : Agent π) → j ≢ i → q' j ≡ q j)
+    (programs : (j : Agent π) → j ≢ i → g' j ≡ g j) where
+  still_waiting : (j : Agent π) → j ≢ i → t.owner ≢ some j → Waiting t' h' q' g' j
+  still_waiting j c o = (rw (buffers j c, queues j c) (inv.others j o).0,
+      rw (← history j c, programs j c) (inv.others j o).1)
+
+  ahead_holding : {m' : Nat → Nat}
+      → ((j : Agent π) → t.owner ≡ some j → j ≡ i)
+      → t'.owner ≡ some i
+      → Holding t' h' m' q' g' i
+      → Ahead t' h' m' q' g'
+  ahead_holding only o mine = record {
+    others = by_agent i (λ c. absurd (c o)) λ j c _. still_waiting j c λ p. c (only j p);
+    free = λ p. absurd cc;
+    held = by_agent i (λ _. mine) λ j c p. absurd (c cc);
+  }
+
+  ahead_free : {m' : Nat → Nat}
+      → ((j : Agent π) → t.owner ≡ some j → j ≡ i)
+      → t'.owner ≡ none
+      → m' ≡ t'.mem
+      → Waiting t' h' q' g' i
+      → Ahead t' h' m' q' g'
+  ahead_free only o hm mine = record {
+    others = by_agent i (λ _. mine) λ j c _. still_waiting j c λ p. c (only j p);
+    free = λ _. hm;
+    held = λ j p. absurd cc;
+  }
+
+  ahead_waiting :
+      t'.owner ≡ t.owner
+      → t'.mem ≡ t.mem
+      → t.owner ≢ some i
+      → Waiting t' h' q' g' i
+      → Ahead t' h' m q' g'
+  ahead_waiting owner mem o mine = record {
+    others = by_agent i (λ _. mine) λ j c p. still_waiting j c λ e. p (owner ∙ e);
+    free = λ p. inv.free (sym owner ∙ p) ∙ sym mem;
+    held =
+        by_agent i (λ p. absurd (o (sym owner ∙ p)))
+          λ j c p.
+            let old = inv.held j (sym owner ∙ p) in
+            (queues j c ∙ old.0, old.1, rw (← history j c, programs j c) old.2,
+              old.3 ∙ ap₂ (λ f b. flush f (b ++ old.1)) (sym mem) (sym (buffers j c)));
+  }
+
+-- The shape of a program whose events are the given one followed by `l`.
+abbrev Starts : (g : List WordAccess) (l : List TsoEvent) → TsoEvent → Type 0
+Starts g l (TsoEvent.read a v) =
+    (r : List WordAccess) × (g ≡ WordAccess.read a v ∷ r) × (l ≡ expand r)
+Starts g l (TsoEvent.write a v) =
+    (r : List WordAccess) × (g ≡ WordAccess.write a v ∷ r) × (l ≡ expand r)
+Starts g l TsoEvent.fence = (r : List WordAccess) × (g ≡ WordAccess.fence ∷ r) × (l ≡ expand r)
+Starts g l TsoEvent.lock = Phase l g []
+Starts g l TsoEvent.unlock = ⊥
+
+head_toTso :
+    (g : List WordAccess) (e : TsoEvent) (l : List TsoEvent) → e ∷ l ≡ expand g → Starts g l e
+unfolding WordAccess-toTso
+head_toTso [] e l h = absurd cc
+head_toTso (WordAccess.read a v ∷ r) e l h =
+    subst (Starts _ l) {x = TsoEvent.read a v} cc (r, refl, cc)
+head_toTso (WordAccess.write a v ∷ r) e l h =
+    subst (Starts _ l) {x = TsoEvent.write a v} cc (r, refl, cc)
+head_toTso (WordAccess.update a o v ∷ r) e l h =
+    subst (Starts _ l) {x = TsoEvent.lock} cc (locked a o v r cc refl refl)
+head_toTso (WordAccess.fence ∷ r) e l h = subst (Starts _ l) {x = TsoEvent.fence} cc (r, refl, cc)
+
+expand_nil : (g : List WordAccess) → [] ≡ expand g → g ≡ []
+unfolding WordAccess-toTso
+expand_nil [] h = refl
+expand_nil (WordAccess.fence ∷ r) h = absurd cc
+expand_nil (x ∷ r) h = absurd cc
+
+by_owner : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {A : Type 0} (t : Tso π) (i : Agent π)
+    → (t.owner ≡ some i → A)
+    → (t.owner ≢ some i → A)
+    → A
+by_owner t i mine other =
+    by_cases (t.owner == some i) (λ h. mine (eq_of_beq _ _ h)) λ h. other (ne_of_beq_false _ _ h)
+
+free_of_unblocked : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (t : Tso π) (i : Agent π)
+    → Tso.unblocked t i ≡ true
+    → t.owner ≢ some i
+    → t.owner ≡ none
+unfolding Tso.unblocked
+free_of_unblocked {π} t i = cases t.owner
+  where
+    cases : (o : Option (Agent π)) → Option.all (λ j. j == i) o ≡ true → o ≢ some i → o ≡ none
+    cases none u c = refl
+    cases (some j) u c = absurd (c (ap some (eq_of_beq j i u)))
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {F : Nat → Nat} (t : Tso π) (i : Agent π)
+    (h : History π) (m : Nat → Nat) (q : Queues π) (g : Accesses π) where
+  ahead_dequeue : (w : Write) (rest : List Write)
+      → Tso.unblocked t i ≡ true
+      → Table.get t.buffer i ≡ w ∷ rest
+      → Continues (record t { mem = put t.mem w; buffer = Table.set t.buffer i rest }) h F
+      → Ahead t h m q g
+      → Run F m q g
+  unfolding flush
+  ahead_dequeue w rest u hb ih inv =
+      by_owner t i
+        (λ o.
+          let old = inv.held i o in
+          ih m q g (
+            ahead_holding inv i _ h (set_other t.buffer i rest) (λ _ _. refl) (λ _ _. refl)
+              (λ _ _. refl) (λ j p. cc) o
+              (old.0, old.1, old.2, rw (get_set_same t.buffer i rest) (rw hb at old.3))))
+        λ c.
+          let o = free_of_unblocked t i u c in
+          let old = inv.others i c in
+          dequeue i w rest (old.0 ∙ hb) (
+            ih (put m w) (upd q i rest) g (
+              ahead_free inv i _ h (set_other t.buffer i rest) (λ _ _. refl) (upd_other q i rest)
+                (λ _ _. refl) (λ j p. absurd (cc o)) o (ap (λ f. put f w) (inv.free o))
+                (rw (upd_same q i rest, get_set_same t.buffer i rest), old.1)))
+
+  ahead_read : (a v : Nat)
+      → Tso.unblocked t i ≡ true
+      → v ≡ flush t.mem (Table.get t.buffer i) a
+      → Continues t h F
+      → Ahead t ((i, TsoEvent.read a v) ∷ h) m q g
+      → Run F m q g
+  unfolding flush
+  ahead_read a v u hv ih inv =
+      let first = eventsOf_same i (TsoEvent.read a v) h in
+      by_owner t i
+        (λ o.
+          let old = inv.held i o in
+          elim old.2 [
+            | locked a' o' v' r ev hg hx ↦
+                let hm : m ≡ flush t.mem (Table.get t.buffer i) = rw (hx, append-nil) at old.3 in
+                update i a' v' r (cc (first, ap (λ f. f a) hm)) old.0 (
+                  ih (put m (a', v')) q (upd g i r) (
+                    ahead_holding inv i _ h (λ _ _. refl) (eventsOf_other i _ h) (λ _ _. refl)
+                      (upd_other g i r) (λ j p. cc) o (old.0, [ (a', v') ],
+                        Phase.read a' v' (rw (upd_same g i r) (cc first)) refl,
+                        rw (foldl_append put t.mem _ [ (a', v') ], hm))))
+            | read _ _ ev _ ↦ absurd (cc first)
+            | written ev _ ↦ absurd (cc first)
+          ])
+        λ c.
+          let old = inv.others i c in
+          let next = head_toTso (g i) _ _ (sym first ∙ old.1) in
+          let hm = inv.free (free_of_unblocked t i u c) in
+          Run.read i a next.0 (rw (hm, old.0, ← hv) next.1) (
+            ih m q (upd g i next.0) (
+              ahead_waiting inv i _ h (λ _ _. refl) (eventsOf_other i _ h) (λ _ _. refl)
+                (upd_other g i next.0) refl refl c (old.0, rw (upd_same g i next.0) next.2)))
+
+  ahead_write : (a v : Nat)
+      → Continues (issue t i (a, v)) h F
+      → Ahead t ((i, TsoEvent.write a v) ∷ h) m q g
+      → Run F m q g
+  ahead_write a v ih inv =
+      let first = eventsOf_same i (TsoEvent.write a v) h in
+      by_owner t i
+        (λ o.
+          let old = inv.held i o in
+          elim old.2 [
+            | locked _ _ _ _ ev _ _ ↦ absurd (cc first)
+            | read a' v' ev hx ↦
+                let unissued : old.1 ≡ [ (a, v) ] = cc first in
+                ih m q g (
+                  ahead_holding inv i _ h (set_other t.buffer i _) (eventsOf_other i _ h)
+                    (λ _ _. refl) (λ _ _. refl) (λ j p. cc) o (old.0, [], written (cc first) refl,
+                      rw (append-nil, get_set_same t.buffer i _) (rw unissued at old.3)))
+            | written ev _ ↦ absurd (cc first)
+          ])
+        λ c.
+          let old = inv.others i c in
+          let next = head_toTso (g i) _ _ (sym first ∙ old.1) in
+          write i a v next.0 next.1 (
+            ih m _ _ (
+              ahead_waiting inv i _ h (set_other t.buffer i _) (eventsOf_other i _ h)
+                (upd_other q i _) (upd_other g i next.0) refl refl c
+                (rw (upd_same q i _, get_set_same t.buffer i _, old.0),
+                  rw (upd_same g i next.0) next.2)))
+
+  ahead_fence :
+      Table.get t.buffer i ≡ []
+      → Continues t h F
+      → Ahead t ((i, TsoEvent.fence) ∷ h) m q g
+      → Run F m q g
+  unfolding flush
+  ahead_fence hb ih inv =
+      let first = eventsOf_same i TsoEvent.fence h in
+      by_owner t i
+        (λ o. elim (inv.held i o).2 [
+          | locked _ _ _ _ ev _ _ ↦ absurd (cc first)
+          | read _ _ ev _ ↦ absurd (cc first)
+          | written ev _ ↦ absurd (cc first)
+        ])
+        λ c.
+          let old = inv.others i c in
+          let next = head_toTso (g i) _ _ (sym first ∙ old.1) in
+          fence i next.0 next.1 (old.0 ∙ hb) (
+            ih m q (upd g i next.0) (
+              ahead_waiting inv i _ h (λ _ _. refl) (eventsOf_other i _ h) (λ _ _. refl)
+                (upd_other g i next.0) refl refl c (old.0, rw (upd_same g i next.0) next.2)))
+
+  ahead_lock :
+      t.owner ≡ none
+      → Continues (record t { owner = some i }) h F
+      → Ahead t ((i, TsoEvent.lock) ∷ h) m q g
+      → Run F m q g
+  ahead_lock o ih inv =
+      let old = inv.others i λ p. cc in
+      Run-drain m q i (
+        ih _ _ g (
+          ahead_holding inv i _ h (λ _ _. refl) (eventsOf_other i _ h) (upd_other q i [])
+            (λ _ _. refl) (λ j p. absurd cc) refl (upd_same q i [], [],
+              head_toTso (g i) _ _ (sym (eventsOf_same i _ h) ∙ old.1),
+              rw (old.0, append-nil, inv.free o))))
+
+  ahead_unlock :
+      t.owner ≡ some i
+      → Table.get t.buffer i ≡ []
+      → Continues (record t { owner = none }) h F
+      → Ahead t ((i, TsoEvent.unlock) ∷ h) m q g
+      → Run F m q g
+  unfolding flush
+  ahead_unlock o hb ih inv =
+      let first = eventsOf_same i TsoEvent.unlock h in
+      let old = inv.held i o in
+      elim old.2 [
+        | locked _ _ _ _ ev _ _ ↦ absurd (cc first)
+        | read _ _ ev _ ↦ absurd (cc first)
+        | written ev hx ↦ ih m q g (
+            ahead_free inv i _ h (λ _ _. refl) (eventsOf_other i _ h) (λ _ _. refl) (λ _ _. refl)
+              (λ j p. cc) refl (rw (hb, hx) at old.3) (rw hb old.0, cc first))
+      ]
+
+ahead_event :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {t : Tso π} {i : Agent π} {e : TsoEvent} {t' : Tso π}
+    {h : History π} {F : Nat → Nat}
+    → Tso.Step t i (some e) t'
+    → Continues t' h F
+    → Continues t ((i, e) ∷ h) F
+ahead_event {π} {t} {i} (Tso.Step.readMemory {a = a} u l) ih =
+    λ m q g. ahead_read t i _ m q g a _ u (rw (flush_lookup, (lookup_none _ a).1 l)) ih
+ahead_event {π} {t} {i} (Tso.Step.readBuffer {a = a} u l) ih =
+    λ m q g. ahead_read t i _ m q g a _ u (rw (flush_lookup, l)) ih
+ahead_event Tso.Step.write ih = λ m q g. ahead_write _ _ _ m q g _ _ ih
+ahead_event (Tso.Step.fence hb) ih = λ m q g. ahead_fence _ _ _ m q g hb ih
+ahead_event (Tso.Step.lock o) ih = λ m q g. ahead_lock _ _ _ m q g o ih
+ahead_event (Tso.Step.unlock o hb) ih = λ m q g. ahead_unlock _ _ _ m q g o hb ih
+
+ahead_silent :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {t : Tso π} {i : Agent π} {t' : Tso π} {h : History π}
+    {F : Nat → Nat}
+    → Tso.Step t i none t'
+    → Continues t' h F
+    → Continues t h F
+unfolding put
+ahead_silent (Tso.Step.propagate u hb) ih = λ m q g. ahead_dequeue _ _ _ m q g _ _ u hb ih
+
+unowned : {π : Type 0} (o : Option (Agent π)) → ((i : Agent π) → o ≢ some i) → o ≡ none
+unowned none h = refl
+unowned (some i) h = absurd (h i refl)
+
+ahead_nil : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (t : Tso π)
+    → ((i : Agent π) → Table.get t.buffer i ≡ [])
+    → Continues t [] t.mem
+unfolding eventsOf
+ahead_nil {π} t done m q g inv =
+    let free : (i : Agent π) → t.owner ≢ some i = λ i o. elim (inv.held i o).2 [
+      | locked _ _ _ _ ev _ _ ↦ cc
+      | read _ _ ev _ ↦ cc
+      | written ev _ ↦ cc
+    ] in
+    nil (inv.free (unowned t.owner free)) (λ i. (inv.others i (free i)).0 ∙ done i)
+      λ i. expand_nil (g i) (inv.others i (free i)).1
+
+continues : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {t : Tso π} {h : History π} {u : Tso π}
+    → Lts.Trace Tso.lts t h u
+    → ((i : Agent π) → Table.get u.buffer i ≡ [])
+    → Continues t h u.mem
+continues Lts.Trace.nil done = ahead_nil _ done
+continues (Lts.Trace.event step rest) done = ahead_event step (continues rest done)
+continues (Lts.Trace.silent step rest) done = ahead_silent step (continues rest done)
+
+pub ofTso : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {t u : Tso π} {h : List (Agent π × TsoEvent)}
+    → Lts.Trace Tso.lts t h u
+    → ((i : Agent π) → Table.get u.buffer i ≡ [])
+    → {m : Nat → Nat} {q : Queues π} {g : Accesses π} → Ahead t h m q g
+    → Run u.mem m q g
+ofTso tr done inv = continues tr done _ _ _ inv

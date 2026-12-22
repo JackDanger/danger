@@ -1,0 +1,594 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sums over turns and over lanes.
+from Prim.Native.Nat use bit_or, bit_xor, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use Doubles, lane, paired, per, result, total
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-Each
+from Rattle.lanes_theory.specs.Lemmas.Folds.Counting use lane-paired
+from Rattle.lanes_theory.specs.Lemmas.Folds.Sums use lane-mul-add_small, sum_abs_zero
+from Rattle.lanes_theory.specs.Lemmas.Moving use pair
+from Rattle.lanes_theory.specs.Lemmas.Words use cut-cut, lane-lt, lane_whole
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Effect, Regs, havoc, nothing, set, write
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, LaneOp, VectorOp
+from Rattle.vector_theory.specs.Carries use Carries, Group, word_of
+from Rattle.vector_theory.specs.Sums use Gathers, Outgrows, Owes, gather, held, neutral
+from Rattle.wide_run.specs.Run use Floats
+from RattleLemmas.Widths use Width as W, bits, w64
+from RattleLemmas.Words use truncate
+from native.Bits use
+    bin_ind, bit_or-div-two-pow, bit_or-lt-two-pow, bit_or-mod-two-pow, bit_or-zero, bit_or_comm,
+    bit_or_step, bit_xor-lt-two-pow, bit_xor-mod-two-pow, bit_xor-zero, bit_xor_assoc, bit_xor_comm,
+    two-pow-pos, zero-bit_or
+from native.Nat use
+    add-mod, add-mod-mod, add-suc, add-zero, add_assoc, add_comm, lt_of_le_of_lt, mod-add-mod,
+    mod-eq_of_lt, mod-lt, mod-mod, mod-mul-mod, mul-le-mul, mul-le-mul_right, mul-mod, mul-mod-mod,
+    mul-one, mul_assoc, mul_comm, suc-mul, zero-add, zero-mod, zero-mul
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub size_fits : (s : Size) → bits (size s) ≤ 64
+size_fits Size.S32 = omega
+size_fits Size.S64 = omega
+
+-- a digit's `or` is the greater
+digit_or : (x y : ℕ) → x < 2 → y < 2 → bit_or x y ≡ max x y
+digit_or x y small small' =
+    let none_left : x / 2 ≡ 0 = omega in
+    let none_right : y / 2 ≡ 0 = omega in
+    let x_is : x % 2 ≡ x = omega in
+    let y_is : y % 2 ≡ y = omega in
+    bit_or_step x y ∙ rw (none_left, none_right, x_is, y_is, zero-bit_or 0) omega
+
+or_assoc : (a b c : ℕ) → bit_or (bit_or a b) c ≡ bit_or a (bit_or b c)
+or_assoc =
+    bin_ind (λ (n : ℕ). (b c : ℕ) → bit_or (bit_or n b) c ≡ bit_or n (bit_or b c))
+      (λ b c. rw (zero-bit_or b, zero-bit_or (bit_or b c)))
+      λ n ih b c.
+        let x = n % 2 in
+        let y = b % 2 in
+        let z = c % 2 in
+        let low : max (bit_or n b % 2) z ≡ max x (bit_or b c % 2) =
+          rw (bit_or-mod-two-pow 1 n b, bit_or-mod-two-pow 1 b c, digit_or x y omega omega,
+              digit_or y z omega omega)
+            omega in
+        bit_or_step (bit_or n b) c
+        ∙ ap₂ (λ (p q : ℕ). p * 2 + q)
+            (ap (λ (p : ℕ). bit_or p (c / 2)) (bit_or-div-two-pow 1 n b)
+              ∙ ih (b / 2) (c / 2)
+              ∙ sym (ap (bit_or (n / 2)) (bit_or-div-two-pow 1 b c)))
+            low
+        ∙ sym (bit_or_step n (bit_or b c))
+
+-- the operations as a commutative monoid on numbers of v bits
+pub bin_comm : (op : BinOp) (v : W) (a b : ℕ) → Gathers op → bin op v a b ≡ bin op v b a
+unfolding bin
+bin_comm op v a b Gathers.adds = ap (λ (n : ℕ). n % 2 ^ bits v) (add_comm a b)
+bin_comm op v a b Gathers.ors = bit_or_comm a b
+bin_comm op v a b Gathers.xors = bit_xor_comm a b
+bin_comm op v a b Gathers.muls = ap (λ (n : ℕ). n % 2 ^ bits v) (mul_comm a b)
+
+pub bin_assoc : (op : BinOp) (v : W) (a b c : ℕ)
+    → Gathers op
+    → bin op v (bin op v a b) c ≡ bin op v a (bin op v b c)
+unfolding bin
+bin_assoc op v a b c Gathers.adds =
+    mod-add-mod (a + b) (2 ^ bits v) c
+    ∙ ap (λ (n : ℕ). n % 2 ^ bits v) (add_assoc a b c)
+    ∙ sym (add-mod-mod a (b + c) (2 ^ bits v))
+bin_assoc op v a b c Gathers.ors = or_assoc a b c
+bin_assoc op v a b c Gathers.xors = bit_xor_assoc a b c
+bin_assoc op v a b c Gathers.muls =
+    mod-mul-mod (a * b) c (2 ^ bits v)
+    ∙ ap (λ (n : ℕ). n % 2 ^ bits v) (mul_assoc a b c)
+    ∙ sym (mul-mod-mod a (b * c) (2 ^ bits v))
+
+pub bin-neutral : (op : BinOp) (v : W) (x : ℕ)
+    → Gathers op
+    → truncate v x ≡ bin op v (truncate v x) (truncate v (neutral op))
+unfolding bin
+bin-neutral op v x Gathers.adds = sym (
+    ap (λ (n : ℕ). (truncate v x + n) % 2 ^ bits v) (zero-mod (2 ^ bits v))
+    ∙ ap (λ (n : ℕ). n % 2 ^ bits v) (add-zero (truncate v x))
+    ∙ mod-mod x (2 ^ bits v))
+bin-neutral op v x Gathers.ors =
+    sym (ap (bit_or (truncate v x)) (zero-mod (2 ^ bits v)) ∙ bit_or-zero (truncate v x))
+bin-neutral op v x Gathers.xors =
+    sym (ap (bit_xor (truncate v x)) (zero-mod (2 ^ bits v)) ∙ bit_xor-zero (truncate v x))
+bin-neutral op v x Gathers.muls = sym (
+    mul-mod-mod (truncate v x) 1 (2 ^ bits v)
+    ∙ ap (λ (n : ℕ). n % 2 ^ bits v) (mul-one (truncate v x))
+    ∙ mod-mod x (2 ^ bits v))
+
+neutral_small : (op : BinOp) → Gathers op → neutral op < 2 ^ 64
+neutral_small op Gathers.adds = omega
+neutral_small op Gathers.ors = omega
+neutral_small op Gathers.xors = omega
+neutral_small op Gathers.muls = omega
+
+pub bin_small : (op : BinOp) (v : W) (a b : ℕ)
+    → Gathers op
+    → a < 2 ^ bits v
+    → b < 2 ^ bits v
+    → bin op v a b < 2 ^ bits v
+unfolding bin
+bin_small op v a b Gathers.adds small small' = mod-lt (a + b) (two-pow-pos (bits v))
+bin_small op v a b Gathers.ors small small' = bit_or-lt-two-pow (bits v) a b small small'
+bin_small op v a b Gathers.xors small small' = bit_xor-lt-two-pow (bits v) a b small small'
+bin_small op v a b Gathers.muls small small' = mod-lt (a * b) (two-pow-pos (bits v))
+
+-- one more number, seen in s bits
+pub step_cut : (op : BinOp) (s : Size) (a b : ℕ)
+    → Gathers op
+    → Owes op (size s) (bin op w64 a (truncate w64 b)) a b
+unfolding bin
+step_cut op s a b Gathers.adds =
+    let n = bits (size s) in
+    cut-cut (a + truncate w64 b) 64 n (size_fits s)
+    ∙ add-mod a (truncate w64 b) (2 ^ n)
+    ∙ ap (λ (y : ℕ). (a % 2 ^ n + y) % 2 ^ n) (cut-cut b 64 n (size_fits s))
+step_cut op s a b Gathers.ors =
+    bit_or-mod-two-pow (bits (size s)) a (truncate w64 b)
+    ∙ ap (bit_or (truncate (size s) a)) (cut-cut b 64 (bits (size s)) (size_fits s))
+step_cut op s a b Gathers.xors =
+    bit_xor-mod-two-pow (bits (size s)) a (truncate w64 b)
+    ∙ ap (bit_xor (truncate (size s) a)) (cut-cut b 64 (bits (size s)) (size_fits s))
+step_cut op s a b Gathers.muls =
+    let n = bits (size s) in
+    cut-cut (a * truncate w64 b) 64 n (size_fits s)
+    ∙ mul-mod a (truncate w64 b) (2 ^ n)
+    ∙ ap (λ (y : ℕ). a % 2 ^ n * y % 2 ^ n) (cut-cut b 64 n (size_fits s))
+
+pub shuffle : (op : BinOp) (v : W) (a b c d : ℕ)
+    → Gathers op
+    → bin op v (bin op v a b) (bin op v c d) ≡ bin op v (bin op v a c) (bin op v b d)
+shuffle op v a b c d g =
+    let B = bin op v in
+    bin_assoc op v a b (B c d) g
+    ∙ ap (B a) (
+        sym (bin_assoc op v b c d g)
+        ∙ ap (λ (x : ℕ). B x d) (bin_comm op v b c g)
+        ∙ bin_assoc op v c b d g)
+    ∙ sym (bin_assoc op v a c (B b d) g)
+
+pub gather-lt : (op : BinOp) (n : ℕ) (f : ℕ → ℕ) → Gathers op → gather op n f < 2 ^ 64
+gather-lt op zero f g = neutral_small op g
+gather-lt op (suc n) f g =
+    bin_small op w64 (gather op n f) (truncate w64 (f n)) g (gather-lt op n f g)
+      (mod-lt (f n) omega)
+
+pub gather_ext : (op : BinOp) (n : ℕ) (a b : ℕ → ℕ)
+    → ((i : ℕ) → i < n → a i ≡ b i)
+    → gather op n a ≡ gather op n b
+gather_ext op zero a b same = refl
+gather_ext op (suc n) a b same =
+    ap₂ (λ (x y : ℕ). bin op w64 x (truncate w64 y)) (gather_ext op n a b λ i l. same i omega)
+      (same n omega)
+
+-- what holds of each number holds of what they gather to
+pub gather_cong : (op : BinOp) (s : Size) (n : ℕ) (a b : ℕ → ℕ)
+    → Gathers op
+    → ((i : ℕ) → i < n → truncate (size s) (a i) ≡ truncate (size s) (b i))
+    → truncate (size s) (gather op n a) ≡ truncate (size s) (gather op n b)
+gather_cong op s zero a b g same = refl
+gather_cong op s (suc n) a b g same =
+    step_cut op s (gather op n a) (a n) g
+    ∙ ap₂ (bin op (size s)) (gather_cong op s n a b g λ i l. same i omega) (same n omega)
+    ∙ sym (step_cut op s (gather op n b) (b n) g)
+
+pub gather_pairs : (op : BinOp) (s : Size) (n : ℕ) (a b c : ℕ → ℕ)
+    → Gathers op
+    → ((i : ℕ) → i < n → Owes op (size s) (c i) (a i) (b i))
+    → Owes op (size s) (gather op n c) (gather op n a) (gather op n b)
+gather_pairs op s zero a b c g same = bin-neutral op (size s) (neutral op) g
+gather_pairs op s (suc n) a b c g same =
+    let v = size s in
+    let A = gather op n a in
+    let B = gather op n b in
+    let C = gather op n c in
+    step_cut op s C (c n) g
+    ∙ ap₂ (bin op v) (gather_pairs op s n a b c g λ i l. same i omega) (same n omega)
+    ∙ shuffle op v (truncate v A) (truncate v B) (truncate v (a n)) (truncate v (b n)) g
+    ∙ sym (ap₂ (bin op v) (step_cut op s A (a n) g) (step_cut op s B (b n) g))
+
+-- a last number that is neutral changes nothing
+pub gather_last : (op : BinOp) (n : ℕ) (f : ℕ → ℕ)
+    → Gathers op
+    → f n ≡ neutral op
+    → gather op (suc n) f ≡ gather op n f
+gather_last op n f g e =
+    let G = gather op n f in
+    let small : truncate w64 G ≡ G = mod-eq_of_lt (gather-lt op n f g) in
+    rw e (sym (rw small at (bin-neutral op w64 G g)))
+
+pub gather_append : (op : BinOp) (s : Size) (m n : ℕ) (f : ℕ → ℕ)
+    → Gathers op
+    → Owes op (size s) (gather op (m + n) f) (gather op m f) (gather op n λ i. f (m + i))
+gather_append op s m zero f g = rw (add-zero m) (bin-neutral op (size s) (gather op m f) g)
+gather_append op s m (suc n) f g =
+    let v = size s in
+    let A = gather op m f in
+    let h = λ (i : ℕ). f (m + i) in
+    let B = gather op n h in
+    let C = gather op (m + n) f in
+    rw (add-suc m n) (
+      step_cut op s C (f (m + n)) g
+      ∙ ap (λ (x : ℕ). bin op v x (truncate v (f (m + n)))) (gather_append op s m n f g)
+      ∙ bin_assoc op v (truncate v A) (truncate v B) (truncate v (f (m + n))) g
+      ∙ ap (bin op v (truncate v A)) (sym (step_cut op s B (f (m + n)) g)))
+
+pub gather_nest : (op : BinOp) (s : Size) (n m : ℕ) (h : ℕ → ℕ)
+    → Gathers op
+    → truncate (size s) (gather op n λ q. gather op m λ i. h (q * m + i))
+      ≡ truncate (size s) (gather op (n * m) h)
+gather_nest op s zero m h g = rw (zero-mul m)
+gather_nest op s (suc n) m h g =
+    let inner = λ (q : ℕ). gather op m λ i. h (q * m + i) in
+    rw (suc-mul n m) (
+      step_cut op s (gather op n inner) (inner n) g
+      ∙ ap (λ (x : ℕ). bin op (size s) x (truncate (size s) (inner n))) (gather_nest op s n m h g)
+      ∙ sym (gather_append op s (n * m) m h g))
+
+-- the index of lane i of word q
+pub index_below : (q i n words : ℕ) → q < words → i < n → q * n + i < words * n
+index_below q i n words l h =
+    let full : suc q * n ≤ words * n = mul-le-mul_right n l in
+    let spread : suc q * n ≡ q * n + n = suc-mul q n in omega
+
+pub lane-or-Owes : (s : Size) (φ : Floats) (w : Width) (a b i : ℕ)
+    → i < per w
+    → Owes BinOp.Or
+        (size s)
+        (lane w (result φ (LaneOp.Each BinOp.Or) w a b) i)
+        (lane w a i)
+        (lane w b i)
+unfolding bin
+lane-or-Owes s φ w a b i h =
+    let B = bits (width w) in
+    let x = lane w a i in
+    let y = lane w b i in
+    ap (truncate (size s)) (
+      lane-Each φ BinOp.Or w a b i h
+      ∙ mod-eq_of_lt (bit_or-lt-two-pow B x y (lane-lt w a i) (lane-lt w b i)))
+    ∙ bit_or-mod-two-pow (bits (size s)) x y
+
+pub lane-xor-Owes : (s : Size) (φ : Floats) (w : Width) (a b i : ℕ)
+    → i < per w
+    → Owes BinOp.Xor
+        (size s)
+        (lane w (result φ (LaneOp.Each BinOp.Xor) w a b) i)
+        (lane w a i)
+        (lane w b i)
+unfolding bin
+lane-xor-Owes s φ w a b i h =
+    let B = bits (width w) in
+    let x = lane w a i in
+    let y = lane w b i in
+    ap (truncate (size s)) (
+      lane-Each φ BinOp.Xor w a b i h
+      ∙ mod-eq_of_lt (bit_xor-lt-two-pow B x y (lane-lt w a i) (lane-lt w b i)))
+    ∙ bit_xor-mod-two-pow (bits (size s)) x y
+
+-- a lane of a sum, where lanes lose nothing
+pub lane-Owes : (op : BinOp) (s : Size) (φ : Floats) (w : Width) (a b i : ℕ)
+    → Gathers op
+    → (bits (size s) ≤ bits (width w)) ⊎ (Outgrows op → ⊥)
+    → i < per w
+    → Owes op (size s) (lane w (result φ (LaneOp.Each op) w a b) i) (lane w a i) (lane w b i)
+unfolding bin
+lane-Owes op s φ w a b i Gathers.adds (inr other) h = absurd (other (inl refl))
+lane-Owes op s φ w a b i Gathers.adds (inl fit) h =
+    let B = bits (width w) in
+    let n = bits (size s) in
+    let x = lane w a i in
+    let y = lane w b i in
+    ap (truncate (size s)) (lane-Each φ BinOp.Add w a b i h)
+    ∙ cut-cut ((x + y) % 2 ^ B) B n fit
+    ∙ cut-cut (x + y) B n fit
+    ∙ add-mod x y (2 ^ n)
+lane-Owes op s φ w a b i Gathers.ors room h = lane-or-Owes s φ w a b i h
+lane-Owes op s φ w a b i Gathers.xors room h = lane-xor-Owes s φ w a b i h
+lane-Owes op s φ w a b i Gathers.muls (inr other) h = absurd (other (inr refl))
+lane-Owes op s φ w a b i Gathers.muls (inl fit) h =
+    let B = bits (width w) in
+    let n = bits (size s) in
+    let x = lane w a i in
+    let y = lane w b i in
+    ap (truncate (size s)) (lane-Each φ BinOp.Mul w a b i h)
+    ∙ cut-cut (x * y % 2 ^ B) B n fit
+    ∙ cut-cut (x * y) B n fit
+    ∙ mul-mod x y (2 ^ n)
+
+-- the same of all the lanes of two words
+pub word_Owes : (op : BinOp) (s : Size) (φ : Floats) (w : Width) (a b : ℕ)
+    → Gathers op
+    → (bits (size s) ≤ bits (width w)) ⊎ (Outgrows op → ⊥)
+    → Owes op
+        (size s)
+        (gather op (per w) (lane w (result φ (LaneOp.Each op) w a b)))
+        (gather op (per w) (lane w a))
+        (gather op (per w) (lane w b))
+word_Owes op s φ w a b g room =
+    gather_pairs op s (per w) (lane w a) (lane w b) (lane w (result φ (LaneOp.Each op) w a b)) g
+      λ i h. lane-Owes op s φ w a b i g room h
+
+-- the word that an instruction sets
+abbrev pub value_of : Option Effect → ℕ
+value_of none = 0
+value_of (some nothing) = 0
+value_of (some (set d v)) = v
+value_of (some (havoc d)) = 0
+value_of (some (write m)) = 0
+
+pub gather-neutral : (op : BinOp) (n : ℕ) (f : ℕ → ℕ)
+    → Gathers op
+    → ((i : ℕ) → i < n → f i ≡ neutral op)
+    → gather op n f ≡ neutral op
+gather-neutral op zero f g units = refl
+gather-neutral op (suc n) f g units =
+    gather_last op n f g (units n omega) ∙ gather-neutral op n f g λ i l. units i omega
+
+mod _ (op : BinOp) (gathers : Gathers op) (s : Size) where
+  pub Owes-nothing : (x : ℕ) → Owes op (size s) x x (neutral op)
+  Owes-nothing x = bin-neutral op (size s) x gathers
+
+  pub Owes-more : (x x' y z z' part : ℕ)
+      → Owes op (size s) x y z
+      → Owes op (size s) x' x part
+      → Owes op (size s) z' z part
+      → Owes op (size s) x' y z'
+  Owes-more x x' y z z' part first second third =
+      let v = size s in
+      second
+      ∙ ap (λ (n : ℕ). bin op v n (truncate v part)) first
+      ∙ bin_assoc op v (truncate v y) (truncate v z) (truncate v part) gathers
+      ∙ ap (bin op v (truncate v y)) (sym third)
+
+  pub Owes-same : (x y z z' : ℕ)
+      → truncate (size s) z ≡ truncate (size s) z'
+      → Owes op (size s) x y z
+      → Owes op (size s) x y z'
+  Owes-same x y z z' same owed = owed ∙ ap (bin op (size s) (truncate (size s) y)) same
+
+  pub turn_small : (y a b : ℕ)
+      → y ≡ bin op (size s) (truncate (size s) a) (truncate (size s) b)
+      → y < 2 ^ bits (size s)
+  turn_small y a b e = rw e (
+      bin_small op (size s) (truncate (size s) a) (truncate (size s) b) gathers
+        (mod-lt a (two-pow-pos (bits (size s)))) (mod-lt b (two-pow-pos (bits (size s)))))
+
+  -- lanes lose nothing of a sum if they are as wide as it, and nothing of bits at any width
+  abbrev pub Roomy : Width → Type 0
+  Roomy w = (bits (size s) ≤ bits (width w)) ⊎ (Outgrows op → ⊥)
+
+  pub held-neutral : (ρ : Regs) (g : Group) (words : ℕ)
+      → ((q i : ℕ) → q < words → i < per g.w → lane g.w (ρ (word_of g q)) i ≡ neutral op)
+      → held op ρ g words ≡ neutral op
+  held-neutral ρ g words units =
+      gather-neutral op words (λ q. gather op (per g.w) (lane g.w (ρ (word_of g q)))) gathers
+        λ q l. gather-neutral op (per g.w) (lane g.w (ρ (word_of g q))) gathers λ i h. units q i l h
+
+  pub held_carried : (k words : ℕ) (ρ : Regs) (g : Group) (f : ℕ → ℕ)
+      → words * per g.w ≡ k
+      → Carries k ρ g f
+      → (bits (size s) ≤ bits (width g.w)) ⊎ ((j : ℕ) → j < k → f j < 2 ^ bits (width g.w))
+      → truncate (size s) (held op ρ g words) ≡ truncate (size s) (gather op k f)
+  held_carried k words ρ g f count carried how =
+      let w = g.w in
+      let n = per w in
+      let lane_is : (q i : ℕ)
+          → q < words
+          → i < n
+          → truncate (size s) (lane w (ρ (word_of g q)) i) ≡ truncate (size s) (f (q * n + i)) =
+        λ q i l h.
+          let below : q * n + i < k = rw count at (index_below q i n words l h) in
+          let at = carried q i h below in
+          elim how [
+            | inl fit ↦
+                ap (truncate (size s)) at
+                ∙ cut-cut (f (q * n + i)) (bits (width w)) (bits (size s)) fit
+            | inr small ↦ ap (truncate (size s)) (at ∙ mod-eq_of_lt (small (q * n + i) below))
+          ] in
+      gather_cong op s words (λ q. gather op n (lane w (ρ (word_of g q))))
+        (λ q. gather op n λ i. f (q * n + i)) gathers
+        (λ q l.
+          gather_cong op s n (lane w (ρ (word_of g q))) (λ i. f (q * n + i)) gathers
+            λ i h. lane_is q i l h)
+      ∙ gather_nest op s words n f gathers
+      ∙ ap (λ (m : ℕ). truncate (size s) (gather op m f)) count
+
+  -- the second half of the words is brought into the first
+  pub held_halved : (φ : Floats) (ρ ρ' : Regs) (g h : Group) (words : ℕ)
+      → h.w ≡ g.w
+      → Roomy g.w
+      → ((q : ℕ)
+          → q < words
+          → ρ' (word_of h q)
+            ≡ result φ (LaneOp.Each op) g.w (ρ (word_of g q)) (ρ (word_of g (words + q))))
+      → truncate (size s) (held op ρ' h words) ≡ truncate (size s) (held op ρ g (2 * words))
+  held_halved φ ρ ρ' g h words same_width_lem room same =
+      let w = g.w in
+      let inner = λ (q : ℕ). gather op (per w) (lane w (ρ (word_of g q))) in
+      let upper = λ (q : ℕ). inner (words + q) in
+      let outer = λ (q : ℕ). gather op (per w) (lane w (ρ' (word_of h q))) in
+      let twice : words + words ≡ 2 * words = omega in
+      rw same_width_lem (
+        gather_pairs op s words inner upper outer gathers (λ q l.
+          rw (same q l)
+            (word_Owes op s φ w (ρ (word_of g q)) (ρ (word_of g (words + q))) gathers room))
+        ∙ sym (gather_append op s words words inner gathers)
+        ∙ ap (λ (m : ℕ). truncate (size s) (gather op m inner)) twice)
+
+-- bytes are added up eight at a time, and products of small halves two at a time
+gather-total : (n : ℕ) (f : ℕ → ℕ)
+    → n ≤ 8
+    → ((i : ℕ) → i < n → f i < 256)
+    → (gather BinOp.Add n f ≡ total n f) × (total n f ≤ 255 * n)
+unfolding bin
+gather-total zero f few small = (refl, omega)
+gather-total (suc n) f few small =
+    let (same, under) = gather-total n f omega λ i l. small i omega in
+    let last = small n omega in (omega, omega)
+
+-- a sum that stays below 2 ^ 64
+sum_fits : (x y : ℕ) → x + y < 2 ^ 64 → (x + y % 2 ^ 64) % 2 ^ 64 ≡ x + y
+sum_fits x y small = omega
+
+byte_word : (φ : Floats) (a : ℕ)
+    → gather BinOp.Add 1 (lane Width.W64 (result φ (LaneOp.Vector VectorOp.SumAbs) Width.W8 a 0))
+      ≡ gather BinOp.Add 8 (lane Width.W8 a)
+unfolding bin
+byte_word φ a =
+    let sum = total 8 (lane Width.W8 a) in
+    let (same, under) = gather-total 8 (lane Width.W8 a) omega λ i l. lane-lt Width.W8 a i in
+    let small : sum < 2 ^ 64 = lt_of_le_of_lt under omega in
+    let whole : lane Width.W64 (result φ (LaneOp.Vector VectorOp.SumAbs) Width.W8 a 0) 0 ≡ sum =
+      lane_whole _ ∙ ap (truncate w64) (sum_abs_zero φ Width.W8 a) ∙ mod-eq_of_lt small in
+    rw (whole, same) (sum_fits 0 sum (rw (zero-add sum) small) ∙ zero-add sum)
+
+pub held_bytes : (φ : Floats) (ρ ρ' : Regs) (g h : Group) (words : ℕ)
+    → g.w ≡ Width.W8
+    → h.w ≡ Width.W64
+    → ((q : ℕ)
+        → q < words
+        → ρ' (word_of h q) ≡ result φ (LaneOp.Vector VectorOp.SumAbs) Width.W8 (ρ (word_of g q)) 0)
+    → held BinOp.Add ρ' h words ≡ held BinOp.Add ρ g words
+held_bytes φ ρ ρ' g h words is_bytes is_IsWord same =
+    rw (is_bytes, is_IsWord)
+      (gather_ext BinOp.Add words _ _ λ q l. rw (same q l) (byte_word φ (ρ (word_of g q))))
+
+four_products : (p₀ p₁ p₂ p₃ : ℕ)
+    → p₀ ≤ 0x7fff * 0x7fff
+    → p₁ ≤ 0x7fff * 0x7fff
+    → p₂ ≤ 0x7fff * 0x7fff
+    → p₃ ≤ 0x7fff * 0x7fff
+    → ((0 + (p₀ + p₁) % 2 ^ 64) % 2 ^ 64 + (p₂ + p₃) % 2 ^ 64) % 2 ^ 64 % 2 ^ 64
+      ≡ ((((0 + p₀ % 2 ^ 64) % 2 ^ 64 + p₁ % 2 ^ 64) % 2 ^ 64 + p₂ % 2 ^ 64) % 2 ^ 64 + p₃ % 2 ^ 64)
+        % 2 ^ 64
+        % 2 ^ 64
+four_products p₀ p₁ p₂ p₃ h₀ h₁ h₂ h₃ =
+    rw (sum_fits 0 (p₀ + p₁) omega, sum_fits (0 + (p₀ + p₁)) (p₂ + p₃) omega, sum_fits 0 p₀ omega,
+        sum_fits (0 + p₀) p₁ omega, sum_fits (0 + p₀ + p₁) p₂ omega,
+        sum_fits (0 + p₀ + p₁ + p₂) p₃ omega)
+      omega
+
+pub products_word : (φ : Floats) (x y : ℕ) (f g : ℕ → ℕ)
+    → ((i : ℕ) → i < 4 → lane Width.W16 x i ≡ f i)
+    → ((i : ℕ) → i < 4 → lane Width.W16 y i ≡ g i)
+    → ((i : ℕ) → i < 4 → (f i < 2 ^ 15) × (g i < 2 ^ 15))
+    → truncate w64 (
+        gather BinOp.Add 2
+          (lane Width.W32 (result φ (LaneOp.Vector VectorOp.MulAdd) Width.W16 x y)))
+      ≡ truncate w64 (gather BinOp.Add 4 λ i. f i * g i)
+unfolding bin
+products_word φ x y f g at_x at_y small =
+    let r = result φ (LaneOp.Vector VectorOp.MulAdd) Width.W16 x y in
+    let small_x : (k : ℕ) → k < 4 → lane Width.W16 x k < 2 ^ 15 =
+      λ k h. rw (at_x k h) (small k h).0 in
+    let small_y : (k : ℕ) → k < 4 → lane Width.W16 y k < 2 ^ 15 =
+      λ k h. rw (at_y k h) (small k h).1 in
+    let product : (i : ℕ) → i < 4 → f i * g i ≤ 0x7fff * 0x7fff = λ i h.
+      mul-le-mul {n₂ = 0x7fff} {m₂ = 0x7fff} (omega ((small i h).0)) (omega ((small i h).1)) in
+    let first : lane Width.W32 r 0 ≡ f 0 * g 0 + f 1 * g 1 =
+      lane-mul-add_small φ Width.W16 x y 0 omega small_x small_y
+      ∙ rw (at_x 0 omega, at_y 0 omega, at_x 1 omega, at_y 1 omega) in
+    let second : lane Width.W32 r 1 ≡ f 2 * g 2 + f 3 * g 3 =
+      lane-mul-add_small φ Width.W16 x y 1 omega small_x small_y
+      ∙ rw (at_x 2 omega, at_y 2 omega, at_x 3 omega, at_y 3 omega) in
+    let p₀ = product 0 omega in
+    let p₁ = product 1 omega in
+    let p₂ = product 2 omega in
+    let p₃ = product 3 omega in
+    rw (first, second) (four_products (f 0 * g 0) (f 1 * g 1) (f 2 * g 2) (f 3 * g 3) p₀ p₁ p₂ p₃)
+
+pub held_products : (φ : Floats) (k words : ℕ) (ρ ρ' : Regs) (a b h : Group) (f g : ℕ → ℕ)
+    → a.w ≡ Width.W16
+    → b.w ≡ Width.W16
+    → h.w ≡ Width.W32
+    → words * 4 ≡ k
+    → Carries k ρ a f
+    → Carries k ρ b g
+    → ((j : ℕ) → j < k → (f j < 2 ^ 15) × (g j < 2 ^ 15))
+    → ((q : ℕ)
+        → q < words
+        → ρ' (word_of h q)
+          ≡ result φ (LaneOp.Vector VectorOp.MulAdd) Width.W16 (ρ (word_of a q)) (ρ (word_of b q)))
+    → held BinOp.Add ρ' h words ≡ gather BinOp.Add k λ j. f j * g j
+held_products φ k words ρ ρ' a b h f g is_a is_b is_h count carried_a carried_b small same =
+    let P = λ (j : ℕ). f j * g j in
+    let inner = λ (q : ℕ). gather BinOp.Add 2 (lane Width.W32 (ρ' (word_of h q))) in
+    let each = λ (q : ℕ). gather BinOp.Add 4 λ i. P (q * 4 + i) in
+    let plain_a : Carries k ρ a f = carried_a in
+    let lanes_a = rw is_a at carried_a in
+    let lanes_b = rw is_b at carried_b in
+    let per_word : (q : ℕ) → q < words → truncate w64 (inner q) ≡ truncate w64 (each q) = λ q l.
+      let at : (i : ℕ) → i < 4 → q * 4 + i < k = λ i h. rw count at (index_below q i 4 words l h) in
+      let lane_a : (i : ℕ) → i < 4 → lane Width.W16 (ρ (word_of a q)) i ≡ f (q * 4 + i) =
+        λ i h. lanes_a q i h (at i h) ∙ mod-eq_of_lt (omega ((small (q * 4 + i) (at i h)).0)) in
+      let lane_b : (i : ℕ) → i < 4 → lane Width.W16 (ρ (word_of b q)) i ≡ g (q * 4 + i) =
+        λ i h. lanes_b q i h (at i h) ∙ mod-eq_of_lt (omega ((small (q * 4 + i) (at i h)).1)) in
+      rw (same q l) (
+        products_word φ (ρ (word_of a q)) (ρ (word_of b q)) (λ i. f (q * 4 + i))
+          (λ i. g (q * 4 + i)) lane_a lane_b λ i h. small (q * 4 + i) (at i h)) in
+    let whole : truncate w64 (gather BinOp.Add words inner) ≡ truncate w64 (gather BinOp.Add k P) =
+      gather_cong BinOp.Add Size.S64 words inner each Gathers.adds per_word
+      ∙ gather_nest BinOp.Add Size.S64 words 4 P Gathers.adds
+      ∙ ap (λ (m : ℕ). truncate w64 (gather BinOp.Add m P)) count in
+    rw is_h (
+      sym (mod-eq_of_lt (gather-lt BinOp.Add words inner Gathers.adds))
+      ∙ whole
+      ∙ mod-eq_of_lt (gather-lt BinOp.Add k P Gathers.adds))
+
+-- numbers brought together two by two, and then all
+gather_twos : (op : BinOp) (n : ℕ) (inner outer : ℕ → ℕ)
+    → Gathers op
+    → ((q : ℕ) → q < n → Owes op w64 (outer q) (inner (2 * q)) (inner (2 * q + 1)))
+    → truncate w64 (gather op (2 * n) inner) ≡ truncate w64 (gather op n outer)
+gather_twos op zero inner outer g each = refl
+gather_twos op (suc n) inner outer g each =
+    let v = size Size.S64 in
+    let even : 2 * suc n ≡ suc (suc (2 * n)) = omega in
+    let odd : suc (2 * n) ≡ 2 * n + 1 = omega in
+    let G = gather op (2 * n) inner in
+    let one = gather op (suc (2 * n)) inner in
+    let two : truncate w64 (gather op (suc (suc (2 * n))) inner)
+        ≡ bin op w64 (truncate w64 one) (truncate w64 (inner (2 * n + 1))) =
+      step_cut op Size.S64 one (inner (suc (2 * n))) g
+      ∙ ap (λ (k : ℕ). bin op w64 (truncate w64 one) (truncate w64 (inner k))) odd in
+    let rest = gather_twos op n inner outer g λ q l. each q omega in
+    rw even (
+      two
+      ∙ ap (λ (x : ℕ). bin op w64 x (truncate w64 (inner (2 * n + 1))))
+          (step_cut op Size.S64 G (inner (2 * n)) g)
+      ∙ bin_assoc op w64 (truncate w64 G) (truncate w64 (inner (2 * n)))
+          (truncate w64 (inner (2 * n + 1))) g
+      ∙ ap₂ (bin op w64) rest (sym (each n omega))
+      ∙ sym (step_cut op Size.S64 (gather op n outer) (outer n) g))
+
+Paired-word : (w u : Width) (a : ℕ)
+    → Doubles w u
+    → gather BinOp.Add (per u) (lane u (paired w a)) ≡ gather BinOp.Add (per w) (lane w a)
+unfolding bin
+Paired-word w u a d =
+    let inner = lane w a in
+    let outer = lane u (paired w a) in
+    let whole : 2 * per u ≡ per w = (pair w u d).lanes_double in
+    let twos = gather_twos BinOp.Add (per u) inner outer Gathers.adds λ i h.
+      ap (truncate w64) (lane-paired w u a i d h)
+      ∙ add-mod (inner (2 * i)) (inner (2 * i + 1)) (2 ^ 64) in
+    sym (mod-eq_of_lt (gather-lt BinOp.Add (per u) outer Gathers.adds))
+    ∙ sym twos
+    ∙ mod-eq_of_lt (gather-lt BinOp.Add (2 * per u) inner Gathers.adds)
+    ∙ ap (λ (n : ℕ). gather BinOp.Add n inner) whole
+
+-- the lanes added two by two, at twice the width
+pub held_paired : (φ : Floats) (ρ ρ' : Regs) (g h : Group) (words : ℕ)
+    → Doubles g.w h.w
+    → ((q : ℕ) → q < words → ρ' (word_of h q) ≡ paired g.w (ρ (word_of g q)))
+    → held BinOp.Add ρ' h words ≡ held BinOp.Add ρ g words
+held_paired φ ρ ρ' g h words d same =
+    gather_ext BinOp.Add words _ _ λ q l. rw (same q l) (Paired-word g.w h.w (ρ (word_of g q)) d)

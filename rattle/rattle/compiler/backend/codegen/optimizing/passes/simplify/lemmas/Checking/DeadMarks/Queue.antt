@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The queue of registers that are still to mark.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.TheConstants use INSTS
+from Rattle.mid.types use Func, Reg-Type as Reg
+from Rattle.mid_func.specs.Filled use Room
+from Rattle.mid_func.types use regs-Regs as Regs
+from Rattle.simplify.specs.Bounds.Marks use
+    Chain, Closed, Fresh, Grew, Held, Linked, Marked, Nothing, On, Pending, Work, ends, goes, here,
+    later, needed_at, next_at, queued_at, row_reads, writer_of
+from Rattle.simplify.specs.Lemmas.Checking.DeadMarks use
+    Chain-same, Closed-Grew, Marked-more, on_same
+from Rattle.simplify.types use
+    cleanup-dead-Tables as Tables, link-Link as Link, walk-state-Stage as Stage
+from RattleLemmas.Tests use Passes
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, []
+from std.Logic use inl, inr, ⊎_elim, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the queue
+abbrev is_row : Link → Bool
+is_row Link.End = false
+is_row (Link.Row r) = true
+
+on_is_row : (t : Tables) {l : Link} {x : ℕ} → On t l x → is_row l ≡ true
+on_is_row t (here r) = refl
+on_is_row t (later r x h) = refl
+
+pub on_Row : (t : Tables) (r x : ℕ) → On t (Link.Row r) x → (x ≡ r) ⊎ On t (next_at t r) x
+on_Row t r x (here r₂) = inl refl
+on_Row t r x (later r₂ x₂ h) = inr h
+
+pub Chain-next : (t : Tables) (m n r : ℕ)
+    → Chain t m n (Link.Row r)
+    → (r < m) × (n ≤ r) × Chain t m (r + 1) (next_at t r)
+Chain-next t m n r (goes n₂ r₂ l u c) = (u, l, c)
+
+abbrev pub rank : Link → ℕ
+rank Link.End = 0
+rank (Link.Row r) = INSTS - r
+
+pub Chain-rank : (t : Tables) {m n : ℕ} {l : Link} → Chain t m n l → rank l ≤ INSTS - n
+Chain-rank t (ends n) = omega
+Chain-rank t (goes n r l u c) = omega
+
+pub closed_same : (f : Func) (t t' : Tables) (r : ℕ)
+    → (t'.needed ≡ t.needed)
+    → (t'.writers ≡ t.writers)
+    → (t'.next ≡ t.next)
+    → Closed f t r
+    → Closed f t' r
+closed_same f t t' r e₁ e₂ e₃ closed x on =
+    let back : On t (writer_of t r) x =
+      subst (λ (l : Link). On t l x) (ap (λ (w : List Link). get_or w r Link.End) e₂)
+        (on_same t' t (sym e₃) on) in
+    Marked-more t t' (row_reads f x) (λ y k. rw e₁ k) (closed x back)
+
+-- what the row of a link has read is needed, or the row is still ahead
+abbrev pub Seen : Func → Tables → ℕ → Link → Type 0
+Seen f t r link = (x : ℕ) → On t (writer_of t r) x → On t link x ⊎ Marked t (row_reads f x)
+
+abbrev pub OrThis : Func → Tables → ℕ → ℕ → Type 0
+OrThis f t r x = Closed f t x ⊎ (x ≡ r)
+
+pub seen_step : (f : Func) (t : Tables) (r row : ℕ)
+    → Seen f t r (Link.Row row)
+    → Marked t (row_reads f row)
+    → Seen f t r (next_at t row)
+seen_step f t r row seen marked x h =
+    ⊎_elim (λ on. ⊎_elim (λ e. inr (rw e marked)) (λ l. inl l) (on_Row t row x on)) (λ m. inr m)
+      (seen x h)
+
+pub Seen-end : (f : Func) (t : Tables) (r : ℕ) → Seen f t r Link.End → Closed f t r
+Seen-end f t r seen x h =
+    ⊎_elim (λ on. absurd (true≢false (sym (on_is_row t on)))) (λ m. m) (seen x h)
+
+pub Seen-Grew : (f : Func) (t t' : Tables) (rs : List ℕ) (r : ℕ) (l : Link)
+    → Grew t t' rs
+    → Seen f t r l
+    → Seen f t' r l
+Seen-Grew f t t' rs r l g seen x h =
+    let back : On t (writer_of t r) x =
+      subst (λ (y : Link). On t y x) (ap (λ (w : List Link). get_or w r Link.End) g.writers)
+        (on_same t' t (sym g.next) h) in
+    ⊎_elim (λ on. inl (on_same t t' g.next on))
+      (λ m. inr (Marked-more t t' (row_reads f x) g.kept m)) (seen x back)
+
+pub orthis_Grew : (f : Func) (t t' : Tables) (rs : List ℕ) (r x : ℕ)
+    → Grew t t' rs
+    → OrThis f t r x
+    → OrThis f t' r x
+orthis_Grew f t t' rs r x g c = ⊎_elim (λ k. inl (Closed-Grew f t t' rs x g k)) (λ e. inr e) c
+
+-- the last row of the queue is taken off
+pub Work-pop : (f : Func) (t t' : Tables) (n : ℕ)
+    → Work f t n (Closed f t)
+    → (t'.needed ≡ t.needed)
+    → (t'.writers ≡ t.writers)
+    → (t'.next ≡ t.next)
+    → (t'.queue ≡ t.queue)
+    → (t'.regs ≡ t.regs)
+    → (t'.nqueued + 1 ≡ t.nqueued)
+    → Work f t' n (OrThis f t' (queued_at t t'.nqueued))
+Work-pop f t t' n w e₁ e₂ e₃ e₄ e₅ e₆ =
+    let (n₁, n₂, n₃, n₄, room, fill) = w.held in
+    let at_writer : (r : ℕ) → writer_of t r ≡ writer_of t' r =
+      λ r. ap (λ (y : List Link). get_or y r Link.End) (sym e₂) in
+    record {
+      held = (ap length e₁ ∙ n₁, ap length e₂ ∙ n₂, ap length e₃ ∙ n₃, ap length e₄ ∙ n₄,
+          rw e₅ room, rw e₁ omega);
+      chains = λ r l.
+          subst (λ (x : Link). Chain t' f.ninsts n x) (at_writer r)
+            (Chain-same t t' e₃ (w.chains r l));
+      queue = λ i l. rw e₄ (w.queue i omega);
+      waits = λ r l x.
+          ⊎_elim
+            (λ (p : Pending t r). elim (ℕ_discrete p.0 t'.nqueued) [
+              | yes top ↦ inr (inr (sym p.2 ∙ rw top refl))
+              | no other ↦ inl (p.0, omega, rw e₄ p.2)
+            ])
+            (λ c. inr (inl (closed_same f t t' r e₁ e₂ e₃ c))) (w.waits r l (rw e₁ at x));
+    }
+
+-- the register that was taken off is closed
+pub Work-Closed : (f : Func) (t : Tables) (n r : ℕ)
+    → Work f t n (OrThis f t r)
+    → Closed f t r
+    → Work f t n (Closed f t)
+Work-Closed f t n r w closed = record {
+  held = w.held;
+  chains = w.chains;
+  queue = w.queue;
+  waits = λ x l k.
+      ⊎_elim (λ p. inl p) (λ c. inr (⊎_elim (λ y. y) (λ e. rw e closed) c)) (w.waits x l k);
+}
+
+pub Work-none : (f : Func) (t : Tables) (n : ℕ) (C : ℕ → Type 0) → Work f t n Nothing → Work f t n C
+Work-none f t n C w = record {
+  held = w.held;
+  chains = w.chains;
+  queue = w.queue;
+  waits = λ x l k. ⊎_elim (λ p. inl p) (λ c. absurd c) (w.waits x l k);
+}
+
+-- no register is queued: each needed register is closed
+pub Work-final : (f : Func) (t : Tables) (n : ℕ)
+    → Work f t n (Closed f t)
+    → t.nqueued ≡ 0
+    → (r : ℕ) → r < f.nregs
+    → Passes (needed_at t r)
+    → Closed f t r
+Work-final f t n w none_left r l k = ⊎_elim (λ p. absurd (omega p.1)) (λ c. c) (w.waits r l k)
+
+pub linked : (f : Func) (t : Tables) (C : ℕ → Type 0) → Work f t 0 C → Linked f t
+linked f t C w r row l e = (Chain-next t f.ninsts 0 row (rw e at (w.chains r l))).0
+
+-- ---- t₁ is t with another list in regs
+
+pub Grew-from : (t t₁ t₂ : Tables) (rs : List ℕ)
+    → (t₁.needed ≡ t.needed)
+    → (t₁.writers ≡ t.writers)
+    → (t₁.next ≡ t.next)
+    → (t₁.queue ≡ t.queue)
+    → (t₁.nqueued ≡ t.nqueued)
+    → Grew t₁ t₂ rs
+    → Grew t t₂ rs
+Grew-from t t₁ t₂ rs e₁ e₂ e₃ e₄ e₅ g =
+    let at_needed : (r : ℕ) → needed_at t₁ r ≡ needed_at t r =
+      λ r. ap (λ (x : List Bool). get_or x r false) e₁ in
+    let at_queue : (i : ℕ) → queued_at t₁ i ≡ queued_at t i =
+      λ i. ap (λ (x : List Reg). (get_or x i (record { id = 0 })).id) e₄ in
+    record {
+      held = g.held;
+      writers = g.writers ∙ e₂;
+      next = g.next ∙ e₃;
+      count = rw (← e₅, ← e₁) g.count;
+      rising = rw (← e₅) g.rising;
+      rows = λ i l. g.rows i (rw e₅ l) ∙ at_queue i;
+      kept = λ r k. g.kept r (rw (at_needed r) k);
+      new = λ r k. ⊎_elim (λ o. inl (rw (at_needed r) at o)) (λ p. inr p) (g.new r k);
+      from = λ i u v. g.from i (rw e₅ u) v;
+      marked = g.marked;
+    }
+
+pub Stage-cases : (s : Stage) → (s ≡ Stage.Early) ⊎ (s ≡ Stage.Last)
+Stage-cases Stage.Early = inl refl
+Stage-cases Stage.Last = inr refl
+
+pub is_true : (b : Bool) → b ≡ true → Passes b
+is_true true e = tt
+is_true false e = absurd (true≢false (sym e))
+
+abbrev pub with_regs : Tables → Regs → Tables
+with_regs t o = record {
+  needed = t.needed;
+  writers = t.writers;
+  next = t.next;
+  queue = t.queue;
+  nqueued = t.nqueued;
+  regs = o;
+}
+
+pub held_with : (t : Tables) (o : Regs) → Room o → Held t → Held (with_regs t o)
+held_with t o room (n₁, n₂, n₃, n₄, room₀, fill) = (n₁, n₂, n₃, n₄, room, fill)
+
+abbrev pub pop_of : Tables → Tables
+pop_of t = record {
+  needed = t.needed;
+  writers = t.writers;
+  next = t.next;
+  queue = t.queue;
+  nqueued = t.nqueued - 1;
+  regs = t.regs;
+}

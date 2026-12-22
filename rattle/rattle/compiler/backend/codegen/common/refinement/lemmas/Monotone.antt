@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Holding more changes no step of Mid, unless it was stuck.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, address, apply, effect, finish, goto, lies_in, meaning, operand, state,
+    step, suits, target, test, to, write
+from Rattle.mid.specs.Ops use div
+from Rattle.mid.types use Inst, ThreeOp
+from Rattle.o3_interface.specs.Held use Held, IsMonotone, holding, memory_of, rank, ◌≼◌
+from Rattle.wide_run.specs.Run use Act, Bytes, Mem, Space, go, load, perm_of, store, stuck as halt
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write
+from RattleLemmas.Widths use bits, bytes, w64, width_of
+from RattleLemmas.Words use truncate
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- If the first has a value, the second has it too, but for this change.
+abbrev Extends : {A : Type 0} (change : A → A) → Option A → Option A → Type 0
+Extends _ none _ = Unit
+Extends change (some a) second = second ≡ some (change a)
+
+extends_itself : {A : Type 0} (it : Option A) → Extends (λ a. a) it it
+extends_itself none = tt
+extends_itself (some _) = refl
+
+extends_given : {A : Type 0} (change : A → A) (first second : Bool) (a : A)
+    → (first ≡ true → second ≡ true)
+    → Extends change (only_if first a) (only_if second (change a))
+extends_given _ false _ _ _ = tt
+extends_given change true _ a implies = ap (λ it. only_if it (change a)) (implies refl)
+
+extends_then :
+    {A B : Type 0} (inner : A → A) (outer : B → B) (first second : Option A) (f g : A → Option B)
+    → Extends inner first second
+    → ((a : A) → Extends outer (f a) (g (inner a)))
+    → Extends outer (first >>= f) (second >>= g)
+extends_then _ _ none _ _ _ _ _ = tt
+extends_then _ outer (some a) _ f g same each = rw same (each a)
+
+abbrev GrowsWithRank : (Permission → Bool) → Type 0
+GrowsWithRank can =
+    (low high : Permission) → rank low ≤ rank high → can low ≡ true → can high ≡ true
+
+reading_grows : GrowsWithRank can_read
+reading_grows low high order can = grind_qf
+
+writing_grows : GrowsWithRank can_write
+writing_grows low high order can = grind_qf
+
+mod _ (space : Space) (held more : Held) (grows : held ≼ more) (contents : Bytes) where
+  abbrev small : Mem
+  small = memory_of space held contents
+
+  abbrev large : Mem
+  large = memory_of space more contents
+
+  allows_more : (can : Permission → Bool)
+      → GrowsWithRank can
+      → (count start : ℕ) → allowed can (perm_of small) count start ≡ true
+      → allowed can (perm_of large) count start ≡ true
+  unfolding allowed
+  allows_more _ _ zero _ _ = refl
+  allows_more can with_rank (suc count) start all =
+      let order : rank (perm_of small start) ≤ rank (perm_of large start) =
+        grind_qf only (grows start) in
+      let first = with_rank (perm_of small start) (perm_of large start) order (grind_qf only all) in
+      rw (first, allows_more can with_rank count (suc start) (grind_qf only all))
+
+  loads : (count start : ℕ) → Extends (λ it. it) (load small count start) (load large count start)
+  unfolding load
+  loads count start =
+      extends_given (λ it. it) _ _ _ (allows_more can_read reading_grows count start)
+
+  abbrev with_more : Effect → Effect
+  with_more (write after) = write (memory_of space more after.at)
+  with_more other = other
+
+  abbrev writing : Mem → (count start word : ℕ) → Option Effect
+  writing m count start word = store m count start word >>= λ after. some (write after)
+
+  stores : (count start word : ℕ)
+      → Extends with_more (writing small count start word) (writing large count start word)
+  unfolding store
+  stores count start word =
+      let change = λ (m : Mem). memory_of space more m.at in
+      extends_then change with_more (store small count start word) (store large count start word)
+        (λ after. some (write after)) (λ after. some (write after))
+        (extends_given change _ _ _ (allows_more can_write writing_grows count start)) λ _. refl
+
+  -- A number is read, and then used.
+  uses : {B : Type 0} (change : B → B) (first : Mem → Option ℕ) (rest : Mem → ℕ → Option B)
+      → Extends (λ it. it) (first small) (first large)
+      → ((n : ℕ) → Extends change (rest small n) (rest large n))
+      → Extends change (first small >>= rest small) (first large >>= rest large)
+  uses change first rest =
+      extends_then (λ it. it) change (first small) (first large) (rest small) (rest large)
+
+  checks : {B : Type 0} (change : B → B) (first : Option ℕ) (rest : Mem → ℕ → Option B)
+      → ((n : ℕ) → Extends change (rest small n) (rest large n))
+      → Extends change (first >>= rest small) (first >>= rest large)
+  checks change first rest = uses change (λ _. first) rest (extends_itself first)
+
+  if_so : (is_so : Bool) (it : Effect)
+      → Extends with_more (only_if is_so it) (only_if is_so (with_more it))
+  if_so is_so it = extends_given with_more is_so is_so it λ same. same
+
+  effects : (area : ℕ) (ρ : Regs) (i : Inst)
+      → Extends with_more (effect area ρ small i) (effect area ρ large i)
+  unfolding effect
+  effects area ρ (Inst.Load w d a) =
+      let count = bytes (width w) in
+      checks with_more (only_if (ltb (address area ρ a + count) (2 ^ 64)) (address area ρ a))
+        (λ m start. load m count start >>= to area ρ d)
+        λ start.
+          uses with_more (λ m. load m count start) (λ _. to area ρ d) (loads count start) λ _. refl
+  effects area ρ (Inst.Store w a v) =
+      let count = bytes (width w) in
+      checks with_more (only_if (ltb (address area ρ a + count) (2 ^ 64)) (address area ρ a))
+        (λ m start. writing m count start (operand ρ v)) λ start. stores count start (operand ρ v)
+  effects area ρ (Inst.Copy d a count apart) =
+      let from = address area ρ a in
+      let into = address area ρ d in
+      let fits =
+        ltb (from + count) (2 ^ 64)
+        && ltb (into + count) (2 ^ 64)
+        && (not apart || leb (into + count) from || leb (from + count) into) in
+      checks with_more (only_if fits count) (λ m _. load m count from >>= writing m count into)
+        λ _.
+          uses with_more (λ m. load m count from) (λ m. writing m count into) (loads count from)
+            (stores count into)
+  effects _ ρ (Inst.Bulk d a x within) =
+      let count = ρ x.id in
+      let fits =
+        lies_in within count
+        && suits within.work (ρ a.id) (ρ d.id) count
+        && ltb (ρ d.id + count) (2 ^ 64) in
+      let source = λ (m : Mem). load m count (ρ a.id) in
+      checks with_more (only_if fits count) (λ m _. source m >>= writing m count (ρ d.id))
+        λ _.
+          uses with_more source (λ m. writing m count (ρ d.id)) (loads count (ρ a.id))
+            (stores count (ρ d.id))
+  effects area ρ (Inst.Div op s d a b) =
+      checks with_more
+        (div op (size s) (truncate (size s) (operand ρ a)) (truncate (size s) (operand ρ b)))
+        (λ _. to area ρ d) λ _. refl
+  effects _ _ (Inst.Sext w s _ _) = if_so (leb (bits (width w)) (bits (size s))) _
+  effects _ ρ (Inst.AssumeFits w _ a) = if_so (ltb (ρ a.id) (2 ^ bits (width w))) _
+  effects _ ρ (Inst.AssumeIs _ a word) = if_so (eqb (ρ a.id) word) _
+  effects _ ρ (Inst.FloatBin _ f _ a _) = if_so (ltb (ρ a.id) (2 ^ bits (width_of (format f)))) _
+  effects _ ρ (Inst.FloatNeg f _ a) = if_so (ltb (ρ a.id) (2 ^ bits (width_of (format f)))) _
+  effects _ ρ (Inst.Three (ThreeOp.Fma f) _ _ _ c) =
+      if_so (ltb (ρ c.id) (2 ^ bits (width_of (format f)))) _
+  effects _ ρ (Inst.Three (ThreeOp.Divide _) _ a _ c) =
+      if_so (ltb (truncate w64 (ρ a.id)) (truncate w64 (ρ c.id))) _
+  effects _ _ (Inst.Call _ _ _) = tt
+  effects _ _ _ = refl
+
+  abbrev IsAlike : Act State → Act State → Type 0
+  IsAlike first second = (first ≡ halt) ⊎ (second ≡ holding space more first)
+
+  mod _ (graph : Graph) (ρ : Regs) (area : ℕ) where
+    applies : (rest : Code) (first second : Option Effect)
+        → Extends with_more first second
+        → IsAlike (apply rest ρ area small first) (apply rest ρ area large second)
+    applies _ none _ _ = inl refl
+    applies rest (some (write _)) _ same = inr (ap (apply rest ρ area large) same)
+    applies rest (some _) _ same = inr (ap (apply rest ρ area large) same)
+
+    goes_to :
+        (label : Option ℕ) → IsAlike (goto graph ρ area small label) (goto graph ρ area large label)
+    goes_to label =
+        let enter : Mem → Option Code → Act State =
+          λ m found. elim found [ none ↦ halt | some code ↦ go (λ _. state code ρ area) m ] in
+        let alike : (found : Option Code) → IsAlike (enter small found) (enter large found) = elim [
+          | none ↦ inl refl
+          | some _ ↦ inr refl
+        ] in
+        alike (label >>= get_elem? graph.blocks)
+
+    steps : (lines : List Line) (end : End)
+        → IsAlike (step graph lines end ρ area small) (step graph lines end ρ area large)
+    unfolding step finish
+    steps (plain i ∷ lines) end =
+        applies (lines, end) (effect area ρ small i) (effect area ρ large i) (effects area ρ i)
+    steps (call _ _ _ ∷ _) _ = inr refl
+    steps [] (jump label) = goes_to (some label)
+    steps [] (branch it first second) = goes_to (some (cond (test ρ it) first second))
+    steps [] (switch register cases other) = goes_to (target cases other (ρ register % 2 ^ 64))
+    steps [] (return _) = inr refl
+    steps [] stuck = inl refl
+
+pub meaning_is_monotone : (graph : Graph) → IsMonotone (meaning graph)
+meaning_is_monotone graph space held more s contents grows =
+    steps space held more grows contents graph s.regs s.area s.lines s.end

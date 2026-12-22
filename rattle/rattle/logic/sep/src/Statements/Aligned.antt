@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- An address that is aligned for a type on every target, as a constant's dangling pointer has to be.
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use
+    Layout, composite_layout, extent_of, has_overlaid_fields, if_small, layout_within, scalar_layout, shape_by,
+    arranged_shape
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Plan, arrangement_of, best_plan, capped, cases_align, cases_from, largest, last_best,
+    overlaid_plan, with_payloads_after, smallest, tag_size, with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Layout.Scalars use restricted, unit_layout
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.Options use all, bind, only_if, traverse
+from RattleLanguage.Syntax use Form, IntTy, Repr, Ty, TypeDefinition, rust, overlaid, c_payloads
+from RattleLanguage.Target use Target, int_align, max_type_size
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, scalar, variants_of
+from RattleLanguage.Value use bits_type, width
+from RattleOwnership.Values use IsValidTarget, layout_for, layout_if_any, or_else, type_align
+pub from RattleOwnership.Values use DanglesFor
+from RattleSep.Places.Aggregates use word_facts
+from RattleSep.Places.Alignments use alignment_bounds, divides_power
+from RattleSep.Places.Typing use aligned_enough
+from RattleSep.Statements.Known use Extends, Known, known_part, known_variants
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub passes : {A : Type 0} → (A → Bool) → Option A → Bool
+passes test (some it) = test it
+passes _ none = false
+
+-- Nothing in the type asks for more than `most`. Scalars and tags never ask for more than 16.
+abbrev pub asks_at_most : Declarations → (most depth : ℕ) → Concrete → Bool
+asks_at_most _ _ zero _ = false
+asks_at_most _ _ (suc _) (scalar _) = true
+asks_at_most D most (suc depth) (array_of element _) = asks_at_most D most depth element
+asks_at_most D most (suc depth) (maybe_uninit_of inner) = asks_at_most D most depth inner
+asks_at_most D most (suc depth) (instance_of id arguments) =
+    passes (λ (it : TypeDefinition). leb it.repr.align most) (D.types id)
+    && passes (all (all λ field. asks_at_most D most depth field))
+        (variants_of D (instance_of id arguments))
+asks_at_most _ _ _ _ = false
+
+abbrev IfAny : {A : Type 0} → (A → Type 0) → Option A → Type 0
+IfAny P (some a) = P a
+IfAny _ none = Unit {0}
+
+abbrev Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each _ [] = Unit {0}
+Each P (a ∷ rest) = P a × Each P rest
+
+by_bind : {A B : Type 0} (P : A → Type 0) {Q : B → Type 0} (o : Option A) {f : A → Option B}
+    → IfAny P o
+    → ((a : A) → P a → IfAny Q (f a))
+    → IfAny Q (bind o f)
+by_bind _ (some a) holds next = next a holds
+by_bind _ none _ _ = tt
+
+whatever : {A B : Type 0} {Q : B → Type 0} (o : Option A) {f : A → Option B}
+    → ((a : A) → IfAny Q (f a))
+    → IfAny Q (bind o f)
+whatever (some a) next = next a
+whatever none _ = tt
+
+either_way : {A : Type 0} (P : A → Type 0) (b : Bool) {x y : A} → P x → P y → P (cond b x y)
+either_way _ true holds _ = holds
+either_way _ false _ holds = holds
+
+if_kept : {A : Type 0} (P : A → Type 0) (b : Bool) (x : A) → P x → IfAny P (only_if b x)
+if_kept _ true _ holds = holds
+if_kept _ false _ _ = tt
+
+by_traverse : {A B : Type 0} (Q : B → Type 0) (test : A → Bool) (f : A → Option B)
+    → ((a : A) → test a ≡ true → IfAny Q (f a))
+    → (list : List A) → all test list ≡ true
+    → IfAny (Each Q) (traverse f list)
+by_traverse _ _ _ _ [] _ = tt
+by_traverse Q test f each (a ∷ rest) e = by_bind Q (f a) (each a (grind only e)) λ _ first.
+    by_bind (Each Q) (traverse f rest) (by_traverse Q test f each rest (grind only e))
+      λ _ others. (first, others)
+
+at_most_its_start :
+    {A : Type 0} (f : A → ℕ) (start : ℕ) (list : List A) → smallest f start list ≤ start
+at_most_its_start _ _ [] = omega
+at_most_its_start f start (_ ∷ rest) = omega only (at_most_its_start f start rest)
+
+both_hold : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_hold _ _ e = (grind only e, grind only e)
+
+if_known : {A : Type 0} (test : A → Bool) (known real : Option A)
+    → Extends known real
+    → passes test known ≡ true
+    → IfAny (λ it. test it ≡ true) real
+if_known test (some it) _ extends e =
+    subst (IfAny λ other. test other ≡ true) (sym (extends it refl)) e
+if_known _ none _ _ e = absurd (cc only e)
+
+or_plain : (P : Plan → Type 0) (other : Option Plan) {plain : Plan} {is_better : Plan → Bool}
+    → IfAny P other
+    → P plain
+    → P (elim other [ some it ↦ cond (is_better it) it plain | none ↦ plain ])
+or_plain P (some it) {plain} {is_better} holds otherwise =
+    either_way P (is_better it) holds otherwise
+or_plain _ none _ otherwise = otherwise
+
+within_16 : (n : ℕ) → n ≤ 8 → n ≤ 16
+within_16 _ small = omega only small
+
+at_most_8 : (n room : ℕ) → n ≤ 8 → max n (min room 8) ≤ 16
+at_most_8 _ _ small = omega only small
+
+int_is_narrow : (ty : IntTy) → width ty / 8 ≤ 16
+int_is_narrow IntTy.u8 = omega
+int_is_narrow IntTy.u16 = omega
+int_is_narrow IntTy.u32 = omega
+int_is_narrow IntTy.u64 = omega
+int_is_narrow IntTy.u128 = omega
+int_is_narrow IntTy.i8 = omega
+int_is_narrow IntTy.i16 = omega
+int_is_narrow IntTy.i32 = omega
+int_is_narrow IntTy.i64 = omega
+int_is_narrow IntTy.i128 = omega
+
+mod _ (target : Target) (most : ℕ) (is_wide : 16 ≤ most) where
+  abbrev Fits : Layout → Type 0
+  Fits it = it.align ≤ most
+
+  capped_fits : (pack : Option ℕ) (field : Layout)
+      → Fits field → (capped pack (extent_of field)).align ≤ most
+  capped_fits none _ fit = fit
+  capped_fits (some _) _ fit = omega only fit
+
+  fields_fit : (pack : Option ℕ) (fields : List Layout)
+      → Each Fits fields
+      → largest (λ (it : Extent). it.align) (map (capped pack) (map extent_of fields)) ≤ most
+  fields_fit _ [] _ = omega
+  fields_fit pack (field ∷ rest) fit =
+      omega only (capped_fits pack field fit.0, fields_fit pack rest fit.1)
+
+  cases_fit : (repr : Repr)
+      → repr.align ≤ most
+      → (index : ℕ) (variants : List (List Layout)) → Each (Each Fits) variants
+      → largest (λ (it : Case). it.align)
+          (cases_from repr index (map (map (capped repr.pack)) (map (map extent_of) variants)))
+        ≤ most
+  cases_fit _ _ _ [] _ = omega
+  cases_fit repr asks index (fields ∷ rest) fit =
+      omega only (is_wide, asks, fields_fit repr.pack fields fit.0,
+        cases_fit repr asks (index + 1) rest fit.1)
+
+  mod _ (cases : List Case) (fit : cases_align target cases ≤ most) where
+    in_front_fits : (size : ℕ) → size ≤ 16 → (with_tag_in_front target cases size).align ≤ most
+    in_front_fits size is_narrow = omega only (is_wide, fit, is_narrow)
+
+    best_fits : (best_plan target cases).align ≤ most
+    best_fits =
+        let P = λ (it : Plan). it.align ≤ most in
+        let tag : tag_size target cases ≤ 16 =
+          either_way (λ n. n ≤ 16) _ (at_most_8 _ _ (at_most_its_start _ 8 _))
+            (within_16 _ (at_most_its_start _ 8 _)) in
+        let in_niche : IfAny P (with_tag_in_niche target cases) =
+          whatever {Q = P} (last_best (λ (it : Case). it.size) cases) λ _. if_kept P _ _ fit in
+        let plain = in_front_fits (tag_size target cases) tag in
+        either_way P _ fit (or_plain P (with_tag_in_niche target cases) in_niche plain)
+
+    plan_fits : (form : Form) (tag : Option IntTy)
+        → let plan : Plan = elim form [
+            | rust ↦ elim tag [
+              | some ty ↦ with_tag_in_front target cases (width ty / 8)
+              | none ↦ best_plan target cases
+            ]
+            | c_payloads ↦ elim tag [
+              | some ty ↦ with_payloads_after target cases (width ty / 8)
+              | none ↦ with_payloads_after target cases 4
+            ]
+            | overlaid ↦ overlaid_plan target cases
+          ] in plan.align ≤ most
+    plan_fits rust (some ty) = in_front_fits (width ty / 8) (int_is_narrow ty)
+    plan_fits rust none = best_fits
+    plan_fits c_payloads (some ty) = in_front_fits (width ty / 8) (int_is_narrow ty)
+    plan_fits c_payloads none = in_front_fits 4 (omega)
+    plan_fits overlaid _ = fit
+
+  arranged_fits : (repr : Repr)
+      → repr.align ≤ most
+      → (variants : List (List Layout)) → Each (Each Fits) variants
+      → (arrangement_of target repr (map (map extent_of) variants)).extent.align ≤ most
+  arranged_fits repr asks variants each =
+      let cases = cases_from repr 0 (map (map (capped repr.pack)) (map (map extent_of) variants)) in
+      let fit : cases_align target cases ≤ most =
+        omega only (is_wide, cases_fit repr asks 0 variants each) in
+      plan_fits cases fit repr.form repr.tag
+
+  int_fits : (ty : IntTy) → int_align target (width ty / 8) ≤ most
+  int_fits ty = omega only (is_wide, int_is_narrow ty)
+
+  scalar_fits : target.pointer_align ≤ 8 → (ty : Ty) → IfAny Fits (scalar_layout target ty)
+  scalar_fits _ Ty.unit = omega
+  scalar_fits _ Ty.bool = omega
+  scalar_fits _ (Ty.int ty) = int_fits ty
+  scalar_fits _ (Ty.float format) = int_fits (bits_type format)
+  scalar_fits _ (Ty.maybe_nan format) = int_fits (bits_type format)
+  scalar_fits small Ty.raw_pointer = omega only (small, is_wide)
+  scalar_fits small Ty.non_null = omega only (small, is_wide)
+  scalar_fits _ _ = tt
+
+  still_fits : (valid : Option (ℕ × ℕ)) (it : Layout) → Fits it → Fits (restricted target valid it)
+  still_fits (some _) _ fit = fit
+  still_fits none _ fit = fit
+
+mod _ ⦃D : Declarations⦄ (K : Known) (valid : IsValidTarget D.target) (most : ℕ)
+    (is_wide : 16 ≤ most) where
+  abbrev IsWithin : Layout → Type 0
+  IsWithin = Fits D.target most is_wide
+
+  abbrev IsNarrow : Shape → Type 0
+  IsNarrow it = it.align ≤ most
+
+  composite_fits : (field : Concrete → Option Layout) (c : Concrete)
+      → IfAny IsNarrow (shape_by D field c)
+      → IfAny IsWithin (composite_layout D field c)
+  composite_fits field c fit =
+      by_bind IsNarrow {Q = IsWithin} (bind (shape_by D field c) (if_small D))
+        (by_bind IsNarrow {Q = IsNarrow} (shape_by D field c) fit
+          λ shape it. if_kept IsNarrow (leb shape.size (max_type_size D.target)) shape it)
+        λ _ it. either_way IsWithin (has_overlaid_fields D c) it it
+
+  layout_fits : (depth known : ℕ) (c : Concrete)
+      → asks_at_most (known_part K) most known c ≡ true
+      → IfAny IsWithin (layout_within D depth c)
+  layout_fits zero _ _ _ = tt
+  layout_fits (suc _) zero _ e = absurd (cc only e)
+  layout_fits (suc _) (suc _) (scalar ty) _ =
+      scalar_fits D.target most is_wide (omega only (valid.pointers_fit, (word_facts D.target).0))
+        ty
+  layout_fits (suc depth) (suc known) (maybe_uninit_of inner) e =
+      by_bind IsWithin {Q = IsWithin} (layout_within D depth inner)
+        (layout_fits depth known inner e) λ _ it. it
+  layout_fits (suc depth) (suc known) (array_of element count) e =
+      composite_fits (layout_within D depth) (array_of element count) (
+        by_bind IsWithin {Q = IsNarrow} (layout_within D depth element)
+          (layout_fits depth known element e) λ _ it. it)
+  layout_fits (suc depth) (suc known) (instance_of id arguments) e =
+      let c = instance_of id arguments in
+      let field = layout_within D depth in
+      let asks = asks_at_most (known_part K) most known in
+      let is_modest = λ (it : TypeDefinition). leb it.repr.align most in
+      let tests =
+        both_hold (passes is_modest (K.types id))
+          (passes (all (all asks)) (variants_of (known_part K) c)) e in
+      let defined = if_known is_modest (K.types id) (D.types id) (K.has_types id) tests.0 in
+      let shape : IfAny IsNarrow (shape_by D field c) =
+        by_bind (λ it. is_modest it ≡ true) {Q = IsNarrow} (D.types id) defined
+          λ definition modest.
+            by_bind (λ it. all (all asks) it ≡ true) {Q = IsNarrow} (variants_of D c)
+              (if_known (all (all asks)) (variants_of (known_part K) c) (variants_of D c)
+                (known_variants K c) tests.1)
+              λ variants each.
+                by_bind (Each (Each IsWithin)) {Q = IsNarrow} (traverse (traverse field) variants)
+                  (by_traverse (Each IsWithin) (all asks) (traverse field)
+                    (by_traverse IsWithin asks field (layout_fits depth known)) variants each)
+                  λ layouts fit.
+                    if_kept IsNarrow _
+                      (arranged_shape D.target definition.repr layouts)
+                      (arranged_fits D.target most is_wide definition.repr (grind only modest)
+                        layouts fit) in
+      whatever {Q = IsWithin} (D.types id) λ definition.
+        by_bind IsWithin {Q = IsWithin}
+          (bind (composite_layout D field c)
+            λ it. some (restricted D.target definition.repr.valid it))
+          (by_bind IsWithin {Q = IsWithin} (composite_layout D field c)
+            (composite_fits field c shape) (still_fits D.target most is_wide definition.repr.valid))
+          λ _ it. it
+  layout_fits (suc _) (suc _) _ e = absurd (cc only e)
+
+-- The address is a power of two from 16 up. Only the types' definitions are read, so this computes for any target.
+abbrev pub dangles_for : Declarations → (depth : ℕ) → Concrete → (address : ℕ) → Bool
+dangles_for D depth c address =
+    leb 16 address
+    && leb address (2 ^ 30)
+    && eqb (2 ^ 30 % address) 0
+    && asks_at_most D address depth c
+
+pub dangles_everywhere : ⦃D : Declarations⦄ (K : Known)
+    → IsValidTarget D.target
+    → (depth : ℕ) (c : Concrete) (address : ℕ) → dangles_for (known_part K) depth c address ≡ true
+    → DanglesFor c address
+unfolding layout_for layout_if_any
+dangles_everywhere ⦃D⦄ K valid depth c address e = (by_layout (layout_if_any c) refl,
+    omega only is_wide, omega only (is_small, (word_facts D.target).1))
+  where
+    is_wide : 16 ≤ address
+    is_wide = grind only e
+
+    is_small : address ≤ 2 ^ 30
+    is_small = grind only e
+
+    by_layout : (found : Option Layout) → layout_if_any c ≡ found → address % type_align c ≡ 0
+    by_layout none is_none = ap (λ it. address % (or_else unit_layout it).align) is_none ∙ omega
+    by_layout (some it) is_it =
+        let same : layout_for c ≡ it = ap (or_else unit_layout) is_it in
+        let fit : it.align ≤ address = subst (IfAny (IsWithin K valid address is_wide)) is_it (
+          layout_fits K valid address is_wide (suc D.limits.max_type_depth) depth c
+            (grind only e)) in
+        aligned_enough {c = c} valid address (record { found = is_it ∙ ap some (sym same) })
+          (divides_power 30 address (grind only e))
+          (subst (λ (other : Layout). other.align ≤ address) (sym same) fit)
+          (alignment_bounds (divides_power 30 address (grind only e))).2

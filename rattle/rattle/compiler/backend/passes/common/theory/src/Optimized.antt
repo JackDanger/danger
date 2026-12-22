@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one whole program is another after any sequence of passes.
+
+from RattleBehavior.Behavior use Allows, Behavior, HangingCalls, IsSafe, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use run_body
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleLanguage.Syntax use Body, Function, FunctionId, Ty, local_types
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Constants use IsResolved
+from RattleMirOptimizer.Control use Rearranges
+from RattleMirOptimizer.Copying use CopiesAt, Instances, Starts
+from RattleMirOptimizer.Devirtualize use IsDevirtualized
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee, with_functions
+from RattleMirOptimizer.Operands use with_body
+from RattleMirOptimizer.Promote use IsPromotion
+from RattleMirOptimizer.Propagate use IsPropagation
+from RattleMirOptimizer.Split use IsSplit
+from RattleTables.Table use IsIn
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A pass that looks at no other function.
+pub data Pass (context : Context) (f : Function) : Function → Type 0 where
+  by_propagating : (more : List Ty) (body : Body)
+      → IsPropagation context f more body
+      → Pass context f (with_body f more body)
+  by_splitting : (more : List Ty) (body : Body)
+      → IsSplit context f more body
+      → Pass context f (with_body f more body)
+  by_promoting : (more : List Ty) (body : Body)
+      → IsPromotion context f more body
+      → Pass context f (with_body f more body)
+  by_devirtualizing :
+      (body : Body) → IsDevirtualized context f body → Pass context f (record f { body = body })
+  by_rearranging :
+      (body : Body) → Rearranges body f.body → Pass context f (record f { body = body })
+
+abbrev pub or_else : (first second : Option Function) → Option Function
+or_else (some f) _ = some f
+or_else none second = second
+
+-- The functions on offer for inlining: those with no generic parameters first.
+abbrev pub offering : Program → (closed shared : Functions) → Program
+offering source closed shared = with_functions source λ id. or_else (closed id) (shared id)
+
+mod _ (source : Program) (instances : Instances) where
+  mutual
+    -- A function that isn't generic, and was made from this callee of the source.
+    pub data Derived : Callee → Function → Type 0 where
+      from_source : (callee : Callee) (old new : Function)
+          → source.functions callee.id ≡ some old
+          → CopiesAt source instances old callee.generic_args new []
+          → Derived callee new
+      -- A function that reads a trait's constant, at the impl that these arguments name.
+      from_constant : (callee : Callee) (old new : Function) (terms : Environment) (body : Body)
+          → source.functions callee.id ≡ some old
+          → Starts source.declarations old callee.generic_args terms
+          → IsResolved source.statics
+              (record { declarations = source.declarations; environment = terms })
+              old body
+          → CopiesAt
+              (offering source (λ _. none) λ _. none)
+              instances
+              (record old { body = body })
+              callee.generic_args new []
+          → Derived callee new
+      -- The same, from another body with the same trees.
+      from_alike : (callee : Callee) (old new : Function) (body : Body)
+          → source.functions callee.id ≡ some old
+          → ((context : Context) (locals : Locals)
+              → run_body context (local_types old) body locals
+                ≡ run_body context (local_types old) old.body locals)
+          → CopiesAt source instances (record old { body = body }) callee.generic_args new []
+          → Derived callee new
+      as_written : (id : FunctionId) (f : Function) (terms : Environment)
+          → source.functions id ≡ some f
+          → Starts source.declarations f [] terms
+          → Derived (plain_callee id) f
+      after_pass : {callee : Callee} {old new : Function} (terms : Environment)
+          → Derived callee old
+          → Starts source.declarations old [] terms
+          → Pass (record { declarations = source.declarations; environment = terms }) old new
+          → Derived callee new
+      -- It may inline any version of a callee, since each crate optimizes its own.
+      after_copying : {callee : Callee} {old new : Function} (closed shared : Functions)
+          → Derived callee old
+          → ((id : FunctionId) (f : Function)
+              → closed id ≡ some f
+              → Derived (origin (instances id) id) f)
+          → ((id : FunctionId) (f : Function) → shared id ≡ some f → Shared id f)
+          → CopiesAt (offering source closed shared) instances old [] new []
+          → Derived callee new
+
+    -- A function of the source, at all generic arguments.
+    pub data Shared : FunctionId → Function → Type 0 where
+      as_shared : (id : FunctionId) (f : Function) → source.functions id ≡ some f → Shared id f
+
+-- The limits bind only the last version of each function.
+pub record AreDerived (source : Program) (functions : Functions) : Type 0 where
+  pub instances : Instances
+  pub are_new :
+      (id : FunctionId) (callee : Callee) → instances id ≡ some callee → source.functions id ≡ none
+  pub are_unused : (id : FunctionId) (callee : Callee)
+      → instances id ≡ some callee
+      → source.foreign id ≡ no_foreign_code id
+  pub changed : List FunctionId
+  pub shared : List FunctionId  -- changed, and still generic
+  pub others : (id : FunctionId)
+      → IsIn id changed
+        ⊎ ((instances id ≡ none) × (IsIn id shared ⊎ (functions id ≡ source.functions id)))
+  pub derived : (id : FunctionId)
+      → IsIn id changed
+      → (f : Function) × (functions id ≡ some f)
+        × Derived source instances (origin (instances id) id) f
+  pub still_shared : (id : FunctionId)
+      → IsIn id shared
+      → (f : Function) × (functions id ≡ some f) × Shared source instances id f
+  pub is_tame : IsTame source.foreign
+
+-- The backend's premise carries over to the optimized program, and its conclusion carries back.
+abbrev pub OptimizingComposes : Type 0
+OptimizingComposes =
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → AreDerived source functions
+    -- Otherwise a pointer to a promoted variable could come from outside.
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → let old : Source = record { program = source; main = main; config = config } in
+      let new : Source = record {
+        program = with_functions source functions;
+        main = main;
+        config = config;
+      } in
+      IsSafe old
+      → IsSafe new
+        × ((may_hang : HangingCalls) (behavior : Behavior)
+            → Allows new may_hang behavior
+            → Allows old may_hang behavior)

@@ -1,0 +1,463 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A word that is put together from loads is what memory holds there.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Lemmas.Folds.Numbers use four_or_eight, in_bits, more_bytes, shifted_up
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Holding use HasLoaded
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Plain use PointNowhere, is_read
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Settling use is_later
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Ways use goes_forward, is_earlier
+from Rattle.flat.specs.Lemmas.Writing.Words.Digits use digit_under, digit_up, or_left, or_right
+from Rattle.flat.specs.Passes.Merging use
+    ArePlain, Gathers, IsPiece, IsWhole, Joins, MovesUp, adds, begins, combines, inserts, piece_of
+from Rattle.flat.specs.Passes.Recalling use spares_memory
+from Rattle.flat_ir.specs.Lemmas.Equations use alu_result, insert_result, shift_result
+from Rattle.flat_ir.specs.Meaning use
+    State, address, computed, is_as, number, on_numbers, value, word
+from Rattle.flat_ir.specs.Operators use is_wide, widened, width_of
+from Rattle.flat_ir.specs.Program use IsShaped, Placement, Program, gives_value, kind_at, op_at
+from Rattle.flat_ir.specs.Words use
+    Word, digit, inserted, is_blank, low_part, number_in, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Sound use given_value
+from Rattle.flat_rules.specs.Lemmas.Words use no_digit_beyond, number_in-pointing
+from Rattle.flat_stages.specs.Building use IsSound, is_pure
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.wide_run.specs.Run use AreBytes, Mem, load, perm_of
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Memory use Permission, allowed, can_read, load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Numbers use mul-two-pow-lt
+from native.Bits use bit_or_comm, two-pow-le-two-pow
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, pow-succ'
+from std.Bool use Bool, and-false, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes
+
+digit_loaded : (memory : ℕ → ℕ)
+    → AreBytes memory
+    → (size place index : ℕ) → index < size
+    → digit (load_bytes memory size place) index ≡ memory (place + index)
+unfolding load_bytes
+digit_loaded _ _ zero _ _ never = absurd (omega only never)
+digit_loaded memory bytes (suc _) place zero _ =
+    let same : place + 0 ≡ place = omega only in rw same (omega only (bytes place))
+digit_loaded memory bytes (suc size) place (suc index) inside =
+    let rest = load_bytes memory size (suc place) in
+    let all = memory place + 256 * rest in
+    let down : all / 256 ≡ rest = omega only (bytes place) in
+    ap (λ unit. all / unit % 256) (pow-succ' 256 index)
+    ∙ ap (λ n. n % 256) (sym (div-div-eq-div-mul all 256 (256 ^ index)))
+    ∙ ap (λ n. n / 256 ^ index % 256) down
+    ∙ digit_loaded memory bytes size (suc place) index (omega only inside)
+    ∙ ap memory (omega only)
+
+allowed_join : (test : Permission → Bool) (permissions : ℕ → Permission) (low high total place : ℕ)
+    → low + high ≡ total
+    → allowed test permissions low place ≡ true
+    → allowed test permissions high (place + low) ≡ true
+    → allowed test permissions total place ≡ true
+unfolding allowed
+allowed_join _ _ zero high total place sum _ second =
+    let all : total ≡ high = omega only sum in
+    let same : place + 0 ≡ place = omega only in rw all (rw same at second)
+allowed_join _ _ (suc _) _ zero _ never _ _ = absurd (omega only never)
+allowed_join test permissions (suc low) high (suc total) place sum first second =
+    let next : place + suc low ≡ suc place + low = omega only in
+    let rest =
+      allowed_join test permissions low high total (suc place) (omega only sum)
+        (grind_qf only first) (rw next at second) in
+    grind_qf only (first, rest)
+
+abbrev pub found_at : Mem → (place count : ℕ) → Word
+found_at m place count =
+    low_part count (λ index. record { bits = some (m.at (place + index)); mark = none }) (plain 0)
+
+mod _ (m : Mem) (bytes : AreBytes m.at) where
+  unfolding load
+
+  pub may_load : (size place : ℕ)
+      → allowed can_read (perm_of m) size place ≡ true
+      → load m size place ≡ some (load_bytes m.at size place)
+  may_load _ _ may = rw may
+
+  was_allowed : (size place bits : ℕ)
+      → load m size place ≡ some bits
+      → allowed can_read (perm_of m) size place ≡ true
+  was_allowed size place _ found =
+      (only_if_found (allowed can_read (perm_of m) size place) _ found).0
+
+  pub is_found : (size place bits : ℕ)
+      → 0 < size
+      → load m size place ≡ some bits
+      → cond (is_blank size (plain bits)) unknown (low_part size (plain bits) (plain 0))
+        ≡ found_at m place size
+  is_found zero _ _ never _ = absurd (omega only never)
+  is_found (suc size) place bits _ found =
+      let same = (only_if_found (allowed can_read (perm_of m) (suc size) place) _ found).1 in
+      rw (← same) (
+        fun_ext λ index.
+          by_test (ltb index (suc size))
+            (λ low. rw (low, digit_loaded m.at bytes (suc size) place index (grind_qf only low)))
+            λ high. rw high)
+
+  joined : (place low high : ℕ) (op : Op) (below added : Word)
+      → (op.d ≡ 0) × (op.x ≡ low) × (op.width ≡ high)
+      → (below ≡ found_at m place low) × (added ≡ found_at m (place + low) high)
+      → inserted below op.x op.width added (cond (eqb op.d 0) below unknown)
+        ≡ found_at m place (low + high)
+  joined place low high _ _ _ (keeps, at, size) (under, over) =
+      rw (keeps, at, size, under, over)
+        (fun_ext λ index.
+          by_test (ltb index low)
+            (λ early.
+              let inside : ltb index (low + high) ≡ true = grind_qf only early in
+              rw (early, inside))
+            λ late.
+              by_test (ltb index (low + high))
+                (λ inside.
+                  let within : ltb (index - low) high ≡ true = grind_qf only (late, inside) in
+                  let same : place + low + (index - low) ≡ place + index = grind_qf only late in
+                  rw (late, inside, within, same))
+                λ above. rw (late, above))
+
+  is_number : (place count : ℕ) → found_at m place count ≡ plain (load_bytes m.at count place)
+  is_number place count = fun_ext λ index.
+      by_test (ltb index count)
+        (λ low. rw (low, digit_loaded m.at bytes count place index (grind_qf only low)))
+        λ high. rw (high,
+          no_digit_beyond count _ index (load_bytes-lt m.at bytes count place) (grind_qf only high),
+          no_digit_beyond 0 0 index (omega only) (omega only))
+
+  number_found : (place count width : ℕ)
+      → count ≤ width
+      → number_in width (found_at m place count) ≡ some (load_bytes m.at count place)
+  number_found place count width few =
+      ap (number_in width) (is_number place count)
+      ∙ number_in-pointing width _ none
+      ∙ ap some (mod-eq_of_lt (more_bytes _ count width few (load_bytes-lt m.at bytes count place)))
+
+  combined : (place low high : ℕ)
+      → plain (bit_or (load_bytes m.at low place) (load_bytes m.at high (place + low) * 256 ^ low))
+        ≡ found_at m place (low + high)
+  combined place low high =
+      let left = load_bytes m.at low place in
+      let right = load_bytes m.at high (place + low) in
+      fun_ext λ index.
+        by_test (ltb index low)
+          (λ early.
+            let below : index < low = grind_qf only early in
+            let inside : ltb index (low + high) ≡ true = grind_qf only early in
+            rw (inside, or_left left _ index (digit_under right low index below),
+              digit_loaded m.at bytes low place index below))
+          λ late.
+            let past : low ≤ index = grind_qf only late in
+            let moved =
+              or_right left _ index
+                (no_digit_beyond low left index (load_bytes-lt m.at bytes low place) past)
+              ∙ digit_up right low index past in
+            by_test (ltb index (low + high))
+              (λ inside.
+                let same : place + low + (index - low) ≡ place + index = omega only past in
+                rw (inside, moved,
+                  digit_loaded m.at bytes high (place + low) (index - low)
+                    (grind_qf only (inside, past)),
+                  same))
+              λ above. rw (above, moved,
+                no_digit_beyond high right (index - low)
+                  (load_bytes-lt m.at bytes high (place + low)) (grind_qf only (above, past)),
+                no_digit_beyond 0 0 index (omega only) (omega only))
+
+fits_above : (n start count width : ℕ)
+    → n < 256 ^ count
+    → start + count ≤ width
+    → n * 256 ^ start < 256 ^ width
+fits_above n start count width small room =
+    let moved = mul-two-pow-lt (8 * count) (8 * start) (rw (in_bits count) at small) in
+    let enough : 2 ^ (8 * count + 8 * start) ≤ 2 ^ (8 * width) =
+      two-pow-le-two-pow _ _ (omega only room) in
+    rw (in_bits start, in_bits width) (omega only (moved, enough))
+
+moved_up : (n start count width : ℕ)
+    → (width ≡ 4) ⊎ (width ≡ 8)
+    → (n < 256 ^ count) × (8 * start < 8 * width)
+    → start + count ≤ width
+    → bin BinOp.Shl (width_of width) n (8 * start) ≡ n * 256 ^ start
+unfolding bin
+moved_up n start count width wide (small, few) room =
+    let fits = rw (in_bits start) at (fits_above n start count width small room) in
+    shifted_up width n (8 * start) wide few
+    ∙ rw (in_bits start) (elim wide [
+      | inl four ↦ rw four (mod-eq_of_lt (rw four at fits))
+      | inr eight ↦ rw eight (mod-eq_of_lt (rw eight at fits))
+    ])
+
+is_or : (width left right : ℕ) → bin BinOp.Or (width_of width) left right ≡ bit_or left right
+unfolding bin
+is_or _ _ _ = refl
+
+-- ## Pieces
+
+computes : (program : Program) (op : Op) {low piece start width : ℕ}
+    → Joins program op low piece start width
+    → (gives_value op.kind ≡ true) × (is_pure op.kind ≡ true)
+computes _ _ (inserts (kind, _) _) = rw kind (refl, refl)
+computes _ _ (combines _ (kind, _) _ _ _) = rw kind (refl, refl)
+
+mod _ (old : Program) (shaped : IsShaped old) (placement : Placement) (now : State) (m : Mem)
+    (bytes : AreBytes m.at) (whole : Op) (is_whole : IsWhole whole) where
+  piece_address : (start width class place : ℕ)
+      → start < 8
+      → address old placement now (piece_of whole start width class) ≡ some place
+      → (at : ℕ) × (address old placement now whole ≡ some at)
+        × (at < 2 ^ 64)
+        × (place ≡ (at + start) % 2 ^ 64)
+  piece_address start _ _ _ few found =
+      let (base, is_base, rest) = bind_found (number old placement now 8 whole.a) _ found in
+      let (index, is_index, last) =
+        bind_found (cond (eqb whole.b 0) (some 0) (number old placement now 8 whole.b)) _ rest in
+      let (small, same) = only_if_found (leb whole.x 3) _ last in
+      let sum : widened ((whole.d + start) % 2 ^ 32) ≡ (widened whole.d + start) % 2 ^ 64 =
+        grind_qf only (is_whole.offset, few) in
+      ((base + index * 2 ^ whole.x + widened whole.d) % 2 ^ 64, rw (is_base, is_index, small),
+        omega only, rw (← same, sum) (omega only))
+
+  pub record IsFound (count : ℕ) (it : Word) : Type 0 where
+    pub at : ℕ
+    pub is_at : address old placement now whole ≡ some at
+    pub is_low : at < 2 ^ 63
+    pub may_read : allowed can_read (perm_of m) count at ≡ true
+    pub is_it : it ≡ found_at m at count
+
+  mod _ (is_clean : Bool) (is_plain may_get : ℕ → Bool)
+      (rules : ArePlain old is_clean is_plain may_get)
+      (clean : PointNowhere old placement is_clean is_plain may_get rules now)
+      (base : is_plain whole.a ≡ true) (sound : IsSound old placement m.space.symbol now)
+      (loaded : HasLoaded old placement now m)
+      (here : (spares_memory (kind_at old now.position) ≡ true)
+        × (now.position < length old.ops)) where
+    record IsPart (position start width : ℕ) : Type 0 where
+      at : ℕ
+      place : ℕ
+      is_at : address old placement now whole ≡ some at
+      is_place : (at < 2 ^ 64) × (place < 2 ^ 63) × (place ≡ (at + start) % 2 ^ 64)
+      may_read : allowed can_read (perm_of m) width place ≡ true
+      is_it : value old placement now position ≡ some (found_at m place width)
+
+    part : (position start width : ℕ)
+        → IsPiece old whole now.position position start width
+        → IsPart position start width
+    part position start width it =
+        let op = piece_of whole start width it.class in
+        let kind : kind_at old position ≡ Kind.Load = rw it.is_op is_whole.kind in
+        let valid =
+          shaped.are_valid position (is_later old shaped position λ never. cc only (never, kind)) in
+        let some_bytes : 0 < width = grind_qf only (rw (it.is_op, is_whole.kind) at valid) in
+        let as_word : eqb it.class 16 ≡ false = grind_qf only it.is_word in
+        let (raw, found, held) = loaded position it.at it.is_before it.leads kind here.0 here.1 in
+        let read =
+          is_read old placement is_clean is_plain may_get rules now clean m op raw base
+            (rw it.is_op at found) in
+        let (at, is_at, small, is_place) =
+          piece_address start width it.class read.at (omega only (it.fits, some_bytes))
+            read.is_at in
+        record {
+          at = at;
+          place = read.at;
+          is_at = is_at;
+          is_place = (small, grind_qf only read.is_low, is_place);
+          may_read = was_allowed m bytes width read.at read.bits read.is_loaded;
+          is_it =
+              given_value old placement m.space.symbol shaped now position (rw kind)
+              ∙ rw (it.is_op, as_word, is_whole.is_unsigned, read.is_raw) at held
+              ∙ ap some (is_found m bytes width read.at read.bits some_bytes read.is_loaded);
+        }
+
+    value_of : (index : ℕ) (it : Word)
+        → word old placement now index ≡ some it
+        → value old placement now index ≡ some it
+    value_of index _ found = (bind_found (only_if (is_as old placement false index) tt) _ found).2
+
+    mod _ (low piece start width : ℕ)
+        (lower : (below : Word) → value old placement now low ≡ some below → IsFound start below)
+        (is_piece : IsPiece old whole now.position piece start width) where
+      -- The low bytes have been found, and the piece is right above them.
+      above : (below it : Word) (found : IsFound start below)
+          → (value old placement now piece ≡ some (found_at m (found.at + start) width)
+              → it ≡ found_at m found.at (start + width))
+          → IsFound (start + width) it
+      above _ _ found so =
+          let high = part piece start width is_piece in
+          let same : high.at ≡ found.at = some-injective _ _ (sym high.is_at ∙ found.is_at) in
+          let place : high.place ≡ found.at + start =
+            omega only (same, high.is_place, found.is_low, is_piece.fits) in
+          record {
+            at = found.at;
+            is_at = found.is_at;
+            is_low = found.is_low;
+            may_read =
+                allowed_join can_read (perm_of m) start width _ found.at (omega only) found.may_read
+                  (rw (← place) high.may_read);
+            is_it = so (rw place at high.is_it);
+          }
+
+      shifted_piece : (high place n wide : ℕ)
+          → MovesUp (op_at old high) piece start
+          → (start + width ≤ (op_at old high).width) × (start + width ≤ wide)
+          → value old placement now piece ≡ some (found_at m place width)
+          → number old placement now wide high ≡ some n
+          → n ≡ load_bytes m.at width place * 256 ^ start
+      shifted_piece high place n wide (kind, up, first, second, count) (room, within) is_part
+            found =
+          let op = op_at old high in
+          let (it, is_word, is_number) = bind_found (word old placement now high) _ found in
+          let held =
+            sym (given_value old placement m.space.symbol shaped now high (rw kind))
+            ∙ value_of high it is_word in
+          let result =
+            sym (shift_result old placement now m.space.symbol op kind)
+            ∙ sound.are_computed high it held (rw kind) in
+          let (_, is_wide_op, rest) =
+            bind_found (only_if (is_wide op.width) tt) _ (rw (up, first, second) at result) in
+          let (left, is_left, more) = bind_found (number old placement now op.width piece) _ rest in
+          let (by, is_by, made) = bind_found (only_if (ltb op.d (8 * op.width)) op.d) _ more in
+          let (few, same) = only_if_found (ltb op.d (8 * op.width)) _ is_by in
+          let (own, is_own, own_number) = bind_found (word old placement now piece) _ is_left in
+          let number_there = load_bytes m.at width place in
+          let is_there : left ≡ number_there = some-injective _ _ (
+            sym own_number
+            ∙ ap (number_in op.width)
+                (some-injective _ _ (sym (value_of piece own is_own) ∙ is_part))
+            ∙ number_found m bytes place width op.width (omega only room)) in
+          let small = load_bytes-lt m.at bytes width place in
+          let moved =
+            moved_up number_there start width op.width
+              (four_or_eight op.width (only_if_found (is_wide op.width) _ is_wide_op).0)
+              (small, grind_qf only (few, count)) room in
+          let is_it : it ≡ plain (number_there * 256 ^ start) =
+            sym (some-injective _ it made)
+            ∙ ap (λ k. plain (bin BinOp.Shl (width_of op.width) left k)) (sym same ∙ count)
+            ∙ ap (λ k. plain (bin BinOp.Shl (width_of op.width) k (8 * start))) is_there
+            ∙ ap plain moved in
+          some-injective _ _ (
+            sym is_number
+            ∙ ap (number_in wide) is_it
+            ∙ number_in-pointing wide _ none
+            ∙ ap some (mod-eq_of_lt (fits_above number_there start width wide small within)))
+
+      low_number : (n wide : ℕ)
+          → start ≤ wide
+          → number old placement now wide low ≡ some n
+          → (below : Word) × (found : IsFound start below) × (n ≡ load_bytes m.at start found.at)
+      low_number _ wide few is_number =
+          let (below, is_word, same) = bind_found (word old placement now low) _ is_number in
+          let found = lower below (value_of low below is_word) in
+          (below, found,
+            some-injective _ _ (
+              sym same
+              ∙ ap (number_in wide) found.is_it
+              ∙ number_found m bytes found.at start wide few))
+
+      by_or : (high under over wide : ℕ) (it : Word)
+          → MovesUp (op_at old high) piece start
+          → (start + width ≤ (op_at old high).width) × (start + width ≤ wide)
+          → number old placement now wide low ≡ some under
+          → number old placement now wide high ≡ some over
+          → it ≡ plain (bit_or under over)
+          → IsFound (start + width) it
+      by_or high under over wide it moves room is_under is_over is_both =
+          let (below, so_far, is_low) = low_number under wide (omega only room.1) is_under in
+          above below it so_far λ is_part.
+            is_both
+            ∙ ap (λ n. plain (bit_or n over)) is_low
+            ∙ ap (λ n. plain (bit_or (load_bytes m.at start so_far.at) n))
+                (shifted_piece high (so_far.at + start) over wide moves room is_part is_over)
+            ∙ combined m bytes so_far.at start width
+
+      by_join : (op : Op) (it : Word)
+          → Joins old op low piece start width
+          → computed old placement now m.space.symbol op ≡ some it
+          → IsFound (start + width) it
+      by_join op it (inserts (kind, keeps) (first, second, at, size)) found =
+          let (_, _, rest) =
+            bind_found (only_if (ltb 0 op.width && ltb op.width 8 && leb (op.x + op.width) 8) tt) _
+              (sym (insert_result old placement now m.space.symbol op kind) ∙ found) in
+          let (below, is_below, more) = bind_found (word old placement now op.a) _ rest in
+          let (added, is_added, made) = bind_found (word old placement now op.b) _ more in
+          let so_far =
+            lower below (ap (value old placement now) (sym first) ∙ value_of op.a below is_below) in
+          above below it so_far λ is_part.
+            let same : added ≡ found_at m (so_far.at + start) width = some-injective _ _ (
+              sym (value_of op.b added is_added) ∙ ap (value old placement now) second ∙ is_part) in
+            sym (some-injective _ it made)
+            ∙ joined m bytes so_far.at start width op below added (keeps, at, size)
+                (so_far.is_it, same)
+      by_join op it (combines high (kind, ors) order moves room) found =
+          let (bits, is_bits, made) =
+            bind_found
+              (on_numbers old placement now op
+                λ left right. some (bin BinOp.Or (width_of op.width) left right))
+              _
+              (rw (ors, and-false) at
+                (sym (alu_result old placement now m.space.symbol op kind) ∙ found)) in
+          let (_, _, rest) = bind_found (only_if (is_wide op.width) tt) _ is_bits in
+          let (left, is_left, more) = bind_found (number old placement now op.width op.a) _ rest in
+          let (right, is_right, same) =
+            bind_found (number old placement now op.width op.b) _ more in
+          let is_it : it ≡ plain (bit_or left right) =
+            sym (some-injective _ it made)
+            ∙ ap plain (sym (some-injective _ bits same) ∙ is_or op.width left right) in
+          elim order [
+            | inl (first, second) ↦
+                by_or high left right op.width it moves room
+                  (ap (number old placement now op.width) (sym first) ∙ is_left)
+                  (ap (number old placement now op.width) (sym second) ∙ is_right) is_it
+            | inr (first, second) ↦
+                by_or high right left op.width it moves room
+                  (ap (number old placement now op.width) (sym second) ∙ is_right)
+                  (ap (number old placement now op.width) (sym first) ∙ is_left)
+                  (is_it ∙ ap plain (bit_or_comm left right))
+          ]
+
+    gathered : {position count : ℕ}
+        → Gathers old whole now.position position count
+        → (it : Word) → value old placement now position ≡ some it
+        → IsFound count it
+    gathered {position} {count} (begins piece) it found =
+        let all = part position 0 count piece in
+        let place : all.place ≡ all.at = omega only all.is_place in
+        record {
+          at = all.at;
+          is_at = all.is_at;
+          is_low = omega only (place, all.is_place);
+          may_read = rw (← place) all.may_read;
+          is_it = some-injective _ _ (sym found ∙ rw place at all.is_it);
+        }
+    gathered {position} (adds low piece start width joins sum lower is_piece) it found =
+        let (gives, pure) = computes old (op_at old position) joins in
+        let held =
+          sym (given_value old placement m.space.symbol shaped now position gives) ∙ found in
+        subst (λ count. IsFound count it) sum
+          (by_join low piece start width (gathered lower) is_piece (op_at old position) it joins
+            (sound.are_computed position it held pure))
+
+    pub is_gathered : {count : ℕ}
+        → Gathers old whole now.position now.position count
+        → (it : Word) → computed old placement now m.space.symbol (op_at old now.position) ≡ some it
+        → IsFound count it
+    is_gathered (begins piece) _ _ =
+        absurd (omega only (is_earlier old piece.is_before, goes_forward old piece.leads))
+    is_gathered (adds low piece start width joins sum lower is_piece) it found =
+        subst (λ count. IsFound count it) sum
+          (by_join low piece start width (gathered lower) is_piece (op_at old now.position) it joins
+            found)

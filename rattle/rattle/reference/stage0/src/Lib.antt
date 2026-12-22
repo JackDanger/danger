@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of `stage0.sh`. Each runs in a process of its own, and prints a value for later ones.
+
+from Rattle.syntax.specs.Ast use Ast
+from RattleLanguage.Limits use CompilationConfig
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleMini.Source use Source
+from RattleReference.Encoding.BuiltIn use
+    Definition, built_ins_at, of_code, of_impl, of_static, of_thread_local, of_type
+from RattleReference.Macros.Expansion use derive_input, static_input
+from RattleReference.Names.Crates use Crate, add_headers, main_of, resolve_all, root_of
+from RattleReference.Names.Declarations use
+    Files, Pending, Written, declare_file, derive_macros, parse_items
+from RattleReference.Names.Externs use defined_by
+from RattleReference.Names.Headers use with_header
+from RattleReference.Names.Items use
+    Id, Item, Items, NameBinding, a_constant, a_function, a_static, an_impl, attribute, each, item,
+    lang, listed, no_item, no_items, push, put, since, written
+from RattleReference.Names.Queries use call_traits, contents_of
+from RattleReference.Prelude use
+    Bool, List, Option, Result, String, Text, [], accepted, count_from, false, filter, find,
+    flat_map, get_or, invalid, is_empty, is_some, length, list_of, map, none, not, only_if,
+    owner_id, pure, refused, same_list, same_text, skip, some, spells, starting_from, suc, text,
+    true, try_map, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌>>=◌, ◌^◌, ◌||◌,
+    ◌∷◌
+from RattleReference.Prelude.Failures use Failure
+from RattleReference.Program.Definitions use translate
+from RattleReference.Tries use Trie, at, empty
+from RattleReference.Types use Ty, node, of_named, same, u8
+
+-- A process evaluates only the delayed values that it needs.
+abbrev pub Delayed : Type 0 → Type 0
+Delayed A = Unit {0} → A
+
+abbrev failures_of : {A : Type 0} → Result A → List Failure
+failures_of result = elim (result tt) [ accepted _ ↦ [] | refused why ↦ [ why ] ]
+
+abbrev value_or : {A : Type 0} → A → Result A → A
+value_or default result = elim (result tt) [ accepted it ↦ it.0 | refused _ ↦ default ]
+
+abbrev pub joined : List Text → Text
+joined = flat_map λ it. it
+
+pub record Parsed : Type 0 where
+  pub failures : List Failure
+  pub pieces : List (List Text × Delayed (List Written))  -- each with its module's path
+
+-- Only a derive macro and `global_allocator!` need an item's source.
+abbrev shortened : Written → Written
+shortened (Ast.declared (Ast.cons a b) seen modifiers (Ast.static_item c d e f), source) =
+    (Ast.declared (Ast.cons a b) seen modifiers (Ast.static_item c d e f), static_input source)
+shortened (Ast.declared attributes seen modifiers syntax, source) =
+    (Ast.declared attributes seen modifiers syntax,
+      if is_empty (flat_map derive_macros (list_of attributes)) then [] else derive_input source)
+shortened other = other
+
+abbrev pub parse_pieces : List (List Text × Text) → Parsed
+parse_pieces pieces =
+    let parse : List Text × Text → Result (List Text × Delayed (List Written)) =
+      λ (path, source). parse_items source >>= λ items. pure (path, λ _. map shortened items) in
+    elim (try_map pieces parse tt) [
+      | accepted it ↦ record { failures = []; pieces = it.0 }
+      | refused why ↦ record { failures = [ why ]; pieces = [] }
+    ]
+
+abbrev pub files_of : List Parsed → Files
+files_of batches =
+    let pieces = flat_map (λ (it : Parsed). it.pieces) batches in
+    let items_at = λ (path : List Text).
+      flat_map (λ (it : List Text × Delayed (List Written)). it.1 tt)
+        (filter (λ it. same_list same_text it.0 path) pieces) in
+    map (λ (path, _). (path, pure (items_at path, some (2 ^ 24)))) pieces
+
+-- What one process added to a crate that takes several.
+pub record Part : Type 0 where
+  pub failures : List Failure
+  pub unread : Option Id  -- the next module whose file is still to be read
+  pub added : List Item
+  pub modules : List (Id × List NameBinding)  -- those of the parts before, as they are now
+  pub pending : List Pending
+
+pub record Named : Type 0 where
+  pub failures : List Failure
+  pub count : ℕ
+  pub own : Delayed (Trie Item)
+  pub indexes : Delayed Items
+
+abbrev Naming : Type 0
+Naming = Option Id × List Pending × Items
+
+abbrev with_parts : List Part → Naming → Naming
+with_parts [] state = state
+with_parts (first ∷ rest) (_, pending, items) =
+    let rebind = λ (old : Items) (it : Id × List NameBinding).
+      put old (record (item old it.0) { bindings = it.1 }) in
+    with_parts rest (first.unread, pending ++ first.pending,
+      each rebind first.modules (each push first.added items))
+
+abbrev restored : Items → Crate → List Part → Result Naming
+restored earlier crate parts = do
+  root ← root_of earlier crate
+  pure (with_parts parts (some root.id, [], push earlier root))
+
+abbrev has_file : Item → Bool
+has_file it = elim it.syntax [ Ast.module_item _ Ast.none ↦ true | _ ↦ false ]
+
+abbrev read_until : Files → (modules : ℕ) (last : Id) → Naming → Result Naming
+read_until files (suc modules) last (some id, pending, items) =
+    if last < items.count then pure (some id, pending, items) else do
+      let here = item items id
+      let is_own = same_list same_text (map (λ it. (item items it).name) (skip 1 here.address))
+      let only_own : Files =
+          map (λ (path, contents). (path, if is_own path then contents else pure ([], none))) files
+      (more, after) ← starting_from items (declare_file only_own here)
+      let next : Option Id = elim (find has_file (since (id + 1) after)) [
+        | some it ↦ some it.id
+        | none ↦ none
+      ]
+      read_until files modules last (next, pending ++ more, after)
+read_until _ _ _ state = pure state
+
+-- Reads files until it has added this many items.
+abbrev pub read_part : (count : ℕ) → Items → Crate → Files → List Part → Part
+read_part count earlier crate files parts =
+    let read : Result Part = (do
+      (start, _, before) ← restored earlier crate parts
+      (unread, pending, after) ←
+          read_until files (length files) (before.count + count) (start, [], before)
+      pure (record {
+        failures = [];
+        unread = unread;
+        added = since before.count after;
+        modules =
+            map (λ (it : Item). (it.id, (item after it.id).bindings))
+              (filter has_file (since earlier.count before));
+        pending = pending;
+      })) in
+    elim (read tt) [
+      | accepted it ↦ it.0
+      | refused why ↦ record {
+        failures = [ why ];
+        unread = none;
+        added = [];
+        modules = [];
+        pending = [];
+      }
+    ]
+
+abbrev saved : (earlier : Items) → Result Items → Named
+saved earlier result = elim (result tt) [
+  | accepted (items, _) ↦ record {
+    failures = [];
+    count = earlier.count;
+    own = λ _. items.table;
+    indexes = λ _. record items { table = empty; earlier = λ _. no_item };
+  }
+  | refused why ↦ record {
+    failures = [ why ];
+    count = 0;
+    own = λ _. empty;
+    indexes = λ _. no_items earlier.limits earlier.effort;
+  }
+]
+
+abbrev is_function : Item → Bool
+is_function it = elim it.syntax [ Ast.function_item _ _ _ _ _ _ _ _ ↦ true | _ ↦ false ]
+
+-- An item whose header is refused keeps only its name, so nothing can use it. In the dialect that is
+-- only for a function, since a type that lost its `Drop` would get a derived one.
+abbrev header_if_any : Items → Item → Result Item
+header_if_any items it = elim (it.is_rust && not (is_function it)) [
+  | true ↦ with_header items it
+  | false ↦ pure (
+      value_or (record it { attributes = [ (text "refused", []) ]; syntax = no_item.syntax })
+        (with_header items it))
+]
+
+abbrev with_imports : Items → Crate → Files → List Part → Result Items
+with_imports earlier crate files parts = do
+  (_, pending, declared) ← restored earlier crate parts >>= read_until files (length files) (2 ^ 32)
+  resolve_all files (suc earlier.effort.max_macro_depth) (pending, declared)
+
+-- This is `add_crate`, except that a module's file is read after the whole of its parent's.
+abbrev pub name_crate : Items → Crate → Files → List Part → Named
+name_crate earlier crate files parts =
+    saved earlier
+      (with_imports earlier crate files parts >>= add_headers header_if_any earlier earlier.count)
+
+-- The same in two steps, for a large crate.
+abbrev pub import_crate : Items → Crate → Files → List Part → Named
+import_crate earlier crate files parts = saved earlier (with_imports earlier crate files parts)
+
+abbrev pub finish_crate : Items → (imported : Named) → Named
+finish_crate earlier it = saved earlier (
+    add_headers header_if_any earlier earlier.count
+      (record (it.indexes tt) { table = it.own tt; earlier = earlier.earlier }))
+
+abbrev pub then_named : (Id → Item) → Named → Id → Item
+then_named earlier named =
+    let own = named.own tt in
+    λ id. elim (id < named.count) [ true ↦ earlier id | false ↦ get_or (at own id) 0 no_item ]
+
+abbrev pub items_of : (Id → Item) → (last : Named) → Items
+items_of every last = record (last.indexes tt) { earlier = every }
+
+abbrev weight : Item → ℕ
+weight it = 5 * length it.generics.bounds ^ 2 + elim it.kind [
+  | a_function f ↦ elim f.body [ written source ↦ 100 + length source | _ ↦ 300 ]
+  | a_constant _ value ↦ elim value [ some (Ast.borrow _ _) ↦ 100000 | _ ↦ 100 ]  -- a table
+  | _ ↦ 50
+]
+
+abbrev cuts : (limit so_far : ℕ) → List Item → List Id
+cuts _ _ [] = []
+cuts limit so_far (first ∷ rest) =
+    elim (so_far + weight first < limit && (first.id == 0 || first.crate < first.id)) [
+      | true ↦ cuts limit (so_far + weight first) rest
+      | false ↦ first.id ∷ cuts limit (weight first) rest
+    ]
+
+-- Where each batch of items ends.
+abbrev pub batch_ends : (limit : ℕ) → Items → List Id
+batch_ends limit items = std.List.◌++◌ (cuts limit 0 (listed items)) [ items.count ]
+
+pub record Translated : Type 0 where
+  pub failures : List (Id × Failure)
+  pub skipped : List (Id × Text × Failure)  -- an error only if the program needs them
+  pub definitions : List Definition
+
+-- The backend stops if it needs one of these and finds none, except that a function which calls through
+-- an impl overflows.
+abbrev is_code_or_data : Item → Bool
+is_code_or_data it = elim it.kind [
+  | a_function _ ↦ true
+  | a_constant _ _ ↦ true
+  | a_static _ _ ↦ true
+  | an_impl _ ↦ true
+  | _ ↦ is_some (attribute it "refused")
+]
+
+-- An impl has no name, so it shows as `_`.
+abbrev path_of : Items → (depth : ℕ) → Id → Text
+path_of _ zero _ = []
+path_of items (suc depth) id =
+    let it = item items id in
+    let above = path_of items depth it.parent in
+    let own = if is_empty it.name then text "_" else it.name in
+    if id == it.crate then it.name else above ++ text "::" ++ own
+
+abbrev is_refused : Item → Bool
+is_refused it = is_some (attribute it "refused")
+
+abbrev translate_if_read : Items → Item → Result (List Definition)
+translate_if_read items it = elim (is_refused it) [
+  | true ↦ invalid "its header is refused"
+  | false ↦ translate items it
+]
+
+abbrev translate_one : Items → Id → Translated
+translate_one items id = elim (translate_if_read items (item items id) tt) [
+  | accepted it ↦ record { failures = []; skipped = []; definitions = it.0 }
+  | refused why ↦ elim (is_code_or_data (item items id)) [
+    | true ↦ record {
+      failures = [];
+      skipped = [ (id, path_of items 16 id, why) ];
+      definitions = [];
+    }
+    | false ↦ record { failures = [ (id, why) ]; skipped = []; definitions = [] }
+  ]
+]
+
+abbrev pub translate_batch : Items → (start end : Id) → Translated
+translate_batch items start end =
+    let all = map (translate_one items) (count_from start (end - start)) in
+    record {
+      failures = flat_map (λ (it : Translated). it.failures) all;
+      skipped = flat_map (λ (it : Translated). it.skipped) all;
+      definitions = flat_map (λ (it : Translated). it.definitions) all;
+    }
+
+-- `main` has to give a byte or an `ExitCode`. For any other this gives 0, which has no code.
+abbrev pub main_id : Items → Id
+main_id items =
+    let main = value_or no_item (main_of items) in
+    let is_byte =
+      λ (τ : Ty). same τ u8 || (is_exit_code τ && same_list same (contents_of items τ) [ u8 ]) in
+    elim main.kind [
+      | a_function f ↦ if is_empty f.parameters && is_byte f.result then main.id else 0
+      | _ ↦ 0
+    ]
+  where
+    is_exit_code : Ty → Bool
+    is_exit_code (node (of_named id) _) = spells "ExitCode" (item items id).name
+    is_exit_code _ = false
+
+-- The inverse of `nested`, as often as it applies.
+abbrev owner_of : (depth : ℕ) → Id → Id
+owner_of zero id = id
+owner_of (suc depth) id = if id < 2 ^ 32 then id else owner_of depth (owner_id id)
+
+-- A closure shows as the item that it is in.
+abbrev pub paths_of : Items → List Id → List Text
+paths_of items = map λ id. path_of items 16 (owner_of 16 id)
+
+abbrev first_found : {A : Type 0} → (Definition → Option A) → List Definition → Option A
+first_found _ [] = none
+first_found test (first ∷ rest) = elim (test first) [
+  | some it ↦ some it
+  | none ↦ first_found test rest
+]
+
+-- The trait that `is_same` compares, and those that the built-in impls are of.
+abbrev pub built_in_traits : Items → List (Text × Id)
+built_in_traits items =
+    let is_any = λ (it : Item).
+      spells "Identity" it.name
+      && spells "core::any::spelling::Identity" (path_of items 16 it.id) in
+    map (λ (it : Item). (text "any", it.id)) (filter is_any (listed items))
+    ++ map (λ name. (text name, lang items name)) ("drop" ∷ call_traits)
+
+abbrev trait_among : List (Text × Id) → String → Id
+trait_among traits name = elim (find (λ it. spells name it.0) traits) [ some it ↦ it.1 | none ↦ 0 ]
+
+-- Each extern item, and the item whose batch has its code.
+abbrev pub definers : Items → List (Id × Id)
+definers items =
+    map (λ id. ((value_or no_item (defined_by items (item items id))).id, id)) items.definers
+
+-- No item has this id.
+abbrev entry_id : Id
+entry_id = 2 ^ 255
+
+-- Calls `main`, and gives its status as a byte.
+abbrev entry_for : (main : Id) → Mir.Function → Mir.Function
+entry_for main f =
+    let status : Mir.Rvalue = elim f.result [
+      | Mir.int _ ↦ Mir.operand (Mir.copy 0)
+      | _ ↦ Mir.extract (Mir.copy 0) 0 0
+    ] in
+    record f {
+      result = Mir.int Mir.u8;
+      variables = [ f.result, Mir.int Mir.u8 ];
+      body =
+          Mir.seq (Mir.call 0 (Mir.function main []) [])
+            (Mir.seq (Mir.assign 1 status) (Mir.seq (Mir.return (Mir.copy 1)) Mir.skip));
+    }
+
+abbrev pub program_of :
+    CompilationConfig
+    → (traits : List (Text × Id)) (defined : List (Id × Id)) (main : Id)
+      (batch_of : Id → Translated)
+    → Source
+program_of limits traits defined main batch_of =
+    let definer : Id → Id =
+      λ id. elim (find (λ it. it.0 == id) defined) [ some it ↦ it.1 | none ↦ id ] in
+    let near : Id → List Definition = λ id. elim (owner_of 4 id) [
+      | zero ↦ built_ins_at (trait_among traits) id
+      | suc n ↦ (batch_of (n + 1)).definitions
+    ] in
+    let code : Id → Option Mir.Function = λ id.
+      first_found (elim [ of_code own it ↦ only_if (own == id) it | _ ↦ none ])
+        (near (definer id)) in
+    record {
+      declarations = record {
+        target = x86_64;
+        limits = limits;
+        types = λ id.
+            first_found (elim [ of_type own it ↦ only_if (own == id) it | _ ↦ none ]) (near id);
+        impls = λ id.
+            first_found (elim [ of_impl own it ↦ only_if (own == id) it | _ ↦ none ]) (near id);
+        any_trait = trait_among traits "any";
+        thread_locals = λ id.
+            first_found (elim [ of_thread_local own it ↦ only_if (own == id) it | _ ↦ none ])
+              (near id);
+      };
+      functions = λ id. elim (id == entry_id) [
+        | true ↦ elim (code main) [ some f ↦ some (entry_for main f) | none ↦ none ]
+        | false ↦ code id
+      ];
+      statics =
+          λ id. first_found (elim [ of_static it ↦ only_if (it.id == id) it | _ ↦ none ]) (near id);
+      main = entry_id;
+    }

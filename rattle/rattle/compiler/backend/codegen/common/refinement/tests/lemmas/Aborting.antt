@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A jump to the callee does what `aborting` does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.assembler.specs.Assembler use RefersTo, RefersToSymbol
+from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, relative_opcode, rex_prefix
+from Rattle.assembler.specs.Follows use Shows as ShowsCore
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Loaded use IsLoaded, Linked, displace
+from Rattle.o3_interface.specs.Boundary use IsAtEntry
+from Rattle.o3_interface.specs.Emitted use Emitted, Performs, arrives
+from Rattle.o3_interface.specs.Frame use
+    AvoidsSpills, CpuOf, Frame, Scene, Shows, core, frame_at, space
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.o3_interface.specs.Names use Names, Place, to_symbol
+from Rattle.o3_refinement_tests.specs.Lemmas.Running use
+    cpu_with, first_instruction, is_called_again, lands_at, placed, run_jump_out, shows_itself
+from Rattle.o3_refinement_tests.specs.Lemmas.Written.Listing use are_listed, names
+from Rattle.o3_refinement_tests.specs.Subtract use aborting, names_with
+from Rattle.o3_witness.specs.Witness use HasNoStubs
+from Rattle.object.specs.Code use Code, distance, little_endian, overwrite
+from Rattle.object.types use Near, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Instructions use Jump, Register, Relative, Rsp
+from native.Nat use add-zero
+from std.Bool use false
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub names_calling : (callee : Symbol) (parameters : List Place) → Names
+names_calling callee parameters = record (names_with parameters) {
+  callee = λ _. record { action = to_symbol callee; parameters = []; results = []; leaves = false };
+}
+
+-- jmp target
+abbrev pub jumping_code : (target : Symbol) → Code
+jumping_code target = record {
+  bytes = [ 0xe9, 0, 0, 0, 0 ];
+  relocations = [ record { offset = 1; target = target; field = Near } ];
+}
+
+pub jumps_to : (linked : Linked) (entry : ℕ) (target : Symbol)
+    → IsLoaded linked entry (jumping_code target)
+    → RefersToSymbol Jump target (placed linked) entry (entry + 5)
+unfolding head rex_prefix opcode_bytes relative_opcode little_endian
+jumps_to linked entry target loaded =
+    rw add-zero at (are_listed (placed linked) entry [ names Jump target ] (omega only) loaded).0
+
+pub jumps_directly : (linked : Linked) (entry : ℕ) (target : Symbol)
+    → IsLoaded linked entry (jumping_code target)
+    → HasNoStubs linked entry (jumping_code target)
+    → RefersTo Jump (linked.address target) (placed linked) entry (entry + 5)
+unfolding encode head rex_prefix opcode_bytes relative_opcode overwrite little_endian
+jumps_directly linked entry target loaded (has_text, is_small) =
+    let gap = distance (entry + 1 + 4) (linked.address target) in
+    let next : entry + 5 ≡ entry + 1 + 4 = omega in
+    (gap, (first_instruction linked entry (Relative Jump gap) [] omega has_text).0,
+      ap (λ it. displace it gap) next ∙ lands_at linked _ _ is_small (omega only loaded.is_inside))
+
+mod _ (own : Scene) (callee : Symbol) (parameters : List Place) (end : ℕ) where
+  abbrev scene : Scene
+  scene = record own { names = names_calling callee parameters; area = 0 }
+
+  mod _ (jumps : RefersToSymbol Jump callee (placed own.linked) own.entry end)
+      (start : CpuOf scene) where
+    abbrev frame : Frame scene
+    frame = frame_at scene start ((core scene start).register Rsp)
+
+    abbrev Holds : ℕ → ℕ → Bytes → CpuOf scene → Type 0
+    Holds _ zero bytes cpu = (bytes ≡ cpu.bytes) × IsAtEntry frame × (start ≡ cpu)
+    Holds _ (suc _) bytes cpu = bytes ≡ cpu.bytes
+
+    performs : (rank : ℕ) (held : Held) (s : ℕ) (bytes : Bytes) (cpu : CpuOf scene)
+        → AvoidsSpills frame held
+        → Holds rank s bytes cpu
+        → Performs frame aborting Holds rank held bytes cpu
+            (aborting.act s (memory_of (space frame) held bytes))
+    performs _ _ (suc _) _ _ _ _ = tt
+    performs rank held zero bytes cpu _ (same_bytes, entry, same_cpu) =
+        subst
+          (λ it.
+            bytes ≡ it.bytes
+            → Performs frame aborting Holds rank held bytes it
+                (aborting.act 0 (memory_of (space frame) held bytes)))
+          same_cpu
+          (λ same readable writable _ _.
+            (run_jump_out scene readable writable _ jumps (symbol_is_low own.linked _) λ _ _.
+                record {
+                  reaches = λ registers shows.
+                      let rsp = ap (λ (it : Register → ℕ). it Rsp) shows.register in
+                      arrives (
+                        inr ((λ address _. sym (ap (λ (it : Bytes). it address) same),
+                            record {
+                              is_at = shows.is_at;
+                              is_called =
+                                  is_called_again scene start (cpu_with scene registers start.bytes)
+                                    entry.is_called rsp
+                                    (ap (λ (it : Register → ℕ). map it callee_saved) shows.register)
+                                    λ _ _ _. refl;
+                              has_words = refl;
+                              is_below = (omega only rsp, λ never. absurd (omega only never));
+                            }),
+                          λ _. omega, λ _ _ _ _ _ _ _. arrives (λ _. 0, 0, inl omega, refl)));
+                }).reaches
+              start.registers
+              (subst (λ at. ShowsCore own.host.chip start.registers at (core scene start))
+                entry.is_at (shows_itself scene start)))
+          same_bytes
+
+    shows : (rank s : ℕ) (bytes : Bytes) (cpu : CpuOf scene)
+        → Holds rank s bytes cpu
+        → Shows frame bytes cpu
+    shows _ zero _ _ holds address _ = sym (ap (λ (it : Bytes). it address) holds.0)
+    shows _ (suc _) _ _ holds address _ = sym (ap (λ (it : Bytes). it address) holds)
+
+    pub is_emitted : Emitted frame aborting
+    is_emitted = record {
+      Holds = Holds;
+      shows = shows;
+      opens = λ _ _ entry _. arrives (
+          inr
+            (record {
+              is_placed = record {
+                is_aligned = λ never. absurd (omega only never);
+                is_inside = omega only (entry.is_called.has_limit, entry.is_called.is_above_limit);
+              };
+              keeps_bytes = λ _ _. refl;
+            },
+              0, λ _. 0, (refl, entry, refl)));
+      performs = performs;
+    }

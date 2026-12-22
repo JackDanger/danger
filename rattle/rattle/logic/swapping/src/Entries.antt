@@ -1,0 +1,354 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state that a routine's tree chooses is one that the author's proof covers.
+mod Entries {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Calls use
+    AreApart, Area, Computes, Contains, Entry, Fits, Holds, IsEntry, IsExit, Leaves, Passed, Passes,
+    Returns, Scalar as InRegister, area, area_at, areas_of, element, float_count, found_in, frame,
+    low, on_stack, pointer, registers_at, rights_to, saved, word, word_at
+from RattleAssembly.Machine use Instruction, Memory, Runs
+from RattleAssembly.State use Register, Registers, lane, rsp
+from RattleAssertions.Shares use Share
+from RattleLanguage.Options use all
+from RattleRoutines.Tree use
+    Piece, Place, as_passed, extent, floats_in, has_stack, in_memory, in_register, passes,
+    places_in, word_count
+from RattleSwapping.Reading use Alike, holds_alike
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub area_of : Place → Area
+area_of it = area it.start.address it.size it.count it.is_writable
+
+-- A place, with what it holds at the call. The share counts only if it is read-only.
+pub record Lent : Type 0 where
+  pub place : Place
+  pub share : Share
+  pub memory : Memory
+  pub fits : Fits (area_of place)
+
+pub data Slot : Type 0 where
+  a_scalar : InRegister → Slot
+  a_place : Lent → Slot
+
+abbrev pub pieces_in : List Slot → List Piece
+pieces_in [] = []
+pieces_in (a_scalar it ∷ rest) = in_register it ∷ pieces_in rest
+pieces_in (a_place it ∷ rest) = in_memory it.place ∷ pieces_in rest
+
+abbrev pub Matches : List Slot → List Passed → Type 0
+Matches [] [] = Unit {0}
+Matches (a_scalar it ∷ rest) (Passed.scalar other ∷ others) = (it ≡ other) × Matches rest others
+Matches (a_place it ∷ rest) (pointer size count before after ∷ others) =
+    (area it.place.start.address size count (elim after [ none ↦ false | some _ ↦ true ])
+      ≡ area_of it.place)
+    × Holds (area_of it.place) it.memory before
+    × Matches rest others
+Matches _ _ = ⊥
+
+abbrev pub MayHold : Lent → Memory → Option (ℕ → ℕ) → Type 0
+MayHold _ _ none = Unit {0}
+MayHold it m (some after) = Holds (area_of it.place) m after
+
+abbrev pub AreLeft : List Slot → List Passed → Memory → Type 0
+AreLeft (a_scalar _ ∷ rest) (Passed.scalar _ ∷ others) m = AreLeft rest others m
+AreLeft (a_place it ∷ rest) (pointer _ _ _ after ∷ others) m =
+    MayHold it m after × AreLeft rest others m
+AreLeft _ _ _ = Unit {0}
+
+abbrev pub EachLent : (Lent → Type 0) → List Slot → Type 0
+EachLent _ [] = Unit {0}
+EachLent P (a_scalar _ ∷ rest) = EachLent P rest
+EachLent P (a_place it ∷ rest) = P it × EachLent P rest
+
+abbrev pub IsClear : (one other : Area) → Type 0
+IsClear one other =
+    (address : ℕ)
+    → (one.is_writable ≡ true) ⊎ (other.is_writable ≡ true)
+    → Contains one address
+    → Contains other address
+    → ⊥
+
+abbrev pub AllClear : List Slot → Type 0
+AllClear [] = Unit {0}
+AllClear (a_scalar _ ∷ rest) = AllClear rest
+AllClear (a_place it ∷ rest) =
+    EachLent (λ other. IsClear (area_of it.place) (area_of other.place)) rest × AllClear rest
+
+abbrev pub IsSeenIn : Memory → Lent → Type 0
+IsSeenIn m it = Alike it.place.start.address (extent it.place) it.memory m
+
+pub both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ holds = (refl, holds)
+both_true false _ clash = absurd (cc only clash)
+
+pub as_equal : {a b : ℕ} → eqb a b ≡ true → a ≡ b
+as_equal same = grind only same
+
+abbrev areas_in : List Slot → (last : List Area) → List Area
+areas_in [] last = last
+areas_in (a_scalar _ ∷ rest) last = areas_in rest last
+areas_in (a_place it ∷ rest) last = area_of it.place ∷ areas_in rest last
+
+abbrev IsClearOf : Area → List Area → Type 0
+IsClearOf it areas = (k : ℕ) → IsClear it (area_at areas k)
+
+clear_of_none : (it : Area) → IsClearOf it []
+clear_of_none _ _ _ _ _ inside = omega only inside.1
+
+one_more : {it : Area} (rest : List Area) → IsClearOf it rest → AreApart rest → AreApart (it ∷ rest)
+one_more _ _ _ zero zero _ _ _ _ = refl
+one_more _ clear _ zero (suc k) a writable here there = absurd (clear k a (inl writable) here there)
+one_more _ clear _ (suc k) zero a writable there here = absurd (clear k a (inr writable) here there)
+one_more _ _ apart (suc k) (suc other) a writable here there =
+    ap suc (apart k other a writable here there)
+
+clear_of_all : (it : Area) (last : List Area) (slots : List Slot)
+    → EachLent (λ other. IsClear it (area_of other.place)) slots
+    → IsClearOf it last
+    → IsClearOf it (areas_in slots last)
+clear_of_all _ _ [] _ clear = clear
+clear_of_all it last (a_scalar _ ∷ rest) each clear = clear_of_all it last rest each clear
+clear_of_all it last (a_place _ ∷ rest) each clear = elim [
+  | zero ↦ each.0
+  | suc k ↦ clear_of_all it last rest each.1 clear k
+]
+
+all_apart : (last : List Area) (slots : List Slot)
+    → AllClear slots
+    → EachLent (λ it. IsClearOf (area_of it.place) last) slots
+    → AreApart last
+    → AreApart (areas_in slots last)
+all_apart _ [] _ _ apart = apart
+all_apart last (a_scalar _ ∷ rest) clear each apart = all_apart last rest clear each apart
+all_apart last (a_place it ∷ rest) clear each apart =
+    one_more (areas_in rest last) (clear_of_all (area_of it.place) last rest clear.0 each.0)
+      (all_apart last rest clear.1 each.1 apart)
+
+each_place : (test : Place → Bool) (P : Lent → Type 0)
+    → ((it : Lent) → test it.place ≡ true → P it)
+    → (slots : List Slot) → all test (places_in (pieces_in slots)) ≡ true
+    → EachLent P slots
+each_place _ _ _ [] _ = tt
+each_place test P one (a_scalar _ ∷ rest) holds = each_place test P one rest holds
+each_place test P one (a_place it ∷ rest) holds =
+    let both = both_true (test it.place) _ holds in
+    (one it both.0, each_place test P one rest both.1)
+
+pub same_floats : (slots : List Slot) (arguments : List Passed)
+    → Matches slots arguments
+    → floats_in (pieces_in slots) ≡ float_count arguments
+same_floats [] [] _ = refl
+same_floats (a_scalar it ∷ rest) (Passed.scalar _ ∷ others) (same, later) =
+    let Counts = λ (own other : InRegister).
+      floats_in (in_register own ∷ pieces_in rest) ≡ float_count (Passed.scalar other ∷ others) in
+    let below = same_floats rest others later in
+    subst (Counts it) same (elim it as (λ own. Counts own own) [
+      | word _ _ ↦ below
+      | InRegister.float _ _ ↦ λ i. below i + 1
+    ])
+same_floats (a_place _ ∷ rest) (pointer _ _ _ _ ∷ others) matches =
+    same_floats rest others matches.2
+same_floats _ _ never = absurd never
+
+mod _ (entry : Entry) where
+  abbrev stack_areas : (words : ℕ) → List Area
+  stack_areas words = [ frame entry, on_stack entry words ]
+
+  abbrev all_areas : List Slot → (words : ℕ) → List Area
+  all_areas slots words = areas_in slots (stack_areas (word_count (pieces_in slots) words))
+
+  own_areas : (slots : List Slot) (words floats : ℕ)
+      → passes entry (pieces_in slots) words floats ≡ true
+      → areas_of entry (as_passed (pieces_in slots)) words ≡ all_areas slots words
+  own_areas [] _ _ _ = refl
+  own_areas (a_scalar (word size n) ∷ rest) words floats holds =
+      own_areas rest (words + 1) floats
+        (both_true (eqb (low size (word_at entry words)) n) _ holds).1
+  own_areas (a_scalar (InRegister.float size n) ∷ rest) words floats holds =
+      own_areas rest words (floats + 1)
+        (both_true (eqb (lane size 0 (entry.vector floats)) n) _ holds).1
+  own_areas (a_place it ∷ rest) words floats holds =
+      let both = both_true (eqb (word_at entry words) it.place.start.address) _ holds in
+      let start : word_at entry words ≡ it.place.start.address = as_equal both.0 in
+      let as_flag = λ (b : Bool).
+        elim (cond {A = Option (ℕ → ℕ)} b (some λ _. 0) none) as (λ _. Bool) [
+          | none ↦ false
+          | some _ ↦ true
+        ] in
+      let flag = elim it.place.is_writable as (λ b. as_flag b ≡ b) [ true ↦ refl | false ↦ refl ] in
+      λ i.
+        area (start i) it.place.size it.place.count (flag i)
+        ∷ own_areas rest (words + 1) floats both.1 i
+
+  abbrev IsPassed : List Slot → List Passed → (words floats : ℕ) → Type 0
+  IsPassed slots arguments words floats =
+      passes entry (pieces_in slots) words floats ≡ true
+      → Passes entry [] (word_count (pieces_in slots) words) 0
+      → (areas_of entry arguments words ≡ all_areas slots words)
+        × Passes entry arguments words floats
+
+  is_passed : (slots : List Slot) (arguments : List Passed)
+      → Matches slots arguments
+      → (words floats : ℕ) → IsPassed slots arguments words floats
+  is_passed [] [] _ _ _ = λ _ last. (refl, last)
+  is_passed (a_scalar it ∷ rest) (Passed.scalar _ ∷ others) (same, later) words floats =
+      let Is = λ (own other : InRegister).
+        IsPassed (a_scalar own ∷ rest) (Passed.scalar other ∷ others) words floats in
+      subst (Is it) same (elim it as (λ own. Is own own) [
+        | word size n ↦ λ holds last.
+            let both = both_true (eqb (low size (word_at entry words)) n) _ holds in
+            let below = is_passed rest others later (words + 1) floats both.1 last in
+            (below.0, (as_equal both.0, below.1))
+        | InRegister.float size n ↦ λ holds last.
+            let both = both_true (eqb (lane size 0 (entry.vector floats)) n) _ holds in
+            let below = is_passed rest others later words (floats + 1) both.1 last in
+            (below.0, (as_equal both.0, below.1))
+      ])
+  is_passed (a_place it ∷ rest) (pointer size count _ after ∷ others) (same, _, later) words
+        floats =
+      λ holds last.
+        let both = both_true (eqb (word_at entry words) it.place.start.address) _ holds in
+        let start : word_at entry words ≡ it.place.start.address = as_equal both.0 in
+        let below = is_passed rest others later (words + 1) floats both.1 last in
+        let is_it =
+          ap (λ a. area a size count (elim after [ none ↦ false | some _ ↦ true ])) start ∙ same in
+        (λ i. is_it i ∷ below.0 i, (subst Fits (sym is_it) it.fits, below.1))
+  is_passed _ _ never _ _ = absurd never
+
+  all_hold : (words : ℕ) (slots : List Slot) (arguments : List Passed)
+      → Matches slots arguments
+      → EachLent (IsSeenIn entry.memory) slots
+      → (k : ℕ)
+      → Holds
+          (area_at (areas_in slots (stack_areas words)) k)
+          entry.memory
+          (found_in entry arguments k)
+  all_hold _ [] [] _ _ = elim [
+    | zero ↦ λ _ _. refl
+    | suc zero ↦ λ _ _. refl
+    | suc (suc _) ↦ λ _ less. absurd (omega only less)
+  ]
+  all_hold words (a_scalar _ ∷ rest) (Passed.scalar _ ∷ others) matches seen =
+      all_hold words rest others matches.1 seen
+  all_hold words (a_place it ∷ rest) (pointer _ _ _ _ ∷ others) matches seen = elim [
+    | zero ↦ holds_alike (area_of it.place) seen.0 matches.1
+    | suc k ↦ all_hold words rest others matches.2 seen.1 k
+  ]
+  all_hold _ _ _ never _ = absurd never
+
+  are_left :
+      (last : List Area) (m : Memory) (contents : ℕ → ℕ → ℕ) (slots : List Slot)
+      (arguments : List Passed)
+      → Matches slots arguments
+      → (k : ℕ) → ((j : ℕ) → contents (k + j) ≡ element (area_at (areas_in slots last) j) m)
+      → Leaves contents arguments k
+      → AreLeft slots arguments m
+  are_left _ _ _ [] [] _ _ _ _ = tt
+  are_left last m contents (a_scalar _ ∷ rest) (Passed.scalar _ ∷ others) matches k same leaves =
+      are_left last m contents rest others matches.1 k same leaves
+  are_left last m contents (a_place it ∷ rest) (pointer size count before after ∷ others) matches k
+        same leaves =
+      let below =
+        are_left last m contents rest others matches.2 (k + 1)
+          λ j. ap contents {x = k + 1 + j} {y = k + suc j} omega ∙ same (suc j) in
+      let here = ap contents {x = k} {y = k + 0} omega ∙ same 0 in
+      let same_count : count ≡ it.place.count = λ i. (matches.0 i).count in
+      (elim after
+          as (λ o.
+            Leaves contents (pointer size count before o ∷ others) k
+            → MayHold it m o × AreLeft rest others m) [
+              | none ↦ λ later. (tt, below later)
+              | some _ ↦ λ both.
+                  (λ index less.
+                      (λ i. sym here i index) ∙ both.0 index (omega only (less, same_count)),
+                    below both.1)
+            ])
+        leaves
+  are_left _ _ _ _ _ never _ _ _ = absurd never
+
+  pub record HasEnded (slots : List Slot) (arguments : List Passed) (result : Option InRegister)
+      (s : Registers) (m : Memory) : Type 0 where
+    pub saves : saved s ≡ saved (registers_at entry)
+    pub returns : Returns result s
+    pub leaves : AreLeft slots arguments m
+
+  pub is_covered :
+      {code : List Instruction} {result : Option InRegister} (slots : List Slot)
+      (arguments : List Passed)
+      → Matches slots arguments
+      → Computes code arguments result
+      → AllClear slots
+      → ((r : Register) → entry.general r < 2 ^ 64)
+        × ((index : ℕ) → entry.vector index < 2 ^ 512)
+        × ((index : ℕ) → entry.mask index < 2 ^ 64)
+      → EachLent (IsSeenIn entry.memory) slots
+      → passes entry (pieces_in slots) 0 0 && has_stack entry (pieces_in slots) ≡ true
+      → (Done : Registers → Memory → Type 0) × Runs code
+          (rights_to (areas_of entry (as_passed (pieces_in slots)) 0))
+          Done code
+          (registers_at entry)
+          entry.memory
+        × ((s : Registers) (m : Memory) → Done s m → HasEnded slots arguments result s m)
+  is_covered {code} {result} slots arguments matches computes clear are_words seen checks =
+      let words = word_count (pieces_in slots) 0 in
+      let sp = entry.general rsp in
+      let top = sp + 8 + 8 * (words - 6) in
+      let both = both_true (passes entry (pieces_in slots) 0 0) _ checks in
+      let c = both_true (eqb (sp % 16) 8 && leb 1024 sp && ltb top (2 ^ 63)) _ both.1 in
+      let b = both_true (eqb (sp % 16) 8 && leb 1024 sp) (ltb top (2 ^ 63)) c.0 in
+      let a = both_true (eqb (sp % 16) 8) (leb 1024 sp) b.0 in
+      let has_room : 1024 ≤ sp = grind only a.1 in
+      let is_low : top < 2 ^ 63 = grind only b.1 in
+      let (same, passing) =
+        is_passed slots arguments matches 0 0 both.0
+          (as_equal a.0, has_room, (omega only is_low, omega only is_low)) in
+      let last = stack_areas words in
+      let off_stack =
+        each_place _ (λ it. IsClearOf (area_of it.place) last)
+          (λ it is_off. elim [
+            | zero ↦
+                λ _ _ here there. grind only (is_off, has_room, here.0, here.1, there.0, there.1)
+            | suc zero ↦ λ _ _ here there. grind only (is_off, here.0, here.1, there.0, there.1)
+            | suc (suc k) ↦ clear_of_none (area_of it.place) k
+          ])
+          slots c.1 in
+      let stack_apart : AreApart last =
+        one_more [ on_stack entry words ]
+          (elim [
+            | zero ↦ λ _ _ here there. omega only (has_room, here.1, there.0)
+            | suc k ↦ clear_of_none (frame entry) k
+          ])
+          (one_more [] (clear_of_none (on_stack entry words))
+            λ _ _ _ _ inside _. absurd (omega only inside.1)) in
+      let areas = areas_of entry arguments 0 in
+      let is_entry : IsEntry entry arguments = record {
+        are_words = are_words.0;
+        are_vectors = are_words.1;
+        are_masks = are_words.2;
+        passes = passing;
+        are_apart = subst AreApart (sym same) (all_apart last slots clear off_stack stack_apart);
+        holds =
+            subst
+              (λ list. (k : ℕ) → Holds (area_at list k) entry.memory (found_in entry arguments k))
+              (sym same) (all_hold words slots arguments matches seen);
+      } in
+      let Done = λ (s : Registers) (m : Memory).
+        IsExit entry arguments result s λ k. element (area_at areas k) m in
+      (Done,
+        subst (λ list. Runs code (rights_to list) Done code (registers_at entry) entry.memory)
+          (same ∙ sym (own_areas slots 0 0 both.0)) (computes.runs entry is_entry),
+        λ _ m exits. record {
+          saves = exits.0;
+          returns = exits.1;
+          leaves =
+              are_left last m (λ k. element (area_at areas k) m) slots arguments matches 0
+                (λ j. let index : 0 + j ≡ j = omega in λ i. element (area_at (same i) (index i)) m)
+                exits.2;
+        })

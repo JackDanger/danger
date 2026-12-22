@@ -1,0 +1,130 @@
+-- Files that reach for a page they lack. Linux grows the stack for one, so that step is no crash.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.linux.specs.Executable use IsExecutableOf
+from Rattle.linux.specs.Rights use HasRights, translates
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, advance, after_steps, elf_with, in_world, loaded, main_thread
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use
+    WhenLoaded, compiled, is_reached, runs_as, when_loaded
+from RattleBehaviorTests.OneCall use HarmlessCall
+from RattleLanguage.Options use all, is_some
+from X86.Base.Bits use toNat
+from X86.Init use ◌==◌
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.State.Translation use Access-isUser, AccessKind, eqAccessKind
+from X86User.Abi.Elf use File
+from X86User.Linux.Interface use interface
+from X86User.Linux.Kernel use linux
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use lookup
+from X86User.Machine.UserMachine use Thread, Threads-get, seenBy, space
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev stores_to_nothing : File
+stores_to_nothing = elf_with [ 0x88, 0x00 ]  -- mov [rax], al
+
+-- sub rsp, 2^20; push rax; jmp .
+abbrev grows_its_stack : File
+grows_its_stack = elf_with [ 0x48, 0x81, 0xec, 0, 0, 0x10, 0, 0x50, 0xeb, 0xfe ]
+
+abbrev lacks_right : Machine → Thread interface State → Bool
+lacks_right machine (Thread.running _ _ (Prog.ask (Req.translate address access) _)) =
+    let own = space linux (seenBy linux machine main_thread) in
+    Access-isUser access
+    && not (access.kind == AccessKind.execute)
+    && not (is_some (lookup own access.kind (toNat address)))
+lacks_right _ _ = false
+
+abbrev is_stopped : Machine → Bool
+is_stopped machine = lacks_right machine (Threads-get machine.threads main_thread)
+
+abbrev steps_to_stop : Machine → (most : ℕ) → ℕ
+steps_to_stop _ zero = 0
+steps_to_stop machine (suc most) =
+    cond (is_stopped machine) 0 (suc (steps_to_stop (advance main_thread machine).1 most))
+
+abbrev Stops : Machine → Type 0
+Stops first = is_stopped (after_steps first (steps_to_stop first 40)) ≡ true
+
+store_stops : WhenLoaded (loaded stores_to_nothing) Stops
+unfolding x86_user-specs-Proofs-Unfold-all advance
+store_stops = refl
+
+push_stops : WhenLoaded (loaded grows_its_stack) Stops
+unfolding x86_user-specs-Proofs-Unfold-all advance
+push_stops = refl
+
+abbrev is_past_push : Thread interface State → Bool
+is_past_push (Thread.ready registers) = eqb (toNat registers.rip) (0x400000 + 120 + 8)
+is_past_push _ = false
+
+-- Each is followed by `jmp .`. The code's page can't be written, and the next one is free.
+abbrev other_forms : List (List ℕ)
+other_forms = [
+  [ 0xb1, 1, 0xf3, 0xaa ],  -- mov cl, 1; rep stosb
+  [ 0xb1, 1, 0xbe, 0, 0, 0x40, 0, 0xf3, 0xa4 ],  -- mov cl, 1; mov esi, 0x400000; rep movsb
+  [ 0xb1, 1, 0x48, 0x89, 0xe7, 0xf3, 0xa4 ],  -- mov cl, 1; mov rdi, rsp; rep movsb
+  [ 0, 4, 0x25, 0, 0, 0x40, 0 ],  -- add [0x400000], al
+  [ 0xd0, 0x24, 0x25, 0, 0, 0x40, 0 ],  -- shl byte [0x400000], 1
+  [ 0x0f, 0xb0, 0x0c, 0x25, 0, 0, 0x40, 0 ],  -- cmpxchg [0x400000], cl
+  [ 0xf0, 0x0f, 0xb0, 0x0c, 0x25, 0, 0, 0x40, 0 ],  -- lock cmpxchg [0x400000], cl
+  [ 0x48, 0x8b, 4, 0x25, 0xfc, 0x0f, 0x40, 0 ],  -- mov rax, [0x400ffc]
+  [ 0x0f, 0x10, 4, 0x25, 0xf8, 0x0f, 0x40, 0 ],  -- movups xmm0, [0x400ff8]
+  [ 0xc5, 0xfe, 0x6f, 4, 0x25, 0xf0, 0x0f, 0x40, 0 ],  -- vmovdqu ymm0, [0x400ff0]
+  [ 0x0f, 0xae, 0x38 ],  -- clflush [rax]
+]
+
+abbrev stops : Option Machine → Bool
+stops (some first) = is_stopped (after_steps first (steps_to_stop first 60))
+stops none = false
+
+other_forms_stop :
+    all (λ code. stops (loaded (elf_with (code ++ [ 0xeb, 0xfe ])))) other_forms ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all advance
+other_forms_stop = refl
+
+abbrev any_below : ℕ → (ℕ → Bool) → Bool
+any_below zero _ = false
+any_below (suc limit) test = cond (test limit) true (any_below limit test)
+
+abbrev GoesOn : Machine → Type 0
+GoesOn first =
+    any_below 120 (λ time. is_past_push (Threads-get (after_steps first time).threads main_thread))
+    ≡ true
+
+push_goes_on : WhenLoaded (loaded grows_its_stack) GoesOn
+unfolding x86_user-specs-Proofs-Unfold-all advance
+push_goes_on = refl
+
+has_no_rights : (machine : Machine) (thread : Thread interface State)
+    → Threads-get machine.threads main_thread ≡ thread
+    → lacks_right machine thread ≡ true
+    → ¬ HasRights linux machine
+has_no_rights machine (Thread.running saved delayed (Prog.ask (Req.translate address access) _))
+      same lacks has =
+    grind_qf only (lacks,
+      has main_thread saved delayed _ address access same translates (grind_qf only lacks)
+        λ runs. grind_qf only (lacks, ap (λ kind. kind == AccessKind.execute) runs))
+has_no_rights _ _ _ never _ = false≢true never
+
+stopping_is_wrong : (call : HarmlessCall) (file : File)
+    → WhenLoaded (loaded file) Stops
+    → ¬ IsExecutableOf (compiled call) file
+stopping_is_wrong call file stops claim =
+    let (first, found, has_stopped) = when_loaded (loaded file) Stops stops in
+    let time = steps_to_stop first 40 in
+    has_no_rights (after_steps first time) _ refl has_stopped
+      ((runs_as call file first found claim).has_rights _ (is_reached call first time))
+
+storing_is_wrong : (call : HarmlessCall) → ¬ IsExecutableOf (compiled call) stores_to_nothing
+storing_is_wrong call = stopping_is_wrong call stores_to_nothing store_stops
+
+growing_is_wrong : (call : HarmlessCall) → ¬ IsExecutableOf (compiled call) grows_its_stack
+growing_is_wrong call = stopping_is_wrong call grows_its_stack push_stops

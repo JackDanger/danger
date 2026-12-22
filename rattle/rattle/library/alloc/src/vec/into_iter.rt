@@ -1,0 +1,197 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use super::Vec;
+use super::gap::{drop_run, run};
+use core::iter::FusedIterator;
+use core::marker::Model;
+use core::ops::{DerefSlice, DerefSliceMut};
+use core::slot::{self, Slot};
+use crate::alloc::{Allocator, Global};
+
+/// Moves the elements out of a vector. A contract sees those that it has left.
+pub struct IntoIter<T, A: Allocator = Global> {
+    slots: Vec<Slot<T>, A>,
+    start: usize,
+
+    ghost is_run: { specs.runs.IsRun slots start (length slots) },
+}
+
+impl<T, A: Allocator> Model for IntoIter<T, A> {
+    ghost Value = { List T };
+    ghost IntoIter = { λ slots start. specs.runs.run slots start (length slots) };
+}
+
+impl<T, A: Allocator> IntoIter<T, A> {
+    #[inline]
+    pub(super) fn new(elements: Vec<T, A>) -> IntoIter<T, A>
+        ensures { result ≡ elements }
+    {
+        IntoIter { slots: elements.into_slots(), start: 0 }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T]
+        ensures { result.now ≡ self.now }
+    {
+        run(self.slots.deref(), self.start, self.slots.len())
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T]
+        ensures before { result.old ≡ self.old }
+        ensures after { self.new ≡ result.new }
+    {
+        slot::values_mut(self.slots.deref_mut().split_at_mut(self.start).1)
+    }
+
+    #[inline]
+    fn drop_front(&mut self, count: usize)
+    where
+        T: Drop,
+        ensures { self.new ≡ drop count self.old }
+    {
+        let start = self.start;
+        self.start = start + count.min(self.slots.len() - start);
+        drop_run(self.slots.deref_mut(), start, self.start);
+    }
+
+    #[inline]
+    fn drop_back(&mut self, count: usize)
+    where
+        T: Drop,
+        ensures { self.new ≡ take (length self.old - count) self.old }
+    {
+        let len = self.slots.len();
+        let end = len - count.min(len - self.start);
+        drop_run(self.slots.deref_mut(), end, len);
+        self.slots.set_slot_count(end);
+    }
+}
+
+impl<T: Clone, A: Allocator + Copy> Clone for IntoIter<T, A> {
+    ghost is_clone = { specs.clone.AreClones T-Clone.is_clone };
+
+    fn clone(&self) -> IntoIter<T, A> {
+        let left = self.as_slice();
+        let mut copy = Vec::with_capacity_in(left.len(), *self.slots.allocator());
+        copy.extend_from_slice(left);
+        IntoIter::new(copy)
+    }
+}
+
+impl<T> Default for IntoIter<T> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    fn default() -> IntoIter<T> {
+        IntoIter::new(Vec::new())
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop, A: Allocator + Drop> Drop for IntoIter<T, A> {
+    ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if {
+            specs.vec.All self (T-Drop.drop-total_if this-call)
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+            × ((alloc : A) → A-Drop.drop-total_if this-call alloc)
+        }
+        panics_only_if {
+            specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+            ⊎ ((alloc : A) × A-Drop.drop-allows this-call alloc panic)
+        }
+        spec defaults {
+            record {
+                ends = λ bounds. (λ _ x _. (bounds.0).0 x, bounds.1.0, (bounds.1.1.0).0);
+                panics = λ cause. elim cause [
+                    | inl it ↦ inl (inl (it.1, it.3))
+                    | inr more ↦ elim more [ inl it ↦ inr (inl it) | inr it ↦ inr (inr (inl (inl it))) ]
+                ];
+            }
+        }
+    {
+        let end = self.slots.len();
+        drop_run(self.slots.deref_mut(), self.start, end);
+        self.slots.set_slot_count(0);
+        self.start = 0;
+    }
+}
+
+impl<T, A: Allocator> Iterator for IntoIter<T, A> {
+    type Item = T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.start == self.slots.len() {
+            return None;
+        }
+        let value = self.slots[self.start].take();
+        self.start += 1;
+        Some(value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.slots.len() - self.start;
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, index: usize) -> Option<T>
+    where
+        T: Drop,
+    {
+        self.drop_front(index);
+        self.next()
+    }
+
+    #[inline]
+    fn count(self) -> usize
+    where
+        Self: Drop,
+    {
+        self.len()
+    }
+}
+
+impl<T, A: Allocator> FusedIterator for IntoIter<T, A> {}
+
+impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLast };
+    ghost remaining_back = { specs.remaining.from_last λ it. it };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        if self.start == self.slots.len() {
+            return None;
+        }
+        Some(unsafe { Vec::remove_last(&mut self.slots) }.take())
+    }
+
+    #[inline]
+    fn nth_back(&mut self, index: usize) -> Option<T>
+    where
+        T: Drop,
+    {
+        self.drop_back(index);
+        self.next_back()
+    }
+}
+
+impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.slots.len() - self.start
+    }
+}

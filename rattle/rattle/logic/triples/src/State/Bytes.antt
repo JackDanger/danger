@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine's side of the bytes and their history.
+
+mod Bytes {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌
+from RattleAssertions.Ghost {𝓁} use each_below, slots
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Shares use Piece, Share, half, whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleLanguage.Bytes use in_range, overwrite, range
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Value use BlockId, Byte, uninit
+from RattleMachine.History use Access, History, Location, Message, View, collide
+from RattleMemory.Memory use Block, Memory, ThreadId, has_address
+from RattleTriples.Memory {𝓁} use Machine, over
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Stored : Type 0 where
+  absent : Stored
+  stored : Byte → (writable : Bool) → Stored
+
+abbrev pub Contents : Type 0
+Contents = (block address : ℕ) → Stored
+
+abbrev pub stored_in : Option Block → (address : ℕ) → Stored
+stored_in none _ = absent
+stored_in (some it) a = cond (has_address it a) (stored (it.contents a) it.writable) absent
+
+abbrev pub contents_of : Memory → Contents
+contents_of memory b = stored_in (get_elem? memory b)
+
+-- Nobody gets the whole of a read-only byte.
+abbrev pub share_of : (writable : Bool) → Share
+share_of writable = cond writable whole (half whole)
+
+-- What is left of a byte's cells when threads have all that they can.
+abbrev pub kept_piece : Stored → ℕ → Piece (Option Byte)
+kept_piece absent _ = some (whole, none)
+kept_piece (stored x writable) zero = some (half (share_of writable), some x)
+kept_piece (stored _ writable) (suc _) = cond writable none (some (half whole, none))
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  abbrev pub values_state : Contents → Assertion
+  values_state c = M.bytes.owns λ b a. kept_piece (c b a)
+
+-- Memory without its contents, which no load or store changes.
+abbrev pub shape : Block → Block
+shape it = record it { contents = λ _. uninit }
+
+abbrev pub Shapes : Type 0
+Shapes = BlockId → Option Block
+
+abbrev pub shape_of : Option Block → Option Block
+shape_of none = none
+shape_of (some it) = some (shape it)
+
+abbrev pub shapes : Memory → Shapes
+shapes memory b = shape_of (get_elem? memory b)
+
+-- The machine went from one history to the other.
+pub record Extends (old new : History) : Type 0 where
+  pub longer : length old.accesses ≤ length new.accesses
+  pub accesses :
+      (k : ℕ) → k < length old.accesses → get_elem? new.accesses k ≡ get_elem? old.accesses k
+  -- A location's messages change only by an access to it.
+  pub messages : (l : Location)
+      → 0 < l.addresses.size
+      → ((k : ℕ) (a : Access)
+          → length old.accesses ≤ k
+          → get_elem? new.accesses k ≡ some a
+          → collide l a.location ≡ false)
+      → new.messages l ≡ old.messages l
+  pub fenced : old.fenced ⊆ new.fenced
+  pub woken : (address : ℕ) → old.woken address ⊆ new.woken address
+
+abbrev pub left_pieces : ℕ → Share → Bool → ℕ → ℕ → Piece Bool
+left_pieces n q writes _ k = cond (eqb n k) (some (q, writes)) none
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  -- Access n has left a piece of its cells with the machine.
+  abbrev pub recorded : ℕ → Option Access → Assertion
+  recorded n none = emp
+  recorded n (some a) = exists λ q. over M.accesses a.location (left_pieces n q a.writes)
+
+  unfoldable pub log_state : List Access → Assertion
+  log_state accesses = each_below (length accesses) λ k. recorded k (get_elem? accesses k)
+
+  abbrev pub extended_by : History → ℕ → Lift {0, 𝓁 + 1} History → Assertion
+  extended_by h _ old = truth (Extends old.lower h)
+
+  unfoldable pub snapshots_state : History → Assertion
+  snapshots_state h = exists (slots M.snapshots (extended_by h) emp)
+
+-- V has only accesses that have happened.
+abbrev pub Bounded : View → ℕ → Type 0
+Bounded V n = (k : ℕ) → V k ≡ true → k < n
+
+-- Memory holds the latest message, which a logged access wrote.
+abbrev pub IsLatest : Contents → List Access → Location → List Message → Type 0
+IsLatest c accesses l [] = Unit {0}
+IsLatest c accesses l (m ∷ _) =
+    ((a : ℕ)
+      → in_range l.addresses a ≡ true
+      → c l.block a ≡ stored (m.bytes (a - l.addresses.start)) true)
+    × (write : Access) × (get_elem? accesses m.access ≡ some write)
+    × (collide write.location l ≡ true)
+    × (overwrite (range 0 l.addresses.size) m.bytes (λ _. uninit) ≡ m.bytes)
+
+pub record Coherent (c : Contents) (h : History) : Type 0 where
+  pub views : (t : ThreadId) → Bounded (h.views t) (length h.accesses)
+  pub fenced : Bounded h.fenced (length h.accesses)
+  pub released :
+      (l : Location) → All (λ (m : Message). Bounded m.view (length h.accesses)) (h.messages l)
+  pub latest : (l : Location) → IsLatest c h.accesses l (h.messages l)
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  unfoldable pub bytes_state : Contents → History → Assertion
+  bytes_state c h = given (Coherent c h) (values_state c ∗ log_state h.accesses ∗ snapshots_state h)

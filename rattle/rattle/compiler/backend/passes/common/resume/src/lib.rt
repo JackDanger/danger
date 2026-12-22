@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a coroutine as a plain function, so that the optimizers needn't know of labels.
+//!
+//! A coroutine means one copy of the rest of its body for each label. Here the labels share those
+//! copies, so `label 0; a; label 1; b; label 2; c` becomes:
+//!
+//! ```text
+//! '2: {
+//!     '1: {
+//!         '0: { match tag { 0 => break '0, 1 => break '1, 2 => break '2 } }
+//!         a
+//!     }
+//!     b
+//! }
+//! c
+//! ```
+//!
+//! A block or a branch with a label in it is cut up in the same way. Nothing can jump into a loop, so
+//! the rest of a turn is a copy, which goes on to the loop. A statement gets at most one more copy for
+//! each loop around it.
+//!
+//! A coroutine's `drop` is written again too, so that its arms share the drops that they end in.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.mir.specs.Bodies use body_of };
+ghost { from Rattle.mir.specs.Items use function_of };
+ghost { from Rattle.mir.specs.Types.Items.ItemFunction use Function };
+ghost { from Rattle.mir.types use item-Entry as Entry };
+ghost { from Rattle.resume.specs.Running use RunAlike, RunsAs };
+ghost { from RattleDenotation.Expressions use Locals };
+ghost { from RattleLemmas.Options use IfSome };
+
+mod labels;
+mod pieces;
+mod shift;
+mod tails;
+
+use limits::MAX_SPECIALIZED_LABELS;
+use mir::{Body, BodyBuf, Entry, Function, PackedFunction, Place, Rvalue, Statement, Ty};
+use std::marker::Model;
+
+/// A shorter `drop` has too little to share.
+const LEAST_SHARED_BYTES: usize = 256;
+
+#[derive(Drop)]
+pub struct Coroutine<'a> {
+    written: &'a PackedFunction,
+    plain: PackedFunction,
+    ghost invariant: {
+        RunsAs (function_of plain) (function_of written.now)
+    },
+}
+
+impl<'a> Model for Coroutine<'a> {
+    ghost Value = { Function };
+
+    ghost Coroutine = {
+        λ written plain. written.now
+    };
+}
+
+impl<'a> Coroutine<'a> {
+    /// `None` unless it is a coroutine, or a `drop` that gets much shorter. Also if it is too large, or has
+    /// a label that it can't resume at.
+    pub fn new(written: &'a PackedFunction) -> Option<Self> {
+        let plain = as_plain(&written.get())?;
+        Some(Coroutine { written, plain })
+    }
+
+    /// As it was written, and as a plain function.
+    #[total]
+    pub fn forms(&self) -> (&PackedFunction, &PackedFunction)
+        ensures { RunsAs (function_of result.1.now) (function_of result.0.now) }
+    {
+        (self.written, &self.plain)
+    }
+}
+
+/// `None` in the same cases as `Coroutine::new`.
+pub fn as_plain(function: &Function<'_>) -> Option<PackedFunction>
+    ensures { IfSome result λ it. RunsAs (function_of it) (function_of function.now) }
+{
+    let Entry::Resume(place, tag, label_count) = &function.entry else {
+        return as_shorter_drop(function);
+    };
+    if *label_count > MAX_SPECIALIZED_LABELS {
+        return None;
+    }
+    let source = Place {
+        pointer: place.pointer,
+        ty: place.ty,
+        projections: place.projections.clone(),
+    };
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(*tag, Rvalue::Load(source)));
+    body.append(&mut labels::dispatch(*tag, *label_count, function.body.clone())?);
+    Some(PackedFunction::restarted(function, &body.as_body()))
+}
+
+fn as_shorter_drop(function: &Function<'_>) -> Option<PackedFunction>
+    requires { function.now.entry ≡ Entry.Start }
+    ensures { IfSome result λ it. RunsAs (function_of it) (function_of function.now) }
+{
+    let bytes = function.body.byte_len();
+    if bytes < LEAST_SHARED_BYTES || !is_like_a_drop(function) {
+        return None;
+    }
+    let body = with_shared_tails(function.body.clone())?;
+    if body.as_body().byte_len() / 3 > bytes / 4 {
+        return None;
+    }
+    Some(PackedFunction::restarted(function, &body.as_body()))
+}
+
+/// It takes a pointer, loads a state, and gives nothing.
+fn is_like_a_drop(function: &Function<'_>) -> bool {
+    function.parameters.len() == 1
+        && matches!(function.result, Ty::Unit)
+        && matches!(function.body.clone().next(), Some(Statement::Assign(_, Rvalue::Load(_))))
+}
+
+/// `None` unless the body is one statement and then a switch.
+fn with_shared_tails(mut body: Body<'_>) -> Option<BodyBuf>
+    ensures { IfSome result λ it. (locals : Locals) → RunAlike locals (body_of it) (body_of body) }
+{
+    let first = body.next()?;
+    let Statement::Switch(test, arms, last) = body.next()? else {
+        return None;
+    };
+    if !body.is_empty() {
+        return None;
+    }
+    let mut code = BodyBuf::new();
+    code.push(&first);
+    code.append(&mut tails::share_tails(test, arms, last)?);
+    Some(code)
+}

@@ -1,0 +1,104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A buffer that the middle machine guards does not fault.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay, Wp, is_steady, range_of
+from Rattle.linux.specs.Lemmas.Follows.Relation use steady_is_present
+from Rattle.linux.specs.Lemmas.Follows.Rules use own_task, wp_bind, wp_get, wp_pure, wp_when
+from Rattle.linux.specs.Lemmas.Follows.Scene use Local, Scene, Sees, Setup, pages_in
+from Rattle.linux.specs.Lemmas.Follows.Space use in_task_size, layout_has_pages, right_is_present
+from Rattle.x86_processor.specs.Lemmas.User.Matches use has_right
+from RattleLanguage.Bytes use in_range
+from RattleThreads.Runs use is_being_filled
+from X86.Base.Bits use ofNat, toNat
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Linux.Mm.PageRange use pagesFor
+from X86User.Linux.Mm.Pages use MmState-bufferMustFault, MmState-mustFault
+from X86User.Linux.Mm.UserCopy use failIfFaults, splitByPage
+from X86User.Linux.Monad use getMm
+from X86User.Machine.AddressSpace use Buffer
+from std.Bool use Bool, false, false≢true, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+keeps_no_image : {A B : Type 0} (test : B → Bool) (make : A → B) (items : List A)
+    → ((item : A) → test (make item) ≡ false)
+    → List.filter test (List.map make items) ≡ []
+keeps_no_image _ _ [] _ = refl
+keeps_no_image test make (item ∷ rest) fails = rw (fails item) (keeps_no_image test make rest fails)
+
+mod _ {setup : Setup} {slot : ℕ} {local : Local setup} {now : Scene setup}
+    (sees : Sees slot local now) (buffer : Buffer) (guards : Guards setup local.task buffer) where
+  is_granted : (address : ℕ)
+      → in_range (range_of buffer) address ≡ true
+      → has_right (pages_in now) buffer.kind address ≡ true
+  is_granted address inside = elim (guards.1 address inside) [
+    | inl reads ↦
+        ap (λ kind. has_right (pages_in now) kind address) reads.0
+        ∙ steady_is_present now local.id address
+            (ap (λ task. is_steady setup task address) (own_task sees guards.0) ∙ reads.1)
+            sees.sound
+    | inr writes ↦
+        ap (λ kind. has_right (pages_in now) kind address) writes.0
+        ∙ ((sees.sound local.id).fills address (
+            ap (λ task. is_being_filled task address) (own_task sees guards.0)
+            ∙ writes.1)).is_mapped
+  ]
+
+  pub guarded_is_low :
+      (address : ℕ) → in_range (range_of buffer) address ≡ true → address + 4096 < 2 ^ 47
+  guarded_is_low address inside =
+      in_task_size sees.scene.layout address
+        (right_is_present sees.scene.layout buffer.kind address (is_granted address inside))
+
+  abbrev piece : (first size : ℕ) → Buffer
+  piece first size = record { start = ofNat 64 first; size = size; kind = buffer.kind }
+
+  -- An empty piece can't fault, wherever it lies. Any other begins at a byte of the buffer.
+  piece_is_accepted : (first size : ℕ)
+      → toNat buffer.start ≤ first
+      → size ≤ toNat buffer.start + buffer.size - first
+      → MmState-bufferMustFault now.kernel.mm (piece first size) ≡ false
+  unfolding MmState-bufferMustFault MmState-mustFault
+  piece_is_accepted _ zero _ _ = refl
+  piece_is_accepted first (suc _) above does_fit =
+      let inside : in_range (range_of buffer) first ≡ true = grind_qf only (above, does_fit) in
+      let is_exact : toNat (ofNat 64 first) ≡ first =
+        BitVec.toNat_ofNat 64 first ∙ omega (guarded_is_low first inside) in
+      let found =
+        (layout_has_pages sees.scene.layout).looks_up buffer.kind first (is_granted first inside) in
+      rw (is_exact, found) (grind_qf only)
+
+  pub none_is_refused :
+      List.filter (MmState-bufferMustFault now.kernel.mm) (splitByPage buffer) ≡ []
+  unfolding splitByPage
+  none_is_refused =
+      let low = toNat buffer.start in
+      let high = low + buffer.size in
+      let first_in : ℕ → ℕ = λ page. max low (page * 4096) in
+      let size_in : ℕ → ℕ = λ page. min high ((page + 1) * 4096) - first_in page in
+      keeps_no_image (MmState-bufferMustFault now.kernel.mm)
+        (λ page. piece (first_in page) (size_in page))
+        (List.range' (low / 4096) (pagesFor high - low / 4096))
+        λ page. piece_is_accepted (first_in page) (size_in page) omega omega
+
+pub wp_fail_if_faults :
+    {setup : Setup} {slot : ℕ} {Fails : ℕ → Stay setup → Type 0} {stay : Stay setup}
+    {Returns : Unit {0} → Stay setup → Type 0} (buffer : Buffer)
+    → Guards setup stay.local.task buffer
+    → Returns tt stay
+    → Wp slot Returns Fails (failIfFaults buffer) stay
+unfolding failIfFaults getMm
+wp_fail_if_faults buffer guards h = wp_bind _ _ (
+    wp_bind _ _ (
+      wp_get λ _ sees. wp_pure (
+        wp_when _ _
+          (λ refused. absurd (false≢true (
+              ap (λ (parts : List Buffer). not (List.isEmpty parts))
+                (sym (none_is_refused sees buffer guards))
+              ∙ refused)))
+          λ _. h)))

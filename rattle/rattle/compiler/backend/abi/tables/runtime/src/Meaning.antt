@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime's language means, as weakest preconditions. Each says that the code ends, and
+-- does nothing wrong, whatever other threads do to the cache.
+
+from Prim.Native.Nat use bit_and, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Range, end_of
+from RattleLanguage.Limits use CompilationConfig
+from RattleTableRuntime.Language use
+    Comparison, Direction, Expression, Limit, Name, Statement, Variable, assign, at_most,
+    atomic_exchange, atomic_read, attempt, below, built_in, cache_size, cache_start, compare,
+    configured, count_to, entry, equal, fixed, if_else, invoke, literal, masked, maximum, minus,
+    mixed, no_room, no_value, operation, overflow, past, plus, quotient, remainder, return, scratch,
+    set_scratch, skip, slots, target, times, type_depth, unequal, variable, words, ◌⨾◌
+from RattleTableRuntime.Protocol use Grows, IsCache, mix, word_of
+from RattleTableRuntime.Scratch use function_frame, item_frame, scratch_words
+from RattleTables.Encoding use HasUnit, IsLinked, Leads
+from RattleTables.Executable use Executable
+from RattleTables.Stored use Tables
+from RattleTables.Table use slot_at, word_at
+from RattleTables.View use Extends
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- What stays the same during one call of the runtime.
+pub record Caller : Type 1 where
+  pub executable : Executable
+  pub is_linked : IsLinked executable
+  pub word : (address : ℕ) → Option ℕ  -- those that the caller lets it read
+  pub scratch_address : ℕ
+  pub scratch_fits : scratch_address < 2 ^ 47
+  pub is_trying : Bool  -- within an `attempt`
+  pub MayAbort : Type 0
+  pub MayRunOut : Type 0  -- MIR is reserving room for a table
+
+abbrev pub limits_of : Executable → CompilationConfig
+limits_of executable = executable.program.declarations.limits
+
+abbrev pub value_of_limit : CompilationConfig → Limit → ℕ
+value_of_limit limits type_depth = limits.max_type_depth
+
+pub record InScratch (caller : Caller) (index : ℕ) : Type 0 where
+  pub is_below : index < scratch_words
+
+abbrev pub InFunctionFrame : (index : ℕ) → Type 0
+InFunctionFrame index = function_frame ≤ index × index < item_frame
+
+-- An attempt leaves the function's frame alone, so its caller still has that if it fails.
+pub record CanWrite (caller : Caller) (index : ℕ) : Type 0 where
+  pub is_below : index < scratch_words
+  pub if_trying : InFunctionFrame index → caller.is_trying ≡ false
+
+pub record Memory : Type 0 where
+  pub tables : Tables
+  pub scratch_word : (index : ℕ) → ℕ
+
+abbrev pub Variables : Type 0
+Variables = List ℕ
+
+abbrev pub value_of : Variable → Variables → ℕ
+value_of _ [] = 0
+value_of zero (first ∷ _) = first
+value_of (suc number) (_ ∷ rest) = value_of number rest
+
+abbrev pub with_value : Variable → ℕ → Variables → Variables
+with_value zero n [] = [ n ]
+with_value zero n (_ ∷ rest) = n ∷ rest
+with_value (suc number) n [] = 0 ∷ with_value number n []
+with_value (suc number) n (first ∷ rest) = first ∷ with_value number n rest
+
+abbrev pub Assertion : Type 1
+Assertion = Variables → Memory → Type 0
+
+abbrev pub Postcondition : Type 1
+Postcondition = (result : ℕ) → Memory → Type 0
+
+abbrev pub address_of : Direction → (base index : ℕ) → ℕ
+address_of words = word_at
+address_of slots = slot_at
+
+abbrev pub Holds : Comparison → ℕ → ℕ → Type 0
+Holds equal a b = a ≡ b
+Holds unequal a b = ¬ (a ≡ b)
+Holds below a b = a < b
+Holds at_most a b = a ≤ b
+
+abbrev pub Fails : Comparison → ℕ → ℕ → Type 0
+Fails equal a b = ¬ (a ≡ b)
+Fails unequal a b = a ≡ b
+Fails below a b = b ≤ a
+Fails at_most a b = b < a
+
+-- A sum or product may wrap along the way, but has to fit a word where it is used as a number.
+abbrev pub Fitting : Expression → (ℕ → Type 0) → ℕ → Type 0
+Fitting (operation plus _ _) Then n = n < 2 ^ 64 × Then n
+Fitting (operation times _ _) Then n = n < 2 ^ 64 × Then n
+Fitting (past _ _) Then n = n < 2 ^ 64 × Then n
+Fitting _ Then n = Then n
+
+mod _ (counter : Variable) (Limit : (ℕ → Type 0) → Assertion) (Body : Assertion → Assertion)
+    (Next : Assertion) where
+  abbrev pub Repeats : (left done : ℕ) → Assertion
+  Repeats zero done variables memory =
+      let now = with_value counter done variables in
+      Limit (λ limit. (limit ≡ done) × Next now memory) now memory
+  Repeats (suc left) done variables memory =
+      let now = with_value counter done variables in
+      Limit
+        (λ limit.
+          done < limit
+          × Body
+              (λ later after. (value_of counter later ≡ done) × Repeats left (suc done) later after)
+              now memory)
+        now memory
+
+  pub record Loops (variables : Variables) (memory : Memory) : Type 0 where
+    pub count : ℕ
+    pub repeats : Repeats count 0 variables memory
+
+abbrev pub IsWordOf : Range → (address : ℕ) → Type 0
+IsWordOf part address = part.start ≤ address × address + 8 ≤ end_of part
+
+mod _ (caller : Caller) where
+  pub data HasWord (memory : Memory) (address n : ℕ) : Type 0 where
+    in_cache : memory.tables.view.word address ≡ some n → HasWord memory address n
+    in_caller : caller.word address ≡ some n → HasWord memory address n
+    in_scratch : (index : ℕ)
+        → InScratch caller index
+        → address ≡ word_at caller.scratch_address index
+        → memory.scratch_word index ≡ n
+        → HasWord memory address n
+
+  abbrev pub IsCacheWord : (address : ℕ) → Type 0
+  IsCacheWord address =
+      (IsWordOf caller.executable.shortcut_words address ⊎ IsWordOf caller.executable.cache address)
+      × (address % 8 ≡ 0)
+
+  -- The proof may name a table as it reads.
+  pub record Reads (memory : Memory) (address : ℕ) (Then : Postcondition) : Type 0 where
+    pub is_inside : IsCacheWord address
+    pub goes_on : (tables : Tables)
+        → Grows caller.is_linked memory.tables tables
+        → (after : Tables) × Grows caller.is_linked tables after
+          × ((other : ℕ)
+              → word_of caller.executable after other ≡ word_of caller.executable tables other)
+          × Then (word_of caller.executable tables address) (record memory { tables = after })
+
+  pub record Exchanges (memory : Memory) (address expected new : ℕ) (Then : Postcondition)
+      : Type 0 where
+    pub is_inside : IsCacheWord address
+    pub fails : (tables : Tables)
+        → Grows caller.is_linked memory.tables tables
+        → ¬ (word_of caller.executable tables address ≡ expected)
+        → Then (word_of caller.executable tables address) (record memory { tables = tables })
+    pub succeeds : (tables : Tables)
+        → Grows caller.is_linked memory.tables tables
+        → word_of caller.executable tables address ≡ expected
+        → new < 2 ^ 64
+        → (after : Tables) × Grows caller.is_linked tables after
+          × ((other : ℕ)
+              → word_of caller.executable after other
+                ≡ cond (eqb other address) new (word_of caller.executable tables other))
+          × Then expected (record memory { tables = after })
+
+  mod _ (variables : Variables) (memory : Memory) where
+    abbrev pub Computes : Expression → (ℕ → Type 0) → Type 0
+    Computes (variable number) Then = Then (value_of number variables)
+    Computes (literal n) Then = Then n
+    Computes (operation plus left right) Then = Computes left λ a. Computes right λ b. Then (a + b)
+    Computes (operation times left right) Then = Computes left λ a. Computes right λ b. Then (a * b)
+    Computes (operation mixed left right) Then =
+        Computes left λ a. Computes right λ b. Then (mix a b)
+    Computes (operation minus left right) Then =
+        Computes left (Fitting left λ a. Computes right (Fitting right λ b. b ≤ a × Then (a - b)))
+    Computes (operation quotient left right) Then =
+        Computes left (Fitting left λ a. Computes right (Fitting right λ b. 0 < b × Then (a / b)))
+    Computes (operation remainder left right) Then =
+        Computes left (Fitting left λ a. Computes right (Fitting right λ b. 0 < b × Then (a % b)))
+    Computes (operation masked left right) Then =
+        Computes left (Fitting left λ a. Computes right (Fitting right λ b. Then (bit_and a b)))
+    Computes (operation maximum left right) Then =
+        Computes left (Fitting left λ a. Computes right (Fitting right λ b. Then (max a b)))
+    Computes (fixed direction base index) Then =
+        Computes base
+          λ a. Computes index λ i. (n : ℕ) × HasWord memory (address_of direction a i) n × Then n
+    Computes (entry base index) Then =
+        Computes base
+          λ a. Computes index λ i. (n : ℕ) × HasUnit caller.executable (a + 2 * i) n × Then n
+    Computes (target base index) Then =
+        Computes base
+          λ a. Computes index λ i. (n : ℕ) × Leads caller.executable (a + 2 * i) (some n) × Then n
+    Computes (past base index) Then = Computes base λ a. Computes index λ i. Then (a + 2 * i)
+    Computes built_in Then = Then caller.executable.built_in_address
+    Computes overflow Then = Then caller.executable.overflow_address
+    Computes scratch Then = Then caller.scratch_address
+    Computes cache_start Then = Then caller.executable.cache.start
+    Computes cache_size Then = Then caller.executable.cache.size
+    Computes (configured which) Then = Then (value_of_limit (limits_of caller.executable) which)
+
+    abbrev pub Gives : Expression → (ℕ → Type 0) → Type 0
+    Gives expression Then = Computes expression (Fitting expression Then)
+
+    abbrev pub GiveAll : List Expression → (List ℕ → Type 0) → Type 0
+    GiveAll [] Then = Then []
+    GiveAll (first ∷ rest) Then = Gives first λ n. GiveAll rest λ others. Then (n ∷ others)
+
+  abbrev pub with_scratch : (index n : ℕ) → Memory → Memory
+  with_scratch index n memory = record memory {
+    scratch_word = λ other. cond (eqb other index) n (memory.scratch_word other);
+  }
+
+  -- `Try may_fail` is a call that reaches `no_value` only if `may_fail` is true.
+  pub record Attempts (Try : Bool → Name → List ℕ → Memory → Postcondition → Type 0) (name : Name)
+      (arguments : List ℕ) (memory : Memory) (Return : Postcondition) : Type 0 where
+    pub may_fail : Bool
+    pub is_cache : IsCache caller.is_linked memory.tables
+    pub runs : Try may_fail name arguments memory Return
+    pub recovers :
+        may_fail ≡ true
+        → (after : Memory) → IsCache caller.is_linked after.tables
+        → Extends memory.tables.view after.tables.view
+        → ((index : ℕ)
+            → InFunctionFrame index
+            → after.scratch_word index ≡ memory.scratch_word index)
+        → Return 0 after
+
+  mod _ (Call : Name → List ℕ → Memory → Postcondition → Type 0)
+      (Try : Bool → Name → List ℕ → Memory → Postcondition → Type 0) (Return : Postcondition) where
+    abbrev pub Runs : Statement → (Next : Assertion) → Assertion
+    Runs skip Next now memory = Next now memory
+    Runs (first ⨾ rest) Next now memory = Runs first (Runs rest Next) now memory
+    Runs (assign to value) Next now memory =
+        Gives now memory value λ n. Next (with_value to n now) memory
+    Runs (set_scratch index value) Next now memory =
+        Gives now memory index
+          λ i. Gives now memory value λ n. CanWrite caller i × Next now (with_scratch i n memory)
+    Runs (atomic_read to direction base index) Next now memory = Computes now memory base λ a.
+        Computes now memory index
+          λ i. Reads memory (address_of direction a i) λ n. Next (with_value to n now)
+    Runs (atomic_exchange to direction base index expected new) Next now memory =
+        Computes now memory base λ a. Computes now memory index λ i.
+          Gives now memory expected λ old. Gives now memory new λ value.
+            Exchanges memory (address_of direction a i) old value λ n. Next (with_value to n now)
+    Runs (if_else (compare comparison left right) on_true on_false) Next now memory =
+        Gives now memory left λ a. Gives now memory right λ b.
+          (Holds comparison a b → Runs on_true Next now memory)
+          × (Fails comparison a b → Runs on_false Next now memory)
+    Runs (count_to counter limit body) Next now memory =
+        Loops counter (λ Then later after. Gives later after limit Then) (Runs body) Next now memory
+    Runs (invoke to name arguments) Next now memory =
+        GiveAll now memory arguments
+          λ values. Call name values memory λ n. Next (with_value to n now)
+    Runs (attempt to name arguments) Next now memory =
+        GiveAll now memory arguments
+          λ values. Attempts Try name values memory λ n. Next (with_value to n now)
+    Runs (return value) _ now memory = Gives now memory value λ n. Return n memory
+    Runs no_value _ _ _ = caller.MayAbort
+    Runs no_room _ _ _ = caller.MayRunOut

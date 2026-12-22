@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run of a graph that names only words keeps words in its registers.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.expand_theory.specs.Expanded use Words, WordyGraph
+from Rattle.expand_theory.specs.Lemmas.Effects use write_bytes
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, apply, effect, finish, goto, havoc, meaning, nothing, set, state, step,
+    write
+from Rattle.mid.types use Inst
+from Rattle.simplify_theory.specs.Blocks use next
+from Rattle.simplify_theory.specs.Uses use All
+from Rattle.walk_theory.specs.Lemmas.Frames use assign_word
+from Rattle.walk_theory.specs.Lemmas.Words use line_word
+from Rattle.walk_theory.specs.Walked use Wordy
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Junk, Mem, call as calling, go, refill, ret,
+    stuck as halt
+from RattleLemmas.Proofs.Memory use update-lt
+from native.Bits use two-pow-pos
+from native.List use get_elem?
+from native.Nat use mod-lt
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (G : Graph) where
+  abbrev pub Sane : State → Mem → Type 0
+  Sane s m = AreBytes m.at × (WordyGraph G → ((r : ℕ) → s.regs r < 2 ^ 64) × All Wordy s.lines)
+
+  pub Sane-Words : (s : State) (m : Mem) → Sane s m → Words G s.regs
+  Sane-Words s m h wordy = (h.1 wordy).0
+
+  -- every state that the act leads to is sane
+  abbrev Next : Mem → Act State → Type 0
+  Next m halt = Unit {0}
+  Next m (go k m') = (z : Junk) → Sane (k z) m'
+  Next m (calling g ws k) =
+      (rs : List ℕ) (at : Bytes) (w : Around) (z : Junk)
+      → AreWords rs
+      → AreBytes at
+      → Sane (k rs z) (refill m at w)
+  Next m (ret rs) = Unit {0}
+
+  going : (ρ : Regs) (area : ℕ) (m : Mem) (o : Option ℕ)
+      → AreBytes m.at
+      → Words G ρ
+      → Next m (goto G ρ area m o)
+  going ρ area m none bytes words = tt
+  going ρ area m (some l) bytes words = at (get_elem? G.blocks l) refl
+    where
+      at : (o : Option Code)
+          → get_elem? G.blocks l ≡ o
+          → Next m (elim o [ none ↦ halt | some c ↦ go (λ z. state c ρ area) m ])
+      at none q = tt
+      at (some c) q = λ z. (bytes, λ wordy. (words wordy, wordy l c q))
+
+  applied : (i : Inst) (ls : List Line) (e : End) (ρ : Regs) (area : ℕ) (m : Mem)
+      → Sane (state (plain i ∷ ls, e) ρ area) m
+      → (o : Option Effect) → effect area ρ m i ≡ o
+      → Next m (apply (ls, e) ρ area m o)
+  applied i ls e ρ area m h none p = tt
+  applied i ls e ρ area m h (some nothing) p = λ z. (h.0, λ wordy. ((h.1 wordy).0, (h.1 wordy).1.1))
+  applied i ls e ρ area m h (some (set d v)) p = λ z. (h.0,
+      λ wordy.
+        let (words, lines) = h.1 wordy in
+        (update-lt ρ d v (2 ^ 64) words (line_word area ρ m i d v (words, h.0) lines.0 p), lines.1))
+  applied i ls e ρ area m h (some (havoc d)) p = λ z. (h.0,
+      λ wordy.
+        (update-lt ρ d _ (2 ^ 64) (h.1 wordy).0 (mod-lt _ (two-pow-pos 64)), (h.1 wordy).1.1))
+  applied i ls e ρ area m h (some (write w)) p =
+      λ z. (write_bytes area ρ m w i h.0 p, λ wordy. ((h.1 wordy).0, (h.1 wordy).1.1))
+
+  Next-Sane : (ls : List Line) (e : End) (ρ : Regs) (area : ℕ) (m : Mem)
+      → Sane (state (ls, e) ρ area) m
+      → Next m (step G ls e ρ area m)
+  unfolding step finish
+  Next-Sane [] (jump l) ρ area m h = going ρ area m (some l) h.0 λ wordy. (h.1 wordy).0
+  Next-Sane [] (branch t a b) ρ area m h =
+      going ρ area m (next (branch t a b) ρ) h.0 λ wordy. (h.1 wordy).0
+  Next-Sane [] (switch r cases o) ρ area m h =
+      going ρ area m (next (switch r cases o) ρ) h.0 λ wordy. (h.1 wordy).0
+  Next-Sane [] (return vs) ρ area m h = tt
+  Next-Sane [] stuck ρ area m h = tt
+  Next-Sane (plain i ∷ ls) e ρ area m h = applied i ls e ρ area m h (effect area ρ m i) refl
+  Next-Sane (call g args results ∷ ls) e ρ area m h = λ rs at w z words bytes.
+      (bytes, λ wordy. (assign_word ρ results rs (h.1 wordy).0 words, (h.1 wordy).1.1))
+
+  pub Sane-go : (s : State) (m : Mem) (k : Junk → State) (m' : Mem)
+      → Sane s m
+      → step G s.lines s.end s.regs s.area m ≡ go k m'
+      → (z : Junk) → Sane (k z) m'
+  Sane-go s m k m' h e = subst (Next m) e (Next-Sane s.lines s.end s.regs s.area m h)
+
+  pub Sane-call : (s : State) (m : Mem) (g : ℕ) (ws : List ℕ) (k : List ℕ → Junk → State)
+      → Sane s m
+      → step G s.lines s.end s.regs s.area m ≡ calling g ws k
+      → (rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) → AreWords rs
+      → AreBytes at
+      → Sane (k rs z) (refill m at w)
+  Sane-call s m g ws k h e = subst (Next m) e (Next-Sane s.lines s.end s.regs s.area m h)
+
+  pub Sane-entry : (base : ℕ) (ws : List ℕ) (z : Junk) (m : Mem)
+      → AreWords ws
+      → AreBytes m.at
+      → Sane ((meaning G).enter base ws z) m
+  Sane-entry base ws z m words bytes =
+      (bytes, λ wordy. (assign_word _ G.params ws (λ r. mod-lt _ (two-pow-pos 64)) words, tt))

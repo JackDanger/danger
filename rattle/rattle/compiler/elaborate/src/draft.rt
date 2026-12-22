@@ -1,0 +1,848 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Writing one function's draft from top to bottom, with the scopes that are open.
+
+ghost {
+  from Rattle.elaborate.specs.Internal.Balance use
+    Allows, IsNesting, IsOpener, IsPlain, after, mark_of, opened_of
+};
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Drafting use
+    BeginsLastArm, Closes, Declares, Grows, Has, HasAny, HasOp, HasOperands, HasValues, IsInBranch,
+    IsInSwitch, IsPosition, IsWhole, Keeps, NamesNoMore, Opens, OpensBy, Sizes
+};
+ghost {
+  from Rattle.elaborate.specs.Internal.Ends use
+    any_end, cleanups_end, declared_end, op_end, op_keys, op_scopes, op_terms, op_types, op_values,
+    place_end, run_end, scope_exprs, tails_end, ty_end, value_end, value_terms, variables_end
+};
+ghost { from Rattle.elaborate.types use draft-balance-Mark as Mark };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from native.List use get_elem? as slice_get, length as vec_len };
+
+pub(crate) mod balance;
+mod editing;
+mod enclosing;
+mod marking;
+mod names;
+mod opened;
+pub(crate) mod rewriting;
+mod scopes;
+pub(crate) mod sharing;
+pub(crate) mod tails;
+mod uses;
+mod variables;
+
+use crate::op::{Callee, List, Name, Op, Rvalue, Value};
+use crate::place::{Local, Origin, Place, Places, Step};
+pub(crate) use balance::know_balanced;
+use balance::{Nesting, put};
+use base::Span;
+use base::checked::to_u32;
+use std::marker::Model;
+use tails::Tails;
+use typeck::{Expr, Pattern, Variable};
+use types::{Access, Ty};
+use variables::Variables;
+
+/// What runs on each way out of a scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cleanup {
+    Release(Place),
+    /// Releases an operand of an expression that is inside the scope's own.
+    Waiting(Place),
+    Finally(Expr),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Declared {
+    pub(crate) place: Place,
+    pub(crate) local: Local,
+}
+
+#[derive(Drop)]
+struct Scope {
+    variables: Vec<Declared>,
+    cleanups: Vec<Cleanup>,
+    has_await: bool,
+}
+
+impl Scope {
+    fn new() -> Self
+        ensures variables { variables_end result ≡ 0 }
+        ensures cleanups { (cleanups_end result ≡ 0) × (scope_exprs result ≡ 0) }
+    {
+        Scope {
+            variables: Vec::new(),
+            cleanups: Vec::new(),
+            has_await: false,
+        }
+    }
+}
+
+/// What exits a block or a loop by name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Break(u32),
+    Continue(u32),
+    /// A decision that leads to the arm with this pattern.
+    Arm(Pattern),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Scope,
+    Choice,
+    Block,
+    Loop,
+    Cancel,
+}
+
+/// A statement that isn't closed yet.
+#[derive(Clone, Copy)]
+struct Frame {
+    kind: Kind,
+    /// The innermost scope, which may be this statement.
+    scope: ScopeId,
+    /// The one that keeps a temporary which is used as a place. It is `scope`, or one around that.
+    keeper: ScopeId,
+    label: Option<Target>,
+    /// Where the value of a `break` goes.
+    destination: Option<Place>,
+    /// Whether an earlier arm or an exit reaches its end.
+    is_left: bool,
+}
+
+/// No exit leads to a scope, or to an opening's block.
+const NO_TARGET: Level = Level(u32::MAX);
+
+const OUTERMOST_FRAME: Frame = Frame {
+    kind: Kind::Scope,
+    scope: 0,
+    keeper: 0,
+    label: None,
+    destination: None,
+    is_left: false,
+};
+
+/// A box whose value has moved to a variable of its own.
+#[derive(Clone, Copy)]
+struct EmptiedBox {
+    boxed: Place,
+    /// An array or a struct that a pattern has used up is listed too, but only so that its parts are
+    /// dropped when it would have been.
+    is_box: bool,
+    /// The variable that the box is in.
+    root: Place,
+    content: Place,
+    /// The move has surely run until this statement, or its present arm, ends.
+    within: Depth,
+    /// How many loops were open.
+    loops: usize,
+    /// Whether `content` still stands for the box's value.
+    is_current: bool,
+}
+
+/// What makes an emptied or opened box stand for itself again.
+#[derive(Clone, Copy)]
+pub(crate) enum Ending {
+    Statement(Depth),
+    /// With the variable that it is in. Any other use of that closes an opened one too.
+    Assigned(Place),
+}
+
+/// A variable of an enclosing function.
+#[derive(Clone, Copy)]
+pub(crate) struct Captured {
+    pub(crate) variable: Variable,
+    pub(crate) local: Local,
+    pub(crate) place: Place,
+    /// Of its first mention.
+    pub(crate) offset: u32,
+}
+
+/// An open statement, by how many are around it.
+pub(crate) type Depth = usize;
+
+/// The depth of a statement that was open. Only a draft makes one, as it closes or exits that.
+#[derive(Clone, Copy)]
+pub(crate) struct Level(u32);
+
+impl Level {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A scope, by how many were opened before it.
+pub(crate) type ScopeId = u32;
+
+/// Scope 0 is that of the parameters. It is always open, and has no statement of its own.
+#[derive(Drop)]
+pub(crate) struct Draft {
+    places: Places,
+    parameters: Vec<Declared>,
+    variables: Variables,
+    /// In the order of their first mentions.
+    captured: Vec<Captured>,
+    /// Where the parts of slice patterns are. The latest entry for each counts.
+    slice_parts: Vec<(Pattern, Place)>,
+    ops: Vec<(Op, Span, Name)>,
+    values: Vec<Value>,
+    types: Vec<Ty>,
+    keys: Vec<u64>,
+    scopes: Vec<Scope>,
+    /// Those of earlier drafts, whose memory is used again.
+    spare: Vec<Scope>,
+    /// Temporaries that a `let` keeps to the end of this scope.
+    extended: Vec<(Expr, ScopeId)>,
+    frames: Vec<Frame>,
+    nesting: Nesting,
+    emptied: Vec<EmptiedBox>,
+    opened: Vec<opened::OpenedBox>,
+    tails: Tails,
+    is_reachable: bool,
+    ghost invariant: {
+        IsNesting nesting ops (vec_len frames)
+          × ((0 < vec_len frames)
+              × (0 < vec_len scopes)
+              × (bound parameters declared_end ≤ places.count)
+              × (bound variables.places any_end ≤ places.count)
+              × (bound captured (λ x. place_end x.place) ≤ places.count)
+              × (bound slice_parts (λ x. place_end x.1) ≤ places.count)
+              × (bound ops (λ x. op_end x.0) ≤ places.count)
+              × (bound ops (λ x. op_values x.0) ≤ vec_len values)
+              × (bound ops (λ x. op_types x.0) ≤ vec_len types)
+              × (bound ops (λ x. op_keys x.0) ≤ vec_len keys)
+              × (bound ops (λ x. op_scopes x.0) ≤ vec_len scopes)
+              × (bound values value_end ≤ places.count)
+              × (bound scopes variables_end ≤ places.count)
+              × (bound scopes cleanups_end ≤ places.count)
+              × (bound extended (λ x. x.1 + 1) ≤ vec_len scopes)
+              × (bound frames (λ x. x.scope + 1) ≤ vec_len scopes)
+              × (bound frames (λ x. x.keeper + 1) ≤ vec_len scopes)
+              × (bound frames (λ x. any_end x.destination) ≤ places.count)
+              × (bound emptied (λ x. place_end x.content) ≤ places.count)
+              × (tails_end tails ≤ places.count))
+    },
+}
+
+/// A contract sees the tables' sizes, the statements and which of them are open.
+impl Model for Draft {
+    ghost Value = { Sizes };
+
+    ghost Draft = {
+        λ places parameters variables captured slice_parts ops values types keys scopes spare extended frames nesting emptied opened tails is_reachable. record {
+          places = places.count;
+          ops = vec_len ops;
+          values = vec_len values;
+          types = vec_len types;
+          keys = vec_len keys;
+          scopes = vec_len scopes;
+          depth = vec_len frames;
+          terms =
+              max
+                (max places.terms (bound types ty_end))
+                (max (bound ops (λ x. op_terms x.0)) (bound values value_terms));
+          exprs = bound scopes scope_exprs;
+          written = ops;
+          opened = opened_of nesting;
+        }
+    };
+}
+
+impl Draft {
+    pub fn new() -> Self
+        ensures has { result.places ≡ 0 }
+        ensures typed { (result.terms ≡ 0) × (result.exprs ≡ 0) }
+        ensures closed { (result.depth ≡ 1) × IsWhole result }
+    {
+        Draft {
+            places: Places::new(),
+            parameters: Vec::new(),
+            variables: Variables::new(),
+            captured: Vec::new(),
+            slice_parts: Vec::new(),
+            ops: Vec::new(),
+            values: Vec::new(),
+            types: Vec::new(),
+            keys: Vec::new(),
+            scopes: vec![Scope::new()],
+            spare: Vec::new(),
+            extended: Vec::new(),
+            frames: vec![OUTERMOST_FRAME],
+            nesting: Nesting::new(),
+            emptied: Vec::new(),
+            opened: Vec::new(),
+            tails: Tails::new(),
+            is_reachable: true,
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures typed { (self.new.terms ≡ 0) × (self.new.exprs ≡ 0) }
+        ensures closed { (self.new.depth ≡ 1) × IsWhole self.new }
+    {
+        self.places.clear();
+        self.parameters.clear();
+        self.variables.clear();
+        self.captured.clear();
+        self.slice_parts.clear();
+        self.ops.clear();
+        self.values.clear();
+        self.types.clear();
+        self.keys.clear();
+        self.extended.clear();
+        self.emptied.clear();
+        self.opened.clear();
+        self.tails.clear();
+        self.is_reachable = true;
+        self.nesting.clear();
+
+        self.spare.append(&mut self.scopes);
+        self.scopes.push(empty_scope(&mut self.spare));
+        self.frames.clear();
+        self.frames.push(OUTERMOST_FRAME);
+    }
+
+    // Reading
+
+    #[inline(always)]
+    pub fn op(&self, position: usize) -> Option<(Op, Span, Name)>
+        ensures has { IfSome result (λ it. HasOp self.now it.0) }
+        ensures fits { IfSome result (λ _. IsPosition self.now position) }
+        ensures value { result ≡ slice_get self.now.written position }
+        ensures typed { IfSome result (λ it. op_terms it.0 ≤ self.now.terms) }
+    {
+        if position < self.ops.len() {
+            Some(self.ops[position])
+        } else {
+            None
+        }
+    }
+
+    pub fn values(&self, list: List) -> &[Value]
+        requires { HasOperands self.now list }
+        ensures has { HasValues self.now result.now }
+        ensures typed { bound result.now value_terms ≤ self.now.terms }
+    {
+        &self.values[list.start as usize..list.end()]
+    }
+
+    pub fn types(&self, list: List) -> &[Ty]
+        requires { run_end list ≤ self.now.types }
+        ensures typed { All (λ ty. ty_end ty ≤ self.now.terms) result.now }
+    {
+        &self.types[list.start as usize..list.end()]
+    }
+
+    pub fn keys(&self, list: List) -> &[u64]
+        requires { run_end list ≤ self.now.keys }
+        ensures { length result.now ≡ list.len }
+    {
+        &self.keys[list.start as usize..list.end()]
+    }
+
+    #[inline(always)]
+    fn scope(&self, scope: ScopeId) -> &Scope
+        requires { scope < self.now.scopes }
+        ensures variables { variables_end result.now ≤ self.now.places }
+        ensures cleanups {
+            (cleanups_end result.now ≤ self.now.places) × (scope_exprs result.now ≤ self.now.exprs)
+        }
+    {
+        &self.scopes[scope as usize]
+    }
+
+    pub fn variables_of(&self, scope: ScopeId) -> &[Declared]
+        requires { scope < self.now.scopes }
+        ensures { Declares self.now result.now }
+    {
+        &self.scope(scope).variables
+    }
+
+    pub fn has_await(&self, scope: ScopeId) -> bool
+        requires { scope < self.now.scopes }
+    {
+        self.scope(scope).has_await
+    }
+
+    /// That of the parameters.
+    pub fn outermost_scope(&self) -> ScopeId
+        ensures { result < self.now.scopes }
+    {
+        self.frames[0].scope
+    }
+
+    pub fn is_reachable(&self) -> bool {
+        self.is_reachable
+    }
+
+    /// Whether `place` is a root local that was definitely initialized in the current straight-line
+    /// block (or is a parameter) and has not been moved or released since.
+    pub fn is_definitely_full(&self, place: Place) -> bool
+        requires { Has self.now place }
+    {
+        if self.places.step(place).is_some()
+            || self.frames.iter().any(|frame| matches!(frame.kind, Kind::Loop))
+        {
+            return false;
+        }
+        let moves = |value: Value| match value {
+            Value::Move(moved) => self.places.root(moved) == place,
+            Value::Copy(_) | Value::Constant(..) => false,
+        };
+        let mut closed: u32 = 0;
+        let mut found = false;
+        for index in (0..self.ops.len()).rev() {
+            match self.ops[index].0 {
+                Op::Close(_) => closed += 1,
+                Op::Scope(_) | Op::Block => {
+                    if closed > 0 {
+                        closed -= 1;
+                    }
+                    if found && closed == 0 {
+                        return true;
+                    }
+                }
+                Op::Branch(_)
+                | Op::Switch(_)
+                | Op::Loop
+                | Op::Arm(_)
+                | Op::Exit(..)
+                | Op::Return(_)
+                | Op::Unreachable
+                | Op::Await { .. } => return false,
+                Op::Release(p) | Op::DropEarly(p) | Op::Unpack(p, _)
+                    if !found && self.places.root(p) == place =>
+                {
+                    return false;
+                }
+                Op::Assign(to, rvalue) if !found => {
+                    let moved_here = match rvalue {
+                        Rvalue::Value(v)
+                        | Rvalue::Unary(_, v)
+                        | Rvalue::Cast(v)
+                        | Rvalue::Repeat(v, _)
+                        | Rvalue::ToSlice(v, _) => moves(v),
+                        Rvalue::Binary(_, a, b) | Rvalue::Checked(_, a, b) => moves(a) || moves(b),
+                        Rvalue::Construct(_, list) => self.values(list).iter().any(|&v| moves(v)),
+                        Rvalue::Borrow(access, p) | Rvalue::Reborrow(access, p)
+                            if !matches!(access, Access::Shared | Access::Unique) =>
+                        {
+                            self.places.root(p) == place
+                        }
+                        Rvalue::Function(Callee::Pointer(v)) => moves(v),
+                        _ => false,
+                    };
+                    if moved_here {
+                        return false;
+                    }
+                    if to == place {
+                        if closed == 0 {
+                            return true;
+                        }
+                        found = true;
+                    }
+                }
+                Op::Call(to, callee, operands) if !found => {
+                    let callee_moves = matches!(callee, Callee::Pointer(v) if moves(v));
+                    if callee_moves || self.values(operands).iter().any(|&v| moves(v)) {
+                        return false;
+                    }
+                    if to == place {
+                        if closed == 0 {
+                            return true;
+                        }
+                        found = true;
+                    }
+                }
+                Op::Store(to, value) if !found => {
+                    if moves(value) {
+                        return false;
+                    }
+                    if to == place {
+                        if closed == 0 {
+                            return true;
+                        }
+                        found = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found || (closed == 0 && self.parameters.iter().any(|p| p.place == place))
+    }
+
+    /// Whether anything has exited this block.
+    pub fn is_left(&self, block: Depth) -> bool
+        requires { block < self.now.depth }
+    {
+        self.frames[block].is_left
+    }
+
+    /// The depth of the next statement to be opened.
+    pub fn depth(&self) -> Depth
+        ensures value { result ≡ self.now.depth }
+        ensures is_inner { result ≡ length self.now.opened + 1 }
+    {
+        self.frames.len()
+    }
+
+    /// The innermost open statement with this label, and where its value goes.
+    pub fn find(&self, wanted: Target) -> Option<(Depth, Option<Place>)>
+        ensures { IfSome result (λ it. (it.0 < self.now.depth) × HasAny self.now it.1) }
+    {
+        for depth in (0..self.frames.len()).rev() {
+            let frame = self.frame(depth);
+            if frame.label == Some(wanted) {
+                return Some((depth, frame.destination));
+            }
+        }
+        None
+    }
+
+    // Statements
+
+    pub fn add_values(&mut self, values: &[Value]) -> List
+        requires { HasValues self.old values.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasOperands self.new result }
+        ensures typed { self.new.terms ≤ max self.old.terms (bound values.now value_terms) }
+    {
+        let (start, len) = (to_u32(self.values.len()), to_u32(values.len()));
+        self.values.extend_from_slice(values);
+        for &value in values {
+            self.mark_value(value);
+        }
+        List { start, len }
+    }
+
+    pub fn add_types(&mut self, types: &[Ty]) -> List
+        ensures keeps { Keeps self.old self.new }
+        ensures has { run_end result ≤ self.new.types }
+        ensures typed { self.new.terms ≤ max self.old.terms (bound types.now ty_end) }
+    {
+        let (start, len) = (to_u32(self.types.len()), to_u32(types.len()));
+        self.types.extend_from_slice(types);
+        List { start, len }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, span: Span, op: Op)
+        requires { HasOp self.old op × IsPlain op }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        self.push_named(span, Name::None, op);
+    }
+
+    #[inline(always)]
+    pub fn push_named(&mut self, span: Span, name: Name, op: Op)
+        requires { HasOp self.old op × IsPlain op }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        self.mark_uses(op);
+        if self.is_reachable {
+            self.append(span, name, op);
+        }
+        if matches!(op, Op::Exit(..) | Op::Return(_) | Op::Unreachable) {
+            self.is_reachable = false;
+        }
+    }
+
+    /// Adds a statement that uses no place, whether or not it can be reached, and gives its position.
+    #[inline(always)]
+    pub fn append(&mut self, span: Span, name: Name, op: Op) -> usize
+        requires { HasOp self.old op × IsPlain op }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { result < self.new.ops }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        let position = self.ops.len();
+        self.nesting.add_plain(&mut self.ops, (op, span, name));
+        position
+    }
+
+    /// In place of a note. It says whether that was there.
+    pub fn replace(&mut self, position: usize, op: Op) -> bool
+        requires op { HasOp self.old op × IsPlain op }
+        requires position { position < self.old.ops }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        self.mark_uses(op);
+        let (_, span, name) = self.ops[position];
+        put(&mut self.ops, position, (op, span, name))
+    }
+
+    /// Whether a statement from this position on assigns a pointer on the way to the place.
+    pub fn changes_a_pointer_to(&self, place: Place, position: usize) -> bool
+        requires place { Has self.now place }
+        requires position { position < self.now.ops }
+    {
+        let mut current = place;
+        while let Origin::Inside(parent, step) = self.places.origin(current) {
+            if matches!(step, Step::Deref) && self.assigns(parent, position) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Whether a statement from this position on assigns the place, or one that it is within.
+    fn assigns(&self, place: Place, position: usize) -> bool
+        requires place { Has self.now place }
+        requires position { position < self.now.ops }
+    {
+        for index in position..self.ops.len() {
+            if let Some(target) = target_of(self.ops[index].0)
+                && self
+                    .places
+                    .is_within(place, self.places.outside_elements(target))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn awaits_since(&self, position: usize) -> bool
+        requires { position < self.now.ops }
+    {
+        for (op, _, _) in &self.ops[position..] {
+            if matches!(op, Op::Await { .. }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn open(&mut self, span: Span, name: Name, op: Op) -> Depth
+        requires { HasOp self.old op × IsOpener op }
+        ensures opens { OpensBy self.old self.new op }
+        ensures value { result ≡ self.old.depth }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        self.open_in(self.innermost_scope(), None, None, span, name, op)
+    }
+
+    pub fn open_labeled(
+        &mut self,
+        label: Target,
+        destination: Option<Place>,
+        span: Span,
+        name: Name,
+        op: Op,
+    )
+        requires destination { HasAny self.old destination }
+        requires op { HasOp self.old op × IsOpener op }
+        ensures opens { OpensBy self.old self.new op }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        self.open_in(
+            self.innermost_scope(),
+            Some(label),
+            destination,
+            span,
+            name,
+            op,
+        );
+    }
+
+    pub fn open_scope(&mut self, span: Span) -> ScopeId
+        ensures has { result < self.new.scopes }
+        ensures opens { Opens self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let scope = to_u32(self.scopes.len());
+        self.scopes.push(empty_scope(&mut self.spare));
+        self.open_in(scope, None, None, span, Name::None, Op::Scope(scope));
+        scope
+    }
+
+    #[inline(always)]
+    fn open_in(
+        &mut self,
+        scope: ScopeId,
+        label: Option<Target>,
+        destination: Option<Place>,
+        span: Span,
+        name: Name,
+        op: Op,
+    ) -> Depth
+        requires scope { scope < self.old.scopes }
+        requires destination { HasAny self.old destination }
+        requires op { HasOp self.old op × IsOpener op }
+        ensures opens { OpensBy self.old self.new op }
+        ensures value { result ≡ self.old.depth }
+        ensures typed { self.new.terms ≤ max self.old.terms (op_terms op) }
+    {
+        let kind = kind_of(&op);
+        let (depth, is_switch) = (self.depth(), matches!(op, Op::Switch(_)));
+        let keeper = if kind == Kind::Scope {
+            scope
+        } else {
+            self.keeper()
+        };
+        self.mark_uses(op);
+        self.nesting
+            .add(&mut self.ops, (op, span, name), self.is_reachable);
+        self.frames.push(Frame {
+            kind,
+            scope,
+            keeper,
+            label,
+            destination,
+            is_left: false,
+        });
+        self.is_reachable &= !is_switch;
+        depth
+    }
+
+    /// A branch's second arm, or a switch's last.
+    pub fn otherwise(&mut self, span: Span)
+        requires { IsInBranch self.old ⊎ IsInSwitch self.old }
+        ensures begins { BeginsLastArm self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let none = self.next_arm(&[]);
+        self.write_arm(span, none);
+    }
+
+    pub fn arm(&mut self, span: Span, keys: &[u64])
+        requires { IsInSwitch self.old × (0 < length keys.now) }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let list = self.next_arm(keys);
+        self.write_arm(span, list);
+    }
+
+    fn next_arm(&mut self, keys: &[u64]) -> List
+        ensures keeps { Keeps self.old self.new }
+        ensures has { (run_end result ≤ self.new.keys) × (result.len ≡ length keys.now) }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let innermost = self.depth() - 1;
+        self.forget_emptied(Ending::Statement(innermost));
+        self.leave(innermost);
+        self.is_reachable = self.nesting.is_entered();
+
+        let (start, len) = (to_u32(self.keys.len()), to_u32(keys.len()));
+        self.keys.extend_from_slice(keys);
+        List { start, len }
+    }
+
+    fn write_arm(&mut self, span: Span, keys: List)
+        requires { (run_end keys ≤ self.old.keys) × Allows (Mark.Arm keys.len) self.old.opened }
+        ensures grows {
+            (self.new.depth ≡ self.old.depth)
+            × Grows self.old self.new
+            × NamesNoMore self.old self.new
+        }
+        ensures opened { self.new.opened ≡ after (Mark.Arm keys.len) self.old.opened }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let arm = (Op::Arm(keys), span, Name::None);
+        self.nesting.add(&mut self.ops, arm, self.is_reachable);
+    }
+
+    /// This runs no cleanup.
+    pub fn close(&mut self, span: Span)
+        requires { 1 < self.old.depth }
+        ensures closes { Closes self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let (innermost, frame) = (self.depth() - 1, self.frames[self.depth() - 1]);
+        let is_entered = self.nesting.is_entered();
+        let level = if frame.kind == Kind::Scope {
+            NO_TARGET
+        } else {
+            Level(to_u32(innermost))
+        };
+        self.write_close(span, Op::Close(level));
+
+        self.forget_emptied(Ending::Statement(innermost));
+        self.is_reachable = match frame.kind {
+            Kind::Loop => false,
+            Kind::Cancel => is_entered,
+            _ => self.is_reachable || frame.is_left,
+        };
+    }
+
+    #[inline(always)]
+    fn write_close(&mut self, span: Span, op: Op)
+        requires {
+            (1 < self.old.depth) × HasOp self.old op × (op_terms op ≡ 0) × (mark_of op ≡ Mark.Close)
+        }
+        ensures closes { Closes self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        self.frames.pop();
+        self.nesting.close(&mut self.ops, (op, span, Name::None));
+    }
+
+    /// Jumps to the end of a block or the top of a loop. This runs no cleanup.
+    pub fn exit(&mut self, span: Span, target: Depth)
+        requires { target < self.old.depth }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let targets = self.frames[target + 1..]
+            .iter()
+            .filter(|frame| matches!(frame.kind, Kind::Block | Kind::Loop))
+            .count();
+        self.leave(target);
+        self.push(span, Op::Exit(Level(to_u32(target)), to_u32(targets)));
+    }
+
+    fn leave(&mut self, target: Depth)
+        requires { target < self.old.depth }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { self.new.terms ≤ self.old.terms }
+    {
+        let frame = &mut self.frames[target];
+        frame.is_left |= self.is_reachable;
+    }
+}
+
+fn target_of(op: Op) -> Option<Place>
+    ensures { any_end result ≤ op_end op }
+{
+    match op {
+        Op::Assign(place, _) => Some(place),
+        Op::Store(place, _) => Some(place),
+        _ => None,
+    }
+}
+
+fn empty_scope(spare: &mut Vec<Scope>) -> Scope
+    ensures variables { variables_end result ≡ 0 }
+    ensures cleanups { (cleanups_end result ≡ 0) × (scope_exprs result ≡ 0) }
+{
+    let Some(mut scope) = spare.pop() else {
+        return Scope::new();
+    };
+    scope.variables.clear();
+    scope.cleanups.clear();
+    scope.has_await = false;
+    scope
+}
+
+fn kind_of(op: &Op) -> Kind {
+    match *op {
+        Op::Scope(_) => Kind::Scope,
+        Op::Block => Kind::Block,
+        Op::Loop => Kind::Loop,
+        Op::Await { .. } => Kind::Cancel,
+        _ => Kind::Choice,
+    }
+}

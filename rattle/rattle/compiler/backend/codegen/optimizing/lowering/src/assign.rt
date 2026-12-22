@@ -1,0 +1,701 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Assignments.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.mid.specs.Meaning use operand };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, operand_of, rvalue_of, ty_of, unary_op_of };
+ghost { from Rattle.mir.types use operator-Mode as Mode, ty-Ty as Ty };
+ghost { from Rattle.o3_tracking.specs.Copying use IsOneAction };
+ghost {
+  from Rattle.to_mid.specs.Internal.Assigning use
+    Calculates, CopiesBytes, Declines, LowersCast, Measures, MovesAside, SetsLong, SetsWord
+};
+ghost { from Rattle.to_mid.specs.Internal.Builtins.Finding use is_table_value };
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    Has, HasLong, IsSet as IsSet_, Knows, Makes, MakesLong, Stays, named_by, named_by_rvalue
+};
+ghost { from Rattle.to_mid.specs.Internal.Operands use Copies };
+ghost { from Rattle.to_mid.specs.Internal.Shaped use IsSized, ReadsSized };
+ghost { from Rattle.to_mid.specs.Internal.Statements use LowersStatement };
+ghost { from Rattle.to_mid.specs.Internal.Words.Long use GivesHalves, halves_in };
+ghost { use Rattle.to_mid.specs.Internal.Words.Scalars };
+ghost { from Rattle.to_mid.specs.Internal.Words.Scalars use IsKindOf };
+ghost { from Rattle.to_mid.types use scalar-Scalar as Scalar };
+ghost { use RattleLanguage.Syntax as Mir };
+
+use crate::builder::{Builder, Word, number, word};
+use crate::call::words;
+use crate::function::{Lowering, is_general};
+use crate::operator::long::{Long, long};
+use crate::operator::{cast, float, integer, long};
+use crate::place::{access, storage, tag};
+use crate::scalar::{Int, Scalar, U8};
+use crate::{Declined, generic, intrinsic, pair};
+use ids::Class;
+use machine::Float;
+use mir::{BinaryOp, Local, Mode, Operand, Rvalue, Ty, UnaryOp};
+
+pub(crate) fn assign<level l>(pass: &mut Lowering<'_>, local: Local, rvalue: Rvalue<'_>)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by_rvalue rvalue)
+        × ReadsSized pass.old rvalue
+    }
+    ensures value { LowersStatement pass.old pass.new (Mir.assign local (rvalue_of rvalue)) }
+    ensures exists { Stays pass.old pass.new }
+{
+    match rvalue {
+        Rvalue::Operand(operand)
+        | Rvalue::BitCast(_, _, operand)
+        | Rvalue::ChooseBits(_, operand) => copy(pass, local, operand),
+        Rvalue::Unary(op, ty, operand) => unary(pass, local, op, ty, operand),
+        Rvalue::Binary(op, ty, left, right) => binary(pass, local, op, ty, left, right),
+
+        Rvalue::Cast(from, to, operand) => cast(pass, local, Mode::Strict, from, to, operand),
+        Rvalue::RoundingCast(_, from, to, operand) => {
+            cast(pass, local, Mode::Strict, from, to, operand)
+        }
+        Rvalue::TruncatingCast(from, to, operand) => {
+            cast(pass, local, Mode::Wrapping, from, to, operand)
+        }
+        Rvalue::SaturatingCast(from, to, operand) => {
+            cast(pass, local, Mode::Saturating, from, to, operand)
+        }
+
+        Rvalue::Construct(_, variant, fields) => pair::construct(pass, local, variant, fields),
+        Rvalue::Extract(operand, variant, index) => {
+            pair::extract(pass, local, operand, variant, index)
+        }
+        Rvalue::VariantOf(operand) => tag::variant_of(pass, local, operand),
+        Rvalue::Load(place) => access::load(pass, local, place),
+        Rvalue::VariantAt(place) => tag::variant_at(pass, local, place),
+        Rvalue::AddressOf(place) => access::address_of(pass, local, place),
+        Rvalue::Intrinsic(intrinsic, operands) => {
+            intrinsic::intrinsic(pass, local, &intrinsic, operands)
+        }
+        Rvalue::MulAdd(_, ty, first, second, third) => {
+            mul_add(pass, local, ty, first, second, third)
+        }
+        Rvalue::SizeOf(ty) => size_of(pass, local, ty),
+        Rvalue::AlignOf(ty) => align_of(pass, local, ty),
+        other => assign_word(pass, local, other),
+    }
+}
+
+pub(crate) fn copy<level l>(pass: &mut Lowering<'_>, local: Local, operand: Operand)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value { CopiesBytes pass.old pass.new local operand }
+    ensures exists { Stays pass.old pass.new }
+{
+    if is_general(pass.type_of(operand)) {
+        let value = pass.word(operand);
+        return set_short(pass, local, value);
+    }
+    copy_any(pass, local, operand);
+}
+
+/// The two types may differ.
+pub(crate) fn copy_any(pass: &mut Lowering<'_>, local: Local, operand: Operand)
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value { Copies pass.old pass.new local operand }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = pass.value(operand);
+    pass.set(local, value);
+}
+
+fn assign_word<level l>(pass: &mut Lowering<'_>, local: Local, rvalue: Rvalue<'_>)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by_rvalue rvalue)
+        × ReadsSized pass.old rvalue
+    }
+    requires kind { is_table_value rvalue ≡ true }
+    ensures value {
+        IsOneAction (rvalue_of rvalue)
+        → LowersStatement pass.old pass.new (Mir.assign local (rvalue_of rvalue))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = generic::table_value(pass, rvalue);
+    set_short(pass, local, value);
+}
+
+fn size_of<level l>(pass: &mut Lowering<'_>, local: Local, ty: Ty)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (suc local) }
+    ensures value { LowersStatement pass.old pass.new (Mir.assign local (Mir.size_of (ty_of ty))) }
+    ensures exists { Stays pass.old pass.new }
+{
+    let (size, _) = measure(pass, ty);
+    set_short(pass, local, number(size));
+}
+
+fn align_of<level l>(pass: &mut Lowering<'_>, local: Local, ty: Ty)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (suc local) }
+    ensures value { LowersStatement pass.old pass.new (Mir.assign local (Mir.align_of (ty_of ty))) }
+    ensures exists { Stays pass.old pass.new }
+{
+    let (_, align) = measure(pass, ty);
+    set_short(pass, local, number(align));
+}
+
+/// A type's size and alignment.
+fn measure(pass: &mut Lowering<'_>, ty: Ty) -> (u64, u64)
+    requires { IsSet_ pass.old }
+    ensures value { Measures pass.old pass.new ty result.0 result.1 }
+    ensures small { (result.0 < 2 ^ 64) × (result.1 < 2 ^ 64) }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(shape) = storage::laid_out(pass, ty) else {
+        return (0, 0);
+    };
+    let layout = pass.layouts.layout(shape);
+    (layout.size(), layout.align())
+}
+
+fn mul_add<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    ty: Ty,
+    first: Operand,
+    second: Operand,
+    third: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by first)
+        × IsSized pass.old first
+        × Knows pass.old (named_by second)
+        × IsSized pass.old second
+        × Knows pass.old (named_by third)
+        × IsSized pass.old third
+    }
+    ensures value {
+        (mode : Mir.Mode)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local (
+              Mir.mul_add mode
+                (ty_of ty)
+                (operand_of first)
+                (operand_of second)
+                (operand_of third)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(Scalar::Float(format)) = pass.scalar(ty) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    let (a, b, c) = (pass.word(first), pass.word(second), pass.word(third));
+    let result = float::mul_add(&mut pass.out, format, a, b, c);
+    set_short(pass, local, result);
+}
+
+fn unary<level l>(pass: &mut Lowering<'_>, local: Local, op: UnaryOp, ty: Ty, operand: Operand)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value {
+        LowersStatement pass.old pass.new
+          (Mir.assign local (Mir.unary (unary_op_of op) (ty_of ty) (operand_of operand)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(scalar) = pass.scalar(ty) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    if let Scalar::Long(_) = scalar {
+        return long_unary(pass, local, op, operand);
+    }
+
+    let value = pass.word(operand);
+    let result = scalar_unary(&mut pass.out, op, scalar, value);
+    set_short(pass, local, result);
+}
+
+fn long_unary<level l>(pass: &mut Lowering<'_>, local: Local, op: UnaryOp, operand: Operand)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value {
+        (ty : Ty) (signed : Bool)
+        → IsKindOf pass.old.layouts.now ty (Scalar.Long signed)
+        → LowersStatement pass.old pass.new
+            (Mir.assign local (Mir.unary (unary_op_of op) (ty_of ty) (operand_of operand)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = pass.long(operand);
+    let result = long::long_unary(&mut pass.out, op, value);
+    set_long(pass, local, result);
+}
+
+fn binary<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    op: BinaryOp,
+    ty: Ty,
+    left: Operand,
+    right: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by left)
+        × IsSized pass.old left
+        × Knows pass.old (named_by right)
+        × IsSized pass.old right
+    }
+    ensures value {
+        LowersStatement pass.old pass.new (
+          Mir.assign local
+            (Mir.binary (binary_op_of op) (ty_of ty) (operand_of left) (operand_of right)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(scalar) = pass.scalar(ty) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    if let Scalar::Long(signed) = scalar {
+        return long_binary(pass, local, op, signed, left, right);
+    }
+    if let BinaryOp::CopySign = op {
+        return copy_sign(pass, local, left, right);
+    }
+    if let (BinaryOp::Rem(_), Scalar::Float(format)) = (op, scalar) {
+        return float_remainder(pass, local, format, left, right);
+    }
+
+    let (first, second) = (pass.word(left), pass.word(right));
+    if let Scalar::Float(format) = scalar
+        && float::is_better_turned(&pass.out, op, format, first, second)
+    {
+        let turned = scalar_binary(&mut pass.out, op, scalar, second, first);
+        return set_short(pass, local, turned);
+    }
+    let result = scalar_binary(&mut pass.out, op, scalar, first, second);
+    set_short(pass, local, result);
+}
+
+fn float_remainder<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    format: Float,
+    left: Operand,
+    right: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by left)
+        × Knows pass.old (named_by right)
+    }
+    ensures value {
+        (mode : Mir.Mode) (ty : Ty)
+        → IsKindOf pass.old.layouts.now ty (Scalar.Float format)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local
+              (Mir.binary (Mir.rem mode) (ty_of ty) (operand_of left) (operand_of right)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let (first, second) = (pass.word(left), pass.word(right));
+    let result = words::float_remainder(&mut pass.out, format, first, second);
+    set_short(pass, local, result);
+}
+
+fn copy_sign<level l>(pass: &mut Lowering<'_>, local: Local, left: Operand, right: Operand)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by left)
+        × IsSized pass.old left
+        × Knows pass.old (named_by right)
+        × IsSized pass.old right
+    }
+    ensures value {
+        (ty : Ty)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local
+              (Mir.binary Mir.copy_sign (ty_of ty) (operand_of left) (operand_of right)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(Scalar::Float(format)) = pass.scalar_of(left) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    let Some(Scalar::Float(sign_format)) = pass.scalar_of(right) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    let (value, sign) = (pass.word(left), pass.word(right));
+    let result = float::copy_sign(&mut pass.out, format, value, sign_format, sign);
+    set_short(pass, local, result);
+}
+
+fn long_binary<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    op: BinaryOp,
+    signed: bool,
+    left: Operand,
+    right: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by left)
+        × IsSized pass.old left
+        × Knows pass.old (named_by right)
+        × IsSized pass.old right
+    }
+    ensures value {
+        (ty : Ty)
+        → IsKindOf pass.old.layouts.now ty (Scalar.Long signed)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local
+              (Mir.binary (binary_op_of op) (ty_of ty) (operand_of left) (operand_of right)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let (first, second) = (pass.long(left), pass.long(right));
+    let result = long::long_binary(&mut pass.out, op, signed, first, second);
+    set_long(pass, local, result);
+}
+
+/// The mode says what becomes of a number that doesn't fit an integer type.
+fn cast<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    mode: Mode,
+    from: Ty,
+    to: Ty,
+    operand: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value {
+        ¬ (mode ≡ Mode.AnyNan)
+        → LowersCast pass.old pass.new local mode (ty_of from) (ty_of to) (operand_of operand)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(source) = pass.scalar(from) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    let Some(target) = pass.scalar(to) else {
+        return pass.out.declined = Some(Declined::IllTyped);
+    };
+    if is_long(source) | is_long(target) {
+        return long_cast(pass, local, mode, as_number(source), target, operand);
+    }
+    let int = match target {
+        Scalar::Int(int) => int,
+        Scalar::Float(format) => {
+            return cast_to_float(pass, local, as_number(source), format, operand);
+        }
+        Scalar::Bool => return pass.out.declined = Some(Declined::IllTyped),
+        Scalar::Long(_) => unreachable!(),
+    };
+
+    let value = pass.word(operand);
+    let result = cast_to_int(&mut pass.out, mode, source, int, value);
+    set_short(pass, local, result);
+}
+
+fn cast_to_float<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    from: Scalar,
+    to: Float,
+    operand: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    requires given { Scalars.is_short_number from ≡ true }
+    ensures value {
+        (mode : Mode) (source target : Ty) (kind : Scalar)
+        → from ≡ Scalars.as_number kind
+        → Scalars.is_long kind ≡ false
+        → IsKindOf pass.old.layouts.now source kind
+          × IsKindOf pass.old.layouts.now target (Scalar.Float to)
+        → LowersCast pass.old pass.new local mode (ty_of source) (ty_of target) (operand_of operand)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = pass.word(operand);
+    let result = to_float(&mut pass.out, from, to, value);
+    set_short(pass, local, result);
+}
+
+pub(crate) fn to_float(out: &mut Builder, from: Scalar, to: Float, value: Word) -> Word
+    requires exist { Has out.old value }
+    requires given { Scalars.is_short_number from ≡ true }
+    ensures value {
+        Calculates out.old out.new result
+          (λ floats regs. Scalars.can_be_float floats from to (operand regs value))
+          λ floats regs. Scalars.to_float floats from to (operand regs value)
+    }
+    ensures exists { Makes out.old out.new result }
+{
+    match from {
+        Scalar::Int(from) => cast::int_to_float(out, from, to, value),
+        Scalar::Float(from) => cast::float_to_float(out, from, to, value),
+        _ => unreachable!(),
+    }
+}
+
+fn long_cast<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    mode: Mode,
+    from: Scalar,
+    to: Scalar,
+    operand: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    requires given { ¬ (from ≡ Scalar.Bool) }
+    ensures value {
+        (source target : Ty) (kind : Scalar)
+        → ¬ (mode ≡ Mode.AnyNan)
+        → from ≡ Scalars.as_number kind
+        → Scalars.is_long kind || Scalars.is_long to ≡ true
+        → IsKindOf pass.old.layouts.now source kind × IsKindOf pass.old.layouts.now target to
+        → LowersCast pass.old pass.new local mode (ty_of source) (ty_of target) (operand_of operand)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = pass.long(operand);
+    let result = lengthen(&mut pass.out, mode, from, to, value);
+    set_long(pass, local, result);
+}
+
+fn lengthen(out: &mut Builder, mode: Mode, from: Scalar, to: Scalar, value: Long) -> Long
+    requires exist { HasLong out.old value }
+    requires given { ¬ (from ≡ Scalar.Bool) }
+    ensures value {
+        Scalars.can_lengthen mode from to ≡ true
+        → GivesHalves out.old out.new result λ regs. Scalars.lengthen from to (halves_in regs value)
+    }
+    ensures declined {
+        ¬ (mode ≡ Mode.AnyNan)
+        → Scalars.can_lengthen mode from to ≡ false
+        → Declines out.old out.new
+    }
+    ensures exists { MakesLong out.old out.new result }
+{
+    match (mode, from, to) {
+        (_, Scalar::Float(format), Scalar::Long(signed)) => long::whole::from_float(
+            out, signed, format, value.low,
+        ),
+        (Mode::Saturating, _, _) | (_, Scalar::Float(..), _) => long(
+            out.decline(Declined::Long),
+            number(0),
+        ),
+        (_, Scalar::Long(signed), Scalar::Float(format)) => long::convert::to_float(
+            out, signed, format, value,
+        ),
+        (_, Scalar::Int(int), _) => long::widen(out, int, value.low),
+        (_, Scalar::Long(_), _) => value,
+        (_, Scalar::Bool, _) => unreachable!(),
+    }
+}
+
+/// A local of more than a word can't take one.
+pub(crate) fn set_short(pass: &mut Lowering<'_>, local: Local, value: Word)
+    requires { IsSet_ pass.old × Has pass.old.out value × Knows pass.old (suc local) }
+    ensures value { SetsWord pass.old pass.new local value }
+    ensures exists { Stays pass.old pass.new }
+{
+    if pass.home(local).size > 8 {
+        pass.out.decline(Declined::Long);
+        return;
+    }
+    pass.set_word(local, value);
+}
+
+fn set_long(pass: &mut Lowering<'_>, local: Local, value: Long)
+    requires { IsSet_ pass.old × HasLong pass.old.out value × Knows pass.old (suc local) }
+    ensures value { SetsLong pass.old pass.new local value }
+    ensures exists { Stays pass.old pass.new }
+{
+    let low = move_aside(pass, local, value.low);
+    let high = move_aside(pass, local, value.high);
+    pass.set_words(local, &[low, high]);
+}
+
+/// The same word, in no register of the local's.
+fn move_aside(pass: &mut Lowering<'_>, local: Local, value: Word) -> Word
+    requires { IsSet_ pass.old × Has pass.old.out value × Knows pass.old (suc local) }
+    ensures value { MovesAside pass.old pass.new local value result }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    let second = pair::second_register(pass, local);
+    match value {
+        Word::Reg { reg } if reg.id == local || reg.id == second.id => word(
+            pass.out.copy(Class::Int, value),
+        ),
+        _ => value,
+    }
+}
+
+pub(crate) fn scalar_unary(out: &mut Builder, op: UnaryOp, scalar: Scalar, value: Word) -> Word
+    requires exist { Has out.old value }
+    requires given { Scalars.is_long scalar ≡ false }
+    ensures value {
+        Scalars.covers_unary scalar op ≡ true
+        → Calculates out.old out.new result
+            (λ floats regs. Scalars.can_apply floats scalar op (operand regs value))
+            λ floats regs. Scalars.apply floats scalar op (operand regs value)
+    }
+    ensures declined { Scalars.covers_unary scalar op ≡ false → Declines out.old out.new }
+    ensures exists { Makes out.old out.new result }
+{
+    match scalar {
+        Scalar::Bool => integer::bool_not(out, value),
+        Scalar::Int(int) => integer::integer_unary(out, op, int, value),
+        Scalar::Float(format) => float::float_unary(out, op, format, value),
+        Scalar::Long(_) => unreachable!(),
+    }
+}
+
+pub(crate) fn scalar_binary(
+    out: &mut Builder,
+    op: BinaryOp,
+    scalar: Scalar,
+    left: Word,
+    right: Word,
+) -> Word
+    requires exist { Has out.old left × Has out.old right }
+    requires given { Scalars.is_long scalar ≡ false }
+    ensures value {
+        Scalars.covers_binary scalar op ≡ true
+        → Calculates out.old out.new result
+            (λ floats regs.
+              Scalars.can_operate floats scalar op (operand regs left) (operand regs right))
+            λ floats regs. Scalars.operate floats scalar op (operand regs left) (operand regs right)
+    }
+    ensures declined { Scalars.covers_binary scalar op ≡ false → Declines out.old out.new }
+    ensures exists { Makes out.old out.new result }
+{
+    match scalar {
+        Scalar::Bool => integer::bool_binary(out, op, left, right),
+        Scalar::Int(int) => integer::integer_binary(out, op, int, left, right),
+        Scalar::Float(format) => float::float_binary(out, op, format, left, right),
+        Scalar::Long(_) => unreachable!(),
+    }
+}
+
+pub(crate) fn cast_to_int(out: &mut Builder, mode: Mode, from: Scalar, to: Int, value: Word) -> Word
+    requires exist { Has out.old value }
+    requires given { Scalars.is_long from ≡ false }
+    ensures value {
+        Calculates out.old out.new result
+          (λ floats regs. Scalars.can_be_int floats mode from to (operand regs value))
+          λ floats regs. Scalars.to_int floats mode from to (operand regs value)
+    }
+    ensures exists { Makes out.old out.new result }
+{
+    match from {
+        Scalar::Bool => cast::bool_to_int(out, mode, to, value),
+        Scalar::Int(int) => cast::int_to_int(out, mode, int, to, value),
+        Scalar::Float(format) if mode == Mode::Saturating => cast::saturate_float(
+            out, format, to, value,
+        ),
+        Scalar::Float(format) => cast::float_to_int(out, format, to, value),
+        Scalar::Long(_) => unreachable!(),
+    }
+}
+
+fn is_long(scalar: Scalar) -> bool
+    ensures { result ≡ Scalars.is_long scalar }
+{
+    matches!(scalar, Scalar::Long(_))
+}
+
+pub(crate) fn as_number(scalar: Scalar) -> Scalar
+    ensures { result ≡ Scalars.as_number scalar }
+{
+    match scalar {
+        Scalar::Bool => Scalar::Int(U8),
+        other => other,
+    }
+}

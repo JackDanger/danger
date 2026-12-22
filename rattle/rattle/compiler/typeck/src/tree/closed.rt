@@ -1,0 +1,352 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading a finished tree, whose indices are in range.
+
+ghost { from Rattle.typeck.specs.Closed use IsClosedAt, ids_of };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Column, HasArm, HasClosure, HasExpr, HasField, HasKind, HasPattern, HasPatternKind, HasRun,
+    HasStatement, HasSubpattern, HasTy, HasVariable, Ids, size
+};
+ghost { from Rattle.types.specs.Ranges use count };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use super::is_in;
+use crate::{
+    Arm, Closure, Declaration, Expr, ExprKind, Opening, Pattern, PatternKind, Run, Statement, Tree,
+    Variable,
+};
+use base::{ItemId, Span};
+use types::{Inference, Items, Settings, Ty, Variance};
+
+#[derive(Drop)]
+pub struct ClosedTree<'a> {
+    tree: &'a Tree,
+    /// Only contracts read these two: the items and the number of types that the tree may mention.
+    items: &'a Items,
+    terms: u32,
+    /// By variable, up to the last that is addressed.
+    addressed: Vec<bool>,
+    ghost invariant: { IsClosedAt items.now terms tree.now },
+}
+
+impl<'a> std::marker::Model for ClosedTree<'a> {
+    ghost Value = { Ids };
+
+    ghost ClosedTree = { λ tree items terms addressed. ids_of items.now terms tree.now };
+}
+
+impl<'a> ClosedTree<'a> {
+    pub fn new(tree: &'a Tree, items: &'a Items, inference: &Inference) -> Self
+        requires { IsClosedAt items.now (count inference.now.inner.table) tree.now }
+        ensures { result ≡ ids_of items.now (count inference.now.inner.table) tree.now }
+    {
+        let terms = inference.inner.count();
+        let bare = ClosedTree {
+            tree,
+            items,
+            terms,
+            addressed: Vec::new(),
+        };
+        let addressed = bare.find_addressed();
+        ClosedTree {
+            tree,
+            items,
+            terms,
+            addressed,
+        }
+    }
+
+    /// Those of the module that the body is in.
+    #[inline]
+    pub fn settings(&self) -> Settings {
+        self.tree.settings
+    }
+
+    pub fn is_constant(&self, expr: Expr) -> bool {
+        self.tree.is_constant(expr)
+    }
+
+    pub fn openings(&self) -> &'a [Opening] {
+        &self.tree.openings
+    }
+
+    /// The read-only static that holds each string literal.
+    pub fn strings(&self) -> &'a [(ItemId, Vec<u8>)] {
+        &self.tree.strings
+    }
+
+    /// The initializer of each static that a value was moved to, inner ones first.
+    pub fn promoted(&self) -> &'a [Closure]
+        ensures { All (HasClosure self.now) result.now }
+    {
+        &self.tree.promoted
+    }
+
+    /// Whether that source is inside a `const { .. }`.
+    pub fn is_in_const_block(&self, span: Span) -> bool {
+        self.tree.const_blocks.iter().any(|&block| {
+            matches!(self.tree.nodes.get(block as usize), Some(&(_, _, whole)) if is_in(span, whole))
+        })
+    }
+
+    /// The real type behind a returned `impl Trait`, and where the result is written.
+    pub fn hidden(&self) -> Option<(Span, Ty)>
+        ensures { IfSome result (λ it. HasTy self.now it.1) }
+    {
+        self.tree.hidden
+    }
+
+    /// Each of its impls, with the real type's witness. One may come again, with another that has to agree.
+    pub fn real_witnesses(&self) -> &'a [(ItemId, Ty)]
+        ensures { All (λ it. HasTy self.now it.1) result.now }
+    {
+        &self.tree.real_witnesses
+    }
+
+    #[inline]
+    pub fn kind(&self, expr: Expr) -> ExprKind
+        requires { HasExpr self.now expr }
+        ensures { HasKind self.now result }
+    {
+        self.tree.nodes[expr.0 as usize].0
+    }
+
+    #[inline]
+    pub fn ty(&self, expr: Expr) -> Ty
+        requires { HasExpr self.now expr }
+        ensures { HasTy self.now result }
+    {
+        self.tree.nodes[expr.0 as usize].1
+    }
+
+    #[inline]
+    pub fn span(&self, expr: Expr) -> Span
+        requires { HasExpr self.now expr }
+    {
+        self.tree.nodes[expr.0 as usize].2
+    }
+
+    /// Whether the function makes a raw pointer to this variable, or to a place that it leads to.
+    pub fn is_addressed(&self, variable: Variable) -> bool {
+        matches!(self.addressed.get(variable.index()), Some(&true))
+    }
+
+    fn find_addressed(&self) -> Vec<bool> {
+        let mut found = Vec::new();
+        for node in &self.tree.nodes {
+            if let ExprKind::Address(place) = node.0 {
+                if let Some(variable) = self.root_of(place) {
+                    mark(&mut found, variable.index());
+                }
+            }
+        }
+        found
+    }
+
+    /// The variables that are borrowed whole inside an expression, as `x` is by `&x` and not by `&*x`.
+    pub fn borrowed_in(&self, expr: Expr) -> Vec<Variable>
+        requires { HasExpr self.now expr }
+    {
+        // What is inside it is numbered just before it.
+        let (start, mut index, mut borrowed) = (self.span(expr).start(), expr.0, Vec::new());
+        while index > 0
+            && let Some(part) = self.expr_at(index - 1)
+            && self.span(part).start() >= start
+        {
+            if let ExprKind::Borrow(_, place) = self.kind(part)
+                && let ExprKind::Variable(variable) = self.kind(place)
+            {
+                borrowed.push(variable);
+            }
+            index -= 1;
+        }
+        borrowed
+    }
+
+    /// The variable that a place or a borrow starts from.
+    pub fn root_of(&self, place: Expr) -> Option<Variable>
+        requires { HasExpr self.now place }
+        ensures { IfSome result (HasVariable self.now) }
+    {
+        let mut current = place;
+        while let Some(base) = self.base_of(current) {
+            current = base;
+        }
+        match self.kind(current) {
+            ExprKind::Variable(variable) => Some(variable),
+            _ => None,
+        }
+    }
+
+    /// What a place is a part of or is reached through, or what a borrow is of.
+    pub fn base_of(&self, expr: Expr) -> Option<Expr>
+        requires { HasExpr self.now expr }
+        ensures { IfSome result (HasExpr self.now) }
+    {
+        match self.kind(expr) {
+            ExprKind::Field(base, _)
+            | ExprKind::Deref(base)
+            | ExprKind::Index(base, _)
+            | ExprKind::OverloadedDeref(base)
+            | ExprKind::OverloadedIndex(base, _)
+            | ExprKind::Borrow(_, base) => Some(base),
+            _ => None,
+        }
+    }
+
+    /// The expression that the source wrote, without any coercions around it.
+    pub fn written(&self, expr: Expr) -> Expr
+        requires { HasExpr self.now expr }
+        ensures { HasExpr self.now result }
+    {
+        let (coercions, mut inner) = (&self.tree.coercions, expr);
+        while let Ok(index) = coercions.binary_search_by_key(&inner.0, |it| it.0.0) {
+            inner = coercions[index].1;
+        }
+        inner
+    }
+
+    pub fn pattern_kind(&self, pattern: Pattern) -> PatternKind
+        requires { HasPattern self.now pattern }
+        ensures { HasPatternKind self.now result }
+    {
+        self.tree.patterns[pattern.0 as usize].0
+    }
+
+    pub fn pattern_ty(&self, pattern: Pattern) -> Ty
+        requires { HasPattern self.now pattern }
+        ensures { HasTy self.now result }
+    {
+        self.tree.patterns[pattern.0 as usize].1
+    }
+
+    pub fn pattern_span(&self, pattern: Pattern) -> Span
+        requires { HasPattern self.now pattern }
+    {
+        self.tree.patterns[pattern.0 as usize].2
+    }
+
+    /// They are numbered from 0, in the order that they were made.
+    pub fn expr_at(&self, index: u32) -> Option<Expr>
+        ensures { IfSome result (HasExpr self.now) }
+    {
+        if self.has_expr(Expr(index)) {
+            Some(Expr(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_expr(&self, expr: Expr) -> bool
+        ensures { IsTrue result → HasExpr self.now expr }
+    {
+        (expr.0 as usize) < self.tree.nodes.len()
+    }
+
+    pub fn has_pattern(&self, pattern: Pattern) -> bool
+        ensures { IsTrue result → HasPattern self.now pattern }
+    {
+        (pattern.0 as usize) < self.tree.patterns.len()
+    }
+
+    /// If the path of a call or a function names a lifetime, the function's lifetimes and arguments as it wrote them.
+    pub fn written_instance(&self, expr: Expr) -> Option<Ty>
+        ensures { IfSome result (HasTy self.now) }
+    {
+        for &(other, instance) in &self.tree.written_instances {
+            if other == expr {
+                return Some(instance);
+            }
+        }
+        None
+    }
+
+    /// If a pattern's path or annotation names a lifetime, that type and how the matched value's has to fit it.
+    pub fn written_type(&self, pattern: Pattern) -> Option<(Variance, Ty)>
+        ensures { IfSome result (λ it. HasTy self.now it.1) }
+    {
+        for &(other, variance, ty) in &self.tree.written_types {
+            if other == pattern {
+                return Some((variance, ty));
+            }
+        }
+        None
+    }
+
+    /// The types, with their lifetimes, that annotations around patterns give to variables.
+    pub fn annotations(&self) -> &'a [(Variable, Ty)]
+        ensures { All (λ it. HasTy self.now it.1) result.now }
+    {
+        &self.tree.annotations
+    }
+
+    pub fn variable(&self, variable: Variable) -> &'a Declaration
+        requires { HasVariable self.now variable }
+        ensures { HasTy self.now result.now.ty }
+    {
+        &self.tree.variables[variable.0 as usize]
+    }
+
+    pub fn closure(&self, index: u32) -> Closure
+        requires { index < size self.now.sizes Column.closures }
+        ensures { HasClosure self.now result }
+    {
+        self.tree.closures[index as usize]
+    }
+
+    pub fn exprs(&self, run: Run) -> &'a [Expr]
+        requires { HasRun self.now Column.exprs run }
+        ensures { All (HasExpr self.now) result.now }
+    {
+        &self.tree.exprs[run.start as usize..run.end as usize]
+    }
+
+    pub fn types(&self, run: Run) -> &'a [Ty]
+        requires { HasRun self.now Column.types run }
+        ensures { All (HasTy self.now) result.now }
+    {
+        &self.tree.types[run.start as usize..run.end as usize]
+    }
+
+    pub fn fields(&self, run: Run) -> &'a [(u32, Expr)]
+        requires { HasRun self.now Column.fields run }
+        ensures { All (HasField self.now) result.now }
+    {
+        &self.tree.fields[run.start as usize..run.end as usize]
+    }
+
+    pub fn statements(&self, run: Run) -> &'a [Statement]
+        requires { HasRun self.now Column.statements run }
+        ensures { All (HasStatement self.now) result.now }
+    {
+        &self.tree.statements[run.start as usize..run.end as usize]
+    }
+
+    pub fn arms(&self, run: Run) -> &'a [Arm]
+        requires { HasRun self.now Column.arms run }
+        ensures { All (HasArm self.now) result.now }
+    {
+        &self.tree.arms[run.start as usize..run.end as usize]
+    }
+
+    pub fn subpatterns(&self, run: Run) -> &'a [(u32, Pattern)]
+        requires { HasRun self.now Column.subpatterns run }
+        ensures { All (HasSubpattern self.now) result.now }
+        ensures few { length result.now < 4294967296 }
+    {
+        &self.tree.subpatterns[run.start as usize..run.end as usize]
+    }
+}
+
+fn mark(marks: &mut Vec<bool>, index: usize) {
+    if index < marks.len() {
+        marks[index] = true;
+    } else {
+        marks.resize(index, false);
+        marks.push(true);
+    }
+}

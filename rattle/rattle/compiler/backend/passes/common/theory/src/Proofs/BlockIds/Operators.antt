@@ -1,0 +1,326 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operators read no provenance, and give none.
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Floats use FloatTy, as_float, float_result, float_value
+from RattleLanguage.Operators use
+    as_integer, binary_value, carry_in, cast_value, comparison, constant_value, exact, float_binary,
+    float_unary, funnel_value, int_binary, int_result, int_wide, mul_add_value, reinterpreted_value,
+    rounded_value, saturated_value, shift, truncated_value, unary_value, wide_values
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Ty, UnaryOp, WideOp, add, any_nan, canonical, copy_sign, div, eq,
+    maximum, minimum, mul, overflowing_add, overflowing_sub, raw_pointer, rem, shl, shr, sqrt,
+    strict, sub, to_whole, usize, widening_mul, wrapping
+from RattleLanguage.Value use BlockId, Value, aggregate, any_bytes, float, int, ptr, unit
+from RattleMirOptimizer.BlockIds use in_value
+from RattleMirOptimizer.Proofs.BlockIds.Options use
+    Moved, both_none, either_way, equal, moves_to, same, via, ◌>>=◌
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev pub is_plain : Value → Bool
+is_plain (ptr _) = false
+is_plain (any_bytes _ _) = false
+is_plain (aggregate _ _ _) = false
+is_plain _ = true
+
+pub data Always {A : Type 0} (test : A → Bool) : Option A → Type 0 where
+  when_none : Always test none
+  when_some : {a : A} → test a ≡ true → Always test (some a)
+
+abbrev pub Plain : Option Value → Type 0
+Plain = Always is_plain
+
+mod _ {B : Type 0} {test : B → Bool} where
+  in_both : (b : Bool) {o p : Option B} → Always test o → Always test p → Always test (cond b o p)
+  in_both true it _ = it
+  in_both false _ it = it
+
+  after_any : {A : Type 0} (o : Option A) {k : A → Option B}
+      → ((a : A) → Always test (k a))
+      → Always test (bind o k)
+  after_any none _ = when_none
+  after_any (some a) next = next a
+
+float_is_plain : (ty : FloatTy) (x : Float) → Plain (some (float_value ty x))
+float_is_plain record { is_maybe_nan = true; .. } _ = when_some refl
+float_is_plain _ _ = when_some refl
+
+float_result_is_plain : (mode : Mode) (ty : FloatTy) (x : Float) → Plain (float_result mode ty x)
+float_result_is_plain strict ty x = in_both _ (float_is_plain ty x) when_none
+float_result_is_plain any_nan _ _ = when_some refl
+float_result_is_plain _ _ _ = when_none
+
+exact_is_plain : (ty : IntTy) (n : ℤ) → Plain (exact ty n)
+exact_is_plain _ _ = in_both _ (when_some refl) when_none
+
+int_result_is_plain : (mode : Mode) (ty : IntTy) (n : ℤ) → Plain (int_result mode ty n)
+int_result_is_plain strict ty n = exact_is_plain ty n
+int_result_is_plain any_nan _ _ = when_none
+int_result_is_plain _ _ _ = when_some refl
+
+shift_is_plain :
+    (mode : Mode) (ty : IntTy) (amount : ℤ) (f : ℕ → ℤ) → Plain (shift mode ty amount f)
+shift_is_plain strict _ (pos _) _ = in_both _ (when_some refl) when_none
+shift_is_plain wrapping _ _ _ = when_some refl
+shift_is_plain _ _ _ _ = when_none
+
+comparison_is_plain : (op : BinaryOp) (a b : ℤ) → Plain (comparison op a b)
+comparison_is_plain eq _ _ = when_some refl
+comparison_is_plain _ _ _ = search (when_some, when_none)
+
+int_binary_is_plain : (op : BinaryOp) (ty : IntTy) (a b : ℤ) → Plain (int_binary op ty a b)
+int_binary_is_plain (add mode) _ _ _ = int_result_is_plain mode _ _
+int_binary_is_plain (sub mode) _ _ _ = int_result_is_plain mode _ _
+int_binary_is_plain (mul mode) _ _ _ = int_result_is_plain mode _ _
+int_binary_is_plain (div mode) _ _ _ = in_both _ when_none (int_result_is_plain mode _ _)
+int_binary_is_plain (rem _) _ _ _ = after_any _ λ _. when_some refl
+int_binary_is_plain (BinaryOp.min strict) _ _ _ = when_some refl
+int_binary_is_plain (BinaryOp.min _) _ _ _ = when_none
+int_binary_is_plain (BinaryOp.max strict) _ _ _ = when_some refl
+int_binary_is_plain (BinaryOp.max _) _ _ _ = when_none
+int_binary_is_plain (minimum _) _ _ _ = when_none
+int_binary_is_plain (maximum _) _ _ _ = when_none
+int_binary_is_plain copy_sign _ _ _ = when_none
+int_binary_is_plain (shl mode) _ _ _ = shift_is_plain mode _ _ _
+int_binary_is_plain (shr mode) _ _ _ = shift_is_plain mode _ _ _
+int_binary_is_plain _ _ _ _ = when_some refl
+
+float_binary_is_plain :
+    (op : BinaryOp) (ty : FloatTy) (x y : Float) → Plain (float_binary op ty x y)
+float_binary_is_plain eq _ _ _ = when_some refl
+float_binary_is_plain _ _ _ _ = search (when_some, when_none, float_result_is_plain)
+
+float_unary_is_plain : (op : UnaryOp) (ty : FloatTy) (x : Float) → Plain (float_unary op ty x)
+float_unary_is_plain UnaryOp.neg ty _ = float_is_plain ty _
+float_unary_is_plain (UnaryOp.abs strict) ty _ = float_is_plain ty _
+float_unary_is_plain canonical _ _ = when_some refl
+float_unary_is_plain (sqrt mode) _ _ = float_result_is_plain mode _ _
+float_unary_is_plain (to_whole mode _) _ _ = float_result_is_plain mode _ _
+float_unary_is_plain UnaryOp.is_nan _ _ = when_some refl
+float_unary_is_plain _ _ _ = when_none
+
+ruleset plain_results = (when_some, when_none, in_both, after_any, float_result_is_plain,
+    int_result_is_plain, comparison_is_plain, int_binary_is_plain, float_binary_is_plain,
+    float_unary_is_plain)
+
+binary_is_plain : (op : BinaryOp) (a b : Value) → Plain (binary_value op a b)
+binary_is_plain eq unit unit = when_none
+binary_is_plain _ unit unit = when_none
+binary_is_plain _ _ unit = search plain_results
+binary_is_plain _ _ _ = search plain_results
+
+unary_is_plain : (op : UnaryOp) (a : Value) → Plain (unary_value op a)
+unary_is_plain canonical unit = when_none
+unary_is_plain _ unit = when_none
+unary_is_plain _ _ = search plain_results
+
+cast_is_plain : (ty : Ty) (a : Value) → Plain (cast_value ty a)
+cast_is_plain usize unit = when_none
+cast_is_plain _ unit = search plain_results
+cast_is_plain _ _ = search plain_results depth 6
+
+truncated_is_plain : (ty : Ty) (a : Value) → Plain (truncated_value ty a)
+truncated_is_plain usize unit = when_none
+truncated_is_plain _ unit = when_none
+truncated_is_plain _ _ = search plain_results depth 6
+
+saturated_is_plain : (ty : Ty) (a : Value) → Plain (saturated_value ty a)
+saturated_is_plain usize unit = when_none
+saturated_is_plain _ unit = when_none
+saturated_is_plain _ _ = search plain_results
+
+rounded_is_plain : (mode : Mode) (ty : Ty) (a : Value) → Plain (rounded_value mode ty a)
+rounded_is_plain strict usize unit = when_none
+rounded_is_plain _ usize unit = when_none
+rounded_is_plain _ _ unit = when_none
+rounded_is_plain _ _ _ = search (plain_results, float_is_plain)
+
+reinterpreted_is_plain : (ty : Ty) (a : Value) → Plain (reinterpreted_value ty a)
+reinterpreted_is_plain (Ty.int _) (float _ _) = search plain_results
+reinterpreted_is_plain (Ty.float _) (int _ (pos _)) = search plain_results
+reinterpreted_is_plain _ _ = when_none
+
+wide_is_plain : (op : WideOp) (ty : IntTy) (a b : ℤ) (more : List Value)
+    → Always (all is_plain) (int_wide op ty a b more)
+wide_is_plain overflowing_add _ _ _ _ = after_any _ λ _. when_some refl
+wide_is_plain overflowing_sub _ _ _ _ = after_any _ λ _. when_some refl
+wide_is_plain widening_mul ty _ _ [ c, d ] =
+    after_any (as_integer ty c) λ _. after_any (as_integer ty d) λ _. when_some refl
+wide_is_plain _ _ _ _ [] = when_some refl
+wide_is_plain _ _ _ _ _ = when_none
+
+mod _ (f : BlockId → BlockId) where
+  plain_stays : (value : Value) → is_plain value ≡ true → value ≡ in_value f value
+  plain_stays (ptr _) plain = absurd (false≢true plain)
+  plain_stays (any_bytes _ _) plain = absurd (false≢true plain)
+  plain_stays (aggregate _ _ _) plain = absurd (false≢true plain)
+  plain_stays _ _ = refl
+
+  plains_stay :
+      (values : List Value) → all is_plain values ≡ true → values ≡ map (in_value f) values
+  plains_stay [] _ = refl
+  plains_stay (first ∷ rest) plain =
+      cc (plain_stays first (grind_qf only plain), plains_stay rest (grind_qf only plain))
+
+  plain_moves : {o : Option Value} → Plain o → Moved (in_value f) o o
+  plain_moves when_none = both_none
+  plain_moves (when_some plain) = moves_to (plain_stays _ plain)
+
+  plains_move : {o : Option (List Value)} → Always (all is_plain) o → Moved (map (in_value f)) o o
+  plains_move when_none = both_none
+  plains_move (when_some plain) = moves_to (plains_stay _ plain)
+
+  by_plainness : {o p : Option Value} → Plain o → p ≡ o → Moved (in_value f) o p
+  by_plainness {o} plain e = subst⁻¹ (Moved (in_value f) o) e (plain_moves plain)
+
+  pub left_is_blind :
+      (op : BinaryOp) (a b : Value) → binary_value op (in_value f a) b ≡ binary_value op a b
+  left_is_blind eq unit unit = refl
+  left_is_blind _ unit unit = refl
+  left_is_blind _ _ unit = refl
+  left_is_blind _ _ _ = refl
+
+  pub right_is_blind :
+      (op : BinaryOp) (a b : Value) → binary_value op a (in_value f b) ≡ binary_value op a b
+  right_is_blind eq unit unit = refl
+  right_is_blind _ unit unit = refl
+  right_is_blind _ _ unit = refl
+  right_is_blind _ _ _ = refl
+
+  pub binary_moves : (op : BinaryOp) (a b : Value)
+      → Moved (in_value f) (binary_value op a b) (binary_value op (in_value f a) (in_value f b))
+  binary_moves op a b =
+      by_plainness (binary_is_plain op a b) (left_is_blind op a _ ∙ right_is_blind op a b)
+
+  abbrev pub Commuting : (Value → Option Value) → Type 0
+  Commuting operator = (a : Value) → Moved (in_value f) (operator a) (operator (in_value f a))
+
+  commuting : (operator : Value → Option Value)
+      → ((a : Value) → Plain (operator a))
+      → ((a : Value) → operator (in_value f a) ≡ operator a)
+      → Commuting operator
+  commuting _ plain blind a = by_plainness (plain a) (blind a)
+
+  pub unary_moves : (op : UnaryOp) → Commuting (unary_value op)
+  unary_moves op = commuting (unary_value op) (unary_is_plain op) (blind op)
+    where
+      blind : (op : UnaryOp) (a : Value) → unary_value op (in_value f a) ≡ unary_value op a
+      blind canonical unit = refl
+      blind _ unit = refl
+      blind _ _ = refl
+
+  pub cast_moves : (ty : Ty) → Commuting (cast_value ty)
+  cast_moves ty = commuting (cast_value ty) (cast_is_plain ty) (blind ty)
+    where
+      blind : (ty : Ty) (a : Value) → cast_value ty (in_value f a) ≡ cast_value ty a
+      blind usize unit = refl
+      blind _ unit = refl
+      blind _ _ = refl
+
+  pub truncated_moves : (ty : Ty) → Commuting (truncated_value ty)
+  truncated_moves ty = commuting (truncated_value ty) (truncated_is_plain ty) (blind ty)
+    where
+      blind : (ty : Ty) (a : Value) → truncated_value ty (in_value f a) ≡ truncated_value ty a
+      blind usize unit = refl
+      blind _ unit = refl
+      blind _ _ = refl
+
+  pub saturated_moves : (ty : Ty) → Commuting (saturated_value ty)
+  saturated_moves ty = commuting (saturated_value ty) (saturated_is_plain ty) (blind ty)
+    where
+      blind : (ty : Ty) (a : Value) → saturated_value ty (in_value f a) ≡ saturated_value ty a
+      blind usize unit = refl
+      blind _ unit = refl
+      blind _ _ = refl
+
+  pub reinterpreted_moves : (ty : Ty) → Commuting (reinterpreted_value ty)
+  reinterpreted_moves ty = commuting (reinterpreted_value ty) (reinterpreted_is_plain ty) (blind ty)
+    where
+      blind :
+          (ty : Ty) (a : Value) → reinterpreted_value ty (in_value f a) ≡ reinterpreted_value ty a
+      blind usize unit = refl
+      blind _ unit = refl
+      blind _ _ = refl
+
+  pub rounded_moves : (mode : Mode) (ty : Ty) → Commuting (rounded_value mode ty)
+  rounded_moves mode ty =
+      commuting (rounded_value mode ty) (rounded_is_plain mode ty) (blind mode ty)
+    where
+      blind : (mode : Mode) (ty : Ty) (a : Value)
+          → rounded_value mode ty (in_value f a) ≡ rounded_value mode ty a
+      blind strict usize unit = refl
+      blind _ usize unit = refl
+      blind _ _ unit = refl
+      blind _ _ _ = refl
+
+  float_stays : (a : Value) → as_float (in_value f a) ≡ as_float a
+  float_stays unit = refl
+  float_stays _ = refl
+
+  pub mul_add_moves : (mode : Mode) (a b c : Value)
+      → Moved
+          (in_value f)
+          (mul_add_value mode a b c)
+          (mul_add_value mode (in_value f a) (in_value f b) (in_value f c))
+  mul_add_moves mode a b c = do
+    _ ← via (equal (float_stays a))
+    _ ← via (equal (float_stays b))
+    _ ← via (equal (float_stays c))
+    _ ← via same
+    plain_moves (float_result_is_plain mode _ _)
+
+  integer_stays : (ty : IntTy) (a : Value) → as_integer ty (in_value f a) ≡ as_integer ty a
+  integer_stays _ unit = refl
+  integer_stays _ _ = refl
+
+  carry_stays : (more : List Value) → carry_in (map (in_value f) more) ≡ carry_in more
+  carry_stays [ unit ] = refl
+  carry_stays [ _ ] = refl
+  carry_stays _ = refl
+
+  wide_is_blind : (op : WideOp) (ty : IntTy) (a b : ℤ) (more : List Value)
+      → int_wide op ty a b (map (in_value f) more) ≡ int_wide op ty a b more
+  wide_is_blind overflowing_add _ _ _ more = rw (carry_stays more)
+  wide_is_blind overflowing_sub _ _ _ more = rw (carry_stays more)
+  wide_is_blind widening_mul ty _ _ [ c, d ] = rw (integer_stays ty c, integer_stays ty d)
+  wide_is_blind _ _ _ _ [] = refl
+  wide_is_blind _ _ _ _ _ = refl
+
+  pub wide_moves : (op : WideOp) (operands : List Value)
+      → Moved
+          (map (in_value f))
+          (wide_values op operands)
+          (wide_values op (map (in_value f) operands))
+  wide_moves op (int ty a ∷ second ∷ more) = do
+    b ← via (equal (integer_stays ty second))
+    subst⁻¹ (Moved (map (in_value f)) (int_wide op ty a b more)) (wide_is_blind op ty a b more)
+        (plains_move (wide_is_plain op ty a b more))
+  wide_moves _ _ = both_none
+
+  pub funnel_moves : (to_the_left : Bool) (operands : List Value)
+      → Moved
+          (in_value f)
+          (funnel_value to_the_left operands)
+          (funnel_value to_the_left (map (in_value f) operands))
+  funnel_moves _ [ int ty _, second, int _ amount ] = do
+    _ ← via (equal (integer_stays ty second))
+    plain_moves (shift_is_plain strict ty amount _)
+  funnel_moves _ _ = both_none
+
+  pub constant_moves :
+      (ty : Ty) (bits : ℕ) → Moved (in_value f) (constant_value ty bits) (constant_value ty bits)
+  constant_moves raw_pointer _ = moves_to refl
+  constant_moves Ty.unit _ = either_way _ (moves_to refl) both_none
+  constant_moves Ty.bool _ = either_way _ (moves_to refl) both_none
+  constant_moves (Ty.int _) _ = either_way _ (moves_to refl) both_none
+  constant_moves (Ty.float _) _ = either_way _ (moves_to refl) both_none
+  constant_moves (Ty.maybe_nan _) _ = either_way _ (moves_to refl) both_none
+  constant_moves _ _ = both_none

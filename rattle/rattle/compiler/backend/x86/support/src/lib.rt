@@ -1,0 +1,281 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Questions about the conditions and constants of x86-64.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.machine.specs.Sizes use width };
+ghost { from Rattle.x64.specs.Places use imm_width };
+ghost { from Rattle.x64_support.specs.Conds use negated };
+ghost { from Rattle.x64_support.specs.Vectors use changes_size, is_unary, is_vector, to_doubles };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use machine::Width;
+use x64::{Cond, FloatLaneOp, FloatOp, Imm, LaneOp, Mem, Op, PackedOp, ShiftOp, Whole};
+
+/// The condition that holds where this one does not.
+pub fn negated(cond: Cond) -> Cond
+    ensures { result ≡ negated cond }
+{
+    match cond {
+        Cond::O => Cond::No,
+        Cond::No => Cond::O,
+        Cond::B => Cond::Ae,
+        Cond::Ae => Cond::B,
+        Cond::E => Cond::Ne,
+        Cond::Ne => Cond::E,
+        Cond::Be => Cond::A,
+        Cond::A => Cond::Be,
+        Cond::S => Cond::Ns,
+        Cond::Ns => Cond::S,
+        Cond::P => Cond::Np,
+        Cond::Np => Cond::P,
+        Cond::L => Cond::Ge,
+        Cond::Ge => Cond::L,
+        Cond::Le => Cond::G,
+        Cond::G => Cond::Le,
+    }
+}
+
+pub fn imm_width(imm: Imm) -> Width
+    ensures { width result ≡ imm_width imm }
+{
+    match imm {
+        Imm::I8 { .. } => Width::W8,
+        Imm::I16 { .. } => Width::W16,
+        Imm::I32 { .. } => Width::W32,
+        Imm::I64 { .. } => Width::W64,
+    }
+}
+
+/// Whether the operation names a vector register.
+pub fn is_vector(op: Op) -> bool
+    ensures { result ≡ is_vector op }
+{
+    match op {
+        Op::FloatLoad { .. }
+        | Op::FloatStore { .. }
+        | Op::Movaps { .. }
+        | Op::VecLoad { .. }
+        | Op::VecStore { .. }
+        | Op::ToXmm { .. }
+        | Op::FromXmm { .. }
+        | Op::FloatArith { .. }
+        | Op::Fma { .. }
+        | Op::MixLanes { .. }
+        | Op::Ucomis { .. }
+        | Op::IntToFloat { .. }
+        | Op::FloatToInt { .. }
+        | Op::FloatToFloat { .. }
+        | Op::Vector { .. }
+        | Op::ShiftLanes { .. }
+        | Op::Pshufd { .. }
+        | Op::Signs { .. }
+        | Op::Long { .. } => true,
+        _ => false,
+    }
+}
+
+/// One of four, by the width.
+fn by_width(w: Width, bytes: bool, words: bool, doubles: bool, quads: bool) -> bool {
+    match w {
+        Width::W8 => bytes,
+        Width::W16 => words,
+        Width::W32 => doubles,
+        Width::W64 => quads,
+    }
+}
+
+fn has_lanes(op: LaneOp, w: Width) -> bool {
+    match op {
+        LaneOp::Add
+        | LaneOp::Sub
+        | LaneOp::UnpackLow
+        | LaneOp::UnpackHigh
+        | LaneOp::Eq
+        | LaneOp::Gt => true,
+        LaneOp::Mul => by_width(w, false, true, true, false),
+        LaneOp::MinSigned
+        | LaneOp::MaxSigned
+        | LaneOp::MinUnsigned
+        | LaneOp::MaxUnsigned
+        | LaneOp::Magnitude
+        | LaneOp::Extend => by_width(w, true, true, true, false),
+        LaneOp::AddClamped
+        | LaneOp::SubClamped
+        | LaneOp::AddClampedSigned
+        | LaneOp::SubClampedSigned => by_width(w, true, true, false, false),
+    }
+}
+
+/// Whether the processor has the operation.
+pub fn has_whole(by: Whole) -> bool {
+    match by {
+        Whole::Lanes { op, w } => has_lanes(op, w),
+        Whole::Floats { .. } | Whole::Packed { .. } | Whole::Align { .. } => true,
+        Whole::Spread { .. } | Whole::Clmul { .. } => true,
+        Whole::ShiftAll { op, w } => match op {
+            ShiftOp::Rol => false,
+            ShiftOp::Shl | ShiftOp::Shr => by_width(w, false, true, true, true),
+            ShiftOp::Sar => by_width(w, false, true, true, false),
+        },
+        Whole::ShiftBy { op, w } => by_width(w, false, false, true, op != ShiftOp::Sar),
+    }
+}
+
+/// Whether the operation reads its second operand alone, so that VEX names no register.
+pub fn is_unary(by: Whole) -> bool
+    ensures { result ≡ is_unary by }
+{
+    match by {
+        Whole::Lanes { op, .. } => op == LaneOp::Magnitude || op == LaneOp::Extend,
+        Whole::Align { .. } | Whole::ShiftBy { .. } | Whole::ShiftAll { .. } => false,
+        Whole::Clmul { .. } => false,
+        Whole::Spread { .. } => true,
+        Whole::Floats { op, .. } => matches!(op, FloatLaneOp::Of { .. }),
+        Whole::Packed { op } => {
+            op == PackedOp::Cvtdq2ps
+                || op == PackedOp::Cvttps2dq
+                || op == PackedOp::Cvtps2pd
+                || op == PackedOp::Cvtpd2ps
+                || op == PackedOp::Cvtdq2pd
+                || op == PackedOp::Cvttpd2dq
+        }
+    }
+}
+
+/// Whether the operation has no form above 128 bits and none on memory: it makes 128 bits of 64 or
+/// 64 of 128, or takes one count for all its lanes.
+pub fn changes_size(by: Whole) -> bool
+    ensures { result ≡ changes_size by }
+{
+    match by {
+        Whole::Lanes { op, .. } => op == LaneOp::Extend,
+        Whole::Packed { op } => {
+            op == PackedOp::Cvtps2pd
+                || op == PackedOp::Cvtpd2ps
+                || op == PackedOp::Cvtdq2pd
+                || op == PackedOp::Cvttpd2dq
+        }
+        Whole::Floats { .. } | Whole::Align { .. } | Whole::ShiftBy { .. } => false,
+        Whole::ShiftAll { .. } | Whole::Spread { .. } | Whole::Clmul { .. } => true,
+    }
+}
+
+/// The conversion of two integers of 32 bits, or of two such floats, to floats of 64 bits.
+pub fn to_doubles(ints: bool) -> PackedOp
+    ensures { result ≡ to_doubles ints }
+{
+    if ints {
+        PackedOp::Cvtdq2pd
+    } else {
+        PackedOp::Cvtps2pd
+    }
+}
+
+pub fn same_float(x: FloatOp, l: FloatOp) -> bool
+    ensures { T result → x ≡ l }
+{
+    match (x, l) {
+        (FloatOp::Add, FloatOp::Add)
+        | (FloatOp::Mul, FloatOp::Mul)
+        | (FloatOp::Sub, FloatOp::Sub)
+        | (FloatOp::Div, FloatOp::Div) => true,
+        (FloatOp::Of { op }, FloatOp::Of { op: op2 }) => op == op2,
+        _ => false,
+    }
+}
+
+pub fn same_floats(x: FloatLaneOp, l: FloatLaneOp) -> bool
+    ensures { T result → x ≡ l }
+{
+    match (x, l) {
+        (FloatLaneOp::Add, FloatLaneOp::Add)
+        | (FloatLaneOp::Mul, FloatLaneOp::Mul)
+        | (FloatLaneOp::Sub, FloatLaneOp::Sub)
+        | (FloatLaneOp::Div, FloatLaneOp::Div)
+        | (FloatLaneOp::Eq, FloatLaneOp::Eq)
+        | (FloatLaneOp::Lt, FloatLaneOp::Lt)
+        | (FloatLaneOp::Le, FloatLaneOp::Le)
+        | (FloatLaneOp::Ne, FloatLaneOp::Ne)
+        | (FloatLaneOp::Min, FloatLaneOp::Min)
+        | (FloatLaneOp::Max, FloatLaneOp::Max) => true,
+        (FloatLaneOp::Of { op }, FloatLaneOp::Of { op: op2 }) => op == op2,
+        _ => false,
+    }
+}
+
+pub fn same_whole(x: Whole, l: Whole) -> bool
+    ensures { T result → x ≡ l }
+{
+    match x {
+        Whole::Lanes { op, w } => match l {
+            Whole::Lanes { op: op2, w: w2 } => op == op2 && w == w2,
+            _ => false,
+        },
+        Whole::Floats { op, f } => match l {
+            Whole::Floats { op: op2, f: f2 } => same_floats(op, op2) && f == f2,
+            _ => false,
+        },
+        Whole::Packed { op } => match l {
+            Whole::Packed { op: op2 } => op == op2,
+            _ => false,
+        },
+        Whole::Align { skip } => match l {
+            Whole::Align { skip: other } => skip == other,
+            _ => false,
+        },
+        Whole::ShiftAll { op, w } => match l {
+            Whole::ShiftAll { op: op2, w: w2 } => op == op2 && w == w2,
+            _ => false,
+        },
+        Whole::Spread { w } => match l {
+            Whole::Spread { w: w2 } => w == w2,
+            _ => false,
+        },
+        Whole::ShiftBy { op, w } => match l {
+            Whole::ShiftBy { op: op2, w: w2 } => op == op2 && w == w2,
+            _ => false,
+        },
+        Whole::Clmul { halves } => match l {
+            Whole::Clmul { halves: other } => halves == other,
+            _ => false,
+        },
+    }
+}
+
+pub fn same_mem(x: Mem, l: Mem) -> bool
+    ensures { T result → x ≡ l }
+{
+    match x {
+        Mem::Base { base, disp } => match l {
+            Mem::Base { base: b, disp: d } => base.n == b.n && disp == d,
+            _ => false,
+        },
+        Mem::Indexed {
+            base,
+            index,
+            scale,
+            disp,
+        } => match l {
+            Mem::Indexed {
+                base: b,
+                index: i,
+                scale: s,
+                disp: d,
+            } => base.n == b.n && index.n == i.n && scale == s && disp == d,
+            _ => false,
+        },
+        Mem::Scaled { index, scale, disp } => match l {
+            Mem::Scaled {
+                index: i,
+                scale: s,
+                disp: d,
+            } => index.n == i.n && scale == s && disp == d,
+            _ => false,
+        },
+    }
+}

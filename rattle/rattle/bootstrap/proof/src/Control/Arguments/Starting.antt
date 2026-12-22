@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state in which a callee starts.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use R11, R12, R13, R14, R15, Rbp, Rbx, Register, Rsp
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_register
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, HasArguments, IsStart, Passing, Signature, Taken, after_argument, after_arguments,
+    arguments_end, by_address, in_word, next_word, none_taken, slot_word, take_slot, type_of,
+    type_size, word_passing, word_register
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use is_word
+from RattleMiniProof.Activation.Changes use IsHome, is_ordered, is_unreachable
+from RattleMiniProof.Control.Arguments.Laying use SameAbove, StandsBy, StandsFor, still_stands
+from RattleMiniProof.Control.Passing use passing_of
+from RattleMiniProof.Host use any_view
+from RattleMiniProof.Invariant use
+    Activation, HasRegisters, IsFrame, Scope, encoding_in, entry_core, frame_pointer, stack_pointer
+from RattleMiniProof.Objects.Layouts use is_type_size
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub signature_with : List Value → (result : Passing) → Signature
+signature_with values result = record {
+  parameters = map (λ value. word_passing (type_of value)) values;
+  result = result;
+}
+
+pub length-cons :
+    {A : Type 0} (first : A) (rest : List A) → length (first ∷ rest) ≡ suc (length rest)
+length-cons _ _ = refl
+
+abbrev HasTaken : (count : ℕ) → Taken → Type 0
+HasTaken count taken = (taken.words ≡ min count 6) × (taken.stack ≡ count - 6)
+
+takes_word : (index : ℕ) (taken : Taken)
+    → HasTaken index taken
+    → HasTaken (suc index) (take_slot (next_word taken) taken)
+takes_word index taken counts =
+    by_test (ltb taken.words 6) (λ is. rw is (grind_qf only (is, counts)))
+      λ is_not. rw is_not (grind_qf only (is_not, counts))
+
+takes_one : (value : Value) (index : ℕ) (taken : Taken)
+    → HasTaken index taken
+    → HasTaken (suc index) (after_argument (word_passing (type_of value)) taken)
+takes_one value index taken counts = rw (passing_of (type_of value)) (
+    by_test (is_word (type_of value)) (λ is. rw is (takes_word index taken counts))
+      λ is_not. rw is_not (takes_word index taken counts))
+
+taken_after : (values : List Value) (index : ℕ) (taken : Taken)
+    → HasTaken index taken
+    → HasTaken
+        (index + length values)
+        (after_arguments (map (λ value. word_passing (type_of value)) values) taken)
+taken_after [] _ _ counts = omega only counts
+taken_after (value ∷ rest) index taken counts =
+    omega only
+      (taken_after rest (suc index) _ (takes_one value index taken counts), length-cons value rest)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub slot : Core → (index : ℕ) → ℕ
+  slot s index =
+      cond (ltb index 6) (s.register (word_register index))
+        (load 8 (stack_pointer this + 8 * (index - 6)) s.bytes)
+
+  mod _ (scope : Scope this) (locals : Locals) (memory : Memory) where
+    abbrev pub HaveArrived : Core → (index : ℕ) → List Value → Type 0
+    HaveArrived _ _ [] = Unit
+    HaveArrived s index (value ∷ rest) =
+        StandsFor this scope memory s.bytes value (slot s index) × HaveArrived s (suc index) rest
+
+    pub record HasCalled (values : List Value) (result : Home) (back : ℕ) (s : Core) : Type 0 where
+      pub has_stack : s.register Rsp + 8 ≡ stack_pointer this
+      pub registers : HasRegisters this (set_register Rsp (stack_pointer this) s)
+      pub has_place : s.register R11 ≡ frame_pointer this - result.depth
+      pub frame : IsFrame this scope locals memory s.bytes
+      pub returns_to : load 8 (stack_pointer this - 8) s.bytes ≡ back
+      pub can_return : back < 2 ^ 47
+      pub has_room : this.plan.limit + 8 * (length values - 6) ≤ this.plan.size
+      pub arguments : HaveArrived s 0 values
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {memory : Memory} (s t : Core) where
+  pub still_arrived : (values : List Value) (first : ℕ)
+      → ((index : ℕ) → index < first + length values → slot this t index ≡ slot this s index)
+      → SameAbove this t.bytes s.bytes
+      → HaveArrived this scope locals memory s first values
+      → HaveArrived this scope locals memory t first values
+  still_arrived [] _ _ _ _ = tt
+  still_arrived (value ∷ rest) first same above (own, others) =
+      (rw (same first (omega only (length-cons value rest)))
+          (still_stands this scope memory _ value _ above own),
+        still_arrived rest (suc first)
+          (λ index inside. same index (omega only (inside, length-cons value rest))) above others)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {memory : Memory} {values : List Value} {result : Home} {back : ℕ} {s : Core}
+    (called : HasCalled this scope locals memory values result back s) where
+  -- The flags and the float registers don't matter.
+  pub called_as : (t : Core)
+      → t.register ≡ s.register
+      → t.bytes ≡ s.bytes
+      → HasCalled this scope locals memory values result back t
+  called_as t same_registers same_bytes =
+      let moved = λ (r : Register). ap (λ (all : Register → ℕ). all r) same_registers in
+      record {
+        has_stack = rw same_registers called.has_stack;
+        registers = record {
+          rsp = refl;
+          rbp = moved Rbp ∙ called.registers.rbp;
+          others =
+              ap (λ (all : Register → ℕ). map all [ Rbx, R12, R13, R14, R15 ]) same_registers
+              ∙ called.registers.others;
+        };
+        has_place = rw same_registers called.has_place;
+        frame = rw same_bytes called.frame;
+        returns_to = rw same_bytes called.returns_to;
+        can_return = called.can_return;
+        has_room = called.has_room;
+        arguments =
+            still_arrived {locals = locals} s t values 0 (λ _ _. rw (same_registers, same_bytes))
+              (λ address _ i. same_bytes i address) called.arguments;
+      }
+
+  pub has_top : (passing : Passing)
+      → let end = arguments_end this.host.setting (signature_with values passing) s in
+        (stack_pointer this ≤ end) × (end + this.plan.limit ≤ frame_pointer this)
+  has_top _ =
+      let order = is_ordered this in
+      let counts = (taken_after values 0 none_taken (refl, refl)).1 in
+      omega only (counts, called.has_stack, called.has_room, order.has_frame)
+
+  mod _ (passing : Passing) {other : ℕ → ℕ}
+      (well_formed : IsWellFormed this.host.setting memory other) where
+    is_slot : (index : ℕ) (taken : Taken)
+        → HasTaken index taken
+        → slot_word this.host.setting (signature_with values passing) s (next_word taken)
+          ≡ slot this s index
+    is_slot index taken counts =
+        by_test (ltb index 6)
+          (λ is_early.
+            let same : taken.words ≡ index = grind_qf only (counts, is_early) in
+            rw (same, is_early))
+          λ is_late.
+            let test : ltb taken.words 6 ≡ false = grind_qf only (counts, is_late) in
+            let at : s.register Rsp + 8 + 8 * taken.stack ≡ stack_pointer this + 8 * (index - 6) =
+              omega only (counts, called.has_stack) in
+            rw (test, is_late, at)
+
+    has_argument : (is_word : Bool) (value : Value) (taken : Taken) (word : ℕ)
+        → slot_word this.host.setting (signature_with values passing) s (next_word taken) ≡ word
+        → StandsBy this scope memory is_word s.bytes value word
+        → HasArgument this.host.setting
+            (signature_with values passing)
+            s
+            (encoding_in this memory)
+            (is_private this.host.setting memory)
+            (cond is_word in_word by_address)
+            value taken
+    has_argument true _ _ _ same it = rw (same, ← this.same_declarations) it
+    has_argument false value _ word same it =
+        let order = is_ordered this in
+        let sized : type_size this.host.setting.program.declarations (type_of value)
+            ≡ type_size this.context.declarations (type_of value) =
+          rw this.same_declarations in
+        rw same
+          (record {
+            is_above =
+                omega only
+                  (has_top passing, it.is_inside, sized, order.has_return, order.is_inside);
+            each = λ address inside.
+                is_unreachable called.frame.is_laid_out well_formed address
+                  (it.is_ours address (grind_qf only inside) (grind_qf only (inside, sized)));
+          },
+            rw (← this.same_declarations) it.holds)
+
+    has_arguments : (rest : List Value) (index : ℕ) (taken : Taken)
+        → HasTaken index taken
+        → HaveArrived this scope locals memory s index rest
+        → HasArguments this.host.setting
+            (signature_with values passing)
+            s
+            (encoding_in this memory)
+            (is_private this.host.setting memory)
+            (map (λ value. word_passing (type_of value)) rest)
+            rest taken
+    has_arguments [] _ _ _ _ = tt
+    has_arguments (value ∷ rest) index taken counts (first, others) =
+        (rw (passing_of (type_of value))
+            (has_argument _ value taken _ (is_slot index taken counts) first),
+          has_arguments rest (suc index) _ (takes_one value index taken counts) others)
+
+  pub is_start : {other : ℕ → ℕ} (passing : Passing) (ty : Concrete) (callee : Callee)
+      → IsWellFormed this.host.setting memory other
+      → IsHome this result
+      → (passing ≡ in_word) ⊎ ((passing ≡ by_address) × (ty ≡ result.type))
+      → IsStart this.host.setting
+          (signature_with values passing)
+          s
+          (encoding_in this memory)
+          (is_private this.host.setting memory)
+          (any_view callee)
+          callee values ty
+  is_start passing ty callee well_formed facts is_passing =
+      let order = is_ordered this in
+      let top = has_top passing in
+      let first = this.is_entry.is_call.passes in
+      let kept : (s.register R14 ≡ (entry_core this).register R14)
+          × (s.register R15 ≡ (entry_core this).register R15) =
+        (cc only called.registers.others, cc only called.registers.others) in
+      record {
+        has_arguments =
+            has_arguments passing well_formed values 0 none_taken (refl, refl) called.arguments;
+        has_descriptor = λ _ _. refl;
+        has_result_place = elim is_passing [
+          | inl is_word ↦ rw is_word (record {
+            is_above = omega only (has_top in_word, order.has_return, order.is_inside);
+            each = λ _ inside. absurd (grind_qf only inside);
+          })
+          | inr (is_address, is_type) ↦
+              let sized : type_size this.host.setting.program.declarations ty ≡ result.size =
+                rw (is_type, ← this.same_declarations)
+                  (is_type_size this.context.declarations result.type result.size facts.has_size) in
+              rw is_address (record {
+                is_above = omega only (has_top by_address, called.has_place, sized, facts.is_inside,
+                    order.has_plan, order.has_return, order.is_inside);
+                each = λ address inside.
+                    is_unreachable called.frame.is_laid_out well_formed address (
+                      inl (inl (grind_qf only (inside, called.has_place, sized, facts.is_inside))));
+              })
+        ];
+        can_return =
+            let at : s.register Rsp ≡ stack_pointer this - 8 = omega only called.has_stack in
+            rw (at, called.returns_to) called.can_return;
+        is_aligned = omega only (called.has_stack, order.has_frame, order.has_reserve,
+            first.is_aligned, this.is_planned.is_ordered);
+        has_thread_pointer = kept.0 ∙ first.has_thread_pointer;
+        has_limit = kept.1 ∙ first.has_limit;
+        is_above_limit = omega only (kept, called.has_stack, first.has_limit, order.has_reserve);
+      }

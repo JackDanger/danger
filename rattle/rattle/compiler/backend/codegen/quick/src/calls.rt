@@ -1,0 +1,788 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls and returns, by the convention of `compiler/backend/codegen/baseline`.
+
+pub mod lookups;
+mod renewing;
+mod wide;
+
+ghost {
+  from Rattle.flat.specs.Internal.Calls use
+    IsNext, IsStaged, ListsWords, Receives, ReceivesEach, ReceivesParameters, ReceivesResult,
+    ReturnsValue, SendsResult, TakesAddress, TakesIn, TakesWords, WritesAbort, by_size, handed_out,
+    one_word, passing_of, returning_of, words_in
+};
+ghost { from Rattle.flat.specs.Internal.Data use SameLists };
+ghost {
+  from Rattle.flat.specs.Internal.Existing use IsIndexed, ScopeExists, StaysIndexed, ValueExists
+};
+ghost { from Rattle.flat.specs.Internal.Flow use KeepsFlow };
+ghost {
+  from Rattle.flat.specs.Internal.Holding use
+    ArgumentsExist, ArgumentsFit, CalleeExists, CanGo, CanPass, DatumExists, HasCome, HasStaged,
+    IsBacked, SpendsExisting, StagesExisting, StaysListed, StaysListedWith, ValuesExist,
+    YieldsExisting, words_below
+};
+ghost {
+  from Rattle.flat.specs.Internal.Invoking use
+    AreNumbered, FindsFirst, FindsPlace, MakesTemporary, PassesAll, PassesOne, PassesSecond, Sends,
+    WritesCall, answer_for, front_for, kind_of, pointer_of, results_for, symbol_of, symbols_for,
+    takes_as_is
+};
+ghost { use Rattle.flat.specs.Internal.Lines };
+ghost { from Rattle.flat.specs.Internal.Lines use AreWords, EndsStraight, Pushed, WritesRoutine };
+ghost { from Rattle.flat.specs.Internal.Types use IsType };
+ghost { from Rattle.flat.specs.Open use count };
+ghost { from Rattle.flat.types use data-Form as Form };
+ghost { from Rattle.mir.specs.Meaning use abort_kind_of };
+ghost { from Rattle.x64_backend.types use signature-Passing as Passing };
+ghost { use Rattle.x64_refinement.specs.Internal.Statement as Statements };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::builder::Builder;
+use crate::data::doubles::Doubles;
+use crate::data::{Datum, Form, Lowerer, Type, halves, memory, padded};
+use crate::fold::address;
+use crate::scalars;
+use crate::table::Table;
+use base::ItemId;
+use flat_ir::*;
+use limits::MAX_OFFSET;
+use mir::AbortKind;
+use object::{Runtime, Symbol};
+use renewing::{on_side, second_word};
+use x64_backend::Passing;
+
+/// Hands out a call's registers and stack slots in order.
+#[derive(Clone, Copy)]
+struct Slots {
+    words: u8,
+    floats: u8,
+    stack: u32,
+}
+
+const NO_SLOTS: Slots = Slots {
+    words: 0,
+    floats: 0,
+    stack: 0,
+};
+
+impl Slots {
+    #[inline]
+    fn next(&mut self, kind: Kind, is_float: bool) -> Op
+        requires { handed_out self.old < 2 ^ 32 }
+        ensures meaning { IsNext self.old self.new kind is_float result }
+        ensures counts { handed_out self.new ≤ handed_out self.old + 1 }
+        ensures exists { (result.kind ≡ kind) × (result.a ≡ 0) × (result.b ≡ 0) × (result.c ≡ 0) }
+    {
+        if is_float && self.floats < 8 {
+            self.floats += 1;
+            return op(kind, 8, XMM0 + self.floats - 1, FLOAT, ANY, ANY);
+        } else if self.words < 6 {
+            self.words += 1;
+            return op(kind, 8, word_register(self.words - 1), 8, ANY, ANY);
+        }
+        self.stack += 1;
+        Op {
+            x: ON_STACK,
+            ..marker(kind, 0, self.stack - 1)
+        }
+    }
+}
+
+/// `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`.
+#[inline(always)]
+#[total]
+fn word_register(index: u8) -> u8
+    ensures { index < 6 → result ≡ Lines.word_register index }
+{
+    (shifted_down(0x98_1267, index.wrapping_mul(4)) % 16) as u8
+}
+
+#[inline(always)]
+#[total]
+pub fn passing(ty: Type) -> Passing
+    ensures meaning { result ≡ passing_of ty }
+    ensures exists { IsType ty → CanPass result ty }
+{
+    match ty.size {
+        0 => Passing::Nothing,
+        _ if ty.form == Form::Float => Passing::Float,
+        1..=8 => Passing::Word,
+        9..=16 => Passing::TwoWords,
+        _ => Passing::Address,
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn returning(ty: Type) -> Passing
+    ensures meaning { result ≡ returning_of ty }
+    ensures exists { IsType ty → CanGo result ty }
+{
+    if ty.size > 0 && ty.form == Form::Float {
+        Passing::Float
+    } else {
+        by_size(ty)
+    }
+}
+
+/// Whether a generic function's signature has a way to pass this type.
+#[inline(always)]
+#[total]
+pub fn suits(way: Passing, ty: Type) -> bool
+    ensures meaning { IsTrue result → (way ≡ Passing.Address) ⊎ (way ≡ passing_of ty) }
+    ensures exists { IsTrue result → IsType ty → CanPass way ty }
+{
+    way == Passing::Address || way == passing(ty)
+}
+
+#[inline(always)]
+#[total]
+pub fn suits_result(way: Passing, ty: Type) -> bool
+    ensures meaning { IsTrue result → (way ≡ Passing.Address) ⊎ (way ≡ returning_of ty) }
+    ensures exists { IsTrue result → IsType ty → CanGo way ty }
+{
+    way == Passing::Address || way == returning(ty)
+}
+
+/// Whom to call. A generic function also takes its descriptor.
+#[derive(Clone, Copy)]
+pub enum Callee {
+    Function(ItemId, Value),
+    Code(Value),
+    Descriptor(Value),
+}
+
+/// How a call through a descriptor passes an argument.
+#[inline(always)]
+#[total]
+fn as_one_word(ty: Type) -> Passing
+    ensures meaning { result ≡ one_word ty }
+    ensures exists { IsType ty → CanPass result ty }
+{
+    if ty.is_scalar() {
+        Passing::Word
+    } else {
+        Passing::Address
+    }
+}
+
+/// How it gives a result back.
+#[inline(always)]
+#[total]
+pub fn by_size(ty: Type) -> Passing
+    ensures meaning { result ≡ by_size ty }
+    ensures exists { IsType ty → CanGo result ty }
+{
+    match ty.size {
+        0 => Passing::Nothing,
+        1..=8 => Passing::Word,
+        9..=16 => Passing::TwoWords,
+        17..=56 => Passing::ManyWords(ty.size.div_ceil(8) as u8),
+        _ => Passing::Address,
+    }
+}
+
+/// Where the caller wants the result, or `ANY` if it isn't memory.
+#[inline(always)]
+pub fn result_room(l: &Lowerer) -> Value
+    ensures meaning {
+        (result ≡ 0)
+        ⊎ ((result ≡ l.now.result_address)
+            × (returning_of l.now.result ≡ Passing.Address)
+            × (l.now.result.form ≡ Form.Memory))
+    }
+    ensures exists { IsBacked l.now → ValueExists l.now.b result }
+{
+    if returning(l.result) == Passing::Address && l.result.form == Form::Memory {
+        l.result_address
+    } else {
+        ANY
+    }
+}
+
+/// Fills in the `arguments`, which have the parameters' types. Memory isn't copied.
+/// `doubles` has a byte for each of the first eight.
+pub fn receive_parameters<level l>(l: &mut Lowerer, returned: Type, doubles: u64)
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old × ArgumentsFit l.old × IsType returned }
+    ensures receives { ReceivesParameters l.old l.new returned }
+    ensures count { length l.new.arguments ≡ length l.old.arguments }
+    ensures exists { SpendsExisting l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    l.result = returned;
+    take_result_address(l);
+    let first = l.b.position();
+    let stack = take_words(l);
+    l.b.stack_parameters = stack;
+    l.is_supported &= stack <= MAX_OFFSET / 8;
+    receive_each(l, first, doubles);
+}
+
+#[inline(always)]
+fn take_result_address(l: &mut Lowerer)
+    requires { IsBacked l.old }
+    ensures meaning { TakesAddress l.old l.new }
+    ensures exists { StaysListed l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if returning(l.result) == Passing::Address {
+        l.result_address = l.b.push(op(Kind::Incoming, 8, R11, 8, ANY, ANY));
+    }
+}
+
+/// Gives how many are on the stack.
+#[inline(always)]
+fn take_words(l: &mut Lowerer) -> u32
+    requires { IsBacked l.old }
+    ensures takes { TakesWords l.old l.new (length l.old.arguments) result }
+    ensures keeps { l.new ≡ record l.old { b = l.new.b } }
+    ensures exists {
+        StaysListed l.old l.new
+        × (count l.old.b + words_below l.old.arguments (length l.old.arguments) ≤ count l.new.b)
+    }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let mut slots = NO_SLOTS;
+    for index in 0..l.arguments.len() {
+        let way = l.arguments.item(index).1;
+        take_in(&mut l.b, &mut slots, way);
+    }
+    slots.stack
+}
+
+#[inline(always)]
+fn take_in(b: &mut Builder, slots: &mut Slots, way: Passing)
+    requires { IsIndexed b.old × (handed_out slots.old ≤ count b.old) }
+    ensures meaning { TakesIn b.old b.new slots.old slots.new way }
+    ensures counts { handed_out slots.new ≤ count b.new }
+    ensures exists { StaysIndexed b.old b.new × (count b.old + words_in way ≤ count b.new) }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    match way {
+        Passing::Nothing => {}
+        Passing::TwoWords => {
+            b.push(slots.next(Kind::Incoming, false));
+            b.push(slots.next(Kind::Incoming, false));
+        }
+        _ => {
+            b.push(slots.next(Kind::Incoming, way == Passing::Float));
+        }
+    }
+}
+
+#[inline(always)]
+#[total]
+fn word_count(way: Passing) -> u32
+    ensures { result ≡ words_in way }
+{
+    match way {
+        Passing::Nothing => 0,
+        Passing::TwoWords => 2,
+        _ => 1,
+    }
+}
+
+#[inline(always)]
+fn receive_each<level l>(l: &mut Lowerer, mut first: Value, mut doubles: u64)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old
+        × ArgumentsFit l.old
+        × (first + words_below l.old.arguments (length l.old.arguments) ≤ length l.old.b.ops)
+    }
+    ensures receives { ReceivesEach l.old l.new first (length l.old.arguments) }
+    ensures count { length l.new.arguments ≡ length l.old.arguments }
+    ensures exists { SpendsExisting l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    for index in 0..l.arguments.len() {
+        let (parameter, way) = l.arguments.item(index);
+        let value = receive(l, parameter.ty, way, first, byte(low(doubles)));
+        doubles /= 256;
+        l.arguments.put(index, (value, way));
+        first = l.b.ops.after(first, word_count(way));
+    }
+}
+
+/// A second word is the next value.
+fn receive<level l>(l: &mut Lowerer, ty: Type, way: Passing, word: Value, doubles: Doubles) -> Datum
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old
+        × IsType ty
+        × CanGo way ty
+        × HasCome l.old way word
+        × (¬ (way ≡ Passing.Address) → ¬ (ty.form ≡ Form.Memory))
+    }
+    ensures receives { Receives l.old l.new ty way word result }
+    ensures in_place { way ≡ Passing.Address → ty.form ≡ Form.Memory → result.at ≡ word }
+    ensures lists { SameLists l.old l.new }
+    ensures exists { YieldsExisting l.old l.new result × (result.ty ≡ ty) }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if way == Passing::Address {
+        if ty.form == Form::Memory {
+            return ty.at(word);
+        }
+        let from = address::address(&l.b, word);
+        return memory::load(l, ty, from, doubles);
+    } else if ty.is_scalar() {
+        return ty.at(scalars::from_word(l, ty, word));
+    }
+    ty.at(list_words(l, ty, way, word))
+}
+
+fn list_words<level l>(l: &mut Lowerer, ty: Type, way: Passing, word: Value) -> u32
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old × CanGo way ty × HasCome l.old way word × ¬ (way ≡ Passing.Address)
+    }
+    ensures meaning { ListsWords l.old l.new ty way word result }
+    ensures lists { SameLists l.old l.new }
+    ensures exists { StaysListed l.old l.new × (result + (ty.size + 7) / 8 ≤ length l.new.words) }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let first = l.words.len();
+    for index in 0..ty.size.div_ceil(8) {
+        l.words.push(l.b.ops.after(word, index));
+    }
+    first
+}
+
+/// A value that is kept in memory goes there from its registers.
+fn receive_result<level l>(
+    l: &mut Lowerer,
+    ty: Type,
+    way: Passing,
+    answer: Value,
+    room: Value,
+    doubles: Doubles,
+) -> Datum
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old
+        × IsType ty
+        × CanGo way ty
+        × HasCome l.old way answer
+        × ValueExists l.old.b room
+    }
+    ensures meaning { ReceivesResult l.old l.new ty way answer room result }
+    ensures in_place { way ≡ Passing.Address → ty.form ≡ Form.Memory → result.at ≡ answer }
+    ensures in_room {
+        ¬ (way ≡ Passing.Address) → ty.form ≡ Form.Memory → ¬ (room ≡ 0) → result.at ≡ room
+    }
+    ensures exists { StaysListed l.old l.new × DatumExists l.new result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if way == Passing::Address || ty.form != Form::Memory {
+        return receive(l, ty, way, answer, doubles);
+    }
+    let in_words = ty.in_words();
+    let words = in_words.at(list_words(l, in_words, way, answer));
+    wide::settle(l, ty, words, room)
+}
+
+pub fn return_value<level l>(l: &mut Lowerer, value: Datum)
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old × DatumExists l.old value }
+    ensures meaning { ReturnsValue l.old l.new value }
+    ensures stops { l.new.b.is_reached ≡ false }
+    ensures exists { StaysListed l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if value.ty != l.result || !l.is_supported {
+        l.is_supported = false;
+        return l.b.stop(marker(Kind::Return, 0, 0));
+    }
+    send_result(l, value);
+    l.b.stop(marker(Kind::Return, 0, 0));
+}
+
+#[inline(always)]
+fn send_result<level l>(l: &mut Lowerer, value: Datum)
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old × DatumExists l.old value }
+    ensures meaning { SendsResult l.old l.new value }
+    ensures exists { StaysListed l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    match returning(value.ty) {
+        Passing::Nothing => {}
+        Passing::Address => {
+            let to = address::address(&l.b, l.result_address);
+            halves::store(l, to, value);
+        }
+        Passing::Float => {
+            l.b.push(op(Kind::Outgoing, 8, XMM0, 8, value.at, ANY));
+        }
+        Passing::Word if value.ty.is_scalar() => {
+            l.b.push(op(Kind::Outgoing, 8, RAX, 8, value.at, ANY));
+        }
+        Passing::Word => {
+            let word = l.word(value, 0);
+            l.b.push(op(Kind::Outgoing, 8, RAX, 8, word, ANY));
+        }
+        Passing::TwoWords => {
+            let (first, second) = (l.word(value, 0), l.word(value, 1));
+            l.b.push(op(Kind::Outgoing, 8, RAX, 8, first, ANY));
+            l.b.push(op(Kind::Outgoing, 8, RDX, 8, second, ANY));
+        }
+        Passing::ManyWords(count) => {
+            let words = wide::as_words(l, value);
+            wide::send(l, words, count as u32);
+        }
+    }
+}
+
+fn trap_for(kind: AbortKind) -> Runtime
+    ensures { result ≡ Statements.trap_for (abort_kind_of kind) }
+{
+    match kind {
+        AbortKind::UserAbort => Runtime::Panic,
+        _ => Runtime::Overflow,
+    }
+}
+
+pub fn abort<level l>(l: &mut Lowerer, kind: AbortKind)
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old }
+    ensures meaning { WritesAbort l.old l.new (abort_kind_of kind) }
+    ensures stops { l.new.b.is_reached ≡ false }
+    ensures keeps {
+        (l.new ≡ record l.old { b = l.new.b })
+        × (l.new.b.targets ≡ l.old.b.targets)
+        × EndsStraight l.new
+    }
+    ensures exists { StaysListed l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let routine = l.b.name(Symbol::Runtime(trap_for(kind)));
+    l.b.stop(Op {
+        x: FOR_GOOD,
+        ..marker(Kind::Call, routine, 0)
+    });
+}
+
+/// Takes the `arguments`. No pointer of the program's may reach one that is in memory, or `room`.
+pub fn call<level l>(
+    l: &mut Lowerer,
+    callee: Callee,
+    ty: Type,
+    way: Passing,
+    room: Value,
+    doubles: Doubles,
+) -> Datum
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old
+        × ArgumentsExist l.old
+        × CalleeExists l.old callee
+        × IsType ty
+        × CanGo way ty
+        × ValueExists l.old.b room
+    }
+    ensures writes { WritesCall l.old l.new callee ty way room result }
+    ensures in_room { ty.form ≡ Form.Memory → ¬ (room ≡ 0) → result.at ≡ room }
+    ensures exists { SpendsExisting l.old l.new × DatumExists l.new result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let scope = pass_all(l, matches!(callee, Callee::Descriptor(_)));
+    let place = result_place(l, scope, ty, way, room);
+    let answer = send(l, callee, way, place);
+    receive_result(l, ty, way, answer, room, doubles)
+}
+
+/// Gives the scope of the last object that it makes.
+fn pass_all<level l>(l: &mut Lowerer, by_descriptor: bool) -> u32
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old × ArgumentsExist l.old }
+    ensures meaning { PassesAll l.old l.new by_descriptor result }
+    ensures exists { SpendsExisting l.old l.new × HasStaged l.new × ScopeExists l.new.b result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let (mut scope, mut slots) = (l.b.scope, NO_SLOTS);
+    let mut arguments = std::mem::replace(&mut l.arguments, Table::new());
+    l.outgoing.clear();
+    for index in 0..arguments.len() {
+        let (argument, way) = arguments.item(index);
+        let way = if by_descriptor {
+            as_one_word(argument.ty)
+        } else {
+            way
+        };
+        pass(l, &mut slots, &mut scope, way, argument);
+    }
+    arguments.clear();
+    l.arguments = arguments;
+    scope
+}
+
+#[inline(always)]
+fn pass<level l>(l: &mut Lowerer, slots: &mut Slots, scope: &mut u32, way: Passing, argument: Datum)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsBacked l.old
+        × DatumExists l.old argument
+        × CanPass way argument.ty
+        × HasStaged l.old
+        × ScopeExists l.old.b scope.old
+    }
+    requires staged { IsStaged l.old slots.old }
+    ensures meaning { PassesOne l.old l.new slots.old slots.new scope.old scope.new way argument }
+    ensures counts { IsStaged l.new slots.new }
+    ensures exists { StagesExisting l.old l.new × ScopeExists l.new.b scope.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if way == Passing::Nothing {
+        return;
+    }
+    let value = first_word(l, scope, way, argument);
+    let slot = slots.next(Kind::Outgoing, way == Passing::Float);
+    let value = on_side(l, value, argument.ty, takes_as_is(slot, way));
+    let second = second_word(l, way, argument);
+    l.outgoing.push(Op { a: value, ..slot });
+    pass_second(l, slots, way, second);
+    l.is_supported &= slots.stack <= MAX_OFFSET / 8;
+}
+
+#[inline(always)]
+#[total]
+fn takes_as_is(slot: Op, way: Passing) -> bool
+    ensures { result ≡ takes_as_is slot way }
+{
+    slot.class == FLOAT || way == Passing::Address
+}
+
+#[inline(always)]
+fn pass_second(l: &mut Lowerer, slots: &mut Slots, way: Passing, second: Value)
+    requires exist { IsBacked l.old × ValueExists l.old.b second × HasStaged l.old }
+    requires staged { IsStaged l.old slots.old }
+    ensures meaning { PassesSecond l.old l.new slots.old slots.new way second }
+    ensures counts { IsStaged l.new slots.new }
+    ensures exists { StagesExisting l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if way == Passing::TwoWords {
+        l.outgoing.push(Op {
+            a: second,
+            ..slots.next(Kind::Outgoing, false)
+        });
+    }
+}
+
+#[inline(always)]
+fn first_word<level l>(l: &mut Lowerer, scope: &mut u32, way: Passing, argument: Datum) -> Value
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old
+        × DatumExists l.old argument
+        × CanPass way argument.ty
+        × ¬ (way ≡ Passing.Nothing)
+        × ScopeExists l.old.b scope.old
+    }
+    ensures meaning { FindsFirst l.old l.new scope.old scope.new way argument result }
+    ensures exists { StaysListedWith l.old l.new result × ScopeExists l.new.b scope.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let ty = argument.ty;
+    if way != Passing::Address {
+        return if ty.form == Form::Words {
+            l.word(argument, 0)
+        } else {
+            argument.at
+        };
+    } else if ty.form == Form::Memory && argument.at != NONE {
+        return argument.at;
+    }
+    let start = temporary(l, scope, ty.size);
+    let to = address::address(&l.b, start);
+    halves::store(l, to, argument);
+    start
+}
+
+/// An object inside `scope`, which becomes its own.
+fn temporary<level l>(l: &mut Lowerer, scope: &mut u32, size: u32) -> Value
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old × ScopeExists l.old.b scope.old × (size + 7 < 2 ^ 32) }
+    ensures meaning { MakesTemporary l.old l.new scope.old scope.new size result }
+    ensures exists { StaysListedWith l.old l.new result × ScopeExists l.new.b scope.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let outer = std::mem::replace(&mut l.b.scope, *scope);
+    let start = l.b.object(padded(size), 8);
+    *scope = std::mem::replace(&mut l.b.scope, outer);
+    start
+}
+
+fn result_place<level l>(
+    l: &mut Lowerer,
+    mut scope: u32,
+    ty: Type,
+    way: Passing,
+    room: Value,
+) -> Value
+where
+    l >= 1,
+    logic l
+    requires exist { IsBacked l.old × ScopeExists l.old.b scope × ValueExists l.old.b room }
+    requires sized { IsType ty }
+    ensures finds { FindsPlace l.old l.new scope ty way room result }
+    ensures in_room { ty.form ≡ Form.Memory → ¬ (room ≡ 0) → result ≡ room }
+    ensures exists { StaysListedWith l.old l.new result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if way != Passing::Address {
+        room
+    } else if ty.form != Form::Memory {
+        temporary(l, &mut scope, ty.size)
+    } else if room == ANY {
+        l.room(ty.size)
+    } else {
+        room
+    }
+}
+
+/// Gives the first word that comes back, or else the place.
+fn send<level l>(l: &mut Lowerer, callee: Callee, way: Passing, place: Value) -> Value
+where
+    l >= 1,
+    logic l
+    requires {
+        IsBacked l.old × CalleeExists l.old callee × HasStaged l.old × ValueExists l.old.b place
+    }
+    ensures sends { Sends l.old l.new callee way place result }
+    ensures supported { l.new.is_supported ≡ l.old.is_supported }
+    ensures in_place { way ≡ Passing.Address → result ≡ place }
+    ensures exists { StaysListed l.old l.new × HasCome l.new way result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    let (x, symbol, pointer) = target(l, callee);
+    send_front(l, way, place, pointer);
+    send_staged(l);
+    l.b.push(Op {
+        x,
+        ..marker(Kind::Call, symbol, 0)
+    });
+    take_results(l, way, place)
+}
+
+/// How the call finds it: the kind of call, a symbol, and the word for `r10`.
+fn target(l: &mut Lowerer, callee: Callee) -> (u8, u32, Value)
+    requires { IsBacked l.old × CalleeExists l.old callee }
+    ensures pushes { Pushed l.old l.new [] (symbols_for callee) }
+    ensures parts { result ≡ (kind_of callee, symbol_of l.old callee, pointer_of callee) }
+    ensures exists { StaysListedWith l.old l.new result.2 }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    match callee {
+        Callee::Function(id, descriptor) => (0, l.b.name(Symbol::Function(id)), descriptor),
+        Callee::Code(code) => (BY_POINTER, 0, code),
+        Callee::Descriptor(descriptor) => (BY_DESCRIPTOR, 0, descriptor),
+    }
+}
+
+fn send_front(l: &mut Lowerer, way: Passing, place: Value, pointer: Value)
+    requires { IsBacked l.old × ValueExists l.old.b place × ValueExists l.old.b pointer }
+    ensures meaning { Pushed l.old l.new (front_for way place pointer) [] }
+    ensures exists { StaysListed l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    if way == Passing::Address {
+        l.b.push(op(Kind::Outgoing, 8, R11, 8, place, ANY));
+    }
+    if pointer != ANY {
+        l.b.push(op(Kind::Outgoing, 8, R10, 8, pointer, ANY));
+    }
+}
+
+fn send_staged(l: &mut Lowerer)
+    requires { IsBacked l.old × HasStaged l.old }
+    ensures meaning { Pushed l.old l.new l.old.outgoing [] }
+    ensures exists { StaysListed l.old l.new }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    for index in 0..l.outgoing.len() {
+        l.b.push(l.outgoing.item(index));
+    }
+}
+
+fn take_results(l: &mut Lowerer, way: Passing, place: Value) -> Value
+    requires { IsBacked l.old × ValueExists l.old.b place }
+    ensures pushes { Pushed l.old l.new (results_for way) [] }
+    ensures answer { result ≡ answer_for way (count l.old.b) place }
+    ensures next { AreNumbered way result }
+    ensures exists { StaysListed l.old l.new × HasCome l.new way result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    match way {
+        Passing::Float => l.b.push(op(Kind::Incoming, 8, XMM0, FLOAT, ANY, ANY)),
+        Passing::Word => l.b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY)),
+        Passing::TwoWords => {
+            let first = l.b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY));
+            l.b.push(op(Kind::Incoming, 8, RDX, 8, ANY, ANY));
+            first
+        }
+        Passing::ManyWords(count) => wide::take(l, count as u32),
+        _ => place,
+    }
+}
+
+pub fn routine<level l>(l: &mut Lowerer, symbol: Symbol, arguments: &[Value], rarity: u32) -> Value
+where
+    l >= 1,
+    logic l
+    requires { IsBacked l.old × ValuesExist l.old arguments.now }
+    ensures supported { length arguments.now ≤ 6 → l.new.is_supported ≡ l.old.is_supported }
+    ensures writes {
+        (length arguments.now ≤ 6) × AreWords l.old arguments.now
+        → WritesRoutine l.old l.new symbol arguments.now result
+    }
+    ensures lists { SameLists l.old l.new }
+    ensures last { EndsStraight l.new }
+    ensures exists { StaysListedWith l.old l.new result }
+    ensures flows { KeepsFlow l.old.b l.new.b }
+{
+    for index in 0..arguments.len() {
+        l.b.push(op(
+            Kind::Outgoing,
+            8,
+            word_register(byte(low(index as u64))),
+            8,
+            arguments[index],
+            ANY,
+        ));
+    }
+    let index = l.b.name(symbol);
+    l.b.push(marker(Kind::Call, index, rarity));
+    l.b.push(op(Kind::Incoming, 8, RAX, 8, ANY, ANY))
+}

@@ -1,0 +1,621 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prices what is left of a function once some of its arguments are known.
+
+use super::cost::{TEST, aborting, is_stop, own_cost};
+use crate::passes::fold::Integer;
+use mir::{
+    Arm, BinaryOp, Body, IntTy, List, Local, Operand, Place, Preorder, Rvalue, Statement, Ty, Walk,
+};
+use std::collections::{HashMap, HashSet};
+
+/// How many statements are looked at for each unit that the function may cost.
+const STEPS_PER_COST: u32 = 32;
+
+/// What seems to hold of a value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    Bits(Ty, u64),
+    Variant(u32),
+    Part(Part),
+    /// It points to a value of this variant.
+    Holds(u32),
+    /// It points to a known function.
+    Function,
+}
+
+/// A variant with a known field, inside some structs of one field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    wrappers: u32,
+    variant: u32,
+    field: u32,
+    ty: Ty,
+    bits: u64,
+}
+
+impl Told {
+    fn variant(self) -> Option<u32> {
+        match self {
+            Told::Variant(variant) => Some(variant),
+            Told::Part(part) => Some(if part.wrappers > 0 { 0 } else { part.variant }),
+            _ => None,
+        }
+    }
+
+    fn field(self, variant: u32, field: u32) -> Option<Told> {
+        let Told::Part(part) = self else {
+            return None;
+        };
+        if let Some(wrappers) = part.wrappers.checked_sub(1) {
+            Some(Told::Part(Part { wrappers, ..part }))
+        } else if part.variant == variant && part.field == field {
+            Some(Told::Bits(part.ty, part.bits))
+        } else {
+            None
+        }
+    }
+}
+
+/// A variant with its last field that is known.
+fn built(variant: u32, fields: &[Option<Told>]) -> Told {
+    if let (0, [Some(Told::Part(part))]) = (variant, fields) {
+        let wrappers = part.wrappers.saturating_add(1);
+        return Told::Part(Part { wrappers, ..*part });
+    }
+    let (mut told, mut field) = (Told::Variant(variant), 0u32);
+    for known in fields {
+        if let Some(Told::Bits(ty, bits)) = *known {
+            told = Told::Part(Part {
+                wrappers: 0,
+                variant,
+                field,
+                ty,
+                bits,
+            });
+        }
+        field = field.saturating_add(1);
+    }
+    told
+}
+
+/// What a caller knows of its locals, at some point of a walk in order.
+#[derive(Drop)]
+pub struct Tellings {
+    known: HashMap<Local, (Told, Moment)>,
+    now: Moment,
+    /// The arms and blocks that the walk is in, from the outermost, those that it has left, and how
+    /// many it has entered.
+    open: Vec<usize>,
+    left: HashSet<usize>,
+    entered: usize,
+}
+
+/// How many loops had opened, and the innermost arm or block.
+#[derive(Clone, Copy)]
+pub struct Moment {
+    pub loops: u32,
+    pub scope: usize,
+}
+
+pub const START: Moment = Moment { loops: 0, scope: 0 };
+
+impl Tellings {
+    pub fn new() -> Self {
+        Tellings {
+            known: HashMap::new(),
+            now: START,
+            open: Vec::new(),
+            left: HashSet::new(),
+            entered: 0,
+        }
+    }
+
+    pub fn now(&self) -> Moment {
+        self.now
+    }
+
+    /// Whether what was learned then is still known.
+    pub fn holds_since(&self, then: Moment) -> bool {
+        then.loops == self.now.loops && !self.left.contains(&then.scope)
+    }
+
+    /// Goes on in this scope, or in a new one inside it.
+    pub fn go_on(&mut self, scope: usize, opens: bool) {
+        while let Some(inner) = self.open.pop_if(|it| *it > scope) {
+            self.left.insert(inner);
+        }
+        self.now.scope = scope;
+        if opens {
+            self.entered = self.entered.wrapping_add(1);
+            self.now.scope = self.entered;
+            self.open.push(self.entered);
+        }
+    }
+
+    /// What was known before a loop may change in it.
+    pub fn enter_loop(&mut self) {
+        self.now.loops = self.now.loops.wrapping_add(1);
+    }
+
+    pub fn assign(&mut self, target: Local, rvalue: &Rvalue<'_>) {
+        let told = match rvalue {
+            Rvalue::Operand(operand) => self.value(*operand),
+            Rvalue::Construct(_, variant, fields) => {
+                Some(built(*variant, &self.of_all(fields.clone())))
+            }
+            Rvalue::AddressOf(place) if place.projections.len() == 0 => self.value(place.pointer),
+            Rvalue::FunctionPointer(_) => Some(Told::Function),
+            _ => None,
+        };
+        self.set(target, told);
+    }
+
+    pub fn store(&mut self, place: &Place<'_>, value: Operand) {
+        let Operand::Copy(pointer) = place.pointer else {
+            return;
+        };
+        let held = match self.value(value).and_then(Told::variant) {
+            Some(variant) if place.projections.len() == 0 => Some(Told::Holds(variant)),
+            _ => None,
+        };
+        self.set(pointer, held);
+    }
+
+    /// A callee may change what its arguments point to.
+    pub fn call(&mut self, target: Local, arguments: List<'_, Operand>) {
+        for argument in arguments {
+            if let Operand::Copy(local) = argument
+                && matches!(self.value(argument), Some(Told::Holds(_)))
+            {
+                self.set(local, None);
+            }
+        }
+        self.set(target, None);
+    }
+
+    /// Empty if nothing is known.
+    pub fn of_all(&self, operands: List<'_, Operand>) -> Vec<Option<Told>> {
+        let (mut all, mut tells) = (Vec::new(), false);
+        for operand in operands {
+            let told = self.value(operand);
+            tells |= told.is_some();
+            all.push(told);
+        }
+        if tells { all } else { Vec::new() }
+    }
+
+    fn set(&mut self, local: Local, told: Option<Told>) {
+        match told {
+            Some(told) => self.known.insert(local, (told, self.now)),
+            None => self.known.remove(&local),
+        };
+    }
+
+    fn value(&self, operand: Operand) -> Option<Told> {
+        match operand {
+            Operand::Copy(local) => match self.known.get(&local) {
+                Some((told, then)) if self.holds_since(*then) => Some(*told),
+                _ => None,
+            },
+            Operand::Constant(ty, bits) => Some(Told::Bits(ty, bits)),
+            Operand::WideConstant(..) => None,
+        }
+    }
+}
+
+/// About how many instructions the body takes with these arguments, unless that is over `most`.
+pub fn cost_given(
+    body: Body<'_>,
+    arguments: &[Option<Told>],
+    most: u32,
+    runs_often: bool,
+) -> Option<u32> {
+    let mut run = Run {
+        known: HashMap::new(),
+        assigned: Vec::new(),
+        total: 0,
+        seen: 0,
+        leaving: None,
+        has_stopped: false,
+        unsure_exits: 0,
+        loops: 0,
+        assigned_outside: 0,
+        saved: 0,
+        runs_often,
+        is_cheaper: false,
+        has_written: false,
+    };
+    let mut parameter = 0u32;
+    for argument in arguments {
+        if let Some(told) = argument {
+            run.known.insert(parameter, *told);
+        }
+        parameter = parameter.saturating_add(1);
+    }
+    run.function(body, most)
+}
+
+/// What the walk has entered.
+#[derive(Drop)]
+enum Open<'b> {
+    /// An arm that may or may not be taken.
+    Arm(OpenArm<'b>),
+    /// A storage's body, or the arm that is known to be taken.
+    Inside,
+    Block(Mark),
+    Loop,
+}
+
+#[derive(Clone, Copy)]
+struct Mark {
+    assigned: usize,
+    unsure_exits: u32,
+}
+
+#[derive(Drop)]
+struct OpenArm<'b> {
+    /// The cost of all that came before it.
+    before: u32,
+    assigned: usize,
+    /// What choosing it costs, if it computes nothing.
+    test: u32,
+    /// The arms after it.
+    keyed: List<'b, Arm<'b>>,
+    last: Option<Body<'b>>,
+}
+
+#[derive(Drop)]
+struct Run {
+    known: HashMap<Local, Told>,
+    /// The locals that have been assigned, in order.
+    assigned: Vec<Local>,
+    /// The cost of the innermost open arm so far.
+    total: u32,
+    /// The cost of all so far, counting arms that abort in full. It serves only as a rough cutoff.
+    seen: u32,
+    /// How many more blocks and loops the last jump leaves.
+    leaving: Option<u32>,
+    has_stopped: bool,
+    /// How many arms that may not be taken have ended in an exit.
+    unsure_exits: u32,
+    loops: u32,
+    /// How many had been assigned when the outermost loop began.
+    assigned_outside: usize,
+    /// What the tests that it has decided in loops are taken to save.
+    saved: u32,
+    runs_often: bool,
+    /// A loop has gained by a number that it computes with, which counts once.
+    is_cheaper: bool,
+    /// What a pointer was said to hold may have changed.
+    has_written: bool,
+}
+
+/// A test that each turn made.
+const DECIDING_SAVES: u32 = 30;
+
+const FEW_TURNS: u64 = 32;
+
+const OUT: u32 = u32::MAX;
+
+impl Run {
+    fn function(&mut self, body: Body<'_>, most: u32) -> Option<u32> {
+        let mut steps = most.saturating_mul(STEPS_PER_COST);
+        let mut walk = Walk::new(body);
+        loop {
+            while self.leaving.is_none()
+                && let Some(statement) = &walk.next()
+            {
+                steps = steps.checked_sub(1)?;
+                self.statement(statement, &mut walk);
+                if self.seen / 2 > most.saturating_add(self.saved) {
+                    return None;
+                }
+            }
+            match walk.leave() {
+                Some(Open::Arm(arm)) => self.close_arm(arm, &mut walk),
+                Some(Open::Inside) => {}
+                Some(Open::Block(mark)) => self.close_block(mark),
+                Some(Open::Loop) => self.close_loop(),
+                None => {
+                    let left = self.total.saturating_sub(self.saved);
+                    return if left <= most { Some(left) } else { None };
+                }
+            }
+        }
+    }
+
+    fn statement<'b>(&mut self, statement: &Statement<'b>, walk: &mut Walk<'b, Open<'b>>) {
+        self.has_stopped = is_stop(statement);
+        self.has_written |= may_write(statement);
+        match statement {
+            Statement::Assign(target, rvalue) => {
+                let told = self.result_of(rvalue);
+                if !matches!(told, Some(Told::Bits(..))) {
+                    self.add(own_cost(statement));
+                    if !self.is_cheaper && self.loops > 0 && self.gets_cheaper(rvalue) {
+                        self.is_cheaper = true;
+                        self.decide();
+                    }
+                }
+                return self.assign(*target, told);
+            }
+            Statement::Call(target, ..)
+            | Statement::Bulk(target, ..)
+            | Statement::Vector(target, ..) => self.assign(*target, None),
+            Statement::WithStorage(_, _, inner) => walk.enter(inner.clone(), Open::Inside),
+            Statement::Block(inner) => walk.enter(inner.clone(), Open::Block(self.mark())),
+            Statement::Loop(inner) => {
+                self.forget_assigned(inner.clone());
+                self.loops = self.loops.saturating_add(1);
+                walk.enter(inner.clone(), Open::Loop);
+            }
+            Statement::Cond(test, on_true, on_false) => {
+                self.cond(*test, on_true.clone(), on_false.clone(), walk)
+            }
+            Statement::Switch(test, arms, last) => {
+                self.switch(*test, arms.clone(), last.clone(), walk)
+            }
+            Statement::Exit(depth) => self.leaving = Some(*depth),
+            Statement::Return(_) => self.leaving = Some(OUT),
+            _ if self.has_stopped => self.leaving = Some(OUT),
+            _ => {}
+        }
+        self.add(own_cost(statement));
+    }
+
+    fn add(&mut self, cost: u32) {
+        self.total = self.total.saturating_add(cost);
+        self.seen = self.seen.saturating_add(cost);
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            assigned: self.assigned.len(),
+            unsure_exits: self.unsure_exits,
+        }
+    }
+
+    fn cond<'b>(
+        &mut self,
+        test: Operand,
+        on_true: Body<'b>,
+        on_false: Body<'b>,
+        walk: &mut Walk<'b, Open<'b>>,
+    ) {
+        if let Some(Told::Bits(_, bits)) = self.value(test) {
+            self.decide();
+            return walk.enter(if bits == 1 { on_true } else { on_false }, Open::Inside);
+        }
+        let arm = OpenArm {
+            before: self.total.saturating_add(TEST),
+            assigned: self.assigned.len(),
+            test: 0,
+            keyed: List::empty(),
+            last: Some(on_false),
+        };
+        walk.enter(on_true, Open::Arm(arm));
+        self.total = 0;
+    }
+
+    fn switch<'b>(
+        &mut self,
+        test: Operand,
+        arms: List<'b, Arm<'b>>,
+        last: Body<'b>,
+        walk: &mut Walk<'b, Open<'b>>,
+    ) {
+        if let Some(Told::Bits(_, bits)) = self.value(test) {
+            self.decide();
+            return walk.enter(arm_for(arms, last, bits), Open::Inside);
+        }
+        self.open_arm(self.total.saturating_add(TEST), arms, Some(last), walk);
+    }
+
+    fn open_arm<'b>(
+        &mut self,
+        before: u32,
+        mut keyed: List<'b, Arm<'b>>,
+        mut last: Option<Body<'b>>,
+        walk: &mut Walk<'b, Open<'b>>,
+    ) {
+        self.total = before;
+        let (body, test) = match keyed.next() {
+            Some(arm) => (arm.body, TEST),
+            None => match last.take() {
+                Some(body) => (body, 0),
+                None => return,
+            },
+        };
+        let arm = OpenArm {
+            before,
+            assigned: self.assigned.len(),
+            test,
+            keyed,
+            last,
+        };
+        walk.enter(body, Open::Arm(arm));
+        self.total = 0;
+    }
+
+    /// An arm with keys costs its test, as in the cost that this one is compared with.
+    fn close_arm<'b>(&mut self, arm: OpenArm<'b>, walk: &mut Walk<'b, Open<'b>>) {
+        let cost = if self.total == 0 {
+            arm.test
+        } else if self.has_stopped {
+            aborting(self.total.saturating_add(TEST))
+        } else {
+            self.total.saturating_add(TEST)
+        };
+        if matches!(self.leaving, Some(depth) if depth != OUT) {
+            self.unsure_exits = self.unsure_exits.wrapping_add(1);
+        }
+        (self.leaving, self.has_stopped) = (None, false);
+        self.forget_since(arm.assigned);
+        self.open_arm(arm.before.saturating_add(cost), arm.keyed, arm.last, walk);
+    }
+
+    fn close_block(&mut self, mark: Mark) {
+        self.has_stopped = false;
+        if mark.unsure_exits != self.unsure_exits {
+            self.leaving = None;
+            return self.forget_since(mark.assigned);
+        }
+        self.leaving = match self.leaving {
+            Some(OUT) => Some(OUT),
+            Some(depth) => depth.checked_sub(1),
+            None => None,
+        };
+    }
+
+    /// Only an exit leads out of a loop.
+    fn close_loop(&mut self) {
+        self.loops = self.loops.saturating_sub(1);
+        self.has_stopped = false;
+        self.leaving = match self.leaving {
+            Some(depth) if depth != OUT && depth > 0 => Some(depth - 1),
+            _ => Some(OUT),
+        };
+    }
+
+    fn assign(&mut self, local: Local, told: Option<Told>) {
+        let was_known = match told {
+            Some(told) => self.known.insert(local, told).is_some(),
+            None => self.known.remove(&local).is_some(),
+        };
+        if was_known || told.is_some() {
+            self.assigned.push(local);
+        }
+    }
+
+    fn decide(&mut self) {
+        if self.loops > 0 && self.runs_often {
+            self.saved = self.saved.saturating_add(DECIDING_SAVES);
+        }
+    }
+
+    /// A known factor or divisor makes for less work, and so does a small bound of a loop.
+    fn gets_cheaper(&self, rvalue: &Rvalue<'_>) -> bool {
+        let Rvalue::Binary(op, _, left, right) = rvalue else {
+            return false;
+        };
+        match op {
+            BinaryOp::Mul(_) => self.learned(*left).or(self.learned(*right)).is_some(),
+            BinaryOp::Div(_) | BinaryOp::Rem(_) => self.learned(*right).is_some(),
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt => {
+                matches!(self.learned(*right), Some(bits) if bits <= FEW_TURNS)
+            }
+            _ => false,
+        }
+    }
+
+    /// The bits of a local, which the function alone doesn't show.
+    fn learned(&self, operand: Operand) -> Option<u64> {
+        match (operand, self.value(operand)) {
+            (Operand::Copy(_), Some(Told::Bits(_, bits))) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// Another turn may find other values in what the loop assigns. An inner loop is part of that.
+    fn forget_assigned(&mut self, body: Body<'_>) {
+        if self.loops > 0 {
+            return self.forget_since(self.assigned_outside);
+        }
+        let mut walk = Preorder::new(body, ());
+        while let Some(statement) = &walk.next_untagged() {
+            self.has_written |= may_write(statement);
+            match statement {
+                Statement::Assign(target, _)
+                | Statement::Call(target, ..)
+                | Statement::Bulk(target, ..)
+                | Statement::Vector(target, _) => self.assign(*target, None),
+                _ => walk.enter(statement, ()),
+            }
+        }
+        self.assigned_outside = self.assigned.len();
+    }
+
+    fn forget_since(&mut self, count: usize) {
+        while self.assigned.len() > count
+            && let Some(local) = self.assigned.pop()
+        {
+            self.known.remove(&local);
+        }
+    }
+
+    fn value(&self, operand: Operand) -> Option<Told> {
+        match operand {
+            Operand::Copy(local) => self.known.get(&local).copied(),
+            Operand::Constant(ty, bits) => Some(Told::Bits(ty, bits)),
+            Operand::WideConstant(..) => None,
+        }
+    }
+
+    fn constant(&self, operand: Operand) -> Operand {
+        match self.value(operand) {
+            Some(Told::Bits(ty, bits)) => Operand::Constant(ty, bits),
+            _ => operand,
+        }
+    }
+
+    fn result_of(&self, rvalue: &Rvalue<'_>) -> Option<Told> {
+        match rvalue {
+            Rvalue::Operand(operand) => self.value(*operand),
+            Rvalue::Unary(op, ty, operand) => {
+                let integer = Integer::of(*ty)?;
+                self.value(integer.unary(*op, self.constant(*operand))?)
+            }
+            Rvalue::Binary(op, ty, left, right) => {
+                let integer = Integer::of(*ty)?;
+                self.value(integer.binary(*op, self.constant(*left), self.constant(*right))?)
+            }
+            Rvalue::Cast(from, to, operand) | Rvalue::TruncatingCast(from, to, operand) => {
+                let source = Integer::of(*from)?;
+                let target = Integer::of(*to)?;
+                self.value(source.cast(target, self.constant(*operand))?)
+            }
+            Rvalue::Construct(_, variant, _) => Some(Told::Variant(*variant)),
+            Rvalue::VariantOf(operand) => Some(number(self.value(*operand)?.variant()?)),
+            Rvalue::Extract(operand, variant, field) => {
+                self.value(*operand)?.field(*variant, *field)
+            }
+            Rvalue::VariantAt(place) => Some(number(self.held(place)?)),
+            Rvalue::Load(place) => Some(Told::Variant(self.held(place)?)),
+            Rvalue::AddressOf(place) => Some(Told::Holds(self.held(place)?)),
+            _ => None,
+        }
+    }
+
+    fn held(&self, place: &Place<'_>) -> Option<u32> {
+        match self.value(place.pointer)? {
+            Told::Holds(variant) if place.projections.len() == 0 && !self.has_written => Some(
+                variant,
+            ),
+            _ => None,
+        }
+    }
+}
+
+fn may_write(statement: &Statement<'_>) -> bool {
+    matches!(
+        statement,
+        Statement::Store(..) | Statement::Call(..) | Statement::Bulk(..)
+    )
+}
+
+fn number(variant: u32) -> Told {
+    Told::Bits(Ty::Int(IntTy::U32), variant as u64)
+}
+
+fn arm_for<'b>(arms: List<'b, Arm<'b>>, last: Body<'b>, bits: u64) -> Body<'b> {
+    for arm in arms {
+        for key in arm.keys {
+            if key == bits as u128 {
+                return arm.body;
+            }
+        }
+    }
+    last
+}

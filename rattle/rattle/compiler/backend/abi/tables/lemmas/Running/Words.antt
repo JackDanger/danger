@@ -1,0 +1,242 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Registers, addresses and words, in the assembly's terms and in the processor's.
+
+from Prim.Native.Nat use bit_and, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.assembler.specs.Machine use
+    compared, immediate_word, is_known, load, negate, register_number, stored, test, wrap
+from Rattle.assembler.types use instruction-Register as Physical
+from Rattle.tables.specs.Listings use opposite, physical, signed
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleTableAssembly.Assembly use
+    Code, Line, Offset, Register, Source, arithmetic, compare_swap, divide, down, emit, immediate,
+    jump_unless, keep_larger, keep_low, load_built_in, load_cache, load_cache_size, load_entry,
+    load_limit, load_overflow, load_shared, load_target, memory_at, move, move_large, nothing, rax,
+    rdx, register, scramble, shift_right, store, up, ◌▸◌
+from RattleTableAssembly.Machine use Points, Registers, changed
+from RattleTableAssembly.Proofs.Registers use bit_and_fits, changed-other, changed-same
+from RattleTableRuntime.Language use Comparison, equal
+from RattleTableRuntime.Meaning use Fails, Holds
+from native.Bool use eq_of_all_below, eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_or
+from native.Nat use div-div-eq-div-mul, mul-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lines that can be encoded
+
+abbrev pub is_register : Register → Bool
+is_register name = ltb name 10
+
+abbrev pub is_offset : Offset → Bool
+is_offset (up n) = ltb n (2 ^ 31)
+is_offset (down n) = ltb 0 n && ltb n (2 ^ 31)
+
+abbrev pub is_place : Register → Offset → Bool
+is_place base offset = is_register base && is_offset offset
+
+abbrev pub is_source : Source → Bool
+is_source (register from) = is_register from
+is_source (memory_at base offset) = is_place base offset
+is_source (immediate n) = ltb n (2 ^ 31)
+
+abbrev pub is_line : Line → Bool
+is_line (move to from) = is_register to && is_source from
+is_line (arithmetic _ to from) = is_register to && is_source from
+is_line (jump_unless _ left right _) = is_register left && is_source right
+is_line (store base offset from) = is_register from && is_place base offset
+is_line (compare_swap base offset from) = is_register from && is_place base offset
+is_line (load_entry to offset) = is_place to offset
+is_line (load_target to offset) = is_place to offset
+is_line (load_shared to offset) = is_place to offset
+is_line (shift_right to bits) = is_register to && ltb bits 64
+is_line (keep_larger to from) = is_register to && is_register from
+is_line (move_large to _) = is_register to
+is_line (keep_low to _) = is_register to
+is_line (divide to) = is_register to
+is_line (scramble to) = is_register to
+is_line (load_built_in to) = is_register to
+is_line (load_overflow to) = is_register to
+is_line (load_cache to) = is_register to
+is_line (load_cache_size to) = is_register to
+is_line (load_limit to _) = is_register to
+is_line _ = true
+
+abbrev pub is_code : Code → Bool
+is_code nothing = true
+is_code (emit line) = is_line line
+is_code (first ▸ second) = is_code first && is_code second
+
+-- ## Registers
+
+-- The assembly's name for the register with this number, or 10 if it has none.
+abbrev pub name_of : (number : ℕ) → Register
+name_of number = get_or [ 2, 4, 3, 10, 0, 10, 5, 6, 7, 8, 9, 1 ] number 10
+
+round_trip : (name : Register) → name < 10 → name_of (register_number (physical name)) ≡ name
+round_trip =
+    eq_of_all_below 10 (λ name. name_of (register_number (physical name))) (λ name. name) refl
+
+-- The runtime leaves it alone.
+abbrev pub IsSaved : Physical → Type 0
+IsSaved it = name_of (register_number it) ≡ 10
+
+pub record HasRegisters (start : Physical → ℕ) (now : Registers) (actual : Physical → ℕ)
+    : Type 0 where
+  pub each : (name : Register) → name < 10 → actual (physical name) ≡ now name % 2 ^ 64
+  pub saved : (it : Physical) → IsSaved it → actual it ≡ start it
+
+pub differ : (a b m n x y : ℕ) (inverse : ℕ → ℕ)
+    → inverse a ≡ m
+    → inverse b ≡ n
+    → ¬ (m ≡ n)
+    → cond (eqb a b) x y ≡ y
+differ a b m n x y inverse first second apart = grind_qf
+
+pub agree : (a b x y : ℕ) → a ≡ b → cond (eqb a b) x y ≡ x
+agree a b x y same = grind_qf
+
+pub assigning : {start actual : Physical → ℕ} {now : Registers}
+    → HasRegisters start now actual
+    → (to word n : ℕ) → to < 10
+    → word ≡ n % 2 ^ 64
+    → HasRegisters start (changed now to n) λ other.
+      cond (eqb (register_number other) (register_number (physical to))) word (actual other)
+assigning {now} has to word n inside same = record {
+  each = λ name within. elim (ℕ_discrete name to) [
+    | yes is_to ↦
+        agree _ _ word _ (ap (λ r. register_number (physical r)) is_to)
+        ∙ same
+        ∙ ap (◌% 2 ^ 64) (sym (changed-same now to n name is_to))
+    | no other ↦
+        differ _ _ name to word _ name_of (round_trip name within) (round_trip to inside) other
+        ∙ has.each name within
+        ∙ ap (◌% 2 ^ 64) (sym (changed-other now to n name other))
+  ];
+  saved = λ it is_saved.
+      differ _ _ 10 to word _ name_of is_saved (round_trip to inside) (omega only inside)
+      ∙ has.saved it is_saved;
+}
+
+pub exactly : {start actual : Physical → ℕ} {now : Registers}
+    → HasRegisters start now actual
+    → (name : Register) → name < 10
+    → now name < 2 ^ 64
+    → actual (physical name) ≡ now name
+exactly has name inside fits = has.each name inside ∙ omega only fits
+
+pub displaced : (word base : ℕ) (offset : Offset) (address : ℕ)
+    → word ≡ base % 2 ^ 64
+    → is_offset offset ≡ true
+    → Points base offset address
+    → address < 2 ^ 64
+    → wrap (word + immediate_word (signed offset)) ≡ address
+displaced word base (up n) address same _ points fits = omega
+displaced word base (down n) address same small points fits =
+    let bounds : 0 < n × n < 2 ^ 31 = grind_qf only small in omega only (same, bounds, points, fits)
+
+-- ## Arithmetic
+
+pub wrapped_product :
+    (x y a b : ℕ) → x ≡ a % 2 ^ 64 → y ≡ b % 2 ^ 64 → wrap (x * y) ≡ a * b % 2 ^ 64
+wrapped_product x y a b first second = (λ i. wrap (first i * second i)) ∙ sym (mul-mod a b (2 ^ 64))
+
+pub unwrapped : (word n : ℕ) → word ≡ n → n < 2 ^ 64 → word ≡ n % 2 ^ 64
+unwrapped word n same fits = omega
+
+pub wrapped_twice : (n : ℕ) → n % 2 ^ 64 ≡ n % 2 ^ 64 % 2 ^ 64
+wrapped_twice n = omega
+
+pub wrapped_sum :
+    (x y a b : ℕ) → x ≡ a % 2 ^ 64 → y ≡ b % 2 ^ 64 → wrap (x + y + 0) ≡ (a + b) % 2 ^ 64
+wrapped_sum x y a b first second = omega
+
+pub wrapped_difference : (x y a b : ℕ)
+    → x ≡ a % 2 ^ 64
+    → y ≡ b % 2 ^ 64
+    → b ≤ a
+    → wrap (x + negate (y + 0)) ≡ (a - b) % 2 ^ 64
+wrapped_difference x y a b first second within = omega
+
+pub wrapped_and : (x y a b : ℕ)
+    → x ≡ a % 2 ^ 64
+    → y ≡ b % 2 ^ 64
+    → a < 2 ^ 64 × b < 2 ^ 64
+    → bit_and x y ≡ bit_and a b % 2 ^ 64
+wrapped_and x y a b first second fits =
+    let left : x ≡ a = omega in
+    let right : y ≡ b = omega in
+    unwrapped _ _ (λ i. bit_and (left i) (right i)) (bit_and_fits a b fits.0)
+
+pub larger :
+    (x y a b : ℕ) → x ≡ a → y ≡ b → a < 2 ^ 64 × b < 2 ^ 64 → cond (ltb x y) y x ≡ max a b % 2 ^ 64
+larger x y a b first second fits = grind_qf
+
+pub renamed : {start actual : Physical → ℕ} {now : Registers}
+    → HasRegisters start now actual
+    → (other : Registers) → ((name : Register) → now name ≡ other name)
+    → HasRegisters start other actual
+renamed has other same = record {
+  each = λ name inside. has.each name inside ∙ ap (◌% 2 ^ 64) (same name);
+  saved = has.saved;
+}
+
+pub after_dividing : (now : Registers) (quotient remainder : ℕ) (name : Register)
+    → changed (changed (changed now rdx 0) rdx remainder) rax quotient name
+      ≡ changed (changed now rax quotient) rdx remainder name
+unfolding changed
+after_dividing now quotient remainder name = grind_qf
+
+pub changed_twice : (now : Registers) (to first second : ℕ) (name : Register)
+    → changed (changed now to first) to second name ≡ changed now to second name
+unfolding changed
+changed_twice now to first second name = grind_qf
+
+pub tests_opposite : (comparison : Comparison) (x y a b : ℕ)
+    → x ≡ a
+    → y ≡ b
+    → (is_known (opposite comparison) (compared x y) ≡ true)
+      × (test (opposite comparison) (compared x y) ≡ true → Fails comparison a b)
+      × (test (opposite comparison) (compared x y) ≡ false → Holds comparison a b)
+tests_opposite equal x y a b first second = (refl, grind_qf, grind_qf)
+tests_opposite _ x y a b first second = (refl, grind_qf, grind_qf)
+
+-- ## Words in memory
+
+next_byte : (n i : ℕ) → n / 256 ^ suc i ≡ n / 256 / 256 ^ i
+next_byte n i =
+    let power : 256 ^ suc i ≡ 256 * 256 ^ i = omega in
+    ap (n /◌) power ∙ sym (div-div-eq-div-mul n 256 (256 ^ i))
+
+pub load_digits : (count address n : ℕ) (bytes : ℕ → ℕ)
+    → ((i other : ℕ) → i < count → other ≡ address + i → bytes other ≡ n / 256 ^ i % 256)
+    → load count address bytes ≡ n % 256 ^ count
+unfolding load
+load_digits zero address n bytes _ = omega
+load_digits (suc count) address n bytes digits =
+    let rest = load_digits count (address + 1) (n / 256) bytes λ i other inside at.
+      digits (suc i) other (omega only inside) (omega only at) ∙ ap (◌% 256) (next_byte n i) in
+    let first : bytes address % 256 ≡ n % 256 = omega only (digits 0 address omega omega) in
+    (λ i. first i + 256 * rest i) ∙ sym (low_bytes-suc count n)
+
+pub stored_digit : (count address n : ℕ) (bytes : ℕ → ℕ) (i other : ℕ)
+    → i < count
+    → other ≡ address + i
+    → stored count address n bytes other ≡ n / 256 ^ i % 256
+unfolding stored
+stored_digit zero _ _ _ _ _ inside _ = absurd (omega only inside)
+stored_digit (suc count) address n bytes zero other _ at =
+    agree other address _ _ (omega only at) ∙ omega
+stored_digit (suc count) address n bytes (suc i) other inside at =
+    differ other address other address _ _ (λ x. x) refl refl (omega only at)
+    ∙ stored_digit count (address + 1) (n / 256) bytes i other (omega only inside) (omega only at)
+    ∙ ap (◌% 256) (sym (next_byte n i))
+
+pub inside_range : (part : Range) (address : ℕ)
+    → part.start ≤ address × address < end_of part
+    → in_range part address ≡ true
+inside_range part address bounds = grind_qf

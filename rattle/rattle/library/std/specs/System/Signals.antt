@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What subscribing to signals and waiting for one add to a program's calls.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.std.specs.System.Io use Exchange, Reads, bytes_read, decode
+from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.std.types use signal-Signal as Signal
+from RattleDenotation.Platform use SystemRequest
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc
+from native.List use take
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub number : Signal → ℕ
+number Signal.Hangup = 1
+number Signal.Interrupt = 2
+number Signal.Quit = 3
+number Signal.User1 = 10
+number Signal.User2 = 12
+number Signal.Terminate = 15
+number Signal.WindowChange = 28
+
+-- Signal n is bit n - 1.
+abbrev pub bits : List Signal → ℕ
+bits [] = 0
+bits (first ∷ rest) = bit_or (2 ^ (number first - 1)) (bits rest)
+
+abbrev pub as_bytes : (bits : ℕ) → List ℕ
+as_bytes it = [ it % 256, it / 0x100 % 256, it / 0x1_0000 % 256, it / 0x100_0000, 0, 0, 0, 0 ]
+
+abbrev pub opening : List Signal → SystemRequest
+opening signals = request "signalfd4" [ 0xffff_ffff, 1, 8, 0x8_0000 ] [ as_bytes (bits signals) ]
+
+abbrev pub blocking : List Signal → SystemRequest
+blocking signals = request "rt_sigprocmask_block" [ 0, 1, 0, 8 ] [ as_bytes (bits signals) ]
+
+abbrev pub closing : (file : ℕ) → SystemRequest
+closing file = request "close" [ file ] []
+
+abbrev pub Answers : SystemRequest → (before after : List Exchange) → Result ℕ ℕ → Type 0
+Answers asked before after result =
+    (it : Appends asked before after) × (result ≡ decode Ok Err it.call.result)
+
+-- ---- Subscribing
+
+mod _ (signals : List Signal) (before : List Exchange) where
+  abbrev pub OpensAndAsks : (file : ℕ) (after : List Exchange) → Result ℕ ℕ → Type 0
+  OpensAndAsks file after blocked =
+      (middle : List Exchange) × Answers (opening signals) before middle (Ok file)
+      × Answers (blocking signals) middle after blocked
+
+  abbrev pub BacksOut : (after : List Exchange) (error : ℕ) → Type 0
+  BacksOut after error =
+      (file : ℕ) × (middle : List Exchange) × OpensAndAsks file middle (Err error)
+      × Appends (closing file) middle after
+
+pub data IsSubscribing (signals : List Signal) (before now : List Exchange) : Type 0 where
+  has_opened : Appends (opening signals) before now → IsSubscribing signals before now
+  has_asked : (file : ℕ) (blocked : Result ℕ ℕ)
+      → OpensAndAsks signals before file now blocked
+      → IsSubscribing signals before now
+  has_backed_out :
+      (error : ℕ) → BacksOut signals before now error → IsSubscribing signals before now
+
+-- The ways to fail. None of them leaves a signal blocked or a descriptor open.
+pub data Fails (signals : List Signal) (before after : List Exchange) (error : ℕ) : Type 0 where
+  too_late : after ≡ before → error ≡ 0 → Fails signals before after error
+  not_opened : Answers (opening signals) before after (Err error) → Fails signals before after error
+  not_blocked : BacksOut signals before after error → Fails signals before after error
+
+abbrev pub Subscribes : List Signal → (before after : List Exchange) → Result ℕ ℕ → Type 0
+Subscribes signals before after (Ok file) = OpensAndAsks signals before file after (Ok 0)
+Subscribes signals before after (Err error) = Fails signals before after error
+
+-- ---- Waiting
+
+-- Each call since `before` was a read that was interrupted.
+pub data Interrupted (file : ℕ) (before : List Exchange) : (after : List Exchange) → Type 0 where
+  no_read_yet : Interrupted file before before
+  once_more : (middle after : List Exchange)
+      → Interrupted file before middle
+      → (it : Reads file 128 middle after) → it.call.result ≡ negsuc 3
+      → Interrupted file before after
+
+pub record IsWaiting (file : ℕ) (before now : List Exchange) : Type 0 where
+  pub middle : List Exchange
+  pub earlier : Interrupted file before middle
+  pub last : Reads file 128 middle now
+
+abbrev pub Tells : Exchange → Signal → Type 0
+Tells call signal = take 1 (bytes_read call) ≡ [ number signal ]
+
+-- The error is the call's number, or 0 if it didn't fail.
+abbrev pub Gives : Exchange → Result Signal ℕ → Type 0
+Gives call (Ok signal) = Tells call signal
+Gives call (Err error) =
+    (error ≡ decode (λ _. 0) (λ it. it) call.result)
+    × ¬ (error ≡ 4)
+    × ((signal : Signal) → ¬ (Tells call signal))

@@ -1,0 +1,323 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What propagation keeps true as it walks a body.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.types use rvalue-Operand as MirOperand, ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Propagating.Facts use Among, Pushed, facts_of, forget_all
+from Rattle.mir_optimizer.specs.Propagating.Folding use word_width
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use IsSized, Knowledge, room, seen, types_of
+use Rattle.mir_optimizer.specs.Terms
+from Rattle.mir_optimizer.specs.Traversal.Scoping use AssignsOnly, Lists, Needs, StaysScoped, below
+from Rattle.mir_optimizer.specs.Traversal.Walking use Carries, Everywhere, IsLanewise, Visits
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact as Recorded
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateJoin use Join
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagatePropagator use Propagator
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateTargets use Targets
+from Rattle.mir_optimizer.types use
+    passes-propagate-kept-Kept as Kept, walk-Branch as Branch, writer-Writer as Writer
+from RattleDenotation.Context use Context
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use is_some, is_some as the-Option-is_some, only_if
+from RattleLanguage.Syntax use
+    Body, Local, Statement, Ty, abort, call, constant, copy, label, return, skip, unreachable, usize
+from RattleLemmas.Options use IfSome
+from RattleMirOptimizer.Operands use EachBy
+from RattleMirOptimizer.Propagate use Covers, Ending, Facts, Implies, InArm, Propagated, equals
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option as Maybe, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- The pass's contract.
+abbrev pub Propagates : Context → (old_types new_types : List MirTy) (old new : Body) → Type 0
+Propagates c old_types new_types old new =
+    (ending : Ending) × Propagated c (map ty_of old_types) (map ty_of new_types) [] [] old new
+      ending
+
+abbrev pub with_number : Local × Maybe ℕ → Facts → Facts
+with_number (x, Some n) facts = (x, equals (constant usize n)) ∷ facts
+with_number (_, None) facts = facts
+
+abbrev pub held_by : Kept → Facts
+held_by it = with_number it.first [] ++ with_number it.second []
+
+-- What the exits to this level have known beside the facts that last.
+abbrev pub kept_at : Kept → (level : ℕ) → Facts
+kept_at it level = cond (eqb it.level level) (held_by it) []
+
+pub record State : Type 0 where
+  pub knowledge : Knowledge
+  pub assigned : List Local
+  pub exited : List Bool
+  pub fresh : Maybe ℕ
+  pub kept : (level : ℕ) → Facts
+  pub terms : Terms.Known
+
+abbrev pub state : Propagator → Terms.Known → State
+state it terms = record {
+  knowledge = seen it.knowledge;
+  assigned = it.assigned;
+  exited = it.is_exited;
+  fresh = it.fresh;
+  kept = kept_at it.kept;
+  terms = terms;
+}
+
+mod _ (count : ℕ) where
+  abbrev pub AreCounters : Maybe (Local × Local) → Type 0
+  AreCounters it = IfSome it λ pair. (pair.0 < count) × (pair.1 < count)
+
+  abbrev pub HoldsOwn : Local × Maybe ℕ → Type 0
+  HoldsOwn (x, Some _) = x < count
+  HoldsOwn (_, None) = ⊤
+
+  abbrev pub KeepsOwn : Kept → Type 0
+  KeepsOwn it = HoldsOwn it.first × HoldsOwn it.second
+
+-- It names only locals that the function has.
+pub record IsReady (it : Propagator) : Type 0 where
+  pub is_sized : IsSized it.knowledge
+  pub assigned : Lists (below (room it.knowledge)) it.assigned
+  pub counters : AreCounters (room it.knowledge) it.spare.counters
+  pub kept : KeepsOwn (room it.knowledge) it.kept
+
+pub record StaysReady (old new : Propagator) : Type 0 where
+  pub is_ready : IsReady new
+  pub same_room : room new.knowledge ≡ room old.knowledge
+
+abbrev pub KeepsScope : (old new : Propagator) (before after : Writer) → Type 0
+KeepsScope old new before after = StaysReady old new × StaysScoped before after (room old.knowledge)
+
+abbrev pub targets_need : Needs Targets
+targets_need = record {
+  IsSound = λ it. Lists (below it.count) it.locals;
+  Allows = λ it. below it.count;
+}
+
+abbrev pub AreAmong : (targets locals : List Local) → Type 0
+AreAmong targets locals = (x : Local) → Among x locals → Among x targets
+
+-- Each local that the body assigns is among these.
+abbrev pub Foresees : (targets : List Local) → Body → Type 0
+Foresees targets = Everywhere (AssignsOnly λ x. Among x targets)
+
+pub record AddsAmong (targets old new : List Local) : Type 0 where
+  pub more : List Local
+  pub joined : new ≡ old ++ more
+  pub are_among : AreAmong targets more
+
+-- It has noted only assignments that the body has.
+abbrev pub NotesOf : (old new : Propagator) → Body → Type 0
+NotesOf old new body =
+    (targets : List Local) → Foresees targets body → AddsAmong targets old.assigned new.assigned
+
+abbrev pub targets_seen : Visits Targets
+targets_seen = record {
+  worlds = record {
+    World = ℕ × List Local;
+    Fits = λ w it. (it.count ≡ w.0) × AreAmong w.1 it.locals;
+  };
+  Seen = λ w. AssignsOnly λ x. Among x w.1;
+}
+
+abbrev pub targets_carry : Carries Targets
+targets_carry = record {
+  worlds = record { World = List Local; Fits = λ targets it. AreAmong targets it.locals };
+  Given = λ targets. AssignsOnly λ x. Among x targets;
+}
+
+abbrev pub facts_at : State → Facts
+facts_at s = facts_of s.knowledge.facts
+
+abbrev pub with_events : State → List Event → State
+with_events s events = record s { knowledge = record s.knowledge { facts = events } }
+
+pub record Suits (c : Context) (types : List Ty) (s : State) : Type 0 where
+  pub terms : Terms.Fits c s.terms
+  pub word : word_width c ≡ 64
+  pub locals : types_of s.knowledge ≡ types
+
+-- From one state to a later one, with assignments to `more` in between.
+pub record Follows (s t : State) (more : List Local) : Type 0 where
+  pub fits : (c : Context) → Terms.Fits c t.terms → Terms.Fits c s.terms
+  pub types : t.knowledge.types ≡ s.knowledge.types
+  pub later : List Event
+  pub events : t.knowledge.facts ≡ later ++ s.knowledge.facts
+  pub assigned : t.assigned ≡ s.assigned ++ more
+  pub survive : Implies (facts_at t) (forget_all more (facts_at s))
+  pub depth : length t.exited ≡ length s.exited
+  pub exited : (level : ℕ) → get_or s.exited level false ≡ true → get_or t.exited level false ≡ true
+  pub kept :
+      (level : ℕ) → get_or s.exited level false ≡ true → Implies (s.kept level) (t.kept level)
+
+-- Each block or loop that has an exit expects no more than these facts and what is kept for it.
+pub record Expects (exits : List Ending) (exited : List Bool) (kept : ℕ → Facts) (facts : Facts)
+    : Type 0 where
+  pub each : (depth level : ℕ) (wanted : Ending)
+      → level + depth + 1 ≡ length exited
+      → get_or exited level false ≡ true
+      → get_elem? exits depth ≡ some wanted
+      → Covers (some (kept level ++ facts)) wanted
+
+-- The state has moved on, and `P` holds however the enclosing statements turn out.
+pub record Advances (s t : State)
+    (P : (more : List Local) → Context → List Ty → List Ending → Type 0) : Type 0 where
+  pub more : List Local
+  pub follows : Follows s t more
+  pub holds : (c : Context) (types : List Ty) (exits : List Ending)
+      → Suits c types t
+      → Expects exits t.exited t.kept (forget_all more (facts_at s))
+      → P more c types exits
+
+-- The block or loop at this level expects no more than the state's facts.
+abbrev pub Awaits : List Ending → (level : ℕ) → State → Type 0
+Awaits exits level t =
+    (depth : ℕ) (wanted : Ending)
+    → level + depth + 1 ≡ length t.exited
+    → get_elem? exits depth ≡ some wanted
+    → Covers (some (facts_at t)) wanted
+
+-- The last step was the first exit to this level, so the facts there may be those of `t`.
+pub record IsOnlyExit (s t : State) (more : List Local) (level : ℕ) (exits : List Ending)
+    (P : Type 0) : Type 0 where
+  pub is_first : get_or s.exited level false ≡ false
+  pub is_noted : get_or t.exited level false ≡ true
+  pub holds :
+      Expects exits (set t.exited level false) t.kept (forget_all more (facts_at s))
+      → Awaits exits level t
+      → P
+
+pub record Steps (s t : State) (goes_on : Bool) (old new : Body) : Type 0 where
+  pub by : Advances s t λ _ c types exits.
+      Propagated c types types exits (facts_at s) old new (only_if goes_on (facts_at t))
+  pub at_exit :
+      goes_on ≡ false
+      → (level : ℕ) → t.fresh ≡ Some level
+      → (c : Context) (types : List Ty) (exits : List Ending) → Suits c types t
+      → IsOnlyExit s t by.more level exits
+          (Propagated c types types exits (facts_at s) old new (only_if goes_on (facts_at t)))
+
+-- Likewise for the body of a block or a loop.
+pub record Inside (s t : State) (goes_on is_exited : Bool) (old new : Body) : Type 0 where
+  pub by : Advances s t λ more c types exits. (wanted : Ending)
+      → Covers (only_if is_exited (t.kept (length t.exited) ++ forget_all more (facts_at s))) wanted
+      → Propagated c types types
+          (wanted ∷ exits)
+          (facts_at s)
+          old new
+          (only_if goes_on (facts_at t))
+
+abbrev pub Records : Local → Recorded → (s t : State) → Type 0
+Records x fact s t =
+    Pushed s.knowledge.facts t.knowledge.facts x true fact
+    × (t ≡ record (with_events s t.knowledge.facts) { assigned = s.assigned ++ [ x ] })
+
+pub record Forgets (old new : List Event) (locals : List Local) : Type 0 where
+  pub later : List Event
+  pub events : new ≡ later ++ old
+  pub facts : facts_of new ≡ forget_all locals (facts_of old)
+
+-- Some of these facts have been added.
+pub record Regains (old new : List Event) (kept : Facts) : Type 0 where
+  pub later : List Event
+  pub events : new ≡ later ++ old
+  pub within : Implies (kept ++ facts_of old) (facts_of new)
+  pub keeps : Implies (facts_of new) (facts_of old)
+
+-- The leaves that propagation only maps.
+abbrev pub IsPlain : Statement → Type 0
+IsPlain (call _ _ _) = ⊤
+IsPlain (Statement.vector _ operation) = IsLanewise operation
+IsPlain (Statement.bulk _ _ _) = ⊤
+IsPlain (label _) = ⊤
+IsPlain (return _) = ⊤
+IsPlain (abort _) = ⊤
+IsPlain unreachable = ⊤
+IsPlain _ = ⊥
+
+abbrev pub HasEffect : Statement → Maybe Local × Bool → Type 0
+HasEffect (call x _ _) effect = effect.0 ≡ Some x
+HasEffect (Statement.vector x _) effect = effect.0 ≡ Some x
+HasEffect (Statement.bulk x _ _) effect = effect.0 ≡ Some x
+HasEffect (label _) effect = effect ≡ (None, true)
+HasEffect (return _) effect = effect ≡ (None, false)
+HasEffect (abort _) effect = effect ≡ (None, false)
+HasEffect unreachable effect = effect ≡ (None, false)
+HasEffect _ _ = ⊥
+
+-- ---- Branches
+
+abbrev pub is_cond : Branch → Bool
+is_cond it = the-Option-is_some it.on_true
+
+abbrev pub arms_left : Branch → List Arm
+arms_left it =
+    let rest =
+      it.keyed
+      ++ elim it.otherwise [ Some body ↦ [ record { keys = []; body = body } ] | None ↦ [] ] in
+    elim it.on_true [ Some body ↦ record { keys = [ 1 ]; body = body } ∷ rest | None ↦ rest ]
+
+abbrev pub taken_from : Arm → List Arm → (bits : ℕ) → Body
+taken_from last [] _ = body_of last.body
+taken_from first (next ∷ rest) bits =
+    let later = taken_from next rest bits in
+    cond (is_some (RattleLanguage.Options.find (eqb bits) first.keys)) (body_of first.body) later
+
+abbrev pub taken_by : List Arm → (bits : ℕ) → Body
+taken_by [] _ = skip
+taken_by (first ∷ rest) bits = taken_from first rest bits
+
+-- What an arm's keys say of the bits that were tested.
+abbrev pub Selects : (is_cond : Bool) (keys : List ℕ) (bits : ℕ) → Type 0
+Selects of_a_cond [] bits = of_a_cond ≡ true → 0 ≡ bits
+Selects _ [ key ] bits = key ≡ bits
+Selects _ _ _ = ⊤
+
+abbrev pub with_value : Local → Maybe MirOperand → Facts → Facts
+with_value x (Some it) facts = (x, equals (operand_of it)) ∷ facts
+with_value _ None facts = facts
+
+pub record Assumes (old new : Knowledge) (test : Local × Bool) (keys : List ℕ)
+    (value : Maybe MirOperand) : Type 0 where
+  pub later : List Event
+  pub same : new ≡ record old { facts = later ++ old.facts }
+  pub in_arm : (bits : ℕ)
+      → Selects test.1 keys bits
+      → InArm (types_of old) bits (facts_of old.facts) (copy test.0) (facts_of (later ++ old.facts))
+  pub holds : facts_of (later ++ old.facts) ≡ with_value test.0 value (facts_of old.facts)
+
+pub record Recalls (old new : List Event) (x : Local) (value : Maybe MirOperand) : Type 0 where
+  pub later : List Event
+  pub events : new ≡ later ++ old
+  pub facts : facts_of new ≡ with_value x value (facts_of old)
+
+abbrev pub IsArm :
+    Context → List Ty → List Ending → Facts → Local × Bool → Ending → Arm → Body → Type 0
+IsArm c types exits facts test after old new =
+    (inside : Facts) × Propagated c types types exits inside (body_of old.body) new after
+    × ((bits : ℕ) → Selects test.1 old.keys bits → InArm types bits facts (copy test.0) inside)
+
+abbrev pub at_join : (tested : Local) → Join → Facts → Facts
+at_join tested join facts = forget_all join.assigned (with_value tested join.only facts)
+
+pub record ArmsDone (s t : State) (test : Local × Bool) (join : Join) (old : List Arm)
+    (new : List Body) : Type 0 where
+  pub by : Advances s t λ _ c types exits. (after : Ending)
+      → Covers (only_if join.is_reached (at_join test.0 join (facts_at s))) after
+      → EachBy (IsArm c types exits (facts_at s) test after) old new
+  pub same_events : t.knowledge.facts ≡ s.knowledge.facts
+  pub joined : Implies (forget_all join.assigned (facts_at s)) (forget_all by.more (facts_at s))
+
+abbrev pub AddsArm : (s t : State) → Local × Bool → (before after : Join) → Arm → Body → Type 0
+AddsArm s t test before after old new =
+    (start : State) (olds : List Arm) (news : List Body)
+    → ArmsDone start s test before olds news
+    → ArmsDone start t test after (olds ++ [ old ]) (news ++ [ new ])

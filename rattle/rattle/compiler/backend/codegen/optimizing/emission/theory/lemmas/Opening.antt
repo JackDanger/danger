@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Layout's prologue: lowering the stack pointer, and making the frame.
+
+pub mod Fresh
+pub mod Keeping
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+from Rattle.o3_emission.specs.Internal.Setup use
+    Setup, ShownAt, address_at, body_rsp, entry_rsp, frame, layout, opened_rsp, scene
+from Rattle.o3_emission.specs.Internal.Tracks use Opening, Room
+from Rattle.o3_emission.specs.Lemmas.Geometry use begins_at_once, is_in_place, top_is
+from Rattle.o3_emission.specs.Lemmas.Opening.Fresh use prologue_is_fresh
+from Rattle.o3_emission.specs.Lemmas.Opening.Keeping use after_bump, after_scratch, after_store
+from Rattle.o3_emission.specs.Lemmas.Positions use
+    IsKept, first_is_fresh, first_is_not_bare, kept_behaves
+from Rattle.o3_emission.specs.Lemmas.Runs use granted
+from Rattle.o3_emission.specs.Lemmas.Single.Instructions use copies, stores
+from Rattle.o3_emission.specs.Lemmas.Single.Onward use
+    Leads, leads_by_bump, leads_by_item, leads_down
+from Rattle.o3_emission.specs.Lemmas.Stepping use may_write
+from Rattle.o3_emission.specs.Rewritten use TakesFrame
+from Rattle.o3_emission.specs.Stances use is_bare
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use GrantsFrame
+from Rattle.wide_run.specs.Places use Where
+from Rattle.x64.specs.Exec use imm_val
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64.specs.Values use alu_val
+from Rattle.x64.types use AluOp, Imm, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_layout_theory.specs.Laid use Begins, Bumps, Op_at, Opens, rax as rax_reg, rsp_reg
+from Rattle.x64_theory.specs.Lemmas.Alu use and_is
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use pos
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use set_gpr, set_mem
+from RattleLemmas.Proofs.Bits.Masks use bit_and_parts
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, update_same
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace
+from X86.Std.BitVec use toNat_lt
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+masking_rounds_down : (word : ℕ) → word < 2 ^ 64 → bit_and word (2 ^ 64 - 64) ≡ word / 64 * 64
+masking_rounds_down word fits =
+    let whole : word ≡ word / 64 * 2 ^ 6 + word % 64 = omega in
+    let mask : 2 ^ 64 - 64 ≡ (2 ^ 58 - 1) * 2 ^ 6 + 0 = omega in
+    ap₂ bit_and whole mask
+    ∙ bit_and_parts 6 (word / 64) (2 ^ 58 - 1) (word % 64) 0 omega omega
+    ∙ rw (bit_and-two-pow-sub-one 58 (word / 64), bit_and-zero (word % 64)) omega
+
+mod _ (it : Setup) (room : Room it) (readable writable : ℕ → Bool)
+    (grants : GrantsFrame (frame it) readable writable) (is_early : it.rewritten.is_late ≡ false)
+    (is_prompt : is_bare (it.rewritten.known 1).stance ≡ false) where
+  abbrev pub Stage : (pointer item : ℕ) → Cpu Registers → Type 0
+  Stage pointer item cpu =
+      (core : Core) × Opening it pointer core × ShownAt it (address_at it item) core cpu
+
+  never_bare :
+      ¬ TakesFrame it.items it.size → (i : ℕ) → is_bare (it.rewritten.known i).stance ≡ false
+  never_bare other i = by _ refl
+    where
+      by : (answer : Bool) → is_bare (it.rewritten.known i).stance ≡ answer → answer ≡ false
+      by false _ = refl
+      by true is_it = absurd (other (it.rewritten.may_be_bare i is_it).1.0)
+
+  abbrev AreKept : Type 0
+  AreKept = (i : ℕ) → i ≤ it.laid.start → IsKept it i
+
+  all_kept : ¬ TakesFrame it.items it.size → AreKept
+  all_kept other i early =
+      (never_bare other i, never_bare other (suc i), prologue_is_fresh it i early)
+
+  bumps_on : {i amount j : ℕ} → Bumps it.items AluOp.Sub i amount j → i ≤ j
+  bumps_on Bumps.stays = omega
+  bumps_on (Bumps.moved _ _ _) = omega
+
+  opens_on : {places : List Where} {size first start : ℕ}
+      → Opens it.items places size first start
+      → first ≤ start
+  opens_on (Opens.plain _ bumps) = bumps_on bumps
+
+  first_is_kept : (i : ℕ) → (TakesFrame it.items it.size → i ≡ 0) → i ≤ it.laid.start → IsKept it i
+  first_is_kept zero _ _ = (first_is_not_bare it, is_prompt, first_is_fresh it)
+  first_is_kept (suc i) is_first early =
+      all_kept (λ takes. omega only (is_first takes)) (suc i) early
+
+  entry_is_word : entry_rsp it < 2 ^ 64
+  entry_is_word = toNat_lt _
+
+  abbrev LeadsTo : (pointer item address : ℕ) → Core → Type 0
+  LeadsTo pointer item = Leads it readable writable (Stage pointer item)
+
+  has_arrived : {pointer : ℕ} {core : Core} (item : ℕ)
+      → Opening it pointer core
+      → LeadsTo pointer item (address_at it item) core
+  has_arrived {core} _ opening = record { out = λ _ _ shown. Runs.arrives (core, opening, shown) }
+
+  may_store : (core : Core) (pointer : ℕ)
+      → core.gpr rsp ≡ pointer
+      → body_rsp it ≤ pointer
+      → pointer + 8 ≤ entry_rsp it
+      → (displace (core.gpr rsp) (pos 0) ≡ pointer)
+        × (allowed can_write (granted it readable writable core).perm 8 pointer ≡ true)
+  may_store core pointer has_rsp above below = (omega only (has_rsp, below, entry_is_word),
+      may_write it readable writable core 8 pointer λ k small.
+        let both = grants (pointer + k) (
+          grind_qf only (above, below, small, room.is_deep, room.entered.is_on_stack, top_is it)) in
+        grind_qf only both)
+
+  -- ## Lowering
+
+  -- The stack pointer is a multiple of 64, and `rax` has what it was.
+  saving_leads : (core : Core)
+      → ((i : ℕ) → i ≤ 4 → IsKept it i)
+      → opened_rsp it + 8 ≤ entry_rsp it
+      → Bumps it.items AluOp.Sub 2 8 3
+      → Op_at it.items 3 (Op.Store Width.W64 (Mem.Base rsp_reg (pos 0)) rax_reg)
+      → Opening it (opened_rsp it + 8) core
+      → core.gpr rax ≡ entry_rsp it
+      → LeadsTo (opened_rsp it) 4 (address_at it 2) core
+  saving_leads core kept below make_room save opening has_entry =
+      let pointer = opened_rsp it in
+      let saved = store_bytes core.mem 8 pointer (entry_rsp it) in
+      let is_saved = load_bytes-store_bytes core.mem 8 pointer (entry_rsp it) entry_is_word in
+      let at_saved =
+        after_store it opening pointer (entry_rsp it) (omega only (room.is_deep, room.has_top))
+          below λ _ _. is_saved in
+      leads_down (inr is_early) (kept 2 omega) opening.fits pointer (sym opening.has_rsp) make_room
+        λ lower bumped.
+          let (is_rsp, may) =
+            may_store lower pointer bumped.has_rsp (omega only room.has_top) below in
+          leads_by_item (inr is_early) (kept 3 omega) bumped.fits _ (set_mem lower saved) save
+            (stores _ _ Width.W64 _ rax_reg (rw is_rsp may)
+              ∙ rw (is_rsp, bumped.gprs rax omega, has_entry, bumped.bytes))
+            (has_arrived 4 (
+              after_bump it at_saved
+                (record {
+                  fits = (bumped.fits.0, bumped.fits.1, at_saved.fits.2);
+                  has_rsp = bumped.has_rsp;
+                  gprs = bumped.gprs;
+                  xmms = bumped.xmms;
+                  bytes = refl;
+                })
+                λ _ _. is_saved))
+
+  lowering_leads : (lowered : Bool) (first : ℕ) (core : Core)
+      → Begins it.items (it.places it.function.id).params lowered first
+      → first ≤ it.laid.start
+      → (layout it).lowered ≡ lowered
+      → Opening it (entry_rsp it) core
+      → LeadsTo (opened_rsp it) first (address_at it 0) core
+  lowering_leads _ _ core Begins.at_once _ stays opening =
+      let same : opened_rsp it ≡ entry_rsp it = rw stays refl in
+      has_arrived 0 (subst⁻¹ (λ pointer. Opening it pointer core) same opening)
+  lowering_leads _ _ core (Begins.lowers mask spared is_mask copy round make_room save) early
+        lowered opening =
+      let entry = entry_rsp it in
+      let kept = λ (i : ℕ) (within : i ≤ 4).
+        all_kept (λ takes. cc only (lowered, (is_in_place it takes).0)) i
+          (omega only (within, early)) in
+      let opened : opened_rsp it ≡ entry / 64 * 64 - 8 = rw lowered refl in
+      let copied : Core = set_gpr core rax (core.gpr rsp) in
+      let at_copied = after_scratch it opening (core.gpr rsp) (opening.fits.0 rsp) spared in
+      let rounds : alu_val AluOp.And 0 w64 (copied.gpr rsp) (imm_val (Imm.I64 mask))
+          ≡ opened_rsp it + 8 =
+        ap₂ (alu_val AluOp.And 0 w64) at_copied.has_rsp is_mask
+        ∙ and_is w64 entry (2 ^ 64 - 64) omega
+        ∙ masking_rounds_down entry entry_is_word
+        ∙ omega only (opened, room.is_deep, room.has_top) in
+      leads_by_item (inr is_early) (kept 0 omega) opening.fits _ copied copy
+        (copies _ _ rax_reg rsp_reg)
+        (leads_by_bump AluOp.And mask _ _ (λ _. refl, λ _. refl)
+          (kept_behaves it 1 (kept 1 omega) round (inl refl)) at_copied.fits rounds
+          λ rounded bumped.
+            saving_leads rounded kept (room.is_lowered lowered) make_room save
+              (after_bump it at_copied bumped λ never. absurd (omega only never))
+              (bumped.gprs rax omega ∙ update_same core.gpr rax (core.gpr rsp) ∙ opening.has_rsp))
+
+  pub lowers : (cpu : Cpu Registers)
+      → Stage (entry_rsp it) 0 cpu
+      → Runs (scene it) readable writable (λ _. Stage (opened_rsp it) it.laid.first) 0 cpu
+  lowers cpu (core, opening, shown) =
+      (lowering_leads _ _ core it.laid.begins (opens_on it.laid.opens) refl opening).out 0 cpu shown
+
+  -- ## Making the frame
+
+  making_leads : (first : ℕ) (core : Core)
+      → (TakesFrame it.items it.size → first ≡ 0)
+      → Opens it.items (it.places it.function.id).params (layout it).top first it.laid.start
+      → Opening it (opened_rsp it) core
+      → LeadsTo (body_rsp it) it.laid.start (address_at it first) core
+  making_leads first core is_first (Opens.plain _ bumps) opening =
+      leads_down (inr is_early) (first_is_kept first is_first (bumps_on bumps)) opening.fits
+        (body_rsp it) (room.has_top ∙ sym opening.has_rsp) bumps
+        λ _ bumped.
+          has_arrived it.laid.start (after_bump it opening bumped λ _. opening.has_saved_rsp omega)
+
+  pub makes : (cpu : Cpu Registers)
+      → Stage (opened_rsp it) it.laid.first cpu
+      → Runs (scene it) readable writable (λ _. Stage (body_rsp it) it.laid.start) 0 cpu
+  makes cpu (core, opening, shown) =
+      (making_leads _ core (λ takes. (begins_at_once takes it.laid.begins).1) it.laid.opens
+          opening).out
+        0 cpu shown

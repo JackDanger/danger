@@ -1,0 +1,414 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step's look-ups need, from the frame in which the code has a meaning.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.types use rvalue-Projection as Projection, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Homes use
+    AreAtHand, IsAtHand, IsLegibleAt, IsStoredAt, folds_of, unused, usage_at
+from Rattle.specializer.specs.Internal.Leaves use CanRemake
+from Rattle.specializer.specs.Internal.Packing use
+    CanWriteAll, CanWriteArguments, GivesLocal, HasBase, HasPlace, IsAccessIn, IsAtRow, IsLaid,
+    IsSet, IsStepFor, Keeps, MeansAlike, TellsFolded, is_listed, is_plain, state
+from Rattle.specializer.specs.Internal.Results use CanName, IsIndexed, Names
+from Rattle.specializer.specs.Internal.Tables use op_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use closed, value_in
+from Rattle.specializer.specs.Internal.Terms.Steps use CanWrite, HasValue, Steps, Writes
+from Rattle.specializer.specs.Internal.Terms.Table use value_of
+from Rattle.specializer.specs.Lemmas.Packing.Calling use has_callee
+from Rattle.specializer.specs.Lemmas.Packing.Copying use IsCopied, is_copied, leaf
+from Rattle.specializer.specs.Lemmas.Packing.Legible use
+    first_at_hand, list_at_hand, second_at_hand, stored_row
+from Rattle.specializer.specs.Lemmas.Packing.Nesting use row_by
+from Rattle.specializer.specs.Lemmas.Packing.Places use
+    address_has_place, folded_is_addressed, plain_address
+from Rattle.specializer.specs.Lemmas.Packing.Typing use keeps_terms, same_graph
+from Rattle.specializer.specs.Lemmas.Packing.Values use
+    Computed, IsHere, acts_here, facts, is_computed
+from Rattle.specializer.specs.Lemmas.Sessions.Keeping use extends_twice
+from Rattle.specializer.specs.Lemmas.Sessions.Lending use indexed
+from Rattle.specializer.specs.Lemmas.Sweep.Rows use row_at
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.MappingReplay use Replay
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Instruction as Instruction, code-Other as Other,
+    pack-homes-Usage as Usage, table-Span as Span
+from Rattle.specializer_passes.specs.Lemmas.Packing.State use steps_by_address
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+from Rattle.specializer_passes.specs.Packing use is_access
+from Rattle.specializer_rules.specs.Alike use reads_term
+from Rattle.specializer_rules.specs.Building use has_list
+from RattleLanguage.Options use is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Declarations
+from RattleLists.Cases use is_there
+from RattleLists.Traversals use traversed
+from RattleSpecializer.Code use Op, by_itself, is_address, reads_a, reads_b, slice
+from RattleSpecializer.Leaves use leaf_parts
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use Frame, at
+from RattleTables.Table use IsIn
+from native.List use get_elem?, get_or, get_or-map, length, length-map
+from std.Bool use Bool, false, false≢true, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Terms
+
+pub means_itself : (terms : Terms) → MeansAlike terms terms
+means_itself _ = record { table = λ _ table. table; graph = refl }
+
+pub means_after : {first old new : Terms} {P : Declarations → Type 0}
+    → MeansAlike first old
+    → Steps old new P
+    → Writes old new
+    → MeansAlike first new
+means_after alike steps writes = record {
+  table = λ declarations table. (steps.at declarations (alike.table declarations table)).0;
+  graph = same_graph writes ∙ alike.graph;
+}
+
+pub still_has_value :
+    {old new : Terms} (term : ℕ) → MeansAlike old new → HasValue old term → HasValue new term
+still_has_value term alike =
+    subst (λ graph. is_some (value_in closed graph term) ≡ true) (sym alike.graph)
+
+pub can_still_write :
+    {old new : Terms} (term : ℕ) → MeansAlike old new → CanWrite old term → CanWrite new term
+can_still_write term alike (declarations, table, has) =
+    (declarations, alike.table declarations table, still_has_value term alike has)
+
+pub can_write_one : {old new : Terms} (all : List ℕ) (term : ℕ)
+    → MeansAlike old new
+    → CanWriteAll old all
+    → IsIn term all
+    → CanWrite new term
+can_write_one _ term alike (declarations, table, each) listed =
+    can_still_write term alike (declarations, table, each term listed)
+
+all_have_values : {B : Type 0} (f : ℕ → Option B) (all : List ℕ) {found : List B}
+    → traverse f all ≡ some found
+    → (term : ℕ) → IsIn term all
+    → is_some (f term) ≡ true
+all_have_values _ [] _ _ never = absurd never
+all_have_values f (first ∷ rest) known _ (inl same) =
+    let (_, _, value, _, _) = traversed f first rest known in rw same (ap is_some value)
+all_have_values f (first ∷ rest) known term (inr later) =
+    let (_, _, _, others, _) = traversed f first rest known in
+    all_have_values f rest others term later
+
+pub folds_at : (values : List Usage) (value : ℕ)
+    → get_or (folds_of values) value false ≡ (usage_at values value).is_folded
+folds_at values value = get_or-map values unused value λ (it : Usage). it.is_folded
+
+-- ## Steps
+
+mod _ {store : Store} {code : Code} {terms : Terms} {graph : Graph} {folds : List Bool}
+    {P : Frame → Type 0} (it : IsSet store code terms graph folds P) where
+  pub with_premise : (Q : Frame → Type 0) → Q it.job.frame → IsSet store code terms graph folds Q
+  with_premise _ premise = record {
+    job = it.job;
+    legible = it.legible;
+    holds = it.holds;
+    reads = it.reads;
+    count = it.count;
+    folded = it.folded;
+    addresses = it.addresses;
+    premise = premise;
+  }
+
+  pub set_after :
+      {later : Terms} {after : Graph} {values more : List Usage} {locals all : List Ty}
+      (same : List Bool)
+      → Keeps (state terms graph values locals) (state later after more all)
+      → same ≡ folds
+      → IsSet store code later after same P
+  set_after _ keeps alike =
+      let (holds, _, kept) = (keeps.changes it.job.rest).at it.job.program it.holds tt in
+      rw alike (record {
+        job = it.job;
+        legible = it.legible;
+        holds = holds;
+        reads = extends_twice it.reads kept.reading;
+        count = it.count;
+        folded = it.folded;
+        addresses = it.addresses;
+        premise = it.premise;
+      })
+
+  pub set_after_type : {later : Terms} {R : Declarations → Type 0}
+      → Steps terms later R
+      → Writes terms later
+      → IsSet store code later graph folds P
+  set_after_type steps writes = set_after folds (keeps_terms graph [] [] [] [] steps writes) refl
+
+  pub set_after_local :
+      {later : Terms} {values more : List Usage} {locals all : List Ty} {value term local : ℕ}
+      → GivesLocal terms later values more locals all value term local
+      → folds_of more ≡ folds
+      → IsSet store code later graph (folds_of more) P
+  set_after_local gives = set_after _ (gives store code graph 0).keeps
+
+  pub has_value :
+      (term : ℕ) → is_some (it.job.frame.reading.value term) ≡ true → HasValue terms term
+  has_value term has =
+      let (own, value) = is_there (it.job.frame.reading.value term) has in
+      ap is_some (it.reads.values term own value)
+
+  pub can_write :
+      (term : ℕ) → is_some (it.job.frame.reading.value term) ≡ true → CanWrite terms term
+  can_write term has = (it.job.program.declarations, it.holds.table, has_value term has)
+
+  pub can_write_type : (term : ℕ) → IsLaid it.job.frame term → CanWrite terms term
+  can_write_type term (_, (_, value, _, _, _)) = can_write term (ap is_some value)
+
+  pub can_write_pointer : CanWrite terms 4
+  can_write_pointer = can_write_type 4 (Mir.raw_pointer, it.job.pointer)
+
+  pub are_counted :
+      (values : List Usage) → folds_of values ≡ folds → length values ≡ code.instructions.len
+  are_counted values same =
+      sym (length-map values λ (own : Usage). own.is_folded) ∙ ap length same ∙ it.count
+
+-- ## Places
+
+mod _ {store : Store} {code : Code} {terms : Terms} {graph : Graph} (values : List Usage)
+    (row : Instruction)
+    (it : IsSet store code terms graph (folds_of values) λ frame. HasBase frame row) where
+  pub pointer_has_type : TellsFolded values row.a false → CanWrite terms row.c
+  pointer_has_type kept = can_write_type it row.c (is_laid it.premise.1 kept)
+    where
+      is_laid : {value term : ℕ} {place : Mir.Place}
+          → Old.PointsTo it.job.frame value term place
+          → (value < 2 ^ 31 → (usage_at values value).is_folded ≡ false)
+          → IsLaid it.job.frame term
+      is_laid (Old.by_pointer {ty} _ laid) _ = (ty, laid)
+      is_laid (Old.by_folding {value} small folds step _) plain = absurd (true≢false (
+            sym (it.folded value (steps_by_address step) folds)
+            ∙ folds_at values value
+            ∙ plain small))
+
+  mod _ (before : Instruction) (folded : TellsFolded values row.a true)
+      (stored : IsStoredAt store code row.a before) where
+    is_inside : row.a < code.instructions.len
+    is_inside = omega (folded.1, are_counted it values refl)
+
+    pub is_address_there : is_address (at it.job.frame row.a).op ≡ true
+    is_address_there = it.addresses row.a (folds_at values row.a ∙ folded.2)
+
+    pub base_has_place :
+        IsSet store code terms graph (folds_of values) λ frame. HasPlace frame before
+    base_has_place = with_premise it _ (
+        address_has_place it.job row.a (row_at it.job.is_frame row.a is_inside stored)
+          (folded_is_addressed it.job it.premise.1 folded.0 is_address_there))
+
+    pub base_is_access : IsAccessIn store code before
+    base_is_access =
+        let is = (row_at it.job.is_frame row.a is_inside stored).is in
+        (row.a, (stored_row it.legible row.a is_inside stored).inside,
+          is_access_too _ (rw is at is_address_there))
+      where
+        is_access_too : (op : Op) → is_address op ≡ true → is_access op ≡ true
+        is_access_too Op.field _ = refl
+        is_access_too Op.element _ = refl
+        is_access_too Op.further _ = refl
+        is_access_too _ never = absurd (false≢true never)
+
+-- ## Rows
+
+mod _ {store : Store} {code : Code} {terms : Terms} {graph : Graph} {folds : List Bool} {own : ℕ}
+    {row : Instruction} (it : IsSet store code terms graph folds (IsAtRow store code own row)) where
+  pub legible_at : IsLegibleAt store code own row
+  legible_at = record {
+    whole = it.legible;
+    inside = it.premise.inside;
+    has_flags = it.premise.is.has_flags;
+  }
+
+  pub has_room : (values : List Usage) → folds_of values ≡ folds → own < length values
+  has_room values same = omega (it.premise.inside.is_within, are_counted it values same)
+
+  pub has_earlier : (values : List Usage) → folds_of values ≡ folds → own ≤ length values
+  has_earlier values same = omega (has_room values same)
+
+  here : (op : Op) → op_of row.op ≡ op → IsHere store code row own op it.job.frame
+  here _ kind = (it.premise.is, it.premise.in_body, kind)
+
+  pub no_parameter : ¬ (op_of row.op ≡ Op.parameter)
+  no_parameter is =
+      elim (rw (it.premise.is.is, is) at (it.job.is_frame.rows.each own it.premise.in_body)) [
+        | inl (never, _) ↦ false≢true never
+        | inr (_, _, (_, _, never, _)) ↦ never
+      ]
+
+  mod _ (op : Op) (is_value : is_computed op ≡ true) (kind : op_of row.op ≡ op) where
+    pub computes : Computed store code row own op is_value it.job.frame
+    computes = (facts store code row own op is_value it.job (here op kind)).0
+
+    pub value_has_type : CanWrite terms row.ty
+    value_has_type =
+        can_write_type it row.ty (facts store code row own op is_value it.job (here op kind)).1
+
+  pub plain_has_type : is_plain (op_of row.op) ≡ true → CanWrite terms row.ty
+  plain_has_type plain = value_has_type _ (is_value _ plain) refl
+    where
+      is_value : (op : Op) → is_plain op ≡ true → is_computed op ≡ true
+      is_value _ is = grind_qf only is
+
+  pub term_has_value : (op : Op) → reads_term op ≡ true → op_of row.op ≡ op → CanWrite terms row.c
+  term_has_value Op.size_of _ kind =
+      let (_, (ty, laid, _)) = computes Op.size_of refl kind in can_write_type it row.c (ty, laid)
+  term_has_value Op.align_of _ kind =
+      let (_, (ty, laid, _)) = computes Op.align_of refl kind in can_write_type it row.c (ty, laid)
+  term_has_value Op.const_value _ kind =
+      let (_, (_, (_, value, _), _)) = computes Op.const_value refl kind in
+      can_write it row.c (ap is_some value)
+  term_has_value (Op.unary op) _ kind =
+      let (_, (ty, _, laid, _, _)) = computes (Op.unary op) refl kind in
+      can_write_type it row.c (ty, laid)
+  term_has_value (Op.binary op) _ kind =
+      let (_, (_, _, (ty, _, laid, _, _))) = computes (Op.binary op) refl kind in
+      can_write_type it row.c (ty, laid)
+  term_has_value Op.cast _ kind =
+      let (_, (_, _, (ty, _, laid, _, _))) = computes Op.cast refl kind in
+      can_write_type it row.c (ty, laid)
+  term_has_value Op.truncating_cast _ kind =
+      let (_, (_, _, (ty, _, laid, _, _))) = computes Op.truncating_cast refl kind in
+      can_write_type it row.c (ty, laid)
+  term_has_value _ never _ = absurd (false≢true never)
+
+  mod _ (values : List Usage) (same : folds_of values ≡ folds) where
+    pub has_first : reads_a (op_of row.op) ≡ true → IsAtHand store (length values) row.a
+    has_first = first_at_hand legible_at _ (has_earlier values same)
+
+    pub has_second : reads_b (op_of row.op) ≡ true → IsAtHand store (length values) row.b
+    has_second = second_at_hand legible_at _ (has_earlier values same)
+
+    pub has_operands : has_list (op_of row.op) ≡ true → AreAtHand store (length values) row.a row.b
+    has_operands = list_at_hand legible_at _ (has_earlier values same)
+
+  mod _ (kind : op_of row.op ≡ Op.storage) where
+    pub pointer_is_typed : CanWrite terms row.ty
+    pointer_is_typed =
+        let (_, _, (ty, _, laid)) =
+          row_by store code row own [] it.job Op.storage it.premise.is it.premise.in_body kind in
+        can_write_type it row.ty (ty, rw it.premise.is.is at laid)
+
+    pub storage_is_typed : CanWrite terms row.c
+    storage_is_typed =
+        let (ty, laid, _) =
+          row_by store code row own [] it.job Op.storage it.premise.is it.premise.in_body kind in
+        can_write_type it row.c (ty, rw it.premise.is.is at laid)
+
+  mod _ (kind : op_of row.op ≡ Op.call) where
+    pub call_has_type : CanWrite terms row.ty
+    call_has_type =
+        let (_, (_, _, _, _, _, (ty, _, laid))) =
+          acts_here store code row own it.job Op.call (here Op.call kind) refl in
+        can_write_type it row.ty (ty, rw it.premise.is.is at laid)
+
+    pub can_name : IsIndexed terms graph × CanName terms row.c
+    can_name =
+        let (_, (_, _, _, name, _, _)) =
+          acts_here store code row own it.job Op.call (here Op.call kind) refl in
+        let call = has_callee (rw it.premise.is.is at name) in
+        (indexed terms graph (it.job.rest, record { program = it.job.program; holds = it.holds }),
+          (it.job.program.declarations, it.holds.table, call.callee,
+          it.reads.callees row.c call.callee call.is_callee))
+
+    pub has_arguments : (after : Graph) (id : ℕ) (span : Span)
+        → Names terms graph after row.c id span
+        → CanWriteArguments terms span
+    has_arguments _ _ span names some_there =
+        let (_, _, (_, name_of)) = (names it.job.rest).at it.job.program it.holds tt in
+        let (_, (_, _, _, name, _, _)) =
+          acts_here store code row own it.job Op.call (here Op.call kind) refl in
+        let call = has_callee (rw it.premise.is.is at name) in
+        let callee = it.reads.callees row.c call.callee call.is_callee in
+        elim call.name [
+          | inl (_, is) ↦
+              let told = name_of call.callee _ callee (it.reads.names row.c _ is) in
+              absurd (omega (some_there, told.1))
+          | inr is ↦
+              let (_, fits, known) =
+                name_of call.callee by_itself callee (it.reads.names row.c _ is) in
+              (fits, (it.job.program.declarations, it.holds.table,
+                all_have_values (value_of terms) _ known))
+        ]
+
+  pub listed_has_type : (op : Op) → is_listed op ≡ true → op_of row.op ≡ op → CanWrite terms row.ty
+  listed_has_type Op.call _ kind = call_has_type kind
+  listed_has_type Op.construct _ kind = value_has_type Op.construct refl kind
+  listed_has_type Op.addr _ kind = value_has_type Op.addr refl kind
+  listed_has_type Op.with_addr _ kind = value_has_type Op.with_addr refl kind
+  listed_has_type _ never _ = absurd (false≢true never)
+
+  pub loaded_has_type : (op : Op)
+      → (is_access op ≡ true) × (is_address op ≡ false) × ¬ (op ≡ Op.store)
+      → op_of row.op ≡ op
+      → CanWrite terms row.ty
+  loaded_has_type Op.load _ kind = value_has_type Op.load refl kind
+  loaded_has_type Op.variant_at _ kind = value_has_type Op.variant_at refl kind
+  loaded_has_type Op.store (_, _, never) _ = absurd (never refl)
+  loaded_has_type _ (access, plain, _) _ = absurd (true≢false (sym access ∙ plain))
+
+  mod _ (kind : op_of row.op ≡ Op.other) (other : Other)
+      (listed : get_elem? store.others row.c ≡ some other) where
+    pub copies : IsCopied store code row own other listed it.job.frame
+    copies = is_copied store code row own other listed it.job (here Op.other kind)
+
+    pub copy_has_type : CanWrite terms row.ty
+    copy_has_type = can_write_type it row.ty copies.laid
+
+    pub has_mentions : CanWriteAll terms (slice store.lists (row.a + row.b) other.term_count)
+    has_mentions = (it.job.program.declarations, it.holds.table,
+        λ term listed. has_value it term (copies.mentions term listed))
+
+    pub can_remake : (from : Replay)
+        → (length from.operands ≡ row.b) × (length from.terms ≡ other.term_count)
+        → CanRemake from (leaf_parts (leaf store code row own other listed))
+    can_remake _ (operands, mentions) =
+        rw copies.are_parts (omega (operands, copies.counts.0), omega (mentions, copies.counts.1))
+
+mod _ {store : Store} {code : Code} {terms : Terms} {graph : Graph} (values : List Usage) {own : ℕ}
+    {row : Instruction}
+    (it : IsSet store code terms graph (folds_of values) (IsAtRow store code own row))
+    (plain : (usage_at values own).is_folded ≡ false) where
+  place_of : (op : Op) → op_of row.op ≡ op → is_access op ≡ true → HasPlace it.job.frame row
+  place_of Op.load kind _ =
+      let (_, (base, found, _)) = computes it Op.load refl kind in
+      ((base, found), λ never. absurd (false≢true (rw kind at never)))
+  place_of Op.variant_at kind _ =
+      let (_, (base, found, _)) = computes it Op.variant_at refl kind in
+      ((base, found), λ never. absurd (false≢true (rw kind at never)))
+  place_of Op.store kind _ =
+      let (_, (base, _, _, found, _)) =
+        acts_here store code row own it.job Op.store (here it Op.store kind) refl in
+      ((base, rw it.premise.is.is at found), λ never. absurd (false≢true (rw kind at never)))
+  place_of op kind access =
+      let address : is_address (at it.job.frame own).op ≡ true =
+        rw it.premise.is.is (ap is_address kind ∙ access) in
+      address_has_place it.job own it.premise.is (
+        plain_address it.job own address (
+          by_cases (at it.job.frame own).folds
+            (λ p. absurd (true≢false (sym (it.folded own address p) ∙ folds_at values own ∙ plain)))
+            λ p. p))
+
+  pub has_place :
+      is_access (op_of row.op) ≡ true
+      → IsSet store code terms graph (folds_of values) λ frame. HasPlace frame row
+  has_place access = with_premise it _ (place_of _ refl access)
+
+pub steps_by :
+    (store : Store) (values : List Usage) (row : Instruction) (op : Op) (step : Projection)
+    → IsStepFor store values row op (Some step)
+    → is_address op ≡ true
+steps_by _ _ _ Op.field _ _ = refl
+steps_by _ _ _ Op.element _ _ = refl
+steps_by _ _ _ Op.further _ _ = refl
+steps_by _ _ _ _ _ never = absurd (cc only never)

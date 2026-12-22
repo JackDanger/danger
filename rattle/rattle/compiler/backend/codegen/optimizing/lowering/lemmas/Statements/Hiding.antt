@@ -1,0 +1,426 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Hiding a value from the optimizer.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr, Base, Index, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph, Target
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use Callee
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Builtins.Selecting use pauses_after
+from Rattle.o3_rules.specs.Lemmas.Builtins.Standing use
+    black_box_gives, due_size, sets_by_putting, standing_rule
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_stands
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use operand_size
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Values.Putting use IsDue
+from Rattle.o3_rules.specs.Lemmas.Within use finds_seeing
+from Rattle.o3_rules.specs.Lemmas.Writing use scratch_is_own
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Admitting use IsFree, is_closed
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, base, room_of, size_of, this, types
+from Rattle.o3_tracking.specs.Numbers use CanGive, UnlessNone
+from Rattle.o3_tracking.specs.Operands use image_of, operand_type
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.o3_tracking.specs.Statements use Facts, ground_at
+from Rattle.o3_tracking.specs.Within use Finds, IsMore, Lasts, Taken
+from Rattle.to_mid.specs.Internal.Aggregates use StandsIn
+from Rattle.to_mid.specs.Internal.Builtins.Acting use CallsPlainly, taken_by
+from Rattle.to_mid.specs.Internal.Code use Writes
+from Rattle.to_mid.specs.Internal.Gathering use in_registers
+from Rattle.to_mid.specs.Internal.Moves use
+    Advances, IsScratch, Matches, Nowhere, Spills, nothing, padded, start_of, world_at
+from Rattle.to_mid.specs.Internal.Operands use Denotes, Sets, is_number
+from Rattle.to_mid.specs.Internal.Statements use
+    Achieves, Fits, IsReady, LowersStatement, Setting, setting
+from Rattle.to_mid.specs.Internal.Temporaries use GivesIn, IsStart, World, address_at
+from Rattle.to_mid.specs.Lemmas.Building.Acting use
+    acts_by_moving, acts_by_writing, hosts_part, is_more, names_callee, ◌▸▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use
+    extends, own_is_writable, still_ready, writes_advance
+from Rattle.to_mid.specs.Lemmas.Building.Hosting use acts_achieve, shows_past
+from Rattle.to_mid.specs.Lemmas.Building.Sequencing use conclude, ◌▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use computes_nothing, when_less, when_of_in
+from Rattle.to_mid.specs.Lemmas.Moving.Assigning use
+    AreRight, Assigning, assigns_achieve, stands_for_found
+from Rattle.to_mid.specs.Lemmas.Moving.Freeing use is_free_of
+from Rattle.to_mid.specs.Lemmas.Moving.Keeping use IsKept, is_kept, memory_of_start
+from Rattle.to_mid.specs.Lemmas.Moving.Putting use IsFound, after_computing, world_of
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    Keeps, advances_then, computing_advances, moves_by_computing, moves_less, moves_then
+from Rattle.to_mid.specs.Lemmas.Statements.Admitted use lowers_plainly
+from Rattle.to_mid.specs.Lemmas.Statements.Constructing use both_closed, only_part, stands_in
+from Rattle.to_mid.specs.Lemmas.Statements.Operating use copies_operand
+from Rattle.to_mid.specs.Lemmas.Values.Denoting use denoted, writable_reads
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, value-Source as Source,
+    value-Value as Held
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Action
+from RattleDenotation.Expressions use read
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use choose, ret
+from native.List use get_elem?
+from native.Nat use add-zero
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev hiding : (local : ℕ) → Mir.Ty → Operand → Mir.Statement
+hiding local ty source = Mir.assign local (Mir.intrinsic (Mir.black_box ty) [ operand_of source ])
+
+gives_with : {Fact : Type 0} (Good : Value → Type 0)
+    → Fact
+    → (action : Option Action) → CanGive Good action
+    → CanGive (λ value. Fact × Good value) action
+gives_with _ _ none _ = tt
+gives_with _ fact (some (ret _)) good = (fact, good)
+gives_with {Fact} Good fact (some (choose _ options)) (choice, good) =
+    (choice, also (options choice) good)
+  where
+    also : (found : Option Value) → UnlessNone Good found → UnlessNone (λ v. Fact × Good v) found
+    also none _ = tt
+    also (some _) is_good = (fact, is_good)
+gives_with _ _ (some _) never = absurd never
+
+-- Only a local's home is in memory.
+stands_in_memory :
+    (old middle : Lowering) (last : Builder) (source : Operand) (held : Held) (start : Addr)
+    → held.source ≡ Source.Memory start
+    → Denotes old middle source held
+    → (world : World) (regs : Regs) → StandsIn (record middle { out = last }) world regs source held
+stands_in_memory _ _ _ (Operand.Copy _) _ _ _ (same, found) _ _ = ((refl, rw same found), tt)
+stands_in_memory old _ _ (Operand.Constant ty _) _ _ is_memory (_, _, _, made) _ _ = absurd (
+    by_test (is_number old old ty) (λ is_so. cc only (sym is_memory ∙ rw is_so at made))
+      λ is_not. cc only (sym is_memory ∙ rw is_not at made))
+stands_in_memory _ _ _ (Operand.WideConstant _ _) _ _ is_memory (_, _, (shape, _)) _ _ =
+    absurd (cc only (sym is_memory ∙ shape.is_run))
+
+same_size :
+    {it : Run} {graph : Graph} {pass : Lowering} {scope : Scope} {local : ℕ} {known : Known}
+    {now : MirState} {value : Value} (source : Mir.Operand)
+    → IsDue it scope local known now value
+    → it.plan.is_open local ≡ false
+    → Fits it graph pass
+    → read it.context known.locals source ≡ some value
+    → operand_size it source ≡ size_of it local
+same_size {it} {local} {value} source due closed fits found =
+    sym (
+      typed_size it.context (operand_type (types it) source) value
+        (is_read source value (is_for_x86 it) due.is_settled found).is_typed)
+    ∙ due_size it local fits.are_covered closed due
+
+mod _ (old : Lowering) (source : Operand) (held : Held) (address : Addr) where
+  abbrev Found : World → Regs → Type 0
+  Found world regs = StandsIn old world regs source held
+
+  -- A copy of the value that the code has made in the area.
+  record IsCopied (it : Run) (known : Known) (value : Value) (depth start : ℕ) (now : MirState)
+      (bytes : Bytes) : Type 0 where
+    has_size : held.size ≡ min (value_size it.context.declarations value) (2 ^ 31)
+    is_taken : (base it + old.out.depth ≤ start) × (start + held.size ≤ base it + depth)
+    is_low : start + held.size < 2 ^ 64
+    stands : (i : ℕ)
+        → i < held.size
+        → Stands (this it) now (image_of it.context known (operand_of source) i) (bytes (start + i))
+
+  abbrev Copied : Run → Known → Value → (depth : ℕ) → MirState → Facts
+  Copied it known value depth now _ bytes =
+      ((address.base ≡ Base.Area) × (address.index ≡ Index.None)) × in_registers held ≡ true
+      → IsCopied it known value depth (Mid.address (base it) (λ _. 0) address) now bytes
+
+  abbrev Hides : (last : Builder) → Run → Graph → (from to : Code) → Type 1
+  Hides last it _ from to =
+      ((scope : Scope) (known : Known) (now : MirState) (value : Value) (tree : Computation)
+        → scope.depth ≤ old.out.depth
+        → IsSettled it scope known now
+        → AreHidden known.loans
+        → is_closed it.plan.is_open (operand_of source) ≡ true
+        → read it.context known.locals (operand_of source) ≡ some value
+        → Finds it (taken_by old.out) from to known now tree (λ _ _. Unit) (λ (_ : Unit {0}). tree)
+            (λ _ _. Unit) λ _. Copied it known value last.depth)
+      × IsMore it (taken_by old.out) (taken_by last)
+
+  in_area : (area : ℕ) (regs : Regs)
+      → (address.base ≡ Base.Area) × (address.index ≡ Index.None)
+      → Mid.address area regs address ≡ Mid.address area (λ _. 0) address
+  unfolding Mid.address
+  in_area _ _ (is_area, is_plain) = rw (is_area, is_plain)
+
+  nowhere :
+      (world : World) (regs : Regs) → in_registers held ≡ true → start_of world regs held ≡ none
+  nowhere world regs = by_source held
+    where
+      by_source : (own : Held) → in_registers own ≡ true → start_of world regs own ≡ none
+      by_source record { source = Source.Memory _; .. } never = absurd (cc only never)
+      by_source _ _ = refl
+
+  copy_lasts : (it : Run) (scope : Scope) (known : Known) (value : Value) (taken : Taken)
+      → scope.depth ≤ old.out.depth
+      → Lasts it scope taken (Copied it known value taken.depth)
+  copy_lasts it _ _ _ _ deep now _ _ later _ _ leaves copied is_spilled =
+      let first = copied is_spilled in
+      record {
+        has_size = first.has_size;
+        is_taken = first.is_taken;
+        is_low = first.is_low;
+        stands = λ i inside.
+            rw
+              (leaves.temporaries _ (omega only (deep, first.is_taken))
+                (omega only (inside, first.is_taken)))
+              (still_stands (this it) now later leaves.memory leaves.tables _ _
+                (first.stands i inside));
+      }
+
+  hides : (middle : Lowering) (spilled pointed last : Builder) (pointer : Word)
+      → IsReady old
+      → Denotes old middle source held
+      → Spills middle.out spilled held address
+      → GivesIn spilled pointed pointer (λ _ _. true) (λ world regs. address_at world regs address)
+      → Writes pointed last (CallsPlainly Target.Opaque [ pointer ] [] [])
+      → (setting middle ≡ setting old) × Achieves old (record middle { out = last }) (Hides last)
+  hides middle spilled pointed last pointer ready denotes (is_early, spills) points calls =
+      let (same, computes) = stands_in old old middle source held refl (omega only) denotes in
+      let pointing =
+        when_less (λ _ _. Unit) _ (when_of_in _ _ points) (λ _ _ _. refl) λ _ _ has. has in
+      let spilling = after_computing computes spills in
+      let moves =
+        moves_then
+          (λ world regs _ new.
+            (own : Regs) × (later : Regs) × IsFound old.out middle.out Found world regs own
+            × ((start_of world own held ≡ some (address_at world later address))
+                ⊎ ((0 < world.room)
+                    × IsScratch middle.out spilled world (address_at world later address)
+                        (padded held.size)))
+            × Matches world own held λ i. new (address_at world later address + i))
+          (moves_less nothing Nowhere _ _ spilling
+            λ _ _ _ needs. (needs, λ _ kept. kept, λ _ (_, _, never). never, λ _ _ _ gave. gave))
+          (moves_by_computing pointing nothing Nowhere)
+          λ _ _ later _ _ _ _ (own, is_found, gave). record {
+            needs = λ _ _ _. tt;
+            may = λ _ never. never;
+            gives = λ _ _ _ (unchanged, _, _). (own, later, is_found, gave.0, rw unchanged gave.1);
+          } in
+      let level : (pointed.depth ≡ spilled.depth) × (last.depth ≡ pointed.depth) =
+        ((computing_advances pointing).1, calls.keeps.1) in
+      let early = (computing_advances computes).0 in
+      (same,
+        acts_achieve old _ _ ready same (acts_by_moving moves ▸▸ acts_by_writing calls)
+          λ it graph _ to fits _ hosts (between, moved, ((number, row, is_line), _)).
+            let whole = advances_then moves.advances (writes_advance calls) in
+            let more = is_more hosts old.out last (whole.registers, whole.depth, omega only) in
+            (λ scope known now value tree deep settled hidden closed is_value.
+                finds_seeing λ _ _ _ sees.
+                  let spells =
+                    λ (regs own : Regs) (bytes : Bytes) (shows : Shows it known now regs bytes)
+                        (keeps : Keeps old.out middle.out regs own).
+                      denoted ready fits settled sees.well_formed pointed.pieces
+                        moves.advances.pieces
+                        (shows_past regs own
+                          (hosts_part hosts old.out middle.out (
+                            omega only (spills.advances.registers, spills.advances.depth, level,
+                              (computing_advances pointing).0.registers, calls.grows)))
+                          sees.well_formed settled keeps shows)
+                        source held value closed is_value in
+                  pauses_after (taken_by last) (Copied it known value last.depth) number [ pointer ]
+                    to more (ap (λ (own : Callee). own.action) (names_callee hosts number ∙ row))
+                    hidden (λ own. copy_lasts it own known value (taken_by last))
+                    (rw (← is_line) (
+                      moved known now tree _ (Copied it known value last.depth now)
+                        (λ regs bytes shows _ own (keeps, stands).
+                          (spells regs own bytes shows keeps stands.0).is_readable)
+                        λ regs bytes _ new shows _ _ (own, later, (keeps, stands), place, matches)
+                            (is_plain, is_not_there).
+                          let spelled = spells regs own bytes shows keeps stands.0 in
+                          elim place [
+                            | inl there ↦
+                                let world =
+                                  world_at graph (ground_at it now) pointed.pieces bytes in
+                                absurd (cc only (sym (nowhere world own is_not_there) ∙ there))
+                            | inr (_, scratch) ↦ rw (← in_area (base it) later is_plain) (record {
+                              has_size = spelled.has_size;
+                              is_taken =
+                                  omega only
+                                    (scratch.is_above, scratch.is_below, early.depth, level);
+                              is_low = omega only scratch.can_write.0;
+                              stands = λ i inside.
+                                  stands_for_found (Stands (this it) now) _ _ _ tt
+                                    (spelled.each i (omega only (inside, spelled.has_size)))
+                                    λ n. matches.each i n inside;
+                            })
+                          ])),
+              more))
+
+  mod _ (middle new : Lowering) (spilled pointed last : Builder) (pointer : Word) (local : ℕ)
+      (denotes : Denotes old middle source held) (spills : Spills middle.out spilled held address)
+      (points : GivesIn spilled pointed pointer
+        (λ _ _. true)
+        λ world regs. address_at world regs address)
+      (calls : Writes pointed last (CallsPlainly Target.Opaque [ pointer ] [] [])) where
+    abbrev paused : Lowering
+    paused = record middle { out = last }
+
+    -- The local is then set from `part`.
+    lowers_hiding : (part : Held)
+        → Sets paused new local part
+        → ((it : Run) (graph : Graph) (scope : Scope) (known : Known) (now : MirState)
+              (value : Value) (home : Held) (regs : Regs) (bytes : Bytes)
+            → IsReady paused × (setting new ≡ setting paused) × Advances last new.out
+            → Fits it graph paused
+            → Fits it graph new
+            → IsDue it scope local known now value
+            → (scope.depth ≤ old.out.depth) × (last.depth ≤ it.call.scene.area)
+            → IsFree it local × (is_closed it.plan.is_open (operand_of source) ≡ true)
+            → get_elem? paused.homes local ≡ some home
+            → read it.context known.locals (operand_of source) ≡ some value
+            → Shows it known now regs bytes
+            → Copied it known value last.depth now regs bytes
+            → AreRight home
+                [ (0, part) ]
+                (λ i. Stands (this it) now (image_of it.context known (operand_of source) i))
+                (world_of new it graph now bytes)
+                regs)
+        → (ty : Mir.Ty) → LowersStatement old new (hiding local ty source)
+    lowers_hiding part (home, is_home, kept, assigns) are_right ty =
+        lowers_plainly old new _ λ ready may_write.
+          let (so_far, first) =
+            hides middle spilled pointed last pointer ready denotes spills points calls in
+          let is_ready = first.keeps.is_ready in
+          let Next : Run → Graph → (from to : Code) → Type 1 = λ it graph from to.
+            Fits it graph paused
+            × Fits it graph new
+            × Assigning paused new last local home [ (0, part) ]
+                (λ world _.
+                  IsStart last.pieces world.pieces × IsStart last.graph.symbols world.symbols)
+                it graph from to in
+          let second =
+            assigns_achieve paused new last local home [ (0, part) ] _ Next is_ready kept is_home
+              (computes_nothing last) assigns
+              λ _ _ _ _ fits later assigning. (fits, later, assigning) in
+          (kept ∙ so_far,
+            conclude _ (first ▸ second)
+              λ it _ _ _ fits (_, (pauses, more), (here, later, assigning)) _ admits quiet.
+                let (is_shut, are_closed) =
+                  both_closed (it.plan.is_open local)
+                    (is_closed it.plan.is_open (operand_of source) && true) admits.is_closed in
+                let closed : is_closed it.plan.is_open (operand_of source) ≡ true =
+                  grind_qf only are_closed in
+                let taken = taken_by old.out in
+                let free = is_free_of {it = it} is_shut admits.spares in
+                standing_rule {taken = taken} {more = taken} local (omega only)
+                  (record { registers = omega; depth = omega only more.depth })
+                  (may_write local refl) _
+                  (λ known value.
+                    AreHidden known.loans
+                    × (read it.context known.locals (operand_of source) ≡ some value))
+                  (λ known value. Copied it known value last.depth)
+                  (λ known _ settled.
+                    gives_with _ (rw settled.has_loans (quiet refl)) _
+                      (black_box_gives it.context known.locals ty (operand_of source) []))
+                  (λ scope known now value tree deep settled (hidden, is_value).
+                    pauses scope known now value tree deep settled hidden closed is_value)
+                  λ known now value (_, is_value).
+                    sets_by_putting it local fits.are_covered is_shut taken value λ scope room due.
+                      (tt, image_of it.context known (operand_of source),
+                        (is_read (operand_of source) value (is_for_x86 it) due.is_settled
+                          is_value).is_image,
+                        assigning scope known now value _ _ (omega only (room.0, more.depth)) due
+                          free
+                          λ _ own bytes copied shows _.
+                            are_right it _ scope known now value home own bytes
+                              (is_ready, kept, assigns.1.advances) here later due
+                              (room.0, more.depth.1) (free, closed) is_home is_value shows copied))
+
+    pub hides_in_place : (start : Addr)
+        → held.source ≡ Source.Memory start
+        → Sets paused new local held
+        → (ty : Mir.Ty) → LowersStatement old new (hiding local ty source)
+    hides_in_place start is_memory sets =
+        lowers_hiding held sets
+          λ _ _ _ _ _ _ _ regs bytes (ready, same, advances) fits later due _ (free, closed) is_home
+              is_value shows _.
+            copies_operand ready same advances fits later due free is_home regs bytes source held _
+              shows closed is_value
+              (stands_in_memory old middle last source held start is_memory denotes _ regs)
+              (same_size (operand_of source) due free.is_closed fits is_value)
+
+    pub hides_in_temporary :
+        (address.base ≡ Base.Area) × (address.index ≡ Index.None)
+        → in_registers held ≡ true
+        → Sets paused new local
+            (record { source = Source.Memory address; start = 0; size = held.size })
+        → (ty : Mir.Ty) → LowersStatement old new (hiding local ty source)
+    hides_in_temporary is_plain is_not_there sets =
+        lowers_hiding _ sets
+          λ it graph scope known now value home regs bytes (ready, same, advances) fits later due
+              deep (free, closed) is_home is_value shows copied.
+            let is_shut = free.is_closed in
+            let it_is = copied (is_plain, is_not_there) in
+            let start = Mid.address (base it) (λ _. 0) address in
+            let is_start = in_area (base it) regs is_plain in
+            let (size, small, planned) = fits.has_homes local home is_shut is_home in
+            let whole : held.size ≡ home.size =
+              omega only
+                (it_is.has_size, size, small, due_size it local fits.are_covered is_shut due) in
+            let scratch : (i : ℕ)
+                → i < held.size
+                → (base it + scope.depth ≤ start + i) × (start + i < base it + it.call.scene.area) =
+              λ _ inside. omega only (inside, deep, it_is.is_taken) in
+            let own = λ (i : ℕ) (inside : i < held.size).
+              own_is_writable it due.is_valid (start + i) (
+                scratch_is_own it scope due.is_valid due.is_settled (start + i)
+                  (scratch i inside)) in
+            record {
+              each = λ k part is_part.
+                  rw (only_part _ k part is_part).1
+                    (rw is_start ((omega only it_is.is_low,
+                          λ i inside.
+                            writable_reads _ (rw (add-zero start) ((own i inside).1 bytes))),
+                        shows.0.are_bytes),
+                      omega only whole,
+                      inl (record {
+                        pieces = λ _ _ _ _. rw (is_plain.0, is_plain.1);
+                        bytes = λ first from begins comes.
+                            elim (is_kept new (still_ready paused new ready same (extends advances))
+                              it graph later scope known now _ due.is_valid due.is_settled local
+                              home (is_shut,
+                                ap (λ (it : Setting). get_elem? it.fixed.homes local) same
+                                  ∙ is_home)) [
+                                    | IsKept.in_registers _ none_there _ ↦
+                                        absurd (cc only (sym (none_there regs bytes) ∙ begins))
+                                    | IsKept.in_memory _ _ _ there lies ↦
+                                        let room : size_of it local ≤ room_of it local = grind_qf in
+                                        let (at, is_at) =
+                                          memory_of_start (world_of new it graph now bytes) regs
+                                            home first begins in
+                                        grind_qf only
+                                          (some-injective _ first
+                                              (sym (there regs bytes shows.1.pins) ∙ begins),
+                                            some-injective _ from comes, is_start, it_is.is_taken,
+                                            deep, size, room, lies at is_at, whole,
+                                            it.call.is_placed.is_inside, it.call.is_below)
+                                    | IsKept.in_sight _ is_it _ _ _ ↦
+                                        absurd (false≢true (sym (rw is_it at free.is_written)))
+                                  ];
+                      }));
+              are_disjoint = λ _ j _ b _ is_part after.
+                  absurd (omega only (after, (only_part _ j b is_part).0));
+              is_right = λ i byte below from_part.
+                  rw (from_part 0 _ i _ refl (omega only (below, whole), omega only) refl, is_start,
+                      add-zero start)
+                    (it_is.stands i (omega only (below, whole)));
+            }

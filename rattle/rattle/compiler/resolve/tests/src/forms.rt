@@ -1,0 +1,232 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Types and traits at an argument with no size.
+
+use crate::fixture::{accepted, core, id, resolve, show};
+use expecting::ExpectInItems;
+use pool::Pool;
+use resolve::{Changes, Definitions, Error, ImplError, Interface};
+
+const STD: &str = "
+    #[str_form(RcStr)] #[slice_form(RcSlice)] #[dyn_form(RcDyn)] #[tail_form(RcTail)]
+    pub struct Rc<T, A = u8>(T, A);
+    pub struct RcStr<A = u8>(A);
+    pub struct RcSlice<T, A = u8>(T, A);
+    pub struct RcDyn<D>(D);
+    pub struct RcPath;
+    pub struct RcTail<D, C, O>(D, C, O);
+
+    #[tail_ref_form(RefLock)] pub struct Lock<T, L = u8>(T, L);
+    pub struct RefLock<'a, D>(&'a Lock<D>);
+    #[tail_ref_form(RefGated, Gate)] pub struct Gated<T>(Gate, Lock<T>);
+    pub struct RefGated<'a, D>(&'a Gated<D>);
+    pub struct Gate;
+
+    #[str_form(CowStr)] #[sized_form(CowSized)] pub enum Cow<R, O> { Borrowed(R), Owned(O) }
+    pub type CowStr<'a> = Cow<&'a [u8], RcStr>;
+    pub type CowSized<'a, T> = Cow<&'a T, T>;
+
+    #[slice_form(AsSlice)] pub trait AsRef<T> {}
+    pub trait AsSlice<T> {}
+    pub trait AsPath {}
+
+    #[ref_form(RefPath)] #[form_in(AsRef, AsPath)] #[form_in(Rc, RcPath)] pub enum Path {}
+    pub struct RefPath<'a>(&'a [u8]);
+";
+
+/// It goes through a file.
+fn interface(krate: &str, text: &str, dependencies: &[Interface]) -> Interface {
+    let made = Interface::new(&accepted(krate, text, dependencies), &Pool::new(1));
+    Interface::from_bytes(made.to_bytes())
+        .ok()
+        .expect("it reads back")
+}
+
+fn library() -> [Interface; 2] {
+    [core(), interface("std", STD, &[core()])]
+}
+
+fn type_of_f(definitions: &Definitions) -> String {
+    let (items, f) = (definitions.items(), id("app::f"));
+    show(items, items.get(f), items.signature(f).ty())
+}
+
+fn assert_means(written: &str, expected: &str) {
+    let text = format!("use std::*; use std::Rc as Shared; fn f(x: {written}) {{}}");
+    let shown = type_of_f(&accepted("app", text.as_str(), &library()));
+    assert_eq!(shown, format!("fn<Unit, {expected}>"));
+}
+
+fn assert_refused(krate: &str, text: &str, dependencies: &[Interface], expected: Error) {
+    let (_definitions, errors) = resolve(krate, text, dependencies);
+    assert_eq!(
+        (text, errors.first().map(|it| it.error)),
+        (text, Some(expected))
+    );
+}
+
+#[test]
+fn the_first_argument_picks_a_form() {
+    assert_means("Rc<bool, char>", "Rc<Bool, Char>");
+    assert_means("Shared<str, char>", "RcStr<Char>");
+    assert_means("Rc<[bool], char>", "RcSlice<Bool, Char>");
+    assert_means("Rc<std::Path>", "RcPath");
+    assert_means("Rc<dyn AsRef<[bool]>>", "RcDyn<Dyn<Static, AsSlice<Bool>>>");
+    assert_means("Rc<dyn AsRef<Path>>", "RcDyn<Dyn<Static, AsPath>>");
+    assert_means("Cow<bool>", "Cow<Shared<'0, Bool>, Bool>");
+    assert_means("Cow<bool, char>", "Cow<Bool, Char>");
+    assert_means("&Path", "RefPath<'0>");
+}
+
+#[test]
+fn a_parameter_hides_a_name_with_no_size() {
+    let text = "use std::*; fn f<str, Path>(x: Rc<str, Path>, y: &Path) {}";
+    let shown = type_of_f(&accepted("app", text, &library()));
+    assert_eq!(shown.as_str(), "fn<Unit, Rc<str, Path>, Shared<'0, Path>>");
+}
+
+#[test]
+fn what_has_no_size_needs_a_form() {
+    for text in [
+        "fn f(x: str) {}",
+        "fn f(x: std::Path) {}",
+        "fn f(x: &mut std::Path) {}",
+        "fn f(x: std::Cow<[u8]>) {}",
+        "fn f(x: std::Rc<[str]>) {}",
+        "fn f(x: std::Rc<u8, str>) {}",
+        "fn f(x: std::RcSlice<[u8]>) {}",
+        "fn f<T: std::AsRef<str>>() {}",
+    ] {
+        assert_refused("app", text, &library(), Error::Unsized);
+    }
+}
+
+#[test]
+fn forms_go_with_an_item_that_is_passed_on() {
+    let between = interface("between", "pub use std::{Path, Rc};", &library());
+    let text = "use between::*; fn f(x: Rc<str, bool>, y: Rc<Path>) {}";
+    let shown = type_of_f(&accepted("app", text, &[core(), between]));
+    assert_eq!(shown.as_str(), "fn<Unit, RcStr<Bool>, RcPath>");
+}
+
+#[test]
+fn a_new_form_touches_every_body() {
+    let before = accepted("std", "struct A<T>(T); struct B;", &[core()]);
+    let after = accepted(
+        "std",
+        "#[sized_form(B)] struct A<T>(T); struct B;",
+        &[core()],
+    );
+    assert!(Changes::between(&before, &after).touches(&[]));
+}
+
+#[test]
+fn any_crate_may_give_its_own_type_a_form_for_a_dyn() {
+    let marked = "#[dyn_form(B)] pub struct A<T>(T); pub struct B<D>(*const D);";
+    let pointer = interface("pointer", marked, &[core()]);
+    let text = "trait T {} fn f(x: pointer::A<dyn T>) {}";
+    let shown = type_of_f(&accepted("app", text, &[core(), pointer]));
+    assert!(shown.as_str().starts_with("fn<Unit, B<"));
+
+    for (text, error) in [
+        (
+            "#[dyn_form(std::Rc)] struct A<T>(T);",
+            Error::Impl(ImplError::ForeignForm),
+        ),
+        (
+            "#[tail_form(std::Gate)] struct A<T>(T);",
+            Error::Impl(ImplError::ForeignForm),
+        ),
+        (
+            "use std::Rc as B; #[dyn_form(B)] struct A<T>(T);",
+            Error::Impl(ImplError::ForeignForm),
+        ),
+        (
+            "#[dyn_form(B)] struct A<T>(T); type B<D> = std::Rc<D>;",
+            Error::MalformedAttribute,
+        ),
+        (
+            "#[dyn_form(B)] type A<T> = std::Rc<T>; struct B<D>(D);",
+            Error::OnlyInLibrary,
+        ),
+        (
+            "#[dyn_form(B)] pub use std::Rc; struct B<D>(D);",
+            Error::MisplacedAttribute,
+        ),
+        (
+            "#[form_in(std::Rc, B)] enum A {} struct B;",
+            Error::OnlyInLibrary,
+        ),
+        (
+            "#[str_form(B)] struct A<T>(T); struct B;",
+            Error::OnlyInLibrary,
+        ),
+    ] {
+        assert_refused("app", text, &library(), error);
+    }
+}
+
+#[test]
+fn a_type_may_end_in_a_dyn() {
+    let object = "Dyn<Static, AsPath>";
+    assert_means(
+        "Rc<Lock<dyn AsPath>>",
+        &format!("RcTail<{object}, Lock<{object}, Int(U8)>, Unit>"),
+    );
+    assert_means(
+        "Rc<Gated<dyn AsPath>>",
+        &format!("RcTail<{object}, Gated<{object}>, Gate>"),
+    );
+    assert_means("&Lock<dyn AsPath>", &format!("RefLock<'0, {object}>"));
+
+    for written in [
+        "Lock<dyn AsPath>",
+        "&mut Lock<dyn AsPath>",
+        "&Lock<dyn AsPath, bool>",
+        "Rc<Lock<Lock<dyn AsPath>>>",
+    ] {
+        let text = format!("use std::*; fn f(x: {written}) {{}}");
+        assert_refused("app", text.as_str(), &library(), Error::Unsized);
+    }
+}
+
+#[test]
+fn wrong_attributes() {
+    for (text, error) in [
+        ("#[str_form(B)] fn f() {}", Error::MisplacedAttribute),
+        ("#[str_form(B)] mod m {}", Error::MisplacedAttribute),
+        (
+            "trait T { #[str_form(B)] type A; }",
+            Error::MisplacedAttribute,
+        ),
+        ("#[ref_form(B)] enum A { V }", Error::MisplacedAttribute),
+        ("#[tail_form(B)] trait A<T> {}", Error::MisplacedAttribute),
+        (
+            "#[tail_form(B)] struct A<T>(T); struct B<D>(D);",
+            Error::MalformedAttribute,
+        ),
+        (
+            "#[dyn_form(B)] #[tail_ref_form(C)] struct A<T>(T); struct B<D>(D); struct C<'a, D>(&'a D);",
+            Error::MisplacedAttribute,
+        ),
+        (
+            "#[form_in(B)] enum A {} struct B;",
+            Error::MalformedAttribute,
+        ),
+        (
+            "#[str_form(m)] struct A; mod m {}",
+            Error::MalformedAttribute,
+        ),
+        (
+            "#[str_form(B)] #[str_form(C)] struct A; struct B; struct C;",
+            Error::RepeatedAttribute,
+        ),
+        (
+            "#[str_form(C)] struct A; #[str_form(C)] struct B; struct C;",
+            Error::RepeatedAttribute,
+        ),
+    ] {
+        assert_refused("std", text, &[core()], error);
+    }
+}

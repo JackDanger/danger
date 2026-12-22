@@ -1,0 +1,679 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bounds that a closure passes to the function that makes it.
+
+mod passed;
+mod stronger;
+
+ghost { from Rattle.body.specs.Ranges use HasType };
+ghost { from Rattle.body.specs.Typing use Receives };
+ghost { from Rattle.borrowck.specs.Ids.Body use IsMaker, body_of };
+ghost { from Rattle.borrowck.specs.Ids.Closures use InheritsFrom, IsAmong, inherited_in };
+ghost { from Rattle.borrowck.specs.Ids.Rows use StartBelow };
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows, HasOrigin };
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use Serves };
+ghost { from Rattle.known.specs.Bodies use AreReady, IsBodyOf };
+ghost { from Rattle.known.specs.Scopes use seen, seen_by };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All, Contains };
+ghost { from std.List use map };
+
+use crate::context::{Context, Known};
+use crate::families::projections::is_projection_at;
+use crate::ids::OriginId;
+use crate::range::IdRange;
+use crate::regions::{Region, Regions, Relations};
+use crate::signature::{Unmet, at_home};
+use base::{ItemId, Occurrences};
+use body::{Callee, Point, Ranged, Rvalue, Statement, Variable, ids_of};
+pub use passed::PassedBounds;
+use stack::Stack;
+use std::collections::HashSet;
+use std::marker::Model;
+use types::{Head, ItemKind, Origin, Ty};
+
+/// The order in which to check a function's bodies. A closure comes before its maker.
+#[derive(Drop)]
+pub struct Order {
+    /// The index of each closure's body, and the closure's type.
+    closures: Vec<(usize, ItemId)>,
+    /// The other methods of those closures, which come first. They pass bounds to the maker too.
+    methods: Vec<usize>,
+    /// Which list has each body.
+    roles: Vec<Role>,
+    /// How many of each list have been given, and then how many of the bodies have been looked at.
+    methods_given: usize,
+    closures_given: usize,
+    bodies_seen: usize,
+    ghost invariant: {
+        StartBelow closures (length roles)
+          × All (λ index. index < length roles) methods
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Closure,
+    Method,
+    Other,
+}
+
+/// A contract sees the number of bodies, and the closures.
+impl Model for Order {
+    ghost Value = { ℕ × List (ℕ × ℕ) };
+
+    ghost Order = {
+        λ closures methods roles methods_given closures_given bodies_seen. (length roles, closures)
+    };
+}
+
+impl Order {
+    pub fn innermost_first(
+        known: Known<'_>,
+        bodies: &[(ItemId, Ranged<'_>)],
+        inherited: usize,
+    ) -> Self
+        requires { AreReady known inherited bodies.now }
+        ensures count { result.0 ≡ length bodies.now }
+        ensures closures { All (IsBodyOf (seen_by known) bodies.now) result.1 }
+    {
+        let mut roles = vec![Role::Other; bodies.len()];
+        let closures = if bodies.len() > 1 {
+            list_closures(known, bodies, inherited, &mut roles)
+        } else {
+            Vec::new()
+        };
+        Order {
+            methods: list_methods(bodies, &closures, &mut roles),
+            closures,
+            roles,
+            methods_given: 0,
+            closures_given: 0,
+            bodies_seen: 0,
+        }
+    }
+
+    pub fn next(&mut self) -> Option<(usize, Option<ItemId>)>
+        ensures count { self.new ≡ self.old }
+        ensures valid { IfSome result (λ it. it.0 < self.new.0) }
+        ensures listed { IfSome result λ it. IfSome it.1 λ id. Contains self.new.1 (it.0, id) }
+    {
+        let method = self.methods_given;
+        if method < self.methods.len() {
+            self.methods_given = method + 1;
+            return Some((self.methods[method], None));
+        }
+
+        let position = self.closures_given;
+        if position < self.closures.len() {
+            self.closures_given = position + 1;
+            let (index, closure) = self.closures[position];
+            return Some((index, Some(closure)));
+        }
+
+        let index = first_unlisted(&self.roles, self.bodies_seen)?;
+        self.bodies_seen = index + 1;
+        Some((index, None))
+    }
+
+    /// Whether it drops a closure or forwards to its body, and comes before the closure's maker.
+    pub fn is_method(&self, index: usize) -> bool
+        requires { index < self.now.0 }
+    {
+        self.roles[index] == Role::Method
+    }
+
+    fn is_closure(&self, index: usize) -> bool
+        requires { index < self.now.0 }
+    {
+        self.roles[index] == Role::Closure
+    }
+
+    fn has_methods(&self) -> bool {
+        !self.methods.is_empty()
+    }
+}
+
+/// Puts what each body gave in the order of the closures, and then in that of the other bodies.
+pub fn as_listed<T: Drop>(order: &Order, found: Vec<(usize, T)>, count: usize) -> Vec<(usize, T)>
+    requires found { StartBelow found count }
+    requires count { count ≡ order.now.0 }
+    ensures { StartBelow result count }
+{
+    if !order.has_methods() {
+        return found;
+    }
+    let (mut all, mut others) = (Vec::new(), Vec::new());
+    for _ in 0..count {
+        others.push(None);
+    }
+    for (index, it) in found {
+        if order.is_closure(index) {
+            all.push((index, it));
+        } else {
+            others[index] = Some(it);
+        }
+    }
+    for index in 0..count {
+        if let Some(it) = others[index].take() {
+            all.push((index, it));
+        }
+    }
+    all
+}
+
+fn list_methods(
+    bodies: &[(ItemId, Ranged<'_>)],
+    closures: &[(usize, ItemId)],
+    roles: &mut [Role],
+) -> Vec<usize>
+    requires { length roles.old ≡ length bodies.now }
+    ensures { All (λ index. index < length bodies.now) result }
+{
+    let mut methods = Vec::new();
+    if closures.is_empty() {
+        return methods;
+    }
+    let mut types = HashSet::with_capacity(closures.len());
+    for it in closures {
+        types.insert(it.1);
+    }
+    for index in 0..bodies.len() {
+        if roles[index] == Role::Other && receives_any(bodies[index].1, &types) {
+            methods.push(index);
+            roles[index] = Role::Method;
+        }
+    }
+    methods
+}
+
+fn receives_any(function: Ranged<'_>, closures: &HashSet<ItemId>) -> bool {
+    matches!(named_receiver(function), Some(id) if closures.contains(&id))
+}
+
+fn named_receiver(function: Ranged<'_>) -> Option<ItemId> {
+    match function.table().head_at(receiver_of(function)?) {
+        Head::Named(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// The first parameter's type, or what that points to.
+fn receiver_of(function: Ranged<'_>) -> Option<Ty>
+    ensures { IfSome result (Has function.function.now.table) }
+{
+    if function.parameter_count() == 0 || function.variable_count() == 0 {
+        return None;
+    }
+    let (table, receiver) = (
+        function.table(),
+        function.declaration(Variable::from_index(0)).ty,
+    );
+    if !table.has(receiver) {
+        return None;
+    }
+    if let (Head::Reference(_), &[pointee]) = (table.head_at(receiver), table.children_at(receiver))
+    {
+        return Some(pointee);
+    }
+    Some(receiver)
+}
+
+/// A body whose closures are being listed.
+#[derive(Clone, Copy)]
+struct Maker {
+    index: usize,
+    /// Its type, if it is itself a closure's.
+    closure: Option<ItemId>,
+    /// The first point that hasn't been looked at.
+    next: u32,
+}
+
+fn list_closures(
+    known: Known<'_>,
+    bodies: &[(ItemId, Ranged<'_>)],
+    inherited: usize,
+    roles: &mut [Role],
+) -> Vec<(usize, ItemId)>
+    requires ready { AreReady known inherited bodies.now }
+    requires roles { length roles.old ≡ length bodies.now }
+    requires some { 0 < length bodies.now }
+    ensures below { StartBelow result (length bodies.now) }
+    ensures bodies { All (IsBodyOf (seen_by known) bodies.now) result }
+{
+    let by_id = Occurrences::new(ids_of(bodies));
+    let (mut order, mut makers) = (Vec::new(), every_closure(known, bodies, &by_id, inherited));
+    makers.push(Maker {
+        index: 0,
+        closure: None,
+        next: 0,
+    });
+    while let Some(maker) = makers.pop() {
+        if roles[maker.index] == Role::Closure {
+            continue;
+        }
+        if let Some((next, inner)) = next_closure(known, bodies, &by_id, inherited, maker, roles) {
+            makers.push(Maker { next, ..maker });
+            makers.push(inner);
+        } else if let Some(closure) = maker.closure {
+            order.push((maker.index, closure));
+            roles[maker.index] = Role::Closure;
+        }
+    }
+    order
+}
+
+/// No statement makes a closure in unreachable code, so a search from the function's body would miss it.
+fn every_closure(
+    known: Known<'_>,
+    bodies: &[(ItemId, Ranged<'_>)],
+    by_id: &Occurrences,
+    inherited: usize,
+) -> Stack<Maker>
+    requires ready { AreReady known inherited bodies.now }
+    requires ids { by_id.now ≡ map (λ it. it.0) bodies.now }
+    ensures { All (IsMaker (seen_by known) bodies.now) result }
+{
+    let mut all = Stack::new();
+    for index in 1..bodies.len() {
+        if let Some(id) = named_receiver(bodies[index].1)
+            && let Some(body) = find_body(known, bodies, by_id, inherited, id)
+            && body == index
+        {
+            all.push(Maker {
+                index,
+                closure: Some(id),
+                next: 0,
+            });
+        }
+    }
+    all
+}
+
+/// The next unlisted closure that the body makes, after the point at which to go on.
+fn next_closure(
+    known: Known<'_>,
+    bodies: &[(ItemId, Ranged<'_>)],
+    by_id: &Occurrences,
+    inherited: usize,
+    maker: Maker,
+    roles: &[Role],
+) -> Option<(u32, Maker)>
+    requires ready { AreReady known inherited bodies.now }
+    requires ids { by_id.now ≡ map (λ it. it.0) bodies.now }
+    requires roles { length roles.now ≡ length bodies.now }
+    requires maker { maker.index < length bodies.now }
+    ensures { IfSome result λ it. IsMaker (seen_by known) bodies.now it.1 }
+{
+    let function = bodies[maker.index].1;
+    for point in maker.next..function.body().end().index() {
+        if let Statement::Assign(variable, Rvalue::Construct(..)) = *function.statement(
+            Point::from_index(point),
+        )
+            && let Head::Named(id) = function.table().head_at(function.declaration(variable).ty)
+            && let Some(index) = find_body(known, bodies, by_id, inherited, id)
+            && roles[index] != Role::Closure
+        {
+            let inner = Maker {
+                index,
+                closure: Some(id),
+                next: 0,
+            };
+            return Some((point + 1, inner));
+        }
+    }
+    None
+}
+
+fn find_body(
+    known: Known<'_>,
+    bodies: &[(ItemId, Ranged<'_>)],
+    by_id: &Occurrences,
+    inherited: usize,
+    closure: ItemId,
+) -> Option<usize>
+    requires ready { AreReady known inherited bodies.now }
+    requires ids { by_id.now ≡ map (λ it. it.0) bodies.now }
+    ensures below { IfSome result (λ it. it < length bodies.now) }
+    ensures body { IfSome result λ it. IsBodyOf (seen_by known) bodies.now (it, closure) }
+{
+    let ItemKind::Type(definition) = known.find_local(closure)?.kind() else {
+        return None;
+    };
+    let (Origin::Closure(wanted) | Origin::Opaque(wanted)) = definition.origin() else {
+        return None;
+    };
+    by_id.first(wanted)
+}
+
+fn first_unlisted(roles: &[Role], start: usize) -> Option<usize>
+    ensures { IfSome result (λ index. index < length roles.now) }
+{
+    for index in start..roles.len() {
+        if roles[index] == Role::Other {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// A lifetime that a closure's body and its maker can both speak of.
+#[derive(Clone, Copy)]
+enum Shared {
+    /// `'static`, or a lifetime of the enclosing function. It is the same origin in every body.
+    Inherited(OriginId),
+    /// This position of the closure's type.
+    InType(u32),
+}
+
+/// What a closure's body needs of the lifetimes around it.
+#[derive(Drop)]
+pub struct ClosureBounds {
+    /// There is none for any other body, which can pass nothing on.
+    closure: Option<ItemId>,
+    /// Those of the closure's type, in its own body.
+    regions: Regions,
+    inherited: usize,
+    outlives: Vec<(Shared, Shared)>,
+}
+
+impl ClosureBounds {
+    pub fn new(
+        context: &Context<'_>,
+        relations: &mut Relations,
+        closure: Option<ItemId>,
+        is_method: bool,
+        inherited: usize,
+    ) -> Self
+        requires serves { Serves context.now.scope relations.old.tables }
+        requires receiver {
+            IfSome closure λ id. Receives (seen context.now.scope) id (body_of context.now)
+        }
+        ensures grows { Grows relations.old.tables relations.new.tables }
+        ensures valid { result.regions.end ≤ relations.new.tables.regions }
+        ensures inherits { (result.inherited ≡ inherited) × InheritsFrom inherited result }
+    {
+        let (mut owner, mut regions) = (None, IdRange::empty());
+        if let Some((id, ty)) = closure_of(context, closure, is_method) {
+            let (home, own) = at_home(relations, &context.scope);
+            owner = Some(id);
+            regions = relations.regions_of(&context.scope, home, ty, &own);
+        }
+        ClosureBounds {
+            closure: owner,
+            regions,
+            inherited,
+            outlives: Vec::new(),
+        }
+    }
+
+    fn add_from(&mut self, other: &ClosureBounds)
+        ensures {
+            (lifetimes : ℕ)
+            → InheritsFrom lifetimes self.old
+            → InheritsFrom lifetimes other.now
+            → InheritsFrom lifetimes self.new
+        }
+    {
+        self.outlives.extend_from_slice(&other.outlives);
+    }
+
+    /// Those that its maker will show. The body may rely on them for the rest.
+    pub fn shown_by_maker(
+        &self,
+        relations: &Relations,
+        unmet: &[Unmet],
+    ) -> Vec<(OriginId, OriginId)>
+        requires { self.now.regions.end ≤ relations.now.tables.regions }
+    {
+        let mut shown = Vec::new();
+        for bound in unmet {
+            if self.closure.is_some()
+                && to_shared(relations, self.regions, self.inherited, bound.longer).is_some()
+                && to_shared(relations, self.regions, self.inherited, bound.shorter).is_some()
+            {
+                shown.push((bound.longer, bound.shorter));
+            }
+        }
+        shown
+    }
+
+    /// Says whether the closure's maker can be asked for this bound.
+    pub fn try_add(&mut self, relations: &Relations, bound: Unmet) -> bool
+        requires regions { self.old.regions.end ≤ relations.now.tables.regions }
+        requires inherits { InheritsFrom self.old.inherited self.old }
+        ensures regions { self.new.regions.end ≤ relations.now.tables.regions }
+        ensures inherits {
+            (self.new.inherited ≡ self.old.inherited) × InheritsFrom self.new.inherited self.new
+        }
+    {
+        if self.closure.is_some()
+            && let Some(longer) = to_shared(relations, self.regions, self.inherited, bound.longer)
+            && let Some(shorter) = to_shared(relations, self.regions, self.inherited, bound.shorter)
+        {
+            self.outlives.push((longer, shorter));
+            return true;
+        }
+        false
+    }
+}
+
+/// The closure that a body is a method of, with its type.
+fn closure_of(
+    context: &Context<'_>,
+    closure: Option<ItemId>,
+    is_method: bool,
+) -> Option<(ItemId, Ty)>
+    requires { IfSome closure λ id. Receives (seen context.now.scope) id (body_of context.now) }
+    ensures { IfSome result λ it. Has context.now.scope.table.now it.1 }
+{
+    match closure {
+        Some(id) => Some((id, received(context, id))),
+        None if is_method => derived_for(context),
+        None => None,
+    }
+}
+
+/// A method that drops a closure, or forwards to its body, may need bounds on the captures' lifetimes.
+fn derived_for(context: &Context<'_>) -> Option<(ItemId, Ty)>
+    ensures { IfSome result λ it. Has context.now.scope.table.now it.1 }
+{
+    let (function, table) = (context.function, context.scope.table);
+    if function.parameter_count() == 0 || function.variable_count() == 0 {
+        return None;
+    }
+    let receiver = function.declaration(Variable::from_index(0)).ty;
+    if table.has(receiver)
+        && let (Head::Reference(_), &[pointee]) = (
+            table.head_at(receiver),
+            table.children_at(receiver),
+        )
+    {
+        return as_closure(context, pointee);
+    }
+    as_closure(context, receiver)
+}
+
+fn as_closure(context: &Context<'_>, ty: Ty) -> Option<(ItemId, Ty)>
+    ensures { IfSome result λ it. Has context.now.scope.table.now it.1 }
+{
+    let table = context.scope.table;
+    if table.has(ty)
+        && let Head::Named(id) = table.head_at(ty)
+        && let ItemKind::Type(definition) = context.scope.items.find_local(id)?.kind()
+        && let Origin::Closure(_) = definition.origin()
+    {
+        return Some((id, ty));
+    }
+    None
+}
+
+/// The closure's type, in its own body.
+fn received(context: &Context<'_>, closure: ItemId) -> Ty
+    requires { Receives (seen context.now.scope) closure (body_of context.now) }
+    ensures { Has context.now.scope.table.now result }
+{
+    let table = context.scope.table;
+    let receiver = context.function.declaration(Variable::from_index(0)).ty;
+    if table.head_at(receiver) == Head::Named(closure) {
+        receiver
+    } else {
+        table.children_at(receiver)[0]
+    }
+}
+
+/// Requires a closure's bounds of a new value of type `ty`, if that is a closure's.
+#[inline]
+pub fn require_closure_bounds(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    ty: Ty,
+    regions: Regions,
+)
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    requires ty { HasType (body_of context.now) ty }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if !context.closures.is_empty()
+        && let Head::Named(id) = context.table().head_at(ty)
+        && let Some(bounds) = context.closures.of_type(id)
+    {
+        require_shared(relations, &bounds.outlives, regions);
+    }
+}
+
+/// The same for a call's result. A trait's method can only hand on a closure that was made elsewhere.
+#[inline]
+pub fn require_returned_bounds(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    callee: body::Callee,
+    ty: Ty,
+    regions: Regions,
+)
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires ids { regions.end ≤ relations.old.tables.regions }
+    requires ty { HasType (body_of context.now) ty }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if !matches!(callee, body::Callee::Method { .. }) {
+        require_closure_bounds(relations, context, ty, regions);
+    }
+}
+
+/// The function that stands for a closure makes it, and assumes its bounds. So they are required of
+/// each pointer to that function, just after its signature is read. Its generics begin with the closure's.
+pub fn require_pointer_bounds(relations: &mut Relations, context: &Context<'_>, callee: Callee)
+    requires serves { Serves context.now.scope relations.old.tables }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if let Callee::Function(id, _) = callee
+        && let Some(bounds) = context.closures.of_function(id)
+        && let Some(closure) = bounds.closure
+    {
+        let regions = regions_in_callee(relations, context, closure);
+        require_shared(relations, &bounds.outlives, regions);
+    }
+}
+
+/// Those of the closure's type, at the last callee's arguments.
+fn regions_in_callee(relations: &mut Relations, context: &Context<'_>, closure: ItemId) -> Regions
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let Some(item) = context.scope.items.find_local(closure) else {
+        relations.tables.refuse();
+        return IdRange::empty();
+    };
+    let instance = relations.tables.last_callee();
+    let (mut lifetimes, mut arguments) = (instance.lifetimes, instance.arguments);
+    let mut regions = relations.cut(&mut lifetimes, item.generics().lifetime_count());
+    while let Some(argument) = arguments.pop_front() {
+        let more = relations.argument_regions(argument);
+        regions = relations.concat(regions, more);
+    }
+    regions
+}
+
+fn require_shared(relations: &mut Relations, outlives: &[(Shared, Shared)], regions: Regions)
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    requires origins {
+        (0 < relations.old.tables.origins)
+        × All (IsAmong (relations.old.tables.origins - 1)) outlives.now
+    }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    for (longer, shorter) in outlives {
+        let (from, to) = (
+            origin_of(relations, regions, *longer),
+            origin_of(relations, regions, *shorter),
+        );
+        relations.flow(from, to);
+        let (from_copy, to_copy) = (
+            copy_of(relations, regions, *longer),
+            copy_of(relations, regions, *shorter),
+        );
+        relations.flow(from_copy.unwrap_or(from), to_copy.unwrap_or(to));
+    }
+}
+
+/// A closure's type starts with a copy of each of its function's lifetimes, and its contract bounds those.
+fn copy_of(relations: &mut Relations, regions: Regions, shared: Shared) -> Option<OriginId>
+    requires { regions.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result (HasOrigin relations.new.tables) }
+{
+    match shared {
+        Shared::Inherited(origin) => Some(relations.origin_at(
+            regions,
+            origin.index().checked_sub(1)?,
+        )),
+        Shared::InType(_) => None,
+    }
+}
+
+fn origin_of(relations: &mut Relations, mut regions: Regions, shared: Shared) -> OriginId
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    requires origin { inherited_in shared < relations.old.tables.origins }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { HasOrigin relations.new.tables result }
+{
+    match shared {
+        Shared::Inherited(origin) => origin,
+        Shared::InType(position) => {
+            relations.cut(&mut regions, position);
+            match relations.pop_longer(&mut regions) {
+                Some(origin) => origin,
+                None => {
+                    relations.tables.refuse();
+                    relations.tables.static_origin()
+                }
+            }
+        }
+    }
+}
+
+fn to_shared(
+    relations: &Relations,
+    regions: Regions,
+    inherited: usize,
+    origin: OriginId,
+) -> Option<Shared>
+    requires { regions.end ≤ relations.now.tables.regions }
+    ensures { IfSome result λ it. inherited_in it ≤ inherited }
+{
+    if origin.index() as usize <= inherited {
+        return Some(Shared::Inherited(origin));
+    }
+    for position in 0..regions.len() {
+        if relations.tables.region(regions.at(position)) == Region::Origin(origin)
+            || is_projection_at(relations, regions, position, origin)
+        {
+            return Some(Shared::InType(position));
+        }
+    }
+    None
+}

@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a piece of code does to a process, on the model of x86 and Linux.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.exprc.specs.Process use Passes, Trace, exited, writes_succeed
+from Rattle.exprc.types use elf-BASE, elf-STACK_TOP
+from RattleLemmas.Memory use Permission, load_bytes
+from RattleX86Thread.Setup use IsInherited, Setup, linux
+pub from RattleX86Thread.Setup use Process
+from RattleX86Thread.Thread use IsReady, Reaches
+use X86.Base.Bits
+from X86.Base.Table use Table, get
+from X86.Init use some
+from X86.Isa use x86Isa
+from X86.State.Regs use Gpr, UserRegs, eqGpr
+from X86.Std.List use get?
+from X86User.Abi.Sysno use Sysno
+use X86User.Linux.State as Linux
+pub from X86User.Machine.Interface use U64
+from X86User.Machine.Properties use Total
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub Code : Type 0
+Code = List ℕ
+
+abbrev pub Registers : Type 0
+Registers = Table Gpr U64
+
+-- The file, and a stack with a word for each of its bytes.
+unfoldable pub layout : (file_size address : ℕ) → Permission
+layout size address =
+    cond (leb elf-BASE address && ltb address (elf-BASE + size)) Permission.executable (
+      cond (leb (elf-STACK_TOP - 8 * size) address && ltb address elf-STACK_TOP) Permission.writable
+        Permission.unmapped)
+
+-- What is fixed during a run.
+pub record Setting : Type 0 where
+  pub setup : Setup
+  pub file : Code
+  pub fits : elf-BASE + 9 * length file < elf-STACK_TOP
+  pub laid_out : setup.permissions ≡ layout (length file)
+  pub may_write : Passes (Linux.task setup.kernel 0).seccomp Sysno.write
+  pub may_exit : Passes (Linux.task setup.kernel 0).seccomp Sysno.exit_group
+  pub has_output : IsInherited setup.kernel 1
+
+-- ---- What contracts see of a process
+
+unfoldable pub pointer : (stack : List U64) → U64
+pointer stack = Bits.ofNat 64 (elf-STACK_TOP - 8 * length stack)
+
+pub record State : Type 0 where
+  pub registers : Registers
+  -- The top comes first.
+  pub stack : List U64
+  -- Its system calls so far
+  pub trace : Trace
+  pub at_top : get registers Gpr.rsp ≡ pointer stack
+
+abbrev pub value : State → Gpr → U64
+value s r = get s.registers r
+
+abbrev pub rax : State → U64
+rax s = value s Gpr.rax
+
+abbrev pub rcx : State → U64
+rcx s = value s Gpr.rcx
+
+abbrev pub rbx : State → U64
+rbx s = value s Gpr.rbx
+
+abbrev pub unsigned : U64 → ℕ
+unsigned = Bits.toNat
+
+abbrev pub is_negative : U64 → Bool
+is_negative = Bits.msb
+
+abbrev pub slot : ℕ → U64
+slot = Bits.ofNat 64
+
+abbrev pub low_bytes : List U64 → List ℕ
+low_bytes = map λ x. unsigned x % 256
+
+abbrev pub slots : List ℕ → List U64
+slots = map slot
+
+-- ---- How the model's process shows it
+
+abbrev pub HasFile : (memory : ℕ → ℕ) → Code → Type 0
+HasFile memory file =
+    (index byte : ℕ) → get? file index ≡ some byte → memory (elf-BASE + index) ≡ byte % 256
+
+abbrev pub HasStack : (memory : ℕ → ℕ) → List U64 → Type 0
+HasStack _ [] = Unit {0}
+HasStack memory (top ∷ rest) =
+    (load_bytes memory 8 (unsigned (pointer (top ∷ rest))) ≡ unsigned top) × HasStack memory rest
+
+-- The process's only thread is about to run `code`, which ends the file.
+pub record IsAt (x : Setting) (process : Process) (code : Code) (registers : Registers)
+    (stack : List U64) (trace : Trace) : Type 0 where
+  pub user : UserRegs
+  pub memory : ℕ → ℕ
+  pub is_ready : IsReady x.setup process user memory
+  pub earlier : Code
+  pub ends_file : x.file ≡ earlier ++ code
+  pub rip : user.rip ≡ Bits.ofNat 64 (elf-BASE + length earlier)
+  pub gpr : user.gpr ≡ registers
+  pub has_file : HasFile memory x.file
+  pub has_stack : HasStack memory stack
+  pub stack_fits : length stack ≤ length x.file
+  pub traced : process.trace ≡ trace
+
+-- A total Hoare triple, for code in the file that needs `depth` words of stack.
+abbrev pub Triple :
+    (Pre : State → Type 0) (code : Code) (depth : ℕ) (Post : (before after : State) → Type 0)
+    → Type 0
+Triple Pre code depth Post =
+    (x : Setting) (rest : Code) (before : State) (start : Process)
+    → IsAt x start (code ++ rest) before.registers before.stack before.trace
+    → Pre before
+    → length before.stack + depth ≤ length x.file
+    → Reaches x.setup.config writes_succeed start λ end.
+      (after : State) × IsAt x end rest after.registers after.stack after.trace × Post before after
+
+-- The code ends the process, and adds nothing to the trace.
+abbrev pub Exits : Code → (status : ℕ) → Type 0
+Exits code status =
+    (x : Setting) (rest : Code) (before : State) (start : Process)
+    → IsAt x start (code ++ rest) before.registers before.stack before.trace
+    → Total x86Isa x.setup.config linux writes_succeed start
+        λ _ trace ended. (trace ≡ before.trace) × (ended ≡ exited status)
+
+-- The code keeps the stack, and makes no system call.
+abbrev pub SetsRax : (code : Code) (depth : ℕ) (result : (before : State) → U64) → Type 0
+SetsRax code depth result =
+    Triple (λ _. Unit {0}) code depth
+      λ before after.
+        (rax after ≡ result before) × (after.stack ≡ before.stack) × (after.trace ≡ before.trace)
+
+-- It needs at most a word of stack for each of its bytes.
+abbrev pub Computes : Code → U64 → Type 0
+Computes code value = SetsRax code (length code) λ _. value

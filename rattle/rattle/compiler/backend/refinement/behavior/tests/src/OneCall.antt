@@ -1,0 +1,567 @@
+-- Modified by Jack Danger for Danger, 2026
+-- Every run of a program that makes one system call and returns 0, on any platform.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Allows, Behavior, Explanation, HangingCalls, IsSafe, MayReach, Shows, Source, StartsIn, Status,
+    exited, has_aborted, has_exited, has_returned, next_operation
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use IsRunning, IsUnfinished, keeps_termination
+from RattleBehaviorTests.Tidy use inputs_if, is_tidy, nothing_to_clean, starts_tidy, world_in
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Call, Invocation, Op, abort, await_reply, call, for_frame, for_tables,
+    on_world, reserve, system_call
+from RattleDenotation.Platform use
+    Event, Exchange, OpenCall, SystemCall, SystemRequest, calls_in, replied, requested
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use AbortKind, Ty, i64, u8, user_abort
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, fits, int
+from RattleMachine.Fairness use in_calls, is_runnable, mover
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, aborted, calls_platform, cleans_up, ending, exhausts,
+    first_step, halted, halts, has_ended, is_asleep, misuses_platform, moves, no_steps, pauses,
+    performs, returned, running, runs_out, schedules, stopped, trace_of, violates, wakes_up
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, reserves, returns
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, assume, done, impossible, ◌>>=◌, ◌>>◌
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub success : Value
+success = int u8 (pos 0)
+
+abbrev pub main : Invocation
+main = call (record { id = 0; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev pub roomy : RuntimeConfig
+roomy = record {
+  stack_size = 2 ^ 23;
+  thread_overhead = 8192;
+  table_space = 2 ^ 16;
+  uses_avx512 = false;
+  inputs = none;
+}
+
+abbrev pub world_with : List Event → World
+world_with = world_in []
+
+-- It uses no memory, and gets a reply.
+pub record HarmlessCall : Type 0 where
+  pub is_launched : Bool  -- whether the program that makes it has inputs
+  pub platform : (name : String) → Option SystemCall
+  pub name : String
+  pub operands : List Value
+  pub opened : OpenCall
+  pub only_logs : (memory : Memory) (junk : ℕ → ℕ)
+      → start_call x86_64 0 (platform name) name operands junk (world_in memory [])
+        ≡ done (opened, world_in memory [ requested 0 opened.request ])
+  pub goes_on : opened.row.exits ≡ false
+  pub fills_nothing : opened.filled ≡ []
+
+abbrev pub IsOneCall : List Event → Type 0
+IsOneCall [ requested _ _, replied _ _ ] = Unit
+IsOneCall _ = ⊥
+
+abbrev HasOnly : World → List Event → Type 0
+HasOnly world events = (world ≡ world_in world.memory events) × (is_tidy world.memory ≡ true)
+
+abbrev HasOpened : Result (OpenCall × World) → Type 0
+HasOpened (done (own, world)) =
+    (own.row.exits ≡ false) × (own.filled ≡ []) × HasOnly world [ requested 0 own.request ]
+HasOpened _ = ⊥
+
+abbrev OnlyLogs : Result (ℤ × World) → Type 0
+OnlyLogs (done (_, world)) = HasOnly world world.trace × IsOneCall (calls_in world.trace)
+OnlyLogs impossible = Unit
+OnlyLogs _ = ⊥
+
+if_allowed : (is_empty is_allowed : Bool) (it : Exchange) (memory : Memory)
+    → is_tidy memory ≡ true
+    → OnlyLogs (
+        (assume is_empty >> done (world_in memory [ requested 0 it.request ]))
+        >>= λ (filled : World).
+            assume is_allowed
+            >> done (it.result, record filled { trace = [ requested 0 it.request, replied 0 it ] }))
+if_allowed true true _ _ tidy = ((refl, tidy), tt)
+if_allowed true false _ _ _ = tt
+if_allowed false _ _ _ _ = tt
+
+reply_logs :
+    (own : OpenCall) (choice : List (List ℕ) × ℤ) (world : World) (got : Result (ℤ × World))
+    → own.filled ≡ []
+    → HasOnly world [ requested 0 own.request ]
+    → perform x86_64 0 (await_reply own) choice world ≡ got
+    → OnlyLogs got
+reply_logs own (received, result) world _ unfilled is_first went =
+    let it : Exchange = record { request = own.request; received = received; result = result } in
+    subst OnlyLogs
+      ((λ i.
+          perform x86_64 0 (await_reply (record own { filled = sym unfilled i })) (received, result)
+            (sym is_first.0 i))
+        ∙ went)
+      (if_allowed (eqb (length received) 0)
+        (fits i64 result && own.row.allows [ requested 0 own.request ] it) it world.memory
+        is_first.1)
+
+abbrev pub never_hangs : HangingCalls
+never_hangs _ _ = false
+
+abbrev steps_left : State → ℕ
+steps_left (running [ at_node (op (inr _) _) _ ] _) = 7
+steps_left (running [ at_node (op (inl (reserve for_frame)) _) _ ] _) = 6
+steps_left (running [ at_node (op (inl (reserve for_tables)) _) _ ] _) = 5
+steps_left (running [ at_node (op (inl (system_call _ _)) _) _ ] _) = 4
+steps_left (running [ at_node (op (inl _) _) _ ] _) = 3
+steps_left (running [ at_node (ret _) (_ ∷ _) ] _) = 2
+steps_left (running _ _) = 1
+steps_left (halted _ _) = 0
+
+mod _ (it : HarmlessCall) where
+  abbrev pub making_call : Node (Op ⊕ Call) Value Computation
+  making_call = op (inl (system_call it.name it.operands)) λ _. pure success
+
+  -- The machine may abort at either `reserve`.
+  abbrev pub reserving_table : Node (Op ⊕ Call) Value Computation
+  reserving_table = op (inl (reserve for_tables)) λ _. node making_call
+
+  -- Every call starts with this.
+  abbrev pub reserving_frame : Node (Op ⊕ Call) Value Computation
+  reserving_frame = op (inl (reserve for_frame)) λ _. node reserving_table
+
+  abbrev pub one_call : Source
+  one_call = record {
+    program = record {
+      declarations = record {
+        target = x86_64;
+        limits = record { max_type_depth = 128 };
+        types = λ _. none;
+        impls = λ _. none;
+        thread_locals = λ _. none;
+        any_trait = 0;
+      };
+      functions = λ _. none;
+      statics = [];
+      system_calls = it.platform;
+      foreign = λ _ _ _. node reserving_table;
+    };
+    main = main;
+    config = record roomy { inputs = inputs_if it.is_launched };
+  }
+
+  abbrev AtStage : Thread → (events : List Event) → Type 0
+  AtStage (at_node (op (inr invocation) next) callers) events =
+      (main ≡ invocation) × ([ pure ] ≡ next ∷ callers) × (events ≡ [])
+  AtStage (at_node (op (inl (reserve for_frame)) next) callers) events =
+      (reserving_table ≡ root (next tt)) × ([ pure ] ≡ callers) × (events ≡ [])
+  AtStage (at_node (op (inl (reserve for_tables)) next) callers) events =
+      (making_call ≡ root (next tt)) × ([ pure ] ≡ callers) × (events ≡ [])
+  AtStage (at_node (op (inl (system_call name operands)) next) callers) events =
+      (it.name ≡ name)
+      × (it.operands ≡ operands)
+      × ((answer : ℤ) → root (next answer) ≡ ret success)
+      × ([ pure ] ≡ callers)
+      × (events ≡ [])
+  AtStage (at_node (op (inl (on_world (await_reply own))) next) callers) events =
+      (own.filled ≡ [])
+      × ((answer : ℤ) → root (next answer) ≡ ret success)
+      × ([ pure ] ≡ callers)
+      × (events ≡ [ requested 0 own.request ])
+  AtStage (at_node (ret value) (caller ∷ callers)) events =
+      (root (caller value) ≡ ret success) × ([] ≡ callers) × IsOneCall (calls_in events)
+  AtStage (at_node (ret value) []) events = (value ≡ success) × IsOneCall (calls_in events)
+  AtStage _ _ = ⊥
+
+  abbrev pub Invariant : State → Type 0
+  Invariant (running [ thread ] world) = HasOnly world world.trace × AtStage thread world.trace
+  Invariant (halted (returned value) events) = (value ≡ success) × IsOneCall (calls_in events)
+  Invariant (halted (aborted _) events) = events ≡ []
+  Invariant _ = ⊥
+
+  asks_first : (thread : Thread) (events : List Event) (kind : AbortKind)
+      → AtStage thread events
+      → runs_out thread ≡ some kind
+      → events ≡ []
+  asks_first (at_node (op (inl (reserve for_frame)) _) _) _ _ stage _ = stage.2
+  asks_first (at_node (op (inl (reserve for_tables)) _) _) _ _ stage _ = stage.2
+  asks_first (at_node (op (inl (system_call _ _)) _) _) _ kind _ never =
+      absurd (none-ne-some kind never)
+  asks_first (at_node (op (inl (on_world (await_reply _))) _) _) _ kind _ never =
+      absurd (none-ne-some kind never)
+  asks_first (at_node (op (inr _) _) _) _ kind _ never = absurd (none-ne-some kind never)
+  asks_first (at_node (ret _) _) _ kind _ never = absurd (none-ne-some kind never)
+  asks_first _ _ _ never _ = absurd never
+
+  abbrev Advanced : (left : ℕ) → State → Type 0
+  Advanced left after = Invariant after × steps_left after < left
+
+  mod _ (world : World) (is_plain : HasOnly world world.trace) where
+    after_move : {before after : Thread}
+        → ThreadStep one_call.program before after
+        → AtStage before world.trace
+        → Advanced (steps_left (running [ before ] world)) (running [ after ] world)
+    after_move (calls (call _ _ _) next callers) stage =
+        subst⁻¹ (λ top. Advanced 7 (running [ at_node top (next ∷ callers) ] world)) (root-node _)
+          ((is_plain, (sym (root-node reserving_table), stage.1, stage.2)), omega)
+    after_move (reserves for_frame _ callers) stage =
+        subst (λ top. Advanced 6 (running [ at_node top callers ] world)) stage.0
+          ((is_plain, (sym (root-node making_call), stage.1, stage.2)), omega)
+    after_move (reserves for_tables _ callers) stage =
+        subst (λ top. Advanced 5 (running [ at_node top callers ] world)) stage.0
+          ((is_plain, (refl, refl, λ _. root-node _, stage.1, stage.2)), omega)
+    after_move (returns _ _ _) stage =
+        subst (λ thread. Advanced 2 (running [ thread ] world)) (ap₂ at_node (sym stage.0) stage.1)
+          ((is_plain, (refl, stage.2)), omega)
+    after_move _ never = absurd never
+
+    after_ending : (thread : Thread) (outcome : Outcome)
+        → AtStage thread world.trace
+        → ending 0 thread ≡ some outcome
+        → (returned success ≡ outcome) × IsOneCall (calls_in world.trace)
+    after_ending (at_node (ret _) []) _ stage ends =
+        (ap returned (sym stage.0) ∙ some-injective _ _ ends, stage.1)
+    after_ending (at_node fault _) _ never _ = absurd never
+    after_ending (at_node (op (inl (abort _)) _) _) _ never _ = absurd never
+    after_ending _ outcome _ ends = absurd (none-ne-some outcome ends)
+
+    call_logs :
+        (name : String) (operands : List Value) (junk : ℕ → ℕ) (got : Result (OpenCall × World))
+        → it.name ≡ name
+        → it.operands ≡ operands
+        → world.trace ≡ []
+        → start_call x86_64 0 (it.platform name) name operands junk world ≡ got
+        → HasOpened got
+    call_logs _ _ junk _ same_name same_operands is_first went =
+        let first = sym (subst (HasOnly world) is_first is_plain).0 in
+        subst HasOpened
+          (sym (it.only_logs world.memory junk)
+            ∙ (λ i.
+                start_call x86_64 0 (it.platform (same_name i)) (same_name i) (same_operands i) junk
+                  (first i))
+            ∙ went)
+          (it.goes_on, it.fills_nothing, (refl, is_plain.1))
+
+    some_left : (thread : Thread) → 0 < steps_left (running [ thread ] world)
+    some_left (at_node (op (inr _) _) _) = omega
+    some_left (at_node (ret _) []) = omega
+    some_left (at_node (op (inl (reserve for_frame)) _) _) = omega
+    some_left _ = omega
+
+    after_own_step : (only : Thread) {thread : Thread} {after : State}
+        → StepBy one_call.program [ only ] world 0 thread after
+        → AtStage thread world.trace
+        → Advanced (steps_left (running [ thread ] world)) after
+    after_own_step _ (moves move) stage = after_move move stage
+    after_own_step _ (halts thread outcome ends) stage =
+        let end = after_ending thread outcome stage ends in
+        (subst (λ how. Invariant (halted how world.trace)) end.0 (refl, end.1), some_left thread)
+    after_own_step _ (calls_platform name operands next callers junk own after went) stage =
+        let (goes_on, unfilled, logged) =
+          call_logs name operands junk _ stage.0 stage.1 stage.4 went in
+        let waiting = at_node (op (inl (on_world (await_reply own))) next) callers in
+        subst⁻¹ (Advanced 4)
+          (ap₂
+            (λ (stops : Bool) (shared : World).
+              cond stops (halted stopped shared.trace) (running [ waiting ] shared))
+            goes_on logged.0)
+          (((refl, logged.1), (unfilled, stage.2, stage.3, refl)), omega)
+    after_own_step _ (misuses_platform name operands _ _ junk went) stage =
+        absurd (call_logs name operands junk _ stage.0 stage.1 stage.4 went)
+    after_own_step _ (performs (await_reply own) next callers choice answer after went) stage =
+        let logged =
+          reply_logs own choice world _ stage.0 (subst (HasOnly world) stage.3 is_plain) went in
+        subst (λ thread. Advanced 3 (running [ thread ] after))
+          (ap₂ at_node (sym (stage.1 answer)) stage.2)
+          ((logged.0, (root-node _, refl, logged.1)), omega)
+    after_own_step _ (violates (await_reply own) _ _ choice went) stage =
+        absurd (reply_logs own choice world _ stage.0 (subst (HasOnly world) stage.3 is_plain) went)
+    after_own_step _ (exhausts thread may) stage =
+        (asks_first thread world.trace _ stage may, some_left thread)
+    after_own_step _ (cleans_up _ id o exists) _ =
+        absurd (none-ne-some o (nothing_to_clean world.memory id id is_plain.1 ∙ exists))
+    after_own_step _ _ never = absurd never
+
+  after_turn : {before after : State} (move : Step one_call.program before after)
+      → is_some (mover move) ≡ true
+      → Invariant before
+      → Advanced (steps_left before) after
+  after_turn {after} (schedules [ only ] world zero thread found awake move) _ holds =
+      let same = some-injective only thread found in
+      let stage = subst (λ own. AtStage own world.trace) same holds.1 in
+      subst⁻¹ (λ own. Advanced (steps_left (running [ own ] world)) after) same
+        (after_own_step world holds.0 only move stage)
+  after_turn (schedules [ _ ] _ (suc _) thread found _ _) _ _ = absurd (none-ne-some thread found)
+  after_turn (schedules _ _ _ _ _ _ _) _ never = absurd never
+  after_turn _ never _ = absurd (false≢true never)
+
+  after_step : {before after : State} (move : Step one_call.program before after)
+      → Invariant before
+      → Invariant after × steps_left after + cond (is_some (mover move)) 1 0 ≤ steps_left before
+  after_step (schedules threads world id thread found awake move) holds =
+      let next = after_turn (schedules threads world id thread found awake move) refl holds in
+      (next.0, omega next.1)
+  after_step (wakes_up [ _ ] world id asleep) holds =
+      absurd (false≢true (ap (λ shared. is_asleep shared id) (sym holds.0.0) ∙ asleep))
+  after_step (wakes_up _ _ _ _) never = absurd never
+  after_step (pauses _) holds = (holds, omega)
+
+  at_start : {state : State} → StartsIn one_call state → Invariant state
+  at_start {state} starts =
+      let (_, tidy, same) = starts_tidy one_call.program it.is_launched main state starts in
+      subst Invariant same ((refl, tidy), (refl, refl, refl))
+
+  after_steps : {before after : State}
+      → Steps one_call.program before after
+      → Invariant before
+      → Invariant after
+  after_steps (no_steps _) holds = holds
+  after_steps (first_step move rest) holds = after_steps rest (after_step move holds).0
+
+  is_shown : (outcome : Outcome) (events : List Event)
+      → Invariant (halted outcome events)
+      → (status : Status) × (shown : List Event) × Shows (halted outcome events) status shown
+  is_shown (returned _) events holds = (exited 0, calls_in events,
+      subst⁻¹ (λ value. Shows (halted (returned value) events) (exited 0) (calls_in events)) holds.0
+        has_returned)
+  is_shown (aborted _) _ _ = (_, _, has_aborted)
+  is_shown _ _ never = absurd never
+
+  pub one_call_is_safe : IsSafe one_call
+  one_call_is_safe outcome events ends =
+      ∣ is_shown outcome events (after_steps ends.2 (at_start {state = ends.0} ends.1)) ∣₁
+
+  abbrev pub IsItsOperation : Builtin → Type 0
+  IsItsOperation (reserve _) = Unit
+  IsItsOperation (system_call name _) = it.name ≡ name
+  IsItsOperation (on_world (await_reply _)) = Unit
+  IsItsOperation _ = ⊥
+
+  stage_has_operation :
+      (operation : Builtin) (next : BuiltinAnswer operation → Computation) (callers : List Caller)
+      (events : List Event)
+      → AtStage (at_node (op (inl operation) next) callers) events
+      → IsItsOperation operation
+  stage_has_operation (reserve _) _ _ _ _ = tt
+  stage_has_operation (system_call _ _) _ _ _ stage = stage.0
+  stage_has_operation (on_world (await_reply _)) _ _ _ _ = tt
+  stage_has_operation _ _ _ _ never = never
+
+  has_operation : (threads : List Thread) (world : World) (id : ℕ) (operation : Builtin)
+      → Invariant (running threads world)
+      → bind (get_elem? threads id) next_operation ≡ some operation
+      → IsItsOperation operation
+  has_operation [ at_node (op (inl own) next) callers ] world zero operation holds found =
+      subst IsItsOperation (some-injective own operation found)
+        (stage_has_operation own next callers world.trace holds.1)
+  has_operation [ _ ] _ zero operation _ never = absurd (none-ne-some operation never)
+  has_operation [ _ ] _ (suc _) operation _ never = absurd (none-ne-some operation never)
+  has_operation _ _ _ _ never _ = absurd never
+
+  pub reaches_no_other :
+      (operation : Builtin) → MayReach one_call operation → IsItsOperation operation
+  reaches_no_other operation reached =
+      let holds = after_steps reached.steps (at_start {state = reached.first} reached.starts) in
+      has_operation reached.threads reached.world reached.id operation holds reached.is_next
+
+  never_hanging : (thread : Thread) → in_calls never_hangs thread ≡ false
+  never_hanging (at_node (op (inl (on_world (await_reply _))) _) _) = refl
+  never_hanging _ = refl
+
+  main_is_runnable : (state : State)
+      → Invariant state
+      → IsRunning state
+      → is_runnable (in_calls never_hangs) state 0 ≡ true
+  main_is_runnable (running [ thread ] world) holds _ =
+      let awake : is_asleep world 0 ≡ false = ap (λ shared. is_asleep shared 0) holds.0.0 in
+      grind_qf only (awake, never_hanging thread)
+  main_is_runnable (running _ _) never _ = absurd never
+  main_is_runnable (halted _ _) _ never = absurd never
+
+  not_yet_hanging : (hangs : HangingCalls) (thread : Thread) (world : World)
+      → 4 ≤ steps_left (running [ thread ] world)
+      → in_calls hangs thread ≡ false
+  not_yet_hanging _ (at_node (op (inl (on_world (await_reply _))) _) _) _ early =
+      absurd (omega early)
+  not_yet_hanging _ _ _ _ = refl
+
+  owes_its_request : (hangs : HangingCalls) (state : State)
+      → Invariant state
+      → 4 ≤ steps_left state
+      → is_runnable (in_calls hangs) state 0 ≡ true
+  owes_its_request hangs (running [ thread ] world) holds early =
+      let awake : is_asleep world 0 ≡ false = ap (λ shared. is_asleep shared 0) holds.0.0 in
+      grind_qf only (awake, not_yet_hanging hangs thread world early)
+  owes_its_request _ (running _ _) never _ = absurd never
+  owes_its_request _ (halted _ _) _ early = absurd (omega early)
+
+  has_steps_left : (state : State) → Invariant state → IsRunning state → 0 < steps_left state
+  has_steps_left (running [ thread ] world) holds _ = some_left world holds.0 thread
+  has_steps_left (running _ _) never _ = absurd never
+  has_steps_left (halted _ _) _ never = absurd never
+
+  abbrev pub EndsWell : Status → List Event → Type 0
+  EndsWell Status.overflowed events = events ≡ []
+  EndsWell (exited _) events = IsOneCall events
+  EndsWell _ _ = Unit
+
+  shown_ends_well : {state : State} {status : Status} {events : List Event}
+      → Shows state status events
+      → Invariant state
+      → EndsWell status events
+  shown_ends_well (has_aborted {kind = user_abort}) _ = tt
+  shown_ends_well has_aborted holds = ap calls_in holds
+  shown_ends_well has_returned holds = holds.1
+  shown_ends_well (has_exited _ _ _ _ _) never = absurd never
+  shown_ends_well _ _ = tt
+
+  -- What has been logged when this many steps are left.
+  abbrev Logged : (left : ℕ) → List Event → Type 0
+  Logged left [] = 0 < left → 4 ≤ left
+  Logged _ [ requested _ _ ] = Unit
+  Logged _ events = IsOneCall events
+
+  whole_is_logged : (left : ℕ) (events : List Event) → IsOneCall events → Logged left events
+  whole_is_logged _ [] never = absurd never
+  whole_is_logged _ [ requested _ _ ] _ = tt
+  whole_is_logged _ _ whole = whole
+
+  logged_by : (thread : Thread) (world : World)
+      → AtStage thread world.trace
+      → Logged (steps_left (running [ thread ] world)) (calls_in world.trace)
+  logged_by (at_node (op (inr _) _) _) _ stage =
+      subst⁻¹ (λ events. Logged 7 (calls_in events)) stage.2 λ _. omega
+  logged_by (at_node (op (inl (reserve for_frame)) _) _) _ stage =
+      subst⁻¹ (λ events. Logged 6 (calls_in events)) stage.2 λ _. omega
+  logged_by (at_node (op (inl (reserve for_tables)) _) _) _ stage =
+      subst⁻¹ (λ events. Logged 5 (calls_in events)) stage.2 λ _. omega
+  logged_by (at_node (op (inl (system_call _ _)) _) _) _ stage =
+      subst⁻¹ (λ events. Logged 4 (calls_in events)) stage.4 λ _. omega
+  logged_by (at_node (op (inl (on_world (await_reply _))) _) _) _ stage =
+      subst⁻¹ (λ events. Logged 3 (calls_in events)) stage.3 tt
+  logged_by (at_node (ret _) (_ ∷ _)) world stage = whole_is_logged 2 (calls_in world.trace) stage.2
+  logged_by (at_node (ret _) []) world stage = whole_is_logged 1 (calls_in world.trace) stage.1
+  logged_by _ _ never = absurd never
+
+  logged_in :
+      (state : State) → Invariant state → Logged (steps_left state) (calls_in (trace_of state))
+  logged_in (running [ thread ] world) holds = logged_by thread world holds.1
+  logged_in (halted (returned _) events) holds = whole_is_logged 0 (calls_in events) holds.1
+  logged_in (halted (aborted _) _) holds =
+      subst⁻¹ (λ events. Logged 0 (calls_in events)) holds λ never. omega never
+  logged_in _ never = absurd never
+
+  shown_is_logged : {state : State} {status : Status} {events : List Event}
+      → Shows state status events
+      → Invariant state
+      → Logged (steps_left state) events
+  shown_is_logged (has_exited _ _ _ _ _) never = absurd never
+  shown_is_logged {state} _ holds = logged_in state holds
+
+  mod _ {hangs : HangingCalls} {behavior : Behavior}
+      (why : Explanation one_call hangs behavior) where
+    open why use run
+
+    always : (time : ℕ) → Invariant (run.state time)
+    always zero = at_start {state = run.state 0} why.starts
+    always (suc time) = (after_step (run.step time) (always time)).0
+
+    counts_down : (time : ℕ)
+        → steps_left (run.state (suc time)) + cond (is_some (mover (run.step time))) 1 0
+          ≤ steps_left (run.state time)
+    counts_down time = (after_step (run.step time) (always time)).1
+
+    never_rises :
+        (early late : ℕ) → early ≤ late → steps_left (run.state late) ≤ steps_left (run.state early)
+    never_rises early zero order =
+        let same : early ≡ 0 = omega in omega (ap (λ time. steps_left (run.state time)) same)
+    never_rises early (suc late) order =
+        let cases : (early ≡ suc late) ⊎ (early ≤ late) = omega in
+        elim cases [
+          | inl same ↦ omega (ap (λ time. steps_left (run.state time)) same)
+          | inr less ↦ omega (never_rises early late less, counts_down late)
+        ]
+
+    must_rest : (bound time : ℕ)
+        → steps_left (run.state time) < bound
+        → ¬ ((later : ℕ) → is_runnable (in_calls hangs) (run.state later) 0 ≡ true)
+    must_rest zero _ less _ = omega
+    must_rest (suc bound) time less endless =
+        let (later, order, turn) = why.is_fair.to_threads 0 time in
+        let moved = turn (endless later) in
+        let counted : cond {A = ℕ} (is_some (mover (run.step later))) 1 0 ≡ 1 =
+          ap (λ who. cond (is_some who) 1 0) moved.1 in
+        must_rest bound (suc later)
+          (omega (never_rises time later order, counts_down later, counted)) endless
+
+    pub ends_well : (time : ℕ) → EndsWell (behavior time).status (behavior time).trace
+    ends_well time = shown_ends_well (why.explains time).0 (always (why.clock time))
+
+    logged_at : (time : ℕ) → Logged (steps_left (run.state (why.clock time))) (behavior time).trace
+    logged_at time = shown_is_logged (why.explains time).0 (always (why.clock time))
+
+    does_request :
+        ((time : ℕ) → IsUnfinished (behavior time).status)
+        → ¬ ((time : ℕ) → (behavior time).trace ≡ [])
+    does_request endless is_silent = must_rest (suc (steps_left (run.state 0))) 0 omega λ later.
+        let (time, order) = why.never_stops later in
+        let now = why.clock time in
+        let early =
+          subst (Logged (steps_left (run.state now))) (is_silent time) (logged_at time)
+            (has_steps_left (run.state now) (always now) (keeps_termination why endless now)) in
+        owes_its_request hangs (run.state later) (always later)
+          (omega (early, never_rises later now order))
+
+  pub does_end : {behavior : Behavior}
+      → Explanation one_call never_hangs behavior
+      → ¬ ((time : ℕ) → IsUnfinished (behavior time).status)
+  does_end why endless = must_rest why (suc (steps_left (why.run.state 0))) 0 omega λ later.
+      main_is_runnable (why.run.state later) (always why later)
+        (keeps_termination why endless later)
+
+  mod _ (behavior : Behavior) (allowed : Allows one_call never_hangs behavior) where
+    -- It may run out of room as it starts.
+    pub may_not_abort_later : (time : ℕ)
+        → (behavior time).status ≡ Status.overflowed
+        → ¬ (0 < length (behavior time).trace)
+    may_not_abort_later time same has_called = ∥∥₁_elim allowed ⊥_prop λ why.
+        let is_silent =
+          subst (λ status. EndsWell status (behavior time).trace) same (ends_well why time) in
+        omega (has_called, ap length is_silent)
+
+    pub may_not_spin : ¬ ((time : ℕ) → IsUnfinished (behavior time).status)
+    may_not_spin endless = ∥∥₁_elim allowed ⊥_prop λ why. does_end why endless
+
+    pub may_not_skip_call :
+        (time code : ℕ) → (behavior time).status ≡ exited code → ¬ ((behavior time).trace ≡ [])
+    may_not_skip_call time _ has_ended is_silent = ∥∥₁_elim allowed ⊥_prop λ why.
+        let one =
+          subst (λ status. EndsWell status (behavior time).trace) has_ended (ends_well why time) in
+        subst IsOneCall is_silent one
+
+  -- These hold even if the call need never return.
+  mod _ (hangs : HangingCalls) (behavior : Behavior)
+      (allowed : Allows one_call hangs behavior) where
+    pub may_not_withhold_request :
+        ((time : ℕ) → IsUnfinished (behavior time).status)
+        → ¬ ((time : ℕ) → (behavior time).trace ≡ [])
+    may_not_withhold_request endless is_silent =
+        ∥∥₁_elim allowed ⊥_prop λ why. does_request why endless is_silent
+
+    pub may_not_call_twice_at_once : (time one other : ℕ) (request : SystemRequest)
+        → ¬ ((behavior time).trace ≡ [ requested one request, requested other request ])
+    may_not_call_twice_at_once time _ _ _ both = ∥∥₁_elim allowed ⊥_prop λ why.
+        subst (Logged (steps_left (why.run.state (why.clock time)))) both (logged_at why time)

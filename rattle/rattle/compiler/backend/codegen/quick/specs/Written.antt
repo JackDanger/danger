@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the encoder holds, and what the emitter puts there.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Bytes use reference_at
+from Rattle.flat.specs.Placed use layout
+from Rattle.flat.specs.Swept use swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, builder-Builder as Builder, encode-Encoder as Encoder,
+    encode-Jump as Jump, encode-Point as Point, encode-Reference as Reference
+from Rattle.flat_machine.specs.Internal.Selected use IsSelected, condition_of
+from Rattle.flat_machine.specs.Internal.Shows use Setup
+from Rattle.flat_machine.specs.Internal.Spelling use IsSpelling, field_of, prefix_of, referent_of
+from Rattle.flat_machine.specs.Lines use Line, branch, entry, here, jump
+from Rattle.object.types use symbol-Symbol as Symbol
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- A jump to it has been written, or it is bound.
+abbrev pub is_used : Encoder → (label : ℕ) → Bool
+is_used out label = elim (get_elem? out.labels label) [
+  | some point ↦ not (eqb point.bytes 0xffffffff)
+  | none ↦ false
+]
+
+pub record IsClear (out : Encoder) : Type 0 where
+  pub is_empty : (out.bytes ≡ []) × (out.jumps ≡ []) × (out.references ≡ [])
+  pub none_used : (label : ℕ) → is_used out label ≡ false
+
+abbrev pub jump_at : (bytes label condition : ℕ) → Jump
+jump_at bytes label condition = record {
+  bytes = bytes;
+  label = label;
+  condition = condition;
+  before = 0;
+}
+
+-- The lines so far gave these bytes, jumps and references.
+pub data Wrote (labels : List Point)
+    : List Line → (bytes : List ℕ) → List Jump → List Reference → Type 1 where
+  nothing_yet : Wrote labels [] [] [] []
+  a_line :
+      {lines : List Line} {bytes : List ℕ} {jumps : List Jump} {references : List Reference}
+      (line : Line) (own : List ℕ)
+      → Wrote labels lines bytes jumps references
+      → 0 < length own
+      → IsSpelling line own
+      → Wrote labels (lines ++ [ line ]) (bytes ++ own) jumps references
+  a_reference :
+      {lines : List Line} {bytes : List ℕ} {jumps : List Jump} {references : List Reference}
+      (line : Line) (symbol : Symbol)
+      → Wrote labels lines bytes jumps references
+      → referent_of line ≡ some symbol
+      → Wrote labels (lines ++ [ line ]) (bytes ++ prefix_of line ++ [ 0, 0, 0, 0 ]) jumps (
+          references
+          ++ [ reference_at
+                (length (bytes ++ prefix_of line))
+                (length jumps)
+                (field_of line)
+                symbol ])
+  a_jump :
+      {lines : List Line} {bytes : List ℕ} {jumps : List Jump} {references : List Reference}
+      (label : ℕ)
+      → Wrote labels lines bytes jumps references
+      → Wrote labels
+          (lines ++ [ jump label ])
+          bytes
+          (jumps ++ [ jump_at (length bytes) label 16 ])
+          references
+  an_entry :
+      {lines : List Line} {bytes : List ℕ} {jumps : List Jump} {references : List Reference}
+      (label : ℕ)
+      → Wrote labels lines bytes jumps references
+      → Wrote labels
+          (lines ++ [ entry label ])
+          bytes
+          (jumps ++ [ jump_at (length bytes) label 17 ])
+          references
+  a_branch :
+      {lines : List Line} {bytes : List ℕ} {jumps : List Jump} {references : List Reference}
+      (label condition : ℕ)
+      → Wrote labels lines bytes jumps references
+      → condition < 16
+      → Wrote labels
+          (lines ++ [ branch (condition_of condition) label ])
+          bytes
+          (jumps ++ [ jump_at (length bytes) label condition ])
+          references
+  a_label :
+      {lines : List Line} {bytes : List ℕ} {jumps : List Jump} {references : List Reference}
+      (label : ℕ)
+      → Wrote labels lines bytes jumps references
+      → get_elem? labels label ≡ some (record { bytes = length bytes; jumps = length jumps })
+      → Wrote labels (lines ++ [ here label ]) bytes jumps references
+
+abbrev pub Spells : Encoder → List Line → Type 1
+Spells out lines = Wrote out.labels lines out.bytes out.jumps out.references
+
+-- More lines, of which none binds a label or jumps to one.
+pub record Adds (old new : Encoder) (lines : List Line) : Type 1 where
+  pub labels : new.labels ≡ old.labels
+  pub jumps : new.jumps ≡ old.jumps
+  pub grows : length old.bytes + length lines ≤ length new.bytes
+  pub enters_none : (label : ℕ) → ¬ IsIn (entry label) lines
+  pub wrote : (labels : List Point) (before : List Line)
+      → Wrote labels before old.bytes old.jumps old.references
+      → Wrote labels (before ++ lines) new.bytes new.jumps new.references
+
+abbrev pub line_for : (condition label : ℕ) → Line
+line_for condition label =
+    cond (eqb condition 16) (jump label)
+      (cond (eqb condition 17) (entry label) (branch (condition_of condition) label))
+
+pub record Jumps (old new : Encoder) (condition label : ℕ) : Type 1 where
+  pub uses : is_used new label ≡ true
+  pub labels : (other : ℕ)
+      → is_used old other ≡ true
+      → get_elem? new.labels other ≡ get_elem? old.labels other
+  pub bytes : new.bytes ≡ old.bytes
+  pub wrote : (labels : List Point) (before : List Line)
+      → Wrote labels before old.bytes old.jumps old.references
+      → Wrote labels (before ++ [ line_for condition label ]) new.bytes new.jumps new.references
+
+pub record Binds (old new : Encoder) (label : ℕ) : Type 1 where
+  pub uses : length old.bytes < 0xffffffff → is_used new label ≡ true
+  pub labels : (other : ℕ)
+      → ¬ (other ≡ label) × (is_used old other ≡ true)
+      → get_elem? new.labels other ≡ get_elem? old.labels other
+  pub bytes : new.bytes ≡ old.bytes
+  pub wrote : (labels : List Point) (before : List Line)
+      → get_elem? labels label ≡ get_elem? new.labels label
+      → Wrote labels before old.bytes old.jumps old.references
+      → Wrote labels (before ++ [ here label ]) new.bytes new.jumps new.references
+
+pub record IsChosenFor (b : Builder) (s : Sweeper) (a : Allocator) (size : ℕ) (out : Encoder)
+    : Type 1 where
+  pub setup : Setup
+  pub has_program : setup.program ≡ swept b s
+  pub has_layout : (setup.layout ≡ layout b s a) × (size ≡ setup.layout.size)
+  pub lines : List Line
+  pub is_selected : IsSelected setup lines
+  pub is_spelled : Spells out lines
+  pub has_bytes : 0 < length out.bytes

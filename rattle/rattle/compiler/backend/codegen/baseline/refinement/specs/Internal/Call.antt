@@ -1,0 +1,348 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/call.rt` and the files in `src/call/` emit.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Given, Is, Label, Nothing, RefersToSymbol, When, WithLabel, ◌▹◌
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Signature, Slot, Taken, after_argument, by_address, float_register, float_slot,
+    in_float, in_many_words, in_two_words, in_word, next_slot, next_word, none_taken, not_passed,
+    padded, result_register, returning_by_size, stack_slot, take_next, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use
+    Above, BelowOrEqual, Call, CallIndirect, Double, Equal, FromXmm, Lea, Mem, Mov, R10, R11, Rax,
+    Rbp, Rdi, Rdx, Reg, Register, Ret, Rsp, ToXmm, Xmm0
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CheckStack, Extend, FindLocal, FindSource, IsMaybeUninit, JumpWhen, LoadScalar, LoadTable,
+    LoadWord, Never, PutAddress, Read, Spill, StoreWord, Using, Write, WriteLong, argument_repr,
+    local_address, operand_repr, size_in, small, source_address, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, ShapeId, above, below, deeper, fixed_repr, home, is_kept, is_lent, is_long,
+    local_repr, no_repr, open_repr, own_signature, passing_of, plus, repr_of, result_home,
+    returning_of, scalar_repr, type_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Generic use
+    Descriptor, LoadSite, SkipUnlessFlagged, code_in, descriptor_depth
+from RattleLanguage.Syntax use
+    FunctionId, FunctionRef, GenericArg, Local, Operand, TermIndex, Ty, constant, copy, function,
+    indirect, indirect_c, method
+from native.Bool use ltb
+from native.List use length
+from std.Bool use true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Enough stack for any call with this many arguments.
+abbrev pub stack_room : (count : ℕ) → ℕ
+stack_room count = 16 * (count - 3)
+
+abbrev pub MakeRoom : (count : ℕ) → Fragment
+MakeRoom count =
+    Given (count ≤ 2 ^ 31)
+      (When (ltb 3 count) (Is (Lea Rsp (below Rsp (stack_room count))) ▹ CheckStack))
+
+abbrev pub FreeRoom : (count : ℕ) → Fragment
+FreeRoom count = When (ltb 3 count) (Is (Lea Rsp (above Rsp (stack_room count))))
+
+-- The register in which a slot's word is computed.
+abbrev pub carrier : Slot → Register
+carrier (word_slot index) = word_register index
+carrier _ = Rax
+
+abbrev pub Deliver : Slot → Fragment
+Deliver (word_slot _) = Nothing
+Deliver (float_slot index) = Is (ToXmm (float_register index) Rax)
+Deliver (stack_slot index) = StoreWord (above Rsp (8 * index)) Rax
+
+-- The temporary for a constant that goes by address.
+abbrev pub constant_size : Repr → ℕ
+constant_size (scalar_repr _) = 8
+constant_size (fixed_repr size _) = padded size
+constant_size _ = 0
+
+-- A callee's declared type is open, or is passed as the caller's own type is.
+abbrev pub Suits : Passing → Repr → Type 0
+Suits passing repr = (passing ≡ by_address) ⊎ (passing ≡ passing_of repr)
+
+abbrev pub SuitsResult : Passing → Repr → Type 0
+SuitsResult passing repr = (passing ≡ by_address) ⊎ (passing ≡ returning_of repr)
+
+abbrev pub Leave : Fragment
+Leave = Is (Lea Rsp (above Rbp 8)) ▹ Is (Mov Rbp (Mem (above Rbp 0))) ▹ Is Ret
+
+mod _ (plan : Plan) where
+  abbrev pub WordOfAs : Repr → (to : Register) → Operand → (offset : ℕ) → Fragment
+  WordOfAs (scalar_repr _) to source _ = LoadScalar plan to source
+  WordOfAs (open_repr term) _ (constant _ _) _ = Given (IsMaybeUninit plan term) Nothing
+  WordOfAs no_repr _ _ _ = Never
+  WordOfAs (fixed_repr size shape) to (constant _ bits) offset =
+      When (is_long plan.shapes (fixed_repr size shape)) (LoadWord to (word_at bits offset))
+  WordOfAs _ _ (constant _ _) _ = Nothing
+  WordOfAs _ to (copy local) offset =
+      FindLocal plan to local ▹ Is (Mov to (Mem (plus (local_address plan to local) offset)))
+
+  abbrev pub WordOf : (to : Register) → Operand → (offset : ℕ) → Fragment
+  WordOf to source = WordOfAs (operand_repr plan source) to source
+
+  -- The depth after `address_of`, which puts a constant in a temporary.
+  abbrev pub address_depth : (depth : ℕ) → Operand → ℕ
+  address_depth depth (copy _) = depth
+  address_depth depth (constant ty _) = deeper depth (constant_size (repr_of plan.shapes ty)) 8
+
+  abbrev pub ConstantAddress : Repr → (depth : ℕ) (to : Register) → Operand → Fragment
+  ConstantAddress (scalar_repr _) depth to source =
+      LoadScalar plan to source ▹ Spill plan depth to ▹ PutAddress to (below Rbp (deeper depth 8 8))
+  ConstantAddress unit_repr depth to _ =
+      Using plan (deeper depth 0 8) (PutAddress to (below Rbp (deeper depth 0 8)))
+  ConstantAddress (fixed_repr size shape) depth to (constant _ bits) =
+      let place = below Rbp (deeper depth (padded size) 8) in
+      Using plan (deeper depth (padded size) 8) (
+        When (is_long plan.shapes (fixed_repr size shape)) (WriteLong place bits)
+        ▹ PutAddress to place)
+  ConstantAddress _ _ _ _ = Never
+
+  abbrev pub LocalAddress : (to : Register) → Local → Fragment
+  LocalAddress to local = FindLocal plan to local ▹ PutAddress to (local_address plan to local)
+
+  abbrev pub SourceAddress : (to : Register) → Local → Fragment
+  SourceAddress to local = FindSource plan to local ▹ PutAddress to (source_address plan to local)
+
+  abbrev pub AddressOf : (depth : ℕ) (to : Register) → Operand → Fragment
+  AddressOf _ to (copy local) =
+      Given ((is_kept plan local || is_lent plan local) ≡ true) (SourceAddress to local)
+  AddressOf depth to (constant ty bits) =
+      ConstantAddress (repr_of plan.shapes ty) depth to (constant ty bits)
+
+  -- ## Direct calls
+
+  abbrev pub PassPart : Slot → Operand → (offset : ℕ) → Fragment
+  PassPart slot source offset = WordOf (carrier slot) source offset ▹ Deliver slot
+
+  abbrev pub Pass : (depth : ℕ) → Taken → Passing → Operand → Fragment
+  Pass _ _ not_passed _ = Nothing
+  Pass _ _ (in_many_words _) _ = Never
+  Pass depth taken by_address source =
+      AddressOf depth (carrier (next_word taken)) source ▹ Deliver (next_word taken)
+  Pass _ taken in_two_words source =
+      PassPart (next_word taken) source 0 ▹ PassPart (next_word (take_next in_word taken)) source 8
+  Pass _ taken passing source = PassPart (next_slot passing taken) source 0
+
+  abbrev pub pass_depth : (depth : ℕ) → Passing → Operand → ℕ
+  pass_depth depth by_address source = address_depth depth source
+  pass_depth depth _ _ = depth
+
+  abbrev pub PassEach : (depth : ℕ) → Taken → List Passing → List Operand → Fragment
+  PassEach _ _ [] [] = Nothing
+  PassEach depth taken (passing ∷ others) (source ∷ rest) =
+      Given (Suits passing (operand_repr plan source)) (Pass depth taken passing source)
+      ▹ PassEach (pass_depth depth passing source) (after_argument passing taken) others rest
+  PassEach _ _ _ _ = Never
+
+  abbrev pub PointAtResult : Passing → Local → Fragment
+  PointAtResult by_address local = LocalAddress R11 local
+  PointAtResult _ _ = Nothing
+
+  abbrev pub PassDirectly : (depth : ℕ) → Local → Signature → List Operand → Fragment
+  PassDirectly depth local signature arguments =
+      MakeRoom (length arguments)
+      ▹ PassEach depth none_taken signature.parameters arguments
+      ▹ Given (SuitsResult signature.result (local_repr plan local))
+          (PointAtResult signature.result local)
+
+  -- A callee that isn't generic has the caller's own types.
+  abbrev pub callers_signature : Local → List Operand → Signature
+  callers_signature local arguments = record {
+    parameters = map (λ source. passing_of (operand_repr plan source)) arguments;
+    result = returning_of (type_repr plan local);
+  }
+
+  -- The type is open only because it is large, if at all.
+  abbrev pub IsClosed : Repr → Type 0
+  IsClosed (open_repr term) = (shape : ShapeId) × (plan.shapes.shape (Ty.generic term) ≡ some shape)
+  IsClosed no_repr = ⊥
+  IsClosed _ = Unit
+
+  abbrev pub AreClosed : Local → List Operand → Type 0
+  AreClosed local [] = IsClosed (type_repr plan local)
+  AreClosed local (source ∷ rest) = IsClosed (argument_repr plan source) × AreClosed local rest
+
+  abbrev pub ReceiveWord : Local → (offset : ℕ) → Fragment
+  ReceiveWord local offset =
+      (elim (local_repr plan local) as (λ _. Fragment) [
+        | scalar_repr kind ↦ Extend kind
+        | _ ↦ Nothing
+      ])
+      ▹ FindLocal plan R11 local
+      ▹ StoreWord (plus (local_address plan R11 local) offset) Rax
+
+  abbrev pub StoreResult : Local → (index : ℕ) → Fragment
+  StoreResult local index =
+      StoreWord (plus (local_address plan R11 local) (8 * index)) (result_register index)
+
+  abbrev pub ReceiveWords : Local → (count : ℕ) → Fragment
+  ReceiveWords local count = FindLocal plan R11 local ▹ ForEach count (StoreResult local)
+
+  abbrev pub TakeResult : Local → Passing → Fragment
+  TakeResult _ not_passed = Nothing
+  TakeResult local in_word = ReceiveWord local 0
+  TakeResult local in_two_words = ReceiveWord local 0 ▹ Is (Mov Rax (Reg Rdx)) ▹ ReceiveWord local 8
+  TakeResult local (in_many_words count) = ReceiveWords local (min count 7)
+  TakeResult local in_float = Is (FromXmm Double Rax Xmm0) ▹ ReceiveWord local 0
+  TakeResult local by_address = elim (local_repr plan local) [
+    | scalar_repr _ ↦ Read plan local (home plan local)
+    | no_repr ↦ Never
+    | _ ↦ Nothing
+  ]
+
+  -- ## Calls through a descriptor
+
+  abbrev pub SkipUnlessScalar : TermIndex → Label → Fragment
+  SkipUnlessScalar term label =
+      LoadTable plan R11 term
+      ▹ SkipUnlessFlagged R11 R11 label
+      ▹ LoadTable plan R11 term
+      ▹ Is (Mov R11 (Mem (size_in R11)))
+      ▹ JumpWhen R11 Above (small 8) label
+
+  -- The caller has no bytes for an empty value.
+  abbrev pub LoadIfLent : Repr → (to : Register) → Fragment
+  LoadIfLent (open_repr term) to = WithLabel λ label.
+      SkipUnlessScalar term label
+      ▹ JumpWhen R11 Equal (small 0) label
+      ▹ Is (Mov to (Mem (above to 0)))
+      ▹ Binds label
+  LoadIfLent (fixed_repr _ _) _ = Nothing
+  LoadIfLent _ _ = Never
+
+  abbrev pub OneWord : Repr → (depth : ℕ) (to : Register) → Operand → Fragment
+  OneWord (scalar_repr _) _ to source = LoadScalar plan to source
+  OneWord (open_repr term) _ to (copy local) =
+      LocalAddress to local
+      ▹ WithLabel
+          λ label. SkipUnlessScalar term label ▹ Is (Mov to (Mem (above to 0))) ▹ Binds label
+  OneWord no_repr _ to (copy local) =
+      Given (is_lent plan local ≡ true)
+        (Is (Mov to (Mem (home plan local))) ▹ LoadIfLent (type_repr plan local) to)
+  OneWord _ depth to source = AddressOf depth to source
+
+  abbrev pub word_depth : Repr → (depth : ℕ) → Operand → ℕ
+  word_depth (scalar_repr _) depth _ = depth
+  word_depth _ depth source = address_depth depth source
+
+  abbrev pub PassEachWord : (depth : ℕ) → Taken → List Operand → Fragment
+  PassEachWord _ _ [] = Nothing
+  PassEachWord depth taken (source ∷ rest) =
+      OneWord (operand_repr plan source) depth (carrier (next_word taken)) source
+      ▹ Deliver (next_word taken)
+      ▹ PassEachWord (word_depth (operand_repr plan source) depth source) (take_next in_word taken)
+          rest
+
+  abbrev pub PassWords : (depth : ℕ) → Local → List Operand → Fragment
+  PassWords depth local arguments =
+      MakeRoom (length arguments)
+      ▹ PassEachWord depth none_taken arguments
+      ▹ PointAtResult (returning_of (local_repr plan local)) local
+
+  -- Even an empty buffer has room for a word.
+  abbrev pub TakeBySizeAs : Repr → Local → Fragment
+  TakeBySizeAs (scalar_repr _) local = ReceiveWord local 0
+  TakeBySizeAs (fixed_repr size _) local = TakeResult local (returning_by_size size)
+  TakeBySizeAs (open_repr term) local = WithLabel λ label.
+      LoadTable plan R10 term
+      ▹ Is (Mov R10 (Mem (size_in R10)))
+      ▹ JumpWhen R10 Above (small 56) label
+      ▹ FindLocal plan R11 local
+      ▹ StoreWord (local_address plan R11 local) Rax
+      ▹ ForEach 6 (λ index.
+        JumpWhen R10 BelowOrEqual (small (8 * suc index)) label ▹ StoreResult local (suc index))
+      ▹ Binds label
+  TakeBySizeAs unit_repr _ = Nothing
+  TakeBySizeAs no_repr _ = Never
+
+  abbrev pub TakeBySize : Local → Fragment
+  TakeBySize local = TakeBySizeAs (local_repr plan local) local
+
+  -- ## Calls and returns
+
+  abbrev pub CallDirectly : (depth : ℕ) → Local → FunctionId → Signature → List Operand → Fragment
+  CallDirectly depth local id signature arguments =
+      PassDirectly depth local signature arguments
+      ▹ RefersToSymbol Call (Symbol.Function id)
+      ▹ TakeResult local signature.result
+
+  abbrev pub CallGeneric :
+      Option Signature
+      → (depth : ℕ) → Local
+      → FunctionId
+      → List GenericArg
+      → List Operand
+      → Fragment
+  CallGeneric none _ _ _ _ _ = Never
+  CallGeneric (some signature) depth local id generic_args arguments =
+      LoadSite plan R10 id generic_args ▹ CallDirectly depth local id signature arguments
+
+  -- The descriptor is in `rax`.
+  abbrev pub CallThrough : (depth : ℕ) → Local → List Operand → Fragment
+  CallThrough depth local arguments =
+      Is (Mov R10 (Reg Rax))
+      ▹ PassWords depth local arguments
+      ▹ Is (Mov Rax (Mem (code_in R10)))
+      ▹ Is (CallIndirect Rax)
+      ▹ TakeBySize local
+
+  abbrev pub CallThunk :
+      (depth : ℕ) → Local → FunctionId → List GenericArg → List Operand → Fragment
+  CallThunk depth local id generic_args arguments =
+      LoadSite plan Rax id generic_args ▹ CallThrough depth local arguments
+
+  abbrev pub CallSite : (depth : ℕ) → Local → FunctionId → List GenericArg → List Operand → Fragment
+  CallSite depth local id generic_args arguments at from to =
+      CallGeneric (plan.signatures id) depth local id generic_args arguments at from to
+      ⊎ CallThunk depth local id generic_args arguments at from to
+
+  abbrev pub MakeCall : (depth : ℕ) → Local → FunctionRef → List Operand → Fragment
+  MakeCall depth local (function id []) arguments =
+      Given (AreClosed local arguments)
+        (CallDirectly depth local id (callers_signature local arguments) arguments)
+  MakeCall depth local (function id (first ∷ rest)) arguments =
+      CallSite depth local id (first ∷ rest) arguments
+  MakeCall depth local (indirect_c pointer) arguments = Given (AreClosed local arguments) (
+      PassDirectly depth local (callers_signature local arguments) arguments
+      ▹ LoadScalar plan Rax pointer
+      ▹ Is (CallIndirect Rax)
+      ▹ TakeResult local (returning_of (type_repr plan local)))
+  MakeCall depth local (indirect pointer) arguments =
+      LoadScalar plan Rax pointer ▹ CallThrough depth local arguments
+  MakeCall depth local (method witness trait index more) arguments =
+      Descriptor plan depth (method witness trait index more)
+      ▹ CallThrough (descriptor_depth depth (method witness trait index more)) local arguments
+
+  abbrev pub CallCode : (depth : ℕ) → Local → FunctionRef → List Operand → Fragment
+  CallCode depth local callee arguments =
+      MakeCall depth local callee arguments ▹ FreeRoom (length arguments)
+
+  -- The callee's result goes to a place that isn't the local's, which `Point` puts in `r11`.
+  abbrev pub CallInto :
+      (depth : ℕ) → Local → (Point : Fragment) → FunctionRef → List Operand → Fragment
+  CallInto depth local Point (function id []) arguments = Given (AreClosed local arguments) (
+      MakeRoom (length arguments)
+      ▹ PassEach depth none_taken (callers_signature local arguments).parameters arguments
+      ▹ Point
+      ▹ RefersToSymbol Call (Symbol.Function id)
+      ▹ FreeRoom (length arguments))
+  CallInto _ _ _ _ _ = Never
+
+  abbrev pub PutResult : Passing → Operand → Fragment
+  PutResult not_passed _ = Nothing
+  PutResult in_word source = WordOf Rax source 0
+  PutResult in_two_words source = WordOf Rax source 0 ▹ WordOf Rdx source 8
+  PutResult (in_many_words count) source =
+      ForEach (min count 7) λ index. WordOf (result_register index) source (8 * index)
+  PutResult in_float source = WordOf Rax source 0 ▹ Is (ToXmm Xmm0 Rax)
+  PutResult by_address source = Is (Mov Rdi (Mem result_home)) ▹ Write plan (above Rdi 0) source
+
+  abbrev pub ReturnValue : Operand → Fragment
+  ReturnValue source = PutResult (own_signature plan).result source ▹ Leave

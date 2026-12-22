@@ -1,0 +1,614 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A local gets a value, in its home or on loan.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat_ir.specs.Meaning use changed, word
+from Rattle.flat_ir.specs.Program use op_at
+from Rattle.flat_rules.specs.Lemmas.Reading.Aiming use IsAimed, lent_elsewhere, locates_alike
+from Rattle.flat_rules.specs.Lemmas.Reading.Keeping use IsLow
+from Rattle.flat_rules.specs.Lemmas.Reading.Lasting use
+    IsLentFrom, aside_is_own, in_block, in_caller, in_room, in_shadow, in_temporary, lasting_is_own,
+    lent_from, room_has
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use IsReady
+from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use settled_after_write
+from Rattle.flat_rules.specs.Lemmas.Reading.Objects use
+    Has, kept_is_aside, lasting_is_clear, own_may_put, real_is_shown, room_address, share_nothing,
+    shown_is_low
+from Rattle.flat_rules.specs.Lemmas.Reading.Showing use
+    Avoids, IsSpared, agrees_after_moves, has_after_moves
+from Rattle.flat_rules.specs.Reading.Data use
+    Datum, Form, Holds, IsFound, IsUnder, MayGet, Points, Regs, Stores, WasHeld, WasStored, blank,
+    memory, scalar, vector, words
+from Rattle.flat_rules.specs.Reading.Known use
+    HasLocals, IsLent, IsSettled, Run, computed, locals_in, reader_of, size_of, start_of, stored,
+    this
+from Rattle.flat_rules.specs.Reading.Moving use Changes, Made, home_of
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_tracking.specs.Activation use IsOwn, setting
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending, with_value, without
+from Rattle.o3_tracking.specs.Places use Found, Locates
+from Rattle.o3_tracking.specs.Reading.Reader use Shows
+from Rattle.o3_tracking.specs.Shared.Loans use AreApartFrom, Loan, Loans, buffer
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Context use has_type
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Syntax use Local, Place, Ty, local_types
+from RattleLanguage.Value use Value, uninit
+from RattleLemmas.Memory use can_read
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub lent_to : Known → Loan → Value → Mir.Bytes → (address : ℕ) → Known
+lent_to known loan value image address = record (with_value known loan.local value image) {
+  loans = loan ∷ known.loans;
+  lent_at = changed known.lent_at loan.local address;
+}
+
+differs : (local target : Local) → ¬ (local ≡ target) → eqb local target ≡ false
+differs _ _ other = grind_qf only other
+
+still_lent : (loans : Loans) (loan : Loan) (local : Local)
+    → ¬ (local ≡ loan.local)
+    → (other : Loan) × IsIn other (loan ∷ loans) × (other.local ≡ local)
+    → (other : Loan) × IsIn other loans × (other.local ≡ local)
+still_lent _ _ _ differs (_, inl same, is) =
+    absurd (differs (sym is ∙ ap (λ (own : Loan). own.local) same))
+still_lent _ _ _ _ (other, inr earlier, is) = (other, earlier, is)
+
+mod _ (it : Run) where
+  -- The local may get a loan.
+  pub record IsNewTo (loans : Loans) (local : Local) : Type 0 where
+    pub is_first : (other : Loan) → IsIn other loans → ¬ (other.local ≡ local)
+    pub aims_nowhere : (place : Place) → ¬ (it.aims local place)
+    pub is_unread : (other : Loan) (place : Place)
+        → IsIn other loans
+        → it.aims other.local place
+        → ¬ (IsIn local (locals_in place))
+
+  -- ## The right to read
+
+  mod _ (now : MirState) (regs : Regs) (bytes : Bytes) (address size : ℕ) (image : Mir.Bytes) where
+    found_anyway : (mark : Option ℕ)
+        → IsUnder (this it) it.program it.placement now regs bytes mark address size image
+        → IsFound
+            (this it)
+            it.program it.placement now regs bytes
+            (λ _ _. Unit)
+            mark address size image
+    found_anyway _ (inl (_, shared)) = inl (tt, shared)
+    found_anyway _ (inr hidden) = inr hidden
+
+    pub was_held : (place : Datum)
+        → Holds (this it) it.program it.placement now regs bytes place address size image
+        → WasHeld (this it) it.program it.placement now regs bytes place address size image
+    was_held (memory _) (mark, points, under) = (mark, points, found_anyway mark under)
+    was_held (scalar _ _) holds = holds
+    was_held (vector _) holds = holds
+    was_held (words _) holds = holds
+    was_held blank holds = holds
+
+    pub was_stored : (place : Datum)
+        → Stores (this it) it.program it.placement now regs bytes place address size image
+        → WasStored (this it) it.program it.placement now regs bytes place address size image
+    was_stored (memory _) (mark, points, under) = (mark, points, found_anyway mark under)
+    was_stored (scalar _ _) stores = stores
+    was_stored (vector _) stores = stores
+    was_stored (words _) stores = stores
+    was_stored blank stores = stores
+
+    with_right : (mark : Option ℕ)
+        → (IsLow address size
+            → MayGet (this it) it.program it.placement now regs bytes address size)
+        → IsFound
+            (this it)
+            it.program it.placement now regs bytes
+            (λ _ _. Unit)
+            mark address size image
+        → IsUnder (this it) it.program it.placement now regs bytes mark address size image
+    with_right _ may (inl (_, shared)) = inl (may shared.is_real, shared)
+    with_right _ _ (inr hidden) = inr hidden
+
+  mod _ {scope : Scope} {known : Known} {now : MirState} {any_bytes : Bytes}
+      (valid : IsWellFormed (setting it.call) now.memory any_bytes)
+      (settled : IsSettled it scope known now) where
+    own_is_read : (address : ℕ)
+        → IsOwn (this it) now address
+        → (can_read (held_at it.call.frame now address) ≡ true) × address + 4096 < 2 ^ 47
+    own_is_read address own =
+        let low = (own_may_put it valid settled address own).0 in
+        (grind_qf only (own.is_hidden, own.is_seen, low), low)
+
+    lent_is_read : (loan : Loan) (address : ℕ)
+        → address < 2 ^ 63
+        → IsLentFrom it known now loan address
+        → (can_read (held_at it.call.frame now address) ≡ true) × address + 4096 < 2 ^ 47
+    lent_is_read _ address _ (in_block _ (taken, held)) =
+        (held, omega only (valid.is_mapped address (grind_qf only taken)).1)
+    lent_is_read _ _ low (in_shadow _ _ _ (high, _)) = absurd (omega only (low, high))
+    lent_is_read _ address _ (in_caller above (hidden, _)) =
+        let low : address + 4096 < 2 ^ 47 =
+          omega only (valid.is_mapped address (grind_qf only hidden)).1 in
+        let seen : is_spill it.call.frame address ≡ false =
+          grind_qf only (above, it.call.is_below) in
+        (grind_qf only (hidden, seen, low), low)
+    lent_is_read _ address low (in_temporary object (kept, _) has) =
+        own_is_read address
+          (aside_is_own it valid settled object address (kept_is_aside it object kept) has low)
+    lent_is_read _ address low (in_room object _ (_, _, lasts) has) =
+        own_is_read address (lasting_is_own it valid settled object address lasts has low)
+
+    mod _ (regs : Regs) (bytes : Bytes) (has : HasLocals it known now regs bytes) where
+      pub stores_local : (local : Local) (value : Value) (place : Datum)
+          → known.locals local ≡ some value
+          → it.home local ≡ stored place
+          → (address : ℕ) × Stores
+              (this it)
+              it.program it.placement now regs bytes place address
+              (size_of it local)
+              (known.images local)
+      stores_local local value (memory pointer) found is_home =
+          let (address, (mark, points, kept)) = has.values local value _ found is_home in
+          let room = settled.rest.is_placed.rooms local pointer is_home in
+          let same =
+            room_address it valid local pointer now regs bytes mark address room has.has_base
+              points in
+          (address, (mark, points,
+            with_right now regs bytes address _ _ mark
+              (λ low i inside. own_is_read (address + i) (
+                lasting_is_own it valid settled _ _ room.lasts
+                  (rw same (room_has it valid settled local pointer i is_home inside))
+                  (omega only (low (omega only inside), inside))))
+              kept))
+      stores_local local value (scalar form at) found is_home =
+          has.values local value (scalar form at) found is_home
+      stores_local local value (vector at) found is_home =
+          has.values local value (vector at) found is_home
+      stores_local local value (words at) found is_home =
+          has.values local value (words at) found is_home
+      stores_local local value blank found is_home = has.values local value blank found is_home
+
+      pub stores_in_room : (local : Local) (value : Value) (place : Datum) (pointer : ℕ)
+          → known.locals local ≡ some value
+          → it.home local ≡ stored place
+          → ((own : ℕ) → place ≡ memory own → own ≡ pointer)
+          → Stores
+              (this it)
+              it.program it.placement now regs bytes place
+              (start_of it (op_at it.program pointer).c)
+              (size_of it local)
+              (known.images local)
+      stores_in_room local value (memory own) _ found is_home same =
+          let (address, (mark, points, kept)) = stores_local local value _ found is_home in
+          let room = settled.rest.is_placed.rooms local own is_home in
+          rw (← same own refl,
+              ← room_address it valid local own now regs bytes mark address room has.has_base
+                points)
+            (mark, points, kept)
+      stores_in_room local value (scalar form at) _ found is_home _ =
+          (stores_local local value (scalar form at) found is_home).1
+      stores_in_room local value (vector at) _ found is_home _ =
+          (stores_local local value (vector at) found is_home).1
+      stores_in_room local value (words at) _ found is_home _ =
+          (stores_local local value (words at) found is_home).1
+      stores_in_room local value blank _ found is_home _ =
+          (stores_local local value blank found is_home).1
+
+      pub holds_lent : (loan : Loan) (place : Datum)
+          → IsIn loan known.loans
+          → it.home loan.local ≡ computed place
+          → Holds
+              (this it)
+              it.program it.placement now regs bytes place
+              (known.lent_at loan.local)
+              (size_of it loan.local)
+              (known.images loan.local)
+      holds_lent loan (memory pointer) listed is_home =
+          let (mark, points, kept) = has.lent loan _ listed is_home in
+          (mark, points,
+            with_right now regs bytes _ _ _ mark
+              (λ low i inside.
+                lent_is_read loan _ (omega only (low (omega only inside), inside))
+                  (lent_from it known now loan pointer i settled (listed, is_home) inside))
+              kept)
+      holds_lent loan (scalar form at) listed is_home =
+          has.lent loan (scalar form at) listed is_home
+      holds_lent loan (vector at) listed is_home = has.lent loan (vector at) listed is_home
+      holds_lent loan (words at) listed is_home = has.lent loan (words at) listed is_home
+      holds_lent loan blank listed is_home = has.lent loan blank listed is_home
+
+    -- ## A local's home
+
+    mod _ (target : Local) (bound : ℕ) where
+      spared_outside : (address : ℕ)
+          → ((pointer : ℕ)
+              → it.home target ≡ stored (memory pointer)
+              → ¬ (Has it (op_at it.program pointer).c address))
+          → IsSpared it (home_of it target bound) address
+      spared_outside _ outside = (λ _ (pointer, is_home, has). outside pointer is_home has,
+          λ _ _ (pointer, is_home, same, has) _ place.
+            outside pointer is_home (rw (← place, ← same) has))
+
+      pub home_is_own : (address : ℕ)
+          → address < 2 ^ 47
+          → (home_of it target bound).Address address
+          → IsOwn (this it) now address
+      home_is_own address low (pointer, is_home, has) =
+          lasting_is_own it valid settled _ address
+            (settled.rest.is_placed.rooms target pointer is_home).lasts has (omega only low)
+
+      pub avoids_others :
+          AreApartFrom known.loans target
+          → Avoids it known (home_of it target bound) (without known target).locals
+      avoids_others apart =
+          let placed = settled.rest.is_placed in
+          let is_other =
+            λ (local : Local) (value : Value)
+                (found : (without known target).locals local ≡ some value).
+              by_test {Goal = eqb local target ≡ false} (eqb local target)
+                (λ same. absurd (cc only (rw same at found))) λ other. other in
+          record {
+            are_known = λ local value found. rw (is_other local value found) at found;
+            variables = λ local value at found used mine.
+                grind_qf only
+                  (is_other local value found, placed.variables_differ local target at used mine);
+            rooms = λ local value pointer address (found, is_home) has.
+                spared_outside address λ own is_own.
+                  let room = placed.rooms local pointer is_home in
+                  share_nothing it valid _ _ address
+                    (inr (
+                      inl (room.lasts,
+                        λ same.
+                          let equal = some-injective local target (
+                            sym room.is_owned
+                            ∙ ap it.owner same
+                            ∙ (placed.rooms target own is_own).is_owned) in
+                          grind_qf only (equal, is_other local value found))))
+                    has;
+            lent = λ loan pointer i is_lent inside.
+                let address = known.lent_at loan.local + i in
+                spared_outside address λ own is_own has.
+                  let room = placed.rooms target own is_own in
+                  elim (lent_from it known now loan pointer i settled is_lent inside) [
+                    | in_block _ taken ↦
+                        let low = (valid.is_mapped address (grind_qf only taken.0)).1 in
+                        grind_qf only (taken.0,
+                          (lasting_is_own it valid settled _ address room.lasts has
+                            (omega only low)).is_hidden)
+                    | in_shadow id part slot place ↦
+                        lasting_is_clear it valid settled _ room.lasts id part address slot.1
+                          place.1 has
+                    | in_caller above own_byte ↦
+                        let low = (valid.is_mapped address (grind_qf only own_byte.0)).1 in
+                        omega only (above, it.call.is_below, it.call.is_placed.is_inside,
+                          shown_is_low it valid _ address has
+                            (real_is_shown it _ address has (omega only low)))
+                    | in_temporary object lasts held ↦
+                        share_nothing it valid _ object address
+                          (inr (inl (room.lasts, λ same. cc only (room.is_owned, lasts.1, same))))
+                          has held
+                    | in_room object lender lies held ↦
+                        share_nothing it valid _ object address
+                          (inr (
+                            inl (room.lasts,
+                              λ same.
+                                let equal =
+                                  some-injective lender target
+                                    (sym lies.1 ∙ ap it.owner (sym same) ∙ room.is_owned) in
+                                (apart loan is_lent.0).1 (lies.0 ∙ ap buffer equal))))
+                          has held
+                  ];
+            slots = λ id part address is_slot inside.
+                (spared_outside address λ own is_own.
+                  lasting_is_clear it valid settled _ (placed.rooms target own is_own).lasts id part
+                    address is_slot inside).1;
+          }
+
+  mod _ (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes) (value : Value)
+      (image : Mir.Bytes) where
+    pub has_with_value : (target : Local)
+        → AreApartFrom known.loans target
+        → ((place : Datum)
+            → it.home target ≡ stored place
+            → (address : ℕ) × WasStored
+                (this it)
+                it.program it.placement now regs bytes place address
+                (size_of it target)
+                image)
+        → HasLocals it (without known target) now regs bytes
+        → HasLocals it (with_value known target value image) now regs bytes
+    has_with_value target apart stores has = record {
+      values = λ local own place found is_home.
+          by_test (eqb local target)
+            (λ is_target.
+              let same : local ≡ target = grind_qf only is_target in
+              rw (is_target, same) (stores place (rw (← same) is_home)))
+            λ other. rw other (has.values local own place (rw other (rw other at found)) is_home);
+      lent = λ loan place listed is_home.
+          rw (differs loan.local target (apart loan listed).0) (has.lent loan place listed is_home);
+      are_whole = λ loan form at i (listed, is_home).
+          rw (differs loan.local target (apart loan listed).0)
+            (has.are_whole loan form at i (listed, is_home));
+      aimed = λ loan pointer place found is_lent (aims, lent) locates.
+          has.aimed loan pointer place found is_lent (aims, lent)
+            (locates_alike it.context _ _ place found
+              (λ local _ listed is.
+                let other =
+                  differs local target (lent_elsewhere it _ _ target local apart lent listed) in
+                rw other (rw other at is))
+              locates);
+      has_base = has.has_base;
+      hidden = has.hidden;
+      hidden_fit = has.hidden_fit;
+      hides_old = has.hides_old;
+      has_result = has.has_result;
+    }
+
+    pub has_with_loan : (loan : Loan) (place : Datum) (address : ℕ)
+        → IsNewTo known.loans loan.local
+        → it.home loan.local ≡ computed place
+        → ((form : Form) (at i : ℕ)
+            → place ≡ scalar form at
+            → i < size_of it loan.local
+            → ¬ (image i ≡ uninit))
+        → WasHeld
+            (this it)
+            it.program it.placement now regs bytes place address
+            (size_of it loan.local)
+            image
+        → HasLocals it known now regs bytes
+        → HasLocals it (lent_to known loan value image address) now regs bytes
+    has_with_loan loan place _ is_new is_home whole held has = record {
+      values = λ local own other found is_stored.
+          let apart = differs local loan.local λ same. cc only (is_home, rw same at is_stored) in
+          rw apart (has.values local own other (rw apart at found) is_stored);
+      lent = λ own other listed is_computed. elim listed [
+        | inl same ↦
+            let is_it : eqb loan.local loan.local ≡ true = grind_qf only in
+            let equal : other ≡ place = cc only (is_home, rw same at is_computed) in
+            rw (same, is_it, equal) held
+        | inr earlier ↦
+            rw (differs own.local loan.local (is_new.is_first own earlier))
+              (has.lent own other earlier is_computed)
+      ];
+      are_whole = λ own form at i (listed, is_computed). elim listed [
+        | inl same ↦
+            let is_it : eqb loan.local loan.local ≡ true = grind_qf only in
+            rw (same, is_it) (whole form at i (cc only (is_home, rw same at is_computed)))
+        | inr earlier ↦
+            rw (differs own.local loan.local (is_new.is_first own earlier))
+              (has.are_whole own form at i (earlier, is_computed))
+      ];
+      aimed = λ own pointer target found (listed, is_computed) (aims, lent) locates. elim listed [
+        | inl same ↦ absurd (is_new.aims_nowhere target (rw same at aims))
+        | inr earlier ↦
+            let other =
+              λ (local : Local) (is_read : IsIn local (locals_in target))
+                  (same : local ≡ loan.local).
+                is_new.is_unread own target earlier aims (rw same at is_read) in
+            has.aimed own pointer target found (earlier, is_computed) (aims,
+                λ local is_read.
+                  still_lent known.loans loan local (other local is_read) (lent local is_read))
+              (locates_alike it.context _ _ target found
+                (λ local _ is_read is. rw (differs local loan.local (other local is_read)) at is)
+                locates)
+      ];
+      has_base = has.has_base;
+      hidden = has.hidden;
+      hidden_fit = has.hidden_fit;
+      hides_old = has.hides_old;
+      has_result = has.has_result;
+    }
+
+  pub settled_with_loan :
+      (scope : Scope) (known : Known) (now : MirState) (loan : Loan) (value : Value)
+      (image : Mir.Bytes) (address : ℕ) (ty : Ty)
+      → scope.owned loan.local ≡ none
+      → (get_elem? (local_types it.call.function) loan.local ≡ some ty)
+        × (has_type it.context value ty ≡ true)
+        × IsImage it.context.declarations value image
+      → ((other : Loan) → IsIn other known.loans → ¬ (other.local ≡ loan.local))
+      → IsLent it (lent_to known loan value image address) now loan
+      → IsSettled it scope known now
+      → IsSettled it
+          (lending scope (loan ∷ scope.loans))
+          (lent_to known loan value image address)
+          now
+  settled_with_loan scope known now loan value image _ ty is_free (exists, typed, is_image) is_first
+        is_lent settled =
+      let written =
+        settled_after_write it scope known now loan.local value image ty is_free exists typed
+          is_image settled in
+      let steady = written.steady in
+      let rest = written.rest in
+      record {
+        steady = record {
+          is_laid_out = steady.is_laid_out;
+          has_frames = steady.has_frames;
+          has_call = steady.has_call;
+          values = λ local own found.
+              let old = steady.values local own found in
+              record {
+                ty = old.ty;
+                exists = old.exists;
+                is_typed = old.is_typed;
+                has_image = old.has_image;
+              };
+          has_loans = ap (λ others. loan ∷ others) steady.has_loans;
+        };
+        rest = record {
+          is_placed = rest.is_placed;
+          are_nested = rest.are_nested;
+          are_scoped = rest.are_scoped;
+          slots_differ = rest.slots_differ;
+          slots_are_open = rest.slots_are_open;
+          result_is_own = rest.result_is_own;
+          owns = λ local own is_owned.
+              let old = rest.owns local own is_owned in
+              record {
+                points = old.points;
+                id = old.id;
+                has_id = old.has_id;
+                is_new = old.is_new;
+                may_follow = old.may_follow;
+                is_placed = old.is_placed;
+              };
+          has_table = rest.has_table;
+          lent = λ own. elim [
+            | inl same ↦ rw same is_lent
+            | inr earlier ↦
+                rw (differs own.local loan.local (is_first own earlier)) (rest.lent own earlier)
+          ];
+        };
+      }
+
+  pub shows_after_set :
+      {made : Made} {known : Known} {now : MirState} {old new : Regs} {bytes after : Bytes}
+      (target : Local) (bound : ℕ) (value : Value) (image : Mir.Bytes)
+      → IsReady it made known now
+      → AreApartFrom known.loans target
+      → Changes it made (home_of it target bound) old bytes new after
+      → ((place : Datum)
+          → it.home target ≡ stored place
+          → (address : ℕ) × Stores
+              (this it)
+              it.program it.placement now new after place address
+              (size_of it target)
+              image)
+      → Shows (reader_of it) known now old bytes
+      → Shows (reader_of it) (with_value known target value image) now new after
+  shows_after_set {known} {now} {new} {after} target bound value image ready apart changes stores
+        (agrees, has) =
+      (agrees_after_moves it ready changes
+          (home_is_own ready.well_formed ready.is_settled target bound) agrees,
+        has_with_value known now new after value image target apart
+          (λ place is_home.
+            let (address, kept) = stores place is_home in
+            (address, was_stored now new after address (size_of it target) image place kept))
+          (has_after_moves it ready changes (without known target).locals
+            (avoids_others ready.well_formed ready.is_settled target bound apart) has))
+
+  -- ## An address gets a name
+
+  abbrev pub aimed_by : Known → Loan → (address : ℕ) → Known
+  aimed_by known loan address = record known {
+    loans = loan ∷ known.loans;
+    lent_at = changed known.lent_at loan.local address;
+  }
+
+  mod _ (known : Known) (now : MirState) (loan : Loan) (address : ℕ)
+      (is_first : (other : Loan) → IsIn other known.loans → ¬ (other.local ≡ loan.local))
+      (has_no_bytes : size_of it loan.local ≡ 0) where
+    pub settled_with_aim : (scope : Scope)
+        → IsSettled it scope known now
+        → IsSettled it (lending scope (loan ∷ scope.loans)) (aimed_by known loan address) now
+    settled_with_aim _ settled =
+        let steady = settled.steady in
+        let rest = settled.rest in
+        record {
+          steady = record {
+            is_laid_out = steady.is_laid_out;
+            has_frames = steady.has_frames;
+            has_call = steady.has_call;
+            values = λ local own found.
+                let old = steady.values local own found in
+                record {
+                  ty = old.ty;
+                  exists = old.exists;
+                  is_typed = old.is_typed;
+                  has_image = old.has_image;
+                };
+            has_loans = ap (λ others. loan ∷ others) steady.has_loans;
+          };
+          rest = record {
+            is_placed = rest.is_placed;
+            are_nested = rest.are_nested;
+            are_scoped = rest.are_scoped;
+            slots_differ = rest.slots_differ;
+            slots_are_open = rest.slots_are_open;
+            result_is_own = rest.result_is_own;
+            owns = λ local own is_owned.
+                let old = rest.owns local own is_owned in
+                record {
+                  points = old.points;
+                  id = old.id;
+                  has_id = old.has_id;
+                  is_new = old.is_new;
+                  may_follow = old.may_follow;
+                  is_placed = old.is_placed;
+                };
+            has_table = rest.has_table;
+            lent = λ own. elim [
+              | inl same ↦ λ _ _ never. absurd (omega only (rw (same, has_no_bytes) at never))
+              | inr earlier ↦
+                  rw (differs own.local loan.local (is_first own earlier)) (rest.lent own earlier)
+            ];
+          };
+        }
+
+    pub has_with_aim : (pointer : ℕ) (regs : Regs) (bytes : Bytes)
+        → it.home loan.local ≡ computed (memory pointer)
+        → ((other : Loan) (place : Place)
+            → IsIn other (loan ∷ known.loans)
+            → it.aims other.local place
+            → ¬ (IsIn loan.local (locals_in place)))
+        → Points
+            (this it)
+            it.program it.placement now regs bytes
+            (word it.program it.placement regs.state pointer)
+            none address
+        → ((place : Place) (found : Found)
+            → it.aims loan.local place
+            → Locates it.context known.locals place found
+            → IsAimed it now regs bytes pointer found.0)
+        → HasLocals it known now regs bytes
+        → HasLocals it (aimed_by known loan address) now regs bytes
+    has_with_aim pointer _ _ is_home is_unread points aims has = record {
+      values = has.values;
+      lent = λ own other listed is_computed. elim listed [
+        | inl same ↦
+            let is_it : eqb loan.local loan.local ≡ true = grind_qf only in
+            let equal : other ≡ memory pointer = cc only (is_home, rw same at is_computed) in
+            rw (same, is_it, equal, has_no_bytes) (none, points,
+                inl (tt,
+                  record {
+                    is_real = λ never. absurd (omega only never);
+                    spells = λ _ never. absurd (omega only never);
+                  }))
+        | inr earlier ↦
+            rw (differs own.local loan.local (is_first own earlier))
+              (has.lent own other earlier is_computed)
+      ];
+      are_whole = λ own form at i (listed, is_computed). elim listed [
+        | inl same ↦ absurd (cc only (is_home, rw same at is_computed))
+        | inr earlier ↦ has.are_whole own form at i (earlier, is_computed)
+      ];
+      aimed = λ own value place found (listed, is_computed) (is_aim, lent) locates. elim listed [
+        | inl same ↦
+            let equal : value ≡ pointer = cc only (is_home, rw same at is_computed) in
+            rw equal (aims place found (rw same at is_aim) locates)
+        | inr earlier ↦
+            has.aimed own value place found (earlier, is_computed) (is_aim,
+                λ local is_read.
+                  still_lent known.loans loan local
+                    (λ same. is_unread own place (inr earlier) is_aim (rw same at is_read))
+                    (lent local is_read))
+              locates
+      ];
+      has_base = has.has_base;
+      hidden = has.hidden;
+      hidden_fit = has.hidden_fit;
+      hides_old = has.hides_old;
+      has_result = has.has_result;
+    }

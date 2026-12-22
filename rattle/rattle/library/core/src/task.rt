@@ -1,0 +1,192 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an executor and a future say to each other.
+
+use crate::lang::rust;
+
+mod handle;
+
+pub use crate::ready_or_return as ready;
+
+use handle::OneWord;
+
+#[lang = "poll"]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(rust::LoosePartialEq, rust::LooseEq)]
+pub enum Poll<T> {
+    Pending,
+    Ready(T),
+}
+
+impl<T> Poll<T> {
+    pub fn is_ready(&self) -> bool
+        ensures { result ≡ elim self.now [ Poll.Pending ↦ false | Poll.Ready _ ↦ true ] }
+    {
+        matches!(self, Poll::Ready(_))
+    }
+
+    pub fn is_pending(&self) -> bool
+        ensures { result ≡ elim self.now [ Poll.Pending ↦ true | Poll.Ready _ ↦ false ] }
+    {
+        matches!(self, Poll::Pending)
+    }
+
+    pub fn map<U, F: FnOnce(T) -> U + Unconditional + Drop>(self, f: F) -> Poll<U>
+        ensures {
+            elim self [
+                | Poll.Pending ↦ (result ≡ Poll.Pending) × F-Drop.dropped f
+                | Poll.Ready value ↦ (mapped : U) × (result ≡ Poll.Ready mapped) × F-FnOnce.post f value mapped
+            ]
+        }
+    {
+        match self {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(value) => Poll::Ready(f(value)),
+        }
+    }
+}
+
+impl<T, E> Poll<Result<T, E>> {
+    pub fn map_ok<U, F: FnOnce(T) -> U + Unconditional + Drop>(self, f: F) -> Poll<Result<U, E>>
+        ensures {
+            elim self [
+                | Poll.Pending ↦ (result ≡ Poll.Pending) × F-Drop.dropped f
+                | Poll.Ready outcome ↦ elim outcome [
+                    | Ok value ↦ (mapped : U) × (result ≡ Poll.Ready (Ok mapped)) × F-FnOnce.post f value mapped
+                    | Err error ↦ (result ≡ Poll.Ready (Err error)) × F-Drop.dropped f
+                ]
+            ]
+        }
+    {
+        match self {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(outcome) => Poll::Ready(outcome.map(f)),
+        }
+    }
+
+    pub fn map_err<U, F: FnOnce(E) -> U + Unconditional + Drop>(self, f: F) -> Poll<Result<T, U>>
+        ensures {
+            elim self [
+                | Poll.Pending ↦ (result ≡ Poll.Pending) × F-Drop.dropped f
+                | Poll.Ready outcome ↦ elim outcome [
+                    | Ok value ↦ (result ≡ Poll.Ready (Ok value)) × F-Drop.dropped f
+                    | Err error ↦ (mapped : U) × (result ≡ Poll.Ready (Err mapped)) × F-FnOnce.post f error mapped
+                ]
+            ]
+        }
+    {
+        match self {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(outcome) => Poll::Ready(outcome.map_err(f)),
+        }
+    }
+}
+
+impl<T> From<T> for Poll<T> {
+    ghost from_gives = { λ value it. it ≡ Poll.Ready value };
+
+    fn from(value: T) -> Poll<T> {
+        Poll::Ready(value)
+    }
+}
+
+#[lang = "context"]
+#[derive(Copy)]
+pub struct Context<'a>(&'a Waker);
+
+impl<'a> Context<'a> {
+    #[inline]
+    pub fn from_waker(waker: &'a Waker) -> Context<'a> {
+        Context(waker)
+    }
+
+    #[inline]
+    pub fn waker(&self) -> &'a Waker {
+        self.0
+    }
+}
+
+/// What a `Waker` owns: a pointer to a task, such as an `Arc` or a `&'static`.
+pub trait Task {
+    /// Asks the executor to poll it again.
+    fn wake_by_ref(&self);
+
+    /// Another waker of the same task.
+    fn waker(&self) -> Waker;
+
+    /// As `wake_by_ref`, but only a drop follows.
+    #[partial]
+    fn wake(&mut self) {
+        self.wake_by_ref();
+    }
+
+    /// A number that no other task has while this one has a waker, or 0.
+    #[partial]
+    fn id(&self) -> usize {
+        0
+    }
+}
+
+pub struct Waker(Option<OneWord<dyn Task + Drop + Send + Sync>>);
+
+static NOOP: Waker = Waker(None);
+
+impl Waker {
+    /// Panics unless `T` has a pointer's size and alignment.
+    #[partial]
+    #[inline]
+    pub fn new<T: Task + Drop + Send + Sync + 'static>(task: T) -> Waker {
+        Waker(Some(OneWord(task)))
+    }
+
+    #[inline]
+    pub fn noop() -> &'static Waker {
+        &NOOP
+    }
+
+    #[partial]
+    #[inline]
+    pub fn wake(mut self) {
+        if let Some(task) = &mut self.0 {
+            task.as_mut().wake();
+        }
+    }
+
+    #[partial]
+    #[inline]
+    pub fn wake_by_ref(&self) {
+        if let Some(task) = &self.0 {
+            task.as_ref().wake_by_ref();
+        }
+    }
+
+    /// Whether both surely wake the same task.
+    #[partial]
+    pub fn will_wake(&self, other: &Waker) -> bool {
+        if crate::ptr::eq(self, other) {
+            return true;
+        }
+        let (Some(this), Some(that)) = (&self.0, &other.0) else {
+            return self.0.is_none() && other.0.is_none();
+        };
+        let id = this.as_ref().id();
+        id != 0 && id == that.as_ref().id()
+    }
+}
+
+impl Clone for Waker {
+    #[partial]
+    #[inline]
+    fn clone(&self) -> Waker {
+        match &self.0 {
+            Some(task) => task.as_ref().waker(),
+            None => Waker(None),
+        }
+    }
+}
+
+impl Drop for Waker {
+    #[partial]
+    fn drop(&mut self);
+}

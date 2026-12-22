@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program, and how it was linked.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Behavior use Source
+from RattleFunction.Processor use Processor, Setting
+use RattleInstances.Behavior as Declared
+from RattleInstances.Declaring use declaring
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleThreads.Machine use Host, long_at
+from std.Bool use Bool, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- A thread's own memory.
+pub record Region : Type 0 where
+  pub stack : Range
+  pub locals : ℕ  -- where the room for its thread locals starts
+  pub first_local : ℕ  -- where they start in that room
+
+pub record Build (processor : Processor) : Type 1 where
+  pub source : Source
+  pub host : Host processor
+  pub region_size : (asked : ℕ) → ℕ  -- what a spawn maps
+  pub least_region_size : ℕ
+  pub locals_size : ℕ
+  pub locals_align : ℕ
+  pub thread_pointer_offset : ℕ  -- of the thread pointer from the first thread local, modulo 2^64
+  pub slots : ℕ  -- where two words are, which each name a region that waits for a thread, or are 0
+
+-- The first multiple of `align` from this address on.
+unfoldable pub aligned_up : (address align : ℕ) → ℕ
+aligned_up address align = let last = address + (align - 1) in last - last % align
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub source_in : Declared.Source
+  source_in = declaring build.source build.host.image.instance
+
+  -- A spawn maps pages, and puts the stack at the bottom and the thread locals at the top.
+  abbrev pub region_in : (pages : Range) → Region
+  region_in pages = record {
+    stack = range pages.start (pages.size - build.locals_size);
+    locals = pages.start + (pages.size - build.locals_size);
+    first_local = aligned_up (pages.start + (pages.size - build.locals_size)) build.locals_align;
+  }
+
+  abbrev pub pages_under : Region → Range
+  pages_under region = range region.stack.start (region.stack.size + build.locals_size)
+
+  abbrev pub locals_in : Region → Range
+  locals_in region = range region.locals build.locals_size
+
+  -- It includes the byte after the stack, so two stacks never touch.
+  abbrev pub in_region : Region → (address : ℕ) → Bool
+  in_region region address =
+      in_range (range region.stack.start (region.stack.size + 1)) address
+      || in_range (locals_in region) address
+
+  abbrev pub slot_at : (index : ℕ) → Range
+  slot_at index = range (build.slots + 8 * index) 8
+
+  abbrev pub in_slots : (address : ℕ) → Bool
+  in_slots = in_range (range build.slots 16)
+
+  abbrev pub slot_value : (index : ℕ) (bytes : ℕ → ℕ) → ℕ
+  slot_value index bytes = long_at bytes (slot_at index).start
+
+  -- Only a region of the default size waits for a thread.
+  abbrev pub kept_at : (start : ℕ) → Range
+  kept_at start = range start (build.region_size 0)
+
+  abbrev pub setting_of : Region → Setting
+  setting_of region = record {
+    program = build.source.program;
+    image = build.host.image;
+    stack = region.stack;
+    thread_pointer = region.first_local + build.thread_pointer_offset;
+  }
+
+  abbrev pub IsRegionSize : ℕ → Type 0
+  IsRegionSize size = (size % 4096 ≡ 0) × build.least_region_size ≤ size
+
+  abbrev pub ArePages : Range → Type 0
+  ArePages pages =
+      (pages.start % 4096 ≡ 0)
+      × 4096 ≤ pages.start
+      × end_of pages + 4096 ≤ 2 ^ 47
+      × IsRegionSize pages.size
+
+  abbrev pub IsSlotValue : ℕ → Type 0
+  IsSlotValue value = (value ≡ 0) ⊎ ArePages (kept_at value)
+
+  pub record IsRegion (region : Region) : Type 0 where
+    pub has_stack : 4096 ≤ region.stack.start × end_of region.stack + 4096 < 2 ^ 47
+    pub has_room : build.least_region_size ≤ region.stack.size + build.locals_size
+    pub has_locals :
+        (region.locals % 4096 ≡ 0)
+        × 4096 ≤ region.locals
+        × end_of (locals_in region) + 4096 ≤ 2 ^ 47
+    pub has_first_local :
+        (region.first_local % build.locals_align ≡ 0)
+        × region.locals ≤ region.first_local
+        × region.first_local + 4096 ≤ region.locals + build.locals_align
+    pub are_apart :
+        (end_of region.stack ≤ region.locals) ⊎ (end_of (locals_in region) ≤ region.stack.start)

@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each thread's next instruction is in the subset.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.linux.specs.Lemmas.Follows.Frame use sees_itself
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Avoiding use avoids_window
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use by_cases
+from Rattle.linux.specs.Lemmas.Follows.Relation use IsThread
+from Rattle.linux.specs.Lemmas.Follows.Scene use Setup, linux_of
+from Rattle.linux.specs.Lemmas.Follows.Space use clock_entry
+from Rattle.linux.specs.Lemmas.Follows.Stages use RealMachine, Shows, Stage, live, over, summary_of
+from Rattle.linux.specs.Lemmas.Follows.UserSteps use at_clock, in_user_now, user_is_tied
+from Rattle.linux.specs.NewMemory use Avoids, IsInKernel
+from Rattle.linux.specs.Observe use LinuxEvent
+from Rattle.linux.specs.Subset use KeepsToSubset, decode_at
+from Rattle.x86_processor.specs.Instruction use
+    Host, IsAtSubset, IsOrdinary, MayRun, Registers, at_first, decode_code, is_kernel_entry,
+    physical, registers_with
+from Rattle.x86_processor.specs.Lemmas.Text use entry_instruction, is_at_subset
+from Rattle.x86_processor.specs.Lemmas.User.Alone use has_code_byte
+from Rattle.x86_processor.specs.Lemmas.User.Answer use tied_is_sound
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InUserMode, IsTied, before_instruction, before_retry, is_between
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleLanguage.Options use is_some
+from RattleLemmas.Proofs.Tests use cond_of_true, eqb_self
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Host as Executable, Process, ProcessStep, Task, UserStep, code_bytes
+from RattleThreads.Runs use ProcessSteps
+from RattleX86Words.Proofs.Words use ofNat-toNat
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Decode.Parser use Parser
+from X86.Insn.ExecUnit use Instr-unit
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind
+from X86.Syntax.Instr use Instr
+from X86User.Linux.Interface use interface
+from X86User.Linux.Kernel use linux
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Mm.Touch use residentSpace
+from X86User.Linux.State use State
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.UserMachine use Thread, Threads-get, UserMachine, seenBy, space
+from X86User.Proofs.Threads use Threads-get_nil
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)}
+    {K : Kernel interface State} {real : UserMachine interface State} {frame_of : ℕ → ℕ}
+    {is_spare : ℕ → Bool} {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ}
+    {id : ThreadId} (tied : IsTied machine abi host K real frame_of is_spare seat now slot id) where
+  decodes_alike : (it : Instr) (parser : Parser Instr) (address : ℕ)
+      → decode_code host.image parser address ≡ some it
+      → decode_at (K.space real.kernel) real.mem.contents parser address ≡ some it
+  decodes_alike it (Parser.next rest) address decoded =
+      (elim (code_bytes host.image address)
+          as (λ byte.
+            code_bytes host.image address ≡ byte
+            → decode_at (K.space real.kernel) real.mem.contents (Parser.next rest) address
+              ≡ some it) [
+                | none ↦ λ missing. absurd (cc (rw missing at decoded))
+                | some byte ↦ λ found.
+                    let held : Table.get real.mem.contents (physical frame_of address)
+                        ≡ ofNat 8 byte =
+                      sym (ofNat-toNat _)
+                      ∙ ap (ofNat 8) (
+                          tied.matches.ram address
+                            (tied.has_pages.are_valid.image_is_constant address
+                              (ap is_some found)).0
+                          ∙ tied.matches.has_image address byte found) in
+                    rw
+                      (tied.has_pages.looks_up AccessKind.execute address
+                        (sym (has_code_byte host.image address) ∙ ap is_some found))
+                      (ap
+                          (λ first.
+                            decode_at (K.space real.kernel) real.mem.contents (rest first)
+                              (suc address))
+                          held
+                        ∙ decodes_alike it (rest (ofNat 8 byte)) (suc address)
+                            (rw found at decoded))
+              ])
+        refl
+  decodes_alike _ _ _ decoded = decoded
+
+  -- It can ask for a service only by an instruction.
+  abbrev EntersOnly : Registers → Type 0
+  EntersOnly registers =
+      (service : Service)
+      → host.kernel.service_at registers ≡ some service
+      → is_kernel_entry host.image (toNat registers.rip) ≡ true
+
+  when_ready : (registers : Registers)
+      → now.tasks id ≡ Task.ready registers
+      → EntersOnly registers
+      → (service : Option Service) → host.kernel.service_at registers ≡ service
+      → IsAtSubset machine host.image (toNat registers.rip)
+  unfolding MayRun Instr-unit
+  when_ready registers _ enters (some service) asks =
+      elim (entry_instruction machine host.image _ (enters service asks)) [
+        | inl (_, code) ↦ is_at_subset code (inl (refl, refl))
+        | inr (true, _, code) ↦ is_at_subset code (inl (refl, refl))
+        | inr (false, _, code) ↦ is_at_subset code (inl (refl, refl))
+      ]
+  when_ready registers is_task _ none asks =
+      let sound =
+        tied.stays_sound _ _
+          (ProcessSteps.then_steps id tied.is_running
+            (ProcessStep.by_user is_task (UserStep.begins asks)) ProcessSteps.stays)
+          tied.is_running in
+      (sound.instruction registers [] (cond_of_true _ _ _ (eqb_self id))).2.may_run.2 _ at_first
+
+  when_between : {u : UserRegs} {has_retired : Bool} (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → InUserMode machine abi host frame_of now.mapped
+          (now.stable id)
+          {I = interface}
+          {κ = State}
+          (Thread.ready u)
+          task has_retired
+      → IsOrdinary u
+        × (((resumes : Bool) → EntersOnly (registers_with resumes u))
+            → IsAtSubset machine host.image (toNat u.rip))
+  unfolding MayRun
+  when_between _ is_task (is_between (before_instruction {resumes} ordinary _)) =
+      (ordinary, λ enters. when_ready _ is_task (enters resumes) _ refl)
+  when_between _ is_task (is_between (before_retry ordinary _ _ retries)) =
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      (ordinary, λ _. witness.2.may_run.2 _ (retries _ _ witness.2).0)
+
+same_space : (setup : Setup) (kernel : State) → linux.space kernel ≡ (linux_of setup).space kernel
+unfolding residentSpace Allocator.any
+same_space _ _ = refl
+
+pub stage_keeps_to_subset : {setup : Setup} {real : RealMachine} {events : List LinuxEvent}
+    → Stage setup real events
+    → KeepsToSubset setup.chip.uses_avx512 setup.chip.config real
+unfolding Threads-get
+stage_keeps_to_subset {setup} (live now retired is_real _ tied safe _) =
+    subst (KeepsToSubset setup.chip.uses_avx512 setup.chip.config) (sym is_real)
+      λ slot u core has_apx is_ready.
+        let (id, task, knows, mode) =
+          subst (λ it. IsThread now slot it (retired slot)) is_ready (tied.each slot) in
+        let own = user_is_tied tied safe slot id knows.seat in
+        let (ordinary, decoding) =
+          when_between own _ refl (in_user_now tied safe slot id task knows mode) in
+        (ordinary.is_64_bit.0,
+          by_cases (setup.loading.clock.is_entry (toNat u.rip))
+            (λ is_entry.
+              inl (clock_entry now.kernel u.rip tied.scene.layout.has_vdso is_entry).is_listed)
+            λ is_elsewhere.
+              let (it, is_in, decodes) = decoding λ resumes service asks.
+                grind_qf only (is_elsewhere,
+                  at_clock setup.loading.clock setup.loading.image (registers_with resumes u)
+                    service asks) in
+              inr (it, is_in,
+                rw (same_space setup now.kernel) (decodes_alike own it _ _ (decodes core has_apx))))
+stage_keeps_to_subset (over _ ended) = λ slot _ _ _ is_ready.
+    absurd (cc (sym is_ready ∙ ap (λ threads. Threads-get threads slot) ended.no_threads))
+
+pub stage_sees_itself : {setup : Setup} {real : RealMachine} {events : List LinuxEvent}
+    → Stage setup real events
+    → (slot : ℕ) → IsInKernel (Threads-get real.threads slot)
+    → seenBy (linux_of setup) real slot ≡ real
+stage_sees_itself {setup} {real} (live _ _ is_real _ tied _ _) slot _ =
+    ap (λ it. seenBy (linux_of setup) it slot) is_real
+    ∙ sees_itself real.threads real.mem tied.scene slot
+    ∙ sym is_real
+stage_sees_itself (over _ ended) slot inside =
+    absurd (rw (ended.no_threads, Threads-get_nil slot) at inside)
+
+pub stage_avoids :
+    {setup : Setup} {real : RealMachine} {events : List LinuxEvent}
+    (stage : Stage setup real events) (slot other page : ℕ)
+    → other ≢ slot
+    → Shows (summary_of stage) other page
+    → Avoids
+        (space (linux_of setup) (seenBy (linux_of setup) real slot))
+        page
+        (Threads-get real.threads slot)
+unfolding space
+stage_avoids {setup} {real} (live _ _ is_real _ tied safe _) slot other page differ shown =
+    subst
+      (λ (it : RealMachine).
+        Avoids ((linux_of setup).space it.kernel) page (Threads-get real.threads slot))
+      (sym (
+        ap (λ it. seenBy (linux_of setup) it slot) is_real
+        ∙ sees_itself real.threads real.mem tied.scene slot))
+      (avoids_window tied safe slot other page differ shown)
+stage_avoids (over _ _) _ _ _ _ shown = absurd (none-ne-some shown.0 shown.1)

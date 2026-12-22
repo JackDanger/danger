@@ -1,0 +1,432 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Environments, and `Types.antt`'s functions one step at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Errors use Gives, to_maybe
+from Rattle.layout.specs.Handles use Agrees, Meaning, value_of
+from Rattle.layout.specs.Internal.Lookups use value_at
+from Rattle.layout.specs.Internal.Nodes use Explains
+from Rattle.layout.specs.Internal.Ranges use Knows, KnowsAll
+from Rattle.layout.specs.Internal.Steps use
+    AddsTerms, AreUnknowns, IsAcyclic, as_witness, first_unknowns, term_value, with_terms
+from Rattle.layout.specs.Interpreting use arguments_of
+from Rattle.layout.specs.Lemmas.Lists use bind_fails, get_elem?-slice_get, get_in_front
+from Rattle.layout.specs.Lemmas.Meanings use has_meaning
+from Rattle.layout.specs.Lemmas.Ranges use knows_value_at
+from Rattle.layout.specs.Soundness use HasAllValues
+from Rattle.layout.types use
+    concrete-Concrete as Concrete, concrete-Node as Node, error-Error as Error
+from Rattle.mir.specs.Items use generics_of, impl_of
+from Rattle.mir.specs.Types.Items.ItemGenerics use Generics
+from Rattle.mir.specs.Types.Items.ItemImpl use Impl
+from Rattle.mir.specs.Types.Items.ItemMethod use Method
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.mir.types use ty-Term as Term-variants
+from RattleDenotation.Expressions use method_of
+from RattleGenerated.Prelude use Err, Ok, Result
+use RattleLanguage.Options
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Usable.Lists use all_at, map_at, split_option
+use RattleLanguage.Syntax
+from RattleLanguage.Target use x86_64
+use RattleLanguage.Types
+from RattleLanguage.Types use
+    Declarations, a_const, apply_witness, environment_by, from_args, instantiate, lookup, part_of,
+    to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleLemmas.Proofs.Tests use eqb_of_eq, not-eqb_of_ne
+from RattleLemmas.Quantifiers use AllZip
+from RattleLemmas.Results use IfOk
+from RattleLemmas.Tests use IsTrue
+from RattleLists.Elements use at_end, at_map
+from RattleLists.Ends use map_next
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use
+    get_elem?, get_elem? as slice_get, get_elem?-eq-get_or, get_or, length, take, take-suc,
+    take_of_length-le
+from std.Bool use Bool, false, true, true≢false, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+use std.Option as maybe
+from std.Option use Option, get_or as unwrap_or, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+zip_push :
+    (m : Meaning) (values : List (Result Concrete Error)) (environment : Types.Environment)
+    (value : Result Concrete Error) (expected : maybe.Option Types.Concrete)
+    → AllZip (λ it. Gives it (value_of m)) values environment
+    → Gives value (value_of m) expected
+    → AllZip (λ it. Gives it (value_of m)) (values ++ [ value ]) (environment ++ [ expected ])
+zip_push m [] [] _ _ _ gives = (gives, tt)
+zip_push m (_ ∷ values) (_ ∷ environment) value expected each gives =
+    (each.0, zip_push m values environment value expected each.1 gives)
+zip_push m _ _ _ _ each _ = absurd each
+
+mod _ {m : Meaning} where
+  pub Agrees-empty : Agrees m [] []
+  Agrees-empty = record { each = tt }
+
+  pub Agrees-push : {values : List (Result Concrete Error)} {environment : Types.Environment}
+      → Agrees m values environment
+      → (value : Result Concrete Error) (expected : maybe.Option Types.Concrete)
+      → Gives value (value_of m) expected
+      → Agrees m (values ++ [ value ]) (environment ++ [ expected ])
+  Agrees-push {values} {environment} agrees value expected gives = record {
+    each = zip_push m values environment value expected agrees.each gives;
+  }
+
+  pub Agrees-argument : {values : List (Result Concrete Error)} (arguments : List Types.Concrete)
+      → Agrees m values (map some arguments)
+      → (handle : Concrete) (value : Types.Concrete) → value_of m handle ≡ value
+      → Agrees m (values ++ [ Ok handle ]) (map some (arguments ++ [ value ]))
+  Agrees-argument arguments agrees handle value is =
+      rw map_next (Agrees-push agrees (Ok handle) (some value) cc)
+
+  pub Agrees-length : (values : List (Result Concrete Error)) (arguments : List Types.Concrete)
+      → Agrees m values (map some arguments)
+      → length arguments ≡ length values
+  Agrees-length [] [] _ = refl
+  Agrees-length (_ ∷ values) (_ ∷ arguments) agrees =
+      rw (Agrees-length values arguments (record { each = agrees.each.1 }))
+  Agrees-length _ _ agrees = absurd agrees.each
+
+  pub Agrees-lookup :
+      (values : List (Result Concrete Error)) (environment : Types.Environment) (index : ℕ)
+      → Agrees m values environment
+      → Gives
+          (unwrap_or (slice_get values index) (Err Error.Malformed))
+          (value_of m)
+          (lookup environment index)
+  Agrees-lookup [] [] _ _ = λ _. refl
+  Agrees-lookup (_ ∷ _) (_ ∷ _) zero agrees = agrees.each.0
+  Agrees-lookup (_ ∷ values) (_ ∷ environment) (suc index) agrees =
+      Agrees-lookup values environment index (record { each = agrees.each.1 })
+  Agrees-lookup _ _ _ agrees = absurd agrees.each
+
+pub from_args-to_args :
+    (arguments : List Types.Concrete) → from_args (to_args arguments) ≡ arguments
+from_args-to_args [] = refl
+from_args-to_args (_ ∷ rest) = rw (from_args-to_args rest)
+
+mod _ (m : Meaning) (depth : ℕ) (generics : Generics) (arguments : List Types.Concrete) where
+  pub right_count :
+      length arguments ≡ generics.parameter_count
+      → environment_by x86_64 (part_of m.program depth) (generics_of generics) arguments
+        ≡ some (with_terms m depth generics.terms (map some arguments))
+  right_count same = rw (eqb_of_eq _ _ same)
+
+  pub wrong_count :
+      length arguments ≢ generics.parameter_count
+      → environment_by x86_64 (part_of m.program depth) (generics_of generics) arguments ≡ none
+  wrong_count other = rw (not-eqb_of_ne _ _ other)
+
+pub instantiate_is : (m : Meaning) (generics : Syntax.Generics) (arguments : List Types.Concrete)
+    → instantiate m.program generics arguments
+      ≡ environment_by x86_64 (part_of m.program m.program.limits.max_type_depth) generics arguments
+instantiate_is m generics arguments =
+    ap
+      (λ target.
+        environment_by target (part_of m.program m.program.limits.max_type_depth) generics
+          arguments)
+      m.is_x86_64
+
+pub no_apply : (more : List Types.Concrete) (value : Types.Concrete)
+    → as_witness value ≡ none
+    → apply_witness more value ≡ none
+no_apply _ (witness_of _ _) other = absurd cc
+no_apply _ _ _ = refl
+
+pub no_arguments_of : (value : Types.Concrete) → as_witness value ≡ none → arguments_of value ≡ none
+no_arguments_of (witness_of _ _) other = absurd cc
+no_arguments_of _ _ = refl
+
+pub no_method : (program : Declarations) (value : Types.Concrete) (trait index : ℕ)
+    → as_witness value ≡ none
+    → method_of program value trait index [] ≡ none
+no_method _ (witness_of _ _) _ _ other = absurd cc
+no_method _ _ _ _ _ = refl
+
+abbrev pub method_in : Syntax.Impl → (trait index : ℕ) → Types.Environment → maybe.Option Callee
+method_in impl trait index environment = bind (get_elem? impl.methods index) λ entry.
+    bind (traverse (lookup environment) entry.1)
+      λ own. only_if (eqb impl.trait trait) (record { id = entry.0; generic_args = own ++ [] })
+
+mod _ (m : Meaning) (value : Types.Concrete) (id : ℕ) (arguments : List Types.Concrete)
+    (impl : Syntax.Impl) (is : value ≡ witness_of id (to_args arguments))
+    (found : m.program.impls id ≡ some impl) where
+  pub part_is : (depth index : ℕ)
+      → depth ≢ 0
+      → part_of m.program depth value index
+        ≡ bind
+            (environment_by x86_64 (part_of m.program (depth - 1)) impl.generics arguments)
+            λ environment. bind (get_elem? impl.parts index) (lookup environment)
+  part_is zero _ deep = absurd (deep refl)
+  part_is (suc depth) _ _ =
+      let less : suc depth - 1 ≡ depth = omega in
+      rw (less, is, found, from_args-to_args, m.is_x86_64)
+
+  pub method_is : (trait index : ℕ)
+      → method_of m.program value trait index []
+        ≡ bind
+            (environment_by x86_64
+              (part_of m.program m.program.limits.max_type_depth)
+              impl.generics arguments)
+            (method_in impl trait index)
+  method_is trait index =
+      ap (λ it. method_of m.program it trait index []) is
+      ∙ ap
+          (λ it. bind it λ (own : Syntax.Impl).
+            bind (instantiate m.program own.generics (from_args (to_args arguments)))
+              (method_in own trait index))
+          found
+      ∙ ap (λ it. bind (instantiate m.program impl.generics it) (method_in impl trait index))
+          (from_args-to_args arguments)
+      ∙ ap (λ it. bind it (method_in impl trait index)) (instantiate_is m impl.generics arguments)
+
+pub apply_fails :
+    (m : Meaning) (depth : ℕ) (environment : Types.Environment) (witness : ℕ) (indices : List ℕ)
+    → bind (lookup environment witness) as_witness ≡ none
+    → term_value m depth environment (Term-variants.Apply witness indices) ≡ none
+apply_fails _ _ environment witness indices fails =
+    bind_fails (traverse (lookup environment) indices)
+      (λ more. bind (lookup environment witness) (apply_witness more))
+      λ more.
+        (elim (lookup environment witness)
+            as (λ it. bind it as_witness ≡ none → bind it (apply_witness more) ≡ none) [
+              | none ↦ λ _. refl
+              | some value ↦ no_apply more value
+            ])
+          fails
+
+pub lookup_gives :
+    (values : List (Result Concrete Error)) (index : ℕ) (result : Result Concrete Error)
+    → result ≡ value_at values index
+    → record {
+      value : result ≡ value_at values index;
+      agrees : (m : Meaning) (environment : Types.Environment)
+          → Agrees m values environment
+          → Gives result (value_of m) (lookup environment index);
+      known : (nodes : List Node) → KnowsAll nodes values → IfOk result (Knows nodes);
+    }
+lookup_gives values index result is = record {
+  value = is;
+  agrees = λ m environment agrees. rw is (Agrees-lookup values environment index agrees);
+  known = λ nodes. rw is (knows_value_at nodes values index);
+}
+
+pub method_fails : (impl : Syntax.Impl) (trait index : ℕ) (environment : Types.Environment)
+    → ((entry : ℕ × List ℕ) (own : List Types.Concrete)
+        → get_elem? impl.methods index ≡ some entry
+        → traverse (lookup environment) entry.1 ≡ some own
+        → impl.trait ≢ trait)
+    → method_in impl trait index environment ≡ none
+method_fails impl trait index environment fails =
+    elim (split_option (get_elem? impl.methods index)) [
+      | inl missing ↦ rw missing
+      | inr (entry, found) ↦ elim (split_option (traverse (lookup environment) entry.1)) [
+        | inl missing ↦ rw (found, missing)
+        | inr (own, has_own) ↦
+            rw (found, has_own, not-eqb_of_ne _ _ (fails entry own found has_own))
+      ]
+    ]
+
+pub method_at : (impl : Impl) (index : ℕ) (found : Option Method)
+    → to_maybe found ≡ get_elem? impl.methods index
+    → get_elem? (impl_of impl).methods index
+      ≡ bind {B = ℕ × List ℕ} (to_maybe found) λ method. some (method.function, method.arguments)
+method_at impl index found is = rw is (
+    at_map {B = ℕ × List ℕ} (λ (method : Method). (method.function, method.arguments)) impl.methods
+      index)
+
+-- ---- A function's own terms
+
+pub first_unknowns_are : (m : Meaning) (arguments : List Types.Concrete) (count : ℕ)
+    → length arguments ≡ count
+    → ((index : ℕ)
+        → index < length arguments
+        → m.unknowns index ≡ get_or arguments index (a_const 0))
+    → first_unknowns m count ≡ arguments
+first_unknowns_are m arguments count counted same =
+    prefix count (omega only counted) ∙ take_of_length-le arguments {i = count} (omega only counted)
+  where
+    prefix : (taken : ℕ) → taken ≤ length arguments → first_unknowns m taken ≡ take taken arguments
+    prefix zero _ = refl
+    prefix (suc taken) within = rw (prefix taken (omega only within), same taken within,
+        take-suc arguments taken (a_const 0) within)
+
+AreUnknowns-earlier :
+    (m : Meaning) (environment : Types.Environment) (last : maybe.Option Types.Concrete)
+    → AreUnknowns m (environment ++ [ last ])
+    → AreUnknowns m environment
+AreUnknowns-earlier m environment last unknowns index value found =
+    unknowns index value (get_in_front environment last index value found)
+
+AreUnknowns-before : (m : Meaning) (terms : List Term) (before : Types.Environment)
+    → AreUnknowns m (with_terms m m.program.limits.max_type_depth terms before)
+    → AreUnknowns m before
+AreUnknowns-before _ [] _ unknowns = unknowns
+AreUnknowns-before m (term ∷ rest) before unknowns =
+    let value = term_value m m.program.limits.max_type_depth before term in
+    AreUnknowns-earlier m before value (AreUnknowns-before m rest (before ++ [ value ]) unknowns)
+
+Agrees-count :
+    (m : Meaning) (values : List (Result Concrete Error)) (environment : Types.Environment)
+    → Agrees m values environment
+    → length values ≡ length environment
+Agrees-count _ [] [] _ = refl
+Agrees-count m (_ ∷ values) (_ ∷ environment) agrees =
+    rw (Agrees-count m values environment (record { each = agrees.each.1 }))
+Agrees-count _ _ _ agrees = absurd agrees.each
+
+all_with_value : (environment : Types.Environment) (value : Types.Concrete)
+    → HasAllValues environment
+    → HasAllValues (environment ++ [ some value ])
+all_with_value [] _ _ = refl
+all_with_value (none ∷ _) _ wrong = wrong
+all_with_value (some _ ∷ rest) value others = all_with_value rest value others
+
+mod _ (m : Meaning) (term : Term) (values : List (Result Concrete Error)) (handle : Concrete) where
+  pub adds_known :
+      ((environment : Types.Environment)
+        → Agrees m values environment
+        → term_value m m.program.limits.max_type_depth environment term ≡ some (value_of m handle))
+      → AddsTerms m [ term ] values (values ++ [ Ok handle ]) true
+  adds_known gives = record {
+    agrees = λ before agrees _. Agrees-push agrees (Ok handle) _ (gives before agrees);
+    values = λ before agrees _ all_earlier.
+        subst (λ it. HasAllValues (before ++ [ it ])) (sym (gives before agrees))
+          (all_with_value before _ all_earlier);
+  }
+
+  pub adds_unknown :
+      value_of m handle ≡ m.unknowns (length values)
+      → AddsTerms m [ term ] values (values ++ [ Ok handle ]) false
+  adds_unknown is = record {
+    agrees = λ before agrees. elim [
+      | inl wrong ↦ absurd (true≢false (sym wrong))
+      | inr unknowns ↦ Agrees-push agrees (Ok handle) _ (
+          unknowns (length before) _
+            (at_end before (term_value m m.program.limits.max_type_depth before term))
+          ∙ ap some (sym (is ∙ ap m.unknowns (Agrees-count m values before agrees))))
+    ];
+    values = λ _ _ wrong _. absurd (true≢false (sym wrong));
+  }
+
+pub adds_none :
+    {m : Meaning} {values : List (Result Concrete Error)} → AddsTerms m [] values values true
+adds_none = record { agrees = λ _ agrees _. agrees; values = λ _ _ _ all_earlier. all_earlier }
+
+pub adds_more :
+    {m : Meaning} {term : Term} {rest : List Term} {a b c : List (Result Concrete Error)}
+    {is_known are_known : Bool}
+    → AddsTerms m [ term ] a b is_known
+    → AddsTerms m rest b c are_known
+    → AddsTerms m (term ∷ rest) a c (is_known && are_known)
+adds_more {m} {term} {rest} {is_known} {are_known} first others = record {
+  agrees = λ before agrees. elim [
+    | inl both ↦
+        others.agrees _ (first.agrees before agrees (inl (grind_qf only both)))
+          (inl (grind_qf only both))
+    | inr unknowns ↦
+        others.agrees _
+          (first.agrees before agrees (
+            inr (
+              AreUnknowns-before m rest
+                (with_terms m m.program.limits.max_type_depth [ term ] before) unknowns)))
+          (inr unknowns)
+  ];
+  values = λ before agrees both all_earlier.
+      others.values _ (first.agrees before agrees (inl (grind_qf only both))) (grind_qf only both)
+        (first.values before agrees (grind_qf only both) all_earlier);
+}
+
+arguments_have_values : (arguments : List Types.Concrete) → HasAllValues (map some arguments)
+arguments_have_values [] = refl
+arguments_have_values (_ ∷ rest) = arguments_have_values rest
+
+abbrev value_or_zero : Types.Environment → ℕ → Types.Concrete
+value_or_zero environment index = elim (lookup environment index) [
+  | some value ↦ value
+  | none ↦ a_const 0
+]
+
+all_are_values : (environment : Types.Environment)
+    → HasAllValues environment
+    → (index : ℕ) (value : maybe.Option Types.Concrete) → get_elem? environment index ≡ some value
+    → value ≡ some (value_or_zero environment index)
+all_are_values environment all_values index none found =
+    absurd (true≢false (sym (all_at Options.is_some environment all_values none (index, found))))
+all_are_values _ _ _ (some _) found = rw found
+
+keeps_earlier :
+    (m : Meaning) (terms : List Term) (before : Types.Environment) (index : ℕ)
+    (value : maybe.Option Types.Concrete)
+    → get_elem? before index ≡ some value
+    → get_elem? (with_terms m m.program.limits.max_type_depth terms before) index ≡ some value
+keeps_earlier _ [] _ _ _ found = found
+keeps_earlier m (term ∷ rest) before index value found =
+    let last = term_value m m.program.limits.max_type_depth before term in
+    keeps_earlier m rest (before ++ [ last ]) index value
+      (get_in_front before last index value found)
+
+-- In any one call, let each unknown mean the value that it has there.
+pub meaning_for_call :
+    (nodes : List Node) (program : Declarations) (generics : Generics)
+    (parameters values : List (Result Concrete Error)) (are_known : Bool)
+    → IsAcyclic nodes
+    → program.target ≡ x86_64
+    → ((m : Meaning)
+        → m.program ≡ program
+        → Explains m nodes
+        → Agrees m parameters (map some (first_unknowns m generics.parameter_count))
+          × AddsTerms m generics.terms parameters values are_known)
+    → (arguments : List Types.Concrete) (environment : Types.Environment)
+    → instantiate program (generics_of generics) arguments ≡ some environment
+    → (m : Meaning) × (m.program ≡ program)
+      × Explains m nodes
+      × (IsTrue are_known → HasAllValues environment)
+      × (HasAllValues environment → Agrees m values environment)
+meaning_for_call nodes program generics parameters values are_known acyclic is_x86_64 loaded
+      arguments environment found =
+    let (m, same, explains, unknowns) =
+      has_meaning nodes acyclic program is_x86_64 (value_or_zero environment) in
+    let (starts, adds) = loaded m same explains in
+    let evaluated =
+      sym (instantiate_is m (generics_of generics) arguments)
+      ∙ ap (λ it. instantiate it (generics_of generics) arguments) same
+      ∙ found in
+    let counted : length arguments ≡ generics.parameter_count =
+      elim (ℕ_discrete (length arguments) generics.parameter_count) [
+        | yes right ↦ right
+        | no wrong ↦ absurd (
+            cc only (
+              sym (wrong_count m m.program.limits.max_type_depth generics arguments wrong)
+              ∙ evaluated))
+      ] in
+    let is : with_terms m m.program.limits.max_type_depth generics.terms (map some arguments)
+        ≡ environment =
+      cc only (
+        sym (right_count m m.program.limits.max_type_depth generics arguments counted)
+        ∙ evaluated) in
+    let are_arguments =
+      first_unknowns_are m arguments generics.parameter_count counted λ index within.
+        let argument = get_or arguments index (a_const 0) in
+        let at_index = map_at maybe.Option.some arguments index argument (
+          get_elem?-slice_get arguments index
+          ∙ ap to_maybe (get_elem?-eq-get_or arguments (a_const 0) {n = index} within)) in
+        let kept : get_elem? environment index ≡ some (some argument) =
+          ap (λ it. get_elem? it index) (sym is)
+          ∙ keeps_earlier m generics.terms (map some arguments) index _ at_index in
+        unknowns index ∙ rw kept in
+    let agrees = subst (λ it. Agrees m parameters (map some it)) are_arguments starts in
+    (m, same, explains,
+      λ known. subst HasAllValues is (adds.values _ agrees known (arguments_have_values arguments)),
+      λ all_values. subst (Agrees m values) is (
+        adds.agrees _ agrees (
+          inr (
+            subst (AreUnknowns m) (sym is) λ index value at_index.
+              all_are_values environment all_values index value at_index
+              ∙ ap some (sym (unknowns index))))))

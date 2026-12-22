@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code for a field or an element finds in tables.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, Operand as Word
+from Rattle.o3_interface.specs.Instance use IsAsked, IsInstance
+from Rattle.o3_tracking.specs.Known use Run
+from Rattle.recipes.specs.Slots use Asks, index_of, offset_of
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.to_mid.specs.Internal.Branches use Reckons
+from Rattle.to_mid.specs.Internal.Moves use AddressesIn, CanRead
+from Rattle.to_mid.specs.Internal.Places use is_based
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesWhen, World, count, is_earlier, is_earlier_address
+from Rattle.to_mid.types use builder-Builder as Builder, shared-place-Located as Located
+from Rattle.wide_run.specs.Run use AreBytes, perm_of
+from Rattle.x64_refinement.specs.Convention use type_size
+from RattleDenotation.Context use Context
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use Function, FunctionId, TypeId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, instance_of, lookup
+from RattleLemmas.Memory use can_write, load_bytes
+from RattleTables.Executable use Executable
+use RattleTables.Prepared
+from RattleTables.Reads use AreTables
+from RattleTables.Requests use FieldPath, Home, Request, along
+from RattleTables.Stored use Tables
+from RattleTables.View use View
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- What a thread knows of the tables, in a call of this function.
+pub record Cache : Type 0 where
+  pub executable : Executable
+  pub view : View
+  pub id : FunctionId
+  pub function : Function
+  pub context : Context
+
+abbrev pub declared : Cache → Declarations
+declared cache = cache.executable.program.declarations
+
+abbrev pub cache_in : Run → Tables → Cache
+cache_in it tables = record {
+  executable = it.call.scene.host.linking.executable;
+  view = tables.view;
+  id = it.call.site.callee.id;
+  function = it.call.function;
+  context = it.context;
+}
+
+-- No store reaches it, so it stays.
+pub record IsLoaded (world : World) (at n : ℕ) : Type 0 where
+  pub is_low : (0 < at) × (at + 8 ≤ 2 ^ 47) × n < 2 ^ 64
+  pub can_read : CanRead world at 8
+  pub is_fixed : (i : ℕ) → i < 8 → can_write (perm_of world.memory (at + i)) ≡ false
+  pub has_word : load_bytes world.memory.at 8 at ≡ n
+
+pub record IsSeen (cache : Cache) (world : World) : Type 0 where
+  pub are_tables : AreTables cache.executable cache.view
+  pub word : (at n : ℕ) → cache.view.word at ≡ some n → IsLoaded world at n
+  pub are_bytes : AreBytes world.memory.at
+  pub is_declared : declared cache ≡ cache.context.declarations
+  pub is_for_x86 : (declared cache).target ≡ x86_64
+
+abbrev pub IsLaidOut : Cache → (table : ℕ) → Concrete → Type 0
+IsLaidOut cache = Prepared.IsLaidOut cache.executable cache.view
+
+abbrev pub IsNamed : Concrete → Type 0
+IsNamed ty = (id : TypeId) × (arguments : GenericArgs) × (ty ≡ instance_of id arguments)
+
+-- The function's table has a word for each thing that was asked so far.
+abbrev pub Covers : Cache → Slots → Type 0
+Covers cache slots =
+    (request : Request) (offset : ℤ)
+    → Asks slots request offset
+    → (home : Home) × IsAsked cache.executable cache.id home request
+      × (offset ≡ offset_of (eqb cache.function.generics.parameter_count 0) home)
+      × index_of home < 2 ^ 24
+
+-- A value in memory, and its type's table.
+pub record IsValueAt (cache : Cache) (regs : Regs) (pointer table : Word) (address : ℕ)
+    (ty : Concrete) : Type 0 where
+  pub is_address : operand regs pointer ≡ address % 2 ^ 64
+  pub is_laid_out : IsLaidOut cache (operand regs table) ty
+
+pub record IsAt (cache : Cache) (regs : Regs) (it : Located) (address : ℕ) (ty : Concrete)
+    : Type 0 where
+  pub value : IsValueAt cache regs it.pointer it.table address ty
+  pub has_term : lookup cache.context.environment it.term ≡ some ty
+  pub is_named : it.is_named ≡ true → IsNamed ty
+  pub own :
+      IsInstance cache.executable cache.view
+        (operand regs it.own)
+        cache.id cache.function cache.context
+
+pub record IsThere (builder : Builder) (it : Located) : Type 0 where
+  pub pointer : is_earlier (count builder) it.pointer ≡ true
+  pub table : is_earlier (count builder) it.table ≡ true
+  pub own : is_earlier (count builder) it.own ≡ true
+
+pub record PointsAt (old new : Builder) (pointer : Word) (result : Addr) : Type 0 where
+  pub computes : AddressesIn old new result λ _ regs. operand regs pointer
+  pub is_early : is_earlier (count old) pointer ≡ true
+  pub is_there : is_earlier_address (count new) result ≡ true
+  pub is_based : is_based result ≡ true
+
+-- The code runs if some question fits the state, and then it answers each one that does.
+mod _ (old new : Builder) {Question : Type 0} (Fits : Question → World → Regs → Type 0) where
+  abbrev pub Answers : (Gives : Question → World → Regs → Type 0) → Type 0
+  Answers Gives =
+      ComputesWhen old new (λ world regs. (it : Question) × Fits it world regs)
+        λ world regs. (it : Question) → Fits it world regs → Gives it world regs
+
+  abbrev pub Replies : (Gives : Question → Regs → Type 0) → Type 0
+  Replies Gives =
+      Reckons old new (λ _. false) (λ world regs. (it : Question) × Fits it world regs)
+        λ world regs new_regs. (it : Question) → Fits it world regs → Gives it new_regs
+
+-- What a path of fields leads to.
+pub record Member : Type 0 where
+  pub cache : Cache
+  pub address : ℕ
+  pub whole : Concrete
+  pub offset : ℕ
+  pub ty : Concrete
+
+pub record IsMember (whole : Located) (slots : Slots) (path : FieldPath) (it : Member)
+    (world : World) (regs : Regs) : Type 0 where
+  pub is_seen : IsSeen it.cache world
+  pub is_at : IsAt it.cache regs whole it.address it.whole
+  pub covers : Covers it.cache slots
+  pub is_found : along (declared it.cache) path it.whole ≡ some (it.offset, it.ty)
+
+abbrev pub size_of : Member → ℕ
+size_of it = type_size (declared it.cache) it.ty
+
+pub record IsTableOf (table : Word) (it : Cache × Concrete) (world : World) (regs : Regs)
+    : Type 0 where
+  pub is_seen : IsSeen it.0 world
+  pub is_laid_out : IsLaidOut it.0 (operand regs table) it.1
+
+mod _ (old new : Builder) (result : Word) where
+  -- It is whatever the function's table has for the request.
+  abbrev pub LoadsAsked : Located → Slots → FieldPath → Request → Type 0
+  LoadsAsked whole slots path request = Replies old new (IsMember whole slots path) λ it regs.
+      Prepared.Answers it.cache.executable it.cache.view it.cache.context.environment
+        (operand regs result) request
+
+  abbrev pub FindsOffset : Located → Slots → FieldPath → Type 0
+  FindsOffset whole slots path =
+      Replies old new (IsMember whole slots path) λ it regs. operand regs result ≡ it.offset
+
+  abbrev pub FindsType : Located → Slots → FieldPath → Type 0
+  FindsType whole slots path =
+      Replies old new (IsMember whole slots path)
+        λ it regs. IsLaidOut it.cache (operand regs result) it.ty
+
+  abbrev pub Skips : Located → Slots → FieldPath → (pointer steps : Word) → Type 0
+  Skips whole slots path pointer steps = Replies old new (IsMember whole slots path) λ it regs.
+      operand regs result
+      ≡ (operand regs pointer + operand regs steps * size_of it % 2 ^ 64) % 2 ^ 64
+
+  abbrev pub FindsNeighbor : (pointer table steps : Word) → Type 0
+  FindsNeighbor pointer table steps =
+      Answers old new (IsTableOf table) λ (it : Cache × Concrete) _ regs.
+        operand regs result
+        ≡ (operand regs pointer + operand regs steps * type_size (declared it.0) it.1 % 2 ^ 64)
+          % 2 ^ 64

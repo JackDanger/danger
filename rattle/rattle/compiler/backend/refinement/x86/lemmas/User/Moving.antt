@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory still matches when pages move, and take their frames and buffered stores with them.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.x86_processor.specs.Lemmas.User.Matches use
+    AreValid, BufferMatches, IsStoreFor, MemoryMatches, Pages, both_empty, leftover, place_of,
+    same_store
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, Patch, Store, after_move, moved_memory, moved_store, no_patch, patched, through
+from RattleThreads.Machine use code_bytes
+from X86.Base.Address use Bytes-loc, byteAfter
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, ◌∈◌
+from X86.Machine.Memory use BufferEntry, BufferEntry-bytes, Memory, eqAgent
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (source target : Range) where
+  abbrev pub new_address : (address : ℕ) → ℕ
+  new_address address =
+      cond (in_range source address) (target.start + (address - source.start)) address
+
+  abbrev pub old_address : (address : ℕ) → ℕ
+  old_address address =
+      cond (in_range target address) (source.start + (address - target.start)) address
+
+  abbrev pub is_gained : (address : ℕ) → Bool
+  is_gained address = in_range target address && leb source.size (address - target.start)
+
+  pub record HaveMoved (old new : Pages) : Type 0 where
+    pub same_image : new.image ≡ old.image
+    pub grows : source.size ≤ target.size
+    pub was_writable :
+        (address : ℕ) → in_range source address ≡ true → old.is_writable address ≡ true
+    pub was_free : (address : ℕ)
+        → old.is_present address ≡ true
+        → in_range target address ≡ true
+        → in_range source address ≡ true
+    pub is_carried : (address : ℕ)
+        → old.is_present address ≡ true
+        → (place_of new (new_address address) ≡ place_of old address)
+          × (old.is_writable address ≡ true → new.is_writable (new_address address) ≡ true)
+    pub has_origin : (address : ℕ)
+        → new.is_present address ≡ true
+        → is_gained address ≡ false
+        → (old.is_present (old_address address) ≡ true)
+          × (new_address (old_address address) ≡ address)
+    pub was_spare : (address : ℕ)
+        → is_gained address ≡ true
+        → old.is_spare (new.frame_of (address / 4096)) ≡ true
+    pub fewer_spare : (frame : ℕ) → new.is_spare frame ≡ true → old.is_spare frame ≡ true
+
+  stays_empty : after_move source target none no_patch ≡ no_patch
+  stays_empty = λ i address. each address i
+    where
+      each : (address : ℕ) → after_move source target none no_patch address ≡ none
+      each _ = grind_qf
+
+  was_written : (patch : Patch) (address : ℕ)
+      → is_some (after_move source target none patch address) ≡ true
+      → (patch (old_address address) ≡ after_move source target none patch address)
+        × (new_address (old_address address) ≡ address)
+  was_written _ _ written = (grind_qf only written, grind_qf only written)
+
+mod _ {source target : Range} {old new : Pages} (moved : HaveMoved source target old new) where
+  pub moves_along : {A : Type 0} (blank : A) (table : ℕ → A) (address : ℕ)
+      → old.is_present address ≡ true
+      → after_move source target blank table (new_address source target address) ≡ table address
+  moves_along _ _ address present = grind_qf only (moved.grows, moved.was_free address present)
+
+  pub is_still_seen : (address : ℕ)
+      → old.is_present address ≡ true
+      → (queue : List Store) (before after : ℕ → ℕ)
+      → after (new_address source target address) ≡ before address
+      → through (map (moved_store source target) queue) after (new_address source target address)
+        ≡ through queue before address
+  is_still_seen _ _ [] _ _ same = same
+  is_still_seen address present (first ∷ rest) before after same =
+      is_still_seen address present rest (patched first.patch before)
+        (patched (moved_store source target first).patch after)
+        λ i. patched (λ _. moves_along none first.patch address present i) (λ _. same i) address
+
+  store_is_moved : {entry : BufferEntry} {it : Store}
+      → AreValid new
+      → IsStoreFor old entry it
+      → IsStoreFor new entry (moved_store source target it)
+  store_is_moved {entry} {it} valid right =
+      let kept : (address : ℕ)
+          → is_some ((moved_store source target it).patch address) ≡ true
+          → (place_of new address ≡ place_of old (old_address source target address))
+            × (new.is_writable address ≡ true) =
+        λ address written.
+          let origin = was_written source target it.patch address written in
+          let was = ap is_some origin.0 ∙ written in
+          let carried = moved.is_carried _ (right.patch.is_present _ was) in
+          (ap (place_of new) (sym origin.1) ∙ carried.0,
+            ap new.is_writable (sym origin.1) ∙ carried.1 (right.is_writable _ was)) in
+      record {
+        patch = record {
+          is_present =
+              λ address written. valid.writable_is_present address (kept address written).1;
+          has_all = λ place listed.
+              let found = right.patch.has_all place listed in
+              let present = right.patch.is_present found.0 found.2 in
+              (new_address source target found.0, (moved.is_carried found.0 present).0 ∙ found.1,
+                ap is_some (moves_along none it.patch found.0 present) ∙ found.2);
+          has_only = λ address byte written.
+              subst⁻¹
+                (λ place.
+                  place ∈ Bytes-loc (BufferEntry-bytes entry)
+                  × ((before : Byte)
+                      → toNat (byteAfter place before (BufferEntry-bytes entry)) ≡ byte))
+                (kept address (ap is_some written)).0
+                (right.patch.has_only _ byte
+                  ((was_written source target it.patch address (ap is_some written)).0 ∙ written));
+        };
+        is_writable = λ address written. (kept address written).1;
+        is_ordered = right.is_ordered;
+        is_unordered = right.is_unordered;
+      }
+
+  buffer_is_moved : {entries : List BufferEntry} {queue : List Store}
+      → AreValid new
+      → BufferMatches old entries queue
+      → BufferMatches new entries (map (moved_store source target) queue)
+  buffer_is_moved _ both_empty = both_empty
+  buffer_is_moved valid (same_store first rest) =
+      same_store (store_is_moved valid first) (buffer_is_moved valid rest)
+  buffer_is_moved {entries} valid (leftover {rest = queue} rest) =
+      subst⁻¹
+        (λ patch.
+          BufferMatches new entries
+            (record { patch = patch; is_unordered = true } ∷ map (moved_store source target) queue))
+        (stays_empty source target) (leftover (buffer_is_moved valid rest))
+
+  pub move_matches : {seat : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+      → AreValid old
+      → AreValid new
+      → MemoryMatches old seat real middle
+      → MemoryMatches new seat real (moved_memory source target middle)
+  move_matches {real} {middle} old_valid new_valid matches =
+      let code : (address byte : ℕ)
+          → code_bytes new.image address ≡ some byte
+          → (code_bytes old.image address ≡ some byte)
+            × (old.is_present address ≡ true)
+            × (address ≡ new_address source target address) =
+        λ address _ found.
+          let was = sym (ap (λ (it : Image). code_bytes it address) moved.same_image) ∙ found in
+          let constant = old_valid.image_is_constant address (ap is_some was) in
+          (was, constant.0, grind_qf only (constant.1, moved.was_writable address)) in
+      let ram = after_move source target 0 middle.ram in
+      record {
+        ram = λ address present.
+            by_test (is_gained source target address)
+              (λ gained.
+                let frame : place_of new address / 4096 ≡ new.frame_of (address / 4096) = omega in
+                let is_zero : 0 ≡ ram address = grind_qf only gained in
+                matches.spare_frames (place_of new address)
+                  (ap old.is_spare frame ∙ moved.was_spare address gained)
+                ∙ is_zero)
+              λ kept.
+                let (was, same) = moved.has_origin address present kept in
+                ap (λ it. toNat (Table.get real.contents it))
+                  (ap (place_of new) (sym same) ∙ (moved.is_carried _ was).0)
+                ∙ matches.ram _ was
+                ∙ sym (moves_along 0 middle.ram _ was)
+                ∙ ap ram same;
+        has_image = λ address byte found.
+            let it = code address byte found in
+            ap ram it.2
+            ∙ moves_along 0 middle.ram address it.1
+            ∙ matches.has_image address byte it.0;
+        copies = λ agent own held copy inside address byte found here.
+            let it = code address byte found in
+            matches.copies agent own held copy inside address byte it.0
+              (sym (ap (place_of new) it.2 ∙ (moved.is_carried address it.1).0) ∙ here);
+        one_seat = matches.one_seat;
+        buffers = λ slot id seated. buffer_is_moved new_valid (matches.buffers slot id seated);
+        drained = λ slot id seated empty.
+            ap (map (moved_store source target)) (matches.drained slot id seated empty);
+        free_slots = matches.free_slots;
+        devices = matches.devices;
+        unseated = λ id nowhere. ap (map (moved_store source target)) (matches.unseated id nowhere);
+        spare_frames = λ it spare. matches.spare_frames it (moved.fewer_spare _ spare);
+      }

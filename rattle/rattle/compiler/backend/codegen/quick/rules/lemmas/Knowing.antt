@@ -1,0 +1,587 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run keeps what is known true.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Positions use label_fields, loop_fields, op_found, target_is_bound
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, calls, computed, copies, goes, meaning, move, reads, value, writes
+from Rattle.flat_ir.specs.Program use
+    IsLoop, IsShaped, Placement, Program, gives_value, is_jump_to, is_label, is_loop, never, op_at,
+    target
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Knowing use
+    Holds, IsDead, IsInformed, IsKnown, IsNeverSet, after_end, entered, further, is_landing,
+    is_set_of, joined, kept, unreached, was_read, was_set
+from Rattle.flat_rules.specs.Lemmas.Sound use are_before, given_value, same_value
+from Rattle.flat_rules.specs.Lemmas.Stepping use
+    AreSame, Changes, Gives, Loops, Makes, Sets, ends, gives, jumps, loops, move_makes, passes,
+    sets, waits
+from Rattle.flat_stages.specs.Building use IsSound, OnlyAdds, falls_through, is_quiet
+from Rattle.wide_run.specs.Run use Junk
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Proofs.Options use only_if_found
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Nothing is asked of a run that gives up.
+abbrev pub Onward : Move → (State → Type 0) → Type 0
+Onward (goes next) Then = (junk : Junk) → Then (next junk)
+Onward (reads _ _ next) Then = (bits : ℕ) (later : State) → next bits ≡ some later → Then later
+Onward (writes _ _ _ later) Then = Then later
+Onward (copies _ _ _ later) Then = Then later
+Onward (calls number _ next) Then = ¬ (number ≡ never) → (results : List ℕ) → Then (next results)
+Onward _ _ = Unit
+
+set_fields : (variable : ℕ) (op : Op)
+    → is_set_of variable op ≡ true
+    → (op.kind ≡ Kind.Set) × (op.c ≡ variable)
+set_fields _ record { kind = Kind.Set; .. } is_it = (refl, grind_qf only is_it)
+set_fields _ _ never_so = absurd (cc only never_so)
+
+jump_fields : (label : ℕ) (op : Op)
+    → is_jump_to label op ≡ true
+    → ((op.kind ≡ Kind.Jump) ⊎ (op.kind ≡ Kind.Branch)) × (op.c ≡ label)
+jump_fields _ record { kind = Kind.Jump; .. } is_it = (inl refl, grind_qf only is_it)
+jump_fields _ record { kind = Kind.Branch; .. } is_it = (inr refl, grind_qf only is_it)
+jump_fields _ _ never_so = absurd (cc only never_so)
+
+quiet_fields : (op : Op) → is_quiet op ≡ true → (falls_through op ≡ true) × ¬ (op.kind ≡ Kind.Loop)
+quiet_fields record { kind = Kind.Jump; .. } never_so = absurd (cc only never_so)
+quiet_fields record { kind = Kind.Return; .. } never_so = absurd (cc only never_so)
+quiet_fields record { kind = Kind.Unreachable; .. } never_so = absurd (cc only never_so)
+quiet_fields record { kind = Kind.Call; .. } never_so = absurd (cc only never_so)
+quiet_fields record { kind = Kind.Loop; .. } never_so = absurd (cc only never_so)
+quiet_fields _ _ = (refl, λ other. cc only other)
+
+mod _ (program : Program) where
+  -- ## What can be known just after an operation
+
+  not_dead_after : (position : ℕ)
+      → falls_through (op_at program position) ≡ true
+      → ¬ (IsDead program position) ⊎ (is_landing (op_at program position) ≡ true)
+      → ¬ (IsDead program (suc position))
+  not_dead_after _ falls _ (after_end stops) = cc only (falls, stops)
+  not_dead_after _ _ (inl is_live) (further dead _) = is_live dead
+  not_dead_after _ _ (inr lands) (further _ other) = cc only (lands, other)
+
+  known_in_loop : (variable known start : ℕ)
+      → (op_at program start).kind ≡ Kind.Loop
+      → IsKnown program variable known (suc start)
+      → IsKnown program variable known start × known < start × IsNeverSet program variable start
+  known_in_loop _ _ start loop (unreached dead) =
+      absurd (not_dead_after start (rw loop) (inr (rw loop)) dead)
+  known_in_loop variable _ start loop (was_set is_set _) =
+      absurd (cc only (loop, (set_fields variable (op_at program start) is_set).0))
+  known_in_loop _ _ _ loop (was_read is_get) = absurd (cc only (loop, is_get.0))
+  known_in_loop _ _ _ loop (kept _ _ other) = absurd (cc only (rw loop at other))
+  known_in_loop _ _ _ loop (joined label _ _) = absurd (cc only (loop, label))
+  known_in_loop _ _ _ _ (entered _ earlier (below, never_set)) = (earlier, below, never_set)
+
+  known_at_label : (variable known position from : ℕ)
+      → (op_at program position).kind ≡ Kind.Label
+      → is_jump_to (op_at program position).c (op_at program from) ≡ true
+      → IsKnown program variable known (suc position)
+      → IsKnown program variable known from
+  known_at_label _ _ position _ label _ (unreached dead) =
+      absurd (not_dead_after position (rw label) (inr (rw label)) dead)
+  known_at_label variable _ position _ label _ (was_set is_set _) =
+      absurd (cc only (label, (set_fields variable (op_at program position) is_set).0))
+  known_at_label _ _ _ _ label _ (was_read is_get) = absurd (cc only (label, is_get.0))
+  known_at_label _ _ _ _ label _ (kept _ _ other) = absurd (cc only (rw label at other))
+  known_at_label _ _ _ from _ is_jump (joined _ _ each) = each from is_jump
+  known_at_label _ _ _ _ label _ (entered loop _ _) = absurd (cc only (label, loop))
+
+  -- ## Across quiet operations
+
+  abbrev pub AreQuiet : (from to : ℕ) → Type 0
+  AreQuiet from to =
+      (position : ℕ) → from ≤ position → position < to → is_quiet (op_at program position) ≡ true
+
+  dead_before : (position : ℕ)
+      → is_quiet (op_at program position) ≡ true
+      → IsDead program (suc position)
+      → IsDead program position
+  dead_before position quiet (after_end stops) =
+      absurd (cc only (stops, (quiet_fields (op_at program position) quiet).0))
+  dead_before _ _ (further dead _) = dead
+
+  known_before : (variable known position : ℕ)
+      → is_quiet (op_at program position) ≡ true
+      → IsKnown program variable known (suc position)
+      → IsKnown program variable known position
+  known_before _ _ position quiet (unreached dead) = unreached (dead_before position quiet dead)
+  known_before variable _ position quiet (was_set is_set _) =
+      absurd (cc only (rw (set_fields variable (op_at program position) is_set).0 at quiet))
+  known_before _ _ _ quiet (was_read is_get) = absurd (cc only (rw is_get.0 at quiet))
+  known_before _ _ _ _ (kept earlier _ _) = earlier
+  known_before _ _ _ _ (joined _ earlier _) = earlier
+  known_before _ _ _ _ (entered _ earlier _) = earlier
+
+  goes_back : (Holds : ℕ → Type 0) (from count : ℕ)
+      → ((position : ℕ)
+          → is_quiet (op_at program position) ≡ true
+          → Holds (suc position)
+          → Holds position)
+      → AreQuiet from (from + count)
+      → Holds (from + count)
+      → Holds from
+  goes_back Holds from zero _ _ holds = subst Holds (omega only) holds
+  goes_back Holds from (suc count) back quiet holds =
+      goes_back Holds from count back
+        (λ position above below. quiet position above (omega only below))
+        (back (from + count) (quiet _ (omega only) (omega only)) (subst Holds (omega only) holds))
+
+mod _ (program : Program) (placement : Placement) (symbol : ℕ → ℕ)
+    (is_shaped : IsShaped program) where
+  pub starts_informed : (base : ℕ) (words : List ℕ) (junk : Junk)
+      → IsInformed program placement ((meaning program placement).enter base words junk)
+  starts_informed _ _ _ = record {
+    here = λ _ _. elim [ unreached dead ↦ elim dead [ ] ];
+    are_earlier = λ _ _. elim [ unreached dead ↦ elim dead [ ] ];
+    is_live = elim [ ];
+    in_loops = λ _ _ _ _ _ _ inside _. absurd (omega only inside);
+  }
+
+  set_reads_earlier : (variable position : ℕ)
+      → is_set_of variable (op_at program position) ≡ true
+      → (op_at program position).a < position
+  set_reads_earlier _ zero is_set =
+      absurd (cc only (rw (op_found program 0 _ is_shaped.starts_with_any) at is_set))
+  set_reads_earlier _ (suc position) _ =
+      (is_shaped.operands_come_first (suc position) (omega only)).0.0
+
+  still_holds : (old new : State) (variable known : ℕ)
+      → AreSame old new
+      → Holds program placement old variable known
+      → Holds program placement new variable known
+  still_holds old new variable known same holds =
+      same_value program placement symbol old new known same.base
+        (ap (λ all. all known) same.values)
+      ∙ holds
+      ∙ ap (λ all. some (all variable)) (sym same.variables)
+
+  mod _ (now : State) (is_sound : IsSound program placement symbol now)
+      (is_informed : IsInformed program placement now) where
+    abbrev op : Op
+    op = op_at program now.position
+
+    stays : (later : State)
+        → later.position ≡ now.position
+        → AreSame now later
+        → IsInformed program placement later
+    stays later here same = record {
+      here = λ variable known is_known.
+          still_holds now later variable known same
+            (is_informed.here variable known (rw here at is_known));
+      are_earlier = rw here is_informed.are_earlier;
+      is_live = rw here is_informed.is_live;
+      in_loops = λ label start end variable known is_it inside is_known.
+          still_holds now later variable known same (
+            is_informed.in_loops label start end variable known is_it (rw here at inside) is_known);
+    }
+
+    -- The step keeps what it doesn't set, and learns what it sets or reads.
+    falls : (later : State)
+        → (later.position ≡ suc now.position) × (falls_through op ≡ true)
+        → ((variable known : ℕ)
+            → is_set_of variable op ≡ false
+            → (op.kind ≡ Kind.Loop → known < now.position)
+            → Holds program placement now variable known
+            → Holds program placement later variable known)
+        → (op.kind ≡ Kind.Set → Holds program placement later op.c op.a)
+        → (op.kind ≡ Kind.Get → Holds program placement later op.c now.position)
+        → IsInformed program placement later
+    falls later (next, falls_on) keeps learns_set learns_read = record {
+      here = λ variable known is_known. after variable known (rw next at is_known);
+      are_earlier = λ variable known is_known.
+          rw next (earlier_after variable known _ (rw next at is_known) refl);
+      is_live = rw next is_live;
+      in_loops = λ label start end variable known is_it inside is_known.
+          by_test (eqb start now.position)
+            (λ is_here.
+              let same : start ≡ now.position = grind_qf only is_here in
+              after variable known (rw same at is_known))
+            λ earlier.
+              let around : (start < now.position) × (now.position ≤ end) =
+                grind_qf only (earlier, inside, next) in
+              let (_, below, never_set) =
+                known_in_loop program variable known start
+                  (loop_fields label (op_at program start) is_it.starts).0 is_known in
+              keeps variable known
+                (never_set label start end now.position is_it (omega only around))
+                (λ _. omega only (below, around))
+                (is_informed.in_loops label start end variable known is_it around is_known);
+    }
+      where
+        is_live : ¬ (IsDead program (suc now.position))
+        is_live = not_dead_after program now.position falls_on (inl is_informed.is_live)
+
+        known_after : (variable known position : ℕ)
+            → IsKnown program variable known position
+            → position ≡ suc now.position
+            → Holds program placement later variable known
+        known_after _ _ _ (unreached dead) same = absurd (is_live (rw same at dead))
+        known_after variable known _ (was_set {position} is_set is_value) same =
+            let here : position ≡ now.position = omega only same in
+            let (kind, own) = set_fields variable op (rw here at is_set) in
+            rw (← own, ← is_value, here) (learns_set kind)
+        known_after variable known _ (was_read is_get) same =
+            let here : known ≡ now.position = omega only same in
+            let (kind, own) = rw here at is_get in rw (← own, here) (learns_read kind)
+        known_after variable known _ (kept {position} earlier other passes_by) same =
+            let here : position ≡ now.position = omega only same in
+            keeps variable known (rw here at other)
+              (λ loop. absurd (cc only (rw (here, loop) at passes_by)))
+              (is_informed.here variable known (rw here at earlier))
+        known_after variable known _ (joined {position} label earlier _) same =
+            let here : position ≡ now.position = omega only same in
+            let kind : op.kind ≡ Kind.Label = rw here at label in
+            keeps variable known (rw kind) (λ loop. absurd (cc only (loop, kind)))
+              (is_informed.here variable known (rw here at earlier))
+        known_after variable known _ (entered {position} loop earlier (below, _)) same =
+            let here : position ≡ now.position = omega only same in
+            let kind : op.kind ≡ Kind.Loop = rw here at loop in
+            keeps variable known (rw kind) (λ _. omega only (below, here))
+              (is_informed.here variable known (rw here at earlier))
+
+        earlier_after : (variable known position : ℕ)
+            → IsKnown program variable known position
+            → position ≡ suc now.position
+            → known < suc now.position
+        earlier_after _ _ _ (unreached dead) same = absurd (is_live (rw same at dead))
+        earlier_after variable _ _ (was_set {position} is_set is_value) same =
+            omega only (same, is_value, set_reads_earlier variable position is_set)
+        earlier_after _ _ _ (was_read _) same = omega only same
+        earlier_after variable known _ (kept {position} earlier _ _) same =
+            let here : position ≡ now.position = omega only same in
+            omega only (is_informed.are_earlier variable known (rw here at earlier))
+        earlier_after variable known _ (joined {position} _ earlier _) same =
+            let here : position ≡ now.position = omega only same in
+            omega only (is_informed.are_earlier variable known (rw here at earlier))
+        earlier_after _ _ _ (entered _ _ (below, _)) same = omega only (below, same)
+
+        after : (variable known : ℕ)
+            → IsKnown program variable known (suc now.position)
+            → Holds program placement later variable known
+        after variable known is_known = known_after variable known _ is_known refl
+
+    passes_on : (later : State)
+        → (later.position ≡ suc now.position) × (falls_through op ≡ true)
+        → ¬ (op.kind ≡ Kind.Set) × ¬ (op.kind ≡ Kind.Get)
+        → AreSame now later
+        → IsInformed program placement later
+    passes_on later next (no_set, no_get) same =
+        falls later next (λ variable known _ _. still_holds now later variable known same)
+          (λ kind. absurd (no_set kind)) λ kind. absurd (no_get kind)
+
+    own_value : (state : State)
+        → gives_value op.kind ≡ true
+        → value program placement state now.position ≡ state.values now.position
+    own_value state = given_value program placement symbol is_shaped state now.position
+
+    read_word : (word : Word)
+        → op.kind ≡ Kind.Get
+        → computed program placement now symbol op ≡ some word
+        → now.variables op.c ≡ word
+    unfolding computed
+    read_word _ kind found =
+        (only_if_found (eqb op.class (cond (program.is_float op.c) 16 8)) _ (rw kind at found)).1
+
+    still_there : (later : State) (known : ℕ) (word : Word)
+        → Gives program placement symbol now later
+        → value program placement now known ≡ some word
+        → value program placement later known ≡ some word
+    still_there later known word it found =
+        by_test (eqb known now.position)
+          (λ is_here.
+            let same : known ≡ now.position = grind_qf only is_here in
+            let earlier =
+              are_before program placement symbol is_shaped now is_sound
+                λ loop. cc only (rw loop at it.gives_value) in
+            absurd (
+              omega only (same,
+                earlier now.position word (sym (own_value now it.gives_value) ∙ rw same at found))))
+          λ other.
+            same_value program placement symbol now later known it.base (rw (it.values, other))
+            ∙ found
+
+    after_giving : (later : State)
+        → (later.position ≡ suc now.position) × (falls_through op ≡ true)
+        → Gives program placement symbol now later
+        → IsInformed program placement later
+    after_giving later next it =
+        falls later next
+          (λ variable known _ _ holds.
+            still_there later known _ it holds ∙ ap (λ all. some (all variable)) (sym it.variables))
+          (λ kind. absurd (cc only (rw kind at it.gives_value)))
+          λ kind.
+            let own : eqb now.position now.position ≡ true = grind_qf only in
+            own_value later it.gives_value
+            ∙ rw (it.values, own, it.variables)
+                (ap some (sym (read_word it.word kind (it.is_computed (inr (inl kind))))))
+
+    after_setting : (later : State)
+        → (later.position ≡ suc now.position) × (falls_through op ≡ true)
+        → Sets program placement symbol now later
+        → IsInformed program placement later
+    after_setting later next it =
+        let same = λ (known : ℕ).
+          same_value program placement symbol now later known it.base
+            (ap (λ all. all known) it.values) in
+        falls later next
+          (λ variable known other _ holds.
+            let differs : eqb variable op.c ≡ false = grind_qf only (rw it.is_set at other) in
+            same known ∙ holds ∙ rw (it.variables, differs))
+          (λ _.
+            let own : eqb op.c op.c ≡ true = grind_qf only in
+            same op.a ∙ it.is_value ∙ rw (it.variables, own))
+          λ kind. absurd (cc only (kind, it.is_set))
+
+    after_looping : (start later : State) (variable known : ℕ)
+        → Loops program placement symbol start later
+        → known < start.position
+        → Holds program placement start variable known
+        → Holds program placement later variable known
+    after_looping start later variable known it below holds =
+        let early : ltb known start.position ≡ true = grind_qf only below in
+        same_value program placement symbol start later known it.base (rw (it.values, early))
+        ∙ holds
+        ∙ ap (λ all. some (all variable)) (sym it.variables)
+
+    abbrev Falls : State → Type 0
+    Falls later =
+        (later.position ≡ now.position)
+          ⊎ ((later.position ≡ suc now.position) × (falls_through op ≡ true))
+        → IsInformed program placement later
+
+    pub still_informed : (later : State) → Changes program placement symbol now later → Falls later
+    still_informed later (waits _ here same) _ = stays later here same
+    still_informed later (passes (passing, falls_on) next same) _ =
+        passes_on later (next, falls_on)
+          (λ kind. cc only (rw kind at passing), λ kind. cc only (rw kind at passing)) same
+    still_informed later (jumps _ _ same) (inl here) = stays later here same
+    still_informed later (jumps is_jump _ same) (inr next) =
+        passes_on later next
+          (λ kind. cc only (rw kind at is_jump), λ kind. cc only (rw kind at is_jump)) same
+    still_informed later (ends _ _ same) (inl here) = stays later here same
+    still_informed _ (ends (_, stops) _ _) (inr (_, falls_on)) = absurd (cc only (stops, falls_on))
+    still_informed later (gives _ it) (inr next) = after_giving later next it
+    still_informed later (sets _ it) (inr next) = after_setting later next it
+    still_informed later (loops _ it) (inr next) =
+        falls later next
+          (λ variable known _ below. after_looping now later variable known it (below it.is_loop))
+          (λ kind. absurd (cc only (kind, it.is_loop))) λ kind. absurd (cc only (kind, it.is_loop))
+    still_informed _ (gives next _) (inl here) = absurd (omega only (next, here))
+    still_informed _ (sets next _) (inl here) = absurd (omega only (next, here))
+    still_informed _ (loops next _) (inl here) = absurd (omega only (next, here))
+
+    onward : (it : Move) → Makes program placement symbol now it → Onward it Falls
+    onward (goes _) makes = λ junk. still_informed _ (makes junk)
+    onward (reads _ _ _) makes = λ bits later found. still_informed later (makes bits later found)
+    onward (writes _ _ _ later) makes = still_informed later makes
+    onward (copies _ _ _ later) makes = still_informed later makes
+    onward (calls _ _ _) makes = λ is_other results. elim (makes results) [
+      | inl (is_never, _, _) ↦ absurd (is_other is_never)
+      | inr changes ↦ still_informed _ changes
+    ]
+    onward _ _ = tt
+
+    pub falls_informed : Onward (move program placement now symbol) λ later.
+        (later.position ≡ now.position)
+          ⊎ ((later.position ≡ suc now.position)
+              × (falls_through (op_at program now.position) ≡ true))
+        → IsInformed program placement later
+    falls_informed = onward _ (move_makes program placement symbol now)
+
+    changes_to : (from to : State)
+        → move program placement from symbol ≡ goes (λ _. to)
+        → Changes program placement symbol from to
+    changes_to from _ is_move =
+        subst (Makes program placement symbol from) is_move
+          (move_makes program placement symbol from) λ _. 0
+
+    jump_changes_nothing : (label : ℕ) (landed : State)
+        → is_jump_to label op ≡ true
+        → Changes program placement symbol now landed
+        → AreSame now landed
+    jump_changes_nothing _ _ _ (waits _ _ same) = same
+    jump_changes_nothing _ _ _ (passes _ _ same) = same
+    jump_changes_nothing _ _ _ (jumps _ _ same) = same
+    jump_changes_nothing _ _ _ (ends _ _ same) = same
+    jump_changes_nothing label _ is_jump (gives _ it) =
+        absurd (elim (jump_fields label op is_jump).0 [
+          | inl kind ↦ cc only (rw kind at it.gives_value)
+          | inr kind ↦ cc only (rw kind at it.gives_value)
+        ])
+    jump_changes_nothing _ _ is_jump (sets _ it) = absurd (cc only (rw it.is_set at is_jump))
+    jump_changes_nothing _ _ is_jump (loops _ it) = absurd (cc only (rw it.is_loop at is_jump))
+
+    mod _ (label : ℕ) (landed later : State) (is_jump : is_jump_to label op ≡ true)
+        (same : AreSame now landed) where
+      lands_on_label :
+          now.position < landed.position
+          → is_label label (op_at program landed.position) ≡ true
+          → Changes program placement symbol landed later
+          → IsInformed program placement later
+      lands_on_label forward binds changes =
+          let (kind, own) = label_fields label (op_at program landed.position) binds in
+          let (next, still) = past kind changes in
+          let at_jump =
+            λ (variable known : ℕ) (is_known : IsKnown program variable known later.position).
+              known_at_label program variable known landed.position now.position kind
+                (rw own is_jump) (rw next at is_known) in
+          let holds = λ (variable known : ℕ) (was : Holds program placement now variable known).
+            still_holds landed later variable known still
+              (still_holds now landed variable known same was) in
+          record {
+            here = λ variable known is_known.
+                holds variable known
+                  (is_informed.here variable known (at_jump variable known is_known));
+            are_earlier = λ variable known is_known. omega only (forward, next,
+                is_informed.are_earlier variable known (at_jump variable known is_known));
+            is_live = rw next (not_dead_after program landed.position (rw kind) (inr (rw kind)));
+            in_loops = λ outer start end variable known is_it inside is_known.
+                let loop = (loop_fields outer (op_at program start) is_it.starts).0 in
+                let other : ¬ (start ≡ landed.position) =
+                  λ is_here. cc only (kind, rw is_here at loop) in
+                let inner =
+                  is_shaped.loops_have_one_way_in outer start end label now.position landed.position
+                    is_it is_jump binds (omega only (other, inside, next)) in
+                holds variable known (
+                  is_informed.in_loops outer start end variable known is_it
+                    (inner, omega only (forward, inside, next)) is_known);
+          }
+        where
+          past :
+              (op_at program landed.position).kind ≡ Kind.Label
+              → Changes program placement symbol landed later
+              → (later.position ≡ suc landed.position) × AreSame landed later
+          past _ (passes _ next still) = (next, still)
+          past kind (waits may _ _) = absurd (cc only (rw kind at may))
+          past kind (jumps other _ _) = absurd (cc only (rw kind at other))
+          past kind (ends (other, _) _ _) = absurd (cc only (kind, other))
+          past kind (gives _ it) = absurd (cc only (rw kind at it.gives_value))
+          past kind (sets _ it) = absurd (cc only (kind, it.is_set))
+          past kind (loops _ it) = absurd (cc only (kind, it.is_loop))
+
+      lands_on_loop :
+          is_loop label (op_at program landed.position) ≡ true
+          → Changes program placement symbol landed later
+          → IsInformed program placement later
+      lands_on_loop binds changes =
+          let top = landed.position in
+          let kind = (loop_fields label (op_at program top) binds).0 in
+          let (next, it) = past kind changes in
+          let (bottom, own) = is_shaped.loops_end label top binds in
+          let within = is_shaped.jumps_stay_inside label top bottom now.position own is_jump in
+          let holds =
+            λ (outer start end variable known : ℕ) (is_it : IsLoop program outer start end)
+                (around : (start ≤ top) × (start < now.position) × (now.position ≤ end))
+                (is_known : IsKnown program variable known (suc start)).
+              let (_, below, _) =
+                known_in_loop program variable known start
+                  (loop_fields outer (op_at program start) is_it.starts).0 is_known in
+              after_looping landed later variable known it (omega only (below, around)) (
+                still_holds now landed variable known same (
+                  is_informed.in_loops outer start end variable known is_it (omega only around)
+                    is_known)) in
+          record {
+            here = λ variable known is_known.
+                holds label top bottom variable known own (omega only within) (rw next at is_known);
+            are_earlier = λ variable known is_known.
+                omega only
+                  (next, (known_in_loop program variable known top kind (rw next at is_known)).1);
+            is_live = rw next (not_dead_after program top (rw kind) (inr (rw kind)));
+            in_loops = λ outer start end variable known is_it inside is_known.
+                by_test (eqb start top)
+                  (λ is_here.
+                    let same_start : start ≡ top = grind_qf only is_here in
+                    holds label top bottom variable known own (omega only within)
+                      (rw same_start at is_known))
+                  λ earlier.
+                    let above : start < top = grind_qf only (earlier, inside, next) in
+                    let nested =
+                      is_shaped.loops_nest outer label start end top bottom is_it own above in
+                    holds outer start end variable known is_it
+                      (omega only (above, nested, within, inside, next)) is_known;
+          }
+        where
+          past :
+              (op_at program landed.position).kind ≡ Kind.Loop
+              → Changes program placement symbol landed later
+              → (later.position ≡ suc landed.position) × Loops program placement symbol landed later
+          past _ (loops next it) = (next, it)
+          past kind (waits may _ _) = absurd (cc only (rw kind at may))
+          past kind (passes (other, _) _ _) = absurd (cc only (rw kind at other))
+          past kind (jumps other _ _) = absurd (cc only (rw kind at other))
+          past kind (ends (other, _) _ _) = absurd (cc only (kind, other))
+          past kind (gives _ it) = absurd (cc only (rw kind at it.gives_value))
+          past kind (sets _ it) = absurd (cc only (kind, it.is_set))
+
+    -- A jump, and then the label or loop that it lands on.
+    pub lands_informed : (label : ℕ) (landed later : State)
+        → is_jump_to label (op_at program now.position) ≡ true
+        → target program now.position label ≡ some landed.position
+        → move program placement now symbol ≡ goes (λ _. landed)
+        → move program placement landed symbol ≡ goes (λ _. later)
+        → IsInformed program placement later
+    lands_informed label landed later is_jump lands jumps_there goes_on =
+        let same = jump_changes_nothing label landed is_jump (changes_to now landed jumps_there) in
+        let binds = target_is_bound program now.position label landed.position lands in
+        let changes = changes_to landed later goes_on in
+        by_test (ltb now.position landed.position)
+          (λ forward.
+            lands_on_label label landed later is_jump same (grind_qf only forward)
+              (rw forward at binds) changes)
+          λ back. lands_on_loop label landed later is_jump same (rw back at binds) changes
+
+  -- What only adds values, over quiet operations, keeps what is known.
+  pub adds_informed : (now later : State)
+      → IsInformed program placement now
+      → OnlyAdds program placement symbol now later
+      → now.position ≤ later.position × AreQuiet program now.position later.position
+      → IsInformed program placement later
+  adds_informed now later is_informed adds (onward_only, quiet) =
+      let count = later.position - now.position in
+      let end : later.position ≡ now.position + count = omega only onward_only in
+      let known_now =
+        λ (variable known : ℕ) (is_known : IsKnown program variable known later.position).
+          goes_back program (IsKnown program variable known) now.position count
+            (known_before program variable known) (rw (← end) quiet)
+            (subst (IsKnown program variable known) end is_known) in
+      let holds =
+        λ (variable known : ℕ) (earlier : known < now.position)
+            (was : Holds program placement now variable known).
+          same_value program placement symbol now later known adds.frame.0
+            (adds.values known earlier)
+          ∙ was
+          ∙ ap (λ all. some (all variable)) (sym adds.variables.0) in
+      record {
+        here = λ variable known is_known.
+            let before = known_now variable known is_known in
+            holds variable known (is_informed.are_earlier variable known before)
+              (is_informed.here variable known before);
+        are_earlier = λ variable known is_known. omega only (onward_only,
+            is_informed.are_earlier variable known (known_now variable known is_known));
+        is_live = λ dead. is_informed.is_live (
+            goes_back program (IsDead program) now.position count (dead_before program)
+              (rw (← end) quiet) (subst (IsDead program) end dead));
+        in_loops = λ label start end variable known is_it inside is_known.
+            let loop = (loop_fields label (op_at program start) is_it.starts).0 in
+            let earlier : start < now.position =
+              by_test (ltb start now.position) (λ early. grind_qf only early)
+                λ late. absurd (
+                  (quiet_fields (op_at program start) (quiet start (grind_qf only late) inside.0)).1
+                    loop) in
+            let (_, below, _) = known_in_loop program variable known start loop is_known in
+            holds variable known (omega only (below, earlier)) (
+              is_informed.in_loops label start end variable known is_it
+                (earlier, omega only (inside, onward_only)) is_known);
+      }

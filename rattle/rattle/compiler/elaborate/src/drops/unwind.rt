@@ -1,0 +1,125 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use Has, Keeps };
+
+use crate::draft::{Cleanup, Draft};
+use crate::op::{Callee, Name, Op, Value};
+use crate::place::Place;
+use base::{ItemId, Span};
+use types::{Implementation, ItemKind, Items};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Unwinding {
+    unwound: ItemId,
+    resume: ItemId,
+    replace: Option<ItemId>,
+    pub(crate) in_tail: Option<ItemId>,
+}
+
+impl Unwinding {
+    pub fn find(items: &Items) -> Option<Unwinding> {
+        let module = ItemId::root("core").child("panicking").child("unwind");
+        let unwound = items.find_child(module, "unwound")?.id();
+        let resume = items.find_child(module, "resume")?.id();
+        let replace = items.find_child(ItemId::root("core").child("mem"), "replace").map(|item| item.id());
+        let in_tail = items
+            .find_child(module, "impl-Drop-for-InTail-T")
+            .or_else(|| {
+                items
+                    .find_child(module, "InTail")
+                    .and_then(|it| items.find_child(it.id(), "impl-Drop"))
+            })
+            .map(|it| it.id());
+        Some(Unwinding { unwound, resume, replace, in_tail })
+    }
+
+    pub fn replace(self) -> Option<ItemId> {
+        self.replace
+    }
+
+    pub fn may_unwind_from(self, items: &Items, callee: Callee) -> bool {
+        let id = match callee {
+            Callee::Item(id, _) | Callee::Written(id, _) | Callee::Default(id, _) => id,
+            Callee::Dyn(..) | Callee::Pointer(_) => return true,
+        };
+        if id == self.unwound || id == self.resume || id == types::location::caller_function() {
+            return false;
+        }
+        match items.find(id).map(|item| item.kind()) {
+            Some(ItemKind::Function(signature)) => !matches!(
+                signature.implementation(),
+                Implementation::Intrinsic(_) | Implementation::SystemCall(_) | Implementation::C(_)
+            ),
+            _ => true,
+        }
+    }
+}
+
+impl Draft {
+    pub fn may_write_unwind_check(&self) -> bool {
+        if !self.is_reachable() {
+            return false;
+        }
+        let depth = self.depth();
+        if self.first_finally(0, depth) < depth {
+            return false;
+        }
+        for at in 0..depth {
+            if let Some(scope) = self.scope_at(at)
+                && self
+                    .cleanups(scope)
+                    .iter()
+                    .any(|it| matches!(it, Cleanup::Release(_) | Cleanup::Waiting(_)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn unwind_cleanups(&self) -> Vec<Place> {
+        let mut out = Vec::new();
+        let depth = self.depth();
+        for at in (0..depth).rev() {
+            if let Some(scope) = self.scope_at(at) {
+                let cleanups = self.cleanups(scope);
+                for cleanup in cleanups.iter().rev() {
+                    if let Cleanup::Waiting(place) = *cleanup {
+                        out.push(place);
+                    }
+                }
+                for cleanup in cleanups.iter().rev() {
+                    if let Cleanup::Release(place) = *cleanup {
+                        out.push(place);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn write_unwind_check(
+        &mut self,
+        span: Span,
+        unwinding: Unwinding,
+        flag: Place,
+        landed: Place,
+        releases: &[Place],
+    )
+        requires { Has self.old flag × Has self.old landed }
+        ensures keeps { Keeps self.old self.new }
+    {
+        let types = self.add_types(&[]);
+        let operands = self.add_values(&[]);
+        self.push(span, Op::Call(flag, Callee::Item(unwinding.unwound, types), operands));
+        self.open(span, Name::None, Op::Branch(Value::Copy(flag)));
+        for &place in releases {
+            self.push(span, Op::Release(place));
+        }
+        self.push(span, Op::Call(landed, Callee::Item(unwinding.resume, types), operands));
+        self.push(span, Op::Unreachable);
+        self.otherwise(span);
+        self.close(span);
+    }
+}

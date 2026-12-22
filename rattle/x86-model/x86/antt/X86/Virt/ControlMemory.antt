@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Access by physical address, and the memory that a processor leases for its guests.
+use X86.Base.Address.{Bytes-loc, Loc, Loc-place, PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqList, eqNat, eqPair, false, id, modNat, mulNat,
+  subNat, true, !◌, ◌!=◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Guest.NestedEntry.{Paging-onApicAccessPage}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Machine.Request.{VirtReq}
+use X86.Machine.Request.Req.{load, store, virt}
+use X86.Sem.Access.{implicitRmw}
+use X86.Sem.Physical
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyUpTo, ask, lift, maySkip, parAll, pure, regs, stuck, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Virt.{Lease}
+use X86.Std.List
+use X86.Virt.Common.{Virt-persistVirt}
+
+unfoldable pub Virt-misusedIf : (b : Bool) → Sem Unit
+Virt-misusedIf b = when b (stuck Unmodelled.controlBlock)
+
+-- Bytes within one page of ordinary memory.
+unfoldable pub Virt-physical : (a : PAddr) (bytes : Nat) → Sem Loc
+Virt-physical a bytes = do
+  let onApic = Paging-onApicAccessPage (Regs-paging (← regs)) a
+  Virt-misusedIf
+      (onApic || pageBytes <ᵇ a % pageBytes + bytes || ! (← ask (virt (VirtReq.isRam a))))
+  pure (List.range' a bytes)
+
+unfoldable pub Virt-loadPhysical : (n : Nat) (a : PAddr) → Sem (Bits n)
+Virt-loadPhysical n a = do
+  lift (Physical.loadPiece n (record { offset = 0; loc = (← Virt-physical a (n / 8)) }))
+
+unfoldable pub Virt-storePhysical : {n : Nat} (a : PAddr) (v : Bits n) → Sem Unit
+Virt-storePhysical {n} a v = do
+  lift (
+      Physical.storePiece StoreKind.plain v
+        (record { offset = 0; loc = (← Virt-physical a (n / 8)) }))
+
+-- Atomic, and need not wait for older stores. Returns the old value.
+unfoldable pub Virt-updatePhysical : {n : Nat} (a : PAddr) (f : Bits n → Bits n) → Sem (Bits n)
+Virt-updatePhysical {n} a f = do implicitRmw (← Virt-physical a (n / 8)) f
+
+unfoldable pub Virt-anyPart : (x : Lease) → Sem Loc
+Virt-anyPart x = do
+  skipped ← anyUpTo (x.size - 1)
+  Virt-physical (x.start + skipped) (← anyUpTo (x.size - skipped))
+
+unfoldable pub Virt-setLeases : (f : List Lease → List Lease) → Sem Unit
+Virt-setLeases f = Virt-persistVirt λ v. record v { leases = f v.leases }
+
+unfoldable pub Virt-release : (pages : List PAddr) → Sem Unit
+Virt-release pages =
+    Virt-setLeases (List.filter λ x. ! List.contains pages (x.start - x.start % pageBytes))
+
+-- Write any bytes to occupied memory, then remember any part of the lease. A store to any byte
+-- is then noticed in some run.
+unfoldable pub Virt-renew : (x : Lease) → Sem Unit
+Virt-renew x = do
+  when x.occupied do
+    loc ← Virt-anyPart x
+    ask (store StoreKind.plain (Loc-place loc (← anyBits (8 * List.length loc))))
+  loc ← Virt-anyPart x
+  let seen = Loc-place loc (← ask (load loc))
+  Virt-setLeases λ xs. record x { seen = seen } ∷ List.filter (λ y. y.start != x.start) xs
+
+unfoldable pub Virt-lease : (start : PAddr) (size : Nat) → Sem Unit
+Virt-lease start size =
+    Virt-renew (record { start = start; size = size; occupied = false; seen = [] })
+
+unfoldable pub Virt-occupy : (start : PAddr) (size : Nat) → Sem Unit
+Virt-occupy start size =
+    Virt-renew (record { start = start; size = size; occupied = true; seen = [] })
+
+-- What follows a store to leased memory is undefined. SDM 3C 27.11, APM 2 15.5.1.
+unfoldable pub Virt-checkLeases : Sem Unit
+Virt-checkLeases = do
+  Sem.forM
+      (λ x. do
+        Virt-misusedIf (Loc-place (Bytes-loc x.seen) (← ask (load (Bytes-loc x.seen))) != x.seen))
+      (← regs).virt.leases
+
+-- The leases may go unchecked, since loading them would hold back later loads.
+unfoldable pub Virt-mapBit : (map : Bits 64) (i : Nat) → Sem Bool
+Virt-mapBit map i = do
+  byte ← Virt-loadPhysical 8 (Bits.toNat map + i / 8)
+  maySkip Virt-checkLeases
+  pure (Bits.bit byte (i % 8))
+
+unfoldable pub Virt-anyMapBit : (map : Bits 64) (bits : List Nat) → Sem Bool
+Virt-anyMapBit map bits = do pure (List.any (← parAll (List.map (Virt-mapBit map) bits)) id)

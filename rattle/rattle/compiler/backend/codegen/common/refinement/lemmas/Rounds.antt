@@ -1,0 +1,261 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From any point, both sides move. If the target needs a byte that it doesn't hold yet, the source
+-- gets stuck on some run, and MIR goes ahead until it holds more.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Emitted use Performs
+from Rattle.o3_interface.specs.Frame use Scene, processor_of, space
+from Rattle.o3_interface.specs.Held use Held, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use
+    Follows, MirState, Soon, held_at, is_impossible, memory_at, mir_of
+from Rattle.o3_refinement.specs.Lemmas.Following use
+    Aim, Halves, IsPossible, IsTracked, Moment, OrDropped, Planned, Tracks, executes, follow,
+    is_not_dropped, memory_with, never_calls
+from Rattle.o3_refinement.specs.Lemmas.Plans use Plan, as_reaches
+from Rattle.o3_refinement.specs.Lemmas.Running use avoids_spills
+from Rattle.o3_refinement.specs.Lemmas.Stretches use
+    IsStop, StopsWithin, comes_to_stop, steps_with, stops_after_leading, ≼_refl
+from Rattle.o3_refinement.specs.Lemmas.Weight use weight, weight-le
+from Rattle.wide_run.specs.Lemmas.Endless use explains_after
+from Rattle.wide_run.specs.Run use
+    Act, Bytes, MayDo, MayDoLikewise, Mem, call, comes_now, go, ret, stuck
+from RattleFunction.Function use BothMoved, CallsThen
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Simulation use Reaches
+from RattleLemmas.Memory use unmapped
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, ◌≡◌
+
+by_cases : (test : Bool) → (test ≡ false) ⊎ (test ≡ true)
+by_cases false = inl refl
+by_cases true = inr refl
+
+mod _ {scene : Scene} (it : Halves scene)
+    (is_kept : (now : MirState) (point : it.points.At now)
+      → Follows it.frame it.source it.Done it.points false false now (it.points.Related point))
+    (origin : Moment it) where
+  abbrev pub Round : Moment it → Type 0
+  Round now =
+      it.Done now
+      ⊎ (BothMoved (processor_of scene) scene.host.setting origin now
+          × (Planned it now ⊎ CallsThen (processor_of scene) scene.host.setting (Planned it) now))
+
+  ends_round : (now : Moment it)
+      → origin.steps < now.steps
+      → origin.instructions < now.instructions
+      → IsTracked it now
+      → Soon scene Round now
+  ends_round _ stepped executed tracked =
+      Reaches.arrives (inr ((stepped, executed), inl (Plan.arrives (inr tracked))))
+
+  -- The round can be finished from any point with a lower rank that holds at least this much.
+  abbrev Finishes : (above least : ℕ) → Type 0
+  Finishes above least =
+      (now : Moment it) (tracked : IsTracked it now)
+      → origin.steps < now.steps
+      → origin.instructions ≤ now.instructions
+      → tracked.1.rank < above
+      → least ≤ weight (held_at it.frame (mir_of scene now)) (2 ^ 64)
+      → Soon scene Round now
+
+  mod _ (rank : ℕ) (lower : Finishes rank 0) where
+    mod _ (held : Held) (retry : Finishes (suc rank) (suc (weight held (2 ^ 64)))) where
+      -- The source follows MIR, so it can't soon stop unless MIR soon holds more or ends its
+      -- stretch.
+      catches_up : (left : ℕ) (now : Moment it) (tracked : IsTracked it now)
+          → origin.steps < now.steps
+          → origin.instructions ≤ now.instructions
+          → tracked.1.rank ≤ rank
+          → held ≼ held_at it.frame (mir_of scene now)
+          → (s : it.source.S) × (bytes : Bytes) × it.points.Related tracked.0 s bytes
+            × StopsWithin it.source (IsPossible it) left s (memory_with it held bytes)
+          → Soon scene Round now
+      catches_up zero _ _ _ _ _ _ stops = absurd stops.3
+      catches_up (suc left) now (point, tracks) stepped executed most grown stops =
+          let aim : Aim it = record {
+            Goal = Round;
+            steps = suc origin.steps;
+            measure = record {
+              IsIndifferent = ⊥;
+              least = 0;
+              instructions = origin.instructions;
+              rank = tracks.rank;
+              held = held;
+              left = left;
+            };
+            when_done = λ _ is_done. inl is_done;
+            when_calling = λ _ moved ran calls. inr ((omega only moved, ran), inr calls);
+            at_point = λ later next _ moved counted. elim [
+              | inl (inl never) ↦ absurd never
+              | inl (inr (inl ran)) ↦ ends_round later moved ran next
+              | inl (inr (inr fell)) ↦
+                  lower later next moved counted (omega only (fell, most)) (omega only)
+              | inr (same, (_, inl heavier)) ↦
+                  retry later next moved counted (omega only (same, most)) heavier
+              | inr (same, (grows, inr sooner)) ↦
+                  catches_up left later next moved counted (omega only (same, most)) grows sooner
+            ];
+          } in
+          follow it aim (is_kept (mir_of scene now) point) now.cpu now.instructions tracks
+            (record {
+              if_moved = λ _. omega only;
+              after_move = omega only;
+              steps = stepped;
+              instructions = executed;
+            })
+            (inr (refl, (grown, inr stops)))
+
+    mod _ (now : Moment it) (point : it.points.At (mir_of scene now))
+        (tracks : Tracks it (mir_of scene now) (it.points.Related point) now.cpu)
+        (stepped : origin.steps < now.steps) (executed : origin.instructions ≤ now.instructions)
+        (most : tracks.rank ≤ rank)
+        (retry : Finishes
+          (suc rank)
+          (suc (weight (held_at it.frame (mir_of scene now)) (2 ^ 64)))) where
+      abbrev with_held : Bytes → Mem
+      with_held = memory_at it.frame (mir_of scene now)
+
+      waits : (action : Act it.source.S) (last : Mem)
+          → IsStop action
+          → IsPossible it action
+          → MayDo it.source tracks.start (with_held tracks.first) action last
+          → Soon scene Round now
+      waits _ _ is_stop is_possible (junk, comes) =
+          let held = held_at it.frame (mir_of scene now) in
+          let (left, stops) = comes_to_stop it.source (IsPossible it) is_stop is_possible comes in
+          let (s, bytes, reached, still) =
+            stops_after_leading (space it.frame) it.source it.source_is_monotone held held
+              (≼_refl held) (OrDropped it (it.points.Related point)) (IsPossible it)
+              (tracks.leads junk) left stops in
+          elim reached [
+            | inl related ↦
+                catches_up held retry left now (point, tracks) stepped executed most (≼_refl held)
+                  (s, bytes, related, still)
+            | inr dropped ↦ absurd (is_not_dropped it left s bytes held dropped still)
+          ]
+
+      steps_or_waits : (action : Act it.target.S)
+          → it.target.act tracks.target (with_held tracks.bytes) ≡ action
+          → MayDoLikewise it.source it.target it.refines.R tracks.start
+              (with_held tracks.first)
+              action
+              (with_held tracks.bytes)
+          → Soon scene Round now
+      steps_or_waits stuck _ never = absurd never
+      steps_or_waits (call callee words later) went (next, does, _) =
+          let mir = mir_of scene now in
+          elim (by_cases (is_impossible scene.names (call callee words next))) [
+            | inl possible ↦ waits (call callee words next) _ tt possible does
+            | inr impossible ↦
+                never_calls it mir now.cpu now.instructions tracks.rank tracks.bytes callee words
+                  later tracks.is_private impossible
+                  (subst
+                    (Performs it.frame it.target it.emitted.Holds tracks.rank (held_at it.frame mir)
+                      tracks.bytes now.cpu)
+                    went
+                    (it.emitted.performs tracks.rank (held_at it.frame mir) tracks.target
+                      tracks.bytes now.cpu (avoids_spills it.frame mir) tracks.holds))
+          ]
+      steps_or_waits (ret words) _ does = waits (ret words) _ tt refl does
+      steps_or_waits (go next after) went _ =
+          executes it (mir_of scene now) now.cpu now.instructions tracks.rank tracks.target
+            tracks.bytes next after tracks.is_private tracks.holds went
+            λ _ later count counted (junk, new_rank, fell, holds).
+              let moved : Moment it = record now { cpu = later; instructions = count } in
+              let tracked : IsTracked it moved = (point,
+                record {
+                  start = tracks.start;
+                  first = tracks.first;
+                  target = next junk;
+                  bytes = after.at;
+                  rank = new_rank;
+                  is_private = tracks.is_private;
+                  leads = tracks.leads;
+                  holds = holds;
+                  explains = λ more grows.
+                      explains_after next _
+                        (steps_with (space it.frame) it.target it.target_is_monotone
+                          (held_at it.frame (mir_of scene now)) more tracks.target tracks.bytes next
+                          after grows went)
+                        (tracks.explains more grows) junk;
+                }) in
+              elim fell [
+                | inl ran ↦ ends_round moved stepped (omega only (executed, counted, ran)) tracked
+                | inr less ↦
+                    lower moved tracked stepped (omega only (executed, counted))
+                      (omega only (less, most)) (omega only)
+              ]
+
+      tries : Soon scene Round now
+      tries =
+          let held = held_at it.frame (mir_of scene now) in
+          let explains = tracks.explains held (≼_refl held) in
+          let action = it.target.act tracks.target (with_held tracks.bytes) in
+          elim (explains.actions action (with_held tracks.bytes) (comes_now refl)) [
+            | inl (last, does) ↦ waits stuck last tt refl does
+            | inr likewise ↦ steps_or_waits action refl likewise
+          ]
+
+    finishes_holding : (gap least : ℕ) → 2 * 2 ^ 64 < least + gap → Finishes (suc rank) least
+    finishes_holding zero _ enough now _ _ _ _ heavy =
+        absurd (omega (enough, heavy, weight-le (held_at it.frame (mir_of scene now)) (2 ^ 64)))
+    finishes_holding (suc gap) _ enough now tracked stepped executed most heavy =
+        tries now tracked.0 tracked.1 stepped executed (omega only most) (
+          finishes_holding gap (suc (weight (held_at it.frame (mir_of scene now)) (2 ^ 64)))
+            (omega (enough, heavy)))
+
+  finishes : (above : ℕ) → Finishes above 0
+  finishes zero _ _ _ _ never _ = absurd (omega only never)
+  finishes (suc rank) now tracked stepped executed most heavy =
+      finishes_holding rank (finishes rank) (suc (2 * 2 ^ 64)) 0 omega now tracked stepped executed
+        most heavy
+
+  from_point : (now : Moment it)
+      → origin.steps ≤ now.steps
+      → origin.instructions ≤ now.instructions
+      → IsTracked it now
+      → Soon scene Round now
+  from_point now stepped executed (point, tracks) =
+      let aim : Aim it = record {
+        Goal = Round;
+        steps = origin.steps;
+        measure = record {
+          IsIndifferent = Unit {0};
+          least = suc origin.steps;
+          instructions = origin.instructions;
+          rank = 0;
+          held = λ _. unmapped;
+          left = 0;
+        };
+        when_done = λ _ is_done. inl is_done;
+        when_calling = λ _ moved ran calls. inr ((moved, ran), inr calls);
+        at_point = λ later next moved _ counted _.
+            finishes (suc next.1.rank) later next moved counted (omega only) (omega only);
+      } in
+      follow it aim (is_kept (mir_of scene now) point) now.cpu now.instructions tracks
+        (record {
+          if_moved = λ never. absurd (false≢true never);
+          after_move = omega only;
+          steps = stepped;
+          instructions = executed;
+        })
+        (inl (inl tt))
+
+  pub finishes_round : (now : Moment it)
+      → origin.steps ≤ now.steps
+      → origin.instructions ≤ now.instructions
+      → Planned it now
+      → Soon scene Round now
+  finishes_round now stepped executed planned =
+      reaches_then origin.steps origin.instructions
+        (λ later later_steps later_count. elim [
+          | inl (inl is_done) ↦ Reaches.arrives (inl is_done)
+          | inl (inr tracked) ↦ from_point later later_steps later_count tracked
+          | inr (moved, calls) ↦
+              Reaches.arrives
+                (inr ((omega only (stepped, moved.0), omega only (executed, moved.1)), inr calls))
+        ])
+        (as_reaches _ _ _ planned) stepped executed

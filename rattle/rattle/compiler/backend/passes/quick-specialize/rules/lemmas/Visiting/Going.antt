@@ -1,0 +1,373 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What every step of a copy has in common.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.specializer_rules.specs.Alike
+from Rattle.specializer_rules.specs.Alike use Agrees, IsFolded
+from Rattle.specializer_rules.specs.Building use
+    Condition, Falls, GoesOn, Has, IsAtHand, IsLater, IsUnderWay, IsWorld, Lasts, Scene, State,
+    World, is_target, no_index, side_of
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Lemmas.Alike.Binding use value_agrees, value_stands
+from Rattle.specializer_rules.specs.Lemmas.Building.Reading use later_then, still_holds
+from Rattle.specializer_rules.specs.Lemmas.Building.Rows use here_weakens
+from Rattle.specializer_rules.specs.Lemmas.Values use by_old_assign
+from Rattle.specializer_rules.specs.Lemmas.Visiting.Binding use
+    also_below, also_bound, knows_update, no_variable, one_step, operand_agrees, operand_is_bound,
+    other_value, source_first, still_bound, still_written, values_agree
+use Rattle.specializer_rules.specs.Moves
+from Rattle.specializer_rules.specs.Moves use
+    Awaits, Begins, HasAssigned, Implies, Names, Next, NoVariable
+from Rattle.specializer_rules.specs.Open use IsTargeted, row
+from Rattle.specializer_rules.specs.Visiting use
+    Agree, AreBelow, AreBound, AreWritten, Carried, Changes, Comes, GainsExits, Guest, HasLeft,
+    IsAt, IsTrailing, IsVisit, Visit, bound, next_statement
+from RattleDenotation.Denotation use Flow, and_then, normally, or_fault, returning
+from RattleDenotation.Expressions use Locals, read, update
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Body, Local, Operand, Rvalue, Statement, assign, return, ◌⨾◌
+use RattleLanguage.Value
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at, hides_fault
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, IsWithin, Known, KnowsValue, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simplify use update_same
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    AreAmong, CanRun, IsOperand, Ready, Target, also, at, local_of, operands_of, variable
+from RattleTables.Table use IsIn
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (scene : Scene) (is_world : IsWorld scene.world) (visit : Visit scene.Index)
+    (is_visit : IsVisit scene visit) where
+  abbrev world : World
+  world = scene.world
+
+  abbrev guest : Guest
+  guest = visit.guest
+
+  abbrev source : Side
+  source = side_of visit.guest.frame
+
+  abbrev pub IsElsewhere : (target : ℕ) → Type 0
+  IsElsewhere target =
+      (depth : ℕ) (it : Target)
+      → get_elem? visit.around depth ≡ some it
+      → ¬ (target ≡ guest.binding it.0)
+
+  -- Control is here, and the guest is about to run the row at `here`.
+  pub record IsLive (state : State) (ready own : Ready) (rest : Body) (here : ℕ) : Type 1 where
+    pub is_reachable : state.is_reachable ≡ true
+    pub are_bound : AreBound world guest ready own
+    pub below : AreBelow own here
+    pub has_base : AreAmong visit.base ready
+    pub under_way : IsUnderWay scene state ready (HasLeft scene visit own (run source rest))
+    pub exited : (depth target : ℕ) (there : Ready)
+        → get_elem? visit.around depth ≡ some (target, there)
+        → IsTargeted state.out (guest.binding target)
+        → AreWritten world guest state there × AreBelow there here
+
+  pub is_live : {state : State} {ready own : Ready} {rest : Body} {here : ℕ}
+      → IsAt scene visit state ready own rest here no_index
+      → state.is_reachable ≡ true
+      → ¬ (IsTrailing scene visit here)
+      → IsLive state ready own rest here
+  is_live it reachable onward = elim it.under_way [
+    | inl (_, static, under_way) ↦ record {
+      is_reachable = reachable;
+      are_bound = (static reachable).0;
+      below = (static reachable).1;
+      has_base = it.has_base;
+      under_way = under_way;
+      exited = it.exited;
+    }
+    | inr (_, trailing, _, _) ↦ absurd (onward trailing)
+  ]
+
+  abbrev pub next_of : (own : Ready) (rest : Body) → Next scene.Index
+  next_of own rest = next_statement scene visit rest own
+
+  -- The old side copies an operand into a local, unless it faults.
+  pub old_assigns :
+      {Last : Relation Flow Flow} {now : Secrets} {t : Code Flow} (x : Local) (a : Operand)
+      (rest : Body) (m : Locals) (then : Flow → Code Flow)
+      → ((value : Value)
+          → read source.context m a ≡ some value
+          → Fits source.context source.types x value
+          → Hides scene.setting Last now t
+              (and_then (run source rest) (normally (update m x value)) >>= then))
+      → Hides scene.setting Last now t (run source (assign x (Rvalue.operand a) ⨾ rest) m >>= then)
+  old_assigns {now = now} x a rest m then next =
+      let Gave = λ (later : Secrets) (flow : Flow).
+        (later ≡ now)
+        × (value : Value) × (read source.context m a ≡ some value)
+        × Fits source.context source.types x value
+        × (flow ≡ normally (update m x value)) in
+      hides_at refl (one_step guest (assign x (Rvalue.operand a)) rest m then) (
+        source_first Gave _ m
+          ((by_old_assign scene.setting source source (λ later _ own. (later ≡ now) × (own ≡ m))
+              (λ later _ flow. Gave later flow) x (Rvalue.operand a)
+              λ _ _ _ (same, is). (read source.context m a, rw is (record { keeps = λ _ p. p }),
+                λ value p fit. (same, value, p, fit, rw is refl))).runs
+            now m m (refl, refl))
+          λ _ _ (same, value, p, fit, is). rw (same, is) (next value p fit))
+
+  pub begins :
+      {state : State} {ready own : Ready} {s : Statement} {rest : Body} {here : ℕ} (new : State)
+      → IsLive state ready own (s ⨾ rest) here
+      → Begins scene state new ready (Awaits (next_of own rest) s)
+  begins {own = own} {s} {rest} _ live =
+      (here_weakens scene is_world {Here = HasLeft scene visit own (run source (s ⨾ rest))}
+          (λ _ _ _ _ (_, _, (g, m, carried, agree, is)).
+            (g, m, (carried, agree), is ∙ one_step guest s rest m (visit.then g)))
+          live.under_way,
+        live.is_reachable, tt)
+
+  pub widened : {ready : Ready} {Fewer More : ℕ → Type 0} {earlier now : Secrets} {a b : Locals}
+      → ((number : ℕ) → Fewer number → More number)
+      → IsLater world ready Fewer earlier a now b
+      → IsLater world ready More earlier a now b
+  widened more later = record {
+    widens = later.widens;
+    same_blocks = later.same_blocks;
+    values = later.values;
+    variables = λ number inside kept. later.variables number inside λ p. kept (more number p);
+  }
+
+  pub still_carried :
+      {ready : Ready} {Changed : ℕ → Type 0} {earlier now : Secrets} {a b : Locals}
+      (i : scene.Index) (g : visit.Ghost)
+      → AreAmong visit.base ready
+      → ((number : ℕ) → Changed number → Changes scene visit number)
+      → IsLater world ready Changed earlier a now b
+      → Carried scene visit i g earlier a
+      → Carried scene visit i g now b
+  still_carried _ _ among changes later (first, l, start, before) =
+      (first, l, start, later_then among before (widened changes later))
+
+  pub locals_within :
+      (old new : Known) (m : Locals) → IsWithin old new → KnowsLocals old m → KnowsLocals new m
+  locals_within old new _ within knows x value found =
+      value_within old new within value (knows x value found)
+
+  pub is_open : {state : State} {ready : Ready} {Here : Condition scene.Index}
+      → IsUnderWay scene state ready Here
+      → (depth target : ℕ) (there : Ready) → get_elem? visit.around depth ≡ some (target, there)
+      → is_target (row state.out (guest.binding target)).op ≡ true
+  is_open under_way depth target there found =
+      let accepts = is_visit.exits depth target there found in
+      (under_way.targets accepts.new_depth _ accepts.there accepts.found).1
+
+  mod _ {state : State} {ready own : Ready} {rest : Body} {here : ℕ}
+      (live : IsLive state ready own rest here) where
+    -- Neither side's variables have changed, and the old side has written nothing below `here`.
+    pub still_agree : {earlier now : Secrets} {l l' : Locals} (m m' : Locals)
+        → IsLater world ready NoVariable earlier l now l'
+        → ((position : ℕ)
+            → position < here
+            → m' (local_of guest.frame position) ≡ m (local_of guest.frame position))
+        → ((number : ℕ)
+            → number < guest.frame.variable_count
+            → m' (variable guest.frame number) ≡ m (variable guest.frame number))
+        → KnowsLocals now.known m'
+        → Agree world guest own earlier l m
+        → Agree world guest own now l' m'
+    still_agree {l = l} {l'} m m' later values variables knows agree = record {
+      values = λ position p q.
+          values_agree world is_world guest is_visit.is_guest ready own here l l' m m'
+            live.under_way.are_ready.closed (live.are_bound, live.below) later.values values
+            position p q (agree.values position p q);
+      variables = λ number x inside found.
+          still_holds later is_world _ x (λ never. never)
+            (agree.variables number x inside (sym (variables number inside) ∙ found));
+      knows = knows;
+    }
+
+    pub comes :
+        (new : State) (later : Ready) (left : Body) (next : ℕ)
+        (step : GoesOn scene state new ready (HasLeft scene visit later (run source left)))
+        → Lasts state new × GainsExits state new IsElsewhere
+        → here ≤ next
+        → (new.is_reachable ≡ true → AreBound world guest step.more later × AreBelow later next)
+        → Comes scene visit state new ready later left next no_index
+    comes new _ _ _ step (lasts, no_exit) onwards static = record {
+      more = step.more;
+      among = step.among;
+      is_at = record {
+        has_base = λ value p. step.among value (live.has_base value p);
+        exited = λ depth target there found used.
+            let found_here : AreWritten world guest state there × AreBelow there here =
+              elim (no_exit _ (is_open live.under_way depth target there found,
+                  is_open step.under_way depth target there found)
+                used) [
+                  | inl earlier ↦ live.exited depth target there found earlier
+                  | inr elsewhere ↦ absurd (elsewhere depth (target, there) found refl)
+                ] in
+            (still_written world guest state new there lasts found_here.0,
+              λ value p. omega only (found_here.1 value p, onwards));
+        under_way = inl (refl, static, step.under_way);
+      };
+      earlier = step.earlier;
+    }
+
+  abbrev pub goes_on_as :
+      {old new : State} {ready : Ready} {Here Then : Condition scene.Index}
+      (step : GoesOn scene old new ready Here)
+      → Implies (Falls scene new step.more Here) Then
+      → GoesOn scene old new ready Then
+  goes_on_as step implies = record {
+    more = step.more;
+    among = step.among;
+    under_way = here_weakens scene is_world implies step.under_way;
+    earlier = step.earlier;
+  }
+
+  pub also_agrees : {own : Ready} {now : Secrets} {l m : Locals} (here : ℕ)
+      → Agree world guest own now l m
+      → Agrees world.frame guest.frame l m (guest.binding here) here
+      → Agree world guest (also here own) now l m
+  also_agrees {own} {l = l} {m} here agree one = record {
+    values = λ position p q.
+        let which : (position ≡ here) ⊎ (own position ≡ true) = grind_qf only p in
+        elim which [
+          | inl same ↦
+              subst (λ at. Agrees world.frame guest.frame l m (guest.binding at) at) (sym same) one
+          | inr earlier ↦ agree.values position earlier q
+        ];
+    variables = agree.variables;
+    knows = agree.knows;
+  }
+
+  -- The guest has given the row's local a value, which the bound value has too.
+  mod _ {state : State} {ready own : Ready} {s : Statement} {rest : Body} {here : ℕ}
+      (live : IsLive state ready own (s ⨾ rest) here) (is_row : here < length guest.frame.listing)
+      (is_kept : (at guest.frame here).folds ≡ false) where
+    pub is_unfolded : ¬ (IsFolded guest.frame here)
+    is_unfolded folded = false≢true (sym is_kept ∙ folded.1)
+
+    pub agrees_assigned : {earlier now : Secrets} {start l : Locals} (m : Locals) (x : Value)
+        → IsLater world ready NoVariable earlier start now l
+        → KnowsValue now.known x × Has world l (guest.binding here) x
+        → Agree world guest own earlier start m
+        → Agree world guest (also here own) now l (update m (local_of guest.frame here) x)
+    agrees_assigned {earlier} {now} {l = l} m x later (known, has) agree =
+        let local = local_of guest.frame here in
+        also_agrees here
+          (still_agree live m (update m local x) later
+            (λ position p. other_value guest.frame m position here x p)
+            (λ number p. no_variable guest.frame m number here x p)
+            (knows_update now.known m local x
+              (locals_within earlier.known now.known m later.widens.keeps agree.knows) known)
+            agree)
+          (value_agrees world.frame guest.frame l (update m local x) _ here
+            (omega only (is_row, is_visit.is_guest.is_small)) is_unfolded
+            λ _ found.
+              (has.operand, has.is_operand, has.reads ∙ sym (update_same m local x) ∙ found))
+
+    pub after_assigning :
+        (new : State) (i : scene.Index) (now : Secrets) (l : Locals) (left : Code Flow)
+        → HasAssigned scene state new ready
+            (next_of own rest)
+            (local_of guest.frame here)
+            (guest.binding here)
+            i now l left
+        → HasLeft scene visit (also here own) (run source rest) i now l left
+    after_assigning _ i _ _ _ (g, _, _, m, x, (carried, agree), later, known, _, has, is) = (g,
+        update m (local_of guest.frame here) x,
+        still_carried i g live.has_base (λ _ never. absurd never) later carried,
+        agrees_assigned m x later (known, has) agree, is)
+
+    pub comes_with : (new : State)
+        → Names scene state new ready
+            (HasLeft scene visit (also here own) (run source rest))
+            (guest.binding here)
+        → Lasts state new × GainsExits state new IsElsewhere
+        → Comes scene visit state new ready (also here own) rest (suc here) no_index
+    comes_with new named lasts =
+        comes live new (also here own) rest (suc here) named.goes_on lasts (omega only) λ _.
+          (also_bound world guest named.goes_on.more own here
+              (still_bound world guest ready named.goes_on.more own named.goes_on.among
+                live.are_bound)
+              λ _. (named.at_hand.is_ready,
+                record {
+                  stands =
+                      value_stands world.frame guest.frame _ here named.at_hand.operand is_unfolded
+                        named.at_hand.is_operand;
+                  same_term = λ folded. absurd (is_unfolded folded);
+                }),
+            also_below own here live.below)
+
+    pub comes_assigned : (new : State)
+        → Names scene state new ready
+            (HasAssigned scene state new ready
+              (next_of own rest)
+              (local_of guest.frame here)
+              (guest.binding here))
+            (guest.binding here)
+        → Lasts state new × GainsExits state new IsElsewhere
+        → Comes scene visit state new ready (also here own) rest (suc here) no_index
+    comes_assigned new named = comes_with new (record {
+      goes_on =
+          goes_on_as named.goes_on λ i now l left (_, _, it). after_assigning new i now l left it;
+      at_hand = named.at_hand;
+    })
+
+  -- The value of an operand of the next row, where the guest can read it.
+  mod _ {state : State} {ready own : Ready} {rest : Body} {here : ℕ}
+      (live : IsLive state ready own rest here) (can : CanRun guest.frame own here) (value : ℕ)
+      (listed : IsIn value (operands_of guest.frame (at guest.frame here))) (a : Operand)
+      (is_operand : IsOperand guest.frame value a) where
+    pub at_hand : IsAtHand world.frame ready (bound guest value)
+    at_hand =
+        let (can_read, stands) =
+          operand_is_bound world is_world guest is_visit.is_guest own here value can listed ready
+            live.are_bound in
+        let (b, is_new) = stands.operand a is_operand in
+        record { is_ready = can_read; operand = b; is_operand = is_new }
+
+    pub has_operand : (now : Secrets) (l m : Locals) (x : Value)
+        → Agree world guest own now l m
+        → read guest.frame.context m a ≡ some x
+        → Has world l (bound guest value) x
+    has_operand now l m x agree reads = record {
+      operand = at_hand.operand;
+      is_operand = at_hand.is_operand;
+      reads =
+          ((operand_agrees world is_world guest is_visit.is_guest own here value can listed now l m
+                agree).reads
+              at_hand.operand a at_hand.is_operand is_operand).keeps
+            x reads;
+    }
+
+  pub old_returns :
+      {Last : Relation Flow Flow} {now : Secrets} {t : Code Flow} (a : Operand) (rest : Body)
+      (m : Locals) (then : Flow → Code Flow)
+      → ((x : Value)
+          → read source.context m a ≡ some x
+          → Hides scene.setting Last now t (then (returning x)))
+      → Hides scene.setting Last now t (run source (return a ⨾ rest) m >>= then)
+  old_returns {Last} {now} {t} a rest m then next = by_value (read source.context m a) refl
+    where
+      by_value : (found : Option Value)
+          → read source.context m a ≡ found
+          → Hides scene.setting Last now t (
+              or_fault (bind found λ x. some (returning x)) >>= and_then (run source rest) >>= then)
+      by_value none _ =
+          hides_at refl (ap (λ it. it >>= then) (fault-bind _) ∙ fault-bind then) hides_fault
+      by_value (some x) reads =
+          hides_at refl
+            (ap (λ it. it >>= then) (pure-bind (returning x) (and_then (run source rest)))
+              ∙ pure-bind (returning x) then)
+            (next x reads)

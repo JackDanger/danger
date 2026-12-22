@@ -1,0 +1,377 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that passes an operand leaves it where the callee looks for it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Calls.Handing use
+    finds_both, handed_at_home, handed_in_scratch, handed_in_words, has_image, none_are_handed,
+    nothing_is_handed, one_more_is_handed, stays_lasts, stays_later, stays_wider
+from Rattle.o3_rules.specs.Lemmas.Calls.Passings use value_passing
+from Rattle.o3_rules.specs.Lemmas.Following use is_now, knowing
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use is_read
+from Rattle.o3_rules.specs.Lemmas.Within use finds_less, finds_seeing
+from Rattle.o3_tracking.specs.Activation use Stands, setting as setting_of
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Invoking use IsHanded
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, this
+from Rattle.o3_tracking.specs.Operands use image_of
+from Rattle.o3_tracking.specs.Statements use ground_at
+from Rattle.o3_tracking.specs.Within use AreEarly, Taken
+from Rattle.o3_tracking.specs.Words use Has
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Calls use HandsOver, IsHandedOver, IsListed
+from Rattle.to_mid.specs.Internal.Calls.Invoking use AreRead, PassesAll, PassesOperand, Suits
+from Rattle.to_mid.specs.Internal.Code use Nothing, Writes
+from Rattle.to_mid.specs.Internal.Moves use
+    Matches, Moves, Nowhere, byte_of, nothing, start_of, world_at
+from Rattle.to_mid.specs.Internal.Operands use Denotes, HasShape, IsDenoted
+from Rattle.to_mid.specs.Internal.Slots use IsReady, setting
+from Rattle.to_mid.specs.Internal.Statements use Achieves, Fits, Pins
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, World, count, is_earlier
+from Rattle.to_mid.specs.Lemmas.Building.Acting use acts_by_moving, is_early
+from Rattle.to_mid.specs.Lemmas.Building.Hosting use acts_achieve, shows_past
+from Rattle.to_mid.specs.Lemmas.Building.Sequencing use Claim, conclude, emitting, ◌▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Writing use whole_start
+from Rattle.to_mid.specs.Lemmas.Calls.Listing use listed_more
+from Rattle.to_mid.specs.Lemmas.Moving.Assigning use stands_for_found
+from Rattle.to_mid.specs.Lemmas.Moving.Keeping use
+    in_memory, in_registers, in_sight, is_kept, written_from
+from Rattle.to_mid.specs.Lemmas.Moving.Putting use GivesAfter, IsFound, NeedsAfter, after_computing
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use computing_advances, moves_less
+from Rattle.to_mid.specs.Lemmas.Values.Denoting use IsSpelledBy, denoted, denotes_when
+from Rattle.to_mid.specs.Lemmas.Values.Slots use same_type
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Arguments as Arguments,
+    function-Lowering as Lowering, value-Source as Source, value-Value as Held
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, in_float, in_many_words, in_two_words, in_word, not_passed
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Expressions use read
+from RattleFunction.Agreement use IsWellFormed
+from RattleLanguage.Options use all, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Value
+from native.List use get_elem?, length, length-append, length-map
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub are_early : (builder : Builder) (words : List Word)
+    → all (is_earlier (count builder)) words ≡ true
+    → AreEarly (taken_by builder) words
+are_early _ [] _ = tt
+are_early builder (first ∷ rest) earlier =
+    (is_early builder first (grind_qf only earlier), are_early builder rest (grind_qf only earlier))
+
+-- Only a local is in memory before it is spilled.
+pub is_local :
+    (old middle : Lowering) (source : Operand) (held : Held) (world : World) (regs : Regs)
+    (start : ℕ)
+    → Denotes old middle source held
+    → start_of world regs held ≡ some start
+    → (local : ℕ) × (source ≡ Operand.Copy local) × (get_elem? old.homes local ≡ some held)
+is_local _ _ (Operand.Copy local) _ _ _ _ denotes _ = (local, refl, denotes.1)
+is_local _ _ (Operand.Constant _ bits) held world regs start (_, _, _, made) found =
+    let is_nowhere : (test : Bool)
+        → held.source ≡ cond test (Source.Bits bits) (Source.Pieces (record { first = 0; len = 0 }))
+        → start_of world regs held ≡ none =
+      elim [ true ↦ λ same. rw same | false ↦ λ same. rw same ] in
+    absurd (cc only (is_nowhere _ made, found))
+is_local _ _ (Operand.WideConstant _ _) held world regs _ (_, _, (shape, _)) found =
+    let is_nowhere : start_of world regs held ≡ none = rw shape.is_run in
+    absurd (cc only (is_nowhere, found))
+
+mod _ {old : Lowering} (ready : IsReady old) {it : Run} {graph : Graph} (fits : Fits it graph old)
+    {scope : Scope} {known : Known} {now : MirState} (settled : IsSettled it scope known now)
+    {any_bytes : Bytes} (valid : IsWellFormed (setting_of it.call) now.memory any_bytes)
+    (middle : Lowering) (passed : Builder) (taken : Taken) (source : Operand) (held : Held)
+    (value : Value) (denotes : Denotes old middle source held)
+    (is_closed_source : is_closed it.plan.is_open (operand_of source) ≡ true)
+    (found : read it.context known.locals (operand_of source) ≡ some value)
+    (depths : (middle.out.depth ≡ old.out.depth) × (passed.depth ≤ taken.depth))
+    (is_exact : held.size < 2 ^ 31) (regs new_regs : Regs) (bytes new : Bytes)
+    (pins : Pins it regs) where
+  abbrev here : World
+  here = world_at graph (ground_at it now) passed.pieces bytes
+
+  mod _ (size : ℕ) (has_size : size ≡ value_size it.context.declarations value)
+      (spelled : IsSpelledBy
+        (Stands (this it) now)
+        size
+        (image_of it.context known (operand_of source))
+        here regs held) where
+    same_size : held.size ≡ size
+    same_size = omega only (spelled.has_size, is_exact)
+
+    has_matching :
+        (actual : ℕ → ℕ) → Matches here regs held actual → Has (this it) now new value actual
+    has_matching actual matches =
+        has_image it now new value _ actual
+          (is_read (operand_of source) value (is_for_x86 it) settled found).is_image
+          λ i is_inside.
+            let inside : i < size = subst (i <◌) (sym has_size) is_inside in
+            stands_for_found (Stands (this it) now) _ (byte_of here regs held i) (actual i) tt
+              (spelled.each i inside) λ n. matches.each i n (omega only (inside, same_size))
+
+    is_handed : (passing : Passing) (words : List Word)
+        → Suits passing size
+        → AreEarly taken words
+        → IsHandedOver middle.out passed held here regs new_regs new passing words
+        → IsHanded it known old.out.depth taken passing value words now new_regs new
+    is_handed not_passed [] _ _ _ = nothing_is_handed it known _ taken now new_regs new value
+    is_handed in_word [ word ] suits early handed =
+        handed_in_words it known _ taken now new_regs new in_word value [ word ] early
+          (has_matching _ (handed (omega only (suits, same_size))).matches)
+    is_handed in_float [ word ] suits early handed =
+        handed_in_words it known _ taken now new_regs new in_float value [ word ] early
+          (has_matching _ (handed (omega only (suits, same_size))))
+    is_handed (in_many_words total) [ word ] suits early handed =
+        handed_in_words it known _ taken now new_regs new (in_many_words total) value [ word ] early
+          (has_matching _ (handed (omega only (suits, same_size))).matches)
+    is_handed in_two_words [ low, high ] suits early handed =
+        handed_in_words it known _ taken now new_regs new in_two_words value [ low, high ] early
+          (has_matching _ (handed (omega only (suits, same_size))).matches)
+    is_handed by_address [ word ] _ early (inr (has_room, scratch), matches) =
+        handed_in_scratch it known _ taken now new_regs new value word held.size early.0
+          (same_size ∙ has_size)
+          (omega only
+            (has_room, fits.has_graph.has_area, scratch.is_above, scratch.is_below.0, depths))
+          (has_matching _ matches)
+    is_handed by_address [ word ] _ early (inl is_there, _) =
+        let (local, is_copy, is_home) =
+          is_local old middle source held here regs _ denotes is_there in
+        let closed : it.plan.is_open local ≡ false =
+          grind_qf only (rw is_copy at is_closed_source) in
+        elim (is_kept old ready it graph fits scope known now any_bytes valid settled local held
+          (closed, is_home)) [
+            | in_registers _ nowhere _ ↦ absurd (cc only (nowhere regs bytes, is_there))
+            | in_memory first at_home _ starts _ ↦
+                handed_at_home it known _ taken now new_regs new local first value word early.0
+                  (rw is_copy at found) (closed, (written_from it _ first at_home).1)
+                  (cc only (starts regs bytes pins, is_there))
+            | in_sight first is_seen _ starts _ ↦
+                handed_at_home it known _ taken now new_regs new local first value word early.0
+                  (rw is_copy at found) (closed, rw is_seen refl)
+                  (cc only (starts regs bytes pins, is_there))
+          ]
+    is_handed _ _ _ _ never = absurd never
+
+only_read : (it : Run) (known : Known) (source : Operand) (value : Value)
+    → AreRead it known [ source ] [ value ]
+    → (is_closed it.plan.is_open (operand_of source) ≡ true)
+      × (read it.context known.locals (operand_of source) ≡ some value)
+only_read it known source _ (closed, found) =
+    let (own, is_own, same) =
+      bind_found (read it.context known.locals (operand_of source)) _ found in
+    (grind_qf only closed, is_own ∙ cc only same)
+
+pub computing_first :
+    {a b c : Builder} {Found Needs : World → Regs → Type 0}
+    {Gives : World → Regs → Regs → Bytes → Type 0}
+    → ComputesWhen a b (λ _ _. Unit) Found
+    → Moves b c nothing Nowhere Needs Gives
+    → Moves a c nothing Nowhere (NeedsAfter a b Found Needs) (GivesAfter a b Found Gives)
+computing_first computes moves =
+    moves_less nothing Nowhere _ _ (after_computing computes moves)
+      λ _ _ _ needs. (needs, λ _ same. same, λ _ (_, _, never). never, λ _ _ _ gives. gives)
+
+pub passes_operand :
+    (old middle new : Lowering) (before after : Arguments) (passing : Passing) (source : Operand)
+    (held : Held) (shape : ShapeId)
+    → HasShape old source shape
+    → Suits passing ((answers_of old.layouts.now).layout shape).size
+    → Denotes old middle source held
+    → held.size < 2 ^ 31
+    → HandsOver middle.out new.out before after passing held
+    → setting new ≡ setting middle
+    → PassesOperand old new before after passing source
+passes_operand old middle new _ _ passing source held shape has_shape suits denotes is_exact hands
+      kept =
+    let (first, computes) = denotes_when old middle source held denotes in
+    let moves = computing_first computes hands.moves in
+    record {
+      words = hands.words;
+      adds = hands.adds;
+      same = kept ∙ first;
+      hands = λ ready.
+          acts_achieve old new _ ready (kept ∙ first) (acts_by_moving moves)
+            λ it graph _ _ fits _ hosts moved known now value are_read tree.
+              let (closed, found) = only_read it known source value are_read in
+              finds_seeing λ scope _ settled sees.
+                let world = world_at graph (ground_at it now) new.out.pieces in
+                let shown =
+                  λ (regs later : Regs) (bytes : Bytes) (shows : Shows it known now regs bytes)
+                      (is_found : IsFound old.out middle.out (IsDenoted old source held)
+                        (world bytes) regs later).
+                    shows_past regs later hosts sees.well_formed settled
+                      (λ register outside.
+                        is_found.0 register (omega only (outside, hands.moves.advances.registers)))
+                      shows in
+                let spelled =
+                  λ (regs later : Regs) (bytes : Bytes) (shows : Shows it known now regs bytes)
+                      (is_found : IsFound old.out middle.out (IsDenoted old source held)
+                        (world bytes) regs later).
+                    denoted ready fits settled sees.well_formed new.out.pieces moves.advances.pieces
+                      (shown regs later bytes shows is_found) source held value closed found
+                      is_found.1 in
+                let passed =
+                  value_passing _ it.context _ fits.is_sound (is_for_x86 it) has_shape.0 shape
+                    has_shape.2 value
+                    (rw (has_shape.1, same_type fits (operand_of source) closed)
+                      (is_read (operand_of source) value (is_for_x86 it) settled found).is_typed) in
+                finds_less
+                  (moved known now tree (λ _ _. Unit)
+                    (IsHanded it known old.out.depth (taken_by new.out) passing value hands.words
+                      now)
+                    (λ regs bytes shows _ later is_found.
+                      (spelled regs later bytes shows is_found).is_readable)
+                    λ regs bytes new_regs new_bytes shows _ _ (later, is_found, handed).
+                      is_handed ready fits settled sees.well_formed middle new.out
+                        (taken_by new.out) source held value denotes closed found
+                        ((computing_advances computes).1, omega only) is_exact later new_regs bytes
+                        new_bytes (shown regs later bytes shows is_found).1.pins _ refl
+                        (spelled regs later bytes shows is_found) passing hands.words
+                        (subst (Suits passing) (sym passed.size) suits)
+                        (are_early new.out hands.words hands.are_earlier) handed)
+                  (λ _ _ _ given. given)
+                  λ _ state is_later _.
+                    (tt, refl, tt, λ _ _ _ handed. stays_later handed state is_later);
+    }
+
+-- ## Lists
+
+pub conclude_within : {old new : Lowering} {Written : Claim} (Wanted : Claim)
+    → Achieves old new Written
+    → ((it : Run) (graph : Graph) (from to : Code)
+        → Fits it graph old
+        → Fits it graph new
+        → new.out.depth ≤ it.call.scene.area
+        → Written it graph from to
+        → Wanted it graph from to)
+    → Achieves old new Wanted
+conclude_within _ achieves implies = record {
+  advances = achieves.advances;
+  keeps = achieves.keeps;
+  back = λ graph to before.
+      let (from, earlier, rest) = achieves.back graph to before in
+      (from, earlier,
+        λ it fits.
+          let (first, written) = rest it fits in
+          (first,
+            implies it graph from to first fits
+              (omega only (before.others.depth, fits.has_graph.has_area)) written));
+}
+
+pub no_code : (builder : Builder) → Writes builder builder Nothing
+no_code _ = record {
+  grows = omega only;
+  keeps = (whole_start _, refl);
+  back = λ _ to before. (to, before, refl);
+}
+
+pub passes_none : (pass : Lowering) (arguments : Arguments)
+    → IsListed arguments.slots arguments.locations []
+    → arguments.words ≡ []
+    → PassesAll pass pass arguments [] []
+passes_none pass _ lists has_none = record {
+  lists = lists;
+  count = refl;
+  same = refl;
+  hands = λ ready.
+      conclude _ (emitting ready (refl, no_code pass.out))
+        λ it _ _ _ _ (same, _) known now values others are_read _ _ _ _ _ _ settled _ rest.
+          rw same (
+            knowing _
+              (λ regs bytes shows. (shows,
+                rw has_none (none_are_handed it known _ _ now regs bytes (values ++ others))))
+              (rest tt now is_now settled tt));
+}
+
+pub read_more : {A B : Type 0} (f : A → Option B) (first : List A) (last : A) (values : List B)
+    → traverse f (first ++ [ last ]) ≡ some values
+    → (earlier : List B) × (value : B) × (values ≡ earlier ++ [ value ])
+      × (traverse f first ≡ some earlier)
+      × (f last ≡ some value)
+      × (length first ≡ length earlier)
+read_more f [] last _ found =
+    let (value, is_read, same) = bind_found (f last) _ found in
+    ([], value, cc only same, refl, is_read, refl)
+read_more f (next ∷ rest) last _ found =
+    let (own, is_read, more) = bind_found (f next) _ found in
+    let (others, are_read, same) = bind_found (traverse f (rest ++ [ last ])) _ more in
+    let (earlier, value, is_split, were_read, is_last, count) =
+      read_more f rest last others are_read in
+    (own ∷ earlier, value, cc only (same, is_split), rw (is_read, were_read), is_last,
+      omega only count)
+
+all_more : {A : Type 0} (test : A → Bool) (first : List A) (last : A)
+    → all test (first ++ [ last ]) ≡ true
+    → (all test first ≡ true) × (test last ≡ true)
+all_more _ [] _ holds = (refl, grind_qf only holds)
+all_more test (next ∷ rest) last holds =
+    let later = all_more test rest last (grind_qf only holds) in grind_qf only (later, holds)
+
+pub passes_more :
+    {old middle new : Lowering} {before after : Arguments} {passings : List Passing}
+    {passing : Passing} {sources : List Operand} {source : Operand}
+    → PassesAll old middle before passings sources
+    → PassesOperand middle new before after passing source
+    → PassesAll old new after (passings ++ [ passing ]) (sources ++ [ source ])
+passes_more {old} {middle} {new} {before} {passings} {passing} {sources} {source} earlier last =
+    record {
+      lists = listed_more passings passing earlier.lists last.adds.lists;
+      count =
+          omega only
+            (earlier.count, length-append passings [ passing ], length-append sources [ source ]);
+      same = last.same ∙ earlier.same;
+      hands = λ ready.
+          let first = earlier.hands ready in
+          let second = last.hands first.keeps.is_ready in
+          let grows = second.advances in
+          conclude_within _ (first ▸ second)
+            λ it _ _ _ _ _ has_depth (between, sooner, later) known now values others are_read tree.
+              let appended = map-append operand_of sources [ source ] in
+              let (are_closed, closed) =
+                all_more (is_closed it.plan.is_open) (map operand_of sources) (operand_of source)
+                  (rw appended at are_read.0) in
+              let (early, value, is_split, were_read, is_last, count) =
+                read_more (read it.context known.locals) (map operand_of sources)
+                  (operand_of source) values (rw appended at are_read.1) in
+              let as_many : length passings ≡ length early =
+                omega only (earlier.count, count, length-map sources operand_of) in
+              finds_less
+                (finds_both (taken_by middle.out) between _ _
+                  (record {
+                    registers = first.advances.registers;
+                    depth = omega only (first.advances.depth, grows.depth, has_depth);
+                  })
+                  (sooner known now early (value ∷ others) (are_closed, were_read) tree)
+                  (λ scope is_below.
+                    stays_lasts scope (taken_by middle.out) is_below (omega only, omega only))
+                  λ state _. later known state value (rw closed, rw is_last) tree)
+                (λ _ _ _ given. given)
+                λ _ state _ _. (tt, refl, tt,
+                  λ regs bytes _ (handed, own).
+                    rw (is_split, append_assoc early [ value ] others, last.adds.has_words)
+                      (one_more_is_handed it known old.out.depth (taken_by new.out) state regs bytes
+                        passings passing early others value _ last.words as_many
+                        (stays_wider handed old.out.depth (taken_by new.out) (omega only)
+                          (grows.registers, grows.depth))
+                        (stays_wider own old.out.depth (taken_by new.out) first.advances.depth
+                          (omega only, omega only))));
+    }

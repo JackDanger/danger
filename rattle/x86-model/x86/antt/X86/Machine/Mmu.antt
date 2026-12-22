@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The translations that a processor caches. The rules are those of `Tlb` outside guests, and of
+-- `GuestTlb` inside them and for physical addresses.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, List, Nat, Option, [], false, none, some, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌<◌,
+  ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Guest.GuestPaging.{GuestTlb-Fill, GuestTlb-SetDirty, GuestTlb-Translate}
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Guest.GuestTlb.{GuestTlb}
+use X86.Machine.Guest.GuestWalk.{WalkOwner-drops, WalkPair}
+use X86.Machine.Guest.NestedEntry.{HostPaging-view}
+use X86.Machine.Guest.NestedWalk
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry.{PageLevel}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Walk}
+use X86.State.GuestSpace.{GuestSpace}
+use X86.State.Paging
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{Access, Asids-has, Lookup, Lookup-linear?, TlbFlush, TlbOp, Translation}
+use X86.State.Translation.TlbOp.{flush}
+use X86.Std.List
+use X86.Std.Option
+
+-- The host's walks change under a guest only by a flush that names them.
+unfoldable pub Tlb-changeHost : (t : Tlb) (r : Paging) (v : TlbOp) → Tlb
+Tlb-changeHost t r v = match v (Paging.space r)
+  where
+    match : TlbOp → Option GuestSpace → Tlb
+    match (flush f) (some s) =
+        if Asids-has (0 # 32) f.asids then Tlb.change t (HostPaging-view s.host r) v else t
+    match (flush f) none = if Asids-has (0 # 32) f.asids then Tlb.change t r v else t
+    match _ (some _) = t
+    match _ none = Tlb.change t r v
+
+unfoldable pub TlbFlush-dropsHost : (f : TlbFlush) (r : Paging) (w : Walk) → Bool
+TlbFlush-dropsHost f r w = List.isEmpty (Tlb-changeHost [ w ] r (flush f))
+
+pub record Mmu : Type 0 where
+  pub tlb : Tlb
+  pub guestTlb : GuestTlb
+
+unfoldable pub empty : Mmu
+empty = record { tlb = []; guestTlb = GuestTlb.empty }
+
+unfoldable pub change : (r : Paging) (m : Mmu) (v : TlbOp) → Mmu
+change r m v = record { tlb = Tlb-changeHost m.tlb r v; guestTlb = GuestTlb.change m.guestTlb r v }
+
+-- Nothing that `f` names is held.
+unfoldable pub spared : (r : Paging) (m : Mmu) (f : TlbFlush) → Bool
+spared r m f =
+    ! List.any m.tlb (TlbFlush-dropsHost f r)
+    && List.all m.guestTlb.linear (λ x. ! WalkOwner-drops x.0 x.1 r (flush f))
+    && List.all m.guestTlb.nested λ w. ! NestedWalk.droppedBy w (flush f)
+
+-- Carry out `f`, but keep the pages of linear addresses, marked stale.
+unfoldable pub expire : (r : Paging) (m : Mmu) (f : TlbFlush) → Mmu
+expire r m f =
+    let rest = change r m (flush f) in
+    let host = List.filter (TlbFlush-dropsHost f r) m.tlb in
+    let guest = List.filter (λ x. WalkOwner-drops x.0 x.1 r (flush f)) m.guestTlb.linear in
+    record rest {
+      tlb = rest.tlb ++ List.filterMap Walk.lingering host;
+      guestTlb.linear =
+          rest.guestTlb.linear
+          ++ List.filterMap (λ x. Option.map (λ y. (x.0, y)) (Walk.lingering x.1)) guest;
+    }
+
+-- Drop the stale pages that `f` names.
+unfoldable pub sweep : (r : Paging) (m : Mmu) (f : TlbFlush) → Mmu
+sweep r m f = record m {
+  tlb = List.filter (λ w. ! (w.stale && TlbFlush-dropsHost f r w)) m.tlb;
+  guestTlb.linear =
+      List.filter (λ x. ! (x.1.stale && WalkOwner-drops x.0 x.1 r (flush f))) m.guestTlb.linear;
+}
+
+unfoldable pub stale : (m : Mmu) → Mmu
+stale m = record {
+  tlb = List.filter (λ x. x.stale) m.tlb;
+  guestTlb = record GuestTlb.empty { linear = List.filter (λ x. x.1.stale) m.guestTlb.linear };
+}
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (m : Mmu) where
+  pub data Translate : Lookup → Option MemEvent → Translation → Mmu → Type 0 where
+    host :
+        {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {t : Tlb}
+        (answer : Tlb.Translate p cpu isRam r la acc m.tlb e a t) (outside : r.inGuest ≡ false)
+        → Translate (Lookup.linear la acc) e a (record m { tlb = t })
+    guest :
+        {q : Lookup} {e : Option MemEvent} {a : Translation} {g : GuestTlb}
+        (answer : GuestTlb-Translate p cpu isRam r m.guestTlb q e a g)
+        (inside : (r.inGuest || Option.isNone (Lookup-linear? q)) ≡ true)
+        → Translate q e a (record m { guestTlb = g })
+
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (m : Mmu) where
+  pub data Fill (e : MemEvent) : Mmu → Type 0 where
+    host : {t : Tlb} (fill : Tlb.Fill p cpu r m.tlb e t) (outside : r.inGuest ≡ false)
+        → Fill e (record m { tlb = t })
+    guest : {g : GuestTlb} (fill : GuestTlb-Fill p cpu r m.guestTlb e g) (inside : r.inGuest ≡ true)
+        → Fill e (record m { guestTlb = g })
+
+-- Dirty flags set while a write waits for its translation, in the second table if `nested`.
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (m : Mmu) where
+  pub data SetDirty : Lookup → (nested : Bool) → MemEvent → Mmu → Type 0 where
+    host :
+        {la : Bits 64} {acc : Access} {e : MemEvent} {t : Tlb}
+        (marked : Tlb.SetDirty p cpu r la acc m.tlb e t) (outside : r.inGuest ≡ false)
+        → SetDirty (Lookup.linear la acc) false e (record m { tlb = t })
+    guest :
+        {q : Lookup} {nested : Bool} {e : MemEvent} {g : GuestTlb}
+        (marked : GuestTlb-SetDirty p cpu r m.guestTlb q nested e g) (inside : r.inGuest ≡ true)
+        → SetDirty q nested e (record m { guestTlb = g })
+
+module _ (m : Mmu) where
+  pub data Evict : Mmu → Type 0 where
+    host : (before after : Tlb) (w : Walk) (held : m.tlb ≡ before ++ w ∷ after)
+        → Evict (record m { tlb = before ++ after })
+    linear : (k : Nat) (held : k < List.length m.guestTlb.linear)
+        → Evict (record m { guestTlb.linear = List.eraseIdx m.guestTlb.linear k })
+    nested : (k : Nat) (held : k < List.length m.guestTlb.nested)
+        → Evict (record m { guestTlb.nested = List.eraseIdx m.guestTlb.nested k })
+
+unfoldable pub executable : (isRam : PAddr → Bool) (r : Paging) (m : Mmu) (a : PAddr) → Bool
+executable isRam r m a =
+    if r.inGuest then GuestTlb.executable m.guestTlb isRam r a else Tlb.executable m.tlb isRam r a
+
+-- Under `patchUndefined` only serializing makes another's code safe to run. SDM 3A 11.1.3.
+unfoldable pub mayHoldCode :
+    (p : Profile) (isRam : PAddr → Bool) (r : Paging) (m : Mmu) (a : PAddr) → Bool
+mayHoldCode p isRam r m a =
+    (Profile.allows p Choice.patchUndefined && isRam a) || executable isRam r m a
+
+unfoldable pub entries :
+    (cpu : CpuModel) (r : Paging) (m : Mmu) (la : Bits 64) (acc : Access) → List (PAddr × PageLevel)
+entries cpu r m la acc =
+    if r.inGuest then GuestTlb.entries m.guestTlb cpu r la acc else Tlb.entries m.tlb r la
+
+unfoldable pub targets :
+    (isRam : PAddr → Bool) (r : Paging) (m : Mmu) (la : Bits 64) → List (WalkPair × PAddr)
+targets isRam r m la =
+    let plain =
+      List.map (λ x. (record { first = some x.0; second = none }, x.1)) (Tlb.targets m.tlb r la) in
+    List.filter (λ x. isRam x.1) (if r.inGuest then GuestTlb.targets m.guestTlb r la else plain)

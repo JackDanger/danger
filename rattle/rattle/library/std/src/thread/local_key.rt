@@ -1,0 +1,281 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Thread locals that can be borrowed.
+
+use core::cell::{Cell, RefCell};
+use core::marker::{PhantomData, Unconditional};
+use core::process::abort;
+use crate::error::Error;
+use crate::fmt::{self, Debug, Display, Formatter};
+
+// For the macro.
+pub use access::{Lending, Lent, lent_local as slot};
+
+/// Declares `LocalKey`s. Each thread runs the initializer when it first uses one. A `const { .. }` one is a
+/// `const` block like any other, so the compiler computes it.
+///
+/// A key whose value's `drop` uses another thread local names it in `#[uses(..)]`, before any comment or other
+/// attribute, by a path that doesn't start with `super`. Another thread local's `uses` can name a key.
+///
+/// For a verdict, the value's `drop` has to be total and can't panic. A key's methods are partial, so such a `drop`
+/// can use only a thread local that `access::thread_local!` declares.
+#[macro_export]
+macro_rules! thread_local {
+    () => {};
+    (@path super $($rest:tt)*) => {
+        $crate::compile_error!("a path in `uses` can't start with `super`");
+    };
+    (@path $($path:tt)*) => {};
+    (#[uses($($($used:ident)::+),+ $(,)?)] $(#[$note:meta])* $visibility:vis static $name:ident $($rest:tt)*) => {
+        // The key's module reads these paths, and can't see into a function. So this refuses a key that is in one.
+        $(#[$note])*
+        use self::$name::__LocalKey as _;
+
+        $($crate::thread_local!(@path $($used)::+);)+
+        $crate::thread_local!(@uses [$(, $($used)::+)+] $(#[$note])* $visibility static $name $($rest)*);
+    };
+    ($(@uses [$($uses:tt)*])? $(#[$note:meta])* $visibility:vis static $name:ident: $type:ty = const $initial:block $(; $($rest:tt)*)?) => {
+        $crate::thread_local!(@key true [$($($uses)*)?] $(#[$note])* $visibility static $name: $type = const $initial);
+        $crate::thread_local!($($($rest)*)?);
+    };
+    ($(@uses [$($uses:tt)*])? $(#[$note:meta])* $visibility:vis static $name:ident: $type:ty = $initial:expr $(; $($rest:tt)*)?) => {
+        $crate::thread_local!(@key false [$($($uses)*)?] $(#[$note])* $visibility static $name: $type = $initial);
+        $crate::thread_local!($($($rest)*)?);
+    };
+    (@key $is_const:literal [$($uses:tt)*] $(#[$note:meta])* $visibility:vis static $name:ident: $type:ty = $initial:expr) => {
+        $(#[$note])*
+        $visibility const $name: $crate::thread::LocalKey<$type> =
+            $crate::thread::LocalKey::__new(
+                <$name::__LocalKey as $crate::thread::local_key::Declaration<$type>>::store,
+                <$name::__LocalKey as $crate::thread::local_key::Declaration<$type>>::lent,
+                <$name::__LocalKey as $crate::thread::local_key::Declaration<$type>>::initial,
+                $is_const,
+            );
+
+        $crate::thread::local_key::slot!(
+            $(#[$note])* $visibility mod $name: $type, uses [$crate::alloc::Global] $($uses)*
+        );
+
+        $(#[$note])*
+        impl $crate::thread::local_key::Declaration<$type> for $name::__LocalKey {
+            fn store(new: $crate::option::Option<$type>) -> $crate::option::Option<$type> {
+                Self::access(new)
+            }
+
+            #[inline]
+            unsafe fn lent() -> $crate::thread::local_key::Lending<$type> {
+                unsafe { Self::lend() }
+            }
+
+            fn initial() -> $type {
+                $initial
+            }
+
+            #[inline]
+            fn is_const() -> $crate::thread::local_key::Flag {
+                $is_const
+            }
+        }
+    };
+}
+
+/// The macro names this, as a caller's item could hide `bool`.
+pub type Flag = bool;
+
+/// What the macro writes for each key.
+pub trait Declaration<T> {
+    /// It aborts from the start of the slot's destructor on.
+    fn store(new: Option<T>) -> Option<T>;
+
+    /// The result mustn't be used once the slot's destructor has started. An error says whether it has.
+    unsafe fn lent() -> Lending<T>;
+
+    fn initial() -> T;
+
+    /// Such a key acts as if it had its first value from the start.
+    fn is_const() -> bool;
+}
+
+/// A key's value is being dropped, or has been.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccessError(());
+
+impl Debug for AccessError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessError")
+    }
+}
+
+impl Display for AccessError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.pad("already destroyed")
+    }
+}
+
+impl Error for AccessError {}
+
+/// A `T` for each thread.
+#[derive(Drop)]
+pub struct LocalKey<T> {
+    store: fn(Option<T>) -> Option<T>,
+    lent: unsafe fn() -> Lending<T>,
+    initial: fn() -> T,
+    is_const: bool,
+}
+
+impl<T> Copy for LocalKey<T> {}
+
+impl<T> Clone for LocalKey<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> LocalKey<T> {
+    #[doc(hidden)]
+    pub const fn __new(
+        store: fn(Option<T>) -> Option<T>,
+        lent: unsafe fn() -> Lending<T>,
+        initial: fn() -> T,
+        is_const: bool,
+    ) -> Self {
+        LocalKey {
+            store,
+            lent,
+            initial,
+            is_const,
+        }
+    }
+}
+
+impl<T: Drop> LocalKey<T> {
+    /// Aborts once this thread has started to drop the value.
+    #[inline]
+    #[partial]
+    pub fn with<F: FnOnce(&T) -> R + Unconditional, R>(&self, borrower: F) -> R {
+        let value = match unsafe { (self.lent)() } {
+            Ok(value) => value,
+            Err(_) => self.initialize(),
+        };
+        unsafe { value.with(borrower) }
+    }
+
+    /// It fails once this thread has started to drop the value, which proved code rules out.
+    #[inline]
+    #[partial]
+    #[never_panics]
+    pub fn try_with<F: FnOnce(&T) -> R + Unconditional + Drop, R>(
+        &self,
+        borrower: F,
+    ) -> Result<R, AccessError> {
+        let value = match unsafe { (self.lent)() } {
+            Ok(value) => value,
+            Err(true) => return Err(AccessError(())),
+            Err(false) => self.try_initialize()?,
+        };
+        Ok(unsafe { value.with(borrower) })
+    }
+
+    #[inline(never)]
+    #[partial]
+    fn initialize(&self) -> Lent<T> {
+        match self.try_initialize() {
+            Ok(value) => value,
+            Err(_) => abort(),
+        }
+    }
+
+    /// If the initializer itself borrows this key, the value that it borrowed stays.
+    #[inline(never)]
+    #[partial]
+    #[never_panics]
+    fn try_initialize(&self) -> Result<Lent<T>, AccessError> {
+        (self.store)(Some((self.initial)()));
+        match unsafe { (self.lent)() } {
+            Ok(value) => Ok(value),
+            Err(_) => Err(AccessError(())),
+        }
+    }
+}
+
+impl<T: Drop> LocalKey<Cell<T>> {
+    #[inline]
+    #[partial]
+    pub fn get(&self) -> T
+    where
+        T: Copy,
+    {
+        self.with(|cell| cell.get())
+    }
+
+    /// This runs only a `const` initializer, whose value it drops.
+    #[inline]
+    #[partial]
+    pub fn set(&self, value: T) {
+        let cell = match unsafe { (self.lent)() } {
+            Ok(cell) => cell,
+            Err(_) if self.is_const => self.initialize(),
+            Err(_) => return drop((self.store)(Some(Cell::new(value)))),
+        };
+        unsafe { cell.with(|cell| cell.set(value)) }
+    }
+
+    #[inline]
+    #[partial]
+    pub fn replace(&self, value: T) -> T {
+        self.with(|cell| cell.replace(value))
+    }
+
+    #[inline]
+    #[partial]
+    pub fn take(&self) -> T
+    where
+        T: Default,
+    {
+        self.with(|cell| cell.take())
+    }
+}
+
+impl<T: Drop> LocalKey<RefCell<T>> {
+    #[inline]
+    #[partial]
+    pub fn with_borrow<F: FnOnce(&T) -> R + Unconditional, R>(&self, borrower: F) -> R {
+        self.with(|cell| borrower(&*cell.borrow()))
+    }
+
+    #[inline]
+    #[partial]
+    pub fn with_borrow_mut<F: FnOnce(&mut T) -> R + Unconditional, R>(&self, borrower: F) -> R {
+        self.with(|cell| borrower(&mut *cell.borrow_mut()))
+    }
+
+    /// This runs only a `const` initializer, whose value it drops.
+    #[inline]
+    #[partial]
+    pub fn set(&self, value: T) {
+        let cell = match unsafe { (self.lent)() } {
+            Ok(cell) => cell,
+            Err(_) if self.is_const => self.initialize(),
+            Err(_) => return drop((self.store)(Some(RefCell::new(value)))),
+        };
+        unsafe { cell.with(|cell| *cell.borrow_mut() = value) }
+    }
+
+    #[inline]
+    #[partial]
+    pub fn replace(&self, value: T) -> T {
+        self.with(|cell| cell.replace(value))
+    }
+
+    #[inline]
+    #[partial]
+    pub fn take(&self) -> T
+    where
+        T: Default,
+    {
+        self.with(|cell| cell.take())
+    }
+}

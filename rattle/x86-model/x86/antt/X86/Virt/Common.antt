@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What both vendors share: the state of a guest, the description of events, and exits. In comments
+-- under `Virt/`, "usually" says what happens when the nearby `Choice` is not shown.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Delivery.EventKind
+use X86.Delivery.EventKind.{EventKind, VectorOf-breakpoint, VectorOf-overflow, eqEventKind}
+use X86.Delivery.Gate.{Delivery-errorCode}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, eqBits, false, none, ofDiscrete, some, true,
+  if◌then◌else◌, ◌&&◌, ◌+++◌, ◌|||◌, ◌∷◌,
+}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Prog.{Exit, Prog, Stop, Unmodelled}
+use X86.Machine.Prog.Exit.{resume, stop}
+use X86.Machine.Request.{Req, VirtReq}
+use X86.Sem.Sem.{
+  Sem, anyBits, ask, commit, lift, modifyRegs, persist, pure, regs, stuck, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Interrupt, vector as Interrupt-vector}
+use X86.State.Mode.{Regs-inRealMode}
+use X86.State.Virt.{Virt, VirtMode, VmExit}
+use X86.Std.List
+use X86.Std.Option
+
+-- The states in which an entry leaves a guest, and which an exit reports. SDM 3C 27.4.2.
+pub data ActivityState : Type 0 where
+  active halted shutdown waitForSipi : ActivityState
+
+instance abbrev pub eqActivityState : DecidableEq ActivityState
+eqActivityState = ofDiscrete hlevel
+
+-- A processor in MWAIT counts as active. SDM 3C 30.1.
+unfoldable pub ActivityState-ofStop : Option Stop → ActivityState
+ActivityState-ofStop (some Stop.halted) = halted
+ActivityState-ofStop (some Stop.shutdown) = shutdown
+ActivityState-ofStop (some Stop.waitForSipi) = waitForSipi
+ActivityState-ofStop (some (Stop.waiting _)) = active
+ActivityState-ofStop none = active
+
+-- How a program ends that leaves the processor in this state.
+unfoldable pub ActivityState-ending : ActivityState → Exit
+ActivityState-ending active = resume
+ActivityState-ending halted = stop Stop.halted
+ActivityState-ending shutdown = stop Stop.shutdown
+ActivityState-ending waitForSipi = stop Stop.waitForSipi
+
+-- An event as control blocks describe it, with any error code in the upper half.
+abbrev pub EventWord : Type 0
+EventWord = Bits 64
+
+unfoldable pub EventWord-vector : (w : EventWord) → Bits 8
+EventWord-vector w = Bits.slice w 0 8
+
+unfoldable pub EventWord-hasErrorCode : (w : EventWord) → Bool
+EventWord-hasErrorCode w = Bits.bit w 11
+
+unfoldable pub EventWord-nestedException : (w : EventWord) → Bool
+EventWord-nestedException w = Bits.bit w 13
+
+unfoldable pub EventWord-valid : (w : EventWord) → Bool
+EventWord-valid w = Bits.bit w 31
+
+unfoldable pub EventWord-errorCode : (w : EventWord) → Option (Bits 32)
+EventWord-errorCode w = if EventWord-hasErrorCode w then some (Bits.slice w 32 32) else none
+
+unfoldable pub EventWord-kind : (w : EventWord) → EventKind
+EventWord-kind w = List.getD EventKind.all (Bits.field w 8 3) EventKind.other
+
+unfoldable pub EventWord-isOneOf : (w : EventWord) (kinds : List EventKind) → Bool
+EventWord-isOneOf w kinds = EventWord-valid w && List.contains kinds (EventWord-kind w)
+
+-- The vector is that of INT3 or INTO.
+unfoldable pub EventWord-namesTrap : (w : EventWord) → Bool
+EventWord-namesTrap w =
+    List.contains [ VectorOf-breakpoint, VectorOf-overflow ] (EventWord-vector w)
+
+unfoldable pub EventWord-marked : (w : EventWord) (unblockedNmi inner : Bool) → EventWord
+EventWord-marked w unblockedNmi inner = Bits.setBit (Bits.setBit w 12 unblockedNmi) 13 inner
+
+unfoldable pub Virt-resume : {α : Type 0} (a : ActivityState) → Sem α
+Virt-resume a = do commit; lift (Prog.exit (ActivityState-ending a))
+
+unfoldable pub Virt-setVirt : (f : Virt → Virt) → Sem Unit
+Virt-setVirt f = modifyRegs λ r. record r { virt = f r.virt }
+
+unfoldable pub Virt-setMode : (x : VirtMode) → Sem Unit
+Virt-setMode x = Virt-setVirt λ v. record v { mode = x }
+
+-- Nothing is cached any more from guests that ran before the run began.
+unfoldable pub Virt-forgetPast : Sem Unit
+Virt-forgetPast = Virt-setVirt λ v. record v { pastUnknown = false }
+
+-- The change outlasts a fault.
+unfoldable pub Virt-persistVirt : (f : Virt → Virt) → Sem Unit
+Virt-persistVirt f = persist λ r. record r { virt = f r.virt }
+
+unfoldable pub Virt-persistMode : (x : VirtMode) → Sem Unit
+Virt-persistMode x = Virt-persistVirt λ v. record v { mode = x }
+
+unfoldable pub Virt-orAny : Option (Bits 64) → Sem (Bits 64)
+Virt-orAny (some x) = pure x
+Virt-orAny none = anyBits 64
+
+unfoldable pub Virt-eventWord : (kind : EventKind) (e : Interrupt) → Sem EventWord
+Virt-eventWord kind e = do
+  code ← if Regs-inRealMode (← regs) then pure none else Delivery-errorCode e
+  let low =
+      Bits.ofFlags 32 [ (11, Option.isSome code), (31, true) ]
+      ||| Bits.zext 32 (Bits.ofNat 3 (EventKind.number kind) +++ Interrupt-vector e)
+  let word : Bits 64 = Bits.zext 32 (← Virt-orAny code) +++ low
+  pure word
+
+-- End what the guest is doing. The saved registers are what the host sees. `supervise` replaces
+-- the rest of the program by the exit, so a guest never reaches `stuck`.
+unfoldable pub Virt-vmExit : {α : Type 0} (x : VmExit) → Sem α
+Virt-vmExit x = do ask (Req.virt (VirtReq.notify (GuestNotice.exit x))); stuck Unmodelled.system
+
+-- What the guest was doing when it exits.
+pub record Virt-ExitContext : Type 0 where
+  -- The event being delivered, and where it would return.
+  pub event : Option (Interrupt × Bits 64)
+  pub began : ActivityState
+  pub activity : ActivityState
+  pub lockedBus : Bool
+  pub userInterrupt : Bool
+  -- Whether the instruction reads the operand that it was refused to write.
+  pub readsFirst : Option Bool
+  -- The end of the instruction that faults.
+  pub next : Option (Bits 64)
+  pub apicWrite : Option Nat
+
+unfoldable pub Virt-ExitContext-start : (a : ActivityState) → Virt-ExitContext
+Virt-ExitContext-start a = record {
+  event = none;
+  began = a;
+  activity = a;
+  lockedBus = false;
+  userInterrupt = false;
+  readsFirst = none;
+  next = none;
+  apicWrite = none;
+}

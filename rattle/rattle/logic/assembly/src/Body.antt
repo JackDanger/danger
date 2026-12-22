@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code of an `asm fn` has to do, in terms of its arguments' values.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleAssembly.Calls use Computes, Passed, Scalar, float, pointer, scalar, word
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.State use Size, bits, bytes, lane, size32, size64, size8
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, canonical_nan
+from RattleIntegers.Integer use modulo, negative, pos, ℤ, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Body : Type 1 where
+  pub code : List Instruction
+  -- Anything else that the crate has to prove.
+  pub Claims : Type 0
+
+-- ## Values
+
+-- A `Simd` is an array. A struct is its fields, which lie in order with no padding.
+pub data Kind : Type 0 where
+  unsigned : Size → Kind
+  signed : Size → Kind
+  boolean : Kind
+  float32 : Kind
+  float64 : Kind
+  array : Kind → ℕ → Kind
+  field : Kind → (rest : Kind) → Kind
+  last_field : Kind → Kind
+
+abbrev pub Value : Kind → Type 0
+Value (unsigned _) = ℕ
+Value (signed _) = ℤ
+Value boolean = Bool
+Value float32 = Float
+Value float64 = Float
+Value (array kind _) = List (Value kind)
+Value (field kind rest) = Value kind × Value rest
+Value (last_field kind) = Value kind
+
+abbrev pub default : (kind : Kind) → Value kind
+default (unsigned _) = 0
+default (signed _) = pos 0
+default boolean = false
+default float32 = canonical_nan
+default float64 = canonical_nan
+default (array _ _) = []
+default (field kind rest) = (default kind, default rest)
+default (last_field kind) = default kind
+
+abbrev pub IsFloat : Format → Size → Float → Type 0
+IsFloat format size x = to_bits format x < 2 ^ bits size × (of_bits format (to_bits format x) ≡ x)
+
+abbrev pub IsValid : (kind : Kind) → Value kind → Type 0
+IsValid (unsigned size) n = n < 2 ^ bits size
+IsValid (signed size) n = negative (2 ^ (bits size - 1)) ≤ℤ n × n <ℤ pos (2 ^ (bits size - 1))
+IsValid boolean _ = Unit
+IsValid float32 x = IsFloat binary32 size32 x
+IsValid float64 x = IsFloat binary64 size64 x
+IsValid (array kind n) all =
+    (length all ≡ n) × ((i : ℕ) → i < n → IsValid kind (get_or all i (default kind)))
+IsValid (field kind rest) it = IsValid kind it.0 × IsValid rest it.1
+IsValid (last_field kind) it = IsValid kind it
+
+abbrev pub narrower : Size → Size → Size
+narrower one other = cond (ltb (bytes one) (bytes other)) one other
+
+abbrev pub pieces : (small large : Size) → ℕ
+pieces small large = bytes large / bytes small
+
+-- A struct's numbers are all cut to the size of its narrowest.
+abbrev pub cut : (small large : Size) (numbers : ℕ → ℕ) (index : ℕ) → ℕ
+cut small large numbers i =
+    let n = pieces small large in cond (ltb 1 n) (lane small (i % n) (numbers (i / n))) (numbers i)
+
+-- A value lies in memory as `count_of` numbers of `size_of`.
+abbrev pub size_of : Kind → Size
+size_of (unsigned size) = size
+size_of (signed size) = size
+size_of boolean = size8
+size_of float32 = size32
+size_of float64 = size64
+size_of (array kind _) = size_of kind
+size_of (field kind rest) = narrower (size_of kind) (size_of rest)
+size_of (last_field kind) = size_of kind
+
+abbrev pub has_parts : Kind → Bool
+has_parts (array _ _) = true
+has_parts (field _ _) = true
+has_parts (last_field _) = true
+has_parts _ = false
+
+abbrev pub count_of : Kind → ℕ
+count_of (array kind n) = cond (has_parts kind) (n * count_of kind) n
+count_of (field kind rest) =
+    let size = size_of (field kind rest) in
+    pieces size (size_of kind) * count_of kind + pieces size (size_of rest) * count_of rest
+count_of (last_field kind) = count_of kind
+count_of _ = 1
+
+abbrev pub number_at : (kind : Kind) → Value kind → (index : ℕ) → ℕ
+number_at (unsigned _) n _ = n
+number_at (signed size) n _ = modulo n (2 ^ bits size)
+number_at boolean b _ = cond b 1 0
+number_at float32 x _ = to_bits binary32 x
+number_at float64 x _ = to_bits binary64 x
+number_at (array kind _) all i =
+    number_at kind (get_or all (cond (has_parts kind) (i / count_of kind) i) (default kind))
+      (i % count_of kind)
+number_at (field kind rest) it i =
+    let size = size_of (field kind rest) in
+    let first = pieces size (size_of kind) * count_of kind in
+    cond (ltb i first) (cut size (size_of kind) (number_at kind it.0) i)
+      (cut size (size_of rest) (number_at rest it.1) (i - first))
+number_at (last_field kind) it i = number_at kind it i
+
+-- Only a scalar is passed or returned by value: the compiler refuses others, and a routine would fault.
+abbrev pub scalar_of : (kind : Kind) → Value kind → Scalar
+scalar_of float32 x = float size32 (to_bits binary32 x)
+scalar_of float64 x = float size64 (to_bits binary64 x)
+scalar_of kind it = word (size_of kind) (number_at kind it 0)
+
+-- ## Calls
+
+pub data Argument : Type 0 where
+  by_value : (kind : Kind) → Value kind → Argument
+  shared : (kind : Kind) → Value kind → Argument
+  unique : (kind : Kind) → Value kind → Argument
+  shared_slice : (kind : Kind) → List (Value kind) → Argument
+  unique_slice : (kind : Kind) → List (Value kind) → Argument
+
+abbrev pub IsShort : (kind : Kind) → List (Value kind) → Type 0
+IsShort kind all = bytes (size_of kind) * count_of (array kind (length all)) < 2 ^ 63
+
+abbrev pub AreValid : List Argument → Type 0
+AreValid [] = Unit
+AreValid (by_value kind it ∷ rest) = IsValid kind it × AreValid rest
+AreValid (shared kind it ∷ rest) = IsValid kind it × AreValid rest
+AreValid (unique kind it ∷ rest) = IsValid kind it × AreValid rest
+AreValid (shared_slice kind all ∷ rest) =
+    IsValid (array kind (length all)) all × AreValid rest × IsShort kind all
+AreValid (unique_slice kind all ∷ rest) =
+    IsValid (array kind (length all)) all × AreValid rest × IsShort kind all
+
+-- The last value of each `&mut`.
+abbrev pub Left : List Argument → Type 0
+Left [] = Unit
+Left (unique kind _ ∷ rest) = Value kind × Left rest
+Left (unique_slice kind _ ∷ rest) = List (Value kind) × Left rest
+Left (_ ∷ rest) = Left rest
+
+abbrev pub IsValidLeft : (arguments : List Argument) → Left arguments → Type 0
+IsValidLeft [] _ = Unit
+IsValidLeft (unique kind _ ∷ rest) left = IsValid kind left.0 × IsValidLeft rest left.1
+IsValidLeft (unique_slice kind all ∷ rest) left =
+    IsValid (array kind (length all)) left.0 × IsValidLeft rest left.1
+IsValidLeft (_ ∷ rest) left = IsValidLeft rest left
+
+abbrev pub Result : Option Kind → Type 0
+Result none = Unit
+Result (some kind) = Value kind
+
+abbrev pub IsValidResult : (result : Option Kind) → Result result → Type 0
+IsValidResult none _ = Unit
+IsValidResult (some kind) it = IsValid kind it
+
+abbrev pub pointer_to : (kind : Kind) → Value kind → Option (ℕ → ℕ) → Passed
+pointer_to kind it = pointer (size_of kind) (count_of kind) (number_at kind it)
+
+-- A slice is its address and then its length.
+abbrev pub passed : (arguments : List Argument) → Left arguments → List Passed
+passed [] _ = []
+passed (by_value kind it ∷ rest) left = scalar (scalar_of kind it) ∷ passed rest left
+passed (shared kind it ∷ rest) left = pointer_to kind it none ∷ passed rest left
+passed (unique kind it ∷ rest) left =
+    pointer_to kind it (some (number_at kind left.0)) ∷ passed rest left.1
+passed (shared_slice kind all ∷ rest) left =
+    pointer_to (array kind (length all)) all none
+    ∷ scalar (word size64 (length all))
+    ∷ passed rest left
+passed (unique_slice kind all ∷ rest) left =
+    pointer_to (array kind (length all)) all (some (number_at (array kind (length all)) left.0))
+    ∷ scalar (word size64 (length all))
+    ∷ passed rest left.1
+
+abbrev pub returned : (result : Option Kind) → Result result → Option Scalar
+returned none _ = none
+returned (some kind) it = some (scalar_of kind it)
+
+-- The contract allows just one answer, so it is the reference's, and the code gives it.
+pub record Implements {ℓ} (body : Body) (arguments : List Argument) (kind : Option Kind)
+    (Allows : Result kind → Left arguments → Type ℓ) : Type ℓ where
+  pub result : Result kind
+  pub left : Left arguments
+  pub is_valid : IsValidResult kind result × IsValidLeft arguments left
+  pub is_allowed : Allows result left
+  pub is_only : (other : Result kind) (others : Left arguments)
+      → IsValidResult kind other × IsValidLeft arguments others
+      → Allows other others
+      → (other ≡ result) × (others ≡ left)
+  pub computes : Computes body.code (passed arguments left) (returned kind result)

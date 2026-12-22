@@ -1,0 +1,287 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A torn load shifts each piece into place and ors them together. So each bit of the result comes
+-- from memory if some piece covers its byte, and is otherwise zero.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Memory use load_bytes
+from RattleX86Execution.Environment use CanPage, Environment, HasBytes, Permits, place_of, places_of
+from RattleX86Execution.Pieces use
+    Covers, IsPiece, Span, also, in_range, nothing, place_from, whole_span
+from RattleX86Execution.Proofs.Places use
+    Permits-IsReadable, load_bytes_from_places, places_of_from_start
+from RattleX86Execution.Proofs.Sharing use
+    Becomes_refl, Finds-ret, FromNowOn-read_only, SharedWp-Finds, SharedWp_weaken
+from RattleX86Execution.Proofs.Tearing use
+    Covers-append, Covers_congr, Finds-linearPieces, Finds-shuffle, Finds-split
+from RattleX86Execution.Sharing use Finds, asks, read_only
+from RattleX86Execution.User use user_access
+from RattleX86Words.Proofs.Bits use
+    bit-lane, bit-ofNat, bit-or, bit-shl, bit-zero, bit-zext, same_bits
+from RattleX86Words.Proofs.Lanes use eq-ofLanes
+from RattleX86Words.Proofs.Lists use
+    Every-map, length-map, length-range', map-range'_alike, range'_bounds
+from RattleX86Words.Proofs.Sizes use Size-bits_bounds
+from X86.Base.Address use Contents, Contents-read, PAddr
+from X86.Base.Bits use Bits, Byte, bit, ofBytes, ofLanes, ofList, ofNat, toNat
+use X86.Base.Size as Sizes
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Config.Choice use Choice
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, false, ◌&&◌, ◌|||◌, ◌||◌
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Sem.Physical use
+    Atomicity, Piece, load, loadLinear, loadPiece, loadPieces, split, unordered
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_lt
+from X86.Std.List use flatten, foldl, foldr, map, range, range'
+from native.Bits use test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, zero-test_bit
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt, mod-lt, mul-add-mod_self_right, suc-mul
+from std.Path use ap, refl, ◌≡◌
+
+-- ## An operand whose bytes may be anywhere
+
+mod _ (memory : Contents) (place_at : ℕ → PAddr) where
+  abbrev byte_at : (index : ℕ) → ℕ
+  byte_at index = toNat (Table.get memory (place_at index))
+
+  Contents-read-map : (width first count : ℕ)
+      → Contents-read memory width (map place_at (range' first count))
+        ≡ ofNat width (load_bytes byte_at count first)
+  unfolding Contents-read ofBytes ofList load_bytes
+  Contents-read-map width first count = ap (ofNat width) (as_number first count)
+    where
+      as_number : (first count : ℕ)
+          → foldr
+              (λ (byte : Byte) above. toNat byte + 256 * above)
+              0
+              (map (Table.get memory) (map place_at (range' first count)))
+            ≡ load_bytes byte_at count first
+      as_number _ zero = refl
+      as_number first (suc count) = rw (as_number (suc first) count)
+
+  test_bit-load_bytes : (count first i : ℕ)
+      → test_bit (load_bytes byte_at count first) i
+        ≡ ltb (i / 8) count && test_bit (byte_at (first + i / 8)) (i % 8)
+  unfolding load_bytes
+  test_bit-load_bytes zero _ i = grind_qf only (zero-test_bit i)
+  test_bit-load_bytes (suc count) first i =
+      let value = load_bytes byte_at (suc count) first in
+      let is_byte = toNat_lt (Table.get memory (place_at first)) in
+      let lowest : value % 2 ^ 8 ≡ byte_at first = omega in
+      let others : value / 2 ^ 8 ≡ load_bytes byte_at count (suc first) = omega in
+      grind_qf only (rw lowest at (test_bit-mod-two-pow 8 value i),
+        rw others at (test_bit-div-two-pow 8 value (i - 8)),
+        test_bit-load_bytes count (suc first) (i - 8))
+
+  abbrev bit_among : (wanted : ℕ → Bool) (i : ℕ) → Bool
+  bit_among wanted i = wanted (i / 8) && test_bit (byte_at (i / 8)) (i % 8)
+
+  mod _ {env : Environment} {size : ℕ} (width : ℕ)
+      (is_readable : (index : ℕ) → index < size → env.space.IsReadable (place_at index)) where
+    abbrev LoadsSpan : Prog (Bits width) → Span size → Type 0
+    LoadsSpan tree span =
+        Finds env read_only memory tree
+          λ value. (i : ℕ) → i < width → bit value i ≡ bit_among (in_range span.first span.count) i
+
+    LoadsSpan-loadPiece : (piece : Piece) (span : Span size)
+        → IsPiece place_at size piece span
+        → LoadsSpan (loadPiece width piece) span
+    unfolding loadPiece Prog.request Prog.bind
+    LoadsSpan-loadPiece _ (record { first = first; count = count; is_inside = inside }) is_piece =
+        rw is_piece (
+          asks
+            (Every-map env.space.IsReadable place_at (range' first count)
+              λ index listed. is_readable index (omega (range'_bounds first count listed).1))
+            Becomes_refl
+            λ _ unchanged _ is_read. Finds-ret λ i in_width.
+              rw (← is_read, ← unchanged.out, Contents-read-map, bit-shl, bit-zext, bit-ofNat,
+                  test_bit-load_bytes, length-map, length-range')
+                (grind_qf only in_width))
+
+    mod _ {A : Type 0} {StandsFor : A → Span size → Type 0} (load_item : A → Prog (Bits width))
+        (loads : (item : A) (span : Span size)
+          → StandsFor item span
+          → LoadsSpan (load_item item) span) where
+      Finds-mapM_loads : {items : List A} {wanted : ℕ → Bool}
+          → Covers size StandsFor items wanted
+          → Finds env read_only memory (Prog.mapM load_item items) λ values.
+            (start : Bits width) (i : ℕ)
+            → i < width
+            → bit (foldl ◌|||◌ start values) i ≡ bit start i || bit_among wanted i
+      unfolding Prog.mapM
+      Finds-mapM_loads (nothing none) = Finds-ret λ _ i _. grind_qf only (none (i / 8))
+      Finds-mapM_loads (also span stands rest union) =
+          SharedWp-Finds (loads _ span stands) λ value own.
+            SharedWp-Finds (Finds-mapM_loads rest) λ _ others. Finds-ret λ start i in_width.
+              grind_qf only (others (start ||| value) i in_width, bit-or start value i,
+                own i in_width, union (i / 8))
+
+      Finds_whole_operand : {items : List A}
+          → Covers size StandsFor items (in_range 0 size)
+          → Finds env read_only memory
+              (Prog.bind
+                (Prog.mapM load_item items)
+                λ values. Prog.ret (foldl ◌|||◌ (ofNat width 0) values))
+              (◌≡ ofNat width (load_bytes byte_at size 0))
+      Finds_whole_operand covers = SharedWp-Finds (Finds-mapM_loads covers) λ values gathered.
+          Finds-ret (
+            same_bits (foldl ◌|||◌ (ofNat width 0) values) (ofNat width (load_bytes byte_at size 0))
+              λ i in_width.
+                rw (gathered _ i in_width, bit-zero, bit-ofNat, test_bit-load_bytes)
+                  (grind_qf only in_width))
+
+    Finds-loadPieces : {pieces : List Piece}
+        → Covers size (IsPiece place_at size) pieces (in_range 0 size)
+        → Finds env read_only memory
+            (loadPieces width pieces)
+            (◌≡ ofNat width (load_bytes byte_at size 0))
+    unfolding loadPieces
+    Finds-loadPieces = Finds_whole_operand (loadPiece width) LoadsSpan-loadPiece
+
+-- ## Consecutive bytes
+
+mod _ {env : Environment} {memory : Contents} {bytes : ℕ → ℕ}
+    (has_bytes : HasBytes env bytes memory) {kind : AccessKind} {address size : ℕ}
+    (permitted : Permits env kind address size) where
+  pub Contents-read-places_of : (width : ℕ)
+      → Contents-read memory width (places_of env address size)
+        ≡ ofNat width (load_bytes bytes size address)
+  Contents-read-places_of width =
+      rw (places_of_from_start, ← load_bytes_from_places permitted has_bytes)
+        (Contents-read-map memory (place_from env address) width 0 size)
+
+  mod _ (cpu : CpuModel) (atomicity : Atomicity) (width : ℕ) where
+    pub Finds-load :
+        Finds env read_only memory
+          (load cpu atomicity width (places_of env address size))
+          (◌≡ ofNat width (load_bytes bytes size address))
+    unfolding load
+    Finds-load =
+        rw (places_of_from_start, ← load_bytes_from_places permitted has_bytes)
+          (SharedWp-Finds
+            (Finds-split cpu atomicity false (place_from env address) (whole_span size))
+            λ _.
+              Finds-loadPieces memory (place_from env address) width (Permits-IsReadable permitted))
+
+    pub Finds-loadLinear : (linear : Bits 64)
+        → width / 8 ≡ size
+        → toNat linear ≡ address
+        → 0 < size
+        → size ≤ 4096
+        → CanPage env memory
+        → Finds env read_only memory
+            (loadLinear cpu atomicity (user_access kind) linear width)
+            (◌≡ ofNat width (load_bytes bytes size address))
+    unfolding loadLinear
+    Finds-loadLinear linear has_size is_at not_empty fits_page can_page =
+        rw (has_size, ← load_bytes_from_places permitted has_bytes)
+          (SharedWp-Finds
+            (Finds-linearPieces cpu atomicity false (FromNowOn-read_only (CanPage env) can_page)
+              linear is_at permitted not_empty fits_page _)
+            λ _.
+              Finds_whole_operand memory (place_from env address) width
+                (Permits-IsReadable permitted) _
+                λ _ span finds. SharedWp-Finds finds λ piece.
+                  LoadsSpan-loadPiece memory (place_from env address) width
+                    (Permits-IsReadable permitted) piece span)
+
+-- ## One element, over and over
+
+mod _ {env : Environment} {memory : Contents} (address size : ℕ) (cpu : CpuModel)
+    (atomicity : Atomicity) where
+  abbrev in_turn : (index : ℕ) → PAddr
+  in_turn index = place_from env address (index % size)
+
+  abbrev copy_at : (lane : ℕ) → Piece
+  copy_at lane = record { offset = lane * size; loc = places_of env address size }
+
+  copy_is_piece : (lane : ℕ) → places_of env address size ≡ map in_turn (range' (lane * size) size)
+  unfolding places_of
+  copy_is_piece lane =
+      map-range'_alike (place_of env) in_turn size address (lane * size)
+        λ index inside. rw (mul-add-mod_self_right lane size index, mod-eq_of_lt inside)
+
+  Finds-split_copies : (total first count : ℕ)
+      → first * size + count * size ≤ total
+      → Finds env read_only memory
+          (Prog.mapM (split cpu atomicity false) (map copy_at (range' first count)))
+          λ found.
+            Covers total
+              (IsPiece in_turn total)
+              (flatten found)
+              (in_range (first * size) (count * size))
+  unfolding Prog.mapM
+  Finds-split_copies _ _ zero _ = Finds-ret (nothing λ _. grind_qf only tt)
+  Finds-split_copies total first (suc count) inside =
+      let span : Span total = record {
+        first = first * size;
+        count = size;
+        is_inside = omega (suc-mul count size);
+      } in
+      SharedWp-Finds
+        (rw (← copy_is_piece first) at (
+          Finds-split {env = env} {rely = read_only} {now = memory} cpu atomicity false in_turn
+            span))
+        λ _ own.
+          SharedWp-Finds
+            (Finds-split_copies total (suc first) count
+              (omega (suc-mul first size, suc-mul count size)))
+            λ _ others. Finds-ret (
+              Covers_congr (Covers-append own others)
+                λ _. grind_qf only (suc-mul first size, suc-mul count size))
+
+lanes_repeat : (memory : Contents) (place_at : ℕ → PAddr) (width : ℕ) (element : Size)
+    → let size = Sizes.bytes element in
+      let bits = Sizes.bits element in
+      bits * (width / bits) ≡ width
+      → ofNat width
+          (load_bytes (byte_at memory λ index. place_at (index % size)) (width / bits * size) 0)
+        ≡ ofLanes width bits λ _. ofNat bits (load_bytes (byte_at memory place_at) size 0)
+unfolding Sizes.bytes
+lanes_repeat memory place_at width Size.b8 fills = eq-ofLanes _ _ _ fills λ lane is_lane.
+    same_bits _ _ λ i in_lane.
+      simp (bit-lane, bit-ofNat, test_bit-load_bytes memory place_at,
+          test_bit-load_bytes memory λ index. place_at (index % 1))
+        (grind_qf only (is_lane, in_lane))
+lanes_repeat memory place_at width element fills = eq-ofLanes _ _ _ fills λ lane is_lane.
+    same_bits _ _ λ i in_lane.
+      simp (bit-lane, bit-ofNat, test_bit-load_bytes memory place_at,
+          test_bit-load_bytes memory λ index. place_at (index % Sizes.bytes element))
+        (grind_qf only (is_lane, in_lane))
+
+pub Finds_repeated_loads :
+    {env : Environment} {memory : Contents} {bytes : ℕ → ℕ} {address : ℕ} (width : ℕ)
+    (element : Size) (atomicity : Atomicity) (choice : Choice)
+    → let size = Sizes.bytes element in
+      let bits = Sizes.bits element in
+      HasBytes env bytes memory
+      → Permits env AccessKind.read address size
+      → bits * (width / bits) ≡ width
+      → Finds env read_only memory
+          (unordered env.cpu atomicity false choice (
+            map
+              (λ lane. record { offset = lane * size; loc = places_of env address size })
+              (range (width / bits))))
+          λ pieces.
+            Finds env read_only memory
+              (loadPieces width pieces)
+              (◌≡ ofLanes width bits λ _. ofNat bits (load_bytes bytes size address))
+unfolding unordered Sizes.bytes
+Finds_repeated_loads {env} {memory} {address} width element atomicity choice has_bytes permitted
+      fills =
+    let size = Sizes.bytes element in
+    let lanes = width / Sizes.bits element in
+    let not_empty : 0 < size = omega (Size-bits_bounds element).0 in
+    rw (← load_bytes_from_places permitted has_bytes,
+        ← lanes_repeat memory (place_from env address) width element fills)
+      (SharedWp-Finds
+        (Finds-split_copies address size env.cpu atomicity (lanes * size) 0 lanes omega)
+        λ _ covers. SharedWp_weaken (Finds-shuffle covers choice) λ _ _ _ shuffled.
+          Finds-loadPieces memory (λ index. place_from env address (index % size)) width
+            (λ index _. Permits-IsReadable permitted _ (mod-lt index not_empty))
+            (Covers_congr shuffled λ _. grind_qf only tt))

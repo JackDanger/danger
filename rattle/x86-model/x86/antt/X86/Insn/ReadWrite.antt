@@ -1,0 +1,382 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The meaning of integer operands: reading, writing and updating them.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16Up, Size16Up-bits, bits as Size-bits, bytes as Size-bytes, eqSize16Up,
+}
+use X86.Base.Size.Size.{b32, b8}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  alignedWrapFaults, evexMisreadsRsp, flagsBeforeStore, laterFaultFirst, partOrderFree,
+  partialStoreOnFault, rmwTranslatesTwice, segmentBeforeAlignment, wrapFree,
+}
+use X86.Init.{
+  Bool, Nat, [], addBits, addNat, divNat, eqNat, min, modNat, none, some, subNat, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌^◌,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Memory.StoreKind.{plain}
+use X86.Sem.Access.{
+  linearAddress, load, loadAt, locate, locatePages, lockedRmw, store, storeAs, storeAt,
+}
+use X86.Sem.BusLock.{checkSplitLock, crossesLine, lockingBus}
+use X86.Sem.Fault.{gp}
+use X86.Sem.Order.{inTurn}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Physical.Atomicity.{bytewise}
+use X86.Sem.Registers.{gpr, setGpr}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBits, anyUpTo, beforeFault, par, parUnder, persist, pure, raise, regs, shows, showsIf,
+  usuallyIf, void, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs.{Gpr, Regs, Seg}
+use X86.State.Regs.Gpr.{rax, rbx, rcx, rdx, rsp}
+use X86.State.Regs.Seg.{ds, es, fs, gs, ss}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.Option
+use X86.Syntax.Operand.{
+  AddrOrigin, Address, GprMem, HighByte, LoadableSeg, Lock, Ndd, Reg, RegImm, RegMem, RegMemImm,
+  RmwDest, RmwOperands, Scale-shift, ShiftCount, TwoOperands, eqLock,
+}
+use X86.Syntax.Operand.GprMem.{anyRsp, mem, reg}
+use X86.Syntax.Operand.HighByte.{ah, bh, ch, dh}
+use X86.Syntax.Operand.LoadableSeg.{ds, es, fs, gs, ss}
+use X86.Syntax.Operand.Lock.{locked, unlocked}
+use X86.Syntax.Operand.Ndd.{inPlace, into}
+use X86.Syntax.Operand.RegMem.{mem, reg}
+use X86.Syntax.Operand.RegMemImm.{imm, mem, reg}
+use X86.Syntax.Operand.RmwDest.{mem, reg}
+use X86.Syntax.Operand.RmwOperands.{mem, reg}
+use X86.Syntax.Operand.TwoOperands.{mem, reg}
+
+-- ## Addresses
+
+unfoldable pub AddrOrigin-value : (r : Regs) → AddrOrigin → Bits 64
+AddrOrigin-value r AddrOrigin.rip = r.rip
+AddrOrigin-value r (AddrOrigin.regs base index) =
+    Option.getD (Option.map (Table.get r.gpr) base) (0 # 64)
+    + Option.getD (Option.map (λ i. Table.get r.gpr i.reg <<< Scale-shift i.scale) index) (0 # 64)
+
+abbrev pub Address-width : (a : Address) → Nat
+Address-width a = Size16Up-bits a.addressSize
+
+-- The address in a register, as some instructions imply it.
+abbrev pub Address-inReg : (seg : Seg) (base : Gpr) (addressSize : Size16Up) → Address
+Address-inReg seg base addressSize = record {
+  seg = seg;
+  origin = AddrOrigin.regs (some base) none;
+  disp = 0 # 64;
+  addressSize = addressSize;
+}
+
+unfoldable pub Address-plus : (a : Address) (bytes : Nat) → Address
+Address-plus a bytes = record a { disp = a.disp + Bits.ofNat 64 bytes }
+
+-- The offset in the segment.
+unfoldable pub effectiveAddress : (a : Address) → Sem (Bits 64)
+effectiveAddress a = do
+  pure (Bits.zext 64 (Bits.zext (Address-width a) (AddrOrigin-value (← regs) a.origin + a.disp)))
+
+-- The linear address of an operand, before any check.
+unfoldable pub linearStart : (a : Address) → Sem (Bits 64)
+linearStart a = do pure (Segmentation.start (← regs) a.seg (← effectiveAddress a))
+
+-- ## Registers
+
+unfoldable pub LoadableSeg-seg : LoadableSeg → Seg
+LoadableSeg-seg es = es
+LoadableSeg-seg ss = ss
+LoadableSeg-seg ds = ds
+LoadableSeg-seg fs = fs
+LoadableSeg-seg gs = gs
+
+unfoldable pub HighByte-gpr : HighByte → Gpr
+HighByte-gpr ah = rax
+HighByte-gpr ch = rcx
+HighByte-gpr dh = rdx
+HighByte-gpr bh = rbx
+
+unfoldable pub readGpr : (sz : Size) (g : Gpr) → Sem (Bits (Size-bits sz))
+readGpr sz g = do pure (Bits.zext (Size-bits sz) (← gpr g))
+
+-- A 32-bit write clears the upper half; narrower writes keep the other bits.
+unfoldable pub writeGpr : (sz : Size) (g : Gpr) (v : Bits (Size-bits sz)) → Sem Unit
+writeGpr sz g v = do
+  old ← gpr g
+  setGpr g (if Size-bits sz <ᵇ 32 then Bits.splice old 0 v else Bits.zext 64 v)
+
+unfoldable pub writeGprZx : {n : Nat} (g : Gpr) (v : Bits n) → Sem Unit
+writeGprZx g v = setGpr g (Bits.zext 64 v)
+
+unfoldable pub Ndd-left : Ndd Gpr Gpr → Gpr
+Ndd-left (inPlace r) = r
+Ndd-left (into _ r) = r
+
+unfoldable pub Ndd-write : (sz : Size) (v : Bits (Size-bits sz)) → Ndd Gpr Gpr → Sem Unit
+Ndd-write sz v (inPlace r) = writeGpr sz r v
+Ndd-write sz v (into r _) = writeGprZx r v
+
+unfoldable pub readGprPair : (sz : Size) (high low : Gpr) → Sem (Bits (Size-bits sz + Size-bits sz))
+readGprPair sz high low = do pure ((← readGpr sz high) +++ (← readGpr sz low))
+
+-- The high half wins if the registers are the same.
+unfoldable pub writeGprPair : {n : Nat} (sz : Size) (high low : Gpr) (x : Bits n) → Sem Unit
+writeGprPair sz high low x = do
+  writeGpr sz low (Bits.slice x 0 (Size-bits sz))
+  writeGpr sz high (Bits.slice x (Size-bits sz) (Size-bits sz))
+
+unfoldable pub readEdxEax : Sem (Bits 64)
+readEdxEax = readGprPair b32 rdx rax
+
+unfoldable pub writeEdxEax : (v : Bits 64) → Sem Unit
+writeEdxEax v = writeGprPair b32 rdx rax v
+
+unfoldable pub readReg : {sz : Size} → Reg sz → Sem (Bits (Size-bits sz))
+readReg {sz} (Reg.low g) = readGpr sz g
+readReg (Reg.high r) = do pure (Bits.slice (← gpr (HighByte-gpr r)) 8 8)
+
+unfoldable pub writeReg : {sz : Size} → Reg sz → Bits (Size-bits sz) → Sem Unit
+writeReg {sz} (Reg.low g) v = writeGpr sz g v
+writeReg (Reg.high r) v = do setGpr (HighByte-gpr r) (Bits.splice (← gpr (HighByte-gpr r)) 8 v)
+
+-- ## Memory
+
+unfoldable pub locateMem : (a : Address) (bytes : Nat) (kind : AccessKind) → Sem Loc
+locateMem a bytes kind = do locate a.seg (← effectiveAddress a) bytes kind
+
+unfoldable pub readMem : (sz : Size) (a : Address) → Sem (Bits (Size-bits sz))
+readMem sz a = do load (Size-bits sz) (← locateMem a (Size-bytes sz) read)
+
+abbrev pub writeMem : (sz : Size) (a : Address) (v : Bits (Size-bits sz)) → Sem Unit
+writeMem sz a v = do store (← locateMem a (Size-bytes sz) write) v
+
+-- An operand of any width, whose pieces may be translated one by one.
+abbrev pub readWide : (atomicity : Atomicity) (n : Nat) (a : Address) → Sem (Bits n)
+readWide atomicity n a = do loadAt atomicity a.seg (← effectiveAddress a) n
+
+abbrev pub writeWide :
+    {n : Nat} (atomicity : Atomicity) (kind : StoreKind) (a : Address) (v : Bits n) → Sem Unit
+writeWide atomicity kind a v = do storeAt atomicity kind a.seg (← effectiveAddress a) v
+
+-- The linear address of part of an operand that is exempt from alignment checking.
+unfoldable pub linearPart : (a : Address) (offset bytes : Nat) (kind : AccessKind) → Sem (Bits 64)
+linearPart a offset bytes kind = do
+  linearAddress a.seg ((← effectiveAddress a) + Bits.ofNat 64 offset) bytes kind
+
+unfoldable pub locateRun : (a : Address) (offset bytes : Nat) (kind : AccessKind) → Sem Loc
+locateRun a offset bytes kind = do
+  if bytes == 0 then pure [] else do locatePages (← linearPart a offset bytes kind) bytes kind
+
+-- How many of the first `bytes` of an operand lie past the end of a 16-bit or 32-bit address
+-- range.
+unfoldable pub overhang : (a : Address) (bytes : Nat) → Sem Nat
+overhang a bytes = do
+  if a.addressSize == Size16Up.b64
+      then pure 0
+      else do pure (Bits.toNat (← effectiveAddress a) + bytes - 2 ^ Address-width a)
+
+-- Part of an operand that processors access in pieces, each with its own address. A part wholly
+-- past the end of the address range starts again at offset zero if it `wraps`. Under `wrapFree` any
+-- number of the last bytes past the end may wrap.
+unfoldable pub locateWrapping :
+    (wraps : Bool) (a : Address) (offset bytes : Nat) (kind : AccessKind) → Sem Loc
+locateWrapping wraps a offset bytes kind = do
+  let beyond = min bytes (← overhang a (offset + bytes))
+  wrapped ←
+      if (← usuallyIf wrapFree wraps (beyond == bytes))
+      then pure bytes
+      else do if (← showsIf wrapFree (beyond != 0)) then anyUpTo beyond else pure 0
+  let head = locateRun a offset (bytes - wrapped) kind
+  if wrapped == 0 then head else do
+    (first, rest) ← par head (locateRun (Address-plus a (offset + bytes - wrapped)) 0 wrapped kind)
+    pure (first ++ rest)
+
+unfoldable pub locatePart : (a : Address) (offset bytes : Nat) (kind : AccessKind) → Sem Loc
+locatePart a offset bytes kind = locateWrapping true a offset bytes kind
+
+-- Two translations, in order except under `laterFaultFirst`.
+unfoldable pub locateBoth : {α β : Type 0} (x : Sem α) (y : Sem β) → Sem (α × β)
+locateBoth x y = parUnder laterFaultFirst x y
+
+-- One operand stored as two accesses, neither promised to be atomic. If `careful`, both are
+-- checked first.
+unfoldable pub storeInTwo :
+    {m n : Nat} (careful : Bool) (a : Address) (low : Bits m) (high : Bits n) → Sem Unit
+storeInTwo {m} {n} careful a low high = do
+  let first = locateMem a (m / 8) write
+  let second = locateMem (Address-plus a (m / 8)) (n / 8) write
+  let storeBoth : Sem Loc → Sem Loc → Sem Unit = λ x y. void (
+      inTurn laterFaultFirst (do storeAs bytewise plain (← x) low)
+        do storeAs bytewise plain (← y) high)
+  if ! (← shows partOrderFree)
+      then do
+        when careful (void (locateBoth first second))
+        storeAs bytewise plain (← first) low
+        storeAs bytewise plain (← second) high
+      else do
+        if (← shows partialStoreOnFault)
+            then storeBoth first second
+            else do locs ← locateBoth first second; storeBoth (pure locs.0) (pure locs.1)
+
+-- A segment fault may be reported first.
+unfoldable pub misalignedGp : (a : Address) (bytes : Nat) → Sem Unit
+misalignedGp a bytes = do
+  whenShown segmentBeforeAlignment (void (linearAddress a.seg (← effectiveAddress a) bytes read))
+  gp
+
+unfoldable pub requireAligned : (a : Address) (bytes : Nat) → Sem Unit
+requireAligned a bytes = do when (Bits.toNat (← linearStart a) % bytes != 0) (misalignedGp a bytes)
+
+unfoldable pub checkAlignedWrap : (a : Address) → Sem Unit
+checkAlignedWrap a = do
+  let wraps =
+      a.addressSize == Size16Up.b32 && ! Regs-in64BitMode (← regs) && 32 ≤ᵇ (← overhang a 64)
+  whenShownIf alignedWrapFaults wraps (raise (Segmentation.fault a.seg))
+
+-- ## Operands
+
+unfoldable pub RegMem-read : {sz : Size} → RegMem sz → Sem (Bits (Size-bits sz))
+RegMem-read (reg r) = readReg r
+RegMem-read {sz} (mem a) = readMem sz a
+
+unfoldable pub RegImm-read : {sz : Size} → RegImm sz → Sem (Bits (Size-bits sz))
+RegImm-read (RegImm.reg r) = readReg r
+RegImm-read (RegImm.imm v) = pure v
+
+unfoldable pub RegMemImm-read : {sz : Size} → RegMemImm sz → Sem (Bits (Size-bits sz))
+RegMemImm-read (reg r) = readReg r
+RegMemImm-read {sz} (mem a) = readMem sz a
+RegMemImm-read (imm v) = pure v
+
+unfoldable pub ShiftCount-read : ShiftCount → Sem (Bits 8)
+ShiftCount-read ShiftCount.cl = readGpr b8 rcx
+ShiftCount-read (ShiftCount.imm k) = pure k
+
+unfoldable pub RegMem-write : {sz : Size} → RegMem sz → Bits (Size-bits sz) → Sem Unit
+RegMem-write (reg r) v = writeReg r v
+RegMem-write {sz} (mem a) v = writeMem sz a v
+
+unfoldable pub GprMem-read : (sz : Size) → GprMem → Sem (Bits (Size-bits sz))
+GprMem-read sz (reg r) = readGpr sz r
+GprMem-read sz (mem a) = readMem sz a
+GprMem-read sz anyRsp = do
+  if (← shows evexMisreadsRsp) then anyBits (Size-bits sz) else readGpr sz rsp
+
+unfoldable pub GprMem-write : (sz : Size) → GprMem → Bits (Size-bits sz) → Sem Unit
+GprMem-write sz (reg r) v = writeGprZx r v
+GprMem-write sz (mem a) v = writeMem sz a v
+GprMem-write sz anyRsp v = writeGprZx rsp v
+
+unfoldable pub TwoOperands-left : {sz : Size} → TwoOperands sz → RegMem sz
+TwoOperands-left (reg r _) = reg r
+TwoOperands-left (mem a _) = mem a
+
+unfoldable pub TwoOperands-readRight : {sz : Size} → TwoOperands sz → Sem (Bits (Size-bits sz))
+TwoOperands-readRight (reg _ x) = RegMemImm-read x
+TwoOperands-readRight (mem _ x) = RegImm-read x
+
+unfoldable pub RegMem-rmwDest : {sz : Size} (lock : Lock) → RegMem sz → RmwDest sz
+RegMem-rmwDest lock (reg r) = reg r
+RegMem-rmwDest lock (mem a) = mem lock a
+
+unfoldable pub Ndd-unlocked :
+    {sz : Size} → Ndd (RegMem sz) (RegMem sz) → Ndd (RmwDest sz) (RegMem sz)
+Ndd-unlocked (inPlace x) = inPlace (RegMem-rmwDest unlocked x)
+Ndd-unlocked (into dst src) = into dst src
+
+unfoldable pub Ndd-dest :
+    {sz : Size} → Ndd (RmwOperands sz) (TwoOperands sz) → Ndd (RmwDest sz) (RegMem sz)
+Ndd-dest (inPlace (reg r _)) = inPlace (reg r)
+Ndd-dest (inPlace (mem lock a _)) = inPlace (mem lock a)
+Ndd-dest (into dst operands) = into dst (TwoOperands-left operands)
+
+unfoldable pub Ndd-readSource :
+    {sz : Size} → Ndd (RmwOperands sz) (TwoOperands sz) → Sem (Bits (Size-bits sz))
+Ndd-readSource (inPlace (reg _ x)) = RegMemImm-read x
+Ndd-readSource (inPlace (mem _ _ x)) = RegImm-read x
+Ndd-readSource (into _ operands) = TwoOperands-readRight operands
+
+-- ## Read-modify-write operands
+
+-- A load and then a store, which other processors may come between.
+unfoldable pub loadThenStore : {n : Nat} (a : Address) (f : Bits n → Bits n) → Sem (Bits n)
+loadThenStore {n} a f = do
+  loc ← locateMem a (n / 8) write
+  old ← load n loc
+  target ← if (← shows rmwTranslatesTwice) then locateMem a (n / 8) write else pure loc
+  store target (f old)
+  pure old
+
+-- Locate an operand again. If that faults now, `keep` runs before the fault.
+unfoldable pub faultLate :
+    (a : Address) (bytes : Nat) (kind : AccessKind) (keep : Sem Unit) → Sem Unit
+faultLate a bytes kind keep = beforeFault (void (locateMem a bytes kind)) keep
+
+-- Make the current flags survive a fault.
+unfoldable pub persistFlags : Sem Unit
+persistFlags = do let flags = (← regs).flags; persist λ r. record r { flags = flags }
+
+-- An unlocked update may fault with the `flags` for the value it loaded.
+unfoldable pub memFlagsFirst : {n : Nat} (a : Address) (flags : Bits n → Sem Unit) → Lock → Sem Unit
+memFlagsFirst a flags locked = pure tt
+memFlagsFirst {n} a flags unlocked = whenShown flagsBeforeStore do
+  old ← load n (← locateMem a (n / 8) write)
+  faultLate a (n / 8) write do flags old; persistFlags
+
+unfoldable pub RmwDest-flagsFirst :
+    {sz : Size} (flags : Bits (Size-bits sz) → Sem Unit) → RmwDest sz → Sem Unit
+RmwDest-flagsFirst flags (reg _) = pure tt
+RmwDest-flagsFirst flags (mem lock a) = memFlagsFirst a flags lock
+
+unfoldable pub Ndd-flagsFirst :
+    {sz : Size} (flags : Bits (Size-bits sz) → Sem Unit) → Ndd (RmwDest sz) (RegMem sz) → Sem Unit
+Ndd-flagsFirst flags (inPlace t) = RmwDest-flagsFirst flags t
+Ndd-flagsFirst flags (into _ _) = pure tt
+
+unfoldable pub locateLocked : (a : Address) (bytes : Nat) → Sem Loc
+locateLocked a bytes = do
+  let loc = locateMem a bytes write
+  let split = crossesLine (Bits.toNat (← linearStart a)) bytes
+  if split
+      then do pure (← par (lockingBus loc) checkSplitLock).0
+      else loc
+
+unfoldable pub modifyMem :
+    {n : Nat} (lock : Lock) (a : Address) (f : Bits n → Bits n) → Sem (Bits n)
+modifyMem {n} lock a f = do
+  if lock == locked
+      then do lockedRmw (← locateLocked a (n / 8)) f
+      else loadThenStore a f
+
+-- Apply `f` to the operand and return its old value; one indivisible step if locked.
+unfoldable pub RmwDest-modify : {sz : Size}
+    → RmwDest sz
+    → (Bits (Size-bits sz) → Bits (Size-bits sz))
+    → Sem (Bits (Size-bits sz))
+RmwDest-modify (reg r) f = do old ← readReg r; writeReg r (f old); pure old
+RmwDest-modify (mem lock a) f = modifyMem lock a f
+
+unfoldable pub Ndd-modify : {sz : Size}
+    → Ndd (RmwDest sz) (RegMem sz)
+    → (Bits (Size-bits sz) → Bits (Size-bits sz))
+    → Sem (Bits (Size-bits sz))
+Ndd-modify (inPlace t) f = RmwDest-modify t f
+Ndd-modify (into dst src) f = do a ← RegMem-read src; writeGprZx dst (f a); pure a
+
+-- Apply `f` and set the flags from the old and new values.
+abbrev pub Ndd-modifyWithFlags :
+    {sz : Size} (dst : Ndd (RmwDest sz) (RegMem sz)) (f : Bits (Size-bits sz) → Bits (Size-bits sz))
+    (flags : (old new : Bits (Size-bits sz)) → Sem Unit)
+    → Sem Unit
+Ndd-modifyWithFlags dst f flags = do
+  Ndd-flagsFirst (λ a. flags a (f a)) dst
+  a ← Ndd-modify dst f
+  flags a (f a)

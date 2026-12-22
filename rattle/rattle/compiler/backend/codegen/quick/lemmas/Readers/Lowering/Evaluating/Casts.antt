@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Casts, and the choice of a NaN's bits.
+
+from Prim.Native.Nat use ℕ
+from Rattle.flat.specs.Internal.Data use Goes, made_of
+from Rattle.flat.specs.Internal.Operating use AreContents, AreHeld, Content, HoldsNumber, datum
+from Rattle.flat.specs.Internal.Scalars use IsTypeOf, type_for
+from Rattle.flat.specs.Internal.Types use is_scalar
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Evaluating use
+    Has, content, content_of, has_lasts, offers_answer, offers_bits
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Fetching use
+    FetchesOne, Suits, covers_making, reaches_less
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Keeping use same_type
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Numbers use holds_alike, type_of_scalar
+from Rattle.flat.specs.Open use count
+from Rattle.flat.specs.Tags.DataForm use the_tag
+from Rattle.flat.types use data-Datum as Datum, data-Lowerer as Lowerer, data-Type as Written-Type
+from Rattle.flat_rules.specs.Lemmas.Reading.Giving use
+    Offers, at_once, choosing, evaluates_by_giving, faults, offers_if
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use moves_less
+from Rattle.flat_rules.specs.Reading.Evaluating use Evaluates
+from Rattle.flat_rules.specs.Reading.Known use Code, Run, reader_of
+from Rattle.flat_rules.specs.Reading.Moving use IsFurther, IsWithin, Made, home_of, nothing
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_number, image_of_typed
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Numbers use Spells
+from Rattle.o3_tracking.specs.Reading.Reader use types
+from Rattle.o3_tracking.specs.Reading.Statements use run_reserved
+from Rattle.o3_tracking.specs.Shared.Loans use AreApartFrom
+from Rattle.x64_refinement.specs.Convention use type_of
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar
+from Rattle.x64_refinement.specs.Lemmas.Values use scalar_of, size_of_layout
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use finish_with, run_action
+from RattleDenotation.Expressions use cast_by, gives_in, read, with_bits
+from RattleIeee.Float use Format
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Floats use some_nan
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Local, Mode, Operand, Ty, assign
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, no_provenance
+from RattleLists.Cases use by_test
+from RattleTrees.Node use ω
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from std.Bool use not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub is_type_or_not : (ty : Written-Type) (value : Value) → IsTypeOf ty value ⊎ ¬ (IsTypeOf ty value)
+is_type_or_not ty value = by (scalar_of value) refl
+  where
+    by : (found : Option Scalar)
+        → scalar_of value ≡ found
+        → IsTypeOf ty value ⊎ ¬ (IsTypeOf ty value)
+    by none missing = inr λ (_, never, _). cc only (missing, never)
+    by (some kind) found =
+        let own = type_for kind in
+        by_test (not (eqb (the_tag own.form) (the_tag ty.form) && eqb own.size ty.size))
+          (λ differs. inr λ (other, is_other, same).
+            grind_qf only (rw (same, some-injective other kind (sym is_other ∙ found)) at differs))
+          λ alike. inl (kind, found, same_type own ty (sym alike))
+
+-- Whatever MIR gives is of the same kind.
+offers_any : {Good : Value → Type 1} (mode : Mode) (value : Value)
+    → ((given : Value) → scalar_of given ≡ scalar_of value → Good given)
+    → Offers Good (gives_in mode value)
+offers_any Syntax.any_nan (Value.maybe_nan own (some bits)) good =
+    at_once _ (good (Value.float own bits) refl)
+offers_any Syntax.any_nan (Value.maybe_nan own none) good =
+    choosing ω _ 0 (Value.float own (some_nan own 0)) refl (good _ refl)
+offers_any Syntax.any_nan _ _ = faults
+offers_any _ value good = at_once value (good value refl)
+
+if_float : {Good : Value → Type 1} (value : Value)
+    → ((own : Format) (bits : Option ℕ)
+        → value ≡ Value.maybe_nan own bits
+        → Offers Good (with_bits (Value.maybe_nan own bits)))
+    → Offers Good (with_bits value)
+if_float (Value.maybe_nan own bits) offers = offers own bits refl
+if_float _ _ = faults
+
+pub converted : (convert : Ty → Value → Option Value) (a value : Value) (own : Concrete)
+    → elim own as (λ _. Option Value) [ scalar ty ↦ convert ty a | _ ↦ none ] ≡ some value
+    → (ty : Ty) × (own ≡ scalar ty) × (convert ty a ≡ some value)
+converted _ _ _ (scalar ty) found = (ty, refl, found)
+converted _ _ _ _ never = absurd (cc only never)
+
+mod _ (it : Run) (made : Made) (from : Code it) (scope : Scope) (target : Local) (bound : ℕ)
+    (is_free : (scope.owned target ≡ none) × AreApartFrom scope.loans target)
+    (within : IsWithin it made scope) (At : ℕ → Type 0) where
+  -- Each cast is this, with its conversion, and a mode other than `any_nan` unless it rounds.
+  abbrev pub Converts :
+      (Ty → Value → Option Value) → Mode → (first second : Ty) → Operand → Lowerer → Datum → Type 1
+  Converts convert mode first second source l result =
+      Evaluates it scope target from (some (count l.b))
+        (λ locals.
+          run_action (bind (cast_by it.context locals convert first second source) (gives_in mode))
+          >>= finish_with it.context (types (reader_of it)) locals target)
+        (Has it l result At)
+
+  pub evaluates_cast :
+      (l new : Lowerer) (result : Datum) (convert : Ty → Value → Option Value) (mode : Mode)
+      (first second : Ty) (source : Operand) (held : Datum)
+      → IsFurther it made (made_of l)
+      → Suits it target result.ty × (is_scalar result.ty.form ≡ true) × At 0
+      → is_scalar held.ty.form ≡ true
+      → FetchesOne it made from bound scope l source held (λ _. Unit)
+      → ((known : Known) (now : MirState) (asked : Ty × Content) (value : Value)
+          → AreContents [ (held, asked.1) ]
+          → IsTypeOf result.ty value × (convert asked.0 asked.1.value ≡ some value)
+          → (n : ℕ) × Unit {0}
+            × IsTypeOf result.ty value
+            × Spells n value result.ty.size (Mir.digits n no_provenance)
+            × Goes l new it known now nothing
+                (AreHeld it now l [ (held, asked.1) ])
+                (HoldsNumber it now new result n))
+      → Converts convert mode first second source new result
+  evaluates_cast l new result convert mode first second source held further (suits, is_so, anywhere)
+        is_held fetches answers =
+      evaluates_by_giving it made from _ target (Has it new result At) bound _ is_free within
+        (has_lasts it new result At)
+        λ known now settled. offers_if _ (gives_in mode) λ value found.
+          let (a, is_a, gives) = bind_found _ _ found in
+          let (own, is_read, checked) =
+            bind_found (read it.context known.locals source)
+              (λ b. only_if (has_type it.context b first) b) is_a in
+          let same = (only_if_found (has_type it.context own first) own checked).1 in
+          let (kind, _, is_converted) = bind_found (concrete it.context second) _ gives in
+          let (ty, _, converts) = converted convert a value kind is_converted in
+          elim (is_type_or_not result.ty value) [
+            | inl typed ↦
+                let (of, address, _, moving) = fetches known now own settled is_read in
+                let (x, has) = content_of it known source held own address is_held of in
+                let asked = content it known source own x address in
+                let (n, _, _, spells, computes) =
+                  answers known now (ty, asked) value (has, tt) (typed, rw same converts) in
+                offers_answer it made from scope target bound is_free within At l new result further
+                  suits (inl is_so) anywhere known now mode value n [ (held, asked) ] spells
+                  (reaches_less it l moving λ _ _ _ holds. (holds, tt)) computes
+            | inr other ↦ offers_any mode value λ given alike local typed.
+                let (image, is_image, _, _, _) = image_of_typed it.context given local typed.1 in
+                absurd (other (
+                  rw (← alike) (
+                    type_of_scalar it.context.declarations (is_for_x86 (reader_of it)) given image
+                      result.ty is_image (suits given local typed) is_so)))
+          ]
+
+  -- The word has its bits already.
+  pub evaluates_choice :
+      (l : Lowerer) (format : Format) (source : Operand) (held : Datum) (form : Written-Type)
+      → Suits it target form × ((address : ℕ) → is_scalar form.form ≡ true → At address)
+      → FetchesOne it made from bound scope l source held (λ _. Unit)
+      → Evaluates it scope target from
+          (some (count l.b))
+          (run_reserved (reader_of it) (assign target (Syntax.choose_bits format source)))
+          (Has it l (datum form held.at) At)
+  evaluates_choice l format source held form (suits, anywhere) fetches =
+      let result = datum form held.at in
+      let declarations = it.context.declarations in
+      let for_x86 = is_for_x86 (reader_of it) in
+      evaluates_by_giving it made from _ target (Has it l result At) bound _ is_free within
+        (has_lasts it l result At)
+        λ known now settled. offers_if _ with_bits λ value found. if_float value λ own bits is_nan.
+          let (a, is_read, checked) =
+            bind_found (read it.context known.locals source)
+              (λ b. only_if (has_type it.context b (Syntax.maybe_nan format)) b) found in
+          let same =
+            (only_if_found (has_type it.context a (Syntax.maybe_nan format)) a checked).1 in
+          let (of, address, _, moving) =
+            fetches known now (Value.maybe_nan own bits) settled (rw (← is_nan, ← same) is_read) in
+          let is_so : is_scalar held.ty.form ≡ true = rw of.0.form in
+          let (n, has) = content_of it known source held _ address is_so of in
+          offers_bits own bits n has.spells.is_number λ chosen is_it ty typed.
+            let given = Value.float own chosen in
+            let (other, is_other, _, _, _) = image_of_typed it.context given ty typed.1 in
+            let (image, is_image, spells) =
+              image_of_number declarations for_x86 n given other is_other is_it in
+            let kept = suits given ty typed in
+            let (kind, is_kind, alike) =
+              type_of_scalar declarations for_x86 given image form is_image kept (rw kept.form) in
+            let (_, is_also, too) = has.is_type in
+            let equal : form ≡ held.ty = cc only (is_kind, alike, is_also, too) in
+            let size =
+              kept.size ∙ size_of_layout declarations (type_of given) _ is_other.has_layout in
+            (address, image, is_image,
+              moves_less it (covers_making it made bound (home_of it target bound) (omega only))
+                (λ _ _ _ shows. shows)
+                (λ _ _ regs bytes _ _ holds.
+                  (rw equal (
+                      holds_alike it now l held address _ image regs bytes is_so
+                        (λ i inside.
+                          spells.each i (rw (← size, equal) inside)
+                          ∙ sym (has.spells.each i inside))
+                        holds),
+                    anywhere address (rw kept.form)))
+                moving)

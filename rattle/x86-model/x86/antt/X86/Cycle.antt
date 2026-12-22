@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- One instruction cycle: fetch bytes at the instruction pointer, decode them, and run.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits.{Byte}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{pviCoversV86, vipFaults, vmeCoversProtectedMode}
+use X86.Decode.Decoder.{decode}
+use X86.Fetch.{dialectOf, fetch}
+use X86.Init.{
+  Bool, List, Option, [], false, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌==◌, ◌||◌,
+}
+use X86.Insn.Instr
+use X86.Insn.StepTrap.{Instr-stepTrap, Instr-trapChoice}
+use X86.Sem.Breakpoint.{checkBreakpoints, singleStepTrap, watchingAccesses}
+use X86.Sem.Fault.{gp}
+use X86.Sem.Sem.{Sem, modifyRegs, regs, run, when, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Mode.{
+  Regs-addressWidth, Regs-in64BitMode, Regs-inUserMode, Regs-inV86Mode, Regs-trapDue,
+}
+use X86.State.Regs.{InterruptShadow, Regs, eqInterruptShadow}
+use X86.Syntax.Instr.{Instr}
+
+-- A virtual interrupt is both pending and enabled. SDM 3A 2.3, 3B 23.3.2 and 23.4 and APM 2 8.10
+-- differ on when this faults, so the test is wide.
+unfoldable pub virtualInterruptDue : (r : Regs) → Bool
+virtualInterruptDue r =
+    r.systemFlags.vif
+    && r.systemFlags.vip
+    && Regs-inUserMode r
+    && (r.cr4.pvi || (r.cr4.vme && ! Regs-in64BitMode r))
+
+unfoldable pub virtualInterruptChoice : (r : Regs) → Choice
+virtualInterruptChoice r =
+    if Regs-inV86Mode r && ! r.cr4.vme then pviCoversV86
+    else if ! Regs-inV86Mode r && ! r.cr4.pvi then vmeCoversProtectedMode
+    else vipFaults
+
+-- The fault for a virtual interrupt comes after a trap that is due.
+unfoldable pub beforeFetch : (r : Regs) → Sem Unit
+beforeFetch r = do
+  let trapFirst = Regs-trapDue r && r.interruptShadow == InterruptShadow.none
+  whenShownIf (virtualInterruptChoice r) (virtualInterruptDue r && ! trapFirst) gp
+  checkBreakpoints
+
+-- Raise the single-step trap if the instruction asks for it. A load of SS postpones it.
+unfoldable pub singleStep : (i : Instr) (start : Regs) → Sem Unit
+singleStep i start = do
+  when ((← Instr-stepTrap start i) && (← regs).interruptShadow != InterruptShadow.movSs)
+      singleStepTrap
+
+-- Run a fetched instruction as `m`. The instruction pointer is past its last byte.
+unfoldable pub Instr-runWithTrapsAs : (start : Regs) (i : Instr) (m : Sem Unit) → Sem Unit
+Instr-runWithTrapsAs start i m = do
+  modifyRegs λ r. record r {
+    rip = Size32Up-wrap (Regs-addressWidth r) r.rip;
+    interruptShadow = InterruptShadow.none;
+    systemFlags.rf = false;
+  }
+  watchingAccesses (Instr-trapChoice i) m
+  singleStep i start
+
+unfoldable pub Instr-runWithTraps : (start : Regs) (i : Instr) → Sem Unit
+Instr-runWithTraps start i = Instr-runWithTrapsAs start i (Instr.run i)
+
+-- Run what was fetched, or end the cycle with nothing done so that the next fetches again.
+unfoldable pub runFetched : (start : Regs) → Option Instr → Sem Unit
+runFetched start none = modifyRegs λ r. record r { rip = start.rip }
+runFetched start (some i) = Instr-runWithTraps start i
+
+-- The encodings a machine handles, given the starting registers, the bytes fetched and the
+-- instruction they encode, or `none` if they encode nothing.
+abbrev pub InstrSet : Type 0
+InstrSet = Regs → List Byte → Option Instr → Bool
+
+-- One cycle, stuck on encodings outside `subset`. `run` executes what was fetched.
+unfoldable pub cycleWith : (run : Regs → Option Instr → Sem Unit) (subset : InstrSet) → Sem Unit
+cycleWith run subset = do
+  start ← regs
+  beforeFetch start
+  run start (← fetch (subset start) [] [] (decode (← dialectOf start)))
+
+unfoldable pub cycleWithin : (subset : InstrSet) → Sem Unit
+cycleWithin subset = cycleWith runFetched subset
+
+unfoldable pub instructionCycle : Sem Unit
+instructionCycle = cycleWithin λ _ _ _. true

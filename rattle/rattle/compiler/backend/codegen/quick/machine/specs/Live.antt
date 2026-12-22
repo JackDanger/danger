@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is still needed at each position.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Program use
+    Program, gives_value, is_static, op_at, symbol_at, target, third
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.o3_interface.specs.Names use is_trap, may_overflow, to_symbol
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub data Item : Type 0 where
+  value variable : ℕ → Item
+
+abbrev pub goes_on : Op → Bool
+goes_on op = elim op.kind [
+  | Kind.Jump ↦ false
+  | Kind.Return ↦ false
+  | Kind.Unreachable ↦ false
+  | Kind.Call ↦ not (eqb op.x 3)
+  | _ ↦ true
+]
+
+abbrev pub jumps : Op → Bool
+jumps op = elim op.kind [ Kind.Jump ↦ true | Kind.Branch ↦ true | _ ↦ false ]
+
+abbrev pub returns_here : Op → Bool
+returns_here op = elim op.kind [ Kind.Call ↦ not (eqb op.x 3) | _ ↦ false ]
+
+abbrev pub is_unreachable : Op → Bool
+is_unreachable op = elim op.kind [ Kind.Unreachable ↦ true | _ ↦ false ]
+
+mod _ (program : Program) where
+  -- No run goes on from the next operation.
+  abbrev pub is_last : (position : ℕ) → Bool
+  is_last position = is_unreachable (op_at program (suc position))
+
+  -- A call here is direct, and needs no way back.
+  abbrev pub may_jump : (position : ℕ) → Bool
+  may_jump position = is_last position && eqb (op_at program position).x 0
+
+  -- A call here is the run's last, and the process may end at it for want of stack.
+  abbrev pub may_wait : (position : ℕ) → Bool
+  may_wait position =
+      let op = op_at program position in
+      let action = to_symbol (symbol_at program op.c) in
+      elim op.kind [
+        | Kind.Call ↦ (eqb op.x 3 || may_jump position) && (may_overflow action || is_trap action)
+        | _ ↦ true
+      ]
+
+  -- Constants and places in the frame need no home.
+  abbrev pub uses : (position : ℕ) → Item → Bool
+  uses position (value index) =
+      let op = op_at program position in
+      (eqb op.a index || eqb op.b index || eqb (third op) index)
+      && not (is_static (op_at program index).kind)
+  uses position (variable index) =
+      let op = op_at program position in elim op.kind [ Kind.Get ↦ eqb op.c index | _ ↦ false ]
+
+  abbrev pub defines : (position : ℕ) → Item → Bool
+  defines position (value index) = gives_value (op_at program position).kind && eqb position index
+  defines position (variable index) =
+      let op = op_at program position in elim op.kind [ Kind.Set ↦ eqb op.c index | _ ↦ false ]
+
+  abbrev pub is_float : Item → Bool
+  is_float (value index) = eqb (op_at program index).class 16
+  is_float (variable index) = program.is_float index
+
+  -- No run has set the variable before it gets to the position.
+  pub record AreUnset (is_unset : (position index : ℕ) → Bool) : Type 0 where
+    pub falls : (position index : ℕ)
+        → goes_on (op_at program position) ≡ true
+        → is_unset (suc position) index ≡ true
+        → (is_unset position index ≡ true) × (defines position (variable index) ≡ false)
+    pub follows : (position to index : ℕ)
+        → jumps (op_at program position) ≡ true
+        → target program position (op_at program position).c ≡ some to
+        → is_unset to index ≡ true
+        → is_unset position index ≡ true
+
+  -- No run has it yet.
+  abbrev pub IsLaterBy : (is_unset : ℕ → ℕ → Bool) (position : ℕ) → Item → Type 0
+  IsLaterBy _ position (value index) = position ≤ index
+  IsLaterBy is_unset position (variable index) = is_unset position index ≡ true
+
+  -- `is_live position` is what may be needed from just before that operation on.
+  pub record IsLiveness (is_live : (position : ℕ) → Item → Bool) : Type 0 where
+    pub is_unset : (position index : ℕ) → Bool
+    pub are_unset : AreUnset is_unset
+    pub has_uses : (position : ℕ) (it : Item)
+        → uses position it ≡ true
+        → (is_live position it ≡ true) ⊎ IsLaterBy is_unset position it
+    pub are_earlier :
+        (position index : ℕ) → is_live position (value index) ≡ true → index < position
+    pub falls : (position : ℕ) (it : Item)
+        → goes_on (op_at program position) ≡ true
+        → is_live (suc position) it ≡ true
+        → (defines position it ≡ true)
+          ⊎ (is_live position it ≡ true)
+          ⊎ IsLaterBy is_unset position it
+    pub follows : (position to : ℕ) (it : Item)
+        → jumps (op_at program position) ≡ true
+        → target program position (op_at program position).c ≡ some to
+        → is_live to it ≡ true
+        → (is_live position it ≡ true) ⊎ IsLaterBy is_unset position it

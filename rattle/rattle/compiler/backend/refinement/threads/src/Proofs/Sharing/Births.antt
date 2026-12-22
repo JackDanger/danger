@@ -1,0 +1,604 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread makes or frees a block.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleFunction.Agreement use Encodes, has_byte, is_own, is_real, is_visible, lies_on
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Blocks use unknown_block
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId, byte, no_provenance
+from RattleMemory.Memory use Block, Memory, ThreadId, is_stack, is_thread_local, stack, thread_local
+from RattleThreads.Buffers use Store
+from RattleThreads.Build use Build, Region, locals_in, setting_of
+from RattleThreads.Proofs.Landing.Laws use held_is_calm, lands_reshaped
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, KeepsReal, Replaces, becomes_each, block_at, block_past, encodes_grows, own_view
+from RattleThreads.Proofs.Sharing.Effect use
+    BlockChange, held_write_is_taken, holds_write, is_born, is_freed, is_untouched, may_manage,
+    others_stay
+from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Others, Settled, ledger_of, writes_to
+from RattleThreads.Proofs.Sharing.Space use
+    KeepsPage, LiesAs, Map, Space, both_true, byte_is_not_aside, byte_of, is_aside, is_sane,
+    locals_are_off_stack, locals_owner, of_local, of_pages, of_stack, of_static, one_stack,
+    owns_own_stack
+from RattleThreads.Proofs.SharingLaws use Local, cache_of
+from RattleThreads.Runs use is_buffered
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+pub unknown_has_nothing :
+    (block : Block) (address : ℕ) → block ≡ unknown_block → ¬ (has_byte address block ≡ true)
+unknown_has_nothing _ address unknown has = false≢true (sym (ap (has_byte address) unknown) ∙ has)
+
+pub unowned : (setting : Setting) (block : Block)
+    → is_stack block.kind ≡ false
+    → own_view setting block ≡ none
+unowned setting block not_stack =
+    let test : block.live && is_own setting block ≡ false = rw not_stack (grind_qf only tt) in
+    rw test
+
+-- A byte above a thread's stack is in one of its thread locals.
+pub local_byte :
+    {processor : Processor} {build : Build processor} {memory : Memory} {chart : Map}
+    {mapped : ℕ → Bool} {count : ℕ}
+    → Space build memory chart mapped count
+    → (id : ThreadId) (region : Region) → chart.regions id ≡ some region
+    → (block : BlockId) (address : ℕ) → has_byte address (block_at memory block) ≡ true
+    → in_range (locals_in build region) address ≡ true
+    → (item : StaticId) × ((block_at memory block).kind ≡ thread_local item id)
+local_byte space id region mine block address has among =
+    let owned = locals_owner space id region address mine among in
+    elim (byte_of space block address has) [
+      | of_static _ _ fixed _ _ ↦ absurd (grind_qf only (owned, fixed))
+      | of_pages _ paged ↦ absurd (grind_qf only (owned, paged))
+      | of_stack _ _ _ theirs has_region on_stack _ ↦ absurd (
+          grind_qf only (owned, theirs, has_region, mine, on_stack,
+            locals_are_off_stack space id region address mine among))
+      | of_local item _ _ is_kind theirs _ _ ↦ (item, grind_qf only (is_kind, theirs, owned))
+    ]
+
+mod _ {memory after : Memory} {block : BlockId} {new : Block}
+    (replaces : Replaces memory block new after) where
+  pub replaced_each : (P : BlockId → Block → Type 0)
+      → P block new
+      → ((other : BlockId) → ¬ (other ≡ block) → P other (block_at memory other))
+      → (other : BlockId) → P other (block_at after other)
+  replaced_each P here elsewhere other = elim (replaces.at other) [
+    | inl (same, is_new) ↦ transport (λ i. P (sym same i) (sym is_new i)) here
+    | inr (differs, is_old) ↦ subst (P other) (sym is_old) (elsewhere other differs)
+  ]
+
+  pub replaced_here : block_at after block ≡ new
+  replaced_here = elim (replaces.at block) [
+    | inl (_, is_new) ↦ is_new
+    | inr (differs, _) ↦ absurd (differs refl)
+  ]
+
+  pub replaced_elsewhere :
+      (other : BlockId) → ¬ (other ≡ block) → block_at after other ≡ block_at memory other
+  replaced_elsewhere other differs = elim (replaces.at other) [
+    | inl (same, _) ↦ absurd (differs same)
+    | inr (_, is_old) ↦ is_old
+  ]
+
+  pub replaced_has : (other : BlockId) (address : ℕ)
+      → has_byte address (block_at after other) ≡ true
+      → ((other ≡ block) × (has_byte address new ≡ true))
+        ⊎ (¬ (other ≡ block) × (has_byte address (block_at memory other) ≡ true))
+  replaced_has other address has = elim (replaces.at other) [
+    | inl (same, is_new) ↦ inl (same, sym (ap (has_byte address) is_new) ∙ has)
+    | inr (differs, is_old) ↦ inr (differs, sym (ap (has_byte address) is_old) ∙ has)
+  ]
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) (id : ThreadId)
+    (region : Region) (block : BlockId) (after : Memory) where
+  pub record Birth (new : Block) : Type 0 where
+    pub replaces : Replaces g.memory block new after
+    pub is_fresh : length g.memory ≤ block
+    pub has_region : g.chart.regions id ≡ some region
+    pub is_mine : may_manage build id region new ≡ true
+    pub is_live : new.live ≡ true
+    pub sane : is_sane build g.count new ≡ true
+    pub lies : LiesAs build g.chart block new.addresses new.holes new.writable new.kind
+    pub keeps_page : KeepsPage build g.chart block new
+    pub is_clear : (other : BlockId) (address : ℕ)
+        → has_byte address new ≡ true
+        → ¬ (has_byte address (block_at g.memory other) ≡ true)
+    pub bytes : (address : ℕ)
+        → has_byte address new ≡ true
+        → (writes_to (g.held id) block address ≡ true)
+          ⊎ ((is_stack new.kind ≡ false)
+              × (new.contents address ≡ byte (g.flat address) no_provenance))
+
+  -- A block loses some or all of its bytes.
+  pub record Loss : Type 0 where
+    pub holes : List Range
+    pub live : Bool
+    pub replaces :
+        Replaces g.memory block
+          (record (block_at g.memory block) { holes = holes; live = live })
+          after
+    pub change :
+        BlockChange build id region
+          (block_at g.memory block)
+          (record (block_at g.memory block) { holes = holes; live = live })
+    pub has_region : g.chart.regions id ≡ some region
+    pub is_mine : may_manage build id region (block_at g.memory block) ≡ true
+    pub sane :
+        is_sane build g.count (record (block_at g.memory block) { holes = holes; live = live })
+        ≡ true
+    pub lies :
+        live ≡ true
+        → let old = block_at g.memory block in
+          LiesAs build g.chart block old.addresses holes old.writable old.kind
+    pub fewer : (address : ℕ)
+        → has_byte address (record (block_at g.memory block) { holes = holes; live = live }) ≡ true
+        → has_byte address (block_at g.memory block) ≡ true
+    pub is_held : (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (has_byte address (record (block_at g.memory block) { holes = holes; live = live })
+            ≡ true)
+          ⊎ ((writes_to (g.held id) block address ≡ true)
+              × ((is_stack (block_at g.memory block).kind ≡ true)
+                  ⊎ (is_buffered g.real id address ≡ false)))
+
+  pub record Death : Type 0 where
+    pub replaces : Replaces g.memory block (record (block_at g.memory block) { live = false }) after
+    pub has_region : g.chart.regions id ≡ some region
+    pub is_mine : may_manage build id region (block_at g.memory block) ≡ true
+    pub is_held : (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → writes_to (g.held id) block address ≡ true
+    pub is_drained : (is_stack (block_at g.memory block).kind ≡ true) ⊎ (g.real.buffers id ≡ [])
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) (core : Core build g)
+    (id : ThreadId) (region : Region) (block : BlockId) (after : Memory) where
+  mod _ (new : Block) (birth : Birth build g id region block after new) where
+    was_unknown : (other : BlockId) → other ≡ block → block_at g.memory other ≡ unknown_block
+    was_unknown other same = block_past g.memory other (omega birth.is_fresh)
+
+    pub birth_keeps : (other : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory other) ≡ true
+        → block_at after other ≡ block_at g.memory other
+    birth_keeps other address has =
+        replaced_elsewhere birth.replaces other
+          λ same. unknown_has_nothing _ address (was_unknown other same) has
+
+    pub birth_keeps_real : KeepsReal g.memory after
+    birth_keeps_real other real =
+        ap is_real (
+          replaced_elsewhere birth.replaces other
+            λ same. false≢true (sym (ap is_real (was_unknown other same)) ∙ real))
+        ∙ real
+
+    space_born : Space build after g.chart g.mapped g.count
+    space_born = record {
+      laid_out = core.space.laid_out;
+      regions = core.space.regions;
+      sane =
+          replaced_each birth.replaces (λ _ it. is_sane build g.count it ≡ true) birth.sane
+            λ other _. core.space.sane other;
+      lies =
+          replaced_each birth.replaces
+            (λ other (it : Block).
+              it.live ≡ true → LiesAs build g.chart other it.addresses it.holes it.writable it.kind)
+            (λ _. birth.lies) λ other _. core.space.lies other;
+      keeps_page =
+          replaced_each birth.replaces (KeepsPage build g.chart) birth.keeps_page
+            λ other _. core.space.keeps_page other;
+      disjoint = λ a b address one two. elim (replaced_has birth.replaces a address one) [
+        | inl (same, has) ↦ elim (replaced_has birth.replaces b address two) [
+          | inl (also, _) ↦ same ∙ sym also
+          | inr (_, had) ↦ absurd (birth.is_clear b address has had)
+        ]
+        | inr (_, had) ↦ elim (replaced_has birth.replaces b address two) [
+          | inl (_, has) ↦ absurd (birth.is_clear a address has had)
+          | inr (_, also) ↦ core.space.disjoint a b address had also
+        ]
+      ];
+    }
+
+    -- Only a new stack block can have stores on their way to it, and those are its thread's.
+    buffered_there : (other : ThreadId) (address : ℕ)
+        → has_byte address new ≡ true
+        → is_buffered g.real other address ≡ true
+        → (other ≡ id) × (is_stack new.kind ≡ true)
+    buffered_there other address has waiting = elim (core.buffered other address waiting) [
+      | inl (old, had, _) ↦ absurd (birth.is_clear old address has had)
+      | inr (_, _, inr owned) ↦ absurd (
+          byte_is_not_aside space_born block address
+            (ap (has_byte address) (replaced_here birth.replaces) ∙ has) (ap is_aside owned))
+      | inr (other_region, theirs, inl on_stack) ↦
+          let is_new = replaced_here birth.replaces in
+          let parts = both_true (is_stack new.kind) (lies_on other_region.stack new.addresses) (
+            sym (ap (is_own (setting_of build other_region)) is_new)
+            ∙ owns_own_stack space_born other other_region theirs block address
+                (ap (has_byte address) is_new ∙ has) on_stack) in
+          let kind : new.kind ≡ stack = grind_qf only parts.0 in
+          (one_stack core.space id other region other_region new.addresses birth.has_region theirs
+              (sym (λ i. may_manage build id region (record new { kind = kind i })) ∙ birth.is_mine)
+              parts.1,
+            parts.0)
+    ]
+
+    pub core_born : Core build (record g { memory = after })
+    core_born =
+        let Describes = (cache_of build).Describes g.tables in
+        let grows =
+          encodes_grows {Old = Describes} {New = Describes} g.memory after (λ _ it. it)
+            birth_keeps_real in
+        record {
+          space = space_born;
+          landing =
+              lands_reshaped g.real g.tags (ledger_of build g) core.landing
+                (ledger_of build (record g { memory = after }))
+                (record {
+                  history = refl;
+                  flat = λ _. refl;
+                  held = λ _ _ found. found;
+                  means = grows;
+                  one_place = λ address a b. space_born.disjoint a b address;
+                  gained = λ address other placed.
+                      elim (replaced_has birth.replaces other address placed) [
+                        | inr (_, had) ↦ inl had
+                        | inl (same, has) ↦ inr λ thread waiting.
+                            let mine = buffered_there thread address has waiting in
+                            elim (birth.bytes address has) [
+                              | inl wrote ↦
+                                  holds_write build g thread other address
+                                    ((λ i. writes_to (g.held (mine.0 i)) (same i) address) ∙ wrote)
+                              | inr (not_stack, _) ↦ absurd (false≢true (sym not_stack ∙ mine.1))
+                            ]
+                      ];
+                  lost = λ address other had.
+                      inl (ap (has_byte address) (birth_keeps other address had) ∙ had);
+                });
+          encodes =
+              replaced_each birth.replaces
+                (λ other (it : Block).
+                  (address : ℕ)
+                  → has_byte address it ≡ true
+                  → ((thread : ThreadId) × (writes_to (g.held thread) other address ≡ true))
+                    ⊎ Encodes Describes after (it.contents address) (g.flat address))
+                (λ address has. elim (birth.bytes address has) [
+                  | inl wrote ↦ inl (id, wrote)
+                  | inr (_, is_number) ↦ inr (
+                      subst (λ it. Encodes Describes after it (g.flat address)) (sym is_number)
+                        (refl, tt))
+                ])
+                λ other _ address has. elim (core.encodes other address has) [
+                  | inl dirty ↦ inl dirty
+                  | inr clean ↦ inr (grows _ _ clean)
+                ];
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          has_cache = core.has_cache;
+          aside = core.aside;
+          buffered = λ thread address waiting. elim (core.buffered thread address waiting) [
+            | inl (other, had, writable) ↦
+                let same = birth_keeps other address had in
+                inl (other, ap (has_byte address) same ∙ had, (λ i. (same i).writable) ∙ writable)
+            | inr on_stack ↦ inr on_stack
+          ];
+          real_bytes = core.real_bytes;
+          held_writable = λ thread other address.
+              replaced_each birth.replaces
+                (λ other (it : Block).
+                  writes_to (g.held thread) other address ≡ true → it.writable ≡ true)
+                (λ _. grind_qf only (birth.sane, birth.is_mine))
+                (λ other _. core.held_writable thread other address) other;
+          unborn = core.unborn;
+        }
+
+    pub others_after_birth : (locals : ThreadId → Option (Local processor))
+        → Others build g locals id
+        → Others build (record g { memory = after }) locals id
+    others_after_birth =
+        others_stay build {id = id} {region = region} {g = g} {after = record g { memory = after }}
+          core.space
+          (record {
+            has_region = birth.has_region;
+            others = λ _ _ _. (refl, refl, refl);
+            grows = birth.replaces.grows;
+            blocks =
+                replaced_each birth.replaces
+                  (λ other. BlockChange build id region (block_at g.memory other))
+                  (is_born (was_unknown block refl) birth.is_mine) λ _ _. is_untouched refl;
+            misses = λ _ _ _ _ _ missed. missed;
+            in_blocks = λ other address had.
+                let same = birth_keeps other address had in
+                inl (ap (has_byte address) same ∙ had, λ i. (same i).contents address, refl);
+            elsewhere = λ _. inl refl;
+            tables = inl refl;
+          })
+
+    pub settled_after_birth : (spare : Option Reserve)
+        → Settled build g id region spare
+        → Settled build (record g { memory = after }) id region spare
+    settled_after_birth _ before = record {
+      has_region = before.has_region;
+      has_spare = before.has_spare;
+      locals_live =
+          replaced_each birth.replaces
+            (λ _ (it : Block). (item : StaticId) → it.kind ≡ thread_local item id → it.live ≡ true)
+            (λ _ _. birth.is_live) λ other _. before.locals_live other;
+      locals_zero = λ address among. elim (before.locals_zero address among) [
+        | inl (other, had) ↦
+            inl (other, ap (has_byte address) (birth_keeps other address had) ∙ had)
+        | inr is_zero ↦ inr is_zero
+      ];
+    }
+
+    pub birth_becomes :
+        is_stack new.kind ≡ false
+        → (setting : Setting) → Becomes setting g.memory g.flat after g.flat
+    birth_becomes not_stack setting =
+        becomes_each setting
+          (λ other visible.
+            let same = replaced_elsewhere birth.replaces other λ is_it.
+              false≢true (sym (ap (is_visible setting) (was_unknown other is_it)) ∙ visible) in
+            (λ i. (same i).kind, λ i. (same i).addresses))
+          (replaced_each birth.replaces
+            (λ other it. own_view setting it ≡ own_view setting (block_at g.memory other))
+            (unowned setting new not_stack ∙ sym (ap (own_view setting) (was_unknown block refl)))
+            λ _ _. refl)
+          λ _ _. refl
+
+  mod _ (loss : Loss build g id region block after) where
+    abbrev rest : Block
+    rest = record (block_at g.memory block) { holes = loss.holes; live = loss.live }
+
+    loss_keeps_real : KeepsReal g.memory after
+    loss_keeps_real =
+        replaced_each loss.replaces
+          (λ other it. is_real (block_at g.memory other) ≡ true → is_real it ≡ true) (λ real. real)
+          λ _ _ real. real
+
+    loss_keeps : (other : BlockId)
+        → ((block_at after other).contents ≡ (block_at g.memory other).contents)
+          × ((block_at after other).writable ≡ (block_at g.memory other).writable)
+    loss_keeps =
+        replaced_each loss.replaces
+          (λ other (it : Block).
+            (it.contents ≡ (block_at g.memory other).contents)
+            × (it.writable ≡ (block_at g.memory other).writable))
+          (refl, refl) λ _ _. (refl, refl)
+
+    survivor : (address : ℕ) (other : BlockId)
+        → has_byte address (block_at after other) ≡ true
+        → has_byte address (block_at g.memory other) ≡ true
+    survivor address =
+        replaced_each loss.replaces
+          (λ other it.
+            has_byte address it ≡ true → has_byte address (block_at g.memory other) ≡ true)
+          (loss.fewer address) λ _ _ had. had
+
+    abbrev IsLost : (address : ℕ) → BlockId → Type 0
+    IsLost address other =
+        (other ≡ block)
+        × (writes_to (g.held id) other address ≡ true)
+        × ((is_stack (block_at g.memory block).kind ≡ true)
+            ⊎ (is_buffered g.real id address ≡ false))
+
+    loss_takes : (address : ℕ) (other : BlockId)
+        → has_byte address (block_at g.memory other) ≡ true
+        → (has_byte address (block_at after other) ≡ true) ⊎ IsLost address other
+    loss_takes address =
+        replaced_each loss.replaces
+          (λ other it.
+            has_byte address (block_at g.memory other) ≡ true
+            → (has_byte address it ≡ true) ⊎ IsLost address other)
+          (λ had. elim (loss.is_held address had) [
+            | inl still ↦ inl still
+            | inr it ↦ inr (refl, it.0, it.1)
+          ])
+          λ _ _ had. inl had
+
+    space_after_loss : Space build after g.chart g.mapped g.count
+    space_after_loss = record {
+      laid_out = core.space.laid_out;
+      regions = core.space.regions;
+      sane =
+          replaced_each loss.replaces (λ _ it. is_sane build g.count it ≡ true) loss.sane
+            λ other _. core.space.sane other;
+      lies =
+          replaced_each loss.replaces
+            (λ other (it : Block).
+              it.live ≡ true → LiesAs build g.chart other it.addresses it.holes it.writable it.kind)
+            loss.lies λ other _. core.space.lies other;
+      keeps_page =
+          replaced_each loss.replaces (KeepsPage build g.chart) (core.space.keeps_page block)
+            λ other _. core.space.keeps_page other;
+      disjoint = λ a b address one two.
+          core.space.disjoint a b address (survivor address a one) (survivor address b two);
+    }
+
+    buffered_in_lost : (thread : ThreadId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → IsLost address block
+        → is_buffered g.real thread address ≡ true
+        → (g.chart.regions thread ≡ some region) × (in_range region.stack address ≡ true)
+    buffered_in_lost thread address had lost waiting =
+        let write = holds_write build g id block address lost.1 in
+        let same =
+          held_is_calm g.real g.tags (ledger_of build g) core.landing id write.0 block address
+            write.1 write.3 had thread waiting in
+        elim lost.2 [
+          | inr landed ↦ absurd (false≢true
+                (sym (ap (λ it. is_buffered g.real it address) same ∙ landed) ∙ waiting))
+          | inl on_stack ↦
+              let kind : (block_at g.memory block).kind ≡ stack = grind_qf only on_stack in
+              let lies : lies_on region.stack (block_at g.memory block).addresses ≡ true =
+                sym (λ i.
+                  may_manage build id region (record (block_at g.memory block) { kind = kind i }))
+                ∙ loss.is_mine in
+              (ap g.chart.regions same ∙ loss.has_region, grind_qf only (had, lies))
+        ]
+
+    pub core_after_loss : Core build (record g { memory = after })
+    core_after_loss =
+        let Describes = (cache_of build).Describes g.tables in
+        let grows =
+          encodes_grows {Old = Describes} {New = Describes} g.memory after (λ _ it. it)
+            loss_keeps_real in
+        let encodes : (other : BlockId) (address : ℕ)
+            → has_byte address (block_at g.memory other) ≡ true
+            → ((thread : ThreadId) × (writes_to (g.held thread) other address ≡ true))
+              ⊎ Encodes Describes after ((block_at g.memory other).contents address)
+                  (g.flat address) =
+          λ other address has. elim (core.encodes other address has) [
+            | inl dirty ↦ inl dirty
+            | inr clean ↦ inr (grows _ _ clean)
+          ] in
+        record {
+          space = space_after_loss;
+          landing =
+              lands_reshaped g.real g.tags (ledger_of build g) core.landing
+                (ledger_of build (record g { memory = after }))
+                (record {
+                  history = refl;
+                  flat = λ _. refl;
+                  held = λ _ _ found. found;
+                  means = grows;
+                  one_place = λ address a b. space_after_loss.disjoint a b address;
+                  gained = λ address other has. inl (survivor address other has);
+                  lost = λ address other had. elim (loss_takes address other had) [
+                    | inl still ↦ inl still
+                    | inr lost ↦ inr (id, holds_write build g id other address lost.1)
+                  ];
+                });
+          encodes =
+              replaced_each loss.replaces
+                (λ other (it : Block).
+                  (address : ℕ)
+                  → has_byte address it ≡ true
+                  → ((thread : ThreadId) × (writes_to (g.held thread) other address ≡ true))
+                    ⊎ Encodes Describes after (it.contents address) (g.flat address))
+                (λ address has. encodes block address (loss.fewer address has))
+                λ other _. encodes other;
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          has_cache = core.has_cache;
+          aside = core.aside;
+          buffered = λ thread address waiting. elim (core.buffered thread address waiting) [
+            | inl (other, had, writable) ↦ elim (loss_takes address other had) [
+              | inl still ↦ inl (other, still, (loss_keeps other).1 ∙ writable)
+              | inr lost ↦
+                  let mine =
+                    buffered_in_lost thread address
+                      (sym (λ i. has_byte address (block_at g.memory (lost.0 i))) ∙ had)
+                      (subst (IsLost address) lost.0 lost) waiting in
+                  inr (region, mine.0, inl mine.1)
+            ]
+            | inr on_stack ↦ inr on_stack
+          ];
+          real_bytes = core.real_bytes;
+          held_writable = λ thread other address wrote.
+              (loss_keeps other).1 ∙ core.held_writable thread other address wrote;
+          unborn = core.unborn;
+        }
+
+    pub others_after_loss : (locals : ThreadId → Option (Local processor))
+        → Others build g locals id
+        → Others build (record g { memory = after }) locals id
+    others_after_loss =
+        others_stay build {id = id} {region = region} {g = g} {after = record g { memory = after }}
+          core.space
+          (record {
+            has_region = loss.has_region;
+            others = λ _ _ _. (refl, refl, refl);
+            grows = loss.replaces.grows;
+            blocks =
+                replaced_each loss.replaces
+                  (λ other. BlockChange build id region (block_at g.memory other)) loss.change
+                  λ _ _. is_untouched refl;
+            misses = λ _ _ _ _ _ missed. missed;
+            in_blocks = λ other address had. elim (loss_takes address other had) [
+              | inl still ↦ inl (still, λ i. (loss_keeps other).0 i address, refl)
+              | inr lost ↦ inr (core.held_writable id other address lost.1,
+                  held_write_is_taken build g id other address core.landing lost.1)
+            ];
+            elsewhere = λ _. inl refl;
+            tables = inl refl;
+          })
+
+    pub settled_after_loss :
+        is_thread_local (block_at g.memory block).kind ≡ false
+        → (spare : Option Reserve) → Settled build g id region spare
+        → Settled build (record g { memory = after }) id region spare
+    settled_after_loss not_local _ before = record {
+      has_region = before.has_region;
+      has_spare = before.has_spare;
+      locals_live =
+          replaced_each loss.replaces
+            (λ _ (it : Block). (item : StaticId) → it.kind ≡ thread_local item id → it.live ≡ true)
+            (λ _ is_kind. absurd (false≢true (sym not_local ∙ ap is_thread_local is_kind)))
+            λ other _. before.locals_live other;
+      locals_zero = λ address among. elim (before.locals_zero address among) [
+        | inr is_zero ↦ inr is_zero
+        | inl (other, had) ↦ elim (loss_takes address other had) [
+          | inl still ↦ inl (other, still)
+          | inr lost ↦
+              let item =
+                local_byte core.space id region before.has_region other address had among in
+              absurd (false≢true (
+                sym not_local
+                ∙ sym (λ i. is_thread_local (block_at g.memory (lost.0 i)).kind)
+                ∙ ap is_thread_local item.1))
+        ]
+      ];
+    }
+
+    pub loss_becomes :
+        is_stack (block_at g.memory block).kind ≡ false
+        → (setting : Setting) → Becomes setting g.memory g.flat after g.flat
+    loss_becomes not_stack setting =
+        becomes_each setting
+          (replaced_each loss.replaces
+            (λ other (it : Block).
+              is_visible setting (block_at g.memory other) ≡ true
+              → (it.kind ≡ (block_at g.memory other).kind)
+                × (it.addresses ≡ (block_at g.memory other).addresses))
+            (λ _. (refl, refl)) λ _ _ _. (refl, refl))
+          (replaced_each loss.replaces
+            (λ other it. own_view setting it ≡ own_view setting (block_at g.memory other))
+            (unowned setting rest not_stack
+              ∙ sym (unowned setting (block_at g.memory block) not_stack))
+            λ _ _. refl)
+          λ _ _. refl
+
+  mod _ (death : Death build g id region block after) where
+    total_loss : Loss build g id region block after
+    total_loss = record {
+      holes = (block_at g.memory block).holes;
+      live = false;
+      replaces = death.replaces;
+      change = is_freed refl death.is_mine;
+      has_region = death.has_region;
+      is_mine = death.is_mine;
+      sane = grind_qf only (core.space.sane block, death.is_mine);
+      lies = λ never. absurd (false≢true never);
+      fewer = λ _ never. grind_qf only never;
+      is_held = λ address had. inr (death.is_held address had,
+          elim death.is_drained [
+            | inl on_stack ↦ inl on_stack
+            | inr empty ↦ inr (ap (any λ (it : Store). is_some (it.patch address)) empty)
+          ]);
+    }
+
+    pub core_freed : Core build (record g { memory = after })
+    core_freed = core_after_loss total_loss
+
+    pub others_after_death : (locals : ThreadId → Option (Local processor))
+        → Others build g locals id
+        → Others build (record g { memory = after }) locals id
+    others_after_death = others_after_loss total_loss

@@ -1,0 +1,329 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Cutting a slice where a function says to.
+
+use super::RefSlice;
+use super::boundaries::{after_or, count_groups, first_break, first_match, last_break, last_match};
+use super::iter::split_at_most;
+use crate::iter::Rev;
+use crate::iter::FusedIterator;
+use crate::marker::Model;
+
+impl<'a, T> RefSlice<'a, T> {
+    pub fn split<P: FnMut(&T) -> bool>(self, is_separator: P) -> Split<'a, T, P>
+        ensures { result ≡ record { rest = Some self; function = is_separator } }
+    {
+        Split { rest: Some(self), is_separator }
+    }
+
+    pub fn rsplit<P: FnMut(&T) -> bool + Unconditional>(self, is_separator: P) -> RSplit<'a, T, P>
+        ensures { result ≡ record { rest = Some self; function = is_separator } }
+    {
+        self.split(is_separator).rev()
+    }
+
+    pub fn splitn<P: FnMut(&T) -> bool>(self, count: usize, is_separator: P) -> SplitN<'a, T, P>
+        ensures {
+            result ≡ record {
+                parts = record { rest = Some self; function = is_separator };
+                count = count;
+                is_backward = false;
+            }
+        }
+    {
+        SplitN { parts: self.split(is_separator), count, is_backward: false }
+    }
+
+    pub fn rsplitn<P: FnMut(&T) -> bool>(self, count: usize, is_separator: P) -> RSplitN<'a, T, P>
+        ensures {
+            result ≡ record {
+                parts = record { rest = Some self; function = is_separator };
+                count = count;
+                is_backward = true;
+            }
+        }
+    {
+        SplitN { parts: self.split(is_separator), count, is_backward: true }
+    }
+
+    pub fn split_inclusive<P: FnMut(&T) -> bool>(self, is_last: P) -> SplitInclusive<'a, T, P>
+        ensures { result ≡ record { rest = Some self; function = is_last } }
+    {
+        SplitInclusive { rest: Some(self), is_last }
+    }
+
+    pub fn chunk_by<P: FnMut(&T, &T) -> bool>(self, are_together: P) -> ChunkBy<'a, T, P>
+        ensures { result ≡ record { rest = Some self; function = are_together } }
+    {
+        ChunkBy { rest: Some(self), are_together }
+    }
+}
+
+/// The runs between separators.
+pub struct Split<'a, T, P> {
+    pub(crate) rest: Option<&'a [T]>,
+    is_separator: P,
+}
+
+impl<'a, T, P> Model for Split<'a, T, P> {
+    ghost Value = { specs.splitting.Splitting (specs.RefValue (List T)) P };
+    ghost Split = { λ rest is_separator. record { rest = rest; function = is_separator } };
+}
+
+impl<'a, T, P: Clone> Clone for Split<'a, T, P> {
+    fn clone(&self) -> Self {
+        Split { rest: self.rest, is_separator: self.is_separator.clone() }
+    }
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T, #[may_dangle] P: Drop<m>> Drop<m> for Split<'a, T, P> {
+    ghost dropped = { λ it. P-Drop.dropped it.function };
+
+    fn drop(&mut self);
+}
+
+pub type RSplit<'a, T, P> = Rev<Split<'a, T, P>>;
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> Iterator for Split<'a, T, P> {
+    type Item = &'a [T];
+
+    ghost next_gives = {
+        specs.splitting.Separates specs.splitting.shared true (specs.splitting.first_match P-FnMut.post)
+    };
+    ghost remaining = { specs.parts_left.between_matches specs.parts_left.of_shared P-FnMut.post };
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        let all = self.rest.take()?;
+        let Some(index) = first_match(all, &mut self.is_separator) else {
+            return Some(all);
+        };
+        let (part, rest) = around(all, index);
+        self.rest = Some(rest);
+        Some(part)
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> FusedIterator for Split<'a, T, P> {}
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> DoubleEndedIterator for Split<'a, T, P> {
+    ghost next_back_gives = {
+        specs.splitting.Separates specs.splitting.shared false (specs.splitting.last_match P-FnMut.post)
+    };
+    ghost remaining_back = { specs.parts_left.between_matches_back specs.parts_left.of_shared P-FnMut.post };
+
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let all = self.rest.take()?;
+        let Some(index) = last_match(all, all.len(), &mut self.is_separator) else {
+            return Some(all);
+        };
+        let (rest, part) = around(all, index);
+        self.rest = Some(rest);
+        Some(part)
+    }
+}
+
+/// At most `count` runs, of which the last has all that is left.
+pub struct SplitN<'a, T, P> {
+    parts: Split<'a, T, P>,
+    count: usize,
+    is_backward: bool,
+}
+
+impl<'a, T, P> Model for SplitN<'a, T, P> {
+    ghost Value = { specs.splitting.SplittingAtMost (specs.RefValue (List T)) P };
+    ghost SplitN = {
+        λ parts count is_backward. record { parts = parts; count = count; is_backward = is_backward }
+    };
+}
+
+impl<'a, T, P: Clone> Clone for SplitN<'a, T, P> {
+    fn clone(&self) -> Self {
+        SplitN { parts: self.parts.clone(), count: self.count, is_backward: self.is_backward }
+    }
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T, #[may_dangle] P: Drop<m>> Drop<m> for SplitN<'a, T, P> {
+    ghost dropped = { λ it. P-Drop.dropped it.parts.function };
+
+    fn drop(&mut self);
+}
+
+pub type RSplitN<'a, T, P> = SplitN<'a, T, P>;
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> Iterator for SplitN<'a, T, P> {
+    type Item = &'a [T];
+
+    ghost next_gives = {
+        specs.splitting.AtMost specs.splitting.shared
+            (specs.splitting.Separates specs.splitting.shared true (specs.splitting.first_match P-FnMut.post))
+            (specs.splitting.Separates specs.splitting.shared false (specs.splitting.last_match P-FnMut.post))
+    };
+    ghost remaining = {
+        specs.parts_left.counting_down specs.splitting.shared
+            (specs.splitting.Separates specs.splitting.shared true (specs.splitting.first_match P-FnMut.post))
+            (specs.splitting.Separates specs.splitting.shared false (specs.splitting.last_match P-FnMut.post))
+    };
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        self.count = self.count.checked_sub(1)?;
+        if self.count == 0 {
+            return self.parts.rest.take();
+        }
+        if self.is_backward {
+            return self.parts.next_back();
+        }
+        self.parts.next()
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> FusedIterator for SplitN<'a, T, P> {}
+
+/// Each run keeps the separator that ends it.
+pub struct SplitInclusive<'a, T, P> {
+    pub(crate) rest: Option<&'a [T]>,
+    is_last: P,
+}
+
+impl<'a, T, P> Model for SplitInclusive<'a, T, P> {
+    ghost Value = { specs.splitting.Splitting (specs.RefValue (List T)) P };
+    ghost SplitInclusive = { λ rest is_last. record { rest = rest; function = is_last } };
+}
+
+impl<'a, T, P: Clone> Clone for SplitInclusive<'a, T, P> {
+    fn clone(&self) -> Self {
+        SplitInclusive { rest: self.rest, is_last: self.is_last.clone() }
+    }
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T, #[may_dangle] P: Drop<m>> Drop<m> for SplitInclusive<'a, T, P> {
+    ghost dropped = { λ it. P-Drop.dropped it.function };
+
+    fn drop(&mut self);
+}
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> Iterator for SplitInclusive<'a, T, P> {
+    type Item = &'a [T];
+
+    ghost next_gives = {
+        specs.splitting.Groups specs.splitting.shared true (specs.splitting.first_match P-FnMut.post)
+    };
+    ghost remaining = { specs.parts_left.through_matches specs.parts_left.of_shared P-FnMut.post };
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+        let end = after_or(len, first_match(all, &mut self.is_last), len);
+        let (part, rest) = split_at_most(all, end);
+        self.rest = Some(rest);
+        Some(part)
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> FusedIterator for SplitInclusive<'a, T, P> {}
+
+impl<'a, T, P: FnMut(&T) -> bool + Unconditional> DoubleEndedIterator for SplitInclusive<'a, T, P> {
+    ghost next_back_gives = {
+        specs.splitting.Groups specs.splitting.shared false (specs.splitting.last_match_before_end P-FnMut.post)
+    };
+    ghost remaining_back = { specs.parts_left.through_matches_back specs.parts_left.of_shared P-FnMut.post };
+
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+        let start = after_or(0, last_match(all, len - 1, &mut self.is_last), len);
+        let (rest, part) = split_at_most(all, start);
+        self.rest = Some(rest);
+        Some(part)
+    }
+}
+
+/// The longest runs in which each element belongs with the next.
+pub struct ChunkBy<'a, T, P> {
+    pub(crate) rest: Option<&'a [T]>,
+    are_together: P,
+}
+
+impl<'a, T, P> Model for ChunkBy<'a, T, P> {
+    ghost Value = { specs.splitting.Splitting (specs.RefValue (List T)) P };
+    ghost ChunkBy = { λ rest are_together. record { rest = rest; function = are_together } };
+}
+
+impl<'a, T, P: Clone> Clone for ChunkBy<'a, T, P> {
+    fn clone(&self) -> Self {
+        ChunkBy { rest: self.rest, are_together: self.are_together.clone() }
+    }
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T, #[may_dangle] P: Drop<m>> Drop<m> for ChunkBy<'a, T, P> {
+    ghost dropped = { λ it. P-Drop.dropped it.function };
+
+    fn drop(&mut self);
+}
+
+impl<'a, T, P: FnMut(&T, &T) -> bool + Unconditional> Iterator for ChunkBy<'a, T, P> {
+    type Item = &'a [T];
+
+    ghost next_gives = {
+        specs.splitting.Groups specs.splitting.shared true (specs.splitting.first_break P-FnMut.post)
+    };
+    ghost remaining = { specs.parts_left.between_breaks specs.parts_left.of_shared P-FnMut.post };
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+        let end = after_or(len, first_break(all, &mut self.are_together), len);
+        let (part, rest) = split_at_most(all, end);
+        self.rest = Some(rest);
+        Some(part)
+    }
+
+    #[partial]
+    fn count(mut self) -> usize
+    where
+        Self: Drop,
+    {
+        let Some(all) = self.rest else {
+            return 0;
+        };
+        count_groups(all, &mut self.are_together)
+    }
+}
+
+impl<'a, T, P: FnMut(&T, &T) -> bool + Unconditional> FusedIterator for ChunkBy<'a, T, P> {}
+
+impl<'a, T, P: FnMut(&T, &T) -> bool + Unconditional> DoubleEndedIterator for ChunkBy<'a, T, P> {
+    ghost next_back_gives = {
+        specs.splitting.Groups specs.splitting.shared false (specs.splitting.last_break P-FnMut.post)
+    };
+    ghost remaining_back = { specs.parts_left.between_breaks_back specs.parts_left.of_shared P-FnMut.post };
+
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+        let start = after_or(0, last_break(all, &mut self.are_together), len);
+        let (rest, part) = split_at_most(all, start);
+        self.rest = Some(rest);
+        Some(part)
+    }
+}
+
+/// What is before an element, and what is after it.
+fn around<'a, T>(items: &'a [T], index: usize) -> (&'a [T], &'a [T])
+    ensures { (specs.splitting.shared).AreAround items index result.0 result.1 }
+{
+    let (before, rest) = split_at_most(items, index);
+    (before, split_at_most(rest, 1).1)
+}

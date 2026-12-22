@@ -1,0 +1,365 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Steps of MIR's machine, and what safety says of them.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Shows, Status, has_aborted, has_exited, has_returned, has_signalled, is_deadlocked, is_running,
+    next_operation, outlives_signal
+from RattleBehavior.Budget use Usage, usage_after
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Builtin, Invocation, Request, RequestAnswer, advise_file, atomic, await_reply, fence,
+    find_thread_local, map_file, on_world, plain, remap_pages, spawn, system_call, wait, wake
+from RattleDenotation.Platform use Event, OpenCall, spawn_refused
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Proofs.Blocks use when_done
+from RattleInstances.Behavior use MayReach, Source, StartsIn
+from RattleInstances.Fairness use mover
+from RattleInstances.Machine use
+    StepBy, Steps, calls_platform, first_step, misuses_platform, moves, no_steps, performs,
+    schedules, spawn_fails, violates
+from RattleInstances.Thread use ThreadStep
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load, map_pages, store, unmap_pages
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use acquire_release, seq_cst, u8
+from RattleLanguage.Target use Target, little_endian, x86_64
+from RattleLanguage.Value use Pointer, Value, int
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Outcome, State, faulted, halted, is_asleep, returned, running, stopped
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use
+    RequestChoice, Sleeper, World, after_seq_cst, atomic_answer, before_seq_cst, perform,
+    perform_atomic, perform_plain, refusals, skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use ThreadId, access
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, assume, assumed, done, require, undefined, ◌>>=◌
+from RattleThreads.Proofs.Forward use Stretch, no_stretch, starts_with
+from RattleTrees.Tree use step
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- Only a wait or a wake changes more than memory and its history.
+abbrev pub SleepersAfter : ThreadId → Request → (before after : List Sleeper) → Type 0
+SleepersAfter id (wait pointer _ has_timeout) before after =
+    (after ≡ record { thread = id; address = pointer.address; has_timeout = has_timeout } ∷ before)
+    ⊎ (after ≡ before)
+SleepersAfter _ (wake _ _) _ _ = Unit
+SleepersAfter _ _ before after = after ≡ before
+
+abbrev pub IsNoReply : Request → Type 0
+IsNoReply (await_reply _) = ⊥
+IsNoReply _ = Unit
+
+abbrev pub trace_after : (request : Request) → RequestAnswer request → List Event → List Event
+trace_after (plain o) answer trace = refusals o answer trace
+trace_after _ _ trace = trace
+
+mod _ (id : ThreadId) where
+  abbrev KeepsRest : {A : Type 0} → World → A × World → Type 0
+  KeepsRest world result = (result.1.trace ≡ world.trace) × (result.1.sleepers ≡ world.sleepers)
+
+  atomic_keeps : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → IfDone (perform_atomic x86_64 id o pointer size age world) (KeepsRest world)
+  atomic_keeps o pointer size age world = grind_qf
+
+  keeps_then :
+      {A B : Type 0} (world : World) (first : Result (A × World))
+      (next : A × World → Result (B × World))
+      → IfDone first (KeepsRest world)
+      → ((result : A × World) → KeepsRest world result → IfDone (next result) (KeepsRest world))
+      → IfDone (first >>= next) (KeepsRest world)
+  keeps_then _ (done result) _ kept rest = rest result kept
+  keeps_then _ _ _ _ _ = tt
+
+  perform_keeps :
+      (request : Request) (no_reply : IsNoReply request) (choice : RequestChoice request)
+      (world : World)
+      → IfDone (perform x86_64 id request choice world) λ result.
+        (result.1.trace ≡ trace_after request result.0 world.trace)
+        × SleepersAfter id request world.sleepers result.1.sleepers
+  perform_keeps (plain _) _ _ _ = grind_qf
+  perform_keeps (atomic acquire_release o pointer size) _ age world =
+      keeps_then world _ (λ result. done (atomic_answer o result.0, result.1))
+        (atomic_keeps o pointer size age world) λ _ kept. kept
+  perform_keeps (atomic seq_cst o pointer size) _ age world =
+      let first = perform_atomic x86_64 id o pointer size age (before_seq_cst x86_64 id o world) in
+      let next : Bytes × World → Result (AtomicAnswer o × World) = λ result.
+        done (atomic_answer o result.0,
+          after_seq_cst x86_64 id (is_some (written little_endian o size result.0)) result.1) in
+      if_done-bind (KeepsRest world) (assume (skips_nothing_fenced world pointer size age))
+        (λ _. first >>= next)
+        λ _ _.
+          keeps_then world first next
+            (atomic_keeps o pointer size age (before_seq_cst x86_64 id o world)) λ _ kept. kept
+  perform_keeps (remap_pages _ _ _) _ none _ = (refl, refl)
+  perform_keeps (remap_pages pointer size new_size) _ (some address) world =
+      if_done-bind (KeepsRest world) (access world.memory pointer size) _ λ found _.
+        if_done-bind (KeepsRest world) (require found.1.writable) _ λ _ _.
+          keeps_then world (perform_plain x86_64 id (load pointer size 1) tt world) _ grind_qf
+            λ loaded once.
+              keeps_then world (perform_plain x86_64 id (unmap_pages pointer size) tt loaded.1) _
+                (grind_qf only once)
+                λ freed twice.
+                  keeps_then world (perform_plain x86_64 id (map_pages new_size) (some address) freed.1)
+                    _ (grind_qf only twice)
+                    λ mapped thrice. if_done-bind (KeepsRest world) (assumed mapped.0) _ λ moved _.
+                      keeps_then world
+                        (perform_plain x86_64 id (store moved new_size 1 loaded.0) tt mapped.1) _
+                        (grind_qf only thrice) λ _ kept. kept
+  perform_keeps (map_file _ _ _) _ none _ = (refl, refl)
+  perform_keeps (map_file _ _ _) _ (some _) _ = grind_qf
+  perform_keeps (advise_file _ _ _) _ _ _ = grind_qf
+  perform_keeps (find_thread_local _ _ _) _ _ _ = grind_qf
+  perform_keeps fence _ _ _ = (refl, refl)
+  perform_keeps (wait _ _ _) _ _ _ = grind_qf
+  perform_keeps (wake _ _) _ _ _ = (refl, tt)
+  perform_keeps (await_reply _) never _ _ = absurd never
+
+  pub keeps_the_rest :
+      (request : Request) (no_reply : IsNoReply request) (choice : RequestChoice request)
+      (world after : World) (answer : RequestAnswer request)
+      → perform x86_64 id request choice world ≡ done (answer, after)
+      → (after.trace ≡ trace_after request answer world.trace)
+        × SleepersAfter id request world.sleepers after.sleepers
+  keeps_the_rest request no_reply choice world after answer went =
+      when_done _ _ went (perform_keeps request no_reply choice world)
+
+mod _ (source : Source) where
+  pub record StaysSafe (state : State) : Type 0 where
+    -- No run from here faults, or ends with something that isn't an exit code.
+    pub ends_well : (outcome : Outcome) (trace : List Event)
+        → Steps source.program state (halted outcome trace)
+        → ∥ (
+            (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown) ∥₁
+    pub leads_on : (last : State)
+        → Steps source.program state last
+        → (first : State) × StartsIn source first × Steps source.program first last
+
+  mod _ (MayMiss : Message → Type 0) where
+    pub stays_safe : {first last : State} {used at_end : Usage} {movers : List ThreadId}
+        → Stretch source MayMiss first used movers last at_end
+        → StaysSafe first
+        → StaysSafe last
+    stays_safe no_stretch safe = safe
+    stays_safe (starts_with step _ rest) safe = stays_safe rest (record {
+      ends_well = λ outcome trace later. safe.ends_well outcome trace (first_step step later);
+      leads_on = λ last later. safe.leads_on last (first_step step later);
+    })
+
+    -- A stretch, in which this thread moves if it is said to.
+    abbrev pub Leads : ThreadId → (moved : Bool) → State → Usage → State → Usage → Type 0
+    Leads id moved first used last at_end =
+        (movers : List ThreadId) × Stretch source MayMiss first used movers last at_end
+        × (moved ≡ true → any (eqb id) movers ≡ true)
+
+    stretch_then :
+        (id : ThreadId) (moved : Bool) {first middle last : State} {used midway at_end : Usage}
+        {movers : List ThreadId}
+        → Stretch source MayMiss first used movers middle midway
+        → Leads id moved middle midway last at_end
+        → Leads id (any (eqb id) movers || moved) first used last at_end
+    stretch_then _ _ no_stretch second = second
+    stretch_then id moved (starts_with {movers} step recent rest) second =
+        let later = stretch_then id moved rest second in
+        (_, starts_with step recent later.1,
+          elim (mover step)
+            as (λ found.
+              any (eqb id) (elim found [ some it ↦ it.0 ∷ movers | none ↦ movers ]) || moved ≡ true
+              → any (eqb id) (elim found [ some it ↦ it.0 ∷ later.0 | none ↦ later.0 ]) ≡ true) [
+                | some it ↦ grind_qf only later.2
+                | none ↦ later.2
+              ])
+
+    pub leads_then :
+        (id : ThreadId) (a b : Bool) {first middle last : State} {used midway at_end : Usage}
+        → Leads id a first used middle midway
+        → Leads id b middle midway last at_end
+        → Leads id (a || b) first used last at_end
+    leads_then id a b one two =
+        let both = stretch_then id b one.1 two in (both.0, both.1, grind_qf only (both.2, one.2))
+
+    -- A step of one thread that starts no other.
+    pub data Does (id : ThreadId) (world : World) : (before after : Thread) → World → Type 0 where
+      does_move : {before after : Thread}
+          → ThreadStep source.program before after
+          → Does id world before after world
+      does_perform :
+          (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+          (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+          → perform x86_64 id request choice world ≡ done (answer, after)
+          → ((i : ℕ) (write : Message)
+              → get_elem? (passed_over world request choice) i ≡ some write
+              → MayMiss write)
+          → Does id world
+              (at_builtin (on_world request) next callers)
+              (resumed (next answer) callers)
+              after
+      does_call :
+          (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+          (junk : ℕ → ℕ) (it : OpenCall) (after : World)
+          → start_call x86_64 id (source.program.system_calls name) name operands junk world
+            ≡ done (it, after)
+          → it.row.exits ≡ false
+          → Does id world
+              (at_builtin (system_call name operands) next callers)
+              (at_builtin (on_world (await_reply it)) next callers)
+              after
+      does_not_spawn :
+          {asked : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+          → Does id world
+              (at_builtin (spawn invocation asked) next callers)
+              (resumed (next false) callers)
+              (record world { trace = world.trace ++ [ spawn_refused asked ] })
+
+abbrev pub IsExitCode : State → Type 0
+IsExitCode (halted faulted _) = ⊥
+IsExitCode (halted (returned value) _) = (code : ℕ) × (value ≡ int u8 (pos code))
+IsExitCode _ = Unit
+
+pub shows_exit_code : {state : State} {status : Status} {trace : List Event}
+    → Shows state status trace
+    → IsExitCode state
+shows_exit_code is_running = tt
+shows_exit_code {state = running _ _} (is_deadlocked _) = tt
+shows_exit_code {state = halted _ _} (is_deadlocked stuck) = absurd stuck
+shows_exit_code has_aborted = tt
+shows_exit_code (has_returned {code}) = (code, refl)
+shows_exit_code (has_exited _ _ _ _ _) = tt
+shows_exit_code (has_signalled _ _ _ _ _) = tt
+shows_exit_code (outlives_signal _ _ _ _ _) = tt
+
+mod _ (source : Source) (is_x86 : source.program.declarations.target ≡ x86_64)
+    (threads : List Thread) (world : World) (id : ThreadId)
+    (awake : is_asleep world id ≡ false) where
+  pub on_target : (P : Target → Type 0) → P x86_64 → P source.program.declarations.target
+  on_target P holds = subst P (sym is_x86) holds
+
+  pub requests :
+      (MayMiss : Message → Type 0) (used : Usage) (name : String) (operands : List Value)
+      (next : ℤ → Computation) (callers : List Caller) (junk : ℕ → ℕ) (it : OpenCall)
+      (after : World)
+      → let thread = at_builtin (system_call name operands) next callers in
+        get_elem? threads id ≡ some thread
+        → start_call x86_64 id (source.program.system_calls name) name operands junk world
+          ≡ done (it, after)
+        → (stops : Bool) → it.row.exits ≡ stops
+        → Leads source MayMiss id true
+            (running threads world)
+            used
+            (cond stops (halted stopped after.trace) (
+              running (set threads id (at_builtin (on_world (await_reply it)) next callers)) after))
+            (usage_after source.config (some (id, thread)) used)
+  requests MayMiss used name operands next callers junk it after found went _ same =
+      subst
+        (λ stops.
+          Leads source MayMiss id true (running threads world) used
+            (cond stops (halted stopped after.trace) (
+              running (set threads id (at_builtin (on_world (await_reply it)) next callers)) after))
+            (usage_after source.config
+              (some (id, at_builtin (system_call name operands) next callers)) used))
+        same ([ id ],
+          starts_with
+            (schedules threads world id _ found awake (
+              calls_platform name operands next callers junk it after (
+                on_target
+                  (λ target.
+                    start_call target id (source.program.system_calls name) name operands junk world
+                    ≡ done (it, after))
+                  went)))
+            (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+          grind_qf only tt)
+
+  pub does_lead :
+      (MayMiss : Message → Type 0) (used : Usage) {before after : Thread} {later : World}
+      → Does source MayMiss id world before after later
+      → get_elem? threads id ≡ some before
+      → Leads source MayMiss id true
+          (running threads world)
+          used
+          (running (set threads id after) later)
+          (usage_after source.config (some (id, before)) used)
+  does_lead _ _ (does_move move) found = ([ id ],
+      starts_with (schedules threads world id _ found awake (moves move))
+        (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+      grind_qf only tt)
+  does_lead _ _ (does_perform request next callers choice answer after went recent) found = ([ id ],
+      starts_with
+        (schedules threads world id _ found awake (
+          performs request next callers choice answer after (
+            on_target (λ target. perform target id request choice world ≡ done (answer, after))
+              went)))
+        recent no_stretch,
+      grind_qf only tt)
+  does_lead MayMiss used (does_call name operands next callers junk it after went goes_on) found =
+      requests MayMiss used name operands next callers junk it after found went false goes_on
+  does_lead _ _ (does_not_spawn invocation next callers) found = ([ id ],
+      starts_with (schedules threads world id _ found awake (spawn_fails invocation next callers))
+        (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+      grind_qf only tt)
+
+  mod _ (safe : StaysSafe source (running threads world)) where
+    pub never_halts_badly : (thread : Thread) (outcome : Outcome)
+        → get_elem? threads id ≡ some thread
+        → StepBy source.program threads world id thread (halted outcome world.trace)
+        → ¬ ¬ IsExitCode (halted outcome world.trace)
+    never_halts_badly thread outcome found step bad =
+        ∥∥₁_elim
+          (safe.ends_well outcome world.trace
+            (first_step (schedules threads world id thread found awake step) (no_steps _)))
+          ⊥_prop λ shown. bad (shows_exit_code shown.2)
+
+    pub request_is_defined :
+        (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        → get_elem? threads id ≡ some (at_builtin (on_world request) next callers)
+        → (choice : RequestChoice request) → ¬ (perform x86_64 id request choice world ≡ undefined)
+    request_is_defined request next callers found choice bad =
+        never_halts_badly _ faulted found
+          (violates request next callers choice
+            (on_target (λ target. perform target id request choice world ≡ undefined) bad))
+          λ never. never
+
+    pub gets_to : {thread : Thread} {operation : Builtin}
+        → get_elem? threads id ≡ some thread
+        → next_operation thread ≡ some operation
+        → MayReach source operation
+    gets_to found is_next =
+        let (first, starts, steps) = safe.leads_on _ (no_steps (running threads world)) in
+        record {
+          first = first;
+          starts = starts;
+          threads = threads;
+          world = world;
+          steps = steps;
+          id = id;
+          is_next = rw found is_next;
+        }
+
+    pub call_is_defined :
+        (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+        → get_elem? threads id ≡ some (at_builtin (system_call name operands) next callers)
+        → (junk : ℕ → ℕ)
+        → ¬ (
+            start_call x86_64 id (source.program.system_calls name) name operands junk world
+            ≡ undefined)
+    call_is_defined name operands next callers found junk bad =
+        never_halts_badly _ faulted found
+          (misuses_platform name operands next callers junk (
+            on_target
+              (λ target.
+                start_call target id (source.program.system_calls name) name operands junk world
+                ≡ undefined)
+              bad))
+          λ never. never

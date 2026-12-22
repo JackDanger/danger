@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The cases of `call`: an intrinsic, a system call, a plain call, and a `dyn` receiver.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.base.specs.Text use Text
+from Rattle.body.specs.Intrinsics use Intrinsic
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use ◌+++◌, ◌≔◌
+use Rattle.body.specs.Meaning as body
+from Rattle.body.specs.Storage use stored, type_of_operand, within
+use Rattle.body.specs.Syntax
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Declaration as Declaration, handle-Arguments as Arguments, statement-Callee as Callee,
+    statement-Operand as Operand
+from Rattle.lower.specs.Internal.Emitting use
+    Emits, Expands, IsKnown, Stays, Writes, call_of_lang, expansion, is_lang_type, lower_call
+from Rattle.lower.specs.Internal.Erasures.Erasing use IsChecked
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, tables, typed
+from Rattle.lower.specs.Known use Known, bind, known_of
+from Rattle.lower.specs.Lang use intrinsic_for, intrinsic_named
+from Rattle.lower.specs.Lemmas.Emitting.Scenes use
+    cursor_is, table_is, type_of_variable, typed_is_checked, used_is_checked
+from Rattle.lower.specs.Lemmas.Erasing.Terms use boxes_agree, by_option
+from Rattle.lower.specs.Lemmas.Machines use declared_is_used
+from Rattle.lower.specs.Lemmas.Sequences use
+    in_order_one, kept_fits, stays_writes, writes_later, writes_so
+from Rattle.lower.specs.Lowers use listing
+from Rattle.lower.specs.Refusals use FreesReceiver, IsBoxDyn
+from Rattle.lower.specs.Terms use head
+from Rattle.lower.types use context-Error as Error, emitter-Emitter as Emitter
+from Rattle.mir.specs.Meaning use name_of, operand_of
+from Rattle.mir.types use rvalue-Operand as written-Operand
+from Rattle.types.types use
+    head-Head as Head, item-signature-Implementation as Implementation, lang-LangItem as LangItem,
+    table-Ty as Ty
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Quantifiers use Contains
+from RattleLemmas.Results use ok_or
+from RattleLists.Cases use not_none, same_some
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], map, map-map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+use std.Option as maybe
+from std.Option use Option, map as option_map, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (s : Scene) where
+  abbrev pub callee_in : Callee → Syntax.Callee
+  callee_in = body.callee_of (number s) (tables s)
+
+  abbrev pub operands_in : List Operand → List Syntax.Operand
+  operands_in = map (body.operand_of (number s) (tables s))
+
+  abbrev pub lowered : List Operand → List Mir.Operand
+  lowered operands =
+      map (Lower.lower_operand (lang s) (typed s) s.convention) (operands_in operands)
+
+  abbrev pub main_part : (to : ℕ) → Callee → List Mir.Operand → maybe.Option Mir.Body
+  main_part to callee = Lower.lower_call (lang s) (typed s) s.convention to (callee_in callee)
+
+  abbrev pub plain_part : (to : ℕ) → Callee → List Mir.Operand → Mir.Body
+  plain_part to callee = Lower.plain_call (lang s) (typed s) s.convention to (callee_in callee)
+
+  abbrev pub last_part : Callee → List Operand → Mir.Body
+  last_part callee operands =
+      Lower.free_receiver (lang s) (typed s) s.convention (callee_in callee) (operands_in operands)
+
+  abbrev pub freeing : Mir.Body
+  freeing =
+      call_of_lang s (Lower.unit_local (lang s) (typed s) s.convention) LangItem.DynFree
+        [ Mir.copy (Lower.cursor_local (lang s) (typed s) s.convention),
+          Mir.copy (Lower.table_local (lang s) (typed s) s.convention) ]
+
+-- All that comes before the call has been written, and its operands are gathered.
+pub record IsReady (old new : Emitter) (to : ℕ) (callee : Callee) (operands : List Operand)
+    (frees_box : Bool) : Type 0 where
+  pub before : Mir.Body
+  pub writes : Writes old new λ _. some before
+  pub calls : (s : Scene)
+      → Fits s old
+      → main_part s to callee (lowered s operands)
+        ≡ some (before +++ plain_part s to callee (map operand_of new.work.operands))
+  pub frees :
+      (s : Scene) → Fits s old → last_part s callee operands ≡ cond frees_box (freeing s) Mir.skip
+  pub names_free :
+      frees_box ≡ true
+      → FreesReceiver
+          (known_of old.items.now old.local_items.all.now)
+          old.function.function.now callee operands
+
+abbrev pub AreGathered : (old new : Emitter) → List Operand → Type 0
+AreGathered old new operands =
+    (s : Scene) → Fits s old → map operand_of new.work.operands ≡ lowered s operands
+
+pub are_gathered : (old new : Emitter) (operands : List Operand)
+    → ((s : Scene)
+        → Fits s old
+        → map operand_of new.work.operands
+          ≡ map
+              (λ it.
+                Lower.lower_operand
+                  (lang s)
+                  (typed s)
+                  s.convention
+                  (body.operand_of (number s) (tables s) it))
+              operands)
+    → AreGathered old new operands
+are_gathered _ _ operands gathers s fits = gathers s fits ∙ sym (map-map _ _ operands)
+
+-- No statement stands in for the call, or comes with it.
+abbrev pub IsPlain : Known → Callee → Type 0
+IsPlain known (Callee.Function id _) = bind (known.implementation id) intrinsic_for ≡ None
+IsPlain _ (Callee.DynMethod _ _ _ _) = ⊥
+IsPlain _ _ = Unit
+
+pub others_are_plain : (known : Known) (callee : Callee)
+    → ((id : ℕ) (arguments : Arguments) → callee ≢ Callee.Function id arguments)
+    → ((part : Option ℕ) (trait index : ℕ) (arguments : Arguments)
+        → callee ≢ Callee.DynMethod part trait index arguments)
+    → IsPlain known callee
+others_are_plain _ (Callee.Function id arguments) other _ = absurd (other id arguments refl)
+others_are_plain _ (Callee.DynMethod part trait index arguments) _ other =
+    other part trait index arguments refl
+others_are_plain _ _ _ _ = tt
+
+plain_parts : (s : Scene) (to : ℕ) (callee : Callee) (operands : List Operand)
+    → IsPlain s.known callee
+    → (main_part s to callee (lowered s operands)
+        ≡ some (plain_part s to callee (lowered s operands)))
+      × (last_part s callee operands ≡ Mir.skip)
+plain_parts _ _ (Callee.Function _ _) _ plain = (rw plain, refl)
+plain_parts _ _ (Callee.DynMethod _ _ _ _) _ plain = absurd plain
+plain_parts _ _ _ _ _ = (refl, refl)
+
+pub plain_is_ready : {old new : Emitter} (to : ℕ) (callee : Callee) (operands : List Operand)
+    → Stays old new
+    → AreGathered old new operands
+    → IsPlain (known_of old.items.now old.local_items.all.now) callee
+    → IsReady old new to callee operands false
+plain_is_ready to callee operands stays gathered plain =
+    let parts = λ (s : Scene) (fits : Fits s _).
+      plain_parts s to callee operands (subst (λ known. IsPlain known callee) fits.known plain) in
+    record {
+      before = Mir.skip;
+      writes = stays_writes stays;
+      calls = λ s fits.
+          (parts s fits).0 ∙ ap (λ it. some (plain_part s to callee it)) (sym (gathered s fits));
+      frees = λ s fits. (parts s fits).1;
+      names_free = λ frees. absurd (true≢false (sym frees));
+    }
+
+mod _ (to id : ℕ) (arguments : Arguments) (operands : List Operand) (name : Text) where
+  abbrev whole : Scene → maybe.Option Mir.Body
+  whole s = lower_call s to (callee_in s (Callee.Function id arguments)) (operands_in s operands)
+
+  pub calls_system : (s : Scene)
+      → s.known.implementation id ≡ Some (Implementation.SystemCall name)
+      → whole s ≡ some (to ≔ Mir.intrinsic (Mir.system_call (name_of name)) (lowered s operands))
+  calls_system _ found = rw found
+
+  is_expansion : (s : Scene) (it : Intrinsic)
+      → s.known.implementation id ≡ Some (Implementation.Intrinsic name)
+      → intrinsic_named name ≡ Some it
+      → whole s ≡ expansion s to name (within (tables s).types arguments.terms) (lowered s operands)
+  is_expansion _ _ found named = in_order_one _ ∙ rw (found, named)
+
+  pub expands_call : {old gathered : Emitter} (new : Emitter) (result : Option (Unit {0}))
+      → let tables = old.function.function.now.tables in
+        Stays old gathered
+        → AreGathered old gathered operands
+        → (known_of old.items.now old.local_items.all.now).implementation id
+          ≡ Some (Implementation.Intrinsic name)
+        → Contains tables.callees (Callee.Function id arguments)
+        → Expands gathered new result to name (within tables.types arguments.terms)
+        → Emits old new (ok_or result (Error.UnknownIntrinsic id)) whole
+  expands_call _ (Some _) stays gathers found _ expands =
+      writes_so (writes_later stays expands) λ s fits.
+        by_option (intrinsic_named name)
+          (λ it named.
+            is_expansion s it (rw fits.known at found) named ∙ rw (gathers s fits, fits.erasure.0))
+          λ unknown.
+            let (_, never, _) = expands.1 s (kept_fits stays.0 s fits) in
+            absurd (cc only (rw unknown at never))
+  expands_call _ None stays gathers found listed expands = λ s fits.
+      let is_intrinsic = rw fits.known at found in
+      let (at, inside, is_there) = rw fits.erasure.0 at listed in
+      (name, is_intrinsic, (at, Callee.Function id arguments, inside, is_there, refl),
+        by_option (intrinsic_named name)
+          (λ it named. elim (expands s (kept_fits stays.0 s fits)) [
+            | inl fails ↦ inr (inl (
+                  is_expansion s it is_intrinsic named
+                  ∙ rw (gathers s fits, fits.erasure.0) at fails))
+            | inr lacks ↦ inr (inr lacks)
+          ])
+          inl)
+
+mod _ {s : Scene} {it : Emitter} (fits : Fits s it) (ty : Ty) where
+  abbrev IsTypeOf : Syntax.Operand → Type 0
+  IsTypeOf operand =
+      (Syntax.operand_type (typed s) operand ≡ some (number s ty))
+      × (ty.index < length s.function.table.entries)
+      × IsChecked s.known s.function.generics s.function.table ty
+
+  of_variable : (x : ℕ)
+      → option_map (λ (its : Declaration). its.ty) (get_elem? (tables s).declarations x) ≡ Some ty
+      → IsTypeOf (Syntax.copy x)
+  of_variable x has_type =
+      by_option (get_elem? (tables s).declarations x)
+        (λ declared found.
+          let same : declared.ty ≡ ty = same_some (rw found at has_type) in
+          let (inside, checked) =
+            used_is_checked fits declared.ty (declared_is_used s it x declared fits found) in
+          rw (← same) (type_of_variable s x declared found, inside, checked))
+        λ missing. absurd (not_none {a = ty} (rw missing at has_type))
+
+  of_operand : (operand : Operand)
+      → IsKnown it operand
+      → type_of_operand (tables s) operand ≡ Some ty
+      → IsTypeOf (body.operand_of (number s) (tables s) operand)
+  of_operand (Operand.Copy x) _ = of_variable x.field-0
+  of_operand (Operand.Move x) _ = of_variable x.field-0
+  of_operand (Operand.Constant its _) (erased, has) = λ has_type.
+      let same : its ≡ ty = same_some has_type in
+      let (inside, checked) = typed_is_checked fits its erased has in
+      rw (← same) (refl, inside, checked)
+
+  box_is :
+      ty.index < length s.function.table.entries
+      → IsChecked s.known s.function.generics s.function.table ty
+      → elim (Types.term_at (typed s).table (number s ty)) [
+        | some (Types.named id _) ↦ eqb id (lang s).box_dyn
+        | _ ↦ false
+      ]
+        ≡ is_lang_type s.known s.function.table ty LangItem.BoxDyn
+  unfolding typed
+  box_is =
+      boxes_agree s.known s.function.generics s.function.table
+        (listing s.known s.function s.uses s.spare) fits.erasure.1.lists_all ty
+
+frees_by_term : (box : ℕ) (free : Mir.Body) (term : maybe.Option Types.Term)
+    → elim term [ some (Types.named id _) ↦ cond (eqb id box) free Mir.skip | _ ↦ Mir.skip ]
+      ≡ cond (elim term [ some (Types.named id _) ↦ eqb id box | _ ↦ false ]) free Mir.skip
+frees_by_term _ _ (some (Types.named _ _)) = refl
+frees_by_term _ _ _ = refl
+
+is_box : (known : Known) (f : Function) (ty : Ty) (its : Head)
+    → head f.table ty ≡ its
+    → is_lang_type known f.table ty LangItem.BoxDyn ≡ true
+    → IsBoxDyn known f ty
+is_box known _ _ (Head.Named id) is test =
+    by_option (known.lang LangItem.BoxDyn)
+      (λ box found.
+        let same = rw (is, found) at test in rw is (found ∙ ap Some (grind_qf only same)))
+      λ missing. absurd (true≢false (sym (rw (is, missing) at test)))
+is_box _ _ _ _ is test = absurd (true≢false (sym (rw is at test)))
+
+mod _ (part : Option ℕ) (trait index : ℕ) (arguments : Arguments) where
+  abbrev callee : Callee
+  callee = Callee.DynMethod part trait index arguments
+
+  is_dyn : (s : Scene)
+      → (in_part : maybe.Option ℕ) × (callee_in s callee
+          ≡ Syntax.dyn_method in_part trait index
+              (body.arguments_of (number s) (tables s) arguments))
+  is_dyn s =
+      elim part
+        as (λ its.
+          (in_part : maybe.Option ℕ) × (callee_in s (Callee.DynMethod its trait index arguments)
+            ≡ Syntax.dyn_method in_part trait index
+                (body.arguments_of (number s) (tables s) arguments))) [
+                  | Some _ ↦ (_, refl)
+                  | None ↦ (_, refl)
+                ]
+
+  frees_if_box : {s : Scene} {it : Emitter} (operands : List Operand) (first : Operand) (ty : Ty)
+      → Fits s it
+      → get_elem? operands 0 ≡ Some first
+      → IsKnown it first
+      → type_of_operand (tables s) first ≡ Some ty
+      → last_part s callee operands
+        ≡ cond (is_lang_type s.known s.function.table ty LangItem.BoxDyn) (freeing s) Mir.skip
+  frees_if_box [] first _ _ found _ _ = absurd (not_none {a = first} found)
+  frees_if_box {s} (own ∷ _) first ty fits found known has_type =
+      let (is_type, inside, checked) = of_operand fits ty first known has_type in
+      rw ((is_dyn s).1, same_some {a = own} {b = first} found, is_type)
+        (frees_by_term (lang s).box_dyn (freeing s) (Types.term_at (typed s).table (number s ty))
+          ∙ ap (λ test. cond test (freeing s) Mir.skip) (box_is fits ty inside checked))
+
+  abbrev pub split : (cursor table : ℕ) → written-Operand → Mir.Body
+  split cursor table receiver =
+      cursor ≔ Mir.extract (operand_of receiver) 0 0
+      +++ table ≔ Mir.extract (operand_of receiver) 0 1
+
+  splits_receiver :
+      (s : Scene) (to : ℕ) (gathered : List written-Operand) (receiver : written-Operand)
+      → get_elem? gathered 0 ≡ Some receiver
+      → let cursor = Lower.cursor_local (lang s) (typed s) s.convention in
+        main_part s to callee (map operand_of gathered)
+        ≡ some (
+            split cursor (Lower.table_local (lang s) (typed s) s.convention) receiver
+            +++ plain_part s to callee
+                (map operand_of (set gathered 0 (written-Operand.Copy cursor))))
+  splits_receiver _ _ [] receiver found = absurd (not_none {a = receiver} found)
+  splits_receiver s _ (own ∷ _) receiver found =
+      rw ((is_dyn s).1, same_some {a = own} {b = receiver} found)
+
+  pub dyn_is_ready :
+      {old new : Emitter} (gathered : Emitter) (to : ℕ) (operands : List Operand) (first : Operand)
+      (ty : Ty) (receiver : written-Operand)
+      → let cursor = old.temporaries.cursor in
+        let known = known_of old.items.now old.local_items.all.now in
+        AreGathered old gathered operands
+        → get_elem? gathered.work.operands 0 ≡ Some receiver
+        → Writes old new (λ _. some (split cursor old.temporaries.table receiver))
+        → new.work.operands ≡ set gathered.work.operands 0 (written-Operand.Copy cursor)
+        → get_elem? operands 0 ≡ Some first
+        → IsKnown old first
+        → type_of_operand (stored old.function.function.now.tables) first ≡ Some ty
+        → IsReady old new to callee operands
+            (is_lang_type known old.function.function.now.table ty LangItem.BoxDyn)
+  dyn_is_ready {old} gathered to operands first ty receiver gathers is_receiver writes replaced
+        is_first known has_type =
+      record {
+        before = _;
+        writes = writes;
+        calls = λ s fits.
+            rw (← gathers s fits, replaced, cursor_is fits, table_is fits)
+              (splits_receiver s to gathered.work.operands receiver is_receiver);
+        frees = λ s fits.
+            rw (fits.known, fits.erasure.0)
+              (frees_if_box operands first ty fits is_first known (rw fits.erasure.0 at has_type));
+        names_free = λ frees.
+            rw (is_first, has_type)
+              (is_box (known_of old.items.now old.local_items.all.now) old.function.function.now ty
+                _ refl frees);
+      }

@@ -1,0 +1,457 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory as a total function from ids to blocks. An id that isn't there has a dead block.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Coroutine use inside
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, MayBecome, block_is, has_byte, is_own, is_private, is_real,
+    is_visible, own_part
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test, unknown_block
+from RattleLanguage.Bytes use Range, in_range, overlap
+from RattleLanguage.Options use any, bind, only_if, repeat
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Value use
+    BlockId, Byte, Provenance, byte, no_provenance, to_block, to_c_function, to_function, to_table,
+    uninit
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Proofs.Memory use is_clear
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub block_at : Memory → BlockId → Block
+block_at [] _ = unknown_block
+block_at (first ∷ _) zero = first
+block_at (_ ∷ rest) (suc id) = block_at rest id
+
+pub block_cases : (memory : Memory) (id : BlockId)
+    → ((get_elem? memory id ≡ some (block_at memory id)) × id < length memory)
+      ⊎ ((get_elem? memory id ≡ none) × (block_at memory id ≡ unknown_block) × length memory ≤ id)
+unfolding block_at
+block_cases [] _ = inr (refl, refl, omega)
+block_cases (_ ∷ _) zero = inl (refl, omega)
+block_cases (_ ∷ rest) (suc id) = elim (block_cases rest id) [
+  | inl (found, inside) ↦ inl (found, omega)
+  | inr (missing, unknown, past) ↦ inr (missing, unknown, omega)
+]
+
+pub block_found_at : (memory : Memory) (id : BlockId) {block : Block}
+    → get_elem? memory id ≡ some block
+    → block_at memory id ≡ block
+block_found_at memory id found = grind_qf only (found, block_cases memory id)
+
+pub block_past :
+    (memory : Memory) (id : BlockId) → length memory ≤ id → block_at memory id ≡ unknown_block
+block_past memory id past = grind_qf only (past, block_cases memory id)
+
+pub block_is_at : (test : Block → Bool) (memory : Memory) (id : BlockId)
+    → test unknown_block ≡ false
+    → block_is test memory id ≡ test (block_at memory id)
+block_is_at test memory id fails = elim (block_cases memory id) [
+  | inl (found, _) ↦ rw found
+  | inr (missing, unknown, _) ↦ rw (missing, unknown) (sym fails)
+]
+
+pub real_at :
+    (memory : Memory) (id : BlockId) → block_is is_real memory id ≡ is_real (block_at memory id)
+real_at memory id = block_is_at is_real memory id refl
+
+pub some_has : (memory : Memory) (id : BlockId) (address : ℕ)
+    → has_byte address (block_at memory id) ≡ true
+    → any (has_byte address) memory ≡ true
+some_has memory id address has = elim (block_cases memory id) [
+  | inl (found, _) ↦ any_at (has_byte address) memory id _ found has
+  | inr (_, unknown, _) ↦ absurd (false≢true (sym (ap (has_byte address) unknown) ∙ has))
+]
+
+pub which_has : (memory : Memory) (address : ℕ)
+    → any (has_byte address) memory ≡ true
+    → (id : BlockId) × (has_byte address (block_at memory id) ≡ true)
+which_has memory address has =
+    let found = any_found (has_byte address) memory has in
+    (found.0, ap (has_byte address) (block_found_at memory found.0 found.2) ∙ found.3)
+
+pub block_mapped : (change : Block → Block) (memory : Memory) (id : BlockId)
+    → change unknown_block ≡ unknown_block
+    → block_at (map change memory) id ≡ change (block_at memory id)
+unfolding block_at
+block_mapped _ [] _ same = sym same
+block_mapped _ (_ ∷ _) zero _ = refl
+block_mapped change (_ ∷ rest) (suc id) same = block_mapped change rest id same
+
+block_repeated :
+    (count : ℕ) (id : BlockId) → block_at (repeat count unknown_block) id ≡ unknown_block
+unfolding block_at
+block_repeated zero _ = refl
+block_repeated (suc _) zero = refl
+block_repeated (suc count) (suc id) = block_repeated count id
+
+pub block_padded : (memory : Memory) (count : ℕ) (id : BlockId)
+    → block_at (memory ++ repeat count unknown_block) id ≡ block_at memory id
+unfolding block_at
+block_padded [] count id = block_repeated count id
+block_padded (_ ∷ _) _ zero = refl
+block_padded (_ ∷ rest) count (suc id) = block_padded rest count id
+
+-- One block is made or changed.
+pub record Replaces (memory : Memory) (id : BlockId) (new : Block) (after : Memory) : Type 0 where
+  pub at : (other : BlockId)
+      → ((other ≡ id) × (block_at after other ≡ new))
+        ⊎ (¬ (other ≡ id) × (block_at after other ≡ block_at memory other))
+  pub grows : length memory ≤ length after
+
+pub set_length :
+    (memory : Memory) (id : BlockId) (new : Block) → length (set memory id new) ≡ length memory
+set_length [] _ _ = refl
+set_length (_ ∷ _) zero _ = refl
+set_length (_ ∷ rest) (suc id) new = ap suc (set_length rest id new)
+
+pub append_length : (memory more : Memory) → length (memory ++ more) ≡ length memory + length more
+append_length [] _ = omega
+append_length (_ ∷ rest) more = omega (append_length rest more)
+
+block_set : (memory : Memory) (id : BlockId) (new : Block) (other : BlockId)
+    → id < length memory
+    → block_at (set memory id new) other ≡ cond (eqb other id) new (block_at memory other)
+unfolding block_at
+block_set [] _ _ _ inside = absurd omega
+block_set (_ ∷ _) zero _ zero _ = refl
+block_set (_ ∷ _) zero _ (suc _) _ = grind_qf
+block_set (_ ∷ _) (suc _) _ zero _ = grind_qf
+block_set (_ ∷ rest) (suc id) new (suc other) inside =
+    grind_qf only (block_set rest id new other omega)
+
+block_appended : (memory : Memory) (new : Block) (other : BlockId)
+    → block_at (memory ++ [ new ]) other
+      ≡ cond (eqb other (length memory)) new (block_at memory other)
+unfolding block_at
+block_appended [] _ zero = refl
+block_appended [] _ (suc _) = grind_qf
+block_appended (_ ∷ _) _ zero = grind_qf
+block_appended (_ ∷ rest) new (suc other) = grind_qf only (block_appended rest new other)
+
+pub set_replaces : (memory : Memory) (id : BlockId) (new : Block)
+    → id < length memory
+    → Replaces memory id new (set memory id new)
+set_replaces memory id new inside = record {
+  at = λ other. grind_qf only (block_set memory id new other inside);
+  grows = omega (set_length memory id new);
+}
+
+pub append_replaces :
+    (memory : Memory) (new : Block) → Replaces memory (length memory) new (memory ++ [ new ])
+append_replaces memory new = record {
+  at = λ other. grind_qf only (block_appended memory new other);
+  grows = omega (append_length memory [ new ]);
+}
+
+-- The two differ at most in their contents and in whether they are exposed.
+pub record SameShape (old new : Block) : Type 0 where
+  pub kind : new.kind ≡ old.kind
+  pub addresses : new.addresses ≡ old.addresses
+  pub live : new.live ≡ old.live
+  pub writable : new.writable ≡ old.writable
+  pub holes : new.holes ≡ old.holes
+
+pub shape_has : {old new : Block}
+    → SameShape old new
+    → (address : ℕ) → has_byte address new ≡ has_byte address old
+shape_has {old} same address i =
+    has_byte address
+      (record old { addresses = same.addresses i; live = same.live i; holes = same.holes i })
+
+-- ## Holes
+
+abbrev pub in_holes : List Range → (address : ℕ) → Bool
+in_holes holes address = any (λ hole. in_range hole address) holes
+
+pub clear_of_holes : (holes : List Range) (part : Range) (address : ℕ)
+    → any (overlap part) holes ≡ false
+    → in_range part address ≡ true
+    → in_holes holes address ≡ false
+clear_of_holes [] _ _ _ _ = refl
+clear_of_holes (_ ∷ rest) part address is_clear inside =
+    grind_qf only (is_clear, inside, clear_of_holes rest part address)
+
+pub misses_holes : (holes : List Range) (part : Range)
+    → ((address : ℕ) → in_range part address ≡ true → in_holes holes address ≡ false)
+    → any (overlap part) holes ≡ false
+misses_holes [] _ _ = refl
+misses_holes (hole ∷ rest) part each = grind_qf only (each (max part.start hole.start),
+    misses_holes rest part λ address inside. grind_qf only (each address inside))
+
+abbrev pub is_unbroken : (holes : List Range) → Bool
+is_unbroken [] = true
+is_unbroken (_ ∷ _) = false
+
+pub unbroken_is_empty : (holes : List Range) → is_unbroken holes ≡ true → holes ≡ []
+unbroken_is_empty [] _ = refl
+unbroken_is_empty (_ ∷ _) never = absurd (false≢true never)
+
+-- ## The interface's relations, a block at a time
+
+abbrev pub own_view : Setting → Block → Option Block
+own_view setting block =
+    only_if (block.live && is_own setting block)
+      (cond (is_real block) (record block { contents = λ _. uninit; exposed = false }) block)
+
+pub own_part_at : (setting : Setting) (memory : Memory) (id : BlockId)
+    → own_part setting memory id ≡ own_view setting (block_at memory id)
+own_part_at setting memory id = elim (block_cases memory id) [
+  | inl (found, _) ↦ ap (λ it. bind it (own_view setting)) found
+  | inr (missing, unknown, _) ↦
+      ap (λ it. bind it (own_view setting)) missing ∙ sym (ap (own_view setting) unknown)
+]
+
+-- Only a block of the thread's own that isn't real has to keep its contents.
+pub same_own_view : (setting : Setting) (old new : Block)
+    → SameShape old new
+    → (old.live && is_own setting old ≡ true → is_real old ≡ false → new ≡ old)
+    → own_view setting new ≡ own_view setting old
+same_own_view setting old new same if_hidden =
+    let reshaped : Block = record old { contents = new.contents; exposed = new.exposed } in
+    let is_new : new ≡ reshaped = λ i. record new {
+      kind = same.kind i;
+      addresses = same.addresses i;
+      live = same.live i;
+      writable = same.writable i;
+      holes = same.holes i;
+    } in
+    by_test (old.live && is_own setting old)
+      (λ is_mine.
+        by_test (is_real old) (λ real. ap (own_view setting) is_new ∙ rw real)
+          λ hidden. ap (own_view setting) (if_hidden is_mine hidden))
+      λ not_mine. ap (own_view setting) is_new ∙ rw not_mine
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (bytes : ℕ → ℕ) where
+  pub agree_at :
+      Agree Describes memory bytes
+      → (id : BlockId) (address : ℕ) → has_byte address (block_at memory id) ≡ true
+      → Encodes Describes memory ((block_at memory id).contents address) (bytes address)
+  agree_at agree id address has = elim (block_cases memory id) [
+    | inl (found, _) ↦ agree id _ address found has
+    | inr (_, unknown, _) ↦ absurd (false≢true (sym (ap (has_byte address) unknown) ∙ has))
+  ]
+
+  pub agree_each :
+      ((id : BlockId) (address : ℕ)
+        → has_byte address (block_at memory id) ≡ true
+        → Encodes Describes memory ((block_at memory id).contents address) (bytes address))
+      → Agree Describes memory bytes
+  agree_each each id block address found =
+      subst
+        (λ (it : Block).
+          has_byte address it ≡ true
+          → Encodes Describes memory (it.contents address) (bytes address))
+        (block_found_at memory id found) (each id address)
+
+abbrev pub KeepsReal : (memory after : Memory) → Type 0
+KeepsReal memory after =
+    (id : BlockId) → is_real (block_at memory id) ≡ true → is_real (block_at after id) ≡ true
+
+mod _ {Old New : Provenance → Type 0} (memory after : Memory)
+    (more : (it : Provenance) → Old it → New it) (keeps : KeepsReal memory after) where
+  pub public_grows :
+      (provenance : Provenance) → IsPublic Old memory provenance → IsPublic New after provenance
+  public_grows no_provenance _ = tt
+  public_grows (to_block id) real = real_at after id ∙ keeps id (sym (real_at memory id) ∙ real)
+  public_grows (to_function _ _) described = more _ described
+  public_grows (to_c_function _ _) described = more _ described
+  public_grows (to_table _ _) described = more _ described
+
+  pub encodes_grows :
+      (it : Byte) (actual : ℕ) → Encodes Old memory it actual → Encodes New after it actual
+  encodes_grows uninit _ _ = tt
+  encodes_grows (byte _ provenance) _ encodes = (encodes.0, public_grows provenance encodes.1)
+
+mod _ (setting : Setting) where
+  abbrev pub Becomes : Memory → (ℕ → ℕ) → Memory → (ℕ → ℕ) → Type 0
+  Becomes = MayBecome setting λ _. true
+
+  mod _ {memory after : Memory} {bytes new_bytes : ℕ → ℕ} where
+    pub becomes_each :
+        ((id : BlockId)
+          → is_visible setting (block_at memory id) ≡ true
+          → ((block_at after id).kind ≡ (block_at memory id).kind)
+            × ((block_at after id).addresses ≡ (block_at memory id).addresses))
+        → ((id : BlockId)
+            → own_view setting (block_at after id) ≡ own_view setting (block_at memory id))
+        → ((address : ℕ)
+            → is_private setting memory address ≡ true
+            → new_bytes address ≡ bytes address)
+        → Becomes memory bytes after new_bytes
+    becomes_each places views private = record {
+      same_addresses = λ id block found visible.
+          let is_block = block_found_at memory id found in
+          let same = places id (ap (is_visible setting) is_block ∙ visible) in
+          let kind : (block_at after id).kind ≡ block.kind = same.0 ∙ λ i. (is_block i).kind in
+          let addresses : (block_at after id).addresses ≡ block.addresses =
+            same.1 ∙ λ i. (is_block i).addresses in
+          elim (block_cases after id) [
+            | inl (is_there, _) ↦ (_, is_there, kind, addresses)
+            | inr (_, unknown, _) ↦ absurd (false≢true (
+                  sym (ap (is_visible setting) unknown)
+                  ∙ (λ i.
+                      is_visible setting (record block { kind = kind i; addresses = addresses i }))
+                  ∙ visible))
+          ];
+      same_stack_blocks =
+          λ id. own_part_at setting after id ∙ views id ∙ sym (own_part_at setting memory id);
+      same_private_bytes = λ address _. private address;
+    }
+
+    mod _ (becomes : Becomes memory bytes after new_bytes) where
+      pub becomes_place : (id : BlockId)
+          → is_visible setting (block_at memory id) ≡ true
+          → ((block_at after id).kind ≡ (block_at memory id).kind)
+            × ((block_at after id).addresses ≡ (block_at memory id).addresses)
+      becomes_place id visible = elim (block_cases memory id) [
+        | inl (found, _) ↦
+            let new = becomes.same_addresses id _ found visible in
+            let is_new = block_found_at after id new.1 in
+            ((λ i. (is_new i).kind) ∙ new.2, (λ i. (is_new i).addresses) ∙ new.3)
+        | inr (_, unknown, _) ↦
+            absurd (false≢true (sym (ap (is_visible setting) unknown) ∙ visible))
+      ]
+
+      pub becomes_view : (id : BlockId)
+          → own_view setting (block_at after id) ≡ own_view setting (block_at memory id)
+      becomes_view id =
+          sym (own_part_at setting after id)
+          ∙ becomes.same_stack_blocks id
+          ∙ own_part_at setting memory id
+
+      pub becomes_visible : (id : BlockId)
+          → is_visible setting (block_at memory id) ≡ true
+          → is_visible setting (block_at after id) ≡ true
+      becomes_visible id visible =
+          let same = becomes_place id visible in
+          (λ i.
+            is_visible setting
+              (record (block_at memory id) { kind = same.0 i; addresses = same.1 i }))
+          ∙ visible
+
+      pub becomes_real : KeepsReal memory after
+      becomes_real id real =
+          let same = becomes_place id (rw real) in
+          (λ i. is_real (record (block_at memory id) { addresses = same.1 i })) ∙ real
+
+  pub becomes_itself : (memory : Memory) (bytes new_bytes : ℕ → ℕ)
+      → ((address : ℕ)
+          → is_private setting memory address ≡ true
+          → new_bytes address ≡ bytes address)
+      → Becomes memory bytes memory new_bytes
+  becomes_itself _ _ _ private = becomes_each (λ _ _. (refl, refl)) (λ _. refl) private
+
+  -- Equal views of a live block of the thread's own mean equal shapes.
+  pub view_shape : (old new : Block)
+      → own_view setting new ≡ own_view setting old
+      → old.live && is_own setting old ≡ true
+      → SameShape old new × (is_real old ≡ false → new ≡ old)
+  view_shape old new same is_mine =
+      let erased : Block → Block = λ it. record it { contents = λ _. uninit; exposed = false } in
+      let found =
+        only_if_found (new.live && is_own setting new) (cond (is_real new) (erased new) new)
+          (same ∙ ap (λ test. only_if test (cond (is_real old) (erased old) old)) is_mine) in
+      let shape = by_parts (is_real new) (is_real old) found.1 in
+      (shape,
+        λ hidden.
+          let also : is_real new ≡ false =
+            (λ i. is_real (record old { addresses = shape.addresses i })) ∙ hidden in
+          sym (ap (λ test. cond test (erased new) new) also)
+          ∙ found.1
+          ∙ ap (λ test. cond test (erased old) old) hidden)
+    where
+      from_path : {a b : Block} → b ≡ a → SameShape a b
+      from_path path = record {
+        kind = λ i. (path i).kind;
+        addresses = λ i. (path i).addresses;
+        live = λ i. (path i).live;
+        writable = λ i. (path i).writable;
+        holes = λ i. (path i).holes;
+      }
+
+      by_parts : (first second : Bool)
+          → cond first (record new { contents = λ _. uninit; exposed = false }) new
+            ≡ cond second (record old { contents = λ _. uninit; exposed = false }) old
+          → SameShape old new
+      by_parts true true path =
+          let it = from_path path in
+          record {
+            kind = it.kind;
+            addresses = it.addresses;
+            live = it.live;
+            writable = it.writable;
+            holes = it.holes;
+          }
+      by_parts true false path =
+          let it = from_path path in
+          record {
+            kind = it.kind;
+            addresses = it.addresses;
+            live = it.live;
+            writable = it.writable;
+            holes = it.holes;
+          }
+      by_parts false true path =
+          let it = from_path path in
+          record {
+            kind = it.kind;
+            addresses = it.addresses;
+            live = it.live;
+            writable = it.writable;
+            holes = it.holes;
+          }
+      by_parts false false path = from_path path
+
+  -- Every live block with a byte on the stack is the thread's own.
+  abbrev pub OwnsStack : Memory → Type 0
+  OwnsStack memory =
+      (id : BlockId) (address : ℕ)
+      → has_byte address (block_at memory id) ≡ true
+      → in_range setting.stack address ≡ true
+      → is_own setting (block_at memory id) ≡ true
+
+  pub stays_private : (memory after : Memory)
+      → OwnsStack after
+      → ((id : BlockId)
+          → own_view setting (block_at after id) ≡ own_view setting (block_at memory id))
+      → (address : ℕ) → is_private setting memory address ≡ true
+      → is_private setting after address ≡ true
+  stays_private memory after owns views address private =
+      let on_stack : in_range setting.stack address ≡ true = grind_qf only private in
+      by_test (any (has_byte address) after)
+        (λ has.
+          let found = which_has after address has in
+          let is_live : (block_at after found.0).live ≡ true = grind_qf only found.1 in
+          let shape =
+            view_shape _ _ (sym (views found.0))
+              (ap₂ ◌&&◌ is_live (owns found.0 address found.1 on_stack)) in
+          absurd (
+            grind_qf only
+              (private, some_has memory found.0 address (shape_has shape.0 address ∙ found.1))))
+        λ has_not. rw (on_stack, has_not)
+
+  pub becomes_then : {a b c : Memory} {x y z : ℕ → ℕ}
+      → Becomes a x b y
+      → OwnsStack b
+      → Becomes b y c z
+      → Becomes a x c z
+  becomes_then {a} {b} first owns second =
+      becomes_each
+        (λ id visible.
+          let one = becomes_place first id visible in
+          let two = becomes_place second id (becomes_visible first id visible) in
+          (two.0 ∙ one.0, two.1 ∙ one.1))
+        (λ id. becomes_view second id ∙ becomes_view first id)
+        λ address private.
+          second.same_private_bytes address refl
+            (stays_private a b owns (becomes_view first) address private)
+          ∙ first.same_private_bytes address refl private

@@ -1,0 +1,257 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The arguments and the variables as `OsString`s, and the paths that variables hold.
+
+use core::marker::Model;
+use crate::env::{Args, args, environment, var_bytes};
+use crate::error::Error;
+use crate::ffi::{AsOsStr, IntoOsStr, OsString, RefOsStr};
+use crate::fmt::{self, Debug, Display, Formatter};
+use crate::fs;
+use crate::os::linux;
+use crate::path::{PathBuf, split_at_first};
+use crate::string::String;
+
+pub fn args_os() -> ArgsOs
+    ensures { result ≡ specs.env.arguments this-call.ends }
+{
+    ArgsOs(args())
+}
+
+#[derive(Drop)]
+pub struct ArgsOs(Args);
+
+impl Model for ArgsOs {
+    ghost Value = { List (List ℕ) };
+    ghost ArgsOs = { λ left. left };
+}
+
+impl Iterator for ArgsOs {
+    type Item = OsString;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    fn next(&mut self) -> Option<OsString> {
+        Some(owned(self.0.next_bytes()?))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for ArgsOs {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLast };
+    ghost remaining_back = { specs.remaining.from_last λ it. it };
+
+    fn next_back(&mut self) -> Option<OsString> {
+        Some(owned(self.0.next_bytes_back()?))
+    }
+}
+
+impl ExactSizeIterator for ArgsOs {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+fn owned(bytes: &[u8]) -> OsString
+    ensures { result ≡ bytes.now }
+{
+    RefOsStr::from_bytes(bytes).to_os_string()
+}
+
+// ---- Variables
+
+pub fn var_os<K: AsOsStr + Drop>(name: K) -> Option<OsString>
+    ensures {
+        (bytes : List ℕ)
+        × K-AsOsStr.as_ref_gives name bytes
+        × (result ≡ specs.env.first_value bytes (specs.env.environment this-call.ends))
+    }
+{
+    Some(owned(var_bytes(name.as_ref().bytes)?))
+}
+
+pub fn vars_os() -> VarsOs
+    ensures { result ≡ specs.env.variables (specs.env.environment this-call.ends) }
+{
+    VarsOs(environment())
+}
+
+/// It skips an entry that has no `=` after its first byte. A contract sees the names and values that are left.
+#[derive(Drop)]
+pub struct VarsOs(Args);
+
+impl Model for VarsOs {
+    ghost Value = { List (List ℕ × List ℕ) };
+    ghost VarsOs = { λ entries. specs.env.variables entries };
+}
+
+impl Iterator for VarsOs {
+    type Item = (OsString, OsString);
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    fn next(&mut self) -> Option<(OsString, OsString)> {
+        first_variable(&mut self.0)
+    }
+}
+
+fn first_variable(entries: &mut Args) -> Option<(OsString, OsString)>
+    ensures { specs.iter.YieldsFirst (specs.env.variables entries.old) result (specs.env.variables entries.new) }
+{
+    while let Some(entry) = entries.next_bytes() {
+        if let Some(found) = name_and_value(entry) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn name_and_value(entry: &[u8]) -> Option<(OsString, OsString)>
+    ensures { result ≡ specs.env.variable entry.now }
+{
+    let (first, rest) = entry.split_at_checked(1)?;
+    let (more, value) = split_at_first(rest, b'=')?;
+    let mut name = owned(first);
+    name.push(RefOsStr::from_bytes(more));
+    Some((name, owned(value)))
+}
+
+pub fn vars() -> Vars
+    ensures { result ≡ specs.env.variables (specs.env.environment this-call.ends) }
+{
+    Vars(vars_os())
+}
+
+#[derive(Drop)]
+pub struct Vars(VarsOs);
+
+impl Model for Vars {
+    ghost Value = { List (List ℕ × List ℕ) };
+    ghost Vars = { λ left. left };
+}
+
+impl Iterator for Vars {
+    type Item = (String, String);
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    /// Panics if the name or the value isn't UTF-8.
+    fn next(&mut self) -> Option<(String, String)>
+        panics_only_if { 0 < length self.old }
+    {
+        let (name, value) = self.0.next()?;
+        Some((name.into_string().unwrap(), value.into_string().unwrap()))
+    }
+}
+
+// ---- Paths
+
+pub fn temp_dir() -> PathBuf {
+    match var_os("TMPDIR") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from("/tmp"),
+    }
+}
+
+/// `HOME`, or else what `/etc/passwd` has for the user.
+#[partial]
+#[unconfined]
+pub fn home_dir() -> Option<PathBuf> {
+    if let Some(path) = var_os("HOME") && !path.is_empty() {
+        return Some(PathBuf::from(path));
+    }
+    let user = u32::try_from(linux::getuid()).ok()?;
+    let accounts = fs::read("/etc/passwd").ok()?;
+    for line in accounts.as_slice().split(|byte| *byte == b'\n') {
+        if let Some(path) = listed_home(line, user) {
+            return Some(PathBuf::from(owned(path)));
+        }
+    }
+    None
+}
+
+/// A line of `/etc/passwd` is `name:password:user:group:comment:home:shell`.
+#[partial]
+fn listed_home(line: &[u8], user: u32) -> Option<&[u8]> {
+    let mut fields = line.split(|byte| *byte == b':');
+    let (_name, _password, number) = (fields.next()?, fields.next()?, fields.next()?);
+    let (_group, _comment, home) = (fields.next()?, fields.next()?, fields.next()?);
+    if core::str::from_utf8(number).ok()?.parse::<u32>().ok()? == user { Some(home) } else { None }
+}
+
+/// Splits a list such as `PATH`'s at its colons.
+pub fn split_paths<'a, S: IntoOsStr<'a>>(list: S) -> SplitPaths<'a>
+    ensures { elim result [ Some bytes ↦ S-IntoOsStr.into_os_str_gives list bytes | None ↦ ⊥ ] }
+{
+    SplitPaths { rest: Some(list.into_os_str().as_bytes()) }
+}
+
+#[derive(Drop)]
+pub struct SplitPaths<'a> {
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> Model for SplitPaths<'a> {
+    ghost Value = { Option (List ℕ) };
+    ghost SplitPaths = { λ rest. specs.env.bytes_of rest };
+}
+
+impl Iterator for SplitPaths<'_> {
+    type Item = PathBuf;
+
+    ghost next_gives = { specs.iter.Lifted (specs.env.SplitsPaths λ it. it.bytes) };
+    ghost remaining = { specs.env.splitting_paths λ it. it.bytes };
+
+    fn next(&mut self) -> Option<PathBuf> {
+        let mut path = self.rest.take()?;
+        if let Some((first, later)) = split_at_first(path, b':') {
+            path = first;
+            self.rest = Some(later);
+        }
+        Some(PathBuf::from(owned(path)))
+    }
+}
+
+/// Fails if a path has a colon.
+#[partial]
+#[never_panics]
+pub fn join_paths<I, P>(paths: I) -> Result<OsString, JoinPathsError>
+where
+    I: IntoIterator<Item = P>,
+    I::IntoIter: Drop,
+    P: AsOsStr + Drop,
+{
+    let (mut list, mut separator) = (OsString::new(), "");
+    for path in paths {
+        let text = path.as_ref();
+        if text.as_bytes().contains(&b':') {
+            return Err(JoinPathsError(()));
+        }
+        list.push(separator);
+        list.push(text);
+        separator = ":";
+    }
+    Ok(list)
+}
+
+#[derive(Debug, Drop)]
+pub struct JoinPathsError(());
+
+impl Display for JoinPathsError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_message("path segment contains separator `:`")
+    }
+}
+
+impl Error for JoinPathsError {}

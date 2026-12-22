@@ -1,0 +1,324 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loop that compares bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use
+    Addr, Cond, Inst, Operand as Word, Reg-Type as Reg, Term, Test-Type as Test
+from Rattle.o3_tracking.specs.Builtins.Bulk use AreSameBelow, greater, less, same
+from Rattle.to_mid.specs.Internal.Builtins.Loops use
+    BeginsLoop, ComparesBytes, EndsLoop, LoadsByte, SetsTo, StartsAtZero
+from Rattle.to_mid.specs.Internal.Code use Binds, EndsWith, Instructions, SkipsUnless, Writes, ◌▹◌
+from Rattle.to_mid.specs.Internal.Moves use AddressesIn, CanRead, Nowhere, nothing, with_bytes
+from Rattle.to_mid.specs.Internal.Places use Addresses
+from Rattle.to_mid.specs.Internal.Temporaries use
+    Gives, GivesIn, World, address_at, can_load, count, is_earlier
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always, in_any_area, then_when, when_of_in
+from Rattle.to_mid.specs.Lemmas.Moving.Bulk.Counters use begins_fresh, is_allowed, sets
+from Rattle.to_mid.specs.Lemmas.Moving.Loops use MovesOrLeaves, leaves_if, moves_by_loop
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    computing_advances, kept_word, moves_by_computing, moves_less, moves_then
+from Rattle.to_mid.specs.Lemmas.Moving.Values use allows_part
+from Rattle.to_mid.types use
+    builder-Builder as Builder, place-bulk-Counted as Counted, value-Piece as Piece
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Memory use can_read, load_bytes
+from native.Bool use eqb, ltb
+from std.Bool use Bool, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub based_address : {old new : Builder} (address : Addr) (value : Regs → ℕ)
+    → Addresses old new address value
+    → AddressesIn old new address λ _. value
+based_address address _ (is_based, computes) sample agrees =
+    let it = computes sample agrees in
+    (it.0,
+      λ runs may.
+        let one = it.1 runs may in
+        (one.0, in_any_area sample.world.area sample.last address is_based ∙ one.1))
+
+pub loads_byte :
+    {a b c d : Builder} (pointer : Word) (index : Reg) (start address : Addr) (result : Word)
+    → AddressesIn a b start (λ _ regs. operand regs pointer)
+    → AddressesIn b c address (λ world regs. address_at world regs start + regs index.id * 1)
+    → GivesIn c d result
+        (λ world regs. can_load world regs 1 (address_at world regs address))
+        (λ world regs. load_bytes world.memory.at 1 (address_at world regs address))
+    → LoadsByte a d pointer index result
+unfolding load_bytes
+loads_byte pointer index start address _ first second loads sample agrees =
+    let last = loads sample agrees in
+    let middle = second sample last.0 in
+    let early = first sample middle.0 in
+    (early.0,
+      λ runs may.
+        let one = early.1 runs (grind_qf only) in
+        let two = middle.1 one.0 (grind_qf only) in
+        let is_at : address_at sample.world sample.last address
+            ≡ (operand sample.last pointer + sample.last index.id) % 2 ^ 64 =
+          omega only (one.1, two.1) in
+        let three = last.1 two.0 (rw is_at may) in (three.0, three.1 ∙ rw is_at omega))
+
+orders : (x y : ℕ)
+    → x < 256 × y < 256
+    → (x < y → Words.three_way Words.u8 x y ≡ 255) × (y < x → Words.three_way Words.u8 x y ≡ 1)
+unfolding bin compare
+orders x y small = grind_qf only small
+
+differs : (x y : ℕ)
+    → x < 256 × y < 256
+    → compare Cond.Ne (width Width.W8) (x % 256) (y % 256) ≡ not (eqb x y)
+unfolding compare
+differs x y small = grind_qf only small
+
+mod _ (left right : Word) (ordering index : Reg) where
+  abbrev are_counters : List Piece → ℕ → Bool
+  are_counters _ register = eqb index.id register || eqb ordering.id register
+
+  abbrev byte : World → Regs → (pointer : Word) → ℕ
+  byte world regs pointer = world.memory.at ((operand regs pointer + regs index.id) % 2 ^ 64)
+
+  abbrev CanLoad : World → Regs → Type 0
+  CanLoad world regs =
+      (can_load world regs 1 ((operand regs left + regs index.id) % 2 ^ 64) ≡ true)
+      × (can_load world regs 1 ((operand regs right + regs index.id) % 2 ^ 64) ≡ true)
+
+  compares_one : {c c1 c2 c3 c4 c5 c7 f : Builder} (first second found : Word) (stay done : Label)
+      → (is_earlier (count c) left ≡ true)
+        × (is_earlier (count c) right ≡ true)
+        × (index.id < count c × ordering.id < index.id)
+      → LoadsByte c c1 left index first
+      → LoadsByte c1 c2 right index second
+      → Writes c2 c3 (SkipsUnless (Test.Int Cond.Ne Width.W8 first second) stay)
+      → (is_earlier (count c3) first ≡ true) × (is_earlier (count c3) second ≡ true)
+      → Gives c3 c4 found
+          (λ regs. Words.three_way Words.u8 (operand regs first) (operand regs second))
+      → Writes c4 c5 (Instructions [ Inst.Move ordering found ])
+      → Writes c5 c7 (EndsWith (Term.Jump done) ▹ Binds stay)
+      → SetsTo c7 f index (λ regs. (regs index.id % 2 ^ 64 + 1) % 2 ^ 64)
+      → MovesOrLeaves c f done are_counters Nowhere CanLoad
+          (λ world regs new_regs new.
+            (new ≡ world.memory.at)
+            × (byte world regs left ≡ byte world regs right)
+            × (new_regs ordering.id ≡ regs ordering.id)
+            × (new_regs index.id ≡ (regs index.id % 2 ^ 64 + 1) % 2 ^ 64))
+          λ world regs new_regs _.
+            (byte world regs left < byte world regs right × (new_regs ordering.id ≡ 255))
+            ⊎ (byte world regs right < byte world regs left × (new_regs ordering.id ≡ 1))
+  compares_one {c} {c3 = c3} {c7 = c7} first second found _ _ early loads_first loads_second tests
+        known decides records jumps steps =
+      let loads =
+        then_when CanLoad
+          (λ world regs.
+            (operand regs first ≡ byte world regs left)
+            × (operand regs second ≡ byte world regs right))
+          (when_of_in _ _ loads_first) (when_of_in _ _ loads_second)
+          (λ _ _ needs. (needs.0, λ _. needs.1)) λ _ _ one other. (one, other) in
+      let same_bytes : (world : World) (regs last : Regs) (pointer : Word)
+          → is_earlier (count c) pointer ≡ true
+          → ((register : ℕ) → register < count c → last register ≡ regs register)
+          → (operand last pointer + last index.id) % 2 ^ 64
+            ≡ (operand regs pointer + regs index.id) % 2 ^ 64 =
+        λ _ regs last pointer is_early kept.
+          rw (kept_word (count c) regs last pointer is_early kept, kept index.id early.2.0) in
+      let loaded =
+        moves_less are_counters Nowhere CanLoad
+          (λ world regs last bytes.
+            (bytes ≡ world.memory.at)
+            × ((register : ℕ) → register < count c → last register ≡ regs register)
+            × (operand last first ≡ byte world regs left)
+            × (operand last second ≡ byte world regs right))
+          (moves_by_computing loads nothing Nowhere)
+          λ world regs _ needs.
+            (λ last keeps _.
+                let kept =
+                  λ (register : ℕ) (below : register < count c). keeps register (inl below) in
+                rw (same_bytes world regs last left early.0 kept,
+                    same_bytes world regs last right early.1 kept)
+                  needs,
+              λ _ _. refl, λ _ never. never,
+              λ last _ _ (unchanged, keeps, has).
+                let kept =
+                  λ (register : ℕ) (below : register < count c). keeps register (inl below) in
+                (unchanged, kept,
+                  has.0 ∙ ap world.memory.at (same_bytes world regs last left early.0 kept),
+                  has.1 ∙ ap world.memory.at (same_bytes world regs last right early.1 kept))) in
+      let recorded =
+        moves_then
+          (λ _ regs new_regs _.
+            new_regs ordering.id
+            ≡ Words.three_way Words.u8 (operand regs first) (operand regs second))
+          (moves_less are_counters Nowhere (λ _ _. Unit) _
+            (moves_by_computing (always _ decides) nothing Nowhere)
+            λ _ _ _ _. (λ _ _ _. tt, λ _ _. refl, λ _ never. never, λ _ _ _ gave. gave))
+          (moves_less are_counters Nowhere (λ _ _. Unit) _ (sets ordering found records).1
+            λ _ _ _ _.
+              (tt, λ _ unwritten. grind_qf only unwritten, λ _ never. never, λ _ _ _ gave. gave))
+          λ _ regs last _ _ _ _ (_, keeps, has).
+            let kept = λ (register : ℕ) (below : register < count c3). keeps register (inl below) in
+            record {
+              needs = tt;
+              may = λ _ never. never;
+              gives = λ _ _ _ gave.
+                  gave.1
+                  ∙ has
+                  ∙ rw (kept_word (count c3) regs last first known.0 kept,
+                      kept_word (count c3) regs last second known.1 kept);
+            } in
+      let late : count c ≤ count c7 =
+        omega only
+          (loaded.advances.registers, tests.grows, recorded.advances.registers, jumps.grows) in
+      let stepped =
+        moves_less are_counters Nowhere (λ _ _. Unit)
+          (λ world regs new_regs new.
+            (new ≡ world.memory.at)
+            × (new_regs ordering.id ≡ regs ordering.id)
+            × (new_regs index.id ≡ (regs index.id % 2 ^ 64 + 1) % 2 ^ 64))
+          steps.1
+          λ _ _ _ _. (tt, λ _ unwritten. grind_qf only unwritten, λ _ never. never,
+            λ _ _ spares gave. (gave.0,
+              spares.registers ordering.id (inl (omega only (early.2, late)))
+                (grind_qf only early.2),
+              gave.1)) in
+      leaves_if _ _ loaded tests recorded jumps stepped
+        λ world regs now bytes _ spares (unchanged, kept, is_first, is_second).
+          let x = byte world regs left in
+          let y = byte world regs right in
+          let small : x < 256 × y < 256 =
+            (rw (← unchanged) (spares.are_bytes _), rw (← unchanged) (spares.are_bytes _)) in
+          let tested : test now (Test.Int Cond.Ne Width.W8 first second) ≡ not (eqb x y) =
+            rw (is_first, is_second) (differs x y small) in
+          (λ passes. (tt,
+              λ _ _ _ gave.
+                let ordered = rw (is_first, is_second) at gave in
+                by_test (ltb x y)
+                  (λ below.
+                    let is_less : x < y = grind_qf only below in
+                    inl (is_less, ordered ∙ (orders x y small).0 is_less))
+                  λ above.
+                    let is_more : y < x = grind_qf only (above, passes, tested) in
+                    inr (is_more, ordered ∙ (orders x y small).1 is_more)),
+            λ fails. (tt,
+              λ _ _ _ gave. (gave.0 ∙ unchanged, grind_qf only (fails, tested),
+                gave.1 ∙ kept ordering.id (omega only early.2),
+                gave.2 ∙ rw (kept index.id early.2.0))))
+
+mod _ {a a1 c c1 c2 c3 c4 c5 c7 g : Builder} (left right size : Word) (ordering : Reg)
+    (loop : Counted) (first second found : Word) (stay : Label) where
+  pub compares_bytes :
+      (is_earlier (count a) left ≡ true)
+        × (is_earlier (count a) right ≡ true)
+        × (is_earlier (count a) size ≡ true)
+      → StartsAtZero a a1 ordering
+      → BeginsLoop a1 c size loop
+      → LoadsByte c c1 left loop.index first
+      → LoadsByte c1 c2 right loop.index second
+      → Writes c2 c3 (SkipsUnless (Test.Int Cond.Ne Width.W8 first second) stay)
+      → (is_earlier (count c3) first ≡ true) × (is_earlier (count c3) second ≡ true)
+      → Gives c3 c4 found
+          (λ regs. Words.three_way Words.u8 (operand regs first) (operand regs second))
+      → Writes c4 c5 (Instructions [ Inst.Move ordering found ])
+      → Writes c5 c7 (EndsWith (Term.Jump loop.done) ▹ Binds stay)
+      → EndsLoop c7 g loop
+      → ComparesBytes a g left right size (Word.Reg ordering)
+  compares_bytes early starts (b, begins, opens) loads_first loads_second tests known decides
+        records jumps (f, steps, closes) =
+      let grows : count a ≤ count c = omega only (starts.0, begins.0, opens.grows) in
+      let later : (word : Word)
+          → is_earlier (count a) word ≡ true
+          → is_earlier (count c) word ≡ true =
+        elim [
+          | Word.Reg _ ↦ λ is_early. grind_qf only (is_early, grows)
+          | Word.Imm _ ↦ λ _. refl
+        ] in
+      let turn =
+        compares_one left right ordering loop.index {c = c} {f = f} first second found stay
+          loop.done
+          (later left early.0, later right early.1, omega only (starts.0, begins.0, opens.grows))
+          loads_first loads_second tests known decides records jumps steps in
+      let zeroed =
+        moves_then (λ _ _ new_regs _. (new_regs ordering.id ≡ 0) × (new_regs loop.index.id ≡ 0))
+          (begins_fresh ordering Nowhere _ starts)
+          (begins_fresh loop.index Nowhere (λ _ _. Unit) begins)
+          λ _ _ _ _ _ _ _ was_zero. record {
+            needs = tt;
+            may = λ _ never. never;
+            gives = λ _ _ spares is_zero.
+                (spares.registers ordering.id (inl starts.0.1) refl ∙ was_zero.1, is_zero.1);
+          } in
+      let same_depth : g.depth ≡ a.depth = omega only (starts.1.0, begins.1.0, opens.keeps.1,
+        (computing_advances (when_of_in _ _ loads_first)).1,
+        (computing_advances (when_of_in _ _ loads_second)).1, tests.keeps.1,
+        (computing_advances (always _ decides)).1, records.keeps.1, jumps.keeps.1, steps.0,
+        closes.keeps.1) in
+      (same_depth,
+        moves_by_loop (λ _ regs. operand regs size)
+          (λ done world regs now _.
+            (now loop.index.id ≡ done)
+            × (now ordering.id ≡ 0)
+            × AreSameBelow (λ i. world.memory.at (operand regs left + i))
+                (λ i. world.memory.at (operand regs right + i)) done)
+          _ zeroed opens turn closes
+          (λ _ register kept _.
+            grind_qf only
+              (kept, starts.0, begins.0, opens.grows, turn.advances.registers, closes.grows))
+          λ world regs _ (reads_left, reads_right). (omega only reads_left.0,
+            λ _ _ _ are_zero. (are_zero.1, are_zero.0, λ _ never. absurd (omega only never)),
+            λ done now bytes spares (is_done, is_zero, agree).
+              let kept = λ (register : ℕ) (below : register < count a).
+                spares.registers register (inl below) refl in
+              let unchanged : (it : ℕ) → bytes it ≡ world.memory.at it = λ it.
+                elim (spares.memory it) [
+                  | inl equal ↦ equal
+                  | inr (inl scratch) ↦ absurd (omega only (scratch, same_depth))
+                  | inr (inr never) ↦ absurd never
+                ] in
+              ((is_done, kept_word (count a) regs now size early.2 kept),
+                λ is_early.
+                  let at : (pointer : Word)
+                      → is_earlier (count a) pointer ≡ true
+                      → CanRead world (operand regs pointer) (operand regs size)
+                      → let place = (operand now pointer + now loop.index.id) % 2 ^ 64 in
+                        (can_load (with_bytes world bytes) now 1 place ≡ true)
+                        × (bytes place ≡ world.memory.at (operand regs pointer + done)) =
+                    λ pointer is_known reads.
+                      let is_place : (operand now pointer + now loop.index.id) % 2 ^ 64
+                          ≡ operand regs pointer + done =
+                        rw (kept_word (count a) regs now pointer is_known kept, is_done)
+                          (omega only (reads.0, is_early)) in
+                      let part =
+                        allows_part can_read world.memory _ _ done 1 reads (omega only is_early) in
+                      rw is_place
+                        (grind_qf only (part.0, is_allowed can_read world.memory _ 1 part),
+                          unchanged _) in
+                  let one = at left early.0 reads_left in
+                  let other = at right early.1 reads_right in
+                  record {
+                    needs = (one.0, other.0);
+                    may = λ _ never. never;
+                    again = λ _ _ _ (_, equal, still_zero, counted).
+                        (omega only (counted, is_done, is_early, reads_left.0),
+                          still_zero ∙ is_zero,
+                          λ i inside.
+                            by_test (eqb i done)
+                              (λ is_last.
+                                let here : i ≡ done = grind_qf only is_last in
+                                rw here (sym one.1 ∙ equal ∙ other.1))
+                              λ is_not. agree i (grind_qf only (is_not, inside)));
+                    left = λ _ _ _ decided. elim decided [
+                      | inl (below, is_word) ↦
+                          less done is_early agree (rw (← one.1, ← other.1) below) is_word
+                      | inr (above, is_word) ↦
+                          greater done is_early agree (rw (← one.1, ← other.1) above) is_word
+                    ];
+                  },
+                λ is_last. same (rw (← is_last) agree) is_zero)))

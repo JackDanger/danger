@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Choosing a line of the opcode maps. The decoder tries each variant of each line that covers the
+-- opcode, and takes the first whose conditions hold.
+
+from Prim.Native.Nat use ℕ, ◌/◌
+from RattleX86Decoding.Proofs.Decoding use decoder_monad
+from RattleX86Decoding.Proofs.Operands use read_digit_test, read_mode, read_modrm_test
+from RattleX86Decoding.Proofs.Readers use
+    read_all_used, read_bind, read_feature, read_if, read_pure, read_same, read_state, read_unknown,
+    unsupported
+from RattleX86Decoding.Readers use Reader, done
+use X86.Decode.DecodeM
+from X86.Decode.DecodeM use DecodeM, TupleType
+from X86.Decode.Decoder use allHold, byLine, firstFit
+from X86.Decode.Head use opcodeKey
+from X86.Decode.Line use Line, Variant, WBit, WBit-holds, When, When-holds
+from X86.Init use Bool, List, [], eqNat, false, refl, true, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Select use candidates_eq, linesAt, opcodeRows, rowsAt, spans
+from X86.Std.List use filter, flatMap, map
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Encoding, eqEncoding
+from std.Path use ap
+
+pub ruleset monad_rules = (read_pure, read_bind, read_if, read_state, read_feature, read_mode)
+
+-- A case split that computes.
+abbrev choose : {Goal : Type 0} (test : Bool) → (test ≡ true → Goal) → (test ≡ false → Goal) → Goal
+choose true passes _ = passes refl
+choose false _ fails = fails refl
+
+-- ## Conditions
+
+pub read_vendor : Reader DecodeM.amd
+unfolding DecodeM.amd
+read_vendor = read_unknown _
+
+read_condition : (condition : When) → Reader (When-holds condition)
+unfolding When-holds WBit-holds DecodeM.dialect DecodeM.hasEmbeddedRounding DecodeM.head
+    DecodeM.in64BitMode DecodeM.lengthCode DecodeM.operand64
+read_condition (When.digit digit) = read_digit_test digit
+read_condition (When.modrm wanted) = read_modrm_test wanted
+read_condition When.apx = read_unknown _
+read_condition When.avx10v2 = read_unknown _
+read_condition When.avx10Aux = read_unknown _
+read_condition (When.w WBit.wig) = read_pure true
+read_condition _ = hlevel (monad_rules, read_vendor)
+
+read_conditions : (conditions : List When) → Reader (allHold conditions)
+unfolding allHold
+read_conditions [] = read_pure true
+read_conditions (first ∷ rest) =
+    read_bind _ _ (read_condition first)
+      (elim [ true ↦ read_conditions rest | false ↦ read_pure false ])
+
+read_tuple : (tuple : TupleType) → Reader (DecodeM.change λ state. record state { tuple = tuple })
+unfolding decoder_monad
+read_tuple tuple = record {
+  run = λ _ progress. done (tt, record progress { tuple = tuple });
+  is_sound = λ _ _ _. refl;
+}
+
+-- ## The table
+
+pub data LineReaders {A : Type 0} : List (DecodeM A) → Type 0 where
+  no_lines : LineReaders []
+  next_line : {action : DecodeM A} {rest : List (DecodeM A)}
+      → Reader action
+      → LineReaders rest
+      → LineReaders (action ∷ rest)
+
+pub data RowReaders {A : Type 0} : List (List (DecodeM A)) → Type 0 where
+  no_rows : RowReaders []
+  next_row : {row : List (DecodeM A)} {rest : List (List (DecodeM A))}
+      → LineReaders row
+      → RowReaders rest
+      → RowReaders (row ∷ rest)
+
+abbrev pub actions_of : List Line → List (DecodeM Instr)
+actions_of = map λ (line : Line). line.read
+
+-- The model sorts its lines into numbered rows of 16 opcodes.
+abbrev pub Table : List (ℕ × List Line) → Type 0
+Table rows = RowReaders (map (λ (row : ℕ × List Line). actions_of row.1) rows)
+
+-- ## Searching it
+
+abbrev Candidates : Type 0
+Candidates = List (Variant × DecodeM Instr)
+
+read_variant : (variant : Variant) {read : DecodeM Instr} (later : Candidates)
+    → Reader read
+    → (Unit {0} → Reader (firstFit later))
+    → Reader (firstFit ((variant, read) ∷ later))
+unfolding firstFit
+read_variant variant _ reader otherwise = read_bind _ _ (read_conditions variant.conditions) (elim [
+  | true ↦ hlevel (read_pure, read_bind, read_tuple, read_all_used, reader)
+  | false ↦ otherwise tt
+])
+
+mod _ (key : ℕ) (encoding : Encoding) where
+  abbrev offered : DecodeM Instr → List Variant → Candidates
+  offered read variants =
+      map (λ variant. (variant, read))
+        (filter (λ (variant : Variant). variant.encoding == encoding) variants)
+
+  pub candidates_in : List Line → Candidates
+  candidates_in lines =
+      flatMap (λ (line : Line). offered line.read line.variants) (filter (spans key) lines)
+
+  read_variants : (variants : List Variant) {read : DecodeM Instr} (later : Candidates)
+      → Reader read
+      → (Unit {0} → Reader (firstFit later))
+      → Reader (firstFit (offered read variants ++ later))
+  read_variants [] _ _ otherwise = otherwise tt
+  read_variants (variant ∷ rest) {read} later reader otherwise =
+      let others = λ (_ : Unit {0}). read_variants rest later reader otherwise in
+      choose (variant.encoding == encoding)
+        (λ fits.
+          read_same (rw fits) (read_variant variant (offered read rest ++ later) reader others))
+        λ differs. read_same (rw differs) (others tt)
+
+  -- Past the row's last line the opcode is invalid or the x87's, so the simulation gives up.
+  read_lines : (row rest : List Line)
+      → LineReaders (actions_of row)
+      → Reader (firstFit (candidates_in (row ++ rest)))
+  unfolding candidates_in
+  read_lines [] _ _ = unsupported _
+  read_lines (line ∷ row) rest (next_line reader readers) =
+      choose (spans key line)
+        (λ has_key. read_same (rw has_key) (
+          read_variants line.variants (candidates_in (row ++ rest)) reader
+            λ _. read_lines row rest readers))
+        λ lacks_key. read_same (rw lacks_key) (read_lines row rest readers)
+
+  read_rows : (rows : List (ℕ × List Line))
+      → Table rows
+      → Reader (firstFit (candidates_in (rowsAt (key / 16) rows)))
+  unfolding rowsAt
+  read_rows [] _ = unsupported _
+  read_rows ((number, row) ∷ rows) (next_row readers table) =
+      choose (number == key / 16)
+        (λ is_here. read_same (rw is_here) (read_lines row (rowsAt (key / 16) rows) readers))
+        λ is_later. read_same (rw is_later) (read_rows rows table)
+
+pub read_by_table : Table opcodeRows → Reader byLine
+unfolding byLine candidates_in linesAt DecodeM.head
+read_by_table table = read_bind _ _ (hlevel monad_rules) λ head.
+    read_same (ap firstFit (candidates_eq head))
+      (read_rows (opcodeKey head) head.encoding opcodeRows table)
+
+-- With this unfolded, these readers run.
+unfoldable pub line_readers : Unit {0}
+unfolding read_vendor read_condition read_conditions read_tuple read_variant read_variants
+    read_lines read_rows read_by_table
+line_readers = tt

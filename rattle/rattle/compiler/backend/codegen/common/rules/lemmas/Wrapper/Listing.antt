@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a body finds in the wrapper's list, and where its buffers and storage lie.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Machine use load
+from Rattle.o3_interface.specs.Frame use top
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Buffers use starts_length
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Places use
+    AreDifferent, AreFor, buffer_is_inside, later_buffer_is_lower
+from Rattle.o3_tracking.specs.Activation use the_start
+from Rattle.o3_tracking.specs.Homes use address_of
+from Rattle.o3_tracking.specs.Known use IsForResult, Run, base, is_home_of, room_of, this, types
+from Rattle.o3_tracking.specs.Shared.Frames use HasFrame, IsListed
+from Rattle.o3_tracking.specs.Shared.Wrapper use
+    Chain, HasWrapped, Wrapper, buffer_depth, buffer_size, buffer_starts, buffers_size, buffers_top,
+    chain_start, kept_of, list, list_size, storage_top, table_depth
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Internal.Frame use Shapes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use Local, TermIndex, Ty, generic
+from RattleTables.Proofs.Lists use element_at, inspect, is_in_at, is_inside
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Where the buffer of the local starts, if it has one.
+abbrev pub start_for : (owners : List Local) (starts : List ℕ) → Local → Option ℕ
+start_for (owner ∷ owners) (start ∷ starts) local =
+    cond (eqb owner local) (some start) (start_for owners starts local)
+start_for _ _ _ = none
+
+position_of : (owners : List Local) (starts : List ℕ) (local : Local) (start : ℕ)
+    → start_for owners starts local ≡ some start
+    → (position : ℕ) × (get_elem? owners position ≡ some local)
+      × (get_elem? starts position ≡ some start)
+position_of [] _ _ start never = absurd (none-ne-some start never)
+position_of (_ ∷ _) [] _ start never = absurd (none-ne-some start never)
+position_of (owner ∷ owners) (_ ∷ starts) local start found =
+    by_test (eqb owner local)
+      (λ same.
+        let equal : owner ≡ local = grind_qf only same in (0, ap some equal, rw same at found))
+      λ differs.
+        let (position, is_owner, is_start) =
+          position_of owners starts local start (rw differs at found) in
+        (suc position, is_owner, is_start)
+
+start_at : (owners : List Local) (starts : List ℕ) (position : ℕ) (local : Local)
+    → AreDifferent owners
+    → get_elem? owners position ≡ some local
+    → start_for owners starts local ≡ get_elem? starts position
+start_at [] _ _ local _ never = absurd (none-ne-some local never)
+start_at (_ ∷ _) [] _ _ _ _ = refl
+start_at (owner ∷ _) (_ ∷ _) zero local _ found =
+    let same : eqb owner local ≡ true = grind_qf only (some-injective owner local found) in
+    rw same refl
+start_at (owner ∷ owners) (_ ∷ starts) (suc position) local (is_new, others) found =
+    by_test (eqb owner local)
+      (λ same.
+        let equal : owner ≡ local = grind_qf only same in
+        absurd (is_new (rw equal (is_in_at owners position found))))
+      λ differs. rw differs (start_at owners starts position local others found)
+
+term_at :
+    (shapes : Shapes) (all : List Ty) (owners : List Local) (terms : List TermIndex) (position : ℕ)
+    (local : Local)
+    → AreFor shapes all owners terms
+    → get_elem? owners position ≡ some local
+    → (term : TermIndex) × (get_elem? terms position ≡ some term)
+      × (get_elem? all local ≡ some (generic term))
+term_at _ _ [] _ _ local _ never = absurd (none-ne-some local never)
+term_at _ _ (_ ∷ _) [] _ _ never _ = absurd never
+term_at _ _ (owner ∷ _) (term ∷ _) zero local (is_for, _, _) found =
+    (term, refl, rw (← some-injective owner local found) is_for)
+term_at shapes all (_ ∷ owners) (_ ∷ terms) (suc position) local (_, _, others) found =
+    term_at shapes all owners terms position local others found
+
+mod _ (it : Run) (wrapper : Wrapper) (bytes : Bytes) where
+  abbrev pub start_of : Local → Option ℕ
+  start_of local = address_of (base it) it.pin (it.plan.home local)
+
+  abbrev pub end : ℕ
+  end = buffers_top (this it) wrapper it.context
+
+  abbrev pub starts : List ℕ
+  starts = buffer_starts it.context end wrapper.buffers
+
+  abbrev lowest : ℕ
+  lowest = storage_top (this it) wrapper it.context
+
+  -- The run is of the body that the wrapper called, with these bytes.
+  pub record IsAfter (shapes : Shapes) (pointer : ℕ) (owners : List Local) : Type 0 where
+    pub kept : (address : ℕ) → it.kept address ≡ kept_of (this it) wrapper it.context bytes address
+    pub given : (chain : Chain) → it.given chain ≡ chain_start it.context lowest chain
+    pub is_pinned : it.plan.is_pinned pointer ≡ true
+    pub has_list : it.pin pointer ≡ list (this it) wrapper it.context
+    pub are_different : AreDifferent owners
+    pub are_for : AreFor shapes (types it) owners wrapper.buffers
+    pub are_open : (local : Local) → IsIn local owners → it.plan.is_open local ≡ true
+    pub has_buffers : (local : Local)
+        → it.plan.is_open local ≡ true
+        → start_of local ≡ start_for owners starts local
+
+  mod _ {shapes : Shapes} {pointer : ℕ} {owners : List Local}
+      (after : IsAfter shapes pointer owners) {now : MirState}
+      (wrapped : HasWrapped (this it) wrapper it.context now bytes) where
+    is_listed_at : (depth : ℕ)
+        → depth ≤ list_size wrapper
+        → IsListed it pointer depth (load 8 (list (this it) wrapper it.context - depth) bytes)
+    is_listed_at depth inside =
+        let place = list (this it) wrapper it.context - depth in
+        let is_kept : (i : ℕ) → i < 8 → it.kept (place + i) ≡ some (bytes (place + i)) = λ i small.
+          let within : in_range (range end (list_size wrapper + 16)) (place + i) ≡ true =
+            grind_qf only (inside, small, wrapped.has_room) in
+          after.kept (place + i) ∙ rw within refl in
+        record {
+          is_pinned = after.is_pinned;
+          is_inside = omega only (inside, after.has_list, wrapped.has_room);
+          is_kept = λ i small. rw (after.has_list, is_kept i small) refl;
+          has_word = λ new keeps. rw after.has_list (
+              load_cong 8 place place bytes new
+                λ i small. ap (◌% 256) (keeps (place + i) _ (is_kept i small)));
+        }
+
+    -- `HasWrapped.is_instance` says what this word is.
+    pub table_is_listed :
+        IsListed it pointer table_depth
+          (load 8 (list (this it) wrapper it.context - table_depth) bytes)
+    table_is_listed = is_listed_at 8 (omega only)
+
+    pub is_below : end ≤ (the_start it.call).top
+    is_below = omega only
+
+    pub kept_is_above : (address n : ℕ)
+        → it.kept address ≡ some n
+        → (end ≤ address) × (top it.call.frame ≤ address) × address < (the_start it.call).top
+    kept_is_above address _ found =
+        grind_qf only
+          (wrapped.has_room, (only_if_found _ (bytes address) (sym (after.kept address) ∙ found)).0)
+
+    record HasBuffer (local start : ℕ) : Type 0 where
+      position : ℕ
+      term : TermIndex
+      is_owner : get_elem? owners position ≡ some local
+      is_start : get_elem? starts position ≡ some start
+      is_term : get_elem? wrapper.buffers position ≡ some term
+      has_room : room_of it local ≡ buffer_size it.context term
+
+    has_buffer : (local start : ℕ)
+        → it.plan.is_open local ≡ true
+        → start_of local ≡ some start
+        → HasBuffer local start
+    has_buffer local start is_open found =
+        let (position, is_owner, is_start) =
+          position_of owners starts local start (sym (after.has_buffers local is_open) ∙ found) in
+        let (term, is_term, has_type) =
+          term_at shapes (types it) owners wrapper.buffers position local after.are_for is_owner in
+        record {
+          position = position;
+          term = term;
+          is_owner = is_owner;
+          is_start = is_start;
+          is_term = is_term;
+          has_room = rw has_type refl;
+        }
+
+    buffers_fit : buffers_size it.context wrapper.buffers ≤ end
+    buffers_fit = omega only wrapped.has_room
+
+    above_storage : (local start : ℕ)
+        → it.plan.is_open local ≡ true
+        → start_of local ≡ some start
+        → (lowest ≤ start) × (start + room_of it local ≤ end)
+    above_storage local start is_open found =
+        let own = has_buffer local start is_open found in
+        omega only (own.has_room,
+          buffer_is_inside it.context wrapper.buffers end own.position start own.term buffers_fit
+            own.is_start own.is_term)
+
+    pub buffer_is_set_aside : (local start : ℕ)
+        → it.plan.is_open local ≡ true
+        → start_of local ≡ some start
+        → (top it.call.frame ≤ start) × (start + room_of it local ≤ end)
+    buffer_is_set_aside local start is_open found =
+        omega only (above_storage local start is_open found, wrapped.has_room)
+
+    pub buffers_differ : (a b first second : ℕ)
+        → (it.plan.is_open a ≡ true) × (it.plan.is_open b ≡ true)
+        → start_of a ≡ some first
+        → start_of b ≡ some second
+        → (a ≡ b) ⊎ (first + room_of it a ≤ second) ⊎ (second + room_of it b ≤ first)
+    buffers_differ a b first second are_open is_first is_second =
+        let x = has_buffer a first are_open.0 is_first in
+        let y = has_buffer b second are_open.1 is_second in
+        let order : (x.position ≡ y.position) ⊎ x.position < y.position ⊎ y.position < x.position =
+          omega only in
+        let lower = later_buffer_is_lower it.context wrapper.buffers end in
+        elim order [
+          | inl same ↦ inl (some-injective a b (sym x.is_owner ∙ rw same y.is_owner))
+          | inr (inl before) ↦ omega only (y.has_room,
+              lower _ _ first second y.term buffers_fit before x.is_start y.is_start y.is_term)
+          | inr (inr later) ↦ omega only (x.has_room,
+              lower _ _ second first x.term buffers_fit later y.is_start x.is_start x.is_term)
+        ]
+
+    mod _
+        (closed_are_below : (local start : ℕ)
+          → it.plan.is_open local ≡ false
+          → start_of local ≡ some start
+          → start + room_of it local ≤ top it.call.frame)
+        (result_is_above : (address : ℕ)
+          → IsForResult it address
+          → (the_start it.call).top ≤ address) where
+      is_no_home : (address : ℕ) (local : Local)
+          → (top it.call.frame ≤ address) × address < lowest
+          → is_home_of it local address ≡ false
+      is_no_home address local inside = elim (inspect (start_of local)) [
+        | inl missing ↦ rw missing refl
+        | inr (start, found) ↦ rw found (
+            by_test (it.plan.is_open local)
+              (λ is_open. grind_qf only (inside, above_storage local start is_open found))
+              λ is_closed. grind_qf only (inside, closed_are_below local start is_closed found))
+      ]
+
+      is_not_kept : (address : ℕ) → address < lowest → it.kept address ≡ none
+      is_not_kept address low = elim (inspect (it.kept address)) [
+        | inl missing ↦ missing
+        | inr (n, found) ↦ absurd (omega only (low, kept_is_above address n found))
+      ]
+
+      pub has_frame : HasFrame it pointer owners wrapper.chains
+      has_frame = record {
+        buffers = λ position local is_owner.
+            let is_open = after.are_open local (is_in_at owners position is_owner) in
+            let (_, is_term, _) =
+              term_at shapes (types it) owners wrapper.buffers position local after.are_for
+                is_owner in
+            let inside = is_inside wrapper.buffers position is_term in
+            let (start, is_start) =
+              element_at starts position
+                (omega only (inside, starts_length it.context wrapper.buffers end)) in
+            (start,
+              after.has_buffers local is_open
+                ∙ start_at owners starts position local after.are_different is_owner
+                ∙ is_start,
+              is_open,
+              rw (← wrapped.has_buffers position start is_start)
+                (is_listed_at (buffer_depth position) (omega only inside)));
+        stack = λ has_chains. record {
+          end = lowest;
+          is_listed =
+              rw (← wrapped.has_storage_top (grind_qf only has_chains))
+                (is_listed_at 16 (omega only));
+          is_given = after.given;
+          is_inside = omega only is_below;
+          has_room = wrapped.has_chains;
+          is_free = λ address high low. (λ local. is_no_home address local (high, low),
+              is_not_kept address low,
+              λ is_result. omega only (low, is_below, result_is_above address is_result));
+        };
+      }

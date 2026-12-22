@@ -1,0 +1,416 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's code is copied into the body that is open.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Alike use Agrees, IsFolded, SameTerm, Stands
+from Rattle.specializer_rules.specs.Building use
+    CanRead, Condition, Has, Holds, IsAtHand, IsClosed, IsLater, IsUnderWay, ReadsEarlier, Scene,
+    State, StoreBegins, World, can_be_read, is_lasting, is_target, no_index, side_of
+from Rattle.specializer_rules.specs.Following use returned_to, run
+from Rattle.specializer_rules.specs.Moves use
+    HasArms, Implies, IsOfType, Next, arm_of, freeing, key_of, round
+from Rattle.specializer_rules.specs.Open use AreLike, IsTargeted, row
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow, after_block, and_then, exiting, normally, returning
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use on_memory
+from RattleLanguage.MemoryOp use free_stack
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Body, Function, Ty, arm, block, return, store
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value, Values, aggregate
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Relation use KnowsValue, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Code use Constant, Instruction, Op, constant_at, indices
+from RattleSpecializer.Meaning use
+    AreAmong, Frame, Ready, Target, at, local_of, operands_of, variable
+from RattleTrees.Node use fault, op
+from RattleTrees.Tree use pure, root, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The code that is copied, with the values and variables that stand for its own.
+pub record Guest : Type 0 where
+  pub frame : Frame
+  pub binding : (position : ℕ) → ℕ
+  pub first : ℕ  -- the number of its first variable
+  pub result : Ty
+
+abbrev pub bound : Guest → (own : ℕ) → ℕ
+bound guest own = cond (ltb own (2 ^ 31)) (guest.binding own) own
+
+abbrev pub written_in : State → Ready
+written_in state position =
+    ltb position (length state.out) && is_lasting (row state.out position).op
+
+-- The value, and those that it is computed from.
+abbrev pub needs : Frame → (fuel value : ℕ) → Ready
+needs _ zero _ _ = false
+needs it (suc fuel) value other =
+    eqb other value
+    || any (λ operand. ltb operand value && needs it fuel operand other)
+        (operands_of it (at it value))
+
+mod _ (world : World) (guest : Guest) where
+  pub record IsGuest : Type 0 where
+    pub same_program : world.frame.context.declarations ≡ guest.frame.context.declarations
+    pub store : StoreBegins guest.frame.store world.frame.store
+    pub orderly : (position : ℕ) → ReadsEarlier guest.frame position
+    pub is_small : length guest.frame.listing ≤ 2 ^ 31
+    pub scalars : (term : ℕ) → term < 20 → SameTerm world.frame guest.frame term term
+    pub constants :
+        (value : ℕ) (it : Constant) → constant_at guest.frame.store value ≡ some it → it.ty < 20
+    pub variables : (number : ℕ)
+        → number < guest.frame.variable_count
+        → (term : ℕ) × (get_elem? world.variables (guest.first + number) ≡ some term)
+          × ((x : Value)
+              → Fits guest.frame.context guest.frame.types (variable guest.frame number) x
+              → IsOfType world.frame x term)
+
+  pub record IsFor (value own : ℕ) : Type 0 where
+    pub stands : Stands world.frame guest.frame value own
+    pub same_term :
+        IsFolded guest.frame own
+        → guest.frame.reading.is_open ≡ false
+        → (at world.frame value).ty ≡ (at guest.frame own).ty
+
+  abbrev pub AreBound : (ready own : Ready) → Type 0
+  AreBound ready own =
+      (position : ℕ)
+      → own position ≡ true
+      → can_be_read (at guest.frame position).op ≡ true
+      → CanRead world.frame ready (guest.binding position) × IsFor (guest.binding position) position
+
+  abbrev pub AreWritten : State → (own : Ready) → Type 0
+  AreWritten state own =
+      (position : ℕ)
+      → own position ≡ true
+      → can_be_read (at guest.frame position).op ≡ true
+      → CanRead world.frame (written_in state) (guest.binding position)
+        × IsFor (guest.binding position) position
+
+  -- What is ready where the guest has these values, once the body is written up to `last`.
+  abbrev pub wanted : (last : State) (base own : Ready) → Ready
+  wanted last base own value =
+      base value
+      || any
+          (λ position.
+            own position
+            && can_be_read (at guest.frame position).op
+            && written_in last (guest.binding position)
+            && needs world.frame (suc (guest.binding position)) (guest.binding position) value)
+          (indices 0 (length guest.frame.listing))
+
+  pub record Agree (own : Ready) (now : Secrets) (l m : Locals) : Type 0 where
+    pub values : (position : ℕ)
+        → own position ≡ true
+        → can_be_read (at guest.frame position).op ≡ true
+        → Agrees world.frame guest.frame l m (guest.binding position) position
+    pub variables : (number : ℕ) (x : Value)
+        → number < guest.frame.variable_count
+        → m (variable guest.frame number) ≡ some x
+        → Holds world l (guest.first + number) x
+    pub knows : KnowsLocals now.known m
+
+abbrev pub AreBelow : Ready → (position : ℕ) → Type 0
+AreBelow own position = (value : ℕ) → own value ≡ true → value < position
+
+-- Of the targets that there were, only these may be exited to for the first time.
+abbrev pub GainsExits : (old new : State) → (ℕ → Type 0) → Type 0
+GainsExits old new Added =
+    (target : ℕ)
+    → (is_target (row old.out target).op ≡ true) × (is_target (row new.out target).op ≡ true)
+    → IsTargeted new.out target
+    → IsTargeted old.out target ⊎ Added target
+
+-- What a `Return` becomes.
+pub data Ending : Type 0 where
+  itself : Ending
+  last : Ending
+  joined : (number done : ℕ) → Ending
+  threaded : (number done : ℕ) → Instruction → Ending
+
+abbrev pub variable_of : Ending → ℕ
+variable_of (joined number _) = number
+variable_of (threaded number _ _) = number
+variable_of _ = no_index
+
+abbrev pub IsReturnedTo : Ending → (target : ℕ) → Type 0
+IsReturnedTo (joined _ done) target = target ≡ done
+IsReturnedTo (threaded _ done test) target = (done < target) × (target ≤ done + test.b)
+IsReturnedTo _ _ = ⊥
+
+abbrev pub several : ℕ
+several = 2 ^ 32 - 2
+
+-- It frees storage, and then it faults.
+pub data WillFault : Code Flow → Type 0 where
+  faults : {t : Code Flow} → root t ≡ fault → WillFault t
+  frees : {t : Code Flow} (pointer : Pointer) (size : ℕ) (next : Unit {0} → Code Flow)
+      → root t ≡ op (inl (on_memory (free_stack pointer size))) next
+      → WillFault (next tt)
+      → WillFault t
+
+-- One of the guest's bodies.
+pub record Visit (Index : Type 0) : Type 1 where
+  pub guest : Guest
+  pub ending : Ending
+  pub Ghost : Type 0
+  pub Start : Index → Ghost → Secrets → Locals → Type 0  -- what the caller knew
+  pub base : Ready
+  pub around : List Target
+  pub then : Ghost → Flow → Code Flow
+  pub only : (block : ℕ) → ℕ  -- the `ty` that a threaded arm's block ends up with
+  pub limit : ℕ  -- no variable below it changes, but the guest's own and the result's
+
+mod _ (scene : Scene) (visit : Visit scene.Index) where
+  abbrev guest : Guest
+  guest = visit.guest
+
+  abbrev pub Changes : (number : ℕ) → Type 0
+  Changes number =
+      ((guest.first ≤ number) × (number < guest.first + guest.frame.variable_count))
+      ⊎ ((visit.limit ≤ number) ⊎ (number ≡ variable_of visit.ending))
+
+  abbrev pub Carried : scene.Index → visit.Ghost → Secrets → Locals → Type 0
+  Carried i g now l =
+      (earlier : Secrets) × (first : Locals) × visit.Start i g earlier first
+      × IsLater scene.world visit.base Changes earlier first now l
+
+  abbrev pub HasLeft : Ready → (Locals → Code Flow) → Condition scene.Index
+  HasLeft own rest i now l left =
+      (g : visit.Ghost) × (m : Locals) × Carried i g now l
+      × Agree scene.world guest own now l m
+      × (left ≡ (rest m >>= visit.then g))
+
+  abbrev pub HasReturned : (value : ℕ) → Condition scene.Index
+  HasReturned value i now l left =
+      (g : visit.Ghost) × (x : Value) × Carried i g now l
+      × KnowsValue now.known x
+      × Has scene.world l value x
+      × (left ≡ visit.then g (returning x))
+
+  -- An exit to the guest's target may go to the one that stands for it.
+  pub record Accepts (depth target : ℕ) (own : Ready) : Type 0 where
+    pub new_depth : ℕ
+    pub there : Ready
+    pub found : get_elem? scene.around new_depth ≡ some (guest.binding target, there)
+    pub covered : (ready : Ready)
+        → IsClosed scene.world.frame ready × AreAmong scene.before ready
+        → AreBound scene.world guest ready own
+        → AreAmong there ready
+    pub lands :
+        Implies (HasLeft own λ m. pure (exiting depth m)) (scene.Lands (guest.binding target))
+
+  abbrev pub HasTyped : (Locals → Value → Type 0) → Condition scene.Index
+  HasTyped P i now l left =
+      (g : visit.Ghost) × (x : Value) × Carried i g now l
+      × KnowsValue now.known x
+      × (has_type guest.frame.context x guest.result ≡ true)
+      × P l x
+      × (left ≡ visit.then g (returning x))
+
+  abbrev pub HasSet : (number : ℕ) → (Locals → Value → Type 0) → Condition scene.Index
+  HasSet number P = HasTyped λ l x. Holds scene.world l number x × P l x
+
+  pub record Receives (number : ℕ) : Type 0 where
+    pub term : ℕ
+    pub is_typed : get_elem? scene.world.variables number ≡ some term
+    pub is_earlier : number < guest.first
+    pub takes : (x : Value)
+        → has_type guest.frame.context x guest.result ≡ true
+        → IsOfType scene.world.frame x term
+    pub refuses : (g : visit.Ghost) (x : Value)
+        → has_type guest.frame.context x guest.result ≡ false
+        → WillFault (visit.then g (returning x))
+
+  pub record IsTarget (target : ℕ) (there : Ready) (Arrives : Condition scene.Index) : Type 0 where
+    pub depth : ℕ
+    pub found : get_elem? scene.around depth ≡ some (target, there)
+    pub lands : Implies Arrives (scene.Lands target)
+
+  -- What a threaded switch tests: the result if it is a `bool`, and else its variant.
+  abbrev pub HasKey : (number first : ℕ) → Value → (key : ℕ) → Type 0
+  HasKey number first x key =
+      ((get_elem? scene.world.variables number ≡ some 1) × (key_of first x ≡ some key))
+      ⊎ (¬ (get_elem? scene.world.variables number ≡ some 1)
+          × (0 < first)
+          × (own : Concrete) × (fields : Values) × (x ≡ aggregate own key fields)
+          × (key < 2 ^ 32))
+
+  pub record CanTest (number : ℕ) (test : Instruction) : Type 0 where
+    pub has_key : (x : Value)
+        → has_type guest.frame.context x guest.result ≡ true
+        → (key : ℕ) × HasKey number test.c x key
+    pub has_arms : HasArms scene.world.frame.store test.c test.b
+
+  pub record AwaitsArm (number : ℕ) (test : Instruction) (arm block : ℕ) : Type 0 where
+    pub there : Ready
+    pub covered : (ready : Ready)
+        → IsClosed scene.world.frame ready × AreAmong scene.before ready
+        → (visit.only block < several → CanRead scene.world.frame ready (visit.only block))
+        → AreAmong there ready
+    pub is_target : IsTarget block there (
+        HasSet number λ l x.
+          ((key : ℕ) × HasKey number test.c x key
+            × (arm_of scene.world.frame.store test.c test.b key ≡ arm))
+          × (visit.only block < several → Has scene.world l (visit.only block) x))
+
+  -- Only storage is left to end.
+  abbrev pub IsTrailing : (position : ℕ) → Type 0
+  IsTrailing position =
+      (later : ℕ)
+      → position ≤ later
+      → later < length guest.frame.listing
+      → (at guest.frame later).op ≡ Op.end_storage
+
+  abbrev pub Ends : Ending → Type 1
+  Ends itself =
+      ((i : scene.Index) (g : visit.Ghost) (now : Secrets) (l : Locals) (x : Value)
+        → Carried i g now l
+        → KnowsValue now.known x
+        → scene.Returns i now x (visit.then g (returning x)))
+      × Unit {1}
+  Ends last =
+      ((position : ℕ) → (at guest.frame position).op ≡ Op.return → IsTrailing (suc position))
+      × Unit {1}
+  Ends (joined number done) =
+      Receives number
+      × Unit {1}
+      × (there : Ready) × AreAmong there scene.before
+      × IsTarget done there (HasSet number λ _ _. Unit)
+  Ends (threaded number done test) =
+      Receives number
+      × Unit {1}
+      × CanTest number test
+      × ((arm : ℕ) → arm < test.b → AwaitsArm number test arm (done + test.b - arm))
+
+  pub record IsVisit : Type 1 where
+    pub is_guest : IsGuest scene.world guest
+    pub exits : (depth target : ℕ) (own : Ready)
+        → get_elem? visit.around depth ≡ some (target, own)
+        → Accepts depth target own
+    pub returns : Ends visit.ending
+    pub apart : (depth other : ℕ) (first second : Target)
+        → (get_elem? visit.around depth ≡ some first) × (get_elem? visit.around other ≡ some second)
+        → guest.binding first.0 ≡ guest.binding second.0
+        → depth ≡ other
+    pub not_returned_to : (depth : ℕ) (it : Target)
+        → get_elem? visit.around depth ≡ some it
+        → ¬ (IsReturnedTo visit.ending (guest.binding it.0))
+
+  -- The guest has `rest` left. `returned` is what a last `Return` has given.
+  pub record IsAt (state : State) (ready own : Ready) (rest : Body) (position returned : ℕ)
+      : Type 1 where
+    pub has_base : AreAmong visit.base ready
+    pub exited : (depth target : ℕ) (there : Ready)
+        → get_elem? visit.around depth ≡ some (target, there)
+        → IsTargeted state.out (guest.binding target)
+        → AreWritten scene.world guest state there × AreBelow there position
+    pub under_way :
+        ((returned ≡ no_index)
+          × (state.is_reachable ≡ true
+              → AreBound scene.world guest ready own × AreBelow own position)
+          × IsUnderWay scene state ready (HasLeft own (run (side_of guest.frame) rest)))
+        ⊎ ((visit.ending ≡ last)
+            × IsTrailing position
+            × IsAtHand scene.world.frame ready returned
+            × IsUnderWay scene state ready (HasReturned returned))
+
+  pub record Comes (old new : State) (ready own : Ready) (rest : Body) (position returned : ℕ)
+      : Type 1 where
+    pub more : Ready
+    pub among : AreAmong ready more
+    pub is_at : IsAt new more own rest position returned
+    pub earlier : AreLike (λ target. target) old.out new.out 0 scene.from
+
+-- ## The bodies inside a statement
+
+mod _ (scene : Scene) (visit : Visit scene.Index) (rest : Body) where
+  abbrev pub after_statement : visit.Ghost → Flow → Code Flow
+  after_statement g flow = and_then (run (side_of visit.guest.frame) rest) flow >>= visit.then g
+
+  abbrev pub into_arm : Visit scene.Index
+  into_arm = record visit { then = after_statement }
+
+  abbrev pub into_block : (here : ℕ) (after : Ready) → Visit scene.Index
+  into_block here after = record visit {
+    around = (here, after) ∷ visit.around;
+    then = λ g flow. after_statement g (after_block flow);
+  }
+
+  abbrev pub next_statement : (own : Ready) → Next scene.Index
+  next_statement own = record {
+    side = side_of visit.guest.frame;
+    Ghost = visit.Ghost;
+    rest = λ _. after_statement;
+    Before =
+        λ i g now l m. Carried scene visit i g now l × Agree scene.world visit.guest own now l m;
+    used = λ m. m;
+  }
+
+  abbrev pub into_loop : (here : ℕ) (head : Ready) → Visit (scene.Index × visit.Ghost)
+  into_loop here head = record {
+    guest = visit.guest;
+    ending = visit.ending;
+    Ghost = visit.Ghost;
+    Start = λ it g now l. (it.1 ≡ g) × visit.Start it.0 g now l;
+    base = visit.base;
+    around = (here, head) ∷ visit.around;
+    then = λ g. round (after_statement g);
+    only = visit.only;
+    limit = visit.limit;
+  }
+
+  abbrev pub into_storage : Ty → Visit (scene.Index × Pointer)
+  into_storage ty = record {
+    guest = visit.guest;
+    ending = visit.ending;
+    Ghost = visit.Ghost × Pointer;
+    Start = λ it g now l. (it.1 ≡ g.1) × visit.Start it.0 g.0 now l;
+    base = visit.base;
+    around = visit.around;
+    then = λ g flow. freeing scene ty g.1 (after_statement g.0 flow);
+    only = visit.only;
+    limit = visit.limit;
+  }
+
+  -- The callee's ghost has the caller's, and the caller's locals.
+  abbrev pub into_callee : (own ready : Ready) (here : ℕ) (callee : Guest) (f : Function)
+      → Ending
+      → (only : ℕ → ℕ) → Visit scene.Index
+  into_callee own ready here callee f ending only = record {
+    guest = callee;
+    ending = ending;
+    Ghost = visit.Ghost × Locals;
+    Start =
+        λ i g now l. Carried scene visit i g.0 now l × Agree scene.world visit.guest own now l g.1;
+    base = ready;
+    around = [];
+    then = λ g.
+        returned_to (side_of visit.guest.frame) callee.frame.context f g.1
+          (local_of visit.guest.frame here) (after_statement g.0);
+    only = only;
+    limit = callee.first;
+  }
+
+  -- The call at `here` is over.
+  abbrev pub HasResult :
+      (own : Ready) (here : ℕ) → (Locals → Value → Type 0) → Condition scene.Index
+  HasResult own here P i now l left =
+      (g : visit.Ghost) × (m : Locals) × (x : Value) × Carried scene visit i g now l
+      × Agree scene.world visit.guest own now l m
+      × KnowsValue now.known x
+      × Fits visit.guest.frame.context visit.guest.frame.types (local_of visit.guest.frame here) x
+      × P l x
+      × (left ≡ after_statement g (normally (update m (local_of visit.guest.frame here) x)))

@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The check of a function's statements.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleLanguage.Options use all, is_some, traverse
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, BulkOp, FunctionRef, Local, Operand, Statement, abort, arm, assign,
+    block, bool, bulk, call, compare_bytes, constant, exit, fill_bytes, heap_overflow, i8, indirect,
+    indirect_c, int, label, loop, otherwise, read_constant, return, skip, store, switch, u8, unit,
+    unreachable, user_abort, vector, with_storage, with_witness, ◌⨾◌
+from RattleTypeCheck.Kinds use are_well_made, checked_type, is_witness
+from RattleTypeCheck.OpenTerms use
+    Open, Site, Terms, add_terms, holds_of, is_closed, is_hidden, matches, open_type, opened,
+    pairwise, part_of, same, scalar, terms_of
+from RattleTypeCheck.Rvalues use
+    callee_of, operand_has, operand_type, place_type, pointer, rvalue_has, term_or_table, word
+from RattleTypeCheck.Scalars use goes_into, is_integer, is_pointer
+from RattleTypeCheck.Vectors use vector_has
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+
+abbrev pub passes_as : (declared own : Open) → Bool
+passes_as declared own = goes_into own declared || matches is_hidden declared own
+
+-- Only the machine aborts for any other reason.
+abbrev pub may_be_written : AbortKind → Bool
+may_be_written user_abort = true
+may_be_written heap_overflow = true
+may_be_written _ = false
+
+-- The types of its second operand and its result.
+abbrev pub bulk_type : BulkOp → Open × Open
+bulk_type fill_bytes = (scalar (int u8), scalar unit)
+bulk_type compare_bytes = (pointer, scalar (int i8))
+bulk_type _ = (pointer, scalar unit)
+
+mod _ (site : Site) (terms : Terms) (local_type : Local → Option Open) (result : Open) where
+  abbrev pub has : Operand → Open → Bool
+  has = operand_has site terms local_type
+
+  -- An argument of an open type is passed by address, which a constant doesn't have.
+  abbrev pub can_pass : Operand → Bool
+  can_pass (constant ty _) = holds_of (checked_type site terms ty) is_closed
+  can_pass _ = true
+
+  -- A pointer has no signature, so a proof has to show that a call through one fits.
+  abbrev pub call_has : FunctionRef → (arguments : List Open) (wanted : Open) → Bool
+  call_has (indirect source) _ _ = has source pointer
+  -- C's calling convention depends on a type's every field.
+  call_has (indirect_c source) arguments wanted =
+      has source pointer && all is_closed (wanted ∷ arguments)
+  call_has target arguments wanted =
+      holds_of (callee_of site terms local_type target) λ (it, generic_arguments).
+        let declared = open_type (terms_of site it.scope.generics generic_arguments) in
+        holds_of (declared it.result) (λ ty. matches is_hidden ty wanted)
+        && holds_of (traverse declared it.parameters) λ types. pairwise passes_as types arguments
+
+  -- A statement that has no body and leaves no block.
+  abbrev pub leaf_ok : Statement → Bool
+  leaf_ok (assign local rvalue) =
+      holds_of (local_type local) λ wanted. rvalue_has site terms local_type wanted rvalue
+  leaf_ok (store place source) = holds_of (place_type site terms local_type place) (has source)
+  leaf_ok (vector local operation) =
+      holds_of (local_type local) (vector_has site terms local_type operation)
+  leaf_ok (bulk local operation sources) =
+      pairwise has sources [ pointer, (bulk_type operation).0, word ]
+      && holds_of (local_type local) (same (bulk_type operation).1)
+  leaf_ok (read_constant local source _ _) =
+      is_some (local_type local) && term_or_table site terms local_type (is_witness site) source
+  leaf_ok (call local target sources) =
+      all can_pass sources
+      && holds_of (traverse (operand_type site terms local_type) sources)
+          λ arguments. holds_of (local_type local) (call_has target arguments)
+  leaf_ok (return source) = has source result
+  leaf_ok (abort kind) = may_be_written kind
+  leaf_ok (label _) = true
+  leaf_ok unreachable = true
+  leaf_ok _ = false
+
+mod _ (site : Site) (result : Open) where
+  -- `found` looks up one of `locals`, and `depth` counts the blocks and loops around a statement.
+  abbrev mutual
+    pub statement_by :
+        Terms → (locals : List Open) (found : Local → Option Open) (depth : ℕ) → Statement → Bool
+    statement_by terms locals found depth (with_storage local ty body) =
+        holds_of (found local) is_pointer
+        && is_some (checked_type site terms ty)
+        && body_by terms locals found depth body
+    statement_by terms locals found depth (with_witness table trait more variables body) =
+        let inner =
+          add_terms (part_of site) more (terms ++ [ some (opened trait (length terms)) ]) in
+        operand_has site terms found table pointer
+        && is_some (site.headers.traits trait)
+        && are_well_made site inner more
+        && holds_of (traverse (checked_type site inner) variables)
+            λ own. body_by inner (locals ++ own) (get_elem? (locals ++ own)) depth body
+    statement_by terms locals found depth (Statement.cond test on_true on_false) =
+        operand_has site terms found test (scalar bool)
+        && body_by terms locals found depth on_true
+        && body_by terms locals found depth on_false
+    statement_by terms locals found depth (switch source arms) =
+        holds_of (operand_type site terms found source) is_integer
+        && arms_by terms locals found depth arms
+    statement_by terms locals found depth (block body) = body_by terms locals found (suc depth) body
+    statement_by terms locals found depth (loop body) = body_by terms locals found (suc depth) body
+    statement_by _ _ _ depth (exit target) = ltb target depth
+    statement_by terms _ found _ leaf = leaf_ok site terms found result leaf
+
+    pub body_by :
+        Terms → (locals : List Open) (found : Local → Option Open) (depth : ℕ) → Body → Bool
+    body_by _ _ _ _ skip = true
+    body_by terms locals found depth (first ⨾ rest) =
+        statement_by terms locals found depth first && body_by terms locals found depth rest
+
+    pub arms_by :
+        Terms → (locals : List Open) (found : Local → Option Open) (depth : ℕ) → Arms → Bool
+    arms_by terms locals found depth (arm _ body rest) =
+        body_by terms locals found depth body && arms_by terms locals found depth rest
+    arms_by terms locals found depth (otherwise body) = body_by terms locals found depth body
+
+  abbrev pub statement_ok : Terms → (locals : List Open) (depth : ℕ) → Statement → Bool
+  statement_ok terms locals = statement_by terms locals (get_elem? locals)
+
+  abbrev pub body_ok : Terms → (locals : List Open) (depth : ℕ) → Body → Bool
+  body_ok terms locals = body_by terms locals (get_elem? locals)
+
+  abbrev pub arms_ok : Terms → (locals : List Open) (depth : ℕ) → Arms → Bool
+  arms_ok terms locals = arms_by terms locals (get_elem? locals)

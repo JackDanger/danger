@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on vectors, a lane at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use
+    Local, Operand, Rvalue, VectorOp, all_ones_if, copy, each_lane, from_array, operand, select,
+    to_array, to_bitmask, top_bits, u8
+from RattleLanguage.Types use Concrete, scalar, simd_of
+from RattleLanguage.Value use width
+from RattleMini.Arithmetic use extended, own_bits
+from RattleMini.Arithmetic.Terms use difference, picked, plus
+from RattleMini.Frames use Plan
+from RattleMini.Item use Places
+from RattleMini.Numbers use Number, literal, of_word
+from RattleMini.Objects use Object, build, field, get, move, set, size
+from RattleMini.Operands use Reader, local, read, source, type_of
+from RattleMini.Statements.Scalars use as_int, computed
+use RattleMini.Words
+from RattleMini.Words use Command, Word, number, shift_left, shift_right
+from native.Bool use eqb, leb
+from std.Bool use not
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub each_of : {A : Type 0} (count : ℕ) → ((lane : ℕ) → Option A) → Option (List A)
+each_of zero _ = some []
+each_of (suc count) make =
+    bind (make 0) λ first. bind (each_of count λ lane. make (suc lane)) λ rest. some (first ∷ rest)
+
+-- Each is 0 or 1, and the first is the lowest.
+abbrev pub as_bits : List Word → Word
+as_bits [] = number 0
+as_bits (first ∷ rest) = plus first (Words.binary shift_left (as_bits rest) (number 1))
+
+-- The result goes in `target`, which is therefore no operand.
+mod _ (context : Context) (plan : Plan) (places : Places) (target : Local) where
+  -- A scalar stands for itself in every lane.
+  abbrev pub lane_in : (lane : ℕ) → Object → Concrete → Option Object
+  lane_in lane it (simd_of (scalar _) _) = field context.declarations it 0 lane
+  lane_in _ it _ = some it
+
+  unfoldable pub lane_of : (lane : ℕ) → Local → Option Object
+  lane_of lane index = do
+    _ ← only_if (not (eqb index target)) tt
+    it ← local context plan places index
+    lane_in lane it it.type
+
+  unfoldable pub lane_type : (lane : ℕ) → Operand → Option Concrete
+  lane_type lane (copy index) = bind (lane_of lane index) λ it. some it.type
+  lane_type _ it = type_of context plan places it
+
+  unfoldable pub lane_number : (lane : ℕ) → Operand → Option Number
+  lane_number lane (copy index) = lane_of lane index >>= get
+  lane_number _ it = read context plan places it
+
+  abbrev pub lane_reader : (lane : ℕ) → Reader
+  lane_reader lane = record { type = lane_type lane; number = lane_number lane }
+
+  abbrev pub in_lane : (lane : ℕ) → Rvalue → Option Number
+  in_lane lane = computed context (lane_reader lane)
+
+  -- Only up to 64 bits.
+  unfoldable pub top_bit : (lane : ℕ) → Operand → Option Word
+  top_bit lane a = do
+    ty ← lane_type lane a >>= as_int
+    it ← lane_number lane a
+    only_if (leb (width ty) 64) (Words.binary shift_right (own_bits ty it) (number (width ty - 1)))
+
+  unfoldable pub make : (to : Object) → ((lane : ℕ) → Option Number) → Option Command
+  make to lane = elim to.type [
+    | simd_of _ count ↦
+        bind (each_of count lane)
+          λ numbers. build context.declarations 0 (map (λ it part. set part it) numbers) to
+    | _ ↦ none
+  ]
+
+  abbrev pub all_ones : (lane : ℕ) → Rvalue → Option Number
+  all_ones lane test = bind (in_lane lane test) λ it. some (difference (literal 0) (extended u8 it))
+
+  abbrev pub selected : (lane : ℕ) (mask a b : Operand) → Option Number
+  selected lane mask a b = do
+    test ← top_bit lane mask
+    x ← in_lane lane (operand a)
+    y ← in_lane lane (operand b)
+    some (picked test x y)
+
+abbrev pub lane_count : Concrete → Option ℕ
+lane_count (simd_of _ count) = some count
+lane_count _ = none
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  -- An array and a vector have the same bytes.
+  abbrev pub convert : (to : Object) → Operand → Option Command
+  convert to a = do
+    from ← source context plan places a
+    old ← size context.declarations from.type
+    new ← size context.declarations to.type
+    _ ← only_if (eqb old new) tt
+    move context.declarations to from
+
+  unfoldable pub vector : (index : Local) (to : Object) → VectorOp → Option Command
+  vector _ to (from_array a) = convert to a
+  vector _ to (to_array a) = convert to a
+  vector index to (each_lane rvalue) =
+      make context plan places index to λ lane. in_lane context plan places index lane rvalue
+  vector index to (all_ones_if test) =
+      make context plan places index to λ lane. all_ones context plan places index lane test
+  vector index to (select (top_bits mask) a b) =
+      make context plan places index to λ lane. selected context plan places index lane mask a b
+  vector index to (to_bitmask a) = do
+    count ← type_of context plan places a >>= lane_count
+    flags ← each_of count λ lane. top_bit context plan places index lane a
+    set to (of_word (as_bits flags))
+  vector _ _ _ = none

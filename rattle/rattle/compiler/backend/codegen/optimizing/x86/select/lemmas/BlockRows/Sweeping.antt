@@ -1,0 +1,440 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The flags' sweep: how far a list of lines reads the flags it starts with, and the rows of a block
+-- one at a time.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run, Signatures
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg as XReg, Width
+from Rattle.mid_flow.specs.Flow use Linked, first_at, len_at
+from Rattle.mid_flow.specs.Walk use id_at
+from Rattle.mid_flow.types use graph-Graph as FlowGraph
+from Rattle.select_base.specs.Emits use decide_eq, row_at
+from Rattle.select_base.specs.Lemmas.Places.Placed use at_drop, at_map, at_take, drop_of, get_or_at
+from Rattle.std_lemmas.specs.Tagged use tag_of
+from Rattle.wide_low.specs.Graph use end_of
+from Rattle.wide_low.specs.Meaning use core
+from Rattle.wide_low.specs.Tags.Loc use the_type as loc_type
+from Rattle.wide_low.specs.TheConstants use BLOCKS
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Block, Func, LowInst, Regs
+from Rattle.x64.specs.Meaning use exec_op
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Op-Type as Op, Rm, ThreeOp, UnaryOp
+from Rattle.x64_select.specs.Flags use
+    Carries, Clear, IsCompare, Leads, RowsFit, end_at, gprs_of, no_block, rows_from, side_in,
+    sole_of
+from Rattle.x64_select.types use flags-Side as FlagSide
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Choose use exec_Cmp
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Tests use exec_Cmp_to
+from Rattle.x64_select_theory.specs.Lemmas.Sweep.Agreeing use Agree-less, Covers-left, Covers-right
+from Rattle.x64_select_theory.specs.Lemmas.SweepRules use
+    Agree-same, Answered-Cmp, Answered-Cmp_imm, CarryAlone, Covers-nothing, Covers-refl, carry_Agree
+from Rattle.x64_select_theory.specs.Swept use
+    Answered, Covers, Goes, Known, Reads, alu_reads, compared, end_reads, in_reg, inst_reads, most,
+    nothing, op_reads, read_by, reads, these
+from RattleLemmas.Processor use set_flags
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb, eqb_of_eq, not-eqb_of_ne
+from RattleLemmas.Tests use OneOf, Passes, is_one_of
+from RattleLemmas.Words use low_part
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, false, true, true≢false, ◌||◌
+from std.List use List, [], map, tail-eq_of_cons-eq, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev filled : {A : Type 0} → List A → Bool
+filled [] = false
+filled (x ∷ xs) = true
+
+drop_next : {A : Type 0} (l : List A) (k : ℕ) (x : A) (rest : List A)
+    → drop k l ≡ x ∷ rest
+    → drop (k + 1) l ≡ rest
+drop_next [] zero x rest e = absurd (true≢false (sym (ap filled e)))
+drop_next [] (suc k) x rest e = absurd (true≢false (sym (ap filled e)))
+drop_next (y ∷ ys) zero x rest e = tail-eq_of_cons-eq e
+drop_next (y ∷ ys) (suc k) x rest e =
+    let same : suc k + 1 ≡ suc (k + 1) = omega in rw same (drop_next ys k x rest e)
+
+-- the first of some rows
+pub rows_next : {A : Type 0} (l : List A) (first n : ℕ) (d : A)
+    → first < length l
+    → rows l (record { first = first; len = suc n })
+      ≡ get_or l first d ∷ rows l (record { first = first + 1; len = n })
+rows_next l first n d h =
+    let at = row_at l first d h in
+    let cut = drop_of l first _ at in rw (cut.1, drop_next l first _ cut.0 cut.1)
+
+-- a row of some rows, by its place
+pub rows_get : {A B : Type 0} (l : List A) (r : Run) (k : ℕ) (h : A → B) (d : A) (x : B)
+    → get_elem? (map h (rows l r)) k ≡ some x
+    → (k < r.len) × (x ≡ h (get_or l (r.first + k) d))
+rows_get l r k h d x e =
+    let a = at_map h (rows l r) k x e in
+    let b = at_take (drop r.first l) r.len k a.0 a.1 in
+    let c = at_drop l r.first k a.0 b.1 in
+    (b.0, a.2 ∙ ap h (sym (get_or_at l (r.first + k) a.0 d c)))
+
+-- a row that the table has does not turn on the default
+pub get_or_any :
+    {A : Type 0} (l : List A) (k : ℕ) (d e : A) → k < length l → get_or l k d ≡ get_or l k e
+get_or_any l k d e h = get_or_at l k (get_or l k e) d (row_at l k e h)
+
+pub rows_bound : {A B : Type 0} (l : List A) (r : Run) (k : ℕ) (h : A → B) (x : B)
+    → get_elem? (map h (rows l r)) k ≡ some x
+    → k < r.len
+rows_bound l r k h x e =
+    let a = at_map h (rows l r) k x e in (at_take (drop r.first l) r.len k a.0 a.1).0
+
+-- the sole source that the graph lists
+pub sole_none : (g : FlowGraph) (x : ℕ) → (len_at g x ≡ 1 → ⊥) → sole_of g x ≡ none
+sole_none g x h = rw (not-eqb_of_ne (len_at g x) 1 h)
+
+pub sole_listed : (g : FlowGraph) (x : ℕ)
+    → len_at g x ≡ 1
+    → sole_of g x ≡ some (get_or g.sources (first_at g x) (record { id = 0 })).id
+sole_listed g x a = rw (eqb_of_eq (len_at g x) 1 a)
+
+pub sole_is_block : (g : FlowGraph) (row source : ℕ)
+    → Linked g
+    → row < g.norder
+    → sole_of g (id_at g.order row) ≡ some source
+    → source < BLOCKS
+sole_is_block g row source linked listed found =
+    let x = id_at g.order row in
+    let run = linked.runs row listed in
+    ⊎_elim
+      (λ one.
+        let (other, is_row, same) = run.1 0 (omega one) in
+        let at_first : first_at g x ≡ first_at g x + 0 = omega in
+        let is_source =
+          some-injective _ _ (sym found ∙ sole_listed g x one)
+          ∙ ap (id_at g.sources) at_first
+          ∙ same in
+        rw is_source (linked.rows other is_row).0)
+      (λ more. let never = sym (sole_none g x more) ∙ found in absurd (cc only never))
+      (decide_eq (len_at g x) 1)
+
+-- what a block reads of the flags from a row on
+abbrev pub Rd : Func → Block → ℕ → Reads
+Rd f b r =
+    reads (rows f.insts (record { first = r; len = b.insts.first + b.insts.len - r }))
+      (end_of f b.term)
+
+-- one row further
+pub Rd-next : (f : Func) (b : Block) (r : ℕ) (d : LowInst)
+    → r < b.insts.first + b.insts.len
+    → r < length f.insts
+    → Rd f b r
+      ≡ reads
+          (get_or f.insts r d
+            ∷ rows f.insts (record { first = r + 1; len = b.insts.first + b.insts.len - (r + 1) }))
+          (end_of f b.term)
+Rd-next f b r d l h =
+    let n = b.insts.first + b.insts.len - (r + 1) in
+    let count : b.insts.first + b.insts.len - r ≡ suc n = omega in
+    rw (count, rows_next f.insts r n d h)
+
+-- past the rows, the end
+pub Rd-end : (f : Func) (b : Block) (r : ℕ)
+    → b.insts.first + b.insts.len ≤ r
+    → Rd f b r ≡ end_reads (end_of f b.term)
+Rd-end f b r h = let none : b.insts.first + b.insts.len - r ≡ 0 = omega in rw none
+
+-- ---- a line reads no more than its own flags and what is read after it
+pub Covers-then : (a b c : Reads) → Covers a b → Covers b c → Covers a c
+Covers-then a b c x y = (λ h. x.0 (y.0 h), λ h. x.1 (y.1 h), λ h. x.2 (y.2 h), λ h. x.3 (y.3 h))
+
+pub Covers-as : (a a' b b' : Reads) → a ≡ a' → b ≡ b' → Covers a' b' → Covers a b
+Covers-as a a' b b' x y c = subst (λ (z : Reads). Covers z b) (sym x) (subst (Covers a') (sym y) c)
+
+or_least :
+    (x y z : Bool) → (Passes y → Passes x) → (Passes z → Passes x) → Passes (y || z) → Passes x
+or_least x true z f g t = f tt
+or_least x false z f g t = g t
+
+pub Covers-most : (a b c : Reads) → Covers a b → Covers a c → Covers a (most b c)
+Covers-most a b c x y =
+    (or_least _ _ _ x.0 y.0, or_least _ _ _ x.1 y.1, or_least _ _ _ x.2 y.2, or_least _ _ _ x.3 y.3)
+
+abbrev pub every : Reads
+every = these true true true true
+
+Covers-every : (n : Reads) → Covers every n
+Covers-every n = (λ h. tt, λ h. tt, λ h. tt, λ h. tt)
+
+-- what a line makes of the reads after it: they pass, they stop, they join its own, it reads its
+-- own alone, or only CF passes
+abbrev Shape : (Reads → Reads) → Type 0
+Shape f =
+    ((n : Reads) → f n ≡ n)
+    ⊎ (((n : Reads) → f n ≡ nothing)
+        ⊎ (((k : Reads) × ((n : Reads) → f n ≡ most k n))
+            ⊎ (((k : Reads) × ((n : Reads) → f n ≡ k))
+                ⊎ ((n : Reads) → f n ≡ these n.carry false false false))))
+
+op-Shape : (op : Op) → Shape (op_reads op)
+op-Shape (Op.Mov s d p) = inl λ n. refl
+op-Shape (Op.Const d v) = inl λ n. refl
+op-Shape (Op.Store w m r) = inl λ n. refl
+op-Shape (Op.StoreImm m i) = inl λ n. refl
+op-Shape (Op.Movzx w d p) = inl λ n. refl
+op-Shape (Op.Movsx w s d p) = inl λ n. refl
+op-Shape (Op.Movsxd d p) = inl λ n. refl
+op-Shape (Op.Lea s d m) = inl λ n. refl
+op-Shape (Op.Prefetch m) = inl λ n. refl
+op-Shape (Op.Alu op w d p) = inr (inr (inr (inl (alu_reads op, λ n. refl))))
+op-Shape (Op.AluTo op w p r) = inr (inr (inr (inl (alu_reads op, λ n. refl))))
+op-Shape (Op.AluImm op p i) = inr (inr (inr (inl (alu_reads op, λ n. refl))))
+op-Shape (Op.Test w p r) = inr (inl λ n. refl)
+op-Shape (Op.Unary UnaryOp.Not w p) = inl λ n. refl
+op-Shape (Op.Unary UnaryOp.Neg w p) = inr (inl λ n. refl)
+op-Shape (Op.Unary UnaryOp.Swap w p) = inl λ n. refl
+op-Shape (Op.Unary UnaryOp.Inc w p) = inr (inr (inr (inr λ n. refl)))
+op-Shape (Op.Unary UnaryOp.Dec w p) = inr (inr (inr (inr λ n. refl)))
+op-Shape (Op.Shift op s p c) = inl λ n. refl
+op-Shape (Op.ShiftCl op s p) = inl λ n. refl
+op-Shape (Op.Imul s d p) = inr (inl λ n. refl)
+op-Shape (Op.ImulImm s d p z) = inr (inl λ n. refl)
+op-Shape (Op.Wide op s p) = inr (inl λ n. refl)
+op-Shape (Op.Cdq s) = inl λ n. refl
+op-Shape (Op.Set k p) = inr (inr (inl (read_by k, λ n. refl)))
+op-Shape (Op.Cmov k s d p) = inr (inr (inl (read_by k, λ n. refl)))
+op-Shape (Op.FloatLoad t d m) = inl λ n. refl
+op-Shape (Op.FloatStore t m x) = inl λ n. refl
+op-Shape (Op.Movaps d x) = inl λ n. refl
+op-Shape (Op.VecLoad d m) = inl λ n. refl
+op-Shape (Op.VecStore m x) = inl λ n. refl
+op-Shape (Op.ToXmm s d r) = inl λ n. refl
+op-Shape (Op.FromXmm s d x) = inl λ n. refl
+op-Shape (Op.FloatArith op t d x p) = inl λ n. refl
+op-Shape (Op.Fma t d x p) = inl λ n. refl
+op-Shape (Op.MixLanes t d x p) = inl λ n. refl
+op-Shape (Op.Ucomis t x p) = inr (inl λ n. refl)
+op-Shape (Op.IntToFloat t s d x p) = inl λ n. refl
+op-Shape (Op.FloatToInt t s d p) = inl λ n. refl
+op-Shape (Op.FloatToFloat t d x p) = inl λ n. refl
+op-Shape (Op.Vector by d x p) = inl λ n. refl
+op-Shape (Op.ShiftLanes op l d x count) = inl λ n. refl
+op-Shape (Op.Pshufd d x order) = inl λ n. refl
+op-Shape (Op.Signs l d x) = inl λ n. refl
+op-Shape (Op.Bits op s d p) = inr (inl λ n. refl)
+op-Shape (Op.Three ThreeOp.Andn s d p b) = inr (inl λ n. refl)
+op-Shape (Op.Three ThreeOp.Pdep s d p b) = inl λ n. refl
+op-Shape (Op.Three ThreeOp.Pext s d p b) = inl λ n. refl
+op-Shape (Op.Three ThreeOp.Shlx s d p b) = inl λ n. refl
+op-Shape (Op.Three ThreeOp.Shrx s d p b) = inl λ n. refl
+op-Shape (Op.Three ThreeOp.Sarx s d p b) = inl λ n. refl
+op-Shape (Op.Rorx s d p c) = inl λ n. refl
+op-Shape (Op.Mulx s h l p) = inl λ n. refl
+op-Shape (Op.TestImm p i) = inr (inl λ n. refl)
+op-Shape (Op.Bit o s d r) = inr (inl λ n. refl)
+op-Shape (Op.Long l) = inl λ n. refl
+
+inst_Shape : (i : LowInst) → Shape (inst_reads i)
+inst_Shape Inst.Nop = inl λ n. refl
+inst_Shape (Inst.Op op) = op-Shape op
+inst_Shape (Inst.Move d s) = inl λ n. refl
+inst_Shape (Inst.Call g) = inr (inl λ n. refl)
+inst_Shape (Inst.Havoc d) = inl λ n. refl
+inst_Shape (Inst.Address d at) = inl λ n. refl
+
+pub reads_more : (i : LowInst) (a b : Reads) → Covers a b → Covers (inst_reads i a) (inst_reads i b)
+reads_more i a b c = by (inst_reads i) (inst_Shape i)
+  where
+    by : (f : Reads → Reads) → Shape f → Covers (f a) (f b)
+    by f (inl e) = rw (e a, e b) c
+    by f (inr (inl e)) = rw (e a, e b) (Covers-refl nothing)
+    by f (inr (inr (inl u))) =
+        rw (u.1 a, u.1 b)
+          (Covers-most _ u.0 b (Covers-left u.0 a) (Covers-then _ a b (Covers-right u.0 a) c))
+    by f (inr (inr (inr (inl u)))) = rw (u.1 a, u.1 b) (Covers-refl u.0)
+    by f (inr (inr (inr (inr e)))) = rw (e a, e b) (c.0, λ h. h, λ h. h, λ h. h)
+
+Reads-split : (i : LowInst) (n : Reads) → Covers (most (inst_reads i nothing) n) (inst_reads i n)
+Reads-split i n = by (inst_reads i) (inst_Shape i)
+  where
+    by : (f : Reads → Reads) → Shape f → Covers (most (f nothing) n) (f n)
+    by f (inl e) = rw (e n) (Covers-right (f nothing) n)
+    by f (inr (inl e)) = rw (e n) (Covers-nothing _)
+    by f (inr (inr (inl u))) =
+        rw (u.1 nothing, u.1 n)
+          (Covers-most _ u.0 n
+            (Covers-then _ _ _ (Covers-left (most u.0 nothing) n) (Covers-left u.0 nothing))
+            (Covers-right (most u.0 nothing) n))
+    by f (inr (inr (inr (inl u)))) = rw (u.1 nothing, u.1 n) (Covers-left u.0 n)
+    by f (inr (inr (inr (inr e)))) =
+        rw (e nothing, e n)
+          (Covers-then (most (these nothing.carry false false false) n) n
+            (these n.carry false false false)
+            (Covers-right (these nothing.carry false false false) n)
+            (λ h. h, λ h. absurd h, λ h. absurd h, λ h. absurd h))
+
+-- the running answer of flags_read: all that is read is read by what has been seen or by what is
+-- left
+abbrev pub Seen : Reads → Reads → Reads → Type 0
+Seen whole acc left = Covers (most acc left) whole
+
+pub Seen-next : (whole acc left : Reads) (i : LowInst)
+    → Seen whole acc (inst_reads i left)
+    → Seen whole (most acc (inst_reads i nothing)) left
+Seen-next whole acc left i s =
+    let own = inst_reads i nothing in
+    let big = most (most acc own) left in
+    let has_acc : Covers big acc =
+      Covers-then big (most acc own) acc (Covers-left (most acc own) left) (Covers-left acc own) in
+    let has_own : Covers big own =
+      Covers-then big (most acc own) own (Covers-left (most acc own) left) (Covers-right acc own) in
+    let has_line : Covers big (inst_reads i left) =
+      Covers-then big (most own left) _
+        (Covers-most big own left has_own (Covers-right (most acc own) left))
+        (Reads-split i left) in
+    Covers-then big _ whole (Covers-most big acc _ has_acc has_line) s
+
+pub Seen-stop : (whole acc left : Reads) (i : LowInst)
+    → Covers (inst_reads i nothing) (inst_reads i every)
+    → Seen whole acc (inst_reads i left)
+    → Covers (most acc (inst_reads i nothing)) whole
+Seen-stop whole acc left i c s =
+    let own = inst_reads i nothing in
+    let line : Covers own (inst_reads i left) =
+      Covers-then own _ _ c (reads_more i every left (Covers-every left)) in
+    Covers-then (most acc own) _ whole
+      (Covers-most (most acc own) acc _ (Covers-left acc own)
+        (Covers-then (most acc own) own _ (Covers-right acc own) line))
+      s
+
+-- flags::can_sweep's running facts
+pub Clear-none : (f : Func) (g : FlowGraph) (sigs : Signatures) → Clear f g sigs 0
+Clear-none f g sigs = record {
+  fits = λ b l. absurd omega;
+  apart = λ a b k l. absurd omega;
+  starts = λ b l. absurd omega;
+  goes = λ b x l. absurd omega;
+  calls = λ b r l. absurd omega;
+}
+
+pub Clear-next : (f : Func) (g : FlowGraph) (sigs : Signatures) (n : ℕ)
+    → Clear f g sigs n
+    → ((j : ℕ)
+        → j < n
+        → (get_or f.blocks j no_block).insts.first + (get_or f.blocks j no_block).insts.len
+          ≤ (get_or f.blocks n no_block).insts.first)
+    → (get_or f.blocks n no_block).insts.first + (get_or f.blocks n no_block).insts.len ≤ f.ninsts
+    → reads (rows_from f n (get_or f.blocks n no_block).insts.first) (end_at f n) ≡ nothing
+    → ((x : ℕ) → Goes (end_at f n) x → Leads g x n)
+    → RowsFit f sigs n
+    → Clear f g sigs (n + 1)
+Clear-next f g sigs n c before fit start go call = record {
+  fits = λ b l. ⊎_elim (λ e. rw e fit) (λ e. c.fits b omega) (decide_eq b n);
+  apart = λ a b k l. ⊎_elim (λ e. rw e (before a omega)) (λ e. c.apart a b k omega) (decide_eq b n);
+  starts = λ b l. ⊎_elim (λ e. rw e start) (λ e. c.starts b omega) (decide_eq b n);
+  goes = λ b x l. ⊎_elim (λ e. rw e (go x)) (λ e. c.goes b x omega) (decide_eq b n);
+  calls = λ b l. ⊎_elim (λ e. rw e call) (λ e. c.calls b omega) (decide_eq b n);
+}
+
+-- the general registers of a list, with one more place at its end
+pub gprs_one : (ls : List Loc) (x : Loc) (n : ℕ)
+    → Passes (is_one_of (gprs_of (ls ++ [ x ])) n)
+    → Passes (is_one_of (gprs_of ls) n) ⊎ Passes (is_one_of (gprs_of [ x ]) n)
+gprs_one [] x n t = inr t
+gprs_one (Loc.Gpr r ∷ ls) x n t = by (eqb r.n n) t (gprs_one ls x n)
+  where
+    by : (b : Bool)
+        → Passes (b || is_one_of (gprs_of (ls ++ [ x ])) n)
+        → (Passes (is_one_of (gprs_of (ls ++ [ x ])) n)
+            → Passes (is_one_of (gprs_of ls) n) ⊎ Passes (is_one_of (gprs_of [ x ]) n))
+        → Passes (b || is_one_of (gprs_of ls) n) ⊎ Passes (is_one_of (gprs_of [ x ]) n)
+    by true u f = inl tt
+    by false u f = f u
+gprs_one (Loc.Xmm y ∷ ls) x n t = gprs_one ls x n t
+gprs_one (Loc.In k ∷ ls) x n t = gprs_one ls x n t
+gprs_one (Loc.Out k ∷ ls) x n t = gprs_one ls x n t
+
+-- a take one further has the next element, or the list was at its end
+pub take_step : {A : Type 0} (l : List A) (k : ℕ) (d : A)
+    → (take (suc k) l ≡ take k l ++ [ get_or l k d ]) ⊎ (take (suc k) l ≡ take k l)
+take_step [] zero d = inr refl
+take_step [] (suc k) d = inr refl
+take_step (x ∷ xs) zero d = inl refl
+take_step (x ∷ xs) (suc k) d =
+    ⊎_elim (λ e. inl (ap (λ (r : List _). x ∷ r) e)) (λ e. inr (ap (λ (r : List _). x ∷ r) e))
+      (take_step xs k d)
+
+-- a place that is not a general register names none
+pub no_gpr {𝓁 ≥ 1} : (x : Loc) (n : ℕ)
+    → OneOf [ 1, 2, 3 ] (tag_of (loc_type {𝓁}) x)
+    → Passes (is_one_of (gprs_of [ x ]) n)
+    → ⊥
+no_gpr (Loc.Gpr r) n k t =
+    ⊎_elim (λ e. absurd omega) (⊎_elim (λ e. absurd omega) λ e. absurd omega) k
+no_gpr (Loc.Xmm x) n k t = t
+no_gpr (Loc.In i) n k t = t
+no_gpr (Loc.Out i) n k t = t
+
+-- the one general register of a place
+pub one_gpr : (r : XReg) (n : ℕ) → Passes (is_one_of (gprs_of [ Loc.Gpr r ]) n) → r.n ≡ n
+one_gpr r n t = by (eqb r.n n) refl t
+  where
+    by : (b : Bool) → eqb r.n n ≡ b → Passes (b || false) → r.n ≡ n
+    by true e u = eq_of_Passes-eqb r.n n (rw e tt)
+    by false e u = absurd u
+
+-- an answer for more flags is one for fewer
+pub Answered-less :
+    (k : Known) (op : Op) (a b : Reads) → Covers a b → Answered k op a → Answered k op b
+Answered-less k op a b cover h t m c fit s e =
+    let u = h t m c fit s e in (u.0, u.1, u.2, Agree-less a b c.flags t.flags cover u.3)
+
+-- the same comparison written the other way about
+Answered-Cmp_to : (w : Width) (a b : XReg) (n : Reads)
+    → Answered (compared w a.n (in_reg b.n)) (Op.AluTo AluOp.Cmp w (Rm.Reg a) b) n
+Answered-Cmp_to w a b n t m c fit s e =
+    let same : some c
+        ≡ some (
+            set_flags (core t m) (
+              alu_flags AluOp.Cmp 0 (width w) (low_part (width w) (t.gpr a.n))
+                (low_part (width w) (t.gpr b.n)))) =
+      sym e ∙ exec_Cmp_to w (Rm.Reg a) b (core t m) (t.gpr a.n) refl in
+    let is = some-injective _ _ same in
+    (rw is refl, rw is (refl, refl, refl), rw is refl, rw is (Agree-same n _ _ (sym s)))
+
+-- a comparison that was made before is answered
+pub Answered-shape : (w : Width) (a : XReg) (b : FlagSide) (op : Op) (n : Reads)
+    → IsCompare op w a b
+    → Answered (compared w a.n (side_in b)) op n
+Answered-shape w a (FlagSide.Reg b) op n (inl e) = rw e (Answered-Cmp w a b n)
+Answered-shape w a (FlagSide.Reg b) op n (inr e) = rw e (Answered-Cmp_to w a b n)
+Answered-shape w a (FlagSide.Constant x) op n u = rw (u.1, ← u.2) (Answered-Cmp_imm w u.0 a n u.3)
+
+-- a sum compared with a part of it, where CF alone is read
+compared_flags : (w : Width) (r c : XReg) (op : Op) (t : Regs) (m : Mem) (d : Core)
+    → IsCompare op w r (FlagSide.Reg c)
+    → exec_op op (core t m) ≡ some d
+    → d ≡ set_flags (core t m) (
+        alu_flags AluOp.Cmp 0
+          (width w)
+          (low_part (width w) (t.gpr r.n))
+          (low_part (width w) (t.gpr c.n)))
+compared_flags w r c op t m d (inl is) e =
+    some-injective _ _ (sym (rw is at e) ∙ exec_Cmp w r (Rm.Reg c) (core t m) (t.gpr c.n) refl)
+compared_flags w r c op t m d (inr is) e =
+    some-injective _ _ (sym (rw is at e) ∙ exec_Cmp_to w (Rm.Reg r) c (core t m) (t.gpr r.n) refl)
+
+pub Answered-carry : (k : Known) (w : Width) (r : XReg) (part : FlagSide) (op : Op) (n : Reads)
+    → Carries k w r part
+    → IsCompare op w r part
+    → CarryAlone n
+    → Answered k op n
+Answered-carry k w r part op n (a, b, c, is, side, which) shape alone t m d fit s e =
+    let below = (rw is at s).1 (fit a.n) (fit b.n) in
+    let same = compared_flags w r c op t m d (rw side at shape) e in
+    (rw same refl, rw same (refl, refl, refl), rw same refl,
+      rw same
+        (carry_Agree n w r.n c.n t alone (⊎_elim (λ u. rw u below.0) (λ u. rw u below.1) which)))

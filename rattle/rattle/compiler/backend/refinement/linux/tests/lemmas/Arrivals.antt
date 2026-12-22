@@ -1,0 +1,118 @@
+-- A signal can arrive once the process has blocked it, and it then waits to be read.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Executable use Process, hear, may_act, outside, snapshot, subscription_at
+from Rattle.linux.specs.Lemmas.Follows.Futex.Queue use private_key, with_queue
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, elf_with, host, in_world, later, launch, little_endian, loaded, no_subscription,
+    proceed
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded
+from RattleBehavior.Behavior use HangingCalls, Status, running
+from X86.Base.Bits use ofNat
+from X86.Init use ◌∈◌
+from X86.Isa use x86Isa
+use X86.Machine.Memory
+use X86.Std.List
+from X86User.Abi.Signal use SIGWINCH, SI_USER
+from X86User.Linux.Futex use State-selectWaiters
+from X86User.Linux.Interface use Notice, SigInfo, WorldAction
+from X86User.Linux.Kernel use linux
+from X86User.Linux.WorldActions use applyAction
+use X86User.Machine.Closed
+from X86User.Machine.Interface use U64, act, notice
+from X86User.Machine.Pins use Thread-contest
+from X86User.Machine.Step use Step, background
+use X86User.Machine.World
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- rt_sigprocmask(SIG_BLOCK, set); loop {}
+abbrev blocks : (set : ℕ) → List ℕ
+blocks set =
+    [ 0xb8, 14, 0, 0, 0, 0xbe, 0x8c, 0, 0x40, 0, 0x41, 0xba, 8, 0, 0, 0, 0x0f, 0x05, 0xeb, 0xfe ]
+    ++ little_endian 8 set
+
+abbrev pub from_outside : (signal : ℕ) → SigInfo
+from_outside signal = record {
+  target = ofNat 64 2;
+  processDirected = true;
+  signo = signal;
+  code = some SI_USER;
+  fields = ofNat 256 0;
+  queued = none;
+}
+
+-- This one isn't fatal, so it can't come without a subscription.
+abbrev resize : WorldAction
+resize = WorldAction.signal (ofNat 64 2) (from_outside SIGWINCH)
+
+abbrev pub once_sent : WorldAction → Process → Process
+once_sent action now = record now {
+  threads = List.map (Thread-contest []) now.threads;
+  kernel = applyAction action false now.kernel;
+  mem = Memory.land now.mem false [];
+  world = hear now.world (act action);
+  trace = now.trace ++ [ act action ];
+}
+
+pub is_a_step : (may_hang : HangingCalls) (pid : U64) (details : SigInfo) (now : Process)
+    → now.status ≡ none
+    → may_act now.world (some (WorldAction.signal pid details)) ≡ true
+    → Closed.Step x86Isa host linux
+        (outside may_hang)
+        now
+        (record { activity = background; task = some 0 })
+        (once_sent (WorldAction.signal pid details) now)
+unfolding x86_user-specs-Proofs-Unfold-all
+is_a_step _ pid details _ goes_on may =
+    Closed.Step.sync (Step.act {a = WorldAction.signal pid details} ◌∈◌.head goes_on refl [])
+      (World.Step.act (may, refl))
+
+-- Whether the world may send it, what would become of the process, and how many signals would wait.
+abbrev outcome : Machine → Bool × Status × ℕ
+outcome first =
+    let before = later (in_world first) 200 in
+    let after = later (once_sent resize before) 40 in
+    (may_act before.world (some resize), (snapshot after).status, List.length after.kernel.pending)
+
+waits :
+    WhenLoaded (loaded (elf_with (blocks 0x800_0000))) λ first. outcome first ≡ (true, running, 1)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+waits = refl
+
+needs_its_own_bit : WhenLoaded (loaded (elf_with (blocks 1))) λ first. (outcome first).0 ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+needs_its_own_bit = refl
+
+may_come_at_once :
+    may_act (subscription_at (record launch { blocked = ofNat 64 0x800_0000 })) (some resize) ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+may_come_at_once = refl
+
+-- The other thread would still take it.
+comes_too_late :
+    may_act
+      (hear
+        (hear no_subscription (notice 0 (Notice.started 1 (ofNat 64 3))))
+        (notice 0 (Notice.sigprocmask 0 (ofNat 64 0x800_0000))))
+      (some resize)
+    ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all
+comes_too_late = refl
+
+abbrev PassesTheOldest : Machine → Type 0
+PassesTheOldest first =
+    let key = private_key (ofNat 64 0x1000) in
+    let start = in_world first in
+    let two_wait = record start { kernel = with_queue start.kernel [ (1, key), (2, key) ] } in
+    let order = WorldAction.wakeOrder (ofNat 64 2) [ 2 ] in
+    (State-selectWaiters two_wait.kernel key 1 ≡ [ 1 ])
+    × (may_act two_wait.world (some order) ≡ true)
+    × (State-selectWaiters (once_sent order two_wait).kernel key 1 ≡ [ 2 ])
+
+a_wake_may_pass_the_oldest : WhenLoaded (loaded (elf_with (blocks 0))) PassesTheOldest
+unfolding x86_user-specs-Proofs-Unfold-all
+a_wake_may_pass_the_oldest = (refl, refl, refl)

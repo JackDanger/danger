@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A promoted function hides the storage that it no longer uses.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, can_start, or_fault, returned_value, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Body, Function, Ty, local_types
+from RattleLanguage.Value use Value, to_values
+from RattleMirOptimizer.Operands use with_body
+use RattleMirOptimizer.Promote
+from RattleMirOptimizer.Promote use Around, IsPromotion, Promotion
+from RattleMirOptimizer.Proofs.Hiding.Calls use Replaces
+from RattleMirOptimizer.Proofs.Hiding.Confined use CallsAreConfined, KeepsArguments
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at, hides_bind, hides_fault, hides_pure
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, Known, KnowsValue, KnowsValues, SameKnown, Secrets, no_secrets
+from RattleMirOptimizer.Proofs.Locals.WithBody use arguments_fit
+from RattleMirOptimizer.Proofs.Promote.Statements use promotes_hides
+from RattleMirOptimizer.Proofs.Promote.Unrelated use Ends, both_go_on, both_leave, same_value
+from RattleMirOptimizer.Proofs.Refinement.Expected use BoundsStorage
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+abbrev result_of : Context → Function → Flow → Code Value
+result_of context f flow = or_fault (returned_value context f.result flow)
+
+abbrev run_to_end : Context → Function → List Ty → Body → Locals → Code Value
+run_to_end context f types code locals = run_body context types code locals >>= result_of context f
+
+pub promotion_hides :
+    (setting : Setting) (context : Context) (f : Function) (more : List Ty) (body : Body)
+    → CallsAreConfined setting.enters
+    → KeepsArguments setting
+    → BoundsStorage context.declarations setting.Expects
+    → can_start context f ≡ true
+    → IsPromotion context f more body
+    → (arguments : List Value)
+    → Replaces setting arguments
+        (run_function context (with_body f more body) arguments)
+        (run_function context f arguments)
+promotion_hides setting context f more body calls keeps bounds _ it arguments = record {
+  from = λ known given. starting known given (have_types context arguments f.parameters) refl;
+}
+  where
+    each_is_known : (known : Known) (values : List Value) (x : ℕ) (value : Value)
+        → KnowsValues known (to_values values)
+        → get_elem? values x ≡ some value
+        → KnowsValue known value
+    each_is_known _ [] _ value _ never = absurd (none-ne-some value never)
+    each_is_known known (first ∷ _) zero value h found =
+        subst (KnowsValue known) (some-injective first value found) h.0
+    each_is_known known (_ ∷ rest) (suc x) value h found =
+        each_is_known known rest x value h.1 found
+
+    returned : (now : Secrets) (value : Value)
+        → KnowsValue now.known value
+        → (test : Bool)
+        → Hides setting SameKnown now
+            (or_fault (only_if test value))
+            (or_fault (only_if test value))
+    returned _ value known true = hides_pure value value (refl, known)
+    returned _ _ _ false = hides_fault
+
+    returns :
+        {own : Promotion} {around : Around} {after : Promote.Known} (now : Secrets) (a b : Flow)
+        → Ends own around after now a b
+        → Hides setting SameKnown now (result_of context f a) (result_of context f b)
+    returns now _ _ (same_value value known) =
+        hides_at refl refl (returned now value known (has_type context value f.result))
+    returns _ _ _ (both_go_on _) = hides_fault
+    returns _ _ _ (both_leave _ _) = hides_fault
+
+    starting : (known : Known)
+        → KnowsValues known (to_values arguments)
+        → (test : Bool) → have_types context arguments f.parameters ≡ test
+        → Hides setting SameKnown
+            (no_secrets known)
+            (run_function context (with_body f more body) arguments)
+            (run_function context f arguments)
+    starting _ _ false p =
+        hides_at refl
+          ((λ i.
+              or_fault (only_if (p i) (get_elem? arguments))
+              >>= run_to_end context f (local_types f) f.body)
+            ∙ fault-bind (run_to_end context f (local_types f) f.body))
+          hides_fault
+    starting known given true p =
+        let new = run_to_end context f (local_types (with_body f more body)) body in
+        let old = run_to_end context f (local_types f) f.body in
+        let locals = get_elem? arguments in
+        hides_at ((λ i. or_fault (only_if (p i) locals) >>= new) ∙ pure-bind locals new)
+          ((λ i. or_fault (only_if (p i) locals) >>= old) ∙ pure-bind locals old)
+          (hides_bind {f = result_of context f} {g = result_of context f}
+            (promotes_hides setting calls keeps it.rewrite.0 bounds it.rewrite.1 (no_secrets known)
+              locals locals
+              (record {
+                kept = λ _ _. refl;
+                stored = λ _ x found. absurd (none-ne-some x found);
+                apart = λ _ _ x _ _ _ _ found _ _ _. absurd (none-ne-some x found);
+                typed = record {
+                  each = λ x value found.
+                      (arguments_fit context arguments f.parameters f.variables p x value found).0;
+                };
+                known = record { each = λ x value _. each_is_known known arguments x value given };
+              }))
+            returns)

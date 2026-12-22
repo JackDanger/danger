@@ -1,0 +1,559 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Intrinsics that read or write an open local.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Addr, Cond, Operand as Word, Reg-Type as Reg, Test-Type as Test
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use barrier
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Builtins.Bulk.Repeating use
+    IsRepeated, has_elements, repeated_image, repeats
+from Rattle.o3_rules.specs.Lemmas.Builtins.Selecting use finds_by_pausing
+from Rattle.o3_rules.specs.Lemmas.Builtins.Standing use IsReread, black_box_gives, transmute_gives
+from Rattle.o3_rules.specs.Lemmas.Following use
+    as_code, branches, by_computing, by_jump, by_steps, knowing, later_again
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use below_itself, image_has_bytes
+from Rattle.o3_rules.specs.Lemmas.Open.Assigning use CopiesFrom, size_of_typed
+from Rattle.o3_rules.specs.Lemmas.Open.Building use
+    Draft, IsBuilding, OrIn, building_less, builds_part, ends_building, starts_building
+from Rattle.o3_rules.specs.Lemmas.Open.Defining use FindsSize, IsThere
+from Rattle.o3_rules.specs.Lemmas.Open.Delivering use Delivers, draft_is_home, may_write_own
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use
+    later_with_loans, settled_with_fewer, shows_with_fewer
+from Rattle.o3_rules.specs.Lemmas.Open.Lending.Borrowing use forgets_buffer, lies_in_reach
+from Rattle.o3_rules.specs.Lemmas.Open.Offers use giving_rule, settles_assuming, settles_given
+from Rattle.o3_rules.specs.Lemmas.Open.Updating use settles_after_finding, settles_after_updating
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use operand_size
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use found_or, is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Within use both_last, finds_given, lasts_longer, operand_lasts
+from Rattle.o3_rules.specs.Lemmas.Writing use home_is_own
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, lending, size_in, size_of, types, with_loans
+from Rattle.o3_tracking.specs.Operands use image_of, operand_type
+from Rattle.o3_tracking.specs.Shared.Borrowing use Forgets
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreHidden, Loans, Source, buffer
+from Rattle.o3_tracking.specs.Shared.Open use
+    Defines, FindsBuffer, IsAddress, IsDraft, Settles, buffer_of, its_buffer, own_loan
+from Rattle.o3_tracking.specs.Statements use Computes, Facts, Passes, jump_to, leaving, run_reserved
+from Rattle.o3_tracking.specs.Within use Finds, IsEarly, IsMore, Lasts, Taken
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Places.Wholes use has_same_type
+from RattleDenotation.Context use has_type
+from RattleDenotation.Expressions use read
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Syntax use Intrinsic, Local, Operand, Ty, assign, copy, intrinsic
+from RattleLanguage.Types use array_of
+from RattleLanguage.Value use Value, uninit
+from RattleMachine.Thread use Computation
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from native.Nat use zero-mul
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {it : Run} {scope : Scope} {taken : Taken} {from to : Code} {after : Loans} (target : Local)
+    (source : Operand) (rest : List Operand)
+    (fits : (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)) where
+  pub transmute_rule : (old new : Ty)
+      → CopiesFrom it scope taken from to target source after
+      → Passes it scope []
+          (leaving after [])
+          (run_reserved it
+            (assign target (intrinsic (Intrinsic.transmute old new) (source ∷ rest))))
+          from to
+  transmute_rule old new copies =
+      giving_rule taken target after _ (λ known. IsReread it known source) fits
+        (λ known _ settled. transmute_gives it known source old new rest settled)
+        λ known result now tree ty settled reread exists is_typed.
+          copies known now tree reread.value result ty reread.image settled reread.is_value exists
+            is_typed reread.is_image
+            (sym reread.same_size ∙ size_of_typed it target ty result exists is_typed)
+            reread.is_below
+
+  -- The code copies the value, and then makes a call that does nothing.
+  pub black_box_rule : (ty : Ty) (copied : Loans) (number : ℕ)
+      → CopiesFrom it scope taken from (Mid.call number [] [] ∷ to.0, to.1) target source copied
+      → AreAmong after copied × AreHidden after
+      → (it.call.scene.names.callee number).action ≡ barrier
+      → Passes it scope []
+          (leaving after [])
+          (run_reserved it (assign target (intrinsic (Intrinsic.black_box ty) (source ∷ rest))))
+          from to
+  black_box_rule stated _ number copies (among, hidden) is_barrier =
+      giving_rule taken target after _
+        (λ known value. read it.context known.locals source ≡ some value) fits
+        (λ known _ _. black_box_gives it.context known.locals stated source rest)
+        λ known value now tree ty settled is_value exists is_typed.
+          let own = is_read {it = it} source value (is_for_x86 it) settled is_value in
+          let assigns =
+            copies known now tree value value ty _ settled is_value exists is_typed own.is_image
+              (sym (typed_size it.context (operand_type (types it) source) value own.is_typed)
+                ∙ size_of_typed it target ty value exists is_typed)
+              λ i _. below_itself _ (image_has_bytes it.context.declarations own.is_image i) in
+          record {
+            runs = λ points room first then.
+                assigns.runs points room first λ next later is_later still (locals, loans).
+                  let fewer : AreAmong after next.loans = rw loans among in
+                  let last = with_loans next after in
+                  knowing _
+                    (λ regs bytes shows. (shows_with_fewer it after fewer regs bytes shows.0, tt))
+                    (finds_by_pausing {taken = taken} {known = last} number [] to is_barrier hidden
+                      points (lending scope after) (λ _ _ _. Unit) room (λ _ _ _ _ _ _ _ _. tt)
+                      (settled_with_fewer it after fewer still) (λ _ _ _. tt)
+                      λ _ final again settles _.
+                        knowing _ (λ _ _ shows. (shows.0.0, tt))
+                          (then last final (later_again (later_with_loans it after is_later) again)
+                            settles (locals, refl)));
+          }
+
+-- ## Repeating
+
+earlier_or_in : (done step at : ℕ) → at < done + step → OrIn (◌< done) done step at
+earlier_or_in done _ at below =
+    by_test (ltb at done) (λ was. inl (grind_qf only was))
+      λ is_new. inr (grind_qf only (is_new, below))
+
+same_rest : (a b size i j : ℕ) → i < size × j < size → a * size + i ≡ b * size + j → i ≡ j
+same_rest a b size i j small same =
+    let apart : (low high : ℕ) → low < high → low * size + size ≤ high * size = λ low high is_less.
+      let split : high * size ≡ (suc low + (high - suc low)) * size =
+        ap (◌* size) (omega only is_less) in
+      omega only split in
+    by_test (ltb a b) (λ below. omega only (small, same, apart a b (grind_qf only below)))
+      λ not_below.
+        by_test (ltb b a) (λ above. omega only (small, same, apart b a (grind_qf only above)))
+          λ not_above.
+            let equal : a ≡ b = grind_qf only (not_below, not_above) in
+            omega only (rw equal at same)
+
+buffer_is_low :
+    {it : Run} {scope : Scope} {known : Known} {now : MirState} {any_bytes : Bytes} {target : Local}
+    {start : ℕ}
+    → IsWellFormed (setting it.call) now.memory any_bytes
+    → IsSettled it scope known now
+    → IsDraft known (own_loan target) start
+    → start + size_of it target < 2 ^ 64
+buffer_is_low {it} {scope} {target} {start} valid settled draft =
+    let (_, offered, _) = draft_is_home settled draft in
+    let size = size_of it target in
+    let may = lies_in_reach it scope valid settled start size true (buffer target) offered.lies in
+    by_test (eqb size 0) (λ empty. grind_qf only (empty, offered.is_word))
+      λ has_bytes.
+        let has_some : 0 < size = grind_qf only has_bytes in
+        omega only ((may (size - 1) (omega only has_some)).1, has_some)
+
+mod _ (it : Run) (start : Addr) (size stride : Word) (offset : Reg) where
+  -- What the loop's registers hold when it has filled `done` bytes.
+  pub record Counts (address total step done : ℕ) (regs : Regs) (bytes : Bytes) : Type 0 where
+    pub is_at : IsAddress it start address regs bytes
+    pub has_total : operand regs size ≡ total
+    pub has_step : operand regs stride ≡ step
+    pub has_offset : regs offset.id ≡ done
+
+  -- A loop that writes the operand at each multiple of the stride below the size.
+  pub record FillsBy (taken : Taken) (head to : Code) (within : Source) (source : Operand)
+      (static : Loans) : Type 1 where
+    pub found : Taken
+    pub more : Taken
+    pub place : Addr
+    pub body : ℕ
+    pub end : ℕ
+    pub first : Code
+    pub middle : Code
+    pub written : Code
+    pub finding : IsMore it taken found
+    pub writing : IsMore it found more
+    pub tests :
+        head ≡ ([], Mid.branch (Test.Int Cond.Ult Width.W64 (Word.Reg offset) size) body end)
+    pub has_body : get_elem? it.graph.blocks body ≡ some first
+    pub has_end : get_elem? it.graph.blocks end ≡ some to
+    pub lasts : (scope : Scope) (address total step done : ℕ)
+        → Lasts it scope taken λ _. Counts address total step done
+    pub finds : (known : Known) (now : MirState) (tree : Computation) (address done : ℕ)
+        → Finds it taken first middle known now tree
+            (λ regs bytes. IsAddress it start address regs bytes × (regs offset.id ≡ done))
+            (λ (_ : Unit {0}). tree)
+            (λ _ _. Unit)
+            λ _ _. IsAddress it place ((address + done) % 2 ^ 64)
+    pub delivers : Delivers it found middle written place within source static
+    pub advances :
+        (scope : Scope) (known : Known) (now : MirState) (any_bytes : Bytes)
+        (address total step done : ℕ)
+        → (scope.depth ≤ taken.depth) × done + step < 2 ^ 64
+        → IsSettled it scope known now
+        → IsWellFormed (setting it.call) now.memory any_bytes
+        → Computes it now written head
+            (λ regs bytes.
+              Shows it known now regs bytes × Counts address total step done regs bytes)
+            λ regs bytes.
+              Shows it known now regs bytes × Counts address total step (done + step) regs bytes
+
+  mod _ {taken : Taken} {head filled to : Code} {static : Loans} (draft : Draft) (source : Operand)
+      (value : Value) (count : ℕ) (tree : Computation) (IsNext : Known → Type 0)
+      (loop : FillsBy taken head filled draft.within source static)
+      (forgets : Forgets static static draft.within)
+      (is_value : read it.context draft.origin.locals source ≡ some value)
+      (is_other : 0 < count → ¬ (source ≡ copy draft.target))
+      (has_total : size_of it draft.target ≡ count * operand_size it source)
+      (is_low : draft.start + size_of it draft.target < 2 ^ 64)
+      (fits : (index i : ℕ)
+        → i < operand_size it source
+        → let at = index * operand_size it source + i in
+          (draft.whole at ≡ uninit) ⊎ (draft.whole at ≡ image_of it.context draft.origin source i))
+      (ends : (scope : Scope) (known : Known) (now : MirState)
+        → scope.owned draft.target ≡ none
+        → IsSettled it scope known now
+        → IsBuilding it draft static (◌< size_of it draft.target) known
+        → Settles it scope loop.more filled to known now tree
+            (IsAddress it start draft.start)
+            IsNext
+            λ _. Unit) where
+    abbrev total : ℕ
+    total = size_of it draft.target
+
+    abbrev step : ℕ
+    step = operand_size it source
+
+    abbrev GoesOn : (turn : ℕ) (code : Code) → Type 1
+    GoesOn turn code =
+        (scope : Scope) (known : Known) (now : MirState)
+        → scope.owned draft.target ≡ none
+        → scope.depth ≤ taken.depth
+        → IsSettled it scope known now
+        → IsBuilding it draft static (◌< turn * step) known
+        → Settles it scope taken code to known now tree
+            (Counts draft.start total step (turn * step)) IsNext λ _. Unit
+
+    by_test_at : (turn : ℕ) (is_below : Bool)
+        → turn * step ≤ total
+        → ltb (turn * step) total ≡ is_below
+        → GoesOn turn (cond is_below loop.first filled)
+        → GoesOn turn head
+    unfolding compare
+    by_test_at turn is_below within tested goes scope known now is_free deep settled building =
+        let picks : (flag : Bool)
+            → get_elem? it.graph.blocks (cond flag loop.body loop.end)
+              ≡ some (cond flag loop.first filled) =
+          elim [ true ↦ loop.has_body | false ↦ loop.has_end ] in
+        record {
+          runs = λ points room first then. as_code loop.tests (
+              by_steps
+                (branches it now _ _ loop.body loop.end is_below
+                  (λ _ _ (_, counts).
+                    rw (counts.has_offset, counts.has_total)
+                      (grind_qf only (tested, within, is_low)))
+                  (picks is_below))
+                ((goes scope known now is_free deep settled building).runs points room first then));
+        }
+
+    at_end : (turn : ℕ) → total ≤ turn * step → GoesOn turn filled
+    at_end _ is_done scope known now is_free _ settled building = record {
+      runs = λ points room first then.
+          knowing _ (λ _ _ (shows, counts). (shows, counts.is_at))
+            ((ends scope known now is_free settled (
+                building_less static _ (λ _ listed. listed)
+                  (λ _ inside. inr (omega only (inside, is_done))) building)).runs
+              points (omega only (room, loop.finding.depth, loop.writing.depth)) first then);
+    }
+
+    one_turn : (turn : ℕ) → turn < count → GoesOn (suc turn) head → GoesOn turn loop.first
+    one_turn turn is_early again scope known now is_free deep _ building =
+        let done = turn * step in
+        let Kept : MirState → Facts = λ _. Counts draft.start total step done in
+        let Placed : MirState → Facts = λ _. IsAddress it loop.place (draft.start + done) in
+        let inside : done + step ≤ total =
+          let split : count * step ≡ (suc turn + (count - suc turn)) * step =
+            ap (◌* step) (omega only is_early) in
+          omega only (split, has_total) in
+        let is_word : (draft.start + done) % 2 ^ 64 ≡ draft.start + done =
+          omega only (inside, is_low) in
+        let lasts = loop.lasts scope draft.start total step done in
+        let next_turn : suc turn * step ≡ done + step = omega in
+        settles_after_finding loop.found loop.middle Kept loop.finding lasts
+          (finds_given _ (λ _ _ _ counts. (counts.is_at, counts.has_offset))
+            (loop.finds known now tree draft.start done))
+          (λ _. refl)
+          λ _ later _ _ _. rw is_word (
+            settles_after_updating loop.more loop.written
+              (λ s regs bytes. Kept s regs bytes × Placed s regs bytes) loop.writing
+              (both_last Kept Placed
+                (lasts_longer (loop.finding.registers, loop.finding.depth.0) lasts)
+                (loop.delivers.place_lasts scope (draft.start + done)))
+              (λ _ _ _ both. both.1)
+              (builds_part building static forgets is_free source value done loop.delivers
+                (is_other (omega only is_early)) is_value inside (fits turn))
+              λ next last _ still built.
+                let own = lending scope next.loans in
+                settles_assuming λ any_bytes valid. record {
+                  runs = λ points room first then.
+                      knowing _ (λ _ _ (shows, both). (shows, both.0))
+                        (by_computing
+                          (loop.advances own next last any_bytes draft.start total step done
+                            (deep, omega only (inside, is_low)) still valid)
+                          (rw (← next_turn) (
+                            (again own next last is_free deep still (
+                                building_less static _ (λ _ listed. listed)
+                                  (λ at below.
+                                    inr (earlier_or_in done step at (rw next_turn at below)))
+                                  built)).runs
+                              points (deep, omega only loop.finding.depth) first then)));
+                })
+
+    goes_round : (turn : ℕ)
+        → turn * step ≤ total
+        → (Unit {0} → GoesOn turn loop.first)
+        → (is_below : Bool) → ltb (turn * step) total ≡ is_below
+        → GoesOn turn head
+    goes_round turn within inside true below = by_test_at turn true within below (inside tt)
+    goes_round turn within _ false not_below =
+        by_test_at turn false within not_below (at_end turn (grind_qf only not_below))
+
+    pub fills_from : (left turn : ℕ) → turn + left ≡ count → GoesOn turn head
+    fills_from zero turn is_left =
+        let is_last : turn ≡ count = omega only is_left in
+        let is_done : turn * step ≡ total = rw is_last (sym has_total) in
+        by_test_at turn false (omega only is_done) (grind_qf only is_done)
+          (at_end turn (omega only is_done))
+    fills_from (suc left) turn is_left =
+        let within : turn * step ≤ total =
+          let split : count * step ≡ (turn + suc left) * step = ap (◌* step) (sym is_left) in
+          omega only (split, has_total) in
+        goes_round turn within
+          (λ _.
+            one_turn turn (omega only is_left) (fills_from left (suc turn) (omega only is_left)))
+          _ refl
+
+  pub counts_from_zero :
+      {taken second third last : Taken} {from sized stepped found zeroed head : Code}
+      {target : Local} (whole_type part_type : Ty) (label : ℕ)
+      → IsMore it taken second × IsMore it second third × IsMore it third last
+      → IsEarly second size × IsEarly third stride × IsThere it last start
+      → FindsSize it taken from sized whole_type size
+      → FindsSize it second sized stepped part_type stride
+      → (buffers : FindsBuffer it third stepped found target start)
+      → ((known : Known) (now : MirState) (tree : Computation)
+          → Finds it last found zeroed known now tree
+              (λ _ _. Unit)
+              (λ (_ : Unit {0}). tree)
+              (λ _ _. Unit)
+              λ _ _ regs _. regs offset.id ≡ 0)
+      → (zeroed ≡ jump_to label) × (get_elem? it.graph.blocks label ≡ some head)
+      → (known : Known) (now : MirState) (tree : Computation) (whole part : Value)
+      → has_type it.context whole whole_type ≡ true
+      → has_type it.context part part_type ≡ true
+      → Finds it taken from head known now tree
+          (λ _ _. Unit)
+          (λ (_ : Unit {0}). tree)
+          (λ _ _. Unit)
+          λ _ _.
+            Counts buffers.start
+              (size_in it.context (some whole_type))
+              (size_in it.context (some part_type))
+              0
+  counts_from_zero {second = second} {third} {last} whole_type part_type label grows early sizes
+        steps buffers zeroes (jumps, is_head) known now tree whole part whole_typed part_typed
+        points scope Extra fits lasts settled _ rest =
+      let total = size_in it.context (some whole_type) in
+      let step = size_in it.context (some part_type) in
+      let Sized : MirState → Facts =
+        λ s regs bytes. Extra s regs bytes × (operand regs size ≡ total) in
+      let Stepped : MirState → Facts =
+        λ s regs bytes. Sized s regs bytes × (operand regs stride ≡ step) in
+      let Placed : MirState → Facts =
+        λ s regs bytes. Stepped s regs bytes × IsAddress it start buffers.start regs bytes in
+      let sized =
+        both_last Extra _ (lasts_longer (grows.0.registers, grows.0.depth.0) lasts)
+          (operand_lasts it scope second size total early.0) in
+      let stepped =
+        both_last Sized _ (lasts_longer (grows.1.registers, grows.1.depth.0) sized)
+          (operand_lasts it scope third stride step early.1) in
+      let placed =
+        both_last Stepped _ (lasts_longer (grows.2.registers, grows.2.depth.0) stepped)
+          (early.2 scope buffers.start) in
+      let within : (scope.depth ≤ second.depth)
+          × (scope.depth ≤ third.depth)
+          × (scope.depth ≤ last.depth) =
+        omega only (fits, grows.0.depth, grows.1.depth, grows.2.depth) in
+      sizes.finds known now tree whole whole_typed points scope Extra fits lasts settled
+        (λ _ _ _. tt)
+        λ _ a to_a at_a _.
+          knowing _ (λ _ _ (shows, has). (shows.0, (shows.1, has)))
+            (steps.finds known a tree part part_typed points scope Sized (within.0, grows.0.depth.1)
+              sized at_a (λ _ _ _. tt)
+              λ _ b to_b at_b _.
+                knowing _ (λ _ _ (shows, has). (shows.0, (shows.1, has)))
+                  (buffers.finds known b tree points scope Stepped (within.1, grows.1.depth.1)
+                    stepped at_b (λ _ _ _. tt)
+                    λ _ c to_c at_c _.
+                      knowing _ (λ _ _ (shows, has). (shows.0, (shows.1, has)))
+                        (zeroes known c tree points scope Placed (within.2, grows.2.depth.1) placed
+                          at_c (λ _ _ _. tt)
+                          λ _ d to_d at_d _. as_code jumps (
+                            by_jump label is_head (
+                              knowing _
+                                (λ _ _ ((shows, has), is_zero). ((shows, has.0.0.0),
+                                  record {
+                                    is_at = has.1;
+                                    has_total = has.0.0.1;
+                                    has_step = has.0.1;
+                                    has_offset = is_zero;
+                                  }))
+                                (rest tt d
+                                  (later_again to_a (later_again to_b (later_again to_c to_d))) at_d
+                                  tt))))))
+
+  -- The code finds the sizes and the buffer, fills it, and makes it the target's value.
+  pub repeat_rule :
+      {scope : Scope} {taken ready : Taken} {from head filled to : Code} {static after : Loans}
+      (target : Local) (ty : Ty) (source : Operand) (rest : List Operand) (address : ℕ)
+      → (scope.depth ≤ taken.depth) × IsMore it taken ready
+      → scope.owned target ≡ none
+      → (it.plan.is_open target ≡ true) × (buffer_of it target ≡ some address)
+      → ((known : Known) (now : MirState) (tree : Computation) (own : Ty) (whole value : Value)
+          → get_elem? (types it) target ≡ some own
+          → has_type it.context whole own ≡ true
+          → has_type it.context value (operand_type (types it) source) ≡ true
+          → Finds it taken from head known now tree
+              (λ _ _. Unit)
+              (λ (_ : Unit {0}). tree)
+              (λ _ _. Unit)
+              λ _ _. Counts address (size_of it target) (operand_size it source) 0)
+      → Forgets scope.loans static (buffer target)
+      → (loop : FillsBy ready head filled (buffer target) source static)
+      → Defines it loop.more filled to (own_loan target) start static after
+      → Passes it scope []
+          (leaving after [])
+          (run_reserved it (assign target (intrinsic (Intrinsic.repeat ty) (source ∷ rest))))
+          from to
+  repeat_rule {scope} {taken} {ready} {head = head} {static = static} {after} target stated source
+        rest address (deep, grows) is_free (is_open, is_buffer) prepares forgets loop defines =
+      giving_rule taken target after _ (λ known. IsRepeated it.context known.locals stated source)
+        (deep, omega only grows.depth)
+        (λ known _ _. elim (repeats it.context known.locals stated source rest) [
+          | inl faults ↦ rw faults tt
+          | inr (_, given, is_repeated) ↦ rw given is_repeated
+        ])
+        λ known whole now tree ty settled (element, value, count, is_value, is_whole) exists typed.
+          let declarations = it.context.declarations in
+          let own = is_read source value (is_for_x86 it) settled is_value in
+          let is_typed = rw is_whole at typed in
+          let well_typed = is_well_typed it.context _ ty is_typed in
+          let elements = has_elements declarations (is_for_x86 it) element value count well_typed in
+          let size = typed_size it.context (operand_type (types it) source) value own.is_typed in
+          let (image, is_image, parts) =
+            repeated_image declarations (is_for_x86 it) element value count _ well_typed
+              own.is_image in
+          let draft : Draft = record {
+            origin = known;
+            target = target;
+            start = address;
+            within = buffer target;
+            whole = image;
+          } in
+          settles_after_finding ready head (λ _ _ _. Unit) grows (λ _ _ _ _ _ _ _ _. tt)
+            (prepares known now tree ty whole value exists typed own.is_typed) (λ _. refl)
+            λ _ later _ still _.
+              settles_given _ (λ _ _ _ both. rw (zero-mul (operand_size it source)) both.1)
+                (starts_building {it = it} {scope = scope} {now = later} draft static is_free
+                  is_open (its_buffer is_buffer)
+                  (λ loan listed. (rw settled.has_loans (forgets.are_among loan listed),
+                    (forgets_buffer forgets loan listed).0))
+                  (λ drafted building begun. settles_assuming λ _ valid.
+                    fills_from draft source value count tree _ loop
+                      (record { are_among = λ _ listed. listed; outlast = forgets.outlast })
+                      is_value
+                      (λ has_some is_target. elements.is_other has_some (
+                        has_same_type it.context ty (array_of element count) 0 _ is_typed value
+                          (rw (is_target, found_or (types it) target ty exists) at own.is_typed)))
+                      (sym (size_of_typed it target ty _ exists is_typed)
+                        ∙ elements.total
+                        ∙ ap (count *◌) size)
+                      (buffer_is_low {it = it} valid begun building.is_draft)
+                      (λ index i inside. elim (parts (index * operand_size it source + i)) [
+                        | inl is_uninit ↦ inl is_uninit
+                        | inr (other, j, within, is_at, same) ↦ inr (
+                            same
+                            ∙ ap (image_of it.context known source) (
+                                sym (
+                                  same_rest index other (operand_size it source) i j
+                                    (inside, rw size at within.1) (rw size at is_at))))
+                      ])
+                      (λ inner _ last free final built.
+                        ends_building {it = it} {scope = inner} {now = last} draft static free whole
+                          ty image built final exists typed (rw is_whole is_image)
+                          (λ i _. below_itself _ (image_has_bytes declarations is_image i)) defines)
+                      count 0 omega (lending scope drafted.loans) drafted later is_free
+                      (omega only (deep, grows.depth)) begun
+                      (building_less static _ (λ _ listed. listed)
+                        (λ _ never. absurd (omega only never)) building))
+                  still)
+
+-- An uninitialized element leaves nothing to write.
+pub repeat_uninit_rule :
+    {it : Run} {scope : Scope} {taken ready : Taken} {from found to : Code} {static after : Loans}
+    {start : Addr} (target : Local) (ty : Ty) (source : Operand) (rest : List Operand)
+    → (scope.depth ≤ taken.depth) × IsMore it taken ready
+    → scope.owned target ≡ none
+    → FindsBuffer it taken from found target start
+    → ((known : Known) (i : ℕ) → image_of it.context known source i ≡ uninit)
+    → Forgets scope.loans static (buffer target)
+    → Defines it ready found to (own_loan target) start static after
+    → Passes it scope []
+        (leaving after [])
+        (run_reserved it (assign target (intrinsic (Intrinsic.repeat ty) (source ∷ rest))))
+        from to
+repeat_uninit_rule {it} {scope} {taken} {ready} {found = found} {static = static} {after} target
+      stated source rest (deep, grows) is_free buffers blank forgets defines =
+    giving_rule taken target after _ (λ known. IsRepeated it.context known.locals stated source)
+      (deep, omega only grows.depth)
+      (λ known _ _. elim (repeats it.context known.locals stated source rest) [
+        | inl faults ↦ rw faults tt
+        | inr (_, given, is_repeated) ↦ rw given is_repeated
+      ])
+      λ known whole now tree ty settled (element, value, count, is_value, is_whole) exists typed.
+        let declarations = it.context.declarations in
+        let own = is_read source value (is_for_x86 it) settled is_value in
+        let (image, is_image, parts) =
+          repeated_image declarations (is_for_x86 it) element value count _
+            (is_well_typed it.context _ ty (rw is_whole at typed)) own.is_image in
+        let draft : Draft = record {
+          origin = known;
+          target = target;
+          start = buffers.start;
+          within = buffer target;
+          whole = image;
+        } in
+        settles_after_finding ready found (λ _ _ _. Unit) grows (λ _ _ _ _ _ _ _ _. tt)
+          (buffers.finds known now tree) (λ _. refl)
+          λ _ later _ still _.
+            settles_given _ (λ _ _ _ both. both.1)
+              (starts_building {it = it} {scope = scope} {now = later} draft static is_free
+                buffers.is_open (its_buffer buffers.is_buffer)
+                (λ loan listed. (rw settled.has_loans (forgets.are_among loan listed),
+                  (forgets_buffer forgets loan listed).0))
+                (λ drafted building begun.
+                  ends_building {it = it} {scope = lending scope drafted.loans} {now = later} draft
+                    static is_free whole ty image
+                    (building_less static _ (λ _ listed. listed)
+                      (λ at _. inl (elim (parts at) [
+                        | inl is_uninit ↦ is_uninit
+                        | inr (_, j, _, _, same) ↦ same ∙ blank known j
+                      ]))
+                      building)
+                    begun exists typed (rw is_whole is_image)
+                    (λ i _. below_itself _ (image_has_bytes declarations is_image i)) defines)
+                still)

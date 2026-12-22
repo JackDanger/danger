@@ -1,0 +1,457 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Taking a thread off the kernel's lists.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Executable use Subscription
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Leaves, Stay
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    Feels, IsGroup, IsPlainTask, Mood, aims_at, is_trap_among, known_in, listing, threatens
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    accounts_log, all_snoc, assigned_keeps, assigned_other, assigned_own, memory_unchanged,
+    other_id, own_task, trace_snoc
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsQueue, IsSeating, IsStaying, Scene, Sees, Setup, ends_with, host_of, is_leaving, one_seat,
+    pages_in, plain_with, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Held use fewer_hold, stays_known
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use
+    all_filter, any_filter, contains_without, filter_keeps_any, none_or_some, removed,
+    removed_other, removed_own, same_or_not
+from Rattle.linux.specs.Lemmas.Follows.Signals.Quiet use task_is, trap_is_for
+from Rattle.linux.specs.Lemmas.Follows.Signals.Steps use
+    KeepsOthers, changes_group, feels_kept, seating_group
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use hears_nothing
+from Rattle.linux.specs.Observe use LinuxEvent, is_ordinary
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use ends_thread
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, absent, by_user, entered, in_kernel, leaves, other_step
+use RattleThreads.Runs
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from X86.Base.Bits use toNat
+from X86.Init use eqBits, eqNat, ◌!=◌, ◌#◌
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Flags use isTaskId
+from X86User.Linux.Children use State-familyWithout
+from X86User.Linux.Exit use removeTask
+from X86User.Linux.Interface use Notice, SigInfo
+use X86User.Linux.State
+from X86User.Linux.State use KernelTask, KernelTask-new, ProcessState, State
+use X86User.Machine.Interface
+from X86User.Proofs.Basics use mem_filter
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub without_task : (slot : ℕ) → State → ProcessState
+without_task slot kernel = (removeTask slot kernel).current
+
+was_listed : (slot other : ℕ) (tasks : List KernelTask) (it : KernelTask)
+    → listing (removed slot tasks) other ≡ some it
+    → (other ≢ slot) × (listing tasks other ≡ some it)
+was_listed slot other tasks it found =
+    let differ : other ≢ slot = λ same.
+      none-ne-some it
+        (sym (removed_own slot tasks) ∙ ap (listing (removed slot tasks)) (sym same) ∙ found) in
+    (differ, sym (removed_other slot other differ tasks) ∙ found)
+
+mod _ {world : Subscription} (kernel : State) (slot : ℕ)
+    (group : IsGroup world kernel.current) where
+  pub task_is_plain : IsPlainTask (State.task kernel slot)
+  unfolding State.task KernelTask-new
+  task_is_plain =
+      let cases : (found : Option KernelTask)
+          → listing kernel.tasks slot ≡ found
+          → IsPlainTask (Option.getD found (KernelTask-new slot (0 # 64) (0 # 64) (0 # 64))) =
+        elim [
+          | none ↦ λ _. (refl, refl, refl, refl)
+          | some it ↦ λ found. (group.listed.each slot it found).0
+        ] in
+      cases (listing kernel.tasks slot) refl
+
+  pub numbers_differ : (other : ℕ) (it : KernelTask)
+      → other ≢ slot
+      → listing kernel.tasks other ≡ some it
+      → toNat it.tid ≢ toNat (State.task kernel slot).tid
+  unfolding State.task KernelTask-new isTaskId
+  numbers_differ other it differ theirs =
+      let cases : (found : Option KernelTask)
+          → listing kernel.tasks slot ≡ found
+          → toNat it.tid
+            ≢ toNat (Option.getD found (KernelTask-new slot (0 # 64) (0 # 64) (0 # 64))).tid =
+        elim [
+          | none ↦ λ _ same.
+              grind_qf only ((group.listed.each other it theirs).1, same ∙ BitVec.toNat_ofNat 64 0)
+          | some own ↦
+              λ found same. differ (group.listed.distinct other slot it own theirs found same)
+        ] in
+      cases (listing kernel.tasks slot) refl
+
+  abbrev is_kept : SigInfo → Bool
+  is_kept it = it.processDirected || it.target != (State.task kernel slot).tid
+
+  none_left : (pending : List SigInfo)
+      → List.any (List.filter is_kept pending) (aims_at (toNat (State.task kernel slot).tid))
+        ≡ false
+  none_left [] = refl
+  none_left (first ∷ rest) = grind_qf only (none_left rest)
+
+  -- The list of threads may lose this one too.
+  mod _ (threads : List ℕ) where
+    pub removal_keeps :
+        KeepsOthers slot kernel.current (record (without_task slot kernel) { threads = threads })
+    unfolding removeTask
+    removal_keeps = record {
+      entries = λ other it differ found. (removed_other slot other differ kernel.tasks ∙ found,
+          λ wanted.
+            filter_keeps_any (is_trap_among wanted (toNat it.tid)) is_kept
+              (λ _ same. grind_qf only (same, numbers_differ other it differ found))
+              kernel.pending);
+      threats = λ other it differ found _.
+          filter_keeps_any (threatens it) is_kept
+            (λ signal threat.
+              grind_qf only
+                (threat, trap_is_for it.tid signal, numbers_differ other it differ found))
+            kernel.pending;
+      woken = λ _ _ _ _ _ it. it;
+      ending = λ it. it;
+      fatal = λ _ it. it;
+      filter = λ _ _. all_filter _ _ kernel.tasks;
+      held = fewer_hold (λ it. it.thread != slot) kernel.tasks;
+      given = refl;
+      table = refl;
+      pipe = λ it. it;
+    }
+
+    pub removal_is_group :
+        ((other : ℕ)
+          → other ≢ slot
+          → List.contains kernel.threads other ≡ true
+          → List.contains threads other ≡ true)
+        → ((other : ℕ)
+            → List.contains threads other ≡ true
+            → List.contains kernel.threads other ≡ true)
+        → IsGroup world (record (without_task slot kernel) { threads = threads })
+    unfolding removeTask
+    removal_is_group others_stay were_threads = record {
+      is_usual = group.is_usual;
+      are_default = group.are_default;
+      is_killable = group.is_killable;
+      was_sent = group.was_sent;
+      orders_once = group.orders_once;
+      is_single = λ never who is_thread other is_too.
+          group.is_single never who (were_threads who is_thread) other (were_threads other is_too);
+      pipe_can_change = group.pipe_can_change;
+      blocks_pipe = group.blocks_pipe;
+      masks = λ it member.
+          group.masks it
+            (mem_filter (λ (own : KernelTask). own.thread != slot) kernel.tasks member).0;
+      has_no_handler = group.has_no_handler;
+      is_not_replaced = group.is_not_replaced;
+      listed = record {
+        each = λ other it found.
+            let old = was_listed slot other kernel.tasks it found in
+            let facts = group.listed.each other it old.1 in
+            (facts.0, facts.1, others_stay other old.0 facts.2);
+        has_all = λ it member.
+            let old = mem_filter (λ (own : KernelTask). own.thread != slot) kernel.tasks member in
+            removed_other slot it.thread (grind_qf only old.1) kernel.tasks
+            ∙ group.listed.has_all it old.0;
+        distinct = λ a b first second left right.
+            group.listed.distinct a b first second (was_listed slot a kernel.tasks first left).1
+              (was_listed slot b kernel.tasks second right).1;
+      };
+      only_known =
+          all_filter (known_in group kernel.groupExit (removed slot kernel.tasks)) is_kept
+            kernel.pending
+            (stays_known group (removed slot kernel.tasks)
+              (fewer_hold (λ it. it.thread != slot) kernel.tasks));
+      has_targets = λ number found.
+          let old =
+            group.has_targets number (any_filter (aims_at number) is_kept kernel.pending found) in
+          let differ : old.0 ≢ slot = λ same.
+            let own =
+              ap (λ (it : KernelTask). toNat it.tid)
+                (task_is kernel slot old.1 (ap (listing kernel.tasks) (sym same) ∙ old.2))
+              ∙ old.3 in
+            false≢true (
+              sym (none_left kernel.pending)
+              ∙ ap (λ it. List.any (List.filter is_kept kernel.pending) (aims_at it)) own
+              ∙ found) in
+          (old.0, old.1, removed_other slot old.0 differ kernel.tasks ∙ old.2, old.3);
+    }
+
+-- Why a thread may end.
+abbrev pub MayLeave : {processor : Processor} → Task processor → ProcessState → Type 0
+MayLeave task group = group.groupExit ≡ none → is_leaving task ≡ true
+
+pub stays_on : {processor : Processor} (task : Task processor)
+    → Runs.is_leaving task ≡ false
+    → (is_leaving task ≡ false) × (task ≢ absent)
+stays_on {processor} task remains =
+    (grind_qf, λ gone. false≢true (sym remains ∙ ap (Runs.is_leaving {processor = processor}) gone))
+
+is_leaving_task : {processor : Processor} (task : Task processor)
+    → is_leaving task ≡ true
+    → (registers : processor.Registers) × (task ≡ in_kernel registers ends_thread entered)
+is_leaving_task (in_kernel registers ends_thread entered) _ = (registers, refl)
+is_leaving_task _ never = absurd (false≢true never)
+
+mod _ {setup : Setup} {slot : ℕ} (stay : Stay setup) {now : Scene setup}
+    (sees : Sees slot stay.local now) (awake : sleeps_on stay.local.task ≡ none)
+    (why : MayLeave stay.local.task now.kernel.current) where
+  leaves_if_alive :
+      now.kernel.groupExit ≡ none → is_leaving (now.process.tasks stay.local.id) ≡ true
+  leaves_if_alive alive =
+      ap (is_leaving {processor = processor_of setup}) (own_task sees awake) ∙ why alive
+
+  is_elsewhere :
+      now.kernel.groupExit ≡ none
+      → (other : ℕ) (id : ThreadId) → now.seats other ≡ some id
+      → is_leaving (now.process.tasks id) ≡ false
+      → other ≢ slot
+  is_elsewhere alive other id seated remains same =
+      let own =
+        some-injective id stay.local.id (sym seated ∙ ap now.seats same ∙ sees.knows.seat) in
+      false≢true
+        (sym remains ∙ ap (λ who. is_leaving (now.process.tasks who)) own ∙ leaves_if_alive alive)
+
+  pub main_is_elsewhere :
+      now.kernel.groupExit ≡ none
+      → (other : ℕ) × (other ≢ slot)
+        × (List.contains now.kernel.threads other ≡ true)
+        × (is_some (listing now.kernel.tasks other) ≡ true)
+  main_is_elsewhere alive =
+      let main = stays_on (now.process.tasks 0) ((sees.sound 0).main_stays refl) in
+      let seating = sees.scene.seating in
+      elim (seating.all_seated alive 0) [
+        | inl gone ↦ absurd (main.1 gone)
+        | inr (other, seated) ↦ (other, is_elsewhere alive other 0 seated main.0,
+            seating.are_threads other ∙ ap is_some seated,
+            ap (λ b. b || is_some (listing now.kernel.tasks other)) (sym main.0)
+              ∙ seating.all_listed alive other 0 seated)
+      ]
+
+  pub removes_task : (mood : Mood)
+      → Feels now.world slot mood (without_task slot now.kernel)
+      → Becomes slot stay now
+          (removeTask slot now.kernel)
+          now.events
+          (record stay.local { mood = mood })
+  unfolding removeTask
+  removes_task mood feels =
+      changes_group stay sees (without_task slot now.kernel) mood
+        (removal_is_group now.kernel slot sees.scene.group now.kernel.threads (λ _ _ it. it)
+          λ _ it. it)
+        (removal_keeps now.kernel slot sees.scene.group now.kernel.threads)
+        (seating_group sees.scene.seating (without_task slot now.kernel) refl (λ it. it)
+          (λ alive other id seated remains listed.
+            ap is_some (
+              removed_other slot other (is_elsewhere alive other id seated remains)
+                now.kernel.tasks)
+            ∙ listed)
+          sees.scene.seating.has_cause)
+        feels
+
+  abbrev threads_left : List ℕ
+  threads_left = List.filter (◌!= slot) now.kernel.threads
+
+  abbrev seats_left : ℕ → Option ThreadId
+  seats_left = assigned now.seats slot none
+
+  was_seated : (other : ℕ) (id : ThreadId)
+      → seats_left other ≡ some id
+      → (other ≢ slot) × (now.seats other ≡ some id) × (id ≢ stay.local.id)
+  was_seated other id found =
+      let differ : other ≢ slot = λ same.
+        none-ne-some id
+          (sym (assigned_own now.seats slot none) ∙ ap seats_left (sym same) ∙ found) in
+      let old = sym (assigned_other now.seats slot other none differ) ∙ found in
+      (differ, old,
+        λ same. differ (
+          one_seat sees.scene.seating other slot stay.local.id (old ∙ ap some same)
+            sees.knows.seat))
+
+  still_seated : (other : ℕ) (id : ThreadId)
+      → id ≢ stay.local.id
+      → now.seats other ≡ some id
+      → seats_left other ≡ some id
+  still_seated other id differ found =
+      assigned_other now.seats slot other none (λ same.
+        differ (some-injective id stay.local.id (sym found ∙ ap now.seats same ∙ sees.knows.seat)))
+      ∙ found
+
+  -- The thread's task ends, or stands still in a process that is ending.
+  mod _ (tasks : ThreadId → Task (processor_of setup)) (labels : List Middle.Label)
+      (steps : ProcessSteps
+        (host_of setup)
+        now.process labels
+        (record now.process { tasks = tasks }))
+      (others : (id : ThreadId) → id ≢ stay.local.id → tasks id ≡ now.process.tasks id)
+      (same_sleep : (id : ThreadId) → sleeps_on (tasks id) ≡ sleeps_on (now.process.tasks id))
+      (same_end : (id : ThreadId) → ends_with (tasks id) ≡ ends_with (now.process.tasks id))
+      (is_gone : now.kernel.groupExit ≡ none → tasks stay.local.id ≡ absent)
+      (some_left : threads_left ≢ []) where
+    sleeper_is_other : (id : ThreadId) (address : ℕ)
+        → sleeps_on (now.process.tasks id) ≡ some address
+        → id ≢ stay.local.id
+    sleeper_is_other id address found same = none-ne-some address (
+        sym awake
+        ∙ ap (sleeps_on {processor = processor_of setup})
+            (sym (ap now.process.tasks same ∙ own_task sees awake))
+        ∙ found)
+
+    queue_left : IsQueue seats_left tasks now.kernel.futexQueue
+    queue_left = record {
+      has_only = λ entry member.
+          let old = sees.scene.queue.has_only entry member in
+          (old.0, still_seated entry.0 old.0 (sleeper_is_other old.0 _ old.2) old.1,
+            same_sleep old.0 ∙ old.2, old.3, old.4, old.5);
+      has_all = λ id address found.
+          let was = sym (same_sleep id) ∙ found in
+          let old = sees.scene.queue.has_all id address was in
+          (old.0, old.1, still_seated old.0.0 id (sleeper_is_other id address was) old.2);
+      has_no_repeats = sees.scene.queue.has_no_repeats;
+    }
+
+    seating_left :
+        IsSeating seats_left tasks now.process.task_count
+          (record (without_task slot now.kernel) { threads = threads_left })
+    unfolding removeTask
+    seating_left =
+        let it = sees.scene.seating in
+        let was : (other : ℕ)
+            → IsStaying seats_left tasks other
+            → IsStaying now.seats now.process.tasks other =
+          λ other h.
+            let old = was_seated other h.0 h.1 in
+            (h.0, old.1,
+              ap (is_leaving {processor = processor_of setup}) (sym (others h.0 old.2)) ∙ h.2) in
+        record {
+          own_seat = λ other id found. it.own_seat other id (was_seated other id found).1;
+          in_bounds = λ other id found. it.in_bounds other id (was_seated other id found).1;
+          are_threads = λ other.
+              grind_qf only (contains_without slot other now.kernel.threads, it.are_threads other);
+          has_thread = some_left;
+          unborn = λ id beyond.
+              others id (omega (it.in_bounds slot stay.local.id sees.knows.seat))
+              ∙ it.unborn id beyond;
+          all_seated = λ alive id. elim (same_or_not id stay.local.id) [
+            | inl same ↦ inl (ap tasks same ∙ is_gone alive)
+            | inr differ ↦ elim (it.all_seated alive id) [
+              | inl gone ↦ inl (others id differ ∙ gone)
+              | inr (other, found) ↦ inr (other, still_seated other id differ found)
+            ]
+          ];
+          all_listed = λ alive other id found.
+              let old = was_seated other id found in
+              (λ i.
+                is_leaving (others id old.2 i)
+                || is_some (removed_other slot other old.0 now.kernel.tasks i))
+              ∙ it.all_listed alive other id old.1;
+          are_few = (it.are_few.0, λ other a. it.are_few.1 other (was other a),
+              λ a b c d. it.are_few.2 a b (was a c) (was b d));
+          has_cause = λ status ending is_own.
+              let old = it.has_cause status ending is_own in (old.0, same_end old.0 ∙ old.1);
+        }
+
+    leaves_with :
+        Leaves slot now
+          (record (removeTask slot now.kernel) {
+            threads = threads_left;
+            family = State-familyWithout now.kernel slot;
+          })
+          (now.events ++ [ Interface.notice slot Notice.threadExited ])
+    unfolding removeTask
+    leaves_with =
+        let event : LinuxEvent = Interface.notice slot Notice.threadExited in
+        let kept = removal_keeps now.kernel slot sees.scene.group threads_left in
+        record {
+          process = record now.process { tasks = tasks };
+          same_count = refl;
+          table = kept.table;
+          same_trace = refl;
+          tells = λ old. hears_nothing old refl;
+          same_pages = refl;
+          moves = record {
+            labels = labels;
+            steps = steps;
+            is_scene = record {
+              plain =
+                  plain_with now.kernel (removed slot now.kernel.tasks) sees.scene.plain
+                    kept.filter;
+              group =
+                  removal_is_group now.kernel slot sees.scene.group threads_left
+                    (λ other differ found.
+                      grind_qf only (differ, found, contains_without slot other now.kernel.threads))
+                    λ other found.
+                      grind_qf only (found, contains_without slot other now.kernel.threads);
+              layout = sees.scene.layout;
+              movable = sees.scene.movable;
+              leaving = sees.scene.leaving;
+              queue = queue_left;
+              seating = seating_left;
+              is_running = sees.scene.is_running;
+              set_up = sees.scene.set_up;
+              ordinary = all_snoc is_ordinary now.events event sees.scene.ordinary refl;
+              trace = trace_snoc now.events event sees.scene.trace;
+              ledger = accounts_log sees.scene.ledger event refl;
+            };
+            keeps_memory = memory_unchanged (pages_in now) now.process.memory now.process.stable;
+            keeps_stable = λ _ _ _ it. it;
+            keeps_ending = λ it. it;
+            keeps_held = kept.held;
+            keeps_others = λ other theirs differ knows.
+                let same = others theirs.id (other_id sees other theirs differ knows) in
+                record {
+                  seat = assigned_other now.seats slot other none differ ∙ knows.seat;
+                  task = elim knows.task [
+                    | inl it ↦ inl (same ∙ it)
+                    | inr it ↦ inr (it.0, same ∙ it.1)
+                  ];
+                  mood =
+                      feels_kept sees.scene.group kept other differ theirs.mood
+                        (λ _ alone who is_thread.
+                          alone who (
+                            grind_qf only
+                              (is_thread, contains_without slot who now.kernel.threads)))
+                        knows.mood;
+                  reserved = knows.reserved;
+                  drained = knows.drained;
+                  seen = knows.seen;
+                };
+          };
+        }
+
+  pub thread_leaves :
+      List.filter (◌!= slot) now.kernel.threads ≢ []
+      → Leaves slot now
+          (record (removeTask slot now.kernel) {
+            threads = List.filter (◌!= slot) now.kernel.threads;
+            family = State-familyWithout now.kernel slot;
+          })
+          (now.events ++ [ Interface.notice slot Notice.threadExited ])
+  thread_leaves = elim (none_or_some now.kernel.groupExit) [
+    | inr ending ↦
+        leaves_with now.process.tasks [] stays (λ _ _. refl) (λ _. refl) (λ _. refl)
+          λ alive. absurd (false≢true (ap is_some (sym alive) ∙ ending))
+    | inl alive ↦
+        let id = stay.local.id in
+        let own = (is_leaving_task (now.process.tasks id) (leaves_if_alive alive)).1 in
+        leaves_with (assigned now.process.tasks id absent) [ other_step ]
+          (then_steps id sees.scene.is_running (by_user own leaves) stays)
+          (λ other. assigned_other now.process.tasks id other absent)
+          (assigned_keeps (sleeps_on {processor = processor_of setup}) now.process.tasks id absent
+            (sym (ap (sleeps_on {processor = processor_of setup}) own)))
+          (assigned_keeps (ends_with {processor = processor_of setup}) now.process.tasks id absent
+            (sym (ap (ends_with {processor = processor_of setup}) own)))
+          λ _. assigned_own now.process.tasks id absent
+  ]

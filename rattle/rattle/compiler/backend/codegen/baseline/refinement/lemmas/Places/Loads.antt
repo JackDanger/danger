@@ -1,0 +1,528 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Running use From, already, forget_step, past_choice, take_step
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, wrap
+from Rattle.x64_refinement.specs.Convention use bytes_from, padded, type_of, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Address, Rdi, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use Write, WriteAny, WriteAs, constant_word
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsHoused, Repr, fixed_repr, is_kept as is_in_frame, local_repr, no_repr, open_repr, repr_of,
+    scalar_repr, source_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Place use
+    LoadPlace, StorePlace, copied_repr, is_type_of, place_address
+from Rattle.x64_refinement.specs.Internal.TableRuntime use WillStop
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, assuming, at_fault, no_reserves,
+    passed, past_reserves, the_context, the_declarations, world_at
+from Rattle.x64_refinement.specs.Lemmas.Changes use Performs
+from Rattle.x64_refinement.specs.Lemmas.Constants use holds_constant, holds_open_constant
+from Rattle.x64_refinement.specs.Lemmas.Copies use IsClearOfCalls
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, IsFrame, Ready, Scope, bounds, is_open, kept, kept_as, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    constant_represents, finishing, place_has_room, place_is_own, read_is_housed, repr_of_operand,
+    written_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Places.Accesses use
+    AreMirs, after_load, after_store, mirs_are_apart
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use HasLayout, holds_of_decode, nans_are_unused
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use
+    LacksLayout, Locates, bind_cases, by_option, is_located, layout_cases, overflow_aborts,
+    overflow_action, place_cases, root_lacks_layout, root_ty, with_layout-found, with_place-found
+from Rattle.x64_refinement.specs.Lemmas.Places.Moving use run_read_at, run_write_any_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use base_of
+from Rattle.x64_refinement.specs.Lemmas.Places.Sources use
+    source_bytes, source_start, written_source
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use
+    HasFound, is_compiled, run_place, run_without_layout
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use HasOpenType, has_open_source, open_type
+from Rattle.x64_refinement.specs.Lemmas.Transfers use operand_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_of_represents, holds_unit, own_layout, size_of_layout, value_size
+from RattleDenotation.Context use Action, Context, performs, type_layout
+from RattleDenotation.Denotation use choose_nans, finish_with, normally, run_action
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, holds_of, needed_align, store_action, update
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use Encodes, IsWellFormed
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use is_kept
+from RattleInstances.Thread use chooses
+from RattleLanguage.Bytes use Bytes, end_of
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Rvalue, Statement, TermIndex, Ty, assign, constant, copy, deref, generic,
+    local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, has_nan, unit
+from RattleLists.Elements use passes_at
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTrees.Node use choose, fault, ω
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, not, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes)
+    (well_formed : IsWellFormed this.host.setting shared.memory bytes) {address size : ℕ}
+    (are_mirs : AreMirs shared.memory address size) where
+  pub mirs_are_clear : IsClearOfCalls address size scope.bottom
+  mirs_are_clear = omega only ((bounds this).0, frame.is_scope.has_bottom.0,
+      mirs_are_apart frame well_formed are_mirs (scope.bottom - 8) scope.bottom λ _ low high.
+        inr (inl (omega only (low, (bounds this).0, frame.is_scope.has_bottom.0), high)))
+
+  pub mirs_avoid_local : (local : Local) (value : Value)
+      → CanHold this local value
+      → IsHoused this.plan local
+      → value_size (the_declarations this) value ≡ size
+      → (address + size ≤ (local_place scope local).start)
+        ⊎ ((local_place scope local).start + size ≤ address)
+  mirs_avoid_local local value can_hold is_housed has_size = omega only (has_size,
+      (place_has_room frame local value can_hold is_housed).0,
+      mirs_are_apart frame well_formed are_mirs (local_place scope local).start
+        (end_of (local_place scope local))
+        λ a low high. inl (place_is_own frame local a (grind_qf only (low, high))))
+
+lacks_no_layout : (context : Context) (locals : Locals) (ty : Ty)
+    → LacksLayout context locals ty
+    → ¬ (is_some (type_layout context ty) ≡ true)
+lacks_no_layout context _ _ lacks has_layout =
+    let has_own : HasLayout context.declarations lacks.own =
+      subst
+        (λ (found : Option Concrete). is_some (bind found (layout_of context.declarations)) ≡ true)
+        lacks.is_concrete has_layout in
+    cc only (sym (ap is_some lacks.has_none) ∙ has_own)
+
+-- The code skips laying out only a type that has a layout.
+lays_out_if_lacking :
+    {linked : Linked} {this : Activation linked} (scope : Scope this) (locals : Locals)
+    (local : Local) (repr : Repr) (place : Place)
+    → ((term : TermIndex) → repr ≡ open_repr term → HasOpenType this.plan local term)
+    → LacksLayout (the_context this) locals (root_ty place)
+    → not (is_type_of repr place) ≡ true
+lays_out_if_lacking {this} scope locals local (open_repr own) (deref _ (generic term)) has_repr
+      lacks =
+    by_test (eqb own term)
+      (λ is_same.
+        let is_local = (open_type this local own scope.places.has_started (has_repr own refl)).0 in
+        let has_layout =
+          passes_at (λ ty. is_some (type_layout (the_context this) ty)) (local_types this.plan.f)
+            local (grind_qf only scope.places.has_started) is_local in
+        let same : own ≡ term = grind_qf only is_same in
+        absurd (
+          lacks_no_layout (the_context this) locals (generic term) lacks (
+            subst (λ it. is_some (type_layout (the_context this) (generic it)) ≡ true) same
+              has_layout)))
+      (ap not)
+lays_out_if_lacking _ _ _ _ _ _ _ = refl
+
+pub load_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (place : Place)
+    → LoadPlace this.plan target place at from to
+    → Performs aim scope from to (assign target (Rvalue.load place))
+load_performs at {this} aim scope from to target place code locals h s rest budget ready continues =
+    let next : Value → Computation = λ value.
+      finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest in
+    let Goes : Option Action → Type 0 = λ action. At aim (run_action action >>= next) h from s in
+    let if_fault : Goes none = along (fault-bind next) at_fault in
+    let lays_out = not (is_type_of (source_repr this.plan target) place) in
+    let overflows : LacksLayout (the_context this) locals (root_ty place) → Goes overflow_action =
+      λ lacks.
+        run_without_layout at aim _ h from s ready code.middle Rsi place lays_out code.first
+          (inl (
+            lays_out_if_lacking scope locals target _ place
+              (λ term. has_open_source this.plan target term scope.places.spares_are_closed) lacks))
+          lacks (already (inl (overflow_aborts next this.site.callers))) in
+    along (bind_assoc _ _ rest) (
+      place_cases Goes if_fault (the_context this) this.host.is_linked.is_for_x86 locals place
+        (is_compiled place) _ (λ _. overflows)
+        λ found locates.
+          layout_cases Goes if_fault (the_context this) found.1 _
+            (λ has_none. overflows (
+              root_lacks_layout (the_context this) this.host.is_linked.is_for_x86 locals place found
+                locates has_none))
+            λ layout has_layout.
+              run_place at aim _ h from s ready code.middle Rsi place lays_out found code.first
+                (inl refl) locates (inl (ap is_some has_layout))
+                λ after t it. assuming λ well_formed _.
+                  after_load after t it.ready.frame well_formed found.0 it.is_public layout.size
+                    (needed_align place layout.align) next layout.decode
+                    λ loaded value touched decodes _ are_mirs can_read stands.
+                      finishing locals target value rest λ can_hold.
+                        let address = wrap found.0.address in
+                        let (holds, has_size) =
+                          holds_of_decode (the_declarations this) this.host.is_linked.is_for_x86
+                            (DescribedIn this after.shared.tables) after.shared.memory found.1
+                            layout loaded value (bytes_from address t.bytes) has_layout decodes
+                            stands in
+                        run_read_at at
+                          {h = record after { touched = touched; reserves = no_reserves }} to
+                          {s = t} it.ready target (place_address this.plan Rsi place) value address
+                          layout.size code.rest can_hold (base_of it.points)
+                          (it.points.is_at, has_size) can_read
+                          (mirs_are_clear it.ready.frame well_formed are_mirs,
+                            omega only (
+                              mirs_avoid_local it.ready.frame well_formed are_mirs target value
+                                can_hold (read_is_housed code.rest) has_size))
+                          holds
+                          (continues (update locals target value)
+                            (record after { touched = touched; reserves = no_reserves })))
+
+stops_after_choosing : (value : Option Value) (next : ℕ → Computation) (callers : List Caller)
+    → IsOverflowing (resumed (next 0) callers)
+    → WillStop (resumed (choose_nans value >>= next) callers)
+stops_after_choosing value next callers is_aborting =
+    let chosen : WillStop (resumed (pure 0 >>= next) callers) = already (inl
+        (subst⁻¹ (λ tree. IsOverflowing (resumed tree callers)) (pure-bind 0 next) is_aborting)) in
+    by_test (holds_of value has_nan)
+      (λ has_some.
+        let is_choice : root (choose_nans value >>= next) ≡ choose ω (λ nans. pure nans >>= next) =
+          rw has_some (ap root (node-bind (choose ω pure) next) ∙ root-node _) in
+        subst⁻¹ (λ n. WillStop (at_node n callers)) is_choice
+          (past_choice (λ nans. pure nans >>= next) callers chosen))
+      λ has_none.
+        let same : (choose_nans value >>= next) ≡ (pure 0 >>= next) = rw has_none in
+        subst⁻¹ (λ tree. WillStop (resumed tree callers)) same chosen
+
+-- MIR gives a value's NaNs the bits that the code has.
+pub choosing_nans :
+    {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (value : Option Value) (nans : ℕ) (next : ℕ → Computation)
+    → ((chosen : ℕ)
+        → (holds_of value has_nan ≡ true → nans ≡ chosen)
+        → At aim (next chosen) (passed h) pc s)
+    → At aim (choose_nans value >>= next) h pc s
+choosing_nans {this} {aim} {h} {pc} {s} value nans next rest = past_reserves (
+    by_test (holds_of value has_nan)
+      (λ has_some. rw has_some (record {
+        from =
+            subst⁻¹
+              (λ n.
+                From aim.goal
+                  (record (world_at this aim.frames (node fault) h) {
+                    thread = at_node n this.site.callers;
+                  })
+                  pc s)
+              (ap root (node-bind (choose ω pure) next) ∙ root-node _)
+              (take_step _ (chooses ω _ this.site.callers nans)
+                (forget_step (along (pure-bind nans next) (rest nans λ _. refl)).from));
+      }))
+      λ has_none.
+        rw has_none (
+          along (pure-bind 0 next) (rest 0 λ has_some. absurd (cc only (sym has_none ∙ has_some)))))
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) (ty : Concrete)
+    (layout : Layout) (nans : ℕ) (value : Value) (encoded : Bytes)
+    (has_layout : layout_of (the_declarations this) ty ≡ some layout)
+    (encodes : layout.encode nans value ≡ some encoded) where
+  pub encoded_size : value_size (the_declarations this) value ≡ layout.size
+  encoded_size =
+      let (own, has_own, has_size, _, _) =
+        own_layout (the_declarations this) ty layout nans value encoded has_layout encodes in
+      size_of_layout (the_declarations this) (type_of value) own has_own ∙ has_size
+
+  pub stands_for : (actual : ℕ → ℕ) (holds : HoldsIn this shared value actual)
+      → (has_nan value ≡ true → holds.nans ≡ nans)
+      → (i : ℕ) → i < layout.size
+      → Encodes (DescribedIn this shared.tables) shared.memory (encoded i) (actual i)
+  stands_for actual holds same_nans i inside =
+      let (own, has_own, has_size, agrees, _) =
+        own_layout (the_declarations this) ty layout nans value encoded has_layout encodes in
+      let is_own : holds.layout ≡ own = cc only (sym holds.has_layout ∙ has_own) in
+      let either : layout.encode holds.nans value ≡ layout.encode nans value =
+        by_test (has_nan value) (λ has_some. ap (λ n. layout.encode n value) (same_nans has_some))
+          λ has_none.
+            nans_are_unused (the_declarations this) this.host.is_linked.is_for_x86 ty layout
+              holds.nans value has_layout has_none
+            ∙ sym (
+                nans_are_unused (the_declarations this) this.host.is_linked.is_for_x86 ty layout
+                  nans value has_layout has_none) in
+      let same : holds.bytes ≡ encoded = cc only (
+        sym holds.encodes
+        ∙ ap (λ (it : Layout). it.encode holds.nans value) is_own
+        ∙ agrees holds.nans
+        ∙ either
+        ∙ encodes) in
+      subst
+        (λ (it : Bytes). Encodes (DescribedIn this shared.tables) shared.memory (it i) (actual i))
+        same (holds.each i (omega only (inside, has_size, ap (λ (it : Layout). it.size) is_own)))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  pub operand_holds :
+      (at : Placement) (from to : ℕ) (target : Address) (source : Operand) (value : Value)
+      → Write this.plan target source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → HoldsIn this shared value (operand_bytes scope source bytes)
+  operand_holds at from to target (copy local) value code has_value =
+      (frame.has_values local value has_value).holds (by_repr _ refl code)
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → WriteAs this.plan repr target (copy local) at from to
+          → is_in_frame this.plan local ≡ true
+      by_repr (scalar_repr _) _ parts = parts.first.fact.1
+      by_repr no_repr _ never = absurd never
+      by_repr repr is_repr _ = kept_as this.plan local _ is_repr refl
+  operand_holds at from to target (constant ty bits) value code has_value =
+      by_repr (repr_of this.plan.shapes ty) refl code
+        (repr_of_operand frame (constant ty bits) value has_value)
+    where
+      by_repr : (repr : Repr)
+          → repr_of this.plan.shapes ty ≡ repr
+          → WriteAs this.plan repr target (constant ty bits) at from to
+          → HasRepr this repr value
+          → HoldsIn this shared value (word_bytes (constant_word this.plan ty bits))
+      by_repr no_repr _ never _ = absurd never
+      by_repr unit_repr _ _ is_unit =
+          subst⁻¹ (λ it. HoldsIn this shared it (word_bytes (constant_word this.plan ty bits)))
+            is_unit
+            (holds_unit (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this shared.tables) shared.memory _)
+      by_repr (scalar_repr _) _ parts _ =
+          holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this shared.tables) shared.memory _ value
+            (constant_represents this shared bits ty value has_value parts.first.fact)
+      by_repr (fixed_repr _ _) is_repr _ is_fixed =
+          rw is_repr (holds_constant this shared ty bits value has_value _ is_fixed λ _ _ _. refl).0
+      by_repr (open_repr term) _ checked is_open =
+          (holds_open_constant this shared ty bits value has_value _ term checked.fact is_open).0
+
+  source_holds :
+      (at : Placement) (from to : ℕ) (target : Address) (source : Operand) (value : Value)
+      → WriteAny this.plan target source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → HoldsIn this shared value (source_bytes scope source bytes)
+  source_holds _ _ _ _ (copy local) value code has_value =
+      (written_source frame local value has_value code).holds
+  source_holds at from to target (constant ty bits) value code has_value =
+      operand_holds at from to target (constant ty bits) value code has_value
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (place : Place) (source : Operand) where
+  -- The rest of a store, once the code has found the place.
+  run_store :
+      (locals : Locals) (lays_out : Bool) (found : Pointer × Concrete) (layout : Layout) (h : Heap)
+      (s : Core) (next : Value → Computation)
+      → WriteAny this.plan (place_address this.plan Rdi place) source at from to
+      → HasFound scope locals Rdi place found h s
+      → layout_of (the_declarations this) found.1 ≡ some layout
+      → (value : Value) (has_value : Expressions.read (the_context this) locals source ≡ some value)
+        (nans : ℕ) (encoded : Bytes)
+      → layout.encode nans value ≡ some encoded
+      → (holds : HoldsIn this h.shared value (source_bytes scope source s.bytes))
+      → (has_nan value ≡ true → holds.nans ≡ nans)
+      → ((after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → At aim (next unit) after to t)
+      → At aim
+          (run_action (
+              performs
+                (on_memory
+                  (MemoryOp.store found.0 layout.size (needed_align place layout.align) encoded))
+                λ _. some unit)
+            >>= next)
+          h from s
+  run_store locals _ found layout h s next code it has_layout value has_value nans encoded encodes
+        holds same_nans rest =
+      assuming λ well_formed _.
+        after_store h s it.ready.frame well_formed found.0 it.is_public layout.size
+          (needed_align place layout.align) next encoded
+          λ memory touched done_it.
+            let after : Heap = record h {
+              shared.memory = memory;
+              touched = touched;
+              reserves = no_reserves;
+            } in
+            let address = wrap found.0.address in
+            let has_size =
+              encoded_size this h.shared found.1 layout nans value encoded has_layout encodes in
+            let stands =
+              stands_for this h.shared found.1 layout nans value encoded has_layout encodes in
+            run_write_any_at at after to s h.shared.memory it.ready
+              (place_address this.plan Rdi place) source value address layout.size code has_value
+              done_it.keeps_private (base_of it.points) (it.points.is_at, has_size)
+              done_it.can_write (mirs_are_clear it.ready.frame well_formed done_it.are_mirs)
+              (λ local is_local.
+                let own =
+                  written_source it.ready.frame local value
+                    (sym (ap (Expressions.read (the_context this) locals) is_local) ∙ has_value)
+                    (rw is_local at code) in
+                omega only (has_size,
+                  mirs_are_apart it.ready.frame well_formed done_it.are_mirs
+                    (source_start scope local)
+                    (source_start scope local + padded (value_size (the_declarations this) value))
+                    λ a low high. inl (own.is_own a (low, high)).0))
+              λ t (is_kept, elsewhere) now_holds same_bytes.
+                let frame =
+                  done_it.catches_up t.bytes
+                    (λ i inside.
+                      by_test (has_nan value)
+                        (λ has_some.
+                          subst⁻¹
+                            (Encodes (DescribedIn this h.shared.tables) h.shared.memory (encoded i))
+                            (same_bytes i inside has_some) (stands _ holds same_nans i inside))
+                        λ has_none.
+                          stands _ now_holds
+                            (λ has_some. absurd (cc only (sym has_none ∙ has_some))) i inside)
+                    λ a. omega only (elsewhere a, it.ready.has_rsp, (bounds this).0) in
+                rest after t (
+                  subst⁻¹ (Ready scope scope.bottom locals after.shared) is_kept (record {
+                    frame = frame;
+                    has_rsp = it.ready.has_rsp;
+                    has_rbp = it.ready.has_rbp;
+                    keeps_others = it.ready.keeps_others;
+                  }))
+
+copy_lays_out :
+    {linked : Linked} {this : Activation linked} (scope : Scope this) (locals : Locals)
+    (source : Operand) (place : Place)
+    → LacksLayout (the_context this) locals (root_ty place)
+    → not (is_type_of (copied_repr this.plan source) place) ≡ true
+copy_lays_out {this} scope locals (copy local) place lacks =
+    lays_out_if_lacking scope locals local _ place
+      (λ term. has_open_source this.plan local term scope.places.spares_are_closed) lacks
+copy_lays_out _ _ (constant _ _) _ _ = refl
+
+pub choosing_zero :
+    {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (value : Option Value) (next : ℕ → Computation)
+    → At aim (next 0) (passed h) pc s
+    → At aim (choose_nans value >>= next) h pc s
+choosing_zero {this} {aim} {h} {pc} {s} value next rest =
+    by_test (holds_of value has_nan)
+      (λ has_some. choosing_nans value 0 next λ _ same. along (ap next (sym (same has_some))) rest)
+      λ has_none.
+        let same : (choose_nans value >>= next) ≡ next 0 = rw has_none (pure-bind 0 next) in
+        along same (past_reserves rest)
+
+pub store_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (place : Place) (source : Operand)
+    → StorePlace this.plan place source at from to
+    → Performs aim scope from to (Statement.store place source)
+store_performs at {this} aim scope from to place source code locals h s rest budget ready
+      continues =
+    let next : Value → Computation = λ _. pure (normally locals) >>= rest in
+    let operand = Expressions.read (the_context this) locals source in
+    let storing : ℕ → Computation =
+      λ nans. run_action (store_action (the_context this) locals place source nans) >>= next in
+    let lays_out = not (is_type_of (copied_repr this.plan source) place) in
+    let compiled = is_compiled place in
+    let Goes : Heap → ℕ → Core → Option Action → Type 0 =
+      λ now pc t action. At aim (run_action action >>= next) now pc t in
+    let if_fault : (now : Heap) (pc : ℕ) (t : Core) → Goes now pc t none =
+      λ _ _ _. along (fault-bind next) at_fault in
+    -- MIR faults or aborts, whatever it chooses.
+    let stops : ((found : Pointer × Concrete)
+          → Locates (the_context this) locals place found
+          → ¬ HasLayout (the_declarations this) found.1)
+        → At aim (choose_nans operand >>= storing) h from s =
+      λ never.
+        let IfFirst : Option Action → Type 0 = λ action.
+          storing 0 ≡ (run_action action >>= next)
+          → At aim (choose_nans operand >>= storing) h from s in
+        let faults : IfFirst none =
+          λ same. choosing_zero operand storing (along same (if_fault (passed h) from s)) in
+        let overflows : LacksLayout (the_context this) locals (root_ty place)
+            → IfFirst overflow_action =
+          λ lacks same.
+            run_without_layout at aim _ h from s ready code.middle Rdi place lays_out code.first
+              (inl (copy_lays_out scope locals source place lacks)) lacks
+              (stops_after_choosing operand storing this.site.callers (
+                subst⁻¹ (λ tree. IsOverflowing (resumed tree this.site.callers)) same
+                  (overflow_aborts next this.site.callers))) in
+        let by_action : IfFirst (store_action (the_context this) locals place source 0) =
+          place_cases IfFirst faults (the_context this) this.host.is_linked.is_for_x86 locals place
+            compiled _ (λ _. overflows)
+            λ found locates.
+              layout_cases IfFirst faults (the_context this) found.1 _
+                (λ has_none. overflows (
+                  root_lacks_layout (the_context this) this.host.is_linked.is_for_x86 locals place
+                    found locates has_none))
+                λ _ has_layout. absurd (never found locates (ap is_some has_layout)) in
+        by_action refl in
+    -- Otherwise it waits to choose until the code is about to write.
+    let goes_on : (found : Pointer × Concrete) (layout : Layout)
+        → Locates (the_context this) locals place found
+        → layout_of (the_declarations this) found.1 ≡ some layout
+        → At aim (choose_nans operand >>= storing) h from s =
+      λ found layout locates has_layout.
+        run_place at aim _ h from s ready code.middle Rdi place lays_out found code.first (inr refl)
+          locates (inl (ap is_some has_layout))
+          λ placed t is_found.
+            let after = passed placed in
+            let it : HasFound scope locals Rdi place found after t = record {
+              ready = is_found.ready;
+              points = is_found.points;
+              is_public = is_found.is_public;
+              is_known = is_found.is_known;
+            } in
+            let at_write : (nans : ℕ)
+                → ((value : Value) (encoded : Bytes)
+                    → operand ≡ some value
+                    → layout.encode nans value ≡ some encoded
+                    → Goes after code.middle t (
+                        performs
+                          (on_memory (
+                            MemoryOp.store found.0 layout.size (needed_align place layout.align)
+                              encoded))
+                          λ _. some unit))
+                → At aim (storing nans) after code.middle t =
+              λ nans writes.
+                subst⁻¹ (Goes after code.middle t)
+                  (with_place-found (the_context this) locals place _ found locates
+                    ∙ with_layout-found (the_context this) found.1 layout _ has_layout)
+                  (bind_cases (Goes after code.middle t) (if_fault after code.middle t)
+                    (bind operand (layout.encode nans)) _
+                    λ encoded is_encoded.
+                      let (value, has_value, encodes) =
+                        bind_found operand (layout.encode nans) is_encoded in
+                      writes value encoded has_value encodes) in
+            by_option operand
+              (λ has_none. choosing_nans operand 0 storing λ nans _.
+                at_write nans λ _ _ has_value _. absurd (cc only (sym has_none ∙ has_value)))
+              λ value has_value.
+                let holds =
+                  source_holds it.ready.frame at code.middle to _ source value code.rest
+                    has_value in
+                choosing_nans operand holds.nans storing λ nans same_nans.
+                  at_write nans λ other encoded has_other encodes.
+                    run_store at aim scope code.middle to place source locals lays_out found layout
+                      after t next code.rest it has_layout value has_value nans encoded
+                      (ap (layout.encode nans) (cc only (sym has_value ∙ has_other)) ∙ encodes)
+                      holds
+                      (λ has_some.
+                        same_nans
+                          (ap (λ (v : Option Value). holds_of v has_nan) has_value ∙ has_some))
+                      λ later u now.
+                        along (pure-bind (normally locals) rest) (continues locals later u now) in
+    along
+      (bind_assoc (choose_nans operand) _ rest
+        ∙ ap (λ k. choose_nans operand >>= k)
+            (fun_ext λ nans.
+              bind_assoc (run_action (store_action (the_context this) locals place source nans)) _
+                rest))
+      (elim (is_located (the_context this) locals this.host.is_linked.is_for_x86 place compiled) [
+        | inl (found, layout, locates, has_layout) ↦ goes_on found layout locates has_layout
+        | inr never ↦ stops λ found locates has.
+            by_option (layout_of (the_declarations this) found.1)
+              (λ has_none. cc only (sym (ap is_some has_none) ∙ has))
+              λ layout has_layout. never (found, layout, locates, has_layout)
+      ])

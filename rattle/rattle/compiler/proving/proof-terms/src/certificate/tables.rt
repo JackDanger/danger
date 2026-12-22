@@ -1,0 +1,630 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The checker's tables. A type there has a number, and its lifetimes go by position.
+
+use crate::builder::Builder;
+use crate::certificate::fields::HeldFields;
+use crate::handles::{Place, Step, Variable};
+use crate::ownership::facts::reading::FactsRecalled;
+use crate::ownership::facts::repeated::Repeated;
+use crate::ownership::pins::Pinning;
+use crate::terms::expr::{Expr, Node, count, sum};
+use crate::terms::forms::Form;
+use crate::terms::instances::{Instance, Outline, Type};
+use crate::terms::refusals::Flaw;
+use crate::walks::{Fold, Pending, Visit};
+use types::{Access, Head, HeadRef, IntTy, Parameter, ParameterRef, Scalar, TraitRef, Variance};
+
+const TWO_SPELLINGS: &str =
+    "an `impl Trait` beside a value of its real type, if a bound fixes an associated type in that";
+
+/// What the function does with one type.
+#[derive(Clone, Drop)]
+pub(crate) struct TypeRow<'a> {
+    pub(crate) number: u32,
+    /// Its lifetimes are `regions 0`, `regions 1` and so on.
+    pub(crate) general: Type<'a>,
+    name: Expr<'a>,
+    /// The lifetimes that its name leaves out.
+    pointed: Vec<PointedLifetime>,
+    /// The row is for this field of that type, which is another crate's struct.
+    pub(crate) private_field: Option<u32>,
+    pub(crate) is_copied: bool,
+    pub(crate) is_opened: bool,
+    pub(crate) has_facts: bool,
+    /// Its facts go as far as these structs. Each is a way through fields, with the last field first.
+    pub(crate) opened_inside: Vec<Vec<u32>>,
+    pub(crate) is_lengthened: bool,
+    pub(crate) pinning: Pinning,
+    /// The positions of the `&mut`s that it goes behind, in a variable of this type.
+    pub(crate) entered: Vec<Expr<'a>>,
+    /// For each law that releases its `&mut`s, the list of their lifetimes.
+    pub(crate) released: Vec<Expr<'a>>,
+}
+
+/// A lifetime behind a raw pointer.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+struct PointedLifetime {
+    /// Which of the type's pointers that is.
+    pointer: usize,
+    variance: Variance,
+}
+
+/// One callee, at its generic arguments.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct CalleeRow<'a> {
+    pub(crate) info: Expr<'a>,
+    pub(crate) meaning: Expr<'a>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Tables<'a> {
+    pub(crate) types: Vec<TypeRow<'a>>,
+    pub(crate) callees: Vec<CalleeRow<'a>>,
+    /// The types that a `lend_dyn` step takes or gives.
+    pub(crate) lent_objects: Vec<u32>,
+    pub(crate) held_fields: Vec<HeldFields<'a>>,
+    /// Whether a lifetime that those have only by a bound gets a position (`fixed_lifetimes.rt`).
+    pub(crate) has_further_positions: bool,
+    /// The slots of the ones that do.
+    pub(super) fixed_slots: Vec<usize>,
+    /// A literal needs a word of 64 bits.
+    pub(crate) has_wide_words: bool,
+    /// Whether the laws of types may cite `scene`.
+    pub(crate) has_plain_scene: bool,
+    /// Those of values, which goals read.
+    pub(crate) leaves_out_facts: bool,
+    pub(crate) repeated: Repeated<'a>,
+    pub(crate) facts_recalled: Vec<FactsRecalled<'a>>,
+}
+
+impl<'a> Tables<'a> {
+    pub(crate) fn new() -> Self {
+        Tables {
+            types: Vec::new(),
+            callees: Vec::new(),
+            lent_objects: Vec::new(),
+            held_fields: Vec::new(),
+            has_further_positions: false,
+            fixed_slots: Vec::new(),
+            has_wide_words: false,
+            has_plain_scene: false,
+            leaves_out_facts: false,
+            repeated: Repeated::new(),
+            facts_recalled: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_leaves_out_facts(&mut self, leaves_out: bool) {
+        self.leaves_out_facts = leaves_out;
+    }
+}
+
+fn variance_within(outer: Variance, inner: Variance) -> Variance {
+    match (outer, inner) {
+        (Variance::Invariant, _) | (_, Variance::Invariant) => Variance::Invariant,
+        _ if outer == inner => Variance::Covariant,
+        _ => Variance::Contravariant,
+    }
+}
+
+/// What a type's lifetimes become.
+#[derive(Drop)]
+pub(crate) enum Relabeling<'r, 'a> {
+    ByPairs(&'r [(Expr<'a>, Expr<'a>)]),
+    Numbered(&'r mut usize),
+    Static,
+}
+
+/// What `variances_in` has yet to do.
+#[derive(Clone, Copy)]
+enum Listing<'t, 'a> {
+    Part(&'t Type<'a>, Variance),
+    /// The part of a pointer to a `dyn`.
+    Object(&'t Type<'a>, Variance),
+    /// A `dyn`'s own lifetime, by its index in the list. It varies even in a `&mut dyn`.
+    Own(usize, Variance),
+}
+
+impl<'a> Builder<'a> {
+    // Lifetimes by position
+
+    /// A type's own come before its parts'.
+    pub(crate) fn lifetimes_in(&self, ty: &Type<'a>) -> Vec<Expr<'a>> {
+        let (mut all, mut pending) = (Vec::new(), Pending::of(ty));
+        while let Some(next) = pending.next() {
+            for lifetime in &next.lifetimes {
+                if !self.is_higher_ranked(*lifetime) {
+                    all.push(*lifetime);
+                }
+            }
+            for (index, part) in next.parts.iter().enumerate().rev() {
+                if self.bound_at(next.named, index).is_none() {
+                    pending.enter_one(part);
+                }
+            }
+        }
+        all
+    }
+
+    fn pointed_lifetimes(&self, ty: &Type<'a>) -> Vec<PointedLifetime> {
+        let (mut all, mut pending, mut pointer) = (Vec::new(), Pending::of(ty), 0);
+        while let Some(next) = pending.next() {
+            if let Head::Pointer { .. } = next.head {
+                let mut behind = Vec::new();
+                self.variances_in(next, Variance::Covariant, &mut behind);
+                for &(_, variance) in &behind {
+                    all.push(PointedLifetime { pointer, variance });
+                }
+                pointer = sum(pointer, 1);
+                continue;
+            }
+            for (index, part) in next.parts.iter().enumerate().rev() {
+                if self.bound_at(next.named, index).is_none() {
+                    pending.enter_one(part);
+                }
+            }
+        }
+        all
+    }
+
+    /// The trait, if a named type's argument is a witness. Its lifetimes follow from the other arguments.
+    pub(crate) fn bound_at(&self, head: HeadRef<'a>, index: usize) -> Option<TraitRef<'a>> {
+        if let HeadRef::Named(it) = head
+            && let Some(Parameter::Witness(_)) = it.item().generics().parameters().get(index)
+            && let Some(ParameterRef::Witness(bound)) = self.seen(it).item().parameters().get(index)
+        {
+            return Some(bound.of);
+        }
+        None
+    }
+
+    /// The positions of the arguments that its name lists, each with its type unless it is a lifetime.
+    /// The lifetimes come first, and a witness stands for each of its inner parts.
+    pub(crate) fn named_arguments<'t>(
+        &self,
+        ty: &'t Type<'a>,
+    ) -> Vec<(usize, Option<&'t Type<'a>>)> {
+        let mut named: Vec<(usize, Option<&'t Type<'a>>)> = Vec::new();
+        for position in 0..ty.lifetimes.len() {
+            named.push((position, None));
+        }
+        for (index, part) in ty.parts.iter().enumerate() {
+            if self
+                .bound_at(ty.named, index)
+                .is_none_or(|of| statements::is_relied_on(of))
+            {
+                named.push((ty.lifetimes.len() + index, Some(part)));
+            }
+        }
+
+        if let HeadRef::Named(it) = ty.named {
+            for part in &self.seen(it).inner_parts() {
+                if part.of.is_none_or(|of| !of.get().is_marker()) {
+                    let position = ty.lifetimes.len().saturating_add(part.parameter);
+                    named.push((position, ty.parts.get(part.parameter)));
+                }
+            }
+        }
+        named
+    }
+
+    /// Adds each of its lifetimes, with its variance.
+    pub(crate) fn variances_in(
+        &self,
+        ty: &Type<'a>,
+        outer: Variance,
+        all: &mut Vec<(Expr<'a>, Variance)>,
+    ) {
+        let mut pending = Pending::of(Listing::Part(ty, outer));
+        while let Some(next) = pending.next() {
+            match next {
+                Listing::Part(ty, outer) => self.list_variances(ty, outer, all, &mut pending),
+                Listing::Object(ty, variance) => {
+                    pending.enter_one(Listing::Own(all.len(), variance));
+                    pending.enter_one(Listing::Part(ty, variance));
+                }
+                Listing::Own(first, variance) => {
+                    if let Some(own) = all.get_mut(first) {
+                        own.1 = variance;
+                    }
+                }
+            }
+        }
+    }
+
+    fn list_variances<'t>(
+        &self,
+        ty: &'t Type<'a>,
+        outer: Variance,
+        all: &mut Vec<(Expr<'a>, Variance)>,
+        pending: &mut Pending<Listing<'t, 'a>>,
+    ) {
+        for (position, lifetime) in ty.lifetimes.iter().enumerate() {
+            if !self.is_higher_ranked(*lifetime) {
+                let inner = self.variance(ty.named, position);
+                all.push((*lifetime, variance_within(outer, inner)));
+            }
+        }
+        for (index, part) in ty.parts.iter().enumerate().rev() {
+            if self.bound_at(ty.named, index).is_some() {
+                continue;
+            }
+            let position = ty.lifetimes.len() + index;
+            let variance = variance_within(outer, self.variance(ty.named, position));
+            pending.enter_one(if self.object_access(ty).is_ok() {
+                Listing::Object(part, variance)
+            } else {
+                Listing::Part(part, variance)
+            });
+        }
+    }
+
+    /// Of one argument. The lifetimes come first.
+    pub(crate) fn variance(&self, head: HeadRef<'a>, position: usize) -> Variance {
+        match (self.definition(head), head.get()) {
+            (_, Head::Named(id)) if self.plan.summaries().is_unvarying(id, position) =>
+                Variance::Invariant,
+            (Some(definition), _) => {
+                let declared = definition.variances().get(position).copied();
+                self.found(declared, Flaw::IllKinded)
+                    .unwrap_or(Variance::Invariant)
+            }
+            (_, Head::Reference(Access::Shared) | Head::Tuple | Head::Array) => Variance::Covariant,
+            (_, Head::Pointer { is_mutable: false }) => Variance::Covariant,
+            (_, Head::Reference(_) | Head::Dyn) if position == 0 => Variance::Covariant,
+            _ => Variance::Invariant,
+        }
+    }
+
+    /// Replaces the first lifetime of each pair by the second. Those of a witness become `'static`.
+    pub(crate) fn with_lifetimes(&self, ty: &Type<'a>, pairs: &[(Expr<'a>, Expr<'a>)]) -> Type<'a> {
+        let (new, mut fixed) = (self.relabeled(ty, Relabeling::ByPairs(pairs)), Vec::new());
+        if let Some(list) = ty.fixed {
+            for lifetime in self.keys_in(list) {
+                fixed.push(self.relabel(lifetime, &mut Relabeling::ByPairs(pairs)));
+            }
+        }
+        self.with_fixed(&new, &fixed)
+    }
+
+    /// Its lifetimes become `regions next`, `regions (next + 1)` and so on.
+    pub(crate) fn numbered(&self, ty: &Type<'a>, next: &mut usize) -> Type<'a> {
+        self.relabeled(ty, Relabeling::Numbered(next))
+    }
+
+    pub(crate) fn relabeled(
+        &self,
+        ty: &Type<'a>,
+        mut outside_witnesses: Relabeling<'_, 'a>,
+    ) -> Type<'a> {
+        let (mut fold, mut visit) = (Fold::new(), Visit::Enter((ty, false)));
+        loop {
+            visit = match visit {
+                Visit::Enter((ty, is_in_witness)) => {
+                    let (head, mut lifetimes, mut parts) = (ty.named, Vec::new(), Vec::new());
+                    for lifetime in &ty.lifetimes {
+                        lifetimes.push(if is_in_witness {
+                            self.relabel(*lifetime, &mut Relabeling::Static)
+                        } else {
+                            self.relabel(*lifetime, &mut outside_witnesses)
+                        });
+                    }
+                    for (index, part) in ty.parts.iter().enumerate() {
+                        parts.push((part, is_in_witness || self.bound_at(head, index).is_some()));
+                    }
+                    let outline = Outline {
+                        head,
+                        lifetimes,
+                        levels: ty.levels.clone(),
+                    };
+                    fold.after(parts, outline)
+                }
+                Visit::Leave(outline, parts) => fold.value(self.formed(outline, parts)),
+                Visit::Done(whole) => return whole,
+            };
+        }
+    }
+
+    fn relabel(&self, lifetime: Expr<'a>, relabeling: &mut Relabeling<'_, 'a>) -> Expr<'a> {
+        match relabeling {
+            Relabeling::ByPairs(pairs) => match pairs.iter().find(|it| it.0 == lifetime) {
+                Some((_, new)) => *new,
+                None => lifetime,
+            },
+            _ if self.is_higher_ranked(lifetime) => lifetime,
+            Relabeling::Numbered(next) => {
+                let new = self.at_position("regions", **next);
+                **next = sum(**next, 1);
+                new
+            }
+            Relabeling::Static => self.exprs.list(&[]),
+        }
+    }
+
+    pub(crate) fn at_position(&self, name: &str, position: usize) -> Expr<'a> {
+        let x = self.exprs;
+        x.apply(x.the(name), &[x.add(Node::Number(position as u64))])
+    }
+
+    /// `name 0`, `name 1` and so on.
+    pub(crate) fn by_position(&self, name: &str, length: usize) -> Vec<Expr<'a>> {
+        let mut all = Vec::new();
+        for position in 0..length {
+            all.push(self.at_position(name, position));
+        }
+        all
+    }
+
+    /// These count from 1, and `'static` is 0.
+    pub(crate) fn position_of(&self, lifetime: Expr<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        match x.node(lifetime) {
+            Node::Apply(_, index) if let Node::Number(position) = x.node(index) => x.add(
+                Node::Number(position.saturating_add(1)),
+            ),
+            _ => x.number(0),
+        }
+    }
+
+    pub(crate) fn each_position(&self, lifetimes: &[Expr<'a>]) -> Vec<Expr<'a>> {
+        let mut positions = Vec::new();
+        for lifetime in lifetimes {
+            positions.push(self.position_of(*lifetime));
+        }
+        positions
+    }
+
+    // Types
+
+    pub(crate) fn type_number(&mut self, ty: &Type<'a>) -> u32 {
+        self.row(ty).number
+    }
+
+    /// The first is `bool`'s.
+    pub(crate) fn row(&mut self, ty: &Type<'a>) -> &mut TypeRow<'a> {
+        if self.tables.types.is_empty() && ty.head != Head::Scalar(Scalar::Bool) {
+            let first = self.scalar_type(Scalar::Bool);
+            self.row_for(&first, false);
+        }
+        self.row_for(ty, false)
+    }
+
+    pub(crate) fn row_for(&mut self, ty: &Type<'a>, is_pinned: bool) -> &mut TypeRow<'a> {
+        let general = self.generalized(ty, 0);
+        let (name, pointed) = (self.type_name(&general), self.pointed_lifetimes(ty));
+        let found = self.tables.types.iter().position(|row| {
+            row.name == name
+                && row.pointed == pointed
+                && (row.pinning == Pinning::IsPinned) == is_pinned
+        });
+        if let Some(number) = found {
+            let in_mir = self.if_respelled(&self.tables.types[number].general, &general);
+            let row = &mut self.tables.types[number];
+            match in_mir {
+                (None, Some(_)) => row.general = general,
+                (Some(old), Some(new)) if old != new => self.doubt = Some(TWO_SPELLINGS),
+                _ => {}
+            }
+            return row;
+        }
+
+        if self.doubt.is_none() && self.has_unvarying(ty) {
+            self.doubt = Some("changing a lifetime that a type's fields put in a function pointer");
+        }
+        let entered = if matches!(
+            ty.form(),
+            Form::Reference(Access::Unique, _) | Form::Slice { is_mut: true, .. }
+        ) {
+            vec![self.exprs.number(1)]
+        } else {
+            Vec::new()
+        };
+        let pinning = if is_pinned {
+            Pinning::IsPinned
+        } else {
+            Pinning::Nothing
+        };
+        let number = count(self.tables.types.len());
+        self.tables.types.push_mut(TypeRow {
+            number,
+            general,
+            name,
+            pointed,
+            private_field: None,
+            is_copied: false,
+            is_opened: false,
+            has_facts: false,
+            opened_inside: Vec::new(),
+            is_lengthened: false,
+            pinning,
+            entered,
+            released: Vec::new(),
+        })
+    }
+
+    /// What MIR has for each, if these spell one type differently. An `impl Trait`'s real type keeps a
+    /// `T::Item` that a bound here fixes, and a row needs MIR's spelling.
+    fn if_respelled(&self, old: &Type<'a>, new: &Type<'a>) -> (Option<Expr<'a>>, Option<Expr<'a>>) {
+        if self.is_same_type(old, new) {
+            return (None, None);
+        }
+        (self.mir_type(old), self.mir_type(new))
+    }
+
+    pub(crate) fn add_private_row(&mut self, whole: &Type<'a>, index: u32) -> u32 {
+        let (number, name) = (
+            count(self.tables.types.len()),
+            self.private_type_name(whole, index),
+        );
+        self.tables.types.push(TypeRow {
+            number,
+            general: whole.clone(),
+            name,
+            pointed: Vec::new(),
+            private_field: Some(index),
+            is_copied: false,
+            is_opened: false,
+            has_facts: false,
+            opened_inside: Vec::new(),
+            is_lengthened: false,
+            pinning: Pinning::Nothing,
+            entered: Vec::new(),
+            released: Vec::new(),
+        });
+        number
+    }
+
+    pub(crate) fn scalar_type(&self, scalar: Scalar) -> Type<'a> {
+        Instance::scalar(scalar)
+    }
+
+    pub(crate) fn tag_type(&self) -> Type<'a> {
+        self.scalar_type(Scalar::Int(IntTy::U32))
+    }
+
+    pub(crate) fn kind(&mut self, ty: &Type<'a>) -> Expr<'a> {
+        let (x, number) = (self.exprs, self.type_number(ty));
+        x.call("kind", &[x.number(number), x.list(&self.all_lifetimes(ty))])
+    }
+
+    /// Of a type whose lifetimes are another's, by position.
+    pub(crate) fn scheme(&mut self, ty: &Type<'a>) -> Expr<'a> {
+        let (x, number, mut positions) = (self.exprs, self.type_number(ty), Vec::new());
+        self.check_further_positions(ty);
+        for lifetime in &self.all_lifetimes(ty) {
+            positions.push(self.position_of(*lifetime));
+        }
+        x.call("scheme", &[x.number(number), x.list(&positions)])
+    }
+
+    pub(crate) fn note_copied(&mut self, ty: &Type<'a>) {
+        self.row(ty).is_copied = true;
+    }
+
+    pub(crate) fn note_opened(&mut self, ty: &Type<'a>) {
+        self.row(ty).is_opened = true;
+    }
+
+    /// Of the local that a path to the place starts from.
+    pub(crate) fn root_type(&mut self, place: Place<'a>) -> Type<'a> {
+        if let Some(element) = &self.element_above(place)
+            && let Some(reference) = &element.reference
+        {
+            return reference.clone();
+        }
+        self.binding(self.function.places().root(place)).ty
+    }
+
+    /// Notes each `&mut` that the place is behind, and gives its type by its variable's positions.
+    pub(crate) fn note_entered(&mut self, place: Place<'a>) -> Type<'a> {
+        let (climb, element) = self.climb_to_element(place);
+        let root = self.root_type(place);
+        let mut whole = self.row(&root).general.clone();
+        if let Some(element) = &element {
+            whole = self.generalized(&element.borrowed.target, 1);
+        }
+
+        for link in climb.links().iter().rev() {
+            if link.step == Step::Deref
+                && let Some(borrowed) = self.as_unique(link.parent, &whole)
+            {
+                let position = self.position_of(borrowed.lifetime);
+                if !self.row(&root).entered.contains(&position) {
+                    self.row(&root).entered.push(position);
+                }
+            }
+            whole = self.part_type(&whole, *link);
+        }
+        whole
+    }
+
+    // Callees and locals
+
+    pub(crate) fn callee_number(&mut self, row: CalleeRow<'a>) -> u32 {
+        let row = CalleeRow {
+            meaning: self.listed_meaning(row.meaning),
+            ..row
+        };
+        if let Some(number) = self.tables.callees.iter().position(|it| *it == row) {
+            return count(number);
+        }
+        let number = count(self.tables.callees.len());
+        self.tables.callees.push(row);
+        number
+    }
+
+    /// As lowering numbers them.
+    pub(crate) fn local_uses(&mut self) -> Vec<Expr<'a>>
+        ensures { 0 < length result }
+    {
+        let (x, mut uses, mut inner) = (self.exprs, Vec::new(), Vec::new());
+        if self.is_async() {
+            uses.extend_from_slice(&[x.library("an_address"), x.library("an_address")]);
+        }
+        for variable in self.function.all_variables() {
+            let (local, own) = (self.local_of(variable), self.use_of(variable));
+            if local as usize == uses.len() {
+                uses.push(own);
+            } else {
+                uses.push(self.scratch_use(mir::Ty::Unit));
+                inner.push((local, own));
+            }
+        }
+        for place in &self.function.flagged() {
+            uses.push(x.call("a_flag", &[self.local(self.function.places().root(*place))]));
+        }
+        uses.extend_from_slice(&[x.library("an_address"), x.library("an_address")]);
+        let tag = self.tag_type();
+        uses.push(x.call("a_scratch", &[x.library("ty_usize")]));
+        uses.push(x.call("a_value", &[x.number(self.type_number(&tag))]));
+        let unit = self.scalar_type(Scalar::Unit);
+        uses.push(x.call("a_value", &[x.number(self.type_number(&unit))]));
+        uses.push(x.call(
+            "a_scratch",
+            &[self.import(&quote::constructor("raw_pointer"), &[])],
+        ));
+        uses.extend_from_slice(&[x.library("an_address"), x.library("an_address")]);
+        if let Some(future) = self.future {
+            let poll = self.plain_type(future.coroutine.poll());
+            uses.push(x.call("a_value", &[x.number(self.type_number(&poll))]));
+        }
+
+        inner.sort_by_key(|it| it.0);
+        for (_, own) in &inner {
+            uses.push(*own);
+        }
+        uses
+    }
+
+    fn use_of(&mut self, variable: Variable<'a>) -> Expr<'a> {
+        let (x, ty) = (self.exprs, self.variable_type(variable, &[]));
+        let is_address = matches!(
+            self.head_of(self.function.places().of(variable)),
+            Head::Reference(Access::Pinned | Access::Owning | Access::OwningPinned)
+        );
+        if is_address || !self.is_in_local(variable) {
+            return x.library("an_address");
+        }
+        if self.is_visible(&ty) {
+            return x.call("a_value", &[x.number(self.type_number(&ty))]);
+        }
+
+        let lowered = match self.function.declaration(variable).ty.named_type() {
+            Some(it) => self.ty_here(it),
+            None => None,
+        };
+        match lowered {
+            Some(mir::Ty::NonNull) => x.library("an_address"),
+            other => self.scratch_use(other.unwrap_or(mir::Ty::Unit)),
+        }
+    }
+
+    fn scratch_use(&self, ty: mir::Ty) -> Expr<'a> {
+        self.exprs
+            .call("a_scratch", &[self.import(&quote::quote_ty(ty), &[])])
+    }
+}

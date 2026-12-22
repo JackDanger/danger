@@ -1,0 +1,603 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! States a crate's items.
+
+pub(crate) mod accounting;
+pub(crate) mod confinement;
+pub(crate) mod metavariables;
+pub(crate) mod unsupported;
+pub(crate) mod validating;
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.prover.specs.Internal.Files use AreIn };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::closures::returned::{Hidden, Returning};
+use crate::constants::Valued;
+use crate::contracts::{futures, owed};
+use crate::generated::SolvedItem;
+use crate::headers::unsupported::Unsupported;
+use crate::headers::validating::{Validation, validate};
+use crate::{Computed, Contracts, Crate, Error, closures, constants};
+use antt::Location;
+use base::{ItemId, Name, Span, checked};
+use codegen::Unit;
+use mir::{Declaration, PackedDeclaration};
+use pool::Pool;
+use resolve::Definitions;
+use statements::{Located, Mentions, Stated, Summaries};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{ClosedItems, Earlier, Flaw, ItemKind, ItemRef, KindRef};
+
+#[derive(Drop)]
+pub struct Headers {
+    pub definitions: Definitions,
+    /// Of this crate and those below it, like `unstated`.
+    pub summaries: Summaries,
+    pub unstated: BTreeSet<ItemId>,
+    /// Each of these is in `unstated` too.
+    pub unsupported: Unsupported,
+    pub locations: BTreeMap<ItemId, Location>,
+    pub valued: Valued,
+    /// The private constants that are stated as functions. Only a use asks for their proofs.
+    pub private_constants: BTreeSet<ItemId>,
+    /// The crate's statics, with one for each constant that isn't a scalar.
+    pub statics: BTreeMap<ItemId, PackedDeclaration>,
+    /// The items when they were first closed.
+    pub earlier: Earlier,
+}
+
+/// `definitions` is what `source` resolved to, and `whole` is its MIR. `solved` has at least each body with a future
+/// or an `impl Trait` as its result.
+pub fn state(
+    source: &Crate<'_>,
+    mut definitions: Definitions,
+    hidden: &Hidden,
+    whole: &Unit,
+    below: &[Contracts],
+    specs: &[antt::File],
+    solved: &[SolvedItem<'_>],
+    pool: &Pool,
+) -> Result<(Headers, Stated, Validation), Vec<Error>>
+    ensures { IfOk result λ it. AreIn source.now it.0.locations }
+    panics_only_if { AnttMayPanic }
+{
+    crate::contracts::owed::check_spec_paths(specs)?;
+    let mut private_constants = BTreeSet::new();
+    for function in constants::plain_functions(definitions.items())? {
+        if !function.is_public()
+            && let Some(ItemKind::Const(_)) = definitions.items().find(function.id()).map(|it| it.kind())
+        {
+            private_constants.insert(function.id());
+        }
+        definitions.items_mut().insert(function);
+    }
+
+    let returning = hidden.settle(source, solved, &mut definitions)?;
+
+    let (mut summaries, mut unstated) = load(source.name, below);
+    constants::integers::find(&definitions, specs, below, &mut summaries);
+    if solved.iter().any(|it| futures::has_any(it)) {
+        for (id, rule) in futures::find_rules(&mut definitions, solved, load(source.name, below).0)?
+        {
+            match rule {
+                Ok(rule) => summaries.insert_marker_rule(id, rule),
+                Err(error) => summaries.insert_failure(id, error),
+            }
+        }
+    }
+
+    // Marked as closed, they aren't all read again for each item that asks whether bounds have traits.
+    close(&mut definitions)?;
+    let (items, earlier) = close_first(&definitions)?;
+    let mut written = source.items();
+    written.retain(|it| !hidden.has(it.id));
+    for file in specs {
+        if file.path() == crate::contracts::owed::TABLE {
+            let Some(table) = statements::read_allowances(file.text()) else {
+                let error = statements::Error::UnclearAllowances;
+                return Err(vec![Error::Statement(file.location(), error)]);
+            };
+            summaries.insert(ItemId::root(source.name), table);
+        }
+    }
+
+    let specified = owed::specified(source.name, specs, below);
+    summaries.specified = specified.clone();
+
+    let mark = |name: &str| crate_attribute(source.file(0)?.parsed().file(), name);
+    let marks = statements::Marks {
+        is_total: mark("total").is_some_and(|it| it.arguments().is_empty()),
+        derives_are_total: mark("total").is_some(),
+        never_panics: mark("never_panics").is_some(),
+        is_unconfined: definitions.is_unconfined(),
+    };
+
+    let Some(uses) = uses_of(&definitions, &written) else {
+        return Err(vec![Error::ResolverBug(base::Name::new(source.name))]);
+    };
+    let mut own = located(
+        items,
+        &written,
+        marks,
+        &source.computed,
+        &summaries,
+        below,
+        &uses,
+    )?;
+    for it in &own {
+        if let Some(declared) = it.item.get().defines() {
+            check_marks(it, summaries.find(declared), marks)?;
+            check_allowance(it, declared, &summaries)?;
+            unstated.insert(it.item.id());
+            for contracts in below {
+                contracts.load_spec(declared, &mut summaries);
+            }
+        }
+    }
+    crate::contracts::owed::check_listed_paths(specs, &without_the_allocator(&own))?;
+    let mut stated = statements::state_crate(
+        definitions.krate(),
+        &own,
+        &mentions_in(items, whole, &own, below),
+        marks,
+        &mut summaries,
+        pool,
+    );
+    let mut unsupported = Unsupported::below(items.get(), source.name, below);
+    leave_out(
+        source.name,
+        &mut own,
+        &summaries,
+        &mut unsupported,
+        &mut stated,
+        pool,
+    );
+    own.retain(|it| it.item.get().defines().is_none());
+    for number in 0..source.file_count() {
+        if let Some(origin) = source.origin_of(number) {
+            stated
+                .declared
+                .inherit_imports(number, origin)
+                .map_err(refused)?;
+        }
+        let file = source.file_at(number).parsed().file();
+        stated.declared.add_imports(number, file).map_err(refused)?;
+    }
+
+    let mut locations = source.no_locations();
+    for found in &written {
+        add_location(source, items, found, &mut locations);
+    }
+    for Returning { position, levels } in &returning {
+        let it = solved.get(*position).ok_or_else(crate::error::ill_formed)?;
+        let (known, all) = (&mut summaries, &mut stated);
+        let ids = closures::state_returned(
+            source,
+            items,
+            it,
+            levels,
+            &mut locations,
+            known,
+            &mut unsupported,
+            all,
+        )?;
+        add_beside(it, &ids, &mut own)?;
+    }
+
+    for (id, _, _) in &stated.errors {
+        unstated.insert(*id);
+    }
+    unstated.extend(unsupported.ids());
+
+    // Nobody asked for these, so they are an error only where they are used.
+    let spare = unstated_twins(definitions.items(), &own, &unstated);
+    stated.errors.retain(|it| !spare.contains(&it.0));
+    own.retain(|it| !spare.contains(&it.item.id()));
+    unstated.extend(spare);
+
+    let mut validation = validate(
+        definitions.krate(),
+        &own,
+        marks,
+        &specified,
+        &summaries,
+        below,
+        specs,
+        stated.declared.imports(),
+        pool,
+    );
+    drop(own);
+
+    metavariables::bind_on(source, &mut stated.values, pool);
+    metavariables::bind_on(source, &mut stated.contracts, pool);
+    metavariables::bind_on(source, &mut stated.private_contracts, pool);
+    metavariables::bind_on(source, &mut validation.descriptions, pool);
+    metavariables::bind_on(source, &mut validation.checks, pool);
+    metavariables::bind_in(source, validation.assembly.goals_mut());
+
+    let mut headers = Headers {
+        definitions,
+        summaries,
+        unstated,
+        unsupported,
+        locations,
+        valued: Valued::new(),
+        private_constants,
+        statics: source.computed.with_those_of(&[]),
+        earlier,
+    };
+    constants::state(&mut headers, &source.computed, below, &mut stated)?;
+    constants::scalars::refuse_hidden(source, specs, &headers)?;
+    constants::scalars::state_for_source(
+        source,
+        stated.declared.imports(),
+        &headers,
+        &mut stated.values,
+    );
+    close(&mut headers.definitions)?;
+    Ok((headers, stated, validation))
+}
+
+#[never_panics]
+fn refused((location, error): (Location, statements::Error)) -> Vec<Error> {
+    vec![Error::Statement(location, error)]
+}
+
+/// Removes the unsupported items from `own`. If any statement may cite one, it states the rest again.
+fn leave_out(
+    krate: &str,
+    own: &mut Vec<Located<'_>>,
+    summaries: &Summaries,
+    unsupported: &mut Unsupported,
+    stated: &mut Stated,
+    pool: &Pool,
+)
+    panics_only_if { AnttMayPanic }
+{
+    let Some(first) = own.first().copied() else {
+        return;
+    };
+    let was_needed = unsupported.add_crate(first.item.items().get(), own, stated);
+    let (found, mut removed) = (&*unsupported, own.clone());
+    own.retain(|it| !found.has(it.item.id()));
+    if !was_needed {
+        return;
+    }
+
+    // Their other errors may come from what is missing.
+    let mut errors = stated.errors.clone();
+    errors.retain(|it| found.has(it.0) && matches!(it.2, statements::Error::Unsupported(_)));
+    let reading_ends = stated.reading_ends.clone();
+    *stated = statements::state_items(krate, own, stated.marks, reading_ends, summaries, pool);
+    stated.errors.append(&mut errors);
+
+    // The order of thread locals still counts them.
+    removed.retain(|it| found.has(it.item.id()));
+    for it in &removed {
+        statements::state_stage(it.item, it.uses, stated);
+    }
+}
+
+/// A returned closure's items have their function's syntax.
+#[never_panics]
+fn add_beside(
+    solved: &SolvedItem<'_>,
+    ids: &[ItemId],
+    own: &mut Vec<Located<'_>>,
+) -> Result<(), Vec<Error>> {
+    if let Some((function, _)) = solved.item.bodies().first()
+        && let Some(outer) = own.iter().find(|it| it.item.id() == *function).copied()
+    {
+        for &id in ids {
+            let item = listed(outer.item.items(), id)?;
+            own.push(Located { item, ..outer });
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn load(krate: &str, below: &[Contracts]) -> (Summaries, BTreeSet<ItemId>) {
+    let (mut summaries, mut unstated) = (Summaries::new(), BTreeSet::new());
+    for contracts in below {
+        contracts.load(krate, &mut summaries, &mut unstated);
+    }
+    (summaries, unstated)
+}
+
+/// Each derived impl of a twin that lacks a statement in any part, with its methods.
+#[never_panics]
+pub fn unstated_twins(
+    items: &types::Items,
+    own: &[Located<'_>],
+    unstated: &BTreeSet<ItemId>,
+) -> Vec<ItemId> {
+    let mut found = Vec::new();
+    for it in own {
+        if let KindRef::Impl(derived) = it.item.kind()
+            && items.is_derived_twin(it.item.id())
+        {
+            let mut parts = derived.get().members().to_vec();
+            parts.append(&mut items.inherited_methods(it.item.id()));
+            parts.push(it.item.id());
+            if parts.iter().any(|id| unstated.contains(id)) {
+                found.append(&mut parts);
+            }
+        }
+    }
+    found
+}
+
+#[never_panics]
+fn mentions_in(
+    items: ClosedItems<'_>,
+    whole: &Unit,
+    own: &[Located<'_>],
+    below: &[Contracts],
+) -> Mentions {
+    let mut mentions = BTreeMap::new();
+    for it in own {
+        let (id, mut named) = (it.item.id(), Vec::new());
+        goals::in_shared_method(it.item.items().get(), id, &mut named);
+        if !named.is_empty() {
+            mentions.insert(id, named);
+        }
+    }
+    for it in whole.functions() {
+        if items
+            .find(it.id())
+            .is_some_and(|item| item.get().is_linked())
+        {
+            continue;
+        }
+        let mut named = Vec::new();
+        goals::in_function(it.item().get(), &mut named);
+        mentions.insert(it.id(), named);
+    }
+
+    add_impls(whole, &mut mentions);
+    for contracts in below {
+        add_impls(contracts.declarations(), &mut mentions);
+    }
+    mentions
+}
+
+#[never_panics]
+fn add_impls(unit: &Unit, mentions: &mut Mentions) {
+    for it in unit.declarations() {
+        if let Declaration::Impl(implementation) = it.item().get() {
+            let mut named = Vec::new();
+            goals::in_impl(implementation, &mut named);
+            mentions.insert(it.id(), named);
+        }
+    }
+}
+
+#[never_panics]
+fn add_location(
+    source: &Crate<'_>,
+    items: ClosedItems<'_>,
+    found: &resolve::Location<'_>,
+    locations: &mut BTreeMap<ItemId, Location>,
+)
+    requires all { AreIn source.now locations.old }
+    requires file { found.now.file < length source.now.files }
+    ensures { AreIn source.now locations.new }
+{
+    let file = checked::to_u32(found.file);
+    let start = start_of_derive(items, found.id, found.item).unwrap_or(found.item.span().start());
+    source.add_to(
+        locations,
+        found.id,
+        Location::new(file, Span::new(start, 0)),
+    );
+}
+
+#[never_panics]
+fn uses_of<'a>(
+    definitions: &'a Definitions,
+    written: &'a [resolve::Location<'a>],
+) -> Option<Vec<Vec<ItemId>>> {
+    let mut all = Vec::new();
+    for it in written {
+        all.push(resolve::declared_uses(definitions, it.id, it.item)?);
+    }
+    Some(all)
+}
+
+/// A definition has the declared contract, which the crate's own marks can't add to.
+#[never_panics]
+fn check_marks(
+    definition: &Located<'_>,
+    declared: Option<&statements::Summary>,
+    marks: statements::Marks,
+) -> Result<(), Vec<Error>> {
+    let KindRef::Function(_) = definition.item.kind() else {
+        return Ok(());
+    };
+    let mark = match declared {
+        Some(it) if marks.is_total && !it.is_marked_total => "total",
+        Some(it) if marks.never_panics && !it.never_panics => "never_panics",
+        _ => return Ok(()),
+    };
+    let at = Location::new(definition.file, definition.syntax.span());
+    let text = format!("this crate is marked `{mark}`, but the function that this defines isn't");
+    Err(vec![Error::NoRule(at, text)])
+}
+
+/// A definition can't do more than its own crate's table allows. The allocator's are exempt, since the compiler
+/// writes them into each program.
+#[never_panics]
+fn check_allowance(
+    definition: &Located<'_>,
+    declared: ItemId,
+    summaries: &Summaries,
+) -> Result<(), Vec<Error>> {
+    let (KindRef::Function(function), Some(summary)) = (
+        definition.item.kind(),
+        summaries.find(declared),
+    ) else {
+        return Ok(());
+    };
+    let listed = statements::listed_text(summaries, function);
+    let allowed = statements::allowance_text(summary);
+    if is_of_allocator(definition)
+        || statements::allows_as_much(listed, allowed)
+        || statements::does_nothing(summary)
+    {
+        return Ok(());
+    }
+
+    let at = Location::new(definition.file, definition.syntax.span());
+    let text = format!(
+        "specs/Allows.antt limits this to `{}`, but the function that it defines has `{}`; move it to a module that the table gives as much",
+        listed.trim(),
+        allowed.trim()
+    );
+    Err(vec![Error::NoRule(at, text)])
+}
+
+#[never_panics]
+fn is_of_allocator(located: &Located<'_>) -> bool {
+    let Some(declared) = located.item.get().defines() else {
+        return false;
+    };
+    matches!(located.item.items().get().find(declared), Some(it) if it.krate() == "global")
+}
+
+#[never_panics]
+fn without_the_allocator<'a>(own: &[Located<'a>]) -> Vec<Located<'a>> {
+    let mut rest = own.to_vec();
+    rest.retain(|it| !is_of_allocator(it));
+    rest
+}
+
+#[never_panics]
+fn located<'a>(
+    items: ClosedItems<'a>,
+    written: &'a [resolve::Location<'a>],
+    marks: statements::Marks,
+    computed: &Computed,
+    summaries: &Summaries,
+    below: &[Contracts],
+    uses: &'a [Vec<ItemId>],
+) -> Result<Vec<Located<'a>>, Vec<Error>> {
+    let mut all = Vec::new();
+    for (it, uses) in written.iter().zip(uses) {
+        all.push(Located {
+            item: listed(items, it.id)?,
+            syntax: it.item,
+            file: base::checked::to_u32(it.file),
+            uses,
+            names_unconfined: false,
+        });
+    }
+
+    if marks.is_unconfined {
+        return Ok(all);
+    }
+    Ok(confinement::infer(&all, computed, summaries, below))
+}
+
+/// An item that an earlier pass names. Only a bug of that pass makes this fail.
+#[never_panics]
+pub fn listed<'a>(items: ClosedItems<'a>, id: ItemId) -> Result<ItemRef<'a>, Vec<Error>> {
+    items.find(id).ok_or_else(|| ill_formed("?"))
+}
+
+#[never_panics]
+pub fn ill_formed(item: &str) -> Vec<Error> {
+    vec![Error::ResolverBug(Name::new(item))]
+}
+
+#[never_panics]
+pub fn closed_items<'a>(
+    definitions: &'a Definitions,
+    earlier: &Earlier,
+) -> Result<ClosedItems<'a>, Vec<Error>> {
+    ClosedItems::again(definitions.items(), earlier).map_err(|(id, flaw)| explain(
+        definitions,
+        id,
+        flaw,
+    ))
+}
+
+#[never_panics]
+pub fn close_first<'a>(
+    definitions: &'a Definitions,
+) -> Result<(ClosedItems<'a>, Earlier), Vec<Error>> {
+    ClosedItems::first(definitions.items()).map_err(|(id, flaw)| explain(definitions, id, flaw))
+}
+
+/// Lowering takes only items that are marked as closed, which a change undoes.
+#[never_panics]
+pub fn close(definitions: &mut Definitions) -> Result<(), Vec<Error>> {
+    match definitions.items_mut().close() {
+        Ok(()) => Ok(()),
+        Err((id, flaw)) => Err(explain(definitions, id, flaw)),
+    }
+}
+
+#[never_panics]
+fn explain(definitions: &Definitions, id: ItemId, flaw: Flaw) -> Vec<Error> {
+    let item = definitions.items().find(id);
+    let name = Name::new(item.map_or("?", |it| it.path().as_str()));
+    vec![match flaw {
+        Flaw::WrongKind(lang) => Error::WrongLangItem(name, lang.name()),
+        Flaw::Dangling | Flaw::IllKinded if definitions.is_local(id) => Error::ResolverBug(name),
+        Flaw::Dangling | Flaw::IllKinded => Error::DamagedInterface(name),
+    }]
+}
+
+#[never_panics]
+pub fn crate_attribute<'a>(
+    root: &'a syntax::File<'_>,
+    name: &str,
+) -> Option<syntax::Attribute<'a>> {
+    let items = root.items();
+    for index in 0..items.len() {
+        if let syntax::ItemKind::InnerAttribute(attribute) = items.element(index).kind()
+            && attribute.name().as_str() == name
+        {
+            return Some(attribute);
+        }
+    }
+    None
+}
+
+/// A derived method is where its trait is named. antt's errors tell functions apart only by location.
+#[never_panics]
+fn start_of_derive(items: ClosedItems<'_>, id: ItemId, written: syntax::Item<'_>) -> Option<u32> {
+    let types::KindRef::Function(function) = items.find(id)?.kind() else {
+        return None;
+    };
+    let types::OwnerRef::Impl(owner) = function.owner() else {
+        return None;
+    };
+
+    let (name, attributes) = (owner.trait_of()?.item().name(), written.attributes());
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        let arguments = attribute.arguments();
+        for position in 0..arguments.len() {
+            if attribute.name().as_str() == "derive"
+                && let syntax::ExprKind::Path(path) = arguments.element(position).kind()
+                && ends_in(path, name)
+            {
+                return Some(path.span().start());
+            }
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn ends_in(path: syntax::Path<'_>, name: &str) -> bool {
+    let (segments, mut is_last) = (path.segments(), false);
+    for index in 0..segments.len() {
+        is_last = segments.element(index).name().as_str() == name;
+    }
+    is_last
+}

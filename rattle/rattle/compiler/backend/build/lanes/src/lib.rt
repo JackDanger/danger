@@ -1,0 +1,57 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiles a program's items on several threads, with a backend that the caller supplies.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+pub mod context;
+mod pieces;
+mod queue;
+
+use codegen::{Named, Unit};
+use mir::PackedFunction;
+pub use pieces::{each_crate, whole_program, with_wanted};
+use std::sync::Arc;
+
+/// Lookups within a piece are linear.
+const ITEMS_PER_PART: usize = 64;
+
+/// A part ends once its functions have this many bytes of MIR, so that threads can share a few large
+/// functions. It doesn't depend on the number of threads, since the code follows the parts.
+const BYTES_PER_PART: usize = 16384;
+
+pub fn parts_of(crates: &[Unit]) -> Vec<Arc<Unit>> {
+    let mut parts = Vec::new();
+    for unit in crates {
+        split(unit, ITEMS_PER_PART, &mut parts);
+    }
+    parts
+}
+
+/// A mistake here only makes the last step fail.
+pub fn split(unit: &Unit, items_per_part: usize, parts: &mut Vec<Arc<Unit>>) {
+    let (mut functions, mut size) = (Vec::new(), 0usize);
+    'functions: for named in unit.functions() {
+        functions.push(named.clone());
+        size = size.saturating_add(size_of_code(named));
+        if functions.len() >= items_per_part || size >= BYTES_PER_PART {
+            parts.push(Arc::new(Unit::new(std::mem::take(&mut functions), Vec::new())));
+            size = 0;
+        }
+    }
+    if !functions.is_empty() {
+        parts.push(Arc::new(Unit::new(functions, Vec::new())));
+    }
+
+    'declarations: for some in parallel::pieces(unit.declarations(), items_per_part) {
+        parts.push(Arc::new(Unit::new(Vec::new(), some.to_vec())));
+    }
+}
+
+/// Stands for the time that a function takes to compile.
+fn size_of_code(named: &Named<PackedFunction>) -> usize {
+    named.item().get().body.byte_len()
+}

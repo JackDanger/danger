@@ -1,0 +1,547 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction makes each atomic operation.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use Allows, Suits, range_of
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use From, same_address
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, byte_count, destination, effective, execute, load, stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use
+    Bits8, Instruction, Load, Locked, LockedOp, Rax, Rdi, Rdx, Register, Rsi, Store, Width
+from Rattle.x64_refinement.specs.Internal.Frame use above
+from Rattle.x64_refinement.specs.Internal.Place use advanced
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, PublicIn, Shared, advances_reflexive,
+    advances_transitive, still_public
+from Rattle.x64_refinement.specs.Lemmas.Changes use with_others_changes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use
+    Spells, same_low_bytes, some_found, spelled_number
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use
+    IsHidden, MatchesAtomic, afresh, go_atomic, is_hidden, world_on
+from Rattle.x64_refinement.specs.Lemmas.Invariant use IsFrame, Kept, Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, word_bytes-load, word_bytes-stored
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, on_world, swap,
+    update_if
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_outside_mir
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use IsAtomic, IsShared, at_builtin, atomic_access
+from RattleFunction.Processor use Encoding, Rights, Setting
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Moves use
+    frame_after_store, from_done, loaded_from, public_is_shared, store_keeps_private
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range, read_digits, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Options use any, bind, is_some, only_if
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Byte, Pointer, Provenance, ptr, uninit
+from RattleMachine.Thread use Computation, Thread
+from RattleMachine.World use atomic_answer, may_write, needs_a_number, written
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, require, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub bind_done : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+bind_done (done a) _ gives = (a, refl, gives)
+bind_done _ _ gives = absurd (cc only gives)
+
+was_required : (holds : Bool) {it : Unit {0}} → require holds ≡ done it → holds ≡ true
+was_required true _ = refl
+was_required false gives = absurd (cc only gives)
+
+abbrev pub atomic_instruction : Ordering → AtomicOp → Width → Instruction
+atomic_instruction _ atomic_load w = Load Rax w (above Rdi 0)
+atomic_instruction order (atomic_store _) w = elim order [
+  | acquire_release ↦ Store w (above Rdi 0) Rsi
+  | seq_cst ↦ Locked LockedOp.Swap w (above Rdi 0) Rax
+]
+atomic_instruction _ (AtomicOp.update _) w = Locked LockedOp.Add w (above Rdi 0) Rax
+atomic_instruction _ (compare_exchange _ _) w = Locked LockedOp.CompareSwap w (above Rdi 0) Rdx
+atomic_instruction _ (update_if _ _) w = Locked LockedOp.CompareSwap w (above Rdi 0) Rdx
+atomic_instruction _ _ w = Locked LockedOp.Swap w (above Rdi 0) Rax
+
+abbrev pub stored_from : Ordering → Register
+stored_from acquire_release = Rsi
+stored_from seq_cst = Rax
+
+abbrev pub HasOperands : Encoding → (size : ℕ) → (Register → ℕ) → Ordering → AtomicOp → Type 0
+HasOperands _ _ _ _ atomic_load = Unit
+HasOperands Stands size register order (atomic_store new) =
+    Spells Stands size new (register (stored_from order))
+HasOperands Stands size register _ (swap new) = Spells Stands size new (register Rax)
+HasOperands Stands size register _ (AtomicOp.update change) =
+    (old : Bytes) (word : ℕ)
+    → Spells Stands size old word
+    → read_digits size old ≡ some word
+    → Spells Stands size (change old) (word + register Rax)
+HasOperands Stands size register _ (compare_exchange expected new) =
+    (register Rax % 256 ^ size ≡ expected) × Spells Stands size new (register Rdx)
+HasOperands Stands size register _ (update_if expected change) =
+    (register Rax % 256 ^ size ≡ expected)
+    × ((old : Bytes)
+        → Spells Stands size old expected
+        → Spells Stands size (change old) (register Rdx))
+
+abbrev pub has_answer : AtomicOp → Bool
+has_answer (atomic_store _) = false
+has_answer _ = true
+
+abbrev new_word : (size : ℕ) → (Register → ℕ) → Ordering → AtomicOp → (old : ℕ) → ℕ
+new_word _ _ _ atomic_load old = old
+new_word _ register order (atomic_store _) _ = register (stored_from order)
+new_word _ register _ (AtomicOp.update _) old = old + register Rax
+new_word size register _ (compare_exchange _ _) old =
+    cond (eqb old (register Rax % 256 ^ size)) (register Rdx) old
+new_word size register _ (update_if _ _) old =
+    cond (eqb old (register Rax % 256 ^ size)) (register Rdx) old
+new_word _ register _ _ _ = register Rax
+
+abbrev or_old : (old : Bytes) → Option Bytes → Bytes
+or_old old new = elim new [ some bytes ↦ bytes | none ↦ old ]
+
+mod _ (setting : Setting) (order : Ordering) (o : AtomicOp) (w : Width) (to : ℕ) (s : Core) where
+  record Does (address : ℕ) : Type 0 where
+    pub can_execute : CanExecute (atomic_instruction order o w) to s
+    pub suits :
+        Suits
+          (Rights.atomic (atomic_access setting order o false (range address (byte_count w))))
+          (atomic_instruction order o w)
+    pub access :
+        access_of (atomic_instruction order o w) s
+        ≡ some (atomic_access setting order o false (range address (byte_count w)))
+    pub has_range :
+        range_of (atomic_access setting order o false (range address (byte_count w)))
+        ≡ range address (byte_count w)
+    pub goes_on : to ≡ destination (atomic_instruction order o w) to s
+    pub keeps : (result : ℕ) (bytes : ℕ → ℕ)
+        → kept (record (execute (atomic_instruction order o w) to result s) { bytes = bytes })
+          ≡ record (kept s) { bytes = bytes }
+    pub bytes : (result : ℕ)
+        → (execute (atomic_instruction order o w) to result s).bytes
+          ≡ cond
+              (may_write o)
+              (stored
+                (byte_count w)
+                address
+                (new_word (byte_count w) s.register order o (load (byte_count w) address s.bytes))
+                s.bytes)
+              s.bytes
+    pub answer :
+        has_answer o ≡ true
+        → (result : ℕ) → MayGive (atomic_instruction order o w) s result
+        → ((execute (atomic_instruction order o w) to result s).register Rax
+            ≡ load (byte_count w) address s.bytes)
+          ⊎ ((execute (atomic_instruction order o w) to result s).register Rax % 256 ^ byte_count w
+              ≡ load (byte_count w) address s.bytes)
+
+does : (setting : Setting) (order : Ordering) (o : AtomicOp) (w : Width) (to : ℕ) (s : Core)
+    → Does setting order o w to s (effective (above Rdi 0) s)
+does _ acquire_release atomic_load w to s = record {
+  can_execute = tt;
+  suits = tt;
+  access = refl;
+  has_range = refl;
+  goes_on = refl;
+  keeps = λ _ _. refl;
+  bytes = λ _. refl;
+  answer = λ _ _ _. inl refl;
+}
+does _ seq_cst atomic_load w to s = record {
+  can_execute = tt;
+  suits = tt;
+  access = refl;
+  has_range = refl;
+  goes_on = refl;
+  keeps = λ _ _. refl;
+  bytes = λ _. refl;
+  answer = λ _ _ _. inl refl;
+}
+does _ acquire_release (atomic_store _) w to s = record {
+  can_execute = tt;
+  suits = tt;
+  access = refl;
+  has_range = refl;
+  goes_on = refl;
+  keeps = λ _ _. refl;
+  bytes = λ _. refl;
+  answer = λ wrong. absurd (cc only wrong);
+}
+does _ _ _ w to s = record {
+  can_execute = tt;
+  suits = tt;
+  access = refl;
+  has_range = refl;
+  goes_on = refl;
+  keeps = λ _ _. refl;
+  bytes = λ _. refl;
+  answer = λ _ _ gives. inr gives;
+}
+
+mod _ (w : Width) where
+  pub fits_width : (n : ℕ) → n < 256 ^ byte_count w → n % 256 ^ byte_count w ≡ n
+  fits_width n = elim w as (λ it. n < 256 ^ byte_count it → n % 256 ^ byte_count it ≡ n) [
+    | Bits8 ↦ λ small. omega only small
+    | _ ↦ λ small. omega only small
+  ]
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (w : Width) (register : Register → ℕ)
+    (old : Bytes) (word : ℕ) (is_small : word < 256 ^ byte_count w)
+    (spells : Spells (Encodes Describes memory) (byte_count w) old word) where
+  is_old :
+      is_some (read_number little_endian (byte_count w) old) ≡ true
+      → read_number little_endian (byte_count w) old ≡ some word
+  is_old is_number =
+      let (n, found) = some_found (read_number little_endian (byte_count w) old) is_number in
+      found
+      ∙ ap some (
+          sym (spelled_number Describes memory (byte_count w) old word n spells found)
+          ∙ fits_width w word is_small)
+
+  spells_new : (order : Ordering) (o : AtomicOp)
+      → HasOperands (Encodes Describes memory) (byte_count w) register order o
+      → not (needs_a_number o) || is_some (read_number little_endian (byte_count w) old) ≡ true
+      → Spells
+          (Encodes Describes memory)
+          (byte_count w)
+          (or_old old (written little_endian o (byte_count w) old))
+          (new_word (byte_count w) register order o word)
+  spells_new _ (atomic_store _) operands _ = operands
+  spells_new _ atomic_load _ _ = spells
+  spells_new _ (swap _) operands _ = operands
+  spells_new _ (AtomicOp.update _) adds is_number = adds old word spells (is_old is_number)
+  spells_new _ (update_if expected change) (expects, is_right) is_number =
+      by_test (eqb word expected)
+        (λ matches.
+          let same : word ≡ expected = grind_qf only matches in
+          rw (is_old is_number, expects, matches)
+            (is_right old
+              (subst (Spells (Encodes Describes memory) (byte_count w) old) same spells)))
+        λ differs. rw (is_old is_number, expects, differs) spells
+  spells_new _ (compare_exchange expected new) operands is_number =
+      subst⁻¹
+        (λ found.
+          Spells (Encodes Describes memory) (byte_count w)
+            (or_old old (bind found λ n. only_if (eqb n expected) new))
+            (cond (eqb word (register Rax % 256 ^ byte_count w)) (register Rdx) word))
+        (is_old is_number)
+        (subst⁻¹
+          (λ n.
+            Spells (Encodes Describes memory) (byte_count w)
+              (or_old old (only_if (eqb word expected) new))
+              (cond (eqb word n) (register Rdx) word))
+          operands.0
+          (elim (eqb word expected)
+            as (λ b.
+              Spells (Encodes Describes memory) (byte_count w) (or_old old (only_if b new))
+                (cond b (register Rdx) word)) [ true ↦ operands.1 | false ↦ spells ]))
+
+mod _ {linked : Linked} {this : Activation linked} where
+  pub still_stands : {old new : Shared}
+      → Advances this old new
+      → (it : Byte) (n : ℕ) → Encodes (DescribedIn this old.tables) old.memory it n
+      → Encodes (DescribedIn this new.tables) new.memory it n
+  still_stands _ uninit _ _ = tt
+  still_stands advances (Byte.byte _ it) _ stands = (stands.0, still_public advances it stands.1)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes)
+    (well_formed : IsWellFormed this.host.setting shared.memory bytes) (pointer : Pointer)
+    (is_shared : IsShared shared.memory pointer) (size : ℕ)
+    (is_word : (0 < size) × (size ≤ 8)) where
+  pub old_bytes : (old : Bytes)
+      → load_bytes shared.memory pointer size size ≡ done old
+      → (pointer.address % size ≡ 0)
+        × IsUserAddress (pointer.address + size)
+        × Spells
+            (Encodes (DescribedIn this shared.tables) shared.memory)
+            size old
+            (load size pointer.address bytes)
+  old_bytes old loaded =
+      let (_, is_aligned, _) = bind_done (require (eqb (pointer.address % size) 0)) _ loaded in
+      let found = loaded_from shared.memory pointer size size old is_shared loaded in
+      let (first_id, first, _, has_first, starts, _) = found 0 is_word.0 in
+      let is_mapped = well_formed.is_mapped (pointer.address + 0) (
+        ap
+          (λ b.
+            b
+            || in_range this.host.setting.stack (pointer.address + 0)
+            || is_outside_mir this.host.setting (pointer.address + 0))
+          (any_at (has_byte (pointer.address + 0)) shared.memory first_id first has_first
+            starts)) in
+      (grind_qf only (was_required _ is_aligned), omega only (is_mapped.1, is_word),
+        λ i inside.
+          let (id, part, _, has_part, covers, is_byte) = found i inside in
+          let is_small : bytes (pointer.address + i) % 256 ≡ bytes (pointer.address + i) =
+            omega only (well_formed.has_bytes (pointer.address + i)) in
+          subst
+            (λ it.
+              Encodes (DescribedIn this shared.tables) shared.memory it
+                (word_bytes (load size pointer.address bytes) i))
+            is_byte
+            (subst⁻¹
+              (Encodes (DescribedIn this shared.tables) shared.memory
+                (part.contents (pointer.address + i)))
+              (word_bytes-load size pointer.address i bytes inside ∙ is_small)
+              (frame.in_frame.agree id part (pointer.address + i) has_part covers)))
+
+  pub after_update : (changes : Bool) (new : Bytes) (word : ℕ) (memory : Memory)
+      → cond changes (store_bytes shared.memory pointer size size new) (done shared.memory)
+        ≡ done memory
+      → Spells (Encodes (DescribedIn this shared.tables) shared.memory) size new word
+      → Advances this shared (record shared { memory = memory })
+        × IsHidden scope memory
+        × IsFrame scope locals
+            (record shared { memory = memory })
+            (cond changes (stored size pointer.address word bytes) bytes)
+  after_update false _ _ memory same _ =
+      subst
+        (λ it.
+          Advances this shared (record shared { memory = it })
+          × IsHidden scope it
+          × IsFrame scope locals (record shared { memory = it }) bytes)
+        (from_done _ _ same) (advances_reflexive, is_hidden frame well_formed, frame)
+  after_update true new word memory stores spells =
+      let changed = stored size pointer.address word bytes in
+      let elsewhere : (a : ℕ)
+          → in_range (range pointer.address size) a ≡ false
+          → changed a ≡ bytes a =
+        λ a outside.
+          (stored_writes size pointer.address word bytes).keeps a (grind_qf only outside) in
+      let (in_frame, grows, covers) =
+        frame_after_store frame.in_frame well_formed pointer size size new memory changed is_shared
+          is_word.0 stores
+          (λ a inside.
+            let place : (a - pointer.address < size)
+                × (a ≡ pointer.address + (a - pointer.address)) =
+              grind_qf only inside in
+            subst⁻¹
+              (Encodes (DescribedIn this shared.tables) shared.memory (new (a - pointer.address)))
+              (ap changed place.1 ∙ word_bytes-stored size pointer.address word _ bytes place.0)
+              (spells _ place.0))
+          elsewhere in
+      let same_private =
+        store_keeps_private this.host.setting shared.memory pointer size size new memory is_word.0
+          stores in
+      let before = is_hidden frame well_formed in
+      let hidden : IsHidden scope memory = record {
+        own = λ a is_own. same_private a ∙ before.own a is_own;
+        callers = λ a is_above is_theirs. same_private a ∙ before.callers a is_above is_theirs;
+      } in
+      let advances : Advances this shared (record shared { memory = memory }) = record {
+        memory = grows;
+        tables = (advances_reflexive {this = this} {shared = shared}).tables;
+      } in
+      (advances, hidden,
+        with_others_changes frame _ changed advances in_frame no_updates λ a is_own.
+          by_test (in_range (range pointer.address size) a)
+            (λ inside.
+              let place : (a - pointer.address < size)
+                  × (a ≡ pointer.address + (a - pointer.address)) =
+                grind_qf only inside in
+              let is_covered = ap (λ it. any (has_byte it) memory) place.1 ∙ covers _ place.0 in
+              absurd (grind_qf only (is_covered, hidden.own a is_own)))
+            (elsewhere a))
+
+pub has_word_size : (w : Width) → (8 % byte_count w ≡ 0) × ((0 < byte_count w) × (byte_count w ≤ 8))
+has_word_size Bits8 = (refl, omega)
+has_word_size _ = (refl, omega)
+
+pub with_frame :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ}
+    {locals changed : Locals} {shared after : Shared} {k : Kept} {bytes : ℕ → ℕ}
+    → Ready scope rsp locals shared k
+    → IsFrame scope changed after bytes
+    → Ready scope rsp changed after (record k { bytes = bytes })
+with_frame ready frame = record {
+  frame = frame;
+  has_rsp = ready.has_rsp;
+  has_rbp = ready.has_rbp;
+  keeps_others = ready.keeps_others;
+}
+
+mod _ {linked : Linked} (this : Activation linked) (to : ℕ) (s : Core) where
+  -- The instruction found `old` at the address, and left these flags.
+  abbrev pub Found : Instruction → (address count : ℕ) (old : Bytes) → Shared → Core → Type 0
+  Found i address count old shared t =
+      (bytes : ℕ → ℕ) × (result : ℕ) × (t.flags ≡ (execute i to result
+          (record s { bytes = bytes })).flags)
+      × Spells (Encodes (DescribedIn this shared.tables) shared.memory) count old
+          (load count address bytes)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} (h : Heap) {from : ℕ} (to : ℕ)
+    {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) where
+  pub run_atomic_finding :
+      (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (w : Width)
+      (next : AtomicAnswer o → Computation)
+      → size ≡ byte_count w
+      → Is (atomic_instruction order o w) at from to
+      → Represents (PublicIn this h.shared) (s.register Rdi) (ptr pointer)
+      → ((later : Shared)
+          → Advances this h.shared later
+          → HasOperands
+              (Encodes (DescribedIn this later.tables) later.memory)
+              (byte_count w)
+              s.register order o)
+      → ((old : Bytes) (after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → (has_answer o ≡ true
+              → Spells
+                  (Encodes (DescribedIn this after.shared.tables) after.shared.memory)
+                  (byte_count w)
+                  old
+                  (t.register Rax))
+          → Found this to s
+              (atomic_instruction order o w)
+              pointer.address
+              (byte_count w)
+              old after.shared t
+          → At aim (next (atomic_answer o old)) after to t)
+      → From aim.goal
+          (world_on aim
+            (at_builtin (on_world (atomic order o pointer size)) next this.site.callers)
+            h)
+          from s
+  run_atomic_finding order o pointer size w next has_size code has_pointer has_operands rest =
+      let count = byte_count w in
+      subst⁻¹
+        (λ n.
+          From aim.goal
+            (world_on aim (at_builtin (on_world (atomic order o pointer n)) next this.site.callers)
+              h)
+            from s)
+        has_size
+        (go_atomic h {s = s} ready.frame code _
+          (atomic_access this.host.setting order o false (range pointer.address count))
+          (subst (Does this.host.setting order o w to s)
+            (let same : effective (above Rdi 0) s ≡ pointer.address =
+                omega only (has_pointer.0, has_pointer.1) in
+              same)
+            (does this.host.setting order o w to s)).suits
+          (IsAtomic.is_atomic
+            (public_is_shared (DescribedIn this h.shared.tables) h.shared.memory pointer
+              has_pointer.2)
+            (has_word_size w).0 false)
+          refl
+          λ before bytes thread memory advances frame well_formed performed.
+            let (old, loaded, checks) =
+              bind_done (load_bytes before.memory pointer count count) _ performed in
+            let (_, is_number, stores) =
+              bind_done
+                (require (not (needs_a_number o) || is_some (read_number little_endian count old)))
+                _ checks in
+            let new = or_old old (written little_endian o count old) in
+            let (changed, is_stored, ends) =
+              bind_done
+                (cond (may_write o) (store_bytes before.memory pointer count count new)
+                  (done before.memory))
+                _ stores in
+            let is_shared =
+              public_is_shared (DescribedIn this before.tables) before.memory pointer
+                (still_public advances _ has_pointer.2) in
+            let (is_aligned, is_low, spells) =
+              old_bytes frame well_formed pointer is_shared count (has_word_size w).1 old loaded in
+            let word = load count pointer.address bytes in
+            let (advanced, hidden, new_frame) =
+              after_update frame well_formed pointer is_shared count (has_word_size w).1
+                (may_write o) new (new_word count s.register order o word) changed is_stored
+                (spells_new (DescribedIn this before.tables) before.memory w s.register old word
+                  (load-lt count pointer.address bytes) spells order o
+                  (has_operands before advances) (was_required _ is_number)) in
+            let t = record s { bytes = bytes } in
+            let is_address : effective (above Rdi 0) t ≡ pointer.address =
+              omega only (has_pointer.0, has_pointer.1) in
+            let it =
+              subst (Does this.host.setting order o w to t) is_address
+                (does this.host.setting order o w to t) in
+            subst
+              (λ (pair : Thread × Memory).
+                MatchesAtomic aim scope locals (atomic_instruction order o w) to
+                  (atomic_access this.host.setting order o false (range pointer.address count)) t
+                  pair.0 (record before { memory = pair.1 }))
+              (from_done _ _ ends)
+              (record {
+                can_execute = it.can_execute;
+                is_allowed =
+                    subst⁻¹
+                      (Allows (Rights.atomic (
+                          atomic_access this.host.setting order o false
+                            (range pointer.address count))))
+                      it.access (refl,
+                        subst⁻¹ (λ (part : Range). part.start % part.size ≡ 0) it.has_range
+                          is_aligned,
+                        subst⁻¹ (λ part. IsUserAddress (end_of part)) it.has_range is_low);
+                is_hidden = hidden;
+                frame = λ result.
+                    subst⁻¹ (IsFrame scope locals (record before { memory = changed }))
+                      (it.bytes result) new_frame;
+                goes_on = λ result after last may_give advances_again last_frame.
+                    let u = record (execute (atomic_instruction order o w) to result t) {
+                      bytes = last;
+                    } in
+                    same_address it.goes_on
+                      (rest old (afresh after) u
+                        (subst⁻¹ (Ready scope scope.bottom locals after) (it.keeps result last)
+                          (with_frame ready last_frame))
+                        (λ answers i inside.
+                          let same : u.register Rax % 256 ^ count ≡ word % 256 ^ count =
+                            elim (it.answer answers result may_give) [
+                              | inl whole ↦ ap (λ n. n % 256 ^ count) whole
+                              | inr low ↦
+                                  low
+                                  ∙ sym (fits_width w word (load-lt count pointer.address bytes))
+                            ] in
+                          subst⁻¹ (Encodes (DescribedIn this after.tables) after.memory (old i))
+                            (same_low_bytes count _ word same i inside)
+                            (still_stands (advances_transitive advanced advances_again) (old i) _
+                              (spells i inside)))
+                        (bytes, result, refl,
+                          λ i inside.
+                            still_stands (advances_transitive advanced advances_again) (old i) _
+                              (spells i inside))).from;
+              }))
+
+  pub run_atomic :
+      (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (w : Width)
+      (next : AtomicAnswer o → Computation)
+      → size ≡ byte_count w
+      → Is (atomic_instruction order o w) at from to
+      → Represents (PublicIn this h.shared) (s.register Rdi) (ptr pointer)
+      → ((later : Shared)
+          → Advances this h.shared later
+          → HasOperands
+              (Encodes (DescribedIn this later.tables) later.memory)
+              (byte_count w)
+              s.register order o)
+      → ((old : Bytes) (after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → (has_answer o ≡ true
+              → Spells
+                  (Encodes (DescribedIn this after.shared.tables) after.shared.memory)
+                  (byte_count w)
+                  old
+                  (t.register Rax))
+          → At aim (next (atomic_answer o old)) after to t)
+      → From aim.goal
+          (world_on aim
+            (at_builtin (on_world (atomic order o pointer size)) next this.site.callers)
+            h)
+          from s
+  run_atomic order o pointer size w next has_size code has_pointer has_operands rest =
+      run_atomic_finding order o pointer size w next has_size code has_pointer has_operands
+        λ old after t still spells _. rest old after t still spells

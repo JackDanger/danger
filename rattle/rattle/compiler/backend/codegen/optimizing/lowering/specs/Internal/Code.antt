@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the builder has written, read off the finished graph.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Case, FnId, Label, Run
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code, end_of, line_of
+from Rattle.mid.types use
+    Block-Type as Block, Inst, Operand as Word, Otherwise, Reg-Type as Reg, Term, Test-Type as Test
+from Rattle.o3_graph.specs.Meaning use func_of
+from Rattle.o3_graph.types use Graph
+from Rattle.to_mid.specs.Internal.Temporaries use Others, count, others_of
+pub from Rattle.to_mid.specs.Internal.Temporaries use IsStart
+from Rattle.to_mid.types use builder-Builder as Builder
+from native.List use get_elem?, get_or, length, set
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub block_at : Graph → Label → Option Code
+block_at graph label = get_elem? (MidGraph.graph (func_of graph)).blocks label.id
+
+abbrev pub prefixed : Graph → List Inst → Code → Code
+prefixed graph instructions code = (map (line_of (func_of graph)) instructions ++ code.0, code.1)
+
+abbrev pub jump_to : Label → Code
+jump_to label = ([], MidGraph.jump label.id)
+
+pub record OthersLeadTo (graph : Graph) (others : Others) : Type 0 where
+  pub results : IsStart others.results graph.results
+  pub callees : IsStart others.callees graph.callees
+  pub is_accepted : others.declined ≡ None
+  pub locations : IsStart others.locations graph.locations
+  pub symbols : IsStart others.symbols graph.symbols
+  pub area : others.area ≤ graph.area
+  pub depth : others.depth ≤ graph.area
+
+-- The builder goes on to make this graph, in which `code` is the rest of its current block.
+pub record Before (graph : Graph) (builder : Builder) (code : Code) : Type 0 where
+  pub instructions : IsStart builder.graph.instructions graph.instructions
+  pub operands : IsStart builder.graph.operands graph.operands
+  pub cases : IsStart builder.graph.cases graph.cases
+  pub others : OthersLeadTo graph (others_of builder)
+  pub ended : (label : ℕ) (block : Block)
+      → get_or builder.ended label false ≡ true
+      → get_elem? builder.graph.blocks label ≡ some block
+      → get_elem? graph.blocks label ≡ some block
+  pub current : (label : Label)
+      → builder.block ≡ Some label
+      → block_at graph label ≡ some (prefixed graph builder.pending code)
+
+pub record HasFinished (old new : Builder) (label : Label) (term : Term) : Type 0 where
+  pub run : Run
+  pub blocks :
+      new.graph.blocks ≡ set old.graph.blocks label.id (record { insts = run; term = term })
+  pub ended : new.ended ≡ set old.ended label.id true
+  pub instructions : new.graph.instructions ≡ old.graph.instructions ++ old.pending
+  pub is_run : (run.first ≡ length old.graph.instructions) × (run.len ≡ length old.pending)
+  pub is_new : get_or old.ended label.id false ≡ false
+  pub is_inside : (label.id < length old.graph.blocks) × (label.id < length old.ended)
+  pub operands : new.graph.operands ≡ old.graph.operands
+  pub cases : new.graph.cases ≡ old.graph.cases
+  pub others : others_of new ≡ others_of old
+  pub same_count : count new ≡ count old
+
+-- A claim about the code between two points, each given by the rest of its block.
+abbrev pub Fragment : Type 1
+Fragment = Graph → (from to : Code) → Type 0
+
+pub record Writes (old new : Builder) (Written : Fragment) : Type 0 where
+  pub grows : count old ≤ count new
+  pub keeps : IsStart old.pieces new.pieces × (new.depth ≡ old.depth)
+  pub back : (graph : Graph) (to : Code)
+      → Before graph new to
+      → (from : Code) × Before graph old from × Written graph from to
+
+infixl 30 ◌▹◌
+abbrev pub ◌▹◌ : Fragment → Fragment → Fragment
+(First ▹ Second) graph from to = (middle : Code) × First graph from middle × Second graph middle to
+
+abbrev pub Nothing : Fragment
+Nothing _ from to = from ≡ to
+
+abbrev pub Instructions : List Inst → Fragment
+Instructions instructions graph from to = from ≡ prefixed graph instructions to
+
+abbrev pub EndsWith : Term → Fragment
+EndsWith term graph from _ = from ≡ ([], end_of (func_of graph) term)
+
+abbrev pub Binds : Label → Fragment
+Binds label graph from to = (from ≡ jump_to label) × (block_at graph label ≡ some to)
+
+abbrev pub SkipsUnless : Test → Label → Fragment
+SkipsUnless test otherwise graph from to =
+    (next : Label) × (from ≡ ([], MidGraph.branch test next.id otherwise.id))
+    × (block_at graph next ≡ some to)
+
+abbrev pub bare_call : FnId → Inst
+bare_call callee = Inst.Call callee (record { first = 0; len = 0 }) (record { first = 0; len = 0 })
+
+abbrev pub or_stuck : Otherwise → Option ℕ
+or_stuck Otherwise.Stuck = none
+or_stuck (Otherwise.Goto label) = some label.id
+
+abbrev pub switch_on : (register : ℕ) → List Case → Otherwise → Code
+switch_on register cases default = ([],
+    MidGraph.switch register (map (λ (it : Case). (it.key, it.to.id)) cases) (or_stuck default))
+
+abbrev pub Switches : Reg → List Case → Otherwise → Fragment
+Switches register cases default _ from _ = from ≡ switch_on register.id cases default
+
+abbrev pub ReturnsWords : List Word → Fragment
+ReturnsWords words _ from _ = from ≡ ([], MidGraph.return words)
+
+abbrev pub ListsWords : Run → List Word → Fragment
+ListsWords run words graph from to = (from ≡ to) × (rows graph.operands run ≡ words)
+
+abbrev pub ListsRegisters : Run → List Reg → Fragment
+ListsRegisters run registers graph from to = (from ≡ to) × (rows graph.results run ≡ registers)
+
+abbrev pub calling : (callee : ℕ) → List Word → List Reg → Code → Code
+calling callee words returned code =
+    (MidGraph.call callee words (map (λ (it : Reg). it.id) returned) ∷ code.0, code.1)

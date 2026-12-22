@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that move lanes within each 128 bits, and the signs of lanes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Lemmas.Bits use nearest-eq
+from Rattle.assembly_theory.specs.Lemmas.Lanes use
+    bytes-pow, from_halves, get-listed, halves-eq, joined-eq, joined-wraps, lane-div, lane-low,
+    lanes-eq, listed, map-listed, mapped-eq, per_half
+from Rattle.assembly_theory.specs.Lemmas.Numbers use Fits, is_less, to_w
+from Rattle.assembly_theory.specs.Translation use to_blocks, to_width
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64_theory.specs.Lemmas.Packed use
+    align_law, packssdw_law, packsswb_law, packusdw_law, packuswb_law, pshufb_law, unpack_high_law,
+    unpack_low_law
+from RattleAssembly.Forms use moves_blocks
+from RattleAssembly.Operands use is_negative
+from RattleAssembly.Proofs.Bits use with_bits-suc, with_bits-zero
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lanes, lane-lt
+from RattleAssembly.State use Size, bits, bytes, joined, lane, size16, size32, size8
+use RattleAssembly.Vector as V
+from RattleDenotation.Vectors use bitmask
+from RattleLemmas.Lanes use
+    join_lanes, lanes, lanewise, saturate_signed, saturate_unsigned, sign_mask
+from RattleLemmas.Widths use w128
+from RattleLemmas.Words use sign_bit
+from native.Bool use ltb
+from native.Nat use zero-div, zero-mod
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ## One block
+
+abbrev block : V.InBlocks → (a b : ℕ) → ℕ
+block o a b =
+    joined (V.size_given o) (per_half (V.size_given o))
+      (V.in_block o (λ i. lane (V.size_taken o) i a) λ i. lane (V.size_taken o) i b)
+
+lane-zero : (k : ℕ) → lane size8 k 0 ≡ 0
+unfolding lane
+lane-zero _ = rw (zero-div, zero-mod)
+
+lane-above : (k a : ℕ) → 16 ≤ k → lane size8 k a ≡ lane size8 (k - 16) (a / 2 ^ 128)
+lane-above k a _is_above = ap (λ i. lane size8 i a) omega ∙ sym (lane-div size8 16 (k - 16) a)
+
+of_both : (k a b : ℕ)
+    → a < 2 ^ 128
+    → b < 2 ^ 128
+    → lane size8 k (a * 2 ^ 128 + b)
+      ≡ cond (ltb k 16) (lane size8 k b) (cond (ltb k 32) (lane size8 (k - 16) a) 0)
+of_both k a b _first _second =
+    by_cases (ltb k 16)
+      (λ low. rw low (sym (lane-low size8 k _ (is_less low)) ∙ ap (lane size8 k) omega))
+      λ high. rw high (
+        lane-above k _ (grind_qf only high)
+        ∙ ap (lane size8 (k - 16)) {y = a} omega
+        ∙ by_cases (ltb k 32) (λ near. rw near)
+            λ far. rw far (
+              lane-above (k - 16) a (grind_qf only far)
+              ∙ ap (lane size8 (k - 16 - 16)) omega
+              ∙ lane-zero _))
+
+upper_lanes : (size : Size) (a : ℕ)
+    → lanes 8 (to_w size) (a / 2 ^ 64)
+      ≡ listed (8 / bytes size) λ k. lane size (8 / bytes size + k) a
+upper_lanes size8 a = lanes-eq size8 8 _ ∙ λ j. listed 8 λ k. lane-div size8 8 k a j
+upper_lanes size a =
+    lanes-eq size 8 _ ∙ λ j. listed (8 / bytes size) λ k. lane-div size (8 / bytes size) k a j
+
+packs : (is_signed : Bool) (size : Size) (a b : ℕ)
+    → bits size ≤ 16
+    → let from = λ (k : ℕ).
+      cond
+        (ltb k (8 / bytes size))
+        (lane (V.twice size) k a)
+        (lane (V.twice size) (k - 8 / bytes size) b) in
+      join_lanes (to_w size) (
+        listed
+          (per_half size)
+          λ k. cond is_signed saturate_signed saturate_unsigned (to_w size) (from k))
+      ≡ block (V.pack is_signed size) a b
+packs is_signed size a b is_small =
+    joined-eq size _ _
+    ∙ joined-wraps size _ _ _ λ k _. nearest-eq is_signed size _ is_small (either _ _ _)
+  where
+    either : (it : Bool) (i j : ℕ)
+        → Fits (V.twice size) (cond it (lane (V.twice size) i a) (lane (V.twice size) j b))
+    either true i _ = lane-lt _ i a
+    either false _ j = lane-lt _ j b
+
+block-eq : (o : V.InBlocks) (a b : ℕ)
+    → moves_blocks o ≡ true
+    → a < 2 ^ 128
+    → b < 2 ^ 128
+    → whole_val (to_blocks o) a b ≡ block o a b
+block-eq V.look_up a b _ _ _ =
+    pshufb_law a b
+    ∙ mapped-eq size8 size8 16 _ b
+    ∙ joined-cong size8 16 _ _ λ k _.
+      ap (λ n. cond (ltb (lane size8 k b) 128) n 0)
+        (rw (lanes-eq size8 16 a) (get-listed 16 (λ i. lane size8 i a) _ omega))
+block-eq (V.align skip) a b _ first second =
+    align_law skip a b first second
+    ∙ rw (← bytes-pow skip) (
+        sym (joined-lanes size8 skip 16 _)
+        ∙ joined-cong size8 16 _ _ λ k _.
+          ap (λ i. lane size8 i (a * 2 ^ 128 + b)) omega ∙ of_both (k + skip) a b first second)
+block-eq (V.interleave false size8) a b _ _ _ =
+    unpack_low_law (to_width size8) a b
+    ∙ rw (lanes-eq size8 8 a, lanes-eq size8 8 b) (joined-eq size8 16 _)
+block-eq (V.interleave false size) a b _ _ _ =
+    unpack_low_law (to_width size) a b
+    ∙ rw (lanes-eq size 8 a, lanes-eq size 8 b) (joined-eq size (per_half size) _)
+block-eq (V.interleave true size8) a b _ _ _ =
+    unpack_high_law (to_width size8) a b
+    ∙ rw (upper_lanes size8 a, upper_lanes size8 b) (joined-eq size8 16 _)
+block-eq (V.interleave true size) a b _ _ _ =
+    unpack_high_law (to_width size) a b
+    ∙ rw (upper_lanes size a, upper_lanes size b) (joined-eq size (per_half size) _)
+block-eq (V.pack false size8) a b _ _ _ =
+    packuswb_law a b ∙ rw (lanes-eq size16 16 a, lanes-eq size16 16 b) (packs false size8 a b omega)
+block-eq (V.pack false size16) a b _ _ _ =
+    packusdw_law a b
+    ∙ rw (lanes-eq size32 16 a, lanes-eq size32 16 b) (packs false size16 a b omega)
+block-eq (V.pack true size8) a b _ _ _ =
+    packsswb_law a b ∙ rw (lanes-eq size16 16 a, lanes-eq size16 16 b) (packs true size8 a b omega)
+block-eq (V.pack true size16) a b _ _ _ =
+    packssdw_law a b ∙ rw (lanes-eq size32 16 a, lanes-eq size32 16 b) (packs true size16 a b omega)
+block-eq _ _ _ never _ _ = absurd (cc only never)
+
+in_block-cong : (o : V.InBlocks) (f g x y : ℕ → ℕ) (k : ℕ)
+    → moves_blocks o ≡ true
+    → k < per_half (V.size_given o)
+    → ((i : ℕ) → i < per_half (V.size_taken o) → (f i ≡ x i) × (g i ≡ y i))
+    → V.in_block o f g k ≡ V.in_block o x y k
+in_block-cong V.look_up _ _ _ y k _ is_in same = rw ((same k is_in).1, (same (y k % 16) omega).0)
+in_block-cong (V.align skip) _ _ _ _ k _ _ same =
+    grind_qf only (same (k + skip), same (k + skip - 16))
+in_block-cong (V.interleave is_high size8) _ _ _ _ k _ is_in same =
+    grind_qf only (is_in, same (cond is_high 8 0 + k / 2))
+in_block-cong (V.interleave is_high size) _ _ _ _ k _ is_in same =
+    grind_qf only (is_in, same (cond is_high (8 / bytes size) 0 + k / 2))
+in_block-cong (V.pack is_signed size8) _ _ _ _ k _ is_in same =
+    ap (V.nearest is_signed size8) (grind_qf only (is_in, same k, same (k - 8)))
+in_block-cong (V.pack is_signed size16) _ _ _ _ k _ is_in same =
+    ap (V.nearest is_signed size16) (grind_qf only (is_in, same k, same (k - 4)))
+in_block-cong _ _ _ _ _ _ never _ _ = absurd (grind_qf only never)
+
+-- ## Any block of a vector
+
+lane-block : (size : Size) (q k a : ℕ)
+    → k < per_half size
+    → lane size k (a / 2 ^ (128 * q) % 2 ^ 128) ≡ lane size (q * per_half size + k) a
+lane-block size q k a is_in =
+    lane-low size k _ is_in ∙ rw (start size) (lane-div size (q * per_half size) k a)
+  where
+    start : (it : Size) → 128 * q ≡ bits it * (q * per_half it)
+    start size8 = omega
+    start _ = omega
+
+place : (size : Size) (q k : ℕ)
+    → k < per_half size
+    → ((per_half size * q + k) / per_half size ≡ q) × ((per_half size * q + k) % per_half size ≡ k)
+place size8 _ _ _is_in = omega
+place _ _ _ _is_in = omega
+
+mod _ (o : V.InBlocks) (is_valid : moves_blocks o ≡ true) (a b : ℕ) where
+  abbrev count : ℕ
+  count = per_half (V.size_given o)
+
+  pub at_block : (q : ℕ) {x y : ℕ} (index : ℕ → ℕ)
+      → x ≡ a / 2 ^ (128 * q) % 2 ^ 128
+      → y ≡ b / 2 ^ (128 * q) % 2 ^ 128
+      → ((k : ℕ) → index k ≡ per_half (V.size_given o) * q + k)
+      → whole_val (to_blocks o) x y
+        ≡ joined (V.size_given o) (per_half (V.size_given o)) λ k. V.in_blocks o a b (index k)
+  at_block q _ first second is_at =
+      rw (first, second)
+        (block-eq o _ _ is_valid omega omega
+          ∙ joined-cong _ count _ _ λ k is_in.
+            rw (is_at k, (place _ q k is_in).0, (place _ q k is_in).1)
+              (in_block-cong o _ _ _ _ k is_valid is_in
+                λ i few. (lane-block _ q i a few, lane-block _ q i b few)))
+
+  pub low_block :
+      whole_val (to_blocks o) (a % 2 ^ 128) (b % 2 ^ 128)
+      ≡ joined (V.size_given o) (per_half (V.size_given o)) (V.in_blocks o a b)
+  low_block = at_block 0 (λ k. k) omega omega λ _. omega
+
+  pub two_blocks :
+      lanewise 32 w128 (whole_val (to_blocks o)) (a % 2 ^ 256) (b % 2 ^ 256)
+      ≡ joined (V.size_given o) (32 / bytes (V.size_given o)) (V.in_blocks o a b)
+  two_blocks =
+      rw (halves-eq (a % 2 ^ 256), halves-eq (b % 2 ^ 256))
+        (from_halves _ _ (at_block 0 (λ k. k) omega omega λ _. omega)
+          (at_block 1 (λ k. count + k) omega omega λ _. omega))
+
+-- ## Signs
+
+pub mask-eq : (count : ℕ) (f : ℕ → Bool) → bitmask (listed count f) ≡ V.with_bits count f
+mask-eq zero f = sym (with_bits-zero f)
+mask-eq (suc count) f = rw (with_bits-suc count f, mask-eq count λ k. f (suc k))
+
+pub signs-eq : (size : Size) (n a : ℕ)
+    → sign_mask n (to_w size) a ≡ V.with_bits (n / bytes size) λ k. is_negative size (lane size k a)
+signs-eq size8 n a = rw (lanes-eq size8 n a, map-listed (sign_bit (to_w size8))) (mask-eq _ _)
+signs-eq size n a = rw (lanes-eq size n a, map-listed (sign_bit (to_w size))) (mask-eq _ _)

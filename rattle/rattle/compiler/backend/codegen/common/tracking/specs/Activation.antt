@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of a function, and what holds of memory while it runs.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.o3_interface.specs.Boundary use IsAtEntry
+from Rattle.o3_interface.specs.Frame use Frame, IsPlaced, Scene, is_spill, processor_of, top
+from Rattle.o3_interface.specs.Lowered use MirState, Points, SpillsArePrivate
+from Rattle.o3_tracking.specs.Tracks use Halts, Tracks
+from Rattle.wide_run.specs.Run use Act, AreBytes, Bytes, Fun
+from Rattle.x64_refinement.specs.Host use EndsCall, StartsCall
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormed, block_is, is_private, is_real, is_visible, lies_on,
+    own_part, shadow
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Processor use Encoding, Setting, in_cache
+from RattleFunction.Proofs.Frame use Grows, Slots, Start, is_callers, or_else
+from RattleFunction.Simulation use HoldsTables, State, TablesGrow, the_cache
+from RattleLanguage.Bytes use Range, is_inside, range
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Value use BlockId, Pointer, Provenance
+from RattleMemory.Memory use Block, block_id
+from RattleTables.Reads use AreTables
+from RattleTables.View use Extends
+from std.Bool use Bool, false, true
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+pub record Activation : Type 1 where
+  pub scene : Scene
+  pub function : Function
+  pub mid : Fun
+  pub site : CallSite
+  pub start : State (processor_of scene)
+  pub starts : StartsCall scene.host site start
+  pub frame : Frame scene  -- of Mid's function, which a wrapper may have called
+  pub is_at_entry : IsAtEntry frame
+  pub is_placed : IsPlaced frame
+  pub is_below :
+      top frame
+      ≤ (processor_of scene).frame_top scene.host.setting (routine_of site) site.arguments start.cpu
+
+mod _ (this : Activation) where
+  abbrev pub setting : Setting
+  setting = this.scene.host.setting
+
+  abbrev pub Done : State (processor_of this.scene) → Type 0
+  Done = EndsCall this.scene.host this.function this.site this.start
+
+  abbrev pub Goes :
+      Points this.mid → (mir mid : Bool) → MirState → (this.mid.S → Bytes → Type 0) → Type 1
+  Goes = Tracks this.frame this.mid Done
+
+  abbrev pub Ends : Points this.mid → (mir : Bool) → MirState → Bytes → Act this.mid.S → Type 1
+  Ends = Halts this.frame this.mid Done
+
+  abbrev pub the_start : Start setting
+  the_start = record {
+    top =
+        (processor_of this.scene).frame_top setting (routine_of this.site) this.site.arguments
+          this.start.cpu;
+    is_lent =
+        (processor_of this.scene).is_lent setting (routine_of this.site) this.site.arguments
+          this.start.cpu;
+    memory = this.start.memory;
+    bytes = this.start.cpu.bytes;
+    stack_is_free = this.starts.is_call.stack_is_free;
+  }
+
+  abbrev pub Describes : MirState → Provenance → Type 0
+  Describes now = (the_cache (processor_of this.scene) setting).Describes now.tables
+
+  abbrev pub Stands : MirState → Encoding
+  Stands now = Encodes (Describes now) now.memory
+
+  abbrev pub Public : MirState → Provenance → Type 0
+  Public now = IsPublic (Describes now) now.memory
+
+  -- In the area or in what the wrapper set aside, or in the shadow of one of them.
+  abbrev pub IsInFrame : Range → Type 0
+  IsInFrame part =
+      ((0 < this.scene.area) × (lies_on (range this.frame.base this.scene.area) part ≡ true))
+      ⊎ (lies_on (range (top this.frame) (the_start.top - top this.frame)) part ≡ true)
+
+  -- A variable in registers may be here, but not while a callee runs.
+  abbrev pub IsUnderFrame : Range → Type 0
+  IsUnderFrame part =
+      is_inside part (shadow (range setting.stack.start (top this.frame - setting.stack.start)))
+      ≡ true
+
+  abbrev pub AreInFrame : Slots → Type 0
+  AreInFrame slots =
+      (id : BlockId) (block : Block) → slots id ≡ some block → IsInFrame block.addresses
+
+  -- None is in the area or its shadow.
+  abbrev pub AreAboveFrame : Slots → Type 0
+  AreAboveFrame slots =
+      (id : BlockId) (block : Block)
+      → slots id ≡ some block
+      → lies_on (range (top this.frame) (the_start.top - top this.frame)) block.addresses ≡ true
+
+  -- No pointer of MIR reaches it, and it isn't the back end's or the callers'.
+  pub record IsOwn (now : MirState) (address : ℕ) : Type 0 where
+    pub is_hidden : is_private setting now.memory address ≡ true
+    pub is_seen : is_spill this.frame address ≡ false
+    pub is_ours : (address < the_start.top) ⊎ (the_start.is_lent address ≡ true)
+
+  -- The part of `InFrame` that doesn't mention bytes.
+  pub record IsLaidOut (slots : Slots) (now : MirState) : Type 0 where
+    pub grows : Grows setting this.start.memory now.memory
+    pub blocks : (id : BlockId)
+        → own_part setting now.memory id
+          ≡ or_else (slots id) (own_part setting this.start.memory id)
+    pub are_new : (id : BlockId) (block : Block)
+        → slots id ≡ some block
+        → (own_part setting this.start.memory id ≡ none)
+          × (IsInFrame block.addresses ⊎ IsUnderFrame block.addresses)
+    pub tables : TablesGrow (processor_of this.scene) setting this.start.tables now.tables
+    pub spills_are_private : SpillsArePrivate this.frame now.memory
+
+  -- Mid has caught up with MIR.
+  pub record Agrees (now : MirState) (bytes : Bytes) : Type 0 where
+    pub agree : Agree (Describes now) now.memory bytes
+    pub keeps_callers : (address : ℕ)
+        → the_start.top ≤ address
+        → is_callers the_start address ≡ true
+        → bytes address ≡ this.start.cpu.bytes address
+    pub are_bytes : AreBytes bytes
+    pub has_image : (address n : ℕ) → setting.image.bytes address ≡ some n → bytes address ≡ n
+    pub has_tables : (address : ℕ)
+        → in_cache setting.image address ≡ true
+        → (the_cache (processor_of this.scene) setting).is_fixed now.tables address ≡ true
+        → bytes address ≡ (the_cache (processor_of this.scene) setting).bytes now.tables address
+
+  -- What a call or a synchronization leaves, unless it may change the byte.
+  pub record Passed (slots : Slots) (may_change : ℕ → Bool) (now : MirState) (bytes : Bytes)
+      (later : MirState) (new : Bytes) : Type 0 where
+    pub is_laid_out : IsLaidOut slots later
+    pub agrees : Agrees later new
+    pub same_frames : later.frames ≡ now.frames
+    pub memory : Grows setting now.memory later.memory
+    pub tables : Extends now.tables.view later.tables.view
+    pub stays_private : (address : ℕ)
+        → is_private setting later.memory address ≡ is_private setting now.memory address
+    pub keeps : (address : ℕ)
+        → is_private setting now.memory address ≡ true
+        → is_spill this.frame address ≡ false
+        → may_change address ≡ false
+        → new address ≡ bytes address
+
+-- The pointer's block is this call's, in the shadow.
+pub record IsShadowed (this : Activation) (now : MirState) (pointer : Pointer) : Type 0 where
+  pub id : BlockId
+  pub has_id : block_id pointer ≡ some id
+  pub is_visible : block_is (is_visible (setting this)) now.memory id ≡ true
+  pub is_unreal : block_is is_real now.memory id ≡ false
+  pub is_new : own_part (setting this) this.start.memory id ≡ none
+
+-- What a thread may always assume.
+pub record Sees (this : Activation) (now : MirState) : Type 0 where
+  pub bytes : Bytes
+  pub well_formed : IsWellFormed (setting this) now.memory bytes
+  pub is_reachable :
+      TablesGrow
+        (processor_of this.scene)
+        (setting this)
+        this.scene.host.linking.growth.first now.tables
+  pub holds_tables : HoldsTables (processor_of this.scene) (setting this) now.tables bytes
+  pub are_tables : AreTables this.scene.host.linking.executable now.tables.view

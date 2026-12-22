@@ -1,0 +1,707 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The expressions that read tables.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use From, already, forget_step, take_step
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit, effective, load, set_bytes, set_register
+from Rattle.x64_refinement.specs.Instructions use Rax, Rbp, Rdx
+from Rattle.x64_refinement.specs.Internal.Codegen use LoadSlot
+from Rattle.x64_refinement.specs.Internal.Forms use Form, const_form, term_form
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, below, deeper
+from Rattle.x64_refinement.specs.Internal.Generic use
+    CompareTables, ConstValue, Descriptor, LoadLiteral, Measure, MeasureAs, MeasureFrom,
+    MeasureTable, Measurement, ReadConst, ReadMeasure, TypeOf, its_align, its_size, measured
+from Rattle.x64_refinement.specs.Internal.Thunk use is_named
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, Shared, along, assuming, at_fault, go, passed,
+    past_reserves, the_context, the_declarations, world_at
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    AreNamed, CanAfford, Computes, is_unreachable, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use if_found
+from Rattle.x64_refinement.specs.Lemmas.Invariant use IsScratch, Kept, Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Offsets use has_form
+from Rattle.x64_refinement.specs.Lemmas.Tables.Arguments use
+    IsFoundOrAborts, is_term, run_load_witness, run_table_of
+from Rattle.x64_refinement.specs.Lemmas.Tables.Descriptors use list_address, run_descriptor
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsLaidOut, ReadsAs, SeesCache, ShowsLayout, from_prepared, not_null, reading_layout,
+    reads_above, reads_at, run_load_known, run_load_table, same_declarations, seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning, only_scratch, seeing
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_lay_out, run_load_slot, will_stop
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from RattleDenotation.Context use
+    Action, Context, concrete, gives, has_type, performs, usize_value, with_layout
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Expressions use
+    Locals, any_pointer, evaluate, impl_of, nonzero_addresses, part_too_deep, pointer_to, read_any,
+    read_callee, read_generic, read_pointee, unless_too_deep
+from RattleDenotation.Operations use abort
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleInstances.Thread use chooses
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Statement, TermIndex, Ty, align_from, align_of, const_value,
+    from_table, function_pointer, generic, indirect_c, is_same, known, size_from, size_of,
+    table_part, table_pointer, type_overflow
+from RattleLanguage.Target use address_space, unsigned_word
+from RattleLanguage.Types use
+    Concrete, a_const, as_const, compare_concrete, lookup, same_type, witness_of
+from RattleLanguage.Value use Callee, Provenance, Value, bool, int, ptr, to_function, to_table
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTables.Executable use Executable
+from RattleTables.Prepared use IsPart
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Reads use AreTables
+from RattleTables.Requests use vtable_request
+from RattleTables.Table use value_table
+from RattleTables.View use View
+from RattleTrees.Node use Choice, choose
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use root, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev overflows : Option Action
+overflows = performs (abort type_overflow) absurd
+
+is_aborting : (action : Option Action) (next : Value → Computation) (callers : List Caller)
+    → action ≡ overflows
+    → IsOverflowing (resumed (run_action action >>= next) callers)
+is_aborting _ _ _ same = rw (same, root-bind, root-node) tt
+
+pub is_word_for : {linked : Linked} (this : Activation linked) (shared : Shared) (word n : ℕ)
+    → word ≡ n
+    → word < 2 ^ 64
+    → Represents (PublicIn this shared) word (usize_value (the_context this) n)
+is_word_for this shared word n same is_word =
+    subst⁻¹ (λ target. Represents (PublicIn this shared) word (int (unsigned_word target) (pos n)))
+      this.host.is_linked.is_for_x86 (grind_qf only (same, is_word), omega only (same, is_word), tt)
+
+mod _ (context : Context) (ty : Concrete) (use_it : Layout → Option Action) where
+  abbrev given_layout : Option Layout → Option Action
+  given_layout found = elim found [ some layout ↦ use_it layout | none ↦ overflows ]
+
+  with_layout-some : (layout : Layout)
+      → layout_of context.declarations ty ≡ some layout
+      → with_layout context ty use_it ≡ use_it layout
+  with_layout-some _ = ap given_layout
+
+  with_layout-none :
+      layout_of context.declarations ty ≡ none → with_layout context ty use_it ≡ overflows
+  with_layout-none = ap given_layout
+
+with_type_layout :
+    (context : Context) (found : Option Concrete) (ty : Concrete) (use_it : Layout → Option Action)
+    (layout : Layout)
+    → found ≡ some ty
+    → layout_of context.declarations ty ≡ some layout
+    → bind found (λ it. with_layout context it use_it) ≡ use_it layout
+with_type_layout context _ ty use_it layout is_found has_layout =
+    subst⁻¹ (λ other. bind other (λ it. with_layout context it use_it) ≡ use_it layout) is_found
+      (with_layout-some context ty use_it layout has_layout)
+
+eqb_comm : (a b : ℕ) → eqb a b ≡ eqb b a
+eqb_comm _ _ = grind_qf
+
+low_byte_is_bit : (word : ℕ) (a b : Bool) → a ≡ b → (word / 256 * 256 + bit a) % 256 ≡ bit b
+low_byte_is_bit _ true _ same = omega only ∙ ap bit same
+low_byte_is_bit _ false _ same = omega only ∙ ap bit same
+
+abbrev measure : Measurement → Layout → ℕ
+measure its_size layout = layout.size
+measure its_align layout = layout.align
+
+mod _ {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (action : Option Action) (next : Value → Computation) where
+  if_defined :
+      (is_some action ≡ true → At aim (run_action action >>= next) h pc s)
+      → At aim (run_action action >>= next) h pc s
+  if_defined rest = elim (TableLists.inspect action) [
+    | inl missing ↦ along (ap (λ it. run_action it >>= next) missing ∙ fault-bind next) at_fault
+    | inr (_, is_found) ↦ rest (ap is_some is_found)
+  ]
+
+  by_giving : (value : Value)
+      → action ≡ gives value
+      → At aim (next value) h pc s
+      → At aim (run_action action >>= next) h pc s
+  by_giving value same = along (ap (λ it. run_action it >>= next) same ∙ pure-bind value next)
+
+  -- MIR chooses the address that the code has.
+  by_choosing : (provenance : ℕ → Provenance) (locals : Locals) (word : ℕ)
+      → action ≡ any_pointer (the_context this) locals provenance
+      → (0 < word) × (word < 2 ^ 64)
+      → At aim
+          (next (ptr (record { address = word; provenance = provenance word })))
+          (passed h)
+          pc s
+      → At aim (run_action action >>= next) h pc s
+  by_choosing provenance _ word same is_word rest =
+      let arity = nonzero_addresses (the_declarations this).target in
+      let child =
+        λ (choice : Choice arity). or_fault (some (pointer_to provenance choice.0)) >>= next in
+      let has_root : root (run_action action >>= next) ≡ choose arity child =
+        rw (same, root-bind, root-node) in
+      let choice : Choice arity = (word - 1,
+        subst⁻¹ (λ target. word - 1 < suc (address_space target - 2)) this.host.is_linked.is_for_x86
+          (omega only is_word)) in
+      let is_chosen : word - 1 + 1 ≡ word = omega only is_word in
+      let chosen : At aim (child choice) (passed h) pc s =
+        along
+          (pure-bind _ next
+            ∙ ap
+                (λ address.
+                  next (ptr (record { address = address; provenance = provenance address })))
+                is_chosen)
+          rest in
+      past_reserves (record {
+        from =
+            subst⁻¹
+              (λ top.
+                From aim.goal
+                  (record (world_at this aim.frames (child choice) h) {
+                    thread = at_node top this.site.callers;
+                  })
+                  pc s)
+              has_root
+              (take_step _ (chooses arity child this.site.callers choice)
+                (forget_step chosen.from));
+      })
+
+-- An expression that starts by reading a generic argument, unless that is too deep.
+mod _ {linked : Linked} (this : Activation linked) (locals : Locals) (argument : GenericArg)
+    (use_it : Concrete → Option Action) where
+  abbrev using_argument : Option Action
+  using_argument =
+      unless_too_deep (part_too_deep (the_context this) locals argument)
+        (bind (read_generic (the_context this) locals argument) use_it)
+
+  argument_is_found : (action : Option Action) (next : Value → Computation)
+      → action ≡ using_argument
+      → is_some action ≡ true
+      → IsFoundOrAborts this (run_action action >>= next) locals argument
+  argument_is_found action next same is_defined =
+      let given = λ (deep : Bool).
+        unless_too_deep deep (bind (read_generic (the_context this) locals argument) use_it) in
+      record {
+        if_too_deep = λ holds. is_aborting action next _ (same ∙ ap given holds);
+        is_found = λ fails.
+            ap is_some
+              (bind_found (read_generic (the_context this) locals argument) use_it
+                (sym (same ∙ ap given fails) ∙ (TableLists.value_in action is_defined).1)).1;
+      }
+
+  with_argument : (value : Concrete)
+      → (part_too_deep (the_context this) locals argument ≡ false)
+        × (read_generic (the_context this) locals argument ≡ some value)
+      → using_argument ≡ use_it value
+  with_argument _ (is_shallow, is_found) =
+      ap
+        (λ deep.
+          unless_too_deep deep (bind (read_generic (the_context this) locals argument) use_it))
+        is_shallow
+      ∙ ap (λ found. bind found use_it) is_found
+
+-- `is_same` faults on a witness of any trait but `Any`.
+mod _ {linked : Linked} (this : Activation linked) (use_it : Concrete → Option Action) where
+  abbrev as_any : Concrete → Option Concrete
+  as_any witness =
+      bind (impl_of (the_declarations this) witness)
+        λ impl. only_if (eqb impl.trait (the_declarations this).any_trait) witness
+
+  abbrev if_any : Concrete → Option Action
+  if_any witness = bind (as_any witness) use_it
+
+  reading_any : (locals : Locals) (argument : GenericArg)
+      → unless_too_deep
+          (part_too_deep (the_context this) locals argument)
+          (bind (read_any (the_context this) locals argument) use_it)
+        ≡ using_argument this locals argument if_any
+  reading_any locals argument =
+      let regrouped : (found : Option Concrete)
+          → bind (bind found as_any) use_it ≡ bind found if_any =
+        elim [ some _ ↦ refl | none ↦ refl ] in
+      ap (unless_too_deep (part_too_deep (the_context this) locals argument))
+        (regrouped (read_generic (the_context this) locals argument))
+
+  any_has_impl : (action : Option Action) (witness : Concrete)
+      → action ≡ if_any witness
+      → is_some action ≡ true
+      → is_some (impl_of (the_declarations this) witness) ≡ true
+  any_has_impl action witness same is_defined =
+      let (_, is_checked, _) =
+        bind_found (as_any witness) use_it (sym same ∙ (TableLists.value_in action is_defined).1) in
+      ap is_some (bind_found (impl_of (the_declarations this) witness) _ is_checked).1
+
+  is_any : (action : Option Action) (witness : Concrete)
+      → action ≡ if_any witness
+      → is_some action ≡ true
+      → action ≡ use_it witness
+  is_any action witness same is_defined =
+      let (own, is_checked, _) =
+        bind_found (as_any witness) use_it (sym same ∙ (TableLists.value_in action is_defined).1) in
+      let (impl, _, passes) = bind_found (impl_of (the_declarations this) witness) _ is_checked in
+      same
+      ∙ ap (λ found. bind found use_it) is_checked
+      ∙ ap use_it
+          (sym (only_if_found (eqb impl.trait (the_declarations this).any_trait) witness passes).1)
+
+-- A part that has a layout is a type.
+part_is_laid_out :
+    {linked : Linked} (this : Activation linked) (shared : Shared) (table : ℕ) (ty : Concrete)
+    (layout : Layout)
+    → layout_of (the_declarations this) ty ≡ some layout
+    → IsPart this.host.linking.executable shared.tables.view table ty
+    → IsLaidOut this shared table ty
+part_is_laid_out _ _ _ (witness_of _ _) layout found _ = absurd (none-ne-some layout found)
+part_is_laid_out this shared table ty _ found it =
+    from_prepared this shared table ty
+      (it.1 (ap is_some (ap (λ own. layout_of own ty) (same_declarations this) ∙ found)))
+
+same_address : {executable : Executable} {view : View}
+    → AreTables executable view
+    → (x y : ℕ) (a b : Concrete) → view.table_at x ≡ some (value_table a)
+    → view.table_at y ≡ some (value_table b)
+    → same_type a b ≡ eqb x y
+same_address {view = view} all x y a b is_a is_b =
+    elim (compare_concrete a b)
+      as (λ decision. (elim decision as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ eqb x y) [
+        | yes same ↦
+            grind_qf only (all.is_unique x y b (is_a ∙ λ i. some (value_table (same i))) is_b)
+        | no differ ↦
+            let apart : ¬ (x ≡ y) =
+              λ same. differ (cc only (sym is_a ∙ ap view.table_at same ∙ is_b)) in
+            grind_qf only apart
+      ]
+
+run_read_measure :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} (s : Core) (which : Measurement) {ty : Concrete}
+    (shows : ShowsLayout this h s Rax ty)
+    → ReadMeasure which at from to
+    → shows.layout.align < 2 ^ 64
+    → ((t : Core)
+        → kept t ≡ kept s
+        → t.register Rax ≡ measure which shows.layout
+        → At aim tree h to t)
+    → At aim tree h from s
+run_read_measure _ s its_size shows code _ rest =
+    run_load_known s _ code shows.size (rest _ refl refl)
+run_read_measure at s its_align shows code is_small rest =
+    run_load_word at _ Rdx 1 code.first omega (
+      run_load_known (set_register Rdx 1 s) shows.info code.rest.first.first
+        (record { can_read = shows.has_info.can_read; has_word = shows.has_info.has_word })
+        (go code.rest.first.rest tt tt refl
+          (go code.rest.rest tt tt refl (rest _ refl (omega only (shows.align, is_small))))))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) where
+  abbrev gives_measure : Measurement → Layout → Option Action
+  gives_measure which layout = gives (usize_value (the_context this) (measure which layout))
+
+  abbrev GivesInRax : Locals → Option Action → Type 0
+  GivesInRax locals action =
+      (h : Heap) (s : Core) (next : Value → Computation)
+      → CanAfford this aim.frames none h
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → ((value : Value) (after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → ((ty : Ty)
+              → has_type (the_context this) value ty ≡ true
+              → Represents (PublicIn this after.shared) (t.register Rax) value)
+          → At aim (next value) after to t)
+      → At aim (run_action action >>= next) h from s
+
+  run_type_of :
+      {tree : Computation} {h : Heap} {locals : Locals} {s : Core} (pc : ℕ) (argument : GenericArg)
+      → TypeOf this.plan argument at from pc
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → IsRunning this aim.frames
+      → IsFoundOrAborts this tree locals argument
+      → let IsFound : Concrete → Type 0 = λ ty.
+        (part_too_deep (the_context this) locals argument ≡ false)
+        × (read_generic (the_context this) locals argument ≡ some ty) in
+        ((ty : Concrete)
+          → IsFound ty
+          → layout_of (the_declarations this) ty ≡ none
+          → (is_term argument ≡ true) × IsOverflowing (resumed tree this.site.callers))
+        → ((ty : Concrete) (t : Core)
+            → IsFound ty
+            → kept t ≡ kept s
+            → IsLaidOut this h.shared (t.register Rax) ty
+            → At aim tree h pc t)
+        → At aim tree h from s
+  run_type_of pc (known term) code ready _ mir if_missing rest =
+      let (ty, found) = TableLists.value_in (lookup this.environment term) (mir.is_found refl) in
+      run_lay_out at pc ready term ty code found
+        (λ missing. will_stop (already (inl (if_missing ty (refl, found) missing).1)))
+        λ t. rest ty t (refl, found)
+  run_type_of _ (from_table _) code _ _ _ _ _ = absurd code
+  run_type_of {h} pc (table_part source index) code ready is_running mir if_missing rest =
+      run_table_of at pc ready is_running (table_part source index) code mir
+        λ ty t same is_found it. elim (TableLists.inspect (layout_of (the_declarations this) ty)) [
+          | inl missing ↦
+              let never : false ≡ true = (if_missing ty is_found missing).0 in
+              absurd (cc only never)
+          | inr (layout, found) ↦
+              rest ty t is_found same
+                (part_is_laid_out this h.shared (t.register Rax) ty layout found it)
+        ]
+
+  run_measure_table :
+      (argument : GenericArg) (which : Measurement) (use_it : Concrete → Option Action)
+      → MeasureTable this.plan argument which at from to
+      → ((ty : Concrete)
+          → layout_of (the_declarations this) ty ≡ none
+          → ((is_term argument ≡ true) × (use_it ty ≡ overflows)) ⊎ (use_it ty ≡ none))
+      → ((ty : Concrete) (layout : Layout)
+          → layout_of (the_declarations this) ty ≡ some layout
+          → use_it ty ≡ gives_measure which layout)
+      → (locals : Locals) → GivesInRax locals (using_argument this locals argument use_it)
+  run_measure_table argument which use_it code if_missing if_found locals h s next budget ready
+        rest =
+      let action = using_argument this locals argument use_it in
+      if_defined action next λ is_defined.
+        run_type_of _ argument code.first ready budget.0
+          (argument_is_found this locals argument use_it action next refl is_defined)
+          (λ ty is_found missing.
+            let same = with_argument this locals argument use_it ty is_found in
+            elim (if_missing ty missing) [
+              | inl (is_own, too_large) ↦ (is_own, is_aborting action next _ (same ∙ too_large))
+              | inr is_none ↦
+                  let wrong : false ≡ true = sym (ap is_some (same ∙ is_none)) ∙ is_defined in
+                  absurd (cc only wrong)
+            ])
+          λ ty t is_found same is_laid_out.
+            reading_layout Rax ty is_laid_out λ (shows : ShowsLayout this h t Rax ty).
+              let is_layout =
+                some-injective _ _ (sym shows.has_layout ∙ is_laid_out.words.has_layout) in
+              run_read_measure at t which shows code.rest
+                (omega only
+                  (ap (λ (it : Layout). it.align) is_layout, is_laid_out.words.is_small.1))
+                λ u still has_measure. assuming λ _ words.
+                  by_giving action next _
+                    (with_argument this locals argument use_it ty is_found
+                      ∙ if_found ty shows.layout shows.has_layout)
+                    (rest _ h u
+                      (subst⁻¹ (Ready scope scope.bottom locals h.shared) (still ∙ same) ready)
+                      λ _ _. is_word_for this h.shared _ _ has_measure (words.register Rax))
+
+  run_measure : (which : Measurement) (found : Option ShapeId) (ty : Ty)
+      → this.plan.shapes.shape ty ≡ found
+      → MeasureAs this.plan found ty which at from to
+      → (locals : Locals)
+      → GivesInRax locals (
+          bind
+            (concrete (the_context this) ty)
+            λ own. with_layout (the_context this) own (gives_measure which))
+  run_measure which (some shape) ty has_shape code _ h s next _ ready rest =
+      let (own, has_own, describes) = this.has_shapes.shape ty shape has_shape in
+      let (layout, has_layout, has_size, has_align) = this.has_shapes.layout shape own describes in
+      let n = measured this.plan which shape in
+      let same : n ≡ measure which layout =
+        elim which as (λ it. measured this.plan it shape ≡ measure it layout) [
+          | its_size ↦ sym has_size
+          | its_align ↦ sym has_align
+        ] in
+      by_giving
+        (bind (concrete (the_context this) ty)
+          λ it. with_layout (the_context this) it (gives_measure which))
+        next (usize_value (the_context this) (measure which layout))
+        (with_type_layout (the_context this) (concrete (the_context this) ty) own
+          (gives_measure which) layout has_own has_layout)
+        (run_load_word at to Rax n code.code code.fact (
+          rest _ h (set_register Rax n s) ready
+            λ _ _. is_word_for this h.shared n _ same code.fact))
+  run_measure which none (generic term) _ code locals h s next budget ready rest =
+      run_measure_table (known term) which
+        (λ own. with_layout (the_context this) own (gives_measure which)) code
+        (λ own missing.
+          inl (refl, with_layout-none (the_context this) own (gives_measure which) missing))
+        (λ own. with_layout-some (the_context this) own (gives_measure which)) locals h s next
+        budget ready rest
+  run_measure _ none _ _ code _ _ _ _ _ _ _ = absurd code
+
+  run_measure_from : (which : Measurement) (argument : GenericArg)
+      → MeasureTable this.plan argument which at from to
+      → (locals : Locals)
+      → GivesInRax locals (
+          unless_too_deep (part_too_deep (the_context this) locals argument) (
+            bind
+              (bind
+                (read_generic (the_context this) locals argument)
+                (layout_of (the_declarations this)))
+              (gives_measure which)))
+  run_measure_from which argument code locals =
+      let use_it =
+        λ (ty : Concrete). bind (layout_of (the_declarations this) ty) (gives_measure which) in
+      let regrouped : (found : Option Concrete)
+          → bind found use_it
+            ≡ bind (bind found (layout_of (the_declarations this))) (gives_measure which) =
+        elim [ some _ ↦ refl | none ↦ refl ] in
+      subst
+        (λ it.
+          GivesInRax locals (unless_too_deep (part_too_deep (the_context this) locals argument) it))
+        (regrouped (read_generic (the_context this) locals argument))
+        (run_measure_table argument which use_it code
+          (λ _ missing. inr (ap (λ found. bind found (gives_measure which)) missing))
+          (λ _ _. ap λ found. bind found (gives_measure which)) locals)
+
+  run_measure_any : (which : Measurement) (argument : GenericArg)
+      → MeasureFrom this.plan argument which at from to
+      → (locals : Locals)
+      → GivesInRax locals (
+          unless_too_deep (part_too_deep (the_context this) locals argument) (
+            bind
+              (bind
+                (read_generic (the_context this) locals argument)
+                (layout_of (the_declarations this)))
+              (gives_measure which)))
+  run_measure_any which (from_table source) code locals =
+      run_measure_from which (from_table source) code locals
+  run_measure_any which (table_part source index) code locals =
+      run_measure_from which (table_part source index) code locals
+  run_measure_any which (known term) code locals =
+      let from_layout = λ (found : Option Concrete).
+        bind (bind found (layout_of (the_declarations this))) (gives_measure which) in
+      elim (TableLists.inspect (this.plan.shapes.shape (generic term))) [
+        | inl is_open ↦
+            run_measure_from which (known term)
+              (subst (λ found. MeasureAs this.plan found (generic term) which at from to) is_open
+                code)
+              locals
+        | inr (shape, has_shape) ↦
+            let (own, has_own, describes) = this.has_shapes.shape (generic term) shape has_shape in
+            let (layout, has_layout, _, _) = this.has_shapes.layout shape own describes in
+            subst (GivesInRax locals)
+              (with_type_layout (the_context this) (lookup this.environment term) own
+                  (gives_measure which) layout has_own has_layout
+                ∙ sym (
+                    ap from_layout has_own
+                    ∙ ap (λ found. bind found (gives_measure which)) has_layout))
+              (run_measure which _ (generic term) refl code locals)
+      ]
+
+  pub size_of_computes :
+      (ty : Ty) → Measure this.plan ty its_size at from to → Computes aim scope from to (size_of ty)
+  size_of_computes ty = run_measure its_size _ ty refl
+
+  pub align_of_computes : (ty : Ty)
+      → Measure this.plan ty its_align at from to
+      → Computes aim scope from to (align_of ty)
+  align_of_computes ty = run_measure its_align _ ty refl
+
+  pub size_from_computes : (ty : GenericArg)
+      → MeasureFrom this.plan ty its_size at from to
+      → Computes aim scope from to (size_from ty)
+  size_from_computes = run_measure_any its_size
+
+  pub align_from_computes : (ty : GenericArg)
+      → MeasureFrom this.plan ty its_align at from to
+      → Computes aim scope from to (align_from ty)
+  align_from_computes (known term) = run_measure_any its_align (known term)
+  align_from_computes other = run_measure_any its_align other
+
+  read_const_computes : (term : TermIndex)
+      → ReadConst this.plan term at from to
+      → Computes aim scope from to (const_value term)
+  read_const_computes term code locals h s next _ ready rest =
+      let action = evaluate (the_context this) locals (const_value term) in
+      if_defined action next λ is_defined. seeing_cache λ (cache : SeesCache this h s.bytes).
+        let (n, has_number, _) =
+          bind_found (bind (lookup this.environment term) as_const) _
+            (TableLists.value_in action is_defined).1 in
+        let (value, has_value, is_const) =
+          bind_found (lookup this.environment term) as_const has_number in
+        let same : (it : Concrete) → as_const it ≡ some n → it ≡ a_const n = elim [
+          | a_const _ ↦ λ equal. cc only equal
+          | _ ↦ λ equal. absurd (cc only equal)
+        ] in
+        run_load_table at _ ready Rax term (a_const n) code.first
+          (has_value ∙ ap some (same value is_const))
+          λ table is_table.
+            let t = set_register Rax table s in
+            run_load_known t n code.rest
+              (reads_above t cache Rax 24 n (
+                (cache.are_tables.tables table (value_table (a_const n)) is_table).2.if_const n
+                  refl))
+              (assuming λ _ words.
+                by_giving action next (usize_value (the_context this) n)
+                  (ap (λ found. bind found λ it. gives (usize_value (the_context this) it))
+                    has_number)
+                  (rest _ h (set_register Rax n t) ready
+                    λ _ _. is_word_for this h.shared n n refl (words.register Rax)))
+
+  literal_computes : (term : TermIndex) (form : Option Form)
+      → term_form this.plan.f.generics term ≡ form
+      → LoadLiteral this.plan form at from to
+      → Computes aim scope from to (const_value term)
+  literal_computes term (some (const_form n)) is_literal code locals h s next _ ready rest =
+      let action = evaluate (the_context this) locals (const_value term) in
+      if_defined action next λ is_defined.
+        let (_, has_number, _) =
+          bind_found (bind (lookup this.environment term) as_const) _
+            (TableLists.value_in action is_defined).1 in
+        let (value, has_value, _) = bind_found (lookup this.environment term) as_const has_number in
+        by_giving action next (usize_value (the_context this) n)
+          (ap (λ found. bind (bind found as_const) λ it. gives (usize_value (the_context this) it))
+            (has_value ∙ ap some (has_form this term (const_form n) value is_literal has_value)))
+          (run_load_word at to Rax n code.code code.fact (
+            rest _ h (set_register Rax n s) ready
+              λ _ _. is_word_for this h.shared n n refl code.fact))
+  literal_computes _ _ _ never _ _ _ _ _ _ _ = absurd never
+
+  pub const_value_computes : (term : TermIndex)
+      → ConstValue this.plan term at from to
+      → Computes aim scope from to (const_value term)
+  const_value_computes term (inl code) = read_const_computes term code
+  const_value_computes term (inr code) = literal_computes term _ refl code
+
+  pub table_pointer_computes : (term : TermIndex)
+      → LoadSlot this.plan Rax (vtable_request term) at from to
+      → Computes aim scope from to (table_pointer term)
+  table_pointer_computes term code locals h s next budget ready rest =
+      let action = evaluate (the_context this) locals (table_pointer term) in
+      if_defined action next λ is_defined. seeing_cache λ (cache : SeesCache this h s.bytes).
+        let (witness, has_witness, _) =
+          bind_found (lookup this.environment term) _ (TableLists.value_in action is_defined).1 in
+        run_load_slot at to ready Rax (vtable_request term) code λ table answers.
+          let it = answers witness has_witness in
+          assuming λ _ words.
+            by_choosing action next (λ origin. to_table origin witness) locals table
+              (ap
+                (λ found.
+                  bind found
+                    λ it. any_pointer (the_context this) locals λ origin. to_table origin it)
+                has_witness)
+              (omega only (cache.are_tables.tables table _ it.own.is_vtable).0, words.register Rax)
+              (rest _ (passed h) (set_register Rax table s) ready
+                λ _ _. (words.register Rax, refl, it))
+
+  pub function_pointer_computes : {local : ℕ} (name : FunctionRef)
+      → Descriptor this.plan scope.depth name at from to
+      → AreNamed this [ Statement.assign local (function_pointer name) ]
+      → Computes aim scope from to (function_pointer name)
+  function_pointer_computes {local} name code is_named locals h s next budget ready rest =
+      let action = evaluate (the_context this) locals (function_pointer name) in
+      let points = λ (callee : Callee).
+        any_pointer (the_context this) locals λ origin. to_function origin callee in
+      let given = λ (deep : Bool).
+        unless_too_deep deep (bind (read_pointee (the_context this) locals name) points) in
+      let by_name : (it : FunctionRef)
+          → Descriptor this.plan scope.depth it at from to
+          → read_pointee (the_context this) locals it ≡ read_callee (the_context this) locals it =
+        elim [ indirect_c _ ↦ λ never. absurd never | _ ↦ λ _. refl ] in
+      let is_callee = by_name name code in
+      if_defined action next λ is_defined.
+        run_descriptor at to ready name code
+          (λ id same. this.is_part.has_pointer id local (
+            is_named.each _
+              (inl (ap (λ it. Statement.assign local (function_pointer it)) (sym same)))))
+          budget.0 budget.1.may_build (λ holds. is_aborting action next _ (ap given holds))
+          (λ fails. ap is_some (
+            sym is_callee
+            ∙ (bind_found (read_pointee (the_context this) locals name) points
+                (sym (ap given fails) ∙ (TableLists.value_in action is_defined).1)).1))
+          λ callee tables t is_shallow has_callee still_ready describes. assuming λ _ words.
+            not_null {h = seeing tables h} _ callee describes λ is_not_null.
+              by_choosing action next (λ origin. to_function origin callee) locals (t.register Rax)
+                (ap given is_shallow ∙ ap (λ found. bind found points) (is_callee ∙ has_callee))
+                (is_not_null, words.register Rax)
+                (rest _ (passed (seeing tables h)) t still_ready
+                  λ _ _. (words.register Rax, refl, describes))
+
+  pub is_same_computes : (left right : GenericArg)
+      → CompareTables this.plan scope.depth left right at from to
+      → Computes aim scope from to (is_same left right)
+  is_same_computes left right code locals h s next budget ready rest =
+      let action = evaluate (the_context this) locals (is_same left right) in
+      let compares = λ (a b : Concrete). gives (bool (same_type a b)) in
+      let with_right = λ (a : Concrete). if_any this (compares a) in
+      let after_left = λ (a : Concrete).
+        unless_too_deep (part_too_deep (the_context this) locals right)
+          (bind (read_any (the_context this) locals right) (compares a)) in
+      let with_left = if_any this after_left in
+      let left_first : action ≡ using_argument this locals left with_left =
+        reading_any this after_left locals left in
+      let depth = deeper scope.depth 8 8 in
+      let has_room = code.rest.first.fact in
+      if_defined action next λ is_defined.
+        assuming {aim = aim} {h = h} {pc = from} {s = s} λ well_formed _.
+          run_load_witness at _ ready budget.0 left code.first
+            (argument_is_found this locals left with_left action next left_first is_defined)
+            (λ a has_left.
+              any_has_impl this after_left action a
+                (left_first ∙ with_argument this locals left with_left a has_left) is_defined)
+            λ a first same has_left is_left. assuming {aim = aim} {h = h} {s = first} λ _ words.
+              let first_ready = subst⁻¹ (Ready scope scope.bottom locals h.shared) same ready in
+              let address = effective (below Rbp depth) first in
+              let is_at = list_address scope depth first first_ready.has_rbp has_room in
+              let is_scratch : (it : ℕ) → address ≤ it → it < address + 8 → IsScratch scope it =
+                λ it low high.
+                  inr (omega only (is_at, low, high, has_room, scope.places.is_ordered)) in
+              let u = set_bytes 8 address (first.register Rax) first in
+              let spilled : Ready scope scope.bottom locals h.shared (kept u) = record {
+                frame = with_scratch first_ready.frame well_formed u.bytes (
+                    only_scratch scope address 8
+                      (stored_writes 8 address (first.register Rax) first.bytes) is_scratch);
+                has_rsp = first_ready.has_rsp;
+                has_rbp = first_ready.has_rbp;
+                keeps_others = first_ready.keeps_others;
+              } in
+              let right_next : action ≡ using_argument this locals right (with_right a) =
+                is_any this after_left action a
+                  (left_first ∙ with_argument this locals left with_left a has_left) is_defined
+                ∙ reading_any this (compares a) locals right in
+              go code.rest.first.code tt
+                (λ it low high.
+                  rw (is_unreachable ready.frame well_formed it (inr (is_scratch it low high))))
+                refl
+                (run_load_witness at {h = h} _ {s = u} spilled budget.0 right code.rest.rest.first
+                  (argument_is_found this locals right (with_right a) action next right_next
+                    is_defined)
+                  (λ b has_right.
+                    any_has_impl this (compares a) action b
+                      (right_next ∙ with_argument this locals right (with_right a) b has_right)
+                      is_defined)
+                  λ b t again has_right is_right. seeing_cache λ (cache : SeesCache this h t.bytes).
+                    let last_ready =
+                      subst⁻¹ (Ready scope scope.bottom locals h.shared) again spilled in
+                    let saved : ReadsAs this h t (below Rbp depth) (first.register Rax) =
+                      reads_at this _ t _ address _
+                        (list_address scope depth t last_ready.has_rbp has_room ∙ sym is_at)
+                        (λ it low high. rw (
+                          is_unreachable ready.frame well_formed it (inr (is_scratch it low high))))
+                        (ap (λ (k : Kept). load 8 address k.bytes) again
+                          ∙ omega only (load-stored 8 address (first.register Rax) first.bytes,
+                              words.register Rax)) in
+                    let agrees = same_address cache.are_tables _ _ a b is_left is_right in
+                    let tests : eqb (t.register Rax)
+                          (load 8 (effective (below Rbp depth) t) t.bytes)
+                        ≡ same_type a b =
+                      ap (eqb (t.register Rax)) saved.has_word
+                      ∙ eqb_comm (t.register Rax) (first.register Rax)
+                      ∙ sym agrees in
+                    let tail = code.rest.rest.rest in
+                    by_giving action next (bool (same_type a b))
+                      (is_any this (compares a) action b
+                        (right_next ∙ with_argument this locals right (with_right a) b has_right)
+                        is_defined)
+                      (go tail.first tt saved.can_read refl (
+                        go tail.rest.first refl tt refl (
+                          go tail.rest.rest tt tt refl (
+                            rest _ h _ last_ready
+                              λ _ _. low_byte_is_bit (t.register Rax) _ _ tests)))))

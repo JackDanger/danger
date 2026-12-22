@@ -1,0 +1,353 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Addresses and provenance, and pointers to statics, thread locals and C functions.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Running use
+    forget_step, run_load_address, symbol_is_low, take_step, use_memory
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, add_with, set_register, test, wrap
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use Mov, R14, Rax, Rdi, Reg, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Intrinsic use
+    CFunctionPointer, StaticPointer, ThreadLocalPointer
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, PublicIn, Shared, advances_reflexive, along, assuming,
+    context_with, go, passed, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use Computes, with_others_changes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    Operates, Poised, giving, if_found, in_word_bytes, no_action, performing, represents_u64,
+    usize_found, usize_is_u64
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Locked use bind_done, with_frame
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use afresh, at_root, go_finding
+from Rattle.x64_refinement.specs.Lemmas.Invariant use IsFrame, Scope
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, cond_found
+from RattleDenotation.Context use as_usize, performs, type_layout, usize_value
+from RattleDenotation.Expressions use Locals, nonzero_addresses, pointer_to
+from RattleDenotation.Operations use find_thread_local, on_memory, on_world
+from RattleFunction.Agreement use block_is, is_own, is_real
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use finds_exposed, finds_thread_local
+from RattleFunction.Proofs.Blocks use by_test, set_changes
+from RattleFunction.Proofs.Frame use
+    after_change, block_found, change_agrees, change_grows, own_view
+from RattleFunction.Proofs.Moves use from_done, public_is_shared
+from RattleInstances.Thread use chooses
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use expose, find_exposed, find_static
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use
+    FunctionId, Intrinsic, StaticId, c_function_pointer, expose_provenance, static_pointer,
+    thread_local_pointer, u64, with_addr, with_exposed_provenance
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Types use instantiate
+from RattleLanguage.Value use BlockId, Pointer, Provenance, Value, int, ptr, to_c_function, uninit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use
+    Block, Memory, block_id, find_block, holds_static, mark_exposed, perform_memory, pointer_into
+use RattleMemory.Result as Results
+from RattleMemory.Result use Result, done, impossible, required
+from RattleTrees.Proofs.Tree use node-bind, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?, get_or, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+found_block : (test : Block → Bool) (first : ℕ) (memory : Memory) (id : BlockId) (it : Block)
+    → find_block test first memory ≡ some (id, it)
+    → (index : ℕ) × (id ≡ first + index) × (get_elem? memory index ≡ some it) × (test it ≡ true)
+found_block _ _ [] _ _ found = absurd (cc only found)
+found_block test first (head ∷ rest) id it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ found in
+    by_test (test head)
+      (λ passes.
+        let same : ◌≡◌ {A = BlockId × Block} (first, head) (id, it) =
+          cc only (by_head true passes) in
+        let is_head = ap (λ (pair : BlockId × Block). pair.1) same in
+        (0, omega only (ap (λ (pair : BlockId × Block). pair.0) same), ap some is_head,
+          ap test (sym is_head) ∙ passes))
+      λ fails.
+        let (index, is_id, has_block, passes) =
+          found_block test (first + 1) rest id it (by_head false fails) in
+        (suc index, omega only is_id, has_block, passes)
+
+was_found : {A : Type 0} (option : Option A) {a : A} → required option ≡ done a → option ≡ some a
+was_found (some _) gives = ap some (from_done _ _ gives)
+was_found none gives = absurd (cc only gives)
+
+abbrev static_result : Memory → Option (BlockId × Block) → Result (Pointer × Memory)
+static_result memory option =
+    Results.◌>>=◌ (required option)
+      λ found. done (pointer_into found.0 found.1.addresses.start, memory)
+
+abbrev exposing : Memory → BlockId → Option Block → Memory
+exposing memory id found = elim found [
+  | some it ↦ set memory id (record it { exposed = true })
+  | none ↦ memory
+]
+
+abbrev pub is_some_real : Option Block → Bool
+is_some_real found = elim found [ some it ↦ is_real it | none ↦ false ]
+
+mod _ (id : StaticId) (memory : Memory) where
+  pub static_is_possible : ¬ (perform_memory x86_64 (find_static id) tt memory ≡ impossible)
+  static_is_possible =
+      elim (find_block (holds_static id) 0 memory)
+        as (λ found. ¬ (static_result memory found ≡ impossible)) [
+          | some _ ↦ λ wrong. absurd (cc only wrong)
+          | none ↦ λ wrong. absurd (cc only wrong)
+        ]
+
+  pub static_found : (answer : Pointer × Memory)
+      → perform_memory x86_64 (find_static id) tt memory ≡ done answer
+      → (own : BlockId) × (it : Block) × (get_elem? memory own ≡ some it)
+        × (holds_static id it ≡ true)
+        × ◌≡◌ {A = Pointer × Memory} (pointer_into own it.addresses.start, memory) answer
+  static_found answer gives =
+      let (found, is_found, ends) =
+        bind_done (required (find_block (holds_static id) 0 memory)) _ gives in
+      let (index, is_id, has_block, passes) =
+        found_block (holds_static id) 0 memory found.0 found.1 (was_found _ is_found) in
+      let same : found.0 ≡ index = omega only is_id in
+      (found.0, found.1, ap (get_elem? memory) same ∙ has_block, passes, from_done _ _ ends)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  after_exposing : (found : Option BlockId)
+      → ((id : BlockId) → found ≡ some id → block_is is_real shared.memory id ≡ true)
+      → IsFrame scope locals (record shared { memory = mark_exposed found shared.memory }) bytes
+  after_exposing none _ = frame
+  after_exposing (some id) is_shared =
+      let setting = this.host.setting in
+      let (old, has_old, is_really) = block_found is_real shared.memory id (is_shared id refl) in
+      let new = record old { exposed = true } in
+      let changes = set_changes shared.memory id old new has_old in
+      let grows = change_grows {setting = setting} changes λ it found.
+        let same : old ≡ it = cc only (has_old, found) in
+        (ap (λ (b : Block). b.kind) same, ap (λ (b : Block). b.addresses) same) in
+      let same_view : own_view setting (some new) ≡ own_view setting (some old) =
+        let view = λ (it : Block) (b : Bool).
+          only_if (old.live && is_own setting old)
+            (cond b (record old { contents = λ _. uninit; exposed = false }) it) in
+        ap (view new) is_really ∙ sym (ap (view old) is_really) in
+      subst⁻¹
+        (λ it. IsFrame scope locals (record shared { memory = exposing shared.memory id it }) bytes)
+        has_old
+        (with_others_changes frame (record shared { memory = exposing shared.memory id (some old) })
+          bytes
+          (record {
+            memory = grows;
+            tables = (advances_reflexive {this = this} {shared = shared}).tables;
+          })
+          (after_change frame.in_frame scope.blocks bytes changes grows
+            (change_agrees changes (DescribedIn this shared.tables) bytes bytes grows
+              frame.in_frame.agree (λ address. frame.in_frame.agree id old address has_old)
+              λ _ _ _ _ _ _. refl)
+            (λ _ _ _. refl) (λ _ _. refl)
+            (same_view ∙ ap (own_view setting) (sym has_old) ∙ frame.in_frame.blocks id)
+            (frame.in_frame.are_new id))
+          no_updates λ _ _. refl)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  -- The answer is a copy of this register.
+  answering : (r : Register) (value : Value)
+      → Is (Mov Rax (Reg r)) at from to
+      → Represents (PublicIn this h.shared) (s.register r) value
+      → At aim (next value) h from s
+  answering r value code represents = go code tt tt refl (
+      poised.takes_answer value h (set_register Rax (s.register r) s) poised.ready
+        (in_word_bytes this h.shared _ value represents))
+
+mod _ {linked : Linked} (this : Activation linked) (Public : Provenance → Type 0) (word : ℕ) where
+  pub address_as_u64 : (pointer : Pointer)
+      → Represents Public word (ptr pointer)
+      → Represents Public word (int u64 (pos pointer.address))
+  address_as_u64 pointer represents =
+      subst (λ n. Represents Public word (int u64 (pos n))) represents.1
+        (represents_u64 Public word represents.0)
+
+  address_as_usize : (pointer : Pointer)
+      → Represents Public word (ptr pointer)
+      → Represents Public word (usize_value (the_context this) pointer.address)
+  address_as_usize pointer represents =
+      subst⁻¹ (λ ty. Represents Public word (int ty (pos pointer.address))) (usize_is_u64 this)
+        (address_as_u64 pointer represents)
+
+  usize_as_word : (value : Value) (n : ℕ)
+      → as_usize (the_context this) value ≡ some n
+      → Represents Public word value
+      → (word < 2 ^ 64) × (word ≡ n)
+  usize_as_word value n found represents =
+      let it = subst (Represents Public word) (usize_found this value n found) represents in
+      omega only (it.1, ((fits_iff u64 (pos n)).0 it.0).1)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  pub addr_operates : (values : List Value) → Operates at aim h from to s next Intrinsic.addr values
+  addr_operates [ ptr pointer ] code given = giving next _ (
+      answering at from poised Rdi _ code
+        (address_as_usize this (PublicIn this h.shared) _ pointer given.0.represents))
+  addr_operates _ _ _ = no_action next
+
+  pub with_addr_operates : (values : List Value) → Operates at aim h from to s next with_addr values
+  with_addr_operates [ ptr pointer, value ] code given =
+      if_found next (as_usize (the_context this) value) _ λ address found.
+        let is_word =
+          usize_as_word this (PublicIn this h.shared) _ value address found given.1.0.represents in
+        let answer = ptr (record pointer { address = address }) in
+        giving next answer
+          (answering at from poised Rsi answer code (is_word.0, is_word.1, given.0.represents.2))
+  with_addr_operates _ _ _ = no_action next
+
+  pub expose_operates :
+      (values : List Value) → Operates at aim h from to s next expose_provenance values
+  expose_operates [ ptr pointer ] code given =
+      let answer = usize_value (the_context this) pointer.address in
+      let is_shared =
+        public_is_shared (DescribedIn this h.shared.tables) h.shared.memory pointer
+          given.0.represents.2 in
+      let after = record (passed h) {
+        shared.memory = mark_exposed (block_id pointer) h.shared.memory;
+      } in
+      let still : Poised aim after s to next = record {
+        scope = poised.scope;
+        locals = poised.locals;
+        ready =
+            with_frame poised.ready
+              (after_exposing poised.ready.frame (block_id pointer) is_shared);
+        takes_answer = poised.takes_answer;
+      } in
+      performing next (on_memory (expose pointer)) (λ _. some answer)
+        (use_memory (expose pointer) _ this.site.callers refl tt is_shared
+          (λ _ wrong. absurd (cc only wrong))
+          λ _ _ memory gives.
+            (subst
+              (λ (pair : Unit {0} × Memory).
+                At aim (pure answer >>= next) (record (passed h) { shared.memory = pair.1 }) from s)
+              (from_done _ _ gives)
+              (along (pure-bind answer next) (
+                answering at from still Rdi answer code (
+                  address_as_usize this (PublicIn this h.shared) _ pointer
+                    given.0.represents)))).from)
+  expose_operates _ _ _ = no_action next
+
+  pub with_exposed_operates :
+      (values : List Value) → Operates at aim h from to s next with_exposed_provenance values
+  with_exposed_operates [ value ] code given =
+      if_found next (as_usize (the_context this) value) _ λ address found.
+        let is_word =
+          usize_as_word this (PublicIn this h.shared) _ value address found given.0.represents in
+        performing next (on_memory (find_exposed address)) (λ pointer. some (ptr pointer))
+          (go_finding h {s = s} poised.ready.frame _ address
+            (λ pointer. pure (ptr pointer) >>= next) finds_exposed refl
+            λ after bytes provenance frame is_public.
+              let answer = ptr (record { address = address; provenance = provenance }) in
+              let still : Poised aim (afresh after) (record s { bytes = bytes }) to next = record {
+                scope = poised.scope;
+                locals = poised.locals;
+                ready = with_frame poised.ready frame;
+                takes_answer = poised.takes_answer;
+              } in
+              along (pure-bind answer next)
+                (answering at from still Rdi answer code (is_word.0, is_word.1, is_public)))
+  with_exposed_operates _ _ _ = no_action next
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) where
+  pub static_pointer_computes :
+      (id : StaticId) → StaticPointer id at from to → Computes aim scope from to (static_pointer id)
+  static_pointer_computes id code locals h s next _ ready rest = assuming λ well_formed _.
+      performing next (on_memory (find_static id)) (λ pointer. some (ptr pointer))
+        (use_memory (find_static id) _ this.site.callers refl tt tt
+          (λ _. static_is_possible id h.shared.memory)
+          λ _ answer memory gives.
+            let (own, it, has_block, is_static, same) =
+              static_found id h.shared.memory (answer, memory) gives in
+            let (is_really, is_placed) = well_formed.has_statics own it id has_block is_static in
+            let address = at.image.address (Symbol.Static id) in
+            let value = ptr (pointer_into own it.addresses.start) in
+            run_load_address code
+              (subst
+                (λ (pair : Pointer × Memory).
+                  At aim (pure (ptr pair.0) >>= next) (record (passed h) { shared.memory = pair.1 })
+                    to (set_register Rax address s))
+                same
+                (along (pure-bind value next) (
+                  rest value (passed h) (set_register Rax address s) ready λ _ _.
+                    (omega only (symbol_is_low at.image (Symbol.Static id)),
+                      sym (is_placed ∙ this.host.is_linked.static_address id),
+                      ap is_some_real has_block ∙ is_really)))).from)
+
+  pub thread_local_pointer_computes : (id : StaticId)
+      → ThreadLocalPointer id at from to
+      → Computes aim scope from to (thread_local_pointer id)
+  thread_local_pointer_computes id code locals h s next _ ready rest =
+      let is_available = (the_declarations this).target.has_thread_locals in
+      let declared = (the_declarations this).thread_locals id in
+      if_found next (cond is_available declared none) _ λ item is_declared.
+        let has_item = (cond_found is_available declared is_declared).1 in
+        let finds = λ (layout : Layout).
+          performs (on_world (find_thread_local id layout.size layout.align))
+            λ pointer. some (ptr pointer) in
+        if_found next
+          (instantiate (the_declarations this) (record { parameter_count = 0; terms = item.terms })
+            [])
+          (λ environment. bind (type_layout (context_with this.host environment) item.type) finds)
+          λ environment has_environment.
+            if_found next (type_layout (context_with this.host environment) item.type) finds
+              λ layout has_layout.
+                let first = at.image.address (Symbol.ThreadLocal id) in
+                let address = wrap (this.host.setting.thread_pointer + first) in
+                let has_pointer : s.register R14 ≡ wrap this.host.setting.thread_pointer =
+                  ap (λ others. get_or others 3 0) ready.keeps_others
+                  ∙ this.is_entry.is_call.passes.has_thread_pointer in
+                performing next (on_world (find_thread_local id layout.size layout.align))
+                  (λ pointer. some (ptr pointer))
+                  (go_finding h {s = s} ready.frame _ address
+                    (λ pointer. pure (ptr pointer) >>= next)
+                    (finds_thread_local (
+                      this.host.is_linked.thread_local_offset id item environment layout has_item
+                        has_environment has_layout))
+                    refl
+                    λ after bytes provenance frame is_public.
+                      let value = ptr (record { address = address; provenance = provenance }) in
+                      let t = set_register Rax first (record s { bytes = bytes }) in
+                      let added : At aim (next value) (afresh after) code.middle t =
+                        go code.rest tt tt refl (
+                          rest value (afresh after) (add_with Rax (s.register R14) 0 t)
+                            (with_frame ready frame)
+                            λ _ _. (omega only has_pointer, omega only has_pointer, is_public)) in
+                      along (pure-bind value next)
+                        (record { from = run_load_address code.first added.from }))
+
+  pub c_function_pointer_computes : (id : FunctionId)
+      → CFunctionPointer id at from to
+      → Computes aim scope from to (c_function_pointer id)
+  c_function_pointer_computes id code locals h s next _ ready rest =
+      let address = at.image.address (Symbol.Function id) in
+      let limits : (0 < address) × IsUserAddress address =
+        omega only (symbol_is_low at.image (Symbol.Function id),
+          at.image.has_symbol (Symbol.Function id), this.host.is_linked.is_not_null) in
+      let space : address_space (the_declarations this).target ≡ 2 ^ 64 =
+        ap address_space this.host.is_linked.is_for_x86 in
+      let value = pointer_to (λ origin. to_c_function origin id) (address - 1) in
+      along (node-bind _ next) (
+        at_root _ (
+          take_step _
+            (chooses (nonzero_addresses (the_declarations this).target) _ this.site.callers
+              (address - 1, omega only (limits, space)))
+            (forget_step (
+              run_load_address code
+                (along (pure-bind value next) (
+                  rest value (passed h) (set_register Rax address s) ready λ _ _.
+                    (omega only limits, omega only limits,
+                      (this.host.is_linked.c_pointers (address - 1 + 1) id).1
+                        (omega only limits)))).from))))

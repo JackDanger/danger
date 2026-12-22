@@ -1,0 +1,235 @@
+-- SPDX-License-Identifier: MIT
+-- origin: core-math/src/binary64/hypot/hypot.c
+-- Copyright (c) 2022 Alexei Sibidanov.
+-- Ported to Rust in 2025, TG
+-- Approximate CORE-MATH commit: 8ea8ea35c518
+--
+-- Correctly-rounded Euclidean distance function (hypot) for binary64 values.
+--
+-- Copyright (c) 2022-2026 Alexei Sibidanov <sibid@uvic.ca>.
+--
+-- This file is part of the CORE-MATH project
+-- (https://core-math.gitlabpages.inria.fr/).
+--
+-- Permission is hereby granted, free of charge, to any person obtaining a copy
+-- of this software and associated documentation files (the "Software"), to deal
+-- in the Software without restriction, including without limitation the rights
+-- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+-- copies of the Software, and to permit persons to whom the Software is
+-- furnished to do so, subject to the following conditions:
+--
+-- The above copyright notice and this permission notice shall be included in all
+-- copies or substantial portions of the Software.
+--
+-- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+-- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+-- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+-- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+-- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+-- SOFTWARE.
+--
+-- ===-- Implementation header for hypot -------------------------*- C++ -*-===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- What `power.rt` and `roots.rt` compute, operation by operation.
+use Prim.Native.Nat as Nat
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.core.specs.Numbers.Elementary.Models.CubeTable use cube_roots
+use Rattle.core.specs.Numbers.Elementary.Models.Double as D
+from Rattle.core.specs.Numbers.Elementary.Models.Exp use
+    exp_of_large_product, growth, odd, per_step, power, whole
+from Rattle.core.specs.Numbers.Elementary.Models.Log use Reduced, ln, reduce, usual, wrapping_sub
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use
+    abs, from_bits, lit, mul_add, neg, sqrt, to_bits, to_whole, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Elementary.Models.QuarterTurns use at_or
+use RattleIeee.Arithmetic as Arithmetic
+from RattleIeee.Arithmetic use toward_zero
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonicalize, fin, is_sign_negative, with_sign
+from RattleIntegers.Integer use magnitude, negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use []
+from std.Option use Option, get_or, none, some
+from std.Path use ◌≡◌
+
+abbrev pub log_series : Float → Float
+log_series r =
+    let first = mul_add r (lit 0xbfd0000000000007) (lit 0x3fd5555555555557) in
+    let second = mul_add r (lit 0xbfc555555523b986) (lit 0x3fc99999997d4515) in
+    let third = mul_add r (lit 0xbfc0002e56eb8b7d) (lit 0x3fc2494c5fcfd05f) in
+    mul_add (r * r) (mul_add (r * r) third second) first
+
+unfoldable pub logarithm : Reduced → D.Double
+logarithm x =
+    let r = x.2 in
+    let line = D.fast_sum x.0 r in
+    let high =
+      mul_add (r * r) (mul_add r (lit 0x3fd5555555555557) (lit 0xbfe0000000000000)) line.0 in
+    let missed = mul_add (r * (lit 0xbfe0000000000000)) r (line.0 - high) in
+    (high, mul_add (r * r * r) (log_series r) (missed + (x.1 + line.1)))
+
+abbrev pub shifted : D.Double → Float → Float
+shifted log y = mul_add log.0 (y * per_step) whole
+
+abbrev pub is_moderate : D.Double → Float → Bool
+is_moderate log y = lt (abs (shifted log y - whole)) (lit 0x40ff7e8000000000)
+
+abbrev pub rest : D.Double → Float → Float
+rest log y =
+    let back = mul_add (shifted log y) (lit 0xbf762e42fefc0000) (lit 0x42c0a2b23f3d0000) in
+    mul_add y log.1
+      (mul_add (shifted log y - whole) (lit 0x3d3c610ca86c3899) (mul_add y log.0 back))
+
+abbrev pub grown : D.Double → Float → Float
+grown log y =
+    let row = power (to_bits (shifted log y)) in
+    mul_add row.0 (growth row.1 (rest log y) (rest log y)) row.0
+
+abbrev pub is_far : Float → Bool
+is_far x = lt (lit 0x4087700000000000) (abs x) && lt (abs x) (lit 0x7e37e43c8800759c)
+
+abbrev pub nearer_end : Float → Float
+nearer_end x = cond (lt x (lit 0)) (lit 0) (lit 0x7ff0000000000000)
+
+unfoldable pub out_of_range : Float → Option Float
+out_of_range x = cond (is_far x) (some (nearer_end x)) none
+
+unfoldable pub raised : D.Double → Float → Option Float
+raised log y = cond (is_moderate log y) (some (grown log y)) (out_of_range (log.0 * y))
+
+unfoldable pub moderate_power : (bits : ℕ) → Float → Option Float
+moderate_power bits y =
+    cond (ltb (wrapping_sub bits 0x10000000000000) 0x7fe0000000000000)
+      (raised (logarithm (reduce bits usual)) y) none
+
+unfoldable pub size_power : (x y : Float) → Float
+size_power x y = get_or (moderate_power (to_bits x) y) (exp_of_large_product (ln x) y)
+
+unfoldable pub is_whole : Float → Bool
+is_whole x = eq (to_whole toward_zero x) x
+
+unfoldable pub any_power : (x y : Float) → Float
+any_power self exponent =
+    let x = canonicalize self in
+    let y = canonicalize exponent in
+    let size =
+      cond (eq self (lit 0xbff0000000000000)) (lit 0x3ff0000000000000) (size_power (abs x) y) in
+    cond (eq exponent (lit 0x0000000000000000) || eq self (lit 0x3ff0000000000000))
+      (lit 0x3ff0000000000000)
+      (cond
+        (not (is_whole y) && lt self (lit 0x0000000000000000) && le (lit 0xffefffffffffffff) self)
+        (sqrt x)
+        (cond (is_whole y && not (is_whole (y * (lit 0x3fe0000000000000)))) (odd self size) size))
+
+unfoldable pub powf : (x y : Float) → Float
+powf x y = get_or (moderate_power (to_bits x) (canonicalize y)) (any_power x y)
+
+unfoldable pub cube_row : ℕ → Float × Float
+cube_row index =
+    let row = at_or cube_roots (Nat.◌%◌ index 96) [] in
+    (canonicalize (at_or row 0 D.zero), canonicalize (at_or row 1 D.zero))
+
+unfoldable pub cube_parts : (bits bias : ℕ) → Float × Float
+cube_parts bits bias =
+    let part = Nat.◌/◌ bits (2 ^ 47) in
+    let significand = from_bits (Nat.◌+◌ (Nat.◌%◌ bits (2 ^ 52)) 0x3ff0000000000000) in
+    ((cube_row part).0 * from_bits (Nat.◌*◌ (Nat.◌+◌ (Nat.◌/◌ part 96) bias) (2 ^ 52)),
+      mul_add significand (cube_row part).1 (lit 0xbff0000000000000))
+
+abbrev pub cube_series : Float → Float
+cube_series gap =
+    let square = gap * gap in
+    let first = mul_add gap (lit 0xbfbc71c71c71d305) (lit 0x3fd5555555555555) in
+    let second = mul_add gap (lit 0xbfa511e8c9ab3e19) (lit 0x3faf9add3c0dcad8) in
+    let third =
+      mul_add square (lit 0x3f9378bf5a63dd75)
+        (mul_add gap (lit 0xbf980affd64cea3f) (lit 0x3f9ee710e8502251)) in
+    mul_add (square * square) third (mul_add square second first)
+
+unfoldable pub signed : (x size : Float) → Float
+signed x size = canonicalize (with_sign (is_sign_negative x) (lit 0x3ff0000000000000)) * size
+
+unfoldable pub normal_cbrt : Float → (bits bias : ℕ) → Float
+normal_cbrt x bits bias =
+    let it = cube_parts bits bias in
+    mul_add (signed x it.0 * it.1) (cube_series it.1) (signed x it.0)
+
+unfoldable pub cbrt : Float → Float
+cbrt x =
+    let size = with_sign false x in
+    cond (le (lit 0x0010000000000000) size && le size (lit 0x7fefffffffffffff))
+      (normal_cbrt x (to_bits size) 682)
+      (cond (lt (lit 0x0000000000000000) size && le size (lit 0x7fefffffffffffff))
+        (normal_cbrt x (to_bits (canonicalize size * (lit 0x4350000000000000))) 664)
+        (canonicalize x))
+
+abbrev pub root_and_rest : (long short : Float) → Float × Float
+root_and_rest long short =
+    let a = D.product long long in
+    let b = D.product short short in
+    let squares = D.fast_sum a.0 b.0 in
+    let root = sqrt squares.0 in (root, mul_add root (neg root) squares.0 + (squares.1 + a.1 + b.1))
+
+unfoldable pub diagonal : (long short : Float) → Float
+diagonal long short =
+    let it = root_and_rest long short in mul_add it.1 (lit 0x3fe0000000000000 / it.0) it.0
+
+unfoldable pub scaled_diagonal : (long short : Float) → Float
+scaled_diagonal long short =
+    let up = lit 0x6bb0000000000000 in
+    let down = lit 0x1430000000000000 in
+    cond (lt (lit 0x7fefffffffffffff) long) long (
+      cond (lt (lit 0x7fefffffffffffff) short || eq long (lit 0x0000000000000000)) short (
+        cond (lt (lit 0x3ff0000000000000) long) (diagonal (long * down) (short * down) * up)
+          (diagonal (long * up) (short * up) * down)))
+
+unfoldable pub hypot : (x y : Float) → Float
+hypot self other =
+    let x = canonicalize (with_sign false self) in
+    let y = canonicalize (with_sign false other) in
+    let long = cond (lt y x) x y in
+    let short = cond (lt y x) y x in
+    cond (lt (lit 0x2d30000000000000) long && lt long (lit 0x52b0000000000000))
+      (diagonal long short) (scaled_diagonal long short)
+
+-- It takes at most `steps` digits of the exponent.
+unfoldable pub squaring : Format → (steps : ℕ) (power square : Float) (rest : ℕ) → Float
+squaring _ zero power _ _ = power
+squaring _ (suc _) power _ zero = power
+squaring f (suc steps) power square (suc n) =
+    squaring f steps (cond (eqb (Nat.◌%◌ (suc n) 2) 1) (Arithmetic.mul f power square) power)
+      (Arithmetic.mul f square square) (Nat.◌/◌ (suc n) 2)
+
+abbrev pub power_of : Format → Float → ℕ → Float
+power_of f x n = squaring f n (fin false 1 (pos 0)) (rounded f x) n
+
+abbrev pub power_of32 : Float → ℕ → Float
+power_of32 = power_of binary32
+
+abbrev pub power_of64 : Float → ℕ → Float
+power_of64 = power_of binary64
+
+-- What is left of the loop gives this.
+abbrev pub Squares : Format → (goal power square : Float) (rest : ℕ) → Type 0
+Squares f goal power square rest =
+    (steps : ℕ) × Nat.◌≤◌ rest steps × (squaring f steps power square rest ≡ goal)
+
+unfoldable pub powi : Format → Float → ℤ → Float
+powi f x (pos n) = power_of f x n
+powi f x (negsuc n) = Arithmetic.div f (fin false 1 (pos 0)) (power_of f x (magnitude (negsuc n)))
+
+abbrev pub powi32 : Float → ℤ → Float
+powi32 = powi binary32
+
+abbrev pub powi64 : Float → ℤ → Float
+powi64 = powi binary64

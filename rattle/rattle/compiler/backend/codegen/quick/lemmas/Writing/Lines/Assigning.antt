@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A word is put in its home.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanMove, Fetches, PutsAway, Runs, Spares, operand_for, room_for, word_at
+from Rattle.flat.specs.Internal.Writing.Moving use
+    Assigns, CanStore, IsStorable, Receives, Spills, StoresTo, is_stored, room_from
+from Rattle.flat.specs.Lemmas.Writing.Lines.Fetching use slot_is_memory
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    gpr_kept, keeps_less, keeps_now, keeps_then, reaches_less, reaches_now, reaches_then,
+    register_fits, slot_address, spares_now, spent_is_scratch
+from Rattle.flat.specs.Lemmas.Writing.Lines.Wholes use SpillsWhole
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.x64_layout_theory.specs.Lemmas.Reading use load_low
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, store_bytes_outside
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub can_spill : (slot : ℕ) (from : Place)
+    → IsStorable 8 from
+    → CanStore (operand_for (Place.Slot slot)) 8 from 0
+can_spill slot _ storable = record {
+  is_memory = slot_is_memory slot;
+  is_width = inr (inr (inr refl));
+  is_storable = storable;
+  is_apart = (omega only, omega only, omega only);
+}
+
+pub is_real : (to : ℕ) (from : Place) → CanMove to from → to < 32
+is_real _ (Place.Register _) can = can.0
+is_real _ _ can = can
+
+mod _ (slot : ℕ) (from : Place) (own : ℕ) where
+  pub assigns_nothing : is_stored slot own ≡ false → Assigns 255 slot from own []
+  assigns_nothing stays _ core _ fits _ = reaches_now (record {
+    keeps = keeps_now _ fits;
+    word = word_at core from % 2 ^ 64;
+    fits = omega only;
+    is_moved = λ _. refl;
+    in_register = λ never. absurd (omega only never);
+    in_slot = rw stays;
+  })
+
+  pub assigns_slot : (lines : List Line)
+      → is_stored slot own ≡ true
+      → StoresTo (operand_for (Place.Slot slot)) 8 from 0 lines
+      → Assigns 255 slot from own lines
+  assigns_slot _ goes stores place core low fits (can, may) =
+      let (small, (inside, allowed)) = may goes in
+      let at = slot_address core slot small (omega only inside) in
+      reaches_less (stores place core low fits (can, rw at allowed)) λ _ (keeps, bytes). record {
+        keeps = keeps_less _ keeps λ register is. inr (spent_is_scratch from 0 register is);
+        word = word_at core from % 2 ^ 64;
+        fits = omega only;
+        is_moved = λ _. refl;
+        in_register = λ never. absurd (omega only never);
+        in_slot = rw goes (rw at at bytes);
+      }
+
+  mod _ (to : ℕ) (small : to < 32) (first : List Line) (fetches : Fetches to from first) where
+    pub assigns_register : is_stored slot own ≡ false → Assigns to slot from own first
+    assigns_register stays place core low fits (can, _) =
+        reaches_less (fetches place core low fits can) λ new (spares, has). record {
+          keeps = keeps_less _ spares.0 λ _ is. grind_qf only is;
+          word = register_word new to;
+          fits = register_fits new to spares.0.fits;
+          is_moved = elim [
+            | inl never ↦ absurd (omega only (never, small))
+            | inr moved ↦ rw (← has moved) (sym (mod-eq_of_lt (register_fits new to spares.0.fits)))
+          ];
+          in_register = λ _. refl;
+          in_slot = rw stays spares.1;
+        }
+
+    pub assigns_both : (second : List Line)
+        → ¬ (to ≡ 4)
+        → is_stored slot own ≡ true
+        → StoresTo (operand_for (Place.Slot slot)) 8 (Place.Register to) 0 second
+        → Assigns to slot from own (first ++ second)
+    assigns_both _ apart goes stores place core low fits (can, may) =
+        let (near, (inside, allowed)) = may goes in
+        reaches_then (fetches place core low fits can) λ middle (spares, has).
+          let same = gpr_kept spares.0 4 (omega only) (grind_qf only apart) in
+          let at = slot_address middle slot near (omega only (inside, same)) in
+          let whole = mod-eq_of_lt (register_fits middle to spares.0.fits) in
+          reaches_less
+            (stores place middle low spares.0.fits (tt, rw (at, same, spares.0.rights) allowed))
+            λ _ (keeps, bytes). record {
+              keeps =
+                  keeps_then (keeps_less _ spares.0 λ _ is. grind_qf only is) keeps
+                    λ _ never. absurd never;
+              word = register_word middle to;
+              fits = register_fits middle to spares.0.fits;
+              is_moved = elim [
+                | inl never ↦ absurd (omega only (never, small))
+                | inr moved ↦ rw (← has moved) (sym whole)
+              ];
+              in_register = λ _. keeps.registers to small λ never. never;
+              in_slot = rw goes (rw (at, same, spares.1, whole) at bytes);
+            }
+
+mod _ (to slot from : ℕ) where
+  abbrev pub Copies : List Line → Type 0
+  Copies =
+      Runs (λ _ _. Unit)
+        λ _ old new.
+          Spares [ to ] old new
+          × (register_word new from ≡ register_word old from)
+          × (¬ (to ≡ 255) → register_word new to ≡ register_word old from)
+
+  pub copies_nothing : (to ≡ 255) ⊎ (to ≡ from) → Copies []
+  copies_nothing which _ _ _ fits _ = reaches_now (spares_now _ fits, refl,
+      elim which [ inl missing ↦ λ there. absurd (there missing) | inr same ↦ λ _. rw same refl ])
+
+  pub copies : (lines : List Line)
+      → (from < 32) × ¬ (to ≡ from)
+      → Fetches to (Place.Register from) lines
+      → Copies lines
+  copies _ (small, other) fetches place core low fits _ =
+      reaches_less (fetches place core low fits tt) λ _ (spares, has).
+        (spares, spares.0.registers from small (grind_qf only other), λ _. has tt)
+
+  pub keeps_in_register :
+      (lines : List Line) → slot ≡ 0xffffffff → Copies lines → PutsAway (to, slot) from lines
+  keeps_in_register _ missing does place core low fits _ =
+      reaches_less (does place core low fits tt) λ _ (spares, _, has). record {
+        keeps = spares.0;
+        bytes = λ address. inl (ap (λ (bytes : ℕ → ℕ). bytes address) spares.1);
+        in_register = has;
+        in_slot = λ there. absurd (there missing);
+      }
+
+  pub keeps_in_both : (first second : List Line)
+      → ¬ (slot ≡ 0xffffffff) × ¬ (to ≡ 4) × ((to ≡ 255) ⊎ (to < 32))
+      → from < 16
+      → Copies first
+      → StoresTo (operand_for (Place.Slot slot)) 8 (Place.Register from) 0 second
+      → PutsAway (to, slot) from (first ++ second)
+  keeps_in_both _ _ (there, apart, real) is_word does stores place core low fits may =
+      let room : room_for from ≡ 8 = grind_qf only is_word in
+      let (near, (inside, allowed)) = rw room at (may there) in
+      reaches_then (does place core low fits tt) λ middle (spares, still, has).
+        let same = gpr_kept spares.0 4 (omega only) (grind_qf only apart) in
+        let at = slot_address middle slot near (omega only (inside, same)) in
+        let small = register_fits core from fits in
+        reaches_less
+          (stores place middle low spares.0.fits (tt, rw (at, same, spares.0.rights) allowed))
+          λ _ (keeps, stored).
+            let bytes = rw (at, same, spares.1, still, mod-eq_of_lt small) at stored in
+            record {
+              keeps = keeps_then spares.0 keeps λ _ never. absurd never;
+              bytes = λ address.
+                  let outside =
+                    store_bytes_outside core.mem 8 (core.gpr 4 + slot) (register_word core from)
+                      address in
+                  rw (bytes, room) (grind_qf only (outside, there));
+              in_register = λ is_there.
+                  keeps.registers to (grind_qf only (real, is_there)) (λ never. never)
+                  ∙ has is_there;
+              in_slot = λ _. rw bytes (load_bytes-store_bytes core.mem 8 _ _ small);
+            }
+
+  pub keeps_whole : (first second : List Line)
+      → ¬ (slot ≡ 0xffffffff) × ¬ (to ≡ 4) × ((to ≡ 255) ⊎ (to < 32))
+      → 16 ≤ from
+      → Copies first
+      → SpillsWhole slot from second
+      → PutsAway (to, slot) from (first ++ second)
+  keeps_whole _ _ (there, apart, real) is_float does spills place core low fits may =
+      let room : room_for from ≡ 16 = grind_qf only is_float in
+      let test : ltb from 16 ≡ false = grind_qf only is_float in
+      reaches_then (does place core low fits tt) λ middle (spares, still, has).
+        let same = gpr_kept spares.0 4 (omega only) (grind_qf only apart) in
+        let all = middle.vec (from - 16) in
+        let own : register_word middle from ≡ all % 2 ^ 64 = rw test refl in
+        let half = sym own ∙ still in
+        reaches_less
+          (spills place middle low spares.0.fits
+            (rw (same, spares.0.rights) (rw room at (may there))))
+          λ new (keeps, stored).
+            let bytes = rw (same, spares.1) at stored in
+            record {
+              keeps = keeps_then spares.0 keeps λ _ never. absurd never;
+              bytes = λ address.
+                  let outside = store_bytes_outside core.mem 16 (core.gpr 4 + slot) all address in
+                  rw (bytes, room) (grind_qf only (outside, there));
+              in_register = λ is_there.
+                  keeps.registers to (grind_qf only (real, is_there)) (λ never. never)
+                  ∙ has is_there;
+              in_slot = λ _.
+                  let whole : load_bytes new.mem 16 (core.gpr 4 + slot) ≡ all =
+                    rw bytes (load_bytes-store_bytes core.mem 16 _ all (spares.0.fits.1 _)) in
+                  load_low new.mem keeps.fits.2 8 16 _ (omega only)
+                  ∙ ap (λ it. it % 2 ^ 64) whole
+                  ∙ half;
+            }
+
+pub receives_word : (slot : ℕ) (from : Place) (lines : List Line)
+    → (slot ≡ 0xffffffff) ⊎ (room_from from ≡ 8)
+    → Spills slot from lines
+    → Receives slot from lines
+receives_word slot from _ narrow spills place core low fits (can, may) =
+    let room : ¬ (slot ≡ 0xffffffff) → room_from from ≡ 8 = grind_qf only narrow in
+    let word = word_at core from % 2 ^ 64 in
+    reaches_less (spills place core low fits (can, λ there. rw (room there) at (may there)))
+      λ _ (keeps, bytes). record {
+        keeps = keeps;
+        bytes = λ address.
+            let outside = store_bytes_outside core.mem 8 (core.gpr 4 + slot) word address in
+            rw bytes (grind_qf only (outside, room));
+        in_slot = λ there.
+            let test : eqb slot 0xffffffff ≡ false = grind_qf only there in
+            rw (bytes, test) (load_bytes-store_bytes core.mem 8 _ word (omega only));
+      }
+
+pub receives_whole : (slot from : ℕ) (lines : List Line)
+    → ¬ (slot ≡ 0xffffffff) × (16 ≤ from)
+    → SpillsWhole slot from lines
+    → Receives slot (Place.Register from) lines
+receives_whole slot from _ (there, is_float) spills place core low fits (_, may) =
+    let room : room_for from ≡ 16 = grind_qf only is_float in
+    let test : ltb from 16 ≡ false = grind_qf only is_float in
+    let all = core.vec (from - 16) in
+    reaches_less (spills place core low fits (rw room at (may there))) λ new (keeps, bytes).
+      record {
+        keeps = keeps;
+        bytes = λ address.
+            let outside = store_bytes_outside core.mem 16 (core.gpr 4 + slot) all address in
+            rw (bytes, room) (grind_qf only (outside, there));
+        in_slot = λ _.
+            let whole : load_bytes new.mem 16 (core.gpr 4 + slot) ≡ all =
+              rw bytes (load_bytes-store_bytes core.mem 16 _ all (fits.1 _)) in
+            let half = load_low new.mem keeps.fits.2 8 16 (core.gpr 4 + slot) (omega only) in
+            rw test (omega only (whole, half));
+      }
+
+pub spills_nothing : (from : Place) → Spills 0xffffffff from []
+spills_nothing _ _ _ _ fits _ = reaches_now (keeps_now _ fits, refl)
+
+pub spills : (slot : ℕ) (from : Place) (lines : List Line)
+    → ¬ (slot ≡ 0xffffffff)
+    → StoresTo (operand_for (Place.Slot slot)) 8 from 0 lines
+    → Spills slot from lines
+spills slot _ _ is_slot stores place core low fits (can, may) =
+    let (small, (inside, allowed)) = may is_slot in
+    let at = slot_address core slot small (omega only inside) in
+    let test : eqb slot 0xffffffff ≡ false = grind_qf only is_slot in
+    reaches_less (stores place core low fits (can, rw at allowed))
+      λ _ (keeps, bytes). (keeps, rw test (rw at at bytes))

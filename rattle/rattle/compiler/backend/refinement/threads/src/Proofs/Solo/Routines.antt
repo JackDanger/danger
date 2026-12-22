@@ -1,0 +1,463 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of one of the linker's routines, as part of a plan.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use asks
+from RattleDenotation.Denotation use goes_on
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Invocation, Request, on_memory, on_world, spawn
+from RattleFunction.Agreement use IsPublic, block_is, is_real
+from RattleFunction.Cache use Cache, Updates, no_updates, then_update
+from RattleFunction.Operations use
+    at_builtin, maps, remaps, resumed, routine_result, unmaps, waits, wakes
+from RattleFunction.Processor use Cpu, Processor, Routine
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Simulation use IsCall, IsReturn, State, Synchronizes, after_step, synchronizes
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, bool, no_provenance, ptr, to_block, unit
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Memory, ThreadId, pointer_into
+from RattleThreads.Build use ArePages, Build, Region, kept_at, region_in, setting_of
+from RattleThreads.Kernel use
+    Service, discards, maps, remaps, starts_thread, unmaps, waits, wakes, yields
+from RattleThreads.Proofs.Protocol use
+    GoesOnAlone, IsClean, MirMove, Reserve, Sequel, Spare, cleared, discarded, for_discard, for_map,
+    for_remap, for_reserve, for_spawn, for_unmap, for_wait, for_wake, for_yield, fresh, left_over,
+    may_advise, misunmaps, no_spare, remaps_nothing, reserved, unmaps_nothing, used
+from RattleThreads.Proofs.Sharing.Space use in_whole_pages
+from RattleThreads.Proofs.Solo.Plans use
+    Given, Plan, Tail, after_code, after_mir, at_last, is_undefined, known_in, newborn, recounted
+from RattleThreads.Proofs.Solo.Ranks use if_found, if_reserved
+from RattleThreads.Proofs.Solo.Slots use by_clearing, by_taking
+from RattleThreads.Proofs.Solo.Stretches use free_is_private
+from RattleThreads.Stubs use
+    Clears, Condition, Does, JustReturns, Knowledge, MakesRoom, MapsRegion, Reuses, RunsWithin,
+    StartsThread, Takes, encoding_in
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {Tables : Type 0} {cache : Cache Tables} where
+  still_described : {a b : Tables} (it : Provenance)
+      → Updates cache (λ _. true) a b
+      → cache.Describes a it
+      → cache.Describes b it
+  still_described _ no_updates holds = holds
+  still_described it (then_update rest callee _ last) holds =
+      cache.stays_described callee _ _ it last (still_described it rest holds)
+
+  still_public : {a b : Tables} (old new : Memory)
+      → Updates cache (λ _. true) a b
+      → ((block : BlockId) → block_is is_real old block ≡ true → block_is is_real new block ≡ true)
+      → (it : Provenance) → IsPublic (cache.Describes a) old it
+      → IsPublic (cache.Describes b) new it
+  still_public _ _ _ _ no_provenance holds = holds
+  still_public _ _ _ blocks (to_block block) holds = blocks block holds
+  still_public _ _ later _ it holds = still_described it later holds
+
+mod _ {processor : Processor} {build : Build processor} (given : Given build) (id : ThreadId)
+    (region : Region) (routine : Routine) (arguments : List Value) (start : State processor)
+    (is_call : IsCall processor (setting_of build region) routine arguments start) where
+  from RattleThreads.Proofs.Solo.Inside given id region routine arguments start is_call use
+      CallerGoesOn, HasReturned, InStub, advising, answered_at, asking_at, at_the_call, giving,
+      in_stub_gets, making_room, releasing_pages, resuming, scratch, still_in_stub, top,
+      unreserving, until_request, until_return
+
+  mod _ (mir code : Bool) (m n : ℕ) (callers : List Caller) where
+    abbrev pub CallPlan : Type 0
+    CallPlan = Plan given id region (Tail given id region) mir code no_spare (recounted start m n)
+
+    abbrev pub IsCallOf : (o : Builtin) → (BuiltinAnswer o → Computation) → Type 0
+    IsCallOf o next =
+        (start.thread ≡ at_builtin o next callers)
+        × Does build region (known_in build start) routine arguments start.cpu o
+        × ((answer : BuiltinAnswer o)
+            → CallerGoesOn (resumed (next answer) callers) (routine_result o answer))
+
+    pub map_plan : (size : ℕ) (next : Option Pointer → Computation)
+        → IsCallOf (on_memory (MemoryOp.map_pages size)) next
+        → CallPlan
+    map_plan size next (is_at, inr does, goes_on) =
+        until_request (maps (max 1 size)) _ start.cpu m n at_the_call does
+          λ cpu k _ inside well_formed requests results.
+            at_last (some (maps (max 1 size))) requests λ _.
+              for_map size true next callers is_at inside.agree refl
+                (λ error.
+                  resuming cpu m k inside well_formed (negsuc error) no_spare
+                    (λ _ thread. thread ≡ resumed (next none) callers) _ (results.0 error)
+                    λ later thread still gets is_next.
+                      making_room thread (ptr null) (suc m) (λ _. tt)
+                        (subst (λ it. CallerGoesOn it (ptr null)) (sym is_next) (goes_on none))
+                        later k still gets)
+                λ reached address block aligned low high.
+                  let value : Value = ptr (pointer_into block address) in
+                  resuming cpu m k inside well_formed (pos address) may_advise
+                    (λ memory thread.
+                      (block_is is_real memory block ≡ true)
+                      × (thread ≡ resumed (next (some (pointer_into block address))) callers))
+                    _ (results.1 address block aligned low high)
+                    λ later thread still gets is_next.
+                      advising (range address (max 1 size)) size value thread later (suc m) k
+                        reached still gets is_next.0
+                        (subst (λ it. CallerGoesOn it value) (sym is_next.1)
+                          (goes_on (some (pointer_into block address))))
+    map_plan size next (is_at, inl does, goes_on) =
+        until_request (maps (max 1 size)) _ start.cpu m n at_the_call does
+          λ cpu k _ inside well_formed requests results.
+            at_last (some (maps (max 1 size))) requests λ _.
+              for_map size false next callers is_at inside.agree refl
+                (λ error.
+                  resuming cpu m k inside well_formed (negsuc error) no_spare
+                    (λ _ thread. thread ≡ resumed (next none) callers) _ (results.0 error)
+                    λ later thread still gets is_next.
+                      making_room thread (ptr null) (suc m) (λ _. tt)
+                        (subst (λ it. CallerGoesOn it (ptr null)) (sym is_next) (goes_on none))
+                        later k still gets)
+                λ _ address block _ low high.
+                  let value : Value = ptr (pointer_into block address) in
+                  resuming cpu m k inside well_formed (pos address) no_spare
+                    (λ memory thread.
+                      (block_is is_real memory block ≡ true)
+                      × (thread ≡ resumed (next (some (pointer_into block address))) callers))
+                    (RunsWithin build scratch (λ _. false) (HasReturned value))
+                    (results.1 address block low high)
+                    λ later thread still gets is_next.
+                      until_return thread value later (suc m) k still gets is_next.0 (
+                        subst (λ it. CallerGoesOn it value) (sym is_next.1)
+                          (goes_on (some (pointer_into block address))))
+
+    -- The caller goes on in the same plan, since the routine may have run no instruction.
+    abbrev pub GoesOnAtOnce : Thread → Value → Type 0
+    GoesOnAtOnce thread value =
+        (later : State processor)
+        → IsReturn processor (setting_of build region) routine arguments start value later
+        → (k : ℕ)
+        → Plan given id region (Tail given id region) true code no_spare
+            (answered_at thread later (suc m) k)
+          × Plan given id region (Tail given id region) true true no_spare
+              (answered_at thread later (suc m) k)
+
+    mod _ (value : Value) (next : Computation) (has_moved : Bool) (cpu : Cpu processor.Registers)
+        (k : ℕ) (inside : InStub start.memory cpu.bytes start.tables)
+        (has_returned : (later : Knowledge build) (bytes : ℕ → ℕ)
+          → processor.Returns
+              (setting_of build region)
+              (encoding_in build later)
+              routine arguments start.cpu value
+              (record cpu { bytes = bytes }))
+        (rest : (later : State processor)
+          → IsReturn processor (setting_of build region) routine arguments start value later
+          → Plan given id region
+              (Tail given id region)
+              true has_moved no_spare
+              (answered_at (resumed next callers) later (suc m) k)) where
+      after_no_call : (later : State processor)
+          → Synchronizes processor (setting_of build region) (asking_at cpu m k) later
+          → Plan given id region (Tail given id region) true has_moved no_spare (
+              after_step processor
+                (setting_of build region)
+                later
+                (resumed next callers)
+                later.memory)
+      after_no_call _ (synchronizes {memory} {bytes} {tables} changed updated in_sync _) =
+          let later = record start {
+            memory = memory;
+            cpu = record cpu { bytes = bytes };
+            tables = tables;
+          } in
+          let still = still_in_stub cpu inside changed updated in_sync in
+          rest later (record {
+            in_sync = still.agree;
+            returns = has_returned (known_in build later) bytes;
+            memory = still.may_become;
+            tables = still.has_updates;
+          })
+
+      with_no_call :
+          ((sequel : Sequel build)
+            → GoesOnAlone build id region sequel no_spare (asking_at cpu m k) next callers
+            → MirMove build id region sequel no_spare (asking_at cpu m k))
+          → Plan given id region (Tail given id region) mir has_moved no_spare (asking_at cpu m k)
+      with_no_call move =
+          after_mir (if_found (setting_of build region) (asking_at cpu m k))
+            (λ way.
+              after_step processor (setting_of build region) way.0 (resumed next callers)
+                way.0.memory)
+            (λ _ goes. move _ λ later synced. goes (later, no_provenance, synced, tt))
+            λ way. after_no_call way.0 way.2
+
+    return_plan : (value : Value) (next : Computation)
+        → JustReturns build region (known_in build start) routine arguments start.cpu value
+        → GoesOnAtOnce (resumed next callers) value
+        → ((cpu : Cpu processor.Registers) (k : ℕ)
+            → InStub start.memory cpu.bytes start.tables
+            → (sequel : Sequel build)
+            → GoesOnAlone build id region sequel no_spare (asking_at cpu m k) next callers
+            → MirMove build id region sequel no_spare (asking_at cpu m k))
+        → CallPlan
+    return_plan value next does at_once move =
+        in_stub_gets (recounted start m n) _ at_the_call does λ cpu k inside has_returned.
+          (with_no_call value next code cpu k inside has_returned
+              (λ later is_return. (at_once later is_return k).0) (move cpu k inside),
+            with_no_call value next true cpu k inside has_returned
+              (λ later is_return. (at_once later is_return k).1) (move cpu k inside))
+
+    pub unmap_plan : (pointer : Pointer) (size : ℕ) (next : Unit {0} → Computation)
+        → IsCallOf (on_memory (MemoryOp.unmap_pages pointer size)) next
+        → GoesOnAtOnce (resumed (next tt) callers) unit
+        → CallPlan
+    unmap_plan pointer zero next (is_at, does, _) at_once =
+        return_plan unit (next tt) does at_once
+          λ _ _ inside _. unmaps_nothing pointer next callers is_at inside.agree
+    unmap_plan pointer (suc last) next (is_at, does, goes_on) _ =
+        let part = range pointer.address (suc last) in
+        by_equality (pointer.address % 4096) 0
+          (λ aligned. elim (does aligned) [
+            | inl asks ↦
+                until_request (unmaps part) _ start.cpu m n at_the_call asks
+                  λ cpu k _ inside well_formed requests results.
+                    at_last (some (unmaps part)) requests λ _.
+                      for_unmap pointer (suc last) next callers is_at inside.agree λ result.
+                        giving cpu m k inside well_formed result unit _ (λ _. tt) (results result)
+                          (goes_on tt)
+            | inr asks ↦
+                until_request (discards part) _ start.cpu m n at_the_call asks
+                  λ cpu k _ inside well_formed requests results.
+                    at_last (some (discards part)) requests λ _.
+                      for_discard pointer (suc last) next callers is_at inside.agree refl
+                        λ reached result.
+                          resuming cpu m k inside well_formed result (discarded part)
+                            (λ _ thread. thread ≡ resumed (next tt) callers) _ (results result)
+                            λ later thread still gets is_next.
+                              releasing_pages pointer (suc last) thread later (suc m) k reached
+                                still gets
+                                (subst (λ it. CallerGoesOn it unit) (sym is_next) (goes_on tt))
+          ])
+          λ misaligned.
+            is_undefined
+              λ _. misunmaps pointer (suc last) next callers is_at is_call.in_sync misaligned
+
+    pub remap_plan : (pointer : Pointer) (size new_size : ℕ) (next : Option Pointer → Computation)
+        → IsCallOf (on_world (Request.remap_pages pointer size new_size)) next
+        → GoesOnAtOnce (resumed (next none) callers) (ptr null)
+        → CallPlan
+    remap_plan pointer size new_size next (is_at, inl does, _) at_once =
+        return_plan (ptr null) (next none) does at_once
+          λ _ _ inside _. remaps_nothing pointer size new_size next callers is_at inside.agree
+    remap_plan pointer size new_size next (is_at, inr (grows, is_low, does), goes_on) _ =
+        let service : Service = remaps (range pointer.address size) new_size in
+        until_request service _ start.cpu m n at_the_call does
+          λ cpu k _ inside well_formed requests results. at_last (some service) requests λ _.
+            for_remap pointer size new_size next callers is_at inside.agree refl grows is_low
+              (λ error.
+                giving cpu m k inside well_formed (negsuc error) (ptr null) _ (λ _. tt)
+                  (results.0 error) (goes_on none))
+              λ address block _ low high.
+                let value : Value = ptr (pointer_into block address) in
+                resuming cpu m k inside well_formed (pos address) no_spare
+                  (λ memory thread.
+                    (block_is is_real memory block ≡ true)
+                    × (thread ≡ resumed (next (some (pointer_into block address))) callers))
+                  (RunsWithin build scratch (λ _. false) (HasReturned value))
+                  (results.1 address block low high)
+                  λ later thread still gets is_next.
+                    until_return thread value later (suc m) k still gets is_next.0 (
+                      subst (λ it. CallerGoesOn it value) (sym is_next.1)
+                        (goes_on (some (pointer_into block address))))
+
+    pub wait_plan :
+        (word : Pointer) (expected : ℕ) (has_timeout : Bool) (next : Unit {0} → Computation)
+        → IsCallOf (on_world (Request.wait word expected has_timeout)) next
+        → CallPlan
+    wait_plan word expected _ next (is_at, (shared, inr (is_timed, does)), goes_on) =
+        until_request yields _ start.cpu m n at_the_call does
+          λ cpu k _ inside well_formed requests results. at_last (some yields) requests λ _.
+            for_yield word expected next callers
+              (is_at
+                ∙ ap (λ it. at_builtin (on_world (Request.wait word expected it)) next callers)
+                    is_timed)
+              inside.agree refl shared
+              λ result.
+                giving cpu m k inside well_formed result unit _ (λ _. tt) (results result)
+                  (goes_on tt)
+    wait_plan word expected _ next
+          (is_at, (shared, inl (timeout, is_timed, is_scratch, does)), goes_on) =
+        let service : Service = waits word.address expected timeout in
+        until_request service _ start.cpu m n at_the_call does
+          λ cpu k _ inside well_formed requests results. at_last (some service) requests λ _.
+            for_wait word expected timeout next callers
+              (is_at
+                ∙ ap (λ it. at_builtin (on_world (Request.wait word expected it)) next callers)
+                    (sym is_timed))
+              inside.agree refl shared
+              (λ address is_read.
+                free_is_private (setting_of build region) top start.memory cpu.bytes well_formed
+                  is_call.stack_is_free address (is_scratch address is_read))
+              λ result.
+                giving cpu m k inside well_formed result unit _ (λ _. tt) (results result)
+                  (goes_on tt)
+
+    pub wake_plan : (address : ℕ) (count : Option ℕ) (next : Unit {0} → Computation)
+        → IsCallOf (on_world (Request.wake address count)) next
+        → CallPlan
+    wake_plan address count next (is_at, (asked, enough, does), goes_on) =
+        until_request (wakes address asked) _ start.cpu m n at_the_call does
+          λ cpu k _ inside well_formed requests results.
+            at_last (some (wakes address asked)) requests λ _.
+              for_wake address count asked next callers is_at inside.agree refl enough λ result.
+                giving cpu m k inside well_formed result unit _ (λ _. tt) (results result)
+                  (goes_on tt)
+
+    mod _ (invocation : Invocation) (asked : ℕ) (next : Bool → Computation)
+        (it : IsCallOf (spawn invocation asked) next) where
+      abbrev Spawning : (has_moved : Bool) → Spare → Cpu processor.Registers → ℕ → Type 0
+      Spawning has_moved spare cpu k =
+          Plan given id region (Tail given id region) mir has_moved spare (asking_at cpu m k)
+
+      refused : (thread : Thread)
+          → thread ≡ resumed (next false) callers
+          → (later : State processor) (k : ℕ) → InStub later.memory later.cpu.bytes later.tables
+          → MakesRoom build region
+              (known_in build start)
+              routine arguments start.cpu
+              (bool false)
+              later.cpu
+          → Tail given id region no_spare (answered_at thread later (suc m) k)
+      refused thread is_next =
+          making_room thread (bool false) (suc m) (λ _. tt)
+            (subst (λ it. CallerGoesOn it (bool false)) (sym is_next) (it.2 false))
+
+      with_region : (spare : Reserve)
+          → ArePages build spare.pages
+          → IsClean build spare
+          → (first : Cpu processor.Registers) (j : ℕ) → InStub start.memory first.bytes start.tables
+          → StartsThread build region
+              (known_in build start)
+              routine arguments start.cpu invocation spare.pages first
+          → Spawning true (reserved spare) first j
+      with_region spare is_region is_clean first j before asks =
+          until_request starts_thread _ first m j before asks
+            λ cpu k _ inside well_formed requests results.
+              at_last (some starts_thread) requests λ _.
+                for_spawn spare invocation next callers it.0 inside.agree refl is_clean
+                  (λ error.
+                    resuming cpu m k inside well_formed (negsuc error) (left_over spare)
+                      (λ _ thread. thread ≡ resumed (next false) callers) _ (results.1 error)
+                      λ later thread still asks_again is_next.
+                        unreserving thread _ (suc m) (refused thread is_next) spare later k still
+                          asks_again)
+                  (λ number.
+                    giving cpu m k inside well_formed (pos (suc number)) (bool true) _ (λ _. tt)
+                      (results.0 number) (it.2 true))
+                  (elim [
+                    | zero ↦ λ _ not_main. absurd (not_main refl)
+                    | suc number ↦ λ child _ is_forked is_newborn tables blocks.
+                        newborn invocation child (given.holds_region spare.pages is_region)
+                          is_newborn
+                          (results.2 number (known_in build child) child.cpu is_forked
+                            (still_public start.memory child.memory tables blocks))
+                  ])
+
+      mapping : {has_moved : Bool} (first : Cpu processor.Registers) (j : ℕ)
+          → InStub start.memory first.bytes start.tables
+          → MapsRegion build region
+              (known_in build start)
+              routine arguments start.cpu invocation asked first
+          → Spawning has_moved no_spare first j
+      mapping first j before does =
+          let size = build.region_size asked in
+          until_request (maps size) _ first m j before does
+            λ cpu k _ inside well_formed requests results.
+              after_code (some (maps size)) requests (if_reserved size cpu.registers)
+                (λ way. reserved (fresh (range way.0 size)))
+                (λ way. asking_at (record cpu { registers = way.1 }) m k)
+                (λ _ onward.
+                  for_reserve size invocation next callers it.0 inside.agree refl
+                    (given.may_reserve asked)
+                    (λ error.
+                      resuming cpu m k inside well_formed (negsuc error) no_spare
+                        (λ _ thread. thread ≡ resumed (next false) callers) _ (results.0 error)
+                        λ later thread still gets is_next.
+                          refused thread is_next later k still gets)
+                    λ address registers is_region is_resumed.
+                      onward (address, registers, is_region, is_resumed))
+                λ way.
+                  with_region (fresh (range way.0 size)) way.2 (λ _ _. refl)
+                    (record cpu { registers = way.1 }) k inside
+                    (results.1 way.0 way.2 (record cpu { registers = way.1 }) way.3 λ _ _. refl)
+
+      -- The thread locals below `from` are clean.
+      clearing : (count from : ℕ) (spare : Reserve)
+          → ArePages build spare.pages
+          → spare.pages.start ≤ from × (from + 8 * count ≡ end_of spare.pages)
+          → build.locals_size ≤ spare.pages.size
+          → ((address : ℕ)
+              → (region_in build spare.pages).locals ≤ address
+              → address < from
+              → spare.is_dirty address ≡ false)
+          → (first : Cpu processor.Registers) (j : ℕ) → InStub start.memory first.bytes start.tables
+          → Clears build scratch count from
+              (StartsThread build region
+                (known_in build start)
+                routine arguments start.cpu invocation spare.pages)
+              first
+          → Spawning true (reserved spare) first j
+      clearing zero from spare is_region bounds fits clean first j before asks =
+          with_region spare is_region
+            (λ address among.
+              clean address (grind_qf only among) (grind_qf only (among, bounds, fits)))
+            first j before asks
+      clearing (suc count) from spare is_region bounds fits clean first j before gets =
+          in_stub_gets (asking_at first m j) _ before gets λ cpu k still stores.
+            let plan : Spawning true (reserved spare) cpu k =
+              by_clearing (asking_at cpu m k) spare (range from 8)
+                (Clears build scratch count (from + 8) (
+                  StartsThread build region (known_in build start) routine arguments start.cpu
+                    invocation spare.pages))
+                (λ address inside.
+                  in_whole_pages spare.pages address (grind_qf only (inside, bounds)))
+                stores
+                λ registers.
+                  clearing count (from + 8) (cleared (range from 8) spare) is_region (omega bounds)
+                    fits (λ address low high. grind_qf only (high, clean address low))
+                    (record cpu { registers = registers }) (suc k) still in
+            (plan, plan)
+
+      taking : {has_moved : Bool} (index : ℕ) (IfEmpty : Condition build)
+          → index < 2
+          → ((cpu : Cpu processor.Registers) (k : ℕ)
+              → InStub start.memory cpu.bytes start.tables
+              → IfEmpty cpu
+              → Spawning true no_spare cpu k)
+          → (first : Cpu processor.Registers) (j : ℕ) → InStub start.memory first.bytes start.tables
+          → Takes build scratch index IfEmpty
+              (Reuses build region (known_in build start) routine arguments start.cpu invocation)
+              first
+          → Spawning has_moved no_spare first j
+      taking index IfEmpty below if_empty first j before gets =
+          in_stub_gets (asking_at first m j) _ before gets λ cpu k still locks.
+            let plan : (has_moved : Bool) → Spawning has_moved no_spare cpu k = λ _.
+              by_taking (asking_at cpu m k) index true IfEmpty
+                (Reuses build region (known_in build start) routine arguments start.cpu invocation)
+                below locks
+                (λ registers. if_empty (record cpu { registers = registers }) (suc k) still)
+                λ address registers is_region (count, is_all, fits, clears).
+                  clearing count _ (used (kept_at build address)) is_region (omega (is_all, fits))
+                    fits (λ _ low high. absurd (omega (low, high)))
+                    (record cpu { registers = registers }) (suc k) still clears in
+            (plan _, plan true)
+
+      pub spawn_plan : CallPlan
+      spawn_plan = elim it.1 [
+        | inl maps_region ↦ mapping start.cpu n at_the_call maps_region
+        | inr takes ↦
+            taking 0 _ omega (taking 1 _ omega λ cpu k. mapping cpu k) start.cpu n at_the_call takes
+      ]

@@ -1,0 +1,345 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that the optimizing backend lacks, as instructions of the model itself.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembly_theory.specs.Translation use
+    to_mem, to_reg, to_rm, to_shift, to_size, to_width, to_xm
+from Rattle.x64.specs.Floats use across, ints_to, to_ints, to_whole
+from Rattle.x64.specs.Operand use addr, byte, gpr, lanes, lz, rm, sl, sw, sz, xm
+from Rattle.x64.specs.Packed use lane_shift, sign
+use RattleAssembly.Floats as F
+from RattleAssembly.Forms use place_of
+from RattleAssembly.Operands use Operand, Shift, Width, left, size_of
+from RattleAssembly.Scalar use Count, of_ones
+from RattleAssembly.State use Register, Size, size16, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleIeee.Arithmetic use Rounding, toward_negative, toward_positive, toward_zero
+from RattleX86Floats.Formats use precision_of, sse_precision
+from X86.Base.Bits use ofNat
+use X86.Base.Size as Z
+from X86.State.Mxcsr use RoundMode
+from X86.State.Regs use KReg, VReg
+from X86.Syntax.General use BitOps, Direction, FlagEffect, Move, Sign
+from X86.Syntax.Instr use Instr
+use X86.Syntax.Operand as O
+use X86.Syntax.Simd as S
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use none
+
+-- ## Operands
+
+abbrev pub zmm : ℕ → VReg
+zmm = ofNat 5
+
+abbrev pub kreg : ℕ → KReg
+kreg n = record { number = ofNat 3 n }
+
+abbrev pub writemask : ℕ → O.Writemask
+writemask n = get_or [ O.k1, O.k1, O.k2, O.k3, O.k4, O.k5, O.k6 ] n O.k7
+
+abbrev pub source : V.Source → O.VecSource
+source from = lanes (to_xm from)
+
+abbrev pub place : V.Source → O.VecMem
+place from = xm (to_xm from)
+
+abbrev pub two : {Last : Type 0} (to a : ℕ) → Last → O.Packed Last
+two to a = O.Packed.evex O.Length.v512 O.Masking.none (zmm to) (zmm a)
+
+abbrev pub one : {Last : Type 0} (to : ℕ) → Last → O.Unary Last
+one to = O.Unary.evex O.Length.v512 O.Masking.none (zmm to)
+
+abbrev pub whole : O.VecForm O.Masking
+whole = O.VecForm.evex O.Length.v512 O.Masking.none
+
+abbrev pub of_size : Size → Z.Size
+of_size size = sz (to_width size)
+
+abbrev pub of_lanes : Size → S.Lane
+of_lanes size = lz (to_width size)
+
+abbrev pub doubling : Size → S.Widths
+doubling size8 = S.Widths.bw
+doubling size16 = S.Widths.wd
+doubling _ = S.Widths.dq
+
+abbrev pub predicate : W.Order → (is_signed : Bool) → S.IntPredicate
+predicate W.same _ = S.IntPredicate.equal
+predicate W.different _ = S.IntPredicate.notEqual
+predicate W.before is_signed = cond is_signed S.IntPredicate.less S.IntPredicate.below
+predicate W.not_after is_signed =
+    cond is_signed S.IntPredicate.lessOrEqual S.IntPredicate.belowOrEqual
+predicate W.not_before is_signed =
+    cond is_signed S.IntPredicate.greaterOrEqual S.IntPredicate.aboveOrEqual
+predicate W.after is_signed = cond is_signed S.IntPredicate.greater S.IntPredicate.above
+
+abbrev pub mask_op : V.OnIntegers → S.MaskOp
+mask_op V.both_bits = S.MaskOp.kand
+mask_op V.only_second_bits = S.MaskOp.kandn
+mask_op V.any_bits = S.MaskOp.kor
+mask_op _ = S.MaskOp.kxor
+
+abbrev pub count_op : Count → S.PackedUnaryOp
+count_op of_ones = S.PackedUnaryOp.vpopcnt
+count_op _ = S.PackedUnaryOp.vplzcnt
+
+abbrev pub direction : Shift → Direction
+direction left = Direction.left
+direction _ = Direction.right
+
+-- ## Floats
+
+abbrev pub vex_length : V.Length → O.VexLength
+vex_length V.bits128 = O.VexLength.v128
+vex_length _ = O.VexLength.v256
+
+abbrev pub in_vex : {Last : Type 0} → V.Length → (to a : ℕ) → V.Source → O.Packed Last
+in_vex length to a b = O.Packed.vex (vex_length length) (zmm to) (zmm a) (place b)
+
+abbrev pub float_source : V.Source → O.FloatSource
+float_source (V.vreg n) = O.FloatSource.reg O.Rounding.mxcsr (zmm n)
+float_source (V.vaddress a) = O.FloatSource.mem (addr (to_mem a))
+
+abbrev pub two_floats : V.Length → (to a : ℕ) → V.Source → O.Packed O.FloatSource
+two_floats V.bits512 to a b = two to a (float_source b)
+two_floats length to a b = in_vex length to a b
+
+abbrev pub one_float : V.Length → (to : ℕ) → V.Source → O.Unary O.FloatSource
+one_float V.bits512 to from = one to (float_source from)
+one_float length to from = O.Unary.vex (vex_length length) (zmm to) (place from)
+
+abbrev pub answering : (less equal otherwise : Bool) → S.CompareKind → S.FloatPredicate
+answering less equal otherwise kind = record {
+  less = less;
+  equal = equal;
+  greater = otherwise;
+  unordered = otherwise;
+  kind = kind;
+}
+
+abbrev pub float_predicate : F.Test → S.FloatPredicate
+float_predicate F.equal = answering false true false S.CompareKind.quiet
+float_predicate F.less = answering true false false S.CompareKind.signaling
+float_predicate F.at_most = answering true true false S.CompareKind.signaling
+float_predicate F.not_equal = answering true false true S.CompareKind.quiet
+float_predicate F.not_less = answering false true true S.CompareKind.signaling
+float_predicate F.not_at_most = answering false false true S.CompareKind.signaling
+
+abbrev pub float_op : F.OnFloats → S.FloatOp
+float_op F.difference = S.FloatOp.sub
+float_op F.product = S.FloatOp.mul
+float_op F.quotient = S.FloatOp.div
+float_op F.least = S.FloatOp.min
+float_op F.greatest = S.FloatOp.max
+float_op _ = S.FloatOp.add
+
+abbrev pub fma_op : (negates_product negates_term : Bool) → S.FmaOp
+fma_op p t = cond p (cond t S.FmaOp.fnmsub S.FmaOp.fnmadd) (cond t S.FmaOp.fmsub S.FmaOp.fmadd)
+
+abbrev pub fma_order : F.Roles → S.FmaOrder
+fma_order F.roles132 = S.FmaOrder.o132
+fma_order F.roles213 = S.FmaOrder.o213
+fma_order F.roles231 = S.FmaOrder.o231
+
+abbrev pub round_mode : Rounding → RoundMode
+round_mode toward_zero = RoundMode.towardZero
+round_mode toward_negative = RoundMode.down
+round_mode toward_positive = RoundMode.up
+round_mode _ = RoundMode.nearest
+
+abbrev pub conversion : F.OfFloat → Width → S.Conversion
+conversion F.from_integer w = ints_to (F.format_of w)
+conversion F.to_integer w = to_ints (F.format_of w)
+conversion _ w = across (F.format_of (F.other w))
+
+abbrev pub on_floats : F.OnFloats → Width → V.Length → (to a : ℕ) → V.Source → S.SimdFloat
+on_floats (F.test t) w length to a b =
+    S.SimdFloat.cmpPacked (float_predicate t) (sse_precision (F.format_of w)) (in_vex length to a b)
+on_floats (F.fused p t roles) w length to a b =
+    S.SimdFloat.fmaPacked (fma_op p t) (fma_order roles) (precision_of (F.format_of w))
+      (two_floats length to a b)
+on_floats o w length to a b =
+    S.SimdFloat.packed (float_op o) (precision_of (F.format_of w)) (two_floats length to a b)
+
+abbrev pub of_floats : F.OfFloat → Width → O.Unary O.FloatSource → Instr
+of_floats F.root w it = Instr.simdFloat (S.SimdFloat.sqrtPacked (precision_of (F.format_of w)) it)
+of_floats (F.whole way) w it =
+    Instr.simdMath
+      (S.SimdMath.unaryPacked (to_whole (round_mode way)) (precision_of (F.format_of w)) it)
+of_floats o w it = Instr.simdConvert (S.SimdConvert.packed (conversion o w) it)
+
+-- ## Instructions
+
+abbrev pub vector_instr : V.Vector → Instr
+vector_instr (V.floats o w length to a b) = Instr.simdFloat (on_floats o w length to a b)
+vector_instr (V.of_floats o w length to from) = of_floats o w (one_float length to from)
+vector_instr (V.blend w length to a b by) = Instr.simdShuffle (
+    S.SimdShuffle.blendv (of_size (size_of w))
+      (S.SignBlend.vex (vex_length length) (zmm to) (zmm a) (place b) (zmm by)))
+vector_instr (V.permute_by to indices table) =
+    Instr.simdShuffle
+      (S.SimdShuffle.vperm S.VpermOp.vperm S.Lane.b32 (in_vex V.bits256 to indices table))
+vector_instr _ = Instr.move Move.ud2
+
+abbrev pub bzhi : Width → (to : Register) → Operand → (count : Register) → Instr
+bzhi w to from count = Instr.bitOps (
+    BitOps.bzhi (sl (to_size w)) (gpr (to_reg to)) (rm (to_rm (place_of from))) (gpr (to_reg count))
+      FlagEffect.set)
+
+mod _ (size : Size) (to a : ℕ) (b : V.Source) where
+  abbrev pub binary : S.PackedOp → Instr
+  binary o = Instr.simdInt (S.SimdInt.binary o (of_size size) (O.OrMmx.vec (two to a (source b))))
+
+  abbrev pub logic : S.LogicOp → Instr
+  logic o = Instr.simdInt (S.SimdInt.floatLogic o S.SsePrecision.single (two to a (source b)))
+
+  abbrev pub summing : S.PmaddOp → Instr
+  summing o = Instr.simdInt (S.SimdInt.pmadd o (O.OrMmx.vec (two to a (place b))))
+
+  abbrev pub on_integers : V.OnIntegers → Instr
+  on_integers V.sum = binary S.PackedOp.padd
+  on_integers V.difference = binary S.PackedOp.psub
+  on_integers V.product = binary S.PackedOp.pmull
+  on_integers V.product_of_halves = binary (S.PackedOp.pmuldq Sign.unsigned)
+  on_integers V.clamped_sum = binary (S.PackedOp.padds Sign.unsigned)
+  on_integers V.clamped_difference = binary (S.PackedOp.psubs Sign.unsigned)
+  on_integers (V.least is_signed) = binary (S.PackedOp.pmin (sign is_signed))
+  on_integers (V.greatest is_signed) = binary (S.PackedOp.pmax (sign is_signed))
+  on_integers V.are_equal = Instr.move Move.ud2
+  on_integers V.is_greater = Instr.move Move.ud2
+  on_integers V.both_bits = logic S.LogicOp.and
+  on_integers V.only_second_bits = logic S.LogicOp.andn
+  on_integers V.any_bits = logic S.LogicOp.or
+  on_integers V.differing_bits = logic S.LogicOp.xor
+  on_integers (V.shifted_by o) = binary (S.PackedOp.shiftv (lane_shift (to_shift o)))
+  on_integers V.high_product = binary (S.PackedOp.pmulh Sign.unsigned)
+  on_integers V.byte_distances = Instr.simdInt (S.SimdInt.psadbw (O.OrMmx.vec
+        (O.Unmasked.evex O.Length.v512 (zmm to) (zmm a) (place b))))
+  on_integers V.signed_products = summing S.PmaddOp.pmaddwd
+  on_integers V.byte_products = summing S.PmaddOp.pmaddubsw
+
+  abbrev pub comparing : S.IntPredicate → Instr
+  comparing test = Instr.simdCompare (
+      S.SimdCompare.vpcmp test (of_size size) (record {
+        length = O.Length.v512;
+        mask = none;
+        dst = kreg to;
+        left = zmm a;
+        right = source b;
+      }))
+
+  abbrev pub permuting : S.VpermOp → Instr
+  permuting o = Instr.simdShuffle (S.SimdShuffle.vperm o (of_lanes size) (two to a (source b)))
+
+abbrev pub on_blocks : V.InBlocks → (to a : ℕ) → V.Source → S.SimdShuffle
+on_blocks V.look_up to a b = S.SimdShuffle.pshufb (O.OrMmx.vec (two to a (place b)))
+on_blocks (V.align skip) to a b =
+    S.SimdShuffle.palignr (O.OrMmx.vec (two to a (place b))) (byte skip)
+on_blocks (V.interleave is_high size) to a b =
+    S.SimdShuffle.unpck (cond is_high O.Half.high O.Half.low) (of_lanes size)
+      (O.OrMmx.vec (two to a (source b)))
+on_blocks (V.pack is_signed size8) to a b =
+    S.SimdShuffle.pack (sign is_signed) S.PackSize.wb (O.OrMmx.vec (two to a (source b)))
+on_blocks (V.pack is_signed _) to a b =
+    S.SimdShuffle.pack (sign is_signed) S.PackSize.dw (O.OrMmx.vec (two to a (source b)))
+
+abbrev pub wide_instr : W.Wide → Instr
+wide_instr (W.copy to (V.vreg from)) =
+    Instr.simdMove
+      (S.SimdMove.mov O.Alignment.aligned S.Lane.single whole (zmm to) (O.VecMem.reg (zmm from)))
+wide_instr (W.copy to from) =
+    Instr.simdMove (S.SimdMove.mov O.Alignment.unaligned S.Lane.single whole (zmm to) (place from))
+wide_instr (W.put_all a from) = Instr.simdMove (
+    S.SimdMove.movStore O.Alignment.unaligned S.Lane.single (O.VecForm.evex O.Length.v512 none)
+      (addr (to_mem a)) (zmm from))
+wide_instr (W.integers o size to a b) = on_integers size to a b o
+wide_instr (W.blocks o to a b) = Instr.simdShuffle (on_blocks o to a b)
+wide_instr (W.shift_lanes o size to from count) = Instr.simdInt (
+    S.SimdInt.shiftImm (lane_shift (to_shift o)) (sw (to_width size))
+      (S.Shifted.evex O.Length.v512 O.Masking.none (zmm to) (O.VecSource.reg (zmm from)))
+      (byte count))
+wide_instr (W.floats o w to a b) = vector_instr (V.floats o w V.bits512 to a b)
+wide_instr (W.of_floats o w to from) = vector_instr (V.of_floats o w V.bits512 to from)
+wide_instr (W.shuffle to from order) = Instr.simdShuffle (
+    S.SimdShuffle.shuffle S.ShuffleOp.pshufd (O.OrMmx.vec (one to (O.VecSource.reg (zmm from))))
+      (byte order))
+wide_instr (W.add_byte_products to a b) =
+    Instr.simdInt (
+      S.SimdInt.vpdp Z.Size16Down.b8 Sign.unsigned Sign.signed S.Overflow.wrap
+        (two to a (source b)))
+wide_instr (W.ternary w to a b table) =
+    Instr.simdInt (S.SimdInt.vpternlog (sl (to_size w)) (two to a (source b)) (byte table))
+wide_instr (W.slide w to high low count) =
+    Instr.simdShuffle
+      (S.SimdShuffle.valign (sl (to_size w)) (two to high (source low)) (byte count))
+wide_instr (W.pick_blocks to a b order) =
+    Instr.simdShuffle (S.SimdShuffle.vshuf S.Lane32Up.b64 (two to a (source b)) (byte order))
+wide_instr (W.look_up size to indices table) = permuting size to indices table S.VpermOp.vperm
+wide_instr (W.look_up_in_two size to indices high) =
+    permuting size to indices high S.VpermOp.vpermt2
+wide_instr (W.look_up_in_place size to low high) = permuting size to low high S.VpermOp.vpermi2
+wide_instr (W.count_bits o w to from) =
+    Instr.simdInt
+      (S.SimdInt.unary (count_op o) (of_size (size_of w)) (O.OrMmx.vec (one to (source from))))
+wide_instr (W.broadcast size to from) =
+    Instr.simdShuffle (S.SimdShuffle.vbroadcast (of_lanes size) (one to (place from)))
+wide_instr (W.broadcast_general size to r) = Instr.simdShuffle (
+    S.SimdShuffle.vpbroadcastGpr (of_size size) O.Length.v512 O.Masking.none (zmm to)
+      (O.GprMem.reg (gpr (to_reg r))))
+wide_instr (W.broadcast_block to a) =
+    Instr.simdShuffle (
+      S.SimdShuffle.vbroadcastBlock S.Lane32Up.b32 O.VexLength.v128 whole (zmm to)
+        (addr (to_mem a)))
+wide_instr (W.widen is_signed size to from) =
+    Instr.simdMove (S.SimdMove.widen (sign is_signed) (doubling size) (one to (place from)))
+wide_instr (W.shorten size to from) = Instr.simdMove (
+    S.SimdMove.narrow S.Narrowing.truncate (doubling size)
+      (O.VecDest.reg whole (zmm to) (zmm from)))
+wide_instr (W.half to from is_high) = Instr.simdMove (
+    S.SimdMove.vextract S.Lane32Up.b64 O.VexLength.v256 (O.VecDest.reg whole (zmm to) (zmm from))
+      (byte (cond is_high 1 0)))
+wide_instr (W.join_halves to low high) = Instr.simdMove (
+    S.SimdMove.vinsert S.Lane32Up.b64 O.VexLength.v256 (two to low (O.VecMem.reg (zmm high)))
+      (byte 1))
+wide_instr (W.block to from index) = Instr.simdMove (
+    S.SimdMove.vextract S.Lane32Up.b32 O.VexLength.v128 (O.VecDest.reg whole (zmm to) (zmm from))
+      (byte index))
+wide_instr (W.insert_block to a from index) =
+    Instr.simdMove
+      (S.SimdMove.vinsert S.Lane32Up.b32 O.VexLength.v128 (two to a (place from)) (byte index))
+wide_instr (W.compare o is_signed size mask a b) = comparing size mask a b (predicate o is_signed)
+wide_instr (W.compare_floats t w mask a b) = Instr.simdFloat (
+    S.SimdFloat.cmpPackedToMask (float_predicate t) (precision_of (F.format_of w)) (record {
+      length = O.Length.v512;
+      mask = none;
+      dst = kreg mask;
+      left = zmm a;
+      right = float_source b;
+    }))
+wide_instr (W.overlap size mask a b) = comparing size mask a b S.IntPredicate.overlap
+wide_instr (W.signs size mask from) =
+    Instr.opmask (S.Opmask.signsToMask (of_size size) O.Length.v512 (kreg mask) (zmm from))
+wide_instr (W.spread size to mask) =
+    Instr.opmask (S.Opmask.maskToLanes (of_size size) O.Length.v512 (zmm to) (kreg mask))
+wide_instr (W.blend size to mask if_clear if_set) = Instr.simdShuffle (
+    S.SimdShuffle.vblendm (of_lanes size) (
+      O.Packed.evex O.Length.v512 (O.Masking.merge (writemask mask)) (zmm to) (zmm if_clear)
+        (O.VecSource.reg (zmm if_set))))
+wide_instr (W.compress size to mask from) = Instr.simdShuffle (
+    S.SimdShuffle.vcompress (of_lanes size) (
+      O.VecDest.reg (O.VecForm.evex O.Length.v512 (O.Masking.zero (writemask mask))) (zmm to)
+        (zmm from)))
+wide_instr (W.to_mask mask r) =
+    Instr.opmask (S.Opmask.kmov Z.Size.b64 (S.MaskMove.fromGpr (kreg mask) (gpr (to_reg r))))
+wide_instr (W.from_mask r mask) =
+    Instr.opmask (S.Opmask.kmov Z.Size.b64 (S.MaskMove.toGpr (gpr (to_reg r)) (kreg mask)))
+wide_instr (W.on_masks o to a b) =
+    Instr.opmask (S.Opmask.binary (mask_op o) Z.Size.b64 (kreg to) (kreg a) (kreg b))
+wide_instr (W.shift_mask o to from count) =
+    Instr.opmask (S.Opmask.kshift (direction o) Z.Size.b64 (kreg to) (kreg from) (byte count))
+wide_instr (W.test_masks a b) = Instr.opmask (S.Opmask.kortest Z.Size.b64 (kreg a) (kreg b))

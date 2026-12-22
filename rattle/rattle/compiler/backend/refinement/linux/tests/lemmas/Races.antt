@@ -1,0 +1,353 @@
+-- Why `fetch_or` is a loop in MIR: on the model, it can lose every try of a fair run.
+--
+-- Two threads take an instruction each in turn. The second flips bit 1 of a byte between every two
+-- tries of the first.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.linux.specs.Executable use Process, outside
+from Rattle.linux_tests.specs.Lemmas.Run use
+    advance, advance_steps, cleared, host, launch, no_subscription, plain_host, stays_empty
+from RattleBehaviorTests.OneCall use never_hangs
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, ofNat, toNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqNat, ◌==◌
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Memory-ordered
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, processor
+from X86.Machine.Prog.Prog use ask
+from X86.Machine.Request.Req use rmw
+from X86.Proofs.Basics use get_set_other, get_set_same
+from X86.State.Control use Flags-ofBits
+from X86.State.Regs use Gpr, rax, rbx, rcx
+from X86.Std.List use drop
+use X86User.Abi.Elf
+from X86User.Abi.Elf use File-ofList
+from X86User.Exec.Load use regs
+from X86User.Linux.Host use boot
+from X86User.Linux.Interface use interface
+from X86User.Linux.Kernel use linux
+from X86User.Linux.State use State, normal
+use X86User.Machine.Closed
+from X86User.Machine.Properties use Closed-blocked, Run, Run-Fair
+from X86User.Machine.Step use Activity
+from X86User.Machine.UserMachine use Thread, Threads-get, UserMachine, ready, running, seenBy
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- lock xor byte [rbx], 2; nop; nop; jmp back
+abbrev flipper : List ℕ
+flipper = [ 0xf0, 0x80, 0x33, 2, 0x90, 0x90, 0xeb, 0xf8 ]
+
+-- mov cl, al; or cl, 4; lock cmpxchg [rbx], cl; jne back
+abbrev fetch_or : List ℕ
+fetch_or = [ 0x88, 0xc1, 0x80, 0xc9, 4, 0xf0, 0x0f, 0xb0, 0x0b, 0x75, 0xf5 ]
+
+-- ## Taking turns
+
+abbrev Pair : Type 0
+Pair = UserMachine interface State
+
+abbrev slot_for : (is_second : Bool) → ℕ
+slot_for false = 0
+slot_for true = 1
+
+abbrev next_turn : (is_second : Bool) → Activity → Bool
+next_turn is_second (Activity.commit _) = not is_second
+next_turn is_second _ = is_second
+
+abbrev Point : Type 0
+Point = (is_second : Bool) × Pair
+
+abbrev take_turn : Point → Activity × Point
+take_turn now =
+    let step = advance (slot_for now.0) now.1 in (step.0, (next_turn now.0 step.0, step.1))
+
+-- What the byte holds at each of the first thread's tries.
+abbrev tries : (steps : ℕ) → Point → List ℕ
+tries zero _ = []
+tries (suc steps) now =
+    elim (Threads-get now.1.threads (slot_for false)) as (λ _. List ℕ) [
+      | running _ _ (ask (rmw _ _ _) _) ↦ [ toNat (Table.get now.1.mem.contents 0) ]
+      | _ ↦ []
+    ]
+    ++ tries steps (take_turn now).1
+
+-- The steps of a round that touch fetched code, by thread, the latest first.
+abbrev fetchers : List ℕ
+fetchers =
+    let one_try = [ 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0 ] in
+    one_try ++ one_try
+
+-- ## Tables, entry by entry, so that they can be compared by computing
+
+abbrev each_register : Table Gpr (Bits 64) → Gpr → Bits 64
+each_register table rax = Table.get table rax
+each_register table name = Table.get table name
+
+abbrev tidy_thread : Thread interface State → Thread interface State
+tidy_thread (ready it) = ready (record it { gpr = Table.ofFn (each_register it.gpr) })
+tidy_thread other = other
+
+abbrev tidy : Pair → Pair
+tidy it = record it { threads = map tidy_thread it.threads }
+
+thread_is_same : (thread : Thread interface State) → tidy_thread thread ≡ thread
+unfolding Table.get Table.ofFn
+thread_is_same (ready it) =
+    ap (λ (table : Table Gpr (Bits 64)). ready (record it { gpr = table }))
+      (Table.ext (Table.ofFn (each_register it.gpr)) it.gpr (elim [ rax ↦ refl | _ ↦ refl ]))
+thread_is_same _ = refl
+
+threads_are_same : (threads : List (Thread interface State)) → map tidy_thread threads ≡ threads
+threads_are_same [] = refl
+threads_are_same (first ∷ rest) = λ i. thread_is_same first i ∷ threads_are_same rest i
+
+tidy_is_same : (it : Pair) → tidy it ≡ it
+tidy_is_same it = λ i. record it { threads = threads_are_same it.threads i }
+
+abbrev rewritten : Contents → (writes : List ℕ) → Contents
+rewritten contents [] = contents
+rewritten contents (latest ∷ earlier) = Table.set (rewritten contents earlier) 0 (ofNat 8 latest)
+
+others_stay : (contents : Contents) (address : ℕ)
+    → (address == 0) ≡ false
+    → (writes : List ℕ) → Table.get (rewritten contents writes) address ≡ Table.get contents address
+others_stay _ _ _ [] = refl
+others_stay contents address apart (latest ∷ earlier) =
+    get_set_other (rewritten contents earlier) 0 address (ofNat 8 latest) apart
+    ∙ others_stay contents address apart earlier
+
+is_restored : (contents : Contents) (writes : List ℕ)
+    → ofNat 8 1 ≡ Table.get contents 0
+    → rewritten contents (1 ∷ writes) ≡ contents
+is_restored contents writes is_one = Table.ext (rewritten contents (1 ∷ writes)) contents (elim [
+  | zero ↦ get_set_same (rewritten contents writes) 0 (ofNat 8 1) ∙ is_one
+  | suc n ↦ others_stay contents (suc n) grind_qf (1 ∷ writes)
+])
+
+-- ## A run
+
+abbrev no_file : Elf.Image
+no_file = record {
+  file = File-ofList [];
+  elf = record {
+    kind = Elf.Kind.exec;
+    entry = 0;
+    segments = [];
+    emptySegments = [];
+    alignments = [];
+    phdr = 0;
+    phnum = 0;
+    executableStack = false;
+    interpreter = none;
+  };
+  base = 0;
+}
+
+abbrev about_to_run : (rip al cl : ℕ) → Thread interface State
+about_to_run rip al cl =
+    let at_entry =
+      regs no_file none (boot plain_host) launch
+        (record { random = ofNat 128 0; pid = ofNat 64 2 }) in
+    ready (record at_entry {
+      gpr =
+          Table.ofFn (elim [
+            | rax ↦ ofNat 64 al
+            | rcx ↦ ofNat 64 cl
+            | rbx ↦ ofNat 64 0x1000
+            | _ ↦ ofNat 64 0
+          ]);
+      rip = ofNat 64 rip;
+      flags = Flags-ofBits (ofNat 64 0);
+    })
+
+-- One page holds the byte, which starts at 1, and both loops. The rest of the kernel may be
+-- anything.
+mod _ (kernel : State) where
+  abbrev first : Pair
+  first = record {
+    threads = [ about_to_run 0x1100 1 7, about_to_run 0x1200 0 0 ];
+    kernel = record kernel {
+      pages = Table.ofFn λ page.
+          cond (eqb page 1)
+            (some (record {
+              frame = 0;
+              readable = true;
+              writable = true;
+              executable = true;
+              state = normal;
+            }))
+            none;
+      current = record kernel.current {
+        threads = [ 0, 1 ];
+        tasks = [];
+        groupExit = none;
+        pending = [];
+        stopped = false;
+      };
+      sharers = [];
+      otherSpaces = [];
+    };
+    mem = Memory.initial (
+        Table.ofFn λ address. ofNat 8 (
+          cond (eqb address 0) 1 (
+            cond (ltb address 0x200) (get_or fetch_or (address - 0x100) 0)
+              (get_or flipper (address - 0x200) 0))));
+    status = none;
+  }
+
+  abbrev point : (time : ℕ) → Point
+  point zero = (false, first)
+  point (suc time) = (take_turn (point time)).1
+
+  abbrev state_at : (time : ℕ) → Process
+  state_at time = record { machine = (point time).1; world = no_subscription; trace = [] }
+
+  abbrev label_at : (time : ℕ) → Closed.Label
+  label_at time = record { activity = (take_turn (point time)).0; task = none }
+
+  step_at : (time : ℕ)
+      → Closed.Step x86Isa host linux
+          (outside never_hangs)
+          (state_at time)
+          (label_at time)
+          (state_at (time + 1))
+  step_at time =
+      let same : suc time ≡ time + 1 = omega in
+      subst
+        (λ next.
+          Closed.Step x86Isa host linux (outside never_hangs) (state_at time) (label_at time)
+            (state_at next))
+        same (Closed.ofMachine (advance_steps (slot_for (point time).0) (point time).1))
+
+  abbrev race : Run x86Isa host linux (outside never_hangs) (state_at 0)
+  race = record {
+    run = record { state = state_at; label = label_at; step = step_at };
+    first = refl;
+  }
+
+  abbrev IsBack : Point → Type 0
+  IsBack now =
+      let tidied : Point = (now.0, tidy now.1) in
+      tidied ≡ (false,
+        record (tidy first) {
+          mem.contents = rewritten first.mem.contents [ 1, 1, 3, 3 ];
+          mem.prefetched = cleared fetchers;
+        })
+
+  repeats : (time : ℕ) → IsBack (point time) → point time ≡ point 0
+  unfolding Memory.initial Table.get Table.ofFn
+  repeats time same =
+      ap (λ (it : Pair). ((point time).0, it)) (sym (tidy_is_same (point time).1))
+      ∙ same
+      ∙ (λ i. (false,
+          record (tidy first) {
+            mem.contents = is_restored first.mem.contents [ 1, 3, 3 ] refl i;
+            mem.prefetched = stays_empty fetchers i;
+          }))
+      ∙ ap (λ (it : Pair). (false, it)) (tidy_is_same first)
+
+  -- ## It is fair, and loses forever
+
+  -- The first thread expects 1 and then 3.
+  both_tries_fail : tries 124 (point 0) ≡ [ 3, 1 ]
+  unfolding x86_user-specs-Proofs-Unfold-all advance
+  both_tries_fail = refl
+
+  losing_repeats : IsBack (point 124)
+  unfolding x86_user-specs-Proofs-Unfold-all advance
+  losing_repeats = refl
+
+  stays_alike : (base : ℕ)
+      → point base ≡ point 0
+      → (offset time : ℕ) → time ≡ base + offset
+      → point time ≡ point offset
+  stays_alike base same zero time is_time = let is_at : time ≡ base = omega in ap point is_at ∙ same
+  stays_alike base same (suc offset) time is_time =
+      let is_at : time ≡ suc (base + offset) = omega in
+      ap point is_at
+      ∙ ap (λ now. (take_turn now).1) (stays_alike base same offset (base + offset) refl)
+
+  comes_round :
+      (period : ℕ) → point period ≡ point 0 → (rounds : ℕ) → point (rounds * period) ≡ point 0
+  comes_round period _ zero = let is_at : 0 * period ≡ 0 = omega in ap point is_at
+  comes_round period same (suc rounds) =
+      stays_alike (rounds * period) (comes_round period same rounds) period (suc rounds * period)
+        grind
+      ∙ same
+
+  often : (offset : ℕ) (Holds : (now next : Point) → Type 0)
+      → Holds (point offset) (point (suc offset))
+      → (since : ℕ) → (time : ℕ) × since ≤ time × Holds (point time) (point (time + 1))
+  often offset Holds holds since =
+      let same = stays_alike (since * 124) (comes_round 124 (repeats 124 losing_repeats) since) in
+      let time = since * 124 + offset in
+      (time, omega,
+        subst (λ now. Holds now (point (time + 1))) (sym (same offset time refl))
+          (subst (Holds (point offset)) (sym (same (suc offset) (time + 1) omega)) holds))
+
+  abbrev Commits : ℕ → (now next : Point) → Type 0
+  Commits slot now _ = (take_turn now).0 ≡ Activity.commit slot
+
+  abbrev Drains : Agent ℕ → (now next : Point) → Type 0
+  Drains agent now next = Memory-ordered next.1.mem agent ≡ drop 1 (Memory-ordered now.1.mem agent)
+
+  abbrev HasNoSignal : ℕ → (now next : Point) → Type 0
+  HasNoSignal slot now _ = linux.signalPending (seenBy linux now.1 slot).kernel slot ≡ false
+
+  abbrev At : ((now next : Point) → Type 0) → ℕ → Type 0
+  At Holds time = Holds (point time) (point (suc time))
+
+  abbrev IsBlocked : ℕ → (now next : Point) → Type 0
+  IsBlocked slot now _ =
+      Closed-blocked linux (outside never_hangs)
+        (record { machine = now.1; world = no_subscription; trace = [] }) slot
+      ≡ true
+
+  both_commit : At (Commits 0) 5 × At (Commits 1) 18
+  unfolding x86_user-specs-Proofs-Unfold-all advance
+  both_commit = (refl, refl)
+
+  nothing_is_queued : (agent : Agent ℕ) → At (Drains agent) 0
+  unfolding x86_user-specs-Proofs-Unfold-all advance Memory-ordered
+  nothing_is_queued _ = refl
+
+  no_signals : At (HasNoSignal 0) 0 × At (HasNoSignal 1) 0
+  unfolding x86_user-specs-Proofs-Unfold-all
+  no_signals = (refl, refl)
+
+  no_others : (n : ℕ) → At (IsBlocked (suc (suc n))) 0
+  unfolding x86_user-specs-Proofs-Unfold-all
+  no_others _ = refl
+
+  abbrev OrBlocked : (ℕ → (now next : Point) → Type 0) → ℕ → (now next : Point) → Type 0
+  OrBlocked Holds slot now next = Holds slot now next ⊎ IsBlocked slot now next
+
+  each_runs : (slot : ℕ) → (time : ℕ) × At (OrBlocked Commits slot) time
+  each_runs zero = (5, inl both_commit.0)
+  each_runs (suc zero) = (18, inl both_commit.1)
+  each_runs (suc (suc n)) = (0, inr (no_others n))
+
+  none_is_signaled : (slot : ℕ) → At (OrBlocked HasNoSignal slot) 0
+  none_is_signaled zero = inl no_signals.0
+  none_is_signaled (suc zero) = inl no_signals.1
+  none_is_signaled (suc (suc n)) = inr (no_others n)
+
+  losing_is_fair : Run-Fair race
+  losing_is_fair = record {
+    runs = λ slot. often (each_runs slot).0 (OrBlocked Commits slot) (each_runs slot).1;
+    drains = λ slot. often 0 (Drains (processor slot)) (nothing_is_queued (processor slot));
+    moves = λ _ since. (since, omega, inr (inl refl));
+    delivers = λ slot since.
+        let it = often 0 (OrBlocked HasNoSignal slot) (none_is_signaled slot) since in
+        (it.0, it.1, inr it.2);
+  }

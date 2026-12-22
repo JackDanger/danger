@@ -1,0 +1,775 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a thunk passes its arguments on.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement, label_address
+from Rattle.assembler.specs.Lemmas.Bytes use
+    load-lt, load-stored, load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use AreWords, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, compared, effective, load, set_bytes, set_flags, set_register, set_xmm, stored, xmm_number
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, HasArguments, Holds, IsInCaller, Passing, Signature, Slot, Taken, after_argument,
+    arguments_end, by_address, bytes_from, descriptor_signature, float_register, float_slot,
+    in_float, in_two_words, in_word, next_slot, next_word, not_passed, padded, slot_word,
+    stack_slot, take_next, type_of, word_bytes, word_passing, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use Above, Address, NotEqual, R10, R11, Rax, Rbp, Rsp
+from Rattle.x64_refinement.specs.Internal.Frame use above, own_signature, passing_of, repr_of
+from Rattle.x64_refinement.specs.Internal.Instance use home_at
+from Rattle.x64_refinement.specs.Internal.Thunk use
+    Conversion, Convert, DeliverR11, Forward, ForwardAll, ForwardWord, argument_home, conversion_of,
+    frame_word, from_address, parameter_total, spilled_if_scalar, unconverted, words_taken
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, assuming, at_address, entry_core, frame_base, go,
+    go_branch, stack_limit, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use two_word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Calls.Words use run_skip_unless_flagged
+from Rattle.x64_refinement.specs.Lemmas.Invariant use arguments_top, bounds, kept
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    first_heap, is_free, read_private, write_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use limits
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsLaidOut, ReadsAs, SeesCache, from_prepared, reading_layout, reads_above, reads_at,
+    reads_below, reads_home, run_load_known, seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use seeing
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Saving use
+    HasExitWords, HasInputs, IsPrepared, KeepsAbove, after_storing, frame_word_is, saved_register,
+    still_has_inputs, table_place, thunk_bottom
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Slots use
+    IsNext, IsTaken, argument_registers, argument_takes, float_registers_differ, outgoing_word,
+    same_outgoing, slot_is_next, still_taken, takes_a_word, taking, word_is_next,
+    word_register_is_free, word_registers_differ, words_taken_is
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_weaken, value_size, word_bytes-load
+from RattleFunction.Agreement use Encodes, is_private
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Syntax use TermIndex, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Byte, Value
+from RattleLists.Cases use of_cond
+from RattleMachine.Thread use Computation
+from RattleTables.Metadata use is_scalar_type
+use RattleTables.Prepared
+from RattleTables.Requests use Home, in_argument, term_request
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, value_table
+from RattleTables.View use PointsTo, View
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The conversion suits a value of this size, which comes in the first way and goes on in the second.
+pub data Converts (Head : TermIndex → Bool → Type 0) (size : ℕ)
+    : (outer inner : Passing) → Conversion → Type 0 where
+  dropping_word : size ≡ 0 → Converts Head size in_word not_passed unconverted
+  dropping_address : size ≡ 0 → Converts Head size by_address not_passed (from_address 0)
+  keeping_word : Converts Head size in_word in_word unconverted
+  making_float : Converts Head size in_word in_float unconverted
+  keeping_address : Converts Head size by_address by_address unconverted
+  loading_word : (0 < size) × (size ≤ 8) → Converts Head size by_address in_word (from_address 0)
+  loading_words :
+      (8 < size) × (size ≤ 16) → Converts Head size by_address in_two_words (from_address 0)
+  spilling_word : (term : TermIndex)
+      → Head term true
+      → size ≤ 8
+      → Converts Head size in_word by_address (spilled_if_scalar term)
+  not_spilling : (term : TermIndex)
+      → Head term false
+      → Converts Head size by_address by_address (spilled_if_scalar term)
+
+same_choice :
+    (a b : Bool) → cond {A = Passing} a in_word by_address ≡ cond b in_word by_address → a ≡ b
+same_choice true true _ = refl
+same_choice false false _ = refl
+same_choice _ _ never = absurd (cc only never)
+
+unless_scalar : (ty : Concrete) → is_scalar_type ty ≡ false → word_passing ty ≡ by_address
+unless_scalar (Concrete.scalar _) never = absurd (cc only never)
+unless_scalar _ _ = refl
+
+pub byte_of_word : (address i : ℕ) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → i < 8
+    → word_bytes (load 8 address bytes) i ≡ bytes (address + i)
+byte_of_word address i bytes are_bytes inside =
+    word_bytes-load 8 address i bytes inside ∙ omega only (are_bytes (address + i))
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub word_signature : Signature
+  word_signature =
+      descriptor_signature (the_declarations this) this.site.arguments this.site.result_type
+
+  abbrev pub StandsIn : Tables → Encoding
+  StandsIn tables = Encodes (DescribedIn this tables) this.start.memory
+
+  abbrev pub was_private : ℕ → Bool
+  was_private = is_private this.host.setting this.start.memory
+
+  abbrev pub argument_word : (index : ℕ) → ℕ
+  argument_word index =
+      slot_word this.host.setting word_signature (entry_core this) (next_word (words_taken index))
+
+  abbrev pub FindsTerm : View → (own : ℕ) → TermIndex → Concrete → Type 0
+  FindsTerm view own term ty =
+      (word : Home)
+      → (term < this.plan.f.generics.parameter_count → word ≡ in_argument term)
+      → (this.plan.f.generics.parameter_count ≤ term
+          → IsIn (word, term_request term) this.plan.needs.asked)
+      → PointsTo view (home_at this.plan own word) ty
+
+  -- The term's table can be found from `own`, and says whether it is a scalar that fits a word.
+  pub record HasHead (view : View) (own : ℕ) (term : TermIndex) (is_scalar : Bool) : Type 0 where
+    pub ty : Concrete
+    pub passes : word_passing ty ≡ cond is_scalar in_word by_address
+    pub finds : FindsTerm view own term ty
+
+  -- The result's table can be found from `own`, and is laid out.
+  pub record HasResultTable (view : View) (own : ℕ) (term : TermIndex) : Type 0 where
+    pub finds : FindsTerm view own term this.site.result_type
+    pub table : ℕ
+    pub is_laid_out :
+        Prepared.IsLaidOut this.host.linking.executable view table this.site.result_type
+
+  -- The call came through a descriptor, with as many arguments as there are parameters.
+  abbrev pub HasTop : Type 0
+  HasTop =
+      (arguments_top this ≡ arguments_end this.host.setting word_signature (entry_core this))
+      × (arguments_top this ≡ frame_base this + 16 + 8 * (parameter_total this.plan - 6))
+
+  -- The direct call's first state, below the thunk's frame.
+  pub record IsBelow (u : Core) : Type 0 where
+    pub fits : stack_limit this + 80 + 32 * parameter_total this.plan ≤ frame_base this
+    pub has_words : HasExitWords this u.bytes
+    pub keeps_above : KeepsAbove this u.bytes
+    pub ends_low :
+        arguments_end this.host.setting (own_signature this.plan) u + 48 ≤ table_place this
+
+mod _ (at : Placement) (this : Activation at.image) (aim : Aim this) (tree : Computation)
+    (tables : Tables) (own : ℕ) (has_top : HasTop this)
+    (still_stands : (it : Byte) (n : ℕ)
+      → StandsIn this this.start.tables it n
+      → StandsIn this tables it n) where
+  abbrev heap : Heap
+  heap = seeing tables (first_heap this)
+
+  abbrev pub HeadIs : TermIndex → Bool → Type 0
+  HeadIs = HasHead this tables.view own
+
+  pub reads_frame : (s : Core) (place : Address) (address n : ℕ)
+      → effective place s ≡ address
+      → (this.host.setting.stack.start ≤ address) × (address + 8 ≤ arguments_top this)
+      → load 8 address s.bytes ≡ n
+      → ReadsAs this (seeing tables (first_heap this)) s place n
+  reads_frame s place address n same inside value =
+      reads_at this heap s place address n same
+        (read_private this heap address 8 λ a here. is_free this a (omega only (here, inside)))
+        value
+
+  pub reads_saved : (s : Core)
+      → IsPrepared this tables own (kept s)
+      → (index : ℕ) → index < 3
+      → ReadsAs this
+          (seeing tables (first_heap this))
+          s
+          (frame_word index)
+          ((entry_core this).register (saved_register this index))
+  reads_saved s prepared index inside =
+      let limits = bounds this & prepared.in_thunk.fits & inside in
+      reads_frame s _ _ _
+        (frame_word_is this s index prepared.in_thunk.has_registers.1 (omega only limits))
+        (omega only limits)
+        (prepared.has_inputs.has_words index _ (omega only limits) (omega only limits))
+
+  abbrev home_of : (index : ℕ) → ℕ
+  home_of index =
+      cond (ltb index 6) (frame_base this - 8 * (3 + index))
+        (frame_base this + 16 + 8 * (index - 6))
+
+  mod _ (index : ℕ) (inside : index < parameter_total this.plan)
+      (fits : stack_limit this + 80 + 32 * parameter_total this.plan ≤ frame_base this) where
+    home_is_inside : (table_place this ≤ home_of index) × (home_of index + 8 ≤ arguments_top this)
+    home_is_inside =
+        of_cond (λ a. (table_place this ≤ a) × (a + 8 ≤ arguments_top this)) (ltb index 6) _ _
+          (λ _. omega only (inside, fits, has_top.1))
+          λ is_late.
+            let late : 6 ≤ index = grind_qf only is_late in
+            omega only (late, inside, fits, has_top.1)
+
+    home_is : (s : Core)
+        → s.register Rbp ≡ frame_base this
+        → effective (argument_home index) s ≡ home_of index
+    home_is s has_rbp =
+        elim (ltb index 6)
+          as (λ b.
+            effective (cond b (frame_word (3 + index)) (above Rbp (16 + 8 * (index - 6)))) s
+            ≡ cond b (frame_base this - 8 * (3 + index)) (frame_base this + 16 + 8 * (index - 6))) [
+              | true ↦ frame_word_is this s (3 + index) has_rbp (omega only (inside, fits))
+              | false ↦ omega only (has_rbp, inside, has_top.1, bounds this)
+            ]
+
+    home_has : (bytes : ℕ → ℕ)
+        → HasInputs this own bytes
+        → load 8 (home_of index) bytes ≡ argument_word this index
+    home_has bytes inputs =
+        let counts = words_taken_is index in
+        let word = slot_word this.host.setting (word_signature this) (entry_core this) in
+        of_cond (λ a. load 8 a bytes ≡ argument_word this index) (ltb index 6) _ _
+          (λ is_early.
+            let early : index < 6 = grind_qf only is_early in
+            of_cond (λ slot. load 8 (frame_base this - 8 * (3 + index)) bytes ≡ word slot)
+              (ltb (words_taken index).words 6) _ _
+              (λ _.
+                let same : index ≡ (words_taken index).words = omega only (counts, early) in
+                inputs.has_words (suc (suc (suc index))) _ (omega only (early, inside))
+                  (omega only (inside, fits))
+                ∙ ap (λ it. word (word_slot it)) same)
+              λ wrong. absurd (grind_qf only (wrong, counts, early)))
+          λ is_late.
+            let late : 6 ≤ index = grind_qf only is_late in
+            of_cond (λ slot. load 8 (frame_base this + 16 + 8 * (index - 6)) bytes ≡ word slot)
+              (ltb (words_taken index).words 6) _ _
+              (λ wrong. absurd (grind_qf only (wrong, counts, late)))
+              λ _.
+                load_cong 8 ((entry_core this).register Rsp + 8 + 8 * (words_taken index).stack) _
+                  this.start.cpu.bytes bytes
+                  λ i within.
+                    let same : frame_base this + 16 + 8 * (index - 6) + i
+                        ≡ (entry_core this).register Rsp + 8 + 8 * (words_taken index).stack + i =
+                      omega only (counts, bounds this) in
+                    ap (◌% 256) (
+                      inputs.keeps_above _
+                        (omega only (late, inside, within, has_top.1, bounds this))
+                      ∙ ap this.start.cpu.bytes same)
+
+  -- Only `rax`, `r10` and `r11` have changed.
+  abbrev pub OnlyScratch : (s t : Core) → Type 0
+  OnlyScratch s t = (kept t ≡ kept s) × (argument_registers t ≡ argument_registers s)
+
+  pub tests_head :
+      (from to : ℕ) (s : Core) (place : Address) (term : TermIndex) (is_scalar : Bool) (address : ℕ)
+      → IsPrepared this tables own (kept s)
+      → Convert this.plan place (spilled_if_scalar term) at from to
+      → HeadIs term is_scalar
+      → ((t : Core) → t.register Rbp ≡ frame_base this → effective place t ≡ address)
+      → ((t : Core)
+          → OnlyScratch s t
+          → t.register R11 ≡ cond is_scalar address (s.register R11)
+          → At aim tree (seeing tables (first_heap this)) to t)
+      → At aim tree (seeing tables (first_heap this)) from s
+  tests_head from to s place term is_scalar address prepared labeled found is_address rest =
+      seeing_cache λ (cache : SeesCache this heap s.bytes).
+        let done = labeled.label in
+        let code = labeled.code in
+        let limits = bounds this & prepared.in_thunk.fits in
+        let has_rbp = prepared.in_thunk.has_registers.1 in
+        let one = set_register Rax own s in
+        let finding = code.rest.first in
+        let (table, is_filled, represents) =
+          found.finds finding.word finding.is_argument finding.is_asked in
+        let value = (cache.are_tables.tables table (value_table found.ty) represents).2 in
+        let two = set_register Rax table one in
+        let three = set_flags (compared value.head 0) (set_register R10 value.head two) in
+        let sized = code.rest.rest.rest.rest.rest in
+        let ends = sized.rest.rest.rest.rest.rest in
+        let is_other : is_scalar_type found.ty ≡ false → is_scalar ≡ false =
+          λ fails. same_choice is_scalar false (sym found.passes ∙ unless_scalar found.ty fails) in
+        let skips : (t : Core)
+            → OnlyScratch s t
+            → t.register R11 ≡ s.register R11
+            → is_scalar ≡ false
+            → At aim tree heap (label_address at done) t =
+          λ t same unchanged is_not.
+            at_address (ends.0 ∙ sym ends.1)
+              (rest t same (unchanged ∙ ap (λ b. cond b address (s.register R11)) (sym is_not))) in
+        run_load_known s own code.first
+          (reads_frame s _ _ own (frame_word_is this s _ has_rbp (omega only limits))
+            (omega only limits) prepared.has_inputs.has_table)
+          (assuming λ _ words.
+            run_load_known one table finding.code
+              (reads_home one cache words Rax finding.word table is_filled)
+              (run_load_known two value.head code.rest.rest.first
+                (reads_above two cache Rax 0 value.head
+                  (ap tables.view.word {x = table + 0} {y = table} omega ∙ value.has_head))
+                (go code.rest.rest.rest.first tt tt refl (
+                  go_branch NotEqual done code.rest.rest.rest.rest.first refl
+                    (λ differs.
+                      skips three (refl, refl) refl
+                        (is_other (
+                          by_test (is_scalar_type found.ty)
+                            (λ holds. absurd (grind_qf only (differs, value.if_scalar holds)))
+                            λ fails. fails)))
+                    λ matches. assuming λ _ (are_words : AreWords three).
+                      elim (value.if_constant (grind_qf only matches)) [
+                        | inl has_words ↦
+                            reading_layout {s = three} Rax found.ty
+                              (from_prepared this heap.shared table found.ty
+                                (represents, has_words))
+                              λ shows.
+                                let by_size =
+                                  same_choice is_scalar _ (sym found.passes ∙ shows.is_scalar) in
+                                run_skip_unless_flagged three Rax R10 shows.info done sized.first
+                                  shows.has_info
+                                  (λ junk flags holds.
+                                    let is_narrow : is_scalar ≡ leb shows.layout.size 8 =
+                                      by_size ∙ ap (λ b. b && leb shows.layout.size 8) holds in
+                                    let four = set_flags flags (set_register R10 junk three) in
+                                    run_load_known four shows.layout.size sized.rest.first
+                                      (record {
+                                        can_read = shows.size.can_read;
+                                        has_word = shows.size.has_word;
+                                      })
+                                      (go sized.rest.rest.first tt tt refl (
+                                        go_branch Above done sized.rest.rest.rest.first refl
+                                          (λ is_wide.
+                                            skips _ (refl, refl) refl
+                                              (grind_qf only (is_wide, is_narrow)))
+                                          λ fits.
+                                            let is_so : true ≡ is_scalar =
+                                              grind_qf only (fits, is_narrow) in
+                                            go sized.rest.rest.rest.rest.first tt tt refl (
+                                              at_address ends.0 (
+                                                rest _ (refl, refl)
+                                                  (is_address
+                                                      (set_register R10 shows.layout.size four)
+                                                      has_rbp
+                                                    ∙ ap (λ b. cond b address (s.register R11))
+                                                        is_so))))))
+                                  λ _ _ fails.
+                                    skips _ (refl, refl) refl
+                                      (by_size ∙ ap (λ b. b && leb shows.layout.size 8) fails)
+                        | inr (is_not, is_zero) ↦
+                            run_skip_unless_flagged three Rax R10 0 done sized.first
+                              (reads_below three cache Rax 16 0 are_words is_zero)
+                              (λ _ _ (never : false ≡ true). absurd (cc only never))
+                              λ _ _ _. skips _ (refl, refl) refl (is_other is_not)
+                      ]))))
+
+  -- The conversion makes this word from the argument's.
+  abbrev Makes : (index : ℕ) → Conversion → ℕ → Type 0
+  Makes index unconverted word = word ≡ argument_word this index
+  Makes index (from_address offset) word =
+      IsInCaller this.host.setting (word_signature this) (entry_core this)
+        (StandsIn this this.start.tables) (was_private this)
+        (range (argument_word this index + offset) 8)
+      × (word ≡ load 8 (argument_word this index + offset) this.start.cpu.bytes)
+  Makes index (spilled_if_scalar term) word =
+      (is_scalar : Bool) × HeadIs term is_scalar
+      × (word ≡ cond is_scalar (home_of index) (argument_word this index))
+
+  converts : (conversion : Conversion) (from to index word : ℕ) (s : Core)
+      → index < parameter_total this.plan
+      → IsPrepared this tables own (kept s)
+      → s.register R11 ≡ argument_word this index
+      → Convert this.plan (argument_home index) conversion at from to
+      → Makes index conversion word
+      → ((t : Core) → OnlyScratch s t → t.register R11 ≡ word → At aim tree heap to t)
+      → At aim tree heap from s
+  converts unconverted from to index word s _ _ has_word code is_word rest =
+      at_address code (rest s (refl, refl) (has_word ∙ sym is_word))
+  converts (from_address offset) from to index word s _ prepared has_word code (in_caller, is_word)
+        rest =
+      let address = argument_word this index + offset in
+      let limits = bounds this & has_top & in_caller.is_above in
+      run_load_known s word code
+        (reads_at this heap s _ address word (omega only (limits, has_word))
+          (read_private this heap address 8 λ a here. in_caller.each a (grind_qf only here))
+          (load_cong 8 address address this.start.cpu.bytes s.bytes (λ i within.
+              ap (◌% 256) (prepared.has_inputs.keeps_above _ (omega only (limits, within))))
+            ∙ sym is_word))
+        (rest _ (refl, refl) refl)
+  converts (spilled_if_scalar term) from to index word s inside prepared has_word code
+        (is_scalar, found, is_word) rest =
+      tests_head from to s _ term is_scalar (home_of index) prepared code found
+        (home_is index inside prepared.in_thunk.fits)
+        λ t same is_chosen.
+          rest t same (is_chosen ∙ ap (cond is_scalar (home_of index)) has_word ∙ sym is_word)
+
+  abbrev pub KeepsSlots : Taken → (s t : Core) → Type 0
+  KeepsSlots taken s t =
+      (slot : Slot)
+      → IsTaken taken slot
+      → outgoing_word (thunk_bottom this) t slot ≡ outgoing_word (thunk_bottom this) s slot
+
+  delivers : (slot : Slot) (taken : Taken) (from to : ℕ) (s : Core)
+      → IsNext taken slot
+      → taken.stack < 2 * parameter_total this.plan
+      → IsPrepared this tables own (kept s)
+      → DeliverR11 slot at from to
+      → ((t : Core)
+          → IsPrepared this tables own (kept t)
+          → KeepsSlots taken s t
+          → outgoing_word (thunk_bottom this) t slot ≡ s.register R11
+          → At aim tree heap to t)
+      → At aim tree heap from s
+  delivers (word_slot n) taken from to s is_next _ prepared code rest = go code tt tt refl (
+      rest _
+        (subst⁻¹ (IsPrepared this tables own) (word_register_is_free n (s.register R11) s) prepared)
+        (elim [
+          | word_slot other ↦
+              λ before. word_registers_differ other n _ _ (omega only (before, is_next))
+          | _ ↦ λ _. refl
+        ])
+        (set_register-same (word_register n) _ s))
+  delivers (float_slot n) taken from to s is_next _ prepared code rest = go code tt tt refl (
+      rest (set_xmm (float_register n) (s.register R11) s) prepared
+        (elim [
+          | float_slot other ↦
+              λ before. float_registers_differ other n _ _ (omega only (before, is_next))
+          | _ ↦ λ _. refl
+        ])
+        (is_itself (xmm_number (float_register n)) _ _))
+    where
+      is_itself : (a x y : ℕ) → cond (eqb a a) x y ≡ x
+      is_itself a x y = grind_qf only tt
+  delivers (stack_slot n) taken from to s is_next has_room prepared code rest =
+      let limits =
+        bounds this
+        & prepared.in_thunk.fits
+        & prepared.in_thunk.has_registers
+        & is_next
+        & has_room in
+      let address = effective (above Rsp (8 * n)) s in
+      let is_address : thunk_bottom this + 8 * n ≡ address = omega only limits in
+      assuming λ _ words.
+        go code tt
+          (write_private this heap address 8
+            λ a here. is_free this a (omega only (limits, is_address, here)))
+          refl
+          (rest (set_bytes 8 address (s.register R11) s)
+            (record {
+              in_thunk = prepared.in_thunk;
+              has_inputs =
+                  still_has_inputs this prepared.has_inputs address _
+                    (omega only (limits, is_address));
+              in_frame =
+                  after_storing this tables prepared.in_frame address _
+                    (omega only (limits, is_address));
+            })
+            (elim [
+              | stack_slot other ↦ λ before.
+                  load_unchanged 8 _ (stored_writes 8 address (s.register R11) s.bytes)
+                    (inl (omega only (before, is_next, is_address)))
+              | _ ↦ λ _. refl
+            ])
+            (ap (λ it. load 8 it (stored 8 address (s.register R11) s.bytes)) is_address
+              ∙ load-stored 8 address (s.register R11) s.bytes
+              ∙ omega only (words.register R11)))
+
+  forwards_word :
+      (index : ℕ) (conversion : Conversion) (slot : Slot) (taken : Taken) (word from to : ℕ)
+      (s : Core)
+      → (index < parameter_total this.plan) × (taken.stack < 2 * parameter_total this.plan)
+      → IsNext taken slot
+      → IsPrepared this tables own (kept s)
+      → ForwardWord this.plan index conversion slot at from to
+      → Makes index conversion word
+      → ((t : Core)
+          → IsPrepared this tables own (kept t)
+          → KeepsSlots taken s t
+          → outgoing_word (thunk_bottom this) t slot ≡ word
+          → At aim tree heap to t)
+      → At aim tree heap from s
+  forwards_word index conversion slot taken word from to s inside is_next prepared code makes rest =
+      let fits = prepared.in_thunk.fits in
+      run_load_known s (argument_word this index) code.first
+        (reads_frame s _ _ _ (home_is index inside.0 fits s prepared.in_thunk.has_registers.1)
+          (omega only (home_is_inside index inside.0 fits, fits, bounds this))
+          (home_has index inside.0 fits s.bytes prepared.has_inputs))
+        (converts conversion code.middle code.rest.middle index word
+          (set_register R11 (argument_word this index) s) inside.0 prepared refl code.rest.first
+          makes
+          λ t same has_word.
+            delivers slot taken code.rest.middle to t is_next inside.1
+              (subst⁻¹ (IsPrepared this tables own) same.0 prepared) code.rest.rest
+              λ u still keeps is_there.
+                rest u still
+                  (λ other before.
+                    keeps other before
+                    ∙ same_outgoing (thunk_bottom this) s t same.1 (λ i. (same.0 i).bytes) other)
+                  (is_there ∙ has_word))
+
+  -- The same, with all that the thunk saved.
+  pub record IsInner (u : Core) : Type 0 where
+    pub fits : stack_limit this + 80 + 32 * parameter_total this.plan ≤ frame_base this
+    pub has_inputs : HasInputs this own u.bytes
+    pub are_bytes : (a : ℕ) → u.bytes a < 256
+    pub ends_low :
+        arguments_end this.host.setting (own_signature this.plan) u + 48 ≤ table_place this
+
+  pub is_below : {u : Core} → IsInner u → IsBelow this u
+  is_below inner = record {
+    fits = inner.fits;
+    has_words = λ index a listed. inner.has_inputs.has_words index a (omega only listed);
+    keeps_above = inner.has_inputs.keeps_above;
+    ends_low = inner.ends_low;
+  }
+
+  abbrev pub WasInCaller : Range → Type 0
+  WasInCaller =
+      IsInCaller this.host.setting (word_signature this) (entry_core this)
+        (StandsIn this this.start.tables) (was_private this)
+
+  abbrev pub IsLent : Core → Range → Type 0
+  IsLent u =
+      IsInCaller this.host.setting (own_signature this.plan) u (StandsIn this tables)
+        (was_private this)
+
+  pub still_in_caller :
+      {u : Core} {part : Range} → IsBelow this u → WasInCaller part → IsLent u part
+  still_in_caller inner before = record {
+    is_above = omega only (before.is_above, inner.ends_low, has_top);
+    each = before.each;
+  }
+
+  pub lends_frame : {u : Core}
+      → IsBelow this u
+      → (part : Range) → (table_place this ≤ part.start + 48) × (end_of part ≤ arguments_top this)
+      → IsLent u part
+  lends_frame inner part inside = record {
+    is_above = omega only (inside, inner.ends_low, bounds this);
+    each = λ a within.
+        let here : (part.start ≤ a) × (a < end_of part) = grind_qf only within in
+        is_free this a (omega only (here, inside, inner.fits, bounds this));
+  }
+
+  part_of_place : {whole : Range}
+      → WasInCaller whole
+      → (part : Range) → (whole.start ≤ part.start) × (end_of part ≤ end_of whole)
+      → WasInCaller part
+  part_of_place before part inside = record {
+    is_above = omega only (before.is_above, inside);
+    each = λ a within. before.each a (grind_qf only (within, inside));
+  }
+
+  abbrev pub Sees : Taken → (t u : Core) → Type 0
+  Sees taken t u =
+      (slot : Slot)
+      → IsTaken taken slot
+      → slot_word this.host.setting (own_signature this.plan) u slot
+        ≡ outgoing_word (thunk_bottom this) t slot
+
+  abbrev Passed : Passing → Value → Taken → Core → Type 0
+  Passed passing value taken u =
+      HasArgument this.host.setting (own_signature this.plan) u (StandsIn this tables)
+        (was_private this) passing value taken
+
+  same_place : (value : Value) (u : Core)
+      → IsInner u
+      → (new old : ℕ) → new ≡ old
+      → WasInCaller (range old (padded (value_size (the_declarations this) value)))
+        × Holds
+            (the_declarations this)
+            (StandsIn this this.start.tables)
+            value
+            (bytes_from old this.start.cpu.bytes)
+      → IsLent u (range new (padded (value_size (the_declarations this) value)))
+        × Holds (the_declarations this) (StandsIn this tables) value (bytes_from new u.bytes)
+  same_place value u inner new old same given =
+      (subst⁻¹ (λ it. IsLent u (range it (padded (value_size (the_declarations this) value)))) same
+          (still_in_caller (is_below inner) given.0),
+        holds_moves _ (holds_weaken still_stands given.1) λ i within.
+          ap (λ it. u.bytes (it + i)) same
+          ∙ inner.has_inputs.keeps_above (old + i) (omega only (within, given.0.is_above, has_top)))
+
+  forwards : (value : Value) {outer inner : Passing} {conversion : Conversion}
+      → Converts HeadIs (value_size (the_declarations this) value) outer inner conversion
+      → (index from to : ℕ) (taken : Taken) (s : Core)
+      → (index < parameter_total this.plan) × (taken.stack ≤ 2 * index)
+      → IsPrepared this tables own (kept s)
+      → Forward this.plan index conversion inner taken at from to
+      → HasArgument this.host.setting
+          (word_signature this)
+          (entry_core this)
+          (StandsIn this this.start.tables)
+          (was_private this)
+          outer value
+          (words_taken index)
+      → ((t : Core)
+          → IsPrepared this tables own (kept t)
+          → KeepsSlots taken s t
+          → ((u : Core)
+              → IsInner u
+              → Sees (after_argument inner taken) t u
+              → Passed inner value taken u)
+          → At aim tree heap to t)
+      → At aim tree heap from s
+  forwards value (dropping_word _) index from to taken s _ prepared code _ rest =
+      at_address code (rest s prepared (λ _ _. refl) λ _ _ _. tt)
+  forwards value (dropping_address _) index from to taken s _ prepared code _ rest =
+      at_address code (rest s prepared (λ _ _. refl) λ _ _ _. tt)
+  forwards value keeping_word index from to taken s inside prepared code given rest =
+      forwards_word index unconverted (next_slot in_word taken) taken (argument_word this index)
+        from to s (omega only inside) (slot_is_next in_word taken) prepared code refl
+        λ t still keeps is_there. rest t still keeps λ u inner_call sees.
+          let is_word =
+            sees (next_slot in_word taken) (taking _ taken (slot_is_next in_word taken)).1
+            ∙ is_there in
+          holds_moves _ (holds_weaken still_stands given) λ i _. ap (λ it. word_bytes it i) is_word
+  forwards value making_float index from to taken s inside prepared code given rest =
+      forwards_word index unconverted (next_slot in_float taken) taken (argument_word this index)
+        from to s (omega only inside) (slot_is_next in_float taken) prepared code refl
+        λ t still keeps is_there. rest t still keeps λ u inner_call sees.
+          let is_word =
+            sees (next_slot in_float taken) (taking _ taken (slot_is_next in_float taken)).1
+            ∙ is_there in
+          holds_moves _ (holds_weaken still_stands given) λ i _. ap (λ it. word_bytes it i) is_word
+  forwards value keeping_address index from to taken s inside prepared code given rest =
+      forwards_word index unconverted (next_slot by_address taken) taken (argument_word this index)
+        from to s (omega only inside) (slot_is_next by_address taken) prepared code refl
+        λ t still keeps is_there. rest t still keeps λ u inner_call sees.
+          let is_word =
+            sees (next_slot by_address taken) (taking _ taken (slot_is_next by_address taken)).1
+            ∙ is_there in
+          same_place value u inner_call _ _ is_word given
+  forwards value (not_spilling term found) index from to taken s inside prepared code given rest =
+      forwards_word index (spilled_if_scalar term) (next_slot by_address taken) taken
+        (argument_word this index) from to s (omega only inside) (slot_is_next by_address taken)
+        prepared code (false, found, refl)
+        λ t still keeps is_there. rest t still keeps λ u inner_call sees.
+          let is_word =
+            sees (next_slot by_address taken) (taking _ taken (slot_is_next by_address taken)).1
+            ∙ is_there in
+          same_place value u inner_call _ _ is_word given
+  forwards value (loading_word size) index from to taken s inside prepared code given rest =
+      forwards_word index (from_address 0) (next_slot in_word taken) taken
+        (load 8 (argument_word this index + 0) this.start.cpu.bytes) from to s (omega only inside)
+        (slot_is_next in_word taken) prepared code (part_of_place given.0 _ (omega only size), refl)
+        λ t still keeps is_there. rest t still keeps λ u inner_call sees.
+          let is_word =
+            sees (next_slot in_word taken) (taking _ taken (slot_is_next in_word taken)).1
+            ∙ is_there in
+          holds_moves _ (holds_weaken still_stands given.1) λ i within.
+            let same : argument_word this index + 0 + i ≡ argument_word this index + i =
+              omega only size in
+            ap (λ it. word_bytes it i) is_word
+            ∙ byte_of_word _ i _ this.is_valid.has_bytes (omega only (within, size))
+            ∙ ap this.start.cpu.bytes same
+  forwards value (spilling_word term found size) index from to taken s inside prepared code given
+        rest =
+      forwards_word index (spilled_if_scalar term) (next_slot by_address taken) taken
+        (home_of index) from to s (omega only inside) (slot_is_next by_address taken) prepared code
+        (true, found, refl)
+        λ t still keeps is_there. rest t still keeps λ u inner_call sees.
+          let is_word =
+            sees (next_slot by_address taken) (taking _ taken (slot_is_next by_address taken)).1
+            ∙ is_there in
+          (lends_frame (is_below inner_call) _
+              (omega only (is_word, size, home_is_inside index inside.0 inner_call.fits)),
+            holds_moves _ (holds_weaken still_stands given) λ i within.
+              ap (λ it. u.bytes (it + i)) is_word
+              ∙ sym (
+                  byte_of_word (home_of index) i u.bytes inner_call.are_bytes
+                    (omega only (within, size)))
+              ∙ ap (λ it. word_bytes it i)
+                  (home_has index inside.0 inner_call.fits u.bytes inner_call.has_inputs))
+  forwards value (loading_words size) index from to taken s inside prepared code given rest =
+      let address = argument_word this index in
+      let middle = take_next in_word taken in
+      let (one_more, first_taken) = taking (next_word taken) taken (word_is_next taken) in
+      let (two_more, second_taken) = taking (next_word middle) middle (word_is_next middle) in
+      let low = load 8 (address + 0) this.start.cpu.bytes in
+      let high = load 8 (address + 8) this.start.cpu.bytes in
+      forwards_word index (from_address 0) (next_word taken) taken low from code.middle s
+        (omega only inside) (word_is_next taken) prepared code.first
+        (part_of_place given.0 _ (omega only size), refl)
+        λ t still keeps has_low.
+          forwards_word index (from_address 8) (next_word middle) middle high code.middle to t
+            (omega only (inside, one_more.counts)) (word_is_next middle) still code.rest
+            (part_of_place given.0 _ (omega only size), refl)
+            λ v last keeps_more has_high.
+              rest v last
+                (λ slot before.
+                  keeps_more slot (still_taken one_more slot before) ∙ keeps slot before)
+                λ u _ sees.
+                  let is_low =
+                    sees _ (still_taken two_more _ first_taken)
+                    ∙ keeps_more _ first_taken
+                    ∙ has_low in
+                  let is_high = sees _ second_taken ∙ has_high in
+                  holds_moves _ (holds_weaken still_stands given.1) λ i within.
+                    (λ j. word_bytes (is_low j + 2 ^ 64 * is_high j) i)
+                    ∙ two_word_bytes low high i (load-lt 8 _ _)
+                    ∙ of_cond (λ n. n ≡ this.start.cpu.bytes (address + i)) (ltb i 8)
+                        (word_bytes low i) (word_bytes high (i - 8))
+                        (λ early.
+                          let same : address + 0 + i ≡ address + i = omega only size in
+                          byte_of_word _ i _ this.is_valid.has_bytes (grind_qf only early)
+                          ∙ ap this.start.cpu.bytes same)
+                        λ is_late.
+                          let late : 8 ≤ i = grind_qf only is_late in
+                          let same : address + 8 + (i - 8) ≡ address + i = omega only late in
+                          byte_of_word _ (i - 8) _ this.is_valid.has_bytes
+                            (omega only (within, size))
+                          ∙ ap this.start.cpu.bytes same
+
+  abbrev pub AllConvert : List Ty → List Value → Type 0
+  AllConvert [] [] = Unit
+  AllConvert (ty ∷ types) (value ∷ values) =
+      Converts HeadIs (value_size (the_declarations this) value) (word_passing (type_of value))
+        (passing_of (repr_of this.plan.shapes ty))
+        (conversion_of this.plan (repr_of this.plan.shapes ty))
+      × AllConvert types values
+  AllConvert _ _ = ⊥
+
+  pub forwards_all :
+      (to : ℕ) (types : List Ty) (values : List Value) (index from : ℕ) (taken : Taken) (s : Core)
+      → AllConvert types values
+      → (index + length types ≤ parameter_total this.plan) × (taken.stack ≤ 2 * index)
+      → IsPrepared this tables own (kept s)
+      → ForwardAll this.plan types index taken at from to
+      → HasArguments this.host.setting
+          (word_signature this)
+          (entry_core this)
+          (StandsIn this this.start.tables)
+          (was_private this)
+          (map (λ value. word_passing (type_of value)) values)
+          values
+          (words_taken index)
+      → ((t : Core)
+          → IsPrepared this tables own (kept t)
+          → KeepsSlots taken s t
+          → ((u : Core)
+              → IsInner u
+              → ((slot : Slot)
+                  → slot_word this.host.setting (own_signature this.plan) u slot
+                    ≡ outgoing_word (thunk_bottom this) t slot)
+              → HasArguments this.host.setting
+                  (own_signature this.plan)
+                  u
+                  (StandsIn this tables)
+                  (was_private this)
+                  (map (λ ty. passing_of (repr_of this.plan.shapes ty)) types)
+                  values taken)
+          → At aim tree (seeing tables (first_heap this)) to t)
+      → At aim tree (seeing tables (first_heap this)) from s
+  forwards_all to [] _ _ from _ s _ _ prepared code _ rest =
+      at_address code (rest s prepared (λ _ _. refl) λ _ _ _. tt)
+  forwards_all _ (_ ∷ _) [] _ _ _ _ never _ _ _ _ _ = absurd never
+  forwards_all to (ty ∷ types) (value ∷ values) index from taken s all_convert inside prepared code
+        given rest =
+      let more = argument_takes (passing_of (repr_of this.plan.shapes ty)) taken in
+      forwards value all_convert.0 index from code.middle taken s (omega only inside) prepared
+        code.first given.0
+        λ t still keeps first.
+          forwards_all to types values (suc index) code.middle _ t all_convert.1
+            (omega only (inside, more.counts)) still code.rest
+            (subst
+              (HasArguments this.host.setting (word_signature this) (entry_core this)
+                (StandsIn this this.start.tables) (was_private this)
+                (map (λ it. word_passing (type_of it)) values) values)
+              (takes_a_word (type_of value) (words_taken index)) given.1)
+            λ v last keeps_more others.
+              rest v last
+                (λ slot before. keeps_more slot (still_taken more slot before) ∙ keeps slot before)
+                λ u inner_call sees.
+                  (first u inner_call λ slot before. sees slot ∙ keeps_more slot before,
+                    others u inner_call sees)

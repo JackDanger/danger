@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Where a struct's fields lie, if it keeps them in the order that they are written.
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Objects.Tails.Rounding use round_up_is
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout use Layout, is_overlaid, extent_of, layout_within
+from RattleLanguage.Layout.Rules use
+    Case, Plan, best_plan, capped, case_of, has_no_values, round_up, takes_no_room, with_no_tag
+from RattleLanguage.Layout.Shapes use Shape, index_of_tag, read_variant
+from RattleLanguage.Options use all, bind, traverse
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Proofs.Usable.Numbers use round_up-lt, round_up_is_least, round_up_is_multiple
+from RattleLanguage.Syntax use Repr, TypeDefinition, default_repr
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, instance_of
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleOwnership.Values use
+    HasLayout, HasVariants, Splits, IsValidTarget, fields_for, hides_niche, layout_for, offset_in, or_else,
+    shape_for, type_align, type_size
+from RattleSep.Places.Aggregates use arranged
+from RattleSep.Places.Alignments use
+    alignment_bounds, either_number, less_aligned, rounding, sum_aligned
+from RattleSep.Places.Layouts use is_arranged
+from RattleSep.Places.Plans use one_case
+from RattleSep.Places.Shapes use IfAny, if_found
+from RattleSep.Places.Typing use
+    alignment_of, declared_variants, defined_variants, field_has_layout, if_unrestricted, layout_is,
+    structure_of, flat_is, the_variant
+from RattleSep.Places.Variants use deeper
+from RattleSep.Statements.Known use Known
+from native.List use get_elem?
+from native.Nat use add_assoc, dvd-sub, dvd_of_mod-eq-zero, dvd_refl, max-zero, zero-mod
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Numbers
+
+pub larger_alignment : {a b : ℕ} → IsAlignment a → IsAlignment b → round_up a b ≡ max a b
+larger_alignment {a} {b} first second =
+    either_number (λ most. round_up a b ≡ most) a b
+      (λ less. (rounding a second).1 (less_aligned a second first less (alignment_bounds first).2))
+      λ less. round_up_is b a b (dvd_refl b) (omega only (less, (alignment_bounds first).0))
+
+-- A field's own padding is part of its struct's.
+pub padded_once : {inner outer : ℕ} (start n : ℕ)
+    → IsAlignment inner
+    → IsAlignment outer
+    → inner ≤ outer
+    → start % inner ≡ 0
+    → round_up (start + round_up n inner) outer ≡ round_up (start + n) outer
+padded_once {inner} {outer} start n small large less aligned =
+    let total = round_up (start + n) outer in
+    let positive = (alignment_bounds large).0 in
+    let divides =
+      dvd_of_mod-eq-zero inner {n = total}
+        (less_aligned total small large less (rounding (start + n) large).0) in
+    let within =
+      round_up_is_least inner (alignment_bounds small).0 n (total - start) omega
+        (dvd-sub inner divides (dvd_of_mod-eq-zero inner {n = start} aligned)) in
+    round_up_is outer (start + round_up n inner) total
+      (round_up_is_multiple outer positive (start + n))
+      (omega only (within, round_up-lt outer positive (start + n)))
+
+pub aligned_already : {a b : ℕ} (n : ℕ)
+    → IsAlignment a
+    → IsAlignment b
+    → n % a ≡ 0
+    → round_up n (max a b) ≡ round_up n b
+aligned_already {a} {b} n first second aligned =
+    either_number (λ most. round_up n most ≡ round_up n b) a b
+      (λ less.
+        (rounding n first).1 aligned
+        ∙ sym ((rounding n second).1 (less_aligned n second first less aligned)))
+      λ _. refl
+
+record Numbers : Type 0 where
+  pub first : ℕ
+  pub second : ℕ
+  pub size : ℕ
+  pub align : ℕ
+
+abbrev numbers_in : Shape → Numbers
+numbers_in shape =
+    let at_index = offset_in (or_else [] (get_elem? shape.variants 0)) in
+    record { first = at_index 0; second = at_index 1; size = shape.size; align = shape.align }
+
+-- The rules round a struct's size twice, once as a variant and once as a type.
+abbrev padded : (first second end align : ℕ) → Numbers
+padded first second end align =
+    let most = max 1 (max (max 1 align) 0) in
+    record {
+      first = first;
+      second = second;
+      size = round_up (max (round_up end (max 1 align)) 0) most;
+      align = most;
+    }
+
+padded_is : (end align n a : ℕ)
+    → IsAlignment a
+    → (n ≡ end) × (a ≡ align)
+    → round_up n a ≡ (padded 0 0 end align).size
+padded_is end align n a power are =
+    let positive = (alignment_bounds power).0 in
+    let once : a ≡ max 1 align = omega in
+    let twice : a ≡ max 1 (max (max 1 align) 0) = omega in
+    let same : round_up n a ≡ round_up end (max 1 align) = λ i. round_up (are.0 i) (once i) in
+    let inner = same ∙ sym (max-zero (round_up end (max 1 align))) in
+    sym ((rounding (round_up n a) power).1 (rounding n power).0) ∙ λ i. round_up (inner i) (twice i)
+
+mod _ ⦃D : Declarations⦄ where
+  pub record IsStruct (c : Concrete) (types : List Concrete) : Type 0 where
+    pub splits : Splits c
+    pub fields : HasVariants c (hides_niche c) [ types ]
+    pub in_order : HasLayout c → arranged default_repr [ map layout_for types ] ≡ shape_for c
+
+  own_layouts : (f : Concrete → Option Layout)
+      → ((c : Concrete) (l : Layout) → f c ≡ some l → layout_for c ≡ l)
+      → (types : List Concrete) → IfAny (λ each. map layout_for types ≡ each) (traverse f types)
+  own_layouts _ _ [] = refl
+  own_layouts f is_own (c ∷ types) =
+      let P = λ (each : List Layout). layout_for c ∷ map layout_for types ≡ each in
+      let step : (head : Option Layout) (rest : Option (List Layout))
+          → ((l : Layout) → head ≡ some l → layout_for c ≡ l)
+          → IfAny (λ each. map layout_for types ≡ each) rest
+          → IfAny P (bind head λ l. bind rest λ others. some (l ∷ others)) =
+        elim [
+          | none ↦ λ _ _ _. tt
+          | some l ↦ elim [ none ↦ λ _ _. tt | some _ ↦ λ e es i. e l refl i ∷ es i ]
+        ] in
+      step (f c) (traverse f types) (is_own c) (own_layouts f is_own types)
+
+  -- Each equation is `refl`.
+  pub is_struct :
+      {id : ℕ} {arguments : GenericArgs} {types : List Concrete} {d : TypeDefinition} (K : Known)
+      → K.types id ≡ some d
+      → ◌≡◌ {A = Repr × Option (List (List Concrete))}
+          (d.repr, if_unrestricted d.repr.valid (defined_variants d arguments))
+          (default_repr, some [ types ])
+      → IsStruct (instance_of id arguments) types
+  is_struct {id} {arguments} {types} {d} K found e =
+      let c = instance_of id arguments in
+      let is_defined = K.has_types id d found in
+      let declared = declared_variants is_defined arguments λ i. (e i).1 in
+      let depth = D.limits.max_type_depth in
+      let f = layout_within D depth in
+      record {
+        splits = rw is_defined ((λ i. (e i).0.pack), λ i. is_overlaid (e i).0);
+        fields = record {
+          variants_are = declared.variants_are;
+          hides_is = refl;
+          unrestricted = declared.unrestricted;
+        };
+        in_order = λ laid.
+            let how =
+              is_arranged f (is_proper_within D depth) id arguments d (shape_for c) is_defined
+                (structure_of laid declared).has_shape in
+            let only : (o : Option (List Layout))
+                → IfAny (λ each. map layout_for types ≡ each) o
+                → IfAny (λ each. [ map layout_for types ] ≡ each)
+                    (traverse (λ (x : Option (List Layout)). x) [ o ]) =
+              elim [ none ↦ λ _. tt | some _ ↦ λ same i. [ same i ] ] in
+            let layouts : [ map layout_for types ] ≡ how.layouts =
+              if_found (λ each. [ map layout_for types ] ≡ each)
+                (ap (traverse (traverse f))
+                    (some-injective _ how.types (sym declared.variants_are ∙ how.are_types))
+                  ∙ how.laid_out)
+                (only (traverse f types)
+                  (own_layouts f (λ x l h. layout_is x l (deeper depth x l h)) types)) in
+            (λ i. arranged (sym e i).0 (layouts i)) ∙ how.is;
+      }
+
+  pub only_variant : {c : Concrete} {types : List Concrete} {k : ℕ}
+      → IsStruct c types
+      → HasLayout c
+      → (b : Bytes) → read_variant (shape_for c) D.target b ≡ some k
+      → 0 ≡ k
+  only_variant {c} {types} it laid b is_read =
+      let case = case_of default_repr 0 (map (capped none) (map extent_of (map layout_for types))) in
+      let IsZero = IfAny λ (k : ℕ). 0 ≡ k in
+      let Reads = λ (plan : Plan).
+        (tag : Option ℕ)
+        → IsZero (bind tag λ n. index_of_tag n 0 [ plan.tag_of case ] plan.untagged) in
+      let untagged : IsZero (with_no_tag D.target [ case ]).untagged =
+        elim (has_no_values case && all takes_no_room case.extents)
+          as (λ is_absent. IsZero (
+            bind (get_elem? (cond {A = List Case} is_absent [] [ case ]) 0)
+              λ only. some only.index)) [ true ↦ tt | false ↦ refl ] in
+      let any = subst Reads (one_case D.target case) (elim [ none ↦ tt | some _ ↦ untagged ]) in
+      let shape = arranged default_repr [ map layout_for types ] in
+      if_found (λ k. 0 ≡ k) (ap (λ s. read_variant s D.target b) (it.in_order laid) ∙ is_read)
+        (any (read_number D.target.endianness shape.tag.size b))
+
+  abbrev numbers_of : Concrete → Numbers
+  numbers_of c = record (numbers_in (shape_for c)) { size = type_size c; align = type_align c }
+
+  -- `by_plan` is how the rules get the numbers from their plan.
+  numbers_are : {c : Concrete} {types : List Concrete}
+      → IsStruct c types
+      → HasLayout c
+      → (by_plan : Case → Plan → Numbers)
+      → let case = case_of default_repr 0 (map (capped none) (map extent_of (map layout_for types))) in
+        by_plan case (best_plan D.target [ case ])
+          ≡ numbers_in (arranged default_repr [ map layout_for types ])
+        → by_plan case (with_no_tag D.target [ case ]) ≡ numbers_of c
+  numbers_are {c} {types} it laid by_plan computes =
+      let case = case_of default_repr 0 (map (capped none) (map extent_of (map layout_for types))) in
+      ap (by_plan case) (one_case D.target case)
+      ∙ computes
+      ∙ ap numbers_in (it.in_order laid)
+      ∙ ap {B = Numbers}
+          (λ (l : Layout). record (numbers_in (shape_for c)) { size = l.size; align = l.align })
+          (flat_is (structure_of laid it.fields) it.splits.1)
+
+  abbrev planned : (first second : ℕ → ℕ) → Case → Plan → Numbers
+  planned first second case plan = record {
+    first = first (plan.start case);
+    second = second (first (plan.start case));
+    size = plan.size;
+    align = plan.align;
+  }
+
+  pub without_fields : {c : Concrete}
+      → IsStruct c []
+      → HasLayout c
+      → (0 ≡ type_size c) × (1 ≡ type_align c)
+  without_fields {c} it laid =
+      let nothing : padded 0 0 0 0 ≡ numbers_of c =
+        numbers_are it laid (planned (λ _. 0) λ _. 0) refl in
+      (λ i. (nothing i).size, λ i. (nothing i).align)
+
+  -- A u has a c at this offset, and only padding after that. `least` is the alignment of the rest.
+  pub record EndsAt (u c : Concrete) (least offset : ℕ) : Type 0 where
+    pub has_layout : HasLayout c
+    pub is_aligned : offset % type_align c ≡ 0
+    pub align : max least (type_align c) ≡ type_align u
+    pub size : round_up (offset + type_size c) (type_align u) ≡ type_size u
+
+  abbrev pub offset_after : (header c : Concrete) → ℕ
+  offset_after header c = round_up (type_size header) (type_align c)
+
+  abbrev pub IsSecond : (u header c : Concrete) → Type 0
+  IsSecond u header c =
+      EndsAt u c (type_align header) (offset_after header c)
+      × (offset_after header c ≡ offset_in (fields_for u 0) 1)
+
+  mod _ (valid : IsValidTarget D.target) {u c : Concrete} (laid : HasLayout u) where
+    from_numbers : {first second end align : ℕ} (least offset : ℕ)
+        → HasLayout c
+        → padded first second end align ≡ numbers_of u
+        → offset % type_align c ≡ 0
+        → (offset + type_size c ≡ end) × (max least (type_align c) ≡ align)
+        → EndsAt u c least offset
+    from_numbers {end} {align} least offset has_layout e is_aligned are =
+        let its_align : max 1 (max (max 1 align) 0) ≡ type_align u = λ i. (e i).align in
+        let positive = (alignment_bounds (alignment_of valid has_layout)).0 in
+        record {
+          has_layout = has_layout;
+          is_aligned = is_aligned;
+          align = omega only (its_align, positive, are.1);
+          size =
+              padded_is end align (offset + type_size c) (type_align u) (alignment_of valid laid)
+                (are.0, omega only (its_align, positive, are.1))
+              ∙ λ i. (e i).size;
+        }
+
+    at_zero : {w : Concrete} → HasLayout w → (round_up 0 (type_align w) ≡ 0) × 1 ≤ type_align w
+    at_zero has_layout =
+        let power = alignment_of valid has_layout in
+        ((rounding 0 power).1 (alignment_bounds power).1, (alignment_bounds power).0)
+
+    pub only_field : IsStruct u [ c ] → EndsAt u c 1 0 × (0 ≡ offset_in (fields_for u 0) 0)
+    only_field it =
+        let has_layout = field_has_layout laid (the_variant it.fields 0 refl) 0 refl in
+        let a = type_align c in
+        let e : padded (round_up 0 a) 0 (max (round_up 0 a + type_size c) 0) (max a 0)
+            ≡ numbers_of u =
+          numbers_are it laid (planned (λ start. round_up start a) λ _. 0) refl in
+        (from_numbers 1 0 has_layout e (zero-mod a) (omega only (at_zero has_layout)),
+          sym (at_zero has_layout).0 ∙ λ i. (e i).first)
+
+    mod _ (header : Concrete) where
+      abbrev start_of_header : ℕ
+      start_of_header = round_up 0 (type_align header)
+
+      abbrev start_of_tail : ℕ
+      start_of_tail = round_up (start_of_header + type_size header) (type_align c)
+
+      abbrev two_planned : Case → Plan → Numbers
+      two_planned =
+          planned (λ start. round_up start (type_align header))
+            λ start. round_up (start + type_size header) (type_align c)
+
+      from_two : {end align : ℕ}
+          → HasLayout header
+          → HasLayout c
+          → padded start_of_header start_of_tail end align ≡ numbers_of u
+          → (1 ≤ type_align c
+              → (start_of_tail + type_size c ≡ end)
+                × (max (type_align header) (type_align c) ≡ align))
+          → IsSecond u header c
+      from_two has_header has_layout e are =
+          let starts : offset_after header c ≡ start_of_tail =
+            ap (λ n. round_up n (type_align c)) (omega only (at_zero has_header).0) in
+          let (end_is, align_is) = are (at_zero has_layout).1 in
+          (from_numbers (type_align header) (offset_after header c) has_layout e
+              (rounding (type_size header) (alignment_of valid has_layout)).0
+              (ap (λ n. n + type_size c) starts ∙ end_is, align_is),
+            starts ∙ λ i. (e i).second)
+
+    pub second_field : {header : Concrete} → IsStruct u [ header, c ] → IsSecond u header c
+    second_field {header} it =
+        let only = the_variant it.fields 0 refl in
+        from_two header
+          {end = max (start_of_header header + type_size header)
+            (max (start_of_tail header + type_size c) 0)}
+          {align = max (type_align header) (max (type_align c) 0)}
+          (field_has_layout laid only 0 refl) (field_has_layout laid only 1 refl)
+          (numbers_are it laid (two_planned header) refl) λ _. omega
+
+    pub before_marker : {header marker : Concrete}
+        → IsStruct u [ header, c, marker ]
+        → IsStruct marker []
+        → IsSecond u header c
+    before_marker {header} {marker} it is_empty =
+        let only = the_variant it.fields 0 refl in
+        let (no_size, no_align) = without_fields is_empty (field_has_layout laid only 2 refl) in
+        let past = start_of_tail header + type_size c in
+        let follows = ap (round_up past) no_align in
+        from_two header
+          {end = max (start_of_header header + type_size header)
+            (max past (max (round_up past (type_align marker) + type_size marker) 0))}
+          {align = max (type_align header) (max (type_align c) (max (type_align marker) 0))}
+          (field_has_layout laid only 0 refl) (field_has_layout laid only 1 refl)
+          (numbers_are it laid (two_planned header) refl)
+          λ positive. omega only (positive, no_size, no_align, follows)
+
+    pub ends_within : {w : Concrete} {least lower start offset : ℕ}
+        → EndsAt u w least start
+        → EndsAt w c lower offset
+        → EndsAt u c (max least lower) (start + offset)
+    ends_within {w} {start} {offset} outer inner =
+        let middle = alignment_of valid outer.has_layout in
+        record {
+          has_layout = inner.has_layout;
+          is_aligned =
+              sum_aligned (type_align c) start offset
+                (less_aligned start (alignment_of valid inner.has_layout) middle
+                  (omega only (outer.align, inner.align)) outer.is_aligned)
+                inner.is_aligned;
+          align = omega only (outer.align, inner.align);
+          size =
+              ap (λ n. round_up n (type_align u)) (add_assoc start offset (type_size c))
+              ∙ sym (
+                  padded_once start (offset + type_size c) middle (alignment_of valid laid)
+                    (omega only (outer.align, inner.align)) outer.is_aligned)
+              ∙ ap (λ n. round_up (start + n) (type_align u)) inner.size
+              ∙ outer.size;
+        }

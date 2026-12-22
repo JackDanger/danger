@@ -1,0 +1,277 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Turns that each copy an item, where the items follow each other in memory: all the turns do what
+-- one copy of all the bytes does.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Lemmas.Copies.Moved use load_digit
+from Rattle.expand_theory.specs.Lemmas.Copies.Pieces use Span, copy_of
+from Rattle.expand_theory.specs.Lemmas.Moves.Ends use Wrote-all
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Effect, Regs, address, set
+from Rattle.mid.types use Addr, Operand, Reg-Type as Reg
+from Rattle.vector_theory.specs.Lemmas.Places.Going use Upto-all
+from Rattle.vector_theory.specs.Lemmas.Places.Windows use
+    falling_inside, falling_spaced, rising_inside, rising_spaced
+from Rattle.vector_theory.specs.Lemmas.Ran.Filing use load_view
+from Rattle.vector_theory.specs.Turns use
+    Apart, Files, IsStore, Located, Loop, Painted, Ran, Row, access, carries, gives, loads, skips,
+    stores
+from Rattle.vector_theory.specs.Windows use falling, rising
+from Rattle.wide_run.specs.Run use Mem, perm_of
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes
+from RattleLemmas.Proofs.Memory use allowed_at, allowed_of_each
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Decide use dec_lt
+from native.List use get_elem?, length
+from native.Nat use div-add-mod', mod-lt, mul-le-mul
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The rows touch an item of n bytes, the row u from off u on. The stores come last and cover the
+-- item once, each with what was loaded at its place.
+pub record Item (l : Loop) (n : ℕ) : Type 0 where
+  pub off : ℕ → ℕ
+  pub inside : (u k : ℕ) (x : Row) (a : Addr)
+      → get_elem? l.rows u ≡ some x
+      → access x ≡ some (a, k)
+      → off u + k ≤ n
+  pub first : (s u : ℕ) (x : Row) (w : Width) (d : Reg) (a : Addr)
+      → s < u
+      → get_elem? l.rows s ≡ some x
+      → IsStore x
+      → get_elem? l.rows u ≡ some (loads w d a)
+      → ⊥
+  pub spaced : (s u k : ℕ) (x y : Row) (a : Addr)
+      → s < u
+      → get_elem? l.rows s ≡ some x
+      → get_elem? l.rows u ≡ some y
+      → IsStore x
+      → IsStore y
+      → access x ≡ some (a, k)
+      → off s + k ≤ off u
+  pub covers : (r : ℕ)
+      → r < n
+      → (s u : ℕ) × (w : Width) × (d : Reg) × (a b : Addr) × (s < length l.rows)
+        × (get_elem? l.rows s ≡ some (stores w a (Operand.Reg d)))
+        × (get_elem? l.rows u ≡ some (loads w d b))
+        × (off u ≡ off s)
+        × (off s ≤ r)
+        × (r < off s + bytes (width w))
+
+-- The item of turn j lies at j bytes above the lowest, from and to. A later turn's load keeps ahead
+-- of an earlier turn's store, or the two ranges lie apart.
+pub record Order (N n from to : ℕ) : Type 0 where
+  pub at : ℕ → ℕ
+  pub within : (j : ℕ) → j < N → at j + n ≤ N * n
+  pub onto : (k : ℕ) → k < N * n → (j r : ℕ) × (j < N) × (r < n) × (k ≡ at j + r)
+  pub spaced : (i j : ℕ)
+      → i < j
+      → j < N
+      → ((at i + n ≤ at j) × (N * n ≤ (to + 2 ^ 64 - from) % 2 ^ 64))
+        ⊎ ((at j + n ≤ at i) × (N * n ≤ (from + 2 ^ 64 - to) % 2 ^ 64))
+
+pub parts : (N n k : ℕ) → 0 < n → k < N * n → (q r : ℕ) × (q < N) × (r < n) × (k ≡ q * n + r)
+parts N n k some_n low =
+    let sum = div-add-mod' k n in
+    let few : k / n < N = elim (dec_lt (k / n) N) [
+      | yes under ↦ under
+      | no over ↦
+          let le : N ≤ k / n = omega in
+          let same : n ≤ n = omega in
+          let more : N * n ≤ k / n * n = mul-le-mul le same in absurd omega
+    ] in
+    (k / n, k % n, few, mod-lt k some_n, sym sum)
+
+unfoldable pub upwards :
+    (N n from to : ℕ) → 0 < n → N * n ≤ (to + 2 ^ 64 - from) % 2 ^ 64 → Order N n from to
+upwards N n from to some_n gap = record {
+  at = rising n;
+  within = rising_inside N n;
+  onto = λ k low. parts N n k some_n low;
+  spaced = λ i j early few. inl (rising_spaced n i j early, gap);
+}
+
+unfoldable pub downwards :
+    (N n from to : ℕ) → 0 < n → N * n ≤ (from + 2 ^ 64 - to) % 2 ^ 64 → Order N n from to
+downwards N n from to some_n gap = record {
+  at = falling N n;
+  within = falling_inside N n;
+  onto = λ k low.
+      let (q, r, few, small, is) = parts N n k some_n low in
+      let back : N - 1 - (N - 1 - q) ≡ q = omega in (N - 1 - q, r, omega, small, rw back is);
+  spaced = λ i j early few. inr (falling_spaced N n i j early few, gap);
+}
+
+abbrev value_of : Effect → ℕ
+value_of Effect.nothing = 0
+value_of (set d v) = v
+value_of (Effect.havoc d) = 0
+value_of (Effect.write m) = 0
+
+-- what may be done to n bytes from a on, and that they end below the last address
+reach : (can : Permission → _) (m : Mem) (a n : ℕ)
+    → a < 2 ^ 64
+    → ((k : ℕ)
+        → k < n
+        → (p s : ℕ) × (p ≤ k)
+          × (k < p + s)
+          × ((a + p) % 2 ^ 64 + s < 2 ^ 64)
+          × Passes (allowed can (perm_of m) s ((a + p) % 2 ^ 64)))
+    → (a + n < 2 ^ 64) × Passes (allowed can (perm_of m) n a)
+reach can m a n word each = (fits n omega,
+    allowed_of_each can (perm_of m) n a λ k low.
+      let (p, s, x, y, z, may) = each k low in
+      let room = fits k omega in
+      let place : (a + p) % 2 ^ 64 + (k - p) ≡ a + k = omega in
+      rw place at (allowed_at can (perm_of m) s _ may (k - p) omega))
+  where
+    fits : (k : ℕ) → k ≤ n → a + k < 2 ^ 64
+    fits zero low = omega
+    fits (suc k) low = let before = fits k omega in let (p, s, x, y, z, may) = each k omega in omega
+
+mod _ (l : Loop) (area : ℕ) (m₀ : Mem) (N n from to : ℕ) (item : Item l n)
+    (order : Order N n from to) (short : N * n < 2 ^ 64) (low_from : from < 2 ^ 64)
+    (low_to : to < 2 ^ 64) (place : ℕ → ℕ → ℕ)
+    (at_store : (u j : ℕ) (w : Width) (a : Addr) (v : Operand)
+      → j < N
+      → get_elem? l.rows u ≡ some (stores w a v)
+      → place u j ≡ (to + (order.at j + item.off u)) % 2 ^ 64)
+    (at_load : (u j : ℕ) (w : Width) (d : Reg) (a : Addr)
+      → j < N
+      → get_elem? l.rows u ≡ some (loads w d a)
+      → place u j ≡ (from + (order.at j + item.off u)) % 2 ^ 64) where
+  pub apart : Apart l area m₀ N place
+  apart s t i j k o skips y a b li lj at_s at_t store acc_x acc_y early z w₁ w₂ = store
+  apart s t i j k o (gives d x) y a b li lj at_s at_t store acc_x acc_y early z w₁ w₂ = store
+  apart s t i j k o (carries d p) y a b li lj at_s at_t store acc_x acc_y early z w₁ w₂ = store
+  apart s t i j k o (loads w d c) y a b li lj at_s at_t store acc_x acc_y early z w₁ w₂ = store
+  apart s t i j k o (stores w c v) skips a b li lj at_s at_t store acc_x acc_y early z w₁ w₂ =
+      none-ne-some _ acc_y
+  apart s t i j k o (stores w c v) (gives d x) a b li lj at_s at_t store acc_x acc_y early z w₁ w₂ =
+      none-ne-some _ acc_y
+  apart s t i j k o (stores w c v) (carries d p) a b li lj at_s at_t store acc_x acc_y early z w₁
+        w₂ =
+      none-ne-some _ acc_y
+  apart s t i j k o (stores w c v) (loads w' d c') a b li lj at_s at_t store acc_x acc_y early z w₁
+        w₂ =
+      let p₁ = at_store s i w c v li at_s in
+      let p₂ = at_load t j w' d c' lj at_t in
+      let in₁ = item.inside s k _ a at_s acc_x in
+      let in₂ = item.inside t o _ b at_t acc_y in
+      let top₁ = order.within i li in
+      let top₂ = order.within j lj in
+      let (a₁, a₂) = w₁ in
+      let (b₁, b₂) = w₂ in
+      elim early [
+        | inr above ↦ item.first s t _ w' d c' above at_s tt at_t
+        | inl before ↦ elim (order.spaced i j before lj) [
+          | inl (gap, far) ↦ omega
+          | inr (gap, far) ↦ omega
+        ]
+      ]
+  apart s t i j k o (stores w c v) (stores w' c' v') a b li lj at_s at_t store acc_x acc_y early z
+        w₁ w₂ =
+      let p₁ = at_store s i w c v li at_s in
+      let p₂ = at_store t j w' c' v' lj at_t in
+      let in₁ = item.inside s k _ a at_s acc_x in
+      let in₂ = item.inside t o _ b at_t acc_y in
+      let top₁ = order.within i li in
+      let top₂ = order.within j lj in
+      let (a₁, a₂) = w₁ in
+      let (b₁, b₂) = w₂ in
+      elim (dec_lt i j) [
+        | yes before ↦ elim (order.spaced i j before lj) [
+          | inl (gap, far) ↦ omega
+          | inr (gap, far) ↦ omega
+        ]
+        | no not_before ↦ elim (dec_lt j i) [
+          | yes after ↦ elim (order.spaced j i after li) [
+            | inl (gap, far) ↦ omega
+            | inr (gap, far) ↦ omega
+          ]
+          | no same ↦
+              let is : i ≡ j = omega in
+              let turn : order.at i ≡ order.at j = ap order.at is in
+              elim early [
+                | inl before ↦ omega
+                | inr above ↦ let gap = item.spaced s t k _ _ a above at_s at_t tt tt acc_x in omega
+              ]
+        ]
+      ]
+
+  mod _ (ρ₀ : Regs) (Q : ℕ → Type 0) (located : Located l area m₀ N ρ₀ place Q) (F : Files)
+      (first : F 0 ≡ ρ₀) (ran : Ran l area m₀ N F) where
+    spot : (u j k : ℕ) (x : Row) (a : Addr)
+        → j < N
+        → get_elem? l.rows u ≡ some x
+        → access x ≡ some (a, k)
+        → address area (F (suc j)) a ≡ place u j
+    spot u j k x a low at acc =
+        located F j u k x a first low (Upto-all l area m₀ F N 0 j u ran.upto low)
+          (λ i v y q done g. ran.touched i v y (elim done [ inl e ↦ omega | inr e ↦ omega e.0 ]) g)
+          at acc
+
+    pub spans : Span m₀ to from (N * n) false
+    spans =
+        let reads = reach can_read m₀ from (N * n) low_from λ k low.
+          let (j, r, few, small, is) = order.onto k low in
+          let (s, u, w, d, a, b, near, at_s, at_u, same, x, y) = item.covers r small in
+          let here = spot u j _ _ b few at_u refl ∙ at_load u j w d b few at_u in
+          let (got, fits, can) =
+            load_view area (F (suc j)) m₀ w d b _ (ran.touched j u (loads w d b) few at_u) in
+          (order.at j + item.off u, bytes (width w), omega, omega, rw here at fits,
+            rw here at can) in
+        let writes = reach can_write m₀ to (N * n) low_to λ k low.
+          let (j, r, few, small, is) = order.onto k low in
+          let (s, u, w, d, a, b, near, at_s, at_u, same, x, y) = item.covers r small in
+          let here = spot s j _ _ a few at_s refl ∙ at_store s j w a _ few at_s in
+          let (fits, can) = ran.touched j s (stores w a (Operand.Reg d)) few at_s in
+          (order.at j + item.off s, bytes (width w), omega, omega, rw here at fits,
+            rw here at can) in
+        record {
+          readable = reads.1;
+          writable = writes.1;
+          source = reads.0;
+          target = writes.0;
+          disjoint = λ e. absurd (subst Passes (sym e) tt);
+          bytes = ran.bytes;
+        }
+
+    pub moved : (m : Mem) → Painted l area m₀ N F (length l.rows) m → m ≡ copy_of m₀ to from (N * n)
+    moved m painted =
+        let source = spans.source in
+        let target = spans.target in
+        Wrote-all m₀ to from (N * n) spans (λ k. Unit {0}) m (λ k low. tt)
+          record {
+            space = ap (λ (x : Mem). x.space) painted.rest;
+            world = ap (λ (x : Mem). x.world) painted.rest;
+            bytes = painted.small;
+            moved = λ k low u₀.
+                let (j, r, few, small, is) = order.onto k low in
+                let (s, u, w, d, a, b, near, at_s, at_u, same, x, y) = item.covers r small in
+                let size = bytes (width w) in
+                let i = r - item.off s in
+                let put : address area (F (suc j)) a + i ≡ to + k =
+                  let here = spot s j _ _ a few at_s refl ∙ at_store s j w a _ few at_s in omega in
+                let took : address area (F (suc j)) b + i ≡ from + k =
+                  let here = spot u j _ _ b few at_u refl ∙ at_load u j w d b few at_u in omega in
+                let (got, fits, can) =
+                  load_view area (F (suc j)) m₀ w d b _ (ran.touched j u (loads w d b) few at_u) in
+                let word : F (suc j) d.id ≡ load_bytes m₀.at size (address area (F (suc j)) b) =
+                  ap value_of got in
+                ap m.at (sym put)
+                ∙ painted.wrote s j i w a (Operand.Reg d) near few at_s omega
+                ∙ ap (λ (v : ℕ). v / 256 ^ i % 256) word
+                ∙ load_digit m₀.at ran.bytes size _ i omega
+                ∙ ap m₀.at took;
+            others = λ z out. painted.others z λ u j w a v near few at (x, y).
+                let here = spot u j _ _ a few at refl ∙ at_store u j w a v few at in
+                let inside = item.inside u _ _ a at refl in
+                let top = order.within j few in elim out [ inl below ↦ omega | inr above ↦ omega ];
+          }

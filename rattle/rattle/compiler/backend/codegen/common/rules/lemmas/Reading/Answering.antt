@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rule for a call whose result the next statement returns.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, knowing, later_again, unless_fault, unless_faults
+from Rattle.o3_rules.specs.Lemmas.Reading.Invoking use IsBack, at_calling, named_at_once
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Invoking use Calls, Line, ShowsBack, waiting
+from Rattle.o3_tracking.specs.Reading.Reader use Reader, Taken, types
+from Rattle.o3_tracking.specs.Reading.Statements use Passes, leaving
+from Rattle.o3_tracking.specs.Reading.Within use ShowsAlso
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use
+    Flow, and_then, finish_with, normally, or_fault, returning, run_body
+from RattleDenotation.Expressions use Locals, read, update
+from RattleDenotation.Operations use Call, Op, call
+from RattleFunction.Processor use function
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, FunctionId, Local, Operand, Ty, copy, skip, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use Tree, trigger, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inr
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub answered : (target : Local) → FunctionId → List Operand → Body
+answered target id sources =
+    Mir.call target (Mir.function id []) sources ⨾ Mir.return (copy target) ⨾ skip
+
+abbrev pub plain : FunctionId → Callee
+plain id = record { id = id; generic_args = [] }
+
+mod _ {it : Reader} (scope : Scope) (target : Local) (id : FunctionId) (sources : List Operand)
+    {taken : Taken} {from to : it.Code}
+    (fits : (scope.depth ≤ taken.depth) × (taken.depth ≤ it.limit)) where
+  -- The code calls, and is then at its return.
+  pub record Answers (known : Known) (now : MirState) (values : List Value) (ty : Concrete)
+      : Type 1 where
+    pub line : Line it
+    pub calls :
+        Calls it scope target [] line taken from known now
+          (λ _ _ _. Unit)
+          (function (plain id) ty 0)
+          values
+    pub gives :
+        (ready : MirState) (regs : it.Regs) (bytes : Bytes) (value : Value) (words : List ℕ)
+        (later : MirState) (new : Bytes) (written : Ty) (own : it.Regs) (last : Bytes)
+        → IsBack scope target [] line
+            (λ _ _ _. Unit)
+            (plain id)
+            ty 0 values fits calls ready regs bytes value words later new
+        → (get_elem? (types it) target ≡ some written) × (has_type it.context value written ≡ true)
+        → ShowsBack it scope target [] line known later regs words new own last
+        → has_type it.context value it.call.function.result ≡ true
+        → it.Gives later line.back value own last
+
+  returns_it : (rest : Flow → Computation) (locals : Locals) (value : Value)
+      → run_body it.context
+            (types it)
+            (Mir.return (copy target) ⨾ skip)
+            (update locals target value)
+          >>= rest
+        ≡ rest (returning value)
+  returns_it rest _ value =
+      let is_target : eqb target target ≡ true = grind_qf only in
+      rw is_target (
+        ap (λ tree. tree >>= rest)
+          (pure-bind (returning value) (and_then (run_body it.context (types it) skip)))
+        ∙ pure-bind (returning value) rest)
+
+  pub answering_rule :
+      ((known : Known) (now : MirState) (values : List Value) (ty : Concrete)
+        → it.IsSettled scope known now
+        → traverse (read it.context known.locals) sources ≡ some values
+        → bind (get_elem? (types it) target) (concrete it.context) ≡ some ty
+        → Answers known now values ty)
+      → Passes it scope []
+          (leaving [] [])
+          (run_body it.context (types it) (answered target id sources))
+          from to
+  answering_rule answers = record {
+    runs = λ points rest known now settled continues.
+        let after : Flow → Computation = λ flow.
+          and_then (run_body it.context (types it) (Mir.return (copy target) ⨾ skip)) flow
+          >>= rest in
+        let reads = traverse (read it.context known.locals) sources in
+        let typed = bind (get_elem? (types it) target) (concrete it.context) in
+        let calls : Callee → List Value → Concrete → Tree (Op ⊕ Call) Flow = λ own values ty.
+          trigger (inr (call own values ty))
+          >>= finish_with it.context (types it) known.locals target in
+        let next : Callee → Computation =
+          λ own. (or_fault reads >>= λ values. or_fault typed >>= calls own values) >>= after in
+        as_tree (bind_assoc _ _ rest ∙ bind_assoc _ _ after) (
+          knowing _ (λ _ _ shows. (shows, tt))
+            (named_at_once {taken = taken} (Mir.function id []) next refl refl points scope
+              (λ _ _ _. Unit) fits (λ _ _ _ _ _ _ _ _. tt) settled (λ _ _ _. tt)
+              λ callee found is_later still (is_found, _).
+                let same : callee ≡ plain id = cc only is_found in
+                knowing {Holds = ShowsAlso it known (λ _ _ _. Unit) found} _
+                  (λ _ _ shows. (shows.0.0, tt))
+                  (rw same (
+                    unless_faults reads _ after λ values are_read.
+                      unless_faults typed _ after λ ty is_typed.
+                        let last = answers known found values ty still are_read is_typed in
+                        as_tree (bind_assoc _ _ after) (
+                          at_calling scope target [] last.line (λ _ _ _. Unit) (plain id) ty 0
+                            values fits last.calls _ (λ _ _ _ _ _ _ _ _. tt) still
+                            λ ready regs bytes value words later new is_back.
+                              let changed = update known.locals target value in
+                              let checks : Ty → Option Locals =
+                                λ own. only_if (has_type it.context value own) changed in
+                              let ending : Locals → Option Flow =
+                                λ locals. some (normally locals) in
+                              let writes = bind (get_elem? (types it) target) checks in
+                              unless_fault (bind writes ending) after λ flow is_flow.
+                                let written = bind_found writes ending is_flow in
+                                let has_ty =
+                                  bind_found (get_elem? (types it) target) checks written.1 in
+                                let checked =
+                                  only_if_found (has_type it.context value has_ty.0) changed
+                                    has_ty.2 in
+                                let is_normal : flow ≡ normally changed =
+                                  cc only (written.2, checked.1) in
+                                as_tree (ap after is_normal ∙ returns_it rest known.locals value) (
+                                  knowing _
+                                    (λ own bytes_now back.
+                                      last.gives ready regs bytes value words later new has_ty.0 own
+                                        bytes_now is_back (has_ty.1, checked.0) back)
+                                    (continues (returning value) last.line.back
+                                      (waiting known [] target) later
+                                      (later_again is_later is_back.is_later) is_back.is_settled
+                                      tt)))))));
+  }

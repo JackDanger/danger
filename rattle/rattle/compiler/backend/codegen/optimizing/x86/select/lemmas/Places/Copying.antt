@@ -1,0 +1,615 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- memory::copy: the pieces that its loops load and store, as the moves of the theory's rule. Which
+-- piece comes at an offset follows from the length alone, so both loops reach the same moves.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use Regs as Words, address as mid_address
+from Rattle.mid.types use Addr, Base, Func as MidFunc, Index, Inst as MidInst
+from Rattle.select_base.specs.Emits use
+    Did-then, Emitted-then, Frame-then, get_or-set_here, get_or-set_other
+from Rattle.select_base.specs.Lemmas.BlockRows.Lines use
+    Line-of, above_kept, after_kept, kept_above, reading_small
+from Rattle.select_base.specs.Views use
+    Emitted, Fine, SameFrame, after_of, graph_of, noted_of, out, past_of, reading_of, source
+from Rattle.selected.specs.Built use choice_of
+from Rattle.selected.specs.Lemmas.Facts use Each
+from Rattle.selected.specs.Lemmas.Kit use Keeps, Tidy, free_new
+from Rattle.selected.specs.Lemmas.Memory use Copy-gave
+from Rattle.selected.specs.Selected use Live, Stands
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs, graph
+use Rattle.x64.specs.State as X
+from Rattle.x64.types use Mem-Type as Address
+from Rattle.x64_select.specs.At use Cx, Did, LineSelected, Ready, frame_of
+from Rattle.x64_select.specs.Lemmas.BlockRows.Lines use Spelled-live, above_vectors, free_vector
+from Rattle.x64_select.specs.Lemmas.Places.Spelling use plus_none, pos_sum
+from Rattle.x64_select.specs.Steps use HeldBytes, NewHeld, piece_load, piece_store, width_of_piece
+from Rattle.x64_select.specs.Views use PieceOf, Spelled
+from Rattle.x64_select.types use memory-Held as Held'
+from Rattle.x64_select_theory.specs.At use Choice
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Lemmas.Addresses use
+    AddrLive, address_stays, disp_of, move_on, moved_address, spell, spell-address, spell_with
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Copies use
+    Apart_chunks, Chunk, Copy-Line, Covers, CoversAll, Differ, Free, Mode, Move, Sound, batch_code,
+    chunk_bytes, load_chunk, plan_code, store_chunk, vector, word
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Proofs.Integers use +ℤ_assoc
+from RattleLemmas.Proofs.Tests use Passes-leb, false_unless_Passes, le_of_Passes-leb, true_of_Passes
+from RattleLemmas.Tests use Passes, is_one_of
+from RattleLemmas.Widths use FitsSigned, w64
+from native.Bool use leb
+from native.List use get_or, length, set
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the largest size of a piece that n bytes have room for
+abbrev pub piece_for : ℕ → ℕ
+piece_for n = cond (leb 16 n) 16 (cond (leb 8 n) 8 (cond (leb 4 n) 4 (cond (leb 2 n) 2 1)))
+
+yes_le : (a b : ℕ) → a ≤ b → leb a b ≡ true
+yes_le a b h = true_of_Passes (leb a b) (Passes-leb a b h)
+
+no_le : (a b : ℕ) → b < a → leb a b ≡ false
+no_le a b h = false_unless_Passes (leb a b) λ t. let l = le_of_Passes-leb a b t in omega
+
+-- what piece_for ensures is this size
+pub piece_is : (n p : ℕ) → 1 ≤ n → PieceOf n p → p ≡ piece_for n
+piece_is n p l (inl e, f, g) =
+    ⊎_elim (λ u. absurd omega)
+      (λ u. rw (no_le 16 n omega, no_le 8 n omega, no_le 4 n omega, no_le 2 n omega) e) g
+piece_is n p l (inr (inl e), f, g) =
+    ⊎_elim (λ u. absurd omega)
+      (λ u.
+        let h = f l in rw (no_le 16 n omega, no_le 8 n omega, no_le 4 n omega, yes_le 2 n omega) e)
+      g
+piece_is n p l (inr (inr (inl e)), f, g) =
+    ⊎_elim (λ u. absurd omega)
+      (λ u. let h = f l in rw (no_le 16 n omega, no_le 8 n omega, yes_le 4 n omega) e) g
+piece_is n p l (inr (inr (inr (inl e))), f, g) =
+    ⊎_elim (λ u. absurd omega) (λ u. let h = f l in rw (no_le 16 n omega, yes_le 8 n omega) e) g
+piece_is n p l (inr (inr (inr (inr e))), f, g) = let h = f l in rw (yes_le 16 n omega) e
+
+-- the offset after k pieces
+abbrev pub off_at : ℕ → ℕ → ℕ → ℕ
+off_at len off zero = off
+off_at len off (suc k) = off_at len (off + piece_for (len - off)) k
+
+pub off_next :
+    (len off k : ℕ) → off_at len off (suc k) ≡ off_at len off k + piece_for (len - off_at len off k)
+off_next len off zero = refl
+off_next len off (suc k) = off_next len (off + piece_for (len - off)) k
+
+-- the chunk that a piece takes
+abbrev pub chunk_of : ℕ → Held' → Chunk
+chunk_of n (Held'.Gpr g) = word (width_of_piece n) g
+chunk_of n (Held'.Xmm x) = vector x
+
+abbrev pub no_held : Held'
+no_held = Held'.Gpr (record { n = 0 })
+
+abbrev pub move_at : Address → Address → Held' → ℕ → ℕ → Move
+move_at a b h p off = record {
+  chunk = chunk_of p h;
+  from = move_on a off;
+  to = move_on b off;
+  off = off;
+}
+
+-- the moves of k pieces from an offset on, whose registers are the list's from j on
+abbrev pub moves_of : Address → Address → List Held' → ℕ → ℕ → ℕ → ℕ → List Move
+moves_of a b hs len off j zero = []
+moves_of a b hs len off j (suc k) =
+    move_at a b (get_or hs j no_held) (piece_for (len - off)) off
+    ∷ moves_of a b hs len (off + piece_for (len - off)) (suc j) k
+
+pub moves_next : (a b : Address) (hs : List Held') (len off j k : ℕ)
+    → moves_of a b hs len off j (suc k)
+      ≡ moves_of a b hs len off j k
+        ++ [ move_at a b
+              (get_or hs (j + k) no_held)
+              (piece_for (len - off_at len off k))
+              (off_at len off k) ]
+moves_next a b hs len off j zero = let e : j + 0 ≡ j = omega in rw e
+moves_next a b hs len off j (suc k) =
+    ap (λ (l : List Move). move_at a b (get_or hs j no_held) (piece_for (len - off)) off ∷ l)
+      (moves_next a b hs len (off + piece_for (len - off)) (suc j) k
+        ∙ let e : suc j + k ≡ j + suc k = omega in rw e)
+
+-- writing a later register leaves the moves
+pub moves_set : (a b : Address) (hs : List Held') (i : ℕ) (x : Held') (len off j k : ℕ)
+    → j + k ≤ i
+    → moves_of a b (set hs i x) len off j k ≡ moves_of a b hs len off j k
+moves_set a b hs i x len off j zero l = refl
+moves_set a b hs i x len off j (suc k) l = rw (get_or-set_other hs i j x no_held λ e. omega,
+    moves_set a b hs i x len (off + piece_for (len - off)) (suc j) k omega)
+
+-- a register written at the end of the moves
+pub moves_grow : (a b : Address) (hs : List Held') (x : Held') (p off len stored k : ℕ)
+    → k < length hs
+    → off ≡ off_at len stored k
+    → p ≡ piece_for (len - off)
+    → moves_of a b (set hs k x) len stored 0 (suc k)
+      ≡ moves_of a b hs len stored 0 k ++ [ move_at a b x p off ]
+moves_grow a b hs x p off len stored k room e f =
+    let zero_k : 0 + k ≡ k = omega in
+    moves_next a b (set hs k x) len stored 0 k
+    ∙ rw (zero_k, get_or-set_here hs k x no_held room, moves_set a b hs k x len stored 0 k omega,
+        ← e, ← f)
+
+-- the moves one further, from the list's own register
+pub moves_more : (a b : Address) (hs : List Held') (x : Held') (p off len stored k : ℕ)
+    → x ≡ get_or hs k no_held
+    → off ≡ off_at len stored k
+    → p ≡ piece_for (len - off)
+    → moves_of a b hs len stored 0 (suc k)
+      ≡ moves_of a b hs len stored 0 k ++ [ move_at a b x p off ]
+moves_more a b hs x p off len stored k h e f =
+    let zero_k : 0 + k ≡ k = omega in moves_next a b hs len stored 0 k ∙ rw (zero_k, ← h, ← e, ← f)
+
+pub piece_load_lem :
+    (n : ℕ) (m : Address) (h : Held') → piece_load n m h ≡ load_chunk (chunk_of n h) m ∷ []
+piece_load_lem n m (Held'.Gpr g) = refl
+piece_load_lem n m (Held'.Xmm x) = refl
+
+pub piece_store_lem : (n : ℕ) (m : Address) (h : Held')
+    → piece_store (width_of_piece n) m h ≡ store_chunk (chunk_of n h) m
+piece_store_lem n m (Held'.Gpr g) = refl
+piece_store_lem n m (Held'.Xmm x) = refl
+
+-- the bytes of a size that the register suits
+pub chunk_bytes_lem : (n : ℕ) (h : Held')
+    → ((n ≡ 1) ⊎ ((n ≡ 2) ⊎ ((n ≡ 4) ⊎ ((n ≡ 8) ⊎ (n ≡ 16)))))
+    → HeldBytes n h
+    → chunk_bytes (chunk_of n h) ≡ n
+chunk_bytes_lem n (Held'.Xmm x) p f = sym f
+chunk_bytes_lem n (Held'.Gpr g) (inl e) f = rw e
+chunk_bytes_lem n (Held'.Gpr g) (inr (inl e)) f = rw e
+chunk_bytes_lem n (Held'.Gpr g) (inr (inr (inl e))) f = rw e
+chunk_bytes_lem n (Held'.Gpr g) (inr (inr (inr (inl e)))) f = rw e
+chunk_bytes_lem n (Held'.Gpr g) (inr (inr (inr (inr e)))) f = absurd (f e)
+
+-- a chunk's register against what a point of the code has
+abbrev pub ChunkAbove : Cx → Chunk → Type 0
+ChunkAbove c (word w g) = (out c).nregs ≤ g.n
+ChunkAbove c (vector x) = (out c).nxmms ≤ x.n
+
+abbrev pub ChunkBelow : Cx → Chunk → Type 0
+ChunkBelow c (word w g) = g.n < (out c).nregs
+ChunkBelow c (vector x) = x.n < (out c).nxmms
+
+-- an offset of an address that its spelling can carry
+abbrev pub FitsAt : Cx → Addr → ℕ → Type 0
+FitsAt c a off =
+    FitsSigned w64 (a.disp +ℤ pos off) × FitsSigned w64 (a.disp +ℤ pos (off + 8 * (out c).outgoing))
+
+-- what a load of a move leaves known
+abbrev pub Loaded : Cx → ℕ → Addr → Move → Type 0
+Loaded c len a v =
+    (chunk_bytes v.chunk ≡ piece_for (len - v.off))
+    × (v.off + chunk_bytes v.chunk ≤ len)
+    × ChunkAbove c v.chunk
+    × FitsAt c a v.off
+
+-- what the loads of a batch have done
+pub record Loads (cs c : Cx) (len : ℕ) (src : Addr) (ms : List Move) : Type 0 where
+  pub emitted : Emitted cs c (map (λ v. load_chunk v.chunk v.from) ms)
+  pub apart : Apart_chunks ms
+  pub good : Each (Loaded cs len src) ms
+  pub below : Each (λ v. ChunkBelow c v.chunk) ms
+
+-- a register that a later load takes is another
+Differ-new : (c : Cx) (j k : Chunk) → ChunkBelow c j → ChunkAbove c k → Differ j k × Differ k j
+Differ-new c (word u g) (word w h) a b = (λ e. omega, λ e. omega)
+Differ-new c (word u g) (vector x) a b = (tt, tt)
+Differ-new c (vector x) (word w h) a b = (tt, tt)
+Differ-new c (vector x) (vector y) a b = (λ e. omega, λ e. omega)
+
+Each-snoc :
+    {A : Type 0} (P : A → Type 0) (ms : List A) (x : A) → Each P ms → P x → Each P (ms ++ [ x ])
+Each-snoc P [] x h p = (p, tt)
+Each-snoc P (v ∷ ms) x h p = (h.0, Each-snoc P ms x h.1 p)
+
+Each-map : (P Q : Move → Type 0) (ms : List Move) → ((v : Move) → P v → Q v) → Each P ms → Each Q ms
+Each-map P Q [] f h = tt
+Each-map P Q (v ∷ ms) f h = (f v h.0, Each-map P Q ms f h.1)
+
+apart_snoc : (ms : List Move) (x : Move) (c : Cx)
+    → Apart_chunks ms
+    → ChunkAbove c x.chunk
+    → Each (λ v. ChunkBelow c v.chunk) ms
+    → Apart_chunks (ms ++ [ x ])
+apart_snoc [] x c a h b = (tt, tt)
+apart_snoc (v ∷ ms) x c a h b =
+    (Each-snoc (λ u. Differ u.chunk v.chunk) ms x a.0 (Differ-new c v.chunk x.chunk b.0 h).1,
+      apart_snoc ms x c a.1 h b.1)
+
+-- the registers below a point stay below a later one
+Below-on : (c c' : Cx) (code : List LowInst) (k : Chunk)
+    → Emitted c c' code
+    → ChunkBelow c k
+    → ChunkBelow c' k
+Below-on c c' code (word w g) e h = let l = e.rows.nregs in omega
+Below-on c c' code (vector x) e h = let l = e.rows.nxmms in omega
+
+abbrev pub Size : ℕ → Type 0
+Size n = (n ≡ 1) ⊎ ((n ≡ 2) ⊎ ((n ≡ 4) ⊎ ((n ≡ 8) ⊎ (n ≡ 16))))
+
+above_new : (c c' : Cx) (p : ℕ) (h : Held') → NewHeld c c' h → ChunkAbove c (chunk_of p h)
+above_new c c' p (Held'.Gpr g) n = omega n.0
+above_new c c' p (Held'.Xmm x) n = omega n.0
+
+below_new : (c c' : Cx) (p : ℕ) (h : Held') → NewHeld c c' h → ChunkBelow c' (chunk_of p h)
+below_new c c' p (Held'.Gpr g) n = n.1
+below_new c c' p (Held'.Xmm x) n = n.1
+
+above_from : (c c' : Cx) (code : List LowInst) (k : Chunk)
+    → Emitted c c' code
+    → ChunkAbove c' k
+    → ChunkAbove c k
+above_from c c' code (word w g) e h = let l = e.rows.nregs in omega
+above_from c c' code (vector x) e h = let l = e.rows.nxmms in omega
+
+map_snoc :
+    (f : Move → LowInst) (ms : List Move) (v : Move) → map f (ms ++ [ v ]) ≡ map f ms ++ [ f v ]
+map_snoc f [] v = refl
+map_snoc f (x ∷ ms) v = ap (λ (l : List LowInst). f x ∷ l) (map_snoc f ms v)
+
+abbrev loads : List Move → List LowInst
+loads ms = map (λ v. load_chunk v.chunk v.from) ms
+
+load_code : (ms : List Move) (v : Move) (p : ℕ) (from : Address) (h : Held')
+    → v.chunk ≡ chunk_of p h
+    → v.from ≡ from
+    → loads ms ++ ([] ++ ([] ++ piece_load p from h)) ≡ loads ms ++ [ load_chunk v.chunk v.from ]
+load_code ms v p from h a b = rw (piece_load_lem p from h, a, b)
+
+-- one more piece loaded
+pub load_step :
+    (cs c c₁ c₂ : Cx) (len off p : ℕ) (src dst : Addr) (ms : List Move) (from : Address) (h : Held')
+    → Loads cs c len src ms
+    → (out c).outgoing ≡ (out cs).outgoing
+    → Emitted c c₁ []
+    → Spelled c c₁ src off from
+    → Emitted c₁ c₂ (piece_load p from h)
+    → NewHeld c₁ c₂ h
+    → HeldBytes p h
+    → Size p
+    → p ≡ piece_for (len - off)
+    → off + p ≤ len
+    → Loads cs c₂ len src
+        (ms ++ [ move_at (spell (out cs).outgoing src) (spell (out cs).outgoing dst) h p off ])
+load_step cs c c₁ c₂ len off p src dst ms from h st same e₁ sp e₂ new fits size is room =
+    let A = spell (out cs).outgoing src in
+    let x = move_at A (spell (out cs).outgoing dst) h p off in
+    let from_is : from ≡ move_on A off = rw (← same) sp.0 in
+    let bytes = chunk_bytes_lem p h size fits in
+    let above₁ : ChunkAbove c₁ x.chunk = above_new c₁ c₂ p h new in
+    let below₁ =
+      Each-map (λ v. ChunkBelow c v.chunk) (λ v. ChunkBelow c₁ v.chunk) ms
+        (λ v. Below-on c c₁ [] v.chunk e₁) st.below in
+    let code = Emitted-then st.emitted (Emitted-then e₁ e₂) in
+    record {
+      emitted =
+          subst (Emitted cs c₂)
+            (load_code ms x p from h refl (sym from_is)
+              ∙ sym (map_snoc (λ v. load_chunk v.chunk v.from) ms x))
+            code;
+      apart = apart_snoc ms x c₁ st.apart above₁ below₁;
+      good = Each-snoc (Loaded cs len src) ms x st.good (bytes ∙ is, rw bytes room,
+          above_from cs c₁ _ x.chunk (Emitted-then st.emitted e₁) above₁, rw (← same) (sp.3, sp.4));
+      below =
+          Each-snoc (λ v. ChunkBelow c₂ v.chunk) ms x
+            (Each-map (λ v. ChunkBelow c₁ v.chunk) (λ v. ChunkBelow c₂ v.chunk) ms
+              (λ v. Below-on c₁ c₂ _ v.chunk e₂) below₁)
+            (below_new c₁ c₂ p h new);
+    }
+
+-- what the stores of a batch have done
+pub record Stores (cl c : Cx) (dst : Addr) (ms : List Move) : Type 0 where
+  pub emitted : Emitted cl c (map (λ v. store_chunk v.chunk v.to) ms)
+  pub fits : Each (λ v. FitsAt cl dst v.off) ms
+
+store_code : (front : List LowInst) (v : Move) (p : ℕ) (to : Address) (h : Held')
+    → v.chunk ≡ chunk_of p h
+    → to ≡ v.to
+    → front ++ ([] ++ [ piece_store (width_of_piece p) to h ])
+      ≡ front ++ [ store_chunk v.chunk v.to ]
+store_code front v p to h a b = rw (piece_store_lem p to h, a, b)
+
+-- one more piece stored
+pub store_step :
+    (cl c c₁ c₂ : Cx) (off p : ℕ) (dst : Addr) (ms : List Move) (to : Address) (h : Held')
+    (v : Move)
+    → Stores cl c dst ms
+    → (out c).outgoing ≡ (out cl).outgoing
+    → Emitted c c₁ []
+    → Spelled c c₁ dst off to
+    → Emitted c₁ c₂ (piece_store (width_of_piece p) to h ∷ [])
+    → v.chunk ≡ chunk_of p h
+    → v.to ≡ move_on (spell (out cl).outgoing dst) off
+    → v.off ≡ off
+    → Stores cl c₂ dst (ms ++ [ v ])
+store_step cl c c₁ c₂ off p dst ms to h v st same e₁ sp e₂ chunk to_is off_is =
+    let store : Move → LowInst = λ x. store_chunk x.chunk x.to in
+    let to_same : to ≡ v.to = rw (← same) sp.0 ∙ sym to_is in
+    let code = Emitted-then st.emitted (Emitted-then e₁ e₂) in
+    let same_code : map store ms ++ ([] ++ [ piece_store (width_of_piece p) to h ])
+        ≡ map store (ms ++ [ v ]) =
+      store_code (map store ms) v p to h chunk to_same ∙ sym (map_snoc store ms v) in
+    record {
+      emitted = subst (Emitted cl c₂) same_code code;
+      fits = Each-snoc (λ x. FitsAt cl dst x.off) ms v st.fits (rw (off_is, ← same) (sp.3, sp.4));
+    }
+
+-- the moves that both loops reach cover their offsets
+pub Covers-of : (a b : Address) (hs : List Held') (len off j k : ℕ) (c : Cx) (src : Addr)
+    → Each (Loaded c len src) (moves_of a b hs len off j k)
+    → Covers off (moves_of a b hs len off j k) (off_at len off k)
+Covers-of a b hs len off j zero c src e = refl
+Covers-of a b hs len off j (suc k) c src e =
+    let here : off
+          + (off + chunk_bytes (chunk_of (piece_for (len - off)) (get_or hs j no_held)) - off)
+        ≡ off + piece_for (len - off) =
+      let x = e.0.0 in omega in
+    (omega, rw here (Covers-of a b hs len (off + piece_for (len - off)) (suc j) k c src e.1))
+
+-- the covers of one batch after those before it
+pub Covers-snoc : (c e e' : ℕ) (bs : List (List Move)) (b : List Move)
+    → CoversAll c bs e
+    → Covers e b e'
+    → CoversAll c (bs ++ [ b ]) e'
+Covers-snoc c e e' [] b h k = (e', rw h k, refl)
+Covers-snoc c e e' (x ∷ bs) b h k = (h.0, h.1, Covers-snoc h.0 e e' bs b h.2 k)
+
+-- all that a move of a finished batch has
+abbrev pub Planned : Cx → ℕ → Addr → Addr → Move → Type 0
+Planned c len src dst v =
+    (v.from ≡ move_on (spell (out c).outgoing src) v.off)
+    × (v.to ≡ move_on (spell (out c).outgoing dst) v.off)
+    × (v.off + chunk_bytes v.chunk ≤ len)
+    × ChunkAbove c v.chunk
+    × FitsAt c src v.off
+    × FitsAt c dst v.off
+
+-- the batches so far
+pub record Batches (c₀ c : Cx) (len : ℕ) (src dst : Addr) (bs : List (List Move)) (stored : ℕ)
+    : Type 0 where
+  pub emitted : Emitted c₀ c (plan_code bs)
+  pub cover : CoversAll 0 bs stored
+  pub each : Each (λ b. Each (Planned c₀ len src dst) b × Apart_chunks b) bs
+
+nil_end : (l : List LowInst) → l ++ [] ≡ l
+nil_end [] = refl
+nil_end (x ∷ xs) = ap (λ (r : List LowInst). x ∷ r) (nil_end xs)
+
+plan_snoc :
+    (bs : List (List Move)) (b : List Move) → plan_code (bs ++ [ b ]) ≡ plan_code bs ++ batch_code b
+plan_snoc [] b = nil_end (batch_code b)
+plan_snoc (x ∷ bs) b =
+    ap (λ (r : List LowInst). batch_code x ++ r) (plan_snoc bs b)
+    ∙ sym (append_assoc (batch_code x) (plan_code bs) (batch_code b))
+
+-- the shape of the moves
+moves_shape : (a b : Address) (hs : List Held') (len off j k : ℕ)
+    → Each
+        (λ v. (v.from ≡ move_on a v.off) × (v.to ≡ move_on b v.off))
+        (moves_of a b hs len off j k)
+moves_shape a b hs len off j zero = tt
+moves_shape a b hs len off j (suc k) =
+    ((refl, refl), moves_shape a b hs len (off + piece_for (len - off)) (suc j) k)
+
+Each-three : (P Q R S : Move → Type 0) (ms : List Move)
+    → ((v : Move) → P v → Q v → R v → S v)
+    → Each P ms
+    → Each Q ms
+    → Each R ms
+    → Each S ms
+Each-three P Q R S [] f a b c = tt
+Each-three P Q R S (v ∷ ms) f a b c = (f v a.0 b.0 c.0, Each-three P Q R S ms f a.1 b.1 c.1)
+
+-- a batch loaded and stored
+pub Batches-next :
+    (c₀ cs cl c' : Cx) (len : ℕ) (src dst : Addr) (bs : List (List Move)) (stored e : ℕ)
+    (hs : List Held') (k : ℕ)
+    → Batches c₀ cs len src dst bs stored
+    → (out cs).outgoing ≡ (out c₀).outgoing
+    → (out cl).outgoing ≡ (out c₀).outgoing
+    → Loads cs cl len src
+        (moves_of (spell (out c₀).outgoing src) (spell (out c₀).outgoing dst) hs len stored 0 k)
+    → Stores cl c' dst
+        (moves_of (spell (out c₀).outgoing src) (spell (out c₀).outgoing dst) hs len stored 0 k)
+    → e ≡ off_at len stored k
+    → Batches c₀ c' len src dst
+        (bs
+          ++ [ moves_of
+                (spell (out c₀).outgoing src)
+                (spell (out c₀).outgoing dst)
+                hs len stored 0 k ])
+        e
+Batches-next c₀ cs cl c' len src dst bs stored e hs k now same same' l s is =
+    let A = spell (out c₀).outgoing src in
+    let B = spell (out c₀).outgoing dst in
+    let ms = moves_of A B hs len stored 0 k in
+    let planned =
+      Each-three _ _ _ (Planned c₀ len src dst) ms
+        (λ v u x y. (u.0, u.1, x.1, above_from c₀ cs _ v.chunk now.emitted x.2, rw same at x.3,
+          rw same' at y))
+        (moves_shape A B hs len stored 0 k) l.good s.fits in
+    record {
+      emitted =
+          subst (Emitted c₀ c') (sym (plan_snoc bs ms))
+            (Emitted-then now.emitted (Emitted-then l.emitted s.emitted));
+      cover =
+          rw is (
+            Covers-snoc 0 stored _ bs ms now.cover (Covers-of A B hs len stored 0 k cs src l.good));
+      each = Each-snoc _ bs ms now.each (planned, l.apart);
+    }
+
+-- the spelled displacement fits, and with the offset added
+disp_fits : (o : ℕ) (b : Base) (i : Index) (z : ℤ)
+    → FitsSigned w64 z
+    → FitsSigned w64 (z +ℤ pos (8 * o))
+    → FitsSigned w64 (disp_of (spell_with o b i z))
+disp_fits o (Base.Reg r) Index.None z f g = f
+disp_fits o (Base.Reg r) (Index.Scaled q k) z f g = f
+disp_fits o Base.Area Index.None z f g = g
+disp_fits o Base.Area (Index.Scaled q k) z f g = g
+
+area_on : (o k : ℕ) (z : ℤ)
+    → FitsSigned w64 (z +ℤ pos (k + 8 * o))
+    → FitsSigned w64 ((z +ℤ pos (8 * o)) +ℤ pos k)
+area_on o k z g =
+    let turn : 8 * o + k ≡ k + 8 * o = omega in
+    rw (+ℤ_assoc z (pos (8 * o)) (pos k), pos_sum (8 * o) k, turn) g
+
+omega_zero : (o : ℕ) → 0 + 8 * o ≡ 8 * o
+omega_zero o = omega
+
+disp_on : (o k : ℕ) (b : Base) (i : Index) (z : ℤ)
+    → FitsSigned w64 (z +ℤ pos k)
+    → FitsSigned w64 (z +ℤ pos (k + 8 * o))
+    → FitsSigned w64 (disp_of (spell_with o b i z) +ℤ pos k)
+disp_on o k (Base.Reg r) Index.None z f g = f
+disp_on o k (Base.Reg r) (Index.Scaled q j) z f g = f
+disp_on o k Base.Area Index.None z f g = area_on o k z g
+disp_on o k Base.Area (Index.Scaled q j) z f g = area_on o k z g
+
+-- a place of an address some bytes on
+pub at_offset : (g : ℕ → ℕ) (c : Cx) (a : Addr) (k : ℕ)
+    → FitsAt c a 0
+    → FitsAt c a k
+    → X.address g (move_on (spell (out c).outgoing a) k)
+      ≡ (X.address g (spell (out c).outgoing a) + k) % 2 ^ 64
+at_offset g c a k f h =
+    let o = (out c).outgoing in
+    let zero_disp : FitsSigned w64 (a.disp +ℤ pos (8 * o)) = rw (omega_zero o) at f.1 in
+    moved_address g (spell o a) k
+      (disp_fits o a.base a.index a.disp (rw (plus_none a.disp) at f.0) zero_disp)
+      (disp_on o k a.base a.index a.disp h.0 h.1)
+
+Each-on : {A : Type 0} (P Q : A → Type 0) (l : List A) → ((v : A) → P v → Q v) → Each P l → Each Q l
+Each-on P Q [] f h = tt
+Each-on P Q (v ∷ l) f h = (f v h.0, Each-on P Q l f h.1)
+
+-- what is stated of a register above the kept ones
+Free-of :
+    (c : Cx) (live : Live) (enter : List LowInst) (after : Live) (d : ℕ) (m₀ : Mem) (A D n : ℕ)
+    (t₀ : Regs) (k : Chunk)
+    → Ready c
+    → Fine c
+    → Tidy (choice_of (frame_of c) live enter)
+    → ((r : ℕ) → Passes (after r) → r < (frame_of c).regs)
+    → ChunkAbove c k
+    → Free (choice_of (frame_of c) live enter) after d m₀ A D n t₀ k
+Free-of c live enter after d m₀ A D n t₀ (word w g) ready fine tidy small h =
+    free_new (choice_of (frame_of c) live enter) tidy after d g.n
+      (above_kept chip c g.n ready fine h) small (kept_above chip c ready fine)
+Free-of c live enter after d m₀ A D n t₀ (vector x) ready fine tidy small h =
+    free_vector (choice_of (frame_of c) live enter) after d x.n small
+      (above_vectors c x.n ready fine h)
+
+-- an address of the copy, some bytes on, at any later registers
+place_at :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (κ : Choice) (c : Cx) (live : Live) (e : ℕ)
+    (a : Addr) (off : ℕ) (t t₁ : Regs) (area : ℕ) (ρ : Words) (m : Mem) (first : ℕ → ℕ)
+    → Stands π G L κ live ρ area m t first
+    → Keeps κ live e t t₁
+    → ¬ (Passes (live e))
+    → AddrLive κ live a L.outgoing
+    → (out c).outgoing ≡ L.outgoing
+    → FitsAt c a 0
+    → FitsAt c a off
+    → mid_address area ρ a + off < 2 ^ 64
+    → X.address t₁.gpr (move_on (spell (out c).outgoing a) off) ≡ mid_address area ρ a + off
+place_at π G L κ c live e a off t t₁ area ρ m first st k dead h same f₀ f room =
+    let base : X.address t₁.gpr (spell (out c).outgoing a) ≡ mid_address area ρ a =
+      rw same (address_stays κ live L.outgoing e a k dead h ∙ spell-address π G L κ a st h) in
+    at_offset t₁.gpr c a off f₀ f ∙ ap (λ (x : ℕ). (x + off) % 2 ^ 64) base ∙ mod-eq_of_lt room
+
+-- the whole line, from the two spellings and the batches that the loop leaves
+pub Copy-selected :
+    (ce c₁ c₂ c' : Cx) (dst src : Addr) (len : ℕ) (apart : Bool) (m₁ m₂ : Address) (stored : ℕ)
+    → Ready ce
+    → Did ce c₁ [] × (Fine c₁ → Spelled ce c₁ src 0 m₁)
+    → Did c₁ c₂ [] × (Fine c₂ → Spelled c₁ c₂ dst 0 m₂)
+    → Ready c'
+      × SameFrame c₂ c'
+      × (Fine c'
+          → Fine c₂
+            × (bs : List (List Move)) × Batches c₂ c' len src dst bs stored
+            × Mode apart bs
+            × (len ≤ stored))
+    → LineSelected ce c' (MidInst.Copy dst src len apart)
+Copy-selected ce c₁ c₂ c' dst src len apart m₁ m₂ stored ready d₁ d₂ loop =
+    let i = MidInst.Copy dst src len apart in
+    let front = Did-then chip d₁.0 d₂.0 in
+    let all = Frame-then front.1 loop.1 in
+    Line-of chip ce c' i ready loop.0 all λ fine.
+      let r = loop.2 fine in
+      let bt = r.2 in
+      let y = front.2 r.0 in
+      let f₁ = (d₂.0.2 r.0).0 in
+      let sp₂ = d₂.1 r.0 in
+      let sp₁ = d₁.1 f₁ in
+      let em = Emitted-then y.1 bt.emitted in
+      let to_c₂ = y.1.rows.outgoing in
+      let to_c₁ = (d₁.0.2 f₁).1.rows.outgoing in
+      (y.0, plan_code r.1, em,
+        λ π live enter g grew whole same tidy.
+          let κ = choice_of (frame_of ce) live enter in
+          let L = graph g in
+          let o = L.outgoing in
+          let e = (source ce).nregs in
+          let n_same : (source c').nregs ≡ (source ce).nregs =
+            ap (λ (v : MidFunc). v.nregs) all.same_source in
+          let small : (q : ℕ) → Passes (reading_of c' q) → q < (frame_of ce).regs =
+            λ q u. rw n_same at (reading_small chip c' loop.0 q u) in
+          let dead : Passes (reading_of c' e) → ⊥ = λ u. let l = small e u in omega in
+          let to_c' : (q : ℕ)
+              → Passes (is_one_of (noted_of c₂) q)
+              → Passes (is_one_of (noted_of c') q) =
+            λ q u. bt.emitted.noted_more q u in
+          let live_src =
+            Spelled-live ce ce c₁ c' src m₁ live enter o refl (sym same) sp₁
+              λ q u. to_c' q ((d₂.0.2 r.0).1.noted_more q u) in
+          let live_dst =
+            Spelled-live ce c₁ c₂ c' dst m₂ live enter o d₁.0.1.same_source (to_c₁ ∙ sym same) sp₂
+              to_c' in
+          let fit_src : FitsAt c₂ src 0 = rw to_c₂ (sp₁.3, sp₁.4) in
+          let fit_dst : FitsAt c₂ dst 0 = rw (to_c₂, ← to_c₁) (sp₂.3, sp₂.4) in
+          let out_is : (out c₂).outgoing ≡ o = to_c₂ ∙ sym same in
+          let kept = kept_above chip ce ready y.0 in
+          Copy-Line π (graph_of ce) L κ (past_of ce) (reading_of c') (after_of ce i) e dst src len
+            apart r.1 stored r.3 r.4 bt.cover dead (after_kept ce c' _ i em refl)
+            λ area ρ m t first p st ef q.
+              let gave = Copy-gave area ρ m dst src len apart ef q in
+              let A = mid_address area ρ src in
+              let D = mid_address area ρ dst in
+              Each-on (λ b. Each (Planned c₂ len src dst) b × Apart_chunks b)
+                (λ b. Each (Sound κ (reading_of c') e m A D len t) b × Apart_chunks b) r.1
+                (λ b h.
+                  (Each-on (Planned c₂ len src dst) (Sound κ (reading_of c') e m A D len t) b
+                      (λ v x. record {
+                        room = x.2;
+                        free =
+                            Free-of ce live enter (reading_of c') e m A D len t v.chunk ready y.0
+                              tidy small (above_from ce c₂ _ v.chunk y.1 x.3);
+                        from_at = λ t₁ k. rw x.0 (
+                            place_at π (graph_of ce) L κ c₂ (reading_of c') e src v.off t t₁ area ρ
+                              m first st k dead live_src out_is fit_src x.4
+                              (omega (gave.source_fits, x.2)));
+                        to_at = λ t₁ k. rw x.1 (
+                            place_at π (graph_of ce) L κ c₂ (reading_of c') e dst v.off t t₁ area ρ
+                              m first st k dead live_dst out_is fit_dst x.5
+                              (omega (gave.target_fits, x.2)));
+                      })
+                      h.0,
+                    h.1))
+                bt.each)

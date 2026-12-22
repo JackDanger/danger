@@ -1,0 +1,121 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operations on floats do to the bits of one lane. They round to nearest.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleAssembly.Operands use Width, invert, is_negative, size_of, width32, width64
+from RattleAssembly.State use Size, size32
+from RattleIeee.Arithmetic use Rounding, add, div, mul, mul_add, sqrt, sub, to_whole
+from RattleIeee.Bits use of_bits, quiet, to_bits
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, is_nan, nan, neg, up
+from RattleIntegers.Integer use negsuc, pos
+from std.Bool use Bool, cond, not, true
+from std.List use List, [], map, ◌∷◌
+
+abbrev pub format_of : Width → Format
+format_of width32 = binary32
+format_of width64 = binary64
+
+abbrev pub value : Width → ℕ → Float
+value w = of_bits (format_of w)
+
+abbrev pub first_nan : List Float → Float
+first_nan [] = nan true true 0
+first_nan (nan sign _ payload ∷ _) = nan sign true payload
+first_nan (_ ∷ rest) = first_nan rest
+
+-- IEEE 754 leaves open which NaN a result is. The processor passes on the first of its operands'.
+unfoldable pub result : Width → (operands : List ℕ) → Float → ℕ
+result w operands x = to_bits (format_of w) (cond (is_nan x) (first_nan (map (value w) operands)) x)
+
+-- ## Two or three operands
+
+pub data Test : Type 0 where
+  equal less at_most not_equal not_less not_at_most : Test
+
+abbrev pub passes : Test → Float → Float → Bool
+passes equal a b = eq a b
+passes less a b = lt a b
+passes at_most a b = le a b
+passes not_equal a b = not (eq a b)
+passes not_less a b = not (lt a b)
+passes not_at_most a b = not (le a b)
+
+-- The two factors and then the term, where 1 is the destination.
+pub data Roles : Type 0 where
+  roles132 roles213 roles231 : Roles
+
+abbrev pub in_roles : Roles → (ℕ → ℕ → ℕ → ℕ) → (old a b : ℕ) → ℕ
+in_roles roles132 f old a b = f old b a
+in_roles roles213 f old a b = f a old b
+in_roles roles231 f old a b = f a b old
+
+abbrev pub neg_if : Bool → Float → Float
+neg_if negates x = cond negates (neg x) x
+
+pub data OnFloats : Type 0 where
+  sum difference product quotient : OnFloats
+  -- These give the second of two zeros, or if either is a NaN.
+  least greatest : OnFloats
+  test : Test → OnFloats
+  fused : (negates_product negates_term : Bool) → Roles → OnFloats
+
+abbrev pub arithmetic : (Format → Float → Float → Float) → Width → (a b : ℕ) → ℕ
+arithmetic f w a b = result w [ a, b ] (f (format_of w) (value w a) (value w b))
+
+abbrev pub fusing : (negates_product negates_term : Bool) → Width → (a b c : ℕ) → ℕ
+fusing p t w a b c =
+    result w [ a, b, c ]
+      (mul_add (format_of w) (neg_if p (value w a)) (value w b) (neg_if t (value w c)))
+
+abbrev pub on_floats : OnFloats → Width → (old a b : ℕ) → ℕ
+on_floats sum w _ a b = arithmetic add w a b
+on_floats difference w _ a b = arithmetic sub w a b
+on_floats product w _ a b = arithmetic mul w a b
+on_floats quotient w _ a b = arithmetic div w a b
+on_floats least w _ a b = cond (lt (value w a) (value w b)) a b
+on_floats greatest w _ a b = cond (lt (value w b) (value w a)) a b
+on_floats (test t) w _ a b = cond (passes t (value w a) (value w b)) (invert (size_of w) 0) 0
+on_floats (fused p t roles) w old a b = in_roles roles (fusing p t w) old a b
+
+-- ## One operand
+
+-- An integer is signed, and has 32 bits.
+pub data OfFloat : Type 0 where
+  root from_integer to_integer to_other_width : OfFloat
+  whole : Rounding → OfFloat
+
+abbrev pub other : Width → Width
+other width32 = width64
+other width64 = width32
+
+abbrev pub size_taken : OfFloat → Width → Size
+size_taken from_integer _ = size32
+size_taken _ w = size_of w
+
+abbrev pub size_given : OfFloat → Width → Size
+size_given to_integer _ = size32
+size_given to_other_width w = size_of (other w)
+size_given _ w = size_of w
+
+-- Toward zero, once it wraps. What doesn't fit gives the least integer.
+abbrev pub truncated : Float → ℕ
+truncated (fin sign m e) = let n = min (m * up e / down e) (2 ^ 31) in cond sign (2 ^ 32 - n) n
+truncated _ = 2 ^ 31
+
+abbrev pub converted : (from to : Format) → Float → ℕ
+converted from to (nan sign _ payload) =
+    to_bits to (nan sign true (payload * quiet to / quiet from))
+converted _ to x = to_bits to (rounded to x)
+
+abbrev pub of_float : OfFloat → Width → ℕ → ℕ
+of_float root w a = result w [ a ] (sqrt (format_of w) (value w a))
+of_float (whole way) w a = result w [ a ] (to_whole way (format_of w) (value w a))
+of_float from_integer w a =
+    to_bits (format_of w)
+      (of_int (format_of w) (cond (is_negative size32 a) (negsuc (invert size32 a)) (pos a)))
+of_float to_integer w a = truncated (value w a)
+of_float to_other_width w a = converted (format_of w) (format_of (other w)) (value w a)

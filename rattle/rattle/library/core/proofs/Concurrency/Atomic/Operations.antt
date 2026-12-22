@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's atomic intrinsics, as operations on what an atomic holds.
+mod Operations {𝓁} where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.core.specs.Threads.Atomic use
+    Content, IsOperation, Operation, Wrote, adds, answer, exchanges, loads, matches, stores, swaps,
+    word_size
+from Rattle.core.specs.Threads.AtomicWord use
+    AllContents, HoldsContent, IsKind, Kind, is_boolean, is_integer, is_pointer, is_unsigned,
+    signed, unsigned
+from Rattle.core.specs.Lemmas.Threads.AtomicTypes {𝓁} use IsPrimitive, bits_of
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, Request, on_world
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Bytes use Bytes, number_bytes, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Intrinsic, Operand, Ordering, Rvalue, Ty, acquire_release, intrinsic, seq_cst,
+    wrapping
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Pointer, Value, int, is_signed, no_provenance, ptr, to_bits, uninit, unit, width
+from RattleMachine.History use Message
+from RattleMachine.World use atomic_answer
+from RattleOwnership.Values use HasType, Represents, int_type, layout_for
+from RattleSep.Places.Typing use layout_is, stored_are_bytes, stored_decodes
+from RattleSep.Proofs.Operators use fits-wrap
+from RattleSep.State.Messages {𝓁} use HoldNumbers
+from RattleSep.Statements.Effects {𝓁} use
+    Does, added_bytes, adds_atomically, exchanges as exchanges_atomically, fetch_op,
+    reads_atomically, stores_atomically, swaps as swaps_atomically
+from RattleSep.Statements.Symbolic use Frame
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub ordering_for : (is_seq_cst : Bool) → Ordering
+ordering_for b = cond b seq_cst acquire_release
+
+unsigned_sum : (t : IntTy) (a b : ℕ)
+    → is_signed t ≡ false
+    → wrap t (pos a +ℤ pos b) ≡ pos ((a + b) % 2 ^ width t)
+unsigned_sum IntTy.u8 a b sign = grind_qf
+unsigned_sum _ a b sign = grind_qf
+
+abbrev IsAnInteger : Concrete → Type 0
+IsAnInteger (Concrete.scalar (Ty.int _)) = Unit {0}
+IsAnInteger _ = ⊥
+
+mod _ ⦃D : Declarations⦄ ⦃kind : Kind⦄ where
+  pub record Performs (F : Frame) (r : Rvalue) (values : List Value) (ordered : Bool) (p : Pointer)
+      (action : Operation) : Type 0 where
+    pub o : AtomicOp
+    pub result : AtomicAnswer o → Option Value
+    pub does :
+        Does F r values (on_world (Request.atomic (ordering_for ordered) o p word_size)) result
+    pub is : IsOperation p action o
+    pub answers : (old : Content) (b : Bytes)
+        → HoldsContent p old b
+        → result (atomic_answer o b) ≡ some (answer action old)
+
+  as_bytes : {p : Pointer} {old new : Content} {b : Bytes}
+      → HoldsContent p old b
+      → (typed : HasType kind.type (kind.value new)) → HoldsContent p new typed.bytes
+  as_bytes it typed = record {
+    place = it.place;
+    typed = typed;
+    decodes = stored_decodes typed;
+    are_bytes = stored_are_bytes typed;
+  }
+
+  pub all_readable :
+      IsKind kind
+      → (p : Pointer) (messages : List Message) → AllContents p messages
+      → HoldNumbers word_size messages
+  all_readable _ _ [] _ = tt
+  all_readable is_kind p (_ ∷ older) h =
+      (ap (is_some {A = ℕ}) (bits_of is_kind h.0.0 h.0.1.are_bytes h.0.1.decodes h.0.1.typed),
+        all_readable is_kind p older h.1)
+
+  wrote_if : {p : Pointer} {n : Content} {new : Bytes}
+      → HoldsContent p n new
+      → (b : Bool) → Wrote p (cond b (some n) none) (only_if b new)
+  wrote_if it true = it
+  wrote_if _ false = tt
+
+  mod _ {F : Frame} {sources : List Operand} {p : Pointer} {ty : Ty} {layout : Layout}
+      (is : IsPrimitive ty kind.type layout) (ordered : Bool) where
+    abbrev doing : (Ordering → Ty → Intrinsic) → Rvalue
+    doing name = intrinsic (name (ordering_for ordered) ty) sources
+
+    pub loads_content : Performs F (doing Intrinsic.atomic_load) [ ptr p ] ordered p loads
+    loads_content = record {
+      o = AtomicOp.atomic_load;
+      result = (layout_for kind.type).decode;
+      does = reads_atomically (is.found F ∙ ap some is.decodes.is);
+      is = record { reading = refl; writing = λ _ _ _. tt };
+      answers = λ _ _ it. it.decodes;
+    }
+
+    pub stores_content : {n : Content}
+        → HasType kind.type (kind.value n)
+        → Performs F (doing Intrinsic.atomic_store) [ ptr p, kind.value n ] ordered p (stores n)
+    stores_content {n} typed = record {
+      o = AtomicOp.atomic_store typed.bytes;
+      result = λ _. some unit;
+      does = stores_atomically (is.found F ∙ ap some is.decodes.is) typed.encodes;
+      is = record { reading = refl; writing = λ old _ it. as_bytes {old = old} {new = n} it typed };
+      answers = λ _ _ _. refl;
+    }
+
+    pub swaps_content : {n : Content}
+        → HasType kind.type (kind.value n)
+        → Performs F (doing Intrinsic.swap) [ ptr p, kind.value n ] ordered p (swaps n)
+    swaps_content {n} typed = record {
+      o = AtomicOp.swap typed.bytes;
+      result = (layout_for kind.type).decode;
+      does = swaps_atomically (is.found F ∙ ap some is.decodes.is) typed.encodes;
+      is = record { reading = refl; writing = λ old _ it. as_bytes {old = old} {new = n} it typed };
+      answers = λ _ _ it. it.decodes;
+    }
+
+    pub exchanges_content : {expected n : Content}
+        → IsKind kind
+        → HasType kind.type (kind.value expected)
+        → HasType kind.type (kind.value n)
+        → Performs F
+            (doing Intrinsic.compare_exchange)
+            [ ptr p, kind.value expected, kind.value n ]
+            ordered p
+            (exchanges expected n)
+    exchanges_content {expected} {n} is_kind first typed =
+        let read = read_number D.target.endianness word_size in
+        record {
+          o = AtomicOp.compare_exchange (kind.bits expected) typed.bytes;
+          result = (layout_for kind.type).decode;
+          does =
+              exchanges_atomically (is.found F ∙ ap some is.decodes.is)
+                (ap (λ b. bind b read) first.encodes
+                  ∙ bits_of is_kind expected (stored_are_bytes first) (stored_decodes first) first)
+                typed.encodes;
+          is = record {
+            reading = refl;
+            writing = λ old _ it.
+                subst {A = Option ℕ}
+                  (λ seen.
+                    Wrote p (cond (matches old expected) (some n) none)
+                      (bind seen λ k. only_if (eqb k (kind.bits expected)) typed.bytes))
+                  (sym (bits_of is_kind old it.are_bytes it.decodes it.typed))
+                  (wrote_if {n = n} (as_bytes {old = old} {new = n} it typed)
+                    (matches old expected));
+          };
+          answers = λ _ _ it. it.decodes;
+        }
+
+mod _ ⦃D : Declarations⦄ {F : Frame} {sources : List Operand} {p : Pointer} {ty : Ty}
+    (ordered : Bool) where
+  abbrev Adds : (kind : Kind) → kind.Content → Type 0
+  Adds kind n =
+      Performs ⦃kind = kind⦄ F
+        (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) (ordering_for ordered) ty) sources)
+        [ ptr p, kind.value n ] ordered p (adds n)
+
+  adds_integer : {layout : Layout} (t : IntTy) (like : Kind) (integer : like.Content → ℤ)
+      → ((a b : like.Content) → wrap t (integer a +ℤ integer b) ≡ integer (like.sum a b))
+      → IsPrimitive ty (int_type t) layout
+      → (n : like.Content)
+      → Adds (record like { type = int_type t; value = λ x. int t (integer x) }) n
+  adds_integer t like integer is_sum is n =
+      let layout = int_layout D.target t in
+      let is_layout = sym (layout_is (int_type t) layout refl) in
+      let adding = fetch_op F (BinaryOp.add wrapping) layout (int t (integer n)) in
+      let found = is.found F ∙ ap some (is.decodes.is ∙ sym is_layout) in
+      record {
+        o = adding;
+        result = (layout_for (int_type t)).decode;
+        does =
+            subst
+              (λ (l : Layout).
+                Does F
+                  (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) (ordering_for ordered) ty)
+                    sources)
+                  [ ptr p, int t (integer n) ]
+                  (on_world (Request.atomic (ordering_for ordered) adding p l.size)) l.decode)
+              is_layout
+              (adds_atomically {t = t} {n = integer n} λ i. (found i, is.is_named F.environment i));
+        is = record {
+          reading = refl;
+          writing = λ old b it.
+              let exact = integer old +ℤ integer n in
+              let sum = wrap t exact in
+              let new =
+                number_bytes D.target.endianness layout.size (to_bits t sum) no_provenance in
+              let typed : HasType (int_type t) (int t sum) = record {
+                has_layout = it.typed.has_layout;
+                bytes = new;
+                encodes = ap (λ (l : Layout). l.encode 0 (int t sum)) (sym is_layout) ∙ λ i.
+                    only_if (eqb_IntTy_refl t i && fits-wrap t exact i) new;
+              } in
+              let holds : Represents (int_type t) p (int t sum) new = record {
+                place = it.place;
+                typed = typed;
+                decodes = stored_decodes typed;
+                are_bytes = stored_are_bytes typed;
+              } in
+              let added =
+                added_bytes F t (integer n) b (integer old)
+                  (ap (λ (l : Layout). l.decode b) is_layout ∙ it.decodes) in
+              subst {A = Option Bytes}
+                (λ written.
+                  Represents (int_type t) p (int t (integer (like.sum old n)))
+                    (elim written as (λ _. Bytes) [ some bytes ↦ bytes | none ↦ λ _. uninit ]))
+                (sym added)
+                (subst (λ k. Represents (int_type t) p (int t k) new) (is_sum old n) holds);
+        };
+        answers = λ _ _ it. it.decodes;
+      }
+
+  pub adds_content : {kind : Kind} {layout : Layout} {t : IntTy}
+      → IsKind kind
+      → IsPrimitive ty kind.type layout
+      → int_type t ≡ kind.type
+      → (n : kind.Content) → Adds kind n
+  adds_content (is_unsigned t sign) is _ =
+      adds_integer t (unsigned t) pos (λ a b. unsigned_sum t a b sign) is
+  adds_content (is_integer t) is _ = adds_integer t (signed t) (λ n. n) (λ _ _. refl) is
+  adds_content is_boolean _ e = absurd (subst IsAnInteger e tt)
+  adds_content is_pointer _ e = absurd (subst IsAnInteger e tt)

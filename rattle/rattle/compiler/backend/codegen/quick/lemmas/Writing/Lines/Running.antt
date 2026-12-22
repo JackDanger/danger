@@ -1,0 +1,338 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lines run one after another, and what they leave alone.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, KeepsBut, Reaches, Spares, Symbols, Writes, operand_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsMemory, IsXmm, signed, xmm
+from Rattle.flat.specs.Internal.Writing.Moving use address_in, spent
+from Rattle.flat.specs.Written use Adds
+from Rattle.flat.types use emit-Place as Place, encode-Encoder as Encoder, encode-Rm as Rm
+from Rattle.flat_machine.specs.Internal.Selected use is_straight, run
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line, effect
+from Rattle.x64.specs.State use Core
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleLists.Members use in_parts
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use length-append
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Running
+
+run_append : (place : Symbols) (first second : List Line) (core middle : Core)
+    → run place first core ≡ some middle
+    → run place (first ++ second) core ≡ run place second middle
+unfolding run
+run_append place [] second core middle ran = ap (run place second) (some-injective core middle ran)
+run_append place (line ∷ first) second core middle ran =
+    let (after, ran_line, ran_rest) = bind_found (effect (λ _. 0) place line 0 core) _ ran in
+    rw ran_line (run_append place first second after.core middle ran_rest)
+
+mod _ {place : Symbols} where
+  pub reaches_now : {core : Core} {Then : Core → Type 0} → Then core → Reaches place [] core Then
+  unfolding run
+  reaches_now {core} holds = record { new = core; ran = refl; holds = holds }
+
+  pub reaches_less : {lines : List Line} {core : Core} {Known Then : Core → Type 0}
+      → Reaches place lines core Known
+      → ((new : Core) → Known new → Then new)
+      → Reaches place lines core Then
+  reaches_less known so = record {
+    new = known.new;
+    ran = known.ran;
+    holds = so known.new known.holds;
+  }
+
+  pub reaches_both : {lines : List Line} {core : Core} {First Second : Core → Type 0}
+      → Reaches place lines core First
+      → Reaches place lines core Second
+      → Reaches place lines core λ new. First new × Second new
+  reaches_both {Second = Second} one other = record {
+    new = one.new;
+    ran = one.ran;
+    holds = (one.holds, subst Second (some-injective _ _ (sym other.ran ∙ one.ran)) other.holds);
+  }
+
+  pub reaches_then : {first second : List Line} {core : Core} {Midway Then : Core → Type 0}
+      → Reaches place first core Midway
+      → ((middle : Core) → Midway middle → Reaches place second middle Then)
+      → Reaches place (first ++ second) core Then
+  reaches_then {first} {second} {core} start finish =
+      let rest = finish start.new start.holds in
+      record {
+        new = rest.new;
+        ran = run_append place first second core start.new start.ran ∙ rest.ran;
+        holds = rest.holds;
+      }
+
+-- ## Writing
+
+pub adds_nothing : (out : Encoder) → Adds out out []
+adds_nothing _ = record {
+  labels = refl;
+  jumps = refl;
+  grows = omega;
+  enters_none = λ _ never. never;
+  wrote = λ _ before earlier. rw (append-nil before) earlier;
+}
+
+pub adds_then : {old middle new : Encoder} {first second : List Line}
+    → Adds old middle first
+    → Adds middle new second
+    → Adds old new (first ++ second)
+adds_then {first} {second} start finish = record {
+  labels = finish.labels ∙ start.labels;
+  jumps = finish.jumps ∙ start.jumps;
+  grows = omega only (start.grows, finish.grows, length-append first second);
+  enters_none = λ label found. elim (in_parts first second _ found) [
+    | inl early ↦ start.enters_none label early
+    | inr late ↦ finish.enters_none label late
+  ];
+  wrote = λ labels before earlier.
+      rw (append_assoc before first second) at
+        (finish.wrote labels (before ++ first) (start.wrote labels before earlier));
+}
+
+pub all_straight : (first second : List Line)
+    → all is_straight first ≡ true
+    → all is_straight second ≡ true
+    → all is_straight (first ++ second) ≡ true
+all_straight [] _ _ rest = rest
+all_straight (line ∷ first) second start rest =
+    let own : is_straight line ≡ true = grind_qf only start in
+    rw own (all_straight first second (grind_qf only start) rest)
+
+pub writes_nothing : {out : Encoder} {Do : List Line → Type 0} → Do [] → Writes out out Do
+writes_nothing {out} does = record {
+  lines = [];
+  adds = adds_nothing out;
+  are_straight = refl;
+  does = does;
+}
+
+mod _ {old new : Encoder} {Do : List Line → Type 0} where
+  pub writes_line : {line : Line}
+      → Adds old new [ line ]
+      → is_straight line ≡ true
+      → Do [ line ]
+      → Writes old new Do
+  writes_line {line} adds straight does = record {
+    lines = [ line ];
+    adds = adds;
+    are_straight = rw straight;
+    does = does;
+  }
+
+  pub writes_less : {Known : List Line → Type 0}
+      → Writes old new Known
+      → ((lines : List Line) → Known lines → Do lines)
+      → Writes old new Do
+  writes_less known so = record {
+    lines = known.lines;
+    adds = known.adds;
+    are_straight = known.are_straight;
+    does = so known.lines known.does;
+  }
+
+  pub writes_then : {middle : Encoder} {First Second : List Line → Type 0}
+      → Writes old middle First
+      → Writes middle new Second
+      → ((first second : List Line) → First first → Second second → Do (first ++ second))
+      → Writes old new Do
+  writes_then start finish so = record {
+    lines = start.lines ++ finish.lines;
+    adds = adds_then start.adds finish.adds;
+    are_straight = all_straight start.lines finish.lines start.are_straight finish.are_straight;
+    does = so start.lines finish.lines start.does finish.does;
+  }
+
+  pub three_then : {early late : Encoder} {First Second Third : List Line → Type 0}
+      → Writes old early First
+      → Writes early late Second
+      → Writes late new Third
+      → ((first second third : List Line)
+          → First first
+          → Second second
+          → Third third
+          → Do (first ++ second ++ third))
+      → Writes old new Do
+  three_then start middle finish so = record {
+    lines = start.lines ++ middle.lines ++ finish.lines;
+    adds = adds_then (adds_then start.adds middle.adds) finish.adds;
+    are_straight =
+        all_straight (start.lines ++ middle.lines) finish.lines
+          (all_straight start.lines middle.lines start.are_straight middle.are_straight)
+          finish.are_straight;
+    does = so start.lines middle.lines finish.lines start.does middle.does finish.does;
+  }
+
+  pub writes_more : {middle : Encoder} {First : List Line → Type 0} {line : Line}
+      → Writes old middle First
+      → Adds middle new [ line ]
+      → is_straight line ≡ true
+      → ((first : List Line) → First first → Do (first ++ [ line ]))
+      → Writes old new Do
+  writes_more {line} start adds straight so = record {
+    lines = start.lines ++ [ line ];
+    adds = adds_then start.adds adds;
+    are_straight = all_straight start.lines [ line ] start.are_straight (rw straight);
+    does = so start.lines start.does;
+  }
+
+-- ## What stays
+
+abbrev pub AreAmong : (fewer more : List ℕ) → Type 0
+AreAmong fewer more = (register : ℕ) → IsIn register fewer → IsIn register more
+
+pub spent_is_scratch : (from : Place) (scratch : ℕ) → AreAmong (spent from scratch) [ scratch ]
+spent_is_scratch (Place.Register _) _ _ never = absurd never
+spent_is_scratch _ _ _ is_in = is_in
+
+pub keeps_now : (changed : List ℕ) {core : Core} → IsWellFormed core → KeepsBut changed core core
+keeps_now _ fits = record {
+  fits = fits;
+  rights = refl;
+  registers = λ _ _ _. refl;
+  vectors = λ _ _ _. refl;
+}
+
+pub spares_now : (changed : List ℕ) {core : Core} → IsWellFormed core → Spares changed core core
+spares_now changed fits = (keeps_now changed fits, refl)
+
+mod _ {old new : Core} where
+  pub keeps_less : {fewer : List ℕ} (more : List ℕ)
+      → KeepsBut fewer old new
+      → AreAmong fewer more
+      → KeepsBut more old new
+  keeps_less _ keeps among = record {
+    fits = keeps.fits;
+    rights = keeps.rights;
+    registers = λ register small other.
+        keeps.registers register small λ is_in. other (among register is_in);
+    vectors =
+        λ register float other. keeps.vectors register float λ is_in. other (among register is_in);
+  }
+
+  pub spares_less : {fewer : List ℕ} (more : List ℕ)
+      → Spares fewer old new
+      → AreAmong fewer more
+      → Spares more old new
+  spares_less more spares among = (keeps_less more spares.0 among, spares.1)
+
+  -- The second step changes some of the same registers.
+  pub keeps_then : {changed later : List ℕ} {middle : Core}
+      → KeepsBut changed old middle
+      → KeepsBut later middle new
+      → AreAmong later changed
+      → KeepsBut changed old new
+  keeps_then start finish among = record {
+    fits = finish.fits;
+    rights = finish.rights ∙ start.rights;
+    registers = λ register small other.
+        finish.registers register small (λ is_in. other (among register is_in))
+        ∙ start.registers register small other;
+    vectors = λ register float other.
+        finish.vectors register float (λ is_in. other (among register is_in))
+        ∙ start.vectors register float other;
+  }
+
+  pub spares_then : {changed later : List ℕ} {middle : Core}
+      → Spares changed old middle
+      → Spares later middle new
+      → AreAmong later changed
+      → Spares changed old new
+  spares_then start finish among = (keeps_then start.0 finish.0 among, finish.1 ∙ start.1)
+
+pub word_register :
+    (core : Core) (register : ℕ) → register < 16 → register_word core register ≡ core.gpr register
+word_register _ register small = rw (ltb_of_lt register 16 small)
+
+pub float_register : (core : Core) (register : ℕ)
+    → IsXmm register
+    → register_word core register ≡ core.vec (xmm register).n % 2 ^ 64
+float_register _ register is_float =
+    let large : ltb register 16 ≡ false = grind_qf only is_float.0 in
+    let number : register % 16 ≡ register - 16 = omega only is_float in rw (large, number)
+
+pub register_fits :
+    (core : Core) (register : ℕ) → IsWellFormed core → register_word core register < 2 ^ 64
+register_fits core register fits =
+    elim (ltb register 16)
+      as (λ is_word.
+        cond is_word (core.gpr register) (core.vec (register - 16) % 2 ^ 64) < 2 ^ 64) [
+          | true ↦ fits.0 register
+          | false ↦ omega only
+        ]
+
+-- The place doesn't depend on these registers.
+abbrev pub IsApart : (changed : List ℕ) → Place → Type 0
+IsApart changed (Place.Register own) = (own < 32) × ¬ IsIn own changed
+IsApart _ (Place.Constant _) = Unit
+IsApart changed _ = ¬ IsIn 4 changed
+
+same_address : (new old : Core) (it : Rm)
+    → new.gpr it.base ≡ old.gpr it.base
+    → new.gpr it.index ≡ old.gpr it.index
+    → address_in new it ≡ address_in old it
+same_address _ _ it base index = grind_qf only (base, index)
+
+mod _ {changed : List ℕ} {old new : Core} where
+  pub gpr_kept :
+      KeepsBut changed old new
+      → (register : ℕ) → register < 16
+      → ¬ IsIn register changed
+      → new.gpr register ≡ old.gpr register
+  gpr_kept keeps register small other =
+      sym (word_register new register small)
+      ∙ keeps.registers register (omega only small) other
+      ∙ word_register old register small
+
+  pub word_kept :
+      Spares changed old new
+      → (place : Place) → IsApart changed place
+      → word_at new place ≡ word_at old place
+  word_kept spares (Place.Register own) apart = spares.0.registers own apart.0 apart.1
+  word_kept _ (Place.Constant _) _ = refl
+  word_kept spares (Place.Slot _) apart = rw (spares.1, gpr_kept spares.0 4 omega apart)
+  word_kept spares (Place.Frame _) apart = rw (gpr_kept spares.0 4 omega apart)
+
+  pub still_readable :
+      KeepsBut changed old new
+      → ¬ IsIn 4 changed
+      → (place : Place) → CanRead old place
+      → CanRead new place
+  still_readable keeps apart (Place.Slot _) can =
+      rw (keeps.rights, gpr_kept keeps 4 omega apart) can
+  still_readable _ _ _ _ = tt
+
+  pub address_kept :
+      KeepsBut changed old new
+      → (it : Rm) → IsMemory it
+      → ¬ IsIn it.base changed
+      → (it.index ≡ 4) ⊎ ¬ IsIn it.index changed
+      → address_in new it ≡ address_in old it
+  address_kept keeps it is_memory base index =
+      let same = gpr_kept keeps it.base is_memory.0 base in
+      elim index [
+        | inl none ↦ rw (none, same)
+        | inr other ↦ same_address new old it same (gpr_kept keeps it.index is_memory.1 other)
+      ]
+
+pub slot_address : (core : Core) (offset : ℕ)
+    → offset < 2 ^ 31
+    → core.gpr 4 + offset < 2 ^ 64
+    → address_in core (operand_for (Place.Slot offset)) ≡ core.gpr 4 + offset
+slot_address _ offset small low =
+    let same : of_ℤ w64 (signed offset) ≡ offset = grind_qf only small in rw same (omega only low)

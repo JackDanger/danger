@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `fn relay(p: *u64) -> u64 { loop { let v = atomic_load(p); if v != 0 { return other(*p) } } }`,
+-- which has an endless run, an atomic, a plain load, a stack check and a tail call.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.o3_interface.specs.Names use Names, atomic, atomic_load, in_register, to_symbol
+from Rattle.object.specs.Code use Code
+from Rattle.object.types use Near, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Fun, call, go, load, ret, stuck
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Function, FunctionId, ◌⨾◌
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+abbrev pub relay : (other : FunctionId) → Function
+relay other = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ Mir.raw_pointer ];
+  result = Mir.int Mir.u64;
+  variables = [ Mir.int Mir.u64, Mir.bool ];
+  body =
+      Mir.loop (
+        Mir.assign 1
+          (Mir.intrinsic (Mir.atomic_load Mir.acquire_release (Mir.int Mir.u64)) [ Mir.copy 0 ])
+        ⨾ Mir.assign 2
+            (Mir.binary Mir.ne (Mir.int Mir.u64) (Mir.copy 1) (Mir.constant (Mir.int Mir.u64) 0))
+        ⨾ Mir.cond (Mir.copy 2)
+            (Mir.assign 1 (Mir.load (Mir.deref (Mir.copy 0) (Mir.int Mir.u64)))
+              ⨾ Mir.call 1 (Mir.function other []) [ Mir.copy 1 ]
+              ⨾ Mir.return (Mir.copy 1)
+              ⨾ Mir.skip)
+            Mir.skip
+        ⨾ Mir.skip)
+      ⨾ Mir.skip;
+}
+
+pub data Stage : Type 0 where
+  waiting found : (pointer : ℕ) → Stage
+  testing : (pointer word : ℕ) → Stage
+  calling leaving : (word : ℕ) → Stage
+
+abbrev pub relaying : Fun
+relaying = record {
+  S = Stage;
+  act = λ s m. elim s [
+    | waiting pointer ↦ call 0 [ pointer ] λ words _. testing pointer (get_or words 0 0)
+    | testing pointer word ↦ go (λ _. cond (eqb word 0) (waiting pointer) (found pointer)) m
+    | found pointer ↦ elim (load m 8 pointer) [
+      | some word ↦ go (λ _. calling word) m
+      | none ↦ stuck
+    ]
+    | calling word ↦ call 1 [ word ] λ words _. leaving (get_or words 0 0)
+    | leaving word ↦ ret [ word ]
+  ];
+  area = 0;
+  enter = λ _ words _. waiting (get_or words 0 0);
+}
+
+abbrev pub names : (other : FunctionId) → Names
+names other = record {
+  parameters = [ in_register Rdi ];
+  results = [ in_register Rax ];
+  callee = elim [
+    | zero ↦ record {
+      action = atomic atomic_load 8;
+      parameters = [ in_register Rdi ];
+      results = [ in_register Rax ];
+      leaves = false;
+    }
+    | suc _ ↦ record {
+      action = to_symbol (Symbol.Function other);
+      parameters = [ in_register Rdi ];
+      results = [ in_register Rax ];
+      leaves = false;
+    }
+  ];
+  symbol = λ _. Symbol.Runtime Runtime.Overflow;
+}
+
+--    lea rax, [rsp - 16]; cmp rax, r15; jl overflow
+-- a: mov rax, [rdi]; cmp rax, 0; je a
+--    mov rdi, [rdi]; jmp other
+abbrev pub code : (other : FunctionId) → Code
+code other = record {
+  bytes = [ 0x48, 0x8d, 0x44, 0x24, 0xf0, 0x49, 0x3b, 0xc7, 0x0f, 0x8c, 0, 0, 0, 0, 0x48, 0x8b,
+      0x07, 0x48, 0x83, 0xf8, 0, 0x0f, 0x84, 0xf3, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x3f, 0xe9, 0, 0,
+      0, 0 ];
+  relocations = [
+    record { offset = 10; target = Symbol.Runtime Runtime.Overflow; field = Near },
+    record { offset = 31; target = Symbol.Function other; field = Near },
+  ];
+}

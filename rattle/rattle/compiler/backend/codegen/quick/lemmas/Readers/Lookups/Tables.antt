@@ -1,0 +1,409 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Filling a function's slots, and finding a slot, a table's part and a descriptor.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Data use Extends, IsWord, Lowers, NoVariable, Writes, made_of
+from Rattle.flat.specs.Internal.Lines use
+    AreWords, EndsStraight, FillsSlots, FindsMethod, FindsMethodOfPart, FindsPart, FindsWitnessIn,
+    LoadsSlot, LoadsWord, LooksUp, Measures, MeasuresPart, OverflowsIf, PointsToPlain, Raises,
+    ReadsSlot, StartsTest, WritesRoutine, here, slots_of, taken_by, unless_any
+from Rattle.flat.specs.Internal.Operating use WritesSymbol
+from Rattle.flat.specs.Lemmas.Readers.Lookups.Filling use
+    at_last, at_tested, calls_and_lands, decides, lands, skips, was_tested, whole
+from Rattle.flat.specs.Lemmas.Readers.Lookups.Words use has_taken_more
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Going use is_further
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Keeping use still_word
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use still_fit
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Writing use
+    ends_before, extends_then, opens_after, writes_less, writes_then
+from Rattle.flat.specs.Open use BindsHere
+from Rattle.flat.types use builder-Builder as Builder, data-Lowerer as Lowerer
+from Rattle.flat_rules.specs.Lemmas.Reading.Inside use inside_obeys, takes_inside
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use still_within
+from Rattle.flat_rules.specs.Lemmas.Reading.Slots use slot_past_symbol
+from Rattle.flat_rules.specs.Lemmas.Reading.Tables use is_not_any
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Inside use inside
+from Rattle.flat_rules.specs.Reading.Known use Run, operand
+from Rattle.flat_rules.specs.Reading.Moving use IsWithin
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Arguments use
+    is_term, table_of_part, witness_of_vtable
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Descriptors use
+    descriptor_of_function, descriptor_of_method, method_in_vtable
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Measures use
+    measures_align_by_word, measures_size, trusts_part
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Own use slots_are_filled
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use finds_learning
+from Rattle.o3_tracking.specs.Known use Scope
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use AddsTo, CallsRoutine
+from Rattle.o3_tracking.specs.Reading.Builtins.Tables use Measurement, its_align, its_size
+from Rattle.o3_tracking.specs.Reading.Calling use AreWholeOrNone
+from Rattle.o3_tracking.specs.Reading.Reader use Taken
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Generic use TableRoutine, starting
+from RattleIntegers.Integer use negsuc, pos, ℤ
+use RattleLanguage.Syntax as Mir
+from native.Bool use eqb
+from std.Bool use false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- `ANY` has no number, so code that has one for the word sends it.
+sends_word :
+    {it : Run} {scope : Scope} {taken : Taken} {from to : Option ℕ} {routine : TableRoutine}
+    {result : ℕ} (word : ℕ) (words : Option ℕ → List (Option ℕ))
+    → ((regs : Regs)
+        → AreWholeOrNone (inside it scope) (words (some word)) regs
+        → operand it regs word < 2 ^ 64)
+    → CallsRoutine (inside it scope) taken from to routine (words (unless_any word)) result
+    → CallsRoutine (inside it scope) taken from to routine (words (some word)) result
+sends_word {it} word _ whole calling = record {
+  calls = λ known now tree Needs Ensures serves. record {
+    finds =
+        finds_learning (not (eqb word 0))
+          (λ regs _ _ (has, _). rw (is_not_any it regs word _ (refl, whole regs has)))
+          λ is_one.
+            let other : eqb word 0 ≡ false = grind_qf only is_one in
+            ((rw other at calling).calls known now tree Needs Ensures serves).finds;
+  };
+}
+
+quietly : {first second third : Lowerer} {Early Late : Run → Type 1}
+    → Writes first second NoVariable Early
+    → Writes second third NoVariable Late
+    → Writes first third NoVariable λ _. Unit
+quietly early late = writes_then early late (λ _ never. absurd never) λ _ _ _ _ _. tt
+
+within_later : (it : Run) {old new : Lowerer} {scope : Scope}
+    → Extends old new
+    → IsWithin it (made_of old) scope
+    → IsWithin it (made_of new) scope
+within_later it {old} extends = still_within it (made_of old) (is_further it extends)
+
+-- ## The function's slots
+
+pub fills_slots :
+    (old named read tested ready called : Lowerer) (b : Builder)
+    (id slots flag done recipe answer : ℕ)
+    → WritesSymbol old named (Symbol.Shortcut id) 0 slots
+    → ReadsSlot named read slots (pos 0) flag
+    → StartsTest read tested flag 0 done
+    → WritesSymbol tested ready (Symbol.Recipe id) 0 recipe
+    → (AreWords ready [ recipe, slots ]
+        → WritesRoutine ready called (Symbol.Runtime (Runtime.Table 0)) [ recipe, slots ] answer)
+      × (called.is_supported ≡ ready.is_supported)
+      × EndsStraight called
+    → BindsHere called.b b done
+    → FillsSlots old (record called { b = b }) id
+fills_slots old named read tested ready called b id slots flag done recipe answer first reading
+      starts second (routine, supported, straight) binds =
+    let new = record called { b = b } in
+    let test = starts (omega only) in
+    let was_tested_so : called.is_supported ≡ true → tested.is_supported ≡ true =
+      λ is. rw second.keeps at (sym supported ∙ is) in
+    record {
+      was_supported =
+          λ is. rw first.keeps at (reading.was_supported (test.was_supported (was_tested_so is)));
+      claim = λ is fit reached.
+          let named_fit = still_fit first.writes fit in
+          let (varies, slot) =
+            reading.claim (test.was_supported (was_tested_so is)) named_fit first.is_word in
+          let testing =
+            test.claim (was_tested_so is) (still_fit slot.writes named_fit)
+              (slot.is_word, varies, slot.same_reach ∙ rw first.keeps reached) in
+          let since =
+            extends_then slot.writes.extends
+              (extends_then testing.writes.extends second.writes.extends) in
+          let calls = routine λ _ listed. elim listed [
+            | inl same ↦ rw same second.is_word
+            | inr (inl same) ↦ rw same (still_word since named_fit.1 first.is_word)
+            | inr (inr never) ↦ absurd never
+          ] in
+          let between = quietly second.writes calls.writes in
+          let to_read = quietly first.writes slot.writes in
+          let rest = whole testing between b binds straight in
+          let still : b.is_reached ≡ true =
+            binds.stays_reached (rw (calls.keeps, second.keeps) testing.is_reached) in
+          record {
+            keeps = rw (calls.keeps, second.keeps, testing.keeps, slot.keeps, first.keeps) refl;
+            is_reached = still;
+            writes =
+                writes_less (quietly to_read rest) (λ _ never. never)
+                  λ it ends opened _ scope within known now tree is_id (plain, may).
+                    let at_read = ends_before rest it.program ends in
+                    let at_named = ends_before slot.writes it.program at_read in
+                    let was_read = opens_after to_read it.program at_read opened in
+                    let at_called = at_last testing between b binds straight it ends was_read in
+                    let at_ready = ends_before calls.writes it.program at_called in
+                    let at_test = at_tested testing between b binds straight it ends was_read in
+                    let was_test = was_tested testing between b binds straight it ends was_read in
+                    let in_read = within_later it to_read.extends within in
+                    rw (← is_id) (
+                      slots_are_filled
+                        (has_taken_more it scope named (first.writes.extends, omega only) at_named)
+                        (has_taken_more it scope read (slot.writes.extends, omega only) at_read,
+                          has_taken_more it scope tested (testing.writes.extends, omega only)
+                            at_test,
+                          has_taken_more it scope ready (second.writes.extends, omega only)
+                            at_ready)
+                        (first.is_word.is_there.0, slot.is_word.is_there.0,
+                          second.is_word.is_there.0)
+                        plain
+                        (rw is_id (
+                          takes_inside it scope
+                            ((first.writes.does it at_named opened _ (omega only)).0 refl)))
+                        (slot.writes.does it at_read
+                          (opens_after first.writes it.program at_named opened) scope
+                          (within_later it first.writes.extends within))
+                        (skips read it scope flag (in_read, slot.is_word.is_there.0)
+                          (decides testing between b binds straight it ends was_read still))
+                        (rw is_id (
+                          takes_inside it scope
+                            ((second.writes.does it at_ready was_test _ (omega only)).0 refl)))
+                        (sends_word slots (λ own. [ some recipe, own ]) (λ _ are. are.1.0)
+                          (sends_word recipe (λ own. [ own, unless_any slots ]) (λ _ are. are.0)
+                            (calls_and_lands ready called _ _ answer calls new it scope starting
+                              refl (at_called,
+                                opens_after second.writes it.program at_ready was_test,
+                                within_later it second.writes.extends
+                                  (within_later it testing.writes.extends in_read))
+                              (lands testing between b binds straight it ends was_read))))
+                        known now tree may);
+          };
+    }
+
+pub loads_slot : (old named new : Lowerer) (id slots : ℕ) (offset : ℤ) (result : ℕ)
+    → WritesSymbol old named (Symbol.Shortcut id) 0 slots
+    → LoadsWord named new slots offset result
+    → LoadsSlot old new id offset result
+loads_slot old named new id slots _ _ first loading = record {
+  was_supported = λ is. rw first.keeps at (loading.was_supported is);
+  claim = λ is fit.
+      let (varies, loads) = loading.claim is (still_fit first.writes fit) first.is_word in
+      (varies,
+        record {
+          keeps = rw (loads.keeps, first.keeps) refl;
+          is_word = loads.is_word;
+          same_reach = loads.same_reach ∙ rw first.keeps refl;
+          writes =
+              writes_then first.writes loads.writes (λ _ never. absurd never)
+                λ it ends _ takes code scope within home request is_table (asked, is_offset).
+                  slot_past_symbol (Symbol.Shortcut id) home request
+                    (has_taken_more it scope named (first.writes.extends, omega only)
+                        (ends_before loads.writes it.program ends),
+                      first.is_word.is_there.0)
+                    (λ _ _ _ (settled, _). settled.rest.has_table (slots_of it id) is_table) asked
+                    (takes_inside it scope ((takes _ (omega only)).0 refl))
+                    (rw (← is_offset) (code scope (within_later it first.writes.extends within)));
+        });
+}
+
+-- ## Descriptors and parts
+
+pub points_to_plain : (old named new : Lowerer) (id code result : ℕ)
+    → WritesSymbol old named (Symbol.Descriptors id) 0 code
+    → Lowers named new (
+        IsWord named code
+        → LooksUp named new result λ it scope.
+          AddsTo (inside it scope) (taken_by named) (here named) (here new) code 8 result)
+    → PointsToPlain old new id result
+points_to_plain old named new id code _ first adding = record {
+  was_supported = λ is. rw first.keeps at (adding.was_supported is);
+  claim = λ is fit.
+      let adds = adding.claim is (still_fit first.writes fit) first.is_word in
+      record {
+        keeps = rw (adds.keeps, first.keeps) refl;
+        is_word = adds.is_word;
+        same_reach = adds.same_reach ∙ rw first.keeps refl;
+        writes =
+            writes_then first.writes adds.writes (λ _ never. absurd never)
+              λ it ends _ takes sum scope within is_constant.
+                descriptor_of_function id is_constant
+                  (has_taken_more it scope named (first.writes.extends, omega only)
+                    (ends_before adds.writes it.program ends))
+                  first.is_word.is_there.0 (takes_inside it scope ((takes _ (omega only)).0 refl))
+                  (sum scope (within_later it first.writes.extends within));
+      };
+}
+
+pub finds_part : (old read new : Lowerer) (vtable index result : ℕ)
+    → ReadsSlot old read vtable (pos (32 + 8 * index)) result
+    → OverflowsIf read new result 0
+    → FindsPart old new vtable index result
+finds_part old read new vtable index result reading overflows =
+    let stopping = overflows (omega only) in
+    record {
+      was_supported = λ is. reading.was_supported (stopping.was_supported is);
+      claim = λ is fit (is_word, reached).
+          let (varies, slot) = reading.claim (stopping.was_supported is) fit is_word in
+          let read_fit = still_fit slot.writes fit in
+          let checks =
+            stopping.claim is read_fit (slot.is_word, varies, slot.same_reach ∙ reached) in
+          record {
+            keeps = rw (checks.keeps, slot.keeps) refl;
+            is_word = still_word checks.writes.extends read_fit.1 slot.is_word;
+            same_reach = checks.is_reached ∙ sym reached;
+            writes =
+                writes_then slot.writes checks.writes (λ _ never. absurd never)
+                  λ it ends _ loads stops scope within _ _ _ grows pointer.
+                    table_of_part index (grows,
+                        has_taken_more it scope read (slot.writes.extends, omega only)
+                          (ends_before checks.writes it.program ends))
+                      (is_word.is_there.0, slot.is_word.is_there.0) pointer (loads scope within)
+                      (stops scope (within_later it slot.writes.extends within));
+          };
+    }
+
+pub is_no_term :
+    (source : Mir.GenericArg) → ((term : ℕ) → ¬ (source ≡ Mir.known term)) → is_term source ≡ false
+is_no_term (Mir.known term) never = absurd (never term refl)
+is_no_term _ _ = refl
+
+pub finds_method : (old new : Lowerer) (vtable index result : ℕ)
+    → LoadsWord old new vtable (negsuc (7 + 8 * index)) result
+    → FindsMethod old new vtable index result
+finds_method _ _ _ index _ loading = record {
+  was_supported = loading.was_supported;
+  claim = λ is fit (is_word, _).
+      let (_, word) = loading.claim is fit is_word in
+      record {
+        keeps = word.keeps;
+        is_word = word.is_word;
+        same_reach = word.same_reach;
+        writes =
+            writes_less word.writes (λ _ never. never)
+              λ _ _ _ loads scope within _ _ source trait other grows table.
+                descriptor_of_method source trait index [] (
+                  method_in_vtable source index (is_no_term source other) grows is_word.is_there.0
+                    table (loads scope within));
+      };
+}
+
+pub finds_witness : (old new : Lowerer) (vtable result : ℕ)
+    → LoadsWord old new vtable (pos 24) result
+    → FindsWitnessIn old new vtable result
+finds_witness _ _ _ _ loading = record {
+  was_supported = loading.was_supported;
+  claim = λ is fit (is_word, _).
+      let (_, word) = loading.claim is fit is_word in
+      record {
+        keeps = word.keeps;
+        is_word = word.is_word;
+        same_reach = word.same_reach;
+        writes =
+            writes_less word.writes (λ _ never. never)
+              λ _ _ _ loads scope within _ _ source grows table.
+                witness_of_vtable (Mir.from_table source) refl grows is_word.is_there.0 table
+                  (loads scope within);
+      };
+}
+
+-- ## Sizes and alignments
+
+pub finds_size : (old new : Lowerer) (table result : ℕ)
+    → LoadsWord old new table (negsuc 7) result
+    → Measures old new table its_size result
+finds_size _ _ _ _ loading = record {
+  was_supported = loading.was_supported;
+  claim = λ is fit (is_word, _).
+      let (_, word) = loading.claim is fit is_word in
+      record {
+        keeps = word.keeps;
+        is_word = word.is_word;
+        same_reach = word.same_reach;
+        writes =
+            writes_less word.writes (λ _ never. never)
+              λ _ _ _ loads scope within _ _ _ grows laying.
+                measures_size grows is_word.is_there.0 laying (loads scope within);
+      };
+}
+
+pub finds_align : (old read new : Lowerer) (table log result : ℕ)
+    → LoadsWord old read table (negsuc 15) log
+    → Raises read new log result
+    → Measures old new table its_align result
+finds_align _ read _ _ _ _ loading raising = record {
+  was_supported = λ is. loading.was_supported (raising.was_supported is);
+  claim = λ is fit (is_word, _).
+      let (_, word) = loading.claim (raising.was_supported is) fit is_word in
+      let power = raising.claim is (still_fit word.writes fit) word.is_word in
+      record {
+        keeps = rw (power.keeps, word.keeps) refl;
+        is_word = power.is_word;
+        same_reach = power.same_reach ∙ word.same_reach;
+        writes =
+            writes_then word.writes power.writes (λ _ never. absurd never)
+              λ it ends _ loads raises scope within _ _ _ grows laying.
+                measures_align_by_word grows is_word.is_there.0 laying
+                  (has_taken_more it scope read (word.writes.extends, omega only)
+                      (ends_before power.writes it.program ends),
+                    word.is_word.is_there.0)
+                  (loads scope within) (raises scope (within_later it word.writes.extends within));
+      };
+}
+
+pub finds_method_of_part : (old middle new : Lowerer) (whole part table index result : ℕ)
+    → FindsPart old middle whole part table
+    → FindsMethod middle new table index result
+    → FindsMethodOfPart old new whole part index result
+finds_method_of_part _ middle _ _ _ _ _ _ finding looking = record {
+  was_supported = λ is. finding.was_supported (looking.was_supported is);
+  claim = λ is fit (is_word, is_reached).
+      let first = finding.claim (looking.was_supported is) fit (is_word, is_reached) in
+      let second =
+        looking.claim is (still_fit first.writes fit)
+          (first.is_word, first.same_reach ∙ is_reached) in
+      record {
+        keeps = rw (second.keeps, first.keeps) refl;
+        is_word = second.is_word;
+        same_reach = second.same_reach ∙ first.same_reach;
+        writes =
+            writes_then first.writes second.writes (λ _ never. absurd never)
+              λ it ends _ finds looks scope within taken from source trait grows pointer.
+                let more =
+                  has_taken_more it scope middle (first.writes.extends, omega only)
+                    (ends_before second.writes it.program ends) in
+                looks scope (within_later it first.writes.extends within) taken from _ trait
+                  (λ _ never. cc only never)
+                  (record {
+                    registers = omega only (grows.registers, more.registers);
+                    depth = omega only (grows.depth, more.depth);
+                  })
+                  (finds scope within taken from source grows pointer);
+      };
+}
+
+pub measures_part :
+    (old middle new : Lowerer) (whole index table : ℕ) (which : Measurement) (result : ℕ)
+    → FindsPart old middle whole index table
+    → Measures middle new table which result
+    → MeasuresPart old new whole index which result
+measures_part _ middle _ _ index _ _ _ finding measuring = record {
+  was_supported = λ is. finding.was_supported (measuring.was_supported is);
+  claim = λ is fit (is_word, is_reached).
+      let first = finding.claim (measuring.was_supported is) fit (is_word, is_reached) in
+      let second =
+        measuring.claim is (still_fit first.writes fit)
+          (first.is_word, first.same_reach ∙ is_reached) in
+      record {
+        keeps = rw (second.keeps, first.keeps) refl;
+        is_word = second.is_word;
+        same_reach = second.same_reach ∙ first.same_reach;
+        writes =
+            writes_then first.writes second.writes (λ _ never. absurd never)
+              λ it ends _ finds looks scope within taken from source grows pointer.
+                let more =
+                  has_taken_more it scope middle (first.writes.extends, omega only)
+                    (ends_before second.writes it.program ends) in
+                looks scope (within_later it first.writes.extends within) taken from _
+                  (record {
+                    registers = omega only (grows.registers, more.registers);
+                    depth = omega only (grows.depth, more.depth);
+                  })
+                  (trusts_part source index (finds scope within taken from source grows pointer));
+      };
+}

@@ -1,0 +1,341 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A type that asks nothing of its layout has one, if its fields do and are small.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Terms.Plain use Fits, IsWithin
+from Rattle.specializer.specs.Lemmas.Terms.Lists use long_traversed, not_none, same_some, traversed
+from RattleLanguage.Layout use
+    Layout, arranged_shape, extent_of, if_small, layout_within, scalar_layout
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Plan, arrangement_of, best_plan, capped, case_of, cases_align, cases_from,
+    fields_end, last_best, place_fields, place_in_order, present, round_up, tag_size, with_no_tag,
+    with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Layout.Scalars use
+    bool_layout, float_layout, int_layout, maybe_nan_layout, maybe_uninit_layout, no_niche,
+    pointer_layout, unit_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape
+from RattleLanguage.Options use is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Cases use AreCases, are_cases, cases_align_is_power, cases_found
+from RattleLanguage.Proofs.Usable.Lists use
+    and_true, each_cons, each_map, each_rest, largest_is_least, traverse_at
+from RattleLanguage.Proofs.Usable.Numbers use
+    one_is_power, power-max, power-min, power_divides, power_is_positive, round_up_is_least,
+    tag_size_is_power, tag_size_is_small
+from RattleLanguage.Proofs.Usable.TagInFront use tag_size_is_valid
+from RattleLanguage.Syntax use IntTy, Ty, TypeDefinition, default_repr
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, scalar, variants_of
+from RattleLanguage.Value use bits_type, width
+from RattleUsable.Conditions use Each, IsPowerOfTwo, IsProper, has_own_tag, is_order, is_valid_repr
+from RattleUsable.Proofs.Theorems use layout_is_proper, plain_arrange_succeeds, valid_repr_suits
+from native.Bool use all_below_of_forall, eqb, leb, ltb
+from native.List use get_elem?, get_or, length, length-map
+from native.Nat use dvd-mul_right, dvd_trans, mul-le-mul, mul-le-mul_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+rounded_within : (n align pieces : ℕ)
+    → IsPowerOfTwo align
+    → align ≤ 16
+    → n ≤ 16 * pieces
+    → round_up n align ≤ 16 * pieces
+rounded_within n align pieces power small below =
+    round_up_is_least align (power_is_positive align power) n (16 * pieces) below
+      (dvd_trans align (power_divides align 16 power (4, refl) small) (dvd-mul_right 16 pieces))
+
+-- Without packing, the rules place each field's own extent.
+uncapped_row : (row : List Extent) → map (capped none) row ≡ row
+uncapped_row [] = refl
+uncapped_row (extent ∷ rest) = λ i. extent ∷ uncapped_row rest i
+
+uncapped_rows : (variants : List (List Extent)) → map (map (capped none)) variants ≡ variants
+uncapped_rows [] = refl
+uncapped_rows (row ∷ rest) = λ i. uncapped_row row i ∷ uncapped_rows rest i
+
+mod _ (room : ℕ) where
+  abbrev IsSmall : Extent → Type 0
+  IsSmall extent = IsProper extent × IsWithin room extent.size extent.align
+
+  fields_end_within : (extents : List Extent) (start pieces : ℕ)
+      → Each IsSmall extents
+      → start ≤ 16 * pieces
+      → fields_end (place_fields start extents) ≤ 16 * (pieces + room * length extents)
+  fields_end_within [] _ _ _ _ = omega
+  fields_end_within (first ∷ rest) start pieces small below =
+      let (proper, (size, align)) = small first (0, refl) in
+      let offset = rounded_within start first.align pieces proper.align align below in
+      let later =
+        fields_end_within rest (round_up start first.align + first.size) (pieces + room)
+          (each_rest IsSmall first rest small) (omega only (offset, size)) in
+      omega only (offset, size, later)
+
+  mod _ (count : ℕ) (variants : List (List Extent))
+      (small : Each (λ extents. Each IsSmall extents × (length extents ≤ count)) variants) where
+    abbrev cases : List Case
+    cases = cases_from default_repr 0 variants
+
+    are : AreCases cases
+    are =
+        are_cases default_repr variants
+          (λ extents member extent inside. ((small extents member).0 extent inside).0) one_is_power
+
+    record IsSmallCase (case : Case) : Type 0 where
+      align : case.align ≤ 16
+      size : case.size ≤ 16 * (room * count)
+      after_tag : (start : ℕ)
+          → start ≤ 16
+          → fields_end (place_in_order case.order start case.extents) ≤ 16 * (room * count + 1)
+
+    small_cases : Each IsSmallCase cases
+    small_cases case (index, found) =
+        let (extents, there, same) =
+          cases_found default_repr variants 0 index case found index omega in
+        let (each, few) = small extents (index, there) in
+        let most : room * length extents ≤ room * count = mul-le-mul_left room few in
+        let own = case_of default_repr index extents in
+        let aligned =
+          largest_is_least (λ (extent : Extent). extent.align) 16 extents
+            λ extent inside. (each extent inside).1.1 in
+        let align : own.align ≤ 16 = omega only aligned in
+        let power : IsPowerOfTwo own.align =
+          subst (λ (it : Case). IsPowerOfTwo it.align) (sym same)
+            (are.each case (index, found)).align in
+        subst IsSmallCase same (record {
+          align = align;
+          size =
+              rounded_within (fields_end (place_fields 0 extents)) own.align (room * count) power
+                align (omega only (fields_end_within extents 0 0 each omega, most));
+          after_tag = λ start below.
+              omega only (fields_end_within extents start 1 each (omega only below), most);
+        })
+
+    abbrev IsSmallPlan : Plan → Type 0
+    IsSmallPlan plan = IsWithin (room * count + 1) plan.size plan.align
+
+    small_align : cases_align x86_64 cases ≤ 16
+    small_align = omega only (
+        largest_is_least (λ (case : Case). case.align) 16 cases
+          λ case member. (small_cases case member).align)
+
+    with_none : IsSmallPlan (with_no_tag x86_64 cases)
+    with_none =
+        (rounded_within _ _ (room * count + 1) (cases_align_is_power x86_64 cases are) small_align (
+            largest_is_least (λ (case : Case). case.size) _ cases
+              λ case member. omega only (small_cases case member).size),
+          small_align)
+
+    in_front : (size : ℕ)
+        → IsPowerOfTwo size
+        → size ≤ 8
+        → IsSmallPlan (with_tag_in_front x86_64 cases size)
+    in_front size power narrow =
+        let plan = with_tag_in_front x86_64 cases size in
+        let align : plan.align ≤ 16 = omega only small_align in
+        let last =
+          largest_is_least
+            (λ (case : Case). fields_end (place_in_order case.order size case.extents)) _ cases
+            λ case member. (small_cases case member).after_tag size (omega only narrow) in
+        (rounded_within _ plan.align (room * count + 1)
+            (power-max _ _ (power-min size 16 power (4, refl))
+              (cases_align_is_power x86_64 cases are))
+            align (omega only (last, narrow)),
+          align)
+
+    either : (test : Bool) (yes no : Plan)
+        → (test ≡ true → IsSmallPlan yes)
+        → IsSmallPlan no
+        → IsSmallPlan (cond test yes no)
+    either true _ _ first _ = first refl
+    either false _ _ _ second = second
+
+    better : (plain : Plan) (found : Option Plan)
+        → with_tag_in_niche x86_64 cases ≡ found
+        → IsSmallPlan plain
+        → IsSmallPlan (elim found [
+          | some other ↦
+              cond
+                (ltb other.size plain.size
+                  || eqb other.size plain.size
+                    && ltb plain.niche.numbers.size other.niche.numbers.size)
+                other plain
+          | none ↦ plain
+        ])
+    better _ none _ it = it
+    better plain (some other) found it =
+        let (_, _, made) = bind_found (last_best (λ (case : Case). case.size) cases) _ found in
+        let align : other.align ≤ 16 =
+          subst (λ (plan : Plan). plan.align ≤ 16) (only_if_found _ _ made).1 small_align in
+        either _ other plain (λ is_better. (grind_qf only (is_better, it.0), align)) it
+
+    small_arrangement :
+        let it = (arrangement_of x86_64 default_repr variants).extent in
+        IsWithin (room * count + 1) it.size it.align
+    small_arrangement =
+        let valid = tag_size_is_valid x86_64 cases are in
+        let plain = with_tag_in_front x86_64 cases (tag_size x86_64 cases) in
+        let chosen : IsSmallPlan (best_plan x86_64 cases) =
+          either (leb (length (present cases)) 1) _ _ (λ _. with_none)
+            (better plain (with_tag_in_niche x86_64 cases) refl
+              (in_front _ (tag_size_is_power _ valid) (tag_size_is_small _ valid))) in
+        subst (λ rows. IsSmallPlan (best_plan x86_64 (cases_from default_repr 0 rows)))
+          (sym (uncapped_rows variants)) chosen
+
+default_is_valid :
+    (counts : List ℕ) → length counts < 2 ^ 32 → is_valid_repr default_repr counts ≡ true
+default_is_valid counts few =
+    let ordered =
+      all_below_of_forall (length counts) (λ variant. is_order (get_or counts variant 0) [])
+        λ _ _. refl in
+    let tagged = all_below_of_forall (length counts) (has_own_tag default_repr) λ variant inside.
+      all_below_of_forall variant (λ earlier. not (eqb (earlier % 256 ^ 8) (variant % 256 ^ 8)))
+        λ earlier before. grind_qf only (few, inside, before) in
+    and_true (and_true refl ordered) tagged
+
+pub found_each : {A B : Type 0} (f : A → Option B) (P : B → Type 0) (xs : List A)
+    → Each (λ a. (b : B) × (f a ≡ some b) × P b) xs
+    → (all : List B) × (traverse f xs ≡ some all) × Each P all
+found_each _ _ [] _ = ([], refl, λ _ (_, never). absurd (not_none never))
+found_each f P (x ∷ rest) each =
+    let (b, first, holds) = each x (0, refl) in
+    let (later, others, hold) = found_each f P rest (each_rest _ x rest each) in
+    (b ∷ later, rw (first, others), each_cons P b later holds hold)
+
+same_counts :
+    (f : Concrete → Option Layout) (types : List (List Concrete)) {variants : List (List Layout)}
+    → traverse (traverse f) types ≡ some variants
+    → map length types ≡ map length (map (map extent_of) variants)
+same_counts _ [] p = rw (← same_some p)
+same_counts f (row ∷ rest) p =
+    let (own, later, first, others, all) = traversed (traverse f) row rest p in
+    let long : length row ≡ length (map extent_of own) =
+      sym (length-map own extent_of ∙ long_traversed f row first) in
+    rw (all, long, same_counts f rest others)
+
+int_within : (ty : IntTy) → IsWithin 1 (width ty / 8) (min (width ty / 8) 16)
+int_within IntTy.u8 = (omega, omega)
+int_within _ = (omega, omega)
+
+scalar_within : (ty : Ty)
+    → is_some (scalar_layout x86_64 ty) ≡ true
+    → (layout : Layout) × (scalar_layout x86_64 ty ≡ some layout)
+      × IsWithin 1 layout.size layout.align
+scalar_within Ty.unit _ = (unit_layout, refl, (omega, omega))
+scalar_within Ty.bool _ = (bool_layout x86_64, refl, (omega, omega))
+scalar_within (Ty.int ty) _ = (int_layout x86_64 ty, refl, int_within ty)
+scalar_within (Ty.float format) _ =
+    (float_layout x86_64 format, refl, int_within (bits_type format))
+scalar_within (Ty.maybe_nan format) _ =
+    (maybe_nan_layout x86_64 format, refl, int_within (bits_type format))
+scalar_within Ty.raw_pointer _ = (pointer_layout x86_64 0, refl, (omega, omega))
+scalar_within Ty.non_null _ = (pointer_layout x86_64 1, refl, (omega, omega))
+scalar_within _ never = absurd (cc only never)
+
+mod _ (declarations : Declarations) where
+  pub fits_in_more : {height room taller larger : ℕ} {ty : Concrete}
+      → height ≤ taller
+      → room ≤ larger
+      → Fits declarations height room ty
+      → Fits declarations taller larger ty
+  fits_in_more higher wider it = record {
+    at = λ depth deep.
+        let (layout, found, (size, align)) = it.at depth (omega only (higher, deep)) in
+        (layout, found, (omega only (size, wider), align));
+  }
+
+  one_deeper : {height room : ℕ} {ty : Concrete}
+      → ((depth : ℕ)
+          → height ≤ depth
+          → (layout : Layout) × (layout_within declarations (suc depth) ty ≡ some layout)
+            × IsWithin room layout.size layout.align)
+      → Fits declarations height room ty
+  one_deeper {height} {room} {ty} it = record {
+    at = λ depth deep.
+        let earlier : depth ≡ suc (depth - 1) = omega only deep in
+        rw earlier (it (depth - 1) (omega only deep));
+  }
+
+  pub uninit_fits : {height room : ℕ} {ty : Concrete}
+      → Fits declarations height room ty
+      → Fits declarations (height + 1) room (maybe_uninit_of ty)
+  uninit_fits {ty} it = one_deeper λ depth deep.
+      let (layout, found, within) = it.at depth (omega only deep) in
+      (maybe_uninit_layout ty layout, rw found, within)
+
+  mod _ (on_x86 : declarations.target ≡ x86_64) where
+    pub scalar_fits :
+        (ty : Ty) → is_some (scalar_layout x86_64 ty) ≡ true → Fits declarations 0 1 (scalar ty)
+    scalar_fits ty has = one_deeper λ _ _. rw on_x86 (scalar_within ty has)
+
+    is_small : (shape : Shape) (room : ℕ)
+        → room < 2 ^ 32
+        → shape.size ≤ 16 * room
+        → if_small declarations shape ≡ some shape
+    is_small shape room few size =
+        let fits : leb shape.size (max_type_size x86_64) ≡ true = grind_qf only (few, size) in
+        rw (on_x86, fits)
+
+    pub array_fits : {height room : ℕ} {ty : Concrete} (count most : ℕ)
+        → count ≤ most
+        → room * most < 2 ^ 32
+        → Fits declarations height room ty
+        → Fits declarations (height + 1) (room * most) (array_of ty count)
+    array_fits {room} {ty} count most few small it = one_deeper λ depth deep.
+        let (layout, found, (size, align)) = it.at depth (omega only deep) in
+        let shape = array_shape layout count in
+        let within : shape.size ≤ 16 * (room * most) = omega only (mul-le-mul few size) in
+        (aggregate_layout declarations.target (array_of ty count) shape,
+          rw (found, is_small shape (room * most) small within), (within, align))
+
+    pub instance_fits :
+        {height room : ℕ} (id : ℕ) (arguments : GenericArgs) (definition : TypeDefinition)
+        (types : List (List Concrete)) (count : ℕ)
+        → declarations.types id ≡ some definition
+        → definition.repr ≡ default_repr
+        → variants_of declarations (instance_of id arguments) ≡ some types
+        → length types < 2 ^ 32
+        → Each (λ row. Each (Fits declarations height room) row × (length row ≤ count)) types
+        → room * count + 1 < 2 ^ 32
+        → Fits declarations (height + 1) (room * count + 1) (instance_of id arguments)
+    instance_fits {room} id arguments definition types count declared plain has few each small =
+        one_deeper λ depth deep.
+          let field = λ (ty : Concrete). layout_within declarations depth ty in
+          let (variants, laid_out, rows) =
+            found_each (traverse field)
+              (λ row. Each (λ it. IsSmall room (extent_of it)) row × (length row ≤ count)) types
+              λ row member.
+                let (layouts, found, small_fields) =
+                  found_each field (λ it. IsSmall room (extent_of it)) row
+                    λ ty inside.
+                      let (layout, there, within) =
+                        ((each row member).0 ty inside).at depth (omega only deep) in
+                      (layout, there,
+                        ((layout_is_proper declarations on_x86 depth ty layout there).0, within)) in
+                (layouts, found, (small_fields,
+                  omega only (long_traversed field row found, (each row member).1))) in
+          let extents = map (map extent_of) variants in
+          let small_rows =
+            each_map (λ row. Each (IsSmall room) row × (length row ≤ count)) (map extent_of)
+              variants
+              λ row member. (each_map (IsSmall room) extent_of row (rows row member).0,
+                omega only (length-map row extent_of, (rows row member).1)) in
+          let valid = default_is_valid (map length extents) (
+            omega only (few, length-map extents length, length-map variants (map extent_of),
+              long_traversed (traverse field) types laid_out)) in
+          let arranged =
+            plain_arrange_succeeds default_repr types variants (same_counts field types laid_out)
+              (λ row member extent inside. ((small_rows row member).0 extent inside).0)
+              (valid_repr_suits default_repr extents valid) refl declarations on_x86 in
+          let shape = arranged_shape x86_64 default_repr variants in
+          let within = small_arrangement room count extents small_rows in
+          let whole = aggregate_layout declarations.target (instance_of id arguments) shape in
+          (record whole { niche = cond definition.hides_niche no_niche whole.niche },
+            rw (has, declared, laid_out, plain, arranged,
+              is_small shape (room * count + 1) small within.0),
+            within)

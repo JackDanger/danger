@@ -1,0 +1,211 @@
+// Modified by Anthropic, 2026-12-14
+
+//! What can be passed as an address. A host's name is looked up in `/etc/hosts`, and then by DNS.
+
+use core::iter::{Once, once};
+use crate::fs;
+use crate::io::{self, Error, ErrorKind, message};
+use crate::net::dns::Resolver;
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, parse};
+use crate::slice::ToVec;
+use crate::string::String;
+use crate::vec::{IntoIter, Vec};
+
+pub trait ToSocketAddrs {
+    type Iter: Iterator<Item = SocketAddr>;
+
+    #[unconfined]
+    fn to_socket_addrs(&self) -> io::Result<Self::Iter>;
+}
+
+impl ToSocketAddrs for SocketAddr {
+    type Iter = Once<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Once<SocketAddr>> {
+        Ok(once(*self))
+    }
+}
+
+impl ToSocketAddrs for SocketAddrV4 {
+    type Iter = Once<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Once<SocketAddr>> {
+        Ok(once(SocketAddr::V4(*self)))
+    }
+}
+
+impl ToSocketAddrs for SocketAddrV6 {
+    type Iter = Once<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Once<SocketAddr>> {
+        Ok(once(SocketAddr::V6(*self)))
+    }
+}
+
+impl ToSocketAddrs for (IpAddr, u16) {
+    type Iter = Once<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Once<SocketAddr>> {
+        Ok(once(SocketAddr::new(self.0, self.1)))
+    }
+}
+
+impl ToSocketAddrs for (Ipv4Addr, u16) {
+    type Iter = Once<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Once<SocketAddr>> {
+        Ok(once(SocketAddr::new(IpAddr::V4(self.0), self.1)))
+    }
+}
+
+impl ToSocketAddrs for (Ipv6Addr, u16) {
+    type Iter = Once<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Once<SocketAddr>> {
+        Ok(once(SocketAddr::new(IpAddr::V6(self.0), self.1)))
+    }
+}
+
+impl ToSocketAddrs for (&str, u16) {
+    type Iter = IntoIter<SocketAddr>;
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn to_socket_addrs(&self) -> io::Result<IntoIter<SocketAddr>> {
+        look_up(self.0, self.1)
+    }
+}
+
+impl ToSocketAddrs for (String, u16) {
+    type Iter = IntoIter<SocketAddr>;
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn to_socket_addrs(&self) -> io::Result<IntoIter<SocketAddr>> {
+        look_up(self.0.as_str(), self.1)
+    }
+}
+
+impl ToSocketAddrs for &str {
+    type Iter = IntoIter<SocketAddr>;
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn to_socket_addrs(&self) -> io::Result<IntoIter<SocketAddr>> {
+        look_up_with_port(*self)
+    }
+}
+
+impl ToSocketAddrs for String {
+    type Iter = IntoIter<SocketAddr>;
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn to_socket_addrs(&self) -> io::Result<IntoIter<SocketAddr>> {
+        look_up_with_port(self.as_str())
+    }
+}
+
+impl ToSocketAddrs for &[SocketAddr] {
+    type Iter = IntoIter<SocketAddr>;
+
+    #[partial]
+    #[never_panics]
+    fn to_socket_addrs(&self) -> io::Result<IntoIter<SocketAddr>> {
+        Ok(self.to_vec().into_iter())
+    }
+}
+
+impl<A: ToSocketAddrs> ToSocketAddrs for &A {
+    type Iter = A::Iter;
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn to_socket_addrs(&self) -> io::Result<A::Iter> {
+        A::to_socket_addrs(*self)
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn look_up_with_port(text: &str) -> io::Result<IntoIter<SocketAddr>> {
+    if let Some(address) = parse::socket(text) {
+        return Ok(crate::vec![address].into_iter());
+    }
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return Err(Error::with_message(message!(InvalidInput, "invalid socket address")));
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return Err(Error::with_message(message!(InvalidInput, "invalid port value")));
+    };
+    look_up(host, port)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn look_up(host: &str, port: u16) -> io::Result<IntoIter<SocketAddr>> {
+    let mut found = Vec::new();
+    if let Some(ip) = parse::ip(host) {
+        found.push(SocketAddr::new(ip, port));
+    } else {
+        let hosts = read_hosts(host)?;
+        for line in hosts.as_slice().split(|byte| *byte == b'\n') {
+            if let Some(ip) = listed_ip(line, host.as_bytes()) {
+                found.push(SocketAddr::new(ip, port));
+            }
+        }
+    }
+
+    if found.is_empty() {
+        if is_localhost(host) {
+            found.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        } else {
+            found.extend(Resolver::of_system()?.look_up(host)?.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        }
+    }
+    Ok(found.into_iter())
+}
+
+/// The file is in no particular encoding, and a missing one lists no name. `localhost` needs no right to read it.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn read_hosts(host: &str) -> io::Result<Vec<u8>> {
+    match fs::read("/etc/hosts") {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied && is_localhost(host) => Ok(Vec::new()),
+        answer => answer,
+    }
+}
+
+#[partial]
+#[never_panics]
+fn is_localhost(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+}
+
+/// A line of `/etc/hosts` is an address, its names, and perhaps a comment.
+#[partial]
+#[never_panics]
+fn listed_ip(line: &[u8], host: &[u8]) -> Option<IpAddr> {
+    let entry = line.split(|byte| *byte == b'#').next()?;
+    let mut words = entry.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+    let ip = words.next()?;
+    for name in words {
+        if name.eq_ignore_ascii_case(host) {
+            return parse::ip(core::str::from_utf8(ip).ok()?);
+        }
+    }
+    None
+}
+
+pub(super) fn unresolved() -> Error {
+    Error::with_message(message!(InvalidInput, "could not resolve to any addresses"))
+}

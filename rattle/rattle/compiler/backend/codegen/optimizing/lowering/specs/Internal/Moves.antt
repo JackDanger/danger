@@ -1,0 +1,538 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that may use memory, said without MIR. It makes no call.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run
+from Rattle.machine.types use Width
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, meaning, operand, state
+from Rattle.mid.types use Addr, Base, BinOp, Index, Operand as Word
+from Rattle.o3_graph.specs.Meaning use func_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use EveryStep, Leads
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Statements use Facts, Ground, IsAtIn
+from Rattle.o3_tracking.specs.Words use many_bytes
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.to_mid.specs.Internal.Code use Before, IsStart
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesIn, ComputesWhen, GivesIn, World, address_at, can_load, count
+pub from Rattle.to_mid.specs.Internal.Temporaries use is_earlier_address
+from Rattle.to_mid.specs.Internal.Words use bytes_in, whole
+from Rattle.to_mid.types use
+    builder-Builder as Builder, operator-long-Long as Long, value-Piece as Piece,
+    value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, Mem, perm_of
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLanguage.Options use all, any, bind
+from RattleLemmas.Memory use Permission, can_read, can_write, load_bytes
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Advances (old new : Builder) : Type 0 where
+  pub registers : count old ≤ count new
+  pub pieces : IsStart old.pieces new.pieces
+  pub depth : old.depth ≤ new.depth
+
+abbrev pub Allows : (can : Permission → Bool) → Mem → (start size : ℕ) → Type 0
+Allows can memory start size =
+    (start + size < 2 ^ 64) × ((i : ℕ) → i < size → can (perm_of memory (start + i)) ≡ true)
+
+abbrev pub CanRead : World → (start size : ℕ) → Type 0
+CanRead world = Allows can_read world.memory
+
+abbrev pub CanWrite : World → (start size : ℕ) → Type 0
+CanWrite world = Allows can_write world.memory
+
+-- The area is aligned, and free from this depth up.
+pub record HasScratch (ground : Ground) (depth area : ℕ) : Type 0 where
+  pub is_aligned : 0 < area → ground.base % 16 ≡ 0
+  pub is_low : ground.base + area < 2 ^ 47
+  pub is_free : (offset : ℕ)
+      → depth ≤ offset
+      → offset < area
+      → can_write (perm_of (memory_of ground.space ground.held λ _. 0) (ground.base + offset))
+        ≡ true
+
+-- What the code leaves alone: all but its own temporaries, the scratch bytes that it takes, and
+-- what it is to write.
+pub record Spares (old new : Builder) (base area : ℕ) (writes : ℕ → Bool) (May : ℕ → Type 0)
+    (regs : Regs) (bytes : Bytes) (new_regs : Regs) (new_bytes : Bytes) : Type 0 where
+  pub registers : (register : ℕ)
+      → (register < count old) ⊎ (count new ≤ register)
+      → writes register ≡ false
+      → new_regs register ≡ regs register
+  pub memory : (it : ℕ)
+      → (new_bytes it ≡ bytes it)
+        ⊎ ((base + old.depth ≤ it) × (it < base + new.depth) × (it < base + area))
+        ⊎ May it
+  pub are_bytes : AreBytes new_bytes
+
+-- It runs from each state that has what it needs. This is in `Type 0`, so a loop can keep it.
+mod _ (graph : Graph) (ground : Ground) (from to : Code) (Needs : Facts)
+    (Gives : Regs → Bytes → Facts) where
+  abbrev pub Travels : Type 0
+  Travels =
+      ((from ≡ to)
+        × ((regs : Regs) (bytes : Bytes)
+            → AreBytes bytes
+            → Needs regs bytes
+            → Gives regs bytes regs bytes))
+      ⊎ ((regs : Regs) (bytes : Bytes)
+          → AreBytes bytes
+          → Needs regs bytes
+          → EveryStep
+              (Leads ground.space (meaning (MidGraph.graph (func_of graph))) ground.held
+                (IsAtIn ground.base to (Gives regs bytes)))
+              ((meaning (MidGraph.graph (func_of graph))).act (state from regs ground.base)
+                (memory_of ground.space ground.held bytes)))
+
+abbrev pub world_at : Graph → Ground → List Piece → Bytes → World
+world_at graph ground pieces bytes = record {
+  area = ground.base;
+  room = graph.area;
+  memory = memory_of ground.space ground.held bytes;
+  pieces = pieces;
+  symbols = graph.symbols;
+}
+
+abbrev pub with_bytes : World → Bytes → World
+with_bytes world bytes = record world { memory.at = bytes }
+
+-- `writes` may depend on the table of pieces.
+pub record Moves (old new : Builder) (writes : List Piece → ℕ → Bool)
+    (May : World → Regs → ℕ → Type 0) (Needs : World → Regs → Type 0)
+    (Gives : World → Regs → (new_regs : Regs) (new_bytes : Bytes) → Type 0) : Type 0 where
+  pub advances : Advances old new
+  pub back : (graph : Graph) (to : Code)
+      → Before graph new to
+      → (from : Code) × Before graph old from
+        × ((ground : Ground) (pieces : List Piece)
+            → IsStart new.pieces pieces
+            → HasScratch ground old.depth graph.area
+            → Travels graph ground from to
+                (λ regs bytes. Needs (world_at graph ground pieces bytes) regs)
+                λ regs bytes new_regs new_bytes.
+                  let world = world_at graph ground pieces bytes in
+                  Spares old new ground.base graph.area
+                    (writes pieces)
+                    (May world regs)
+                    regs bytes new_regs new_bytes
+                  × Gives world regs new_regs new_bytes)
+
+abbrev pub nothing : List Piece → ℕ → Bool
+nothing _ _ = false
+
+abbrev pub Nowhere : World → Regs → ℕ → Type 0
+Nowhere _ _ _ = ⊥
+
+-- ## Values
+
+abbrev pub piece_of : Piece → Homes.Piece
+piece_of it = record { offset = it.offset; size = it.size; register = it.reg.id }
+
+abbrev pub pieces_from : (table : List Piece) → Value → List Homes.Piece
+pieces_from table value = elim value.source [
+  | Source.Pieces run ↦ map piece_of (rows table run)
+  | _ ↦ []
+]
+
+mod _ (builder : Builder) where
+  abbrev pub pieces_in : Value → List Homes.Piece
+  pieces_in = pieces_from builder.pieces
+
+  -- It names only registers and pieces that exist.
+  abbrev pub IsKnown : Value → Type 0
+  IsKnown value = elim value.source [
+    | Source.Bits _ ↦ Unit
+    | Source.Pieces run ↦
+        (run.first + run.len ≤ length builder.pieces)
+        × ((i : ℕ) (it : Homes.Piece)
+            → get_elem? (pieces_in value) i ≡ some it
+            → it.register < count builder)
+    | Source.Memory start ↦ is_earlier_address (count builder) start ≡ true
+  ]
+
+  -- It may be a local's home.
+  abbrev pub IsValue : Value → Type 0
+  IsValue value = elim value.source [
+    | Source.Bits bits ↦ bits < 2 ^ 64
+    | Source.Pieces run ↦
+        (run.first + run.len ≤ length builder.pieces)
+        × (all (λ (it : Homes.Piece). ltb it.register (count builder)) (pieces_in value) ≡ true)
+        × Homes.AreApart (pieces_in value)
+    | Source.Memory start ↦ is_earlier_address (count builder) start ≡ true
+  ]
+
+abbrev pub AreOrdered : List Homes.Piece → Type 0
+AreOrdered pieces =
+    (i j : ℕ) (a b : Homes.Piece)
+    → get_elem? pieces i ≡ some a
+    → get_elem? pieces j ≡ some b
+    → i < j
+    → a.offset + a.size ≤ b.offset
+
+mod _ (world : World) (regs : Regs) where
+  abbrev pub start_of : Value → Option ℕ
+  start_of value = elim value.source [
+    | Source.Memory start ↦ some (address_at world regs start + value.start)
+    | _ ↦ none
+  ]
+
+  abbrev pub byte_of : Value → (i : ℕ) → Option ℕ
+  byte_of value i = elim value.source [
+    | Source.Bits bits ↦ some (word_bytes bits (value.start + i))
+    | Source.Pieces _ ↦ Homes.piece_byte (pieces_from world.pieces value) regs (value.start + i)
+    | Source.Memory start ↦ some (world.memory.at (address_at world regs start + value.start + i))
+  ]
+
+  abbrev pub IsReadable : Value → Type 0
+  IsReadable value = elim value.source [
+    | Source.Bits bits ↦ bits < 2 ^ 64
+    | Source.Pieces _ ↦
+        Homes.AreClean (pieces_from world.pieces value) regs
+        × AreOrdered (pieces_from world.pieces value)
+    | Source.Memory start ↦
+        CanRead world (address_at world regs start + value.start) value.size
+        × AreBytes world.memory.at
+  ]
+
+  -- These are the value's bytes, wherever it has one.
+  pub record Matches (value : Value) (actual : ℕ → ℕ) : Type 0 where
+    pub each : (i n : ℕ) → i < value.size → byte_of value i ≡ some n → actual i ≡ n
+
+  pub record IsWordOf (value : Value) (word : ℕ) : Type 0 where
+    pub is_clean : word < 256 ^ value.size
+    pub matches : Matches value (word_bytes word)
+
+  pub record IsLongOf (value : Value) (low high : ℕ) : Type 0 where
+    pub are_words : (low < 2 ^ 64) × (high < 2 ^ 64)
+    pub is_clean : low + 2 ^ 64 * high < 256 ^ value.size
+    pub matches : Matches value (word_bytes (low + 2 ^ 64 * high))
+
+  -- As far as the words go.
+  abbrev pub AreWordsOf : Value → (words : List ℕ) → Type 0
+  AreWordsOf value words =
+      (i n : ℕ)
+      → (i < value.size) × (i < 8 * length words)
+      → byte_of value i ≡ some n
+      → many_bytes words i ≡ n
+
+  pub record IsMadeOf (value : Value) (words : List Word) : Type 0 where
+    pub is_readable : all (λ word. ltb (operand regs word) (2 ^ 64)) words ≡ true → IsReadable value
+    pub bytes : (i : ℕ)
+        → byte_of value i
+          ≡ bind (get_elem? words (i / 8)) λ word. some (word_bytes (operand regs word) (i % 8))
+
+pub record IsJoinedFrom (old : Builder) (words : List Word) (result : Value) (world : World)
+    (regs : Regs) : Type 0 where
+  pub in_registers : start_of world regs result ≡ none
+  pub each : (i : ℕ) (it : Homes.Piece)
+      → get_elem? (pieces_from world.pieces result) i ≡ some it
+      → (it.size ≡ 8)
+        × (it.offset ≡ 8 * i)
+        × ((get_elem? words i ≡ some (Word.Reg (record { id = it.register })))
+            ⊎ (count old ≤ it.register))
+
+-- ## Addresses
+
+abbrev pub is_in_area : Addr → Bool
+is_in_area address = elim address.base [ Base.Area ↦ true | Base.Reg _ ↦ false ]
+
+abbrev pub can_displace : ℤ → (bytes : ℕ) → Bool
+can_displace (pos disp) bytes = ltb (disp + bytes) (2 ^ 31)
+can_displace (negsuc _) _ = false
+
+-- The address that is this much further is still said from the area's start.
+abbrev pub stays_in_area : Addr → (bytes : ℕ) → Bool
+stays_in_area address bytes = is_in_area address && can_displace address.disp bytes
+
+abbrev pub KeepsBase : (address result : Addr) → Type 0
+KeepsBase address result = address.index ≡ Index.None → is_in_area result ≡ is_in_area address
+
+abbrev pub AreDisjoint : (first second size other_size : ℕ) → Type 0
+AreDisjoint first second size other_size = (first + size ≤ second) ⊎ (second + other_size ≤ first)
+
+-- A copy between the area and other memory takes the two to be apart.
+abbrev pub CanCopy : World → Regs → Value → (to : Addr) → Type 0
+CanCopy world regs value to = elim value.source [
+  | Source.Memory start ↦
+      (is_in_area to ≡ stays_in_area start value.start)
+      ⊎ AreDisjoint (address_at world regs start + value.start) (address_at world regs to)
+          value.size value.size
+  | _ ↦ Unit
+]
+
+abbrev pub LiesApart : World → Regs → Value → (start : ℕ) → Type 0
+LiesApart world regs value start =
+    (from : ℕ)
+    → start_of world regs value ≡ some from
+    → AreDisjoint from start value.size value.size
+
+abbrev pub padded : (size : ℕ) → ℕ
+padded size = (size + 7) / 8 * 8
+
+-- Bytes of the area that the code has taken.
+pub record IsScratch (old new : Builder) (world : World) (start size : ℕ) : Type 0 where
+  pub is_above : world.area + old.depth ≤ start
+  pub is_below : (start + size ≤ world.area + new.depth) × (start + size ≤ world.area + world.room)
+  pub is_aligned : start % 8 ≡ 0
+  pub can_write : CanWrite world start size
+
+pub record IsReserved (old new : Builder) (size : ℕ) (result : Addr) : Type 0 where
+  pub start : ℕ
+  pub is_at : result ≡ record { base = Base.Area; index = Index.None; disp = pos start }
+  pub is_above : old.depth ≤ start
+  pub is_below : (start + padded size ≤ new.depth) × (new.depth ≤ new.graph.area)
+  pub is_aligned : (start % 8 ≡ 0) × (16 ≤ size → start % 16 ≡ 0)
+  pub is_small : start < 2 ^ 31
+
+-- The value is a whole run of pieces.
+pub record IsInPieces (size : ℕ) (value : Value) : Type 0 where
+  pub has_size : value.size ≡ size
+  pub is_at_start : value.start ≡ 0
+  pub run : Run
+  pub is_run : value.source ≡ Source.Pieces run
+
+mod _ (old new : Builder) where
+  abbrev pub AddressesIn : Addr → (value : World → Regs → ℕ) → Type 0
+  AddressesIn address value =
+      ComputesIn old new (λ _ _. true)
+        λ world regs. address_at world regs address ≡ value world regs % 2 ^ 64
+
+  abbrev pub Advanced : Addr → (bytes : ℕ) (result : Addr) → Type 0
+  Advanced address bytes result =
+      (is_in_area result ≡ stays_in_area address bytes)
+      × AddressesIn result λ world regs. address_at world regs address + bytes
+
+  abbrev pub LoadsWord : (pointer : Word) (offset : ℤ) (result : Word) → Type 0
+  LoadsWord pointer offset result =
+      GivesIn old new result
+        (λ world regs. can_load world regs 8 (displace (operand regs pointer) offset))
+        λ world regs. load_bytes world.memory.at 8 (displace (operand regs pointer) offset)
+
+  abbrev pub LoadsBits : Width → (pointer : Word) (offset : ℤ) (result : Word) → Type 0
+  LoadsBits width pointer offset result =
+      GivesIn old new result
+        (λ world regs.
+          can_load world regs (bytes_in width) (displace (operand regs pointer) offset))
+        λ world regs.
+          load_bytes world.memory.at (bytes_in width) (displace (operand regs pointer) offset)
+
+  -- Two to the power of a byte.
+  abbrev pub LoadsPower : (pointer : Word) (offset : ℤ) (result : Word) → Type 0
+  LoadsPower pointer offset result =
+      ComputesWhen old new
+        (λ world regs. can_load world regs 1 (displace (operand regs pointer) offset) ≡ true)
+        λ world regs.
+          operand regs result
+          ≡ whole BinOp.Shl 1
+              (load_bytes world.memory.at 1 (displace (operand regs pointer) offset))
+
+  abbrev pub Numbers : Symbol → (number : ℕ) → Type 0
+  Numbers symbol number =
+      ComputesWhen old new (λ _ _. Unit)
+        λ world _. (0 < number) × (get_elem? world.symbols (number - 1) ≡ some symbol)
+
+  abbrev pub PointsTo : Symbol → (result : Word) → Type 0
+  PointsTo symbol result =
+      ComputesWhen old new (λ _ _. Unit)
+        λ world regs.
+          (number : ℕ) × ((0 < number) × (get_elem? world.symbols (number - 1) ≡ some symbol))
+          × (operand regs result ≡ world.memory.space.symbol number % 2 ^ 64)
+
+  abbrev pub Joins : List Word → (size : ℕ) → Value → Type 0
+  Joins words size result =
+      IsInPieces size result
+      × ComputesWhen old new (λ _ _. Unit)
+          λ world regs. IsMadeOf world regs result words × IsJoinedFrom old words result world regs
+
+  abbrev pub Reads : Value → (result : Word) → Type 0
+  Reads value result =
+      ComputesWhen old new (λ world regs. IsReadable world regs value)
+        λ world regs.
+          IsReadable world regs value
+          → value.size ≤ 8
+          → IsWordOf world regs value (operand regs result)
+
+  abbrev pub ReadsLong : Value → (result : Long) → Type 0
+  ReadsLong value result =
+      ComputesWhen old new (λ world regs. IsReadable world regs value)
+        λ world regs.
+          IsReadable world regs value
+          → value.size ≤ 16
+          → IsLongOf world regs value (operand regs result.low) (operand regs result.high)
+
+  abbrev pub ReadsWords : Value → (results : List Word) → Type 0
+  ReadsWords value results =
+      ComputesWhen old new (λ world regs. IsReadable world regs value)
+        λ world regs.
+          IsReadable world regs value → AreWordsOf world regs value (map (operand regs) results)
+
+  abbrev pub Reserves : (size : ℕ) (result : Addr) → Type 0
+  Reserves size result =
+      ((is_in_area result ≡ true) × (result.index ≡ Index.None))
+      × Moves old new nothing Nowhere (λ _ _. Unit)
+          λ world regs new_regs new_bytes.
+            ((new_regs ≡ regs) × (new_bytes ≡ world.memory.at))
+            × (0 < size → IsScratch old new world (address_at world regs result) (padded size))
+            × (16 ≤ size → address_at world regs result % 16 ≡ 0)
+
+  -- It changes only the registers and the scratch bytes that it takes.
+  abbrev pub Scribbles : Type 0
+  Scribbles = Moves old new nothing Nowhere (λ _ _. Unit) λ _ _ _ _. Unit
+
+  abbrev pub StoresWhen : (Also : World → Regs → Type 0) (to : Addr) → Value → Type 0
+  StoresWhen Also to value =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing
+          (λ world regs it. in_range (range (address_at world regs to) value.size) it ≡ true)
+          (λ world regs.
+            IsReadable world regs value
+            × CanWrite world (address_at world regs to) value.size
+            × Also world regs)
+          λ world regs _ new_bytes.
+            Matches world regs value λ i. new_bytes (address_at world regs to + i)
+
+  abbrev pub Stores : (to : Addr) → Value → Type 0
+  Stores to value = StoresWhen (λ world regs. CanCopy world regs value to) to value
+
+  abbrev pub StoresApart : (to : Addr) → Value → Type 0
+  StoresApart to value =
+      StoresWhen (λ world regs. LiesApart world regs value (address_at world regs to)) to value
+
+  -- It may write the bytes up to the end of the value's last word.
+  abbrev pub StoresWhole : (to : Addr) → Value → Type 0
+  StoresWhole to value =
+      (0 < value.size) × (value.size ≤ 16)
+      → (new.depth ≡ old.depth)
+        × Moves old new nothing
+            (λ world regs it.
+              in_range (range (address_at world regs to) (padded value.size)) it ≡ true)
+            (λ world regs.
+              IsReadable world regs value
+              × CanWrite world (address_at world regs to) (padded value.size))
+            λ world regs _ new_bytes.
+              Matches world regs value λ i. new_bytes (address_at world regs to + i)
+
+  abbrev pub Spills : Value → (result : Addr) → Type 0
+  Spills value result =
+      (is_earlier_address (count new) result ≡ true)
+      × Moves old new nothing Nowhere (λ world regs. IsReadable world regs value)
+          λ world regs new_regs new_bytes.
+            let start = address_at world new_regs result in
+            ((start_of world regs value ≡ some start)
+              ⊎ ((0 < world.room) × IsScratch old new world start (padded value.size)))
+            × Matches world regs value λ i. new_bytes (start + i)
+
+-- ## Assignments
+
+abbrev pub Part : Type 0
+Part = (offset : ℕ) × Value
+
+abbrev pub is_part_of : Value → (table : List Piece) (register : ℕ) → Bool
+is_part_of home table register =
+    any (λ (it : Homes.Piece). eqb it.register register) (pieces_from table home)
+
+abbrev pub mentions : Addr → (register : ℕ) → Bool
+mentions address register =
+    elim address.base [ Base.Area ↦ false | Base.Reg base ↦ eqb base.id register ]
+    || elim address.index [ Index.None ↦ false | Index.Scaled index _ ↦ eqb index.id register ]
+
+mod _ (world : World) (regs : Regs) (home : Value) where
+  -- A part uses a register of the home only for a piece that stays where it is.
+  abbrev pub SparesPiece : Homes.Piece → Part → Type 0
+  SparesPiece own (offset, value) = elim value.source [
+    | Source.Memory start ↦ mentions start own.register ≡ false
+    | _ ↦
+        (i : ℕ) (it : Homes.Piece)
+        → get_elem? (pieces_from world.pieces value) i ≡ some it
+        → it.register ≡ own.register
+        → (it.size ≡ own.size) × (it.offset + offset ≡ own.offset + value.start)
+  ]
+
+  abbrev pub IsInPlace : (start : ℕ) → Part → Type 0
+  IsInPlace start (offset, value) =
+      (start_of world regs value ≡ some (start + offset))
+      × ((to from : Addr)
+          → home.source ≡ Source.Memory to
+          → value.source ≡ Source.Memory from
+          → stays_in_area to offset ≡ stays_in_area from value.start)
+
+  -- A part in memory is apart from the home, or is already in its place there.
+  abbrev pub SparesBytes : (start : ℕ) → Part → Type 0
+  SparesBytes start (offset, value) =
+      IsInPlace start (offset, value)
+      ⊎ ((from : ℕ)
+          → start_of world regs value ≡ some from
+          → AreDisjoint from start value.size home.size)
+
+  pub record CanAssign (parts : List Part) : Type 0 where
+    pub is_whole : home.start ≡ 0
+    pub are_apart : Homes.AreApart (pieces_from world.pieces home)
+    pub can_write :
+        (start : ℕ) → start_of world regs home ≡ some start → CanWrite world start home.size
+    pub each : (k : ℕ) (part : Part)
+        → get_elem? parts k ≡ some part
+        → IsReadable world regs part.1
+          × (part.0 + part.1.size ≤ home.size)
+          × ((i : ℕ) (own : Homes.Piece)
+              → get_elem? (pieces_from world.pieces home) i ≡ some own
+              → SparesPiece own part)
+          × ((start : ℕ) → start_of world regs home ≡ some start → SparesBytes start part)
+    pub are_disjoint : (i j : ℕ) (a b : Part)
+        → get_elem? parts i ≡ some a
+        → get_elem? parts j ≡ some b
+        → i < j
+        → overlap (range a.0 a.1.size) (range b.0 b.1.size) ≡ false
+
+  pub record IsAssigned (parts : List Part) (new_regs : Regs) (new_bytes : Bytes) : Type 0 where
+    pub are_clean : Homes.AreClean (pieces_from world.pieces home) new_regs
+    pub same_start : start_of (with_bytes world new_bytes) new_regs home ≡ start_of world regs home
+    pub each : (k : ℕ) (part : Part) (i n found : ℕ)
+        → get_elem? parts k ≡ some part
+        → i < part.1.size
+        → byte_of world regs part.1 i ≡ some n
+        → byte_of (with_bytes world new_bytes) new_regs home (part.0 + i) ≡ some found
+        → found ≡ n
+
+abbrev pub Assigns : (old new : Builder) (home : Value) → List Part → Type 0
+Assigns old new home parts =
+    (new.depth ≡ old.depth)
+    × Moves old new (is_part_of home)
+        (λ world regs it.
+          (start : ℕ) × (start_of world regs home ≡ some start)
+          × (in_range (range start home.size) it ≡ true))
+        (λ world regs. CanAssign world regs home parts)
+        λ world regs. IsAssigned world regs home parts
+
+abbrev pub AssignsWhen :
+    (Also : World → Regs → Type 0) (old new : Builder) (home : Value) → List Part → Type 0
+AssignsWhen Also old new home parts =
+    (new.depth ≡ old.depth)
+    × Moves old new (is_part_of home)
+        (λ world regs it.
+          (start : ℕ) × (start_of world regs home ≡ some start)
+          × (in_range (range start home.size) it ≡ true))
+        (λ world regs. CanAssign world regs home parts × Also world regs)
+        λ world regs. IsAssigned world regs home parts
+
+abbrev pub IsOutside : (home value : Value) → World → Regs → Type 0
+IsOutside home value world regs =
+    (start : ℕ) → start_of world regs home ≡ some start → LiesApart world regs value start
+
+abbrev pub AssignsApart : (old new : Builder) (home value : Value) → Type 0
+AssignsApart old new home value = AssignsWhen (IsOutside home value) old new home [ (0, value) ]

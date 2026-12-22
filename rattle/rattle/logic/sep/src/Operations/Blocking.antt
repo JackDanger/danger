@@ -1,0 +1,543 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for a futex. `Ledger.antt` has the ghost steps on obligations.
+--
+-- Code that isn't total waits freely while it owes nothing. Otherwise code sleeps only on a promise, and only
+-- below the level of all that it owes itself. A parent makes a promise for a new thread with
+-- `make_promise` on the child's obligations, which `spawn_rule` lends it.
+mod Blocking {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use
+    Assertion, Objective, Resources, emp, seen, upd, ◌-∗◌, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, ◌or◌
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Views use ⊆_trans, ◌⊆◌
+from RattleDenotation.Operations use on_world, wait, wake
+from RattleLanguage.Options use without
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use History, View, after_wake, join
+from RattleMachine.Machine use awaken
+from RattleMachine.World use Sleeper, World, perform, skips_nothing_fenced
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, assume, done, undefined, ◌>>◌ as and_after
+from RattleSep.Milestones {𝓁} use nothing_visible
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Atomics {𝓁} use OpenWord
+from RattleSep.Operations.Ledger {𝓁} use
+    expects_wake, may_sleep_on, obligations_objective, will_wake_objective
+from RattleSep.Operations.Requests {𝓁} use acts_anyhow, acts_freshly, requesting
+from RattleSep.Proofs.Waking use after_waking, rising_adds_none, waking_adds_none, waking_everyone
+from RattleSep.Quantifiers use for_all_facts
+from RattleSep.Rule {𝓁} use replies
+from RattleSep.Script {𝓁} use without_world, ◌▸◌
+from RattleSep.State.Messages {𝓁} use Position
+from RattleSep.State.Sleep {𝓁} use
+    all_awake, below_precedes, fall_asleep, fewer_sleepers, get_up, ticket_objective
+from RattleSep.State.Steps {𝓁} use despite_update
+from RattleSep.State.Wait {𝓁} use
+    AreNumbers, futex_read, heap_after_wake, heap_wait, number_in, wait_defined, wait_step
+from RattleSep.Triple {𝓁} use trigger_rule
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, applied, assoc, assoc', assuming, at_join, at_split, both_objective,
+    comm, emp_objective, forget, from_view, itself, mono, same, second, to_view, unchanged, under,
+    ⊆_left, ⊆_refl, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right, or_objective, seen_at
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each_beside, give, there_is
+from RattleSpecs.Proofs.SepRule {𝓁} use acts_mono
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    basic, begin, by, cases, entailed, exact, finish, framed, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Fold use Allows, may_deadlock
+from RattleTriples.Memory {𝓁} use Machine, Sleep, obligations, word_at
+from RattleTriples.Obligations use Futex, IsBelow, Obligation, PrecedesAll
+from RattleTriples.Rule {𝓁} use
+    AllowsResting, Claim, Logic, Reply, acts, dozes, may_sleep, on_waking, performs
+from RattleTriples.State {𝓁} use heap_state, machine_state, setbacks_left
+from RattleTriples.State.Counting use is_thread
+from RattleTriples.State.Ledger {𝓁} use ledger, will_wake
+from RattleTriples.State.Sleep {𝓁} use sleep_state, ticket
+from RattleTriples.State.Trace {𝓁} use trace_state
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub result_of : {A : Type 0} {x y : A} → ◌≡◌ {A = Result A} (done x) (done y) → x ≡ y
+result_of {A} {x} e = ap {B = A} (λ (r : Result A). elim r [ done a ↦ a | _ ↦ x ]) e
+
+pub assumed_is_defined :
+    {A : Type 0} (b : Bool) (x : A) → ¬ (and_after (assume b) (done x) ≡ undefined)
+assumed_is_defined true x e = cc
+assumed_is_defined false x e = cc
+
+pub wakers_see_more : (me : ThreadId) (address : ℕ) (w : World) (a : ℕ)
+    → w.history.woken a ⊆ (after_wake me address w.history).woken a
+wakers_see_more me address w a =
+    elim (eqb a address)
+      as (λ b.
+        w.history.woken a
+        ⊆ cond b (join (w.history.views me) (w.history.woken a)) (w.history.woken a)) [
+          | true ↦ ⊆_right (w.history.views me) (w.history.woken a)
+          | false ↦ ⊆_refl
+        ]
+
+pub waker_is_seen : (me : ThreadId) (address : ℕ) (w : World)
+    → w.history.views me ⊆ (after_wake me address w.history).woken address
+waker_is_seen me address w =
+    let here : true ≡ eqb address address = grind in
+    subst
+      (λ b.
+        w.history.views me
+        ⊆ cond b (join (w.history.views me) (w.history.woken address)) (w.history.woken address))
+      here (⊆_left (w.history.views me) (w.history.woken address))
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  pub record HasLedger : Type (𝓁 + 2) where
+    pub steps : (P Q : Assertion) → Update ledger P Q → Update L.world P Q
+
+  -- How a thread with P, at any view V, gets a futex's word out of the world and puts it back.
+  pub record WaitAccessor (p : Pointer) (P Q : Assertion) : Type (𝓁 + 2) where
+    pub Rest : (V : View) → OpenWord → Assertion
+    pub opens : (V : View)
+        → Update L.world (L.outer ∗ P at V) (
+            exists λ (x : OpenWord).
+              given
+                (x.start ⊆ V × AreNumbers x.messages)
+                (word_at p 4 x.start x.messages at x.view ∗ Rest V x))
+    pub closes : (V W : View) (x : OpenWord)
+        → V ⊆ W
+        → Update L.world
+            (word_at p 4 x.start x.messages at join x.view W ∗ Rest V x)
+            (L.outer ∗ Q at W)
+
+  -- If the wait can read `expected`, then Φ holds of what wakers have seen.
+  abbrev pub IfExpected : {p : Pointer} {P Q : Assertion}
+      → WaitAccessor p P Q
+      → (expected : ℕ) (Φ : View → Assertion) → Type (𝓁 + 1)
+  IfExpected a expected Φ =
+      (V woken : View) (x : OpenWord) (position : Position (join V woken) x.messages)
+      → number_in position.found ≡ some expected
+      → a.Rest V x ⊢ Φ woken
+
+  abbrev pub WillBeWoken :
+      {p : Pointer} {P Q : Assertion} → WaitAccessor p P Q → (expected : ℕ) → Futex → Type (𝓁 + 1)
+  WillBeWoken a expected f = IfExpected a expected (expects_wake f)
+
+  -- ---- Waiting
+
+  abbrev fallen : ThreadId → Pointer → (has_timeout : Bool) → World → List Sleeper
+  fallen me p has_timeout w =
+      record { thread = me; address = p.address; has_timeout = has_timeout } ∷ w.sleepers
+
+  rising : (me : ThreadId) (F A B : Assertion)
+      → ((w : World)
+          → Update L.world
+              (sleep_state w.sleepers w.history.woken ∗ A)
+              (sleep_state (without (is_thread me) w.sleepers) w.history.woken ∗ B))
+      → F ∗ A ⊢ on_waking me (F ∗ B)
+  unfolding machine_state
+  rising me F A B step = for_all λ s.
+      let risen : Update L.world (L.outer ∗ machine_state s.0 s.1 ∗ F ∗ A)
+          (L.outer ∗ machine_state (awaken me s.0) s.1 ∗ F ∗ B) =
+        by do
+          begin [ "outer", "state", "frame", "mine" ]
+          have [ "state" ] [ "heap", "sleepers", "rest" ] itself
+          update [ "sleepers", "mine" ] [ "sleepers", "mine" ] (step s.0)
+          have [ "heap", "sleepers", "rest" ] [ "state" ] itself
+          finish [ "outer", "state", "frame", "mine" ] itself
+      in assuming _ _ _
+        (comm _ _ ⨾ assoc _ _ _ ⨾ assoc _ _ _ ⨾ risen.it ⨾ under (assoc' _ _ _ ⨾ assoc' _ _ _))
+
+  no_longer_listed : (me : ThreadId) (w : World) (A : Assertion)
+      → Update L.world
+          (sleep_state w.sleepers w.history.woken ∗ A)
+          (sleep_state (without (is_thread me) w.sleepers) w.history.woken ∗ A)
+  no_longer_listed me w A = record {
+    it = framed A (
+        fewer_sleepers w.sleepers (without (is_thread me) w.sleepers) w.history.woken
+          w.history.woken (rising_adds_none me w.sleepers) λ _. ⊆_refl);
+  }
+
+  mod _ {p : Pointer} {P Q : Assertion} (a : WaitAccessor p P Q) (expected : ℕ) where
+    mod _ (c : Claim) (has_timeout : Bool) where
+      abbrev waited : World → (held : ℕ) → History → Unit {0} × World
+      waited w held h = (tt,
+          record w {
+            history = h;
+            sleepers = cond (eqb held expected) (fallen c.thread p has_timeout w) w.sleepers;
+          })
+
+      reads_word : (w : World) (x : OpenWord) (age : ℕ)
+          → x.start ⊆ w.history.views c.thread × AreNumbers x.messages
+          → heap_state w.memory w.history ∗ word_at p 4 x.start x.messages at x.view
+            ⊢ upd (
+                wait_step
+                  (waited w)
+                  c.thread p age w x.start x.view x.messages
+                  (perform D.target c.thread (wait p expected has_timeout) age w))
+      reads_word w x age facts =
+          elim (skips_nothing_fenced w p 4 age)
+            as (λ b.
+              heap_state w.memory w.history ∗ word_at p 4 x.start x.messages at x.view
+              ⊢ upd (
+                  wait_step (waited w) c.thread p age w x.start x.view x.messages
+                    (and_after (assume b) (futex_read (waited w) c.thread p age w)))) [
+                      | true ↦ without_world (
+                          heap_wait (waited w) c.thread p age w x.start x.view x.messages facts.0
+                            facts.1)
+                      | false ↦ forget ⨾ unchanged
+                    ]
+
+      wait_with : (Awake Asleep : Assertion)
+          → Objective Awake
+          → Objective Asleep
+          → ((w : World) (x : OpenWord)
+                (position : Position
+                  (join (w.history.views c.thread) (w.history.woken p.address))
+                  x.messages)
+              → number_in position.found ≡ some expected
+              → Update L.world
+                  (sleep_state w.sleepers w.history.woken
+                    ∗ Awake
+                    ∗ a.Rest (w.history.views c.thread) x)
+                  (sleep_state (fallen c.thread p has_timeout w) w.history.woken
+                    ∗ Asleep
+                    ∗ a.Rest (w.history.views c.thread) x))
+          → P ∗ Awake ⊢ acts c (wait p expected has_timeout) λ _. Q ∗ (Awake or Asleep)
+      unfolding machine_state
+      wait_with Awake Asleep awake asleep falls =
+          acts_anyhow c _ (wait p expected has_timeout) _ λ w n.
+            let V = w.history.views c.thread in
+            let opened : Update L.world (L.outer ∗ machine_state w n ∗ (P ∗ Awake) at V) (
+                L.world
+                -∗ replies c.thread (wait p expected has_timeout) w n λ _. Q ∗ (Awake or Asleep)) =
+              by do
+                begin [ "outer", "state", "mine" ]
+                have [ "mine" ] [ "p", "mine" ] (at_split _ _ _ ⨾ mono itself (from_view _ awake))
+                update [ "outer", "p" ] [ "word" ] (a.opens V)
+                x ← obtain "word" itself
+                facts ← obtain "word" itself
+                have [ "word" ] [ "word", "rest" ] itself
+                have [ "state" ] [ "heap", "state" ] itself
+                safe ← learn [ "heap", "word" ] (
+                    for_all_facts
+                      (λ age. ¬ (
+                        perform D.target c.thread (wait p expected has_timeout) age w ≡ undefined))
+                      (λ _. hlevel)
+                      λ age. despite_update _ (
+                        reads_word w x age facts
+                        ⨾ under
+                            (wait_defined (waited w) c.thread p age w x.start x.view x.messages _)))
+                finish [ "heap", "word", "rest", "mine", "state" ] (
+                    assuming _ _ _ (
+                      comm _ _
+                      ⨾ choosing _ safe (
+                          for_all
+                            λ r. (replied w n x facts r).it ⨾ under (assoc' _ _ _ ⨾ assoc' _ _ _))))
+            in assoc _ _ _ ⨾ assoc _ _ _ ⨾ opened.it ⨾ under (comm _ _ ⨾ applied _)
+        where
+          either_way :
+              (w : World) (x : OpenWord)
+              (position : Position
+                (join (w.history.views c.thread) (w.history.woken p.address))
+                x.messages)
+              (sleeps : Bool)
+              → (sleeps ≡ true → number_in position.found ≡ some expected)
+              → Update L.world
+                  (sleep_state w.sleepers w.history.woken
+                    ∗ Awake
+                    ∗ a.Rest (w.history.views c.thread) x)
+                  (sleep_state
+                      (cond sleeps (fallen c.thread p has_timeout w) w.sleepers)
+                      w.history.woken
+                    ∗ (Awake or Asleep)
+                    ∗ a.Rest (w.history.views c.thread) x)
+          either_way w x position false read = entailed (mono itself (mono (on_left _) itself))
+          either_way w x position true read =
+              falls w x position (read refl) ▸ entailed (mono itself (mono (on_right _) itself))
+
+          replied : (w : World) (n : ℕ) (x : OpenWord)
+              → x.start ⊆ w.history.views c.thread × AreNumbers x.messages
+              → (r : Reply c.thread (wait p expected has_timeout) w)
+              → Update L.world
+                  (heap_state w.memory w.history
+                    ∗ word_at p 4 x.start x.messages at x.view
+                    ∗ a.Rest (w.history.views c.thread) x
+                    ∗ Awake
+                    ∗ sleep_state w.sleepers w.history.woken
+                    ∗ trace_state w.trace
+                    ∗ setbacks_left n)
+                  (L.outer
+                    ∗ machine_state r.after n
+                    ∗ (Q ∗ (Awake or Asleep)) at r.after.history.views c.thread)
+          replied w n x facts r = by do
+            begin [ "heap", "word", "rest", "mine", "sleepers", "log", "setbacks" ]
+            update [ "heap", "word" ] [ "heap" ] (basic (reads_word w x r.choice facts))
+            z ← obtain "heap" (
+                along (wait_step (waited w) c.thread p r.choice w x.start x.view x.messages)
+                  r.performed)
+            let how = z.0
+            let after = (waited w how.held how.history).1
+            let is_after : after ≡ r.after = λ i. (z.1 i).1
+            let V = w.history.views c.thread
+            let W = how.history.views c.thread
+            have [ "heap" ] [ "heap", "word" ] itself
+            update [ "sleepers", "mine", "rest" ] [ "sleepers", "mine", "rest" ] (
+                either_way w x how.position (eqb how.held expected) λ sleeps.
+                  let equal : how.held ≡ expected = grind only sleeps in
+                  how.was_read ∙ ap some equal)
+            have [ "sleepers" ] [ "sleepers" ] (along (sleep_state after.sleepers) how.woken)
+            update [ "word", "rest" ] [ "outer", "q" ] (
+                a.closes V W x
+                  (subst (λ (v : World). V ⊆ v.history.views c.thread) (sym is_after) r.grows))
+            have [ "q", "mine" ] [ "q" ]
+                (mono itself (to_view W (or_objective awake asleep)) ⨾ at_join _ _ _)
+            have [ "heap", "sleepers", "log", "setbacks" ] [ "state" ] itself
+            finish [ "outer", "state", "q" ] (
+                along
+                  (λ (v : World).
+                    L.outer
+                    ∗ machine_state v n
+                    ∗ (Q ∗ (Awake or Asleep)) at v.history.views c.thread)
+                  is_after)
+
+      -- The thread leaves its obligations in a bed, until it wakes.
+      pub wait_in_bed : ⦃allowed : Allows c.fold (on_world (wait p expected has_timeout))⦄
+          → HasLedger
+          → (s : Sleep) (is_owed : Bool) → s.futex.address ≡ p.address
+          → (is_owed ≡ true
+              → PrecedesAll s.futex s.owes × IfExpected a expected (may_sleep_on s.futex))
+          → (has_timeout ≡ false → Q ⊢ cond is_owed emp (truth (AllowsResting c s)))
+          → Triple c
+              (P ∗ obligations c.thread s.owes)
+              (requesting (wait p expected has_timeout))
+              λ _. Q ∗ obligations c.thread s.owes
+      unfolding performs
+      wait_in_bed has s is_owed address owed resting =
+          let Awake = obligations c.thread s.owes in
+          let Asleep = ticket c.thread s is_owed in
+          let Risen = obligations c.thread s.owes in
+          let dozing : Q ∗ (Awake or Asleep) ⊢ dozes c has_timeout (Q ∗ Risen) = for_all (elim [
+            | none ↦ rising c.thread Q (Awake or Asleep) Risen λ w. by do
+              begin [ "sleepers", "mine" ]
+              cases "mine" itself do
+                update [ "sleepers", "mine" ] [ "sleepers", "mine" ]
+                    (no_longer_listed c.thread w Awake)
+                finish [ "sleepers", "mine" ] itself
+              update [ "sleepers", "mine" ] [ "both" ]
+                  (has.steps _ _ (get_up w.sleepers w.history.woken c.thread s is_owed))
+              finish [ "both" ] itself
+            | some h ↦ by do
+              from [ "q", "mine" ]
+              cases "mine" itself
+                  (exact [ "mine" ] (there_is (obligations c.thread) s.owes ⨾ on_left _))
+              exact [ "mine", "q" ] (
+                  choosing _ (s, is_owed) (mono itself (resting h))
+                  ⨾ same (may_sleep c)
+                  ⨾ on_right _)
+          ]) in
+          trigger_rule (inl (on_world (wait p expected has_timeout))) _ (
+            wait_with Awake Asleep (obligations_objective _ _) (ticket_objective _ _ _)
+              (λ w x position read.
+                let V = w.history.views c.thread in
+                has.steps _ _ (
+                  fall_asleep w.sleepers w.history.woken c.thread s is_owed has_timeout (a.Rest V x)
+                    (λ e. (owed e).0)
+                    λ e.
+                      (owed e).1 V (w.history.woken p.address) x position read
+                      ⨾ along (λ b. may_sleep_on s.futex (w.history.woken b)) (sym address))
+                ▸ entailed (
+                    mono
+                      (along
+                        (λ b.
+                          sleep_state
+                            (record { thread = c.thread; address = b; has_timeout = has_timeout }
+                              ∷ w.sleepers)
+                            w.history.woken)
+                        address)
+                      itself))
+            ⨾ acts_mono c (wait p expected has_timeout) _ _ λ _. dozing)
+
+    pub wait_freely : {c : Claim} ⦃allowed : Allows c.fold (on_world (wait p expected false))⦄
+        → HasLedger
+        → may_deadlock c.fold ≡ true
+        → Triple c
+            (P ∗ obligations c.thread [])
+            (requesting (wait p expected false))
+            λ _. Q ∗ obligations c.thread []
+    wait_freely {c} has may =
+        let f : Futex = record {
+          address = p.address;
+          level = 0;
+          place = 0;
+          sole = none;
+          credits = 0;
+        } in
+        wait_in_bed c false has (record { futex = f; owes = [] }) false refl
+          (λ e. absurd (cc only e)) λ _. forget ⨾ give (may, refl)
+
+    wait_owed : {c : Claim} ⦃allowed : Allows c.fold (on_world (wait p expected false))⦄
+        → HasLedger
+        → (s : Sleep) → s.futex.address ≡ p.address
+        → PrecedesAll s.futex s.owes
+        → IfExpected a expected (may_sleep_on s.futex)
+        → Triple c
+            (P ∗ obligations c.thread s.owes)
+            (requesting (wait p expected false))
+            λ _. Q ∗ obligations c.thread s.owes
+    wait_owed {c} has s address below woken =
+        wait_in_bed c false has s true address (λ _. (below, woken)) λ _. forget
+
+    -- For a queue: the thread may owe what comes later at the same level.
+    pub wait_in_turn : {c : Claim} ⦃allowed : Allows c.fold (on_world (wait p expected false))⦄
+        → HasLedger
+        → (s : Sleep) → s.futex.address ≡ p.address
+        → PrecedesAll s.futex s.owes
+        → WillBeWoken a expected s.futex
+        → Triple c
+            (P ∗ obligations c.thread s.owes)
+            (requesting (wait p expected false))
+            λ _. Q ∗ obligations c.thread s.owes
+    wait_in_turn has s address below woken =
+        wait_owed has s address below λ V W x position e. woken V W x position e ⨾ on_left _
+
+    pub wait_rule : {c : Claim} ⦃allowed : Allows c.fold (on_world (wait p expected false))⦄
+        → HasLedger
+        → (s : Sleep) → s.futex.address ≡ p.address
+        → IsBelow s.futex.level s.owes
+        → WillBeWoken a expected s.futex
+        → Triple c
+            (P ∗ obligations c.thread s.owes)
+            (requesting (wait p expected false))
+            λ _. Q ∗ obligations c.thread s.owes
+    wait_rule has s address below = wait_in_turn has s address (below_precedes s.futex s.owes below)
+
+    -- It needs no promise and no level.
+    pub timed_wait_rule : {c : Claim} ⦃allowed : Allows c.fold (on_world (wait p expected true))⦄
+        → HasLedger
+        → (s : Sleep) → s.futex.address ≡ p.address
+        → Triple c
+            (P ∗ obligations c.thread s.owes)
+            (requesting (wait p expected true))
+            λ _. Q ∗ obligations c.thread s.owes
+    timed_wait_rule {c} has s address =
+        wait_in_bed c true has s false address (λ e. absurd (cc only e)) λ e. absurd (cc only e)
+
+  -- ---- Waking
+
+  abbrev pub woken_by : ThreadId → (address : ℕ) → World → History
+  woken_by me address w = after_wake me address w.history
+
+  pub wake_with :
+      {c : Claim} (address : ℕ) (count : Option ℕ)
+      ⦃allowed : Allows c.fold (on_world (wake address count))⦄ (P Q : Assertion)
+      → Objective Q
+      → ((w : World) (pick : ℕ → ℕ)
+          → let h = woken_by c.thread address w in
+            Update L.world
+              (heap_state w.memory h
+                ∗ sleep_state w.sleepers h.woken
+                ∗ P at w.history.views c.thread)
+              (heap_state w.memory h
+                ∗ sleep_state (after_waking pick address w.sleepers count) h.woken
+                ∗ Q))
+      → Triple c P (requesting (wake address count)) λ _. Q
+  unfolding machine_state performs
+  wake_with {c} address count P Q objective step =
+      trigger_rule (inl (on_world (wake address count))) _ (
+        add_emp
+        ⨾ mono nothing_visible itself
+        ⨾ acts_freshly c P 0 (wake address count) (λ _. Q)
+            λ w n.
+              choosing _ (λ _. assumed_is_defined true _)
+                (for_all λ z.
+                  assoc _ _ _
+                  ⨾ assoc _ _ _
+                  ⨾ (replied w n z.0).it
+                  ⨾ under (assoc' _ _ _ ⨾ assoc' _ _ _))
+              ⨾ unchanged)
+    where
+      replied : (w : World) (n : ℕ) (r : Reply c.thread (wake address count) w)
+          → Update L.world
+              (L.outer ∗ machine_state w n ∗ P at w.history.views c.thread)
+              (L.outer ∗ machine_state r.after n ∗ Q at r.after.history.views c.thread)
+      replied w n r = by do
+        begin [ "outer", "state", "p" ]
+        let h = woken_by c.thread address w
+        let after = record w {
+          history = h;
+          sleepers = after_waking r.choice address w.sleepers count;
+        }
+        have [ "state" ] [ "heap", "sleepers", "log", "setbacks" ]
+            (mono (heap_after_wake w.memory w.history c.thread address) itself)
+        update [ "sleepers" ] [ "sleepers" ] (
+            fewer_sleepers w.sleepers w.sleepers w.history.woken h.woken (λ _ _. omega)
+              (wakers_see_more c.thread address w))
+        update [ "heap", "sleepers", "p" ] [ "heap", "sleepers", "q" ] (step w r.choice)
+        have [ "heap", "sleepers", "log", "setbacks" ] [ "state" ] (
+            along {x = after} {y = r.after} (λ v. machine_state v n)
+              λ i. (result_of r.performed i).1)
+        finish [ "outer", "state", "q" ] (mono itself (mono itself (to_view _ objective)))
+
+  pub some_awake : (w : World) (pick : ℕ → ℕ) (address : ℕ) (count : Option ℕ) (woken : ℕ → View)
+      → Update L.world
+          (sleep_state w.sleepers woken)
+          (sleep_state (after_waking pick address w.sleepers count) woken)
+  some_awake w pick address count woken =
+      fewer_sleepers w.sleepers (after_waking pick address w.sleepers count) woken woken
+        (waking_adds_none pick address w.sleepers count) λ _. ⊆_refl
+
+  -- Anyone may wake any address, even one whose word has been freed.
+  pub wake_freely :
+      {c : Claim} (address : ℕ) (count : Option ℕ)
+      ⦃allowed : Allows c.fold (on_world (wake address count))⦄
+      → Triple c emp (requesting (wake address count)) λ _. emp
+  wake_freely {c} address count = wake_with address count emp emp emp_objective λ w pick. by do
+    begin [ "heap", "sleepers", "_" ]
+    update [ "sleepers" ] [ "sleepers" ] (some_awake w pick address count _)
+    finish [ "heap", "sleepers" ] (mono itself alone)
+
+  pub wake_all_freely :
+      {c : Claim} (address : ℕ) ⦃allowed : Allows c.fold (on_world (wake address none))⦄
+      → Triple c emp (requesting (wake address none)) λ _. emp
+  wake_all_freely address = wake_freely address none
+
+  abbrev pub ready_to_wake : ThreadId → Obligation → List Obligation → View → Assertion
+  ready_to_wake me o O V = seen V ∗ obligations me (o ∷ O) ∗ will_wake o V
+
+  is_ready : (me : ThreadId) (o : Obligation) (O : List Obligation) (V : View) (w : World)
+      → ready_to_wake me o O V at w.history.views me
+        ⊢ given
+            (V ⊆ (woken_by me o.futex.address w).woken o.futex.address)
+            (obligations me (o ∷ O) ∗ will_wake o V)
+  is_ready me o O V w =
+      at_split _ _ _
+      ⨾ mono (seen_at _ _)
+          (from_view _ (both_objective (obligations_objective _ _) (will_wake_objective _ _)))
+      ⨾ for_each_beside _ _
+          λ has_seen. second _ ⨾ give (⊆_trans has_seen (waker_is_seen me o.futex.address w))
+
+  pub wake_all_rule : {c : Claim}
+      → HasLedger
+      → (o : Obligation) ⦃allowed : Allows c.fold (on_world (wake o.futex.address none))⦄
+        (O : List Obligation) (V : View)
+      → Triple c
+          (ready_to_wake c.thread o O V)
+          (requesting (wake o.futex.address none))
+          λ _. obligations c.thread O
+  wake_all_rule {c} has o O V =
+      wake_with o.futex.address none _ _ (obligations_objective _ _) λ w pick. by do
+        begin [ "heap", "sleepers", "mine" ]
+        has_seen ← obtain "mine" (is_ready c.thread o O V w)
+        update [ "sleepers" ] [ "sleepers" ] (some_awake w pick o.futex.address none _)
+        update [ "sleepers", "mine" ] [ "both" ] (
+            has.steps _ _ (
+              all_awake (after_waking pick o.futex.address w.sleepers none)
+                (woken_by c.thread o.futex.address w).woken c.thread o O V has_seen
+                (waking_everyone pick o.futex.address w.sleepers)))
+        finish [ "heap", "both" ] itself

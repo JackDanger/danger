@@ -1,0 +1,295 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes that spell a line: any instruction of `x86`'s, the four that it lacks, and the trap.
+
+pub mod Rows
+pub mod Decoding
+pub mod Near
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat_emission.specs.Lemmas.Forms.Decoding use
+    exchange_bytes, reads_call, reads_exchange, reads_pop, reads_push
+pub from Rattle.flat_emission.specs.Lemmas.Forms.Decoding use with_register
+from Rattle.flat_emission.specs.Lemmas.Forms.Rows use
+    Performs, call_runs, effect_of, exchange_runs, pop_runs, push_runs
+from Rattle.flat_machine.specs.Internal.Spelling use IsSpelling
+from Rattle.flat_machine.specs.Lines use
+    Line, calls_through, exchanges, plain, pops, pushes, trap, word_below
+from Rattle.o3_bytes.specs.Behaves use From, HasConstant, has_come, under
+from Rattle.o3_bytes.specs.Lemmas.Ordinary use can_run, is_ordinary
+from Rattle.o3_bytes.specs.Lemmas.Single use runs_atomically, runs_plainly
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use Encodable, Encodes, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64.specs.Exec use goto, is_sync, pop, push
+from Rattle.x64.specs.Needs use runs
+from Rattle.x64.specs.Operand use byte
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Inst
+from Rattle.x64_performs.specs.Lemmas.Performs use Known-dull, dull, dull_twice, view
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, byte_at, same_length
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows, row_may_run, row_steps
+from Rattle.x86_processor.specs.Lemmas.Text use HasInstruction, enters_kernel
+from Rattle.x86_processor.specs.Subset use is_ordinary_family
+use RattleFunction.Processor
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Memory use allowed, can_write
+from RattleLemmas.Processor use at, load, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use allowed_at, store_bytes_outside
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLemmas.Tests use Passes
+from RattleLists.Cases use below_or_beyond, same_some
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Proofs.Representation use Executes_restartably
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Config.Config use CpuModel
+from X86.Insn.ExecUnit use ExecUnit, Instr-unit
+from X86.Syntax.Instr use Instr
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes bytes = (i : ℕ) → get_or bytes i 0 < 256
+
+-- ## `x86`'s instructions
+
+mod _ (it : Inst) (fit : Fit it) (is_real : Encodable it)
+    (is_allowed : Passes (is_sync it || runs it)) (goes_on : ¬ (it ≡ Inst.Ud2)) where
+  pub encoding_is_spelled :
+      (bytes : List ℕ) → Encodes bytes it → AreBytes bytes → IsSpelling (plain it) bytes
+  encoding_is_spelled bytes encoded are_bytes = record {
+    is_alone = refl;
+    are_bytes = are_bytes;
+    behaves = λ host image start version is_low in_image.
+        let code : HasInst host image start it (start + length bytes) = record {
+          bytes = bytes;
+          in_image = λ i inside. ((in_image i inside).0, (in_image i inside).1, are_bytes i);
+          ends = (refl, is_low);
+          encodes = (encoded, record { fit = fit; real = is_real });
+          can_run = can_run host it version is_allowed;
+          is_simple = is_ordinary it fit is_real goes_on;
+        } in
+        (runs_plainly host image _ _ it code, runs_atomically host image _ _ it code);
+  }
+
+  pub usual_is_spelled : AreBytes (bytes_of it) → IsSpelling (plain it) (bytes_of it)
+  usual_is_spelled = encoding_is_spelled (bytes_of it) (encodes it fit is_real).0
+
+-- ## The others
+
+-- It stays in user space, and writes only where it may.
+abbrev IsTame : Line → Type 0
+IsTame line =
+    (next : ℕ) (core : Core) (after : State)
+    → next < 2 ^ 47
+    → effect_of line next core ≡ some after
+    → (after.pc < 2 ^ 47)
+      × ((address : ℕ)
+          → can_write (core.perm address) ≡ false
+          → after.core.mem address ≡ core.mem address)
+
+record IsOrdinary (instruction : Instr) : Type 0 where
+  is_general : Instr-unit instruction ≡ ExecUnit.general
+  in_family : is_ordinary_family instruction ≡ true
+  stays : enters_kernel instruction ≡ false
+
+mod _ (host : Host) (image : Image) (start : ℕ) (instruction : Instr) (bytes : List ℕ) where
+  has_instruction :
+      AreBytes bytes
+      → ((model : CpuModel) → Decodes model (map byte bytes) instruction)
+      → ((i : ℕ) → i < length bytes → HasConstant host image (start + i) (get_or bytes i 0))
+      → HasInstruction host image start instruction (start + length bytes)
+  has_instruction are_bytes reads in_image = record {
+    bytes = map byte bytes;
+    in_image = λ i it listed.
+        let (inside, same) = byte_at bytes i it listed in
+        rw (← same, toNat-ofNat_of_lt 8 _ (are_bytes i)) (in_image i inside);
+    decodes = λ _. reads _;
+    ends = ap (start +◌) (same_length bytes);
+  }
+
+-- As `executes` in `x86_processor`'s `Execute.antt`, under ordinary rights.
+runs_by_row : (host : Host) (image : Image) (start next : ℕ) (line : Line) (instruction : Instr)
+    → Performs line instruction
+    → IsTame line
+    → IsOrdinary instruction
+    → HasInstruction host image start instruction next
+    → next < 2 ^ 47
+    → From host image start (effect_of line next)
+runs_by_row host image start next line _ performs is_tame ordinary code is_low readable writable
+      core cpu after _ shown ran =
+    let rights = Processor.plain readable writable in
+    let row = Executes_restartably performs in
+    let given = under host image rights core in
+    let before = set_flags given (dull row.is_lost core.flags) in
+    let goes : effect_of line next before ≡ some after = row.ignores_lost next given ∙ ran in
+    let is_shown : Shows host view before start cpu = record {
+      rip = shown.rip;
+      gpr = shown.gpr;
+      flags = Known-dull row.is_lost shown.flags;
+      vec = shown.vec;
+      mask = shown.mask;
+      bytes = shown.bytes;
+    } in
+    let (lands, keeps) = is_tame next before after is_low goes in
+    let dulled = dull_twice row.is_lost core.flags in
+    (row_may_run rights row (rw ordinary.is_general) tt code is_shown refl dulled goes lands
+        ordinary.stays (inl (ordinary.in_family, rw ordinary.is_general))
+        λ _ same. absurd (cc only same),
+      λ later step. has_come (
+        row_steps rights row (rw ordinary.is_general) tt code is_shown refl dulled goes lands keeps
+          later step))
+
+behaves_by_row : (line : Line) (instruction : Instr) (bytes : List ℕ)
+    → Performs line instruction
+    → IsTame line
+    → IsOrdinary instruction
+    → AreBytes bytes
+    → ((model : CpuModel) → Decodes model (map byte bytes) instruction)
+    → (host : Host) (image : Image) (start : ℕ) → IsVersion3 host
+    → start + length bytes < 2 ^ 47
+    → ((i : ℕ) → i < length bytes → HasConstant host image (start + i) (get_or bytes i 0))
+    → From host image start (effect_of line (start + length bytes))
+behaves_by_row line instruction bytes performs is_tame ordinary are_bytes reads host image start _
+      is_low in_image =
+    runs_by_row host image start _ line instruction performs is_tame ordinary
+      (has_instruction host image start instruction bytes are_bytes reads in_image) is_low
+
+push_keeps : (core after : Core) (word : ℕ)
+    → push core word ≡ some after
+    → (address : ℕ) → can_write (core.perm address) ≡ false
+    → after.mem address ≡ core.mem address
+push_keeps core _ word pushed address is_shut =
+    let top = (core.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 in
+    let (may, same) = only_if_found (allowed can_write core.perm 8 top) _ pushed in
+    let is_kept = store_bytes_outside core.mem 8 top word address in
+    ap (λ (it : Core). it.mem address) (sym same) ∙ elim (below_or_beyond address top) [
+      | inl below ↦ is_kept (inl below)
+      | inr above ↦ elim (below_or_beyond address (top + 8)) [
+        | inr beyond ↦ is_kept (inr beyond)
+        | inl inside ↦
+            let is_at : top + (address - top) ≡ address = omega only above in
+            absurd (
+              rw (is_at, is_shut) at
+                (allowed_at can_write core.perm 8 top (rw may tt) (address - top)
+                  (omega only (above, inside))))
+      ]
+    ]
+
+push_is_tame : (register : ℕ) → IsTame (pushes register)
+push_is_tame register next core _ is_low ran =
+    by_bind (push core (core.gpr register)) (λ it. some (at next it)) ran
+      λ pushed has ends. rw (← same_some ends) (is_low, push_keeps core pushed _ has)
+
+pop_is_tame : (register : ℕ) → IsTame (pops register)
+pop_is_tame register next core _ is_low ran =
+    let ending = λ (it : ℕ × Core). some (at next (set_gpr it.1 register it.0)) in
+    by_bind (pop core) ending ran λ _ popped ends.
+      by_bind (load core 8 (core.gpr 4))
+        (λ word. some (word, set_gpr core 4 ((core.gpr 4 + 8) % 2 ^ 64))) popped
+        λ _ _ same. rw (← same_some (ap ending (same_some same) ∙ ends)) (is_low, λ _ _. refl)
+
+exchange_is_tame : (first second : ℕ) → IsTame (exchanges first second)
+exchange_is_tame _ _ _ _ _ is_low ran = rw (← same_some ran) (is_low, λ _ _. refl)
+
+call_is_tame : (register : ℕ) → IsTame (calls_through register)
+call_is_tame register next core _ _ ran =
+    by_bind (load core 8 (word_below (core.gpr register))) (λ code. push core next >>= goto code)
+      ran
+      λ code _ rest. by_bind (push core next) (goto code) rest λ pushed has went.
+        let (is_low, same) = only_if_found (ltb code (2 ^ 47)) (at code pushed) went in
+        rw (← same) (grind_qf only is_low, push_keeps core pushed next has)
+
+register_bytes : (opcode register : ℕ) → opcode + 7 < 256 → AreBytes (with_register opcode register)
+register_bytes _ _ is_short zero = grind_qf only is_short
+register_bytes _ _ is_short (suc zero) = grind_qf only is_short
+register_bytes _ _ _ (suc (suc _)) = grind_qf only
+
+pub push_is_spelled : (register : ℕ)
+    → (register < 16) × ¬ (register ≡ 4)
+    → IsSpelling (pushes register) (with_register 0x50 register)
+unfolding Instr-unit
+push_is_spelled register (is_real, _) =
+    let are_bytes = register_bytes 0x50 register (omega only) in
+    record {
+      is_alone = refl;
+      are_bytes = are_bytes;
+      behaves =
+          behaves_by_row (pushes register) _ (with_register 0x50 register)
+            (push_runs register is_real) (push_is_tame register)
+            (record { is_general = refl; in_family = refl; stays = refl }) are_bytes
+            λ model. reads_push model register is_real;
+    }
+
+pub pop_is_spelled : (register : ℕ)
+    → (register < 16) × ¬ (register ≡ 4)
+    → IsSpelling (pops register) (with_register 0x58 register)
+unfolding Instr-unit
+pop_is_spelled register (is_real, _) =
+    let are_bytes = register_bytes 0x58 register (omega only) in
+    record {
+      is_alone = refl;
+      are_bytes = are_bytes;
+      behaves =
+          behaves_by_row (pops register) _ (with_register 0x58 register) (pop_runs register is_real)
+            (pop_is_tame register) (record { is_general = refl; in_family = refl; stays = refl })
+            are_bytes λ model. reads_pop model register is_real;
+    }
+
+three_bytes : (first second third : ℕ)
+    → (first < 256) × (second < 256) × (third < 256)
+    → AreBytes [ first, second, third ]
+three_bytes _ _ _ small zero = small.0
+three_bytes _ _ _ small (suc zero) = small.1
+three_bytes _ _ _ small (suc (suc zero)) = small.2
+three_bytes _ _ _ _ (suc (suc (suc _))) = omega only
+
+pub exchange_is_spelled : (first second : ℕ)
+    → (first < 16) × (second < 16)
+    → IsSpelling
+        (exchanges first second)
+        [ 0x48 + first / 8 * 4 + second / 8, 0x87, 0xC0 + first % 8 * 8 + second % 8 ]
+unfolding Instr-unit
+exchange_is_spelled first second are_real =
+    let are_bytes = three_bytes _ _ _ (omega only are_real) in
+    record {
+      is_alone = refl;
+      are_bytes = are_bytes;
+      behaves =
+          behaves_by_row (exchanges first second) _ (exchange_bytes first second)
+            (exchange_runs first second are_real) (exchange_is_tame first second)
+            (record { is_general = refl; in_family = refl; stays = refl }) are_bytes
+            λ model. reads_exchange model first second are_real;
+    }
+
+pub call_is_spelled : IsSpelling (calls_through 10) [ 0x41, 0xFF, 0x52, 0xF8 ]
+unfolding Instr-unit
+call_is_spelled =
+    let are_bytes : AreBytes [ 0x41, 0xFF, 0x52, 0xF8 ] = elim [
+      | zero ↦ omega only
+      | suc later ↦ three_bytes 0xFF 0x52 0xF8 (omega only) later
+    ] in
+    record {
+      is_alone = refl;
+      are_bytes = are_bytes;
+      behaves =
+          behaves_by_row (calls_through 10) _ [ 0x41, 0xFF, 0x52, 0xF8 ] (call_runs 10 (omega only))
+            (call_is_tame 10) (record { is_general = refl; in_family = refl; stays = refl })
+            are_bytes reads_call;
+    }
+
+pub trap_is_spelled : IsSpelling trap [ 0x0F, 0x0B ]
+trap_is_spelled = record {
+  is_alone = refl;
+  are_bytes = elim [ zero ↦ omega only | suc rest ↦ grind_qf only ];
+  behaves = λ _ _ _ _ _ _. tt;
+}

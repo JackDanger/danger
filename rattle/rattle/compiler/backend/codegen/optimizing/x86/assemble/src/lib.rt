@@ -1,0 +1,231 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Asm to bytes.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod places;
+
+ghost { from Rattle.ids.specs.TheConstants use FNS };
+ghost { from Rattle.image.specs.View use IsOk, gap, placed_at };
+ghost { from Rattle.image_theory.specs.Image use Agree, Assembled };
+ghost { from Rattle.parts.specs.Lay use little };
+ghost { from Rattle.x64_asm.specs.Fine use Below, Fine };
+ghost { from Rattle.x64_asm.specs.TheConstants use LABELS };
+ghost {
+  from Rattle.x64_assemble.specs.View use Ended, EndedAt, Reached, Writes, label_at, piece_of
+};
+ghost { from Rattle.x64_assemble_theory.specs.Assembled use Spelled };
+ghost { from RattleLemmas.Lists use overwrite as sets };
+ghost { from RattleLemmas.Tests use Passes as T };
+ghost { from RattleLemmas.Widths use of_ℤ as of_z, w64 };
+
+use ids::{FnId, Label};
+use image::{Image, Placed, put32};
+use places::Places;
+use refusal::{Outcome, Refusal, Table};
+use support::word;
+use x64::{Inst, Rel};
+use x64_asm::{Code, Item};
+
+/// A distance within the code or a frame has 31 bits.
+const MAX_CODE: usize = i32::MAX as usize;
+
+const FRAME_LIMIT: u32 = 0x8000_0000;
+
+/// `int3`, between functions, where nothing runs.
+const FILL: u8 = 0xCC;
+
+/// What writing one item came to.
+#[derive(Drop)]
+enum Wrote {
+    Until { end: usize },
+    Wrong,
+}
+
+fn put_distance(bytes: &mut [u8], at: usize, distance: i64)
+    requires { at + 4 ≤ length bytes.old }
+    ensures { bytes.new ≡ sets bytes.old at (little 4 (of_z w64 distance) []) }
+{
+    put32(bytes, at, (word::unsigned(distance) & 0xFFFF_FFFF) as u32);
+}
+
+fn instruction(inst: &Inst, bytes: &mut [u8], at: usize) -> Wrote
+    requires { at + 15 ≤ length bytes.old }
+    ensures agree { Agree bytes.old bytes.new 0 at }
+    ensures spelled { Ended (λ e. Spelled bytes.new at e inst.now) result }
+{
+    match x64_encode::try_encode(inst, bytes, at) {
+        Some(end) => Wrote::Until { end },
+        None => Wrote::Wrong,
+    }
+}
+
+/// From `end` to the label, both counted from the function's start.
+fn distance(p: &Places, end: u32, to: Label) -> i64
+    requires { to.id < LABELS }
+    ensures { result ≡ gap (label_at p.now to.id) end }
+{
+    p.labels[to.id as usize] as i64 - end as i64
+}
+
+/// How a jump that ends at `end` reaches its label.
+fn reach_of(p: &Places, short: bool, end: u32, label: Label) -> Option<Rel>
+    requires {
+        (label.id < LABELS) × (p.now.nlabels ≤ LABELS) × (end ≤ p.now.len) × (p.now.len < 2 ^ 31)
+    }
+    ensures { Reached p.now end label.id result }
+{
+    let by = distance(p, end, label);
+    if !p.is_placed(label) || (short && !places::is_short(by)) {
+        None
+    } else if short {
+        Some(Rel::Short { by: by as i8 })
+    } else {
+        Some(Rel::Near { by: by as i32 })
+    }
+}
+
+/// Writes the item at `at`. The places say that it ends at `end`, from the function's start.
+fn item(p: &Places, item: &Item, short: bool, end: u32, bytes: &mut [u8], at: usize) -> Wrote
+    requires labels_below { Below p.now.nlabels item.now }
+    requires fits {
+        (p.now.nlabels ≤ LABELS)
+        × (end ≤ p.now.len)
+        × (p.now.len < 2 ^ 31)
+        × (at + 15 ≤ length bytes.old)
+        × (at < 2 ^ 31)
+    }
+    ensures agree { Agree bytes.old bytes.new 0 at }
+    ensures writes { Ended (Writes bytes.new p.now at end item.now) result }
+{
+    match item {
+        Item::Inst { inst } => instruction(inst, bytes, at),
+        Item::Here { label } => {
+            if distance(p, end, *label) != 0 {
+                return Wrote::Wrong;
+            }
+            Wrote::Until { end: at }
+        }
+        Item::Jmp { to } => match reach_of(p, short, end, *to) {
+            Some(to) => instruction(&Inst::Jmp { to }, bytes, at),
+            None => Wrote::Wrong,
+        },
+        Item::Jcc { cond, to } => match reach_of(p, short, end, *to) {
+            Some(to) => instruction(&Inst::Jcc { cond: *cond, to }, bytes, at),
+            None => Wrote::Wrong,
+        },
+        Item::AddrOf { dst, label } => {
+            if !p.is_placed(*label) {
+                return Wrote::Wrong;
+            }
+            let disp = distance(p, end, *label) as i32;
+            instruction(&Inst::LeaRip { dst: *dst, disp }, bytes, at)
+        }
+        Item::Entry { table, to } => {
+            if !p.is_placed(*table) || !p.is_placed(*to) {
+                return Wrote::Wrong;
+            }
+            put_distance(bytes, at, distance(p, p.labels[table.id as usize], *to));
+            Wrote::Until { end: at + 4 }
+        }
+        Item::Call { .. } | Item::CallVia { .. } | Item::Tail { .. } | Item::Address { .. } => {
+            Wrote::Wrong
+        }
+    }
+}
+
+impl Wrote {
+    fn ended_at(self, at: usize) -> bool
+        ensures { T result → EndedAt at self }
+    {
+        match self {
+            Wrote::Until { end } => end == at,
+            Wrote::Wrong => false,
+        }
+    }
+}
+
+const CODE_IS_FULL: Outcome = Outcome::Refused {
+    why: Refusal::Full { table: Table::Code },
+    detail: 0,
+};
+
+fn wrong_item(k: usize) -> Outcome
+    ensures { ¬ (IsOk result) }
+{
+    Outcome::Refused {
+        why: Refusal::Internal,
+        detail: k as u64,
+    }
+}
+
+/// Writes the items from `start` on. Each must end where the places say. A refusal names the item.
+fn write(code: &Code, p: &Places, start: usize, bytes: &mut [u8]) -> Outcome
+    requires fine_code { Fine code.now × (p.now.nlabels ≡ code.now.nlabels) }
+    requires room { (start + p.now.len < 2 ^ 31) × (start + p.now.len + 15 ≤ length bytes.old) }
+    ensures { IsOk result → (id : ℕ) → Assembled (piece_of id code.now start p.now) bytes.new }
+{
+    let last = start + p.len as usize;
+    let mut at = start;
+    let mut k = 0;
+    while k < code.nitems {
+        let size = p.sizes[k];
+        let end = at + size.len as usize;
+        if end > last {
+            return wrong_item(k);
+        }
+        let offset = (end - start) as u32;
+        let wrote = item(p, &code.items[k], size.short, offset, bytes, at);
+        if !wrote.ended_at(end) {
+            return wrong_item(k);
+        }
+        at = end;
+        k += 1;
+    }
+    if at == last {
+        Outcome::Ok
+    } else {
+        wrong_item(k)
+    }
+}
+
+/// Adds one function's bytes after those written so far, at a multiple of 16. Every label that an
+/// item names is below `code.nlabels`.
+#[inline(always)]
+pub fn assemble(
+    code: &Code,
+    id: FnId,
+    p: &mut Places,
+    bytes: &mut [u8],
+    image: &mut Image,
+) -> Outcome
+    requires { Fine code.now × (id.id < FNS) × (image.old.len < 2 ^ 31) }
+    ensures {
+        IsOk result
+        → Assembled (piece_of id.id code.now (placed_at image.new id.id).at p.new) bytes.new
+          × (image.new.len ≡ (placed_at image.new id.id).at + p.new.len)
+          × (image.new.len ≤ length bytes.new)
+          × (0 < p.new.len)
+    }
+{
+    let start = image.next_start();
+    places::search(code, p);
+    let len = p.len as usize;
+    if len == 0 {
+        return wrong_item(0);
+    }
+    let end = start + len;
+    if end > MAX_CODE || code.frame >= FRAME_LIMIT || end + x64_encode::MAX_LENGTH > bytes.len() {
+        return CODE_IS_FULL;
+    }
+    let row = Placed {
+        at: start as u32,
+        len: p.len,
+        frame: code.frame,
+    };
+    image.place(id, row, FILL, bytes);
+    write(code, p, start, bytes)
+}

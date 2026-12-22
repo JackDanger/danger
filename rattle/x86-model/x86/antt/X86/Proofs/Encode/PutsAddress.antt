@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Readers of addresses.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat}
+use X86.Base.Size.{Size16Up, eqSize16Up}
+use X86.Base.Size.Size16Up.{b16, b32}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{ModrmAddress, eqPrefixField}
+use X86.Decode.DecodeM.PrefixField.{evexB, v4, x4}
+use X86.Decode.Field as DecField
+use X86.Decode.Head.{Dialect, Dialect-is64Bit, Head}
+use X86.Decode.Line.{When, eqWhen}
+use X86.Decode.SimdField as DecSimdField
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Form.{Form}
+use X86.Encode.Operands.{
+  Need, Operands, RegField-fits as Operands-RegField-fits,
+  RegField-number as Operands-RegField-number, RmField, RmField-base as Operands-RmField-base,
+  RmField-isMemory as Operands-RmField-isMemory, RmField-isRegister as Operands-RmField-isRegister,
+  RmField-vectorIndex as Operands-RmField-vectorIndex, join as Operands-join,
+  merge as Operands-merge,
+}
+use X86.Encode.Operands.RmField.{mem, reg, vsib}
+use X86.Encode.Prefixes
+use X86.Encode.SimdField as EncSimdField
+use X86.Init.{
+  Bool, List, Option, [], addBits, addNat, divBits, divNat, eqBits, eqBool, eqFin, eqList, eqNat,
+  eqOption, eqPair, false, inl, inr, modBits, modNat, mulBits, mulNat, none, refl, some, subBits,
+  subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, by_cases, eq_of_beq}
+use X86.Proofs.Encode.Address.{
+  addressParser, addressSizeOf, monad, originOf, run_addressSize, run_bind,
+}
+use X86.Proofs.Encode.PutsRule.{Puts-of, Puts-one, Reads-isRegister, Steps-ifMem, rules, sides}
+use X86.Proofs.Encode.Reads.{
+  Carries, Carries-at, Ctx, Ctx-bytes, Ctx-h, Ctx-state, Ctx-stateWith, Parses, Phase, Pos,
+  Pos-sawModrm, Pos-sawRm, Pos-use, Pos-uses, Puts, Reads, Reads-bind, Reads-consume, Reads-head,
+  Reads-map, Reads-modrm, Reads-pure, Reads-require, Reads-state, Reads-to, eqPhase, filter_congr,
+  longOnly,
+}
+use X86.Proofs.Encode.Slots
+use X86.Proofs.Encode.Slots.{RmField-bare, Slot, Slots, eqSlot, memSlots}
+use X86.State.Mode
+use X86.State.Regs.{Gpr, Seg, eqGpr, eqSeg}
+use X86.State.Regs.Gpr.{rbp, rsp}
+use X86.State.Regs.Seg.{ds, ss}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{AddrOrigin, Address, Encoding, Scale, Vsib}
+use X86.Syntax.Operand.AddrOrigin.{regs}
+use X86.Syntax.Simd.{TileAddress}
+use native.Nat.{mod-eq_of_lt}
+use std.Path.{ap, ◌∙◌}
+
+abbrev pub Ctx-size : {f : Form} (c : Ctx f) → Size16Up
+Ctx-size {f} c =
+    addressSizeOf c.d (Option.any (λ x. x != Mode.codeSize c.d.mode) f.operands.addressSize)
+
+eight : (a b c d e f g h : Bool)
+    → (a && b && c && d && e && f && g && h) ≡ true
+    → (a ≡ true) × (b ≡ true) × (e ≡ true) × (f ≡ true) × (g ≡ true) × (h ≡ true)
+eight a b c d e f g h = grind_qf
+
+module _ {f : Form} (c : Ctx f) where
+  parts :
+      (Prefixes.headValid c.d (Ctx-h c) ≡ true)
+      × (List.all f.variant.conditions (Form.meets c.d f) ≡ true)
+      × (Option.all
+            (Operands-RegField-fits c.d (Ctx-h c))
+            (Operands-RmField-vectorIndex (Form.rm f))
+          ≡ true)
+      × ((! f.operands.noTrack
+            || Option.all
+                (λ s.
+                  Option.all (λ x. x == s) (Ctx-h c).seg
+                  && Option.all (λ x. x == ds) (Form.segOverride f))
+                f.operands.seg)
+          ≡ true)
+      × (f.operands.broadcast ≡ true
+          → Option.isSome (DecodeM.broadcastBytes f.variant.tuple) ≡ true)
+      × (Operands-RmField-isRegister (Form.rm f) ≡ false
+          → Option.isSome f.operands.rounding ≡ false)
+  unfolding Form.valid Form.segmentFits Form.broadcastFits Form.roundingFits
+  parts =
+      let v = eight _ _ _ _ _ _ _ _ c.valid in
+      (v.0, v.1, v.2, v.3, λ e. and_right _ _ (rw e at v.4), λ e. grind_qf (rw e at v.5))
+
+  abbrev usual : Seg
+  usual =
+      if Operands-RmField-base (Form.rm f) == some rsp
+        || Operands-RmField-base (Form.rm f) == some rbp
+      then ss
+      else ds
+
+  segment : (s : Seg) → f.operands.seg ≡ some s → Option.getD (Ctx-h c).seg usual ≡ s
+  unfolding Form.head Form.segOverride
+  segment s e =
+      simp e
+        (go usual (c.d.allSegments || ! Dialect-is64Bit c.d) f.operands.noTrack (simp e at parts.3))
+    where
+      go : (u : Seg) (a n : Bool)
+          → (! n
+              || Option.all
+                  (λ x. x == s)
+                  (if n && a then some ds else Option.filter (λ x. x != u) (some s))
+                && Option.all (λ x. x == ds) (Option.filter (λ x. x != u) (some s)))
+            ≡ true
+          → Option.getD (if n && a then some ds else Option.filter (λ x. x != u) (some s)) u ≡ s
+      go u a n = grind_qf
+
+  sized : (s : Size16Up)
+      → ((n : Need) → n ∈ (EncField.addressSize s).needs → Form.grants c.d f n ≡ true)
+      → addressSizeOf c.d (s != Mode.codeSize c.d.mode) ≡ s
+  unfolding sides EncField.addressSize addressSizeOf Form.grants Form.meets Dialect-is64Bit
+      Mode.is64Bit Mode.codeSize
+  sized b32 n = grind_qf
+  sized _ n = grind_qf (n _ ◌∈◌.head)
+
+Reads-size : {f : Form} {c : Ctx f} {p : Pos} → Reads c DecodeM.addressSize p (Ctx-size c) p
+unfolding Ctx-stateWith Form.head
+Reads-size {c} {p} = record { out = run_addressSize (Ctx-state c p) _ }
+
+parsed : {f : Form} (c : Ctx f) (p : Pos) (A : ModrmAddress)
+    → c.found ≡ some A
+    → Parses c.d (record (Ctx-h c) { modrm = some c.m }) f.variant.tuple (Ctx-size c) c.rest A
+    → Reads c
+        (DecodeM.◌>>=◌
+          (addressParser (Ctx-size c))
+          λ m. DecodeM.◌>>◌ (DecodeM.change λ d. record d { address = some m }) (DecodeM.pure m))
+        (record p { phase = Phase.modrm; used = x4 ∷ p.used })
+        A
+        (Pos-sawRm p)
+unfolding monad Ctx-stateWith Ctx-bytes Pos-sawRm Pos-uses Prefixes.byteIf
+parsed c p A found k = record {
+  out =
+      rw (run_bind, k none _ p.imm, found)
+        (ap
+          (λ u.
+            some ((A, record (Ctx-state c (Pos-sawRm p)) { address = some A; unused = u }), p.imm))
+          (filter_congr _ (λ x. ! Pos-uses (Pos-sawRm p) x) _
+            λ x _. by_cases (x == x4) (λ s. grind_qf) λ s. grind_qf));
+}
+
+pub Reads-address :
+    {f : Form} {c : Ctx f} {p : Pos} {A : ModrmAddress}
+    (e : Operands-RmField-isMemory (Form.rm f) ≡ true) (found : c.found ≡ some A)
+    (k : Parses c.d (record (Ctx-h c) { modrm = some c.m }) f.variant.tuple (Ctx-size c) c.rest A)
+    → Reads c DecodeM.modrmAddress p A (Pos-sawRm p)
+unfolding DecodeM.modrmAddress addressParser Ctx-stateWith Pos-sawRm Pos-sawModrm Pos-use
+    RmField-bare
+Reads-address {f} {c} {p} {A} e found k = go p.phase
+  where
+    go : (x : Phase) → Reads c DecodeM.modrmAddress (record p { phase = x }) A (Pos-sawRm p)
+    go Phase.address = Reads-bind _ Reads-state (rw found Reads-pure)
+    go _ = Reads-bind _ Reads-state (
+        Reads-bind _ (Reads-isRegister grind_qf) (
+          Reads-bind _ (Reads-require (ap (λ b. ! (! b)) e))
+            (Reads-bind _ (Reads-consume x4) (Reads-bind _ Reads-size (parsed c p A found k)))))
+
+pub Reads-mem :
+    {f : Form} {c : Ctx f} {p : Pos} {origin : AddrOrigin} {disp : Bits 0x40} {sib : Bool}
+    (e : Form.rm f ≡ mem origin disp sib)
+    (size : Ctx-size c ≡ Option.getD f.operands.addressSize (Mode.codeSize c.d.mode))
+    → Reads c DecodeM.mem p
+        (record {
+          seg = Option.getD (Ctx-h c).seg (
+              if Operands-RmField-base (Form.rm f) == some rsp
+                || Operands-RmField-base (Form.rm f) == some rbp
+              then ss
+              else ds);
+          origin = origin;
+          disp = disp;
+          addressSize = Ctx-size c;
+        })
+        (Pos-sawRm p)
+unfolding DecodeM.mem DecodeM.segFor originOf Ctx-stateWith Operands-RmField-isMemory
+    Operands-RmField-base
+Reads-mem {f} {c} {origin} {disp} {sib} e size =
+    let (A, (found, (o, (base, (d, k))))) = (c.mem origin disp sib e).1 in
+    rw (e, ← base, ← o, ← d)
+      (Reads-bind _ (Reads-address (rw e) found (rw size k))
+        (Reads-bind _ Reads-head (Reads-bind _ (Reads-map _ Reads-head) (Reads-map _ Reads-size))))
+
+-- The fields of a memory operand.
+pub Carries-memory :
+    {f : Form} {c : Ctx f} {T : Slots} {o : Operands} {s : Size16Up} {g : Seg} {x : RmField}
+    (k : Carries c T o) (m : List.all memSlots (List.contains T) ≡ true)
+    (e : o.addressSize ≡ some s × (o.seg ≡ some g × o.rm ≡ some x))
+    (n : o.needs ≡ (EncField.addressSize s).needs)
+    → Form.rm f ≡ x × (f.operands.addressSize ≡ some s × (Ctx-size c ≡ s × f.operands.seg ≡ some g))
+unfolding Form.rm Slots.fields Slots.keep
+Carries-memory {f} {c} {s} {x} k m e n =
+    let a : f.operands.addressSize ≡ some s =
+      ap (λ (y : Operands). y.addressSize) (Carries-at k Slot.addr grind_qf) ∙ e.0 in
+    let r : f.operands.rm ≡ some x =
+      ap (λ (y : Operands). y.rm) (Carries-at k Slot.rm grind_qf) ∙ e.1.1 in
+    (rw r, (a, (rw a (sized c s λ y i. k.needs y (rw n i)),
+      ap (λ (y : Operands). y.seg) (Carries-at k Slot.seg grind_qf) ∙ e.1.0)))
+
+pub Carries-mem :
+    {f : Form} {c : Ctx f} {p : Pos} {T : Slots} {o : Operands} (a : Address) {sib : Bool}
+    (k : Carries c T o) (m : List.all memSlots (List.contains T) ≡ true)
+    (e : o.addressSize ≡ some a.addressSize
+      × (o.seg ≡ some a.seg × o.rm ≡ some (mem a.origin a.disp sib)))
+    (n : o.needs ≡ (EncField.addressSize a.addressSize).needs)
+    → Reads c DecodeM.mem p a (Pos-sawRm p)
+Carries-mem {c} a k m e n =
+    let x = Carries-memory k m e n in
+    Reads-to (Reads-mem x.0 (x.1.1.0 ∙ rw x.1.0))
+      λ i. record a { seg = segment c a.seg x.1.1.1 i; addressSize = x.1.1.0 i }
+
+plain :
+    (d : Dialect) (h : Head) → Prefixes.headValid d h ≡ true → h.encoding ≢ Encoding.evex → h.v4 ≡ 0
+unfolding Prefixes.headValid Prefixes.escapeValid Prefixes.noEvexFields
+plain d h = grind_qf
+
+memory : (x : RmField) → Operands-RmField-isMemory x ≡ true → Operands-RmField-isRegister x ≡ false
+unfolding Operands-RmField-isMemory Operands-RmField-isRegister
+memory (reg _) e = absurd cc
+memory _ e = refl
+
+pub vsib_high :
+    {f : Form} (c : Ctx f) {base : Option Gpr} (n : Bits 5) {scale : Scale} {disp : Bits 0x40}
+    (e : Form.rm f ≡ vsib base (Bits.toNat n) scale disp)
+    (k : f.operands.vvvv ≡ none ⊎ f.variant.encoding ≢ Encoding.evex)
+    → Bits.toNat n % 16 + (Ctx-h c).v4 ≡ Bits.toNat n
+unfolding Form.head Form.vvvv Operands-RmField-vectorIndex Operands-RegField-number Prefixes.bit4
+    Operands-RegField-fits
+vsib_high c n e (inl k) = simp (k, e) (omega (BitVec.toNat_lt n))
+vsib_high c n e (inr k) = grind_qf (rw e at ((parts c).2), plain c.d (Ctx-h c) (parts c).0 k)
+
+pub whole_only :
+    {f : Form} (c : Ctx f) (e : Operands-RmField-isMemory (Form.rm f) ≡ true)
+    (b : f.operands.broadcast ≡ false)
+    → (Ctx-h c).evexB ≡ false
+unfolding Form.head
+whole_only {f} c e b = rw (b, (parts c).5 (memory (Form.rm f) e))
+
+abbrev address : Address → Size16Up → Address
+address a s = record a { addressSize = s }
+
+opened : Unit {0}
+unfolding sides EncField.mem EncField.addressSize EncField.broadcast Pos-sawRm Pos-sawModrm Pos-use
+    Operands-RmField-isMemory Ctx-stateWith
+opened = tt
+
+pub Puts-mem : {a : Address} → Puts memSlots DecodeM.mem a (EncField.mem a)
+unfolding opened
+Puts-mem {a} = go a.addressSize
+  where
+    go : (s : Size16Up) → Puts memSlots DecodeM.mem (address a s) (EncField.mem (address a s))
+    go b16 =
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k. Carries-mem _ k refl (refl, (refl, refl)) refl
+    go _ =
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k. Carries-mem _ k refl (refl, (refl, refl)) refl
+
+pub Puts-vsib : {a : Vsib} → Puts (Slot.vsib ∷ memSlots) DecodeM.vsib a (EncField.vsib a)
+unfolding opened EncField.vsib EncField.require DecodeM.vsib DecodeM.segFor addressParser
+    Form.grants Operands-RmField-base Operands-join Operands-merge EncField.impossible
+Puts-vsib {a} = go a.addressSize
+  where
+    go : (s : Size16Up)
+        → Puts
+            (Slot.vsib ∷ memSlots)
+            DecodeM.vsib
+            (record a { addressSize = s })
+            (EncField.vsib (record a { addressSize = s }))
+    go b16 =
+        Puts-of (λ _. Phase.address) [ v4 ] search refl λ f c p k. absurd (cc (k.needs _ ◌∈◌.head))
+    go s =
+        Puts-of (λ _. Phase.address) [ v4 ] search refl
+          λ f c p k.
+            let x = Carries-memory {s = s} {g = a.seg} k refl (refl, (refl, refl)) refl in
+            let v = c.vsib a.base (Bits.toNat a.index) a.scale a.disp x.0 in
+            let index : Bits.ofNat 5 (Bits.toNat a.index % 16 + (Ctx-h c).v4) ≡ a.index =
+              rw (vsib_high c a.index x.0 (k.vsib refl)) (
+                BitVec.ext _ _ (BitVec.toNat_ofNat 5 _ ∙ mod-eq_of_lt (BitVec.toNat_lt a.index))) in
+            Reads-bind _ (Reads-to Reads-size x.1.1.0) (
+              Reads-bind _ (Reads-modrm (k.modrm refl)) (
+                Reads-bind _ (Reads-require (rw v.0)) (
+                  Reads-bind _ (Reads-address (rw x.0) v.1.0 (rw x.1.1.0 v.1.1)) (
+                    Reads-bind _ (Reads-consume v4) (
+                      Reads-bind _ Reads-head (
+                        Reads-bind _
+                          (Reads-to (Reads-map _ Reads-head) (rw x.0 at (segment c a.seg x.1.1.1)))
+                          (Reads-to (Reads-map _ (Reads-to Reads-size x.1.1.0))
+                            λ i. record a { index = index i; addressSize = s })))))))
+
+listed : (p : When → Bool) (x : When) (l : List When)
+    → List.contains l x ≡ true
+    → List.all l p ≡ true
+    → p x ≡ true
+listed p x [] e a = absurd cc
+listed p x (y ∷ l) e a =
+    let later = listed p x l in
+    by_cases (x == y) (λ s. rw (eq_of_beq x y s) (and_left _ _ a))
+      λ s. later (rw s at e) (and_right _ _ a)
+
+pub Puts-tileAddress : {a : TileAddress}
+    → Puts (Slot.long ∷ memSlots) DecSimdField.tileAddress a (EncSimdField.tileAddress a)
+unfolding opened EncSimdField.tileAddress DecSimdField.tileAddress Form.grants Form.meets longOnly
+Puts-tileAddress {a} = go a.addressSize
+  where
+    go : (s : Size16Up)
+        → Puts
+            (Slot.long ∷ memSlots)
+            DecSimdField.tileAddress
+            (record a { addressSize = s })
+            (EncSimdField.tileAddress (record a { addressSize = s }))
+    go b16 =
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k.
+            let long : Dialect-is64Bit c.d ≡ true =
+              listed (Form.meets c.d f) When.only64 f.variant.conditions
+                (and_left _ _ (k.long refl)) (parts c).1 in
+            absurd (cc (rw long at (k.needs (Need.holds When.not64) ◌∈◌.head)))
+    go s =
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k.
+            let x = Carries-memory {s = s} {g = a.seg} k refl (refl, (refl, refl)) refl in
+            let sib = (c.mem (regs a.base a.stride) a.disp true x.0).0 (rw x.1.0 λ e. cc) refl in
+            Reads-bind _ (Reads-modrm (k.modrm refl)) (
+              Reads-bind _ (Reads-require (rw sib)) (
+                Reads-bind _
+                  (Carries-mem
+                    (record {
+                      seg = a.seg;
+                      origin = regs a.base a.stride;
+                      disp = a.disp;
+                      addressSize = s;
+                    })
+                    k refl (refl, (refl, refl)) refl)
+                  Reads-pure))
+
+pub Puts-skipOperand_at :
+    (x : AddrOrigin) → Puts memSlots DecodeM.skipOperand tt (EncField.memoryAt x)
+unfolding rules opened DecodeM.skipOperand DecodeM.regOrMem EncField.memoryAt Form.rm addressSizeOf
+Puts-skipOperand_at x =
+    Steps-ifMem _
+      (Puts-one {T = memSlots} (
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k.
+            let r : f.operands.rm ≡ (EncField.memoryAt x).rm = ap (λ (y : Operands). y.rm) k.same in
+            let s : f.operands.addressSize ≡ none = ap (λ (y : Operands). y.addressSize) k.same in
+            Reads-map _ (Reads-mem {origin = x} {disp = 0 # 64} {sib = false} (rw r) (rw s))))
+      refl
+
+pub Puts-skipOperand_memory : Puts memSlots DecodeM.skipOperand tt EncField.anyMemory
+unfolding EncField.anyMemory
+Puts-skipOperand_memory = Puts-skipOperand_at _
+
+pub Puts-whole : {α : Type 0} (g k : Address → α) (a : Address)
+    → Puts (Slot.broadcast ∷ memSlots) (DecField.memOrBroadcast g k) (g a) (EncField.mem a)
+unfolding opened DecField.memOrBroadcast
+Puts-whole g h a = go a.addressSize
+  where
+    one : (s : Size16Up) {f : Form} {c : Ctx f} {p : Pos}
+        → Form.rm f ≡ mem a.origin a.disp false
+        → f.operands.broadcast ≡ false
+        → Reads c DecodeM.mem p (address a s) (Pos-sawRm p)
+        → Reads c (DecField.memOrBroadcast g h) p (g (address a s)) (Pos-sawRm p)
+    one s {c} e b r = Reads-bind _ Reads-state (rw (whole_only c (rw e) b) (Reads-map g r))
+
+    go : (s : Size16Up)
+        → Puts
+            (Slot.broadcast ∷ memSlots)
+            (DecField.memOrBroadcast g h)
+            (g (address a s))
+            (EncField.mem (address a s))
+    go b16 =
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k.
+            one _ (Carries-memory k refl (refl, (refl, refl)) refl).0
+              (ap (λ (y : Operands). y.broadcast) k.same)
+              (Carries-mem _ k refl (refl, (refl, refl)) refl)
+    go _ =
+        Puts-of (λ _. Phase.address) [] search refl
+          λ f c p k.
+            one _ (Carries-memory k refl (refl, (refl, refl)) refl).0
+              (ap (λ (y : Operands). y.broadcast) k.same)
+              (Carries-mem _ k refl (refl, (refl, refl)) refl)
+
+pub Puts-lane : {α : Type 0} (g k : Address → α) (a : Address)
+    → Puts (Slot.broadcast ∷ memSlots) (DecField.memOrBroadcast g k) (k a) (EncField.broadcast a)
+unfolding opened DecField.memOrBroadcast Form.head
+Puts-lane g h a = go a.addressSize
+  where
+    one : (s : Size16Up) {f : Form} {c : Ctx f} {p : Pos}
+        → f.operands.broadcast ≡ true
+        → Reads c DecodeM.mem (Pos-use p evexB) (address a s) (Pos-sawRm (Pos-use p evexB))
+        → Reads c (DecField.memOrBroadcast g h) p (h (address a s)) (Pos-sawRm (Pos-use p evexB))
+    one s {c} b r =
+        Reads-bind _ Reads-state
+          (rw (b, (parts c).4 b) (Reads-bind _ (Reads-consume evexB) (Reads-map h r)))
+
+    go : (s : Size16Up)
+        → Puts
+            (Slot.broadcast ∷ memSlots)
+            (DecField.memOrBroadcast g h)
+            (h (address a s))
+            (EncField.broadcast (address a s))
+    go b16 =
+        Puts-of (λ _. Phase.address) [ evexB ] search refl
+          λ f c p k.
+            one _ (ap (λ (y : Operands). y.broadcast) k.same)
+              (Carries-mem _ k refl (refl, (refl, refl)) refl)
+    go _ =
+        Puts-of (λ _. Phase.address) [ evexB ] search refl
+          λ f c p k.
+            one _ (ap (λ (y : Operands). y.broadcast) k.same)
+              (Carries-mem _ k refl (refl, (refl, refl)) refl)

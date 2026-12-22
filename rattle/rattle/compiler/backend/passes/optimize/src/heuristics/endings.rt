@@ -1,0 +1,209 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads how a body ends, and which calls it makes on the way.
+
+use super::Plan;
+use super::cost::is_stop;
+use crate::walk::holds_bodies;
+use mir::{AllStatements, Body, BodyList, FunctionRef, Statement, Walk};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    Aborts,
+    Returns,
+    Exits(u32),
+    GoesOn,
+}
+
+/// A longer way isn't taken for a side one.
+const MOST_IN_PART: u32 = 1024;
+
+/// How many statements are read for a jump out.
+const MOST_READ: u32 = 64;
+
+/// Whether an `Exit` counts the statement.
+fn is_target(statement: &Statement<'_>) -> bool {
+    matches!(statement, Statement::Block(_) | Statement::Loop(_))
+}
+
+/// Whether the statement returns, or exits a block that is around it.
+fn jumps_out(statement: &Statement<'_>) -> bool {
+    let mut later = BodyList::new();
+    later.enter(statement, is_target(statement) as u32);
+    let mut left = MOST_READ;
+    while let Some((mut next, targets)) = later.pop() {
+        while let Some(inner) = &next.next() {
+            match inner {
+                Statement::Return(_) => return true,
+                Statement::Exit(depth) if *depth >= targets => return true,
+                _ if left == 0 => return false,
+                _ => later.enter(inner, targets.saturating_add(is_target(inner) as u32)),
+            }
+            left = left.saturating_sub(1);
+        }
+    }
+    false
+}
+
+/// How the body ends, or the storage that it ends in. One that aborts after a check that jumps out
+/// is taken to go on.
+pub fn ending_of(mut body: Body<'_>) -> Ending {
+    let (mut ending, mut is_after_jumps) = (Ending::GoesOn, false);
+    let mut checked = None;
+    loop {
+        let here = body.clone();
+        let Some(statement) = body.next() else {
+            break;
+        };
+        // What follows a loop or a branch may be unreachable because every way out of that jumps.
+        ending = if is_stop(&statement) && (ending == Ending::Aborts || !is_after_jumps) {
+            Ending::Aborts
+        } else if matches!(statement, Statement::Return(_)) {
+            Ending::Returns
+        } else if let Statement::Exit(depth) = &statement {
+            Ending::Exits(*depth)
+        } else {
+            Ending::GoesOn
+        };
+        is_after_jumps = holds_bodies(&statement);
+        if let Statement::WithStorage(_, _, inner) = statement
+            && is_ending(body.clone())
+        {
+            (body, is_after_jumps) = (inner, false);
+        } else if is_after_jumps {
+            checked = Some(here);
+        }
+    }
+    if ending == Ending::Aborts
+        && let Some(mut from) = checked
+        && let Some(check) = from.next()
+        && jumps_out(&check)
+    {
+        return Ending::GoesOn;
+    }
+    ending
+}
+
+/// Whether it is a match of two arms, of which the first goes on, as after `?` or `let .. else`. A first
+/// arm or an `if` that returns is as often a short way for what is common.
+pub fn may_go_on(statement: &Statement<'_>) -> bool {
+    let Statement::Switch(_, arms, last) = statement else {
+        return false;
+    };
+    let mut arms = arms.clone();
+    match (arms.next(), arms.len()) {
+        (Some(first), 0) => ending_of(first.body) == Ending::GoesOn,
+        (Some(first), 1) => is_ending(last.clone()) && ending_of(first.body) == Ending::GoesOn,
+        _ => false,
+    }
+}
+
+/// The callees of the calls that are in no arm, up to the first `if` that returns.
+pub fn add_usual_calls(body: Body<'_>, callees: &mut HashSet<u64>) {
+    let mut walk = Walk::new(body);
+    loop {
+        while let Some(statement) = walk.next() {
+            match statement {
+                Statement::Call(_, FunctionRef::Function(id, _), _) => {
+                    callees.insert(id.to_bits());
+                }
+                Statement::WithStorage(_, _, inner)
+                | Statement::Block(inner)
+                | Statement::Loop(inner) => walk.enter(inner, ()),
+                Statement::Cond(_, on_true, on_false) => {
+                    if ending_of(on_true) == Ending::Returns
+                        || ending_of(on_false) == Ending::Returns
+                    {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if walk.leave().is_none() {
+            return;
+        }
+    }
+}
+
+/// Whether it makes a call that isn't cold, on a way that doesn't abort.
+pub fn makes_calls(body: Body<'_>, plan: &Plan<'_>) -> bool {
+    let mut later = BodyList::new();
+    later.push(body, false);
+    while let Some((mut next, is_arm)) = later.pop() {
+        if is_arm && ending_of(next.clone()) == Ending::Aborts {
+            continue;
+        }
+        while let Some(statement) = &next.next() {
+            if matches!(statement, Statement::Call(..)) && !plan.calls_cold(statement) {
+                if !aborts_at_once(next.clone()) {
+                    return true;
+                }
+                break;
+            }
+            let has_arms = matches!(statement, Statement::Cond(..) | Statement::Switch(..));
+            later.enter(statement, has_arms);
+        }
+    }
+    false
+}
+
+/// Whether it has at most half of the statements. Bytes wouldn't do: a draft's depend on the terms
+/// that its worker has met. `half` keeps the count.
+pub fn is_lesser_part(part: Body<'_>, whole: &Body<'_>, half: &mut Option<u32>) -> bool {
+    let most = match *half {
+        Some(most) => most,
+        None => count_to(whole.clone(), 2 * MOST_IN_PART) / 2,
+    };
+    *half = Some(most);
+    count_to(part, most.saturating_add(1)) <= most
+}
+
+fn count_to(body: Body<'_>, most: u32) -> u32 {
+    let (mut all, mut count) = (AllStatements::new(body), 0u32);
+    while count < most && all.next().is_some() {
+        count += 1;
+    }
+    count
+}
+
+fn is_ending(mut rest: Body<'_>) -> bool {
+    matches!(rest.next(), None | Some(Statement::Unreachable))
+}
+
+/// Whether the body aborts before it branches.
+pub fn aborts_at_once(mut body: Body<'_>) -> bool {
+    while let Some(statement) = body.next() {
+        match statement {
+            Statement::WithStorage(_, _, inner) => body = inner,
+            Statement::Assign(..) | Statement::Store(..) | Statement::Call(..) => {}
+            last => return is_stop(&last),
+        }
+    }
+    false
+}
+
+/// How the body ends, if that is soon and nothing jumps elsewhere first.
+pub fn early_ending(mut body: Body<'_>) -> Ending {
+    let mut left = MOST_READ;
+    while left > 0
+        && let Some(statement) = body.next()
+    {
+        left -= 1;
+        match statement {
+            Statement::Return(_) => return Ending::Returns,
+            Statement::Exit(depth) => return Ending::Exits(depth),
+            Statement::WithStorage(_, _, inner) if is_ending(body.clone()) => body = inner,
+            other if holds_bodies(&other) => {
+                left /= 2;
+                if matches!(other, Statement::Loop(_)) || jumps_out(&other) {
+                    return Ending::GoesOn;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ending::GoesOn
+}

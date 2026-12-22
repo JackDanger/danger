@@ -1,0 +1,474 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each case of `fold.rt` gives what its operator does, unless that faults.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.specializer_rules.specs.Folding use
+    binary_bits, flipped, keeps_left, masked, sign_extended, unary_bits
+from Rattle.specializer_rules.specs.Lemmas.Folding.Words use
+    either_is_small, flipped_is_rank, masked_complement, masked_difference, masked_extension,
+    masked_small, masked_word
+from RattleDenotation.Context use Action, Context, concrete, has_type
+from RattleDenotation.Expressions use Locals, evaluate, read_as, scalar_value
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleLanguage.Operators use binary_value, int_binary, int_result, is_shift, quotient
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits_iff, from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Operand, Rvalue, Ty, UnaryOp, add, any_nan, binary, bit_and, bit_or,
+    bit_xor, bool, cast, constant, div, int, mul, neg, rem, saturating, shl, shr, strict, sub,
+    truncating_cast, u8, unary, wrapping
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, from_bits, int, width
+from RattleMirOptimizer.Folding use
+    Computes, IsScalar, Scalar, a_bool, an_int, compared, computes_add, computes_and, computes_div,
+    computes_mul, computes_or, computes_rem, computes_shl, computes_shr, computes_sub, computes_xor,
+    scalar_of
+from RattleMirOptimizer.Proofs.Locals.Bits use
+    bool_constant, computes_int, flag, with_bool, with_int
+from RattleMirOptimizer.Proofs.Locals.Folding use
+    arithmetic_folds, by_operands, cast_folds, comparison_folds, complement_folds, negation_folds,
+    truncation_folds
+from RattleMirOptimizer.Proofs.Locals.Numbers use
+    HasBits, constant_bits, int_constant, int_of_type, is_of
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_equal, at_most_first, at_most_none, at_most_refl, at_most_trans
+from RattleMirOptimizer.Propagate use FoldsTo
+from native.Bits use bit_and-le_left
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Nat use zero-add
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Results that fit
+
+in_any_mode : (mode : Mode) (ty : IntTy) (n : ℤ)
+    → fits ty n ≡ true
+    → AtMost (int_result mode ty n) (some (int ty n))
+in_any_mode strict ty n is_small = at_most_equal (ap (λ it. only_if it (Value.int ty n)) is_small)
+in_any_mode wrapping ty n is_small =
+    at_most_equal (ap (λ it. some (Value.int ty it)) (from_bits-to_bits ty n is_small))
+in_any_mode saturating _ _ is_small = at_most_equal (rw is_small)
+in_any_mode any_nan _ _ _ = at_most_none
+
+unless : {A : Type 0} (test : Bool) {less more : Option A}
+    → (test ≡ true → AtMost less more)
+    → AtMost (cond test less none) more
+unless true h = h refl
+unless false _ = at_most_none
+
+small_number : (ty : IntTy) (n : ℤ) (bits : ℕ) → bits < 2 → HasBits bits (int ty n) → n ≡ pos bits
+small_number ty n bits is_small has =
+    sym (from_bits-to_bits ty n has.1) ∙ ap (from_bits ty) has.0 ∙ by_type ty
+  where
+    by_type : (own : IntTy) → from_bits own bits ≡ pos bits
+    by_type u8 = grind_qf only is_small
+    by_type _ = grind_qf only is_small
+
+kept_left : (operator : BinaryOp) (ty : IntTy) (x : ℤ) (b : ℕ)
+    → keeps_left operator b ≡ true
+    → fits ty x ≡ true
+    → AtMost (int_binary operator ty x (pos b)) (some (int ty x))
+kept_left operator ty x b keeps is_small = by_cases operator keeps
+  where
+    gives_left : (mode : Mode) (n : ℤ) → n ≡ x → AtMost (int_result mode ty n) (some (int ty x))
+    gives_left mode _ same =
+        subst (λ it. AtMost (int_result mode ty it) (some (int ty x))) (sym same)
+          (in_any_mode mode ty x is_small)
+
+    at : (it : BinaryOp) (k : ℕ)
+        → eqb b k ≡ true
+        → AtMost (int_binary it ty x (pos k)) (some (int ty x))
+        → AtMost (int_binary it ty x (pos b)) (some (int ty x))
+    at it k test =
+        subst (λ n. AtMost (int_binary it ty x (pos n)) (some (int ty x)))
+          (sym ((eqb-eq-true_iff b k).0 test))
+
+    by_cases : (it : BinaryOp)
+        → keeps_left it b ≡ true
+        → AtMost (int_binary it ty x (pos b)) (some (int ty x))
+    by_cases (add mode) test =
+        at (add mode) 0 test (gives_left mode _ (eq_of_parts (x +ℤ pos 0) x (omega integers)))
+    by_cases (sub mode) test =
+        at (sub mode) 0 test (gives_left mode _ (eq_of_parts (x -ℤ pos 0) x (omega integers)))
+    by_cases (mul mode) test =
+        at (mul mode) 1 test (gives_left mode _ (eq_of_parts (x *ℤ pos 1) x (omega integers)))
+    by_cases (div mode) test =
+        at (div mode) 1 test (gives_left mode _ (eq_of_parts (x /ℤ pos 1) x (omega integers)))
+    by_cases _ never = absurd (false≢true never)
+
+keeps_by_small : (operator : BinaryOp) (b : ℕ) → keeps_left operator b ≡ true → b < 2
+keeps_by_small (add _) _ test = grind_qf only test
+keeps_by_small (sub _) _ test = grind_qf only test
+keeps_by_small (mul _) _ test = grind_qf only test
+keeps_by_small (div _) _ test = grind_qf only test
+keeps_by_small _ _ never = absurd (false≢true never)
+
+unsigned_quotient : (ty : IntTy) (x y : ℤ)
+    → (scalar_of ty).sign ≡ 0
+    → fits ty x ≡ true
+    → fits ty y ≡ true
+    → fits ty (x /ℤ y) ≡ true
+unsigned_quotient ty (pos m) (pos n) _ first _ =
+    (fits_iff ty (pos (m / n))).1 (omega, omega only ((fits_iff ty (pos m)).0 first).1)
+unsigned_quotient u8 _ _ unsigned first second = absurd (grind_qf only (unsigned, first, second))
+unsigned_quotient _ _ _ unsigned first second = absurd (grind_qf only (unsigned, first, second))
+
+-- Dividing unsigned numbers never overflows.
+quotient_is_exact : (mode : Mode) (ty : IntTy) (x y : ℤ)
+    → (scalar_of ty).sign ≡ 0
+    → fits ty x ≡ true
+    → fits ty y ≡ true
+    → AtMost (quotient mode ty x y) (quotient strict ty x y)
+quotient_is_exact mode ty x y unsigned first second =
+    let is_small = unsigned_quotient ty x y unsigned first second in
+    elim (eqb_ℤ y (pos 0))
+      as (λ it.
+        AtMost (cond it none (int_result mode ty (x /ℤ y)))
+          (cond it none (int_result strict ty (x /ℤ y)))) [
+            | true ↦ at_most_refl
+            | false ↦
+                at_most_trans (in_any_mode mode ty (x /ℤ y) is_small)
+                  (at_most_equal (ap (λ it. only_if it (Value.int ty (x /ℤ y))) (sym is_small)))
+          ]
+
+-- ## Constants that are read are in range
+
+mod _ (context : Context) where
+  folds_where : {P : Type 0} {e : Rvalue} {result : Operand}
+      → ((locals : Locals) (action : Action) → evaluate context locals e ≡ some action → P)
+      → (P → FoldsTo context e result)
+      → FoldsTo context e result
+  folds_where holds folds = record {
+    always = λ locals action found. (folds (holds locals action found)).always locals action found;
+  }
+
+  at_bits : {e : Rvalue} (ty : Ty) {m n : ℕ}
+      → n ≡ m
+      → FoldsTo context e (constant ty m)
+      → FoldsTo context e (constant ty n)
+  at_bits {e} ty same = subst (λ it. FoldsTo context e (constant ty it)) (sym same)
+
+  abbrev IsOf : Scalar → Value → Type 0
+  IsOf it value =
+      ((x : Bool) × (value ≡ bool x) × (it.count ≡ 2))
+      ⊎ ((own : IntTy) × (x : ℤ) × (value ≡ int own x) × (it.count ≡ 2 ^ width own))
+
+  of_kind : (ty : Ty) (value : Value) (own : Option Concrete) (it : Scalar)
+      → IsScalar own it
+      → concrete context ty ≡ own
+      → has_type context value ty ≡ true
+      → IsOf it value
+  of_kind ty value _ _ (an_int own _) is_int typed =
+      let (x, is_x, _) = int_of_type context ty own is_int value typed in inr (own, x, is_x, refl)
+  of_kind _ value _ _ a_bool is_bool typed =
+      as_flag value (sym (ap (is_of context.declarations value) is_bool) ∙ typed)
+    where
+      as_flag :
+          (it : Value) → is_of context.declarations it (some (scalar bool)) ≡ true → IsOf flag it
+      as_flag (bool x) _ = inl (x, refl, refl)
+      as_flag _ never = absurd (false≢true never)
+
+  bits_are_small : (it : Scalar) (value : Value) (bits : ℕ)
+      → IsOf it value
+      → HasBits bits value
+      → bits < it.count
+  bits_are_small _ _ bits (inl (_, is_x, count)) has =
+      omega only ((subst (HasBits bits) is_x has).1, count)
+  bits_are_small _ _ bits (inr (own, x, is_x, count)) has =
+      omega only ((subst (HasBits bits) is_x has).0, to_bits-lt own x, count)
+
+  -- Only a shift's operands may differ in their types.
+  right_is_of : (it : Scalar) (operator : BinaryOp) (left right result : Value)
+      → is_shift operator ≡ false
+      → IsOf it left
+      → binary_value operator left right ≡ some result
+      → IsOf it right
+  right_is_of _ operator _ right result _ (inl (x, is_x, count)) found =
+      elim (with_bool operator x right) [
+        | inl (y, is_y) ↦ inl (y, is_y, count)
+        | inr faults ↦ absurd (
+            none-ne-some result
+              (sym faults ∙ ap (λ v. binary_value operator v right) (sym is_x) ∙ found))
+      ]
+  right_is_of _ operator _ right result plain (inr (own, x, is_x, count)) found =
+      elim (with_int operator own x right) [
+        | inl (other, y, is_y) ↦
+            let computes = int_binary operator own x y in
+            let same = passes (eqb_IntTy own other) computes (
+              ap (λ b. cond (b || eqb_IntTy own other) computes none) (sym plain)
+              ∙ ap₂ (binary_value operator) (sym is_x) (sym is_y)
+              ∙ found) in
+            inr (other, y, is_y, count ∙ ap (λ t. 2 ^ width t) (eq_of_eqb_IntTy own other same))
+        | inr faults ↦ absurd (
+            none-ne-some result
+              (sym faults ∙ ap (λ v. binary_value operator v right) (sym is_x) ∙ found))
+      ]
+    where
+      passes : (test : Bool) (it : Option Value) → cond test it none ≡ some result → test ≡ true
+      passes true _ _ = refl
+      passes false _ never = absurd (none-ne-some result never)
+
+  mod _ (ty : Ty) (it : Scalar) (kind : IsScalar (concrete context ty) it) where
+    read_is_small : (locals : Locals) (own : Ty) (a : ℕ) (value : Value)
+        → read_as context locals ty (constant own a) ≡ some value
+        → IsOf it value × (a < it.count)
+    read_is_small _ own a value found =
+        let (first, has_first, checked) =
+          bind_found (scalar_value context own a) (λ v. only_if (has_type context v ty) v) found in
+        let (typed, same) = only_if_found (has_type context first ty) first checked in
+        let is_of_it = of_kind ty first _ it kind refl typed in
+        (subst (IsOf it) same is_of_it,
+          bits_are_small it first a is_of_it (constant_bits context own a first has_first))
+
+    -- An operator of one constant.
+    operand_is_small :
+        {A B : Type 0} (locals : Locals) (own : Ty) (a : ℕ) (f : Value → Option A)
+        (g : A → Option B) (result : B)
+        → bind (bind (read_as context locals ty (constant own a)) f) g ≡ some result
+        → a < it.count
+    operand_is_small locals own a f g _ found =
+        let first = read_as context locals ty (constant own a) in
+        let (_, applied, _) = bind_found (bind first f) g found in
+        let (value, is_read, _) = bind_found first f applied in
+        (read_is_small locals own a value is_read).1
+
+    operands_are_small :
+        (operator : BinaryOp) (left right : Ty) (a b : ℕ) (locals : Locals) (action : Action)
+        → evaluate context locals (binary operator ty (constant left a) (constant right b))
+          ≡ some action
+        → (a < it.count) × (is_shift operator ≡ false → b < it.count)
+    operands_are_small operator left right a b locals _ found =
+        let (x, has_x, more) = bind_found (read_as context locals ty (constant left a)) _ found in
+        let (y, has_y, computes) = bind_found (scalar_value context right b) _ more in
+        let (result, has_result, _) = bind_found (binary_value operator x y) _ computes in
+        let (is_of_it, is_small) = read_is_small locals left a x has_x in
+        (is_small,
+          λ plain.
+            bits_are_small it y b (right_is_of it operator x y result plain is_of_it has_result)
+              (constant_bits context right b y has_y))
+
+    -- ## The cases
+
+    pub unary_folds : (operator : UnaryOp) (own : Ty) (a bits : ℕ)
+        → unary_bits operator a ≡ some bits
+        → FoldsTo context (unary operator ty (constant own a)) (constant ty (masked it bits))
+    unary_folds neg own a bits found =
+        folds_where (λ locals. operand_is_small locals own a _ _)
+          λ is_small.
+            at_bits ty
+              (ap (masked it) (sym (some-injective _ bits found))
+                ∙ masked_difference kind 0 a is_small
+                ∙ ap (λ n. n % it.count) (zero-add (it.count - a)))
+              (negation_folds context ty it kind own a)
+    unary_folds UnaryOp.not own a bits found =
+        folds_where (λ locals. operand_is_small locals own a _ _)
+          λ is_small.
+            at_bits ty
+              (ap (masked it) (sym (some-injective _ bits found))
+                ∙ masked_complement kind a is_small)
+              (complement_folds context ty it kind own a)
+    unary_folds _ _ _ bits never = absurd (none-ne-some bits never)
+
+    mod _ (to : Ty) (target : Scalar) (target_kind : IsScalar (concrete context to) target)
+        (own : Ty) (a : ℕ) where
+      pub exact_cast_folds :
+          FoldsTo context
+            (cast ty to (constant own a))
+            (constant to (masked target (sign_extended it a)))
+      exact_cast_folds =
+          folds_where (λ locals. operand_is_small locals own a _ _)
+            λ is_small.
+              at_bits to (masked_extension kind target_kind a is_small)
+                (cast_folds context ty it kind to target target_kind own a)
+
+      pub truncating_cast_folds :
+          FoldsTo context
+            (truncating_cast ty to (constant own a))
+            (constant to (masked target (sign_extended it a)))
+      truncating_cast_folds =
+          folds_where (λ locals. operand_is_small locals own a _ _)
+            λ is_small.
+              at_bits to (masked_extension kind target_kind a is_small)
+                (truncation_folds context ty it kind to target target_kind own a)
+
+    pub left_is_kept : (operator : BinaryOp) (a : Operand) (right : Ty) (b : ℕ)
+        → keeps_left operator b ≡ true
+        → FoldsTo context (binary operator ty a (constant right b)) a
+    left_is_kept operator a right b keeps =
+        by_operands context operator ty right a a b (λ _. Unit) it kind tt
+          (λ _ x _ reads _ _. (x, on_bools x (eqb b 1) operator keeps, reads))
+          λ _ own other x y _ is_small _ reads has _. (int own x,
+            unless (is_shift operator || eqb_IntTy own other) λ _.
+              subst (λ n. AtMost (int_binary operator own x n) (some (int own x)))
+                (sym (small_number other y b (keeps_by_small operator b keeps) has))
+                (kept_left operator own x b keeps is_small),
+            reads, refl)
+      where
+        on_bools : (x y : Bool) (o : BinaryOp)
+            → keeps_left o b ≡ true
+            → AtMost (binary_value o (bool x) (bool y)) (some (bool x))
+        on_bools _ _ (add _) _ = at_most_none
+        on_bools _ _ (sub _) _ = at_most_none
+        on_bools _ _ (mul _) _ = at_most_none
+        on_bools _ _ (div _) _ = at_most_none
+        on_bools _ _ _ never = absurd (false≢true never)
+
+    mod _ (left right : Ty) (a b : ℕ) where
+      pub order_folds : (operator : BinaryOp) (holds : Bool)
+          → compared operator (flipped it a) (flipped it b) ≡ some holds
+          → FoldsTo context
+              (binary operator ty (constant left a) (constant right b))
+              (constant bool (cond holds 1 0))
+      order_folds operator holds found =
+          folds_where (operands_are_small operator left right a b) λ (first, second).
+            comparison_folds context ty it kind operator left right a b holds (
+              sym (
+                ap₂ (compared operator) (flipped_is_rank kind a first)
+                  (flipped_is_rank kind b (second (is_plain operator found))))
+              ∙ found)
+        where
+          is_plain : (o : BinaryOp)
+              → compared o (flipped it a) (flipped it b) ≡ some holds
+              → is_shift o ≡ false
+          is_plain (shl _) never = absurd (none-ne-some holds never)
+          is_plain (shr _) never = absurd (none-ne-some holds never)
+          is_plain BinaryOp.rotate_left never = absurd (none-ne-some holds never)
+          is_plain BinaryOp.rotate_right never = absurd (none-ne-some holds never)
+          is_plain _ _ = refl
+
+      abbrev Folds : BinaryOp → ℕ → Type 0
+      Folds operator bits =
+          FoldsTo context (binary operator ty (constant left a) (constant right b))
+            (constant ty bits)
+
+      -- A quotient or a remainder, in any mode.
+      division_folds : (is_quotient : Bool) (mode : Mode) (bits : ℕ)
+          → it.sign ≡ 0
+          → Computes it a b (cond is_quotient (div strict) (rem strict)) bits
+          → bits < it.count
+          → Folds (cond is_quotient (div mode) (rem mode)) bits
+      division_folds is_quotient mode bits unsigned computes bound =
+          let exactly = cond is_quotient (div strict) (rem strict) in
+          by_operands context (cond is_quotient (div mode) (rem mode)) ty right (constant left a)
+            (constant ty bits) b
+            (λ s. (s.sign ≡ 0) × Computes s a b exactly bits × (bits < s.count)) it kind
+            (unsigned, computes, bound)
+            (λ _ x is_bool _ _ p. (eqb bits 1, on_bools is_quotient x (eqb b 1) _,
+              bool_constant context ty is_bool bits p.2))
+            λ _ own other x y is_narrow is_small is_int reads has p. (int own (from_bits own bits),
+              at_most_trans (on_ints is_quotient own other x y p.0 is_small has.1) (
+                computes_int own is_narrow x is_small other y b
+                  (subst (λ v. Computes (scalar_of own) v b exactly bits)
+                    (sym (constant_bits context left a (int own x) reads).0) p.1)
+                  has p.2),
+              int_constant context ty own is_int bits p.2, refl)
+        where
+          on_bools : (which x y : Bool) (more : Option Value)
+              → AtMost (binary_value (cond which (div mode) (rem mode)) (bool x) (bool y)) more
+          on_bools true _ _ _ = at_most_none
+          on_bools false _ _ _ = at_most_none
+
+          same_types : (f : Option Value → Option Value) (own other : IntTy) (x y : ℤ)
+              → (AtMost (quotient mode own x y) (quotient strict own x y)
+                  → AtMost (f (quotient mode own x y)) (f (quotient strict own x y)))
+              → (scalar_of own).sign ≡ 0
+              → fits own x ≡ true
+              → fits other y ≡ true
+              → AtMost
+                  (cond (eqb_IntTy own other) (f (quotient mode own x y)) none)
+                  (cond (eqb_IntTy own other) (f (quotient strict own x y)) none)
+          same_types f own other x y lift no_sign first second = unless _ λ same.
+              at_most_trans
+                (lift (
+                  quotient_is_exact mode own x y no_sign first
+                    (ap (λ t. fits t y) (eq_of_eqb_IntTy own other same) ∙ second)))
+                (at_most_equal (ap (λ t. cond t (f (quotient strict own x y)) none) (sym same)))
+
+          on_ints : (which : Bool) (own other : IntTy) (x y : ℤ)
+              → (scalar_of own).sign ≡ 0
+              → fits own x ≡ true
+              → fits other y ≡ true
+              → AtMost
+                  (binary_value (cond which (div mode) (rem mode)) (int own x) (int other y))
+                  (binary_value (cond which (div strict) (rem strict)) (int own x) (int other y))
+          on_ints true own other x y = same_types (λ found. found) own other x y λ h. h
+          on_ints false own other x y =
+              same_types (λ found. bind found λ _. some (Value.int own (x %ℤ y))) own other x y
+                (at_most_first _)
+
+      wrapped : (operator : BinaryOp) (n bits : ℕ)
+          → Computes it a b operator (n % it.count)
+          → a < it.count
+          → bits ≡ n % it.count
+          → Folds operator bits
+      wrapped operator n _ computes is_small same = at_bits ty same (
+          arithmetic_folds context ty it kind operator left right a b (n % it.count) computes
+            (omega only is_small))
+
+      exact : (operator : BinaryOp) (n : ℕ)
+          → Computes it a b operator n
+          → n < it.count
+          → Folds operator (masked it n)
+      exact operator n computes is_small =
+          at_bits ty (masked_small kind n is_small)
+            (arithmetic_folds context ty it kind operator left right a b n computes is_small)
+
+      tested : (operator : BinaryOp) (test : Bool) (n bits : ℕ)
+          → only_if test n ≡ some bits
+          → (test ≡ true → Folds operator (masked it n))
+          → Folds operator (masked it bits)
+      tested operator test n _ found folds =
+          let (passes, same) = only_if_found test n found in
+          subst (λ it'. Folds operator (masked it it')) same (folds passes)
+
+      in_range : (operator : BinaryOp) (bits : ℕ)
+          → binary_bits it operator a b ≡ some bits
+          → (a < it.count) × (is_shift operator ≡ false → b < it.count)
+          → Folds operator (masked it bits)
+      in_range (add mode) bits found small = tested _ _ _ bits found λ ok.
+          wrapped (add mode) (a + b) _ (computes_add mode ok) small.0 (masked_word kind (a + b))
+      in_range (sub mode) bits found small = tested _ _ _ bits found λ ok.
+          wrapped (sub mode) (a + (it.count - b)) _ (computes_sub mode ok) small.0
+            (masked_difference kind a b (small.1 refl))
+      in_range (mul mode) bits found small = tested _ _ _ bits found λ ok.
+          wrapped (mul mode) (a * b) _ (computes_mul mode ok) small.0 (masked_word kind (a * b))
+      in_range (shl mode) bits found small = tested _ _ _ bits found λ ok.
+          wrapped (shl mode) (a * 2 ^ b) _ (computes_shl mode (grind_qf only ok)) small.0
+            (masked_word kind (a * 2 ^ b))
+      in_range (shr mode) bits found small = tested _ _ _ bits found λ ok.
+          exact (shr mode) (a / 2 ^ b) (computes_shr mode (grind_qf only ok) (grind_qf only ok))
+            (omega only small.0)
+      in_range (div mode) bits found small = tested _ _ _ bits found λ ok.
+          let unsigned : it.sign ≡ 0 = grind_qf only ok in
+          let bound : a / b < it.count = omega only small.0 in
+          at_bits ty (masked_small kind (a / b) bound)
+            (division_folds true mode (a / b) unsigned (computes_div unsigned) bound)
+      in_range (rem mode) bits found small = tested _ _ _ bits found λ ok.
+          let unsigned : it.sign ≡ 0 = grind_qf only ok in
+          let bound : a % b < it.count = omega only small.0 in
+          at_bits ty (masked_small kind (a % b) bound)
+            (division_folds false mode (a % b) unsigned (computes_rem unsigned) bound)
+      in_range bit_and bits found small =
+          tested _ true _ bits found
+            λ _. exact bit_and _ computes_and (omega only (small.0, bit_and-le_left a b))
+      in_range bit_or bits found small =
+          tested _ true _ bits found
+            λ _. exact bit_or _ computes_or (either_is_small kind a b small.0 (small.1 refl)).0
+      in_range bit_xor bits found small =
+          tested _ true _ bits found
+            λ _. exact bit_xor _ computes_xor (either_is_small kind a b small.0 (small.1 refl)).1
+      in_range _ bits never _ = absurd (none-ne-some bits never)
+
+      pub binary_folds : (operator : BinaryOp) (bits : ℕ)
+          → binary_bits it operator a b ≡ some bits
+          → FoldsTo context
+              (binary operator ty (constant left a) (constant right b))
+              (constant ty (masked it bits))
+      binary_folds operator bits found =
+          folds_where (operands_are_small operator left right a b) (in_range operator bits found)

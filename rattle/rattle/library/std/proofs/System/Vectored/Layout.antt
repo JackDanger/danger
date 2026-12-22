@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- An item is a pointer and then a size, with no padding, on every target.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Layout use Layout, has_overlaid_fields, is_overlaid, layout_within
+from RattleLanguage.Layout.Rules use round_up
+from RattleLanguage.Layout.Scalars use int_layout, pointer_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use TypeDefinition, default_repr
+from RattleLanguage.Target use PointerSize, bits32, bits64, unsigned_word, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, instance_of, no_args
+from RattleLanguage.Value use Value, aggregate, next_value, no_values, width
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleOwnership.Values use
+    HasLayout, HasVariants, IsValidTarget, layout_for, raw_pointer_type, shape_for, type_size
+from RattleSep.Places.Aggregates use arranged
+from RattleSep.Places.Alignments use
+    align_1, alignment_bounds, capped, either_number, int_alignment, less_aligned, rounding,
+    sum_aligned
+from RattleSep.Places.Layouts use hiding, is_arranged
+from RattleSep.Places.Plans use IfAny, if_found
+from RattleSep.Places.Shapes use pointer_alignment, word_alignment
+from RattleSep.Places.Typing use flat_is, structure_of
+from RattleSep.Statements.Scalars use usize_type
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub word : ℕ
+  word = word_bytes D.target
+
+  abbrev pub pointer : Layout
+  pointer = pointer_layout D.target 0
+
+  abbrev usize : Layout
+  usize = int_layout D.target (unsigned_word D.target)
+
+  abbrev pub item_fields : List (List Concrete)
+  item_fields = [ [ raw_pointer_type, usize_type ] ]
+
+  abbrev item_shape : Shape
+  item_shape = arranged default_repr [ [ pointer, usize ] ]
+
+  usize_is_word : usize.size ≡ word
+  usize_is_word =
+      elim D.target.pointer_size
+        as (λ (size : PointerSize).
+          let target = record D.target { pointer_size = size } in
+          width (unsigned_word target) / 8 ≡ word_bytes target) [ bits32 ↦ refl | bits64 ↦ refl ]
+
+  abbrev pub IsSmall : (align : ℕ) → Type 0
+  IsSmall align = IsAlignment align × align ≤ word
+
+  pub larger : {a b : ℕ} → IsSmall a → IsSmall b → IsSmall (max a b)
+  larger {a} {b} x y = either_number IsSmall a b (λ _. x) λ _. y
+
+  pub as_last : {a : ℕ} → IsSmall a → IsSmall (max a 0)
+  as_last {a} = subst IsSmall {x = a} {y = max a 0} omega
+
+  pub no_padding :
+      {align : ℕ} → IsSmall align → (n m : ℕ) → n ≡ m → m % word ≡ 0 → round_up n align ≡ m
+  no_padding {align} small _ m same is_whole =
+      ap (λ k. round_up k align) same
+      ∙ (rounding m small.0).1 (less_aligned m small.0 word_alignment small.1 is_whole)
+
+  abbrev first_offset : ℕ
+  first_offset = round_up 0 pointer.align
+
+  abbrev second_offset : ℕ
+  second_offset = round_up (first_offset + word) usize.align
+
+  offsets :
+      IsValidTarget D.target
+      → (first_offset ≡ 0) × (second_offset ≡ word) × (item_shape.size ≡ word + word)
+  offsets valid =
+      let (positive, at_zero, at_word) = alignment_bounds word_alignment in
+      let at_end = sum_aligned word word word at_word at_word in
+      let one : IsSmall 1 = (align_1, positive) in
+      let a : IsSmall pointer.align = (pointer_alignment valid, valid.pointers_fit) in
+      let b : IsSmall usize.align =
+        (capped (int_alignment (unsigned_word D.target)) valid.int_max_align,
+          omega only usize_is_word) in
+      let both = larger one (larger a (as_last b)) in
+      let at_start = no_padding a 0 0 refl at_zero in
+      let in_middle = no_padding b (first_offset + word) word (omega only at_start) at_word in
+      let ends = max (first_offset + word) (max (second_offset + usize.size) 0) in
+      let padded =
+        no_padding both ends (word + word) (omega only (at_start, in_middle, usize_is_word))
+          at_end in
+      (at_start, in_middle,
+        no_padding (larger one (as_last both)) _ (word + word) (omega only padded) at_end)
+
+  abbrev pub HoldsWords : Bytes → (start size : Value) → Type 0
+  HoldsWords bytes start size =
+      ((pointer_layout D.target 0).decode bytes ≡ some start)
+      × ((int_layout D.target (unsigned_word D.target)).decode (from_offset word bytes) ≡ some size)
+
+  abbrev as_item : Concrete → (start size : Value) → Value
+  as_item c start size = aggregate c 0 (next_value start (next_value size no_values))
+
+  both_decode : {c : Concrete} {start size : Value} (a b : Option Value)
+      → bind
+          (bind a
+            λ x. bind (bind b λ y. some (next_value y no_values)) λ rest. some (next_value x rest))
+          (λ values. some (aggregate c 0 values))
+        ≡ some (as_item c start size)
+      → (a ≡ some start) × (b ≡ some size)
+  both_decode (some _) (some _) same = (cc only same, cc only same)
+  both_decode (some _) none same = absurd (cc only same)
+  both_decode none _ same = absurd (cc only same)
+
+  pub record IsItem (c : Concrete) : Type 0 where
+    pub size : HasLayout c → type_size c ≡ word + word
+    pub decodes : {start size : Value} (bytes : Bytes)
+        → HasLayout c
+        → (layout_for c).decode bytes
+          ≡ some (aggregate c 0 (next_value start (next_value size no_values)))
+        → HoldsWords bytes start size
+
+  pub has_shape : {id : ℕ} {definition : TypeDefinition} {hides : Bool} {fields : List (List Concrete)}
+      → HasVariants (instance_of id no_args) hides fields
+      → D.types id ≡ some definition
+      → definition.repr ≡ default_repr
+      → (layouts : List (List Layout))
+      → ((depth : ℕ) → IfAny (layouts ≡◌) (traverse (traverse (layout_within D depth)) fields))
+      → HasLayout (instance_of id no_args)
+      → arranged default_repr layouts ≡ shape_for (instance_of id no_args)
+  has_shape {id} {definition} {fields} declared defined is_plain layouts at_any_depth laid =
+      let depth = D.limits.max_type_depth in
+      let it =
+        is_arranged (layout_within D depth) (is_proper_within D depth) id no_args definition
+          (shape_for (instance_of id no_args)) defined (structure_of laid declared).has_shape in
+      let are_those =
+        if_found (layouts ≡◌)
+          (ap (traverse (traverse (layout_within D depth)))
+              (some-injective fields it.types (sym declared.variants_are ∙ it.are_types))
+            ∙ it.laid_out)
+          (at_any_depth depth) in
+      (λ i. arranged (sym is_plain i) (are_those i)) ∙ it.is
+
+  mod _ {id : ℕ} {definition : TypeDefinition} {hides : Bool}
+      (declared : HasVariants (instance_of id no_args) hides item_fields)
+      (defined : D.types id ≡ some definition) (is_plain : definition.repr ≡ default_repr) where
+    pub is_item : IsValidTarget D.target → IsItem (instance_of id no_args)
+    is_item valid =
+        let c = instance_of id no_args in
+        let (at_start, in_middle, at_end) = offsets valid in
+        let flat : has_overlaid_fields D c ≡ false =
+          (λ i. elim (defined i) as (λ _. Bool) [ some t ↦ is_overlaid t.repr | none ↦ false ])
+          ∙ λ i. is_overlaid (is_plain i) in
+        let has_layout = λ (laid : HasLayout c).
+          ap (λ shape. hiding hides (aggregate_layout D.target c shape))
+            (has_shape declared defined is_plain [ [ pointer, usize ] ]
+              (elim [ zero ↦ tt | suc _ ↦ refl ]) laid)
+          ∙ flat_is (structure_of laid declared) flat in
+        record {
+          size = λ laid. ap (λ (it : Layout). it.size) (sym (has_layout laid)) ∙ at_end;
+          decodes = λ bytes laid found.
+              let (start, size) =
+                both_decode (pointer.decode (from_offset first_offset bytes))
+                  (usize.decode (from_offset second_offset bytes))
+                  (ap (λ (it : Layout). it.decode bytes) (has_layout laid) ∙ found) in
+              let same : bytes ≡ from_offset first_offset bytes =
+                fun_ext λ i. ap bytes {x = i} {y = first_offset + i} (omega only at_start) in
+              (ap pointer.decode same ∙ start,
+                ap (λ n. usize.decode (from_offset n bytes)) (sym in_middle) ∙ size);
+        }

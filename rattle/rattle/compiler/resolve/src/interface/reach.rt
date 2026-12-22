@@ -1,0 +1,710 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finding the modules and items that another crate could come to use.
+//!
+//! An impl goes with its outermost type or its trait, if its crate defines either. So a crate that
+//! knows both has the impl, even if each came through a different dependency.
+
+ghost { from Rattle.base.specs.ItemIndex use positions };
+ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::markers::{HiddenMarker, HiddenMarkers};
+use super::{
+    Interface, List, MadeItems, homes_of_impl, public_part, push_anchors, push_header_mentions,
+    push_mentions,
+};
+use crate::Definitions;
+use crate::definitions::paths::{id_of, parent_of};
+use crate::macros::known::KnownMacro;
+use crate::names::{Binding, IMPORTABLE, Names, Rivals};
+use crate::resolver::Form;
+use base::{ItemId, ItemIndex, Name};
+use expansion::SavedMacro;
+use limits::HEADERS_PER_TASK;
+use parallel::{Reached, SortKey, cheap_tasks};
+use pool::Pool;
+use std::collections::HashMap;
+use types::{Head, IdLists, Impl, Item, ItemKind, Items, LangItem, Part, Visibility};
+use walk::{Distinct, Preorder};
+
+#[derive(Drop)]
+pub(super) struct Shown {
+    pub(super) ids: Reached,
+    /// The public part of each item.
+    pub(super) items: Vec<Vec<(SortKey, Item)>>,
+    pub(super) bindings: Vec<Vec<(SortKey, Binding)>>,
+    pub(super) is_flawed: bool,
+    /// Whether it mentions an item of `std`, which is given.
+    pub(super) reaches_std: bool,
+}
+
+#[derive(Drop)]
+struct Search<'a> {
+    definitions: &'a Definitions,
+    given: &'a [Interface],
+    markers: &'a HiddenMarkers,
+    made: &'a MadeItems,
+    has_names: bool,
+    rivals: Option<Rivals>,
+    shown: Shown,
+    /// What has been reached, but not visited.
+    level: Vec<ItemId>,
+
+    /// The bindings that no library has, in runs with one parent. Each has that parent's previous run.
+    runs: Vec<(&'a [Binding], Option<usize>)>,
+    last_runs: ItemIndex,
+    /// The other crates' impls that no library has, by their homes.
+    attached: IdLists,
+
+    /// The crate's own impls that may show now.
+    candidates: Vec<Item>,
+    /// The rest, by an item in the header that doesn't show yet.
+    waiting: HashMap<ItemId, Vec<Item>>,
+    ghost has_last: {
+        (id position : ℕ) → positions last_runs id ≡ Some position → position < length runs
+    },
+    ghost has_previous: {
+        All (λ it. (position : ℕ) → it.1 ≡ Some position → position < length runs) runs
+    },
+}
+
+/// What one task adds to the search.
+#[derive(Drop)]
+struct Found {
+    has_names: bool,
+    next: Vec<ItemId>,
+    items: Vec<(SortKey, Item)>,
+    bindings: Vec<(SortKey, Binding)>,
+    is_flawed: bool,
+    reaches_std: bool,
+    attached: Vec<(ItemId, ItemId)>,
+    candidates: Vec<Item>,
+    waiting: Vec<(ItemId, Item)>,
+}
+
+impl Found {
+    fn new(has_names: bool) -> Self {
+        Found {
+            has_names,
+            next: Vec::new(),
+            items: Vec::new(),
+            bindings: Vec::new(),
+            is_flawed: false,
+            reaches_std: false,
+            attached: Vec::new(),
+            candidates: Vec::new(),
+            waiting: Vec::new(),
+        }
+    }
+
+    fn show_item(&mut self, item: Item) {
+        push_mentions(&item, &mut self.next);
+        // A real type may have the future of a private function, whose header a proof reads.
+        if let ItemKind::Type(it) = item.kind()
+            && let types::Origin::Coroutine(function) = it.origin()
+        {
+            self.next.push(function);
+        }
+        self.items.push(((item.id().to_bits(), 0), item));
+    }
+
+    fn show_marked(&mut self, markers: &[HiddenMarker], hidden: &Item) {
+        let Some(items) = HiddenMarker::apply(markers, hidden) else {
+            self.is_flawed = true;
+            return;
+        };
+        for item in items {
+            self.show_item(item);
+        }
+    }
+
+    fn show(&mut self, binding: &Binding) {
+        self.next.push(binding.target.id());
+        if !self.has_names {
+            return;
+        }
+
+        // Several traits may be imported as `_`.
+        let key = (
+            binding.key().to_bits(),
+            binding.namespace.rank() | (binding.target.id().to_bits() / 4),
+        );
+        self.bindings.push((key, binding.clone()));
+    }
+}
+
+/// Without `has_names`, it shows the same items and no binding.
+pub(super) fn reach<'a>(
+    definitions: &'a Definitions,
+    given: &'a [Interface],
+    markers: &'a HiddenMarkers,
+    made: &'a MadeItems,
+    has_names: bool,
+    pool: &Pool,
+) -> Shown {
+    let mut search = Search::new(definitions, given, markers, made, has_names);
+    for runs in pool.map(&cheap_tasks(pool, definitions.names().added()), |task| {
+        public_runs(*task)
+    }) {
+        search.add_runs(&runs);
+    }
+    search.add_all(pool.map(&cheap_tasks(pool, definitions.items().added()), |task| {
+        starts(definitions, task)
+    }));
+
+    while !search.level.is_empty() || !search.candidates.is_empty() {
+        let found = if search.level.is_empty() {
+            try_candidates(&mut search, pool)
+        } else {
+            visit_level(&mut search, pool)
+        };
+        search.add_all(found);
+    }
+
+    let Search { shown, .. } = search;
+    shown
+}
+
+fn visit_level(search: &mut Search<'_>, pool: &Pool) -> Vec<Found> {
+    let level = std::mem::replace(&mut search.level, Vec::new());
+    let shared = &*search;
+    pool.map(&parallel::tasks(pool, &level, HEADERS_PER_TASK), |task| {
+        shared.visit_all(task)
+    })
+}
+
+fn try_candidates(search: &mut Search<'_>, pool: &Pool) -> Vec<Found> {
+    let candidates = std::mem::replace(&mut search.candidates, Vec::new());
+    let shared = &*search;
+    pool.map(&cheap_tasks(pool, &candidates), |task| {
+        shared.try_impls(task)
+    })
+}
+
+/// Cuts the bindings wherever the parent changes, and leaves out each run that has no public one.
+fn public_runs(bindings: &[Binding]) -> Vec<(ItemId, &[Binding])> {
+    let (mut runs, mut start, mut is_public) = (Vec::new(), 0usize, false);
+    for index in 0..bindings.len() {
+        let parent = bindings[index].parent;
+        is_public |= bindings[index].visibility == Visibility::Public;
+        if !matches!(bindings.get(index + 1), Some(next) if next.parent == parent) {
+            if is_public {
+                runs.push((parent, &bindings[start..index + 1]));
+            }
+            start = index + 1;
+            is_public = false;
+        }
+    }
+    runs
+}
+
+fn starts(definitions: &Definitions, items: &[Item]) -> Found {
+    let mut found = Found::new(false);
+    for item in items {
+        start_from(definitions, item, &mut found);
+    }
+    found
+}
+
+fn start_from(definitions: &Definitions, item: &Item, found: &mut Found) {
+    let is_impl = matches!(item.kind(), ItemKind::Impl(_)) && !item.is_named_impl();
+    if !is_impl && item.lang().is_none() {
+        return;
+    }
+
+    if !definitions.is_local(item.id()) {
+        for home in homes_of_impl(definitions.items(), item) {
+            found.attached.push((home, item.id()));
+        }
+    } else if is_impl {
+        found.candidates.push(item.clone());
+    } else {
+        found.next.push(item.id());
+    }
+}
+
+impl<'a> Search<'a> {
+    fn new(
+        definitions: &'a Definitions,
+        given: &'a [Interface],
+        markers: &'a HiddenMarkers,
+        made: &'a MadeItems,
+        has_names: bool,
+    ) -> Self {
+        let (mut ids, mut level) = (
+            Reached::with_capacity(definitions.items().added().len()),
+            Vec::new(),
+        );
+        ids.add(&[definitions.names().root()], &mut level);
+        Search {
+            definitions,
+            given,
+            markers,
+            made,
+            has_names,
+            rivals: definitions.names().rivals(),
+            shown: Shown {
+                ids,
+                items: Vec::new(),
+                bindings: Vec::new(),
+                is_flawed: false,
+                reaches_std: false,
+            },
+            level,
+            runs: Vec::new(),
+            last_runs: ItemIndex::new(),
+            attached: IdLists::new(),
+            candidates: Vec::new(),
+            waiting: HashMap::new(),
+        }
+    }
+
+    fn add_runs(&mut self, runs: &[(ItemId, &'a [Binding])]) {
+        for &(parent, run) in runs {
+            let previous = self.last_runs.get(parent);
+            self.last_runs.insert(parent, self.runs.len());
+            self.runs.push((run, previous));
+        }
+    }
+
+    fn add_all(&mut self, all: Vec<Found>) {
+        for found in all {
+            self.add(found);
+        }
+    }
+
+    fn add(&mut self, found: Found) {
+        let Found {
+            next,
+            items,
+            bindings,
+            is_flawed,
+            reaches_std,
+            attached,
+            mut candidates,
+            waiting,
+            ..
+        } = found;
+        self.shown.is_flawed |= is_flawed;
+        self.shown.reaches_std |= reaches_std;
+        self.shown.ids.add(&next, &mut self.level);
+        self.shown.items.push(items);
+        self.shown.bindings.push(bindings);
+        self.candidates.append(&mut candidates);
+        for (home, id) in attached {
+            self.attached.push(home, id);
+        }
+        for (hidden, item) in waiting {
+            self.wait(hidden, item);
+        }
+    }
+
+    fn wait(&mut self, hidden: ItemId, item: Item) {
+        let mut all = self.waiting.remove(&hidden).unwrap_or(Vec::new());
+        all.push(item);
+        self.waiting.insert(hidden, all);
+    }
+
+    fn visit_all(&self, ids: &[ItemId]) -> Found {
+        let mut found = Found::new(self.has_names);
+        found.items.reserve(ids.len());
+        for &id in ids {
+            self.visit(id, &mut found);
+        }
+        self.shown.ids.keep_new(&mut found.next);
+        found
+    }
+
+    fn visit(&self, id: ItemId, found: &mut Found) {
+        let definitions = self.definitions;
+        let is_own = definitions.is_local(id);
+        if !is_own && is_given(self.given, id) {
+            found.reaches_std = found.reaches_std || is_in_std(self.given, id);
+            return;
+        }
+        let Some(item) = definitions.items().find(id) else {
+            if let Some(giver) = giver_of_names(definitions, self.given, id) {
+                found.reaches_std = found.reaches_std || giver.is_std();
+                return;
+            }
+            return match definitions.macros.get(&id) {
+                Some(rules) => show_crate_paths(definitions.names(), rules, found),
+                None if let Some(item) = self.made.find(id) => self.visit_made(item, found),
+                None => self.visit_names(id, found),
+            };
+        };
+
+        // Another crate's item is only its public part already.
+        let part = if is_own {
+            part_with_footprint(definitions, item)
+        } else {
+            Some(item.clone())
+        };
+        let Some(shown) = part else {
+            found.is_flawed = true;
+            return;
+        };
+        push_forms(definitions, id, &mut found.next);
+        if item.is_hidden() {
+            found.next.push(id.child(types::REAL));
+        }
+        match self.markers.get(&id) {
+            Some(markers) => found.show_marked(markers, &shown),
+            None => found.show_item(shown),
+        }
+
+        match item.kind() {
+            ItemKind::Impl(it) => {
+                push_hidden_impls(definitions.items(), item, it, &mut found.next);
+                return;
+            }
+            ItemKind::Function(it) if it.owner() != types::Owner::Module => return,
+            ItemKind::Type(_) | ItemKind::Trait(_) if !is_own => {
+                definitions.push_shared_impls(id, &mut found.next);
+                push_opener(definitions.items(), item, &mut found.next);
+                found.next.extend_from_slice(self.attached.get(id));
+            }
+            ItemKind::Type(_) | ItemKind::Trait(_) if let Some(all) = self.waiting.get(&id) => {
+                found.candidates.extend_from_slice(all)
+            }
+            _ => {}
+        }
+
+        // An enum has names, and a module may share its id with a function or a constant.
+        self.visit_names(id, found);
+    }
+
+    fn visit_made(&self, item: &Item, found: &mut Found) {
+        found.next.extend_from_slice(self.made.impls_of(item.id()));
+        found.show_item(item.clone());
+    }
+
+    fn visit_names(&self, parent: ItemId, found: &mut Found) {
+        self.visit_own_names(parent, found);
+        if self.definitions.names().reexports(parent) {
+            self.visit_globs(parent, found);
+        }
+    }
+
+    /// An interface has no globs, but a binding for each name that a public one brings.
+    fn visit_globs(&self, module: ItemId, found: &mut Found) {
+        let names = self.definitions.names();
+        let (mut globs, mut offered) = (Distinct::new(Vec::new()), Found::new(true));
+        if self.has_names {
+            names.push_globs_into(module, &mut globs);
+        } else {
+            self.push_globs_of_hidden(module, &mut globs);
+        }
+        for &(_, from) in globs.as_slice() {
+            self.visit_own_names(from, &mut offered);
+        }
+
+        let opened = match &self.rivals {
+            Some(_) if !offered.bindings.is_empty() => names.opened_publicly(module),
+            _ => ItemIndex::new(),
+        };
+        for (_, binding) in &offered.bindings {
+            let exported = match &self.rivals {
+                Some(rivals) if names.passes_freely(rivals, binding) => {
+                    let passes = binding.parent != module && opened.get(binding.parent).is_some();
+                    passes.then_some(binding.target)
+                }
+                _ => match names.namesake_in(module, binding) {
+                    Ok(Some((target, Visibility::Public))) => Some(target),
+                    _ => None,
+                },
+            };
+            if let Some(target) = exported {
+                let mut copy = binding.clone();
+                copy.parent = module;
+                copy.target = target;
+                found.show(&copy);
+            }
+        }
+    }
+
+    /// It stops at each of the crate's own modules that shows, which leads to all that a public glob
+    /// takes from it. It goes into another crate's, as the dialect may replace that one's names.
+    fn push_globs_of_hidden(&self, module: ItemId, globs: &mut Distinct<(ItemId, ItemId)>) {
+        let names = self.definitions.names();
+        let mut walk = Preorder::new(module);
+        while let Some(importer) = walk.next() {
+            for &(from, _) in names.globs_of(importer) {
+                if !self.is_shown_module(from)
+                    && globs.add((importer, from))
+                    && names.relays_to(from, importer)
+                {
+                    walk.push(from);
+                }
+            }
+        }
+    }
+
+    fn is_shown_module(&self, id: ItemId) -> bool {
+        self.shown.ids.contains(id)
+            && !self.definitions.names().is_fixed(id)
+            && self.definitions.items().find(id).is_none()
+            && !self.definitions.macros.contains_key(&id)
+    }
+
+    fn visit_own_names(&self, parent: ItemId, found: &mut Found) {
+        let mut shared = Vec::new();
+        self.definitions.names().push_shared(parent, &mut shared);
+        for binding in shared {
+            found.show(binding);
+        }
+
+        let mut next = self.last_runs.get(parent);
+        while let Some(position) = next {
+            let (run, previous) = self.runs[position];
+            show_public(run, found);
+            next = previous;
+        }
+    }
+
+    /// The crate's own impl shows once all that it awaits does, and brings the rest of its header.
+    fn try_impls(&self, items: &[Item]) -> Found {
+        let (mut found, mut mentions) = (Found::new(false), Vec::new());
+        for item in items {
+            mentions.clear();
+            push_awaited(self.definitions.items(), item, &mut mentions);
+            if let Some(hidden) = self.first_hidden(&mentions) {
+                found.waiting.push((hidden, item.clone()));
+                continue;
+            }
+            let homes = homes_of_impl(self.definitions.items(), item);
+            if homes.is_empty() || homes.iter().any(|id| self.shown.ids.contains(*id)) {
+                found.next.push(item.id());
+                continue;
+            }
+            for home in homes {
+                found.waiting.push((home, item.clone()));
+            }
+        }
+        found
+    }
+
+    fn first_hidden(&self, mentions: &[ItemId]) -> Option<ItemId> {
+        for &id in mentions {
+            if !self.shown.ids.contains(id) && self.definitions.is_local(id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
+/// An impl awaits its anchors, and then one of its homes. An inherent one also awaits its private types, which no
+/// other crate may infer. A trait's can't wait for those, since another crate's impl may overlap it.
+fn push_awaited(items: &Items, item: &Item, ids: &mut Vec<ItemId>) {
+    push_anchors(item, ids);
+    if matches!(item.kind(), ItemKind::Impl(it) if it.implements().is_none()) {
+        let mut private = Vec::new();
+        push_header_mentions(item, &mut private);
+        private.retain(|id| items.find(*id).is_some_and(|it| !it.is_public()));
+        ids.append(&mut private);
+    }
+}
+
+/// Adds those that give an impl's generic associated types. A named impl may be for another crate's
+/// type and trait, so these may have no home to bring them.
+fn push_hidden_impls(items: &Items, outer: &Item, header: &Impl, ids: &mut Vec<ItemId>)
+    requires { outer.now.kind ≡ ItemKind.Impl header.now }
+{
+    if let Some(bound) = header.implements()
+        && let Head::Bound { trait_id, .. } = outer.own_table().head_at(bound)
+        && let Some(declared) = items.find(trait_id)
+        && let ItemKind::Trait(it) = declared.kind()
+    {
+        for part in it.parts() {
+            if let Part::Family(id) = part
+                && let Some(family) = items.as_family(*id)
+            {
+                ids.push(family.impl_in(outer.id()));
+            }
+        }
+    }
+}
+
+/// An interface that has the item also has all that it leads to, or was given that in turn.
+fn is_given(given: &[Interface], id: ItemId) -> bool {
+    for interface in given {
+        if interface.library().position_of(id).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The same for a module or a macro, in the interface of its own crate.
+fn giver_of_names<'a>(
+    definitions: &Definitions,
+    given: &'a [Interface],
+    id: ItemId,
+) -> Option<&'a Interface> {
+    let path = definitions.paths.get(id)?;
+    let krate = path.split("::").next()?;
+    let giver = given.iter().find(|it| it.krate() == krate)?;
+    let paths = giver.paths();
+    let position = paths.partition_point(|it| it.as_str() < path);
+    (path == krate || paths.get(position)?.as_str() == path).then_some(giver)
+}
+
+fn is_in_std(given: &[Interface], id: ItemId) -> bool {
+    match given.iter().find(|it| it.is_std()) {
+        Some(std) => std.library().position_of(id).is_some(),
+        None => false,
+    }
+}
+
+fn show_public(bindings: &[Binding], found: &mut Found) {
+    for binding in bindings {
+        if binding.visibility == Visibility::Public {
+            found.show(binding);
+        }
+    }
+}
+
+/// A macro's caller may not depend on its `$crate`, so an interface has what that leads to. If the
+/// rules don't spell the next name, that is all of the crate.
+fn show_crate_paths(names: &Names, known: &KnownMacro, found: &mut Found) {
+    let Some(rules) = known.rules() else {
+        return;
+    };
+    for (root, next) in rules.crate_paths() {
+        match next {
+            Some(name) => show_name(names, root, name, found),
+            None => found.next.push(root),
+        }
+    }
+}
+
+fn show_name(names: &Names, root: ItemId, name: &str, found: &mut Found) {
+    for namespace in IMPORTABLE {
+        if let Ok(Some((target, Visibility::Public))) = names.member(root, name, namespace) {
+            found.show(&Binding {
+                parent: root,
+                name: Name::new(name),
+                namespace,
+                target,
+                visibility: Visibility::Public,
+            });
+        }
+    }
+}
+
+fn push_forms(definitions: &Definitions, home: ItemId, ids: &mut Vec<ItemId>) {
+    if !definitions.forms.is_origin(home) {
+        return;
+    }
+    for &form in definitions.forms.all() {
+        if form.home() == home {
+            ids.push(form.origin);
+            ids.push(form.target);
+        }
+    }
+}
+
+pub(super) fn forms_among(
+    definitions: &Definitions,
+    ids: &Reached,
+    given: &[Interface],
+) -> Vec<Form> {
+    let mut forms = Vec::new();
+    for &form in definitions.forms.all() {
+        if ids.contains(form.home()) && !is_given(given, form.home()) {
+            forms.push(form);
+        }
+    }
+    forms.sort_by_key(|it| it.target.to_bits());
+    forms
+}
+
+pub(super) fn macros_among(
+    definitions: &Definitions,
+    ids: &Reached,
+    given: &[Interface],
+) -> Vec<(ItemId, SavedMacro)> {
+    let mut macros = Vec::new();
+    for (id, rules) in definitions.macros.iter() {
+        if ids.contains(*id) && giver_of_names(definitions, given, *id).is_none() {
+            macros.push((*id, rules.save()));
+        }
+    }
+    macros.sort_by_key(|it| it.0.to_bits());
+    macros
+}
+
+/// What a dependent needs besides the items, to keep every id in the interface to one path.
+pub(super) fn paths_among(
+    definitions: &Definitions,
+    ids: &Reached,
+    given: &[Interface],
+    items: &[Vec<(SortKey, Item)>],
+    pool: &Pool,
+) -> Vec<Name> {
+    let (paths, mut named) = (&definitions.paths, Vec::new());
+    if ids.added().len() < paths.shared_count() {
+        named.extend_from_slice(ids.added());
+        named.retain(|id| paths.get(*id).is_some());
+    } else {
+        named = paths.ids();
+        named.retain(|id| ids.contains(*id));
+    }
+    named.retain(|id| !is_given(given, *id) && definitions.items().find(*id).is_none());
+    for (id, rules) in definitions.macros.iter() {
+        if ids.contains(*id)
+            && giver_of_names(definitions, given, *id).is_none()
+            && let Some(rules) = rules.rules()
+        {
+            for (root, _) in rules.crate_paths() {
+                named.push(root);
+            }
+        }
+    }
+
+    let mut paths = parallel::concat(pool.map(items, |task| hidden_parents(ids, task)));
+    for id in named {
+        if let Some(path) = definitions.paths.get(id) {
+            paths.push(Name::new(path));
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+fn hidden_parents(ids: &Reached, items: &[(SortKey, Item)]) -> Vec<Name> {
+    let (mut parents, mut last) = (Vec::new(), "");
+    for (_, item) in items {
+        if let Some(parent) = parent_of(item.path().as_str())
+            && parent != last
+        {
+            if !ids.contains(id_of(parent)) {
+                parents.push(Name::new(parent));
+            }
+            last = parent;
+        }
+    }
+    parents
+}
+
+/// Only the compiler calls the function that opens a boxed `dyn`, so no name leads to it.
+fn push_opener(items: &Items, item: &Item, next: &mut Vec<ItemId>) {
+    if item.lang() == Some(LangItem::BoxDyn)
+        && let Some(opener) = items.lang(LangItem::OpenBox)
+    {
+        next.push(opener);
+    }
+}
+
+fn part_with_footprint(definitions: &Definitions, item: &Item) -> Option<Item> {
+    let items = definitions.items();
+    let mut part = public_part(items, item)?;
+    if let Some(it) = field_order::footprint(items, item, definitions.claims_to_be_library()) {
+        part.set_footprint(it);
+    }
+    Some(part)
+}

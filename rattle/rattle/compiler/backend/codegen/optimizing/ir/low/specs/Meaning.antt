@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function of Low does. An `Op` is the processor's own, at any register number.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.wide_low.specs.Graph use Code, End, Graph, either, jcc, jmp, ret, table, trap
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use
+    Act, Fun, Junk, Mem, call, go, perm_of, refill, ret as back, stuck
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use Core
+from RattleLemmas.Tests use is_one_of
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use replace_low
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+-- the registers as the processor's state has them, the flags, and the words of arguments on the
+-- stack: this function's, and those of its next call
+pub record Regs {O C : Type 0} (τ : Target O C) : Type 0 where
+  pub gpr : ℕ → ℕ
+  pub vec : ℕ → ℕ
+  pub high : ℕ → ℕ
+  pub mask : ℕ → ℕ
+  pub flags : τ.isa.Flags
+  pub ins : ℕ → ℕ
+  pub outs : ℕ → ℕ
+
+abbrev pub core : {O C : Type 0} {τ : Target O C} → Regs τ → Mem → Core τ.isa
+core ρ m = record {
+  gpr = ρ.gpr;
+  vec = ρ.vec;
+  high = ρ.high;
+  mask = ρ.mask;
+  flags = ρ.flags;
+  mem = m.at;
+  perm = perm_of m;
+}
+
+abbrev pub from_core : {O C : Type 0} {τ : Target O C} → Regs τ → Core τ.isa → Regs τ
+from_core ρ c = record {
+  gpr = c.gpr;
+  vec = c.vec;
+  high = c.high;
+  mask = c.mask;
+  flags = c.flags;
+  ins = ρ.ins;
+  outs = ρ.outs;
+}
+
+abbrev pub get : {O C : Type 0} {τ : Target O C} → Regs τ → Loc → ℕ
+get ρ (Loc.Gpr r) = ρ.gpr r.n
+get ρ (Loc.Xmm x) = ρ.vec x.n
+get ρ (Loc.In k) = ρ.ins k
+get ρ (Loc.Out k) = ρ.outs k
+
+-- A vector register has bits above those that `get` gives. A move takes them along.
+abbrev pub above : {O C : Type 0} {τ : Target O C} → Regs τ → Loc → ℕ
+above ρ (Loc.Gpr r) = 0
+above ρ (Loc.Xmm x) = ρ.high x.n
+above ρ (Loc.In k) = 0
+above ρ (Loc.Out k) = 0
+
+abbrev pub put_both : {O C : Type 0} {τ : Target O C} → Regs τ → Loc → ℕ → ℕ → Regs τ
+put_both ρ (Loc.Gpr r) v h = record {
+  gpr = update ρ.gpr r.n v;
+  vec = ρ.vec;
+  high = ρ.high;
+  mask = ρ.mask;
+  flags = ρ.flags;
+  ins = ρ.ins;
+  outs = ρ.outs;
+}
+put_both ρ (Loc.Xmm x) v h = record {
+  gpr = ρ.gpr;
+  vec = update ρ.vec x.n v;
+  high = update ρ.high x.n h;
+  mask = ρ.mask;
+  flags = ρ.flags;
+  ins = ρ.ins;
+  outs = ρ.outs;
+}
+put_both ρ (Loc.In k) v h = record {
+  gpr = ρ.gpr;
+  vec = ρ.vec;
+  high = ρ.high;
+  mask = ρ.mask;
+  flags = ρ.flags;
+  ins = update ρ.ins k v;
+  outs = ρ.outs;
+}
+put_both ρ (Loc.Out k) v h = record {
+  gpr = ρ.gpr;
+  vec = ρ.vec;
+  high = ρ.high;
+  mask = ρ.mask;
+  flags = ρ.flags;
+  ins = ρ.ins;
+  outs = update ρ.outs k v;
+}
+
+abbrev pub put : {O C : Type 0} {τ : Target O C} → Regs τ → Loc → ℕ → Regs τ
+put ρ d v = put_both ρ d v 0
+
+-- how many bits a place holds
+abbrev pub holds_bits : Loc → ℕ
+holds_bits (Loc.Gpr r) = 64
+holds_bits (Loc.Xmm x) = 128
+holds_bits (Loc.In k) = 64
+holds_bits (Loc.Out k) = 64
+
+-- ---- junk, dealt out to the places
+abbrev pub any_flags : {O C : Type 0} (τ : Target O C) → Junk → τ.isa.Flags
+any_flags τ z = τ.any_flags λ k. z (4 * k + 3)
+
+abbrev pub any_masks : Junk → ℕ → ℕ
+any_masks z k = z (8 * k + 2) / 2 ^ 64
+
+abbrev pub any_regs : {O C : Type 0} (τ : Target O C) → Junk → Regs τ
+any_regs τ z = record {
+  gpr = λ r. z (4 * r) % 2 ^ 64;
+  vec = λ x. z (4 * x + 1) % 2 ^ 128;
+  high = λ x. z (4 * x + 1) / 2 ^ 128;
+  mask = any_masks z;
+  flags = any_flags τ z;
+  ins = λ k. z (8 * k + 2) % 2 ^ 64;
+  outs = λ k. z (8 * k + 6) % 2 ^ 64;
+}
+
+-- what a callee leaves alone: the stack pointer, the registers that it saves, and all that are not
+-- the processor's
+abbrev pub keeps : {O C : Type 0} (τ : Target O C) → ℕ → Bool
+keeps τ r = eqb r τ.isa.sp || is_one_of τ.saved r || leb τ.first r
+
+unfoldable pub clobber : {O C : Type 0} {τ : Target O C} → Regs τ → Junk → Regs τ
+clobber {τ} ρ z = record {
+  gpr = λ r. cond (keeps τ r) (ρ.gpr r) ((any_regs τ z).gpr r);
+  vec = λ x. cond (leb τ.first x) (ρ.vec x) ((any_regs τ z).vec x);
+  high = λ x. cond (leb τ.first x) (ρ.high x) ((any_regs τ z).high x);
+  mask = any_masks z;
+  flags = any_flags τ z;
+  ins = ρ.ins;
+  outs = (any_regs τ z).outs;
+}
+
+-- the registers once a call is over, before its results arrive
+unfoldable pub after_call : {O C : Type 0} {τ : Target O C} → Places → Regs τ → Junk → Regs τ
+after_call {τ} p ρ z = record {
+  gpr = cond p.in_line ρ.gpr (clobber ρ z).gpr;
+  vec = cond p.in_line ρ.vec (clobber ρ z).vec;
+  high = cond p.in_line ρ.high (clobber ρ z).high;
+  mask = any_masks z;
+  flags = any_flags τ z;
+  ins = ρ.ins;
+  outs = cond p.in_line ρ.outs (clobber ρ z).outs;
+}
+
+-- ---- the words of a call. `cells` is the stack's words, as the caller or the callee has them.
+abbrev pub word_in : {O C : Type 0} {τ : Target O C} → Regs τ → (ℕ → ℕ) → Where → ℕ
+word_in ρ cells (gpr r) = ρ.gpr r
+word_in ρ cells (vec x) = ρ.vec x % 2 ^ 64
+word_in ρ cells (stack k) = cells k
+
+abbrev pub receive : {O C : Type 0} {τ : Target O C} → Regs τ → Where → ℕ → Regs τ
+receive ρ (gpr r) w = put ρ (Loc.Gpr record { n = r }) w
+receive ρ (vec x) w = put_both ρ (Loc.Xmm record { n = x }) (replace_low w64 (ρ.vec x) w) (ρ.high x)
+receive ρ (stack k) w = put ρ (Loc.In k) w
+
+-- a place gets 0 where the words run out
+abbrev pub receive_all : {O C : Type 0} {τ : Target O C} → Regs τ → List Where → List ℕ → Regs τ
+receive_all ρ [] ws = ρ
+receive_all ρ (p ∷ ps) [] = receive_all (receive ρ p 0) ps []
+receive_all ρ (p ∷ ps) (w ∷ ws) = receive_all (receive ρ p w) ps ws
+
+abbrev pub restored : (ℕ → ℕ) → (ℕ → ℕ) → List ℕ → Bool
+restored now first [] = true
+restored now first (r ∷ rs) = eqb (now r) (first r) && restored now first rs
+
+-- what is left of a block, the registers, and the general registers as the call began
+pub record State {O C : Type 0} (τ : Target O C) : Type 0 where
+  pub lines : List (Inst O)
+  pub end : End C
+  pub regs : Regs τ
+  pub first : ℕ → ℕ
+
+abbrev pub state : {O C : Type 0} {τ : Target O C} → Code O C → Regs τ → (ℕ → ℕ) → State τ
+state c ρ first = record { lines = c.0; end = c.1; regs = ρ; first = first }
+
+mod _ {O C : Type 0} {τ : Target O C} (places : ℕ → Places) (G : Graph τ) where
+  abbrev pub goto : (Junk → Regs τ) → (ℕ → ℕ) → Mem → Option ℕ → Act (State τ)
+  goto ρ first m l = elim (l >>= get_elem? G.blocks) [
+    | none ↦ stuck
+    | some c ↦ go (λ z. state c (ρ z) first) m
+  ]
+
+  unfoldable pub finish : End C → Regs τ → (ℕ → ℕ) → Mem → Act (State τ)
+  finish (jmp l) ρ first m = goto (λ z. ρ) first m (some l)
+  finish (jcc c a b) ρ first m =
+      goto (λ z. ρ) first m (τ.holds c ρ.gpr ρ.flags >>= λ t. some (cond t a b))
+  finish (either c d a b) ρ first m =
+      goto (λ z. ρ) first m
+        (τ.holds c ρ.gpr ρ.flags >>= λ t. τ.holds d ρ.gpr ρ.flags >>= λ u. some (cond (t || u) a b))
+  finish (table i b t ls) ρ first m =
+      goto
+        (λ z. record {
+          gpr = update (update ρ.gpr b (z 0 % 2 ^ 64)) t (z 1 % 2 ^ 64);
+          vec = ρ.vec;
+          high = ρ.high;
+          mask = ρ.mask;
+          flags = any_flags τ z;
+          ins = ρ.ins;
+          outs = ρ.outs;
+        })
+        first m (get_elem? ls (ρ.gpr i))
+  finish ret ρ first m =
+      cond (restored ρ.gpr first τ.saved) (back (map (word_in ρ ρ.ins) (places G.id).results)) stuck
+  finish trap ρ first m = stuck
+
+  unfoldable pub step : List (Inst O) → End C → Regs τ → (ℕ → ℕ) → Mem → Act (State τ)
+  step [] e ρ first m = finish e ρ first m
+  step (Inst.Nop ∷ ls) e ρ first m = go (λ z. state (ls, e) ρ first) m
+  step (Inst.Op op ∷ ls) e ρ first m = elim (perform (τ.meaning op) (core ρ m)) [
+    | none ↦ stuck
+    | some c ↦ go (λ z. state (ls, e) (from_core ρ c) first) (refill m c.mem m.world)
+  ]
+  step (Inst.Move d s ∷ ls) e ρ first m =
+      cond (eqb (holds_bits d) (holds_bits s))
+        (go (λ z. state (ls, e) (put_both ρ d (get ρ s) (above ρ s)) first) m) stuck
+  step (Inst.Call g ∷ ls) e ρ first m =
+      call g.id (map (word_in ρ ρ.outs) (places g.id).params) λ ws z.
+        state (ls, e) (receive_all (after_call (places g.id) ρ z) (places g.id).results ws) first
+  step (Inst.Havoc d ∷ ls) e ρ first m =
+      go (λ z. state (ls, e) (put_both ρ d (z 0 % 2 ^ holds_bits d) (z 1)) first) m
+  step (Inst.Address d at ∷ ls) e ρ first m =
+      go (λ z. state (ls, e) (put ρ (Loc.Gpr d) (m.space.symbol at % 2 ^ 64)) first) m
+
+  -- the registers as a call begins: the stack pointer is below the area by the outgoing words
+  unfoldable pub initial : ℕ → List ℕ → Junk → Regs τ
+  initial base ws z =
+      receive_all
+        (put (any_regs τ z) (Loc.Gpr record { n = τ.isa.sp })
+          ((base + 2 ^ 64 - 8 * G.outgoing) % 2 ^ 64))
+        (places G.id).params ws
+
+  abbrev pub meaning : Fun
+  meaning = record {
+    S = State τ;
+    act = λ s m. step s.lines s.end s.regs s.first m;
+    area = G.area;
+    enter = λ base ws z. state ([], jmp 0) (initial base ws z) (initial base ws z).gpr;
+  }

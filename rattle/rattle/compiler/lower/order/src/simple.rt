@@ -1,0 +1,481 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Lays out the simple types that one type holds.
+
+use crate::Orders;
+use crate::sorting::{Field, looks_smaller};
+use crate::third_party::field_order::sorting::{Start, sort};
+use base::ItemId;
+use layout::{ItemMap, Layout, Types};
+use limits::CompilationConfig;
+use mir::{Declaration, Form, Generics, List, Repr, Term, TermBuf, TypeDefinition, VariantBuf};
+use std::collections::HashSet;
+use types::{
+    Definition, FloatTy, Footprint, Head, IntTy, Item, ItemKind, Items, Origin, Scalar, Table, Ty,
+    Variant,
+};
+
+/// Those of one crate's view that have been met, which are good until an item changes. Their
+/// declarations here say only what their layouts need.
+#[derive(Drop)]
+pub struct SimpleTypes {
+    declared: ItemMap,
+    seen: HashSet<ItemId>,
+}
+
+/// A declaration that lacks only its orders.
+#[derive(Drop)]
+struct Draft {
+    terms: TermBuf,
+    variants: VariantBuf,
+    discriminants: Vec<i64>,
+    tag: Option<mir::IntTy>,
+    align: u64,
+    valid: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct LaidOut {
+    layout: Layout,
+    has_tag_in_front: bool,
+}
+
+impl SimpleTypes {
+    pub fn new() -> Self {
+        SimpleTypes {
+            declared: ItemMap::new(CompilationConfig::default()),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Adds each type after those that it holds. Without `sees_private`, a type of the same crate
+    /// counts only if its layout is a promise.
+    pub(crate) fn add_held(&mut self, items: &Items, outer: &Item, sees_private: bool) {
+        let mut left = Vec::new();
+        push_held(outer, &mut left);
+        while let Some((id, is_ready)) = left.pop() {
+            if let Some(item) = items.find(id)
+                && let Some(definition) = plain_definition(item)
+            {
+                let is_seen = if item.krate() == outer.krate() {
+                    sees_private || is_promised(item, definition)
+                } else {
+                    shows_all(definition)
+                };
+
+                if is_ready {
+                    self.add(item, definition);
+                } else if let Some(footprint) = definition.footprint() {
+                    if self.seen.insert(id) {
+                        self.declare_like(id, footprint);
+                    }
+                } else if is_seen && self.seen.insert(id) {
+                    left.push((id, true));
+                    push_held(item, &mut left);
+                }
+            }
+        }
+    }
+
+    /// Lowering gives a `char` no niche, so an enum can't count on one. A struct still sorts as if it
+    /// had one, which doesn't change its size.
+    fn declare_char(&mut self, has_niche: bool) {
+        let valid = if has_niche {
+            Some((0, char::MAX as u64))
+        } else {
+            None
+        };
+        let fields = [mir::Ty::Int(mir::IntTy::U32)];
+        self.declare_struct(char_id(), TermBuf::new(), &fields, 1, valid);
+    }
+
+    /// Declares a struct of bytes around one niche.
+    fn declare_like(&mut self, id: ItemId, it: Footprint) {
+        let (mut terms, mut fields) = (TermBuf::new(), Vec::new());
+        let mut left = it.size;
+        if let Some((int, greatest)) = niche_type(it) {
+            let niche = stand_in(self.seen.len());
+            let valid = Some((0, greatest.saturating_sub(it.niche_count as u64)));
+            self.declare_struct(niche, TermBuf::new(), &[mir::Ty::Int(int)], 1, valid);
+
+            fields.push(bytes(&mut terms, it.niche_offset));
+            fields.push(mir::Ty::Term(terms.push(&Term::Named(niche, List::empty()))));
+            left = left
+                .saturating_sub(it.niche_offset)
+                .saturating_sub(it.niche_size);
+        }
+        fields.push(bytes(&mut terms, left));
+        self.declare_struct(id, terms, &fields, it.align as u64, None);
+    }
+
+    fn declare_struct(
+        &mut self,
+        id: ItemId,
+        terms: TermBuf,
+        fields: &[mir::Ty],
+        align: u64,
+        valid: Option<(u64, u64)>,
+    ) {
+        let mut variants = VariantBuf::new();
+        variants.push(&List::new(fields));
+        let draft = Draft {
+            terms,
+            variants,
+            discriminants: Vec::new(),
+            tag: None,
+            align,
+            valid,
+        };
+        self.declare(id, &draft, &Orders::new());
+    }
+
+    pub(crate) fn footprint_of(&mut self, id: ItemId) -> Option<Footprint> {
+        self.declare_char(false);
+
+        let mut terms = TermBuf::new();
+        let ty = self.named(id, &mut terms)?;
+        let layout = self.lay_out(&terms, ty)?.layout;
+        if !layout.is_inhabited() || layout.size() > u32::MAX as u64 {
+            return None;
+        }
+        Some(Footprint {
+            size: saturate(layout.size()),
+            align: saturate(layout.align()),
+            niche_offset: saturate(layout.niche_offset()),
+            niche_size: saturate(layout.niche_size()),
+            niche_count: saturate(layout.niche_count()),
+        })
+    }
+
+    fn declare<'a>(&mut self, id: ItemId, draft: &'a Draft, orders: &'a Orders) {
+        let repr = Repr {
+            orders: orders.variants.as_list(),
+            discriminants: List::new(draft.discriminants.as_slice()),
+            tag: draft.tag,
+            align: draft.align,
+            valid: draft.valid,
+            pack: None,
+            form: Form::Rust,
+        };
+        let definition = TypeDefinition {
+            generics: closed(&draft.terms),
+            variants: draft.variants.as_list(),
+            repr,
+            hides_niche: false,
+        };
+        self.declared.insert(id, &Declaration::Type(definition));
+    }
+
+    /// Fails unless the type is simple.
+    pub(crate) fn add(&mut self, item: &Item, definition: &Definition) -> Option<Orders> {
+        if definition.pack() > 0 || definition.is_union() || definition.has_c_payloads() {
+            return None;
+        }
+        self.declare_char(!definition.is_enum());
+
+        let (mut terms, mut variants) = (TermBuf::new(), VariantBuf::new());
+        let (mut at_zero, mut after_tag) = (Orders::new(), Orders::new());
+        for variant in definition.variants() {
+            variants.push(&List::new(&self.erase_all(item.table(), variant, &mut terms)?));
+            if !definition.has_repr() {
+                let fields = visible(variant, &self.layouts_of(item.table(), variant));
+                at_zero.push(&sort(&fields, Start::AtZero));
+                after_tag.push(&sort(&fields, Start::AfterTag));
+            }
+        }
+
+        let draft = Draft {
+            terms,
+            variants,
+            discriminants: discriminants_of(item.table(), definition)?,
+            tag: definition.tag().map(|it| as_wide_as(it)),
+            align: definition.align() as u64,
+            valid: None,
+        };
+
+        let first = self.try_orders(item.id(), &draft, &at_zero)?;
+        if !definition.is_enum() {
+            return Some(at_zero);
+        }
+
+        // The order decides whether an enum needs a tag in front, so this tries both.
+        let second = self.try_orders(item.id(), &draft, &after_tag)?;
+        if first.has_tag_in_front || (second.has_tag_in_front && !is_better(first, second)) {
+            return Some(after_tag);
+        }
+        self.try_orders(item.id(), &draft, &at_zero)?;
+        Some(at_zero)
+    }
+
+    fn try_orders(&mut self, id: ItemId, draft: &Draft, orders: &Orders) -> Option<LaidOut> {
+        self.declare(id, draft, orders);
+
+        let mut own = TermBuf::new();
+        let ty = mir::Ty::Term(own.push(&Term::Named(id, List::empty())));
+        self.lay_out(&own, ty)
+    }
+
+    /// For a struct that isn't simple: first the fields that can't be seen, and then the others.
+    pub(crate) fn sort_in_part(&self, item: &Item, definition: &Definition) -> Option<Orders> {
+        let [variant] = definition.variants() else {
+            return None;
+        };
+        let layouts = self.layouts_of(item.table(), variant);
+
+        let (mut order, mut number) = (Vec::new(), 0u32);
+        for layout in &layouts {
+            if layout.is_none() {
+                order.push(number);
+            }
+            number = number.saturating_add(1);
+        }
+        order.append(&mut sort(&visible(variant, &layouts), Start::AtZero));
+        if !looks_smaller(&layouts, &order) {
+            return None;
+        }
+
+        let mut orders = Orders::new();
+        orders.push(&order);
+        Some(orders)
+    }
+
+    fn layouts_of(&self, table: &Table, variant: &Variant) -> Vec<Option<Layout>> {
+        let mut layouts = Vec::new();
+        for field in variant.fields() {
+            layouts.push(self.layout_of(table, field.ty()));
+        }
+        layouts
+    }
+
+    fn layout_of(&self, table: &Table, ty: Ty) -> Option<Layout> {
+        let mut terms = TermBuf::new();
+        let erased = self.erase(table, ty, &mut terms)?;
+        Some(self.lay_out(&terms, erased)?.layout)
+    }
+
+    fn lay_out(&self, terms: &TermBuf, ty: mir::Ty) -> Option<LaidOut> {
+        let mut types = Types::new(&self.declared);
+        let concrete = types
+            .instantiate(&closed(terms), &[])
+            .ok()?
+            .resolve(ty)
+            .ok()?;
+        if !types.owns(concrete) {
+            return None;
+        }
+
+        let layout = types.layout(concrete).ok()?;
+        let has_tag_in_front = match types.try_shape(concrete) {
+            Some(shape) => shape.untagged().is_none(),
+            None => false,
+        };
+        Some(LaidOut {
+            layout,
+            has_tag_in_front,
+        })
+    }
+
+    fn erase_all(
+        &self,
+        table: &Table,
+        variant: &Variant,
+        terms: &mut TermBuf,
+    ) -> Option<Vec<mir::Ty>> {
+        let mut all = Vec::new();
+        for field in variant.fields() {
+            all.push(self.erase(table, field.ty(), terms)?);
+        }
+        Some(all)
+    }
+
+    /// A type with the same layout, if this one is simple.
+    fn erase(&self, table: &Table, ty: Ty, terms: &mut TermBuf) -> Option<mir::Ty> {
+        let (head, count) = elements_of(table, ty)?;
+        let element = match head {
+            Head::Named(id) => self.named(id, terms)?,
+            Head::Scalar(Scalar::Char) => self.named(char_id(), terms)?,
+            Head::Scalar(Scalar::Unit) => mir::Ty::Unit,
+            Head::Scalar(Scalar::Bool) => mir::Ty::Bool,
+            Head::Scalar(Scalar::Int(int)) => mir::Ty::Int(as_wide_as(int)),
+            Head::Scalar(Scalar::Float(format) | Scalar::MaybeNan(format)) => match format {
+                FloatTy::Binary32 => mir::Ty::Int(mir::IntTy::U32),
+                FloatTy::Binary64 => mir::Ty::Int(mir::IntTy::U64),
+            },
+            Head::Reference(_) | Head::Function { .. } => mir::Ty::NonNull,
+            Head::Pointer { .. } => mir::Ty::RawPointer,
+            _ => return None,
+        };
+        if count == 1 {
+            return Some(element);
+        }
+        Some(mir::Ty::Term(terms.push(&Term::FixedArray(element, count))))
+    }
+
+    fn named(&self, id: ItemId, terms: &mut TermBuf) -> Option<mir::Ty> {
+        self.declared.find(id)?;
+        Some(mir::Ty::Term(terms.push(&Term::Named(id, List::empty()))))
+    }
+}
+
+/// A written struct or enum with no generic parameters.
+pub fn plain_definition(item: &Item) -> Option<&Definition> {
+    let ItemKind::Type(definition) = item.kind() else {
+        return None;
+    };
+    let is_written = definition.origin() == Origin::Written && definition.rust_path().is_none();
+    if is_written && item.generics().parameters().is_empty() {
+        Some(definition)
+    } else {
+        None
+    }
+}
+
+fn saturate(number: u64) -> u32 {
+    if number > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        number as u32
+    }
+}
+
+fn bytes(terms: &mut TermBuf, count: u32) -> mir::Ty {
+    let byte = mir::Ty::Int(mir::IntTy::U8);
+    mir::Ty::Term(terms.push(&Term::FixedArray(byte, count as u64)))
+}
+
+/// An integer as wide as the niche, and its greatest value.
+fn niche_type(it: Footprint) -> Option<(mir::IntTy, u64)> {
+    if it.niche_count == 0 {
+        return None;
+    }
+    match it.niche_size {
+        1 => Some((mir::IntTy::U8, u8::MAX as u64)),
+        2 => Some((mir::IntTy::U16, u16::MAX as u64)),
+        4 => Some((mir::IntTy::U32, u32::MAX as u64)),
+        8 => Some((mir::IntTy::U64, u64::MAX)),
+        _ => None,
+    }
+}
+
+/// Whether other crates may rely on its layout, given the layouts of its fields.
+pub fn is_promised(item: &Item, definition: &Definition) -> bool {
+    definition.has_repr()
+        || definition.is_transparent()
+        || (item.is_public() && shows_all(definition))
+}
+
+pub fn shows_all(definition: &Definition) -> bool {
+    for variant in definition.variants() {
+        if variant.has_hidden_fields() || variant.fields().iter().any(|it| !it.is_public()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_held(item: &Item, left: &mut Vec<(ItemId, bool)>) {
+    let Some(definition) = plain_definition(item) else {
+        return;
+    };
+    for variant in definition.variants() {
+        for field in variant.fields() {
+            if let Some((Head::Named(id), _)) = elements_of(item.table(), field.ty()) {
+                left.push((id, false));
+            }
+        }
+    }
+}
+
+/// What is inside any arrays, and how many of it there are.
+fn elements_of(table: &Table, mut ty: Ty) -> Option<(Head, u64)> {
+    let mut count = 1u64;
+    while table.has(ty) {
+        let head = table.head_at(ty);
+        if !matches!(head, Head::Array) {
+            return Some((head, count));
+        }
+
+        let (element, length) = (
+            *table.children_at(ty).get(0)?,
+            *table.children_at(ty).get(1)?,
+        );
+        count = count.checked_mul(number_of(table, length)?)?;
+        ty = element;
+    }
+    None
+}
+
+fn number_of(table: &Table, ty: Ty) -> Option<u64> {
+    if table.has(ty)
+        && let Head::Number(number) = table.head_at(ty)
+    {
+        return Some(number);
+    }
+    None
+}
+
+/// The fields that have a layout.
+fn visible(variant: &Variant, layouts: &[Option<Layout>]) -> Vec<Field> {
+    let (mut fields, mut number) = (Vec::new(), 0u32);
+    for field in variant.fields() {
+        if let Some(Some(layout)) = layouts.get(number as usize).copied() {
+            let position = field.position();
+            fields.push(Field {
+                number,
+                position,
+                layout,
+            });
+        }
+        number = number.saturating_add(1);
+    }
+    fields
+}
+
+fn discriminants_of(table: &Table, definition: &Definition) -> Option<Vec<i64>> {
+    let (written, mut all) = (definition.discriminants(), Vec::new());
+    let (mut next, mut used) = (0i64, 0usize);
+    while !written.is_empty() && all.len() < definition.variants().len() {
+        if let Some((variant, bits)) = written.get(used).copied()
+            && variant as usize == all.len()
+        {
+            next = number_of(table, bits)?.cast_signed();
+            used = used.saturating_add(1);
+        }
+        all.push(next);
+        next = next.wrapping_add(1);
+    }
+    Some(all)
+}
+
+fn as_wide_as(int: IntTy) -> mir::IntTy {
+    match int {
+        IntTy::U8 | IntTy::I8 => mir::IntTy::U8,
+        IntTy::U16 | IntTy::I16 => mir::IntTy::U16,
+        IntTy::U32 | IntTy::I32 => mir::IntTy::U32,
+        IntTy::U64 | IntTy::I64 | IntTy::Usize | IntTy::Isize => mir::IntTy::U64,
+        IntTy::U128 | IntTy::I128 => mir::IntTy::U128,
+    }
+}
+
+fn is_better(one: LaidOut, other: LaidOut) -> bool {
+    let (a, b) = (one.layout, other.layout);
+    a.size() < b.size() || (a.size() == b.size() && a.niche_count() > b.niche_count())
+}
+
+fn closed(terms: &TermBuf) -> Generics<'_> {
+    Generics {
+        parameter_count: 0,
+        terms: terms.as_list(),
+    }
+}
+
+/// The id of a type that exists only here. An item with so small an id is refused.
+fn stand_in(number: usize) -> ItemId {
+    ItemId::from_bits(number as u64)
+}
+
+fn char_id() -> ItemId {
+    stand_in(0)
+}

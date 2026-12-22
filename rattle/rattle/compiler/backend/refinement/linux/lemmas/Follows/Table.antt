@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the kernel's table of descriptors relates to the trace.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Atomic.Continues use Continues, Marks
+from Rattle.linux.specs.Lemmas.Atomic.Due use Callers, Due, closes, removes, steps_of
+from Rattle.linux.specs.Lemmas.Atomic.Picks use Reuses
+from Rattle.linux.specs.Lemmas.Follows.Waiters use is_waiting
+from RattleDenotation.Platform use Event, Exchange, SystemRequest
+from RattleLinuxDescriptors.Proofs.Steps use bit
+from RattleLinuxDescriptors.Table use Descriptors, IsRunFrom, stops
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+use X86.Base.Table
+from X86.Init use eqNat, ◌==◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from X86User.Linux.State use
+    FdCall, FdFiles, FdSlots, FdState, FdTable, FdTable-of, FdWork, ProcessState, eqFdState
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- The table, and the limit on descriptors.
+abbrev pub table_in : ProcessState → Option FdTable × Option ℕ
+table_in group = (group.fds, group.fdLimit)
+
+abbrev pub KeepsTable : (old new : ProcessState) → Type 0
+KeepsTable old new = table_in old ≡ table_in new
+
+abbrev pub weigh : {A : Type 0} (test : A → Bool) → List A → ℕ
+weigh _ [] = 0
+weigh test (first ∷ rest) = bit (test first) + weigh test rest
+
+abbrev pub how_many : List ℕ → ℕ
+how_many = weigh λ _. true
+
+abbrev pub IsAmong : (few many : List ℕ) → Type 0
+IsAmong few many = (test : ℕ → Bool) → weigh test few ≤ weigh test many
+
+-- ## Calls under way
+
+-- Slots, each with what its call does.
+abbrev pub Jobs : Type 0
+Jobs = List (ℕ × FdWork)
+
+abbrev pub job_of : FdCall → ℕ × FdWork
+job_of it = (it.thread, it.work)
+
+abbrev pub jobs_in : List FdCall → Jobs
+jobs_in = List.map job_of
+
+abbrev pub own_in : (slot : ℕ) → Jobs → List FdWork
+own_in _ [] = []
+own_in slot (first ∷ rest) = cond (first.0 == slot) (first.1 ∷ own_in slot rest) (own_in slot rest)
+
+abbrev pub work_of : (slot : ℕ) → FdTable → List FdWork
+work_of slot table = own_in slot (jobs_in table.calls)
+
+abbrev pub is_replacing : FdWork → Bool
+is_replacing (FdWork.replaces _) = true
+is_replacing _ = false
+
+mod _ (number : ℕ) where
+  abbrev pub is_live : FdTable → Bool
+  is_live table = Table.get table.slots number == FdState.live
+
+  abbrev pub is_closing : FdWork → Bool
+  is_closing work = elim work [
+    | FdWork.closes first count ↦ first ≤ᵇ number && number <ᵇ first + count
+    | _ ↦ false
+  ]
+
+  abbrev pub closers_in : Jobs → List ℕ
+  closers_in [] = []
+  closers_in (first ∷ rest) =
+      cond (is_closing first.1) (first.0 ∷ closers_in rest) (closers_in rest)
+
+  abbrev pub closers_of : FdTable → List ℕ
+  closers_of table = closers_in (jobs_in table.calls)
+
+  abbrev pub reuses_in : Reuses → ℕ
+  reuses_in = weigh λ (it : ℕ × List ℕ). it.0 == number
+
+  -- The nth reuse names at least n slots that are still closing the number.
+  abbrev pub AreBacked : (closers : List ℕ) → Reuses → (earlier : ℕ) → Type 0
+  AreBacked _ [] _ = Unit
+  AreBacked closers (first ∷ rest) earlier =
+      (first.0 == number ≡ true → earlier < how_many first.1 × IsAmong first.1 closers)
+      × AreBacked closers rest (earlier + bit (first.0 == number))
+
+abbrev pub IsBacked : FdTable → Type 0
+IsBacked table = (number : ℕ) → AreBacked number (closers_of number table) table.reused 0
+
+abbrev pub live_in : FdTable → Descriptors
+live_in table number = is_live number table
+
+abbrev pub has_mark : FdWork → (overtaken depth : ℕ) → Bool
+has_mark work overtaken depth =
+    cond (eqb depth 0) (is_replacing work && 0 <ᵇ overtaken)
+      (not (is_replacing work) && depth ≤ᵇ overtaken)
+
+abbrev pub marks_in : List FdCall → Marks
+marks_in [] _ _ _ = false
+marks_in (first ∷ rest) slot number depth =
+    first.thread == slot && has_mark first.work (Table.get first.overtaken number) depth
+    || marks_in rest slot number depth
+
+pub record Agrees (request : SystemRequest) (work : FdWork) : Type 0 where
+  pub if_closing : (number : ℕ) → is_closing number work ≡ true → closes request number ≡ true
+  pub if_replacing : (call : Exchange) (number : ℕ)
+      → call.request ≡ request
+      → is_replacing work ≡ true
+      → 0 < steps_of call number
+      → removes request number ≡ true
+
+abbrev pub IsAtWork : (waits : Bool) → SystemRequest → List FdWork → Type 0
+IsAtWork _ _ [] = Unit
+IsAtWork waits request (work ∷ more) = (more ≡ []) × (waits ≡ true) × Agrees request work
+
+-- ## The rest of a trace
+
+abbrev pub ContinuesAt : Callers → FdTable → (owed : Due) (rest : List Event) → Type 0
+ContinuesAt callers table = Continues callers (live_in table) (marks_in table.calls) table.reused
+
+pub record MayFollow (trace : List Event) (asked : ℕ → SystemRequest) (table : FdTable)
+    (rest : List Event) : Type 0 where
+  pub call : (slot : ℕ) → Exchange
+  pub is_asked : (slot : ℕ) → is_waiting slot trace ≡ true → asked slot ≡ (call slot).request
+  pub continues :
+      ContinuesAt
+        (record { waits = λ slot. is_waiting slot trace; call = call })
+        table
+        (λ slot. steps_of (call slot))
+        rest
+
+-- ## One thread's part
+
+pub data Duty : Type 0 where
+  clear : Duty
+  doing : SystemRequest → List FdWork → Duty  -- the table has this for the thread, or nothing
+  -- No thread has this. A call is first proved with it, as if there were no table.
+  unchecked : Duty
+
+abbrev pub is_checked : Duty → Bool
+is_checked unchecked = false
+is_checked _ = true
+
+abbrev pub IsOwn : (listed own : List FdWork) → Type 0
+IsOwn listed own = (own ≡ []) ⊎ (own ≡ listed)
+
+abbrev pub Describes : Duty → (waits : Bool) (asked : SystemRequest) → List FdWork → Type 0
+Describes (doing request listed) waits asked own =
+    (waits ≡ true → asked ≡ request) × IsOwn listed own
+Describes _ _ _ _ = Unit
+
+abbrev pub Duties : Type 0
+Duties = (slot : ℕ) → Duty
+
+abbrev pub assign_duty : (slot : ℕ) → Duty → Duties → Duties
+assign_duty slot duty others other = cond (eqb slot other) duty (others other)
+
+-- ## The invariant
+
+pub record Balances (inherited : Descriptors) (held : Option FdTable × Option ℕ)
+    (trace : List Event) (duties : Duties) : Type 0 where
+  pub table : FdTable
+  pub has_table : held ≡ (some table, none)
+  pub asked : (slot : ℕ) → SystemRequest
+  pub is_backed : IsBacked table
+  pub at_work : (slot : ℕ) → IsAtWork (is_waiting slot trace) (asked slot) (work_of slot table)
+  pub does_duty :
+      (slot : ℕ) → Describes (duties slot) (is_waiting slot trace) (asked slot) (work_of slot table)
+  pub explains :
+      (rest : List Event) → MayFollow trace asked table rest → IsRunFrom inherited (trace ++ rest)
+  pub is_run : IsRunFrom inherited trace
+
+pub first_balances : (slots : FdSlots) (files : FdFiles)
+    → Balances
+        (λ number. Table.get slots number == FdState.live)
+        (some (FdTable-of slots files), none)
+        []
+        λ _. clear
+unfolding FdTable-of
+first_balances slots files = record {
+  table = FdTable-of slots files;
+  has_table = refl;
+  asked = λ _. record { name = ""; arguments = []; sent = [] };
+  is_backed = λ _. tt;
+  at_work = λ _. tt;
+  does_duty = λ _. tt;
+  explains = λ _ it. it.continues.goes.runs _ (λ _ is. is) λ _ never. absurd (false≢true never);
+  is_run = stops;
+}
+
+mod _ {inherited : Descriptors} {held : Option FdTable × Option ℕ} {trace : List Event} (slot : ℕ)
+    (before after : Duty) (others : Duties)
+    (it : Balances inherited held trace (assign_duty slot before others)) where
+  abbrev pub Does : Duty → (slot : ℕ) → Type 0
+  Does duty own = Describes duty (is_waiting own trace) (it.asked own) (work_of own it.table)
+
+  pub own_duty : Does before slot
+  own_duty = let same : eqb slot slot ≡ true = grind_qf only tt in rw same at (it.does_duty slot)
+
+  pub with_new_duty :
+      Does after slot → Balances inherited held trace (assign_duty slot after others)
+  with_new_duty does = record {
+    table = it.table;
+    has_table = it.has_table;
+    asked = it.asked;
+    is_backed = it.is_backed;
+    at_work = it.at_work;
+    does_duty = λ other.
+        by_cases (eqb slot other)
+          (λ own.
+            let same : slot ≡ other = grind_qf only own in rw own (subst (Does after) same does))
+          λ differ. rw differ (rw differ at (it.does_duty other));
+    explains = it.explains;
+    is_run = it.is_run;
+  }
+
+mod _ (inherited : Descriptors) where
+  abbrev pub IsBalanced : ProcessState → List Event → Duties → Type 0
+  IsBalanced group = Balances inherited (table_in group)
+
+  pub stays_balanced : (old new : ProcessState) {trace : List Event} {duties : Duties}
+      → KeepsTable old new
+      → IsBalanced old trace duties
+      → IsBalanced new trace duties
+  stays_balanced _ _ {trace} {duties} = subst λ held. Balances inherited held trace duties
+
+-- What one step of a thread does to the table.
+pub record Counts (inherited : Descriptors) (slot : ℕ) (old new : ProcessState)
+    (trace later : List Event) (before after : Duty) : Type 0 where
+  pub if_unchecked : is_checked before ≡ false → (is_checked after ≡ false) × KeepsTable old new
+  pub if_checked :
+      is_checked before ≡ true
+      → (is_checked after ≡ true)
+        × ((others : Duties)
+            → IsBalanced inherited old trace (assign_duty slot before others)
+            → IsBalanced inherited new later (assign_duty slot after others))
+
+mod _ {inherited : Descriptors} {slot : ℕ} {old : ProcessState} {trace : List Event}
+    {duty : Duty} where
+  pub keeping : {new : ProcessState}
+      → KeepsTable old new
+      → Counts inherited slot old new trace trace duty duty
+  keeping {new} keeps = record {
+    if_unchecked = λ it. (it, keeps);
+    if_checked = λ it. (it, λ _. stays_balanced inherited old new keeps);
+  }
+
+  pub same_table : Counts inherited slot old old trace trace duty duty
+  same_table = keeping refl
+
+  pub with_trace : {later : List Event}
+      → (is_checked duty ≡ true → trace ≡ later)
+      → Counts inherited slot old old trace later duty duty
+  with_trace same = record {
+    if_unchecked = λ it. (it, refl);
+    if_checked = λ it. (it,
+        λ others.
+          subst (λ now. IsBalanced inherited old now (assign_duty slot duty others)) (same it));
+  }
+
+pub then_keeping :
+    {inherited : Descriptors} {slot : ℕ} {old middle new : ProcessState} {trace later : List Event}
+    {before after : Duty}
+    → Counts inherited slot old middle trace later before after
+    → KeepsTable middle new
+    → Counts inherited slot old new trace later before after
+then_keeping {inherited} {middle} {new} counts keeps = record {
+  if_unchecked = λ it. ((counts.if_unchecked it).0, (counts.if_unchecked it).1 ∙ keeps);
+  if_checked = λ it. ((counts.if_checked it).0,
+      λ others was.
+        stays_balanced inherited middle new keeps ((counts.if_checked it).1 others was));
+}
+
+-- ## All threads' parts
+
+mod _ (slot : ℕ) where
+  abbrev pub HasDuty : Duties → Duty → Type 0
+  HasDuty _ clear = Unit
+  HasDuty duties (doing request listed) = duties slot ≡ doing request listed
+  HasDuty _ unchecked = ⊥
+
+  has_new_duty : (duties : Duties) (duty : Duty)
+      → is_checked duty ≡ true
+      → HasDuty (assign_duty slot duty duties) duty
+  has_new_duty _ clear _ = tt
+  has_new_duty _ (doing _ _) _ = let same : eqb slot slot ≡ true = grind_qf only tt in rw same
+  has_new_duty _ unchecked never = false≢true never
+
+  duty_is_checked : (duties : Duties) (duty : Duty) → HasDuty duties duty → is_checked duty ≡ true
+  duty_is_checked _ unchecked never = absurd never
+  duty_is_checked _ _ _ = refl
+
+  says_less :
+      (duties : Duties) (duty : Duty) (waits : Bool) (asked : SystemRequest) (own : List FdWork)
+      → HasDuty duties duty
+      → Describes (duties slot) waits asked own
+      → Describes duty waits asked own
+  says_less _ (doing _ _) waits asked own same = subst (λ it. Describes it waits asked own) same
+  says_less _ _ _ _ _ _ = λ _. tt
+
+  mod _ {inherited : Descriptors} {old new : ProcessState} {trace later : List Event}
+      {before after : Duty} (duties : Duties)
+      (counts : Counts inherited slot old new trace later before after)
+      (has : HasDuty duties before) where
+    pub has_next_duty : HasDuty (assign_duty slot after duties) after
+    has_next_duty =
+        has_new_duty duties after (counts.if_checked (duty_is_checked duties before has)).0
+
+    pub after_counting :
+        IsBalanced inherited old trace duties
+        → IsBalanced inherited new later (assign_duty slot after duties)
+    after_counting it =
+        let as_it_was : (other : ℕ) → duties other ≡ assign_duty slot (duties slot) duties other =
+          λ other.
+            by_cases (eqb slot other) (λ own. rw own (ap duties (grind_qf only own)))
+              λ differ. rw differ in
+        let first = subst (IsBalanced inherited old trace) (λ i other. as_it_was other i) it in
+        (counts.if_checked (duty_is_checked duties before has)).1 duties (
+          with_new_duty slot (duties slot) before duties first
+            (says_less duties before _ _ _ has (own_duty slot (duties slot) before duties first)))
+
+pub keeps_duty : (slot other : ℕ) (duties : Duties) (new duty : Duty)
+    → other ≢ slot
+    → HasDuty other duties duty
+    → HasDuty other (assign_duty slot new duties) duty
+keeps_duty slot other _ _ (doing _ _) differ has =
+    let apart : eqb slot other ≡ false = grind_qf only differ in rw apart has
+keeps_duty _ _ _ _ _ _ has = has

@@ -1,0 +1,200 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- Products of bytes by products of 16 bits, and products of words by those of their halves.
+from Prim.Native.Nat use bit_and, bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand.specs.Lemmas.Composing.Words use and, and_not, each, on_and, on_or, or, vector
+from Rattle.lanes_theory.specs.Lane use bytes_halves, lane, per, result
+from Rattle.lanes_theory.specs.Lemmas.Bits use lane_and_not
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-Each, lane-shl, lane-shr
+from Rattle.lanes_theory.specs.Lemmas.Folds.Sums use mul_wide
+from Rattle.lanes_theory.specs.Lemmas.Ring use mul_low
+from Rattle.lanes_theory.specs.Lemmas.Words use
+    lane-cut, lane-lt, lane_field, lane_halves, lane_splat, lane_whole, lanes_decide
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Cond, LaneOp, VectorOp
+from Rattle.wide_run.specs.Run use Floats
+from RattleLemmas.Proofs.Bits.Masks use bit_and_field
+from RattleLemmas.Proofs.Words use truncate-lt
+from RattleLemmas.Widths use w64, w8
+from RattleLemmas.Words use shift_left, shift_right, truncate, wrapping_add
+from native.Bits use bit_and-two-pow-sub-one, bit_and_comm, bit_or-zero, zero-bit_or
+from native.Decide use dec_lt
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub two_lanes : (z m p q : ℕ)
+    → m < 4
+    → lane Width.W16 z m ≡ p + 256 * q
+    → p < 256
+    → q < 256
+    → (lane Width.W8 z (2 * m) ≡ p) × (lane Width.W8 z (2 * m + 1) ≡ q)
+two_lanes z m p q l e a b =
+    let h : lane Width.W16 z m ≡ lane Width.W8 z (2 * m) + 256 * lane Width.W8 z (2 * m + 1) =
+      lane_halves Width.W8 Width.W16 z m bytes_halves l in
+    let x : lane Width.W8 z (2 * m) < 256 = lane-lt Width.W8 z (2 * m) in
+    let y : lane Width.W8 z (2 * m + 1) < 256 = lane-lt Width.W8 z (2 * m + 1) in (omega, omega)
+
+-- what holds of each two bytes holds of each byte
+pub each_byte :
+    (P : ℕ → Type 0) → ((m : ℕ) → m < 4 → P (2 * m) × P (2 * m + 1)) → (i : ℕ) → i < 8 → P i
+each_byte P both i l = elim (dec_lt (i % 2) 1) [
+  | yes e ↦ let at : 2 * (i / 2) ≡ i = omega in subst P at (both (i / 2) omega).0
+  | no e ↦ let at : 2 * (i / 2) + 1 ≡ i = omega in subst P at (both (i / 2) omega).1
+]
+
+shifted_product : (x y : ℕ) → x * (y * 256) ≡ x * y * 256
+shifted_product x y = grind
+
+expanded :
+    (p q r s k : ℕ) → (p + q * k) * (r + s * k) ≡ p * r + (q * r + p * s) * k + q * s * (k * k)
+expanded p q r s k = grind
+
+halves_of : (a : ℕ) → truncate w64 a ≡ lane Width.W32 a 0 + lane Width.W32 a 1 * 2 ^ 32
+halves_of a = rw (lane_field Width.W32 a 0, lane_field Width.W32 a 1) omega
+
+mod _ (φ : Floats) where
+  abbrev pub byte_products : ℕ → ℕ → ℕ
+  byte_products a b = or φ (and φ (each φ BinOp.Mul Width.W16 a b) 0x00ff00ff00ff00ff) (
+      each φ BinOp.Mul Width.W16 (vector φ VectorOp.Shr Width.W16 a 8)
+        (and_not φ 0x00ff00ff00ff00ff b))
+
+  byte_pair : (a b m : ℕ)
+      → m < 4
+      → (lane Width.W8 (byte_products a b) (2 * m)
+          ≡ lane Width.W8 (each φ BinOp.Mul Width.W8 a b) (2 * m))
+        × (lane Width.W8 (byte_products a b) (2 * m + 1)
+            ≡ lane Width.W8 (each φ BinOp.Mul Width.W8 a b) (2 * m + 1))
+  unfolding bin
+  byte_pair a b m l =
+      let a₀ = lane Width.W8 a (2 * m) in
+      let a₁ = lane Width.W8 a (2 * m + 1) in
+      let b₀ = lane Width.W8 b (2 * m) in
+      let b₁ = lane Width.W8 b (2 * m + 1) in
+      let A = lane Width.W16 a m in
+      let B = lane Width.W16 b m in
+      let ha : A ≡ a₀ + 256 * a₁ = lane_halves Width.W8 Width.W16 a m bytes_halves l in
+      let hb : B ≡ b₀ + 256 * b₁ = lane_halves Width.W8 Width.W16 b m bytes_halves l in
+      let sa : a₀ < 256 = lane-lt Width.W8 a (2 * m) in
+      let sa' : a₁ < 256 = lane-lt Width.W8 a (2 * m + 1) in
+      let sb : b₀ < 256 = lane-lt Width.W8 b (2 * m) in
+      let sb' : b₁ < 256 = lane-lt Width.W8 b (2 * m + 1) in
+      let mask : lane Width.W16 0x00ff00ff00ff00ff m ≡ 255 = lane_splat Width.W16 255 m l in
+      let P = each φ BinOp.Mul Width.W16 a b in
+      let E = and φ P 0x00ff00ff00ff00ff in
+      let a' = vector φ VectorOp.Shr Width.W16 a 8 in
+      let b' = and_not φ 0x00ff00ff00ff00ff b in
+      let O = each φ BinOp.Mul Width.W16 a' b' in
+      let lP : lane Width.W16 P m ≡ A * B % 65536 % 65536 =
+        lane-Each φ BinOp.Mul Width.W16 a b m l in
+      let same : A * B % 256 ≡ a₀ * b₀ % 256 = mul_low A B a₀ b₀ 256 omega omega in
+      let low : lane Width.W16 E m ≡ lane Width.W16 P m % 2 ^ 8 =
+        on_and φ Width.W16 P _ m l
+        ∙ ap (bit_and (lane Width.W16 P m)) mask
+        ∙ bit_and-two-pow-sub-one 8 (lane Width.W16 P m) in
+      let e₀ : lane Width.W16 E m ≡ a₀ * b₀ % 256 + 256 * 0 = low ∙ omega (lP, same) in
+      let la : lane Width.W16 a' m ≡ a₁ = lane-shr φ Width.W16 a 8 m l ∙ omega ha in
+      let lb : lane Width.W16 b' m ≡ b₁ * 256 =
+        lane_and_not φ Width.W16 Width.W64 _ b m l
+        ∙ ap (λ (z : ℕ). bit_and (2 ^ 16 - 1 - z) B) mask
+        ∙ bit_and_comm _ B
+        ∙ bit_and_field B 8 8
+        ∙ omega hb in
+      let lO : lane Width.W16 O m ≡ 0 + 256 * (a₁ * b₁ % 256) =
+        lane-Each φ BinOp.Mul Width.W16 a' b' m l
+        ∙ ap₂ (λ (p q : ℕ). p * q % 65536 % 65536) la lb
+        ∙ ap (λ (z : ℕ). z % 65536 % 65536) (shifted_product a₁ b₁)
+        ∙ omega in
+      let e = two_lanes E m _ 0 l e₀ omega omega in
+      let o = two_lanes O m 0 _ l lO omega omega in
+      let even : lane Width.W8 (each φ BinOp.Mul Width.W8 a b) (2 * m) ≡ a₀ * b₀ % 256 =
+        lane-Each φ BinOp.Mul Width.W8 a b (2 * m) omega ∙ omega in
+      let odd : lane Width.W8 (each φ BinOp.Mul Width.W8 a b) (2 * m + 1) ≡ a₁ * b₁ % 256 =
+        lane-Each φ BinOp.Mul Width.W8 a b (2 * m + 1) omega ∙ omega in
+      (on_or φ Width.W8 E O (2 * m) omega ∙ ap₂ bit_or e.0 o.0 ∙ bit_or-zero _ ∙ sym even,
+        on_or φ Width.W8 E O (2 * m + 1) omega ∙ ap₂ bit_or e.1 o.1 ∙ zero-bit_or _ ∙ sym odd)
+
+  pub multiplies_bytes : (a b : ℕ) → byte_products a b ≡ each φ BinOp.Mul Width.W8 a b
+  multiplies_bytes a b = lanes_decide Width.W8 _ _ (truncate-lt w64 _) (truncate-lt w64 _) (
+      each_byte
+        (λ i. lane Width.W8 (byte_products a b) i ≡ lane Width.W8 (each φ BinOp.Mul Width.W8 a b) i)
+        (byte_pair a b))
+
+  abbrev pub upper : ℕ → ℕ
+  upper a = vector φ VectorOp.Shr Width.W64 a 32
+
+  abbrev pub wide : ℕ → ℕ → ℕ
+  wide = vector φ VectorOp.MulWide Width.W32
+
+  abbrev pub word_products : ℕ → ℕ → ℕ
+  word_products a b = each φ BinOp.Add Width.W64 (wide a b) (
+      vector φ VectorOp.Shl Width.W64
+        (each φ BinOp.Add Width.W64 (wide (upper a) b) (wide a (upper b))) 32)
+
+  lowered : (a : ℕ) → lane Width.W32 (upper a) 0 ≡ lane Width.W32 a 1
+  lowered a =
+      let z = upper a in
+      let r = a % 2 ^ 64 / 2 ^ 32 % 2 ^ 64 in
+      let whole : truncate w64 z ≡ r =
+        sym (lane_whole z)
+        ∙ lane-shr φ Width.W64 a 32 0 omega
+        ∙ ap (λ (t : ℕ). truncate w64 (shift_right w64 t 32)) (lane_whole a) in
+      let same : r / 1 % 2 ^ 32 ≡ a / 2 ^ 32 % 2 ^ 32 = omega in
+      sym (lane-cut Width.W32 z 0 omega)
+      ∙ ap (λ (t : ℕ). lane Width.W32 t 0) whole
+      ∙ lane_field Width.W32 r 0
+      ∙ same
+      ∙ sym (lane_field Width.W32 a 1)
+
+  word_lane : (a b : ℕ)
+      → lane Width.W64 (word_products a b) 0
+        ≡ truncate w64 (bin BinOp.Mul w64 (lane Width.W64 a 0) (lane Width.W64 b 0))
+  unfolding bin
+  word_lane a b =
+      let a₀ = lane Width.W32 a 0 in
+      let a₁ = lane Width.W32 a 1 in
+      let b₀ = lane Width.W32 b 0 in
+      let b₁ = lane Width.W32 b 1 in
+      let P = wide a b in
+      let Q = wide (upper a) b in
+      let R = wide a (upper b) in
+      let p : P ≡ a₀ * b₀ = mul_wide φ Width.W32 a b in
+      let q : Q ≡ a₁ * b₀ = mul_wide φ Width.W32 (upper a) b ∙ ap (λ (t : ℕ). t * b₀) (lowered a) in
+      let r : R ≡ a₀ * b₁ = mul_wide φ Width.W32 a (upper b) ∙ ap (λ (t : ℕ). a₀ * t) (lowered b) in
+      let M = each φ BinOp.Add Width.W64 Q R in
+      let U = vector φ VectorOp.Shl Width.W64 M 32 in
+      let T = each φ BinOp.Add Width.W64 P U in
+      let m : lane Width.W64 M 0
+          ≡ truncate w64 (wrapping_add w64 (truncate w64 Q) (truncate w64 R)) =
+        lane-Each φ BinOp.Add Width.W64 Q R 0 omega
+        ∙ ap₂ (λ (s t : ℕ). truncate w64 (wrapping_add w64 s t)) (lane_whole Q) (lane_whole R) in
+      let u : lane Width.W64 U 0 ≡ truncate w64 (truncate w64 M * 2 ^ 32 % 2 ^ 64) =
+        lane-shl φ Width.W64 M 32 0 omega
+        ∙ ap (λ (t : ℕ). truncate w64 (shift_left w64 t 32)) (lane_whole M) in
+      let t : lane Width.W64 T 0
+          ≡ truncate w64 (wrapping_add w64 (truncate w64 P) (truncate w64 U)) =
+        lane-Each φ BinOp.Add Width.W64 P U 0 omega
+        ∙ ap₂ (λ (s t : ℕ). truncate w64 (wrapping_add w64 s t)) (lane_whole P) (lane_whole U) in
+      let A = truncate w64 a in
+      let B = truncate w64 b in
+      let whole_a : A ≡ a₀ + a₁ * 2 ^ 32 = halves_of a in
+      let whole_b : B ≡ b₀ + b₁ * 2 ^ 32 = halves_of b in
+      let split : A * B ≡ (a₀ + a₁ * 2 ^ 32) * (b₀ + b₁ * 2 ^ 32) =
+        ap₂ (λ (s t : ℕ). s * t) whole_a whole_b in
+      let e = expanded a₀ a₁ b₀ b₁ (2 ^ 32) in
+      let m' : truncate w64 M ≡ truncate w64 (wrapping_add w64 (truncate w64 Q) (truncate w64 R)) =
+        sym (lane_whole M) ∙ m in
+      let u' : truncate w64 U ≡ truncate w64 (truncate w64 M * 2 ^ 32 % 2 ^ 64) =
+        sym (lane_whole U) ∙ u in
+      rw (lane_whole a, lane_whole b) (t ∙ ap (truncate w64) (omega (m', u', split, e, p, q, r)))
+
+  pub multiplies_words : (a b : ℕ) → word_products a b ≡ each φ BinOp.Mul Width.W64 a b
+  multiplies_words a b = lanes_decide Width.W64 _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+      let is : i ≡ 0 = omega in
+      rw is (word_lane a b ∙ sym (lane-Each φ BinOp.Mul Width.W64 a b 0 omega))

@@ -1,0 +1,267 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rows of a loop dst[i] = src[i] ^ c on bytes are orderly, and a loop a[i + 1] = a[i] can have
+-- no two turns apart. A loop that reads and writes one cell can hold it in a register, and one with
+-- a store across the cell cannot.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Scale, Size, Width
+from Rattle.mid.specs.Meaning use Regs, address, test
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use
+    Addr, Base, BinOp, Cond, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify_theory.specs.Lemmas.Uses use same_address
+from Rattle.simplify_theory.specs.Uses use All, OfReg, inputs, output
+from Rattle.vector_theory.specs.Held use Cells, FedBy, Holding
+from Rattle.vector_theory.specs.Lemmas.Pure use Pure-Bin, Pure-Move
+from Rattle.vector_theory.specs.Turns use
+    Apart, Loop, Orderly, Row, Unwritten, access, carries, gives, inst_of, loads, stores
+from Rattle.wide_run.specs.Processor use Within
+from Rattle.wide_run.specs.Run use Mem
+from RattleIntegers.Integer use pos
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, not_both_pass
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev reg : ℕ → Reg
+reg n = record { id = n }
+
+-- the bytes of base + i
+abbrev at : ℕ → ℕ → Addr
+at b i = record { base = Base.Reg (reg b); index = Index.Scaled (reg i) Scale.X1; disp = pos 0 }
+
+-- ---- a refutation: each turn writes the byte that the next reads
+abbrev shifting : Loop
+shifting = record {
+  head = 0;
+  exit = 1;
+  rows = [ loads Width.W8 (reg 3) (at 6 2), stores Width.W8 (at 7 2) (Operand.Reg (reg 3)) ];
+  again = Test.Int Cond.Ult Width.W64 (Operand.Reg (reg 5)) (Operand.Reg (reg 9));
+}
+
+pub overlapping : (area : ℕ) (m : Mem) (base : ℕ)
+    → base + 3 < 2 ^ 64
+    → Apart shifting area m 2 (λ t j. (base + t + j) % 2 ^ 64)
+    → ⊥
+overlapping area m base small apart =
+    apart 1 0 0 1 1 1 (stores Width.W8 (at 7 2) (Operand.Reg (reg 3)))
+      (loads Width.W8 (reg 3) (at 6 2)) (at 7 2) (at 6 2) omega omega refl refl tt refl refl
+      (inl omega) (base + 1) (omega, omega) (omega, omega)
+
+-- ---- an inhabitant
+-- whether a row of the list writes r
+abbrev writes : List Row → ℕ → Bool
+writes [] r = false
+writes (x ∷ xs) r = elim (output (inst_of x)) [
+  | none ↦ writes xs r
+  | some d ↦ eqb d r || writes xs r
+]
+
+neither : (a b : Bool) → Passes (not (a || b)) → Passes (not a) × Passes (not b)
+neither true b h = absurd h
+neither false b h = (tt, h)
+
+one-row : (x : Row) (xs : List Row) (r : ℕ) (o : Option ℕ)
+    → output (inst_of x) ≡ o
+    → Passes (not (elim o [ none ↦ writes xs r | some d ↦ eqb d r || writes xs r ]))
+    → (output (inst_of x) ≢ some r) × Passes (not (writes xs r))
+one-row x xs r none e h = (λ q. none-ne-some r (sym e ∙ q), h)
+one-row x xs r (some d) e h =
+    let (other, rest) = neither (eqb d r) (writes xs r) h in
+    (λ q.
+        not_both_pass (eqb d r) other (
+          subst (λ (y : ℕ). Passes (eqb d y)) (some-injective _ _ (sym e ∙ q)) (Passes-eqb_self d)),
+      rest)
+
+Unwritten-of : (xs : List Row) (r : ℕ) → Passes (not (writes xs r)) → Unwritten xs r
+Unwritten-of [] r h = tt
+Unwritten-of (x ∷ xs) r h =
+    let (first, rest) = one-row x xs r (output (inst_of x)) refl h in
+    (first, Unwritten-of xs r rest)
+
+-- the rows of the loop below, from the last up
+abbrev rows₅ : List Row
+rows₅ = [ gives (reg 1) (Inst.Move (reg 1) (Operand.Reg (reg 5))) ]
+
+abbrev rows₄ : List Row
+rows₄ =
+    gives (reg 5) (Inst.Bin BinOp.Add Size.S64 (reg 5) (Operand.Reg (reg 2)) (Operand.Imm 1))
+    ∷ rows₅
+
+abbrev rows₃ : List Row
+rows₃ = stores Width.W8 (at 7 2) (Operand.Reg (reg 4)) ∷ rows₄
+
+abbrev rows₂ : List Row
+rows₂ =
+    gives (reg 4) (Inst.Bin BinOp.Xor Size.S64 (reg 4) (Operand.Reg (reg 3)) (Operand.Reg (reg 8)))
+    ∷ rows₃
+
+abbrev rows₁ : List Row
+rows₁ = loads Width.W8 (reg 3) (at 6 2) ∷ rows₂
+
+abbrev rows : List Row
+rows = carries (reg 2) (reg 1) ∷ rows₁
+
+-- dst[i] = src[i] ^ c, with i in 1, its copy in 2, src in 6, dst in 7, c in 8 and the end in 9
+abbrev pub xoring : Loop
+xoring = record {
+  head = 0;
+  exit = 1;
+  rows = rows;
+  again = Test.Int Cond.Ult Width.W64 (Operand.Reg (reg 5)) (Operand.Reg (reg 9));
+}
+
+pub orderly : Orderly [] xoring.rows
+orderly = ((tt, Unwritten-of rows₁ 2 tt),
+    (((Unwritten-of rows₁ 6 tt, (Unwritten-of rows₁ 2 tt, tt)), Unwritten-of rows₂ 3 tt),
+    ((Pure-Bin BinOp.Xor Size.S64 (reg 4) (Operand.Reg (reg 3)) (Operand.Reg (reg 8)),
+      (Unwritten-of rows₂ 3 tt, (Unwritten-of rows₂ 8 tt, tt)), Unwritten-of rows₃ 4 tt),
+    ((Unwritten-of rows₃ 7 tt, (Unwritten-of rows₃ 2 tt, (Unwritten-of rows₃ 4 tt, tt))),
+    ((Pure-Bin BinOp.Add Size.S64 (reg 5) (Operand.Reg (reg 2)) (Operand.Imm 1),
+      (Unwritten-of rows₄ 2 tt, (tt, tt)), Unwritten-of rows₅ 5 tt),
+    ((Pure-Move (reg 1) (Operand.Reg (reg 5)), (Unwritten-of rows₅ 5 tt, tt), tt), tt))))))
+
+-- ---- a cell in a register
+-- eight bytes at the start of the area
+abbrev cell : Addr
+cell = record { base = Base.Area; index = Index.None; disp = pos 0 }
+
+-- the four bytes from the second byte of the cell
+abbrev across : Addr
+across = record { base = Base.Area; index = Index.None; disp = pos 1 }
+
+-- this test never holds, so a loop goes round once
+abbrev never : Test
+never = Test.Int Cond.Ult Width.W64 (Operand.Imm 0) (Operand.Imm 0)
+
+abbrev reading : Row
+reading = loads Width.W64 (reg 1) cell
+
+abbrev writing : Row
+writing = stores Width.W64 cell (Operand.Reg (reg 1))
+
+-- *cell = *cell
+abbrev keeping : Loop
+keeping = record { head = 0; exit = 1; rows = [ reading, writing ]; again = never }
+
+-- the cell at the byte, held in register 9
+abbrev one_cell : ℕ → Cells
+one_cell spot = record {
+  len = 1;
+  at = λ _. spot;
+  w = λ _. Width.W64;
+  reg = λ _. reg 9;
+  addr = λ _. cell;
+  stored = λ _. true;
+}
+
+abbrev no_old : ℕ → Bool
+no_old r = false
+
+abbrev twin_body : List Inst
+twin_body = [ Inst.Move (reg 1) (Operand.Reg (reg 9)), Inst.Move (reg 9) (Operand.Reg (reg 1)) ]
+
+one_only : (i k : ℕ) → i < 1 → k < 1 → i ≡ k
+one_only i k a b = omega
+
+written_row :
+    (u r : ℕ) (x : Row) → get_elem? keeping.rows u ≡ some x → output (inst_of x) ≡ some r → r < 4
+written_row zero r x e o =
+    let same : some 1 ≡ some r =
+      subst (λ (y : Row). output (inst_of y) ≡ some r) (sym (some-injective _ _ e)) o in
+    let one : 1 ≡ r = some-injective _ _ same in omega
+written_row (suc zero) r x e o = absurd (
+    none-ne-some r
+      (subst (λ (y : Row). output (inst_of y) ≡ some r) (sym (some-injective _ _ e)) o))
+written_row (suc (suc u)) r x e o = absurd (none-ne-some x e)
+
+fed_row : (u : ℕ) (x : Row)
+    → get_elem? keeping.rows u ≡ some x
+    → All (OfReg (FedBy no_old keeping u)) (inputs (inst_of x))
+fed_row zero x e =
+    subst (λ (y : Row). All (OfReg (FedBy no_old keeping 0)) (inputs (inst_of y)))
+      (some-injective _ _ e) (tt, (tt, tt))
+fed_row (suc zero) x e =
+    let by_first : FedBy no_old keeping 1 1 = inr (0, reading, omega, refl, refl) in
+    subst (λ (y : Row). All (OfReg (FedBy no_old keeping 1)) (inputs (inst_of y)))
+      (some-injective _ _ e) (tt, (tt, (by_first, tt)))
+fed_row (suc (suc u)) x e = absurd (none-ne-some x e)
+
+on_the_cell : (t n : ℕ) (x : Row) (a : Addr)
+    → get_elem? keeping.rows t ≡ some x
+    → access x ≡ some (a, n)
+    → cell ≡ a
+on_the_cell zero n x a e h =
+    ap (λ (p : Addr × ℕ). p.0)
+      (some-injective _ _
+        (subst (λ (y : Row). access y ≡ some (a, n)) (sym (some-injective _ _ e)) h))
+on_the_cell (suc zero) n x a e h =
+    ap (λ (p : Addr × ℕ). p.0)
+      (some-injective _ _
+        (subst (λ (y : Row). access y ≡ some (a, n)) (sym (some-injective _ _ e)) h))
+on_the_cell (suc (suc t)) n x a e h = absurd (none-ne-some x e)
+
+goes_once : (ρ : Regs) (j : ℕ) → j < 1 → test ρ never ≡ not (eqb (suc j) 1)
+unfolding compare
+goes_once ρ zero low = refl
+goes_once ρ (suc j) low = absurd omega
+
+-- an inhabitant: from any registers, the loop that reads and writes the cell, in one turn
+pub held_once : (area : ℕ) (ρ₀ : Regs)
+    → Holding no_old keeping
+        (one_cell (address area ρ₀ cell))
+        (λ _ _. address area ρ₀ cell)
+        1 area 4 ρ₀ ρ₀ twin_body
+held_once area ρ₀ = record {
+  orderly = (((tt, (tt, tt)), Unwritten-of [ writing ] 1 tt),
+      ((tt, (tt, (Unwritten-of [ writing ] 1 tt, tt))), tt));
+  wordy = ((omega, (omega, tt)), ((omega, (omega, (tt, tt))), tt));
+  twins = (inr (0, (omega, refl, λ j low. refl), refl),
+      (inr (0, (omega, refl, λ j low. refl), refl, inr (refl, inl refl)), tt));
+  loaded = λ k low. inl (0, reg 1, cell, refl, refl);
+  written = λ k low stored. (1, cell, Operand.Reg (reg 1), refl, refl);
+  parted = λ i k a b other. absurd (other (one_only i k a b));
+  fresh = λ k low. omega;
+  under = written_row;
+  olds = λ r h. absurd h;
+  fed = fed_row;
+  asked = (tt, (tt, tt));
+  finds = λ k low ρ same. same_address area ρ ρ₀ cell refl refl;
+  some_turn = omega;
+  located = λ m bytes F j t n x a first low upto seen e h.
+      subst (λ (b : Addr). address area (F (suc j)) b ≡ address area ρ₀ cell)
+        (on_the_cell t n x a e h) (same_address area (F (suc j)) ρ₀ cell refl refl);
+  counted = λ m F j bytes first low upto. goes_once (F (suc j)) j low;
+}
+
+-- *cell = *cell, and then a store of four bytes across the cell
+abbrev crossing : Loop
+crossing = record {
+  head = 0;
+  exit = 1;
+  rows = [ reading, stores Width.W32 across (Operand.Reg (reg 1)) ];
+  again = never;
+}
+
+-- a refutation: a row that meets a cell but is not on it has no twin, so the loop takes no copy
+pub crossed :
+    (old : ℕ → Bool) (spot area base : ℕ) (place : ℕ → ℕ → ℕ) (ρ₀ ρ₁ : Regs) (body : List Inst)
+    → place 1 0 ≡ spot + 1
+    → Holding old crossing (one_cell spot) place 1 area base ρ₀ ρ₁ body
+    → ⊥
+crossed old spot area base place ρ₀ ρ₁ [] there h = absurd h.twins
+crossed old spot area base place ρ₀ ρ₁ [ y ] there h = absurd h.twins.1
+crossed old spot area base place ρ₀ ρ₁ (y ∷ y' ∷ ys) there h = elim h.twins.1.0 [
+  | inl (line, spares) ↦
+      spares 0 0 omega omega (spot + 1)
+        (subst (λ (p : ℕ). Within p 4 (spot + 1)) (sym there) (omega, omega)) (omega, omega)
+  | inr (k, (low, same, on), stored, put) ↦
+      let moved : spot ≡ spot + 1 = sym (on 0 omega) ∙ there in absurd omega
+]

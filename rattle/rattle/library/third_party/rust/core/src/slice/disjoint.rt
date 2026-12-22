@@ -1,0 +1,242 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Lending several elements or parts of a slice at once. The design follows the earlier Rattle's core.
+
+mod keeping;
+mod lender;
+mod pairs;
+mod unproved;
+
+pub use pairs::{PairsMut, pairs_mut};
+
+use super::MutSlice;
+use crate::array::steps::{Step, step_through};
+use crate::ops::{Range, RangeInclusive};
+use lender::Lender;
+use sealed::Seal;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GetDisjointMutError {
+    IndexOutOfBounds,
+    OverlappingIndices,
+}
+
+mod sealed {
+    /// No other crate can name it, so none can write a method that takes it.
+    #[derive(Clone, Copy)]
+    pub struct Seal;
+}
+
+/// A position or a range, as `get_disjoint_mut` takes it. Only core implements it, since the parts that are
+/// lent rest on `span`.
+pub trait GetDisjointMutIndex<'a, T>: Drop {
+    type Output;
+
+    ghost fits: { Self → (len : ℕ) → Type 0 };
+    /// It stands for the elements from the first position up to the second.
+    ghost span: { Self → ℕ × ℕ };
+    /// How the result shows those elements, as they are and as the lender gets them back.
+    ghost shows: { (old new : List T) → Self-Output → Type 0 };
+
+    fn is_in_bounds(&self, len: usize) -> bool
+        ensures { result ≡ true ↔ fits self.now len };
+
+    fn span(&self, len: usize, seal: Seal) -> (usize, usize)
+        requires { fits self.now len }
+        ensures value { result ≡ span self.now }
+        ensures inside { specs.disjoint.IsInside result len };
+
+    fn narrow(&self, part: &'a mut [T]) -> Self::Output
+        requires { (span self.now).0 + length part.old ≡ (span self.now).1 }
+        ensures { shows part.old part.new result };
+}
+
+impl<'a, T: 'a> GetDisjointMutIndex<'a, T> for usize {
+    type Output = &'a mut T;
+
+    ghost fits = { λ index len. index < len };
+    ghost span = { λ index. (index, index + 1) };
+    ghost shows = { λ old new element. (old ≡ [ element.old ]) × (new ≡ [ element.new ]) };
+
+    #[inline]
+    fn is_in_bounds(&self, len: usize) -> bool {
+        *self < len
+    }
+
+    #[inline]
+    fn span(&self, len: usize, seal: Seal) -> (usize, usize) {
+        (*self, *self + 1)
+    }
+
+    #[inline]
+    fn narrow(&self, part: &'a mut [T]) -> &'a mut T {
+        MutSlice::index_mut(part, 0)
+    }
+}
+
+impl<'a, T> GetDisjointMutIndex<'a, T> for Range<usize> {
+    type Output = &'a mut [T];
+
+    ghost fits = { λ range len. range.start ≤ range.end × range.end ≤ len };
+    ghost span = { λ range. (range.start, range.end) };
+    ghost shows = { λ old new part. (old ≡ part.old) × (new ≡ part.new) };
+
+    #[inline]
+    fn is_in_bounds(&self, len: usize) -> bool {
+        self.start <= self.end && self.end <= len
+    }
+
+    #[inline]
+    fn span(&self, len: usize, seal: Seal) -> (usize, usize) {
+        (self.start, self.end)
+    }
+
+    #[inline]
+    fn narrow(&self, part: &'a mut [T]) -> &'a mut [T] {
+        part
+    }
+}
+
+/// One that is empty, or was iterated to its end, is out of bounds.
+impl<'a, T> GetDisjointMutIndex<'a, T> for RangeInclusive<usize> {
+    type Output = &'a mut [T];
+
+    ghost fits = { λ range len. (range.is_exhausted ≡ false) × range.start ≤ range.end × range.end < len };
+    ghost span = { λ range. (range.start, range.end + 1) };
+    ghost shows = { λ old new part. (old ≡ part.old) × (new ≡ part.new) };
+
+    #[inline]
+    fn is_in_bounds(&self, len: usize) -> bool {
+        !self.is_exhausted && self.start <= self.end && self.end < len
+    }
+
+    #[inline]
+    fn span(&self, len: usize, seal: Seal) -> (usize, usize) {
+        (self.start, self.end + 1)
+    }
+
+    #[inline]
+    fn narrow(&self, part: &'a mut [T]) -> &'a mut [T] {
+        part
+    }
+}
+
+impl<'a, T> MutSlice<'a, T> {
+    /// An empty range overlaps only a range that it is strictly inside. It takes time in proportion to the
+    /// square of `N`.
+    pub fn get_disjoint_mut<I: GetDisjointMutIndex<'a, T>, const N: usize>(
+        self,
+        indices: [I; N],
+    ) -> Result<[I::Output; N], GetDisjointMutError>
+        ensures checks {
+            let fits = λ (index : I). I-GetDisjointMutIndex.fits index (length self.old) in
+            let span = I-GetDisjointMutIndex.span in
+            elim result [
+              | Ok _ ↦ specs.disjoint.AreDisjoint fits span indices N
+              | Err types.IndexOutOfBounds ↦ specs.disjoint.FirstIsOutside fits span indices
+              | Err types.OverlappingIndices ↦ specs.disjoint.FirstOverlaps fits span indices
+            ]
+        }
+        ensures lends {
+            let span = I-GetDisjointMutIndex.span in
+            elim result [
+              | Ok parts ↦
+                  specs.disjoint.Show span self.old self.new I-GetDisjointMutIndex.shows indices parts
+                  × specs.disjoint.KeepOthers span self.old self.new indices
+              | Err _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        let len = self.len();
+        if let Some(error) = first_fault(&indices, len) {
+            return Err(error);
+        }
+        Ok(step_through([(); N], Lending::new(&indices, len, Lender::new(self))))
+    }
+}
+
+/// Each index is tested against the length, and then against those before it.
+fn first_fault<'a, T, I: GetDisjointMutIndex<'a, T>>(indices: &[I], len: usize) -> Option<GetDisjointMutError>
+    ensures checks {
+        let fits = λ (index : I). I-GetDisjointMutIndex.fits index len in
+        let span = I-GetDisjointMutIndex.span in
+        elim result [
+          | None ↦ specs.disjoint.AreDisjoint fits span indices.now (length indices.now)
+          | Some types.IndexOutOfBounds ↦ specs.disjoint.FirstIsOutside fits span indices.now
+          | Some types.OverlappingIndices ↦ specs.disjoint.FirstOverlaps fits span indices.now
+        ]
+    }
+    ensures inside {
+        result ≡ None
+        → (place : ℕ) (index : I)
+        → specs.disjoint.get_elem? indices.now place ≡ Some index
+        → specs.disjoint.IsInside (I-GetDisjointMutIndex.span index) len
+    }
+{
+    let mut count = 0;
+    while count < indices.len() {
+        let index = &indices[count];
+        if !index.is_in_bounds(len) {
+            return Some(GetDisjointMutError::IndexOutOfBounds);
+        }
+
+        let (start, end) = index.span(len, Seal);
+        let mut place = 0;
+        while place < count {
+            let other = indices[place].span(len, Seal);
+            // Which half fails is hard to predict, and that both hold is rare.
+            if (start < other.1) & (other.0 < end) {
+                return Some(GetDisjointMutError::OverlappingIndices);
+            }
+            place += 1;
+        }
+        count += 1;
+    }
+    None
+}
+
+struct Lending<'a, 'b, T, I> {
+    indices: &'b [I],
+    len: usize,
+    from: Lender<'a, T>,
+}
+
+impl<'a, 'b, T, I> Lending<'a, 'b, T, I> {
+    /// The last state is forgotten, so it first gives back what wasn't lent.
+    #[inline]
+    fn new(indices: &'b [I], len: usize, from: Lender<'a, T>) -> Lending<'a, 'b, T, I>
+        ensures { (result.indices ≡ indices) × (result.len ≡ len) × specs.disjoint.GoesOn indices.now from result.from }
+    {
+        Lending { indices, len, from: if indices.is_empty() { from.give_back() } else { from } }
+    }
+}
+
+impl<'a, 'b, T, I: GetDisjointMutIndex<'a, T>> Step<(), I::Output> for Lending<'a, 'b, T, I> {
+    ghost is_ready = {
+        λ it _. Lift (
+          (index : I) × (rest : List I)
+          × (it.indices.now ≡ index ∷ rest)
+          × I-GetDisjointMutIndex.fits index it.len
+          × specs.disjoint.IsFree it.from (I-GetDisjointMutIndex.span index))
+    };
+    ghost gives = {
+        λ it _ output after. Lift (
+          (index : I) × (part : specs.disjoint.Piece T) × (left : List (specs.disjoint.Piece T))
+          × (it.indices.now ≡ index ∷ after.indices.now)
+          × (after.len ≡ it.len)
+          × ((part.start, part.start + length part.old) ≡ I-GetDisjointMutIndex.span index)
+          × (length part.new ≡ length part.old)
+          × specs.disjoint.Cuts it.from part left
+          × specs.disjoint.GoesOn after.indices.now left after.from
+          × I-GetDisjointMutIndex.shows part.old part.new output)
+    };
+
+    #[inline]
+    fn step(self, item: ()) -> (I::Output, Self) {
+        let Lending { indices, len, from } = self;
+        let index = &indices[0];
+        let (start, end) = index.span(len, Seal);
+        let (part, from) = from.lend(start, end - start);
+        (index.narrow(part), Lending::new(indices.split_at(1).1, len, from))
+    }
+}

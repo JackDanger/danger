@@ -1,0 +1,547 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Handles on items and their types, for a pass that only reads them.
+//!
+//! Each carries the items that it is from, with the fact that they are closed. So following a mention
+//! can't fail, and the pass needs no contract to show that.
+
+mod awaited;
+mod constants;
+mod dangling;
+mod escaping;
+mod family;
+mod ghosts;
+mod groups;
+mod hiding;
+mod impls;
+mod inner;
+mod invariants;
+mod kinds;
+mod library_drops;
+mod members;
+mod opaque;
+mod open_types;
+mod outlives;
+mod related;
+mod results;
+mod routes;
+mod shapes;
+mod unread;
+mod unstated;
+
+ghost { from Rattle.types.specs.Arity use HasItsChildren };
+ghost { from Rattle.types.specs.Closure.Closed use IsClosed, KnowsHead, KnowsItem, sort_at };
+ghost { from Rattle.types.specs.Internal.Formed use AreFormed, IsFormed };
+ghost { from Rattle.types.specs.Items use name_of };
+ghost { from Rattle.types.specs.Checks.Kinds use IsDeclared, IsKinded, IsStated };
+ghost { from Rattle.types.specs.Layout.Lookup use item_at };
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of };
+ghost { from Rattle.types.specs.Checks.Strict use IsExact };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost { from Rattle.types.specs.Views use world_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from std.Option use map as option_map };
+
+use crate::{
+    Earlier, Flaw, FullName, Generics, Head, Item, Items, LangItem, Level, Lifetime, Outlives,
+    Parameter, Ty, well_formed,
+};
+pub use awaited::{Awaited, HiddenFuture};
+use base::{ItemId, SmallVec};
+pub use constants::{ConstantIn, ConstantRef};
+pub use family::FamilyRef;
+pub use groups::Group;
+pub use hiding::{Bundle, HiddenBound, Hiding, Listing, Route, Subject};
+pub use impls::{FutureRef, TraitImplRef};
+pub use inner::InnerPart;
+pub use kinds::{DataRef, FunctionRef, ImplRef, KindRef, OwnerRef, PartRef, TraitRef};
+pub use opaque::OpaqueRef;
+pub use outlives::{Outliving, Reading, Related, related_by_call};
+pub use shapes::{BoundRef, ContentRef, ShapeRef, SignatureRef};
+use walk::Preorder;
+
+/// Items that mention nothing that is missing.
+#[derive(Clone, Copy)]
+pub struct ClosedItems<'a> {
+    items: &'a Items,
+    ghost is_closed: { IsClosed items.now },
+    ghost are_formed: { AreFormed items.now },
+}
+
+impl<'a> ClosedItems<'a> {
+    ghost { from Rattle.types.specs.Internal.Handles use IsListed };
+
+    /// This reads every item. It gives the first that has a flaw.
+    pub fn new(items: &'a Items) -> Result<Self, (ItemId, Flaw)>
+        ensures { IfOk result (λ it. it.items.now ≡ items.now) }
+    {
+        items.check_closed()?;
+        if let Err(id) = well_formed::check_all(items) {
+            return Err((id, Flaw::Dangling));
+        }
+        if let Err(id) = well_formed::check_kinds(items) {
+            return Err((id, Flaw::IllKinded));
+        }
+        Ok(ClosedItems { items })
+    }
+
+    /// The same, with a record for [`Self::again`].
+    pub fn first(items: &'a Items) -> Result<(Self, Earlier), (ItemId, Flaw)>
+        ensures { IfOk result (λ it. it.0.items.now ≡ items.now) }
+    {
+        items.check_closed()?;
+        let earlier = Earlier::of(items)?;
+        Ok((ClosedItems { items }, earlier))
+    }
+
+    /// This tests only what has changed since `earlier`, if it can.
+    pub fn again(items: &'a Items, earlier: &Earlier) -> Result<Self, (ItemId, Flaw)>
+        ensures { IfOk result (λ it. it.items.now ≡ items.now) }
+    {
+        items.check_closed()?;
+        if earlier.passes(items) {
+            return Ok(ClosedItems { items });
+        }
+        ClosedItems::new(items)
+    }
+
+    pub fn get(self) -> &'a Items
+        ensures value { result.now ≡ self.items.now }
+        ensures closed { IsClosed result.now }
+    {
+        self.items
+    }
+
+    /// A handle on an item that needn't be one of these, if it mentions only these.
+    pub fn check(self, item: &'a Item) -> Result<ItemRef<'a>, Flaw>
+        ensures {
+            IfOk result λ it. (it.item.now ≡ item.now) × (it.items.items.now ≡ self.items.now)
+        }
+    {
+        self.items.check_item(item)?;
+        well_formed::check_formed(self.items, item)?;
+        Ok(ItemRef { items: self, item })
+    }
+
+    pub fn all(self) -> Vec<ItemRef<'a>> {
+        let mut all = Vec::new();
+        for item in self.items.all() {
+            if let Some(found) = self.find(item.id()) {
+                all.push(found);
+            }
+        }
+        all
+    }
+
+    pub fn lang(self, lang: LangItem) -> Option<ItemRef<'a>> {
+        self.find(self.items.lang(lang)?)
+    }
+
+    pub fn find(self, id: ItemId) -> Option<ItemRef<'a>>
+        ensures sort {
+            option_map (λ it. sort_of it.item.now.kind) result ≡ sort_at self.items.now id
+        }
+        ensures item { option_map (λ it. it.item.now) result ≡ item_at self.items.now id }
+        ensures items { IfSome result (λ it. it.items.items.now ≡ self.items.now) }
+        ensures id { IfSome result λ it. it.item.now.path.id ≡ id }
+        ensures listed { IfSome result (IsListed self) }
+    {
+        let item = self.items.find(id)?;
+        Some(ItemRef { items: self, item })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ItemRef<'a> {
+    items: ClosedItems<'a>,
+    item: &'a Item,
+    ghost is_known: { KnowsItem items.items.now item.now },
+    ghost is_formed: { IsFormed items.items.now item.now },
+}
+
+impl<'a> ItemRef<'a> {
+    ghost { from Rattle.types.specs.Internal.Handles use IsOf, id_of, world_in };
+    ghost { from Rattle.types.specs.Internal.Readings use IsParameterOf, ReadEach, ReadsParameter };
+
+    pub fn items(self) -> ClosedItems<'a>
+        ensures { result ≡ self.items }
+    {
+        self.items
+    }
+
+    pub fn get(self) -> &'a Item
+        ensures value { result.now ≡ self.item.now }
+        ensures known { KnowsItem self.items.items.now result.now }
+    {
+        self.item
+    }
+
+    pub fn id(self) -> ItemId
+        ensures { result ≡ id_of self }
+    {
+        self.item.id()
+    }
+
+    pub fn name(self) -> &'a str
+        ensures { result.now ≡ name_of self.item.now }
+    {
+        self.item.name()
+    }
+
+    pub fn path(self) -> &'a FullName {
+        self.item.path()
+    }
+
+    pub fn krate(self) -> &'a str {
+        self.item.krate()
+    }
+
+    pub fn lang(self) -> Option<LangItem> {
+        self.item.lang()
+    }
+
+    pub fn is_public(self) -> bool {
+        self.item.is_public()
+    }
+
+    pub fn generics(self) -> &'a Generics
+        ensures value { result.now ≡ self.item.now.generics }
+        ensures stated {
+            All
+              (IsStated (world_in self) self.item.now.table result.now)
+              result.now.outlives
+        }
+    {
+        self.item.generics()
+    }
+
+    pub fn parameters(self) -> Vec<ParameterRef<'a>>
+        ensures count { length result ≡ length self.item.now.generics.parameters }
+        ensures item { All (IsParameterOf self) result }
+        ensures each {
+            ReadEach ReadsParameter self.item.now.generics.parameters result
+        }
+    {
+        let mut parameters = Vec::new();
+        for parameter in self.item.generics().parameters() {
+            parameters.push(match parameter {
+                Parameter::Type(name) => ParameterRef::Type(name.as_str()),
+                Parameter::Const(name) => ParameterRef::Const(name.as_str()),
+                Parameter::Witness(bound) => ParameterRef::Witness(self.ty(*bound).as_bound()),
+            });
+        }
+        parameters
+    }
+
+    /// Each of its bounds like `T: 'a`.
+    pub fn outliving_types(self) -> Vec<(TypeRef<'a>, Lifetime)>
+        ensures item { All (λ it. IsOf self it.0) result }
+        ensures declared {
+            All
+              (λ it.
+                IsDeclared
+                  (world_in self)
+                  self.item.now.table self.item.now.generics it.1)
+              result
+        }
+    {
+        let mut types = Vec::new();
+        for bound in self.item.generics().outlives() {
+            if let Outlives::Type(ty, lifetime) = bound {
+                types.push((self.ty(*ty), *lifetime));
+            }
+        }
+        types
+    }
+
+    /// Everything in its table.
+    pub fn types(self) -> Vec<TypeRef<'a>>
+        ensures { All (IsOf self) result }
+    {
+        let mut types = Vec::new();
+        for index in 0..self.item.table().len() {
+            types.push(self.ty(Ty::from_index(index)));
+        }
+        types
+    }
+
+    #[inline]
+    fn ty(self, ty: Ty) -> TypeRef<'a>
+        requires { Has self.item.now.table ty }
+        ensures ty { result.ty ≡ ty }
+        ensures item { IsOf self result }
+    {
+        TypeRef { item: self, ty }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ParameterRef<'a> {
+    Type(&'a str),
+    Const(&'a str),
+    Witness(BoundRef<'a>),
+}
+
+/// A type, a bound or a witness in an item's table.
+#[derive(Clone, Copy)]
+pub struct TypeRef<'a> {
+    item: ItemRef<'a>,
+    ty: Ty,
+    ghost is_in_table: { Has item.item.now.table ty },
+}
+
+impl<'a> TypeRef<'a> {
+    ghost { from Rattle.types.specs.Internal.Handles use AreOf, IsChild, node_in, world_in };
+    ghost { from Rattle.types.specs.Internal.Readings use IsHeadOf };
+
+    /// The item whose table has it.
+    pub fn item(self) -> ItemRef<'a>
+        ensures { result ≡ self.item }
+    {
+        self.item
+    }
+
+    pub fn get(self) -> Ty
+        ensures { result ≡ self.ty }
+    {
+        self.ty
+    }
+
+    #[inline]
+    pub fn head(self) -> Head
+        ensures known { KnowsHead self.item.items.items.now result }
+        ensures value { result ≡ (node_at self.item.item.now.table self.ty).head }
+        ensures children { HasItsChildren self.item.item.now.table self.ty }
+        ensures kinded {
+            IsKinded
+              (world_of self.item.items.items.now [])
+              self.item.item.now.table self.item.item.now.generics self.ty
+        }
+        ensures exact {
+            IsExact
+              (world_in self.item)
+              self.item.item.now.table self.item.item.now.generics self.ty
+        }
+    {
+        self.item.item.table().head_at(self.ty)
+    }
+
+    /// This also looks up the item that the head names.
+    pub fn head_ref(self) -> HeadRef<'a>
+        ensures { IsHeadOf self result }
+    {
+        self.item.items.head(self.head())
+    }
+
+    #[inline]
+    pub fn lifetimes(self) -> &'a [Lifetime]
+        ensures value { result.now ≡ (node_in self).lifetimes }
+        ensures declared {
+            All
+              (IsDeclared
+                (world_in self.item)
+                self.item.item.now.table self.item.item.now.generics)
+              result.now
+        }
+    {
+        self.item.item.table().lifetimes_at(self.ty)
+    }
+
+    /// See [`Table::levels`](crate::Table::levels).
+    pub fn levels(self) -> &'a [Option<Level>] {
+        self.item.item.table().levels(self.ty)
+    }
+
+    /// Its argument for the further level with this index, as a header means it.
+    pub fn level(self, index: u32) -> Level {
+        match self.levels().get(index as usize) {
+            Some(&Some(level)) => level,
+            _ => Level::LOGIC,
+        }
+    }
+
+    #[inline]
+    pub fn children(self) -> Children<'a>
+        ensures item { result.item ≡ self.item }
+        ensures rest { result.rest.now ≡ (node_in self).children }
+    {
+        Children {
+            item: self.item,
+            rest: self.item.item.table().children_at(self.ty),
+        }
+    }
+
+    pub fn children_list(self) -> SmallVec<TypeRef<'a>>
+        ensures each { AreOf self.item (node_in self).children result }
+        ensures count { length result ≡ length (node_in self).children }
+    {
+        let mut list = SmallVec::new();
+        for child in self.item.item.table().children_at(self.ty) {
+            list.push(self.item.ty(*child));
+        }
+        list
+    }
+
+    /// The type and those inside it, each before its children.
+    pub fn parts(self) -> Parts<'a>
+        ensures { result.item ≡ self.item }
+    {
+        Parts {
+            item: self.item,
+            children: &[],
+            waiting: Preorder::new(self.ty),
+        }
+    }
+
+    /// Its children, for a caller that has to know whose they are.
+    pub fn own_children(self) -> Vec<TypeRef<'a>>
+        ensures each { AreOf self.item (node_in self).children result }
+        ensures count { length result ≡ length (node_in self).children }
+    {
+        let mut children = Vec::new();
+        for child in self.item.item.table().children_at(self.ty) {
+            children.push(self.item.ty(*child));
+        }
+        children
+    }
+
+    /// Whether the two are one entry of one table.
+    pub fn is(self, other: TypeRef<'_>) -> bool {
+        self.ty == other.ty && self.item.id() == other.item.id()
+    }
+
+    /// It is `None` unless there is exactly one.
+    pub fn only_child(self) -> Option<TypeRef<'a>>
+        ensures {
+            IfSome result λ it. IsChild self 0 it × (length (node_in self).children ≡ 1)
+        }
+    {
+        let mut children = self.children();
+        if children.len() == 1 {
+            children.next()
+        } else {
+            None
+        }
+    }
+}
+
+/// A [`Head`], with a handle in place of its id.
+#[derive(Clone, Copy)]
+pub enum HeadRef<'a> {
+    Named(DataRef<'a>),
+    Bound {
+        of: TraitRef<'a>,
+        binds: u32,
+        has_self: bool,
+    },
+    Impl(ImplRef<'a>),
+    BuiltIn(TraitRef<'a>),
+    /// Any other head.
+    Plain(Head),
+}
+
+impl<'a> HeadRef<'a> {
+    ghost { from Rattle.types.specs.Internal.Readings use head_of };
+
+    pub fn get(&self) -> Head
+        ensures { result ≡ head_of self.now }
+    {
+        match self {
+            HeadRef::Named(it) => Head::Named(it.item().id()),
+            HeadRef::Bound {
+                of,
+                binds,
+                has_self,
+            } => Head::Bound {
+                trait_id: of.item().id(),
+                binds: *binds,
+                has_self: *has_self,
+            },
+            HeadRef::Impl(it) => Head::Impl(it.item().id()),
+            HeadRef::BuiltIn(it) => Head::BuiltIn(it.item().id()),
+            HeadRef::Plain(head) => *head,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Children<'a> {
+    item: ItemRef<'a>,
+    rest: &'a [Ty],
+    ghost are_in_table: { All (Has item.item.now.table) rest.now },
+}
+
+impl<'a> Children<'a> {
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.rest.now }
+    {
+        self.rest.len()
+    }
+}
+
+impl<'a, level l> Iterator<l> for Children<'a> {
+    ghost { from Rattle.types.specs.Internal.Handles use TakesChild };
+    ghost { from Rattle.types.specs.Lemmas.Checks.Handles use fewer_children };
+
+    type Item = TypeRef<'a>;
+
+    ghost next_gives = {
+        λ before item after. Lift {0, l} (TakesChild before item after)
+    };
+
+    ghost remaining = {
+        record {
+          at_most = λ it. length it.rest.now;
+          shrinks = λ before first after step _. fewer_children before first after step.lower;
+        }
+    };
+
+    #[inline]
+    fn next(&mut self) -> Option<TypeRef<'a>> {
+        let (item, [first, rest @ ..]) = (self.item, self.rest) else {
+            return None;
+        };
+        self.rest = rest;
+        Some(item.ty(*first))
+    }
+}
+
+#[derive(Drop)]
+pub struct Parts<'a> {
+    item: ItemRef<'a>,
+    /// The children of the last type that `next` gave.
+    children: &'a [Ty],
+    waiting: Preorder<Ty>,
+    ghost are_in_table: {
+        All (Has item.item.now.table) children.now × All (Has item.item.now.table) waiting
+    },
+}
+
+impl<'a> Parts<'a> {
+    ghost { from Rattle.types.specs.Internal.Handles use IsOf };
+
+    #[inline]
+    pub fn next(&mut self) -> Option<TypeRef<'a>>
+        ensures item { self.new.item ≡ self.old.item }
+        ensures part { IfSome result (IsOf self.old.item) }
+    {
+        let item = self.item;
+        self.waiting.enter(self.children);
+        self.children = &[];
+        let Some(ty) = self.waiting.next() else {
+            return None;
+        };
+        self.children = item.item.table().children_at(ty);
+        Some(item.ty(ty))
+    }
+
+    /// Leaves out what is inside the last type that `next` gave.
+    pub fn skip_children(&mut self)
+        ensures { self.new.item ≡ self.old.item }
+    {
+        self.children = &[];
+    }
+}

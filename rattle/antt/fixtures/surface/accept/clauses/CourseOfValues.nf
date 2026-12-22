@@ -1,0 +1,1 @@
+suc (suc (suc zero)) ∷ suc (suc (suc (suc (suc (suc (suc (suc zero))))))) ∷ suc (suc zero) ∷ suc (suc zero) ∷ suc (suc (suc zero)) ∷ suc (suc (suc (suc zero))) ∷ suc (suc (suc (suc (suc (suc zero))))) ∷ suc (suc zero) ∷ zero ∷ zero ∷ suc (suc zero) ∷ suc zero ∷ suc (suc (suc (suc (suc (suc zero))))) ∷ zero ∷ []

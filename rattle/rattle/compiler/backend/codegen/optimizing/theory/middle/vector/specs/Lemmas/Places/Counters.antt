@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Counters: one that steps in 32 bits, the tests that rising and falling counts pass, and what the
+-- last turn's test says.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.bits_theory.specs.Lemmas.Widths use sizes
+from Rattle.lanes_theory.specs.Lemmas.Bits use is_false, is_true
+from Rattle.lanes_theory.specs.Lemmas.Words use cut-cut
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, effect, operand, test
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.vector_theory.specs.Counters use Closes, Opens
+from Rattle.vector_theory.specs.Going use Goes
+from Rattle.vector_theory.specs.Lemmas.Folding.Sums use value_of
+from Rattle.vector_theory.specs.Lemmas.Places.Going use not_equal
+from Rattle.vector_theory.specs.Stepping use Advanced, Stepper
+from Rattle.vector_theory.specs.Turns use Files, Loop, Seen, Upto, gives
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Proofs.Tests use
+    Passes-eqb_self, Passes-ltb, Passes-not, Passes-not-ltb, eq_of_Passes-eqb
+from RattleLemmas.Proofs.Widths use to_ℤ-pos
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, w64
+from RattleLemmas.Words use truncate
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from native.List use get_elem?
+from native.Nat use add-zero, mod-eq_of_lt, mod-lt, mul-one, mul-zero
+from std.Bool use Bool, false, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+not-not : (b : Bool) → Passes b → Passes (not (not b))
+not-not true t = tt
+not-not false t = t
+
+eq→eqb : (a b : ℕ) → a ≡ b → Passes (eqb a b)
+eq→eqb a b e = rw e (Passes-eqb_self b)
+
+pub equal_or-not : (a b : ℕ) → (a ≡ b) ⊎ ¬ (a ≡ b)
+equal_or-not a b = elim (dec_lt a b) [
+  | yes l ↦ inr λ e. omega
+  | no f ↦ elim (dec_lt b a) [ yes l ↦ inr λ e. omega | no g ↦ inl omega ]
+]
+
+same_test : (a b c d : ℕ) → (a ≡ b → c ≡ d) → (c ≡ d → a ≡ b) → eqb a b ≡ eqb c d
+same_test a b c d there back = elim (equal_or-not a b) [
+  | inl e ↦ is_true (eqb a b) (eq→eqb a b e) ∙ sym (is_true (eqb c d) (eq→eqb c d (there e)))
+  | inr f ↦
+      is_false (eqb a b) (Passes-not (eqb a b) λ t. f (eq_of_Passes-eqb a b t))
+      ∙ sym (is_false (eqb c d) (Passes-not (eqb c d) λ t. f (back (eq_of_Passes-eqb c d t))))
+]
+
+eqb_swap : (x y : ℕ) → eqb x y ≡ eqb y x
+eqb_swap x y = same_test x y y x sym sym
+
+-- a strict test, where one side cannot pass the other, is a test of equality
+below_Apart : (x y : ℕ) → x ≤ y → ltb x y ≡ not (eqb x y)
+below_Apart x y h = elim (dec_lt x y) [
+  | yes l ↦ is_true (ltb x y) (Passes-ltb x y l) ∙ sym (not_equal x y l)
+  | no f ↦
+      let same : x ≡ y = omega in
+      rw same (
+        is_false (ltb y y) (Passes-not-ltb y y omega)
+        ∙ sym (is_false (not (eqb y y)) (not-not (eqb y y) (Passes-eqb_self y))))
+]
+
+closes : (c : Cond) (w : Width) (x y : ℕ)
+    → Closes c w y
+    → x ≤ y
+    → compare c (width w) x y ≡ not (eqb x y)
+unfolding compare
+closes c w x y (Closes.lower v z) h = below_Apart x y h
+closes c w x y (Closes.apart v z) h = refl
+closes c w x y (Closes.signed_lower v z small) h =
+    rw (to_ℤ-pos (width w) x omega, to_ℤ-pos (width w) y small) (below_Apart x y h)
+
+opens : (c : Cond) (w : Width) (x y top : ℕ)
+    → Opens c w top
+    → x ≤ top
+    → y ≤ x
+    → compare c (width w) x y ≡ not (eqb x y)
+unfolding compare
+opens c w x y top (Opens.higher v z) u h = below_Apart y x h ∙ ap not (eqb_swap y x)
+opens c w x y top (Opens.other v z) u h = refl
+opens c w x y top (Opens.signed_higher v z small) u h =
+    rw (to_ℤ-pos (width w) x omega, to_ℤ-pos (width w) y omega)
+      (below_Apart y x h ∙ ap not (eqb_swap y x))
+
+word_fits : (w : Width) → 2 ^ bits (width w) ≤ 2 ^ 64
+word_fits w = two-pow-le-two-pow _ _ (sizes w).2
+
+-- the test at w, from the low bits of both operands
+tested : (c : Cond) (w : Width) (ρ : Regs) (a b : Operand) (x y : ℕ)
+    → operand ρ a % 2 ^ 64 ≡ x % 2 ^ 64
+    → operand ρ b % 2 ^ 64 ≡ y % 2 ^ 64
+    → test ρ (Test.Int c w a b) ≡ compare c (width w) (truncate (width w) x) (truncate (width w) y)
+tested c w ρ a b x y first second =
+    let n = bits (width w) in
+    let fit = (sizes w).2 in
+    ap₂ (compare c (width w))
+      (sym (cut-cut (operand ρ a) 64 n fit) ∙ ap (truncate (width w)) first ∙ cut-cut x 64 n fit)
+      (sym (cut-cut (operand ρ b) 64 n fit) ∙ ap (truncate (width w)) second ∙ cut-cut y 64 n fit)
+
+mod _ (l : Loop) (S : Stepper) (N area : ℕ) (ρ₀ : Regs) where
+  -- a sum in 32 bits that does not wrap is as in 64
+  pub count_next : (u t x c e : ℕ) (d : Reg) (a : Operand)
+      → get_elem? l.rows u ≡ some (gives d (Inst.Bin BinOp.Add Size.S32 d a (Operand.Imm e)))
+      → t ≤ u
+      → Goes l S N area ρ₀ t a x c
+      → ((n : ℕ) → n < N → truncate w64 x + n * c + e < 2 ^ 32)
+      → Goes l S N area ρ₀ (suc u) (Operand.Reg d) (x + e) c
+  unfolding effect bin
+  count_next u t x c e d a row early prior bound m₀ F j v n few low up seen adv =
+      let value =
+        ap value_of
+          (up.rows u (gives d (Inst.Bin BinOp.Add Size.S32 d a (Operand.Imm e))) omega row) in
+      let room = bound n few in let before = prior m₀ F j v n few omega up seen adv in omega
+
+  -- the test of a rising count in the turn n after ρ₀
+  pub test_rising : (c : Cond) (w : Width) (count end : Operand) (t x y : ℕ)
+      → Closes c w (truncate (width w) y)
+      → Goes l S N area ρ₀ t count x 1
+      → Goes l S N area ρ₀ t end y 0
+      → (m₀ : Mem) (F : Files) (j u n : ℕ) → n < N
+      → t ≤ u
+      → Upto l area m₀ F j u
+      → Seen l area m₀ S.reads F j u
+      → Advanced l S n ρ₀ (F j) m₀
+      → x + n ≤ truncate (width w) y
+      → test (F (suc j)) (Test.Int c w count end) ≡ not (eqb (x + n) (truncate (width w) y))
+  test_rising c w count end t x y how going staying m₀ F j u n few low up seen adv room =
+      let v = width w in
+      let top : truncate v y < 2 ^ bits v = mod-lt y (two-pow-pos (bits v)) in
+      let at_count : operand (F (suc j)) count % 2 ^ 64 ≡ (x + n) % 2 ^ 64 =
+        rw (mul-one n) at (going m₀ F j u n few low up seen adv) in
+      let at_end : operand (F (suc j)) end % 2 ^ 64 ≡ y % 2 ^ 64 =
+        rw (mul-zero n, add-zero y) at (staying m₀ F j u n few low up seen adv) in
+      let fits_n : x + n < 2 ^ bits v = omega in
+      tested c w (F (suc j)) count end (x + n) y at_count at_end
+      ∙ rw (mod-eq_of_lt fits_n) (closes c w (x + n) (truncate v y) how room)
+
+  -- and of a falling one
+  pub test_falling : (c : Cond) (w : Width) (count end : Operand) (t x y : ℕ)
+      → Opens c w x
+      → x < 2 ^ bits (width w)
+      → Goes l S N area ρ₀ t count x (2 ^ 64 - 1)
+      → Goes l S N area ρ₀ t end y 0
+      → (m₀ : Mem) (F : Files) (j u n : ℕ) → n < N
+      → t ≤ u
+      → Upto l area m₀ F j u
+      → Seen l area m₀ S.reads F j u
+      → Advanced l S n ρ₀ (F j) m₀
+      → truncate (width w) y + n ≤ x
+      → test (F (suc j)) (Test.Int c w count end) ≡ not (eqb (x - n) (truncate (width w) y))
+  test_falling c w count end t x y how small going staying m₀ F j u n few low up seen adv room =
+      let v = width w in
+      let fits = word_fits w in
+      let before = going m₀ F j u n few low up seen adv in
+      let at_count : operand (F (suc j)) count % 2 ^ 64 ≡ (x - n) % 2 ^ 64 = omega in
+      let at_end : operand (F (suc j)) end % 2 ^ 64 ≡ y % 2 ^ 64 =
+        rw (mul-zero n, add-zero y) at (staying m₀ F j u n few low up seen adv) in
+      let fits_n : x - n < 2 ^ bits v = omega in
+      tested c w (F (suc j)) count end (x - n) y at_count at_end
+      ∙ rw (mod-eq_of_lt fits_n) (opens c w (x - n) (truncate v y) x how omega omega)
+
+  -- the last turn's test says whether the turns so far, n + 1, are all that the count allows
+  pub left_rising : (c : Cond) (w : Width) (count end : Operand) (t x y : ℕ)
+      → Closes c w (truncate (width w) y)
+      → Goes l S N area ρ₀ t count x 1
+      → Goes l S N area ρ₀ t end y 0
+      → (m₀ : Mem) (F : Files) (j u n : ℕ) → n < N
+      → t ≤ u
+      → Upto l area m₀ F j u
+      → Seen l area m₀ S.reads F j u
+      → Advanced l S n ρ₀ (F j) m₀
+      → x + n ≤ truncate (width w) y
+      → test (F (suc j)) (Test.Int c w count end) ≡ not (eqb (n + 1) (truncate (width w) y - x + 1))
+  left_rising c w count end t x y how going staying m₀ F j u n few low up seen adv room =
+      let Y = truncate (width w) y in
+      test_rising c w count end t x y how going staying m₀ F j u n few low up seen adv room
+      ∙ ap not (same_test (x + n) Y (n + 1) (Y - x + 1) (λ e. omega) λ e. omega)
+
+  pub left_falling : (c : Cond) (w : Width) (count end : Operand) (t x y : ℕ)
+      → Opens c w x
+      → x < 2 ^ bits (width w)
+      → Goes l S N area ρ₀ t count x (2 ^ 64 - 1)
+      → Goes l S N area ρ₀ t end y 0
+      → (m₀ : Mem) (F : Files) (j u n : ℕ) → n < N
+      → t ≤ u
+      → Upto l area m₀ F j u
+      → Seen l area m₀ S.reads F j u
+      → Advanced l S n ρ₀ (F j) m₀
+      → truncate (width w) y + n ≤ x
+      → test (F (suc j)) (Test.Int c w count end) ≡ not (eqb (n + 1) (x - truncate (width w) y + 1))
+  left_falling c w count end t x y how small going staying m₀ F j u n few low up seen adv room =
+      let Y = truncate (width w) y in
+      test_falling c w count end t x y how small going staying m₀ F j u n few low up seen adv room
+      ∙ ap not (same_test (x - n) Y (n + 1) (x - Y + 1) (λ e. omega) λ e. omega)

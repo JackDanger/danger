@@ -1,0 +1,736 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a step leaves of memory.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Reading use
+    Both, IsSent, IsThere, fetched, has_address, made_of
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Watching use Lasts
+from Rattle.flat.specs.Lemmas.Passes.Recalling.Ways use CameTo
+from Rattle.flat.specs.Passes.Recalling use as_load, is_number, spares_memory
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    computing_step, incoming_step, load_step, move_is_step, store_step
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, address, calls, computed, copies, fits_vector, forbidden, goes,
+    halts, has_class, having_loaded, hidden_offset, is_as, is_float_value, jumping, mark_of, move,
+    number, onward, pending, reads, returns, sending, settle_all, stack_words, step, test, value,
+    word, writes
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, key_of, kind_at, op_at, parameter_keys, result_keys, target
+from Rattle.flat_ir.specs.Words use
+    Byte, Word, is_blank, is_marked, low_part, number_in, plain, pointing, settled, target_of,
+    unknown, unknown_byte
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Lockstep use written
+from Rattle.flat_rules.specs.Lemmas.Stepping use
+    ends, gives, jumps, loops, may_wait, passes, sets, waits
+from Rattle.flat_rules.specs.Lemmas.Words use no_digit_beyond, settled_as_digits
+from Rattle.wide_run.specs.Run use Junk, Mem, load, perm_of
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Memory use allowed, can_read
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub lasts_always : {Then : State → Mem → Type 0} (m : Mem) (own : Move)
+    → ((later : State) (n : Mem) → Then later n)
+    → Lasts Then m own
+lasts_always _ (goes _) so = λ _. so _ _
+lasts_always _ (reads _ _ _) so = λ _ _ _ _. so _ _
+lasts_always _ (writes _ _ _ _) so = so _ _
+lasts_always _ (copies _ _ _ _) so = λ _ _. so _ _
+lasts_always _ (calls _ _ _) so = λ _ _ _. so _ _
+lasts_always _ halts _ = tt
+lasts_always _ (returns _) _ = tt
+
+-- A number below the width is what a load makes of its low bytes.
+whole_again : (width n : ℕ) (raw : Word)
+    → (0 < width) × (n < 256 ^ width)
+    → ((index : ℕ) → index < width → raw index ≡ plain n index)
+    → cond (is_blank width raw) unknown (low_part width raw (plain 0)) ≡ plain n
+whole_again (suc width) n raw (_, fits) same =
+    let seen : is_blank (suc width) raw ≡ false = rw (same width (omega only)) (grind_qf only tt) in
+    let each = λ (index : ℕ).
+      by_test {Goal = low_part (suc width) raw (plain 0) index ≡ plain n index}
+        (ltb index (suc width)) (λ low. rw low (same index (grind_qf only low)))
+        λ high.
+          let late : suc width ≤ index = grind_qf only high in
+          rw (high, no_digit_beyond (suc width) n index fits late,
+            no_digit_beyond 0 0 index (omega only) (omega only)) in
+    rw seen λ j index. each index j
+whole_again zero _ _ (never, _) _ = absurd (omega only never)
+
+unmarked : (width n : ℕ) (mark : Option ℕ)
+    → 0 < width
+    → is_marked width (pointing mark n) ≡ false
+    → mark ≡ none
+unmarked _ _ none _ _ = refl
+unmarked (suc _) _ (some _) _ never = absurd (grind_qf only never)
+unmarked zero _ _ never _ = absurd (omega only never)
+
+-- What came in points into no hidden object.
+abbrev pub AreClean : Program → State → Type 0
+AreClean program now =
+    (index : ℕ) (word : Word)
+    → now.values index ≡ some word
+    → kind_at program index ≡ Kind.Incoming
+    → target_of word ≡ none
+
+mod _ (program : Program) (placement : Placement) (now : State) (m : Mem)
+    (running : now.gives_up ≡ false) where
+  abbrev here : Op
+  here = op_at program now.position
+
+  abbrev own_move : Move
+  own_move = move program placement now m.space.symbol
+
+  abbrev pub Spares : State → Mem → Type 0
+  Spares later n = later.position < length program.ops → (n ≡ m) × (later.hidden ≡ now.hidden)
+
+  abbrev pub Gets : State → Mem → Type 0
+  Gets later _ =
+      here.kind ≡ Kind.Load
+      → (raw : Word) × (fetched program placement now m here ≡ some raw)
+        × (later.values now.position ≡ some (made_of program placement now here raw))
+
+  record May (Then : State → Mem → Type 0) (found : Option Move) : Type 0 where
+    lasts : (it : Move) → found ≡ some it → Lasts Then m it
+
+  mod _ {Then : State → Mem → Type 0} where
+    made : {it : Move} → Lasts Then m it → May Then (some it)
+    made {it} lasts = record {
+      lasts = λ own same. subst (Lasts Then m) (some-injective it own same) lasts;
+    }
+
+    stuck : May Then none
+    stuck = record { lasts = λ _ never. absurd (cc only never) }
+
+    then : {A : Type 0} (first : Option A) {rest : A → Option Move}
+        → ((it : A) → first ≡ some it → May Then (rest it))
+        → May Then (first >>= rest)
+    then none _ = stuck
+    then (some it) lasts = lasts it refl
+
+    either : (test : Bool) {first second : Option Move}
+        → (test ≡ true → May Then first)
+        → (test ≡ false → May Then second)
+        → May Then (cond test first second)
+    either true first _ = first refl
+    either false _ second = second refl
+
+    of_move : May Then (step program placement now m.space.symbol here) → Lasts Then m own_move
+    of_move may = elim (move_is_step program placement now m.space.symbol running) [
+      | inl stops ↦ rw stops tt
+      | inr found ↦ may.lasts _ found.0
+    ]
+
+    -- It is enough to look at where a load goes on.
+    by_loading :
+        here.kind ≡ Kind.Load
+        → ((raw : Word) (later : State)
+            → fetched program placement now m here ≡ some raw
+            → having_loaded program placement now here raw ≡ some later
+            → Then later m)
+        → Lasts Then m own_move
+    by_loading kind so = of_move (
+        rw (load_step program placement now m.space.symbol here kind) (
+          then
+            (only_if (cond (eqb here.class 16) (fits_vector here.width) (is_width here.width)) tt)
+            λ _ _. then (address program placement now here) λ at is_at.
+              either (leb (2 ^ 63) at)
+                (λ high.
+                  then (hidden_offset program placement now here.a at here.width) λ place is_it.
+                    let bytes = λ (index : ℕ). now.hidden place.0 (place.1 + index) in
+                    then (having_loaded program placement now here bytes) λ later is_loaded.
+                      made λ _. so bytes later (rw (is_at, high, is_it)) is_loaded)
+                λ low. made λ bits later found is_loaded.
+                  so (plain bits) later (rw (is_at, low, found)) is_loaded))
+
+  pub gets : Lasts Gets m own_move
+  gets = by_kind here.kind refl
+    where
+      by_kind : (kind : Kind) → here.kind ≡ kind → Lasts Gets m own_move
+      by_kind Kind.Load same = by_loading {Then = Gets} same λ raw later found is_loaded _.
+          let whole = made_of program placement now here raw in
+          let is_later =
+            (only_if_found (has_class program placement now here whole) _ is_loaded).1 in
+          let own : eqb now.position now.position ≡ true = grind_qf only in
+          (raw, found, rw (← is_later, own))
+      by_kind _ same = lasts_always {Then = Gets} m _ λ _ _ never. absurd (cc only (same, never))
+
+  pub spares : spares_memory here.kind ≡ true → Lasts Spares m own_move
+  unfolding step
+  spares may = by_kind here.kind refl
+    where
+      by_step :
+          May Spares (step program placement now m.space.symbol here) → Lasts Spares m own_move
+      by_step = of_move
+
+      quiet : {later : State} → later.hidden ≡ now.hidden → May Spares (some (goes λ _. later))
+      quiet same = made λ _ _. (refl, same)
+
+      jumps : May Spares (jumping program placement now here.c)
+      jumps = then (target program now.position here.c) λ _ _. quiet refl
+
+      changes : spares_memory here.kind ≡ false → Lasts Spares m own_move
+      changes other = absurd (cc only (other, may))
+
+      by_kind : (kind : Kind) → here.kind ≡ kind → Lasts Spares m own_move
+      by_kind Kind.Store same = changes (rw same)
+      by_kind Kind.Atomic same = changes (rw same)
+      by_kind Kind.Copy same = changes (rw same)
+      by_kind Kind.Barrier same = changes (rw same)
+      by_kind Kind.Call same = changes (rw same)
+      by_kind Kind.Return same = changes (rw same)
+      by_kind Kind.Frame same = changes (rw same)
+      by_kind Kind.Load same = by_loading {Then = Spares} same λ raw later _ is_loaded _.
+          let whole = made_of program placement now here raw in
+          (refl, rw (← (only_if_found (has_class program placement now here whole) _ is_loaded).1))
+      by_kind Kind.Nothing same = by_step (rw same (quiet refl))
+      by_kind Kind.Constant same = by_step (rw same (quiet refl))
+      by_kind Kind.Label same = by_step (rw same (quiet refl))
+      by_kind Kind.Loop same = by_step (rw same (quiet refl))
+      by_kind Kind.EndLoop same = by_step (rw same (quiet refl))
+      by_kind Kind.Unreachable same = by_step (rw same stuck)
+      by_kind Kind.Jump same = by_step (rw same jumps)
+      by_kind Kind.Branch same = by_step (
+          rw same (
+            then (test program placement now here)
+              λ holds _. either holds (λ _. jumps) λ _. quiet refl))
+      by_kind Kind.Expose same = by_step (
+          rw same (
+            then (word program placement now here.a) λ it _. made (
+              by_test (is_marked 8 it)
+                (λ marked. rw marked λ _ _ _ never. absurd (omega only never))
+                λ clean. rw clean λ _ _. (refl, refl))))
+      by_kind Kind.Set same = by_step (
+          rw same (
+            then (only_if (is_as program placement (program.is_float here.c) here.a) tt) λ _ _.
+              then (value program placement now here.a)
+                λ _ _. quiet (by_test (eqb here.a 0) (λ any. rw any) λ other. rw other)))
+      by_kind Kind.Outgoing same = by_step (
+          rw same (
+            then (only_if (eqb here.x 32 || is_as program placement (leb 16 here.x) here.a) tt)
+              λ _ _. then (value program placement now here.a) λ _ _. quiet refl))
+      by_kind Kind.Incoming same = by_step (
+          rw (incoming_step program placement now m.space.symbol here same)
+            (then (computed program placement now m.space.symbol here) λ _ _. quiet refl))
+      by_kind _ same = by_step (
+          rw (computing_step program placement now m.space.symbol here (rw same)) (
+            then (computed program placement now m.space.symbol here) λ it _.
+              either (has_class program placement now here it) (λ _. quiet refl) λ _. stuck))
+
+  abbrev pub Arrives : State → Mem → Type 0
+  Arrives later _ =
+      here.kind ≡ Kind.Incoming
+      → (bits : ℕ) × (later.values now.position ≡ some (low_part 8 (plain bits) unknown))
+
+  pub arrives : Lasts Arrives m own_move
+  unfolding computed
+  arrives = by_kind here.kind refl
+    where
+      by_kind : (kind : Kind) → here.kind ≡ kind → Lasts Arrives m own_move
+      by_kind Kind.Incoming same = of_move {Then = Arrives} (
+          rw (incoming_step program placement now m.space.symbol here same) (
+            then (computed program placement now m.space.symbol here) λ it found.
+              let (_, _, rest) =
+                bind_found
+                  (only_if (eqb here.class (cond (leb 16 here.x && ltb here.x 32) 16 8)) tt) _
+                  (rw same at found) in
+              let (bits, _, is_it) = bind_found (now.incoming (key_of here)) _ rest in
+              let own : eqb now.position now.position ≡ true = grind_qf only in
+              made λ _ _. (bits, rw own (sym is_it))))
+      by_kind _ same = lasts_always {Then = Arrives} m _ λ _ _ never. absurd (cc only (same, never))
+
+  pub still_clean :
+      AreClean program now
+      → (later : State) → CameTo program placement m.space.symbol now later
+      → Arrives later m
+      → AreClean program later
+  still_clean clean _ (inr (_, same)) _ = rw same.values clean
+  still_clean clean _ (inl (waits _ _ same)) _ = rw same.values clean
+  still_clean clean _ (inl (passes _ _ same)) _ = rw same.values clean
+  still_clean clean _ (inl (jumps _ _ same)) _ = rw same.values clean
+  still_clean clean _ (inl (ends _ _ same)) _ = rw same.values clean
+  still_clean clean _ (inl (sets _ set)) _ = rw set.values clean
+  still_clean clean later (inl (gives _ gave)) came_in = λ index word found kind.
+      by_test (eqb index now.position)
+        (λ is.
+          let same : index ≡ now.position = grind_qf only is in
+          let (bits, held) = came_in (rw (← same) kind) in
+          rw (some-injective word _ (sym (rw same at found) ∙ held)))
+        λ is_not. clean index word (rw (gave.values, is_not) at found) kind
+  still_clean clean _ (inl (loops _ loop)) _ = λ index word found kind.
+      by_test (ltb index now.position)
+        (λ early. clean index word (rw (loop.values, early) at found) kind)
+        λ late. absurd (cc only (rw (loop.values, late) at found))
+
+  pub record IsStored (byte : Byte) : Type 0 where
+    pub stores : here.kind ≡ Kind.Store
+    pub is_marked : ¬ (mark_of program placement now here.a ≡ none)
+    pub word : Word
+    pub is_value : value program placement now here.c ≡ some word
+    pub index : ℕ
+    pub is_byte : byte ≡ word index
+
+  -- Where a hidden byte comes from.
+  abbrev pub Hides : State → Mem → Type 0
+  Hides later _ =
+      (object offset : ℕ)
+      → (later.hidden object offset ≡ now.hidden object offset)
+        ⊎ (later.hidden object offset ≡ unknown_byte)
+        ⊎ IsStored (later.hidden object offset)
+
+  pub hides : Lasts Hides m own_move
+  unfolding step
+  hides = by_kind here.kind refl
+    where
+      by_step : May Hides (step program placement now m.space.symbol here) → Lasts Hides m own_move
+      by_step = of_move
+
+      as_is : (later : State) → later.hidden ≡ now.hidden → Hides later m
+      as_is _ same = rw same λ _ _. inl refl
+
+      quiet : {later : State} → later.hidden ≡ now.hidden → May Hides (some (goes λ _. later))
+      quiet {later} same = made λ _. as_is later same
+
+      refuses : May Hides (some (forbidden program placement now))
+      refuses = made λ _ _ _ _ _. inl refl
+
+      in_two_steps :
+          (found : Option (List ℕ)) (words : Junk → List ℕ) (action : List ℕ → Option Move)
+          → ((numbers : List ℕ) → May Hides (action numbers))
+          → May Hides (elim found [
+            | none ↦ some (goes λ junk. about_to_send program placement now junk (words junk))
+            | some numbers ↦ action numbers
+          ])
+      in_two_steps none _ _ _ = made λ _ _ _. inl refl
+      in_two_steps (some numbers) _ _ second = second numbers
+
+      by_words : (words : List Word) (action : List ℕ → Move)
+          → ((numbers : List ℕ) → Lasts Hides m (action numbers))
+          → May Hides (some (sending program placement now words action))
+      by_words words action acts = made (
+          by_test (any (is_marked 8) words) (λ marked. rw marked λ _ _ _ _ _. inl refl)
+            λ clean. rw clean (by_sent now.sent))
+        where
+          by_sent : (found : Option (List ℕ))
+              → Lasts Hides m (elim found [
+                | none ↦
+                    goes λ junk. about_to_send program placement now junk (settle_all words junk)
+                | some numbers ↦ action numbers
+              ])
+          by_sent none = λ _ _ _. inl refl
+          by_sent (some numbers) = acts numbers
+
+      jumps : May Hides (jumping program placement now here.c)
+      jumps = then (target program now.position here.c) λ _ _. quiet refl
+
+      by_kind : (kind : Kind) → here.kind ≡ kind → Lasts Hides m own_move
+      by_kind Kind.Store same = by_step (
+          rw (store_step program placement now m.space.symbol here same) (
+            then
+              (only_if
+                (cond (is_float_value program placement here.c) (fits_vector here.width)
+                  (is_width here.width))
+                tt)
+              λ _ _. then (address program placement now here) λ at _.
+                then (value program placement now here.c) λ it is_it.
+                  either (leb (2 ^ 63) at)
+                    (λ _.
+                      then (hidden_offset program placement now here.a at here.width)
+                        λ place is_place. made λ _ object offset.
+                          by_test (eqb object place.0)
+                            (λ own.
+                              let is_own : object ≡ place.0 = grind_qf only own in
+                              by_test (leb place.1 offset && ltb offset (place.1 + here.width))
+                                (λ within. inr (inr (record {
+                                  stores = same;
+                                  is_marked = λ never. cc only (rw never at is_place);
+                                  word = it;
+                                  is_value = is_it;
+                                  index = offset - place.1;
+                                  is_byte = rw (own, within);
+                                })))
+                                λ outside. inl (rw (own, outside, is_own)))
+                            λ other. inl (rw other))
+                    λ _.
+                      either (is_marked here.width it) (λ _. refuses)
+                        λ _.
+                          in_two_steps now.sent (λ junk. [ settled here.width it (junk 1) ]) _
+                            λ _. made λ _ _. inl refl))
+      by_kind Kind.Atomic same = by_step (
+          rw same (
+            then (only_if (is_width here.width && leb here.x 4 && eqb here.class 8) tt) λ _ _.
+              then (word program placement now here.a) λ pointer _.
+                then (word program placement now here.b) λ first _.
+                  then (word program placement now here.c)
+                    λ second _. by_words [ pointer, first, second ] _ λ _ _ _ _ _ _. inl refl))
+      by_kind Kind.Copy same = by_step (
+          rw same (
+            then (word program placement now here.a) λ to _.
+              then (word program placement now here.b) λ from _.
+                either (is_marked 8 to || is_marked 8 from) (λ _. refuses)
+                  λ _.
+                    in_two_steps now.sent (λ _. []) _
+                      λ _. then (number_in 8 to) λ at _. then (number_in 8 from) λ source _.
+                        either
+                          (leb 16 here.d
+                            && ltb (max at source + here.d) (2 ^ 63)
+                            && (eqb at source
+                                || leb (at + here.d) source
+                                || leb (source + here.d) at))
+                          (λ _. made λ _ _ _ _. inl refl) λ _. stuck))
+      by_kind Kind.Barrier same = by_step (rw same (made λ _ _ _ _ _. inl refl))
+      by_kind Kind.Call same = by_step (
+          rw same (
+            by_test (eqb here.x 3 || placement.may_call)
+              (λ may. rw may (
+                by_words (map (pending now.outgoing) (parameter_keys (stack_words now.outgoing))) _
+                  λ _ _ _ _ _ _. inl refl))
+              λ may_not. rw may_not refuses))
+      by_kind Kind.Return same =
+          by_step (rw same (by_words (map (pending now.outgoing) result_keys) returns λ _. tt))
+      by_kind Kind.Frame same = by_step (
+          rw same (
+            made λ _ object _.
+              by_test (eqb here.x 0) (λ is. rw is (inl refl))
+                λ other. rw other (
+                  by_test (eqb object here.c) (λ own. inr (inl (rw own))) λ apart. inl (rw apart))))
+      by_kind Kind.Load same = by_loading {Then = Hides} same λ raw later _ is_loaded.
+          let whole = made_of program placement now here raw in
+          as_is later
+            (rw (← (only_if_found (has_class program placement now here whole) _ is_loaded).1))
+      by_kind Kind.Nothing same = by_step (rw same (quiet refl))
+      by_kind Kind.Constant same = by_step (rw same (quiet refl))
+      by_kind Kind.Label same = by_step (rw same (quiet refl))
+      by_kind Kind.Loop same = by_step (rw same (quiet refl))
+      by_kind Kind.EndLoop same = by_step (rw same (quiet refl))
+      by_kind Kind.Unreachable same = by_step (rw same stuck)
+      by_kind Kind.Jump same = by_step (rw same jumps)
+      by_kind Kind.Branch same = by_step (
+          rw same (
+            then (test program placement now here)
+              λ holds _. either holds (λ _. jumps) λ _. quiet refl))
+      by_kind Kind.Expose same = by_step (
+          rw same (
+            then (word program placement now here.a) λ it _. made (
+              by_test (is_marked 8 it) (λ marked. rw marked λ _ _ _ _ _. inl refl)
+                λ clean. rw clean λ _ _ _. inl refl)))
+      by_kind Kind.Set same = by_step (
+          rw same (
+            then (only_if (is_as program placement (program.is_float here.c) here.a) tt) λ _ _.
+              then (value program placement now here.a)
+                λ _ _. quiet (by_test (eqb here.a 0) (λ any. rw any) λ other. rw other)))
+      by_kind Kind.Outgoing same = by_step (
+          rw same (
+            then (only_if (eqb here.x 32 || is_as program placement (leb 16 here.x) here.a) tt)
+              λ _ _. then (value program placement now here.a) λ _ _. quiet refl))
+      by_kind Kind.Incoming same = by_step (
+          rw (incoming_step program placement now m.space.symbol here same)
+            (then (computed program placement now m.space.symbol here) λ _ _. quiet refl))
+      by_kind _ same = by_step (
+          rw (computing_step program placement now m.space.symbol here (rw same)) (
+            then (computed program placement now m.space.symbol here) λ it _.
+              either (has_class program placement now here it) (λ _. quiet refl) λ _. stuck))
+
+  mod _ (sent : IsSent program placement now) (inside : now.position < length program.ops) where
+    abbrev pub Sent : State → Mem → Type 0
+    Sent later _ = IsSent program placement later
+
+    pub sends : Lasts Sent m own_move
+    unfolding step
+    sends = by_kind here.kind refl
+      where
+        by_step : May Sent (step program placement now m.space.symbol here) → Lasts Sent m own_move
+        by_step = of_move
+
+        none_sent : (later : State) → later.sent ≡ none → IsSent program placement later
+        none_sent _ same _ found _ = absurd (cc only (same, found))
+
+        quiet : {later : State}
+            → may_wait here.kind ≡ false
+            → later.sent ≡ now.sent
+            → May Sent (some (goes λ _. later))
+        quiet idle same =
+            made
+              λ _ words found _. absurd (cc only (idle, (sent words (sym same ∙ found) inside).0))
+
+        refuses : May Sent (some (forbidden program placement now))
+        refuses = made λ _ _ _ _ _ never. absurd (omega only never)
+
+        by_words : (words : List Word) (action : List ℕ → Move)
+            → (may_wait here.kind ≡ true) × ¬ (here.kind ≡ Kind.Store)
+            → ((numbers : List ℕ) → Lasts Sent m (action numbers))
+            → May Sent (some (sending program placement now words action))
+        by_words words action (may, other) acts = made (
+            by_test (any (is_marked 8) words)
+              (λ marked. rw marked λ _ _ _ _ _ never. absurd (omega only never))
+              λ clean. rw clean (by_sent now.sent))
+          where
+            by_sent : (found : Option (List ℕ))
+                → Lasts Sent m (elim found [
+                  | none ↦
+                      goes λ junk. about_to_send program placement now junk (settle_all words junk)
+                  | some numbers ↦ action numbers
+                ])
+            by_sent none = λ _ _ _ _. (may, λ never. absurd (other never))
+            by_sent (some numbers) = acts numbers
+
+        by_call : (words : List Word) (callee : ℕ) (next : List ℕ → State)
+            → (may_wait here.kind ≡ true) × ¬ (here.kind ≡ Kind.Store)
+            → ((results : List ℕ) → (next results).sent ≡ none)
+            → May Sent
+                (some (sending program placement now words λ numbers. calls callee numbers next))
+        by_call words callee next may done =
+            by_words words (λ numbers. calls callee numbers next) may
+              λ _ results _ _. none_sent (next results) (done results)
+
+        in_two_steps :
+            (found : Option (List ℕ)) (words : Junk → List ℕ) (action : List ℕ → Option Move)
+            → ((junk : Junk)
+                → IsSent program placement (about_to_send program placement now junk (words junk)))
+            → ((numbers : List ℕ) → May Sent (action numbers))
+            → May Sent (elim found [
+              | none ↦ some (goes λ junk. about_to_send program placement now junk (words junk))
+              | some numbers ↦ action numbers
+            ])
+        in_two_steps none _ _ first _ = made first
+        in_two_steps (some numbers) _ _ _ second = second numbers
+
+        by_kind : (kind : Kind) → here.kind ≡ kind → Lasts Sent m own_move
+        by_kind Kind.Store same = by_step (
+            rw (store_step program placement now m.space.symbol here same) (
+              then
+                (only_if
+                  (cond (is_float_value program placement here.c) (fits_vector here.width)
+                    (is_width here.width))
+                  tt)
+                λ _ _. then (address program placement now here) λ at is_at.
+                  then (value program placement now here.c) λ it is_it.
+                    either (leb (2 ^ 63) at)
+                      (λ high.
+                        then (hidden_offset program placement now here.a at here.width) λ _ _.
+                          made λ _ words found _.
+                            let was = (sent words found inside).1 same in
+                            absurd (cc only (was.is_at, is_at, was.is_low, high)))
+                      λ low.
+                        either (is_marked here.width it) (λ _. refuses)
+                          λ clean.
+                            in_two_steps now.sent (λ junk. [ settled here.width it (junk 1) ]) _
+                              (λ junk words found _. (rw same,
+                                λ _. record {
+                                  at = at;
+                                  it = it;
+                                  fill = junk 1;
+                                  is_at = is_at;
+                                  is_low = low;
+                                  is_it = is_it;
+                                  is_clean = clean;
+                                  are_words = sym (some-injective _ words found);
+                                }))
+                              λ _. made (none_sent _ refl)))
+        by_kind Kind.Atomic same = by_step (
+            rw same (
+              then (only_if (is_width here.width && leb here.x 4 && eqb here.class 8) tt) λ _ _.
+                then (word program placement now here.a) λ pointer _.
+                  then (word program placement now here.b) λ first _.
+                    then (word program placement now here.c) λ second _.
+                      by_call [ pointer, first, second ] _ _
+                        (rw same (refl, λ never. cc only never)) λ _. refl))
+        by_kind Kind.Copy same = by_step (
+            rw same (
+              then (word program placement now here.a) λ to _.
+                then (word program placement now here.b) λ from _.
+                  either (is_marked 8 to || is_marked 8 from) (λ _. refuses)
+                    λ _.
+                      in_two_steps now.sent (λ _. []) _
+                        (λ _ _ _ _. (rw same, λ never. absurd (cc only (same, never))))
+                        λ _. then (number_in 8 to) λ at _. then (number_in 8 from) λ source _.
+                          either
+                            (leb 16 here.d
+                              && ltb (max at source + here.d) (2 ^ 63)
+                              && (eqb at source
+                                  || leb (at + here.d) source
+                                  || leb (source + here.d) at))
+                            (λ _. made λ _ _. none_sent _ refl) λ _. stuck))
+        by_kind Kind.Barrier same = by_step (rw same (made λ _ _ _. none_sent _ refl))
+        by_kind Kind.Call same = by_step (
+            rw same (
+              by_test (eqb here.x 3 || placement.may_call)
+                (λ may. rw may (
+                  by_call (map (pending now.outgoing) (parameter_keys (stack_words now.outgoing))) _
+                    _ (rw same (refl, λ never. cc only never)) λ _. refl))
+                λ may_not. rw may_not refuses))
+        by_kind Kind.Return same = by_step (
+            rw same (
+              by_words (map (pending now.outgoing) result_keys) returns
+                (rw same (refl, λ never. cc only never)) λ _. tt))
+        by_kind Kind.Frame same =
+            by_step
+              (rw same (quiet (rw same) (by_test (eqb here.x 0) (λ is. rw is) λ other. rw other)))
+        by_kind Kind.Load same =
+            by_loading {Then = Sent} same λ raw later _ is_loaded words found _.
+              let whole = made_of program placement now here raw in
+              let is_later =
+                (only_if_found (has_class program placement now here whole) _ is_loaded).1 in
+              absurd (cc only (rw same at (sent words (rw (← is_later) at found) inside).0))
+        by_kind Kind.Nothing same = by_step (rw same (quiet (rw same) refl))
+        by_kind Kind.Constant same = by_step (rw same (quiet (rw same) refl))
+        by_kind Kind.Label same = by_step (rw same (quiet (rw same) refl))
+        by_kind Kind.Loop same = by_step (rw same (quiet (rw same) refl))
+        by_kind Kind.EndLoop same = by_step (rw same (quiet (rw same) refl))
+        by_kind Kind.Unreachable same = by_step (rw same stuck)
+        by_kind Kind.Jump same =
+            by_step
+              (rw same (then (target program now.position here.c) λ _ _. quiet (rw same) refl))
+        by_kind Kind.Branch same = by_step (
+            rw same (
+              then (test program placement now here) λ holds _.
+                either holds
+                  (λ _. then (target program now.position here.c) λ _ _. quiet (rw same) refl)
+                  λ _. quiet (rw same) refl))
+        by_kind Kind.Expose same = by_step (
+            rw same (
+              then (word program placement now here.a) λ it _. made (
+                by_test (is_marked 8 it)
+                  (λ marked. rw marked λ _ _ _ _ _ never. absurd (omega only never))
+                  λ clean.
+                    rw clean λ _ words found _.
+                      absurd (cc only (rw same at (sent words found inside).0)))))
+        by_kind Kind.Set same = by_step (
+            rw same (
+              then (only_if (is_as program placement (program.is_float here.c) here.a) tt) λ _ _.
+                then (value program placement now here.a) λ _ _.
+                  quiet (rw same) (by_test (eqb here.a 0) (λ any. rw any) λ other. rw other)))
+        by_kind Kind.Outgoing same = by_step (
+            rw same (
+              then (only_if (eqb here.x 32 || is_as program placement (leb 16 here.x) here.a) tt)
+                λ _ _. then (value program placement now here.a) λ _ _. quiet (rw same) refl))
+        by_kind Kind.Incoming same = by_step (
+            rw (incoming_step program placement now m.space.symbol here same) (
+              then (computed program placement now m.space.symbol here)
+                λ _ _. quiet (rw same) refl))
+        by_kind _ same = by_step (
+            rw (computing_step program placement now m.space.symbol here (rw same)) (
+              then (computed program placement now m.space.symbol here) λ it _.
+                either (has_class program placement now here it) (λ _. quiet (rw same) refl)
+                  λ _. stuck))
+
+    -- A number that fits, which isn't a hidden object's address on its way into another.
+    abbrev pub IsNumber : Word → Type 0
+    IsNumber it =
+        (mark : Option ℕ) × (n : ℕ) × (it ≡ pointing mark n)
+        × (n < 256 ^ here.width)
+        × ((mark ≡ none) ⊎ (mark_of program placement now here.a ≡ none))
+
+    abbrev pub Wrote : State → Mem → Type 0
+    Wrote later n =
+        later.position ≡ suc now.position
+        → later.position < length program.ops
+        → Both program placement now here
+          × (it : Word) × (value program placement now here.c ≡ some it)
+          × ((raw : Word)
+              → fetched program placement (record now { hidden = later.hidden }) n (as_load here)
+                ≡ some raw
+              → made_of program placement now (as_load here) raw ≡ it)
+
+    pub stores :
+        (here.kind ≡ Kind.Store)
+          × (here.width ≤ 8)
+          × (is_float_value program placement here.c ≡ false)
+        → ((it : Word)
+            → value program placement now here.c ≡ some it
+            → IsThere program placement now here.a
+            → IsNumber it)
+        → Lasts Wrote m own_move
+    unfolding load
+    stores (same, narrow, is_word) is_number = of_move {Then = Wrote} (
+        rw (store_step program placement now m.space.symbol here same, is_word)
+          (then (only_if (is_width here.width) tt) λ _ sized.
+            then (address program placement now here) λ at is_at.
+              then (value program placement now here.c) λ it is_it.
+                let both = has_address program placement now here at is_at in
+                let (mark, n, is_n, fits, apart) = is_number it is_it both.0 in
+                let some_bytes : 0 < here.width = grind_qf only (only_if_found _ _ sized).0 in
+                let as_word : eqb here.width 16 ≡ false = grind_qf only narrow in
+                either (leb (2 ^ 63) at)
+                  (λ high.
+                    then (hidden_offset program placement now here.a at here.width)
+                      λ place is_place.
+                        let clean : mark ≡ none = elim apart [
+                          | inl clean ↦ clean
+                          | inr outside ↦ absurd (cc only (rw outside at is_place))
+                        ] in
+                        made λ _ _ _. (both, it, is_it,
+                          λ raw found.
+                            let bytes =
+                              sym (some-injective _ raw (rw (is_at, high, is_place) at found)) in
+                            let own : eqb place.0 place.0 ≡ true = grind_qf only in
+                            rw (as_word, is_n, clean)
+                              (whole_again here.width n raw (some_bytes, fits)
+                                λ index low.
+                                  let within : (leb place.1 (place.1 + index)
+                                        && ltb (place.1 + index) (place.1 + here.width))
+                                      ≡ true =
+                                    grind_qf only low in
+                                  let back : place.1 + index - place.1 ≡ index = omega only in
+                                  rw (bytes, own, within, back, is_n, clean))))
+                  λ low.
+                    either (is_marked here.width it)
+                      (λ _. made λ _ _ _ _ never. absurd (omega only never))
+                      λ clean.
+                        by_sent now.sent refl at it n mark (both, is_at, low, is_it) (is_n, fits)
+                          (some_bytes, as_word)))
+      where
+        by_sent : (found : Option (List ℕ))
+            → now.sent ≡ found
+            → (at : ℕ) (it : Word) (n : ℕ) (mark : Option ℕ)
+            → Both program placement now here
+              × (address program placement now here ≡ some at)
+              × (leb (2 ^ 63) at ≡ false)
+              × (value program placement now here.c ≡ some it)
+            → (it ≡ pointing mark n) × (n < 256 ^ here.width)
+            → (0 < here.width) × (eqb here.width 16 ≡ false)
+            → May Wrote (elim found [
+              | none ↦ some (
+                  goes λ junk.
+                    about_to_send program placement now junk [ settled here.width it (junk 1) ])
+              | some words ↦ some (
+                  writes here.width at
+                    (get_or words 0 0)
+                    (record (onward program placement now) { sent = none }))
+            ])
+        by_sent none _ _ _ _ _ _ _ _ = made λ _ never. absurd (omega only never)
+        by_sent (some words) found at it n mark (both, is_at, low, is_it) (is_n, fits)
+              (some_bytes, as_word) =
+            let was = (sent words found inside).1 same in
+            let is_same : was.it ≡ pointing mark n =
+              some-injective was.it it (sym was.is_it ∙ is_it) ∙ is_n in
+            let clean : mark ≡ none =
+              unmarked here.width n mark some_bytes (rw is_same at was.is_clean) in
+            let bits : get_or words 0 0 ≡ n =
+              rw (was.are_words, is_same)
+                (settled_as_digits here.width (pointing mark n) was.fill n (λ _ _. omega only)
+                  ∙ mod-eq_of_lt fits) in
+            made λ _ _. (both, it, is_it,
+              λ raw fetches.
+                let after = written m here.width at n in
+                let (loaded, is_loaded, is_raw) =
+                  bind_found (load after here.width at) _ (rw (is_at, low, bits) at fetches) in
+                let again : loaded ≡ n =
+                  sym (only_if_found (allowed can_read (perm_of after) here.width at) _ is_loaded).1
+                  ∙ load_bytes-store_bytes m.at here.width at n fits in
+                rw (as_word, is_n, clean)
+                  (whole_again here.width n raw (some_bytes, fits)
+                    λ index _. rw (← some-injective _ raw is_raw, again)))

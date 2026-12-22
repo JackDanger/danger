@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the statics that hold a program's inputs load, after its own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleBehavior.Proofs.Statics use holding
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, if_small, layout_of, layout_within
+from RattleLanguage.Layout.Scalars use scalar_layout
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, u8
+from RattleLanguage.Target use Target, max_type_size
+from RattleLanguage.Types use Declarations, array_of, scalar
+from RattleLanguage.Value use Value, Values, aggregate, next_value, ptr, to_values
+from RattleLinuxInputs.Inputs use pointers_to
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, position_of, value_of_constant, values_of_constants
+from RattleMemory.Memory use Memory, pointer_into
+from RattleMemory.Result use done, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub array_layout : Target → (element : Ty) (one : Layout) (count : ℕ) → Layout
+array_layout target element one count =
+    aggregate_layout target (array_of (scalar element) count) (array_shape one count)
+
+pub has_array_layout : (declarations : Declarations) (element : Ty) (one : Layout) (count : ℕ)
+    → scalar_layout declarations.target element ≡ some one
+    → layout_of declarations (array_of (scalar element) count)
+      ≡ only_if
+          (ltb 0 declarations.limits.max_type_depth
+            && leb (count * one.size) (max_type_size declarations.target))
+          (array_layout declarations.target element one count)
+has_array_layout declarations element one count found =
+    let type = array_of (scalar element) count in
+    let whole = array_layout declarations.target element one count in
+    let is_small = leb (count * one.size) (max_type_size declarations.target) in
+    elim declarations.limits.max_type_depth
+      as (λ depth.
+        layout_within declarations (suc depth) type ≡ only_if (ltb 0 depth && is_small) whole) [
+          | zero ↦ refl
+          | suc depth ↦
+              let is_deep : ltb 0 (suc depth) ≡ true = grind_qf only in
+              (λ i.
+                bind
+                  (bind (bind (found i) λ it. some (array_shape it count)) (if_small declarations))
+                  λ shape. some (aggregate_layout declarations.target type shape))
+              ∙ elim is_small
+                  as (λ test.
+                    bind (only_if test (array_shape one count))
+                      (λ shape. some (aggregate_layout declarations.target type shape))
+                    ≡ only_if (ltb 0 (suc depth) && test) whole) [
+                      | true ↦ rw is_deep
+                      | false ↦ rw is_deep
+                    ]
+        ]
+
+pub pointer_count : (offset : ℕ) (strings : List (List ℕ))
+    → length (pointers_to offset strings) ≡ length strings + 1
+pointer_count _ [] = refl
+pointer_count offset (first ∷ rest) = omega only (pointer_count (offset + length first + 1) rest)
+
+still_found : {A B : Type 0} (old new : Option A) (next : A → Option B) {b : B}
+    → ((a : A) → old ≡ some a → new ≡ some a)
+    → bind old next ≡ some b
+    → bind new next ≡ some b
+still_found none _ _ {b} _ never = absurd (none-ne-some b never)
+still_found (some a) _ next keeps found = (λ i. bind (keeps a refl i) next) ∙ found
+
+same_position : (id : StaticId) (more own : List Static) (n : ℕ)
+    → position_of id own ≡ some n
+    → position_of id (own ++ more) ≡ some n
+same_position _ _ [] n never = absurd (none-ne-some n never)
+same_position id more (first ∷ rest) n found =
+    let after = λ (items : List Static). bind (position_of id items) λ later. some (later + 1) in
+    (elim (eqb first.id id)
+        as (λ test.
+          cond test (some 0) (after rest) ≡ some n
+          → cond test (some 0) (after (rest ++ more)) ≡ some n) [
+            | true ↦ λ same. same
+            | false ↦
+                still_found (position_of id rest) (position_of id (rest ++ more))
+                  (λ later. some (later + 1)) (same_position id more rest)
+          ])
+      found
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  mod _ (inside : StaticId) (context : Context) where
+    pub byte_value : (n : ℕ)
+        → value_of_constant program placement inside context (scalar_constant (Ty.int u8) n)
+          ≡ only_if (ltb n 256) (Value.int u8 (pos n))
+    byte_value _ = grind_qf only
+
+  mod _ (more : List Static) where
+    abbrev larger : Program
+    larger = holding program (program.statics ++ more)
+
+    mod _ (inside : StaticId) (context : Context) where
+      mutual
+        pub same_value : (constant : Constant) (value : Value)
+            → value_of_constant program placement inside context constant ≡ some value
+            → value_of_constant larger placement inside context constant ≡ some value
+        same_value (aggregate_constant ty variant fields) _ found =
+            let (own, has_type, rest) = bind_found (concrete context ty) _ found in
+            (λ i. bind (has_type i) λ type.
+              bind (values_of_constants larger placement inside context fields)
+                λ all. some (aggregate type variant all))
+            ∙ still_found _ _ (λ all. some (aggregate own variant all)) (same_values fields) rest
+        same_value (repeat_constant ty count element) _ found =
+            let (own, has_type, rest) = bind_found (concrete context ty) _ found in
+            (λ i. bind (has_type i) λ type.
+              bind (value_of_constant larger placement inside context element)
+                λ one. some (aggregate type 0 (to_values (repeat count one))))
+            ∙ still_found _ _ (λ one. some (aggregate own 0 (to_values (repeat count one))))
+                (same_value element) rest
+        same_value (static_constant id offset) _ found =
+            still_found _ _
+              (λ block. some (ptr (pointer_into block (placement.of_static id + offset))))
+              (same_position id more program.statics) found
+        same_value _ _ found = found
+
+        same_values : (constants : Constants) (values : Values)
+            → values_of_constants program placement inside context constants ≡ some values
+            → values_of_constants larger placement inside context constants ≡ some values
+        same_values no_constants _ found = found
+        same_values (next_constant first rest) _ found =
+            let (one, has_first, later) =
+              bind_found (value_of_constant program placement inside context first) _ found in
+            (λ i. bind (same_value first one has_first i) λ it.
+              bind (values_of_constants larger placement inside context rest)
+                λ others. some (next_value it others))
+            ∙ still_found _ _ (λ others. some (next_value one others)) (same_values rest) later
+
+    pub own_come_first :
+        (contents : Static → Context → Layout → Option Bytes) (own : List Static) (memory : Memory)
+        → add_statics larger placement contents (own ++ more) memory ≡ (
+            add_statics program placement contents own memory
+            >>= add_statics program placement contents more)
+    own_come_first contents [] memory = same_pass more memory
+      where
+        same_pass : (items : List Static) (before : Memory)
+            → add_statics larger placement contents items before
+              ≡ add_statics program placement contents items before
+        same_pass [] _ = refl
+        same_pass (item ∷ rest) before = λ i.
+            add_static program placement contents item before >>= λ after. same_pass rest after i
+    own_come_first contents (item ∷ rest) memory =
+        elim (add_static program placement contents item memory)
+          as (λ first. (first >>= add_statics larger placement contents (rest ++ more)) ≡ (
+            (first >>= add_statics program placement contents rest)
+            >>= add_statics program placement contents more)) [
+              | done after ↦ own_come_first contents rest after
+              | _ ↦ refl
+            ]

@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Joins the contracts of the functions that emit code, for one plan.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Assembler use
+    Appends, Binds, ForEach, Fragment, Given, Label, Nothing, Placement, RefersToLabel, WithLabel,
+    ◌▹◌
+from Rattle.assembler.specs.Lemmas.Appends use appends_nothing, given, weaken, with_label, ◌▸◌
+from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, EmitsUsing, HasRoom, Writes
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_refinement.specs.Instructions use Jump
+from Rattle.x64_refinement.specs.Internal.Frame use Plan
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use Either
+from native.Numerals use add-one
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub emits_nothing : (it : Codegen) → Emits it it λ _. Nothing
+emits_nothing _ = (((refl, omega), refl), λ _ _. (refl, λ has_room. (has_room, appends_nothing)))
+
+pub uses_nothing : (it : Codegen) → EmitsUsing it it λ _. Nothing
+uses_nothing = emits_nothing
+
+infixr 20 ◌⊕◌
+pub ◌⊕◌ : {a b c : Codegen} {First Rest : Fragment}
+    → Adds a b First
+    → Adds b c Rest
+    → Adds a c (First ▹ Rest)
+◌⊕◌ {c} (middle, first, (was_open, had_fewer)) (last, rest, (is_open, has_fewer)) =
+    (last ∙ ap (λ (pass : Codegen). record pass { asm = c.asm }) middle, first ▸ rest,
+      (is_open ∙ was_open, omega only (had_fewer, has_fewer)))
+
+-- `EmitsUsing`, once the plan is known.
+pub record Uses (plan : Plan) (old new : Codegen) (fragment : Fragment) : Type 0 where
+  pub run :
+      Agrees plan old
+      → (new ≡ record old {
+        asm = new.asm;
+        table = new.table;
+        depth = new.depth;
+        greatest_depth = new.greatest_depth;
+      })
+        × (HasRoom plan new → HasRoom plan old × Appends old.asm new.asm fragment)
+
+mod _ {plan : Plan} {old new : Codegen} where
+  pub using :
+      {fragment : Plan → Fragment} → EmitsUsing old new fragment → Uses plan old new (fragment plan)
+  using step = record { run = step.1 plan }
+
+  pub emitting :
+      {fragment : Plan → Fragment} → Emits old new fragment → Uses plan old new (fragment plan)
+  emitting step = record {
+    run = λ agrees. let (same, code) = step.1 plan agrees in (grind only same, code);
+  }
+
+  pub writing : {fragment : Fragment} → Writes old new fragment → Uses plan old new fragment
+  writing (same, code) = record {
+    run = λ _. (grind only same, λ has_room. (rw same at has_room, code));
+  }
+
+  pub adding : {fragment : Fragment} → Adds old new fragment → Uses plan old new fragment
+  adding step = writing (step.0, step.1)
+
+  pub at_depth : {depth : ℕ} (fragment : ℕ → Fragment)
+      → old.depth ≡ depth
+      → Uses plan old new (fragment old.depth)
+      → Uses plan old new (fragment depth)
+  at_depth fragment = subst λ it. Uses plan old new (fragment it)
+
+  pub knowing : {Fact : Type 0} {fragment : Fragment}
+      → Fact
+      → Uses plan old new fragment
+      → Uses plan old new (Given Fact fragment)
+  knowing fact step = record {
+    run = λ agrees.
+        let (same, code) = step.run agrees in
+        (same, λ has_room. ((code has_room).0, given fact (code has_room).1));
+  }
+
+  pub rearranged : {Strong Weak : Fragment}
+      → Uses plan old new Strong
+      → ((at : Placement) (from to : ℕ) → Strong at from to → Weak at from to)
+      → Uses plan old new Weak
+  rearranged step implies = record {
+    run = λ agrees.
+        let (same, code) = step.run agrees in
+        (same, λ has_room. ((code has_room).0, weaken (code has_room).1 implies));
+  }
+
+  pub agrees_after :
+      {fragment : Fragment} → Uses plan old new fragment → Agrees plan old → Agrees plan new
+  agrees_after step agrees = subst⁻¹ (Agrees plan) (step.run agrees).0 agrees
+
+infixr 20 ◌⊳◌
+pub ◌⊳◌ : {plan : Plan} {a b c : Codegen} {First Rest : Fragment}
+    → Uses plan a b First
+    → Uses plan b c Rest
+    → Uses plan a c (First ▹ Rest)
+earlier ⊳ later = record {
+  run = λ agrees.
+      let (middle, code) = earlier.run agrees in
+      let (last, rest) = later.run (agrees_after earlier agrees) in
+      (grind only (middle, last),
+        λ has_room.
+          let (between, second) = rest has_room in ((code between).0, (code between).1 ▸ second));
+}
+
+pub labeling : {plan : Plan} {a b c : Codegen} (fragment : Label → Fragment) (label : Label)
+    → Writes a b Nothing
+    → Uses plan b c (fragment label)
+    → Uses plan a c (WithLabel fragment)
+labeling {plan} fragment label made step = record {
+  run = λ agrees.
+      let (last, code) = step.run (subst⁻¹ (Agrees plan) made.0 agrees) in
+      (grind only (made.0, last),
+        λ has_room.
+          (rw made.0 at (code has_room).0, with_label fragment label made.1 (code has_room).1));
+}
+
+-- A check that emits nothing comes first.
+pub once_checked : {plan : Plan} {a b c : Codegen} {Fact : Type 0} {fragment : Fragment}
+    → Uses plan a b (Given Fact Nothing)
+    → Uses plan b c fragment
+    → Uses plan a c (Given Fact fragment)
+once_checked {fragment} check step = rearranged (check ⊳ step) λ at _ to code. record {
+  fact = code.first.fact;
+  code = subst (λ from. fragment at from to) code.first.code code.rest;
+}
+
+-- ## Code that takes no temporaries
+
+-- `Emits`, once the plan is known.
+pub record Puts (plan : Plan) (old new : Codegen) (fragment : Fragment) : Type 0 where
+  pub run :
+      Agrees plan old
+      → (new ≡ record old { asm = new.asm; table = new.table })
+        × (HasRoom plan new → HasRoom plan old × Appends old.asm new.asm fragment)
+
+pub puts_nothing : {plan : Plan} {pass : Codegen} → Puts plan pass pass Nothing
+puts_nothing = record { run = λ _. (refl, λ has_room. (has_room, appends_nothing)) }
+
+mod _ {plan : Plan} {old new : Codegen} where
+  pub emitted :
+      {fragment : Plan → Fragment} → Emits old new fragment → Puts plan old new (fragment plan)
+  emitted step = record { run = step.1 plan }
+
+  pub written : {fragment : Fragment} → Writes old new fragment → Puts plan old new fragment
+  written (same, code) = record {
+    run = λ _. (grind only same, λ has_room. (rw same at has_room, code));
+  }
+
+  pub added : {fragment : Fragment} → Adds old new fragment → Puts plan old new fragment
+  added step = written (step.0, step.1)
+
+  pub regrouped : {Strong Weak : Fragment}
+      → Puts plan old new Strong
+      → ((at : Placement) (from to : ℕ) → Strong at from to → Weak at from to)
+      → Puts plan old new Weak
+  regrouped step implies = record {
+    run = λ agrees.
+        let (same, code) = step.run agrees in
+        (same, λ has_room. ((code has_room).0, weaken (code has_room).1 implies));
+  }
+
+  pub known : {Fact : Type 0} {fragment : Fragment}
+      → Fact
+      → Puts plan old new fragment
+      → Puts plan old new (Given Fact fragment)
+  known fact step = regrouped step λ _ _ _ code. record { fact = fact; code = code }
+
+  pub still : {fragment : Fragment} → Puts plan old new fragment → Agrees plan old → Agrees plan new
+  still step agrees = subst⁻¹ (Agrees plan) (step.run agrees).0 agrees
+
+infixr 20 ◌▶◌
+pub ◌▶◌ : {plan : Plan} {a b c : Codegen} {First Rest : Fragment}
+    → Puts plan a b First
+    → Puts plan b c Rest
+    → Puts plan a c (First ▹ Rest)
+earlier ▶ later = record {
+  run = λ agrees.
+      let (middle, code) = earlier.run agrees in
+      let (last, rest) = later.run (still earlier agrees) in
+      (grind only (middle, last),
+        λ has_room.
+          let (between, second) = rest has_room in ((code between).0, (code between).1 ▸ second));
+}
+
+pub emits_next : {a b c : Codegen} (i : ℕ) (fragment : Plan → ℕ → Fragment)
+    → Emits a b (λ plan. ForEach i (fragment plan))
+    → Emits b c (λ plan. fragment plan i)
+    → Emits a c λ plan. ForEach (i + 1) (fragment plan)
+emits_next i fragment so_far next = (grind_qf only (so_far.0, next.0),
+    λ plan. rw add-one (emitted {plan = plan} so_far ▶ emitted next).run)
+
+pub labeled : {plan : Plan} {a b c : Codegen} (fragment : Label → Fragment) (label : Label)
+    → Writes a b Nothing
+    → Puts plan b c (fragment label)
+    → Puts plan a c (WithLabel fragment)
+labeled {plan} fragment label made step = record {
+  run = λ agrees.
+      let (last, code) = step.run (subst⁻¹ (Agrees plan) made.0 agrees) in
+      (grind only (made.0, last),
+        λ has_room.
+          (rw made.0 at (code has_room).0, with_label fragment label made.1 (code has_room).1));
+}
+
+pub either :
+    {plan : Plan} {a b c d e f g h i : Codegen} (test : Label → Fragment) {first second : Fragment}
+    {otherwise finished first_made last_made : Label}
+    → (otherwise ≡ first_made) × (finished ≡ last_made)
+    → Writes a b Nothing × Writes b c Nothing
+    → Puts plan c d (test otherwise)
+    → Puts plan d e first
+    → Adds e f (RefersToLabel Jump finished) × Writes f g (Binds first_made)
+    → Puts plan g h second
+    → Writes h i (Binds last_made)
+    → Puts plan a i (Either test first second)
+either test {otherwise} {finished} same made tests first leaves second ends =
+    labeled _ otherwise made.0 (
+      labeled _ finished made.1 (
+        tests
+        ▶ first
+        ▶ added leaves.0
+        ▶ written (rw (← same.0) at leaves.1)
+        ▶ second
+        ▶ written (rw (← same.1) at ends)))
+
+pub putting : {plan : Plan} {old new : Codegen} {fragment : Fragment}
+    → Puts plan old new fragment
+    → Uses plan old new fragment
+putting step = record {
+  run = λ agrees. let (same, code) = step.run agrees in (grind only same, code);
+}
+
+pub same_depth : {plan : Plan} {old new : Codegen} {fragment : Fragment}
+    → Puts plan old new fragment
+    → Agrees plan old
+    → new.depth ≡ old.depth
+same_depth step agrees = ap (λ (pass : Codegen). pass.depth) (step.run agrees).0

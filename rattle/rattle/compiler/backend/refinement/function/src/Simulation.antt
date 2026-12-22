@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running one thread's MIR and its code side by side.
+--
+-- MIR goes first. Once it has accessed a byte, another thread that conflicts with it would race,
+-- until this thread next synchronizes. So until then the code may access that byte as often as it
+-- likes and in any order, and the two memories needn't agree.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, on_memory
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormed, MayBecome, is_private, lies_on, own_part
+from RattleFunction.Cache use Cache, Updates
+from RattleFunction.Frames use Frame, call_frame, frames_after
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
+    is_readable, is_writable, perform_atomic, perform_local, resumed, routine_result, touched_after
+from RattleFunction.Processor use
+    Access, Cpu, Encoding, Image, Processor, Rights, Routine, Setting, atomic, in_cache, overflow,
+    panic, plain, program_in, reads, updates, writes
+from RattleInstances.Thread use ThreadStep
+from RattleLanguage.Bytes use Range, end_of, is_inside, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use stack_overflow, table_overflow
+from RattleLanguage.Value use BlockId, Callee, Pointer, Provenance, Value
+use RattleMachine.History
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record State (processor : Processor) : Type 0 where
+  pub thread : Thread
+  pub memory : Memory
+  pub frames : List Frame
+  pub touched : List History.Access  -- since it last synchronized
+  pub steps : ℕ
+  pub cpu : Cpu processor.Registers
+  pub tables : processor.Tables  -- as it last saw them
+  pub instructions : ℕ
+
+abbrev pub is_word_of : Range → Access → Bool
+is_word_of _ (writes _) = false
+is_word_of region (reads word) = is_inside word region && eqb word.size 8 && eqb (word.start % 8) 0
+is_word_of region (updates word) =
+    is_inside word region && eqb word.size 8 && eqb (word.start % 8) 0
+
+abbrev pub is_cache_word : Image → Access → Bool
+is_cache_word image access =
+    is_word_of image.cache_words access || is_word_of image.table_space access
+
+mod _ (processor : Processor) (setting : Setting) where
+  abbrev pub the_cache : Cache processor.Tables
+  the_cache = processor.cache setting.program setting.image
+
+  abbrev pub after_step : State processor → Thread → Memory → State processor
+  after_step now thread memory = record now {
+    thread = thread;
+    memory = memory;
+    frames = frames_after now.thread now.frames;
+    steps = suc now.steps;
+  }
+
+  abbrev pub after_instruction : State processor → Cpu processor.Registers → State processor
+  after_instruction now cpu = record now { cpu = cpu; instructions = suc now.instructions }
+
+  abbrev pub encoding : State processor → Encoding
+  encoding now = Encodes (the_cache.Describes now.tables) now.memory
+
+  abbrev pub InSync : State processor → Type 0
+  InSync now = Agree (the_cache.Describes now.tables) now.memory now.cpu.bytes
+
+  abbrev pub HoldsTables : processor.Tables → (bytes : ℕ → ℕ) → Type 0
+  HoldsTables tables bytes =
+      (address : ℕ)
+      → in_cache setting.image address ≡ true
+      → bytes address ≡ the_cache.bytes tables address
+
+  abbrev pub IsValid : State processor → Type 0
+  IsValid now =
+      IsWellFormed setting now.memory now.cpu.bytes
+      × Updates the_cache (λ _. true) the_cache.empty now.tables
+      × HoldsTables now.tables now.cpu.bytes
+
+  abbrev pub TablesGrow : (before after : processor.Tables) → Type 0
+  TablesGrow = Updates the_cache λ _. true
+
+  -- The thread may find any change in what it shares.
+  pub data Synchronizes (now : State processor) : State processor → Type 0 where
+    synchronizes : {memory : Memory} {bytes : ℕ → ℕ} {tables : processor.Tables}
+        → MayBecome setting (λ _. true) now.memory now.cpu.bytes memory bytes
+        → TablesGrow now.tables tables
+        → InSync (record now { memory = memory; cpu.bytes = bytes; tables = tables })
+        → IsValid (record now { memory = memory; cpu.bytes = bytes; tables = tables })
+        → Synchronizes now
+            (record now { memory = memory; cpu.bytes = bytes; tables = tables; touched = [] })
+
+  abbrev pub with_tables : State processor → processor.Tables → State processor
+  with_tables now tables = record now {
+    tables = tables;
+    cpu.bytes = λ address.
+        cond (in_cache setting.image address) (the_cache.bytes tables address)
+          (now.cpu.bytes address);
+  }
+
+  abbrev pub plain_rights : State processor → Rights
+  plain_rights now =
+      plain
+        (λ address.
+          is_readable setting now.memory now.touched address
+          || in_cache setting.image address && the_cache.is_fixed now.tables address)
+        (is_writable setting now.memory now.touched)
+
+  -- The next instruction keeps to its rights, and this holds however it goes.
+  abbrev pub Executes : Rights → State processor → (Cpu processor.Registers → Type 0) → Type 0
+  Executes rights now Then =
+      processor.MayRun setting.image rights now.cpu
+      × ((cpu : Cpu processor.Registers)
+          → processor.Step setting.image rights now.cpu cpu
+          → Then cpu)
+
+  abbrev pub IsAt : Routine → State processor → Type 0
+  IsAt routine now =
+      setting.image.entry routine ≡ some (processor.program_counter now.cpu.registers)
+
+  pub record IsCall (routine : Routine) (arguments : List Value) (now : State processor)
+      : Type 0 where
+    pub is_at : IsAt routine now
+    pub in_sync : InSync now
+    pub passes :
+        processor.Passes setting now.tables
+          (encoding now)
+          (is_private setting now.memory)
+          routine arguments now.cpu
+    pub stack_is_free : (id : BlockId) (block : Block)
+        → own_part setting now.memory id ≡ some block
+        → let top = processor.frame_top setting routine arguments now.cpu in
+          lies_on (range top (end_of setting.stack - top)) block.addresses ≡ true
+
+  abbrev pub is_kept :
+      Routine → (arguments : List Value) (start : Cpu processor.Registers) (address : ℕ) → Bool
+  is_kept routine arguments start address =
+      leb (processor.frame_top setting routine arguments start) address
+      && not (processor.is_lent setting routine arguments start address)
+
+  pub record IsReturn (routine : Routine) (arguments : List Value) (start : State processor)
+      (result : Value) (now : State processor) : Type 0 where
+    pub in_sync : InSync now
+    pub returns :
+        processor.Returns setting (encoding now) routine arguments start.cpu result now.cpu
+    pub memory :
+        MayBecome setting
+          (is_kept routine arguments start.cpu)
+          start.memory start.cpu.bytes now.memory now.cpu.bytes
+    pub tables : TablesGrow start.tables now.tables
+
+  -- After finitely many moves the two reach the goal, unless both abort or MIR faults.
+  pub data Reaches (Goal : State processor → Type 0) : State processor → Type 0 where
+    arrives : {now : State processor} → Goal now → Reaches Goal now
+    faults : {now : State processor} → HasFaulted now.thread → Reaches Goal now
+    panics : {now : State processor} → IsAt panic now → IsPanicking now.thread → Reaches Goal now
+    aborts : {now : State processor}
+        → IsAt overflow now
+        → IsOverflowing now.thread
+          ⊎ (runs_out now.thread ≡ some stack_overflow)
+          ⊎ (runs_out now.thread ≡ some table_overflow)
+        → Reaches Goal now
+    assumes : {now : State processor} → (IsValid now → Reaches Goal now) → Reaches Goal now
+    -- The code moves by itself.
+    by_instruction : {now : State processor}
+        → processor.MayRun setting.image (plain_rights now) now.cpu
+        → ((cpu : Cpu processor.Registers)
+            → processor.Step setting.image (plain_rights now) now.cpu cpu
+            → Reaches Goal (after_instruction now cpu))
+        → Reaches Goal now
+    -- It reads or updates one word of the cache, during a call.
+    by_cache : {now : State processor} {access : Access} {callee : Callee} (depth : ℕ)
+        → is_cache_word setting.image access ≡ true
+        → get_elem? now.frames depth ≡ some call_frame
+        → (next : (tables : processor.Tables) → TablesGrow now.tables tables → processor.Tables)
+        → ((tables : processor.Tables) (grown : TablesGrow now.tables tables)
+            → ((next tables grown ≡ tables)
+                ⊎ the_cache.Update (record { callee = callee }) tables (next tables grown))
+              × Executes
+                  (atomic access)
+                  (with_tables now tables)
+                  λ cpu. HoldsTables (next tables grown) cpu.bytes)
+        → ((tables : processor.Tables) (cpu : Cpu processor.Registers)
+              (grown : TablesGrow now.tables tables)
+            → processor.Step setting.image (atomic access) (with_tables now tables).cpu cpu
+            → Reaches Goal (record (after_instruction now cpu) { tables = next tables grown }))
+        → Reaches Goal now
+    -- MIR chooses, reserves, calls or returns. The code needn't follow a call, so it may inline it.
+    by_step : {now : State processor} {thread : Thread}
+        → ThreadStep (program_in setting) now.thread thread
+        → Reaches Goal (after_step now thread now.memory)
+        → Reaches Goal now
+    -- MIR makes a plain access. Nothing is left to prove if that is undefined.
+    by_memory :
+        {now : State processor} {o : MemoryOp} {next : MemoryAnswer o → Computation}
+        {callers : List Caller}
+        → now.thread ≡ at_builtin (on_memory o) next callers
+        → (choice : MemoryChoice o) → IsLocal setting now.memory o choice
+        → ((skipped : ℕ) → ¬ (perform_local now.memory o choice skipped ≡ impossible))
+        → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+            → perform_local now.memory o choice skipped ≡ done (answer, memory)
+            → Reaches Goal (record (after_step now (resumed (next answer) callers) memory) {
+              touched = touched_after (plain_access o answer) now.touched;
+            }))
+        → Reaches Goal now
+    by_finding : {now : State processor} {address : ℕ} {next : Pointer → Thread}
+        → Finds setting now.thread address next
+        → InSync now
+        → ((later : State processor) (provenance : Provenance)
+            → Synchronizes now later
+            → IsPublic (the_cache.Describes later.tables) later.memory provenance
+            → Reaches Goal (
+                after_step later
+                  (next (record { address = address; provenance = provenance }))
+                  later.memory))
+        → Reaches Goal now
+    -- The thread synchronizes, both sides make the access, and it synchronizes again.
+    by_atomic : {now : State processor} {access : Access}
+        → IsAtomic setting now.memory now.thread access
+        → InSync now
+        → ((before : State processor) (thread : Thread) (memory : Memory)
+            → Synchronizes now before
+            → perform_atomic before.thread before.memory ≡ done (thread, memory)
+            → Executes
+                (atomic access)
+                before
+                λ cpu. InSync (record before { memory = memory; cpu = cpu }))
+        → ((before after : State processor) (thread : Thread) (memory : Memory)
+              (cpu : Cpu processor.Registers)
+            → Synchronizes now before
+            → perform_atomic before.thread before.memory ≡ done (thread, memory)
+            → processor.Step setting.image (atomic access) before.cpu cpu
+            → Synchronizes (after_instruction (after_step before thread memory) cpu) after
+            → Reaches Goal after)
+        → Reaches Goal now
+    by_routine :
+        {now : State processor} {o : Builtin} {next : BuiltinAnswer o → Computation}
+        {callers : List Caller} {routine : Routine} {arguments : List Value}
+        → now.thread ≡ at_builtin o next callers
+        → IsRoutine o routine arguments
+        → IsCall routine arguments now
+        → ((answer : BuiltinAnswer o) (later : State processor)
+            → IsReturn routine arguments now (routine_result o answer) later
+            → Reaches Goal (record (after_step now (resumed (next answer) callers) later.memory) {
+              cpu = later.cpu;
+              tables = later.tables;
+              touched = [];
+            }))
+        → Reaches Goal now

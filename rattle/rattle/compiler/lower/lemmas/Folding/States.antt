@@ -1,0 +1,529 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the constants that a fold holds stand for the values in locals and on the stack.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Checking use has_address
+from Rattle.body.specs.Erasure use LangItems
+from Rattle.body.specs.Lowering use count_local, local_of, mir_ty, plain
+from Rattle.body.specs.Syntax use Function, Place, Variable, home_of, type_of, variable
+use Rattle.body.specs.Types
+from Rattle.lower.specs.Internal.Statics.Folds use HasLength, Held, IsNumber, held_by
+from Rattle.lower.specs.Lemmas.Folding.Blocks use
+    AreLoaded, Changes, IsWritten, Kept, Stores, kept_by_change, kept_by_new, nothing_to_clean,
+    still_stores, stores_before
+from Rattle.lower.specs.Lemmas.Folding.Ending use Watch
+from Rattle.lower.specs.Statics use Constructors
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Expressions use Locals, pointer_to, scalar_value, update
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Constant, Constants, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Concrete, Environment, a_const, array_of, lookup
+from RattleLanguage.Value use Pointer, Value, aggregate, bool, ptr, to_function, to_table, to_values
+from RattleLists.Cases use not_none, same_found, same_or_not, same_some
+from RattleLists.Elements use is_below, same_or_set
+from RattleLists.Ends use length_next
+from RattleMachine.Statics use Placement, position_of
+from RattleMemory.Memory use Block, Memory, block_id, pointer_into, stack
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append, length-set, set
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub updated :
+    (locals : Locals) (local : ℕ) (value : Value) → update locals local value local ≡ some value
+updated _ local _ = let same : eqb local local ≡ true = grind_qf in rw same
+
+pub not_updated : (locals : Locals) (local other : ℕ) (value : Value)
+    → ¬ (other ≡ local)
+    → update locals local value other ≡ locals other
+not_updated _ local other _ differs =
+    let apart : eqb other local ≡ false = grind_qf only differs in rw apart
+
+pub held_after_set : (held : Held) (x y : Variable) (new : Option Constant) (it : Constant)
+    → held_by (set held x new) y ≡ some it
+    → ((y ≡ x) × (new ≡ some it)) ⊎ (¬ (y ≡ x) × (held_by held y ≡ some it))
+held_after_set held x y new it is =
+    let (entry, found, same) = bind_found (get_elem? (set held x new) y) _ is in
+    elim (same_or_set held x y new found) [
+      | inl (here, its) ↦ inl (here, its ∙ same)
+      | inr (differs, was) ↦ inr (differs, rw was same)
+    ]
+
+-- A typed body, and one run of its MIR.
+pub record Stage : Type 1 where
+  pub lang : LangItems
+  pub library : Constructors
+  pub f : Function
+  pub terms : List Mir.Term
+  pub program : Program
+  pub placement : Placement program.declarations.target
+  pub first : Memory
+  pub loaded : AreLoaded program placement program.statics first
+  pub Returns : Value → Type 0
+  pub environment : Environment
+  pub types : List Mir.Ty
+  pub counts_in_words : get_elem? types (count_local lang f plain) ≡ some Mir.usize
+  pub locals_have_types : (x : Variable) (ty : Types.Ty)
+      → type_of f (variable x) ≡ some ty
+      → has_address lang f false (variable x) ≡ false
+      → get_elem? types (local_of lang f plain x) ≡ some (mir_ty lang f plain ty)
+  pub numbers : (index n : ℕ) (it : Concrete)
+      → IsNumber terms index n
+      → lookup environment index ≡ some it
+      → a_const n ≡ it
+  pub lengths : (ty : Mir.Ty) (n : ℕ) (element : Concrete) (count : ℕ)
+      → HasLength terms ty n
+      → concrete (record { declarations = program.declarations; environment = environment }) ty
+        ≡ some (array_of element count)
+      → n ≡ count
+
+mod _ (s : Stage) where
+  abbrev pub context : Context
+  context = record { declarations = s.program.declarations; environment = s.environment }
+
+  abbrev pub watch : Watch
+  watch = record {
+    program = s.program;
+    Kept = Kept s.first;
+    Returns = s.Returns;
+    no_cleanup = nothing_to_clean s.program s.placement s.first s.loaded;
+  }
+
+  abbrev pub at : Variable → Mir.Local
+  at = local_of s.lang s.f plain
+
+  abbrev pub variable_count : ℕ
+  variable_count = length s.f.variables
+
+  abbrev mutual
+    pub Stands : Constant → Value → Type 0
+    Stands (scalar_constant ty bits) value = scalar_value context ty bits ≡ some value
+    Stands (aggregate_constant ty variant constants) value =
+        (own : Concrete) × (fields : List Value) × (concrete context ty ≡ some own)
+        × AllStand constants fields
+        × (aggregate own variant (to_values fields) ≡ value)
+    Stands (repeat_constant ty count element) value =
+        (own : Concrete) × (each : Value) × (concrete context ty ≡ some own)
+        × Stands element each
+        × (aggregate own 0 (to_values (repeat count each)) ≡ value)
+    Stands (function_constant id indices) value =
+        (arguments : List Concrete) × (choice : ℕ) × (traverse (lookup s.environment) indices
+          ≡ some arguments)
+        × (pointer_to (λ origin. to_function origin (record { id = id; generic_args = arguments }))
+              choice
+            ≡ value)
+    Stands (table_constant index) value =
+        (witness : Concrete) × (choice : ℕ) × (lookup s.environment index ≡ some witness)
+        × (pointer_to (λ origin. to_table origin witness) choice ≡ value)
+    Stands (static_constant id offset) value =
+        (position : ℕ) × (position_of id s.program.statics ≡ some position)
+        × (ptr (pointer_into position (s.placement.of_static id + offset)) ≡ value)
+
+    pub AllStand : Constants → List Value → Type 0
+    AllStand no_constants [] = Unit
+    AllStand (next_constant first rest) (value ∷ values) = Stands first value × AllStand rest values
+    AllStand _ _ = ⊥
+
+  abbrev pub IsLocal : Variable → Type 0
+  IsLocal x = has_address s.lang s.f false (variable x) ≡ false
+
+  pub record IsSlot (x : Variable) (ty : Types.Ty) : Type 0 where
+    pub has_type : type_of s.f (variable x) ≡ some ty
+    pub in_memory : has_address s.lang s.f false (variable x) ≡ true
+
+  pub local_is_declared : (x : Variable) → IsLocal x → x < variable_count
+  local_is_declared x is = by_entry (get_elem? s.f.variables x) refl
+    where
+      by_entry : (found : Option _) → get_elem? s.f.variables x ≡ found → x < variable_count
+      by_entry (some _) has = is_below s.f.variables x has
+      by_entry none lacks = absurd (cc only (rw lacks at is))
+
+  pub typed_is_declared :
+      (x : Variable) (ty : Types.Ty) → type_of s.f (variable x) ≡ some ty → x < variable_count
+  typed_is_declared x _ is =
+      is_below s.f.variables x (bind_found (get_elem? s.f.variables x) _ is).1
+
+  pub record Encodes (it : Constant) (ty : Types.Ty) (memory : Memory) (pointer : Pointer)
+      : Type 0 where
+    pub value : Value
+    pub own : Concrete
+    pub layout : Layout
+    pub nans : ℕ
+    pub bytes : Bytes
+    pub stands : Stands it value
+    pub has_type : concrete context (mir_ty s.lang s.f plain ty) ≡ some own
+    pub has_layout : layout_of s.program.declarations own ≡ some layout
+    pub encodes : layout.encode nans value ≡ some bytes
+    pub stores : Stores memory pointer layout.size bytes
+
+  -- What a local that points to its variable holds.
+  pub record Points (held : Held) (memory : Memory) (x : Variable) (ty : Types.Ty) (value : Value)
+      : Type 0 where
+    pub pointer : Pointer
+    pub id : ℕ
+    pub is_pointer : ptr pointer ≡ value
+    pub has_id : block_id pointer ≡ some id
+    pub is_late : length s.first ≤ id
+    pub is_made : id < length memory
+    pub encodes : (it : Constant) → held_by held x ≡ some it → Encodes it ty memory pointer
+
+  still_encodes :
+      {it : Constant} {ty : Types.Ty} {memory later : Memory} {pointer : Pointer}
+      (was : Encodes it ty memory pointer)
+      → Stores later pointer was.layout.size was.bytes
+      → Encodes it ty later pointer
+  still_encodes was stores = record {
+    value = was.value;
+    own = was.own;
+    layout = was.layout;
+    nans = was.nans;
+    bytes = was.bytes;
+    stands = was.stands;
+    has_type = was.has_type;
+    has_layout = was.has_layout;
+    encodes = was.encodes;
+    stores = stores;
+  }
+
+  still_points :
+      {held now : Held} {memory later : Memory} {x : Variable} {ty : Types.Ty} {value : Value}
+      (was : Points held memory x ty value)
+      → was.id < length later
+      → ((it : Constant) → held_by now x ≡ some it → Encodes it ty later was.pointer)
+      → Points now later x ty value
+  still_points was is_made encodes = record {
+    pointer = was.pointer;
+    id = was.id;
+    is_pointer = was.is_pointer;
+    has_id = was.has_id;
+    is_late = was.is_late;
+    is_made = is_made;
+    encodes = encodes;
+  }
+
+  abbrev pub AreApart : Locals → Type 0
+  AreApart locals =
+      (x y : Variable) (a b : Types.Ty) (p q : Pointer) (id : ℕ)
+      → IsSlot x a
+      → IsSlot y b
+      → locals (at x) ≡ some (ptr p)
+      → locals (at y) ≡ some (ptr q)
+      → block_id p ≡ some id
+      → block_id q ≡ some id
+      → x ≡ y
+
+  abbrev pub AreSet : (Full : Place → Type 0) → Locals → Type 0
+  AreSet Full locals =
+      (flag : ℕ) (place : Place) (value : Value)
+      → get_elem? s.f.flagged flag ≡ some place
+      → locals (at (variable_count + flag)) ≡ some value
+      → (bool false ≡ value) ⊎ Full place
+
+  -- Only the flags of `Full` places may be set.
+  pub record Agrees (Full : Place → Type 0) (held : Held) (locals : Locals) (memory : Memory)
+      : Type 0 where
+    pub kept : Kept s.first memory
+    pub count : length held ≡ variable_count
+    pub in_locals : (x : Variable) (it : Constant) (value : Value)
+        → IsLocal x
+        → held_by held x ≡ some it
+        → locals (at x) ≡ some value
+        → Stands it value
+    pub in_slots : (x : Variable) (ty : Types.Ty) (value : Value)
+        → IsSlot x ty
+        → locals (at x) ≡ some value
+        → Points held memory x ty value
+    pub apart : AreApart locals
+    pub flags : AreSet Full locals
+
+  mod _ {Full : Place → Type 0} {held : Held} {locals : Locals} {memory : Memory}
+      (old : Agrees Full held locals memory) where
+    pub with_flags : {Now : Place → Type 0} (new : Locals)
+        → ((x : Variable) → x < variable_count → new (at x) ≡ locals (at x))
+        → AreSet Now new
+        → Agrees Now held new memory
+    with_flags new same flags = record {
+      kept = old.kept;
+      count = old.count;
+      in_locals = λ x it value is_local holds has.
+          old.in_locals x it value is_local holds
+            (sym (same x (local_is_declared x is_local)) ∙ has);
+      in_slots = λ x ty value slot has.
+          old.in_slots x ty value slot (sym (same x (typed_is_declared x ty slot.has_type)) ∙ has);
+      apart = λ x y a b p q id first second has_p has_q.
+          old.apart x y a b p q id first second
+            (sym (same x (typed_is_declared x a first.has_type)) ∙ has_p)
+            (sym (same y (typed_is_declared y b second.has_type)) ∙ has_q);
+      flags = flags;
+    }
+
+    pub with_scratch : (local : Mir.Local) (value : Value)
+        → variable_count + length s.f.flagged ≤ local
+        → Agrees Full held (update locals local value) memory
+    with_scratch local value past =
+        with_flags _ (λ x below. not_updated locals local (at x) value (omega only (below, past)))
+          λ flag place its found has.
+            let below = is_below s.f.flagged flag found in
+            old.flags flag place its found
+              (sym (not_updated locals local _ value (omega only (below, past))) ∙ has)
+
+    pub with_less : (later : Held)
+        → length later ≡ length held
+        → ((x : Variable) (it : Constant) → held_by later x ≡ some it → held_by held x ≡ some it)
+        → Agrees Full later locals memory
+    with_less _ count was = record {
+      kept = old.kept;
+      apart = old.apart;
+      flags = old.flags;
+      count = count ∙ old.count;
+      in_locals = λ x it value is_local holds. old.in_locals x it value is_local (was x it holds);
+      in_slots = λ x ty value slot has.
+          let points = old.in_slots x ty value slot has in
+          still_points points points.is_made λ it holds. points.encodes it (was x it holds);
+    }
+
+    pub without_value : (x : Variable) → Agrees Full (set held x none) locals memory
+    without_value x = with_less _ (length-set held x none) λ y it holds.
+        elim (held_after_set held x y none it holds) [
+          | inl (_, never) ↦ absurd (not_none never)
+          | inr (_, was) ↦ was
+        ]
+
+    flags_stay : (x : Variable) (value : Value)
+        → x < variable_count
+        → AreSet Full (update locals (at x) value)
+    flags_stay x value below flag place its found has =
+        old.flags flag place its found
+          (sym (not_updated locals (at x) _ value (omega only below)) ∙ has)
+
+    pub with_local : (x : Variable) (it : Constant) (value : Value)
+        → IsLocal x
+        → Stands it value
+        → Agrees Full (set held x (some it)) (update locals (at x) value) memory
+    with_local x it value is_local stands =
+        let other : (y : Variable) (ty : Types.Ty) → IsSlot y ty → ¬ (y ≡ x) =
+          λ y ty slot same. cc only (is_local, slot.in_memory, same) in
+        let stays = λ (y : Variable) (differs : ¬ (y ≡ x)).
+          sym (not_updated locals (at x) (at y) value (omega only differs)) in
+        record {
+          kept = old.kept;
+          count = length-set held x (some it) ∙ old.count;
+          in_locals = λ y its found y_is_local holds has.
+              elim (held_after_set held x y (some it) its holds) [
+                | inl (same, is) ↦
+                    let is_value : value ≡ found =
+                      same_found (updated locals (at x) value) (rw same at has) in
+                    subst (Stands its) is_value (subst (λ c. Stands c value) (same_some is) stands)
+                | inr (differs, was) ↦
+                    old.in_locals y its found y_is_local was (stays y differs ∙ has)
+              ];
+          in_slots = λ y ty found slot has.
+              let points = old.in_slots y ty found slot (stays y (other y ty slot) ∙ has) in
+              still_points points points.is_made λ its holds.
+                elim (held_after_set held x y (some it) its holds) [
+                  | inl (same, _) ↦ absurd (other y ty slot same)
+                  | inr (_, was) ↦ points.encodes its was
+                ];
+          apart = λ y z a b p q id first second has_p has_q.
+              old.apart y z a b p q id first second (stays y (other y a first) ∙ has_p)
+                (stays z (other z b second) ∙ has_q);
+          flags = flags_stay x value (local_is_declared x is_local);
+        }
+
+    -- One block on the stack changes. `next` says what each variable in memory then has.
+    with_change :
+        {later : Memory} {pointer : Pointer} {size : ℕ} {New : (old new : Block) → Type 0}
+        (change : Changes memory pointer size later New) (now : Held)
+        → length s.first ≤ change.id
+        → length now ≡ length held
+        → ((x : Variable) (it : Constant)
+            → IsLocal x
+            → held_by now x ≡ some it
+            → held_by held x ≡ some it)
+        → ((x : Variable) (ty : Types.Ty) (value : Value)
+            → IsSlot x ty
+            → locals (at x) ≡ some value
+            → (points : Points held memory x ty value) (it : Constant) → held_by now x ≡ some it
+            → Encodes it ty later points.pointer)
+        → Agrees Full now locals later
+    with_change change _ is_late count was next = record {
+      kept = kept_by_change s.first change is_late old.kept;
+      count = count ∙ old.count;
+      in_locals =
+          λ x it value is_local holds. old.in_locals x it value is_local (was x it is_local holds);
+      in_slots = λ x ty value slot has.
+          let points = old.in_slots x ty value slot has in
+          still_points points
+            (omega only
+              (points.is_made, ap length change.is_set, length-set memory change.id change.new))
+            (next x ty value slot has points);
+      apart = old.apart;
+      flags = old.flags;
+    }
+
+    pub with_freed :
+        {later : Memory} {pointer : Pointer} {size : ℕ}
+        (change : Changes memory pointer size later λ old new. new.contents ≡ old.contents)
+        → length s.first ≤ change.id
+        → Agrees Full held locals later
+    with_freed change is_late =
+        with_change change held is_late refl (λ _ _ _ holds. holds)
+          λ _ _ _ _ _ points it holds.
+            let was = points.encodes it holds in
+            still_encodes was (still_stores change _ _ _ (λ _. change.is_new) was.stores)
+
+    mod _ (x : Variable) (ty : Types.Ty) (slot : IsSlot x ty) (pointer : Pointer)
+        (has_pointer : locals (at x) ≡ some (ptr pointer)) (it : Constant) where
+      is_own : (y : Variable) (its : Types.Ty) (value : Value) {later : Memory}
+          → IsSlot y its
+          → locals (at y) ≡ some value
+          → (points : Points held memory y its value) → y ≡ x
+          → Encodes it ty later pointer
+          → Encodes it its later points.pointer
+      is_own y its value {later} other has points same encodes =
+          let same_type : ty ≡ its = same_found slot.has_type (rw same at other.has_type) in
+          let same_value : ptr pointer ≡ value = same_found has_pointer (rw same at has) in
+          let same_pointer : pointer ≡ points.pointer = cc only (same_value, points.is_pointer) in
+          subst (Encodes it its later) same_pointer
+            (subst (λ a. Encodes it a later pointer) same_type encodes)
+
+      not_local : (y : Variable) (its : Constant)
+          → IsLocal y
+          → held_by (set held x (some it)) y ≡ some its
+          → held_by held y ≡ some its
+      not_local y its is_local holds = elim (held_after_set held x y (some it) its holds) [
+        | inl (same, _) ↦ absurd (cc only (is_local, slot.in_memory, same))
+        | inr (_, was) ↦ was
+      ]
+
+      pub with_stored :
+          {later : Memory} {size : ℕ} (bytes : Bytes)
+          (change : Changes memory pointer size later (IsWritten memory pointer size bytes))
+          → Encodes it ty later pointer
+          → Agrees Full (set held x (some it)) locals later
+      with_stored {later} _ change encodes =
+          let own = old.in_slots x ty _ slot has_pointer in
+          let same_pointer : own.pointer ≡ pointer = cc only own.is_pointer in
+          let same_id : own.id ≡ change.id =
+            same_found (rw same_pointer at own.has_id) change.is_in.0 in
+          with_change change _ (omega only (own.is_late, same_id)) (length-set held x (some it))
+            not_local
+            λ y its value other has points found holds.
+              elim (held_after_set held x y (some it) found holds) [
+                | inl (same, is) ↦
+                    subst (λ c. Encodes c its later points.pointer) (same_some is)
+                      (is_own y its value other has points same encodes)
+                | inr (differs, was_held) ↦
+                    let was = points.encodes found was_held in
+                    still_encodes was (
+                      still_stores change _ _ _
+                        (λ clash. absurd (differs (
+                            old.apart y x its ty points.pointer pointer change.id other slot
+                              (has ∙ ap some (sym points.is_pointer)) has_pointer clash
+                              change.is_in.0)))
+                        was.stores)
+              ]
+
+      -- A value of no bytes.
+      pub with_nothing_stored :
+          Encodes it ty memory pointer → Agrees Full (set held x (some it)) locals memory
+      with_nothing_stored encodes = record {
+        kept = old.kept;
+        apart = old.apart;
+        flags = old.flags;
+        count = length-set held x (some it) ∙ old.count;
+        in_locals = λ y its value is_local holds.
+            old.in_locals y its value is_local (not_local y its is_local holds);
+        in_slots = λ y its value other has.
+            let points = old.in_slots y its value other has in
+            still_points points points.is_made λ found holds.
+              elim (held_after_set held x y (some it) found holds) [
+                | inl (same, is) ↦
+                    subst (λ c. Encodes c its memory points.pointer) (same_some is)
+                      (is_own y its value other has points same encodes)
+                | inr (_, was) ↦ points.encodes found was
+              ];
+      }
+
+    pub with_slot : (x : Variable) (ty : Types.Ty) (new : Block) (address : ℕ)
+        → IsSlot x ty
+        → held_by held x ≡ none
+        → new.kind ≡ stack
+        → let made = ptr (pointer_into (length memory) address) in
+          Agrees Full held (update locals (at x) made) (memory ++ [ new ])
+    with_slot x ty new address slot is_empty is_stack =
+        let pointer = pointer_into (length memory) address in
+        let stays = λ (y : Variable) (differs : ¬ (y ≡ x)).
+          sym (not_updated locals (at x) (at y) (ptr pointer) (omega only differs)) in
+        let is_new : (y : Variable) (value : Value)
+            → y ≡ x
+            → update locals (at x) (ptr pointer) (at y) ≡ some value
+            → ptr pointer ≡ value =
+          λ y value same has. same_found (updated locals (at x) (ptr pointer)) (rw same at has) in
+        let not_both : (y z : Variable) (b : Types.Ty) (p q : Pointer) (id : ℕ)
+            → y ≡ x
+            → ¬ (z ≡ x)
+            → IsSlot z b
+            → update locals (at x) (ptr pointer) (at y) ≡ some (ptr p)
+            → update locals (at x) (ptr pointer) (at z) ≡ some (ptr q)
+            → block_id p ≡ some id
+            → ¬ (block_id q ≡ some id) =
+          λ y z b p q id same differs other has_p has_q of_p of_q.
+            let points = old.in_slots z b _ other (stays z differs ∙ has_q) in
+            let is_p : pointer ≡ p = cc only (is_new y _ same has_p) in
+            let is_q : points.pointer ≡ q = cc only points.is_pointer in
+            let last : length memory ≡ id = same_some (rw (← is_p) at of_p) in
+            let earlier : points.id ≡ id = same_found (rw is_q at points.has_id) of_q in
+            omega only (last, earlier, points.is_made) in
+        record {
+          kept = kept_by_new s.first memory new is_stack old.kept;
+          count = old.count;
+          in_locals = λ y it value is_local holds has.
+              old.in_locals y it value is_local holds
+                (stays y (λ same. cc only (is_local, slot.in_memory, same)) ∙ has);
+          in_slots = λ y its value other has. elim (same_or_not y x) [
+            | inl same ↦ record {
+              pointer = pointer;
+              id = length memory;
+              is_pointer = is_new y value same has;
+              has_id = refl;
+              is_late = omega only (ap length old.kept.is, length-append s.first old.kept.more);
+              is_made = omega only (length_next memory new);
+              encodes = λ it holds. absurd (not_none (sym is_empty ∙ rw same at holds));
+            }
+            | inr differs ↦
+                let points = old.in_slots y its value other (stays y differs ∙ has) in
+                still_points points (omega only (points.is_made, length_next memory new))
+                  λ it holds.
+                    let was = points.encodes it holds in
+                    still_encodes was (
+                      stores_before memory new points.pointer points.id _ _ points.has_id
+                        points.is_made was.stores)
+          ];
+          apart = λ y z a b p q id first second has_p has_q of_p of_q. elim (same_or_not y x) [
+            | inl y_is ↦ elim (same_or_not z x) [
+              | inl z_is ↦ y_is ∙ sym z_is
+              | inr z_differs ↦
+                  absurd (not_both y z b p q id y_is z_differs second has_p has_q of_p of_q)
+            ]
+            | inr y_differs ↦ elim (same_or_not z x) [
+              | inl z_is ↦ absurd (not_both z y a q p id z_is y_differs first has_q has_p of_q of_p)
+              | inr z_differs ↦
+                  old.apart y z a b p q id first second (stays y y_differs ∙ has_p)
+                    (stays z z_differs ∙ has_q) of_p of_q
+            ]
+          ];
+          flags = flags_stay x _ (typed_is_declared x ty slot.has_type);
+        }

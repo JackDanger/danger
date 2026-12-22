@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that adds an offset from a table to a base register.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, add_with, compute, set_register, source_access, source_word, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Alu, Imul, Mem, R8, Rbp, Rcx, Rdi, Rdx, Reg, Register, Rsi, Source
+from Rattle.x64_refinement.specs.Internal.Codegen use size_in
+from Rattle.x64_refinement.specs.Internal.Forms use
+    Form, elements_form, form_of, named_form, term_form
+from Rattle.x64_refinement.specs.Internal.Frame use below
+from Rattle.x64_refinement.specs.Internal.Place use AddField, AddOffset, AddPath
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayAccess, assuming, go, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Paths use
+    has_element, no_steps, of_element, one_field, one_step
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsLaidOut, own_table_of, reading_layout, reads_below, run_in_slot, same_declarations,
+    seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_load_type
+from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use HasForm
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use TermIndex, TypeId
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, instance_of, lookup, variants_of
+from RattleLists.Cases use same_found
+from RattleMachine.Thread use Computation
+use RattleTables.Metadata
+use RattleTables.Requests
+from RattleTables.Requests use FieldPath, field_in, offset_request
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsBase : Register → Type 0
+IsBase r = (r ≡ Rsi) ⊎ (r ≡ Rdi)
+
+-- A base register is none of the others that this code uses.
+pub record IsApart (r : Register) : Type 0 where
+  pub from_frame : (word : ℕ) (s : Core) → kept (set_register r word s) ≡ kept s
+  pub from_rcx : (word : ℕ) (s : Core) → (set_register Rcx word s).register r ≡ s.register r
+  pub from_rdx : (word : ℕ) (s : Core) → (set_register Rdx word s).register r ≡ s.register r
+  pub from_table : (word : ℕ) (s : Core) → (set_register R8 word s).register r ≡ s.register r
+  pub from_rbp : ¬ (r ≡ Rbp)
+
+pub base_is_apart : (r : Register) → IsBase r → IsApart r
+base_is_apart r (inl same) = subst⁻¹ IsApart same (record {
+  from_frame = λ _ _. refl;
+  from_rcx = λ _ _. refl;
+  from_rdx = λ _ _. refl;
+  from_table = λ _ _. refl;
+  from_rbp = λ is_rbp. cc only is_rbp;
+})
+base_is_apart r (inr same) = subst⁻¹ IsApart same (record {
+  from_frame = λ _ _. refl;
+  from_rcx = λ _ _. refl;
+  from_rdx = λ _ _. refl;
+  from_table = λ _ _. refl;
+  from_rbp = λ is_rbp. cc only is_rbp;
+})
+
+member_word :
+    {declarations : Declarations} {word : ℕ → Option ℕ} {table : ℕ} (id : TypeId)
+    (arguments : GenericArgs) (index : ℕ) (it : ℕ × Concrete)
+    → Metadata.HasLayout declarations word table (instance_of id arguments)
+    → field_in declarations (instance_of id arguments) 0 index ≡ some it
+    → word (table - (48 + 8 * index)) ≡ some it.0
+member_word {declarations} {word} id arguments index it words found =
+    let ty = instance_of id arguments in
+    let (shape, has_shape, first) = bind_found (shape_of declarations ty) _ found in
+    let (field, has_field, second) =
+      bind_found (bind (get_elem? shape.variants 0) λ fields. get_elem? fields index) _ first in
+    let (types, has_types, third) =
+      bind_found (bind (variants_of declarations ty) λ variants. get_elem? variants 0) _ second in
+    let (own, _, same) = bind_found (get_elem? types index) _ third in
+    let (_, has_variants, _) = bind_found (variants_of declarations ty) _ has_types in
+    let (definition, is_declared, _) = bind_found (declarations.types id) _ has_variants in
+    let is_first : Metadata.first_field definition.variants 0 ≡ 0 =
+      elim definition.variants as (λ variants. Metadata.first_field variants 0 ≡ 0) [
+        | [] ↦ refl
+        | _ ∷ _ ↦ refl
+      ] in
+    ap word (omega only is_first)
+    ∙ (words.members definition shape is_declared has_shape).offsets 0 index field has_field
+    ∙ ap (λ (one : ℕ × Concrete). some one.0) (some-injective (field.offset, own) it same)
+
+pub has_form :
+    {linked : Linked} (this : Activation linked) (term : TermIndex) (form : Form) (ty : Concrete)
+    → term_form this.plan.f.generics term ≡ some form
+    → lookup this.environment term ≡ some ty
+    → HasForm (some form) ty
+has_form this term form ty is_form has_value =
+    let count = this.plan.f.generics.parameter_count in
+    let given = λ (is_parameter : Bool).
+      cond is_parameter none (bind (get_elem? this.plan.f.generics.terms (term - count)) form_of) in
+    by_test (ltb term count) (λ holds. absurd (none-ne-some form (sym (ap given holds) ∙ is_form)))
+      λ fails.
+        let (it, is_at, same) =
+          bind_found (get_elem? this.plan.f.generics.terms (term - count)) form_of
+            (sym (ap given fails) ∙ is_form) in
+        subst (λ found. HasForm found ty) same
+          (this.is_part.has_form term ty (term - count) it (grind_qf only fails) is_at has_value)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (to : ℕ) (s : Core) (base : Register) where
+  abbrev pub TakesSum : (offset : ℕ) → Type 0
+  TakesSum offset =
+      (t : Core)
+      → kept t ≡ kept s
+      → t.register base ≡ wrap (s.register base + offset)
+      → At aim tree h to t
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (to : ℕ) (s : Core) (base : Register) (is_base : IsBase base) where
+  run_add : {from : ℕ} (t : Core) (source : Source) (offset : ℕ)
+      → Is (Alu Add base source) at from to
+      → (kept t ≡ kept s) × (t.register base ≡ s.register base)
+      → MayAccess this h (source_access source t)
+      → wrap (source_word source t) ≡ wrap offset
+      → TakesSum at aim tree h to s base offset
+      → At aim tree h from t
+  run_add t source _ code (is_kept, has_base) may_read has_word rest =
+      let total = wrap (t.register base + source_word source t + 0) in
+      go code tt may_read refl (
+        rest (add_with base (source_word source t) 0 t)
+          ((base_is_apart base is_base).from_frame total t ∙ is_kept)
+          (omega only (set_register-same base total t, has_base, has_word)))
+
+  -- Adds a number of values of the table's type.
+  pub run_add_values : {from : ℕ} (table count : ℕ) (ty : Concrete) (layout : Layout)
+      → (Is (Imul Rcx (Mem (size_in R8))) ▹ Is (Alu Add base (Reg Rcx))) at from to
+      → IsLaidOut this h.shared table ty
+      → layout_of (the_declarations this) ty ≡ some layout
+      → TakesSum at aim tree h to s base (count * layout.size)
+      → At aim tree h from (set_register Rcx count (set_register R8 table s))
+  run_add_values table count ty layout code is_laid_out has_layout rest =
+      let apart = base_is_apart base is_base in
+      let t = set_register Rcx count (set_register R8 table s) in
+      reading_layout {this = this} {h = h} {s = t} R8 ty is_laid_out λ shows.
+        let product = wrap (count * source_word (Mem (size_in R8)) t) in
+        let same =
+          ap (λ size. count * size)
+            (shows.size.has_word
+              ∙ ap (λ (it : Layout). it.size) (same_found shows.has_layout has_layout)) in
+        go code.first tt shows.size.can_read refl (
+          run_add (compute Rcx product t) (Reg Rcx) (count * layout.size) code.rest (refl,
+              apart.from_rcx product t
+                ∙ apart.from_rcx count (set_register R8 table s)
+                ∙ apart.from_table table s)
+            tt (omega only same) rest)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) (base : Register) (is_base : IsBase base)
+    (term : TermIndex) (ty : Concrete) (has_value : lookup this.environment term ≡ some ty) where
+  run_add_path : (path : FieldPath) (last : ℕ × Concrete)
+      → AddPath this.plan base term path at from to
+      → Requests.along (the_declarations this) path ty ≡ some last
+      → TakesSum at aim tree h to s base last.0
+      → At aim tree h from s
+  run_add_path path last code found rest = assuming λ well_formed _.
+      run_in_slot at to (own_table_of h s ready well_formed) R8 (offset_request term path)
+        (λ word. Is (Alu Add base (Mem word))) code
+        λ _ table _ word adds reads answers.
+          run_add at to s base is_base (set_register R8 table s) (Mem word) last.0 adds
+            (refl, (base_is_apart base is_base).from_table table s) reads.can_read
+            (ap wrap (
+              reads.has_word
+              ∙ answers ty has_value last
+                  (ap (λ it. Requests.along it path ty) (same_declarations this) ∙ found)))
+            rest
+
+  pub run_add_field : (variant index : ℕ) (last : ℕ × Concrete)
+      → AddField this.plan base term variant index at from to
+      → Requests.along (the_declarations this) [ (variant, index) ] ty ≡ some last
+      → TakesSum at aim tree h to s base last.0
+      → At aim tree h from s
+  run_add_field variant index last (inl code) found rest =
+      run_add_path [ (variant, index) ] last code found rest
+  run_add_field variant index last (inr (inl code)) found rest =
+      let (exists, is_field) = one_field (the_declarations this) ty variant index last found in
+      let (id, arguments, is_named) = has_form this term named_form ty code.fact.0 has_value in
+      run_load_type at code.code.middle ready R8 term [] ty (0, ty) code.code.first has_value
+        (no_steps (the_declarations this) ty exists)
+        λ table it. seeing_cache λ cache. assuming λ _ words.
+          let t = set_register R8 table s in
+          let reads = reads_below {this = this} {h = h} t cache R8 (48 + 8 * index) last.0 words (
+            member_word id arguments index last
+              (subst (Metadata.HasLayout (the_declarations this) h.shared.tables.view.word table)
+                is_named it.words)
+              ((λ i. field_in (the_declarations this) (sym is_named i) (sym code.fact.1 i) index)
+                ∙ is_field)) in
+          run_add at to s base is_base t (Mem (below R8 (48 + 8 * index))) last.0 code.code.rest
+            (refl, (base_is_apart base is_base).from_table table s) reads.can_read
+            (ap wrap reads.has_word) rest
+  run_add_field variant index last (inr (inr code)) found rest =
+      let (exists, is_field) = one_field (the_declarations this) ty variant index last found in
+      let (element, count, is_array) = has_form this term elements_form ty code.fact.0 has_value in
+      let (layout, has_layout, has_offset) =
+        of_element (the_declarations this) ty element count variant index last is_array is_field in
+      run_load_type at code.code.middle ready R8 term [ (0, 0) ] ty (0, element) code.code.first
+        has_value
+        (one_step (the_declarations this) ty 0 0 (0, element) (exists,
+            has_element (the_declarations this) ty element count 0 0 is_array
+              (ap is_some has_layout) (omega only))
+          (ap is_some has_layout))
+        λ table it. run_load_word at _ Rcx index code.code.rest.first code.fact.1 (
+          run_add_values at to s base is_base table index element layout code.code.rest.rest it
+            has_layout (subst⁻¹ (TakesSum at aim tree h to s base) has_offset rest))
+
+  pub run_add_offset : (path : FieldPath) (last : ℕ × Concrete)
+      → AddOffset this.plan base term path at from to
+      → Requests.along (the_declarations this) path ty ≡ some last
+      → TakesSum at aim tree h to s base last.0
+      → At aim tree h from s
+  run_add_offset [] = run_add_path []
+  run_add_offset [ one ] = run_add_field one.0 one.1
+  run_add_offset (first ∷ second ∷ rest) = run_add_path (first ∷ second ∷ rest)

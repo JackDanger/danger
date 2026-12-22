@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `readv`, `writev` and their forms with an offset mean for MIR. Their operands are a
+-- descriptor, a pointer to a list of buffers, that list's length and any options. A request shows the
+-- descriptor, the length, the options and then each buffer's size.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Bytes, from_offset, read_digits, read_provenance
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLinux.Translation use no_load
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev pub list_at : Pointer → (count : ℕ) → Buffer
+list_at start count = record { start = start; size = 16 * count }
+
+abbrev pub pointer_in : Bytes → Option Pointer
+pointer_in bytes = do
+  address ← read_digits 8 bytes
+  some (record { address = address; provenance = read_provenance 8 bytes })
+
+-- Each item is a pointer and then a size.
+abbrev pub buffers_in : (count : ℕ) (list : Bytes) → Option (List Buffer)
+buffers_in zero _ = some []
+buffers_in (suc count) list = do
+  start ← pointer_in list
+  size ← read_digits 8 (from_offset 8 list)
+  rest ← buffers_in count (from_offset 16 list)
+  some (record { start = start; size = size } ∷ rest)
+
+abbrev pub is_before : Buffer → Buffer → Bool
+is_before a b = leb (a.start.address + a.size) b.start.address
+
+-- An empty buffer starts at 0 or 1, since Linux checks its address and MIR may put a block anywhere.
+-- Buffers may overlap, but none may fill the list.
+abbrev pub may_list : (fills : Bool) (list it : Buffer) → Bool
+may_list fills list it =
+    (ltb 0 it.size || leb it.start.address 1)
+    && (not fills || is_before list it || is_before it list)
+
+pub data Position : Type 0 where
+  at_cursor at_offset with_flags : Position
+
+-- With an offset of -1 and no flags, `pwritev2` is just `writev`. That form is kept for `report`.
+abbrev pub is_reserved : (fills : Bool) (offset flags : ℕ) → Bool
+is_reserved fills offset flags = not fills && eqb offset 0xffff_ffff_ffff_ffff && eqb flags 0
+
+-- The zero is an offset's upper half, which only 32-bit Linux uses. The flags are Linux 6.18's.
+abbrev pub options_in : (fills : Bool) → Position → List Value → Option (List ℕ)
+options_in _ at_cursor [] = some []
+options_in _ at_offset [ int u64 (pos offset) ] = some [ offset ]
+options_in fills with_flags [ int u64 (pos offset), int u64 (pos zero), int u32 (pos flags) ] =
+    only_if (ltb flags 0x200 && not (is_reserved fills offset flags)) [ offset, 0, flags ]
+options_in _ _ _ = none
+
+abbrev pub list_footprint : (fills : Bool) (descriptor : ℕ)
+    → Pointer
+    → (count : ℕ) (options : List ℕ) (list : Bytes) → Option Footprint
+list_footprint fills descriptor start count options list = do
+  buffers ← buffers_in count list
+  only_if (leb count 1024 && all (may_list fills (list_at start count)) buffers) (record {
+    arguments = descriptor ∷ count ∷ options ++ map (λ (it : Buffer). it.size) buffers;
+    sent = cond fills [] buffers;
+    filled = cond fills buffers [];
+  })
+
+abbrev pub vectored_footprint :
+    (fills : Bool) → Position → (list : Bytes) → List Value → Option Footprint
+vectored_footprint fills position list
+      (int u32 (pos descriptor) ∷ ptr start ∷ int u64 (pos count) ∷ rest) =
+    do
+      options ← options_in fills position rest
+      list_footprint fills descriptor start count options list
+vectored_footprint _ _ _ _ = none
+
+abbrev pub sizes_in : (arguments : List ℕ) → List ℕ
+sizes_in arguments = drop (length arguments - get_or arguments 1 0) arguments
+
+-- A success has used that many bytes, and all of each buffer before any of the next.
+abbrev pub has_used : (count : ℕ) (sizes : List ℕ) (contents : List (List ℕ)) → Bool
+has_used count [] _ = eqb count 0
+has_used count (size ∷ sizes) contents =
+    leb (min count size) (length (get_or contents 0 []))
+    && has_used (count - size) sizes (drop 1 contents)
+
+abbrev pub vectored : (fills : Bool) → Position → SystemCall
+vectored fills position = record {
+  header = λ _. no_load;
+  list = λ _. elim [ _ ∷ ptr start ∷ int _ (pos count) ∷ _ ↦ list_at start count | _ ↦ no_load ];
+  footprint = λ _. vectored_footprint fills position;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. elim call.result [
+    | pos count ↦
+        has_used count (sizes_in call.request.arguments)
+          (cond fills call.received call.request.sent)
+    | negsuc error ↦ ltb error 4095
+  ];
+  can_answer = λ _ _. (negsuc 0, refl, refl);
+}

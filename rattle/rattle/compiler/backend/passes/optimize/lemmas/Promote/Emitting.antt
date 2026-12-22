@@ -1,0 +1,336 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for what the pass writes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as Packed
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use next_text, writes_inside
+from Rattle.mir_optimizer.specs.Lemmas.Lists use after_push, before_push, in_range_at, mapped_at
+from Rattle.mir_optimizer.specs.Promote.Checking use IsChecked
+from Rattle.mir_optimizer.specs.Promote.Emitting use
+    Adds, BodyPromoted, Declares, Emits, EmitsArms, HasLocals, IsPromotion, IsStart, IsStorageCode,
+    StayLaid, rules_of
+from Rattle.mir_optimizer.specs.Promote.Plans use
+    Below, Has, HasLayout, IsPlanned, IsRight, part_in, plan_of
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsLeaf, Rewrites, RewritesArms, RewritesStatement, new_storage, rewrite_arm, rewrite_block,
+    rewrite_cond, rewrite_leaf, rewrite_loop, rewrite_next, rewrite_nothing, rewrite_otherwise,
+    rewrite_storage, rewrite_switch
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    Writes, new_cond, new_switch, numbered_arms, text, texts
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromotePlan use Plan as Table
+from Rattle.mir_optimizer.types use passes-promote-plan-Part as Node, writer-Writer as Writer
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use all, find, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Local, Operand, Statement, Ty, local_types, skip, ◌⨾◌
+from RattleLists.Cases use by_test
+from RattleLists.Elements use is_below
+use RattleMirOptimizer.Promote
+from RattleMirOptimizer.Promote.Parts use NewLocals, arm_for
+from RattlePlans.Code use
+    ArmReplaced, Gathered, LeafCode, Replaced, Replaces, Scattered, StorageCode
+from RattlePlans.Plan use IsOrderly, IsReady, Plan, local_type, pieces, use_in
+from RattlePlans.Proofs.Bodies use body_promotes
+from RattlePlans.Proofs.Emission use counted_arms
+from RattlePlans.Proofs.Trees use is_laid_out, promotion
+from native.Bool use eqb
+from native.List use get_elem?, get_elem? as slice_get, length, length-append, length-map
+from std.Bool use Bool, cond, false, true
+from std.List use List as Items, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as Maybe, none, none as None, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  get_pushed : (list : Items A) (j : ℕ) (a : A)
+      → get_elem? (list ++ [ a ]) j ≡ cond (eqb j (length list)) (some a) (get_elem? list j)
+  get_pushed [] zero _ = refl
+  get_pushed [] (suc _) _ = grind_qf
+  get_pushed (_ ∷ _) zero _ = grind_qf
+  get_pushed (_ ∷ rest) (suc j) a = grind_qf (get_pushed rest j a)
+
+  all_by_index : (test : A → Bool) (list : Items A)
+      → ((i : ℕ) (a : A) → get_elem? list i ≡ some a → test a ≡ true)
+      → all test list ≡ true
+  all_by_index _ [] _ = refl
+  all_by_index test (first ∷ rest) each =
+      rw (each 0 first refl) (all_by_index test rest λ i. each (suc i))
+
+pub declares_pushed : (old : Items Written) (ty : Written) {new : Items Written} {local : Local}
+    → new ≡ old ++ [ ty ]
+    → local ≡ length old
+    → (length new ≡ suc local)
+      × ((frame : NewLocals)
+          → Declares frame new
+          → Declares frame old × (get_elem? frame.types local ≡ some (ty_of ty)))
+declares_pushed old ty e is = (omega only (is, ap length e, length-append old [ ty ]),
+    λ frame declares. rw is (
+      before_push old ty (λ i (it : Written). get_elem? frame.types i ≡ some (ty_of it)) e
+        declares))
+
+mod _ (plan : Table) where
+  pub laid_pushed : (old : Items Written) (ty : Written) {new : Items Written}
+      → new ≡ old ++ [ ty ]
+      → ((c : Context) → IsRight plan c → HasLayout c ty)
+      → StayLaid plan old new
+  laid_pushed old ty pushed laid before = λ c right local _ own late found.
+      after_push old ty (λ i it. length plan.roots ≤ i → HasLayout c it) pushed
+        (λ i it there more. before c right i (is_below old i {a = it} there) it more there)
+        (λ _. laid c right) local own found late
+
+  pub part_pushed : (old : Items Written) (id : ℕ) (part : Node) {new : Items Written}
+      → Has plan id
+      → part ≡ part_in plan id
+      → new ≡ old ++ [ part.ty ]
+      → StayLaid plan old new
+  part_pushed old id part exists same pushed =
+      laid_pushed old part.ty pushed λ _ right. rw same (right.parts id exists).0
+
+  pub local_is_laid : (id : ℕ) (ty : Written)
+      → Has plan id
+      → ty_of ty ≡ local_type (plan_of plan) id
+      → (c : Context) → IsRight plan c
+      → HasLayout c ty
+  local_is_laid id _ exists same c right =
+      ap (λ it. is_some (type_layout c it)) same
+      ∙ by_test (eqb (pieces (plan_of plan) id) 0) (λ whole. rw whole (right.parts id exists).0)
+          λ split. rw split
+
+numbered_are_counted : (arms : Items Body) (key : ℕ) (last : Body)
+    → counted_arms key arms last ≡ numbered_arms key arms last
+numbered_are_counted [] _ _ = refl
+numbered_are_counted (first ∷ arms) key last =
+    ap (Syntax.arm [ key ] first) (numbered_are_counted arms (suc key) last)
+
+mod _ (old : Items Written) (P : NewLocals → ℕ → Body → Type 0) where
+  pub no_arms : EmitsArms old old [] 0 P
+  no_arms =
+      (refl, (omega, λ _ declares. (declares, λ _ code wrong. absurd (none-ne-some code wrong))))
+
+  pub one_arm :
+      (middle new : Items Written) (b c : Writer) (done now : Items Packed) (count : ℕ)
+      (Q : NewLocals → Body → Type 0)
+      → EmitsArms old middle (texts done) count P
+      → (text b ≡ skip) × (now ≡ done ++ [ c.body ])
+      → Emits middle new b c Q
+      → ((frame : NewLocals) (code : Body)
+          → length old ≤ length middle
+          → Q frame code
+          → P frame count code)
+      → EmitsArms old new (texts now) (count + 1) P
+  one_arm _ _ _ c done _ _ _ (many, (grown, earlier)) (opens, closes) (code, writes, (longer, last))
+        implies =
+      let arms = texts done in
+      rw (next_text done c.body closes (writes_inside code opens writes))
+        (omega only (many, length-append arms [ code ]), (omega only (grown, longer),
+          λ frame declares.
+            let (between, holds) = last frame declares in
+            let (first, each) = earlier frame between in
+            (first,
+              λ variant body found.
+                let which : ((length arms ≡ variant) × (code ≡ body))
+                    ⊎ (get_elem? arms variant ≡ some body) =
+                  grind_qf only (found, get_pushed arms variant code) in
+                elim which [
+                  | inl (p, q) ↦
+                      subst (P frame variant) q (
+                        subst (λ n. P frame n code) (sym many ∙ p) (implies frame code grown holds))
+                  | inr e ↦ each variant body e
+                ])))
+
+  pub all_arms :
+      (new : Items Written) (a b : Writer) (arms : Items Body) (done count tag : ℕ) (last : Body)
+      → EmitsArms old new arms done P
+      → done ≡ count
+      → Writes a b (Syntax.switch (Syntax.copy tag) (numbered_arms 0 arms last) ⨾ skip)
+      → (length arms ≡ count)
+        × Writes a b (Syntax.switch (Syntax.copy tag) (counted_arms 0 arms last) ⨾ skip)
+        × Adds old new λ frame.
+          (variant : ℕ) (code : Body) → get_elem? arms variant ≡ some code → P frame variant code
+  all_arms _ _ _ arms _ _ _ last (many, adds) e writes =
+      (many ∙ e, rw (numbered_are_counted arms 0 last) writes, adds)
+
+pub use_lower : (plan : Plan) (frame : NewLocals) (id floor : ℕ) (code : Body)
+    → frame.scratch ≤ floor
+    → ((target : Local)
+        → Gathered plan frame id floor target code
+        → Gathered plan frame id frame.scratch target code)
+      × ((source : Operand)
+          → Scattered plan frame id floor source code
+          → Scattered plan frame id frame.scratch source code)
+use_lower _ _ _ _ _ less =
+    (λ _ it. record {
+      out = λ depth lower site low. it.out depth lower site (omega only (low, less));
+    },
+      λ _ it. record {
+        out = λ depth lower site low. it.out depth lower site (omega only (low, less));
+      })
+
+mod _ (plan : Table) (frame : NewLocals) (planned : IsPlanned plan frame.context)
+    (scratch : frame.scratch ≡ length plan.roots + length plan.parts) where
+  leaf_replaced : (depth : ℕ) (leaf : Statement) (code : Body)
+      → IsLeaf depth leaf
+      → LeafCode (plan_of plan) frame leaf (use_in (plan_of plan) leaf) code
+      → Replaces (plan_of plan) frame leaf code
+  leaf_replaced _ (Syntax.block _) _ never _ = absurd never
+  leaf_replaced _ (Syntax.loop _) _ never _ = absurd never
+  leaf_replaced _ (Syntax.with_storage _ _ _) _ never _ = absurd never
+  leaf_replaced _ (Statement.cond _ _ _) _ never _ = absurd never
+  leaf_replaced _ (Syntax.switch _ _) _ never _ = absurd never
+  leaf_replaced _ _ _ _ it = it
+
+  storage_replaced : (pointer : Local) (ty : Ty) (first body : Body) (kept : ℕ × Written)
+      → IsStorageCode plan frame pointer ty first kept
+      → StorageCode
+          (plan_of plan)
+          frame pointer ty
+          ((plan_of plan).root pointer)
+          body
+          (new_storage kept (append first body))
+  storage_replaced pointer ty first body _ (same, typed, start) =
+      rw (same, typed) (by_root ((plan_of plan).root pointer) start)
+    where
+      by_root : (root : Maybe ℕ)
+          → IsStart plan frame root first
+          → StorageCode
+              (plan_of plan)
+              frame pointer ty root body
+              (Syntax.with_storage pointer ty (append first body) ⨾ skip)
+      by_root none nothing = rw nothing refl
+      by_root (some _) started = (first, started, refl)
+
+  mutual
+    replaced : {depth : ℕ} {old new : Body}
+        → Rewrites (rules_of plan frame) depth old new
+        → Replaced (plan_of plan) frame old new
+    replaced rewrite_nothing = refl
+    replaced (rewrite_next {written} {new} first rest) =
+        (written, new, replaces first, replaced rest, refl)
+
+    replaces : {depth : ℕ} {old : Statement} {code : Body}
+        → RewritesStatement (rules_of plan frame) depth old code
+        → Replaces (plan_of plan) frame old code
+    replaces (rewrite_leaf {depth} {s} {written} is_leaf it) =
+        leaf_replaced depth s written is_leaf (it scratch planned)
+    replaces (rewrite_block {new} inner) = (new, replaced inner, refl)
+    replaces (rewrite_loop {new} inner) = (new, replaced inner, refl)
+    replaces (rewrite_storage {x} {ty} {before} {new} {kept} it inner) =
+        (new, replaced inner, storage_replaced x ty before new kept (it planned))
+    replaces (rewrite_cond {new} {new'} e first second) =
+        (new, new', replaced first, replaced second, ap (λ test. new_cond test new new') e)
+    replaces (rewrite_switch {new} e arms) =
+        (new, arms_replaced arms, ap (λ test. new_switch test new) e)
+
+    arms_replaced : {depth : ℕ} {old new : Arms}
+        → RewritesArms (rules_of plan frame) depth old new
+        → (bits : ℕ) → ArmReplaced (plan_of plan) frame old bits (arm_for new bits)
+    arms_replaced (rewrite_arm {keys} {old} {new} {olds} {news} first rest) = λ bits.
+        let here = replaced first in
+        let later = arms_replaced rest bits in
+        let go : (b : Bool)
+            → is_some (find (eqb bits) keys) ≡ b
+            → ArmReplaced (plan_of plan) frame (Syntax.arm keys old olds) bits
+                (arm_for (Syntax.arm keys new news) bits) =
+          elim [ true ↦ λ e. rw e here | false ↦ λ e. rw e later ] in
+        go _ refl
+    arms_replaced (rewrite_otherwise inner) = λ _. replaced inner
+
+past_the_end : {A : Type 0} (items : Items A) (i : ℕ) → length items ≤ i → slice_get items i ≡ None
+past_the_end [] _ _ = refl
+past_the_end (_ ∷ _) zero late = absurd (omega only late)
+past_the_end (_ ∷ rest) (suc i) late = past_the_end rest i (omega only late)
+
+abbrev pub frame_of : Context → Table → Items Written → NewLocals
+frame_of c plan locals = record {
+  context = c;
+  types = map ty_of locals;
+  scratch = length plan.roots + length plan.parts;
+}
+
+pub plan_promotes : (c : Context) (plan : Table) (old middle new : Items Written) (body code : Body)
+    → IsChecked plan body
+    → IsPlanned plan c
+    → Below (length plan.parts) (IsOrderly (plan_of plan))
+    → HasLocals plan (length plan.parts) old middle
+    → Declares (frame_of c plan new) middle
+    → Rewrites (rules_of plan (frame_of c plan new)) 0 body code
+    → BodyPromoted c (map ty_of old) (map ty_of new) body code
+plan_promotes c plan old _ new _ code checked planned orderly (many, _, (_, adds)) declares
+      rewrites =
+    let frame = frame_of c plan new in
+    let (kept, locals) = adds frame declares in
+    let count : length (map ty_of old) ≡ length plan.roots = length-map old ty_of ∙ many in
+    let ready : IsReady (plan_of plan) frame = record {
+      parts = planned.0.parts;
+      roots = λ pointer.
+          let which : (pointer < length plan.roots) ⊎ (length plan.roots ≤ pointer) =
+            omega only many in
+          elim which [
+            | inl small ↦ planned.0.roots pointer small
+            | inr late ↦ λ id found.
+                absurd (none-ne-some id (rw (past_the_end plan.roots pointer late) at found))
+          ];
+      locals = locals;
+      scratch = refl;
+      solid = λ id exists needs. planned.2 id exists (grind_qf only needs);
+      orderly = orderly;
+    } in
+    record {
+      scratch = frame.scratch;
+      storage = (promotion (plan_of plan) frame (map ty_of old)).storage;
+      rewrite =
+          (is_laid_out (map ty_of old) ready count λ x small.
+              let found = in_range_at old x Written.Unit (omega only (small, count, many)) in
+              kept x _ found ∙ sym (mapped_at ty_of old x found),
+            body_promotes ready (map ty_of old) count code checked.1
+              (replaced plan frame planned refl rewrites));
+    }
+
+starts_with : {A : Type 0} (old new : Items A)
+    → ((i : ℕ) → i < length old → get_elem? new i ≡ get_elem? old i)
+    → (more : Items A) × (new ≡ old ++ more)
+      × ((i : ℕ) → (j : ℕ) × (length old ≤ j) × (get_elem? new j ≡ get_elem? more i))
+starts_with [] new _ = (new, refl, λ i. (i, omega only (refl {a = i}), refl))
+starts_with (first ∷ _) [] same = absurd (none-ne-some first (same 0 omega))
+starts_with (first ∷ old) (other ∷ new) same =
+    let (more, e, each) = starts_with old new λ i small. same (suc i) (omega only small) in
+    (more, ap₂ (λ a rest. a ∷ rest) (some-injective other first (same 0 (omega only e))) e,
+      λ i. let it = each i in (suc it.0, omega only it.1, it.2))
+
+pub promoted_in : (c : Context) (old new : Items Written) (f : Function) (code : Body)
+    → IsPromotion c old new f.body code true
+    → (more : Items Ty) × (map ty_of new ≡ map ty_of old ++ more)
+      × (local_types f ≡ map ty_of old → Promote.IsPromotion c f more code)
+promoted_in c old new f code (promoted, layouts) =
+    let (more, e, each) =
+      starts_with (map ty_of old) (map ty_of new) promoted.rewrite.0.keeps_types in
+    let all_laid = all_by_index is_laid more λ i ty found.
+      let (j, late, same) = each i in
+      let small : j < length new =
+        omega only (index_in_bounds (map ty_of new) j ty (same ∙ found), length-map new ty_of) in
+      let there = in_range_at new j Written.Unit small in
+      ap is_laid (some-injective ty _ (sym (same ∙ found) ∙ mapped_at ty_of new j there))
+      ∙ layouts j small _ (omega only (late, length-map old ty_of)) there in
+    (more, e,
+      λ types.
+        let longer : f.parameters ++ (f.variables ++ more) ≡ map ty_of new =
+          sym (append_assoc f.parameters f.variables more) ∙ ap (λ it. it ++ more) types ∙ sym e in
+        let own =
+          subst⁻¹ (λ it. BodyPromoted c it (f.parameters ++ (f.variables ++ more)) f.body code)
+            types (subst⁻¹ (λ it. BodyPromoted c (map ty_of old) it f.body code) longer promoted) in
+        record {
+          has_layouts = all_laid;
+          scratch = own.scratch;
+          storage = own.storage;
+          rewrite = own.rewrite;
+        })
+  where
+    is_laid : Ty → Bool
+    is_laid ty = is_some (type_layout c ty)

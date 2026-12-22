@@ -1,0 +1,287 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction on `xmm` registers does to a core.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use Reaches, Spares, Symbols
+from Rattle.flat.specs.Internal.Writing.Forms use IsXmm, instruction, vexed, xmm
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use
+    Finds, Flagged, Sets, Stored, performs, performs_vexed, sets_flags, sets_memory, sets_word,
+    still_holds
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use float_register, reaches_less
+from Rattle.flat_machine.specs.Internal.Selected use register, run
+from Rattle.flat_machine.specs.Lines use spread, spreads
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.machine.types use Float, Size, Width
+from Rattle.x64.specs.Exec use exec_op, meaning
+from Rattle.x64.specs.Floats use arith, compare_flags, fused, of_int, to_format, to_int
+from Rattle.x64.specs.Places use rm, xm
+from Rattle.x64.specs.Shuffles use broadcast_val
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.types use
+    FloatOp, Mem-Type as Mem, Op-Type as Op, Rm, Xm, vector-PackedOp as PackedOp,
+    vector-Whole as Whole
+from Rattle.x64_theory.specs.Lemmas.Packed use whole-lt
+from RattleIeee.Float use Format
+from RattleLemmas.Floats use other_format
+from RattleLemmas.Instructions use perform, read
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes
+from RattleLemmas.Processor use IsWellFormed, set_gpr, set_high, set_vec
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr, IsWellFormed-set_vec
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLemmas.Widths use bytes, width_of
+from RattleLemmas.Words use low_part, replace_low, truncate
+from RattleTables.Table use IsIn
+from X86.Syntax.Operand use Length
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub vector : Core → (number : ℕ) → ℕ
+vector core number = core.vec (xmm number).n
+
+pub record SetsVector (to whole : ℕ) (old new : Core) : Type 0 where
+  pub spares : Spares [ to ] old new
+  pub has : vector new to ≡ whole
+
+pub vector_is_set : {to whole : ℕ} {old new : Core}
+    → IsXmm to
+    → SetsVector to whole old new
+    → Sets to (whole % 2 ^ 64) old new
+vector_is_set {to} {new} is_float sets = record {
+  spares = sets.spares;
+  has = rw (float_register new to is_float, sets.has);
+}
+
+-- What `finds_float` gives.
+abbrev pub FindsFloat : Core → Format → Xm → (word : ℕ) → Type 0
+FindsFloat core it source word =
+    (found : ℕ) × (read core (xm it source) ≡ some found)
+    × (truncate (width_of it) found ≡ truncate (width_of it) word)
+
+mod _ (place : Symbols) (core : Core) (fits : IsWellFormed core) (to : ℕ) where
+  mod _ (is_float : IsXmm to) where
+    is_set : (whole : ℕ) (high : ℕ → ℕ)
+        → let new = set_high (set_vec core (xmm to).n whole) high in
+          IsWellFormed new → SetsVector to whole core new
+    is_set whole _ still = record {
+      spares =
+          (record {
+            fits = still;
+            rights = refl;
+            registers = λ own small other_format.
+                let apart : 16 ≤ own → ¬ (own - 16 ≡ to % 16) =
+                  λ large same. other_format (inl (omega only (large, same, small, is_float))) in
+                still_holds core (set_vec core (to % 16) whole) own (λ _. refl)
+                  λ large. update_other core.vec (to % 16) whole (own - 16) (apart large);
+            vectors = λ own float other_format.
+                update_other core.vec (to % 16) whole (own - 16)
+                  λ same. other_format (inl (omega only (float, same, is_float)));
+          },
+            refl);
+      has = update_same core.vec (to % 16) whole;
+    }
+
+    pub sets_vector : (op : Op) (whole : ℕ)
+        → exec_op op core ≡ some (set_vec core (xmm to).n whole)
+        → Reaches place [ instruction op ] core (SetsVector to whole core)
+    sets_vector op whole ran =
+        performs place core fits op _ (SetsVector to whole core) ran (is_set whole core.high)
+
+    pub sets_vexed : (op : Op) (whole : ℕ)
+        → exec_op op core ≡ some (set_vec core (xmm to).n whole)
+        → Reaches place [ vexed op ] core (SetsVector to whole core)
+    sets_vexed op whole ran =
+        performs_vexed place core fits op _ (SetsVector to whole core) ran
+          (is_set whole (set_vec core (xmm to).n whole).high)
+
+    pub spreads_constant : (lane : Width) (bits : ℕ)
+        → Reaches place [ spreads lane (to - 16) bits ] core λ new.
+          Spares [ to, 0 ] core new
+          × (new.vec (to - 16) ≡ broadcast_val Length.v128 (width lane) bits)
+    unfolding run
+    spreads_constant lane bits =
+        let whole = broadcast_val Length.v128 (width lane) bits in
+        let new = spread lane (to - 16) bits core in
+        let others = λ (own : ℕ) (large : 16 ≤ own) (other : ¬ IsIn own [ to, 0 ]).
+          update_other core.vec (to - 16) whole (own - 16)
+            λ same. other (inl (omega only (large, same, is_float))) in
+        record {
+          new = new;
+          ran = refl;
+          holds = ((record {
+                fits =
+                    IsWellFormed-set_vec (set_gpr core 0 (bits % 2 ^ 64)) (to - 16) whole
+                      (IsWellFormed-set_gpr core 0 _ fits (omega only))
+                      (whole-lt (Whole.Spread lane) 0 bits);
+                rights = refl;
+                registers = λ own _ other.
+                    still_holds core new own
+                      (λ _. update_other core.gpr 0 _ own λ same. other (inr (inl same)))
+                      λ large. others own large other;
+                vectors = λ own float other. others own float.0 other;
+              },
+                refl),
+              update_same core.vec (to - 16) whole);
+        }
+
+    pub loads_float : (it : Float) (from : Mem)
+        → let count = bytes (width_of (format it)) in
+          allowed can_read core.perm count (address core.gpr from) ≡ true
+          → Reaches place
+              [ instruction (Op.FloatLoad it (xmm to) from) ]
+              core
+              (SetsVector to (load_bytes core.mem count (address core.gpr from)) core)
+    unfolding perform meaning
+    loads_float _ _ may = sets_vector _ _ (rw may)
+
+    pub moves_float : (from : ℕ)
+        → Reaches place
+            [ instruction (Op.Movaps (xmm to) (xmm from)) ]
+            core
+            (SetsVector to (vector core from) core)
+    unfolding perform meaning
+    moves_float _ = sets_vector _ _ refl
+
+    pub loads_vector : (from : Mem)
+        → address core.gpr from + 16 < 2 ^ 64
+        → allowed can_read core.perm 16 (address core.gpr from) ≡ true
+        → Reaches place
+            [ instruction (Op.VecLoad (xmm to) from) ]
+            core
+            (SetsVector to (load_bytes core.mem 16 (address core.gpr from)) core)
+    unfolding perform meaning
+    loads_vector _ inside may = sets_vector _ _ (rw (may, ltb_of_lt _ _ inside))
+
+    pub takes_bits : (s : Size) (from : ℕ)
+        → Reaches place
+            [ instruction (Op.ToXmm s (xmm to) (register from)) ]
+            core
+            (SetsVector to (low_part (size s) (core.gpr from)) core)
+    unfolding perform meaning
+    takes_bits _ _ = sets_vector _ _ refl
+
+    pub computes_float : (op : FloatOp) (it : Float) (from : Xm) (word : ℕ)
+        → FindsFloat core (format it) from word
+        → let w = width_of (format it) in
+          let left = vector core to in
+          Reaches place [ instruction (Op.FloatArith op it (xmm to) (xmm to) from) ] core (
+            SetsVector to
+              (replace_low w left (arith op (format it) (truncate w left) (truncate w word)))
+              core)
+    unfolding perform meaning
+    computes_float _ _ _ _ (_, reads, same) = sets_vector _ _ (rw (reads, same))
+
+    pub computes_apart : (op : FloatOp) (it : Float) (first : ℕ) (from : Xm) (word : ℕ)
+        → FindsFloat core (format it) from word
+        → let w = width_of (format it) in
+          let left = vector core first in
+          Reaches place [ vexed (Op.FloatArith op it (xmm to) (xmm first) from) ] core (
+            SetsVector to
+              (replace_low w left (arith op (format it) (truncate w left) (truncate w word)))
+              core)
+    unfolding perform meaning
+    computes_apart _ _ _ _ _ (_, reads, same) = sets_vexed _ _ (rw (reads, same))
+
+    pub adds_product : (it : Float) (left : ℕ) (from : Xm) (word : ℕ)
+        → FindsFloat core (format it) from word
+        → let w = width_of (format it) in
+          let own = vector core to in
+          Reaches place [ vexed (Op.Fma it (xmm to) (xmm left) from) ] core (
+            SetsVector to
+              (replace_low w own (
+                fused
+                  (format it)
+                  (truncate w (vector core left))
+                  (truncate w word)
+                  (truncate w own)))
+              core)
+    unfolding perform meaning
+    adds_product _ _ _ _ (_, reads, same) = sets_vexed _ _ (rw (reads, same))
+
+    pub converts : (it : Float) (from : Xm) (word : ℕ)
+        → FindsFloat core (other_format (format it)) from word
+        → Reaches place [ instruction (Op.FloatToFloat it (xmm to) (xmm to) from) ] core (
+            SetsVector to
+              (replace_low
+                (width_of (format it))
+                (vector core to)
+                (to_format (format it) (truncate (width_of (other_format (format it))) word)))
+              core)
+    unfolding perform meaning
+    converts _ _ _ (_, reads, same) = sets_vector _ _ (rw (reads, same))
+
+    pub takes_integer : (it : Float) (s : Size) (from : Rm) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → Reaches place [ instruction (Op.IntToFloat it s (xmm to) (xmm to) from) ] core (
+            SetsVector to
+              (replace_low
+                (width_of (format it))
+                (vector core to)
+                (of_int (format it) (size s) (low_part (size s) word)))
+              core)
+    unfolding perform meaning
+    takes_integer _ _ _ finds = sets_vector _ _ (rw (finds.reads, finds.same_low))
+
+    pub clears :
+        Reaches place
+          [ instruction
+              (Op.Vector (Whole.Packed PackedOp.Xorps) (xmm to) (xmm to) (Xm.Xmm (xmm to))) ]
+          core
+          (Spares [ to ] core)
+    unfolding perform meaning
+    clears = reaches_less (sets_vector _ _ refl) λ _ sets. sets.spares
+
+  mod _ (is_word : to < 16) where
+    pub gives_bits : (s : Size) (from : ℕ)
+        → Reaches place
+            [ instruction (Op.FromXmm s (register to) (xmm from)) ]
+            core
+            (Sets to (truncate (size s) (vector core from)) core)
+    unfolding perform meaning
+    gives_bits _ _ = sets_word place core fits _ to _ core.flags is_word refl
+
+    pub gives_integer : (it : Float) (s : Size) (from : Xm) (word : ℕ)
+        → FindsFloat core (format it) from word
+        → Reaches place
+            [ instruction (Op.FloatToInt it s (register to) from) ]
+            core
+            (Sets to (to_int (format it) (size s) (truncate (width_of (format it)) word)) core)
+    unfolding perform meaning
+    gives_integer _ _ _ _ (_, reads, same) =
+        sets_word place core fits _ to _ core.flags is_word (rw (reads, same))
+
+mod _ (place : Symbols) (core : Core) (fits : IsWellFormed core) (from : ℕ) where
+  pub compares_floats : (it : Float) (right : Xm) (word : ℕ)
+      → FindsFloat core (format it) right word
+      → let w = width_of (format it) in
+        Reaches place [ instruction (Op.Ucomis it (xmm from) right) ] core (
+          Flagged
+            (compare_flags (format it) (truncate w (vector core from)) (truncate w word))
+            core)
+  unfolding perform meaning
+  compares_floats _ _ _ (_, reads, same) = sets_flags place core fits _ _ (rw (reads, same))
+
+  pub stores_float : (it : Float) (to : Mem)
+      → let w = width_of (format it) in
+        allowed can_write core.perm (bytes w) (address core.gpr to) ≡ true
+        → Reaches place
+            [ instruction (Op.FloatStore it to (xmm from)) ]
+            core
+            (Stored (bytes w) (address core.gpr to) (truncate w (vector core from)) core)
+  unfolding perform meaning
+  stores_float _ _ may = sets_memory place core fits _ _ _ _ (rw may)
+
+  pub stores_vector : (to : Mem)
+      → address core.gpr to + 16 < 2 ^ 64
+      → allowed can_write core.perm 16 (address core.gpr to) ≡ true
+      → Reaches place
+          [ instruction (Op.VecStore to (xmm from)) ]
+          core
+          (Stored 16 (address core.gpr to) (vector core from) core)
+  unfolding perform meaning
+  stores_vector _ inside may = sets_memory place core fits _ _ _ _ (rw (ltb_of_lt _ _ inside, may))

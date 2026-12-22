@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the reader writes before a function's body, and for a whole function.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Calls use ForEach, IsExpected, passing_of, passings, returning_of
+from Rattle.flat.specs.Internal.Code.Handle use IsKept, StillFollows
+from Rattle.flat.specs.Internal.Code.Lending use IsQuiet, last_use, positions
+from Rattle.flat.specs.Internal.Code.Reading use
+    Fact, HasForm, IsAbout, Names, Reads, Source, State, frame_in, missing, owner_at, type_for,
+    value_at
+use Rattle.flat.specs.Internal.Data
+from Rattle.flat.specs.Internal.Data use
+    Goes, Holds, IsCleared, IsEndOf, IsFit, IsNumber, IsRoom, IsThere, IsWord, KeepsLists, Lowers,
+    NoVariable, made_of, making
+from Rattle.flat.specs.Internal.Fine use AreFine, HasWords, IsIdle, not_sending
+from Rattle.flat.specs.Internal.Flow use HasFlow, finished
+from Rattle.flat.specs.Internal.Housing use AreDeclared, room_in
+from Rattle.flat.specs.Internal.Types use IsType
+from Rattle.flat.specs.Open use Builds, IsOpen, count
+from Rattle.flat.specs.Ready use IsFormOf
+from Rattle.flat.specs.Types.FromCodeReader use Reader
+from Rattle.flat.specs.View use IsNumbered, program_of
+from Rattle.flat.types use
+    data-Datum as Datum, data-Form as Form, data-Type as Written-Type, from_code-Owner as Owner
+from Rattle.flat_ir.specs.Program use IsShaped, Program, lasting
+from Rattle.flat_rules.specs.Reading.Ends use HaveCome
+from Rattle.flat_rules.specs.Reading.Known use Run, start_of, this
+from Rattle.flat_rules.specs.Reading.Moving use Facts, Moves
+from Rattle.flat_stages.specs.Stages use ReadsCode
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Arriving use Arrival, HasArrived, IsInCallers, Waits
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_backend.types use signature-Passing as Passing
+from Rattle.x64_refinement.specs.Convention use after_arguments, none_taken, padded
+from RattleDenotation.Context use concrete
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use range
+from RattleLanguage.Types use Concrete
+from RattleSpecializer.Meaning use variable
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record Clears (old new : Reader) : Type 0 where
+  pub keeps : new ≡ record old {
+    l = new.l;
+    own.values = replicate old.code.instructions.len missing;
+    own.owners = replicate old.code.instructions.len (Owner.Itself 0);
+    own.variables = [];
+    own.last_uses = [];
+    own.rooms = record { held = []; released = 0 };
+  }
+  pub is_cleared : IsCleared new.l
+
+-- ## Parameters
+
+abbrev pub AreExpected : Source → List (Datum × Passing) → Type 0
+AreExpected source expected =
+    ForEach expected
+      λ index own way. IsType own.ty × (way ≡ passing_of own.ty) × HasForm source index own.ty
+
+abbrev pub Expects : (old new : State) (done : ℕ) → Type 1
+Expects old new done = Reads old new λ source. Fact (
+    (old.r.l.arguments ≡ []) × (done ≤ source.code.parameter_count)
+    → (new.r ≡ record old.r { l.arguments = new.r.l.arguments; own.types = new.r.own.types })
+      × (length new.r.l.arguments ≡ done)
+      × AreExpected source new.r.l.arguments)
+
+abbrev pub is_copied : (copies : Bool) → Form → Bool
+is_copied copies Form.Memory = copies
+is_copied _ _ = false
+
+-- Where the parameter is, if it came at this address.
+abbrev pub kept_at : Run → (copies : Bool) → Datum → (address : ℕ) → ℕ
+kept_at it copies value address =
+    cond (is_copied copies value.ty.form) (start_of it (room_in it.program value)) address
+
+-- Large parameters stay with the caller up to `until`, if there is one.
+abbrev pub first_owner : (until : ℕ) → Form → (objects : ℕ) → Owner
+first_owner until Form.Memory objects =
+    cond (eqb until (2 ^ 32 - 1)) (Owner.Itself objects) (Owner.Caller until)
+first_owner _ _ objects = Owner.Itself objects
+
+pub record SharesUntil (source : Source) (old new : Reader) (until : ℕ) : Type 0 where
+  pub last_uses :
+      let frame = frame_in source in
+      (new.own.last_uses ≡ old.own.last_uses)
+      ⊎ (new.own.last_uses ≡ map (last_use frame) (positions frame))
+  pub if_shared :
+      ¬ (until ≡ 2 ^ 32 - 1)
+      → IsQuiet (frame_in source) until
+        × ForEach old.l.arguments
+            λ index own _. own.ty.form ≡ Form.Memory → last_use (frame_in source) index ≤ until
+
+pub record IsParameter (r : Reader) (copies : Bool) (until index : ℕ) (ty : Written-Type)
+    : Type 0 where
+  pub has_type : (value_at r index).ty ≡ ty
+  pub is_there : IsThere r.l (value_at r index)
+  pub objects : ℕ
+  pub owner :
+      (owner_at r index ≡ first_owner until ty.form objects) × (objects ≤ length r.l.b.objects)
+  pub if_copied :
+      is_copied copies ty.form ≡ true
+      → (object : ℕ) × (object < objects) × IsRoom r.l.b (value_at r index).at object ty.size
+
+abbrev pub AreKept : (it : Run)
+    → MirState
+    → Reader
+    → (copies : Bool) (done : ℕ) (address : ℕ → ℕ) (image : ℕ → Mir.Bytes) → Facts
+AreKept it now r copies done address image regs bytes =
+    (index : ℕ)
+    → index < done
+    → Holds it now r.l (value_at r index) (kept_at it copies (value_at r index) (address index))
+        (image index) regs bytes
+
+mod _ (old new : Reader) where
+  abbrev pub LeavesFrom : (done : ℕ) → Type 0
+  LeavesFrom done =
+      (length new.own.values ≡ length old.own.values)
+      × (length new.own.owners ≡ length old.own.owners)
+      × ((position : ℕ)
+          → done ≤ position
+          → (value_at new position ≡ value_at old position)
+            × (owner_at new position ≡ owner_at old position))
+
+  pub record HasKept (copies : Bool) (until done : ℕ) : Type 1 where
+    pub lists : KeepsLists old.l new.l
+    pub others : LeavesFrom done
+    pub each :
+        ForEach old.l.arguments
+          λ index own _. index < done → IsParameter new copies until index own.ty
+    pub runs : Data.Runs old.l new.l NoVariable λ it known now.
+        (address : ℕ → ℕ) (image : ℕ → Mir.Bytes)
+        → ForEach old.l.arguments (λ index own _.
+          own.ty.form ≡ Form.Memory
+          → IsInCallers (this it) now (range (address index) (padded own.ty.size)))
+        → let Came : Facts = λ regs bytes.
+          ForEach old.l.arguments
+            λ index own _. Holds it now old.l own (address index) (image index) regs bytes in
+          Goes old.l new.l it known now
+            (making (length new.l.b.objects))
+            Came
+            λ regs bytes. Came regs bytes × AreKept it now new copies done address image regs bytes
+
+  pub record KeepsParameters (copies : Bool) (until done : ℕ) : Type 1 where
+    pub keeps :
+        new ≡ record old { l = new.l; own.values = new.own.values; own.owners = new.own.owners }
+    pub lowers : Lowers old.l new.l (
+        ForEach old.l.arguments (λ _ own _. IsType own.ty × IsThere old.l own)
+        → (done ≤ length old.own.values) × (done ≤ length old.own.owners)
+        → old.l.inner ≡ lasting
+        → HasKept copies until done)
+
+abbrev pub by_address : Passing → Bool
+by_address Passing.Address = true
+by_address _ = false
+
+abbrev pub copies_for : Written-Type → (until : ℕ) → Bool
+copies_for result until = by_address (returning_of result) && eqb until (2 ^ 32 - 1)
+
+mod _ (source : Source) (old new : Reader) where
+  pub record HasReceived : Type 1 where
+    pub expected : List (Datum × Passing)
+    pub are_expected : (length expected ≡ source.code.parameter_count) × AreExpected source expected
+    pub until : ℕ
+    pub each :
+        ForEach expected
+          λ index own _. IsParameter new (copies_for new.l.result until) until index own.ty
+    pub others : LeavesFrom old new source.code.parameter_count
+    pub shares : SharesUntil source (record old { l.arguments = expected }) new until
+    pub rooms : (new.own.rooms ≡ old.own.rooms) × (new.l.inner ≡ lasting)
+    pub result :
+        IsType new.l.result
+        × (own : Concrete) × (concrete (frame_in source).context source.f.result ≡ some own)
+        × IsFormOf source.program.declarations own new.l.result
+    pub result_address :
+        ((returning_of new.l.result ≡ Passing.Address)
+          × IsWord new.l new.l.result_address
+          × ¬ (new.l.result_address ≡ 0))
+        ⊎ (¬ (returning_of new.l.result ≡ Passing.Address) × (new.l.result_address ≡ 0))
+    pub stack :
+        (new.l.b.stack_parameters ≡ (after_arguments (passings expected) none_taken).stack)
+        × (new.l.b.stack_parameters < 2 ^ 28)
+    pub is_clear : (new.l.fields ≡ []) × (new.l.arguments ≡ [])
+    pub is_fit : IsFit new.l.b × IsIdle new.l.b × (new.l.b.scope ≡ old.l.b.scope)
+    pub is_reached : new.l.b.is_reached ≡ true
+    pub builds : Builds old.l.b new.l.b (λ _. Unit) λ _. Unit
+    pub was_end : (whole : Program) → IsEndOf new.l whole → IsEndOf old.l whole
+    pub runs :
+        (it : Run) (known : Known) (now : MirState) (word : (key : ℕ) → ℕ) (arrival : ℕ → Arrival)
+        (first : Bytes)
+        → IsEndOf new.l it.program × IsOpen old.l.b it.program
+        → ForEach expected (λ index own way.
+          IsExpected it expected index own.ty way (arrival index)
+          × HasArrived (this it) now (arrival index) first)
+        → Moves it
+            (made_of old.l)
+            (some (count new.l.b))
+            known now
+            (making (length new.l.b.objects))
+            (λ regs bytes.
+              HaveCome new.l.b.stack_parameters word regs
+              × ((index : ℕ)
+                  → index < length expected
+                  → Waits (this it) now (arrival index) word bytes))
+            λ _ _ regs bytes.
+              AreKept it now new
+                (copies_for new.l.result until)
+                (length expected)
+                (λ index. get_or (arrival index).words 0 0)
+                (λ index. (arrival index).image)
+                regs bytes
+              × (returning_of new.l.result ≡ Passing.Address
+                  → IsNumber it now new.l.result_address (word 11) regs bytes)
+
+abbrev pub HasEntries : Source → Reader → Type 0
+HasEntries source r =
+    (source.code.parameter_count ≤ length r.own.values)
+    × (source.code.parameter_count ≤ length r.own.owners)
+
+abbrev pub ReadsParameters : (old new : State) → Type 1
+ReadsParameters old new = Reads old new λ source.
+    (old.r.l.fields ≡ []) × (old.r.l.arguments ≡ []) × (old.r.l.result_address ≡ 0)
+    → HasWords old.r.l.b true not_sending × (old.r.l.b.is_reached ≡ true)
+    → HasEntries source old.r × (old.r.l.inner ≡ lasting)
+    → HasReceived source old.r new.r
+
+-- ## Variables
+
+mod _ (old new : State) where
+  -- `Reads`, for a function that may change the variables.
+  pub record Begins (Claim : Source → Type 1) : Type 1 where
+    pub is_kept : IsKept old.s new.s
+    pub follows : StillFollows old.r.own new.r.own old.s new.s
+    pub same_code : new.r.code ≡ old.r.code
+    pub was_supported : new.r.l.is_supported ≡ true → old.r.l.is_supported ≡ true
+    pub claim : (source : Source)
+        → IsAbout source old
+        → new.r.l.is_supported ≡ true
+        → IsFit old.r.l.b
+        → Claim source
+
+  pub record HasDeclared (source : Source) (done : ℕ) : Type 1 where
+    pub keeps :
+        (new.r.own.values ≡ old.r.own.values)
+        × (new.r.own.owners ≡ old.r.own.owners)
+        × (new.r.own.last_uses ≡ old.r.own.last_uses)
+        × (new.r.own.rooms ≡ old.r.own.rooms)
+    pub lists : KeepsLists old.r.l new.r.l
+    pub has_count : length new.r.own.variables ≡ done
+    pub are_declared : AreDeclared new.r.l new.r.own.variables
+    pub each : (number : ℕ) (own : Datum)
+        → get_elem? new.r.own.variables number ≡ some own
+        → HasForm source (variable (frame_in source) number) (type_for source number own)
+          × (own.ty.form ≡ Form.Memory
+              → length old.r.l.b.objects ≤ room_in (program_of new.r.l.b) own)
+    pub runs : Data.Runs old.r.l new.r.l NoVariable λ it known now.
+        Goes old.r.l new.r.l it known now
+          (making (length new.r.l.b.objects))
+          (λ _ _. Unit)
+          λ _ _. Unit
+
+  abbrev pub DeclaresVariables : (done : ℕ) → Type 1
+  DeclaresVariables done = Begins λ source.
+      (old.r.own.variables ≡ []) × (done ≤ source.code.variables.len) → HasDeclared source done
+
+  -- ## All of it
+
+  pub record HasRead (source : Source) : Type 1 where
+    pub is_fine : AreFine new.r.l.b × IsIdle new.r.l.b × (new.r.l.b.stack_parameters < 2 ^ 28)
+    pub flows : HasFlow new.r.l.b finished
+    pub names : Names source new.s 0 (length (frame_in source).listing)
+    pub reads :
+        IsShaped (program_of new.r.l.b)
+        → (length new.r.l.words + 1 < 2 ^ 32)
+          × (length new.r.l.b.variables < 2 ^ 31)
+          × (length new.r.l.b.objects < 2 ^ 31)
+        → IsNumbered new.r.l.b
+          × ReadsCode source.program.declarations source.f (program_of new.r.l.b)
+
+  pub record ReadsWhole : Type 1 where
+    pub is_kept : IsKept old.s new.s
+    pub follows : StillFollows old.r.own new.r.own old.s new.s
+    pub claim :
+        (source : Source) → IsAbout source old → new.r.l.is_supported ≡ true → HasRead source

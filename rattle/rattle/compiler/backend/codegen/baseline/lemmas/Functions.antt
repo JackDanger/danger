@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for `compile`, and what its contract gives the refinement proof.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Appends, Draft, Fragment, Is, IsPlaced, Meets, Placement, Separately, empty, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Detours use loaded_directly
+from Rattle.assembler.specs.Lemmas.Lengths use has_bytes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.types use instruction-Instruction as Instruction
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.mir.specs.Items use enter, function_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Entry as Entry-variants
+from Rattle.object.specs.Code use AreInside, Code
+from Rattle.object.specs.Lemmas.Relocate use length-relocate
+from Rattle.x64_backend.specs.Compiled use HaveShapes, IsCompiledWith
+from Rattle.x64_backend.specs.Emits use Agrees, AreFixed, HasHomes
+from Rattle.x64_backend.specs.Inputs use signature_for
+from Rattle.x64_backend.specs.Meaning use repr_from
+from Rattle.x64_backend.specs.Statements.Scopes use IsIn, point_at
+from Rattle.x64_backend.specs.SystemCalls use system_call_id
+from Rattle.x64_backend.specs.Thunks use AreCovered
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.types use frame-Repr as Repr
+from Rattle.x64_refinement.specs.Convention use Signature
+from Rattle.x64_refinement.specs.Internal.Call use IsClosed
+use Rattle.x64_refinement.specs.Internal.Frame
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, all_types, homes_depth, local_repr, locals_depth, repr_of, spare_of, type_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsLane
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Planned use IsPlanFor
+from Rattle.x64_refinement.specs.Internal.Prologue use AlwaysStarts, MayStart, is_open
+from Rattle.x64_refinement.specs.Internal.Statement use function_nesting
+from Rattle.x64_refinement.specs.Internal.Thunk use HaveReprs
+from Rattle.x64_refinement.specs.Lemmas.Invariant use repr_cases, unplaced_repr
+from Rattle.x64_refinement.specs.Lemmas.Layouts use layouts_have_shapes, layouts_have_values
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use local_types
+from RattleLanguage.Target use x86_64
+from RattleLemmas.Quantifiers use All
+from RattleLists.Cases use by_test
+from RattleLists.Elements use at_front
+from native.Bool use ltb
+from native.List use get_elem?, get_elem? as slice_get, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+use std.Option as Maybe
+from std.Option use none, some, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev nowhere : Linked
+nowhere = record {
+  text = λ _. none;
+  address = λ _. 0;
+  start = 0;
+  end = 0;
+  has_symbol = λ _. omega;
+  in_user_space = omega;
+}
+
+from_empty : {new : Draft} (at : Placement) → IsPlaced at new → IsPlaced at empty
+from_empty at placed =
+    let inside = placed.is_loaded.is_inside in
+    record {
+      is_loaded = record {
+        detours = λ _. none;
+        is_inside = omega only inside;
+        has_text = record {
+          in_user_space = omega only (inside, at.image.in_user_space);
+          byte = λ _ is_index. absurd (omega only is_index);
+        };
+        reaches = λ _ _ is_index. absurd (omega only is_index);
+      };
+      labels_agree = λ _ _ is_bound. absurd (cc only is_bound);
+      is_short = omega;
+    }
+
+-- Empty code could be loaded in an empty image, which doesn't have the last instruction.
+pub is_not_empty : {first before rest : Draft} {last : Instruction} (code : Code)
+    → Appends before rest (Is last)
+    → ((First Rest : Fragment)
+        → Appends empty first First
+        → Appends empty rest Rest
+        → Meets code (First ▹ Separately Rest))
+    → AreInside code.relocations (length code.bytes)
+    → 0 < length code.bytes
+is_not_empty {last} code ends meets inside =
+    let both =
+      meets (λ _ _ _. Unit) (λ at _ to. (start : ℕ) × Is last at start to)
+        (record { keeps = from_empty; adds = λ _ _. tt })
+        (record { keeps = from_empty; adds = λ at placed. (_, ends.adds at placed) }) in
+    let size = length-relocate nowhere.address 0 code.relocations code.bytes inside in
+    let never : length code.bytes ≤ 0 → ⊥ = λ is_empty.
+      let found = both nowhere 0 (
+        loaded_directly code (omega only is_empty)
+          (record {
+            in_user_space = omega only (is_empty, size);
+            byte = λ _ is_index. absurd (omega only (is_empty, size, is_index));
+          })
+          λ _. omega only) in
+      let first_byte = found.meets.rest.meets.1.has_text.byte 0 (has_bytes last) in
+      cc only first_byte in
+    grind only never
+
+pub keeps_header : (entry : Entry) (f : Mir.Function)
+    → ((enter entry f).parameters ≡ f.parameters)
+      × ((enter entry f).variables ≡ f.variables)
+      × ((enter entry f).result ≡ f.result)
+      × ((enter entry f).generics ≡ f.generics)
+keeps_header Entry-variants.Start _ = (refl, refl, refl, refl)
+keeps_header (Entry-variants.Resume _ _ _) _ = (refl, refl, refl, refl)
+
+pub starts_function : (plan : Plan) (pass : Codegen)
+    → Agrees plan pass
+    → pass.depth ≡ homes_depth plan
+    → pass.resume_points ≡ []
+    → IsIn plan (function_nesting plan) pass
+starts_function plan pass agrees depth no_points = record {
+  agrees = agrees;
+  depth = depth;
+  resume_points = λ number. ap (λ items. point_at items number) no_points;
+}
+
+pub is_covered : (repr : _) → repr_from repr ≢ Frame.no_repr
+is_covered Repr.Unit = λ same. cc only same
+is_covered (Repr.Scalar _) = λ same. cc only same
+is_covered (Repr.Fixed _ _) = λ same. cc only same
+is_covered (Repr.Open _) = λ same. cc only same
+
+-- A position is in both lists or in neither.
+alongside : {A B : Type 0} (xs : List A) (ys : List B) (i : ℕ)
+    → length xs ≡ length ys
+    → ((x : A) × (slice_get xs i ≡ Some x)) ⊎ (get_elem? ys i ≡ none)
+alongside _ [] _ _ = inr refl
+alongside [] (_ ∷ _) _ same = absurd (omega only same)
+alongside (x ∷ _) (_ ∷ _) zero _ = inl (x, refl)
+alongside (_ ∷ xs) (_ ∷ ys) (suc i) same = alongside xs ys i (omega only same)
+
+holds_at : {A : Type 0} (P : A → Type 0) (xs : List A) (i : ℕ) {x : A}
+    → All P xs
+    → slice_get xs i ≡ Some x
+    → P x
+holds_at _ [] _ _ found = absurd (cc only found)
+holds_at P (first ∷ _) zero each found = subst P (cc only found) (each 0 first omega)
+holds_at P (_ ∷ rest) (suc i) each found =
+    holds_at P rest i (λ k other inside. each (suc k) other (omega only inside)) found
+
+mod _ (plan : Plan) where
+  pub has_repr :
+      {frame : _} → HasHomes plan frame → (local : ℕ) → type_repr plan local ≢ Frame.no_repr
+  has_repr {frame} homes local lacks =
+      elim (alongside frame.homes (all_types plan) local homes.count) [
+        | inl (it, is_there) ↦ is_covered it.repr ((homes.types local it is_there).0 ∙ lacks)
+        | inr is_missing ↦ is_covered Repr.Unit (rw is_missing at lacks)
+      ]
+
+  pub are_fixed : {frame : _}
+      → HasHomes plan frame
+      → All (λ it. is_open (repr_from it.repr) ≡ false) frame.homes
+      → AreFixed plan
+  are_fixed {frame} homes each local = elim (repr_cases plan local) [
+    | inl unplaced ↦
+        rw unplaced.1 (elim (alongside frame.homes (all_types plan) local homes.count) [
+          | inl (it, is_there) ↦ rw (← (homes.types local it is_there).0) (
+              holds_at (λ home. is_open (repr_from home.repr) ≡ false) frame.homes local each
+                is_there)
+          | inr is_missing ↦ rw is_missing
+        ])
+    | inr placed ↦ rw placed.1
+  ]
+
+  pub long_is_closed :
+      (found : _) → Frame.long_repr found ≢ Frame.no_repr → IsClosed plan (Frame.long_repr found)
+  long_is_closed none has = has refl
+  long_is_closed (some _) _ = tt
+
+  pub scalar_is_closed : (ty : Mir.Ty)
+      → Frame.repr_of_known plan.shapes ty ≢ Frame.no_repr
+      → IsClosed plan (Frame.repr_of_known plan.shapes ty)
+  scalar_is_closed (Mir.Ty.int Mir.u128) has = long_is_closed _ has
+  scalar_is_closed (Mir.Ty.int Mir.i128) has = long_is_closed _ has
+  scalar_is_closed (Mir.Ty.int _) _ = tt
+  scalar_is_closed Mir.Ty.unit _ = tt
+  scalar_is_closed Mir.Ty.bool _ = tt
+  scalar_is_closed Mir.usize _ = tt
+  scalar_is_closed Mir.isize _ = tt
+  scalar_is_closed Mir.raw_pointer _ = tt
+  scalar_is_closed Mir.non_null _ = tt
+  scalar_is_closed (Mir.Ty.float _) _ = tt
+  scalar_is_closed (Mir.Ty.maybe_nan _) _ = tt
+  scalar_is_closed _ has = has refl
+
+  abbrev IsClosedIfCovered : Frame.Repr → Type 0
+  IsClosedIfCovered repr = repr ≢ Frame.no_repr → IsClosed plan repr
+
+  shape_is_closed : (term : ℕ) (found : Maybe.Option Frame.ShapeId)
+      → plan.shapes.shape (Mir.generic term) ≡ found
+      → is_some found ≡ true
+      → Frame.repr_of_shape plan.shapes term found ≢ Frame.no_repr
+      → IsClosed plan (Frame.repr_of_shape plan.shapes term found)
+  shape_is_closed _ none _ is_found = absurd (cc only is_found)
+  shape_is_closed term (some shape) is_shape _ = by_kind (plan.shapes.kind shape) refl
+    where
+      by_size : (fits : Bool)
+          → IsClosedIfCovered
+              (cond fits (Frame.fixed_repr (plan.shapes.size shape) shape) (Frame.open_repr term))
+      by_size true _ = tt
+      by_size false _ = (shape, is_shape)
+
+      by_kind : (kind : Frame.Kind)
+          → plan.shapes.kind shape ≡ kind
+          → IsClosedIfCovered (Frame.repr_of_shape plan.shapes term (some shape))
+      by_kind kind same =
+          subst⁻¹
+            (λ own.
+              IsClosedIfCovered
+                (Frame.repr_of_shape (record plan.shapes { kind = λ _. own }) term (some shape)))
+            same
+            (elim kind
+              as (λ own.
+                IsClosedIfCovered (
+                  Frame.repr_of_shape (record plan.shapes { kind = λ _. own }) term (some shape))) [
+                    | Frame.scalar_kind ty ↦ scalar_is_closed ty
+                    | _ ↦ by_size _
+                  ])
+
+  pub is_closed : (ty : Mir.Ty)
+      → is_some (plan.shapes.shape ty) ≡ true
+      → repr_of plan.shapes ty ≢ Frame.no_repr
+      → IsClosed plan (repr_of plan.shapes ty)
+  is_closed (Mir.generic term) has_shape = shape_is_closed term _ refl has_shape
+  is_closed (Mir.Ty.int ty) _ = scalar_is_closed (Mir.Ty.int ty)
+  is_closed ty _ = scalar_is_closed ty
+
+  abbrev or_unit : Maybe.Option Mir.Ty → Mir.Ty
+  or_unit found = elim found [ some ty ↦ ty | none ↦ Mir.Ty.unit ]
+
+  nth_is_closed : (front back : List Mir.Ty) (i : ℕ)
+      → HaveShapes plan.shapes front
+      → HaveShapes plan.shapes back
+      → repr_of plan.shapes (or_unit (get_elem? (front ++ back) i)) ≢ Frame.no_repr
+      → IsClosed plan (repr_of plan.shapes (or_unit (get_elem? (front ++ back) i)))
+  nth_is_closed (ty ∷ _) _ zero first _ = is_closed ty first.0
+  nth_is_closed (_ ∷ front) back (suc i) first second = nth_is_closed front back i first.1 second
+  nth_is_closed [] [] _ _ _ = λ _. tt
+  nth_is_closed [] (ty ∷ _) zero _ second = is_closed ty second.0
+  nth_is_closed [] (_ ∷ back) (suc i) _ second = nth_is_closed [] back i tt second.1
+
+  front_has_reprs : (front back spare : List Mir.Ty)
+      → ((i : ℕ)
+          → repr_of plan.shapes (or_unit (get_elem? ((front ++ back) ++ spare) i)) ≢ Frame.no_repr)
+      → HaveReprs plan front
+  front_has_reprs [] _ _ _ = tt
+  front_has_reprs (_ ∷ front) back spare each =
+      (each 0, front_has_reprs front back spare λ i. each (suc i))
+
+  lane_is_not_open : (repr : Frame.Repr) → IsLane plan.shapes repr → is_open repr ≡ false
+  lane_is_not_open (Frame.open_repr _) never = absurd (cc only never)
+  lane_is_not_open _ _ = refl
+
+  spare_is_not_open : {frame : _}
+      → HasHomes plan frame
+      → (local : ℕ) → length (local_types plan.f) ≤ local
+      → is_open (local_repr plan local) ≡ false
+  spare_is_not_open homes local is_spare =
+      let owner = local - length (local_types plan.f) in
+      let same : spare_of plan owner ≡ local = omega only is_spare in
+      subst (λ it. is_open (local_repr plan it) ≡ false) same
+        (elim (homes.spares owner) [
+          | inl is_unused ↦ ap is_open is_unused
+          | inr is_vector ↦ lane_is_not_open _ is_vector.is_lane
+        ])
+
+  pub spares_are_closed : {frame : _} → HasHomes plan frame → Frame.SparesAreClosed plan
+  spares_are_closed homes local _ is_open_local =
+      by_test (ltb local (length (local_types plan.f))) (λ is_own. grind_qf only is_own)
+        λ is_spare. absurd (
+          cc only
+            (ap is_open is_open_local, spare_is_not_open homes local (grind_qf only is_spare)))
+
+  closed_unless_open : (repr : Frame.Repr) → is_open repr ≡ false → IsClosedIfCovered repr
+  closed_unless_open (Frame.open_repr _) never = absurd (cc only never)
+  closed_unless_open Frame.no_repr _ = λ has. has refl
+  closed_unless_open _ _ = λ _. tt
+
+  local_is_closed : {frame : _}
+      → HasHomes plan frame
+      → HaveShapes plan.shapes plan.f.parameters
+      → HaveShapes plan.shapes plan.f.variables
+      → (local : ℕ) → IsClosedIfCovered (type_repr plan local)
+  local_is_closed homes parameters variables local =
+      by_test (ltb local (length (local_types plan.f)))
+        (λ is_own.
+          subst⁻¹
+            (λ (found : Maybe.Option Mir.Ty).
+              IsClosedIfCovered (repr_of plan.shapes (or_unit found)))
+            (at_front (local_types plan.f) plan.spare local (grind_qf only is_own))
+            (nth_is_closed plan.f.parameters plan.f.variables local parameters variables))
+        λ is_spare.
+          let is_past : length (local_types plan.f) ≤ local = grind_qf only is_spare in
+          closed_unless_open _
+            (rw (unplaced_repr plan local (inr is_past)) at (spare_is_not_open homes local is_past))
+
+  pub covers_signature : {frame : _}
+      → HasHomes plan frame
+      → (result : _) → repr_from result ≡ repr_of plan.shapes plan.f.result
+      → AreCovered plan
+  covers_signature homes result is_result = (λ lacks. is_covered result (is_result ∙ lacks),
+      front_has_reprs plan.f.parameters plan.f.variables plan.spare (has_repr homes))
+
+  pub may_start : {frame : _} (always : Bool)
+      → HasHomes plan frame
+      → (always ≡ true
+          → (plan.shapes.terms_have_values ≡ true)
+            × (is_some (plan.shapes.shape plan.f.result) ≡ true)
+            × HaveShapes plan.shapes plan.f.parameters
+            × HaveShapes plan.shapes plan.f.variables)
+      → (result : _) → repr_from result ≡ repr_of plan.shapes plan.f.result
+      → (plan.instantiates ≡ false → always ≡ true)
+      → (plan.f.generics.parameter_count ≡ 0 → always ≡ true)
+      → plan.room ≤ plan.greatest_depth
+      → MayStart plan
+  may_start always homes has_shapes result is_result unless_instantiated unless_generic has_room =
+      let has_result : repr_of plan.shapes plan.f.result ≢ Frame.no_repr =
+        λ lacks. is_covered result (is_result ∙ lacks) in
+      let starts : always ≡ true → AlwaysStarts plan = λ does.
+        let (has_values, result_shape, parameters, variables) = has_shapes does in
+        record {
+          has_values = has_values;
+          result = (is_closed plan.f.result result_shape has_result, has_result);
+          locals = λ local.
+              (local_is_closed homes parameters variables local (has_repr homes local),
+                has_repr homes local);
+        } in
+      record {
+        unless_instantiated = λ same. starts (unless_instantiated same);
+        unless_generic = λ same. starts (unless_generic same);
+        has_reprs = has_repr homes;
+        has_room = has_room;
+        spares_are_closed = spares_are_closed homes;
+      }
+
+mod _ {id : ℕ} {function : Function} {layouts code slots known scopes : _}
+    (compiled : IsCompiledWith id function layouts code slots known scopes) where
+  -- With `compiled.meets`, this is what `refinement` asks of a function's code.
+  pub is_plan_for : (program : Program) (declared : ℕ → Signature)
+      → program.declarations.target ≡ x86_64
+      → program.functions id ≡ some (function_of function)
+      → IsFor layouts program.declarations (function_of function).generics
+      → (0 < (function_of function).generics.parameter_count
+          → declared id
+            ≡ signature_for
+                (shapes_of layouts)
+                (function_of function).parameters
+                (function_of function).result)
+      → ((other : ℕ) (signature : Signature)
+          → known other ≡ some signature
+          → declared other ≡ signature)
+      → IsPlanFor program declared system_call_id id compiled.plan
+  is_plan_for program declared is_x86 has_function is_for is_declared has_signatures =
+      let f = function_of function in
+      let shapes = shapes_of layouts in
+      let plan = record compiled.plan { f = f; shapes = shapes; signatures = known } in
+      let same : compiled.plan ≡ plan = λ i. record compiled.plan {
+        f = compiled.is_plan.has_function i;
+        shapes = sym compiled.is_plan.has_shapes i;
+        signatures = compiled.has_signatures i;
+      } in
+      subst⁻¹ (IsPlanFor program declared system_call_id id) same (record {
+        Describes = λ _. _;
+        has_function = has_function;
+        has_values = layouts_have_values layouts program f is_for;
+        has_shapes = λ environment may_run.
+            layouts_have_shapes layouts program f is_for environment may_run is_x86;
+        has_system_calls = compiled.has_system_calls;
+        is_declared = is_declared;
+        has_signatures = has_signatures;
+      })

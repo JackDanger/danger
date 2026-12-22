@@ -1,0 +1,126 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Changing the environment. The logic takes the environment to be the one that the program started with, so a
+//! program that reaches this gets no verdict.
+
+use core::operations;
+use crate::ffi::AsOsStr;
+use crate::intrinsics;
+use crate::vec::Vec;
+
+/// Rust's `set_var`: after it, `var` and `vars` find `value` under `key`, and no other value under it.
+///
+/// It panics if `key` is empty or has an `=` or a zero byte, or if `value` has a zero byte.
+///
+/// # Safety
+///
+/// As in Rust, no other thread may read or write the environment while this runs, so in practice the program has
+/// one thread. A slice that `var_bytes` lent keeps its bytes, and a `vars` made before the change goes on with the
+/// old variables. C code linked through `cc_deps` reads libc's own copy, which this doesn't change.
+pub unsafe fn set_var<K: AsOsStr + Drop, V: AsOsStr + Drop>(key: K, value: V) {
+    let name = key.as_ref().bytes;
+    let text = value.as_ref().bytes;
+    if !is_name(name) || holds(text, 0) {
+        crate::panic!("can't set an environment variable whose name is empty or has `=` or a zero byte, or whose value has a zero byte");
+    }
+    let mut entry = Vec::new();
+    append(&mut entry, name);
+    entry.push(b'=');
+    append(&mut entry, text);
+    let added: &[u8] = &entry;
+    unsafe { replace(name, Some(added)) }
+}
+
+/// Rust's `remove_var`: after it, `var` and `vars` find nothing under `key`.
+///
+/// It panics if `key` is empty or has an `=` or a zero byte.
+///
+/// # Safety
+///
+/// The same as `set_var`'s.
+pub unsafe fn remove_var<K: AsOsStr + Drop>(key: K) {
+    let name = key.as_ref().bytes;
+    if !is_name(name) {
+        crate::panic!("can't remove an environment variable whose name is empty or has `=` or a zero byte");
+    }
+    unsafe { replace(name, None) }
+}
+
+fn is_name(name: &[u8]) -> bool {
+    name.len() > 0 && !holds(name, b'=') && !holds(name, 0)
+}
+
+fn holds(bytes: &[u8], wanted: u8) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn append(target: &mut Vec<u8>, bytes: &[u8]) {
+    let mut index = 0;
+    while index < bytes.len() {
+        target.push(bytes[index]);
+        index += 1;
+    }
+}
+
+/// Lays out the arguments and the variables as Linux does, without any variable named `name` and then with `entry`,
+/// and points the bounds at the copy. The old strings stay, since `var_bytes` lends them for the rest of the run.
+unsafe fn replace(name: &[u8], entry: Option<&[u8]>) {
+    let (mut strings, mut offsets) = (Vec::new(), Vec::new());
+    let mut arguments = super::args();
+    while let Some(argument) = arguments.next_bytes() {
+        offsets.push(strings.len());
+        append(&mut strings, argument);
+        strings.push(0);
+    }
+    let (argument_count, variables_at) = (offsets.len(), strings.len());
+    let mut variables = super::environment();
+    while let Some(variable) = variables.next_bytes() {
+        if super::value_in(name, variable).is_none() {
+            offsets.push(strings.len());
+            append(&mut strings, variable);
+            strings.push(0);
+        }
+    }
+    if let Some(entry) = entry {
+        offsets.push(strings.len());
+        append(&mut strings, entry);
+        strings.push(0);
+    }
+    let strings_size = strings.len();
+    let strings: &'static [u8] = strings.leak();
+    let start = intrinsics::addr(strings.as_ptr());
+    let mut addresses = Vec::new();
+    let mut index = 0;
+    while index < offsets.len() {
+        if index == argument_count {
+            addresses.push(0);
+        }
+        addresses.push(start + offsets[index]);
+        index += 1;
+    }
+    if argument_count == offsets.len() {
+        addresses.push(0);
+    }
+    addresses.push(0);
+    let addresses: &'static [usize] = addresses.leak();
+    let list = intrinsics::addr(addresses.as_ptr());
+    let bounds: *mut [usize; 6] = unsafe { intrinsics::retype(operations::inputs()) };
+    unsafe {
+        *bounds = [
+            start,
+            start + variables_at,
+            start + strings_size,
+            list,
+            list + 8 * (argument_count + 1),
+            list + 8 * (offsets.len() + 2),
+        ];
+    }
+}

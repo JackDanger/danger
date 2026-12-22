@@ -1,0 +1,471 @@
+#![dialect(Rust)]
+
+use core::marker::PhantomData;
+use core::ops::{Deref, DerefMut, Range};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::time::Duration;
+use crate::collections::VecDeque;
+use crate::fmt::{self, Debug, Formatter};
+use crate::lang::rust::sync::{Condvar, Mutex, MutexGuard};
+use crate::sync::futex;
+use crate::time::{Instant, SystemTime, UNIX_EPOCH};
+use crate::vec::Vec;
+
+pub struct Pid<M> {
+    index: usize,
+    message: PhantomData<fn() -> M>,
+}
+
+impl<M> Pid<M> {
+    pub fn new(index: usize) -> Pid<M> {
+        Pid { index, message: PhantomData }
+    }
+
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+impl<M> Clone for Pid<M> {
+    fn clone(&self) -> Pid<M> {
+        Pid::new(self.index)
+    }
+}
+
+impl<M> Copy for Pid<M> {}
+
+impl<M> PartialEq for Pid<M> {
+    fn eq(&self, other: &Pid<M>) -> bool {
+        self.index == other.index
+    }
+}
+
+impl<M> Eq for Pid<M> {}
+
+impl<M> Debug for Pid<M> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        crate::write!(f, "pid {}", self.index)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Sender(usize);
+
+impl Sender {
+    pub fn new(index: usize) -> Sender {
+        Sender(index)
+    }
+}
+
+impl Debug for Sender {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        crate::write!(f, "sender {}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoMailbox {}
+
+/// Each process's queue of `(sender, message)`, and how many sends it has had, wrapping around.
+/// A receiver reads the count before it looks in the queue and sleeps only while the count is
+/// unchanged, so it misses no send; the queue's lock is never held across a sleep.
+pub struct Mailboxes<M> {
+    boxes: Vec<(Mutex<VecDeque<(usize, M)>>, AtomicU32)>,
+}
+
+impl<M> Mailboxes<M> {
+    #[partial]
+    pub fn new(processes: usize) -> Mailboxes<M> {
+        let mut boxes = Vec::with_capacity(processes);
+        for _ in 0..processes {
+            boxes.push((Mutex::new(VecDeque::new()), AtomicU32::new(0)));
+        }
+        Mailboxes { boxes }
+    }
+
+    #[partial]
+    pub fn send(&self, to: usize, from: usize, message: M) {
+        let (queue, sends) = &self.boxes[to];
+        queue.lock().unwrap().push_back((from, message));
+        sends.fetch_add(1, Ordering::Release);
+        futex::wake_all(sends);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn receive<F: Fn(&M) -> bool>(&self, me: usize, wanted: F, timeout: Option<Duration>) -> Option<(usize, M)> {
+        let (queue, sends) = &self.boxes[me];
+        let deadline = match timeout {
+            Some(wait) if wait.is_zero() => {
+                let mut queue = queue.lock().unwrap();
+                let at = queue.iter().position(|(_, message)| wanted(message))?;
+                return queue.remove(at);
+            }
+            Some(wait) => Some(Instant::now() + wait),
+            None => None,
+        };
+        loop {
+            let seen = sends.load(Ordering::Acquire);
+            {
+                let mut queue = queue.lock().unwrap();
+                if let Some(at) = queue.iter().position(|(_, message)| wanted(message)) {
+                    return queue.remove(at);
+                }
+            }
+            match deadline {
+                None => futex::wait(sends, seen),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    futex::wait_at_most(sends, seen, deadline - now);
+                }
+            }
+        }
+    }
+}
+
+pub struct Gates {
+    opened: Mutex<Vec<bool>>,
+    changed: Condvar,
+}
+
+impl Gates {
+    #[partial]
+    pub fn new(processes: usize) -> Gates {
+        Gates { opened: Mutex::new(crate::vec![false; processes]), changed: Condvar::new() }
+    }
+
+    #[partial]
+    pub fn open(&self, pid: usize, name: &str) {
+        let mut opened = self.opened.lock().unwrap();
+        assert!(!opened[pid], "{name} was started twice");
+        opened[pid] = true;
+        self.changed.notify_all();
+    }
+
+    #[partial]
+    pub fn wait(&self, pid: usize) {
+        let mut opened = self.opened.lock().unwrap();
+        while !opened[pid] {
+            opened = self.changed.wait(opened).unwrap();
+        }
+    }
+
+    #[partial]
+    pub fn is_open(&self, pid: usize) -> bool {
+        self.opened.lock().unwrap()[pid]
+    }
+}
+
+pub struct Locked<'a, T> {
+    guard: Option<MutexGuard<'a, T>>,
+    released: &'a Condvar,
+}
+
+#[partial]
+pub fn lock<'a, T, F: Fn(&T) -> bool>(mutex: &'a Mutex<T>, released: &'a Condvar, until: F) -> Locked<'a, T> {
+    // A Danger lock exposes the state left by a panicking process. Rust's
+    // mutex reports poison both on acquisition and on waking from a wait.
+    // Recover the same guard in either case so the model can check the data.
+    let mut guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    while !until(&guard) {
+        guard = match released.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    Locked { guard: Some(guard), released }
+}
+
+impl<T> Deref for Locked<'_, T> {
+    type Target = T;
+
+    #[partial]
+    fn deref(&self) -> &T {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl<T> DerefMut for Locked<'_, T> {
+    #[partial]
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for Locked<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.released.notify_all();
+    }
+}
+
+#[partial]
+pub fn spin_wait(attempt: &mut u32) {
+    *attempt += 1;
+    if *attempt < 64 {
+        core::hint::spin_loop();
+    } else {
+        crate::thread::yield_now();
+    }
+}
+
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[partial]
+#[unconfined]
+fn next_random() -> u64 {
+    let mut drawn = DRAWN.fetch_add(GOLDEN, Ordering::Relaxed);
+    if drawn == 0 {
+        let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(since) => since.as_nanos() as u64,
+            Err(_) => 0,
+        };
+        let seed = nanos | 1;
+        let _ = DRAWN.compare_exchange(GOLDEN, seed.wrapping_add(GOLDEN), Ordering::Relaxed, Ordering::Relaxed);
+        drawn = seed;
+    }
+    let mut x = drawn.wrapping_add(GOLDEN);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[partial]
+#[unconfined]
+pub fn choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: Range<T>) -> T {
+    let lo: u128 = range.start.try_into().ok().expect("choose: range start out of bounds");
+    let hi: u128 = range.end.try_into().ok().expect("choose: range end out of bounds");
+    assert!(hi > lo, "choose over an empty range");
+    let span = hi - lo;
+    let offset = match u64::try_from(span) {
+        Ok(span) => u128::from(next_random() % span),
+        Err(_) => u128::from(next_random()),
+    };
+    T::try_from(lo + offset).ok().expect("choose: value out of bounds")
+}
+
+/// Runs a `#[may_panic]` process's body, and says whether a panic reached its root, which then
+/// ends the process and not the program. In an abort build a panic aborts, so it says `false`.
+#[partial]
+pub fn may_panic<F: FnOnce()>(body: F) -> bool {
+    crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(body)).is_err()
+}
+
+#[inline(always)]
+pub fn label(name: &str) {
+    let _ = name;
+}
+
+pub mod model {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use crate::sync::OnceLock;
+    use crate::vec::Vec;
+
+    static CHECKER: OnceLock<fn() -> Option<&'static str>> = OnceLock::new();
+
+    /// What a model build of a Danger program keeps beside its shared state: for each process, the
+    /// label it stands at, as `label_id` names it, or 0, until it starts its next operation; and
+    /// the value of each of its variables that a predicate reads, as of its last operation.
+    pub struct Model {
+        positions: Vec<AtomicU64>,
+        variables: Vec<AtomicU64>,
+        per_process: usize,
+        panicked: Vec<AtomicU64>,
+    }
+
+    impl Model {
+        #[partial]
+        pub fn new(processes: usize, per_process: usize) -> Model {
+            let mut positions = Vec::new();
+            let mut variables = Vec::new();
+            let mut panicked = Vec::new();
+            for _ in 0..processes {
+                positions.push(AtomicU64::new(0));
+                panicked.push(AtomicU64::new(0));
+                for _ in 0..per_process {
+                    variables.push(AtomicU64::new(0));
+                }
+            }
+            Model { positions, variables, per_process, panicked }
+        }
+
+        /// A model build's `label NAME;` stores `label_id(NAME)` in its process's slot itself, so
+        /// that the store is a step of the process that the explorer stops after.
+        pub fn positions(&self) -> &[AtomicU64] {
+            &self.positions
+        }
+    }
+
+    /// The number that stands for a label: its FNV-1a hash, never 0.
+    #[partial]
+    pub fn label_id(name: &str) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if hash == 0 { 1 } else { hash }
+    }
+
+    /// Before an operation of a process that has labels: it leaves the label it stood at. With
+    /// `std::danger` opaque, this is part of the operation's step.
+    #[partial]
+    pub fn leave(model: &Model, process: usize) {
+        if let Some(slot) = model.positions.get(process) {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Before an operation of a process: the value of its `k`th variable that a predicate reads.
+    /// With `std::danger` opaque, this is part of the operation's step.
+    #[partial]
+    pub fn note(model: &Model, process: usize, k: usize, value: u64) {
+        if let Some(slot) = model.variables.get(process * model.per_process + k) {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// `node[i].active` in a predicate: the process's `k`th variable, as of its last operation.
+    #[partial]
+    pub fn variable(model: &Model, process: usize, k: usize) -> u64 {
+        match model.variables.get(process * model.per_process + k) {
+            Some(slot) => slot.load(Ordering::Relaxed),
+            None => 0,
+        }
+    }
+
+    /// A value that a process variable a predicate reads can hold, as one word of the model.
+    pub trait Word: Copy {
+        fn word(self) -> u64;
+        fn from_word(word: u64) -> Self;
+    }
+
+    impl Word for bool {
+        fn word(self) -> u64 {
+            if self { 1 } else { 0 }
+        }
+        fn from_word(word: u64) -> bool {
+            word != 0
+        }
+    }
+
+    macro_rules! integer_words {
+        ($($t:ty),*) => {
+            $(impl Word for $t {
+                #[partial]
+                fn word(self) -> u64 {
+                    self as u64
+                }
+                #[partial]
+                fn from_word(word: u64) -> $t {
+                    word as $t
+                }
+            })*
+        };
+    }
+
+    integer_words!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+    /// Runs one atomic operation of a process, with what the model records before it, as one
+    /// call into `std::danger`, so that the explorer ends the step before it and keeps the code
+    /// after it, `aux` code included, in the same step.
+    #[inline(always)]
+    #[partial]
+    pub fn operation<R, F: FnOnce() -> R>(body: F) -> R {
+        body()
+    }
+
+    /// The explorer options a model build's properties and fairness ask for, stated once at start.
+    #[partial]
+    #[unconfined]
+    pub fn explore(options: &'static str) {
+        crate::eprintln!("danger: explore {options}");
+    }
+
+    /// What a process's slot holds once its body has returned.
+    pub const FINISHED: u64 = u64::MAX;
+
+    /// At the end of a process's body: `p.done()` holds from here on.
+    #[partial]
+    pub fn finish(model: &Model, process: usize) {
+        if let Some(slot) = model.positions.get(process) {
+            slot.store(FINISHED, Ordering::Relaxed);
+        }
+    }
+
+    /// `worker[i].done()` in a predicate.
+    #[partial]
+    pub fn is_done(model: &Model, process: usize) -> bool {
+        is_at(model, process, FINISHED)
+    }
+
+    /// When a `#[may_panic]` process's root has caught a panic: `panicked(p)` holds from here on.
+    #[partial]
+    pub fn end_in_panic(model: &Model, process: usize) {
+        if let Some(slot) = model.panicked.get(process) {
+            slot.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `panicked(worker[i])` in a predicate.
+    #[partial]
+    pub fn has_panicked(model: &Model, process: usize) -> bool {
+        match model.panicked.get(process) {
+            Some(slot) => slot.load(Ordering::Relaxed) != 0,
+            None => false,
+        }
+    }
+
+    /// `worker[i].at(NAME)` in a predicate.
+    #[partial]
+    pub fn is_at(model: &Model, process: usize, label: u64) -> bool {
+        match model.positions.get(process) {
+            Some(slot) => slot.load(Ordering::Relaxed) == label,
+            None => false,
+        }
+    }
+
+    /// A model build's `main` calls this once, before it starts a process, with the function
+    /// that names the first `invariant` that is false.
+    #[partial]
+    pub fn publish(checker: fn() -> Option<&'static str>) {
+        let _ = CHECKER.set(checker);
+    }
+
+    /// The explorer's hook: the name of the first `invariant` that is false now, judged in the
+    /// first state and after every step.
+    #[partial]
+    pub fn violated() -> Option<&'static str> {
+        match CHECKER.get() {
+            Some(checker) => checker(),
+            None => None,
+        }
+    }
+
+    /// `violated` for `--invariant std::danger::model::holds`.
+    #[partial]
+    pub fn holds() -> bool {
+        violated().is_none()
+    }
+
+    /// An `expect` line that holds for this build's variants, so a run can be judged against it.
+    #[partial]
+    #[unconfined]
+    pub fn expect(verdict: &'static str, property: Option<&'static str>) {
+        match property {
+            Some(property) => crate::eprintln!("danger: expect {verdict} {property}"),
+            None => crate::eprintln!("danger: expect {verdict}"),
+        }
+    }
+
+}

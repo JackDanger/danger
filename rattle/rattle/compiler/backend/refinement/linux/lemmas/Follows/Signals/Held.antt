@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Signals that every thread blocks.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.linux.specs.Executable use Subscription
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    IsGroup, KeepsHeld, is_deadly, is_held, known_in, may_hold, stays_default, trap_signo
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use updated
+from RattleLanguage.Options use is_some
+from RattleX86Words.Proofs.Bits use bit-and, bit-not, bit-setBit, bit-zero, bit_within
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use eqNat, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use and_left, and_right
+use X86.Std.List
+from X86User.Abi.Signal use SIGKILL, SIGSTOP, SIG_DFL, SIG_IGN, Signo
+from X86User.Linux.Interface use ExitStatus
+from X86User.Linux.Signal.Pending use
+    Disposition, State-disposition, State-effectiveDisposition, blockable, sigismember, sigset,
+    stopSignals
+from X86User.Linux.State use KernelTask, ProcessState, State
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use all_of_forall, all_of_mem, forall_mem_map, mem_filter
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub or_mono : (a b c : Bool) → (b ≡ true → c ≡ true) → a || b ≡ true → a || c ≡ true
+or_mono true _ _ _ _ = refl
+or_mono false _ _ f h = f h
+
+pub held_is_blocked : (tasks : List KernelTask) (signo : Signo) {it : KernelTask}
+    → it ∈ tasks
+    → is_held tasks signo ≡ true
+    → sigismember it.blocked signo ≡ true
+held_is_blocked _ signo member held =
+    all_of_mem (λ (own : KernelTask). sigismember own.blocked signo) member
+      (and_right (may_hold signo) _ held)
+
+pub each_holds : (old new : List KernelTask)
+    → ((signo : Signo)
+        → is_held old signo ≡ true
+        → (it : KernelTask) → it ∈ new
+        → sigismember it.blocked signo ≡ true)
+    → KeepsHeld old new
+each_holds _ new each signo held = λ i.
+    and_left (may_hold signo) _ held i
+    && all_of_forall (λ (own : KernelTask). sigismember own.blocked signo) new (each signo held) i
+
+pub fewer_hold :
+    (test : KernelTask → Bool) (tasks : List KernelTask) → KeepsHeld tasks (List.filter test tasks)
+fewer_hold test tasks =
+    each_holds tasks (List.filter test tasks)
+      λ signo held _ member. held_is_blocked tasks signo (mem_filter test tasks member).0 held
+
+mod _ (slot : ℕ) (f : KernelTask → KernelTask) where
+  pub updated_holds : (tasks : List KernelTask)
+      → ((signo : Signo)
+          → is_held tasks signo ≡ true
+          → (it : KernelTask) → it ∈ tasks
+          → sigismember (f it).blocked signo ≡ true)
+      → KeepsHeld tasks (updated slot f tasks)
+  updated_holds tasks each = each_holds tasks (updated slot f tasks) λ signo held.
+      forall_mem_map (λ (it : KernelTask). sigismember it.blocked signo ≡ true)
+        (λ (it : KernelTask). if it.thread == slot then f it else it) tasks
+        λ it member.
+          elim (it.thread == slot)
+            as (λ test. sigismember (if test then f it else it).blocked signo ≡ true) [
+              | true ↦ each signo held it member
+              | false ↦ held_is_blocked tasks signo member held
+            ]
+
+  pub same_masks_hold : {world : Subscription} {group : ProcessState}
+      → IsGroup world group
+      → ((it : KernelTask) → it.savedMask ≡ none → (f it).blocked ≡ it.blocked)
+      → KeepsHeld group.tasks (updated slot f group.tasks)
+  same_masks_hold {group} is_group same = updated_holds group.tasks λ signo held it member.
+      ap (λ mask. sigismember mask signo) (same it (is_group.masks it member).0)
+      ∙ held_is_blocked group.tasks signo member held
+
+pub stays_known :
+    {world : Subscription} {group : ProcessState} (old : IsGroup world group)
+    (tasks : List KernelTask)
+    → KeepsHeld group.tasks tasks
+    → List.all group.pending (known_in old group.groupExit tasks) ≡ true
+stays_known {group} old tasks kept =
+    all_of_forall (known_in old group.groupExit tasks) group.pending λ it member.
+      or_mono _ (is_held group.tasks it.signo) (is_held tasks it.signo) (kept it.signo)
+        (all_of_mem (known_in old group.groupExit group.tasks) member old.only_known)
+
+pub known_once_ending :
+    {world : Subscription} {group : ProcessState} (old : IsGroup world group)
+    (ending : Option ExitStatus)
+    → (is_some group.groupExit ≡ true → is_some ending ≡ true)
+    → List.all group.pending (known_in old ending group.tasks) ≡ true
+known_once_ending {group} old ending still =
+    all_of_forall (known_in old ending group.tasks) group.pending λ _ member.
+      grind_qf only
+        (still, all_of_mem (known_in old group.groupExit group.tasks) member old.only_known)
+
+mod _ {world : Subscription} (kernel : State) (group : IsGroup world kernel.current)
+    (signo : Signo) where
+  pub default_is_kill :
+      stays_default world signo ≡ true → State-disposition kernel signo ≡ Disposition.kill
+  unfolding State-disposition stopSignals
+  default_is_kill usual =
+      let handlers : (toNat SIG_DFL ≡ 0) × (toNat SIG_IGN ≡ 1) =
+        unfold x86_user-specs-Proofs-Unfold-all in (refl, refl) in
+      rw (group.are_default signo usual) (grind_qf only (usual, handlers.0, handlers.1))
+
+  pub deadly_kills :
+      is_deadly world kernel.pid signo ≡ true
+      → (kernel.unkillable ≡ false)
+        × (State-disposition kernel signo ≡ Disposition.kill)
+        × (State-effectiveDisposition kernel signo ≡ Disposition.kill)
+  unfolding State-effectiveDisposition
+  deadly_kills deadly =
+      let killable : kernel.unkillable ≡ false = grind_qf only (deadly, group.is_killable) in
+      let kills = default_is_kill (grind_qf only deadly) in (killable, kills, simp killable kills)
+
+-- ## Sets of signals
+
+bit_of_one :
+    (signo : Signo) (i : ℕ) → Bits.bit (sigset [ signo ]) i ≡ (ltb i 64 && eqb i (signo - 1))
+unfolding sigset Bits.ofFlags
+bit_of_one signo i = grind_qf only (bit-setBit (0 # 64) (signo - 1) true i, bit-zero 64 i)
+
+pub is_blockable : (mask : U64) (signo : Signo)
+    → (signo == SIGKILL ≡ false) × (signo == SIGSTOP ≡ false)
+    → sigismember (blockable mask) signo ≡ sigismember mask signo
+unfolding sigismember blockable sigset Bits.ofFlags
+is_blockable mask signo is_other = grind_qf only (is_other, bit_within mask (signo - 1),
+    bit-zero 64 (signo - 1), bit-and mask (~~~ sigset [ SIGKILL, SIGSTOP ]) (signo - 1),
+    bit-not (sigset [ SIGKILL, SIGSTOP ]) (signo - 1), bit-setBit (0 # 64) 8 true (signo - 1),
+    bit-setBit (Bits.setBit (0 # 64) 8 true) 18 true (signo - 1))
+
+pub kill_is_unblockable : (mask : U64) → sigismember (blockable mask) SIGKILL ≡ false
+unfolding sigismember blockable sigset Bits.ofFlags
+kill_is_unblockable mask = grind_qf only (bit-and mask (~~~ sigset [ SIGKILL, SIGSTOP ]) 8,
+    bit-not (sigset [ SIGKILL, SIGSTOP ]) 8, bit-setBit (0 # 64) 8 true 8,
+    bit-setBit (Bits.setBit (0 # 64) 8 true) 18 true 8)
+
+pub stays_blocked : (is_panic : Bool) (blocked : U64) (signo : Signo)
+    → may_hold signo ≡ true
+    → sigismember blocked signo ≡ true
+    → sigismember (blockable (blocked &&& ~~~ sigset [ trap_signo is_panic ])) signo ≡ true
+unfolding sigismember
+stays_blocked is_panic blocked signo may member =
+    let i = signo - 1 in
+    let trap = sigset [ trap_signo is_panic ] in
+    is_blockable (blocked &&& ~~~ trap) signo (grind_qf only may, grind_qf only may)
+    ∙ grind_qf only (may, member, bit_within blocked i, bit-and blocked (~~~ trap) i,
+        bit-not trap i, bit_of_one (trap_signo is_panic) i)
+
+pub is_sole_member : (signo other : Signo)
+    → sigismember (blockable (sigset [ signo ])) other ≡ true
+    → other - 1 ≡ signo - 1
+unfolding sigismember blockable
+is_sole_member signo other member = grind_qf only (member, bit_of_one signo (other - 1),
+    bit-and (sigset [ signo ]) (~~~ sigset [ SIGKILL, SIGSTOP ]) (other - 1))

@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A function that has a statement, and the logic's terms for what it offers.
+
+use crate::{Offer, Reach, at_levels, linking};
+use antt::Term;
+use statements::Summary;
+use types::{FunctionRef, Head, Item, Level};
+
+/// It can be any crate's.
+#[derive(Clone, Copy)]
+pub struct Callee<'a> {
+    pub function: FunctionRef<'a>,
+    pub summary: &'a Summary,
+}
+
+impl<'a> Callee<'a> {
+    pub fn item(&self) -> &'a Item {
+        self.function.item().get()
+    }
+
+    pub fn offers(&self) -> Vec<Offer> {
+        if self.lacks_requires() {
+            return Vec::new();
+        }
+        Offer::all_of(self.summary)
+    }
+
+    /// Whether it is foreign and unsafe, and doesn't say when it may be called. The default would assume that
+    /// it is safe at any arguments, so no proof may call it.
+    pub fn lacks_requires(&self) -> bool {
+        let summary = self.summary;
+        self.item().is_foreign_function()
+            && matches!(self.function.ty().head(), Head::Function { is_unsafe: true, .. })
+            && !summary.has_requires
+            && !summary.has_starred_requires
+    }
+
+    /// Whether it has a contract about IO beside a plain one.
+    pub fn has_second_contract(&self) -> bool {
+        let summary = self.summary;
+        summary.is_plain && summary.has_io
+    }
+
+    /// Whether it is an impl's method that has only its trait's default for code.
+    pub fn is_shared_default(&self) -> bool {
+        let item = self.function.item();
+        item.items().get().shared_default(item.id()).is_some()
+    }
+
+    pub fn is_locking(&self) -> bool {
+        let summary = self.summary;
+        summary.is_locking
+    }
+
+    pub fn releases_a_lock(&self) -> bool {
+        let summary = self.summary;
+        summary.releases() && !summary.is_plain
+    }
+
+    pub fn may_be_total(&self) -> bool {
+        let summary = self.summary;
+        summary.may_be_total
+    }
+
+    /// A public constant is, though its statement may be private.
+    pub fn is_exported(&self) -> bool {
+        let (summary, item) = (self.summary, self.item());
+        summary.is_exported || item.constant().is_some() && item.is_public()
+    }
+
+    /// The logic's `Use`, at these further levels.
+    pub fn use_term(&self, offer: Offer, reach: Reach, size: Term, levels: &[Level]) -> Term {
+        let name = match reach {
+            Reach::Partial => "partial_only",
+            Reach::Lower => "lower_rank",
+            Reach::Cycle => "same_rank",
+        };
+        linking("use_of")
+            .apply(linking(name))
+            .apply(self.claim_at(offer, size, levels))
+    }
+
+    /// The `Claim` of one of its offers. `size` is an `Option`, since only its own cycle sees its size.
+    pub fn claim(&self, offer: Offer, size: Term) -> Term {
+        self.claim_at(offer, size, &[])
+    }
+
+    fn claim_at(&self, offer: Offer, size: Term, levels: &[Level]) -> Term {
+        let summary = self.summary;
+        let index = if offer == Offer::Io && summary.is_plain {
+            linking("second_contract")
+        } else if self.is_shared_default() {
+            linking("inherited_index").apply(quote::quote_id(self.function.id()))
+        } else {
+            Term::Number(0)
+        };
+
+        match offer {
+            Offer::Plain | Offer::Io => linking("by_contract")
+                .apply(index)
+                .apply(at_levels(self.contract(offer), levels))
+                .apply(size),
+            Offer::Locking | Offer::Releasing => linking("by_changing").apply(at_levels(
+                self.statement("locking"),
+                levels,
+            )),
+            Offer::Rows => linking("by_written_rows")
+                .apply(at_levels(self.contract(offer), levels))
+                .apply(at_levels(self.statement("rows"), levels)),
+        }
+    }
+
+    /// The `FunctionContract` behind an offer.
+    pub fn contract(&self, offer: Offer) -> Term {
+        let has_own = offer == Offer::Io && !statements::is_main(self.item());
+        self.statement(if has_own { "io-contract" } else { "contract" })
+    }
+
+    /// The weak counterpart of a plain contract or an explicit row family.
+    pub fn weak_goal(&self, offer: Offer, fence: Option<&str>, uses: Term, mir: Term) -> Term {
+        let rows = offer == Offer::Rows;
+        let name = match (fence, rows) {
+            (Some(_), true) => "FenceRowsGoal",
+            (Some(_), false) => "FenceGoal",
+            (None, true) => "RelaxedRowsGoal",
+            (None, false) => "RelaxedGoal",
+        };
+        let mut goal = quote::cite("RattleStatements", "Relaxed", name);
+        if let Some(kind) = fence {
+            goal = goal.apply(quote::cite("RattleMachine", "Weak", kind));
+        }
+        goal = goal.apply(uses).apply(mir).apply(self.contract(offer));
+        if rows { goal.apply(self.statement("rows")) } else { goal }
+    }
+
+    pub(crate) fn statement(&self, part: &str) -> Term {
+        self.summary.library().cite(self.item(), part)
+    }
+}

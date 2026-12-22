@@ -1,0 +1,390 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The new function has the old one's locals, and some integers and Booleans of its own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Bulk use Transfer, finally, loading
+from RattleDenotation.Context use Action, Context, concrete, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, by_tries, choose_nans, exiting, finish_with, normally, or_fault, returning, run_action,
+    run_actions, run_fetch, run_rvalue, run_transfer, write
+from RattleDenotation.Expressions use Locals, as_witness, holds_of, read, scalar_value, update
+from RattleDenotation.Operations use AtomicOp, atomic, atomic_load, on_memory, on_world, update_if
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.EveryLayout use of_every_layout
+from RattleLanguage.Proofs.Information use AreBytes
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Local, Operand, Ordering, Rvalue, Ty
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value, eqb_IntTy, fits, has_nan, int
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Same
+from RattleOneThread.Proofs.Following use Follows
+from RattleOneThread.Proofs.Lanes use LanesStay, next_lane, no_lanes
+from RattleOneThread.Proofs.Staying use
+    Any, Fits, IfFound, Shared, SharedTransfer, Stays, is_still, itself, was_none
+from RattleOneThread.Proofs.Trees use
+    Either, follows_at, follows_bind, follows_choose, follows_cond, follows_fault, follows_iterate,
+    follows_op, follows_pure, follows_then, follows_trigger
+from RattleTrees.Node use choose, fault, op, ret, ω
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsHarmless : Option Value → Type 0
+IsHarmless found = (holds_of found has_nan ≡ false) × (bind found as_witness ≡ none)
+
+pub record Extends (count : ℕ) (new old : Locals) : Type 0 where
+  pub each :
+      (local : Local) → ((old local ≡ none) × IsHarmless (new local)) ⊎ (new local ≡ old local)
+  pub above : (local : Local) → count ≤ local → old local ≡ none
+  pub fitting : (local : Local) → IfFound Fits (old local)
+
+abbrev pub Flows : (count : ℕ) (new old : Flow) → Type 0
+Flows count (normally new) (normally old) = Extends count new old
+Flows count (exiting a new) (exiting b old) = (a ≡ b) × Extends count new old
+Flows _ (returning a) (returning b) = a ≡ b
+Flows _ _ _ = ⊥
+
+pub either_side : (local count : ℕ) → (local < count) ⊎ (count ≤ local)
+either_side _ _ = omega
+
+stays_at : {A : Type 0} (old new : Option A) → (old ≡ none) ⊎ (new ≡ old) → Stays Any old new
+stays_at _ new (inl unset) = subst (λ it. Stays Any it new) (sym unset) was_none
+stays_at old _ (inr same) = subst (Stays Any old) (sym same) (itself old)
+
+pub has_more : {count : ℕ} {new old : Locals}
+    → Extends count new old
+    → (local : Local) → Stays Any (old local) (new local)
+has_more it local =
+    stays_at _ _ (elim (it.each local) [ inl unset ↦ inl unset.0 | inr same ↦ inr same ])
+
+pub set_both : {count : ℕ} {new old : Locals} (local : Local) (value : Value)
+    → local < count
+    → Fits value
+    → Extends count new old
+    → Extends count (update new local value) (update old local value)
+set_both {new} {old} local value low fitting it = record {
+  each = λ other.
+      elim (eqb other local)
+        as (λ test.
+          ((cond test (some value) (old other) ≡ none)
+            × IsHarmless (cond test (some value) (new other)))
+          ⊎ (cond test (some value) (new other) ≡ cond test (some value) (old other))) [
+            | true ↦ inr refl
+            | false ↦ it.each other
+          ];
+  above = λ other p. let was = it.above other p in grind_qf only (was, p, low);
+  fitting = λ other.
+      elim (eqb other local) as (λ test. IfFound Fits (cond test (some value) (old other))) [
+        | true ↦ fitting
+        | false ↦ it.fitting other
+      ];
+}
+
+pub set_new : {count : ℕ} {new old : Locals} (local : Local) (value : Value)
+    → count ≤ local
+    → has_nan value ≡ false
+    → as_witness value ≡ none
+    → Extends count new old
+    → Extends count (update new local value) old
+set_new {new} {old} local value high plain no_witness it = record {
+  each = λ other.
+      (elim (eqb other local)
+          as (λ test.
+            eqb other local ≡ test
+            → ((old other ≡ none) × IsHarmless (cond test (some value) (new other)))
+              ⊎ (cond test (some value) (new other) ≡ old other)) [
+                | true ↦
+                    λ same. inl (it.above other (grind_qf only (same, high)), (plain, no_witness))
+                | false ↦ λ _. it.each other
+              ])
+        refl;
+  above = it.above;
+  fitting = it.fitting;
+}
+
+abbrev TakesFitting : Layout → Type 0
+TakesFitting layout =
+    (nans : ℕ) (ty : IntTy) (n : ℤ)
+    → is_some (layout.encode nans (int ty n)) ≡ true
+    → fits ty n ≡ true
+
+pub typed_fits :
+    (context : Context) (value : Value) (ty : Ty) → has_type context value ty ≡ true → Fits value
+typed_fits context (int own n) ty typed = by_layout _ refl typed
+  where
+    every : (found : RattleLanguage.Types.Concrete) (layout : Layout)
+        → layout_of context.declarations found ≡ some layout
+        → TakesFitting layout
+    every = of_every_layout context.declarations TakesFitting (record {
+      of_scalar = elim [
+        | Ty.int it ↦ λ _ other m encodes.
+            let same : eqb_IntTy other it ≡ true = grind_qf only encodes in
+            subst (λ t. fits t m ≡ true) (sym (eq_of_eqb_IntTy other it same))
+              (grind_qf only encodes)
+        | Ty.unit ↦ λ _ _ _ never. absurd (false≢true never)
+        | Ty.bool ↦ λ _ _ _ never. absurd (false≢true never)
+        | Ty.float _ ↦ λ _ _ _ never. absurd (false≢true never)
+        | Ty.maybe_nan _ ↦ λ _ _ _ never. absurd (false≢true never)
+        | Ty.raw_pointer ↦ λ _ _ _ never. absurd (false≢true never)
+        | Ty.non_null ↦ λ _ _ _ never. absurd (false≢true never)
+        | _ ↦ tt
+      ];
+      of_maybe_uninit = λ _ _ _ _ _ _ never. absurd (false≢true never);
+      of_shape = λ _ _ _ _ _ _ _ _ _ never. absurd (false≢true never);
+      of_restricted =
+          λ _ _ _ plain _ _ it nans other m encodes. it nans other m (grind_qf only encodes);
+      with_niche = λ _ _ it. it;
+    })
+
+    by_layout : (found : Option RattleLanguage.Types.Concrete)
+        → concrete context ty ≡ found
+        → is_some (
+            bind
+              (bind found (layout_of context.declarations))
+              λ layout. layout.encode 0 (int own n))
+          ≡ true
+        → fits own n ≡ true
+    by_layout none _ never = absurd (false≢true never)
+    by_layout (some found) _ encodes =
+        (elim (layout_of context.declarations found)
+            as (λ it.
+              layout_of context.declarations found ≡ it
+              → is_some (bind it λ layout. layout.encode 0 (int own n)) ≡ true
+              → fits own n ≡ true) [
+                | some layout ↦ λ has. every found layout has 0 own n
+                | none ↦ λ _ never. absurd (false≢true never)
+              ])
+          refl encodes
+typed_fits _ _ _ _ = tt
+
+pub read_fits : (context : Context) (locals : Locals) (source : Operand)
+    → ((local : Local) → IfFound Fits (locals local))
+    → IfFound Fits (read context locals source)
+read_fits _ _ (Mir.copy local) fitting = fitting local
+read_fits context _ (Mir.constant ty bits) _ = by_value _ refl
+  where
+    by_value : (it : Option Value) → scalar_value context ty bits ≡ it → IfFound Fits it
+    by_value none _ = tt
+    by_value (some value) found =
+        let (own, _, checked) =
+          bind_found _ (λ (other : Value). only_if (has_type context other ty) other) found in
+        let (typed, same) = only_if_found (has_type context own ty) own checked in
+        subst Fits same (typed_fits context own ty typed)
+
+pub arguments_fit : (context : Context) (values : List Value) (types : List Ty)
+    → have_types context values types ≡ true
+    → (length values ≡ length types) × ((local : Local) → IfFound Fits (get_elem? values local))
+arguments_fit _ [] [] _ = (refl, λ _. tt)
+arguments_fit context (value ∷ values) (ty ∷ types) typed =
+    let later = arguments_fit context values types (grind_qf only typed) in
+    (ap suc later.0,
+      elim [ zero ↦ typed_fits context value ty (grind_qf only typed) | suc n ↦ later.1 n ])
+arguments_fit _ [] (_ ∷ _) never = absurd (false≢true never)
+arguments_fit _ (_ ∷ _) [] never = absurd (false≢true never)
+
+pub type_stays : (base more : List Ty) (local : Local)
+    → Stays (λ _. local < length base) (get_elem? base local) (get_elem? (base ++ more) local)
+type_stays [] _ _ = was_none
+type_stays (first ∷ _) _ zero = is_still first omega
+type_stays (first ∷ rest) more (suc local) = one_more _ _ (type_stays rest more local)
+  where
+    one_more : (a b : Option Ty)
+        → Stays (λ _. local < length rest) a b
+        → Stays (λ _. suc local < length (first ∷ rest)) a b
+    one_more _ _ was_none = was_none
+    one_more _ _ (is_still ty low) = is_still ty (omega only low)
+
+mod _ {target : Target} where
+  pub follows_or_fault : {A : Type 0} {P : A → Type 0} (old new : Option A)
+      → Stays P old new
+      → Follows target (λ a b. (a ≡ b) × P b) (or_fault new) (or_fault old)
+  follows_or_fault _ _ was_none = follows_fault _ _ (root-node _)
+  follows_or_fault _ _ (is_still a holds) = follows_pure a a (refl, holds)
+
+  -- Both go on with the value that the source found.
+  pub when_found :
+      {A B C : Type 0} {P : A → Type 0} {R : B → C → Type 0} (old new : Option A) (f : A → Code B)
+      (g : A → Code C)
+      → Stays P old new
+      → ((a : A) → P a → Follows target R (f a) (g a))
+      → Follows target R (or_fault new >>= f) (or_fault old >>= g)
+  when_found {R} old new f g it next =
+      follows_bind _ _ f g (follows_or_fault old new it)
+        λ _ b p. subst (λ a. Follows target R (f a) (g b)) (sym p.0) (next b p.1)
+
+  same_result : {A : Type 0} (it : Option A) → Follows target Same (or_fault it) (or_fault it)
+  same_result (some a) = follows_pure a a refl
+  same_result none = follows_fault _ _ (root-node _)
+
+  pub follows_action : (old new : Option Action)
+      → Stays Shared old new
+      → Follows target Same (run_action new) (run_action old)
+  follows_action _ _ was_none = follows_fault _ _ (root-node _)
+  follows_action _ _ (is_still (ret value) _) = follows_pure value value refl
+  follows_action _ _ (is_still fault _) = follows_fault _ _ (root-node _)
+  follows_action _ _ (is_still (choose arity next) _) =
+      follows_choose arity _ _ λ choice. same_result (next choice)
+  follows_action _ _ (is_still (op o next) shared) =
+      follows_op o _ _ shared.0 shared.1 λ answer _. same_result (next answer)
+
+  follows_tries : (order : Ordering) (change : Bytes → Bytes) (pointer : Pointer) (size : ℕ)
+      → ((old : Bytes) → AreBytes (change old))
+      → Follows target Same
+          (by_tries target order change pointer size)
+          (by_tries target order change pointer size)
+  follows_tries order change pointer size valid =
+      follows_then _ _ _ _
+        (follows_trigger (inl (on_world (atomic order atomic_load pointer size))) refl tt)
+        λ first.
+          follows_iterate {Q = Same} _ _
+            (λ a b same.
+              subst (λ it. Follows target (Either Same Same) (try it) (try b)) (sym same) (once b))
+            first first refl
+    where
+      try : Bytes → Code (Bytes ⊎ Bytes)
+      try guess = do
+        expected ← or_fault (read_number target.endianness size guess)
+        found ← RattleTrees.Tree.trigger (inl (on_world
+              (atomic order (update_if expected change) pointer size)))
+        n ← or_fault (read_number target.endianness size found)
+        pure (cond (eqb n expected) (inr found) (inl found))
+
+      once : (guess : Bytes) → Follows target (Either Same Same) (try guess) (try guess)
+      once guess =
+          follows_then _ _ _ _ (same_result (read_number target.endianness size guess)) λ expected.
+            follows_then _ _ _ _
+              (follows_trigger
+                (inl (on_world (atomic order (update_if expected change) pointer size))) refl valid)
+              λ found.
+                follows_then _ _ _ _ (same_result (read_number target.endianness size found)) λ n.
+                  follows_pure _ _
+                    (elim (eqb n expected)
+                      as (λ test.
+                        Either Same Same (cond {A = Bytes ⊎ Bytes} test (inr found) (inl found))
+                          (cond {A = Bytes ⊎ Bytes} test (inr found) (inl found))) [
+                            | true ↦ refl
+                            | false ↦ refl
+                          ])
+
+  follows_fetch : (how : BinaryOp) (old new : Option Action)
+      → Stays Shared old new
+      → Follows target Same (run_fetch target how new) (run_fetch target how old)
+  follows_fetch how _ _
+        (is_still
+          (op (inl (on_world (atomic order (AtomicOp.update change) pointer size))) result)
+          shared) =
+      follows_then _ _ _ _
+        (follows_cond (target.has_fetch how size) _ _ _ _
+          (follows_trigger (inl (on_world (atomic order (AtomicOp.update change) pointer size)))
+            refl shared.1)
+          (follows_tries order change pointer size shared.1))
+        λ found. same_result (result found)
+  follows_fetch _ _ _ _ = follows_fault _ _ (root-node _)
+
+  pub follows_rvalue : (rvalue : Rvalue) (old new : Option Action)
+      → Stays Shared old new
+      → Follows target Same (run_rvalue target rvalue new) (run_rvalue target rvalue old)
+  follows_rvalue (Mir.intrinsic (Mir.fetch (Mir.add _) _ _) _) = follows_action
+  follows_rvalue (Mir.intrinsic (Mir.fetch (Mir.sub _) _ _) _) = follows_action
+  follows_rvalue (Mir.intrinsic (Mir.fetch how _ _) _) = follows_fetch how
+  follows_rvalue _ = follows_action
+
+  pub follows_actions : {old new : List (Option Action)}
+      → LanesStay old new
+      → Follows target Same (run_actions new) (run_actions old)
+  follows_actions no_lanes = follows_pure [] [] refl
+  follows_actions (next_lane first rest) =
+      let later = follows_actions rest in
+      follows_then _ _ _ _ (follows_action _ _ first)
+        λ value. follows_then _ _ _ _ later λ values. follows_pure _ _ refl
+
+  pub follows_transfer : (transfer : Transfer)
+      → SharedTransfer transfer
+      → Follows target Same (run_transfer transfer) (run_transfer transfer)
+  follows_transfer (loading from size next) shared =
+      follows_op (inl (on_memory (load from size 1))) _ _ refl tt
+        λ bytes valid. follows_transfer (next bytes) (shared bytes valid)
+  follows_transfer (finally action) shared = follows_action action action shared
+
+  pub follows_nans : (old new : Option Value)
+      → holds_of new has_nan ≡ holds_of old has_nan
+      → Follows target Same (choose_nans new) (choose_nans old)
+  follows_nans old _ same =
+      follows_at (ap (λ test. cond test (node (choose ω pure)) (pure 0)) same) refl (
+        follows_cond (holds_of old has_nan) _ _ _ _
+          (follows_choose ω _ _ λ n. follows_pure n n refl) (follows_pure 0 0 refl))
+
+pub same_nans : {count : ℕ} {new old : Locals} (context : Context) (source : Operand)
+    → Extends count new old
+    → holds_of (read context new source) has_nan ≡ holds_of (read context old source) has_nan
+same_nans _ (Mir.constant _ _) _ = refl
+same_nans _ (Mir.copy local) it = elim (it.each local) [
+  | inl unset ↦ unset.1.0 ∙ sym (ap (λ found. holds_of found has_nan) unset.0)
+  | inr same ↦ ap (λ found. holds_of found has_nan) same
+]
+
+mod _ (context : Context) (base more : List Ty) (new old : Locals)
+    (it : Extends (length base) new old) (local : Local) (value : Value) where
+  pub when_written : {B C : Type 0} {R : B → C → Type 0} (f : Locals → Code B) (g : Locals → Code C)
+      → ((a b : Locals)
+          → Extends (length base) a b
+          → Follows context.declarations.target R (f a) (g b))
+      → Follows context.declarations.target R
+          (or_fault (write context (base ++ more) new local value) >>= f)
+          (or_fault (write context base old local value) >>= g)
+  when_written f g next = follows_bind _ _ f g (written _ _ (type_stays base more local)) next
+    where
+      by_test : (ty : Ty) (test : Bool)
+          → has_type context value ty ≡ test
+          → local < length base
+          → Follows context.declarations.target
+              (Extends (length base))
+              (or_fault (only_if test (update new local value)))
+              (or_fault (only_if test (update old local value)))
+      by_test _ false _ _ = follows_fault _ _ (root-node _)
+      by_test ty true typed low =
+          follows_pure _ _ (set_both local value low (typed_fits context value ty typed) it)
+
+      written : (a b : Option Ty)
+          → Stays (λ _. local < length base) a b
+          → Follows context.declarations.target
+              (Extends (length base))
+              (or_fault (bind b λ ty. only_if (has_type context value ty) (update new local value)))
+              (or_fault (bind a λ ty. only_if (has_type context value ty) (update old local value)))
+      written _ _ was_none = follows_fault _ _ (root-node _)
+      written _ _ (is_still ty low) = by_test ty _ refl low
+
+  as_write : (types : List Ty) (locals : Locals)
+      → finish_with context types locals local value
+        ≡ (or_fault (write context types locals local value) >>= λ it. pure (normally it))
+  as_write types locals =
+      elim (write context types locals local value)
+        as (λ found.
+          or_fault (bind found λ changed. some (normally changed))
+          ≡ (or_fault found >>= λ changed. pure (normally changed))) [
+            | some changed ↦ sym (pure-bind changed λ other. pure (normally other))
+            | none ↦ sym (fault-bind λ other. pure (normally other))
+          ]
+
+  pub follows_finish :
+      Follows context.declarations.target
+        (Flows (length base))
+        (finish_with context (base ++ more) new local value)
+        (finish_with context base old local value)
+  follows_finish =
+      follows_at (as_write (base ++ more) new) (as_write base old)
+        (when_written _ _ λ a b now. follows_pure (normally a) (normally b) now)

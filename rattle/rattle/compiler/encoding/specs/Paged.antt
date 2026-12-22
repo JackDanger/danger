@@ -1,0 +1,130 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Records in pages, and the rows that name them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.encoding.specs.Keys use IsInBucket, NeverFall
+from Rattle.encoding.specs.Words use words_in, words_of
+from Rattle.encoding.types use
+    Damaged, Found, Unread, paged-Finder, paged-Lookup as Lookup, paged-Pages as Pages,
+    paged-Writer as Writer
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map, slice
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLemmas.Widths use w64
+from native.List use drop, get_elem?, get_or, length, take
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Finder : Type 0
+Finder = paged-Finder (List ℕ)
+
+-- In words. The table has each page's end, and then its checksum.
+abbrev pub page_start : (table : List ℕ) (page : ℕ) → ℕ
+page_start table zero = 0
+page_start table (suc before) = get_or table (before * 2) 0
+
+-- The bytes of the pages from `first` up to `end`.
+abbrev pub run_of : (file : Bytes) (table : List ℕ) (first end : ℕ) → Bytes
+run_of file table first end = slice file (page_start table first * 8) (page_start table end * 8)
+
+-- Its length comes first.
+abbrev pub IsAt : (page : List ℕ) (at : ℕ) (words : List ℕ) → Type 0
+IsAt page at words = take (length words + 1) (drop at page) ≡ length words ∷ words
+
+pub record Holds (file : Bytes) (table : List ℕ) (place : ℕ) (words : List ℕ) : Type 0 where
+  pub has_page : place / 128 < length table / 2
+  pub is_at :
+      IsAt (words_in (run_of file table (place / 128) (place / 128 + 1))) (place % 128) words
+
+abbrev pub written : (words : List ℕ) → Bytes
+written words = flat_map (to_le_bytes w64) (length words ∷ words)
+
+-- The table has the pages up to `start`.
+pub record IsLaid (file : Bytes) (start : ℕ) (table : List ℕ) : Type 0 where
+  pub is_even : length table % 2 ≡ 0
+  pub is_whole : length file % 8 ≡ 0
+  pub is_last : start ≡ page_start table (length table / 2) * 8
+  pub is_inside : start ≤ length file
+  pub are_before : (page : ℕ) → page ≤ length table / 2 → page_start table page * 8 ≤ start
+
+-- Each number has a key above a row's position.
+abbrev pub IsOrderOf : (rows : List (ℕ × ℕ)) (order : List ℕ) → Type 0
+IsOrderOf rows order = (length order ≡ length rows) × All (λ it. it % 2 ^ 64 < length rows) order
+
+abbrev pub keys_in : (order : List ℕ) → List ℕ
+keys_in = map λ it. it / 2 ^ 64
+
+abbrev pub rows_in : List (ℕ × ℕ) → (order : List ℕ) → List ℕ
+rows_in rows = map λ it. (get_or rows (it % 2 ^ 64) (0, 0)).0
+
+abbrev pub extras_in : List (ℕ × ℕ) → (order : List ℕ) → List ℕ
+extras_in rows = map λ it. (get_or rows (it % 2 ^ 64) (0, 0)).1
+
+-- What follows its last page counts as one more.
+abbrev pub Added : (file : Bytes) (table : List ℕ) (place : ℕ) (words : List ℕ) → Type 0
+Added file table = Holds file (table ++ [ length file / 8, 0 ])
+
+abbrev pub HasAdded : Writer → (place : ℕ) (words : List ℕ) → Type 0
+HasAdded writer = Added writer.bytes writer.pages
+
+pub record HasNamed (writer : Writer) (key row extra : ℕ) : Type 0 where
+  pub at : ℕ
+  pub is_key : Contains writer.order (key * 2 ^ 64 + at)
+  pub is_row : get_elem? writer.rows at ≡ Some (row, extra)
+
+-- The writer still has what it had.
+pub record Keeps (old new : Writer) : Type 0 where
+  pub records : (place : ℕ) (words : List ℕ) → HasAdded old place words → HasAdded new place words
+  pub names : (key row extra : ℕ) → HasNamed old key row extra → HasNamed new key row extra
+
+abbrev pub row_of : (place bits : ℕ) → ℕ
+row_of place bits = place + bits * 2 ^ 32
+
+pub record IsRow (finder : Finder) (at key row : ℕ) : Type 0 where
+  pub is_key : get_elem? finder.keys.keys at ≡ Some key
+  pub is_row : get_elem? finder.rows at ≡ Some row
+
+pub record Names (finder : Finder) (key row extra : ℕ) : Type 0 where
+  pub at : ℕ
+  pub has_row : IsRow finder at key row
+  pub is_extra : get_elem? finder.extras at ≡ Some extra
+
+-- A search finds each row of a key.
+pub record IsHonest (finder : Finder) : Type 0 where
+  pub rises : NeverFall finder.keys.keys
+  pub is_found :
+      (at : ℕ) → at < length finder.keys.keys → IsInBucket finder.keys.keys finder.keys.starts at
+
+-- Each page that has been read is the file's.
+pub record Mirrors (file : Bytes) (table : List ℕ) (pages : Pages) : Type 0 where
+  pub is_inside : pages.checked ≤ length pages.bytes
+  pub is_even : pages.checked % 8 ≡ 0
+  pub has_starts : length pages.starts ≡ length table / 2
+  pub has_pages : (page start : ℕ)
+      → get_elem? pages.starts page ≡ Some start
+      → ¬ (start + 1 ≡ 2 ^ 32)
+      → let bytes = run_of file table page (page + 1) in
+        (start * 8 + length bytes ≤ pages.checked)
+        × (take (length bytes) (drop (start * 8) pages.bytes) ≡ bytes)
+
+-- The bytes that aren't checked yet are those of the pages from `first` up to `end`.
+abbrev pub Awaits : (file : Bytes) (table : List ℕ) → Pages → (first end : ℕ) → Type 0
+Awaits file table pages first end =
+    Mirrors file table pages × (drop pages.checked pages.bytes ≡ run_of file table first end)
+
+abbrev pub finder_of : (List ℕ × List ℕ) × (List ℕ × (List ℕ × List ℕ)) → Finder
+finder_of stored = record {
+  keys = record { keys = stored.0.0; starts = stored.0.1 };
+  rows = stored.1.0;
+  extras = stored.1.1.0;
+  pages = stored.1.1.1;
+}
+
+abbrev pub Gives : Lookup → (words : List ℕ) → Type 0
+Gives (Found rows) words = words_of rows.now ≡ words
+Gives (Unread _) _ = Unit
+Gives Damaged _ = ⊥

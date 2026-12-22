@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an effect that happened says of the instruction's parts.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.mid.specs.Lemmas.Short use work_view
+from Rattle.mid.specs.Meaning use Effect, Regs, address, effect, havoc, nothing, operand, set, write
+from Rattle.mid.types use Addr, Inst
+from Rattle.simplify_theory.specs.Lemmas.Uses use effect_writes
+from Rattle.simplify_theory.specs.Uses use output
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, Mem, load, perm_of, refill, store
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes-lt, store_bytes_outside
+from RattleLemmas.Proofs.Tests use le_of_Passes-leb, lt_of_Passes-ltb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub bound : {A B : Type 0} (o : Option A) (f : A → Option B) (b : B)
+    → (o >>= f) ≡ some b
+    → (a : A) × (o ≡ some a) × (f a ≡ some b)
+bound none f b e = absurd (none-ne-some b e)
+bound (some a) f b e = (a, refl, e)
+
+pub given_holds : {A : Type 0} (t : Bool) (x y : A) → only_if t x ≡ some y → (t ≡ true) × (x ≡ y)
+given_holds true x y e = (refl, some-injective _ _ e)
+given_holds false x y e = absurd (none-ne-some y e)
+
+pub store_Bytes :
+    (m : Mem) (n a v : ℕ) (w : Mem) → store m n a v ≡ some w → AreBytes m.at → AreBytes w.at
+unfolding store
+store_Bytes m n a v w e bytes =
+    subst (λ (x : Mem). AreBytes x.at) (given_holds (allowed can_write (perm_of m) n a) _ w e).1
+      (store_bytes-lt m.at n a v bytes)
+
+-- a copy that happened: it read v, and wrote that
+pub record Copied (m : Mem) (n from to : ℕ) (apart : Bool) (e : Effect) : Type 0 where
+  pub v : ℕ
+  pub w : Mem
+  pub read : load m n from ≡ some v
+  pub wrote : store m n to v ≡ some w
+  pub is : e ≡ write w
+  pub source : from + n < 2 ^ 64
+  pub target : to + n < 2 ^ 64
+  pub disjoint : apart ≡ true → (to + n ≤ from) ⊎ (from + n ≤ to)
+
+chain : (e : Effect) (guard read : Option ℕ) (put : ℕ → Option Mem)
+    → (guard >>= λ k. read >>= λ v. put v >>= λ m'. some (write m')) ≡ some e
+    → (k v : ℕ) × (w : Mem) × (guard ≡ some k) × (read ≡ some v) × (put v ≡ some w) × (e ≡ write w)
+chain e guard read put p =
+    let (k, g, r₁) = bound guard _ e p in
+    let (v, l, r₂) = bound read _ e r₁ in
+    let (w, s, r₃) = bound (put v) _ e r₂ in (k, v, w, g, l, s, sym (some-injective _ _ r₃))
+
+below : (m n : ℕ) → ltb m n ≡ true → m < n
+below m n e = lt_of_Passes-ltb m n (subst Passes (sym e) tt)
+
+holds : (m n : ℕ) → leb m n ≡ true → m ≤ n
+holds m n e = le_of_Passes-leb m n (subst Passes (sym e) tt)
+
+-- the parts of a guard
+both : (x y : Bool) → (x && y) ≡ true → (x ≡ true) × (y ≡ true)
+both true true e = (refl, refl)
+both true false e = absurd (subst Passes (sym e) tt)
+both false y e = absurd (subst Passes (sym e) tt)
+
+either : (x y : Bool) → (x || y) ≡ true → (x ≡ true) ⊎ (y ≡ true)
+either true y e = inl refl
+either false y e = inr e
+
+apart_parts :
+    (apart x y : Bool) → (not apart || x || y) ≡ true → apart ≡ true → (x ≡ true) ⊎ (y ≡ true)
+apart_parts true x y e a = either x y e
+apart_parts false x y e a = absurd (subst Passes (sym a) tt)
+
+pub copied : (area : ℕ) (ρ : Regs) (m : Mem) (d a : Addr) (n : ℕ) (apart : Bool) (e : Effect)
+    → effect area ρ m (Inst.Copy d a n apart) ≡ some e
+    → Copied m n (address area ρ a) (address area ρ d) apart e
+unfolding effect
+copied area ρ m d a n apart e p =
+    let from = address area ρ a in
+    let to = address area ρ d in
+    let overlap = not apart || leb (to + n) from || leb (from + n) to in
+    let guard = ltb (from + n) (2 ^ 64) && ltb (to + n) (2 ^ 64) && overlap in
+    let (k, v, w, g, l, s, is) = chain e (only_if guard n) (load m n from) (store m n to) p in
+    let (firsts, third) =
+      both (ltb (from + n) (2 ^ 64) && ltb (to + n) (2 ^ 64)) overlap (given_holds guard n k g).0 in
+    let (first, second) = both (ltb (from + n) (2 ^ 64)) (ltb (to + n) (2 ^ 64)) firsts in
+    record {
+      v = v;
+      w = w;
+      read = l;
+      wrote = s;
+      is = is;
+      source = below _ _ first;
+      target = below _ _ second;
+      disjoint = λ yes_apart.
+          elim (apart_parts apart (leb (to + n) from) (leb (from + n) to) third yes_apart) [
+            | inl e ↦ inl (holds _ _ e)
+            | inr e ↦ inr (holds _ _ e)
+          ];
+    }
+
+-- a store of no bytes changes nothing
+pub store_nothing : (m w : Mem) (a v : ℕ) → store m 0 a v ≡ some w → m ≡ w
+unfolding store
+store_nothing m w a v e =
+    let same : store_bytes m.at 0 a v ≡ m.at = fun_ext λ x. elim (dec_lt x a) [
+      | yes below ↦ store_bytes_outside m.at 0 a v x (inl below)
+      | no h ↦ store_bytes_outside m.at 0 a v x (inr omega)
+    ] in
+    sym (ap (λ (b : Bytes). refill m b m.world) same)
+    ∙ (given_holds (allowed can_write (perm_of m) 0 a) _ w e).1
+
+-- the memory that an effect writes
+abbrev written : Effect → Option Mem
+written nothing = none
+written (set d v) = none
+written (havoc d) = none
+written (write m') = some m'
+
+write-Kept :
+    (w : Mem) (o : Option Mem) → (o >>= λ m'. some (write m')) ≡ some (write w) → o ≡ some w
+write-Kept w none e = absurd (none-ne-some _ e)
+write-Kept w (some x) e = ap written (some-injective _ _ e)
+
+write_checked : (t : Bool) (p : ℕ) (f : ℕ → Option Mem) (w : Mem)
+    → (only_if t p >>= λ x. f x >>= λ m'. some (write m')) ≡ some (write w)
+    → f p ≡ some w
+write_checked true p f w e = write-Kept w (f p) e
+write_checked false p f w e = absurd (none-ne-some _ e)
+
+not_written : (area : ℕ) (ρ : Regs) (m w : Mem) (i : Inst) (r : ℕ)
+    → effect area ρ m i ≡ some (write w)
+    → output i ≡ some r
+    → ⊥
+not_written area ρ m w i r e out = none-ne-some r (effect_writes area ρ m i (write w) e ∙ out)
+
+-- only a store and the copies write, and they write bytes
+pub write_bytes : (area : ℕ) (ρ : Regs) (m w : Mem) (i : Inst)
+    → AreBytes m.at
+    → effect area ρ m i ≡ some (write w)
+    → AreBytes w.at
+unfolding effect
+write_bytes area ρ m w (Inst.Store z a v) small e =
+    store_Bytes m _ _ _ w
+      (write_checked (ltb (address area ρ a + bytes (width z)) (2 ^ 64)) (address area ρ a)
+        (λ p. store m (bytes (width z)) p (operand ρ v)) w e)
+      small
+write_bytes area ρ m w (Inst.Copy d a n apart) bytes e =
+    let c = copied area ρ m d a n apart (write w) e in
+    rw (some-injective _ _ (ap written c.is)) (store_Bytes m _ _ _ _ c.wrote bytes)
+write_bytes area ρ m w (Inst.Bulk d a x most) bytes e =
+    let c = work_view area ρ m d a x most (write w) e in
+    rw (some-injective _ _ (ap written c.is)) (store_Bytes m _ _ _ _ c.wrote bytes)
+write_bytes area ρ m w Inst.Nop bytes e =
+    absurd (none-ne-some w (ap written (some-injective _ _ e)))
+write_bytes area ρ m w (Inst.Call g args results) bytes e = absurd (none-ne-some _ e)
+write_bytes area ρ m w (Inst.Move d a) bytes e =
+    absurd (not_written area ρ m w (Inst.Move d a) d.id e refl)
+write_bytes area ρ m w (Inst.Bin op s d a b) bytes e =
+    absurd (not_written area ρ m w (Inst.Bin op s d a b) d.id e refl)
+write_bytes area ρ m w (Inst.Div op s d a b) bytes e =
+    absurd (not_written area ρ m w (Inst.Div op s d a b) d.id e refl)
+write_bytes area ρ m w (Inst.Un op s d a) bytes e =
+    absurd (not_written area ρ m w (Inst.Un op s d a) d.id e refl)
+write_bytes area ρ m w (Inst.Zext x d a) bytes e =
+    absurd (not_written area ρ m w (Inst.Zext x d a) d.id e refl)
+write_bytes area ρ m w (Inst.Sext x s d a) bytes e =
+    absurd (not_written area ρ m w (Inst.Sext x s d a) d.id e refl)
+write_bytes area ρ m w (Inst.AssumeFits x d a) bytes e =
+    absurd (not_written area ρ m w (Inst.AssumeFits x d a) d.id e refl)
+write_bytes area ρ m w (Inst.AssumeIs d a x) bytes e =
+    absurd (not_written area ρ m w (Inst.AssumeIs d a x) d.id e refl)
+write_bytes area ρ m w (Inst.Set t d) bytes e =
+    absurd (not_written area ρ m w (Inst.Set t d) d.id e refl)
+write_bytes area ρ m w (Inst.Select t d a b) bytes e =
+    absurd (not_written area ρ m w (Inst.Select t d a b) d.id e refl)
+write_bytes area ρ m w (Inst.Lea d a) bytes e =
+    absurd (not_written area ρ m w (Inst.Lea d a) d.id e refl)
+write_bytes area ρ m w (Inst.Load x d a) bytes e =
+    absurd (not_written area ρ m w (Inst.Load x d a) d.id e refl)
+write_bytes area ρ m w (Inst.FloatBin op f d a b) bytes e =
+    absurd (not_written area ρ m w (Inst.FloatBin op f d a b) d.id e refl)
+write_bytes area ρ m w (Inst.Three op d a b f) bytes e =
+    absurd (not_written area ρ m w (Inst.Three op d a b f) d.id e refl)
+write_bytes area ρ m w (Inst.Block op hi d a b f) bytes e =
+    absurd (not_written area ρ m w (Inst.Block op hi d a b f) d.id e refl)
+write_bytes area ρ m w (Inst.Lanes op f d a b) bytes e =
+    absurd (not_written area ρ m w (Inst.Lanes op f d a b) d.id e refl)
+write_bytes area ρ m w (Inst.Address d f) bytes e =
+    absurd (not_written area ρ m w (Inst.Address d f) d.id e refl)
+write_bytes area ρ m w (Inst.FloatNeg f d a) bytes e =
+    absurd (not_written area ρ m w (Inst.FloatNeg f d a) d.id e refl)
+write_bytes area ρ m w (Inst.IntToFloat f s d a) bytes e =
+    absurd (not_written area ρ m w (Inst.IntToFloat f s d a) d.id e refl)
+write_bytes area ρ m w (Inst.FloatToInt f s d a) bytes e =
+    absurd (not_written area ρ m w (Inst.FloatToInt f s d a) d.id e refl)
+write_bytes area ρ m w (Inst.FloatToFloat f d a) bytes e =
+    absurd (not_written area ρ m w (Inst.FloatToFloat f d a) d.id e refl)
+write_bytes area ρ m w (Inst.Havoc d) bytes e =
+    absurd (not_written area ρ m w (Inst.Havoc d) d.id e refl)

@@ -1,0 +1,341 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each static holds MIR's initial value, and each thread local has its place.
+
+from Prim.Native.Nat use Fin, min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.link.specs.Link use is_thread_local, slot_size
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, image_of, local_has_offset
+from Rattle.runtime_theory.specs.Lemmas.Memory.Locals use FitsRoom
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use IsEmitted, each_weaken
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use HasStatics
+use Rattle.x86_processor.specs.Instruction as Processor
+use RattleBehavior.Behavior
+from RattleBehavior.Locals use layout_of_local, room_for_local
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, block_is, is_real
+from RattleFunction.Processor use Encoding, Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static, StaticId, Term, ThreadLocal, Ty
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.Statics use Placement, position_of
+from RattleMemory.Memory use Memory
+from RattleMini.Chunks use Chunk, Datum, contents_of, is_zero, pointers_in
+from RattleMini.Data use chunks_of, closed_context, local_contents, static_datum
+from RattleMini.Item use Places, descriptor_item, local_item, static_item, table_item
+from RattleMini.Layouts use extent
+from RattleMiniProof.Data.Constants use AreRight, gives
+from RattleMiniProof.Data.Given use Defines, IsGiven
+from RattleMiniProof.Data.Loaded use address_in, holds_datum, is_addressed, is_at_address, is_mapped
+from RattleMiniProof.Host use Describes, IsAt
+from RattleMiniProof.Objects.Layouts use extent_agrees
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+position_is_inside : (id : StaticId) (statics : List Static) (position : BlockId)
+    → position_of id statics ≡ some position
+    → position < length statics
+position_is_inside _ [] _ never = absurd (cc only never)
+position_is_inside id (first ∷ rest) position found =
+    by_test (eqb first.id id) (λ same. omega only (some-injective _ _ (rw same at found)))
+      λ differs.
+        let (later, is_later, is_next) = bind_found (position_of id rest) _ (rw differs at found) in
+        omega only (some-injective _ _ is_next, position_is_inside id rest later is_later)
+
+found_in : {A : Type 0} (it : Option A) → is_some it ≡ true → (a : A) × (it ≡ some a)
+found_in (some a) _ = (a, refl)
+found_in none never = absurd (cc only never)
+
+mod _ (declarations : Declarations) where
+  has_extent : (ty : Concrete) (it : Extent)
+      → extent declarations ty ≡ some it
+      → (layout : Layout) × (layout_of declarations ty ≡ some layout)
+        × (layout.size ≡ it.size)
+        × (layout.align ≡ it.align)
+  has_extent ty _ found =
+      let (layout, has_layout, same) =
+        bind_found (layout_of declarations ty) _ (sym (extent_agrees declarations ty) ∙ found) in
+      (layout, has_layout, ap (λ (one : Extent). one.size) (some-injective _ _ same),
+        ap (λ (one : Extent). one.align) (some-injective _ _ same))
+
+  abbrev context_with : Environment → Context
+  context_with environment = record { declarations = declarations; environment = environment }
+
+  record IsLaidOut {A : Type 0} (terms : List Term) (ty : Ty)
+      (next : Context → Concrete → Extent → Option A) (a : A) : Type 0 where
+    environment : Environment
+    own : Concrete
+    room : Extent
+    has_environment :
+        instantiate declarations (record { parameter_count = 0; terms = terms }) []
+        ≡ some environment
+    is_type : concrete (context_with environment) ty ≡ some own
+    has_room : extent declarations own ≡ some room
+    gives : next (context_with environment) own room ≡ some a
+
+  is_laid_out :
+      {A : Type 0} (terms : List Term) (ty : Ty) (next : Context → Concrete → Extent → Option A)
+      (a : A)
+      → bind (closed_context declarations terms) (λ context.
+        bind (concrete context ty) λ own. bind (extent declarations own) (next context own))
+        ≡ some a
+      → IsLaidOut terms ty next a
+  is_laid_out terms ty next _ found =
+      let then =
+        λ (context : Context) (own : Concrete). bind (extent declarations own) (next context own) in
+      let first = λ (context : Context). bind (concrete context ty) (then context) in
+      let (_, has_context, more) = bind_found (closed_context declarations terms) first found in
+      let (environment, has_environment, same) =
+        bind_found (instantiate declarations (record { parameter_count = 0; terms = terms }) [])
+          (λ it. some (context_with it)) has_context in
+      let context = context_with environment in
+      let (own, is_type, rest) =
+        bind_found (concrete context ty) (then context)
+          (ap first (some-injective _ _ same) ∙ more) in
+      let (room, has_room, last) = bind_found (extent declarations own) (next context own) rest in
+      record {
+        environment = environment;
+        own = own;
+        room = room;
+        has_environment = has_environment;
+        is_type = is_type;
+        has_room = has_room;
+        gives = last;
+      }
+
+  pub local_found : (id : StaticId) (contents : Contents)
+      → local_contents declarations id ≡ some contents
+      → (layout : Layout) × (layout_of_local declarations id ≡ some layout)
+        × (contents ≡ Kinds.ThreadLocal layout.size layout.align)
+  unfolding local_contents
+  local_found id contents found =
+      let next : Context → Concrete → Extent → Option Contents =
+        λ _ _ room. some (Kinds.ThreadLocal room.size room.align) in
+      let (item, is_item, more) =
+        bind_found (declarations.thread_locals id)
+          (λ item. bind (closed_context declarations item.terms) λ context.
+            bind (concrete context item.type)
+              λ own. bind (extent declarations own) (next context own))
+          found in
+      let it = is_laid_out item.terms item.type next contents more in
+      let (layout, has_layout, size, align) = has_extent it.own it.room it.has_room in
+      (layout,
+        ap
+            (λ (found : Option ThreadLocal). bind found λ one.
+              bind (instantiate declarations (record { parameter_count = 0; terms = one.terms }) [])
+                λ terms. type_layout (context_with terms) one.type)
+            is_item
+          ∙ ap
+              (λ (found : Option Environment).
+                bind found λ terms. type_layout (context_with terms) item.type)
+              it.has_environment
+          ∙ ap (λ found. bind found (layout_of declarations)) it.is_type
+          ∙ has_layout,
+        sym (some-injective _ _ it.gives) ∙ λ i. Kinds.ThreadLocal (sym size i) (sym align i))
+
+  pub local_fits : (id : StaticId) (it : Definition)
+      → symbol_of it ≡ Symbol.ThreadLocal id
+      → local_contents declarations id ≡ some it.contents
+      → FitsRoom declarations it
+  local_fits id it has_symbol found =
+      let (layout, has_layout, same) = local_found id it.contents found in
+      let fits : slot_size it.contents < room_for_local declarations id =
+        rw (same, has_layout) omega in
+      rw has_symbol fits
+
+pub datum_is_shared : (places : Places) (datum : Datum) (contents : Contents)
+    → contents_of places datum ≡ some contents
+    → is_thread_local contents ≡ false
+unfolding contents_of
+datum_is_shared places datum _ found =
+    by_test (all is_zero datum.chunks && datum.is_writable)
+      (λ is_blank. ap is_thread_local (sym (some-injective _ _ (rw is_blank at found))))
+      λ is_other.
+        let (_, _, same) =
+          bind_found (pointers_in places 0 datum.chunks) _ (rw is_other at found) in
+        ap is_thread_local (sym (some-injective _ _ same))
+        ∙ by_test datum.is_writable (λ is. rw is) λ is_not. rw is_not
+
+mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : StaticId → Bool}
+    (given : IsGiven mapped program places is_listed) where
+  mod _ (space : Space) (symbol_for : Routine → Option Symbol) where
+    pub static_address : (id : StaticId) (address : ℕ)
+        → IsAt mapped.program.base places (static_item id) address
+        → (image_of mapped space symbol_for).static_address id ≡ address
+    static_address id _ (offset, found, is_at) =
+        omega only (is_at, (given.is_there (static_item id) offset found).0)
+
+    pub local_offset : (id : StaticId) (address : ℕ) (it : Layout)
+        → IsAt mapped.program.base places (local_item id) address
+        → layout_of_local program.declarations id ≡ some it
+        → (image_of mapped space symbol_for).thread_local_offset id it.size it.align ≡ some address
+    local_offset id address it (offset, found, is_at) has_layout =
+        let defines = given.local id offset found in
+        let (layout, is_layout, has_contents) =
+          local_found program.declarations id defines.it.contents defines.has_contents in
+        let same = some-injective _ _ (sym is_layout ∙ has_layout) in
+        let is_address : address_of mapped (Symbol.ThreadLocal id) ≡ address =
+          omega only (is_at, (given.is_there (local_item id) offset found).0) in
+        local_has_offset mapped space symbol_for id it.size it.align defines.is_item
+          defines.has_symbol
+          (has_contents ∙ ap (λ (one : Layout). Kinds.ThreadLocal one.size one.align) same)
+        ∙ ap some is_address
+
+  abbrev choice_at : (origin : ℕ) → Fin (suc (address_space program.declarations.target - 2))
+  choice_at origin = (min (origin - 1) (address_space program.declarations.target - 2), omega)
+
+  abbrev placement : Placement program.declarations.target
+  placement = record {
+    of_static = λ id. address_of mapped (Symbol.Static id);
+    of_nans = λ _. 0;
+    of_function = λ _ callee. choice_at (address_in mapped places (descriptor_item callee) + 8);
+    of_table = λ _ witness. choice_at (address_in mapped places (table_item witness));
+  }
+
+  is_chosen : (origin : ℕ) → (0 < origin) × (origin < 2 ^ 48) → (choice_at origin).0 + 1 ≡ origin
+  is_chosen _ is_small =
+      let space : address_space program.declarations.target ≡ 2 ^ 64 =
+        ap address_space given.is_for_x86 in
+      omega only (is_small, space)
+
+  abbrev Described : Provenance → Type 0
+  Described = Describes mapped.program.base places
+
+  abbrev Stands : Encoding
+  Stands it n =
+      (memory : Memory)
+      → ((id : BlockId) → id < length program.statics → block_is is_real memory id ≡ true)
+      → Encodes Described memory it n
+
+  are_right : (inside : StaticId)
+      → AreRight program placement inside is_listed places (address_in mapped places) Stands
+  are_right _ = record {
+    is_for_x86 = given.is_for_x86;
+    plain = λ _ _ _. (refl, tt);
+    blank = λ _ _ _. tt;
+    is_mapped = λ item placed. omega only (is_mapped mapped places given item placed);
+    function = λ callee placed.
+        let item = descriptor_item callee in
+        let same = is_chosen _ (omega only (is_mapped mapped places given item placed)) in
+        (same, λ _ _ _. (refl, (_, is_at_address mapped places item placed, same)));
+    table = λ witness placed.
+        let item = table_item witness in
+        let same = is_chosen _ (omega only (is_mapped mapped places given item placed)) in
+        (omega only same,
+          λ _ _ _. (refl,
+            subst⁻¹ (IsAt mapped.program.base places item) same
+              (is_at_address mapped places item placed)));
+    static = λ id listed placed.
+        let (position, is_position) =
+          found_in (position_of id program.statics) (given.are_listed id listed) in
+        let (offset, found, _) = is_at_address mapped places (static_item id) placed in
+        (position, is_position, is_addressed mapped places given (static_item id) offset found,
+          λ _ _ are_real.
+            (refl, are_real position (position_is_inside id program.statics position is_position)));
+  }
+
+  is_emitted : (item : Static)
+      → Defines mapped
+          (static_item item.id)
+          0
+          (bind (static_datum program.declarations is_listed places item) (contents_of places))
+      → IsEmitted mapped program placement Described [] Unit item
+  unfolding static_datum
+  is_emitted item defines =
+      let declarations = program.declarations in
+      let (datum, is_datum, has_contents) =
+        bind_found (static_datum declarations is_listed places item) _ defines.has_contents in
+      let with_chunks : Extent → List Chunk → Option Datum = λ room chunks.
+        some (record { chunks = chunks; align = room.align; is_writable = item.writable }) in
+      let laid =
+        is_laid_out declarations item.terms item.type
+          (λ context own room.
+            bind (chunks_of is_listed places context own item.initial) (with_chunks room))
+          datum is_datum in
+      let environment = laid.environment in
+      let ty = laid.own in
+      let room = laid.room in
+      let context = context_with declarations environment in
+      let (chunks, are_chunks, same) =
+        bind_found (chunks_of is_listed places context ty item.initial) (with_chunks room)
+          laid.gives in
+      let (layout, has_layout, size, align) = has_extent declarations ty room laid.has_room in
+      let (value, is_value, represents) =
+        gives program placement item.id is_listed places (address_in mapped places) Stands
+          (are_right item.id) environment item.initial ty chunks layout are_chunks has_layout in
+      let own : Datum = record {
+        chunks = chunks;
+        align = room.align;
+        is_writable = item.writable;
+      } in
+      let holds =
+        holds_datum mapped places given own (mapped.program.offset (symbol_of defines.it))
+          defines.it.contents (ap (contents_of places) (some-injective _ _ same) ∙ has_contents) in
+      record {
+        context = context;
+        layout = layout;
+        bytes = represents.bytes;
+        has_context = (refl, laid.has_environment);
+        has_layout = ap (λ found. bind found (layout_of declarations)) laid.is_type ∙ has_layout;
+        has_bytes = ap (λ found. bind found (layout.encode 0)) is_value ∙ represents.encodes;
+        it = defines.it;
+        is_item = defines.is_item;
+        has_symbol = defines.has_symbol;
+        has_shape = (holds.size ∙ represents.size, holds.align ∙ sym align, holds.may_hold);
+        encodes = λ _ memory i are_real inside.
+            subst⁻¹ (Encodes Described memory (represents.bytes i))
+              (holds.each i (omega only (inside, represents.size)))
+              (represents.each i inside memory are_real);
+      }
+
+  untyped : (item : Static)
+      → IsEmitted mapped program placement Described [] Unit item
+      → IsEmitted mapped program placement (λ _. ⊥) [] ⊥ item
+  untyped _ it = record {
+    context = it.context;
+    layout = it.layout;
+    bytes = it.bytes;
+    has_context = it.has_context;
+    has_layout = it.has_layout;
+    has_bytes = it.has_bytes;
+    it = it.it;
+    is_item = it.is_item;
+    has_symbol = it.has_symbol;
+    has_shape = it.has_shape;
+    encodes = λ never. absurd never;
+  }
+
+mod _ (source : Behavior.Source) (host : Processor.Host) (mapped : Mapped) {places : Places}
+    {is_listed : StaticId → Bool} (given : IsGiven mapped source.program places is_listed) where
+  pub has_statics : HasStatics source host mapped (Describes mapped.program.base places) [] Unit
+  has_statics = record {
+    placement = placement mapped given;
+    is_placed = λ _. refl;
+    each = each_weaken _ _ (is_emitted mapped given) source.program.statics given.statics;
+  }
+
+  pub are_typed : HasStatics source host mapped (λ _. ⊥) [] ⊥
+  are_typed = record {
+    placement = placement mapped given;
+    is_placed = λ _. refl;
+    each =
+        each_weaken _ _
+          (λ item defines. untyped mapped given item (is_emitted mapped given item defines))
+          source.program.statics given.statics;
+  }

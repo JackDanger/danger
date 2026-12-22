@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Pages given up by `MADV_FREE`, and what other advice shares with them.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqNat, false, min, subNat, true, !◌, if◌then◌else◌, ◌&&◌,
+  ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Limits.{transferPages}
+use X86User.Linux.Interface.Chance.{lazyFreeReclaimed}
+use X86User.Linux.Mm.FileMap.{MmState-stillMaps, MmState-stillMapsIn}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{inBytes, nowhere}
+use X86User.Linux.Mm.Pages.{
+  MmState-allPages, MmState-anonymousAt, MmState-anonymousOrFree, MmState-asLoaded,
+  MmState-sealedIn, MmState-stackOrFree, setPageState, updatePages,
+}
+use X86User.Linux.Monad.{M, chance, demand, forM, getModifyMm, modifyMm, pin, when}
+use X86User.Linux.State.{
+  FrameRange, MmState, PageMap-space, PageRange, PageState, ThreadGroup-dying, UserPage,
+  eqPageState,
+}
+use X86User.Linux.State.PageState.{lazyFree, normal}
+use X86User.Machine.AddressSpace
+use X86User.Machine.AddressSpace.{Buffer}
+use X86User.Machine.KernelOps.{get, request}
+use X86User.Machine.KernelProg.{KernelReq, pure, ◌>>=◌, ◌>>◌}
+
+unfoldable pub afterFirst : (fresh : FrameRange) → List FrameRange → List FrameRange
+afterFirst fresh [] = []
+afterFirst fresh (first ∷ rest) = first ∷ fresh ∷ rest
+
+-- Fresh zero pages, but for those of files. Seals stay, and stack remains stack.
+unfoldable pub zeroPages : (p : PageRange) (x : MmState) → MmState
+zeroPages p x =
+    let files = List.filter (MmState-stillMapsIn x p) x.files in
+    let page : Nat → Option UserPage = λ i.
+      Option.map
+        (λ (m : UserPage).
+          if List.any files (λ y. MmState-stillMaps x y i) || MmState-asLoaded x i
+          then m
+          else record m { frame = x.nextFrame + i - p.first })
+        (Table.get x.pages i) in
+    let sealed =
+      List.filter
+        (λ k.
+          Option.any (λ m. m.frame == x.nextFrame + k) (page (p.first + k))
+          && ! MmState-anonymousAt x (p.first + k))
+        (List.range p.count) in
+    let fresh : FrameRange = record { first = x.nextFrame; count = p.count } in
+    let stack = MmState-stackOrFree x p in
+    let z = updatePages p (λ i _. page i) x in
+    record z {
+      nextFrame = x.nextFrame + p.count;
+      mapped = x.mapped;
+      immovable =
+          (if stack
+            then [ fresh ]
+            else List.map (λ k. record { first = x.nextFrame + k; count = 1 }) sealed)
+          ++ x.immovable;
+      stack.frames = if stack then afterFirst fresh x.stack.frames else x.stack.frames;
+    }
+
+unfoldable pub MmState-unsealedStack : (x : MmState) (p : PageRange) → Bool
+MmState-unsealedStack x p = MmState-stackOrFree x p && ! MmState-sealedIn x p
+
+-- A change to pages that must be anonymous or unsealed stack, in none of these states. It skips
+-- `surelyFree` ones.
+unfoldable pub advising : (p : PageRange) (barred : List PageState) (f : MmState → MmState) → M Unit
+advising p barred f = do
+  x ← getModifyMm f
+  demand (
+      (MmState-anonymousOrFree x p || MmState-unsealedStack x p)
+      && MmState-allPages x p λ y. Option.all (λ m. ! List.contains barred m.state) y)
+
+-- Freed, writable and not executable.
+unfoldable pub MmState-lazyFree : (x : MmState) (page : Nat) → Bool
+MmState-lazyFree x page =
+    Option.any (λ m. m.writable && ! m.executable && m.state == lazyFree) (Table.get x.pages page)
+
+-- A freed page that is written has kept its bytes, or holds zeros.
+unfoldable pub reuseFreed : (page : Nat) → M Unit
+reuseFreed page = do
+  let p : PageRange = record { first = page; count = 1 }
+  when (← chance lazyFreeReclaimed)
+      (modifyMm λ x. if MmState-lazyFree x page then zeroPages p x else x)
+  modifyMm λ x. if MmState-lazyFree x page then setPageState p [ lazyFree ] normal x else x
+
+-- A page that lingers may turn to zeros.
+unfoldable pub dropLazyFree : (page : Nat) → M Unit
+dropLazyFree page = do
+  let p : PageRange = record { first = page; count = 1 }
+  when (← chance lazyFreeReclaimed) (
+      modifyMm λ x.
+        if Option.isSome (AddressSpace.lingering (PageMap-space x.pages) page)
+        then setPageState p [ lazyFree ] normal (zeroPages p x)
+        else x)
+
+unfoldable pub pagesUnder : (r : Buffer) → PageRange
+pagesUnder r = if r.size == 0 then nowhere else PageRange.around r.start r.size
+
+-- The freed pages under the part of a buffer that a call can use.
+unfoldable pub MmState-freedUnder : (x : MmState) (r : Buffer) → List Nat
+MmState-freedUnder x r =
+    List.filter (MmState-lazyFree x)
+      (List.range' (pagesUnder r).first (min (pagesUnder r).count transferPages))
+
+unfoldable pub borrowFreed : (page : Nat) → M Unit
+borrowFreed page = do
+  modifyMm λ x. record x { borrowed = Table.set x.borrowed page true }
+  reuseFreed page
+  pin (inBytes page) pageBytes
+
+unfoldable pub returnFreed : (written : Nat → Bool) (page : Nat) → M Unit
+returnFreed written page =
+    advising (record { first = page; count = 1 }) []
+      λ x.
+        setPageState (record { first = page; count = 1 }) [ normal ]
+          (if written page then normal else lazyFree)
+          (record x { borrowed = Table.set x.borrowed page false })
+
+-- Run `c` over `room`. Pages outside `filled` stay freed.
+unfoldable pub fillingFreed :
+    {α : Type 0} (x : MmState) (room : List Buffer) (filled : α → List Buffer) (c : M α) → M α
+fillingFreed x room filled c =
+    let freed = List.flatMap (MmState-freedUnder x) room in
+    if List.isEmpty freed then c else do
+      forM borrowFreed freed
+      a ← c
+      let sure = if ThreadGroup-dying (← get).group then [] else filled a
+      let written : Nat → Bool = λ page. List.any sure λ r. PageRange.contains (pagesUnder r) page
+      request (KernelReq.unpin λ r. List.all (MmState-freedUnder x r) written)
+      forM (returnFreed written) freed
+      pure a

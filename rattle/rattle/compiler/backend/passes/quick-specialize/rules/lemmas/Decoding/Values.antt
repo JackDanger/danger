@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An rvalue or a place means the same once its operands and types are renamed.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Action, Context, as_usize, concrete, has_type
+from RattleDenotation.Expressions use Locals, evaluate, needed_align, read, store_action, with_place
+from RattleDenotation.Intrinsics use as_word
+from RattleLanguage.Options use all, bind, traverse
+from RattleLanguage.Syntax use
+    Operand, Place, Rvalue, Ty, addr, address_of, align_of, binary, cast, const_value, construct,
+    deref, element_of, extract, field_of, further, intrinsic, load, operand, size_of,
+    truncating_cast, unaligned, unary, variant_at, variant_of, with_addr
+from RattleLanguage.Types use Concrete, Environment, lookup
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value
+from RattleMirOptimizer.Propagate use type_of_field
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use Each, aligned_as
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+from std.Path use ap, fun_ext, refl, subst, ◌≡◌
+
+abbrev pub SameType : (new old : Context) (s t : Ty) → Type 0
+SameType new old s t = concrete new s ≡ concrete old t
+
+abbrev pub SameRead : (new old : Context) (l m : Locals) (a b : Operand) → Type 0
+SameRead new old l m a b = read new l a ≡ read old m b
+
+mod _ (new old : Context) (l m : Locals) where
+  abbrev pub IsAt : (p q : Place) → Type 0
+  IsAt (deref a s) (deref b t) = SameRead new old l m a b × SameType new old s t
+  IsAt (field_of p i j) (field_of q k n) = IsAt p q × (i ≡ k) × (j ≡ n)
+  IsAt (element_of p a) (element_of q b) = IsAt p q × SameRead new old l m a b
+  IsAt (unaligned p) (unaligned q) = IsAt p q
+  IsAt (further p a) (further q b) = IsAt p q × SameRead new old l m a b
+  IsAt _ _ = ⊥
+
+  abbrev pub IsAs : (e f : Rvalue) → Type 0
+  IsAs (operand a) (operand b) = SameRead new old l m a b
+  IsAs (unary p s a) (unary q t b) = (p ≡ q) × SameType new old s t × SameRead new old l m a b
+  IsAs (binary p s a c) (binary q t b d) =
+      (p ≡ q) × SameType new old s t × SameRead new old l m a b × SameRead new old l m c d
+  IsAs (cast s u a) (cast t v b) =
+      SameType new old s t × SameType new old u v × SameRead new old l m a b
+  IsAs (truncating_cast s u a) (truncating_cast t v b) =
+      SameType new old s t × SameType new old u v × SameRead new old l m a b
+  IsAs (construct s i news) (construct t j olds) =
+      SameType new old s t × (i ≡ j) × Each (SameRead new old l m) news olds
+  IsAs (extract a i j) (extract b k n) = SameRead new old l m a b × (i ≡ k) × (j ≡ n)
+  IsAs (variant_of a) (variant_of b) = SameRead new old l m a b
+  IsAs (load p) (load q) = IsAt p q
+  IsAs (variant_at p) (variant_at q) = IsAt p q
+  IsAs (address_of p) (address_of q) = IsAt p q
+  IsAs (size_of s) (size_of t) = SameType new old s t
+  IsAs (align_of s) (align_of t) = SameType new old s t
+  IsAs (const_value i) (const_value j) = lookup new.environment i ≡ lookup old.environment j
+  IsAs (intrinsic addr news) (intrinsic addr olds) = Each (SameRead new old l m) news olds
+  IsAs (intrinsic with_addr news) (intrinsic with_addr olds) = Each (SameRead new old l m) news olds
+  IsAs _ _ = ⊥
+
+  pub at_either :
+      (kind : Bool) (p q : Place) → IsAt p q → IsAt (aligned_as kind p) (aligned_as kind q)
+  at_either true _ _ it = it
+  at_either false _ _ it = it
+
+  pub read_alike : (news olds : List Operand)
+      → Each (SameRead new old l m) news olds
+      → traverse (read new l) news ≡ traverse (read old m) olds
+  read_alike [] [] _ = refl
+  read_alike (_ ∷ news) (_ ∷ olds) (first, rest) = rw (first, read_alike news olds rest) refl
+  read_alike _ _ never = absurd never
+
+  aligned_alike : (p q : Place) → IsAt p q → needed_align p ≡ needed_align q
+  aligned_alike (deref _ _) (deref _ _) _ = refl
+  aligned_alike (field_of p _ _) (field_of q _ _) it = aligned_alike p q it.0
+  aligned_alike (element_of p _) (element_of q _) it = aligned_alike p q it.0
+  aligned_alike (further p _) (further q _) it = aligned_alike p q it.0
+  aligned_alike (unaligned _) (unaligned _) _ = refl
+  aligned_alike _ _ never = absurd never
+
+mod _ (new : Context) (terms : Environment) (l m : Locals) where
+  abbrev old : Context
+  old = record new { environment = terms }
+
+  arrive_alike : (p q : Place) (next : Pointer → Concrete → Option Action)
+      → IsAt new old l m p q
+      → with_place new l p next ≡ with_place old m q next
+  arrive_alike (deref _ _) (deref _ _) _ (a, ty) = rw (a, ty) refl
+  arrive_alike (field_of p _ _) (field_of q _ _) _ (base, i, j) =
+      rw (i, j) (arrive_alike p q _ base)
+  arrive_alike (element_of p _) (element_of q b) _ (base, a) =
+      rw a (ap (bind (bind (read old m b) (as_usize old))) (fun_ext λ _. arrive_alike p q _ base))
+  arrive_alike (further p _) (further q b) _ (base, a) =
+      rw a (ap (bind (bind (read old m b) (as_word old))) (fun_ext λ _. arrive_alike p q _ base))
+  arrive_alike (unaligned p) (unaligned q) next base = arrive_alike p q next base
+  arrive_alike _ _ _ never = absurd never
+
+  evaluate_beside : (e f : Rvalue) → IsAs new old l m e f → evaluate new l e ≡ evaluate old m f
+  evaluate_beside (operand _) (operand _) a = rw a refl
+  evaluate_beside (unary _ _ _) (unary _ _ _) (p, s, a) = rw (p, s, a) refl
+  evaluate_beside (binary _ _ _ _) (binary _ _ _ _) (p, s, a, c) = rw (p, s, a, c) refl
+  evaluate_beside (cast _ _ _) (cast _ _ _) (s, u, a) = rw (s, u, a) refl
+  evaluate_beside (truncating_cast _ _ _) (truncating_cast _ _ _) (s, u, a) = rw (s, u, a) refl
+  evaluate_beside (construct _ _ news) (construct _ _ olds) (s, i, all) =
+      rw (s, i, read_alike new old l m news olds all) refl
+  evaluate_beside (extract _ _ _) (extract _ _ _) (a, i, j) = rw (a, i, j) refl
+  evaluate_beside (variant_of _) (variant_of _) a = rw a refl
+  evaluate_beside (load p) (load q) it =
+      rw (aligned_alike new old l m p q it) (arrive_alike p q _ it)
+  evaluate_beside (variant_at p) (variant_at q) it =
+      rw (aligned_alike new old l m p q it) (arrive_alike p q _ it)
+  evaluate_beside (address_of p) (address_of q) it = arrive_alike p q _ it
+  evaluate_beside (size_of _) (size_of _) s = rw s refl
+  evaluate_beside (align_of _) (align_of _) s = rw s refl
+  evaluate_beside (const_value _) (const_value _) same = rw same refl
+  evaluate_beside (intrinsic addr news) (intrinsic addr olds) all =
+      rw (read_alike new old l m news olds all) refl
+  evaluate_beside (intrinsic with_addr news) (intrinsic with_addr olds) all =
+      rw (read_alike new old l m news olds all) refl
+  evaluate_beside (intrinsic _ _) (intrinsic _ _) never = absurd never
+  evaluate_beside _ _ never = absurd never
+
+  store_beside : (p q : Place) (a b : Operand) (nans : ℕ)
+      → IsAt new old l m p q
+      → SameRead new old l m a b
+      → store_action new l p a nans ≡ store_action old m q b nans
+  store_beside p q _ _ _ it a = rw (a, aligned_alike new old l m p q it) (arrive_alike p q _ it)
+
+mod _ (new old : Context) (same : new.declarations ≡ old.declarations) where
+  over : (P : Context → Type 0) → P (record new { environment = old.environment }) → P old
+  over P = subst (λ declarations. P (record old { declarations = declarations })) same
+
+  pub evaluate_alike :
+      (l m : Locals) (e f : Rvalue) → IsAs new old l m e f → evaluate new l e ≡ evaluate old m f
+  evaluate_alike l m e f =
+      over (λ it. IsAs new it l m e f → evaluate new l e ≡ evaluate it m f)
+        (evaluate_beside new old.environment l m e f)
+
+  pub store_alike : (l m : Locals) (p q : Place) (a b : Operand) (nans : ℕ)
+      → IsAt new old l m p q
+      → SameRead new old l m a b
+      → store_action new l p a nans ≡ store_action old m q b nans
+  store_alike l m p q a b nans =
+      over
+        (λ it.
+          IsAt new it l m p q
+          → SameRead new it l m a b
+          → store_action new l p a nans ≡ store_action it m q b nans)
+        (store_beside new old.environment l m p q a b nans)
+
+  pub typed_alike :
+      (s t : Ty) (x : Value) → SameType new old s t → has_type new x s ≡ has_type old x t
+  typed_alike s t x =
+      over (λ it. SameType new it s t → has_type new x s ≡ has_type it x t) λ p. rw p refl
+
+  pub field_alike : (variant index : ℕ) (whole : Concrete)
+      → type_of_field new variant index whole ≡ type_of_field old variant index whole
+  field_alike variant index whole =
+      over (λ it. type_of_field new variant index whole ≡ type_of_field it variant index whole) refl

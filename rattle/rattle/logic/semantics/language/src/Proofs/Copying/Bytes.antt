@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Losing information, for bytes and for the numbers and provenance in them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, byte_provenance, digits, in_order, in_range, number_bytes, overwrite,
+    read_digits, read_number, read_provenance, same_provenance
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Bytes use provenance_found, same_provenance_refl
+from RattleLanguage.Proofs.Information use AreBytes, ByteBelow, BytesBelow, ProvenanceBelow
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Target use Endianness, big_endian, little_endian
+from RattleLanguage.Value use Byte, Provenance, byte, no_provenance, uninit
+from native.Bool use all_below
+from std.Bool use cond, false, false≢true, true
+from std.Logic use inl, inr
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub byte_refl : (b : Byte) → ByteBelow b b
+byte_refl uninit = refl
+byte_refl (byte _ _) = (refl, inr refl)
+
+pub overwrite_below : (r : Range) (new old : Bytes) (i : ℕ) (Holds : Byte → Type 0)
+    → ((j : ℕ) → j < r.size → r.start + j ≡ i → Holds (new j))
+    → (in_range r i ≡ false → Holds (old i))
+    → Holds (overwrite r new old i)
+overwrite_below r new old i Holds inside outside =
+    (elim (in_range r i)
+        as (λ b. in_range r i ≡ b → Holds (elim b [ true ↦ new (i - r.start) | false ↦ old i ])) [
+          | true ↦ λ within. inside (i - r.start) (grind_qf only within) (grind_qf only within)
+          | false ↦ outside
+        ])
+      refl
+
+pub overwrite_grows : (r : Range) (new old newer older : Bytes)
+    → BytesBelow r.size new newer
+    → (i : ℕ) → ByteBelow (old i) (older i)
+    → ByteBelow (overwrite r new old i) (overwrite r newer older i)
+overwrite_grows r new old newer older inside i outside =
+    (elim (in_range r i)
+        as (λ b.
+          in_range r i ≡ b
+          → ByteBelow (elim b [ true ↦ new (i - r.start) | false ↦ old i ])
+              (elim b [ true ↦ newer (i - r.start) | false ↦ older i ])) [
+                | true ↦ λ within. inside (i - r.start) (grind_qf only within)
+                | false ↦ λ _. outside
+              ])
+      refl
+
+-- ---- Numbers
+
+record FirstDigit (size : ℕ) (bytes : Bytes) (n : ℕ) : Type 0 where
+  low : ℕ
+  high : ℕ
+  has_low : byte_number (bytes 0) ≡ some low
+  has_high : read_digits size (λ i. bytes (suc i)) ≡ some high
+  total : low + 256 * high ≡ n
+
+first_digit : (size : ℕ) (bytes : Bytes) (n : ℕ)
+    → read_digits (suc size) bytes ≡ some n
+    → FirstDigit size bytes n
+first_digit size bytes n found =
+    let rest = read_digits size λ i. bytes (suc i) in
+    let (low, has_low, more) =
+      bind_found {B = ℕ} (byte_number (bytes 0)) (λ a. bind rest λ b. some (a + 256 * b)) found in
+    let (high, has_high, same) = bind_found {B = ℕ} rest (λ b. some (low + 256 * b)) more in
+    record {
+      low = low;
+      high = high;
+      has_low = has_low;
+      has_high = has_high;
+      total = some-injective (low + 256 * high) n same;
+    }
+
+byte_grows : (less more : Byte) (n : ℕ)
+    → ByteBelow less more
+    → byte_number less ≡ some n
+    → byte_number more ≡ some n
+byte_grows uninit _ n _ never = absurd (none-ne-some n never)
+byte_grows (byte _ _) uninit _ never _ = absurd never
+byte_grows (byte _ _) (byte _ _) _ below found = ap {B = Option ℕ} some (sym below.0) ∙ found
+
+digits_grow : (size : ℕ) (less more : Bytes) (n : ℕ)
+    → BytesBelow size less more
+    → read_digits size less ≡ some n
+    → read_digits size more ≡ some n
+digits_grow zero _ _ _ _ found = found
+digits_grow (suc size) less more n below found =
+    let it = first_digit size less n found in
+    let low = byte_grows (less 0) (more 0) it.low (below 0 omega) it.has_low in
+    let high =
+      digits_grow size (λ i. less (suc i)) (λ i. more (suc i)) it.high
+        (λ i inside. below (suc i) omega) it.has_high in
+    rw (low, high) (ap {B = Option ℕ} some it.total)
+
+pub number_grows : (order : Endianness) (size : ℕ) (less more : Bytes) (n : ℕ)
+    → BytesBelow size less more
+    → read_number order size less ≡ some n
+    → read_number order size more ≡ some n
+number_grows little_endian size less more n below = digits_grow size less more n below
+number_grows big_endian size less more n below =
+    digits_grow size (in_order big_endian size less) (in_order big_endian size more) n
+      λ i inside. below (size - 1 - i) omega
+
+rewritten_byte : (b : Byte) (n : ℕ) (p : Provenance)
+    → is_byte b ≡ true
+    → byte_number b ≡ some n
+    → ProvenanceBelow p (byte_provenance b)
+    → (n < 256) × ByteBelow (byte n p) b
+rewritten_byte uninit n _ _ never _ = absurd (none-ne-some n never)
+rewritten_byte (byte m _) n _ small found below =
+    let same = some-injective m n found in (grind_qf only (small, same), (sym same, below))
+
+abbrev pub AllHave : Provenance → (size : ℕ) → Bytes → Type 0
+AllHave p size bytes = (i : ℕ) → i < size → ProvenanceBelow p (byte_provenance (bytes i))
+
+rewritten_digits : (size : ℕ) (bytes : Bytes) (n : ℕ) (p : Provenance)
+    → AreBytes bytes
+    → read_digits size bytes ≡ some n
+    → AllHave p size bytes
+    → (n < 256 ^ size) × BytesBelow size (digits n p) bytes
+rewritten_digits zero _ n _ _ found _ =
+    (omega only (some-injective 0 n found), λ i never. absurd omega)
+rewritten_digits (suc size) bytes n p valid found have =
+    let it = first_digit size bytes n found in
+    let (small, first) = rewritten_byte (bytes 0) it.low p (valid 0) it.has_low (have 0 omega) in
+    let (bounded, rest) =
+      rewritten_digits size (λ i. bytes (suc i)) it.high p (λ i. valid (suc i)) it.has_high
+        λ i inside. have (suc i) omega in
+    let low : it.low ≡ n % 256 = omega only (small, it.total) in
+    let high : it.high ≡ n / 256 = omega only (small, it.total) in
+    (omega only (small, bounded, it.total, native.Nat.pow-suc 256 size),
+      elim [
+        | zero ↦ λ _. subst (λ m. ByteBelow (byte m p) (bytes 0)) low first
+        | suc i ↦
+            λ inside. subst (λ m. ByteBelow (digits m p i) (bytes (suc i))) high (rest i omega)
+      ])
+
+-- Writing back a number that was read, with a provenance that its bytes had.
+pub rewritten : (order : Endianness) (size : ℕ) (bytes : Bytes) (n : ℕ) (p : Provenance)
+    → AreBytes bytes
+    → read_number order size bytes ≡ some n
+    → AllHave p size bytes
+    → (n < 256 ^ size) × BytesBelow size (number_bytes order size n p) bytes
+rewritten little_endian size bytes n p valid found have =
+    rewritten_digits size bytes n p valid found have
+rewritten big_endian size bytes n p valid found have =
+    let (small, below) =
+      rewritten_digits size (in_order big_endian size bytes) n p (λ i. valid (size - 1 - i)) found
+        λ i inside. have (size - 1 - i) omega in
+    (small,
+      λ i inside.
+        let twice : size - 1 - (size - 1 - i) ≡ i = omega in
+        subst (λ j. ByteBelow (digits n p (size - 1 - i)) (bytes j)) twice
+          (below (size - 1 - i) omega))
+
+-- ---- Provenance
+
+pub all_have_it : (size : ℕ) (bytes : Bytes) → AllHave (read_provenance size bytes) size bytes
+all_have_it size bytes i inside =
+    let first = byte_provenance (bytes 0) in
+    let agrees = λ (j : ℕ). same_provenance (byte_provenance (bytes j)) first in
+    (elim (all_below size agrees)
+        as (λ b.
+          all_below size agrees ≡ b
+          → ProvenanceBelow (cond b first no_provenance) (byte_provenance (bytes i))) [
+            | true ↦ λ each. inr (sym (
+                  provenance_found (byte_provenance (bytes i)) first
+                    (native.Bool.of_all_below size agrees each i inside)))
+            | false ↦ λ _. inl refl
+          ])
+      refl
+
+kept_provenance : (p : Provenance) (less more : Byte)
+    → (p ≡ no_provenance → ⊥)
+    → ProvenanceBelow p (byte_provenance less)
+    → ByteBelow less more
+    → byte_provenance more ≡ p
+kept_provenance _ _ _ has_one (inl lost) _ = absurd (has_one lost)
+kept_provenance _ uninit _ has_one (inr lost) _ = absurd (has_one lost)
+kept_provenance _ (byte _ _) uninit _ (inr _) never = absurd never
+kept_provenance _ (byte _ _) (byte _ _) has_one (inr same) below = elim below.1 [
+  | inl lost ↦ absurd (has_one (same ∙ lost))
+  | inr kept ↦ sym (same ∙ kept)
+]
+
+pub provenance_grows : (size : ℕ) (less more : Bytes)
+    → 0 < size
+    → BytesBelow size less more
+    → ProvenanceBelow (read_provenance size less) (read_provenance size more)
+provenance_grows size less more not_empty below =
+    let p = read_provenance size less in
+    (elim (same_provenance p no_provenance)
+        as (λ b.
+          same_provenance p no_provenance ≡ b → ProvenanceBelow p (read_provenance size more)) [
+            | true ↦ λ lost. inl (provenance_found p no_provenance lost)
+            | false ↦ λ differs.
+                let each : (i : ℕ) → i < size → byte_provenance (more i) ≡ p = λ i inside.
+                  kept_provenance p (less i) (more i)
+                    (λ lost.
+                      false≢true (sym differs ∙ ap (λ q. same_provenance q no_provenance) lost))
+                    (all_have_it size less i inside) (below i inside) in
+                let agree =
+                  native.Bool.all_below_of_forall size
+                    (λ i. same_provenance (byte_provenance (more i)) (byte_provenance (more 0)))
+                    λ i inside.
+                      (λ j. same_provenance (each i inside j) (each 0 not_empty j))
+                      ∙ same_provenance_refl p in
+                inr (sym (
+                  ap (λ b. cond b (byte_provenance (more 0)) no_provenance) agree
+                  ∙ each 0 not_empty))
+          ])
+      refl
+
+-- ---- The number that gives NaNs their bits
+
+abbrev pub digit : (n place : ℕ) → ℕ
+digit n zero = n % 256
+digit n (suc place) = digit (n / 256) place
+
+abbrev pub Offers : (nans size : ℕ) (wanted : ℕ → ℕ) → Type 0
+Offers nans size wanted = (i : ℕ) → i < size → digit nans i ≡ wanted i % 256
+
+pub digit_of_shifted : (offset n i : ℕ) → digit (n / 256 ^ offset) i ≡ digit n (offset + i)
+digit_of_shifted zero n i =
+    let same : n / 256 ^ 0 ≡ n = omega in λ j. digit (same j) (sym (native.Nat.zero-add i) j)
+digit_of_shifted (suc offset) n i =
+    let split : n / 256 ^ suc offset ≡ n / 256 / 256 ^ offset =
+      ap (λ m. n / m) (native.Nat.pow-succ' 256 offset)
+      ∙ sym (native.Nat.div-div-eq-div-mul n 256 (256 ^ offset)) in
+    let place : suc (offset + i) ≡ suc offset + i = omega in
+    ap (λ m. digit m i) split ∙ digit_of_shifted offset (n / 256) i ∙ ap (digit n) place
+
+pub some_offer : (size : ℕ) (wanted : ℕ → ℕ) → (nans : ℕ) × Offers nans size wanted
+some_offer zero _ = (0, λ i never. absurd omega)
+some_offer (suc size) wanted =
+    let (rest, offers) = some_offer size λ i. wanted (suc i) in
+    let high : (wanted 0 % 256 + 256 * rest) / 256 ≡ rest = omega in
+    (wanted 0 % 256 + 256 * rest,
+      elim [ zero ↦ λ _. omega | suc i ↦ λ inside. ap (λ m. digit m i) high ∙ offers i omega ])
+
+pub low_digits : (size nans bits : ℕ)
+    → bits < 256 ^ size
+    → Offers nans size (digit bits)
+    → (above : ℕ) × (nans ≡ bits + 256 ^ size * above)
+low_digits zero nans bits small _ = (nans, omega)
+low_digits (suc size) nans bits small offers =
+    let first : nans % 256 ≡ bits % 256 % 256 = offers 0 omega in
+    let (above, rest) =
+      low_digits size (nans / 256) (bits / 256) (omega only (small, native.Nat.pow-suc 256 size))
+        λ i inside. offers (suc i) omega in
+    let scaled : 256 ^ suc size * above ≡ 256 * (256 ^ size * above) =
+      ap (λ m. m * above) (native.Nat.pow-succ' 256 size)
+      ∙ native.Nat.mul_assoc 256 (256 ^ size) above in
+    (above, omega only (first, rest, scaled))

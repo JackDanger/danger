@@ -1,0 +1,255 @@
+use crate::mir::*;
+use crate::program::Program;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+const DESCRIPTION_LIMIT: usize = 160;
+
+pub type Concrete = u32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    Scalar(Ty),
+    Array(Concrete, u64),
+    Simd(Concrete, u64),
+    MaybeUninit(Concrete),
+    Const(u64),
+    Named(ItemId, Vec<Concrete>),
+    Witness(ItemId, Vec<Concrete>),
+}
+
+pub type Environment = Rc<Vec<Option<Concrete>>>;
+
+pub struct Terms<'p> {
+    pub program: &'p Program,
+    nodes: Vec<Node>,
+    handles: HashMap<Node, Concrete>,
+    impl_environments: HashMap<(ItemId, Vec<Concrete>), Environment>,
+    type_environments: HashMap<(ItemId, Vec<Concrete>), Environment>,
+}
+
+impl<'p> Terms<'p> {
+    pub fn new(program: &'p Program) -> Self {
+        Terms {
+            program,
+            nodes: Vec::new(),
+            handles: HashMap::new(),
+            impl_environments: HashMap::new(),
+            type_environments: HashMap::new(),
+        }
+    }
+
+    pub fn intern(&mut self, node: Node) -> Concrete {
+        if let Some(&handle) = self.handles.get(&node) {
+            return handle;
+        }
+        let handle = self.nodes.len() as Concrete;
+        self.nodes.push(node.clone());
+        self.handles.insert(node, handle);
+        handle
+    }
+
+    pub fn node(&self, handle: Concrete) -> &Node {
+        &self.nodes[handle as usize]
+    }
+
+    pub fn scalar(&mut self, ty: Ty) -> Concrete {
+        assert!(!matches!(ty, Ty::Term(_)));
+        self.intern(Node::Scalar(ty))
+    }
+
+    pub fn as_const(&self, handle: Concrete) -> Result<u64, String> {
+        match self.node(handle) {
+            Node::Const(value) => Ok(*value),
+            other => Err(format!("{other:?} is not a constant")),
+        }
+    }
+
+    pub fn as_witness(&self, handle: Concrete) -> Result<(ItemId, Vec<Concrete>), String> {
+        match self.node(handle) {
+            Node::Witness(id, arguments) => Ok((*id, arguments.clone())),
+            other => Err(format!("{other:?} is not a witness")),
+        }
+    }
+
+    pub fn lookup(&self, environment: &[Option<Concrete>], index: TermIndex) -> Result<Concrete, String> {
+        match environment.get(index as usize) {
+            Some(Some(value)) => Ok(*value),
+            Some(None) => Err(format!("term {index} has no value here")),
+            None => Err(format!("term {index} is past the {} terms here", environment.len())),
+        }
+    }
+
+    pub fn resolve(&mut self, environment: &[Option<Concrete>], ty: Ty) -> Result<Concrete, String> {
+        match ty {
+            Ty::Term(index) => self.lookup(environment, index),
+            scalar => Ok(self.scalar(scalar)),
+        }
+    }
+
+    pub fn instantiate(&mut self, generics: &Generics, arguments: &[Concrete]) -> Environment {
+        let mut values: Vec<Option<Concrete>> = arguments.iter().map(|&a| Some(a)).collect();
+        while values.len() < generics.parameter_count as usize {
+            values.push(None);
+        }
+        for term in &generics.terms {
+            let value = self.evaluate(&values, term).ok();
+            values.push(value);
+        }
+        Rc::new(values)
+    }
+
+    pub fn opened(&mut self, environment: &[Option<Concrete>], witness: Concrete, terms: &[Term]) -> Environment {
+        let mut values = environment.to_vec();
+        values.push(Some(witness));
+        for term in terms {
+            let value = self.evaluate(&values, term).ok();
+            values.push(value);
+        }
+        Rc::new(values)
+    }
+
+    pub fn impl_of(&self, witness: Concrete) -> Option<(ItemId, usize)> {
+        match self.node(witness) {
+            Node::Witness(id, arguments) => Some((*id, arguments.len())),
+            _ => None,
+        }
+    }
+
+    pub fn evaluate(&mut self, earlier: &[Option<Concrete>], term: &Term) -> Result<Concrete, String> {
+        let node = match term {
+            Term::Type(ty) => return self.resolve(earlier, *ty),
+            Term::FixedArray(element, length) => Node::Array(self.resolve(earlier, *element)?, *length),
+            Term::FixedSimd(lane, count) => Node::Simd(self.resolve(earlier, *lane)?, *count as u64),
+            Term::MaybeUninit(inner) => Node::MaybeUninit(self.resolve(earlier, *inner)?),
+            Term::Const(number) => Node::Const(*number),
+            Term::Array(element, length) => {
+                let length = self.lookup(earlier, *length)?;
+                Node::Array(self.lookup(earlier, *element)?, self.as_const(length)?)
+            }
+            Term::Simd(lane, count) => {
+                let count = self.lookup(earlier, *count)?;
+                Node::Simd(self.lookup(earlier, *lane)?, self.as_const(count)?)
+            }
+            Term::Named(id, indices) => Node::Named(*id, self.lookup_all(earlier, indices)?),
+            Term::Impl(id, indices) => Node::Witness(*id, self.lookup_all(earlier, indices)?),
+            Term::Apply(witness, indices) => {
+                let (id, mut arguments) = self.as_witness(self.lookup(earlier, *witness)?)?;
+                arguments.extend(self.lookup_all(earlier, indices)?);
+                Node::Witness(id, arguments)
+            }
+            Term::Part(witness, index) => {
+                let witness = self.lookup(earlier, *witness)?;
+                return self.part(witness, *index);
+            }
+        };
+        Ok(self.intern(node))
+    }
+
+    fn lookup_all(&self, environment: &[Option<Concrete>], indices: &[TermIndex]) -> Result<Vec<Concrete>, String> {
+        indices.iter().map(|&i| self.lookup(environment, i)).collect()
+    }
+
+    pub fn impl_environment(&mut self, witness: Concrete) -> Result<(ItemId, Environment), String> {
+        let (id, arguments) = self.as_witness(witness)?;
+        let key = (id, arguments);
+        if let Some(environment) = self.impl_environments.get(&key) {
+            return Ok((id, environment.clone()));
+        }
+        let program = self.program;
+        let implementation = program.impls.get(&id).ok_or_else(|| format!("no impl {id:#x}"))?;
+        let environment = self.instantiate(&implementation.generics, &key.1);
+        self.impl_environments.insert(key, environment.clone());
+        Ok((id, environment))
+    }
+
+    pub fn part(&mut self, witness: Concrete, index: u32) -> Result<Concrete, String> {
+        let (id, environment) = self.impl_environment(witness)?;
+        let program = self.program;
+        let parts = &program.impls[&id].parts;
+        let term = *parts.get(index as usize).ok_or_else(|| format!("impl {id:#x} has no part {index}"))?;
+        self.lookup(&environment, term)
+    }
+
+    pub fn method(&mut self, witness: Concrete, trait_id: ItemId, index: u32) -> Result<(ItemId, Vec<Concrete>), String> {
+        let (id, environment) = self.impl_environment(witness)?;
+        let program = self.program;
+        let implementation = &program.impls[&id];
+        if implementation.trait_id != trait_id {
+            return Err(format!("impl {id:#x} is not of trait {trait_id:#x}"));
+        }
+        let method = implementation
+            .methods
+            .get(index as usize)
+            .ok_or_else(|| format!("impl {id:#x} has no method {index}"))?;
+        Ok((method.function, self.lookup_all(&environment, &method.arguments)?))
+    }
+
+    pub fn type_environment(&mut self, id: ItemId, arguments: &[Concrete]) -> Result<Environment, String> {
+        let key = (id, arguments.to_vec());
+        if let Some(environment) = self.type_environments.get(&key) {
+            return Ok(environment.clone());
+        }
+        let program = self.program;
+        let (_, definition) = program.types.get(&id).ok_or_else(|| format!("no type {id:#x}"))?;
+        let environment = self.instantiate(&definition.generics, arguments);
+        self.type_environments.insert(key, environment.clone());
+        Ok(environment)
+    }
+
+    pub fn describe(&self, handle: Concrete) -> String {
+        let mut text = String::new();
+        self.describe_into(handle, &mut text);
+        text
+    }
+
+    fn describe_into(&self, handle: Concrete, text: &mut String) {
+        if text.len() >= DESCRIPTION_LIMIT {
+            if !text.ends_with('…') {
+                text.push('…');
+            }
+            return;
+        }
+        match self.node(handle) {
+            Node::Scalar(ty) => text.push_str(&format!("{ty:?}")),
+            Node::Array(element, length) => {
+                text.push('[');
+                self.describe_into(*element, text);
+                text.push_str(&format!("; {length}]"));
+            }
+            Node::Simd(lane, count) => {
+                text.push_str("simd<");
+                self.describe_into(*lane, text);
+                text.push_str(&format!(", {count}>"));
+            }
+            Node::MaybeUninit(inner) => {
+                text.push_str("MaybeUninit<");
+                self.describe_into(*inner, text);
+                text.push('>');
+            }
+            Node::Const(value) => text.push_str(&value.to_string()),
+            Node::Named(id, arguments) | Node::Witness(id, arguments) => {
+                let name = self
+                    .program
+                    .types
+                    .get(id)
+                    .map(|(name, _)| name.as_str())
+                    .or_else(|| self.program.impl_names.get(id).map(String::as_str));
+                match name {
+                    Some(name) => text.push_str(name),
+                    None => text.push_str(&format!("{id:#x}")),
+                }
+                if !arguments.is_empty() {
+                    text.push('<');
+                    for (index, &argument) in arguments.iter().enumerate() {
+                        if index > 0 {
+                            text.push_str(", ");
+                        }
+                        self.describe_into(argument, text);
+                    }
+                    text.push('>');
+                }
+            }
+        }
+    }
+}

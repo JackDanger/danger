@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An open file is a session: its `openat`, the calls on the descriptor that it gave, and its `close`.
+--
+-- A call by path is a session too. It may have any paths and flags, so a claim has to check those.
+--
+-- Nothing here assumes that descriptors are unique. `Lemmas/Numbers` shows that if they are, the numbers alone say
+-- which file a call is on.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use MayBe, Session
+from RattleDescriptions.Io.Sessions use Log, OfLastStep, Preserves, history, is_start, then_call
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use any
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub data Stage : Type 0 where
+  -- Session 0 and each stream's session have calls on standard input, output and error, or on no file.
+  standard : Stage
+  unopened : Stage
+  open_as : (descriptor : ℕ) → Stage
+  -- It failed to open, it was closed, or it was one call by path. Linux frees the descriptor even if `close` fails.
+  over : Stage
+  misused : Stage
+
+-- How a system call other than `openat` says which file it means. One that isn't listed is a misuse.
+pub data Naming : Type 0 where
+  by_descriptor by_path no_file unlisted : Naming
+
+abbrev pub is_among : Exchange → (names : List String) → Bool
+is_among call = any λ (name : String). is_named name call.request.name
+
+-- A call by descriptor takes no path and no second descriptor, and gives none. A negative clock would name a
+-- descriptor, but the clocks' signatures allow only 0 to 7.
+abbrev pub naming : Exchange → Naming
+naming call =
+    cond
+      (is_among call [ "read", "write", "close", "fstat", "fsync", "fdatasync", "ftruncate", "lseek",
+        "pread64", "pwrite64", "getdents64" ])
+      by_descriptor
+      (cond (is_among call [ "renameat2", "unlinkat", "newfstatat", "mkdirat" ]) by_path (
+        cond (is_among call [ "clock_gettime", "clock_getres", "nanosleep", "clock_nanosleep", "getrandom" ])
+          no_file unlisted))
+
+-- The first of these is the descriptor.
+abbrev pub if_by_descriptor : Naming → (arguments : List ℕ) → List ℕ
+if_by_descriptor by_descriptor arguments = arguments
+if_by_descriptor _ _ = []
+
+abbrev pub is_on_any : (is_wanted : ℕ → Bool) → Exchange → Bool
+is_on_any is_wanted call =
+    not (is_named "openat" call.request.name)
+    && elim (if_by_descriptor (naming call) call.request.arguments) as (λ _. Bool) [
+      | own ∷ _ ↦ is_wanted own
+      | [] ↦ false
+    ]
+
+abbrev pub is_on : (descriptor : ℕ) → Exchange → Bool
+is_on descriptor = is_on_any λ own. eqb own descriptor
+
+abbrev pub is_no_file : Naming → Bool
+is_no_file no_file = true
+is_no_file _ = false
+
+-- Every thread shares the standard streams, so none may close, move or resize one.
+abbrev pub is_standard : Exchange → Bool
+is_standard call =
+    (is_among call [ "read", "write", "fstat" ] && is_on_any (λ own. ltb own 3) call)
+    || (not (is_named "openat" call.request.name) && is_no_file (naming call))
+
+abbrev pub as_a_stream : (is_start : Bool) (arguments : List ℕ) → Stage
+as_a_stream true [] = standard
+as_a_stream _ _ = misused
+
+-- A call by path takes its directories and then its flags or its mode. Only the working directory is allowed.
+abbrev pub are_here : (arguments : List ℕ) → Bool
+are_here [] = true
+are_here [ _ ] = true
+are_here (directory ∷ next ∷ rest) = eqb directory 0xffffff9c && are_here (next ∷ rest)
+
+abbrev pub without_opening : Naming → (is_start : Bool) (arguments : List ℕ) → Stage
+without_opening by_path _ arguments = cond (are_here arguments) over misused
+without_opening _ starts arguments = as_a_stream starts arguments
+
+abbrev pub next_stage : Stage → Exchange → Stage
+next_stage standard call = cond (is_standard call) standard misused
+next_stage unopened call =
+    cond (is_named "openat" call.request.name)
+      (elim call.result [ pos descriptor ↦ open_as descriptor | _ ↦ over ])
+      (without_opening (naming call) (is_start call) call.request.arguments)
+next_stage (open_as descriptor) call =
+    cond (is_on descriptor call)
+      (cond (is_named "close" call.request.name) over (open_as descriptor)) misused
+next_stage _ _ = misused
+
+abbrev pub stage_from : Stage → List Exchange → Stage
+stage_from stage [] = stage
+stage_from stage (call ∷ rest) = stage_from (next_stage stage call) rest
+
+abbrev pub stage_of : (calls : List Exchange) → Stage
+stage_of = stage_from unopened
+
+abbrev pub first_stage : (session : ℕ) → Stage
+first_stage zero = standard
+first_stage (suc _) = unopened
+
+abbrev pub stage_in : (session : ℕ) (calls : List Exchange) → Stage
+stage_in session = stage_from (first_stage session)
+
+abbrev pub may_go_on : Stage → Bool
+may_go_on standard = true
+may_go_on unopened = true
+may_go_on (open_as _) = true
+may_go_on _ = false
+
+-- So no file is used before it opens or after it closes, and none is closed twice. An `openat`'s
+-- directory doesn't count as a use.
+abbrev pub AreFiles : Log → Type 0
+AreFiles log = (file : ℕ) → ¬ (stage_in file (history file log) ≡ misused)
+
+mod _ {κ} (Allowed : Log → Type κ) where
+  -- What a program claims. In a proof, a `File` that its nth own call opens is session n. But a verdict
+  -- allows any numbering, so a claim has to say what every session may do, and not only session n.
+  abbrev pub WithFiles : Log → Type κ
+  WithFiles log = AreFiles log × Allowed log
+
+  -- For `always io`: that holds at the start, and the last call kept it true. So on `main` it holds throughout.
+  -- On another function this says nothing once someone else has broken it.
+  abbrev pub Kept : Log → Type κ
+  Kept = OfLastStep (Preserves WithFiles)
+
+  abbrev pub MayMake : Session → Exchange → Type κ
+  MayMake file call =
+      (now : Log)
+      → MayBe file.run now
+      → WithFiles now
+      → history file.id now ≡ file.calls
+      → Allowed (then_call now file.id call)
+
+  -- Dropping a file closes it, and has no precondition.
+  abbrev pub AllowsClosing : Type κ
+  AllowsClosing =
+      (log : Log) (file descriptor : ℕ) (call : Exchange)
+      → WithFiles log
+      → stage_in file (history file log) ≡ open_as descriptor
+      → call.request ≡ record { name = "close"; arguments = [ descriptor ]; sent = [] }
+      → Allowed (then_call log file call)

@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The values that routines take and give, as words.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.assembler.types use R8, R9, Rcx, Rdi, Rdx, Rsi, instruction-Register as Register
+from Rattle.runtime_theory.specs.Lemmas.Runs use passes
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Taken, after_argument, type_of, word_bytes, word_passing, word_register
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-suc
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Operations use wake_count
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use digits, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout, unit_layout
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Syntax use IntTy, Ty, i64, u32, u64, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, eqb_IntTy, fits, from_bits, int, no_provenance, ptr, to_bits,
+    uninit, unit, width
+from RattleMemory.Memory use Memory
+from RattleThreads.Kernel use IsEnough
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub sign_of :
+    (word : ℕ)
+    → word < 2 ^ 64
+    → (result : ℤ) → from_bits i64 word ≡ result
+    → elim result [ pos n ↦ (word ≡ n) × (word < 2 ^ 63) | negsuc _ ↦ 2 ^ 63 ≤ word ]
+sign_of word is_word (pos n) same = grind_qf
+sign_of word is_word (negsuc n) same = grind_qf
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+  abbrev Spells : (size n : ℕ) → Provenance → (word : ℕ) → Type 0
+  Spells size n provenance word =
+      (i : ℕ) → i < size → Encodes Describes memory (digits n provenance i) (word_bytes word i)
+
+  same_low_bytes : (size n : ℕ) (provenance : Provenance) (word : ℕ)
+      → Spells size n provenance word
+      → word % 256 ^ size ≡ n % 256 ^ size
+  same_low_bytes zero _ _ _ _ = omega
+  same_low_bytes (suc size) n provenance word spells =
+      let rest = same_low_bytes size (n / 256) provenance (word / 256) λ i inside.
+        subst (Encodes Describes memory _) (word_bytes-suc word i) (spells (suc i) omega) in
+      rw (low_bytes-suc size word, low_bytes-suc size n, rest) (omega only (spells 0 omega).0)
+
+  spells_itself : (n : ℕ) (provenance : Provenance)
+      → IsPublic Describes memory provenance
+      → (i : ℕ) → Encodes Describes memory (digits n provenance i) (word_bytes n i)
+  spells_itself _ _ is_public zero = (omega, is_public)
+  spells_itself n provenance is_public (suc i) =
+      subst⁻¹ (Encodes Describes memory (digits (n / 256) provenance i)) (word_bytes-suc n i)
+        (spells_itself (n / 256) provenance is_public i)
+
+  mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+    abbrev IsWord : Value → (word : ℕ) → Type 0
+    IsWord value word = Holds declarations (Encodes Describes memory) value (word_bytes word)
+
+    -- A scalar's encoding passes a test, and is a number's digits.
+    record IsScalar (value : Value) (size n : ℕ) (provenance : Provenance) (test : Bool)
+        : Type 0 where
+      layout : Layout
+      has_layout : layout_of declarations (type_of value) ≡ some layout
+      has_size : layout.size ≡ size
+      encodes : (nans : ℕ) → layout.encode nans value ≡ only_if test (digits n provenance)
+
+    bool_is_scalar : (b : Bool) → IsScalar (bool b) 1 (cond b 1 0) no_provenance true
+    bool_is_scalar _ = record {
+      layout = bool_layout x86_64;
+      has_layout = rw is_for_x86;
+      has_size = refl;
+      encodes = λ _. refl;
+    }
+
+    int_is_scalar : (ty : IntTy) (n : ℤ)
+        → IsScalar
+            (int ty n)
+            (width ty / 8)
+            (to_bits ty n)
+            no_provenance
+            (eqb_IntTy ty ty && fits ty n)
+    int_is_scalar ty _ = record {
+      layout = int_layout x86_64 ty;
+      has_layout = rw is_for_x86;
+      has_size = refl;
+      encodes = λ _. refl;
+    }
+
+    pointer_is_scalar : (p : Pointer)
+        → IsScalar (ptr p) 8 p.address p.provenance (leb 0 p.address && ltb p.address (256 ^ 8))
+    pointer_is_scalar _ = record {
+      layout = pointer_layout x86_64 0;
+      has_layout = rw is_for_x86;
+      has_size = refl;
+      encodes = λ _. refl;
+    }
+
+    read_scalar : {value : Value} {size n : ℕ} {provenance : Provenance} {test : Bool} (word : ℕ)
+        → IsScalar value size n provenance test
+        → IsWord value word
+        → (test ≡ true) × Spells size n provenance word
+    read_scalar {n} {provenance} {test} _ is_scalar holds =
+        let same : holds.layout ≡ is_scalar.layout =
+          cc only (holds.has_layout, is_scalar.has_layout) in
+        let encodes = sym (is_scalar.encodes holds.nans) ∙ (rw same at holds.encodes) in
+        let passes : test ≡ true = grind_qf only encodes in
+        let bytes : digits n provenance ≡ holds.bytes = cc only (rw passes at encodes) in
+        (passes,
+          λ i inside.
+            subst⁻¹ (λ it. Encodes Describes memory (it i) _) bytes
+              (holds.each i (rw (same, is_scalar.has_size) inside)))
+
+    write_scalar : {value : Value} {size n : ℕ} {provenance : Provenance} {test : Bool} (word : ℕ)
+        → IsScalar value size n provenance test
+        → test ≡ true
+        → IsPublic Describes memory provenance
+        → word ≡ n
+        → IsWord value word
+    write_scalar {n} {provenance} _ is_scalar passes is_public same = record {
+      layout = is_scalar.layout;
+      nans = 0;
+      bytes = digits n provenance;
+      has_layout = is_scalar.has_layout;
+      encodes = is_scalar.encodes 0 ∙ rw passes;
+      each = λ i _. rw same (spells_itself n provenance is_public i);
+    }
+
+    pub read_bool : (b : Bool) (word : ℕ) → IsWord (bool b) word → word % 256 ≡ cond b 1 0
+    read_bool b word holds = grind_qf only (
+        same_low_bytes 1 (cond b 1 0) no_provenance word
+          (read_scalar word (bool_is_scalar b) holds).1)
+
+    pub read_u8 : (n word : ℕ) → IsWord (int u8 (pos n)) word → word % 2 ^ 8 ≡ n
+    read_u8 n word holds =
+        let (passes, spells) = read_scalar word (int_is_scalar u8 (pos n)) holds in
+        grind_qf only (passes, same_low_bytes 1 (to_bits u8 (pos n)) no_provenance word spells)
+
+    pub read_u32 : (n word : ℕ) → IsWord (int u32 (pos n)) word → word % 2 ^ 32 ≡ n
+    read_u32 n word holds =
+        let (passes, spells) = read_scalar word (int_is_scalar u32 (pos n)) holds in
+        grind_qf only (passes, same_low_bytes 4 (to_bits u32 (pos n)) no_provenance word spells)
+
+    pub read_u64 : (n word : ℕ) → IsWord (int u64 (pos n)) word → word % 2 ^ 64 ≡ n
+    read_u64 n word holds =
+        let (passes, spells) = read_scalar word (int_is_scalar u64 (pos n)) holds in
+        grind_qf only (passes, same_low_bytes 8 (to_bits u64 (pos n)) no_provenance word spells)
+
+    pub read_pointer : (p : Pointer) (word : ℕ)
+        → word < 2 ^ 64
+        → IsWord (ptr p) word
+        → (word ≡ p.address) × IsPublic Describes memory p.provenance
+    read_pointer p word is_word holds =
+        let (passes, spells) = read_scalar word (pointer_is_scalar p) holds in
+        (grind_qf only (is_word, passes, same_low_bytes 8 p.address p.provenance word spells),
+          (spells 0 omega).1)
+
+    pub write_unit : (actual : ℕ → ℕ) → Holds declarations (Encodes Describes memory) unit actual
+    write_unit _ = record {
+      layout = unit_layout;
+      nans = 0;
+      bytes = λ _. uninit;
+      has_layout = refl;
+      encodes = refl;
+      each = λ _ _. tt;
+    }
+
+    pub write_bool : (b : Bool) (word : ℕ) → word ≡ cond b 1 0 → IsWord (bool b) word
+    write_bool b word = write_scalar word (bool_is_scalar b) refl tt
+
+    pub write_pointer : (p : Pointer) (word : ℕ)
+        → word < 2 ^ 64
+        → IsPublic Describes memory p.provenance
+        → word ≡ p.address
+        → IsWord (ptr p) word
+    write_pointer p word is_word is_public same =
+        write_scalar word (pointer_is_scalar p) (grind_qf only (is_word, same)) is_public same
+
+    pub write_i64 : (n : ℤ) (word : ℕ)
+        → word < 2 ^ 64
+        → fits i64 n ≡ true
+        → from_bits i64 word ≡ n
+        → IsWord (int i64 n) word
+    write_i64 n word is_word is_i64 same =
+        write_scalar word (int_is_scalar i64 n) is_i64 tt (grind_qf only (is_word, same))
+
+pub wakes_enough : (count : Option ℕ)
+    → let most = min (wake_count count) 0x7fff_ffff in
+      IsEnough count (only_if (leb most (2 ^ 22)) most)
+wakes_enough none = tt
+wakes_enough (some _) = grind_qf
+
+pub times_out : (has_timeout : Bool) (address : ℕ)
+    → 0 < address
+    → let timeout = cond (eqb (cond has_timeout 1 0) 0) 0 address in
+      is_some (only_if (ltb 0 timeout) (range timeout 16)) ≡ has_timeout
+times_out false _ _ = refl
+times_out true zero above = absurd omega
+times_out true (suc _) _ = grind_qf
+
+pub word_of_register : (value : Register → ℕ) (k : ℕ)
+    → get_or (map value [ Rdi, Rsi, Rdx, Rcx, R8 ]) k (value R9) ≡ value (word_register k)
+word_of_register _ (suc (suc (suc (suc (suc _))))) = refl
+word_of_register _ _ = refl
+
+abbrev pub words_taken : (count : ℕ) → Taken
+words_taken count = record { words = count; floats = 0; stack = 0 }
+
+pub takes_a_register : (count : ℕ) (type : Concrete)
+    → ltb count 6 ≡ true
+    → after_argument (word_passing type) (words_taken count) ≡ words_taken (count + 1)
+takes_a_register _ (scalar (Ty.int u32)) has_room = rw has_room
+takes_a_register _ _ has_room = rw has_room

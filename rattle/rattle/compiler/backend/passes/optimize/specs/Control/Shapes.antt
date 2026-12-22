@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What measuring does to its tables.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir_optimizer.specs.Control.Leaving use
+    ArmsObey, IsMarked, LeafObeys, Obeys, ObeysInside, Rule, last_if, leads_to_test, starts_copied
+from Rattle.mir_optimizer.specs.Control.Points use is_assign
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsScoped, WholeNames, below
+from Rattle.mir_optimizer.specs.Traversal.Taming use IsTame, IsTameStatement
+from Rattle.mir_optimizer.specs.Types.Control.PassesControlShapesMeasurer use Measurer
+from Rattle.mir_optimizer.types use
+    passes-control-shapes-Candidate as Candidate, passes-control-shapes-Nest as Nest,
+    passes-control-shapes-Shape as Shape, passes-control-shapes-Target as Target
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Body, Statement, skip, ◌⨾◌
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use Option, some as Some
+from std.Path use ◌≡◌
+
+-- ## What it is given
+
+abbrev pub local_count : Measurer → ℕ
+local_count it = length it.decided_in
+
+abbrev pub IsNested : Measurer → Nest → Type 0
+IsNested it nest = (nest.ending ≤ length it.targets) × (nest.near ≤ length it.targets)
+
+abbrev pub CanMeasure : Measurer → Body → Type 0
+CanMeasure it body = IsScoped (local_count it) body × IsTame (length it.targets) body
+
+abbrev pub CanMeasureStatement : Measurer → Statement → Type 0
+CanMeasureStatement it statement =
+    WholeNames (below (local_count it)) statement × IsTameStatement (length it.targets) statement
+
+abbrev pub CanMeasureArms : Measurer → List Body → Type 0
+CanMeasureArms it arms =
+    All (IsScoped (local_count it)) arms × All (IsTame (length it.targets)) arms
+
+-- ## Marks
+
+pub record HasMarks (targets : List Target) (index : ℕ) (is_last is_here : Bool) : Type 0 where
+  pub target : Target
+  pub found : get_elem? targets index ≡ Some target
+  pub marks : IsMarked target.shape is_last is_here
+
+pub record IsNoted (targets : List Target) (depth : ℕ) (is_last is_here : Bool) : Type 0 where
+  pub index : ℕ
+  pub from_end : index + depth + 1 ≡ length targets
+  pub marks : HasMarks targets index is_last is_here
+
+-- An exit's target knows of it.
+abbrev pub noted : List Target → Nest → Rule
+noted targets nest depth is_last is_here =
+    IsNoted targets depth (is_last && ltb depth nest.ending) (is_here && ltb depth nest.near)
+
+pub record Rises (old new : List Target) : Type 0 where
+  pub count : length new ≡ length old
+  pub keeps : (index : ℕ) (is_last is_here : Bool)
+      → HasMarks old index is_last is_here
+      → HasMarks new index is_last is_here
+
+pub record Grows (old new : Measurer) : Type 0 where
+  pub targets : Rises old.targets new.targets
+  pub locals : local_count new ≡ local_count old
+
+pub record Notes (old new : Measurer) : Type 0 where
+  pub shapes : new.shapes ≡ old.shapes
+  pub targets : new.targets ≡ old.targets
+  pub locals : local_count new ≡ local_count old
+
+pub record Marks (old new : Measurer) (P : Type 0) : Type 0 where
+  pub grows : Grows old new
+  pub shapes : new.shapes ≡ old.shapes
+  pub holds : P
+
+abbrev pub MarksExit : (old new : Measurer) → Nest → (depth : ℕ) → Type 0
+MarksExit old new nest depth = Marks old new (noted new.targets nest depth true true)
+
+abbrev pub Leaves : (old new : Measurer) → Nest → Statement → Type 0
+Leaves old new nest it = Marks old new (LeafObeys (noted new.targets nest) it)
+
+abbrev pub AreNeeded : List Target → (count : ℕ) → Type 0
+AreNeeded targets count = (depth : ℕ) → depth < count → IsNoted targets depth std.Bool.false true
+
+abbrev pub NeedsBlocks : (old new : Measurer) (count : ℕ) → Type 0
+NeedsBlocks old new count = Marks old new (AreNeeded new.targets count)
+
+-- ## Shapes
+
+pub record Adds (old new : Measurer) (P : List Shape → Type 0) : Type 0 where
+  pub grows : Grows old new
+  pub more : List Shape
+  pub shapes : new.shapes ≡ old.shapes ++ more
+  pub holds : P more
+
+pub record Encloses (P : Shape → List Shape → Type 0) (shapes : List Shape) : Type 0 where
+  pub own : Shape
+  pub inside : List Shape
+  pub parts : shapes ≡ own ∷ inside
+  pub count : own.inside ≡ length inside
+  pub holds : P own inside
+
+abbrev pub in_scope : (is_block : Bool) → Shape → Rule → Rule
+in_scope is_block own _ zero is_last = IsMarked own (is_block && is_last)
+in_scope is_block _ P (suc depth) is_last = last_if is_block P depth is_last
+
+mod _ (old new : Measurer) (nest : Nest) where
+  abbrev pub AddsCompound : (is_copied : Bool) → Statement → Type 0
+  AddsCompound is_copied it = Adds old new (
+      Encloses λ own inside.
+        (own.is_copied ≡ is_copied) × ObeysInside (noted new.targets nest) it own inside)
+
+  abbrev pub AddsArm : Body → Type 0
+  AddsArm body = Adds old new (Encloses λ _. Obeys (noted new.targets nest) body)
+
+  abbrev pub AddsArms : List Body → Type 0
+  AddsArms arms = Adds old new (ArmsObey (noted new.targets nest) arms)
+
+-- ## Candidates
+
+abbrev pub Passes : (old new : Option Candidate) → Statement → Type 0
+Passes old new it = is_some new ≡ true → (is_assign it ≡ true) × (is_some old ≡ true)
+
+-- The rest of a body, after this candidate.
+pub record IsAhead (P : Rule) (candidate : Option Candidate) (rest : Body) (shapes : List Shape)
+    : Type 0 where
+  pub obeys : Obeys P rest shapes
+  pub copies :
+      starts_copied shapes ≡ true → (is_some candidate ≡ true) × (leads_to_test rest ≡ true)
+
+mod _ (old new : Measurer) (nest : Nest) where
+  abbrev pub Steps : (is_last : Bool) (before after : Option Candidate) → Statement → Type 0
+  Steps is_last before after it = Adds old new λ more.
+      (targets : List Target)
+      → Rises new.targets targets
+      → (rest : Body) → (is_last ≡ true → rest ≡ skip)
+      → (later : List Shape) → IsAhead (noted targets nest) after rest later
+      → IsAhead (noted targets nest) before (it ⨾ rest) (more ++ later)
+
+  abbrev pub AddsRest : Option Candidate → Body → Type 0
+  AddsRest candidate rest = Adds old new (IsAhead (noted new.targets nest) candidate rest)

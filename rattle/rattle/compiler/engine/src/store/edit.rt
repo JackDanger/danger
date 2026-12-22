@@ -1,0 +1,92 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The changes that happen between builds.
+
+ghost { from Rattle.engine.specs.Build use MatchesCleanBuild };
+ghost { from Rattle.engine.specs.Inputs use AreInputs, IsInput };
+ghost { from Rattle.engine.specs.Internal.Invariant use IsSound };
+ghost { from Rattle.engine.specs.Internal.Provided use OnlyDrops };
+ghost {
+  from Rattle.engine.specs.Internal.Store use
+    HasSlot, StartsOver, build_of, input_only, last_revision, value_at
+};
+ghost { from Rattle.engine.specs.Table use HasKey, Sets, ◌⊆◌ };
+
+use super::Store;
+use crate::boxed::Boxed;
+use crate::entries::Entries;
+use crate::key::{QueryKey, SlotId};
+use crate::memo::{Memo, Origin, Revision};
+use crate::rules::Rules;
+
+impl<R: Rules> Store<R> {
+    pub(crate) fn set_input(&mut self, key: R::Key, value: R::Value)
+        requires allowed { R-Rules.can_set key value }
+        requires named { AreInputs (build_of self.old).inputs (R-Rules.names key value) }
+        ensures inputs { Sets (build_of self.old).inputs key value (build_of self.new).inputs }
+        ensures kept { AreInputs (build_of self.new).inputs (IsInput (build_of self.old).inputs) }
+        ensures results {
+            ¬ HasKey (build_of self.old).results key
+            → (build_of self.old).results ⊆ (build_of self.new).results
+        }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes (build_of self.new) }
+    {
+        let slot = self.entries.intern(key);
+        make_room::<R>(&mut self.entries, slot);
+
+        // Only a current value can have been read in this revision. Starting the next revision makes
+        // every query's memo stale at once.
+        if self.entries.is_current(slot) {
+            self.entries.next_revision();
+        }
+
+        let memo = Memo {
+            value: Boxed::new(value),
+            changed_at: self.entries.revision(),
+            origin: Origin::Input,
+        };
+        self.entries.replace(slot, Some(memo));
+    }
+}
+
+/// If the edit needs a revision after the last one, every result is given up.
+fn make_room<R: Rules>(store: &mut Entries<R::Key, R::Value>, slot: SlotId)
+    requires sound { IsSound R-Rules.can_set R-Rules.computes store.old }
+    requires exists { HasSlot store.old slot }
+    ensures sound { IsSound R-Rules.can_set R-Rules.computes store.new }
+    ensures values { OnlyDrops store.old store.new }
+    ensures keys { store.new.keys ≡ store.old.keys }
+    ensures inputs { (build_of store.new).inputs ≡ (build_of store.old).inputs }
+    ensures unused { value_at store.old slot ≡ None → store.new ≡ store.old }
+    ensures room { value_at store.new slot ≡ None ⊎ store.new.revision < last_revision }
+{
+    if store.revision() == Revision::MAX && store.is_current(slot) {
+        start_over(store);
+    }
+}
+
+/// Drops each query's memo, and counts revisions from 0 again.
+fn start_over<K: QueryKey, V: Drop>(store: &mut Entries<K, V>)
+    ensures { StartsOver store.old store.new }
+{
+    for index in 0..store.slot_count() {
+        let slot = SlotId::new(index);
+        let memo = store.replace(slot, None);
+        store.replace(slot, input_only(memo));
+    }
+    store.first_revision();
+}
+
+fn input_only<V: Drop>(memo: Option<Memo<V>>) -> Option<Memo<V>>
+    ensures { result ≡ input_only memo }
+{
+    let memo = memo?;
+    match memo.origin {
+        Origin::Input => Some(Memo {
+            changed_at: 0,
+            ..memo
+        }),
+        Origin::Query { .. } => None,
+    }
+}

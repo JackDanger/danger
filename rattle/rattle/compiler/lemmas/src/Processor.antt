@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one thread sees: its registers, its flags and memory.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Memory use
+    Permission, allowed, can_read, can_write, load_bytes, store_bytes, update
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What differs from one instruction set to another.
+pub record Architecture : Type 1 where
+  pub Flags : Type 0
+  -- A memory operand, and the address that it names given the general registers.
+  pub Address : Type 0
+  pub address : (ℕ → ℕ) → Address → ℕ
+  -- The stack pointer's number, and how many bytes a call pushes.
+  pub sp : ℕ
+  pub pushed : ℕ
+
+-- The state without the program counter. Each bank of registers is a function of their numbers.
+pub record Core (I : Architecture) : Type 0 where
+  -- The general-purpose registers.
+  pub gpr : ℕ → ℕ
+  -- A vector register's low 128 bits, and the bits above those.
+  pub vec : ℕ → ℕ
+  pub high : ℕ → ℕ
+  -- The registers that select lanes.
+  pub mask : ℕ → ℕ
+  pub flags : I.Flags
+  -- Each byte of memory, and its permission.
+  pub mem : ℕ → ℕ
+  pub perm : ℕ → Permission
+
+pub record State (I : Architecture) : Type 0 where
+  pub core : Core I
+  pub pc : ℕ
+
+mod _ {I : Architecture} where
+  abbrev pub at : (pc : ℕ) → Core I → State I
+  at pc core = record { core = core; pc = pc }
+
+  -- Registers and bytes are in range. The sizes of `high` and `mask` depend on the processor, so an
+  -- instruction must truncate what it reads from those.
+  abbrev pub IsWellFormed : Core I → Type 0
+  IsWellFormed core =
+      ((register : ℕ) → core.gpr register < 2 ^ 64)
+      × ((register : ℕ) → core.vec register < 2 ^ 128)
+      × ((address : ℕ) → core.mem address < 256)
+
+  -- What every instruction preserves.
+  abbrev pub Kept : (before after : Core I) → Type 0
+  Kept before after = (after.perm ≡ before.perm) × IsWellFormed after
+
+  -- ## Registers
+
+  abbrev pub set_gpr : Core I → (register value : ℕ) → Core I
+  set_gpr core register value = record core { gpr = update core.gpr register value }
+
+  -- Writing the low 128 bits clears the rest.
+  abbrev pub set_vec : Core I → (register value : ℕ) → Core I
+  set_vec core register value = record core {
+    vec = update core.vec register value;
+    high = update core.high register 0;
+  }
+
+  abbrev pub set_whole : Core I → (register value : ℕ) → Core I
+  set_whole core register value = record core {
+    vec = update core.vec register (value % 2 ^ 128);
+    high = update core.high register (value / 2 ^ 128);
+  }
+
+  abbrev pub set_high : Core I → (ℕ → ℕ) → Core I
+  set_high core high = record core { high = high }
+
+  abbrev pub set_mask : Core I → (register value : ℕ) → Core I
+  set_mask core register value = record core { mask = update core.mask register value }
+
+  abbrev pub set_flags : Core I → I.Flags → Core I
+  set_flags core flags = record core { flags = flags }
+
+  -- The low `size` bytes of a vector register.
+  abbrev pub get_whole : Core I → (register size : ℕ) → ℕ
+  get_whole core register size = (core.vec register + 2 ^ 128 * core.high register) % 256 ^ size
+
+  -- ## Memory, where `none` is a fault
+
+  abbrev pub set_mem : Core I → (ℕ → ℕ) → Core I
+  set_mem core memory = record core { mem = memory }
+
+  abbrev pub load : Core I → (size address : ℕ) → Option ℕ
+  load core size address =
+      only_if (allowed can_read core.perm size address) (load_bytes core.mem size address)
+
+  abbrev pub store : Core I → (size address value : ℕ) → Option (Core I)
+  store core size address value =
+      only_if (allowed can_write core.perm size address)
+        (set_mem core (store_bytes core.mem size address value))
+
+  -- These move lanes of `size` bytes, the lowest first. A lane with no address is skipped, and
+  -- reads as zero.
+  unfoldable pub load_lanes : Core I → (size : ℕ) → List (Option ℕ) → Option ℕ
+  load_lanes _ _ [] = some 0
+  load_lanes core size (none ∷ rest) =
+      load_lanes core size rest >>= λ above. some (256 ^ size * above)
+  load_lanes core size (some address ∷ rest) = load core size address >>= λ lane.
+      load_lanes core size rest >>= λ above. some (lane + 256 ^ size * above)
+
+  unfoldable pub store_lanes : Core I → (size : ℕ) → List (Option ℕ) → (value : ℕ) → Option (Core I)
+  store_lanes core _ [] _ = some core
+  store_lanes core size (none ∷ rest) value = store_lanes core size rest (value / 256 ^ size)
+  store_lanes core size (some address ∷ rest) value =
+      store core size address value >>= λ next. store_lanes next size rest (value / 256 ^ size)

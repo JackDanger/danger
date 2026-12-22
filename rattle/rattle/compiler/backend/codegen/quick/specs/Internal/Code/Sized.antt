@@ -1,0 +1,241 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The reader's tables fit the code that it reads, and the code stays as it is.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Code.Handle use Handle, tables_in
+from Rattle.flat.specs.Internal.Code.Made use AreLanded, AreMade, IsMade, StayMade
+from Rattle.flat.specs.Internal.Code.Named use IsNamed
+from Rattle.flat.specs.Internal.Code.Reading use missing
+from Rattle.flat.specs.Types.FromCodeBuffers use Buffers
+from Rattle.flat.specs.Types.FromCodeReader use Reader
+from Rattle.flat.types use data-Datum as Datum, from_code-Owner as Owner
+from Rattle.specializer.specs.Inside use IsInside, IsReadable, IsSmall, rows_in
+from Rattle.specializer.specs.Internal.Homes use HasScalars
+from Rattle.specializer.specs.Internal.Tables use tables_of
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.types use code-Code as Code, code-Instruction as Instruction
+from Rattle.specializer_passes.specs.Needed use falls_through
+from Rattle.specializer_passes.specs.Nested use
+    HasBodies, IsCloserOf, LeavesNoneOpen, PassesNoCloser, is_final, op_at
+from Rattle.specializer_passes.specs.Readable use HoldsAround
+from Rattle.specializer_rules.specs.Building use can_be_read, is_target
+from Rattle.specializer_rules.specs.Source use closes
+use RattleLanguage.Syntax as Mir
+from RattleLists.Greatest use greatest
+from RattleSpecializer.Code use Listing, Op, Other
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub row_total : Reader → ℕ
+row_total r = r.code.instructions.len
+
+-- The uses are all there, once they are noted.
+pub record UsesFit (uses : List ℕ) (total : ℕ) : Type 0 where
+  pub are_all : (length uses ≡ 0) ⊎ (length uses ≡ total)
+  pub are_rows : greatest suc uses ≤ total
+
+abbrev pub AreNoted : (uses : List ℕ) (total : ℕ) → Type 0
+AreNoted uses total = (length uses ≡ total) × UsesFit uses total
+
+pub record SizesFit (own : Buffers) (total : ℕ) : Type 0 where
+  pub values : length own.values ≡ total
+  pub owners : length own.owners ≡ total
+  pub uses : UsesFit own.last_uses total
+
+abbrev pub takes_value : Op → Bool
+takes_value Op.return = true
+takes_value Op.set = true
+takes_value Op.store = true
+takes_value _ = false
+
+pub record IsPlainAt (rows : Listing) (position : ℕ) : Type 0 where
+  pub is_within : position < length rows
+  pub is_no_target : is_target (op_at rows position) ≡ false
+  pub is_no_closer : closes (op_at rows position) ≡ false
+  pub takes : takes_value (op_at rows position) ≡ true
+
+-- Each block or loop that is open has its label.
+pub record HaveLabels (rows : Listing) (values : List Datum) (labels here : ℕ) : Type 0 where
+  pub each : HoldsAround rows (λ start. (get_or values start missing).at < labels) here
+
+abbrev pub AreAimed : Listing → Reader → (here : ℕ) → Type 0
+AreAimed rows r = HaveLabels rows r.own.values (length r.l.b.targets)
+
+pub record AgreeBelow (old new : List Datum) (from : ℕ) : Type 0 where
+  pub each :
+      (position : ℕ) → position < from → get_or new position missing ≡ get_or old position missing
+
+abbrev pub SameBelow : (old new : Reader) (from : ℕ) → Type 0
+SameBelow old new = AgreeBelow old.own.values new.own.values
+
+-- The statement at `position` has been read, up to `next`.
+pub record IsPast (rows : Listing) (old new : List Datum) (labels position next : ℕ) : Type 0 where
+  pub same : AgreeBelow old new position
+  pub aimed : HaveLabels rows new labels next
+  pub later : position < next
+  pub within : next ≤ length rows
+  pub inside : PassesNoCloser rows position next
+  pub closed : LeavesNoneOpen rows position next
+
+-- A body of what begins at `start` ends at `end`, and `count` more of them follow.
+pub record IsBodyEnd (rows : Listing) (values : List Datum) (labels start count end : ℕ)
+    : Type 0 where
+  pub aimed : HaveLabels rows values labels end
+  pub closer : IsCloserOf rows start end
+  pub later : start < end
+  pub if_last : count ≡ 0 → is_final (op_at rows end) ≡ true
+  pub if_more : 0 < count → op_at rows end ≡ Op.case
+  pub rest : HasBodies rows start count (suc end)
+
+abbrev pub EndsBody : Listing → Reader → (start count end : ℕ) → Type 0
+EndsBody rows r = IsBodyEnd rows r.own.values (length r.l.b.targets)
+
+abbrev pub calls_by_operand : Mir.FunctionRef → Bool
+calls_by_operand (Mir.indirect _) = true
+calls_by_operand (Mir.indirect_c _) = true
+calls_by_operand (Mir.method (Mir.from_table _) _ _ _) = true
+calls_by_operand (Mir.method (Mir.table_part _ _) _ _ _) = true
+calls_by_operand _ = false
+
+abbrev pub LeafExists : Store → (index : ℕ) → Type 0
+LeafExists store index =
+    (leaf : Other) × (get_elem? (tables_of store).others index ≡ some leaf)
+    × ¬ (leaf.statement ≡ Mir.unreachable)
+
+-- The handle's code is `latest`.
+pub record IsLatest (store : Store) (latest code : Code) : Type 0 where
+  pub is_readable : IsReadable store code
+  pub is_small : IsSmall store
+  pub is_latest : latest ≡ code
+  pub scalars : HasScalars store
+
+pub record IsOperandIn (store : Store) (values : List Datum) (total operand : ℕ) : Type 0 where
+  pub row : operand < 2 ^ 31 → operand < total
+  pub constant : 2 ^ 31 ≤ operand → operand - 2 ^ 31 < length store.constants
+  pub made : operand < 2 ^ 31 → IsMade values operand
+
+abbrev pub SameText : (old new : Handle) → Type 0
+SameText old new = (tables_in new ≡ tables_in old) × (new.code ≡ old.code)
+
+mod _ (r : Reader) (s : Handle) where
+  abbrev pub rows_of : Listing
+  rows_of = rows_in (tables_in s) r.code
+
+  abbrev pub CanRead : Type 0
+  CanRead = IsLatest (tables_in s) s.code r.code
+
+  abbrev pub RowsFit : Type 0
+  RowsFit = CanRead × SizesFit r.own (row_total r)
+
+  abbrev pub TablesFit : Type 0
+  TablesFit = RowsFit × (length r.own.variables ≡ r.code.variables.len)
+
+  abbrev pub IsRowAt : (position : ℕ) → Instruction → Type 0
+  IsRowAt = IsInside (tables_in s) r.code
+
+  abbrev pub OperandExists : (operand : ℕ) → Type 0
+  OperandExists = IsOperandIn (tables_in s) r.own.values (row_total r)
+
+  abbrev pub NamesType : (term : ℕ) → Type 0
+  NamesType = IsNamed (tables_in s) r.code
+
+  abbrev pub GivesValue : (position : ℕ) → Type 0
+  GivesValue position = can_be_read (op_at rows_of position) ≡ true
+
+  abbrev pub FirstExists : Instruction → Type 0
+  FirstExists it =
+      (it.a < length (tables_in s).lists) × OperandExists (get_or (tables_in s).lists it.a 0)
+
+  abbrev pub CanRunAt : (position : ℕ) → Type 0
+  CanRunAt = AreMade (tables_in s) rows_of r.own.values
+
+  abbrev pub GoesOnFrom : (position : ℕ) → Type 0
+  GoesOnFrom position = CanRunAt position × (falls_through (op_at rows_of position) ≡ true)
+
+  abbrev pub HasLanded : Type 0
+  HasLanded = AreLanded (tables_in s) rows_of r.own.values r.own.owners
+
+  abbrev pub IsFitting : (position : ℕ) → Instruction → Type 0
+  IsFitting position it = TablesFit × IsRowAt position it × CanRunAt position
+
+mod _ (old : Reader) (before : Handle) (new : Reader) (after : Handle) where
+  abbrev pub SameRows : Type 0
+  SameRows = (tables_in after ≡ tables_in before) × (new.code ≡ old.code)
+
+  abbrev pub StillFits : Type 0
+  StillFits = TablesFit new after × SameRows
+
+  abbrev pub SameValues : Type 0
+  SameValues = StillFits × (new.own.values ≡ old.own.values)
+
+  abbrev pub KeepsValues : Type 0
+  KeepsValues = StillFits × (new.own.values ≡ old.own.values) × (new.own.owners ≡ old.own.owners)
+
+  -- What has been read leaves the code able to go on from `next`.
+  abbrev pub MakesFor : (next : ℕ) → Type 0
+  MakesFor next =
+      new.l.is_supported ≡ true
+      → StayMade (rows_of old before) old.own.values new.own.values
+        × HasLanded new after
+        × (new.l.b.is_reached ≡ true → CanRunAt new after next)
+
+  -- The same of a body, if it is one of what begins at `start`.
+  abbrev pub MakesForEnd : (from start end : ℕ) → Type 0
+  MakesForEnd from start end =
+      (count : ℕ)
+      → start < from
+      → HasBodies (rows_of old before) start (suc count) from
+      → MakesFor end
+
+  -- If so, the next instruction has nothing left to do.
+  abbrev pub MayPass : (position : ℕ) (Does : Type 0) → Type 0
+  MayPass position Does = KeepsValues × (Does → IsPlainAt (rows_of old before) (position + 1))
+
+  -- One statement has been read.
+  abbrev pub PassesOne : (position next : ℕ) → Type 0
+  PassesOne position next =
+      StillFits
+      × (new.l.is_supported ≡ true
+          → IsPast (rows_of old before) old.own.values new.own.values (length new.l.b.targets)
+              position next)
+
+  -- A body of what begins at `start` has been read.
+  abbrev pub PassesBody : (from start end : ℕ) → Type 0
+  PassesBody from start end =
+      StillFits
+      × (new.l.is_supported ≡ true
+          → SameBelow old new from
+            × ((count : ℕ)
+                → start < from
+                → HasBodies (rows_of old before) start (suc count) from
+                → EndsBody (rows_of old before) new start count end))
+
+  -- The same of all the arms of the switch at `start`.
+  abbrev pub PassesArms : (start end : ℕ) → Type 0
+  PassesArms start end =
+      StillFits
+      × (new.l.is_supported ≡ true
+          → SameBelow old new (start + 1) × EndsBody (rows_of old before) new start 0 end)
+
+abbrev pub OwnsAnew : (old new : Reader) (position : ℕ) → Type 0
+OwnsAnew old new position = (owner : Owner) × (new.own.owners ≡ set old.own.owners position owner)
+
+abbrev pub SameSizes : (old new : Reader) → Type 0
+SameSizes old new =
+    (new.code ≡ old.code)
+    × (length new.own.values ≡ length old.own.values)
+    × (length new.own.owners ≡ length old.own.owners)
+    × (new.own.variables ≡ old.own.variables)
+    × (new.own.last_uses ≡ old.own.last_uses)
+
+-- Where a search for the end of what begins at `start` stops.
+pub record EndsAt (rows : Listing) (from start end : ℕ) : Type 0 where
+  pub onward : from ≤ end
+  pub is_closer : end < length rows → IsCloserOf rows start end
+  pub is_first : (other : ℕ) → IsCloserOf rows start other → from ≤ other → end ≤ other

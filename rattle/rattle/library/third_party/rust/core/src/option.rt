@@ -1,0 +1,431 @@
+// Modified by Anthropic, 2026-12-14
+
+mod combine;
+mod deref;
+mod edit;
+mod expect;
+mod iter;
+mod slices;
+mod unchecked;
+
+use crate::lang::rust;
+use crate::mem;
+pub use deref::ToTarget;
+pub use expect::{Expect, ExpectErr, Unwrap, UnwrapErr};
+pub use iter::{IntoIter, Iter, IterMut};
+
+#[lang = "option"]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(rust::LoosePartialEq, rust::LooseEq, rust::LoosePartialOrd, rust::LooseOrd, rust::LooseHash)]
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+
+impl<T> Default for Option<T> {
+    ghost is_default = { λ it. it ≡ None };
+
+    #[inline]
+    fn default() -> Option<T> {
+        None
+    }
+}
+
+impl<T> Option<T> {
+    #[inline]
+    pub const fn is_some(&self) -> bool
+        ensures { result ≡ elim self.now [ Some _ ↦ true | None ↦ false ] }
+    {
+        match self {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub const fn is_none(&self) -> bool
+        ensures { result ≡ elim self.now [ Some _ ↦ false | None ↦ true ] }
+    {
+        match self {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    // With a return for each variant, an inlined call goes straight to its caller's arm.
+    #[inline]
+    pub const fn as_ref(&self) -> Option<&T>
+        ensures { self.now ≡ elim result [ Some value ↦ Some value.now | None ↦ None ] }
+    {
+        let Some(value) = self else {
+            return None;
+        };
+        Some(value)
+    }
+
+    #[inline]
+    pub const fn as_mut(&mut self) -> Option<&mut T>
+        ensures found { self.old ≡ elim result [ Some value ↦ Some value.old | None ↦ None ] }
+        ensures updates { self.new ≡ elim result [ Some value ↦ Some value.new | None ↦ None ] }
+    {
+        let Some(value) = self else {
+            return None;
+        };
+        Some(value)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub const fn unwrap(self) -> T
+        ensures { self ≡ Some result }
+        panics_only_if { self ≡ None }
+    {
+        match self {
+            Some(value) => value,
+            None => crate::panicking::abort("called `Option::unwrap()` on a `None` value"),
+        }
+    }
+
+    #[inline]
+    pub fn replace(&mut self, value: T) -> Option<T>
+        ensures { result ≡ self.old }
+        ensures { self.new ≡ Some value }
+    {
+        mem::replace(self, Some(value))
+    }
+
+    #[inline]
+    pub const fn take(&mut self) -> Option<T>
+        ensures { result ≡ self.old }
+        ensures { self.new ≡ None }
+    {
+        mem::replace(self, None)
+    }
+}
+
+impl<T: Drop> Option<T> {
+    #[inline]
+    pub fn unwrap_or(self, default: T) -> T
+        ensures chooses { result ≡ elim self [ Some value ↦ value | None ↦ default ] }
+        ensures drops_unused { (value : T) → self ≡ Some value → T-Drop.dropped default }
+    {
+        match self {
+            Some(value) => {
+                mem::drop(default);
+                value
+            }
+            None => default,
+        }
+    }
+}
+
+// ---- Making one option from another
+
+impl<T> Option<T> {
+    #[inline]
+    pub fn map<U, F: FnOnce(T) -> U + Drop>(self, f: F) -> Option<U>
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f value }
+        ensures {
+            elim self [
+                | Some value ↦ (mapped : U) × (result ≡ Some mapped) × F-FnOnce.post f value mapped
+                | None ↦ (result ≡ None) × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Some(value) => Some(f(value)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn map_or<U: Drop, F: FnOnce(T) -> U + Drop>(self, default: U, f: F) -> U
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f value }
+        ensures {
+            elim self [
+                | Some value ↦ F-FnOnce.post f value result × U-Drop.dropped default
+                | None ↦ (result ≡ default) × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Some(value) => f(value),
+            None => default,
+        }
+    }
+
+    #[inline]
+    pub fn map_or_else<U, D, F>(self, default: D, f: F) -> U
+    where
+        D: FnOnce() -> U + Drop,
+        F: FnOnce(T) -> U + Drop,
+        requires if_some { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f value }
+        requires if_none { (_ : self ≡ None) → D-FnOnce.pre default tt }
+        ensures {
+            elim self [
+                | Some value ↦ F-FnOnce.post f value result × D-Drop.dropped default
+                | None ↦ D-FnOnce.post default tt result × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Some(value) => f(value),
+            None => default(),
+        }
+    }
+
+    #[inline]
+    pub fn inspect<F: FnOnce(&T) + Drop>(self, f: F) -> Option<T>
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f (record { now = value }) }
+    {
+        if let Some(value) = &self {
+            f(value);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn and_then<U, F: FnOnce(T) -> Option<U> + Drop>(self, f: F) -> Option<U>
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f value }
+        ensures {
+            elim self [
+                | Some value ↦ F-FnOnce.post f value result
+                | None ↦ (result ≡ None) × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Some(value) => f(value),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn or_else<F: FnOnce() -> Option<T> + Drop>(self, f: F) -> Option<T>
+        requires { (_ : self ≡ None) → F-FnOnce.pre f tt }
+        ensures {
+            elim self [
+                | Some value ↦ (result ≡ Some value) × F-Drop.dropped f
+                | None ↦ F-FnOnce.post f tt result
+            ]
+        }
+    {
+        match self {
+            Some(value) => Some(value),
+            None => f(),
+        }
+    }
+
+    #[inline]
+    pub fn unwrap_or_else<F: FnOnce() -> T + Drop>(self, f: F) -> T
+        requires { (_ : self ≡ None) → F-FnOnce.pre f tt }
+        ensures {
+            elim self [
+                | Some value ↦ (result ≡ value) × F-Drop.dropped f
+                | None ↦ F-FnOnce.post f tt result
+            ]
+        }
+    {
+        match self {
+            Some(value) => value,
+            None => f(),
+        }
+    }
+
+    #[inline]
+    pub fn unwrap_or_default(self) -> T
+    where
+        T: Default,
+        ensures { elim self [ Some value ↦ result ≡ value | None ↦ T-Default.is_default result ] }
+    {
+        match self {
+            Some(value) => value,
+            None => T::default(),
+        }
+    }
+
+    #[inline]
+    pub fn is_some_and<F: FnOnce(T) -> bool + Drop>(self, f: F) -> bool
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f value }
+        ensures {
+            elim self [
+                | Some value ↦ F-FnOnce.post f value result
+                | None ↦ (result ≡ false) × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Some(value) => f(value),
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_none_or<F: FnOnce(T) -> bool + Drop>(self, f: F) -> bool
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre f value }
+        ensures {
+            elim self [
+                | Some value ↦ F-FnOnce.post f value result
+                | None ↦ (result ≡ true) × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Some(value) => f(value),
+            None => true,
+        }
+    }
+
+    #[inline]
+    pub fn ok_or<E: Drop>(self, error: E) -> Result<T, E>
+        ensures { result ≡ elim self [ Some value ↦ Ok value | None ↦ Err error ] }
+    {
+        match self {
+            Some(value) => Ok(value),
+            None => Err(error),
+        }
+    }
+
+    #[inline]
+    pub fn ok_or_else<E, F: FnOnce() -> E + Drop>(self, f: F) -> Result<T, E>
+        requires { (_ : self ≡ None) → F-FnOnce.pre f tt }
+        ensures {
+            elim self [
+                | Some value ↦ (result ≡ Ok value) × F-Drop.dropped f
+                | None ↦ (error : E) × (result ≡ Err error) × F-FnOnce.post f tt error
+            ]
+        }
+    {
+        match self {
+            Some(value) => Ok(value),
+            None => Err(f()),
+        }
+    }
+}
+
+impl<T: Drop> Option<T> {
+    #[inline]
+    pub fn get_or_insert_with<F: FnOnce() -> T + Drop>(&mut self, f: F) -> &mut T
+        requires { (_ : self.old ≡ None) → F-FnOnce.pre f tt }
+        ensures found {
+            elim self.old [
+                | Some value ↦ (result.old ≡ value) × F-Drop.dropped f
+                | None ↦ F-FnOnce.post f tt result.old
+            ]
+        }
+        ensures updates { self.new ≡ Some result.new }
+    {
+        if self.is_none() {
+            *self = Some(f());
+        }
+        self.as_mut().unwrap()
+    }
+
+    #[inline]
+    pub fn and<U: Drop>(self, other: Option<U>) -> Option<U>
+        ensures { result ≡ elim self [ Some _ ↦ other | None ↦ None ] }
+        ensures { (value : T) → self ≡ Some value → T-Drop.dropped value }
+    {
+        match self {
+            Some(_value) => other,
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn or(self, other: Option<T>) -> Option<T>
+        ensures { result ≡ elim self [ Some value ↦ Some value | None ↦ other ] }
+    {
+        match self {
+            Some(value) => Some(value),
+            None => other,
+        }
+    }
+
+    #[inline]
+    pub fn filter<F: FnOnce(&T) -> bool + Drop>(self, keep: F) -> Option<T>
+        requires { (value : T) (_ : self ≡ Some value) → F-FnOnce.pre keep (record { now = value }) }
+        ensures {
+            elim self [
+                | Some value ↦ (is_kept : Bool) × F-FnOnce.post keep (record { now = value }) is_kept
+                    × (result ≡ elim is_kept [ true ↦ Some value | false ↦ None ])
+                    × (is_kept ≡ false → T-Drop.dropped value)
+                | None ↦ (result ≡ None) × F-Drop.dropped keep
+            ]
+        }
+    {
+        let value = self?;
+        if keep(&value) { Some(value) } else { None }
+    }
+}
+
+impl<T> Option<&T> {
+    #[inline]
+    pub fn copied(self) -> Option<T>
+    where
+        T: Copy,
+        ensures { result ≡ elim self [ Some value ↦ Some value.now | None ↦ None ] }
+    {
+        match self {
+            Some(value) => Some(*value),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn cloned(self) -> Option<T>
+    where
+        T: Clone,
+        ensures {
+            elim self [
+                | Some value ↦ (clone : T) × (result ≡ Some clone) × T-Clone.is_clone value.now clone
+                | None ↦ result ≡ None
+            ]
+        }
+    {
+        match self {
+            Some(value) => Some(T::clone(value)),
+            None => None,
+        }
+    }
+}
+
+impl<T> Option<Option<T>> {
+    #[inline]
+    pub fn flatten(self) -> Option<T>
+        ensures { result ≡ elim self [ Some inner ↦ inner | None ↦ None ] }
+    {
+        self?
+    }
+}
+
+impl<T> From<T> for Option<T> {
+    ghost from_gives = { λ value result. result ≡ Some value };
+
+    #[inline]
+    fn from(value: T) -> Option<T> {
+        Some(value)
+    }
+}
+
+impl<'a, T> From<&'a Option<T>> for Option<&'a T> {
+    ghost from_gives = { λ option result. option.now ≡ elim result [ Some value ↦ Some value.now | None ↦ None ] };
+
+    #[inline]
+    fn from(option: &'a Option<T>) -> Option<&'a T> {
+        option.as_ref()
+    }
+}
+
+impl<'a, T> From<&'a mut Option<T>> for Option<&'a mut T> {
+    ghost from_gives = {
+        λ option result.
+            (option.old ≡ elim result [ Some value ↦ Some value.old | None ↦ None ])
+            × (option.new ≡ elim result [ Some value ↦ Some value.new | None ↦ None ])
+    };
+
+    #[inline]
+    fn from(option: &'a mut Option<T>) -> Option<&'a mut T> {
+        option.as_mut()
+    }
+}

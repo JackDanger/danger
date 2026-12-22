@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which impls and headers are allowed. Start at `check_item`, at the end.
+
+from RattleReference.Names.Attributes use may_dangle
+from RattleReference.Names.Dialect use has_second_versions
+from RattleReference.Names.Externs use defined_by, stage_of
+from RattleReference.Names.Items use
+    Id, Impl, Item, Items, a_constant, a_data_type, a_function, a_static, a_trait, an_alias,
+    an_impl, held_fuel, impls_near, is_lang, item, lang, members, oldest_first, own_arguments,
+    rigid_code, trait_code
+from RattleReference.Names.Queries use
+    auto_traits, bound_behind, contents_of, field_types, has_written_body, has_written_drop,
+    header_of, is_among, is_fallback, is_for_fn_ptr, lang_bound, member, parameter_types,
+    structural_traits, trait_of
+from RattleReference.Prelude use
+    Bool, List, Result, [], any, attempt, done, expect, false, filter, flat_map, for_each, get_or,
+    is_empty, is_some, length, map, no_fuel, not, require, same_list, skip, some, starting_from,
+    suc, true, try_map, undecided, when, without, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌,
+    ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use demand, solve_pending
+from RattleReference.Traits.Candidates use normalize
+from RattleReference.Traits.Environments use ParamEnv, requirements, subject, with_subject
+from RattleReference.Traits.Solving use holds, normalize_fully, param_env
+from RattleReference.Traits.Unification use Infer, fresh, no_inference, unify
+from RattleReference.Types use
+    Bound, Head, Ty, any_type, fold, has_head, has_parameter, head, leaf, mentions, of_dyn,
+    of_equation, of_named, of_parameter, of_projection, of_reference, of_trait, of_tuple, part,
+    parts, same, shape, substitute
+mod Impls (items : Items) where
+
+abbrev same_bool : Bool → Bool → Bool
+same_bool a b = if a then b else not b
+
+abbrev own_bounds : Item → List Bound
+own_bounds this = skip (length (item items this.parent).generics.bounds) this.generics.bounds
+
+abbrev signature : Item → Ty
+signature this = shape of_tuple (
+    own_bounds this ++ field_types this ++ parameter_types this ++ elim this.kind [
+      | a_function f ↦ [ f.result ]
+      | a_constant τ _ ↦ [ τ ]
+      | a_static τ _ ↦ [ τ ]
+      | a_trait bounds ↦ bounds
+      | an_impl impl ↦ [ header_of impl ]
+      | _ ↦ []
+    ])
+
+-- What a member and its declaration in the trait have to share, besides types.
+abbrev outline : Item → List Bool
+outline this = elim this.kind [
+  | a_function f ↦
+      let own = skip this.generics.inherited this.generics.parameters in
+      this.is_unsafe ∷ f.has_self ∷ map (λ generic. generic.is_const) own
+  | _ ↦ []
+]
+
+abbrev check_bounds : ParamEnv → List Bound → Result Unit
+check_bounds env bounds =
+    for_each bounds λ bound. do require (← holds env bound) "a bound doesn't hold"
+
+-- The parameters that a type constrains. It constrains none inside a projection.
+abbrev constrained_by : Ty → List Ty
+constrained_by = fold λ top below. elim top [
+  | of_parameter index ↦ [ leaf (of_parameter index) ]
+  | of_projection _ ↦ []
+  | _ ↦ flat_map (λ it. it) below
+]
+
+-- An equation constrains its value once its projection is constrained.
+abbrev is_constrained : (equations : List Bound) (rounds : ℕ) (known : List Ty) → Ty → Bool
+is_constrained _ zero known τ =
+    not (mentions (λ top. has_parameter (leaf top) && not (any (has_head top) known)) τ)
+is_constrained equations (suc rounds) known τ =
+    let usable = filter (λ it. is_constrained equations rounds known (part it 0)) equations in
+    is_constrained [] rounds (known ++ flat_map constrained_by usable) τ
+
+-- A projection may be any type.
+abbrev any_instance : ParamEnv → Item → Impl → Infer Ty
+any_instance env this impl = do
+  arguments ← try_map this.generics.parameters λ _. fresh any_type
+  for_each this.generics.bounds λ bound. demand env (substitute arguments bound)
+  normalize env (substitute arguments (header_of impl))
+
+abbrev check_overlap : ParamEnv → Item → Impl → Result Unit
+check_overlap env this impl =
+    for_each (impls_near items (trait_code impl) (rigid_code impl.self)) λ (other, earlier).
+      let is_shared = λ (own : Item). is_some (member items other.id own.name) in
+      let compete = is_some impl.implements || any is_shared (members items this.id) in
+      let may_overlap =
+        any (λ it. is_fallback it || is_for_fn_ptr it || has_second_versions it) [ this, other ] in
+      when (other.id < this.id && compete && not may_overlap) do
+        clash ← attempt (
+            starting_from no_inference do
+              unify (← any_instance env this impl) (← any_instance env other earlier)
+              solve_pending (record env { assumptions = [] }))
+        require (not (is_some clash)) "two impls overlap"
+
+abbrev check_member : (header : Bound) → Item → Result Unit
+check_member header own = do
+  declared ←
+      expect "the trait has no such member" (member items (trait_of items header).id own.name)
+  env ← param_env items own.generics
+  let arguments = parts header ++ skip own.generics.inherited (own_arguments own)
+  require (same_list same_bool (outline own) (outline declared)) "a member isn't as declared"
+  expected ← normalize_fully env (substitute arguments (signature declared))
+  require (same expected (← normalize_fully env (signature own))) "a member isn't as declared"
+  elim own.kind [ an_alias (some τ) ↦ normalize_fully env τ >> done | _ ↦ done ]
+
+abbrev check_trait_impl : ParamEnv → Item → Impl → (header : Bound) → Result Unit
+check_trait_impl env this impl header = do
+  let trait = trait_of items header
+  require (same_bool this.is_unsafe (may_dangle this || trait.is_unsafe && not impl.is_negative))
+      "an impl and its trait differ in safety"
+  require (is_among auto_traits trait || not impl.is_negative) "this trait has no negative impls"
+  for_each (without has_written_body (members items trait.id))
+      λ declared. require (is_some (member items this.id declared.name)) "an impl lacks a member"
+  for_each (members items this.id) (check_member header)
+  check_bounds env (map (λ fact. fact.bound) (requirements items header))
+  when (is_lang "copy" trait) do
+    check_bounds env (map (λ τ. with_subject τ header) (contents_of items impl.self))
+    require (not (has_written_drop items impl.self)) "a Copy type has a written drop"
+
+abbrev owners : Ty → List Item
+owners = fold λ top below. elim top [
+  | of_named id ↦
+      item items id ∷ (if is_lang "box_dyn" (item items id) then get_or below 0 [] else [])
+  | of_dyn ↦ flat_map (λ it. it) below
+  | of_trait id ↦ item items id ∷ flat_map (λ it. it) below
+  | of_reference _ ↦ get_or below 0 []
+  | _ ↦ []
+]
+
+-- The orphan rule. Core is exempt.
+abbrev check_not_orphan : Item → Impl → Result Unit
+check_not_orphan this impl = when (not (this.crate == (item items (lang items "copy")).crate)) do
+  require (any (λ owner. owner.crate == this.crate) (owners (header_of impl)))
+      "neither an impl's type nor its trait is from this crate"
+  require
+      ((trait_of items (header_of impl)).crate == this.crate
+        || not (has_parameter (leaf (head impl.self))))
+      "another crate's trait has a blanket impl"
+  let is_named : Bool = elim (head impl.self) [ of_named _ ↦ true | _ ↦ false ]
+  let is_built_in = is_among structural_traits (trait_of items (header_of impl))
+  require (is_named || is_some impl.implements && not is_built_in)
+      "only a struct or an enum may have this impl"
+  require
+      (not (is_among [ "simd_element", "supported_lane_count" ] (trait_of items (header_of impl))))
+      "only core says which vectors there are"
+
+abbrev check_impl : ParamEnv → Item → Impl → Result Unit
+check_impl env this impl = do
+  let header = header_of impl
+  check_not_orphan this impl
+  let equations = filter (has_head of_equation) this.generics.bounds
+  for_each (own_arguments this) λ parameter.
+      require (is_constrained equations (length equations) (constrained_by header) parameter)
+        "an impl's parameter is unconstrained"
+  check_overlap env this impl
+  when (is_some impl.implements) (check_trait_impl env this impl header)
+
+-- A bound gives what its trait requires of `Self` and of its associated types. It needs the rest.
+abbrev needed_by : Bound → List Bound
+needed_by bound =
+    let is_given = λ (τ : Ty). same τ (part bound 0) || same (bound_behind items τ) bound in
+    without (λ it. is_given (subject it)) (map (λ fact. fact.bound) (requirements items bound))
+
+-- The bounds of each struct and enum in a type.
+abbrev bounds_within : Ty → List Bound
+bounds_within τ = (fold step τ).1
+  where
+    step : Head → List (Ty × List Bound) → Ty × List Bound
+    step top below =
+        let arguments = map (λ it. it.0) below in
+        let own : List Bound = elim top [
+          | of_named id ↦ (item items id).generics.bounds
+          | _ ↦ []
+        ] in
+        (shape top arguments, map (substitute arguments) own ++ flat_map (λ it. it.1) below)
+
+abbrev check_not_recursive : ParamEnv → Id → (fuel : ℕ) → List Ty → Result Unit
+check_not_recursive _ _ zero _ = no_fuel
+check_not_recursive env id (suc fuel) contents = for_each contents λ content. do
+  τ ← normalize_fully env content
+  require (not (has_head (of_named id) τ)) "a type contains itself"
+  check_not_recursive env id fuel (contents_of items τ)
+
+abbrev check_definition : ParamEnv → Item → Result Unit
+check_definition env this = do
+  declared ← defined_by items this
+  expected ← normalize_fully env (signature declared)
+  require
+      (same_list same_bool (outline this) (outline declared)
+        && same expected (← normalize_fully env (signature this)))
+      "a definition isn't as declared"
+  all_defined ← try_map (oldest_first items items.definers) (defined_by items)
+  require (length (filter (λ it. it.id == declared.id) all_defined) == 1) "it is defined twice"
+
+abbrev pub check_item : Item → Result Unit
+check_item this = do
+  env ← param_env items this.generics
+  _ ← normalize_fully env (signature this)
+  for_each (without has_parameter (own_bounds this)) λ bound. do
+    when (not (← holds (record env { assumptions = [] }) bound))
+        (undecided "a bound with no parameter is false")
+  check_bounds env (flat_map needed_by (own_bounds this) ++ bounds_within (signature this))
+  when (is_some this.defines) (check_definition env this)
+  when (not (is_empty this.uses)) (stage_of items this >> done)
+  elim this.kind [
+    | an_impl impl ↦ check_impl env this impl
+    | a_trait bounds ↦ check_bounds env (flat_map needed_by bounds)
+    | a_data_type _ _ ↦ check_not_recursive env this.id (held_fuel items) (field_types this)
+    | a_static τ (some _) ↦ check_bounds env [ lang_bound items "sync" [ τ ] ]
+    | _ ↦ done
+  ]

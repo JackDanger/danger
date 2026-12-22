@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The backend's theorem, composed with pruning.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Closed use IsClosed
+from Rattle.codegen.specs.Lemmas.Closed use correct_is_closed
+from Rattle.codegen.specs.Program use IsBuiltFrom, program_of
+from Rattle.inlined.specs.Lemmas.Hosts use still_hosts
+from Rattle.link.specs.Loading use file_of
+from Rattle.linux.specs.Executable use IsCompiledFrom, IsExecutableOf
+from Rattle.linux.specs.Lemmas.Claim use executable_meets_claim
+from Rattle.linux.specs.Lemmas.Instances use runs_as_old
+from Rattle.linux.specs.Settings use launched
+from Rattle.pruned.specs.Lemmas.Closed use
+    KeepsRoots, adds_no_locals, from_main, has_same_rest, is_still_closed, keeps_main
+from Rattle.pruned.specs.Pruned use PrunedBuild
+from RattleBehavior.Behavior use Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Locals use HasNoMoreLocals
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLinux.SystemCalls use linux_calls
+from RattleMirOptimizer.Proofs.Needs use NeedsNoMore
+from RattlePruning.Proofs.Theorem use pruning_composes, pruning_needs_no_more
+from RattlePruning.Pruned use MayReplace, items_of, starting_at
+from RattlePruning.Reaching use is_main
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use Launch
+from std.List use List
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+pub replaced_executable : (new old : Source) (file : File)
+    → new.config.uses_avx512 ≡ old.config.uses_avx512
+    → ((launch : Launch) (size : ℕ)
+        → MayReplace (launched launch size new) (launched launch size old))
+    → ((launch : Launch) (size : ℕ)
+        → NeedsNoMore (launched launch size new) (launched launch size old))
+    → HasNoMoreLocals new.program.declarations old.program.declarations
+    → IsExecutableOf new file
+    → IsExecutableOf old file
+replaced_executable new old file same replaces needs fewer built = record {
+  loads = built.loads;
+  no_writable_code = built.no_writable_code;
+  locals_size = built.locals_size;
+  locals_need_it = fewer _ built.locals_need_it;
+  runs = λ host launch may_hang first safe is_host starts.
+      let (also_safe, explained) = replaces launch built.locals_size safe in
+      let suits = still_hosts _ _ same (needs launch built.locals_size) safe is_host in
+      runs_as_old same also_safe explained
+        (built.runs host launch may_hang first also_safe suits starts);
+}
+
+mod _ (limits : CompilationConfig) (config : RuntimeConfig) (old new : List CrateCode) (main : ℕ)
+    (it : KeepsRoots limits old new main) where
+  carries_back : (file : File)
+      → IsExecutableOf (starting_at config (program_of limits new) main (scalar (Ty.int u8))) file
+      → IsExecutableOf (starting_at config (program_of limits old) main (scalar (Ty.int u8))) file
+  carries_back file built =
+      replaced_executable _ _ file refl
+        (λ _ _.
+          pruning_composes _ (program_of limits old) main (items_of (program_of limits new))
+            (scalar (Ty.int u8)) (keeps_main limits old new main it))
+        (λ _ _.
+          pruning_needs_no_more _ (program_of limits old) main (items_of (program_of limits new))
+            (scalar (Ty.int u8)) (keeps_main limits old new main it))
+        (adds_no_locals limits old new main it)
+        (subst
+          (λ (p : Program). IsExecutableOf (starting_at config p main (scalar (Ty.int u8))) file)
+          (has_same_rest limits old new main it) built)
+
+  is_compiled_too : (file : File)
+      → IsCompiledFrom config (program_of limits new) main file
+      → IsCompiledFrom config (program_of limits old) main file
+  is_compiled_too file compiled = record {
+    is_for_linux = (refl, refl);
+    has_signature = λ f found.
+        compiled.has_signature f
+          (((keeps_main limits old new main it).keeps main is_main).function ∙ found);
+    is_executable = carries_back file compiled.is_executable;
+  }
+
+-- It may keep what other roots reach too.
+pub rooted_build :
+    (limits : CompilationConfig) (config : RuntimeConfig) (old new : List CrateCode) (main : ℕ)
+    (bytes : List ℕ)
+    → KeepsRoots limits old new main
+    → IsBuiltFrom limits config new main bytes
+    → IsBuiltFrom limits config old main bytes
+rooted_build limits config old new main bytes it built = record {
+  meets = λ _ verified.
+      executable_meets_claim verified (file_of bytes)
+        (compiled (correct_is_closed limits linux_calls old verified.typed verified.loads));
+  is_compiled = compiled;
+}
+  where
+    compiled :
+        IsClosed (program_of limits old)
+        → IsCompiledFrom config (program_of limits old) main (file_of bytes)
+    compiled closed =
+        is_compiled_too limits config old new main it (file_of bytes)
+          (built.is_compiled (is_still_closed limits old new main it closed))
+
+pub pruned_build : PrunedBuild
+pruned_build limits config old new main bytes it =
+    rooted_build limits config old new main bytes (from_main limits old new main it)

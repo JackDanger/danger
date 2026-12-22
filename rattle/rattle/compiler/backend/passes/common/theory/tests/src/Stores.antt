@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A helper's store has to be in its inlined copy, however the copy is made.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_named
+from RattleLanguage.Syntax use
+    Body, Function, FunctionRef, Operand, Statement, Ty, assign, constant, copy, deref, function,
+    operand, skip, store, ◌⨾◌
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use
+    Copies, CopiesFunction, Ends, Guest, Host, Inlining, Returning, call_directly, call_instance,
+    copy_call, copy_late, copy_next, copy_nothing, copy_return, copy_store, falls_off, host_of,
+    in_block, inline_body, join_call, last_return, names, passing, shifted, to_caller
+from RattleMirOptimizer.Inlined use plain_callee
+from RattleMirOptimizer.Matching use next_pair, no_pairs, same_deref
+from RattleMirOptimizer.Renaming use Renaming, known_callee, old_context, same_constant, same_copy
+from RattleMirOptimizerTests.Examples use byte_type, function_of, just_seven, placed_at
+from RattleMirOptimizerTests.Returning use on_linux
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev mutual
+  stores_or_calls : Body → Bool
+  stores_or_calls skip = false
+  stores_or_calls (first ⨾ rest) = is_store_or_call first || stores_or_calls rest
+
+  is_store_or_call : Statement → Bool
+  is_store_or_call (store _ _) = true
+  is_store_or_call (Statement.call _ _ _) = true
+  is_store_or_call (Statement.block body) = stores_or_calls body
+  is_store_or_call _ = false
+
+in_front : (a b : Body) → stores_or_calls a ≡ true → stores_or_calls (append a b) ≡ true
+in_front skip _ never = absurd (false≢true never)
+in_front (_ ⨾ rest) b p = grind_qf only (p, in_front rest b)
+
+after_arguments : (x : ℕ) (arguments : List Operand) (has_block : Bool) (body : Body)
+    → stores_or_calls body ≡ true
+    → stores_or_calls (passing x arguments (in_block has_block body)) ≡ true
+after_arguments _ [] true _ p = λ i. p i || false
+after_arguments _ [] false _ p = p
+after_arguments x (_ ∷ rest) has_block body p = after_arguments (suc x) rest has_block body p
+
+-- It begins with a store, or with a call of function 1.
+abbrev must_store : Body → Bool
+must_store (store _ _ ⨾ _) = true
+must_store (Statement.call _ (function id []) _ ⨾ _) = eqb id 1
+must_store _ = false
+
+-- `fn set(p: *mut u8) -> u8 { *p = 1; 7 }` and `fn caller(p: *mut u8) -> u8 { set(p); 7 }`
+abbrev storing_at : ℕ → Statement
+storing_at x = store (deref (copy x) byte_type) (constant byte_type 1)
+
+abbrev helper : Function
+helper = function_of [ Ty.raw_pointer ] [] (storing_at 0 ⨾ just_seven)
+
+abbrev caller : Function
+caller =
+    function_of [ Ty.raw_pointer ] [ byte_type ]
+      (Statement.call 1 (function 1 []) [ copy 0 ] ⨾ just_seven)
+
+abbrev with_copy : Body → Function
+with_copy body = function_of [ Ty.raw_pointer ] [ byte_type, Ty.raw_pointer ] (
+    assign 2 (operand (copy 0))
+    ⨾ append body (assign 1 (operand (constant byte_type 7)) ⨾ just_seven))
+
+abbrev original : Program
+original = on_linux [ (0, caller), (1, helper) ]
+
+is_the_helper :
+    (context : Context) (x : ℕ) (name : FunctionRef) (arguments : List Operand) (rest : Body)
+    (callee : Callee) (f : Function)
+    → must_store (Statement.call x name arguments ⨾ rest) ≡ true
+    → known_callee context name ≡ some callee
+    → original.functions callee.id ≡ some f
+    → helper ≡ f
+is_the_helper _ _ (function id []) _ _ callee f p is_named found = some-injective helper f (
+    ap original.functions (
+      sym ((eqb-eq-true_iff id 1).0 p) ∙ λ i.
+      (some-injective (plain_callee id) callee is_named i).id)
+    ∙ found)
+is_the_helper _ _ _ _ _ _ _ never _ _ = absurd (false≢true never)
+
+starts_with_it : {r : Renaming} {y : ℕ} {ending last : Body} (first : Body)
+    → Ends r y ending last
+    → helper.body ≡ append first ending
+    → must_store first ≡ true
+starts_with_it skip (falls_off _) never = sym (ap must_store never)
+starts_with_it skip (last_return _ _) never = sym (ap must_store never)
+starts_with_it (s ⨾ rest) _ p =
+    let same : storing_at 0 ≡ s = grind_qf only p in ap (λ it. must_store (it ⨾ rest)) (sym same)
+
+keeps_store : {host : Host} {g : Guest} {depth : ℕ} {old new : Body}
+    → Copies host g depth old new
+    → host.program.functions ≡ original.functions
+    → must_store old ≡ true
+    → stores_or_calls new ≡ true
+keeps_store (copy_next _ (copy_store _ _) _) _ _ = refl
+keeps_store (copy_next _ (copy_call _ _ _) _) _ _ = refl
+keeps_store (copy_next _ (call_directly _ _ _ _ _) _) _ _ = refl
+keeps_store (copy_next _ (call_instance _ _ _ _ _) _) _ _ = refl
+keeps_store (copy_late _ (copy_store _ _) _) _ _ = refl
+keeps_store (copy_late _ (copy_call _ _ _) _) _ _ = refl
+keeps_store (copy_late _ (call_directly _ _ _ _ _) _) _ _ = refl
+keeps_store (copy_late _ (call_instance _ _ _ _ _) _) _ _ = refl
+keeps_store (join_call _ _ _ _ _ _ _) _ _ = refl
+keeps_store {host}
+      (inline_body {g} {x} {name} {olds} {news} {start = first} {body} {last} {old} {new} it _ _ _
+        pieces inner ends _)
+      same p =
+    let is =
+      is_the_helper (old_context (names host g)) x name olds old it.callee it.f p it.is_named
+        ((λ i. sym same i it.callee.id) ∙ it.is_defined) in
+    in_front (passing it.first news (in_block it.has_block (append body last))) new (
+      after_arguments it.first news it.has_block (append body last) (
+        in_front body last
+          (keeps_store inner same (starts_with_it first ends ((λ i. (is i).body) ∙ pieces)))))
+keeps_store _ _ never = absurd (false≢true never)
+
+drops_no_store : ¬ (CopiesFunction original (λ _. none) caller [] (with_copy skip))
+drops_no_store copies = false≢true (keeps_store copies.parts.3 refl refl)
+
+with_its_store : CopiesFunction original (λ _. none) caller [] (with_copy (storing_at 2 ⨾ skip))
+with_its_store = record {
+  old_terms = [];
+  new_terms = [];
+  local = λ x. some (0 + x);
+  is_dead = λ _. false;
+  old_starts = record { has_terms = refl; has_layouts = refl };
+  new_starts = record { has_terms = refl; has_layouts = refl };
+  keeps_parameters = elim [ zero ↦ λ _. refl | suc _ ↦ λ never. absurd omega ];
+  parts = (next_pair refl no_pairs, refl,
+      placed_at host caller [] 0 to_caller
+        (elim [ suc (suc _) ↦ λ never. absurd omega | _ ↦ λ _. refl ]),
+      inline_body {news = [ copy 0 ]} {start = storing_at 0 ⨾ skip} {ending = just_seven}
+        {body = storing_at 2 ⨾ skip} {last = assign 1 (operand (constant byte_type 7)) ⨾ skip}
+        {new = just_seven} site refl (next_pair (same_copy refl) no_pairs)
+        (placed_at host helper [] 2 Returning.never
+          (elim [ zero ↦ λ _. refl | suc _ ↦ λ never. absurd omega ]))
+        refl
+        (copy_next (refl, refl) (copy_store (same_deref (same_copy refl) refl) (same_constant refl))
+          copy_nothing)
+        (last_return skip (same_constant refl))
+        (copy_next (refl, refl) (copy_return refl (same_constant refl)) copy_nothing));
+}
+  where
+    host : Host
+    host = host_of original (λ _. none) (with_copy (storing_at 2 ⨾ skip)) []
+
+    site : Inlining host (shifted caller [] 0 to_caller) (function 1 [])
+    site = record {
+      callee = plain_callee 1;
+      f = helper;
+      terms = [];
+      first = 2;
+      has_block = false;
+      is_named = refl;
+      is_defined = refl;
+      starts = record { has_terms = refl; has_layouts = refl };
+      is_later = (omega, λ x y declared p. omega (some-injective (0 + x) y p));
+    }

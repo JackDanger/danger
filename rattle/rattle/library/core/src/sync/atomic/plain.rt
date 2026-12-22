@@ -1,0 +1,200 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! One atomic type for every integer, `bool` and pointers. MIR's atomics aren't generic, so a macro writes
+//! the methods that have one.
+
+use crate::cell::UnsafeCell;
+use crate::intrinsics;
+use crate::marker::Owns;
+use super::Ordering;
+
+pub type AtomicBool = Atomic<bool>;
+pub type AtomicI8 = Atomic<i8>;
+pub type AtomicI16 = Atomic<i16>;
+pub type AtomicI32 = Atomic<i32>;
+pub type AtomicI64 = Atomic<i64>;
+pub type AtomicIsize = Atomic<isize>;
+pub type AtomicPtr<T> = Atomic<*mut T>;
+pub type AtomicU8 = Atomic<u8>;
+pub type AtomicU16 = Atomic<u16>;
+pub type AtomicU32 = Atomic<u32>;
+pub type AtomicU64 = Atomic<u64>;
+pub type AtomicUsize = Atomic<usize>;
+
+pub const ATOMIC_BOOL_INIT: AtomicBool = AtomicBool::new(false);
+pub const ATOMIC_ISIZE_INIT: AtomicIsize = AtomicIsize::new(0);
+pub const ATOMIC_USIZE_INIT: AtomicUsize = AtomicUsize::new(0);
+
+/// Anyone with a `&` may store anything, so its plain contracts say nothing of the value.
+///
+/// To know more, wrap one in a type that `specs.atomic.definition_under` gives an invariant. That can speak of
+/// each value that is ever written. If every write is `SeqCst`, or none is a `store`, it can also speak of the
+/// latest.
+pub struct Atomic<T>(UnsafeCell<T>);
+
+unsafe impl<T> Owns for Atomic<T> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.plain_atomic.definition Self-mir T-name };
+}
+
+unsafe impl<T> Send for Atomic<T> {}
+
+unsafe impl<T> Sync for Atomic<T> {}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for Atomic<T> {
+    fn drop(&mut self)
+        total_if { (value : T) → T-Drop.drop-total_if this-call value }
+        panics_only_if { (value : T) × T-Drop.drop-allows this-call value panic }
+        spec defaults { record { ends = λ bounds. (bounds.0).0; panics = λ cause. inl (inl cause) } };
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        T::drops_nothing()
+    }
+}
+
+impl<T: Copy> Atomic<T> {
+    #[inline]
+    pub fn into_inner(self) -> T
+        ensures* { specs.atomic.contains self-mir result-mir }
+    {
+        let value = (self.0).0;
+        intrinsics::forget(self);
+        value
+    }
+}
+
+macro_rules! operations {
+    ($($T:ty $(where $Target:ident)?),*) => {$(
+        impl$(<#[may_dangle] $Target>)? Atomic<$T> {
+            #[inline]
+            pub const fn new(value: $T) -> Self
+                ensures* { specs.atomic.is_made_from Self-mir result-mir value-mir }
+            {
+                Atomic(UnsafeCell(value))
+            }
+
+            #[inline]
+            pub fn get_mut(&mut self) -> &mut $T {
+                unsafe { intrinsics::retype(self) }
+            }
+
+            /// `load` with `Ordering::Relaxed`. A back end whose relaxed operations really are relaxed knows the
+            /// `relaxed_` functions by name, so each is one intrinsic and has only relaxed rows.
+            #[inline]
+            pub fn relaxed_load(&self) -> $T
+                spec rows { specs.atomic.IsRelaxedStep specs.atomic.load result-source.name }
+            {
+                let word: *const $T = unsafe { intrinsics::retype(self) };
+                unsafe { intrinsics::atomic_load(word) }
+            }
+
+            #[inline]
+            pub fn relaxed_store(&self, value: $T)
+                spec rows { specs.atomic.IsRelaxedStep specs.atomic.store value-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                unsafe { intrinsics::atomic_store(word, value) }
+            }
+
+            #[inline]
+            pub fn relaxed_swap(&self, value: $T) -> $T
+                spec rows { specs.atomic.IsRelaxedStep specs.atomic.swap value-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                unsafe { intrinsics::swap(word, value) }
+            }
+
+            #[inline]
+            pub(super) fn relaxed_exchange(&self, current: $T, new: $T) -> $T
+                spec rows { specs.atomic.IsRelaxedStep specs.atomic.exchange new-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                unsafe { intrinsics::compare_exchange(word, current, new) }
+            }
+
+            #[inline]
+            pub fn load(&self, order: Ordering) -> $T
+                spec rows { specs.atomic.IsOneStep specs.atomic.load result-source.name order-source.name }
+            {
+                let word: *const $T = unsafe { intrinsics::retype(self) };
+                match order {
+                    Ordering::SeqCst => unsafe { intrinsics::atomic_load_seq_cst(word) },
+                    Ordering::Relaxed => self.relaxed_load(),
+                    _ => unsafe { intrinsics::atomic_load(word) },
+                }
+            }
+
+            #[inline]
+            pub fn store(&self, value: $T, order: Ordering)
+                spec rows { specs.atomic.IsOneStep specs.atomic.store value-source.name order-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                match order {
+                    Ordering::SeqCst => unsafe { intrinsics::atomic_store_seq_cst(word, value) },
+                    Ordering::Relaxed => self.relaxed_store(value),
+                    _ => unsafe { intrinsics::atomic_store(word, value) },
+                }
+            }
+
+            #[inline]
+            pub fn swap(&self, value: $T, order: Ordering) -> $T
+                spec rows { specs.atomic.IsOneStep specs.atomic.swap value-source.name order-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                match order {
+                    Ordering::SeqCst => unsafe { intrinsics::swap_seq_cst(word, value) },
+                    Ordering::Relaxed => self.relaxed_swap(value),
+                    _ => unsafe { intrinsics::swap(word, value) },
+                }
+            }
+
+            /// It writes only if it finds `current`, and returns what it found.
+            #[inline]
+            pub(super) fn exchange(&self, current: $T, new: $T, order: Ordering) -> $T
+                spec rows { specs.atomic.IsOneStep specs.atomic.exchange new-source.name order-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                match order {
+                    Ordering::SeqCst => unsafe { intrinsics::compare_exchange_seq_cst(word, current, new) },
+                    Ordering::Relaxed => self.relaxed_exchange(current, new),
+                    _ => unsafe { intrinsics::compare_exchange(word, current, new) },
+                }
+            }
+        }
+    )*};
+}
+
+operations!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, bool, *mut T where T);
+
+macro_rules! sums {
+    ($($T:ty),*) => {$(
+        impl Atomic<$T> {
+            #[inline]
+            pub fn relaxed_fetch_add(&self, amount: $T) -> $T
+                spec rows { specs.atomic.IsRelaxedStep specs.atomic.fetch_add amount-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                unsafe { intrinsics::fetch_add(word, amount) }
+            }
+
+            /// It wraps on overflow.
+            #[inline]
+            pub fn fetch_add(&self, amount: $T, order: Ordering) -> $T
+                spec rows { specs.atomic.IsOneStep specs.atomic.fetch_add amount-source.name order-source.name }
+            {
+                let word: *mut $T = unsafe { intrinsics::retype(self) };
+                match order {
+                    Ordering::SeqCst => unsafe { intrinsics::fetch_add_seq_cst(word, amount) },
+                    Ordering::Relaxed => self.relaxed_fetch_add(amount),
+                    _ => unsafe { intrinsics::fetch_add(word, amount) },
+                }
+            }
+        }
+    )*};
+}
+
+sums!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);

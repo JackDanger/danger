@@ -1,0 +1,537 @@
+//! Keep ordinary Cargo invocations byte-for-byte intact. Only normalize
+//! options when a source file, model or non-Cargo backend needs our parser.
+use crate::backend::Backend;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+fn looks_like_input(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|v| v == "Cargo.toml" || v == "go.mod")
+        || matches!(
+            path.extension().and_then(|v| v.to_str()),
+            Some("rs" | "rt" | "dg" | "go")
+        )
+        || path.join("Cargo.toml").is_file()
+        || path.join("go.mod").is_file()
+        || crate::cli::rattle_entry(path).is_some()
+}
+
+fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--manifest-path"
+            | "--bin"
+            | "--example"
+            | "--test"
+            | "--bench"
+            | "--package"
+            | "-p"
+            | "--exclude"
+            | "--features"
+            | "-F"
+            | "--target"
+            | "--target-dir"
+            | "--artifact-dir"
+            | "--out-dir"
+            | "--jobs"
+            | "-j"
+            | "--profile"
+            | "--config"
+            | "--color"
+            | "--message-format"
+            | "-Z"
+            | "--lockfile-path"
+            | "--crate-type"
+            | "--unit-graph-format"
+            | "--future-incompat-report-format"
+    )
+}
+
+/// Cargo treats the first positional run argument and everything that
+/// follows it as program input. Delimit that tail before help, rustup or
+/// backend selection can consume any of it. A recognized Danger path is
+/// still the input unless the caller selected a manifest or --cargo.
+pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), String> {
+    let command = usize::from(
+        args.first()
+            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"+")),
+    );
+    if !matches!(
+        args.get(command).and_then(|s| s.to_str()),
+        Some("run" | "r")
+    ) {
+        return Ok(());
+    }
+    let in_go = matches!(crate::cli::detect_project()?, Some(crate::cli::Project::Go(_)));
+    if in_go {
+        // Go run handles its own flags and package/program arguments in `go::dispatch`.
+        return Ok(());
+    }
+    let mut input = false;
+    let mut i = command + 1;
+    while i < args.len() {
+        let value = &args[i];
+        if value == "--" || value == "-h" || value == "--help" {
+            break;
+        }
+        if value.as_encoded_bytes().starts_with(b"-") && value != "-" {
+            let word = value.to_str().unwrap_or_default();
+            let (flag, inline) = word
+                .split_once('=')
+                .map_or((word, false), |(flag, _)| (flag, true));
+            if matches!(flag, "--cargo" | "--manifest-path") {
+                input = true;
+            }
+            if !inline
+                && (takes_value(flag)
+                    || matches!(
+                        flag,
+                        "--backend"
+                            | "--target-cpu"
+                            | "-o"
+                            | "--output"
+                            | "--variant"
+                            | "--edition"
+                            | "--model"
+                            | "--spec"
+                            | "--module"
+                            | "--explorer"
+                            | "--max-states"
+                    ))
+            {
+                i += 1;
+            }
+        } else if !input && looks_like_input(Path::new(value)) {
+            input = true;
+        } else {
+            if input || crate::cli::project()?.is_some() {
+                args.insert(i, "--".into());
+            }
+            break;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// These short options accept attached values, e.g. -pserver. Only
+// normalize them inside Danger. Cargo still receives the original argv.
+fn option_parts(text: &str) -> (&str, Option<&str>) {
+    for short in ["-p", "-F"] {
+        if let Some(value) = text.strip_prefix(short).filter(|v| !v.is_empty()) {
+            return (short, Some(value.strip_prefix('=').unwrap_or(value)));
+        }
+    }
+    text.split_once('=')
+        .map_or((text, None), |(k, v)| (k, Some(v)))
+}
+
+fn danger_options(
+    args: &mut Vec<OsString>,
+    project: Option<PathBuf>,
+    member: Option<PathBuf>,
+) -> Result<(), String> {
+    let cmd = args[0].to_string_lossy().into_owned();
+    let mut input = None;
+    let mut package = None;
+    let mut options = Vec::new();
+    let mut extra = Vec::new();
+    let mut iter = args.split_off(1).into_iter();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            extra.extend(iter);
+            break;
+        }
+        if !arg.as_encoded_bytes().starts_with(b"-") {
+            if input.replace(arg).is_some() {
+                return Err(format!("choose one input path or --manifest-path. Pass program arguments after `danger {cmd} PATH --`."));
+            }
+            continue;
+        }
+        let text = arg.to_str().ok_or("expected a UTF-8 option name")?;
+        let (flag, inline) = option_parts(text);
+        let flag = match flag {
+            "-r" => "--release",
+            "-F" => "--features",
+            "-p" => "--package",
+            "-v" => "--verbose",
+            "-o" => "--output",
+            other => other,
+        };
+        if !matches!(flag, "--features" | "--variant") && !seen.insert(flag.to_owned()) {
+            return Err(format!("pass {flag} only once"));
+        }
+        match flag {
+            "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
+            | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
+            | "--spec" | "--explorer" | "--max-states" | "--edition" | "--arch"
+            | "--memory-model" => {
+                let value = inline
+                    .map(OsString::from)
+                    .or_else(|| iter.next())
+                    .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or_else(|| format!("{flag} needs a value. See `danger {cmd} --help`."))?;
+                match flag {
+                    "--manifest-path" => {
+                        if input.replace(value).is_some() {
+                            return Err("choose one input path or --manifest-path".into());
+                        }
+                    }
+                    "--package" => package = Some(value),
+                    "--max-states" => {
+                        if !value
+                            .to_str()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .is_some_and(|n| n > 0)
+                        {
+                            return Err("--max-states needs a positive integer".into());
+                        }
+                        extra.push(flag.into());
+                        extra.push(value);
+                    }
+                    _ => {
+                        options.push(flag.into());
+                        options.push(value);
+                    }
+                }
+            }
+            "--no-liveness" if inline.is_none() => extra.push(flag.into()),
+            "--release"
+            | "--lib"
+            | "--verdict"
+            | "--unproved"
+            | "--trust-deps"
+            | "--no-default-features"
+            | "--all-features"
+            | "--locked"
+            | "--offline"
+            | "--frozen"
+            | "--quick"
+            | "--list"
+            | "--on-host"
+            | "--rattle-deps"
+            | "--verbose"
+            | "--json"
+            | "--fine"
+            | "--optimize"
+            | "--synthesize-orderings"
+            | "--prove"
+            | "--strict"
+                if inline.is_none() =>
+            {
+                options.push(flag.into())
+            }
+            _ => {
+                let hint = if matches!(cmd.as_str(), "check" | "test") {
+                    format!(" For a Cargo project, omit the model options and use `danger {cmd} --cargo`.")
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "unsupported option `{text}` for this input.{hint} See `danger {cmd} --help`."
+                ));
+            }
+        }
+    }
+    if seen.contains("--unproved") && seen.contains("--verdict") {
+        return Err("choose either --verdict or --unproved".into());
+    }
+    if (seen.contains("--max-states") || seen.contains("--no-liveness"))
+        && !matches!(cmd.as_str(), "check" | "test")
+    {
+        return Err("--max-states and --no-liveness apply to model checking only".into());
+    }
+    let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
+        "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
+    if let Some(name) = package {
+        let manifest = super::manifest_of(&file).ok_or("--package needs a Cargo project")?;
+        file = match member {
+            Some(path) => path,
+            None => super::metadata::member_manifest(
+                &manifest,
+                name.to_str().ok_or("expected a UTF-8 package name")?,
+            )?,
+        };
+    }
+    args.push(file.into_os_string());
+    args.extend(options);
+    if !extra.is_empty() {
+        args.push("--".into());
+        args.extend(extra);
+    }
+    Ok(())
+}
+
+// Leave ordinary Cargo invocations on the exec path. A package can have a
+// model next to Rust without importing it, so only advise after Cargo fails.
+// Check the top level cheaply, without running metadata or lexing a workspace.
+fn sibling_model(manifest: &Path) -> Option<PathBuf> {
+    let src = manifest.parent()?.join("src");
+    if !src.join("main.rs").is_file() && !src.join("lib.rs").is_file() {
+        return None;
+    }
+    std::fs::read_dir(src)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "dg") && p.is_file())
+        .min()
+}
+
+fn mixed_cargo(args: &[OsString], model: &Path) -> Result<ExitCode, String> {
+    let status = Command::new("cargo").args(args).status().map_err(|e| {
+        format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH.")
+    })?;
+    if status.code() == Some(101) {
+        eprintln!(
+            "\nThis package also contains {}.\nIf Cargo cannot find a .dg module, try `danger {} --backend rattle` or `--backend llvm` with the Danger fork.\nSee `danger help backends` for setup.",
+            model.display(), args[0].to_string_lossy()
+        );
+    }
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// Return early via exec on Unix, or with Cargo's status on Windows.
+/// For Danger inputs the caller continues with the normalized arguments.
+pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCode>, String> {
+    let command = args[0].clone();
+    let cmd = command.to_str().ok_or("expected a UTF-8 command name")?;
+    // Reserve --prove before a Cargo option can swallow it as a value or
+    // force a native check. danger_options validates the entire command.
+    if proving {
+        if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--cargo") {
+            return Err("--cargo cannot be combined with --prove".into());
+        }
+        danger_options(args, crate::cli::project()?, None)?;
+        return Ok(None);
+    }
+    let checking = matches!(cmd, "check" | "test");
+    let mut danger = cmd == "emit";
+    let mut force_cargo = false;
+    let mut check_json = false;
+    let mut message_format = false;
+    let mut library = false;
+    // In a mixed package the bare check/test commands discover models.
+    // Cargo-only options and Rust test filters unambiguously request Cargo.
+    // Explicit model options still select Danger, in either argument order.
+    let mut cargo_only = false;
+    let mut backend = false;
+    let mut explicit_manifest = None;
+    let mut packages = Vec::new();
+    let mut member = None;
+    let mut positional = None;
+    let mut forwarded = Vec::new();
+    let mut iter = args[1..].iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            if cmd == "test"
+                && iter.peek().is_some_and(|s| {
+                    !matches!(
+                        s.to_str(),
+                        Some("--max-states" | "--no-liveness" | "--preemptions" | "--fine")
+                    )
+                })
+            {
+                cargo_only = true;
+            }
+            forwarded.push(arg.clone());
+            forwarded.extend(iter.cloned());
+            break;
+        }
+        let text = arg.to_str().unwrap_or("");
+        let (flag, inline) = option_parts(text);
+        match flag {
+            "--backend" => {
+                if checking {
+                    return Err("--backend selects a compiler for build or run. Use --explorer mir to explore schedules.".into());
+                }
+                if backend {
+                    return Err("choose only one --backend".into());
+                }
+                backend = true;
+                let value = inline
+                    .or_else(|| iter.next()?.to_str())
+                    .ok_or("--backend needs rustc, rattle, rattle-o3 or llvm")?;
+                danger |= Backend::parse(value)? != Backend::Rustc;
+                continue;
+            }
+            // A report format alone must not select a different checker.
+            // Leave args intact so a source or model still sees --json.
+            "--json" if cmd == "check" && inline.is_none() => {
+                if check_json {
+                    return Err("pass --json only once".into());
+                }
+                check_json = true;
+                continue;
+            }
+            "--cargo" if inline.is_none() => {
+                force_cargo = true;
+                continue;
+            }
+            "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
+            | "--model" | "-o" | "--output" | "--module" | "--explorer" | "--spec" | "--fine"
+            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--edition" | "--json"
+            | "--on-host" | "--rattle-deps" => {
+                danger = true;
+                // Our parser will handle all remaining options and their values.
+                break;
+            }
+            _ if takes_value(flag) => {
+                if cmd == "check"
+                    && inline.is_none()
+                    && iter.peek().is_some_and(|next| *next == "--json")
+                {
+                    return Err(format!(
+                        "{flag} needs a value before --json. See `danger check --help`."
+                    ));
+                }
+                message_format |= flag == "--message-format";
+                cargo_only |= !matches!(
+                    flag,
+                    "--manifest-path" | "--bin" | "--package" | "-p" | "--features" | "-F"
+                );
+                forwarded.push(arg.clone());
+                let value = inline.map(OsString::from).or_else(|| {
+                    let value = iter.next()?;
+                    forwarded.push(value.clone());
+                    Some(value.clone())
+                });
+                if flag == "--manifest-path" {
+                    explicit_manifest = value.map(PathBuf::from);
+                } else if matches!(flag, "-p" | "--package") {
+                    packages.push(value);
+                }
+                continue;
+            }
+            _ if !arg.as_encoded_bytes().starts_with(b"-")
+                && (cmd != "test" || looks_like_input(Path::new(arg))) =>
+            {
+                let Some(manifest) = super::manifest_of(Path::new(arg)) else {
+                    danger = true;
+                    break;
+                };
+                positional = Some(manifest.clone());
+                forwarded.push("--manifest-path".into());
+                forwarded.push(manifest.into_os_string());
+                continue;
+            }
+            _ => {
+                library |= flag == "--lib";
+                cargo_only |=
+                    !matches!(flag, "--lib" | "--verbose" | "-v" | "--no-default-features");
+            }
+        }
+        forwarded.push(arg.clone());
+    }
+    if force_cargo && danger {
+        return Err(
+            "--cargo cannot be combined with a source file or model and backend options".into(),
+        );
+    }
+    let explicit = positional.as_ref().or(explicit_manifest.as_ref());
+    let project = if explicit.is_none() {
+        crate::cli::project()?
+    } else {
+        None
+    };
+    let selected = explicit.or(project.as_ref());
+    if !force_cargo && !danger {
+        if let Some(path) = selected {
+            if path.is_dir() && crate::cli::rattle_entry(path).is_some() {
+                danger = true;
+            } else if let Some(dir) = path.parent() {
+                if checking {
+                    // A single -p selects the package whose models matter,
+                    // even from a virtual root. Cargo owns globs, multiple
+                    // packages, unknown package specs and Cargo-only flags.
+                    if !cargo_only {
+                        let scope = match packages.as_slice() {
+                            [] => Some(dir),
+                            [Some(name)] => {
+                                member = name
+                                    .to_str()
+                                    .and_then(|n| super::metadata::member_manifest(path, n).ok());
+                                member.as_deref().and_then(Path::parent)
+                            }
+                            _ => None,
+                        };
+                        if let Some(package_dir) = scope {
+                            danger = !super::discover_models(package_dir, true)?.is_empty();
+                        }
+                    }
+                } else if positional.is_some() && !super::dg_modules(dir)?.is_empty() {
+                    // An explicit mixed package must not silently drop its .dg modules.
+                    super::metadata::ensure_shared_roots(path)?;
+                }
+            }
+        } else if args.len() == 1 {
+            return Err(format!("no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or project directory. See `danger {cmd} --help`."));
+        }
+    }
+    if danger {
+        danger_options(args, project, member)?;
+        return Ok(None);
+    }
+    let explain = !checking
+        && !force_cargo
+        && !backend
+        && !forwarded.iter().take_while(|a| *a != "--").any(|v| {
+            let bytes = v.as_encoded_bytes();
+            v == "--quiet"
+                || bytes.starts_with(b"--message-format")
+                || (bytes.starts_with(b"-") && !bytes.starts_with(b"--") && bytes.contains(&b'q'))
+        });
+    forwarded.insert(0, command);
+    if check_json {
+        if message_format {
+            return Err("choose --json for one Danger result or --message-format=json for Cargo’s message stream".into());
+        }
+        let manifest = selected.ok_or("no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or project directory. See `danger check --help`.")?;
+        let output = Command::new("cargo").args(&forwarded).output().map_err(|e| {
+            format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH.")
+        })?;
+        return Ok(Some(crate::cli::report::cargo_check(
+            manifest, library, output,
+        )));
+    }
+    // Keep Cargo's native protocol for flags, quiet output, machine
+    // formats and --cargo. A first bare check deserves an explicit scope.
+    if forwarded[0] == "check"
+        && !force_cargo
+        && (args.len() == 1 || (args.len() == 2 && positional.is_some()))
+    {
+        if let Some(path) = selected {
+            let guide = crate::cli::CargoGuide::manifest(path);
+            let status = Command::new("cargo").args(&forwarded).status().map_err(|e| {
+                format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH. You can run `danger demo` without Rust.")
+            })?;
+            if status.success() {
+                guide.after_cargo(path);
+            } else {
+                eprintln!("\nCargo could not finish the Rust type check. No thread schedules were checked.");
+                if let Some(command) = &guide.submodule_hint {
+                    eprintln!("Fetch the missing path dependencies, then retry `danger check`.\n  {command}");
+                }
+            }
+            return Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)));
+        }
+    }
+    // A .dg entry point can be valid Rust. Keep Cargo's arguments and
+    // dependency graph intact, and name the opt-in compiler for the port.
+    if explain
+        && forwarded[0] == "build"
+        && packages.is_empty()
+        && !forwarded.iter().any(|v| v == "--workspace" || v == "--all")
+        && selected.is_some_and(|p| p.is_file() && crate::cli::CargoGuide::manifest(p).rattle_port)
+    {
+        eprintln!("danger: building with Cargo and rustc. For the port in Cargo.toml, add `--backend rattle-o3` or `--backend llvm` (Linux).");
+    }
+    if explain && positional.is_none() {
+        if let Some(model) = selected.and_then(|p| sibling_model(p)) {
+            return mixed_cargo(&forwarded, &model).map(Some);
+        }
+    }
+    crate::cli::projects::cargo(&forwarded).map(Some)
+}

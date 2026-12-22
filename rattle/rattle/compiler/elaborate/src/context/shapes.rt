@@ -1,0 +1,470 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a settled type is made of.
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use Keeps };
+ghost { from Rattle.elaborate.specs.Internal.Ends use run_end };
+ghost {
+  from Rattle.elaborate.specs.Internal.Typing use
+    CanRead, Extends, Fits, HasAnyTy, HasData, HasTy, HasTys, InTable
+};
+ghost { from Rattle.types.specs.Closure.Closed use parameters_at };
+ghost { from Rattle.types.specs.Known use table_at };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::Context;
+use crate::context::fields::{has_discriminants, hides_fields};
+use crate::draft::Draft;
+use crate::op::List;
+use base::checked::to_u32;
+use base::{ItemId, SmallVec};
+use types::{
+    Access, Definition, Field, FloatTy, Head, IntTy, LangItem, ProofView, Scalar, Table, Ty,
+};
+use walk::{Postorder, Step as Visit};
+
+impl<'a> Context<'a> {
+    pub fn definition(&self, ty: Ty) -> Option<&'a Definition>
+        requires known { HasTy self.now.types ty }
+    {
+        match self.types.head(ty) {
+            Head::Named(id) => Some(self.types.definition(id)),
+            _ => None,
+        }
+    }
+
+    pub fn is_dropped_whole(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        matches!(self.definition(ty), Some(it) if it.is_dropped_whole())
+    }
+
+    /// Its variants are its fields, each alone and at offset 0, and a value is any bytes.
+    pub fn is_union(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        matches!(self.definition(ty), Some(it) if it.is_union())
+    }
+
+    /// What `repr(packed(n))` caps its fields' alignment at, if it is packed.
+    pub fn packing(&self, ty: Ty) -> Option<u64>
+        requires known { HasTy self.now.types ty }
+    {
+        match self.definition(ty) {
+            Some(it) if it.pack() > 0 => Some(it.pack() as u64),
+            _ => None,
+        }
+    }
+
+    /// The alignment that a value of the type needs on x86-64 and AArch64, if it is known here. That
+    /// of a parameter, a `dyn` or a type too deep to look through is unknown, as rustc also treats it.
+    pub fn alignment(&mut self, ty: Ty) -> Option<u64>
+        requires known { HasTy self.old.types ty }
+        ensures typed { Extends self.old.types self.new.types }
+    {
+        let (mut pending, mut most, mut seen) = (vec![(ty, u64::MAX)], 1u64, 0u32);
+        while let Some((current, cap)) = pending.pop() {
+            seen += 1;
+            if seen > 4096 {
+                return None;
+            }
+            let own = match self.types.head(current) {
+                Head::Scalar(scalar) => scalar_alignment(scalar),
+                Head::Never => 1,
+                Head::Reference(_) | Head::Pointer { .. } | Head::Function { .. } => 8,
+                Head::Array | Head::MaybeUninit => {
+                    let element = *self.types.children(current).first()?;
+                    pending.push((element, cap));
+                    continue;
+                }
+                Head::Tuple => {
+                    for &part in self.types.children(current) {
+                        pending.push((part, cap));
+                    }
+                    continue;
+                }
+                Head::Named(id) => {
+                    let definition = self.types.definition(id);
+                    let (pack, align, count) = (
+                        definition.pack(),
+                        definition.align() as u64,
+                        to_u32(definition.variants().len()),
+                    );
+                    let tag = if definition.is_enum() && count > 1 {
+                        definition.tag().map_or(1, int_alignment)
+                    } else {
+                        1
+                    };
+                    let inner = match pack {
+                        0 => cap,
+                        pack => cap.min(pack as u64),
+                    };
+                    let own = align.max(tag).min(inner);
+                    for variant in 0..count {
+                        for &field in self.fields(current, variant).as_slice() {
+                            pending.push((field, inner));
+                        }
+                    }
+                    own
+                }
+                Head::Closure(_) => {
+                    for &field in self.fields(current, 0).as_slice() {
+                        pending.push((field, cap));
+                    }
+                    continue;
+                }
+                _ => return None,
+            };
+            most = most.max(own.min(cap));
+        }
+        Some(most)
+    }
+
+    pub fn has_written_drop(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        matches!(self.definition(ty), Some(it) if it.has_written_drop())
+    }
+
+    pub fn owns_more_than_fields(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        let Some(it) = self.definition(ty) else {
+            return false;
+        };
+        it.has_written_drop() || it.proof_view() == ProofView::Custom || self.is_exclusive(ty)
+    }
+
+    pub fn has_hidden_fields(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        matches!(self.definition(ty), Some(it) if hides_fields(it))
+    }
+
+    pub fn is_non_exhaustive(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        matches!(self.definition(ty), Some(it) if it.is_non_exhaustive())
+    }
+
+    /// Whether it is a `#[non_exhaustive]` enum from another crate.
+    pub fn may_gain_variants(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        self.is_non_exhaustive(ty)
+            && matches!(self.types.head(ty), Head::Named(id) if self.is_from_other_crate(id))
+    }
+
+    fn is_from_other_crate(&self, id: ItemId) -> bool {
+        let items = self.types.items();
+        matches!((items.find(id), items.find(self.item)), (Some(it), Some(own)) if it.krate() != own.krate())
+    }
+
+    pub fn variant_count(&self, ty: Ty) -> u32
+        requires known { HasTy self.now.types ty }
+    {
+        match self.definition(ty) {
+            Some(it) => {
+                if it.is_enum() {
+                    to_u32(it.variants().len())
+                } else {
+                    1
+                }
+            }
+            None => {
+                if self.types.head(ty) == Head::Never {
+                    0
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    pub fn discriminants(&self, ty: Ty) -> Option<Vec<i128>>
+        requires known { HasTy self.now.types ty }
+    {
+        let Head::Named(id) = self.types.head(ty) else {
+            return None;
+        };
+        let (it, table) = (self.types.definition(id), self.types.item(id).table());
+        if !has_discriminants(table, it) {
+            return None;
+        }
+        it.all_discriminants(table)
+    }
+
+    /// As the bits of a constant.
+    pub fn first_discriminant(&self, ty: Ty) -> Option<u64>
+        requires known { HasTy self.now.types ty }
+    {
+        let tag = self.definition(ty)?.tag().unwrap_or(IntTy::Isize);
+        let values = self.discriminants(ty)?;
+        tag.bits_of(*values.first()?)
+    }
+
+    /// The integer whose bytes an enum's values are, if the library can read them.
+    pub fn bare_tag(&self, ty: Ty) -> Option<IntTy>
+        requires known { HasTy self.now.types ty }
+    {
+        self.types.lang(LangItem::RawTag)?;
+        self.definition(ty)?.bare_tag(&self.discriminants(ty)?)
+    }
+
+    pub fn array_length(&self, ty: Ty) -> Option<u64>
+        requires known { HasTy self.now.types ty }
+    {
+        match self.types.head(self.types.as_array(ty)?.1) {
+            Head::Number(length) => Some(length),
+            _ => None,
+        }
+    }
+
+    /// Of an array that a pattern takes apart. The type checker allows that only if its length is a number.
+    pub fn matched_length(&self, ty: Ty) -> u64
+        requires known { HasTy self.now.types ty }
+    {
+        let Some(length) = self.array_length(ty) else {
+            self.types.note_flaw();
+            return 0;
+        };
+        length
+    }
+
+    /// Of a struct, an enum, a tuple or a closure. An array's elements count as one field.
+    pub fn fields(&mut self, ty: Ty, variant: u32) -> SmallVec<Ty>
+        requires known { HasTy self.old.types ty }
+        ensures typed { Extends self.old.types self.new.types × HasTys self.new.types result }
+    {
+        if let Some((id, arguments)) = self.types.as_named(ty) {
+            return self.named_fields(id, variant, arguments.as_slice());
+        }
+
+        let mut fields = SmallVec::new();
+        match self.types.head(ty) {
+            _ if let Some((element, _)) = self.types.as_array(ty) => {
+                // One of unknown length has none, since its `drop` drops the elements itself.
+                if matches!(self.array_length(ty), Some(length) if length > 0) {
+                    fields.push(element);
+                }
+            }
+            Head::AsyncBlock(_) => {}
+            Head::Closure(index) => {
+                if let Some(captures) = self.types.captures(index) {
+                    fields = captures.types();
+                }
+            }
+            _ => return self.children(ty),
+        }
+        fields
+    }
+
+    fn declared_fields(&mut self, id: ItemId, variant: u32) -> &'a [Field]
+        requires known { HasData self.old.types id }
+        ensures typed {
+            Extends self.old.types self.new.types
+            × All (λ it. InTable (table_at self.old.types.items id) it.ty) result.now
+        }
+    {
+        let variants = self.types.definition(id).variants();
+        if (variant as usize) < variants.len() {
+            return variants[variant as usize].fields();
+        }
+        if !variants.is_empty() {
+            self.wrong_shape();
+        }
+        &[]
+    }
+
+    fn named_fields(&mut self, id: ItemId, variant: u32, arguments: &[Ty]) -> SmallVec<Ty>
+        requires known { HasTys self.old.types arguments.now × HasData self.old.types id }
+        requires count { parameters_at self.old.types.items id ≤ length arguments.now }
+        ensures typed { Extends self.old.types self.new.types × HasTys self.new.types result }
+    {
+        let (item, mut fields, mut goals) = (self.types.item(id), SmallVec::new(), Vec::new());
+        for field in self.declared_fields(id, variant) {
+            fields.push(
+                self.types
+                    .instantiate(item, field.ty(), arguments, &mut goals),
+            );
+        }
+        self.solve_all(goals);
+        fields
+    }
+
+    /// The fields with their indices, in the order that they are written.
+    pub fn drop_order(&mut self, ty: Ty, variant: u32) -> SmallVec<(u32, Ty)>
+        requires known { HasTy self.old.types ty }
+        ensures typed {
+            Extends self.old.types self.new.types × All (λ it. HasTy self.new.types it.1) result
+        }
+    {
+        let mut order = SmallVec::new();
+        let (Some((id, arguments)), Some(_)) = (self.types.as_named(ty), self.definition(ty)) else {
+            for &field in self.fields(ty, variant).as_slice() {
+                order.push((to_u32(order.len()), field));
+            }
+            return order;
+        };
+
+        let mut declared = Vec::new();
+        for it in self.declared_fields(id, variant) {
+            declared.push((it.position(), to_u32(declared.len()), it.ty()));
+        }
+        declared.sort_unstable_by_key(|&(position, _, _)| position);
+
+        let item = self.types.item(id);
+        for &(_, index, field) in &declared {
+            order.push((index, self.instantiate(item, field, arguments.as_slice())));
+        }
+        order
+    }
+
+    pub fn children(&self, ty: Ty) -> SmallVec<Ty>
+        requires known { HasTy self.now.types ty }
+        ensures typed { HasTys self.now.types result }
+    {
+        SmallVec::from_slice(self.types.children(ty))
+    }
+
+    /// A function type's result and parameters.
+    pub fn split_signature(&mut self, ty: Ty) -> (Ty, SmallVec<Ty>)
+        requires known { HasTy self.old.types ty }
+        ensures typed {
+            Extends self.old.types self.new.types
+            × HasTy self.new.types result.0
+            × HasTys self.new.types result.1
+        }
+    {
+        let parts = self.types.children(ty);
+        if parts.is_empty() {
+            self.wrong_shape();
+            return (self.types.unit(), SmallVec::new());
+        }
+        (parts[0], SmallVec::from_slice(&parts[1..]))
+    }
+
+    /// Adds some of this inference's types to a draft.
+    pub fn list_types(&self, draft: &mut Draft, types: &[Ty]) -> List
+        requires known { Fits self.now.types draft.old × HasTys self.now.types types.now }
+        ensures keeps { Keeps draft.old draft.new }
+        ensures has { run_end result ≤ draft.new.types }
+        ensures typed { Fits self.now.types draft.new }
+    {
+        draft.add_types(types)
+    }
+
+    /// From a table with this function's generics, keeping its lifetimes and levels.
+    pub fn copy_exactly(&mut self, from: &Table, ty: Ty) -> Ty
+        requires known { CanRead self.old.types from.now ty }
+        ensures typed { Extends self.old.types self.new.types × HasTy self.new.types result }
+    {
+        let mut walk = Postorder::new(ty);
+        loop {
+            match walk.step() {
+                Visit::Enter(part) => walk.open(part, from.children_at(part)),
+                Visit::Leave(part) => {
+                    let copy = self.types.make_with_levels(
+                        from.head_for(part, walk.results()),
+                        from.lifetimes_at(part),
+                        from.levels(part),
+                        walk.results(),
+                    );
+                    walk.finish(copy);
+                }
+                Visit::Done => return walk.result(),
+            }
+        }
+    }
+
+    /// `()` if there are no fields.
+    pub fn tuple(&mut self, fields: &[Ty]) -> Ty
+        requires known { HasTys self.old.types fields.now }
+        ensures typed { Extends self.old.types self.new.types × HasTy self.new.types result }
+    {
+        if fields.is_empty() {
+            self.types.unit()
+        } else {
+            self.types.tuple(fields)
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_unit(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        self.types.head(ty) == Head::Scalar(Scalar::Unit)
+    }
+
+    pub fn access(&self, ty: Ty) -> Option<Access>
+        requires known { HasTy self.now.types ty }
+    {
+        match self.types.head(ty) {
+            Head::Reference(access) => Some(access),
+            _ => None,
+        }
+    }
+
+    pub fn is_owning(&self, ty: Ty) -> bool
+        requires known { HasTy self.now.types ty }
+    {
+        matches!(self.access(ty), Some(Access::Owning | Access::OwningPinned))
+    }
+
+    pub fn lang_of(&self, ty: Ty) -> Option<LangItem>
+        requires known { HasTy self.now.types ty }
+    {
+        match self.types.head(ty) {
+            Head::Named(id) => self.types.item(id).lang(),
+            _ => None,
+        }
+    }
+
+    /// The `dyn` type that a pointer points to.
+    pub fn object_behind(&self, pointer: Ty) -> Option<Ty>
+        requires known { HasTy self.now.types pointer }
+        ensures typed { HasAnyTy self.now.types result }
+    {
+        match self.lang_of(pointer)? {
+            LangItem::RefDyn => self.types.argument_of(LangItem::RefDyn, pointer),
+            LangItem::MutDyn => self.types.argument_of(LangItem::MutDyn, pointer),
+            LangItem::PinDyn => self.types.argument_of(LangItem::PinDyn, pointer),
+            _ => self.types.argument_of(LangItem::BoxDyn, pointer),
+        }
+    }
+
+    /// Whether what a pointer points to can be changed through it alone.
+    pub fn is_exclusive(&self, pointer: Ty) -> bool
+        requires known { HasTy self.now.types pointer }
+    {
+        match self.access(pointer) {
+            Some(access) => access != Access::Shared,
+            None => matches!(
+                self.lang_of(pointer),
+                Some(LangItem::MutSlice | LangItem::MutDyn | LangItem::PinDyn | LangItem::BoxDyn)
+            ),
+        }
+    }
+}
+
+fn scalar_alignment(scalar: Scalar) -> u64 {
+    match scalar {
+        Scalar::Unit | Scalar::Bool => 1,
+        Scalar::Int(int) => int_alignment(int),
+        Scalar::Float(FloatTy::Binary32) | Scalar::MaybeNan(FloatTy::Binary32) | Scalar::Char => 4,
+        Scalar::Float(FloatTy::Binary64) | Scalar::MaybeNan(FloatTy::Binary64) => 8,
+    }
+}
+
+/// As rustc gives them since 1.77, when `i128` became 16-aligned on x86-64.
+fn int_alignment(int: IntTy) -> u64 {
+    match int {
+        IntTy::U8 | IntTy::I8 => 1,
+        IntTy::U16 | IntTy::I16 => 2,
+        IntTy::U32 | IntTy::I32 => 4,
+        IntTy::U64 | IntTy::I64 | IntTy::Usize | IntTy::Isize => 8,
+        IntTy::U128 | IntTy::I128 => 16,
+    }
+}

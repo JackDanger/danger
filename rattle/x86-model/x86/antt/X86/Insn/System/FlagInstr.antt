@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Flag control. Privilege guards some of the flags.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up-bits, Size16Up-size, bits as Size-bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{Bool, eqBits, false, true, !◌, if◌then◌else◌, ◌&&◌, ◌==◌}
+use X86.Insn.ReadWrite.{readReg, writeGpr, writeReg}
+use X86.Insn.System.Virtual8086.{checkFlagAccess, restoreVirtualFlag, setVirtualFlag}
+use X86.Machine.Request.{Req}
+use X86.Sem.Fault.{gpIf}
+use X86.Sem.Progress.{clearResumeFlag}
+use X86.Sem.Registers.{setFlag, setFlags, setRflags, setSystemFlags}
+use X86.Sem.Sem.{
+  Sem, ask, beforeFault, modifyRegs, pure, regs, showsIf, void, when, whenQuirk, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{popValue, pushValue, stackWord}
+use X86.State.Control.{Flag, Flags-ofBits, SystemFlags, SystemFlags-ofBits}
+use X86.State.Mode.{Regs-ioPrivileged, Regs-pushfImage, Regs-virtualInterrupts}
+use X86.State.Regs
+use X86.State.Regs.{Gpr, InterruptShadow, Regs}
+use X86.State.Segment.{ring0}
+use X86.State.Virt
+use X86.Std.BitVec
+use X86.Syntax.General.{FlagInstr}
+use X86.Syntax.General.FlagInstr.{clc, cld, cli, cmc, lahf, popf, pushf, sahf, salc, stc, std, sti}
+use X86.Syntax.Operand.{HighByte, Reg}
+
+-- Only privileged enough code can change these.
+unfoldable pub keepGuardedFlags : (r : Regs) (popped : SystemFlags) → SystemFlags
+keepGuardedFlags r popped =
+    let guarded = if r.cpl == ring0 then popped else r.systemFlags in
+    record popped {
+      vm = r.systemFlags.vm;
+      iopl = guarded.iopl;
+      vif = guarded.vif;
+      vip = guarded.vip;
+      ie = if Regs-ioPrivileged r then popped.ie else r.systemFlags.ie;
+    }
+
+-- Load the low `size` bits of RFLAGS.
+unfoldable pub restoreFlags : (size : Size) (popped : Bits 64) → Sem Unit
+restoreFlags size popped = do
+  r ← regs
+  setRflags (Bits.splice (Regs.rflags r) 0 (Bits.zext (Size-bits size) popped))
+  setSystemFlags (keepGuardedFlags r)
+
+-- POPF, and IRET in the 8086 modes, ignore the popped VIF and VIP.
+unfoldable pub popFlags : (keepsTf : Choice) (size : Size) (popped : Bits 64) → Sem Unit
+popFlags keepsTf size popped = do
+  let old = (← regs).systemFlags
+  restoreFlags size popped
+  setSystemFlags λ f. record f { vif = old.vif; vip = old.vip }
+  restoreVirtualFlag keepsTf (SystemFlags-ofBits popped)
+
+unfoldable pub delayAfterSti : Sem Unit
+delayAfterSti = do
+  r ← regs
+  let unblocked = ! r.nmiBlocked && r.virt.gif && ! r.cr4.fred && ! Virt.inGuest r.virt
+  passed ←
+      if (← showsIf Choice.nmiAfterSti unblocked)
+      then do pure (← ask Req.readApic).nmiPending
+      else pure false
+  when (! passed) (modifyRegs λ s. record s { interruptShadow = InterruptShadow.sti })
+
+unfoldable pub setInterruptFlag : (on : Bool) → Sem Unit
+setInterruptFlag on = do
+  r ← regs
+  if Regs-ioPrivileged r
+      then do
+        setSystemFlags λ f. record f { ie = on }
+        when (on && ! r.systemFlags.ie) delayAfterSti
+      else do gpIf (! Regs-virtualInterrupts r); setVirtualFlag on
+
+unfoldable pub run : FlagInstr → Sem Unit
+run clc = setFlag Flag.cf false
+run stc = setFlag Flag.cf true
+run cmc = setFlags λ f. record f { cf = ! f.cf }
+run cld = setFlags λ f. record f { df = false }
+run std = setFlags λ f. record f { df = true }
+run cli = setInterruptFlag false
+run sti = setInterruptFlag true
+run lahf = do writeReg (Reg.high HighByte.ah) (Bits.zext 8 (Regs.rflags (← regs)))
+run sahf = do
+  let loaded = Flags-ofBits (Bits.zext 64 (← readReg (Reg.high HighByte.ah)))
+  setFlags λ f. record loaded { of = f.of; df = f.df }
+run salc = do writeGpr Size.b8 Gpr.rax (BitVec.neg (Bits.ofBool 8 (← regs).flags.cf))
+run (pushf size) = do
+  checkFlagAccess (Size16Up-size size)
+  pushValue (Bits.zext (Size16Up-bits size) (Regs-pushfImage (← regs)))
+run (popf size) = do
+  beforeFault (checkFlagAccess (Size16Up-size size))
+      (whenQuirk Quirk.refusedPopfReads (void (stackWord (Size16Up-size size) 0)))
+  popFlags Choice.vifPopfKeepsTf (Size16Up-size size)
+      (Bits.zext 64 (← popValue (Size16Up-bits size)))
+  clearResumeFlag

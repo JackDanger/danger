@@ -1,0 +1,508 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A block stays what and where it is, and one that is read-only keeps its bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, advise_file, atomic, await_reply, fence, find_thread_local,
+    map_file, plain, remap_pages, wait, wake
+from RattleDenotation.Platform use Buffer, Exchange, OpenCall, SystemCall
+from RattleInstances.Machine use
+    Step, StepBy, Steps, calls_platform, cleans_up, exhausts, first_step, halts, misuses_platform,
+    moves, pauses, performs, schedules, spawn_fails, spawns, violates, wakes_up
+from RattleInstances.Program use Program
+from RattleLanguage.Bytes use Bytes, end_of, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, address_space, signed_word
+from RattleLanguage.Value use BlockId, Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, insert_message, join, learn, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.Machine use State, halted, running, stopped
+from RattleMachine.Thread use Thread
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, is_file_advice, may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, send_buffers,
+    skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, access, allocate, block_id, deallocate, find_block,
+    holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes, mark_exposed,
+    mark_read_only, new_block, pages, perform_memory, pointer_into, store_bytes, unmap
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattleMirOptimizer.Proofs.Discipline.Sleepers use done_parts
+from RattleMirOptimizer.Proofs.Hiding.Extending use same_or_not
+from RattleMirOptimizer.Proofs.Hiding.Memories use
+    IfDone, after_access, after_check, either_done, if_done, set_other, set_same, snoc_old
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Outlasts (new old : Block) : Type 0 where
+  pub kind : new.kind ≡ old.kind
+  pub addresses : new.addresses ≡ old.addresses
+  pub writable : new.writable ≡ old.writable
+  pub contents : old.writable ≡ false → new.contents ≡ old.contents
+
+result_of : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+result_of p = cc only p
+
+-- Some blocks, each with a property that only depends on what lasts.
+mod _ {I : Type 0} (id_of : I → BlockId) (Fits : I → Block → Type 0)
+    (lasts : (i : I) (new old : Block) → Outlasts new old → Fits i old → Fits i new) where
+  abbrev pub AllFit : Memory → Type 0
+  AllFit memory = (i : I) → (block : Block) × (get_elem? memory (id_of i) ≡ some block) × Fits i block
+
+  mod _ (memory : Memory) (has : AllFit memory) where
+    after_set : (other : BlockId) (old new : Block)
+        → get_elem? memory other ≡ some old
+        → Outlasts new old
+        → AllFit (set memory other new)
+    after_set other old new found outlasts i =
+        let (block, p, fits) = has i in
+        elim (same_or_not (id_of i) other) [
+          | inl is ↦
+              let equal =
+                some-injective old block (sym found ∙ ap (get_elem? memory) (sym is) ∙ p) in
+              (new, ap (get_elem? (set memory other new)) is ∙ set_same memory other old new found,
+                lasts i new old outlasts (subst (Fits i) (sym equal) fits))
+          | inr differs ↦ (block, set_other memory other (id_of i) new differs ∙ p, fits)
+        ]
+
+    after_allocating : (chip : Target) (new : Block) (align : ℕ)
+        → IfDone (λ (after : Pointer × Memory). AllFit after.1) (allocate chip new align memory)
+    after_allocating chip new align =
+        let last : Result (Pointer × Memory) =
+          done (pointer_into (length memory) new.addresses.start, memory ++ [ new ]) in
+        let clear = assume (all (is_clear_of new.addresses) memory) in
+        let fits = assume (ltb (end_of new.addresses) (address_space chip)) in
+        after_check (assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0))
+          {r = fits >> (clear >> last)}
+          λ _. after_check fits {r = clear >> last} λ _.
+            after_check clear {r = last} λ _. record {
+              out = λ i. ((has i).0, snoc_old memory (id_of i) (has i).0 new (has i).1, (has i).2);
+            }
+
+    after_test : (test : Bool) (own : BlockId) (old new : Block)
+        → get_elem? memory own ≡ some old
+        → (test ≡ true → Outlasts new old)
+        → IfDone AllFit (require test >> done (set memory own new))
+    after_test true own old new found outlasts = record {
+      out = after_set own old new found (outlasts refl);
+    }
+    after_test false _ _ _ _ _ = record { out = tt }
+
+    after_storing : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+        → IfDone AllFit (store_bytes memory pointer size align bytes)
+    after_storing pointer size align bytes =
+        after_check (require (eqb (pointer.address % align) 0)) λ _.
+          either_done (eqb size 0) _ (λ _. has) λ _.
+            after_access memory pointer size _ λ own old _ found.
+              after_test old.writable own old
+                (record old {
+                  contents = overwrite (range pointer.address size) bytes old.contents;
+                })
+                found
+                λ allowed. record {
+                  kind = refl;
+                  addresses = refl;
+                  writable = refl;
+                  contents = λ never. absurd (false≢true (sym never ∙ allowed));
+                }
+
+    after_freeing : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+        → IfDone AllFit (deallocate memory pointer size may_free)
+    after_freeing pointer size may_free = after_access memory pointer size _ λ own old _ found.
+        after_test (eqb size old.addresses.size && may_free old.kind) own old
+          (record old { live = false }) found
+          λ _. record { kind = refl; addresses = refl; writable = refl; contents = λ _. refl }
+
+    after_unmapping :
+        (pointer : Pointer) (page size : ℕ) → IfDone AllFit (unmap memory pointer page size)
+    after_unmapping pointer page size = after_access memory pointer size _ λ own old _ found.
+        let hole = range pointer.address size in
+        let ends_a_page = eqb (size % page) 0 || eqb (end_of hole) (end_of old.addresses) in
+        after_test (is_pages old.kind && eqb (hole.start % page) 0 && ends_a_page) own old
+          (record old { holes = hole ∷ old.holes; live = old.live && ltb size old.addresses.size })
+          found λ _. record { kind = refl; addresses = refl; writable = refl; contents = λ _. refl }
+
+    after_exposing : (found : Option BlockId) → AllFit (mark_exposed found memory)
+    after_exposing none = has
+    after_exposing (some own) = by_block _ refl
+      where
+        by_block : (found : Option Block)
+            → get_elem? memory own ≡ found
+            → AllFit (elim found [
+              | some block ↦ set memory own (record block { exposed = true })
+              | none ↦ memory
+            ])
+        by_block none _ = has
+        by_block (some old) p = after_set own old _ p (record {
+          kind = refl;
+          addresses = refl;
+          writable = refl;
+          contents = λ _. refl;
+        })
+
+    after_read_only_other : (own : BlockId)
+        → ((i : I) → ¬ (id_of i ≡ own))
+        → AllFit (mark_read_only (some own) memory)
+    after_read_only_other own apart = by_block _ refl
+      where
+        by_block : (found : Option Block)
+            → get_elem? memory own ≡ found
+            → AllFit (elim found [
+              | some block ↦ set memory own (record block { writable = false })
+              | none ↦ memory
+            ])
+        by_block none _ = has
+        by_block (some _) _ = λ i.
+            let (block, p, fits) = has i in
+            (block, set_other memory own (id_of i) _ (apart i) ∙ p, fits)
+
+    abbrev Kept : {A : Type 0} → Result (A × Memory) → Type 0
+    Kept {A} = IfDone λ (after : A × Memory). AllFit after.1
+
+    mapped : {A B : Type 0} {P : A → Type 0} (r : Result A) (f : A → B × Memory)
+        → IfDone P r
+        → ((a : A) → P a → AllFit (f a).1)
+        → Kept (r >>= λ a. done (f a))
+    mapped (done a) _ p next = record { out = next a p.out }
+    mapped undefined _ _ _ = record { out = tt }
+    mapped impossible _ _ _ = record { out = tt }
+
+    unchanged : {A B : Type 0} (r : Result A) (f : A → B) → Kept (r >>= λ a. done (f a, memory))
+    unchanged (done _) _ = record { out = has }
+    unchanged undefined _ = record { out = tt }
+    unchanged impossible _ = record { out = tt }
+
+    after_operation : (chip : Target) (o : MemoryOp) (choice : MemoryChoice o)
+        → Kept (perform_memory chip o choice memory)
+    after_operation _ (load pointer size align) _ =
+        unchanged (load_bytes memory pointer size align) λ bytes. bytes
+    after_operation _ (store pointer size align bytes) _ =
+        mapped _ (λ m. (tt, m)) (after_storing pointer size align bytes) λ _ p. p
+    after_operation chip (allocate_stack _ align) _ = after_allocating chip _ align
+    after_operation _ (free_stack pointer size) _ =
+        mapped _ (λ m. (tt, m)) (after_freeing pointer size is_stack) λ _ p. p
+    after_operation _ (free_thread_local pointer size) _ =
+        mapped _ (λ m. (tt, m)) (after_freeing pointer size is_thread_local) λ _ p. p
+    after_operation _ (map_pages _) none = record { out = has }
+    after_operation chip (map_pages _) (some _) =
+        mapped _ (λ (x : Pointer × Memory). (some x.0, x.1))
+          (after_allocating chip _ chip.page_size) λ _ p. p
+    after_operation chip (unmap_pages pointer size) _ =
+        mapped _ (λ m. (tt, m)) (after_unmapping pointer chip.page_size size) λ _ p. p
+    after_operation _ (expose pointer) _ = record { out = after_exposing (block_id pointer) }
+    after_operation _ (find_exposed _) _ = record { out = has }
+    after_operation _ (find_static own) _ =
+        unchanged (required (find_block (holds_static own) 0 memory))
+          λ (found : BlockId × Block). pointer_into found.0 found.1.addresses.start
+
+    after_copy : (chip : Target) (align : ℕ) (found : Option (BlockId × Block)) (new : Block)
+        → Kept (elim found [
+          | some own ↦ done (pointer_into own.0 own.1.addresses.start, memory)
+          | none ↦ allocate chip new align memory
+        ])
+    after_copy _ _ (some _) _ = record { out = has }
+    after_copy chip align none new = after_allocating chip new align
+
+  mod _ (chip : Target) (me : ℕ) where
+    abbrev Stays : (before after : World) → Type 0
+    Stays before after = AllFit before.memory → AllFit after.memory
+
+    world_of : {A : Type 0} {a b : A × World} → done a ≡ done b → Stays a.1 b.1
+    world_of p = subst (λ x. AllFit x.1.memory) (result_of p)
+
+    plain_stays :
+        (o : MemoryOp) (choice : MemoryChoice o) (w : World) (after : MemoryAnswer o × World)
+        → perform_plain chip me o choice w ≡ done after
+        → Stays w after.1
+    plain_stays o choice w _ p old =
+        let (result, performed, q) = done_parts (perform_memory chip o choice w.memory) _ p in
+        let (_, _, last) =
+          done_parts
+            (elim (plain_access o result.0) as (λ _. Result History) [
+              | some new ↦ record_access me new w.history
+              | none ↦ done w.history
+            ])
+            _ q in
+        world_of last (if_done (after_operation w.memory old chip o choice) performed)
+
+    abbrev message_for : AtomicOp → (size : ℕ) → World → Bytes → History → Message
+    message_for o size w bytes history = record {
+      access = length w.history.accesses;
+      bytes = overwrite (range 0 size) bytes λ _. uninit;
+      view = history.views me;
+      is_update = reads o;
+    }
+
+    ending_stays :
+        (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (after : Bytes × World)
+        (current : Bytes) (as_read : Access) (found : Message) (acquired : History)
+        (messages : List Message) (stored : Option Bytes)
+        → elim stored as (λ _. Result (Bytes × World)) [
+          | none ↦ record_access me as_read acquired >>= λ history.
+              done (found.bytes, record w { history = history })
+          | some bytes ↦ do
+            _ ← insert_message found age messages
+            history ← record_access me (record as_read { writes = true }) acquired
+            inserted ← insert_message (message_for o size w bytes history) age messages
+            memory ← store_bytes w.memory pointer size size (cond (eqb age 0) bytes current)
+            done (found.bytes,
+                record w {
+                  memory = memory;
+                  history = set_messages as_read.location inserted history;
+                })
+        ]
+          ≡ done after
+        → Stays w after.1
+    ending_stays _ _ _ _ _ _ _ as_read _ acquired _ none p old =
+        world_of (done_parts (record_access me as_read acquired) _ p).2 old
+    ending_stays o pointer size age w _ current as_read found acquired messages (some bytes) p old =
+        let (_, _, p1) = done_parts (insert_message found age messages) _ p in
+        let (k, _, p2) =
+          done_parts (record_access me (record as_read { writes = true }) acquired) _ p1 in
+        let (_, _, p3) =
+          done_parts (insert_message (message_for o size w bytes k) age messages) _ p2 in
+        let latest = cond (eqb age 0) bytes current in
+        let (_, stored, last) = done_parts (store_bytes w.memory pointer size size latest) _ p3 in
+        world_of last (if_done (after_storing w.memory old pointer size size latest) stored)
+
+    atomic_stays :
+        (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (after : Bytes × World)
+        → perform_atomic chip me o pointer size age w ≡ done after
+        → Stays w after.1
+    atomic_stays o pointer size age w after p =
+        let (current, _, p1) = done_parts (load_bytes w.memory pointer size size) _ p in
+        let (as_read, _, p2) = done_parts (required (access_at pointer size false true)) _ p1 in
+        let messages = messages_at as_read.location current w.history in
+        let (found, _, p3) = done_parts (message_at_age (w.history.views me) age messages) _ p2 in
+        let (_, _, p4) =
+          done_parts
+            (require
+              (not (needs_a_number o) || is_some (read_number chip.endianness size found.bytes)))
+            _ p3 in
+        let (_, _, p5) =
+          done_parts
+            (cond (may_write o) (store_bytes w.memory pointer size size current) (done w.memory)) _
+            p4 in
+        ending_stays o pointer size age w after current as_read found
+          (cond (reads o) (learn me found.view w.history) w.history) messages
+          (written chip.endianness o size found.bytes) p5
+
+    sending_stays :
+        (junk : ℕ → ℕ) (buffers : List Buffer) (w : World) (after : List (List ℕ) × World)
+        → send_buffers chip me junk buffers w ≡ done after
+        → Stays w after.1
+    sending_stays _ [] _ _ p old = world_of p old
+    sending_stays junk (buffer ∷ rest) w _ p old =
+        let o = load buffer.start buffer.size 1 in
+        let (loaded, a, q) = done_parts (perform_plain chip me o tt w) _ p in
+        let (others, b, r) = done_parts (send_buffers chip me junk rest loaded.1) _ q in
+        world_of r (sending_stays junk rest loaded.1 others b (plain_stays o tt w loaded a old))
+
+    filling_stays : (buffers : List Buffer) (received : List (List ℕ)) (w after : World)
+        → fill_buffers chip me buffers received w ≡ done after
+        → Stays w after
+    filling_stays [] received w _ p old =
+        subst (λ (it : World). AllFit it.memory)
+          (result_of (done_parts (assume (eqb (length received) 0)) (λ _. done w) p).2) old
+    filling_stays (buffer ∷ rest) received w after p old =
+        let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+        let (_, _, p1) =
+          done_parts (assume (leb (length new) buffer.size && all is_byte new)) _ p in
+        let (was, _, p2) = done_parts (load_bytes w.memory buffer.start buffer.size 1) _ p1 in
+        let o =
+          store buffer.start buffer.size 1 (overwrite (range 0 (length new)) (from_list new) was) in
+        let (stored, a, p3) = done_parts (perform_plain chip me o tt w) _ p2 in
+        filling_stays rest (drop 1 received) stored.1 after p3 (plain_stays o tt w stored a old)
+
+    call_stays :
+        (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+        (w : World) (after : OpenCall × World)
+        → start_call chip me found name operands junk w ≡ done after
+        → Stays w after.1
+    call_stays found _ operands junk w after p old =
+        let (row, _, p1) = done_parts (required found) _ p in
+        let first = load (row.header operands).start (row.header operands).size 1 in
+        let (header, h, rest) = done_parts (perform_plain chip me first tt w) _ p1 in
+        let list = row.list header.0 operands in
+        let o = load list.start list.size 1 in
+        let (loaded, a, p2) = done_parts (perform_plain chip me o tt header.1) _ rest in
+        let (footprint, _, p3) =
+          done_parts (required (row.footprint header.0 loaded.0 operands)) _ p2 in
+        let (sent, b, p4) = done_parts (send_buffers chip me junk footprint.sent loaded.1) _ p3 in
+        let (_, _, p5) = done_parts (require (row.accepts sent.0)) _ p4 in
+        world_of p5 (
+          sending_stays junk footprint.sent loaded.1 sent b
+            (plain_stays o tt header.1 loaded a (plain_stays first tt w header h old)))
+
+    request_stays :
+        (request : Request) (choice : RequestChoice request) (w : World)
+        (after : RequestAnswer request × World)
+        → perform chip me request choice w ≡ done after
+        → Stays w after.1
+    request_stays (plain o) choice w after p = plain_stays o choice w after p
+    request_stays (remap_pages _ _ _) none _ _ p = world_of p
+    request_stays (remap_pages pointer size new_size) (some address) w _ p = λ old.
+        let (found, _, p0) = done_parts (access w.memory pointer size) _ p in
+        let (_, _, p0') = done_parts (require found.1.writable) _ p0 in
+        let first = load pointer size 1 in
+        let (loaded, a, p1) = done_parts (perform_plain chip me first tt w) _ p0' in
+        let unmapping = unmap_pages pointer size in
+        let (freed, b, p2) = done_parts (perform_plain chip me unmapping tt loaded.1) _ p1 in
+        let new = map_pages new_size in
+        let (made, c, p3) = done_parts (perform_plain chip me new (some address) freed.1) _ p2 in
+        let (moved, _, p4) = done_parts (assumed made.0) _ p3 in
+        let last = store moved new_size 1 loaded.0 in
+        let (stored, d, p5) = done_parts (perform_plain chip me last tt made.1) _ p4 in
+        world_of p5 (
+          plain_stays last tt made.1 stored d (
+            plain_stays new (some address) freed.1 made c
+              (plain_stays unmapping tt loaded.1 freed b (plain_stays first tt w loaded a old))))
+    request_stays (map_file _ _ _) none _ _ p = world_of p
+    request_stays (map_file _ offset size) (some (address, contents)) w _ p = λ old.
+        let bytes = map (λ n. byte n no_provenance) contents in
+        let (_, _, p0) =
+          done_parts
+            (assume (
+                ltb 0 size
+                && eqb (offset % chip.page_size) 0
+                && eqb (length bytes) size
+                && all is_byte bytes))
+            _ p in
+        let new = map_pages size in
+        let (mapped, c, p1) = done_parts (perform_plain chip me new (some address) w) _ p0 in
+        let (pointer, is_ptr, p2) = done_parts (assumed mapped.0) _ p1 in
+        let last = store pointer size 1 (from_list bytes) in
+        let (stored, d, p3) = done_parts (perform_plain chip me last tt mapped.1) _ p2 in
+        let after = plain_stays last tt mapped.1 stored d (plain_stays new (some address) w mapped c old) in
+        let own_id : block_id pointer ≡ some (length w.memory) =
+          let blk = new_block pages (range address size) (λ _. byte 0 no_provenance) in
+          let (res, m_perf, m_rest) = done_parts (perform_memory chip new (some address) w.memory) _ c in
+          let (_, _, m_end) =
+            done_parts
+              (elim (plain_access new res.0) as (λ _. Result History) [
+                | some it ↦ record_access me it w.history
+                | none ↦ done w.history
+              ])
+              _ m_rest in
+          let (alloc_res, alloc_p, alloc_end) =
+            done_parts (allocate chip blk chip.page_size w.memory) _ m_perf in
+          let (_, _, a1) =
+            done_parts (assume (ltb 0 blk.addresses.start && eqb (blk.addresses.start % chip.page_size) 0)) _ alloc_p in
+          let (_, _, a2) =
+            done_parts (assume (ltb (end_of blk.addresses) (address_space chip))) _ a1 in
+          let (_, _, a3) =
+            done_parts (assume (all (is_clear_of blk.addresses) w.memory)) _ a2 in
+          let ptr_eq : pointer ≡ pointer_into (length w.memory) address =
+            cc only (is_ptr, result_of m_end, result_of alloc_end, result_of a3) in
+          ap block_id ptr_eq in
+        let ro : AllFit (mark_read_only (block_id pointer) stored.1.memory) =
+          subst (λ found. AllFit (mark_read_only found stored.1.memory)) (sym own_id) (
+            after_read_only_other stored.1.memory after (length w.memory) λ i same.
+              let below = index_in_bounds w.memory (id_of i) (old i).0 (old i).1 in
+              omega only (below, same)) in
+        world_of p3 ro
+    request_stays (advise_file pointer size advice) _ w _ p = λ old.
+        let (found, _, p0) = done_parts (access w.memory pointer size) _ p in
+        let (_, _, p1) =
+          done_parts
+            (require (
+                is_file_advice advice
+                && not found.1.writable
+                && is_pages found.1.kind
+                && eqb (pointer.address % chip.page_size) 0))
+            _ p0 in
+        world_of p1 old
+    request_stays (atomic acquire_release o pointer size) age w _ p = λ old.
+        let (result, a, q) = done_parts (perform_atomic chip me o pointer size age w) _ p in
+        world_of q (atomic_stays o pointer size age w result a old)
+    request_stays (atomic seq_cst o pointer size) age w _ p = λ old.
+        let (_, _, p1) = done_parts (assume (skips_nothing_fenced w pointer size age)) _ p in
+        let before = before_seq_cst chip me o w in
+        let (result, a, q) = done_parts (perform_atomic chip me o pointer size age before) _ p1 in
+        world_of q (atomic_stays o pointer size age before result a old)
+    request_stays (find_thread_local static size align) address w _ p = λ old.
+        let (_, a, q) = done_parts (own_copy chip me static size align address w.memory) _ p in
+        world_of q (
+          if_done
+            (after_copy w.memory old chip align (find_block (is_copy_of static me) 0 w.memory) _) a)
+    request_stays fence _ _ _ p = world_of p
+    request_stays (wait pointer _ _) age w _ p =
+        let (_, _, p1) = done_parts (assume (skips_nothing_fenced w pointer 4 age)) _ p in
+        let (current, _, p2) = done_parts (load_bytes w.memory pointer 4 4) _ p1 in
+        let (new, _, p3) = done_parts (required (access_at pointer 4 false true)) _ p2 in
+        let (found, _, p4) =
+          done_parts
+            (message_at_age (join (w.history.views me) (w.history.woken pointer.address)) age
+              (messages_at new.location current w.history))
+            _ p3 in
+        let (_, _, p5) = done_parts (required (read_number chip.endianness 4 found.bytes)) _ p4 in
+        world_of (done_parts (record_access me new w.history) _ p5).2
+    request_stays (wake _ _) _ _ _ p = world_of p
+    request_stays (await_reply call) (received, result) w _ p = λ old.
+        let whole : Exchange = record {
+          request = call.request;
+          received = received;
+          result = result;
+        } in
+        let (filled, a, p1) = done_parts (fill_buffers chip me call.filled received w) _ p in
+        let (_, _, p2) =
+          done_parts (assume (fits (signed_word chip) result && call.row.allows w.trace whole)) _
+            p1 in
+        world_of p2 (filling_stays call.filled received w filled a old)
+
+  abbrev pub FitIn : State → Type 0
+  FitIn (running _ w) = AllFit w.memory
+  FitIn (halted _ _) = Unit
+
+  mod _ {program : Program} where
+    unless_exiting : (exits : Bool) (threads : List Thread) (w : World)
+        → AllFit w.memory
+        → FitIn (cond exits (halted stopped w.trace) (running threads w))
+    unless_exiting true _ _ _ = tt
+    unless_exiting false _ _ old = old
+
+    after_move : {threads : List Thread} {w : World} {me : ℕ} {thread : Thread} {b : State}
+        → StepBy program threads w me thread b
+        → AllFit w.memory
+        → FitIn b
+    after_move (moves _) old = old
+    after_move (halts _ _ _) _ = tt
+    after_move {w} {me} (performs request _ _ choice answer after p) old =
+        request_stays program.declarations.target me request choice w (answer, after) p old
+    after_move (violates _ _ _ _ _) _ = tt
+    after_move {w} {me} (calls_platform name operands _ _ junk it after p) old =
+        unless_exiting it.row.exits _ after (
+          call_stays program.declarations.target me (program.system_calls name) name operands junk w
+            (it, after) p old)
+    after_move (misuses_platform _ _ _ _ _ _) _ = tt
+    after_move (exhausts _ _) _ = tt
+    after_move (cleans_up _ _ _ _) old = old
+    after_move (spawns _ _ _) old = old
+    after_move (spawn_fails _ _ _) old = old
+
+    after_step : {a b : State} → Step program a b → FitIn a → FitIn b
+    after_step (schedules _ _ _ _ _ _ step) old = after_move step old
+    after_step (wakes_up _ _ _ _) old = old
+    after_step (pauses _) old = old
+
+    pub still_fit : {a b : State} → Steps program a b → FitIn a → FitIn b
+    still_fit (Steps.no_steps _) old = old
+    still_fit (first_step step more) old = still_fit more (after_step step old)

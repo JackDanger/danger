@@ -1,0 +1,246 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Readers that only a few vector, mask and tile instructions use.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Size.{Size, Size16Down, Size32Up}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  bf16TruncationQuiet, cmppsImmediate, comxLength, minmaxImmediate, rangeImmediate, roundImmediate,
+  tileRowField, tileRowHighRegister, vgetmantImmediate, vpcmpImmediate,
+}
+use X86.Decode.DecodeM.{
+  DecodeM, byTwoBits, hasEmbeddedRounding, head, invalid, length, mayRejectUnless, mem, modrm,
+  opSize32or64, orInvalid, pure, regOrMem, require, vexLength, ◌>>=◌, ◌>>◌,
+}
+use X86.Decode.Field.{
+  belowEight, byEncoding, controlByte, er, gpr, gprMem, ignoredEr, imm8, immSource, isMmx,
+  maskOrTileReg, maskReg, maskRm, masking, mergeInto, mergeMask, mmxRm, modeIn, registerOnly,
+  rmNumber, sae, vecDest, vecReg, vecRm, vecSource, vectorGpr, vvvvGpr, vvvvNumber, vvvvVec,
+}
+use X86.Decode.Head.{rmOf}
+use X86.Init.{
+  List, Nat, [], eqBits, eqBool, eqNat, modNat, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌,
+  ◌&&◌, ◌==◌, ◌∷◌,
+}
+use X86.State.Mxcsr.{RoundMode}
+use X86.State.Tiles.{TReg}
+use X86.Std.List
+use X86.Syntax.General.{Sign}
+use X86.Syntax.Operand.{
+  AddrOrigin, Encoding, Half, Masking, Reg, RegImm, Rounding, ScalarForm, Writemask, eqEncoding,
+}
+use X86.Syntax.Operand.ScalarForm.{evex, legacy, vex}
+use X86.Syntax.Simd.{
+  CompareKind, FloatBinaryOp, FloatPredicate, FloatUnaryOp, IeeePrecision, IntPredicate, MaskMove,
+  NanRule, Negatives, Precision, RangeOp, RangeSign, RoundGrid, Sha1Stage, Shifted, SignKept,
+  SimdConvert, StrCompare, StrLength, StrOutput, TileAddress,
+}
+use X86.Syntax.Simd.Aggregation.{equalAny, equalEach, equalOrdered, ranges}
+use X86.Syntax.Simd.Inexact.{reported, suppressed}
+use X86.Syntax.Simd.IntPredicate.{
+  above, aboveOrEqual, always, below, belowOrEqual, equal, greater, greaterOrEqual, lessOrEqual,
+  never, notEqual,
+}
+use X86.Syntax.Simd.Interval.{aroundOne, halfToOne, halfToTwo, oneToTwo}
+use X86.Syntax.Simd.MaskMove.{copy, fromGpr, fromMem}
+use X86.Syntax.Simd.Polarity.{maskedNegative, negative, positive}
+use X86.Syntax.Simd.RangeSign.{left, negative, positive, selected}
+use X86.Syntax.Simd.Sha1Stage.{first, fourth, second, third}
+use X86.Syntax.Simd.Shifted.{evex, legacy, mmx, vex}
+use X86.Syntax.Simd.SimdConvert.{fromGpr, fromGprStatic, vcvtps2ph, vcvtps2phSae}
+
+-- Bits 1:0 give equal, less, at most, or unordered. Bit 2 negates that, bit 3 flips the
+-- answer for unordered operands, and bit 4 flips the test. SDM 2 CMPPD.
+unfoldable pub FloatPredicate-ofByte : (k : Byte) → FloatPredicate
+FloatPredicate-ofByte k =
+    let less = Bits.bit k 0 != Bits.bit k 1 in
+    record {
+      less = less != Bits.bit k 2;
+      equal = Bits.bit k 0 == Bits.bit k 2;
+      greater = Bits.bit k 2;
+      unordered = (Bits.bit k 0 && Bits.bit k 1) != (Bits.bit k 2 != Bits.bit k 3);
+      kind = if less != Bits.bit k 4 then CompareKind.signaling else CompareKind.quiet;
+    }
+
+unfoldable pub scalarForm : {α : Type 0} (mask : DecodeM α) → DecodeM (ScalarForm α)
+scalarForm mask = byEncoding (pure legacy) (pure vex) do pure (evex (← mask))
+
+unfoldable pub imm6 : DecodeM (Bits 6)
+imm6 = do pure (Bits.zext 6 (← imm8))
+
+unfoldable pub neededMask : DecodeM Writemask
+neededMask = do orInvalid (← mergeMask)
+
+unfoldable pub shifted : DecodeM Shifted
+shifted = do
+  if (← isMmx)
+      then do pure (mmx (← mmxRm))
+      else byEncoding (do pure (legacy (← vecRm)))
+          (do pure (vex (← vexLength) (← vvvvVec) (← vecRm)))
+          do pure (evex (← length) (← masking) (← vvvvVec) (← vecSource))
+
+-- `tests` are the predicates for immediates 0 to 6; 7 is always true.
+unfoldable pub intPredicate : (tests : List IntPredicate) → DecodeM IntPredicate
+intPredicate tests = do
+  pure (List.getD tests (Bits.field (← controlByte vpcmpImmediate 3) 0 3) always)
+
+unfoldable pub signedPredicate : DecodeM IntPredicate
+signedPredicate =
+    intPredicate [ equal, IntPredicate.less, lessOrEqual, never, notEqual, greaterOrEqual, greater ]
+
+unfoldable pub unsignedPredicate : DecodeM IntPredicate
+unsignedPredicate =
+    intPredicate [ equal, below, belowOrEqual, never, notEqual, aboveOrEqual, above ]
+
+unfoldable pub maskPair : DecodeM (Bits 2)
+maskPair = do pure (Bits.slice (← maskReg).number 1 2)
+
+-- The control byte. SDM 2B 4.1.
+unfoldable pub strControl : (length : StrLength) (ifClear ifSet : StrOutput) → DecodeM StrCompare
+strControl length ifClear ifSet = do
+  c ← imm8
+  let sign = if Bits.bit c 1 then Sign.signed else Sign.unsigned
+  pure (record {
+    char = if Bits.bit c 0 then Size16Down.b16 else Size16Down.b8;
+    length = length;
+    aggregation = byTwoBits c 2 equalAny (ranges sign) equalEach equalOrdered;
+    polarity = byTwoBits c 4 positive negative positive maskedNegative;
+    output = if Bits.bit c 6 then ifSet else ifClear;
+  })
+
+unfoldable pub shiftedUnmasked : DecodeM Shifted
+shiftedUnmasked =
+    byEncoding (do pure (legacy (← vecRm))) (do pure (vex (← vexLength) (← vvvvVec) (← vecRm)))
+      do pure (evex (← length) Masking.none (← vvvvVec) (← vecSource))
+
+unfoldable pub gprToMask : DecodeM MaskMove
+gprToMask = do pure (fromGpr (← maskReg) (← gpr (registerOnly rmNumber)))
+
+unfoldable pub intoMask : DecodeM MaskMove
+intoMask = do dst ← maskReg; regOrMem (do pure (copy dst (← maskRm))) (fromMem dst)
+
+-- SSE has only the first eight predicates.
+unfoldable pub floatPredicate : DecodeM FloatPredicate
+floatPredicate = do
+  if (← head).encoding == Encoding.legacy
+      then do pure (FloatPredicate-ofByte ((← controlByte cmppsImmediate 3) &&& 7 # 8))
+      else do pure (FloatPredicate-ofByte (← controlByte cmppsImmediate 5))
+
+-- AVX10.2 8.1 calls the length bits both ignored and reserved.
+unfoldable pub checkComxLength : DecodeM Unit
+checkComxLength = do mayRejectUnless comxLength ((← head).ll == 0 # 2)
+
+-- ROUND reserves the high four bits, and BF16 ignores the low four.
+unfoldable pub grid : Precision → DecodeM RoundGrid
+grid Precision.bfloat16 = do
+  pure (record {
+    places = Bits.slice (← imm8) 4 4;
+    mode = some RoundMode.nearest;
+    inexact = suppressed;
+  })
+grid _ = do
+  let scales = (← head).encoding == Encoding.evex
+  b ← controlByte roundImmediate (if scales then 8 else 4)
+  pure (record {
+    places = if scales then Bits.slice b 4 4 else 0 # 4;
+    mode = modeIn b;
+    inexact = if Bits.bit b 3 then suppressed else reported;
+  })
+
+unfoldable pub getmantOp : DecodeM FloatUnaryOp
+getmantOp = do
+  b ← controlByte vgetmantImmediate 4
+  pure (
+      FloatUnaryOp.getmant (byTwoBits b 0 oneToTwo halfToTwo halfToOne aroundOne)
+        (if Bits.bit b 2 then SignKept.cleared else SignKept.kept)
+        (if Bits.bit b 3 then Negatives.invalid else Negatives.allowed))
+
+unfoldable pub selection :
+    (d : Choice) (used : Nat) (build : RangeOp → RangeSign → NanRule → FloatBinaryOp)
+    → DecodeM FloatBinaryOp
+selection d used build = do
+  b ← controlByte d used
+  pure (
+      build (byTwoBits b 0 RangeOp.min RangeOp.max RangeOp.minAbs RangeOp.maxAbs)
+        (byTwoBits b 2 left selected positive negative)
+        (if Bits.bit b 4 then NanRule.number else NanRule.nan))
+
+unfoldable pub rangeOp : DecodeM FloatBinaryOp
+rangeOp = selection rangeImmediate 4 λ o sign _. FloatBinaryOp.range o sign
+
+unfoldable pub minmaxOp : DecodeM FloatBinaryOp
+minmaxOp = selection minmaxImmediate 5 FloatBinaryOp.minmax
+
+-- Truncation of BF16 may accept {sae}, though AVX10.2 12.1 lists no such form.
+unfoldable pub bf16Sae : DecodeM Rounding
+bf16Sae = do mayRejectUnless bf16TruncationQuiet (! (← hasEmbeddedRounding)); sae
+
+unfoldable pub fromGprRounding : Size32Up → IeeePrecision → DecodeM Rounding
+fromGprRounding Size32Up.b32 IeeePrecision.double = ignoredEr
+fromGprRounding _ _ = er
+
+unfoldable pub convertFromGpr : (sign : Sign) (dst : IeeePrecision) → DecodeM SimdConvert
+convertFromGpr sign dst = do
+  sz ← opSize32or64
+  elim (← fromGprRounding sz dst) [
+    | Rounding.static mode ↦ do
+      pure (fromGprStatic sign sz dst mode (← vecReg) (← vvvvVec) (← vectorGpr))
+    | _ ↦ do pure (fromGpr sign sz dst (← mergeInto gprMem))
+  ]
+
+unfoldable pub convertToHalves : DecodeM SimdConvert
+convertToHalves = do
+  elim (← sae) [
+    | Rounding.sae ↦ do pure (vcvtps2phSae (← masking) (← vecRm) (← vecReg) (modeIn (← imm8)))
+    | _ ↦ do pure (vcvtps2ph (← vecDest) (modeIn (← imm8)))
+  ]
+
+unfoldable pub sha1Stage : DecodeM Sha1Stage
+sha1Stage = do pure (byTwoBits (← imm8) 0 first second third fourth)
+
+unfoldable pub halfAt : (control : Byte) (i : Nat) → Half
+halfAt control i = if Bits.bit control i then Half.high else Half.low
+
+unfoldable pub tileReg : DecodeM TReg
+tileReg = do pure (record { number = (← maskOrTileReg) })
+
+unfoldable pub tileRm : DecodeM TReg
+tileRm = do pure (record { number = (← belowEight (registerOnly rmNumber)) })
+
+unfoldable pub vvvvTile : DecodeM TReg
+vvvvTile = do pure (record { number = (← belowEight vvvvNumber) })
+
+-- The index register of a SIB address is the stride.
+unfoldable pub tileAddress : DecodeM TileAddress
+tileAddress = do
+  require (rmOf (← modrm) == 4)
+  a ← mem
+  elim a.origin [
+    | AddrOrigin.regs base stride ↦ pure (record {
+      seg = a.seg;
+      base = base;
+      stride = stride;
+      disp = a.disp;
+      addressSize = a.addressSize;
+    })
+    | AddrOrigin.rip ↦ invalid
+  ]
+
+-- No manual says whether EVEX's `x` bit extends a tile number.
+unfoldable pub evexTileRm : DecodeM TReg
+evexTileRm = do
+  src ← belowEight (registerOnly do pure ((← rmNumber) % 16))
+  mayRejectUnless tileRowField ((← head).x == 0)
+  pure (record { number = src })
+
+-- ISE 3.6 rejects registers above 15, and APX 3.1.2.3.3 allows them.
+unfoldable pub rowInReg : DecodeM (RegImm Size.b32)
+rowInReg = do
+  r ← vvvvGpr
+  mayRejectUnless tileRowHighRegister ((← head).v4 == 0)
+  pure (RegImm.reg (Reg.low r))
+
+unfoldable pub rowInImm : DecodeM (RegImm Size.b32)
+rowInImm = immSource do pure (Bits.zext 32 (← imm8))

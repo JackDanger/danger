@@ -1,0 +1,356 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR that stands for an `asm fn`. It takes each slice apart, and calls the routine.
+mod Forwarding {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssembly.Body use boolean
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources
+from RattleAssertions.Quantifiers use given
+from RattleDenotation.Context use Context, concrete, gives, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, and_then, check_result, context_of, denotation, finish_with, goes_on, normally,
+    or_fault, returned_value, returning, run_action, run_body, run_function, write
+from RattleDenotation.Expressions use Locals, evaluate, read as read_operand, update as with_local
+from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use type_overflow, u64
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, Environment, concrete_type, instantiate, same_type
+from RattleLanguage.Value use Callee, Value as MirValue, Values
+from RattleOwnership.Model use Model, left_of, right_of
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use
+    HasType, first_value, int_type, non_null_type, other_values, slice_start
+from RattleSep.Operations.Requests {𝓁} use abort_rule
+from RattleSep.Places.Typing use same_type_equal, same_type_itself, type_checks
+from RattleSep.Statements.Control {𝓁} use past_reserve
+from RattleSep.Triple {𝓁} use bind_rule, pure_rule
+from RattleSpecs.Contract {𝓁} use Typed, the_logic
+from RattleSpecs.Proofs.SepQuantifiers use give
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleSwapping.Arguments {𝓁} use ForEach, IsTyped, flattened, is_slice, slice_count
+from RattleSwapping.Entries {𝓁} use both_true
+from RattleSwapping.Reading use bound
+from RattleSwapping.Running {𝓁} use as_tree, for_each_of
+from RattleSwapping.Shapes {𝓁} use Shape, shared_slice_shape, unique_slice_shape
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use pure, trigger, ◌>>=◌ as followed_by
+from RattleTriples.Rule {𝓁} use Claim, Code
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The parameters start at local `at`, and the slices' parts at `spare`.
+abbrev pub extracts : List Shape → (at spare : ℕ) (last : Mir.Body) → Mir.Body
+extracts [] _ _ last = last
+extracts (shape ∷ rest) at spare last =
+    cond (is_slice shape)
+      (Mir.seq (Mir.assign spare (Mir.extract (Mir.copy at) 0 0)) (
+        Mir.seq (Mir.assign (suc spare) (Mir.extract (Mir.copy at) 0 1))
+          (extracts rest (suc at) (suc (suc spare)) last)))
+      (extracts rest (suc at) spare last)
+
+abbrev pub sources : List Shape → (at spare : ℕ) → List Mir.Operand
+sources [] _ _ = []
+sources (shape ∷ rest) at spare =
+    cond (is_slice shape)
+      (Mir.copy spare ∷ Mir.copy (suc spare) ∷ sources rest (suc at) (suc (suc spare)))
+      (Mir.copy at ∷ sources rest (suc at) spare)
+
+abbrev pub then_calls : (id : ℕ) → List Shape → Mir.Body
+then_calls id shapes =
+    let n = length shapes in
+    Mir.seq (Mir.call n (Mir.function id []) (sources shapes 0 (suc n)))
+      (Mir.seq (Mir.return (Mir.copy n)) Mir.skip)
+
+abbrev pub stub_body : (id : ℕ) → List Shape → Mir.Body
+stub_body id shapes = extracts shapes 0 (suc (length shapes)) (then_calls id shapes)
+
+abbrev pub is_local_of : Context → List Mir.Ty → (local : ℕ) → Concrete → Bool
+is_local_of context types local type = elim (bind (get_elem? types local) (concrete context)) [
+  | some own ↦ same_type own type
+  | none ↦ false
+]
+
+abbrev pub has_spares : Context → List Mir.Ty → List Shape → (spare : ℕ) → Bool
+has_spares _ _ [] _ = true
+has_spares context types (shape ∷ rest) spare =
+    cond (is_slice shape)
+      (is_local_of context types spare non_null_type
+        && (is_local_of context types (suc spare) (int_type u64)
+            && has_spares context types rest (suc (suc spare))))
+      (has_spares context types rest spare)
+
+abbrev pub value_number : Values → ℕ → MirValue
+value_number values zero = first_value values
+value_number values (suc i) = value_number (other_values values) i
+
+given_some : {A B : Type 0} {o : Option A} {a : A}
+    → o ≡ some a
+    → (next : A → Code B) → followed_by (or_fault o) next ≡ next a
+given_some {a} is next = ap (λ it. followed_by (or_fault it) next) is ∙ pure-bind a next
+
+update_here : (locals : Locals) (x : ℕ) (v : MirValue) → with_local locals x v x ≡ some v
+update_here locals x v =
+    let same : eqb x x ≡ true = grind only tt in λ i. cond (same i) (some v) (locals x)
+
+update_below :
+    (locals : Locals) (x y : ℕ) (v : MirValue) → y < x → with_local locals x v y ≡ locals y
+update_below locals x y v less =
+    let other : eqb y x ≡ false = grind only less in λ i. cond (other i) (some v) (locals y)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (environment : Environment) where
+  abbrev context : Context
+  context = record { declarations = S.declarations; environment = environment }
+
+  checks : {c : Concrete} {v : MirValue} (ty : Mir.Ty)
+      → concrete context ty ≡ some c
+      → HasType c v
+      → has_type context v ty ≡ true
+  checks {v} _ is typed =
+      (λ i. is_some (bind (bind (is i) (layout_of S.declarations)) λ (it : Layout). it.encode 0 v))
+      ∙ type_checks typed
+
+  all_check : (types : List Mir.Ty) (parameters : List Concrete) (values : List MirValue)
+      → map (concrete context) types ≡ map some parameters
+      → Typed parameters values
+      → have_types context values types ≡ true
+  all_check [] [] [] _ _ = refl
+  all_check (ty ∷ types) (_ ∷ parameters) (_ ∷ values) same typed = λ i.
+      checks ty (λ j. get_or (same j) 0 none) typed.0 i
+      && all_check types parameters values (λ j. drop 1 (same j)) typed.1 i
+  all_check [] (_ ∷ _) _ clash _ = absurd (cc only clash)
+  all_check (_ ∷ _) [] _ clash _ = absurd (cc only clash)
+  all_check _ _ _ _ never = absurd never
+
+  mod _ (types : List Mir.Ty) where
+    type_at : (x : ℕ) (c : Concrete)
+        → is_local_of context types x c ≡ true
+        → bind (get_elem? types x) (concrete context) ≡ some c
+    type_at x c =
+        elim (bind (get_elem? types x) (concrete context))
+          as (λ o. elim o [ some own ↦ same_type own c | none ↦ false ] ≡ true → o ≡ some c) [
+            | some own ↦ λ same. ap some (same_type_equal own c same)
+            | none ↦ λ clash. absurd (cc only clash)
+          ]
+
+    assigned : {c : Concrete} (locals : Locals) (x : ℕ) (v : MirValue) (rest : Mir.Body)
+        → is_local_of context types x c ≡ true
+        → HasType c v
+        → followed_by
+            (finish_with context types locals x v)
+            (and_then (run_body context types rest))
+          ≡ run_body context types rest (with_local locals x v)
+    assigned {c} locals x v rest is typed =
+        let (ty, is_ty, is_c) = bound (get_elem? types x) (concrete context) (type_at x c is) in
+        let written : write context types locals x v ≡ some (with_local locals x v) =
+          ap (λ o. bind o λ own. only_if (has_type context v own) (with_local locals x v)) is_ty
+          ∙ ap (λ b. only_if b (with_local locals x v)) (checks ty is_c typed) in
+        let next = and_then (run_body context types rest) in
+        (λ i. followed_by (or_fault (bind (written i) λ changed. some (normally changed))) next)
+        ∙ pure-bind (normally (with_local locals x v)) next
+
+    extracted :
+        {c : Concrete} (locals : Locals) (x at index : ℕ) (part : MirValue) (rest : Mir.Body)
+        → evaluate context locals (Mir.extract (Mir.copy at) 0 index) ≡ gives part
+        → is_local_of context types x c ≡ true
+        → HasType c part
+        → run_body context types
+            (Mir.seq (Mir.assign x (Mir.extract (Mir.copy at) 0 index)) rest)
+            locals
+          ≡ run_body context types rest (with_local locals x part)
+    extracted locals x _ _ part rest evaluates is typed =
+        let store = finish_with context types locals x in
+        ap (λ t. followed_by t (and_then (run_body context types rest)))
+          (ap (λ action. followed_by (run_action action) store) evaluates ∙ pure-bind part store)
+        ∙ assigned locals x part rest is typed
+
+    abbrev Extracted :
+        Mir.Body
+        → List Mir.Operand
+        → List MirValue
+        → (spare : ℕ) (last : Mir.Body) → Locals
+        → Type 0
+    Extracted body operands values spare last locals =
+        (after : Locals) × (run_body context types body locals ≡ run_body context types last after)
+        × ((x : ℕ) → x < spare → after x ≡ locals x)
+        × (traverse (read_operand context after) operands ≡ some values)
+
+    all_extracted :
+        (last : Mir.Body) (shapes : List Shape) (at spare : ℕ) (m : Model) (values : Values)
+        (locals : Locals)
+        → at + length shapes ≤ spare
+        → ((i : ℕ) → i < length shapes → locals (at + i) ≡ some (value_number values i))
+        → ForEach IsTyped shapes m values
+        → has_spares context types shapes spare ≡ true
+        → Extracted
+            (extracts shapes at spare last)
+            (sources shapes at spare)
+            (flattened shapes values)
+            spare last locals
+    all_extracted _ [] _ _ _ _ locals _ _ _ _ = (locals, refl, λ _ _. refl, refl)
+    all_extracted last (shape ∷ rest) at spare m values locals has_room has typed spares =
+        let v = first_value values in
+        let others = other_values values in
+        let here : locals at ≡ some v = ap locals {y = at + 0} omega ∙ has 0 omega in
+        let later : (i : ℕ) → i < length rest → locals (suc at + i) ≡ some (value_number others i) =
+          λ i less. ap locals {y = at + suc i} omega ∙ has (suc i) (omega only less) in
+        let Goes = λ (it : Shape).
+          IsTyped it (left_of m) v
+          → has_spares context types (it ∷ rest) spare ≡ true
+          → Extracted (extracts (it ∷ rest) at spare last) (sources (it ∷ rest) at spare)
+              (flattened (it ∷ rest) values) spare last locals in
+        let as_is : has_spares context types rest spare ≡ true
+            → Extracted (extracts rest (suc at) spare last)
+                (Mir.copy at ∷ sources rest (suc at) spare) (v ∷ flattened rest others) spare last
+                locals =
+          λ enough.
+            let it =
+              all_extracted last rest (suc at) spare (right_of m) others locals
+                (omega only has_room) later typed.1 enough in
+            let still = it.2 at (omega only has_room) ∙ here in
+            (it.0, it.1, it.2, λ i. bind (still i) λ x. bind (it.3 i) λ xs. some (x ∷ xs)) in
+        let in_parts : Goes (shared_slice_shape boolean) = λ is enough.
+          let a = both_true (is_local_of context types spare non_null_type) _ enough in
+          let b = both_true (is_local_of context types (suc spare) (int_type u64)) _ a.1 in
+          let part_of = λ (index : ℕ) (o : Option MirValue).
+            evaluate context (λ _. o) (Mir.extract (Mir.copy at) 0 index) in
+          let shaped = here ∙ ap some (sym is.is_it) in
+          let once = with_local locals spare (slice_start v) in
+          let twice = with_local once (suc spare) (slice_count v) in
+          let kept : (x : ℕ) → x < spare → twice x ≡ locals x = λ x less.
+            update_below once (suc spare) x (slice_count v) (omega only less)
+            ∙ update_below locals spare x (slice_start v) less in
+          let body = extracts rest (suc at) (suc (suc spare)) last in
+          let it =
+            all_extracted last rest (suc at) (suc (suc spare)) (right_of m) others twice
+              (omega only has_room)
+              (λ i less. kept (suc at + i) (omega only (has_room, less)) ∙ later i less) typed.1
+              b.1 in
+          let start =
+            it.2 spare omega
+            ∙ update_below once (suc spare) spare (slice_count v) omega
+            ∙ update_here locals spare (slice_start v) in
+          let count = it.2 (suc spare) omega ∙ update_here once (suc spare) (slice_count v) in
+          (it.0,
+            extracted locals spare at 0 (slice_start v)
+                (Mir.seq (Mir.assign (suc spare) (Mir.extract (Mir.copy at) 0 1)) body)
+                (ap (part_of 0) shaped) a.0 is.start
+              ∙ extracted once (suc spare) at 1 (slice_count v) body
+                  (ap (part_of 1)
+                    (update_below locals spare at (slice_start v) (omega only has_room) ∙ shaped))
+                  b.0 is.count
+              ∙ it.1,
+            λ x less. it.2 x (omega only less) ∙ kept x less,
+            λ i. bind (start i) λ x.
+              bind (bind (count i) λ y. bind (it.3 i) λ ys. some (y ∷ ys)) λ xs. some (x ∷ xs)) in
+        (elim shape as Goes [
+          | shared_slice_shape _ ↦ in_parts
+          | unique_slice_shape _ ↦ in_parts
+          | _ ↦ λ _. as_is
+        ])
+          typed.0 spares
+
+  pub forwards :
+      {c : Claim} {P : Assertion} {Q : MirValue → Assertion} (id : ℕ) (shapes : List Shape)
+      (mir : Mir.Function) (parameters : List Concrete) (result : Concrete) (m : Model)
+      (values : Values) (arguments : List MirValue)
+      → instantiate S.declarations mir.generics [] ≡ some environment
+      → map (concrete_type S.declarations.target environment) (mir.result ∷ mir.parameters)
+        ≡ map some (result ∷ parameters)
+      → let own : Context = record { declarations = S.declarations; environment = environment } in
+        is_local_of own (Mir.local_types mir) (length shapes) result
+            && has_spares own (Mir.local_types mir) shapes (suc (length shapes))
+          ≡ true
+        → Typed parameters arguments
+        → ((i : ℕ) → i < length shapes → get_elem? arguments i ≡ some (value_number values i))
+        → ForEach IsTyped shapes m values
+        → Triple c P
+            (trigger {E = Op ⊕ Call}
+              (inr (call (record { id = id; generic_args = [] }) (flattened shapes values) result)))
+            (λ v. given (HasType result v) (Q v))
+        → Triple c P
+            (denotation S.declarations
+              (record mir { body = stub_body id shapes })
+              [] arguments result)
+            λ v. given (HasType result v) (Q v)
+  forwards {c} {P} {Q} id shapes mir parameters result m values arguments is_environment has_types
+        has_locals typed has each calls =
+      let f = record mir { body = stub_body id shapes } in
+      let n = length shapes in
+      let types = Mir.local_types mir in
+      let Post = λ (v : MirValue). given (HasType result v) (Q v) in
+      let is_result : concrete context mir.result ≡ some result =
+        λ i. get_or (has_types i) 0 none in
+      let locals = both_true (is_local_of context types n result) _ has_locals in
+      let (after, runs, _, reads) =
+        all_extracted types (then_calls id shapes) shapes 0 (suc n) m values (get_elem? arguments)
+          omega (λ i less. ap (get_elem? arguments) {y = i} omega ∙ has i less) each locals.1 in
+      let leave = λ (flow : Flow). or_fault (returned_value context mir.result flow) in
+      let returns = Mir.seq (Mir.return (Mir.copy n)) Mir.skip in
+      let go_on = and_then (run_body context types returns) in
+      let store = finish_with context types after n in
+      let callee : Callee = record { id = id; generic_args = [] } in
+      let invoke = λ (it : Callee) (passing : List MirValue) (type : Concrete).
+        followed_by (trigger {E = Op ⊕ Call} (inr (call it passing type))) store in
+      let with_type = λ (it : Callee) (passing : List MirValue).
+        followed_by (or_fault (bind (get_elem? types n) (concrete context))) (invoke it passing) in
+      let with_values = λ (it : Callee).
+        followed_by (or_fault (traverse (read_operand context after) (sources shapes 0 (suc n))))
+          (with_type it) in
+      let passing = flattened shapes values in
+      let asks = trigger {E = Op ⊕ Call} (inr (call callee passing result)) in
+      let statement : followed_by (pure callee) with_values ≡ followed_by asks store =
+        pure-bind callee with_values
+        ∙ given_some reads (with_type callee)
+        ∙ given_some (type_at types n result locals.0) (invoke callee passing) in
+      let last = λ (v : MirValue). followed_by (followed_by (store v) go_on) leave in
+      let ends : (v : MirValue) → HasType result v → last v ≡ pure v = λ v is_typed.
+        let skip = and_then (run_body context types Mir.skip) in
+        ap (λ t. followed_by t leave)
+          (assigned types after n v returns locals.0 is_typed
+            ∙ given_some (λ i. bind (update_here after n v i) λ x. some (returning x)) skip)
+        ∙ pure-bind (returning v) leave
+        ∙ ap (λ b. or_fault (only_if b v)) (checks mir.result is_result is_typed) in
+      let from_locals =
+        λ (start : Locals). followed_by (run_body context types f.body start) leave in
+      let function : run_function context f arguments ≡ followed_by asks last =
+        given_some
+          (ap (λ b. only_if b (get_elem? arguments))
+            (all_check mir.parameters parameters arguments (λ i. drop 1 (has_types i)) typed))
+          from_locals
+        ∙ ap (λ t. followed_by t leave)
+            (runs ∙ ap (λ t. followed_by t go_on) statement ∙ bind_assoc asks store go_on)
+        ∙ bind_assoc asks (λ v. followed_by (store v) go_on) leave in
+      let is_expected : check_result context f result ≡ some tt =
+        ap (λ o. bind o λ type. only_if (same_type type result) tt) is_result
+        ∙ ap (λ b. only_if b tt) (same_type_itself result) in
+      let checked = λ (it : Context).
+        followed_by (or_fault (check_result it f result)) λ _. run_function it f arguments in
+      past_reserve true for_frame _ (
+        past_reserve (builds_tables f) for_tables _ (
+          as_tree
+            (given_some {o = context_of S.declarations f []} {a = context}
+              (λ i.
+                bind (is_environment i)
+                  λ it. some (record { declarations = S.declarations; environment = it }))
+              λ it. cond (goes_on it f arguments result) (checked it) (aborting type_overflow))
+            (elim (goes_on context f arguments result)
+              as (λ b. Triple c P (cond b (checked context) (aborting type_overflow)) Post) [
+                | false ↦ abort_rule type_overflow _ tt
+                | true ↦
+                    as_tree
+                      (given_some is_expected (λ _. run_function context f arguments) ∙ function)
+                      (bind_rule last calls λ v. for_each_of λ (is_typed : HasType result v).
+                        as_tree (ends v is_typed) (strengthen (give is_typed) (pure_rule v Post)))
+              ])))

@@ -1,0 +1,375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a value's bytes depend on.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run
+from Rattle.mid.specs.Meaning use Regs, address
+from Rattle.mid.types use Addr, Base, Index
+from Rattle.o3_tracking.specs.Homes use AreClean, Piece, piece_byte
+from Rattle.to_mid.specs.Internal.Gathering use IsChecked, IsSlice
+from Rattle.to_mid.specs.Internal.Moves use
+    Advances, Allows, AreDisjoint, AreOrdered, CanCopy, IsKnown, IsReadable, IsValue, byte_of,
+    is_in_area, mentions, piece_of, pieces_from, pieces_in, start_of, stays_in_area, with_bytes
+from Rattle.to_mid.specs.Internal.Temporaries use
+    IsStart, World, address_at, count, is_earlier_address
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use rows_of_start, still_earlier
+from Rattle.to_mid.specs.Lemmas.Building.Lists use found_in_take, get_elem?-append, get_elem?-map
+from Rattle.to_mid.types use
+    builder-Builder as Builder, value-Piece as Row, value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, Mem
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all
+from RattleLemmas.Memory use Permission, can_read
+from native.Bool use ltb
+from native.List use
+    drop, get_elem?, length, length-append, length-map, length-take, take, take_of_length-le
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Pieces
+
+abbrev pub covers : Piece → ℕ → Bool
+covers piece = in_range (range piece.offset piece.size)
+
+abbrev pub EachPiece : List Piece → (Piece → Type 0) → Type 0
+EachPiece pieces Holds = (i : ℕ) (it : Piece) → get_elem? pieces i ≡ some it → Holds it
+
+pub all_clean : (pieces : List Piece) (regs : Regs)
+    → EachPiece pieces (λ it. regs it.register < 256 ^ it.size)
+    → AreClean pieces regs
+all_clean [] _ _ = tt
+all_clean (first ∷ rest) regs each = (each 0 first refl, all_clean rest regs λ i. each (suc i))
+
+pub each_clean : (pieces : List Piece) (regs : Regs)
+    → AreClean pieces regs
+    → EachPiece pieces λ it. regs it.register < 256 ^ it.size
+each_clean [] _ _ _ it never = absurd (none-ne-some it never)
+each_clean (first ∷ _) regs clean zero it found =
+    subst (λ (own : Piece). regs own.register < 256 ^ own.size) (some-injective first it found)
+      clean.0
+each_clean (_ ∷ rest) regs clean (suc i) it found = each_clean rest regs clean.1 i it found
+
+pub each_earlier : (pieces : List Piece) (next : ℕ)
+    → all (λ (it : Piece). ltb it.register next) pieces ≡ true
+    → EachPiece pieces λ it. it.register < next
+each_earlier [] _ _ _ it never = absurd (none-ne-some it never)
+each_earlier (first ∷ _) next each zero it found =
+    subst (λ (own : Piece). own.register < next) (some-injective first it found)
+      (grind_qf only each)
+each_earlier (_ ∷ rest) next each (suc i) it found =
+    each_earlier rest next (grind_qf only each) i it found
+
+pub same_byte : (pieces : List Piece) (regs other : Regs) (at : ℕ)
+    → EachPiece pieces (λ it. covers it at ≡ true → other it.register ≡ regs it.register)
+    → piece_byte pieces other at ≡ piece_byte pieces regs at
+same_byte [] _ _ _ _ = refl
+same_byte (first ∷ rest) regs other at each =
+    by_test (covers first at) (λ inside. rw (inside, each 0 first refl inside) refl)
+      λ outside. rw outside (same_byte rest regs other at λ i. each (suc i))
+
+pub no_byte : (pieces : List Piece) (regs : Regs) (at : ℕ)
+    → EachPiece pieces (λ it. covers it at ≡ false)
+    → piece_byte pieces regs at ≡ none
+no_byte [] _ _ _ = refl
+no_byte (first ∷ rest) regs at each =
+    rw (each 0 first refl) (no_byte rest regs at λ i. each (suc i))
+
+abbrev pub or_else : Option ℕ → Option ℕ → Option ℕ
+or_else (some n) _ = some n
+or_else none other = other
+
+pub byte_at_piece : (pieces : List Piece) (index : ℕ) (own : Piece) (regs : Regs) (at : ℕ)
+    → get_elem? pieces index ≡ some own
+    → covers own at ≡ true
+    → ((i : ℕ) (it : Piece) → i < index → get_elem? pieces i ≡ some it → covers it at ≡ false)
+    → piece_byte pieces regs at ≡ some (word_bytes (regs own.register) (at - own.offset))
+byte_at_piece [] _ own _ _ never _ _ = absurd (none-ne-some own never)
+byte_at_piece (first ∷ _) zero own _ _ found inside _ =
+    rw (some-injective first own found, inside) refl
+byte_at_piece (first ∷ rest) (suc index) own regs at found inside others =
+    rw (others 0 first omega refl)
+      (byte_at_piece rest index own regs at found inside λ i it below. others (suc i) it omega)
+
+-- One more piece has its bytes, where no earlier one has.
+pub byte_of_more : (pieces : List Piece) (done : ℕ) (next : Piece) (regs : Regs) (at : ℕ)
+    → get_elem? pieces done ≡ some next
+    → piece_byte (take (suc done) pieces) regs at
+      ≡ or_else (piece_byte (take done pieces) regs at) (piece_byte [ next ] regs at)
+byte_of_more [] _ next _ _ never = absurd (none-ne-some next never)
+byte_of_more (first ∷ _) zero next _ _ found = rw (some-injective first next found) refl
+byte_of_more (first ∷ rest) (suc done) next regs at found =
+    by_test (covers first at) (λ inside. rw inside refl)
+      λ outside. rw outside (byte_of_more rest done next regs at found)
+
+pub none_yet : (pieces : List Piece) (done : ℕ) (next : Piece) (regs : Regs) (at : ℕ)
+    → AreOrdered pieces
+    → get_elem? pieces done ≡ some next
+    → next.offset ≤ at
+    → piece_byte (take done pieces) regs at ≡ none
+none_yet pieces done next regs at ordered found beyond =
+    no_byte (take done pieces) regs at λ i it inside.
+      let (earlier, own) = found_in_take pieces done i it inside in
+      grind_qf only (ordered i done it next own found earlier, beyond)
+
+-- The piece that covers a byte has it.
+pub byte_of_piece : (pieces : List Piece) (regs : Regs) (at n : ℕ)
+    → piece_byte pieces regs at ≡ some n
+    → (index : ℕ) × (own : Piece) × (get_elem? pieces index ≡ some own)
+      × (covers own at ≡ true)
+      × (word_bytes (regs own.register) (at - own.offset) ≡ n)
+byte_of_piece [] _ _ n never = absurd (none-ne-some n never)
+byte_of_piece (first ∷ rest) regs at n found =
+    by_test (covers first at)
+      (λ inside. (0, first, refl, inside, some-injective _ n (rw inside at found)))
+      λ outside.
+        let (index, own, is_it, inside, same) =
+          byte_of_piece rest regs at n (rw outside at found) in
+        (suc index, own, is_it, inside, same)
+
+pub all_pieces : (table : List Row) (run : Run)
+    → take run.len (map piece_of (rows table run)) ≡ map piece_of (rows table run)
+all_pieces table run =
+    take_of_length-le _ (
+      omega only (length-map (rows table run) piece_of, length-take run.len (drop run.first table)))
+
+found_in_rows : {A : Type 0} (first total index : ℕ) (list : List A) (it : A)
+    → index < total
+    → get_elem? list (first + index) ≡ some it
+    → get_elem? (take total (drop first list)) index ≡ some it
+found_in_rows _ _ _ [] it _ never = absurd (none-ne-some it never)
+found_in_rows (suc first) total index (_ ∷ rest) it inside found =
+    let same : suc first + index ≡ suc (first + index) = omega in
+    found_in_rows first total index rest it inside (rw same at found)
+found_in_rows zero zero _ (_ ∷ _) _ never _ = absurd omega
+found_in_rows zero (suc _) zero (_ ∷ _) _ _ found = found
+found_in_rows zero (suc total) (suc index) (_ ∷ rest) it inside found =
+    let same : 0 + suc index ≡ suc (0 + index) = omega in
+    found_in_rows zero total index rest it omega (rw same at found)
+
+pub piece_in_run : (table whole : List Row) (run : Run) (index : ℕ) (it : Row)
+    → IsStart table whole
+    → index < run.len
+    → get_elem? table (run.first + index) ≡ some it
+    → get_elem? (map piece_of (rows whole run)) index ≡ some (piece_of it)
+piece_in_run table _ run index it (rest, is_whole) inside found =
+    get_elem?-map piece_of _ index it (
+      found_in_rows run.first run.len index _ it inside
+        (rw is_whole (get_elem?-append table rest _ it found)))
+
+pub index_in_run : (table : List Row) (run : Run) (index : ℕ) (it : Piece)
+    → get_elem? (map piece_of (rows table run)) index ≡ some it
+    → index < run.len
+index_in_run table run index it found =
+    (found_in_take (map piece_of (rows table run)) run.len index it
+      (rw (all_pieces table run) found)).0
+
+-- ## Addresses
+
+pub same_address : (area : ℕ) (regs other : Regs) (it : Addr)
+    → ((register : ℕ) → mentions it register ≡ true → other register ≡ regs register)
+    → address area other it ≡ address area regs it
+unfolding address
+same_address _ _ _ record { base = Base.Area; index = Index.None; .. } _ = refl
+same_address _ _ _ record { base = Base.Area; index = Index.Scaled index _; .. } same =
+    rw (same index.id grind_qf) refl
+same_address _ _ _ record { base = Base.Reg base; index = Index.None; .. } same =
+    rw (same base.id grind_qf) refl
+same_address _ _ _ record { base = Base.Reg base; index = Index.Scaled index _; .. } same =
+    rw (same base.id grind_qf, same index.id grind_qf) refl
+
+pub mentions_earlier : (next : ℕ) (it : Addr) (register : ℕ)
+    → is_earlier_address next it ≡ true
+    → mentions it register ≡ true
+    → register < next
+mentions_earlier _ record { base = Base.Area; index = Index.None; .. } _ _ never = grind_qf
+mentions_earlier _ record { base = Base.Area; index = Index.Scaled _ _; .. } _ is uses = grind_qf
+mentions_earlier _ record { base = Base.Reg _; index = Index.None; .. } _ is uses = grind_qf
+mentions_earlier _ record { base = Base.Reg _; index = Index.Scaled _ _; .. } _ is uses = grind_qf
+
+pub kept_address : (next area : ℕ) (regs other : Regs) (it : Addr)
+    → is_earlier_address next it ≡ true
+    → ((register : ℕ) → register < next → other register ≡ regs register)
+    → address area other it ≡ address area regs it
+kept_address next area regs other it earlier same =
+    same_address area regs other it
+      λ register uses. same register (mentions_earlier next it register earlier uses)
+
+pub address_is_word : (area : ℕ) (regs : Regs) (it : Addr) → address area regs it < 2 ^ 64
+unfolding address
+address_is_word _ _ _ = omega
+
+pub allows_part : (can : Permission → Bool) (memory : Mem) (start size offset part : ℕ)
+    → Allows can memory start size
+    → offset + part ≤ size
+    → Allows can memory (start + offset) part
+allows_part _ _ start _ offset _ (low, each) inside = (omega,
+    λ i below.
+      let same : start + offset + i ≡ start + (offset + i) = omega in
+      rw same (each (offset + i) omega))
+
+-- ## Values
+
+pub known_pieces : (builder : Builder) (table : List Row) (value : Value)
+    → IsKnown builder value
+    → IsStart builder.pieces table
+    → pieces_from table value ≡ pieces_in builder value
+known_pieces _ _ record { source = Source.Bits _; .. } _ _ = refl
+known_pieces _ _ record { source = Source.Memory _; .. } _ _ = refl
+known_pieces builder _ record { source = Source.Pieces run; .. } known (rest, is_whole) =
+    ap (map piece_of) (
+      ap (λ items. rows items run) is_whole
+      ∙ rows_of_start run.first run.len builder.pieces rest known.0)
+
+pub pieces_are_earlier : (builder : Builder) (table : List Row) (value : Value)
+    → IsKnown builder value
+    → IsStart builder.pieces table
+    → EachPiece (pieces_from table value) λ it. it.register < count builder
+pieces_are_earlier _ _ record { source = Source.Bits _; .. } _ _ _ it never =
+    absurd (none-ne-some it never)
+pieces_are_earlier _ _ record { source = Source.Memory _; .. } _ _ _ it never =
+    absurd (none-ne-some it never)
+pieces_are_earlier builder table record { source = Source.Pieces run; start = start; size = size }
+      known whole index it found =
+    let value : Value = record { source = Source.Pieces run; start = start; size = size } in
+    known.1 index it (rw (known_pieces builder table value known whole) at found)
+
+pub still_known :
+    {old new : Builder} (value : Value) → Advances old new → IsKnown old value → IsKnown new value
+still_known record { source = Source.Bits _; .. } _ _ = tt
+still_known {old} {new} record { source = Source.Memory start; .. } advances known =
+    still_earlier (count old) (count new) start advances.registers known
+still_known {old} {new} record { source = Source.Pieces run; start = start; size = size } advances
+      known =
+    let value : Value = record { source = Source.Pieces run; start = start; size = size } in
+    (omega only (known.0, ap length advances.pieces.1, length-append old.pieces advances.pieces.0),
+      λ i it found.
+        omega only (pieces_are_earlier old new.pieces value known advances.pieces i it found,
+          advances.registers))
+
+pub value_is_known :
+    (builder : Builder) (value : Value) → IsValue builder value → IsKnown builder value
+value_is_known _ record { source = Source.Bits _; .. } _ = tt
+value_is_known _ record { source = Source.Memory _; .. } is_value = is_value
+value_is_known builder record { source = Source.Pieces _; .. } is_value =
+    (is_value.0, each_earlier _ (count builder) is_value.1)
+
+pub record IsSame (value : Value) (world : World) (regs : Regs) (later : World) (other : Regs)
+    : Type 0 where
+  pub readable : IsReadable world regs value → IsReadable later other value
+  pub bytes : (i : ℕ) → i < value.size → byte_of later other value i ≡ byte_of world regs value i
+  pub start : start_of later other value ≡ start_of world regs value
+
+-- It depends on registers that exist, and on its own bytes.
+pub kept_value :
+    (builder : Builder) (value : Value) (world : World) (regs other : Regs) (bytes : Bytes)
+    → IsKnown builder value
+    → IsStart builder.pieces world.pieces
+    → ((register : ℕ) → register < count builder → other register ≡ regs register)
+    → (AreBytes world.memory.at → AreBytes bytes)
+    → ((from i : ℕ)
+        → start_of world regs value ≡ some from
+        → i < value.size
+        → bytes (from + i) ≡ world.memory.at (from + i))
+    → IsSame value world regs (with_bytes world bytes) other
+kept_value _ record { source = Source.Bits _; .. } _ _ _ _ _ _ _ _ _ = record {
+  readable = λ small. small;
+  bytes = λ _ _. refl;
+  start = refl;
+}
+kept_value builder record { source = Source.Memory start; .. } world regs other _ known _ same
+      are_bytes unchanged =
+    let at = kept_address (count builder) world.area regs other start known same in
+    record {
+      readable = λ readable. (rw at readable.0, are_bytes readable.1);
+      bytes = λ i inside. rw at (ap (λ (n : ℕ). some n) (unchanged _ i refl inside));
+      start = rw at refl;
+    }
+kept_value builder record { source = Source.Pieces run; start = start; size = size } world regs
+      other _ known whole same _ _ =
+    let value : Value = record { source = Source.Pieces run; start = start; size = size } in
+    let pieces = pieces_from world.pieces value in
+    let kept : EachPiece pieces λ it. other it.register ≡ regs it.register =
+      λ i it found. same _ (pieces_are_earlier builder world.pieces value known whole i it found) in
+    record {
+      readable = λ readable.
+          (all_clean pieces other
+              λ i it found. rw (kept i it found) (each_clean pieces regs readable.0 i it found),
+            readable.1);
+      bytes = λ i _. same_byte pieces regs other (start + i) λ k it found _. kept k it found;
+      start = refl;
+    }
+
+-- ## Slices
+
+abbrev pub sliced : Value → (offset size : ℕ) → Value
+sliced value offset size = record value { start = value.start + offset; size = size }
+
+pub is_sliced : (value : Value) (offset size : ℕ) (result : Value)
+    → IsSlice value offset size result
+    → value.start + offset < 2 ^ 32
+    → result ≡ sliced value offset size
+is_sliced _ _ _ result (source, has_size, start) small =
+    let whole : result ≡ record {
+      source = result.source;
+      start = result.start;
+      size = result.size;
+    } =
+      refl in
+    whole ∙ rw (source, has_size, start small) refl
+
+pub slice_is_readable : (world : World) (regs : Regs) (value : Value) (offset size : ℕ)
+    → offset + size ≤ value.size
+    → IsReadable world regs value
+    → IsReadable world regs (sliced value offset size)
+slice_is_readable _ _ record { source = Source.Bits _; .. } _ _ _ readable = readable
+slice_is_readable _ _ record { source = Source.Pieces _; .. } _ _ _ readable = readable
+slice_is_readable world regs record { source = Source.Memory from; start = start; size = whole }
+      offset size inside readable =
+    let at = address world.area regs from in
+    let same : at + (start + offset) ≡ at + start + offset = omega in
+    (rw same (allows_part can_read world.memory (at + start) whole offset size readable.0 inside),
+      readable.1)
+
+pub byte_of_slice : (world : World) (regs : Regs) (value : Value) (offset size i : ℕ)
+    → byte_of world regs (sliced value offset size) i ≡ byte_of world regs value (offset + i)
+byte_of_slice _ _ record { source = Source.Bits bits; start = start; .. } offset _ i =
+    let same : start + offset + i ≡ start + (offset + i) = omega in rw same refl
+byte_of_slice _ _ record { source = Source.Pieces _; start = start; .. } offset _ i =
+    let same : start + offset + i ≡ start + (offset + i) = omega in rw same refl
+byte_of_slice world regs record { source = Source.Memory from; start = start; .. } offset _ i =
+    let at = address world.area regs from in
+    let same : at + (start + offset) + i ≡ at + start + (offset + i) = omega in rw same refl
+
+pub slice_is_checked : (builder : Builder) (value : Value) (offset size : ℕ)
+    → value.start + offset + size < 2 ^ 32
+    → IsKnown builder value
+    → IsChecked builder (sliced value offset size)
+slice_is_checked _ record { source = Source.Bits _; .. } _ _ small known = (known, small)
+slice_is_checked _ record { source = Source.Pieces _; .. } _ _ small known = (known, small)
+slice_is_checked _ record { source = Source.Memory _; .. } _ _ small known = (known, small)
+
+pub can_copy_either : (world : World) (regs : Regs) (value : Value) (to : Addr)
+    → ((at : Addr) (from : ℕ)
+        → value.source ≡ Source.Memory at
+        → start_of world regs value ≡ some from
+        → (is_in_area to ≡ stays_in_area at value.start)
+          ⊎ AreDisjoint from (address_at world regs to) value.size value.size)
+    → CanCopy world regs value to
+can_copy_either _ _ record { source = Source.Memory at; .. } _ either = either at _ refl refl
+can_copy_either _ _ _ _ _ = tt
+
+pub can_copy : (world : World) (regs : Regs) (value : Value) (to : Addr)
+    → ((from : ℕ)
+        → start_of world regs value ≡ some from
+        → AreDisjoint from (address_at world regs to) value.size value.size)
+    → CanCopy world regs value to
+can_copy _ _ record { source = Source.Memory _; .. } _ apart = inr (apart _ refl)
+can_copy _ _ _ _ _ = tt

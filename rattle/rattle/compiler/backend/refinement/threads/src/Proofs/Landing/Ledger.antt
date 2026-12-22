@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory with the store buffers taken out of sight.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from RattleDenotation.Operations use Request, RequestAnswer
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Bytes use Bytes, Range, in_range, range
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use Access, History, Location, Message
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMemory.Memory use ThreadId, block_id
+from RattleMemory.Result use done
+from RattleThreads.Buffers use Buffered
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Forward use IsRecent
+from RattleThreads.Runs use is_buffered
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record Ledger : Type 1 where
+  pub history : History
+  pub flat : (address : ℕ) → ℕ  -- what memory will hold once every store has landed
+  pub Place : (address : ℕ) → BlockId → Type 0  -- the live block there
+  pub Held : ThreadId → Access → Type 0  -- a plain access since the thread last synchronized
+  pub Means : Encoding
+
+abbrev pub covers : Location → BlockId → (address : ℕ) → Bool
+covers location block address = eqb location.block block && in_range location.addresses address
+
+abbrev pub location_at : BlockId → Range → Location
+location_at block addresses = record { block = block; addresses = addresses }
+
+abbrev pub atomic_at : Location → (writes : Bool) → Access
+atomic_at location writes = record { location = location; writes = writes; is_atomic = true }
+
+-- No other thread has a buffered store there.
+abbrev pub IsCalm : Buffered → ThreadId → (address : ℕ) → Type 0
+IsCalm real id address = (other : ThreadId) → is_buffered real other address ≡ true → other ≡ id
+
+abbrev pub HoldsWrite : Ledger → ThreadId → BlockId → (address : ℕ) → Type 0
+HoldsWrite ledger id block address =
+    (it : Access) × ledger.Held id it
+    × (it.writes ≡ true)
+    × (covers it.location block address ≡ true)
+
+abbrev pub HoldsNothing : Ledger → ThreadId → Type 0
+HoldsNothing ledger id = (it : Access) → ¬ (ledger.Held id it)
+
+-- The thread hasn't seen some write to this byte.
+abbrev pub Misses : History → ThreadId → BlockId → (address : ℕ) → Type 0
+Misses history id block address =
+    (number : ℕ) × (it : Access) × (get_elem? history.accesses number ≡ some it)
+    × (it.writes ≡ true)
+    × (covers it.location block address ≡ true)
+    × (history.views id number ≡ false)
+
+-- The thread has made one more access.
+pub record Appends (id : ThreadId) (new : Access) (before after : History) : Type 0 where
+  pub accesses : after.accesses ≡ before.accesses ++ [ new ]
+  pub other_views : (other : ThreadId) (number : ℕ)
+      → ¬ (other ≡ id)
+      → after.views other number ≡ before.views other number
+
+-- A change of the ledger alone. A byte leaves its block only while some thread holds a write to it,
+-- and joins one only if each thread with a buffered store there does.
+pub record Reshapes (real : Buffered) (old new : Ledger) : Type 0 where
+  pub history : new.history ≡ old.history
+  pub flat : (address : ℕ) → new.flat address ≡ old.flat address
+  pub held : (id : ThreadId) (it : Access) → new.Held id it → old.Held id it
+  pub means : (it : Byte) (actual : ℕ) → old.Means it actual → new.Means it actual
+  pub one_place : (address : ℕ) (a b : BlockId) → new.Place address a → new.Place address b → a ≡ b
+  pub gained : (address : ℕ) (block : BlockId)
+      → new.Place address block
+      → old.Place address block
+        ⊎ ((id : ThreadId) → is_buffered real id address ≡ true → HoldsWrite old id block address)
+  pub lost : (address : ℕ) (block : BlockId)
+      → old.Place address block
+      → new.Place address block ⊎ ((id : ThreadId) × HoldsWrite old id block address)
+
+-- A pointer to bytes that are in place.
+pub record IsPlaced (ledger : Ledger) (pointer : Pointer) (size : ℕ) (block : BlockId)
+    : Type 0 where
+  pub has_block : block_id pointer ≡ some block
+  pub has_bytes : 0 < size
+  pub in_place : (address : ℕ)
+      → in_range (range pointer.address size) address ≡ true
+      → ledger.Place address block
+
+abbrev pub MeansAt : Ledger → Range → Bytes → (actual : ℕ → ℕ) → Type 0
+MeansAt ledger part bytes actual =
+    (address : ℕ)
+    → in_range part address ≡ true
+    → ledger.Means (bytes (address - part.start)) (actual address)
+
+-- MIR can do this, and passes over only stores that are still buffered.
+abbrev pub CanPerform :
+    Tags → ThreadId → World → (request : Request) → RequestAnswer request → World → Type 0
+CanPerform tags id world request answer after =
+    (choice : RequestChoice request) × (perform x86_64 id request choice world
+      ≡ done (answer, after))
+    × ((i : ℕ) (write : Message)
+        → get_elem? (passed_over world request choice) i ≡ some write
+        → IsRecent tags write)

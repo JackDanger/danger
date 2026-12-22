@@ -1,0 +1,292 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a local's value is still to be used or dropped. It is computed only for a local that holds
+//! a loan.
+
+ghost { from Rattle.borrowck.specs.Ids.Facts use HasLocal, HasStep, IsLocal };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::facts::Facts;
+use crate::facts::graph::{Access, Action, Control};
+use crate::facts::places::Local;
+use crate::ids::{LocalId, StepId, key};
+use crate::range::IdRange;
+use crate::tables::table::Table;
+use base::checked::to_u32;
+
+/// A subset of a range of steps, whose bits are in a [`Liveness`].
+#[derive(Clone, Copy)]
+pub struct StepSet {
+    within: IdRange<key::Step>,
+    first_word: u32,
+}
+
+#[derive(Drop)]
+struct StepSets {
+    /// It ends at the last word that has a bit set.
+    words: Vec<u64>,
+    reserved: u32,
+    pending: Vec<StepId>,
+}
+
+impl StepSets {
+    pub fn new() -> Self {
+        StepSets {
+            words: Vec::new(),
+            reserved: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn add_empty(&mut self, within: IdRange<key::Step>) -> StepSet
+        requires { within.start ≤ within.end }
+        ensures { result.within.end ≡ within.end }
+    {
+        let (first_word, bits) = (self.reserved, within.end().index() - within.start().index());
+        self.reserved = to_u32(first_word as usize + bits as usize / 64 + 1);
+        StepSet { within, first_word }
+    }
+
+    #[inline]
+    pub fn contains(&self, set: StepSet, step: StepId) -> bool {
+        let Some(bit) = set.within.offset_of(step) else {
+            return false;
+        };
+        let word = set.first_word as usize + bit as usize / 64;
+        word < self.words.len() && self.words[word] >> (bit % 64) & 1 != 0
+    }
+
+    /// Whether the word that has this bit is 0.
+    fn is_clear(&self, set: StepSet, bit: u32) -> bool {
+        let word = set.first_word as usize + bit as usize / 64;
+        word >= self.words.len() || self.words[word] == 0
+    }
+
+    /// Says whether the step was in range and is new.
+    #[inline]
+    pub fn insert(&mut self, set: StepSet, step: StepId) -> bool
+        ensures { IsTrue result → step < set.within.end }
+    {
+        let Some(bit) = set.within.offset_of(step) else {
+            return false;
+        };
+        let (word, mask) = (
+            set.first_word as usize + bit as usize / 64,
+            1u64 << (bit % 64),
+        );
+        while self.words.len() <= word {
+            self.words.push(0);
+        }
+
+        let before = self.words[word];
+        self.words[word] = before | mask;
+        before & mask == 0
+    }
+}
+
+/// The steps on entry to which a local's origins are live.
+#[derive(Clone, Copy)]
+struct Live {
+    until_use: StepSet,
+    until_use_or_drop: StepSet,
+}
+
+#[derive(Drop)]
+pub struct Liveness {
+    sets: StepSets,
+    /// It is filled at the first question about a body.
+    of_local: Table<key::Local, Option<Live>>,
+}
+
+impl Liveness {
+    pub fn new() -> Self {
+        Liveness {
+            sets: StepSets::new(),
+            of_local: Table::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sets.words.clear();
+        self.sets.reserved = 0;
+        self.of_local.clear();
+    }
+
+    #[inline]
+    pub fn contains(&self, set: StepSet, step: StepId) -> bool {
+        self.sets.contains(set, step)
+    }
+
+    pub fn add_empty(&mut self, within: IdRange<key::Step>) -> StepSet
+        requires { within.start ≤ within.end }
+        ensures { result.within.end ≡ within.end }
+    {
+        self.sets.add_empty(within)
+    }
+
+    pub fn insert(&mut self, set: StepSet, step: StepId) -> bool
+        ensures { IsTrue result → step < set.within.end }
+    {
+        self.sets.insert(set, step)
+    }
+
+    pub fn add_all(&mut self, set: StepSet, more: StepSet) {
+        let mut offset: u32 = 0;
+        while offset < more.within.len() {
+            if offset % 64 == 0 && self.sets.is_clear(more, offset) {
+                offset = offset.saturating_add(64);
+                continue;
+            }
+            if self.sets.contains(more, more.within.at(offset)) {
+                self.sets.insert(set, more.within.at(offset));
+            }
+            offset += 1;
+        }
+    }
+
+    /// Where an origin of this local is live.
+    #[inline]
+    pub fn of(&mut self, facts: &Facts, local: LocalId, is_used_by_drop: bool) -> StepSet
+        requires { HasLocal facts.now local }
+    {
+        let count = facts.next_local().index();
+        if self.of_local.len() != count {
+            self.of_local.refill(count, None);
+        }
+
+        let live = match self.of_local.get(local) {
+            Some(known) => known,
+            None => {
+                let live = self.sets.compute(facts, local);
+                self.of_local.set(local, Some(live));
+                live
+            }
+        };
+        if is_used_by_drop {
+            live.until_use_or_drop
+        } else {
+            live.until_use
+        }
+    }
+}
+
+impl StepSets {
+    fn compute(&mut self, facts: &Facts, id: LocalId) -> Live
+        requires { HasLocal facts.now id }
+    {
+        let local = facts.local(id);
+        let until_use = self.add_empty(local.scope);
+        let mut is_dropped = false;
+
+        let mut next = local.last_access;
+        while let Some(at) = next {
+            let access = facts.access(at);
+            if is_use(access, local) {
+                self.spread_backward(facts, id, access.step, until_use, None);
+            }
+            is_dropped |= matches!(access.action, Action::Drop);
+            next = access.earlier;
+        }
+
+        let until_use_or_drop = if is_dropped {
+            self.compute_with_drops(facts, id, local)
+        } else {
+            until_use
+        };
+        Live {
+            until_use,
+            until_use_or_drop,
+        }
+    }
+
+    /// A drop keeps nothing alive where the local is surely empty.
+    fn compute_with_drops(&mut self, facts: &Facts, id: LocalId, local: Local) -> StepSet
+        requires { IsLocal facts.now local }
+    {
+        let full = self.may_be_full(facts, local);
+        let live = self.add_empty(local.scope);
+
+        let mut next = local.last_access;
+        while let Some(at) = next {
+            let access = facts.access(at);
+            if is_use(access, local) || matches!(access.action, Action::Drop) {
+                self.spread_backward(facts, id, access.step, live, Some(full));
+            }
+            next = access.earlier;
+        }
+        live
+    }
+
+    /// Adds the steps that lead to `from` with no definition of the local in between.
+    fn spread_backward(
+        &mut self,
+        facts: &Facts,
+        local: LocalId,
+        from: StepId,
+        live: StepSet,
+        within: Option<StepSet>,
+    )
+        requires { HasStep facts.now live.within.end }
+    {
+        let mut next = Some(from);
+        while let Some(step) = next {
+            let is_allowed = match &within {
+                Some(allowed) => self.contains(*allowed, step),
+                None => true,
+            };
+
+            next = None;
+            if is_allowed && self.insert(live, step) {
+                facts.push_jumps_to(step, &mut self.pending);
+                if let Some(before) = facts.falls_from(step) {
+                    let defines =
+                        matches!(facts.step(before).control, Control::Define(it) if it == local);
+                    next = if defines { None } else { Some(before) };
+                }
+            }
+            if next.is_none() {
+                next = self.pending.pop();
+            }
+        }
+    }
+
+    /// The steps after a write of the whole local, up to a move of the whole.
+    fn may_be_full(&mut self, facts: &Facts, local: Local) -> StepSet
+        requires { IsLocal facts.now local }
+    {
+        let full = self.add_empty(local.scope);
+        let empties = self.add_empty(local.scope);
+
+        let mut next = local.last_access;
+        while let Some(at) = next {
+            let access = facts.access(at);
+            if access.place == local.root {
+                match access.action {
+                    Action::Write => self.pending.push(facts.following(access.step)),
+                    Action::Move | Action::MoveInPlace => {
+                        self.insert(empties, access.step);
+                    }
+                    _ => {}
+                }
+            }
+            next = access.earlier;
+        }
+
+        while let Some(step) = self.pending.pop() {
+            if self.insert(full, step) && !self.contains(empties, step) {
+                facts.push_successors(step, &mut self.pending);
+            }
+        }
+        full
+    }
+}
+
+#[inline]
+fn is_use(access: Access, local: Local) -> bool {
+    match access.action {
+        Action::Write => access.place != local.root,
+        Action::Drop | Action::EndStorage => false,
+        _ => true,
+    }
+}

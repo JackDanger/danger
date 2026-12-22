@@ -1,0 +1,535 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- x86-64 does what the small machine says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembler_theory.specs.Lemmas.Executes use is_below
+from Rattle.assembly_theory.specs.Follows use
+    Before, Follows, HasBytes, HasCode, IfKnown, IsAt, IsVersion3, Leads, Shows, Within, enabled
+from Rattle.assembly_theory.specs.Lemmas.Direct.Rule use
+    IsDirect, bzhi_is_direct, executes_directly, vector_is_direct, wide_is_direct
+from Rattle.assembly_theory.specs.Lemmas.Encodes use bytes_of-eq, four_bytes, is_encodable, is_fit
+from Rattle.assembly_theory.specs.Lemmas.Lanes use byte-eq, joined-suc, joined-zero
+from Rattle.assembly_theory.specs.Lemmas.Numbers use number-lt, split_and
+from Rattle.assembly_theory.specs.Lemmas.Positions use at_label, at_next, has_instruction, is_near
+from Rattle.assembly_theory.specs.Lemmas.Scalars use scalar_matches
+from Rattle.assembly_theory.specs.Lemmas.States use
+    Ends, Gives, Has, IsSound, Matches, May, answers, seen
+from Rattle.assembly_theory.specs.Lemmas.Vectors use clears, vector_matches
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Translation use is_lacking, is_translated, to_cond, to_inst
+from Rattle.parts.specs.Lay use lay_head, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+use Rattle.parts.specs.Spells as Spelling
+from Rattle.parts.specs.Spells use Encodable, Encodes
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.Flags as Status
+from Rattle.x64.specs.Flags use Known, holds
+use Rattle.x64.specs.Places
+use Rattle.x64.specs.State as Backend
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+use Rattle.x86_processor.specs.Instruction as Processor
+from Rattle.x86_processor.specs.Instruction use Host, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    CanRun, HasInst, core_of, executes, is_special, runs_baseline, shows_its_core
+use Rattle.x86_processor.specs.Lemmas.Rows
+from RattleAssembly.Bytes use low_bytes
+use RattleAssembly.Encoding
+from RattleAssembly.Encoding use encode, has_label, offset_of
+from RattleAssembly.Forms use condition_code, exists
+use RattleAssembly.Machine
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Takes, after_label, jump, jump_if, perform, ret, written
+from RattleAssembly.Operations use Operation, clear_high_halves, scalar, step_of, vector, wide
+from RattleAssembly.Proofs.Lanes use joined-cong, lane-lt
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use Registers, Step, done, load, number, only_if, size8, store
+use RattleAssembly.Vector as V
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use at
+from RattleLemmas.Tests use differ
+from RattleLemmas.Widths use FitsSigned, of_ℤ, to_ℤ, w32
+from RattleLemmas.Words use displace
+from X86.Init use if◌then◌else◌
+from X86.Std.BitVec use toNat_lt
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Memory
+
+read-eq : (m : Memory)
+    → ((address : ℕ) → m address < 256)
+    → (count address : ℕ) → Machine.read address count m ≡ load_bytes m count address
+unfolding load_bytes
+read-eq m _ zero address = joined-zero size8 λ k. m (address + k)
+read-eq m are_bytes (suc count) address =
+    joined-suc size8 count _
+    ∙ rw
+        (joined-cong size8 count (λ k. m (address + suc k)) (λ k. m (suc address + k))
+            λ _ _. ap m omega,
+          read-eq m are_bytes count (suc address))
+        let first : address + 0 ≡ address = omega in rw first (omega (are_bytes address))
+
+written-eq : (address count value : ℕ) (m : Memory)
+    → written address count value m ≡ store_bytes m count address value
+unfolding store_bytes
+written-eq address count value m =
+    λ j a. cond (leb address a && ltb a (address + count)) (byte-eq (a - address) value j) (m a)
+
+written-lt : (address count value : ℕ) (m : Memory) (a : ℕ)
+    → m a < 256
+    → written address count value m a < 256
+written-lt address _ value _ a _given = grind_qf (lane-lt size8 (a - address) value)
+
+pub keeps_bytes : (rights : Rights) (step : Step) (m : Memory) (s' : Registers) (m' : Memory)
+    → ((address : ℕ) → m address < 256)
+    → Takes rights step m s' m'
+    → (address : ℕ) → m' address < 256
+keeps_bytes _ (done _) _ _ _ are_bytes takes = rw takes.1 are_bytes
+keeps_bytes rights (only_if _ rest) m s' m' are_bytes takes =
+    keeps_bytes rights rest m s' m' are_bytes takes.1
+keeps_bytes rights (load _ _ rest) m s' m' are_bytes takes =
+    keeps_bytes rights (rest _) m s' m' are_bytes takes.1
+keeps_bytes rights (store address count value rest) m s' m' are_bytes takes =
+    keeps_bytes rights rest _ s' m' (λ a. written-lt address count value m a (are_bytes a)) takes.1
+
+keeps_others : (rights : Rights) (step : Step) (m : Memory) (s' : Registers) (m' : Memory)
+    → Takes rights step m s' m'
+    → (address : ℕ) → ¬ rights.Writes address
+    → m' address ≡ m address
+keeps_others _ (done _) _ _ _ takes = λ address _ j. takes.1 j address
+keeps_others rights (only_if _ rest) m s' m' takes = keeps_others rights rest m s' m' takes.1
+keeps_others rights (load _ _ rest) m s' m' takes = keeps_others rights (rest _) m s' m' takes.1
+keeps_others rights (store first count _ rest) m s' m' takes = λ address may_not.
+    keeps_others rights rest _ s' m' takes.1 address may_not
+    ∙ by_cases (leb first address && ltb address (first + count))
+        (λ inside. absurd (may_not (
+            subst rights.Writes {x = first + (address - first)} (grind_qf only inside)
+              (takes.0 (address - first) (grind_qf only inside)))))
+        λ outside. rw outside
+
+may_all : (can : Permission → Bool) (perm : ℕ → Permission) (count address : ℕ)
+    → ((k : ℕ) → k < count → (can (perm (address + k)) ≡ true) × address + k < 2 ^ 63)
+    → May can perm address count
+unfolding allowed
+may_all _ _ zero _ _ = (refl, λ _never. omega)
+may_all can perm (suc count) address each =
+    let first : address ≡ address + 0 = omega in
+    (rw (ap (λ it. can (perm it)) first ∙ (each 0 omega).0)
+        (may_all can perm count (suc address) λ k _is_in.
+          let same : suc address + k ≡ address + suc k = omega in rw same (each (suc k) omega)).0,
+      λ _. omega (each count omega).1)
+
+mod _ (image : Image) {rights : Rights} {readable writable : ℕ → Bool}
+    (within : Within rights readable writable) where
+  abbrev perm : ℕ → Permission
+  perm = permissions image (plain readable writable)
+
+  may_read :
+      (address : ℕ) → rights.Reads address → (can_read (perm address) ≡ true) × address < 2 ^ 63
+  may_read address has =
+      ((permission_allows (writable address) (is_code image address) (readable address)).0
+          ∙ grind_qf only (within.reads address has).0,
+        (within.reads address has).1)
+
+  may_write :
+      (address : ℕ) → rights.Writes address → (can_write (perm address) ≡ true) × address < 2 ^ 63
+  may_write address has =
+      ((permission_allows (writable address) (is_code image address) (readable address)).1
+          ∙ (within.writes address has).0,
+        (within.writes address has).1)
+
+  takes_step :
+      (next : ℕ) (result : Option Backend.State) (step : Step) (m : Memory) (s' : Registers)
+      (m' : Memory)
+      → ((address : ℕ) → m address < 256)
+      → Takes rights step m s' m'
+      → Matches perm next result step m
+      → Gives next result s' m'
+  takes_step _ _ (done _) _ _ _ _ takes matches = rw (takes.0, takes.1) matches
+  takes_step next result (only_if _ rest) m s' m' are_bytes takes matches =
+      takes_step next result rest m s' m' are_bytes takes.1 (matches takes.0)
+  takes_step next result (load address count rest) m s' m' are_bytes takes matches =
+      takes_step next result (rest (Machine.read address count m)) m s' m' are_bytes takes.1 (
+        rw (read-eq m are_bytes count address)
+          (matches (may_all can_read perm count address λ k is_in. may_read _ (takes.0 k is_in))))
+  takes_step next result (store address count value rest) m s' m' are_bytes takes matches =
+      takes_step next result rest (written address count value m) s' m'
+        (λ a. written-lt address count value m a (are_bytes a)) takes.1
+        (subst⁻¹ (Matches perm next result rest) (written-eq address count value m)
+          (matches (may_all can_write perm count address λ k is_in. may_write _ (takes.0 k is_in))))
+
+-- ## Flags
+
+as_known : (flag : Option Bool) (real : Bool) → IfKnown flag real → Has flag (some real)
+as_known none _ _ = tt
+as_known (some _) _ same = ap some same
+
+as_real : (flag theirs : Option Bool) (real : Bool)
+    → Has flag theirs
+    → Status.Is real theirs
+    → IfKnown flag real
+as_real none _ _ _ _ = tt
+as_real (some _) _ real has is_it = subst (Status.Is real) has is_it
+
+differs : (a b : Option Bool) (x y : Bool)
+    → Status.Is x a
+    → Status.Is y b
+    → Status.Is (not (beq x y)) (a >>= λ p. b >>= λ q. some (differ p q))
+differs none _ _ _ _ _ = tt
+differs (some _) none _ _ _ _ = tt
+differs (some _) (some _) _ _ first second = λ j. not (beq (first j) (second j))
+
+-- ## One of the backend's instructions
+
+mod _ (host : Host) (image : Image) where
+  has_inst : (i : X.Inst) {pc : ℕ} {own : List ℕ}
+      → HasBytes image pc own
+      → Spelling.bytes_of i ≡ own
+      → Fit i
+      → Encodable i
+      → CanRun host i
+      → is_special i ≡ false
+      → HasInst host image pc i (pc + length own)
+  has_inst i {own} has same fit real can_run is_simple = record {
+    bytes = own;
+    in_image = has.each;
+    ends = (refl, has.is_low);
+    encodes =
+        (subst (λ it. Encodes it i) same (encodes i fit real).0, record { fit = fit; real = real });
+    can_run = can_run;
+    is_simple = is_simple;
+  }
+
+  shows_after :
+      {next : ℕ} {after : Backend.State} {s : Registers} {m : Memory}
+      {cpu : Cpu Processor.Registers}
+      → Rows.Shows host view after.core after.pc cpu
+      → Ends next after s m
+      → Shows host s next cpu.registers × (cpu.bytes ≡ m)
+  shows_after {after} {s} {cpu} shown ends =
+      let flags : Known cpu.registers.flags after.core.flags = shown.flags in
+      (record {
+        is_at = shown.rip ∙ ends.is_next;
+        general = λ r. shown.gpr (number r) (number-lt r) ∙ ends.has_general r;
+        vector = λ n is_valid.
+            let same = ends.has_vectors n is_valid in
+            ((shown.vec n is_valid).0 ∙ low_bits host.config.xcr0.zmmHi256 _ _ same, omega same);
+        mask = λ n is_valid. shown.mask n is_valid ∙ ends.has_masks n is_valid;
+        carry = as_real s.flags.carry _ _ ends.agrees.carry flags.cf;
+        zero = as_real s.flags.zero _ _ ends.agrees.zero flags.zf;
+        sign = as_real s.flags.sign _ _ ends.agrees.sign flags.sf;
+        less =
+            as_real s.flags.less _ _ ends.agrees.less
+              (differs after.core.flags.sf after.core.flags.of _ _ flags.sf flags.of);
+      },
+        (λ j address. shown.bytes address j) ∙ ends.has_memory)
+    where
+      low_bits : (is_wide : Bool) (a b : ℕ)
+          → a % 2 ^ 512 ≡ b
+          → a % 2 ^ (if is_wide then 512 else 256) ≡ b % 2 ^ (if is_wide then 512 else 256)
+      low_bits true _ _ _given = omega
+      low_bits false _ _ _given = omega
+
+can_run : (host : Host)
+    → IsVersion3 host
+    → (it : Operation) → is_translated it ≡ true
+    → CanRun host (to_inst it)
+can_run _ _ (wide _) never = absurd (cc only never)
+can_run host is_recent (scalar (S.move _ _ _)) _ =
+    (λ core. grind_qf only (host.has_baseline core, is_recent.has_features core), tt)
+can_run host is_recent (scalar _) _ =
+    (λ core. grind_qf only (host.has_baseline core, is_recent.has_features core), tt)
+can_run host is_recent (vector (V.integers V.sum _ _ _ _ _)) _ =
+    (λ core. grind_qf only (host.has_baseline core, is_recent.has_features core),
+      is_recent.enables_avx)
+can_run host is_recent _ _ =
+    (λ core. grind_qf only (host.has_baseline core, is_recent.has_features core),
+      is_recent.enables_avx)
+
+is_simple : (it : Operation) → is_translated it ≡ true → is_special (to_inst it) ≡ false
+is_simple (wide _) never = absurd (cc only never)
+is_simple (scalar (S.binary S.plus _ _ _)) _ = grind_qf
+is_simple (vector (V.integers V.sum _ _ _ _ _)) _ = grind_qf
+is_simple _ _given = grind_qf
+
+-- ## Jumps
+
+abbrev to_rel : (target end : ℕ) → X.Rel
+to_rel target end = X.Rel.Near (to_ℤ w32 ((target + 2 ^ 32 - end) % 2 ^ 32))
+
+reaches : (start target end : ℕ)
+    → target < 2 ^ 31
+    → end < 2 ^ 31
+    → start < 2 ^ 47
+    → displace (start + end) (Places.distance (to_rel target end)) ≡ start + target
+reaches _ _ _ _first _second _third = grind_qf
+
+rel_bytes : (n : ℕ) → little 4 (of_ℤ w32 (to_ℤ w32 (n % 2 ^ 32))) [] ≡ low_bytes 4 n
+rel_bytes n = four_bytes _ n [] grind_qf
+
+rel_fits : (n : ℕ) → FitsSigned w32 (to_ℤ w32 (n % 2 ^ 32))
+rel_fits _ = grind_qf
+
+-- ## The theorem
+
+mod _ (host : Host) {image : Image} {start : ℕ} {code : List Instruction}
+    (has_code : HasCode host image start code) where
+  pub has_ret : {rest : List Instruction} {pc : ℕ}
+      → IsAt start code (ret ∷ rest) pc
+      → HasInst host image pc X.Inst.Ret (pc + 1)
+  unfolding lay_head
+  has_ret here =
+      has_inst host image X.Inst.Ret (has_instruction has_code here).1 refl tt tt
+        (runs_baseline host X.Inst.Ret refl refl) refl
+
+  mod _ (is_recent : IsVersion3 host) (readable writable : ℕ → Bool)
+      (cpu : Cpu Processor.Registers) where
+    -- It has our vectors, since the processor's may lack the upper bits.
+    abbrev core_for : Registers → Backend.Core
+    core_for s = record (core_of cpu) {
+      vec = λ n. s.vector n % 2 ^ 128;
+      high = λ n. s.vector n / 2 ^ 128;
+      mask = s.mask;
+      perm = permissions image (plain readable writable);
+    }
+
+    is_shown : {s : Registers} {pc : ℕ}
+        → Shows host s pc cpu.registers
+        → Rows.Shows host view (core_for s) pc cpu
+    is_shown shows = record {
+      rip = shows.is_at;
+      gpr = λ _ _. refl;
+      flags = (shows_its_core host cpu).flags;
+      vec = λ n is_valid. ((shows.vector n is_valid).0 ∙ ap (enabled host) omega, omega);
+      mask = λ n is_valid. omega ((shows_its_core host cpu).mask n is_valid, shows.mask n is_valid);
+      bytes = λ _. refl;
+    }
+
+    leads : (i : X.Inst) {pc next to : ℕ} {rest : List Instruction} {old s : Registers} {m : Memory}
+        → HasInst host image pc i next
+        → Shows host old pc cpu.registers
+        → IsAt start code rest to
+        → Gives to (exec i next (core_for old)) s m
+        → Leads host image start code readable writable cpu rest s m
+    leads i {next} {to} {rest} {old} {s} {m} is_there shows arrives = by_result _ refl
+      where
+        by_result : (found : Option Backend.State)
+            → exec i next (core_for old) ≡ found
+            → Gives to found s m
+            → Leads host image start code readable writable cpu rest s m
+        by_result none _ never = absurd never
+        by_result (some _) ran ends =
+            let (may_run, steps) =
+              executes (plain readable writable) is_there (is_shown shows) tt ran in
+            (may_run,
+              λ after step.
+                let it = shows_after host image (steps after step) ends in
+                ((to, arrives, it.0), it.1))
+
+    stays : {s : Registers} {pc : ℕ}
+        → Shows host s pc cpu.registers
+        → (to : ℕ) → Ends to (at to (core_for s)) s cpu.bytes
+    stays {s} shows _ = record {
+      is_next = refl;
+      has_general = shows.general;
+      has_vectors = λ n is_valid. omega (shows.vector n is_valid).1;
+      has_masks = λ n is_valid. sym ((is_shown shows).mask n is_valid) ∙ shows.mask n is_valid;
+      agrees = record {
+        carry = as_known s.flags.carry _ shows.carry;
+        zero = as_known s.flags.zero _ shows.zero;
+        sign = as_known s.flags.sign _ shows.sign;
+        less = as_known s.flags.less _ shows.less;
+      };
+      has_memory = refl;
+    }
+
+    abbrev branch : S.Condition → (n end : ℕ) → X.Inst
+    branch c n end = X.Inst.Jcc (to_cond c) (to_rel (offset_of n code) end)
+
+    branch_spelled : (c : S.Condition) (n end : ℕ)
+        → Spelling.bytes_of (branch c n end) ≡ encode code (jump_if c n) end
+    unfolding lay_head
+    branch_spelled S.below _ _ = ap (λ last. 0x0f ∷ 0x82 ∷ last) (rel_bytes _)
+    branch_spelled c _ _ = ap (λ last. 0x0f ∷ (0x80 + condition_code c) ∷ last) (rel_bytes _)
+
+    lands : (n : ℕ) {it : Instruction} {rest : List Instruction} {pc : ℕ}
+        → IsAt start code (it ∷ rest) pc
+        → has_label n code ≡ true
+        → let target = start + offset_of n code in
+          (displace
+              (pc + Encoding.size_of it)
+              (Places.distance (to_rel (offset_of n code) (pc - start + Encoding.size_of it)))
+            ≡ target)
+          × (ltb target (2 ^ 47) ≡ true)
+    lands n {it} {pc} here has =
+        let from = is_near has_code here in
+        let next = is_near has_code (at_next here) in
+        let to = is_near has_code (at_label start n code has) in
+        let same : pc + Encoding.size_of it ≡ start + (pc - start + Encoding.size_of it) = omega in
+        (rw same (reaches start _ _ omega omega omega), is_below to.2)
+
+    mod _ (rest : List Instruction) (s : Registers) where
+      abbrev given : Backend.Core
+      given = core_for s
+
+      abbrev Here : Instruction → Type 0
+      Here it = Before host image start code (it ∷ rest) s cpu.registers
+
+      runs_jump : (n : ℕ)
+          → Here (jump n)
+          → Leads host image start code readable writable cpu (after_label n code) s cpu.bytes
+      unfolding exec lay_head
+      runs_jump n (pc, here, shows) =
+          let (has, has_bytes) = has_instruction has_code here in
+          let i = X.Inst.Jmp (to_rel (offset_of n code) (pc - start + 5)) in
+          leads i
+            (has_inst host image i has_bytes (ap (λ it. 0xe9 ∷ it) (rel_bytes _)) (rel_fits _) tt
+              (runs_baseline host i refl refl) refl)
+            shows (at_label start n code has)
+            (rw ((lands n here has).0, (lands n here has).1) (stays shows _))
+
+      runs_branch : (c : S.Condition) (n : ℕ) (is_taken : Bool)
+          → Here (jump_if c n)
+          → S.test c s.flags ≡ some is_taken
+          → Leads host image start code readable writable cpu
+              (cond is_taken (after_label n code) rest)
+              s cpu.bytes
+      unfolding exec
+      runs_branch c n is_taken (pc, here, shows) tests = by_way is_taken (
+          subst (λ it. Has it (holds (to_cond c) given.flags)) tests
+            (answers (stays shows pc).agrees c))
+        where
+          is_there : HasInst host image pc (branch c n (pc - start + 6)) (pc + 6)
+          is_there =
+              has_inst host image (branch c n (pc - start + 6)) (has_instruction has_code here).1
+                (branch_spelled c n _) (rel_fits _) tt
+                (runs_baseline host (branch c n (pc - start + 6)) refl refl) refl
+
+          by_way : (way : Bool)
+              → holds (to_cond c) given.flags ≡ some way
+              → Leads host image start code readable writable cpu
+                  (cond way (after_label n code) rest)
+                  s cpu.bytes
+          by_way true goes =
+              let has = (has_instruction has_code here).0 in
+              leads (branch c n (pc - start + 6)) is_there shows (at_label start n code has)
+                (rw (goes, (lands n here has).0, (lands n here has).1) (stays shows _))
+          by_way false goes =
+              leads (branch c n (pc - start + 6)) is_there shows (at_next here)
+                (rw goes (stays shows _))
+
+      mod _ (it : Operation) {rights : Rights} (s' : Registers) (m' : Memory) {pc : ℕ}
+          (here : IsAt start code (perform it ∷ rest) pc) (shows : Shows host s pc cpu.registers)
+          (are_bytes : (address : ℕ) → cpu.bytes address < 256)
+          (within : Within rights readable writable)
+          (takes : Takes rights (step_of it s) cpu.bytes s' m') where
+        abbrev next : ℕ
+        next = pc + Encoding.size_of (perform it)
+
+        ok : IsSound given s.vector s.flags
+        ok = record {
+          words = λ _. toNat_lt {n = 64} _;
+          halves = λ _ _. omega;
+          has_vectors = (stays shows pc).has_vectors;
+          has_masks = (stays shows pc).has_masks;
+          are_bytes = are_bytes;
+          agrees = (stays shows pc).agrees;
+        }
+
+        gives : (result : Option Backend.State)
+            → Matches given.perm next result (step_of it (seen given s.vector s.flags)) cpu.bytes
+            → Gives next result s' m'
+        gives result matches =
+            let same : seen given s.vector s.flags ≡ s =
+              λ j. record s { general = λ r. shows.general r j } in
+            takes_step image within next result (step_of it s) cpu.bytes s' m' are_bytes takes (
+              subst (λ own. Matches given.perm next result (step_of it own) cpu.bytes) same matches)
+
+        by_translation :
+            is_translated it ≡ true → Leads host image start code readable writable cpu rest s' m'
+        by_translation is_valid =
+            leads (to_inst it)
+              (has_inst host image (to_inst it) (has_instruction has_code here).1
+                (bytes_of-eq it is_valid) (is_fit it is_valid) (is_encodable it is_valid)
+                (can_run host is_recent it is_valid) (is_simple it is_valid))
+              shows (at_next here) (gives _ (matches it is_valid))
+          where
+            matches : (one : Operation)
+                → is_translated one ≡ true
+                → Matches given.perm next
+                    (exec (to_inst one) next given)
+                    (step_of one (seen given s.vector s.flags))
+                    cpu.bytes
+            matches (scalar one) = scalar_matches given s.vector s.flags next ok one
+            matches (vector one) = vector_matches given s.vector s.flags next ok one
+            matches (wide _) = λ never. absurd (cc only never)
+            matches clear_high_halves = λ _. clears given s.vector s.flags next ok
+
+        directly : IsDirect host it → Leads host image start code readable writable cpu rest s' m'
+        directly direct =
+            by_result _ refl (gives _ (direct.performs.matches given s.vector s.flags next ok))
+          where
+            by_result : (found : Option Backend.State)
+                → direct.performs.run next given ≡ found
+                → Gives next found s' m'
+                → Leads host image start code readable writable cpu rest s' m'
+            by_result none _ never = absurd never
+            by_result (some _) ran ends =
+                let (may_run, steps) =
+                  executes_directly readable writable direct (has_instruction has_code here).1
+                    (is_shown shows) refl ran ends.is_next
+                    λ address may_not.
+                      (λ j. ends.has_memory j address)
+                      ∙ keeps_others rights _ _ s' m' takes address
+                          λ may. grind_qf only (may_not, (may_write image within address may).0) in
+                (may_run,
+                  λ after step.
+                    let left = shows_after host image (steps after step) ends in
+                    ((next, at_next here, left.0), left.1))
+
+      runs_operation : (it : Operation) (rights : Rights) (s' : Registers) (m' : Memory)
+          → Here (perform it)
+          → ((address : ℕ) → cpu.bytes address < 256)
+          → Within rights readable writable
+          → Takes rights (step_of it s) cpu.bytes s' m'
+          → Leads host image start code readable writable cpu rest s' m'
+      runs_operation (wide it) _ s' m' (_, here, shows) are_bytes within takes =
+          let can = split_and {a = exists (wide it)} (has_instruction has_code here).0 in
+          directly (wide it) s' m' here shows are_bytes within takes
+            (wide_is_direct is_recent it can.0 (grind_qf only can.1))
+      runs_operation (scalar (S.keep_low_bits w to from count)) _ s' m' (_, here, shows) are_bytes
+            within takes =
+          let it = scalar (S.keep_low_bits w to from count) in
+          directly it s' m' here shows are_bytes within takes (
+            bzhi_is_direct is_recent w to from count
+              (split_and {a = exists it} (has_instruction has_code here).0).0)
+      runs_operation (vector it) _ s' m' (_, here, shows) are_bytes within takes =
+          let can = (split_and {a = exists (vector it)} (has_instruction has_code here).0).0 in
+          by_cases (is_lacking it)
+            (λ lacks.
+              directly (vector it) s' m' here shows are_bytes within takes
+                (vector_is_direct is_recent it lacks can))
+            λ has. by_translation (vector it) s' m' here shows are_bytes within takes (rw has can)
+      runs_operation it _ s' m' (_, here, shows) are_bytes within takes =
+          by_translation it s' m' here shows are_bytes within takes
+            (split_and {a = exists it} (has_instruction has_code here).0).0
+
+      pub x86_follows : Follows host image start code readable writable cpu rest s
+      x86_follows = record {
+        passes =
+            λ _ before. (before.0, subst (IsAt start code rest) omega (at_next before.1), before.2);
+        jumps = runs_jump;
+        branches = runs_branch;
+        performs = runs_operation;
+      }

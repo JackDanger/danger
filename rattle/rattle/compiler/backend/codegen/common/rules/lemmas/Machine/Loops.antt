@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A proof that names its loops as it goes has points.
+
+from Prim.Native.Nat use ℕ
+from Rattle.o3_interface.specs.Boundary use HasOpened, entry_words
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, Scene, frame_at, processor_of
+from Rattle.o3_interface.specs.Lowered use
+    Follows, IsFrom, Lowered, MirState, Points, Stops, beside, mir_of
+from Rattle.o3_tracking.specs.Tracks use Halts, Tracked, Tracks, either, no_points
+from Rattle.wide_run.specs.Run use Act, Bytes, Fun
+from RattleFunction.Simulation use IsValid, State
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+abbrev Implies : Bool → Bool → Type 0
+Implies a b = a ≡ true → b ≡ true
+
+or_implies : (a b c : Bool) → Implies a b → Implies (a || c) (b || c)
+or_implies a b c implies either_one = grind_qf only (implies, either_one)
+
+never_true : (b : Bool) → Implies false b
+never_true _ never = absurd (false≢true never)
+
+mod _ {f : Fun} where
+  -- Each point of the first is a point of the second.
+  abbrev Embeds : Points f → Points f → Type 0
+  Embeds first second =
+      (now : MirState) (point : first.At now)
+      → (other : second.At now) × ((s : f.S) (bytes : Bytes)
+          → first.Related point s bytes
+          → second.Related other s bytes)
+
+  both_embed : (first second whole : Points f)
+      → Embeds first whole
+      → Embeds second whole
+      → Embeds (either first second) whole
+  both_embed _ _ _ left _ now (inl point) = left now point
+  both_embed _ _ _ _ right now (inr point) = right now point
+
+  into_left :
+      (first second head : Points f) → Embeds first second → Embeds first (either second head)
+  into_left _ _ _ embeds now point = (inl (embeds now point).0, (embeds now point).1)
+
+  into_right : (other head : Points f) → Embeds head (either other head)
+  into_right _ _ _ point = (inr point, λ _ _ related. related)
+
+  embeds_itself : (points : Points f) → Embeds points points
+  embeds_itself _ _ point = (point, λ _ _ related. related)
+
+mod _ {scene : Scene} (frame : Frame scene) (f : Fun)
+    (Done : State (processor_of scene) → Type 0) where
+  mutual
+    reshape : {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+        → Tracks frame f Done points mir mid now Holds
+        → (more : Points f) (new_mir new_mid : Bool) (More : f.S → Bytes → Type 0)
+        → Embeds points more
+        → Implies mir new_mir
+        → Implies mid new_mid
+        → ((s : f.S) (bytes : Bytes) → More s bytes → Holds s bytes)
+        → Tracks frame f Done more new_mir new_mid now More
+    reshape {now} (Tracks.arrives point related) more _ new_mid More embeds mir mid implies =
+        subst⁻¹ (λ it. Tracks frame f Done more it new_mid now More) (mir refl)
+          (subst⁻¹ (λ it. Tracks frame f Done more true it now More) (mid refl)
+            (Tracks.arrives (embeds now point).0 λ s bytes holds.
+              (embeds now point).1 s bytes (related s bytes (implies s bytes holds))))
+    reshape (Tracks.by_mir moves Next ahead rest) more new_mir new_mid More embeds mir mid implies =
+        Tracks.by_mir moves Next ahead λ later next.
+          reshape (rest later next) more (new_mir || moves) new_mid More embeds
+            (or_implies _ new_mir moves mir) mid implies
+    reshape (Tracks.by_mid Next steps rest) more new_mir _ _ embeds mir _ implies =
+        Tracks.by_mid Next (λ s bytes holds. steps s bytes (implies s bytes holds))
+          (reshape rest more new_mir true Next embeds mir (λ it. it) λ _ _ holds. holds)
+    reshape {points} (Tracks.by_loop head first related body) more _ _ _ embeds _ _ implies =
+        Tracks.by_loop head first (λ s bytes holds. related s bytes (implies s bytes holds))
+          λ later point.
+            reshape (body later point) (either more head) false false (head.Related point)
+              (both_embed points head (either more head) (into_left points more head embeds)
+                (into_right more head))
+              (λ it. it) (λ it. it) λ _ _ holds. holds
+    reshape (Tracks.by_dropping Kept split rest) more new_mir new_mid _ embeds mir mid implies =
+        Tracks.by_dropping Kept (λ s bytes holds. split s bytes (implies s bytes holds))
+          (reshape rest more new_mir new_mid Kept embeds mir mid λ _ _ holds. holds)
+    reshape (Tracks.by_stopping stops) more new_mir _ _ embeds mir _ implies =
+        Tracks.by_stopping λ s bytes holds.
+          reshape_halt (stops s bytes (implies s bytes holds)) more new_mir embeds mir
+
+    reshape_halt :
+        {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {action : Act f.S}
+        → Halts frame f Done points mir now bytes action
+        → (more : Points f) (new_mir : Bool) → Embeds points more
+        → Implies mir new_mir
+        → Halts frame f Done more new_mir now bytes action
+    reshape_halt (Halts.returns counted is_done) _ _ _ _ = Halts.returns counted is_done
+    reshape_halt (Halts.calls moves Ready Back counted ahead goes_on stops rest) more new_mir embeds
+          mir =
+        Halts.calls moves Ready Back counted ahead goes_on stops λ results later back.
+          reshape (rest results later back) more (new_mir || moves) true _ embeds
+            (or_implies _ new_mir moves mir) (λ it. it) λ _ _ holds. holds
+
+  mod _ {points : Points f} {now : MirState} {Holds : f.S → Bytes → Type 0} where
+    pub having_moved : (mir mid : Bool)
+        → Tracks frame f Done points false false now Holds
+        → Tracks frame f Done points mir mid now Holds
+    having_moved mir mid tracks =
+        reshape tracks points mir mid Holds (embeds_itself points) (never_true mir) (never_true mid)
+          λ _ _ holds. holds
+
+    pub inside_loop : (head : Points f) {mir mid : Bool}
+        → Tracks frame f Done points mir mid now Holds
+        → Tracks frame f Done (either points head) mir mid now Holds
+    inside_loop head {mir} {mid} tracks =
+        reshape tracks (either points head) mir mid Holds
+          (into_left points points head (embeds_itself points)) (λ it. it) (λ it. it)
+          λ _ _ holds. holds
+
+    pub knowing_more : (More : f.S → Bytes → Type 0) {mir mid : Bool}
+        → ((s : f.S) (bytes : Bytes) → More s bytes → Holds s bytes)
+        → Tracks frame f Done points mir mid now Holds
+        → Tracks frame f Done points mir mid now More
+    knowing_more More {mir} {mid} implies tracks =
+        reshape tracks points mir mid More (embeds_itself points) (λ it. it) (λ it. it) implies
+
+  -- ## The loops that a proof names
+
+  abbrev mutual
+    Loop : {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+        → Tracks frame f Done points mir mid now Holds
+        → Type 0
+    Loop (Tracks.arrives _ _) = ⊥
+    Loop (Tracks.by_mir _ Next _ rest) =
+        (later : MirState) × (next : Next later) × Loop (rest later next)
+    Loop (Tracks.by_mid _ _ rest) = Loop rest
+    Loop (Tracks.by_loop head _ _ body) =
+        Unit {0} ⊎ ((later : MirState) × (point : head.At later) × Loop (body later point))
+    Loop (Tracks.by_dropping _ _ rest) = Loop rest
+    Loop {Holds} (Tracks.by_stopping stops) =
+        (s : f.S) × (bytes : Bytes) × (holds : Holds s bytes) × LoopAfter (stops s bytes holds)
+
+    LoopAfter : {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {action : Act f.S}
+        → Halts frame f Done points mir now bytes action
+        → Type 0
+    LoopAfter (Halts.returns _ _) = ⊥
+    LoopAfter (Halts.calls _ _ Back _ _ _ _ rest) =
+        (results : List ℕ) × (later : State (processor_of scene)) × (back : Back results later)
+        × Loop (rest results later back)
+
+  abbrev mutual
+    head_of :
+        {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+        (tracks : Tracks frame f Done points mir mid now Holds)
+        → Loop tracks
+        → Points f
+    head_of (Tracks.arrives _ _) never = absurd never
+    head_of (Tracks.by_mir _ _ _ rest) it = head_of (rest it.0 it.1) it.2
+    head_of (Tracks.by_mid _ _ rest) it = head_of rest it
+    head_of (Tracks.by_loop head _ _ _) (inl _) = head
+    head_of (Tracks.by_loop _ _ _ body) (inr it) = head_of (body it.0 it.1) it.2
+    head_of (Tracks.by_dropping _ _ rest) it = head_of rest it
+    head_of (Tracks.by_stopping stops) (s, bytes, holds, loop) =
+        head_after (stops s bytes holds) loop
+
+    head_after :
+        {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {action : Act f.S}
+        (halts : Halts frame f Done points mir now bytes action)
+        → LoopAfter halts
+        → Points f
+    head_after (Halts.returns _ _) never = absurd never
+    head_after (Halts.calls _ _ _ _ _ _ _ rest) (results, later, back, loop) =
+        head_of (rest results later back) loop
+
+  mod _ (all : Points f) where
+    mutual
+      as_follows :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (tracks : Tracks frame f Done points mir mid now Holds) (new_mir new_mid : Bool)
+          (More : f.S → Bytes → Type 0)
+          → Embeds points all
+          → ((loop : Loop tracks) → Embeds (head_of tracks loop) all)
+          → Implies mir new_mir
+          → Implies mid new_mid
+          → ((s : f.S) (bytes : Bytes) → More s bytes → Holds s bytes)
+          → Follows frame f Done all new_mir new_mid now More
+      as_follows {now} (Tracks.arrives point related) _ new_mid More outer _ mir mid implies =
+          subst⁻¹ (λ it. Follows frame f Done all it new_mid now More) (mir refl)
+            (subst⁻¹ (λ it. Follows frame f Done all true it now More) (mid refl)
+              (Follows.arrives (outer now point).0 λ s bytes holds.
+                (outer now point).1 s bytes (related s bytes (implies s bytes holds))))
+      as_follows (Tracks.by_mir moves Next ahead rest) new_mir new_mid More outer inner mir mid
+            implies =
+          Follows.by_mir moves Next ahead λ later next.
+            as_follows (rest later next) (new_mir || moves) new_mid More outer
+              (λ loop. inner (later, next, loop)) (or_implies _ new_mir moves mir) mid implies
+      as_follows (Tracks.by_mid Next steps rest) new_mir _ _ outer inner mir _ implies =
+          Follows.by_mid Next (λ s bytes holds. steps s bytes (implies s bytes holds))
+            (as_follows rest new_mir true Next outer inner mir (λ it. it) λ _ _ holds. holds)
+      as_follows {points} {now} (Tracks.by_loop head first related body) new_mir new_mid More outer
+            inner _ _ implies =
+          as_follows (body now first) new_mir new_mid More
+            (both_embed points head all outer (inner (inl tt)))
+            (λ loop. inner (inr (now, first, loop))) (never_true new_mir) (never_true new_mid)
+            λ s bytes holds. related s bytes (implies s bytes holds)
+      as_follows (Tracks.by_dropping Kept split rest) new_mir new_mid _ outer inner mir mid
+            implies =
+          Follows.by_dropping Kept (λ s bytes holds. split s bytes (implies s bytes holds))
+            (as_follows rest new_mir new_mid Kept outer inner mir mid λ _ _ holds. holds)
+      as_follows (Tracks.by_stopping stops) new_mir _ _ outer inner mir _ implies =
+          Follows.by_stopping λ s bytes holds.
+            as_stops (stops s bytes (implies s bytes holds)) new_mir outer
+              (λ loop. inner (s, bytes, implies s bytes holds, loop)) mir
+
+      as_stops :
+          {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {action : Act f.S}
+          (halts : Halts frame f Done points mir now bytes action) (new_mir : Bool)
+          → Embeds points all
+          → ((loop : LoopAfter halts) → Embeds (head_after halts loop) all)
+          → Implies mir new_mir
+          → Stops frame f Done all new_mir now bytes action
+      as_stops (Halts.returns counted is_done) _ _ _ _ = Stops.returns counted is_done
+      as_stops (Halts.calls moves Ready Back counted ahead goes_on stops rest) new_mir outer inner
+            mir =
+          Stops.calls moves Ready Back counted ahead goes_on stops λ results later back.
+            as_follows (rest results later back) (new_mir || moves) true _ outer
+              (λ loop. inner (results, later, back, loop)) (or_implies _ new_mir moves mir)
+              (λ it. it) λ _ _ holds. holds
+
+    mutual
+      from_head :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (tracks : Tracks frame f Done points mir mid now Holds)
+          → Embeds points all
+          → ((loop : Loop tracks) → Embeds (head_of tracks loop) all)
+          → (loop : Loop tracks) (later : MirState) (point : (head_of tracks loop).At later)
+          → Follows frame f Done all false false later ((head_of tracks loop).Related point)
+      from_head (Tracks.arrives _ _) _ _ never _ _ = absurd never
+      from_head (Tracks.by_mir _ _ _ rest) outer inner it later point =
+          from_head (rest it.0 it.1) outer (λ loop. inner (it.0, it.1, loop)) it.2 later point
+      from_head (Tracks.by_mid _ _ rest) outer inner it later point =
+          from_head rest outer inner it later point
+      from_head {points} (Tracks.by_loop head _ _ body) outer inner (inl _) later point =
+          as_follows (body later point) false false (head.Related point)
+            (both_embed points head all outer (inner (inl tt)))
+            (λ loop. inner (inr (later, point, loop))) (λ it. it) (λ it. it) λ _ _ holds. holds
+      from_head {points} (Tracks.by_loop head _ _ body) outer inner (inr it) later point =
+          from_head (body it.0 it.1) (both_embed points head all outer (inner (inl tt)))
+            (λ loop. inner (inr (it.0, it.1, loop))) it.2 later point
+      from_head (Tracks.by_dropping _ _ rest) outer inner it later point =
+          from_head rest outer inner it later point
+      from_head (Tracks.by_stopping stops) outer inner (s, bytes, holds, it) later point =
+          from_head_after (stops s bytes holds) outer (λ loop. inner (s, bytes, holds, loop)) it
+            later point
+
+      from_head_after :
+          {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {action : Act f.S}
+          (halts : Halts frame f Done points mir now bytes action)
+          → Embeds points all
+          → ((loop : LoopAfter halts) → Embeds (head_after halts loop) all)
+          → (loop : LoopAfter halts) (later : MirState) (point : (head_after halts loop).At later)
+          → Follows frame f Done all false false later ((head_after halts loop).Related point)
+      from_head_after (Halts.returns _ _) _ _ never _ _ = absurd never
+      from_head_after (Halts.calls _ _ _ _ _ _ _ rest) outer inner (results, end, back, it) later
+            point =
+          from_head (rest results end back) outer (λ loop. inner (results, end, back, loop)) it
+            later point
+
+mod _ (scene : Scene) (f : Fun) (start : State (processor_of scene))
+    (Done : State (processor_of scene) → Type 0) (tracked : Tracked scene f start Done)
+    (frame : Frame scene) where
+  -- One way to have made this frame.
+  record Opening : Type 0 where
+    now : State (processor_of scene)
+    cpu : CpuOf scene
+    is_open : tracked.Opens now
+    is_start : now.cpu ≡ frame.start
+    has_opened : HasOpened frame cpu
+    is_valid :
+        IsValid (processor_of scene) scene.host.setting (beside scene (mir_of scene now) cpu 0)
+
+  abbrev Whole : (first : CpuOf scene) → Opening → Type 1
+  Whole first it =
+      Tracks (frame_at scene first frame.base) f Done (no_points f) false false
+        (mir_of scene it.now)
+        (IsFrom (f.enter frame.base (entry_words (frame_at scene first frame.base))) it.cpu.bytes)
+
+  whole : (it : Opening) → Whole frame.start it
+  whole it =
+      subst (λ first. HasOpened (frame_at scene first frame.base) it.cpu → Whole first it)
+        it.is_start
+        (λ opened. tracked.begins it.now frame.base it.cpu it.is_open opened it.is_valid)
+        it.has_opened
+
+  abbrev heads : Points f
+  heads = record {
+    At = λ now.
+        (it : Opening) × (loop : Loop frame f Done (whole it)) × (head_of frame f Done (whole it)
+            loop).At
+          now;
+    Related = λ point. (head_of frame f Done (whole point.0) point.1).Related point.2;
+  }
+
+  has_heads : (it : Opening) (loop : Loop frame f Done (whole it))
+      → Embeds (head_of frame f Done (whole it) loop) heads
+  has_heads it loop _ point = ((it, loop, point), λ _ _ related. related)
+
+  begins : (it : Opening)
+      → Follows frame f Done heads true true
+          (mir_of scene it.now)
+          (IsFrom (f.enter frame.base (entry_words frame)) it.cpu.bytes)
+  begins it =
+      as_follows frame f Done heads (whole it) true true _ (λ _ never. absurd never) (has_heads it)
+        (never_true true) (never_true true) λ _ _ holds. holds
+
+  is_kept : (now : MirState) (point : heads.At now)
+      → Follows frame f Done heads false false now (heads.Related point)
+  is_kept now point =
+      from_head frame f Done heads (whole point.0) (λ _ never. absurd never) (has_heads point.0)
+        point.1 now point.2
+
+pub tracked_is_lowered :
+    (scene : Scene) (f : Fun) (start : State (processor_of scene))
+    (Done : State (processor_of scene) → Type 0)
+    → Tracked scene f start Done
+    → Lowered scene f start Done
+tracked_is_lowered scene f start Done tracked = record {
+  are_orderly = tracked.are_orderly;
+  points = heads scene f start Done tracked;
+  Opens = tracked.Opens;
+  opens = tracked.opens;
+  begins = λ now base cpu is_open opened valid.
+      begins scene f start Done tracked (frame_at scene now.cpu base) (record {
+        now = now;
+        cpu = cpu;
+        is_open = is_open;
+        is_start = refl;
+        has_opened = opened;
+        is_valid = valid;
+      });
+  is_kept = is_kept scene f start Done tracked;
+}

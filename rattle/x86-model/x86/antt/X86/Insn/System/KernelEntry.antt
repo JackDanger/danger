@@ -1,0 +1,286 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Instructions that enter and leave the kernel.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size32Up, bytes as Size-bytes, eqSize32Up}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  deliveryKeepsBuffer, frameFaultsReorder, loadsReorder, narrowTargetCanonical, syscallUnchecked,
+  sysenterCopiesTracker, upperRspFree, v86IretClearsRf, vifIretKeepsTf,
+}
+use X86.Config.Quirk.Quirk.{
+  faultingIretUnblocksNmi, iretReadsStackFirst, refusedIretReads, syscallChecksTarget,
+  sysenterLegacyOnly, sysretKeepsStackSegment,
+}
+use X86.Delivery.Delivery
+use X86.Delivery.EventKind.{Interrupt-syscall, Interrupt-sysenter}
+use X86.Delivery.FredDelivery.{Fred-enter}
+use X86.Delivery.TaskSwitch
+use X86.Delivery.TaskSwitch.{TaskSwitch}
+use X86.Delivery.Tss
+use X86.Init.{
+  Option, [], eqBits, eqNat, false, mulNat, none, some, true, !◌, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌,
+  ◌&&◌, ◌*◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.General.SegmentInstr.{FarAddress, stackSelector}
+use X86.Insn.System.FarTransfer.{
+  callerStack, farOnStack, farReturnFrame, farUnder, readingFrames, returnOnStack, returnReal,
+  returnRealTo, returnSegment, returnWithStack,
+}
+use X86.Insn.System.FlagInstr.{popFlags, restoreFlags}
+use X86.Insn.System.Virtual8086.{Vme-deliver, Vme-entry, Vme-takes, checkFlagAccess, iretToV86}
+use X86.Machine.Memory.{Fence}
+use X86.Sem.Access.{fence, serialize}
+use X86.Sem.Breakpoint.{dropHeldCauses, dropHeldHits, reportDebug}
+use X86.Sem.BusLock.{inTurnLocking, parLocking}
+use X86.Sem.ControlFlow.{narrowSsp, setSsp, setTracker}
+use X86.Sem.Fault.{gpIf, stuckIf, ud, udIf}
+use X86.Sem.Order.{faultsInOrder, inTurn, readingAhead}
+use X86.Sem.Progress.{clearResumeFlag}
+use X86.Sem.Registers.{gpr, setGpr, setRflags, setSystemFlags}
+use X86.Sem.SegmentLoad.{setCode, setSegment}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBool, beforeFault, maybe, modifyRegs, onFault, par, persist, pure, quirk, raiseIf, regs,
+  scratch, shows, showsIf, unlessShown, void, when, whenQuirkIf, whenShown, whenShownIf, ◌>>=◌,
+  ◌>>◌,
+}
+use X86.Sem.ShadowFrame.{enterShadowFast}
+use X86.Sem.ShadowFrame.FarReturn.{iret}
+use X86.Sem.Stack.{checkTarget, clearUpperRsp, jump, stackBits, stackWord}
+use X86.State.Cet.{Tracker}
+use X86.State.Control.{SystemFlags-ofBits}
+use X86.State.Interrupt.{Exception-isNestedPageFault, Interrupt, vector as Interrupt-vector}
+use X86.State.Mode.{
+  Regs-addressWidth, Regs-in64BitMode, Regs-in8086Mode, Regs-inRealMode, Regs-inV86Mode,
+  Regs-ioplSensitive, Regs-shadowActive, Regs-withTracker,
+}
+use X86.State.Regs
+use X86.State.Regs.Gpr.{r11, rcx, rdx, rsp}
+use X86.State.Regs.Seg.{ss}
+use X86.State.Segment
+use X86.State.Segment.{Segment, Selector, Selector-isNull, Selector-plus, ring0, ring3}
+use X86.Std.List
+
+-- A fault on the way to the handler is a fault of the instruction itself.
+unfoldable pub softwareInterrupt : (e : Interrupt) → Sem Unit
+softwareInterrupt e = do
+  unlessShown deliveryKeepsBuffer (fence Fence.drain)
+  reportDebug e
+  dropHeldCauses
+  Delivery.enter e
+
+unfoldable pub execInt : (e : Interrupt) → Sem Unit
+execInt e = do
+  r ← regs
+  readingAhead
+      (if Regs-inV86Mode r && r.cr4.vme then [ void (Vme-entry (Interrupt-vector e)) ] else [])
+      do
+        if (← Vme-takes (Interrupt-vector e))
+            then do dropHeldCauses; Vme-deliver (Interrupt-vector e)
+            else do gpIf (Regs-ioplSensitive r); softwareInterrupt e
+
+unfoldable pub checkFastTarget : (rip : Bits 64) → Sem Unit
+checkFastTarget rip = do when (← quirk syscallChecksTarget) (checkTarget rip)
+
+unfoldable pub syscallLongMode : Sem Unit
+syscallLongMode = do
+  r ← regs
+  let entry = if Regs-in64BitMode r then r.lstar else r.cstar
+  let bad = ! Segmentation.canonical r entry
+  checkFastTarget entry
+  gpIf (bad && ! (← showsIf syscallUnchecked bad))
+  when (stackBits r == 32) (unlessShown upperRspFree clearUpperRsp)
+  setCode (Segment.flatCode64 r.star.kernel ring0) ring0
+  enterShadowFast r
+  setGpr rcx r.rip
+  setGpr r11 (Regs.rflags r)
+  setSegment ss (Segment.flatData (Selector-plus r.star.kernel (1 # 13)) ring0)
+  setRflags (Regs.rflags r &&& ~~~ r.fmask)
+  modifyRegs λ s. record s { rip = entry }
+  setTracker Tracker.waiting
+
+-- Outside long mode APM 3 SYSCALL leaves the shadow stack alone; APM 2 18.7 does not.
+unfoldable pub syscall32 : Sem Unit
+syscall32 = do
+  r ← regs
+  setCode (Segment.flatCode32 r.star.kernel ring0) ring0
+  setGpr rcx r.rip
+  setSegment ss (Segment.flatData (Selector-plus r.star.kernel (1 # 13)) ring0)
+  setSystemFlags λ f. record f { vm = false; ie = false }
+  when r.cr4.cet (maybe (enterShadowFast r))
+  jump (Bits.zext 64 r.star.legacyEntry)
+
+-- SDM 2 SYSCALL contradicts itself on whether FRED needs EFER.SCE.
+unfoldable pub execSyscall : Sem Unit
+execSyscall = do
+  r ← regs
+  when (! r.efer.sce) (if r.cr4.fred then maybe ud else ud)
+  dropHeldHits
+  if r.cr4.fred then Fred-enter Interrupt-syscall
+      else if r.efer.lma then syscallLongMode
+      else syscall32
+
+unfoldable pub sysenterWithoutFred : Sem Unit
+sysenterWithoutFred = do
+  r ← regs
+  let cs = record r.sysenter.cs { rpl = ring0 }
+  udIf (r.efer.lma && (← quirk sysenterLegacyOnly))
+  gpIf (Selector-isNull cs || Regs-inRealMode r)
+  dropHeldHits
+  setSystemFlags λ f. record f { vm = false; ie = false }
+  setCode (if r.efer.lma then Segment.flatCode64 cs ring0 else Segment.flatCode32 cs ring0) ring0
+  enterShadowFast r
+  let width = Regs-addressWidth (← regs)
+  jump (Size32Up-wrap width r.sysenter.rip)
+  whenShownIf sysenterCopiesTracker (Regs-inV86Mode r)
+      (modifyRegs λ x. Regs-withTracker x r.cet.user.tracker)
+  setTracker Tracker.waiting
+  setSegment ss (Segment.flatData (Selector-plus cs (1 # 13)) ring0)
+  setGpr rsp (Size32Up-wrap width r.sysenter.rsp)
+
+unfoldable pub execSysenter : Sem Unit
+execSysenter = do if (← regs).cr4.fred then Fred-enter Interrupt-sysenter else sysenterWithoutFred
+
+unfoldable pub returnTarget : (size : Size32Up) → Sem (Bits 64)
+returnTarget size = do let rip = Size32Up-wrap size (← gpr rcx); checkFastTarget rip; pure rip
+
+-- User code of either width; the 64-bit selector is two entries after `first`.
+unfoldable pub setUserCode : (first : Selector) (size : Size32Up) → Sem Unit
+setUserCode first size = do
+  dropHeldHits
+  setCode
+      (if size == Size32Up.b64
+        then Segment.flatCode64 (Selector-plus first (2 # 13)) ring3
+        else Segment.flatCode32 first ring3)
+      ring3
+  r ← regs
+  when (Regs-shadowActive r) (setSsp (Table.get r.cet.plSsp ring3))
+  narrowSsp
+
+unfoldable pub execSysret : (size : Size32Up) → Sem Unit
+execSysret size = do
+  r ← regs
+  let stack = Selector-plus r.star.user (1 # 13)
+  gpIf (Regs-inRealMode r)
+  rip ← returnTarget size
+  setUserCode r.star.user size
+  setSegment ss (
+      if (← quirk sysretKeepsStackSegment)
+      then record r.ss { selector = stack }
+      else Segment.flatData (record stack { rpl = ring3 }) ring3)
+  if Regs-in64BitMode r
+      then setRflags (Table.get r.gpr r11)
+      else setSystemFlags λ f. record f { ie = true }
+  setSystemFlags λ f. record f { rf = false; vm = false }
+  modifyRegs λ s. record s { rip = rip }
+
+-- A return to 32-bit code may check the whole of both registers.
+unfoldable pub execSysexit : (size : Size32Up) → Sem Unit
+execSysexit size = do
+  r ← regs
+  let canonical = List.all [ rcx, rdx ] λ g. Segmentation.canonical r (Table.get r.gpr g)
+  gpIf (Selector-isNull r.sysenter.cs || Regs-inRealMode r)
+  gpIf (size == Size32Up.b64 && ! canonical)
+  gpIf (← showsIf narrowTargetCanonical (! canonical && r.efer.lma))
+  setUserCode (Selector-plus r.sysenter.cs (2 # 13)) size
+  setSegment ss (Segment.flatData (Selector-plus (← regs).cs.selector (1 # 13)) ring3)
+  setGpr rsp (Size32Up-wrap size (Table.get r.gpr rcx))
+  jump (Size32Up-wrap size (Table.get r.gpr rdx))
+
+-- An IRET that then faults may leave NMIs blocked, except with `faultingIretUnblocksNmi`.
+unfoldable pub unblockNmi : Sem Unit
+unblockNmi = do
+  evenIfFaulting ←
+      if (← regs).nmiBlocked && ! (← quirk faultingIretUnblocksNmi) then anyBool else pure true
+  if evenIfFaulting
+      then persist (λ r. record r { nmiBlocked = false })
+      else modifyRegs λ r. record r { nmiBlocked = false }
+
+-- The code segment and stack to return to. 64-bit code always restores a stack.
+unfoldable pub iretFrame : (size : Size) → Sem (Segment × Option FarAddress)
+iretFrame size = do
+  if Regs-in64BitMode (← regs)
+      then parLocking (do returnSegment (← stackSelector size (Size-bytes size)))
+          (do pure (some (← farOnStack frameFaultsReorder size (3 * Size-bytes size))))
+      else farReturnFrame iret size (3 * Size-bytes size)
+
+unfoldable pub interruptedStack : (size : Size) (cs : Selector) → Sem (Option FarAddress)
+interruptedStack size cs = do
+  if Regs-in64BitMode (← regs)
+      then do pure (some (← farOnStack frameFaultsReorder size (3 * Size-bytes size)))
+      else callerStack iret size (3 * Size-bytes size) cs
+
+unfoldable pub iretProtected : (size : Size) → Sem Unit
+iretProtected size = do
+  let flagsAndRip = par (stackWord size (2 * Size-bytes size)) (stackWord size 0)
+  let free = parLocking flagsAndRip (iretFrame size)
+  let ordered = do
+    (popped, target) ←
+        inTurn frameFaultsReorder (stackWord size (2 * Size-bytes size))
+          (farUnder loadsReorder frameFaultsReorder size 0)
+    let stack = interruptedStack size target.selector
+    let code = returnSegment target.selector
+    rest ←
+        if (← quirk iretReadsStackFirst)
+        then do (outer, cs) ← inTurnLocking frameFaultsReorder stack code; pure (cs, outer)
+        else inTurnLocking frameFaultsReorder code stack
+    pure ((popped, target.offset), rest)
+  ((rflags, rip), (cs, outer)) ←
+      if (← shows frameFaultsReorder) then free else faultsInOrder free ordered
+  restoreFlags size rflags
+  elim outer [
+    | some stack ↦ returnWithStack iret cs rip stack
+    | none ↦ returnOnStack iret cs rip (3 * Size-bytes size)
+  ]
+
+-- The frame may fault first. In virtual-8086 mode APM 3 IRET clears RF and the SDM loads it. In
+-- that mode a CS limit below FFFFH, which only VMRUN loads, is not modelled under CR4.VME.
+unfoldable pub iret8086 : (size : Size) → Sem Unit
+iret8086 size = do
+  let flags = stackWord size (2 * Size-bytes size)
+  let frame = inTurn frameFaultsReorder flags (farOnStack frameFaultsReorder size 0)
+  r ← regs
+  whenShown frameFaultsReorder (void (par flags (scratch (returnReal size 0))))
+  beforeFault (checkFlagAccess size) (whenQuirkIf refusedIretReads r.cr4.vme (void frame))
+  whenShown frameFaultsReorder (scratch do popFlags vifIretKeepsTf size (← flags))
+  (popped, target) ← frame
+  popFlags vifIretKeepsTf size popped
+  stuckIf (Regs-inV86Mode r && r.cr4.vme && Bits.ult r.cs.limit (0xFFFF # 32))
+  whenShownIf v86IretClearsRf (Regs-inV86Mode r) clearResumeFlag
+  if (← shows frameFaultsReorder)
+      then returnReal size (3 * Size-bytes size)
+      else returnRealTo (3 * Size-bytes size) target
+
+unfoldable pub iretTask : Sem Unit
+iretTask = do
+  gpIf (← regs).efer.lma
+  setSystemFlags λ f. record f { nt = false }
+  TaskSwitch.run TaskSwitch.resume (← Tss.readSelector (← Tss.current) 0)
+
+-- The popped flags may select virtual-8086 mode. After a fault it is a protected-mode frame.
+unfoldable pub iretFromCpl0 : (size : Size) → Sem Unit
+iretFromCpl0 size = do
+  flags ←
+      onFault (stackWord size (2 * Size-bytes size))
+        λ e. do raiseIf (Exception-isNestedPageFault e) e; pure (0 # 64)
+  if ! (SystemFlags-ofBits flags).vm
+      then iretProtected size
+      else do iretToV86 (SystemFlags-ofBits flags); setRflags flags
+
+unfoldable pub execIret : (size : Size) → Sem Unit
+execIret size = do
+  unblockNmi
+  r ← regs
+  -- A 64-bit frame is read in any order already.
+  let early =
+      readingFrames size
+        (if Regs-in64BitMode r then [] else List.map (◌* Size-bytes size) [ 1, 3, 4 ])
+  if Regs-in8086Mode r then iret8086 size
+      else if r.systemFlags.nt then iretTask
+      else if r.cpl == ring0 && ! r.efer.lma then early (iretFromCpl0 size)
+      else early (iretProtected size)
+  serialize

@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls that stand for a release store, the thread's offset, or nothing.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.ids.types use FnId
+from Rattle.o3_bytes.specs.Behaves use LineBehaves
+from Rattle.o3_bytes.specs.Lines use Line, place_in
+from Rattle.o3_emission.specs.Internal.Holds use Does
+from Rattle.o3_emission.specs.Internal.Setup use
+    CodeAt, Setup, ShownAt, address_at, frame, layout, measure, thread_register
+from Rattle.o3_emission.specs.Lemmas.Calls.InLine.Acting use
+    Acts, ActsFor, IsMatched, Resumed, Sees, acting_does
+from Rattle.o3_emission.specs.Lemmas.Calls.InLine.Rows use store_from, stores
+from Rattle.o3_emission.specs.Lemmas.Calls.InLine.Syncing use is_at_atomic, resumes
+from Rattle.o3_emission.specs.Lemmas.Positions use
+    BehavesAt, line_behaves, lowers_rsp, next_position
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_emission.specs.Lemmas.Showing use shown_with_bytes
+from Rattle.o3_emission.specs.Lemmas.Standing use
+    Flows, flows_need_no_switch, item_sets, sets_nothing
+from Rattle.o3_emission.specs.Lemmas.Stepping use runs_copy, runs_pause
+from Rattle.o3_emission.specs.Rewritten use
+    Matches, called_by, calling, instruction, is_in_line, move, position, register, spelling,
+    transfer, width_for
+from Rattle.o3_interface.specs.Boundary use HasWaited
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Names use
+    Action, Callee, atomic, barrier, is_jump, is_trap, release_store, thread_offset, to_symbol
+from Rattle.wide_low.specs.Meaning use word_in
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places, gpr
+from Rattle.wide_run.specs.Run use AreBytes
+from Rattle.wide_x64_low.specs.Low use LowEnd, LowInst, Regs
+from Rattle.x64.specs.Places use rax, rdi, rsi
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst as Machine, Rm
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use Item_at, Sends, call_item
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLemmas.Processor use IsWellFormed, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], append-nil, map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub data IsSpecial : Action → Type 0 where
+  stores_word : (size : ℕ) → IsSpecial (atomic release_store size)
+  finds_offset : IsSpecial thread_offset
+  waits : IsSpecial barrier
+
+is_special :
+    (action : Action) → is_jump action ≡ false → is_in_line action ≡ false → IsSpecial action
+is_special (atomic release_store size) _ _ = stores_word size
+is_special (atomic _ _) _ never = absurd (false≢true (sym never))
+is_special thread_offset _ _ = finds_offset
+is_special barrier _ _ = waits
+is_special _ never _ = absurd (false≢true (sym never))
+
+is_no_trap : (action : Action) → is_jump action ≡ false → is_trap action ≡ false
+is_no_trap (to_symbol _) never = absurd (false≢true (sym never))
+is_no_trap _ _ = refl
+
+mod _ (it : Setup) (callee : Callee) (places : Places) (registers : Regs) (core : Core)
+    (sees : Sees it registers core) (start : ℕ) where
+  abbrev ActsAs : Action → (lines : ℕ) → Type 0
+  ActsAs action lines =
+      Acts it callee action (map (word_in registers registers.outs) places.params) places.results
+        (it.address start) (it.address (start + lines)) core
+
+  first_behaves : (line : Line)
+      → BehavesAt it (start + 0) line
+      → LineBehaves it.x86.machine it.x86.setting.image it.address it.label
+          (place_in it.linked it.pool)
+          (it.address start)
+          (it.address (start + 1))
+          line
+  first_behaves line =
+      subst₂
+        (λ from to.
+          LineBehaves it.x86.machine it.x86.setting.image it.address it.label
+            (place_in it.linked it.pool) (it.address from) (it.address to) line)
+        omega omega
+
+  -- Only what other threads may write has changed.
+  resumed_after_waiting :
+      {here next : ℕ} {words results : List ℕ} {before after later : Cpu Registers}
+      → places.results ≡ []
+      → ShownAt it here core before
+      → HasWaited (frame it) callee words before results after []
+      → AreBytes after.bytes
+      → ShownAt it next (set_mem core after.bytes) later
+      → Resumed it core places.results results after.bytes next later
+  resumed_after_waiting {after = after} results shown waited are_bytes there = record {
+    last = set_mem core after.bytes;
+    is_shown = there;
+    has_bytes = refl;
+    fits = (sees.fits.0, sees.fits.1, are_bytes);
+    registers = λ _ _. refl;
+    only_results = inr (results, refl);
+    vectors = (refl, refl);
+    keeps_spills =
+        λ address from spill. waited.keeps_frame address from spill ∙ shown.bytes address;
+    has_results = waited.has_results ∙ rw results refl;
+  }
+
+  acts : {action : Action} (is_tail pauses : Bool)
+      → IsSpecial action
+      → Matches action callee places
+      → ((k : ℕ) (line : Line)
+          → get_elem? (transfer is_tail pauses action) k ≡ some line
+          → BehavesAt it (start + k) line)
+      → ActsAs action (length (transfer false pauses action))
+  acts _ _ (stores_word size) (is_width, _, params, results) behaves =
+      let words = map (word_in registers registers.outs) places.params in
+      let accesses =
+        stores (width_for size) words core sees.fits (rw params (sees.gprs rdi omega omega))
+          (rw params (sees.gprs rsi omega omega)) in
+      let line = instruction (store_from (width_for size) rsi) in
+      let syncs = (first_behaves line (behaves 0 line refl)).1 in
+      subst₂
+        (λ bytes where_.
+          Acts it callee (atomic release_store bytes) words where_ (it.address start)
+            (it.address (start + 1)) core)
+        is_width (sym results)
+        (record {
+          stays = refl;
+          out = λ _ _ _ _ shown. Runs.arrives (shown.bytes,
+              is_at_atomic it callee _ accesses syncs shown,
+              resumes it callee _ accesses syncs shown core (λ _ _. refl) (inr (refl, refl))
+                (refl, refl) refl);
+        })
+  acts _ _ finds_offset (_, results) behaves = record {
+    stays = refl;
+    out = λ _ _ _ _ shown. Runs.arrives (shown.bytes, tt,
+        λ _ after readable writable waited are_bytes.
+          let line = move rax (Rm.Reg (register thread_register)) in
+          let seen = set_mem core after.bytes in
+          let fits : IsWellFormed seen = (sees.fits.0, sees.fits.1, are_bytes) in
+          runs_then
+            (runs_copy it readable writable _ _ 0 seen after fits
+              (shown_with_bytes it shown after waited.same_registers) rax thread_register
+              (first_behaves line (behaves 0 line refl)).0)
+            λ _ _ _ (_, there). Runs.arrives (record {
+              last = set_gpr seen rax (core.gpr thread_register);
+              is_shown = there;
+              has_bytes = refl;
+              fits = IsWellFormed-set_gpr seen rax _ fits (sees.fits.0 thread_register);
+              registers = update_other core.gpr rax _;
+              only_results = inl results;
+              vectors = (refl, refl);
+              keeps_spills =
+                  λ address from spill. waited.keeps_frame address from spill ∙ shown.bytes address;
+              has_results =
+                  waited.has_results
+                  ∙ rw results (
+                      ap (λ word. [ word ])
+                        (sym (update_same core.gpr rax _ ∙ sees.thread_pointer)));
+            }));
+  }
+  acts _ false waits (_, results) _ =
+      let same : start + 0 ≡ start = omega in
+      record {
+        stays = refl;
+        out = λ _ _ _ _ shown. Runs.arrives (shown.bytes, tt,
+            λ _ after _ _ waited are_bytes. Runs.arrives (
+              resumed_after_waiting results shown waited are_bytes
+                (rw same (shown_with_bytes it shown after waited.same_registers))));
+      }
+  acts _ true waits (_, results) behaves = record {
+    stays = refl;
+    out = λ _ _ _ _ shown. Runs.arrives (shown.bytes, tt,
+        λ _ after readable writable waited are_bytes.
+          let line = instruction Machine.Pause in
+          runs_then
+            (runs_pause it readable writable _ _ 0 (set_mem core after.bytes) after
+              (sees.fits.0, sees.fits.1, are_bytes)
+              (shown_with_bytes it shown after waited.same_registers)
+              (first_behaves line (behaves 0 line refl)).0)
+            λ _ _ _ (_, there).
+              Runs.arrives (resumed_after_waiting results shown waited are_bytes there));
+  }
+
+abbrev action_of : Setup → FnId → Action
+action_of it callee = (it.names.callee callee.id).action
+
+abbrev transfer_to : Setup → FnId → (is_tail : Bool) → List Line
+transfer_to it callee is_tail =
+    transfer is_tail (it.rewritten.pauses callee.id) (action_of it callee)
+
+mod _ (it : Setup) (i : ℕ) (callee : FnId) (stays : is_jump (action_of it callee) ≡ false)
+    (is_tail : Bool) (own : Item) (item : Item_at it.items i own)
+    (calls : called_by own ≡ some callee.id)
+    (spelled : spelling it.rewritten i own
+      ≡ calling it.names it.rewritten.pauses is_tail callee.id) where
+  special : IsSpecial (action_of it callee)
+  special = is_special _ stays (it.rewritten.calls_out i callee.id own item calls)
+
+  mod _ (matched : IsMatched it callee) where
+    behaves : (k : ℕ) (line : Line)
+        → get_elem? (transfer_to it callee is_tail) k ≡ some line
+        → BehavesAt it (position it.rewritten i + k) line
+    behaves k line listed =
+        line_behaves it i k own line item (ap (λ lines. get_elem? lines k) spelled ∙ listed)
+
+    item_acts : (registers : Regs) (core : Core)
+        → Sees it registers core
+        → ActsFor it callee registers
+            (address_at it i)
+            (it.address (position it.rewritten i + length (transfer_to it callee false)))
+            core
+    item_acts registers core sees =
+        acts it _ _ registers core sees _ is_tail _ special matched behaves
+
+mod _ (it : Setup) {i rank : ℕ} {callee : FnId}
+    (stays : is_jump (it.names.callee callee.id).action ≡ false) where
+  -- Code in line neither checks the stack nor moves its pointer.
+  only_calls :
+      Flows it i (suc i)
+      → spelling it.rewritten i (Item.Call callee)
+        ≡ calling it.names it.rewritten.pauses false callee.id
+  only_calls flowing =
+      rw (is_no_trap _ stays, stays, flows_need_no_switch _ _ _ flowing.0) (append-nil _)
+
+  by_call : (own : Item) → called_by own ≡ some callee.id → item_sets it own ≡ false
+  by_call (Item.Inst (Machine.Op _ _)) never = absurd (none-ne-some _ never)
+  by_call _ _ = refl
+
+  does_at : {lines : List LowInst} {end : LowEnd} (own : Item)
+      → Item_at it.items i own
+      → called_by own ≡ some callee.id
+      → Flows it i (suc i)
+      → spelling it.rewritten i own ≡ calling it.names it.rewritten.pauses false callee.id
+      → lowers_rsp own ≡ false
+      → Sends (layout it) (it.places callee.id)
+      → (rest : CodeAt it (suc i) lines end) → measure it (suc i) rest < rank
+      → Does it i (Inst.Call callee ∷ lines) end rank
+  does_at own item calls flowing spelled keeps sends rest falls =
+      acting_does it {i = i} rest falls
+        (λ _. (flowing, sets_nothing it i own item (by_call own calls)))
+        λ registers core matched sees.
+          subst⁻¹ (λ next. ActsFor it callee registers (address_at it i) (it.address next) core)
+            (next_position it i own item (inl keeps)
+              ∙ ap (λ lines. position it.rewritten i + length lines) spelled)
+            (item_acts it i callee stays false own item calls spelled matched registers core sees)
+
+  pub special_does : {lines : List LowInst} {end : LowEnd} (via : Bool)
+      → Item_at it.items i (call_item via callee)
+      → Sends (layout it) (it.places callee.id)
+      → (rest : CodeAt it (suc i) lines end) → measure it (suc i) rest < rank
+      → Does it i (Inst.Call callee ∷ lines) end rank
+  special_does true item =
+      let flowing = (it.rewritten.fits i _ item).0 stays in
+      does_at _ item refl flowing (only_calls flowing) refl
+  special_does false item =
+      let flowing = (it.rewritten.fits i _ item).0 stays in
+      does_at _ item refl flowing (only_calls flowing) refl

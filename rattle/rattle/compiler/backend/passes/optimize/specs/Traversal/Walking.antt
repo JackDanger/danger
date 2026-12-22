@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the traversals do, in terms of what their callbacks do.
+--
+-- A callback may number things as it goes, so what it promises depends on how it ends up. A *world*
+-- is a guess at that. Any world that fits a later state fits the earlier ones too.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_optimizer.specs.Traversal.Writing use Writes, new_cond, new_switch
+from Rattle.mir_optimizer.types use walk-Branch as Branch, writer-Writer as Writer
+from RattleDenotation.Coroutine use append
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, BulkOp, FunctionRef, Local, Operand, Place, Rvalue, Statement, Ty,
+    VectorOp, abort, arm, assign, block, bulk, call, exit, label, loop, otherwise, read_constant,
+    return, skip, store, switch, unreachable, vector, with_storage, with_witness, works_on_lanes,
+    ◌⨾◌
+from RattleMirOptimizer.Matching use Matching, Pairs, SameCallee, SamePlace, SameRvalue
+from RattleMirOptimizer.Vectors use SameVector
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Same : {A : Type 0} → A → A → Type 0
+Same a b = a ≡ b
+
+pub record Worlds (State : Type 0) : Type 1 where
+  pub World : Type 0
+  pub Fits : World → State → Type 0
+
+abbrev pub no_worlds : (State : Type 0) → Worlds State
+no_worlds _ = record { World = ⊥; Fits = λ _ _. ⊤ }
+
+abbrev pub Shows :
+    {State : Type 0} (worlds : Worlds State) (old new : State) → (worlds.World → Type 0) → Type 0
+Shows worlds old new P = (w : worlds.World) → worlds.Fits w new → worlds.Fits w old × P w
+
+abbrev pub Wrote : (old new : Writer) → (Body → Type 0) → Type 0
+Wrote old new P = (written : Body) × Writes old new written × P written
+
+pub record Maps (State : Type 0) : Type 1 where
+  pub worlds : Worlds State
+  pub matching : worlds.World → Matching
+  pub Locals : worlds.World → Local → Local → Type 0
+
+-- Any other faults.
+abbrev pub is_lanewise : VectorOp → Bool
+is_lanewise (VectorOp.each_lane lane) = works_on_lanes lane
+is_lanewise (VectorOp.all_ones_if test) = works_on_lanes test
+is_lanewise _ = true
+
+abbrev pub IsLanewise : VectorOp → Type 0
+IsLanewise operation = is_lanewise operation ≡ true
+
+-- What `map_leaf` writes.
+pub data MapsLeaf (m : Matching) (Locals : Local → Local → Type 0) : Statement → Body → Type 0 where
+  maps_assign : {x y : Local} {e e' : Rvalue}
+      → Locals x y
+      → SameRvalue m e e'
+      → MapsLeaf m Locals (assign x e) (assign y e' ⨾ skip)
+  maps_store : {p q : Place} {a b : Operand}
+      → SamePlace m p q
+      → m.Operands a b
+      → MapsLeaf m Locals (store p a) (store q b ⨾ skip)
+  maps_vector : {x y : Local} {old new : VectorOp}
+      → Locals x y
+      → IsLanewise old
+      → SameVector m.Operands (SameRvalue m) old new
+      → MapsLeaf m Locals (vector x old) (vector y new ⨾ skip)
+  maps_bulk : {x y : Local} {op : BulkOp} {olds news : List Operand}
+      → Locals x y
+      → Pairs m.Operands olds news
+      → MapsLeaf m Locals (bulk x op olds) (bulk y op news ⨾ skip)
+  maps_call : {x y : Local} {old new : FunctionRef} {olds news : List Operand}
+      → Locals x y
+      → SameCallee m old new
+      → Pairs m.Operands olds news
+      → MapsLeaf m Locals (call x old olds) (call y new news ⨾ skip)
+  maps_return : {a b : Operand} → m.Operands a b → MapsLeaf m Locals (return a) (return b ⨾ skip)
+  maps_exit : {levels : ℕ} → MapsLeaf m Locals (exit levels) (exit levels ⨾ skip)
+  maps_abort : {kind : AbortKind} → MapsLeaf m Locals (abort kind) (abort kind ⨾ skip)
+  maps_unreachable : MapsLeaf m Locals unreachable (unreachable ⨾ skip)
+  maps_label : {number : ℕ} → MapsLeaf m Locals (label number) skip
+
+abbrev pub IsBranch : Statement → Type 0
+IsBranch (Statement.cond _ _ _) = ⊤
+IsBranch (switch _ _) = ⊤
+IsBranch _ = ⊥
+
+-- The statements that `rewrite` goes into.
+abbrev pub HoldsBodies : Statement → Type 0
+HoldsBodies (block _) = ⊤
+HoldsBodies (loop _) = ⊤
+HoldsBodies (with_storage _ _ _) = ⊤
+HoldsBodies it = IsBranch it
+
+pub data IsBranchOf : Statement → Branch → Type 0 where
+  cond_branch : (it : Branch) (on_true on_false : Packed)
+      → IsBranchOf
+          (Statement.cond (operand_of it.test) (body_of on_true) (body_of on_false))
+          (record { test = it.test; on_true = Some on_true; keyed = []; otherwise = Some on_false })
+  switch_branch : (it : Branch) (last : Packed)
+      → IsBranchOf
+          (switch (operand_of it.test) (arms_with body_of it.keyed last))
+          (record { test = it.test; on_true = None; keyed = it.keyed; otherwise = Some last })
+
+abbrev pub first_arm : Branch → Option Arm
+first_arm record { on_true = Some body; .. } = Some (record { keys = [ 1 ]; body = body })
+first_arm record { keyed = first ∷ _; .. } = Some first
+first_arm record { otherwise = Some body; .. } = Some (record { keys = []; body = body })
+first_arm _ = None
+
+abbrev pub other_arms : Branch → Branch
+other_arms it = elim it.on_true [
+  | Some _ ↦ record it { on_true = None }
+  | None ↦ elim it.keyed [
+    | _ ∷ rest ↦ record it { keyed = rest }
+    | [] ↦ record it { otherwise = None }
+  ]
+]
+
+mod _ (P : Statement → Type 0) where
+  abbrev mutual
+    pub Everywhere : Body → Type 0
+    Everywhere skip = ⊤
+    Everywhere (first ⨾ rest) = P first × Within first × Everywhere rest
+
+    pub Within : Statement → Type 0
+    Within (block body) = Everywhere body
+    Within (loop body) = Everywhere body
+    Within (with_storage _ _ body) = Everywhere body
+    Within (with_witness _ _ _ _ body) = Everywhere body
+    Within (Statement.cond _ on_true on_false) = Everywhere on_true × Everywhere on_false
+    Within (switch _ arms) = InEachArm arms
+    Within _ = ⊤
+
+    pub InEachArm : Arms → Type 0
+    InEachArm (arm _ body rest) = Everywhere body × InEachArm rest
+    InEachArm (otherwise body) = Everywhere body
+
+pub record Visits (State : Type 0) : Type 1 where
+  pub worlds : Worlds State
+  pub Seen : worlds.World → Statement → Type 0
+
+-- What a visitor keeps true, given a fact about each statement.
+pub record Carries (State : Type 0) : Type 1 where
+  pub worlds : Worlds State
+  pub Given : worlds.World → Statement → Type 0
+
+abbrev pub carries_nothing : (State : Type 0) → Carries State
+carries_nothing State = record { worlds = no_worlds State; Given = λ _ _. ⊤ }
+
+abbrev pub Keeps :
+    {State : Type 0} (worlds : Worlds State) (old new : State) → (worlds.World → Type 0) → Type 0
+Keeps worlds old new P = (w : worlds.World) → P w → worlds.Fits w old → worlds.Fits w new
+
+-- The statements that a `Rewriter` is shown, inside this many blocks and loops.
+abbrev pub IsLeaf : (depth : ℕ) → Statement → Type 0
+IsLeaf depth (exit levels) = levels < depth
+IsLeaf _ (vector _ operation) = IsLanewise operation
+IsLeaf _ (read_constant _ _ _ _) = ⊥
+IsLeaf _ (with_witness _ _ _ _ _) = ⊥
+IsLeaf _ (with_storage _ _ _) = ⊥
+IsLeaf _ (Statement.cond _ _ _) = ⊥
+IsLeaf _ (switch _ _) = ⊥
+IsLeaf _ (block _) = ⊥
+IsLeaf _ (loop _) = ⊥
+IsLeaf _ _ = ⊤
+
+pub record Rules : Type 1 where
+  pub Leaf : (depth : ℕ) → Statement → Body → Type 0
+  pub Test : Operand → Operand → Type 0
+  pub Storage : Local → Ty → (first : Body) → Local × Written → Type 0
+
+abbrev pub new_storage : Local × Written → Body → Body
+new_storage it body = with_storage it.0 (ty_of it.1) body ⨾ skip
+
+-- What `rewrite` writes.
+mutual
+  pub data Rewrites (rules : Rules) : (depth : ℕ) (old new : Body) → Type 0 where
+    rewrite_nothing : {depth : ℕ} → Rewrites rules depth skip skip
+    rewrite_next : {depth : ℕ} {s : Statement} {written old new : Body}
+        → RewritesStatement rules depth s written
+        → Rewrites rules depth old new
+        → Rewrites rules depth (s ⨾ old) (append written new)
+
+  pub data RewritesStatement (rules : Rules) : (depth : ℕ) → Statement → Body → Type 0 where
+    rewrite_leaf : {depth : ℕ} {s : Statement} {written : Body}
+        → IsLeaf depth s
+        → rules.Leaf depth s written
+        → RewritesStatement rules depth s written
+    rewrite_block : {depth : ℕ} {old new : Body}
+        → Rewrites rules (suc depth) old new
+        → RewritesStatement rules depth (block old) (block new ⨾ skip)
+    rewrite_loop : {depth : ℕ} {old new : Body}
+        → Rewrites rules (suc depth) old new
+        → RewritesStatement rules depth (loop old) (loop new ⨾ skip)
+    rewrite_storage :
+        {depth : ℕ} {x : Local} {ty : Ty} {before old new : Body} {kept : Local × Written}
+        → rules.Storage x ty before kept
+        → Rewrites rules depth old new
+        → RewritesStatement rules depth
+            (with_storage x ty old)
+            (new_storage kept (append before new))
+    rewrite_cond : {depth : ℕ} {a b : Operand} {old new old' new' : Body}
+        → rules.Test a b
+        → Rewrites rules depth old new
+        → Rewrites rules depth old' new'
+        → RewritesStatement rules depth (Statement.cond a old old') (new_cond b new new')
+    rewrite_switch : {depth : ℕ} {a b : Operand} {old new : Arms}
+        → rules.Test a b
+        → RewritesArms rules depth old new
+        → RewritesStatement rules depth (switch a old) (new_switch b new)
+
+  pub data RewritesArms (rules : Rules) : (depth : ℕ) (old new : Arms) → Type 0 where
+    rewrite_arm : {depth : ℕ} {keys : List ℕ} {old new : Body} {olds news : Arms}
+        → Rewrites rules depth old new
+        → RewritesArms rules depth olds news
+        → RewritesArms rules depth (arm keys old olds) (arm keys new news)
+    rewrite_otherwise : {depth : ℕ} {old new : Body}
+        → Rewrites rules depth old new
+        → RewritesArms rules depth (otherwise old) (otherwise new)
+
+pub record Rewriting (State : Type 0) : Type 1 where
+  pub worlds : Worlds State
+  pub rules : worlds.World → Rules

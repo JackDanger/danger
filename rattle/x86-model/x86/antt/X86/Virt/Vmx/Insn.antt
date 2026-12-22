@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The VMX instructions outside a guest. SDM 3C 27.11, 29.1, 33 and 35.5.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, CpuModel-canonical}
+use X86.Config.Vmx.{Vmcs}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqBool, eqNat, eqOption, false, mulNat, none, some,
+  subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{locateMem, locateRun, readMem}
+use X86.Insn.System.Invalidate.{invalidate}
+use X86.Insn.System.Privileged.{readNative}
+use X86.Insn.System.VirtualMachine.{VmxOp-require}
+use X86.Machine.Guest.TlbFlush
+use X86.Machine.PageEntry
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Msr.IntelMsr
+use X86.Msr.Masks.{CpuModel-aligned, bitsAt, everyBit}
+use X86.Msr.PlatformMsr
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{
+  AllowedBits-admits, CpuModel-acceptsEptPointer, EptCapability-inveptKinds,
+  EptCapability-invvpidKinds,
+}
+use X86.Sem.Access.{load, store}
+use X86.Sem.Fault.{gpIf, stuckIf, stuckUnless}
+use X86.Sem.Registers.{setMonitored, setOnlyFlag, writeApic}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, cpu, regs, showsIf, startRegs, stuck, when, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Cr0-toBits, Cr4-toBits, Flag}
+use X86.State.Regs.{Gpr, InterruptShadow, eqInterruptShadow}
+use X86.State.Translation.{AccessKind, TlbOp}
+use X86.State.Translation.TlbOp.{flush, invept}
+use X86.State.Virt.{VirtMode}
+use X86.State.Virt.VirtMode.{bare, vmxRoot}
+use X86.State.Vmcs
+use X86.State.Vmcs.{instructionError}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxState.{VmxRoot}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{Address}
+use X86.Syntax.System.{VmxOp}
+use X86.Syntax.System.VmxOp.{
+  enclv, invept, invvpid, seamcall, seamops, seamret, vmcall, vmclear, vmfunc, vmlaunch, vmptrld,
+  vmptrst, vmread, vmresume, vmwrite, vmxoff, vmxon,
+}
+use X86.Virt.Common.{Virt-forgetPast, Virt-setMode}
+use X86.Virt.ControlMemory.{
+  Virt-checkLeases, Virt-lease, Virt-loadPhysical, Virt-misusedIf, Virt-release, Virt-renew,
+  Virt-setLeases, Virt-storePhysical,
+}
+use X86.Virt.Vmx.CheckHost.{Vmcs-entryError}
+use X86.Virt.Vmx.Entry.{VmxGuest-enter, VmxGuest-ofRoot}
+use X86.Virt.Vmx.Field.{
+  VmxRoot-activated, VmxRoot-hold, VmxRoot-image, VmxRoot-occupyFrom, VmxRoot-readField,
+  VmxRoot-vmFailInvalid, VmxRoot-vmSucceed, VmxRoot-writeField,
+}
+use X86.Virt.Vmx.Format.{
+  VmxError-afterMovSs, VmxError-alreadyOn, VmxError-badInvalidation, VmxError-callInRoot,
+  VmxError-clearBadAddress, VmxError-clearOwnRegion, VmxError-loadBadAddress,
+  VmxError-loadOwnRegion, VmxError-notClear, VmxError-notLaunched, VmxError-wrongRevision,
+}
+
+unfoldable pub VmxRoot-update : (x : VmxRoot) (a : PAddr) (v : Vmcs) → Sem Unit
+VmxRoot-update x a v = Virt-setMode (vmxRoot (VmxRoot-hold x a v))
+
+unfoldable pub VmxRoot-withCurrent : (x : VmxRoot) (m : PAddr → Vmcs → Sem Unit) → Sem Unit
+VmxRoot-withCurrent x m = elim (List.find? (λ y. some y.0 == x.current) x.active) [
+  | some c ↦ m c.0 c.1
+  | none ↦ VmxRoot-vmFailInvalid
+]
+
+unfoldable pub VmxRoot-vmFail : (x : VmxRoot) (error : Nat) → Sem Unit
+VmxRoot-vmFail x error = VmxRoot-withCurrent x λ a v. do
+  VmxRoot-update x a (Vmcs.set v instructionError (Bits.ofNat 64 error))
+  setOnlyFlag Flag.zf true
+
+unfoldable pub VmxRoot-withPage :
+    (x : VmxRoot) (pointer : Address) (badAddress ownRegion : Nat) (m : PAddr → Sem Unit) → Sem Unit
+VmxRoot-withPage x pointer badAddress ownRegion m = do
+  page ← readMem Size.b64 pointer
+  if ! CpuModel-aligned (← cpu) 12 page then VmxRoot-vmFail x badAddress
+      else if Bits.toNat page == x.region then VmxRoot-vmFail x ownRegion
+      else m (Bits.toNat page)
+
+unfoldable pub VmxRoot-execVmclear : (x : VmxRoot) (a : PAddr) → Sem Unit
+VmxRoot-execVmclear x a = do
+  let s = (← cpu).vmx
+  old ← VmxRoot-image a
+  let new = s.write (Option.getD (List.lookup a x.active) (s.read old)) old
+  Virt-storePhysical (a + 8) (Bits.slice new 0 (8 * (VmxSupport.regionBytes s - 8)))
+  Virt-release [ a ]
+  Virt-setMode (vmxRoot (record x {
+    current = Option.filter (◌!= a) x.current;
+    active = List.filter (λ y. y.0 != a) x.active;
+    left = List.filter (λ y. y.0 != a) x.left;
+  }))
+  VmxRoot-vmSucceed
+
+unfoldable pub VmxRoot-execVmptrld : (x : VmxRoot) (a : PAddr) → Sem Unit
+VmxRoot-execVmptrld x a = do
+  let s = (← cpu).vmx
+  header ← Virt-loadPhysical 32 a
+  if Bits.slice header 0 31 != VmxSupport.revision s
+        || (Bits.msb header && ! VmxSupport.allows s VmxControl.shadowing)
+      then VmxRoot-vmFail x VmxError-wrongRevision
+      else do
+        VmxRoot-update (record x { current = some a }) a (← VmxRoot-activated x a)
+        VmxRoot-vmSucceed
+
+-- The checks that VMRESUME skips are not known if the last exit came before the run.
+unfoldable pub VmxRoot-vmEntry : (x : VmxRoot) (launched : Bool) (wrongState : Nat) → Sem Unit
+VmxRoot-vmEntry x launched wrongState = VmxRoot-withCurrent x λ a v. do
+  if Bits.msb (← Virt-loadPhysical 8 (a + 3)) then VmxRoot-vmFailInvalid else do
+    if (← startRegs).interruptShadow == InterruptShadow.movSs
+        then VmxRoot-vmFail x VmxError-afterMovSs
+        else if v.launched != launched then VmxRoot-vmFail x wrongState
+        else do
+          let left = List.lookup a x.left
+          stuckIf (
+              ((← regs).virt.pastUnknown && Vmcs-has v VmxControl.ept)
+              || (launched && Option.isNone left))
+          elim (← Vmcs-entryError v left) [
+            | some error ↦ VmxRoot-vmFail x error
+            | none ↦ VmxGuest-enter (VmxGuest-ofRoot x a v)
+          ]
+
+unfoldable pub VmxRoot-dropsAllEpt : TlbOp → Bool
+VmxRoot-dropsAllEpt (invept root) = Option.isNone root
+VmxRoot-dropsAllEpt _ = false
+
+-- Bit `first + kind` of the capabilities offers a kind of invalidation. Kind 0, by address, is not
+-- modelled for a host without PAE.
+unfoldable pub VmxRoot-invalidation :
+    (x : VmxRoot) (kind : Gpr) (descriptor : Address) (first : Nat) (kinds : List Nat)
+    (change : CpuModel → Nat → Bits 128 → Option TlbOp)
+    → Sem Unit
+VmxRoot-invalidation x kind descriptor first kinds change = do
+  let k = Bits.toNat (← readNative kind)
+  if ! (List.contains kinds k && Bits.bit (VmxSupport.eptVpid (← cpu).vmx) (first + k))
+      then VmxRoot-vmFail x VmxError-badInvalidation
+      else do
+        elim (change (← cpu) k (← load 128 (← locateRun descriptor 0 16 AccessKind.read))) [
+          | some v ↦ do
+            stuckIf (k == 0 && ! (← regs).cr4.pae)
+            invalidate v
+            when (VmxRoot-dropsAllEpt v) Virt-forgetPast
+            VmxRoot-vmSucceed
+          | none ↦ VmxRoot-vmFail x VmxError-badInvalidation
+        ]
+
+unfoldable pub VmxRoot-inveptOp : (c : CpuModel) (kind : Nat) (descriptor : Bits 128) → Option TlbOp
+VmxRoot-inveptOp c kind descriptor =
+    let pointer = Bits.lane descriptor 64 0 in
+    if kind == 2 then some (invept none)
+    else if CpuModel-acceptsEptPointer c pointer
+    then some (invept (some (PageEntry.frame pointer 12)))
+    else none
+
+unfoldable pub VmxRoot-invvpidOp :
+    (c : CpuModel) (kind : Nat) (descriptor : Bits 128) → Option TlbOp
+VmxRoot-invvpidOp c kind descriptor =
+    let vpid = Bits.slice descriptor 0 32 in
+    let la = Bits.lane descriptor 64 1 in
+    if Bits.field descriptor 16 48 != 0
+      || (kind != 2 && vpid == 0 # 32)
+      || (kind == 0 && ! CpuModel-canonical c la)
+    then none
+    else Option.map flush (
+        List.get? [ TlbFlush.invvpidAddress vpid la, TlbFlush.invvpidContext vpid,
+            TlbFlush.invvpidAll, TlbFlush.invvpidKeepGlobals vpid ]
+          kind)
+
+-- A monitor for system management mode is not modelled.
+unfoldable pub VmxRoot-execVmcall : (x : VmxRoot) → Sem Unit
+VmxRoot-execVmcall x = do
+  when (VmxSupport.dualMonitor (← cpu).vmx) do
+    stuckUnless (
+        Option.any (λ y. ! Bits.bit y 0)
+          (← PlatformMsr.held (Bits.ofNat 32 IntelMsr.smmMonitorCtl)))
+  VmxRoot-vmFail x VmxError-callInRoot
+
+-- What was not cleared may be lost.
+unfoldable pub VmxRoot-execVmxoff : (x : VmxRoot) → Sem Unit
+VmxRoot-execVmxoff x = do
+  Virt-misusedIf (← showsIf Choice.unclearedVmcsLingers (! List.isEmpty x.active))
+  Sem.forM Virt-renew (← regs).virt.leases
+  Virt-setLeases λ _. []
+  Virt-setMode bare
+  writeApic λ a. record a { sipiVector = none }
+  setMonitored []
+  VmxRoot-vmSucceed
+
+unfoldable pub VmxRoot-run : (x : VmxRoot) → VmxOp → Sem Unit
+VmxRoot-run x (vmxon _) = VmxRoot-vmFail x VmxError-alreadyOn
+VmxRoot-run x vmxoff = VmxRoot-execVmxoff x
+VmxRoot-run x (vmclear pointer) =
+    VmxRoot-withPage x pointer VmxError-clearBadAddress VmxError-clearOwnRegion
+      (VmxRoot-execVmclear x)
+VmxRoot-run x (vmptrld pointer) =
+    VmxRoot-withPage x pointer VmxError-loadBadAddress VmxError-loadOwnRegion
+      (VmxRoot-execVmptrld x)
+VmxRoot-run x (vmptrst dst) = do
+  store (← locateMem dst 8 AccessKind.write)
+      (Option.getD (Option.map (Bits.ofNat 64) x.current) everyBit)
+  VmxRoot-vmSucceed
+VmxRoot-run x (vmread size dst number) =
+    VmxRoot-withCurrent x λ _ v. VmxRoot-readField (VmxRoot-vmFail x) v size dst number
+VmxRoot-run x (vmwrite size number src) =
+    VmxRoot-withCurrent x
+      λ a v. VmxRoot-writeField (VmxRoot-vmFail x) (VmxRoot-update x a) v size number src
+VmxRoot-run x vmlaunch = VmxRoot-vmEntry x false VmxError-notClear
+VmxRoot-run x vmresume = VmxRoot-vmEntry x true VmxError-notLaunched
+VmxRoot-run x (invept kind descriptor) =
+    VmxRoot-invalidation x kind descriptor EptCapability-inveptKinds [ 1, 2 ] VmxRoot-inveptOp
+VmxRoot-run x (invvpid kind descriptor) =
+    VmxRoot-invalidation x kind descriptor EptCapability-invvpidKinds [ 0, 1, 2, 3 ]
+      VmxRoot-invvpidOp
+VmxRoot-run x vmcall = VmxRoot-execVmcall x
+VmxRoot-run x vmfunc = stuck system
+VmxRoot-run x enclv = stuck system
+VmxRoot-run x seamcall = stuck system
+VmxRoot-run x seamops = stuck system
+VmxRoot-run x seamret = stuck system
+
+-- No modelled state is in SMX operation or masks address bit 20.
+unfoldable pub VmxRoot-execVmxon : (pointer : Address) → Sem Unit
+VmxRoot-execVmxon pointer = do
+  r ← regs
+  let s = (← cpu).vmx
+  gpIf (
+      ! AllowedBits-admits (VmxSupport.cr0 s) everyBit (Cr0-toBits r.cr0)
+      || ! AllowedBits-admits (VmxSupport.cr4 s) everyBit (Cr4-toBits r.cr4))
+  gpIf (
+      ! Option.any (Bits.subsetOf (bitsAt [ 0, 2 ]))
+        (← PlatformMsr.setting IntelMsr.featureControl))
+  page ← readMem Size.b64 pointer
+  if ! CpuModel-aligned (← cpu) 12 page then VmxRoot-vmFailInvalid else do
+    if (← Virt-loadPhysical 32 (Bits.toNat page)) != Bits.zext 32 (VmxSupport.revision s)
+        then VmxRoot-vmFailInvalid
+        else do
+          Virt-lease (Bits.toNat page) 4
+          VmxRoot-occupyFrom (Bits.toNat page) 4
+          Virt-setMode (vmxRoot
+                (record { region = Bits.toNat page; current = none; active = []; left = [] }))
+          setMonitored []
+          VmxRoot-vmSucceed
+
+unfoldable pub VmxOp-exec : (op : VmxOp) → Sem Unit
+VmxOp-exec op = do VmxOp-require op; Virt-checkLeases; match (← regs).virt.mode op
+  where
+    match : VirtMode → VmxOp → Sem Unit
+    match (vmxRoot x) _ = VmxRoot-run x op
+    match _ (vmxon pointer) = VmxRoot-execVmxon pointer
+    match _ _ = stuck system

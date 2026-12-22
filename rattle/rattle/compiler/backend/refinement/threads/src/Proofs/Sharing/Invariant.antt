@@ -1,0 +1,211 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant: what holds of memory as a whole, and of each thread's picture of it.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_real, is_visible
+from RattleFunction.Processor use Processor, in_cache
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Simulation use HoldsTables, TablesGrow
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId
+from RattleMachine.History use Access, History
+from RattleMemory.Memory use Memory, ThreadId, holds_static, thread_local
+from RattleThreads.Buffers use Buffered, Holds, Store, patched
+from RattleThreads.Build use Build, Region, locals_in, setting_of
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Landing.Laws use Lands
+from RattleThreads.Proofs.Landing.Ledger use Ledger, Misses, covers
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Aside use Aside
+from RattleThreads.Proofs.Sharing.Blocks use Becomes, block_at, in_holes
+from RattleThreads.Proofs.Sharing.Space use Map, Space, spare_of
+from RattleThreads.Proofs.SharingLaws use Local, Whole, cache_of, with_local
+from RattleThreads.Runs use is_buffered
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use sym, transport, ◌≡◌
+
+abbrev pub touches : List Access → BlockId → (address : ℕ) → Bool
+touches accesses block address = any (λ (it : Access). covers it.location block address) accesses
+
+abbrev pub writes_to : List Access → BlockId → (address : ℕ) → Bool
+writes_to accesses block address =
+    any (λ (it : Access). it.writes && covers it.location block address) accesses
+
+pub record HasBytes (real : Buffered) : Type 0 where
+  pub in_ram : (address : ℕ) → real.ram address < 256
+  pub in_buffers : (id : ThreadId) (address : ℕ)
+      → all (λ (it : Store). ltb (patched it.patch (λ _. 0) address) 256) (real.buffers id) ≡ true
+
+pub record Ghost : Type 0 where
+  pub flat : (address : ℕ) → ℕ  -- what memory will hold once every store has landed
+  pub chart : Map
+  pub held : ThreadId → List Access  -- what each thread has touched
+
+-- Everything but the threads' pictures.
+pub record Global (processor : Processor) : Type 0 where
+  pub memory : Memory
+  pub history : History
+  pub count : ℕ
+  pub real : Buffered
+  pub tags : Tags
+  pub mapped : (address : ℕ) → Bool
+  pub tables : processor.Tables
+  pub kept : (index : ℕ) → Bool
+  pub flat : (address : ℕ) → ℕ
+  pub chart : Map
+  pub held : ThreadId → List Access
+
+abbrev pub global_of : {processor : Processor} → Whole processor → Ghost → Global processor
+global_of whole ghost = record {
+  memory = whole.world.memory;
+  history = whole.world.history;
+  count = whole.count;
+  real = whole.real;
+  tags = whole.tags;
+  mapped = whole.mapped;
+  tables = whole.tables;
+  kept = whole.kept;
+  flat = ghost.flat;
+  chart = ghost.chart;
+  held = ghost.held;
+}
+
+abbrev pub ghost_of : {processor : Processor} → Global processor → Ghost
+ghost_of g = record { flat = g.flat; chart = g.chart; held = g.held }
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) where
+  abbrev pub ledger_of : Ledger
+  ledger_of = record {
+    history = g.history;
+    flat = g.flat;
+    Place = λ address block. has_byte address (block_at g.memory block) ≡ true;
+    Held = λ id it. (index : ℕ) × (get_elem? (g.held id) index ≡ some it);
+    Means = Encodes ((cache_of build).Describes g.tables) g.memory;
+  }
+
+  pub record Core : Type 0 where
+    pub space : Space build g.memory g.chart g.mapped g.count
+    pub landing : Lands g.real g.tags ledger_of
+    pub encodes : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((id : ThreadId) × (writes_to (g.held id) block address ≡ true))
+          ⊎ Encodes
+              ((cache_of build).Describes g.tables)
+              g.memory
+              ((block_at g.memory block).contents address)
+              (g.flat address)
+    pub has_bytes : (address : ℕ) → g.flat address < 256
+    pub has_image : Holds g.flat build.host.image.bytes
+    pub has_cache : (address : ℕ)
+        → in_cache build.host.image address ≡ true
+        → g.flat address ≡ (cache_of build).bytes g.tables address
+    pub aside : Aside build g.chart g.count g.kept g.flat
+    pub buffered : (id : ThreadId) (address : ℕ)
+        → is_buffered g.real id address ≡ true
+        → ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true)
+            × ((block_at g.memory block).writable ≡ true))
+          ⊎ ((region : Region) × (g.chart.regions id ≡ some region)
+              × ((in_range region.stack address ≡ true) ⊎ (g.chart.owner address ≡ spare_of id)))
+    pub real_bytes : HasBytes g.real
+    pub held_writable : (id : ThreadId) (block : BlockId) (address : ℕ)
+        → writes_to (g.held id) block address ≡ true
+        → (block_at g.memory block).writable ≡ true
+    pub unborn : (id : ThreadId) → g.count ≤ id → g.held id ≡ []
+
+  -- The thread is running in these regions, and its thread locals are live or yet to be made.
+  pub record Settled (id : ThreadId) (region : Region) (spare : Option Reserve) : Type 0 where
+    pub has_region : g.chart.regions id ≡ some region
+    pub has_spare : g.chart.spares id ≡ spare
+    pub locals_live : (block : BlockId) (item : StaticId)
+        → (block_at g.memory block).kind ≡ thread_local item id
+        → (block_at g.memory block).live ≡ true
+    pub locals_zero : (address : ℕ)
+        → in_range (locals_in build region) address ≡ true
+        → ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true))
+          ⊎ (g.flat address ≡ 0)
+
+  -- The picture has this byte as it really is.
+  abbrev pub IsCurrent : Local processor → BlockId → (address : ℕ) → Type 0
+  IsCurrent own block address =
+      ((block_at own.memory block).contents address ≡ (block_at g.memory block).contents address)
+      × (own.bytes address ≡ g.flat address)
+
+  pub record Present (id : ThreadId) (own : Local processor) : Type 0 where
+    pub settled : Settled id own.region own.spare
+    pub has_held : g.held id ≡ own.touched
+    pub well_formed : IsWellFormed (setting_of build own.region) own.memory own.bytes
+    pub holds_tables : HoldsTables processor (setting_of build own.region) own.tables own.bytes
+    pub others_update : TablesGrow processor (setting_of build own.region) own.tables g.tables
+    pub becomes : Becomes (setting_of build own.region) own.memory own.bytes g.memory g.flat
+    pub shorter : length own.memory ≤ length g.memory
+    pub flags : (block : BlockId)
+        → is_visible (setting_of build own.region) (block_at own.memory block) ≡ true
+        → ((block_at g.memory block).writable ≡ (block_at own.memory block).writable)
+          × ((block_at g.memory block).live ≡ true → (block_at own.memory block).live ≡ true)
+          × ((address : ℕ)
+              → in_holes (block_at g.memory block).holes address ≡ false
+              → in_holes (block_at own.memory block).holes address ≡ false)
+    pub statics : (block : BlockId) (item : StaticId)
+        → holds_static item (block_at own.memory block)
+          ≡ holds_static item (block_at g.memory block)
+    pub contents : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → is_real (block_at own.memory block) ≡ true
+        → (Misses g.history id block address
+            × ((block_at g.memory block).writable ≡ true)
+            × (touches own.touched block address ≡ false))
+          ⊎ IsCurrent own block address
+    -- An access that reached an address of a live block was to that block, which really is live.
+    pub claimed : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at own.memory block) ≡ true
+        → any (λ (it : Access). in_range it.location.addresses address) own.touched ≡ true
+        → (has_byte address (block_at g.memory block) ≡ true)
+          × (touches own.touched block address ≡ true)
+          × (any (λ (it : Access). it.writes && in_range it.location.addresses address) own.touched
+                ≡ true
+              → writes_to own.touched block address ≡ true)
+    pub touched_visible : (block : BlockId) (address : ℕ)
+        → touches own.touched block address ≡ true
+        → is_visible (setting_of build own.region) (block_at own.memory block) ≡ true
+
+  abbrev pub Others : (ThreadId → Option (Local processor)) → ThreadId → Type 0
+  Others locals id =
+      (other : ThreadId) (theirs : Local processor)
+      → ¬ (other ≡ id)
+      → locals other ≡ some theirs
+      → Present other theirs
+
+pub record Shared {processor : Processor} (build : Build processor) (whole : Whole processor)
+    : Type 0 where
+  pub ghost : Ghost
+  pub core : Core build (global_of whole ghost)
+  pub present : (id : ThreadId) (own : Local processor)
+      → whole.locals id ≡ some own
+      → Present build (global_of whole ghost) id own
+
+pub shared_with :
+    {processor : Processor} (build : Build processor) (whole : Whole processor) (ghost : Ghost)
+    (id : ThreadId) (own : Local processor)
+    → Core build (global_of whole ghost)
+    → Others build (global_of whole ghost) whole.locals id
+    → Present build (global_of whole ghost) id own
+    → Shared build (with_local build whole id own)
+shared_with build whole ghost id own core others mine = record {
+  ghost = ghost;
+  core = core;
+  present = λ other theirs found.
+      by_equality other id
+        (λ same.
+          let is_mine : own ≡ theirs = grind_qf only (found, same) in
+          transport (λ i. Present build (global_of whole ghost) (sym same i) (is_mine i)) mine)
+        λ differs. others other theirs differs (grind_qf only (found, differs));
+}

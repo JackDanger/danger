@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations that move lanes about.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleLemmas.Lanes use interleave_low, lanes, map_lanes, pack, sign_mask
+from RattleLemmas.Widths use Width, bits, bytes, w128, w32, w8
+from RattleLemmas.Words use sign_bit, truncate, twice
+from RattleX86Arithmetic.Agreement use Agrees
+from RattleX86Arithmetic.Blocks use IsBlockwise
+from RattleX86Arithmetic.Proofs.Blocks use eq_by_blocks, toNat-zipLanes_blocks
+from RattleX86Arithmetic.Proofs.Counting use toNat-gatherBits
+from RattleX86Arithmetic.Proofs.Lanes use
+    Tabulates-lanes, Tabulates-lanes_of_number, as_truncated, toNat-mapLanes,
+    toNat-ofLanes_converted, toNat-ofLanes_joined
+from RattleX86Arithmetic.Proofs.Saturation use Agrees-Sign-saturate
+from RattleX86Arithmetic.Proofs.Tabulation use
+    Tabulates-append, Tabulates-interleave, Tabulates-map, Tabulates-range, Tabulates-to_digits,
+    Tabulates_congr, Tabulates_unique
+from RattleX86Arithmetic.Shuffles use
+    broadcast, look_up_byte, look_up_bytes, saturate_as, shuffle_four
+from RattleX86Arithmetic.Tabulation use Tabulates
+from RattleX86Words.Conversions use from_Size
+from RattleX86Words.Proofs.Bits use msb-eq-leb
+from RattleX86Words.Proofs.Lanes use
+    lane-append, lane-lane, lane-mapLanes, lane-ofLanes, lane-shr, lane-zero, lane-zipLanes,
+    ofLanes_congr
+from RattleX86Words.Proofs.Sizes use Length-lane_count
+from RattleX86Words.Proofs.Widths use msb-eq-sign_bit
+from RattleX86Words.Proofs.Words use
+    field_value, toNat-cond, toNat-lane, toNat-mod, toNat-shr, toNat-zero
+from X86.Arith.Lanes use blockBits, mapLanes, zipLanes
+from X86.Arith.Packed use Sign-saturate, signBits
+from X86.Arith.Shuffle use
+    blendLanes, laneSign, packBlock, pickLanes, replicate, shuffleBytes, shuffleGroups, unpackBlock
+from X86.Base.Bits use Bits, Byte, lane, msb, ofLanes, ofNat, toInt, toNat
+from X86.Base.Size use Size
+from X86.Std.BitVec use append, toNat_lt, ◌>>>◌
+from X86.Syntax.General use Sign
+from X86.Syntax.LaneSize use PackSize-narrow
+from X86.Syntax.Operand use Half, Length
+from X86.Syntax.Simd use PackSize
+from X86.Syntax.VecShape use Half-index, Length-bits
+from native.Bool use eqb
+from native.List use get_or
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Unpacking and packing
+
+mod _ (size : Size) (x y : Bits 128) where
+  unpacks : (half : Half) (a b : ℕ)
+      → let w = from_Size size in
+        let count = 8 / bytes w in
+        let half_of =
+          λ (z : Bits 128) (i : ℕ). toNat (lane z (bits w) (Half-index half * count + i)) in
+        Tabulates (lanes 8 w a) count (half_of x)
+        → Tabulates (lanes 8 w b) count (half_of y)
+        → toNat (unpackBlock half (bits w) x y) ≡ interleave_low 16 w a b
+  unfolding unpackBlock Half-index
+  unpacks half a b evens odds =
+      let w = from_Size size in
+      toNat-ofLanes_joined 128 w refl (Tabulates-interleave evens odds) grind_qf λ i _.
+        let source : (Half-index half * (128 / bits w) + i) / 2
+            ≡ Half-index half * (8 / bytes w) + i / 2 =
+          grind_qf in
+        rw source (either (eqb (i % 2) 0) _)
+    where
+      either : (is_even : Bool) (i : ℕ)
+          → let k = bits (from_Size size) in
+            toNat (lane (cond is_even x y) k i)
+            ≡ cond is_even (toNat (lane x k i)) (toNat (lane y k i)) % 2 ^ k
+      either true _ = sym (toNat-mod _)
+      either false _ = sym (toNat-mod _)
+
+  pub toNat-unpackBlock_low :
+      let w = from_Size size in
+      toNat (unpackBlock Half.low (bits w) x y) ≡ interleave_low 16 w (toNat x) (toNat y)
+  unfolding Half-index
+  toNat-unpackBlock_low =
+      let w = from_Size size in
+      unpacks Half.low _ _ (Tabulates_congr (Tabulates-lanes 8 w x) refl λ _ _. grind_qf)
+        (Tabulates_congr (Tabulates-lanes 8 w y) refl λ _ _. grind_qf)
+
+  pub toNat-unpackBlock_high :
+      let w = from_Size size in
+      toNat (unpackBlock Half.high (bits w) x y)
+      ≡ interleave_low 16 w (toNat x / 2 ^ 64) (toNat y / 2 ^ 64)
+  unfolding Half-index
+  toNat-unpackBlock_high = unpacks Half.high _ _ (upper x) (upper y)
+    where
+      upper : (z : Bits 128)
+          → let w = from_Size size in
+            Tabulates
+              (lanes 8 w (toNat z / 2 ^ 64))
+              (8 / bytes w)
+              λ i. toNat (lane z (bits w) (1 * (8 / bytes w) + i))
+      upper z =
+          let w = from_Size size in
+          let is_half : bits w * (1 * (8 / bytes w)) ≡ 64 = grind_qf in
+          rw (← (toNat-shr z 64)) (
+            Tabulates_congr (Tabulates-lanes 8 w (z >>> 64)) refl
+              λ i _. rw (← (lane-shr z (bits w) (1 * (8 / bytes w)) i), is_half))
+
+packs : (sign : Sign) (size : Size) (x y : Bits 128)
+    → let w = from_Size size in
+      toNat (
+        ofLanes 128
+          (bits w)
+          λ i. Sign-saturate (bits w) (toInt (lane (append y x) (bits (twice w)) i)) sign)
+      ≡ pack 16 w (saturate_as sign w) (toNat x) (toNat y)
+packs sign size x y =
+    let w = from_Size size in
+    let both = Tabulates-append (Tabulates-lanes 16 (twice w) x) (Tabulates-lanes 16 (twice w) y) in
+    toNat-ofLanes_joined 128 w refl (Tabulates-map (saturate_as sign w) both) grind_qf λ i _.
+      Agrees-Sign-saturate sign size _
+      ∙ ap (λ wide. truncate w (saturate_as sign w wide))
+          (ap toNat (lane-append (bits (twice w)) (16 / bytes (twice w)) x y i grind_qf)
+            ∙ toNat-cond _ _ _)
+
+pub toNat-packBlock : (sign : Sign) (size : PackSize) (x y : Bits 128)
+    → let w = from_Size (PackSize-narrow size) in
+      toNat (packBlock sign size x y) ≡ pack 16 w (saturate_as sign w) (toNat x) (toNat y)
+unfolding packBlock
+toNat-packBlock sign PackSize.wb = packs sign Size.b8
+toNat-packBlock sign PackSize.dw = packs sign Size.b16
+
+-- ## Shuffling by a constant
+
+-- With one operand given twice, each group of four lanes is shuffled within itself.
+shuffleGroups_self : {n : ℕ} (k : ℕ) (order : Byte) (x : Bits n)
+    → shuffleGroups k 4 order x x
+      ≡ ofLanes n k λ i. lane x k (4 * (i / 4) + toNat (lane order 2 (i % 4)))
+unfolding shuffleGroups
+shuffleGroups_self {n} k order x = ofLanes_congr n k _ _ λ i _.
+    let start : 2 * i % 8 ≡ 2 * (i % 4) = omega in
+    rw (field_value, toNat-lane, start) (ap₂ (λ (z : Bits n). lane z k) grind_qf omega)
+
+pub toNat-shuffleGroups : {n : ℕ} (size : ℕ) (w : Width)
+    → size / bytes w ≡ 4
+    → n / bits w ≡ 4
+    → (order : Byte) (x : Bits n)
+    → toNat (shuffleGroups (bits w) 4 order x x) ≡ shuffle_four size (toNat order) w (toNat x)
+toNat-shuffleGroups {n} size w we_have_four they_have_four order x =
+    let picked =
+      Tabulates-map (λ i. get_or (lanes size w (toNat x)) i 0)
+        (Tabulates-to_digits 2 4 (toNat order)) in
+    rw shuffleGroups_self (
+      toNat-ofLanes_joined n w refl picked (sym they_have_four) λ i inside.
+        let chosen = toNat order / 2 ^ (2 * i) % 4 in
+        let in_first : 4 * (i / 4) + chosen ≡ chosen = omega in
+        rw (toNat-lane order, mod-eq_of_lt inside, in_first,
+          (Tabulates-lanes size w x).entry chosen 0 omega, toNat-mod))
+
+pub toNat-pshufd : (length : Length) (order : Byte) (x : Bits (Length-bits length))
+    → toNat (shuffleGroups 32 4 order x x)
+      ≡ map_lanes (Length-bits length / 8) w128 (shuffle_four 16 (toNat order) w32) (toNat x)
+toNat-pshufd length order x =
+    let on_block = λ (block : Bits 128). shuffleGroups 32 4 order block block in
+    let by_blocks : shuffleGroups 32 4 order x x
+        ≡ ofLanes (Length-bits length) 128 λ i. on_block (lane x 128 i) =
+      eq_by_blocks length 32 4 (refl, refl, grind_qf)
+        λ block i _ in_block in_register.
+          let group : (4 * block + i) / 4 ≡ block = omega in
+          let place : (4 * block + i) % 4 ≡ i % 4 = omega in
+          let is_small = toNat_lt (lane order 2 (i % 4)) in
+          simp (shuffleGroups_self, lane-ofLanes _ 32 _ _ in_register,
+              lane-ofLanes 128 32 _ i in_block, group, place)
+            (sym (lane-lane x 128 32 4 block _ refl omega ∙ ap (lane x 32) omega)) in
+    rw by_blocks (
+      toNat-ofLanes_converted _ _ w128 w128 (Length-lane_count length w128) on_block
+        (shuffle_four 16 (toNat order) w32)
+        (λ block. as_truncated _ _ (toNat-shuffleGroups 16 w32 refl refl order block)) x)
+
+-- ## Shuffling by a vector
+
+-- What the model does to one byte, and to one block.
+abbrev pick_byte : (table : Bits 128) (index : Byte) → Byte
+pick_byte table index = cond (msb index) (ofNat 8 0) (lane table 8 (toNat index % 16))
+
+abbrev pick_bytes : (table indices : Bits 128) → Bits 128
+pick_bytes table = mapLanes 8 (pick_byte table)
+
+Agrees-pick_byte : (table : Bits 128) → Agrees (pick_byte table) (look_up_byte (toNat table))
+Agrees-pick_byte table index =
+    let found = (Tabulates-lanes 16 w8 table).entry (toNat index % 16) 0 omega in
+    as_truncated _ (look_up_byte (toNat table) (toNat index))
+      (grind_qf (msb-eq-leb index, toNat-zero 8))
+
+-- The model first picks in each block, and then clears bytes across the whole register.
+shuffleBytes_by_blocks : (length : Length) (tables indices : Bits (Length-bits length))
+    → shuffleBytes tables indices ≡ zipLanes 128 pick_bytes tables indices
+unfolding shuffleBytes blendLanes laneSign pickLanes zipLanes
+shuffleBytes_by_blocks length tables indices =
+    let is_block : blockBits (Length-bits length) ≡ 128 = grind_qf in
+    eq_by_blocks length 8 16 (refl, refl, grind_qf)
+      λ block i is_inside in_block in_register.
+        let picked = λ (k : ℕ). zipLanes k (pickLanes 8) tables indices in
+        let within =
+          λ (z : Bits (Length-bits length)). lane-lane z 128 8 16 block i refl in_block in
+        let at_index = λ (f : Byte → Byte). lane-mapLanes 8 f (lane indices 128 block) i in_block in
+        let in_its_block = lane-zipLanes 128 (pickLanes 8) tables indices block is_inside in
+        let one_pick = ap (λ (z : Bits 128). lane z 8 i) in_its_block ∙ at_index _ in
+        rw (lane-ofLanes _ 8 _ _ in_register, at_index _, ap picked is_block)
+          (grind_qf only (one_pick, within (picked 128), within indices,
+            lane-zero (Length-bits length) 8 (16 * block + i)))
+
+pub IsBlockwise-shuffleBytes : IsBlockwise (λ _ _. shuffleBytes) look_up_bytes
+IsBlockwise-shuffleBytes length _ tables indices =
+    let on_block = λ (table : Bits 128).
+      toNat-mapLanes {n = 128} 16 w8 8 refl refl (pick_byte table) (look_up_byte (toNat table))
+        (Agrees-pick_byte table) in
+    rw (shuffleBytes_by_blocks length tables indices)
+      (toNat-zipLanes_blocks length pick_bytes look_up_bytes on_block tables indices)
+
+-- ## Between a word and a vector
+
+mod _ (length : Length) (w : Width) where
+  pub toNat-replicate : (x : Bits (bits w)) (word : ℕ)
+      → toNat x ≡ truncate w word
+      → toNat (replicate (Length-bits length) x) ≡ broadcast (Length-bits length / 8) w word
+  unfolding replicate
+  toNat-replicate x word is_word =
+      let copies =
+        Tabulates-map (λ (_ : ℕ). word) (Tabulates-lanes_of_number (Length-bits length / 8) w 0) in
+      toNat-ofLanes_joined _ w refl copies (Length-lane_count length w) λ _ _. is_word
+
+  pub toNat-signBits : (x : Bits (Length-bits length))
+      → toNat (signBits (bits w) x) ≡ sign_mask (Length-bits length / 8) w (toNat x)
+  unfolding signBits
+  toNat-signBits x =
+      let count = Length-bits length / bits w in
+      let has_room : count ≤ 64 = grind_qf in
+      let theirs = Tabulates-map (λ i. msb (lane x (bits w) i)) (Tabulates-range count) in
+      let ours =
+        Tabulates_congr (Tabulates-map (sign_bit w) (Tabulates-lanes (Length-bits length / 8) w x))
+          (Length-lane_count length w) λ i _. sym (msb-eq-sign_bit w refl (lane x (bits w) i)) in
+      rw (toNat-gatherBits 64 count _ has_room, Tabulates_unique theirs ours)

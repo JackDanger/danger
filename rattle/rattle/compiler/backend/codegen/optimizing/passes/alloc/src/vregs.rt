@@ -1,0 +1,477 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The virtual registers of both classes under one numbering, with their live ranges. Coalesced
+//! registers form a bundle, which one of them names.
+
+ghost {
+  from Rattle.register_alloc.specs.Ranges use
+    Kept, KindOk, Linked, NumberedOk, OriginOk, Ranged, StepOk, WalkOk, alive
+};
+ghost {
+  from Rattle.register_alloc.specs.TheConstants use
+    order-POINTS as POINTS, vregs-MAX_VREGS as MAX_VREGS
+};
+
+use crate::occupancy;
+use crate::occupancy::Occupancy;
+use crate::order::Link;
+use ids::Class;
+use low_func::target::{FuncOf, Machine};
+use machine::{Reg, Vreg};
+use wide_low::{Func, Loc};
+
+pub const ID_BITS: u64 = wide_limits::REGISTER_BITS;
+
+pub const MAX_VREGS: usize = 1 << ID_BITS;
+
+const RANGES: usize = wide_limits::LIVE_RANGES;
+
+#[derive(Clone, Copy)]
+pub struct VReg {
+    pub id: u32,
+}
+
+/// What a location of the input is.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Physical { bit: u32 },
+    Virtual { vreg: VReg },
+    Stack,
+}
+
+/// Where the value at the start of a live range comes from.
+#[derive(Clone, Copy)]
+pub enum Origin {
+    /// It is live into the block.
+    LiveIn,
+    Copy { of: VReg },
+    /// An instruction that can be dropped if nothing reads its result.
+    Removable,
+    Computed,
+}
+
+/// The program points `start .. end`. Before coalescing, each definition starts a new range.
+#[derive(Clone, Copy)]
+pub struct LiveRange {
+    pub start: u32,
+    pub end: u32,
+    pub origin: Origin,
+    pub next: Link,
+}
+
+#[derive(Clone, Copy)]
+pub enum Assignment {
+    Reg { bit: u32 },
+    /// No register, and no spill slot yet.
+    Spilled,
+    /// A constant names the first slot, and never reads or writes it.
+    Slot { n: u32 },
+}
+
+/// What the writes of a bundle give it.
+#[derive(Clone, Copy)]
+pub enum Content {
+    Unwritten,
+    /// It has one write, which sets this, and that is cheap to do again.
+    Constant { value: u64 },
+    Varied,
+}
+
+/// The processor's registers.
+#[derive(Clone, Copy)]
+pub struct Files {
+    /// How many each class has.
+    pub first: u32,
+    /// Those of both classes, the reserved ones too, but not the spared ones.
+    pub all: u64,
+    /// Those that a callee saves.
+    pub kept: u64,
+    /// Those that allocation never assigns.
+    pub reserved: u64,
+}
+
+fn files_of<M: Machine>(spared: u64) -> Files
+    ensures { result.first ≤ 32 }
+{
+    let first = M::first_virtual();
+    let mut all = 0;
+    let mut kept = 0;
+    for n in 0..first {
+        all |= 1 << n | 1 << (32 + n);
+        if M::is_kept(n) {
+            kept |= 1 << n;
+        }
+    }
+    Files {
+        first,
+        all: all & !spared,
+        kept,
+        reserved: M::reserved(),
+    }
+}
+
+#[derive(Drop)]
+pub struct VRegs {
+    /// General registers have the ids below this, and vector registers follow.
+    pub gprs: u32,
+    pub count: u32,
+    /// The parent of each register in a union-find forest. A root names its bundle.
+    pub bundles: [VReg; MAX_VREGS],
+    /// A bundle's live ranges, sorted and disjoint, and the last of them.
+    pub firsts: [Link; MAX_VREGS],
+    pub lasts: [u32; MAX_VREGS],
+    pub assigned: [Assignment; MAX_VREGS],
+    pub spill_costs: [u64; MAX_VREGS],
+    /// The physical registers that a bundle is moved to or from.
+    pub hints: [u64; MAX_VREGS],
+    pub ranges: [LiveRange; RANGES],
+    pub nranges: usize,
+    pub full: bool,
+    pub files: Files,
+    pub contents: [Content; MAX_VREGS],
+}
+
+impl VRegs {
+    /// Makes each register a bundle of its own with no live range.
+    pub fn clear<M: Machine>(&mut self, f: &FuncOf<M>, spared: u64)
+        requires { f.now.nregs + f.now.nxmms ≤ MAX_VREGS }
+        ensures {
+            Ranged self.new
+            × (self.new.gprs ≡ f.now.nregs)
+            × (self.new.count ≡ f.now.nregs + f.now.nxmms)
+        }
+    {
+        self.files = files_of::<M>(spared);
+        self.gprs = f.nregs;
+        self.count = f.nregs + f.nxmms;
+        self.nranges = 0;
+        self.full = false;
+        for id in 0..self.count {
+            self.bundles[id as usize] = VReg { id };
+            self.firsts[id as usize] = Link::End;
+            self.lasts[id as usize] = 0;
+            self.assigned[id as usize] = Assignment::Spilled;
+            self.hints[id as usize] = 0;
+            self.contents[id as usize] = Content::Unwritten;
+        }
+    }
+
+    pub fn kind_of(&self, loc: Loc) -> Kind
+        requires {
+            (self.now.gprs ≤ self.now.count)
+            × (self.now.count ≤ MAX_VREGS)
+            × (self.now.files.first ≤ 32)
+        }
+        ensures { KindOk self.now result }
+    {
+        match loc {
+            Loc::Gpr { reg } => numbered(reg.n, self.files.first, 0, 0, self.gprs),
+            Loc::Xmm { xmm } => numbered(
+                xmm.n,
+                self.files.first,
+                32,
+                self.gprs,
+                self.count - self.gprs,
+            ),
+            Loc::In { .. } | Loc::Out { .. } => Kind::Stack,
+        }
+    }
+
+    /// The register's bundle, once coalescing is done.
+    pub fn bundle(&self, v: VReg) -> VReg
+        requires { Ranged self.now × (v.id < self.now.count) }
+        ensures { result.id < self.now.count }
+    {
+        self.bundles[v.id as usize]
+    }
+
+    /// The root of the register's tree, which names its bundle.
+    pub fn root(&self, v: VReg) -> VReg
+        requires { Ranged self.now × (v.id < self.now.count) }
+        ensures { result.id < self.now.count }
+    {
+        let mut b = v;
+        let mut left = self.count;
+        while left > 0 {
+            let parent = self.bundles[b.id as usize];
+            if parent.id == b.id {
+                return b;
+            }
+            b = parent;
+            left -= 1;
+        }
+        b
+    }
+
+    /// Like `kind_of`, but names a virtual register by its bundle.
+    pub fn bundle_of(&self, loc: Loc) -> Kind
+        requires { Ranged self.now }
+        ensures { KindOk self.now result }
+    {
+        let kind = self.kind_of(loc);
+        if let Kind::Virtual { vreg } = kind {
+            let vreg = self.bundle(vreg);
+            return Kind::Virtual { vreg };
+        }
+        kind
+    }
+
+    pub fn is_in(&self, loc: Loc, b: VReg) -> bool
+        requires { Ranged self.now }
+    {
+        match self.bundle_of(loc) {
+            Kind::Virtual { vreg } => vreg.id == b.id,
+            Kind::Physical { .. } | Kind::Stack => false,
+        }
+    }
+
+    /// Whether both are in one bundle, so that a move between them is no code.
+    pub fn are_bundled(&self, dst: Loc, src: Loc) -> bool
+        requires { Ranged self.now }
+    {
+        match self.bundle_of(src) {
+            Kind::Virtual { vreg } => self.is_in(dst, vreg),
+            Kind::Physical { .. } | Kind::Stack => false,
+        }
+    }
+
+    fn is_live_at_entry(&self, b: VReg) -> bool {
+        match self.firsts[b.id as usize % MAX_VREGS] {
+            Link::To { row } => self.ranges[row as usize % RANGES].start == 0,
+            Link::End => false,
+        }
+    }
+
+    /// The constant that the bundle always holds, and that is set again where the bundle has no
+    /// register. At the entry a live one holds anything.
+    pub fn constant(&self, b: VReg) -> Option<u64> {
+        match self.contents[b.id as usize % MAX_VREGS] {
+            Content::Constant { value } => if self.is_live_at_entry(b) {
+                None
+            } else {
+                Some(value)
+            },
+            Content::Unwritten | Content::Varied => None,
+        }
+    }
+
+    /// Whether the bundle's slot holds nothing.
+    pub fn is_constant(&self, b: VReg) -> bool {
+        self.constant(b).is_some()
+    }
+
+    pub fn constant_at(&self, loc: Loc) -> Option<u64>
+        requires { Ranged self.now }
+    {
+        match self.bundle_of(loc) {
+            Kind::Virtual { vreg } => self.constant(vreg),
+            Kind::Physical { .. } | Kind::Stack => None,
+        }
+    }
+
+    /// The registers of a class, the reserved ones too.
+    pub fn file(&self, class: Class) -> u64 {
+        self.files.all & occupancy::bits(class)
+    }
+
+    /// The registers that the bundle may have, the reserved ones too. The caller's value of a
+    /// callee-saved register may have that register, spared or not.
+    pub fn file_for(&self, b: VReg) -> u64 {
+        let own = self.hints[b.id as usize % MAX_VREGS] & self.files.kept;
+        self.file(self.class(b)) | own
+    }
+
+    /// The virtual register's own location.
+    pub fn loc_of(&self, v: VReg) -> Loc {
+        if v.id < self.gprs {
+            location(Class::Int, v.id)
+        } else {
+            location(Class::Float, v.id - self.gprs)
+        }
+    }
+
+    pub fn class(&self, v: VReg) -> Class {
+        if v.id < self.gprs {
+            Class::Int
+        } else {
+            Class::Float
+        }
+    }
+
+    fn add_first(&mut self, v: VReg, start: u32, end: u32, origin: Origin)
+        requires {
+            Ranged self.old
+            × (v.id < self.old.count)
+            × (end ≤ POINTS)
+            × OriginOk self.old.count origin
+        }
+        ensures { Ranged self.new × Kept self.old self.new }
+    {
+        if self.nranges == RANGES {
+            self.full = true;
+            return;
+        }
+        let next = self.firsts[v.id as usize];
+        let row = self.nranges as u32;
+        self.ranges[self.nranges] = LiveRange {
+            start,
+            end,
+            origin,
+            next,
+        };
+        self.nranges += 1;
+        self.firsts[v.id as usize] = Link::To { row };
+        if let Link::End = next {
+            self.lasts[v.id as usize] = row;
+        }
+    }
+
+    /// Adds a range before the register's others. If the first of them is its continuation into the
+    /// next block, that range grows instead.
+    pub fn prepend(&mut self, v: VReg, start: u32, end: u32, origin: Origin)
+        requires {
+            Ranged self.old
+            × (v.id < self.old.count)
+            × (end ≤ POINTS)
+            × OriginOk self.old.count origin
+        }
+        ensures { Ranged self.new × Kept self.old self.new }
+    {
+        if let Link::To { row } = self.firsts[v.id as usize] {
+            let first = &mut self.ranges[row as usize];
+            if first.start == end && end % 2 == 0 {
+                first.start = start;
+                first.origin = origin;
+                return;
+            }
+        }
+        self.add_first(v, start, end, origin);
+    }
+
+    pub fn ranges(&self, b: VReg) -> Walk
+        requires { Ranged self.now × (b.id < self.now.count) }
+        ensures { WalkOk self.now result × (result.left ≡ self.now.nranges) }
+    {
+        Walk {
+            at: self.firsts[b.id as usize],
+            left: self.nranges,
+        }
+    }
+
+    /// The rest of a chain.
+    pub fn ranges_from(&self, at: Link) -> Walk
+        requires { Linked self.now.nranges at }
+        ensures { WalkOk self.now result × (result.left ≡ self.now.nranges) }
+    {
+        Walk {
+            at,
+            left: self.nranges,
+        }
+    }
+
+    pub fn next(&self, w: &mut Walk) -> Option<LiveRange>
+        requires { Ranged self.now × WalkOk self.now w.old }
+        ensures {
+            WalkOk self.now w.new
+            × StepOk self.now result
+            × (w.new.left + alive result ≤ w.old.left)
+        }
+    {
+        if w.left == 0 {
+            return None;
+        }
+        w.left -= 1;
+        let Link::To { row } = w.at else {
+            return None;
+        };
+        let range = self.ranges[row as usize];
+        w.at = range.next;
+        Some(range)
+    }
+
+    /// The registers of `set` that are free wherever the bundle is live. The walk ends where none
+    /// is left.
+    pub fn free_of(&self, b: VReg, set: u64, o: &Occupancy) -> u64
+        requires { Ranged self.now × (b.id < self.now.count) }
+    {
+        let mut left = set;
+        let mut w = self.ranges(b);
+        while left != 0 {
+            let Some(range) = self.next(&mut w) else {
+                break;
+            };
+            left = o.free_within(left, range.start, range.end);
+        }
+        left
+    }
+
+    /// The number of points at which the bundle is live.
+    pub fn length(&self, b: VReg) -> u64
+        requires { Ranged self.now × (b.id < self.now.count) }
+        ensures { result ≤ 2 ^ 50 }
+    {
+        let mut points = 0;
+        let mut w = self.ranges(b);
+        while let Some(range) = self.next(&mut w) {
+            if range.start < range.end {
+                points += (range.end - range.start) as u64;
+            }
+        }
+        points
+    }
+
+    pub fn occupy(&self, b: VReg, o: &mut Occupancy, set: u64)
+        requires { Ranged self.now × (b.id < self.now.count) }
+    {
+        let mut w = self.ranges(b);
+        while let Some(range) = self.next(&mut w) {
+            o.mark(range.start, range.end, set);
+        }
+    }
+}
+
+pub fn fits<O, C>(f: &Func<O, C>) -> bool
+    ensures { result ≡ true → f.now.nregs + f.now.nxmms ≤ MAX_VREGS }
+{
+    f.nregs as usize + f.nxmms as usize <= MAX_VREGS
+}
+
+/// The kind of register `n`. Its class has `registers` numbers, `first` of them physical. These
+/// start at bit `bit`, and its ids at `id`. A number past them is a spill slot of the output. On
+/// bad input it is a register that the function did not declare, which is left alone, and the check
+/// refuses the result.
+fn numbered(n: u32, first: u32, bit: u32, id: u32, registers: u32) -> Kind
+    requires { (first ≤ 32) × (bit ≤ 32) × (id + registers ≤ MAX_VREGS) }
+    ensures { NumberedOk result id registers }
+{
+    if n < first {
+        Kind::Physical { bit: bit + n }
+    } else if n < registers {
+        Kind::Virtual {
+            vreg: VReg { id: id + n },
+        }
+    } else {
+        Kind::Stack
+    }
+}
+
+/// The register or spill slot with this number.
+pub fn location(class: Class, n: u32) -> Loc {
+    match class {
+        Class::Int => Loc::Gpr { reg: Reg { n } },
+        Class::Float | Class::Low | Class::High => Loc::Xmm { xmm: Vreg { n } },
+    }
+}
+
+pub fn register(bit: u32) -> Loc {
+    location(if bit < 32 { Class::Int } else { Class::Float }, bit % 32)
+}
+
+/// A walk over a bundle's ranges. It takes at most as many steps as the table has rows, which no
+/// chain exceeds, so this walk needs no invariant of the links.
+#[derive(Drop)]
+pub struct Walk {
+    at: Link,
+    left: usize,
+}

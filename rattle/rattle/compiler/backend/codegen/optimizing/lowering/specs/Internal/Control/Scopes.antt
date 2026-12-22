@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is left of the compound statements that the walk has entered.
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌-◌
+from Rattle.ids.types use Label
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mid.types use Otherwise, Term
+from Rattle.mir.specs.Bodies use Body, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Size use arms_size, body_size
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreHidden, Loans
+from Rattle.to_mid.specs.Internal.Code use Binds, EndsWith, Writes, block_at, jump_to
+from Rattle.to_mid.specs.Internal.Control.Switches use LowersDispatch, WalksArms
+from Rattle.to_mid.specs.Internal.Control.Walking use Joins, MayLend, WalksBody
+from Rattle.to_mid.specs.Internal.Existing use GoesOn, IsSet, Knows, borrowers, named_by, waiting_in
+from Rattle.to_mid.specs.Internal.Shaped use IsSized, lacked_by
+from Rattle.to_mid.specs.Internal.Shared.Lending use loans_of
+from Rattle.to_mid.specs.Internal.Shared.Storing use FreesStorage
+from Rattle.to_mid.specs.Internal.Statements use exits_in, loans_in, targets_in
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, shared-Shared as Shared,
+    shared-wrapper-Chain as Chain, statement-dispatch-Choice as Choice,
+    statement-scope-Scope as Scope, statement-scope-Switch as Switch
+use RattleLanguage.Syntax as Mir
+from native.List use drop, length, take
+from std.Bool use Bool, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Next : Type 0
+Next = Option (Scope × Body)
+
+-- ## Hints
+
+-- The number of statements in the bodies that the scope has yet to enter.
+abbrev pub left_in : Scope → ℕ
+left_in (Scope.OnTrue _ _ _ on_false) = body_size (body_of on_false)
+left_in (Scope.Arm _ _ arms otherwise) = arms_size (arms_with body_of arms otherwise)
+left_in _ = 0
+
+abbrev pub left_with : Next → ℕ
+left_with (Some next) = body_size (body_of next.1) + left_in next.0
+left_with None = 0
+
+-- One for each scope that has storage, or that may be exited to.
+abbrev pub storage_scopes : Scope → ℕ
+storage_scopes (Scope.Storage _ _) = 1
+storage_scopes _ = 0
+
+abbrev pub target_scopes : Scope → ℕ
+target_scopes (Scope.Block _ _) = 1
+target_scopes (Scope.Loop _ _) = 1
+target_scopes _ = 0
+
+abbrev pub entered_by : (Scope → ℕ) → Next → ℕ
+entered_by count (Some next) = count next.0
+entered_by _ None = 0
+
+-- ## What exists
+
+abbrev pub waited_by_switch : Switch → List ℕ
+waited_by_switch switch = [ switch.done.id, switch.start.id ]
+
+-- The labels that the scope has yet to bind, newest first.
+abbrev pub waited_by : Scope → List ℕ
+waited_by (Scope.Block done _) = [ done.id ]
+waited_by (Scope.OnTrue otherwise _ _ _) = [ otherwise.id ]
+waited_by (Scope.OnFalse done _) = [ done.id ]
+waited_by (Scope.Arm switch _ _ _) = waited_by_switch switch
+waited_by (Scope.LastArm switch _ _) = waited_by_switch switch
+waited_by _ = []
+
+abbrev pub named_by_switch : Switch → ℕ
+named_by_switch switch = max (named_by switch.value) (borrowers switch.after)
+
+abbrev pub named_in : Scope → ℕ
+named_in (Scope.Storage _ _) = 0
+named_in (Scope.Block _ after) = borrowers after
+named_in (Scope.Loop _ after) = borrowers after
+named_in (Scope.OnTrue _ before after _) = max (borrowers before) (borrowers after)
+named_in (Scope.OnFalse _ after) = borrowers after
+named_in (Scope.Arm switch before _ _) = max (named_by_switch switch) (borrowers before)
+named_in (Scope.LastArm switch before _) = max (named_by_switch switch) (borrowers before)
+
+abbrev pub lacked_in : Layouts → Scope → ℕ
+lacked_in layouts (Scope.Arm switch _ _ _) = lacked_by layouts switch.value
+lacked_in layouts (Scope.LastArm switch _ _) = lacked_by layouts switch.value
+lacked_in _ _ = 0
+
+abbrev pub Fits : Lowering → Scope → Type 0
+Fits pass scope = Knows pass (named_in scope) × (lacked_in pass.layouts.now scope ≡ 0)
+
+-- These are the newest of the labels still to be bound.
+abbrev pub IsAhead : Lowering → List ℕ → Type 0
+IsAhead pass labels = waiting_in pass ≡ labels ++ drop (length labels) (waiting_in pass)
+
+abbrev pub CanResume : Lowering → Scope → Type 0
+CanResume pass scope = IsSet pass × IsAhead pass (waited_by scope) × Fits pass scope
+
+abbrev pub CanSwitch : Lowering → Switch → Type 0
+CanSwitch pass switch =
+    IsSet pass
+    × IsAhead pass (waited_by_switch switch)
+    × Knows pass (named_by_switch switch)
+    × IsSized pass switch.value
+
+abbrev pub Awaits : Lowering → (others : List ℕ) → Next → Type 0
+Awaits pass others (Some next) = (waiting_in pass ≡ waited_by next.0 ++ others) × Fits pass next.0
+Awaits pass others None = waiting_in pass ≡ others
+
+-- The next scope's labels replace these among those still to be bound.
+abbrev pub Succeeds : (old new : Lowering) (labels : List ℕ) → Next → Type 0
+Succeeds old new labels next =
+    GoesOn old new × Awaits new (drop (length labels) (waiting_in old)) next
+
+abbrev pub Begins : (old new : Lowering) → Next → Type 0
+Begins old new next = GoesOn old new × Awaits new (waiting_in old) next
+
+abbrev pub Resumes : (old new : Lowering) → Scope → Next → Type 0
+Resumes old new scope = Succeeds old new (waited_by scope)
+
+-- ## The code
+
+abbrev pub all_but_last : {A : Type 0} → List A → List A
+all_but_last items = take (length items - 1) items
+
+abbrev pub Adds : (old new : Lowering) → (Builder → Builder → Type 0) → Type 0
+Adds old new Written = (new ≡ record old { out = new.out }) × Written old.out new.out
+
+mod _ (old new : Lowering) where
+  abbrev pub EndsStorage : (outer : Option Chain) (in_shadow : Bool) → Type 0
+  EndsStorage outer in_shadow =
+      (popped : Lowering) × (popped.owned ≡ all_but_last old.owned)
+      × (AreAmong (loans_in popped) (loans_in old)
+          × (in_shadow ≡ false → AreHidden (loans_in popped)))
+      × FreesStorage (record old { owned = popped.owned; loans = popped.loans }) new outer
+
+  abbrev pub Enters : (target : Label) (there : Loans) → Type 0
+  Enters target there =
+      (new ≡ record old { exits = new.exits })
+      × (targets_in new ≡ targets_in old ++ [ target ])
+      × (exits_in new ≡ exits_in old ++ [ there ])
+
+  abbrev pub Leaves : (there : Loans) → Type 0
+  Leaves there =
+      (popped : Lowering) × (popped.exits ≡ all_but_last old.exits)
+      × Joins (record old { exits = popped.exits }) new there
+
+  abbrev pub BeginsArm : Label → Type 0
+  BeginsArm label =
+      Adds old new λ from to. Writes from to λ graph _ code. block_at graph label ≡ some code
+
+  abbrev pub EndsArm : Switch → (before : Loans) → Type 0
+  EndsArm switch before =
+      (joined : Lowering) × Joins old joined (loans_of switch.after)
+      × (loans_in new ≡ before)
+      × Adds (record joined { loans = new.loans }) new
+          λ from to. Writes from to (EndsWith (Term.Jump switch.done))
+
+  abbrev pub EndsSwitch : Switch → List Choice → Otherwise → Type 1
+  EndsSwitch switch cases default =
+      (entered : Builder) × (dispatched : Lowering) × Writes old.out entered (Binds switch.start)
+      × LowersDispatch (record old { out = entered }) dispatched (operand_of switch.value) cases
+          default
+      × (loans_in new ≡ loans_of switch.after)
+      × Adds (record dispatched { loans = new.loans }) new
+          λ from to. Writes from to (Binds switch.done)
+
+mod _ (old new : Lowering) (label : Label) (there : Loans) where
+  abbrev pub EndsBlock : Type 0
+  EndsBlock =
+      (joined : Lowering) × Leaves old joined there
+      × Adds joined new λ from to. Writes from to (Binds label)
+
+  abbrev pub EndsLoop : (is_generic : Bool) → Type 0
+  EndsLoop is_generic =
+      (joined : Lowering) × Leaves old joined there
+      × Adds (record joined { loans = new.loans }) new
+          (λ from to. Writes from to (EndsWith (Term.Jump label)))
+      × (MayLend is_generic (loans_in joined) → MayLend is_generic (loans_in new))
+
+  abbrev pub EndsOnFalse : Type 0
+  EndsOnFalse =
+      (joined : Lowering) × Joins old joined there
+      × Adds joined new λ from to. Writes from to (Binds label)
+
+-- A claim about the state in which a statement is finished.
+abbrev pub Outcome : Type 2
+Outcome = Lowering → Shared → Type 1
+
+mod _ (otherwise : Label) (before there : Loans) (on_false : Mir.Body) where
+  pub record TakesOther (joined : Lowering) (shared : Shared) (last : Lowering) (after : Shared)
+      : Type 1 where
+    pub done : Label
+    pub crossed : Lowering
+    pub second : Lowering
+    pub crosses :
+        Adds
+          (record joined { loans = crossed.loans })
+          crossed
+          λ from to.
+            Writes from to
+              λ graph top code. (top ≡ jump_to done) × (block_at graph otherwise ≡ some code)
+    pub is_lent : loans_in crossed ≡ before
+    pub walks : WalksBody crossed second shared after on_false
+    pub ends : EndsOnFalse second last done there
+
+  abbrev pub EndsOnTrue : Lowering → Shared → Outcome
+  EndsOnTrue old shared last after =
+      (joined : Lowering) × Joins old joined there
+      × (((on_false ≡ Mir.skip)
+            × (after ≡ shared)
+            × Adds joined last (λ from to. Writes from to (Binds otherwise))
+            × Unit {1})
+          ⊎ TakesOther joined shared last after)
+
+abbrev pub EndsArms : Switch → Mir.Arms → Lowering → Shared → Outcome
+EndsArms switch arms old shared last after =
+    (armed : Lowering) × (cases : List Choice) × (default : Otherwise) × WalksArms old armed shared
+      after switch.done (loans_of switch.after) arms switch.cases cases default
+    × EndsSwitch armed last switch cases default
+
+abbrev pub Only : Shared → (Lowering → Type 0) → Outcome
+Only shared Ends last after = (after ≡ shared) × Ends last × Unit {1}
+
+-- What the statement does from the end of the body that it entered.
+abbrev pub Finishes : Scope → Lowering → Shared → Outcome
+Finishes (Scope.Storage outer in_shadow) old shared =
+    Only shared λ last. EndsStorage old last outer in_shadow
+Finishes (Scope.Block done after) old shared =
+    Only shared λ last. EndsBlock old last done (loans_of after)
+Finishes (Scope.Loop start after) old shared =
+    Only shared λ last. EndsLoop old last start (loans_of after) shared.is_generic
+Finishes (Scope.OnTrue otherwise before after on_false) old shared =
+    EndsOnTrue otherwise (loans_of before) (loans_of after) (body_of on_false) old shared
+Finishes (Scope.OnFalse done after) old shared =
+    Only shared λ last. EndsOnFalse old last done (loans_of after)
+Finishes (Scope.Arm switch before arms otherwise) old shared = λ last after.
+    (left : Lowering) × EndsArm old left switch (loans_of before)
+    × EndsArms switch (arms_with body_of arms otherwise) left shared last after
+Finishes (Scope.LastArm switch before label) old shared = λ last after.
+    (left : Lowering) × (after ≡ shared)
+    × EndsArm old left switch (loans_of before)
+    × EndsSwitch left last switch switch.cases (Otherwise.Goto label)
+
+abbrev pub Leads : Scope → Lowering → Shared → Outcome → Type 1
+Leads scope pass shared Wanted =
+    (last : Lowering) (after : Shared) → Finishes scope pass shared last after → Wanted last after
+
+-- The statement has this outcome now, or will have it once the body and the scope are done.
+abbrev pub Goes : Outcome → Lowering → Shared → Next → Type 1
+Goes Wanted pass shared None = Wanted pass shared
+Goes Wanted pass shared (Some next) =
+    (ended : Lowering) (between : Shared)
+    → WalksBody pass ended shared between (body_of next.1)
+    → Leads next.0 ended between Wanted

@@ -1,0 +1,608 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of the scan keeps its invariant.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Scan use
+    AreGone, AreHeld, AreSlots, AreTenants, Changes, Expires, Has, IsBefore, IsReload, IsVacant,
+    Keeps, Plan, Scan, Suits, holder_of, housed, positions, registers, slots
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Sets use
+    added_or_had, call_at, has_added, stay_gone, still_has
+from Rattle.flat.specs.Placed use AreAscending
+from Rattle.flat.specs.Swept use no_life
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, allocate-Holder as Holder, allocate-slots-Tenant as Tenant,
+    sweep-Life as Life
+from Rattle.flat_machine.specs.Allocated use may_hold
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLists.Cases use below_or_beyond, same_or_not
+from RattleLists.Elements use is_below, or_is
+from RattleLists.Members use in_at, in_front, in_front_or_last
+from RattleTables.Table use IsIn
+from native.Bool use leb
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-set_same, length, length-set,
+    set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The table of lives
+
+pub keeps_then :
+    {first second third : Sweeper} → Keeps first second → Keeps second third → Keeps first third
+keeps_then {first = first} {third = third} early late = record {
+  rest = late.rest ∙ ap (λ (it : Sweeper). record it { lives = third.lives }) early.rest;
+  count = late.count ∙ early.count;
+  ends = λ life. late.ends life ∙ early.ends life;
+  shares = λ life. late.shares life ∙ early.shares life;
+  partners = λ life. late.partners life ∙ early.partners life;
+}
+
+mod _ (field : Life → ℕ) (lives : List Life) (index : ℕ) (old new : Life)
+    (found : get_elem? lives index ≡ Some old) where
+  field_changes :
+      Changes
+        (λ life. field (get_or lives life no_life))
+        (λ life. field (get_or (set lives index new) life no_life))
+        index
+        (field new)
+  field_changes =
+      (ap field (get_or-set_same lives index new no_life (is_below lives index {a = old} found)),
+        λ other differs. ap field (get_or-set_other lives index other new no_life differs))
+
+  field_stays_at :
+      field new ≡ field old
+      → (life : ℕ)
+      → field (get_or (set lives index new) life no_life) ≡ field (get_or lives life no_life)
+  field_stays_at same life = elim (same_or_not life index) [
+    | inl here ↦
+        rw here
+          (field_changes.0 ∙ same ∙ sym (ap field (or_is lives index no_life {a = old} found)))
+    | inr other ↦ field_changes.1 life other
+  ]
+
+  field_stays :
+      field new ≡ field old
+      → ◌≡◌ {A = ℕ → ℕ}
+          (λ life. field (get_or (set lives index new) life no_life))
+          λ life. field (get_or lives life no_life)
+  field_stays same = λ i life. field_stays_at same life i
+
+pub keeps_lives : (s : Sweeper) (index : ℕ) (old new : Life)
+    → get_elem? s.lives index ≡ Some old
+    → (new.end ≡ old.end) × (new.shared ≡ old.shared) × (new.partner ≡ old.partner)
+    → Keeps s (record s { lives = set s.lives index new })
+keeps_lives s index old new found (end, shared, partner) = record {
+  rest = refl;
+  count = length-set s.lives index new;
+  ends = field_stays_at (λ (it : Life). it.end) s.lives index old new found end;
+  shares = field_stays_at (λ (it : Life). it.shared) s.lives index old new found shared;
+  partners = field_stays_at (λ (it : Life). it.partner) s.lives index old new found partner;
+}
+
+mod _ (s : Sweeper) (index : ℕ) (old : Life) (found : get_elem? s.lives index ≡ Some old)
+    (value : ℕ) where
+  pub sets_register :
+      let new = record s { lives = set s.lives index (record old { register = value }) } in
+      Changes (registers s) (registers new) index value × (slots s ≡ slots new)
+  sets_register =
+      let life = record old { register = value } in
+      (field_changes (λ (it : Life). it.register) s.lives index old life found,
+        sym (field_stays (λ (it : Life). it.slot) s.lives index old life found refl))
+
+  pub sets_slot :
+      let new = record s { lives = set s.lives index (record old { slot = value }) } in
+      Changes (slots s) (slots new) index value × (registers s ≡ registers new)
+  sets_slot =
+      let life = record old { slot = value } in
+      (field_changes (λ (it : Life). it.slot) s.lives index old life found,
+        sym (field_stays (λ (it : Life). it.register) s.lives index old life found refl))
+
+-- ## The steps
+
+pub still_held : (a : Allocator) (s : Sweeper) (register : ℕ) (holder : Holder)
+    → (register < 32) × (register < length a.holders)
+    → holder.life < length s.lives
+    → AreHeld a s a.busy
+    → AreHeld
+        (record a { holders = set a.holders register holder })
+        s
+        (bit_or a.busy (2 ^ (register % 32)))
+still_held a _ register holder (small, inside) exists held it busy =
+    elim (same_or_not it register) [
+      | inl same ↦ rw (same, get_or-set_same a.holders register holder _ inside) exists
+      | inr differs ↦ elim (added_or_had a.busy register small it busy) [
+        | inl same ↦ absurd (differs same)
+        | inr was ↦ rw (get_or-set_other a.holders register it holder _ differs) (held it was)
+      ]
+    ]
+
+pub held_is_small :
+    (is_float : Bool) (register : ℕ) → may_hold is_float register ≡ true → register < 32
+held_is_small true register holds = grind_qf
+held_is_small false register holds = grind_qf
+
+pub held_side : (is_float : Bool) (register : ℕ)
+    → may_hold is_float register ≡ true
+    → is_float ≡ leb 16 register
+held_side true register holds = grind_qf
+held_side false register holds = grind_qf
+
+ascend_more : (list : List (ℕ × ℕ)) (last : ℕ × ℕ)
+    → AreAscending list
+    → ((it : ℕ × ℕ) → IsIn it list → it.1 ≤ last.1)
+    → AreAscending (list ++ [ last ])
+ascend_more [] _ _ _ = tt
+ascend_more (only ∷ []) _ _ below = (below only (inl refl), tt)
+ascend_more (_ ∷ second ∷ rest) last ascend below =
+    (ascend.0, ascend_more (second ∷ rest) last ascend.1 λ it later. below it (inr later))
+
+mod _ (plan : Plan) (placed : List ℕ) (now : ℕ) where
+  mod _ {register slot : ℕ → ℕ} {a : Allocator} (scan : Scan plan placed now register slot a) where
+    pub moves_on : (new : Allocator) (later : ℕ)
+        → now ≤ later
+        → Expires a new later
+        → Scan plan placed later register slot new
+    moves_on new later after expires =
+        subst (Scan plan placed later register slot) (sym expires.rest) (record {
+          have_started = λ life is. omega (scan.have_started life is);
+          have_homes = scan.have_homes;
+          suit = scan.suit;
+          are_apart = scan.are_apart;
+          are_held = λ life is has. elim (scan.are_held life is has) [
+            | inl ended ↦ inl omega
+            | inr (busy, holds) ↦ elim (expires.have_ended (register life) busy) [
+              | inl still ↦ inr (still, holds)
+              | inr ended ↦
+                  let same : (holder_of a (register life)).end ≡ plan.end life =
+                    (scan.holders _ busy).1 ∙ ap plan.end holds in
+                  inl (omega only (same, ended))
+            ]
+          ];
+          holders = λ it busy. scan.holders it (expires.were_busy it busy);
+          holders_suit = λ it busy. scan.holders_suit it (expires.were_busy it busy);
+          hints_stay = scan.hints_stay;
+          are_slots = scan.are_slots;
+          reloads_ascend = scan.reloads_ascend;
+          are_reloads = λ it is.
+              let old = scan.are_reloads it is in
+              record {
+                is_needed = old.is_needed;
+                starts = old.starts;
+                has_started = omega old.has_started;
+                has_slot = old.has_slot;
+              };
+          calls_gone = (scan.calls_gone.0, stay_gone _ _ _ scan.calls_gone.1 later after);
+          divisions_gone = stay_gone _ _ _ scan.divisions_gone later after;
+        })
+
+    pub same_registers : {new : ℕ → ℕ} → register ≡ new → Scan plan placed now new slot a
+    same_registers same = subst (λ (it : ℕ → ℕ). Scan plan placed now it slot a) same scan
+
+    pub same_slots : {new : ℕ → ℕ} → slot ≡ new → Scan plan placed now register new a
+    same_slots same = subst (λ (it : ℕ → ℕ). Scan plan placed now register it a) same scan
+
+    pub passes_calls : (left : ℕ)
+        → AreGone plan.calls left now
+        → Scan plan placed now register slot (record a { calls_left = left })
+    passes_calls _ gone = record {
+      have_started = scan.have_started;
+      have_homes = scan.have_homes;
+      suit = scan.suit;
+      are_apart = scan.are_apart;
+      are_held = scan.are_held;
+      holders = scan.holders;
+      holders_suit = scan.holders_suit;
+      hints_stay = scan.hints_stay;
+      are_slots = scan.are_slots;
+      reloads_ascend = scan.reloads_ascend;
+      are_reloads = scan.are_reloads;
+      calls_gone = (scan.calls_gone.0, gone);
+      divisions_gone = scan.divisions_gone;
+    }
+
+    pub passes_divisions : (left : ℕ)
+        → AreGone plan.divisions left now
+        → Scan plan placed now register slot (record a { divisions_left = left })
+    passes_divisions _ gone = record {
+      have_started = scan.have_started;
+      have_homes = scan.have_homes;
+      suit = scan.suit;
+      are_apart = scan.are_apart;
+      are_held = scan.are_held;
+      holders = scan.holders;
+      holders_suit = scan.holders_suit;
+      hints_stay = scan.hints_stay;
+      are_slots = scan.are_slots;
+      reloads_ascend = scan.reloads_ascend;
+      are_reloads = scan.are_reloads;
+      calls_gone = scan.calls_gone;
+      divisions_gone = gone;
+    }
+
+    -- The scan reads neither table.
+    pub ignores_tables : (offsets waiting : List ℕ)
+        → Scan plan placed now register slot (record a { offsets = offsets; waiting = waiting })
+    ignores_tables _ _ = record {
+      have_started = scan.have_started;
+      have_homes = scan.have_homes;
+      suit = scan.suit;
+      are_apart = scan.are_apart;
+      are_held = scan.are_held;
+      holders = scan.holders;
+      holders_suit = scan.holders_suit;
+      hints_stay = scan.hints_stay;
+      are_slots = scan.are_slots;
+      reloads_ascend = scan.reloads_ascend;
+      are_reloads = scan.are_reloads;
+      calls_gone = scan.calls_gone;
+      divisions_gone = scan.divisions_gone;
+    }
+
+    pub last_call_is_past :
+        let call = (get_or a.calls a.calls_left (0, 0)).0 in
+        (call ≡ 0) ⊎ (IsIn call plan.calls × (call ≤ now))
+    last_call_is_past = elim (below_or_beyond a.calls_left (length a.calls)) [
+      | inl inside ↦
+          let found = get_elem?-eq-get_or a.calls (0, 0) inside in
+          let (listed, same) = call_at a.calls a.calls_left _ found in
+          let (are, gone) = scan.calls_gone in
+          inr
+            (rw (← same, ← are)
+                (in_at _ a.calls_left (get_elem?-eq-get_or (positions a.calls) 0 listed)),
+              rw (← same, are) (gone a.calls_left (omega only) (rw (← are) listed)))
+      | inr beyond ↦ inl (rw (get_or-eq_default a.calls (0, 0) beyond) refl)
+    ]
+
+    pub free_is_vacant :
+        (it : ℕ) → ¬ (it ≡ 255) → ¬ (Has a.busy it) → IsVacant plan placed now register it
+    free_is_vacant it some free life is same =
+        elim (scan.are_held life is λ none. some (sym same ∙ none)) [
+          | inl ended ↦ ended
+          | inr (busy, _) ↦ absurd (free (subst (Has a.busy) same busy))
+        ]
+
+    mod _ (new : ℕ → ℕ) (index : ℕ) (needed : plan.needs_home index ≡ true) where
+      mod _ {offset : ℕ} (changes : Changes slot new index offset)
+          (had_none : slot index ≡ 0xffffffff) where
+        keeps_slot : (life : ℕ) → ¬ (slot life ≡ 0xffffffff) → ¬ (new life ≡ 0xffffffff)
+        keeps_slot life has none =
+            has (sym (changes.1 life λ same. has (ap slot same ∙ had_none)) ∙ none)
+
+        pub takes_slot : (size : ℕ) (tenants : List Tenant) (next : ℕ)
+            → AreSlots plan new size tenants
+            → Scan plan placed now register new (housed a size tenants next)
+        takes_slot _ _ _ are_slots = record {
+          have_started = scan.have_started;
+          have_homes = λ life is none. keeps_slot life (scan.have_homes life is none);
+          suit = scan.suit;
+          are_apart = scan.are_apart;
+          are_held = scan.are_held;
+          holders = scan.holders;
+          holders_suit = scan.holders_suit;
+          hints_stay = scan.hints_stay;
+          are_slots = are_slots;
+          reloads_ascend = scan.reloads_ascend;
+          are_reloads = λ it is.
+              let old = scan.are_reloads it is in
+              record {
+                is_needed = old.is_needed;
+                starts = old.starts;
+                has_started = old.has_started;
+                has_slot = keeps_slot it.0 old.has_slot;
+              };
+          calls_gone = scan.calls_gone;
+          divisions_gone = scan.divisions_gone;
+        }
+
+      mod _ (changes : Changes slot new index a.frame_size) (size : ℕ)
+          (suits : size ≡ cond (plan.is_float index) 16 8) (room : a.frame_size + 16 < 0xffffffff)
+          {tenants : List Tenant} (moved : AreTenants plan new (a.frame_size + size) tenants) where
+        sizes : (size ≡ 8) ⊎ (size ≡ 16)
+        sizes = grind_qf only suits
+
+        wide_still : (life : ℕ)
+            → ¬ (new life ≡ 0xffffffff)
+            → plan.is_float life ≡ true
+            → (new life + 16 ≤ a.frame_size + size) × ((other : ℕ) → ¬ (new other ≡ new life + 8))
+        wide_still life has float =
+            let old = scan.are_slots in
+            let here = changes.0 in
+            elim (same_or_not life index) [
+              | inl same ↦
+                  let is : new life ≡ a.frame_size = ap new same ∙ here in
+                  let wide : size ≡ 16 = grind_qf only (suits, rw same at float) in
+                  (omega only (is, wide),
+                    λ other next. elim (same_or_not other index) [
+                      | inl also ↦ omega only (next, is, ap new also ∙ here)
+                      | inr differs ↦
+                          let stays = changes.1 other differs in
+                          omega only (next, is, stays,
+                            (old.inside other (omega only (next, is, stays, room))).1)
+                    ])
+              | inr differs ↦
+                  let stays = changes.1 life differs in
+                  let (below, apart) = old.are_wide life (λ none. has (stays ∙ none)) float in
+                  (omega only (stays, below),
+                    λ other next. elim (same_or_not other index) [
+                      | inl also ↦ omega only (next, stays, below, ap new also ∙ here)
+                      | inr also ↦ apart other (omega only (next, stays, changes.1 other also))
+                    ])
+            ]
+
+        pub more_slots : AreSlots plan new (a.frame_size + size) tenants
+        more_slots =
+            let old = scan.are_slots in
+            let here = changes.0 in
+            record {
+              has_tenants = moved;
+              size_fits = (omega old.size_fits.0, omega only (old.size_fits.1, sizes));
+              inside = λ life has. elim (same_or_not life index) [
+                | inl same ↦
+                    let is : new life ≡ a.frame_size = ap new same ∙ here in
+                    (omega old.size_fits.0, omega only (is, sizes), omega old.size_fits.1)
+                | inr other ↦
+                    let is = changes.1 life other in
+                    let (above, below, even) = old.inside life omega in (omega, omega, omega)
+              ];
+              differ = λ life other has same. elim (same_or_not life index) [
+                | inl is ↦ elim (same_or_not other index) [
+                  | inl also ↦ inl (is ∙ sym also)
+                  | inr differs ↦
+                      let top : slot other ≡ a.frame_size =
+                        sym (changes.1 other differs) ∙ sym same ∙ ap new is ∙ here in
+                      absurd (omega (old.inside other omega).1)
+                ]
+                | inr differs ↦
+                    let stays = changes.1 life differs in
+                    elim (same_or_not other index) [
+                      | inl is ↦
+                          let top : slot life ≡ a.frame_size =
+                            sym stays ∙ same ∙ ap new is ∙ here in
+                          absurd (omega (old.inside life omega).1)
+                      | inr also ↦
+                          old.differ life other omega (sym stays ∙ same ∙ changes.1 other also)
+                    ]
+              ];
+              are_needed = λ life unneeded.
+                  changes.1 life (λ same. cc (ap plan.needs_home same))
+                  ∙ old.are_needed life unneeded;
+              are_wide = wide_still;
+            }
+
+      hints_still_stay : {value : ℕ}
+          → Changes register new index value
+          → (life : ℕ) → plan.needs_home life ≡ false
+          → new life ≡ plan.hint life
+      hints_still_stay changes life unneeded =
+          changes.1 life (λ same. cc (ap plan.needs_home same)) ∙ scan.hints_stay life unneeded
+
+      mod _ (changes : Changes register new index 255) where
+        other_register : (life : ℕ) → ¬ (new life ≡ 255) → new life ≡ register life
+        other_register life has = changes.1 life λ same. has (ap new same ∙ changes.0)
+
+        had_register : (life : ℕ) → ¬ (new life ≡ 255) → ¬ (register life ≡ 255)
+        had_register life has none = has (other_register life has ∙ none)
+
+        pub spills : ¬ (slot index ≡ 0xffffffff) → Scan plan placed now new slot a
+        spills has_slot = record {
+          have_started = scan.have_started;
+          have_homes = λ life is none. elim (same_or_not life index) [
+            | inl same ↦ rw same has_slot
+            | inr other ↦ scan.have_homes life is (sym (changes.1 life other) ∙ none)
+          ];
+          suit = λ life is has.
+              rw (other_register life has) (scan.suit life is (had_register life has));
+          are_apart = λ first second is also has same.
+              scan.are_apart first second is also (had_register first has) (
+                sym (other_register first has)
+                ∙ same
+                ∙ other_register second λ none. has (same ∙ none));
+          are_held = λ life is has.
+              rw (other_register life has) (scan.are_held life is (had_register life has));
+          holders = scan.holders;
+          holders_suit = scan.holders_suit;
+          hints_stay = hints_still_stay changes;
+          are_slots = scan.are_slots;
+          reloads_ascend = scan.reloads_ascend;
+          are_reloads = scan.are_reloads;
+          calls_gone = scan.calls_gone;
+          divisions_gone = scan.divisions_gone;
+        }
+
+        pub vacates : (it : ℕ)
+            → ¬ (it ≡ 255)
+            → (holder_of a it).life ≡ index
+            → IsVacant plan placed now new it
+        vacates it some holds life is same =
+            let has : ¬ (new life ≡ 255) = λ none. some (sym same ∙ none) in
+            let had : register life ≡ it = sym (other_register life has) ∙ same in
+            elim (scan.are_held life is (had_register life has)) [
+              | inl ended ↦ ended
+              | inr (_, holder) ↦
+                  let is_index : life ≡ index =
+                    sym holder ∙ ap (λ one. (holder_of a one).life) had ∙ holds in
+                  absurd (has (ap new is_index ∙ changes.0))
+            ]
+
+      mod _ (it : ℕ) (changes : Changes register new index it) (starts : plan.start index ≡ now)
+          (vacant : IsVacant plan placed now register it) (suits : Suits plan a.reloaded index it)
+          (inside : it < length a.holders) where
+        abbrev holder : Holder
+        holder = record { life = index; start = now; end = plan.end index }
+
+        abbrev after : Allocator
+        after = record a {
+          holders = set a.holders it holder;
+          busy = bit_or a.busy (2 ^ (it % 32));
+          used = bit_or a.used (2 ^ (it % 32));
+        }
+
+        small : it < 32
+        small = held_is_small _ it suits.kind
+
+        holds_it : holder_of after it ≡ holder
+        holds_it = get_or-set_same a.holders it holder _ inside
+
+        holds_other : (other : ℕ) → ¬ (other ≡ it) → holder_of after other ≡ holder_of a other
+        holds_other other differs = get_or-set_other a.holders it other holder _ differs
+
+        new_or_old : (life : ℕ)
+            → IsIn life (index ∷ placed)
+            → (life ≡ index) ⊎ (IsIn life placed × (new life ≡ register life))
+        new_or_old life is = elim (same_or_not life index) [
+          | inl same ↦ inl same
+          | inr other ↦ elim is [
+            | inl same ↦ inl same
+            | inr before ↦ inr (before, changes.1 life other)
+          ]
+        ]
+
+        comes_before : (life : ℕ) → IsIn life placed → register life ≡ it → IsBefore plan life index
+        comes_before life is same = (omega (scan.have_started life is), omega (vacant life is same))
+
+        pub holds : Scan plan (index ∷ placed) now new slot after
+        holds = record {
+          have_started = λ life is. elim is [
+            | inl same ↦ omega (ap plan.start same)
+            | inr before ↦ scan.have_started life before
+          ];
+          have_homes = λ life is none. elim (new_or_old life is) [
+            | inl same ↦ absurd (omega (small, ap new same, changes.0))
+            | inr (before, stays) ↦ scan.have_homes life before (sym stays ∙ none)
+          ];
+          suit = λ life is has. elim (new_or_old life is) [
+            | inl same ↦ rw (same, changes.0) (suits, has_added a.used it small)
+            | inr (before, stays) ↦
+                let (old, used) = scan.suit life before λ none. has (stays ∙ none) in
+                rw stays (old, still_has a.used it small _ used)
+          ];
+          are_apart = λ first second is also has same. elim (new_or_old first is) [
+            | inl first_new ↦ elim (new_or_old second also) [
+              | inl second_new ↦ inl (first_new ∙ sym second_new)
+              | inr (before, stays) ↦ rw first_new (
+                  inr (inr (
+                    comes_before second before
+                      (sym stays ∙ sym same ∙ ap new first_new ∙ changes.0))))
+            ]
+            | inr (before, stays) ↦ elim (new_or_old second also) [
+              | inl second_new ↦ rw second_new (
+                  inr (inl
+                    (comes_before first before (sym stays ∙ same ∙ ap new second_new ∙ changes.0))))
+              | inr (too, remains) ↦
+                  scan.are_apart first second before too (λ none. has (stays ∙ none))
+                    (sym stays ∙ same ∙ remains)
+            ]
+          ];
+          are_held = λ life is has. elim (new_or_old life is) [
+            | inl same ↦
+                rw (same, changes.0)
+                  (inr (has_added a.busy it small, ap (λ (one : Holder). one.life) holds_it))
+            | inr (before, stays) ↦ elim (same_or_not (register life) it) [
+              | inl same ↦ inl (vacant life before same)
+              | inr other ↦ elim (scan.are_held life before λ none. has (stays ∙ none)) [
+                | inl ended ↦ inl ended
+                | inr (busy, held) ↦ rw stays (
+                    inr (still_has a.busy it small _ busy,
+                      ap (λ (one : Holder). one.life) (holds_other _ other) ∙ held))
+              ]
+            ]
+          ];
+          holders = λ other busy. elim (same_or_not other it) [
+            | inl same ↦ rw (same, holds_it) (needed, refl)
+            | inr differs ↦ elim (added_or_had a.busy it small other busy) [
+              | inl same ↦ absurd (differs same)
+              | inr was ↦ rw (holds_other other differs) (scan.holders other was)
+            ]
+          ];
+          holders_suit = λ other busy. elim (same_or_not other it) [
+            | inl same ↦ rw (same, holds_it) suits.kind
+            | inr differs ↦ elim (added_or_had a.busy it small other busy) [
+              | inl same ↦ absurd (differs same)
+              | inr was ↦ rw (holds_other other differs) (scan.holders_suit other was)
+            ]
+          ];
+          hints_stay = hints_still_stay changes;
+          are_slots = scan.are_slots;
+          reloads_ascend = scan.reloads_ascend;
+          are_reloads = scan.are_reloads;
+          calls_gone = scan.calls_gone;
+          divisions_gone = scan.divisions_gone;
+        }
+
+    pub reloads : (index : ℕ)
+        → IsReload plan now slot (index, now)
+        → Scan plan placed now register slot
+            (record a { reloaded = a.reloaded ++ [ (index, now) ] })
+    reloads index is_reload = record {
+      have_started = scan.have_started;
+      have_homes = scan.have_homes;
+      suit = λ life is has.
+          let (old, used) = scan.suit life is has in
+          (record {
+            kind = old.kind;
+            divisions = old.divisions;
+            calls = elim old.calls [
+              | inl kept ↦ inl kept
+              | inr (inl listed) ↦ inr (inl (in_front a.reloaded _ _ listed))
+              | inr (inr none) ↦ inr (inr none)
+            ];
+          },
+            used);
+      are_apart = scan.are_apart;
+      are_held = scan.are_held;
+      holders = scan.holders;
+      holders_suit = scan.holders_suit;
+      hints_stay = scan.hints_stay;
+      are_slots = scan.are_slots;
+      reloads_ascend =
+          ascend_more a.reloaded (index, now) scan.reloads_ascend
+            λ it is. (scan.are_reloads it is).has_started;
+      are_reloads = λ it is. elim (in_front_or_last a.reloaded (index, now) it is) [
+        | inl before ↦ scan.are_reloads it before
+        | inr same ↦ subst (IsReload plan now slot) (sym same) is_reload
+      ];
+      calls_gone = scan.calls_gone;
+      divisions_gone = scan.divisions_gone;
+    }
+
+    -- A life that is kept in the frame alone is in nobody's way.
+    pub counts_spilled : (index : ℕ)
+        → plan.start index ≡ now
+        → register index ≡ 255
+        → ¬ (slot index ≡ 0xffffffff)
+        → Scan plan (index ∷ placed) now register slot a
+    counts_spilled index starts none has_slot =
+        let before = λ (life : ℕ) (is : IsIn life (index ∷ placed)) (has : ¬ (register life ≡ 255)).
+          elim is as (λ _. IsIn life placed) [
+            | inl same ↦ absurd (has (ap register same ∙ none))
+            | inr old ↦ old
+          ] in
+        record {
+          have_started = λ life is. elim is [
+            | inl same ↦ omega (ap plan.start same)
+            | inr old ↦ scan.have_started life old
+          ];
+          have_homes = λ life is lacks. elim is [
+            | inl same ↦ rw same has_slot
+            | inr old ↦ scan.have_homes life old lacks
+          ];
+          suit = λ life is has. scan.suit life (before life is has) has;
+          are_apart = λ first second is also has same.
+              scan.are_apart first second (before first is has)
+                (before second also λ lacks. has (same ∙ lacks)) has same;
+          are_held = λ life is has. scan.are_held life (before life is has) has;
+          holders = scan.holders;
+          holders_suit = scan.holders_suit;
+          hints_stay = scan.hints_stay;
+          are_slots = scan.are_slots;
+          reloads_ascend = scan.reloads_ascend;
+          are_reloads = scan.are_reloads;
+          calls_gone = scan.calls_gone;
+          divisions_gone = scan.divisions_gone;
+        }

@@ -1,0 +1,1583 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Explores every run of a program, as `danger check` explores a model.
+//!
+//! A state is where every thread has just done something that another can see. A step runs one
+//! thread to its next such operation, and every choice that the semantics leaves open inside it,
+//! such as which write an atomic read finds, is enumerated. A state is known by the script of
+//! choices that first reached it, and a counterexample is such a script, which a fresh machine
+//! replays. A state keeps only its hash, its parent and the picks of the step from there. To expand
+//! one, the explorer restores the nearest of its ancestors that a few snapshots in its cache hold,
+//! replays the steps from there, and keeps snapshots of the states that it passes through. With
+//! `by_replay` it replays the whole script on a fresh machine instead. States are told apart by
+//! `Machine::fingerprint`.
+
+use crate::machine::canon::Digests;
+use crate::machine::{Machine, Reduction, Snapshot};
+use crate::machine::view::ThreadId;
+use crate::outcome::{Fault, Outcome};
+use crate::language::bytes::Byte;
+use crate::liveness::{action, Graph, NO_ACTION, Violation, WHOLE_THREAD};
+use crate::program::Program;
+use crate::run::Options;
+use base::ItemId;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// A refinement, as `check.rs` checks one: `map` sends each state to an image, which `init` must
+/// accept in the first state, and every step must leave unchanged or take to one that `next`
+/// accepts. `map` takes what an invariant does; `init` takes a reference to an image and `next`
+/// two. An image must be plain data, compared by its bytes.
+#[derive(Drop)]
+pub struct Refinement {
+    pub name: String,
+    pub map: ItemId,
+    pub init: ItemId,
+    pub next: ItemId,
+}
+
+#[derive(Drop)]
+pub struct Exploration {
+    /// Whether a plain access to memory after the first spawn is an interleaving point too.
+    pub is_fine: bool,
+    /// Whether steps take the shape `(R|N) L*` of Danger's reduction, for a lowered Danger model
+    /// whose `std::danger` calls say which are operations and which move left.
+    pub reduces: bool,
+    /// Whether an atomic read always finds the latest write, which explores only sequentially
+    /// consistent runs.
+    pub is_sequential: bool,
+    /// Optional cap on distinct states. A non-improving revisit never consumes the budget.
+    pub max_states: Option<u64>,
+    /// The statements that one step may run before it is taken to loop forever.
+    pub step_budget: u64,
+    /// Functions that take no arguments, or a reference to `state`, and return a `bool` that must
+    /// hold in every state. Each has a name for reports.
+    pub invariants: Vec<(String, ItemId)>,
+    /// `p ~> q` properties, each a name and two predicates of the kind `invariants` are: whenever
+    /// `p` holds, `q` holds then or later, on every run that is weakly fair to the fair threads.
+    pub properties: Vec<(String, ItemId, ItemId)>,
+    /// `eventually always p` properties, each a name and a predicate: every run that is weakly
+    /// fair to the fair threads reaches a point after which `p` always holds.
+    pub persistence: Vec<(String, ItemId)>,
+    /// Refinements that every step must keep to.
+    pub refinements: Vec<Refinement>,
+    /// The procs whose threads are weakly fair, by name; every thread is when this is `None`.
+    pub fair: Option<Vec<String>>,
+    /// The procs whose threads may wait forever when the run ends, as Danger's `daemon` ones may.
+    pub daemons: Vec<String>,
+    /// The procs whose threads are strongly fair: one enabled again and again steps again and
+    /// again. Receiving from each sender through Danger's mailboxes always is.
+    pub strong: Vec<String>,
+    pub state: Option<ItemId>,
+    /// Runs this script and reports where it ends, instead of exploring.
+    pub replay: Option<Vec<u32>>,
+    /// Whether each state is rebuilt by replaying its script, instead of from a snapshot.
+    pub by_replay: bool,
+    /// `std::danger::model::violated`, in a lowered Danger program: judged in every state like an
+    /// invariant, it names the first of the program's invariants that is false.
+    pub model: Option<ItemId>,
+    /// Paths, such as `heap::`, inside which nothing is visible: a step runs on through any atomic
+    /// access or fence there, though it still ends when its thread blocks. That assumes each
+    /// operation of theirs is atomic to the program, which is the program's to justify.
+    pub opaque: Vec<String>,
+    /// The most times a run may switch away from a thread that could have gone on. A state
+    /// reached again with fewer is expanded again.
+    pub max_preemptions: Option<u32>,
+    /// Whether the newest state is expanded first, which reaches a deep failure sooner, instead of
+    /// the oldest. Either way every state is visited once.
+    pub is_depth_first: bool,
+    /// How many snapshots of states are kept at once, to replay from.
+    pub max_snapshots: usize,
+    /// Whether to count the statements each function runs in steps, and print the most.
+    pub is_profiled: bool,
+    /// How many states waiting to be expanded keep the snapshot they were reached in. Each costs
+    /// the memory its steps wrote, from a few kilobytes to a megabyte; past this many, a state is
+    /// rebuilt by replaying its steps from a cached ancestor.
+    pub max_waiting: usize,
+    pub ignores_main: bool,
+}
+
+impl Exploration {
+    pub fn new() -> Self {
+        Exploration {
+            is_fine: false,
+            is_sequential: false,
+            reduces: false,
+            max_states: None,
+            step_budget: 10_000_000,
+            invariants: Vec::new(),
+            properties: Vec::new(),
+            persistence: Vec::new(),
+            refinements: Vec::new(),
+            fair: None,
+            daemons: Vec::new(),
+            strong: Vec::new(),
+            state: None,
+            replay: None,
+            by_replay: false,
+            is_depth_first: false,
+            max_preemptions: None,
+            model: None,
+            opaque: Vec::new(),
+            max_snapshots: 64,
+            max_waiting: 1 << 13,
+            is_profiled: false,
+            ignores_main: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Incomplete,
+}
+
+#[derive(Drop)]
+pub struct Explored {
+    pub verdict: Verdict,
+    pub states: u64,
+    pub transitions: u64,
+    /// The statements that every replay ran, in all.
+    pub statements: u64,
+    pub report: String,
+}
+
+#[derive(Clone, Drop)]
+struct Footprint {
+    reads: Vec<u64>,
+    writes: Vec<u64>,
+    dirty: bool,
+}
+
+impl Footprint {
+    fn dirty() -> Self {
+        Footprint {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            dirty: true,
+        }
+    }
+
+    fn independent(&self, other: &Footprint) -> bool {
+        if self.dirty || other.dirty {
+            return false;
+        }
+        if (self.reads.is_empty() && self.writes.is_empty())
+            || (other.reads.is_empty() && other.writes.is_empty())
+        {
+            return false;
+        }
+        for w in self.writes.iter() {
+            if other.reads.contains(w) || other.writes.contains(w) {
+                return false;
+            }
+        }
+        for w in other.writes.iter() {
+            if self.reads.contains(w) || self.writes.contains(w) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A state, by how it was first reached: its parent and the picks of the step from there.
+#[derive(Drop)]
+struct Node {
+    parent: usize,
+    picks: Vec<u32>,
+    preemptions: u32,
+}
+
+const ROOT: usize = usize::MAX;
+
+/// A machine after replaying a script. `ending` is how the run ended, if it did, and `stopped` is
+/// whether it stopped at a state with no thread that could move.
+#[derive(Drop)]
+#[partial]
+struct Replayed<'a> {
+    machine: Machine<'a>,
+    ending: Option<Outcome>,
+    is_stuck: bool,
+    picks: Vec<u32>,
+    counts: Vec<u32>,
+    last_stale: Option<usize>,
+    has_diverged: bool,
+    statements: u64,
+    /// Whether this is the machine that the snapshots share a table of types with.
+    is_shared: bool,
+}
+
+/// Whether a run that ended this way did nothing wrong.
+fn ends_well(outcome: Outcome) -> bool {
+    matches!(outcome, Outcome::Returned(0) | Outcome::Exited(0))
+}
+
+#[derive(Drop)]
+#[partial]
+struct Explorer<'p> {
+    program: &'p Program,
+    entry: ItemId,
+    options: &'p Options,
+    exploration: &'p Exploration,
+    /// The opaque paths at whose calls a step that already did something visible in one ends,
+    /// when a liveness property is checked; see `Machine::take_step`.
+    splitting: Vec<String>,
+    /// How steps merge operations; see `Machine::run_step`.
+    reduction: Reduction,
+    /// The most operations a reduced step ran past where it should have ended, in any state.
+    missed_boundaries: u64,
+    nodes: Vec<Node>,
+    seen: HashMap<u64, usize>,
+    transitions: u64,
+    statements: u64,
+    endings: u64,
+    /// The machine that every snapshot is restored into, so that they share one table of types.
+    machine: Option<Machine<'p>>,
+    /// Snapshots of a few states, to replay others from.
+    cache: Vec<Cached<'p>>,
+    /// How many times the cache has been used, which orders its entries by when they were last.
+    uses: u64,
+    /// Whether a state where the threads' runs first part is pinned in the cache.
+    has_pinned_branch: bool,
+    /// Whether a step was left out for taking a run past `max_preemptions`.
+    is_bounded: bool,
+    /// Whether some run read a clock, which the hash leaves out.
+    has_read_clock: bool,
+    /// Snapshots of states waiting to be expanded, taken when they were reached, so that expanding
+    /// one needn't replay its steps. Past `max_waiting` a state is rebuilt instead.
+    waiting: HashMap<usize, Snapshot<'p>>,
+    /// The steps replayed to rebuild states, and the statements they ran.
+    rebuilt_steps: u64,
+    rebuilt_statements: u64,
+    /// The hashes of blocks, kept from one state to the next.
+    digests: Digests,
+    /// The states, steps and truths of the properties, kept only when there are properties.
+    graph: Option<Graph>,
+    /// With `is_profiled`, the statements each function ran in steps.
+    profile: HashMap<&'p str, u64>,
+    /// For each state, the image of each refinement's mapping there.
+    images: Vec<Vec<Vec<Byte>>>,
+    /// Memoized `(refinement_idx, from_bytes, to_bytes)` pairs already accepted by `next`.
+    refines_cache: HashSet<(usize, Vec<u8>, Vec<u8>)>,
+    /// Sleep sets per state for partial-order reduction (empty when POR is off).
+    sleep: Vec<Vec<(ThreadId, Footprint)>>,
+    /// Number of redundant independent transitions pruned by sleep-set POR.
+    por_pruned: u64,
+    /// The threads seen running a proc, and those of them running a fair one, as bits.
+    in_procs: u64,
+    in_fair_procs: u64,
+}
+
+/// What replaying a counterexample must reach.
+#[derive(Drop)]
+enum Expect {
+    Nothing,
+    Ending(Outcome),
+    BlockedAtEnd(Outcome),
+    Deadlock,
+    Invariant(String),
+    FinalInvariant(Outcome, String),
+}
+
+/// The snapshot of a state, and when it was last used. A pinned one, such as the first state, is
+/// never dropped.
+#[derive(Drop)]
+#[partial]
+struct Cached<'p> {
+    node: usize,
+    snapshot: Snapshot<'p>,
+    used: u64,
+    is_pinned: bool,
+}
+
+impl Program {
+    /// Explores every run of `entry`, a `main` that takes nothing, in breadth-first order.
+    pub fn explore(&self, entry: ItemId, options: &Options, exploration: &Exploration) -> Explored {
+        let mut explorer = Explorer {
+            program: self,
+            entry,
+            options,
+            exploration,
+            splitting: splitting(exploration),
+            reduction: reduction(exploration),
+            missed_boundaries: 0,
+            nodes: Vec::new(),
+            seen: HashMap::new(),
+            transitions: 0,
+            statements: 0,
+            endings: 0,
+            machine: None,
+            cache: Vec::new(),
+            uses: 0,
+            has_pinned_branch: false,
+            is_bounded: false,
+            has_read_clock: false,
+            waiting: HashMap::new(),
+            rebuilt_steps: 0,
+            rebuilt_statements: 0,
+            digests: Digests::default(),
+            graph: (!exploration.properties.is_empty() || !exploration.persistence.is_empty())
+                .then(|| Graph::new(exploration.properties.len(), exploration.persistence.len())),
+            in_procs: 0,
+            in_fair_procs: 0,
+            images: Vec::new(),
+            refines_cache: HashSet::new(),
+            sleep: Vec::new(),
+            por_pruned: 0,
+            profile: HashMap::new(),
+        };
+        let (verdict, report) = match &exploration.replay {
+            Some(script) => explorer.replay_only(script.clone()),
+            None => explorer.search(),
+        };
+        explorer.print_profile();
+        Explored {
+            verdict,
+            states: explorer.seen.len() as u64,
+            transitions: explorer.transitions,
+            statements: explorer.statements,
+            report,
+        }
+    }
+}
+
+impl<'p> Explorer<'p> {
+    /// Replays the script on a fresh machine until it has made the first `length` picks, and then
+    /// takes `more` steps, by the rest of the script and then the first of each choice.
+    fn replay(
+        &mut self,
+        script: Vec<u32>,
+        length: usize,
+        more: usize,
+        trace: Option<&mut String>,
+    ) -> Replayed<'p> {
+        let steps = self.options.limits.max_interpreted_steps;
+        let mut machine = Machine::new(self.program, self.options, steps);
+        self.digests.forget_types();
+        if self.exploration.is_profiled {
+            machine.start_profile();
+        }
+        machine.follow(script, self.exploration.is_sequential);
+        let (ending, is_stuck) = match machine.begin(self.entry) {
+            Err(outcome) => (Some(outcome), false),
+            Ok(()) => run(&mut machine, self.exploration, &self.splitting, self.reduction, length, more, trace),
+        };
+        let is_shared = self.machine.is_none();
+        self.finish(machine, ending, is_stuck, steps, is_shared)
+    }
+
+    /// The machine that snapshots are restored into.
+    fn shared_machine(&mut self) -> Machine<'p> {
+        match self.machine.take() {
+            Some(machine) => machine,
+            None => {
+                let steps = self.options.limits.max_interpreted_steps;
+                let mut machine = Machine::new(self.program, self.options, steps);
+                self.digests.forget_types();
+                if self.exploration.is_profiled {
+                    machine.start_profile();
+                }
+                machine
+            }
+        }
+    }
+
+    fn cached(&mut self, node: usize) -> Option<usize> {
+        let index = self.cache.iter().position(|entry| entry.node == node)?;
+        self.uses += 1;
+        if let Some(entry) = self.cache.get_mut(index) {
+            entry.used = self.uses;
+        }
+        Some(index)
+    }
+
+    /// Keeps a snapshot, dropping the one least recently used if the cache is full.
+    fn remember(&mut self, node: usize, snapshot: Snapshot<'p>, is_pinned: bool) {
+        if self.cache.iter().any(|entry| entry.node == node) {
+            return;
+        }
+        let unpinned = self.cache.iter().filter(|entry| !entry.is_pinned).count();
+        if unpinned >= self.exploration.max_snapshots.max(1) {
+            let oldest = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.is_pinned)
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(index, _)| index);
+            if let Some(index) = oldest {
+                self.cache.swap_remove(index);
+            }
+        }
+        self.uses += 1;
+        self.cache.push(Cached {
+            node,
+            snapshot,
+            used: self.uses,
+            is_pinned,
+        });
+    }
+
+    /// Takes the snapshot of a state out of the cache, replaying the steps to it from its nearest
+    /// ancestor that the cache holds, and keeping a snapshot of each state on the way.
+    fn rebuild(&mut self, node: usize) -> Result<Cached<'p>, Outcome> {
+        if let Some(snapshot) = self.waiting.remove(&node) {
+            return Ok(Cached {
+                node,
+                snapshot,
+                used: self.uses,
+                is_pinned: false,
+            });
+        }
+        let mut chain = Vec::new();
+        let mut at = node;
+        let base = loop {
+            if let Some(index) = self.cached(at) {
+                break index;
+            }
+            chain.push(at);
+            match self.nodes.get(at) {
+                Some(found) if found.parent != ROOT => at = found.parent,
+                _ => return Err(Outcome::Faulted(Fault::WrongType)),
+            }
+        };
+        if chain.is_empty() {
+            return Ok(self.cache.swap_remove(base));
+        }
+        let mut machine = self.shared_machine();
+        let restored = match self.cache.get(base) {
+            Some(entry) => machine.restore(&entry.snapshot),
+            None => Err(Outcome::Faulted(Fault::WrongType)),
+        };
+        if let Err(outcome) = restored {
+            self.machine = Some(machine);
+            return Err(outcome);
+        }
+        let mut last = None;
+        for step in chain.iter().rev() {
+            let picks = self.nodes.get(*step).map_or(Vec::new(), |found| found.picks.clone());
+            let length = picks.len();
+            let steps = machine.steps_left();
+            machine.follow(picks, self.exploration.is_sequential);
+            let (ending, is_stuck) = run(&mut machine, self.exploration, &self.splitting, self.reduction, length, 0, None);
+            let ran = steps.saturating_sub(machine.steps_left());
+            self.statements = self.statements.saturating_add(ran);
+            self.rebuilt_statements = self.rebuilt_statements.saturating_add(ran);
+            self.rebuilt_steps += 1;
+            if let Some(outcome) = ending {
+                self.machine = Some(machine);
+                return Err(outcome);
+            }
+            if is_stuck {
+                self.machine = Some(machine);
+                return Err(Outcome::Faulted(Fault::WrongType));
+            }
+            let snapshot = match machine.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(outcome) => {
+                    self.machine = Some(machine);
+                    return Err(outcome);
+                }
+            };
+            if *step == node {
+                last = Some(snapshot);
+            } else {
+                self.remember(*step, snapshot, false);
+            }
+        }
+        self.machine = Some(machine);
+        match last {
+            Some(snapshot) => Ok(Cached {
+                node,
+                snapshot,
+                used: self.uses,
+                is_pinned: false,
+            }),
+            None => Err(Outcome::Faulted(Fault::WrongType)),
+        }
+    }
+
+    /// Restores a snapshot into the shared machine, and takes one step by the script.
+    fn step_from(&mut self, snapshot: &Snapshot<'p>, script: Vec<u32>) -> Replayed<'p> {
+        let mut machine = self.shared_machine();
+        if let Err(outcome) = machine.restore(snapshot) {
+            return self.finish(machine, Some(outcome), false, 0, true);
+        }
+        let steps = machine.steps_left();
+        machine.follow(script, self.exploration.is_sequential);
+        let (ending, is_stuck) = run(&mut machine, self.exploration, &self.splitting, self.reduction, 0, 1, None);
+        self.finish(machine, ending, is_stuck, steps, true)
+    }
+
+    fn finish(
+        &mut self,
+        mut machine: Machine<'p>,
+        ending: Option<Outcome>,
+        is_stuck: bool,
+        steps: u64,
+        is_shared: bool,
+    ) -> Replayed<'p> {
+        self.missed_boundaries = self.missed_boundaries.max(machine.missed_boundaries());
+        let (picks, counts, last_stale, has_diverged) = match machine.take_script() {
+            Some(mut script) => {
+                let made = script.counts.len();
+                let last_stale = script.last_stale;
+                let has_diverged = script.has_diverged;
+                script.picks.truncate(made);
+                (script.picks, script.counts, last_stale, has_diverged)
+            }
+            None => (Vec::new(), Vec::new(), None, false),
+        };
+        self.has_read_clock |= machine.has_read_clock();
+        for (name, count) in machine.take_profile() {
+            let total = self.profile.entry(name).or_insert(0);
+            *total = total.saturating_add(count);
+        }
+        let statements = steps.saturating_sub(machine.steps_left());
+        self.statements = self.statements.saturating_add(statements);
+        Replayed {
+            machine,
+            ending,
+            is_stuck,
+            picks,
+            counts,
+            last_stale,
+            has_diverged,
+            statements,
+            is_shared,
+        }
+    }
+
+    fn path(&self, node: usize) -> Vec<u32> {
+        let mut segments = Vec::new();
+        let mut at = node;
+        while let Some(found) = self.nodes.get(at) {
+            segments.push(&found.picks);
+            at = found.parent;
+        }
+        let mut script = Vec::new();
+        for segment in segments.iter().rev() {
+            script.extend_from_slice(segment);
+        }
+        script
+    }
+
+    /// Admits a new state, or finds the one that it is, and gives its number, unless the bound on
+    /// preemptions leaves it out. An invariant that fails gives a report.
+    fn admit(
+        &mut self,
+        mut reached: Replayed<'p>,
+        parent: usize,
+        from: usize,
+        child_sleep: Vec<(ThreadId, Footprint)>,
+        use_por: bool,
+        frontier: &mut VecDeque<usize>,
+    ) -> Result<Option<usize>, (Verdict, String)> {
+        let preemptions = reached.machine.preemptions();
+        if self.exploration.max_preemptions.is_some_and(|most| preemptions > most) {
+            self.is_bounded = true;
+            self.keep(reached.machine, reached.is_shared);
+            return Ok(None);
+        }
+        let picks = if from == 0 {
+            reached.picks
+        } else {
+            reached.picks.get(from..).map_or(Vec::new(), |rest| rest.to_vec())
+        };
+        let has_previous = self.exploration.max_preemptions.is_some();
+        let fingerprint = reached.machine.fingerprint(&mut self.digests, has_previous);
+        let found = self.seen.get(&fingerprint).copied();
+        let is_new = match found {
+            None => true,
+            Some(id) => {
+                self.exploration.max_preemptions.is_some()
+                    && self.nodes.get(id).is_some_and(|node| preemptions < node.preemptions)
+            }
+        };
+        if !is_new {
+            if let Some(id) = found {
+                if use_por {
+                    if let Some(existing) = self.sleep.get_mut(id) {
+                        let before_len = existing.len();
+                        existing.retain(|(tid, _)| child_sleep.iter().any(|(c, _)| c == tid));
+                        if existing.len() < before_len {
+                            frontier.push_back(id);
+                        }
+                    }
+                }
+                let to = self.images.get(id).cloned().unwrap_or_default();
+                if let Err(why) = self.refines(&mut reached.machine, parent, &to) {
+                    self.keep(reached.machine, reached.is_shared);
+                    let mut script = self.path(parent);
+                    script.extend_from_slice(&picks);
+                    return Err((Verdict::Fail, self.counterexample(&why, script, Expect::Nothing)));
+                }
+            }
+            self.keep(reached.machine, reached.is_shared);
+            return Ok(found);
+        }
+        // Only a distinct state spends a slot. A cheaper path to a known state
+        // under --preemptions needs expanding again even at the exact limit.
+        if found.is_none() && self.exploration.max_states.is_some_and(|n| self.seen.len() as u64 >= n) {
+            self.keep(reached.machine, reached.is_shared);
+            let why = format!("stopped after {} states, the bound that --max-states sets", self.seen.len());
+            // Older drivers discover model options in the output of a small
+            // bounded run. Preserve its replay even for a one-state budget.
+            let mut script = self.path(parent);
+            script.extend_from_slice(&picks);
+            let report = self.counterexample(&why, script, Expect::Nothing);
+            return Err((Verdict::Incomplete, format!("{report}{}", self.bounds())));
+        }
+        let id = self.nodes.len();
+        self.seen.insert(fingerprint, id);
+        self.nodes.push(Node {
+            parent,
+            picks,
+            preemptions,
+        });
+        if use_por {
+            self.sleep.push(child_sleep);
+        }
+        if id == 0 && reached.is_shared && !self.exploration.by_replay {
+            if let Ok(snapshot) = reached.machine.take_snapshot() {
+                self.remember(id, snapshot, true);
+            }
+        } else if reached.is_shared && !self.exploration.by_replay && self.waiting.len() < self.exploration.max_waiting {
+            if let Ok(snapshot) = reached.machine.take_snapshot() {
+                self.waiting.insert(id, snapshot);
+            }
+        }
+        frontier.push_back(id);
+
+        if let Some((name, why)) = self.violated(&mut reached.machine) {
+            self.keep(reached.machine, reached.is_shared);
+            return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Invariant(name))));
+        }
+        if !self.exploration.refinements.is_empty() {
+            let images = match self.images_of(&mut reached.machine) {
+                Ok(images) => images,
+                Err(why) => {
+                    self.keep(reached.machine, reached.is_shared);
+                    return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
+                }
+            };
+            let checked = if parent == ROOT {
+                self.starts(&mut reached.machine, &images)
+            } else {
+                self.refines(&mut reached.machine, parent, &images)
+            };
+            self.images.push(images);
+            if let Err(why) = checked {
+                self.keep(reached.machine, reached.is_shared);
+                return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
+            }
+        }
+        if self.graph.is_some() {
+            let truths = self.truths(&mut reached.machine);
+            match truths {
+                Ok((truths, persists)) => {
+                    if let Some(graph) = &mut self.graph {
+                        graph.add_state(&truths, &persists);
+                    }
+                }
+                Err(why) => {
+                    self.keep(reached.machine, reached.is_shared);
+                    return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
+                }
+            }
+        }
+        self.keep(reached.machine, reached.is_shared);
+        Ok(Some(id))
+    }
+
+    /// The report of a liveness property that fails, with the script that reaches it and says how
+    /// much of it loops.
+    fn lasso(&mut self, name: &str, violation: Violation) -> String {
+        let mut script = self.path(violation.trigger);
+        let looped = violation.looped.map(|picks| match picks {
+            1 => String::from("; the script's last pick repeats forever"),
+            _ => format!("; the script's last {picks} picks repeat forever"),
+        });
+        script.extend(violation.picks);
+        let why = format!("LIVENESS VIOLATED: `{name}`: {}{}", violation.why, looped.unwrap_or_default());
+        self.counterexample(&why, script, Expect::Nothing)
+    }
+
+    /// Prints the functions that ran the most statements in steps, on stderr.
+    fn print_profile(&self) {
+        if !self.exploration.is_profiled {
+            return;
+        }
+        let total: u64 = self.profile.values().sum();
+        let mut counts: Vec<(&str, u64)> = self.profile.iter().map(|(name, count)| (*name, *count)).collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("waiting: {}", Machine::census(self.waiting.values()));
+        eprintln!("cached: {}", Machine::census(self.cache.iter().map(|entry| &entry.snapshot)));
+        eprintln!("statements run in steps, by function: {total} in all");
+        for (name, count) in counts.iter().take(40) {
+            let tenths = count.saturating_mul(1000) / total.max(1);
+            eprintln!("  {:>3}.{}% {count:>12} {name}", tenths / 10, tenths % 10);
+        }
+    }
+
+    /// The image of each refinement's mapping in the state.
+    fn images_of(&self, machine: &mut Machine<'p>) -> Result<Vec<Vec<Byte>>, String> {
+        let exploration = self.exploration;
+        let mut images = Vec::new();
+        for refinement in exploration.refinements.iter() {
+            match machine.image(refinement.map, exploration.state, exploration.step_budget) {
+                Ok(image) => images.push(image),
+                Err(outcome) => {
+                    let name = &refinement.name;
+                    return Err(format!("REFINEMENT `{name}`: the mapping could not give plain data: {outcome}"));
+                }
+            }
+        }
+        Ok(images)
+    }
+
+    /// Whether the first state's images are ones each refinement's `init` accepts.
+    fn starts(&self, machine: &mut Machine<'p>, images: &[Vec<Byte>]) -> Result<(), String> {
+        let exploration = self.exploration;
+        for (refinement, image) in exploration.refinements.iter().zip(images) {
+            let name = &refinement.name;
+            match machine.judge_images(refinement.init, &[image], exploration.step_budget) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "REFINEMENT VIOLATED: `{name}`: the first state maps to {}, which `init` rejects",
+                        shown(image)
+                    ));
+                }
+                Err(outcome) => return Err(format!("REFINEMENT `{name}`: `init` could not be judged: {outcome}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a step from `parent` to a state with these images keeps to every refinement: each
+    /// image is unchanged, a stutter, or `next` accepts the change.
+    fn refines(&mut self, machine: &mut Machine<'p>, parent: usize, images: &[Vec<Byte>]) -> Result<(), String> {
+        let exploration = self.exploration;
+        let Some(before) = self.images.get(parent).cloned() else {
+            return Ok(());
+        };
+        for (idx, ((refinement, from), to)) in exploration
+            .refinements
+            .iter()
+            .zip(before.iter())
+            .zip(images.iter())
+            .enumerate()
+        {
+            if from == to {
+                continue;
+            }
+            let key = plain_bytes(from).zip(plain_bytes(to));
+            if let Some((ref f, ref t)) = key
+                && self.refines_cache.contains(&(idx, f.clone(), t.clone()))
+            {
+                continue;
+            }
+            let name = &refinement.name;
+            match machine.judge_images(refinement.next, &[from, to], exploration.step_budget) {
+                Ok(true) => {
+                    if let Some((f, t)) = key {
+                        self.refines_cache.insert((idx, f, t));
+                    }
+                }
+                Ok(false) => {
+                    return Err(format!(
+                        "REFINEMENT VIOLATED: `{name}`: the last step maps {} to {}, which is neither a stutter nor a `next` step",
+                        shown(from),
+                        shown(to)
+                    ));
+                }
+                Err(outcome) => return Err(format!("REFINEMENT `{name}`: `next` could not be judged: {outcome}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether each property's `p` and `q` hold in the state, and each `eventually always`
+    /// property.
+    fn truths(&self, machine: &mut Machine<'p>) -> Result<(Vec<(bool, bool)>, Vec<bool>), String> {
+        let exploration = self.exploration;
+        let mut judge = |name: &str, predicate: ItemId| {
+            machine
+                .judge(predicate, exploration.state, exploration.step_budget)
+                .map_err(|outcome| format!("PROPERTY `{name}` could not be judged: {outcome}"))
+        };
+        let mut truths = Vec::new();
+        for (name, p, q) in exploration.properties.iter() {
+            let p_holds = judge(name, *p)?;
+            let q_holds = judge(name, *q)?;
+            truths.push((p_holds, q_holds));
+        }
+        let mut persists = Vec::new();
+        for (name, p) in exploration.persistence.iter() {
+            persists.push(judge(name, *p)?);
+        }
+        Ok((truths, persists))
+    }
+
+    /// Notes the proc the thread runs, if any, and whether `fair` names it.
+    fn note_proc(&mut self, machine: &Machine<'p>, thread: ThreadId) {
+        if thread >= 64 {
+            return;
+        }
+        let Some(name) = machine.proc_name(thread) else {
+            return;
+        };
+        self.in_procs |= 1u64 << thread;
+        if self.exploration.fair.as_ref().is_none_or(|names| names.contains(&name)) {
+            self.in_fair_procs |= 1u64 << thread;
+        }
+    }
+
+    /// Judges a run's last state: its final invariants, refinement and liveness properties.
+    fn judge_end(
+        &mut self,
+        machine: &mut Machine<'p>,
+        current: usize,
+        script: Vec<u32>,
+        outcome: Outcome,
+    ) -> Option<(Verdict, String)> {
+        if let Some((name, why)) = self.violated(machine) {
+            let expect = Expect::FinalInvariant(outcome, name);
+            return Some((Verdict::Fail, self.counterexample(&why, script, expect)));
+        }
+        if !self.exploration.refinements.is_empty() {
+            let checked = self.images_of(machine).and_then(|images| self.refines(machine, current, &images));
+            if let Err(why) = checked {
+                return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome))));
+            }
+        }
+        if self.graph.is_some() {
+            let (truths, persists) = match self.truths(machine) {
+                Ok(judged) => judged,
+                Err(why) => return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome)))),
+            };
+            if let Some(k) = persists.iter().position(|holds| !holds) {
+                let name = self.exploration.persistence.get(k).map_or("", |it| it.0.as_str());
+                let why = format!("LIVENESS VIOLATED: `{name}`: the run ends where it does not hold");
+                return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome))));
+            }
+            for (k, (p, q)) in truths.iter().enumerate() {
+                if *p && !*q {
+                    let name = self.exploration.properties.get(k).map_or("", |it| it.0.as_str());
+                    let why = format!("LIVENESS VIOLATED: `{name}`: the run ends where it holds and the goal does not");
+                    return Some((Verdict::Fail, self.counterexample(&why, script, Expect::Ending(outcome))));
+                }
+                if !*q {
+                    if let Some(graph) = &mut self.graph {
+                        graph.may_end(k, current);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the threads left are `main` and the threads of daemon procs, which a model build's
+    /// `main` joins, so that a state where none can move is the run's end, as `danger check` takes it.
+    fn only_daemons_left(&self, machine: &Machine<'p>) -> bool {
+        let daemons = &self.exploration.daemons;
+        !daemons.is_empty()
+            && (1..machine.thread_count()).all(|thread| {
+                !machine.is_alive(thread)
+                    || machine.proc_name(thread).is_some_and(|name| daemons.contains(&name))
+            })
+    }
+
+    /// Whether the thread runs a proc that `strong` names.
+    fn is_strong(&self, machine: &Machine<'p>, thread: ThreadId) -> bool {
+        !self.exploration.strong.is_empty()
+            && machine.proc_name(thread).is_some_and(|name| self.exploration.strong.contains(&name))
+    }
+
+    /// The threads that wait with no timeout and run no daemon proc.
+    fn blocked_at_end(&self, machine: &Machine<'p>) -> Vec<ThreadId> {
+        let daemons = &self.exploration.daemons;
+        machine
+            .blocked_forever()
+            .into_iter()
+            .filter(|&thread| machine.proc_name(thread).is_none_or(|name| !daemons.contains(&name)))
+            .collect()
+    }
+
+    /// The weakly fair threads, as bits: every thread, unless `fair` names the procs whose threads
+    /// are, and then those and the threads that run no proc, such as `main`.
+    fn fair_threads(&self) -> u64 {
+        match self.exploration.fair {
+            None => u64::MAX,
+            Some(_) => self.in_fair_procs | !self.in_procs,
+        }
+    }
+
+    /// The first property that fails on the explored graph, as a report.
+    fn live(&mut self) -> Option<String> {
+        let graph = self.graph.take()?;
+        let fair = self.fair_threads();
+        let exploration = self.exploration;
+        for (k, (name, _, _)) in exploration.properties.iter().enumerate() {
+            if let Some(violation) = graph.check(k, fair) {
+                return Some(self.lasso(name, violation));
+            }
+        }
+        for (k, (name, _)) in exploration.persistence.iter().enumerate() {
+            if let Some(violation) = graph.check_persistent(k, fair) {
+                return Some(self.lasso(name, violation));
+            }
+        }
+        None
+    }
+
+    /// The first invariant that is false in this state, or can't be judged, as a report's reason.
+    fn violated(&self, machine: &mut Machine<'p>) -> Option<(String, String)> {
+        let exploration = self.exploration;
+        if let Some(hook) = exploration.model {
+            match machine.judge_name(hook, exploration.step_budget) {
+                Ok(None) => {}
+                Ok(Some(name)) => {
+                    let why = format!("INVARIANT VIOLATED: `{name}`");
+                    return Some((name, why));
+                }
+                Err(outcome) => {
+                    let why = format!("the model's invariants could not be judged: {outcome}");
+                    return Some((String::from("model"), why));
+                }
+            }
+        }
+        for (name, predicate) in exploration.invariants.iter() {
+            match machine.judge(*predicate, exploration.state, exploration.step_budget) {
+                Ok(true) => continue,
+                Ok(false) => return Some((name.clone(), format!("INVARIANT VIOLATED: `{name}`"))),
+                Err(outcome) => {
+                    let why = format!("INVARIANT `{name}` could not be judged: {outcome}");
+                    return Some((name.clone(), why));
+                }
+            }
+        }
+        None
+    }
+
+    /// What every verdict but a failure rests on besides the program: the bounds the search kept
+    /// to, and what it doesn't model.
+    fn bounds(&self) -> String {
+        let exploration = self.exploration;
+        let mut lines = Vec::new();
+        if exploration.is_sequential {
+            lines.push(String::from("--sequential: an atomic read takes the latest write"));
+        }
+        if !exploration.opaque.is_empty() {
+            let crates: Vec<&str> =
+                exploration.opaque.iter().map(|path| path.trim_end_matches("::")).collect();
+            lines.push(format!(
+                "--opaque {}: each of their operations is taken to be atomic",
+                crates.join(",")
+            ));
+        }
+        if let Some(most) = exploration.max_preemptions {
+            lines.push(format!("--preemptions {most}"));
+        }
+        if self.has_read_clock {
+            lines.push(String::from(
+                "the program read a clock, and states that differ only in the time were merged",
+            ));
+        }
+        lines.push(format!(
+            "an atomic read finds one of the {} newest writes",
+            limits::MAX_ATOMIC_MESSAGES
+        ));
+        lines.push(String::from("a futex wait never wakes without a wake"));
+        lines.push(String::from(
+            "a weak compare-exchange never fails spuriously, since MIR has one compare-exchange",
+        ));
+        lines.push(String::from(if self.options.models_heap {
+            "--model-heap: each heap object is a block with a fresh address, so no heap address is reused, and the heap's own code never runs"
+        } else {
+            "the heap is the program's own allocator, so heap reuse is its, and a use of a freed heap object is not a fault"
+        }));
+        if exploration.ignores_main {
+            lines.push(String::from(
+                "a lowered Danger model's `main` only spawns, joins and waits on gates, so no write or access is kept for it alone",
+            ));
+        }
+        if self.reduction != Reduction::None {
+            lines.push(String::from(
+                "a lowered Danger model's steps are reduced: each is one operation, then the unlocks and the process's own work after it",
+            ));
+        }
+        if self.por_pruned > 0 {
+            lines.push(format!(
+                "sleep-set partial-order reduction pruned {} redundant independent transitions",
+                self.por_pruned
+            ));
+        }
+        if self.missed_boundaries > 0 {
+            lines.push(format!(
+                "UNSOUND: a reduced step ran {} operations past its end, with no call between them to stop at",
+                self.missed_boundaries
+            ));
+        }
+        let mut text = String::from("bounds in force:
+");
+        for line in lines {
+            text.push_str(&format!("  - {line}
+"));
+        }
+        text
+    }
+
+    /// Keeps a machine for the next snapshot, for its table of types, unless one is kept already.
+    fn keep(&mut self, machine: Machine<'p>, is_shared: bool) {
+        if is_shared && self.machine.is_none() && !self.exploration.by_replay {
+            self.machine = Some(machine);
+        }
+    }
+
+    fn search(&mut self) -> (Verdict, String) {
+        let mut frontier = VecDeque::new();
+        let root = self.replay(Vec::new(), 0, 0, None);
+        if let Some(outcome) = root.ending {
+            return (Verdict::Fail, format!("the program ended as it started: {outcome}\n"));
+        }
+        let use_por = self.graph.is_none()
+            && self.exploration.refinements.is_empty()
+            && self.exploration.max_preemptions.is_none()
+            && !self.exploration.is_fine
+            && !self.exploration.by_replay;
+        if let Err(report) = self.admit(root, ROOT, 0, Vec::new(), use_por, &mut frontier) {
+            return report;
+        }
+
+        let is_depth_first = self.exploration.is_depth_first;
+        loop {
+            let next = if is_depth_first { frontier.pop_back() } else { frontier.pop_front() };
+            let Some(current) = next else {
+                break;
+            };
+            if current % 10_000 == 0 && current > 0 {
+                eprintln!(
+                    "explored {} states, {} transitions, {} waiting",
+                    self.nodes.len(),
+                    self.transitions,
+                    frontier.len()
+                );
+            }
+            let prefix = if self.exploration.by_replay {
+                self.path(current)
+            } else {
+                Vec::new()
+            };
+            let entry = if self.exploration.by_replay {
+                None
+            } else {
+                match self.rebuild(current) {
+                    Ok(entry) => Some(entry),
+                    Err(outcome) => {
+                        let why = format!("the state could not be rebuilt: {outcome}");
+                        return (Verdict::Fail, self.counterexample(&why, self.path(current), Expect::Nothing));
+                    }
+                }
+            };
+            let before = self.nodes.len();
+            let length = if entry.is_some() { 0 } else { prefix.len() };
+            let parent_sleep = if use_por {
+                self.sleep.get(current).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let runnable_here = match &entry {
+                Some(state) if use_por => Machine::snapshot_runnable(&state.snapshot),
+                _ => Vec::new(),
+            };
+            let mut explored_here: Vec<(ThreadId, Footprint)> = Vec::new();
+            let mut extension: Vec<u32> = Vec::new();
+            loop {
+                if use_por && extension.len() <= 1 && !runnable_here.is_empty() {
+                    let t_idx = extension.first().copied().unwrap_or(0) as usize;
+                    if let Some(&tid) = runnable_here.get(t_idx)
+                        && parent_sleep.iter().any(|(s, _)| *s == tid)
+                    {
+                        self.por_pruned += 1;
+                        if t_idx + 1 < runnable_here.len() {
+                            extension = vec![(t_idx + 1) as u32];
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                let reached = match &entry {
+                    Some(state) => self.step_from(&state.snapshot, extension.clone()),
+                    None => {
+                        let mut script = prefix.clone();
+                        script.extend_from_slice(&extension);
+                        self.replay(script, length, 1, None)
+                    }
+                };
+                if reached.is_stuck && self.only_daemons_left(&reached.machine) {
+                    let mut machine = reached.machine;
+                    let script = if entry.is_some() { self.path(current) } else { prefix.clone() };
+                    if let Some(failure) = self.judge_end(&mut machine, current, script, Outcome::Exited(0)) {
+                        return failure;
+                    }
+                    self.endings += 1;
+                    self.keep(machine, reached.is_shared);
+                    break;
+                }
+                if reached.is_stuck {
+                    let why = if reached.machine.alive_count() > 0 {
+                        String::from("DEADLOCK: no thread can take a step")
+                    } else {
+                        String::from("every thread has ended")
+                    };
+                    let script = if entry.is_some() { self.path(current) } else { prefix };
+                    return (Verdict::Fail, self.counterexample(&why, script, Expect::Deadlock));
+                }
+                let next = next_extension(&reached.picks, &reached.counts, length);
+                self.transitions += 1;
+                let stepped = reached.machine.last_thread();
+                let mut child_sleep = Vec::new();
+                let step_fp = if use_por {
+                    let (reads, writes, dirty) = reached.machine.step_footprint();
+                    let branched = reached
+                        .counts
+                        .get(length + 1..)
+                        .is_some_and(|rest| rest.iter().any(|&c| c > 1));
+                    Footprint {
+                        reads,
+                        writes,
+                        dirty: dirty || branched || reached.ending.is_some(),
+                    }
+                } else {
+                    Footprint::dirty()
+                };
+                if use_por && let Some(tid) = stepped {
+                    for (s_tid, s_fp) in parent_sleep.iter() {
+                        if *s_tid != tid && step_fp.independent(s_fp) {
+                            child_sleep.push((*s_tid, s_fp.clone()));
+                        }
+                    }
+                    for (e_tid, e_fp) in explored_here.iter() {
+                        if *e_tid != tid
+                            && step_fp.independent(e_fp)
+                            && !child_sleep.iter().any(|(c, _)| c == e_tid)
+                        {
+                            child_sleep.push((*e_tid, e_fp.clone()));
+                        }
+                    }
+                }
+                let mut is_stale = false;
+                let mut step_action = NO_ACTION;
+                let mut step_picks = Vec::new();
+                if self.graph.is_some() {
+                    if let Some(thread) = stepped {
+                        if let Some(graph) = &mut self.graph {
+                            graph.enable(current, thread as u32);
+                        }
+                        if self.exploration.fair.is_some()
+                            && thread < 64
+                            && (self.in_procs & (1u64 << thread)) == 0
+                        {
+                            self.note_proc(&reached.machine, thread);
+                        }
+                    }
+                    is_stale = reached.last_stale.is_some_and(|at| at >= length);
+                    step_action = match (stepped, reached.machine.received()) {
+                        (Some(thread), Some(sender)) => action(thread as u32, sender),
+                        (Some(thread), None) if self.is_strong(&reached.machine, thread) => {
+                            action(thread as u32, WHOLE_THREAD)
+                        }
+                        _ => NO_ACTION,
+                    };
+                    step_picks = reached.picks.get(length..).map_or(Vec::new(), |rest| rest.to_vec());
+                }
+                match reached.ending {
+                    Some(outcome) if ends_well(outcome) => {
+                        let mut script = if entry.is_some() { self.path(current) } else { Vec::new() };
+                        script.extend_from_slice(&reached.picks);
+                        let mut machine = reached.machine;
+                        let blocked = self.blocked_at_end(&machine);
+                        if !blocked.is_empty() {
+                            let why = format!(
+                                "BLOCKED FOREVER: the run {} while {} waited with no timeout",
+                                described(outcome),
+                                labels(&machine, &blocked)
+                            );
+                            let expect = Expect::BlockedAtEnd(outcome);
+                            return (Verdict::Fail, self.counterexample(&why, script, expect));
+                        }
+                        if let Some(failure) = self.judge_end(&mut machine, current, script, outcome) {
+                            return failure;
+                        }
+                        self.endings += 1;
+                        self.keep(machine, reached.is_shared);
+                    }
+                    Some(outcome) => {
+                        let why = match reached.machine.barrier_note() {
+                            Some(barrier) => format!("the run {}; {barrier}", described(outcome)),
+                            None => format!("the run {}", described(outcome)),
+                        };
+                        let mut script = if entry.is_some() { self.path(current) } else { Vec::new() };
+                        script.extend_from_slice(&reached.picks);
+                        let expect = Expect::Ending(outcome);
+                        return (Verdict::Fail, self.counterexample(&why, script, expect));
+                    }
+                    None => match self.admit(reached, current, length, child_sleep, use_por, &mut frontier) {
+                        Err(report) => return report,
+                        Ok(Some(to)) => {
+                            if let (Some(graph), Some(thread)) = (&mut self.graph, stepped) {
+                                graph.add_edge(current, to, thread as u32, step_picks, is_stale, step_action);
+                            }
+                        }
+                        Ok(None) => {}
+                    },
+                }
+                if use_por
+                    && let Some(tid) = stepped
+                    && next.as_ref().is_none_or(|n| n.len() == 1)
+                {
+                    explored_here.push((tid, step_fp));
+                }
+                match next {
+                    Some(more) => extension = more,
+                    None => break,
+                }
+            }
+            if let Some(state) = entry {
+                let is_branch = self.nodes.len() >= before + 2 && !self.has_pinned_branch;
+                self.has_pinned_branch |= is_branch;
+                let is_pinned = state.is_pinned || is_branch;
+                self.remember(state.node, state.snapshot, is_pinned);
+            }
+        }
+
+        eprintln!(
+            "rebuilding states replayed {} steps and {} of the {} statements",
+            self.rebuilt_steps, self.rebuilt_statements, self.statements
+        );
+        if let Some(report) = self.live() {
+            return (Verdict::Fail, report);
+        }
+        let mode = if self.exploration.is_fine { "fine" } else { "coarse" };
+        if self.is_bounded {
+            let most = self.exploration.max_preemptions.unwrap_or(0);
+            let report = format!(
+                "explored {} distinct states and {} transitions ({mode}), every run with at most \
+                 {most} preemptions: no assertion, fault, data race, deadlock or invariant violation \
+                 there, but runs with more were left out\n{}",
+                self.seen.len(),
+                self.transitions,
+                self.bounds()
+            );
+            return (Verdict::Incomplete, report);
+        }
+        let report = format!(
+            "explored {} distinct states and {} transitions ({mode}), with {} runs that ended well: \
+             no assertion, fault, data race, deadlock or invariant violation\n{}",
+            self.seen.len(),
+            self.transitions,
+            self.endings,
+            self.bounds()
+        );
+        (Verdict::Pass, report)
+    }
+
+    /// Replays the script, judging the invariants after every step as the search does, and says
+    /// how it ends. A script that doesn't fit the program says so.
+    fn replay_only(&mut self, script: Vec<u32>) -> (Verdict, String) {
+        let length = script.len();
+        let mut violation = None;
+        for steps in 0..=length {
+            let mut reached = self.replay(script.clone(), 0, steps, None);
+            if reached.has_diverged {
+                break;
+            }
+            if reached.ending.map_or(true, ends_well) {
+                if let Some((_, why)) = self.violated(&mut reached.machine) {
+                    violation = Some(why);
+                    break;
+                }
+            }
+            if reached.ending.is_some() || reached.is_stuck || reached.picks.len() >= length {
+                break;
+            }
+        }
+        let mut text = String::from("Replay:\n");
+        let reached = self.replay(script, length, 0, Some(&mut text));
+        if reached.has_diverged {
+            text.push_str("  REPLAY DIVERGED: a pick in the script is out of range for this program\n");
+            return (Verdict::Incomplete, text);
+        }
+        let blocked = self.blocked_at_end(&reached.machine);
+        let is_stuck = reached.machine.runnable().is_empty() && reached.machine.alive_count() > 0;
+        let ending = match (reached.ending, &violation) {
+            (_, Some(why)) => why.clone(),
+            (Some(outcome), _) if ends_well(outcome) && !blocked.is_empty() => format!(
+                "BLOCKED FOREVER: the run {} while {} waited with no timeout",
+                described(outcome),
+                labels(&reached.machine, &blocked)
+            ),
+            (Some(outcome), _) => format!("the run {}", described(outcome)),
+            (None, _) if is_stuck => String::from("deadlocked: no thread can take a step"),
+            (None, _) => format!("stopped after the script's {length} picks"),
+        };
+        text.push_str(&format!("  {ending}\n"));
+        push_output(&mut text, &reached.machine);
+        let is_bad = violation.is_some()
+            || match reached.ending {
+                Some(outcome) => !ends_well(outcome) || !blocked.is_empty(),
+                None => is_stuck,
+            };
+        if is_bad {
+            (Verdict::Fail, text)
+        } else {
+            text.push_str(&self.bounds());
+            (Verdict::Pass, text)
+        }
+    }
+
+    /// Replays the script that reaches a failure, shows the run, and checks that the replay ends
+    /// in the failure that the search found. A replay that doesn't is reported, loudly.
+    fn counterexample(&mut self, why: &str, script: Vec<u32>, expect: Expect) -> String {
+        let mut text = String::from("\nCounterexample:\n");
+        let words: Vec<String> = script.iter().map(|pick| format!("{pick}")).collect();
+        let joined = words.join(",");
+        let length = script.len();
+        let mut reached = self.replay(script, length, 0, Some(&mut text));
+        match reached.ending {
+            Some(outcome) => text.push_str(&format!("  then the run {}\n", described(outcome))),
+            None => {
+                for thread in 0..reached.machine.thread_count() {
+                    if reached.machine.is_alive(thread) {
+                        let place = reached.machine.place_of(thread);
+                        let label = reached.machine.thread_label(thread);
+                        text.push_str(&format!("  {label} is in {place}\n"));
+                    }
+                }
+            }
+        }
+        push_output(&mut text, &reached.machine);
+        text.push_str(&format!("\n{length} picks; rerun them with --replay {joined}\n"));
+        let problem = if reached.has_diverged {
+            Some("a pick in the script was out of range")
+        } else if !self.reproduces(&mut reached, expect) {
+            Some("the replay did not end in this failure")
+        } else {
+            None
+        };
+        match problem {
+            Some(problem) => format!("{why}\nREPLAY NOT FAITHFUL: {problem}\n{text}"),
+            None => format!("{why}\n{text}"),
+        }
+    }
+
+    fn reproduces(&self, reached: &mut Replayed<'p>, expect: Expect) -> bool {
+        match expect {
+            Expect::Nothing => true,
+            Expect::Ending(outcome) => reached.ending == Some(outcome),
+            Expect::BlockedAtEnd(outcome) => {
+                reached.ending == Some(outcome) && !self.blocked_at_end(&reached.machine).is_empty()
+            }
+            Expect::Deadlock => {
+                reached.ending.is_none()
+                    && reached.machine.runnable().is_empty()
+                    && reached.machine.alive_count() > 0
+            }
+            Expect::Invariant(name) => {
+                reached.ending.is_none() && self.violates(&mut reached.machine, &name)
+            }
+            Expect::FinalInvariant(outcome, name) => {
+                reached.ending == Some(outcome) && self.violates(&mut reached.machine, &name)
+            }
+        }
+    }
+
+    fn violates(&self, machine: &mut Machine<'p>, name: &str) -> bool {
+        self.violated(machine).is_some_and(|(found, _)| found == name)
+    }
+}
+
+/// The heap, the allocator, `Arc`'s counts and `std::danger_aux` never return holding what another
+/// thread waits for, so folding two of their calls into one step hides no state where a thread is
+/// disabled.
+const NEVER_HOLDING: [&str; 6] = [
+    "heap::",
+    "global::",
+    "alloc::",
+    "std::sync::arc::",
+    "std::danger_aux::",
+    "std::sync::once_lock::",
+];
+
+/// The reduction a lowered Danger model's steps take: unlocks move left, except under a liveness
+/// property, which must see a lock held.
+fn reduction(exploration: &Exploration) -> Reduction {
+    if !exploration.reduces || exploration.is_fine {
+        Reduction::None
+    } else if exploration.properties.is_empty() && exploration.persistence.is_empty() {
+        Reduction::LeftMovers
+    } else {
+        Reduction::LeftMoversButUnlocks
+    }
+}
+
+/// Under a liveness property, the opaque paths that may return holding a lock, which
+/// `weak_fairness_does_not_carry_over` in Danger's `proofs/src/Lassos.antt` says a step must not
+/// both take and release.
+fn splitting(exploration: &Exploration) -> Vec<String> {
+    if exploration.properties.is_empty() && exploration.persistence.is_empty() {
+        return Vec::new();
+    }
+    exploration
+        .opaque
+        .iter()
+        .filter(|path| !NEVER_HOLDING.contains(&path.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Runs a machine by its script until it has made the first `length` picks, and then `more` steps.
+/// Gives how the run ended, if it did, and whether it stopped where no thread could move.
+fn run(
+    machine: &mut Machine<'_>,
+    exploration: &Exploration,
+    splitting: &[String],
+    reduction: Reduction,
+    length: usize,
+    more: usize,
+    mut trace: Option<&mut String>,
+) -> (Option<Outcome>, bool) {
+    let mut left = more;
+    loop {
+        if machine.picks_made() >= length {
+            if left == 0 {
+                return (None, false);
+            }
+            left -= 1;
+        }
+        let runnable = machine.runnable();
+        if runnable.is_empty() {
+            return (None, true);
+        }
+        let index = machine.pick_thread(runnable.len());
+        let thread = runnable.get(index).copied().unwrap_or(0);
+        machine.note_stepped(thread, &runnable);
+        let before = machine.picks_made();
+        let stepped = machine.take_step(
+            thread,
+            exploration.is_fine,
+            splitting,
+            &exploration.opaque,
+            reduction,
+            exploration.step_budget,
+            exploration.ignores_main,
+        );
+        if let Some(text) = &mut trace {
+            note_step(text, machine, thread, before, stepped.err());
+        }
+        if let Err(outcome) = stepped {
+            return (Some(outcome), false);
+        }
+    }
+}
+
+/// The next path through a step's choices, depth first, past the first `from` picks.
+fn next_extension(picks: &[u32], counts: &[u32], from: usize) -> Option<Vec<u32>> {
+    let mut at = counts.len();
+    while at > from {
+        at -= 1;
+        let (Some(pick), Some(count)) = (picks.get(at), counts.get(at)) else {
+            return None;
+        };
+        if pick.saturating_add(1) < *count {
+            let mut next: Vec<u32> = picks.get(from..at).map_or(Vec::new(), |it| it.to_vec());
+            next.push(pick + 1);
+            return Some(next);
+        }
+    }
+    None
+}
+
+fn described(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Aborted(kind) => format!("aborted ({kind:?}), as a failed assertion or a panic does"),
+        Outcome::Faulted(fault) => format!("faulted: {fault:?}"),
+        Outcome::OutOfSteps => String::from(
+            "ran a step past its budget without reaching an interleaving point, so it may loop forever",
+        ),
+        other => format!("{other}"),
+    }
+}
+
+fn note_step(
+    text: &mut String,
+    machine: &Machine<'_>,
+    thread: ThreadId,
+    first: usize,
+    failed: Option<Outcome>,
+) {
+    let picks: Vec<String> = match machine.script() {
+        Some(script) => script
+            .picks
+            .iter()
+            .take(script.counts.len())
+            .skip(first.saturating_add(1))
+            .map(|pick| format!("{pick}"))
+            .collect(),
+        None => Vec::new(),
+    };
+    let choices = if picks.is_empty() {
+        String::new()
+    } else {
+        format!(", choosing {}", picks.join(","))
+    };
+    let place = match failed {
+        Some(_) => String::from("where it fails"),
+        None => format!("now in {}", machine.place_of(thread)),
+    };
+    let label = machine.thread_label(thread);
+    text.push_str(&format!("  {label}{choices}: {place}\n"));
+}
+
+fn labels(machine: &Machine<'_>, threads: &[ThreadId]) -> String {
+    let named: Vec<String> = threads.iter().map(|thread| machine.thread_label(*thread)).collect();
+    named.join(", ")
+}
+
+fn push_output(text: &mut String, machine: &Machine<'_>) {
+    let streams = &machine.world().streams;
+    for (name, bytes) in [("stdout", streams.stdout.as_slice()), ("stderr", streams.stderr.as_slice())] {
+        if !bytes.is_empty() {
+            text.push_str(&format!("  its {name}:\n{}\n", String::from_utf8_lossy(bytes)));
+        }
+    }
+}
+
+/// Extracts plain byte values for refinement memoization.
+fn plain_bytes(image: &[Byte]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(image.len());
+    for byte in image.iter() {
+        out.push(byte.number().ok()?);
+    }
+    Some(out)
+}
+
+/// An image's bytes as a report shows them, or how many there are if that is many.
+fn shown(image: &[Byte]) -> String {
+    if image.len() > 32 {
+        return format!("{} bytes", image.len());
+    }
+    let numbers: Vec<String> = image
+        .iter()
+        .map(|byte| match byte.number() {
+            Ok(number) => format!("{number}"),
+            Err(_) => String::from("_"),
+        })
+        .collect();
+    format!("[{}]", numbers.join(" "))
+}

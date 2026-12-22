@@ -1,0 +1,378 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the sweep writes for a body that has been counted is a copy that reads no dead local.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.mir.specs.Bodies use statement_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.BodyStatement use Statement as WrittenStatement
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue as WrittenRvalue
+from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef as WrittenName
+from Rattle.mir.specs.Types.Rvalues.RvalueVectorOp use VectorOp as WrittenVectorOp
+from Rattle.mir.types use
+    body-Statement as WrittenStatement-variants, rvalue-Operand as WrittenOperand, ty-Ty as Written
+from Rattle.mir_optimizer.specs.Copies use
+    Begins, context_in, itself, may_be_pure, may_be_pure_vector
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Copies use
+    copies_cond, copies_next, copies_storage, copies_switch, early_callee, early_rvalue,
+    live_operand, own_callee, own_operands, own_rvalue, own_statement, own_vector
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use after_statement, names_more
+from Rattle.mir_optimizer.specs.Lemmas.Lists use mapped_alike
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Naming use all_parts
+from Rattle.mir_optimizer.specs.Lemmas.Vectors use is_pure_anywhere
+from Rattle.mir_optimizer.specs.Locals.Census use IsLive, is_needed, is_unread
+from Rattle.mir_optimizer.specs.Locals.Sweeping use
+    CanReceive, Count, CountedAfter, CountedArms, CountedInside, IsAlone, IsApart, IsCounted,
+    IsPair, copies_joined, is_dropped, is_dropped_vector, is_joined, kept_of, receiver, result_of,
+    sweeping
+from Rattle.mir_optimizer.specs.Traversal.Scoping use
+    IsAllowed, IsScoped, NamesOnly, ReadsOnly, below
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsLanewise, IsLeaf, Rewrites, RewritesArms, RewritesStatement, Within, rewrite_arm,
+    rewrite_block, rewrite_cond, rewrite_leaf, rewrite_loop, rewrite_next, rewrite_nothing,
+    rewrite_otherwise, rewrite_storage, rewrite_switch
+from Rattle.mir_optimizer.specs.Traversal.Writing use after_writing
+from Rattle.mir_optimizer.types use passes-sweep-usages-Fate as Fate
+from RattleDenotation.Context use concrete
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Rvalue, Statement, VectorOp, assign, block, call, copy,
+    function_pointer, label, loop, operand, skip, switch, vector, with_storage, with_witness, ◌⨾◌
+from RattleMirOptimizer.Copying use
+    Copies, CopiesArms, Guest, Host, are_empty, copy_arm, copy_block, copy_loop, copy_nothing,
+    copy_otherwise, drop_assignment, drop_label, drop_vector, join_assignment, join_call,
+    join_vector, names
+from RattleMirOptimizer.Promote.Reads use callee_operands
+from RattleMirOptimizer.Renaming use SameOperand
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev NeverJoined : Fate → Type 0
+NeverJoined it = (other : Local) → it ≡ Fate.Joined other → ⊥
+
+receives_itself : (it : Fate) (x : Local) → NeverJoined it → receiver it x ≡ x
+receives_itself (Fate.Joined other) _ apart = absurd (apart other refl)
+receives_itself _ _ _ = refl
+
+live_is_apart : (it : Fate) → is_unread it ≡ false → is_joined it ≡ false
+live_is_apart (Fate.Joined _) never = absurd (cc only never)
+live_is_apart _ _ = refl
+
+needed_is_live : (it : Fate) → is_needed it ≡ true → NeverJoined it → is_unread it ≡ false
+needed_is_live Fate.Dead never _ = absurd (cc only never)
+needed_is_live Fate.Live _ _ = refl
+needed_is_live (Fate.Joined other) _ apart = absurd (apart other refl)
+
+in_either_case : (P : Body → Type 0) (test : Bool) {yes no : Body}
+    → (test ≡ true → P yes)
+    → (test ≡ false → P no)
+    → P (cond test yes no)
+in_either_case _ true holds _ = holds refl
+in_either_case _ false _ fails = fails refl
+
+pub is_kept_whole : (fate : Local → Fate) (it : WrittenStatement)
+    → ((x : Local) (e : WrittenRvalue) → it ≡ WrittenStatement-variants.Assign x e → ⊥)
+    → ((x : Local) (name : WrittenName) (arguments : List WrittenOperand)
+        → it ≡ WrittenStatement-variants.Call x name arguments
+        → ⊥)
+    → ((x : Local) (operation : WrittenVectorOp)
+        → it ≡ WrittenStatement-variants.Vector x operation
+        → ⊥)
+    → ((number : ℕ) → it ≡ WrittenStatement-variants.Label number → ⊥)
+    → (statement_of it ⨾ skip) ≡ kept_of fate (statement_of it)
+is_kept_whole _ (WrittenStatement-variants.Assign x e) never _ _ _ = absurd (never x e refl)
+is_kept_whole _ (WrittenStatement-variants.Call x name arguments) _ never _ _ =
+    absurd (never x name arguments refl)
+is_kept_whole _ (WrittenStatement-variants.Vector x operation) _ _ never _ =
+    absurd (never x operation refl)
+is_kept_whole _ (WrittenStatement-variants.Label number) _ _ _ never = absurd (never number refl)
+is_kept_whole _ _ _ _ _ _ = refl
+
+pub names_receiver : (P : Local → Type 0) (x other : Local) (e : Rvalue)
+    → NamesOnly P (assign x e)
+    → P other
+    → NamesOnly P (assign other e)
+names_receiver _ _ _ (function_pointer _) h own = ((own, h.0.1), h.1)
+names_receiver _ _ _ _ h own = ((own, h.0.1), tt)
+
+nothing_within :
+    (P : Statement → Type 0) (depth : ℕ) (it : Statement) → IsLeaf depth it → Within P it
+nothing_within _ _ (block _) never = absurd never
+nothing_within _ _ (loop _) never = absurd never
+nothing_within _ _ (with_storage _ _ _) never = absurd never
+nothing_within _ _ (with_witness _ _ _ _ _) never = absurd never
+nothing_within _ _ (Statement.cond _ _ _) never = absurd never
+nothing_within _ _ (switch _ _) never = absurd never
+nothing_within _ _ _ _ = tt
+
+pub scoped_after_leaf : (size count depth : ℕ) (it : Statement) (old : Body) {new : Body}
+    → new ≡ after_writing (it ⨾ skip) old
+    → size ≤ count
+    → IsLeaf depth it
+    → NamesOnly (below size) it
+    → IsScoped count old
+    → IsScoped count new
+scoped_after_leaf size count depth it old same room leaf named =
+    after_statement count it old same
+      (names_more {P = below size} {Q = below count} (λ _ own. omega only (own, room)) it named,
+        nothing_within _ depth it leaf)
+
+mod _ (host : Host) (types : List Written) (fate : Local → Fate) where
+  abbrev w : Count
+  w = record { context = context_in host; types = types; fate = fate }
+
+  abbrev is_dead : Local → Bool
+  is_dead x = is_unread (fate x)
+
+  abbrev g : Guest
+  g = itself host types is_dead
+
+  abbrev Becomes : (depth : ℕ) → Statement → Body → Type 0
+  Becomes depth s = Begins host g depth λ rest. s ⨾ rest
+
+  stays : (depth : ℕ) (s : Statement)
+      → IsLeaf depth s
+      → ReadsOnly (IsLive fate) s
+      → Becomes depth s (s ⨾ skip)
+  stays depth s leaf live _ _ =
+      copies_next host g (own_statement host types is_dead depth s leaf live)
+
+  copies_no_joined :
+      (x : Local) (e : Rvalue) → ReadsOnly (IsLive fate) (assign x e) → copies_joined fate e ≡ false
+  copies_no_joined _ (operand (copy source)) live = live_is_apart (fate source) live.0.0
+  copies_no_joined _ _ _ = refl
+
+  assignment_alone : (depth : ℕ) (x : Local) (e : Rvalue)
+      → IsCounted w (assign x e)
+      → IsApart w x
+      → Becomes depth (assign x e) (kept_of fate (assign x e))
+  assignment_alone depth x e (pure, live) apart = by_fate (fate x) refl
+    where
+      by_fate : (it : Fate)
+          → fate x ≡ it
+          → Becomes depth
+              (assign x e)
+              (cond (is_dropped fate it e) skip (assign (receiver it x) e ⨾ skip))
+      by_fate Fate.Dead p =
+          in_either_case (Becomes depth (assign x e)) (may_be_pure e)
+            (λ may _ _. drop_assignment (ap is_unread p) (pure (ap is_needed p) may))
+            λ may_not. stays depth (assign x e) tt (live (inr may_not))
+      by_fate Fate.Live p =
+          let reads = live (inl (ap is_needed p)) in
+          in_either_case (Becomes depth (assign x e)) (copies_joined fate e)
+            (λ never. absurd (cc only (never, copies_no_joined x e reads)))
+            λ _. stays depth (assign x e) tt reads
+      by_fate (Fate.Joined other) p = absurd (apart other p)
+
+  vector_alone : (depth : ℕ) (x : Local) (operation : VectorOp)
+      → IsLanewise operation
+      → IsCounted w (vector x operation)
+      → IsApart w x
+      → Becomes depth (vector x operation) (kept_of fate (vector x operation))
+  vector_alone depth x operation works live apart = by_fate (fate x) refl
+    where
+      by_fate : (it : Fate)
+          → fate x ≡ it
+          → Becomes depth
+              (vector x operation)
+              (cond (is_dropped_vector it operation) skip (vector (receiver it x) operation ⨾ skip))
+      by_fate Fate.Dead p =
+          in_either_case (Becomes depth (vector x operation)) (may_be_pure_vector operation)
+            (λ may _ _.
+              drop_vector (ap is_unread p) (is_pure_anywhere (context_in host) operation may))
+            λ may_not. stays depth (vector x operation) works (live (inr may_not))
+      by_fate Fate.Live p = stays depth (vector x operation) works (live (inl (ap is_needed p)))
+      by_fate (Fate.Joined other) p = absurd (apart other p)
+
+  leaf_alone :
+      (depth : ℕ) (s : Statement) → IsLeaf depth s → IsAlone w s → Becomes depth s (kept_of fate s)
+  leaf_alone depth (assign x e) _ h = assignment_alone depth x e h.0 (h.1 x refl)
+  leaf_alone depth (call x name arguments) _ h =
+      subst (λ y. Becomes depth (call x name arguments) (call y name arguments ⨾ skip))
+        (sym (receives_itself (fate x) x (h.1 x refl))) (stays depth (call x name arguments) tt h.0)
+  leaf_alone depth (vector x operation) works h =
+      vector_alone depth x operation works h.0 (h.1 x refl)
+  leaf_alone _ (label _) _ _ = λ _ _. drop_label
+  leaf_alone depth s leaf h = stays depth s leaf h.0
+
+  -- ## A value and its copy
+
+  copy_is_dropped : (temporary target other : Local)
+      → fate temporary ≡ Fate.Joined other
+      → IsApart w target
+      → kept_of fate (assign target (operand (copy temporary))) ≡ skip
+  copy_is_dropped temporary target other joined apart = λ i.
+      cond (by_fate (fate target) apart i) skip
+        (assign (receiver (fate target) target) (operand (copy temporary)) ⨾ skip)
+    where
+      by_fate : (it : Fate) → NeverJoined it → is_dropped fate it (operand (copy temporary)) ≡ true
+      by_fate Fate.Dead _ = refl
+      by_fate Fate.Live _ = ap is_joined joined
+      by_fate (Fate.Joined y) never = absurd (never y refl)
+
+  joins_copy : (depth : ℕ) (first : Statement) (temporary target : Local)
+      → IsLeaf depth first
+      → result_of first ≡ Some temporary
+      → is_some (late_method first) ≡ false
+      → IsCounted w first
+      → fate temporary ≡ Fate.Joined target
+      → CanReceive types first target
+      → Begins host g depth
+          (λ rest. first ⨾ assign target (operand (copy temporary)) ⨾ rest)
+          (kept_of fate first)
+  joins_copy depth (assign x e) temporary target _ gives early h joined _ =
+      let same : x ≡ temporary = cc only gives in
+      let own = ap fate same ∙ joined in
+      let copied = own_rvalue host types is_dead x e (h.1 (inl (ap is_needed own))) in
+      subst₂
+        (λ source it.
+          Begins host g depth (λ rest. assign x e ⨾ assign target (operand (copy source)) ⨾ rest)
+            (cond (is_dropped fate it e) skip (assign (receiver it x) e ⨾ skip)))
+        same (sym own)
+        λ _ _. join_assignment (early_rvalue x target copied early) (ap is_unread own) refl copied
+  joins_copy depth (call x name arguments) temporary target _ gives early h joined fits =
+      let same : x ≡ temporary = cc only gives in
+      let own = ap fate same ∙ joined in
+      let (named, passed) =
+        all_parts (IsAllowed (IsLive fate)) (callee_operands name) arguments h.0 in
+      let callee = own_callee host types is_dead name named h.1 in
+      subst₂
+        (λ source it.
+          Begins host g depth
+            (λ rest. call x name arguments ⨾ assign target (operand (copy source)) ⨾ rest)
+            (call (receiver it x) name arguments ⨾ skip))
+        same (sym own)
+        λ _ _.
+          join_call (early_callee callee early) (ap is_unread own) refl
+            (mapped_alike ty_of types x target fits) callee
+            (own_operands host types is_dead arguments passed)
+  joins_copy depth (vector x operation) temporary target works gives _ h joined fits =
+      let same : x ≡ temporary = cc only gives in
+      let own = ap fate same ∙ joined in
+      subst₂
+        (λ source it.
+          Begins host g depth
+            (λ rest. vector x operation ⨾ assign target (operand (copy source)) ⨾ rest)
+            (cond (is_dropped_vector it operation) skip (vector (receiver it x) operation ⨾ skip)))
+        same (sym own)
+        λ _ _.
+          join_vector (ap is_unread own) refl (mapped_alike ty_of types x target fits)
+            (own_vector host types is_dead operation works (h (inl (ap is_needed own))).0)
+  joins_copy _ _ _ _ _ never _ _ _ _ = absurd (cc only never)
+
+  abbrev BothBecome : (depth : ℕ) (first second : Statement) → Type 0
+  BothBecome depth first second =
+      (rest new : Body)
+      → Copies host g depth rest new
+      → Copies host g depth (first ⨾ second ⨾ rest)
+          (append (kept_of fate first) (append (kept_of fate second) new))
+
+  mod _ (depth : ℕ) {first second : Statement} (leaf : IsLeaf depth first)
+      (it : IsPair w first second) where
+    abbrev the_copy : Statement
+    the_copy = assign it.target (operand (copy it.temporary))
+
+    one_by_one : IsApart w it.temporary → BothBecome depth first the_copy
+    one_by_one apart rest new later =
+        let first_apart = λ (x : Local) (gives : result_of first ≡ Some x).
+          subst (IsApart w) (cc only (gives, it.is_copied.gives)) apart in
+        let live = λ (needed : is_needed (fate it.target) ≡ true).
+          needed_is_live (fate it.temporary) (it.is_kept needed) apart in
+        leaf_alone depth first leaf (it.is_counted, first_apart) _ _
+          (assignment_alone depth it.target (operand (copy it.temporary)) (λ _ _. refl,
+              elim [ inl needed ↦ ((live needed, tt), tt) | inr never ↦ absurd (cc only never) ])
+            it.is_apart rest new later)
+
+    by_fate : (own : Fate) → fate it.temporary ≡ own → BothBecome depth first the_copy
+    by_fate (Fate.Joined other) p rest new later =
+        let (same, fits) = it.joins other p in
+        subst
+          (λ written.
+            Copies host g depth (first ⨾ the_copy ⨾ rest)
+              (append (kept_of fate first) (append written new)))
+          (sym (copy_is_dropped it.temporary it.target other p it.is_apart))
+          (joins_copy depth first it.temporary it.target leaf it.is_copied.gives
+            it.is_copied.is_early it.is_counted (p ∙ ap Fate.Joined same)
+            (subst (CanReceive types first) same fits) rest new later)
+    by_fate _ p rest new later = one_by_one (λ _ never. absurd (cc only (p, never))) rest new later
+
+    pair_copies : BothBecome depth first second
+    pair_copies =
+        subst (BothBecome depth first) (sym it.is_copied.takes) (by_fate (fate it.temporary) refl)
+
+  -- ## Bodies
+
+  written_as_leaf : {depth : ℕ} {s : Statement} {written : Body}
+      → RewritesStatement (sweeping fate) depth s written
+      → (x : Local) → result_of s ≡ Some x
+      → IsLeaf depth s × (written ≡ kept_of fate s)
+  written_as_leaf (rewrite_leaf leaf written) _ _ = (leaf, written)
+  written_as_leaf _ _ never = absurd (cc only never)
+
+  test_copies : {a b : Operand} → a ≡ b → IsAllowed (IsLive fate) a → SameOperand (names host g) a b
+  test_copies {a} same live =
+      subst (SameOperand (names host g) a) same (live_operand host types is_dead a live)
+
+  abbrev CopiesAfter : Option Statement → (depth : ℕ) (old new : Body) → Type 0
+  CopiesAfter None depth old new = Copies host g depth old new
+  CopiesAfter (Some first) depth old new =
+      (written : Body)
+      → RewritesStatement (sweeping fate) depth first written
+      → Copies host g depth (first ⨾ old) (append written new)
+
+  mutual
+    body_copies : {depth : ℕ} {old new : Body}
+        → Rewrites (sweeping fate) depth old new
+        → (before : Option Statement) → CountedAfter w before old
+        → CopiesAfter before depth old new
+    body_copies rewrite_nothing None _ = copy_nothing
+    body_copies rewrite_nothing (Some _) never = absurd never
+    body_copies (rewrite_next first rest) None (inl h) =
+        statement_copies first h.0 h.1 _ _ (body_copies rest None h.2)
+    body_copies (rewrite_next {s} first rest) None (inr h) = body_copies rest (Some s) h _ first
+    body_copies (rewrite_next {depth} {s} {old} {new} second rest) (Some before) (pair, later) =
+        λ _ first.
+          let (leaf, p) = written_as_leaf first pair.temporary pair.is_copied.gives in
+          let (_, q) = written_as_leaf second pair.target (ap result_of pair.is_copied.takes) in
+          subst₂ (λ u v. Copies host g depth (before ⨾ s ⨾ old) (append u (append v new))) (sym p)
+            (sym q) (pair_copies depth leaf pair old new (body_copies rest None later))
+
+    statement_copies : {depth : ℕ} {s : Statement} {written : Body}
+        → RewritesStatement (sweeping fate) depth s written
+        → IsAlone w s
+        → CountedInside w s
+        → Becomes depth s written
+    statement_copies (rewrite_leaf {depth} {s} leaf written) h _ =
+        subst (Becomes depth s) (sym written) (leaf_alone depth s leaf h)
+    statement_copies (rewrite_block body) _ inside =
+        λ _ _. copies_next host g (copy_block (body_copies body None inside))
+    statement_copies (rewrite_loop body) _ inside =
+        λ _ _. copies_next host g (copy_loop (body_copies body None inside))
+    statement_copies (rewrite_storage {x} {ty} {before} {kept} same body) _ inside =
+        copies_storage host g x ty before kept
+          (same.0, ap std.Option.some (sym same.1), ap (concrete (context_in host)) (sym same.2))
+          (body_copies body None inside)
+    statement_copies (rewrite_cond {new} {new'} test on_true on_false) h inside =
+        copies_cond host g new new' (test_copies test h.0.0.0) (body_copies on_true None inside.0)
+          (body_copies on_false None inside.1)
+    statement_copies (rewrite_switch {new} test arms) h inside =
+        copies_switch host g (test_copies test h.0.0.0) (arms_copy arms inside) (are_empty new) refl
+
+    arms_copy : {depth : ℕ} {old new : Arms}
+        → RewritesArms (sweeping fate) depth old new
+        → CountedArms w old
+        → CopiesArms host g depth old new
+    arms_copy (rewrite_arm body rest) h = copy_arm (body_copies body None h.0) (arms_copy rest h.1)
+    arms_copy (rewrite_otherwise body) h = copy_otherwise (body_copies body None h)
+
+  pub sweep_copies : {old new : Body}
+      → CountedAfter (record { context = context_in host; types = types; fate = fate }) None old
+      → Rewrites (sweeping fate) 0 old new
+      → Copies host (itself host types λ x. is_unread (fate x)) 0 old new
+  sweep_copies h written = body_copies written None h

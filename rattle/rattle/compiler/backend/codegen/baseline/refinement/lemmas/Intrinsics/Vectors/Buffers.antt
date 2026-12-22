@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The buffer that a vector's lanes go through.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_unchanged, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, effective, load, negate, set_register, subtract_with, wrap
+from Rattle.x64_refinement.specs.Instructions use Rax, Rbp, Rcx, Rdi, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, below, fixed_repr, home, home_size, local_repr, open_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use
+    count_depth, index_at, lane_repr, lanes_depth, log_size
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use
+    FindBuffer, InBuffer, buffer_depth, buffer_word
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, Shared, assuming, frame_base, go
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    is_unreachable, own_is_not_scratch, with_room_written, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat use run_load_size
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Looping use Counts
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    later_is_higher, sample_vector, whole_size
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Types use
+    VectorType, log_is_small, sample_has_repr
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Words use
+    HasGuarded, IsPast, effective-depth, in_pair, run_store_free, word_at_depth
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsInRoom, IsScratch, Kept, Ready, Scope, bounds, buffer_size, kept, local_is_own,
+    local_place, room_is_among, room_is_apart, room_is_low, room_size
+from Rattle.x64_refinement.specs.Lemmas.Operands use can_read_home, effective-home
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Pools use is_alone
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Sizes use room_cases, size_of_buffer
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use ReadsAs, run_load_known
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use Local
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) {local : Local}
+    (it : VectorType this local) where
+  abbrev pub lane_depth : ℕ
+  lane_depth = buffer_depth this.plan scope.depth (local_repr this.plan local)
+
+  pub record Buffer : Type 0 where
+    pub address : ℕ
+    pub has_room :
+        (buffer_word this.plan scope.depth ≤ lane_depth) × (lane_depth ≤ this.plan.greatest_depth)
+    pub is_below :
+        address + it.count * it.layout.size + buffer_word this.plan scope.depth ≤ frame_base this
+    pub is_above : scope.places.bottom ≤ address
+    pub is_free :
+        (frame_base this ≤ address + lane_depth)
+        ⊎ ((scope.rooms ≡ none)
+            × ((a : ℕ)
+                → (address ≤ a) × (a < address + it.count * it.layout.size)
+                → IsInRoom this scope.places a))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {local : Local}
+    {it : VectorType this local} (buffer : Buffer scope it) where
+  abbrev pub IsFound : (bytes : ℕ → ℕ) → Type 0
+  IsFound bytes = word_at_depth this (buffer_word this.plan scope.depth) bytes ≡ buffer.address
+
+  abbrev pub lane_place : (lane : ℕ) → ℕ
+  lane_place lane = buffer.address + lane * it.layout.size
+
+  abbrev pub IsInBuffer : (address : ℕ) → Type 0
+  IsInBuffer address =
+      (buffer.address ≤ address) × (address < buffer.address + it.count * it.layout.size)
+
+  pub word_order :
+      (scope.depth + 8 ≤ count_depth scope.depth)
+      × (count_depth scope.depth + 8 ≤ lanes_depth scope.depth)
+      × (lanes_depth scope.depth + 8 ≤ buffer_word this.plan scope.depth)
+      × (buffer_word this.plan scope.depth ≤ lane_depth scope it)
+      × (lane_depth scope it ≤ this.plan.greatest_depth)
+      × (this.plan.greatest_depth ≤ frame_base this)
+      × (frame_base this < 2 ^ 47)
+  word_order = omega only (buffer.has_room, scope.places.is_ordered, bounds this)
+
+  pub lane_is_inside : (lane address : ℕ)
+      → lane < it.count
+      → (lane_place lane ≤ address) × (address < lane_place lane + it.layout.size)
+      → IsInBuffer address
+  lane_is_inside lane _ is_lane inside =
+      omega only (inside, later_is_higher lane it.count it.layout.size is_lane)
+
+  scratch_or_room : (address : ℕ)
+      → IsInBuffer address
+      → (IsPast scope (lane_depth scope it) address × IsScratch scope address)
+        ⊎ IsInRoom this scope.places address
+  scratch_or_room address inside = elim buffer.is_free [
+    | inl is_fixed ↦
+        let is_past : IsPast scope (lane_depth scope it) address =
+          omega only (inside, buffer.is_below, is_fixed, word_order) in
+        inl (is_past, inr (omega only (is_past, word_order)))
+    | inr (_, in_room) ↦ inr (in_room address inside)
+  ]
+
+  mod _ {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+      (frame : IsFrame scope locals shared bytes) where
+    pub buffer_is_private : {some_bytes : ℕ → ℕ}
+        → IsWellFormed this.host.setting shared.memory some_bytes
+        → (address : ℕ) → IsInBuffer address
+        → is_private this.host.setting shared.memory address ≡ true
+    buffer_is_private well_formed address inside =
+        is_unreachable frame well_formed address (elim (scratch_or_room address inside) [
+          | inl (_, is_scratch) ↦ inr is_scratch
+          | inr in_room ↦ inl (inr (inl (room_is_among scope address in_room)))
+        ])
+
+    pub buffer_is_apart : (other : Local) (address : ℕ)
+        → IsInBuffer address
+        → ¬ (in_range (local_place scope other) address ≡ true)
+    buffer_is_apart other address inside in_place = elim (scratch_or_room address inside) [
+      | inl (_, is_scratch) ↦
+          own_is_not_scratch frame address (local_is_own scope other address in_place).0 is_scratch
+      | inr in_room ↦ room_is_apart scope other address in_room in_place
+    ]
+
+    pub with_buffer_written : {some_bytes : ℕ → ℕ}
+        → IsWellFormed this.host.setting shared.memory some_bytes
+        → (new : ℕ → ℕ)
+        → ((address : ℕ)
+            → (new address ≡ bytes address) ⊎ IsScratch scope address ⊎ IsInBuffer address)
+        → IsFrame scope locals shared new
+    with_buffer_written well_formed new changes = elim buffer.is_free [
+      | inl is_fixed ↦ with_scratch frame well_formed new λ address. elim (changes address) [
+        | inl same ↦ inl same
+        | inr (inl is_scratch) ↦ inr is_scratch
+        | inr (inr inside) ↦ inr (inr (omega only (inside, buffer.is_below, is_fixed, word_order)))
+      ]
+      | inr (are_free, in_room) ↦ with_room_written frame well_formed are_free new λ address.
+          elim (changes address) [
+            | inl same ↦ inl same
+            | inr (inl is_scratch) ↦ inr (inl is_scratch)
+            | inr (inr inside) ↦ inr (inr (in_room address inside))
+          ]
+    ]
+
+  pub buffer_is_kept :
+      {has_room : (scope.depth ≤ lane_depth scope it)
+        × (lane_depth scope it ≤ this.plan.greatest_depth)}
+      {locals others : Locals} {old shared : Shared} {first k : Kept}
+      {before : Ready scope scope.bottom locals old first}
+      → HasGuarded (lane_depth scope it) has_room before others shared k
+      → this.lends ≡ true
+      → (address : ℕ) → IsInBuffer address
+      → k.bytes address ≡ first.bytes address
+  buffer_is_kept kept_it lends address inside = elim (scratch_or_room address inside) [
+    | inl (is_past, _) ↦ kept_it.keeps address is_past
+    | inr in_room ↦ kept_it.keeps_rooms lends address in_room
+  ]
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) {local : Local}
+    (it : VectorType this local) where
+  pub run_find_buffer :
+      FindBuffer this.plan scope.depth local (local_repr this.plan local) at from to
+      → scope.rooms ≡ none
+      → Counts this scope.depth it.count 0 s.bytes
+      → ((buffer : Buffer scope it) (t : Core)
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → Counts this scope.depth it.count 0 t.bytes
+          → IsFound buffer t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_find_buffer code are_free counts rest = by_repr _ refl code (sample_has_repr it)
+    where
+      saves : (buffer : Buffer scope it) (middle : ℕ) (t : Core)
+          → StoreWord (below Rbp (buffer_word this.plan scope.depth)) Rax at middle to
+          → kept t ≡ kept s
+          → t.register Rax ≡ buffer.address
+          → At aim tree h middle t
+      saves buffer _ t stores same is_address =
+          let word = buffer_word this.plan scope.depth in
+          let order = word_order buffer in
+          let wrote = stored_writes 8 (frame_base this - word) (t.register Rax) t.bytes in
+          let counted : Counts this scope.depth it.count 0 t.bytes =
+            subst⁻¹ (λ (k : Kept). Counts this scope.depth it.count 0 k.bytes) same counts in
+          run_store_free at to {s = t}
+            (subst⁻¹ (Ready scope scope.bottom locals h.shared) same ready) word Rax stores
+            (omega only order)
+            λ still.
+              rest buffer _ still
+                (record {
+                  has_count = load_unchanged 8 _ wrote (inr (omega only order)) ∙ counted.has_count;
+                  has_lane = load_unchanged 8 _ wrote (inr (omega only order)) ∙ counted.has_lane;
+                })
+                (omega only (order, is_address, buffer.is_below,
+                  load-stored 8 (frame_base this - word) (t.register Rax) t.bytes))
+
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → FindBuffer this.plan scope.depth local repr at from to
+          → HasRepr this repr (sample_vector it.is_laid_out this.host.is_linked.is_for_x86)
+          → At aim tree h from s
+      by_repr (fixed_repr size shape) is_repr finds has_repr =
+          let depth = buffer_depth this.plan scope.depth (fixed_repr size shape) in
+          let has_room : depth ≤ this.plan.greatest_depth = finds.first.fact in
+          let (is_address, is_low) = effective-depth h s ready depth has_room in
+          let has_size : it.count * it.layout.size ≡ size =
+            omega only (whole_size it.is_laid_out, has_repr.1) in
+          let is_depth : lane_depth scope it ≡ depth = rw is_repr in
+          go finds.first.code tt tt refl (
+            saves
+              (record {
+                address = frame_base this - depth;
+                has_room = omega only (is_depth, has_room);
+                is_below = omega only (has_size, is_low);
+                is_above = omega only (has_room, scope.places.is_ordered);
+                is_free = inl (omega only (is_depth, is_low));
+              })
+              _ _ finds.rest refl is_address)
+      by_repr (open_repr term) is_repr finds has_repr =
+          let exists = it.is_vector.is_own in
+          let total = it.count * it.layout.size in
+          let start = scope.places.buffer local in
+          let stores = finds.rest.rest.rest in
+          let is_depth : lane_depth scope it ≡ buffer_word this.plan scope.depth = rw is_repr in
+          let is_large : room_size this local ≡ buffer_size this local =
+            grind_qf only (room_cases this local, it.is_vector.is_lane) in
+          let fits : total ≤ room_size this local = omega only (is_large, whole_size it.is_laid_out,
+            has_repr.2, size_of_buffer this local term has_repr.0 is_repr has_repr.1) in
+          let limits = scope.places.has_buffer local exists in
+          run_load_size at finds.middle ready Rcx
+            (sample_vector it.is_laid_out this.host.is_linked.is_for_x86) (open_repr term)
+            finds.first has_repr (λ _. (local, is_repr))
+            λ size is_size. assuming λ well_formed _.
+              let sized = set_register Rcx size s in
+              let word = load 8 (effective (home this.plan local) sized) s.bytes in
+              let is_start : word ≡ start =
+                ap (λ a. load 8 a s.bytes) (effective-home scope local sized ready.has_rbp)
+                ∙ ready.frame.has_buffers local term is_repr
+                ∙ scope.places.finds_alone local term is_repr
+                    (is_alone this.plan local (inr (inr it.is_vector.is_lane))) in
+              let is_total : size ≡ total = omega only (is_size, whole_size it.is_laid_out) in
+              go finds.rest.first tt
+                (can_read_home h sized ready well_formed local (ap home_size is_repr)) refl
+                (go finds.rest.rest.first tt tt refl (
+                  saves
+                    (record {
+                      address = start - total;
+                      has_room = omega only (is_depth, stores.fact);
+                      is_below = omega only (fits, limits, stores.fact);
+                      is_above = omega only (fits, limits);
+                      is_free = inr (are_free,
+                          λ _ inside. record {
+                            owner = local;
+                            exists = exists;
+                            is_inside = omega only (inside, fits, limits);
+                          });
+                    })
+                    _ (subtract_with Rax size 0 (set_register Rax word sized)) stores.code refl
+                    let is_room : wrap (word + negate (size + 0)) ≡ start - total =
+                        omega only (is_start, is_total, fits, limits, bounds this) in
+                      is_room))
+      by_repr _ _ never _ = absurd never
+
+-- One of `rdi` and `rsi` has the address. The other stays, and so does `rdx:rax`.
+pub record IsAimed (stores : Bool) (address : ℕ) (s t : Core) : Type 0 where
+  pub keeps : kept t ≡ kept s
+  pub is_at : t.register (cond stores Rdi Rsi) ≡ address
+  pub keeps_other : t.register (cond stores Rsi Rdi) ≡ s.register (cond stores Rsi Rdi)
+  pub keeps_pair : in_pair t ≡ in_pair s
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {local : Local} {it : VectorType this local}
+    (buffer : Buffer scope it) (lane : ℕ) where
+  pub run_in_buffer : (stores : Bool)
+      → InBuffer this.plan (cond stores Rdi Rsi) scope.depth (lane_repr this.plan local) at from to
+      → ReadsAs this h s (below Rbp (buffer_word this.plan scope.depth)) buffer.address
+      → ReadsAs this h s (index_at scope.depth) lane
+      → lane < it.count
+      → ((t : Core) → IsAimed stores (lane_place buffer lane) s t → At aim tree h to t)
+      → At aim tree h from s
+  run_in_buffer stores code has_buffer has_lane is_lane rest = by_register stores code rest
+    where
+      log : ℕ
+      log = log_size (lane_repr this.plan local)
+
+      is_place : wrap (buffer.address + wrap (lane * 2 ^ (log % 64)) + 0) ≡ lane_place buffer lane
+      is_place =
+          let is_log : log % 64 ≡ log = omega only (log_is_small (lane_repr this.plan local)) in
+          rw (is_log, ← it.has_size)
+            (omega only (buffer.is_below, word_order buffer,
+              later_is_higher lane it.count it.layout.size is_lane))
+
+      by_register : (b : Bool)
+          → InBuffer this.plan (cond b Rdi Rsi) scope.depth (lane_repr this.plan local) at from to
+          → ((t : Core) → IsAimed b (lane_place buffer lane) s t → At aim tree h to t)
+          → At aim tree h from s
+      by_register true adds next = run_load_known s buffer.address adds.first has_buffer (
+          run_load_known _ lane adds.rest.first
+            (record { can_read = has_lane.can_read; has_word = has_lane.has_word })
+            (go adds.rest.rest.first tt tt refl (
+              go adds.rest.rest.rest tt tt refl (
+                next _ (record {
+                  keeps = refl;
+                  is_at = is_place;
+                  keeps_other = refl;
+                  keeps_pair = refl;
+                })))))
+      by_register false adds next = run_load_known s buffer.address adds.first has_buffer (
+          run_load_known _ lane adds.rest.first
+            (record { can_read = has_lane.can_read; has_word = has_lane.has_word })
+            (go adds.rest.rest.first tt tt refl (
+              go adds.rest.rest.rest tt tt refl (
+                next _ (record {
+                  keeps = refl;
+                  is_at = is_place;
+                  keeps_other = refl;
+                  keeps_pair = refl;
+                })))))

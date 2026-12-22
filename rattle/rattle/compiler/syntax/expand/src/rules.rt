@@ -1,0 +1,409 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads a macro's rules, and compiles each matcher to a [`Program`].
+
+use crate::antt_text::{AnttText, read_around_antt};
+use crate::built_in::BuiltIn;
+use crate::contracts::is_source;
+use crate::program::{Program, Step};
+use crate::saved::{SavedMacro, SavedToken};
+use crate::token::{
+    Cursor, Group, Placed, Tokens, closer_of, fragment_named, is_closer, stays_joint,
+};
+use crate::trace::Home;
+use crate::transcribe::takes_mark;
+use crate::{Error, docs, writers};
+use base::ItemId;
+use syntax::TokenKind::{
+    self, Colon, ColonColon, Crate, FatArrow, Identifier, OpenParen, Plus, Question, Semicolon,
+    Star,
+};
+use syntax::{Fragment, Input, Kind, Origin, Token};
+
+#[derive(Drop)]
+pub struct Macro {
+    pub(crate) tokens: Tokens,
+    pub(crate) rules: Vec<Rule>,
+    pub(crate) texts: Vec<AnttText>,
+    /// Whether it is in this crate's source, where a reader of its contracts would look.
+    pub(crate) is_local: bool,
+    /// Its offset in the item that is being expanded, if that defines it.
+    pub(crate) defined_at: Option<u32>,
+    /// Another crate's macro has none.
+    pub(crate) home: Option<Home>,
+    /// The names of the attributes that it reads, as a derive.
+    helpers: Vec<Token>,
+    /// Whether a rule has a `|` after a `pat`, as only those written before or-patterns do.
+    predates_or_patterns: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Rule {
+    pub(crate) is_derive: bool,
+    pub(crate) matcher: Group,
+    pub(crate) body: Group,
+    pub(crate) program: Program,
+    pub(crate) variables: Vec<Variable>,
+}
+
+/// A `$name:fragment`, by the index of its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Variable {
+    pub(crate) name: usize,
+    pub(crate) fragment: Fragment,
+}
+
+/// A `$( .. ),*` or the like.
+#[derive(Clone, Copy)]
+pub(crate) struct Repetition<'a> {
+    pub(crate) group: Group,
+    /// With its index.
+    pub(crate) separator: Option<(usize, &'a Token)>,
+    pub(crate) operator: TokenKind,
+}
+
+impl Macro {
+    /// `rules` is with its brackets, and `root` is that of the crate that defines it. If it `is_rooted`,
+    /// a macro that it calls by a name alone is looked for there.
+    pub fn new(root: ItemId, rules: Input<'_>, is_rooted: bool) -> Result<Macro, Error> {
+        let (written, texts) = read_around_antt(rules)?;
+        let written = docs::in_rules(rules.as_str(), written)?;
+        let list = with_root(is_rooted.then_some(root), with_crates(root, written));
+        Macro::compile(list, texts, is_source(rules))
+    }
+
+    /// One that is this far into the item that calls it, and so sees the variables before it.
+    pub fn local(root: ItemId, rules: Input<'_>, offset: u32) -> Result<Macro, Error> {
+        let mut it = Macro::new(root, rules, false)?;
+        it.defined_at = Some(offset);
+        Ok(it)
+    }
+
+    pub fn load(saved: &SavedMacro) -> Result<Macro, Error> {
+        Macro::of_saved(&saved.tokens().ok_or(Error::MalformedRules)?)
+    }
+
+    fn of_saved(saved: &[SavedToken]) -> Result<Macro, Error> {
+        let (mut list, mut helpers) = (Vec::with_capacity(saved.len()), Vec::new());
+        for it in saved {
+            let token = it.load().ok_or(Error::MalformedRules)?;
+            if list.is_empty() && token.kind() == syntax::Kind::Plain(Identifier) {
+                helpers.push(token);
+            } else {
+                list.push((0, token));
+            }
+        }
+
+        let mut loaded = Macro::compile(list, Vec::new(), false)?;
+        loaded.helpers = helpers;
+        Ok(loaded)
+    }
+
+    /// It refuses a name that is erased before a derive could see it.
+    pub fn add_helper(&mut self, name: &str) -> bool {
+        let Some(token) = Token::first(name) else {
+            return false;
+        };
+        if token.kind() != syntax::Kind::Plain(Identifier) || !crate::erase::keeps_attribute(name) {
+            return false;
+        }
+        self.helpers.push(token);
+        true
+    }
+
+    pub fn has_helper(&self, name: &str) -> bool {
+        self.helpers.iter().any(|it| it.spelling() == name)
+    }
+
+    fn compile(list: Vec<Placed>, texts: Vec<AnttText>, is_local: bool) -> Result<Macro, Error> {
+        let tokens = one_group(list)?;
+        let (mut rules, mut index, mut predates_or_patterns) = (Vec::new(), 1, false);
+
+        while index < tokens.len().saturating_sub(1) {
+            let is_derive = tokens.spelling(index) == "derive"
+                && tokens.is(index + 1, OpenParen)
+                && tokens.is(index + 2, TokenKind::CloseParen);
+            let matcher = if is_derive { index + 3 } else { index };
+            let body = tokens.at(matcher).after + 1;
+            index = tokens.at(body).after + 1;
+
+            if closer_of(tokens.at(matcher).kind).is_none()
+                || !tokens.is(body - 1, FatArrow)
+                || closer_of(tokens.at(body).kind).is_none()
+                || (index < tokens.len() && !tokens.is(index - 1, Semicolon))
+            {
+                return Err(Error::MalformedRules);
+            }
+
+            let (matcher, body) = (tokens.at(matcher).group(), tokens.at(body).group());
+            let rule = Rule::new(&tokens, is_derive, matcher, body)?;
+            predates_or_patterns |= rule.program.has_bar_after_pattern(&tokens);
+            rules.push(rule);
+        }
+        Ok(Macro {
+            tokens,
+            rules,
+            texts,
+            is_local,
+            defined_at: None,
+            home: None,
+            helpers: Vec::new(),
+            predates_or_patterns,
+        })
+    }
+
+    /// What a variable matches. In an older macro, a pattern stops at a `|`.
+    pub(crate) fn fragment_of(&self, variable: Variable) -> Fragment {
+        match variable.fragment {
+            Fragment::Pat if self.predates_or_patterns => Fragment::PatParam,
+            written => written,
+        }
+    }
+
+    /// The `NAME` of its `builtin # NAME`, or else nothing.
+    pub fn built_in(&self) -> &str {
+        for rule in &self.rules {
+            if let Some(built_in) = BuiltIn::of(&self.tokens, rule.body, 0) {
+                return built_in.name();
+            }
+        }
+        ""
+    }
+
+    /// Lets errors point into its rules.
+    pub fn set_home(&mut self, home: Home) {
+        self.home = Some(home);
+    }
+
+    pub fn save(&self) -> SavedMacro {
+        let saved = self.saved_tokens();
+        match &Macro::of_saved(&saved) {
+            Ok(loaded) => {
+                let (writes, asks, names) = writers::summary(&loaded.tokens);
+                SavedMacro::new(writes, asks, &names, &saved)
+            }
+            Err(_) => SavedMacro::new(true, true, "", &saved),
+        }
+    }
+
+    /// These mean the same in any crate. Its helpers come before its rules.
+    fn saved_tokens(&self) -> Vec<SavedToken> {
+        let mut saved = Vec::new();
+        for helper in &self.helpers {
+            saved.push(SavedToken::of(helper));
+        }
+        let all = self.tokens.all();
+        for (index, placed) in all.iter().enumerate() {
+            let (next, (start, token)) = (all.get(index.saturating_add(1)), placed);
+            saved.push(SavedToken::of(token).with_joint(stays_joint(placed, next)));
+
+            // antt text stays behind. This keeps its braces from parsing as anything.
+            if self.texts.iter().any(|text| text.start == *start)
+                && let Some(filler) = &Token::first("ensures")
+            {
+                saved.push(SavedToken::of(filler));
+            }
+        }
+        saved
+    }
+
+    pub fn is_same(&self, other: &Macro) -> bool {
+        let (these, those) = (self.tokens.all(), other.tokens.all());
+        if these.len() != those.len() || self.home != other.home || self.helpers != other.helpers {
+            return false;
+        }
+        for index in 0..these.len() {
+            if these[index].1 != those[index].1 {
+                return false;
+            }
+        }
+        self.texts.len() == other.texts.len()
+            && self
+                .texts
+                .iter()
+                .zip(other.texts.iter())
+                .all(|(a, b)| a.text == b.text)
+    }
+
+    /// The root that each `$crate` means, and the name that follows it if the rules spell one. A
+    /// rooted name counts as following one.
+    pub fn crate_paths(&self) -> Vec<(ItemId, Option<&str>)> {
+        let (tokens, mut paths) = (&self.tokens, Vec::new());
+        for index in 0..tokens.len() {
+            if let Origin::Crate(root) = tokens.origin(index) {
+                let is_named = tokens.is(index + 1, ColonColon) && tokens.is(index + 2, Identifier);
+                paths.push((root, is_named.then_some(tokens.spelling(index + 2))));
+            } else if let Origin::Rooted(_, root) = tokens.origin(index) {
+                paths.push((root, Some(tokens.spelling(index))));
+            }
+        }
+        paths
+    }
+}
+
+/// The parser skips the rules without knowing antt's comments, so it may have gone past their end.
+pub(crate) fn one_group(list: Vec<Placed>) -> Result<Tokens, Error> {
+    let tokens = Tokens::new(list, 0)?;
+    if tokens.at(0).after != tokens.len() {
+        return Err(Error::UnbalancedBrackets);
+    }
+    Ok(tokens)
+}
+
+/// Makes one token of each `$crate`.
+fn with_crates(root: ItemId, written: Vec<Placed>) -> Vec<Placed> {
+    let (mut list, mut follows_dollar) = (Vec::with_capacity(written.len()), false);
+    for (start, token) in written {
+        let (kind, is_joint) = (token.kind(), token.is_joint());
+        let is_dollar = token.spelling() == "$";
+        if follows_dollar && kind == Kind::Plain(Crate) {
+            list.pop();
+            list.push((start, token.with(Origin::Crate(root), is_joint)));
+        } else {
+            list.push((start, token));
+        }
+        follows_dollar = is_dollar;
+    }
+    list
+}
+
+/// A macro that wrote these rules doesn't pass its own root on.
+fn with_root(root: Option<ItemId>, written: Vec<Placed>) -> Vec<Placed> {
+    let mut list = Vec::with_capacity(written.len());
+    for (start, token) in written {
+        let (mark, is_joint) = (token.origin().mark(), token.is_joint());
+        let origin = match root {
+            Some(id) if takes_mark(token.kind()) => Origin::Rooted(mark, id),
+            _ if mark != 0 => Origin::Mark(mark),
+            _ => token.origin(),
+        };
+        list.push((start, token.with(origin, is_joint)));
+    }
+    list
+}
+
+impl Rule {
+    fn new(tokens: &Tokens, is_derive: bool, matcher: Group, body: Group) -> Result<Rule, Error> {
+        let mut rule = Rule {
+            is_derive,
+            matcher,
+            body,
+            program: Program::new(),
+            variables: Vec::new(),
+        };
+        rule.compile(tokens)?;
+        Ok(rule)
+    }
+
+    /// The variable that the token at `name` names. Marks count here too.
+    pub(crate) fn variable(&self, tokens: &Tokens, name: usize) -> Option<Variable> {
+        for &variable in &self.variables {
+            if tokens.spelling(variable.name) == tokens.spelling(name)
+                && tokens.origin(variable.name) == tokens.origin(name)
+            {
+                return Some(variable);
+            }
+        }
+        None
+    }
+
+    /// Each variable that the text has, with its `$name`.
+    pub(crate) fn variables_of(&self, tokens: &Tokens, text: &AnttText) -> Vec<(Variable, String)> {
+        let (words, mut found) = (text.words(), Vec::new());
+        for &variable in &self.variables {
+            let name = format!("${}", tokens.spelling(variable.name));
+            if words.contains(&name) {
+                found.push((variable, name));
+            }
+        }
+        found
+    }
+
+    fn compile(&mut self, tokens: &Tokens) -> Result<(), Error>
+        ensures { length self.old.program.steps ≤ length self.new.program.steps }
+    {
+        let (mut group, mut index) = (self.matcher, self.matcher.open + 1);
+        let mut open: Vec<Opened<'_>> = Vec::new();
+        loop {
+            if index >= group.close {
+                let Some(opened) = open.pop() else {
+                    return Ok(());
+                };
+                self.program.close(opened.entry, opened.repetition);
+                (group, index) = (opened.outer, opened.repetition.after());
+            } else if !tokens.is_dollar(index) || index + 1 == group.close {
+                self.program.push(Step::Token(index));
+                index += 1;
+            } else if tokens.is(index + 1, OpenParen) {
+                let repetition = Repetition::read(tokens, index + 1)?;
+                open.push(Opened {
+                    repetition,
+                    entry: self.program.open(repetition.group),
+                    outer: group,
+                });
+                (group, index) = (repetition.group, repetition.group.open + 1);
+            } else if tokens.is(index + 2, Colon) && self.variable(tokens, index + 1).is_none() {
+                let variable = Variable {
+                    name: index + 1,
+                    fragment: fragment_named(tokens.spelling(index + 3))?,
+                };
+                self.program.push(Step::Variable(variable));
+                self.variables.push(variable);
+                index += 4;
+            } else {
+                return Err(Error::MalformedRules);
+            }
+        }
+    }
+}
+
+/// A repetition in the matcher, opened and not yet closed.
+#[derive(Clone, Copy)]
+struct Opened<'a> {
+    repetition: Repetition<'a>,
+    /// From [`Program::open`], for [`Program::close`].
+    entry: usize,
+    /// The group around the repetition.
+    outer: Group,
+}
+
+impl<'a> Repetition<'a> {
+    /// `open` is the index of its parenthesis.
+    pub(crate) fn read(tokens: &'a Tokens, open: usize) -> Result<Self, Error> {
+        let group = tokens.at(open).group();
+        let next = tokens.at(group.close + 1);
+        let token = tokens.get(next.index).ok_or(Error::MalformedRules)?;
+        if closer_of(next.kind).is_some() || is_closer(next.kind) {
+            return Err(Error::MalformedRules);
+        }
+        if next.starts_pair() {
+            return Err(Error::UnsupportedInput);
+        }
+
+        let (separator, operator) = match (as_operator(next), as_operator(tokens.at(next.after))) {
+            (Some(operator), _) => (None, operator),
+            (None, Some(operator)) => (Some((next.index, token)), operator),
+            (None, None) => return Err(Error::MalformedRules),
+        };
+        Ok(Repetition {
+            group,
+            separator,
+            operator,
+        })
+    }
+
+    /// The index of the token that follows its operator.
+    pub(crate) fn after(self) -> usize
+        ensures { self.group.open < result }
+    {
+        self.group.close + 2 + self.separator.is_some() as usize
+    }
+}
+
+fn as_operator(token: Cursor) -> Option<TokenKind> {
+    match token.kind {
+        Kind::Plain(kind @ (Star | Plus | Question)) => Some(kind),
+        _ => None,
+    }
+}

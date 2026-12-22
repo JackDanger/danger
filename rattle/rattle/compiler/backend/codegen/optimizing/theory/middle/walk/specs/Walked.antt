@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk establishes. A tree of blocks says which facts last. Below a block hold the facts
+-- that it lists, since no block down there writes a register that they name; what holds where a
+-- block starts otherwise is shown on each edge into it.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Inst, Operand
+from Rattle.simplify_theory.specs.Blocks use Leaves
+from Rattle.simplify_theory.specs.Uses use All, OfReg, inputs, lhs, output, rhs
+from Rattle.walk_theory.specs.Facts use
+    AllHold, Fact, Names, Sound, Stable, current, is, loaded, never, same, tested, within
+from Rattle.walk_theory.specs.Leaves use Adds, Arrives, Goes, Passes, Rule, SameTo, SameWay, Writes
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Tests use Passes as T₀
+from native.List use get_elem?
+from std.Bool use Bool
+from std.List use List, Memᴰ, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+infix 40 ◌∈◌
+abbrev pub ◌∈◌ : {A : Type 0} → A → List A → Type 0
+x ∈ xs = Memᴰ x xs
+
+-- ---- which registers a fact names on each side, as a test that a register is not among them
+abbrev pub Avoids : ℕ → ℕ → Type 0
+Avoids r q = ¬ (q ≡ r)
+
+abbrev pub NotIn : ℕ → Operand → Type 0
+NotIn r = OfReg (Avoids r)
+
+-- the source's register r is not in the fact
+abbrev pub SourceFree : ℕ → Fact → Type 0
+SourceFree r (same s o) = Avoids r s
+SourceFree r (is d i) = Unit {0}
+SourceFree r (within o k) = Unit {0}
+SourceFree r (tested t b) = Unit {0}
+SourceFree r never = Unit {0}
+SourceFree r (current e) = Unit {0}
+SourceFree r (loaded e o w a) = Unit {0}
+
+-- the target's register r is not in the fact
+abbrev pub TargetFree : ℕ → Fact → Type 0
+TargetFree r (same s o) = NotIn r o
+TargetFree r (is d i) = Avoids r d × All (NotIn r) (inputs i)
+TargetFree r (within o k) = NotIn r o
+TargetFree r (tested t b) = NotIn r (lhs t) × NotIn r (rhs t)
+TargetFree r never = Unit {0}
+TargetFree r (current e) = Unit {0}
+TargetFree r (loaded e o w a) = NotIn r o × All (NotIn r) (inputs (Inst.Lea record { id = 0 } a))
+
+-- the name x is not in the fact
+abbrev pub NameFree : ℕ → Fact → Type 0
+NameFree x (same s o) = Unit {0}
+NameFree x (is d i) = Unit {0}
+NameFree x (within o k) = Unit {0}
+NameFree x (tested t b) = Unit {0}
+NameFree x never = Unit {0}
+NameFree x (current e) = Avoids x e
+NameFree x (loaded e o w a) = Avoids x e
+
+-- every number that the line reads is a word
+abbrev pub IsWord : Operand → Type 0
+IsWord (Operand.Reg r) = Unit {0}
+IsWord (Operand.Imm n) = n < 2 ^ 64
+
+abbrev pub Wordy : Line → Type 0
+Wordy (plain i) = All IsWord (inputs i)
+Wordy (call g args results) = Unit {0}
+
+-- the registers that a line writes
+abbrev pub writes : Line → List ℕ
+writes (plain i) = elim (output i) [ none ↦ [] | some d ↦ [ d ] ]
+writes (call g args results) = results
+
+abbrev pub SourceClear : List Line → Fact → Type 0
+SourceClear ls f = All (λ l. All (λ r. SourceFree r f) (writes l)) ls
+
+abbrev pub TargetClear : List Line → Fact → Type 0
+TargetClear ls f = All (λ l. All (λ r. TargetFree r f) (writes l)) ls
+
+-- ---- the tree, with what each block lists and what holds where it starts
+pub record Tree : Type 0 where
+  pub parent : ℕ → Option ℕ
+  pub facts : ℕ → List Fact
+  pub entry : ℕ → List Fact
+  pub names : ℕ → List ℕ  -- the memory names that the block gives
+
+-- a is b or above it
+pub data Above (T : Tree) (a : ℕ) : ℕ → Type 0 where
+  here : Above T a a
+  up : {b p : ℕ} → T.parent b ≡ some p → Above T a p → Above T a b
+
+-- a is above b
+pub record Strict (T : Tree) (a b : ℕ) : Type 0 where
+  pub parent : ℕ
+  pub of : T.parent b ≡ some parent
+  pub above : Above T a parent
+
+mod _ (T : Tree) (b : ℕ) where
+  -- the facts at hand in block b, among the list that the walk holds
+  pub data Visible (local : List Fact) : Fact → Type 0 where
+    now : {f : Fact} → f ∈ local → Visible local f
+    listed : {f : Fact} (a : ℕ) → Strict T a b → f ∈ T.facts a → Visible local f
+
+  -- ---- what ends a block
+  -- the target's edges
+  abbrev pub Leads : End → ℕ → Type 0
+  Leads (jump l) x = x ≡ l
+  Leads (branch t p q) x = (x ≡ p) ⊎ (x ≡ q)
+  Leads (switch r cases o) x = x ∈ map (λ c. c.1) cases ⊎ (o ≡ some x)
+  Leads (return vs) x = ⊥
+  Leads stuck x = ⊥
+
+  pub record Edge (local : List Fact) (e' : End) (l : ℕ) : Type 0 where
+    pub covers : (a : ℕ) → Strict T a l → Above T a b
+    pub from : List Fact
+    pub seen : All (Visible local) from
+    pub arrives : Arrives from e' l (T.entry l)
+
+  pub data Ends (local : List Fact) : End → End → Type 0 where
+    returns : (fs : List Fact) (vs vs' : List Operand)
+        → All (Visible local) fs
+        → Passes fs vs vs'
+        → Ends local (return vs) (return vs')
+    sticks : (e' : End) → Ends local stuck e'
+    goes : {e e' : End} (fs : List Fact)
+        → Leaves e
+        → All (Visible local) fs
+        → SameWay fs e e'
+        → ((l : ℕ) → Leads e' l → Edge local e' l)
+        → Ends local e e'
+
+  -- The walk of a block. `local` holds here, and what a line writes is named by none of it. The
+  -- block's target end is e'; e is the source's end where the walk has come to, which is another
+  -- block's where the target has no branch that the source has.
+  pub data Walk (G : Graph) (e' : End) : End → List Fact → List Line → List Line → Type 0 where
+    forgets : {e : End} {local kept : List Fact} {xs ys : List Line}
+        → All (λ f. f ∈ local) kept
+        → Walk G e' e kept xs ys
+        → Walk G e' e local xs ys
+    line :
+        {e : End} {local : List Fact} {x : Inst} {xs ls : List Line} (fs gs : List Fact)
+        (ys : List Line)
+        → All (Visible local) fs
+        → Rule fs x ys gs
+        → All (SourceClear [ plain x ]) local
+        → All (TargetClear ys) local
+        → Walk G e' e (gs ++ local) xs ls
+        → Walk G e' e local (plain x ∷ xs) (ys ++ ls)
+    adds : {e : End} {local : List Fact} {xs ls : List Line} (fs gs : List Fact) (ys : List Line)
+        → All (Visible local) fs
+        → Adds fs ys gs
+        → All (TargetClear ys) local
+        → Walk G e' e (gs ++ local) xs ls
+        → Walk G e' e local xs (ys ++ ls)
+    stores :
+        {e : End} {local : List Fact} {x y : Inst} {xs ls : List Line} (fs gs kept : List Fact)
+        (n : ℕ)
+        → n ∈ T.names b
+        → All (Visible local) fs
+        → Writes fs x y n gs
+        → All (λ f. f ∈ local) kept
+        → All Stable kept
+        → All (NameFree n) kept
+        → Walk G e' e (current n ∷ gs ++ kept) xs ls
+        → Walk G e' e local (plain x ∷ xs) (plain y ∷ ls)
+    -- the present memory takes a name
+    takes : {e : End} {local : List Fact} {xs ys : List Line} (n : ℕ)
+        → n ∈ T.names b
+        → All (NameFree n) local
+        → Walk G e' e (current n ∷ local) xs ys
+        → Walk G e' e local xs ys
+    calls :
+        {e : End} {local : List Fact} {xs ls : List Line} (g : ℕ) (args args' : List Operand)
+        (rs : List ℕ) (fs : List Fact)
+        → All (Visible local) fs
+        → Passes fs args args'
+        → All Stable local
+        → All (SourceClear [ call g args rs ]) local
+        → All (TargetClear [ call g args' rs ]) local
+        → Walk G e' e (map (λ r. same r (Operand.Reg record { id = r })) rs ++ local) xs ls
+        → Walk G e' e local (call g args rs ∷ xs) (call g args' rs ∷ ls)
+    ends : {e : End} {local : List Fact}
+        → All (λ f. f ∈ local) (T.facts b)
+        → Ends local e e'
+        → Walk G e' e local [] []
+    -- The source goes on to other blocks where the target stands still. Each is walked from here,
+    -- and gs l holds on the way to l. Where `onward l` both sides go to l together instead.
+    goes_in :
+        {e : End} {local : List Fact} (fs : List Fact) (gs : ℕ → List Fact) (onward : ℕ → Bool)
+        → Leaves e
+        → All (Visible local) fs
+        → All (λ f. f ∈ local) (T.facts b)
+        → ((l : ℕ) → Leads e l → Goes fs e l (gs l))
+        → ((l : ℕ) → Leads e l → T₀ (onward l) → SameTo fs e e' l × Edge (gs l ++ local) e' l)
+        → ((a l : ℕ) → Leads e l → ¬ T₀ (onward l) → Strict T a b → Strict T a l)
+        → ((l : ℕ) (c : Code)
+            → Leads e l
+            → ¬ T₀ (onward l)
+            → get_elem? G.blocks l ≡ some c
+            → Walk G e' c.1 (gs l ++ local) c.0 [])
+        → Walk G e' e local [] []
+    unreached :
+        {e : End} {local : List Fact} {xs ys : List Line} → never ∈ local → Walk G e' e local xs ys
+
+pub record Walked (G G' : Graph) : Type 0 where
+  pub area : G'.area ≡ G.area
+  pub params : G'.params ≡ G.params
+  pub tree : Tree
+  pub root : tree.parent 0 ≡ none
+  pub first : (area : ℕ) (ρ : Regs) (m : Mem)
+      → Sound area ρ m
+      → (ε : Names) × AllHold area ρ ρ ε m (tree.entry 0)
+  pub stable : (b : ℕ) → All Stable (tree.facts b)
+  pub clear : (a b : ℕ) (c c' : Code)
+      → Strict tree a b
+      → get_elem? G.blocks b ≡ some c
+      → get_elem? G'.blocks b ≡ some c'
+      → All (λ f. SourceClear c.0 f × TargetClear c'.0 f) (tree.facts a)
+  pub unnamed :
+      (a b : ℕ) → Strict tree a b → All (λ f. All (λ x. NameFree x f) (tree.names b)) (tree.facts a)
+  pub blocks : (b : ℕ) (c : Code)
+      → get_elem? G.blocks b ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+        × Walk tree b G c'.1 c.1 (tree.entry b) c.0 c'.0
+  pub wordy : (b : ℕ) (c' : Code) → get_elem? G'.blocks b ≡ some c' → All Wordy c'.0

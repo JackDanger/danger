@@ -1,0 +1,482 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Both programs start alike, unless the old one is at fault.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from RattleBehavior.Behavior use all_statics, as_loaded
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context
+from RattleDenotation.Operations use Invocation, call
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Constant, Static, StaticId, Ty, scalar_constant, u8
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleLanguage.Value use uninit
+from RattleLinuxInputs.Inputs use Inputs, constants_of, input_statics, pointers_to, terminated
+from RattleLists.Elements use front_or_back, is_below, or_is, still_at
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use Starts, State, faulted, halted, start
+from RattleMachine.Statics use
+    Placement, add_statics, initial_memory, position_of, value_of_constant
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from RattleMirOptimizer.Inlined use plain_callee
+from RattleMirOptimizer.Proofs.Lists use found_below, in_either
+from RattlePruning.Names use in_constant, in_constants
+from RattlePruning.Proofs.Alike use
+    AlikeStates, AlikeThreads, both_running, next_thread, no_callers, no_threads
+from RattlePruning.Proofs.Code.Trees use alike_pure, roots_op
+from RattlePruning.Proofs.Live use
+    Attic, Every, LiveBytes, LiveCall, LiveLayout, LiveMemory, LiveNames, LiveValue, Scene, Shown,
+    Visible, hidden, is_main, new_context, no_attic, old, old_context, restored, target, with_attic
+from RattlePruning.Proofs.Machine.FirstMemory use
+    Begins, Finished, Marks, adds_each, begins_then, hole_start, is_taken, spots
+from RattlePruning.Proofs.Machine.Statics use
+    LiveStatic, Moved, adds_same, first_values_agree, holding, own_is_live, same_after,
+    static_layouts_agree
+from RattlePruning.Proofs.Machine.Zeros use encodes_zeros
+from RattlePruning.Proofs.Options use
+    bind_holds, every_at, every_cons, every_head, every_tail, found_holds, if_found, no_element
+from RattlePruning.Pruned use static_terms
+from RattlePruning.Vacated use Vacates, all_pointed_to, empties, keeps, none_left, opens, room_for
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use pure
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-none, get_or, length
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub alike_new_threads : (scene : Scene) (invocation : Invocation)
+    → LiveCall scene invocation
+    → AlikeThreads scene (new_thread invocation) (new_thread invocation)
+alike_new_threads _ invocation live =
+    (roots_op (inr invocation) pure pure live alike_pure, no_callers)
+
+no_names : (constant : ℕ → Constant)
+    → ((n : ℕ) → in_constant (constant n) ≡ [])
+    → (numbers : List ℕ) → in_constants (constants_of (map constant numbers)) ≡ []
+no_names _ _ [] = refl
+no_names constant each (first ∷ rest) = λ i. each first i ++ no_names constant each rest i
+
+pointers_name_nothing : (offset : ℕ) (strings : List (List ℕ)) (later : List Constant)
+    → in_constants (constants_of (pointers_to offset strings ++ later))
+      ≡ in_constants (constants_of later)
+pointers_name_nothing _ [] _ = refl
+pointers_name_nothing offset (first ∷ rest) later =
+    pointers_name_nothing (offset + length first + 1) rest later
+
+points_nowhere : (numbers : List ℕ)
+    → all_pointed_to (constants_of (map (scalar_constant (Ty.int u8)) numbers)) ≡ []
+points_nowhere [] = refl
+points_nowhere (_ ∷ rest) = points_nowhere rest
+
+position_found : (id : StaticId) (statics : List Static) (position : ℕ)
+    → position_of id statics ≡ some position
+    → (it : Static) × (get_elem? statics position ≡ some it) × (it.id ≡ id)
+position_found _ [] position never = absurd (none-ne-some position never)
+position_found id (first ∷ rest) position found = by_test (position_found id rest) _ refl found
+  where
+    by_test :
+        ((later : ℕ)
+          → position_of id rest ≡ some later
+          → (it : Static) × (get_elem? rest later ≡ some it) × (it.id ≡ id))
+        → (test : Bool) → eqb first.id id ≡ test
+        → cond test (some 0) (bind (position_of id rest) λ later. some (later + 1)) ≡ some position
+        → (it : Static) × (get_elem? (first ∷ rest) position ≡ some it) × (it.id ≡ id)
+    by_test _ true is here = (first, rw (sym (some-injective 0 position here)), grind_qf only is)
+    by_test further false _ there =
+        let (later, has, next) = bind_found (position_of id rest) _ there in
+        let (it, at, same) = further later has in
+        let after : position ≡ suc later = omega only (some-injective _ position next) in
+        (it, rw after at, same)
+
+pub same_positions :
+    {declarations : Declarations} {shown : StaticId → Bool} {has_hole : Bool}
+    {olds news : List Static}
+    → Vacates declarations shown has_hole olds news
+    → (id : StaticId) → position_of id news ≡ position_of id olds
+same_positions none_left _ = refl
+same_positions (keeps _ _ rest) id = rw (same_positions rest id)
+same_positions (opens _ _ _ _ _ rest) id = rw (same_positions rest id)
+same_positions (empties _ _ rest) id = rw (same_positions rest id)
+
+mod _ (scene : Scene) where
+  pointers_are_shown : (offset : ℕ) (strings : List (List ℕ)) (later : List Constant)
+      → Every (Shown scene) (all_pointed_to (constants_of later))
+      → Every (Shown scene) (all_pointed_to (constants_of (pointers_to offset strings ++ later)))
+  pointers_are_shown _ [] _ shown = shown
+  pointers_are_shown offset (first ∷ rest) later shown =
+      every_cons scene.covers.has_inputs.0
+        (pointers_are_shown (offset + length first + 1) rest later shown)
+
+  three : (id : StaticId) (rest : List StaticId)
+      → Shown scene id
+      → Every (Shown scene) rest
+      → Every (Shown scene) (id ∷ id ∷ id ∷ rest)
+  three _ _ shown others = every_cons shown (every_cons shown (every_cons shown others))
+
+  abbrev Given : Static → Type 0
+  Given it = Shown scene it.id × LiveStatic scene it
+
+  -- The inputs name no item.
+  inputs_are_live : (inputs : Inputs) → Every Given (input_statics inputs)
+  inputs_are_live inputs =
+      let (is_bytes, is_pointers, is_bounds) = scene.covers.has_inputs in
+      let bytes = terminated inputs.arguments ++ terminated inputs.environment in
+      let middle = length (terminated inputs.arguments) in
+      let in_pointers =
+        pointers_name_nothing 0 inputs.arguments (pointers_to middle inputs.environment)
+        ∙ (rw append-nil at (pointers_name_nothing middle inputs.environment [])) in
+      let pointers =
+        pointers_are_shown 0 inputs.arguments (pointers_to middle inputs.environment)
+          (rw append-nil at (pointers_are_shown middle inputs.environment [] no_element)) in
+      every_cons (is_bytes,
+          (subst (LiveNames scene) (sym (no_names (scalar_constant (Ty.int u8)) (λ _. refl) bytes))
+            no_element,
+          subst (Every (Shown scene)) (sym (points_nowhere bytes)) no_element))
+        (every_cons (is_pointers, (subst (LiveNames scene) (sym in_pointers) no_element, pointers))
+          (every_cons
+            (is_bounds, (no_element, three _ _ is_bytes (three _ _ is_pointers no_element)))
+            no_element))
+
+  abbrev given : Option Inputs → List Static
+  given (some inputs) = input_statics inputs
+  given none = []
+
+  are_given : (inputs : Option Inputs) → Every Given (given inputs)
+  are_given (some inputs) = inputs_are_live inputs
+  are_given none = no_element
+
+  at_the_end :
+      (inputs : Option Inputs) (own : List Static) → all_statics inputs own ≡ own ++ given inputs
+  at_the_end (some _) _ = refl
+  at_the_end none own = sym (append-nil own)
+
+  mod _ (more : List Static) (shown : Every Given more) where
+    need_none : (list : List Static) → Every Given list → room_for (old scene) scene.shown list ≡ 0
+    need_none [] _ = refl
+    need_none (_ ∷ rest) all = rw ((every_head all).0, need_none rest (every_tail all))
+
+    same_room : (own : List Static)
+        → room_for (old scene) scene.shown (own ++ more) ≡ room_for (old scene) scene.shown own
+    same_room [] = need_none more shown
+    same_room (_ ∷ rest) = rw (same_room rest)
+
+    stay : {has_hole : Bool} (list : List Static)
+        → Every Given list
+        → Vacates (old scene) scene.shown has_hole list list
+    stay [] _ = none_left
+    stay (first ∷ rest) all = keeps first (every_head all).0 (stay rest (every_tail all))
+
+    vacates_more : {has_hole : Bool} {olds news : List Static}
+        → Vacates (old scene) scene.shown has_hole olds news
+        → Vacates (old scene) scene.shown has_hole (olds ++ more) (news ++ more)
+    vacates_more none_left = stay more shown
+    vacates_more (keeps it is rest) = keeps it is (vacates_more rest)
+    vacates_more (opens {old = olds} it room may enough small rest) =
+        opens it room may (rw (same_room olds) enough) small (vacates_more rest)
+    vacates_more (empties it may rest) = empties it may (vacates_more rest)
+
+    marks_all : (placement : Placement (old scene).target)
+        → Marks scene placement 0 (scene.source.statics ++ more)
+    marks_all _ i it found =
+        let same : 0 + i ≡ i = omega in
+        rw same (elim (front_or_back scene.source.statics more i found) [
+          | inl own ↦ rw own
+          | inr (j, past, there) ↦
+              rw (get_elem?-eq-none scene.source.statics {n = i} (omega only past),
+                (found_holds Given there (every_at more j shown)).0)
+        ])
+
+  new_are_live : {has_hole : Bool} {olds news : List Static}
+      → Vacates (old scene) scene.shown has_hole olds news
+      → ((it : Static) → IsIn it olds → Shown scene it.id → LiveStatic scene it)
+      → Every (LiveStatic scene) news
+  new_are_live none_left _ = no_element
+  new_are_live (keeps it is rest) live =
+      every_cons (live it (inl refl) is) (new_are_live rest λ other p. live other (inr p))
+  new_are_live (opens _ _ _ _ _ rest) live =
+      every_cons (no_element, no_element) (new_are_live rest λ other p. live other (inr p))
+  new_are_live (empties _ _ rest) live =
+      every_cons (no_element, no_element) (new_are_live rest λ other p. live other (inr p))
+
+  restores : (first : ℕ) (new was : Memory)
+      → length new ≡ length was
+      → ((i : ℕ) → Visible scene (first + i) → get_elem? was i ≡ get_elem? new i)
+      → ((i : ℕ) (block : Block)
+          → hidden scene (first + i) ≡ true
+          → get_elem? was i ≡ some block
+          → scene.attic.was (first + i) ≡ block)
+      → restored scene first new ≡ was
+  restores _ [] [] _ _ _ = refl
+  restores _ [] (_ ∷ _) never _ _ = absurd (omega only never)
+  restores _ (_ ∷ _) [] never _ _ = absurd (omega only never)
+  restores first (a ∷ new) (b ∷ was) lengths same stored =
+      let here : first + 0 ≡ first = omega in
+      let next : (i : ℕ) → first + 1 + i ≡ first + suc i = λ _. omega in
+      let own : (is : Bool) → hidden scene first ≡ is → cond is (scene.attic.was first) a ≡ b =
+        elim [
+          | true ↦ λ is. rw here at (stored 0 b (rw here is) refl)
+          | false ↦ λ is. sym (some-injective b a (same 0 (rw here is)))
+        ] in
+      let later =
+        restores (first + 1) new was (omega only lengths) (λ i is. same (suc i) (rw (next i) at is))
+          λ i block is found. rw (next i) (stored (suc i) block (rw (next i) at is) found) in
+      λ i. own _ refl i ∷ later i
+
+  mod _ (inputs : Option Inputs) (placement : Placement (old scene).target) where
+    abbrev news : List Static
+    news = all_statics inputs scene.statics
+
+    abbrev olds : List Static
+    olds = all_statics inputs scene.source.statics
+
+    abbrev place : StaticId → ℕ
+    place id =
+        cond (scene.shown id) (placement.of_static id)
+          (spots scene placement (hole_start scene placement olds) olds id)
+
+    abbrev pub elsewhere : Placement (old scene).target
+    elsewhere = record placement { of_static = place }
+
+    vacates : Vacates (old scene) scene.shown false olds news
+    vacates =
+        rw (at_the_end inputs scene.source.statics, at_the_end inputs scene.statics)
+          (vacates_more (given inputs) (are_given inputs) scene.vacates)
+
+    marks : Marks scene placement 0 olds
+    marks =
+        rw (at_the_end inputs scene.source.statics)
+          (marks_all (given inputs) (are_given inputs) placement)
+
+    shown_are_live : (it : Static) → IsIn it olds → Shown scene it.id → LiveStatic scene it
+    shown_are_live it listed shown =
+        elim (in_either it scene.source.statics (given inputs)
+          (rw (at_the_end inputs scene.source.statics) at listed)) [
+            | inl own ↦ own_is_live scene it own shown
+            | inr other ↦ ((are_given inputs).at it other).1
+          ]
+
+    same_place : (id : StaticId) → Shown scene id → placement.of_static id ≡ place id
+    same_place _ shown = rw shown
+
+    moved : Moved scene news olds placement place
+    moved = record {
+      same_position = same_positions vacates;
+      is_visible = λ id shown. if_found (Visible scene) _ λ position found.
+          let (it, at, same) = position_found id olds position found in
+          let here : 0 + position ≡ position = omega in
+          (rw here at (marks position it at)) ∙ ap not (ap scene.shown same ∙ shown);
+      same_place = same_place;
+    }
+
+    abbrev Contents : Type 0
+    Contents = Static → Context → Layout → Option Bytes
+
+    mod _ (new_contents contents : Contents) where
+      new_adds : (items : List Static) (memory : Memory)
+          → ((item : Static) (terms : Environment) (layout : Layout)
+              → LiveStatic scene item
+              → static_terms scene.source item ≡ some terms
+              → new_contents item (new_context scene terms) layout
+                ≡ contents item (old_context scene terms) layout)
+          → Every (LiveStatic scene) items
+          → add_statics (holding news (target scene)) placement new_contents items memory
+            ≡ add_statics scene.source placement contents items memory
+      new_adds [] _ _ _ = refl
+      new_adds (item ∷ rest) memory same live =
+          ap
+            (λ it. it >>= λ larger.
+              add_statics (holding news (target scene)) placement new_contents rest larger)
+            (adds_same scene news olds placement place moved new_contents contents same item memory
+              (every_head live))
+          ∙ same_after _ _ _ λ larger. new_adds rest larger same (every_tail live)
+
+    old_adds : (contents : Contents) (items : List Static) (memory : Memory)
+        → add_statics (holding olds scene.source) elsewhere contents items memory
+          ≡ add_statics scene.source elsewhere contents items memory
+    old_adds _ [] _ = refl
+    old_adds contents (_ ∷ rest) _ = same_after _ _ _ λ larger. old_adds contents rest larger
+
+    abbrev nothing : Contents
+    nothing _ _ _ = some λ _. uninit
+
+    abbrev new_values : Contents
+    new_values item context layout =
+        bind
+          (value_of_constant (holding news (target scene)) placement item.id context item.initial)
+          (layout.encode (placement.of_nans item.id))
+
+    abbrev values : Contents
+    values item context layout =
+        bind (value_of_constant (holding olds scene.source) elsewhere item.id context item.initial)
+          (layout.encode (placement.of_nans item.id))
+
+    abbrev pub Done : Memory → Memory → Type 0
+    Done = Finished scene placement (length olds)
+
+    are_placed :
+        Begins Done
+          (add_statics scene.source placement nothing news [])
+          (add_statics scene.source elsewhere nothing olds [])
+    are_placed =
+        adds_each scene placement (length olds) place same_place nothing
+          (λ _ _ _ bytes _ _ _ is. subst (LiveBytes scene) (some-injective _ bytes is) λ _. tt)
+          (λ _ _. (_, refl)) olds news vacates shown_are_live refl marks λ _ is. rw is
+
+    are_filled :
+        Begins Done
+          (add_statics scene.source placement values news [])
+          (add_statics scene.source elsewhere values olds [])
+    are_filled =
+        adds_each scene placement (length olds) place same_place values
+          (λ it terms layout _ live a b c.
+            let laid =
+              found_holds (LiveLayout scene) b (static_layouts_agree scene it live terms a).holds in
+            found_holds (LiveBytes scene) c (
+              bind_holds (LiveValue scene) (LiveBytes scene) _
+                (layout.encode (placement.of_nans it.id))
+                (first_values_agree scene news olds placement place moved it terms live a).holds
+                (laid.encodes (placement.of_nans it.id))))
+          (λ id count. encodes_zeros (old scene).target (placement.of_nans id) count) olds news
+          vacates shown_are_live refl marks λ _ is. rw is
+
+    pub begins :
+        Begins Done
+          (initial_memory (holding news (target scene)) placement)
+          (initial_memory (holding olds scene.source) elsewhere)
+    begins =
+        let live = new_are_live vacates shown_are_live in
+        rw (new_adds nothing nothing news [] (λ _ _ _ _ _. refl) live,
+            new_adds new_values values news []
+              (λ item terms layout listed found.
+                ap (λ it. bind it (layout.encode (placement.of_nans item.id)))
+                  (first_values_agree scene news olds placement place moved item terms listed
+                    found).same)
+              live,
+            old_adds nothing olds [], old_adds values olds [])
+          (begins_then _ _ _ _ are_placed λ _ _ _. are_filled)
+
+    mod _ {new was : Memory} (it : Done new was) (nowhere : Block)
+        (is_now : (id : ℕ) → scene.attic.now id ≡ get_or new id nowhere)
+        (is_was : (id : ℕ) → scene.attic.was id ≡ get_or was id nowhere) where
+      is_own : (id : ℕ) → hidden scene id ≡ true → id < length olds
+      is_own id is = by_static _ refl is
+        where
+          by_static : (found : Option Static)
+              → get_elem? scene.source.statics id ≡ found
+              → elim found as (λ _. Bool) [ some own ↦ not (scene.shown own.id) | none ↦ false ]
+                ≡ true
+              → id < length olds
+          by_static none _ never = absurd (false≢true never)
+          by_static (some own) found _ = is_below olds id {a = own} (
+              rw (at_the_end inputs scene.source.statics)
+                (still_at scene.source.statics (given inputs) id found))
+
+      has_own : (memory : Memory) (id : ℕ)
+          → id < length memory
+          → get_elem? memory id ≡ some (get_or memory id nowhere)
+      has_own memory id below =
+          let (_, found) = found_below memory id below in
+          found ∙ ap some (sym (or_is memory id nowhere found))
+
+      pub is_live : LiveMemory scene new
+      is_live = record {
+        blocks = it.laid.blocks;
+        stored = λ id is.
+            let below = is_own id is in
+            let now =
+              has_own new id (omega only (below, it.is_whole)) ∙ ap some (sym (is_now id)) in
+            let then =
+              has_own was id (omega only (below, it.is_whole, it.laid.same_length))
+              ∙ ap some (sym (is_was id)) in
+            record {
+              found = now;
+              now = (it.laid.unseen id _ is).0 now;
+              was = (it.laid.unseen id _ is).1 then;
+              taken = λ address has.
+                  let (hole, _, is_hole, found, takes) =
+                    is_taken scene placement it id _ address is below then has in
+                  (hole, is_hole, rw (is_now hole, or_is new hole nowhere found) takes);
+            };
+      }
+
+      pub is_restored : restored scene 0 new ≡ was
+      is_restored =
+          let here : (i : ℕ) → 0 + i ≡ i = λ _. omega in
+          restores 0 new was it.laid.same_length (λ i is. it.laid.same i (rw (here i) at is))
+            λ i _ _ found. rw (here i) (is_was i ∙ or_is was i nowhere found)
+
+abbrev memory_of : Result Memory → Memory
+memory_of (done memory) = memory
+memory_of _ = []
+
+mod _ (base : Scene) (result : Concrete) (config : RuntimeConfig) where
+  abbrev main : Invocation
+  main = call (plain_callee base.main) [] result
+
+  pub record Started (new : State) : Type 1 where
+    pub attic : Attic
+    pub state : State
+    pub starts : Starts (as_loaded config base.source) main state
+    pub alike : AlikeStates (with_attic base attic) new state
+
+  mod _ (state : State) (placement : Placement (old base).target) where
+    abbrev there : Placement (old base).target
+    there = elsewhere base config.inputs placement
+
+    abbrev first : Result Memory
+    first = initial_memory (as_loaded config (target base)) placement
+
+    abbrev other : Result Memory
+    other = initial_memory (as_loaded config base.source) there
+
+    abbrev attic : Attic
+    attic = record {
+      now = λ id. get_or (memory_of first) id (no_attic.now 0);
+      was = λ id. get_or (memory_of other) id (no_attic.now 0);
+    }
+
+    abbrev scene : Scene
+    scene = with_attic base attic
+
+    by_memory : (new was : Result Memory)
+        → first ≡ new
+        → other ≡ was
+        → Begins (Done scene config.inputs placement) new was
+        → start main new ≡ some state
+        → Started state ⊎ Starts (as_loaded config base.source) main (halted faulted [])
+    by_memory impossible _ _ _ _ never = absurd (none-ne-some state never)
+    by_memory undefined _ _ is faults _ = inr (there, ap (start main) (is ∙ faults))
+    by_memory (done _) _ _ is (inl faults) _ = inr (there, ap (start main) (is ∙ faults))
+    by_memory (done new) _ is_first is (inr (was, found, it)) now =
+        let is_now = λ (id : ℕ). ap (λ m. get_or (memory_of m) id (no_attic.now 0)) is_first in
+        let is_was = λ (id : ℕ). ap (λ m. get_or (memory_of m) id (no_attic.now 0)) (is ∙ found) in
+        let back = is_restored scene config.inputs placement it _ is_now is_was in
+        inl (record {
+          attic = attic;
+          state = _;
+          starts = (there, ap (start main) (is ∙ found ∙ ap done (sym back)));
+          alike =
+              subst (λ own. AlikeStates scene own _) (some-injective _ state now)
+                (both_running _ _
+                  (record { memory = new; history = empty_history; sleepers = []; trace = [] })
+                  (next_thread
+                    (alike_new_threads scene main ((is_main scene, no_element), no_element))
+                    no_threads)
+                  (is_live scene config.inputs placement it _ is_now is_was, λ _. no_element));
+        })
+
+  pub starts_too : (state : State)
+      → Starts (as_loaded config (target base)) main state
+      → Started state ⊎ Starts (as_loaded config base.source) main (halted faulted [])
+  starts_too state (placement, starts) =
+      by_memory state placement _ _ refl refl
+        (begins (scene state placement) config.inputs placement) starts

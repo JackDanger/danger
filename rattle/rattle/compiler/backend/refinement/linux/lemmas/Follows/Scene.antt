@@ -1,0 +1,339 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the kernel's state relates to the middle machine's, and what a thread may count on.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Executable use Subscription, is_usual_use, linux_with
+from Rattle.linux.specs.Lemmas.Clock use ResumesIn, service_in
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    Feels, Given, IgnoresPipe, IsGroup, KeepsHeld, Mood, all_let_through, given_to, is_from_outside,
+    listing
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    AreLeaving, AreMovable, IsLayout, Loading, Reservations, Reserves, growth_of, layout_of,
+    pages_of
+from Rattle.linux.specs.Lemmas.Follows.Table use Duties, Duty
+from Rattle.linux.specs.Lemmas.Follows.Waiters use ShowsWaiters
+from Rattle.linux.specs.Lemmas.Services use Forks, IsCallOf
+from Rattle.linux.specs.Observe use
+    Allocation, LinuxEvent, add_event, asks_for_thread, asks_to_unmap, bytes_asked, is_ordinary,
+    is_plain_allocation, refuses_memory, refuses_thread, status_of
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid, MemoryMatches, Pages
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use Ledger, Status
+from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxDescriptors.Table use Descriptors
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, IsWithin, Patch, seen_by
+from RattleThreads.Kernel use Service, ends_process, ends_thread, waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, absent, asleep, code_bytes, entered, in_kernel, woken_up
+from RattleThreads.Runs use AsksOnly, IsSound, ProcessSteps, is_being_filled, is_buffered
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, ◌∈◌
+from X86.Machine.Memory use Memory
+use X86.Std.List
+from X86User.Abi.Errno use EPERM
+from X86User.Abi.Flags use FUTEX_BITSET_MATCH_ANY, isTaskId
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use ExitStatus, interface
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.State use FutexKey, KernelTask, PageRange, ProcessState, SeccompFilter, State
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use Kernel
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], foldl
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub record Setup : Type 1 where
+  pub chip : Host
+  pub abi : Abi
+  pub loading : Loading
+  pub filter : SeccompFilter
+  pub inherited : Descriptors
+  pub subscription : Subscription  -- at the start
+  pub allocator : Allocator
+
+abbrev pub allocator_of : Setup → Allocator
+allocator_of setup = record setup.allocator { demandPaged = false }
+
+abbrev pub linux_of : Setup → Kernel interface State
+linux_of setup = linux_with setup.allocator
+
+abbrev pub processor_of : Setup → Processor
+processor_of setup = x86 setup.chip setup.abi
+
+abbrev pub linux_host : (chip : Host) (abi : Abi) → Loading → Middle.Host (x86 chip abi)
+linux_host _ _ loading = record {
+  kernel = record {
+    service_at = service_in loading.clock loading.image;
+    Resumes = ResumesIn loading.clock loading.image;
+    Forks = Forks;
+  };
+  image = loading.image;
+  system_calls = linux_calls;
+  is_loaded = loading.is_loaded;
+  is_loaded_writable = loading.is_writable;
+  stack_limit = loading.stack_limit;
+  stack_room = loading.stack_room;
+}
+
+abbrev pub host_of : (setup : Setup) → Middle.Host (processor_of setup)
+host_of setup = linux_host setup.chip setup.abi setup.loading
+
+abbrev pub Passes : SeccompFilter → Service → Type 0
+Passes filter service =
+    (call : Sysno) (args : List U64)
+    → IsCallOf args service call
+    → is_usual_use call args ≡ true
+    → filter (Sysno.number call) args ≡ none
+
+abbrev pub IsUnfiltered : (setup : Setup) → Middle.Process (processor_of setup) → Type 0
+IsUnfiltered setup process = (id : ThreadId) → AsksOnly (Passes setup.filter) (process.tasks id)
+
+-- All of both machines but the model's threads and memory, with some ghost state.
+pub record Scene (setup : Setup) : Type 0 where
+  pub kernel : State
+  pub events : List LinuxEvent
+  pub process : Middle.Process (processor_of setup)
+  pub seats : (slot : ℕ) → Option ThreadId
+  pub reserved : Reservations
+  pub duties : Duties
+  pub world : Subscription  -- as it will be after the step under way
+
+-- The middle machine has been charged for all that Linux was asked, and invents no refusal.
+pub record Accounts (ledger : Ledger) (events : List LinuxEvent) (allocations : List Allocation)
+    : Type 0 where
+  pub are_plain : List.all allocations is_plain_allocation ≡ true
+  pub bytes : List.sum (List.map bytes_asked allocations) ≤ ledger.asked mapped_bytes
+  pub unmaps : List.countP asks_to_unmap allocations ≤ ledger.asked unmappings
+  pub threads : List.countP asks_for_thread events ≤ ledger.asked new_threads
+  pub refused_maps : (has_size : ℕ → Bool)
+      → ledger.refused_maps has_size
+        ≤ List.countP (λ it. refuses_memory it && has_size (bytes_asked it)) allocations
+  pub refused_threads : ledger.refused_threads ≤ List.countP refuses_thread events
+
+abbrev pub IsLoose : Given → Type 0
+IsLoose (is_lowest, refusals, keeps_ids, parent, pid) =
+    (is_lowest ≡ false)
+    × (List.contains refusals EPERM ≡ true)
+    × (keeps_ids ≡ false)
+    × (parent ≡ none)
+    × (isTaskId pid ≡ true)
+
+-- What the process never uses or changes.
+abbrev pub IsPlain : SeccompFilter → (stack_limit : ℕ) → State → Type 0
+IsPlain filter stack_limit kernel =
+    (kernel.sharers ≡ [])
+    × (kernel.otherSpaces ≡ [])
+    × (kernel.files ≡ [])
+    × (kernel.seeds ≡ [])
+    × (kernel.expectedFaults ≡ [])
+    × (kernel.piLocks ≡ [])
+    × ((number : ℕ) (args : List U64)
+        → filter number args ≡ none
+        → all_let_through kernel.tasks number args ≡ true)
+    × (toNat kernel.stack.limit ≡ stack_limit)
+    × (kernel.shared ≡ Table.const false)
+    × IsLoose (given_to kernel.current)
+
+pub plain_with : {filter : SeccompFilter} {limit : ℕ} (kernel : State) (tasks : List KernelTask)
+    → IsPlain filter limit kernel
+    → ((number : ℕ) (args : List U64)
+        → all_let_through kernel.tasks number args ≡ true
+        → all_let_through tasks number args ≡ true)
+    → IsPlain filter limit (record kernel { tasks = tasks })
+plain_with _ _ it kept = (it.0, it.1, it.2, it.3, it.4, it.5,
+    λ number args passes. kept number args (it.6 number args passes), it.7, it.8, it.9)
+
+mod _ {processor : Processor} where
+  abbrev pub sleeps_on : Task processor → Option ℕ
+  sleeps_on (in_kernel _ (waits address _ _) (asleep _)) = some address
+  sleeps_on _ = none
+
+  abbrev pub ends_with : Task processor → Option Status
+  ends_with (in_kernel _ (ends_process status) entered) = some status
+  ends_with _ = none
+
+  abbrev pub AsksToEnd : (ThreadId → Task processor) → ExitStatus → Type 0
+  AsksToEnd tasks status =
+      (id : ThreadId) × (ends_with (tasks id) ≡ some (status_of (some status) false))
+
+  abbrev pub is_leaving : Task processor → Bool
+  is_leaving (in_kernel _ ends_thread entered) = true
+  is_leaving _ = false
+
+abbrev pub futex_key : (address : ℕ) → FutexKey
+futex_key address = record {
+  address = ofNat 64 address;
+  isPrivate = true;
+  mask = FUTEX_BITSET_MATCH_ANY;
+}
+
+mod _ {processor : Processor} (seats : ℕ → Option ThreadId)
+    (tasks : ThreadId → Task processor) where
+  -- The futex queue holds just the sleepers.
+  pub record IsQueue (queue : List (ℕ × FutexKey)) : Type 0 where
+    pub has_only : (entry : ℕ × FutexKey)
+        → entry ∈ queue
+        → (id : ThreadId) × (seats entry.0 ≡ some id)
+          × (sleeps_on (tasks id) ≡ some (toNat entry.1.address))
+          × (entry.1 ≡ futex_key (toNat entry.1.address))
+          × (toNat entry.1.address % 4 ≡ 0)
+          × toNat entry.1.address + 4096 < 2 ^ 47
+    pub has_all : (id : ThreadId) (address : ℕ)
+        → sleeps_on (tasks id) ≡ some address
+        → (entry : ℕ × FutexKey) × entry ∈ queue × (seats entry.0 ≡ some id)
+    pub has_no_repeats : List.Pairwise (λ (a b : ℕ × FutexKey). a.0 ≢ b.0) queue
+
+  abbrev pub IsStaying : (slot : ℕ) → Type 0
+  IsStaying slot = (id : ThreadId) × (seats slot ≡ some id) × (is_leaving (tasks id) ≡ false)
+
+  -- Linux's numbers for threads bound how many there are.
+  abbrev pub AreFew : Type 0
+  AreFew =
+      (number : ℕ → ℕ) × ((slot : ℕ) → IsStaying slot → number slot < 2 ^ 22)
+      × ((a b : ℕ) → IsStaying a → IsStaying b → number a ≡ number b → a ≡ b)
+
+  pub record IsSeating (task_count : ℕ) (group : ProcessState) : Type 0 where
+    pub own_seat : (slot : ℕ) (id : ThreadId) → seats slot ≡ some id → slot ≡ id
+    pub in_bounds : (slot : ℕ) (id : ThreadId) → seats slot ≡ some id → id < task_count
+    pub are_threads : (slot : ℕ) → List.contains group.threads slot ≡ is_some (seats slot)
+    pub has_thread : group.threads ≢ []
+    pub unborn : (id : ThreadId) → task_count ≤ id → tasks id ≡ absent
+    -- Only a process that is ending loses a thread that hasn't asked to end.
+    pub all_seated :
+        group.groupExit ≡ none
+        → (id : ThreadId) → (tasks id ≡ absent) ⊎ ((slot : ℕ) × (seats slot ≡ some id))
+    pub all_listed :
+        group.groupExit ≡ none
+        → (slot : ℕ) (id : ThreadId) → seats slot ≡ some id
+        → is_leaving (tasks id) || is_some (listing group.tasks slot) ≡ true
+    pub are_few : AreFew
+    pub has_cause : (status : ExitStatus)
+        → group.groupExit ≡ some status
+        → is_from_outside (some status) ≡ false
+        → AsksToEnd tasks status
+
+pub one_seat :
+    {processor : Processor} {seats : ℕ → Option ThreadId} {tasks : ThreadId → Task processor}
+    {task_count : ℕ} {group : ProcessState}
+    → IsSeating seats tasks task_count group
+    → (a b : ℕ) (id : ThreadId) → seats a ≡ some id
+    → seats b ≡ some id
+    → a ≡ b
+one_seat it a b id left right = it.own_seat a id left ∙ sym (it.own_seat b id right)
+
+mod _ {setup : Setup} where
+  abbrev pub pages_in : Scene setup → Pages
+  pages_in now = pages_of setup.loading now.reserved now.process.mapped
+
+  pub record IsScene (now : Scene setup) : Type 0 where
+    pub plain : IsPlain setup.filter setup.loading.stack_limit now.kernel
+    pub group : IsGroup now.world now.kernel.current
+    pub layout :
+        IsLayout setup.loading
+          (layout_of now.kernel)
+          now.reserved now.process.mapped now.process.has_stack
+          (growth_of now.kernel.mm)
+    pub movable :
+        AreMovable
+          (layout_of now.kernel)
+          now.reserved now.process.mapped now.process.has_stack now.process.main_stack
+    pub leaving :
+        AreLeaving setup.loading
+          (layout_of now.kernel)
+          now.reserved now.process.mapped now.process.has_stack now.process.leaving
+    pub queue : IsQueue now.seats now.process.tasks now.kernel.futexQueue
+    pub seating : IsSeating now.seats now.process.tasks now.process.task_count now.kernel.current
+    pub is_running : now.process.ended ≡ none
+    pub set_up : now.process.is_set_up ≡ true → IgnoresPipe now.kernel.current
+    pub ordinary : List.all now.events is_ordinary ≡ true
+    pub trace : now.process.trace ≡ foldl add_event [] now.events
+    pub ledger : Accounts now.process.ledger now.events now.kernel.allocHistory
+
+-- Pages may come, go and move, but the model's memory still matches.
+pub record KeepsMemory (old new : Pages) (before after : Buffered)
+    (was_stable is_stable : ThreadId → ℕ → Bool) : Type 0 where
+  pub same_frames : (address : ℕ)
+      → old.is_present address ≡ true
+      → new.is_present address ≡ true
+      → new.frame_of (address / 4096) ≡ old.frame_of (address / 4096)
+  pub matches : (seats : ℕ → Option ThreadId) (real : Memory ℕ)
+      → AreValid old × AreValid new
+      → ((id : ThreadId) (address : ℕ)
+          → is_buffered after id address ≡ true
+          → new.is_writable address ≡ true)
+      → MemoryMatches old seats real before
+      → MemoryMatches new seats real after
+  pub less_stable :
+      (id : ThreadId) (address : ℕ) → is_stable id address ≡ true → was_stable id address ≡ true
+
+-- What one thread knows, whatever the others do.
+pub record Local (setup : Setup) : Type 0 where
+  pub id : ThreadId
+  pub task : Task (processor_of setup)
+  pub mood : Mood
+  pub reserved : Option PageRange
+  pub duty : Duty
+  pub is_drained : Bool
+  pub seen : Patch  -- what it sees of a buffer that the kernel is filling
+
+mod _ {setup : Setup} where
+  pub record Knows (slot : ℕ) (local : Local setup) (now : Scene setup) : Type 0 where
+    pub seat : now.seats slot ≡ some local.id
+    pub task :
+        (now.process.tasks local.id ≡ local.task)
+        ⊎ ((is_some (sleeps_on local.task) ≡ true)
+            × (now.process.tasks local.id ≡ woken_up local.task))
+    pub mood : Feels now.world slot local.mood now.kernel.current
+    pub reserved : Reserves (layout_of now.kernel) now.reserved slot local.reserved
+    pub drained : local.is_drained ≡ true → now.process.memory.buffers local.id ≡ []
+    pub seen :
+        IsWithin local.seen (is_being_filled local.task)
+        × Holds (seen_by now.process.memory local.id) local.seen
+
+  -- One step of kernel code, in this slot.
+  pub record Moves (slot : ℕ) (now later : Scene setup) : Type 0 where
+    pub labels : List Middle.Label
+    pub steps : ProcessSteps (host_of setup) now.process labels later.process
+    pub is_scene : IsScene later
+    pub keeps_memory :
+        KeepsMemory
+          (pages_in now)
+          (pages_in later)
+          now.process.memory later.process.memory now.process.stable later.process.stable
+    pub keeps_stable : (id : ThreadId) (address : ℕ)
+        → later.process.stable id address ≡ true
+        → now.process.mapped address ≡ true
+        → later.process.mapped address ≡ true
+    pub keeps_ending : is_some now.kernel.groupExit ≡ true → is_some later.kernel.groupExit ≡ true
+    pub keeps_held : KeepsHeld now.kernel.tasks later.kernel.tasks
+    pub keeps_others : (other : ℕ) (local : Local setup)
+        → other ≢ slot
+        → Knows other local now
+        → Knows other local later
+
+  -- What a thread may assume at each of its steps.
+  pub record Sees (slot : ℕ) (local : Local setup) (now : Scene setup) : Type 0 where
+    pub scene : IsScene now
+    pub knows : Knows slot local now
+    pub sound : (id : ThreadId) → IsSound (host_of setup) now.process id
+    pub stays_sound : (labels : List Middle.Label) (later : Middle.Process (processor_of setup))
+        → ProcessSteps (host_of setup) now.process labels later
+        → later.ended ≡ none
+        → (id : ThreadId) → IsSound (host_of setup) later id
+    pub unfiltered : IsUnfiltered setup now.process
+    pub waiters : ShowsWaiters now.process
+    pub code : Holds now.process.memory.ram (code_bytes setup.loading.image)
+    pub bytes : (address : ℕ)
+        → (pages_in now).is_present address ≡ true
+        → now.process.memory.ram address < 256

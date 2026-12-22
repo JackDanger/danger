@@ -1,0 +1,432 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The old program answers each step of the new one with a step or a pause.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Request, RequestAnswer, atomic, await_reply, on_memory, on_world, plain
+from RattleDenotation.Platform use OpenCall
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use missed_writes, mover
+from RattleMachine.Machine use
+    State, Step, StepBy, aborted, awaken, calls_platform, cleans_up, exhausts, faulted, halted,
+    halts, is_asleep, misuses_platform, moves, pauses, performs, running, schedules, spawn_fails,
+    spawns, stopped, trace_of, violates, wakes_up
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use RequestChoice, World, atomic_answer, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from RattleMemory.ThreadLocals use cleanup
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Proofs.Refinement.Relation use Root
+from RattleOneThread.Plain use IsMadePlain
+from RattleOneThread.Proofs.Alone use
+    Alike, atomic_reads, atomic_writes, load_alone, load_faults, same_call, same_fault, same_misuse,
+    same_request, store_faults
+from RattleOneThread.Proofs.Bytes use
+    InBytes, Replied, call_has_bytes, cleanup_writes_nothing, request_has_bytes
+from RattleOneThread.Proofs.Following use
+    Meanwhile, Pending, Site, WritesBytes, atomically, commits, is_doomed, only_reads, reads_first,
+    waits
+from RattleOneThread.Proofs.Functions use call_follows
+from RattleOneThread.Proofs.Looks use Counts, UsesAlike, counts, same_asleep, the_thread
+from RattleOneThread.Proofs.States use
+    Callers, HoldsAt, Like, NeverFaults, Paired, Relation, Similar, alike_awake, both_await,
+    both_halted, both_running, chooses_too, doomed, following, goes_by, like, loads_for,
+    next_caller, no_callers, pending, request_faults, returns_too, site, stores_for, then_returns,
+    together
+from RattlePruning.Proofs.Machine.Results use when_done
+from RattlePruning.Proofs.Options use found_holds
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from native.List use get_elem?
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_storing : Root Value → Bool
+is_storing (op (inl (on_world (plain (store _ _ _ _)))) _) = true
+is_storing _ = false
+
+abbrev pub at_store : State → Bool
+at_store (running (at_node n _ ∷ _) _) = is_storing n
+at_store _ = false
+
+mod _ (source : Program) (functions : Functions) (made : IsMadePlain source functions) where
+  abbrev target : Program
+  target = with_functions source functions
+
+  abbrev chip : Target
+  chip = source.declarations.target
+
+  pub data Moved (a b : State) : (new old : Option (ThreadId × Thread)) → Type 0 where
+    neither : at_store a ≡ at_store b → Moved a b none none
+    both : (t s : Thread) → Counts source t s → Moved a b (some (0, t)) (some (0, s))
+    -- The old thread waits for the store that follows.
+    only_loads : (t : Thread)
+        → ((config : RuntimeConfig) (used : Usage)
+            → UsesAlike (usage_after config (some (0, t)) used) used)
+        → at_store a ≡ false
+        → at_store b ≡ true
+        → trace_of b ≡ trace_of a
+        → Moved a b (some (0, t)) none
+
+  pub record Reply {a b : State} (step : Step target a b) (from : State) : Type 1 where
+    pub state : State
+    pub answer : Step source from state
+    pub similar : Similar source b state
+    pub misses : missed_writes answer ≡ []
+    pub moved : Moved a b (mover step) (mover answer)
+
+  record OwnReply (world : World) (after from : Thread) : Type 1 where
+    thread : Thread
+    answer : ThreadStep source from thread
+    paired : Paired source world after thread
+
+  own_by : {world : World} {t after s : Thread}
+      → ThreadStep target t after
+      → Like source world t s
+      → OwnReply world after s
+  own_by (chooses arity _ _ choice) (chooses_too other ds h callers) = record {
+    thread = at_node (root (other choice)) ds;
+    answer = chooses arity other ds choice;
+    paired = following (h choice) callers;
+  }
+  own_by (reserves room _ _) (inl (together other ds _ _ h callers)) = record {
+    thread = at_node (root (other tt)) ds;
+    answer = reserves room other ds;
+    paired = following (h tt tt) callers;
+  }
+  own_by (reserves _ _ _) (inr never) = elim never [ ]
+  own_by (calls invocation _ _) (inl (together other ds _ _ h callers)) = record {
+    thread = at_node (root (enter source invocation)) (other ∷ ds);
+    answer = calls invocation other ds;
+    paired =
+        following (call_follows source functions invocation made)
+          (next_caller (λ value. h value tt) callers);
+  }
+  own_by (calls _ _ _) (inr never) = elim never [ ]
+  own_by (returns value _ _) (returns_too _ (next_caller {old} {olds} h callers)) = record {
+    thread = at_node (root (old value)) olds;
+    answer = returns value old olds;
+    paired = following (h value) callers;
+  }
+
+  stores_next :
+      (by : Relation source) (at : Site) (bytes : Bytes) (world : World) (ds : List Caller)
+      {n m : Root Value}
+      → Pending source.declarations.target by.Related at bytes n m
+      → HoldsAt world at bytes
+      → Alike world world
+      → NeverFaults source (running [ at_node m ds ] world)
+      → is_storing n ≡ true
+  stores_next _ _ _ _ _ (commits _ _ _ _ _ _ _ _) _ _ _ = refl
+  stores_next _ at bytes world ds (is_doomed _ order o s is_fault) holds alike safe =
+      absurd (doomed source at order o s bytes ds world is_fault holds alike.old_alone safe)
+
+  mod _ (first : Thread) (new old : World) (alike : Alike new old) (valid : InBytes new)
+      (awake : is_asleep new 0 ≡ false) where
+    awake_too : is_asleep old 0 ≡ false
+    awake_too = sym (same_asleep source new old alike) ∙ awake
+
+    halted_too : (outcome : RattleMachine.Machine.Outcome)
+        → Similar source (halted outcome new.trace) (halted outcome old.trace)
+    halted_too outcome =
+        subst (λ it. Similar source (halted outcome new.trace) (halted outcome it)) alike.trace
+          (both_halted outcome new.trace)
+
+    replied :
+        (request : Request) (choice : RequestChoice request) (answer : RequestAnswer request)
+        (later : World)
+        → WritesBytes (inl (on_world request))
+        → perform chip 0 request choice new ≡ done (answer, later)
+        → Replied chip 0 request (answer, later)
+    replied request choice answer later writes is =
+        when_done (Replied chip 0 request) _ (answer, later) is
+          (request_has_bytes chip 0 request choice new valid writes)
+
+    after_load :
+        (at : Site) (by : Relation source) (order : Ordering) (o : AtomicOp)
+        (next : Bytes → Computation) (other : AtomicAnswer o → Computation) (cs ds : List Caller)
+        (bytes : Bytes) (later : World)
+        (found : get_elem? [ first ] 0
+          ≡ some (at_node (op (inl (on_memory (load at.pointer at.size at.align))) next) cs))
+        (is : RattleMachine.World.perform source.declarations.target 0
+            (plain (load at.pointer at.size at.align))
+            tt new
+          ≡ RattleMemory.Result.done (bytes, later))
+        → Counts source
+            (at_node (op (inl (on_memory (load at.pointer at.size at.align))) next) cs)
+            (at_node (atomically at order o other) ds)
+        → Callers source cs ds
+        → NeverFaults source (running [ at_node (atomically at order o other) ds ] old)
+        → Meanwhile source.declarations.target by.Related at bytes (next bytes) order o other
+        → Reply
+            (schedules
+              [ first ]
+              new 0 _ found awake
+              (performs (plain (load at.pointer at.size at.align)) next cs tt bytes later is))
+            (running [ at_node (atomically at order o other) ds ] old)
+    after_load at by order o _ _ _ ds bytes later found is _ callers safe (waits it) =
+        let (still, holds) = load_alone chip new old alike at order o bytes later is in
+        let itself : Alike old old = record {
+          memory = refl;
+          sleepers = refl;
+          trace = refl;
+          new_alone = alike.old_alone;
+          old_alone = alike.old_alone;
+        } in
+        record {
+          state = _;
+          answer = pauses _;
+          similar =
+              both_running _ _ later old (pending by at bytes it holds callers) still
+                (replied (plain (load at.pointer at.size at.align)) tt bytes later tt is).1;
+          misses = refl;
+          moved =
+              only_loads _ (λ _ used. record { asked = λ resource. add-zero (used resource) })
+                (ap (λ it. at_store (running [ it ] new)) (the_thread source first _ 0 found).1)
+                (stores_next by at bytes old ds it holds itself safe)
+                (still.trace ∙ sym alike.trace);
+        }
+    after_load at by order o _ other _ ds bytes later _ is count callers safe
+          (only_reads keeps related) =
+        let request = atomic order o at.pointer at.size in
+        let (still, holds) = load_alone chip new old alike at order o bytes later is in
+        elim (atomic_reads chip later old still at order o bytes holds keeps) [
+          | inl faults ↦ absurd (request_faults source request other ds old awake_too faults safe)
+          | inr (choice, after, is_done, sees, then) ↦ record {
+            state = _;
+            answer =
+                schedules _ old 0 _ refl awake_too
+                  (performs request other ds choice (atomic_answer o bytes) after is_done);
+            similar =
+                both_running _ _ later after (following (goes_by source by _ _ related) callers)
+                  then.0
+                  (replied (plain (load at.pointer at.size at.align)) tt bytes later tt is).1;
+            misses = sees;
+            moved = both _ _ count;
+          }
+        ]
+    after_load at by order o _ other _ ds bytes later _ is count callers safe
+          (reads_first keeps it) =
+        let request = atomic order o at.pointer at.size in
+        let (still, holds) = load_alone chip new old alike at order o bytes later is in
+        elim (atomic_reads chip later old still at order o bytes holds keeps) [
+          | inl faults ↦ absurd (request_faults source request other ds old awake_too faults safe)
+          | inr (choice, after, is_done, sees, then) ↦ record {
+            state = _;
+            answer =
+                schedules _ old 0 _ refl awake_too
+                  (performs request other ds choice (atomic_answer o bytes) after is_done);
+            similar =
+                both_running _ _ later after (pending by at bytes it then.1 callers) then.0
+                  (replied (plain (load at.pointer at.size at.align)) tt bytes later tt is).1;
+            misses = sees;
+            moved = both _ _ count;
+          }
+        ]
+
+    by_step :
+        {t s : Thread} {after : State} (found : get_elem? [ first ] 0 ≡ some t)
+        (step : StepBy target [ first ] new 0 t after)
+        → Like source old t s
+        → Counts source t s
+        → NeverFaults source (running [ s ] old)
+        → Reply (schedules [ first ] new 0 t found awake step) (running [ s ] old)
+    by_step _ (moves own) it count _ =
+        let own_too = own_by own it in
+        record {
+          state = running [ own_too.thread ] old;
+          answer = schedules _ old 0 _ refl awake_too (moves own_too.answer);
+          similar = both_running _ _ new old own_too.paired alike valid;
+          misses = refl;
+          moved = both _ _ count;
+        }
+    by_step {s} _ (halts _ outcome ends) _ count _ = record {
+      state = halted outcome old.trace;
+      answer = schedules _ old 0 _ refl awake_too (halts s outcome (sym count.ends ∙ ends));
+      similar = halted_too outcome;
+      misses = refl;
+      moved = both _ _ count;
+    }
+    by_step _ (performs request _ _ choice answer later is)
+          (inl (together other ds _ writes h callers)) count _ =
+        let (choice_too, after, is_done, sees, then) =
+          same_request chip new old alike request choice answer later is in
+        let now = replied request choice answer later writes is in
+        record {
+          state = _;
+          answer =
+              schedules _ old 0 _ refl awake_too
+                (performs request other ds choice_too answer after is_done);
+          similar = both_running _ _ later after (following (h answer now.0) callers) then now.1;
+          misses = sees;
+          moved = both _ _ count;
+        }
+    by_step found (performs (plain (load pointer size align)) next cs _ bytes later is)
+          (inr (loads_for a b by order o other ds h callers)) count safe =
+        after_load (site source pointer size align a b) by order o next other cs ds bytes later
+          found is count callers safe
+          (h bytes (replied (plain (load pointer size align)) tt bytes later tt is).0)
+    by_step _ (performs (plain (store pointer size align changed)) _ _ _ _ later is)
+          (inr (stores_for a b order o other ds bytes writes fits holds goes callers)) count safe =
+        let request = atomic order o pointer size in
+        elim (atomic_writes chip new old alike (site source pointer size align a b) order o bytes
+          changed later holds writes is) [
+            | inl faults ↦ absurd (request_faults source request other ds old awake_too faults safe)
+            | inr (choice, after, is_done, sees, then) ↦ record {
+              state = _;
+              answer =
+                  schedules _ old 0 _ refl awake_too
+                    (performs request other ds choice (atomic_answer o bytes) after is_done);
+              similar =
+                  both_running _ _ later after (following goes callers) then
+                    (replied (plain (store pointer size align changed)) tt tt later fits is).1;
+              misses = sees;
+              moved = both _ _ count;
+            }
+          ]
+    by_step _ (performs _ _ _ _ _ _ _) (inr never) _ _ = elim never [ ]
+    by_step _ (violates request _ _ choice is) (inl (together other ds _ _ _ _)) _ safe = absurd (
+        request_faults source request other ds old awake_too
+          (same_fault chip new old alike request (choice, is)) safe)
+    by_step _ (violates (plain (load pointer size align)) _ _ choice is)
+          (inr (loads_for a b _ order o other ds _ _)) _ safe =
+        absurd (
+          request_faults source (atomic order o pointer size) other ds old awake_too
+            (load_faults chip new old alike (site source pointer size align a b) order o
+              (choice, is))
+            safe)
+    by_step _ (violates (plain (store pointer size align changed)) _ _ choice is)
+          (inr (stores_for a b order o other ds bytes writes _ holds _ _)) _ safe =
+        absurd (
+          request_faults source (atomic order o pointer size) other ds old awake_too
+            (store_faults chip new old alike (site source pointer size align a b) order o bytes
+              changed holds writes (choice, is))
+            safe)
+    by_step _ (violates _ _ _ _ _) (inr never) _ _ = elim never [ ]
+    by_step _ (calls_platform name operands next cs junk opened later is)
+          (inl (together other ds _ _ h callers)) count _ =
+        let (after, is_done, then) =
+          same_call chip new old alike (source.system_calls name) name operands junk opened later
+            is in
+        let o = on_world (await_reply opened) in
+        let ends = λ (thread : Thread) (world : World) (stops : Bool).
+          cond stops (halted stopped world.trace) (running [ thread ] world) in
+        record {
+          state = _;
+          answer =
+              schedules _ old 0 _ refl awake_too
+                (calls_platform name operands other ds junk opened after is_done);
+          similar =
+              elim opened.row.exits
+                as (λ stops.
+                  Similar source (ends (at_node (op (inl o) next) cs) later stops)
+                    (ends (at_node (op (inl o) other) ds) after stops)) [
+                      | true ↦
+                          subst
+                            (λ it. Similar source (halted stopped later.trace) (halted stopped it))
+                            then.trace (both_halted stopped later.trace)
+                      | false ↦
+                          both_running _ _ later after
+                            (following (both_await source opened next other λ answer. h answer tt)
+                              callers)
+                            then
+                            (when_done (λ (it : OpenCall × World). InBytes it.1) _ (opened, later)
+                              is
+                              (call_has_bytes chip 0 (source.system_calls name) name operands junk
+                                new valid))
+                    ];
+          misses = refl;
+          moved = both _ _ count;
+        }
+    by_step _ (calls_platform _ _ _ _ _ _ _ _) (inr never) _ _ = elim never [ ]
+    by_step _ (misuses_platform name operands _ _ junk is) (inl (together other ds _ _ _ _)) count
+          _ =
+        record {
+          state = _;
+          answer = schedules _ old 0 _ refl awake_too (
+              misuses_platform name operands other ds junk
+                (same_misuse chip new old alike (source.system_calls name) name operands junk is));
+          similar = halted_too faulted;
+          misses = refl;
+          moved = both _ _ count;
+        }
+    by_step _ (misuses_platform _ _ _ _ _ _) (inr never) _ _ = elim never [ ]
+    by_step {s} _ (exhausts {kind} _ out) _ count _ = record {
+      state = _;
+      answer = schedules _ old 0 _ refl awake_too (exhausts s (sym count.exhausts ∙ out));
+      similar = halted_too (aborted kind);
+      misses = refl;
+      moved = both _ _ count;
+    }
+    by_step _ (cleans_up value id o is) (returns_too _ no_callers) count _ = record {
+      state = _;
+      answer = schedules _ old 0 _ refl awake_too (
+          cleans_up value id o
+            (sym (ap (λ memory. bind (get_elem? memory id) (cleanup 0 id)) alike.memory) ∙ is));
+      similar =
+          both_running _ _ new old
+            (following
+              (then_returns source (inl (on_memory o)) (λ _. value) refl
+                (found_holds (λ it. WritesBytes (inl (on_memory it))) is
+                  (cleanup_writes_nothing 0 id (get_elem? new.memory id))))
+              no_callers)
+            alike valid;
+      misses = refl;
+      moved = both _ _ count;
+    }
+    by_step _ (spawns _ _ _) (inl (together _ _ never _ _ _)) _ _ = absurd (false≢true never)
+    by_step _ (spawns _ _ _) (inr never) _ _ = elim never [ ]
+    by_step _ (spawn_fails _ _ _) (inl (together _ _ never _ _ _)) _ _ = absurd (false≢true never)
+    by_step _ (spawn_fails _ _ _) (inr never) _ _ = elim never [ ]
+
+  still_paired : (id : ℕ) (world : World) {t s : Thread}
+      → Paired source world t s
+      → Paired source (awaken id world) t s
+  still_paired _ _ (following it callers) = following it callers
+  still_paired _ _ (pending by at old it holds callers) = pending by at old it holds callers
+
+  pub reply : {a b : State} (step : Step target a b) (from : State)
+      → Similar source a from
+      → NeverFaults source from
+      → Reply step from
+  reply (schedules _ new zero thread found awake step) _ (both_running t s _ old paired alike valid)
+        safe =
+      let it =
+        subst (λ own. Like source old own s) (the_thread source t thread 0 found).1
+          (like source old alike.old_alone paired safe) in
+      by_step t new old alike valid awake found step it (counts source old thread s it) safe
+  reply (schedules _ _ (suc _) thread never _ _) _ (both_running _ _ _ _ _ _ _) _ =
+      absurd (none-ne-some thread never)
+  reply (wakes_up _ new id asleep) _ (both_running (at_node _ _) s _ old paired alike valid) _ =
+      record {
+        state = running [ s ] (awaken id old);
+        answer =
+            wakes_up [ s ] old id
+              (sym (λ i. is_asleep (record new { sleepers = alike.sleepers i }) id) ∙ asleep);
+        similar =
+            both_running _ s _ _ (still_paired id old paired) (alike_awake id new old alike) valid;
+        misses = refl;
+        moved = neither refl;
+      }
+  reply (pauses _) from similar _ = record {
+    state = from;
+    answer = pauses from;
+    similar = similar;
+    misses = refl;
+    moved = neither refl;
+  }

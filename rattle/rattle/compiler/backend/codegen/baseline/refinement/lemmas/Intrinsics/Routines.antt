@@ -1,0 +1,572 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The intrinsics that call one of the linker's routines.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    call_ends_low, from_state, run_call, state_of, symbol_is_low, the_processor
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, bit, push, set_flags, set_register, unknown_flags
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    HasArguments, HasReturned, IsStart, Passing, Signature, Taken, after_arguments, arguments_end,
+    in_word, next_word, reserved_stack, return_address, signature_by, slot_word, stack_slot,
+    take_slot, type_of, word_bytes, word_passing, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use R15, Rax, Rcx, Rdx, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use CallRuntime
+from Rattle.x64_refinement.specs.Internal.Intrinsic use Operate
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Host, PublicIn, Shared, along, assuming,
+    at_address, frame_base, go, runner_of, stack_limit, the_context, updates_extend, world_at
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    is_unreachable, with_others_changes, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Addresses use address_as_u64
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    InRegister, InRegisters, Operates, Poised, if_found, in_word_bytes, no_action, number_found,
+    performing, represents_u64, usize_found
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Atomics use with_register
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use afresh, is_hidden, world_on
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsOwn, IsTaken, Ready, Scope, arguments_top, bounds, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from Rattle.x64_refinement.specs.Linking use abi_of, symbol_of
+from RattleDenotation.Context use as_number, as_usize, performs
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Intrinsics use as_callee, waiting
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Invocation, Request, on_memory, on_world
+from RattleFunction.Agreement use Encodes, is_own, is_private, lies_on, own_part
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Operations use
+    IsRoutine, at_builtin, calls_system_with_six, is_writable, maps, remaps, routine_result, spawns,
+    unmaps, waits, wakes
+from RattleFunction.Processor use Routine, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use frame_after_others, whose_block
+from RattleFunction.Simulation use
+    InSync, IsAt, IsCall, IsReturn, Reaches, State, assumes, by_routine, encoding
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use Intrinsic, Ty, i128, u128, u32, u64
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use
+    BlockId, Callee, Pointer, Provenance, Value, aggregate, any_bytes, bool, int, ptr, to_function,
+    unit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, take
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev words_taken : ℕ → Taken
+words_taken count = record { words = count; floats = 0; stack = 0 }
+
+abbrev word_parameters : List Value → List Passing
+word_parameters = map λ value. word_passing (type_of value)
+
+is_one_word : (Public : Provenance → Type 0) (word : ℕ) (value : Value)
+    → Represents Public word value
+    → word_passing (type_of value) ≡ in_word
+is_one_word _ _ (any_bytes _ _) represents = absurd represents
+is_one_word _ _ (aggregate _ _ _) represents = absurd represents
+is_one_word _ _ (int u128 _) represents = absurd represents.2
+is_one_word _ _ (int i128 _) represents = absurd represents.2
+is_one_word _ _ _ _ = refl
+
+next_register : (index : ℕ) → index < 6 → next_word (words_taken index) ≡ word_slot index
+next_register index is_register =
+    let has_room : ltb index 6 ≡ true = grind_qf only is_register in
+    ap (λ b. cond b (word_slot index) (stack_slot 0)) has_room
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) (signature : Signature)
+    (t : Core) (hidden : ℕ → Bool) where
+  abbrev PassesWords : List Passing → List Value → Taken → Type 0
+  PassesWords parameters values taken =
+      HasArguments this.host.setting signature t
+        (Encodes (DescribedIn this shared.tables) shared.memory) hidden parameters values taken
+      × ((after_arguments parameters taken).stack ≡ 0)
+
+  passes_words : (values : List Value) (index : ℕ)
+      → InRegisters (PublicIn this shared) t.register index values
+      → PassesWords (word_parameters values) values (words_taken index)
+  passes_words [] _ _ = (tt, refl)
+  passes_words (value ∷ rest) index (first, others) =
+      let is_next = next_register index first.is_register in
+      let one_more : index + 1 ≡ suc index = omega in
+      let later =
+        subst⁻¹ (PassesWords (word_parameters rest) rest)
+          (ap (λ slot. take_slot slot (words_taken index)) is_next ∙ ap words_taken one_more)
+          (passes_words rest (suc index) others) in
+      subst⁻¹
+        (λ passing. PassesWords (passing ∷ word_parameters rest) (value ∷ rest) (words_taken index))
+        (is_one_word (PublicIn this shared) _ value first.represents)
+        ((subst⁻¹
+              (λ slot.
+                HoldsIn this shared value
+                  (word_bytes (slot_word this.host.setting signature t slot)))
+              is_next (in_word_bytes this shared _ value first.represents),
+            later.0),
+          later.1)
+
+same_after_push : (index word junk : ℕ) (s : Core)
+    → (push word (set_register Rax junk s)).register (word_register index)
+      ≡ s.register (word_register index)
+same_after_push (suc (suc (suc (suc (suc _))))) _ _ _ = refl
+same_after_push _ _ _ _ = refl
+
+still_in_registers :
+    (Public : Provenance → Type 0) (word junk : ℕ) (s : Core) (values : List Value) (index : ℕ)
+    → InRegisters Public s.register index values
+    → InRegisters Public (push word (set_register Rax junk s)).register index values
+still_in_registers _ _ _ _ [] _ _ = tt
+still_in_registers Public word junk s (value ∷ rest) index (first, others) =
+    (record {
+      is_register = first.is_register;
+      represents =
+          subst⁻¹ (λ n. Represents Public n value) (same_after_push index word junk s)
+            first.represents;
+    },
+      still_in_registers Public word junk s rest (suc index) others)
+
+-- All the linker's routines are called alike, so `abort` stands for any of them.
+mod _ {linked : Linked} (host : Host linked) (now : State (the_processor (runner_of host))) where
+  abbrev AtAbort : State (the_processor (runner_of host)) → List Value → Type 0
+  AtAbort it arguments =
+      (abi_of host.chip host.linking).Passes host.setting it.tables (encoding _ host.setting it)
+        (is_private host.setting it.memory) Routine.overflow arguments it.cpu
+      × ((id : BlockId) (part : Block)
+          → own_part host.setting it.memory id ≡ some part
+          → let top =
+              (abi_of host.chip host.linking).frame_top host.setting Routine.overflow arguments
+                it.cpu in
+            lies_on (range top (end_of host.setting.stack - top)) part.addresses ≡ true)
+
+  as_call : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → IsAt _ host.setting routine now × InSync _ host.setting now
+      → AtAbort now arguments
+      → IsCall _ host.setting routine arguments now
+  as_call spawns facts it = record {
+    is_at = facts.0;
+    in_sync = facts.1;
+    passes = it.0;
+    stack_is_free = it.1;
+  }
+  as_call _ facts it = record {
+    is_at = facts.0;
+    in_sync = facts.1;
+    passes = it.0;
+    stack_is_free = it.1;
+  }
+
+  as_return : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → (result : Value) (later : State (the_processor (runner_of host)))
+      → IsReturn _ host.setting routine arguments now result later
+      → IsReturn _ host.setting Routine.overflow arguments now result later
+  as_return maps _ _ it = record {
+    in_sync = it.in_sync;
+    returns = it.returns;
+    memory = it.memory;
+    tables = it.tables;
+  }
+  as_return _ _ _ it = record {
+    in_sync = it.in_sync;
+    returns = it.returns;
+    memory = it.memory;
+    tables = it.tables;
+  }
+
+lies_inside : (low high : ℕ) (part : Range)
+    → (low ≤ part.start) × (end_of part ≤ high)
+    → lies_on (range low (high - low)) part ≡ true
+lies_inside low high part place = grind_qf only place
+
+not_in_empty : (start address : ℕ) → ¬ (in_range (range start 0) address ≡ true)
+not_in_empty start address inside = grind_qf only inside
+
+is_past : (top address : ℕ)
+    → top ≤ address
+    → leb top address && not (in_range (range top 0) address) ≡ true
+is_past top address is_above = grind_qf only is_above
+
+private_is_writable : (setting : Setting) (h : Heap) (address : ℕ)
+    → is_private setting h.shared.memory address ≡ true
+    → is_writable setting h.shared.memory h.touched address ≡ true
+private_is_writable setting h address is_hidden = grind_qf only is_hidden
+
+callee_found : (entry : Value) (callee : Callee)
+    → as_callee entry ≡ some callee
+    → (origin : ℕ) × (entry ≡ ptr
+          (record { address = origin; provenance = to_function origin callee }))
+callee_found (ptr record { address = address; provenance = to_function origin own }) callee found =
+    let (is_origin, same) = only_if_found (eqb address origin) own found in
+    let is_address : address ≡ origin = grind_qf only is_origin in
+    (origin,
+      ap (λ n. ptr (record { address = n; provenance = to_function origin own })) is_address
+        ∙ ap (λ it. ptr (record { address = origin; provenance = to_function origin it })) same)
+callee_found _ _ found = absurd (cc only found)
+
+lies_above : (low top high : ℕ) (part : Range)
+    → low ≤ top
+    → top ≤ high
+    → lies_on (range top (high - top)) part ≡ true
+    → lies_on (range low (high - low)) part ≡ true
+lies_above low top high part is_lower is_higher lies = grind_qf only (is_lower, is_higher, lies)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  is_in_stack :
+      (this.host.setting.stack.start + reserved_stack this.host.setting.program ≤ scope.bottom)
+      × (scope.bottom ≤ frame_base this)
+      × (frame_base this ≤ arguments_top this)
+      × (arguments_top this ≤ end_of this.host.setting.stack)
+  is_in_stack = omega only (bounds this, frame.is_scope.has_bottom, scope.places.is_ordered)
+
+  taken_is_above :
+      (start end : ℕ) → IsTaken scope start end → (scope.bottom ≤ start) × (end ≤ frame_base this)
+  taken_is_above start end is_taken =
+      omega only
+        (is_taken, frame.is_scope.has_bottom, frame.is_scope.has_depth, scope.places.is_ordered)
+
+  own_is_above : (address : ℕ) → IsOwn scope address → scope.bottom ≤ address
+  own_is_above address (inl inside) =
+      omega only
+        (inside, frame.is_scope.has_bottom, scope.places.is_ordered, scope.places.has_locals)
+  own_is_above address (inr (inl inside)) = omega only (inside, frame.is_scope.has_bottom)
+  own_is_above _ (inr (inr (inr (inr (_, _, (inside, _)))))) =
+      omega only (inside, frame.is_scope.has_bottom, scope.places.is_ordered, bounds this)
+  own_is_above _ (inr (inr (inr (inl (local, is_out, inside))))) = omega only (inside,
+      (frame.is_scope.has_outcome local is_out).2.is_above, frame.is_scope.has_bottom,
+      scope.places.is_ordered, bounds this)
+  own_is_above address (inr (inr (inl (n, is_pinned)))) =
+      (taken_is_above address (address + 1) (frame.is_scope.has_pinned address n is_pinned).0).0
+
+  blocks_are_above : (id : BlockId) (part : Block)
+      → own_part this.host.setting shared.memory id ≡ some part
+      → lies_on (range scope.bottom (end_of this.host.setting.stack - scope.bottom)) part.addresses
+        ≡ true
+  blocks_are_above id part is_own = elim (whose_block frame.in_frame id part is_own) [
+    | inl is_mine ↦
+        let place =
+          taken_is_above part.addresses.start (end_of part.addresses)
+            (frame.is_scope.has_blocks id part is_mine) in
+        lies_inside scope.bottom (end_of this.host.setting.stack) part.addresses
+          (omega only (place, is_in_stack))
+    | inr is_theirs ↦
+        lies_above scope.bottom (arguments_top this) (end_of this.host.setting.stack) part.addresses
+          (omega only is_in_stack) is_in_stack.3 ((the_start this).stack_is_free id part is_theirs)
+  ]
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  calling :
+      (o : Builtin) (routine : Routine) (symbol : Runtime) (arguments : List Value)
+      (result : BuiltinAnswer o → Option Value)
+      → IsRoutine o routine arguments
+      → symbol_of this.host.linking routine ≡ some (Symbol.Runtime symbol)
+      → ((rest : BuiltinAnswer o → Computation)
+          → frames_after (at_builtin o rest this.site.callers) aim.frames ≡ aim.frames)
+      → ((answer : BuiltinAnswer o) → result answer ≡ some (routine_result o answer))
+      → CallRuntime symbol at from to
+      → InRegisters (PublicIn this h.shared) s.register 0 arguments
+      → At aim (run_action (performs o result) >>= next) h from s
+  calling o routine symbol arguments result is_routine has_symbol same_frames has_result code
+        given =
+      assuming λ well_formed _.
+        let setting = this.host.setting in
+        let scope = poised.scope in
+        let ready = poised.ready in
+        let rsp = s.register Rsp in
+        let room : (setting.stack.start + 8 ≤ rsp)
+            × (rsp ≡ scope.bottom)
+            × (rsp ≤ end_of setting.stack) =
+          omega only (is_in_stack ready.frame, ready.has_rsp) in
+        let children = λ (answer : BuiltinAnswer o). or_fault (result answer) >>= next in
+        performing next o result (
+          run_call code (symbol_is_low at.image (Symbol.Runtime symbol)) (omega only room)
+            (record {
+              each = λ address is_above is_below. private_is_writable setting h address (
+                  is_unreachable ready.frame well_formed address
+                    (inr (inl (omega only (is_above, is_below, room)))));
+              is_low = omega only (room, bounds this);
+            })
+            λ junk.
+              let t = set_flags unknown_flags (push to (set_register Rax junk s)) in
+              let frame = with_scratch ready.frame well_formed t.bytes λ address.
+                by_test (in_range (range (rsp - 8) 8) address)
+                  (λ inside.
+                    let place : (rsp - 8 ≤ address) × (address < rsp - 8 + 8) =
+                      grind_qf only inside in
+                    inr (inl (omega only (place, room))))
+                  λ outside. inl (
+                    (stored_writes 8 (rsp - 8) to s.bytes).keeps address (grind_qf only outside)) in
+              let signature = signature_by word_passing arguments (scalar Ty.unit) in
+              let (has_arguments, no_stack) =
+                passes_words this h.shared signature t (is_private setting h.shared.memory)
+                  arguments 0
+                  (still_in_registers (PublicIn this h.shared) to junk s arguments 0 given) in
+              let has_top : arguments_end setting signature t ≡ scope.bottom =
+                omega only (no_stack, room) in
+              let goes_back : return_address setting signature t ≡ to =
+                omega only (load-stored 8 (rsp - 8) to s.bytes, call_ends_low code) in
+              let has_limit : s.register R15 ≡ stack_limit this =
+                ap (λ others. get_or others 4 0) ready.keeps_others in
+              let entered = this.is_entry.is_call.passes in
+              let is_start : IsStart setting signature t
+                  (Encodes (DescribedIn this h.shared.tables) h.shared.memory)
+                  (is_private setting h.shared.memory) h.shared.tables.view
+                  (record { id = 0; generic_args = [] }) arguments (scalar Ty.unit) =
+                record {
+                  has_arguments = has_arguments;
+                  has_descriptor = λ _ never. absurd (omega only never);
+                  has_result_place = record {
+                    is_above = omega only (has_top, room);
+                    each = λ address inside. absurd (not_in_empty _ address inside);
+                  };
+                  can_return = subst⁻¹ IsUserAddress goes_back (call_ends_low code);
+                  is_aligned = omega only (room, ready.frame.is_scope.has_bottom);
+                  has_thread_pointer =
+                      ap (λ others. get_or others 3 0) ready.keeps_others
+                      ∙ entered.has_thread_pointer;
+                  has_limit = omega only (has_limit, entered.has_limit);
+                  is_above_limit = omega only (has_limit, room, ready.has_rsp);
+                } in
+              record {
+                reaches = λ registers steps count shows counts. assumes λ valid.
+                    let now =
+                      state_of (world_on aim (at_builtin o children this.site.callers) h) registers
+                        t.bytes steps count in
+                    let is_core : core_of this.host.chip now.cpu ≡ t = λ i. record t {
+                      register = shows.register i;
+                      xmm = shows.xmm i;
+                      wide = shows.wide i;
+                    } in
+                    let is_top : arguments_end setting signature (core_of this.host.chip now.cpu)
+                        ≡ scope.bottom =
+                      ap (arguments_end setting signature) is_core ∙ has_top in
+                    by_routine refl is_routine
+                      (as_call this.host now is_routine
+                        (this.host.is_linked.entry routine
+                            ∙ ap (λ it. bind it λ name. some (at.image.address name)) has_symbol
+                            ∙ ap some (sym shows.is_at),
+                          frame.in_frame.agree)
+                        (subst⁻¹
+                            (λ it.
+                              IsStart setting signature it
+                                (Encodes (DescribedIn this h.shared.tables) h.shared.memory)
+                                (is_private setting h.shared.memory) h.shared.tables.view
+                                (record { id = 0; generic_args = [] }) arguments (scalar Ty.unit))
+                            is_core is_start,
+                          λ id part is_own.
+                            subst⁻¹
+                              (λ top.
+                                lies_on (range top (end_of setting.stack - top)) part.addresses
+                                ≡ true)
+                              is_top (blocks_are_above frame id part is_own)))
+                      λ answer later is_return.
+                        let it = as_return this.host now is_routine _ later is_return in
+                        let after : Shared = record {
+                          memory = later.memory;
+                          tables = later.tables;
+                        } in
+                        let u = core_of this.host.chip later.cpu in
+                        let hidden = is_hidden frame valid.0 in
+                        let keeps = λ (address : ℕ) (is_above : scope.bottom ≤ address).
+                          is_past (arguments_end setting signature (core_of this.host.chip now.cpu))
+                            address (omega only (is_above, is_top)) in
+                        let has_returned =
+                          subst
+                            (λ start.
+                              HasReturned setting signature start (encoding _ setting later)
+                                (routine_result o answer)
+                                (this.host.chip.program_counter later.cpu.registers) u)
+                            is_core it.returns in
+                        let new_ready : Ready scope scope.bottom poised.locals after (kept u) =
+                          record {
+                            frame =
+                                with_others_changes frame after u.bytes
+                                  (record {
+                                    memory = record { keeps = it.memory.same_addresses };
+                                    tables =
+                                        (updates_extend this.host h.shared.tables later.tables
+                                          it.tables).0;
+                                  })
+                                  (frame_after_others frame.in_frame (DescribedIn this later.tables)
+                                    hidden.callers it.memory
+                                    (λ address is_above _.
+                                      keeps address (omega only (is_above, is_in_stack frame)))
+                                    it.in_sync)
+                                  it.tables
+                                  λ address is_own.
+                                    it.memory.same_private_bytes address
+                                      (keeps address (own_is_above frame address is_own))
+                                      (hidden.own address is_own);
+                            has_rsp = omega only (has_returned.is_back.1, room, ready.has_rsp);
+                            has_rbp =
+                                ap (λ saved. get_or saved 1 0) has_returned.keeps_registers
+                                ∙ ready.has_rbp;
+                            keeps_others =
+                                ap (λ saved. get_or saved 0 0 ∷ drop 2 saved)
+                                  has_returned.keeps_registers
+                                ∙ ready.keeps_others;
+                          } in
+                        let tree = children answer in
+                        let goes_on : At aim tree (afresh after)
+                            (this.host.chip.program_counter later.cpu.registers) u =
+                          along
+                            (ap (λ found. or_fault found >>= next) (has_result answer)
+                              ∙ pure-bind (routine_result o answer) next)
+                            (at_address (sym (has_returned.is_back.0 ∙ goes_back)) (
+                              poised.takes_answer _ (afresh after) u new_ready
+                                has_returned.has_result)) in
+                        let last = λ (frames : List Frame).
+                          state_of (world_at this frames tree (afresh after)) later.cpu.registers
+                            later.cpu.bytes (suc steps) count in
+                        subst⁻¹
+                          (λ frames.
+                            Reaches (the_processor (runner_of this.host)) setting aim.goal.Holds
+                              (last frames))
+                          (same_frames children)
+                          (from_state aim.goal (last aim.frames) (omega only counts) goes_on.from);
+              })
+
+in_register : {Public : Provenance → Type 0} {register : Register → ℕ} {index : ℕ} {value : Value}
+    → index < 6
+    → Represents Public (register (word_register index)) value
+    → InRegister Public register index value
+in_register is_register represents = record { is_register = is_register; represents = represents }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  as_value : {index : ℕ} {value same : Value}
+      → InRegister (PublicIn this h.shared) s.register index value
+      → value ≡ same
+      → InRegister (PublicIn this h.shared) s.register index same
+  as_value {index} it equal = subst (InRegister (PublicIn this h.shared) s.register index) equal it
+
+  pub map_pages_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.map_pages values
+  map_pages_operates [ value ] code given =
+      if_found next (as_usize (the_context this) value) _ λ size found.
+        calling at from poised (on_memory (MemoryOp.map_pages size)) Routine.map_pages
+          Runtime.MapPages [ int u64 (pos size) ] _ maps refl (λ _. refl)
+          (elim [ some _ ↦ refl | none ↦ refl ]) code
+          (as_value given.0 (usize_found this value size found), tt)
+  map_pages_operates _ _ _ = no_action next
+
+  pub unmap_pages_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.unmap_pages values
+  unmap_pages_operates [ ptr pointer, value ] code given =
+      if_found next (as_usize (the_context this) value) _ λ size found.
+        calling at from poised (on_memory (MemoryOp.unmap_pages pointer size)) Routine.unmap_pages
+          Runtime.UnmapPages [ ptr pointer, int u64 (pos size) ] (λ _. some unit) unmaps refl
+          (λ _. refl) (λ _. refl) code
+          (given.0, (as_value given.1.0 (usize_found this value size found), tt))
+  unmap_pages_operates _ _ _ = no_action next
+
+  pub remap_pages_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.remap_pages values
+  remap_pages_operates [ ptr pointer, old, new ] code given =
+      if_found next (as_usize (the_context this) old) _ λ size is_size.
+        if_found next (as_usize (the_context this) new) _ λ new_size is_new.
+          calling at from poised (on_world (Request.remap_pages pointer size new_size))
+            Routine.remap_pages Runtime.RemapPages
+            [ ptr pointer, int u64 (pos size), int u64 (pos new_size) ] _ remaps refl (λ _. refl)
+            (elim [ some _ ↦ refl | none ↦ refl ]) code (given.0,
+              (as_value given.1.0 (usize_found this old size is_size),
+              (as_value given.1.1.0 (usize_found this new new_size is_new), tt)))
+  remap_pages_operates _ _ _ = no_action next
+
+  pub wake_operates : (values : List Value) → Operates at aim h from to s next Intrinsic.wake values
+  wake_operates [ ptr pointer, value ] code given =
+      if_found next (as_number u32 value) _ λ count found. at_address code.first (
+        calling at _ poised (on_world (Request.wake pointer.address (some count))) Routine.wake
+          Runtime.Wake [ int u64 (pos pointer.address), int u32 (pos count) ] (λ _. some unit) wakes
+          refl (λ _. refl) (λ _. refl) code.rest
+          (in_register omega
+              (address_as_u64 this (PublicIn this h.shared) _ pointer given.0.represents),
+            (as_value given.1.0 (number_found u32 value count found), tt)))
+  wake_operates [ ptr pointer ] code given = go code.first tt tt refl (
+      calling at _ (with_register poised (set_register Rsi (2 ^ 32 - 1) s) refl)
+        (on_world (Request.wake pointer.address none)) Routine.wake Runtime.Wake
+        [ int u64 (pos pointer.address), int u32 (pos (2 ^ 32 - 1)) ] (λ _. some unit) wakes refl
+        (λ _. refl) (λ _. refl) code.rest
+        (in_register omega
+            (address_as_u64 this (PublicIn this h.shared) _ pointer given.0.represents),
+          (in_register omega (refl, refl, tt), tt)))
+  wake_operates _ _ _ = no_action next
+
+  pub spawn_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.spawn values
+  spawn_operates [ entry, ptr argument, value ] code given =
+      if_found next (as_callee entry) _ λ callee found.
+        if_found next (as_number u64 value) _ λ size is_size.
+          let (origin, is_entry) = callee_found entry callee found in
+          calling at from poised
+            (Builtin.spawn (Invocation.call callee [ ptr argument ] (scalar Ty.unit)) size)
+            Routine.spawn Runtime.Spawn
+            [ ptr (record { address = origin; provenance = to_function origin callee }),
+              ptr argument, int u64 (pos size) ]
+            (λ started. some (bool started)) spawns refl (λ _. refl) (λ _. refl) code
+            (as_value given.0 is_entry, (given.1.0,
+              (as_value given.1.1.0 (number_found u64 value size is_size), tt)))
+  spawn_operates _ _ _ = no_action next
+
+  waiting_for : (pointer : Pointer) (value : Value) (count : ℕ)
+      → Operate this.plan Intrinsic.wait count at from to
+      → InRegisters (PublicIn this h.shared) s.register 0 [ ptr pointer, value ]
+      → At aim
+          (run_action (waiting (the_context this) pointer value (eqb count 3)) >>= next)
+          h from s
+  waiting_for pointer value count code given =
+      if_found next (as_number u32 value) _ λ expected found. assuming λ _ words.
+        let t = set_register Rdx (bit (eqb count 3)) (set_register Rcx (s.register Rdx) s) in
+        go code.first tt tt refl (
+          go code.rest.first tt tt refl (
+            calling at _ (with_register poised t refl)
+              (on_world (Request.wait pointer expected (eqb count 3))) Routine.wait Runtime.Wait
+              [ ptr pointer, int u32 (pos expected), bool (eqb count 3),
+                int u64 (pos (s.register Rdx)) ]
+              (λ _. some unit) waits refl (λ _. refl) (λ _. refl) code.rest.rest
+              (in_register omega given.0.represents,
+                (in_register omega
+                  (as_value given.1.0 (number_found u32 value expected found)).represents,
+                (in_register omega refl,
+                (in_register omega (represents_u64 (PublicIn this h.shared) _ (words.register Rdx)),
+                tt))))))
+
+  pub wait_operates : (values : List Value) → Operates at aim h from to s next Intrinsic.wait values
+  wait_operates [ ptr pointer, value ] code given = waiting_for pointer value 2 code given
+  wait_operates [ ptr pointer, value, nanoseconds ] code given =
+      if_found next (as_number u64 nanoseconds) _
+        λ _ _. waiting_for pointer value 3 code (given.0, (given.1.0, tt))
+  wait_operates _ _ _ = no_action next
+
+  pub system_call_operates : (name : String) (values : List Value)
+      → Operates at aim h from to s next (Intrinsic.system_call name) values
+  system_call_operates name values code given =
+      calling at from poised (Builtin.system_call name values) (Routine.system_call name)
+        (Runtime.SystemCall (this.plan.system_call_id name)) (take 6 values) _ calls_system_with_six
+        (ap (λ (id : String → ℕ). some (Symbol.Runtime (Runtime.SystemCall (id name))))
+          (sym this.has_system_calls))
+        (λ _. refl)
+        (λ answer.
+          ap (λ target. some (int (signed_word target) answer)) this.host.is_linked.is_for_x86)
+        code given

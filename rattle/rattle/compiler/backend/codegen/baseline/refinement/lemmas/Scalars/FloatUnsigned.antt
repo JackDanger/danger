@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Converting a `u64` that doesn't fit an `i64`, which x86 has no instruction for.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use truncated_word
+from Rattle.x64_refinement.specs.Internal.Number.Float use two_to_the_63
+from Rattle.x64_refinement.specs.Lemmas.Invariant use bounds
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatGrid use
+    RoundsTo, add_values, closest_rounds, power_divides, round_of_value, rounds_at, sub_values
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatRoundTrip use in_units
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use is_short
+from RattleFloats.Support.Scale use overflow
+use RattleIeee.Arithmetic
+from RattleIeee.Arithmetic use add, closest, sub
+use RattleIeee.Bits as FloatBits
+from RattleIeee.Bits use of_bits, of_fields
+use RattleIeee.Convert
+use RattleIeee.Float as Formats
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, low, prec, up
+use RattleIeee.Round as FloatRound
+from RattleIeee.Round use odd, round
+use RattleIntegers.Integer
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Syntax use i64
+use RattleLanguage.Value as Mir
+from RattleLemmas.Bits use count_trailing_zeros
+from RattleLemmas.Tests use Passes
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Exact use HasValue, round_exact
+from RattleSep.Proofs.Ieee.Fits use down_pos, round-fits
+from RattleSep.Proofs.Ieee.Nearest use div_same
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.Nat use le_of_mul-le-mul_right, mul-one, pow-add
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## To a float
+
+-- Half of a number, which is odd if the number is.
+abbrev pub sticky_half : ℕ → ℕ
+sticky_half n = cond (eqb (n % 4) 1) (n / 2 + 1) (n / 2)
+
+abbrev IsStickyHalf : (n half : ℕ) → Type 0
+IsStickyHalf n half = ((n % 4 ≡ 1) × (half ≡ n / 2 + 1)) ⊎ ((¬ (n % 4 ≡ 1)) × (half ≡ n / 2))
+
+-- Both round to the same digits.
+same_digits : (f : Format) (n half a b : ℕ)
+    → IsStickyHalf n half
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → RoundsTo (half / 2 ^ (63 - prec f)) (half % 2 ^ (63 - prec f)) (2 ^ (63 - prec f)) a
+    → RoundsTo (n / 2 ^ (64 - prec f)) (n % 2 ^ (64 - prec f)) (2 ^ (64 - prec f)) b
+    → (a ≡ b) × (b ≤ 2 ^ prec f)
+same_digits binary32 n half a b is_half bounds first second = omega
+same_digits binary64 n half a b is_half bounds first second = omega
+
+in_steps : (f : Format) (a b : ℕ)
+    → (a ≡ b) × (b ≤ 2 ^ prec f)
+    → let half = a * 2 ^ (63 - prec f) * 2 ^ low f in
+      (half + half ≡ b * 2 ^ (64 - prec f) * 2 ^ low f)
+      × (half < overflow f)
+      × (b * 2 ^ (64 - prec f) * 2 ^ low f < overflow f)
+in_steps binary32 a b same = omega
+in_steps binary64 a b same = omega
+
+digit_counts : (f : Format) (n half : ℕ)
+    → IsStickyHalf n half
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → ((2 ^ prec f * 2 ^ (63 - prec f) ≤ 2 * half) × (half < 2 ^ prec f * 2 ^ (63 - prec f)))
+      × ((2 ^ prec f * 2 ^ (64 - prec f) ≤ 2 * n) × (n < 2 ^ prec f * 2 ^ (64 - prec f)))
+digit_counts binary32 n half is_half bounds = omega
+digit_counts binary64 n half is_half bounds = omega
+
+doubles : (f : Format) (n half : ℕ)
+    → IsStickyHalf n half
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → add f (round f false half 1) (round f false half 1) ≡ round f false n 1
+doubles f n half is_half bounds =
+    let (has_half_digits, has_digits) = digit_counts f n half is_half bounds in
+    let a = closest half (2 ^ (63 - prec f)) in
+    let b = closest n (2 ^ (64 - prec f)) in
+    let (is_twice, half_is_finite, is_finite) = in_steps f a b (
+      same_digits f n half a b is_half bounds (closest_rounds half (2 ^ (63 - prec f)))
+        (closest_rounds n (2 ^ (64 - prec f)))) in
+    let has_half =
+      rounds_at f false half 1 half (63 - prec f) (low f) (two-pow-pos 0) (sym (mul-one _))
+        has_half_digits half_is_finite in
+    add_values f (2 ^ low f) (two-pow-pos (low f)) (round f false half 1) (round f false half 1)
+      false _ _ has_half has_half
+    ∙ ap (λ steps. round f false steps (2 ^ low f)) is_twice
+    ∙ round_of_value f (2 ^ low f) (two-pow-pos (low f)) (round f false n 1) _
+        (round-fits f false n 1)
+        (rounds_at f false n 1 n (64 - prec f) (low f) (two-pow-pos 0) (sym (mul-one _)) has_digits
+          is_finite)
+
+pub doubled_half : (format : Formats.Format) (n : ℕ)
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → Arithmetic.add format
+        (FloatRound.round format false (sticky_half n) 1)
+        (FloatRound.round format false (sticky_half n) 1)
+      ≡ FloatRound.round format false n 1
+doubled_half format n bounds = doubles format n (sticky_half n) (grind_qf only tt) bounds
+
+-- ## From a float
+
+whole_part : (x : Float) (a c : ℕ)
+    → 0 < c
+    → HasValue x false a c
+    → (Formats.is_nan x ≡ false) × (Convert.to_signed 65 x ≡ Integer.pos (min (a / c) (2 ^ 65 - 1)))
+whole_part (fin false m e) a c is_positive has = (refl,
+    ap (λ k. Integer.pos (min k (2 ^ 65 - 1)))
+      (div_same (m * up e) (down e) a c (down_pos e) is_positive has.1))
+whole_part (fin true _ _) _ _ _ has = absurd (cc only has.0)
+whole_part _ _ _ _ has = absurd has
+
+value_of_63 :
+    (f : Format) → HasValue (of_bits f (two_to_the_63 f)) false (2 ^ 63 * 2 ^ low f) (2 ^ low f)
+unfolding of_bits of_fields odd count_trailing_zeros
+value_of_63 binary32 = (refl, refl)
+value_of_63 binary64 = (refl, refl)
+
+lowered_steps : (f : Format) (steps n : ℕ)
+    → min (steps / 2 ^ low f) (2 ^ 65 - 1) ≡ n
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → (2 ^ (63 + low f) ≤ steps)
+      × (steps < 2 * 2 ^ (63 + low f))
+      × (min ((steps - 2 ^ (63 + low f)) / 2 ^ low f) (2 ^ 65 - 1) ≡ n - 2 ^ 63)
+lowered_steps binary32 steps n is bounds = omega
+lowered_steps binary64 steps n is bounds = omega
+
+-- Taking away the leading digit leaves fewer digits.
+without_leading : (q k top : ℕ)
+    → 2 ^ top ≤ q * 2 ^ k
+    → q * 2 ^ k < 2 * 2 ^ top
+    → (rest : ℕ) × (rest ≤ q) × (q * 2 ^ k ≡ rest * 2 ^ k + 2 ^ top)
+without_leading zero k top is_above _ = absurd (omega only (is_above, two-pow-pos top))
+without_leading (suc q) k top is_above is_below =
+    let leading = (power_divides k top (omega only is_below)).0 in
+    let at_most : leading.count ≤ suc q =
+      le_of_mul-le-mul_right {k = 2 ^ k} (omega only (is_above, leading.is)) (two-pow-pos k) in
+    (suc q - leading.count, omega only,
+      split (suc q - leading.count) leading.count (omega only at_most) leading.is)
+  where
+    split : (rest count : ℕ)
+        → suc q ≡ rest + count
+        → 2 ^ top ≡ count * 2 ^ k
+        → suc q * 2 ^ k ≡ rest * 2 ^ k + 2 ^ top
+    split rest count parts is = omega only (ap (λ a. a * 2 ^ k) parts, is)
+
+same_number : (a b : ℕ) → Integer.pos a ≡ Integer.pos b → a ≡ b
+same_number _ _ same = cc only same
+
+not_positive : (a b : ℕ) → Integer.neg_ℤ (Integer.pos a) ≡ Integer.pos b → b ≡ 0
+not_positive zero _ same = cc only same
+not_positive (suc _) _ same = absurd (cc only same)
+
+lowers : (f : Format) (x : Float) (n : ℕ)
+    → Passes (fits f x)
+    → Convert.to_signed 65 x ≡ Integer.pos n
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → let less = sub f x (of_bits f (two_to_the_63 f)) in
+      (Formats.is_nan less ≡ false) × (Convert.to_signed 65 less ≡ Integer.pos (n - 2 ^ 63))
+lowers f (fin false m e) n is_held is bounds =
+    let (q, k, is_short, is_finite, has_steps) = in_units f false m e is_held in
+    let (is_above, is_below, is_rest) =
+      lowered_steps f (q * 2 ^ k) n
+        (same_number _ _ (
+          sym
+            (whole_part (fin false m e) (q * 2 ^ k) (2 ^ low f) (two-pow-pos (low f))
+              (refl, has_steps)).1
+          ∙ is))
+        bounds in
+    let (rest, is_shorter, parts) = without_leading q k (63 + low f) is_above is_below in
+    let subtracts =
+      sub_values f (2 ^ low f) (two-pow-pos (low f)) (fin false m e) (of_bits f (two_to_the_63 f))
+        (rest * 2 ^ k) (2 ^ 63 * 2 ^ low f) (refl,
+          has_steps
+            ∙ ap (λ a. a * down e) (parts ∙ ap (λ a. rest * 2 ^ k + a) (pow-add 2 63 (low f))))
+        (value_of_63 f) in
+    let (is_number, has_whole) =
+      whole_part (round f false (rest * 2 ^ k) (2 ^ low f)) (rest * 2 ^ k) (2 ^ low f)
+        (two-pow-pos (low f))
+        (round_exact f false (rest * 2 ^ k) (2 ^ low f) rest k (two-pow-pos (low f))
+          (omega only (is_short, is_shorter)) (omega only (is_finite, parts)) refl) in
+    let remains : rest * 2 ^ k ≡ q * 2 ^ k - 2 ^ (63 + low f) = omega only parts in
+    subst⁻¹
+      (λ less.
+        (Formats.is_nan less ≡ false) × (Convert.to_signed 65 less ≡ Integer.pos (n - 2 ^ 63)))
+      subtracts (is_number,
+        has_whole ∙ ap Integer.pos (ap (λ a. min (a / 2 ^ low f) (2 ^ 65 - 1)) remains ∙ is_rest))
+lowers f (fin true m e) n _ is bounds =
+    absurd
+      (omega only (bounds, not_positive (min (m * Formats.up e / Formats.down e) (2 ^ 65)) n is))
+lowers f (inf true) n _ is _ = absurd (cc only is)
+lowers f _ n _ is bounds = absurd (omega only (bounds, same_number _ _ is))
+
+pub lowered_word : (format : Formats.Format) (word n : ℕ)
+    → Convert.to_signed 65 (FloatBits.of_bits format word) ≡ Integer.pos n
+    → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+    → truncated_word (
+        Arithmetic.sub format
+          (FloatBits.of_bits format word)
+          (FloatBits.of_bits format (two_to_the_63 format)))
+      ≡ n - 2 ^ 63
+lowered_word format word n is bounds =
+    as_a_word _ _ (lowers format (of_bits format word) n (of_bits-fits format word) is bounds)
+  where
+    as_a_word : (b : Bool) (part : Integer.ℤ)
+        → (b ≡ false) × (part ≡ Integer.pos (n - 2 ^ 63))
+        → cond (not b && Mir.fits i64 part) (Mir.to_bits i64 part) (2 ^ 63) ≡ n - 2 ^ 63
+    as_a_word b part (is_number, is_part) = rw (is_number, is_part) (grind_qf only bounds)

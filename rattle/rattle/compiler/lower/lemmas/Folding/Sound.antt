@@ -1,0 +1,398 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What a body is folded to is what its MIR returns.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.body.specs.Checking use has_address, is_body, is_well_formed
+from Rattle.body.specs.Erasure use LangItems, erase, erase_table
+from Rattle.body.specs.Lowering use
+    count_local, flags, in_order, local_of, local_types, lower_body, lower_function, mir_ty, plain,
+    start_flags, ◌+++◌
+from Rattle.body.specs.Syntax use
+    Declaration, Function, Place, Statement, Variable, assign, call, in_local, root_of, statements,
+    type_of, variable
+from Rattle.lower.specs.Internal.Statics.Folds use Folds, Held, IsClosed, IsClosedTerm, held_by
+from Rattle.lower.specs.Lemmas.Folding.Blocks use Kept, are_loaded, kept_at_first, nothing_to_clean
+from Rattle.lower.specs.Lemmas.Folding.Bodies use After, first_in_order, runs_body
+from Rattle.lower.specs.Lemmas.Folding.Ending use
+    Ends, IsFine, Watch, always_holds, ended, halts_at_last
+from Rattle.lower.specs.Lemmas.Folding.Flags use IsFull
+from Rattle.lower.specs.Lemmas.Folding.Loading use is_loaded
+from Rattle.lower.specs.Lemmas.Folding.States use Agrees, Stage, Stands, context, watch
+from Rattle.lower.specs.Lemmas.Folding.Steps use IsJoined
+from Rattle.lower.specs.Lemmas.Folding.Terms use alike_when_closed, length_is, number_is
+from Rattle.lower.specs.Lemmas.Folding.Trees use
+    Gives, after_found, as_main, if_found, in_turn, overflowing, runs_less, runs_nothing, runs_on,
+    weaker, with_room
+from Rattle.lower.specs.Statics use
+    BuildsFlat, CallsPlainly, Constructors, Initializes, IsInitial, RunsTo, folding_context
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, check_result, context_of, denotation, exiting, goes_on, normally, returned_value,
+    returning, run_body
+use RattleDenotation.Operations as operations
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind, only_if, without
+from RattleLanguage.Proofs.Options use All as AllByRecursion, bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Environment, add_terms, instantiate, part_of
+from RattleLanguage.Value use Value
+from RattleLemmas.Proofs.Quantifiers use Each_of_All
+from RattleLemmas.Quantifiers use All
+from RattleLists.Cases use both_true, either_way, not_none, same_some
+from RattleLists.Elements use at_back, is_below, mapped_at, still_at
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use Outcome, State, aborted, faulted, returned, start, stopped
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from native.Bool use eqb, ltb
+from native.List use
+    drop, get_elem?, length, length-append, length-map, length-replicate, replicate, take
+from std.Bool use false, false≢true, not, true
+from std.List use IsPrefix, List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+takes_nothing : (context : Context) (count : ℕ) (types : List Mir.Ty)
+    → 0 < length types
+    → have_types context [] (take count types) ≡ true
+    → count ≡ 0
+takes_nothing _ zero _ _ _ = refl
+takes_nothing _ (suc _) [] never _ = absurd (omega only never)
+takes_nothing _ (suc _) (_ ∷ _) _ never = absurd (false≢true never)
+
+none_is_early : (places : List Place) → without (λ place. not (ltb (root_of place) 0)) places ≡ []
+none_is_early [] = refl
+none_is_early (first ∷ rest) =
+    let late : ltb (root_of first) 0 ≡ false = grind_qf in rw late (none_is_early rest)
+
+holds_nothing : (count x : ℕ) → held_by (replicate count none) x ≡ none
+unfolding replicate
+holds_nothing zero _ = refl
+holds_nothing (suc _) zero = refl
+holds_nothing (suc count) (suc x) = holds_nothing count x
+
+mod _ (lang : LangItems) (f : Function) where
+  abbrev types : List Mir.Ty
+  types = local_types lang f plain
+
+  abbrev type_in_mir : Declaration → Mir.Ty
+  type_in_mir x = elim x.home [ in_local ↦ mir_ty lang f plain x.ty | _ ↦ Mir.non_null ]
+
+  counts_in_words : get_elem? types (count_local lang f plain) ≡ some Mir.usize
+  counts_in_words =
+      let own = map type_in_mir f.variables in
+      let of_flags = map (λ (_ : Place). Mir.bool) f.flagged in
+      let same : count_local lang f plain ≡ length (own ++ of_flags) + 2 =
+        omega only (length-append own of_flags, length-map f.variables type_in_mir,
+          length-map f.flagged λ (_ : Place). Mir.bool) in
+      ap (get_elem? types) same ∙ at_back (own ++ of_flags) _ 2
+
+  has_scratch : 0 < length types
+  has_scratch = omega only (is_below types _ counts_in_words)
+
+  locals_have_types : (x : Variable) (ty : ℕ)
+      → type_of f (variable x) ≡ some ty
+      → has_address lang f false (variable x) ≡ false
+      → get_elem? types (local_of lang f plain x) ≡ some (mir_ty lang f plain ty)
+  locals_have_types x ty typed is_local =
+      let (declared, found, same) = bind_found (get_elem? f.variables x) _ typed in
+      let at_x : local_of lang f plain x ≡ x = omega in
+      ap (get_elem? types) at_x
+      ∙ still_at _ _ x (still_at _ _ x (mapped_at type_in_mir f.variables x found))
+      ∙ ap some (by_home declared (rw found at is_local))
+      ∙ ap (λ it. some (mir_ty lang f plain it)) (same_some same)
+    where
+      by_home : (declared : Declaration)
+          → elim declared.home as (λ _. _) [ in_local ↦ false | _ ↦ true ] ≡ false
+          → type_in_mir declared ≡ mir_ty lang f plain declared.ty
+      by_home record { home = in_local; .. } _ = refl
+      by_home _ never = absurd (false≢true (sym never))
+
+  abbrev made : Mir.Body → Mir.Function
+  made body = record {
+    generics = erase_table lang f.table;
+    parameters = take f.parameter_count types;
+    result = erase lang f.table f.result;
+    variables = drop f.parameter_count types;
+    body = body;
+  }
+
+mod _ (lang : LangItems) (library : Constructors) (f : Function) (it : Mir.Static) (body : Mir.Body)
+    (program : Program) (entry : ℕ) (arguments : List Concrete) (result : Concrete) where
+  abbrev count : ℕ
+  count = (erase_table lang f.table).parameter_count
+
+  abbrev terms : List Mir.Term
+  terms = (erase_table lang f.table).terms
+
+  abbrev main : operations.Invocation
+  main = operations.call (record { id = entry; generic_args = arguments }) [] result
+
+  abbrev target : Target
+  target = program.declarations.target
+
+  abbrev part : Concrete → ℕ → Option Concrete
+  part = part_of program.declarations program.declarations.limits.max_type_depth
+
+  abbrev with_terms : List Mir.Term → Environment → Environment
+  with_terms = add_terms target part
+
+  record Premises : Type 0 where
+    has_terms : it.terms ≡ replicate count (Mir.type_term Mir.unit) ++ terms
+    folds :
+        Folds lang library f it.terms
+          (replicate (length f.variables) none)
+          (statements f.body)
+          it.initial
+    closed_terms : All (IsClosedTerm count) terms
+    closed : IsClosed count it.initial
+    is_lowered : in_order [ start_flags lang f plain, lower_body lang f plain f.body ] ≡ some body
+    well_formed : is_well_formed lang f false ≡ true
+    is_there : program.functions entry ≡ some (made lang f body)
+    calls :
+        All (CallsPlainly lang library f (made lang f body) program arguments) (statements f.body)
+    builds_flat :
+        All (BuildsFlat lang f (folding_context lang f program arguments)) (statements f.body)
+
+  mod _ (given : Premises) (placement : Placement program.declarations.target) where
+    abbrev Returns : Value → Type 0
+    Returns value = IsInitial program it placement (returned value)
+
+    abbrev KeptFrom : Result Memory → Memory → Type 0
+    KeptFrom (done first) = Kept first
+    KeptFrom _ = λ _. ⊥
+
+    abbrev no_cleanup : (first : Result Memory)
+        → initial_memory program placement ≡ first
+        → (memory : Memory) (id : ℕ) → KeptFrom first memory
+        → bind (get_elem? memory id) (cleanup 0 id) ≡ none
+    no_cleanup (done first) is =
+        nothing_to_clean program placement first (are_loaded program placement first is)
+    no_cleanup _ _ = λ _ _ never. absurd never
+
+    abbrev watch_from : (first : Result Memory) → initial_memory program placement ≡ first → Watch
+    watch_from first is = record {
+      program = program;
+      Kept = KeptFrom first;
+      Returns = Returns;
+      no_cleanup = no_cleanup first is;
+    }
+
+    mod _ (first : Memory) (is_first : initial_memory program placement ≡ done first)
+        (has_arguments : eqb (length arguments) count ≡ true)
+        (has_no_parameters : f.parameter_count ≡ 0) where
+      arity : length (map some arguments) ≡ count
+      arity = length-map arguments some ∙ grind_qf only has_arguments
+
+      same_terms :
+          it.terms ≡ replicate (length (map some arguments)) (Mir.type_term Mir.unit) ++ terms
+      same_terms = rw arity given.has_terms
+
+      same_types : Mir.local_types (made lang f body) ≡ types lang f
+      same_types = rw has_no_parameters
+
+      abbrev stage : Stage
+      stage = record {
+        lang = lang;
+        library = library;
+        f = f;
+        terms = it.terms;
+        program = program;
+        placement = placement;
+        first = first;
+        loaded = are_loaded program placement first is_first;
+        Returns = Returns;
+        environment = with_terms terms (map some arguments);
+        types = Mir.local_types (made lang f body);
+        counts_in_words = rw same_types (counts_in_words lang f);
+        locals_have_types = rw same_types (locals_have_types lang f);
+        numbers = λ index n value is.
+            number_is target part terms (map some arguments) index n value (rw same_terms at is);
+        lengths = λ ty n element its is.
+            length_is target part terms (map some arguments) ty n element its (rw same_terms at is);
+      }
+
+      abbrev empty : Held
+      empty = replicate (length f.variables) none
+
+      at_first : Agrees stage (IsFull empty) empty (get_elem? []) first
+      at_first = record {
+        kept = kept_at_first first;
+        count = length-replicate _ none;
+        in_locals = λ _ _ _ _ _ never. absurd (not_none never);
+        in_slots = λ _ _ _ _ never. absurd (not_none never);
+        apart = λ _ _ _ _ _ _ _ _ _ never. absurd (not_none never);
+        flags = λ _ _ _ _ never. absurd (not_none never);
+      }
+
+      are_joined : (all : List Statement)
+          → AllByRecursion (CallsPlainly lang library f (made lang f body) program arguments) all
+          → AllByRecursion (BuildsFlat lang f (folding_context lang f program arguments)) all
+          → AllByRecursion (IsJoined stage) all
+      are_joined [] _ _ = tt
+      are_joined (call _ _ _ ∷ rest) plainly flat =
+          (λ is_constructor.
+              let (has_body, joins) = plainly.0 is_constructor in
+              (has_body, λ found has. joins found (rw has_arguments has)),
+            are_joined rest plainly.1 flat.1)
+      are_joined (assign _ _ ∷ rest) plainly flat = (flat.0, are_joined rest plainly.1 flat.1)
+      are_joined (_ ∷ rest) plainly flat = (tt, are_joined rest plainly.1 flat.1)
+
+      is_initial : (value : Value) → Stands stage it.initial value → Returns value
+      is_initial value stands =
+          let units = replicate count (Mir.type_term Mir.unit) in
+          let has_count : length units ≡ count = length-replicate count _ in
+          let (_, is, same) =
+            is_loaded stage it.id (length units) (with_terms (units ++ terms) [])
+              (alike_when_closed target part units terms (map some arguments)
+                (arity ∙ sym has_count) (rw has_count given.closed_terms))
+              it.initial value (rw has_count given.closed) stands in
+          rw (given.has_terms, is) (ap some same)
+
+      body_returns :
+          Gives
+            (watch stage)
+            (run_body (context stage) stage.types body (get_elem? []))
+            first
+            (After stage [] it.initial)
+      body_returns =
+          let (start, rest, has_start, has_rest, same) =
+            first_in_order (start_flags lang f plain) [ lower_body lang f plain f.body ] body
+              given.is_lowered in
+          let (own, last, has_own, has_last, same_rest) =
+            first_in_order (lower_body lang f plain f.body) [] rest has_rest in
+          let no_start : Mir.skip ≡ start =
+            same_some (rw (has_no_parameters, none_is_early f.flagged) at has_start) in
+          let fits : is_body lang f false [] 0 f.body ≡ true =
+            (both_true _ (is_body lang f false [] 0 f.body)
+              (rw has_no_parameters at given.well_formed)).1 in
+          let runs =
+            runs_body stage f.body [] 0 [] it.initial empty fits
+              (are_joined _ (Each_of_All _ _ given.calls) (Each_of_All _ _ given.builds_flat))
+              (rw (append-nil (statements f.body)) given.folds) own has_own _ first at_first in
+          subst
+            (λ whole.
+              Gives (watch stage) (run_body (context stage) stage.types whole (get_elem? [])) first
+                (After stage [] it.initial))
+            (ap (λ a. a +++ own +++ Mir.skip) no_start
+              ∙ ap (λ b. start +++ own +++ b) (same_some has_last)
+              ∙ ap (λ c. start +++ c) same_rest
+              ∙ same)
+            (runs_on (watch stage) (context stage) stage.types (
+              runs_less _ _ _ runs
+                (elim [ normally _ ↦ λ _ never. absurd never.1 | _ ↦ λ _ post. post ]))).gives
+
+      returns_initial : (flow : Flow) (later : Memory) (value : Value)
+          → After stage [] it.initial flow later
+          → returned_value (context stage) (made lang f body).result flow ≡ some value
+          → Returns value
+      returns_initial (returning own) _ _ post is =
+          subst Returns (only_if_found _ own is).1 (is_initial own post.0)
+      returns_initial _ _ _ _ never = absurd (not_none never)
+
+    function_returns : (first : Memory) (is_first : initial_memory program placement ≡ done first)
+        → Gives
+            (watch_from (done first) is_first)
+            (denotation program.declarations (made lang f body) arguments [] result)
+            first
+            λ value _. Returns value
+    function_returns first is_first =
+        let lowered = made lang f body in
+        let Post = λ (value : Value) (_ : Memory). Returns value in
+        with_room _ true _ (
+          with_room _ _ _ (
+            after_found _ (context_of program.declarations lowered arguments) λ its has.
+              let (environment, found, same) =
+                bind_found (instantiate program.declarations lowered.generics arguments) _ has in
+              let (has_arguments, is_environment) =
+                only_if_found (eqb (length arguments) count) _ found in
+              rw (← same_some same, ← is_environment)
+                let here : Context = record {
+                  declarations = program.declarations;
+                  environment = with_terms terms (map some arguments);
+                } in
+                  either_way (λ tree. Gives (watch_from (done first) is_first) tree first Post)
+                    (goes_on here lowered [] result) _ _
+                    (after_found _ (check_result here lowered result) λ _ _.
+                      after_found _ (only_if (have_types here [] lowered.parameters) (get_elem? []))
+                        λ locals is_typed.
+                          let (typed, is_empty) = only_if_found _ _ is_typed in
+                          let no_parameters =
+                            takes_nothing here f.parameter_count _ (has_scratch lang f) typed in
+                          rw (← is_empty) (
+                            in_turn _ (
+                              weaker _ (body_returns first is_first has_arguments no_parameters)
+                                λ flow later post. if_found _ _ λ value.
+                                  returns_initial first is_first has_arguments no_parameters flow
+                                    later value post)))
+                    (overflowing _)))
+
+    ends_from :
+        (first : Result Memory) (is : initial_memory program placement ≡ first) (state : State)
+        → start main first ≡ some state
+        → Ends (watch_from first is) state
+    ends_from (done first) is _ starts = subst (Ends _) (same_some starts) (
+        (as_main _ main first (rw given.is_there (function_returns first is))).within
+          (record { memory = first; history = empty_history; sleepers = []; trace = [] })
+          (record { awake = refl; silent = refl; kept = kept_at_first first }) refl)
+    ends_from undefined _ _ starts = subst (Ends _) (same_some starts) (ended _ _ (tt, refl))
+    ends_from impossible _ _ never = absurd (not_none never)
+
+    is_allowed : (outcome : Outcome)
+        → IsFine (watch_from _ refl) outcome
+        → IsInitial program it placement outcome
+    is_allowed (returned _) fine = fine
+    is_allowed (aborted Mir.user_abort) never = never
+    is_allowed (aborted Mir.heap_overflow) never = never
+    is_allowed stopped never = never
+    is_allowed _ _ = tt
+
+  initializes : Premises → Initializes program it main
+  initializes given = record {
+    returns = λ placement first outcome _ starts steps.
+        let (fine, silent) = always_holds _ steps (ends_from given placement _ refl first starts) in
+        (is_allowed given placement outcome fine, silent);
+    keeps = λ placement memory first _ _ is starts steps.
+        let kept = always_holds _ steps (ends_from given placement (done memory) is first starts) in
+        (kept.more, kept.is);
+    ends = λ run (placement, starts) fair.
+        halts_at_last _ run fair (ends_from given placement _ refl _ starts) 0 refl;
+  }
+
+pub fold_is_sound :
+    (lang : LangItems) (library : Constructors) (f : Function) (lowered : Mir.Function)
+    (it : Mir.Static)
+    → let generics = erase_table lang f.table in
+      let count = generics.parameter_count in
+      it.terms ≡ replicate count (Mir.type_term Mir.unit) ++ generics.terms
+      → Folds lang library f it.terms
+          (replicate (length f.variables) none)
+          (statements f.body)
+          it.initial
+      → All (IsClosedTerm count) generics.terms
+      → IsClosed count it.initial
+      → lower_function lang f ≡ some lowered
+      → is_well_formed lang f false ≡ true
+      → RunsTo lang library f lowered it
+fold_is_sound lang library f lowered it has_terms folds closed_terms closed is well_formed =
+    let (body, is_lowered, same) =
+      bind_found (in_order [ start_flags lang f plain, lower_body lang f plain f.body ]) _ is in
+    subst (λ its. RunsTo lang library f its it) (same_some {a = made lang f body} same)
+      λ program entry arguments result is_there calls flat.
+        initializes lang library f it body program entry arguments result (record {
+          has_terms = has_terms;
+          folds = folds;
+          closed_terms = closed_terms;
+          closed = closed;
+          is_lowered = is_lowered;
+          well_formed = well_formed;
+          is_there = is_there;
+          calls = calls;
+          builds_flat = flat;
+        })

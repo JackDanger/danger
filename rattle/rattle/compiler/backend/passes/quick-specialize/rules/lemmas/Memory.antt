@@ -1,0 +1,471 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storage and stores.
+
+from Prim.Native.Nat use ℕ
+from Rattle.specializer_rules.specs.Following use Follows, Side, Widens, run
+from Rattle.specializer_rules.specs.Lemmas.Sharing use
+    aborts, both_act_once, both_choose_nans, left_by, value_is_confined
+from Rattle.specializer_rules.specs.Lemmas.Steps use fits_alike, same_abort
+from Rattle.specializer_rules.specs.Remembering use Remembers
+from RattleDenotation.Context use Action, Context, concrete, performs, type_layout, with_layout
+from RattleDenotation.Denotation use
+    Flow, aborting, choose_nans, normally, or_fault, run_action, write
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, holds_of, needed_align, read, store_action, update,
+    with_place
+from RattleDenotation.Operations use Call, Op, abort, on_memory
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Place, Ty, deref, generic, skip, store, type_overflow, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Pointer, Value, has_nan, ptr, uninit, unit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Copying use local_type
+from RattleMirOptimizer.Proofs.Hiding.Confined use Confined, KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Known use overwrite_is_known
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    acting, drop_choice, freeing, hides_at, hides_bind, hides_fault, hides_pure, hiding, storing,
+    storing_nothing
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Carries, Grows, Held, Hides, Known, KnowsBytes, KnowsPointer, KnowsValue, Recalls, Relation,
+    Secrets, fresh, holding, knowing, no_secrets, replaced, source_writes, stored_by
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Locals.Simulation use run_single, write-fits
+from RattleMirOptimizer.Proofs.Promote.Accesses use encoded_is_known, source_does, source_needs
+from RattleMirOptimizer.Proofs.Promote.Assignments use accepts, write-accepts
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found, value_stored
+from RattleMirOptimizer.Proofs.Promote.Matching use accepted_fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleMirOptimizer.Proofs.Renaming use or_overflow, with_two
+from RattleSpecializer.Meaning use aligned_as
+from RattleTrees.Node use choose, op, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev allocating : (size align : ℕ) → (Pointer → Code Flow) → Code Flow
+allocating size align next = node (op (inl (on_memory (allocate_stack size align))) next)
+
+abbrev inside : Side → Local → Ty → Body → Locals → Value → Code Flow
+inside side x ty body locals pointer =
+    or_fault (write side.context side.types locals x pointer) >>= λ inner.
+    run side body inner >>= λ flow.
+    run_action (end_storage side.context ty pointer) >>= λ _. pure flow
+
+mod _ {setting : Setting} {Q : Relation Flow Flow} {now : Secrets} where
+  both_begin : (found : Option Layout) (t s : Value → Code Flow)
+      → ((size align : ℕ)
+          → Hides setting Q now
+              (allocating size align λ pointer. t (ptr pointer))
+              (allocating size align λ pointer. s (ptr pointer)))
+      → let first = run_action (
+          or_overflow found λ layout.
+            performs (on_memory (allocate_stack layout.size layout.align)) λ it. some (ptr it)) in
+        Hides setting Q now (first >>= t) (first >>= s)
+  both_begin (some layout) t s rest =
+      let begins : (k : Value → Code Flow)
+          → (node
+                (op (inl (on_memory (allocate_stack layout.size layout.align))) λ it. pure (ptr it))
+              >>= k)
+            ≡ allocating layout.size layout.align λ it. k (ptr it) =
+        λ k. node-bind {E = Op ⊕ Call} _ k ∙ λ i.
+        allocating layout.size layout.align λ it. pure-bind (ptr it) k i in
+      hides_at (begins t) (begins s) (rest layout.size layout.align)
+  both_begin none t s _ =
+      let aborts : (k : Value → Code Flow)
+          → (run_action (performs (abort type_overflow) absurd) >>= k) ≡ aborting type_overflow =
+        λ k.
+          node-bind {E = Op ⊕ Call} _ k
+          ∙ ap {B = Code Flow} (λ (it : ⊥ → Code Flow). node (op (inl (abort type_overflow)) it))
+              (fun_ext λ never. absurd never) in
+      hides_at (aborts t) (aborts s) (same_abort type_overflow)
+
+  both_end : (found : Option Layout) (pointer : Pointer) (a b : Flow)
+      → Q now a b
+      → let last = run_action (
+          bind found
+            λ layout. performs (on_memory (free_stack pointer layout.size)) λ _. some unit) in
+        Hides setting Q now (last >>= λ _. pure a) (last >>= λ _. pure b)
+  both_end none _ _ b _ = hides_at refl (fault-bind λ _. pure b) hides_fault
+  both_end (some layout) pointer a b holds =
+      hides_at (node-bind {E = Op ⊕ Call} _ λ _. pure a) (node-bind {E = Op ⊕ Call} _ λ _. pure b) (
+        freeing pointer layout.size _ _ (
+          hides_at (pure-bind unit λ _. pure a) (pure-bind unit λ _. pure b)
+            (hides_pure a b holds)))
+
+  pub source_chooses_no_bits : (chooses : Bool) {t : Code Flow} (s : ℕ → Code Flow)
+      → Hides setting Q now t (s 0)
+      → Hides setting Q now t (cond chooses (node (choose ω pure)) (pure 0) >>= s)
+  source_chooses_no_bits true s h =
+      hides_at refl (node-bind {E = Op ⊕ Call} (choose ω pure) s)
+        (drop_choice ω (λ n. pure n >>= s) 0 (hides_at refl (pure-bind 0 s) h))
+  source_chooses_no_bits false s h = hides_at refl (pure-bind 0 s) h
+
+pub same_way :
+    (context : Context) (l : Locals) (kind : Bool) (place : Place)
+    (next : Pointer → Concrete → Option Action)
+    → with_place context l (aligned_as kind place) next ≡ with_place context l place next
+same_way _ _ true _ _ = refl
+same_way _ _ false _ _ = refl
+
+abbrev storing_value :
+    Context → Option Value → (nans : ℕ) (align : ℕ → ℕ) → Pointer → Concrete → Option Action
+storing_value context value nans align pointer ty = with_layout context ty λ layout.
+    bind (bind value (layout.encode nans)) λ bytes.
+      performs
+        (on_memory (RattleLanguage.MemoryOp.store pointer layout.size (align layout.align) bytes))
+        λ _. some unit
+
+remembers_stored :
+    (context : Context) (now : Secrets) (more : Known) (pointer : Pointer) (ty : Concrete)
+    (value : Value) (nans : ℕ) (align : ℕ → ℕ) (action : Action)
+    → storing_value context (some value) nans align pointer ty ≡ some action
+    → aborts (some action) ≡ false
+    → Carries (left_by (some action) now) more
+    → KnowsValue more value
+    → Remembers context.declarations more pointer ty value
+remembers_stored context now more pointer ty value nans align action found goes_on carries knows =
+    by_layout _ refl
+  where
+    by_size : (size : ℕ) (bytes : Bytes) (test : Bool)
+        → eqb size 0 ≡ test
+        → Carries
+            (replaced
+              (cond test none (some (some (stored_by pointer size bytes))))
+              now.known.stored)
+            more
+        → Recalls more.stored pointer size (stored_by pointer size bytes).contents
+    by_size _ _ true empty _ = inl (grind_qf only empty)
+    by_size size bytes false _ kept =
+        inr (stored_by pointer size bytes, kept _ refl, refl, grind_qf, refl)
+
+    by_layout : (it : Option Layout)
+        → layout_of context.declarations ty ≡ it
+        → Remembers context.declarations more pointer ty value
+    by_layout none missing =
+        let stops : performs (abort type_overflow) absurd ≡ some action = rw missing at found in
+        absurd (false≢true (sym goes_on ∙ ap aborts (sym stops)))
+    by_layout (some layout) laid =
+        let writes = λ (bytes : Bytes).
+          performs
+            (on_memory
+              (RattleLanguage.MemoryOp.store pointer layout.size (align layout.align) bytes))
+            λ _. some unit in
+        let encoded : bind (layout.encode nans value) writes ≡ some action = rw laid at found in
+        let (bytes, encodes, is) = bind_found (layout.encode nans value) writes encoded in
+        record {
+          layout = layout;
+          has_layout = laid;
+          contents = (stored_by pointer layout.size bytes).contents;
+          are_bytes =
+              (value_stored context.declarations ty layout pointer.address nans (λ _. uninit) bytes
+                value laid encodes λ _. refl).1;
+          recalls =
+              by_size layout.size bytes _ refl
+                (subst (λ it. Carries (left_by it now) more) (sym is) carries);
+          holds =
+              (value_stored context.declarations ty layout pointer.address nans (λ _. uninit) bytes
+                value laid encodes λ _. refl).0;
+          knows = knows;
+        }
+
+mod _ (setting : Setting) (new old : Side) (Before : Relation Locals Locals)
+    (After : Relation Flow Flow) where
+  abbrev Rule : (new_body old_body : Body) → Type 1
+  Rule new_body old_body = Follows setting new old Before new_body old_body After
+
+  mod _ (x y : Local) (s t : Ty) (a b : Body)
+      (same_type : concrete new.context s ≡ concrete old.context t)
+      (same_pointer : local_type new.context new.types x ≡ local_type old.context old.types y)
+      (same_program : new.context.declarations ≡ old.context.declarations) where
+    both_enter : (now : Secrets) (l m : Locals) (pointer : Pointer)
+        → Hides setting After now
+            (run new a (update l x (ptr pointer)))
+            (run old b (update m y (ptr pointer)))
+        → Hides setting After now
+            (inside new x s a l (ptr pointer))
+            (inside old y t b m (ptr pointer))
+    both_enter now l m pointer h = by_test (accepts old.context old.types y (ptr pointer)) refl
+      where
+        rest : Side → Ty → Body → Locals → Code Flow
+        rest side ty body inner = run side body inner >>= λ flow.
+            run_action (end_storage side.context ty (ptr pointer)) >>= λ _. pure flow
+
+        by_test : (test : Bool)
+            → accepts old.context old.types y (ptr pointer) ≡ test
+            → Hides setting After now
+                (inside new x s a l (ptr pointer))
+                (inside old y t b m (ptr pointer))
+        by_test false refused =
+            hides_at refl
+              (ap (λ it. or_fault it >>= rest old t b)
+                  (write-accepts old.context old.types m y (ptr pointer)
+                    ∙ ap (λ it. only_if it (update m y (ptr pointer))) refused)
+                ∙ fault-bind (rest old t b))
+              hides_fault
+        by_test true accepted =
+            let fit = accepted_fits old.context old.types y (ptr pointer) accepted in
+            let fits = fits_alike new old x y (ptr pointer) same_pointer same_program fit in
+            hides_at
+              (ap (λ it. or_fault it >>= rest new s a)
+                  (write-fits new.context new.types l x (ptr pointer) fits)
+                ∙ pure-bind _ (rest new s a))
+              (ap (λ it. or_fault it >>= rest old t b)
+                  (write-fits old.context old.types m y (ptr pointer) fit)
+                ∙ pure-bind _ (rest old t b))
+              (hides_bind h λ _ u v holds.
+                hides_at
+                  (λ i.
+                    run_action (
+                      end_storage (with_two (same_program i) (same_type i) none) (generic 0)
+                        (ptr pointer))
+                    >>= λ _. pure u)
+                  refl (both_end (type_layout old.context t) pointer u v holds))
+
+    both_store_in : (now : Secrets) (l m : Locals)
+        → ((size align : ℕ)
+            → Hides setting After now
+                (allocating size align λ it. inside new x s a l (ptr it))
+                (allocating size align λ it. inside old y t b m (ptr it)))
+        → Hides setting After now
+            (run new (with_storage x s a ⨾ skip) l)
+            (run old (with_storage y t b ⨾ skip) m)
+    both_store_in now l m h =
+        hides_at
+          (run_single new.context new.types (with_storage x s a) l ∙ λ i.
+            run_action (begin_storage (with_two (same_program i) (same_type i) none) (generic 0))
+            >>= inside new x s a l)
+          (run_single old.context old.types (with_storage y t b) m)
+          (by_type (concrete old.context t))
+      where
+        by_type : (found : Option Concrete)
+            → let first =
+                run_action
+                  (begin_storage (with_two old.context.declarations found none) (generic 0)) in
+              Hides setting After now (first >>= inside new x s a l) (first >>= inside old y t b m)
+        by_type none = hides_at refl (fault-bind (inside old y t b m)) hides_fault
+        by_type (some own) =
+            both_begin (layout_of old.context.declarations own) (inside new x s a l)
+              (inside old y t b m) h
+
+    pub by_storage :
+        Follows setting new old
+          (λ now l m.
+            (earlier : Secrets) × (l' : Locals) × (m' : Locals) × (pointer : Pointer) × Before
+              earlier l' m'
+            × Grows earlier now.known
+            × Carries earlier.known.stored now.known
+            × (now ≡ knowing earlier now.known)
+            × KnowsPointer now.known pointer
+            × (l ≡ update l' x (ptr pointer))
+            × (m ≡ update m' y (ptr pointer)))
+          a b After
+        → Rule (with_storage x s a ⨾ skip) (with_storage y t b ⨾ skip)
+    by_storage inner = record {
+      runs = λ now l m h. both_store_in now l m λ size align.
+          acting (inl (on_memory (allocate_stack size align))) _ _ tt
+            λ more pointer grows known carries.
+              both_enter (knowing now more) l m pointer
+                (inner.runs _ _ _ (now, l, m, pointer, h, grows, carries, refl, known, refl, refl));
+    }
+
+    -- The new body never uses it.
+    pub by_hidden_storage :
+        Follows setting new old
+          (λ now l m.
+            (earlier : Secrets) × (l' : Locals) × (m' : Locals) × (id : BlockId) × (address : ℕ)
+            × Before earlier l' m'
+            × (earlier.known.has id ≡ false)
+            × (earlier.own id ≡ none)
+            × (now ≡ record earlier { own = holding id fresh earlier.own })
+            × (l ≡ update l' x (ptr (pointer_into id address)))
+            × (m ≡ update m' y (ptr (pointer_into id address))))
+          a b After
+        → Rule (with_storage x s a ⨾ skip) (with_storage y t b ⨾ skip)
+    by_hidden_storage inner = record {
+      runs = λ now l m h. both_store_in now l m λ size align.
+          hiding size align _ _ λ id address unknown fresh _.
+            both_enter _ l m (pointer_into id address)
+              (inner.runs _ _ _ (now, l, m, id, address, h, unknown, fresh, refl, refl, refl));
+    }
+
+  -- Both then remember the value.
+  pub by_remembered_store : (p q : Place) (a b : Operand) (used : Locals → Locals)
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → KnowsLocals now.known (used m)
+            × (read new.context l a ≡ read old.context m b)
+            × (read old.context m b ≡ read old.context (used m) b)
+            × ((nans : ℕ)
+                → (store_action old.context m q b nans ≡ store_action old.context (used m) q b nans)
+                  × ((action : Action)
+                      → store_action old.context m q b nans ≡ some action
+                      → store_action new.context l p a nans ≡ some action)))
+      → ((now : Secrets) (more : Known) (l m : Locals)
+          → Before now l m
+          → Widens now more
+          → ((pointer : Pointer) (ty : Concrete) (value : Value)
+              → ((next : Next) → with_place new.context l p next ≡ next pointer ty)
+              → read new.context l a ≡ some value
+              → KnowsValue more value
+              → Remembers new.context.declarations more pointer ty value)
+          → After (knowing now more) (normally l) (normally m))
+      → Rule (store p a ⨾ skip) (store q b ⨾ skip)
+  by_remembered_store p q a b used each after = record {
+    runs = λ now l m h.
+        let (knows, same, is_used, stores) = each now l m h in
+        hides_at
+          (run_single new.context new.types (store p a) l
+            ∙ ap (λ it. choose_nans it >>= storing_new l) (same ∙ is_used))
+          (run_single old.context old.types (store q b) m
+            ∙ ap (λ it. choose_nans it >>= storing_old m) is_used)
+          (both_choose_nans (λ nans. run_action (store_action old.context (used m) q b nans))
+            (storing_new l) (storing_old m)
+            (λ nans confined.
+              by_action now l m h nans _ (stores nans).0
+                (λ action is. (stores nans).1 action ((stores nans).0 ∙ is)) confined)
+            (read old.context (used m) b)
+            (value_is_confined old.context old.types (store q b) (used m) now.known refl knows));
+  }
+    where
+      storing_new : Locals → ℕ → Code Flow
+      storing_new l nans =
+          run_action (store_action new.context l p a nans) >>= λ _. pure (normally l)
+
+      storing_old : Locals → ℕ → Code Flow
+      storing_old m nans =
+          run_action (store_action old.context m q b nans) >>= λ _. pure (normally m)
+
+      by_action : (now : Secrets) (l m : Locals)
+          → Before now l m
+          → (nans : ℕ) (found : Option Action) → store_action old.context m q b nans ≡ found
+          → ((action : Action)
+              → found ≡ some action
+              → store_action new.context l p a nans ≡ some action)
+          → Confined (λ _ _. Unit) now.known (run_action found)
+          → Hides setting After now (storing_new l nans) (storing_old m nans)
+      by_action _ _ m _ _ none is _ _ =
+          hides_at refl
+            (ap (λ it. run_action it >>= λ _. pure (normally m)) is
+              ∙ fault-bind λ _. pure (normally m))
+            hides_fault
+      by_action now l m h nans (some action) is same confined =
+          hides_at (ap (λ it. run_action it >>= λ _. pure (normally l)) (same action refl))
+            (ap (λ it. run_action it >>= λ _. pure (normally m)) is)
+            (both_act_once _ _ (some action) confined λ more _ widens _ goes_on carries.
+              hides_pure _ _ (
+                after now more l m h widens λ pointer ty value arrives reads.
+                  remembers_stored new.context now more pointer ty value nans (needed_align p)
+                    action
+                    (ap (λ it. storing_value new.context it nans (needed_align p) pointer ty)
+                        (sym reads)
+                      ∙ sym (arrives _)
+                      ∙ same action refl)
+                    goes_on carries))
+
+  pub by_store : (p q : Place) (a b : Operand) (used : Locals → Locals)
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → KnowsLocals now.known (used m)
+            × (read new.context l a ≡ read old.context m b)
+            × (read old.context m b ≡ read old.context (used m) b)
+            × ((nans : ℕ)
+                → (store_action old.context m q b nans ≡ store_action old.context (used m) q b nans)
+                  × ((action : Action)
+                      → store_action old.context m q b nans ≡ some action
+                      → store_action new.context l p a nans ≡ some action)))
+      → ((now : Secrets) (more : Known) (l m : Locals)
+          → Before now l m
+          → Widens now more
+          → After (knowing now more) (normally l) (normally m))
+      → Rule (store p a ⨾ skip) (store q b ⨾ skip)
+  by_store p q a b used each after =
+      by_remembered_store p q a b used each λ now more l m h widens _. after now more l m h widens
+
+  -- Nothing will read these bytes. The type has a layout, or the old store would abort.
+  pub by_dropping_store : (kind : Bool) (pointer value : Operand) (ty : Ty)
+      → is_some (type_layout old.context ty) ≡ true
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → (id : BlockId) × (address : ℕ) × (contents : Held) × (now.own id ≡ some contents)
+            × (read old.context m pointer ≡ some (ptr (pointer_into id address)))
+            × ((later : Held)
+                → ((seen : Known)
+                    → KnowsBytes seen contents.source
+                    → ((it : Value) → read old.context m value ≡ some it → KnowsValue seen it)
+                    → KnowsBytes seen later.source)
+                → After (record now { own = holding id later now.own }) (normally l) (normally m)))
+      → Rule skip (store (aligned_as kind (deref pointer ty)) value ⨾ skip)
+  by_dropping_store kind pointer value ty laid each = record {
+    runs = λ now l m h.
+        let (id, address, contents, own, points, after) = each now l m h in
+        let (layout, has_layout) = some_found (type_layout old.context ty) laid in
+        let (type, is_type, is_laid) =
+          bind_found (concrete old.context ty) (layout_of old.context.declarations) has_layout in
+        let finish = λ (_ : Value). pure {E = Op ⊕ Call} (normally m) in
+        let place = aligned_as kind (deref pointer ty) in
+        let align = needed_align place layout.align in
+        let writing = λ (bytes : Bytes).
+          on_memory
+            (RattleLanguage.MemoryOp.store (pointer_into id address) layout.size align bytes) in
+        let found = bind (read old.context m value) (layout.encode 0) in
+        let writes = λ (bytes : Bytes). performs (writing bytes) λ _. some unit in
+        let is_write : store_action old.context m place value 0 ≡ bind found writes =
+          same_way old.context m kind (deref pointer ty) _ ∙ rw (points, is_type, is_laid) in
+        hides_at refl (run_single old.context old.types (store place value) m) (
+          source_chooses_no_bits (holds_of (read old.context m value) has_nan)
+            (λ nans. run_action (store_action old.context m place value nans) >>= finish)
+            (source_needs found writes finish is_write λ bytes encoded.
+              let (it, reads, encodes) =
+                bind_found (read old.context m value) (layout.encode 0) encoded in
+              source_does (writing bytes) (λ _. some unit) finish refl
+                (storing id contents address layout.size align bytes (λ _. pure unit >>= finish) own
+                  (hides_at refl (pure-bind unit finish) (
+                    hides_pure _ _ (
+                      after (source_writes (range address layout.size) bytes contents)
+                        λ seen old_known known.
+                          overwrite_is_known seen (range address layout.size) bytes contents.source
+                            (encoded_is_known (no_secrets seen) old.context.declarations type layout
+                              is_laid it bytes 0 encodes (known it reads))
+                            old_known))))));
+  }
+
+  pub by_dropping_empty_store : (place : Place) (value : Operand)
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → (pointer : Pointer) × (ty : Concrete) × (layout : Layout) × ((next : Next)
+              → with_place old.context m place next ≡ next pointer ty)
+            × (layout_of old.context.declarations ty ≡ some layout)
+            × (layout.size ≡ 0)
+            × After now (normally l) (normally m))
+      → Rule skip (store place value ⨾ skip)
+  by_dropping_empty_store place value each = record {
+    runs = λ now l m h.
+        let (pointer, ty, layout, arrives, laid, empty, after) = each now l m h in
+        let finish = λ (_ : Value). pure {E = Op ⊕ Call} (normally m) in
+        let align = needed_align place layout.align in
+        let writing =
+          λ (bytes : Bytes). on_memory (RattleLanguage.MemoryOp.store pointer 0 align bytes) in
+        let found = bind (read old.context m value) (layout.encode 0) in
+        let writes = λ (bytes : Bytes). performs (writing bytes) λ _. some unit in
+        let is_write : store_action old.context m place value 0 ≡ bind found writes =
+          rw (arrives, laid, empty) in
+        hides_at refl (run_single old.context old.types (store place value) m) (
+          source_chooses_no_bits (holds_of (read old.context m value) has_nan)
+            (λ nans. run_action (store_action old.context m place value nans) >>= finish)
+            (source_needs found writes finish is_write λ bytes _.
+              source_does (writing bytes) (λ _. some unit) finish refl
+                (storing_nothing pointer align bytes (λ _. pure unit >>= finish)
+                  (hides_at refl (pure-bind unit finish) (hides_pure _ _ after)))));
+  }

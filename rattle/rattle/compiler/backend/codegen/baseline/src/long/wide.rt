@@ -1,0 +1,487 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Arithmetic with two results, and funnel shifts.
+
+ghost { from Rattle.assembler.specs.Assembler use ForEach };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, intrinsic_of, operand_of, wide_op_of };
+ghost { from Rattle.x64_backend.specs.Bounds use CanAdd };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, EmitsUsing };
+ghost { from Rattle.x64_backend.specs.Meaning use repr_from, scalar_from };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan };
+ghost { from Rattle.x64_refinement.specs.Internal.Number.Integer use bits_in };
+ghost { use Rattle.x64_refinement.specs.Internal.Wide as spec };
+ghost { from RattleLemmas.Results use OnOk };
+ghost { from std.List use map };
+
+use crate::codegen::Codegen;
+use crate::frame::{Repr, Scalar, plus};
+use crate::long::bits::long_funnel;
+use crate::long::{Long, exact_long, nth_word, on_words};
+use crate::number::integer::shift_right;
+use crate::refusal::Refusal;
+use crate::value::next;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::Source::{Mem, Reg};
+use assembler::{Address, AluOp, Condition, Width};
+use mir::{BinaryOp, Intrinsic, List, Local, Mode, Operand, WideOp};
+
+pub fn gives_two(intrinsic: &Intrinsic<'_>) -> bool
+    ensures { result ≡ spec.gives_two (intrinsic_of intrinsic.now) }
+{
+    matches!(
+        intrinsic,
+        Intrinsic::Wide(..) | Intrinsic::FunnelShl | Intrinsic::FunnelShr
+    )
+}
+
+pub fn on_two_words(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    intrinsic: &Intrinsic<'_>,
+    operands: List<'_, Operand>,
+) -> Result<(), Refusal>
+    requires { spec.gives_two (intrinsic_of intrinsic.now) ≡ true }
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.TwoWordCode plan pass.old.depth local
+              (intrinsic_of intrinsic.now)
+              (map operand_of operands)))
+    }
+{
+    match *intrinsic {
+        Intrinsic::Wide(op, _) => wide(pass, local, op, operands)?,
+        Intrinsic::FunnelShl => funnel_shift(pass, local, true, operands)?,
+        Intrinsic::FunnelShr => funnel_shift(pass, local, false, operands)?,
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn wide(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    op: WideOp,
+    mut operands: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.WideCode plan pass.old.depth local
+              (wide_op_of op)
+              (map operand_of operands)))
+    }
+{
+    let left = next(&mut operands)?;
+    let right = next(&mut operands)?;
+
+    wide_fields(pass, local, op, (left, right), operands)?;
+    pass.write_variant(local, 0)?;
+    Ok(())
+}
+
+fn wide_fields(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    op: WideOp,
+    two: (Operand, Operand),
+    more: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.WideFields plan pass.old.depth local
+              (wide_op_of op)
+              (operand_of two.0)
+              (operand_of two.1)
+              (map operand_of more)))
+    }
+{
+    let repr = pass.operand_repr(two.0)?;
+
+    match pass.as_long(repr) {
+        Some(long) => long_wide(pass, local, op, long, two, more)?,
+        None => word_wide(pass, local, op, repr.expect_scalar()?, two, more)?,
+    }
+    Ok(())
+}
+
+fn word_wide(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    op: WideOp,
+    scalar: Scalar,
+    two: (Operand, Operand),
+    more: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.WordWide plan pass.old.depth local
+              (wide_op_of op)
+              (scalar_from scalar)
+              (operand_of two.0)
+              (operand_of two.1)
+              (map operand_of more)))
+    }
+{
+    pass.load_scalar(Rax, two.0)?;
+    pass.load_scalar(Rcx, two.1)?;
+    combine_two(pass, op, scalar);
+    add_more(pass, op, scalar, more)?;
+
+    second_result(pass, overflows(op), scalar);
+    fill_from_pair(
+        pass,
+        local,
+        scalar.width(),
+        second_width(overflows(op), scalar),
+    )?;
+    Ok(())
+}
+
+fn combine_two(pass: &mut Codegen<'_>, op: WideOp, scalar: Scalar)
+    ensures { Adds pass.old pass.new (spec.CombineTwo (wide_op_of op) (scalar_from scalar)) }
+{
+    let signed = scalar.is_signed();
+
+    match op {
+        WideOp::OverflowingAdd => {
+            pass.sign_of(Rdx, Rax, signed);
+            pass.add_exactly(AluOp::Add, AluOp::Adc, signed);
+        }
+        WideOp::OverflowingSub => {
+            pass.sign_of(Rdx, Rax, signed);
+            pass.add_exactly(AluOp::Sub, AluOp::Sbb, signed);
+        }
+        WideOp::OverflowingMul | WideOp::WideningMul => pass.exact_product(signed),
+        WideOp::WideningCarrylessMul => {
+            pass.zero_extend(scalar.width());
+            pass.mask(AluOp::And, Rcx, own_bits(scalar));
+            pass.carryless_product();
+        }
+    }
+}
+
+fn add_more(
+    pass: &mut Codegen<'_>,
+    op: WideOp,
+    scalar: Scalar,
+    more: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          Emits pass.old pass.new (λ plan.
+            spec.AddMore plan (wide_op_of op) (scalar_from scalar) (map operand_of more)))
+    }
+{
+    for operand in more {
+        pass.load_scalar(Rcx, operand)?;
+        pass.add_exactly(low_adder(op), high_adder(op), scalar.is_signed());
+    }
+    Ok(())
+}
+
+fn second_result(pass: &mut Codegen<'_>, tests: bool, scalar: Scalar)
+    ensures { Adds pass.old pass.new (spec.SecondResult tests (scalar_from scalar)) }
+{
+    if tests {
+        pass.wrap_and_test(scalar);
+        pass.emit(Set(Condition::NotEqual, Rdx));
+    } else {
+        high_half(pass, scalar);
+    }
+}
+
+fn high_half(pass: &mut Codegen<'_>, scalar: Scalar)
+    ensures { Adds pass.old pass.new (spec.HighHalf (scalar_from scalar)) }
+{
+    if !matches!(scalar.width(), Width::Bits64) {
+        pass.emit(Mov(Rdx, Reg(Rax)));
+        pass.emit(ShiftImm(shift_right(scalar.is_signed()), Rdx, scalar.bits()));
+    }
+}
+
+fn fill_from_pair(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    first: Width,
+    second: Width,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new
+            (λ plan. spec.FillFromPair plan pass.old.depth local first second))
+    }
+{
+    let pair = pass.temporary(16, 8)?;
+    pass.store_pair(pair);
+    fill_field(pass, local, 0, pair, first, 1)?;
+    fill_field(pass, local, 1, plus(pair, 8), second, 1)?;
+    Ok(())
+}
+
+fn long_wide(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    op: WideOp,
+    long: Long,
+    two: (Operand, Operand),
+    more: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.LongWide plan pass.old.depth local
+              (wide_op_of op)
+              long.signed
+              (operand_of two.0)
+              (operand_of two.1)
+              (map operand_of more)))
+    }
+{
+    let exact = exact_long(pass, arithmetic_of(op), two.0, two.1)?;
+    add_more_words(pass, op, exact, more)?;
+
+    fill_field(pass, local, 0, exact, Width::Bits64, 2)?;
+    fill_second(pass, overflows(op), local, exact, long)?;
+    Ok(())
+}
+
+fn add_more_words(
+    pass: &mut Codegen<'_>,
+    op: WideOp,
+    exact: Address,
+    more: List<'_, Operand>,
+) -> Result<(), Refusal>
+    requires { CanAdd exact 32 }
+    ensures emits {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.AddMoreWords plan pass.old.depth
+              (wide_op_of op)
+              exact
+              (map operand_of more)))
+    }
+    ensures depth {
+        OnOk result (
+          (plan : Plan)
+          → Agrees plan pass.old
+          → pass.new.depth ≡ spec.depth_past pass.old.depth (map operand_of more))
+    }
+{
+    for operand in more {
+        let words = pass.widen_operand(operand)?;
+        on_words(pass, low_adder(op), high_adder(op), exact, words, 4);
+    }
+    Ok(())
+}
+
+fn fill_second(
+    pass: &mut Codegen<'_>,
+    tests: bool,
+    local: Local,
+    exact: Address,
+    long: Long,
+) -> Result<(), Refusal>
+    requires { CanAdd exact 32 }
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new
+            (λ plan. spec.FillSecond plan tests pass.old.depth local exact long.signed))
+    }
+{
+    if tests {
+        pass.wrap_long_and_test(exact, long);
+        pass.set(Condition::NotEqual);
+        let flag = pass.spill(Rax)?;
+        fill_field(pass, local, 1, flag, Width::Bits8, 1)?;
+    } else {
+        fill_field(pass, local, 1, plus(exact, 16), Width::Bits64, 2)?;
+    }
+    Ok(())
+}
+
+/// Copies a field of a local from this many words of a temporary.
+fn fill_field(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    index: u64,
+    from: Address,
+    width: Width,
+    words: u32,
+) -> Result<(), Refusal>
+    requires { words ≤ 2 × CanAdd from 16 }
+    ensures {
+        OnOk result
+          (Emits pass.old pass.new (λ plan. spec.FillField plan local index from width words))
+    }
+{
+    let (start, ty) = pass.open(Rdi, local)?;
+    let to = pass.field_address(start, ty, 0, index)?;
+
+    copy_words(pass, width, to, from, words);
+    Ok(())
+}
+
+fn copy_words(pass: &mut Codegen<'_>, width: Width, to: Address, from: Address, words: u32)
+    requires { CanAdd to (8 * words) × CanAdd from (8 * words) }
+    ensures { Adds pass.old pass.new (ForEach words (spec.CopyWord width to from)) }
+{
+    for word in 0..words {
+        copy_word(pass, width, to, from, word);
+    }
+}
+
+fn copy_word(pass: &mut Codegen<'_>, width: Width, to: Address, from: Address, word: u32)
+    requires { CanAdd to (8 * word) × CanAdd from (8 * word) }
+    ensures { Adds pass.old pass.new (spec.CopyWord width to from word) }
+{
+    pass.emit(Mov(Rax, Mem(nth_word(from, word))));
+    pass.emit(Store(width, nth_word(to, word), Rax));
+}
+
+fn funnel_shift(
+    pass: &mut Codegen<'_>,
+    local: Local,
+    to_the_left: bool,
+    operands: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.FunnelShift plan pass.old.depth local to_the_left (map operand_of operands)))
+    }
+{
+    funnel_value(pass, to_the_left, operands)?;
+    pass.store_long(local)?;
+    Ok(())
+}
+
+/// Leaves the result in `rdx:rax`.
+pub fn funnel_value(
+    pass: &mut Codegen<'_>,
+    to_the_left: bool,
+    mut operands: List<'_, Operand>,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.FunnelValue plan pass.old.depth to_the_left (map operand_of operands)))
+    }
+{
+    let high = next(&mut operands)?;
+    let low = next(&mut operands)?;
+    let amount = next(&mut operands)?;
+
+    pass.expect_number(pass.operand_repr(amount)?)?;
+    pass.word_of(Rcx, amount, 0)?;
+    funnel_as(pass, pass.operand_repr(high)?, to_the_left, high, low)?;
+    Ok(())
+}
+
+fn funnel_as(
+    pass: &mut Codegen<'_>,
+    repr: Repr,
+    to_the_left: bool,
+    high: Operand,
+    low: Operand,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.FunnelAs plan
+              (repr_from repr)
+              pass.old.depth to_the_left
+              (operand_of high)
+              (operand_of low)))
+    }
+{
+    match repr {
+        Repr::Scalar(scalar) => {
+            pass.load_scalar(Rdx, high)?;
+            pass.load_scalar(Rax, low)?;
+            pass.funnel(to_the_left, scalar);
+            pass.extend(scalar);
+        }
+        Repr::Unit | Repr::Fixed(..) | Repr::Open(_) => {
+            pass.expect_long(repr)?;
+            funnel_pairs(pass, to_the_left, high, low)?;
+        }
+    }
+    Ok(())
+}
+
+fn funnel_pairs(
+    pass: &mut Codegen<'_>,
+    to_the_left: bool,
+    high: Operand,
+    low: Operand,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.FunnelPairs plan pass.old.depth to_the_left (operand_of high) (operand_of low)))
+    }
+{
+    let both = pass.widen_operand(low)?;
+    pass.write(plus(both, 16), high)?;
+    long_funnel(pass, to_the_left, both)?;
+    Ok(())
+}
+
+fn overflows(op: WideOp) -> bool
+    ensures { result ≡ spec.overflows (wide_op_of op) }
+{
+    !matches!(op, WideOp::WideningMul | WideOp::WideningCarrylessMul)
+}
+
+fn low_adder(op: WideOp) -> AluOp
+    ensures { result ≡ spec.low_adder (wide_op_of op) }
+{
+    if let WideOp::OverflowingSub = op {
+        AluOp::Sub
+    } else {
+        AluOp::Add
+    }
+}
+
+fn high_adder(op: WideOp) -> AluOp
+    ensures { result ≡ spec.high_adder (wide_op_of op) }
+{
+    if let WideOp::OverflowingSub = op {
+        AluOp::Sbb
+    } else {
+        AluOp::Adc
+    }
+}
+
+fn arithmetic_of(op: WideOp) -> BinaryOp
+    ensures { binary_op_of result ≡ spec.arithmetic_of (wide_op_of op) }
+{
+    match op {
+        WideOp::OverflowingAdd => BinaryOp::Add(Mode::Strict),
+        WideOp::OverflowingSub => BinaryOp::Sub(Mode::Strict),
+        WideOp::OverflowingMul | WideOp::WideningMul => BinaryOp::Mul(Mode::Strict),
+        WideOp::WideningCarrylessMul => BinaryOp::CarrylessMul,
+    }
+}
+
+fn second_width(tests: bool, scalar: Scalar) -> Width
+    ensures { result ≡ spec.second_width tests (scalar_from scalar) }
+{
+    if tests { Width::Bits8 } else { scalar.width() }
+}
+
+fn own_bits(scalar: Scalar) -> u64
+    ensures { result ≡ 2 ^ bits_in (scalar_from scalar) - 1 }
+{
+    match scalar.width() {
+        Width::Bits8 => 0xFF,
+        Width::Bits16 => 0xFFFF,
+        Width::Bits32 => 0xFFFF_FFFF,
+        Width::Bits64 => u64::MAX,
+    }
+}

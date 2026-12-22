@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The toy Linux can answer with no setback any call that can't hang, so fair and quiet runs exist.
+mod Quiet {𝓁} where
+from Prim.Native.Nat use min, suc, zero, ℕ
+from Prim.Native.String use String
+from RattleContractsTests.Support.CallNames use are_same
+from RattleContractsTests.Support.Files use hangs_at, sets_back_at
+from RattleDenotation.Platform use Event, Footprint, SystemCall, SystemRequest
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind, find
+from RattleLanguage.Target use Target, bits32, bits64, signed_word
+from RattleLanguage.Value use Pointer, Value, fits, int, ptr
+from RattleMachineTests.Linux use counts, fallible, linux, rows, same_name, transfer
+from RattleSep.Proofs.OrdinaryRuns use FitsBuffers, HasQuietAnswers, bare_reply
+from RattleTriples.Outside use Outside
+from native.Bool use leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub EachRow : (String → SystemCall → Type 0) → List (String × SystemCall) → Type 0
+EachRow _ [] = Unit {0}
+EachRow Holds (first ∷ rest) = Holds first.0 first.1 × EachRow Holds rest
+
+pub of_any_row :
+    (Holds : String → SystemCall → Type 0) (name : String) (row : SystemCall)
+    (table : List (String × SystemCall))
+    → EachRow Holds table
+    → bind (find (λ (it : String × SystemCall). same_name it.0 name) table) (λ it. some it.1)
+      ≡ some row
+    → Holds name row
+of_any_row _ _ row [] _ found = absurd (none-ne-some row found)
+of_any_row Holds name row (first ∷ rest) each found =
+    by_key (of_any_row Holds name row rest each.1) (same_name first.0 name) refl found
+  where
+    by_key :
+        (bind (find (λ (it : String × SystemCall). same_name it.0 name) rest) (λ it. some it.1)
+            ≡ some row
+          → Holds name row)
+        → (is_first : Bool) → same_name first.0 name ≡ is_first
+        → bind
+            (cond is_first
+              (some first)
+              (find (λ (it : String × SystemCall). same_name it.0 name) rest))
+            (λ it. some it.1)
+          ≡ some row
+        → Holds name row
+    by_key in_rest false _ later = in_rest later
+    by_key _ true key here =
+        let same : first.0 ≡ name = are_same first.0 name key in
+        subst (Holds name) (some-injective _ _ here) (subst (λ n. Holds n first.1) same each.0)
+
+none_is_least : (n : ℕ) → leb 0 n ≡ true
+none_is_least _ = grind
+
+small_results_fit : (target : Target)
+    → (fits (signed_word target) (pos 0) ≡ true) × (fits (signed_word target) (pos 1) ≡ true)
+small_results_fit target =
+    elim target.pointer_size
+      as (λ size.
+        let ty = signed_word (record target { pointer_size = size }) in
+        (fits ty (pos 0) ≡ true) × (fits ty (pos 1) ≡ true)) [
+          | bits32 ↦ (refl, refl)
+          | bits64 ↦ (refl, refl)
+        ]
+
+mod _ (program : Program) (any_outside : Outside) (is_idle input_ends : ℕ → Bool) where
+  abbrev outside : Outside
+  outside = record any_outside { may_hang = hangs_at is_idle; sets_back = sets_back_at input_ends }
+
+  abbrev IsQuiet : (header list : Bytes) (name : String) → SystemCall → Type 0
+  IsQuiet header list name row =
+      (operands : List Value) (it : Footprint) (sent : List (List ℕ)) (trace : List Event)
+      → row.footprint header list operands ≡ some it
+      → FitsBuffers it.sent sent
+      → let request : SystemRequest = record {
+        name = name;
+        arguments = it.arguments;
+        sent = sent;
+      } in
+        outside.may_hang request ≡ false
+        → (result : ℤ) × (fits (signed_word program.declarations.target) result ≡ true)
+          × (row.allows trace (bare_reply request result) ≡ true)
+          × (outside.sets_back (bare_reply request result) ≡ false)
+
+  first_size : (sent : List (List ℕ)) (size : ℕ)
+      → std.List.map (λ (it : List ℕ). length it) sent ≡ [ size ]
+      → length (get_or sent 0 []) ≡ size
+  first_size [] _ sizes = ap (λ (all : List ℕ). get_or all 0 0) sizes
+  first_size (_ ∷ _) _ sizes = ap (λ (all : List ℕ). get_or all 0 0) sizes
+
+  abbrev WritesQuietly : (sent : List (List ℕ)) → Footprint → Type 0
+  WritesQuietly sent it =
+      FitsBuffers it.sent sent
+      → let request : SystemRequest = record {
+        name = "write";
+        arguments = it.arguments;
+        sent = sent;
+      } in
+        outside.may_hang request ≡ false
+        → (count : ℕ) × (fits (signed_word program.declarations.target) (pos count) ≡ true)
+          × (counts sent count ≡ true)
+          × (outside.sets_back (bare_reply request (pos count)) ≡ false)
+
+  -- A write sends one byte, if it has any.
+  one_byte : (sent : List (List ℕ)) (file : ℕ) (p : Pointer) (size : ℕ)
+      → WritesQuietly sent (record {
+        arguments = [ file, size ];
+        sent = [ record { start = p; size = size } ];
+        filled = [];
+      })
+  one_byte _ _ _ zero _ _ =
+      (0, (small_results_fit program.declarations.target).0, none_is_least _, refl)
+  one_byte sent _ _ (suc size) sizes _ =
+      let one_fits : leb 1 (min (suc size) 0x7ffff000) ≡ true = grind in
+      (1, (small_results_fit program.declarations.target).1,
+        ap (λ n. leb 1 (min n 0x7ffff000)) (first_size sent (suc size) sizes) ∙ one_fits, refl)
+
+  writes : (header list : Bytes)
+      → IsQuiet header list "write" (fallible (transfer true) λ _ event. counts event.request.sent)
+  writes _ _ [ int _ (pos file), ptr p, int _ (pos size) ] _ sent _ found sizes prompt =
+      let it =
+        subst (WritesQuietly sent) (some-injective _ _ found) (one_byte sent file p size) sizes
+          prompt in
+      (pos it.0, it.1, it.2, it.3)
+  writes _ _ _ it _ _ found _ _ = absurd (none-ne-some it found)
+
+  each_is_quiet : (header list : Bytes) → EachRow (IsQuiet header list) rows
+  each_is_quiet header list =
+      let zero_fits = (small_results_fit program.declarations.target).0 in
+      (λ _ _ _ _ _ _ _. (pos 0, zero_fits, refl, refl), (writes header list,
+        (λ _ _ _ _ _ _ (clash : true ≡ false). absurd (cc only clash),
+        (λ _ _ _ _ _ _ (clash : true ≡ false). absurd (cc only clash),
+        (λ _ _ _ _ _ _ (clash : true ≡ false). absurd (cc only clash), tt)))))
+
+  pub linux_answers :
+      HasQuietAnswers
+        (record program { system_calls = linux })
+        (record any_outside { may_hang = hangs_at is_idle; sets_back = sets_back_at input_ends })
+  linux_answers header list name operands row it sent trace found =
+      of_any_row (IsQuiet header list) name row rows (each_is_quiet header list) found operands it
+        sent trace

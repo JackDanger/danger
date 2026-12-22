@@ -1,0 +1,764 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mapping and unmapping pages, for MIR or for a thread yet to start.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Operations use plain
+from RattleFunction.Agreement use Encodes, has_byte, is_real
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use low
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Options use all, any, bind, is_some
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance
+from RattleMachine.History use Access, History, record_access
+from RattleMachine.World use World, access_at
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, ThreadId, allocate, block_id, deallocate, has_address, is_clear_of,
+    is_stack, is_thread_local, new_block, pages, perform_memory, pointer_into, stack
+from RattleMemory.Result use Result, assume, done, impossible, ◌>>=◌
+from RattleThreads.Buffers use Buffered, Store, assigned
+from RattleThreads.Build use ArePages, Build, Region, pages_under, setting_of
+from RattleThreads.Kernel use whole_pages
+from RattleThreads.Proofs.Protocol use Reserve, fresh
+from RattleThreads.Proofs.Sharing.Births use
+    Birth, Death, Loss, birth_becomes, core_after_loss, core_born, loss_becomes, others_after_birth,
+    others_after_loss, replaced_here, settled_after_birth, settled_after_loss
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, Replaces, append_replaces, becomes_itself, becomes_then, block_at, block_cases,
+    block_found_at, block_past, clear_of_holes, set_replaces
+from RattleThreads.Proofs.Sharing.Cutting use Cutting, cutting_found, cutting_is_possible
+from RattleThreads.Proofs.Sharing.Effect use is_cut, may_manage
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Global, Others, Present, Shared, ghost_of, global_of, shared_with, writes_to
+from RattleThreads.Proofs.Sharing.Recorded use
+    Notes, PlainOutcome, core_recorded, others_recorded, plain_is_noted, plain_outcome, recorded,
+    recorded_writes
+from RattleThreads.Proofs.Sharing.Regions use
+    AreFree, HasLeft, LeavesKept, block_is_owned, core_granted, core_revoked, free_is_nobodys,
+    grant_spares, granted, rehoused_becomes, rehoused_others, rehoused_present, rehoused_settled,
+    revoked
+from RattleThreads.Proofs.Sharing.Space use
+    LiesAs, in_whole_pages, is_backed, lies_as, owns_own_stack, pages_of, pages_owner,
+    region_bounds, spare_of
+from RattleThreads.Proofs.Sharing.Sync use
+    Away, HasMade, acquire, acquire_holding, assigned_cases, assigned_elsewhere, assigned_here,
+    core_released, others_released, release, released, same_settled, whole_write
+from RattleThreads.Proofs.SharingLaws use
+    Agrees, AreFreePages, IsDefined, Local, OnceMapped, OnceRenewed, Performs, Whole, cache_of,
+    with_local, with_pages, without_pages
+from RattleThreads.Runs use is_buffered
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub still_assigned : {A : Type 0} (table : ThreadId → Option A) (id other : ThreadId) (region : A)
+    → assigned table id none other ≡ some region
+    → ¬ (other ≡ id) × (table other ≡ some region)
+still_assigned table id other region found = elim (assigned_cases table id none other) [
+  | inl (_, gone) ↦ absurd (none-ne-some region (sym gone ∙ found))
+  | inr (differs, same) ↦ (differs, sym same ∙ found)
+]
+
+all_from_each : (test : Block → Bool) (memory : Memory)
+    → ((index : ℕ) (it : Block) → get_elem? memory index ≡ some it → test it ≡ true)
+    → all test memory ≡ true
+all_from_each _ [] _ = refl
+all_from_each test (first ∷ rest) each =
+    ap₂ ◌&&◌ (each 0 first refl) (all_from_each test rest λ index. each (suc index))
+
+stays_on_page : (start size address neighbor : ℕ)
+    → start % 4096 ≡ 0
+    → neighbor / 4096 ≡ address / 4096
+    → in_range (whole_pages (range start size)) address ≡ true
+    → in_range (whole_pages (range start size)) neighbor ≡ true
+stays_on_page start size address neighbor aligned same_page inside =
+    let bounds : start ≤ address × address < start + (size + 4095) / 4096 * 4096 =
+      grind_qf only inside in
+    let low : start ≤ neighbor = omega (aligned, same_page, bounds.0) in
+    let high : neighbor < start + (size + 4095) / 4096 * 4096 =
+      omega (aligned, same_page, bounds.1) in
+    grind_qf only (low, high)
+
+clear_from_each : (new : Range) (old : Block)
+    → ((address : ℕ) → in_range new address ≡ true → ¬ (has_address old address ≡ true))
+    → is_clear_of new old ≡ true
+clear_from_each new old each =
+    by_test (old.live && overlap old.addresses new)
+      (λ near. rw near (
+        all_below_of_forall new.size (λ i. not (has_address old (new.start + i)))
+          λ i inside.
+            by_test (has_address old (new.start + i))
+              (λ has. absurd (each (new.start + i) (grind_qf only inside) has)) (ap not)))
+      λ apart. rw apart
+
+-- What a successful `deallocate` has found.
+pub record Freeing (memory : Memory) (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+    (after : Memory) : Type 0 where
+  pub block : BlockId
+  pub has_block : block_id pointer ≡ some block
+  pub is_live : (block_at memory block).live ≡ true
+  pub has_kind : may_free (block_at memory block).kind ≡ true
+  pub has_addresses : (block_at memory block).addresses ≡ range pointer.address size
+  pub replaces : Replaces memory block (record (block_at memory block) { live = false }) after
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool) where
+  abbrev pub deallocating : Result (Unit {0} × Memory)
+  deallocating = deallocate memory pointer size may_free >>= λ changed. done (tt, changed)
+
+  pub freeing_is_possible : ¬ (deallocating ≡ impossible)
+  freeing_is_possible never = grind_qf only never
+
+  pub freeing_found : (after : Memory)
+      → deallocating ≡ done (tt, after)
+      → Freeing memory pointer size may_free after
+  freeing_found after went =
+      let named : (block : BlockId) × (block_id pointer ≡ some block) = grind_qf only went in
+      elim (block_cases memory named.0) [
+        | inr (missing, _, _) ↦ absurd (grind_qf only (went, named.1, missing))
+        | inl (found, inside) ↦
+            let it = block_at memory named.0 in
+            let parts : (it.live ≡ true)
+                × (may_free it.kind ≡ true)
+                × (it.addresses.start ≡ pointer.address)
+                × (it.addresses.size ≡ size)
+                × (set memory named.0 (record it { live = false }) ≡ after) =
+              grind_qf only (went, named.1, found) in
+            record {
+              block = named.0;
+              has_block = named.1;
+              is_live = parts.0;
+              has_kind = parts.1;
+              has_addresses = ap₂ range parts.2 parts.3;
+              replaces =
+                  subst (Replaces memory named.0 (record it { live = false })) parts.4
+                    (set_replaces memory named.0 _ inside);
+            }
+      ]
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor)
+    (core : Core build g) where
+  low_has_byte : (block : BlockId) (address : ℕ)
+      → has_address (block_at g.memory block) address ≡ true
+      → address < 2 ^ 63
+      → has_byte address (block_at g.memory block) ≡ true
+  low_has_byte block _ has low =
+      by_test (is_real (block_at g.memory block)) (λ real. ap₂ ◌&&◌ real has)
+        λ hidden.
+          let live : (block_at g.memory block).live ≡ true = grind_qf only has in
+          let is_kind : (block_at g.memory block).kind ≡ stack =
+            grind_qf only (hidden, live, core.space.sane block) in
+          let lies = lies_as core.space block is_kind live in
+          absurd (
+            grind_qf only
+              (hidden, has, low, lies.3, (region_bounds core.space lies.0 lies.1 lies.2).has_stack))
+
+  pub allocate_succeeds : (new : Block) (align : ℕ)
+      → 0 < new.addresses.start
+      → new.addresses.start % align ≡ 0
+      → end_of new.addresses < 2 ^ 63
+      → ((block : BlockId) (address : ℕ)
+          → in_range new.addresses address ≡ true
+          → ¬ (has_byte address (block_at g.memory block) ≡ true))
+      → allocate x86_64 new align g.memory
+        ≡ done (pointer_into (length g.memory) new.addresses.start, g.memory ++ [ new ])
+  allocate_succeeds new align positive aligned low clear =
+      let test = is_clear_of new.addresses in
+      let each : (block : BlockId) → test (block_at g.memory block) ≡ true = λ block.
+        clear_from_each new.addresses (block_at g.memory block) λ address inside has.
+          clear block address inside
+            (low_has_byte block address has (grind_qf only (inside, low))) in
+      let apart =
+        all_from_each test g.memory
+          λ block _ found. sym (ap test (block_found_at g.memory block found)) ∙ each block in
+      let placed : ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0 ≡ true =
+        rw aligned (grind_qf only positive) in
+      let in_space : ltb (end_of new.addresses) (address_space x86_64) ≡ true = grind_qf only low in
+      λ i. assume (placed i) >>= λ _. assume (in_space i) >>= λ _. assume (apart i) >>= λ _.
+      done (pointer_into (length g.memory) new.addresses.start, g.memory ++ [ new ])
+
+  -- The thread frees a block that isn't on its stack.
+  mod _ (id : ThreadId) (region : Region) (pointer : Pointer) (size : ℕ)
+      (may_free : BlockKind → Bool) (after : Memory) (history : History)
+      (freeing : Freeing g.memory pointer size may_free after) where
+    abbrev pub before_freeing : Global processor
+    before_freeing =
+        recorded build g id (whole_write freeing.block (range pointer.address size)) history
+
+    pub frees_block :
+        g.chart.regions id ≡ some region
+        → Notes id (access_at pointer size true false) g.history history
+        → may_manage build id region (block_at g.memory freeing.block) ≡ true
+        → g.real.buffers id ≡ []
+        → Core build before_freeing
+          × ((locals : ThreadId → Option (Local processor))
+              → Others build g locals id
+              → Others build before_freeing locals id)
+          × Death build before_freeing id region freeing.block after
+    frees_block has_region notes mine drained =
+        let new = whole_write freeing.block (range pointer.address size) in
+        let went : record_access id new g.history ≡ done history =
+          subst
+            (λ found.
+              Notes id (bind found λ block. some (whole_write block (range pointer.address size)))
+                g.history history)
+            freeing.has_block notes in
+        (core_recorded build g id new history region core has_region went refl
+            λ _ _ _. grind_qf only (mine, core.space.sane freeing.block),
+          others_recorded build g id new history region core has_region went,
+          record {
+            replaces = freeing.replaces;
+            has_region = has_region;
+            is_mine = mine;
+            is_held = λ address has.
+                let inside : in_range (block_at g.memory freeing.block).addresses address ≡ true =
+                  grind_qf only has in
+                recorded_writes build g id new history address refl
+                  (sym (λ i. in_range (freeing.has_addresses i) address) ∙ inside);
+            is_drained = inr drained;
+          })
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor)
+    (locals : ThreadId → Option (Local processor)) (id : ThreadId) (region : Region)
+    (spare : Option Reserve) (away : Away build g locals id region spare) where
+  pub only_write : (new : Access) (history : History) (block : BlockId) (address : ℕ)
+      → writes_to ((recorded build g id new history).held id) block address ≡ true
+      → (block ≡ new.location.block) × (in_range new.location.addresses address ≡ true)
+  only_write new _ block address wrote =
+      let alone : writes_to [ new ] block address ≡ true =
+        sym (
+          ap (λ list. writes_to list block address)
+            (assigned_here g.held id (new ∷ g.held id) ∙ λ i. new ∷ away.holds_nothing i))
+        ∙ wrote in
+      grind_qf only alone
+
+  mod _ (size start : ℕ) (free : AreFree build g.mapped (range start (max 1 size))) where
+    abbrev pub new_pages : Block
+    new_pages = new_block pages (range start size) λ _. byte 0 no_provenance
+
+    fits_user_space : start + size + 4096 ≤ 2 ^ 47
+    fits_user_space =
+        let enough : size ≤ (max 1 size + 4095) / 4096 * 4096 = omega in omega (free.2, enough)
+
+    in_mapping : (address : ℕ)
+        → in_range (range start size) address ≡ true
+        → in_range (whole_pages (range start (max 1 size))) address ≡ true
+    in_mapping address inside =
+        in_whole_pages (range start (max 1 size)) address (grind_qf only inside)
+
+    on_mapped_page : (address neighbor : ℕ)
+        → in_range (range start size) address ≡ true
+        → neighbor / 4096 ≡ address / 4096
+        → in_range (whole_pages (range start (max 1 size))) neighbor ≡ true
+    on_mapped_page address neighbor inside same_page =
+        stays_on_page start (max 1 size) address neighbor free.0 same_page
+          (in_mapping address inside)
+
+    pages_are_clear : (block : BlockId) (address : ℕ)
+        → in_range (range start size) address ≡ true
+        → ¬ (has_byte address (block_at g.memory block) ≡ true)
+    pages_are_clear block address inside has =
+        block_is_owned build away.core.space block address has (
+          free_is_nobodys build g away.core (range start (max 1 size)) free address
+            (in_mapping address inside))
+
+    pub mapping_succeeds :
+        perform_memory x86_64 (map_pages size) (some start) g.memory
+        ≡ done (some (pointer_into (length g.memory) start), g.memory ++ [ new_pages ])
+    mapping_succeeds =
+        ap
+          (λ (result : Result (Pointer × Memory)).
+            ◌>>=◌ {B = Option Pointer × Memory} result λ it. done (some it.0, it.1))
+          (allocate_succeeds build g away.core new_pages 4096 (omega free.1) free.0
+            (omega fits_user_space) pages_are_clear)
+
+    pub pages_are_real : is_real new_pages ≡ true
+    pages_are_real = grind_qf only (free.1, fits_user_space)
+
+    abbrev pub with_grant : Global processor
+    with_grant =
+        granted build g (range start (max 1 size)) (pages_of (length g.memory)) g.chart.spares
+
+    abbrev pub while_mapping : History → Global processor
+    while_mapping history =
+        record (recorded build with_grant id (whole_write (length g.memory) (range start size))
+          history) { memory = g.memory ++ [ new_pages ] }
+
+    abbrev pub after_mapping : History → Global processor
+    after_mapping history = released build (while_mapping history) id
+
+    pub away_maps : (history : History)
+        → record_access id (whole_write (length g.memory) (range start size)) g.history
+          ≡ done history
+        → Away build (after_mapping history) locals id region spare
+          × Becomes
+              (setting_of build region)
+              g.memory g.flat
+              (g.memory ++ [ new_pages ])
+              with_grant.flat
+          × HasMade build
+              (while_mapping history)
+              locals id region spare
+              (length g.memory)
+              (range start size)
+    away_maps history went =
+        let part = range start (max 1 size) in
+        let block = length g.memory in
+        let after = g.memory ++ [ new_pages ] in
+        let new = whole_write block (range start size) in
+        let has_region = away.settled.has_region in
+        let same_bytes = grant_spares build g away.core part free in
+        let granted_core =
+          core_granted build g away.core part (pages_of block) g.chart.spares free (λ _ _. refl)
+            (λ _ _ had. inl had) λ _ _ _ ended _. (ended, refl) in
+        let noted = recorded build with_grant id new history in
+        let noted_core =
+          core_recorded build with_grant id new history region granted_core has_region went refl
+            λ _ _ _ i. (block_past g.memory block omega i).writable in
+        let inside : (address : ℕ)
+            → has_byte address new_pages ≡ true
+            → in_range (range start size) address ≡ true =
+          λ _ has. grind_qf only has in
+        let birth : Birth build noted id region block after new_pages = record {
+          replaces = append_replaces g.memory new_pages;
+          is_fresh = omega;
+          has_region = has_region;
+          is_mine = refl;
+          is_live = refl;
+          sane = ap (λ test. test || false) pages_are_real;
+          lies = λ address neighbor within _ same_page.
+              ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
+                (on_mapped_page address neighbor within same_page);
+          keeps_page = λ neighbor _ same_page.
+              ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
+                (stays_on_page start (max 1 size) start neighbor free.0 same_page
+                  (in_whole_pages part start (grind_qf only tt)));
+          is_clear = λ other address has. pages_are_clear other address (inside address has);
+          bytes = λ address has.
+              inl
+                (recorded_writes build with_grant id new history address refl (inside address has));
+        } in
+        let born = record noted { memory = after } in
+        let born_core = core_born build noted noted_core id region block after new_pages birth in
+        let born_others =
+          others_after_birth build noted noted_core id region block after new_pages birth locals (
+            others_recorded build with_grant id new history region granted_core has_region went
+              locals
+              (rehoused_others build g with_grant away.core.space same_bytes locals id
+                (λ _ _ _. (refl, refl)) away.others)) in
+        let born_settled =
+          settled_after_birth build noted noted_core id region block after new_pages birth spare (
+            same_settled build with_grant noted (
+              rehoused_settled build g with_grant away.core.space same_bytes id region spare spare
+                refl away.settled.has_spare away.settled)) in
+        (record {
+          core = core_released build born id born_core λ other address has wrote.
+              let is_new : block_at after other ≡ new_pages =
+                ap (block_at after) (only_write new history other address wrote).0
+                ∙ replaced_here birth.replaces in
+              subst
+                (λ (it : Block).
+                  Encodes ((cache_of build).Describes g.tables) after (it.contents address)
+                    (with_grant.flat address))
+                (sym is_new)
+                (ap (λ test. cond test 0 (g.flat address))
+                    (in_mapping address
+                      (inside address (sym (ap (has_byte address) is_new) ∙ has))),
+                  tt);
+          others = others_released build born id born_core locals region has_region born_others;
+          settled = same_settled build born (after_mapping history) born_settled;
+          holds_nothing = assigned_here born.held id [];
+        },
+          becomes_then (setting_of build region)
+            (rehoused_becomes build g with_grant away.core.space same_bytes id region has_region
+              g.memory g.flat
+              (becomes_itself (setting_of build region) g.memory g.flat g.flat λ _ _. refl))
+            (owns_own_stack away.core.space id region has_region)
+            (birth_becomes build noted noted_core id region block after new_pages birth refl
+              (setting_of build region)),
+          record {
+            core = born_core;
+            others = born_others;
+            settled = born_settled;
+            contents = new_pages.contents;
+            is_new = replaced_here birth.replaces;
+            is_low = omega (free.1, fits_user_space);
+            is_aligned = free.0;
+            holds = assigned_here g.held id (new ∷ g.held id) ∙ λ i. new ∷ away.holds_nothing i;
+          })
+
+  mod _ (pointer : Pointer) (size : ℕ) (after : Memory)
+      (cutting : Cutting g.memory pointer size after) where
+    abbrev pub hole : Range
+    hole = range pointer.address size
+
+    abbrev mapping : Block
+    mapping = block_at g.memory cutting.block
+
+    abbrev cut : Block
+    cut = record mapping {
+      holes = hole ∷ mapping.holes;
+      live = mapping.live && ltb size mapping.addresses.size;
+    }
+
+    mapping_lies :
+        LiesAs build g.chart cutting.block mapping.addresses mapping.holes mapping.writable pages
+    mapping_lies = lies_as away.core.space cutting.block cutting.is_mapping cutting.is_live
+
+    pub hole_is_owned : (address : ℕ)
+        → in_range (whole_pages hole) address ≡ true
+        → g.chart.owner address ≡ pages_of cutting.block
+    hole_is_owned address inside =
+        let first = address / 4096 * 4096 in
+        let bounds : pointer.address ≤ address
+            × address < pointer.address + (size + 4095) / 4096 * 4096 =
+          grind_qf only inside in
+        let low : pointer.address ≤ first = omega (cutting.is_aligned, bounds.0) in
+        let high : first < pointer.address + size = omega (cutting.is_aligned, bounds.1) in
+        let in_hole : in_range hole first ≡ true = grind_qf only (low, high) in
+        mapping_lies first address (grind_qf only (low, high, cutting.is_within))
+          (clear_of_holes mapping.holes hole first cutting.is_whole in_hole) omega
+
+    cut_has_left : HasLeft (in_range (whole_pages hole)) cut
+    cut_has_left _ _ (inr (is_empty, _)) _ inside =
+        let is_zero : size ≡ 0 = grind_qf only (is_empty, cutting.is_within) in
+        grind_qf only (is_zero, inside)
+    cut_has_left address neighbor (inl has) same_page inside =
+        let bounds : pointer.address ≤ address
+            × address < pointer.address + (size + 4095) / 4096 * 4096 =
+          grind_qf only (
+            stays_on_page pointer.address size neighbor address cutting.is_aligned (sym same_page)
+              inside) in
+        let kept : pointer.address + size ≤ address × address < end_of mapping.addresses =
+          grind_qf only (has, bounds.0) in
+        elim cutting.ends_a_page [
+          | inl whole ↦ omega (whole, bounds.1, kept.0)
+          | inr last ↦ omega (last, kept.0, kept.1)
+        ]
+
+    not_in_hole : (address : ℕ) → has_byte address cut ≡ true → ¬ (in_range hole address ≡ true)
+    not_in_hole _ has inside = grind_qf only (has, inside)
+
+    is_writable_mapping : mapping.writable ≡ true
+    is_writable_mapping = grind_qf only (cutting.is_mapping, away.core.space.sane cutting.block)
+
+    abbrev pub holding_hole : History → Buffered → Global processor
+    holding_hole history real =
+        record (recorded build g id (whole_write cutting.block hole) history) { real = real }
+
+    abbrev pub HasLanded : Buffered → Type 0
+    HasLanded real =
+        (address : ℕ) → in_range hole address ≡ true → is_buffered real id address ≡ false
+
+    pub holds_hole : (history : History)
+        → Notes id (access_at pointer size true false) g.history history
+        → Core build (holding_hole history g.real)
+          × Others build (holding_hole history g.real) locals id
+    holds_hole history notes =
+        let has_region = away.settled.has_region in
+        let new = whole_write cutting.block hole in
+        let went : record_access id new g.history ≡ done history =
+          subst (λ found. Notes id (bind found λ it. some (whole_write it hole)) g.history history)
+            cutting.has_block notes in
+        (core_recorded build g id new history region away.core has_region went refl
+            λ _ _ _. is_writable_mapping,
+          others_recorded build g id new history region away.core has_region went locals
+            away.others)
+
+    loses_hole : (history : History) (real : Buffered)
+        → HasLanded real
+        → Loss build (holding_hole history real) id region cutting.block after
+    loses_hole history _ landed = record {
+      holes = cut.holes;
+      live = cut.live;
+      replaces = cutting.replaces;
+      change = is_cut hole (ltb size mapping.addresses.size) refl cutting.is_mapping;
+      has_region = away.settled.has_region;
+      is_mine = λ i. may_manage build id region (record mapping { kind = cutting.is_mapping i });
+      sane =
+          grind_qf only (cutting.is_mapping, cutting.is_live, away.core.space.sane cutting.block);
+      lies = λ _.
+          subst (LiesAs build g.chart cutting.block mapping.addresses cut.holes mapping.writable)
+            (sym cutting.is_mapping)
+            λ address neighbor inside is_there.
+              mapping_lies address neighbor inside (grind_qf only is_there);
+      fewer = λ _ has. grind_qf only has;
+      is_held = λ address had.
+          by_test (in_range hole address)
+            (λ inside.
+              inr
+                (recorded_writes build g id (whole_write cutting.block hole) history address refl
+                    inside,
+                  inr (landed address inside)))
+            λ outside. inl (grind_qf only (had, outside, cutting.is_within));
+    }
+
+    abbrev pub after_unmapping : History → Buffered → (removes : Bool) → Global processor
+    after_unmapping history real removes =
+        revoked build (released build (record (holding_hole history real) { memory = after }) id)
+          hole removes g.chart.regions g.chart.spares
+
+    pub away_unmaps : (history : History) (real : Buffered) (removes : Bool)
+        → Core build (holding_hole history real)
+          × Others build (holding_hole history real) locals id
+        → HasLanded real
+        → Away build (after_unmapping history real removes) locals id region spare
+          × Becomes (setting_of build region) g.memory g.flat after g.flat
+    away_unmaps history real removes (noted_core, noted_others) landed =
+        let block = cutting.block in
+        let has_region = away.settled.has_region in
+        let new = whole_write block hole in
+        let noted = holding_hole history real in
+        let loss = loses_hole history real landed in
+        let dead = record noted { memory = after } in
+        let dead_core = core_after_loss build noted noted_core id region block after loss in
+        let is_rest : (other : BlockId) → other ≡ block → block_at after other ≡ cut =
+          λ _ same. ap (block_at after) same ∙ replaced_here cutting.replaces in
+        let quiet = released build dead id in
+        let quiet_core = core_released build dead id dead_core λ other address has wrote.
+          let there = only_write new history other address wrote in
+          absurd (
+            not_in_hole address (sym (ap (has_byte address) (is_rest other there.0)) ∙ has)
+              there.1) in
+        let last = after_unmapping history real removes in
+        (record {
+          core =
+              core_revoked build quiet quiet_core hole removes (pages_of block) g.chart.regions
+                g.chart.spares hole_is_owned
+                (λ never. grind_qf only never, λ never. grind_qf only never)
+                (λ other same.
+                  subst (HasLeft (in_range (whole_pages hole)))
+                    (sym (is_rest other (grind_qf only same))) cut_has_left)
+                (λ _ _ had. (had, λ never. grind_qf only never))
+                (λ _ _ had. (had, λ never. grind_qf only never)) (λ _ _ had. inl had)
+                (λ _ _ _ never. absurd (grind_qf only never)) λ _ _ _ ended _. (ended, refl);
+          others =
+              rehoused_others build quiet last quiet_core.space (λ _ _. refl) locals id
+                (λ _ _ _. (refl, refl))
+                (others_released build dead id dead_core locals region has_region (
+                  others_after_loss build noted noted_core id region block after loss locals
+                    noted_others));
+          settled =
+              rehoused_settled build quiet last quiet_core.space (λ _ _. refl) id region spare spare
+                refl away.settled.has_spare
+                (same_settled build dead quiet (
+                  settled_after_loss build noted noted_core id region block after loss
+                    (ap is_thread_local cutting.is_mapping) spare
+                    (same_settled build g noted away.settled)));
+          holds_nothing = assigned_here dead.held id [];
+        },
+          loss_becomes build noted noted_core id region block after loss
+            (ap is_stack cutting.is_mapping) (setting_of build region))
+
+-- ## The laws
+
+mod _ {processor : Processor} (build : Build processor) (whole : Whole processor) (id : ThreadId)
+    (own : Local processor) (shared : Shared build whole)
+    (is_local : whole.locals id ≡ some own) where
+  abbrev g : Global processor
+  g = global_of whole shared.ghost
+
+  mine : Present build g id own
+  mine = shared.present id own is_local
+
+  others : Others build g whole.locals id
+  others other theirs _ = shared.present other theirs
+
+  pub has_regions : (part : Range) (address : ℕ)
+      → ((it : Reserve) × (own.spare ≡ some it) × (it.pages ≡ part))
+        ⊎ ((part ≡ pages_under build own.region) × ¬ (id ≡ 0))
+      → in_range (whole_pages part) address ≡ true
+      → whole.mapped address ≡ true
+  has_regions part address (inl (it, is_spare, same)) inside =
+      sym (
+        ap (is_backed build whole.mapped address) (
+          (shared.core.space.regions.has_spare id it (mine.settled.has_spare ∙ is_spare)).1 address
+            (ap (λ pages. in_range (whole_pages pages) address) same ∙ inside)))
+      ∙ shared.core.space.regions.backed address
+  has_regions part address (inr (is_region, not_main)) inside =
+      let owned =
+        pages_owner shared.core.space id own.region address not_main mine.settled.has_region
+          (ap (λ it. in_range (whole_pages it) address) (sym is_region) ∙ inside) in
+      grind_qf only (owned, not_main, shared.core.space.regions.backed address)
+
+  -- Only a thread that has ended leaves its region in a slot.
+  pub keeps_kept : (spare : Option Reserve)
+      → LeavesKept build g g.chart.regions (assigned g.chart.spares id spare)
+  keeps_kept spare _ other _ ended _ = (ended,
+      assigned_elsewhere g.chart.spares id spare other λ same.
+        none-ne-some own.region (sym ended ∙ ap g.chart.regions same ∙ mine.settled.has_region))
+
+  pub on_reserve : (part : Range)
+      → own.spare ≡ none
+      → ArePages build part
+      → AreFreePages build whole part
+      → Shared build (
+          with_local build
+            (with_pages build whole part)
+            id
+            (record own { spare = some (fresh part) }))
+  on_reserve part _ is_region free =
+      let spare = some (fresh part) in
+      let spares = assigned g.chart.spares id spare in
+      let after = granted build g part (spare_of id) spares in
+      let same_bytes = grant_spares build g shared.core part free in
+      shared_with build (with_pages build whole part) (ghost_of after) id
+        (record own { spare = spare })
+        (core_granted build g shared.core part (spare_of id) spares free (λ _ _. refl)
+          (λ other region found. elim (assigned_cases g.chart.spares id spare other) [
+            | inr (_, same) ↦ inl (sym same ∙ found)
+            | inl (same, is_new) ↦
+                let is_part : part ≡ region.pages =
+                  λ i. (some-injective (fresh part) region (sym is_new ∙ found) i).pages in
+                inr (subst (ArePages build) is_part is_region, λ i. spare_of (sym same i), is_part)
+          ])
+          (keeps_kept spare))
+        (rehoused_others build g after shared.core.space same_bytes whole.locals id
+          (λ other differs _. (refl, assigned_elsewhere g.chart.spares id spare other differs))
+          others)
+        (rehoused_present build g after shared.core.space same_bytes id own spare refl
+          (assigned_here g.chart.spares id spare) mine)
+
+  pub on_unreserve : (spare : Reserve) (removes : Bool)
+      → own.spare ≡ some spare
+      → whole.real.buffers id ≡ []
+      → Shared build (
+          with_local build
+            (record whole { mapped = without_pages removes spare.pages whole.mapped })
+            id
+            (record own { spare = none }))
+  on_unreserve spare removes is_spare drained =
+      let part = spare.pages in
+      let spares = assigned g.chart.spares id none in
+      let after = revoked build g part removes g.chart.regions spares in
+      shared_with build (record whole { mapped = without_pages removes part whole.mapped })
+        (ghost_of after) id (record own { spare = none })
+        (core_revoked build g shared.core part removes (spare_of id) g.chart.regions spares
+          (shared.core.space.regions.has_spare id spare (mine.settled.has_spare ∙ is_spare)).1
+          (λ never. grind_qf only never, λ never. grind_qf only never)
+          (λ _ never. absurd (grind_qf only never)) (λ _ _ had. (had, λ never. grind_qf only never))
+          (λ other region found.
+            let old = still_assigned g.chart.spares id other region found in
+            (old.1, λ same. old.0 (grind_qf only same)))
+          (λ _ _ had. inl had)
+          (λ other _ _ same. subst (λ it. g.real.buffers it ≡ []) (grind_qf only same) drained)
+          (keeps_kept none))
+        (rehoused_others build g after shared.core.space (λ _ _. refl) whole.locals id
+          (λ other differs _. (refl, assigned_elsewhere g.chart.spares id none other differs))
+          others)
+        (rehoused_present build g after shared.core.space (λ _ _. refl) id own none refl
+          (assigned_here g.chart.spares id none) mine)
+
+  mod _ (agrees : Agrees build own) where
+    pub goes_away :
+        Away build
+          (released build (global_of whole shared.ghost) id)
+          whole.locals id own.region own.spare
+    goes_away = release build mine whole.locals shared.core others agrees
+
+    pub on_map : (size start : ℕ)
+        → AreFreePages build whole (range start (max 1 size))
+        → IsDefined build whole id (plain (map_pages size))
+        → (block : BlockId) × (world : World) × Performs build whole id
+            (plain (map_pages size))
+            (some (pointer_into block start))
+            world
+          × OnceMapped build
+              (Shared build)
+              (record (with_pages build whole (range start (max 1 size))) { world = world })
+              id own block
+              (range start size)
+    on_map size start free defined =
+        let block = length g.memory in
+        let new = new_block pages (range start size) λ _. byte 0 no_provenance in
+        let noted =
+          plain_is_noted id (map_pages size) (some start) whole.world (defined (some start))
+            (some (pointer_into block start)) (g.memory ++ [ new ])
+            (mapping_succeeds build (released build g id) whole.locals id own.region own.spare
+              goes_away size start free) in
+        let world = record whole.world { memory = g.memory ++ [ new ]; history = noted.0 } in
+        let result =
+          away_maps build (released build g id) whole.locals id own.region own.spare goes_away size
+            start free noted.0 noted.1 in
+        (block, world, (some start, noted.2, λ _ write never. absurd (none-ne-some write never)),
+          acquire_holding build
+            (record (with_pages build whole (range start (max 1 size))) { world = world })
+            (ghost_of (
+              while_mapping build (released build g id) whole.locals id own.region own.spare
+                goes_away size start free noted.0))
+            id own block (range start size) result.2 result.0
+            (becomes_then (setting_of build own.region) mine.becomes
+              (owns_own_stack shared.core.space id own.region mine.settled.has_region) result.1))
+
+    unmapping : (pointer : Pointer) (size : ℕ)
+        → IsDefined build whole id (plain (unmap_pages pointer size))
+        → (outcome : PlainOutcome id (unmap_pages pointer size) tt whole.world) × Cutting g.memory
+            pointer size outcome.memory
+    unmapping pointer size defined =
+        let outcome =
+          plain_outcome id (unmap_pages pointer size) tt whole.world (defined tt)
+            (cutting_is_possible g.memory pointer size) in
+        (outcome, cutting_found g.memory pointer size outcome.memory outcome.on_memory)
+
+    pub unmaps_pages : (pointer : Pointer) (size : ℕ)
+        → IsDefined build whole id (plain (unmap_pages pointer size))
+        → pointer.address % 4096 ≡ 0
+    unmaps_pages pointer size defined = (unmapping pointer size defined).1.is_aligned
+
+    pub on_unmap : (pointer : Pointer) (size : ℕ)
+        → IsDefined build whole id (plain (unmap_pages pointer size))
+        → ((address : ℕ)
+            → in_range (whole_pages (range pointer.address size)) address ≡ true
+            → whole.mapped address ≡ true)
+          × ((removes : Bool)
+              → (0 < size → whole.real.buffers id ≡ [])
+              → (world : World) × Performs build whole id
+                  (plain (unmap_pages pointer size))
+                  tt world
+                × OnceRenewed build
+                    (Shared build)
+                    (record whole {
+                      world = world;
+                      mapped = without_pages removes (range pointer.address size) whole.mapped;
+                    })
+                    id own
+                    λ _. Unit)
+    on_unmap pointer size defined =
+        let (outcome, cutting) = unmapping pointer size defined in
+        let world = record whole.world { memory = outcome.memory; history = outcome.history } in
+        (λ address inside.
+            sym (
+              ap (is_backed build whole.mapped address) (
+                hole_is_owned build (released build g id) whole.locals id own.region own.spare
+                  goes_away pointer size outcome.memory cutting address inside))
+            ∙ shared.core.space.regions.backed address,
+          λ removes drained.
+            let result =
+              away_unmaps build (released build g id) whole.locals id own.region own.spare goes_away
+                pointer size outcome.memory cutting outcome.history whole.real removes
+                (holds_hole build (released build g id) whole.locals id own.region own.spare
+                  goes_away pointer size outcome.memory cutting outcome.history outcome.on_history)
+                λ address inside.
+                  ap (any λ (it : Store). is_some (it.patch address))
+                    (drained (grind_qf only inside)) in
+            (world, (tt, outcome.is_done, λ _ write never. absurd (none-ne-some write never)),
+              acquire build
+                (record whole {
+                  world = world;
+                  mapped = without_pages removes (range pointer.address size) whole.mapped;
+                })
+                (ghost_of (
+                  after_unmapping build (released build g id) whole.locals id own.region own.spare
+                    goes_away pointer size outcome.memory cutting outcome.history whole.real
+                    removes))
+                id own (λ _. Unit) result.0
+                (becomes_then (setting_of build own.region) mine.becomes
+                  (owns_own_stack shared.core.space id own.region mine.settled.has_region) result.1)
+                λ _ _. tt))

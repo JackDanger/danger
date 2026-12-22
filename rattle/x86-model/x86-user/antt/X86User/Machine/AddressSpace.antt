@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- An address space: what the kernel has promised a process, which may be less than it has mapped.
+-- A frame names a page of storage. It is the same whether the page is in memory, on disk or not yet
+-- filled, so paging does not change the space. A kernel may give two pages the same frame.
+use X86.Base.Address.{Loc, PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, List, Nat, Option, addNat, divNat, false, modNat, mulNat, none, some, ◌%◌, ◌&&◌, ◌*◌, ◌+◌,
+  ◌/◌, ◌==◌, ◌∈◌, ◌≡◌, ◌≢◌, ◌⊎◌,
+}
+use X86.State.Translation.{Access, AccessKind, PageFaultCause, Translation, eqAccessKind}
+use X86.State.Translation.AccessKind.{execute, read, shadowRead, shadowWrite, write}
+use X86.State.Translation.Translation.{ok, pageFault}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Machine.Interface.{U64}
+
+pub record Mapping : Type 0 where
+  pub frame : Nat
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+  -- An access that is not promised faults, or finds this frame or `frame`.
+  pub lingers : Option Nat
+
+-- By page number.
+abbrev pub AddressSpace : Type 0
+AddressSpace = Table Nat (Option Mapping)
+
+unfoldable pub Mapping-allows : (m : Mapping) → AccessKind → Bool
+Mapping-allows m read = m.readable
+Mapping-allows m write = m.writable
+Mapping-allows m execute = m.executable
+Mapping-allows m shadowRead = false
+Mapping-allows m shadowWrite = false
+
+unfoldable pub lookup : (space : AddressSpace) (kind : AccessKind) (la : Nat) → Option PAddr
+lookup space kind la =
+    Option.map (λ m. m.frame * pageBytes + la % pageBytes)
+      (Option.filter (λ x. Mapping-allows x kind) (Table.get space (la / pageBytes)))
+
+-- A promised access of this kind reaches each of these physical addresses.
+abbrev pub Permits : (space : AddressSpace) (kind : AccessKind) (loc : Loc) → Type 0
+Permits space kind loc = (a : PAddr) → a ∈ loc → (la : Nat) × (lookup space kind la ≡ some a)
+
+-- The frame that lingers at a page.
+abbrev pub lingering : (space : AddressSpace) (page : Nat) → Option Nat
+lingering space page = Option.bind (Table.get space page) λ x. x.lingers
+
+-- A load where a frame lingers finds the page's own frame instead of a fault. Any refusal counts as
+-- not present.
+unfoldable pub translate : (space : AddressSpace) (la : U64) (acc : Access) → Translation
+translate space la acc =
+    let left =
+      Option.filter (λ x. Option.isSome x.lingers && acc.kind == read)
+        (Table.get space (Bits.toNat la / pageBytes)) in
+    elim (lookup space acc.kind (Bits.toNat la)) [
+      | some a ↦ ok a
+      | none ↦ elim left [
+        | some m ↦ ok (m.frame * pageBytes + Bits.toNat la % pageBytes)
+        | none ↦ pageFault PageFaultCause.notPresent
+      ]
+    ]
+
+-- No promised access reaches the byte.
+abbrev pub Unreachable : (space : AddressSpace) (a : PAddr) → Type 0
+Unreachable space a = (kind : AccessKind) (la : Nat) → lookup space kind la ≢ some a
+
+-- Where an access that is not promised may lead: to the frame of its page, or out of the space,
+-- and then to the frame that lingers there, if one does.
+pub record MayMap (space : AddressSpace) (kind : AccessKind) (la : Nat) (a : PAddr) : Type 0 where
+  pub refused : lookup space kind la ≡ none
+  pub offset : a % pageBytes ≡ la % pageBytes
+  pub frame :
+      (Option.map (λ x. x.frame) (Table.get space (la / pageBytes)) ≡ some (a / pageBytes))
+      ⊎ (Unreachable space a
+          × ((old : Nat) → lingering space (la / pageBytes) ≡ some old → old ≡ a / pageBytes))
+
+-- Consecutive bytes, for one kind of access.
+pub record Buffer : Type 0 where
+  pub start : U64
+  pub size : Nat
+  pub kind : AccessKind
+
+abbrev pub Buffer-word32 : (a : U64) (kind : AccessKind) → Buffer
+Buffer-word32 a kind = record { start = a; size = 4; kind = kind }
+
+abbrev pub Buffer-forStore : (a : U64) (bytes : List Byte) → Buffer
+Buffer-forStore a bytes = record { start = a; size = List.length bytes; kind = write }
+
+unfoldable pub Buffer-addresses : (x : Buffer) (space : AddressSpace) → List (Option PAddr)
+Buffer-addresses x space = List.map (lookup space x.kind) (List.range' (Bits.toNat x.start) x.size)
+
+unfoldable pub Buffer-accessible : (x : Buffer) (space : AddressSpace) → Bool
+Buffer-accessible x space = List.all (Buffer-addresses x space) Option.isSome
+
+unfoldable pub Buffer-loc : (x : Buffer) (space : AddressSpace) → Loc
+Buffer-loc x space = List.filterMap (λ a. a) (Buffer-addresses x space)

@@ -1,0 +1,187 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one more read or write does to the calls so far.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Sequences.Array use Each
+from Rattle.std.specs.System.Io use
+    Exchange, ReadsList, WritesList, asks_for_bytes, bytes_in, bytes_out, bytes_scattered, count_of,
+    decode, is_transfer, is_vectored, joined
+from Rattle.std.specs.Lemmas.Io use
+    all_and_one_more, append_assoc, append_nothing, count_is, is_a_readv, is_a_writev,
+    joined_append, joined_parts, length_joined, or_true, readv_adds_input, readv_adds_no_output,
+    take-drop, take_front, writev_adds_no_input, writev_adds_output
+from Rattle.std.specs.System.Vectored use AreSame, Room, contents
+from Rattle.std.types use io-Errno
+from Rattle.vectored.specs use Behind, HasFailed, HasRead, IsDone, Lags, has_succeeded, is_copying
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all, any
+from native.Bool use ltb
+from native.List use drop, get_or, length, take
+from std.Bool use false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use Lift
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub as_error : ℕ → Result ℕ io-Errno
+as_error error = Err (record { field-0 = error })
+
+pub one_more_piece : (list : List (List ℕ)) (piece rest : List ℕ)
+    → joined (list ++ [ piece ]) ++ rest ≡ joined list ++ (piece ++ rest)
+one_more_piece list piece rest =
+    ap (◌++ rest) (joined_append list [ piece ] ∙ ap (joined list ++◌) (append_nothing piece))
+    ∙ append_assoc (joined list) piece rest
+
+pub parts_are_shorter : (count : ℕ) (bytes : List ℕ)
+    → length (take count bytes) + length (drop count bytes) ≡ length bytes
+parts_are_shorter count bytes =
+    sym (length_joined (take count bytes) (drop count bytes)) ∙ ap length (take-drop count bytes)
+
+abbrev reading_into : (sizes : List ℕ) → Exchange
+reading_into sizes = record {
+  request = record { name = "readv"; arguments = 0 ∷ length sizes ∷ sizes; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+the_end_needs_room :
+    map (λ sizes. asks_for_bytes 0 (reading_into sizes)) [ [], [ 0, 0 ], [ 0, 1 ] ]
+    ≡ [ false, false, true ]
+the_end_needs_room = refl
+
+abbrev after_a_failure : List Exchange
+after_a_failure = [ record (reading_into [ 1 ]) { result = negsuc 103 }, reading_into [ 1 ] ]
+
+-- Status 0 is rejected after a failed read, though the next gave 0 and all that it read is written.
+must_report : IsDone after_a_failure → ⊥
+must_report (_, behind) = let failed : false ≡ true = behind.1 in absurd (cc only failed)
+
+has_written_all : Lags after_a_failure []
+has_written_all = (refl, refl)
+
+mod _ (io after : List Exchange) where
+  read_copies : {sizes : List ℕ} (it : ReadsList 0 sizes io after) → is_copying it.call ≡ true
+  read_copies it = ap (◌|| is_vectored "writev" 1 it.call) (is_a_readv it)
+
+  write_copies :
+      {list : List (List ℕ)} (it : WritesList 1 list io after) → is_copying it.call ≡ true
+  write_copies it = ap (is_vectored "readv" 0 it.call ||◌) (is_a_writev it) ∙ or_true _
+
+  still_copying : (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → is_copying call ≡ true
+      → all is_copying after ≡ all is_copying io
+  still_copying call is_next copies =
+      ap (all is_copying) (sym is_next) ∙ all_and_one_more is_copying io call copies
+
+  still_succeeding : {count : ℕ} (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → call.result ≡ pos count
+      → all has_succeeded after ≡ all has_succeeded io
+  still_succeeding call is_next answered =
+      ap (all has_succeeded) (sym is_next)
+      ∙ all_and_one_more has_succeeded io call
+          λ i. has_succeeded (record call { result = answered i })
+
+  pub after_read : {sizes : List ℕ} (it : ReadsList 0 sizes io after)
+      → Lags io []
+      → Lags after (bytes_scattered it.call)
+  after_read it before = (still_copying it.call it.is_next (read_copies it) ∙ before.0,
+      ap (◌++ bytes_scattered it.call) (readv_adds_no_output it 1 ∙ before.1)
+        ∙ sym (readv_adds_input it))
+
+  pub after_write :
+      {waiting : List ℕ} (most : ℕ) (list : List (List ℕ))
+      (it : WritesList 1 (take most list) io after)
+      → joined list ≡ waiting
+      → Lags io waiting
+      → Lags after (drop (count_of it.call) waiting)
+  after_write {waiting} most list it is_joined before =
+      let count = count_of it.call in
+      let is_start : take count (joined (take most list)) ≡ take count waiting =
+        sym (take_front count _ (joined (drop most list)) it.at_most)
+        ∙ ap (take count) (joined_parts most list ∙ is_joined) in
+      (still_copying it.call it.is_next (write_copies it) ∙ before.0,
+        ap (◌++ drop count waiting) (writev_adds_output it ∙ ap (bytes_out 1 io ++◌) is_start)
+          ∙ append_assoc (bytes_out 1 io) _ _
+          ∙ ap (bytes_out 1 io ++◌) (take-drop count waiting)
+          ∙ before.1
+          ∙ sym (writev_adds_no_input it 0 ∙ append_nothing (bytes_in 0 io)))
+
+  abbrev pub Outcome : (IfOk : ℕ → Type 0) → Result ℕ io-Errno → Type 0
+  Outcome IfOk result = elim result [ Ok count ↦ IfOk count | Err _ ↦ HasFailed after ]
+
+  by_answer : (IfOk : ℕ → Type 0) (call : Exchange) (answer : ℤ)
+      → io ++ [ call ] ≡ after
+      → is_copying call ≡ true
+      → call.result ≡ answer
+      → ((count : ℕ) → call.result ≡ pos count → IfOk count)
+      → Outcome IfOk (decode Ok as_error answer)
+  by_answer _ _ (pos count) _ _ answered if_ok = if_ok count answered
+  by_answer _ call (negsuc error) is_next copies answered _ =
+      (io, call, is_next, (copies, error, answered))
+
+  pub was_read :
+      {sizes : List ℕ} {result : Result ℕ io-Errno} (buffer : List ℕ)
+      (it : ReadsList 0 sizes io after)
+      → Behind io []
+      → any (ltb 0) sizes ≡ true
+      → take (count_of it.call) buffer ≡ bytes_scattered it.call
+      → result ≡ decode Ok as_error it.call.result
+      → Outcome (λ count. HasRead after count buffer) result
+  was_read buffer it before has_room starts is =
+      let IfOk = λ (count : ℕ). HasRead after count buffer in
+      subst (Outcome IfOk) (sym is) (
+        by_answer IfOk it.call it.call.result it.is_next (read_copies it) refl λ count answered.
+          let asks : asks_for_bytes 0 it.call ≡ true =
+            ap (is_transfer "read" 0 it.call ||◌)
+              ((λ i. is_a_readv it i && any (ltb 0) (drop 2 (it.arguments i))) ∙ has_room)
+            ∙ or_true _ in
+          let behind : Behind after (take count buffer) =
+            subst (Behind after)
+              (sym starts ∙ ap (λ n. take n buffer) (count_is it.call count answered))
+              (after_read it before.0, still_succeeding it.call it.is_next answered ∙ before.1) in
+          (behind,
+            λ is_zero. ((io, it.call, it.is_next, (asks, answered ∙ ap pos is_zero)),
+              subst (λ n. Behind after (take n buffer)) is_zero behind)))
+
+  pub was_written :
+      {waiting : List ℕ} {result : Result ℕ io-Errno} (most : ℕ) (list : List (List ℕ))
+      (it : WritesList 1 (take most list) io after)
+      → joined list ≡ waiting
+      → Behind io waiting
+      → result ≡ decode Ok as_error it.call.result
+      → Outcome (λ count. Behind after (drop count waiting)) result
+  was_written {waiting} most list it is_joined before is =
+      let IfOk = λ (count : ℕ). Behind after (drop count waiting) in
+      subst (Outcome IfOk) (sym is) (
+        by_answer IfOk it.call it.call.result it.is_next (write_copies it) refl λ count answered.
+          subst IfOk (count_is it.call count answered) (after_write most list it is_joined before.0,
+            still_succeeding it.call it.is_next answered ∙ before.1))
+
+pub empty_if_no_length : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
+empty_if_no_length [] _ = refl
+empty_if_no_length (_ ∷ _) empty = absurd omega
+
+pub three_pieces :
+    {a b c x y z : List ℕ} → a ≡ x → b ≡ y → c ≡ z → joined [ a, b, c ] ≡ x ++ (y ++ z)
+three_pieces {c} one two three i = one i ++ (two i ++ (append_nothing c ∙ three) i)
+
+-- A list that was dropped leaves what it held in the buffers that it was made from.
+pub leaves_its_contents {𝓁} : (before after : List Room)
+    → AreSame before after
+    → Each (λ (it : Room). Lift {0, 𝓁} (it.new ≡ it.old)) after
+    → joined (map (λ (it : Room). it.new) before) ≡ contents after
+leaves_its_contents [] [] _ _ = refl
+leaves_its_contents [] (_ ∷ _) same _ = absurd (cc only same)
+leaves_its_contents (_ ∷ _) [] same _ = absurd (cc only same)
+leaves_its_contents (_ ∷ before) (_ ∷ after) same dropped =
+    let is_new =
+      ap (λ (it : List (ℕ × List ℕ)). (get_or it 0 (0, [])).1) (sym same) ∙ dropped.0.lower in
+    λ i. is_new i ++ leaves_its_contents before after (ap (drop 1) same) dropped.1 i
+
+pub takes_some :
+    (count : ℕ) (bytes : List ℕ) → suc count ≤ length bytes → 0 < length (take (suc count) bytes)
+takes_some _ [] few = absurd (omega only few)
+takes_some _ (_ ∷ _) _ = omega

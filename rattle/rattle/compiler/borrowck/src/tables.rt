@@ -1,0 +1,803 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tables that relations are kept in. Every id in one of them is in range.
+
+mod given;
+mod lists;
+pub(crate) mod table;
+
+ghost { from Rattle.borrowck.specs.Faults use FailsIf };
+ghost { from Rattle.borrowck.specs.Ids.InTables use HasItsIds, sizes };
+ghost { from Rattle.borrowck.specs.Ids.Rows use len };
+ghost {
+  from Rattle.borrowck.specs.Ids.Tables use
+    AddsAmong, AreAmong, Extends, Grows, HasArgument, HasEvidence, HasFlow, HasOpened, HasOrigin,
+    HasPosition, HasRegion, HasRole, HasRoom, IsAmong, IsArgument, IsEntry, IsEvidence, IsFlow,
+    IsInstance, IsOrigin, IsPosition, IsReached, IsRegion, IsShape, KeepsOrigins, OnlyAdds,
+    Reassigns, Sizes, role_in, world
+};
+ghost { from Rattle.borrowck.specs.Internal.Known.Roles use Assigns, EndsBefore };
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use IsComplete, Sees, Shows };
+ghost { from Rattle.borrowck.specs.Internal.Known.Witnesses use IsKnownOf, IsOwn };
+ghost { from Rattle.known.specs.Roles use IsFor, plain, witness };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IsOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+
+use crate::Error;
+use crate::context::Scope;
+use crate::facts::Trace;
+use crate::families::Binding;
+use crate::families::projections::{Projection, Promise};
+use crate::ids::{
+    ArgumentId, EvidenceId, FlowId, ImpliedId, LocalId, OpenedId, OriginId, PositionId, RegionId,
+    StepId, key,
+};
+use crate::origins::{Flow, Holder, Origin, static_origin};
+use crate::range::IdRange;
+use crate::regions::shapes::{Entry, Implied, Position, Shape};
+use crate::regions::{Argument, Instance, Region, Regions};
+use crate::signature::given::Given;
+use crate::tables::table::Table;
+use crate::witnesses::Evidence;
+use crate::witnesses::promises::Unread;
+use crate::witnesses::stored::Found;
+use base::{Id, Snapshot};
+use body::Point;
+use std::collections::HashMap;
+use std::marker::Model;
+use types::{Generics, Item, Items, Ty};
+
+#[derive(Drop)]
+pub struct Tables {
+    origins: Table<key::Origin, Origin>,
+    flows: Table<key::Flow, Flow>,
+    /// Every local that holds an origin is below this.
+    local_count: u32,
+
+    /// Where new flows happen.
+    step: StepId,
+    /// The step that the walk has come to. No row names a later one.
+    reached: StepId,
+    errors: Table<key::Row, (StepId, Error)>,
+
+    search: u32,
+    pending: Table<key::Row, OriginId>,
+    /// What the search last yielded.
+    found: OriginId,
+
+    regions: Table<key::Region, Region>,
+    arguments: Table<key::Argument, Argument>,
+    evidence: Table<key::Evidence, Evidence>,
+    /// The first of each pair outlives the second.
+    opened: Table<key::Opened, (OriginId, OriginId)>,
+
+    /// What has been worked out for each type. It ends at the last type that has an entry.
+    entries: Table<Ty, Entry>,
+    positions: Table<key::Position, Position>,
+    /// These count positions from the type's end, so that a type can share its last part's rows.
+    implied: Table<key::Implied, Implied>,
+
+    /// The function's own parameters.
+    own: Instance,
+    /// The origins below this are `'static` and the signature's lifetimes.
+    named: OriginId,
+    /// How many of those are still to be chosen. They are the last.
+    open_count: u32,
+    /// In the order of their origins.
+    given: Table<key::Row, Given>,
+    /// The origin of each part of a witness, by the witness's origin and the part's index.
+    parts: HashMap<u64, OriginId>,
+    unread: Table<key::Row, Unread>,
+
+    bindings: Table<key::Row, Binding>,
+    /// The body's own type for each of a callee's arguments, to choose among a `dyn`'s bindings.
+    noted: Table<key::Row, (ArgumentId, Ty)>,
+    promises: Table<key::Row, (OriginId, Promise)>,
+    assumed: Table<key::Row, Projection>,
+    required: Table<key::Row, Projection>,
+    undecided: Table<key::Row, (Projection, StepId)>,
+
+    /// The origins of this step's tied lifetimes.
+    tied: Table<key::Row, (u32, OriginId)>,
+    /// Each pair of regions that a step relates inside a function's type or a bound.
+    in_code: Table<key::Row, (RegionId, RegionId, StepId)>,
+    /// Each region of a `dyn` that a step makes, with the `dyn`'s own lifetime.
+    in_objects: Table<key::Row, (RegionId, OriginId, StepId)>,
+    /// For the parts of witnesses that items store.
+    stored: Table<key::Row, Found>,
+    last_callee: Instance,
+    /// Empty unless a solution is wanted.
+    traces: Table<Point, Trace>,
+    /// It outlasts `clear`.
+    is_refused: bool,
+
+    /// What the ids and the types above are of.
+    items: Snapshot<Items>,
+    marks: Snapshot<Snapshot<Vec<bool>>>,
+    local: Snapshot<Vec<Snapshot<Item>>>,
+    table: Snapshot<types::Table>,
+    generics: Snapshot<Generics>,
+    ghost invariant: {
+        HasItsIds (record { origins = origins; flows = flows; local_count = local_count; step = step; reached = reached; errors = errors; pending = pending; found = found; regions = regions; arguments = arguments; evidence = evidence; opened = opened; entries = entries; positions = positions; implied = implied; own = own; named = named; open_count = open_count; given = given; parts = parts; unread = unread; bindings = bindings; noted = noted; promises = promises; assumed = assumed; required = required; undecided = undecided; tied = tied; in_code = in_code; in_objects = in_objects; stored = stored; last_callee = last_callee; traces = traces; is_refused = is_refused; items = items; marks = marks; local = local; table = table; generics = generics; })
+    },
+}
+
+impl Model for Tables {
+    ghost Value = { Sizes };
+
+    ghost Tables = {
+        λ origins flows local_count step reached errors _ pending found regions arguments evidence opened entries positions implied own named open_count given parts unread bindings noted promises assumed required undecided tied in_code in_objects stored last_callee traces is_refused items marks local table generics. sizes (record { origins = origins; flows = flows; local_count = local_count; step = step; reached = reached; errors = errors; pending = pending; found = found; regions = regions; arguments = arguments; evidence = evidence; opened = opened; entries = entries; positions = positions; implied = implied; own = own; named = named; open_count = open_count; given = given; parts = parts; unread = unread; bindings = bindings; noted = noted; promises = promises; assumed = assumed; required = required; undecided = undecided; tied = tied; in_code = in_code; in_objects = in_objects; stored = stored; last_callee = last_callee; traces = traces; is_refused = is_refused; items = items; marks = marks; local = local; table = table; generics = generics; })
+    };
+}
+
+impl Tables {
+    pub fn new() -> Self {
+        let mut origins = Table::new();
+        let found = origins.push(Origin::new(Holder::Caller));
+        let parts = HashMap::new();
+        Tables {
+            origins,
+            flows: Table::new(),
+            regions: Table::new(),
+            arguments: Table::new(),
+            evidence: Table::new(),
+            opened: Table::new(),
+            positions: Table::new(),
+            implied: Table::new(),
+            given: Table::new(),
+            parts,
+            unread: Table::new(),
+            tied: Table::new(),
+            bindings: Table::new(),
+            noted: Table::new(),
+            promises: Table::new(),
+            assumed: Table::new(),
+            required: Table::new(),
+            pending: Table::new(),
+            in_code: Table::new(),
+            in_objects: Table::new(),
+            stored: Table::new(),
+            undecided: Table::new(),
+            entries: Table::new(),
+            traces: Table::new(),
+            errors: Table::new(),
+            local_count: 0,
+            step: Id::new(0),
+            reached: Id::new(0),
+            search: 0,
+            found,
+            own: Instance::none(),
+            named: Id::new(0),
+            open_count: 0,
+            last_callee: Instance::none(),
+            is_refused: false,
+            items: Snapshot::of(&Items::new()),
+            marks: Snapshot::of(&Snapshot::of(&Vec::new())),
+            local: Snapshot::of(&Vec::new()),
+            table: Snapshot::of(&types::Table::new()),
+            generics: Snapshot::of(&Generics::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+            )),
+        }
+    }
+
+    /// Leaves only `'static`.
+    pub fn clear(&mut self, scope: &Scope<'_>)
+        ensures locals { self.new.locals ≡ 0 }
+        ensures steps { self.new.steps ≡ 0 }
+        ensures sees { Sees scope.now self.new }
+        ensures empty { (self.new.regions ≡ 0) × (self.new.arguments ≡ 0) }
+        ensures forever { 0 < self.new.origins }
+        ensures refused { self.new.refused ≡ self.old.refused }
+    {
+        let (none, first) = (Instance::none(), Origin::new(Holder::Caller));
+        let first_step = Id::new(0);
+        self.origins.clear();
+        self.flows.clear();
+        self.regions.clear();
+        self.arguments.clear();
+        self.evidence.clear();
+        self.opened.clear();
+        self.positions.clear();
+        self.implied.clear();
+        self.given.clear();
+        self.parts.clear();
+        self.unread.clear();
+        self.tied.clear();
+        self.bindings.clear();
+        self.noted.clear();
+        self.promises.clear();
+        self.assumed.clear();
+        self.required.clear();
+        self.pending.clear();
+        self.in_code.clear();
+        self.in_objects.clear();
+        self.stored.clear();
+        self.undecided.clear();
+        self.entries.clear();
+        self.traces.clear();
+        self.errors.clear();
+
+        self.found = self.origins.push(first);
+        self.named = self.found;
+        self.open_count = 0;
+        self.local_count = 0;
+        self.step = first_step;
+        self.reached = first_step;
+        self.search = 0;
+        self.own = none;
+        self.last_callee = none;
+
+        (self.items, self.local) = scope.items.snapshots();
+        self.marks = scope.items.marks();
+        self.table = Snapshot::of(scope.table);
+        self.generics = Snapshot::of(scope.generics);
+    }
+
+    /// For what only a mistake in an earlier pass can cause.
+    #[cold]
+    pub fn refuse(&mut self)
+        ensures grows { Grows self.old self.new }
+        ensures refused { self.new.refused ≡ 1 }
+        ensures implied { self.new.implied ≡ self.old.implied }
+        ensures regions { self.new.regions ≡ self.old.regions }
+    {
+        self.is_refused = true;
+    }
+
+    /// Only `Scratch::forgive` calls this.
+    pub fn forgive(&mut self)
+        ensures { self.new ≡ record self.old { refused = 0 } }
+    {
+        self.is_refused = false;
+    }
+
+    /// Each public function of the crate ends with this.
+    pub fn fault(&self) -> Result<(), Error>
+        ensures refuses { FailsIf self.now result }
+        ensures accepts { self.now.refused ≡ 0 → IsOk result }
+    {
+        if self.is_refused {
+            Err(Error::IllFormed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Lets an origin be held by any local below `end`.
+    #[inline]
+    pub fn allow_locals(&mut self, end: LocalId)
+        requires { self.old.locals ≤ end }
+        ensures extends { Extends self.old self.new }
+        ensures locals { self.new.locals ≡ end }
+        ensures steps { self.new.steps ≡ self.old.steps }
+    {
+        self.local_count = end.index();
+    }
+
+    /// Goes on to a later step.
+    #[inline]
+    pub fn reach(&mut self, step: StepId)
+        requires { self.old.steps ≤ step }
+        ensures extends { Extends self.old self.new }
+        ensures locals { self.new.locals ≡ self.old.locals }
+        ensures steps { self.new.steps ≡ step }
+    {
+        self.step = step;
+        self.reached = step;
+    }
+
+    // Rows by id
+
+    #[inline]
+    pub fn origin(&self, id: OriginId) -> Origin
+        requires { HasOrigin self.now id }
+        ensures { IsOrigin self.now result }
+    {
+        self.origins.get(id)
+    }
+
+    #[inline]
+    pub fn push_origin(&mut self, row: Origin) -> OriginId
+        requires { IsOrigin self.old row }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasOrigin self.new result }
+        ensures one { self.new.origins ≡ self.old.origins + 1 }
+        ensures regions { self.new.regions ≡ self.old.regions }
+        ensures arguments { self.new.arguments ≡ self.old.arguments }
+    {
+        self.origins.push(row)
+    }
+
+    #[inline]
+    pub fn next_origin(&self) -> OriginId
+        ensures { result ≡ self.now.origins }
+    {
+        self.origins.next_id()
+    }
+
+    #[inline]
+    pub fn set_origin(&mut self, id: OriginId, row: Origin)
+        requires id { HasOrigin self.old id }
+        requires row { IsOrigin self.old row }
+        ensures { KeepsOrigins self.old self.new }
+    {
+        self.origins.set(id, row);
+    }
+
+    #[inline]
+    pub fn origins_since(&self, start: OriginId) -> IdRange<key::Origin>
+        requires { start ≤ self.now.origins }
+        ensures { result.end ≤ self.now.origins }
+    {
+        self.origins.since(start)
+    }
+
+    #[inline]
+    pub fn flow(&self, id: FlowId) -> Flow
+        requires { HasFlow self.now id }
+        ensures { IsFlow self.now result }
+    {
+        self.flows.get(id)
+    }
+
+    #[inline]
+    pub fn push_flow(&mut self, row: Flow) -> FlowId
+        requires { IsFlow self.old row }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasFlow self.new result }
+    {
+        self.flows.push(row)
+    }
+
+    #[inline]
+    pub fn next_flow(&self) -> FlowId
+        ensures { result ≡ self.now.flows }
+    {
+        self.flows.next_id()
+    }
+
+    #[inline]
+    pub fn set_flow(&mut self, id: FlowId, row: Flow)
+        requires id { HasFlow self.old id }
+        requires row { IsFlow self.old row }
+        ensures { Grows self.old self.new }
+    {
+        self.flows.set(id, row);
+    }
+
+    #[inline]
+    pub fn region(&self, id: RegionId) -> Region
+        requires { HasRegion self.now id }
+        ensures { IsRegion self.now result }
+    {
+        self.regions.get(id)
+    }
+
+    #[inline]
+    pub fn push_region(&mut self, row: Region) -> RegionId
+        requires { IsRegion self.old row }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasRegion self.new result }
+        ensures one { self.new.regions ≡ self.old.regions + 1 }
+        ensures arguments { self.new.arguments ≡ self.old.arguments }
+        ensures id { result ≡ self.old.regions }
+    {
+        self.regions.push(row)
+    }
+
+    #[inline]
+    pub fn next_region(&self) -> RegionId
+        ensures { result ≡ self.now.regions }
+    {
+        self.regions.next_id()
+    }
+
+    #[inline]
+    pub fn regions_since(&self, start: RegionId) -> Regions
+        requires { start ≤ self.now.regions }
+        ensures { (result.start ≡ start) × (result.end ≡ self.now.regions) }
+    {
+        self.regions.since(start)
+    }
+
+    #[inline]
+    pub fn argument(&self, id: ArgumentId) -> Argument
+        requires { HasArgument self.now id }
+        ensures valid { IsArgument self.now result }
+        ensures role { HasRole self.now id (role_in self.now result) }
+    {
+        self.arguments.get(id)
+    }
+
+    #[inline]
+    pub fn push_argument(&mut self, row: Argument) -> ArgumentId
+        requires { IsArgument self.old row }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasArgument self.new result }
+        ensures one_more { self.new.arguments ≡ self.old.arguments + 1 }
+        ensures id { result ≡ self.old.arguments }
+        ensures role { HasRole self.new result (role_in self.old row) }
+    {
+        self.arguments.push(row)
+    }
+
+    #[inline]
+    pub fn next_argument(&self) -> ArgumentId
+        ensures id { result ≡ self.now.arguments }
+        ensures last { EndsBefore self.now.rows result }
+    {
+        self.arguments.next_id()
+    }
+
+    /// Says what a type's place is for.
+    #[inline]
+    pub fn set_argument(&mut self, id: ArgumentId, row: Argument)
+        requires id { HasArgument self.old id }
+        requires row { IsArgument self.old row }
+        requires plain { IsFor self.old.rows id plain }
+        ensures sizes { Reassigns self.old self.new }
+        ensures role { Assigns self.old.rows self.new.rows id (role_in self.old row) }
+    {
+        self.arguments.set(id, row);
+    }
+
+    #[inline]
+    pub fn set_type(&mut self, id: ArgumentId, regions: Regions)
+        requires id { HasArgument self.old id }
+        requires regions { regions.end ≤ self.old.regions }
+        requires plain { IsFor self.old.rows id plain }
+        ensures { Grows self.old self.new }
+    {
+        self.arguments.set(id, Argument::Type(regions));
+    }
+
+    /// Gives an assumed witness its evidence.
+    #[inline]
+    pub fn set_witness(&mut self, id: ArgumentId, evidence: EvidenceId)
+        requires id { HasArgument self.old id }
+        requires evidence { HasEvidence self.old evidence }
+        requires same { IsFor self.old.rows id (witness (slice_get self.old.rows.traits evidence)) }
+        ensures { Grows self.old self.new }
+    {
+        self.arguments.set(id, Argument::Witness(evidence));
+    }
+
+    #[inline]
+    pub fn arguments_since(&self, start: ArgumentId) -> IdRange<key::Argument>
+        requires { start ≤ self.now.arguments }
+        ensures start { result.start ≡ start }
+        ensures end { result.end ≡ self.now.arguments }
+    {
+        self.arguments.since(start)
+    }
+
+    #[inline]
+    pub fn evidence(&self, id: EvidenceId) -> Evidence
+        requires { HasEvidence self.now id }
+        ensures valid { IsEvidence self.now result }
+        ensures complete { IsComplete self.now result }
+        ensures shows { Shows self.now id (Some result.trait_id) }
+        ensures only { (trait : Option ℕ) → Shows self.now id trait → trait ≡ Some result.trait_id }
+    {
+        self.evidence.get(id)
+    }
+
+    #[inline]
+    pub fn push_evidence(&mut self, row: Evidence) -> EvidenceId
+        requires valid { IsEvidence self.old row }
+        requires complete { IsComplete self.old row }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasEvidence self.new result }
+        ensures shows { Shows self.new result (Some row.trait_id) }
+    {
+        self.evidence.push(row)
+    }
+
+    #[inline]
+    pub fn next_evidence(&self) -> EvidenceId {
+        self.evidence.next_id()
+    }
+
+    #[inline]
+    pub fn opened(&self, id: OpenedId) -> (OriginId, OriginId)
+        requires { HasOpened self.now id }
+        ensures { HasOrigin self.now result.0 × HasOrigin self.now result.1 }
+    {
+        self.opened.get(id)
+    }
+
+    #[inline]
+    pub fn push_opened(&mut self, row: (OriginId, OriginId)) -> OpenedId
+        requires { HasOrigin self.old row.0 × HasOrigin self.old row.1 }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasOpened self.new result }
+    {
+        self.opened.push(row)
+    }
+
+    #[inline]
+    pub fn next_opened(&self) -> OpenedId
+        ensures { result ≡ self.now.opened }
+    {
+        self.opened.next_id()
+    }
+
+    #[inline]
+    pub fn opened_since(&self, start: OpenedId) -> IdRange<key::Opened>
+        requires { start ≤ self.now.opened }
+        ensures { result.end ≤ self.now.opened }
+    {
+        self.opened.since(start)
+    }
+
+    #[inline]
+    pub fn position(&self, id: PositionId) -> Position
+        requires { HasPosition self.now id }
+        ensures { IsPosition self.now result }
+    {
+        self.positions.get(id)
+    }
+
+    /// A shape's position, counted from its first.
+    #[inline]
+    pub fn position_in(&self, whole: IdRange<key::Position>, offset: u32) -> Position
+        requires whole { whole.end ≤ self.now.positions }
+        requires offset { offset < len whole }
+        ensures { IsPosition self.now result }
+    {
+        self.positions.get(whole.at(whole.len() - 1 - offset))
+    }
+
+    #[inline]
+    pub fn push_position(&mut self, row: Position) -> PositionId
+        requires { IsPosition self.old row }
+        ensures grows { Grows self.old self.new }
+        ensures one { self.new.positions ≡ self.old.positions + 1 }
+        ensures valid { result < self.new.positions }
+    {
+        self.positions.push(row)
+    }
+
+    #[inline]
+    pub fn next_position(&self) -> PositionId
+        ensures { result ≡ self.now.positions }
+    {
+        self.positions.next_id()
+    }
+
+    #[inline]
+    pub fn positions_since(&self, start: PositionId) -> IdRange<key::Position>
+        requires { start ≤ self.now.positions }
+        ensures { (result.start ≡ start) × (result.end ≡ self.now.positions) }
+    {
+        self.positions.since(start)
+    }
+
+    #[inline]
+    pub fn implied(&self, shape: Shape, offset: u32) -> Implied
+        requires shape { IsShape self.now shape }
+        requires offset { offset < len shape.implied }
+        ensures { IsAmong (len shape.positions) result }
+    {
+        self.implied
+            .get(shape.implied.at(offset))
+            .from_other_end(shape.len())
+    }
+
+    #[inline]
+    pub fn push_implied(&mut self, row: Implied, whole: IdRange<key::Position>)
+        requires { IsAmong (len whole) row }
+        ensures grows { Grows self.old self.new }
+        ensures adds { AddsAmong self.old.implied self.new.implied (len whole) }
+    {
+        self.implied.push(row.from_other_end(whole.len()));
+    }
+
+    #[inline]
+    pub fn next_implied(&self) -> ImpliedId
+        ensures value { result ≡ length self.now.implied }
+        ensures none { (positions : ℕ) → AreAmong self.now.implied result result positions }
+    {
+        self.implied.next_id()
+    }
+
+    #[inline]
+    pub fn implied_since(&self, start: ImpliedId) -> IdRange<key::Implied>
+        requires { start ≤ length self.now.implied }
+        ensures { (result.start ≡ start) × (result.end ≡ length self.now.implied) }
+    {
+        self.implied.since(start)
+    }
+
+    // Single values
+
+    #[inline]
+    pub fn static_origin(&self) -> OriginId
+        ensures { HasOrigin self.now result }
+    {
+        self.origins.since(static_origin()).start()
+    }
+
+    #[inline]
+    pub fn own(&self) -> Instance
+        ensures ids { IsInstance self.now result }
+        ensures room { HasRoom result self.now.own_arguments self.now.own_lifetimes }
+        ensures filled { IsOwn self.now.rows self.now.table self.now.generics result }
+    {
+        self.own
+    }
+
+    #[inline]
+    pub fn set_own(&mut self, value: Instance)
+        requires ids { IsInstance self.old value }
+        requires room { HasRoom value 0 0 }
+        requires filled { IsOwn self.old.rows self.old.table self.old.generics value }
+        ensures rows { self.new.rows ≡ self.old.rows }
+        ensures adds { OnlyAdds self.old self.new × (self.new.locals ≡ self.old.locals) }
+        ensures steps { self.new.steps ≡ self.old.steps }
+        ensures arguments { self.new.own_arguments ≡ len value.arguments }
+        ensures lifetimes { self.new.own_lifetimes ≡ len value.lifetimes }
+    {
+        self.own = value;
+    }
+
+    #[inline]
+    pub fn last_callee(&self) -> Instance
+        ensures { IsInstance self.now result }
+    {
+        self.last_callee
+    }
+
+    #[inline]
+    pub fn set_last_callee(&mut self, value: Instance)
+        requires { IsInstance self.old value }
+        ensures { Grows self.old self.new }
+    {
+        self.last_callee = value;
+    }
+
+    #[inline]
+    pub fn found(&self) -> OriginId
+        ensures { HasOrigin self.now result }
+    {
+        self.found
+    }
+
+    #[inline]
+    pub fn set_found(&mut self, value: OriginId)
+        requires { HasOrigin self.old value }
+        ensures { KeepsOrigins self.old self.new }
+    {
+        self.found = value;
+    }
+
+    #[inline]
+    pub fn step(&self) -> StepId
+        ensures { IsReached self.now result }
+    {
+        self.step
+    }
+
+    #[inline]
+    pub fn set_step(&mut self, value: StepId)
+        requires { IsReached self.old value }
+        ensures { Grows self.old self.new }
+    {
+        self.step = value;
+    }
+
+    #[inline]
+    pub fn search(&self) -> u32 {
+        self.search
+    }
+
+    #[inline]
+    pub fn set_search(&mut self, value: u32)
+        ensures { KeepsOrigins self.old self.new }
+    {
+        self.search = value;
+    }
+
+    #[inline]
+    pub fn named_origins(&self) -> IdRange<key::Origin>
+        ensures { result.end ≤ self.now.origins }
+    {
+        IdRange::new(Id::new(0), self.named)
+    }
+
+    #[inline]
+    pub fn end_named_origins(&mut self, open_count: u32)
+        requires { open_count ≤ self.old.origins }
+        ensures grows { Grows self.old self.new }
+        ensures arguments { self.new.arguments ≡ self.old.arguments }
+    {
+        self.named = self.origins.next_id();
+        self.open_count = open_count;
+    }
+
+    /// The open lifetimes count back from the last. `None` if there are fewer.
+    #[inline]
+    pub fn open_origin(&self, index: u32) -> Option<OriginId>
+        ensures { IfSome result (HasOrigin self.now) }
+    {
+        if index < self.open_count {
+            Some(Id::new(self.named.index() - 1 - index))
+        } else {
+            None
+        }
+    }
+
+    // By type and by statement
+
+    #[inline]
+    pub fn entry(&self, ty: Ty) -> Entry
+        ensures valid { IsEntry self.now result }
+        ensures known {
+            IsKnownOf (world self.now) self.now.rows self.now.table self.now.generics ty result
+        }
+    {
+        match self.entries.find(Id::new(ty.index())) {
+            Some(entry) => entry,
+            None => Entry::Unknown,
+        }
+    }
+
+    #[inline]
+    pub fn set_entry(&mut self, ty: Ty, entry: Entry)
+        requires valid { IsEntry self.old entry }
+        requires known {
+            IsKnownOf (world self.old) self.old.rows self.old.table self.old.generics ty entry
+        }
+        ensures { Grows self.old self.new }
+    {
+        let index = ty.index();
+        self.entries.pad_past(index, Entry::Unknown);
+        self.entries.set(Id::new(index), entry);
+    }
+
+    #[inline]
+    pub fn is_traced(&self) -> bool
+        ensures { IsTrue result → 0 < self.now.traces }
+    {
+        self.traces.len() > 0
+    }
+
+    #[inline]
+    pub fn start_traces(&mut self, count: u32, unreached: Trace)
+        requires { IsInstance self.old unreached.callee }
+        ensures keeps { self.new ≡ record self.old { traces = count } }
+    {
+        self.traces.refill(count, unreached);
+    }
+
+    pub fn trace_count(&self) -> u32
+        ensures { result ≡ self.now.traces }
+    {
+        self.traces.len()
+    }
+
+    #[inline]
+    pub fn trace(&self, index: u32) -> Trace
+        requires { index < self.now.traces }
+        ensures { IsInstance self.now result.callee }
+    {
+        self.traces.get(Id::new(index))
+    }
+
+    #[inline]
+    pub fn set_trace(&mut self, point: Point, trace: Trace)
+        requires point { point.field-0 < self.old.traces }
+        requires trace { IsInstance self.old trace.callee }
+        ensures { Grows self.old self.new }
+    {
+        self.traces.set(Id::new(point.index()), trace);
+    }
+}

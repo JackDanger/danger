@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The word that a `fetch` stores.
+
+use Prim.Native.Nat
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked, sign_extend
+from Rattle.assembler.specs.Machine use bit, bit_count, byte_count, test_words, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Below, Bits8, Less, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use has_sign, is_narrow, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Scalar, a_bool, a_float, an_int, repr_of, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use IsCompiled
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, DescribedIn, PublicIn, Shared, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    represents_u64, usize_found, usize_is_u64
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use
+    Spells, is_atomic_layout, is_float_value, is_plain, same_low_bytes, typed_by
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use decoded_encodes
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_compiled
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    fits_word, less-to_word, low_bits-to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use
+    Agrees, CanApply, IsWordKind, binary_agrees, binary_word, unary_agrees, unary_word
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, Represents, extend, int_is_scalar, represents_of_holds, scalar_of, scalar_of_int
+from RattleDenotation.Context use Context, as_usize, concrete, usize_value
+from RattleDenotation.Intrinsics use atomic_layout, fetched
+from RattleFunction.Agreement use Encodes, is_own
+from RattleFunction.Processor use Encoding
+from RattleIntegers.Integer use ltb_ℤ, pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Operators use binary_value, int_binary
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, eqb_IntTy_refl, fits_iff, to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Ty, UnaryOp, can_fetch, strict, u64, u8, wrapping
+from RattleLanguage.Value use
+    Provenance, Value, bool, eqb_IntTy, float, from_bits, int, is_signed, maybe_nan, ptr, to_bits,
+    uninit, width
+from RattleMemory.Memory use has_address
+from native.Bits use bit_and-le_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub fetch_word : Scalar → (x y : ℕ) → BinaryOp → ℕ
+fetch_word kind x y Mir.bit_nand = unary_word UnaryOp.not kind (Nat.bit_and x y)
+fetch_word kind x y (BinaryOp.min _) = cond (test_words (cond (has_sign kind) Less Below) y x) y x
+fetch_word kind x y (BinaryOp.max _) = cond (test_words (cond (has_sign kind) Less Below) x y) y x
+fetch_word kind x y operator = binary_word kind x y operator
+
+abbrev pub changed_bytes : Context → BinaryOp → Layout → Value → (old : Bytes) → Option Bytes
+changed_bytes context operator layout value old =
+    bind (bind (layout.decode old) λ it. fetched context operator it value) (layout.encode 0)
+
+abbrev pub or_uninit : Option Bytes → Bytes
+or_uninit new = elim new [ some bytes ↦ bytes | none ↦ λ _. uninit ]
+
+-- ## Low bytes
+
+by_width : (is_signed : Bool) (w : Width) (word : ℕ)
+    → cond
+          (is_narrow w)
+          (cond is_signed (sign_extend (bit_count w) word) (word % 2 ^ bit_count w))
+          word
+        % 256 ^ byte_count w
+      ≡ word % 256 ^ byte_count w
+unfolding sign_extend
+by_width true Bits8 _ = grind_qf only
+by_width false Bits8 _ = omega only
+by_width _ _ _ = grind_qf only
+
+pub low_bytes-extend : (kind : Scalar) (word : ℕ)
+    → extend kind word % 256 ^ byte_count (scalar_width kind)
+      ≡ word % 256 ^ byte_count (scalar_width kind)
+low_bytes-extend kind word = by_width (has_sign kind) (scalar_width kind) word
+
+-- Adding and subtracting need no extension.
+pub low_bytes-add : (w : Width) (x word y total : ℕ)
+    → let size = 256 ^ byte_count w in
+      x % size ≡ word % size
+      → total % size ≡ wrap (x + y + 0) % size
+      → total % size ≡ (word + y) % size
+low_bytes-add Bits8 _ _ _ _ same adds = omega only (same, adds)
+low_bytes-add _ _ _ _ _ same adds = omega only (same, adds)
+
+pub low_bytes-twice : (w : Width) (word : ℕ)
+    → word % 256 ^ byte_count w % 256 ^ byte_count w ≡ word % 256 ^ byte_count w
+low_bytes-twice Bits8 _ = omega only
+low_bytes-twice _ _ = omega only
+
+pub spells_same : (Stands : Encoding) (size : ℕ) (bytes : Bytes) (a b : ℕ)
+    → a % 256 ^ size ≡ b % 256 ^ size
+    → Spells Stands size bytes a
+    → Spells Stands size bytes b
+spells_same Stands size bytes a b same spells i inside =
+    subst (Stands (bytes i)) (same_low_bytes size a b same i inside) (spells i inside)
+
+-- ## Values
+
+abbrev IsUncommon : BinaryOp → Type 0
+IsUncommon Mir.bit_nand = Unit
+IsUncommon (BinaryOp.min strict) = Unit
+IsUncommon (BinaryOp.max strict) = Unit
+IsUncommon _ = ⊥
+
+nand-bit : (a b : Bool) → Nat.bit_xor (Nat.bit_and (bit a) (bit b)) 1 ≡ bit (not (a && b))
+nand-bit true true = refl
+nand-bit false true = refl
+nand-bit _ _ = refl
+
+bits_fit : (ty : IntTy) (n : ℤ) → IsWordSized ty → to_bits ty n < 2 ^ width ty
+bits_fit u8 n is_sized = omega only (low_bits-to_word u8 n is_sized)
+bits_fit ty n is_sized = omega only (low_bits-to_word ty n is_sized)
+
+word_kind : (value : Value) (kind : Scalar)
+    → is_float_value value ≡ false
+    → scalar_of value ≡ some kind
+    → IsWordKind kind
+word_kind (int ty n) kind _ has_kind = subst IsWordKind (scalar_of_int ty n kind has_kind).1 tt
+word_kind (float _ _) _ wrong _ = absurd (cc only wrong)
+word_kind (maybe_nan _ _) _ wrong _ = absurd (cc only wrong)
+word_kind _ (a_float _) _ has_kind = cc only has_kind
+word_kind _ _ _ _ = tt
+
+mod _ (Public : Provenance → Type 0) (x y : ℕ) where
+  weakens : (Can : Type 0) (word : ℕ) (result : Option Value)
+      → Agrees Public Can word result
+      → Agrees Public Unit word result
+  weakens _ _ none _ = tt
+  weakens _ _ (some _) agrees = (tt, agrees.1)
+
+  mod _ (ty : IntTy) (a b : ℤ) (is_a : Represents Public x (int ty a))
+      (is_b : Represents Public y (int ty b)) where
+    picks : (ours theirs : Bool)
+        → ours ≡ theirs
+        → Represents Public (cond ours y x) (int ty (cond theirs b a))
+    picks true true _ = is_b
+    picks false false _ = is_a
+    picks _ _ wrong = absurd (cc only wrong)
+
+    ints_fetch : (operator : BinaryOp)
+        → IsUncommon operator
+        → Agrees Public Unit (fetch_word (an_int ty) x y operator) (int_binary operator ty a b)
+    ints_fetch Mir.bit_nand _ =
+        let both = Nat.bit_and (to_bits ty a) (to_bits ty b) in
+        let is_both : Represents Public (Nat.bit_and x y) (int ty (from_bits ty both)) =
+          (subst
+            (λ alike.
+              Agrees Public Unit (Nat.bit_and x y)
+                (cond alike (int_binary Mir.bit_and ty a b) none))
+            (eqb_IntTy_refl ty)
+            (binary_agrees Public (int ty a) (int ty b) Mir.bit_and (an_int ty) x y tt
+              (int_is_scalar ty a is_a.2) tt is_a is_b)).1 in
+        subst
+          (λ bits.
+            Agrees Public Unit (fetch_word (an_int ty) x y Mir.bit_nand)
+              (some (int ty (from_bits ty (2 ^ width ty - 1 - bits)))))
+          (to_bits-from_bits ty both
+            (omega only (bit_and-le_left (to_bits ty a) (to_bits ty b), bits_fit ty a is_a.2)))
+          (unary_agrees Public (int ty (from_bits ty both)) UnaryOp.not (an_int ty)
+            (Nat.bit_and x y) tt (int_is_scalar ty (from_bits ty both) is_a.2) tt is_both)
+    ints_fetch (BinaryOp.min strict) _ = (tt,
+        picks (test_words (cond (is_signed ty) Less Below) y x) (ltb_ℤ b a) (
+          rw (is_a.1, is_b.1)
+            (less-to_word (is_signed ty) b a (fits_word ty b is_a.2 is_b.0)
+              (fits_word ty a is_a.2 is_a.0))))
+    ints_fetch (BinaryOp.max strict) _ = (tt,
+        picks (test_words (cond (is_signed ty) Less Below) x y) (ltb_ℤ a b) (
+          rw (is_a.1, is_b.1)
+            (less-to_word (is_signed ty) a b (fits_word ty a is_a.2 is_a.0)
+              (fits_word ty b is_a.2 is_b.0))))
+    ints_fetch _ never = absurd never
+
+  if_alike : (operator : BinaryOp) (ty other : IntTy) (a b : ℤ) (kind : Scalar)
+      → IsUncommon operator
+      → scalar_of (int ty a) ≡ some kind
+      → Represents Public x (int ty a)
+      → Represents Public y (int other b)
+      → (alike : Bool) → eqb_IntTy ty other ≡ alike
+      → Agrees Public Unit
+          (fetch_word kind x y operator)
+          (cond alike (int_binary operator ty a b) none)
+  if_alike operator ty other a b kind is_uncommon has_kind is_a is_b true same =
+      subst (λ it. Agrees Public Unit (fetch_word it x y operator) (int_binary operator ty a b))
+        (scalar_of_int ty a kind has_kind).1
+        (ints_fetch ty a b is_a
+          (subst⁻¹ (λ it. Represents Public y (int it b)) (eq_of_eqb_IntTy ty other same) is_b)
+          operator is_uncommon)
+  if_alike _ _ _ _ _ _ _ _ _ _ false _ = tt
+
+  uncommon_agrees : (a b : Value) (operator : BinaryOp) (kind : Scalar)
+      → IsUncommon operator
+      → scalar_of a ≡ some kind
+      → IsWordKind kind
+      → Represents Public x a
+      → Represents Public y b
+      → Agrees Public Unit (fetch_word kind x y operator) (binary_value operator a b)
+  uncommon_agrees (float format _) _ _ kind _ has_kind is_word _ _ =
+      let same : kind ≡ a_float format = cc only has_kind in absurd (subst IsWordKind same is_word)
+  uncommon_agrees (maybe_nan format _) _ _ kind _ has_kind is_word _ _ =
+      let same : kind ≡ a_float format = cc only has_kind in absurd (subst IsWordKind same is_word)
+  uncommon_agrees (int ty a) (int other b) Mir.bit_nand kind _ has_kind _ is_a is_b =
+      if_alike Mir.bit_nand ty other a b kind tt has_kind is_a is_b (eqb_IntTy ty other) refl
+  uncommon_agrees (int ty a) (int other b) (BinaryOp.min strict) kind _ has_kind _ is_a is_b =
+      if_alike (BinaryOp.min strict) ty other a b kind tt has_kind is_a is_b (eqb_IntTy ty other)
+        refl
+  uncommon_agrees (int ty a) (int other b) (BinaryOp.max strict) kind _ has_kind _ is_a is_b =
+      if_alike (BinaryOp.max strict) ty other a b kind tt has_kind is_a is_b (eqb_IntTy ty other)
+        refl
+  uncommon_agrees (bool a) (bool b) Mir.bit_nand kind _ has_kind _ is_a is_b =
+      let same : kind ≡ a_bool = cc only has_kind in (tt, rw (same, is_a, is_b) (nand-bit a b))
+  uncommon_agrees (ptr _) (ptr _) Mir.bit_nand _ _ _ _ _ _ = tt
+  uncommon_agrees (ptr _) (ptr _) (BinaryOp.min strict) _ _ _ _ _ _ = tt
+  uncommon_agrees (ptr _) (ptr _) (BinaryOp.max strict) _ _ _ _ _ _ = tt
+  uncommon_agrees _ _ Mir.bit_nand _ _ _ _ _ _ = tt
+  uncommon_agrees _ _ (BinaryOp.min strict) _ _ _ _ _ _ = tt
+  uncommon_agrees _ _ (BinaryOp.max strict) _ _ _ _ _ _ = tt
+  uncommon_agrees _ _ _ _ never _ _ _ _ = absurd never
+
+  mod _ (a b : Value) (kind : Scalar) (has_kind : scalar_of a ≡ some kind)
+      (is_word : IsWordKind kind) (is_a : Represents Public x a)
+      (is_b : Represents Public y b) where
+    common_agrees : (operator : BinaryOp)
+        → IsCompiled operator
+        → Agrees Public Unit (binary_word kind x y operator) (binary_value operator a b)
+    common_agrees operator is_compiled =
+        weakens (CanApply (has_sign kind) x y operator) (binary_word kind x y operator)
+          (binary_value operator a b)
+          (binary_agrees Public a b operator kind x y is_compiled has_kind is_word is_a is_b)
+
+    fetch_agrees : (operator : BinaryOp)
+        → can_fetch operator ≡ true
+        → Agrees Public Unit (fetch_word kind x y operator) (binary_value operator a b)
+    fetch_agrees (Mir.add wrapping) _ = common_agrees (Mir.add wrapping) tt
+    fetch_agrees (Mir.sub wrapping) _ = common_agrees (Mir.sub wrapping) tt
+    fetch_agrees Mir.bit_and _ = common_agrees Mir.bit_and tt
+    fetch_agrees Mir.bit_or _ = common_agrees Mir.bit_or tt
+    fetch_agrees Mir.bit_xor _ = common_agrees Mir.bit_xor tt
+    fetch_agrees Mir.bit_nand _ =
+        uncommon_agrees a b Mir.bit_nand kind tt has_kind is_word is_a is_b
+    fetch_agrees (BinaryOp.min strict) _ =
+        uncommon_agrees a b (BinaryOp.min strict) kind tt has_kind is_word is_a is_b
+    fetch_agrees (BinaryOp.max strict) _ =
+        uncommon_agrees a b (BinaryOp.max strict) kind tt has_kind is_word is_a is_b
+    fetch_agrees _ wrong = absurd (cc only wrong)
+
+mod _ {linked : Linked} (this : Activation linked) (kind : Scalar) (ty : Ty) (layout : Layout)
+    (found : atomic_layout (the_context this) ty ≡ some layout)
+    (is_scalar : repr_of this.plan.shapes ty ≡ scalar_repr kind) where
+  kind_of : (value : Value) → is_some (layout.encode 0 value) ≡ true → scalar_of value ≡ some kind
+  kind_of value can_encode =
+      let (own, is_own, has_atomic) = bind_found (concrete (the_context this) ty) _ found in
+      subst (λ repr. HasRepr this repr value) is_scalar
+        (repr_of_type this ty value (
+          typed_by (concrete (the_context this) ty) (layout_of (the_declarations this)) own layout
+            value is_own (is_plain this own layout has_atomic).has_layout can_encode))
+
+  pub is_word_kind : IsWordKind kind
+  is_word_kind =
+      let (own, _, has_atomic) = bind_found (concrete (the_context this) ty) _ found in
+      let facts = is_plain this own layout has_atomic in
+      word_kind facts.example kind facts.is_no_float (kind_of facts.example facts.has_example)
+
+mod _ {linked : Linked} (this : Activation linked) (operator : BinaryOp)
+    (may_fetch : can_fetch operator ≡ true) (kind : Scalar) (shared : Shared) (y : ℕ)
+    (value : Value) (is_value : Represents (PublicIn this shared) y value) where
+  fetched_represents : (old new : Value) (x : ℕ)
+      → scalar_of old ≡ some kind
+      → IsWordKind kind
+      → Represents (PublicIn this shared) x old
+      → fetched (the_context this) operator old value ≡ some new
+      → Represents (PublicIn this shared) (fetch_word kind x y operator) new
+  fetched_represents (ptr pointer) new x has_kind is_word is_old gives =
+      let word = fetch_word kind x y operator in
+      let moved = binary_value operator (usize_value (the_context this) pointer.address) value in
+      let (address, has_address, is_new) =
+        bind_found (bind moved (as_usize (the_context this))) _ gives in
+      let (number, has_number, is_number) =
+        bind_found moved (as_usize (the_context this)) has_address in
+      let is_result : binary_value operator (int u64 (pos pointer.address)) value
+          ≡ some (int u64 (pos address)) =
+        ap (λ ty. binary_value operator (int ty (pos pointer.address)) value)
+          (sym (usize_is_u64 this))
+        ∙ has_number
+        ∙ ap some (usize_found this number address is_number) in
+      let stands =
+        (subst (Agrees (PublicIn this shared) Unit word) is_result (
+          fetch_agrees (PublicIn this shared) x y (int u64 (pos pointer.address)) value kind
+            has_kind is_word
+            (subst (λ n. Represents (PublicIn this shared) x (int u64 (pos n))) is_old.1
+              (represents_u64 (PublicIn this shared) x is_old.0))
+            is_value operator may_fetch)).1 in
+      let same : ptr (record pointer { address = address }) ≡ new = cc only is_new in
+      subst (Represents (PublicIn this shared) word) same (omega only stands.1,
+        omega only (stands.1, (fits_iff u64 (pos address)).0 stands.0), is_old.2)
+  fetched_represents old new x has_kind is_word is_old gives =
+      (subst (Agrees (PublicIn this shared) Unit (fetch_word kind x y operator)) gives (
+        fetch_agrees (PublicIn this shared) x y old value kind has_kind is_word is_old is_value
+          operator may_fetch)).1
+
+  pub spells_change : (ty : Ty) (layout : Layout)
+      → atomic_layout (the_context this) ty ≡ some layout
+      → repr_of this.plan.shapes ty ≡ scalar_repr kind
+      → (old : Bytes) (word : ℕ) → word < 2 ^ 64
+      → let Has =
+          Spells
+            (Encodes (DescribedIn this shared.tables) shared.memory)
+            (byte_count (scalar_width kind)) in
+        Has old word
+        → Has
+            (or_uninit (changed_bytes (the_context this) operator layout value old))
+            (fetch_word kind (extend kind word) y operator)
+  spells_change ty layout found is_scalar old word is_small spells =
+      by_change (changed_bytes (the_context this) operator layout value old) refl
+    where
+      by_change : (new : Option Bytes)
+          → changed_bytes (the_context this) operator layout value old ≡ new
+          → Spells
+              (Encodes (DescribedIn this shared.tables) shared.memory)
+              (byte_count (scalar_width kind))
+              (or_uninit new)
+              (fetch_word kind (extend kind word) y operator)
+      by_change none _ = λ _ _. tt
+      by_change (some bytes) changes =
+          let declarations = the_declarations this in
+          let it = is_atomic_layout this ty layout kind found is_scalar in
+          let (new, has_new, is_encoded) =
+            bind_found
+              (bind (layout.decode old) λ own. fetched (the_context this) operator own value) _
+              changes in
+          let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_new in
+          let (own, is_own, has_atomic) = bind_found (concrete (the_context this) ty) _ found in
+          let facts = is_plain this own layout has_atomic in
+          let again =
+            decoded_encodes declarations this.host.is_linked.is_for_x86
+              (DescribedIn this shared.tables) shared.memory first own layout old (word_bytes word)
+              facts.has_layout is_decoded
+              (λ i inside. (spells i (omega only (inside, it.has_size)), omega only)) word
+              λ _ _. refl in
+          let has_kind = kind_of this kind ty layout found is_scalar first (
+            ap is_some (
+              ap (λ (f : Value → Option Bytes). f first) (sym (facts.ignores_nans word))
+              ∙ again.1)) in
+          it.encodes shared _ new bytes
+            (fetched_represents first new (extend kind word) has_kind
+              (is_word_kind this kind ty layout found is_scalar)
+              (represents_of_holds declarations this.host.is_linked.is_for_x86
+                (DescribedIn this shared.tables) shared.memory word first kind has_kind is_small
+                (it.decodes shared word first old spells is_decoded))
+              is_fetched)
+            is_encoded

@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What was put off comes before an operation's own lines.
+
+from Prim.Native.Nat use ℕ
+from Rattle.flat.specs.Internal.Writing.Effects use Symbols
+from Rattle.flat.specs.Internal.Writing.Emitting use CatchesUp
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use State, act, computed, move, perform, stack_words, step
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, is_silent, op_at, parameter_keys, result_keys
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use
+    EndsWith, Goes, IsChosen, Runs, Sends, Settles, is_straight, run, simply, to_bind, to_branch,
+    to_call, to_jump, to_mark, to_return, to_stop, to_sync, to_table, to_turn, to_wait, to_write
+from Rattle.flat_machine.specs.Internal.Shows use Keeps, Sees, Setup, Waiting, settled
+from Rattle.flat_machine.specs.Lines use Line, effect
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.x64.specs.State use Core
+from RattleLanguage.Options use all, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from native.List use get_elem?
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev forgetting : State → State
+forgetting now = record now { incoming = λ _. none }
+
+-- ## The step
+
+mod _ (program : Program) (placement : Placement) (now : State) (symbol : ℕ → ℕ) where
+  steps_alike : (op : Op)
+      → is_silent op ≡ false
+      → ¬ (op.kind ≡ Kind.Incoming)
+      → step program placement (forgetting now) symbol op ≡ step program placement now symbol op
+  unfolding step computed
+  steps_alike record { kind = Kind.Nothing; .. } never _ = absurd (cc only never)
+  steps_alike record { kind = Kind.Constant; .. } never _ = absurd (cc only never)
+  steps_alike record { kind = Kind.Frame; .. } never _ = absurd (cc only never)
+  steps_alike record { kind = Kind.Incoming; .. } _ never = absurd (never refl)
+  steps_alike record { kind = Kind.Set; .. } loud _ = rw loud refl
+  steps_alike _ _ _ = refl
+
+  moves_alike :
+      is_silent (op_at program now.position) ≡ false
+      → ¬ ((op_at program now.position).kind ≡ Kind.Incoming)
+      → move program placement (forgetting now) symbol ≡ move program placement now symbol
+  unfolding move
+  moves_alike loud other = by_op _ refl
+    where
+      by_op : (found : Option Op)
+          → get_elem? program.ops now.position ≡ found
+          → move program placement (forgetting now) symbol ≡ move program placement now symbol
+      by_op none missing = rw missing refl
+      by_op (some op) found =
+          let same = op_found program now.position op found in
+          rw (found, steps_alike op (rw (← same) loud) (rw (← same) other)) refl
+
+-- ## Lines
+
+all_straight : (first second : List Line)
+    → all is_straight first ≡ true
+    → all is_straight second ≡ true
+    → all is_straight (first ++ second) ≡ true
+all_straight [] _ _ rest = rest
+all_straight (_ ∷ more) second front rest =
+    let later = all_straight more second (grind_qf only front) rest in grind_qf only (front, later)
+
+pub runs_both : (place : Symbols) (first second : List Line) (core middle : Core)
+    → run place first core ≡ some middle
+    → run place (first ++ second) core ≡ run place second middle
+unfolding run
+runs_both place [] second _ _ same = ap (run place second) (cc only same)
+runs_both place (line ∷ rest) second core middle ran =
+    let (after, found, more) = bind_found (effect (λ _. 0) place line 0 core) _ ran in
+    rw found (runs_both place rest second after.core middle more)
+
+mod _ (it : Setup) where
+  pub still_sees : {place : Symbols} {core new : Core} {memory : Mem}
+      → Sees it place core memory
+      → Keeps it core new memory memory
+      → Sees it place new memory
+  still_sees sees keeps =
+      let same_rsp = keeps.registers 4 (inl refl) in
+      record {
+        is_low = rw same_rsp sees.is_low;
+        has_symbols = sees.has_symbols;
+        symbols_are_low = sees.symbols_are_low;
+        has_bytes = λ address may.
+            let (had, outside) = sees.has_bytes address may in
+            let kept = keeps.bytes address in
+            let holds = it.is_allocated.is_laid_out.holds_area in
+            (grind_qf only (had, outside, kept, holds), rw same_rsp outside);
+        are_low = sees.are_low;
+        may_read = rw keeps.rights sees.may_read;
+        may_write = rw keeps.rights sees.may_write;
+        has_spills = rw (keeps.rights, same_rsp) sees.has_spills;
+      }
+
+  pub keeps_both : {old middle new : Core} {memory later : Mem}
+      → Keeps it old middle memory memory
+      → Keeps it middle new memory later
+      → Keeps it old new memory later
+  keeps_both first second = record {
+    rights = second.rights ∙ first.rights;
+    registers = λ register which. second.registers register which ∙ first.registers register which;
+    bytes = λ address.
+        let same_rsp = first.registers 4 (inl refl) in
+        let before = first.bytes address in
+        let after = second.bytes address in grind_qf only (same_rsp, before, after);
+  }
+
+  mod _ (position : ℕ) (before : Waiting) (first : List Line)
+      (catches_up : CatchesUp it position before first) where
+    runs_after :
+        {rest : List Line} {Then Known : State → Mem → (old new : Core) → Type 0}
+        {If Needed : State → Mem → Type 0}
+        → Runs it position false settled rest Known Needed
+        → ((now : State) (memory : Mem)
+            → now.position ≡ position
+            → If now memory
+            → Needed (forgetting now) memory)
+        → ((now : State) (memory : Mem) (old middle new : Core)
+            → now.position ≡ position
+            → Keeps it old middle memory memory
+            → Known (forgetting now) memory middle new
+            → Then now memory old new)
+        → Runs it position false before (first ++ rest) Then If
+    runs_after {rest} runs needs gives = record {
+      are_straight = all_straight first rest catches_up.are_straight runs.are_straight;
+      runs = λ place now memory core is_here shows sees holds.
+          let (middle, ran, (shown, keeps)) =
+            catches_up.runs place now memory core is_here shows sees tt in
+          let (new, ran_on, known) =
+            runs.runs place (forgetting now) memory middle is_here shown (still_sees sees keeps)
+              (needs now memory is_here.0 holds) in
+          (new, runs_both place first rest core middle ran ∙ ran_on,
+            gives now memory core middle new is_here.0 keeps known);
+    }
+
+    pub settles_after : {rest : List Line}
+        → Settles it position false settled rest
+        → Settles it position false before (first ++ rest)
+    settles_after settles =
+        runs_after settles (λ _ _ _ quiet. quiet)
+          λ _ _ _ _ _ _ keeps (shows, kept). (shows, keeps_both keeps kept)
+
+    ends_after : {rest last : List Line} {Known Then : List Line → Type 0}
+        → EndsWith it rest last Known
+        → ((front : List Line) → Known front → Then (first ++ front))
+        → EndsWith it (first ++ rest) last Then
+    ends_after {last = last} (front, split, known) gives =
+        (first ++ front, rw split (sym (append_assoc first front last)), gives front known)
+
+    mod _ (loud : is_silent (op_at it.program position) ≡ false)
+        (other : ¬ ((op_at it.program position).kind ≡ Kind.Incoming)) where
+      acts_alike : (now : State) (memory : Mem)
+          → now.position ≡ position
+          → act it.program it.placement (forgetting now) memory
+            ≡ act it.program it.placement now memory
+      acts_alike now memory is_here =
+          ap (λ own. perform own memory)
+            (moves_alike it.program it.placement now memory.space.symbol (rw is_here loud)
+              (rw is_here other))
+
+      still_goes : (rest : List Line) (now : State) (memory : Mem)
+          → now.position ≡ position
+          → Goes it position false before (first ++ rest) now memory
+          → Goes it position false settled rest (forgetting now) memory
+      still_goes _ now memory is_here (next, later, goes) =
+          (next, later, acts_alike now memory is_here ∙ goes)
+
+      sends_after : (keys : State → List ℕ) {rest : List Line}
+          → ((now : State) → keys (forgetting now) ≡ keys now)
+          → Sends it position settled keys rest
+          → Sends it position before keys (first ++ rest)
+      sends_after _ {rest} same sends =
+          runs_after sends (still_goes rest) λ now memory _ _ _ is_here keeps known next later goes.
+            let (junk, going, sent, fits, shows, kept) =
+              known next later (acts_alike now memory is_here ∙ goes) in
+            (junk, going, rw (← same now) sent, fits, shows, keeps_both keeps kept)
+
+      pub chosen_after : {rest : List Line} {after : Waiting}
+          → IsChosen it position (op_at it.program position) settled rest after
+          → IsChosen it position (op_at it.program position) before (first ++ rest) after
+      chosen_after {rest} (simply kind does) = simply kind (
+          runs_after does (still_goes rest) λ now memory _ _ _ is_here keeps known next later goes.
+            let (junk, shows, kept) = known next later (acts_alike now memory is_here ∙ goes) in
+            (junk, shows, keeps_both keeps kept))
+      chosen_after (to_write kind (front, second, split, Ready, runs, finishes, straight)) =
+          to_write kind (first ++ front, second, rw split (sym (append_assoc first front second)),
+            Ready,
+            runs_after runs (still_goes front)
+              λ now memory _ _ _ is_here keeps known next later goes.
+                let (junk, shows, ready, stays, kept) =
+                  known next later (acts_alike now memory is_here ∙ goes) in
+                (junk, shows, ready, stays, keeps_both keeps kept),
+            finishes, straight)
+      chosen_after (to_sync kind syncs) = to_sync kind (record {
+        first = first ++ syncs.first;
+        instruction = syncs.instruction;
+        last = syncs.last;
+        has_lines = rw syncs.has_lines (sym (append_assoc first syncs.first _));
+        last_is_straight = syncs.last_is_straight;
+        Ready = syncs.Ready;
+        prepares =
+            runs_after syncs.prepares (still_goes syncs.first)
+              λ now memory _ _ _ is_here keeps known next later goes.
+                let (junk, going, ready, kept) =
+                  known next later (acts_alike now memory is_here ∙ goes) in
+                (junk, going, ready, keeps_both keeps kept);
+        accesses = syncs.accesses;
+        finishes = syncs.finishes;
+      })
+      chosen_after (to_wait kind settles) = to_wait kind (settles_after settles)
+      chosen_after (to_call kind is_due ends) = to_call kind is_due (
+          ends_after ends
+            λ _. sends_after (λ now. parameter_keys (stack_words now.outgoing)) λ _. refl)
+      chosen_after (to_return kind ends) =
+          to_return kind (ends_after ends λ _. sends_after (λ _. result_keys) λ _. refl)
+      chosen_after (to_bind kind ends) = to_bind kind (ends_after ends λ _. settles_after)
+      chosen_after (to_jump kind ends) = to_jump kind (ends_after ends λ _. settles_after)
+      chosen_after (to_branch kind ends) = to_branch kind (
+          ends_after ends λ front tests.
+            runs_after tests (still_goes front)
+              λ _ _ _ _ _ _ keeps (answer, shows, kept). (answer, shows, keeps_both keeps kept))
+      chosen_after (to_mark kind ends) = to_mark kind (
+          ends_after ends λ front tests.
+            runs_after tests (still_goes front)
+              λ _ _ _ _ _ _ keeps (answer, shows, kept). (answer, shows, keeps_both keeps kept))
+      chosen_after (to_turn head copy kind copied ends) =
+          to_turn head copy kind copied (ends_after ends λ _. settles_after)
+      chosen_after (to_table key labels kind is_run ends) = to_table key labels kind is_run (
+          ends_after ends λ _ picks.
+            runs_after picks (λ _ _ _ quiet. quiet)
+              λ _ _ _ _ _ _ keeps known n found.
+                let (fits, far, spared) = known n found in
+                (fits, far,
+                  λ later entered.
+                    let (shows, kept) = spared later entered in (shows, keeps_both keeps kept)))
+      chosen_after (to_stop kind) = to_stop kind

@@ -1,0 +1,241 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The crates that the command line lists.
+
+use cli::arguments::{Arguments, has_name, name_and_path, parse_name};
+use cli::disk;
+use link_versions::Versions;
+use mir_library::Layouts;
+use resolve::Interface;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Drop)]
+pub struct Crate<'a> {
+    pub position: usize,
+    pub name: &'a str,
+    /// Its root, or the interface of a crate that is already built.
+    pub path: &'a str,
+    pub dependencies: Vec<&'a str>,
+    /// Their positions.
+    pub below: Vec<usize>,
+    pub features: Vec<String>,
+    pub has_debug_assertions: bool,
+    pub edition: Option<u16>,
+    pub variables: Vec<(String, String)>,
+    pub options: Vec<String>,
+    pub valued_options: Vec<(String, String)>,
+    pub aliases: Vec<(String, String)>,
+    pub is_library: bool,
+    /// Whether some source depends on it.
+    pub is_wanted: bool,
+    /// The dependencies that all of those sources have too.
+    pub given: Vec<&'a str>,
+    /// The sources among its dependencies whose items no built crate has a copy of.
+    pub partners: Vec<&'a str>,
+    /// The longest chain of crates that depend on it.
+    pub height: usize,
+}
+
+/// What a crate gives to its dependents.
+#[derive(Clone, Drop)]
+pub struct Interfaces {
+    pub types: Interface,
+    pub layouts: Layouts,
+    /// What each one's file records, if the crate is already built.
+    recorded: Arc<(Versions, Versions)>,
+}
+
+impl<'a> Crate<'a> {
+    /// For a crate that is already built, its files' path without their extension.
+    #[never_panics]
+    pub fn built(&self) -> Option<&'a str> {
+        let path = self.path;
+        path.strip_suffix(".rti")
+    }
+}
+
+impl Interfaces {
+    /// Those of a crate that this process compiles.
+    #[never_panics]
+    pub fn made(types: Interface, layouts: Layouts) -> Interfaces {
+        Interfaces {
+            types,
+            layouts,
+            recorded: Arc::new((Versions::none(), Versions::none())),
+        }
+    }
+
+    /// The caller has to see whether the layouts turn out to be damaged.
+    #[never_panics]
+    #[unconfined]
+    pub fn open(stem: &str) -> Result<Interfaces, String> {
+        let (of_types, types) = disk::read_interface(&format!("{stem}.rti"))?;
+        let (of_layouts, layouts) = disk::open_layouts(&format!("{stem}.rtc"))?;
+        Ok(Interfaces {
+            types,
+            layouts,
+            recorded: Arc::new((of_types, of_layouts)),
+        })
+    }
+
+    /// The sources are checked against these, so the crate's code has to be of the same version.
+    #[never_panics]
+    pub fn add_to(&self, code: &mut Versions) {
+        code.add_dependency(&self.recorded.0);
+        code.add_dependency(&self.recorded.1);
+    }
+
+    /// It skips a crate that has published none.
+    #[never_panics]
+    pub fn of_each<'a>(
+        names: &[&'a str],
+        published: &HashMap<&'a str, Interfaces>,
+    ) -> Vec<Interfaces> {
+        let mut found = Vec::new();
+        for name in names {
+            if let Some(it) = published.get(name) {
+                found.push(it.clone());
+            }
+        }
+        found
+    }
+}
+
+/// Each word is `NAME=PATH`, with a comma and a name for each dependency.
+#[never_panics]
+pub fn parse<'a>(
+    words: &'a [&'a str],
+    arguments: &Arguments<'_>,
+) -> Result<Vec<Crate<'a>>, String> {
+    let (mut crates, mut names, mut first_named) = (Vec::new(), HashMap::new(), HashMap::new());
+    for &word in words {
+        let mut it = parse_one(word, &names, &crates, &mut first_named, arguments)?;
+        if names.insert(it.name, it.position).is_some() {
+            return Err(format!("error: two crates are named `{}`", it.name));
+        }
+        if it.built().is_some() && !all_are_built(&crates) {
+            return Err(format!(
+                "error: `{}` is already built, so it has to come before any source",
+                it.name
+            ));
+        }
+        if it.built().is_none() {
+            add_dependent(&mut crates, &it.dependencies);
+            it.partners = partners_among(&crates, &it.dependencies);
+        }
+        crates.push(it);
+    }
+    measure_chains(&mut crates);
+    Ok(crates)
+}
+
+/// Each crate comes after its dependencies.
+#[never_panics]
+fn measure_chains(crates: &mut [Crate<'_>]) {
+    let mut heights = HashMap::new();
+    'heights: for it in crates.iter_mut().rev() {
+        it.height = heights.get(&it.name).copied().unwrap_or(0);
+        'above: for &name in &it.dependencies {
+            let height = heights.entry(name).or_insert(0usize);
+            *height = (*height).max(it.height.saturating_add(1));
+        }
+    }
+}
+
+#[never_panics]
+fn add_dependent(earlier: &mut [Crate<'_>], dependencies: &[&str]) {
+    for it in earlier {
+        if has_name(dependencies, it.name) {
+            it.is_wanted = true;
+            it.given = shared_names(&it.given, dependencies);
+        }
+    }
+}
+
+/// A built crate's copy of an item may be stale. The standard library depends on no other crate.
+#[never_panics]
+fn partners_among<'a>(earlier: &[Crate<'a>], dependencies: &[&str]) -> Vec<&'a str> {
+    let mut partners = Vec::new();
+    for it in earlier {
+        if it.built().is_some() && !it.is_library {
+            return Vec::new();
+        }
+        if !it.is_library && has_name(dependencies, it.name) {
+            partners.push(it.name);
+        }
+    }
+    partners
+}
+
+#[never_panics]
+fn shared_names<'a>(names: &[&'a str], others: &[&str]) -> Vec<&'a str> {
+    let mut shared = Vec::new();
+    for &name in names {
+        if has_name(others, name) {
+            shared.push(name);
+        }
+    }
+    shared
+}
+
+#[never_panics]
+fn all_are_built(crates: &[Crate<'_>]) -> bool {
+    match crates.last() {
+        Some(last) => last.built().is_some(),
+        None => true,
+    }
+}
+
+#[never_panics]
+fn parse_one<'a>(
+    word: &'a str,
+    earlier: &HashMap<&'a str, usize>,
+    crates: &[Crate<'a>],
+    first_named: &mut HashMap<usize, usize>,
+    arguments: &Arguments<'_>,
+) -> Result<Crate<'a>, String> {
+    let (name, rest) = name_and_path(word)?;
+    let mut parts = rest.split(",");
+    let path = parts.next().unwrap_or(rest);
+
+    let (mut named, has_source) = (Vec::new(), !path.ends_with(".rti"));
+    for part in parts {
+        let Some(&position) = earlier.get(&part) else {
+            return Err(format!("error: `{part}` has to come before `{name}`"));
+        };
+        let count = first_named.len();
+        let rank = match crates.get(position) {
+            Some(it) if has_source && it.built().is_some() => *first_named.entry(position).or_insert(count),
+            _ => usize::MAX,
+        };
+        named.push((rank, position, part));
+    }
+
+    // Crates share the load of the built ones that they start with, however each names them.
+    named.sort_by_key(|it| it.0);
+    let below: Vec<usize> = named.iter().map(|it| it.1).collect();
+    let dependencies: Vec<&str> = named.iter().map(|it| it.2).collect();
+    let (options, valued_options) = arguments.options_of(name);
+    Ok(Crate {
+        position: earlier.len(),
+        name: parse_name(name)?,
+        path,
+        features: arguments.features_of(name),
+        has_debug_assertions: arguments.has_debug_assertions(name),
+        edition: arguments.edition_of(name),
+        variables: arguments.variables_of(name),
+        options,
+        valued_options,
+        aliases: arguments.aliases_of(name),
+        is_library: has_name(&arguments.library_crates, name),
+        is_wanted: false,
+        given: dependencies.clone(),
+        partners: Vec::new(),
+        height: 0,
+        dependencies,
+        below,
+    })
+}

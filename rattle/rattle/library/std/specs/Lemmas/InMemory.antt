@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For streams over slices and vectors: what a call that loops does in all.
+
+from Prim.Native.Nat use min, ℕ, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.std.specs.Lemmas.Streams use bytes
+from Rattle.std.specs.Lemmas.StreamsKnown use
+    IsSource, ahead, appends_put, buffered_appends_all, buffered_looks_ahead, copies_take, drains,
+    empties, takes_through, tried
+from Rattle.std.specs.System.Io.Buffers use
+    Consumes, Limited, Reader, ReadsLimited, Refills, Unwraps, Writer, WritesAllBuffered
+from Rattle.std.specs.System.Io.Memory use Appends, AppendsAll, Copies, Empties, TakesThrough
+from Rattle.std.specs.System.Io.Streams use
+    Answer, AsText, CopiesAll, Done, Reading, ReadsToEnd, ReadsUntil, Relays, Steps, Writing,
+    no_step, one_more, through
+from RattleGenerated.Prelude use Err, Ok
+from RattleOwnership.References use RefValue
+from native.List use length, take, take-append, take-append_of_le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- ---- Any source and sink
+
+mod _ {R W : Type 0} (reads : Reading R ℕ) (left : R → List ℕ) (known : IsSource reads left)
+    (writes_all : Writing W (Unit {0})) (held : W → List ℕ)
+    (all : (before : W) (given : List ℕ) (result : Done) (after : W)
+      → writes_all before given result after
+      → AppendsAll (held before) given result (held after)) where
+  relayed : {before after : R × W} {got : List ℕ}
+      → Steps (Relays reads writes_all) before got after
+      → (left before.0 ≡ got ++ left after.0) × (held after.1 ≡ held before.1 ++ got)
+  relayed no_step = (refl, grind bytes)
+  relayed {after = after} (one_more _ more middle steps ((old, new, result, read, _, got), inl wrote) is) =
+      grind (bytes, relayed steps, known middle.0 old new result after.0 read,
+        all middle.1 more (Ok tt) after.1 wrote)
+  relayed {after = after} (one_more _ _ middle steps ((old, new, result, read, _, got), inr none) is) =
+      grind (bytes, relayed steps, known middle.0 old new result after.0 read)
+
+  pub copies_all : (before : R × W) (result : Answer ℕ) (after : R × W)
+      → CopiesAll reads writes_all before result after
+      → (result ≡ Ok (min (length (left before.0)) (2 ^ 64 - 1)))
+        × (left after.0 ≡ [])
+        × (held after.1 ≡ held before.1 ++ left before.0)
+  copies_all _ (Ok _) _ (_, _, steps, (counts, ended, same)) =
+      grind (bytes, relayed steps, tried reads left known ended)
+  copies_all _ (Err _) _ (_, _, _, inl (failed, _, _)) = absurd (grind only (tried reads left known failed))
+  copies_all _ (Err error) after (_, middle, _, inr (more, _, failed)) =
+      absurd (grind only (all middle.1 more (Err error) after.1 failed).0)
+
+pub limited_source : {R : Type 0} (reads : Reading R ℕ) (left : R → List ℕ)
+    → IsSource reads left
+    → IsSource (ReadsLimited reads) λ it. take it.limit (left it.inner)
+limited_source _ _ _ _ _ _ _ _ (inl (spent, nothing, _, same)) = (0, nothing, omega, grind, λ _ _. grind)
+limited_source _ left known before old _ result after (inr (front, some, read, long, is, counts)) =
+    let (count, ok, fits, parts, ends) = known before.inner (take before.limit old) front result after.inner read in
+    (count, ok, grind bytes,
+      grind (bytes, take-append before.limit (take count front) (left after.inner),
+        take-append_of_le count front),
+      grind bytes)
+
+pub through_within : (delimiter : ℕ) (source : List ℕ) → length (through delimiter source) ≤ length source
+through_within _ [] = omega
+through_within delimiter (_ ∷ rest) = grind only (through_within delimiter rest)
+
+-- Text is added whole or not at all.
+pub adds_line : (source old new : List ℕ) (result : Answer ℕ) (rest : List ℕ)
+    → AsText (TakesThrough 10) source old new result rest
+    → (new ≡ old ++ through 10 source) ⊎ (new ≡ old)
+adds_line _ _ _ _ _ (_, _, took, inl (_, is, _)) = inl (grind only (took.1, is))
+adds_line _ _ _ _ _ (_, _, _, inr (_, is, _)) = inr is
+
+-- ---- Slices and vectors
+
+abbrev pub Slice : Type 0
+Slice = RefValue (List ℕ)
+
+abbrev pub slice_reads : Reading Slice ℕ
+slice_reads before old new result after = Copies before.now old new result after.now
+
+abbrev pub unread : Slice → List ℕ
+unread it = it.now
+
+pub slice_source : IsSource slice_reads unread
+slice_source before old new result after = copies_take before.now old new result after.now
+
+pub slice_copied : (before : Slice × List ℕ) (result : Answer ℕ) (after : Slice × List ℕ)
+    → CopiesAll slice_reads AppendsAll before result after
+    → (result ≡ Ok (min (length before.0.now) (2 ^ 64 - 1)))
+      × (after.0.now ≡ [])
+      × (after.1 ≡ before.1 ++ before.0.now)
+slice_copied = copies_all slice_reads unread slice_source AppendsAll (λ it. it) λ _ _ _ _ it. it
+
+pub slice_taken : (before : Limited Slice) (old new : List ℕ) (result : Answer ℕ) (after : Limited Slice)
+    → ReadsToEnd (ReadsLimited slice_reads) before old new result after
+    → Empties (take before.limit before.inner.now) old new result (take after.limit after.inner.now)
+slice_taken =
+    empties (ReadsLimited slice_reads) (λ it. take it.limit it.inner.now)
+      (limited_source slice_reads unread slice_source)
+
+pub buffered_until : (delimiter : ℕ) (before : Reader Slice) (old new : List ℕ) (result : Answer ℕ)
+    (after : Reader Slice)
+    → ReadsUntil (Refills slice_reads) Consumes delimiter before old new result after
+    → TakesThrough delimiter (ahead unread before) old new result (ahead unread after)
+buffered_until = takes_through (buffered_looks_ahead slice_reads unread slice_source)
+
+pub buffered_line : (before : Reader Slice) (old new : List ℕ) (result : Answer ℕ) (after : Reader Slice)
+    → AsText (ReadsUntil (Refills slice_reads) Consumes 10) before old new result after
+    → AsText (TakesThrough 10) (ahead unread before) old new result (ahead unread after)
+buffered_line before _ _ _ after (got, answer, read, text) =
+    (got, answer, buffered_until 10 before [] got answer after read, text)
+
+pub buffered_written : (before : Writer (List ℕ)) (given : List ℕ) (result : Done) (after : Writer (List ℕ))
+    → WritesAllBuffered Appends AppendsAll before given result after
+    → AppendsAll (before.inner ++ before.pending) given result (after.inner ++ after.pending)
+buffered_written = buffered_appends_all Appends (λ it. it) appends_put AppendsAll λ _ _ _ _ it. it
+
+pub unwrapped : (before : Writer (List ℕ)) (inner : List ℕ)
+    → Unwraps Appends before (Ok inner)
+    → inner ≡ before.inner ++ before.pending
+unwrapped before _ it = (drains Appends (λ it. it) appends_put before (Ok tt) _ it).1

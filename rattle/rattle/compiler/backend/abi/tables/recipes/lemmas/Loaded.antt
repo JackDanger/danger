@@ -1,0 +1,478 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A recipe's code, once it is linked, has its data.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Appends use split_text
+from Rattle.assembler.specs.Loaded use Detours, HasText, IsLoaded, Linked, routed, through
+from Rattle.object.specs.Code use
+    AreInside, Code, field_value, fill, little_endian, long_distance, overwrite, relocate, width
+from Rattle.object.specs.Lemmas.Relocate use
+    inside_larger, inside_with, length-little_endian, length-relocate, relocate-append
+from Rattle.object.types use
+    relocation-Field as Field, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.recipes.specs.Data use Datums
+from Rattle.recipes.specs.Lemmas.Lists use map_both, moved, regroup, the
+from Rattle.recipes.specs.Lemmas.Lying use
+    IsThere, Lies, Site, lies_last, site_at, units_in, units_in_both, width_of
+from Rattle.recipes.specs.Lemmas.Results use source_of
+from Rattle.recipes.specs.Loops use Repeats, again, never
+from Rattle.recipes.specs.Recipes use targets_of
+from Rattle.recipes.specs.Writing use
+    Emits, IsWrittenAs, Output, Resolves, ResolvesOperand, Writes, WritesPlain, no_output,
+    target_of, with_bytes, with_distance, with_field
+from Rattle.recipes.types use
+    data-Datum as Datum, data-Operand as Operand, data-Reference as Reference, writer-Raw as Raw,
+    writer-Written as Written
+from Rattle.table_linking.specs.Codes use IsLoadedAt, address_for, symbol_for
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Widths use w64
+from RattleLists.Cases use is_there
+from RattleLists.Members use in_front, in_front_or_last, in_map, last_is_in
+from RattleTables.Encoding use HasUnit, IsOperand, Leads, past
+from RattleTables.Executable use Executable, number_at
+from RattleTables.Table use IsIn, type_item
+from native.List use drop, length, length-append, take
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Its relocations are inside it, and none goes by way of a stub.
+abbrev IsWhole : Output → Type 0
+IsWhole it =
+    AreInside it.relocations (length it.bytes)
+    × ((detours : Detours) (base : ℕ) → map (routed detours base) it.relocations ≡ it.relocations)
+
+data IsHalf : Field → Type 0 where
+  is_low : IsHalf Field.WordLow
+  is_high : IsHalf Field.WordHigh
+
+has_no_stub : {field : Field} → IsHalf field → (gap : Option ℕ) → through gap field ≡ field
+has_no_stub _ none = refl
+has_no_stub is_low (some _) = refl
+has_no_stub is_high (some _) = refl
+
+as_word : {field : Field}
+    → IsHalf field
+    → (offset place to : ℕ) (bytes : List ℕ)
+    → (width field ≡ 4)
+      × (fill field offset place to bytes ≡ overwrite offset (field_value field place to) bytes)
+as_word is_low _ _ _ _ = (refl, refl)
+as_word is_high _ _ _ _ = (refl, refl)
+
+relocates_last :
+    (address : Symbol → ℕ) (base : ℕ) (relocations : List (Relocation Symbol))
+    (last : Relocation Symbol) (bytes : List ℕ)
+    → relocate address base (relocations ++ [ last ]) bytes
+      ≡ fill last.field last.offset
+          (base + last.offset)
+          (address last.target)
+          (relocate address base relocations bytes)
+relocates_last _ _ [] _ _ = refl
+relocates_last address base (_ ∷ rest) last _ = relocates_last address base rest last _
+
+overwrites_last : (bytes : List ℕ) (offset word : ℕ)
+    → length bytes ≡ offset
+    → overwrite offset word (bytes ++ [ 0, 0, 0, 0 ]) ≡ bytes ++ little_endian 4 word
+unfolding overwrite
+overwrites_last bytes offset word is_end =
+    (λ i.
+      front bytes offset is_end i
+      ++ little_endian 4 word
+      ++ nothing_after (bytes ++ [ 0, 0, 0, 0 ]) (offset + 4)
+          (omega only (is_end, length-append bytes [ 0, 0, 0, 0 ])) i)
+    ∙ append-nil (bytes ++ little_endian 4 word)
+  where
+    front :
+        (own : List ℕ) (count : ℕ) → length own ≡ count → take count (own ++ [ 0, 0, 0, 0 ]) ≡ own
+    front [] zero _ = refl
+    front [] (suc _) wrong = absurd (omega only wrong)
+    front (_ ∷ _) zero wrong = absurd (omega only wrong)
+    front (first ∷ rest) (suc count) same = λ i. first ∷ front rest count (omega only same) i
+
+    nothing_after : (own : List ℕ) (count : ℕ) → length own ≤ count → drop count own ≡ []
+    nothing_after [] zero _ = refl
+    nothing_after [] (suc _) _ = refl
+    nothing_after (_ ∷ _) zero wrong = absurd (omega only wrong)
+    nothing_after (_ ∷ rest) (suc count) enough = nothing_after rest count (omega only enough)
+
+abbrev from_bytes : List ℕ → ℕ
+from_bytes [] = 0
+from_bytes (low ∷ rest) = low + 256 * from_bytes rest
+
+mod _ where
+  unfolding little_endian
+
+  from_two : (n : ℕ) → n < 256 ^ 2 → from_bytes (little_endian 2 n) ≡ n
+  from_two _ fits = omega only fits
+
+  from_four : (n : ℕ) (rest : List ℕ)
+      → from_bytes (little_endian 4 n ++ rest) ≡ n % 2 ^ 32 + 2 ^ 32 * from_bytes rest
+  from_four _ _ = omega
+
+  from_halves : (low high : ℕ)
+      → from_bytes (little_endian 4 low ++ little_endian 4 high)
+        ≡ low % 2 ^ 32 + 2 ^ 32 * (high % 2 ^ 32)
+  from_halves low high =
+      from_four low (little_endian 4 high)
+      ∙ ap (λ n. low % 2 ^ 32 + 2 ^ 32 * n)
+          (from_four high [] ∙ the (high % 2 ^ 32 + 2 ^ 32 * 0 ≡ high % 2 ^ 32) omega)
+
+  from_eight : (n : ℕ) → n < 256 ^ 8 → from_bytes (little_endian 8 n) ≡ n
+  from_eight n fits = from_halves n (n / 256 / 256 / 256 / 256) ∙ omega only fits
+
+  pub two_bytes : (n : ℕ) → n < 65536 → little_endian 2 n ≡ [ n % 256, n / 256 ]
+  two_bytes n fits =
+      let high : n / 256 % 256 ≡ n / 256 = omega only fits in λ i. [ n % 256, high i ]
+
+  pub eight_bytes : (n : ℕ) → little_endian 8 n ≡ to_le_bytes w64 n
+  eight_bytes _ = grind_qf
+
+leads_there : (at to : ℕ)
+    → to < 2 ^ 64
+    → (at
+          + (field_value Field.WordLow at to % 2 ^ 32
+              + 2 ^ 32 * (field_value Field.WordHigh (at + 4) to % 2 ^ 32)))
+        % 2 ^ 64
+      ≡ to
+leads_there at to fits =
+    let same : long_distance (at + 4) (to + 4) ≡ long_distance at to = omega in
+    let low : field_value Field.WordLow at to ≡ long_distance at to % 2 ^ 32 = omega in
+    let whole : field_value Field.WordLow at to % 2 ^ 32
+          + 2 ^ 32 * (field_value Field.WordHigh (at + 4) to % 2 ^ 32)
+        ≡ long_distance at to =
+      omega only (same, low) in
+    ap (λ n. (at + n) % 2 ^ 64) whole ∙ omega only fits
+
+mod _ (executable : Executable) (address : ℕ) (linked : Linked)
+    (reads : (at n : ℕ)
+      → HasText linked.text at [ n ]
+      → linked.start ≤ at
+      → executable.byte at ≡ some n) where
+  has_number : (bytes : List ℕ) {at : ℕ}
+      → HasText linked.text at bytes
+      → linked.start ≤ at
+      → number_at executable (length bytes) at ≡ some (from_bytes bytes)
+  has_number [] _ _ = refl
+  has_number (low ∷ rest) {at} text inside =
+      let (first, later) = split_text [ low ] rest text in
+      rw (reads at low first inside, has_number rest later (omega only inside))
+
+  record IsInText (it : Output) : Type 0 where
+    is_inside : linked.start ≤ address
+    has_text : HasText linked.text address (relocate linked.address address it.relocations it.bytes)
+
+  abbrev Loads : Output → Type 0
+  Loads it =
+      IsInText it
+      × ((to : Reference)
+          → IsIn to it.references
+          → address_for executable (target_of to)
+            ≡ some (linked.address (symbol_for (target_of to))))
+
+  -- That many units follow the old ones, and `Then` holds of where they are.
+  record Appends (old new : Output) (units : ℕ) (Then : ℕ → Type 0) : Type 0 where
+    is_whole : IsWhole new
+    size : length new.bytes ≡ length old.bytes + 2 * units
+    loads : Loads new → Loads old × Then (address + length old.bytes)
+
+  weaker : {old new : Output} {units : ℕ} {Then Other : ℕ → Type 0}
+      → Appends old new units Then
+      → (Then (address + length old.bytes) → Other (address + length old.bytes))
+      → Appends old new units Other
+  weaker it f = record {
+    is_whole = it.is_whole;
+    size = it.size;
+    loads = λ loaded. ((it.loads loaded).0, f (it.loads loaded).1);
+  }
+
+  ends_with : (old new : Output) (more : List ℕ) (size : ℕ)
+      → IsWhole old
+      → length more ≡ size
+      → relocate linked.address address new.relocations new.bytes
+        ≡ relocate linked.address address old.relocations old.bytes ++ more
+      → IsInText new
+      → IsInText old
+        × (number_at executable size (address + length old.bytes) ≡ some (from_bytes more))
+  ends_with old new more size whole is_size same loaded =
+      let (early, late) =
+        split_text _ more (subst (HasText linked.text address) same loaded.has_text) in
+      (record { is_inside = loaded.is_inside; has_text = early },
+        (λ i. number_at executable (sym is_size i) (
+            address
+            + sym (length-relocate linked.address address old.relocations old.bytes whole.0) i))
+          ∙ has_number more late (omega only loaded.is_inside))
+
+  appends_number : {old new : Output} (units n : ℕ)
+      → IsWhole old
+      → new ≡ with_bytes old (little_endian (2 * units) n)
+      → from_bytes (little_endian (2 * units) n) ≡ n
+      → Appends old new units λ at. number_at executable (2 * units) at ≡ some n
+  appends_number {old} units n whole adds is_n =
+      let more = little_endian (2 * units) n in
+      let size : length (old.bytes ++ more) ≡ length old.bytes + 2 * units =
+        omega only (length-append old.bytes more, length-little_endian (2 * units) n) in
+      subst⁻¹
+        (λ (it : Output). Appends old it units λ at. number_at executable (2 * units) at ≡ some n)
+        adds
+        (record {
+          is_whole = (inside_larger old.relocations _ _ whole.0 (omega only size), whole.1);
+          size = size;
+          loads = λ loaded.
+              let (earlier, found) =
+                ends_with old (with_bytes old more) more _ whole (length-little_endian _ n)
+                  (relocate-append linked.address address old.relocations old.bytes more whole.0)
+                  loaded.0 in
+              ((earlier, loaded.1), found ∙ ap some is_n);
+        })
+
+  one_field : (old : Output) (field : Field) (symbol : Symbol)
+      → IsHalf field
+      → IsWhole old
+      → IsWhole (with_field old field symbol)
+        × (length (with_field old field symbol).bytes ≡ length old.bytes + 4)
+        × (relocate linked.address address
+              (with_field old field symbol).relocations
+              (with_field old field symbol).bytes
+            ≡ relocate linked.address address old.relocations old.bytes
+              ++ little_endian 4
+                  (field_value field (address + length old.bytes) (linked.address symbol)))
+  one_field old field symbol half whole =
+      let last : Relocation Symbol = record {
+        offset = length old.bytes;
+        field = field;
+        target = symbol;
+      } in
+      let size : length (old.bytes ++ [ 0, 0, 0, 0 ]) ≡ length old.bytes + 4 =
+        omega only (length-append old.bytes [ 0, 0, 0, 0 ]) in
+      let place = address + length old.bytes in
+      let before = relocate linked.address address old.relocations old.bytes in
+      let (is_four, fills) =
+        as_word half (length old.bytes) place (linked.address symbol) (before ++ [ 0, 0, 0, 0 ]) in
+      ((inside_with old.relocations last _
+            (inside_larger old.relocations _ _ whole.0 (omega only size))
+            (omega only (size, is_four)),
+          λ detours base. map_both (routed detours base) old.relocations [ last ] ∙ λ i.
+            whole.1 detours base i
+            ++ [ record last { field = has_no_stub half (detours (base + length old.bytes)) i } ]),
+        size,
+        relocates_last linked.address address old.relocations last (old.bytes ++ [ 0, 0, 0, 0 ])
+          ∙ ap (fill field (length old.bytes) place (linked.address symbol)) (
+              relocate-append linked.address address old.relocations old.bytes [ 0, 0, 0, 0 ]
+                whole.0)
+          ∙ fills
+          ∙ overwrites_last before _ (field_value field place (linked.address symbol))
+              (length-relocate linked.address address old.relocations old.bytes whole.0))
+
+  appends_distance : {old new : Output} (to : Reference)
+      → IsWhole old
+      → new ≡ with_distance old to
+      → Appends old new 4 λ at. Leads executable at (address_for executable (target_of to))
+  appends_distance {old} to whole adds =
+      let symbol = symbol_for (target_of to) in
+      let at = address + length old.bytes in
+      let (half_whole, half_size, half_same) = one_field old Field.WordLow symbol is_low whole in
+      let (is_whole, size, same) =
+        one_field (with_field old Field.WordLow symbol) Field.WordHigh symbol is_high half_whole in
+      let low = field_value Field.WordLow at (linked.address symbol) in
+      let high = field_value Field.WordHigh (at + 4) (linked.address symbol) in
+      subst⁻¹
+        (λ (it : Output).
+          Appends old it 4 λ own. Leads executable own (address_for executable (target_of to)))
+        adds
+        (record {
+          is_whole = is_whole;
+          size = omega only (half_size, size);
+          loads = λ loaded.
+              let (earlier, found) =
+                ends_with old (with_distance old to) (little_endian 4 low ++ little_endian 4 high) 8
+                  whole
+                  (omega only (length-append (little_endian 4 low) (little_endian 4 high),
+                    length-little_endian 4 low, length-little_endian 4 high))
+                  (same
+                    ∙ (λ i.
+                        half_same i
+                        ++ little_endian 4 (
+                            field_value Field.WordHigh
+                              (the (address + length (old.bytes ++ [ 0, 0, 0, 0 ]) ≡ at + 4)
+                                (omega only half_size) i)
+                              (linked.address symbol)))
+                    ∙ regroup _ (little_endian 4 low) (little_endian 4 high))
+                  loaded.0 in
+              let is_defined = loaded.1 to (last_is_in old.references to) in
+              ((earlier, λ it among. loaded.1 it (in_front old.references [ to ] it among)), (_, _,
+                found ∙ ap some (from_halves low high), is_defined,
+                leads_there at (linked.address symbol)
+                  (omega only (linked.has_symbol symbol, linked.in_user_space))));
+        })
+
+  abbrev HasPlain : List (ℕ × ℕ) → Type 0
+  HasPlain plain =
+      (it : ℕ × ℕ)
+      → IsIn it plain
+      → Leads executable (past address (it.1 * 4)) (executable.recipe_address (type_item it.0))
+
+  writes_plain : {old new : Output} {plain : List (ℕ × ℕ)}
+      → IsWhole old
+      → Repeats WritesPlain old plain new
+      → IsWhole new × (Loads new → Loads old × HasPlain plain)
+  writes_plain whole never = (whole, λ loaded. (loaded, λ _ wrong. absurd wrong))
+  writes_plain whole (again {items} {before} item earlier (is_at, adds)) =
+      let (still_whole, back) = writes_plain whole earlier in
+      let last = appends_distance (Reference.Named item.0) still_whole adds in
+      (last.is_whole,
+        λ loaded.
+          let (between, leads) = last.loads loaded in
+          ((back between).0,
+            λ it among. elim (in_front_or_last items item it among) [
+              | inl early ↦ (back between).1 it early
+              | inr same ↦
+                  subst⁻¹
+                    (λ (own : ℕ × ℕ).
+                      Leads executable (past address (own.1 * 4))
+                        (executable.recipe_address (type_item own.0)))
+                    same
+                    (subst
+                      (λ n.
+                        Leads executable (address + n)
+                          (executable.recipe_address (type_item item.0)))
+                      is_at leads)
+            ]))
+
+  mod _ (base : ℕ) (has_header : 0 < base) (plain : List (ℕ × ℕ)) where
+    abbrev site : Site
+    site = site_at executable address base has_header
+
+    operand_number : (it : Operand) (raw : Raw)
+        → ResolvesOperand plain it raw
+        → (n : ℕ) × (raw ≡ Raw.Number n)
+          × (HasPlain plain → IsOperand executable address n (source_of it))
+    operand_number (Operand.Argument _) _ same = (_, same, λ _. refl)
+    operand_number (Operand.Slot _) _ same = (_, same, λ _. refl)
+    operand_number (Operand.Register _) _ same = (_, same, λ _. refl)
+    operand_number (Operand.Scalar _) _ (fits, same) = (_, same, λ _. (refl, fits))
+    operand_number (Operand.Plain _) _ own = (_, own.same,
+        λ has. (own.it.1, refl,
+          subst
+            (λ id.
+              Leads executable (past address (own.it.1 * 4))
+                (executable.recipe_address (type_item id)))
+            own.is_its (has own.it own.is_listed)))
+
+    mod _ (old new : Output) (whole : IsWhole old) (raw : Raw) (emits : Emits old raw new) where
+      as_raw : {own : Raw} → raw ≡ own → Emits old own new
+      as_raw same = subst (λ (it : Raw). Emits old it new) same emits
+
+      appends_unit : {n : ℕ} → raw ≡ Raw.Number n → Appends old new 1 λ at. HasUnit executable at n
+      appends_unit {n} same = appends_number 1 n whole (as_raw same).1 (from_two n (as_raw same).0)
+
+      appends_word :
+          {n : ℕ} → raw ≡ Raw.Word n → Appends old new 4 λ at. number_at executable 8 at ≡ some n
+      appends_word {n} same =
+          appends_number 4 n whole (as_raw same).1 (from_eight n (as_raw same).0)
+
+      writes_one : (it : Datum)
+          → Resolves base plain it raw
+          → Appends old new (width_of it) λ at. HasPlain plain → IsThere site it at
+      writes_one (Datum.Number _) same = weaker (appends_unit same) λ found _. found
+      writes_one (Datum.Position _) same = weaker (appends_unit same) λ found _. found
+      writes_one (Datum.Word _) same = weaker (appends_word same) λ found _. found
+      writes_one (Datum.Back _) same = weaker (appends_word same) λ found _. found
+      writes_one (Datum.Distance to) same =
+          weaker (appends_distance to whole (as_raw same)) λ found _. found
+      writes_one (Datum.Operand it) resolves =
+          let (n, same, is_operand) = operand_number it raw resolves in
+          weaker (appends_unit same) λ found has. (n, found, is_operand has)
+      writes_one (Datum.Mark _) same =
+          let (is_at, stays_so) = as_raw same in
+          record {
+            is_whole = subst⁻¹ IsWhole stays_so whole;
+            size = omega only (ap (λ (own : Output). length own.bytes) stays_so);
+            loads = λ loaded. (subst Loads stays_so loaded, λ _ i. address + is_at i);
+          }
+
+    writes_all : {old new : Output} {items : Datums}
+        → IsWhole old
+        → Repeats (Writes base plain) old items new
+        → Appends old new (units_in items) λ at. HasPlain plain → Lies site items at
+    writes_all whole never = record {
+      is_whole = whole;
+      size = omega;
+      loads = λ loaded. (loaded, λ _. tt);
+    }
+    writes_all {old} {new} whole (again {items} {before} item earlier (raw, resolves, emits)) =
+        let first = writes_all whole earlier in
+        let last = writes_one before new first.is_whole raw emits item resolves in
+        record {
+          is_whole = last.is_whole;
+          size = omega only (first.size, last.size, units_in_both items [ item ]);
+          loads = λ loaded.
+              let (between, is_there) = last.loads loaded in
+              ((first.loads between).0,
+                λ has.
+                  lies_last site items item (address + length old.bytes)
+                    (address + length before.bytes) ((first.loads between).1 has) (is_there has)
+                    (omega only first.size));
+        }
+
+pub record IsLaid (executable : Executable) (address : ℕ) (head body : Datums) (size : ℕ)
+    : Type 0 where
+  pub base : ℕ
+  pub has_header : 0 < base
+  pub at : ℕ
+  pub has_head : Lies (site_at executable address base has_header) head address
+  pub has_body : Lies (site_at executable address base has_header) body at
+  pub ends : past at (units_in body) ≡ address + size
+
+pub is_laid : {head body : Datums} {globals address : ℕ} {it : Written} {executable : Executable}
+    → IsWrittenAs head body globals it
+    → IsLoadedAt executable address it.code (targets_of it)
+    → IsLaid executable address head body (length it.code.bytes)
+is_laid {head} {address = address} {it = it} {executable = executable} written loaded =
+    let first =
+      writes_all executable address loaded.linked loaded.reads_text written.base written.has_some.0
+        written.plain {old = no_output} (λ _ _ wrong. absurd (omega only wrong), λ _ _. refl)
+        written.has_head in
+    let padded =
+      writes_all executable address loaded.linked loaded.reads_text written.base written.has_some.0
+        written.plain first.is_whole written.has_padding in
+    let (whole, back) =
+      writes_plain executable address loaded.linked loaded.reads_text padded.is_whole
+        written.has_plain in
+    let last =
+      writes_all executable address loaded.linked loaded.reads_text written.base written.has_some.0
+        written.plain whole written.has_body in
+    let own = subst (IsLoaded loaded.linked address) written.code loaded.is_loaded in
+    let (before_body, has_body) =
+      last.loads
+        (record {
+          is_inside = own.is_inside.0;
+          has_text =
+              subst
+                (λ (all : List (Relocation Symbol)).
+                  HasText loaded.linked.text address
+                    (relocate loaded.linked.address address all written.last.bytes))
+                (last.is_whole.1 own.detours address) own.has_text;
+        },
+          λ to among.
+            loaded.are_defined _
+              (in_map target_of _ to (subst⁻¹ (IsIn to) written.references among))) in
+    let (before_plain, has_plain) = back before_body in
+    record {
+      base = written.base;
+      has_header = written.has_some.0;
+      at = _;
+      has_head =
+          moved (Lies (site_at executable address written.base written.has_some.0) head)
+            (address + 0) address ((first.loads (padded.loads before_plain).0).1 has_plain) omega;
+      has_body = has_body has_plain;
+      ends = omega only (last.size, ap (λ (code : Code). length code.bytes) written.code);
+    }
+
+pub has_bytes : {head body : Datums} {globals : ℕ} {it : Written}
+    → IsWrittenAs head body globals it
+    → 0 < length it.code.bytes
+has_bytes written =
+    omega only (written.has_some.1, ap (λ (code : Code). length code.bytes) written.code)

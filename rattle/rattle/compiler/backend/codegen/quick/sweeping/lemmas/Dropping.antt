@@ -1,0 +1,471 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps that drop an operation, or find that it has no code.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Positions use loop_fields
+from Rattle.flat_ir.specs.Program use
+    IsLoop, Program, is_loop_end, is_static, is_valid, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Live use goes_on, jumps
+from Rattle.flat_sweeping.specs.Course use
+    Fate, IsDropped, IsTidy, Ops, Passes, drifts, either_way, idles, is_fixed, is_gone, is_idle,
+    is_like, is_marker, is_unread as unread, is_unused, leaps, left, left_of, may_go,
+    never_branches, sinks, ◌⊆◌
+from Rattle.flat_sweeping.specs.Lemmas.Aging use at_back, in_either, in_front
+from Rattle.flat_sweeping.specs.Lemmas.Facing use
+    Facing, aim, here, is_here, is_unread, later_needs, later_way, still_listed, still_open
+from Rattle.flat_sweeping.specs.Lemmas.Shaped use end_fields
+from Rattle.flat_sweeping.specs.Lemmas.Slipping use is_inert, slipping, slips_by
+from Rattle.flat_sweeping.specs.Lemmas.Steering use at_changed, not_changed
+from Rattle.flat_sweeping.specs.Lemmas.Tidy use no_operand
+from Rattle.flat_sweeping.specs.Lives use Ascend
+from Rattle.flat_sweeping.specs.Midway use IsMidway
+from Rattle.flat_sweeping.specs.Steps use
+    Extent, Fixed, Forks, IsWanted, OnlyJumps, Row, View, absent, aimed, entered, goal,
+    is_pure_kind, nowhere, set_dropped
+from RattleFunction.Proofs.Blocks use by_test
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+unused_is_gone : (fixed : Fixed) (position : ℕ) (op : Op)
+    → (is_pure_kind op.kind ≡ true) × (is_static op.kind ≡ false)
+    → (left_of fixed position 0 op ≡ nothing)
+      × (may_go op.kind ≡ true)
+      × (goes_on op ≡ true)
+      × ¬ (op.kind ≡ Kind.Set)
+      × ¬ (op.kind ≡ Kind.Label)
+      × ¬ (op.kind ≡ Kind.Loop)
+      × ¬ (op.kind ≡ Kind.EndLoop)
+unused_is_gone _ _ record { kind = Kind.Constant; .. } never = absurd (cc only never.1)
+unused_is_gone _ _ record { kind = Kind.Frame; .. } never = absurd (cc only never.1)
+unused_is_gone _ _ record { kind = Kind.Set; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Label; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Loop; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.EndLoop; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Unreachable; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Jump; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Branch; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Return; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ record { kind = Kind.Call; .. } never = absurd (cc only never.0)
+unused_is_gone _ _ _ pure = (refl, pure.0, refl, cc only, cc only, cc only, cc only)
+
+pub jump_is_gone : (fixed : Fixed) (position : ℕ) (op : Op)
+    → jumps op ≡ true
+    → (left_of fixed position 0 op ≡ nothing)
+      × (may_go op.kind ≡ true)
+      × ¬ (op.kind ≡ Kind.Set)
+      × ¬ (op.kind ≡ Kind.Label)
+      × ¬ (op.kind ≡ Kind.Loop)
+      × ¬ (op.kind ≡ Kind.EndLoop)
+jump_is_gone _ _ record { kind = Kind.Jump; .. } _ =
+    (refl, refl, cc only, cc only, cc only, cc only)
+jump_is_gone _ _ record { kind = Kind.Branch; .. } _ =
+    (refl, refl, cc only, cc only, cc only, cc only)
+jump_is_gone _ _ _ never = absurd (cc only never)
+
+ascends_to : (last : Extent) (loops : List Extent)
+    → Ascend loops
+    → ((it : Extent) → IsIn it loops → it.start < last.start)
+    → Ascend (loops ++ [ last ])
+ascends_to _ [] _ _ = (λ _ never. absurd never, tt)
+ascends_to last (first ∷ rest) (order, ascend) below =
+    (λ later found. elim (in_either later last rest found) [
+      | inl before ↦ order later before
+      | inr same ↦ rw same (below first (inl refl))
+    ],
+      ascends_to last rest ascend λ it found. below it (inr found))
+
+mod _ {old : Program} {fixed : Fixed} {position : ℕ} {v : View} (at : Facing old fixed position v ⊥)
+    (way : at.trace.way (suc position) ≡ cond v.at.is_dead nowhere v.at.ahead) where
+  pub falls_within :
+      goes_on (here at) ≡ true → ¬ ((here at).kind ≡ Kind.Set) → v.live ⊆ at.course.most position
+  falls_within goes other number is_live =
+      elim (at.course.are_settled.falls position number goes at.place.1
+        (at.course.is_within.1 number is_live)) [
+          | inl found ↦ found
+          | inr is_set ↦ absurd (other is_set.0)
+        ]
+
+  pub live_lasts : (number : ℕ) → v.live number ≡ true → position < v.end (fixed.count + number)
+  live_lasts number is_live = omega only (at.variables.live_lasts number is_live)
+
+  pub aim_is_live :
+      ¬ (at.trace.way (suc position) ≡ absent)
+      → ¬ (at.trace.way (suc position) ≡ nowhere)
+      → (at.trace.way (suc position) ≡ v.at.ahead) × at.trace.aim v.at.ahead ⊆ v.live
+  aim_is_live is_aimed found =
+      by_test v.at.is_dead (λ dead. absurd (found (rw dead at way)))
+        λ alive.
+          let same : at.trace.way (suc position) ≡ v.at.ahead = rw alive at way in
+          (same,
+            λ number needed.
+              at.course.is_within.0 number
+                ((at.course.ahead λ never. is_aimed (same ∙ never)).more number needed))
+
+  abbrev own_way : (slipping at).way position ≡ at.trace.way (suc position)
+  own_way = at_changed at.trace.way position _
+
+  abbrev next_way : (slipping at).way (suc position) ≡ at.trace.way (suc position)
+  next_way = not_changed at.trace.way position _ (suc position) omega
+
+  dropped_fate : (new : Ops) (is_float : Row)
+      → is_idle (new position) ≡ true
+      → ((row : Row) → row ⊆ v.live → IsDropped old fixed new (slipping at) position row)
+      → (at.trace.way (suc position) ≡ nowhere → Passes old fixed new (slipping at) position)
+      → Fate old fixed new (slipping at) is_float position
+  dropped_fate _ _ idle dropped lost =
+      let own = at_changed at.trace.needs position (at.trace.needs (suc position)) in
+      let next =
+        not_changed at.trace.needs position (at.trace.needs (suc position)) (suc position) omega in
+      (λ stops.
+          idles (next_way ∙ sym own_way ∙ stops) (dropped _ (rw next at.course.is_within.0)) idle
+            (rw (own, next) λ _ needed. needed),
+        λ passes.
+          by_test (eqb (at.trace.way (suc position)) nowhere)
+            (λ is_lost. lost (grind_qf only is_lost))
+            λ found.
+              let (same, within) =
+                aim_is_live (λ never. passes (own_way ∙ never)) (grind_qf only found) in
+              drifts (next_way ∙ sym own_way) (dropped _ (rw (own_way, same) within)))
+
+  mod _
+      (blank : (is_inert (left fixed v position) ≡ true) × (is_idle (left fixed v position) ≡ true))
+      (dropped : (row : Row) → IsDropped old fixed (left fixed v) (slipping at) position row)
+      (tidy : IsTidy old fixed (left fixed v) v.is_float position) (goes : goes_on (here at) ≡ true)
+      (kinds : ¬ ((here at).kind ≡ Kind.Set)
+        × ¬ ((here at).kind ≡ Kind.Label)
+        × ¬ ((here at).kind ≡ Kind.Loop)) where
+    with_loops : (loops : List Extent)
+        → Ascend loops
+        → ((loop : Extent)
+            → IsIn loop loops
+            → (label : ℕ) × IsLoop old label loop.start loop.end
+              × (loop.start < position)
+              × (position ≤ loop.end))
+        → ((label start end : ℕ)
+            → IsLoop old label start end
+            → (start < position) × (position ≤ end)
+            → IsIn (record { start = start; end = end }) loops)
+        → IsMidway old fixed position (record v { loops = loops })
+    with_loops loops ascend are_open has_open =
+        slips_by at (record v { loops = loops })
+          (record {
+            same = refl;
+            ops = λ _ _. refl;
+            own = inl refl;
+            no_set = rw (is_here at) kinds.0;
+            ends = λ _. refl;
+            starts = λ _. inl refl;
+            is_blank = blank;
+            binds_nothing = (kinds.1, kinds.2);
+            is_within = (at.course.is_within.0, falls_within goes kinds.0);
+            lasts = live_lasts;
+            fate =
+                dropped_fate (left fixed v) v.is_float blank.1 (λ row _. dropped row)
+                  λ _. drifts (next_way ∙ sym own_way) (dropped _);
+            is_tidy = tidy;
+            ascend = ascend;
+            are_open = are_open;
+            has_open = has_open;
+          })
+          way
+
+    skips : ¬ ((here at).kind ≡ Kind.EndLoop) → IsMidway old fixed position v
+    skips other = with_loops v.loops at.lists.ascend (still_open at kinds.2) (still_listed at other)
+
+  abbrev valid : is_valid (here at) ≡ true
+  valid = at.given.is_shaped.are_valid position at.place.0
+
+  as_is : (op : Op) (kind : Kind)
+      → (op ≡ here at) × (op.kind ≡ kind)
+      → (kind ≡ Kind.Constant) ⊎ (kind ≡ Kind.EndLoop)
+      → left fixed v position ≡ op
+      → (op.a ≡ 0) × (op.b ≡ 0)
+      → IsTidy old fixed (left fixed v) v.is_float position
+  as_is op Kind.Constant (is_op, kind) _ same none =
+      is_like op op.x op.c op.d is_op same (rw kind (refl, refl, refl))
+        (inl none.0, inl none.1, inl (rw kind refl))
+        (λ never. absurd (cc only (rw (same, kind) at never)))
+        λ never. absurd (grind_qf only (rw kind at never))
+  as_is op Kind.EndLoop (is_op, kind) _ same none =
+      is_like op op.x op.c op.d is_op same (rw kind (refl, refl, refl))
+        (inl none.0, inl none.1, inl (rw kind refl))
+        (λ never. absurd (cc only (rw (same, kind) at never)))
+        λ never. absurd (grind_qf only (rw kind at never))
+  as_is _ _ _ never _ _ = absurd (grind_qf only never)
+
+  static_by :
+      (kind : Kind) → (here at).kind ≡ kind → is_static kind ≡ true → IsMidway old fixed position v
+  static_by Kind.Nothing is_it _ =
+      let gone : left fixed v position ≡ nothing =
+        by_test (eqb (v.end position) 0) (λ unused. rw (is_here at, is_it, unused) refl)
+          λ used.
+            absurd
+              (grind_qf only (used, is_unread at λ never. grind_qf only (rw is_it at never))) in
+      skips (rw gone (refl, refl)) (λ _. is_fixed (rw is_it refl)) (is_gone (rw is_it refl) gone)
+        (rw is_it refl) (rw is_it (cc only, cc only, cc only)) (rw is_it (cc only))
+  static_by Kind.Constant is_it _ =
+      let same : left fixed v position ≡ here at = rw (is_here at, is_it) refl in
+      let none : ((here at).a ≡ 0) × ((here at).b ≡ 0) = grind_qf only (rw is_it at valid) in
+      skips (rw (same, is_it, none.0, none.1) (refl, refl)) (λ _. is_fixed (rw is_it refl))
+        (as_is (here at) _ (refl, is_it) (inl refl) same none) (rw is_it refl)
+        (rw is_it (cc only, cc only, cc only)) (rw is_it (cc only))
+  static_by Kind.Frame is_it _ =
+      let op = here at in
+      let none : (op.a ≡ 0) × (op.b ≡ 0) = grind_qf only (rw is_it at valid) in
+      by_test (ltb position (v.end position))
+        (λ used.
+          let same : left fixed v position ≡ record op { x = 0 } =
+            rw (is_here at, is_it, used) refl in
+          skips (rw (same, is_it, none.0, none.1) (refl, refl)) (λ _. is_fixed (rw is_it refl))
+            (is_like op 0 op.c op.d refl same (rw is_it (refl, refl, refl))
+              (inl none.0, inl none.1, inl (rw is_it refl))
+              (λ never. absurd (cc only (rw (same, is_it) at never)))
+              λ never. absurd (grind_qf only (rw is_it at never)))
+            (rw is_it refl) (rw is_it (cc only, cc only, cc only)) (rw is_it (cc only)))
+        λ unused.
+          let gone : left fixed v position ≡ nothing = rw (is_here at, is_it, unused) refl in
+          skips (rw gone (refl, refl)) (λ _. is_fixed (rw is_it refl))
+            (is_gone (rw is_it refl) gone) (rw is_it refl) (rw is_it (cc only, cc only, cc only))
+            (rw is_it (cc only))
+  static_by _ _ never = absurd (cc only never)
+
+  pub skips_static : is_static (here at).kind ≡ true → IsMidway old fixed position v
+  skips_static = static_by _ refl
+
+  pub skips_unused :
+      is_pure_kind (here at).kind ≡ true → v.end position ≡ 0 → IsMidway old fixed position v
+  skips_unused pure unused = by_test (is_static (here at).kind) skips_static λ other.
+      let (is_left, may, goes, no_set, no_label, no_loop, no_end) =
+        unused_is_gone fixed position (here at) (pure, other) in
+      let gone : left fixed v position ≡ nothing = rw (is_here at, unused) is_left in
+      skips (rw gone (refl, refl)) (λ _. is_unused pure gone) (is_gone may gone) goes
+        (no_set, no_label, no_loop) no_end
+
+  pub enters :
+      (here at).kind ≡ Kind.EndLoop
+      → IsMidway old fixed position (entered fixed position (here at) v)
+  enters is_it =
+      let op = here at in
+      let shaped = at.given.is_shaped in
+      let same : left fixed v position ≡ op = rw (is_here at, is_it) refl in
+      let none : (op.a ≡ 0) × (op.b ≡ 0) = grind_qf only (rw is_it at valid) in
+      let is_end : is_loop_end op.c op ≡ true = rw is_it (grind_qf only) in
+      let (start, loop, order, only_one) = shaped.ends_once op.c position is_end in
+      let first = at.given.loops_are_known op.c start loop.starts in
+      let last : Extent = record { start = fixed.first op.c; end = position } in
+      let no_loop : ¬ (op.kind ≡ Kind.Loop) = rw is_it (cc only) in
+      with_loops (rw (same, is_it, none.0, none.1) (refl, refl)) (λ _. is_marker (inl is_it))
+        (as_is op _ (refl, is_it) (inr refl) same none) (rw is_it refl)
+        (rw is_it (cc only, cc only, cc only)) (v.loops ++ [ last ])
+        (ascends_to last v.loops at.lists.ascend λ it found.
+          let (label, around, begun, inside) = at.lists.are_open it found in
+          by_test (ltb it.start start) (λ below. grind_qf only (below, first))
+            λ above.
+              by_test (eqb it.start start)
+                (λ equal.
+                  let same_start : it.start ≡ start = grind_qf only equal in
+                  let labels : label ≡ op.c =
+                    cc only
+                      ((loop_fields label (op_at old start) (rw same_start at around.starts)).1,
+                        (loop_fields op.c (op_at old start) loop.starts).1) in
+                  absurd (omega only (inside, only_one it.end (rw labels at around.ends))))
+                λ differs. absurd (
+                  omega only (inside, begun,
+                    shaped.loops_nest op.c label start position it.start it.end loop around
+                      (grind_qf only (above, differs)))))
+        (λ it found. elim (in_either it last v.loops found) [
+          | inl before ↦ still_open at no_loop it before
+          | inr is_last ↦ rw (is_last, first) (op.c, loop, order, omega only)
+        ])
+        λ label begin end around inside.
+          by_test (eqb end position)
+            (λ equal.
+              let is_last : end ≡ position = grind_qf only equal in
+              let labels : op.c ≡ label = (end_fields label op (rw is_last at around.ends)).1 in
+              let starts =
+                shaped.binds_once op.c begin start (inr (rw labels around.starts))
+                  (inr loop.starts) in
+              rw (is_last, starts, ← first) (at_back last v.loops))
+            λ differs.
+              in_front _ last v.loops
+                (at.lists.has_open label begin end around (grind_qf only (inside, differs)))
+
+  pub drops_set :
+      (here at).kind ≡ Kind.Set
+      → ¬ IsWanted fixed position (here at) v
+      → IsMidway old fixed position (set_dropped fixed position (here at) v)
+  drops_set is_it unwanted =
+      let op = here at in
+      let w = set_dropped fixed position op v in
+      let own = at_changed v.ops position (record op { kind = Kind.Nothing }) in
+      let unused = is_unread at λ never. grind_qf only (rw is_it at never) in
+      let gone : left fixed w position ≡ nothing = rw (own, unused) refl in
+      slips_by at w
+        (record {
+          same = refl;
+          ops = λ other apart. not_changed v.ops position _ other apart;
+          own = inr (rw own refl, is_it);
+          no_set = rw own (cc only);
+          ends = λ _. refl;
+          starts = λ _. inl refl;
+          is_blank = rw gone (refl, refl);
+          binds_nothing = rw is_it (cc only, cc only);
+          is_within = (at.course.is_within.0,
+              λ number is_live.
+                elim (at.course.are_settled.falls position number (rw is_it refl) at.place.1
+                  (at.course.is_within.1 number is_live)) [
+                    | inl found ↦ found
+                    | inr (_, same, numbered) ↦ absurd (unwanted (rw same (numbered, is_live)))
+                  ]);
+          lasts = live_lasts;
+          fate =
+              dropped_fate (left fixed w) v.is_float (rw gone refl)
+                (λ row within. unread is_it (
+                  by_test (eqb (fixed.number op.c) absent) (λ none. inl (grind_qf only none))
+                    λ numbered.
+                      by_test (row (fixed.number op.c))
+                        (λ needed. absurd (unwanted (grind_qf only numbered, within _ needed)))
+                        λ free. inr free))
+                λ lost. sinks (own_way ∙ lost, next_way ∙ lost) (inr is_it);
+          is_tidy = is_gone (rw is_it refl) gone;
+          ascend = at.lists.ascend;
+          are_open = still_open at (rw is_it (cc only));
+          has_open = still_listed at (rw is_it (cc only));
+        })
+        way
+
+  mod _ (is_jump_here : jumps (here at) ≡ true)
+      (needless : (goal fixed position (here at) v ≡ nowhere)
+        ⊎ (goal fixed position (here at) v ≡ v.at.ahead)) where
+    abbrev w : View
+    w = aimed fixed position (here at) v
+
+    covered : (number : ℕ) → w.live number ≡ true → position < v.end (fixed.count + number)
+    covered number is_live =
+        let it = aim at is_jump_here in
+        by_test (v.rows (here at).c number)
+          (λ there. elim it.which [
+            | inl (_, is_own, small, within) ↦ elim needless [
+              | inl lost ↦ absurd (omega only (lost, is_own, small))
+              | inr same ↦
+                  let ahead : (here at).c ≡ v.at.ahead = sym is_own ∙ same in
+                  live_lasts number (
+                    at.course.is_within.0 number (
+                      (at.course.ahead (omega only (ahead, small))).more number
+                        (rw (← ahead) (within number there))))
+            ]
+            | inr (_, lasts) ↦ lasts number there
+          ])
+          λ elsewhere. live_lasts number (grind_qf only (is_live, elsewhere))
+
+    drops :
+        at.trace.needs (suc position) ⊆ w.live × w.live ⊆ at.course.most position
+        → (left fixed w position ≡ nothing
+            → Fate old fixed (left fixed w) (slipping at) w.is_float position)
+        → IsMidway old fixed position w
+    drops within fate =
+        let (is_left, may, no_set, no_label, no_loop, no_end) =
+          jump_is_gone fixed position (here at) is_jump_here in
+        let ends : (life : ℕ) → w.end life ≡ v.end life = λ life.
+          by_test (eqb (v.alias (here at).c) absent)
+            (λ behind. rw behind (
+              by_test (leb fixed.count life && w.live (life - fixed.count))
+                (λ is_live.
+                  let lasts = covered (life - fixed.count) (grind_qf only is_live) in
+                  let whole : fixed.count + (life - fixed.count) ≡ life = grind_qf only is_live in
+                  rw is_live (omega only (rw whole at lasts)))
+                λ other. rw other refl))
+            λ ahead. rw ahead refl in
+        let gone : left fixed w position ≡ nothing =
+          rw (ends position, is_here at, is_unread at (no_operand (here at) is_jump_here))
+            is_left in
+        slips_by at w
+          (record {
+            same = refl;
+            ops = λ _ _. refl;
+            own = inl refl;
+            no_set = rw (is_here at) no_set;
+            ends = ends;
+            starts = λ number. grind_qf only;
+            is_blank = rw gone (refl, refl);
+            binds_nothing = (no_label, no_loop);
+            is_within = within;
+            lasts = covered;
+            fate = fate gone;
+            is_tidy = is_gone may gone;
+            ascend = at.lists.ascend;
+            are_open = still_open at no_loop;
+            has_open = still_listed at no_end;
+          })
+          way
+
+  pub drops_jump :
+      OnlyJumps fixed position (here at) v
+      → ¬ (goal fixed position (here at) v ≡ nowhere)
+      → goal fixed position (here at) v ≡ v.at.ahead
+      → IsMidway old fixed position
+          (record (aimed fixed position (here at) v) { at = record v.at { is_dead = false } })
+  drops_jump (inr (is_it, dead)) _ same =
+      absurd ((aim at (rw is_it refl)).is_aimed (same ∙ at.course.if_dead.0 dead))
+  drops_jump (inl is_it) found same =
+      let is_jump_here : jumps (here at) ≡ true = rw is_it refl in
+      let it = aim at is_jump_here in
+      let is_aimed : ¬ (v.at.ahead ≡ absent) = λ never. it.is_aimed (same ∙ never) in
+      let alive : v.at.is_dead ≡ false =
+        by_test v.at.is_dead (λ dead. absurd (is_aimed (at.course.if_dead.0 dead)))
+          λ alive. alive in
+      let is_way : (slipping at).way position ≡ goal fixed position (here at) v =
+        own_way ∙ (rw alive at way) ∙ sym same in
+      rw (← alive) (
+        drops is_jump_here (inr same)
+          (λ number needed.
+              let there =
+                (it.if_found found).2 number
+                  (rw same ((at.course.ahead is_aimed).fewer number needed)) in
+              rw there refl,
+            λ number is_live. it.is_within number (grind_qf only (rw is_it at is_live)))
+          λ _. (λ never. absurd (it.is_aimed (sym is_way ∙ never)),
+            λ _.
+              leaps is_it
+                (rw is_way (it.goes _ _ (later_way at _ (at.trace.needs (suc position)))))))
+
+  pub drops_branch :
+      Forks fixed position (here at) v
+      → (goal fixed position (here at) v ≡ nowhere) ⊎ (goal fixed position (here at) v ≡ v.at.ahead)
+      → IsMidway old fixed position (aimed fixed position (here at) v)
+  drops_branch (is_it, alive) needless =
+      let is_jump_here : jumps (here at) ≡ true = rw is_it refl in
+      let it = aim at is_jump_here in
+      let ahead : at.trace.way (suc position) ≡ v.at.ahead = rw alive at way in
+      let goes =
+        it.goes (slipping at) (left fixed (aimed fixed position (here at) v))
+          (later_way at _ (at.trace.needs (suc position))) in
+      drops is_jump_here needless
+        (λ number needed. rw is_it (grind_qf only (at.course.is_within.0 number needed)),
+          λ number is_live. by_test (v.rows (here at).c number) (it.is_within number) λ elsewhere.
+            falls_within (rw is_it refl) (rw is_it (cc only)) number
+              (grind_qf only (is_live, elsewhere)))
+        λ gone.
+          (λ stops. elim needless [
+            | inl lost ↦
+                never_branches is_it (rw lost at goes) (next_way ∙ sym own_way ∙ stops, gone)
+                  (rw (at_changed at.trace.needs position (at.trace.needs (suc position)),
+                      later_needs at (at.trace.way (suc position)) (at.trace.needs (suc position))
+                        (suc position) omega)
+                    λ _ needed. needed)
+            | inr same ↦ absurd (it.is_aimed (same ∙ sym ahead ∙ sym own_way ∙ stops))
+          ],
+            λ _.
+              either_way _ is_it goes
+                (elim needless [
+                  | inl lost ↦ inr lost
+                  | inr same ↦ inl (same ∙ sym ahead ∙ sym own_way)
+                ])
+                (inl (next_way ∙ sym own_way)))

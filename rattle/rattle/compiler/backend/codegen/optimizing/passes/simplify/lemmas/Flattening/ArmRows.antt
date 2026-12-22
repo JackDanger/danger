@@ -1,0 +1,516 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines of a run read from the end, for the clause of input_of.
+pub mod Inputs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run
+from Rattle.mid.specs.Grown use Sized, push_row
+from Rattle.mid.specs.Tags.Inst use the_tag
+from Rattle.mid.specs.TheConstants use INSTS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify.specs.Flattening use
+    Chosen, PushedTo, input_of, last_move, moved, no_write, none_left, pushed, speculated,
+    writes_phi
+from Rattle.simplify.specs.View use phi_of
+from Rattle.simplify.types use diamonds-Diamond as Diamond, ssa-roles-Roles as Roles
+from Rattle.simplify_theory.specs.Uses use output
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLemmas.Proofs.Tests use eqb_of_eq, not-eqb_of_ne
+from RattleLemmas.Tests use OneOf
+from native.List use
+    drop, drop_of_length-le, get_or, get_or-drop, get_or-take, length, length-drop, length-take,
+    set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use ⊎_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub run_length :
+    {A : Type 0} (l : List A) (r : Run) → r.first + r.len ≤ length l → length (rows l r) ≡ r.len
+run_length l r h = length-take r.len (drop r.first l) ∙ omega (length-drop r.first l)
+
+pub row_of_run : {A : Type 0} (l : List A) (r : Run) (k : ℕ) (d : A)
+    → k < r.len
+    → get_or (rows l r) k d ≡ get_or l (r.first + k) d
+row_of_run l r k d h = get_or-take r.len (drop r.first l) k d h ∙ get_or-drop r.first l k d
+
+pub drop_here : {A : Type 0} (l : List A) (k : ℕ) (d : A)
+    → k < length l
+    → drop k l ≡ get_or l k d ∷ drop (k + 1) l
+drop_here [] k d h = absurd omega
+drop_here (x ∷ xs) zero d h = refl
+drop_here (x ∷ xs) (suc k) d h =
+    let e : suc k + 1 ≡ suc (k + 1) = omega in rw e (drop_here xs k d omega)
+
+-- a list with no write after its head answers as its head
+none_then : (o a : Option Operand) → o ≡ none → elim o [ none ↦ a | some y ↦ some y ] ≡ a
+none_then none a e = refl
+none_then (some y) a e = absurd (none-ne-some y (sym e))
+
+last_cons : (x : Inst) (rest : List Inst) (p : ℕ)
+    → last_move rest p ≡ none
+    → last_move (x ∷ rest) p ≡ moved x p
+last_cons x rest p e = none_then (last_move rest p) (moved x p) e
+
+-- no write from row k on, and none at the row above it
+pub last_up : (xs : List Inst) (k p : ℕ) (x : Inst)
+    → k < length xs
+    → get_or xs k Inst.Nop ≡ x
+    → last_move (drop (k + 1) xs) p ≡ none
+    → moved x p ≡ none
+    → last_move (drop k xs) p ≡ none
+last_up xs k p x l e none₁ none₂ =
+    subst (λ (ys : List Inst). last_move ys p ≡ none) (sym (drop_here xs k Inst.Nop l))
+      (subst (λ (y : Inst). last_move (y ∷ drop (k + 1) xs) p ≡ none) (sym e)
+        (last_cons x (drop (k + 1) xs) p none₁ ∙ none₂))
+
+-- what a later line gives stands for the whole list
+last_on : (xs : List Inst) (k p : ℕ) (o : Operand)
+    → last_move (drop k xs) p ≡ some o
+    → last_move xs p ≡ some o
+last_on [] k p o e =
+    absurd (none-ne-some o (rw (drop_of_length-le {A = Inst} [] {i = k} omega) at e))
+last_on (x ∷ xs) zero p o e = e
+last_on (x ∷ xs) (suc k) p o e = rw (last_on xs k p o e) refl
+
+pub last_found : (xs : List Inst) (k : ℕ) (phi : Reg) (x : Inst) (o : Operand)
+    → k < length xs
+    → get_or xs k Inst.Nop ≡ x
+    → last_move (drop (k + 1) xs) phi.id ≡ none
+    → moved x phi.id ≡ some o
+    → o ≡ input_of xs phi
+last_found xs k phi x o l e none₁ found =
+    let here : last_move (drop k xs) phi.id ≡ some o =
+      subst (λ (ys : List Inst). last_move ys phi.id ≡ some o) (sym (drop_here xs k Inst.Nop l))
+        (subst (λ (y : Inst). last_move (y ∷ drop (k + 1) xs) phi.id ≡ some o) (sym e)
+          (last_cons x (drop (k + 1) xs) phi.id none₁ ∙ found)) in
+    rw (input_of, last_on xs k phi.id o here) refl
+
+pub last_none :
+    (xs : List Inst) (phi : Reg) → last_move xs phi.id ≡ none → Operand.Reg phi ≡ input_of xs phi
+last_none xs phi e = rw (input_of, e) refl
+
+-- a line that is no move writes no phi register by a move
+pub moved_other : (x : Inst) (p : ℕ)
+    → OneOf
+        [ 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+          26 ]
+        (the_tag x)
+    → moved x p ≡ none
+moved_other Inst.Nop p h = refl
+moved_other (Inst.Move d a) p h = absurd (
+    ⊎_elim (λ e. omega)
+      (⊎_elim (λ e. omega)
+        (⊎_elim (λ e. omega)
+          (⊎_elim (λ e. omega)
+            (⊎_elim (λ e. omega)
+              (⊎_elim (λ e. omega)
+                (⊎_elim (λ e. omega)
+                  (⊎_elim (λ e. omega)
+                    (⊎_elim (λ e. omega)
+                      (⊎_elim (λ e. omega)
+                        (⊎_elim (λ e. omega)
+                          (⊎_elim (λ e. omega)
+                            (⊎_elim (λ e. omega)
+                              (⊎_elim (λ e. omega)
+                                (⊎_elim (λ e. omega)
+                                  (⊎_elim (λ e. omega)
+                                    (⊎_elim (λ e. omega)
+                                      (⊎_elim (λ e. omega)
+                                        (⊎_elim (λ e. omega)
+                                          (⊎_elim (λ e. omega)
+                                            (⊎_elim (λ e. omega)
+                                              (⊎_elim (λ e. omega) λ e. omega)))))))))))))))))))))
+      h)
+moved_other (Inst.Bin op s d a b) p h = refl
+moved_other (Inst.Div op s d a b) p h = refl
+moved_other (Inst.Un op s d a) p h = refl
+moved_other (Inst.Zext w d a) p h = refl
+moved_other (Inst.Sext w s d a) p h = refl
+moved_other (Inst.AssumeFits w d a) p h = refl
+moved_other (Inst.AssumeIs d a w) p h = refl
+moved_other (Inst.Set t d) p h = refl
+moved_other (Inst.Select t d a b) p h = refl
+moved_other (Inst.Lea d a) p h = refl
+moved_other (Inst.Load w d a) p h = refl
+moved_other (Inst.Store w a v) p h = refl
+moved_other (Inst.Copy d a n apart) p h = refl
+moved_other (Inst.Bulk d a n most) p h = refl
+moved_other (Inst.FloatBin op k d a b) p h = refl
+moved_other (Inst.Three op d a b k) p h = refl
+moved_other (Inst.Block op hi d a b k) p h = refl
+moved_other (Inst.Lanes op k d a b) p h = refl
+moved_other (Inst.Address d k) p h = refl
+moved_other (Inst.FloatNeg k d a) p h = refl
+moved_other (Inst.IntToFloat k s d a) p h = refl
+moved_other (Inst.FloatToInt k s d a) p h = refl
+moved_other (Inst.FloatToFloat k d a) p h = refl
+moved_other (Inst.Call g args results) p h = refl
+moved_other (Inst.Havoc d) p h = refl
+
+pub moved_apart : (d : Reg) (o : Operand) (p : ℕ) → (d.id ≡ p → ⊥) → moved (Inst.Move d o) p ≡ none
+moved_apart d o p n = rw (not-eqb_of_ne d.id p n) refl
+
+-- two readings of one move
+abbrev src_of : Inst → Operand
+src_of (Inst.Move d s) = s
+src_of Inst.Nop = Operand.Imm 0
+src_of (Inst.Bin op s d a b) = Operand.Imm 0
+src_of (Inst.Div op s d a b) = Operand.Imm 0
+src_of (Inst.Un op s d a) = Operand.Imm 0
+src_of (Inst.Zext w d a) = Operand.Imm 0
+src_of (Inst.Sext w s d a) = Operand.Imm 0
+src_of (Inst.AssumeFits w d a) = Operand.Imm 0
+src_of (Inst.AssumeIs d a w) = Operand.Imm 0
+src_of (Inst.Set t d) = Operand.Imm 0
+src_of (Inst.Select t d a b) = Operand.Imm 0
+src_of (Inst.Lea d a) = Operand.Imm 0
+src_of (Inst.Load w d a) = Operand.Imm 0
+src_of (Inst.Store w a v) = Operand.Imm 0
+src_of (Inst.Copy d a n apart) = Operand.Imm 0
+src_of (Inst.Bulk d a n most) = Operand.Imm 0
+src_of (Inst.FloatBin op k d a b) = Operand.Imm 0
+src_of (Inst.Three op d a b k) = Operand.Imm 0
+src_of (Inst.Block op hi d a b k) = Operand.Imm 0
+src_of (Inst.Lanes op k d a b) = Operand.Imm 0
+src_of (Inst.Address d k) = Operand.Imm 0
+src_of (Inst.FloatNeg k d a) = Operand.Imm 0
+src_of (Inst.IntToFloat k s d a) = Operand.Imm 0
+src_of (Inst.FloatToInt k s d a) = Operand.Imm 0
+src_of (Inst.FloatToFloat k d a) = Operand.Imm 0
+src_of (Inst.Call g args results) = Operand.Imm 0
+src_of (Inst.Havoc d) = Operand.Imm 0
+
+pub src_same : (row : Inst) (d₁ d₂ : Reg) (s₁ s₂ : Operand)
+    → row ≡ Inst.Move d₁ s₁
+    → row ≡ Inst.Move d₂ s₂
+    → s₂ ≡ s₁
+src_same row d₁ d₂ s₁ s₂ e₁ e₂ = ap src_of (sym e₂ ∙ e₁)
+
+pub moved_here : (d : Reg) (s : Operand) (p : ℕ) → d.id ≡ p → moved (Inst.Move d s) p ≡ some s
+moved_here d s p e = rw (e, eqb_of_eq p p refl) refl
+
+-- what writes_phi answers is writes_phi
+pub phi_answers : (roles : Roles) (x : Inst) (d : ℕ) (r : Bool)
+    → output x ≡ some d
+    → (r ≡ true → (a : ℕ × ℕ) × (phi_of roles d ≡ some a))
+    → (r ≡ false → phi_of roles d ≡ none)
+    → r ≡ writes_phi roles x
+phi_answers roles x d true o y₀ n₀ = let h = y₀ refl in rw (writes_phi, o, h.1) refl
+phi_answers roles x d false o y₀ n₀ = rw (writes_phi, o, n₀ refl) refl
+
+out_none : (roles : Roles) (x : Inst) (o : Option ℕ)
+    → output x ≡ o
+    → ((d : ℕ) → output x ≡ some d → ⊥)
+    → false ≡ writes_phi roles x
+out_none roles x none e n = rw (writes_phi, e) refl
+out_none roles x (some d) e n = absurd (n d e)
+
+pub none_answers :
+    (roles : Roles) (x : Inst) → ((d : ℕ) → output x ≡ some d → ⊥) → false ≡ writes_phi roles x
+none_answers roles x n = out_none roles x (output x) refl n
+
+-- the register of a move, read twice
+abbrev dst_of : Inst → ℕ
+dst_of (Inst.Move d s) = d.id
+dst_of Inst.Nop = 0
+dst_of (Inst.Bin op s d a b) = 0
+dst_of (Inst.Div op s d a b) = 0
+dst_of (Inst.Un op s d a) = 0
+dst_of (Inst.Zext w d a) = 0
+dst_of (Inst.Sext w s d a) = 0
+dst_of (Inst.AssumeFits w d a) = 0
+dst_of (Inst.AssumeIs d a w) = 0
+dst_of (Inst.Set t d) = 0
+dst_of (Inst.Select t d a b) = 0
+dst_of (Inst.Lea d a) = 0
+dst_of (Inst.Load w d a) = 0
+dst_of (Inst.Store w a v) = 0
+dst_of (Inst.Copy d a n apart) = 0
+dst_of (Inst.Bulk d a n most) = 0
+dst_of (Inst.FloatBin op k d a b) = 0
+dst_of (Inst.Three op d a b k) = 0
+dst_of (Inst.Block op hi d a b k) = 0
+dst_of (Inst.Lanes op k d a b) = 0
+dst_of (Inst.Address d k) = 0
+dst_of (Inst.FloatNeg k d a) = 0
+dst_of (Inst.IntToFloat k s d a) = 0
+dst_of (Inst.FloatToInt k s d a) = 0
+dst_of (Inst.FloatToFloat k d a) = 0
+dst_of (Inst.Call g args results) = 0
+dst_of (Inst.Havoc d) = 0
+
+pub dst_same : (row : Inst) (d₁ d₂ : Reg) (s₁ s₂ : Operand)
+    → row ≡ Inst.Move d₁ s₁
+    → row ≡ Inst.Move d₂ s₂
+    → d₂.id ≡ d₁.id
+dst_same row d₁ d₂ s₁ s₂ e₁ e₂ = ap dst_of (sym e₂ ∙ e₁)
+
+pub not-Move : (x : Inst)
+    → OneOf
+        [ 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+          26 ]
+        (the_tag x)
+    → (d : Reg) (s : Operand) → x ≡ Inst.Move d s
+    → ⊥
+not-Move x k d s e = none-ne-some s (sym (moved_other x d.id k) ∙ rw e (moved_here d s d.id refl))
+
+-- a move whose register is no phi of the merge is not chosen
+pub not-Chosen :
+    (f : Func) (roles : Roles) (d : Diamond) (x : Inst) (dst : Reg) (y : Operand) (b : ℕ × ℕ)
+    → x ≡ Inst.Move dst y
+    → phi_of roles dst.id ≡ some b
+    → ¬ (b.0 ≡ d.merge.id)
+    → Chosen f roles d [ x ] []
+not-Chosen f roles d x dst y b e phi apart =
+    no_write x
+      (λ dst₂ y₂ a₂ e₂ phi₂ same.
+        let one : dst₂.id ≡ dst.id = dst_same x dst dst₂ y y₂ e e₂ in
+        let pair : some a₂ ≡ some b = sym phi₂ ∙ rw one phi in
+        apart (rw (← some-injective _ _ pair) same))
+      none_left
+
+pub no_phi_lem : (f : Func) (roles : Roles) (d : Diamond) (x : Inst) (dst : Reg) (y : Operand)
+    → x ≡ Inst.Move dst y
+    → phi_of roles dst.id ≡ none
+    → Chosen f roles d [ x ] []
+no_phi_lem f roles d x dst y e phi =
+    no_write x
+      (λ dst₂ y₂ a₂ e₂ phi₂ same.
+        let one : dst₂.id ≡ dst.id = dst_same x dst dst₂ y y₂ e e₂ in
+        none-ne-some a₂ (sym phi ∙ rw (← one) phi₂))
+      none_left
+
+pub no_move : (f : Func) (roles : Roles) (d : Diamond) (x : Inst)
+    → ((dst : Reg) (y : Operand) → x ≡ Inst.Move dst y → ⊥)
+    → Chosen f roles d [ x ] []
+no_move f roles d x n = no_write x (λ dst y a e phi same. n dst y e) none_left
+
+cons_no : {A : Type 0} {x : A} {xs : List A} → x ∷ xs ≡ [] → ⊥
+cons_no {A} {x} {xs} e = let n : suc (length xs) ≡ 0 = ap (λ (l : List A). length l) e in omega n
+
+cons_head : {A : Type 0} {x y : A} → x ∷ [] ≡ y ∷ [] → x ≡ y
+cons_head {A} {x} {y} e = ap (λ (l : List A). get_or l 0 x) e
+
+-- ---- push_body: a line more at the end of the rows pushed
+pub pushed_more : (roles : Roles) (s : Inst → Inst) (xs : List Inst) (x : Inst)
+    → pushed roles s (xs ++ [ x ]) ≡ pushed roles s xs ++ cond (writes_phi roles (s x)) [] [ s x ]
+pushed_more roles s [] x = refl
+pushed_more roles s (y ∷ ys) x = by (writes_phi roles (s y)) (pushed_more roles s ys x)
+  where
+    by : (b : Bool)
+        → pushed roles s (ys ++ [ x ])
+          ≡ pushed roles s ys ++ cond (writes_phi roles (s x)) [] (s x ∷ [])
+        → cond b (pushed roles s (ys ++ [ x ])) (s y ∷ pushed roles s (ys ++ [ x ]))
+          ≡ cond b (pushed roles s ys) (s y ∷ pushed roles s ys)
+            ++ cond (writes_phi roles (s x)) [] [ s x ]
+    by true ih = ih
+    by false ih = ap (λ (l : List Inst). s y ∷ l) ih
+
+-- the run of k rows from first, and one more
+abbrev pub run_of : Run → ℕ → Run
+run_of r k = record { first = r.first; len = k }
+
+pub take_more : {A : Type 0} (l : List A) (k : ℕ) (d : A)
+    → k < length l
+    → take (k + 1) l ≡ take k l ++ [ get_or l k d ]
+take_more [] k d h = absurd omega
+take_more (x ∷ xs) zero d h = refl
+take_more (x ∷ xs) (suc k) d h =
+    let e : suc k + 1 ≡ suc (k + 1) = omega in
+    rw e (ap (λ (l : List _). x ∷ l) (take_more xs k d omega))
+
+pub run_more : {A : Type 0} (l : List A) (r : Run) (k : ℕ) (d : A)
+    → r.first + k < length l
+    → rows l (run_of r (k + 1)) ≡ rows l (run_of r k) ++ [ get_or l (r.first + k) d ]
+run_more l r k d h =
+    let fits : k < length (drop r.first l) = omega (length-drop r.first l) in
+    rw (← get_or-drop r.first l k d) (take_more (drop r.first l) k d fits)
+
+take-set_end : {A : Type 0} (l : List A) (n : ℕ) (y : A)
+    → n < length l
+    → take (n + 1) (set l n y) ≡ take n l ++ [ y ]
+take-set_end [] n y h = absurd omega
+take-set_end (x ∷ xs) zero y h = refl
+take-set_end (x ∷ xs) (suc n) y h =
+    let e : suc n + 1 ≡ suc (n + 1) = omega in
+    rw e (ap (λ (l : List _). x ∷ l) (take-set_end xs n y omega))
+
+drop-set :
+    {A : Type 0} (l : List A) (m i : ℕ) (y : A) → drop m (set l (m + i) y) ≡ set (drop m l) i y
+drop-set [] zero i y = refl
+drop-set [] (suc m) i y = refl
+drop-set (x ∷ xs) zero i y = let e : 0 + i ≡ i = omega in rw e refl
+drop-set (x ∷ xs) (suc m) i y = let e : suc m + i ≡ suc (m + i) = omega in rw e (drop-set xs m i y)
+
+-- what the output holds from m on, with one row more at its end
+pub run_pushed : {A : Type 0} (l : List A) (m n : ℕ) (y : A)
+    → m ≤ n
+    → n < length l
+    → rows (set l n y) (record { first = m; len = (n + 1) - m })
+      ≡ rows l (record { first = m; len = n - m }) ++ [ y ]
+run_pushed l m n y a b =
+    let i = n - m in
+    let e_n : m + i ≡ n = omega in
+    let e_l : (n + 1) - m ≡ i + 1 = omega in
+    let low : i < length (drop m l) = omega (length-drop m l) in
+    let base : rows (set l (m + i) y) (record { first = m; len = i + 1 })
+        ≡ rows l (record { first = m; len = i }) ++ [ y ] =
+      rw (drop-set l m i y) (take-set_end (drop m l) i y low) in
+    rw e_l (
+      subst
+        (λ (x : ℕ).
+          rows (set l x y) (record { first = m; len = i + 1 })
+          ≡ rows l (record { first = m; len = i }) ++ [ y ])
+        e_n base)
+
+pub pushed_start :
+    (f : Func) (roles : Roles) (r : Run) (s : Bool) → Sized f → PushedTo f f roles (run_of r 0) s
+pushed_start f roles r s z =
+    let none₀ : f.ninsts - f.ninsts ≡ 0 = omega in
+    record {
+      sized = z;
+      blocks = refl;
+      frame = record {
+        nblocks = refl;
+        operands = refl;
+        noperands = refl;
+        results = refl;
+        nresults = refl;
+        cases = refl;
+        ncases = refl;
+        classes = refl;
+        nregs = refl;
+        params = refl;
+        area = refl;
+        full = refl;
+        ninsts = omega;
+        rows = λ row l. refl;
+      };
+      rows = rw none₀ refl;
+    }
+
+abbrev pub spec : Bool → Inst → Inst
+spec s = cond s speculated λ x. x
+
+-- the row stays out: only the rows read grow
+pub pushed_skip : (f₀ f : Func) (roles : Roles) (r : Run) (k : ℕ) (s : Bool)
+    → PushedTo f₀ f roles (run_of r k) s
+    → r.first + k < length f₀.insts
+    → writes_phi roles (spec s (get_or f₀.insts (r.first + k) Inst.Nop)) ≡ true
+    → PushedTo f₀ f roles (run_of r (k + 1)) s
+pushed_skip f₀ f roles r k s h l w =
+    let x = get_or f₀.insts (r.first + k) Inst.Nop in
+    let xs = rows f₀.insts (run_of r k) in
+    let e : pushed roles (spec s) (rows f₀.insts (run_of r (k + 1))) ≡ pushed roles (spec s) xs =
+      rw (run_more f₀.insts r k Inst.Nop l, pushed_more roles (spec s) xs x, w) (append-nil _) in
+    record { sized = h.sized; blocks = h.blocks; frame = h.frame; rows = h.rows ∙ sym e }
+
+-- the row goes to the end of the output
+pub pushed_push : (f₀ f f' : Func) (roles : Roles) (r : Run) (k : ℕ) (s : Bool) (y : Inst)
+    → PushedTo f₀ f roles (run_of r k) s
+    → r.first + k < length f₀.insts
+    → Sized f'
+    → y ≡ spec s (get_or f₀.insts (r.first + k) Inst.Nop)
+    → writes_phi roles y ≡ false
+    → f.ninsts < INSTS
+    → f' ≡ push_row f y
+    → PushedTo f₀ f' roles (run_of r (k + 1)) s
+pushed_push f₀ f f' roles r k s y h l z e_y w room e =
+    let x = get_or f₀.insts (r.first + k) Inst.Nop in
+    let xs = rows f₀.insts (run_of r k) in
+    let fr = h.frame in
+    let more : pushed roles (spec s) (rows f₀.insts (run_of r (k + 1)))
+        ≡ pushed roles (spec s) xs ++ [ y ] =
+      rw (run_more f₀.insts r k Inst.Nop l, pushed_more roles (spec s) xs x, ← e_y, w) refl in
+    let grown : rows (set f.insts f.ninsts y)
+          (record { first = f₀.ninsts; len = (f.ninsts + 1) - f₀.ninsts })
+        ≡ rows f.insts (record { first = f₀.ninsts; len = f.ninsts - f₀.ninsts }) ++ [ y ] =
+      run_pushed f.insts f₀.ninsts f.ninsts y fr.ninsts (omega h.sized.insts) in
+    subst (λ (g : Func). PushedTo f₀ g roles (run_of r (k + 1)) s) (sym e)
+      (record {
+        sized = subst (λ (g : Func). Sized g) e z;
+        blocks = h.blocks;
+        frame = record {
+          nblocks = fr.nblocks;
+          operands = fr.operands;
+          noperands = fr.noperands;
+          results = fr.results;
+          nresults = fr.nresults;
+          cases = fr.cases;
+          ncases = fr.ncases;
+          classes = fr.classes;
+          nregs = fr.nregs;
+          params = fr.params;
+          area = fr.area;
+          full = fr.full;
+          ninsts = omega fr.ninsts;
+          rows = λ row low.
+              get_or-set_other f.insts f.ninsts row y Inst.Nop (omega fr.ninsts) ∙ fr.rows row low;
+        };
+        rows = grown ∙ ap (λ (ls : List Inst). ls ++ [ y ]) h.rows ∙ sym more;
+      })
+
+-- a line that is no AssumeFits runs as it stands before the branch
+pub spec_other : (s : Bool) (x : Inst)
+    → OneOf
+        [ 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+          26 ]
+        (the_tag x)
+    → x ≡ spec s x
+spec_other false x h = refl
+spec_other true Inst.Nop h = refl
+spec_other true (Inst.Move d a) h = refl
+spec_other true (Inst.Bin op s d a b) h = refl
+spec_other true (Inst.Div op s d a b) h = refl
+spec_other true (Inst.Un op s d a) h = refl
+spec_other true (Inst.Zext w d a) h = refl
+spec_other true (Inst.Sext w s d a) h = refl
+spec_other true (Inst.Set t d) h = refl
+spec_other true (Inst.Select t d a b) h = refl
+spec_other true (Inst.Lea d a) h = refl
+spec_other true (Inst.Load w d a) h = refl
+spec_other true (Inst.Store w a v) h = refl
+spec_other true (Inst.Copy d a n apart) h = refl
+spec_other true (Inst.Bulk d a n most) h = refl
+spec_other true (Inst.FloatBin op k d a b) h = refl
+spec_other true (Inst.Three op d a b k) h = refl
+spec_other true (Inst.Block op hi d a b k) h = refl
+spec_other true (Inst.Lanes op k d a b) h = refl
+spec_other true (Inst.Address d k) h = refl
+spec_other true (Inst.FloatNeg k d a) h = refl
+spec_other true (Inst.IntToFloat k s d a) h = refl
+spec_other true (Inst.FloatToInt k s d a) h = refl
+spec_other true (Inst.FloatToFloat k d a) h = refl
+spec_other true (Inst.Call g args results) h = refl
+spec_other true (Inst.Havoc d) h = refl
+spec_other true (Inst.AssumeFits w d o) h = absurd (
+    ⊎_elim (λ e. omega)
+      (⊎_elim (λ e. omega)
+        (⊎_elim (λ e. omega)
+          (⊎_elim (λ e. omega)
+            (⊎_elim (λ e. omega)
+              (⊎_elim (λ e. omega)
+                (⊎_elim (λ e. omega)
+                  (⊎_elim (λ e. omega)
+                    (⊎_elim (λ e. omega)
+                      (⊎_elim (λ e. omega)
+                        (⊎_elim (λ e. omega)
+                          (⊎_elim (λ e. omega)
+                            (⊎_elim (λ e. omega)
+                              (⊎_elim (λ e. omega)
+                                (⊎_elim (λ e. omega)
+                                  (⊎_elim (λ e. omega)
+                                    (⊎_elim (λ e. omega)
+                                      (⊎_elim (λ e. omega)
+                                        (⊎_elim (λ e. omega)
+                                          (⊎_elim (λ e. omega)
+                                            (⊎_elim (λ e. omega)
+                                              (⊎_elim (λ e. omega)
+                                                (⊎_elim (λ e. omega)
+                                                  λ e. omega))))))))))))))))))))))
+      h)
+spec_other true (Inst.AssumeIs d o w) h = refl

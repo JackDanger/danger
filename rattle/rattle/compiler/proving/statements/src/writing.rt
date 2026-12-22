@@ -1,0 +1,262 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The terms that have others of their kind inside them.
+//!
+//! A `draft_*` function builds the top of such a term, and leaves the terms inside it as [`Wanted`]. If it
+//! changes the [`Surroundings`] or picks arguments, an [`After`] undoes that once its draft is written. Such
+//! a draft can't be a part of a larger one, since the parts written before it would see the change.
+
+ghost { from Rattle.statements.specs.Subjects use BacksSlot };
+
+use crate::Error;
+use crate::names::{Library, logic};
+use crate::scope::{Arguments, Scope, Slot, Value};
+use crate::terms::shared::View;
+use crate::terms::{Selection, Surroundings, Terms};
+use crate::traits::unconditional::Forwarded;
+use antt::Term;
+use drafts::Part;
+use std::sync::Arc;
+use types::ItemRef;
+
+pub(crate) type Draft<'a> = drafts::Draft<Wanted<'a>, After<'a>, Error>;
+
+#[derive(Drop)]
+pub enum Wanted<'a> {
+    ValueType(Value<'a>, Option<&'a str>),
+    Source(Value<'a>),
+    /// One under a λ for the lifetimes that a function type or a bound binds.
+    SourceUnderRegions(Value<'a>),
+    Concrete(Value<'a>),
+    Erasure(Value<'a>),
+    /// The same for the stand-ins of a family's arguments.
+    ErasureOfStandIns(Vec<Value<'a>>),
+    Members(Value<'a>),
+    ExactMembers(Value<'a>),
+    Dropping(Value<'a>),
+    Dropped(Value<'a>),
+    Unconditional(Forwarded<'a>),
+    Argument(Argument<'a>),
+    ArgumentUnderRegions(Argument<'a>),
+}
+
+/// One of an instance's slots.
+#[derive(Drop)]
+pub struct Argument<'a> {
+    pub(crate) instance: Arc<Instance<'a>>,
+    pub(crate) slot: Slot,
+    ghost is_its_slot: { BacksSlot instance.scope.slots slot },
+}
+
+#[derive(Drop)]
+pub enum After<'a> {
+    Restore(Surroundings),
+    EndPicking,
+    /// If an impl's law can't be cited, uses that of the witness that it forwards to.
+    OrForwarded(Forwarded<'a>),
+    /// Gives a `dyn`'s hidden type, unless what was written failed.
+    Hidden { is_seen: bool },
+    /// Gives the rule that promises nothing, unless what was written failed.
+    NoRule { parameters: usize },
+    /// Names what was written, for its other uses.
+    Keep(View, Value<'a>),
+}
+
+/// Another item's scope, at these arguments.
+#[derive(Drop)]
+pub struct Instance<'a> {
+    pub(crate) scope: Arc<Scope<'a>>,
+    pub(crate) at: Arguments<'a>,
+    pub(crate) selection: Selection,
+}
+
+impl<'a> Instance<'a> {
+    pub(crate) fn new(
+        item: ItemRef<'a>,
+        at: &Arguments<'a>,
+        selection: Selection,
+    ) -> Result<Arc<Self>, Error> {
+        Ok(Arc::new(Instance {
+            scope: Arc::new(Scope::new(item)?),
+            at: at.clone(),
+            selection,
+        }))
+    }
+}
+
+impl<'a> Terms<'a> {
+    pub(crate) fn write(&mut self, whole: Draft<'a>) -> Result<Term, Error> {
+        if self.shares_parts {
+            self.write_sharing(whole)
+        } else {
+            drafts::write(self, whole)
+        }
+    }
+
+    /// Like `Instance::new`, but it works out each item's scope once. A body has its own copy of some items, under the
+    /// same ids.
+    pub(crate) fn instance(
+        &mut self,
+        item: ItemRef<'a>,
+        at: &Arguments<'a>,
+        selection: Selection,
+    ) -> Result<Arc<Instance<'a>>, Error> {
+        let scope = match self.scopes.get(&item.id()) {
+            Some(known) if known.item().get().is_same(item.get()) => known.clone(),
+            _ => {
+                let new = Arc::new(Scope::new(item)?);
+                self.scopes.insert(item.id(), new.clone());
+                new
+            }
+        };
+        Ok(Arc::new(Instance {
+            scope,
+            at: at.clone(),
+            selection,
+        }))
+    }
+
+    /// The antt type of a type's values.
+    pub fn value_type(&mut self, ty: &Value<'a>) -> Result<Term, Error> {
+        self.write(value_type(ty))
+    }
+
+    /// The same, for a term in the `Values` library of the crate `early`, which precedes its contracts.
+    pub(crate) fn value_type_in(
+        &mut self,
+        ty: &Value<'a>,
+        early: Option<&'a str>,
+    ) -> Result<Term, Error> {
+        self.write(value_type_in(ty, early))
+    }
+
+    /// A reference that owns its value counts as the value.
+    pub fn source(&mut self, ty: &Value<'a>) -> Result<Term, Error> {
+        self.write(source(ty))
+    }
+
+    /// What MIR passes for a type, a constant or a witness.
+    pub fn concrete(&mut self, value: &Value<'a>) -> Result<Term, Error> {
+        self.write(concrete(value))
+    }
+
+    /// The list of what MIR passes, which leaves out markers.
+    pub fn generic_args(&mut self, arguments: &Arguments<'a>) -> Result<Term, Error> {
+        let passed = self.draft_generic_args(arguments);
+        self.write(passed)
+    }
+
+    /// A path from what MIR has for a value, to the same at `'static`.
+    pub fn erasure(&mut self, value: &Value<'a>) -> Result<Term, Error> {
+        self.write(erasure(value))
+    }
+
+    /// A witness's record of members.
+    pub fn members(&mut self, witness: &Value<'a>) -> Result<Term, Error> {
+        self.write(members(witness))
+    }
+
+    /// What to pass for the selected slots of another item.
+    pub fn instantiate(
+        &mut self,
+        item: ItemRef<'a>,
+        at: &Arguments<'a>,
+        selection: Selection,
+    ) -> Result<Vec<(String, Term)>, Error> {
+        let (instance, mut passed) = (self.instance(item, at, selection)?, Vec::new());
+        for slot in instance.scope.slots() {
+            if selection.has(slot.sort) {
+                passed.push((slot.name.clone(), self.write(argument(&instance, slot))?));
+            }
+        }
+        Ok(passed)
+    }
+
+    /// A definition of another item, applied to its selected slots.
+    pub fn cite(
+        &mut self,
+        library: Library,
+        item: ItemRef<'a>,
+        part: &str,
+        at: &Arguments<'a>,
+        selection: Selection,
+    ) -> Result<Term, Error> {
+        let cited = self.draft_cite(library, item, part, at, selection)?;
+        self.write(cited)
+    }
+
+    /// A definition of a witness's trait, applied to the plain slots before the trait's own members.
+    pub fn cite_trait(&mut self, witness: &Value<'a>, part: &str) -> Result<Term, Error> {
+        let cited = self.draft_cite_trait(witness, part)?;
+        self.write(cited)
+    }
+}
+
+pub(crate) fn draft<'a, P: Part<Wanted<'a>, After<'a>, Error>>(part: P) -> Draft<'a> {
+    part.draft()
+}
+
+pub(crate) fn draft_list<W: Drop, A: Drop>(
+    items: Vec<drafts::Draft<W, A, Error>>,
+) -> drafts::Draft<W, A, Error> {
+    let mut list = logic("nil").draft();
+    for item in items.into_iter().rev() {
+        list = logic("cons").draft().apply(item).apply(list);
+    }
+    list
+}
+
+// These only ask for a term.
+
+pub(crate) fn value_type<'a>(ty: &Value<'a>) -> Draft<'a> {
+    value_type_in(ty, None)
+}
+
+pub(crate) fn value_type_in<'a>(ty: &Value<'a>, early: Option<&'a str>) -> Draft<'a> {
+    Draft::Wanted(Wanted::ValueType(ty.clone(), early))
+}
+
+pub(crate) fn value_types<'a>(types: &[Value<'a>], early: Option<&'a str>) -> Vec<Draft<'a>> {
+    let mut all = Vec::new();
+    for ty in types {
+        all.push(value_type_in(ty, early));
+    }
+    all
+}
+
+pub(crate) fn source<'a>(ty: &Value<'a>) -> Draft<'a> {
+    Draft::Wanted(Wanted::Source(ty.clone()))
+}
+
+pub(crate) fn concrete<'a>(value: &Value<'a>) -> Draft<'a> {
+    Draft::Wanted(Wanted::Concrete(value.clone()))
+}
+
+pub(crate) fn erasure<'a>(value: &Value<'a>) -> Draft<'a> {
+    Draft::Wanted(Wanted::Erasure(value.clone()))
+}
+
+pub(crate) fn members<'a>(witness: &Value<'a>) -> Draft<'a> {
+    Draft::Wanted(Wanted::Members(witness.clone()))
+}
+
+/// Like `argument`, under a λ for the lifetimes that a bound binds.
+pub(crate) fn argument_under_regions<'a>(instance: &Arc<Instance<'a>>, slot: &Slot) -> Draft<'a>
+    requires { BacksSlot instance.now.scope.slots slot.now }
+{
+    Draft::Wanted(Wanted::ArgumentUnderRegions(Argument {
+        instance: instance.clone(),
+        slot: slot.clone(),
+    }))
+}
+
+/// What to pass for one slot of another item.
+pub(crate) fn argument<'a>(instance: &Arc<Instance<'a>>, slot: &Slot) -> Draft<'a>
+    requires { BacksSlot instance.now.scope.slots slot.now }
+{
+    Draft::Wanted(Wanted::Argument(Argument {
+        instance: instance.clone(),
+        slot: slot.clone(),
+    }))
+}

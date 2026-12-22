@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The contracts of `Code.antt`'s channel. A transfer costs six credits and hanging up three, so the
+-- number of items has a bound before the channel is made.
+--
+-- Each end's thread owes its next transfer, or to hang up. Their levels interleave: send i is below
+-- receive i, which is below send i + 1. So either side waits only below what it owes.
+mod Interface {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from RattleAssertions.Shares use whole
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContractsTests.Memory.Heap.Interface {𝓁} use plain_callee
+from RattleContractsTests.Threads.Channel.Code {𝓁} use
+    channel_new_id, channel_type, cursor_type, hang_up_id, terms, transfer_id
+from RattleContractsTests.Threads.Channel.Log {𝓁} use freaches
+from RattleContractsTests.Threads.Channel.Permits {𝓁} use
+    Picked, Semaphore, changed_in, facquirer, freleaser, number_at, pointer_in, semaphore_at,
+    semaphore_value
+from RattleContractsTests.Threads.Channel.Turns {𝓁} use owing_notice
+from RattleContractsTests.Threads.Levels.Credits {𝓁} use fcredits
+from RattleContractsTests.Threads.Sync.LockInterface {𝓁} use a_u32
+from RattleLanguage.Syntax use default_repr, generic, raw_pointer, u32, usize
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, instance_of, no_args
+from RattleLanguage.Value use Callee, Pointer, Value, ptr, to_values, unit
+from RattleMachineTests.Build use over
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Formula {𝓁} use Definition, Formula, Row, fatom, fown, fpoints, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use fplace
+from RattleOwnership.Model use Model, listed, number, pair
+from RattleOwnership.Name {𝓁} use
+    Name, a_model, a_value, arg_0, arg_1, args, concrete_of, datum, fixed, item, unmarked
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use
+    IsPlace, a_usize, bool_type, field_pointer, int_type, non_null_type, raw_pointer_type,
+    type_size, unit_type
+from RattleSep.Statements.Scalars use bool_of
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use frunning, the_logic
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract, contract, row_of
+from RattleSpecs.Termination use returns
+from RattleSpecs.Witness {𝓁} use any_caller
+from RattleTriples.Measure use Measure, no_calls
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- What is fixed when a channel is made.
+pub record Plan : Type (𝓁 + 1) where
+  pub buffer : Pointer
+  pub capacity : ℕ
+  pub Item : Name
+  -- The client's ghost type. Item i, with the model m, brings one at `pair (number i) m`. Hanging up
+  -- after i transfers leaves one at `number i`.
+  pub Sent : Name
+
+pub record Channel : Type (𝓁 + 1) where
+  pub address : Pointer
+  pub plan : Plan
+  -- The level of its locks, and the bound on the credits that they count.
+  pub level : ℕ
+  pub credits : ℕ
+  -- Ghost names, of the semaphore that the sender releases and of the other.
+  pub ceiling : (is_sender : Bool) → ℕ
+  pub picked : (is_sender : Bool) → Picked
+
+abbrev pub level_of : Channel → (is_sender : Bool) (i : ℕ) → ℕ
+level_of c is_sender i = c.level + 2 * i + cond is_sender 1 2
+
+abbrev pub channel_of : Concrete
+channel_of = instance_of channel_type no_args
+
+abbrev pub cursor_of : Concrete
+cursor_of = instance_of cursor_type no_args
+
+abbrev pub next_index : (capacity index : ℕ) → ℕ
+next_index capacity index = cond (eqb (index + 1) capacity) 0 (index + 1)
+
+abbrev pub index_for : (capacity i : ℕ) → ℕ
+index_for capacity zero = 0
+index_for capacity (suc i) = next_index capacity (index_for capacity i)
+
+abbrev pub slot_name : Plan → (ceiling : ℕ) → Name
+slot_name plan ceiling = fixed (
+    args
+      (args (datum (a_value (ptr plan.buffer)))
+        (datum (a_model (listed [ number plan.capacity, number ceiling ]))))
+      (args plan.Item plan.Sent))
+
+abbrev pub Slot : (is_full : Bool) → Plan → (ceiling : ℕ) → Name
+Slot is_full plan ceiling = item unit_type (cond is_full 1771 1772) (slot_name plan ceiling)
+
+-- The place p holds item i, or is empty.
+abbrev pub fcontent : Plan → (i : ℕ) → Pointer → (is_full : Bool) → Formula
+fcontent plan i p true =
+    fsome Model λ m. fplace plan.Item m p ⋆ fown plan.Sent (pair (number i) m) unit
+fcontent plan i p false = fatom (has_room (concrete_of plan.Item) p)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub element : Plan → (index : ℕ) → Pointer
+  element plan index = record plan.buffer {
+    address = plan.buffer.address + index * type_size (concrete_of plan.Item);
+  }
+
+  abbrev pub IsSound : Plan → Type 0
+  IsSound plan =
+      0 < plan.capacity
+      × plan.capacity < 4294967295
+      × (element plan plan.capacity).address < address_space D.target
+
+  -- A permit is a slot, and leave to release the other semaphore once more.
+  abbrev pub fslot : (is_full : Bool) → Plan → (ceiling : ℕ) → Model → Formula
+  fslot is_full plan ceiling (number i) =
+      fcontent plan i (element plan (index_for plan.capacity i)) is_full ⋆ freaches ceiling (suc i)
+  fslot is_full plan ceiling (pair _ count) = fown plan.Sent count unit
+
+  abbrev pub slot_definition : (is_full : Bool) → Name → Definition
+  slot_definition is_full a =
+      let data_of = arg_0 (unmarked a) in
+      let types = arg_1 (unmarked a) in
+      let plan : Plan = record {
+        buffer = pointer_in (arg_0 data_of);
+        capacity = number_at (arg_1 data_of) 0;
+        Item = arg_0 types;
+        Sent = arg_1 types;
+      } in
+      record {
+        owned = λ m _. fslot is_full plan (number_at (arg_1 data_of) 1) m;
+        lent = λ _ _ _. ftrue;
+        pinned = none;
+      }
+
+  abbrev pub released_by : Channel → (is_sender : Bool) → Semaphore
+  released_by c is_sender =
+      semaphore_at (field_pointer channel_of 0 (cond is_sender 0 1) c.address)
+        (cond is_sender 0 c.plan.capacity) (cond is_sender c.plan.capacity 0) (c.ceiling is_sender)
+        (Slot is_sender c.plan (c.ceiling (not is_sender))) c.level c.credits (level_of c is_sender)
+        (c.picked is_sender)
+
+  abbrev pub cursor_value : Plan → (index : ℕ) → Value
+  cursor_value plan index =
+      Value.aggregate cursor_of 0
+        (to_values [ ptr plan.buffer, a_usize plan.capacity, a_usize index ])
+
+  abbrev pub channel_value : Plan → Value
+  channel_value plan = Value.aggregate channel_of 0 (
+      to_values [ semaphore_value 0, semaphore_value plan.capacity, cursor_value plan 0,
+        cursor_value plan 0 ])
+
+  -- ---- An end, after i transfers. `name` is that of its thread's obligation.
+
+  abbrev pub owing_transfer : Channel → (is_sender : Bool) (i name : ℕ) → Thread → Thread
+  owing_transfer c is_sender = owing_notice (changed_in (released_by c is_sender))
+
+  abbrev pub fmay_hang_up : Channel → (is_sender : Bool) (i name : ℕ) → Formula
+  fmay_hang_up c is_sender i name =
+      fgiven (IsPlace channel_of c.address × IsSound c.plan)
+        (freleaser (released_by c is_sender) i name)
+
+  abbrev pub fend : Channel → (is_sender : Bool) (i name : ℕ) → Formula
+  fend c is_sender i name =
+      fmay_hang_up c is_sender i name
+      ⋆ facquirer (released_by c (not is_sender)) i
+      ⋆ fpoints cursor_of whole (field_pointer channel_of 0 (cond is_sender 2 3) c.address)
+          (cursor_value c.plan (index_for c.plan.capacity i))
+
+  pub record Holder (c : Channel) (is_sender : Bool) : Type 𝓁 where
+    pub token : Token
+    pub thread : Thread
+    pub index : ℕ
+    pub name : ℕ
+    pub below : AllFrom (level_of c is_sender index) thread.owes
+
+  -- A transfer fails if the other end has hung up. A receiver has then had every item.
+  abbrev pub ftransferred :
+      (c : Channel) (is_sender : Bool) → Holder c is_sender → Pointer → (succeeded : Bool) → Formula
+  ftransferred c is_sender z p true = fsome ℕ λ name.
+      frunning z.token (owing_transfer c is_sender (suc z.index) name z.thread)
+        (fend c is_sender (suc z.index) name ⋆ fcontent c.plan z.index p (not is_sender))
+  ftransferred c is_sender z p false =
+      fsome ((theirs : ℕ) × (cond is_sender c.plan.capacity 0 + theirs ≡ z.index)) λ y.
+        frunning z.token (owing_transfer c is_sender z.index z.name z.thread) (
+          fmay_hang_up c is_sender z.index z.name
+          ⋆ fcontent c.plan z.index p is_sender
+          ⋆ fown c.plan.Sent (number y.0) unit)
+
+  -- fn send<T>(&self, from: *mut T) -> bool, and fn recv<T>(&self, into: *mut T) -> bool
+  abbrev pub transfer_spec : Channel → (is_sender : Bool) → Measure → Row
+  transfer_spec c is_sender measure = record {
+    Ghost = Holder c is_sender × Pointer;
+    claim = λ z. record { thread = z.0.thread.id; fold = returns measure };
+    parameters = [ raw_pointer_type, non_null_type ];
+    result = bool_type;
+    pre = λ z arguments. fgiven ([ ptr c.address, ptr z.1 ] ≡ arguments) (
+        frunning z.0.token (owing_transfer c is_sender z.0.index z.0.name z.0.thread) (
+          fend c is_sender z.0.index z.0.name
+          ⋆ fcontent c.plan z.0.index z.1 is_sender
+          ⋆ fcredits c.credits 6));
+    post = λ z v. ftransferred c is_sender z.0 z.1 (bool_of v);
+  }
+
+  abbrev pub hang_up_spec : Channel → (is_sender : Bool) → Measure → Row
+  hang_up_spec c is_sender measure = record {
+    Ghost = Holder c is_sender;
+    claim = λ z. record { thread = z.thread.id; fold = returns measure };
+    parameters = [ raw_pointer_type ];
+    result = unit_type;
+    pre = λ z arguments. fgiven ([ ptr c.address ] ≡ arguments) (
+        frunning z.token (owing_transfer c is_sender z.index z.name z.thread) (
+          fmay_hang_up c is_sender z.index z.name
+          ⋆ fown c.plan.Sent (number z.index) unit
+          ⋆ fcredits c.credits 3));
+    post = λ z _. frunning z.token z.thread ftrue;
+  }
+
+  -- `Connecting.antt` turns the result into two ends.
+  abbrev pub new_contract : Plan → Contract
+  new_contract plan =
+      contract [ raw_pointer_type, int_type u32 ] channel_of (IsSound plan)
+        (λ _. [ ptr plan.buffer, a_u32 plan.capacity ]) (λ _. any_caller (returns no_calls))
+        (λ _. []) (λ _. ftrue) λ _ v. ftruth (v ≡ channel_value plan)
+
+  -- A client is proved for any measure.
+  pub data ChannelDeclares (measure : Measure) : Callee → Row → Type (𝓁 + 1) where
+    new_declared : (plan : Plan)
+        → ChannelDeclares measure (plain_callee channel_new_id) (row_of (new_contract plan))
+    transfer_declared : (c : Channel) (is_sender : Bool)
+        → ChannelDeclares measure
+            (record { id = transfer_id is_sender; generic_args = [ concrete_of c.plan.Item ] })
+            (transfer_spec c is_sender measure)
+    hang_up_declared : (c : Channel) (is_sender : Bool)
+        → ChannelDeclares measure
+            (plain_callee (hang_up_id is_sender))
+            (hang_up_spec c is_sender measure)
+
+abbrev pub channel_exports : Measure → Exports
+channel_exports measure = record no_exports {
+  types = [
+    (cursor_type,
+        record {
+          generics = over 0 [];
+          variants = [ [ raw_pointer, usize, usize ] ];
+          repr = default_repr;
+          hides_niche = false;
+        }),
+    (channel_type,
+        record {
+          generics = terms;
+          variants = [ [ generic 4, generic 4, generic 5, generic 5 ] ];
+          repr = default_repr;
+          hides_niche = false;
+        }),
+  ];
+  definitions = [ (1771, slot_definition true), (1772, slot_definition false) ];
+  specs = one_triple_each (ChannelDeclares measure);
+}

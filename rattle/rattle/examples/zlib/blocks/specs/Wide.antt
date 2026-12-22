@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `put_wide` computes.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.common.specs.Lists use at
+from Rattle.format.specs.Bytes use little_endian
+from Rattle.lemmas.specs.Paste use paste
+from RattleAssembly.Scalar use leading_zeros
+from native.Bool use leb, ltb
+from native.List use length, replicate
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- some bits as a number, and how many
+abbrev pub Piece : Type 0
+Piece = ℕ × ℕ
+
+abbrev pub append : Piece → (k x : ℕ) → Piece
+append p k x = (x % 2 ^ k * 2 ^ p.1 + p.0, p.1 + k)
+
+-- the place of the one above a code, or 63 if there is none
+unfoldable pub size : ℕ → ℕ
+size code = bit_xor (leading_zeros 32 code) 31
+
+pub record Output : Type 0 where
+  pub bytes : List ℕ
+  pub word : ℕ
+  pub count : ℕ
+
+abbrev pub put : Output → Piece → Output
+put old p =
+    let all = append (old.word, old.count) p.1 p.0 in
+    record {
+      bytes = old.bytes ++ little_endian (all.1 / 8) all.0;
+      word = all.0 / 2 ^ (all.1 / 8 * 8);
+      count = all.1 % 8;
+    }
+
+unfoldable pub puts : (word count : ℕ) (pieces : ℕ → Piece) (n : ℕ) → Output
+puts word count pieces zero = record { bytes = []; word = word; count = count }
+puts word count pieces (suc n) = put (puts word count pieces n) (pieces n)
+
+abbrev pub padded : List ℕ → List ℕ
+padded bytes = bytes ++ replicate (64 - length bytes) 0
+
+abbrev pub IsCursor : (buffer cursor : List ℕ) → Type 0
+IsCursor buffer cursor =
+    (at cursor 0 ≤ length buffer) × (at cursor 1 < 2 ^ at cursor 2) × (at cursor 2 < 8)
+
+mod _ (codes symbols : List ℕ) where
+  -- A part of a token is a code, and the count of its extra bits.
+  abbrev pub literal_part : ℕ → ℕ × ℕ
+  literal_part byte = (at codes (byte % 256), 0)
+
+  abbrev pub match_part : ℕ → ℕ × ℕ
+  match_part index = (at codes (256 + index % 64), at codes (320 + index % 64))
+
+  unfoldable pub first_part : ℕ → ℕ × ℕ
+  first_part t = cond (ltb (t % 512) 256) (literal_part t) (match_part (at symbols (t % 256)))
+
+  unfoldable pub second_part : ℕ → ℕ × ℕ
+  second_part t = cond (ltb t (2 ^ 31)) (match_part (t / 2 ^ 24)) (literal_part (t / 2 ^ 23))
+
+  unfoldable pub spelled : ℕ → Piece
+  spelled t =
+      let a = first_part t in
+      let b = second_part t in
+      append (append (append (append (0, 0) (size a.0) a.0) a.1 t) (size b.0) b.0) b.1 (t / 512)
+
+mod _ (tokens codes symbols : List ℕ) where
+  abbrev pub single : (i : ℕ) → Piece
+  single i = spelled codes symbols (at tokens i)
+
+  abbrev pub pair : (i k : ℕ) → Piece
+  pair i k = let high = single (i + 2 * k + 1) in append (single (i + 2 * k)) high.1 high.0
+
+  unfoldable pub are_short : (i n : ℕ) → Bool
+  are_short i zero = true
+  are_short i (suc k) =
+      are_short i k
+      && (leb (single (i + 2 * k)).1 31 && leb (single (i + 2 * k + 1)).1 31 && leb (pair i k).1 56)
+
+  unfoldable pub turns : (most i : ℕ) (buffer cursor : List ℕ) → ℕ × List ℕ × List ℕ
+  turns zero i buffer cursor = (i, buffer, cursor)
+  turns (suc most) i buffer cursor =
+      let out = puts (at cursor 1) (at cursor 2) (pair i) 8 in
+      cond (leb (i + 16) (length tokens) && leb (at cursor 0 + 64) (length buffer) && are_short i 8)
+        (turns most (i + 16) (paste (at cursor 0) buffer (padded out.bytes))
+          [ at cursor 0 + length out.bytes, out.word, out.count ])
+        (i, buffer, cursor)
+
+  abbrev pub put_wide : (buffer cursor : List ℕ) → ℕ × List ℕ × List ℕ
+  put_wide = turns (length tokens) 0

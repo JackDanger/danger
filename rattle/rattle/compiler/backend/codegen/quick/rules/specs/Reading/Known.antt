@@ -1,0 +1,471 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is known between two statements, of MIR's state and of the program's.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, move, number, returns, word
+from Rattle.flat_ir.specs.Program use
+    Encloses, IsShaped, Placement, Program, address_of, kind_at, lasting, op_at, outermost, shared,
+    target
+from Rattle.flat_ir.types use Kind, Room
+from Rattle.flat_rules.specs.Holding use AreHidden
+from Rattle.flat_rules.specs.Knowing use IsInformed
+from Rattle.flat_rules.specs.Reading.Data use
+    Datum, Form, Points, Regs, WasHeld, WasStored, memory, scalar, vector, words
+use Rattle.flat_rules.specs.Running
+from Rattle.flat_rules.specs.Running use IsRunning, reading
+from Rattle.flat_stages.specs.Building use IsQuiet, IsSound
+from Rattle.o3_interface.specs.Frame use core, space
+from Rattle.o3_interface.specs.Instance use IsInstance
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, IsOwn, Public, setting, the_start
+from Rattle.o3_tracking.specs.Known use Known, Scope, size_in
+from Rattle.o3_tracking.specs.Places use Found, Locates
+from Rattle.o3_tracking.specs.Reading.Reader use IsSteady, Reader, Taken
+from Rattle.o3_tracking.specs.Reading.Storage use Owns
+use Rattle.o3_tracking.specs.Shared.Loans
+from Rattle.o3_tracking.specs.Shared.Loans use Loan, Loans, Source, buffer, caller
+from Rattle.o3_tracking.specs.Words use Every, IsResult, Sent
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use Passing, by_address, padded
+from Rattle.x64_refinement.specs.Instructions use R11
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use context_of
+from RattleFunction.Agreement use block_is, has_byte, is_private, is_visible, own_part
+from RattleFunction.Function use routine_of
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Options use any, only_if
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Ty, copy, deref, element_of, field_of, further, local_types, unaligned
+from RattleLanguage.Value use BlockId, Provenance, Value, to_block, uninit
+from RattleLemmas.Memory use can_read
+from RattleMemory.Memory use Block
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub local_in : Operand → List Local
+local_in (copy local) = [ local ]
+local_in _ = []
+
+abbrev pub locals_in : Place → List Local
+locals_in (deref source _) = local_in source
+locals_in (field_of place _ _) = locals_in place
+locals_in (element_of place source) = local_in source ++ locals_in place
+locals_in (further place source) = local_in source ++ locals_in place
+locals_in (unaligned place) = locals_in place
+
+pub data Home : Type 0 where
+  stored : Datum → Home  -- in variables, or in a room of its own
+  computed : Datum → Home  -- in values, while the local has a loan
+  nowhere : Home
+
+abbrev pub AreFirst : (rooms objects : List Room) → Type 0
+AreFirst rooms objects =
+    (object : ℕ) (room : Room)
+    → get_elem? rooms object ≡ some room
+    → get_elem? objects object ≡ some room
+
+-- How far the making of rooms has come.
+pub record Mark : Type 0 where
+  pub objects : ℕ
+  -- The innermost room that is open, or `shared`. If it is `lasting`, each new room lasts.
+  pub inner : ℕ
+  pub rooms : List Room  -- some first objects, which the claims about `inner` rest on
+  pub shares : Bool  -- the caller's memory may be the room for the result
+
+-- Rooms that last, among this many first objects.
+abbrev pub lasting_among : (objects : ℕ) → Mark
+lasting_among objects = record { objects = objects; inner = shared; rooms = []; shares = false }
+
+mod _ (all : List Room) where
+  abbrev pub LastsIn : (object : ℕ) → Type 0
+  LastsIn object = (room : Room) × (get_elem? all object ≡ some room) × (room.outer ≡ lasting)
+
+  abbrev pub BeginsIn : Mark → Type 0
+  BeginsIn mark = AreFirst mark.rooms all
+
+  -- A room that is made inside `inner` is inside this one.
+  abbrev pub IsAroundIn : (object inner : ℕ) → Type 0
+  IsAroundIn object inner = (inner ≡ lasting) ⊎ (object ≡ inner) ⊎ Encloses all object inner
+
+  -- No room that is made from here on has its bytes.
+  pub record IsKeptIn (mark : Mark) (object : ℕ) : Type 0 where
+    pub is_early : object < mark.objects
+    pub how :
+        LastsIn object
+        ⊎ (Encloses all shared object × (BeginsIn mark → IsAroundIn object mark.inner))
+
+  -- What is kept at the first is kept at the second.
+  pub record IsNoLaterIn (mark later : Mark) : Type 0 where
+    pub objects : mark.objects ≤ later.objects
+    pub inner :
+        BeginsIn later
+        → BeginsIn mark
+          × ((mark.inner ≡ shared)
+              ⊎ (mark.inner ≡ later.inner)
+              ⊎ (¬ (mark.inner ≡ lasting) × IsAroundIn mark.inner later.inner))
+
+-- One call of a function that has no wrapper.
+pub record Run : Type 1 where
+  pub call : Activation
+  pub program : Program
+  pub placement : Placement
+  pub is_running : IsRunning call program placement
+  pub is_shaped : IsShaped program
+  pub is_direct : call.frame.start ≡ call.start.cpu
+  pub context : Context
+  pub has_context :
+      context_of (setting call).program.declarations call.function call.site.callee.generic_args
+      ≡ some context
+  pub home : Local → Home
+  pub owner : (object : ℕ) → Option Local  -- of a variable's room
+  pub made_before : Local → Mark  -- once the local is computed
+  -- MIR has no such local. The code keeps the place's address in its name.
+  pub aims : Local → Place → Type 0
+  pub table : Option ℕ  -- the address of the function's slots, once they are filled
+  pub result : Option ℕ  -- the value with the address of its result
+  pub result_passing : Passing
+  pub result_address : ℕ
+  pub has_passing :
+      result_passing ≡ (signature_in call.scene.host.linking
+        (setting call)
+        (routine_of call.site)
+        call.site.arguments).result
+  pub has_address : result_address ≡ (core call.scene call.start.cpu).register R11
+
+mod _ (it : Run) where
+  abbrev pub this : Activation
+  this = reading it.call it.program it.placement
+
+  abbrev pub base : ℕ
+  base = it.call.frame.base
+
+  abbrev pub size_of : Local → ℕ
+  size_of local = size_in it.context (get_elem? (local_types it.call.function) local)
+
+  abbrev pub start_of : (object : ℕ) → ℕ
+  start_of = address_of it.placement base
+
+  -- What a pointer into the object is marked with.
+  abbrev pub mark_of : (object : ℕ) → Option ℕ
+  mark_of object = only_if (it.placement.is_hidden object) object
+
+  -- These bytes are the object's.
+  abbrev pub IsInside : Range → (object : ℕ) → Type 0
+  IsInside part object =
+      (room : Room) × (get_elem? it.program.objects object ≡ some room)
+      × (start_of object ≤ part.start)
+      × (end_of part ≤ start_of object + room.size)
+
+  -- A block may start further in than its object, unless that is hidden.
+  abbrev pub StartsIn : (start object : ℕ) → Type 0
+  StartsIn start object =
+      (it.placement.is_hidden object ≡ true → start ≡ start_of object)
+      × ((room : Room)
+          → get_elem? it.program.objects object ≡ some room
+          → start < start_of object + max 1 room.size)
+
+  abbrev pub IsLasting : (object : ℕ) → Type 0
+  IsLasting = LastsIn it.program.objects
+
+  -- It holds a value for as long as the function runs.
+  abbrev pub IsTemporary : (object : ℕ) → Type 0
+  IsTemporary object = (it.owner object ≡ none) × IsLasting object
+
+  abbrev pub IsShared : (object : ℕ) → Type 0
+  IsShared = Encloses it.program.objects shared
+
+  -- It is in no storage's scope.
+  abbrev pub IsAside : (object : ℕ) → Type 0
+  IsAside object = IsLasting object ⊎ IsShared object
+
+  abbrev pub IsInnermost : (inner : ℕ) → Type 0
+  IsInnermost inner = (inner ≡ lasting) ⊎ (inner ≡ shared) ⊎ IsShared inner
+
+  abbrev pub Begins : Mark → Type 0
+  Begins = BeginsIn it.program.objects
+
+  abbrev pub IsAround : (object inner : ℕ) → Type 0
+  IsAround = IsAroundIn it.program.objects
+
+  abbrev pub IsKept : Mark → (object : ℕ) → Type 0
+  IsKept = IsKeptIn it.program.objects
+
+  abbrev pub IsNoLater : (mark later : Mark) → Type 0
+  IsNoLater = IsNoLaterIn it.program.objects
+
+  abbrev pub result_room : Range
+  result_room = range it.result_address (padded (size_in it.context (some it.call.function.result)))
+
+  abbrev pub IsForResult : (address : ℕ) → Type 0
+  IsForResult address = (it.result_passing ≡ by_address) × (in_range result_room address ≡ true)
+
+  -- ## What doesn't depend on the program's state
+
+  -- A variable's room is an object that lasts, named by the operation that makes it.
+  pub record HasRoom (local pointer : ℕ) : Type 0 where
+    pub is_frame : (kind_at it.program pointer ≡ Kind.Frame) × ((op_at it.program pointer).d ≡ 0)
+    pub is_owned : it.owner (op_at it.program pointer).c ≡ some local
+    pub lasts : IsLasting (op_at it.program pointer).c
+    pub fits :
+        IsInside
+          (range (start_of (op_at it.program pointer).c) (padded (size_of local)))
+          (op_at it.program pointer).c
+
+  abbrev pub uses : Home → (size variable : ℕ) → Type 0
+  uses (stored (scalar _ at)) _ variable = variable ≡ at
+  uses (stored (vector at)) _ variable = variable ≡ at
+  uses (stored (words at)) size variable = (index : ℕ) × (8 * index < size) × (variable ≡ at index)
+  uses _ _ _ = ⊥
+
+  pub record IsPlaced : Type 0 where
+    pub rooms :
+        (local pointer : ℕ) → it.home local ≡ stored (memory pointer) → HasRoom local pointer
+    pub owned : (object local : ℕ)
+        → it.owner object ≡ some local
+        → IsLasting object × IsInside (range (start_of object) (size_of local)) object
+    pub variables_differ : (a b : Local) (variable : ℕ)
+        → uses (it.home a) (size_of a) variable
+        → uses (it.home b) (size_of b) variable
+        → a ≡ b
+    pub words_differ : (local : Local) (at : ℕ → ℕ) (first second : ℕ)
+        → it.home local ≡ stored (words at)
+        → at first ≡ at second
+        → first ≡ second
+    pub result_is_above :
+        it.result_passing ≡ by_address
+        → ((the_start this).top ≤ result_room.start)
+          × (end_of result_room ≤ end_of (setting it.call).stack)
+
+  -- Each open storage is inside the scope of the next.
+  abbrev pub AreNested : (objects : List ℕ) → Type 0
+  AreNested objects =
+      (a b : ℕ)
+      → IsIn a objects
+      → IsIn b objects
+      → (a ≡ b) ⊎ Encloses it.program.objects a b ⊎ Encloses it.program.objects b a
+
+  -- Where the bytes of a value in memory are. A temporary is kept at the mark.
+  abbrev pub LiesUnder : Known → MirState → Mark → (part : Range) → Source → Type 0
+  LiesUnder known now _ part Loans.memory =
+      ((address : ℕ)
+        → in_range part address ≡ true
+        → (any (has_byte address) now.memory ≡ true)
+          × (can_read (held_at it.call.frame now address) ≡ true)
+          × ((id : BlockId) (block : Block)
+              → known.slots id ≡ some block
+              → has_byte address block ≡ true
+              → is_inside part block.addresses ≡ true))
+      ⊎ ((id : BlockId) × (block : Block) × (known.slots id ≡ some block)
+          × ((2 ^ 63 ≤ block.addresses.start) × (block.addresses.start ≤ part.start))
+          × (end_of part ≤ end_of block.addresses))
+  LiesUnder _ now mark part caller =
+      (((the_start this).top ≤ part.start)
+        × (end_of part ≤ end_of (setting it.call).stack)
+        × ((address : ℕ)
+            → in_range part address ≡ true
+            → (is_private (setting it.call) now.memory address ≡ true)
+              × (mark.shares ≡ false → ¬ (IsForResult address))))
+      ⊎ ((object : ℕ) × IsKept mark object × (it.owner object ≡ none) × IsInside part object)
+  LiesUnder _ _ _ part (buffer lender) =
+      (object : ℕ) × (it.owner object ≡ some lender) × IsLasting object × IsInside part object
+
+  abbrev pub LiesIn : Known → MirState → Local → (part : Range) → Source → Type 0
+  LiesIn known now local = LiesUnder known now (it.made_before local)
+
+  abbrev pub IsLent : Known → MirState → Loan → Type 0
+  IsLent known now loan =
+      (pointer : ℕ)
+      → it.home loan.local ≡ computed (memory pointer)
+      → 0 < size_of loan.local
+      → let size = size_of loan.local in
+        LiesIn known now loan.local
+          (range (known.lent_at loan.local) (cond loan.is_whole (padded size) size)) loan.source
+
+  -- `objects` are those of the open storages.
+  pub record IsSettledIn (objects : List ℕ) (owned : Local → Option Ty) (known : Known)
+      (now : MirState) : Type 0 where
+    pub is_placed : IsPlaced
+    pub are_nested : AreNested objects
+    pub are_scoped :
+        (object : ℕ) → IsIn object objects → Encloses it.program.objects outermost object
+    pub slots_differ : (a b : BlockId) (first second : Block)
+        → known.slots a ≡ some first
+        → known.slots b ≡ some second
+        → known.named a ≡ known.named b
+        → a ≡ b
+    pub slots_are_open : (id : BlockId) (part : Block)
+        → known.slots id ≡ some part
+        → IsIn (known.named id) objects
+          × StartsIn part.addresses.start (known.named id)
+          × IsInside part.addresses (known.named id)
+    pub result_is_own : (address : ℕ) → IsForResult address → IsOwn this now address
+    pub owns : (local : Local) (ty : Ty)
+        → owned local ≡ some ty
+        → Owns this known now local (size_in it.context (some ty))
+    pub has_table : (address : ℕ)
+        → it.table ≡ some address
+        → IsInstance it.call.scene.host.linking.executable now.tables.view address
+            it.call.site.callee.id it.call.function it.context
+    pub lent : (loan : Loan) → IsIn loan known.loans → IsLent known now loan
+
+  pub record IsSettled (scope : Scope) (known : Known) (now : MirState) : Type 0 where
+    pub steady : IsSteady this it.context scope known now
+    pub rest : IsSettledIn scope.given scope.owned known now
+
+  -- ## What does
+
+  abbrev pub operand : Regs → (value : ℕ) → ℕ
+  operand regs value = elim (number it.program it.placement regs.state 8 value) [
+    | some n ↦ n
+    | none ↦ 2 ^ 64
+  ]
+
+  -- A word with this mark may be followed where MIR follows its pointer.
+  abbrev pub Follows : MirState → Regs → (mark : Option ℕ) → Provenance → Type 0
+  Follows now regs mark provenance =
+      Public this now provenance
+      ⊎ ((id : BlockId) × (object : ℕ) × (provenance ≡ to_block id)
+          × (regs.hiding id ≡ some object)
+          × (mark ≡ some object))
+
+  abbrev pub AreLent : List Local → Loans → Type 0
+  AreLent locals loans =
+      (local : Local) → IsIn local locals → (loan : Loan) × IsIn loan loans × (loan.local ≡ local)
+
+  pub record HasLocals (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes) : Type 0 where
+    pub values : (local : Local) (value : Value) (place : Datum)
+        → known.locals local ≡ some value
+        → it.home local ≡ stored place
+        → (address : ℕ) × WasStored this it.program it.placement now regs bytes place address
+            (size_of local)
+            (known.images local)
+    pub lent : (loan : Loan) (place : Datum)
+        → IsIn loan known.loans
+        → it.home loan.local ≡ computed place
+        → WasHeld this it.program it.placement now regs bytes place
+            (known.lent_at loan.local)
+            (size_of loan.local)
+            (known.images loan.local)
+    pub are_whole : (loan : Loan) (form : Form) (at i : ℕ)
+        → IsIn loan known.loans × (it.home loan.local ≡ computed (scalar form at))
+        → i < size_of loan.local
+        → ¬ (known.images loan.local i ≡ uninit)
+    pub aimed : (loan : Loan) (pointer : ℕ) (place : Place) (found : Found)
+        → IsIn loan known.loans × (it.home loan.local ≡ computed (memory pointer))
+        → it.aims loan.local place × AreLent (locals_in place) known.loans
+        → Locates it.context known.locals place found
+        → (mark : Option ℕ) × Points this it.program it.placement now regs bytes
+            (word it.program it.placement regs.state pointer)
+            mark
+            (found.0.address % 2 ^ 64)
+          × Follows now regs mark found.0.provenance
+    pub has_base : regs.state.base ≡ base
+    pub hidden : AreHidden this regs.hiding now it.placement known.slots regs.state
+    pub hidden_fit : (id : BlockId) (part : Block)
+        → known.slots id ≡ some part
+        → regs.hiding id ≡ mark_of (known.named id)
+    pub hides_old : (id object : ℕ)
+        → regs.hiding id ≡ some object
+        → (block_is (is_visible (setting it.call)) now.memory id ≡ true)
+          × (own_part (setting it.call) it.call.start.memory id ≡ none)
+    pub has_result : (value : ℕ)
+        → it.result ≡ some value
+        → number it.program it.placement regs.state 8 value ≡ some it.result_address
+
+  -- No run gets to `none`.
+  abbrev pub Code : Type 0
+  Code = Option ℕ
+
+  pub record IsHere (here : ℕ) (now : State) : Type 0 where
+    pub position : now.position ≡ here
+    pub base : now.base ≡ base
+    pub is_quiet : IsQuiet it.program it.placement (space it.call.frame).symbol now
+    pub is_sound : IsSound it.program it.placement (space it.call.frame).symbol now
+    pub is_informed : IsInformed it.program it.placement now
+
+  abbrev pub Is : Code → Regs → State → Type 0
+  Is code regs now =
+      (position : ℕ) × (code ≡ some position) × (now ≡ regs.state) × IsHere position now
+
+  abbrev pub Steps : MirState → (from to : Code) (Before After : Regs → Bytes → Type 0) → Type 0
+  Steps now from to Before After =
+      (regs : Regs) (bytes : Bytes)
+      → Is from regs regs.state
+      → Before regs bytes
+      → Running.Steps it.call.frame it.program it.placement (held_at it.call.frame now)
+          (λ later new. (next : Regs) × Is to next later × After next new) regs.state bytes
+
+  -- A jump from here, which may have been left out, goes on at `to`.
+  abbrev pub Exits : (to : ℕ) → Code → Type 0
+  Exits to code =
+      (from : ℕ) × (code ≡ some from)
+      × (((kind_at it.program from ≡ Kind.Jump)
+            × (at : ℕ) × (target it.program from (op_at it.program from).c ≡ some at)
+            × (to ≡ at + 1))
+          ⊎ ((kind_at it.program from ≡ Kind.Nothing)
+              × ((to ≡ from + 1)
+                  ⊎ ((to ≡ from + 2) × (kind_at it.program (from + 1) ≡ Kind.Label)))))
+
+  -- From here the code sends the value's words, and returns.
+  abbrev pub Gives : MirState → Code → Value → Regs → Bytes → Type 0
+  Gives now _ value regs bytes =
+      Running.Steps it.call.frame it.program it.placement (held_at it.call.frame now)
+        (λ later new.
+          (sent : List ℕ) × (move it.program it.placement later (space it.call.frame).symbol
+            ≡ returns sent)
+          × (length sent ≡ length it.call.scene.names.results)
+          × Agrees this now new
+          × IsResult this now new (Sent it.call.scene.names.results sent) Every it.result_passing
+              it.result_address value)
+        regs.state bytes
+
+  pub record KeepsRegisters (taken : Taken) (old new : Regs) : Type 0 where
+    pub values :
+        (index : ℕ) → index < taken.registers → new.state.values index ≡ old.state.values index
+    pub base : new.state.base ≡ old.state.base
+    pub hiding : (id object : ℕ) → old.hiding id ≡ some object → new.hiding id ≡ some object
+    pub hidden : (object offset : ℕ)
+        → (object < taken.depth) × IsTemporary object
+        → IsInside (range (start_of object + offset) 1) object
+        → new.state.hidden object offset ≡ old.state.hidden object offset
+
+  -- The temporaries that the statement has made.
+  abbrev pub KeepsBytes : Scope → Taken → (old new : Bytes) → Type 0
+  KeepsBytes scope taken old new =
+      (object address : ℕ)
+      → (scope.depth ≤ object) × (object < taken.depth) × IsTemporary object
+      → address < 2 ^ 63
+      → IsInside (range address 1) object
+      → new address ≡ old address
+
+  abbrev pub reader_of : Reader
+  reader_of = record {
+    call = this;
+    context = it.context;
+    has_context = it.has_context;
+    Code = Code;
+    Regs = Regs;
+    Word = ℕ;
+    Is = Is;
+    limit = length it.program.objects;
+    IsSettled = IsSettled;
+    Forgets = Unit;
+    steady = λ _ _ _ settled. settled.steady;
+    HasLocals = HasLocals;
+    Steps = Steps;
+    Exits = Exits;
+    Gives = Gives;
+    operand = operand;
+    IsWhole = λ word. word < 2 ^ 64;
+    IsEarly = λ taken value. value < taken.registers;
+    KeepsRegisters = KeepsRegisters;
+    KeepsBytes = KeepsBytes;
+  }

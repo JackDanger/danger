@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How operands and assignments read in a scene.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+use Rattle.body.specs.Lowering as Lower
+use Rattle.body.specs.Meaning as body
+from Rattle.body.specs.Storage use stored, type_of_operand
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Declaration as Declaration, statement-Operand as Operand, statement-Rvalue as Rvalue
+from Rattle.lower.specs.Internal.Emitting use IsKnown, IsTypeOf, Keeps, Writes
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, tables, typed
+from Rattle.lower.specs.Lemmas.Emitting.Scenes use type_of_variable
+from Rattle.lower.specs.Lemmas.Erasing.Terms use by_option
+from Rattle.lower.specs.Lemmas.Sequences use keeps_then, keeps_work, kept_fits, writes_as
+from Rattle.lower.types use emitter-Emitter as Emitter
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as Written-Operand, ty-Ty as mir-Ty
+from Rattle.types.types use table-Ty as Ty
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Proofs.Lists.Appending use length-push
+from RattleLemmas.Proofs.Lists.Maps use map-take_next
+from RattleLemmas.Proofs.Quantifiers use All-take_next
+from RattleLemmas.Quantifiers use All
+from RattleLists.Ends use map_next
+from native.List use get_elem?, get_or, length, length-take, take
+from std.List use List, List as Vec, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, map as option_map, some, some as Some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev pub lowered : Scene → Operand → Mir.Operand
+lowered s it =
+    Lower.lower_operand (lang s) (typed s) s.convention (body.operand_of (number s) (tables s) it)
+
+mod _ {s : Scene} {it : Emitter} (fits : Fits s it) where
+  pub declared_in : (x : ℕ) (declared : Declaration)
+      → get_elem? it.function.function.now.tables.declarations x ≡ Some declared
+      → get_elem? (tables s).declarations x ≡ Some declared
+  declared_in x declared =
+      subst (λ (f : Function). get_elem? (stored f.tables).declarations x ≡ Some declared)
+        fits.erasure.0
+
+  pub assign_is : (x : ℕ) (declared : Declaration) (value : Syntax.Rvalue)
+      → get_elem? it.function.function.now.tables.declarations x ≡ Some declared
+      → Lower.lower_statement (lang s) (typed s) s.convention (Syntax.assign x value)
+        ≡ Lower.lower_rvalue
+            (lang s)
+            (typed s)
+            s.convention
+            (it.first_variable + x)
+            (number s declared.ty)
+            value
+  assign_is x declared value found =
+      ap
+        (λ ty. bind ty λ its.
+          Lower.lower_rvalue (lang s) (typed s) s.convention (s.convention.first_variable + x) its
+            value)
+        (type_of_variable s x declared (declared_in x declared found))
+      ∙ ap
+          (λ first.
+            Lower.lower_rvalue (lang s) (typed s) s.convention (first + x) (number s declared.ty)
+              value)
+          (sym fits.first_variable)
+
+  type_of_declared : (x : ℕ) (ty : Ty)
+      → option_map (λ (its : Declaration). its.ty) (get_elem? (tables s).declarations x) ≡ Some ty
+      → Syntax.type_of (typed s) (Syntax.variable x) ≡ some (number s ty)
+  type_of_declared x ty has =
+      by_option (get_elem? (tables s).declarations x)
+        (λ declared found.
+          let same : declared.ty ≡ ty = cc only (rw found at has) in
+          type_of_variable s x declared found ∙ ap (λ own. some (number s own)) same)
+        λ missing. absurd (cc only (rw missing at has))
+
+  type_in_scene : (operand : Operand) (ty : Ty)
+      → type_of_operand (tables s) operand ≡ Some ty
+      → Syntax.operand_type (typed s) (body.operand_of (number s) (tables s) operand)
+        ≡ some (number s ty)
+  type_in_scene (Operand.Copy x) ty has = type_of_declared x.field-0 ty has
+  type_in_scene (Operand.Move x) ty has = type_of_declared x.field-0 ty has
+  type_in_scene (Operand.Constant own _) ty has =
+      let same : own ≡ ty = cc only has in ap (λ its. some (number s its)) same
+
+  pub operand_type_is : (operand : Operand) (ty : Ty)
+      → type_of_operand (stored it.function.function.now.tables) operand ≡ Some ty
+      → Syntax.operand_type (typed s) (body.operand_of (number s) (tables s) operand)
+        ≡ some (number s ty)
+  operand_type_is operand ty has = type_in_scene operand ty (
+      subst (λ (f : Function). type_of_operand (stored f.tables) operand ≡ Some ty) fits.erasure.0
+        has)
+
+pub with_its_type :
+    (s : Scene) (operand : Operand) (ty : mir-Ty) (build : Mir.Ty → Mir.Operand → Mir.Body)
+    → IsTypeOf s operand ty
+    → Lower.with_type
+        (lang s)
+        (typed s)
+        s.convention
+        (body.operand_of (number s) (tables s) operand)
+        build
+      ≡ some (build (ty_of ty) (lowered s operand))
+with_its_type s operand _ build (_, has, same) =
+    ap
+      (λ found.
+        bind found λ its.
+          some (build (Lower.mir_ty (lang s) (typed s) s.convention its) (lowered s operand)))
+      has
+    ∙ ap (λ its. some (build its (lowered s operand))) (sym same)
+
+-- One arm of a match on the rvalue.
+pub writes_arm :
+    {old new joined : Emitter} {rvalue its : Rvalue} (value : Rvalue → Scene → Option Mir.Body)
+    {was : Scene → Option Mir.Body}
+    → joined ≡ new
+    → rvalue ≡ its
+    → Writes old new was
+    → ((s : Scene) → Fits s old → value its s ≡ was s)
+    → Writes old joined (value rvalue)
+writes_arm {old} value is_new is writes same =
+    subst₂ (λ last own. Writes old last (value own)) (sym is_new) (sym is) (writes_as same writes)
+
+-- ## Gathering
+
+pub record HasGathered (old new : Emitter) (operands : List Operand) : Type 0 where
+  pub keeps : Keeps old new
+  pub out : new.work.out ≡ old.work.out
+  pub count : length new.work.operands ≡ length operands
+  pub are_known : All (IsKnown old) operands
+  pub values :
+      (s : Scene) → Fits s old → map operand_of new.work.operands ≡ map (lowered s) operands
+
+known_before : {old new : Emitter} (operand : Operand)
+    → Keeps old new
+    → IsKnown new operand
+    → IsKnown old operand
+known_before (Operand.Constant _ _) keeps known = rw keeps.erasure at known
+known_before _ _ _ = tt
+
+pub gathers_more :
+    {old new : Emitter} (longer : Vec Written-Operand) (operands : List Operand) (index : ℕ)
+    (default : Operand) (value : Written-Operand)
+    → index < length operands
+    → HasGathered old new (take index operands)
+    → longer ≡ new.work.operands ++ [ value ]
+    → IsKnown new (get_or operands index default)
+    → ((s : Scene) → Fits s new → operand_of value ≡ lowered s (get_or operands index default))
+    → HasGathered old (record new { work.operands = longer }) (take (index + 1) operands)
+gathers_more {old} {new} _ operands index default value inside had pushed known is_value = record {
+  keeps = keeps_then had.keeps (keeps_work new _ refl);
+  out = had.out;
+  count = omega only (ap length pushed, length-push new.work.operands value, had.count,
+      length-take index operands, length-take (index + 1) operands, inside);
+  are_known =
+      All-take_next (IsKnown old) operands index default inside had.are_known
+        (known_before _ had.keeps known);
+  values = λ s fits.
+      ap (map operand_of) pushed
+      ∙ map_next operand_of new.work.operands value
+      ∙ rw (had.values s fits, is_value s (kept_fits had.keeps s fits))
+          (sym (map-take_next (lowered s) operands index default inside));
+}

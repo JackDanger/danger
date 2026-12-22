@@ -1,0 +1,224 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parser's steps, as functions of its state. A rule reads text and pushes trees on a stack.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.AnttText use antt_len
+from Rattle.syntax.specs.Hints use hints_len
+from Rattle.syntax.specs.Input use Input, braced_len, front, group_len, past, size, take_bytes
+from Rattle.syntax.specs.Internal.Meaning use leaf_of, parent
+from Rattle.syntax.specs.Internal.Tree use Tree
+from Rattle.syntax.specs.ItemText use item_len
+from Rattle.syntax.specs.Lookahead use
+    Test, at, at_list_end, holds, next_token, non, second, token_len, ◌and◌, ◌or◌
+from Rattle.syntax.specs.Tokens use word_end
+from Rattle.syntax.types use
+    Bang, Comma, End, OpenBlock, OpenBrace, Pound, Semicolon, form-Form as Form,
+    token-TokenKind as TokenKind
+from RattleLanguage.Options use is_some
+from RattleLemmas.Tests use if◌then◌else◌
+from native.List use drop, length, take
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, get_or, none as None
+
+pub record State : Type 0 where
+  pub rest : Input  -- from the next token on
+  pub stack : List Tree  -- the oldest first
+  pub has_failed : Bool
+  pub has_errors : Bool
+  pub unread : ℕ  -- how much text was left when it failed
+
+-- All recursion goes through these rules, so that `Nesting.nesting` can count its depth.
+pub data Nested : Type 0 where
+  type trait alternative block_like else_block import item_list : Nested
+  binary : (lowest : ℕ) (structs : Bool) → Nested
+
+abbrev pub Rule : Type 0
+Rule = (deeper : Nested → State → State) → State → State
+
+abbrev pub nested : Nested → Rule
+nested which deeper = deeper which
+
+-- Sequence and choice
+
+abbrev pub nothing : Rule
+nothing deeper state = state
+
+-- An error ends the text, so every rule that is under way soon ends too.
+unfoldable pub failed : State → State
+failed state = record state {
+  rest = [];
+  has_failed = true;
+  has_errors = true;
+  unread = if state.has_failed then state.unread else size state.rest;
+}
+
+abbrev pub report : Rule
+report deeper state = record state { has_errors = true }
+
+abbrev pub fail : Rule
+fail deeper = failed
+
+infixr 20 ◌>>◌
+abbrev pub ◌>>◌ : Rule → Rule → Rule
+◌>>◌ first second deeper state = second deeper (first deeper state)
+
+-- `a ⇒ x ∣ b ⇒ y ∣ z` takes the first rule whose test holds.
+infix 10 ◌⇒◌
+abbrev pub ◌⇒◌ : Test → Rule → Test × Rule
+◌⇒◌ test rule = (test, rule)
+
+infixr 5 ◌∣◌
+abbrev pub ◌∣◌ : Test × Rule → Rule → Rule
+◌∣◌ choice otherwise deeper state =
+    if choice.0 state.rest then choice.1 deeper state else otherwise deeper state
+
+abbrev pub with_next : (TokenKind → Rule) → Rule
+with_next rule deeper state = rule (next_token state.rest) deeper state
+
+abbrev pub back_to : (state end : State) → State
+back_to state end = record {
+  rest = state.rest;
+  stack = take (length state.stack) end.stack;
+  has_failed = false;
+  has_errors = end.has_errors;
+  unread = end.unread;
+}
+
+-- If the rule fails, this goes back to its start and takes the other. Nothing else backtracks.
+abbrev pub recover : Rule → ((unread : ℕ) → Rule) → Rule
+recover rule other deeper state =
+    let end = rule deeper state in
+    if end.has_failed && not state.has_failed
+    then other end.unread deeper (back_to state end)
+    else end
+
+-- Tokens that the tree leaves out
+
+abbrev pub advance : (len : ℕ) → State → State
+advance len state = record state { rest = past len state.rest }
+
+unfoldable pub skip : Rule
+skip deeper state = advance (token_len state.rest) state
+
+unfoldable pub skip_byte : Rule
+skip_byte deeper = advance 1
+
+-- A whole `{ .. }` if there is one, and otherwise one token.
+unfoldable pub skip_group : Rule
+skip_group deeper state =
+    let group = if at OpenBrace state.rest then braced_len state.rest else None in
+    advance (get_or group (token_len state.rest)) state
+
+abbrev pub after : TokenKind → Rule → Test × Rule
+after kind rule = at kind ⇒ skip >> rule
+
+unfoldable pub skip_hints : (is_closure : Bool) → Rule
+skip_hints is_closure deeper state = advance (hints_len is_closure state.rest) state
+
+abbrev pub hints : Rule
+hints = at Pound ⇒ skip_hints false ∣ nothing
+
+abbrev pub eat : TokenKind → Rule
+eat kind = after kind nothing ∣ nothing
+
+unfoldable pub expect : TokenKind → Rule
+expect kind = after kind nothing ∣ fail
+
+-- Leaves
+
+abbrev pub push : Tree → State → State
+push tree state = record state { stack = state.stack ++ [ tree ] }
+
+unfoldable pub keep_bytes : (len : ℕ) → Rule
+keep_bytes len deeper state =
+    push (leaf_of Form.Token (next_token state.rest) (take_bytes len state.rest))
+      (advance len state)
+
+unfoldable pub keep : Rule
+keep deeper state = keep_bytes (token_len state.rest) deeper state
+
+unfoldable pub keep_word : Rule
+keep_word deeper state = keep_bytes (word_end (front state.rest) 0) deeper state
+
+unfoldable pub absent : Rule
+absent deeper = push (leaf_of Form.Absent End [])
+
+unfoldable pub token : TokenKind → Rule
+token kind = at kind ⇒ keep ∣ fail
+
+unfoldable pub optional_token : TokenKind → Rule
+optional_token kind = at kind ⇒ keep ∣ absent
+
+abbrev pub optional : TokenKind → Rule → Rule
+optional kind rule = after kind rule ∣ absent
+
+-- The text from a `{` to its `}`, as one leaf.
+unfoldable pub braced : (len : Option ℕ) → Rule
+braced len =
+    (at OpenBrace or at OpenBlock) and holds (is_some len) ⇒ keep_bytes (get_or len 0) ∣ fail
+
+abbrev pub braced_code : Rule
+braced_code deeper state = braced (braced_len state.rest) deeper state
+
+abbrev pub braced_antt : Rule
+braced_antt deeper state = braced (antt_len (front state.rest)) deeper state
+
+-- The text from any bracket to the one that closes it, as one leaf.
+unfoldable pub group : Rule
+group deeper state =
+    if is_some (group_len state.rest)
+    then keep_bytes (get_or (group_len state.rest) 0) deeper state
+    else failed state
+
+-- An item in a body, as one leaf.
+unfoldable pub item_text : Rule
+item_text deeper state =
+    if is_some (item_len state.rest)
+    then keep_bytes (get_or (item_len state.rest) 0) deeper state
+    else failed state
+
+-- Nodes
+
+-- Where a node starts: the length of the stack.
+abbrev pub Mark : Type 0
+Mark = ℕ
+
+abbrev pub marked : (Mark → Rule) → Rule
+marked rule deeper state = rule (length state.stack) deeper state
+
+-- Gives one parent to all the trees pushed since the mark.
+unfoldable pub close : Mark → Form → Rule
+close start form deeper state =
+    push (parent form (drop start state.stack)) (record state { stack = take start state.stack })
+
+abbrev pub node : Form → Rule → Rule
+node form rule = marked λ start. rule >> close start form
+
+unfoldable pub item_group : Rule
+item_group = at OpenBrace ⇒ group ∣ group >> expect Semicolon
+
+-- The `!` and the arguments that may follow a path.
+abbrev pub macro_call : Mark → Form → Test × Rule
+macro_call start form = after Bang (group >> close start form)
+
+-- Lists
+
+unfoldable pub repeat : (limit : ℕ) (stop : Test) → Rule → Rule
+repeat zero stop rule = fail
+repeat (suc limit) stop rule = stop ⇒ nothing ∣ rule >> repeat limit stop rule
+
+abbrev pub until : Test → Rule → Rule
+until = repeat MAX_FILE_BYTES
+
+abbrev pub while : Test → Rule → Rule
+while test = until (non test)
+
+unfoldable pub comma : (closer : TokenKind) → Rule
+comma closer = after Comma nothing ∣ at closer ⇒ nothing ∣ fail
+
+-- `a, b` or `a, b,`
+abbrev pub separated : Rule → (closer : TokenKind) → Rule
+separated rule closer = until (at_list_end closer) (rule >> comma closer)

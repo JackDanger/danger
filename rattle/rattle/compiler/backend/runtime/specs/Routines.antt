@@ -1,0 +1,517 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The code of each routine. `theory/` shows that it does what the compiler's theorem needs.
+--
+-- `src/` names and explains the numbers. `negsuc n` is -(n + 1).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, RefersToSymbol, When, WithLabel, ◌▹◌
+from Rattle.assembler.types use
+    Above, Add, Alu, Below, BelowOrEqual, Bits32, Bits64, Bits8, Call, CallIndirect, Cmov, Cmp,
+    CompareSwap, Div, Equal, Imm, Jump, JumpIf, Lea, Less, LoadAddress, Locked, Mem, Mov, MovAbs,
+    NotEqual, R10, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp,
+    Shift, ShiftImm, Shl, Shr, Store, Sub, Swap, Syscall, Ud2, ZeroExtend, instruction-Address as Address,
+    instruction-Register as Register
+from Rattle.object.types use
+    FirstLocal, IgnoreAction, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
+    Settings, Table, symbol-Marker as Marker, symbol-Marker as Markers, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb
+from native.List use length
+from std.List use List, [], ◌∷◌
+
+-- ## Calling Linux
+
+abbrev pub Calls : (number : ℕ) → Fragment
+Calls number = Is (Mov Rax (Imm (pos number))) ▹ Is Syscall
+
+abbrev pub JumpsIfFailed : Label → Fragment
+JumpsIfFailed label = Is (Alu Cmp Rax (Imm (pos 0))) ▹ RefersToLabel (JumpIf Less) label
+
+abbrev pub ClearsIfOdd : ℕ → Register → Fragment
+ClearsIfOdd bits register = When (eqb (bits % 2) 1) (Is (ZeroExtend register Bits32))
+
+abbrev pub SystemCallCode : (number narrow : ℕ) → Fragment
+SystemCallCode number narrow =
+    ClearsIfOdd narrow Rdi
+    ▹ ClearsIfOdd (narrow / 2) Rsi
+    ▹ ClearsIfOdd (narrow / 4) Rdx
+    ▹ ClearsIfOdd (narrow / 8) Rcx
+    ▹ ClearsIfOdd (narrow / 16) R8
+    ▹ ClearsIfOdd (narrow / 32) R9
+    ▹ Is (Mov R10 (Reg Rcx))
+    ▹ Calls number
+    ▹ Is Ret
+
+-- ## Pages
+
+abbrev pub AtLeastOneByte : Fragment
+AtLeastOneByte = WithLabel λ done.
+    Is (Alu Cmp Rsi (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) done
+    ▹ Is (Mov Rsi (Imm (pos 1)))
+    ▹ Binds done
+
+abbrev pub CallsMmap : (flags : ℤ) → Fragment
+CallsMmap flags =
+    Is (Mov Rdi (Imm (pos 0)))
+    ▹ Is (Mov Rdx (Imm (pos 0x3)))
+    ▹ Is (Mov R10 (Imm flags))
+    ▹ Is (Mov R8 (Imm (negsuc 0)))
+    ▹ Is (Mov R9 (Imm (pos 0)))
+    ▹ Calls 9
+
+abbrev pub MapsStack : Fragment
+MapsStack = CallsMmap (pos 0x2_0022)
+
+abbrev pub AdvisesOnHugePages : Fragment
+AdvisesOnHugePages = WithLabel λ done.
+    Is (Mov Rdx (Reg Rsi))
+    ▹ Is (ShiftImm Shl Rdx 45)
+    ▹ Is (Alu Cmp Rsi (Imm (pos 0x20_0000)))
+    ▹ Is (Cmov Equal Rdx Rsi)
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ Is (Mov Rdx (Imm (pos 15)))
+    ▹ Is (Mov R8 (Imm (pos 14)))
+    ▹ Is (Alu Cmp Rsi (Imm (pos 0x20_0000)))
+    ▹ Is (Cmov Equal Rdx R8)
+    ▹ Is (Mov Rdi (Reg Rax))
+    ▹ Calls 28
+    ▹ Is (Mov Rax (Reg Rdi))
+    ▹ Binds done
+
+abbrev pub UnmapCode : Fragment
+UnmapCode = WithLabel λ done. WithLabel λ small.
+    Is (Alu Cmp Rsi (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ Is (Alu Cmp Rsi (Imm (pos 0x4_0000)))
+    ▹ RefersToLabel (JumpIf Below) small
+    ▹ Is (Mov Rdx (Imm (pos 4)))
+    ▹ Calls 28
+    ▹ Binds small
+    ▹ Calls 11
+    ▹ Binds done
+    ▹ Is Ret
+
+abbrev pub RemapCode : Fragment
+RemapCode = WithLabel λ failed.
+    Is (Alu Cmp Rsi (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) failed
+    ▹ Is (Alu Cmp Rsi (Reg Rdx))
+    ▹ RefersToLabel (JumpIf Above) failed
+    ▹ Is (MovAbs Rax (2 ^ 47 - 8192))
+    ▹ Is (Alu Cmp Rdx (Reg Rax))
+    ▹ RefersToLabel (JumpIf Above) failed
+    ▹ Is (Alu Sub Rax (Reg Rdx))
+    ▹ Is (Alu Cmp Rax (Reg Rsp))
+    ▹ Is (Cmov Below Rax Rsp)
+    ▹ Is (Alu Cmp Rdi (Reg Rax))
+    ▹ RefersToLabel (JumpIf Above) failed
+    ▹ Is (Mov R10 (Imm (pos 1)))
+    ▹ Calls 25
+    ▹ JumpsIfFailed failed
+    ▹ Is Ret
+    ▹ Binds failed
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+
+-- ## Futexes
+
+abbrev pub offset_from : Register → ℤ → Address
+offset_from base offset = record { base = base; offset = offset }
+
+abbrev pub StoresTimeout : Fragment
+StoresTimeout =
+    Is (Mov Rax (Reg Rcx))
+    ▹ Is (Mov Rdx (Imm (pos 0)))
+    ▹ Is (Mov Rcx (Imm (pos 1_000_000_000)))
+    ▹ Is (Div Rcx)
+    ▹ Is (Lea R10 (offset_from Rsp (negsuc 15)))
+    ▹ Is (Store Bits64 (offset_from R10 (pos 0)) Rax)
+    ▹ Is (Store Bits64 (offset_from R10 (pos 8)) Rdx)
+
+abbrev pub WaitCode : Fragment
+WaitCode = WithLabel λ sleep. WithLabel λ no_time.
+    Is (Mov R10 (Imm (pos 0)))
+    ▹ Is (ZeroExtend Rdx Bits8)
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) sleep
+    ▹ Is (Alu Cmp Rcx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) no_time
+    ▹ StoresTimeout
+    ▹ Binds sleep
+    ▹ Is (Mov Rdx (Reg Rsi))
+    ▹ Is (ZeroExtend Rdx Bits32)
+    ▹ Is (Mov Rsi (Imm (pos 128)))
+    ▹ Calls 202
+    ▹ Is Ret
+    ▹ Binds no_time
+    ▹ Calls 24
+    ▹ Is Ret
+
+abbrev pub WakeCode : Fragment
+WakeCode = WithLabel λ clamped.
+    Is (Mov Rdx (Reg Rsi))
+    ▹ Is (ZeroExtend Rdx Bits32)
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0x7fff_ffff)))
+    ▹ RefersToLabel (JumpIf BelowOrEqual) clamped
+    ▹ Is (Mov Rdx (Imm (pos 0x7fff_ffff)))
+    ▹ Binds clamped
+    ▹ Is (Mov Rsi (Imm (pos 129)))
+    ▹ Calls 202
+    ▹ Is Ret
+
+-- ## A panic's message
+
+abbrev pub ReportCode : Fragment
+ReportCode =
+    Is (Store Bits64 (offset_from Rsp (negsuc 15)) Rdi)
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 7)) Rsi)
+    ▹ Is (Mov Rdi (Imm (pos 2)))
+    ▹ Is (Lea Rsi (offset_from Rsp (negsuc 15)))
+    ▹ Is (Mov Rdx (Imm (pos 1)))
+    ▹ Is (Mov R10 (Imm (negsuc 0)))
+    ▹ Is (Mov R8 (Imm (pos 0)))
+    ▹ Is (Mov R9 (Imm (pos 0)))
+    ▹ Calls 328
+    ▹ Is Ret
+
+-- ## Threads
+
+abbrev pub LoadsMarker : Register → Marker → Fragment
+LoadsMarker register marker = RefersToSymbol (LoadAddress register) (Symbols.Marker marker)
+
+abbrev pub LoadsSettings : Register → Fragment
+LoadsSettings register = RefersToSymbol (LoadAddress register) (Symbols.Runtime Settings)
+
+abbrev pub LoadsLocalsSize : Fragment
+LoadsLocalsSize =
+    LoadsMarker Rcx LocalsEnd ▹ LoadsMarker Rax LocalsStart ▹ Is (Alu Sub Rcx (Reg Rax))
+
+abbrev pub RoundsDownToPages : Fragment
+RoundsDownToPages = Is (ShiftImm Shr Rsi 12) ▹ Is (ShiftImm Shl Rsi 12)
+
+abbrev pub RoundsUpToPages : Fragment
+RoundsUpToPages = Is (Alu Add Rsi (Imm (pos 4095))) ▹ RoundsDownToPages
+
+abbrev pub FindsRegionSize : (reserve : ℤ) → Fragment
+FindsRegionSize reserve =
+    Is (MovAbs Rcx (2 ^ 47))
+    ▹ Is (Alu Cmp Rsi (Reg Rcx))
+    ▹ Is (Cmov Above Rsi Rcx)
+    ▹ LoadsLocalsSize
+    ▹ Is (Alu Add Rsi (Reg Rcx))
+    ▹ Is (Alu Add Rsi (Imm reserve))
+    ▹ Is (Alu Add Rsi (Imm (pos 16)))
+    ▹ RoundsUpToPages
+
+abbrev pub FindsStackEnd : Register → Fragment
+FindsStackEnd region = Is (Alu Add Rsi (Reg region)) ▹ LoadsLocalsSize ▹ Is (Alu Sub Rsi (Reg Rcx))
+
+abbrev pub EntersStack : (reserve : ℤ) → Fragment
+EntersStack reserve =
+    Is (Lea R15 (offset_from Rbx reserve)) ▹ Is (Mov Rsp (Reg Rsi)) ▹ Is (Mov Rbp (Imm (pos 0)))
+
+abbrev pub FindsThreadPointer : Fragment
+FindsThreadPointer =
+    LoadsMarker Rcx LocalsAlign
+    ▹ LoadsMarker Rax Markers.LoadAddress
+    ▹ Is (Alu Sub Rcx (Reg Rax))
+    ▹ Is (Lea Rax (offset_from Rsi (negsuc 0)))
+    ▹ Is (Alu Add Rax (Reg Rcx))
+    ▹ Is (Mov R14 (Reg Rax))
+    ▹ Is (Mov Rdx (Imm (pos 0)))
+    ▹ Is (Div Rcx)
+    ▹ Is (Alu Sub R14 (Reg Rdx))
+    ▹ LoadsMarker Rax FirstLocal
+    ▹ Is (Alu Sub R14 (Reg Rax))
+
+abbrev pub EntersRegion : (reserve : ℤ) → Fragment
+EntersRegion reserve = EntersStack reserve ▹ FindsThreadPointer
+
+abbrev pub UnmapsRegion : Register → Fragment
+UnmapsRegion region =
+    Is (Mov Rdi (Reg region))
+    ▹ LoadsLocalsSize
+    ▹ Is (Alu Add Rsi (Reg Rcx))
+    ▹ Is (Alu Sub Rsi (Reg Rdi))
+    ▹ Calls 11
+
+-- ## Slots
+
+abbrev pub LoadsStackSize : Register → Fragment
+LoadsStackSize register =
+    LoadsSettings register ▹ Is (Mov register (Mem (offset_from register (pos 16))))
+
+abbrev pub FindsDefaultSize : (reserve : ℤ) → Fragment
+FindsDefaultSize reserve = LoadsStackSize Rsi ▹ FindsRegionSize reserve
+
+abbrev pub TakesFrom : (slot : ℤ) → Register → Fragment
+TakesFrom slot register =
+    LoadsSettings R10
+    ▹ Is (Mov register (Imm (pos 0)))
+    ▹ Is (Locked Swap Bits64 (offset_from R10 slot) register)
+    ▹ Is (Alu Cmp register (Imm (pos 0)))
+
+abbrev pub OffersTo : (slot : ℤ) (if_left : Label) → Fragment
+OffersTo slot if_left =
+    LoadsSettings R10
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is (Locked CompareSwap Bits64 (offset_from R10 slot) Rbx)
+    ▹ RefersToLabel (JumpIf Equal) if_left
+
+abbrev pub ClearsWords : (next : Label) → Fragment
+ClearsWords next =
+    Is (Store Bits64 (offset_from Rdi (pos 0)) Rax)
+    ▹ Is (Alu Add Rdi (Imm (pos 8)))
+    ▹ Is (Alu Cmp Rdi (Reg R9))
+    ▹ RefersToLabel (JumpIf NotEqual) next
+
+abbrev pub ClearsLocals : Fragment
+ClearsLocals = WithLabel λ next.
+    LoadsLocalsSize
+    ▹ Is (Mov R9 (Reg R8))
+    ▹ Is (Alu Add R9 (Reg Rsi))
+    ▹ Is (Mov Rdi (Reg R9))
+    ▹ Is (Alu Sub Rdi (Reg Rcx))
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Binds next
+    ▹ ClearsWords next
+
+abbrev pub Releases : (slot reserve : ℤ) → Fragment
+Releases slot reserve = WithLabel λ done.
+    TakesFrom slot Rdi
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ FindsDefaultSize reserve
+    ▹ Calls 11
+    ▹ Binds done
+
+abbrev pub MakesRoom : (reserve : ℤ) → Fragment
+MakesRoom reserve = Releases (pos 112) reserve ▹ Releases (pos 120) reserve
+
+abbrev pub MapCode : (reserve : ℤ) → Fragment
+MapCode reserve = WithLabel λ failed.
+    Is (Mov Rsi (Reg Rdi))
+    ▹ AtLeastOneByte
+    ▹ CallsMmap (pos 0x22)
+    ▹ JumpsIfFailed failed
+    ▹ AdvisesOnHugePages
+    ▹ Is Ret
+    ▹ Binds failed
+    ▹ MakesRoom reserve
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+
+-- ## Files and signals
+
+abbrev pub MapFileCode : Fragment
+MapFileCode = WithLabel λ failed.
+    Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) failed
+    ▹ Is (Mov R8 (Reg Rdi))
+    ▹ Is (Mov R9 (Reg Rsi))
+    ▹ Is (Mov Rsi (Reg Rdx))
+    ▹ Is (Mov Rdi (Imm (pos 0)))
+    ▹ Is (Mov Rdx (Imm (pos 1)))
+    ▹ Is (Mov R10 (Imm (pos 2)))
+    ▹ Calls 9
+    ▹ JumpsIfFailed failed
+    ▹ Is Ret
+    ▹ Binds failed
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+
+abbrev pub AdviseFileCode : Fragment
+AdviseFileCode = Calls 28 ▹ Is Ret
+
+abbrev pub EndBySignalCode : Fragment
+EndBySignalCode =
+    Is (ZeroExtend Rdi Bits8)
+    ▹ Is (Mov R12 (Reg Rdi))
+    ▹ Is (Mov Rcx (Reg Rdi))
+    ▹ Is (Alu Sub Rcx (Imm (pos 1)))
+    ▹ Is (Mov Rax (Imm (pos 1)))
+    ▹ Is (Shift Shl Rax)
+    ▹ Is (Alu Sub Rsp (Imm (pos 8)))
+    ▹ Is (Store Bits64 (offset_from Rsp (pos 0)) Rax)
+    ▹ Is (Mov Rdi (Imm (pos 1)))
+    ▹ Is (Mov Rsi (Reg Rsp))
+    ▹ Is (Mov Rdx (Imm (pos 0)))
+    ▹ Is (Mov R10 (Imm (pos 8)))
+    ▹ Calls 14
+    ▹ Calls 39
+    ▹ Is (Mov R13 (Reg Rax))
+    ▹ Calls 186
+    ▹ Is (Mov Rsi (Reg Rax))
+    ▹ Is (Mov Rdi (Reg R13))
+    ▹ Is (Mov Rdx (Reg R12))
+    ▹ Calls 234
+    ▹ Is (Mov Rdi (Reg R12))
+    ▹ Is (Alu Add Rdi (Imm (pos 128)))
+    ▹ Calls 231
+    ▹ Is Ud2
+
+-- ## Starting
+
+abbrev pub FillsInPointer : Fragment
+FillsInPointer =
+    Is (Mov Rax (Mem (offset_from Rsi (pos 0))))
+    ▹ Is (Mov Rcx (Mem (offset_from Rsi (pos 16))))
+    ▹ Is (Alu Add Rax (Reg Rbx))
+    ▹ Is (Alu Add Rcx (Reg Rbx))
+    ▹ Is (Store Bits64 (offset_from Rax (pos 0)) Rcx)
+
+abbrev pub FillsInPointers : Fragment
+FillsInPointers = WithLabel λ next. WithLabel λ done.
+    LoadsMarker Rbx Markers.LoadAddress
+    ▹ LoadsMarker Rsi PointersStart
+    ▹ LoadsMarker Rdi PointersEnd
+    ▹ Binds next
+    ▹ Is (Alu Cmp Rsi (Reg Rdi))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ FillsInPointer
+    ▹ Is (Alu Add Rsi (Imm (pos 24)))
+    ▹ RefersToLabel Jump next
+    ▹ Binds done
+
+abbrev pub CallsMain : (main : Symbol) → Fragment
+CallsMain main = RefersToSymbol Call main ▹ Is (Mov Rdi (Reg Rax)) ▹ Calls 231
+
+abbrev pub IgnoresBrokenPipes : Fragment
+IgnoresBrokenPipes =
+    Is (Mov Rdi (Imm (pos 13)))
+    ▹ RefersToSymbol (LoadAddress Rsi) (Symbols.Runtime IgnoreAction)
+    ▹ Is (Mov Rdx (Imm (pos 0)))
+    ▹ Is (Mov R10 (Imm (pos 8)))
+    ▹ Calls 13
+
+-- A word of a static that gets a table's address, from a slot of the static's own globals.
+pub record Hole : Type 0 where
+  pub id : ℕ
+  pub offset : ℕ
+  pub slot : ℕ  -- in bytes
+
+abbrev pub StartsItem : (id : ℕ) → Fragment
+StartsItem id =
+    RefersToSymbol (LoadAddress Rsi) (Symbols.Shortcut id)
+    ▹ RefersToSymbol (LoadAddress Rdi) (Symbols.Recipe id)
+    ▹ RefersToSymbol Call (Symbols.Runtime (Table 0))
+
+abbrev pub StartsItems : (ids : List ℕ) → Fragment
+StartsItems [] = Nothing
+StartsItems (id ∷ rest) = StartsItem id ▹ StartsItems rest
+
+abbrev pub FillsHole : Hole → Fragment
+FillsHole hole =
+    RefersToSymbol (LoadAddress Rsi) (Symbols.Shortcut hole.id)
+    ▹ Is (Mov Rcx (Mem (offset_from Rsi (pos hole.slot))))
+    ▹ RefersToSymbol (LoadAddress Rdi) (Symbols.Static hole.id)
+    ▹ Is (Store Bits64 (offset_from Rdi (pos hole.offset)) Rcx)
+
+abbrev pub FillsHoles : List Hole → Fragment
+FillsHoles [] = Nothing
+FillsHoles (hole ∷ rest) = FillsHole hole ▹ FillsHoles rest
+
+abbrev pub FillsTables : (ids : List ℕ) → List Hole → Fragment
+FillsTables ids holes = StartsItems ids ▹ FillsHoles holes
+
+-- So their code isn't too long.
+abbrev pub AreFew : (ids : List ℕ) → List Hole → Type 0
+AreFew ids holes = (length ids ≤ 2 ^ 23) × (length holes ≤ 2 ^ 23)
+
+abbrev pub RunsMain : (main : Symbol) (reserve : ℤ) (Fills : Fragment) → Fragment
+RunsMain main reserve Fills =
+    FillsInPointers
+    ▹ Is (Mov Rbx (Reg R13))
+    ▹ Is (Lea R15 (offset_from Rbx reserve))
+    ▹ Is (Mov Rbp (Imm (pos 0)))
+    ▹ Is (Mov R14 (Imm (pos 0)))
+    ▹ Fills
+    ▹ IgnoresBrokenPipes
+    ▹ CallsMain main
+
+abbrev pub EndsChild : (reserve : ℤ) → Fragment
+EndsChild reserve = WithLabel λ not_left. WithLabel λ gone.
+    FindsDefaultSize reserve
+    ▹ FindsStackEnd Rbx
+    ▹ Is (Alu Cmp Rsi (Reg Rsp))
+    ▹ RefersToLabel (JumpIf NotEqual) not_left
+    ▹ OffersTo (pos 112) gone
+    ▹ OffersTo (pos 120) gone
+    ▹ Binds not_left
+    ▹ Is (Mov Rsi (Reg Rsp))
+    ▹ UnmapsRegion Rbx
+    ▹ Binds gone
+    ▹ Is (Mov Rdi (Imm (pos 0)))
+    ▹ Calls 60
+
+abbrev pub RunsChild : (reserve : ℤ) → Fragment
+RunsChild reserve =
+    Is (Mov Rbx (Reg Rdx))
+    ▹ EntersRegion reserve
+    ▹ Is (Mov Rdi (Reg R8))
+    ▹ Is (Mov R10 (Reg R9))
+    ▹ Is (Mov Rax (Mem (offset_from R10 (negsuc 7))))
+    ▹ Is (CallIndirect Rax)
+    ▹ EndsChild reserve
+
+abbrev pub SplitsThreads : (reserve : ℤ) (child clone_failed map_failed : Label) → Fragment
+SplitsThreads reserve child clone_failed map_failed =
+    JumpsIfFailed clone_failed
+    ▹ RefersToLabel (JumpIf Equal) child
+    ▹ Is (Mov Rax (Imm (pos 1)))
+    ▹ Is Ret
+    ▹ Binds clone_failed
+    ▹ UnmapsRegion Rdx
+    ▹ Binds map_failed
+    ▹ MakesRoom reserve
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+    ▹ Binds child
+    ▹ RunsChild reserve
+
+abbrev pub Clones : (reserve : ℤ) (child clone_failed map_failed : Label) → Fragment
+Clones reserve child clone_failed map_failed =
+    JumpsIfFailed map_failed
+    ▹ Is (Mov Rdx (Reg Rax))
+    ▹ Is (Mov Rdi (Imm (pos 0x5_0f00)))
+    ▹ FindsStackEnd Rdx
+    ▹ Calls 56
+    ▹ SplitsThreads reserve child clone_failed map_failed
+
+abbrev pub FindsRegion : Fragment
+FindsRegion = WithLabel λ fresh. WithLabel λ taken. WithLabel λ found.
+    Is (Alu Cmp Rdx (Reg R9))
+    ▹ RefersToLabel (JumpIf NotEqual) fresh
+    ▹ TakesFrom (pos 112) R8
+    ▹ RefersToLabel (JumpIf NotEqual) taken
+    ▹ TakesFrom (pos 120) R8
+    ▹ RefersToLabel (JumpIf Equal) fresh
+    ▹ Binds taken
+    ▹ ClearsLocals
+    ▹ Is (Mov Rax (Reg R8))
+    ▹ RefersToLabel Jump found
+    ▹ Binds fresh
+    ▹ MapsStack
+    ▹ Binds found
+
+abbrev pub SpawnCode : (reserve : ℤ) → Fragment
+SpawnCode reserve = WithLabel λ child. WithLabel λ clone_failed. WithLabel λ map_failed.
+    LoadsSettings Rax
+    ▹ Is (Mov Rax (Mem (offset_from Rax (pos 16))))
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ Is (Cmov Equal Rdx Rax)
+    ▹ Is (Mov R9 (Reg Rax))
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 7)) Rdi)
+    ▹ Is (Store Bits64 (offset_from Rsp (negsuc 15)) Rsi)
+    ▹ Is (Mov Rsi (Reg Rdx))
+    ▹ FindsRegionSize reserve
+    ▹ FindsRegion
+    ▹ Is (Mov R8 (Mem (offset_from Rsp (negsuc 15))))
+    ▹ Is (Mov R9 (Mem (offset_from Rsp (negsuc 7))))
+    ▹ Clones reserve child clone_failed map_failed

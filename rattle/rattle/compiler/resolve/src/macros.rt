@@ -1,0 +1,795 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Expanding the calls outside bodies.
+//!
+//! An expansion may define the macro or the module that another call needs, so this goes in rounds.
+//! Each round expands in parallel, and then names what was written. A call in a body waits for that
+//! body's turn, unless it may write an item.
+
+pub(crate) mod bodies;
+mod finder;
+pub(crate) mod helpers;
+mod imports;
+pub(crate) mod known;
+mod recheck;
+mod rounds;
+pub(crate) mod transcript;
+pub(crate) mod uncertain;
+pub(crate) mod whereabouts;
+
+ghost { from Rattle.resolve.specs.Presence use KeepsItems };
+ghost { from Rattle.syntax.specs.Input use has_token };
+ghost { from Rattle.syntax.specs.Parsing use HasItem };
+ghost { from Rattle.syntax.specs.Views use file_in };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::collect::blocks::{Blocks, parse_hoisted};
+use crate::collect::{Declared, FileId, Kind, Source, Tree, bind, by_module};
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Position, Target};
+use crate::resolver::Resolver;
+use crate::{Definitions, Error, attributes};
+use base::{ItemId, Name, Span, hash_with};
+use bodies::{Locals, all_calls, early_bodies};
+use expansion::{Expander, Macro, Origins, Scope, Writers, names_in};
+use finder::Finder;
+use imports::toward_macros;
+use known::KnownMacro;
+use limits::{LEAST_EXPANDED_BYTES, Limit, MACRO_CALLS_AT_ONCE};
+use pool::Pool;
+use recheck::{blocks_by_site, first_mistaken};
+pub use rounds::Rounds;
+use rounds::Written;
+use std::collections::HashMap;
+use std::sync::Arc;
+use syntax::{Body, Call, Ident, Input, Item, ItemKind, Origin, ParsedFile, Path, TokenBuf, Walk};
+use transcript::Tries;
+use types::{FullName, Visibility};
+use whereabouts::{Breaks, Files, Whereabouts, add_parents, breaks_in, has_line, note_line};
+
+/// What a derive wrote, an item with its calls replaced, or an item from a body. It counts as one more
+/// source.
+#[derive(Clone, Drop)]
+pub struct Expansion {
+    /// It depends on the module and the text, and not on a position.
+    pub id: ItemId,
+    pub file: Arc<ParsedFile>,
+    /// The source of the item that led to it, and that item's span.
+    pub parent: ItemId,
+    pub span: Span,
+    pub origins: Origins,
+}
+
+impl Expansion {
+    /// Moves a span from its own file to its parent's.
+    pub fn place(&self, span: Span) -> Span {
+        self.in_parent(self.origins.place(span))
+    }
+
+    /// For a call in its own file, the innermost call in its parent that led to it.
+    pub fn trace_call(&self, call: Span) -> Span {
+        self.in_parent(self.origins.trace_call(self.file.file().input(), call))
+    }
+
+    fn in_parent(&self, in_item: Span) -> Span {
+        Span::new(
+            self.span.start().saturating_add(in_item.start()),
+            in_item.len(),
+        )
+    }
+}
+
+type Rewritten = Outcome<(ParsedFile, Origins)>;
+
+/// A `macro_rules!`.
+#[derive(Drop)]
+pub(crate) struct Defined<'s> {
+    pub(crate) module: ItemId,
+    pub(crate) path: FullName,
+    pub(crate) name: Ident<'s>,
+    pub(crate) rules: Macro,
+    pub(crate) is_exported: bool,
+}
+
+/// What an expansion is made from.
+#[derive(Drop)]
+pub(crate) struct Site<'s> {
+    /// The index of its source, and that source's id.
+    pub(crate) file: FileId,
+    pub(crate) source: ItemId,
+    pub(crate) module: FullName,
+    pub(crate) item: Item<'s>,
+    /// The item's, unless it is for one that is hoisted from it.
+    pub(crate) span: Span,
+    /// What is written there.
+    pub(crate) input: syntax::Input<'s>,
+    pub(crate) kind: SiteKind<'s>,
+}
+
+impl Site<'_> {
+    fn place(&self) -> Position {
+        Position::new(self.file, self.span)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SiteKind<'s> {
+    Calls,
+    Derive(Path<'s>),
+    /// A `#[global_allocator]`. In a `.rs` file its type is Rust's `GlobalAlloc`, which takes a layout.
+    Allocator { by_layout: bool },
+    /// The crate is a program, so it takes the default allocator unless it has another.
+    Program,
+    /// It is for an item in this function's body, which starts this far into the function.
+    Hoisted { offset: u32 },
+}
+
+impl SiteKind<'_> {
+    /// Whether it may find no macro.
+    fn is_optional(self) -> bool {
+        matches!(self, SiteKind::Derive(_) | SiteKind::Program)
+    }
+}
+
+/// What the rounds so far have made.
+#[derive(Drop)]
+pub(crate) struct Expanded<'s> {
+    sources: Vec<Source<'s>>,
+    /// Those that a `mod name;` in an expansion may lead to.
+    uncertain: crate::collect::Files<'s>,
+    /// Those of each source, once a call has asked where it is.
+    breaks: Vec<Breaks>,
+    expansions: Vec<Expansion>,
+    /// The site of each expansion, and the macros that it used.
+    sites: Vec<(Site<'s>, Vec<Found>)>,
+    /// The latest id for each text in each module.
+    ids: HashMap<ItemId, ItemId>,
+    /// Each block with items that is in an expansion, with that expansion's number among the sources.
+    blocks: Vec<(ItemId, usize, Span)>,
+    source_count: usize,
+    succeeded: Vec<bool>,
+    bytes: usize,
+    /// Whether the current round has expanded a macro.
+    has_called: bool,
+    has_allocator: bool,
+    is_complete: bool,
+}
+
+impl Expanded<'_> {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.is_complete
+    }
+}
+
+impl Definitions {
+    /// One of the crate's functions, with the calls in its body replaced. Their spans count
+    /// from its start, and so do those of its `blocks` that have items.
+    pub fn expand_body(
+        &self,
+        function: ItemId,
+        input: Input<'_>,
+        header: TokenBuf,
+        calls: &[Call<'_>],
+        blocks: Vec<Span>,
+        whereabouts: Option<Whereabouts<'_>>,
+        reads: &mut Option<Vec<ItemId>>,
+    ) -> Result<(ParsedFile, Origins), (Span, Error)>
+        ensures { has_token header ≡ true → IfOk result λ it. HasItem (file_in it.0) }
+    {
+        let home = self
+            .home(function)
+            .ok_or((Span::new(0, 0), Error::Internal))?;
+        let mut locals = Locals::new(self.names().root(), 0);
+        if !blocks.is_empty() {
+            add_locals(input, header.input().as_str().len(), &mut locals)?;
+        }
+
+        let place = self.places.get(&function).copied();
+        let mut finder = Finder::new(self, home.module, place, locals.all.as_slice(), &[]);
+        finder.whereabouts = whereabouts;
+        finder.are_reads_kept = reads.is_some();
+        if let Some(item) = self.items().find(function) {
+            finder.blocks = Blocks::new(item.path(), blocks);
+            finder.body = Some(format!("{}::block-", item.path().as_str()));
+        }
+        let outcome = Expander::item(&mut finder, input, header, 0, calls, self.items().limits());
+
+        if let Some(list) = reads {
+            list.extend_from_slice(&finder.reads);
+        }
+        explained(&finder, outcome)
+    }
+
+    /// Notes which macros may write items, among the dependencies' and the files'.
+    pub(crate) fn find_writers(&mut self, sources: &[Source<'_>]) {
+        let mut writers = self.loaded_writers();
+        for source in sources {
+            add_writers(&mut writers, source.file());
+        }
+        self.writers = writers;
+    }
+
+    /// In a macro's path, a `!` follows its name.
+    pub(crate) fn macro_name(&self, id: ItemId) -> Option<&str> {
+        let (_, last) = self.paths.get(id)?.rsplit_once("::")?;
+        Some(last.split_once('!')?.0)
+    }
+
+    /// Whether an edit to this file could change which items a body has, or a line in them.
+    pub(crate) fn depends_on_macros(&self, source: Source<'_>) -> bool {
+        let mut walk = Walk::new(source.file().items(), ());
+        while let Some(item) = walk.next() {
+            if let ItemKind::Module {
+                items: Some(inner),
+                ..
+            } = item.kind()
+            {
+                walk.enter(inner, ());
+            } else if !early_bodies(&self.writers, item).is_empty()
+                || (matches!(item.kind(), ItemKind::Use(_))
+                    && self.writers.is_renamed_in(item.written()))
+            {
+                return true;
+            }
+        }
+        self.with_lines.contains(&source.module())
+    }
+}
+
+fn add_writers(writers: &mut Writers, file: &syntax::File<'_>) {
+    let mut walk = Walk::new(file.items(), ());
+    while let Some(item) = walk.next() {
+        match item.kind() {
+            ItemKind::Module {
+                items: Some(inner),
+                ..
+            } => walk.enter(inner, ()),
+            ItemKind::Macro { .. } | ItemKind::MacroRules { .. } => writers.add_all(item.written()),
+            ItemKind::Use(_) => writers.add_renames(item.written()),
+            _ => {}
+        }
+    }
+}
+
+/// For a function whose body starts at this offset.
+fn add_locals(function: Input<'_>, offset: usize, locals: &mut Locals) -> Outcome<()> {
+    let internal = (Span::new(0, 0), Error::Internal);
+    let written = function
+        .between(offset, function.as_str().len())
+        .ok_or(internal)?;
+    let body = syntax::parse_body_input(written, &mut syntax::Scratch::new())
+        .ok()
+        .ok_or(internal)?;
+    locals.add_body(&body, u32::try_from(offset).ok().ok_or(internal)?)
+}
+
+/// The compiler handles these itself, whatever macros are in scope.
+pub(crate) fn is_built_in(name: &str) -> bool {
+    matches!(
+        name,
+        "Clone"
+            | "Copy"
+            | "Default"
+            | "Drop"
+            | "Eq"
+            | "Hash"
+            | "Ord"
+            | "PartialEq"
+            | "PartialOrd"
+            | "prove"
+    )
+}
+
+fn is_built_in_derive(path: Path<'_>) -> bool {
+    is_built_in(crate::scope::last_segment(path).name().as_str())
+}
+
+/// Any other derive has to name a trait.
+pub(crate) fn is_macro_derive(
+    definitions: &Definitions,
+    entry: &Declared<'_>,
+    path: Path<'_>,
+) -> bool {
+    if is_built_in_derive(path) {
+        return false;
+    }
+    let place = Position::new(entry.file, entry.item.span());
+    let mut finder = Finder::new(definitions, entry.home.module, Some(place), &[], &[]);
+    finder.find(names_in(path)).is_some()
+}
+
+/// The derives that may name a macro.
+pub(crate) fn macro_derives<'s>(item: Item<'s>) -> Outcome<Vec<Path<'s>>> {
+    let mut found = Vec::new();
+    for path in attributes::paths(item.attributes(), "derive")? {
+        if !is_built_in_derive(path) && Kind::of(&item.kind()) == Kind::Type {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+impl<'s> Resolver<'s> {
+    pub(crate) fn add_macros(&mut self, file: FileId, macros: Vec<Defined<'s>>) {
+        for Defined {
+            module,
+            path,
+            name,
+            rules,
+            is_exported,
+        } in macros {
+            if !self.definitions.paths.claim(&path) {
+                self.report(file, Err((name.span(), Error::IdCollision)));
+                continue;
+            }
+
+            let id = path.id();
+            let rules = Arc::new(KnownMacro::Own(rules));
+            self.definitions.macros.insert(id, rules);
+            let place = Position::new(file, name.span());
+            let outcome = self
+                .definitions
+                .names_mut()
+                .define_rules(module, name.as_str(), id, place);
+            self.report(file, at(name.span(), outcome));
+
+            if is_exported {
+                let names = self.definitions.names_mut();
+                let root = names.root();
+                let outcome = bind(
+                    names,
+                    root,
+                    name,
+                    &[Namespace::Macros],
+                    Target::Item(id),
+                    Visibility::Public,
+                );
+                self.report(file, outcome);
+            }
+        }
+    }
+
+    /// Adds what every site writes to the tree. If it can't, it reports why.
+    pub(crate) fn expand_sites(
+        &mut self,
+        pool: &Pool,
+        sources: &[Source<'s>],
+        tree: &mut Tree<'s>,
+    ) -> Expanded<'s> {
+        let mut expanded = Expanded {
+            expansions: Vec::new(),
+            sites: Vec::new(),
+            ids: HashMap::new(),
+            blocks: Vec::new(),
+            sources: sources.to_vec(),
+            uncertain: by_module(sources, true),
+            breaks: Vec::new(),
+            source_count: sources.len(),
+            succeeded: Vec::new(),
+            bytes: 0,
+            has_called: false,
+            has_allocator: false,
+            is_complete: false,
+        };
+
+        let Some(rounds) = self.rounds else {
+            return expanded;
+        };
+        if rounds.is_empty() {
+            drop_optional(&mut tree.sites);
+        }
+
+        let earlier = rounds.first().and_then(|it| it.earlier.as_ref());
+
+        // A round that only hoists items doesn't count toward the limit.
+        let limits = *self.definitions.items().limits();
+        let (mut left, mut count, mut program) = (limits.max_macro_depth, 1usize, None);
+        'room: for some in rounds {
+            'rounds: for round in some.make(count) {
+                put_program_last(&mut tree.sites, &mut program, &mut expanded.has_allocator);
+                if tree.sites.is_empty()
+                    || !self.errors.is_empty()
+                    || expanded.bytes > limits.max_expanded_bytes
+                    || left == 0
+                {
+                    break 'room;
+                }
+                if round.get().is_some() {
+                    self.report_at(None, Error::Internal);
+                    break 'room;
+                }
+
+                expanded.has_called = false;
+                let files = match earlier {
+                    Some(earlier) => self.repeat_round(earlier, &mut tree.sites, &mut expanded),
+                    None => self.expand_with_imports(pool, tree, &mut expanded),
+                };
+                self.collect_round(
+                    pool,
+                    round.get_or_insert(files).as_slice(),
+                    tree,
+                    &mut expanded,
+                );
+                if expanded.has_called {
+                    left -= 1;
+                }
+            }
+            count = count.saturating_mul(2);
+        }
+
+        expanded.is_complete = tree.sites.is_empty();
+        if self.errors.is_empty()
+            && let Some(site) = tree.sites.first()
+        {
+            let limit = if expanded.bytes > limits.max_expanded_bytes {
+                Limit::ExpandedBytes
+            } else {
+                Limit::MacroDepth
+            };
+            self.report(site.file, Err((site.item.span(), Error::Reached(limit))));
+        }
+        expanded
+    }
+
+    /// A later round may have hidden a macro that an earlier one used.
+    pub(crate) fn check_expanded(&mut self, expanded: Expanded<'s>) -> Vec<Expansion>
+        ensures { KeepsItems self.old self.new }
+    {
+        let Expanded {
+            expansions,
+            sites,
+            blocks,
+            source_count,
+            succeeded,
+            ..
+        } = expanded;
+        add_parents(&mut self.definitions.with_lines, &expansions);
+        if let Some(first) = self.rounds.and_then(|it| it.first()) {
+            let with_lines = self.definitions.with_lines.clone();
+            first.tries.get_or_insert(Tries {
+                succeeded,
+                with_lines,
+                header_reads: self.definitions.header_reads.clone(),
+            });
+        }
+
+        let first = source_count.saturating_sub(sites.len());
+        let by_site = blocks_by_site(&blocks, first, &sites, &expansions);
+        if self.errors.is_empty()
+            && let Some((file, span)) = first_mistaken(&self.definitions, by_site, &sites)
+        {
+            self.report(file, Err((span, Error::AmbiguousName)));
+        }
+        expansions
+    }
+
+    /// What a round writes can change what an import means, so the imports hold only for the round.
+    fn expand_with_imports(
+        &mut self,
+        pool: &Pool,
+        tree: &mut Tree<'s>,
+        expanded: &mut Expanded<'s>,
+    ) -> Vec<Written> {
+        let names = self.definitions.names();
+        let (count, globs) = (names.added().len(), names.globs().to_vec());
+        let imports = toward_macros(names, &tree.imports());
+        self.resolve_imports(pool, &imports);
+        drop(imports);
+        self.forget_errors();
+
+        let files = self.expand_round(pool, &mut tree.sites, expanded);
+        self.definitions.names_mut().undo(count, globs);
+        files
+    }
+
+    /// A site whose macro isn't defined yet waits, unless every site does.
+    fn expand_round(
+        &mut self,
+        pool: &Pool,
+        waiting: &mut Vec<Site<'s>>,
+        expanded: &mut Expanded<'s>,
+    ) -> Vec<Written> {
+        let (mut files, mut unknown) = (Vec::new(), Vec::new());
+        let outcomes = expand_all(pool, &self.definitions, waiting, expanded);
+        if expanded.bytes > self.definitions.items().limits().max_expanded_bytes {
+            return files;
+        }
+
+        let sites = std::mem::replace(waiting, Vec::new());
+        for (site, (outcome, found)) in sites.into_iter().zip(outcomes.into_iter()) {
+            expanded.succeeded.push(outcome.is_ok());
+            match outcome {
+                Ok((file, origins)) => {
+                    let is_asked = has_line(&self.definitions, &found);
+                    note_line(&mut self.definitions.with_lines, site.source, is_asked);
+                    files.push(add_expansion(site, found, file, origins, expanded))
+                }
+                Err(error) => {
+                    if error.1 == Error::Macro(expansion::Error::UnknownMacro) {
+                        unknown.push((site.file, !site.kind.is_optional(), error));
+                    } else {
+                        self.report(site.file, Err(error));
+                    }
+                    waiting.push(site);
+                }
+            }
+        }
+
+        if files.is_empty() && self.errors.is_empty() {
+            drop_optional(waiting);
+            for &(file, is_call, error) in &unknown {
+                if is_call {
+                    self.report(file, Err(error));
+                }
+            }
+        }
+        files
+    }
+
+    /// Notes where the last `count` expansions are from.
+    fn place_round(&mut self, count: usize, expanded: &Expanded<'s>) {
+        let first = expanded.sites.len().saturating_sub(count);
+        for index in first..expanded.sites.len() {
+            let file = expanded
+                .source_count
+                .saturating_add(index.saturating_sub(first));
+            self.definitions
+                .names_mut()
+                .place_source(file, expanded.sites[index].0.place());
+        }
+    }
+
+    fn collect_round(
+        &mut self,
+        pool: &Pool,
+        files: &'s [Written],
+        tree: &mut Tree<'s>,
+        expanded: &mut Expanded<'s>,
+    ) {
+        for (_, _, file) in files {
+            add_writers(&mut self.definitions.writers, file.file());
+        }
+        self.place_round(files.len(), expanded);
+
+        for (id, module, file) in files {
+            let number = expanded.source_count;
+            expanded.source_count = number.saturating_add(1);
+
+            let source = Source::new(*id, file).as_expansion();
+            if !self.definitions.paths.reserve(*id) {
+                self.report(
+                    source.at(number),
+                    Err((Span::new(0, 0), Error::IdCollision)),
+                );
+            }
+            let submodules = self.collect_expansion(
+                &expanded.uncertain,
+                source,
+                source.at(number),
+                module.clone(),
+                tree,
+                &mut expanded.blocks,
+            );
+            self.report(source.at(number), check_no_inner_attribute(source));
+            self.collect_below(pool, &expanded.uncertain, submodules, tree);
+        }
+    }
+}
+
+/// It waits until no expansion can still write an allocator.
+fn put_program_last<'s>(
+    sites: &mut Vec<Site<'s>>,
+    program: &mut Option<Site<'s>>,
+    has_allocator: &mut bool,
+) {
+    for site in std::mem::replace(sites, Vec::new()) {
+        *has_allocator |= matches!(site.kind, SiteKind::Allocator { .. });
+        if matches!(site.kind, SiteKind::Program) {
+            *program = Some(site);
+        } else {
+            sites.push(site);
+        }
+    }
+    if sites.is_empty() && !*has_allocator {
+        sites.extend(program.take());
+    }
+}
+
+/// A derive is left to be resolved as a trait.
+fn drop_optional(sites: &mut Vec<Site<'_>>) {
+    for site in std::mem::replace(sites, Vec::new()) {
+        if !site.kind.is_optional() {
+            sites.push(site);
+        }
+    }
+}
+
+fn add_expansion<'s>(
+    site: Site<'s>,
+    found: Vec<Found>,
+    file: ParsedFile,
+    origins: Origins,
+    expanded: &mut Expanded<'s>,
+) -> Written {
+    let text = file.source().as_str().as_bytes();
+    let key = ItemId::from_bits(hash_with(site.module.id().to_bits(), text));
+    let id = expanded.ids.get(&key).copied().unwrap_or(key).child("!");
+    expanded.ids.insert(key, id);
+    expanded.has_called |= !matches!(site.kind, SiteKind::Hoisted { .. });
+
+    let (file, module) = (Arc::new(file), site.module.clone());
+    expanded.expansions.push(Expansion {
+        id,
+        file: file.clone(),
+        parent: site.source,
+        span: site.item.span(),
+        origins,
+    });
+    expanded.sites.push((site, found));
+    (id, module, file)
+}
+
+/// Nothing would read one, since a module's attributes come from its own file.
+fn check_no_inner_attribute(source: Source<'_>) -> Outcome<()> {
+    let items = source.file().items();
+    for index in 0..items.len() {
+        if matches!(items.element(index).kind(), ItemKind::InnerAttribute(_)) {
+            return Err((items.element(index).span(), Error::MisplacedAttribute));
+        }
+    }
+    Ok(())
+}
+
+/// Few calls ask where they are, so that is worked out only once one has.
+fn expand_all(
+    pool: &Pool,
+    definitions: &Definitions,
+    sites: &[Site<'_>],
+    expanded: &mut Expanded<'_>,
+) -> Vec<(Rewritten, Vec<Found>)> {
+    let (mut all, bytes) = (Vec::new(), &mut expanded.bytes);
+    if !expand_rest(pool, definitions, &Files::none(), sites, &mut all, bytes) {
+        if expanded.breaks.is_empty() {
+            expanded.breaks = breaks_in(&expanded.sources);
+        }
+        let files = Files::of(&expanded.sources, &expanded.breaks, &expanded.expansions);
+        expand_rest(pool, definitions, &files, sites, &mut all, bytes);
+    }
+    all
+}
+
+/// Adds what they write to `bytes`, and stops soon after that passes the limit. It gives false if it
+/// has stopped for lack of the files.
+fn expand_rest(
+    pool: &Pool,
+    definitions: &Definitions,
+    files: &Files<'_, '_>,
+    sites: &[Site<'_>],
+    all: &mut Vec<(Rewritten, Vec<Found>)>,
+    bytes: &mut usize,
+) -> bool {
+    let most = definitions.items().limits().max_expanded_bytes;
+    while all.len() < sites.len() && *bytes <= most {
+        let end = sites
+            .len()
+            .min(all.len().saturating_add(MACRO_CALLS_AT_ONCE));
+        let some = &sites[all.len()..end];
+        let outcomes = pool.map(some, |site| expand_anywhere(definitions, files, site));
+        if !files.are_given && outcomes.iter().any(|it| needs_source(&it.0)) {
+            return false;
+        }
+        for outcome in outcomes {
+            *bytes = bytes.saturating_add(bytes_in(&outcome.0));
+            all.push(outcome);
+        }
+    }
+    true
+}
+
+fn bytes_in(outcome: &Rewritten) -> usize {
+    match outcome {
+        Ok((file, _)) => file.file().input().size().max(LEAST_EXPANDED_BYTES),
+        Err(_) => 0,
+    }
+}
+
+fn expand_anywhere(
+    definitions: &Definitions,
+    files: &Files<'_, '_>,
+    site: &Site<'_>,
+) -> (Rewritten, Vec<Found>) {
+    let first = expand_site(definitions, &Files::none(), site);
+    if files.are_given && needs_source(&first.0) {
+        expand_site(definitions, files, site)
+    } else {
+        first
+    }
+}
+
+fn needs_source(outcome: &Rewritten) -> bool {
+    matches!(
+        outcome,
+        Err((_, Error::Macro(expansion::Error::NeedsSource)))
+    )
+}
+
+fn expand_site(
+    definitions: &Definitions,
+    files: &Files<'_, '_>,
+    site: &Site<'_>,
+) -> (Rewritten, Vec<Found>) {
+    let (input, start) = (site.input, site.item.span().start());
+    let limits = definitions.items().limits();
+    let mut locals = Locals::new(definitions.names().root(), start);
+    let bodies = match site.kind {
+        SiteKind::Hoisted { offset } => return (parse_hoisted(input, start, offset), Vec::new()),
+        SiteKind::Calls => early_bodies(&definitions.writers, site.item),
+        SiteKind::Derive(_) | SiteKind::Allocator { .. } | SiteKind::Program => Vec::new(),
+    };
+    let calls = match calls_and_locals(site.item, &bodies, &mut locals) {
+        Ok(calls) => calls,
+        Err(error) => return (Err(error), Vec::new()),
+    };
+
+    let (module, place) = (site.module.id(), Some(site.place()));
+    let mut finder = Finder::new(
+        definitions,
+        module,
+        place,
+        locals.all.as_slice(),
+        locals.imports.as_slice(),
+    );
+    finder.whereabouts = Whereabouts::of(files, site.source, start);
+    let outcome = match site.kind {
+        SiteKind::Derive(path) => {
+            finder.move_to(path.span());
+            Expander::derive(&mut finder, input, start, path, limits)
+        }
+        SiteKind::Allocator { by_layout } => {
+            let name = if by_layout { "layout_allocator" } else { "global_allocator" };
+            finder.beside(name, input, site.span)
+        }
+        SiteKind::Program => finder.beside("default_allocator", Input::source(""), site.span),
+        _ => Expander::item(&mut finder, input, TokenBuf::new(), start, &calls, limits),
+    };
+
+    let outcome = explained(&finder, outcome);
+    (outcome, finder.into_found())
+}
+
+fn calls_and_locals<'a>(
+    item: Item<'a>,
+    bodies: &'a [(Body<'_>, u32)],
+    locals: &mut Locals,
+) -> Outcome<Vec<Call<'a>>> {
+    locals.add_constants(item)?;
+    for (body, start) in bodies {
+        locals.add_body(body, *start)?;
+    }
+    locals.imports.sort_by_key(|it| it.precedence());
+    all_calls(item, bodies).ok_or((item.span(), Error::Internal))
+}
+
+fn explained(
+    finder: &Finder<'_>,
+    outcome: Result<(ParsedFile, Origins), (Span, expansion::Error)>,
+) -> Rewritten
+    ensures { IfOk result λ it. outcome ≡ Ok it }
+{
+    match outcome {
+        Ok(rewritten) => Ok(rewritten),
+        Err((span, error)) => Err((span, finder.explain(error))),
+    }
+}
+
+/// A path that led to a macro.
+#[derive(Drop)]
+struct Found {
+    /// Each name, with its origin.
+    path: Vec<(Name, Origin)>,
+    id: ItemId,
+    /// Where the call that led to it starts, in its site's file.
+    call: u32,
+}

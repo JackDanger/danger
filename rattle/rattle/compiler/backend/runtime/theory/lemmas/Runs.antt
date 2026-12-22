@@ -1,0 +1,390 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running a routine's code on the assembler's small machine, up to a system call or a return.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, LoadsFar, Nothing, Placement, RefersTo, RefersToLabel,
+    RefersToSymbol, WithLabel, from_far, from_near, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass, Allows, HasCode
+from Rattle.assembler.specs.Lemmas.Running use loads_target, starts_low
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, access_of, byte_count, compute, destination, effective, execute,
+    is_known, load, negate, set_bytes, set_flags, set_register, source_access, source_word, test,
+    wrap
+from Rattle.assembler.types use
+    Add, Alu, Bits64, Cmov, Cmp, Div, Imm, Jump, JumpIf, Lea, Load, LoadAddress, Mem, Mov, MovAbs,
+    Rax, Rdx, Reg, ShiftImm, Shl, Shr, SignExtend, Store, Sub, ZeroExtend,
+    instruction-Address as Address, instruction-Condition as Condition,
+    instruction-Instruction as Instruction, instruction-Register as Register,
+    instruction-Source as Source, instruction-Width as Width
+from Rattle.object.types use symbol-Symbol as Symbol
+from RattleFunction.Processor use Access, Image, plain
+from RattleLanguage.Bytes use range
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub data Runs (image : Image) (readable writable : ℕ → Bool) (Then : (pc : ℕ) → Core → Type 0)
+    : (pc : ℕ) → Core → Type 0 where
+  stops : {pc : ℕ} {s : Core} → Then pc s → Runs image readable writable Then pc s
+  goes_on : {at : Placement} {i : Instruction} {from to : ℕ} {s : Core}
+      → HasCode image at.image
+      → Is i at from to
+      → CanExecute i to s
+      → Allows (plain readable writable) (access_of i s)
+      → ((result : ℕ)
+          → Runs image readable writable Then (destination i to s) (execute i to result s))
+      → Runs image readable writable Then from s
+
+mod _ (readable writable : ℕ → Bool)
+    (may_read : (address : ℕ) → writable address ≡ true → readable address ≡ true) where
+  allows_more : (access : Option Access)
+      → Allows (plain writable writable) access
+      → Allows (plain readable writable) access
+  allows_more none _ = tt
+  allows_more (some (Access.reads _)) allowed = record {
+    each = λ address above below. may_read address (allowed.each address above below);
+    is_low = allowed.is_low;
+  }
+  allows_more (some (Access.writes _)) allowed = allowed
+  allows_more (some (Access.updates _)) allowed = allowed
+
+  reads_less : {image : Image} {First Then : (pc : ℕ) → Core → Type 0} {pc : ℕ} {s : Core}
+      → ((end : ℕ) (last : Core) → First end last → Then end last)
+      → Runs image writable writable First pc s
+      → Runs image readable writable Then pc s
+  reads_less implies (stops done) = stops (implies _ _ done)
+  reads_less {s} implies (goes_on {i} has_code is can allowed rest) =
+      goes_on has_code is can (allows_more (access_of i s) allowed)
+        λ result. reads_less implies (rest result)
+
+-- Application, so that a proof reads as one rule for each instruction.
+infixr 1 ◌◁◌
+abbrev pub ◌◁◌ : {A B : Type 0} → (A → B) → A → B
+rule ◁ rest = rule rest
+
+-- The instruction changes only registers and flags, and can't trap.
+abbrev pub IsPlain : Instruction → Type 0
+IsPlain (Mov _ (Reg _)) = Unit
+IsPlain (Mov _ (Imm _)) = Unit
+IsPlain (Alu Cmp _ (Reg _)) = Unit
+IsPlain (Alu Cmp _ (Imm _)) = Unit
+IsPlain (ZeroExtend _ _) = Unit
+IsPlain (SignExtend _ _) = Unit
+IsPlain (MovAbs _ _) = Unit
+IsPlain _ = ⊥
+
+-- Where one routine's code is.
+pub record Site : Type 0 where
+  pub image : Image
+  pub at : Placement
+  pub has_code : HasCode image at.image
+
+-- What that code may touch, and where it has to get to.
+pub record Task : Type 1 where
+  pub site : Site
+  pub readable : ℕ → Bool
+  pub writable : ℕ → Bool
+  pub Then : (pc : ℕ) → Core → Type 0
+
+abbrev pub RunsFrom : Task → (pc : ℕ) → Core → Type 0
+RunsFrom task = Runs task.site.image task.readable task.writable task.Then
+
+pub record Performs (task : Task) (Code : Fragment) (s : Core) : Type 0 where
+  pub from : {from to : ℕ} → Code task.site.at from to → RunsFrom task from s
+
+-- `Code` binds the label, and goes on from there as `Rest`.
+pub record Has (Code : Fragment) (label : Label) (Rest : Fragment) : Type 0 where
+  pub find : {at : Placement} {from to : ℕ} → Code at from to → Rest at (label_address at label) to
+
+pub here : {label : Label} {Rest : Fragment} → Has (Binds label ▹ Rest) label Rest
+here {Rest} = record {
+  find = λ {at} {to} code.
+      subst (λ start. Rest at start to) (code.first.0 ∙ sym code.first.1) code.rest;
+}
+
+pub later : {First Code Rest : Fragment} {label : Label}
+    → Has Code label Rest
+    → Has (First ▹ Code) label Rest
+later has = record { find = λ code. has.find code.rest }
+
+regrouped : {First Second Rest : Fragment} {at : Placement} {from to : ℕ}
+    → ((First ▹ Second) ▹ Rest) at from to
+    → (First ▹ Second ▹ Rest) at from to
+regrouped code = record {
+  middle = _;
+  first = code.first.first;
+  rest = record { middle = _; first = code.first.rest; rest = code.rest };
+}
+
+pub within : {First Second Code Rest : Fragment} {label : Label}
+    → Has (First ▹ Second ▹ Code) label Rest
+    → Has ((First ▹ Second) ▹ Code) label Rest
+within has = record { find = λ code. has.find (regrouped code) }
+
+pub labeled : {task : Task} {Code : Label → Fragment} {s : Core}
+    → ((label : Label) → Performs task (Code label) s)
+    → Performs task (WithLabel Code) s
+labeled next = record { from = λ code. (next code.label).from code.code }
+
+-- The code may jump ahead to a label.
+pub looking_ahead : {task : Task} {Code Other : Fragment} {label : Label} {s : Core}
+    → Has Code label Other
+    → (((there : Core)
+          → Performs task Other there
+          → RunsFrom task (label_address task.site.at label) there)
+        → Performs task Code s)
+    → Performs task Code s
+looking_ahead has next = record {
+  from = λ code. (next λ _ rest. rest.from (has.find code)).from code;
+}
+
+-- The rest of the code reads only what it may write.
+pub stops_reading : {task : Task} {Code : Fragment} {s : Core} (First : (pc : ℕ) → Core → Type 0)
+    → ((address : ℕ) → task.writable address ≡ true → task.readable address ≡ true)
+    → ((end : ℕ) (last : Core) → First end last → task.Then end last)
+    → Performs (record task { readable = task.writable; Then = First }) Code s
+    → Performs task Code s
+stops_reading {task} _ may_read implies runs = record {
+  from = λ code. reads_less task.readable task.writable may_read implies (runs.from code);
+}
+
+pub symbol_is_low : (linked : Linked) (symbol : Symbol) → IsUserAddress (linked.address symbol)
+symbol_is_low linked symbol = omega only (linked.has_symbol symbol, linked.in_user_space)
+
+pub label_is_low : (at : Placement) (label : Label) → IsUserAddress (label_address at label)
+label_is_low at label = omega only (at.has_label label, at.image.in_user_space)
+
+pub loads_far : (task : Task) {r : Register} {target from to : ℕ} {s : Core}
+    → LoadsFar r target task.site.at from to
+    → RunsFrom task to (set_register r target s)
+    → RunsFrom task from s
+loads_far task {to} {s} far next = goes_on task.site.has_code far.code.first tt tt λ _.
+    goes_on task.site.has_code far.code.rest.first tt tt λ _.
+      goes_on task.site.has_code far.code.rest.rest.first tt tt λ _.
+        goes_on task.site.has_code far.code.rest.rest.rest tt tt
+          λ _. subst (RunsFrom task to) (loads_target far s) next
+
+pub jumps_to : (task : Task) {target from to : ℕ} {s : Core}
+    → RefersTo Jump target task.site.at from to
+    → IsUserAddress target
+    → RunsFrom task target s
+    → RunsFrom task from s
+jumps_to task (_, is, lands) is_low next =
+    goes_on task.site.has_code is (rw lands is_low) tt λ _. rw lands next
+
+mod _ {task : Task} {Rest : Fragment} {s : Core} where
+  pub regroups : {First Second : Fragment}
+      → Performs task (First ▹ Second ▹ Rest) s
+      → Performs task ((First ▹ Second) ▹ Rest) s
+  regroups next = record { from = λ code. next.from (regrouped code) }
+
+  pub labeled_first : {Code : Label → Fragment}
+      → ((label : Label) → Performs task (Code label ▹ Rest) s)
+      → Performs task (WithLabel Code ▹ Rest) s
+  labeled_first next = record {
+    from = λ code.
+        (next code.first.label).from
+          (record { middle = _; first = code.first.code; rest = code.rest });
+  }
+
+  straight : {i : Instruction}
+      → ((to : ℕ) → CanExecute i to s × (destination i to s ≡ to))
+      → Allows (plain task.readable task.writable) (access_of i s)
+      → ((to result : ℕ) → Performs task Rest (execute i to result s))
+      → Performs task (Is i ▹ Rest) s
+  straight {i} can allowed next = record {
+    from = λ code. goes_on task.site.has_code code.first (can code.middle).0 allowed λ result.
+        subst⁻¹ (λ pc. RunsFrom task pc (execute i code.middle result s)) (can code.middle).1
+          ((next code.middle result).from code.rest);
+  }
+
+  pub plainly : {i : Instruction} ⦃is_plain : IsPlain i⦄
+      → Performs task Rest (execute i 0 0 s)
+      → Performs task (Is i ▹ Rest) s
+  plainly {i = Mov _ (Reg _)} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly {i = Mov _ (Imm _)} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly {i = Alu Cmp _ (Reg _)} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly {i = Alu Cmp _ (Imm _)} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly {i = ZeroExtend _ _} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly {i = SignExtend _ _} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly {i = MovAbs _ _} next = straight (λ _. (tt, refl)) tt λ _ _. next
+  plainly ⦃is_plain⦄ _ = absurd is_plain
+
+  pub finds : {r : Register} {a : Address} (address : ℕ)
+      → effective a s ≡ address
+      → Performs task Rest (set_register r address s)
+      → Performs task (Is (Lea r a) ▹ Rest) s
+  finds _ is_at next = straight (λ _. (tt, refl)) tt λ _ _. rw is_at next
+
+  pub loads : {r : Register} {a : Address} (address : ℕ) {word : ℕ}
+      → effective a s ≡ address
+      → AllPass task.readable (range address 8)
+      → load 8 address s.bytes ≡ word
+      → Performs task Rest (set_register r word s)
+      → Performs task (Is (Mov r (Mem a)) ▹ Rest) s
+  loads _ is_at allowed holds next =
+      straight (λ _. (tt, refl)) (rw is_at allowed) λ _ _. rw (is_at, holds) next
+
+  pub loads_part : {r : Register} {w : Width} {a : Address} (address : ℕ) {word : ℕ}
+      → effective a s ≡ address
+      → AllPass task.readable (range address (byte_count w))
+      → load (byte_count w) address s.bytes ≡ word
+      → Performs task Rest (set_register r word s)
+      → Performs task (Is (Load r w a) ▹ Rest) s
+  loads_part _ is_at allowed holds next =
+      straight (λ _. (tt, refl)) (rw is_at allowed) λ _ _. rw (is_at, holds) next
+
+  pub stores : {r : Register} {a : Address} (address : ℕ)
+      → effective a s ≡ address
+      → AllPass task.writable (range address 8)
+      → Performs task Rest (set_bytes 8 address (s.register r) s)
+      → Performs task (Is (Store Bits64 a r) ▹ Rest) s
+  stores _ is_at allowed next = straight (λ _. (tt, refl)) (rw is_at allowed) λ _ _. rw is_at next
+
+  pub adds : {r : Register} {from : Source} (total : ℕ)
+      → source_access from s ≡ none
+      → wrap (s.register r + source_word from s + 0) ≡ total
+      → ((flags : Flags) → Performs task Rest (set_flags flags (set_register r total s)))
+      → Performs task (Is (Alu Add r from) ▹ Rest) s
+  adds _ no_access is_total next =
+      straight (λ _. (tt, refl)) (rw no_access tt) λ _ _. rw is_total (next _)
+
+  pub subtracts : {r : Register} {from : Source} (difference : ℕ)
+      → source_access from s ≡ none
+      → wrap (s.register r + negate (source_word from s + 0)) ≡ difference
+      → ((flags : Flags) → Performs task Rest (set_flags flags (set_register r difference s)))
+      → Performs task (Is (Alu Sub r from) ▹ Rest) s
+  subtracts _ no_access is_difference next =
+      straight (λ _. (tt, refl)) (rw no_access tt) λ _ _. rw is_difference (next _)
+
+  pub halves : {r : Register}
+      → Performs task Rest (compute r (s.register r / 2) s)
+      → Performs task (Is (ShiftImm Shr r 1) ▹ Rest) s
+  halves next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+  pub keeps_low_bits : {r : Register}
+      → Performs task Rest (compute r (wrap (s.register r * 2 ^ 45)) s)
+      → Performs task (Is (ShiftImm Shl r 45) ▹ Rest) s
+  keeps_low_bits next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+  pub selects : {c : Condition} {r other : Register} (word : ℕ)
+      → is_known c s.flags ≡ true
+      → cond (test c s.flags) (s.register other) (s.register r) ≡ word
+      → Performs task Rest (set_register r word s)
+      → Performs task (Is (Cmov c r other) ▹ Rest) s
+  selects _ known is_word next = straight (λ _. (known, refl)) tt λ _ _. rw is_word next
+
+  pub clears_low_bits : {r : Register} (result : ℕ)
+      → wrap (s.register r / 4096 * 4096) ≡ result
+      → Performs task Rest (compute r result (compute r (s.register r / 4096) s))
+      → Performs task ((Is (ShiftImm Shr r 12) ▹ Is (ShiftImm Shl r 12)) ▹ Rest) s
+  clears_low_bits {r} result is_result next = record {
+    from = λ code. goes_on task.site.has_code code.first.first tt tt λ _.
+        goes_on task.site.has_code code.first.rest tt tt λ _.
+          let shifted = compute r (s.register r / 4096) s in
+          let same : wrap (shifted.register r * 4096) ≡ result = grind_qf only is_result in
+          subst⁻¹ (λ word. RunsFrom task code.middle (compute r word shifted)) same
+            (next.from code.rest);
+  }
+
+  pub does_nothing : Performs task Rest s → Performs task (Nothing ▹ Rest) s
+  does_nothing next = record {
+    from = λ code. subst (λ pc. RunsFrom task pc s) code.first (next.from code.rest);
+  }
+
+  pub divides : {r : Register}
+      → (s.register Rdx ≡ 0) × ¬ (s.register r ≡ 0)
+      → Performs task Rest (
+          compute Rax
+            (s.register Rax / s.register r)
+            (set_register Rdx (s.register Rax % s.register r) s))
+      → Performs task (Is (Div r) ▹ Rest) s
+  divides {r} can next =
+      let same : s.register Rdx * 2 ^ 64 + s.register Rax ≡ s.register Rax = omega only can in
+      straight (λ _. (omega only can, refl)) tt λ _ _. rw same next
+
+  pub takes_address : {r : Register} {symbol : Symbol}
+      → Performs task Rest (set_register r (task.site.at.image.address symbol) s)
+      → Performs task (RefersToSymbol (LoadAddress r) symbol ▹ Rest) s
+  takes_address next = record {
+    from = λ code. elim code.first [
+      | from_near (_, is, target) ↦
+          goes_on task.site.has_code is tt tt λ _. rw target (next.from code.rest)
+      | from_far far ↦ jumps_to task far.leaves (starts_low far.comes_back.first) (
+          loads_far task far.comes_back.first
+            (jumps_to task far.comes_back.rest far.is_low (next.from code.rest)))
+    ];
+  }
+
+  pub passes : (label : Label) → Performs task Rest s → Performs task (Binds label ▹ Rest) s
+  passes _ next = record {
+    from = λ code. subst (λ pc. RunsFrom task pc s) code.first.0 (next.from code.rest);
+  }
+
+  -- The code after a label may jump back to it.
+  pub marks : (label : Label)
+      → (((again : Core)
+            → Performs task Rest again
+            → RunsFrom task (label_address task.site.at label) again)
+          → Performs task Rest s)
+      → Performs task (Binds label ▹ Rest) s
+  marks label next = record {
+    from = λ code.
+        (passes label (next λ _ turn. turn.from ((here {label = label}).find code))).from code;
+  }
+
+  pub jumps : (label : Label)
+      → RunsFrom task (label_address task.site.at label) s
+      → Performs task (RefersToLabel Jump label ▹ Rest) s
+  jumps label next = record {
+    from = λ code.
+        let (_, is, target) = code.first in
+        goes_on task.site.has_code is (rw target (label_is_low task.site.at label)) tt
+          λ _. rw target next;
+  }
+
+  pub branches_to : {c : Condition} (label : Label)
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → RunsFrom task (label_address task.site.at label) s)
+      → (test c s.flags ≡ false → Performs task Rest s)
+      → Performs task (RefersToLabel (JumpIf c) label ▹ Rest) s
+  branches_to {c} label known taken not_taken = record {
+    from = λ code.
+        let (_, is, target) = code.first in
+        let either : (b : Bool)
+            → test c s.flags ≡ b
+            → RunsFrom task (cond b (label_address task.site.at label) code.middle) s =
+          elim [ true ↦ taken | false ↦ λ fails. (not_taken fails).from code.rest ] in
+        goes_on task.site.has_code is (rw target (label_is_low task.site.at label), known) tt
+          λ _. rw target (either _ refl);
+  }
+
+  pub falls_through : {c : Condition} {label : Label}
+      → is_known c s.flags ≡ true
+      → test c s.flags ≡ false
+      → Performs task Rest s
+      → Performs task (RefersToLabel (JumpIf c) label ▹ Rest) s
+  falls_through {label} known fails next =
+      branches_to label known (λ holds. absurd (cc only (holds, fails))) λ _. next
+
+  pub branches : {c : Condition} {label : Label} {Other : Fragment}
+      → Has Rest label Other
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → Performs task Other s)
+      → (test c s.flags ≡ false → Performs task Rest s)
+      → Performs task (RefersToLabel (JumpIf c) label ▹ Rest) s
+  branches {label} has known taken not_taken =
+      looking_ahead (later has)
+        λ there. branches_to label known (λ holds. there s (taken holds)) not_taken
+
+-- The same as `◁`, for a rule about the start of a larger fragment.
+infixr 1 ◌◀◌
+abbrev pub ◌◀◌ : {task : Task} {First Second Rest : Fragment} {s : Core} {A : Type 0}
+    → (A → Performs task (First ▹ Second ▹ Rest) s)
+    → A
+    → Performs task ((First ▹ Second) ▹ Rest) s
+rule ◀ rest = regroups (rule rest)

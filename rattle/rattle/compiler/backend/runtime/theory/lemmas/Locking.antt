@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions on slots and spare regions, as the theorem about threads asks for them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use Chip, HasCode, Shows
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, MayGive, access_of, compute, destination, effective, exchanged, execute, load, set_flags,
+    set_register, stored
+from Rattle.assembler.types use
+    Bits64, CompareSwap, Equal, JumpIf, Locked, Rax, Relative, Store, Swap
+from Rattle.runtime_theory.specs.Built use IsBuilt, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Asking use asks_reading, gets, leaves, on_result
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, load_is_long, stored_byte
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal
+from Rattle.runtime_theory.specs.Lemmas.Runs use label_is_low
+from Rattle.runtime_theory.specs.Lemmas.Slots use
+    Clearing, Defaults, HasDefault, IsClearing, IsExchange, IsSwap, Releasing
+from Rattle.runtime_theory.specs.Lemmas.Spawn use JumpsOut
+from Rattle.runtime_theory.specs.Linux use to_unmap
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleFunction.Processor use Cpu, atomic, plain, updates, writes
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Build use ArePages, Build, kept_at, slot_at, slot_value
+from RattleThreads.Kernel use unmaps
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    Clears, HasImage, IsAtLock, Leaves, OnResult, Releases, Requests, leaves_next, with_found
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+stores_zeros : (count start : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → in_range (range start count) address ≡ true
+    → stored count start 0 bytes address ≡ 0
+unfolding stored
+stores_zeros zero _ _ _ inside = absurd (grind_qf only inside)
+stores_zeros (suc count) start bytes address inside =
+    grind_qf only (inside, stores_zeros count (start + 1) bytes address)
+
+still_bytes :
+    (start word : ℕ) (bytes : ℕ → ℕ) → AreBytes bytes → AreBytes (stored 8 start word bytes)
+still_bytes start word bytes are address =
+    omega only (are address, stored_byte 8 start word bytes address)
+
+mod _ {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (built : IsBuilt chip interface linked build) where
+  shows_with : {registers : chip.Registers} {pc : ℕ} {s : Core} (other : Core)
+      → Shows chip registers pc s
+      → (other.register ≡ s.register)
+        × (other.xmm ≡ s.xmm)
+        × (other.wide ≡ s.wide)
+        × (other.flags ≡ s.flags)
+      → Shows chip registers pc other
+  shows_with _ shows same = record {
+    is_at = shows.is_at;
+    register = shows.register ∙ sym same.0;
+    xmm = shows.xmm ∙ sym same.1;
+    wide = shows.wide ∙ sym same.2;
+    flags = rw same.3 shows.flags;
+  }
+
+  abbrev pub defaults : Defaults linked (reserved_stack build.source.program)
+  defaults = record {
+    constant = λ address. is_some (build.host.image.bytes address);
+    default = built.default_size;
+    size = build.region_size 0;
+    may_read = built.has_default_size.0;
+    fits = built.reserve_fits;
+    is_size = sym (built.region_size 0);
+  }
+
+  mod _ (index : ℕ) (below : index < 2) (s : Core) (registers : chip.Registers)
+      (are_bytes : AreBytes s.bytes) (found : ℕ → ℕ) (small : AreBytes found) where
+    abbrev slot : ℕ
+    slot = (slot_at build index).start
+
+    abbrev seen : Core
+    seen = record s {
+      bytes =
+          (with_found build index found (record { registers = registers; bytes = s.bytes })).bytes;
+    }
+
+    seen_bytes : AreBytes seen.bytes
+    seen_bytes address = grind_qf only (are_bytes address, small address)
+
+    finds_value : load 8 slot seen.bytes ≡ slot_value build index found
+    finds_value =
+        load_cong 8 slot slot found seen.bytes (λ i inside. grind_qf only inside)
+        ∙ load_is_long found slot small
+
+    leaves_value :
+        (word : ℕ) → word < 2 ^ 64 → slot_value build index (stored 8 slot word seen.bytes) ≡ word
+    leaves_value word fits =
+        sym (load_is_long _ slot (still_bytes slot word seen.bytes seen_bytes))
+        ∙ load-stored 8 slot word seen.bytes
+        ∙ omega only fits
+
+    may_lock : (slot % 8 ≡ 0) × IsUserAddress (slot + 8)
+    may_lock = omega only (built.has_slots, below)
+
+  pub at_swap :
+      {Then : ℕ → Goal} {pc : ℕ} {s : Core} (index : ℕ) (IfEmpty : Stubs.Condition build)
+      (IfFound : ℕ → Stubs.Condition build)
+      → index < 2
+      → IsSwap build.host.image (settings_address linked + (112 + 8 * index)) Then pc s
+      → ((old next : ℕ) (last : Core)
+          → Then old next last
+          → At chip
+              (λ cpu.
+                (old ≡ 0 → IfEmpty cpu) × (ArePages build (kept_at build old) → IfFound old cpu))
+              next last)
+      → At chip
+          (IsAtLock build index λ found left cpu.
+            (left ≡ 0)
+            × (found ≡ 0 → IfEmpty cpu)
+            × (ArePages build (kept_at build found) → IfFound found cpu))
+          pc s
+  at_swap {pc} {s} index _ _ below it afterwards registers shows has_image found small _ =
+      let now = seen index below s registers has_image.0 found small in
+      let is_slot : effective it.place s ≡ (slot_at build index).start =
+        omega only (it.is_at, built.has_slots.0) in
+      let allowed = may_lock index below s registers has_image.0 found small in
+      let (may_run, steps) =
+        built.follows.executes build.host.image it.at (atomic (updates (slot_at build index)))
+          (Locked Swap Bits64 it.place it.register) pc it.next registers now it.has_code it.is
+          (shows_with now shows (refl, refl, refl, refl))
+          (seen_bytes index below s registers has_image.0 found small) built.has_bytes tt
+          (rw is_slot (refl, allowed.0, allowed.1)) tt in
+      (may_run,
+        λ after step.
+          let (result, gives, shows_next, same_bytes) = steps after step in
+          let fits : result < 2 ^ 64 =
+            grind_qf only (built.follows.are_words after.registers it.register,
+              ap (λ register. register it.register) shows_next.register) in
+          let is_found : result ≡ slot_value build index found = omega only (fits,
+            rw is_slot at gives, finds_value index below s registers has_image.0 found small) in
+          let done = rw is_found at (
+            afterwards result it.next _ (it.after result fits) after.registers
+              (shows_with (compute it.register result s) shows_next (refl, refl, refl, refl))) in
+          (ap (slot_value build index) (rw (is_slot, it.has_zero) at same_bytes)
+              ∙ leaves_value index below s registers has_image.0 found small 0 omega,
+            done.0, done.1))
+
+  pub at_exchange :
+      {Then : ℕ → Goal} {new pc : ℕ} {s : Core} (index : ℕ) (Done : ℕ → Stubs.Condition build)
+      → index < 2
+      → IsExchange build.host.image (settings_address linked + (112 + 8 * index)) new Then pc s
+      → ((old next : ℕ) (last : Core) → Then old next last → At chip (Done old) next last)
+      → At chip
+          (IsAtLock build index
+            λ found left cpu. (left ≡ cond (eqb found 0) new found) × Done found cpu)
+          pc s
+  at_exchange {new} {pc} {s} index Done below it afterwards registers shows has_image found small
+        _ =
+      let now = seen index below s registers has_image.0 found small in
+      let is_slot : effective it.place s ≡ (slot_at build index).start =
+        omega only (it.is_at, built.has_slots.0) in
+      let allowed = may_lock index below s registers has_image.0 found small in
+      let value = slot_value build index found in
+      let finds = finds_value index below s registers has_image.0 found small in
+      let (may_run, steps) =
+        built.follows.executes build.host.image it.at (atomic (updates (slot_at build index)))
+          (Locked CompareSwap Bits64 it.place it.register) pc it.next registers now it.has_code
+          it.is (shows_with now shows (refl, refl, refl, refl))
+          (seen_bytes index below s registers has_image.0 found small) built.has_bytes tt
+          (rw is_slot (refl, allowed.0, allowed.1)) tt in
+      (may_run,
+        λ after step.
+          let (result, gives, shows_next, same_bytes) = steps after step in
+          let fits : result < 2 ^ 64 =
+            rw (← ap (λ register. register Rax) shows_next.register)
+              (built.follows.are_words after.registers Rax) in
+          let is_found : result ≡ value = omega only (fits, rw is_slot at gives, finds) in
+          let new_fits : new < 2 ^ 64 =
+            rw (← ap (λ register. register it.register) shows.register ∙ it.has_words.1)
+              (built.follows.are_words registers it.register) in
+          (ap (slot_value build index)
+                (rw (is_slot, it.has_words.0, it.has_words.1, finds) at same_bytes)
+              ∙ leaves_value index below s registers has_image.0 found small
+                  (cond (eqb value 0) new value) (grind_qf only (new_fits, fits, is_found)),
+            rw (← is_found) (
+              afterwards result it.next _ (it.after result) after.registers (
+                shows_with (set_flags (exchanged (eqb result 0)) (set_register Rax result s))
+                  shows_next (refl, refl, refl, rw (is_slot, it.has_words.0, finds, is_found))))))
+
+  pub leaves_by_jump : {pc : ℕ} {s : Core}
+      → JumpsOut build.host.image pc s
+      → At chip (λ cpu. Leaves build cpu.registers) pc s
+  leaves_by_jump {pc} {s} it registers shows =
+      let image = build.host.image in
+      let rights = plain (λ address. is_some (image.bytes address)) λ _. false in
+      let (distance, is, target) = it.code in
+      let runs = λ (bytes : ℕ → ℕ) (are_bytes : AreBytes bytes).
+        built.follows.executes image it.at rights (Relative (JumpIf Equal) distance) pc it.to
+          registers (record s { bytes = bytes }) it.has_code is
+          (shows_with (record s { bytes = bytes }) shows (refl, refl, refl, refl)) are_bytes
+          built.has_bytes (rw target (label_is_low it.at it.label), rw it.is_taken) tt tt in
+      leaves_next (built.is_linux.is_not_run rights _ (runs (λ _. 0) λ _. omega).0)
+        (λ bytes has_image. (runs bytes has_image.0).0)
+        λ bytes after has_image step.
+          leaves built it.exits after.registers
+            (((runs bytes has_image.0).1 after step).2.is_at ∙ rw (it.is_taken, target))
+
+  mod _ {scratch : ℕ → Bool} {Then : Goal} (Done : Stubs.Condition build)
+      (afterwards : (pc : ℕ) (s : Core) → Then pc s → At chip Done pc s) where
+    pub releases : (index : ℕ)
+        → index < 2
+        → (pc : ℕ) (s : Core)
+        → Releasing build.host.image scratch defaults (112 + 8 * index) Then pc s
+        → At chip (Releases build scratch index Done) pc s
+    releases index below _ _ runs = gets built _ runs λ _ _ it.
+        at_swap index Done
+          (λ found.
+            Requests build scratch (unmaps (kept_at build found))
+              λ asking. (result : ℤ) → OnResult build scratch result Done asking)
+          below it
+          λ old next last after registers shows.
+            (λ is_empty. afterwards next last (after.0 is_empty) registers shows,
+              λ are_pages.
+                asks_reading built (λ address. scratch address || defaults.constant address) _
+                  (λ _ wanted. grind_qf only wanted)
+                  (λ has_image.
+                    after.1 (λ never. omega only (never, are_pages.1))
+                      (built.has_default_size.1 last.bytes has_image))
+                  (to_unmap are_pages.0 (omega only (are_pages.3, built.least_region_size)))
+                  (λ _ waiting result.
+                    on_result built result Done waiting λ _ pc s _ _. afterwards pc s)
+                  registers shows)
+
+    pub clears : (count from : ℕ)
+        → (from % 8 ≡ 0) × IsUserAddress (from + 8 * count)
+        → (pc : ℕ) (s : Core) → Clearing build.host.image scratch count from Then pc s
+        → At chip (Clears build scratch count from Done) pc s
+    clears zero _ _ pc s done = afterwards pc s done
+    clears (suc count) from fits _ _ runs = gets built _ runs λ pc s it registers shows has_image.
+        let (may_run, steps) =
+          built.follows.executes build.host.image it.at (atomic (writes (range from 8)))
+            (Store Bits64 it.place it.register) pc it.next registers s it.has_code it.is shows
+            has_image.0 built.has_bytes tt (rw it.is_at (refl, fits.0, omega only fits.1)) tt in
+        (may_run,
+          λ after step.
+            let (_, _, shows_next, same_bytes) = steps after step in
+            (λ address inside.
+                ap (λ bytes. bytes address) (rw (it.is_at, it.has_zero) at same_bytes)
+                ∙ stores_zeros 8 from s.bytes address inside,
+              clears count (from + 8) (omega only fits) it.next s it.after after.registers
+                (shows_with s shows_next (refl, refl, refl, refl))))

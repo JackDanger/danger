@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs used on entry to the kernel: system-call targets, segment bases and the processor
+-- number that RDTSCP returns. SDM 4 Table 2-2, APM 2 6.1 and A.2.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.Choice.{segmentBaseWriteKeepsBuffer, syscallMsrHalfCounts, sysenterCsNarrow}
+use X86.Config.Config.{CpuModel, CpuModel-canonical, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.Quirk.{msrBitsReserved, sysenterLegacyOnly}
+use X86.Init.{
+  Bool, Option, [], addNat, eqBits, false, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌+++◌,
+  ◌>>>◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{bitsBelow, dropUnused, high32}
+use X86.Msr.MsrSpec.{MsrSpec}
+use X86.Sem.Access.{serialize}
+use X86.Sem.Fault.{gpIf, mayGpIf, requireCanonical}
+use X86.Sem.Sem.{Sem, cpu, modifyRegs, pure, quirk, showsIf, unlessShown, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{Selector-ofBits, Selector-toBits, Star-ofBits, Star-toBits}
+use X86.Std.List
+
+pub data SyscallMsr : Type 0 where
+  star lstar cstar fmask sysenterCs sysenterEsp sysenterEip : SyscallMsr
+  fsBase gsBase kernelGsBase tscAux : SyscallMsr
+
+unfoldable pub ofIndex : (index : Bits 32) → Option SyscallMsr
+ofIndex index = List.lookup index [
+  (0x174 # 32, sysenterCs),
+  (0x175 # 32, sysenterEsp),
+  (0x176 # 32, sysenterEip),
+  (0xC0000081 # 32, star),
+  (0xC0000082 # 32, lstar),
+  (0xC0000083 # 32, cstar),
+  (0xC0000084 # 32, fmask),
+  (0xC0000100 # 32, fsBase),
+  (0xC0000101 # 32, gsBase),
+  (0xC0000102 # 32, kernelGsBase),
+  (0xC0000103 # 32, tscAux),
+]
+
+unfoldable pub implemented : (c : CpuModel) → SyscallMsr → Bool
+implemented c tscAux = CpuModel-has c Feature.rdtscp || CpuModel-has c Feature.rdpid
+implemented c _ = true
+
+unfoldable pub read : (r : Regs) → SyscallMsr → Bits 64
+read r star = Star-toBits r.star
+read r lstar = r.lstar
+read r cstar = r.cstar
+read r fmask = r.fmask
+read r sysenterCs = Bits.zext 64 (r.sysenter.spare +++ Selector-toBits r.sysenter.cs)
+read r sysenterEsp = r.sysenter.rsp
+read r sysenterEip = r.sysenter.rip
+read r fsBase = r.fs.base
+read r gsBase = r.gs.base
+read r kernelGsBase = r.kernelGsBase
+read r tscAux = Bits.zext 64 r.tscAux
+
+-- The value a register keeps when `v` is written. The SDM is unclear on STAR, CSTAR and FMASK,
+-- and the APM on TSC_AUX.
+unfoldable pub accept : (v : Bits 64) → SyscallMsr → Sem (Bits 64)
+accept v lstar = requireCanonical v
+accept v fsBase = requireCanonical v
+accept v gsBase = requireCanonical v
+accept v kernelGsBase = requireCanonical v
+accept v cstar = do
+  mayGpIf (! CpuModel-canonical (← cpu) v)
+  if (← quirk msrBitsReserved) then pure v else requireCanonical v
+accept v star = do gpIf (← showsIf syscallMsrHalfCounts (Bits.slice v 0 32 != 0 # 32)); pure v
+accept v fmask = do
+  unusual ← showsIf syscallMsrHalfCounts (v &&& high32 != 0 # 64)
+  mayGpIf unusual
+  pure (if unusual then v else v &&& ~~~ high32)
+accept v tscAux = do mayGpIf (v &&& high32 != 0 # 64); dropUnused v high32
+accept v sysenterCs = do
+  pure (if (← showsIf sysenterCsNarrow (v >>> 16 != 0 # 64)) then v &&& bitsBelow 16 else v)
+accept v sysenterEsp = do
+  if (← quirk sysenterLegacyOnly) then dropUnused v high32 else requireCanonical v
+accept v sysenterEip = do
+  if (← quirk sysenterLegacyOnly) then dropUnused v high32 else requireCanonical v
+
+unfoldable pub assign : (v : Bits 64) (r : Regs) → SyscallMsr → Regs
+assign v r star = record r { star = Star-ofBits v }
+assign v r lstar = record r { lstar = v }
+assign v r cstar = record r { cstar = v }
+assign v r fmask = record r { fmask = v }
+assign v r sysenterCs = record r {
+  sysenter.cs = Selector-ofBits (Bits.slice v 0 16);
+  sysenter.spare = Bits.slice v 16 16;
+}
+assign v r sysenterEsp = record r { sysenter.rsp = v }
+assign v r sysenterEip = record r { sysenter.rip = v }
+assign v r fsBase = record r { fs.base = v }
+assign v r gsBase = record r { gs.base = v }
+assign v r kernelGsBase = record r { kernelGsBase = v }
+assign v r tscAux = record r { tscAux = Bits.zext 32 v }
+
+unfoldable pub write : (reg : SyscallMsr) (v : Bits 64) → Sem Unit
+write reg v = do kept ← accept v reg; modifyRegs λ r. assign kept r reg
+
+unfoldable pub afterWrite : SyscallMsr → Sem Unit
+afterWrite fsBase = unlessShown segmentBaseWriteKeepsBuffer serialize
+afterWrite gsBase = unlessShown segmentBaseWriteKeepsBuffer serialize
+afterWrite kernelGsBase = unlessShown segmentBaseWriteKeepsBuffer serialize
+afterWrite _ = serialize
+
+unfoldable pub spec : (reg : SyscallMsr) → MsrSpec
+spec reg = record {
+  implemented = λ x. implemented x reg;
+  read = λ r. pure (read r reg);
+  write = write reg;
+  needsX2Mode = false;
+  afterWrite = afterWrite reg;
+}

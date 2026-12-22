@@ -1,0 +1,756 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a statement of a function with no generic parameters sees of the locals that share homes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.types use Addr, Base, Index
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+use Rattle.o3_rules.specs.Lemmas.Function.Viewing
+from Rattle.o3_rules.specs.Lemmas.Function.Viewing use
+    as_before, as_gone, as_held, as_target, written_at
+from Rattle.o3_tracking.specs.Admitting use
+    HasInPlace, IsClearOf, IsInPlace, IsWritten, is_closed, reads_are_closed
+from Rattle.o3_tracking.specs.Homes use
+    Home, address_of, idle, in_area, in_result, is_for_open, is_overlaid, is_seen, is_shared, seen,
+    seen_at, shared, unread
+from Rattle.o3_tracking.specs.Known use
+    IsClear, IsKept, Run, Scope, base, covers, is_home_of, is_read_at, is_spot_of, lending, room_of,
+    size_of
+from Rattle.o3_tracking.specs.Shared.Laid use MayFill
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, Loan, Loans
+from Rattle.o3_tracking.specs.Shared.Open use own_loan
+from Rattle.o3_tracking.specs.Shared.Spots use CanSee, IsWritable, Sight
+from Rattle.to_mid.specs.Internal.Control.Ceding use IsBesideCeded, MayTake, Misses
+from Rattle.to_mid.specs.Internal.Control.Lending use IsLending
+from Rattle.to_mid.specs.Internal.Control.Overlays use
+    AreApart, AreGone, AreSafe, IsSafe, IsSpot, LiesAt, Overlays, Spares, StartsAt, beside, built,
+    copied, extracted, start_of
+from Rattle.to_mid.specs.Internal.Locals use at_base
+from Rattle.to_mid.specs.Internal.Slots use
+    Fixed, IsNear, is_area, is_in_zone, is_shared_in, is_spare_in, is_special_in, is_unread,
+    is_writable
+from Rattle.to_mid.specs.Internal.Statements use
+    Fits, IsHoused, IsReady, fixed, loans_in, origin, owned_in
+from Rattle.to_mid.specs.Lemmas.Building.Lists use get_elem?-map
+from Rattle.to_mid.specs.Lemmas.Control.Housing use IsMoved, fits_housing
+from Rattle.to_mid.specs.Lemmas.Control.Spares.Mirrors use ceded_spot, is_none, spare_is_shared
+from Rattle.to_mid.specs.Lemmas.Moving.Keeping use IsWrittenAt, written_from
+from Rattle.to_mid.specs.Lemmas.Statements.Constructing use is_field_offset
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, place-pieces-Zone as Zone,
+    shared-spots-Spot as Spot, value-Source as Source, value-Value as Value
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IfSome
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use
+    Option, Option as prelude-Option, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Spots
+
+mod _ (basis : Fixed) where
+  pub spot_is_shared : (spot : Spot) → IsSpot basis spot → is_shared_in basis spot.local ≡ true
+  spot_is_shared _ it = rw (it.has_home, it.is_at) it.is_inside
+
+  pub shared_has_spot : (local : ℕ)
+      → is_shared_in basis local ≡ true
+      → (spot : Spot) × (spot.local ≡ local) × IsSpot basis spot
+  shared_has_spot local = by_home _ refl
+    where
+      by_home : (found : Option Value)
+          → get_elem? basis.homes local ≡ found
+          → is_in_zone basis.zone.end found ≡ true
+          → (spot : Spot) × (spot.local ≡ local) × IsSpot basis spot
+      by_home
+            (some record {
+              source = Source.Memory record { base = own; index = Index.None; disp = pos start };
+              size = size;
+              ..;
+            })
+            found inside =
+          (record { local = local; base = own; start = start; size = size }, refl,
+            record {
+              home = _;
+              has_home = found;
+              is_at = refl;
+              has_size = refl;
+              is_inside = inside;
+            })
+      by_home _ _ never = absurd (false≢true never)
+
+  pub same_spot : (a b : Spot)
+      → IsSpot basis a
+      → IsSpot basis b
+      → a.local ≡ b.local
+      → (a.base ≡ b.base) × (a.start ≡ b.start)
+  same_spot a b first second same =
+      let home : first.home ≡ second.home =
+        some-injective _ _ (sym (rw same at first.has_home) ∙ second.has_home) in
+      let at : at_base a.base a.start ≡ at_base b.base b.start =
+        cc only (rw home at first.is_at, second.is_at) in
+      (ap (λ (own : Addr). own.base) at, cc only (ap (λ (own : Addr). own.disp) at))
+
+-- Each local borrows only its own home.
+abbrev pub AreBuffers : Loans → Type 0
+AreBuffers loans = (loan : Loan) → IsIn loan loans → loan ≡ own_loan loan.local
+
+abbrev pub has_loan : Loans → (local : ℕ) → Bool
+has_loan loans local = any (λ (loan : Loan). eqb loan.local local) loans
+
+pub loan_found : (loans : Loans) (local : ℕ)
+    → has_loan loans local ≡ true
+    → (loan : Loan) × IsIn loan loans × (loan.local ≡ local)
+loan_found [] _ never = absurd (false≢true never)
+loan_found (first ∷ rest) local found =
+    by_test (eqb first.local local) (λ here. (first, inl refl, grind_qf only here))
+      λ other.
+        let (loan, listed, same) = loan_found rest local (rw other at found) in
+        (loan, inr listed, same)
+
+pub loan_is_found :
+    (loans : Loans) (loan : Loan) → IsIn loan loans → has_loan loans loan.local ≡ true
+loan_is_found [] _ never = absurd never
+loan_is_found (_ ∷ _) _ (inl same) = rw same grind_qf
+loan_is_found (_ ∷ rest) loan (inr later) = grind_qf only (loan_is_found rest loan later)
+
+field_at : (fields : List Operand) (index local : ℕ)
+    → get_elem? (map operand_of fields) index ≡ some (Mir.copy local)
+    → get_elem? fields index ≡ some (Operand.Copy local)
+field_at [] _ _ never = absurd (cc only never)
+field_at (Operand.Copy _ ∷ _) zero _ found = cc only found
+field_at (_ ∷ _) zero _ never = absurd (cc only never)
+field_at (_ ∷ rest) (suc index) local found = field_at rest index local found
+
+closed_at : (is_open : ℕ → Bool) (fields : List Mir.Operand) (index local : ℕ)
+    → all (is_closed is_open) fields ≡ true
+    → get_elem? fields index ≡ some (Mir.copy local)
+    → is_open local ≡ false
+closed_at _ [] _ _ _ never = absurd (cc only never)
+closed_at is_open (first ∷ _) zero local closed found =
+    grind_qf only (rw (some-injective first (Mir.copy local) found) at closed)
+closed_at is_open (_ ∷ rest) (suc index) local closed found =
+    closed_at is_open rest index local (grind_qf only closed) found
+
+-- ## The view
+
+abbrev pub home_at : Run → Base → (offset : ℕ) → Home
+home_at _ Base.Area offset = in_area offset
+home_at it (Base.Reg register) offset = in_result (it.pin register.id + offset)
+
+abbrev pub written_home : Run → Spot → Home
+written_home it spot = home_at it spot.base spot.start
+
+mod _ (it : Run) where
+  pub is_written_at :
+      (own : Base) (offset : ℕ) → IsWrittenAt it (home_at it own offset) (origin it own + offset)
+  is_written_at Base.Area offset = inl (offset, refl, refl)
+  is_written_at (Base.Reg _) _ = inr refl
+
+  pub is_in_use : (own : Base) (offset : ℕ)
+      → (is_seen (home_at it own offset) ≡ false)
+        × (is_for_open (home_at it own offset) ≡ false)
+        × (seen_at (home_at it own offset) ≡ Option.none)
+  is_in_use Base.Area _ = (refl, refl, refl)
+  is_in_use (Base.Reg _) _ = (refl, refl, refl)
+
+  may_write : (zone : Zone) (local : ℕ) (own : Base) (offset : ℕ)
+      → LiesAt it zone own offset (room_of it local)
+      → is_writable zone own ≡ true
+      → IsWritable it local (origin it own + offset) (home_at it own offset)
+  may_write _ _ Base.Area offset inside _ = inl (offset, refl, refl, inside)
+  may_write _ _ (Base.Reg _) _ (_, _, lent) writable =
+      let (is_lent, inside) = lent writable in inr (refl, is_lent, inside.0, inside.1)
+
+  sides_are_apart : {zone : Zone} (a b : Base) (x y first second address : ℕ)
+      → ¬ (is_area a ≡ is_area b)
+      → LiesAt it zone a x first
+      → LiesAt it zone b y second
+      → (origin it a + x ≤ address) × (address < origin it a + x + first)
+      → ¬ ((origin it b + y ≤ address) × (address < origin it b + y + second))
+  sides_are_apart Base.Area (Base.Reg _) _ _ _ _ _ _ below (_, above, _) here there =
+      omega only (below, above, here, there, it.call.is_placed.is_inside, it.call.is_below)
+  sides_are_apart (Base.Reg _) Base.Area _ _ _ _ _ _ (_, above, _) below here there =
+      omega only (below, above, here, there, it.call.is_placed.is_inside, it.call.is_below)
+  sides_are_apart _ _ _ _ _ _ _ differ _ _ _ _ = differ refl
+
+  housed_there :
+      {zone : Zone} (builder : Builder) (value : Value) (own : Base) (offset : ℕ) (home : Home)
+      → value.source ≡ Source.Memory (at_base own offset)
+      → IsNear value
+      → LiesAt it zone own offset (padded value.size)
+      → (home ≡ home_at it own offset) ⊎ (home ≡ seen (origin it own + offset))
+      → IsHoused it builder value home
+  housed_there _ _ Base.Area _ _ is_at near _ (inl written) = inl (written ∙ rw is_at refl,
+      λ start is_memory.
+        let (offset, same, sizes) = near start is_memory in
+        let is_area : start.base ≡ Base.Area = cc only (is_memory, is_at) in
+        (offset, same ∙ ap (λ own. at_base own offset) is_area, sizes))
+  housed_there _ _ Base.Area _ _ is_at _ inside (inr is_seen) = inr (_, is_at, (is_seen, inside))
+  housed_there _ _ (Base.Reg _) _ _ is_at _ (pinned, above, _) (inl written) =
+      inr (_, is_at, (pinned, inr written, above))
+  housed_there _ _ (Base.Reg _) _ _ is_at _ (pinned, above, _) (inr is_seen) =
+      inr (_, is_at, (pinned, inl is_seen, above))
+
+abbrev pub sight_of : Run → Lowering → (passed : ℕ → Bool) → prelude-Option Spot → Sight
+sight_of it pass passed (Some target) = record {
+  target = target.local;
+  written = written_home it target;
+  is_held = has_loan (loans_in pass);
+  is_passed = passed;
+}
+sight_of _ pass passed None = record {
+  target = length pass.homes;
+  written = unread;
+  is_held = has_loan (loans_in pass);
+  is_passed = passed;
+}
+
+-- Only spare locals pass, and none lies where the statement writes.
+pub record IsPassing (pass : Lowering) (passed : ℕ → Bool) (target : prelude-Option Spot)
+    : Type 0 where
+  pub are_plain :
+      (loan : Loan) → IsIn loan (loans_in pass) → is_spare_in (fixed pass) loan.local ≡ false
+  pub are_spare : (local : ℕ) → passed local ≡ true → is_spare_in (fixed pass) local ≡ true
+  pub are_apart : IfSome target λ spot.
+      (other : Spot) → IsSpot (fixed pass) other → passed other.local ≡ true → AreApart spot other
+
+pub is_missed : {it : Run} (pass : Lowering) (target taken : Spot) (address : ℕ)
+    → pass.out.depth ≤ it.call.scene.area
+    → LiesAt it pass.zone target.base target.start (padded target.size)
+    → (start_of it target ≤ address) × (address < start_of it target + padded target.size)
+    → Misses pass target taken
+    → in_range (range (base it + taken.start) taken.size) address ≡ false
+is_missed _ record { base = Base.Area; .. } _ _ _ _ is_in apart = grind_qf only (is_in, apart)
+is_missed {it} _ record { base = Base.Reg _; .. } _ _ within (_, above, _) is_in below =
+    grind_qf only (above.0, is_in, below, within, it.call.is_placed.is_inside, it.call.is_below)
+
+owned_is_listed : (owned : List (ℕ × Ty)) (pointer : ℕ)
+    → is_some (owned_in owned pointer) ≡ true
+    → (ty : Ty) × IsIn (pointer, ty) owned
+owned_is_listed [] _ never = absurd (false≢true never)
+owned_is_listed ((own, ty) ∷ rest) pointer found =
+    by_test (eqb own pointer)
+      (λ here. let same : own ≡ pointer = grind_qf only here in (ty, inl (rw same refl)))
+      λ other.
+        let (later, listed) = owned_is_listed rest pointer (rw other at found) in
+        (later, inr listed)
+
+abbrev pub IsAimed : Lowering → Scope → prelude-Option Spot → Type 0
+IsAimed pass scope (Some target) =
+    IsSpot (fixed pass) target
+    × (scope.owned target.local ≡ Option.none)
+    × MayTake pass target
+    × (scope.owned ≡ owned_in pass.owned)
+    × (scope.depth ≡ pass.out.depth)
+IsAimed _ _ None = Unit
+
+mod _ {it : Run} (pass : Lowering) (over : Overlays it (fixed pass)) where
+  pub home_is_shared :
+      (local : ℕ) → is_overlaid (it.plan.home local) ≡ true → is_shared_in (fixed pass) local ≡ true
+  home_is_shared local is_it =
+      by_test (is_shared_in (fixed pass) local) (λ is_so. is_so)
+        λ other. absurd (cc only (is_it, over.are_plain local other))
+
+  pub spot_at : (local address : ℕ)
+      → it.plan.home local ≡ shared address
+      → (spot : Spot) × (spot.local ≡ local)
+        × IsSpot (fixed pass) spot
+        × (address ≡ start_of it spot)
+  spot_at local address is_at =
+      let (spot, same, is_spot) =
+        shared_has_spot (fixed pass) local (home_is_shared local (ap is_overlaid is_at)) in
+      (spot, same, is_spot, cc only (sym is_at ∙ rw same at (over.are_spots spot is_spot).0))
+
+  pub none_beyond : (address : ℕ) → ¬ (it.plan.home (length pass.homes) ≡ shared address)
+  none_beyond address is_at =
+      let (_, same, is_spot, _) = spot_at _ address is_at in
+      omega only (same, index_in_bounds pass.homes _ _ is_spot.has_home)
+
+  beyond_is_plain : is_shared_in (fixed pass) (length pass.homes) ≡ false
+  beyond_is_plain =
+      by_test (is_shared_in (fixed pass) (length pass.homes))
+        (λ is_it.
+          let (_, same, is_spot) = shared_has_spot (fixed pass) _ is_it in
+          absurd (omega only (same, index_in_bounds pass.homes _ _ is_spot.has_home)))
+        λ is_not. is_not
+
+  no_spot : (home : Home) (address : ℕ)
+      → it.plan.home (length pass.homes) ≡ home
+      → is_overlaid home ≡ false
+      → ¬ (is_spot_of it (length pass.homes) address ≡ true)
+  no_spot (shared _) _ _ never _ = cc only never
+  no_spot (seen _) _ _ never _ = cc only never
+  no_spot (idle _) _ _ never _ = cc only never
+  no_spot _ _ is_it _ is_in = cc only (rw is_it at is_in)
+
+  pub in_spot : (spot : Spot) (address : ℕ)
+      → IsSpot (fixed pass) spot
+      → is_spot_of it spot.local address ≡ true
+      → (start_of it spot ≤ address) × (address < start_of it spot + padded spot.size)
+  in_spot spot _ is_spot is_in =
+      let (planned, sizes, _) = over.are_spots spot is_spot in
+      grind_qf only (rw (planned, ← sizes.0) at is_in)
+
+  pub spots_are_apart : (first second : Spot) (address : ℕ)
+      → IsSpot (fixed pass) first × IsSpot (fixed pass) second
+      → AreApart first second
+      → is_spot_of it first.local address ≡ true
+      → ¬ (is_spot_of it second.local address ≡ true)
+  spots_are_apart first second address (is_first, is_second) (one, other) here there =
+      let (_, (_, large), lies) = over.are_spots first is_first in
+      let (_, (_, also), lies_too) = over.are_spots second is_second in
+      let inside = in_spot first address is_first here in
+      let within = in_spot second address is_second there in
+      elim one [
+        | inl differ ↦
+            sides_are_apart it {zone = pass.zone} first.base second.base first.start second.start _
+              _ address differ lies lies_too inside within
+        | inr (side, before) ↦ elim other [
+          | inl differ ↦ differ (rw side refl)
+          | inr (_, after) ↦ grind_qf only (before, after, large, also, inside, rw side at within)
+        ]
+      ]
+
+  pub is_kept_at : (scope : Scope) (target : Spot) (address : ℕ)
+      → IsSpot (fixed pass) target
+      → IsBesideCeded pass target
+      → scope.owned ≡ owned_in pass.owned
+      → pass.out.depth ≤ it.call.scene.area
+      → is_spot_of it target.local address ≡ true
+      → IsKept it scope address
+  is_kept_at _ target address is_spot misses owned within is_in pointer part cedes is_owned =
+      let (ty, listed) = owned_is_listed _ pointer (rw owned at is_owned) in
+      let (taken, found, same) =
+        ceded_spot (fixed pass) pointer part (sym (over.cedes pointer) ∙ cedes) in
+      rw same (
+        is_missed {it = it} pass target taken address within (over.are_spots target is_spot).2
+          (in_spot target address is_spot is_in) (misses (pointer, ty) listed taken found))
+
+  mod _ (scope : Scope) (among : AreAmong (loans_in pass) scope.loans)
+      (are_own : AreBuffers (loans_in pass)) (passed : ℕ → Bool) where
+    are_lent :
+        (local : ℕ) → has_loan (loans_in pass) local ≡ true → IsIn (own_loan local) scope.loans
+    are_lent local held =
+        let (loan, listed, same) = loan_found _ local held in
+        rw (← same, ← are_own loan listed) (among loan listed)
+
+    mod _ {target : prelude-Option Spot} (passing : IsPassing pass passed target) where
+      held_are_plain :
+          (local : ℕ) → has_loan (loans_in pass) local ≡ true → it.plan.mirrors local ≡ Option.none
+      held_are_plain local held =
+          let (loan, listed, same) = loan_found _ local held in
+          over.is_lending.has_mirrors local ∙ is_none _ (rw same at (passing.are_plain loan listed))
+
+      passed_are_spare : (local : ℕ) → passed local ≡ true → is_some (it.plan.mirrors local) ≡ true
+      passed_are_spare local is_it =
+          rw (over.is_lending.has_mirrors local) (passing.are_spare local is_it)
+
+    pub can_see : (target : prelude-Option Spot)
+        → IsAimed pass scope target × IsPassing pass passed target
+        → CanSee it scope (sight_of it pass passed target)
+    can_see (Some target) ((is_spot, is_free, (writable, misses), owned, level), passing) = record {
+      is_writable = λ address is_at.
+          let (planned, sizes, lies) = over.are_spots target is_spot in
+          let same : address ≡ start_of it target = cc only (sym is_at ∙ planned) in
+          (rw same (
+              may_write it pass.zone target.local target.base target.start (rw (← sizes.0) lies)
+                writable),
+            is_free);
+      is_kept = λ within address is_in.
+          is_kept_at scope target address is_spot misses owned (rw (← level) within) is_in;
+      are_lent = are_lent;
+      held_are_plain = held_are_plain passing;
+      passed_are_spare = passed_are_spare passing;
+      passed_are_beside = λ local address is_it there here.
+          let (other, same, is_other) =
+            shared_has_spot (fixed pass) local
+              (spare_is_shared (fixed pass) local (passing.are_spare local is_it)) in
+          spots_are_apart target other address (is_spot, is_other)
+            (passing.are_apart other is_other (rw same is_it)) here (rw same there);
+    }
+    can_see None (_, passing) = record {
+      is_writable = λ address is_at. absurd (none_beyond address is_at);
+      is_kept = λ _ address is_in.
+          absurd (no_spot _ address refl (over.are_plain _ beyond_is_plain) is_in);
+      are_lent = are_lent;
+      held_are_plain = held_are_plain passing;
+      passed_are_spare = passed_are_spare passing;
+      passed_are_beside =
+          λ _ address _ _. no_spot _ address refl (over.are_plain _ beyond_is_plain);
+    }
+
+  mod _ (scope : Scope) (sight : Sight) (can : CanSee it scope sight)
+      (holds : sight.is_held ≡ has_loan (loans_in pass)) where
+    abbrev pub viewed : Run
+    viewed = Viewing.viewed it scope sight can
+
+    abbrev home : ℕ → Home
+    home = Viewing.home it scope sight can
+
+    is_not_held : (local : ℕ)
+        → home local ≡ it.plan.home local
+        → (is_shared (home local) ≡ false) ⊎ (sight.is_passed local ≡ true)
+        → is_shared_in (fixed pass) local ≡ true
+        → ¬ (sight.is_held local ≡ true)
+    is_not_held local same (inl other) is_it _ =
+        let (spot, is_local, is_spot) = shared_has_spot (fixed pass) local is_it in
+        let planned = rw is_local at (over.are_spots spot is_spot).0 in
+        false≢true (sym other ∙ ap is_shared (same ∙ planned))
+    is_not_held local _ (inr passed) _ held =
+        false≢true (rw (can.held_are_plain local held) at (can.passed_are_spare local passed))
+
+    pub still_lending : IsLending viewed (fixed pass)
+    still_lending = record {
+      has_types = over.has_types;
+      are_pointed = λ local is_it.
+          Viewing.still_points it scope sight can local (over.is_lending.are_pointed local is_it);
+      have_sizes = over.is_lending.have_sizes;
+      has_mirrors = over.is_lending.has_mirrors;
+    }
+
+    pub are_gone : AreGone pass viewed.plan.is_open
+    are_gone local is_open = elim (Viewing.is_seen it scope sight can local) [
+      | as_before same other ↦
+          by_test (is_shared_in (fixed pass) local)
+            (λ is_it. inl (is_it,
+              λ loan listed named.
+                is_not_held local same other is_it
+                  (rw holds (rw named at (loan_is_found _ loan listed)))))
+            λ own. inr (own,
+              sym (over.are_open local own) ∙ it.is_plan.knows_open local ∙ rw same at is_open)
+      | as_target _ _ (_, writable) ↦
+          absurd (cc only (is_open, (written_at it scope sight can writable).2))
+      | as_held _ _ (_, is_it) ↦ absurd (false≢true (rw is_it at is_open))
+      | as_gone _ is_it (gone, _, _) ↦ inl (home_is_shared local (ap is_overlaid is_it),
+          λ loan listed same. cc only (rw same at (loan_is_found _ loan listed), rw holds at gone))
+    ]
+
+    pub fits_viewing : {graph : Graph} {later : Lowering}
+        → IsReady later
+        → fixed later ≡ fixed pass
+        → sight.written ≡ unread
+          ⊎ ((target : Spot) × IsSpot (fixed pass) target
+              × (sight.target ≡ target.local)
+              × (sight.written ≡ written_home it target))
+        → Fits it graph later
+        → Fits viewed graph later
+    fits_viewing {later = later} ready same written =
+        fits_housing home (Viewing.is_plan it scope sight can)
+          (λ local closed. elim (Viewing.is_seen it scope sight can local) [
+            | as_before kept _ ↦ inl kept
+            | as_target address is_it (is_target, _) ↦
+                let (spot, is_local, is_spot, _) = spot_at local address is_it in
+                let here : home local ≡ sight.written = rw (is_it, is_target) grind_qf in
+                elim written [
+                  | inl hidden ↦ absurd (cc only (rw (here, hidden) at closed))
+                  | inr (target, is_aimed, is_named, is_written) ↦
+                      let (side, start) =
+                        same_spot (fixed pass) target spot is_aimed is_spot
+                          (sym is_named ∙ sym is_target ∙ sym is_local) in
+                      inr (
+                        rw (← is_local) (
+                          is_moved spot is_spot _
+                            (inl (rw is_local (here ∙ is_written ∙ rw (side, start) refl)))))
+                ]
+            | as_held address is_it (_, is_seen) ↦
+                let (spot, is_local, is_spot, is_at) = spot_at local address is_it in
+                inr (
+                  rw (← is_local)
+                    (is_moved spot is_spot _ (inr (rw is_local (is_seen ∙ ap seen is_at)))))
+            | as_gone _ _ (_, _, is_idle) ↦ absurd (cc only (rw is_idle at closed))
+          ])
+          (λ local _ is_it. elim (Viewing.is_seen it scope sight can local) [
+            | as_before kept _ ↦ sym kept ∙ is_it
+            | as_target _ _ (_, writable) ↦
+                absurd (cc only (rw is_it at (written_at it scope sight can writable).0))
+            | as_held _ _ (_, is_seen) ↦ absurd (cc only (sym is_seen ∙ is_it))
+            | as_gone _ _ (_, _, is_idle) ↦ absurd (cc only (sym is_idle ∙ is_it))
+          ])
+          (Viewing.was_used it scope sight can)
+      where
+        is_moved : (spot : Spot)
+            → IsSpot (fixed pass) spot
+            → (own : Home) → (own ≡ written_home it spot) ⊎ (own ≡ seen (start_of it spot))
+            → IsMoved it later spot.local own
+        is_moved spot is_spot own is_there =
+            let (_, sizes, fits) = over.are_spots spot is_spot in
+            record {
+              is_large = omega only sizes;
+              has_types = rw (ap (λ (basis : Fixed). basis.types) same) over.has_types;
+              is_housed = λ value found.
+                  let listed = rw (ap (λ (basis : Fixed). basis.homes) same) at found in
+                  let is_it = some-injective value is_spot.home (sym listed ∙ is_spot.has_home) in
+                  let is_at = rw (← is_it) at is_spot.is_at in
+                  let size = rw (← is_it) at is_spot.has_size in
+                  let near = (ready.homes spot.local value found).2 in
+                  (size ∙ sizes.0, omega only (near _ is_at).2,
+                    housed_there it {zone = pass.zone} later.out value spot.base spot.start own
+                      is_at near (rw size fits) is_there);
+            }
+
+    -- A local that the statement only reads in its spot.
+    record IsRead (local address : ℕ) : Type 0 where
+      spot : Spot
+      is_spot : IsSpot (fixed pass) spot
+      is_local : spot.local ≡ local
+      is_held : has_loan (loans_in pass) local ≡ true
+      is_seen : is_seen (home local) ≡ true
+      is_inside : (start_of it spot ≤ address) × (address < start_of it spot + spot.size)
+
+    is_read : (local address : ℕ) → is_read_at viewed local address ≡ true → IsRead local address
+    is_read local address found = elim (Viewing.is_seen it scope sight can local) [
+      | as_before same _ ↦ absurd (
+          by_test (is_shared_in (fixed pass) local)
+            (λ is_it.
+              let (spot, is_local, is_spot) = shared_has_spot (fixed pass) local is_it in
+              false≢true (rw (same, rw is_local at (over.are_spots spot is_spot).0) at found))
+            λ own. is_unseen (it.plan.home local) (over.are_plain local own) (rw same at found))
+      | as_target _ _ (_, writable) ↦ elim writable [
+        | inl (_, is_it, _, _) ↦ absurd (false≢true (rw is_it at found))
+        | inr (is_it, _, _, _) ↦ absurd (false≢true (rw is_it at found))
+      ]
+      | as_held start is_it (held, is_seen) ↦
+          let (spot, is_local, is_spot, is_at) = spot_at local start is_it in
+          let size = rw is_local at (over.are_spots spot is_spot).1.0 in
+          record {
+            spot = spot;
+            is_spot = is_spot;
+            is_local = is_local;
+            is_held = rw holds at held;
+            is_seen = rw is_seen refl;
+            is_inside = grind_qf only (rw is_seen at found, is_at, size);
+          }
+      | as_gone _ _ (_, _, is_idle) ↦ absurd (false≢true (rw is_idle at found))
+    ]
+      where
+        is_unseen : (own : Home)
+            → is_overlaid own ≡ false
+            → ¬ (covers (seen_at own) (size_of it local) address ≡ true)
+        is_unseen (seen _) never _ = cc only never
+        is_unseen _ _ never = false≢true never
+
+    -- ### A target with a home of its own
+
+    mod _ (target : ℕ) (is_plain : is_shared_in (fixed pass) target ≡ false) where
+      same_home : home target ≡ it.plan.home target
+      same_home = elim (Viewing.is_seen it scope sight can target) [
+        | as_before same _ ↦ same
+        | as_target _ is_it _ ↦ absurd (cc only (rw is_it at (over.are_plain target is_plain)))
+        | as_held _ is_it _ ↦ absurd (cc only (rw is_it at (over.are_plain target is_plain)))
+        | as_gone _ is_it _ ↦ absurd (cc only (rw is_it at (over.are_plain target is_plain)))
+      ]
+
+      pub plain_is_closed :
+          is_unread (fixed pass) target || is_special_in (fixed pass) target ≡ false
+          → viewed.plan.is_open target ≡ false
+      plain_is_closed is_read =
+          ap is_for_open same_home
+          ∙ sym (it.is_plan.knows_open target)
+          ∙ over.are_open target is_plain
+          ∙ is_read
+
+      pub plain_is_free : IsWritten viewed target × IsClear viewed target
+      plain_is_free = (rw same_home (is_unseen _ (over.are_plain target is_plain)),
+          λ local address found at_home.
+            let there = is_read local address found in
+            let (planned, sizes, _) = over.are_spots there.spot there.is_spot in
+            over.are_apart there.spot.local target address
+              (rw planned (grind_qf only (there.is_inside, sizes))) (rw same_home at at_home))
+        where
+          is_unseen : (own : Home) → is_overlaid own ≡ false → is_seen own ≡ false
+          is_unseen (seen _) never = absurd (cc only never)
+          is_unseen _ _ = refl
+
+    -- ### A target in its spot
+
+    mod _ (target : Spot) (is_spot : IsSpot (fixed pass) target)
+        (is_aimed : (sight.target ≡ target.local) × (sight.written ≡ written_home it target)) where
+      is_not_passed : sight.is_passed target.local ≡ false
+      is_not_passed =
+          by_test (sight.is_passed target.local)
+            (λ passed.
+              let (planned, sizes, _) = over.are_spots target is_spot in
+              let is_in : is_spot_of it target.local (start_of it target) ≡ true =
+                rw (planned, ← sizes.0) (grind_qf only sizes.1) in
+              absurd (can.passed_are_beside target.local _ passed is_in (rw is_aimed.0 is_in)))
+            λ plain. plain
+
+      pub at_spot : home target.local ≡ written_home it target
+      at_spot =
+          rw ((over.are_spots target is_spot).0, is_not_passed, is_aimed.0, ← is_aimed.1) grind_qf
+
+      at_start : address_of (base it) it.pin (home target.local) ≡ some (start_of it target)
+      at_start = rw at_spot (written_from it _ _ (is_written_at it target.base target.start)).0
+
+      is_clear_of : (local : ℕ) → IsSafe pass target local → IsClearOf viewed target.local local
+      is_clear_of local safe address found at_home =
+          let there = is_read local address found in
+          let (_, (size, _), lies) = over.are_spots target is_spot in
+          let inside = rw (at_start, ← size) at at_home in
+          elim (safe there.spot there.is_spot there.is_local) [
+            | inl same ↦ false≢true (
+                sym (is_in_use it target.base target.start).0 ∙ rw (same, at_spot) at there.is_seen)
+            | inr (inl differ) ↦
+                sides_are_apart it {zone = pass.zone} target.base there.spot.base target.start
+                  there.spot.start _ _ address differ lies
+                  (over.are_spots there.spot there.is_spot).2 (grind_qf only inside)
+                  (grind_qf only there.is_inside)
+            | inr (inr (side, apart)) ↦ grind_qf only (apart, rw side at there.is_inside, inside)
+          ]
+
+      seen_from : (local start : ℕ)
+          → StartsAt pass target local start
+          → viewed.plan.is_open local ≡ false
+          → seen_at (home local) ≡ some (origin it target.base + start)
+      seen_from local _ (other, is_other, is_local, differs, (side, is_start)) closed =
+          let planned = rw (is_local, side, is_start) at (over.are_spots other is_other).0 in
+          elim (Viewing.is_seen it scope sight can local) [
+            | as_before same _ ↦ absurd (cc only (rw (same, planned) at closed))
+            | as_target _ _ (same, _) ↦ absurd (differs (same ∙ is_aimed.0))
+            | as_held _ is_it (_, is_seen) ↦ rw is_seen (cc only (sym is_it ∙ planned))
+            | as_gone _ _ (_, _, is_idle) ↦ absurd (cc only (rw is_idle at closed))
+          ]
+
+      met_is_named : (fields : List Operand)
+          → AreSafe pass target fields (loans_in pass)
+          → (local address : ℕ) → is_read_at viewed local address ≡ true
+          → is_home_of viewed target.local address ≡ true
+          → (index : ℕ) × (get_elem? fields index ≡ some (Operand.Copy local))
+      met_is_named _ are_safe local address found at_home =
+          let (loan, listed, same) = loan_found _ local (is_read local address found).is_held in
+          elim (are_safe loan listed) [
+            | inl safe ↦ absurd (is_clear_of local (rw same at safe) address found at_home)
+            | inr named ↦ rw same at named
+          ]
+
+      pub is_written : IsWritten viewed target.local
+      is_written = rw at_spot (is_in_use it target.base target.start).0
+
+      pub all_beside : AreSafe pass target [] (loans_in pass) → IsClear viewed target.local
+      all_beside are_safe local address found at_home =
+          cc only (met_is_named [] are_safe local address found at_home).1
+
+      pub spares_assignment : {graph : Graph} (rvalue : Mir.Rvalue)
+          → Fits viewed graph pass
+          → reads_are_closed viewed.plan.is_open (Mir.assign target.local rvalue) ≡ true
+          → Spares pass target (Mir.assign target.local rvalue) (loans_in pass)
+          → IsClear viewed target.local ⊎ IsInPlace viewed target.local rvalue
+      spares_assignment _ _ _ (beside are_safe) = inl (all_beside are_safe)
+      spares_assignment rvalue _ closed (copied source is_it starts) =
+          let same : rvalue ≡ Mir.operand (Mir.copy source) = cc only is_it in
+          let here : start_of it target + 0 ≡ start_of it target = omega only in
+          inr (
+            rw same (start_of it target, at_start,
+              rw here (seen_from source _ starts (grind_qf only (rw same at closed)))))
+      spares_assignment rvalue fits closed
+            (extracted source variant index offset start shape is_it
+              (ty, is_type, has_shape)
+              has_offset
+              (starts, is_start)) =
+          let same : rvalue ≡ Mir.extract (Mir.copy source) variant index = cc only is_it in
+          let is_shut = rw same at closed in
+          inr (
+            rw same (origin it target.base + start, offset,
+              seen_from source _ starts (grind_qf only is_shut),
+              is_field_offset fits target.local (Mir.copy source) ty shape variant index offset
+                is_shut is_type has_shape has_offset,
+              at_start ∙ ap some (omega only is_start)))
+      spares_assignment rvalue fits closed
+            (built ty variant fields shape is_it (written, is_type, has_shape) in_place are_safe) =
+          let same : rvalue ≡ Mir.construct ty variant (map operand_of fields) = cc only is_it in
+          let are_shut = rw same at closed in
+          let has : HasInPlace viewed target.local variant (map operand_of fields) = record {
+            each = λ index other found.
+                elim (in_place index other (field_at fields index other found)) [
+                  | inl safe ↦ inl (is_clear_of other safe)
+                  | inr (offset, has_offset, starts) ↦
+                      let first : 0 + index ≡ index = omega only in
+                      let sum : start_of it target + offset
+                          ≡ origin it target.base + (target.start + offset) =
+                        omega only in
+                      inr (offset,
+                        is_field_offset fits target.local (Mir.copy target.local) written shape
+                          variant index offset
+                          (rw at_spot (rw (is_in_use it target.base target.start).1 refl)) is_type
+                          has_shape (rw first at has_offset),
+                        (start_of it target, at_start,
+                        rw sum (
+                          seen_from other _ starts
+                            (closed_at viewed.plan.is_open _ index other are_shut found))))
+                ];
+            are_fields = λ other address found at_home.
+                let (index, named) = met_is_named fields are_safe other address found at_home in
+                (index, get_elem?-map operand_of fields index _ named);
+          } in
+          inr (rw same has)
+
+    -- ### A spare local that passes
+
+    mod _ (spot : Spot) (is_spot : IsSpot (fixed pass) spot)
+        (passes : sight.is_passed spot.local ≡ true) where
+      pub stays_shared : home spot.local ≡ shared (start_of it spot)
+      stays_shared = rw ((over.are_spots spot is_spot).0, passes) refl
+
+      as_planned : (address : ℕ)
+          → is_spot_of viewed spot.local address ≡ true
+          → is_spot_of it spot.local address ≡ true
+      as_planned _ is_in = rw (over.are_spots spot is_spot).0 (rw stays_shared at is_in)
+
+      pub may_fill :
+          MayTake pass spot
+          → (scope.owned ≡ owned_in pass.owned) × (scope.depth ≡ pass.out.depth)
+          → AreSafe pass spot [] (loans_in pass)
+          → (lent : Loans) → MayFill viewed (lending scope lent) spot.local (start_of it spot)
+      may_fill (writable, misses) (owned, level) are_safe _ =
+          let (_, sizes, lies) = over.are_spots spot is_spot in
+          record {
+            home = written_home it spot;
+            is_writable =
+                may_write it pass.zone spot.local spot.base spot.start (rw (← sizes.0) lies)
+                  writable;
+            is_kept = λ within address is_in.
+                is_kept_at scope spot address is_spot misses owned (rw (← level) within)
+                  (as_planned address is_in);
+            is_clear = λ local address found is_in.
+                let there = is_read local address found in
+                let inside = in_spot spot address is_spot (as_planned address is_in) in
+                let (loan, listed, same) = loan_found _ local there.is_held in
+                elim (are_safe loan listed) [
+                  | inl safe ↦ elim (safe there.spot there.is_spot (there.is_local ∙ sym same)) [
+                    | inl is_it ↦ false≢true (rw (← same, is_it, stays_shared) at there.is_seen)
+                    | inr (inl differ) ↦
+                        sides_are_apart it {zone = pass.zone} spot.base there.spot.base spot.start
+                          there.spot.start _ _ address differ lies
+                          (over.are_spots there.spot there.is_spot).2 inside
+                          (grind_qf only there.is_inside)
+                    | inr (inr (side, apart)) ↦
+                        grind_qf only (apart, rw side at there.is_inside, inside)
+                  ]
+                  | inr named ↦ cc only named.1
+                ];
+          }
+
+      pub passed_apart : (other : Spot)
+          → IsSpot (fixed pass) other
+          → sight.is_passed other.local ≡ true
+          → AreApart spot other
+          → (address : ℕ) → is_spot_of viewed other.local address ≡ true
+          → ¬ (is_spot_of viewed spot.local address ≡ true)
+      passed_apart other is_other also apart address there here =
+          let planned = (over.are_spots other is_other).0 in
+          spots_are_apart spot other address (is_spot, is_other) apart (as_planned address here)
+            (rw planned (rw (planned, also) at there))

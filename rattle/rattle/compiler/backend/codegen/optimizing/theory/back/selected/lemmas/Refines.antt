@@ -1,0 +1,497 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Selection keeps a function's meaning: one walk over a run of Mid, by the rules that `Selected`
+-- holds.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.mid.specs.Graph use
+    Code as MidCode, End as MidEnd, Graph as MidGraph, Line, branch, jump, plain, return,
+    stuck as MidStuck, switch
+from Rattle.mid.specs.Lemmas.Pauses use at_lines
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Effect, Regs as Words, effect, havoc, nothing, set, write
+from Rattle.mid.types use Inst as MidInst
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Lemmas.Facts use past-floats
+from Rattle.selected.specs.Selected use
+    After, Choice, Closes, Joins, Jumps, Live, Past, Runs, Selected, Stands, Walk, begun, both,
+    called, calls as passes, closes, did, lead, line, lost, next, stored, wrote
+from Rattle.wide_low.specs.Graph use Code, End, Graph, jmp
+use Rattle.wide_low.specs.Meaning as Low
+from Rattle.wide_low.specs.Meaning use
+    Regs, above, core, from_core, get, holds_bits, put, put_both, state, step
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Calls use Calls
+from Rattle.wide_run.specs.Lemmas.Lagging use
+    Goal, Lags, Lags-refines-given, MayPause, Phase, Replies, calls, goes, has_lines, moves,
+    only_at_lines, returns, stands_still
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Fresh, Fun, Junk, Mem, RefinesOn, call, go, grant,
+    refill, ret as back, stuck
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use Core
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {O C : Type 0} {τ : Target O C} (π : ℕ → Places) (L : Graph τ) (X : Calls)
+    (Q : Goal (Low.State τ)) where
+  run_op : (op : O) (ls : List (Inst O)) (t : Regs τ) (m : Mem) (P : Regs τ → Mem → Type 0)
+      → Runs (Inst.Op op ∷ ls) t m P
+      → (c : Core τ.isa) × (perform (τ.meaning op) (core t m) ≡ some c)
+        × Runs ls (from_core t c) (refill m c.mem m.world) P
+  unfolding Runs
+  run_op op ls t m P r = by (perform (τ.meaning op) (core t m)) refl r
+    where
+      by : (o : Option (Core τ.isa))
+          → perform (τ.meaning op) (core t m) ≡ o
+          → elim o as (λ (x : Option (Core τ.isa)). Type 0) [
+            | none ↦ ⊥
+            | some c ↦ Runs ls (from_core t c) (refill m c.mem m.world) P
+          ]
+          → (c : Core τ.isa) × (perform (τ.meaning op) (core t m) ≡ some c)
+            × Runs ls (from_core t c) (refill m c.mem m.world) P
+      by none e r = absurd r
+      by (some c) e r = (c, e, r)
+
+  step_op :
+      (op : O) (ls : List (Inst O)) (e : End C) (t : Regs τ) (first : ℕ → ℕ) (m : Mem)
+      (c : Core τ.isa)
+      → perform (τ.meaning op) (core t m) ≡ some c
+      → step π L (Inst.Op op ∷ ls) e t first m
+        ≡ go (λ z. state (ls, e) (from_core t c) first) (refill m c.mem m.world)
+  unfolding step
+  step_op op ls e t first m c q =
+      ap
+        (λ (o : Option (Core τ.isa)). elim o as (λ (x : Option (Core τ.isa)). Act (Low.State τ)) [
+          | none ↦ stuck
+          | some d ↦ go (λ z. state (ls, e) (from_core t d) first) (refill m d.mem m.world)
+        ])
+        q
+
+  -- lines that run, and then whatever follows them
+  pub Runs-then :
+      {phase : Phase} (code rest : List (Inst O)) (e : End C) (t : Regs τ) (first : ℕ → ℕ) (m : Mem)
+      (P : Regs τ → Mem → Type 0)
+      → Runs code t m P
+      → ((t' : Regs τ) (m' : Mem)
+          → P t' m'
+          → Replies X (Low.meaning π L) Q phase (state (rest, e) t' first) m')
+      → Replies X (Low.meaning π L) Q phase (state (code ++ rest, e) t first) m
+  unfolding Runs step
+  Runs-then [] rest e t first m P r k = k t m r
+  Runs-then (Inst.Nop ∷ ls) rest e t first m P r k =
+      goes (λ z. state (ls ++ rest, e) t first) m refl λ z. Runs-then ls rest e t first m P r k
+  Runs-then (Inst.Op op ∷ ls) rest e t first m P r k =
+      let u = run_op op ls t m P r in
+      goes {s = state (Inst.Op op ∷ (ls ++ rest), e) t first} {m = m}
+        (λ z. state (ls ++ rest, e) (from_core t u.0) first) (refill m u.0.mem m.world)
+        (step_op op (ls ++ rest) e t first m u.0 u.1) λ z. Runs-then ls rest e _ first _ P u.2 k
+  Runs-then (Inst.Move d s ∷ ls) rest e t first m P r k =
+      goes {s = state (Inst.Move d s ∷ (ls ++ rest), e) t first} {m = m}
+        (λ z. state (ls ++ rest, e) (put_both t d (get t s) (above t s)) first) m
+        (rw (true_of_Passes (eqb (holds_bits d) (holds_bits s)) r.0))
+        λ z. Runs-then ls rest e _ first m P r.1 k
+  Runs-then (Inst.Call g ∷ ls) rest e t first m P r k = absurd r
+  Runs-then (Inst.Havoc d ∷ ls) rest e t first m P r k =
+      goes (λ z. state (ls ++ rest, e) (put_both t d (z 0 % 2 ^ holds_bits d) (z 1)) first) m refl
+        λ z. Runs-then ls rest e _ first m P (r z) k
+  Runs-then (Inst.Address d at ∷ ls) rest e t first m P r k =
+      goes (λ z. state (ls ++ rest, e) (put t (Loc.Gpr d) (m.space.symbol at % 2 ^ 64)) first) m
+        refl λ z. Runs-then ls rest e _ first m P r k
+
+  -- and then the end
+  pub Runs-close :
+      {phase : Phase} (code : List (Inst O)) (e : End C) (t : Regs τ) (first : ℕ → ℕ) (m : Mem)
+      (P : Regs τ → Mem → Type 0)
+      → Runs code t m P
+      → ((t' : Regs τ) (m' : Mem)
+          → P t' m'
+          → Replies X (Low.meaning π L) Q phase (state ([], e) t' first) m')
+      → Replies X (Low.meaning π L) Q phase (state (code, e) t first) m
+  Runs-close code e t first m P r k = rw (append-nil code) at (Runs-then code [] e t first m P r k)
+
+mod _ {O C : Type 0} {τ : Target O C} where
+  low_jump :
+      (π : ℕ → Places) (L : Graph τ) (l : ℕ) (t : Regs τ) (first : ℕ → ℕ) (m : Mem) (c : Code O C)
+      → get_elem? L.blocks l ≡ some c
+      → step π L [] (jmp l) t first m ≡ go (λ z. state c t first) m
+  unfolding step Low.finish
+  low_jump π L l t first m c q =
+      ap
+        (λ (o : Option (Code O C)). elim o as (λ (x : Option (Code O C)). Act (Low.State τ)) [
+          | none ↦ stuck
+          | some d ↦ go (λ z. state d t first) m
+        ])
+        q
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} where
+  lead_after : (κ : Choice χ) (l : ℕ) → 0 < l → lead κ l ≡ []
+  lead_after κ zero p = absurd omega
+  lead_after κ (suc l) p = refl
+
+-- ---- the walk
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (π : ℕ → Places) (G : MidGraph) (L : Graph τ)
+    (s : Selected χ π G L) where
+  abbrev κ : Choice χ
+  κ = s.choice
+
+  -- within a block
+  abbrev Inside : Mid.State → Low.State τ → Mem → Type 0
+  Inside u v m =
+      (past : List Line) × (live : Live) × Past χ.floats u.area past u.regs m
+      × Stands π G L κ live u.regs u.area m v.regs v.first
+      × Walk π G L κ u.end v.end past live u.lines v.lines
+
+  -- where a call starts, before the jump to block 0
+  abbrev Opening : Mid.State → Low.State τ → Mem → Type 0
+  Opening u v m =
+      (m.space.floats ≡ χ.floats)
+      × (u.lines ≡ [])
+      × (u.end ≡ jump 0)
+      × (v.lines ≡ [])
+      × (v.end ≡ jmp 0)
+      × Runs κ.enter v.regs m
+          λ t m'. (m' ≡ m) × Stands π G L κ (κ.start 0) u.regs u.area m' t v.first
+
+  abbrev Related : Mid.State → Low.State τ → Mem → Type 0
+  Related u v m = Inside u v m ⊎ Opening u v m
+
+  -- Mid has run the first of two lines that Low runs as one, so Mid's memory is m and Low's is
+  -- still n
+  abbrev Halfway : Mid.State → Mem → Low.State τ → Mem → Type 0
+  Halfway u m v n =
+      (past : List Line) × (after : Live) × (j : MidInst) × (ls : List Line) × (code rest : List
+        (Inst O))
+      × (u.lines ≡ plain j ∷ ls)
+      × (v.lines ≡ code ++ rest)
+      × Past χ.floats u.area past u.regs m
+      × ((e : Effect)
+          → effect u.area u.regs m j ≡ some e
+          → Runs code v.regs n (After π G L κ after u.regs u.area m e v.first))
+      × Walk π G L κ u.end v.end (plain j ∷ past) after ls rest
+
+  abbrev Trailing : Mid.State → Mem → Low.State τ → Mem → Type 0
+  Trailing u m v n = ((n ≡ m) × Related u v m) ⊎ Halfway u m v n
+
+  mod _ (X : Calls) (Q : Goal (Low.State τ)) (may_stop : Bool) where
+    abbrev F : Fun
+    F = Low.meaning π L
+
+    -- what each step of Mid asks of Low
+    abbrev Reply : Act Mid.State → Mem → Low.State τ → Mem → Type 0
+    Reply stuck m v n = Unit {0}
+    Reply (go k m') m v n =
+        ((z : Junk) (v' : Low.State τ) (n' : Mem)
+          → Trailing (k z) m' v' n'
+          → Replies X F Q (Phase.before true) v' n')
+        → Replies X F Q (Phase.before may_stop) v n
+    Reply (call g ws k) m v n =
+        (need : X.Need g ws m)
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (v' : Low.State τ) (n' : Mem)
+            → AreWords rs
+            → AreBytes at
+            → X.Gives g ws m need rs at w
+            → Trailing (k rs z) (refill m at w) v' n'
+            → Replies X F Q (Phase.answered rs at w) v' n')
+        → Replies X F Q (Phase.before may_stop) v n
+    Reply (back rs) m v n = Q.Returned rs m → Replies X F Q (Phase.before may_stop) v n
+
+    -- a line of Mid that is not a call
+    -- Low's lines run from the memory n, which is Mid's m where the line stands alone
+    Line-Reply :
+        ⦃may : MayPause true may_stop⦄ {past : List Line} {after : Live} {i : MidInst}
+        {ls : List Line} (code rest : List (Inst O)) {e : MidEnd} {e' : End C} (area : ℕ)
+        (ρ : Words) (m n : Mem) (t : Regs τ) (first : ℕ → ℕ)
+        → ((x : Effect)
+            → effect area ρ m i ≡ some x
+            → Runs code t n (After π G L κ after ρ area m x first))
+        → Walk π G L κ e e' (plain i ∷ past) after ls rest
+        → Past χ.floats area past ρ m
+        → (o : Option Effect) → effect area ρ m i ≡ o
+        → Reply (Mid.apply (ls, e) ρ area m o) m (state (code ++ rest, e') t first) n
+    Line-Reply code rest area ρ m n t first b w p none q = tt
+    Line-Reply code rest {e} {e'} area ρ m n t first b w p (some nothing) q = λ next.
+        Runs-then π L X Q code rest e' t first n _ (b nothing q) λ t' m' a.
+          stands_still (next (λ z. 0) _ _ (inl (a.0, inl (_, _, did p q, rw a.0 at a.1, w))))
+    Line-Reply code rest {e} {e'} area ρ m n t first b w p (some (set d x)) q = λ next.
+        Runs-then π L X Q code rest e' t first n _ (b (set d x) q) λ t' m' a.
+          stands_still (next (λ z. 0) _ _ (inl (a.0, inl (_, _, wrote d x p q, rw a.0 at a.1, w))))
+    Line-Reply {ls = ls} code rest {e} {e'} area ρ m n t first b w p (some (havoc d)) q = λ next.
+        Runs-then π L X Q code rest e' t first n _ (b (havoc d) q) λ t' m' a.
+          let inside : Related (Mid.state (ls, e) (update ρ d a.1) area) (state (rest, e') t' first)
+              m =
+            inl (_, _, lost d a.1 p q a.2, rw a.0 at a.3, w) in
+          stands_still (next (λ z. a.1) _ _ (inl (a.0, rw (mod-eq_of_lt a.2) inside)))
+    Line-Reply code rest {e} {e'} area ρ m n t first b w p (some (write x)) q = λ next.
+        Runs-then π L X Q code rest e' t first n _ (b (write x) q) λ t' m' a.
+          stands_still (next (λ z. 0) _ _ (inl (a.0, inl (_, _, stored p q, rw a.0 at a.1, w))))
+
+    -- the first of two lines that Low runs as one: Low waits
+    both_Reply :
+        ⦃may : MayPause true may_stop⦄ {past : List Line} {live after : Live} {i j : MidInst}
+        {ls : List Line} (code rest : List (Inst O)) {e : MidEnd} {e' : End C} (area : ℕ)
+        (ρ : Words) (m : Mem) (t : Regs τ) (first : ℕ → ℕ)
+        → Joins π G L κ past live i j code after
+        → Walk π G L κ e e' (plain j ∷ plain i ∷ past) after ls rest
+        → Past χ.floats area past ρ m
+        → Stands π G L κ live ρ area m t first
+        → (o : Option Effect) → effect area ρ m i ≡ o
+        → Reply (Mid.apply (plain j ∷ ls, e) ρ area m o) m (state (code ++ rest, e') t first) m
+    both_Reply code rest area ρ m t first b w p st none q = tt
+    both_Reply {past} {live} {after} {i} {j} {ls} code rest area ρ m t first b w p st (some nothing)
+          q =
+        λ next. stands_still (
+          next (λ z. 0) _ _
+            (inr (plain i ∷ past, after, j, ls, code, rest, refl, refl, did p q,
+              b area ρ m t first p st nothing q, w)))
+    both_Reply {past} {live} {after} {i} {j} {ls} code rest area ρ m t first b w p st
+          (some (set d x)) q =
+        λ next. stands_still (
+          next (λ z. 0) _ _
+            (inr (plain i ∷ past, after, j, ls, code, rest, refl, refl, wrote d x p q,
+              b area ρ m t first p st (set d x) q, w)))
+    both_Reply code rest area ρ m t first b w p st (some (havoc d)) q =
+        absurd (b area ρ m t first p st (havoc d) q)
+    both_Reply {past} {live} {after} {i} {j} {ls} code rest area ρ m t first b w p st
+          (some (write x)) q =
+        λ next. stands_still (
+          next (λ z. 0) _ _
+            (inr (plain i ∷ past, after, j, ls, code, rest, refl, refl, stored p q,
+              b area ρ m t first p st (write x) q, w)))
+
+    -- a call, when the two sides have come to the same words and memory
+    run_call :
+        (v : Low.State τ) (g : ℕ) (ws ws' : List ℕ) (k : List ℕ → Junk → Low.State τ) (m m₁ : Mem)
+        → m₁ ≡ m
+        → ws' ≡ ws
+        → (need : X.Need g ws m) → F.act v m₁ ≡ call g ws' k
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk)
+            → AreWords rs
+            → AreBytes at
+            → X.Gives g ws m need rs at w
+            → Replies X F Q (Phase.answered rs at w) (k rs z) (refill m at w))
+        → Replies X F Q (Phase.before may_stop) v m₁
+    run_call v g ws ws' k m m₁ e f need a next =
+        subst (λ (n : Mem). F.act v n ≡ call g ws' k → Replies X F Q (Phase.before may_stop) v n)
+          (sym e)
+          (subst
+            (λ (y : List ℕ). F.act v m ≡ call g y k → Replies X F Q (Phase.before may_stop) v m)
+            (sym f) λ b. calls g ws k b need next)
+          a
+
+    -- the block that an end goes to
+    landing : (l : ℕ) (c : MidCode) (ρ : Words) (area : ℕ) (m : Mem) (v : Low.State τ)
+        → m.space.floats ≡ χ.floats
+        → 0 < l
+        → Passes (κ.reached l)
+        → get_elem? G.blocks l ≡ some c
+        → get_elem? L.blocks l ≡ some (v.lines, v.end)
+        → Stands π G L κ (κ.start l) ρ area m v.regs v.first
+        → Related (Mid.state c ρ area) v m
+    landing l c ρ area m v is p r q k st =
+        let b = s.blocks l c r q in
+        let same : ◌≡◌ {A = List (Inst O) × End C} (v.lines, v.end) (lead κ l ++ b.0, b.1) =
+          some-injective _ _ (sym k ∙ b.2) in
+        let lines : v.lines ≡ b.0 =
+          ap (λ (x : List (Inst O) × End C). x.0) same
+          ∙ ap (λ (x : List (Inst O)). x ++ b.0) (lead_after κ l p) in
+        let end : v.end ≡ b.1 = ap (λ (x : List (Inst O) × End C). x.1) same in
+        inl ([], κ.start l, begun ρ m is, st, rw (lines, end) b.3)
+
+    -- Mid goes to a block, or is stuck
+    at_block :
+        (code : List (Inst O)) (e : MidEnd) (e' : End C) (area : ℕ) (ρ : Words) (m : Mem)
+        (t : Regs τ) (first : ℕ → ℕ) (l : ℕ)
+        → m.space.floats ≡ χ.floats
+        → next e ρ ≡ some l
+        → Jumps π G L κ e code e' ρ area m t first
+        → (b : Option MidCode) → get_elem? G.blocks l ≡ b
+        → Reply
+            (elim b as (λ (x : Option MidCode). Act Mid.State) [
+              | none ↦ stuck
+              | some c ↦ go (λ z. Mid.state c ρ area) m
+            ])
+            m
+            (state (code, e') t first)
+            m
+    unfolding step
+    at_block code e e' area ρ m t first l is n j none q = tt
+    at_block code e e' area ρ m t first l is n j (some c) q = λ onward.
+        Runs-close π L X Q code e' t first m _ (j l c n q) λ t' m' a.
+          let g = a.1 in
+          moves {s = state ([], e') t' first} {m = m'} g.2 m' g.3 λ z.
+            onward (λ n. 0) (g.2 z) m'
+              (inl (a.0,
+                landing l c ρ area m (g.2 z) is g.0 g.1 q (g.4 z).0 (
+                  subst
+                    (λ (x : Mem). Stands π G L κ (κ.start l) ρ area x (g.2 z).regs (g.2 z).first)
+                    a.0 (g.4 z).1)))
+
+    to_block :
+        (code : List (Inst O)) (e : MidEnd) (e' : End C) (area : ℕ) (ρ : Words) (m : Mem)
+        (t : Regs τ) (first : ℕ → ℕ)
+        → m.space.floats ≡ χ.floats
+        → Jumps π G L κ e code e' ρ area m t first
+        → (o : Option ℕ) → next e ρ ≡ o
+        → Reply (Mid.goto G ρ area m o) m (state (code, e') t first) m
+    to_block code e e' area ρ m t first is j none n = tt
+    to_block code e e' area ρ m t first is j (some l) n =
+        at_block code e e' area ρ m t first l is n j (get_elem? G.blocks l) refl
+
+    closing :
+        (e : MidEnd) (code : List (Inst O)) (e' : End C) (area : ℕ) (ρ : Words) (m : Mem)
+        (t : Regs τ) (first : ℕ → ℕ)
+        → m.space.floats ≡ χ.floats
+        → Closes π G L κ e code e' ρ area m t first
+        → Reply (Mid.finish G e ρ area m) m (state (code, e') t first) m
+    unfolding Mid.finish step
+    closing (jump l) code e' area ρ m t first is c =
+        to_block code (jump l) e' area ρ m t first is c (some l) refl
+    closing (branch b x y) code e' area ρ m t first is c =
+        to_block code (branch b x y) e' area ρ m t first is c _ refl
+    closing (switch r cases o) code e' area ρ m t first is c =
+        to_block code (switch r cases o) e' area ρ m t first is c _ refl
+    closing (return values) code e' area ρ m t first is c = λ q.
+        Runs-close π L X Q code e' t first m _ c λ t' m' a.
+          returns {s = state ([], e') t' first} {m = m'} (map (Mid.operand ρ) values) a.1
+            (subst (λ (x : Mem). Q.Returned (map (Mid.operand ρ) values) x) (sym a.0) q)
+    closing MidStuck code e' area ρ m t first is c = tt
+
+    advance :
+        {past : List Line} {live : Live} {ls : List Line} {code : List (Inst O)} {e : MidEnd}
+        {e' : End C} ⦃may : MayPause (has_lines ls) may_stop⦄
+        → Walk π G L κ e e' past live ls code
+        → (area : ℕ) (ρ : Words) (m : Mem) (t : Regs τ) (first : ℕ → ℕ)
+        → Past χ.floats area past ρ m
+        → Stands π G L κ live ρ area m t first
+        → Reply (Mid.step G ls e ρ area m) m (state (code, e') t first) m
+    unfolding Mid.step step
+    advance (line {i = i} code rest b w) area ρ m t first p st =
+        Line-Reply code rest area ρ m m t first (b area ρ m t first p st) w p (effect area ρ m i)
+          refl
+    advance (both {i = i} code rest b w) area ρ m t first p st =
+        both_Reply code rest area ρ m t first b w p st (effect area ρ m i) refl
+    advance {e' = e'} (passes {g = g} {args = args} {results = results} before later rest h w) area
+          ρ m t first p st =
+        λ need onward.
+          Runs-then π L X Q before (Inst.Call g ∷ (later ++ rest)) e' t first m _
+            (h area ρ m t first p st)
+            λ t₁ m₁ a.
+              run_call (state (Inst.Call g ∷ (later ++ rest), e') t₁ first) g.id _ _
+                (λ ws z.
+                  state (later ++ rest, e')
+                    (Low.receive_all (Low.after_call (π g.id) t₁ z) (π g.id).results ws) first)
+                m m₁ a.0 a.1 need refl
+                λ rs at world z words bytes gives.
+                  Runs-then π L X Q later rest e' _ first _ _ (a.2 rs at world z words bytes)
+                    λ t₂ m₂ c. onward rs at world z _ _ words bytes gives (
+                      inl
+                        (c.0, inl (_, _, called g.id args results rs at world p, rw c.0 at c.1, w)))
+    advance {e = e} {e' = e'} (closes {code = code} h) area ρ m t first p st =
+        closing e code e' area ρ m t first (past-floats p) (h area ρ m t first p st)
+
+    -- from the start of a call to the lines of block 0
+    opening : (ρ : Words) (area : ℕ) (m : Mem) (v : Low.State τ)
+        → m.space.floats ≡ χ.floats
+        → v.lines ≡ []
+        → v.end ≡ jmp 0
+        → Runs κ.enter v.regs m (λ t m'. (m' ≡ m) × Stands π G L κ (κ.start 0) ρ area m' t v.first)
+        → (b : Option MidCode) → get_elem? G.blocks 0 ≡ b
+        → Reply
+            (elim b as (λ (x : Option MidCode). Act Mid.State) [
+              | none ↦ stuck
+              | some c ↦ go (λ z. Mid.state c ρ area) m
+            ])
+            m v m
+    opening ρ area m v is e f r none q = tt
+    opening ρ area m v is e f r (some c) q = λ onward.
+        let b = s.blocks 0 c s.first q in
+        moves {s = v} {m = m} (λ z. state (κ.enter ++ b.0, b.1) v.regs v.first) m
+          (subst
+            (λ (y : List (Inst O)).
+              step π L y v.end v.regs v.first m
+              ≡ go (λ z. state (κ.enter ++ b.0, b.1) v.regs v.first) m)
+            (sym e)
+            (subst
+              (λ (y : End C).
+                step π L [] y v.regs v.first m
+                ≡ go (λ z. state (κ.enter ++ b.0, b.1) v.regs v.first) m)
+              (sym f) (low_jump π L 0 v.regs v.first m _ b.2)))
+          λ z. Runs-then π L X Q κ.enter b.0 b.1 v.regs v.first m _ r λ t' m' a.
+            onward (λ n. 0) _ _ (inl (a.0, inl ([], κ.start 0, begun ρ m is, rw a.0 at a.1, b.3)))
+
+    reply :
+        (u : Mid.State) ⦃may : MayPause (has_lines u.lines) may_stop⦄ (v : Low.State τ) (m : Mem)
+        → Related u v m
+        → Reply ((Mid.meaning G).act u m) m v m
+    unfolding Mid.step Mid.finish
+    reply u v m (inl c) = advance c.4 u.area u.regs m v.regs v.first c.2 c.3
+    reply u v m (inr c) =
+        rw (c.1, c.2) (opening u.regs u.area m v c.0 c.3 c.4 c.5 (get_elem? G.blocks 0) refl)
+
+    -- the second of the two lines
+    second :
+        (u : Mid.State) ⦃may : MayPause (has_lines u.lines) may_stop⦄ (v : Low.State τ) (m n : Mem)
+        → Halfway u m v n
+        → Reply ((Mid.meaning G).act u m) m v n
+    unfolding Mid.step
+    second u ⦃may⦄ v m n c =
+        rw (c.6, c.7)
+          (Line-Reply ⦃may = record { allows = λ _. may.allows (ap has_lines c.6) }⦄ c.4 c.5 u.area
+            u.regs m n v.regs v.first c.9 c.10 c.8 (effect u.area u.regs m c.2) refl)
+
+    trailing :
+        (u : Mid.State) ⦃may : MayPause (has_lines u.lines) may_stop⦄ (v : Low.State τ) (m n : Mem)
+        → Trailing u m v n
+        → Reply ((Mid.meaning G).act u m) m v n
+    trailing u v m n (inl c) = rw c.0 (reply u v m c.1)
+    trailing u v m n (inr c) = second u v m n c
+
+  mod _ (X : Calls) (Q : Goal (Low.State τ)) where
+    lags : Lags (Mid.meaning G) (Low.meaning π L) (at_lines G) Trailing X Q
+    lags = record {
+      on_go = λ u m m' v n k r e onward _.
+          subst (λ (a : Act Mid.State). Reply X Q (has_lines u.lines) a m v n) e
+            (trailing X Q _ u ⦃may = only_at_lines⦄ v m n r) onward;
+      on_call = λ u m v n g ws k r e need onward.
+          subst (λ (a : Act Mid.State). Reply X Q (has_lines u.lines) a m v n) e
+            (trailing X Q _ u ⦃may = only_at_lines⦄ v m n r) need onward;
+      on_ret = λ u m v n rs r e q.
+          subst (λ (a : Act Mid.State). Reply X Q (has_lines u.lines) a m v n) e
+            (trailing X Q _ u ⦃may = only_at_lines⦄ v m n r) q;
+    }
+
+  starts : (base : ℕ) (ws : List ℕ) (m : Mem) (at : Bytes) (y : Junk)
+      → m.space.floats ≡ χ.floats
+      → AreWords ws
+      → Fresh m base G.area at
+      → (z : Junk) × Related
+          ((Mid.meaning G).enter base ws z)
+          ((Low.meaning π L).enter base ws y)
+          (grant m base G.area at)
+  starts base ws m at y is words fresh =
+      let fit : base < 2 ^ 64 = omega fresh.below in
+      let e = s.entry base ws (grant m base G.area at) y fit words fresh.bytes in
+      (e.0, inr (is, refl, refl, refl, refl, e.1))
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} where
+  pub Selected-refines : (π : ℕ → Places) (G : MidGraph) (L : Graph τ)
+      → Selected χ π G L
+      → RefinesOn χ.floats (Mid.meaning G) (Low.meaning π L)
+  unfolding RefinesOn
+  Selected-refines π G L s =
+      Lags-refines-given (Mid.meaning G) (Low.meaning π L) (at_lines G) (Trailing π G L s)
+        (λ X _. lags π G L s X) (λ m. m.space.floats ≡ χ.floats) s.area
+        λ base ws m at y is words fresh.
+          let p = starts π G L s base ws m at y is words fresh in (p.0, inl (refl, p.1))

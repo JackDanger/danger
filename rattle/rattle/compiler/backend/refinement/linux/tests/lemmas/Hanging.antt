@@ -1,0 +1,248 @@
+-- A claim to end has to name each call that it needs to return.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.linux.specs.Claim use MeetsClaim, RunsWell
+from Rattle.linux.specs.Executable use MayGrant, Process, may_act, outside, snapshot
+from Rattle.linux.specs.Lemmas.AnyWorld use IsPassive, in_any_world, other_calls
+from Rattle.linux.specs.Lemmas.Follows.Stages use HasHeard, still_has_heard
+from Rattle.linux.specs.Lemmas.Placement use usually_runs_well
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, all_turns, elf_with, host, host_exists, in_world, later, launch, loaded, main_thread,
+    no_subscription, plain_host, proceed, starts
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, when_loaded
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count, is_named
+from RattleGuarantees.Guarantee use Assumptions, Claim, usual_assumptions
+from RattleLanguage.Syntax use FunctionId
+use X86.Base.Lts
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Memory-ordered
+from X86.Machine.Memory use processor
+from X86.Proofs.Basics use and_left, and_right
+from X86.Std.List use drop
+from X86User.Abi.Elf use File
+from X86User.Linux.Kernel use linux
+from X86User.Machine.Properties use Closed-blocked, Reachable, Run, Run-Fair
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev assuming : (name : String) → Assumptions
+assuming wanted = record usual_assumptions { returns = λ name _. is_named wanted name }
+
+abbrev total : Claim {0, 0} → Assumptions → Claim {0, 0}
+total claim assumed = record claim { total = some assumed }
+
+abbrev any_call : HangingCalls
+any_call _ _ = true
+
+-- ## A fair run that waits forever
+
+-- read(0, rsp, 2); exit_group(0)
+abbrev reader : File
+reader = elf_with [ 0x48, 0x89, 0xe6, 0xb2, 2, 0x0f, 0x05, 0xb8, 231, 0, 0, 0, 0x0f, 0x05 ]
+
+abbrev is_none : {A : Type 0} → Option A → Bool
+is_none none = true
+is_none _ = false
+
+when_none : {A : Type 0} (it : Option A) → is_none it ≡ true → it ≡ none
+when_none none _ = refl
+when_none (some _) never = absurd (false≢true never)
+
+abbrev runs_for : (steps : ℕ) → Process → Bool
+runs_for zero _ = true
+runs_for (suc steps) now = is_none now.status && runs_for steps (later now 1)
+
+one_later : (now : Process) (time : ℕ) → later (later now 1) time ≡ later now (suc time)
+one_later _ zero = refl
+one_later now (suc time) = ap (proceed false main_thread) (one_later now time)
+
+still_runs : (steps time : ℕ) (now : Process)
+    → time < steps
+    → runs_for steps now ≡ true
+    → (later now time).status ≡ none
+still_runs zero _ _ never _ = absurd (omega only never)
+still_runs (suc _) zero now _ runs = when_none _ (and_left (is_none now.status) _ runs)
+still_runs (suc steps) (suc time) now less runs =
+    ap (λ (it : Process). it.status) (sym (one_later now time))
+    ∙ still_runs steps time (later now 1) (omega only less) (and_right (is_none now.status) _ runs)
+
+abbrev Drains : (slot : ℕ) (before after : Process) → Type 0
+Drains slot before after =
+    Memory-ordered after.mem (processor slot) ≡ drop 1 (Memory-ordered before.mem (processor slot))
+
+abbrev IsBlocked : HangingCalls → (slot : ℕ) → Process → Type 0
+IsBlocked may_hang slot now = Closed-blocked linux (outside may_hang) now slot ≡ true
+
+abbrev last_of : Machine → Process
+last_of first = later (in_world first) 40
+
+record Rests (first : Machine) : Type 0 where
+  runs : runs_for 41 (in_world first) ≡ true
+  stays : later (last_of first) 1 ≡ last_of first
+  has_no_stores : (slot : ℕ) → Memory-ordered (last_of first).mem (processor slot) ≡ []
+
+does_rest : WhenLoaded (loaded reader) Rests
+unfolding x86_user-specs-Proofs-Unfold-all proceed Memory-ordered
+does_rest = record {
+  runs = refl;
+  stays = refl;
+  has_no_stores = elim [ zero ↦ refl | suc _ ↦ refl ];
+}
+
+abbrev Waits : HangingCalls → Machine → Type 0
+Waits may_hang first = (slot : ℕ) → IsBlocked may_hang slot (last_of first)
+
+waits_if_any_may : WhenLoaded (loaded reader) (Waits any_call)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+waits_if_any_may = elim [ zero ↦ refl | suc _ ↦ refl ]
+
+waits_if_writes_return : WhenLoaded (loaded reader) (Waits (other_calls (assuming "write")))
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+waits_if_writes_return = elim [ zero ↦ refl | suc _ ↦ refl ]
+
+-- So where `read` returns, waiting forever isn't fair.
+is_owed_a_reply :
+    WhenLoaded
+      (loaded reader)
+      λ first. ¬ (IsBlocked (other_calls (assuming "read")) main_thread (last_of first))
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+is_owed_a_reply = false≢true
+
+abbrev run : (may_hang : HangingCalls) (first : Machine)
+    → Run x86Isa host linux (outside may_hang) (in_world first)
+run may_hang first = all_turns false main_thread may_hang (in_world first)
+
+mod _ (first : Machine) (found : loaded reader ≡ some first) where
+  rests : Rests first
+  rests = subst (λ it. WhenLoaded it Rests) found does_rest
+
+  is_last : (time : ℕ) → 40 ≤ time → last_of first ≡ later (in_world first) time
+  is_last zero never = absurd (omega only never)
+  is_last (suc time) order =
+      let cases : (40 ≡ suc time) ⊎ (40 ≤ time) = omega only order in
+      elim cases [
+        | inl same ↦ ap (later (in_world first)) same
+        | inr past ↦ sym rests.stays ∙ ap (proceed false main_thread) (is_last time past)
+      ]
+
+  is_fair : (may_hang : HangingCalls) → Waits may_hang first → Run-Fair (run may_hang first)
+  is_fair may_hang waits =
+      let same = λ (now : ℕ). is_last (now + 40) omega in
+      let is_blocked = λ (slot now : ℕ). subst (IsBlocked may_hang slot) (same now) (waits slot) in
+      record {
+        runs = λ slot now. (now + 40, omega, inr (is_blocked slot now));
+        drains = λ slot now. (now + 40, omega,
+            subst (Drains slot (later (in_world first) (now + 40))) (is_last (now + 40 + 1) omega) (
+              subst (λ before. Drains slot before (last_of first)) (same now)
+                (rests.has_no_stores slot ∙ ap (drop 1) (sym (rests.has_no_stores slot)))));
+        moves = λ _ now. (now, omega, inr (inl refl));
+        delivers = λ slot now. (now + 40, omega, inr (inr (is_blocked slot now)));
+      }
+
+  is_endless : (time : ℕ) → (later (in_world first) time).status ≡ none
+  is_endless time =
+      let cases : (time < 41) ⊎ (40 ≤ time) = omega in
+      elim cases [
+        | inl less ↦ still_runs 41 time (in_world first) less rests.runs
+        | inr past ↦
+            ap (λ (now : Process). now.status) (sym (is_last time past))
+            ∙ still_runs 41 40 (in_world first) omega rests.runs
+      ]
+
+  abbrev counted : Assumptions → Process → ℕ
+  counted assumed now = count assumed.finitely_many (calls_of (snapshot now).trace)
+
+  settles : (assumed : Assumptions) (time : ℕ)
+      → 40 ≤ time
+      → counted assumed (later (in_world first) time) ≡ counted assumed (last_of first)
+  settles assumed time past = ap (counted assumed) (sym (is_last time past))
+
+-- ## What a claim rules out
+
+has_heard : (may_hang : HangingCalls) (first : Machine) {now : Process}
+    → Reachable x86Isa host linux (outside may_hang) (in_world first) now
+    → HasHeard no_subscription now
+has_heard _ _ Lts.Reachable.start = refl
+has_heard may_hang first (Lts.Reachable.step before last) =
+    still_has_heard no_subscription may_hang (has_heard may_hang first before) last
+
+mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) (claim : Claim {0, 0})
+    (is_plain : config.uses_avx512 ≡ false) where
+  abbrev ReaderEnds : Assumptions → Type 0
+  ReaderEnds assumed = MeetsClaim config program main (λ _. total claim assumed) reader
+
+  -- It has to end even if every call may hang.
+  naming_no_call_is_refused : ¬ (ReaderEnds usual_assumptions)
+  naming_no_call_is_refused meets =
+      let (first, found, waits) = when_loaded (loaded reader) (Waits any_call) waits_if_any_may in
+      let runs = usually_runs_well (
+        meets.runs plain_host launch any_call (in_world first) (host_exists is_plain)
+          (starts any_call first reader found)) in
+      runs.ends usual_assumptions refl (λ _ _ never. sym never) (run any_call first)
+        (is_fair first found any_call waits) 40 (settles first found usual_assumptions)
+        (is_endless first found)
+
+  -- This goes through `AnyWorld`, whose world needn't promise a reply to `read`.
+  naming_another_call_is_refused : ¬ (ReaderEnds (assuming "write"))
+  naming_another_call_is_refused meets =
+      let may_hang = other_calls (assuming "write") in
+      let (first, found, waits) =
+        when_loaded (loaded reader) (Waits may_hang) waits_if_writes_return in
+      let passive : IsPassive (outside may_hang) host launch (in_world first) = record {
+        only_allowed_acts = λ _ _ _ action reached moves.
+            ap (λ it. may_act it (some action)) (sym (has_heard may_hang first reached)) ∙ moves.0;
+        raises_only_sigpipe = λ _ _ _ _ _ replies. replies.0;
+        grants_no_late_thread = λ _ _ _ asked answer reached replies.
+            subst (λ it. MayGrant it asked answer) (has_heard may_hang first reached) replies.2;
+      } in
+      let runs =
+        in_any_world meets plain_host launch (in_world first) passive (host_exists is_plain)
+          (record {
+            machine = (starts may_hang first reader found).machine;
+            world = tt;
+            trace = refl;
+          }) in
+      runs.ends (assuming "write") refl (run may_hang first) (is_fair first found may_hang waits)
+        (0, λ _ _ _ _ _ promised. promised) 40 (settles first found (assuming "write"))
+        (is_endless first found)
+
+-- Where a `read` may hang, a claim that assumes otherwise adds nothing to one that isn't total.
+naming_it_says_nothing :
+    {source : Source} (claim : Claim {0, 0}) {host : UserConfig} {may_hang : HangingCalls}
+    {start : Process} (arguments : List ℕ)
+    → may_hang "read" arguments ≡ true
+    → RunsWell source (record claim { total = none }) host may_hang start linux
+    → RunsWell source (total claim (assuming "read")) host may_hang start linux
+naming_it_says_nothing _ arguments hangs runs = record {
+  is_defined = runs.is_defined;
+  keeps_to_subset = runs.keeps_to_subset;
+  has_rights = runs.has_rights;
+  waits_for_return = runs.waits_for_return;
+  follows_table = runs.follows_table;
+  keeps = λ now reached.
+      let it = runs.keeps now reached in
+      record {
+        has_not_crashed = it.has_not_crashed;
+        may_panic = it.may_panic;
+        always = it.always;
+        ensures = it.ensures;
+        limit = it.limit;
+      };
+  is_explained = runs.is_explained;
+  has_cause = runs.has_cause;
+  ends = λ assumed same grants.
+      let names_read : Option Assumptions → Bool = elim [
+        | some it ↦ it.returns "read" arguments
+        | none ↦ false
+      ] in
+      absurd (false≢true (sym (grants "read" arguments (ap names_read (sym same))) ∙ hangs));
+}

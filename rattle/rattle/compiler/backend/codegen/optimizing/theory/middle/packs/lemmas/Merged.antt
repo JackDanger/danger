@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Adding lines on words keeps what a function does.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lemmas.Words use bits_inside, power
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, address, assign, effect, havoc, meaning, nothing, operand, set, write
+from Rattle.mid.specs.Shape use Successor
+from Rattle.mid.types use Addr, Inst, Operand
+from Rattle.packs_theory.specs.Lemmas.Claims use
+    AllHold, after_again, after_call, after_line, after_word, at_start
+from Rattle.packs_theory.specs.Lemmas.Packed use bytes_after
+from Rattle.packs_theory.specs.Merged use
+    Event, Holds, Merged, Merges, Stands, done, makes, packed, same, scratch, stored, takes
+from Rattle.simplify_theory.specs.Blocks use Assert, From, Leaves, regs_after
+from Rattle.simplify_theory.specs.Carried use Low, Reads
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    Simulates-refines, end_returns, go_both, source_does, source_goes, step_both, step_call,
+    step_right
+from Rattle.simplify_theory.specs.Lemmas.Carried use next-Successor
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map, Same, same_effect, same_next, same_words
+from Rattle.simplify_theory.specs.Match use now
+from Rattle.simplify_theory.specs.Uses use All, end_inputs, inputs
+from Rattle.wide_run.specs.Run use AreBytes, Mem, store, ◌⊑◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Memory use store_bytes, update
+from RattleLemmas.Proofs.Memory use
+    store_bytes_inside, store_bytes_outside, update_other, update_same
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes
+from RattleLemmas.Words use truncate
+from RattleLists.Cases use below_or_beyond
+from native.Bool use ltb
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_digit : (w : Width) (x y k : ℕ)
+    → truncate (width w) x ≡ truncate (width w) y
+    → k < bytes (width w)
+    → x / 256 ^ k % 256 ≡ y / 256 ^ k % 256
+same_digit w x y k alike less =
+    let eight : 256 ^ k ≡ 2 ^ (k * 8) = power 2 8 k in
+    let n = bits (width w) in
+    let inside : k * 8 + 8 ≤ n = fits w less in
+    rw eight (
+      sym (bits_inside x n (k * 8) 8 inside)
+      ∙ ap (λ (z : ℕ). z / 2 ^ (k * 8) % 2 ^ 8) alike
+      ∙ bits_inside y n (k * 8) 8 inside)
+  where
+    fits : (u : Width) → k < bytes (width u) → k * 8 + 8 ≤ bits (width u)
+    fits Width.W8 l = omega
+    fits Width.W16 l = omega
+    fits Width.W32 l = omega
+    fits Width.W64 l = omega
+
+same_bytes : (at : ℕ → ℕ) (w : Width) (a x y : ℕ)
+    → truncate (width w) x ≡ truncate (width w) y
+    → store_bytes at (bytes (width w)) a x ≡ store_bytes at (bytes (width w)) a y
+same_bytes at w a x y alike = fun_ext λ p.
+    let n = bytes (width w) in
+    elim (below_or_beyond p a) [
+      | inl below ↦
+          store_bytes_outside at n a x p (inl below)
+          ∙ sym (store_bytes_outside at n a y p (inl below))
+      | inr from ↦ elim (below_or_beyond p (a + n)) [
+        | inl inside ↦
+            let is : a + (p - a) ≡ p = omega in
+            subst (λ q. store_bytes at n a x q ≡ store_bytes at n a y q) is
+              (store_bytes_inside at n a x (p - a) omega
+                ∙ same_digit w x y (p - a) alike omega
+                ∙ sym (store_bytes_inside at n a y (p - a) omega))
+        | inr past ↦
+            store_bytes_outside at n a x p (inr past)
+            ∙ sym (store_bytes_outside at n a y p (inr past))
+      ]
+    ]
+
+same_store : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v t : Operand)
+    → truncate (width w) (operand ρ t) ≡ truncate (width w) (operand ρ v)
+    → effect area ρ m (Inst.Store w a t) ≡ effect area ρ m (Inst.Store w a v)
+unfolding effect store
+same_store area ρ m w a v t alike =
+    let all : (p : ℕ)
+        → store m (bytes (width w)) p (operand ρ t) ≡ store m (bytes (width w)) p (operand ρ v) =
+      λ p. rw (same_bytes m.at w p _ _ alike) refl in
+    ap
+      (λ (f : ℕ → Option Mem).
+        only_if (ltb (address area ρ a + bytes (width w)) (2 ^ 64)) (address area ρ a) >>= λ p.
+        f p >>= λ m'. some (write m'))
+      (fun_ext all)
+
+mod _ (G G' : Graph) (H : Merged G G') where
+  abbrev Agree : Regs → Regs → Type 0
+  Agree ρ ρ' = (r : ℕ) → r < H.n → ρ r ≡ ρ' r
+
+  abbrev At : ℕ → ℕ → Assert
+  At b b' area ρ ρ' m =
+      (b' ≡ b)
+      × Agree ρ ρ'
+      × AreBytes m.at
+      × ((k : ℕ) → Passes (H.at b k) → Holds (packed (H.facts k)) area ρ' m)
+
+  same_reads : (area : ℕ) (ρ ρ' : Regs) (read : List Operand)
+      → Agree ρ ρ'
+      → Reads H.n read
+      → All (Same area ρ ρ') read
+  same_reads area ρ ρ' read h =
+      All-map _ (Same area ρ ρ') read (elim [ Operand.Reg r ↦ h r.id | Operand.Imm k ↦ λ u. refl ])
+
+  both_update : (ρ ρ' : Regs) (d v : ℕ) → Agree ρ ρ' → Agree (update ρ d v) (update ρ' d v)
+  unfolding update
+  both_update ρ ρ' d v h r l = rw (h r l)
+
+  both_after :
+      (ρ ρ' : Regs) (k : ℕ) (e : Effect) → Agree ρ ρ' → Agree (regs_after ρ k e) (regs_after ρ' k e)
+  both_after ρ ρ' k nothing h = h
+  both_after ρ ρ' k (set d v) h = both_update ρ ρ' d v h
+  both_after ρ ρ' k (havoc d) h = both_update ρ ρ' d _ h
+  both_after ρ ρ' k (write m) h = h
+
+  both_assign :
+      (ρ ρ' : Regs) (rs ws : List ℕ) → Agree ρ ρ' → Agree (assign ρ rs ws) (assign ρ' rs ws)
+  both_assign ρ ρ' [] ws h = h
+  both_assign ρ ρ' (r ∷ rs) [] h =
+      both_assign (update ρ r 0) (update ρ' r 0) rs [] (both_update ρ ρ' r 0 h)
+  both_assign ρ ρ' (r ∷ rs) (w ∷ ws) h =
+      both_assign (update ρ r w) (update ρ' r w) rs ws (both_update ρ ρ' r w h)
+
+  own_update : (ρ ρ' : Regs) (d v : ℕ) → H.n ≤ d → Agree ρ ρ' → Agree ρ (update ρ' d v)
+  own_update ρ ρ' d v high h r low = h r low ∙ sym (update_other ρ' d v r λ e. omega)
+
+  unchanged : (ρ : Regs) (d : ℕ) → update ρ d (ρ d) ≡ ρ
+  unchanged ρ d = fun_ext λ r. elim (below_or_beyond r d) [
+    | inl below ↦ update_other ρ d (ρ d) r λ e. omega
+    | inr from ↦ elim (below_or_beyond d r) [
+      | inl above ↦ update_other ρ d (ρ d) r λ e. omega
+      | inr to ↦ let is : r ≡ d = omega in rw is (update_same ρ d (ρ d))
+    ]
+  ]
+
+  mod _ (area b : ℕ) where
+    abbrev Stand : List Event → Regs → Mem → Type 0
+    Stand = AllHold area H.n H.facts H.at b
+
+    abbrev Handed : End → List Event → Type 0
+    Handed e h =
+        (l k : ℕ)
+        → Successor e l
+        → Passes (H.at l k)
+        → Stands H.n H.facts H.at b (packed (H.facts k)) h
+
+    jumps : (e : End) (h : List Event) (ρ ρ' : Regs) (m : Mem)
+        → Leaves e
+        → Reads H.n (end_inputs e)
+        → Handed e h
+        → Agree ρ ρ'
+        → AreBytes m.at
+        → Stand h ρ' m
+        → From G G' At ([], e) ([], e) area ρ ρ' m
+    jumps e h ρ ρ' m leaving used handed agree small all =
+        source_goes G G' At area ρ ρ' m e _ leaving λ l c p q.
+          let found = H.blocks l c q in
+          go_both G G' At area ρ ρ' m e e l l c found.0 p q
+            (sym (same_next area ρ ρ' e (same_reads area ρ ρ' (end_inputs e) agree used)) ∙ p)
+            found.1
+            (refl, agree, small, λ k listed. all _ (handed l k (next-Successor e ρ l p) listed))
+
+    ends : (e : End) (h : List Event) (ρ ρ' : Regs) (m : Mem)
+        → Reads H.n (end_inputs e)
+        → Handed e h
+        → Agree ρ ρ'
+        → AreBytes m.at
+        → Stand h ρ' m
+        → From G G' At ([], e) ([], e) area ρ ρ' m
+    ends (jump l) h ρ ρ' m = jumps (jump l) h ρ ρ' m tt
+    ends (branch t x y) h ρ ρ' m = jumps (branch t x y) h ρ ρ' m tt
+    ends (switch r cases o) h ρ ρ' m = jumps (switch r cases o) h ρ ρ' m tt
+    ends (return vs) h ρ ρ' m = λ used handed agree small all.
+        end_returns G G' At area ρ ρ' m vs vs
+          (sym (same_words area ρ ρ' vs (same_reads area ρ ρ' vs agree used)))
+    ends stuck h ρ ρ' m = jumps stuck h ρ ρ' m tt
+
+    run : (e : End)
+        → Reads H.n (end_inputs e)
+        → {h : List Event} {xs ys : List Line} → Merges H.n H.facts H.at b e h xs ys
+        → All (Low H.n) xs
+        → (ρ ρ' : Regs) (m : Mem) → Agree ρ ρ'
+        → AreBytes m.at
+        → Stand h ρ' m
+        → From G G' At (xs, e) (ys, e) area ρ ρ' m
+    run e used (done {h} handed) low ρ ρ' m agree small all =
+        ends e h ρ ρ' m used handed agree small all
+    run e used (same {h} {xs} {ys} (plain i) more) low ρ ρ' m agree small all =
+        source_does G G' At area ρ ρ' m i (xs, e) _
+          λ x p.
+            let q =
+              sym (same_effect area ρ ρ' m i (same_reads area ρ ρ' (inputs i) agree low.0.0)) ∙ p in
+            step_both G G' At area ρ ρ' m i i (xs, e) (ys, e) x x p q refl
+              λ k. (k,
+                run e used more low.1 _ _ _ (both_after ρ ρ' k x agree)
+                  (bytes_after area ρ m i x small p)
+                  (after_line area H.n H.facts H.at b h ρ' m i x k q all))
+    run e used (same {h} {xs} {ys} (call g args results) more) low ρ ρ' m agree small all =
+        step_call G G' At area ρ ρ' m g args args results results (xs, e) (ys, e)
+          (sym (same_words area ρ ρ' args (same_reads area ρ ρ' args agree low.0)))
+          λ ws at z words small₁.
+            run e used more low.1 _ _ _ (both_assign ρ ρ' results ws agree) small₁
+              (after_call area H.n H.facts H.at b h ρ' m g args results ws at z all)
+    run e used (stored {h} {xs} {ys} w a v t known more) low ρ ρ' m agree small all =
+        let i = Inst.Store w a v in
+        let j = Inst.Store w a t in
+        source_does G G' At area ρ ρ' m i (xs, e) _
+          λ x p.
+            let q =
+              same_store area ρ' m w a v t (known area ρ' m small all)
+              ∙ sym (same_effect area ρ ρ' m i (same_reads area ρ ρ' (inputs i) agree low.0.0))
+              ∙ p in
+            step_both G G' At area ρ ρ' m i j (xs, e) (ys, e) x x p q refl
+              λ k. (k,
+                run e used more low.1 _ _ _ (both_after ρ ρ' k x agree)
+                  (bytes_after area ρ m i x small p)
+                  (after_line area H.n H.facts H.at b h ρ' m j x k q all))
+    run e used (scratch {h} {xs} {ys} i d high known more) low ρ ρ' m agree small all =
+        let (v, p) = known area ρ' m small all in
+        step_right G G' At area ρ ρ' m i (xs, e) (ys, e) (set d v) p refl
+          λ k.
+            run e used more low ρ _ m (own_update ρ ρ' d v high agree) small
+              (after_line area H.n H.facts H.at b h ρ' m i (set d v) k p all)
+    run e used (makes {h} {xs} {ys} i f high known more) low ρ ρ' m agree small all =
+        let (v, p, holds) = known area ρ' m small all in
+        step_right G G' At area ρ ρ' m i (xs, e) (ys, e) (set f.word v) p refl
+          λ k.
+            run e used more low ρ _ m (own_update ρ ρ' f.word v high agree) small
+              (after_word area H.n H.facts H.at b h ρ' m f v holds all)
+    run e used (takes {h} {xs} {ys} i known more) low ρ ρ' m agree small all =
+        let (d, p) = known area ρ' m small all in
+        step_right G G' At area ρ ρ' m i (xs, e) (ys, e) (set d (ρ' d)) p refl
+          λ k. rw (unchanged ρ' d) (
+            run e used more low ρ ρ' m agree small (after_again area H.n H.facts H.at b h ρ' m all))
+
+  pub merged_refines : meaning G ⊑ meaning G'
+  merged_refines = Simulates-refines G G' At record {
+    area = H.area;
+    entry = λ base ws m z words small. now z (
+        jumps base 0 (jump 0) [] _ _ m tt tt (λ l k s listed. absurd (rw (s, H.first k) at listed))
+          (λ r low. ap (λ ps. assign (λ q. z q % 2 ^ 64) ps ws r) (sym H.params)) small
+          (at_start base H.n H.facts H.at 0 _ m λ k listed. absurd (rw (H.first k) at listed)));
+    blocks = λ b b' c c' p p'. record {
+      run = λ area ρ ρ' m at.
+          let found = H.blocks b c p in
+          let is : found.0 ≡ c' = some-injective _ c' (sym found.1 ∙ rw (← at.0) p') in
+          let low = H.low b c p in
+          subst (λ d. From G G' At c d area ρ ρ' m) is
+            (subst (λ (x : End). From G G' At c (found.0.0, x) area ρ ρ' m) (sym found.2)
+              (run area b c.1 low.1 found.3 low.0 ρ ρ' m at.1 at.2
+                (at_start area H.n H.facts H.at b ρ' m at.3)));
+    };
+  }

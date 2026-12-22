@@ -1,0 +1,376 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A scalar's number against MIR's results, its choices of a NaN, and the scalar's bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Numbers use
+    IsAction, IsNumberOf, IsResult, IsScalar, Spells, provenance_of
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Values use digits-word_bytes, low_part_of_bytes, own_layout
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use gives_in, with_bits
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Processor use Encoding
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, digits
+from RattleLanguage.Floats use float_size, forget_nan, is_pattern, some_nan
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Layout.Scalars use float_layout, maybe_nan_layout, pattern_bytes
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Floats use choices_are_nans, nans_are_choices
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use
+    Provenance, Value, eqb_IntTy, fits, from_bits, has_nan, no_provenance, to_bits, width
+from RattleMemory.Memory use Memory
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Results
+
+mod _ {B : Type 0} (P : Option B → Type 0) (of_none : P none) where
+  pub unless_none : {A : Type 0} (option : Option A) (next : A → Option B)
+      → ((a : A) → option ≡ some a → P (next a))
+      → P (bind option next)
+  unless_none none _ _ = of_none
+  unless_none (some a) _ holds = holds a refl
+
+  pub when_true :
+      (test : Bool) (result : Option B) → (test ≡ true → P result) → P (cond test result none)
+  when_true true _ holds = holds refl
+  when_true false _ _ = of_none
+
+pub needing : (needs : Bool) (word : ℕ) (result : Option Value)
+    → needs ≡ true
+    → IsResult true word result
+    → IsResult needs word result
+needing _ word result has = subst⁻¹ (λ b. IsResult b word result) has
+
+is_number : (test : Bool) (word bits : ℕ) → some bits ≡ only_if (not test) word → word ≡ bits
+is_number test word bits same = grind_qf only same
+
+is_a_nan : (test : Bool) (word : ℕ) → none ≡ only_if (not test) word → test ≡ true
+is_a_nan test word same = grind_qf only same
+
+mod _ (needs : Bool) (word : ℕ) where
+  -- Where MIR chooses a NaN's bits, it can choose the word.
+  pub gives_bits :
+      (value : Value) → IsResult needs word (some value) → IsAction needs word (with_bits value)
+  gives_bits (Value.maybe_nan own (some bits)) (has, (is_small, same)) =
+      let is_word = is_number (nan_bits own word) word bits same in
+      (has, (subst (λ it. is_pattern own it ≡ true) is_word is_small, is_word))
+  gives_bits (Value.maybe_nan own none) (has, (is_small, same)) =
+      let chosen = nans_are_choices own word is_small (is_a_nan (nan_bits own word) word same) in
+      (word, (has, (ap (is_pattern own) chosen ∙ is_small, sym chosen)))
+  gives_bits _ _ = tt
+
+  pub then_gives : (mode : Mir.Mode) (result : Option Value)
+      → IsResult needs word result
+      → IsAction needs word (bind result (gives_in mode))
+  then_gives _ none _ = tt
+  then_gives Mir.any_nan (some value) holds = gives_bits value holds
+  then_gives _ (some _) holds = holds
+
+pub only_number : (m n : ℕ) (value : Value)
+    → has_nan value ≡ false
+    → IsNumberOf m value
+    → IsNumberOf n value
+    → m ≡ n
+only_number _ _ (Value.maybe_nan _ none) never _ _ = absurd (cc only never)
+only_number m n (Value.maybe_nan own (some bits)) _ first second =
+    is_number (nan_bits own m) m bits first.1 ∙ sym (is_number (nan_bits own n) n bits second.1)
+only_number _ _ (Value.float _ _) _ first second = first.1 ∙ sym second.1
+only_number _ _ (Value.any_bytes _ _) _ never _ = absurd never
+only_number _ _ (Value.aggregate _ _ _) _ never _ = absurd never
+only_number _ _ _ _ first second = first ∙ sym second
+
+-- ## Images
+
+abbrev unless_nan : Format → (bits : ℕ) → Option Bytes
+unless_nan own bits = cond (nan_bits own bits) none (pattern_bytes x86_64 own bits)
+
+float_is_stored : (own : Format) (nans bits : ℕ)
+    → (float_layout x86_64 own).encode nans (Value.float own bits) ≡ pattern_bytes x86_64 own bits
+float_is_stored binary32 _ _ = refl
+float_is_stored binary64 _ _ = refl
+
+number_is_stored : (own : Format) (nans bits : ℕ)
+    → (maybe_nan_layout x86_64 own).encode nans (Value.maybe_nan own (some bits))
+      ≡ unless_nan own bits
+number_is_stored binary32 _ _ = refl
+number_is_stored binary64 _ _ = refl
+
+nan_is_stored : (own : Format) (nans : ℕ)
+    → (maybe_nan_layout x86_64 own).encode nans (Value.maybe_nan own none)
+      ≡ pattern_bytes x86_64 own (some_nan own nans)
+nan_is_stored binary32 _ = refl
+nan_is_stored binary64 _ = refl
+
+not_nan : (test : Bool) (found : Option Bytes) (image : Bytes)
+    → cond test none found ≡ some image
+    → (test ≡ false) × (found ≡ some image)
+not_nan true _ _ never = absurd (cc only never)
+not_nan false _ _ same = (refl, same)
+
+int_is_small : (ty : Mir.IntTy) (n : ℤ) → to_bits ty n < 256 ^ (width ty / 8)
+int_is_small _ (pos _) = grind_qf
+int_is_small _ (negsuc _) = grind_qf
+
+pattern_is_small : (own : Format) (n : ℕ) → is_pattern own n ≡ true → n < 256 ^ float_size own
+pattern_is_small own n is_small = grind_qf only is_small
+
+-- Two words with the same bytes.
+pub same_number : (size word n : ℕ)
+    → word < 256 ^ size
+    → n < 256 ^ size
+    → ((i : ℕ) → i < size → word_bytes word i ≡ word_bytes n i)
+    → word ≡ n
+same_number size word n has_word has_n same =
+    sym (mod-eq_of_lt has_word) ∙ low_part_of_bytes size word n same ∙ mod-eq_of_lt has_n
+
+spells : (n : ℕ) (value : Value) (size own_size : ℕ) (image : Bytes)
+    → size ≡ own_size
+    → digits n (provenance_of value) ≡ image
+    → IsNumberOf n value × (n < 256 ^ own_size)
+    → Spells n value size image
+spells n value _ _ _ same_size is_image (is_it, is_small) = record {
+  is_number = is_it;
+  is_small = subst⁻¹ (λ it. n < 256 ^ it) same_size is_small;
+  each = λ i _.
+      ap (λ (bytes : Bytes). bytes i) (sym is_image) ∙ digits-word_bytes n (provenance_of value) i;
+}
+
+-- A typed value has an image of its type's size.
+pub image_of_typed : (context : Context) (value : Value) (ty : Mir.Ty)
+    → has_type context value ty ≡ true
+    → (image : Bytes) × (it : IsImage context.declarations value image) × (layout : Layout)
+      × (type_layout context ty ≡ some layout)
+      × (it.layout.size ≡ layout.size)
+image_of_typed context value ty is_typed =
+    let encoding = λ (layout : Layout). layout.encode 0 value in
+    let (image, encoded) = the_value (bind (type_layout context ty) encoding) is_typed in
+    let (layout, has_layout, encodes) = bind_found (type_layout context ty) encoding encoded in
+    let (known, _, is_laid_out) =
+      bind_found (concrete context ty) (layout_of context.declarations) has_layout in
+    let (own, has_own, same_size, same, _) =
+      own_layout context.declarations known layout 0 value image is_laid_out encodes in
+    (image, record { layout = own; nans = 0; has_layout = has_own; encodes = same 0 ∙ encodes },
+      layout, has_layout, same_size)
+
+mod _ {declarations : Declarations} {Stands : Encoding} {value : Value} {actual : ℕ → ℕ} where
+  pub holds_of_image : {image : Bytes} (it : IsImage declarations value image)
+      → ((i : ℕ) → i < it.layout.size → Stands (image i) (actual i))
+      → Holds declarations Stands value actual
+  holds_of_image {image} it each = record {
+    layout = it.layout;
+    nans = it.nans;
+    bytes = image;
+    has_layout = it.has_layout;
+    encodes = it.encodes;
+    each = each;
+  }
+
+  -- An `abbrev`, so that its layout is seen to be the one that is held.
+  abbrev pub image_of_holds :
+      (held : Holds declarations Stands value actual) → IsImage declarations value held.bytes
+  image_of_holds held = record {
+    layout = held.layout;
+    nans = held.nans;
+    has_layout = held.has_layout;
+    encodes = held.encodes;
+  }
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  pub on_x86 : (ty : Mir.Ty) → layout_of declarations (scalar ty) ≡ scalar_layout x86_64 ty
+  on_x86 ty = ap (λ target. scalar_layout target ty) is_for_x86
+
+  encoded :
+      {value : Value} {image : Bytes} (it : IsImage declarations value image) (layout : Layout)
+      → layout_of declarations (type_of value) ≡ some layout
+      → (layout.encode it.nans value ≡ some image) × (it.layout.size ≡ layout.size)
+  encoded {value} it layout has_layout =
+      let same : it.layout ≡ layout = cc only (sym it.has_layout ∙ has_layout) in
+      (ap (λ (found : Layout). found.encode it.nans value) (sym same) ∙ it.encodes,
+        ap (λ (found : Layout). found.size) same)
+
+  -- An image fixes the number.
+  pub number_of_image : (value : Value) (image : Bytes) (it : IsImage declarations value image)
+      → IsScalar value
+      → (n : ℕ) × Spells n value it.layout.size image
+  number_of_image Value.unit image it _ =
+      let has_size = (encoded it _ (on_x86 Mir.unit)).1 in
+      (0,
+        record {
+          is_number = refl;
+          is_small = subst⁻¹ (λ size. 0 < 256 ^ size) has_size omega;
+          each = λ i is_inside. absurd (omega only (is_inside, has_size));
+        })
+  number_of_image (Value.bool b) image it _ =
+      let (encodes, has_size) = encoded it _ (on_x86 Mir.bool) in
+      (cond b 1 0,
+        spells _ (Value.bool b) _ 1 image has_size (only_if_found true _ encodes).1
+          (grind_qf only, grind_qf only))
+  number_of_image (Value.int ty n) image it _ =
+      let (encodes, has_size) = encoded it _ (on_x86 (Mir.int ty)) in
+      (to_bits ty n,
+        spells _ (Value.int ty n) _ _ image has_size
+          (only_if_found (eqb_IntTy ty ty && fits ty n) _ encodes).1 (refl, int_is_small ty n))
+  number_of_image (Value.ptr pointer) image it _ =
+      let (encodes, has_size) = encoded it _ (on_x86 Mir.raw_pointer) in
+      let (is_word, is_image) =
+        only_if_found (leb 0 pointer.address && ltb pointer.address (256 ^ 8)) _ encodes in
+      (pointer.address,
+        spells _ (Value.ptr pointer) _ 8 image has_size is_image (grind_qf only is_word))
+  number_of_image (Value.float own bits) image it _ =
+      let (encodes, has_size) = encoded it _ (on_x86 (Mir.Ty.float own)) in
+      let (is_small, is_image) =
+        only_if_found (is_pattern own bits) _ (sym (float_is_stored own it.nans bits) ∙ encodes) in
+      (bits,
+        spells _ (Value.float own bits) _ _ image has_size is_image
+          ((is_small, refl), pattern_is_small own bits is_small))
+  number_of_image (Value.maybe_nan own (some bits)) image it _ =
+      let (encodes, has_size) = encoded it _ (on_x86 (Mir.Ty.maybe_nan own)) in
+      let (is_no_nan, found) =
+        not_nan (nan_bits own bits) _ image (sym (number_is_stored own it.nans bits) ∙ encodes) in
+      let (is_small, is_image) = only_if_found (is_pattern own bits) _ found in
+      (bits,
+        spells _ (Value.maybe_nan own (some bits)) _ _ image has_size is_image ((is_small,
+            ap (λ b. only_if (not b) bits) (sym is_no_nan)),
+          pattern_is_small own bits is_small))
+  number_of_image (Value.maybe_nan own none) image it _ =
+      let word = some_nan own it.nans in
+      let (encodes, has_size) = encoded it _ (on_x86 (Mir.Ty.maybe_nan own)) in
+      let (is_small, is_image) =
+        only_if_found (is_pattern own word) _ (sym (nan_is_stored own it.nans) ∙ encodes) in
+      (word,
+        spells _ (Value.maybe_nan own none) _ _ image has_size is_image ((is_small,
+            ap (λ b. only_if (not b) word) (sym (choices_are_nans own it.nans))),
+          pattern_is_small own word is_small))
+  number_of_image _ _ _ never = absurd never
+
+  -- A value that has an image has one for each of its numbers. Only a NaN has several.
+  pub image_of_number :
+      (n : ℕ) (value : Value) (other : Bytes) (it : IsImage declarations value other)
+      → IsNumberOf n value
+      → (image : Bytes) × IsImage declarations value image × Spells n value it.layout.size image
+  image_of_number n (Value.maybe_nan own none) other it (is_small, same) =
+      let has_size = (encoded it _ (on_x86 (Mir.Ty.maybe_nan own))).1 in
+      let chosen = nans_are_choices own n is_small (is_a_nan (nan_bits own n) n same) in
+      (digits n no_provenance,
+        record {
+          layout = maybe_nan_layout x86_64 own;
+          nans = n;
+          has_layout = on_x86 (Mir.Ty.maybe_nan own);
+          encodes =
+              nan_is_stored own n
+              ∙ ap (pattern_bytes x86_64 own) chosen
+              ∙ ap (λ b. only_if b (digits n no_provenance)) is_small;
+        },
+        spells n (Value.maybe_nan own none) _ _ _ has_size refl
+          ((is_small, same), pattern_is_small own n is_small))
+  image_of_number _ (Value.any_bytes _ _) _ _ never = absurd never
+  image_of_number _ (Value.aggregate _ _ _) _ _ never = absurd never
+  image_of_number n value other it is_it =
+      let (own, has) = number_of_image value other it tt in
+      (other, it,
+        subst (λ m. Spells m value it.layout.size other)
+          (only_number own n value refl has.is_number is_it) has)
+
+  pub record IsConstant (ty : Mir.Ty) (bits : ℕ) (value : Value) : Type 0 where
+    pub is_number : IsNumberOf bits value
+    pub is_plain : provenance_of value ≡ no_provenance
+    pub has_own_type : type_of value ≡ scalar ty
+
+  if_valid : (ty : Mir.Ty) (bits : ℕ) (test : Bool) (made value : Value)
+      → only_if test made ≡ some value
+      → (test ≡ true → IsConstant ty bits made)
+      → IsConstant ty bits value
+  if_valid ty bits test made _ found holds =
+      let (passes, same) = only_if_found test made found in
+      subst (IsConstant ty bits) same (holds passes)
+
+  -- A constant's bits are its number.
+  pub constant_number : (ty : Mir.Ty) (bits : ℕ) (value : Value) (image : Bytes)
+      → constant_value ty bits ≡ some value
+      → IsImage declarations value image
+      → IsConstant ty bits value
+  constant_number Mir.unit bits value _ found _ =
+      if_valid Mir.unit bits (eqb bits 0) Value.unit value found
+        λ passes. record { is_number = grind_qf only passes; is_plain = refl; has_own_type = refl }
+  constant_number Mir.bool bits value _ found _ =
+      if_valid Mir.bool bits (ltb bits 2) (Value.bool (eqb bits 1)) value found
+        λ passes. record { is_number = grind_qf only passes; is_plain = refl; has_own_type = refl }
+  constant_number (Mir.int ty) bits value _ found _ =
+      if_valid (Mir.int ty) bits (ltb bits (2 ^ width ty)) (Value.int ty (from_bits ty bits)) value
+        found
+        λ passes. record {
+          is_number = sym (to_bits-from_bits ty bits (grind_qf only passes));
+          is_plain = refl;
+          has_own_type = refl;
+        }
+  constant_number (Mir.Ty.float own) bits value _ found _ =
+      if_valid (Mir.Ty.float own) bits (is_pattern own bits) (Value.float own bits) value found
+        λ passes. record { is_number = (passes, refl); is_plain = refl; has_own_type = refl }
+  constant_number (Mir.Ty.maybe_nan own) bits value _ found _ =
+      if_valid (Mir.Ty.maybe_nan own) bits (is_pattern own bits) (forget_nan own bits) value found
+        λ passes. record { is_number = (passes, refl); is_plain = refl; has_own_type = refl }
+  constant_number Mir.raw_pointer bits value image found it =
+      let made = Value.ptr (record { address = bits; provenance = no_provenance }) in
+      let same = (only_if_found true made found).1 in
+      let own = subst⁻¹ (λ found. IsImage declarations found image) same it in
+      let is_word =
+        (only_if_found (leb 0 bits && ltb bits (256 ^ 8)) _
+          (encoded own _ (on_x86 Mir.raw_pointer)).0).0 in
+      if_valid Mir.raw_pointer bits true made value found
+        λ _. record { is_number = grind_qf only is_word; is_plain = refl; has_own_type = refl }
+  constant_number _ _ _ _ never _ = absurd (cc only never)
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+    pub has_of_number :
+        (n : ℕ) (value : Value) (other : Bytes) (it : IsImage declarations value other)
+        → IsNumberOf n value
+        → IsPublic Describes memory (provenance_of value)
+        → Holds declarations (Encodes Describes memory) value (word_bytes n)
+    has_of_number n value other it is_it is_public =
+        let (image, own, has) = image_of_number n value other it is_it in
+        let same : own.layout ≡ it.layout = cc only (sym own.has_layout ∙ it.has_layout) in
+        holds_of_image own λ i is_inside.
+          subst⁻¹ (λ b. Encodes Describes memory b (word_bytes n i))
+            (has.each i (subst (λ (layout : Layout). i < layout.size) same is_inside))
+            (refl, is_public)
+
+    is_public_if : (value : Value) (image : Bytes) (it : IsImage declarations value image)
+        → (0 < it.layout.size → IsPublic Describes memory (provenance_of value))
+        → IsPublic Describes memory (provenance_of value)
+    is_public_if (Value.ptr _) _ it holds =
+        holds (omega only (encoded it _ (on_x86 Mir.raw_pointer)).1)
+    is_public_if _ _ _ _ = tt
+
+    pub number_of_has :
+        (word : ℕ) (value : Value)
+        (held : Holds declarations (Encodes Describes memory) value (word_bytes word))
+        → IsScalar value
+        → IsNumberOf (word % 256 ^ held.layout.size) value
+          × IsPublic Describes memory (provenance_of value)
+    number_of_has word value held is_scalar =
+        let (n, has) = number_of_image value held.bytes (image_of_holds held) is_scalar in
+        let each = λ (i : ℕ) (is_inside : i < held.layout.size).
+          subst (λ b. Encodes Describes memory b (word_bytes word i)) (has.each i is_inside)
+            (held.each i is_inside) in
+        (subst⁻¹ (λ m. IsNumberOf m value)
+            (low_part_of_bytes held.layout.size word n (λ i is_inside. (each i is_inside).0)
+              ∙ mod-eq_of_lt has.is_small)
+            has.is_number,
+          is_public_if value held.bytes (image_of_holds held) λ has_bytes. (each 0 has_bytes).1)

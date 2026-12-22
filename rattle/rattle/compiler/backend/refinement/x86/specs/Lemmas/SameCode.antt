@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction does depends on the image's code alone.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, GetsTo, Host, IsAllowed, IsGranted, MayRun, Progress, Registers, Retries,
+    Step, Translates, decode_code, grants, has_byte, is_code
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Start use HasSameCode
+from X86.Base.Address use Contents, Loc
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Decode.Parser use Parser
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, AccessKind, Translation
+from X86.Syntax.Instr use Instr
+from std.Bool use true
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
+  same_at : (address : ℕ) → code_bytes new address ≡ code_bytes old address
+  same_at address = ap (λ (bytes : ℕ → Option ℕ). bytes address) same
+
+  pub same_byte : (address byte : ℕ) → has_byte new address byte ≡ has_byte old address byte
+  same_byte address _ = grind_qf only (same_at address)
+
+  same_code : (address : ℕ) → is_code new address ≡ is_code old address
+  same_code address = grind_qf only (same_at address)
+
+  same_grants : (rights : Rights) (kind : AccessKind) (address : ℕ)
+      → grants new rights kind address ≡ grants old rights kind address
+  same_grants _ AccessKind.execute address = same_code address
+  same_grants _ AccessKind.read address = rw (same_code address)
+  same_grants _ _ _ = refl
+
+  same_decoding : (parser : Parser Instr) (address : ℕ)
+      → decode_code new parser address ≡ decode_code old parser address
+  same_decoding (Parser.next rest) address =
+      let each : (found : Option ℕ)
+          → elim found [
+            | some n ↦ decode_code new (rest (Bits.ofNat 8 n)) (suc address)
+            | none ↦ none
+          ]
+            ≡ elim found [
+              | some n ↦ decode_code old (rest (Bits.ofNat 8 n)) (suc address)
+              | none ↦ none
+            ] =
+        elim [ some n ↦ same_decoding (rest (Bits.ofNat 8 n)) (suc address) | none ↦ refl ] in
+      rw (same_at address) (each (code_bytes old address))
+  same_decoding _ _ = refl
+
+  in_old_code : (address n : ℕ)
+      → new.bytes address ≡ some n
+      → in_range new.code address ≡ true
+      → (old.bytes address ≡ some n) × (in_range old.code address ≡ true)
+  in_old_code address _ found inside = grind_qf only (same_at address, found, inside)
+
+  mod _ (host : Host) (rights : Rights) where
+    was_granted : (kind : AccessKind) (address : ℕ)
+        → grants new rights kind address ≡ true
+        → grants old rights kind address ≡ true
+    was_granted kind address granted = sym (same_grants rights kind address) ∙ granted
+
+    mod _ {cpu : Cpu Registers} (attempt : Attempt host old rights cpu) where
+      abbrev moved : Attempt host new rights cpu
+      moved = record {
+        core = attempt.core;
+        start = attempt.start;
+        has_registers = attempt.has_registers;
+        resumes = attempt.resumes;
+        is_ordinary = attempt.is_ordinary;
+        may_page = attempt.may_page;
+        frame_of = attempt.frame_of;
+        contents = attempt.contents;
+        has_bytes = λ address granted.
+            attempt.has_bytes address (was_granted AccessKind.read address granted);
+        has_image = λ address n found inside.
+            attempt.has_image address n (in_old_code address n found inside).0
+              (in_old_code address n found inside).1;
+        has_no_aliases = λ a b has_a has_b.
+            attempt.has_no_aliases a b (was_granted AccessKind.read a has_a)
+              (was_granted AccessKind.read b has_b);
+      }
+
+      still_translates : (address : Bits 64) (access : Access) (found : Translation)
+          → Translates attempt address access found
+          → Translates moved address access found
+      still_translates _ access (Translation.ok _) it =
+          (λ granted. it.0 (was_granted access.kind _ granted), it.1)
+      still_translates _ access (Translation.pageFault _) it =
+          λ granted. it (was_granted access.kind _ granted)
+      still_translates _ _ Translation.unmodelled never = never
+
+      still_answers :
+          {saved new_saved : Regs} {contents new_contents : Contents} {request : Req}
+          {answer : Req-Ans request}
+          → Answers attempt saved contents request answer new_saved new_contents
+          → Answers moved saved contents request answer new_saved new_contents
+      still_answers (Answers.picks it) = Answers.picks it
+      still_answers (Answers.chooses it) = Answers.chooses it
+      still_answers (Answers.translates {address} {access} {found} it) =
+          Answers.translates (still_translates address access found it)
+      still_answers Answers.fetches = Answers.fetches
+      still_answers Answers.loads = Answers.loads
+      still_answers Answers.stores = Answers.stores
+      still_answers Answers.modifies = Answers.modifies
+      still_answers Answers.fences = Answers.fences
+      still_answers Answers.saves = Answers.saves
+      still_answers Answers.flushes = Answers.flushes
+
+      still_gets_to : {now : Progress} → GetsTo attempt now → GetsTo moved now
+      still_gets_to GetsTo.begins = GetsTo.begins
+      still_gets_to (GetsTo.continues earlier answer) =
+          GetsTo.continues (still_gets_to earlier) (still_answers answer)
+
+      was_all_granted :
+          (kind : AccessKind) (loc : Loc) → IsGranted moved kind loc → IsGranted attempt kind loc
+      was_all_granted kind _ granted it member =
+          let (address, is_at, has) = granted it member in
+          (address, is_at, was_granted kind address has)
+
+      was_allowed : (rest : Prog Regs) → IsAllowed moved rest → IsAllowed attempt rest
+      was_allowed (Prog.exit (Exit.raise (Exception.pageFault _ access _))) it =
+          (was_granted access.kind _ it.0, it.1)
+      was_allowed (Prog.ask (Req.translate _ access) _) (inl it) =
+          inl (it.0, it.1, (it.2.0, was_granted access.kind _ it.2.1))
+      was_allowed (Prog.ask (Req.translate _ _) _) (inr it) = inr it
+      was_allowed (Prog.ask (Req.fetch loc) _) it = was_all_granted AccessKind.execute loc it
+      was_allowed (Prog.ask (Req.load loc) _) it = was_all_granted AccessKind.read loc it
+      was_allowed _ it = it
+
+    mod _ (cpu : Cpu Registers) where
+      still_retries : {last : Cpu Registers}
+          → Retries host old rights cpu last
+          → Retries host new rights cpu last
+      still_retries Retries.at_first = Retries.at_first
+      still_retries (Retries.after_fault attempt now earlier reached faults) =
+          Retries.after_fault (moved attempt) now (still_retries earlier)
+            (still_gets_to attempt reached) faults
+
+      could_run : MayRun host new rights cpu → MayRun host old rights cpu
+      unfolding MayRun
+      could_run (is_user, is_safe, in_subset) = (simp same_byte at is_user,
+          λ last attempt now retried reached.
+            let safe =
+              is_safe last (moved attempt) now (still_retries retried)
+                (still_gets_to attempt reached) in
+            (safe.0, was_allowed attempt now.rest safe.1, safe.2),
+          λ last retried.
+            let (it, is_in, decodes) = in_subset last (still_retries retried) in
+            (it, is_in, λ core has_apx. sym (same_decoding _ _) ∙ decodes core has_apx))
+
+      still_steps :
+          {after : Cpu Registers} → Step host old rights cpu after → Step host new rights cpu after
+      still_steps (Step.retires attempt now r earlier reached ends) =
+          Step.retires (moved attempt) now r (still_retries earlier) (still_gets_to attempt reached)
+            ends
+
+pub has_same_code : (host : Host) (abi : Abi) (old new : Image)
+    → code_bytes new ≡ code_bytes old
+    → HasSameCode (x86 host abi) old new
+has_same_code host _ old new same = record {
+  bytes = same;
+  may_run = could_run old new same host;
+  step = λ rights before _. still_steps old new same host rights before;
+}

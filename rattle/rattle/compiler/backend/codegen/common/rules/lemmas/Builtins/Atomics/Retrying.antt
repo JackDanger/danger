@@ -1,0 +1,560 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Any other `fetch` loads, and then exchanges until it finds what it expects.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, effect, meaning, operand, step, test
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Cond, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.o3_graph.specs.Meaning use size_of
+from Rattle.o3_interface.specs.Lowered use MirState, Points, leads_now
+use Rattle.o3_interface.specs.Names
+from Rattle.o3_interface.specs.Names use atomic
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Accessing use accesses
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Changing use Applies, spells_change
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Lasting use
+    AreEarly, exactly_in_lasts, same_operand
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Layouts use
+    IsAtomic, has_no_nan, holds_decoded, is_atomic, is_small, is_whole
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Plain use
+    exchanges_alike, loads_alike, never_given, one_word
+from Rattle.o3_rules.specs.Lemmas.Builtins.Operating use
+    AreExactlyIn, IsFresh, IsIn, Operates, faults, pointer_in, still_in
+from Rattle.o3_rules.specs.Lemmas.Following use
+    as_tree, branches, by_jump, by_steps, in_loop, jumps, knowing, later_again, still_settled,
+    still_shows, unless_fault
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use assuming, by_step
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use Spells
+from Rattle.o3_rules.specs.Lemmas.Within use both_last, lasts_longer, shows_after_results
+from Rattle.o3_tracking.specs.Activation use Describes, setting
+from Rattle.o3_tracking.specs.Builtins.Assigning use running
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, this
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.o3_tracking.specs.Statements use At, Facts, IsAt, IsLater, jump_to, reader_of
+use Rattle.o3_tracking.specs.Tracks
+from Rattle.o3_tracking.specs.Tracks use either
+from Rattle.o3_tracking.specs.Within use Finds, Lasts, ShowsAlso, Taken
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Fetches use changed_bytes, or_uninit
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use spelled_number
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
+from RattleDenotation.Context use Action, Context, concrete
+from RattleDenotation.Denotation use by_tries, or_fault, run_fetch
+from RattleDenotation.Intrinsics use atomic_layout, intrinsic_action
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Call, Op, on_world, update_if
+from RattleFunction.Operations use resumed
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleInstances.Thread use chooses
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, Intrinsic, Ordering, Ty, add, can_fetch
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, byte, has_nan, no_provenance, ptr
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.View use same_view
+from RattleTrees.Node use choose, fin, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, bind_assoc, iterate_unfold, pure-bind, root-node, step-bind, trigger-bind
+from RattleTrees.Tree use Tree, iterate, pure, trigger, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The code of the loop. `old` is the guess cut to its width, and `new` is what to store.
+pub record RetryLoop (it : Run) (taken : Taken) (from to : Code) (known : Known) (w : Width)
+    (word : (old operand : ℕ) → ℕ) (address source old : Operand) : Type 1 where
+  pub load : ℕ
+  pub exchange : ℕ
+  pub loaded : Reg
+  pub guess : Reg
+  pub found : Reg
+  pub new : Operand
+  pub start : ℕ
+  pub again : ℕ
+  pub done : ℕ
+  pub top : Code
+  pub inner : Taken
+  pub last : Taken
+  pub loads : (it.call.scene.names.callee load).action ≡ atomic Names.atomic_load (size_of w)
+  pub exchanges :
+      (it.call.scene.names.callee exchange).action ≡ atomic Names.compare_swap (size_of w)
+  pub grows :
+      ((taken.registers ≤ inner.registers) × (taken.depth ≤ inner.depth))
+      × ((inner.registers ≤ last.registers) × (inner.depth ≤ last.depth))
+      × (last.depth ≤ it.call.scene.area)
+  pub are_fresh : IsFresh it taken loaded.id × IsFresh it taken guess.id × IsFresh it last found.id
+  pub are_early :
+      AreEarly taken [ address, source ] × guess.id < inner.registers × AreEarly last [ old, new ]
+  pub enters : from ≡ ([ Mid.call load [ address ] [ loaded.id ],
+        Mid.plain (Inst.Move guess (Operand.Reg loaded)) ],
+      Mid.jump start)
+  pub has_top : get_elem? it.graph.blocks start ≡ some top
+  pub prepares : (now : MirState) (tree : Computation)
+      → Finds it inner top
+          ([ Mid.call exchange [ address, old, new ] [ found.id ] ],
+            Mid.branch (Test.Int Cond.Ne w (Operand.Reg found) old) again done)
+          known now tree
+          (λ _ _. Unit)
+          {Answer = Unit {0}}
+          (λ _. tree)
+          (λ _ _. Unit)
+          λ _ _ regs _.
+            (regs guess.id < 256 ^ size_of w → operand regs old ≡ regs guess.id)
+            × (operand regs new ≡ word (operand regs old) (operand regs source))
+  pub goes_back :
+      get_elem? it.graph.blocks again
+      ≡ some ([ Mid.plain (Inst.Move guess (Operand.Reg found)) ], Mid.jump start)
+  pub has_end : get_elem? it.graph.blocks done ≡ some to
+
+differs : (w : Width) (regs : Regs) (found : Reg) (old : Operand) (a b : ℕ)
+    → (regs found.id ≡ a) × a < 256 ^ size_of w
+    → (operand regs old ≡ b) × b < 256 ^ size_of w
+    → test regs (Test.Int Cond.Ne w (Operand.Reg found) old) ≡ not (eqb a b)
+unfolding compare
+differs Width.W8 _ _ _ _ _ first second = grind_qf only (first, second)
+differs _ _ _ _ _ _ first second = grind_qf only (first, second)
+
+mod _ {it : Run} {taken : Taken} {from to : Code} {known : Known} {w : Width} {word : ℕ → ℕ → ℕ}
+    {address source old : Operand}
+    (code : RetryLoop it taken from to known w word address source old) (operator : BinaryOp)
+    (may_fetch : can_fetch operator ≡ true) (order : Ordering) {own : Concrete} (layout : Layout)
+    (is_for : IsAtomic own layout) (has_size : layout.size ≡ size_of w)
+    (applies : Applies operator word own) (pointer : Pointer) (value : Value) (first : MirState)
+    (next : Value → Computation) (points : Points (meaning it.graph)) (scope : Scope)
+    (Extra : MirState → Facts)
+    (fits : (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area))
+    (lasts : Lasts it scope taken Extra)
+    (rest : (answer : Value) (later : MirState)
+      → IsLater it known first known later
+      → IsSettled it scope known later
+      → has_nan answer ≡ false
+      → At it points (next answer) later to λ regs bytes.
+        ShowsAlso it known Extra later regs bytes
+        × (IsIn it later (operand regs old) answer × operand regs old < 2 ^ 64))
+    (hidden : AreHidden known.loans) where
+  abbrev change : Bytes → Bytes
+  change there = or_uninit (changed_bytes it.context operator layout value there)
+
+  abbrev turn : Bytes → Tree (Op ⊕ Call) (Bytes ⊎ Bytes)
+  turn guess = do
+    expected ← or_fault (read_number little_endian layout.size guess)
+    found ← trigger (inl (on_world
+          (Operations.atomic order (update_if expected change) pointer layout.size)))
+    n ← or_fault (read_number little_endian layout.size found)
+    pure (cond (eqb n expected) (inr found) (inl found))
+
+  abbrev answering : Bytes → Computation
+  answering there = or_fault (layout.decode there) >>= next
+
+  abbrev onward : Bytes ⊎ Bytes → Computation
+  onward outcome = again turn outcome >>= answering
+
+  abbrev Kept : MirState → Facts
+  Kept now regs bytes =
+      Extra now regs bytes × AreExactlyIn it now regs [ address, source ] [ ptr pointer, value ]
+
+  kept_lasts : Lasts it scope taken Kept
+  kept_lasts =
+      both_last Extra _ lasts (
+        exactly_in_lasts it scope taken [ address, source ] [ ptr pointer, value ] code.are_early.0)
+
+  abbrev Guessed : (n : ℕ) → MirState → Facts
+  Guessed n now regs bytes = Kept now regs bytes × (regs code.guess.id ≡ n)
+
+  abbrev Prepared : (n : ℕ) → MirState → Facts
+  Prepared n now regs bytes =
+      Kept now regs bytes
+      × (operand regs old ≡ n)
+      × (operand regs code.new ≡ word n (operand regs source))
+
+  record AtHead (now : MirState) : Type 0 where
+    guess : Bytes
+    number : ℕ
+    is_later : IsLater it known first known now
+    is_settled : IsSettled it scope known now
+    is_running : now.thread ≡ resumed (iterate turn guess >>= answering) it.call.site.callers
+    is_small : number < 256 ^ layout.size
+    spells : Spells (this it) now layout.size guess number
+
+  abbrev head : Points (meaning it.graph)
+  head = record {
+    At = AtHead;
+    Related = λ {now} point. IsAt it code.top (ShowsAlso it known (Guessed point.number) now);
+  }
+
+  guessing :
+      {some_points : Points (meaning it.graph)} {tree : Computation} {now : MirState}
+      (register : Reg) (n : ℕ)
+      → IsSettled it scope known now
+      → At it some_points tree now (jump_to code.start) (ShowsAlso it known (Guessed n) now)
+      → At it some_points tree now
+          ([ Mid.plain (Inst.Move code.guess (Operand.Reg register)) ], Mid.jump code.start)
+          λ regs bytes. ShowsAlso it known Kept now regs bytes × (regs register.id ≡ n)
+  unfolding step effect
+  guessing {now} register n settled at = record {
+    goes = λ is_running. assuming (this it) settled.is_laid_out λ _ valid.
+        (by_steps
+            (λ regs bytes (shows, is_guess) _.
+              let moved = update regs code.guess.id (regs register.id) in
+              leads_now (moved, refl,
+                (shows_after_results it scope regs [ code.guess.id ] [ regs register.id ] valid
+                  settled (code.are_fresh.1.1, tt) shows.0,
+                (kept_lasts now regs bytes now moved bytes
+                  (record {
+                    memory = grows_reflexive;
+                    tables = same_view _;
+                    registers = λ other early.
+                        update_other regs code.guess.id _ other
+                          λ same. omega only (same, early, code.are_fresh.1.0);
+                    temporaries = λ _ _ _. refl;
+                  })
+                  shows.1,
+                update_same regs code.guess.id _ ∙ is_guess))))
+            at).goes
+          is_running;
+  }
+
+  repeats : (guess : Bytes) (n : ℕ) (now : MirState)
+      → IsLater it known first known now
+      → IsSettled it scope known now
+      → n < 256 ^ layout.size
+      → Spells (this it) now layout.size guess n
+      → At it
+          (either points head)
+          (onward (inl guess))
+          now
+          (jump_to code.start)
+          (ShowsAlso it known (Guessed n) now)
+  repeats guess n now is_later settled small spells =
+      let tree = iterate turn guess >>= answering in
+      let ticking = choose (fin 0) λ _. tree in
+      as_tree {it = reader_of it} {now = now} (step-bind (iterate turn guess) answering) (record {
+        goes = λ is_running.
+            by_step (this it) (resumed tree it.call.site.callers) settled.is_laid_out
+              (rw (is_running, root-node ticking)
+                (chooses (fin 0) (λ _. tree) it.call.site.callers (0, omega)))
+              λ later stepped.
+                let frames : later.frames ≡ now.frames =
+                  stepped.frames ∙ rw (is_running, root-node ticking) refl in
+                let point : AtHead later = record {
+                  guess = guess;
+                  number = n;
+                  is_later = record {
+                    slots = is_later.slots;
+                    frames = is_later.frames;
+                    memory = rw stepped.memory is_later.memory;
+                    tables = rw stepped.tables is_later.tables;
+                  };
+                  is_settled =
+                      still_settled now later stepped.memory stepped.tables it frames
+                        stepped.holds_more settled;
+                  is_running = stepped.thread;
+                  is_small = small;
+                  spells = rw (stepped.memory, stepped.tables) spells;
+                } in
+                let Before = ShowsAlso it known (Guessed n) now in
+                Tracks.by_mid (IsAt it code.top Before)
+                  (λ _ bytes (regs, same, shows).
+                    rw same (jumps it later Before code.start code.has_top regs bytes shows))
+                  (Tracks.arrives (inr point) λ _ bytes (regs, same, shows). (regs, same,
+                    (still_shows now later stepped.memory stepped.tables it regs bytes shows.0,
+                    (kept_lasts now regs bytes later regs bytes
+                      (record {
+                        memory = rw stepped.memory grows_reflexive;
+                        tables = rw stepped.tables (same_view _);
+                        registers = λ _ _. refl;
+                        temporaries = λ _ _ _. refl;
+                      })
+                      shows.1.0,
+                    shows.1.1))));
+      })
+
+  after_try : (found : Bytes) (n expected : ℕ) (now : MirState) (succeeded : Bool)
+      → eqb n expected ≡ succeeded
+      → IsLater it known first known now
+      → IsSettled it scope known now
+      → n < 256 ^ layout.size × expected < 256 ^ layout.size
+      → Spells (this it) now layout.size found n
+      → At it
+          (either points head)
+          (onward (cond succeeded (inr found) (inl found)))
+          now
+          ([], Mid.branch (Test.Int Cond.Ne w (Operand.Reg code.found) old) code.again code.done)
+          λ regs bytes.
+            ShowsAlso it known (Prepared expected) now regs bytes × (regs code.found.id ≡ n)
+  after_try found n expected now true same is_later settled small spells =
+      let is_expected : n ≡ expected = grind_qf only same in
+      by_steps
+        (branches it now _ _ code.again code.done false
+          (λ regs _ shows.
+            differs w regs code.found old n expected (shows.1, rw (← has_size) small.0)
+              (shows.0.1.1, rw (← has_size) small.1)
+            ∙ ap not same)
+          code.has_end)
+        (as_tree (pure-bind found answering) (
+          unless_fault (layout.decode found) next λ answer is_decoded. in_loop head (
+            knowing _
+              (λ _ _ shows. ((shows.0.0, shows.0.1.0.0),
+                rw (shows.0.1.1, ← is_expected)
+                  (holds_decoded (setting it.call).program.declarations
+                      it.call.scene.host.is_linked.is_for_x86 is_for n answer found
+                      (Describes (this it) now) now.memory spells is_decoded,
+                    is_small n is_for small.0)))
+              (rest answer now is_later settled (has_no_nan found answer is_for is_decoded)))))
+  after_try found n expected now false differ is_later settled small spells =
+      by_steps
+        (branches it now _ _ code.again code.done true
+          (λ regs _ shows.
+            differs w regs code.found old n expected (shows.1, rw (← has_size) small.0)
+              (shows.0.1.1, rw (← has_size) small.1)
+            ∙ ap not differ)
+          code.goes_back)
+        (knowing _ (λ _ _ shows. ((shows.0.0, shows.0.1.0), shows.1))
+          (guessing code.found n settled (repeats found n now is_later settled small.0 spells)))
+
+  guessed_lasts : (n : ℕ) → Lasts it scope code.inner (Guessed n)
+  guessed_lasts n =
+      both_last Kept (λ _ regs _. regs code.guess.id ≡ n) (lasts_longer code.grows.0 kept_lasts)
+        λ _ _ _ _ _ _ leaves same. leaves.registers code.guess.id code.are_early.1 ∙ same
+
+  prepared_lasts : (n : ℕ) → Lasts it scope code.last (Prepared n)
+  prepared_lasts n now regs bytes later new_regs new leaves prepared =
+      let early = λ (register : ℕ) (is_early : register < taken.registers).
+        leaves.registers register (omega only (is_early, code.grows.0, code.grows.1)) in
+      (lasts_longer code.grows.1 (lasts_longer code.grows.0 kept_lasts) now regs bytes later
+          new_regs new leaves prepared.0,
+        same_operand code.last regs new_regs old leaves.registers code.are_early.2.0 ∙ prepared.1,
+        rw (same_operand taken regs new_regs source early code.are_early.0.1.0) (
+          same_operand code.last regs new_regs code.new leaves.registers code.are_early.2.1.0
+          ∙ prepared.2))
+
+  turns : (now : MirState) (point : AtHead now)
+      → At it
+          (either points head)
+          (iterate turn point.guess >>= answering)
+          now code.top
+          (ShowsAlso it known (Guessed point.number) now)
+  turns now point =
+      let size = layout.size in
+      as_tree
+        (ap (λ t. t >>= answering) (iterate_unfold turn point.guess)
+          ∙ bind_assoc _ _ answering
+          ∙ bind_assoc _ _ onward)
+        (unless_fault (read_number little_endian size point.guess) _ λ expected is_expected.
+          let is_guess : point.number ≡ expected =
+            sym (mod-eq_of_lt point.is_small)
+            ∙ spelled_number (Describes (this it) now) now.memory size point.guess point.number
+                expected point.spells is_expected in
+          let small : expected < 256 ^ size = rw is_guess at point.is_small in
+          let o = update_if expected change in
+          let after = λ (found : Bytes).
+            (or_fault (read_number little_endian size found) >>= λ n.
+            pure (cond (eqb n expected) (inr found) (inl found)))
+            >>= onward in
+          as_tree (bind_assoc _ _ onward ∙ trigger-bind _ after) (
+            code.prepares now _ (either points head) scope (Guessed point.number)
+              (omega only (fits, code.grows.0, code.grows.1, code.grows.2))
+              (guessed_lasts point.number) point.is_settled (λ _ _ _. tt)
+              λ _ ready is_ready ready_settled _.
+                knowing _
+                  (λ regs _ (shows, computed).
+                    let is_old =
+                      computed.0 (rw (shows.1.1, ← has_size) point.is_small)
+                      ∙ shows.1.1
+                      ∙ is_guess in
+                    (shows.0, (shows.1.0, is_old, rw (← is_old) computed.1)))
+                  (accesses order o pointer size after Names.compare_swap code.exchange
+                    [ address, old, code.new ] [ code.found.id ] _
+                    (λ n regs. regs code.found.id ≡ n) (rw has_size code.exchanges)
+                    (is_whole is_for) (code.are_fresh.2, tt)
+                    (λ regs n. update_same regs code.found.id n) hidden (either points head) scope
+                    (Prepared expected)
+                    (omega only (fits, code.grows.0, code.grows.1, code.grows.2))
+                    (prepared_lasts expected) ready_settled
+                    (λ regs _ (_, ((_, given), is_old, is_new)).
+                      let points_to = pointer_in it ready _ pointer given.0 in
+                      record {
+                        is_public = points_to.2;
+                        has_address = points_to.1;
+                        same_access = rw points_to.1;
+                        write_alike = λ later there written n memory tables narrow spells is_read.
+                            exchanges_alike (this it) later size expected (operand regs address)
+                              (operand regs old) (operand regs code.new) n there written
+                              (change there) (rw is_old (mod-eq_of_lt small)) narrow (is_read refl)
+                              λ same.
+                                rw (is_new, ← same)
+                                  (spells_change (setting it.call).program.declarations
+                                    it.call.scene.host.is_linked.is_for_x86
+                                    (Describes (this it) later) later.memory it.context operator
+                                    word value (operand regs source) there n is_for (is_for_x86 it)
+                                    may_fetch applies
+                                    (still_in it ready _ later value memory tables given.1.0.0,
+                                      given.1.0.1)
+                                    narrow spells);
+                        answers_words = λ n narrow. one_word n (is_small n is_for narrow);
+                      })
+                    λ (found, n) later is_later settled (narrow, spells).
+                      as_tree (bind_assoc _ _ onward) (
+                        unless_fault (read_number little_endian size found) _ λ read is_read.
+                          let is_found : n ≡ read =
+                            sym (mod-eq_of_lt narrow)
+                            ∙ spelled_number (Describes (this it) later) later.memory size found n
+                                read spells is_read in
+                          as_tree (pure-bind _ onward) (
+                            after_try found n expected later (eqb read expected) (rw is_found)
+                              (later_again point.is_later (later_again is_ready is_later)) settled
+                              (narrow, small) spells)))))
+
+  retries :
+      IsSettled it scope known first
+      → At it points
+          (by_tries x86_64 order change pointer layout.size >>= answering)
+          first from
+          (ShowsAlso it known Kept first)
+  retries settled =
+      let after = λ (guess : Bytes). iterate turn guess >>= answering in
+      rw code.enters (
+        as_tree (bind_assoc _ _ answering ∙ trigger-bind _ after) (
+          accesses order Operations.atomic_load pointer layout.size after Names.atomic_load
+            code.load [ address ] [ code.loaded.id ]
+            ([ Mid.plain (Inst.Move code.guess (Operand.Reg code.loaded)) ], Mid.jump code.start)
+            (λ n regs. regs code.loaded.id ≡ n) (rw has_size code.loads) (is_whole is_for)
+            (code.are_fresh.0, tt) (λ regs n. update_same regs code.loaded.id n) hidden points scope
+            Kept fits kept_lasts settled
+            (λ regs _ shows.
+              let points_to = pointer_in it first _ pointer shows.1.1.0 in
+              record {
+                is_public = points_to.2;
+                has_address = points_to.1;
+                same_access = rw points_to.1;
+                write_alike = loads_alike (this it) first layout.size [ operand regs address ];
+                answers_words = λ n small. one_word n (is_small n is_for small);
+              })
+            λ (guess, n) later is_later is_settled (small, spells).
+              guessing code.loaded n is_settled (
+                by_jump code.start code.has_top (record {
+                  goes = λ is_running.
+                      Tracks.by_loop head
+                        (record {
+                          guess = guess;
+                          number = n;
+                          is_later = is_later;
+                          is_settled = is_settled;
+                          is_running = is_running;
+                          is_small = small;
+                          spells = spells;
+                        })
+                        (λ _ _ holds. holds) λ at point. (turns at point).goes point.is_running;
+                }))))
+
+mod _ {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState} {Given : Facts}
+    {result : Operand} (operator : BinaryOp) where
+  if_fetching : {A : Type 0} (option : Option A) (action : A → Option Action)
+      → ((a : A)
+          → option ≡ some a
+          → Operates it taken from to known now (run_fetch x86_64 operator (action a)) Given result)
+      → Operates it taken from to known now
+          (run_fetch x86_64 operator (bind option action))
+          Given result
+  if_fetching none _ _ = faults
+  if_fetching (some a) _ rest = rest a refl
+
+pub retry_operates :
+    {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState} {w : Width}
+    {word : ℕ → ℕ → ℕ} {address source old : Operand} (operator : BinaryOp) (order : Ordering)
+    (ty : Ty) (values : List Value)
+    → ((layout : Layout) → atomic_layout it.context ty ≡ some layout → layout.size ≡ size_of w)
+    → RetryLoop it taken from to known w word address source old
+    → ((own : Concrete) (layout : Layout)
+        → concrete it.context ty ≡ some own
+        → IsAtomic own layout
+        → Applies operator word own)
+    → Operates it taken from to known now
+        (run_fetch it.context.declarations.target operator
+          (intrinsic_action it.context (Intrinsic.fetch operator order ty) values))
+        (λ regs _. AreExactlyIn it now regs [ address, source ] values)
+        old
+retry_operates {it} {taken} {from} {to} {known} {now} {address} {source} {old} operator order ty
+      [ ptr pointer, value ] has_size code applies =
+    subst⁻¹
+      (λ target.
+        Operates it taken from to known now
+          (run_fetch target operator (
+            intrinsic_action it.context (Intrinsic.fetch operator order ty) [ ptr pointer, value ]))
+          (λ regs _. AreExactlyIn it now regs [ address, source ] [ ptr pointer, value ]) old)
+      (is_for_x86 it)
+      (if_fetching operator (atomic_layout it.context ty) _ λ layout has_layout.
+        if_fetching operator
+          (cond (can_fetch operator)
+            (changed_bytes it.context operator layout value λ _. byte 0 no_provenance) none)
+          _
+          λ _ is_defined.
+            let (own, is_own, is_for) = is_atomic it.context ty layout (is_for_x86 it) has_layout in
+            let may_fetch = (cond_found (can_fetch operator) _ is_defined).0 in
+            record {
+              finds = λ next hidden points scope Extra fits lasts settled given rest.
+                  as_tree (bind_assoc _ _ next) (
+                    knowing _ (λ regs bytes shows. (shows.0, (shows.1, given regs bytes shows)))
+                      (retries code operator may_fetch order layout is_for
+                        (has_size layout has_layout) (applies own layout is_own is_for) pointer
+                        value now next points scope Extra fits lasts rest hidden settled));
+            })
+retry_operates _ _ _ _ _ _ _ = faults
+
+too_many :
+    (context : Context) (operator : BinaryOp) (order : Ordering) (ty : Ty) (a b c : Value)
+    (more : List Value)
+    → intrinsic_action context (Intrinsic.fetch operator order ty) (a ∷ b ∷ c ∷ more) ≡ none
+too_many _ _ _ _ (ptr _) _ _ _ = refl
+too_many _ _ _ _ _ _ _ _ = refl
+
+no_fetch :
+    {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState} {Given : Facts}
+    {result : Operand} (operator : BinaryOp) (order : Ordering) (ty : Ty)
+    (sources : List Mir.Operand)
+    → Operates it taken from to known now
+        (running it (Intrinsic.fetch operator order ty) sources none)
+        Given result
+no_fetch (add _) _ _ _ = faults
+no_fetch _ _ _ _ = faults
+
+-- A `fetch` has two operands.
+pub two_operands :
+    {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState} {result : Operand}
+    (operator : BinaryOp) (order : Ordering) (ty : Ty) (sources : List Mir.Operand)
+    (operands : List Operand) (address source : Operand) (values : List Value)
+    → get_elem? operands 0 ≡ some address
+    → get_elem? operands 1 ≡ some source
+    → let name = Intrinsic.fetch operator order ty in
+      let action = running it name sources (intrinsic_action it.context name values) in
+      Operates it taken from to known now action
+        (λ regs _. AreExactlyIn it now regs [ address, source ] values)
+        result
+      → Operates it taken from to known now action
+          (λ regs _. AreExactlyIn it now regs operands values)
+          result
+two_operands _ _ _ _ [] address _ _ never _ _ = absurd (none-ne-some address never)
+two_operands _ _ _ _ [ _ ] _ source _ _ never _ = absurd (none-ne-some source never)
+two_operands _ _ _ _ [ first, second ] address source _ is_first is_second operates =
+    rw (some-injective first address is_first, some-injective second source is_second) operates
+two_operands _ _ _ _ _ _ _ [] _ _ _ = never_given λ _ _ given. given
+two_operands _ _ _ _ _ _ _ [ _ ] _ _ _ = never_given λ _ _ given. given.1
+two_operands _ _ _ _ _ _ _ [ _, _ ] _ _ _ = never_given λ _ _ given. given.1.1
+two_operands {it} operator order ty sources _ _ _ (a ∷ b ∷ c ∷ more) _ _ _ =
+    rw (too_many it.context operator order ty a b c more) (no_fetch operator order ty sources)

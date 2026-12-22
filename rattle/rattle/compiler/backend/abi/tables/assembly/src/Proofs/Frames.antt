@@ -1,0 +1,210 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a frame changes, and what a procedure owes its caller.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleTableAssembly.Assembly use handler, r11, rax, rsp
+from RattleTableAssembly.Compile use frame_bytes, is_skip, max_variables
+from RattleTableAssembly.Machine use
+    Activation, IsCallers, IsWellFormed, Registers, Rules, Stack, bottom, changed, scratch_at
+from RattleTableAssembly.Proofs.Registers use HasFrame, changed-other, is_scoped
+from RattleTableRuntime.Language use
+    Expression, Statement, assign, atomic_exchange, atomic_read, attempt, compare, count_to,
+    if_else, invoke, return, set_scratch, skip, ◌⨾◌
+from RattleTableRuntime.Meaning use CanWrite, Memory, Postcondition, Variables, value_of, with_value
+from RattleTableRuntime.Scratch use function_frame, item_frame, scratch_words
+from RattleTables.Stored use Tables
+from RattleTables.Table use word_at
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt
+from native.List use length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub value_of-with_value : (to n number : ℕ) (now : Variables)
+    → value_of number (with_value to n now) ≡ cond (eqb number to) n (value_of number now)
+value_of-with_value zero _ zero [] = refl
+value_of-with_value zero _ zero (_ ∷ _) = refl
+value_of-with_value zero n (suc number) [] = grind_qf
+value_of-with_value zero n (suc number) (_ ∷ rest) = grind_qf
+value_of-with_value (suc to) n zero [] = grind_qf
+value_of-with_value (suc to) n zero (first ∷ _) = grind_qf
+value_of-with_value (suc to) n (suc number) [] =
+    let rest = value_of-with_value to n number [] in grind_qf only rest
+value_of-with_value (suc to) n (suc number) (_ ∷ others) =
+    let rest = value_of-with_value to n number others in grind_qf only rest
+
+pub still_well_formed : {it : Activation} {stack : Stack} {tables : Tables}
+    → IsWellFormed it stack tables
+    → (address n : ℕ) → n < 2 ^ 64
+    → IsWellFormed it (changed stack address n) tables
+unfolding changed
+still_well_formed before address n fits = record {
+  stack_fits = λ other. grind_qf only (fits, before.stack_fits other);
+  top_fits = before.top_fits;
+  fixed_fits = before.fixed_fits;
+}
+
+mod _ (it : Activation) (frame : ℕ) (base : Stack) where
+  abbrev pub HasScratch : (ℕ → ℕ) → Stack → Type 0
+  HasScratch scratch_word stack =
+      (index : ℕ)
+      → index < scratch_words
+      → stack (word_at (scratch_at it) index) ≡ scratch_word index
+
+  abbrev pub KeepsCallers : Stack → Type 0
+  KeepsCallers stack = (address : ℕ) → IsCallers it frame address → stack address ≡ base address
+
+  -- The procedure began with the stack `base`.
+  pub record InFrame (count : ℕ) (variables : Variables) (scratch_word : ℕ → ℕ) (stack : Stack)
+      : Type 0 where
+    pub has_frame : HasFrame it frame count variables scratch_word stack
+    pub keeps_callers : KeepsCallers stack
+
+  -- It is safe to return with this true.
+  abbrev pub ComesBack : Postcondition → Type 0
+  ComesBack Return =
+      (memory : Memory) (now : Registers) (stack : Stack)
+      → Return (now rax) memory
+      → now rax < 2 ^ 64
+        × (now rsp ≡ frame + 8)
+        × (now r11 ≡ scratch_at it)
+        × (now handler ≡ it.handler)
+      → HasScratch memory.scratch_word stack
+      → KeepsCallers stack
+      → it.IsSafe (base frame) now stack memory.tables
+
+mod _ {it : Activation} {frame count : ℕ} {base stack : Stack} {variables : Variables}
+    {scratch_word : ℕ → ℕ} (before : InFrame it frame base count variables scratch_word stack) where
+  pub setting_variable : (to address stored n : ℕ)
+      → to < count
+      → address + 8 * (to + 1) ≡ frame
+      → stored ≡ n
+      → InFrame it frame base count
+          (with_value to n variables)
+          scratch_word
+          (changed stack address stored)
+  unfolding changed
+  setting_variable to address stored n inside at same =
+      let fits = before.has_frame.fits in
+      record {
+        has_frame = record {
+          has_variable = λ number other within is_other.
+              grind_qf only (before.has_frame.has_variable number other within is_other,
+                value_of-with_value to n number variables, at, is_other, same);
+          has_scratch = λ index within.
+              changed-other stack address stored _ (omega only (fits, at, inside, within))
+              ∙ before.has_frame.has_scratch index within;
+          fits = fits;
+        };
+        keeps_callers = λ other above.
+            changed-other stack address stored other (omega only (at, above))
+            ∙ before.keeps_callers other above;
+      }
+
+  pub setting_scratch : (to address stored n : ℕ)
+      → to < scratch_words
+      → address ≡ word_at (scratch_at it) to
+      → stored ≡ n
+      → InFrame it frame base count variables
+          (λ other. cond (eqb other to) n (scratch_word other))
+          (changed stack address stored)
+  unfolding changed
+  setting_scratch to address stored n inside at same =
+      let fits = before.has_frame.fits in
+      record {
+        has_frame = record {
+          has_variable = λ number other within is_other.
+              changed-other stack address stored other
+                (omega only (fits, at, inside, within, is_other))
+              ∙ before.has_frame.has_variable number other within is_other;
+          has_scratch =
+              λ index within. grind_qf only (before.has_frame.has_scratch index within, at, same);
+          fits = fits;
+        };
+        keeps_callers = λ other above.
+            changed-other stack address stored other (omega only (fits, at, inside, above))
+            ∙ before.keeps_callers other above;
+      }
+
+  -- Anything may happen below the frame, and to the scratch words.
+  pub below_frame : (after : Stack) (new_words : ℕ → ℕ)
+      → HasScratch it frame base new_words after
+      → ((address : ℕ)
+          → IsCallers it (frame + 1 - frame_bytes) address
+          → after address ≡ stack address)
+      → InFrame it frame base count variables new_words after
+  below_frame after new_words has_scratch same =
+      let fits = before.has_frame.fits in
+      record {
+        has_frame = record {
+          has_variable = λ number other within is_other.
+              same other (omega only (fits, within, is_other))
+              ∙ before.has_frame.has_variable number other within is_other;
+          has_scratch = has_scratch;
+          fits = fits;
+        };
+        keeps_callers =
+            λ other above. same other (omega only (fits, above)) ∙ before.keeps_callers other above;
+      }
+
+  pub setting_below : (address n : ℕ)
+      → bottom it ≤ address × address + frame_bytes ≤ frame
+      → InFrame it frame base count variables scratch_word (changed stack address n)
+  setting_below address n between =
+      below_frame _ _
+        (λ index within.
+          changed-other stack address n _ (omega only (between, within, before.has_frame.fits))
+          ∙ before.has_frame.has_scratch index within)
+        λ other above. changed-other stack address n other (omega only (between, above))
+
+pub with_value-twice :
+    (to a b : ℕ) (now : Variables) → with_value to b (with_value to a now) ≡ with_value to b now
+with_value-twice zero _ _ [] = refl
+with_value-twice zero _ _ (_ ∷ _) = refl
+with_value-twice (suc to) a b [] = λ i. 0 ∷ with_value-twice to a b [] i
+with_value-twice (suc to) a b (first ∷ rest) = λ i. first ∷ with_value-twice to a b rest i
+
+abbrev pub are_scoped : (count : ℕ) → Expression → Expression → Bool
+are_scoped count a b = is_scoped count a && is_scoped count b
+
+abbrev pub all_scoped : (count : ℕ) → List Expression → Bool
+all_scoped _ [] = true
+all_scoped count (first ∷ rest) = is_scoped count first && all_scoped count rest
+
+abbrev pub is_well_scoped : (count : ℕ) → Statement → Bool
+is_well_scoped count (first ⨾ rest) = is_well_scoped count first && is_well_scoped count rest
+is_well_scoped count (assign to value) = ltb to count && is_scoped count value
+is_well_scoped count (set_scratch index value) = are_scoped count index value
+is_well_scoped count (atomic_read to _ base index) = ltb to count && are_scoped count base index
+is_well_scoped count (atomic_exchange to _ base index expected new) =
+    ltb to count && (are_scoped count base index && are_scoped count expected new)
+is_well_scoped count (if_else (compare _ left right) on_true on_false) =
+    are_scoped count left right && (is_well_scoped count on_true && is_well_scoped count on_false)
+is_well_scoped count (count_to counter limit body) =
+    ltb counter count && (is_scoped count limit && is_well_scoped count body)
+is_well_scoped count (invoke to _ arguments) =
+    ltb to count && leb (length arguments) max_variables && all_scoped count arguments
+is_well_scoped count (attempt to _ arguments) =
+    ltb to count && leb (length arguments) max_variables && all_scoped count arguments
+is_well_scoped count (return value) = is_scoped count value
+is_well_scoped _ _ = true
+
+pub is_skip_found : (statement : Statement) → is_skip statement ≡ true → statement ≡ skip
+is_skip_found skip _ = refl
+is_skip_found _ wrong = cc only wrong
+
+mod _ {it : Activation} (rules : Rules it) where
+  pub spares_frame : (index : ℕ)
+      → CanWrite it.caller index
+      → (it.handler ≡ 0) ⊎ (index < function_frame) ⊎ (item_frame ≤ index)
+  spares_frame index can = elim (dec_lt index function_frame) [
+    | yes before ↦ inr (inl before)
+    | no from ↦ elim (dec_lt index item_frame) [
+      | yes within ↦ inl (rules.only_if_trying (can.if_trying (omega only (from, within))))
+      | no after ↦ inr (inr (omega only after))
+    ]
+  ]

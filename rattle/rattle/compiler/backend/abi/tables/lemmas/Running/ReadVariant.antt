@@ -1,0 +1,352 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The stub that reads a value's variant.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is, Label as Bound, label_address
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Lemmas.Running use
+    From, IsValidWorld, forget_instruction, may_read, run, run_jump_out, symbol_is_low
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use
+    Core, byte_count, effective, load, negate, set_register, wrap
+from Rattle.assembler.types use
+    Bits16, Bits32, Bits64, Bits8, Equal, NotEqual, R12, R13, R14, R15, R8, Rax, Rbp, Rbx, Rcx, Rdi,
+    Ret, Rsi, Rsp, instruction-Register as Physical, instruction-Width as Width
+from Rattle.object.types use Runtime, Table
+from Rattle.table_listings.types use Line as Listed
+from Rattle.tables.specs.Lemmas.Running.Entrance use HasReturned, calls_runtime
+from Rattle.tables.specs.Lemmas.Running.Info use
+    Lists, Safe, finding_words, has_bytes, if_clear, if_set, loading_flag, loading_size
+from Rattle.tables.specs.Lemmas.Running.Matching use Entry, is_a_cache, world_with
+from Rattle.tables.specs.Lemmas.Running.Shared use Site, placement_of
+from Rattle.tables.specs.Lemmas.Running.Steps use
+    Keeps, adding, at_label, branching, in_instruction, in_register, in_table, jumping, loading,
+    masking, moving, past_label, returning, site_of, subtracting, the_view, within, word_bounds
+from Rattle.tables.specs.Lemmas.Running.Words use IsSaved
+from Rattle.tables.specs.Stubs use
+    above, decoding, find_variant_entrance, read_empty, read_variant_lines, reading
+from RattleFunction.Cache use no_updates
+from RattleLanguage.Bytes use range
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Shapes use Shape, variant_of_tag
+from RattleLanguage.Types use Concrete
+from RattleTableAssembly.Assembly use Label
+from RattleTableRuntime.Language use Name
+from RattleTableRuntime.Procedures use max_calls
+from RattleTableRuntime.Proofs.Explicit use find_variant_spec
+from RattleTables.Format use enum_flag, explicit_flag
+from RattleTables.Metadata use HasTag, IsWidth, digit_of, has_flag
+from RattleTables.Prepared use IsLaidOut
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+same_saved : (s t : Core) (r : Physical)
+    → IsSaved r
+    → ◌≡◌ {A = List ℕ}
+        [ s.register Rbx, s.register Rbp, s.register R12, s.register R13, s.register R14,
+          s.register R15 ]
+        [ t.register Rbx, t.register Rbp, t.register R12, t.register R13, t.register R14,
+          t.register R15 ]
+    → s.register r ≡ t.register r
+same_saved _ _ Rbx _ same = ap (λ (all : List ℕ). get_or all 0 0) same
+same_saved _ _ Rbp _ same = ap (λ (all : List ℕ). get_or all 1 0) same
+same_saved _ _ R12 _ same = ap (λ (all : List ℕ). get_or all 2 0) same
+same_saved _ _ R13 _ same = ap (λ (all : List ℕ). get_or all 3 0) same
+same_saved _ _ R14 _ same = ap (λ (all : List ℕ). get_or all 4 0) same
+same_saved _ _ R15 _ same = ap (λ (all : List ℕ). get_or all 5 0) same
+same_saved _ _ _ wrong _ = absurd (omega only wrong)
+
+-- How far a tag is past the first.
+is_steps : (size tag first : ℕ)
+    → IsWidth size
+    → first < 2 ^ 64
+    → bit_and (wrap (tag + negate first)) (256 ^ size - 1) ≡ (tag + 2 ^ 64 - first) % 256 ^ size
+is_steps size tag first is_width fits = elim is_width [
+  | inl same ↦
+      subst⁻¹ Claim same (bit_and-two-pow-sub-one 0 (wrap (tag + negate first)) ∙ omega only fits)
+  | inr (inl same) ↦
+      subst⁻¹ Claim same (bit_and-two-pow-sub-one 8 (wrap (tag + negate first)) ∙ omega only fits)
+  | inr (inr (inl same)) ↦
+      subst⁻¹ Claim same (bit_and-two-pow-sub-one 16 (wrap (tag + negate first)) ∙ omega only fits)
+  | inr (inr (inr (inl same))) ↦
+      subst⁻¹ Claim same (bit_and-two-pow-sub-one 32 (wrap (tag + negate first)) ∙ omega only fits)
+  | inr (inr (inr (inr same))) ↦
+      subst⁻¹ Claim same (bit_and-two-pow-sub-one 64 (wrap (tag + negate first)) ∙ omega only fits)
+]
+  where
+    Claim : ℕ → Type 0
+    Claim n = bit_and (wrap (tag + negate first)) (256 ^ n - 1) ≡ (tag + 2 ^ 64 - first) % 256 ^ n
+
+is_decoded : (steps count lowest other : ℕ)
+    → count < 2 ^ 16 × lowest < 2 ^ 16
+    → cond (ltb steps count) (wrap (lowest + steps)) other
+      ≡ cond (ltb steps count) (lowest + steps) other
+is_decoded steps count lowest other fits = grind_qf only fits
+
+mod _ (it : Entry) (back : ℕ) (is_back : load 8 (it.start.register Rsp) it.start.bytes ≡ back)
+    (is_low : IsUserAddress back) (ty : Concrete) (shape : Shape)
+    (has_shape : shape_of it.caller.executable.program.declarations ty ≡ some shape)
+    (laid_out : IsLaidOut it.caller.executable (the_view it) (it.start.register Rdi) ty) where
+  has_tag :
+      HasTag it.caller.executable.program.declarations
+        (the_view it).word
+        (it.start.register Rdi)
+        laid_out.1.info shape
+  has_tag = laid_out.1.tag shape has_shape
+
+  abbrev place : ℕ
+  place = it.start.register Rsi + shape.tag.start
+
+  abbrev tag : ℕ
+  tag = load shape.tag.size place it.start.bytes
+
+  mod _ (variant : ℕ)
+      (can_read : 0 < shape.tag.size → AllPass (may_read it.world) (range place shape.tag.size))
+      (is_variant : variant_of_tag shape tag ≡ some variant)
+      (rest : (t : Core)
+        → HasReturned it it.world.tables t
+        → t.register Rax ≡ variant
+        → From it.goal it.world back t) where
+    abbrev HasRead : (pc : ℕ) → Type 0
+    HasRead pc =
+        (s : Core)
+        → Keeps it s
+        → (s.register Rdi ≡ it.start.register Rdi)
+          × (s.register Rsi ≡ tag)
+          × (s.register R8 ≡ 256 ^ shape.tag.size - 1)
+        → Safe it pc s
+
+    abbrev IsLocated : (pc : ℕ) → Type 0
+    IsLocated pc =
+        (s : Core)
+        → Keeps it s
+        → (s.register Rdi ≡ it.start.register Rdi)
+          × (s.register Rcx ≡ shape.tag.size)
+          × (0 < shape.tag.size → s.register Rsi ≡ wrap place)
+        → Safe it pc s
+
+    finishes : {site : Site it} {from to : ℕ} {s : Core}
+        → Is Ret (placement_of it site) from to
+        → Keeps it s
+        → s.register Rax ≡ variant
+        → Safe it from s
+    finishes {site} {s} code keeps result =
+        returning it {site = site} back code keeps.1
+          ((λ i. load 8 (keeps.1 i) (keeps.0 i)) ∙ is_back) is_low
+          (rest _
+            (record {
+              has_grown = no_updates;
+              has_popped = ap (◌+ 8) keeps.1;
+              keeps_registers = λ r saved.
+                  same_saved (set_register Rsp (s.register Rsp + 8) s) it.start r saved keeps.2;
+              keeps_bytes = λ address _ _ i. keeps.0 i address;
+            })
+            result)
+
+    looks_up :
+        has_flag laid_out.1.info explicit_flag ≡ true
+        → HasRead (it.linked.address (Runtime (Table find_variant_entrance)))
+    looks_up is_explicit s keeps facts =
+        let before = it.may_call in
+        let later : Entry = record it {
+          start = s;
+          may_call = record {
+            is_valid = subst⁻¹ (IsValidWorld it.world) keeps.0 before.is_valid;
+            depth = before.depth;
+            is_running = before.is_running;
+            has_top = keeps.1 ∙ before.has_top;
+            has_stack = before.has_stack;
+            has_word = λ address n lent.
+                let (over, private, value) = before.has_word address n lent in
+                (omega only (over, keeps.1), private, ap (load 8 address) keeps.0 ∙ value);
+            may_run_out = before.may_run_out;
+            may_abort = before.may_abort;
+          };
+        } in
+        calls_runtime later find_variant_entrance Name.find_variant max_calls
+          [ it.start.register Rdi, tag ]
+          (λ result after. (result ≡ variant) × (after.tables ≡ it.world.tables)) refl
+          (omega only is_low)
+          (elim [
+            | zero ↦ λ _. facts.0
+            | suc zero ↦ λ _. facts.1
+            | suc (suc _) ↦ λ inside. absurd (omega only inside)
+          ])
+          (λ scratch_word.
+            find_variant_spec it.caller (is_a_cache it no_updates) (it.start.register Rdi) ty shape
+              (laid_out, is_explicit, has_shape) scratch_word tag variant (omega only is_low)
+              (load-lt _ _ _) is_variant _ (refl, refl))
+          back ((λ i. load 8 (keeps.1 i) (keeps.0 i)) ∙ is_back) is_low
+          λ after t given returned.
+            subst⁻¹ (λ tables. From it.goal (world_with it tables) back t) given.1
+              (rest t
+                (record {
+                  has_grown = no_updates;
+                  has_popped = returned.has_popped ∙ ap (◌+ 8) keeps.1;
+                  keeps_registers = λ r saved.
+                      returned.keeps_registers r saved ∙ same_saved s it.start r saved keeps.2;
+                  keeps_bytes = λ address outside apart.
+                      returned.keeps_bytes address outside apart ∙ λ i. keeps.0 i address;
+                })
+                given.0)
+
+    mod _ (site : Site it) (bound : Label → Bound) where
+      decodes :
+          has_flag laid_out.1.info enum_flag ≡ true
+          → (from to : ℕ) → Lists it site bound (decoding []) from to
+          → HasRead from
+      decodes is_enum from to code s keeps facts =
+          loading_flag it ty laid_out {site = site} 3 code.first code.rest.first keeps facts.0 λ _.
+            branching Equal (bound 6) code.rest.rest.first code.rest.rest.rest.first in_instruction
+              refl
+              (λ _ is_clear.
+                let (first, packed, has_first, has_packed, words) =
+                  has_tag.if_enum is_enum (if_clear _ 7 is_clear) in
+                let one = word_bounds it _ _ has_first in
+                let two = word_bounds it _ _ has_packed in
+                let steps = (tag + 2 ^ 64 - first) % 256 ^ shape.tag.size in
+                let tail = code.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+                at_label (placement_of it site) (bound 6) _ _ code.rest.rest.rest.rest.rest.first (
+                  finding_words it ty laid_out {site = site}
+                    code.rest.rest.rest.rest.rest.rest.first
+                    code.rest.rest.rest.rest.rest.rest.rest.first
+                    code.rest.rest.rest.rest.rest.rest.rest.rest.first keeps facts.0
+                    (omega only one.0)
+                    λ _ _ lower _ is_lower.
+                      subtracting tail.first
+                        (in_table it _ first has_first keeps.0 (omega only (is_lower, one)))
+                        (wrap (tag + negate first)) (ap (λ n. wrap (n + negate first)) facts.1)
+                        λ _.
+                          masking tail.rest.first in_register steps
+                            (ap (bit_and (wrap (tag + negate first))) facts.2
+                              ∙ is_steps shape.tag.size tag first has_tag.size.1 one.2)
+                            (loading it {site = site} tail.rest.rest.first
+                              (within it has_packed 0 6 refl).1 keeps.0 (digit_of packed 0 16)
+                              (omega only (is_lower, two))
+                              (adding tail.rest.rest.rest.first in_register _ refl λ _.
+                                loading it {site = site} tail.rest.rest.rest.rest.first
+                                  (within it has_packed 4 2 refl).1 keeps.0 (digit_of packed 32 16)
+                                  (omega only (is_lower, two))
+                                  (loading it {site = site} tail.rest.rest.rest.rest.rest.first
+                                    (within it has_packed 2 4 refl).1 keeps.0
+                                    (digit_of packed 16 16) (omega only (is_lower, two))
+                                    (run tail.rest.rest.rest.rest.rest.rest.first tt tt refl (
+                                      run tail.rest.rest.rest.rest.rest.rest.rest.first refl tt refl
+                                        (finishes {site = site}
+                                          tail.rest.rest.rest.rest.rest.rest.rest.rest.first keeps
+                                          (is_decoded steps (digit_of packed 16 16)
+                                              (digit_of packed 0 16) (digit_of packed 32 16)
+                                              (omega only is_low)
+                                            ∙ words.decodes tag variant (load-lt _ _ _)
+                                                is_variant)))))))))
+              λ _ is_set.
+                run_jump_out code.rest.rest.rest.rest.first (symbol_is_low it.linked _)
+                  λ _. forget_instruction (looks_up (if_set _ 7 is_set) _ keeps facts)
+
+      reads_width :
+          (width : Width) (name : Label) (others : List Listed) (from to : ℕ)
+          (code : Lists it site bound (reading width name others) from to)
+          → HasRead (label_address (placement_of it site) (bound 5))
+          → (¬ (shape.tag.size ≡ byte_count width) → IsLocated code.rest.rest.rest.rest.rest.middle)
+          → IsLocated from
+      reads_width width name _ from to code has_read otherwise s keeps facts =
+          branching NotEqual (bound name) code.first code.rest.first in_instruction refl
+            (λ _ differs.
+              at_label (placement_of it site) (bound name) _ _ code.rest.rest.rest.rest.rest.first
+                (otherwise (grind_qf only (differs, facts.1)) _ keeps facts))
+            λ flags matches.
+              let same : shape.tag.size ≡ byte_count width = grind_qf only (matches, facts.1) in
+              let positive : 0 < shape.tag.size = omega only (same, has_bytes width) in
+              let allowed = can_read positive in
+              let is_place : place ≡ effective (above Rsi 0) s =
+                omega only (allowed.is_low, facts.2 positive) in
+              run code.rest.rest.first tt
+                (subst (AllPass (may_read it.world)) (λ i. range (is_place i) (same i)) allowed)
+                refl
+                (run code.rest.rest.rest.first tt tt refl (
+                  jumping (bound 5) code.rest.rest.rest.rest.first (
+                    has_read _ keeps (facts.0, λ i. load (sym same i) (sym is_place i) (keeps.0 i),
+                      ap (λ n. 256 ^ n - 1) (sym same)))))
+
+    pub reads_variant : From it.goal it.world (it.linked.address (Runtime (Table 254))) it.start
+    unfolding load
+    reads_variant =
+        let found = it.host.has_runtime.has_read_variant in
+        let site = site_of it 254 read_variant_lines found in
+        let bound = found.meets.0 in
+        let code = found.meets.1 in
+        let (offset, has_offset, is_offset) = has_tag.offset in
+        let if_empty : shape.tag.size ≡ 0 → 0 ≡ tag =
+          λ is_empty i. load (sym is_empty i) place it.start.bytes in
+        loading_flag it ty laid_out {site = site} 2 code.first code.rest.first (refl, refl, refl)
+          refl
+          λ _.
+            branching NotEqual (bound 0) code.rest.rest.first code.rest.rest.rest.first
+              in_instruction refl
+              (λ _ is_set.
+                let eight = code.rest.rest.rest.rest.rest.rest.rest.rest in
+                let one = eight.rest.rest.rest.rest.rest.rest in
+                let four = one.rest.rest.rest.rest.rest.rest in
+                let two = four.rest.rest.rest.rest.rest.rest in
+                let last = two.rest.rest.rest.rest.rest.rest in
+                let decoded =
+                  decodes site bound (if_set _ 3 (grind_qf only is_set)) _ _ last.rest.rest.rest in
+                let has_read : HasRead (label_address (placement_of it site) (bound 5)) =
+                  λ s keeps facts.
+                    at_label (placement_of it site) (bound 5) _ _ last.rest.rest.first
+                      (decoded s keeps facts) in
+                let located : IsLocated code.rest.rest.rest.rest.rest.rest.rest.middle =
+                  reads_width site bound Bits64 1
+                    (reading Bits8 2
+                      (reading Bits32 3 (reading Bits16 4 (read_empty (decoding [])))))
+                    _ _ eight has_read
+                    λ not_eight.
+                      reads_width site bound Bits8 2
+                        (reading Bits32 3 (reading Bits16 4 (read_empty (decoding [])))) _ _ one
+                        has_read
+                        λ not_one.
+                          reads_width site bound Bits32 3
+                            (reading Bits16 4 (read_empty (decoding []))) _ _ four has_read
+                            λ not_four.
+                              reads_width site bound Bits16 4 (read_empty (decoding [])) _ _ two
+                                has_read
+                                λ not_two s keeps facts.
+                                  let is_empty : shape.tag.size ≡ 0 =
+                                    omega only
+                                      (has_tag.size.1, not_eight, not_one, not_four, not_two) in
+                                  moving last.first in_instruction (
+                                    moving last.rest.first in_instruction (
+                                      past_label (placement_of it site) (bound 5) _ _
+                                        last.rest.rest.first
+                                        (decoded _ keeps (facts.0, if_empty is_empty,
+                                          ap (λ n. 256 ^ n - 1) (sym is_empty))))) in
+                at_label (placement_of it site) (bound 0) _ _ code.rest.rest.rest.rest.rest.first (
+                  adding code.rest.rest.rest.rest.rest.rest.first
+                    (in_table it _ offset has_offset refl
+                      (omega only (word_bounds it _ _ has_offset)))
+                    _ refl
+                    λ _.
+                      loading_size it ty laid_out {site = site}
+                        code.rest.rest.rest.rest.rest.rest.rest.first (refl, refl, refl) refl
+                        shape.tag.size has_tag.size.0
+                        (located _ (refl, refl, refl) (refl, refl,
+                            λ positive.
+                              ap (λ n. wrap (it.start.register Rsi + n)) (is_offset positive)))))
+              λ _ is_clear.
+                let not_enum =
+                  if_clear (has_flag laid_out.1.info enum_flag) 3 (grind_qf only is_clear) in
+                let (is_empty, is_first) = has_tag.unless_enum not_enum in
+                finishes {site = site} code.rest.rest.rest.rest.first (refl, refl, refl)
+                  (ap (λ b. cond b 4 0) not_enum
+                    ∙ sym (
+                        is_first variant
+                          (ap (variant_of_tag shape) (if_empty is_empty) ∙ is_variant)))

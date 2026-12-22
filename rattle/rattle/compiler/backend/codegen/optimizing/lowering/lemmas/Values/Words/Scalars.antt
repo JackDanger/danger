@@ -1,0 +1,536 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each operator and cast on a scalar of one word gives the word of MIR's result.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Float, Size
+from Rattle.mid.specs.Ops use bin
+from Rattle.mir.specs.Meaning use binary_op_of, ty_of, unary_op_of
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp,
+    ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
+use Rattle.o3_rules.specs.Lemmas.Floats.Casts as FloatCasts
+use Rattle.o3_rules.specs.Lemmas.Floats.Operators as FloatOperators
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use IsWordOf
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use typed_size
+from Rattle.o3_tracking.specs.Floats use EachCast, HasFormat, HoldsFloat, IsFloatType, format_for
+from Rattle.o3_tracking.specs.Known use size_in
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsResult, IsScalar
+from Rattle.o3_words.specs.Lemmas.Integers use
+    Fits, Kind, as_u64, bits_for, for_each_int, int_for, type_for
+from Rattle.o3_words.specs.Lemmas.Long.Parts use long_type
+from Rattle.o3_words.types use Int
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_local, covers_unary
+from Rattle.to_mid.specs.Internal.Words.Scalars use
+    apply, as_number as to_mid-specs-Internal-Words-Scalars-as_number, can_apply, can_be_float,
+    can_be_int, can_operate, covers_binary, is_long, kind_of, low_bit, operate, to_float, to_int
+from Rattle.to_mid.specs.Lemmas.Values.Operands use type_of
+from Rattle.to_mid.specs.Lemmas.Values.Words.Operators use
+    bool_unary, casting, integer_unary, on_bools, on_integers, pointer_binary
+from Rattle.to_mid.types use scalar-Scalar as Scalar
+from Rattle.wide_run.specs.Run use Floats
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Values use type_of_encoded, value_size
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use binary32, binary64
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Floats use as_float_type
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Operators use
+    binary_value, cast_value, rounded_value, saturated_value, truncated_value, unary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-lt
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Pointer, Value, Values, eqb_IntTy, fits, to_bits, width
+from RattleLemmas.Widths use of_bool
+from RattleLemmas.Words use truncate
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Kinds
+
+-- No cast gives such a type. Of these, only pointers have values.
+abbrev pub is_address : Mir.Ty → Bool
+is_address Mir.raw_pointer = true
+is_address Mir.non_null = true
+is_address Mir.usize = true
+is_address Mir.isize = true
+is_address _ = false
+
+abbrev pub IsTypeOf : Scalar → Mir.Ty → Type 0
+IsTypeOf Scalar.Bool ty = ty ≡ Mir.bool
+IsTypeOf (Scalar.Int int) ty =
+    (ty ≡ Mir.int (type_of int))
+    ⊎ ((is_address ty ≡ true) × ((ty ≡ Mir.isize) ⊎ (int ≡ int_for as_u64)))
+IsTypeOf (Scalar.Float f) ty = IsFloatType (format_for f) ty
+IsTypeOf (Scalar.Long signed) ty = ty ≡ Mir.int (long_type signed)
+
+abbrev pub IsOfKind : Scalar → Value → Type 0
+IsOfKind Scalar.Bool (Value.bool _) = Unit
+IsOfKind (Scalar.Int int) (Value.int ty _) = ty ≡ type_of int
+IsOfKind (Scalar.Int int) (Value.ptr _) = int ≡ int_for as_u64
+IsOfKind (Scalar.Float f) value = HasFormat (format_for f) value
+IsOfKind (Scalar.Long signed) (Value.int ty _) = ty ≡ long_type signed
+IsOfKind _ _ = ⊥
+
+as_kind :
+    (ty : Mir.Ty) (own kind : Scalar) → Some own ≡ Some kind → IsTypeOf own ty → IsTypeOf kind ty
+as_kind ty own kind same =
+    let equal : own ≡ kind = cc only same in subst (λ it. IsTypeOf it ty) equal
+
+pub type_of_kind : (ty : Ty) (kind : Scalar) → kind_of ty ≡ Some kind → IsTypeOf kind (ty_of ty)
+type_of_kind Ty.Unit _ never = absurd (cc only never)
+type_of_kind (Ty.Term _) _ never = absurd (cc only never)
+type_of_kind Ty.Bool kind same = as_kind Mir.bool _ kind same refl
+type_of_kind Ty.Isize kind same = as_kind Mir.isize _ kind same (inr (refl, inl refl))
+type_of_kind (Ty.Int IntTy.U128) kind same = as_kind (Mir.int Mir.u128) _ kind same refl
+type_of_kind (Ty.Int IntTy.I128) kind same = as_kind (Mir.int Mir.i128) _ kind same refl
+type_of_kind (Ty.Int ty) kind same = as_kind (ty_of (Ty.Int ty)) _ kind same (inl refl)
+type_of_kind (Ty.Float Format.Binary32) kind same = as_kind (Mir.Ty.float binary32) _ kind same refl
+type_of_kind (Ty.Float Format.Binary64) kind same = as_kind (Mir.Ty.float binary64) _ kind same refl
+type_of_kind (Ty.MaybeNan Format.Binary32) kind same =
+    as_kind (Mir.Ty.maybe_nan binary32) _ kind same refl
+type_of_kind (Ty.MaybeNan Format.Binary64) kind same =
+    as_kind (Mir.Ty.maybe_nan binary64) _ kind same refl
+type_of_kind ty kind same = as_kind (ty_of ty) _ kind same (inr (refl, inr refl))
+
+no_aggregate : (own : Mir.Ty) (ty : Concrete) (variant : ℕ) (fields : Values)
+    → bind
+        (scalar_layout x86_64 own)
+        (λ (layout : Layout). layout.encode 0 (Value.aggregate ty variant fields))
+      ≡ none
+no_aggregate (Mir.Ty.float binary32) _ _ _ = refl
+no_aggregate (Mir.Ty.maybe_nan binary32) _ _ _ = refl
+no_aggregate _ _ _ _ = refl
+
+abbrev pub HasOwnType : Mir.Ty → Value → Type 0
+HasOwnType own value =
+    (Convention.type_of value ≡ scalar own)
+    ⊎ ((Convention.type_of value ≡ scalar Mir.raw_pointer) × (scalar own ≡ scalar Mir.non_null))
+
+pub of_own_type : (kind : Scalar) (own : Mir.Ty) (value : Value)
+    → IsScalar value
+    → IsTypeOf kind own
+    → HasOwnType own value
+    → IsOfKind kind value
+of_own_type _ _ (Value.any_bytes _ _) never _ _ = absurd never
+of_own_type _ _ (Value.aggregate _ _ _) never _ _ = absurd never
+of_own_type Scalar.Bool _ (Value.bool _) _ _ _ = tt
+of_own_type (Scalar.Float _) (Mir.Ty.float _) value _ is_type has = grind_qf only (is_type, has)
+of_own_type (Scalar.Float _) (Mir.Ty.maybe_nan _) value _ is_type has = grind_qf only (is_type, has)
+of_own_type (Scalar.Float _) _ _ _ never _ = absurd never
+of_own_type _ own _ _ is_type has = grind_qf only (is_type, has)
+
+scalar_of_kind : (kind : Scalar) (value : Value) → IsOfKind kind value → IsScalar value
+scalar_of_kind Scalar.Bool (Value.any_bytes _ _) never = never
+scalar_of_kind _ (Value.any_bytes _ _) never = never
+scalar_of_kind Scalar.Bool (Value.aggregate _ _ _) never = never
+scalar_of_kind _ (Value.aggregate _ _ _) never = never
+scalar_of_kind _ _ _ = tt
+
+mod _ (context : Context) (is_x86 : context.declarations.target ≡ x86_64) where
+  pub resolved : (ty : Ty) (kind : Scalar)
+      → kind_of ty ≡ Some kind
+      → (own : Mir.Ty) × (concrete context (ty_of ty) ≡ some (scalar own)) × IsTypeOf kind own
+  resolved Ty.Unit _ never = absurd (cc only never)
+  resolved (Ty.Term _) _ never = absurd (cc only never)
+  resolved Ty.Usize kind same =
+      (Mir.int Mir.u64, rw is_x86, as_kind (Mir.int Mir.u64) _ kind same (inl refl))
+  resolved Ty.Isize kind same =
+      (Mir.int Mir.i64, rw is_x86, as_kind (Mir.int Mir.i64) _ kind same (inl refl))
+  resolved ty kind same = (ty_of ty, refl, type_of_kind ty kind same)
+
+  pub kind_of_value : (ty own : Mir.Ty) (kind : Scalar) (value : Value)
+      → concrete context ty ≡ some (scalar own)
+      → IsTypeOf kind own
+      → has_type context value ty ≡ true
+      → IsOfKind kind value
+  kind_of_value ty own kind value is_scalar is_type is_typed =
+      let encoding = λ (it : Value) (layout : Layout). layout.encode 0 it in
+      let (bytes, encoded) =
+        the_value (bind (layout_of context.declarations (scalar own)) (encoding value))
+          (rw is_scalar at is_typed) in
+      let (layout, has_layout, encodes) =
+        bind_found (layout_of context.declarations (scalar own)) (encoding value) encoded in
+      let has = type_of_encoded context.declarations layout 0 value bytes encodes _ has_layout in
+      let on_x86 = ap (λ target. bind (scalar_layout target own) (encoding value)) (sym is_x86) in
+      let is_one : (it : Value) → value ≡ it → IsScalar it = elim [
+        | Value.aggregate other variant fields ↦ λ same. cc only (
+            sym (no_aggregate own other variant fields)
+            ∙ ap (λ it. bind (scalar_layout x86_64 own) (encoding it)) (sym same)
+            ∙ on_x86
+            ∙ encoded)
+        | Value.any_bytes _ _ ↦ λ same. grind_qf only (rw same at has)
+        | _ ↦ λ _. tt
+      ] in
+      of_own_type kind own value (is_one value refl) is_type has
+
+  short_kind : (ty : Ty) (kind : Scalar) (value : Value)
+      → kind_of ty ≡ Some kind
+      → has_type context value (ty_of ty) ≡ true
+      → IsScalar value
+  short_kind ty kind value is_kind is_typed =
+      let (own, is_scalar, is_type) = resolved ty kind is_kind in
+      scalar_of_kind kind value (kind_of_value (ty_of ty) own kind value is_scalar is_type is_typed)
+
+  general_is_scalar : (ty : Ty) (value : Value)
+      → covers_local (ty_of ty) ≡ true
+      → has_type context value (ty_of ty) ≡ true
+      → IsScalar value
+  general_is_scalar Ty.Unit (Value.any_bytes _ _) _ never = cc only never
+  general_is_scalar Ty.Unit (Value.aggregate _ _ _) _ never = cc only never
+  general_is_scalar Ty.Unit _ _ _ = tt
+  general_is_scalar (Ty.Term _) _ never _ = absurd (cc only never)
+  general_is_scalar ty value _ is_typed = short_kind ty _ value refl is_typed
+
+  general_size : (ty : Ty) → covers_local (ty_of ty) ≡ true → size_in context (some (ty_of ty)) ≤ 8
+  general_size (Ty.Term _) never = absurd (cc only never)
+  general_size (Ty.Float _) never = absurd (cc only never)
+  general_size (Ty.MaybeNan _) never = absurd (cc only never)
+  general_size (Ty.Int IntTy.U128) never = absurd (cc only never)
+  general_size (Ty.Int IntTy.I128) never = absurd (cc only never)
+  general_size Ty.Unit _ = omega only
+  general_size Ty.Bool _ = omega only
+  general_size (Ty.Int _) _ = omega only
+  general_size _ _ = rw is_x86 (omega only)
+
+  pub general_is_short : (ty : Ty) (value : Value)
+      → covers_local (ty_of ty) ≡ true
+      → has_type context value (ty_of ty) ≡ true
+      → IsScalar value × (value_size context.declarations value ≤ 8)
+  general_is_short ty value is_general is_typed = (general_is_scalar ty value is_general is_typed,
+      rw (typed_size context (ty_of ty) value is_typed) (general_size ty is_general))
+
+-- ## Words
+
+pub is_small : (kind : Kind) (a : ℤ) → bits_for kind a < 2 ^ 64
+is_small kind a = let below = to_bits-lt (type_for kind) a in grind_qf only below
+
+int_word :
+    (kind : Kind) (a : ℤ) (x : ℕ) → IsWordOf x (Value.int (type_for kind) a) → x ≡ bits_for kind a
+int_word kind a _ it = it.is_all (subst⁻¹ (◌< 2 ^ 64) it.is_number (is_small kind a)) ∙ it.is_number
+
+bool_word : (b : Bool) (x : ℕ) → IsWordOf x (Value.bool b) → x ≡ of_bool b
+bool_word b _ it = it.is_all (grind_qf only it.is_number) ∙ it.is_number
+
+pointer_word :
+    (pointer : Pointer) (x : ℕ) → IsWordOf x (Value.ptr pointer) → x ≡ pointer.address % 2 ^ 64
+pointer_word _ _ it = it.is_all (omega only it.is_number) ∙ it.is_number
+
+pub float_word : (x : ℕ) (value : Value) → IsWordOf x value → HoldsFloat x value
+float_word x (Value.float own bits) it =
+    subst⁻¹ (λ n. IsNumberOf n (Value.float own bits)) (it.is_all (grind_qf only it.is_number))
+      it.is_number
+float_word x (Value.maybe_nan own bits) it =
+    subst⁻¹ (λ n. IsNumberOf n (Value.maybe_nan own bits))
+      (it.is_all (grind_qf only it.is_number.0)) it.is_number
+float_word _ _ _ = tt
+
+-- What holds of each kind of integer, with its word.
+by_int : (P : Int → Value → ℕ → Type 0)
+    → ((kind : Kind) (a : ℤ)
+        → Fits kind a
+        → P (int_for kind) (Value.int (type_for kind) a) (bits_for kind a))
+    → (int : Int) (ty : Mir.IntTy) (a : ℤ) (x : ℕ) → ty ≡ type_of int
+    → IsWordOf x (Value.int ty a)
+    → P int (Value.int ty a) x
+by_int P holds int _ a x same is_word =
+    subst⁻¹ (λ own. P int (Value.int own a) x) same
+      (for_each_int
+        (λ it. IsWordOf x (Value.int (type_of it) a) → P it (Value.int (type_of it) a) x)
+        (λ kind it.
+          subst⁻¹ (P (int_for kind) (Value.int (type_for kind) a)) (int_word kind a x it)
+            (holds kind a it.is_valid))
+        int (subst (λ own. IsWordOf x (Value.int own a)) same is_word))
+
+-- ## Operators
+
+low_bits : (ty : Mir.IntTy) {b : ℤ} (y : ℕ)
+    → IsWordOf y (Value.int ty b)
+    → y % 2 ^ 64 ≡ to_bits ty b % 2 ^ 64
+low_bits _ _ it = it.is_low ∙ ap (λ n. n % 2 ^ 64) it.is_number
+
+same_cut :
+    (s : Size) (y z : ℕ) → y % 2 ^ 64 ≡ z % 2 ^ 64 → truncate (size s) y ≡ truncate (size s) z
+same_cut Size.S32 y z same = omega only same
+same_cut Size.S64 y z same = same
+
+same_amount : (kind : Kind) (x y z : ℕ)
+    → y % 2 ^ 64 ≡ z % 2 ^ 64
+    → let Same = λ (operator : BinaryOp).
+      Words.operate (int_for kind) operator x y ≡ Words.operate (int_for kind) operator x z in
+      ((mode : Mode) → Same (BinaryOp.Shl mode))
+      × ((mode : Mode) → Same (BinaryOp.Shr mode))
+      × Same BinaryOp.RotateLeft
+      × Same BinaryOp.RotateRight
+same_amount kind x y z same =
+    let short = same_cut Size.S32 y z same in
+    let long = same_cut Size.S64 y z same in
+    (λ mode. grind_qf only (short, long), λ mode. grind_qf only (short, long),
+      grind_qf only (short, long), grind_qf only (short, long))
+
+-- Only a shift takes an integer of another type, and it reads the low bits.
+low_amount : (kind : Kind) (operator : BinaryOp) (ty : Mir.IntTy) (a b : ℤ) (y : ℕ)
+    → IsWordOf y (Value.int ty b)
+    → let x = bits_for kind a in
+      let result =
+        binary_value (binary_op_of operator) (Value.int (type_for kind) a) (Value.int ty b) in
+      let Goal = λ (right : ℕ).
+        IsResult
+          (Words.can_operate (int_for kind) operator x right)
+          (Words.operate (int_for kind) operator x right)
+          result in
+      Goal (to_bits ty b) → Goal y
+low_amount kind (BinaryOp.Shl mode) ty a _ y it =
+    let (same, _, _, _) = same_amount kind (bits_for kind a) y _ (low_bits ty y it) in
+    λ holds. rw (same mode) holds
+low_amount kind (BinaryOp.Shr mode) ty a _ y it =
+    let (_, same, _, _) = same_amount kind (bits_for kind a) y _ (low_bits ty y it) in
+    λ holds. rw (same mode) holds
+low_amount kind BinaryOp.RotateLeft ty a _ y it =
+    let (_, _, same, _) = same_amount kind (bits_for kind a) y _ (low_bits ty y it) in
+    λ holds. rw same holds
+low_amount kind BinaryOp.RotateRight ty a _ y it =
+    let (_, _, _, same) = same_amount kind (bits_for kind a) y _ (low_bits ty y it) in
+    λ holds. rw same holds
+low_amount kind operator ty a b y it = λ holds.
+    by_test (eqb_IntTy (type_for kind) ty)
+      (λ is_same.
+        let same = eq_of_eqb_IntTy (type_for kind) ty is_same in
+        let is_word =
+          int_word kind b y (subst⁻¹ (λ own. IsWordOf y (Value.int own b)) same it)
+          ∙ ap (λ own. to_bits own b) same in
+        rw is_word holds)
+      λ differs. rw differs tt
+
+mod _ (floats : Floats) where
+  pub applying : (kind : Scalar) (operator : UnaryOp) (a : Value) (x : ℕ)
+      → is_long kind ≡ false
+      → ((int : Int) → kind ≡ Scalar.Int int → covers_unary (unary_op_of operator) ≡ true)
+      → IsOfKind kind a
+      → IsWordOf x a
+      → IsResult
+          (can_apply floats kind operator x)
+          (apply floats kind operator x)
+          (unary_value (unary_op_of operator) a)
+  applying Scalar.Bool operator (Value.bool b) x _ _ _ is_word =
+      rw (bool_word b x is_word) (bool_unary (unary_op_of operator) b)
+  applying (Scalar.Int int) operator (Value.int ty a) x _ covered is_kind is_word =
+      by_int
+        (λ it value n.
+          IsResult true (Words.apply it operator n) (unary_value (unary_op_of operator) value))
+        (λ kind own fits. integer_unary kind operator own (covered int refl) fits) int ty a x
+        is_kind is_word
+  applying (Scalar.Int _) UnaryOp.Neg (Value.ptr _) _ _ _ _ _ = tt
+  applying (Scalar.Int _) _ (Value.ptr _) _ _ _ _ _ = tt
+  applying (Scalar.Float f) operator a x _ _ is_kind is_word =
+      FloatOperators.applying floats f operator x a is_kind (float_word x a is_word)
+  applying (Scalar.Long _) _ _ _ never _ _ _ = absurd (cc only never)
+  applying _ _ _ _ _ _ never _ = absurd never
+
+  pub operating : (kind : Scalar) (operator : BinaryOp) (a b : Value) (x y : ℕ)
+      → is_long kind ≡ false
+      → covers_binary kind operator ≡ true
+      → IsOfKind kind a
+      → IsWordOf x a
+      → IsWordOf y b
+      → IsResult
+          (can_operate floats kind operator x y)
+          (operate floats kind operator x y)
+          (binary_value (binary_op_of operator) a b)
+  operating Scalar.Bool operator (Value.bool a) (Value.bool b) x y _ _ _ first second =
+      rw (bool_word a x first, bool_word b y second) (on_bools operator a b)
+  operating Scalar.Bool BinaryOp.CopySign (Value.bool _) _ _ _ _ _ _ _ _ = tt
+  operating Scalar.Bool _ (Value.bool _) _ _ _ _ _ _ _ _ = tt
+  operating (Scalar.Int int) operator (Value.int ty a) (Value.int other b) x y _ covered is_kind
+        first second =
+      by_int
+        (λ it value n.
+          IsResult (Words.can_operate it operator n y) (Words.operate it operator n y)
+            (binary_value (binary_op_of operator) value (Value.int other b)))
+        (λ kind own fits.
+          low_amount kind operator other own b y second
+            (on_integers kind operator other own b covered fits second.is_valid))
+        int ty a x is_kind first
+  operating (Scalar.Int _) BinaryOp.CopySign (Value.int _ _) _ _ _ _ _ _ _ _ = tt
+  operating (Scalar.Int _) _ (Value.int _ _) _ _ _ _ _ _ _ _ = tt
+  operating (Scalar.Int _) operator (Value.ptr a) (Value.ptr b) x y _ covered is_kind first second =
+      rw (is_kind, pointer_word a x first, pointer_word b y second)
+        (pointer_binary operator a b covered first.is_valid second.is_valid)
+  operating (Scalar.Int _) BinaryOp.CopySign (Value.ptr _) _ _ _ _ _ _ _ _ = tt
+  operating (Scalar.Int _) _ (Value.ptr _) _ _ _ _ _ _ _ _ = tt
+  operating (Scalar.Float f) operator a b x y _ covered is_kind first second =
+      FloatOperators.operating floats f operator x y a b covered is_kind (float_word x a first)
+        (float_word y b second)
+  operating (Scalar.Long _) _ _ _ _ _ never _ _ _ _ = absurd (cc only never)
+  operating _ _ _ _ _ _ _ _ never _ _ = absurd never
+
+-- ## Casts
+
+abbrev pub conversion : Mode → Mir.Ty → Value → Option Value
+conversion Mode.Wrapping = truncated_value
+conversion Mode.Saturating = saturated_value
+conversion _ = cast_value
+
+-- The code of an exact cast serves a rounding one too.
+abbrev pub CastsIn : Mode → (Goal : Option Value → Type 0) → Mir.Ty → Value → Type 0
+CastsIn mode Goal to a =
+    Goal (conversion mode to a)
+    × (mode ≡ Mode.Strict → (rounding : Mir.Mode) → Goal (rounded_value rounding to a))
+
+every_cast : (mode : Mode) (Goal : Option Value → Type 0) (to : Mir.Ty) (a : Value)
+    → EachCast Goal Goal to a
+    → CastsIn mode Goal to a
+every_cast Mode.Wrapping _ _ _ each = (each.truncating, λ never. absurd (cc only never))
+every_cast Mode.Saturating _ _ _ each = (each.saturating, λ never. absurd (cc only never))
+every_cast _ _ _ _ each = (each.exact, λ _. each.rounding)
+
+pub rounds_to_none : (rounding : Mir.Mode) (to : Mir.Ty) (a : Value)
+    → as_float_type to ≡ none
+    → rounded_value rounding to a ≡ none
+rounds_to_none _ (Mir.float _) _ never = absurd (cc only never)
+rounds_to_none _ (Mir.maybe_nan _) _ never = absurd (cc only never)
+rounds_to_none rounding _ a _ = grind_qf only
+
+pub no_cast : (mode : Mode) (Goal : Option Value → Type 0) (to : Mir.Ty) (a : Value)
+    → Goal none
+    → (is_address to ≡ true) ⊎ ((pointer : Pointer) × (a ≡ Value.ptr pointer))
+    → CastsIn mode Goal to a
+no_cast mode Goal to a of_none is_excluded =
+    let fails : (conversion mode to a ≡ none)
+        × ((rounding : Mir.Mode) → rounded_value rounding to a ≡ none) =
+      elim is_excluded [
+        | inl is_one ↦
+            (grind_qf only is_one, λ rounding. rounds_to_none rounding to a (grind_qf only is_one))
+        | inr (_, same) ↦ rw same (grind_qf only, λ rounding. grind_qf only)
+      ] in
+    (subst⁻¹ Goal fails.0 of_none, λ _ rounding. subst⁻¹ Goal (fails.1 rounding) of_none)
+
+pub no_rounding : (Goal : Option Value → Type 0) (ty : Mir.IntTy) (a : Value) (rounding : Mir.Mode)
+    → Goal none
+    → Goal (rounded_value rounding (Mir.int ty) a)
+no_rounding Goal ty a rounding =
+    let fails : rounded_value rounding (Mir.int ty) a ≡ none = grind_qf only in subst⁻¹ Goal fails
+
+is_low_bit : (b : Bool) → low_bit (of_bool b) ≡ of_bool b
+unfolding bin
+is_low_bit true = refl
+is_low_bit false = refl
+
+bool_to_int : (to : Kind) (mode : Mode) (b : Bool)
+    → IsResult
+        (Words.can_cast Words.u8 (int_for to) mode (of_bool b))
+        (Words.cast Words.u8 (int_for to) mode (of_bool b))
+        (conversion mode (Mir.int (type_for to)) (Value.bool b))
+bool_to_int _ Mode.Saturating _ = tt
+bool_to_int to _ b = grind_qf
+
+int_to_int : (from to : Kind) (mode : Mode) (a : ℤ)
+    → ¬ (mode ≡ Mode.AnyNan)
+    → Fits from a
+    → IsResult
+        (Words.can_cast (int_for from) (int_for to) mode (bits_for from a))
+        (Words.cast (int_for from) (int_for to) mode (bits_for from a))
+        (conversion mode (Mir.int (type_for to)) (Value.int (type_for from) a))
+int_to_int _ _ Mode.AnyNan _ never _ = absurd (never refl)
+int_to_int from to mode a _ fits = casting from to mode a fits
+
+mod _ (floats : Floats) where
+  to_integer : (mode : Mode) (from : Scalar) (to : Kind) (a : Value) (x : ℕ)
+      → ¬ (mode ≡ Mode.AnyNan)
+      → is_long from ≡ false
+      → IsOfKind from a
+      → IsWordOf x a
+      → IsResult
+          (can_be_int floats mode from (int_for to) x)
+          (to_int floats mode from (int_for to) x)
+          (conversion mode (Mir.int (type_for to)) a)
+  to_integer mode Scalar.Bool to (Value.bool b) x _ _ _ is_word =
+      rw (bool_word b x is_word, is_low_bit b) (bool_to_int to mode b)
+  to_integer mode (Scalar.Int from) to (Value.int ty a) x is_mode _ is_kind is_word =
+      by_int
+        (λ it value n.
+          IsResult (Words.can_cast it (int_for to) mode n) (Words.cast it (int_for to) mode n)
+            (conversion mode (Mir.int (type_for to)) value))
+        (λ kind own. int_to_int kind to mode own is_mode) from ty a x is_kind is_word
+  to_integer Mode.Wrapping (Scalar.Int _) _ (Value.ptr _) _ _ _ _ _ = tt
+  to_integer _ (Scalar.Int _) _ (Value.ptr _) _ _ _ _ _ = tt
+  to_integer Mode.Saturating (Scalar.Float f) to a x _ _ is_kind is_word =
+      (FloatCasts.casting_to_int floats f (int_for to).width (int_for to).signed x a is_kind
+        (float_word x a is_word)).saturating
+  to_integer Mode.Wrapping (Scalar.Float f) to a x _ _ is_kind is_word =
+      (FloatCasts.casting_to_int floats f (int_for to).width (int_for to).signed x a is_kind
+        (float_word x a is_word)).truncating
+  to_integer _ (Scalar.Float f) to a x _ _ is_kind is_word =
+      (FloatCasts.casting_to_int floats f (int_for to).width (int_for to).signed x a is_kind
+        (float_word x a is_word)).exact
+  to_integer _ (Scalar.Long _) _ _ _ _ never _ _ = absurd (cc only never)
+  to_integer _ _ _ _ _ _ _ never _ = absurd never
+
+  pub casting_to_int : (mode : Mode) (from : Scalar) (to : Int) (own : Mir.Ty) (a : Value) (x : ℕ)
+      → ¬ (mode ≡ Mode.AnyNan)
+      → is_long from ≡ false
+      → IsTypeOf (Scalar.Int to) own
+      → IsOfKind from a
+      → IsWordOf x a
+      → CastsIn mode
+          (IsResult (can_be_int floats mode from to x) (to_int floats mode from to x))
+          own a
+  casting_to_int mode from to own a x is_mode is_short is_type is_kind is_word =
+      let Goal = λ (int : Int).
+        IsResult (can_be_int floats mode from int x) (to_int floats mode from int x) in
+      elim is_type [
+        | inl same ↦
+            rw same
+              (for_each_int (λ int. Goal int (conversion mode (Mir.int (type_of int)) a))
+                  (λ kind. to_integer mode from kind a x is_mode is_short is_kind is_word) to,
+                λ _ rounding. no_rounding (Goal to) (type_of to) a rounding tt)
+        | inr (is_one, _) ↦ no_cast mode (Goal to) own a tt (inl is_one)
+      ]
+
+  pub casting_to_float :
+      (mode : Mode) (from : Scalar) (to : Float) (own : Mir.Ty) (a : Value) (x : ℕ)
+      → is_long from ≡ false
+      → IsTypeOf (Scalar.Float to) own
+      → IsOfKind from a
+      → IsWordOf x a
+      → let source = to_mid-specs-Internal-Words-Scalars-as_number from in
+        CastsIn mode
+          (IsResult (can_be_float floats source to x) (to_float floats source to x))
+          own a
+  casting_to_float mode Scalar.Bool to own (Value.bool b) x _ is_type _ _ =
+      let source = Scalar.Int Words.u8 in
+      let Goal = IsResult (can_be_float floats source to x) (to_float floats source to x) in
+      every_cast mode Goal own (Value.bool b)
+        (FloatCasts.casting_bool Goal tt (format_for to) b own is_type)
+  casting_to_float mode (Scalar.Int from) to own (Value.int ty a) x _ is_type is_kind is_word =
+      by_int
+        (λ it value n.
+          CastsIn mode
+            (IsResult (can_be_float floats (Scalar.Int it) to n)
+              (to_float floats (Scalar.Int it) to n))
+            own value)
+        (λ kind n fits. every_cast mode _ own _ (
+          FloatCasts.casting_int floats to (int_for kind).width (int_for kind).signed n own is_type
+            fits))
+        from ty a x is_kind is_word
+  casting_to_float mode (Scalar.Int from) to own (Value.ptr pointer) x _ _ _ _ =
+      no_cast mode
+        (IsResult (can_be_float floats (Scalar.Int from) to x)
+          (to_float floats (Scalar.Int from) to x))
+        own (Value.ptr pointer) tt (inr (pointer, refl))
+  casting_to_float mode (Scalar.Float from) to own a x _ is_type is_kind is_word =
+      every_cast mode _ own a
+        (FloatCasts.casting_float from to x a own is_type is_kind (float_word x a is_word))
+  casting_to_float _ (Scalar.Long _) _ _ _ _ never _ _ _ = absurd (cc only never)
+  casting_to_float _ _ _ _ _ _ _ _ never _ = absurd never

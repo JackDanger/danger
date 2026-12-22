@@ -1,0 +1,150 @@
+-- What a claim sees of a run's system calls.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Platform use
+    Event, Exchange, SystemCall, SystemRequest, map_refused, replied, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count, is_named
+from RattleGuarantees.Guarantee use AfterEachCall, IsCorrect, MayEndAs, OfCalls, main_call
+from RattleGuarantees.Proofs.Endings use bad_ending, bad_trace
+from RattleGuaranteesTests.Endings use on_linux, only_safe, request
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Syntax use
+    bool, constant, copy, function, function_pointer, int, intrinsic, isize, map_pages, non_null,
+    raw_pointer, return, skip, spawn, store, system_call, u16, u32, u64, u8, unit, with_storage, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use exit_group
+from RattleMachine.Machine use MayEnd, Outcome, returned, stopped
+from RattleMachineTests.Build use at, fn, word, ◌≔◌
+from RattleMachineTests.Run use by_running
+from RattleMachineTests.Script use no_scripts
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev wrote : Exchange
+wrote = record { request = request "write" [ 1, 1 ] [ [ 0 ] ]; received = []; result = pos 1 }
+
+abbrev failed : Exchange
+failed = record { request = request "read" [ 0, 2 ] []; received = []; result = negsuc 3 }
+
+-- ---- Completed calls
+
+-- Two calls overlap, and a third has no reply.
+abbrev overlapping : List Event
+overlapping = [ requested 0 failed.request, requested 1 wrote.request, replied 1 wrote,
+    map_refused 4096, replied 0 failed, requested 1 wrote.request ]
+
+in_order_of_reply : calls_of overlapping ≡ [ wrote, failed ]
+in_order_of_reply = refl
+
+one_is_a_read : count (λ call. is_named "read" call.request.name) [ wrote, failed ] ≡ 1
+one_is_a_read = refl
+
+always_sees_both : AfterEachCall (λ calls. calls ≡ [ wrote, failed ]) overlapping
+always_sees_both = inr refl
+
+abbrev SawBoth : (status : ℕ) → List Event → Type 0
+SawBoth = OfCalls λ status calls. (status ≡ 7) × (calls ≡ [ wrote, failed ])
+
+abbrev exit_with_seven : SystemRequest
+exit_with_seven = request "exit_group" [ 7 ] []
+
+an_exit_sees_both :
+    MayEndAs
+      (record only_safe { ensures = SawBoth })
+      stopped
+      (overlapping ++ [ requested 0 exit_with_seven ])
+an_exit_sees_both = (overlapping, requested 0 exit_with_seven, 7, refl,
+    record { thread = 0; request = exit_with_seven; is_it = refl; arguments = refl; sent = refl },
+    (refl, refl))
+
+-- ---- A write that `main`'s return may cut short. It is caught on the run where its reply comes first.
+
+abbrev cut_short : Program
+cut_short = on_linux [
+  (0,
+      fn [] (int u8) [ raw_pointer, non_null, bool ] λ page entry started.
+        page ≔ intrinsic map_pages [ word 4096 ]
+        ⨾ entry ≔ function_pointer (function 1 [])
+        ⨾ started ≔ intrinsic spawn [ copy entry, copy page, constant (int u64) 0 ]
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip),
+  (1,
+      fn [ raw_pointer ] unit [ isize ] λ page written.
+        written ≔ intrinsic (system_call "write") [ constant (int u32) 1, copy page, word 1 ]
+        ⨾ return (constant unit 0)
+        ⨾ skip),
+]
+
+abbrev success : Outcome
+success = returned (Value.int u8 (pos 0))
+
+abbrev answered : List Event
+answered = [ requested 1 wrote.request, replied 1 wrote ]
+
+is_answered : MayEnd cut_short (main_call 0) success answered
+unfolding call_table
+is_answered =
+    by_running cut_short (no_scripts cut_short) (main_call 0) [ (0, 0), (1, 0), (1, 0) ]
+      (success, answered) refl
+
+held_by_always : ¬ (IsCorrect cut_short 0 (record only_safe { always = AfterEachCall λ _. ⊥ }))
+held_by_always correct = bad_trace correct success answered is_answered λ kept. elim kept [
+  | inl silent ↦ let clash : ◌≡◌ {A = List Exchange} [] [ wrote ] = silent in cc only clash
+  | inr never ↦ never
+]
+
+held_by_ensures :
+    ¬ (IsCorrect cut_short 0 (record only_safe { ensures = OfCalls λ _ calls. [] ≡ calls }))
+held_by_ensures correct =
+    bad_ending correct success answered is_answered
+      λ it. let clash : ◌≡◌ {A = List Exchange} [] [ wrote ] = it.3 in cc only clash
+
+-- ---- A call that stops the program but sends bytes isn't an exit, though it has one number.
+
+abbrev exec_row : SystemCall
+exec_row = record exit_group {
+  footprint = λ _ _. elim [
+    | [ Value.int _ (pos n), Value.ptr p ] ↦
+        some (record { arguments = [ n ]; sent = [ record { start = p; size = 2 } ]; filled = [] })
+    | _ ↦ none
+  ];
+}
+
+-- fn main() -> u8 { execveat(0, b"sh"); 7 }
+abbrev runs_a_shell : Program
+runs_a_shell =
+    record (on_linux [
+      (0,
+          fn [] (int u8) [ non_null, isize ] λ path code.
+            with_storage path (int u16) (
+              store (at path (int u16)) (constant (int u16) 0x6873)
+              ⨾ code ≔ intrinsic (system_call "execveat") [ constant (int u32) 0, copy path ]
+              ⨾ skip)
+            ⨾ return (constant (int u8) 7)
+            ⨾ skip),
+    ]) { system_calls = λ _. some exec_row }
+
+abbrev exec : List Event
+exec = [ requested 0 (request "execveat" [ 0 ] [ [ 115, 104 ] ]) ]
+
+abbrev first_sent : List Event → List (List ℕ)
+first_sent (requested _ it ∷ _) = it.sent
+first_sent _ = []
+
+no_exit : ¬ (MayEndAs only_safe stopped exec)
+no_exit ([], _, _, is_trace, exit, _) =
+    let clash : ◌≡◌ {A = List (List ℕ)} [ [ 115, 104 ] ] [] =
+      ap first_sent (sym is_trace) ∙ ap (λ it. first_sent [ it ]) (sym exit.is_it) ∙ exit.sent in
+    cc only clash
+no_exit ([ _ ], _, _, is_trace, _, _) = cc only is_trace
+no_exit (_ ∷ _ ∷ _, _, _, is_trace, _, _) = cc only is_trace
+
+running_a_shell : ¬ (IsCorrect runs_a_shell 0 only_safe)
+running_a_shell correct =
+    bad_ending correct stopped exec
+      (by_running runs_a_shell (no_scripts runs_a_shell) (main_call 0) [] (stopped, exec) refl)
+      no_exit

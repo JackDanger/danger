@@ -1,0 +1,535 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- From what an emitter did and a rule of the theory to a line that is selected, with what the rules
+-- ask of each line.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class, Label
+from Rattle.machine.types use Reg as XReg, Size, Vreg, Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use Regs as MidRegs, operand
+from Rattle.mid.specs.Shape use addr_regs, base_regs, index_regs, line_writes, operand_regs
+from Rattle.mid.types use
+    Addr, Base, Func as MidFunc, Index, Inst as MidInst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.select_base.specs.Emits use or_right
+from Rattle.select_base.specs.Lemmas.BlockRows.Lines use
+    Frame-same, above_kept, class_same, first_key, kept_above, noted_reading, one_key, past_same,
+    reading_small, row_same
+from Rattle.select_base.specs.Views use
+    Emitted, Fine, OperandStood, SameFrame, after_of, block_of, graph_of, live_of, noted_of, out,
+    past_of, reading_of, row_of, source
+from Rattle.selected.specs.Built use Finally, Grew, Whole, choice_of
+from Rattle.selected.specs.Lemmas.Built use Grew-by, Grew-then
+from Rattle.selected.specs.Lemmas.Kit use
+    Houses-within, Keeps, Keeps-here, Keeps-then, Runs-append, Runs-map, StaysVector, Tidy,
+    free_new, runs-op
+from Rattle.selected.specs.Lemmas.Registers use
+    Only-Keeps, Readable, Runs-none, held_x, mov_x, mov_x_lem, only_x_Keeps, only_x_wrote
+from Rattle.selected.specs.Selected use Becomes, Live, Moment, Runs, Stands
+from Rattle.wide_low.specs.Meaning use core
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem as RunMem
+from Rattle.wide_x64_low.specs.Low use Func, Graph, LowInst, Regs, graph
+from Rattle.x64.types use AluOp, Cond as XCond, Mem-Type as Mem, Op-Type as Op, Rm
+from Rattle.x64_select.specs.At use Cx, Ready, choice_now, frame_of
+from Rattle.x64_select.specs.Emits use IsWord-same, imm_inj, imm_not-Reg, set_code_same
+from Rattle.x64_select.specs.Steps use Applied
+from Rattle.x64_select.specs.Views use Flagged, FlaggedAs, Held, HeldX, IsWord, Spelled, says_of
+from Rattle.x64_select.types use compare-Holds as Holds
+from Rattle.x64_select_theory.specs.At use Choice, Frame
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Lemmas.Addresses use AddrLive, BaseLive, IndexLive, move_on
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from Rattle.x64_select_theory.specs.Lemmas.Operands use set_code, set_word
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Choose use Compared, ComparedAs, Says, when
+from Rattle.x64_select_theory.specs.Lemmas.Rules.FloatKit use clear_code, cleared, exec_to_xmm
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Proofs.Integers use +ℤ_comm, zero-+ℤ
+from RattleLemmas.Proofs.Tests use both_pass, either_passes, lt_of_Passes-ltb
+from RattleLemmas.Processor use set_flags, set_vec
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Tests use Passes, is_one_of
+from RattleLemmas.Widths use FitsSigned, w64
+from native.Bool use eqb, ltb
+from native.Nat use le_trans, mod-eq_of_lt
+from std.Bool use Bool
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the rule's code, as the code names it
+pub with_code :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (κ : Choice) (past : List Mid.Line)
+    (live after : Live) (i : MidInst) (a b : List LowInst)
+    → a ≡ b
+    → Becomes π G L κ past live i b after
+    → Becomes π G L κ past live i a after
+with_code π G L κ past live after i a b e r =
+    subst (λ (x : List LowInst). Becomes π G L κ past live i x after) (sym e) r
+
+-- what is live after a line with one result is Mid's
+pub after_small : (c : Cx) (i : MidInst) (d : ℕ)
+    → line_writes (Mid.plain i) ≡ d ∷ []
+    → d < (source c).nregs
+    → (r : ℕ) → Passes (after_of c i r)
+    → r < (source c).nregs
+after_small c i d w l r t =
+    ⊎_elim (λ u. lt_of_Passes-ltb r (source c).nregs (both_pass (ltb r (source c).nregs) _ u).0)
+      (λ u. rw (one_key d r (rw w at u)) l)
+      (either_passes (live_of c r) (is_one_of (line_writes (Mid.plain i)) r) t)
+
+-- an operand of the line names a row of the table of classes
+-- a new vector register lies above Mid's
+pub above_vectors :
+    (c : Cx) (x : ℕ) → Ready c → Fine c → (out c).nxmms ≤ x → 32 + (frame_of c).regs ≤ x
+above_vectors c x r f l =
+    let h = r.head f.0 in
+    let kept : c.kept ≡ 32 + (source c).nregs = h.kept in
+    let room : c.kept ≤ (out c).nxmms = h.vectors in omega
+
+-- a vector register above Mid's holds nothing that must stay
+pub free_vector : (κ : Choice) (after : Live) (d x : ℕ)
+    → ((r : ℕ) → Passes (after r) → r < κ.regs)
+    → 32 + κ.regs ≤ x
+    → ¬ (StaysVector κ after d x)
+free_vector κ after d x small high s =
+    let a = small s.0 s.1 in let e = (Houses-within κ (κ.class s.0) x s.0 s.3).1 in omega
+
+-- what holds an operand for a later point of the line holds it for an earlier one, where no
+-- register was made in between
+pub held_back : (c c₁ c₂ : Cx) (code : List LowInst) (g : XReg) (a : Operand)
+    → SameFrame c c₁
+    → (out c).nregs ≤ (out c₁).nregs
+    → Held c₁ c₂ code g a
+    → Held c c₂ code g a
+held_back c c₁ c₂ code g a s l h = (h.0, IsWord-same s a h.1,
+    ⊎_elim (λ x. inl (x.0, x.1, sym (class_same chip c c₁ x.0.id s.same_source) ∙ x.2, x.3, x.4))
+      (λ x. inr (le_trans l x.0, x.1, x.2 ∙ set_code_same s g a,
+        λ r e. sym (class_same chip c c₁ r.id s.same_source) ∙ x.3 r e))
+      h.2)
+
+pub heldx_back : (c c₁ c₂ : Cx) (code : List LowInst) (x : Vreg) (a : Operand)
+    → SameFrame c c₁
+    → (out c).nregs ≤ (out c₁).nregs
+    → HeldX c₁ c₂ code x a
+    → HeldX c c₂ code x a
+heldx_back c c₁ c₂ code x a s l h = (h.0, IsWord-same s a h.1,
+    ⊎_elim (λ u. inl u)
+      (⊎_elim
+        (λ u. inr (inl (u.0, u.1, sym (class_same chip c c₁ u.0.id s.same_source) ∙ u.2, u.3)))
+        λ u. inr (
+          inr (u.0, λ r e. sym (class_same chip c c₁ r.id s.same_source) ∙ u.1 r e, u.2, u.3,
+            held_back c c₁ c₂ u.2 u.3 a s l u.4, u.5)))
+      h.2)
+
+-- what a later point of the line says of the source holds at an earlier one
+pub stood_back : (c c' : Cx) (a : Operand) (from : ℕ)
+    → SameFrame c c'
+    → OperandStood c' a from
+    → OperandStood c a from
+stood_back c c' a from s h r t =
+    rw (← s.same_source, ← s.same_block, ← s.same_first, ← s.same_at) (h r t)
+
+pub Applied-back :
+    (c c₁ c' : Cx) (code : List LowInst) (o : AluOp) (w : Width) (p : Rm) (a : Operand)
+    → SameFrame c c₁
+    → (out c).nregs ≤ (out c₁).nregs
+    → Applied c₁ c' code o w p a
+    → Applied c c' code o w p a
+Applied-back c c₁ c' code o w p a s l h =
+    ⊎_elim inl (λ u. inr (u.0, u.1, u.2, held_back c c₁ c' u.0 u.1 a s l u.3, u.4)) h
+
+-- an address spelled at a later point of the line, as an earlier point has it
+pub Spelled-back : (c c₁ c₂ c' : Cx) (a : Addr) (m : Mem)
+    → SameFrame c c₁
+    → (out c₁).outgoing ≡ (out c).outgoing
+    → ((q : ℕ) → Passes (is_one_of (noted_of c₂) q) → Passes (is_one_of (noted_of c') q))
+    → Spelled c₁ c₂ a 0 m
+    → Spelled c c' a 0 m
+Spelled-back c c₁ c₂ c' a m s o more h = (rw (← o) h.0, λ q t. more q (h.1 q t),
+    λ r t. sym (class_same chip c c₁ r s.same_source) ∙ h.2 r t, h.3, rw (← o) h.4)
+
+-- what fills a vector register with 0 clears it
+pub zero_held : (c c' : Cx) (code : List LowInst) (x : Vreg)
+    → HeldX c c' code x (Operand.Imm 0)
+    → code ≡ clear_code x
+zero_held c c' code x h =
+    ⊎_elim (λ u. u.1) (⊎_elim (λ u. absurd (imm_not-Reg u.1)) λ u. absurd (u.0 refl)) h.2
+
+-- what fills it with another number goes through a new general register
+pub word_held : (c c' : Cx) (code : List LowInst) (x : Vreg) (n : ℕ)
+    → n ≢ 0
+    → HeldX c c' code x (Operand.Imm n)
+    → (g : XReg) × ((out c).nregs ≤ g.n)
+      × (g.n < (out c').nregs)
+      × (code ≡ Inst.Op (Op.Const g n) ∷ Inst.Op (Op.ToXmm Size.S64 x g) ∷ [])
+word_held c c' code x n z h =
+    ⊎_elim (λ u. absurd (z (imm_inj u.0)))
+      (⊎_elim (λ u. absurd (imm_not-Reg u.1))
+        λ u.
+          ⊎_elim (λ w. absurd (imm_not-Reg w.1)) (λ w. (u.3, w.0, w.1, rw (u.5, w.2) refl)) u.4.2)
+      h.2
+
+-- the code that fills a register reads the frame's classes alone
+pub set_code_any : (c : Cx) (live : Live) (enter : List LowInst) (g : XReg) (a : Operand)
+    → set_code (choice_now c) g a ≡ set_code (choice_of (frame_of c) live enter) g a
+set_code_any c live enter g (Operand.Imm n) = refl
+set_code_any c live enter g (Operand.Reg r) = refl
+
+pub readable : (c : Cx) (reading : Live) (a : Operand)
+    → IsWord c a
+    → ((r : ℕ) → Passes (is_one_of (operand_regs a) r) → Passes (reading r))
+    → Readable (frame_of c).class reading a
+readable c reading (Operand.Imm n) w l = w
+readable c reading (Operand.Reg r) w l = (l r.id (first_key r.id []), w)
+
+abbrev pub HeldKept :
+    Choice → Live → ℕ → XReg → Operand → ℕ → MidRegs → RunMem → Regs → Regs → RunMem → Type 0
+HeldKept κ after e g a y ρ m t t₁ m₁ =
+    (m₁ ≡ m)
+    × Keeps κ after e t t₁
+    × (t₁.gpr g.n ≡ operand ρ a)
+    × (t₁.flags ≡ t.flags)
+    × ((q : ℕ) → q < y → t₁.gpr q ≡ t.gpr q)
+    × ((q : ℕ) → t₁.vec q ≡ t.vec q)
+
+pub held_kept :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (c c' : Cx) (live : Live) (enter : List LowInst)
+    (past : List Mid.Line) (reading after : Live) (e : ℕ) (code : List LowInst) (g : XReg)
+    (a : Operand)
+    → Ready c
+    → Fine c
+    → Tidy (choice_of (frame_of c) live enter)
+    → Held c c' code g a
+    → ((r : ℕ) → Passes (is_one_of (operand_regs a) r) → Passes (reading r))
+    → ((r : ℕ) → Passes (after r) → r < (frame_of c).regs)
+    → Moment π G L (choice_of (frame_of c) live enter) past reading λ area ρ m t first.
+      Runs code t m λ t₁ m₁.
+        HeldKept (choice_of (frame_of c) live enter) after e g a (out c).nregs ρ m t t₁ m₁
+held_kept π G L c c' live enter past reading after e code g a ready fine tidy h listed small =
+    ⊎_elim own new h.2
+  where
+    κ : Choice
+    κ = choice_of (frame_of c) live enter
+
+    f : Readable κ.class reading a
+    f = readable c reading a h.1 listed
+
+    own :
+        (r : Reg) × (a ≡ Operand.Reg r)
+          × ((frame_of c).class r.id ≡ Class.Int)
+          × (g ≡ vreg r)
+          × (code ≡ [])
+        → Moment π G L κ past reading λ area ρ m t first. Runs code t m λ t₁ m₁.
+          HeldKept κ after e g a (out c).nregs ρ m t t₁ m₁
+    own u area ρ m t first p st =
+        rw (u.4, u.3, u.1)
+          (Runs-none t m _ (refl, Keeps-here κ after e t,
+            rw u.2 at (st.values u.0.id (rw u.1 at f).0), refl, λ q l. refl, λ q. refl))
+
+    new :
+        ((out c).nregs ≤ g.n)
+          × (g.n < (out c').nregs)
+          × (code ≡ set_code (choice_now c) g a)
+          × ((r : Reg) → a ≡ Operand.Reg r → (frame_of c).class r.id ≡ Class.Float)
+        → Moment π G L κ past reading λ area ρ m t first. Runs code t m λ t₁ m₁.
+          HeldKept κ after e g a (out c).nregs ρ m t t₁ m₁
+    new u area ρ m t first p st =
+        rw (u.2, set_code_any c live enter g a)
+          (Runs-map (set_code κ g a) t m _ _
+            (λ t₁ m₁ b. (b.0,
+              Only-Keeps κ after e g.n
+                (free_new κ tidy after e g.n (above_kept chip c g.n ready fine u.0) small
+                  (kept_above chip c ready fine))
+                b.2,
+              b.1, b.3, λ q l. b.2.general q (λ e. let high = u.0 in omega), λ q. b.2.vector q))
+            (set_word π G L κ g a f st))
+
+-- after its code, the register that holds an operand has the operand's word, and what must stay has
+-- stayed
+pub held_word :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (c c' : Cx) (live : Live) (enter : List LowInst)
+    (past : List Mid.Line) (reading after : Live) (e : ℕ) (code : List LowInst) (g : XReg)
+    (a : Operand)
+    → Ready c
+    → Fine c
+    → Tidy (choice_of (frame_of c) live enter)
+    → Held c c' code g a
+    → ((r : ℕ) → Passes (is_one_of (operand_regs a) r) → Passes (reading r))
+    → ((r : ℕ) → Passes (after r) → r < (frame_of c).regs)
+    → Moment π G L (choice_of (frame_of c) live enter) past reading λ area ρ m t first.
+      Runs code t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps (choice_of (frame_of c) live enter) after e t t₁
+        × (t₁.gpr g.n ≡ operand ρ a)
+        × (t₁.flags ≡ t.flags)
+        × ((q : ℕ) → q < (out c).nregs → t₁.gpr q ≡ t.gpr q)
+held_word π G L c c' live enter past reading after e code g a ready fine tidy h listed small area ρ
+      m t first p st =
+    Runs-map code t m _ _ (λ t₁ m₁ b. (b.0, b.1, b.2, b.3, b.4))
+      (held_kept π G L c c' live enter past reading after e code g a ready fine tidy h listed small
+        area ρ m t first p st)
+
+pub readable_word :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (κ : Choice) {live : Live} {ρ : MidRegs}
+    {area : ℕ} {m : RunMem} {t : Regs} {first : ℕ → ℕ} (a : Operand)
+    → Readable κ.class live a
+    → ((r : Reg) → a ≡ Operand.Reg r → κ.class r.id ≡ Class.Int)
+    → Stands π G L κ live ρ area m t first
+    → operand ρ a < 2 ^ 64
+readable_word π G L κ (Operand.Imm n) f int st = f
+readable_word π G L κ {t = t} (Operand.Reg r) f int st =
+    let held : t.gpr (32 + r.id) ≡ ρ r.id = rw (int r refl) at (st.values r.id f.0) in
+    rw held at (st.fit.general (32 + r.id))
+
+pub heldx_word :
+    (π : ℕ → Places) (G : Mid.Graph) (L : Graph) (c c' : Cx) (live : Live) (enter : List LowInst)
+    (past : List Mid.Line) (reading after : Live) (e : ℕ) (code : List LowInst) (x : Vreg)
+    (a : Operand)
+    → Ready c
+    → Fine c
+    → Tidy (choice_of (frame_of c) live enter)
+    → HeldX c c' code x a
+    → ¬ (StaysVector (choice_of (frame_of c) live enter) after e x.n)
+    → ((r : ℕ) → Passes (is_one_of (operand_regs a) r) → Passes (reading r))
+    → ((r : ℕ) → Passes (after r) → r < (frame_of c).regs)
+    → Moment π G L (choice_of (frame_of c) live enter) past reading λ area ρ m t first.
+      Runs code t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps (choice_of (frame_of c) live enter) after e t t₁
+        × (t₁.vec x.n % 2 ^ 64 ≡ operand ρ a)
+        × ((q : ℕ) → q ≢ x.n → t₁.vec q ≡ t.vec q)
+heldx_word π G L c c' live enter past reading after e code x a ready fine tidy h free listed small =
+    ⊎_elim zero (⊎_elim float int) h.2
+  where
+    κ : Choice
+    κ = choice_of (frame_of c) live enter
+
+    f : Readable κ.class reading a
+    f = readable c reading a h.1 listed
+
+    Loads : Type 0
+    Loads = Moment π G L κ past reading λ area ρ m t first. Runs code t m λ t₁ m₁.
+      (m₁ ≡ m)
+      × Keeps κ after e t t₁
+      × (t₁.vec x.n % 2 ^ 64 ≡ operand ρ a)
+      × ((q : ℕ) → q ≢ x.n → t₁.vec q ≡ t.vec q)
+
+    zero : (a ≡ Operand.Imm 0) × (code ≡ clear_code x) → Loads
+    zero u area ρ m t first p st =
+        rw (u.1, u.0)
+          (Runs-map (clear_code x) t m _ _
+            (λ t₁ m₁ z.
+              (z.0, only_x_Keeps κ after e x.n free z.2, ap (λ k. k % 2 ^ 64) z.1,
+                λ q other. z.2.vector q other))
+            (cleared x t m))
+
+    float :
+        (r : Reg) × (a ≡ Operand.Reg r)
+          × ((frame_of c).class r.id ≡ Class.Float)
+          × (code ≡ mov_x x (vxmm r))
+        → Loads
+    float u area ρ m t first p st =
+        rw (u.3, u.1)
+          (Runs-map (mov_x x (vxmm u.0)) t m _ _
+            (λ t₁ m₁ z.
+              (z.0, only_x_Keeps κ after e x.n free z.2,
+                ap (λ k. k % 2 ^ 64) z.1
+                  ∙ held_x π G L κ u.0 st (rw u.1 at f).0 u.2,
+                λ q other. z.2.vector q other))
+            (mov_x_lem x (vxmm u.0) t m))
+
+    int :
+        (a ≢ Operand.Imm 0)
+          × ((r : Reg) → a ≡ Operand.Reg r → (frame_of c).class r.id ≡ Class.Int)
+          × (pre : List LowInst) × (g : XReg) × Held c c' pre g a
+          × (code ≡ pre ++ [ Inst.Op (Op.ToXmm Size.S64 x g) ])
+        → Loads
+    int u area ρ m t first p st =
+        let pre = u.2 in
+        let g = u.3 in
+        let fits : operand ρ a < 2 ^ 64 = readable_word π G L κ a f u.1 st in
+        rw u.5
+          (Runs-append pre [ Inst.Op (Op.ToXmm Size.S64 x g) ] t m _
+            (Runs-map pre t m _ _
+              (λ t₁ m₁ b.
+                let v = t₁.gpr g.n in
+                let c₂ = set_vec (set_flags (core t₁ m₁) t₁.flags) x.n v in
+                runs-op (Op.ToXmm Size.S64 x g) [] t₁ m₁ _ c₂
+                  (exec_to_xmm Size.S64 x g (core t₁ m₁))
+                  (b.0,
+                    Keeps-then κ after e b.1
+                      (only_x_Keeps κ after e x.n free (only_x_wrote t₁ m₁ x.n v t₁.flags)),
+                    ap (λ k. k % 2 ^ 64) (update_same t₁.vec x.n v ∙ b.2) ∙ mod-eq_of_lt fits,
+                    λ q other. update_other t₁.vec x.n v q other ∙ b.5 q))
+              (held_kept π G L c c' live enter past reading after e pre g a ready fine tidy
+                u.4 listed small area ρ m t first p st)))
+
+-- no register of Mid's number or above is live after such a line
+pub after_dead : (c : Cx) (i : MidInst)
+    → line_writes (Mid.plain i) ≡ []
+    → ¬ (Passes (after_of c i (source c).nregs))
+after_dead c i w t =
+    ⊎_elim
+      (λ u.
+        let l =
+          lt_of_Passes-ltb _ (source c).nregs
+            (both_pass (ltb (source c).nregs (source c).nregs) _ u).0 in
+        omega)
+      (λ u. absurd (rw w at u))
+      (either_passes (live_of c (source c).nregs)
+        (is_one_of (line_writes (Mid.plain i)) (source c).nregs) t)
+
+-- flags set at a later point of the line are set at an earlier one
+Finally-back :
+    (π : ℕ → Places) (G G' : Mid.Graph) (fr fr' : Frame) (b b' row row' : ℕ)
+    (past past' : List Mid.Line) (f : Func) (live after : Live) (d : ℕ) (code : List LowInst)
+    (says : Says) (t : Test)
+    → G' ≡ G
+    → fr' ≡ fr
+    → b' ≡ b
+    → row' ≡ row
+    → past' ≡ past
+    → Finally π G' fr' b' row' f (λ L κ g. Compared π G' L κ past' live after d code says t)
+    → Finally π G fr b row f λ L κ g. Compared π G L κ past live after d code says t
+Finally-back π G G' fr fr' b b' row row' past past' f live after d code says t e₁ e₂ e₃ e₄ e₅ h =
+    rw (← e₁, ← e₂, ← e₃, ← e₄, ← e₅) h
+
+pub Flagged-back : (c c₁ c' : Cx) (a code : List LowInst) (t : Test) (h : Holds)
+    → SameFrame c c₁
+    → Emitted c c₁ a
+    → Flagged c₁ c' code t h
+    → Flagged c c' code t h
+Flagged-back c c₁ c' a code t h s e f π live after d noted small small' =
+    let n : (source c₁).nregs ≡ (source c).nregs = ap (λ (x : MidFunc). x.nregs) s.same_source in
+    Finally-back π _ _ _ _ _ _ _ _ _ _ (out c') live after d code (says_of h) t (rw s.same_source)
+      (Frame-same chip c c₁ s) (ap (λ (x : Label). x.id) s.same_block) (row_same c c₁ a s e)
+      (past_same c c₁ s) (f π live after d noted (λ r u. rw n (small r u)) λ r u. rw n (small' r u))
+
+-- what the flags say, at the point where the code after them has run
+pub compared_at :
+    (c c₂ c' : Cx) (π : ℕ → Places) (live : Live) (enter : List LowInst) (g : Func)
+    (a code rest : List LowInst) (t : Test) (h : Holds) (after : Live) (e : ℕ)
+    → Ready c₂
+    → Ready c'
+    → Fine c₂
+    → SameFrame c c₂
+    → SameFrame c c'
+    → Emitted c c₂ a
+    → Emitted c₂ c' rest
+    → Grew (block_of c) (row_of c) (out c') g
+    → Whole g
+    → ((r : ℕ) → Passes (after r) → r < (source c).nregs)
+    → Flagged c c₂ code t h
+    → Compared π
+        (graph_of c)
+        (graph g)
+        (choice_of (frame_of c) live enter)
+        (past_of c)
+        (reading_of c')
+        after e code
+        (says_of h)
+        t
+compared_at c c₂ c' π live enter g a code rest t h after e ready ready' fine s s' em em' grew whole
+      small flagged =
+    let below : row_of c ≤ (out c₂).ninsts = rw (← row_same c c₂ a s em) (ready.below fine.0) in
+    let nregs_same : (source c').nregs ≡ (source c).nregs =
+      ap (λ (f : MidFunc). f.nregs) s'.same_source in
+    flagged π (reading_of c') after e (λ r u. noted_reading c' r (em'.noted_more r u))
+      (λ r u. rw nregs_same at (reading_small chip c' ready' r u)) small live enter g
+      (Grew-then (Grew-by below em'.rows) grew) whole
+
+-- what the flags say, at the point where the code after them has run
+pub compared_as :
+    (c c₂ c' : Cx) (π : ℕ → Places) (live : Live) (enter : List LowInst) (g : Func)
+    (a code rest : List LowInst) (X : MidRegs → Bool) (j : XCond) (after : Live) (e : ℕ)
+    → Ready c₂
+    → Ready c'
+    → Fine c₂
+    → SameFrame c c₂
+    → SameFrame c c'
+    → Emitted c c₂ a
+    → Emitted c₂ c' rest
+    → Grew (block_of c) (row_of c) (out c') g
+    → Whole g
+    → ((r : ℕ) → Passes (after r) → r < (source c).nregs)
+    → FlaggedAs c c₂ code X j
+    → ComparedAs π
+        (graph_of c)
+        (graph g)
+        (choice_of (frame_of c) live enter)
+        (past_of c)
+        (reading_of c')
+        after e code
+        (when j)
+        X
+compared_as c c₂ c' π live enter g a code rest X j after e ready ready' fine s s' em em' grew whole
+      small flagged =
+    let below : row_of c ≤ (out c₂).ninsts = rw (← row_same c c₂ a s em) (ready.below fine.0) in
+    let nregs_same : (source c').nregs ≡ (source c).nregs =
+      ap (λ (f : MidFunc). f.nregs) s'.same_source in
+    flagged π (reading_of c') after e (λ r u. noted_reading c' r (em'.noted_more r u))
+      (λ r u. rw nregs_same at (reading_small chip c' ready' r u)) small live enter g
+      (Grew-then (Grew-by below em'.rows) grew) whole
+
+abbrev Listed : List ℕ → Live → Type 0
+Listed rs live = (r : ℕ) → Passes (is_one_of rs r) → Passes (live r)
+
+abbrev Ints : List ℕ → Choice → Type 0
+Ints rs κ = (r : ℕ) → Passes (is_one_of rs r) → κ.class r ≡ Class.Int
+
+base_live : (κ : Choice) (live : Live) (b : Base) (x : Index) (z : ℤ) (o : ℕ)
+    → Listed (base_regs b ++ index_regs x) live
+    → Ints (base_regs b ++ index_regs x) κ
+    → FitsSigned w64 z
+    → FitsSigned w64 (z +ℤ pos (8 * o))
+    → BaseLive κ live b z o
+base_live κ live (Base.Reg r) x z o l k f f' =
+    (l r.id (first_key r.id (index_regs x)), k r.id (first_key r.id (index_regs x)))
+base_live κ live Base.Area x z o l k f f' = (f, f')
+
+Index-live : (κ : Choice) (live : Live) (b : Base) (x : Index)
+    → Listed (base_regs b ++ index_regs x) live
+    → Ints (base_regs b ++ index_regs x) κ
+    → IndexLive κ live x
+Index-live κ live b Index.None l k = tt
+Index-live κ live Base.Area (Index.Scaled r s) l k =
+    (l r.id (first_key r.id []), k r.id (first_key r.id []))
+Index-live κ live (Base.Reg q) (Index.Scaled r s) l k =
+    let t = or_right (eqb q.id r.id) (is_one_of [ r.id ] r.id) (first_key r.id []) in
+    (l r.id t, k r.id t)
+
+-- the registers of an address are what an address needs, given that its displacement fits
+pub addr_live : (κ : Choice) (live : Live) (a : Addr) (o : ℕ)
+    → Listed (addr_regs a) live
+    → Ints (addr_regs a) κ
+    → FitsSigned w64 a.disp
+    → FitsSigned w64 (a.disp +ℤ pos (8 * o))
+    → AddrLive κ live a o
+addr_live κ live a o l k f f' = record {
+  base = base_live κ live a.base a.index a.disp o l k f f';
+  index = Index-live κ live a.base a.index l k;
+}
+
+pub add_none : (d : ℤ) → d +ℤ pos 0 ≡ d
+add_none d = +ℤ_comm d (pos 0) ∙ zero-+ℤ d
+
+-- an address that c₁ spelled, at a line that c began: it stands in every finished function
+pub Spelled-live :
+    (c c₁ c₂ c' : Cx) (a : Addr) (m : Mem) (live : Live) (enter : List LowInst) (o : ℕ)
+    → source c₁ ≡ source c
+    → (out c₁).outgoing ≡ o
+    → Spelled c₁ c₂ a 0 m
+    → ((r : ℕ) → Passes (is_one_of (noted_of c₂) r) → Passes (is_one_of (noted_of c') r))
+    → AddrLive (choice_of (frame_of c) live enter) (reading_of c') a o
+Spelled-live c c₁ c₂ c' a m live enter o same grown s more =
+    let zero_first : 0 + 8 * (out c₁).outgoing ≡ 8 * o = rw grown omega in
+    addr_live _ _ a o (λ r t. noted_reading c' r (more r (s.1 r t))) (λ r t. rw (← same) (s.2 r t))
+      (rw (add_none a.disp) at s.3) (rw zero_first at s.4)
+
+pub moved_nowhere : (m : Mem) → move_on m 0 ≡ m
+moved_nowhere (Mem.Base b d) = rw (add_none d) refl
+moved_nowhere (Mem.Indexed b i s d) = rw (add_none d) refl
+moved_nowhere (Mem.Scaled i s d) = rw (add_none d) refl

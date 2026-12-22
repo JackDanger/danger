@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for calls and loops, and the form of a contract.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleTableRuntime.Language use Name, Variable
+from RattleTableRuntime.Meaning use
+    Assertion, Caller, Loops, Memory, Postcondition, Repeats, Variables, value_of, with_value
+from RattleTableRuntime.Procedures use procedure_named
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls, Enters, Nested, Tries
+from RattleTables.Encoding use IsLinked
+from RattleTables.Executable use Executable
+from RattleTables.Proofs.View use ◌then◌
+from RattleTables.View use Extends, View
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+value_of-with_value : (to n : ℕ) (now : Variables) → value_of to (with_value to n now) ≡ n
+value_of-with_value zero _ [] = refl
+value_of-with_value zero _ (_ ∷ _) = refl
+value_of-with_value (suc to) n [] = value_of-with_value to n []
+value_of-with_value (suc to) n (_ ∷ rest) = value_of-with_value to n rest
+
+with_value_twice :
+    (to m n : ℕ) (now : Variables) → with_value to n (with_value to m now) ≡ with_value to n now
+with_value_twice zero _ _ [] = refl
+with_value_twice zero _ _ (_ ∷ _) = refl
+with_value_twice (suc to) m n [] = λ i. 0 ∷ with_value_twice to m n [] i
+with_value_twice (suc to) m n (first ∷ rest) = λ i. first ∷ with_value_twice to m n rest i
+
+-- `At i` is the invariant, with whatever changes. It gives the variables but for the counter.
+pub counts :
+    {counter : Variable} {Limit : (ℕ → Type 0) → Assertion} {Body : Assertion → Assertion}
+    {Next : Assertion} (count : ℕ) (At : ℕ → Type 0) (state : (i : ℕ) → At i → Variables × Memory)
+    (first : At 0)
+    → ((i : ℕ) (it : At i) (Then : ℕ → Type 0)
+        → Then count
+        → Limit Then (with_value counter i (state i it).0) (state i it).1)
+    → ((i : ℕ) (it : At i)
+        → i < count
+        → (Again : Assertion)
+        → ((next : At (suc i))
+            → Again (with_value counter i (state (suc i) next).0) (state (suc i) next).1)
+        → Body Again (with_value counter i (state i it).0) (state i it).1)
+    → ((it : At count) → Next (with_value counter count (state count it).0) (state count it).1)
+    → Loops counter Limit Body Next (state 0 first).0 (state 0 first).1
+counts {counter} {Limit} {Body} {Next} count At state first limit step last = record {
+  count = count;
+  repeats = from count 0 omega first (state 0 first).0 refl;
+}
+  where
+    Ends : ℕ → Type 0
+    Ends i = (it : At i) → Next (with_value counter i (state i it).0) (state i it).1
+
+    from : (left done : ℕ)
+        → done + left ≡ count
+        → (it : At done) (now : Variables)
+        → with_value counter done now ≡ with_value counter done (state done it).0
+        → Repeats counter Limit Body Next left done now (state done it).1
+    from zero done sum it now same =
+        subst⁻¹ (λ v. Limit (λ n. (n ≡ done) × Next v (state done it).1) v (state done it).1) same
+          (limit done it
+            (λ n. (n ≡ done) × Next (with_value counter done (state done it).0) (state done it).1)
+            let ends : count ≡ done = omega in (ends, subst Ends ends last it))
+    from (suc left) done sum it now same =
+        let Again : Assertion = λ later after.
+          (value_of counter later ≡ done)
+          × Repeats counter Limit Body Next left (suc done) later after in
+        subst⁻¹ (λ v. Limit (λ n. done < n × Body Again v (state done it).1) v (state done it).1)
+          same
+          (limit done it
+            (λ n.
+              done < n × Body Again (with_value counter done (state done it).0) (state done it).1)
+            (omega,
+              step done it omega Again λ next.
+                (value_of-with_value counter done (state (suc done) next).0,
+                  from left (suc done) omega next
+                    (with_value counter done (state (suc done) next).0)
+                    (with_value_twice counter done (suc done) (state (suc done) next).0))))
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  -- The thread knows all that it did at `base`.
+  pub record Since (base : View) (memory : Memory) : Type 0 where
+    pub is_cache : IsCache linked memory.tables
+    pub extends : Extends base memory.tables.view
+
+  pub since : {base : View} {before after : Memory}
+      → Since base before
+      → Since before.tables.view after
+      → Since base after
+  since first second = record {
+    is_cache = second.is_cache;
+    extends = first.extends then second.extends;
+  }
+
+  pub since_scratch : {base : View} {memory : Memory} {own : ℕ → ℕ}
+      → Since base memory
+      → Since base (record memory { scratch_word = own })
+  since_scratch before = record { is_cache = before.is_cache; extends = before.extends }
+
+mod _ (caller : Caller) where
+  pub enter :
+      {room : ℕ} {name : Name} {arguments : List ℕ} {memory : Memory} {Return : Postcondition}
+      → 0 < room
+      → Enters caller
+          (Calls caller (room - 1))
+          (Tries caller (room - 1))
+          (procedure_named name)
+          arguments memory Return
+      → Calls caller room name arguments memory Return
+  unfolding Nested
+  enter {room} {name} {arguments} {memory} {Return} has_room runs =
+      let same : suc (room - 1) ≡ room = omega in
+      subst (λ n. Calls caller n name arguments memory Return) same (record { runs = runs })
+
+  -- The call aborts for a good reason, or returns with this true.
+  abbrev pub Returns : (room : ℕ) → Name → List ℕ → Memory → Postcondition → Type 1
+  Returns room name arguments memory Ensures =
+      (Then : Postcondition)
+      → ((result : ℕ) (after : Memory)
+          → Since caller.is_linked memory.tables.view after
+          → Ensures result after
+          → Then result after)
+      → Calls caller room name arguments memory Then
+
+  -- It gives this, and changes nothing.
+  abbrev pub Yields : (room : ℕ) → Name → List ℕ → Memory → (result : ℕ) → Type 1
+  Yields room name arguments memory result =
+      (Then : Postcondition) → Then result memory → Calls caller room name arguments memory Then

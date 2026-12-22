@@ -1,0 +1,307 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A mention of a struct or an enum.
+
+use crate::Error;
+use crate::data::given::draft_given;
+use crate::outlives::is_relied_on;
+use crate::terms::{call, generated, variable, word};
+use crate::values::{Arguments, Node, Region, Value, Values};
+use crate::writing::{Draft, description, descriptions, draft, draft_list, in_mir, members};
+use antt::Term;
+use base::ItemId;
+use types::{BoundRef, DataRef, HeadRef, InnerPart, ItemRef, LangItem, Origin, ParameterRef};
+
+impl<'a> Values<'a> {
+    /// It cites the type's generated values, reader and name, which `data.rt` has checked.
+    pub fn draft_named(
+        &mut self,
+        value: &Value<'a>,
+        declared: DataRef<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let item = declared.item();
+        if let Some(built_in) = built_in(item) {
+            let start = call(
+                word(built_in).apply(Term::Number(item.id().to_bits())),
+                arguments.describe_regions(),
+            );
+            return Ok(draft(start).apply_all(descriptions(&arguments.values)));
+        }
+
+        if item.get().may_take_parts() {
+            self.check_inner_types(value)?;
+        }
+
+        let context = || variable("its-context");
+        let mut name = draft(generated(item, &["types"], "name").at_levels(
+            arguments.describe_levels(),
+        ));
+        for region in arguments.describe_regions() {
+            name = name.apply(region.apply(context()));
+        }
+
+        let (passed, parameters) = (
+            self.with_inner_parts(declared, arguments)?,
+            item.parameters(),
+        );
+        let mut types = Vec::new();
+        for (index, argument) in passed.iter().enumerate() {
+            if self.is_constant(argument) {
+                name = name.apply(description(argument));
+            } else if self.trait_of(argument).is_none() {
+                let label = format!("argument-{}", types.len());
+                name = name.apply(Term::project(variable(&label), "name").apply(context()));
+                types.push((label, argument.clone()));
+            } else if !self.is_marker(argument) {
+                name = name.apply(in_mir(argument).apply(context()));
+            }
+            if let Some(ParameterRef::Witness(bound)) = parameters.get(index).copied()
+                && self.trait_of(argument).is_some_and(|it| is_relied_on(it))
+            {
+                name = name.apply(self.draft_kept(argument, bound, arguments));
+            }
+        }
+        if declared.get().keeps_invariants() {
+            name = match self.kept_for(value) {
+                Some(of_owner) => name.apply(of_owner),
+                None => name.apply(self.draft_invariants(declared, arguments)?),
+            };
+        }
+        if declared.get().has_ghost_parameters() {
+            name = name.apply(self.ghosts_of(value, item, arguments));
+        }
+        for (_, held, _) in &self.held_by(declared)? {
+            name = name.apply(self.choice_for(held).ok_or(Error::NotDescribedYet)?);
+        }
+
+        let each = |field: &str| -> Vec<Term> {
+            types
+                .iter()
+                .map(|(label, _)| Term::project(variable(label), field))
+                .collect()
+        };
+
+        let mut read = call(
+            generated(item, &["contracts"], "read").apply(variable("its-declarations")),
+            each("Value"),
+        )
+        .apply(variable("its-ends"));
+        for reader in each("read") {
+            read = read.apply(call(
+                reader,
+                vec![variable("its-declarations"), variable("its-ends")],
+            ));
+        }
+
+        let values = call(generated(item, &["contracts"], "Value"), each("Value"));
+
+        // A type's declaration has no members to give.
+        let (values, read) = if !declared.get().takes_given() {
+            (values, draft(read))
+        } else if self.kept_for(value).is_some() {
+            let given = call(generated(item, &["contracts"], "Given"), each("Value"));
+            (Term::pi("_", given, values), draft(read))
+        } else {
+            let given = draft_given(item, arguments);
+            let applied = draft(read.apply(variable("its-model"))).apply(given);
+            (values, applied.lambda("its-model"))
+        };
+
+        let mut named = draft(word("named"))
+            .apply(values)
+            .apply(read.lambda("its-ends").lambda("its-declarations"))
+            .apply(name.lambda("its-context"));
+        for (label, ty) in types.iter().rev() {
+            named = description(ty).let_in(label, named);
+        }
+        Ok(named)
+    }
+
+    pub fn with_inner_parts(
+        &mut self,
+        declared: DataRef<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Result<Vec<Value<'a>>, Error> {
+        let mut all = arguments.values.clone();
+        for part in &declared.inner_parts() {
+            let owner = all.get(part.owner).ok_or(Error::NoPlace)?;
+            let mut given = self.regions_in(owner);
+            let value = match part.lifetime {
+                Some(index) => {
+                    let region = arguments.region(types::Lifetime::Declared(index))?;
+                    given.push(region.clone());
+                    self.applied_type(owner, part.index as usize, region)?
+                }
+                None => self.fitted_part(owner, part.index as usize)?,
+            };
+
+            // A function pointer in an associated type could capture a lifetime of one around this type.
+            let regions = self.regions_in(&value);
+            let may_capture = has_bound(&given) && self.has_own_bound(owner, part, &regions)?;
+            if part.of.is_none() && (may_capture || regions.contains(&Region::Unknown)) {
+                return Err(Error::NotDescribedYet);
+            }
+            all.push(value);
+        }
+        Ok(all)
+    }
+
+    /// Whether its description would depend on a lifetime that the trait solver left out of a witness.
+    pub fn depends_on_unknown(&self, root: &Value<'a>) -> bool {
+        let mut pending = vec![(root, false)];
+        while let Some((ty, is_in_mir)) = pending.pop() {
+            // That MIR ignores an open associated type's lifetimes doesn't compute.
+            let is_erased = is_in_mir && !matches!(ty.ungiven(), Node::Type(_));
+            if let Some((_, arguments)) = ty.as_added().spelled_out() {
+                if !is_erased && arguments.regions.contains(&Region::Unknown) {
+                    return true;
+                }
+                for argument in &arguments.values {
+                    pending.push((argument, is_erased || self.is_only_in_mir(ty, argument)));
+                }
+            } else if let Node::Family(_, types) = ty.as_added() {
+                for argument in types {
+                    pending.push((argument, false));
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a type has only what MIR does for this witness, which has no lifetimes. `with_inner_parts`
+    /// checks its parts.
+    fn is_only_in_mir(&self, ty: &Value<'a>, argument: &Value<'a>) -> bool {
+        let (Node::Built(HeadRef::Named(it), _), Some(of)) = (
+            ty.as_added(),
+            self.trait_of(argument),
+        ) else {
+            return false;
+        };
+        let definition = it.get();
+        definition.origin() == Origin::Written
+            && !definition.keeps_invariants()
+            && !definition.takes_given()
+            && !definition.has_ghost_parameters()
+            && !is_relied_on(of)
+    }
+
+    /// Whether these lifetimes of a part have a bound one, apart from any that the part is given.
+    fn has_own_bound(
+        &mut self,
+        owner: &Value<'a>,
+        part: &InnerPart<'a>,
+        regions: &[Region],
+    ) -> Result<bool, Error> {
+        if part.lifetime.is_none() {
+            return Ok(has_bound(regions));
+        }
+        let at_static = self.applied_type(owner, part.index as usize, Region::Static)?;
+        Ok(has_bound(&self.regions_in(&at_static)))
+    }
+
+    /// Refuses a type whose associated types lead back to it, since its name would never end.
+    fn check_inner_types(&mut self, whole: &Value<'a>) -> Result<(), Error> {
+        let mut pending = vec![(whole.clone(), self.items.get().limits().search_depth())];
+        while let Some((next, fuel)) = pending.pop() {
+            if let Node::Built(HeadRef::Named(it), arguments) = self.node(&next) {
+                let all = self.with_inner_parts(it, &arguments)?;
+                for inner in all.iter().skip(arguments.values.len()) {
+                    let rest = fuel.checked_sub(1).ok_or(Error::NotDescribedYet)?;
+                    pending.push((inner.clone(), rest));
+                }
+            }
+
+            if self.trait_of(&next).is_none()
+                && let Some((_, arguments)) = next.as_added().spelled_out()
+            {
+                for argument in &arguments.values {
+                    pending.push((argument.clone(), fuel));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn draft_in_mir(&self, value: &Value<'a>) -> Draft<'a> {
+        match self.node(value) {
+            Node::Bound(name, ..) if self.is_family(value) => draft(word("table_in_mir").apply(
+                variable(&name),
+            )),
+            Node::Bound(name, ..) if name == self.own_bound => draft(word("own_witness")),
+            Node::Bound(name, ..) => draft(variable(&format!("{name}-witness"))),
+            // MIR has one witness for all lifetimes.
+            Node::Given(inner, _) if self.trait_of(value).is_some() => in_mir(&inner),
+            Node::Built(HeadRef::Impl(it), arguments) => self.draft_impl_witness(
+                it.item().id(),
+                &arguments.values,
+            ),
+            Node::BuiltIn(of, subject, arguments) => match self.built_in_impl(
+                of, &subject, &arguments,
+            ) {
+                Some((id, passed)) => self.draft_impl_witness(id, &passed),
+                None => Draft::Written(Err(Error::NotDescribedYet)),
+            },
+            _ if self.is_constant(value) => draft(word("mir_constant")).apply(description(value)),
+            _ => draft(word("mir_of")).apply(description(value)),
+        }
+    }
+
+    fn draft_impl_witness(&self, id: ItemId, arguments: &[Value<'a>]) -> Draft<'a> {
+        let mut passed = Vec::new();
+        for argument in arguments {
+            if !self.is_marker(argument) {
+                passed.push(in_mir(argument));
+            }
+        }
+        draft(word("impl_witness"))
+            .apply(Term::Number(id.to_bits()))
+            .apply(draft_list(passed))
+    }
+
+    /// The name that keeps a witness's ghost members. A type's declaration binds it for a bound of its own,
+    /// which has no parts.
+    fn draft_kept(
+        &mut self,
+        witness: &Value<'a>,
+        bound: BoundRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let of_trait = self.arguments_of(bound.ty, at)?;
+        if let Node::Bound(name, _, parts) = &self.node(witness)
+            && parts.is_empty()
+        {
+            return Ok(draft(variable(&format!("{name}-kept"))));
+        }
+        Ok(
+            self.draft_of_trait(&of_trait, witness, "-kept")?
+                .apply(members(witness)),
+        )
+    }
+
+    /// The record of a type's ghost parameters, which a header or else the type's own declaration binds.
+    fn ghosts_of(&self, value: &Value<'a>, declared: ItemRef<'a>, at: &Arguments<'a>) -> Term {
+        match self.choice_for(value) {
+            Some(chosen) if at.levels.is_empty() => chosen,
+            Some(chosen) => generated(declared, &["contracts"], "raised")
+                .at_levels(at.describe_levels())
+                .apply(chosen),
+            None => variable(&format!("{}-ghosts", declared.name())),
+        }
+    }
+}
+
+fn has_bound(regions: &[Region]) -> bool {
+    regions.iter().any(|it| matches!(it, Region::OfCode(..)))
+}
+
+/// The logic has these types itself, whatever their fields are.
+pub fn built_in(item: ItemRef<'_>) -> Option<&'static str> {
+    match item.lang()? {
+        LangItem::NonNull => Some("non_null"),
+        LangItem::RefSlice => Some("shared_slice"),
+        LangItem::MutSlice => Some("unique_slice"),
+        _ => None,
+    }
+}

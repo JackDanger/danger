@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a statement does besides evaluating: a `fetch` may be a loop, and a `dyn`'s generic method
+-- asks for tables first.
+
+from RattleDenotation.Context use Action, Context, concrete, gives
+from RattleDenotation.Denotation use
+    Flow, aborting, finish_with, or_fault, reserving, run_action, run_fetch, run_rvalue,
+    run_statement
+from RattleDenotation.Expressions use
+    Locals, any_pointer, callee_too_deep, evaluate, read, read_callee, unless_too_deep
+from RattleDenotation.Intrinsics use atomic_layout, atomically, fetched, intrinsic_action
+from RattleDenotation.Operations use for_tables, update
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionRef, Intrinsic, Local, Operand, Ordering, Rvalue, Statement, Ty, add, assign,
+    can_fetch, fetch, function_pointer, intrinsic, method, sub, type_overflow
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Callee, Value, byte, no_provenance, ptr, to_function, uninit
+from RattleMirOptimizer.Operands use
+    DefinitionBy, RvalueBy, in_assign, in_bulk, in_call, in_function_pointer, in_intrinsic,
+    in_method, in_read_constant, in_vector
+from RattleMirOptimizer.Proofs.Locals.Operands use late_alike
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost
+from RattleMirOptimizer.Proofs.Refinement use drop_reserve, refines_fault, refines_tables
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Setting
+from RattleTrees.Node use fault, ret
+from RattleTrees.Proofs.Tree use fault-bind
+from RattleTrees.Tree use node, trigger, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Loops of tries
+
+pub runner_of : (target : Target) (e : Rvalue)
+    → (run_rvalue target e ≡ run_action)
+      ⊎ ((how : BinaryOp) × (run_rvalue target e ≡ run_fetch target how))
+runner_of _ (intrinsic (fetch (add _) _ _) _) = inl refl
+runner_of _ (intrinsic (fetch (sub _) _ _) _) = inl refl
+runner_of _ (intrinsic (fetch how _ _) _) = inr (how, refl)
+runner_of _ _ = inl refl
+
+pub run_rvalue-none : (target : Target) (e : Rvalue) → run_rvalue target e none ≡ node fault
+run_rvalue-none target e = elim (runner_of target e) [
+  | inl same ↦ λ i. same i none
+  | inr (_, same) ↦ λ i. same i none
+]
+
+pub same_runner : (target : Target) {R : Operand → Operand → Type 0} {e f : Rvalue}
+    → RvalueBy R e f
+    → run_rvalue target e ≡ run_rvalue target f
+same_runner target (in_intrinsic {old} {new} name _) = by_name name
+  where
+    by_name : (it : Intrinsic)
+        → run_rvalue target (intrinsic it old) ≡ run_rvalue target (intrinsic it new)
+    by_name (fetch (add _) _ _) = refl
+    by_name _ = refl
+same_runner _ _ = refl
+
+abbrev is_given : Option Action → Bool
+is_given (some (ret _)) = true
+is_given _ = false
+
+never_given : {A : Type 0} (first : Option A) (rest : A → Option Action)
+    → ((a : A) → is_given (rest a) ≡ false)
+    → is_given (bind first rest) ≡ false
+never_given none _ _ = refl
+never_given (some a) _ each = each a
+
+mod _ (context : Context) (locals : Locals) where
+  fetch_performs : (how : BinaryOp) (order : Ordering) (ty : Ty) (values : List Value)
+      → is_given (intrinsic_action context (fetch how order ty) values) ≡ false
+  fetch_performs how order ty [ ptr pointer, value ] =
+      never_given (atomic_layout context ty) _ λ layout.
+        let change = λ (old : Bytes).
+          bind (bind (layout.decode old) λ it. fetched context how it value) (layout.encode 0) in
+        never_given (cond (can_fetch how) (change λ _. byte 0 no_provenance) none)
+          (λ _.
+            atomically context order layout pointer
+              (update λ old. elim (change old) [ some new ↦ new | none ↦ λ _. uninit ])
+              layout.decode)
+          λ _. refl
+  fetch_performs _ _ _ _ = refl
+
+  pointer_chooses : (deep : Bool) (found : Option Callee)
+      → is_given (
+          unless_too_deep deep
+            (bind found λ callee. any_pointer context locals λ origin. to_function origin callee))
+        ≡ false
+  pointer_chooses true _ = refl
+  pointer_chooses false found = never_given found _ λ _. refl
+
+  -- An expression that just gives a value does nothing else.
+  pub gives_plainly : (x : Local) (e : Rvalue) (value : Value)
+      → evaluate context locals e ≡ gives value
+      → (late_method (assign x e) ≡ none) × (run_rvalue context.declarations.target e ≡ run_action)
+  gives_plainly _ (intrinsic (fetch how order ty) sources) _ given = absurd (false≢true (
+        sym (never_given (traverse (read context locals) sources) _ (fetch_performs how order ty))
+        ∙ ap is_given given))
+  gives_plainly _ (function_pointer (method source trait index more)) _ given = absurd (false≢true (
+        sym (
+          pointer_chooses (callee_too_deep context locals (method source trait index more))
+            (read_callee context locals (method source trait index more)))
+        ∙ ap is_given given))
+  gives_plainly _ _ _ _ = (refl, refl)
+
+pub assign_faults : (context : Context) (types : List Ty) (locals : Locals) (x : Local) (e : Rvalue)
+    → evaluate context locals e ≡ none
+    → run_statement context types (assign x e) locals ≡ node fault
+assign_faults context types locals x e faults =
+    let finish = finish_with context types locals x in
+    ap (λ it. run_rvalue context.declarations.target e it >>= finish) faults
+    ∙ ap (λ it. it >>= finish) (run_rvalue-none context.declarations.target e)
+    ∙ fault-bind finish
+
+-- ---- Requests for tables
+
+abbrev pub asking : {A : Type 0} → Context → Statement → Locals → Code A → Code A
+asking context it locals = reserving (is_some (late_method it)) for_tables
+
+-- The new statement asks for no more than the old one, which has these types.
+pub data AsksAlike (context : Context) (types : List Ty) (old : Statement) (m : Locals)
+    (new : Statement) (l : Locals) : Type 0 where
+  asks_nothing : late_method new ≡ none → AsksAlike context types old m new l
+  asks_the_same :
+      is_some (late_method old) ≡ is_some (late_method new) → AsksAlike context types old m new l
+  faults_next : run_statement context types old m ≡ node fault → AsksAlike context types old m new l
+
+mod _ {setting : Setting} {Q : Flow → Flow → Type 0} where
+  pub refines_asking :
+      {context : Context} {types : List Ty} {old new : Statement} {m l : Locals} {t : Code Flow}
+      → AsksAlike context types old m new l
+      → Refines setting Q t (run_statement context types old m)
+      → Refines setting Q
+          (asking context new l t)
+          (asking context old m (run_statement context types old m))
+  refines_asking {context} {types} {old} {new} {m} {l} {t} (asks_nothing early) h =
+      subst
+        (λ (late : Option FunctionRef).
+          Refines setting Q (reserving (is_some late) for_tables t)
+            (asking context old m (run_statement context types old m)))
+        (sym early) (drop_reserve (is_some (late_method old)) for_tables refl h)
+  refines_asking (asks_the_same needed) h = refines_tables _ _ (λ is. needed ∙ is) h
+  refines_asking {context} {old} {new} {m} {l} {t} (faults_next faults) _ =
+      drop_reserve (is_some (late_method old)) for_tables refl
+        (subst (Refines setting Q (asking context new l t)) (sym faults) refines_fault)
+
+mod _ (context : Context) (types : List Ty) (m l : Locals) {R : Operand → Operand → Type 0}
+    (reads : (a b : Operand) → R a b → AtMost (read context m a) (read context l b))
+    (x y : Local) where
+  pub assignment_asks :
+      {e f : Rvalue} → RvalueBy R e f → AsksAlike context types (assign x e) m (assign y f) l
+  assignment_asks (in_function_pointer {old} (in_method trait index witness each)) =
+      elim (late_alike context m l reads (in_method trait index witness each)) [
+        | inl (needed, _) ↦ asks_the_same needed
+        | inr (shallow, unread) ↦ faults_next (
+            assign_faults context types m x (function_pointer old) (
+              ap₂
+                (λ deep (found : Option Callee).
+                  unless_too_deep deep (
+                    bind found λ callee. any_pointer context m λ origin. to_function origin callee))
+                shallow unread))
+      ]
+  assignment_asks (in_function_pointer _) = asks_nothing refl
+  assignment_asks _ = asks_nothing refl
+
+  pub definition_asks : {old new : Local → Statement}
+      → DefinitionBy R old new
+      → AsksAlike context types (old x) m (new y) l
+  definition_asks (in_assign e) = assignment_asks e
+  definition_asks (in_bulk _ _) = asks_nothing refl
+  definition_asks (in_vector _) = asks_nothing refl
+  definition_asks (in_read_constant _ _ _) = asks_nothing refl
+  definition_asks (in_call {old = arguments} callee _) =
+      elim (late_alike context m l reads callee) [
+        | inl (needed, _) ↦ asks_the_same needed
+        | inr (shallow, unread) ↦
+            faults_next
+              let rest = λ (it : Callee).
+                  or_fault (traverse (read context m) arguments) >>= λ values.
+                  or_fault (bind (get_elem? types x) (concrete context)) >>= λ result.
+                  trigger (inr (RattleDenotation.Operations.call it values result))
+                  >>= finish_with context types m x in
+                ap₂ (λ deep found. cond deep (aborting type_overflow) (or_fault found) >>= rest)
+                  shallow unread
+                ∙ fault-bind rest
+      ]

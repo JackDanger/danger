@@ -1,0 +1,422 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Assignments, stores and copied leaves.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Building use
+    AddsNoLeaf, AddsOwn, AddsRow, DoesIf, IsAccess, IsDated, KeepsKnowledge, Touches, row_of,
+    state_of, variable_of
+from Rattle.specializer.specs.Internal.Decoding use
+    CanCopy, Claim, CopiesFirst, GivesIfAny, HasTypeAt, IsFairBase, IsFairValue, IsFirstLeaf, IsFit,
+    IsPointed, IsRead, IsVariableType, ReadsWholePlace, StartsWith, Step, has_row, is_copied
+from Rattle.specializer.specs.Internal.Leaves use IsLeaf
+from Rattle.specializer.specs.Internal.Nested.Reading use Reads
+from Rattle.specializer.specs.Internal.Scoping use AppendsOwn, AppendsRow
+from Rattle.specializer.specs.Internal.Tables use HasFlags, instruction_of
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Lemmas.Building use given_that
+from Rattle.specializer.specs.Lemmas.Decoding.Leaving use by_parts
+from Rattle.specializer.specs.Lemmas.Decoding.Operands use
+    known_row, may_read, none_passed, plain_row
+from Rattle.specializer.specs.Lemmas.Decoding.Steps use
+    assuming, did, step_then, step_to, still_base, still_fit
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.types use builder-Variable as Variable, code-Op as Kind
+from Rattle.specializer_passes.specs.Compacts use is_removable
+from Rattle.specializer_rules.specs.Decoded use Finds, Given, IsAt, IsFound, Point, ReadsOperand
+from Rattle.specializer_rules.specs.Decoding use
+    Assigned, AssignsIn, HasAll, IsLaidOut, after_leaf, are_read, is_late, is_nested, operands_in,
+    place_reads, reads_of, reads_safely, root_of, via_abort, via_block, via_cond, via_exit,
+    via_fault, via_leaf, via_loop, via_return, via_storage, via_switch
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Doomed use ReadsFirst
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Points use
+    at_next, finds_then, one_then, still_found
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Statements use
+    has_read, is_set, is_stored, reading
+from Rattle.specializer_rules.specs.Moves use Assigned as IsAssigned, Names, Sets, Stored
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Denotation use Flow
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use skip, ◌⨾◌
+from RattleLists.Cases use test_of
+from RattleLists.Elements use at_below, is_below, mapped_at
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Leaves use target_of
+from RattleSpecializer.Meaning use AreAmong, Ready, aligned_as, also
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length, length-map
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub as_leaf : {watched before after : Assigned} {around : List Assigned} {s : Mir.Statement}
+    → AssignsIn watched around before s after
+    → is_nested s ≡ false
+    → (reads_safely watched before s ≡ true) × AreAmong after (after_leaf s before)
+as_leaf (via_leaf _ safe among) _ = (safe, among)
+as_leaf (via_storage _ _) never = absurd (false≢true (sym never))
+as_leaf (via_cond _ _) never = absurd (false≢true (sym never))
+as_leaf (via_switch _) never = absurd (false≢true (sym never))
+as_leaf (via_block _) never = absurd (false≢true (sym never))
+as_leaf (via_loop _ _) never = absurd (false≢true (sym never))
+as_leaf (via_exit _) never = absurd (false≢true (sym never))
+as_leaf via_return never = absurd (false≢true (sym never))
+as_leaf via_abort never = absurd (false≢true (sym never))
+as_leaf via_fault never = absurd (false≢true (sym never))
+
+abbrev pub before_it : {Index : Type 0}
+    → Side
+    → Ready
+    → Assigned
+    → Mir.Statement
+    → (rest : Index → Flow → Code Flow) → Point Index
+before_it source ready before s rest = record {
+  ready = ready;
+  P = HasAll before;
+  facts = [];
+  todo = λ i m. run source (s ⨾ skip) m >>= rest i;
+}
+
+-- ## A local is assigned
+
+-- The old side has assigned what the value holds.
+abbrev pub Yields : Mir.Statement → (value : ℕ) → Claim
+Yields s value scene source watched old new =
+    (rest : scene.Index → Flow → Code Flow) (ready : Ready) (before : Assigned)
+    → reads_safely watched before s ≡ true
+    → IsAt scene source old (before_it source ready before s rest)
+    → (P : Locals → Type 0) × ((m : Locals) → P m → HasAll before m)
+      × Names scene old new ready (Given scene source rest P (target_of s) value) value
+
+abbrev pub IsAssignment : Mir.Statement → (target : ℕ) → Type 0
+IsAssignment s target =
+    (is_nested s ≡ false)
+    × (target_of s ≡ target)
+    × ((sure : Assigned) → after_leaf s sure ≡ also target sure)
+
+-- What `Builder::set` ensures.
+pub record WasSet (old new : Builder) (target value : ℕ) : Type 1 where
+  pub does :
+      DoesIf
+        (target < length old.variables)
+        old new
+        (2 ^ 32)
+        λ scene first second. Sets scene first second target value
+  pub adds : AddsOwn old new [ value ] [] × AddsNoLeaf old new × AppendsOwn old new [ value ] []
+  pub dated : IsDated old → IsDated new
+  pub touches : Touches old new λ other. other ≡ target
+
+set_inside :
+    {old middle new : Builder} {d later : Decoder} {Q : Type 0} (s : Mir.Statement)
+    (target value : ℕ)
+    → IsAssignment s target
+    → Step Q (IsFairValue middle later value) old middle d later (Yields s value)
+    → middle.is_reachable ≡ old.is_reachable
+    → WasSet middle new target value
+    → target < length middle.variables
+    → Step Q Unit old new d later (Reads d.targets s)
+set_inside {new = new} {later = later} s target value (plain, is_target, assigns_it) first alive set
+      inside =
+    step_then _ first
+      (did later none [ value ] [] (given_that inside set.does) set.adds (inl set.dated)
+        (set.touches.trail, set.touches.count))
+      (λ _ _ _ _ fair. ((tt, none_passed _ later,
+          λ _. elim [ inl same ↦ rw same fair | inr never ↦ absurd never ]),
+        λ _ _. tt))
+      λ scene source watched setup yields sets.
+        by_parts scene _ _ _ s source watched λ _ rest ready before after accepts assigns begins.
+          let (safe, among) = as_leaf assigns plain in
+          let (P, has, named) = yields begins.0.marked rest ready before safe (record {
+            under_way = begins.0;
+            is_reachable = begins.1;
+            at_hand = λ _ never. absurd never;
+          }) in
+          let (entry, found) =
+            at_below (state_of new).variables target
+              (omega only (inside, set.touches.count, length-map new.variables variable_of)) in
+          is_set scene setup.sees.is_world source accepts.is_source P rest before after target
+            entry.ty value (rw (← is_target) named) (sets, alive ∙ begins.1, tt)
+            (setup.sees.foresees.expects.variables target entry found)
+            (has, subst (AreAmong after) (assigns_it before) among)
+
+pub then_is_set :
+    {old middle new : Builder} {d later : Decoder} {Q : Type 0} (s : Mir.Statement)
+    (target value : ℕ)
+    → IsAssignment s target
+    → Step Q (IsFairValue middle later value) old middle d later (Yields s value)
+    → (middle.is_reachable ≡ old.is_reachable) × (target < length old.variables)
+    → WasSet middle new target value
+    → Step Q Unit old new d later (Reads d.targets s)
+then_is_set s target value assigns first (alive, inside) set = record {
+  at = λ declarations site orderly holds.
+      let count = (first.at declarations site orderly holds).0.count in
+      (set_inside s target value assigns first alive set (omega only (inside, count))).at
+        declarations site orderly holds;
+}
+
+is_early : (target : ℕ) (e : Mir.Rvalue) → has_row e ≡ true → is_late (Mir.assign target e) ≡ false
+is_early _ (Mir.function_pointer _) never = absurd (false≢true never)
+is_early _ (Mir.is_same _ _) never = absurd (false≢true never)
+is_early _ _ _ = refl
+
+pub yields_value :
+    {old new : Builder} {d later : Decoder} (target : ℕ) (entry : Variable) (e : Mir.Rvalue)
+    (value : ℕ) (Q : Type 0)
+    → get_elem? old.variables target ≡ some entry
+    → has_row e ≡ true
+    → Step
+        (IsVariableType old entry.ty)
+        (IsFairValue new later value)
+        old new d later
+        (GivesIfAny e entry.ty (Some value))
+    → Step Q (IsFairValue new later value) old new d later (Yields (Mir.assign target e) value)
+yields_value {old} target entry e value _ found has read =
+    let typed : HasTypeAt (state_of old) target entry.ty =
+      (variable_of entry, mapped_at variable_of old.variables target found, refl) in
+    step_to read (λ _ _ _ _. (target, typed)) (λ _ _ _ _ fair. fair)
+      λ scene source _ setup _ gives rest ready before _ here.
+        let s = Mir.assign target e in
+        let world = setup.sees.is_world in
+        let own = setup.serves.is_source in
+        let point = before_it source ready before s rest in
+        (_, λ _ p. p.0,
+          gives value target refl typed (reading scene world source own point (reads_of s)) rest
+            (has_read scene world source own point rest s here (λ _ _. refl)
+              λ _. is_early target e has)
+            (λ _ _. refl) λ _ p. p.1)
+
+-- ## A leaf is copied
+
+pub leaf_assigns : (s : Mir.Statement) → IsLeaf s → IsAssignment s (target_of s)
+leaf_assigns (Mir.assign _ _) _ = (refl, refl, λ _. refl)
+leaf_assigns (Mir.bulk _ _ _) _ = (refl, refl, λ _. refl)
+leaf_assigns (Mir.vector _ _) _ = (refl, refl, λ _. refl)
+leaf_assigns (Mir.call _ _ _) _ = (refl, refl, λ _. refl)
+leaf_assigns _ never = absurd (false≢true never)
+
+leaf_reads : (s : Mir.Statement) → IsLeaf s → reads_of s ≡ operands_in s
+leaf_reads (Mir.assign target e) = by_value e
+  where
+    by_value : (it : Mir.Rvalue)
+        → IsLeaf (Mir.assign target it)
+        → reads_of (Mir.assign target it) ≡ operands_in (Mir.assign target it)
+    by_value (Mir.operand _) never = absurd (false≢true never)
+    by_value (Mir.unary _ _ _) never = absurd (false≢true never)
+    by_value (Mir.binary _ _ _ _) never = absurd (false≢true never)
+    by_value (Mir.cast _ _ _) never = absurd (false≢true never)
+    by_value (Mir.truncating_cast _ _ _) never = absurd (false≢true never)
+    by_value (Mir.construct _ _ _) never = absurd (false≢true never)
+    by_value (Mir.extract _ _ _) never = absurd (false≢true never)
+    by_value (Mir.variant_of _) never = absurd (false≢true never)
+    by_value (Mir.load (Mir.unaligned (Mir.deref _ _))) _ = refl
+    by_value (Mir.load _) never = absurd (false≢true never)
+    by_value (Mir.address_of _) never = absurd (false≢true never)
+    by_value (Mir.variant_at _) never = absurd (false≢true never)
+    by_value _ _ = refl
+leaf_reads (Mir.bulk _ _ _) = λ _. refl
+leaf_reads (Mir.vector _ _) = λ _. refl
+leaf_reads (Mir.call _ _ _) = λ _. refl
+leaf_reads _ = λ never. absurd (false≢true never)
+
+reads_first : (context : Context) (m : Locals) (s : Mir.Statement)
+    → IsLeaf s × (is_copied s ≡ true)
+    → is_late s ≡ false
+    → ReadsFirst context m s
+reads_first _ _ (Mir.call _ (Mir.method _ _ _ _) _) (_, late) early =
+    absurd (false≢true (sym early ∙ late))
+reads_first _ _ (Mir.call _ _ _) _ _ = refl
+reads_first _ _ (Mir.store _ _) (never, _) _ = absurd (false≢true never)
+reads_first _ _ _ _ early = early
+
+pub yields_leaf :
+    {old new : Builder} {d later : Decoder} (body : Mir.Body) (leaf : Mir.Statement) (target : ℕ)
+    (entry : Variable) (is_pure : Bool) (value : ℕ)
+    → get_elem? old.variables target ≡ some entry
+    → Step
+        (CanCopy old body entry.ty is_pure)
+        (IsFairValue new later value)
+        old new d later
+        (CopiesFirst body entry.ty value)
+    → Step
+        (IsFirstLeaf body leaf target is_pure)
+        (IsFairValue new later value)
+        old new d later
+        (Yields leaf value)
+yields_leaf {old} _ leaf target entry _ value found read =
+    let typed : target_of leaf ≡ target → HasTypeAt (state_of old) (target_of leaf) entry.ty =
+      λ is. (variable_of entry, rw is (mapped_at variable_of old.variables target found), refl) in
+    step_to read
+      (λ _ _ _ (starts, is_leaf, is, removable, _). record {
+        leaf = leaf;
+        starts = starts;
+        is_leaf = is_leaf;
+        removable = removable;
+        typed = typed is;
+      })
+      (λ _ _ _ _ fair. fair)
+      λ scene source _ setup ((after, starts), is_leaf, is, _, copied) copies rest ready before safe
+          here.
+        let world = setup.sees.is_world in
+        let own = setup.serves.is_source in
+        let point = before_it source ready before leaf rest in
+        let copy = copies leaf after starts (typed is) in
+        elim (test_of (is_late leaf)) [
+          | inl late ↦ (_, λ _ p. p,
+              copy point rest before here (λ _ _. refl)
+                (λ never. absurd (false≢true (sym never ∙ late))) (safe, λ _ p. p))
+          | inr early ↦ (_, λ _ p. p.0,
+              copy (reading scene world source own point (reads_of leaf)) rest before
+                (has_read scene world source own point rest leaf here (λ _ _. refl)
+                  λ m. reads_first source.context m leaf (is_leaf, copied) early)
+                (λ _ _. refl) (λ _ _ p. rw (← leaf_reads leaf is_leaf) p.1) (safe, λ _ p. p.0))
+        ]
+
+pub reads_leaf :
+    {old middle new : Builder} {d later : Decoder} (body : Mir.Body) (leaf : Mir.Statement)
+    (target : ℕ) (entry : Variable) (is_pure : Bool) (value : ℕ)
+    → get_elem? old.variables target ≡ some entry
+    → Step
+        (CanCopy old body entry.ty is_pure)
+        (IsFairValue middle later value)
+        old middle d later
+        (CopiesFirst body entry.ty value)
+    → middle.is_reachable ≡ old.is_reachable
+    → WasSet middle new target value
+    → Step (IsFirstLeaf body leaf target is_pure) Unit old new d later (Reads d.targets leaf)
+reads_leaf {old} body leaf target entry is_pure value found read alive set =
+    assuming λ (_, is_leaf, is, _, _).
+      then_is_set leaf target value (subst (IsAssignment leaf) is (leaf_assigns leaf is_leaf))
+        (yields_leaf body leaf target entry is_pure value found read)
+        (alive, is_below old.variables target found) set
+
+pub copies_value : (body : Mir.Body) (target : ℕ) (e : Mir.Rvalue) (is_pure : Bool)
+    → StartsWith body (Mir.assign target e)
+    → has_row e ≡ false
+    → (is_pure ≡ true → is_removable (Mir.assign 0 e) ≡ true)
+    → IsFirstLeaf body (Mir.assign target e) target is_pure
+copies_value _ target e _ starts no_row removable =
+    (starts, has_parts e no_row, refl, removable, refl)
+  where
+    has_parts : (it : Mir.Rvalue) → has_row it ≡ false → IsLeaf (Mir.assign target it)
+    has_parts (Mir.intrinsic _ _) _ = refl
+    has_parts _ p = grind_qf only p
+
+-- ## A value is stored
+
+is_laid_out : (context : Context) (ty : Mir.Ty)
+    → is_some (type_layout context ty) ≡ true
+    → IsLaidOut context ty
+is_laid_out _ _ laid _ found = rw found at laid
+
+abbrev FindsBoth : Mir.Place → Mir.Operand → (address ty value : ℕ) → Claim
+FindsBoth place a address ty value scene source _ old new =
+    scene.mark ≤ length old.trail
+    → IsLaidOut source.context (root_of place)
+      × ((point : Point scene.Index)
+          → IsAt scene source old point
+          → ((m : Locals) → point.P m → are_read source.context m (a ∷ place_reads place) ≡ true)
+          → Finds scene source old new point λ ready facts.
+            IsFound scene source place address ty ready facts × IsIn (value, a) facts)
+
+root_either : (kind : Bool) (place : Mir.Place) → root_of (aligned_as kind place) ≡ root_of place
+root_either true _ = refl
+root_either false _ = refl
+
+reads_either :
+    (kind : Bool) (place : Mir.Place) → place_reads (aligned_as kind place) ≡ place_reads place
+reads_either true _ = refl
+reads_either false _ = refl
+
+pub reads_store :
+    {old first second new : Builder} {d x y : Decoder} (place : Mir.Place) (a : Mir.Operand)
+    (alignment address ty value result : ℕ)
+    → let it = row_of Kind.Store 35 alignment address value ty in
+      Step Unit
+        (IsPointed first x true (address, ty))
+        old first d x
+        (ReadsWholePlace place true (address, ty) (graph_of first.terms))
+      → Step Unit
+          (IsRead first second y value)
+          first second x y
+          (λ scene source _ from to. ReadsOperand scene source from to a value)
+      → (first.is_reachable ≡ old.is_reachable) × (second.is_reachable ≡ first.is_reachable)
+      → DoesIf (HasFlags it × IsAccess it) second new (2 ^ 32) (λ scene from to.
+        (it.op ≡ Kind.Store → Stored scene from to (instruction_of it))
+        × (¬ (it.op ≡ Kind.Store) → IsAssigned scene from to (instruction_of it) result))
+      → AddsRow second new it result × AddsNoLeaf second new × AppendsRow second new it result
+      → KeepsKnowledge second new
+      → Step Unit Unit old new d y
+          (Reads d.targets (Mir.store (aligned_as (eqb alignment 0) place) a))
+reads_store {first = first} {second} {y = y} place a alignment address ty value result pointed read
+      (alive, still) does adds keeps =
+    let it = row_of Kind.Store 35 alignment address value ty in
+    let kind = eqb alignment 0 in
+    let both =
+      step_then
+        {Gives = IsFairBase second y address × IsFit second y ty × IsFairValue second y value}
+        {S = FindsBoth place a address ty value} Unit pointed read
+        (λ _ _ _ _ base. (tt,
+          λ moved ((_, bases), fair). (still_base moved bases address base.fair,
+            still_fit first second moved.advances.own moved.notes ty base.fits, fair)))
+        λ scene source _ setup p reads mark.
+          let (typed, finds, _) = p mark in
+          let world = setup.sees.is_world in
+          let own = setup.serves.is_source in
+          (is_laid_out source.context (root_of place) (typed mark),
+            λ point here can.
+              let one = finds refl point here λ m h. grind_qf only (can m h) in
+              let two =
+                reads _ (at_next scene world source own one (alive ∙ here.is_reachable))
+                  (may_read scene source point a value λ m h. grind_qf only (can m h)) in
+              finds_then scene world source own one two
+                (still_found scene world source own _ _ two.keeps two.goes_on.among one.found.0,
+                  two.found)) in
+    step_then _ both
+      (did y (some (instruction_of it)) [] [ result ] does adds (inr keeps.variables)
+        (omega only (ap length keeps.trail), ap length keeps.variables))
+      (λ _ _ _ _ (base, fits, fair). (((inl refl, inr (inr refl)),
+          λ row is.
+            rw (← some-injective _ row is)
+              (plain_row second y it [ address, value ] (refl, refl)
+                  (λ never. absurd (false≢true never), λ _. fits)
+                  λ _. elim [
+                    | inl same ↦ rw same base.0
+                    | inr (inl same) ↦ rw same fair.0
+                    | inr (inr never) ↦ absurd never
+                  ],
+                known_row second y _ (refl, refl), ((refl, refl), refl,
+                (λ never. absurd (false≢true (sym never)), λ _. fair.1), λ _. base.1)),
+          λ _ never. absurd never),
+        λ _ _. tt))
+      λ scene source watched setup p (stores, _).
+        by_parts scene _ _ _ (Mir.store (aligned_as kind place) a) source watched
+          λ _ rest ready before after accepts assigns begins.
+            let s = Mir.store (aligned_as kind place) a in
+            let world = setup.sees.is_world in
+            let own = accepts.is_source in
+            let (laid, finds) = p begins.0.marked begins.0.marked in
+            let start = before_it source ready before s rest in
+            let here =
+              has_read scene world source own start rest s
+                (record {
+                  under_way = begins.0;
+                  is_reachable = begins.1;
+                  at_hand = λ _ never. absurd never;
+                })
+                (λ _ _. refl) λ _. rw (root_either kind place) laid in
+            let one = finds _ here λ _ h. rw (reads_either kind place) at h.1 in
+            one_then scene world source own one.goes_on (
+              is_stored scene world source own _ rest after (instruction_of it) place a
+                (stores refl)
+                (at_next scene world source own one (still ∙ alive ∙ begins.1), λ _ _. refl, tt)
+                (one.found.0, one.found.1, refl) (λ _ h. rw (reads_either kind place) at h.1,
+                  λ _ h x q. h.0 x ((as_leaf assigns refl).1 x q)))

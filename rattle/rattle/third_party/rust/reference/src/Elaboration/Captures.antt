@@ -1,0 +1,95 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What a closure captures, and its kind.
+--
+-- Both come from a trial pass over its body, in which `use_place` records each place that is read,
+-- borrowed, written or moved. Testing a pattern reads, but `let _ = x` uses nothing. Unlike a
+-- `match`, an `if let` reads its whole scrutinee.
+
+from Rattle.body.specs.Types use shared
+from RattleReference.Elaboration.Builder use Build
+from RattleReference.Elaboration.Fields use has_trait, needs_unpacking
+from RattleReference.Elaboration.Functions use FunctionPlan, one_pass
+from RattleReference.Elaboration.Places use
+    Place, Projection, Use, deref, empties, field, is_deref, is_index, is_prefix, is_strict_prefix,
+    key, moving, project, reading, route, same_place, source_variable, strongest, type_at, writing
+from RattleReference.Names.Items use Id, Items, lang
+from RattleReference.Prelude use
+    Bool, List, Option, [], any, distinct, false, filter, filter_map, find, flat_map, get_or, map,
+    none, only_if, pure, reverse, some, sort_by_key, true, try_filter, try_map, without,
+    if◌then◌else◌, ◌==◌, ◌>>=◌, ◌||◌, ◌∷◌
+from RattleReference.Types use has_head, of_reference, pointer_ty
+
+abbrev cut_at : (Place × Projection → Bool) → Place → Place
+cut_at stops place = elim (find stops (route place)) [ some it ↦ it.0 | none ↦ place ]
+
+abbrev variable_of : Place → Place
+variable_of = cut_at λ _. true
+
+abbrev is_raw_deref : Place × Projection → Bool
+is_raw_deref (base, _) = elim (type_at base) [ pointer_ty _ _ ↦ true | _ ↦ false ]
+
+abbrev without_fields : Place → Place
+without_fields (project base (field _ _) _) = without_fields base
+without_fields place = place
+
+-- `a[i]` uses all of `a`. `*p` only reads a raw `p`. `r.x` uses all of `*r`, if `r` is a `&`.
+abbrev widen : Place × Use → Place × Use
+widen (place, how) =
+    let safe = cut_at (λ it. is_index it || is_raw_deref it) place in
+    let is_shared : Bool = elim (without_fields safe) [
+      | project pointer deref _ ↦ has_head (of_reference shared) (type_at pointer)
+      | _ ↦ false
+    ] in
+    (if is_shared then without_fields safe else safe,
+      if any is_raw_deref (route place) then reading else how)
+
+-- The body's own variables have been given places, so any source variable that is left is outside
+-- it.
+abbrev pub outer_uses : FunctionPlan → Build (List (Place × Use))
+outer_uses plan = do
+  let is_outer : Place → Bool =
+      λ it. elim (variable_of it) [ source_variable _ _ ↦ true | _ ↦ false ]
+  pure (map widen (filter (λ it. is_outer it.0) (reverse (← one_pass plan none).uses)))
+
+pub data ClosureKind : Type 0 where
+  fn fn_mut fn_once : ClosureKind
+
+abbrev pub traits_of_kind : Items → ClosureKind → List Id
+traits_of_kind items kind = map (lang items) (elim kind [
+  | fn ↦ [ "fn", "fn_mut", "fn_once" ]
+  | fn_mut ↦ [ "fn_mut", "fn_once" ]
+  | fn_once ↦ [ "fn_once" ]
+])
+
+-- The trait that was expected of it, or else the first that its uses allow.
+abbrev pub kind_of_closure : Items → (expected : Option Id) → List (Place × Use) → ClosureKind
+kind_of_closure items (some trait) _ =
+    if trait == lang items "fn" then fn
+    else if trait == lang items "fn_mut" then fn_mut
+    else fn_once
+kind_of_closure _ none uses = elim (strongest (map (λ it. it.1) uses)) [
+  | reading ↦ fn
+  | writing ↦ fn_mut
+  | _ ↦ fn_once
+]
+
+-- Nothing is moved from behind a pointer, or out of an enum or a struct with a written `Drop`.
+abbrev movable : Place → Build Place
+movable place = do
+  let owned = cut_at is_deref place
+  wholes ← try_filter (map (λ it. it.0) (route owned)) λ it. needs_unpacking (type_at it)
+  pure (if (← has_trait "copy" (type_at owned)) then owned else get_or wholes 0 owned)
+
+-- The outermost places that are used, each by its strongest use. They are dropped in this order:
+-- variables by their first use, and the parts of each by field.
+abbrev pub captures : (is_move : Bool) → List (Place × Use) → Build (List (Place × Use))
+captures is_move uses = do
+  (wanted : List (Place × Use)) ← try_map uses λ (place, how).
+      if is_move || empties how then (do pure ((← movable place), moving)) else pure (place, how)
+  let places = distinct same_place (map (λ it. it.0) wanted)
+  let outermost = without (λ it. any (λ outer. is_strict_prefix outer it) places) places
+  let variables = distinct same_place (map variable_of places)
+  let ordered = flat_map (λ it. sort_by_key key (filter (is_prefix it) outermost)) variables
+  let uses_within = λ (place : Place). filter_map (λ it. only_if (is_prefix place it.0) it.1) wanted
+  pure (map (λ place. (place, strongest (uses_within place))) ordered)

@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a state says of a typing context, and what it is for code to be safe from that state.
+mod Invariant {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleChecker.Goals {𝓁} use Models, StepGoals
+from RattleChecker.Lowering {𝓁} use step_code
+from RattleChecker.Meaning {𝓁} use
+    Laws, Moment, Scene, atom_for, context_at, lifetimes_of, local_for, meaning_of
+from RattleChecker.Places {𝓁} use binding_of, is_bound
+from RattleChecker.Places.Outlines {𝓁} use Site, at_pointer, in_value
+from RattleChecker.Proofs.Paths.Footprints {𝓁} use Within
+from RattleChecker.Proofs.Paths.Ties {𝓁} use AreTied, Flags
+from RattleChecker.Proofs.Planting {𝓁} use Bare, bare, planted
+pub from RattleChecker.Proofs.Planting {𝓁} use depth_for, depth_is, full_depth
+from RattleChecker.Proofs.Planting.Pinned {𝓁} use local_tree, pinned_bare
+from RattleChecker.Proofs.Regions {𝓁} use entered_lifetime, live_of
+from RattleChecker.Proofs.Tests {𝓁} use Listed
+from RattleChecker.Rules.Flags {𝓁} use has_flag
+from RattleChecker.Rules.StepRules {𝓁} use step_rule
+from RattleChecker.Steps {𝓁} use Binding, Case, Resident, State, Step, Variable
+from RattleChecker.Tables {𝓁} use
+    Kind, Tables, entered_positions, has_a_local, has_places, info, is_flag, is_flag_of
+from RattleChecker.Tests use Passes
+from RattleDescriptions.Callable {𝓁} use Regions
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use Formula, ftrue
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use bool_type
+from RattleSep.Statements.Control {𝓁} use
+    Focus, Position, Stack, about, advance_by, before_body, to_go_on
+from RattleSep.Statements.Symbolic use Assigned, local_value
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first, forget, second
+from RattleTyping.Context {𝓁} use
+    Context, Derivation, Evaluated, Holding, Variables, held_by, variable_in
+from RattleTyping.Holder {𝓁} use Cell
+from RattleTyping.Holders.Shell {𝓁} use leaf, shares_nothing
+from RattleTyping.Loans {𝓁} use Atoms, Fits, Key, Loans
+from RattleTyping.Skeleton {𝓁} use undivided
+from RattleTyping.Values {𝓁} use Later
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The variables in memory that are in scope.
+pub record Around : Type 0 where
+  pub slots : Variable → Pointer
+  pub storages : List (Concrete × Pointer)
+
+abbrev pub addresses_of : (Variable → Pointer) → List Resident → List Pointer
+addresses_of _ [] = []
+addresses_of slots (it ∷ rest) = slots it.variable ∷ addresses_of slots rest
+
+abbrev pub unscoped : (Variable → Pointer) → Around
+unscoped slots = record { slots = slots; storages = [] }
+
+abbrev pub with_address : Option Variable → Pointer → Around → Around
+with_address none _ around = around
+with_address (some x) p around = record around { slots = λ y. cond (eqb y x) p (around.slots y) }
+
+abbrev pub site_for : (is_in_memory : Bool) → Pointer → Value → Site
+site_for true p _ = at_pointer p
+site_for false _ value = in_value value
+
+-- A position that the proof may have gone on from, by steps that do nothing.
+abbrev pub ahead : ⦃R : Resources⦄ (n : ℕ) → Focus → Stack → Position
+ahead n focus stack = advance_by (suc n) (about focus stack)
+
+abbrev pub FlagsIn : Tables → Assigned → (owner : Variable) → Flags
+FlagsIn P A x flag =
+    is_flag_of P x flag.0 ≡ true → local_value A flag.0 ≡ some (bool_type, Value.bool flag.1)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  pub record World : Type (𝓁 + 1) where
+    pub atoms : Key → ℕ
+    pub variables : Variables
+    pub Facts : Ends → Type 𝓁
+    pub models : Ends → Models
+    pub assigned : Assigned
+
+  abbrev pub Always {κ} : World → (Ends → Models → Type κ) → Type (κ ⊔ 𝓁)
+  Always W Goal = (π : Ends) → W.Facts π → Goal π (W.models π)
+
+  mod _ (Z : Scene) where
+    abbrev pub moment_of : State → Around → World → List Evaluated → Moment
+    moment_of s around W operands = record {
+      live = live_of (atom_for Z W.atoms) s.alive;
+      guards = s.guards;
+      frame = Z.frame s.residents (addresses_of around.slots s.residents);
+      variables = W.variables;
+      operands = operands;
+      Facts = W.Facts;
+      storages = around.storages;
+    }
+
+    abbrev pub context_of : State → Around → World → List Evaluated → Context
+    context_of s around W operands = context_at Z (moment_of s around W operands)
+
+    -- Which case a variable is in, and what its locals hold. This much fits in a loop's ghost.
+    pub record Seat (slot : Pointer) (A : Assigned) (x : Variable) (b : Binding) : Type 0 where
+      pub value : Value
+      pub case : Case
+      pub listed : Listed case b.cases
+      pub local :
+          has_a_local Z.tables b.is_in_memory b.kind.type ≡ true
+          → local_value A x ≡ some (local_for Z b.is_in_memory slot b.kind.type value)
+      pub flags : (flag : ℕ × Bool) → has_flag case.flags flag ≡ true → FlagsIn Z.tables A x flag
+      -- Nothing else is moved or broken.
+      pub damage : Loans
+      pub ties : AreTied (FlagsIn Z.tables A x) damage case.ties
+
+    -- The second has all that the state's variables and flags have in the first.
+    abbrev pub Keeps : State → (first second : Assigned) → Type 0
+    Keeps s first second =
+        (x : ℕ)
+        → (is_bound s.variables x ≡ true) ⊎ (is_flag Z.tables x ≡ true)
+        → local_value second x ≡ local_value first x
+
+    abbrev pub lifetime_in : Kind → Regions → Lifetime
+    lifetime_in it κ = entered_lifetime κ (entered_positions Z.tables it)
+
+  abbrev pub as_ghost : {ϝ : Lifetime} → (Model → Formula) → Bare ϝ
+  as_ghost resource =
+      let C : Cell = record { full = resource; empty = ftrue; lent = λ _ _. ftrue } in
+      bare (undivided (leaf C (λ _. forget) λ m. shares_nothing (resource m)))
+
+  mod _ {Z : Scene} (laws : Laws Z) where
+    abbrev pub bare_within : (ϝ : Lifetime) (type : ℕ) (κ : Regions) → Site → Bare ϝ
+    bare_within ϝ type κ (at_pointer p) =
+        cond (has_places Z.tables true type)
+          (planted laws ϝ (full_depth Z.tables) type κ (at_pointer p)).0
+          (pinned_bare laws ϝ type κ p)
+    bare_within ϝ type κ (in_value r) =
+        cond (info Z.tables type).has_mir (local_tree laws ϝ type κ r).tree
+          (as_ghost ((meaning_of Z.types type).resource κ))
+
+    abbrev pub bare_for : (it : Kind) (κ : Regions) → Site → Bare (lifetime_in Z it κ)
+    bare_for it κ = bare_within (lifetime_in Z it κ) it.type κ
+
+    abbrev pub holding_for : (it : Kind) → Regions → Site → Loans → Later → Holding
+    holding_for it κ site = held_by (bare_for it κ site).skeleton
+
+    pub record Seated (slot : Pointer) (atoms : Key → ℕ) (A : Assigned) (found : Option Holding)
+        (v : Later) (x : Variable) (b : Binding) : Type (𝓁 + 1) where
+      pub seat : Seat Z slot A x b
+      pub loans : Loans
+      pub fits : (E : Atoms) → Fits E loans E seat.case.loans
+      pub within : Within loans seat.damage
+      pub is :
+          found ≡ some (
+            holding_for b.kind
+              (lifetimes_of Z atoms b.kind.regions)
+              (site_for b.is_in_memory slot seat.value)
+              loans v)
+
+    abbrev pub SeatedIn : Around → World → Variable → Binding → Type (𝓁 + 1)
+    SeatedIn around W x =
+        Seated (around.slots x) W.atoms W.assigned (variable_in W.variables x) (λ π. W.models π x) x
+
+    abbrev pub Holds : State → Around → World → Type (𝓁 + 1)
+    Holds s around W =
+        (x : Variable)
+        → is_bound s.variables x ≡ true
+        → SeatedIn around W x (binding_of s.variables x)
+
+    abbrev pub Safe : State → Around → (Goal : Ends → Models → Type 𝓁) → Position → Type (𝓁 + 2)
+    Safe s around Goal position =
+        (W : World)
+        → Holds s around W
+        → Always W Goal
+        → Derivation Z.typing (context_of Z s around W []) (W.assigned, position)
+
+    -- What each step's case proves.
+    abbrev pub IsSound : Step → Type (𝓁 + 2)
+    IsSound step =
+        (s : State) (around : Around) (Next : Ends → Models → Type 𝓁) (rest : Mir.Body)
+        (stack : Stack)
+        → let it = step_rule Z.tables step s in
+          Passes it.test
+          → ((n : ℕ) → Safe it.after around Next (ahead n to_go_on (before_body rest stack)))
+          → (n : ℕ)
+          → Safe s around (λ π all. StepGoals Z.claims step π all (Next π))
+              (ahead n to_go_on (before_body (step_code Z.tables step rest) stack))

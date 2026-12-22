@@ -1,0 +1,792 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `use` items.
+
+mod aliases;
+mod follow;
+mod order;
+
+use crate::collect::{Collector, FileId, bind};
+use crate::error::{Outcome, at};
+use crate::names::{
+    Binding, Bindings, IMPORTABLE, Names, Namespace, Opened, Position, Target, dollar_crate,
+    key_to_find,
+};
+use crate::resolver::Resolver;
+use crate::{Definitions, Diagnostic, Error};
+use aliases::check_alias;
+use base::{ItemId, Name, Span};
+use follow::{Followed, Follower, follow};
+use limits::{HEADERS_PER_TASK, MAX_PARALLEL_ROUNDS};
+use order::{contested_starts, were_declared};
+use parallel::{cheap_cuts, concat, unzip};
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use syntax::{Ident, ImportKind};
+use types::{Items, Sort, Visibility};
+use walk::Preorder;
+
+/// One name or glob of a `use`.
+#[derive(Drop)]
+pub(crate) struct Import<'s> {
+    pub(crate) file: FileId,
+    pub(crate) module: ItemId,
+    visibility: Visibility,
+    path: Vec<Ident<'s>>,
+    /// A glob has none.
+    pub(crate) name: Option<Ident<'s>>,
+    /// If not, it is only in the types' namespace.
+    may_be_value: bool,
+    ghost has_name: { 0 < length path },
+}
+
+impl<'s> Import<'s> {
+    pub(crate) fn path(&self) -> &[Ident<'s>] {
+        &self.path
+    }
+
+    fn first_name(&self) -> &'s str {
+        self.path.first().unwrap().as_str()
+    }
+
+    pub(crate) fn last_name(&self) -> &'s str {
+        self.path.last().unwrap().as_str()
+    }
+
+    pub(crate) fn bound_name(&self) -> &'s str {
+        match self.name {
+            Some(name) => name.as_str(),
+            None => self.last_name(),
+        }
+    }
+}
+
+/// How far an import has got.
+#[derive(Clone, Copy)]
+struct Progress<'d, 's> {
+    import: &'d Import<'s>,
+    /// A name may turn up in the second namespace later than in the first.
+    as_type: Option<Target>,
+    as_value: Option<Target>,
+    as_macro: Option<Target>,
+    /// A crate that can see no macro doesn't look for one.
+    may_be_macro: bool,
+    is_value_first: bool,
+    /// Whether what it names is as visible as the import, in some namespace.
+    is_allowed: bool,
+    /// It isn't expected in another namespace. `check` finds out if that was wrong.
+    is_settled: bool,
+    /// It leads into another crate, in a way that only a new meaning of its first name could change.
+    is_final: bool,
+}
+
+impl<'d, 's> Progress<'d, 's> {
+    fn found(&self, namespace: Namespace) -> Option<Target> {
+        match namespace {
+            Namespace::Types => self.as_type,
+            Namespace::Values => self.as_value,
+            Namespace::Macros | Namespace::Rules => self.as_macro,
+        }
+    }
+
+    /// Gives the new name's visibility, which is no more than that of the one that it imports. A glob
+    /// keeps its own.
+    fn accept(&mut self, names: &Names, namespace: Namespace, found: Followed) -> Visibility {
+        match namespace {
+            Namespace::Types => self.as_type = Some(found.target),
+            Namespace::Values => self.as_value = Some(found.target),
+            Namespace::Macros | Namespace::Rules => self.as_macro = Some(found.target),
+        }
+        self.is_value_first |= self.as_type.is_none();
+        if self.import.name.is_some()
+            && !names.is_at_least(found.visibility, self.import.visibility)
+        {
+            return found.visibility;
+        }
+        self.is_allowed = true;
+        self.import.visibility
+    }
+
+    fn is_found(&self) -> bool {
+        self.as_type.is_some() || self.as_value.is_some() || self.as_macro.is_some()
+    }
+
+    fn is_missing(&self, namespace: Namespace) -> bool {
+        self.found(namespace).is_none()
+            && (namespace == Namespace::Types || self.import.may_be_value)
+            && (namespace != Namespace::Macros || self.may_be_macro)
+    }
+}
+
+impl<'a, 's> Collector<'a, 's> {
+    pub(crate) fn collect_import(
+        &mut self,
+        module: ItemId,
+        visibility: Visibility,
+        written: syntax::Import<'s>,
+    ) -> Outcome<()> {
+        // Each part that is left comes with the number of names before it.
+        let (mut walk, mut prefix) = (Preorder::new((written, 0usize)), Vec::new());
+        while let Some((import, depth)) = walk.next() {
+            prefix.truncate(depth);
+            match import.kind() {
+                ImportKind::Name { name, alias } => {
+                    self.collect_name(module, visibility, &prefix, name, alias)
+                }
+                ImportKind::Glob => at(
+                    import.span(),
+                    self.collect_glob(module, visibility, &prefix),
+                )?,
+                ImportKind::Within { name, rest } => {
+                    self.found.imported.push(ItemId::root(name.as_str()));
+                    prefix.push(name);
+                    walk.push((rest, prefix.len()));
+                }
+                ImportKind::Group(imports) => {
+                    for index in (0..imports.len()).rev() {
+                        walk.push((imports.element(index), depth));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_name(
+        &mut self,
+        module: ItemId,
+        visibility: Visibility,
+        prefix: &[Ident<'s>],
+        name: Ident<'s>,
+        alias: Option<Ident<'s>>,
+    ) {
+        let mut path = prefix.to_vec();
+        let may_be_value = name.as_str() != "self" || path.is_empty();
+        if may_be_value {
+            self.found.imported.push(ItemId::root(name.as_str()));
+            path.push(name);
+        }
+
+        self.found.imports.push(Import {
+            file: self.file,
+            module,
+            visibility,
+            name: alias.or(path.last().copied()),
+            path,
+            may_be_value,
+        });
+    }
+
+    fn collect_glob(
+        &mut self,
+        module: ItemId,
+        visibility: Visibility,
+        prefix: &[Ident<'s>],
+    ) -> Result<(), Error> {
+        let path = prefix.to_vec();
+        if path.is_empty() {
+            return Err(Error::UnknownName);
+        }
+
+        self.found.imports.push(Import {
+            file: self.file,
+            module,
+            visibility,
+            path,
+            name: None,
+            may_be_value: false,
+        });
+        Ok(())
+    }
+}
+
+impl<'s> Resolver<'s> {
+    /// An import may go through another, so this goes round until none makes progress. A name from
+    /// a glob or the prelude is tried last, since another import may yet hide it. Returns the
+    /// globs.
+    pub(crate) fn resolve_imports(&mut self, pool: &Pool, written: &[&Import<'s>]) -> Vec<Glob> {
+        let names = self.definitions.names();
+        let (count, earlier_globs) = (names.added().len(), names.globs().to_vec());
+        for may_settle in [true, false] {
+            if let Some(globs) = self.resolve_in_parallel(pool, written, count, may_settle) {
+                return globs;
+            }
+            let names = self.definitions.names_mut();
+            names.undo(count, earlier_globs.clone());
+        }
+
+        // Going in source order blames the later of two imports.
+        let mut imports = unresolved(written, self.definitions.has_macros());
+        while self.advance_all(&mut imports, Turn::Certain) || self.guess(&mut imports) {}
+
+        let (globs, errors) = check_all(&self.definitions, &imports);
+        self.report_all(&errors);
+        globs
+    }
+
+    /// In a round that makes no guess, each import sees the names as they were before it. This reports
+    /// nothing, and gives `None` at any error or after too many rounds, or if it settled too soon.
+    fn resolve_in_parallel(
+        &mut self,
+        pool: &Pool,
+        written: &[&Import<'s>],
+        earlier: usize,
+        may_settle: bool,
+    ) -> Option<Vec<Glob>> {
+        let mut imports = unresolved(written, self.definitions.has_macros());
+        let reported = self.errors.len();
+        for _ in 0..MAX_PARALLEL_ROUNDS {
+            let (has_changed, leads_further) = self.advance_certain(
+                pool,
+                &mut imports,
+                may_settle,
+            )?;
+            if !has_changed && leads_further && may_settle {
+                self.confirm_settled(pool, &mut imports)?;
+            }
+            if !has_changed && !(leads_further && self.guess(&mut imports)) {
+                return globs_if_right(pool, &self.definitions, earlier, may_settle, &imports);
+            }
+            if self.errors.len() > reported {
+                self.errors.truncate(reported);
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Says whether any made progress, and whether any other leads to something that it hasn't bound.
+    fn advance_certain<'d>(
+        &mut self,
+        pool: &Pool,
+        imports: &mut Vec<Progress<'d, 's>>,
+        may_settle: bool,
+    ) -> Option<(bool, bool)> {
+        let names = self.definitions.names();
+        let (rounds, bindings) = unzip(certain_rounds(pool, names, imports, may_settle));
+        if !self.definitions.names_mut().bind_all(bindings) {
+            return None;
+        }
+
+        imports.clear();
+        let (mut has_changed, mut leads_further) = (false, false);
+        for round in &rounds {
+            imports.extend_from_slice(&round.imports);
+            self.add_globs(&round.globs);
+            has_changed |= round.has_changed;
+            leads_further |= round.leads_further;
+        }
+        Some((has_changed, leads_further))
+    }
+
+    /// A guess is for when nothing else can make progress.
+    fn confirm_settled(&mut self, pool: &Pool, imports: &mut Vec<Progress<'_, 's>>) -> Option<()> {
+        for progress in imports.iter_mut() {
+            progress.is_settled = false;
+        }
+        let (has_changed, _) = self.advance_certain(pool, imports, true)?;
+        (!has_changed).then_some(())
+    }
+
+    fn add_globs(&mut self, globs: &[Opened]) {
+        for &glob in globs {
+            self.definitions.names_mut().add_glob(glob);
+        }
+    }
+
+    fn guess(&mut self, imports: &mut Vec<Progress<'_, 's>>) -> bool {
+        self.advance_all(imports, Turn::Likely) || self.advance_all(imports, Turn::Last)
+    }
+
+    fn advance_all(&mut self, imports: &mut Vec<Progress<'_, 's>>, turn: Turn) -> bool {
+        let awaited = Awaited::new(awaited_names(imports));
+        let mut has_changed = false;
+        for progress in imports {
+            has_changed |= self.advance(progress, Namespace::Types, &awaited, turn);
+            has_changed |= self.advance(progress, Namespace::Values, &awaited, turn);
+            has_changed |= self.advance(progress, Namespace::Macros, &awaited, turn);
+        }
+        has_changed
+    }
+
+    fn advance(
+        &mut self,
+        progress: &mut Progress<'_, 's>,
+        namespace: Namespace,
+        awaited: &Awaited,
+        turn: Turn,
+    ) -> bool {
+        let (names, import) = (self.definitions.names(), progress.import);
+        if !progress.is_missing(namespace) {
+            return false;
+        }
+        let Ok(found) = follow(names, progress, namespace) else {
+            return false;
+        };
+        if has_to_wait(names, import, found, awaited, turn) {
+            return false;
+        }
+
+        let visibility = progress.accept(names, namespace, found);
+        match import.name {
+            Some(name) => {
+                let outcome = bind(
+                    self.definitions.names_mut(),
+                    import.module,
+                    name,
+                    &[namespace],
+                    found.target,
+                    visibility,
+                );
+                self.report(import.file, outcome);
+            }
+            None => self
+                .definitions
+                .names_mut()
+                .add_glob((import.module, found.target.id(), visibility)),
+        }
+        true
+    }
+}
+
+fn unresolved<'d, 's>(written: &[&'d Import<'s>], may_be_macro: bool) -> Vec<Progress<'d, 's>> {
+    let mut imports = Vec::with_capacity(written.len());
+    for &import in written {
+        imports.push(Progress {
+            import,
+            as_type: None,
+            as_value: None,
+            as_macro: None,
+            may_be_macro,
+            is_value_first: false,
+            is_allowed: false,
+            is_settled: false,
+            is_final: false,
+        });
+    }
+    imports
+}
+
+/// One task's share of a round that makes no guess.
+#[derive(Drop)]
+struct Round<'d, 's> {
+    imports: Vec<Progress<'d, 's>>,
+    globs: Vec<Opened>,
+    has_changed: bool,
+    leads_further: bool,
+}
+
+/// What a round may add to.
+#[derive(Clone, Copy)]
+struct Open<'a> {
+    awaited: &'a Awaited,
+    unsettled: &'a HashSet<ItemId>,
+    may_settle: bool,
+}
+
+fn certain_rounds<'d, 's>(
+    pool: &Pool,
+    names: &Names,
+    imports: &[Progress<'d, 's>],
+    may_settle: bool,
+) -> Vec<(Round<'d, 's>, Bindings)> {
+    let awaited = &Awaited::new(concat(pool.map(
+        &cheap_cuts(pool, imports.len()),
+        |cut|
+            requires { cut.now.end ≤ length imports.now }
+        { awaited_names(cut.within(imports)) },
+    )));
+    let unsettled = &unsettled_keys(imports);
+    let open = Open {
+        awaited,
+        unsettled,
+        may_settle,
+    };
+    pool.map(
+        &parallel::cuts(imports.len(), HEADERS_PER_TASK),
+        |cut|
+            requires { cut.now.end ≤ length imports.now }
+        { certain_round(names, open, cut.within(imports)) },
+    )
+}
+
+fn certain_round<'d, 's>(
+    names: &Names,
+    open: Open<'_>,
+    imports: &[Progress<'d, 's>],
+) -> (Round<'d, 's>, Bindings) {
+    let mut round = Round {
+        imports: Vec::with_capacity(imports.len()),
+        globs: Vec::new(),
+        has_changed: false,
+        leads_further: false,
+    };
+    let (mut follower, mut bindings) = (Follower::new(names), Vec::new());
+    for index in 0..imports.len() {
+        let mut progress = imports.get(index).copied().unwrap();
+        if !progress.is_settled {
+            let mut waits = false;
+            for namespace in IMPORTABLE {
+                waits |= round.advance(
+                    &mut follower,
+                    open.awaited,
+                    &mut progress,
+                    namespace,
+                    &mut bindings,
+                );
+            }
+            progress.is_settled = open.may_settle
+                && progress.is_found()
+                && !waits
+                && !may_gain(&follower, open, progress.import);
+            progress.is_final = progress.is_settled
+                && progress.is_allowed
+                && follower.leaves_crate(progress.import);
+        }
+        round.imports.push(progress);
+    }
+    (round, Bindings::new(bindings))
+}
+
+impl<'d, 's> Round<'d, 's> {
+    /// Says whether it leads somewhere, but has to wait.
+    fn advance(
+        &mut self,
+        follower: &mut Follower<'_, 'd, 's>,
+        awaited: &Awaited,
+        progress: &mut Progress<'d, 's>,
+        namespace: Namespace,
+        bindings: &mut Vec<Binding>,
+    ) -> bool {
+        let (names, import) = (follower.names, progress.import);
+        if !progress.is_missing(namespace) {
+            return false;
+        }
+        let Ok(found) = follower.reach(progress, namespace) else {
+            return false;
+        };
+        if has_to_wait(names, import, found, awaited, Turn::Certain) {
+            self.leads_further = true;
+            return true;
+        }
+
+        let (parent, target, visibility) = (
+            import.module,
+            found.target,
+            progress.accept(names, namespace, found),
+        );
+        match import.name {
+            Some(name) => bindings.push(Binding {
+                parent,
+                name: Name::new(name.as_str()),
+                namespace,
+                target,
+                visibility,
+            }),
+            None => self.globs.push((parent, target.id(), visibility)),
+        }
+        self.has_changed = true;
+        false
+    }
+}
+
+/// Whether another import may yet give its last name a further meaning.
+fn may_gain(follower: &Follower<'_, '_, '_>, open: Open<'_>, import: &Import<'_>) -> bool {
+    let Some(parent) = follower.parent_of(import) else {
+        return true;
+    };
+    let key = parent.child(import.last_name());
+    open.awaited.by_key.contains_key(&key) || open.unsettled.contains(&key)
+}
+
+/// The names that imports have bound, and may bind in another namespace too.
+fn unsettled_keys(imports: &[Progress<'_, '_>]) -> HashSet<ItemId> {
+    let mut keys = HashSet::new();
+    for progress in imports {
+        if progress.is_found() && !progress.is_settled {
+            keys.insert(progress.import.module.child(progress.import.bound_name()));
+        }
+    }
+    keys
+}
+
+fn has_to_wait(
+    names: &Names,
+    import: &Import<'_>,
+    found: Followed,
+    awaited: &Awaited,
+    turn: Turn,
+) -> bool {
+    (found.may_be_hidden && !may_guess(names, import, awaited, turn))
+        || (!found.starts_at_home && starts_with_awaited(names, import, awaited))
+}
+
+/// The names that unresolved imports will bind.
+#[derive(Drop)]
+struct Awaited {
+    by_key: HashMap<ItemId, Name>,
+    /// Those whose key another name has too.
+    others: Vec<(ItemId, Name)>,
+}
+
+impl Awaited {
+    fn new(names: Vec<(ItemId, Name)>) -> Self {
+        let (mut by_key, mut others) = (HashMap::with_capacity(names.len()), Vec::new());
+        for (key, name) in names {
+            if let Some(earlier) = by_key.insert(key, name.clone())
+                && earlier != name
+            {
+                others.push((key, earlier));
+            }
+        }
+        Awaited { by_key, others }
+    }
+
+    fn has(&self, module: ItemId, name: &str) -> bool {
+        let key = key_to_find(module, name);
+        match self.by_key.get(&key) {
+            Some(latest) => {
+                latest.as_str() == name
+                    || self
+                        .others
+                        .iter()
+                        .any(|it| it.0 == key && it.1.as_str() == name)
+            }
+            None => false,
+        }
+    }
+}
+
+/// The imports bound the names from `earlier` on.
+fn globs_if_right(
+    pool: &Pool,
+    definitions: &Definitions,
+    earlier: usize,
+    looks_closer: bool,
+    imports: &[Progress<'_, '_>],
+) -> Option<Vec<Glob>> {
+    let names = definitions.names();
+    let starts = concat(pool.map(
+        &cheap_cuts(pool, imports.len()),
+        |cut|
+            requires { cut.now.end ≤ length imports.now }
+        { contested_starts(names, cut.within(imports)) },
+    ));
+    // A module's impls are listed in the order in which they were imported.
+    if !starts.is_empty()
+        && !(looks_closer
+            && were_declared(names, earlier, &starts)
+            && !definitions.imports_impls(earlier))
+    {
+        return None;
+    }
+
+    let (globs, errors) = unzip(pool.map(
+        &cheap_cuts(pool, imports.len()),
+        |cut|
+            requires { cut.now.end ≤ length imports.now }
+        { check_all(definitions, cut.within(imports)) },
+    ));
+    if concat(errors).is_empty() {
+        Some(concat(globs))
+    } else {
+        None
+    }
+}
+
+fn check_all(
+    definitions: &Definitions,
+    imports: &[Progress<'_, '_>],
+) -> (Vec<Glob>, Vec<Diagnostic>) {
+    let (mut globs, mut errors) = (Vec::new(), Vec::new());
+    let mut follower = Follower::new(definitions.names());
+    for progress in imports {
+        let import = progress.import;
+        let outcome = check(&mut follower, progress).and(check_alias(
+            definitions.items(),
+            progress,
+        ));
+        if let Err((span, error)) = outcome {
+            errors.push(Diagnostic::new(import.file, span, error));
+        }
+        if import.name.is_none() {
+            globs.push(Glob {
+                module: import.module,
+                place: Some((import.file, last_span(import))),
+                item: opened_item(progress),
+            });
+        }
+    }
+    (globs, errors)
+}
+
+/// Whether a round resolves imports through a glob or the prelude. Each kind of round is tried only
+/// when those before it are stuck.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Certain,
+    /// If no unresolved import could hide one of their names.
+    Likely,
+    Last,
+}
+
+/// Where a glob is written.
+#[derive(Clone, Copy)]
+pub(crate) struct Glob {
+    pub(crate) module: ItemId,
+    pub(crate) place: Option<(FileId, Span)>,
+    item: Option<Target>,
+}
+
+impl Glob {
+    pub(crate) fn somewhere_in(module: ItemId) -> Glob {
+        Glob {
+            module,
+            place: None,
+            item: None,
+        }
+    }
+
+    pub(crate) fn opens_module_or_enum(&self, items: &Items) -> bool {
+        match self.item {
+            Some(Target::Item(id)) => {
+                items.has(id, Sort::Data) && items.present_definition(id).is_enum()
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+}
+
+/// Each name that an unresolved import will bind, with its key.
+fn awaited_names(imports: &[Progress<'_, '_>]) -> Vec<(ItemId, Name)> {
+    let mut awaited = Vec::new();
+    for progress in imports {
+        if !progress.is_found()
+            && let Some(name) = progress.import.name
+        {
+            let key = progress.import.module.child(name.as_str());
+            awaited.push((key, Name::new(name.as_str())));
+        }
+    }
+    awaited
+}
+
+/// Whether another import may yet hide the first name of this one's path.
+fn starts_with_awaited(names: &Names, import: &Import<'_>, awaited: &Awaited) -> bool {
+    let first = import.first_name();
+
+    let mut scope = import.module;
+    while let Some(outer) = names.around_block(scope) {
+        if awaited.has(outer, first) {
+            return true;
+        }
+        scope = outer;
+    }
+    !binds(import, first) && awaited.has(import.module, first)
+}
+
+/// Only a module whose globs an import can see may hide one of their names from it.
+fn may_guess(names: &Names, import: &Import<'_>, awaited: &Awaited, turn: Turn) -> bool {
+    if turn != Turn::Likely {
+        return turn == Turn::Last;
+    }
+
+    let mut around = Some(import.module);
+    while let Some(module) = around {
+        let count = if names.has_globs(module) {
+            import.path.len()
+        } else {
+            1
+        };
+        if awaits_part_of(module, import, count, awaited) {
+            return false;
+        }
+        around = names.parent(module);
+    }
+    for &module in names.reexporters() {
+        if awaits_part_of(module, import, import.path.len(), awaited) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether another import will give the module one of the first `count` names in this one's path.
+fn awaits_part_of(module: ItemId, import: &Import<'_>, count: usize, awaited: &Awaited) -> bool {
+    for index in 0..import.path.len().min(count) {
+        let name = import.path[index].as_str();
+        let is_own = module == import.module && binds(import, name);
+        if !is_own && awaited.has(module, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn binds(import: &Import<'_>, name: &str) -> bool {
+    matches!(import.name, Some(own) if own.as_str() == name)
+}
+
+/// What a glob opens, unless that is a module.
+fn opened_item(progress: &Progress<'_, '_>) -> Option<Target> {
+    match progress.as_type {
+        Some(Target::Module(_)) => None,
+        other => other,
+    }
+}
+
+/// Once every name is bound, an import has to mean what it was taken to.
+fn check<'d, 's>(follower: &mut Follower<'_, 'd, 's>, progress: &Progress<'d, 's>) -> Outcome<()> {
+    if progress.is_final {
+        return Ok(());
+    }
+
+    let import = progress.import;
+    let as_found = if progress.is_value_first {
+        [Namespace::Values, Namespace::Types, Namespace::Macros]
+    } else {
+        IMPORTABLE
+    };
+    for namespace in as_found {
+        let Some(target) = progress.found(namespace) else {
+            continue;
+        };
+        if import.name.is_none() && target == Target::Module(import.module) {
+            return Err((last_span(import), Error::Unavailable));
+        }
+        if follower.reach(progress, namespace)?.target != target {
+            return Err((last_span(import), Error::AmbiguousName));
+        }
+    }
+
+    let mut failure = (last_span(import), Error::Private);
+    let mut is_private = progress.is_found();
+    for namespace in IMPORTABLE {
+        if !progress.is_missing(namespace) {
+            continue;
+        }
+
+        // One that leads somewhere and isn't bound waits for an import that never resolved.
+        let Err((span, error)) = follower.reach(progress, namespace) else {
+            return Err((last_span(import), Error::Unavailable));
+        };
+        if error == Error::AmbiguousName {
+            return Err((span, error));
+        }
+        if !is_private {
+            failure = (span, error);
+            is_private = error == Error::Private;
+        }
+    }
+    if progress.is_allowed {
+        Ok(())
+    } else {
+        Err(failure)
+    }
+}
+
+fn last_span(import: &Import<'_>) -> Span {
+    import.path.last().unwrap().span()
+}

@@ -1,0 +1,158 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an O3 seed does differently, so that the optimizer has something to work on.
+//!
+//! It usually leaves out some rare forms, hides most constants, and often folds a value into a
+//! checksum instead of printing it, since no pass looks across a call.
+
+use crate::generator::{Callee, Generator, WORD};
+use crate::program::{Fixed, function_id};
+use crate::scalars::{bits_type, width};
+use crate::types::Type;
+use mir::BinaryOp::*;
+use mir::Mode::{Saturating, Wrapping};
+use mir::Operand::Constant;
+use mir::{Declaration, Intrinsic, List, Operand, PackedDeclaration, Rvalue, Static, Ty, UnaryOp};
+
+pub const FIRST_O3_SEED: u64 = 1_000_000;
+
+impl Generator {
+    pub fn optimizer_statics(&mut self) {
+        for fixed in [Fixed::Zero, Fixed::Checksum] {
+            let item = Static {
+                id: fixed.id(),
+                terms: List::new(&[]),
+                ty: WORD,
+                initial: mir::Constant::Scalar(WORD, 0),
+                writable: true,
+            };
+            self.program.declarations.push((
+                fixed.id(),
+                PackedDeclaration::new(&Declaration::Static(item)),
+            ));
+        }
+    }
+
+    /// Each names one type but not its fields' types, and so may not know their layouts.
+    pub fn identity_functions(&mut self) {
+        let unit = self.scalar(Ty::Unit);
+
+        for definition in 0..self.definitions.len() {
+            if self.definitions[definition].parameter_count > 0 {
+                continue;
+            }
+            let id = function_id(self.callees.len() as u32);
+            let ty = self.intern(Type::Named(definition as u32, unit, unit));
+
+            self.begin_item(0, 0);
+            self.begin_body(&[ty], ty);
+            self.end_body(id, Operand::Copy(0));
+            self.callees.push(Callee {
+                id,
+                type_count: 0,
+                parameters: vec![ty],
+                result: ty,
+                labels: 0,
+            });
+        }
+    }
+
+    fn static_word(&mut self, fixed: Fixed) -> (Operand, Operand) {
+        let pointer = self.compute(Ty::NonNull, Rvalue::StaticPointer(fixed.id()));
+        (pointer, self.load(pointer, WORD))
+    }
+
+    /// A constant that is known only at run time.
+    pub fn hidden(&mut self, ty: Ty, bits: u64) -> Operand {
+        let (_, zero) = self.static_word(Fixed::Zero);
+        let word = self.binary(BitXor, WORD, zero, Constant(WORD, bits));
+
+        match ty {
+            Ty::Bool => self.binary(Ne, WORD, word, Constant(WORD, 0)),
+            Ty::Int(_) | Ty::Usize | Ty::Isize =>
+                self.compute(ty, Rvalue::TruncatingCast(WORD, ty, word)),
+            Ty::Float(format) => {
+                let integer = self.hidden(bits_type(format), bits);
+                self.compute(ty, Rvalue::BitCast(bits_type(format), ty, integer))
+            }
+            _ => self.intrinsic(ty, Intrinsic::BlackBox(ty), &[Constant(ty, bits)]),
+        }
+    }
+
+    pub fn maybe_hidden(&mut self, ty: Ty, bits: u64) -> Operand {
+        if self.random.one_in(3) {
+            Constant(ty, bits)
+        } else {
+            self.hidden(ty, bits)
+        }
+    }
+
+    /// Sometimes hides a value of any type, with its variant.
+    pub fn maybe_black_box(&mut self, value: Operand, ty: Ty) -> Operand {
+        if self.is_for_o3 && self.random.one_in(3) {
+            self.intrinsic(ty, Intrinsic::BlackBox(ty), &[value])
+        } else {
+            value
+        }
+    }
+
+    pub fn add_to_checksum(&mut self, word: Operand) {
+        let (pointer, old) = self.static_word(Fixed::Checksum);
+        let new = self.mix(old, word);
+        self.store(pointer, WORD, new);
+    }
+
+    pub fn mix(&mut self, hash: Operand, word: Operand) -> Operand {
+        let rotated = self.binary(RotateLeft, WORD, hash, Constant(WORD, 23));
+        let sum = self.binary(Add(Wrapping), WORD, rotated, word);
+        self.binary(
+            Mul(Wrapping),
+            WORD,
+            sum,
+            Constant(WORD, 0x9E37_79B9_7F4A_7C15),
+        )
+    }
+
+    pub fn print_checksum(&mut self) {
+        if self.is_for_o3 {
+            let was_quiet = std::mem::replace(&mut self.is_quiet, false);
+            let (_, checksum) = self.static_word(Fixed::Checksum);
+            self.print(checksum);
+            self.is_quiet = was_quiet;
+        }
+    }
+
+    pub fn leaves_out(&self, ty: Ty, rvalue: &Rvalue<'_>) -> bool {
+        self.avoids_declined && is_declined(ty, rvalue)
+    }
+}
+
+fn is_float(ty: Ty) -> bool {
+    matches!(ty, Ty::Float(_) | Ty::MaybeNan(_))
+}
+
+fn is_declined(ty: Ty, rvalue: &Rvalue<'_>) -> bool {
+    match *rvalue {
+        Rvalue::Binary(CarrylessMul, ..) => true,
+        Rvalue::Binary(Rem(_), of, _, _) => is_float(of) || width(of) == 128,
+        Rvalue::Binary(Add(mode) | Sub(mode) | Mul(mode), of, _, _) => {
+            mode == Saturating && width(of) == 128
+        }
+        Rvalue::Binary(
+            BitAnd | BitOr | BitXor | Shl(_) | Shr(_) | Eq | Ne | Lt | Le | Gt | Ge,
+            ..,
+        ) => false,
+        Rvalue::Unary(UnaryOp::Neg | UnaryOp::Not, ..) => false,
+        Rvalue::Binary(_, of, _, _) | Rvalue::Unary(_, of, _) => width(of) == 128,
+
+        Rvalue::SaturatingCast(from, to, _) => width(from).max(width(to)) == 128,
+        Rvalue::Cast(from, to, _)
+        | Rvalue::TruncatingCast(from, to, _)
+        | Rvalue::RoundingCast(_, from, to, _) => {
+            width(from).max(width(to)) == 128 && (is_float(from) || is_float(to))
+        }
+        Rvalue::Intrinsic(Intrinsic::FunnelShl | Intrinsic::FunnelShr, _) => width(ty) == 128,
+        _ => false,
+    }
+}

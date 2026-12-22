@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The outermost call of a program's only function.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.mir.specs.Items use function_of
+from Rattle.o3_interface.specs.Compiled use Input, IsLinkedFor, host_of
+from Rattle.o3_refinement_tests.specs.Called use no_declarations
+from Rattle.o3_refinement_tests.specs.Lemmas.Witnesses.Atomics use IsNeverAtomicFor
+from Rattle.o3_refinement_tests.specs.Witness use Call, CanStep, IsOffImage, Moment
+from Rattle.o3_witness.specs.Lemmas.Linking use IsAlone, links
+from Rattle.o3_witness.specs.Lemmas.Machine use is_live, is_version_3, plain_machine
+from Rattle.o3_witness.specs.Lemmas.Starting use Start, core, has_bounds, image_is_mapped
+from Rattle.o3_witness.specs.Witness use IsSmall, Link, no_needs
+from Rattle.object.specs.Code use Code
+from Rattle.x64_refinement.specs.Convention use HasArguments, arguments_end, none_taken
+from Rattle.x64_refinement.specs.Host use HasSteps
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from Rattle.x64_refinement.specs.Lemmas.Activation use StartsCall, runner_of
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program, enter, no_foreign_code
+from RattleFunction.Agreement use IsWellFormed, block_is, has_byte, is_private, own_part
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Setting
+from RattleFunction.Simulation use IsValid, encoding
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use
+    Function, FunctionId, FunctionRef, Local, Ty, assign, function_pointer, u64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, uninit
+from RattleMemory.Memory use Block, Memory, new_block, pages
+from RattleTables.Requests use Needs
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Any linked code
+
+-- MIR's memory is one word, which lies between the cache and the stack.
+abbrev pub word_address : ℕ
+word_address = 2 ^ 30
+
+abbrev word_block : Block
+word_block = new_block pages (range word_address 8) λ _. uninit
+
+abbrev pub one_word : Memory
+one_word = [ word_block ]
+
+is_the_word :
+    (id : ℕ) (block : Block) → get_elem? one_word id ≡ some block → (id ≡ 0) × (word_block ≡ block)
+is_the_word zero _ found = (refl, cc only found)
+is_the_word (suc _) _ never = absurd (cc only never)
+
+is_first : (address id : ℕ) → block_is (has_byte address) one_word id ≡ true → id ≡ 0
+is_first _ zero _ = refl
+is_first _ (suc _) never = absurd (cc only never)
+
+owns_nothing :
+    (setting : Setting) (id : ℕ) (block : Block) → ¬ (own_part setting one_word id ≡ some block)
+owns_nothing _ zero _ never = cc only never
+owns_nothing _ (suc _) _ never = cc only never
+
+read_only_has_byte : (address : ℕ) (memory : Memory)
+    → any (λ (block : Block). has_byte address block && not block.writable) memory ≡ true
+    → any (has_byte address) memory ≡ true
+read_only_has_byte _ [] never = never
+read_only_has_byte address (_ ∷ rest) found = grind_qf only (found, read_only_has_byte address rest)
+
+mod _ {program : Program} {id : FunctionId} {code : Code}
+    (link : Link plain_machine program id code) where
+  can_step : CanStep link.x86
+  can_step now valid is_off forward may_run =
+      let (later, step, _) =
+        is_live link.x86.machine link.x86.setting.image _ _ now.cpu
+          (λ address may.
+            grind_qf only (may, valid.0.is_mapped address, read_only_has_byte address now.memory))
+          (λ address may. grind_qf only (may, valid.0.is_mapped address))
+          (record {
+            copies_forward = forward;
+            has_bytes = valid.0.has_bytes;
+            has_image = λ address n found. (valid.0.has_image address n found,
+                grind_qf only (found, is_off address, valid.0.image_is_apart address));
+          })
+          may_run in
+      (later, step)
+
+  is_off_image : IsOffImage link.x86 one_word
+  is_off_image address found = grind_qf only (image_is_mapped link address found)
+
+  mod _ {first second : ℕ} (begun : Start link first second) where
+    is_well_formed : IsWellFormed link.x86.setting one_word begun.cpu.bytes
+    is_well_formed =
+        let bounds = has_bounds link in
+        record {
+          has_bytes = begun.is_runnable.has_bytes;
+          has_image = λ address n found. (begun.is_runnable.has_image address n found).0;
+          is_mapped = λ address is. grind_qf only (is, bounds, image_is_mapped link address);
+          image_is_apart = λ address is. grind_qf only (is, bounds, image_is_mapped link address);
+          cache_is_apart = λ address is. grind_qf only (is, bounds, image_is_mapped link address);
+          has_statics = λ id block item found holds.
+              absurd (cc only (rw (← (is_the_word id block found).1) at holds));
+          are_disjoint = λ id other address both.
+              is_first address id (grind_qf only both)
+              ∙ sym (is_first address other (grind_qf only both));
+          owns_stack = λ id block address found has inside.
+              absurd (grind_qf only (rw (← (is_the_word id block found).1) at has, inside, bounds));
+        }
+
+    mod _ (arguments : List Value) where
+      abbrev pub site : CallSite
+      site = record {
+        callee = record { id = id; generic_args = [] };
+        arguments = arguments;
+        result_type = scalar (Ty.int u64);
+        way = 0;
+        callers = [];
+      }
+
+      abbrev pub moment : Moment link.x86
+      moment = record {
+        thread =
+            resumed (enter link.x86.setting.program (call site.callee arguments site.result_type))
+              [];
+        memory = one_word;
+        frames = [ call_frame ];
+        touched = [];
+        steps = 0;
+        cpu = begun.cpu;
+        tables = link.x86.linking.growth.first;
+        instructions = 0;
+      }
+
+      abbrev pub ArePassed : Type 0
+      ArePassed =
+          let signature =
+            signature_in link.x86.linking link.x86.setting (routine_of site) arguments in
+          (HasArguments link.x86.setting signature (core link begun.cpu)
+            (encoding (the_processor (runner_of (host_of link.x86))) link.x86.setting moment)
+            (is_private link.x86.setting one_word) signature.parameters arguments none_taken)
+          × (arguments_end link.x86.setting signature (core link begun.cpu)
+              ≡ end_of link.x86.setting.stack)
+
+      is_valid : IsValid (the_processor (runner_of (host_of link.x86))) link.x86.setting moment
+      is_valid = (is_well_formed, no_updates,
+          λ address inside.
+            begun.is_zero address (grind_qf only (inside, has_bounds link))
+              (grind_qf only (inside, has_bounds link))
+            ∙ sym (link.starts_zero address inside))
+
+      starts : ArePassed → StartsCall (host_of link.x86) site moment
+      starts (passed, at_end) = record {
+        has_entered = refl;
+        is_call = record {
+          is_at = link.x86.is_linked.entry (routine_of site) ∙ ap some (sym begun.is_at);
+          in_sync = λ id block address found _. rw (← (is_the_word id block found).1) tt;
+          passes = record {
+            has_arguments = passed;
+            has_descriptor = λ _ never. absurd (omega only never);
+            has_result_place = record {
+              is_above = omega only at_end;
+              each = λ address inside. absurd (grind_qf only inside);
+            };
+            can_return = begun.is_called.can_return;
+            is_aligned = begun.is_called.is_aligned;
+            has_thread_pointer = begun.is_called.has_thread_pointer;
+            has_limit = begun.is_called.has_limit;
+            is_above_limit = begun.is_called.is_above_limit;
+          };
+          stack_is_free = λ id block own. absurd (owns_nothing link.x86.setting id block own);
+        };
+        has_frame = refl;
+      }
+
+-- ## A program of one function
+
+abbrev pub program_of : FunctionId → Function → Program
+program_of id f = record {
+  declarations = no_declarations;
+  functions = λ other. cond (eqb other id) (some f) none;
+  statics = [];
+  system_calls = λ _. none;
+  foreign = no_foreign_code;
+}
+
+pub record IsSimple (f : Function) : Type 0 where
+  pub is_not_generic : f.generics.parameter_count ≡ 0
+  pub has_no_pointers : (id : FunctionId) (local : Local)
+      → ¬ IsIn (assign local (function_pointer (FunctionRef.function id []))) (body_uses f.body)
+
+mod _ (f : Function) (simple : IsSimple f) (input : Input)
+    (has_function : function_of input.function ≡ f)
+    (has_layouts : IsFor input.layouts no_declarations f.generics)
+    (knows_none : (id : FunctionId) → input.known id ≡ none) (code : Code) where
+  abbrev pub program : Program
+  program = program_of input.id f
+
+  abbrev pub needs : Needs
+  needs = no_needs
+
+  is_found : program.functions input.id ≡ some f
+  is_found = grind_qf
+
+  pub linked : IsSmall code → (link : Link plain_machine program input.id code) × IsAlone link
+  linked = links plain_machine program input.id code is_version_3 (record {
+    is_for_x86 = refl;
+    has_limits = refl;
+    has_no_locals = λ _. refl;
+    has_no_pointers = λ caller id other local found.
+        let same : f ≡ other = grind_qf only found in rw (← same) (simple.has_no_pointers id local);
+  })
+
+  mod _ (link : Link plain_machine program input.id code) (alone : IsAlone link) where
+    has_no_steps : ¬ HasSteps (host_of link.x86) input.id
+    has_no_steps (other, found, some_slot) =
+        let same : other ≡ no_needs = cc only (found, link.needs_nothing) in
+        omega only (rw same at some_slot)
+
+    is_linked : IsLinkedFor (host_of link.x86) input needs
+    is_linked = record {
+      has_function = rw (link.has_program, has_function) is_found;
+      has_layouts = rw (link.has_program, has_function) has_layouts;
+      is_declared =
+          λ generic. absurd (omega only (rw has_function at generic, simple.is_not_generic));
+      has_signatures = λ other _ known. absurd (cc only (known, knows_none other));
+      has_system_calls = link.has_system_calls;
+      has_needs = link.needs_nothing;
+      has_symbols = record {
+        recipe = λ steps. absurd (has_no_steps steps);
+        shortcut = λ steps _. absurd (has_no_steps steps);
+      };
+    }
+
+    abbrev call_of : {first second : ℕ} (begun : Start link first second) (arguments : List Value)
+        → ArePassed link begun arguments
+        → IsNeverAtomicFor input.id code
+        → Call f arguments code
+    call_of begun arguments passed never_atomic = record {
+      input = input;
+      needs = needs;
+      has_function = has_function;
+      linked = link.linked;
+      x86 = link.x86;
+      is_linked = is_linked;
+      is_loaded = link.is_loaded;
+      has_no_stubs = link.has_no_stubs;
+      abort_traps = link.abort_traps;
+      panic_is_second = link.panic_is_second;
+      abort_is_later = omega only (link.abort_is_later, link.is_short);
+      site = site link begun arguments;
+      start = moment link begun arguments;
+      is_direct = (refl, refl, refl);
+      has_types = (refl, refl);
+      starts = starts link begun arguments passed;
+      is_valid = is_valid link begun arguments;
+      is_off_image = is_off_image link;
+      copies_forward = begun.is_runnable.copies_forward;
+      is_outermost = refl;
+      returns_to_trap = begun.returns_to_trap;
+      can_step = can_step link;
+      has_no_atomics = never_atomic program link alone;
+    }
+
+    mod _ {first second : ℕ} (begun : Start link first second) (arguments : List Value) where
+      pub record Called : Type 1 where
+        pub call : Call f arguments code
+        pub has_input : call.input ≡ input
+        pub has_link : call.linked ≡ link.linked
+        pub has_memory : call.start.memory ≡ one_word
+        pub has_cpu : call.start.cpu ≡ begun.cpu
+
+      pub called : ArePassed link begun arguments → IsNeverAtomicFor input.id code → Called
+      called passed never_atomic = record {
+        call = call_of begun arguments passed never_atomic;
+        has_input = refl;
+        has_link = refl;
+        has_memory = refl;
+        has_cpu = refl;
+      }

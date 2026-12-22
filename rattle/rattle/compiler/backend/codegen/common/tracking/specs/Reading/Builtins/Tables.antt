@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that finds the tables of terms, types and functions.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use AfterReserves
+use Rattle.o3_interface.specs.Instance as Own
+from Rattle.o3_interface.specs.Instance use IsInstance, Suits
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Activation use Public, setting
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use
+    Allows, Claim, FindsSure, FindsWord, LoadsFilled, Stops, executable
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, Reader, Taken
+from Rattle.o3_tracking.specs.Reading.Within use Finds
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Host use HasOwnSymbols, HasSteps
+from Rattle.x64_refinement.specs.Internal.TableRuntime use IsRunningOut
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Expressions use
+    callee_too_deep, impl_of, method_of, part_too_deep, read, read_callee, read_generic, read_known
+from RattleDenotation.Tables use if_late
+from RattleFunction.Operations use resumed
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    FunctionId, FunctionRef, GenericArg, TermIndex, TraitId, from_table, known, method, table_part
+from RattleLanguage.Types use Concrete, Declarations, lookup
+from RattleLanguage.Value use
+    BlockId, Callee, Pointer, Provenance, no_provenance, ptr, to_block, to_function
+from RattleMachine.Thread use Computation
+use RattleTables.Prepared
+from RattleTables.Prepared use Answers, Describes, IsDyn, IsLaidOut, IsPart
+from RattleTables.Requests use Home, Request, in_argument, in_slot
+from RattleTables.Table use descriptor
+from RattleTables.View use Represents, View
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub declared : Reader → Declarations
+declared it = (executable it).program.declarations
+
+abbrev pub IsTableAt : Reader → (table : ℕ) → Type 0
+IsTableAt it table =
+    (scope : Scope) (known : Known) (now : MirState)
+    → it.IsSettled scope known now
+    → IsInstance (executable it) now.tables.view table it.call.site.callee.id it.call.function
+        it.context
+
+abbrev pub HasTable : Reader → Type 0
+HasTable it = (table : ℕ) × IsTableAt it table
+
+-- The operand has the function's own table.
+pub record IsTableWord (it : Reader) (word : it.Word) : Type 0 where
+  pub table : ℕ
+  pub is_table : IsTableAt it table
+  pub is_there : (known : Known) (now : MirState) (regs : it.Regs) (bytes : Bytes)
+      → it.HasLocals known now regs bytes
+      → (it.operand regs word ≡ table) × table < 2 ^ 64
+
+-- The code loads a slot of the function's own table.
+pub record LoadsOwn (it : Reader) (taken : Taken) (from to : it.Code) (offset : ℤ)
+    (result : it.Word) : Type 1 where
+  pub word : it.Word
+  pub is_table : IsTableWord it word
+  pub code : LoadsFilled it taken from to word offset result
+
+mod _ (it : Reader) where
+  abbrev pub IsAsked : Home → Request → Type 0
+  IsAsked = Own.IsAsked (executable it) it.call.site.callee.id
+
+  abbrev pub IsRequired : TermIndex → Type 0
+  IsRequired = Own.IsRequired (executable it) it.call.site.callee.id
+
+  -- How far the word is from the function's table.
+  abbrev pub offset_of : Home → ℤ
+  offset_of (in_argument index) = pos (24 + 8 * index)
+  offset_of (in_slot index) =
+      cond (eqb it.call.function.generics.parameter_count 0) (pos (8 * index))
+        (negsuc (15 + 8 * index))
+
+  abbrev pub IsAnswer : Request → Claim
+  IsAnswer request n view = Answers (executable it) view it.context.environment n request
+
+-- The code loads the word that answers a request.
+pub record FindsSlot (it : Reader) (taken : Taken) (from to : it.Code) (request : Request)
+    (result : it.Word) : Type 1 where
+  pub has_table : HasTable it
+  pub finds : (known : Known) (now : MirState) (tree : Computation)
+      → FindsWord it taken from to known now tree (λ _ _. Unit) result (IsAnswer it request)
+
+abbrev pub IsTermTable : Reader → TermIndex → Concrete → Claim
+IsTermTable it term value table view =
+    Represents view table value × (IsRequired it term → IsLaidOut (executable it) view table value)
+
+pub record FindsTerm (it : Reader) (taken : Taken) (from to : it.Code) (term : TermIndex)
+    (result : it.Word) : Type 1 where
+  pub has_table : HasTable it
+  pub finds : (known : Known) (now : MirState) (tree : Computation) (value : Concrete)
+      → lookup it.context.environment term ≡ some value
+      → FindsWord it taken from to known now tree (λ _ _. Unit) result (IsTermTable it term value)
+
+abbrev pub IsDescriptor : Callee → Claim
+IsDescriptor callee address view = view.table_at address ≡ some (descriptor callee)
+
+pub record FindsSite (it : Reader) (taken : Taken) (from to : it.Code) (id : FunctionId)
+    (arguments : List GenericArg) (result : it.Word) : Type 1 where
+  pub finds : (known : Known) (now : MirState) (tree : Computation) (values : List Concrete)
+      → traverse (read_known it.context known.locals) arguments ≡ some values
+      → FindsWord it taken from to known now tree
+          (λ _ _. Unit)
+          result
+          (IsDescriptor (record { id = id; generic_args = values }))
+
+pub record ReadsPointer (it : Reader) (taken : Taken) (from to : it.Code) (source : Mir.Operand)
+    (result : it.Word) : Type 1 where
+  pub reads : (known : Known) (now : MirState) (tree : Computation) (pointer : Pointer)
+      → read it.context known.locals source ≡ some (ptr pointer)
+      → ¬ (pointer.provenance ≡ no_provenance)
+        × ((id : BlockId) → ¬ (pointer.provenance ≡ to_block id))
+      → Finds it taken from to known now tree
+          (λ _ _. Unit)
+          (λ (_ : Unit {0}). tree)
+          (λ _ _. Unit)
+          λ _ later regs _.
+            ((it.operand regs result ≡ pointer.address) × pointer.address < 2 ^ 64)
+            × Public it.call later pointer.provenance
+
+abbrev pub IsDescribed : Reader → View → Provenance → Type 0
+IsDescribed it view = Describes (executable it) view it.call.scene.host.linking.IsConstant
+
+-- MIR aborts if the argument is too deep, and otherwise finds it.
+pub record IsFoundOrStops (it : Reader) (tree : Computation) (locals : Known)
+    (argument : GenericArg) : Type 0 where
+  pub if_too_deep : part_too_deep it.context locals.locals argument ≡ true → Stops it tree
+  pub is_found :
+      part_too_deep it.context locals.locals argument ≡ false
+      → is_some (read_generic it.context locals.locals argument) ≡ true
+
+-- For a `dyn`'s witness this is its vtable.
+abbrev pub IsArgument : Reader → View → GenericArg → (table : ℕ) → Concrete → Type 0
+IsArgument _ view (known _) table value = Represents view table value
+IsArgument it view (from_table _) table value = IsDyn (executable it) view table value
+IsArgument it view (table_part _ _) table value = IsPart (executable it) view table value
+
+pub record IsTableFor (it : Reader) (locals : Known) (argument : GenericArg) (table : ℕ)
+    (view : View) : Type 0 where
+  pub is_shallow : part_too_deep it.context locals.locals argument ≡ false
+  pub value : Concrete
+  pub has_value : read_generic it.context locals.locals argument ≡ some value
+  pub is_argument : IsArgument it view argument table value
+
+pub record FindsTable (it : Reader) (taken : Taken) (from to : it.Code) (argument : GenericArg)
+    (result : it.Word) : Type 1 where
+  pub finds : (locals : Known) (now : MirState) (tree : Computation)
+      → IsFoundOrStops it tree locals argument
+      → FindsWord it taken from to locals now tree
+          (λ _ _. Unit)
+          result
+          (IsTableFor it locals argument)
+
+pub record IsWitnessFor (it : Reader) (locals : Known) (argument : GenericArg) (table : ℕ)
+    (view : View) : Type 0 where
+  pub is_shallow : part_too_deep it.context locals.locals argument ≡ false
+  pub value : Concrete
+  pub has_value : read_generic it.context locals.locals argument ≡ some value
+  pub represents : Represents view table value
+
+abbrev pub IsWitness : Reader → Known → GenericArg → Type 0
+IsWitness it locals argument =
+    (value : Concrete)
+    → part_too_deep it.context locals.locals argument ≡ false
+    → read_generic it.context locals.locals argument ≡ some value
+    → is_some (impl_of it.context.declarations value) ≡ true
+
+-- The witness's own table, which has one address.
+pub record FindsWitness (it : Reader) (taken : Taken) (from to : it.Code) (argument : GenericArg)
+    (result : it.Word) : Type 1 where
+  pub finds : (locals : Known) (now : MirState) (tree : Computation)
+      → IsFoundOrStops it tree locals argument
+      → IsWitness it locals argument
+      → FindsWord it taken from to locals now tree
+          (λ _ _. Unit)
+          result
+          (IsWitnessFor it locals argument)
+
+-- ## Layouts
+
+-- MIR asks for this type's layout.
+pub record AsksFor (it : Reader) (IfMissing : Computation → Type 0) (tree : Computation)
+    (locals : Known) (argument : GenericArg) : Type 0 where
+  pub mir : IsFoundOrStops it tree locals argument
+  pub if_missing : (ty : Concrete)
+      → part_too_deep it.context locals.locals argument ≡ false
+      → read_generic it.context locals.locals argument ≡ some ty
+      → layout_of it.context.declarations ty ≡ none
+      → IfMissing tree
+
+-- It stops if the type has none.
+abbrev pub AsksForLayout : Reader → Computation → Known → GenericArg → Type 0
+AsksForLayout it = AsksFor it (Stops it)
+
+pub record IsLaidOutFor (it : Reader) (locals : Known) (argument : GenericArg) (table : ℕ)
+    (view : View) : Type 0 where
+  pub is_shallow : part_too_deep it.context locals.locals argument ≡ false
+  pub value : Concrete
+  pub has_value : read_generic it.context locals.locals argument ≡ some value
+  pub is_laid_out : IsLaidOut (executable it) view table value
+
+pub record LaysOutOr (it : Reader) (IfMissing : Computation → Type 0) (taken : Taken)
+    (from to : it.Code) (argument : GenericArg) (result : it.Word) : Type 1 where
+  pub finds : (locals : Known) (now : MirState) (tree : Computation)
+      → AsksFor it IfMissing tree locals argument
+      → FindsWord it taken from to locals now tree
+          (λ _ _. Unit)
+          result
+          (IsLaidOutFor it locals argument)
+
+abbrev pub LaysOut :
+    (it : Reader) → Taken → (from to : it.Code) → GenericArg → (result : it.Word) → Type 1
+LaysOut it = LaysOutOr it (Stops it)
+
+-- The code doesn't test for a layout, since MIR faults if there is none.
+abbrev pub TrustsLayout :
+    (it : Reader) → Taken → (from to : it.Code) → GenericArg → (result : it.Word) → Type 1
+TrustsLayout it = LaysOutOr it λ _. ⊥
+
+pub data Measurement : Type 0 where
+  its_size its_align : Measurement
+
+abbrev pub measure : Measurement → Layout → ℕ
+measure its_size layout = layout.size
+measure its_align layout = layout.align
+
+abbrev pub layout_for : Reader → Known → GenericArg → Option Layout
+layout_for it locals argument =
+    bind (read_generic it.context locals.locals argument) (layout_of it.context.declarations)
+
+abbrev pub IsMeasure : Reader → Known → GenericArg → Measurement → Claim
+IsMeasure it locals argument which n _ =
+    (part_too_deep it.context locals.locals argument ≡ false)
+    × (layout : Layout) × (layout_for it locals argument ≡ some layout)
+    × (n ≡ measure which layout)
+
+pub record MeasuresOr (it : Reader) (IfMissing : Computation → Type 0) (taken : Taken)
+    (from to : it.Code) (argument : GenericArg) (which : Measurement) (result : it.Word)
+    : Type 1 where
+  pub finds : (locals : Known) (now : MirState) (tree : Computation)
+      → AsksFor it IfMissing tree locals argument
+      → FindsWord it taken from to locals now tree
+          (λ _ _. Unit)
+          result
+          (IsMeasure it locals argument which)
+
+abbrev pub Measures : (it : Reader)
+    → Taken
+    → (from to : it.Code) → GenericArg
+    → Measurement
+    → (result : it.Word) → Type 1
+Measures it = MeasuresOr it (Stops it)
+
+abbrev pub MeasuresFrom : (it : Reader)
+    → Taken
+    → (from to : it.Code) → GenericArg
+    → Measurement
+    → (result : it.Word) → Type 1
+MeasuresFrom it = MeasuresOr it λ _. ⊥
+
+-- ## Functions
+
+-- MIR aborts if the function is too deep, and otherwise finds it. It may wait to build it.
+pub record AsksForCallee (it : Reader) (tree : Computation) (locals : Known) (name : FunctionRef)
+    : Type 0 where
+  pub if_too_deep : callee_too_deep it.context locals.locals name ≡ true → Stops it tree
+  pub is_found :
+      callee_too_deep it.context locals.locals name ≡ false
+      → is_some (read_callee it.context locals.locals name) ≡ true
+  pub if_late : is_some (if_late name) ≡ true → Allows it tree true
+
+-- The words from this address on are the tables of these generic arguments.
+abbrev pub AreListed : View → (start : ℕ) → Bytes → List Concrete → Type 0
+AreListed view start bytes values =
+    (index : ℕ) (value : Concrete)
+    → get_elem? values index ≡ some value
+    → Represents view (load 8 (start + 8 * index) bytes) value
+
+pub record IsDescriptorFor (it : Reader) (locals : Known) (name : FunctionRef) (address : ℕ)
+    (view : View) : Type 0 where
+  pub is_shallow : callee_too_deep it.context locals.locals name ≡ false
+  pub callee : Callee
+  pub has_callee : read_callee it.context locals.locals name ≡ some callee
+  pub is_described : IsDescribed it view (to_function address callee)
+
+pub record FindsDescriptor (it : Reader) (taken : Taken) (from to : it.Code) (name : FunctionRef)
+    (result : it.Word) : Type 1 where
+  pub finds : (locals : Known) (now : MirState) (tree : Computation)
+      → AsksForCallee it tree locals name
+      → FindsWord it taken from to locals now tree
+          (λ _ _. Unit)
+          result
+          (IsDescriptorFor it locals name)
+
+-- The word is a method's descriptor.
+pub record IsMethodFor (it : Reader) (locals : Known) (source : GenericArg) (trait : TraitId)
+    (index : ℕ) (arguments : List GenericArg) (address : ℕ) (view : View) : Type 0 where
+  pub is_shallow : part_too_deep it.context locals.locals source ≡ false
+  pub witness : Concrete
+  pub values : List Concrete
+  pub has_witness : read_generic it.context locals.locals source ≡ some witness
+  pub have_values : traverse (read_known it.context locals.locals) arguments ≡ some values
+  pub is_found :
+      Prepared.Finds
+        (executable it)
+        view address
+        (method_of (declared it) witness trait index values)
+
+pub record FindsMethod (it : Reader) (taken : Taken) (from to : it.Code) (source : GenericArg)
+    (index : ℕ) (arguments : List GenericArg) (result : it.Word) : Type 1 where
+  pub finds : (locals : Known) (now : MirState) (tree : Computation) (trait : TraitId)
+      → AsksForCallee it tree locals (method source trait index arguments)
+      → FindsWord it taken from to locals now tree
+          (λ _ _. Unit)
+          result
+          (IsMethodFor it locals source trait index arguments)
+
+-- ## The function's own table
+
+mod _ (it : Reader) where
+  abbrev pub IsOwnTable : Claim
+  IsOwnTable table view =
+      (can_start it.context it.call.function ≡ true)
+      × IsInstance (executable it) view table it.call.site.callee.id it.call.function it.context
+
+  -- MIR waits to reserve what the function needs, and aborts if it can't start.
+  pub record Starts (tree : Computation) : Type 0 where
+    pub has_function :
+        (setting it.call).program.functions it.call.site.callee.id ≡ some it.call.function
+    pub may_run_out : AfterReserves IsRunningOut (resumed tree it.call.site.callers)
+    pub if_unable : can_start it.context it.call.function ≡ false → Stops it tree
+    pub suits : Suits (executable it) it.call.site.callee.id it.call.function it.context
+    pub has_symbols : HasOwnSymbols it.call.scene.host it.call.site.callee.id it.call.function
+
+-- A function that isn't generic has its slots among the globals.
+pub record HasShortcut (it : Reader) : Type 0 where
+  pub is_plain : it.call.function.generics.parameter_count ≡ 0
+  pub has_steps : HasSteps it.call.scene.host it.call.site.callee.id
+
+pub record FindsOwnTable (it : Reader) (taken : Taken) (from to : it.Code)
+    (Given : MirState → Facts it) (result : it.Word) : Type 1 where
+  pub finds : (known : Known) (now : MirState) (tree : Computation)
+      → Starts it tree
+      → FindsSure it taken from to known now tree (Given now) result (IsOwnTable it)

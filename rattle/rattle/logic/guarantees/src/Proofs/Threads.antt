@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A total program that doesn't detach can't get stuck with a thread that hasn't returned.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Guarantee use
+    Assumptions, Claim, IsCorrect, IsUnfinished, main_call, may_block
+from RattleGuarantees.Proofs.Termination use IsRunning, fair_with_more, was_running
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Fairness use NeverHalts, Run, access_count, is_runnable, missed_writes
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Starts, State, Step, Steps, first_step, halted, has_returned, no_steps, pauses, running,
+    trace_of
+from native.Bool use leb
+from std.Bool use false, false≢true, ◌||◌
+from std.List use []
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (program : Program) where
+  record StaysAt (first last : State) : Type 0 where
+    run : Run program
+    starts : first ≡ run.state 0
+    endless : NeverHalts run
+    since : ℕ
+    stays :
+        (time : ℕ) → since ≤ time → (last ≡ run.state time) × (missed_writes (run.step time) ≡ [])
+
+  staying :
+      {first last : State} → Steps program first last → IsRunning program last → StaysAt first last
+  staying (no_steps last) is_running = record {
+    run = record { state = λ _. last; step = λ _. pauses last };
+    starts = refl;
+    endless = λ _. is_running;
+    since = 0;
+    stays = λ _ _. (refl, refl);
+  }
+  staying {first} (first_step step more) is_running =
+      let it = staying more is_running in
+      let own = subst (Step program first) it.starts step in
+      let state : ℕ → State = elim [ zero ↦ first | suc time ↦ it.run.state time ] in
+      record {
+        run = record { state = state; step = elim [ zero ↦ own | suc time ↦ it.run.step time ] };
+        starts = refl;
+        endless = elim [
+          | zero ↦ was_running program own (it.endless 0)
+          | suc time ↦ it.endless time
+        ];
+        since = suc it.since;
+        stays = elim [
+          | zero ↦ λ late. absurd (omega only late)
+          | suc time ↦ λ late. it.stays time (omega only late)
+        ];
+      }
+
+  is_running : (state : State) (id : ℕ) → IsUnfinished state id → IsRunning program state
+  is_running (running threads world) _ _ = (threads, world, refl)
+  is_running (halted _ _) _ never = absurd never
+
+  pub leaves_none_stuck {κ μ} : {main : FunctionId} {claim : Claim {κ, μ}} {assumed : Assumptions}
+      → IsCorrect program main claim
+      → claim.total ≡ some assumed
+      → claim.detaches ≡ false
+      → (first last : State) → Starts program (main_call main) first
+      → Steps program first last
+      → ((id : ℕ) → is_runnable has_returned last id ≡ false)
+      → (id : ℕ) → ¬ (IsUnfinished last id)
+  leaves_none_stuck {main} {assumed} correct claimed joins _ last starts steps stuck id unfinished =
+      let it = staying steps (is_running last id unfinished) in
+      correct.threads_return assumed claimed joins it.run it.since id
+        (subst (Starts program (main_call main)) it.starts starts) it.endless
+        (fair_with_more has_returned (λ thread. has_returned thread || may_block assumed thread)
+          (λ thread returned i. returned i || may_block assumed thread) it.run
+          (record {
+            to_threads = λ other now. (now + it.since, omega,
+                λ runnable. absurd (false≢true (
+                    sym (stuck other)
+                    ∙ ap (λ state. is_runnable has_returned state other)
+                        (it.stays (now + it.since) omega).0
+                    ∙ runnable)));
+            to_writes = λ now. (it.since,
+                λ time late.
+                  ap (all λ (write : Message). leb (access_count (it.run.state now)) write.access)
+                    (it.stays time late).1);
+          }))
+        (λ time late.
+          ap (λ state. count assumed.finitely_many (calls_of (trace_of state)))
+            (sym (it.stays time late).0 ∙ (it.stays it.since omega).0))
+        (it.since,
+          λ time late. subst (λ state. IsUnfinished state id) (it.stays time late).0 unfinished)

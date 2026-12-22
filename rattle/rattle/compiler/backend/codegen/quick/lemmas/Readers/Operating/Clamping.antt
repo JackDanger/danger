@@ -1,0 +1,478 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Choices between words, and casts that stop at the ends of the range.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Operating.Clamping use
+    ClampsFloat, ClampsInteger, highest, largest, lowest, range_end
+from Rattle.flat.specs.Internal.Scalars use
+    Grows, IsWordOf, Saturates, StandsFor, Widens, bytes_of, combined, compared, is_large, type_for,
+    widened
+from Rattle.flat.specs.Internal.Types use is_float, is_signed as has_sign
+from Rattle.flat.specs.Lemmas.Readers.Operating.Casts use large_type
+from Rattle.flat.specs.Lemmas.Readers.Operating.Facts use first, so, then
+from Rattle.flat.specs.Lemmas.Readers.Operating.Floats use
+    as_word, both_flags, nan_or_ordered, uncut
+from Rattle.flat.specs.Lemmas.Readers.Operating.Integers use IsSized, widens
+from Rattle.flat.specs.Lemmas.Readers.Operating.Sizes use is_in, sizes
+from Rattle.flat.specs.Lemmas.Readers.Operating.Steps use narrower
+from Rattle.flat.specs.Lemmas.Readers.Operating.Targets use saturated_integer
+from Rattle.flat.specs.Lemmas.Readers.Operating.Values use
+    a_float_operand, float_fact, holds_float, word_kind
+from Rattle.flat.types use builder-Builder as Builder, data-Type as Data-Type
+from Rattle.flat_ir.specs.Operators use format_of, x86_floats
+from Rattle.machine.types use Float as Kind
+from Rattle.mid.specs.Floats use to_int
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, FloatCond
+from Rattle.o3_rules.specs.Lemmas.Floats.Casts use to_signed-seen
+from Rattle.o3_rules.specs.Lemmas.Floats.Conversions use narrowed, narrows
+from Rattle.o3_rules.specs.Lemmas.Floats.Instructions use test_result
+from Rattle.o3_rules.specs.Lemmas.Floats.Operators use unless_nan_word
+from Rattle.o3_rules.specs.Lemmas.Floats.Parts use
+    Decides, above_is_number, above_zero, compares, plus_zero, power
+from Rattle.o3_rules.specs.Lemmas.Floats.Values use operand
+use Rattle.o3_tracking.specs.Floats
+from Rattle.o3_tracking.specs.Floats use HasFormat, format_for, test
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_float, an_int
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCasts use HasWholePart
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Floats use is_scalar_as, sized_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use to_word, to_word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use IsWordKind
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, int_is_scalar, scalar_of, scalar_of_int
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Bits use of_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use to_signed
+from RattleIeee.Float use Float, Format, is_nan, nan
+from RattleIntegers.Integer use ltb_ℤ, negative_part, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Floats use as_float
+from RattleLanguage.Operators use clamp, saturated_value
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, fits, max_value, min_value, to_bits, width
+from RattleLemmas.Widths use of_bool, w64
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Choices
+
+pub picks_float : (f : Kind) (holds : Bool) (x y : ℕ)
+    → let takes = holds || test f FloatCond.Ne x x in
+      (combined 4 (of_bool holds) (of_bool (test f FloatCond.Ne x x)) BinOp.Or ≡ of_bool takes)
+      × (cond takes y x ≡ Floats.pick f holds x y)
+picks_float f holds x y =
+    ((both_flags _ _).1, rw (nan_or_ordered _ _) (either holds (test f FloatCond.Le x x)))
+  where
+    either : (p q : Bool) → cond (p || not q) y x ≡ cond q (cond p y x) y
+    either true true = refl
+    either true false = refl
+    either false true = refl
+    either false false = refl
+
+-- ## Integers
+
+pub clamp_fits : (ty : Mir.IntTy) (n : ℤ) → fits ty (clamp ty n) ≡ true
+clamp_fits ty n =
+    by_test (fits ty n) (λ inside. rw inside inside)
+      λ outside.
+        rw outside
+          (by_test (ltb_ℤ n (pos 0)) (λ low. rw low (ends ty).0) λ high. rw high (ends ty).1)
+  where
+    ends : (own : Mir.IntTy) → (fits own (min_value own) ≡ true) × (fits own (max_value own) ≡ true)
+    ends Mir.u8 = (refl, refl)
+    ends _ = (refl, refl)
+
+abbrev pub is_above : Mir.IntTy → ℤ → Bool
+is_above ty n = ltb_ℤ (max_value ty) n
+
+abbrev pub is_below : Mir.IntTy → ℤ → Bool
+is_below ty n = ltb_ℤ n (min_value ty)
+
+abbrev CapsUnsigned : Mir.IntTy → ℤ → Type 0
+CapsUnsigned ty n =
+    let most = largest (type_for (an_int ty)) in
+    (compared 8 (to_word n) most 7 ≡ some (of_bool (is_above ty n)))
+    × (cond (is_above ty n) most (to_word n) ≡ to_word (clamp ty n))
+
+caps_unsigned :
+    (ty : Mir.IntTy) (n : ℤ) → IsWordSized ty → fits Mir.u64 n ≡ true → CapsUnsigned ty n
+unfolding compare
+caps_unsigned Mir.u128 _ never _ = absurd never
+caps_unsigned Mir.i128 _ never _ = absurd never
+caps_unsigned _ (negsuc _) _ never = absurd (grind_qf only never)
+caps_unsigned _ (pos _) _ fit = (ap some (grind_qf only fit), grind_qf only fit)
+
+abbrev ClampsSigned : Mir.IntTy → ℤ → Type 0
+ClampsSigned ty n =
+    let to = type_for (an_int ty) in
+    let most = cond (is_large to) (2 ^ 63 - 1) (largest to) in
+    (compared 8 (to_word n) most 15 ≡ some (of_bool (is_above ty n)))
+    × (compared 8 (to_word n) (lowest to) 12 ≡ some (of_bool (is_below ty n)))
+    × (cond (is_below ty n) (lowest to) (cond (is_above ty n) most (to_word n))
+        ≡ to_word (clamp ty n))
+
+clamps_signed :
+    (ty : Mir.IntTy) (n : ℤ) → IsWordSized ty → fits Mir.i64 n ≡ true → ClampsSigned ty n
+unfolding compare
+clamps_signed Mir.u128 _ never _ = absurd never
+clamps_signed Mir.i128 _ never _ = absurd never
+clamps_signed _ (pos _) _ fit =
+    (ap some (grind_qf only fit), ap some (grind_qf only fit), grind_qf only fit)
+clamps_signed _ (negsuc _) _ fit =
+    (ap some (grind_qf only fit), ap some (grind_qf only fit), grind_qf only fit)
+
+fits_word : (ty : Mir.IntTy) (n : ℤ)
+    → IsWordSized ty
+    → fits ty n ≡ true
+    → fits (cond (has_sign (type_for (an_int ty)).form) Mir.i64 Mir.u64) n ≡ true
+fits_word Mir.u128 _ never _ = absurd never
+fits_word Mir.i128 _ never _ = absurd never
+fits_word _ (pos _) _ fit = grind_qf only fit
+fits_word _ (negsuc _) _ fit = grind_qf only fit
+
+mod _ (from to : Data-Type) (own other : Mir.IntTy) (n : ℤ)
+    (source : (from ≡ type_for (an_int own)) × IsWordOf (to_word n) (Value.int own n))
+    (target : (to ≡ type_for (an_int other)) × IsWordSized other) where
+  in_word : fits (cond (has_sign from.form) Mir.i64 Mir.u64) n ≡ true
+  in_word = rw source.0 (fits_word own n source.1.2 source.1.0)
+
+  pub from_unsigned :
+      has_sign from.form ≡ false
+      → (compared 8 (to_word n) (highest from to) 7 ≡ some (of_bool (is_above other n)))
+        × (cond (is_above other n) (highest from to) (to_word n) ≡ to_word (clamp other n))
+  from_unsigned plain = rw (plain, target.0) (caps_unsigned other n target.1 (rw plain at in_word))
+
+  pub from_signed :
+      has_sign from.form ≡ true
+      → (compared 8 (to_word n) (highest from to) 15 ≡ some (of_bool (is_above other n)))
+        × (compared 8 (to_word n) (lowest to) 12 ≡ some (of_bool (is_below other n)))
+        × (cond
+              (is_below other n)
+              (lowest to)
+              (cond (is_above other n) (highest from to) (to_word n))
+            ≡ to_word (clamp other n))
+  from_signed signed = rw (signed, target.0) (clamps_signed other n target.1 (rw signed at in_word))
+
+-- ## Floats
+
+abbrev IsAtLeast : Bool → (limit : ℕ) → ℤ → Type 0
+IsAtLeast test limit n = Decides test (limit ≤ positive_part n) (positive_part n < limit)
+
+abbrev IsPositive : Bool → ℤ → Type 0
+IsPositive test n = Decides test (negative_part n ≡ 0) (positive_part n ≡ 0)
+
+abbrev or_top : ℤ → ℕ
+or_top n = cond (fits Mir.i64 n) (to_bits Mir.i64 n) (2 ^ 63)
+
+abbrev pub lowered_if : (is_high : Bool) (word : ℕ) → ℕ
+lowered_if is_high word = combined 8 word (of_bool is_high) BinOp.Sub
+
+one_less : (n : ℤ) (is_high : Bool)
+    → IsAtLeast is_high (2 ^ 63) n
+    → combined 8 (lowered_if is_high (or_top n)) 1 BinOp.Mul
+      ≡ to_word (clamp Mir.i64 (narrowed 64 n))
+unfolding bin
+one_less (pos _) _ high = grind_qf only high
+one_less (negsuc _) _ high = grind_qf only high
+
+times_nothing : (word : ℕ) → combined 8 word 0 BinOp.Mul ≡ 0
+unfolding bin
+times_nothing _ = grind_qf only
+
+pub times_flag : (word : ℕ) (test : Bool)
+    → combined 8 word (of_bool test) BinOp.Mul ≡ cond test (word % 2 ^ 64) 0
+unfolding bin
+times_flag _ true = grind_qf only
+times_flag _ false = grind_qf only
+
+abbrev IsClamped : Mir.IntTy → (word : ℕ) → ℤ → Type 0
+IsClamped ty word n = word % 2 ^ width ty ≡ to_bits ty (clamp ty (narrowed (width ty) n))
+
+clamped_twice : (ty : Mir.IntTy) (n : ℤ)
+    → IsWordSized ty × (has_sign (type_for (an_int ty)).form ≡ true)
+    → IsClamped ty (to_word (clamp ty (clamp Mir.i64 (narrowed 64 n)))) n
+clamped_twice Mir.i8 (pos _) _ = grind_qf only
+clamped_twice Mir.i8 (negsuc _) _ = grind_qf only
+clamped_twice Mir.i16 (pos _) _ = grind_qf only
+clamped_twice Mir.i16 (negsuc _) _ = grind_qf only
+clamped_twice Mir.i32 (pos _) _ = grind_qf only
+clamped_twice Mir.i32 (negsuc _) _ = grind_qf only
+clamped_twice Mir.i64 (pos _) _ = grind_qf only
+clamped_twice Mir.i64 (negsuc _) _ = grind_qf only
+clamped_twice Mir.i128 _ never = absurd never.0
+clamped_twice _ _ never = absurd (cc only never.1)
+
+abbrev IsSmallType : Mir.IntTy → Type 0
+IsSmallType ty =
+    let to = type_for (an_int ty) in
+    IsWordSized ty × (has_sign to.form ≡ false) × (is_large to ≡ false)
+
+capped_small : (ty : Mir.IntTy) (n : ℤ) (word : ℕ) (is_positive : Bool)
+    → IsSmallType ty
+    → IsPositive is_positive n × (is_positive ≡ true → word ≡ or_top n)
+    → IsClamped ty (cond is_positive (to_word (clamp ty (pos word)) % 2 ^ 64) 0) n
+capped_small Mir.u8 (pos _) _ _ _ facts = grind_qf only facts
+capped_small Mir.u8 (negsuc _) _ _ _ facts = grind_qf only facts
+capped_small Mir.u16 (pos _) _ _ _ facts = grind_qf only facts
+capped_small Mir.u16 (negsuc _) _ _ _ facts = grind_qf only facts
+capped_small Mir.u32 (pos _) _ _ _ facts = grind_qf only facts
+capped_small Mir.u32 (negsuc _) _ _ _ facts = grind_qf only facts
+capped_small Mir.u64 _ _ _ never _ = absurd (cc only never.2)
+capped_small Mir.u128 _ _ _ never _ = absurd never.0
+capped_small _ _ _ _ never _ = absurd (cc only never.1)
+
+capped_large : (n : ℤ) (word : ℕ) (is_positive is_high : Bool)
+    → IsPositive is_positive n
+    → (is_positive ≡ true
+        → IsAtLeast is_high (2 ^ 64) n × (positive_part n < 2 ^ 64 → word ≡ positive_part n))
+    → IsClamped Mir.u64 (cond is_positive (cond is_high (2 ^ 64 - 1) word % 2 ^ 64) 0) n
+capped_large (pos _) _ true _ _ facts = grind_qf only (facts refl)
+capped_large (pos _) _ false _ positive _ = grind_qf only positive
+capped_large (negsuc _) _ _ _ positive _ = grind_qf only positive
+
+word_size : (ty : Mir.IntTy) → IsWordSized ty → width ty ≤ 64
+word_size Mir.u128 never = absurd never
+word_size Mir.i128 never = absurd never
+word_size _ _ = omega only
+
+only_u64 : (ty : Mir.IntTy) → type_for (an_int Mir.u64) ≡ type_for (an_int ty) → ty ≡ Mir.u64
+only_u64 Mir.u64 _ = refl
+only_u64 _ never = absurd (cc only never)
+
+only_i64 : (ty : Mir.IntTy)
+    → let to = type_for (an_int ty) in
+      (has_sign to.form ≡ true) × IsWordSized ty × (min to.size 8 ≡ 8) → ty ≡ Mir.i64
+only_i64 Mir.i64 _ = refl
+only_i64 Mir.i128 never = absurd never.1
+only_i64 _ never = absurd (grind_qf only never)
+
+record Ends (f : Kind) : Type 0 where
+  signed :
+      let end = range_end (bytes_of f) (type_for (an_int Mir.i64)) in
+      IsPattern (format_for f) end × (of_bits (format_for f) end ≡ power false 63)
+  large :
+      let end = range_end (bytes_of f) (type_for (an_int Mir.u64)) in
+      IsPattern (format_for f) end × (of_bits (format_for f) end ≡ power false 64)
+  zero : IsPattern (format_for f) 0 × (of_bits (format_for f) 0 ≡ plus_zero)
+
+ends : (f : Kind) → Ends f
+ends Kind.F32 = record {
+  signed = (omega only, refl);
+  large = (omega only, refl);
+  zero = (omega only, refl);
+}
+ends Kind.F64 = record {
+  signed = (omega only, refl);
+  large = (omega only, refl);
+  zero = (omega only, refl);
+}
+
+mod _ (f : Kind) (x : ℕ) (small : x < 256 ^ bytes_of f) where
+  abbrev y : Float
+  y = of_bits (format_for f) x
+
+  abbrev part : ℤ
+  part = to_signed 65 y
+
+  abbrev pub converted : ℕ
+  converted = to_int x86_floats (format_of (bytes_of f)) w64 (x % 256 ^ bytes_of f)
+
+  abbrev is_from : Mir.IntTy → Bool
+  is_from ty = test f FloatCond.Le (range_end (bytes_of f) (type_for (an_int ty))) x
+
+  abbrev is_positive : Bool
+  is_positive = test f FloatCond.Lt 0 x
+
+  pattern : IsPattern (format_for f) x
+  pattern = (uncut f x small).2
+
+  tests_number : test f FloatCond.Le x x ≡ not (is_nan y)
+  tests_number = grind_qf only (unless_nan_word f x 1 0 pattern)
+
+  tests_zero : is_positive ≡ Compare.lt plus_zero y
+  tests_zero =
+      test_result f FloatCond.Lt 0 x (ends f).zero.0 pattern
+      ∙ ap (λ it. Compare.lt it y) (ends f).zero.1
+
+  positive : IsPositive is_positive part
+  positive = rw tests_zero (above_zero y)
+
+  is_number : is_positive ≡ true → is_nan y ≡ false
+  is_number is_so = above_is_number plus_zero y (sym tests_zero ∙ is_so)
+
+  pub is_word : converted < 2 ^ 64
+  is_word = rw (as_word f x small) (either (not (is_nan y) && fits Mir.i64 part))
+    where
+      either : (test : Bool) → cond test (to_bits Mir.i64 part) (2 ^ 63) < 2 ^ 64
+      either true = to_word-lt part
+      either false = omega only
+
+  pub clamps_to_signed :
+      combined 8
+        (lowered_if (is_from Mir.i64) converted)
+        (of_bool (test f FloatCond.Le x x))
+        BinOp.Mul
+      ≡ to_word (clamp Mir.i64 (to_signed 64 y))
+  clamps_to_signed =
+      rw (tests_number, as_word f x small, narrows 64 y omega)
+        (by_test (is_nan y) (λ is_one. rw (is_one, no_part y is_one) (times_nothing _))
+          λ is_not.
+            let high : IsAtLeast (is_from Mir.i64) (2 ^ 63) part =
+              rw (test_result f FloatCond.Le _ x (ends f).signed.0 pattern, (ends f).signed.1)
+                (compares y 63 is_not omega).at_least in
+            rw is_not (one_less part _ high))
+    where
+      no_part : (it : Float) → is_nan it ≡ true → to_signed 65 it ≡ pos 0
+      no_part (nan _ _ _) _ = refl
+      no_part _ never = absurd (cc only never)
+
+  mod _ (ty : Mir.IntTy) (to : Data-Type)
+      (target : (to ≡ type_for (an_int ty)) × IsWordSized ty) where
+    abbrev IsResult : (word : ℕ) → Type 0
+    IsResult word = word % 2 ^ width ty ≡ to_bits ty (clamp ty (to_signed (width ty) y))
+
+    is_result : (word : ℕ) → IsClamped ty word part → IsResult word
+    is_result _ clamped = rw (narrows (width ty) y (word_size ty target.1)) clamped
+
+    pub narrows_signed :
+        has_sign to.form ≡ true → IsResult (to_word (clamp ty (clamp Mir.i64 (to_signed 64 y))))
+    narrows_signed signed =
+        is_result _
+          (rw (narrows 64 y omega) (clamped_twice ty part (target.1, rw target.0 at signed)))
+
+    pub stays_signed :
+        (has_sign to.form ≡ true) × (min to.size 8 ≡ 8)
+        → IsResult (to_word (clamp Mir.i64 (to_signed 64 y)))
+    stays_signed (signed, whole) =
+        rw (only_i64 ty (rw target.0 at signed, target.1, rw target.0 at whole))
+          (mod-eq_of_lt (to_word-lt (clamp Mir.i64 (to_signed 64 y))))
+
+    pub clamps_to_small :
+        (has_sign to.form ≡ false) × (is_large to ≡ false)
+        → IsResult (cond is_positive (to_word (clamp ty (pos converted)) % 2 ^ 64) 0)
+    clamps_to_small (plain, short) = is_result _ (
+        capped_small ty part converted is_positive
+          (target.1, rw target.0 at plain, rw target.0 at short)
+          (positive, λ is_so. as_word f x small ∙ rw (is_number is_so)))
+
+  pub clamps_to_large : (ty : Mir.IntTy) (word : ℕ)
+      → type_for (an_int Mir.u64) ≡ type_for (an_int ty)
+      → ((n : ℕ) → n < 2 ^ 64 → HasWholePart y (pos n) → word ≡ n)
+      → cond is_positive (cond (is_from Mir.u64) (2 ^ 64 - 1) word % 2 ^ 64) 0 % 2 ^ width ty
+        ≡ to_bits ty (clamp ty (to_signed (width ty) y))
+  clamps_to_large ty word typed converts =
+      rw (only_u64 ty typed, narrows 64 y omega)
+        (capped_large part word is_positive _ positive λ is_so.
+          (rw (test_result f FloatCond.Le _ x (ends f).large.0 pattern, (ends f).large.1)
+              (compares y 64 (is_number is_so) omega).at_least,
+            λ few.
+              converts _ few
+                (record { is_number = is_number is_so; is = natural part (positive.0 is_so) })))
+    where
+      natural : (n : ℤ) → negative_part n ≡ 0 → n ≡ pos (positive_part n)
+      natural (pos _) _ = refl
+      natural (negsuc _) never = absurd (omega only never)
+
+pub as_large : (to : Data-Type) (ty : Mir.IntTy)
+    → is_large to ≡ true
+    → to ≡ type_for (an_int ty)
+    → type_for (an_int Mir.u64) ≡ type_for (an_int ty)
+as_large _ ty large typed = rw (large_type ty (rw typed at large))
+
+-- ## Values
+
+target_type : (to : Data-Type) (own : Mir.IntTy)
+    → StandsFor to (Mir.int own)
+    → (to ≡ type_for (an_int own)) × IsWordSized own
+target_type _ own (kind, repr, is_to) =
+    let (sized, same) = sized_type own (is_scalar_as _ kind repr) in
+    let is_kind : kind ≡ an_int own = cc only (repr, same) in (is_to ∙ ap type_for is_kind, sized)
+
+only_integer : (own : Mir.IntTy) (a found : Value) (kind : Scalar)
+    → (scalar_of a ≡ some kind) × IsWordKind kind
+    → saturated_value (Mir.int own) a ≡ some found
+    → (source : Mir.IntTy) × (n : ℤ) × (a ≡ Value.int source n)
+only_integer _ (Value.int source n) _ _ _ _ = (source, n, refl)
+only_integer _ (Value.float format _) _ kind is_kind _ =
+    let same : kind ≡ a_float format = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+only_integer _ (Value.maybe_nan format _) _ kind is_kind _ =
+    let same : kind ≡ a_float format = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+only_integer _ _ _ _ _ never = absurd (cc only never)
+
+pub saturates_integer : {old new : Builder} (result : ℕ) (from to : Data-Type) (value : ℕ)
+    → is_float from.form ≡ false
+    → ClampsInteger old new result from to value
+    → Saturates old new result from to value
+saturates_integer _ _ to _ is_not clamps own stands a x (kind, is_kind, typed) is_a found is_found =
+    let (ty, _, is_own, _) = saturated_integer own a found is_found in
+    let target = target_type to ty (rw is_own at stands) in
+    let (source, n, is_int) =
+      only_integer ty a found kind (is_kind, word_kind kind (rw typed at is_not))
+        (rw is_own at is_found) in
+    let (has, is_x, sized) = rw is_int at is_a in
+    let from = typed ∙ ap type_for (sym (scalar_of_int source n kind (rw is_int at is_kind)).1) in
+    rw (← some-injective _ found (rw (is_own, is_int) at is_found), is_int, is_x)
+      (record {
+        word = to_word (clamp ty n);
+        is_word = (clamp_fits ty n, refl, target.1);
+        reaches = clamps source ty n (from, (has, refl, sized)) target;
+      })
+
+as_read : (own : Mir.IntTy) (format : Format) (a : Value)
+    → HasFormat format a
+    → saturated_value (Mir.int own) a
+      ≡ bind (as_float a) λ it. some (Value.int own (clamp own (to_signed (width own) it.1)))
+as_read _ _ (Value.float _ _) _ = refl
+as_read _ _ (Value.maybe_nan _ _) _ = refl
+as_read _ _ _ never = absurd never
+
+low_word : (own : Mir.IntTy) (n : ℤ) → IsWordSized own → to_word n % 2 ^ width own ≡ to_bits own n
+low_word Mir.u128 _ never = absurd never
+low_word Mir.i128 _ never = absurd never
+low_word _ (pos _) _ = omega only
+low_word _ (negsuc _) _ = grind_qf only
+
+same_low : (own : Mir.IntTy) (word : ℕ) (n : ℤ)
+    → IsWordSized own
+    → word % 2 ^ width own ≡ to_bits own n
+    → widened (type_for (an_int own)) word ≡ widened (type_for (an_int own)) (to_word n)
+same_low Mir.u128 _ _ never _ = absurd never
+same_low Mir.i128 _ _ never _ = absurd never
+same_low own _ n sized same = rw (same ∙ sym (low_word own n sized)) refl
+
+pub saturates_float : {old middle new : Builder} (word result : ℕ) (from to : Data-Type) (value : ℕ)
+    → is_float from.form ≡ true
+    → Grows old middle word × ClampsFloat old middle word (min from.size 8) to value
+    → Widens middle new result to word
+    → Saturates old new result from to value
+saturates_float _ _ from to _ is_so (grown, clamps) extends own stands a x typed is_a found
+      is_found =
+    let (ty, _, is_own, _) = saturated_integer own a found is_found in
+    let target = target_type to ty (rw is_own at stands) in
+    let it = a_float_operand from a x is_so typed is_a in
+    let format = format_for it.f in
+    let (forgets, read) = operand format x a it.has_format (holds_float a x is_a) in
+    let n = clamp ty (to_signed (width ty) (of_bits format x)) in
+    let same : Value.int ty n ≡ found =
+      ap (λ m. Value.int ty (clamp ty m)) (to_signed-seen forgets (of_bits format x) (width ty))
+      ∙ some-injective _ found
+          (rw read.reads_as at (sym (as_read ty format a it.has_format) ∙ rw is_own at is_found)) in
+    let is_word : IsWordOf (to_word n) (Value.int ty n) = (clamp_fits ty _, refl, target.1) in
+    let (low, reached, is_low) = clamps it.f x ty (it.width.0, rw it.width.0 it.is_small) target in
+    let size : IsSized to = rw target.0 (sizes (an_int ty) target.1).is_sized in
+    let kept =
+      (is_in (Value.int ty n) (an_int ty) _ (int_is_scalar ty n target.1) tt is_word).is_widened in
+    rw (← same, float_fact it.f a it.has_format)
+      (record {
+        word = to_word n;
+        is_word = is_word;
+        reaches = so (rw target.0 (same_low ty low n target.1 is_low ∙ kept)) (
+            then (rw it.width.0 at reached) (grown, omega only)
+              (widens to extends size (narrower to.size size.0 first)));
+      })

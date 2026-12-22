@@ -1,0 +1,728 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The marks that a run makes come from the program's frames.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    atomic_step, barrier_step, branch_step, call_step, computing_step, constant_step, copy_step,
+    end_loop_step, expose_step, frame_step, gives_up, incoming_step, jump_step, label_step,
+    load_step, loop_step, move_is_step, nothing_step, outgoing_step, return_step, set_step,
+    store_step, unreachable_step
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside, listed_at
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, address, after_call, calls, changed, computed, copying, extended,
+    fits_vector, float, forbidden, frame_word, giving, goes, has_class, having_loaded,
+    hidden_offset, is_as, is_float_value, jumping, loading, mark_of, meaning, move, next, number,
+    on_numbers, onward, pending, picks, returns, sending, settle_all, stack_words, step, storing,
+    strand, syncing, test, value, vector, word, word_for
+from Rattle.flat_ir.specs.Operators use
+    alu_of, count_of, division_of, float_operator_of, function_of, is_wide, is_width, shift_of,
+    whole_of, width_of
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, atomic_call, first_is_word, indirect_call, is_frame_of, is_lane, is_weave,
+    key_of, mentions, op_at, parameter_keys, result_keys, second_is_word, symbol_call, target,
+    woven_from
+from Rattle.flat_ir.specs.Words use
+    Word, ends_at, inserted, is_blank, is_marked, low_part, moved_down, number_in, plain, pointing,
+    signs, target_of, unknown, unknown_byte
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Pointing use marked_everywhere
+from Rattle.flat_rules.specs.Lemmas.Sound use After
+from Rattle.flat_stages.specs.Building use Slides, stays, steps
+from Rattle.mid.specs.Ops use bin, div
+from Rattle.mid.types use BinOp
+from Rattle.wide_run.specs.Run use Junk
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+mod _ (Allowed : (object : ℕ) → Type 0) where
+  abbrev pub IsAllowed : Option ℕ → Type 0
+  IsAllowed mark = (object : ℕ) → mark ≡ some object → Allowed object
+
+  no_mark : IsAllowed none
+  no_mark _ never = absurd (cc only never)
+
+  pub record Bears (it : Word) : Type 0 where
+    pub each : (index : ℕ) → IsAllowed (it index).mark
+
+  pub record IfFound (found : Option Word) : Type 0 where
+    pub holds : (it : Word) → found ≡ some it → Bears it
+
+  pub number_bears : (n : ℕ) → Bears (plain n)
+  number_bears _ = record { each = λ _. no_mark }
+
+  pub unknown_bears : Bears unknown
+  unknown_bears = record { each = λ _. no_mark }
+
+  either : (holds : Bool) {a b : Word} → Bears a → Bears b → Bears (cond holds a b)
+  either true first _ = first
+  either false _ second = second
+
+  either_byte : (picks : ℕ → Bool) (a b : Word)
+      → Bears a
+      → Bears b
+      → Bears λ index. cond (picks index) (a index) (b index)
+  either_byte picks a b first second = record { each = λ index. by (picks index) index }
+    where
+      by : (holds : Bool) (index : ℕ) → IsAllowed (cond holds (a index) (b index)).mark
+      by true index = first.each index
+      by false index = second.each index
+
+  pub low_bears : (width : ℕ) {a b : Word} → Bears a → Bears b → Bears (low_part width a b)
+  low_bears _ {a} {b} = either_byte _ a b
+
+  signs_bear : (width : ℕ) (it : Word) → Bears (signs width it)
+  signs_bear width it = record { each = λ _. by _ }
+    where
+      by : (bits : Option ℕ) → IsAllowed (signs 1 (λ _. record { bits = bits; mark = none }) 0).mark
+      by (some _) = no_mark
+      by none = no_mark
+
+  pointing_bears : (mark : Option ℕ) (n : ℕ) → IsAllowed mark → Bears (pointing mark n)
+  pointing_bears _ _ allowed = record { each = λ _. allowed }
+
+  mark_if : (holds : Bool) {mark : Option ℕ} → IsAllowed mark → IsAllowed (cond holds mark none)
+  mark_if true allowed = allowed
+  mark_if false _ = no_mark
+
+  moved : (it : Word) (at : ℕ → ℕ) → Bears it → Bears λ index. it (at index)
+  moved _ at bears = record { each = λ index. bears.each (at index) }
+
+  down_bears : (count : ℕ) {it : Word} → Bears it → Bears (moved_down count it)
+  down_bears count {it} bears =
+      either_byte _ _ (plain 0) (moved it (λ index. index + count) bears) (number_bears 0)
+
+  put_bears : (start width : ℕ) {whole part above : Word}
+      → Bears whole
+      → Bears part
+      → Bears above
+      → Bears (inserted whole start width part above)
+  put_bears start _ {whole} {part} outer inner rest =
+      either_byte _ whole _ outer
+        (either_byte _ _ _ (moved part (λ index. index - start) inner) rest)
+
+  inserted_bears : (start width : ℕ) (holds : Bool) {whole part : Word}
+      → Bears whole
+      → Bears part
+      → Bears (inserted whole start width part (cond holds whole unknown))
+  inserted_bears start width holds outer inner =
+      put_bears start width outer inner (either holds outer unknown_bears)
+
+  found : {it : Word} → Bears it → IfFound (some it)
+  found {it} bears = record {
+    holds = λ other same. subst Bears (some-injective it other same) bears;
+  }
+
+  missing : IfFound none
+  missing = record { holds = λ _ never. absurd (cc only never) }
+
+  then : {A : Type 0} (first : Option A) (next : A → Option Word)
+      → ((it : A) → first ≡ some it → IfFound (next it))
+      → IfFound (first >>= next)
+  then (some it) _ each = each it refl
+  then none _ _ = missing
+
+  when : (holds : Bool) {it : Word} → Bears it → IfFound (only_if holds it)
+  when true bears = found bears
+  when false _ = missing
+
+  or_else : (holds : Bool) {a b : Option Word} → IfFound a → IfFound b → IfFound (cond holds a b)
+  or_else true first _ = first
+  or_else false _ second = second
+
+  mod _ (program : Program) (placement : Placement) (now : State) where
+    pub extended_bears : (op : Op) (is_signed : Bool) {it : Word}
+        → Bears it
+        → Bears (extended program placement now op is_signed it)
+    extended_bears op is_signed {it} bears =
+        either _ unknown_bears
+          (low_bears op.width bears (either is_signed (signs_bear op.width it) (number_bears 0)))
+
+    mod _ (index : ℕ) (bears : IfFound (value program placement now index)) where
+      pub mark_is_allowed : IsAllowed (mark_of program placement now index)
+      mark_is_allowed object marked =
+          let (it, is_it, has) = bind_found (value program placement now index) target_of marked in
+          (bears.holds it is_it).each 0 object (marked_everywhere it object 0 has (omega only))
+
+      pub word_bears : IfFound (word program placement now index)
+      word_bears = then _ _ λ _ _. bears
+
+      pub strand_bears : (is_word : Bool) → IfFound (strand program placement now is_word index)
+      strand_bears is_word =
+          or_else is_word
+            (then (word program placement now index) _
+              λ it is_it. found (low_bears 8 (word_bears.holds it is_it) unknown_bears))
+            (then _ _ λ _ _. bears)
+
+    mod _ (op : Op) (first : IfFound (value program placement now op.a))
+        (second : IfFound (value program placement now op.b)) where
+      pub result_bears : (symbol : ℕ → ℕ) (kind : Kind)
+          → op.kind ≡ kind
+          → (kind ≡ Kind.Get → Bears (now.variables op.c))
+          → IfFound (computed program placement now symbol op)
+      unfolding computed
+      result_bears _ Kind.Symbol is_it _ = rw is_it (found (number_bears _))
+      result_bears _ Kind.Get is_it held = rw is_it (when _ (held refl))
+      result_bears _ Kind.Address is_it _ = rw is_it (
+          then (address program placement now op) _
+            λ _ _. found (pointing_bears _ _ (mark_is_allowed op.a first)))
+      result_bears _ Kind.Alu is_it _ = rw is_it (
+          then (alu_of op.x) _ λ operator _.
+            then
+              (on_numbers program placement now op
+                λ left right. some (bin operator (width_of op.width) left right))
+              _
+              λ _ _. found (
+                pointing_bears _ _ (
+                  mark_if (eqb op.width 8 && (eqb op.x 0 || eqb op.x 5))
+                    (mark_is_allowed op.a first))))
+      result_bears _ Kind.Incoming is_it _ = rw is_it (
+          then (only_if (eqb op.class (cond (leb 16 op.x && ltb op.x 32) 16 8)) tt) _ λ _ _.
+            then (now.incoming (key_of op)) _
+              λ _ _. found (low_bears 8 (number_bears _) unknown_bears))
+      result_bears _ Kind.Multiply is_it _ = rw is_it (
+          then
+            (on_numbers program placement now op
+              λ left right. some (bin BinOp.Mul (width_of op.width) left right))
+            _ λ _ _. found (number_bears _))
+      result_bears _ Kind.MultiplyHigh is_it _ = rw is_it (
+          then (number program placement now 8 op.a) _
+            λ _ _. then (number program placement now 8 op.b) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.Divide is_it _ = rw is_it (
+          then (division_of op.x) _ λ operator _.
+            then (only_if (eqb op.width 8 || eqb (op.x % 2) 0) tt) _ λ _ _.
+              then (word program placement now op.a) _ λ left _.
+                then (word program placement now op.b) _ λ right _.
+                  then (only_if (ends_at op.width left && ends_at op.width right) tt) _ λ _ _.
+                    then (on_numbers program placement now op (div operator (width_of op.width))) _
+                      λ _ _. found (number_bears _))
+      result_bears _ Kind.Extend is_it _ = rw is_it (
+          then (only_if (is_width op.width && leb op.x 1) tt) _ λ _ _.
+            then (word program placement now op.a) _ λ it is_word.
+              found (extended_bears op (eqb op.x 1) ((word_bears op.a first).holds it is_word)))
+      result_bears _ Kind.Insert is_it _ = rw is_it (
+          then (only_if (ltb 0 op.width && ltb op.width 8 && leb (op.x + op.width) 8) tt) _ λ _ _.
+            then (word program placement now op.a) _ λ whole is_whole.
+              then (word program placement now op.b) _ λ part is_part. found (
+                inserted_bears op.x op.width (eqb op.d 0)
+                  ((word_bears op.a first).holds whole is_whole)
+                  ((word_bears op.b second).holds part is_part)))
+      result_bears _ Kind.Compare is_it _ =
+          rw is_it (then (test program placement now op) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.FloatBinary is_it _ = rw is_it (
+          then (float_operator_of op.x) _ λ _ _.
+            then (float program placement now op.width op.a) _ λ _ _.
+              then (float program placement now op.width op.b) _
+                λ _ _. found (low_bears _ (number_bears _) unknown_bears))
+      result_bears _ Kind.FloatUnary is_it _ = rw is_it (
+          then (float program placement now op.width op.a) _ λ _ _.
+            or_else (eqb op.x 0x5A) (found (low_bears _ (number_bears _) unknown_bears))
+              (then (function_of op.x) _ λ _ _. found (low_bears _ (number_bears _) unknown_bears)))
+      result_bears _ Kind.ToFloat is_it _ = rw is_it (
+          then (only_if (is_wide op.width) tt) _ λ _ _.
+            then (word program placement now op.a) _ λ it is_word.
+              found (low_bears _ ((word_bears op.a first).holds it is_word) unknown_bears))
+      result_bears _ Kind.FromFloat is_it _ = rw is_it (
+          then (only_if (is_wide op.width && is_as program placement true op.a) tt) _ λ _ _.
+            then (value program placement now op.a) _ λ it is_word. found (
+              either (is_blank op.width it) unknown_bears
+                (low_bears op.width (first.holds it is_word) (number_bears 0))))
+      result_bears _ Kind.IntToFloat is_it _ = rw is_it (
+          then (only_if (is_wide op.width) tt) _ λ _ _.
+            then (number program placement now 8 op.a) _
+              λ _ _. found (low_bears _ (number_bears _) unknown_bears))
+      result_bears _ Kind.Count is_it _ = rw is_it (
+          then (count_of op.x) _ λ _ _. then (only_if (is_wide op.width) tt) _ λ _ _.
+            then (number program placement now op.width op.a) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.Rotate is_it _ = rw is_it (
+          then (only_if (is_wide op.width) tt) _ λ _ _.
+            then (number program placement now op.width op.a) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.Lanes is_it _ = rw is_it (
+          then (whole_of op.x op.width) _ λ _ _. then (vector program placement now op.a) _ λ _ _.
+            then (vector program placement now op.b) _
+              λ _ _. found (low_bears _ (number_bears _) unknown_bears))
+      result_bears _ Kind.LanesBy is_it _ = rw is_it (
+          then (vector program placement now op.a) _
+            λ _ _. found (low_bears _ (number_bears _) unknown_bears))
+      result_bears _ Kind.Broadcast is_it _ = rw is_it (
+          then (only_if (is_width op.width) tt) _ λ _ _.
+            then (number program placement now op.width op.a) _
+              λ _ _. found (low_bears _ (number_bears _) unknown_bears))
+      result_bears _ Kind.Signs is_it _ = rw is_it (
+          then (only_if (is_width op.width) tt) _
+            λ _ _. then (vector program placement now op.a) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.GetLane is_it _ = rw is_it (
+          then (only_if (is_lane op && is_as program placement true op.a) tt) _ λ _ _.
+            then (value program placement now op.a) _ λ it is_word. found (
+              either (is_blank op.width λ index. it (op.x * op.width + index)) unknown_bears (
+                low_bears op.width
+                  (moved it (λ index. op.x * op.width + index) (first.holds it is_word))
+                  (number_bears 0))))
+      result_bears _ Kind.SetLane is_it _ = rw is_it (
+          or_else (eqb op.width 16)
+            (then (only_if (is_weave op) tt) _ λ _ _.
+              then (strand program placement now (first_is_word op) op.a) _ λ one is_one.
+                then (strand program placement now (second_is_word op) op.b) _ λ two is_two.
+                  found (
+                    either_byte _ _ unknown
+                      (either_byte _ _ _
+                        (moved one (woven_from op)
+                          ((strand_bears op.a first (first_is_word op)).holds one is_one))
+                        (moved two (λ index. woven_from op index - 16)
+                          ((strand_bears op.b second (second_is_word op)).holds two is_two)))
+                      unknown_bears))
+            (then (only_if (is_lane op && is_as program placement true op.a) tt) _ λ _ _.
+              then (value program placement now op.a) _ λ whole is_whole.
+                then (word program placement now op.b) _ λ part is_part. found (
+                  put_bears (op.x * op.width) op.width (first.holds whole is_whole)
+                    ((word_bears op.b second).holds part is_part) (first.holds whole is_whole))))
+      result_bears _ Kind.Select is_it _ = rw is_it (
+          then (picks program placement now op) _
+            λ holds _. or_else holds (word_bears op.a first) (word_bears op.b second))
+      result_bears _ Kind.FloatMulAdd is_it _ = rw is_it (
+          or_else (eqb op.x 0)
+            (then (float program placement now op.width op.a) _ λ _ _.
+              then (float program placement now op.width op.b) _ λ _ _.
+                then (float program placement now op.width op.c) _
+                  λ _ _. found (low_bears _ (number_bears _) unknown_bears))
+            (then (vector program placement now op.a) _ λ _ _.
+              then (vector program placement now op.b) _ λ _ _.
+                then (vector program placement now op.c) _
+                  λ _ _. found (low_bears _ (number_bears _) unknown_bears)))
+      result_bears _ Kind.DivideLong is_it _ = rw is_it (
+          then (number program placement now 8 op.a) _ λ _ _.
+            then (number program placement now 8 op.b) _ λ divisor _.
+              then (number program placement now 8 op.c) _
+                λ high _. then (only_if (ltb high divisor) tt) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.Carry is_it _ = rw is_it (
+          then (number program placement now 8 op.a) _ λ _ _.
+            then (number program placement now 8 op.b) _
+              λ _ _. then (number program placement now 8 op.c) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.FloatToInt is_it _ =
+          rw is_it
+            (then (float program placement now op.width op.a) _ λ _ _. found (number_bears _))
+      result_bears _ Kind.Shift is_it _ = rw is_it (
+          or_else (eqb op.b 0 && eqb op.x 5 && eqb op.width 8 && eqb (op.d % 8) 0 && ltb op.d 64)
+            (then (word program placement now op.a) _ λ it is_word. found (
+              either (is_blank (8 - op.d / 8) (moved_down (op.d / 8) it)) unknown_bears
+                (down_bears (op.d / 8) ((word_bears op.a first).holds it is_word))))
+            (then (shift_of op.x) _ λ _ _. then (only_if (is_wide op.width) tt) _ λ _ _.
+              then (number program placement now op.width op.a) _ λ _ _.
+                then
+                  (cond (eqb op.b 0) (only_if (ltb op.d (8 * op.width)) op.d)
+                    (number program placement now 1 op.b))
+                  _ λ _ _. found (number_bears _)))
+      result_bears _ _ is_it _ = rw is_it missing
+
+  pub record AreMarked (now : State) : Type 0 where
+    pub values : (index : ℕ) → IfFound (now.values index)
+    pub variables : (variable : ℕ) → Bears (now.variables variable)
+    pub hidden : (object offset : ℕ) → IsAllowed (now.hidden object offset).mark
+    pub outgoing : (it : ℕ × Word) → IsIn it now.outgoing → Bears it.1
+
+  at_changed : {A : Type 0} (Holds : A → Type 0) (old : ℕ → A) (index : ℕ) (new : A)
+      → ((other : ℕ) → Holds (old other))
+      → Holds new
+      → (other : ℕ) → Holds (changed old index new other)
+  at_changed _ _ index _ before here other =
+      by_test (eqb other index) (λ same. rw same here) λ differs. rw differs (before other)
+
+  mod _ (program : Program) (placement : Placement) (symbol : ℕ → ℕ)
+      (frames : (index : ℕ)
+        → (op_at program index).kind ≡ Kind.Frame
+        → placement.is_hidden (op_at program index).c ≡ true
+        → Allowed (op_at program index).c) where
+    pub starts_marked : (base : ℕ) (words : List ℕ) (junk : Junk)
+        → AreMarked ((meaning program placement).enter base words junk)
+    starts_marked _ _ _ = record {
+      values = λ _. missing;
+      variables = λ _. unknown_bears;
+      hidden = λ _ _. no_mark;
+      outgoing = λ _ never. absurd never;
+    }
+
+    mod _ (now : State) (marked : AreMarked now) where
+      pub value_bears : (index : ℕ) → IfFound (value program placement now index)
+      value_bears index = or_else (eqb index 0) (found unknown_bears) (by_kind _ refl)
+        where
+          by_kind : (kind : Kind)
+              → (op_at program index).kind ≡ kind
+              → let op = op_at program index in
+                IfFound (elim kind [
+                  | Kind.Constant ↦ some (plain (op.c + 2 ^ 32 * op.d))
+                  | Kind.Frame ↦ some (frame_word program placement now op)
+                  | _ ↦ now.values index
+                ])
+          by_kind Kind.Constant _ = found (number_bears _)
+          by_kind Kind.Frame frame = found (
+              pointing_bears _ _ λ object is_it.
+                let (hidden, same) = only_if_found _ _ is_it in
+                subst Allowed same (frames index frame hidden))
+          by_kind _ _ = marked.values index
+
+      record Keeps (it : Option Move) : Type 0 where
+        keeps : (own : Move) → it ≡ some own → After own AreMarked
+
+      made : {it : Move} → After it AreMarked → Keeps (some it)
+      made {it} after = record {
+        keeps =
+            λ own same. subst (λ other. After other AreMarked) (some-injective it own same) after;
+      }
+
+      next_keeps : {A : Type 0} (first : Option A) {rest : A → Option Move}
+          → ((it : A) → first ≡ some it → Keeps (rest it))
+          → Keeps (first >>= rest)
+      next_keeps (some it) each = each it refl
+      next_keeps none _ = record { keeps = λ _ never. absurd (cc only never) }
+
+      one_keeps : (test : Bool) {first second : Option Move}
+          → Keeps first
+          → Keeps second
+          → Keeps (cond test first second)
+      one_keeps true first _ = first
+      one_keeps false _ second = second
+
+      one_move : (test : Bool) {first second : Move}
+          → Keeps (some first)
+          → Keeps (some second)
+          → Keeps (some (cond test first second))
+      one_move true first _ = first
+      one_move false _ second = second
+
+      if_so : (test : Bool) {it : Move} → Keeps (some it) → Keeps (only_if test it)
+      if_so true keeps = keeps
+      if_so false _ = record { keeps = λ _ never. absurd (cc only never) }
+
+      -- Only the position, the words that came in and those about to go may differ.
+      still : {later : State}
+          → (later.values ≡ now.values) × (later.variables ≡ now.variables)
+          → (later.hidden ≡ now.hidden) × ((later.outgoing ≡ now.outgoing) ⊎ (later.outgoing ≡ []))
+          → AreMarked later
+      still (values, variables) (hidden, outgoing) = record {
+        values = rw values marked.values;
+        variables = rw variables marked.variables;
+        hidden = rw hidden marked.hidden;
+        outgoing = elim outgoing [
+          | inl same ↦ rw same marked.outgoing
+          | inr gone ↦ rw gone λ _ never. absurd never
+        ];
+      }
+
+      with_word : (later : State) (it : Word)
+          → AreMarked later
+          → Bears it
+          → AreMarked (giving program placement now later it)
+      with_word _ it other bears = record {
+        values = at_changed IfFound now.values now.position (some it) marked.values (found bears);
+        variables = other.variables;
+        hidden = other.hidden;
+        outgoing = other.outgoing;
+      }
+
+      gives_up_marked : Keeps (some (forbidden program placement now))
+      gives_up_marked = made λ _. still (refl, refl) (refl, inl refl)
+
+      sends : (words : List Word) (action : List ℕ → Move)
+          → ((numbers : List ℕ) → After (action numbers) AreMarked)
+          → Keeps (some (sending program placement now words action))
+      sends words action acts = one_move _ gives_up_marked (by_words now.sent)
+        where
+          by_words : (sent : Option (List ℕ))
+              → Keeps (some (elim sent [
+                | none ↦
+                    goes λ junk. about_to_send program placement now junk (settle_all words junk)
+                | some numbers ↦ action numbers
+              ]))
+          by_words none = made λ _. still (refl, refl) (refl, inl refl)
+          by_words (some numbers) = made (acts numbers)
+
+      by_sent : (sent : Option (List ℕ)) {first : Option Move} {next : List ℕ → Option Move}
+          → Keeps first
+          → ((words : List ℕ) → Keeps (next words))
+          → Keeps (elim sent [ none ↦ first | some words ↦ next words ])
+      by_sent none first _ = first
+      by_sent (some words) _ next = next words
+
+      jumps : (label : ℕ) → Keeps (jumping program placement now label)
+      jumps label =
+          next_keeps (target program now.position label)
+            λ _ _. made λ _. still (refl, refl) (refl, inl refl)
+
+      mod _ (op : Op) where
+        loaded : (it : Word) (later : State)
+            → Bears it
+            → having_loaded program placement now op it ≡ some later
+            → AreMarked later
+        loaded it _ bears is_loaded =
+            let whole =
+              cond (eqb op.class 16) (low_part op.width it unknown)
+                (extended program placement now op (not (eqb op.c 0)) it) in
+            subst AreMarked (only_if_found (has_class program placement now op whole) _ is_loaded).1
+              (with_word _ whole (still (refl, refl) (refl, inl refl)) (
+                either (eqb op.class 16) (low_bears op.width bears unknown_bears)
+                  (extended_bears program placement now op _ bears)))
+
+        loads : Keeps (loading program placement now op)
+        loads =
+            next_keeps
+              (only_if (cond (eqb op.class 16) (fits_vector op.width) (is_width op.width)) tt)
+              λ _ _. next_keeps (address program placement now op) λ at _.
+                one_keeps (leb (2 ^ 63) at)
+                  (next_keeps (hidden_offset program placement now op.a at op.width) λ place _.
+                    next_keeps
+                      (having_loaded program placement now op
+                        λ index. now.hidden place.0 (place.1 + index))
+                      λ later is_loaded. made λ _.
+                        loaded _ later
+                          (record { each = λ index. marked.hidden place.0 (place.1 + index) })
+                          is_loaded)
+                  (made λ bits later. loaded (plain bits) later (number_bears bits))
+
+        stores : Keeps (storing program placement now op)
+        stores =
+            next_keeps
+              (only_if
+                (cond (is_float_value program placement op.c) (fits_vector op.width)
+                  (is_width op.width))
+                tt)
+              λ _ _. next_keeps (address program placement now op) λ at _.
+                next_keeps (value program placement now op.c) λ it is_value.
+                  one_keeps (leb (2 ^ 63) at)
+                    (next_keeps (hidden_offset program placement now op.a at op.width) λ place _.
+                      made λ _. record {
+                        values = marked.values;
+                        variables = marked.variables;
+                        hidden =
+                            at_changed (λ bytes. (offset : ℕ) → IsAllowed (bytes offset).mark)
+                              now.hidden place.0 _ marked.hidden
+                              λ offset.
+                                by_test (leb place.1 offset && ltb offset (place.1 + op.width))
+                                  (λ inside.
+                                    rw inside (((value_bears op.c).holds it is_value).each _))
+                                  λ outside. rw outside (marked.hidden place.0 offset);
+                        outgoing = marked.outgoing;
+                      })
+                    (one_keeps (is_marked op.width it) gives_up_marked (
+                      by_sent now.sent (made λ _. still (refl, refl) (refl, inl refl))
+                        λ _. made (still (refl, refl) (refl, inl refl))))
+
+        copies_on : Keeps (copying program placement now op)
+        copies_on = next_keeps (word program placement now op.a) λ to _.
+            next_keeps (word program placement now op.b) λ from _.
+              one_keeps (is_marked 8 to || is_marked 8 from) gives_up_marked (
+                by_sent now.sent (made λ _. still (refl, refl) (refl, inl refl)) λ _.
+                  next_keeps (number_in 8 to) λ _ _.
+                    next_keeps (number_in 8 from)
+                      λ _ _. if_so _ (made (still (refl, refl) (refl, inl refl))))
+
+        syncs : Keeps (syncing program placement now op)
+        syncs = next_keeps (only_if (is_width op.width && leb op.x 4 && eqb op.class 8) tt) λ _ _.
+            next_keeps (word program placement now op.a) λ pointer _.
+              next_keeps (word program placement now op.b) λ first _.
+                next_keeps (word program placement now op.c) λ second _.
+                  sends [ pointer, first, second ]
+                    (λ words. calls (atomic_call op.x op.width) words λ results.
+                      giving program placement now (after_call program placement now) (
+                        cond (eqb op.x 1) unknown
+                          (low_part op.width (plain (get_or results 0 0)) unknown)))
+                    λ _ _. with_word _ _ (still (refl, refl) (refl, inr refl)) (
+                      either (eqb op.x 1) unknown_bears
+                        (low_bears op.width (number_bears _) unknown_bears))
+
+        result : IfFound (computed program placement now symbol op)
+        result =
+            result_bears program placement now op (value_bears op.a) (value_bears op.b) symbol
+              op.kind refl λ _. marked.variables op.c
+
+        setting : (is_any : Bool) (it : Word)
+            → Bears it
+            → AreMarked
+                (record (cond is_any (next program placement now) (onward program placement now)) {
+                  variables = changed now.variables op.c it;
+                })
+        setting true it bears = record {
+          values = marked.values;
+          variables = at_changed Bears now.variables op.c it marked.variables bears;
+          hidden = marked.hidden;
+          outgoing = marked.outgoing;
+        }
+        setting false it bears = record {
+          values = marked.values;
+          variables = at_changed Bears now.variables op.c it marked.variables bears;
+          hidden = marked.hidden;
+          outgoing = marked.outgoing;
+        }
+
+        scoping : (plainly : Bool)
+            → AreMarked (
+                cond plainly (next program placement now) (record (next program placement now) {
+                  hidden = changed now.hidden op.c λ _. unknown_byte;
+                }))
+        scoping true = still (refl, refl) (refl, inl refl)
+        scoping false = record {
+          values = marked.values;
+          variables = marked.variables;
+          outgoing = marked.outgoing;
+          hidden =
+              at_changed (λ bytes. (offset : ℕ) → IsAllowed (bytes offset).mark) now.hidden op.c _
+                marked.hidden λ _. no_mark;
+        }
+
+        step_keeps : (kind : Kind) → op.kind ≡ kind → Keeps (step program placement now symbol op)
+        step_keeps Kind.Nothing is_it =
+            subst⁻¹ Keeps (nothing_step program placement now symbol op is_it)
+              (made λ _. still (refl, refl) (refl, inl refl))
+        step_keeps Kind.Constant is_it =
+            subst⁻¹ Keeps (constant_step program placement now symbol op is_it)
+              (made λ _. still (refl, refl) (refl, inl refl))
+        step_keeps Kind.Frame is_it =
+            subst⁻¹ Keeps (frame_step program placement now symbol op is_it)
+              (made λ _. scoping (eqb op.x 0))
+        step_keeps Kind.Load is_it =
+            subst⁻¹ Keeps (load_step program placement now symbol op is_it) loads
+        step_keeps Kind.Store is_it =
+            subst⁻¹ Keeps (store_step program placement now symbol op is_it) stores
+        step_keeps Kind.Atomic is_it =
+            subst⁻¹ Keeps (atomic_step program placement now symbol op is_it) syncs
+        step_keeps Kind.Copy is_it =
+            subst⁻¹ Keeps (copy_step program placement now symbol op is_it) copies_on
+        step_keeps Kind.Expose is_it =
+            subst⁻¹ Keeps (expose_step program placement now symbol op is_it) (
+              next_keeps (word program placement now op.a) λ it _.
+                one_move (is_marked 8 it) gives_up_marked
+                  (made λ _. still (refl, refl) (refl, inl refl)))
+        step_keeps Kind.Barrier is_it =
+            subst⁻¹ Keeps (barrier_step program placement now symbol op is_it)
+              (made λ _. still (refl, refl) (refl, inr refl))
+        step_keeps Kind.Set is_it = subst⁻¹ Keeps (set_step program placement now symbol op is_it) (
+            next_keeps (only_if (is_as program placement (program.is_float op.c) op.a) tt) λ _ _.
+              next_keeps (value program placement now op.a) λ it is_value.
+                made λ _. setting (eqb op.a 0) it ((value_bears op.a).holds it is_value))
+        step_keeps Kind.Outgoing is_it =
+            subst⁻¹ Keeps (outgoing_step program placement now symbol op is_it) (
+              next_keeps (only_if (eqb op.x 32 || is_as program placement (leb 16 op.x) op.a) tt)
+                λ _ _. next_keeps (value program placement now op.a) λ it is_value. made λ _.
+                  record {
+                    values = marked.values;
+                    variables = marked.variables;
+                    hidden = marked.hidden;
+                    outgoing = λ other. elim [
+                      | inl same ↦ rw same ((value_bears op.a).holds it is_value)
+                      | inr earlier ↦ marked.outgoing other earlier
+                    ];
+                  })
+        step_keeps Kind.Call is_it =
+            subst⁻¹ Keeps (call_step program placement now symbol op is_it)
+              let stack = stack_words now.outgoing in
+                let callee =
+                  cond (eqb op.x 1 || eqb op.x 2) (indirect_call (eqb op.x 2) stack)
+                    (symbol_call op.c stack) in
+                one_move (eqb op.x 3 || placement.may_call)
+                  (sends (map (pending now.outgoing) (parameter_keys stack))
+                    (λ words. calls callee words λ results.
+                      record (after_call program placement now) {
+                        position = cond (eqb op.x 3) (length program.ops) (suc now.position);
+                        incoming = word_for result_keys results;
+                      })
+                    λ _ _. still (refl, refl) (refl, inr refl))
+                  gives_up_marked
+        step_keeps Kind.Return is_it =
+            subst⁻¹ Keeps (return_step program placement now symbol op is_it)
+              (sends (map (pending now.outgoing) result_keys) returns λ _. tt)
+        step_keeps Kind.Unreachable is_it =
+            subst⁻¹ Keeps (unreachable_step program placement now symbol op is_it)
+              (record { keeps = λ _ never. absurd (cc only never) })
+        step_keeps Kind.Label is_it =
+            subst⁻¹ Keeps (label_step program placement now symbol op is_it)
+              (made λ _. still (refl, refl) (refl, inl refl))
+        step_keeps Kind.Loop is_it =
+            subst⁻¹ Keeps (loop_step program placement now symbol op is_it) (
+              made λ _. record {
+                values = λ index. or_else (ltb index now.position) (marked.values index) missing;
+                variables = marked.variables;
+                hidden = marked.hidden;
+                outgoing = marked.outgoing;
+              })
+        step_keeps Kind.EndLoop is_it =
+            subst⁻¹ Keeps (end_loop_step program placement now symbol op is_it)
+              (made λ _. still (refl, refl) (refl, inl refl))
+        step_keeps Kind.Jump is_it =
+            subst⁻¹ Keeps (jump_step program placement now symbol op is_it) (jumps op.c)
+        step_keeps Kind.Branch is_it =
+            subst⁻¹ Keeps (branch_step program placement now symbol op is_it) (
+              next_keeps (test program placement now op) λ holds _.
+                one_keeps holds (jumps op.c) (made λ _. still (refl, refl) (refl, inl refl)))
+        step_keeps Kind.Incoming is_it =
+            subst⁻¹ Keeps (incoming_step program placement now symbol op is_it) (
+              next_keeps (computed program placement now symbol op) λ it is_found. made λ _.
+                with_word _ it (still (refl, refl) (refl, inl refl)) (result.holds it is_found))
+        step_keeps _ is_it =
+            subst⁻¹ Keeps (computing_step program placement now symbol op (rw is_it)) (
+              next_keeps (computed program placement now symbol op) λ it is_found. if_so _ (
+                made λ _.
+                  with_word _ it (still (refl, refl) (refl, inl refl)) (result.holds it is_found)))
+
+      pub stays_marked : After (move program placement now symbol) AreMarked
+      stays_marked =
+          by_test now.gives_up
+            (λ does. rw (gives_up program placement now symbol does) (gives_up_marked.keeps _ refl))
+            λ goes_on. elim (move_is_step program placement now symbol goes_on) [
+              | inl halted ↦ rw halted tt
+              | inr (does, _) ↦ (step_keeps (op_at program now.position) _ refl).keeps _ does
+            ]
+
+    pub slides_marked : {now later : State}
+        → Slides program placement symbol now later
+        → AreMarked now
+        → AreMarked later
+    slides_marked stays marked = marked
+    slides_marked {now} (steps moves rest) marked =
+        slides_marked rest ((rw moves at (stays_marked now marked)) λ _. 0)
+
+-- ## Only what the program mentions
+
+mod _ (program : Program) where
+  abbrev pub IsNamed : (object : ℕ) → Type 0
+  IsNamed object = mentions program object ≡ true
+
+  abbrev pub AreNamed : State → Type 0
+  AreNamed = AreMarked IsNamed
+
+  mod _ (placement : Placement) (symbol : ℕ → ℕ) where
+    frames_are_named : (index : ℕ)
+        → (op_at program index).kind ≡ Kind.Frame
+        → placement.is_hidden (op_at program index).c ≡ true
+        → IsNamed (op_at program index).c
+    frames_are_named index frame _ =
+        any_at (is_frame_of (op_at program index).c) program.ops index _
+          (listed_at program index (is_inside program index λ never. cc only (never, frame)))
+          (rw frame (grind_qf only))
+
+    pub starts_named : (base : ℕ) (words : List ℕ) (junk : Junk)
+        → AreNamed ((meaning program placement).enter base words junk)
+    starts_named = starts_marked IsNamed program placement symbol frames_are_named
+
+    pub value_is_named : (now : State)
+        → AreNamed now
+        → (index : ℕ) → IfFound IsNamed (value program placement now index)
+    value_is_named = value_bears IsNamed program placement symbol frames_are_named
+
+    pub stays_named :
+        (now : State) → AreNamed now → After (move program placement now symbol) AreNamed
+    stays_named = stays_marked IsNamed program placement symbol frames_are_named
+
+    pub slides_named : {now later : State}
+        → Slides program placement symbol now later
+        → AreNamed now
+        → AreNamed later
+    slides_named = slides_marked IsNamed program placement symbol frames_are_named

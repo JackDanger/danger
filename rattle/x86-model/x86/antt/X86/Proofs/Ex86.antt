@@ -1,0 +1,989 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Memory and the reference simulate each other. The reference cannot buffer an MFENCE, so it owes
+-- that event, and those buffered behind it, until the fence leaves. It owes what was buffered at
+-- the start until the agent first steps.
+use X86.Base.Address.{
+  Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, PAddr, byteAfter, newBytes, oldBytes,
+  overlap,
+}
+use X86.Base.Bits.{Byte}
+use X86.Base.Lts
+use X86.Base.Lts.Trace.{event, nil}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Config.Choice.Choice.{nonTemporalStoresReorder, partialForwarding, repeatedStores}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, DecidableEq, List, Option, [], eqBits, eqNat, false, inl, inr, none, refl, some, true, !◌,
+  ◌&&◌, ◌++◌, ◌==◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.Memory
+use X86.Machine.Memory.{
+  Agent, BufferEntry, BufferEntry-bytes, BufferEntry-isFence, BufferEntry-isWrite,
+  BufferEntry-passes, BufferEntry-unordered, MemEvent, Memory, eqAgent, x86Memory,
+}
+use X86.Machine.Memory.BufferEntry.{fence, write}
+use X86.Machine.Memory.BufferedFence.{endString, mfence, sfence}
+use X86.Machine.Memory.Fence.{buffered, lfence}
+use X86.Machine.Memory.MemEvent.{fence, load}
+use X86.Machine.Memory.RmwKind.{implicit, lock}
+use X86.Machine.Memory.StoreKind.{nonTemporal, plain, string}
+use X86.Proofs.Basics.{
+  and_left, and_right, beq_false_of_ne, beq_self, by_cases, eq_of_beq, foldl_append, get_set_other,
+  get_set_same,
+}
+use X86.Proofs.Bytes.{Contents-get_write, drained_empty, empty_drained, seenBy_eq}
+use X86.Std.List
+use X86.Std.Option
+use X86.Theory.Ex86
+use X86.Theory.Ex86.{
+  BufferEntry-event, Bytes-outside, Ex86, Ex86Entry, Ex86Entry-bytes, Ex86Entry-event,
+  Ex86Entry-passes, Ex86Follows, MemEvent-foreign, MemEvent-immediate, MemEvent-within,
+  Memory-buffered, eventsOf, ex86Memory,
+}
+use X86.Theory.Ex86.Ex86Entry.{endString, nonTemporal, sfence, string, write}
+use X86.Theory.Theorems
+use std.Bool.{false≢true}
+use std.List.{append-nil, append_assoc, map-append}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+abbrev pub History : Type 0 → Type 0
+History π = List (Agent π × MemEvent)
+
+abbrev pub Queues : Type 0 → Type 0
+Queues π = Table (Agent π) (List BufferEntry)
+
+abbrev Owed : Type 0 → Type 0
+Owed π = Table (Agent π) (List MemEvent)
+
+abbrev mfenceEvent : MemEvent
+mfenceEvent = fence (buffered mfence)
+
+abbrev mfenceEntry : BufferEntry
+mfenceEntry = fence mfence
+
+write_append :
+    (t : Contents) (x y : Bytes) → Contents-write t (x ++ y) ≡ Contents-write (Contents-write t x) y
+unfolding Contents-write
+write_append t x y = foldl_append _ t x y
+
+filter_map : {α β : Type 0} (f : α → β) (g : β → Bool) (xs : List α)
+    → List.filter g (List.map f xs) ≡ List.map f (List.filter (λ x. g (f x)) xs)
+filter_map f g [] = refl
+filter_map f g (x ∷ xs) =
+    by_cases (g (f x)) (λ c. rw c (ap (f x ∷◌) (filter_map f g xs))) λ c. rw c (filter_map f g xs)
+
+stays_behind : (p : Profile) (e : BufferEntry) → BufferEntry-passes p e mfenceEntry ≡ false
+unfolding BufferEntry-passes BufferEntry-unordered
+stays_behind p (write _ _) = refl
+stays_behind p (fence sfence) = refl
+stays_behind p (fence mfence) = refl
+stays_behind p (fence endString) = refl
+
+lags : (x : Ex86Entry) → MemEvent-immediate (Ex86Entry-event x) ≡ false
+unfolding MemEvent-immediate Ex86Entry-event
+lags sfence = refl
+lags _ = refl
+
+entry_inj : (x y : Ex86Entry) → Ex86Entry-event x ≡ Ex86Entry-event y → x ≡ y
+unfolding Ex86Entry-event
+entry_inj (write _) (write _) h = cc
+entry_inj (nonTemporal _) (nonTemporal _) h = cc
+entry_inj (string _) (string _) h = cc
+entry_inj sfence sfence h = refl
+entry_inj endString endString h = refl
+entry_inj _ _ h = absurd cc
+
+no_mfence : {A : Type 0} (x : Ex86Entry) → Ex86Entry-event x ≡ mfenceEvent → A
+unfolding Ex86Entry-event
+no_mfence sfence h = absurd cc
+no_mfence _ h = absurd cc
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ where
+  pub by_agent : {P : Agent π → Type 0} (i : Agent π)
+      → P i
+      → ((j : Agent π) → (j == i) ≡ false → P j)
+      → (j : Agent π) → P j
+  by_agent {P} i same other j =
+      by_cases (j == i) (λ h. subst P (sym (eq_of_beq j i h)) same) (other j)
+
+  pub set_get :
+      {α : Type 0} (t : Table (Agent π) α) (i : Agent π) → Table.set t i (Table.get t i) ≡ t
+  set_get t i = Table.ext _ _ (by_agent i (get_set_same t i _) λ j c. get_set_other t i j _ c)
+
+  pub set_set : {α : Type 0} (t : Table (Agent π) α) (i : Agent π) (a b : α)
+      → Table.set (Table.set t i a) i b ≡ Table.set t i b
+  set_set t i a b = Table.ext _ _ (
+      by_agent i (get_set_same _ i b ∙ sym (get_set_same t i b))
+        λ j c. get_set_other _ i j b c ∙ get_set_other t i j a c ∙ sym (get_set_other t i j b c))
+
+  pub eventsOf_same :
+      (i : Agent π) (x : MemEvent) (h : History π) → eventsOf i ((i, x) ∷ h) ≡ x ∷ eventsOf i h
+  unfolding eventsOf
+  eventsOf_same i x h = rw (beq_self i)
+
+  pub eventsOf_other : (i j : Agent π) (x : MemEvent) (h : History π)
+      → (j == i) ≡ false
+      → eventsOf j ((i, x) ∷ h) ≡ eventsOf j h
+  unfolding eventsOf
+  eventsOf_other i j x h c =
+      rw (beq_false_of_ne i j λ e. false≢true (sym c ∙ subst (λ k. (k == i) ≡ true) e (beq_self i)))
+
+  abbrev prompt : History π → History π
+  prompt = List.filter λ x. MemEvent-immediate x.1
+
+abbrev pub cut : {π : Type 0} (shared : PAddr → Bool) → History π → History π
+cut shared = List.filterMap λ x. Option.map (λ e. (x.0, e)) (MemEvent-within shared x.1)
+
+-- A load through `q` may give these bytes.
+pub record Sees (shared : PAddr → Bool) (c : Contents) (q : List BufferEntry) (bytes : Bytes)
+    : Type 0 where
+  pub free : List.any q (BufferEntry-isFence mfence) ≡ false
+  pub get : (y : PAddr × Byte)
+      → y ∈ bytes
+      → shared y.0 ≡ true
+      → Table.get (List.foldl Contents-write c (List.map BufferEntry-bytes q)) y.0 ≡ y.1
+
+holds_mem : (t : Contents) {y : PAddr × Byte} {bytes : Bytes}
+    → y ∈ bytes
+    → Contents-holds t bytes ≡ true
+    → Table.get t y.0 ≡ y.1
+unfolding Contents-holds
+holds_mem t ◌∈◌.head h = eq_of_beq _ _ (and_left _ _ h)
+holds_mem t (◌∈◌.tail m) h = holds_mem t m (and_right _ _ h)
+
+pub Sees-served :
+    (shared : PAddr → Bool) {π : Type 0} ⦃eqπ : DecidableEq π⦄ {p : Profile} {m : Memory π}
+    {i : Agent π} {bytes : Bytes} {t : Memory π}
+    → Memory.Serve p m i (load bytes) t
+    → Sees shared m.contents (Table.get m.buffer i) bytes
+unfolding Memory.canLoad Memory.fenced Memory.pending
+Sees-served shared {m} {i} (Memory.Serve.load bytes ready current) = record {
+  free = grind_qf;
+  get = λ y k _. holds_mem _ k (subst (λ t. Contents-holds t bytes ≡ true) (seenBy_eq m i) current);
+}
+
+module _ (p : Profile) (shared : PAddr → Bool) where
+  abbrev events : List BufferEntry → List MemEvent
+  events q = List.filterMap (λ x. MemEvent-within shared x) (List.map BufferEntry-event q)
+
+  abbrev only : Bytes → Bytes
+  only = List.filter λ x. shared x.0
+
+  record Agree (t u : Contents) : Type 0 where
+    get : (a : PAddr) → shared a ≡ true → Table.get t a ≡ Table.get u a
+
+  differs : (a b : PAddr) → shared a ≡ true → shared b ≡ false → (a == b) ≡ false
+  differs a b h k = beq_false_of_ne a b λ e. false≢true (sym k ∙ ap shared (sym e) ∙ h)
+
+  written_cut : (a : PAddr)
+      → shared a ≡ true
+      → (bytes : Bytes) (b : Byte) → byteAfter a b (only bytes) ≡ byteAfter a b bytes
+  unfolding byteAfter
+  written_cut a h [] b = refl
+  written_cut a h (x ∷ bytes) b =
+      by_cases (shared x.0) (λ c. rw c (written_cut a h bytes _))
+        λ c. rw (c, differs a x.0 h c) (written_cut a h bytes b)
+
+  written_apart : (a : PAddr)
+      → shared a ≡ true
+      → (bytes : Bytes) (b : Byte) → Bytes-outside shared bytes ≡ true
+      → byteAfter a b bytes ≡ b
+  unfolding byteAfter Bytes-outside Bytes-loc
+  written_apart a h [] b out = refl
+  written_apart a h (x ∷ bytes) b out =
+      rw (differs a x.0 h grind_qf) (written_apart a h bytes b grind_qf)
+
+  any_cut : (bytes : Bytes) (f g : PAddr → Bool)
+      → ((a : PAddr) → f a ≡ false → g a ≡ false)
+      → List.any (Bytes-loc bytes) f ≡ false
+      → List.any (Bytes-loc (only bytes)) g ≡ false
+  unfolding Bytes-loc
+  any_cut [] f g k h = refl
+  any_cut (x ∷ bytes) f g k h =
+      let rest = any_cut bytes f g k grind_qf in
+      by_cases (shared x.0) (λ c. rw c (rw (k x.0 grind_qf) rest)) λ c. rw c rest
+
+  overlap_cut : (b : Bool) (x y : Bytes)
+      → (b && ! overlap (Bytes-loc x) (Bytes-loc y)) ≡ true
+      → (! overlap (Bytes-loc (only x)) (Bytes-loc (only y))) ≡ true
+  unfolding overlap
+  overlap_cut b x y h =
+      ap !◌ (any_cut x (List.contains (Bytes-loc y)) _ (λ a. any_cut y _ _ λ _ k. k) grind_qf)
+
+  module _ {t u : Contents} (h : Agree t u) where
+    Agree-write : (bytes : Bytes) → Agree (Contents-write t (only bytes)) (Contents-write u bytes)
+    Agree-write bytes = record {
+      get = λ a s.
+          Contents-get_write t _ a
+          ∙ written_cut a s bytes _
+          ∙ ap (λ b. byteAfter a b bytes) (h.get a s)
+          ∙ sym (Contents-get_write u bytes a);
+    }
+
+    Agree-skip :
+        (bytes : Bytes) → Bytes-outside shared bytes ≡ true → Agree t (Contents-write u bytes)
+    Agree-skip bytes out = record {
+      get = λ a s. h.get a s ∙ sym (Contents-get_write u bytes a ∙ written_apart a s bytes _ out);
+    }
+
+    Agree-holds :
+        (bytes : Bytes) → Contents-holds u bytes ≡ true → Contents-holds t (only bytes) ≡ true
+    unfolding Contents-holds
+    Agree-holds [] k = refl
+    Agree-holds (x ∷ bytes) k =
+        let rest = Agree-holds bytes (and_right _ _ k) in
+        by_cases (shared x.0)
+          (λ c. rw c (rw (h.get x.0 c, and_left (Table.get u x.0 == x.1) _ k) rest)) λ c. rw c rest
+
+    Agree-sees : (bytes : Bytes)
+        → ((y : PAddr × Byte) → y ∈ bytes → shared y.0 ≡ true → Table.get u y.0 ≡ y.1)
+        → Contents-holds t (only bytes) ≡ true
+    unfolding Contents-holds
+    Agree-sees [] k = refl
+    Agree-sees (x ∷ bytes) k =
+        let rest = Agree-sees bytes λ y m. k y (◌∈◌.tail m) in
+        by_cases (shared x.0) (λ c. rw c (rw (h.get x.0 c, k x ◌∈◌.head c, beq_self x.1) rest))
+          λ c. rw c rest
+
+  data Image : BufferEntry → Ex86Entry → Type 0 where
+    wrote : {bytes : Bytes} → Image (write plain bytes) (write (only bytes))
+    streamed : {bytes : Bytes} → Image (write nonTemporal bytes) (nonTemporal (only bytes))
+    strung : {bytes : Bytes} → Image (write string bytes) (string (only bytes))
+    marked : Image (fence sfence) sfence
+    ended : Image (fence endString) endString
+
+  Image-total : (e : BufferEntry) → (mfenceEntry ≡ e) ⊎ ((x : Ex86Entry) × Image e x)
+  Image-total (write plain _) = inr (_, wrote)
+  Image-total (write nonTemporal _) = inr (_, streamed)
+  Image-total (write string _) = inr (_, strung)
+  Image-total (fence sfence) = inr (_, marked)
+  Image-total (fence mfence) = inl refl
+  Image-total (fence endString) = inr (_, ended)
+
+  Image-event : {e : BufferEntry} {x : Ex86Entry}
+      → Image e x
+      → MemEvent-within shared (BufferEntry-event e) ≡ some (Ex86Entry-event x)
+  unfolding MemEvent-within BufferEntry-event Ex86Entry-event
+  Image-event marked = refl
+  Image-event _ = refl
+
+  Image-write : {e : BufferEntry} {x : Ex86Entry}
+      → Image e x
+      → {t u : Contents} → Agree t u
+      → Agree (Contents-write t (Ex86Entry-bytes x)) (Contents-write u (BufferEntry-bytes e))
+  unfolding Ex86Entry-bytes BufferEntry-bytes
+  Image-write marked h = Agree-write h []
+  Image-write ended h = Agree-write h []
+  Image-write _ h = Agree-write h _
+
+  Image-passes : {e : BufferEntry} {x : Ex86Entry}
+      → Image e x
+      → {o : BufferEntry} {y : Ex86Entry} → Image o y
+      → BufferEntry-passes p e o ≡ true
+      → Ex86Entry-passes p x y ≡ true
+  unfolding BufferEntry-passes BufferEntry-unordered BufferEntry-bytes Ex86Entry-passes
+      Ex86Entry-bytes
+  Image-passes marked _ ok = ok
+  Image-passes _ marked ok = ok
+  Image-passes streamed ended ok = overlap_cut _ _ [] ok
+  Image-passes streamed _ ok = overlap_cut _ _ _ ok
+  Image-passes ended streamed ok = overlap_cut _ [] _ ok
+  Image-passes _ streamed ok = overlap_cut _ _ _ ok
+  Image-passes strung strung ok = rw (and_left (Profile.allows p _) _ ok) (overlap_cut _ _ _ ok)
+  Image-passes _ _ ok = ok
+
+  Image-blocks :
+      {e : BufferEntry} {x : Ex86Entry} → Image e x → BufferEntry-passes p mfenceEntry e ≡ false
+  unfolding BufferEntry-passes BufferEntry-unordered
+  Image-blocks marked = refl
+  Image-blocks _ = refl
+
+  -- A buffer, the buffer that stands for it, and the events still owed.
+  data Tracks : List BufferEntry → List Ex86Entry → List MemEvent → Type 0 where
+    empty : Tracks [] [] []
+    held :
+        {e : BufferEntry} {x : Ex86Entry} {q : List BufferEntry} {b : List Ex86Entry}
+        {o : List MemEvent}
+        → Image e x
+        → Tracks q b o
+        → Tracks (e ∷ q) (x ∷ b) o
+    fenced : {q : List BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+        → Tracks q b o
+        → Tracks (mfenceEntry ∷ q) [] (mfenceEvent ∷ (List.map Ex86Entry-event b ++ o))
+
+  -- How the reference answers when `e` leaves and `q` remains.
+  data Left (q : List BufferEntry) : BufferEntry → List Ex86Entry → List MemEvent → Type 0 where
+    held : {e : BufferEntry} {x : Ex86Entry} (b c : List Ex86Entry) {o : List MemEvent}
+        → Image e x
+        → List.all b (Ex86Entry-passes p x) ≡ true
+        → Tracks q (b ++ c) o
+        → Left q e (b ++ x ∷ c) o
+    fenced : {b : List Ex86Entry} {o : List MemEvent}
+        → Tracks q b o
+        → Left q mfenceEntry [] (mfenceEvent ∷ (List.map Ex86Entry-event b ++ o))
+
+  -- The same once the reference has buffered what it can.
+  record Lags (q : List BufferEntry) (b : List Ex86Entry) (o : List MemEvent) : Type 0 where
+    more : List Ex86Entry
+    rest : List MemEvent
+    tracks : Tracks q (b ++ more) rest
+    owes : o ≡ List.map Ex86Entry-event more ++ rest
+
+  Tracks-events : {q : List BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+      → Tracks q b o
+      → List.map Ex86Entry-event b ++ o ≡ events q
+  unfolding MemEvent-within BufferEntry-event
+  Tracks-events empty = refl
+  Tracks-events (held y h) = rw (Image-event y, Tracks-events h)
+  Tracks-events (fenced h) = ap (mfenceEvent ∷◌) (Tracks-events h)
+
+  Tracks-start : (q : List BufferEntry) → (b : List Ex86Entry) × (o : List MemEvent) × Tracks q b o
+  Tracks-start [] = ([], [], empty)
+  Tracks-start (e ∷ q) = elim (Image-total e) [
+    | inl z ↦ rw (← z) (_, _, fenced (Tracks-start q).2)
+    | inr z ↦ (_, _, held z.1 (Tracks-start q).2)
+  ]
+
+  Lags-of-events : (q : List BufferEntry) (b : List Ex86Entry) (o : List MemEvent)
+      → List.map Ex86Entry-event b ++ o ≡ events q
+      → Lags q b o
+  unfolding MemEvent-within BufferEntry-event
+  Lags-of-events q [] o e =
+      let z = Tracks-start q in
+      record { more = z.0; rest = z.1; tracks = z.2; owes = e ∙ sym (Tracks-events z.2) }
+  Lags-of-events [] (_ ∷ _) o e = absurd cc
+  Lags-of-events (y ∷ q) (x ∷ b) o e = elim (Image-total y) [
+    | inl z ↦
+        let k : Ex86Entry-event x ∷ (List.map Ex86Entry-event b ++ o) ≡ mfenceEvent ∷ events q =
+          rw (← z) at e in
+        no_mfence x (cc k)
+    | inr z ↦
+        let k : Ex86Entry-event x ∷ (List.map Ex86Entry-event b ++ o)
+            ≡ Ex86Entry-event z.0 ∷ events q =
+          rw (Image-event z.1) at e in
+        let l = Lags-of-events q b o (cc k) in
+        record {
+          more = l.more;
+          rest = l.rest;
+          tracks = held (subst (Image y) (entry_inj z.0 x (cc k)) z.1) l.tracks;
+          owes = l.owes;
+        }
+  ]
+
+  Tracks-empty : {b : List Ex86Entry} {o : List MemEvent} → Tracks [] b o → (b ≡ []) × (o ≡ [])
+  Tracks-empty empty = (refl, refl)
+
+  Tracks-addFence : {q : List BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+      → Tracks q b o
+      → Tracks (q ++ [ mfenceEntry ]) b (o ++ [ mfenceEvent ])
+  Tracks-addFence empty = fenced empty
+  Tracks-addFence (held y h) = held y (Tracks-addFence h)
+  Tracks-addFence (fenced h) = rw append_assoc (fenced (Tracks-addFence h))
+
+  Tracks-add : {e : BufferEntry} {x : Ex86Entry}
+      → Image e x
+      → {q : List BufferEntry} {b : List Ex86Entry} {o : List MemEvent} → Tracks q b o
+      → ((o ≡ []) × Tracks (q ++ [ e ]) (b ++ [ x ]) o)
+        ⊎ Tracks (q ++ [ e ]) b (o ++ [ Ex86Entry-event x ])
+  Tracks-add image empty = inl (refl, held image empty)
+  Tracks-add image (held y h) = elim (Tracks-add image h) [
+    | inl z ↦ inl (z.0, held y z.1)
+    | inr z ↦ inr (held y z)
+  ]
+  Tracks-add {x} image (fenced {b} {o} h) = elim (Tracks-add image h) [
+    | inl z ↦
+        let e : List.map Ex86Entry-event (b ++ [ x ]) ++ o
+            ≡ (List.map Ex86Entry-event b ++ o) ++ [ Ex86Entry-event x ] =
+          rw (z.0, append-nil, append-nil, map-append) in
+        inr (subst (Tracks _ []) (ap (mfenceEvent ∷◌) e) (fenced z.1))
+    | inr z ↦ inr (rw append_assoc (fenced z))
+  ]
+
+  Tracks-unfenced : {q : List BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+      → Tracks q b o
+      → List.any q (BufferEntry-isFence mfence) ≡ false
+      → {t u : Contents} → Agree t u
+      → (o ≡ [])
+        × Agree
+            (Contents-write t (List.flatMap Ex86Entry-bytes b))
+            (List.foldl Contents-write u (List.map BufferEntry-bytes q))
+  Tracks-unfenced empty free mem = unfold Contents-write in (refl, mem)
+  Tracks-unfenced (held y h) free mem =
+      rw write_append (Tracks-unfenced h grind_qf (Image-write y mem))
+  Tracks-unfenced (fenced h) free mem = unfold BufferEntry-isFence in absurd (false≢true (sym free))
+
+  Left-held : {f : BufferEntry} {z : Ex86Entry}
+      → Image f z
+      → {q : List BufferEntry} {e : BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+      → Left q e b o
+      → BufferEntry-passes p e f ≡ true
+      → Left (f ∷ q) e (z ∷ b) o
+  Left-held y (held b c x r h) ok = held (_ ∷ b) c x (rw (Image-passes x y ok) r) (held y h)
+  Left-held y (fenced h) ok = absurd (false≢true (sym (Image-blocks y) ∙ ok))
+
+  Tracks-leave :
+      (older : List BufferEntry) (e : BufferEntry) (newer : List BufferEntry) {b : List Ex86Entry}
+      {o : List MemEvent}
+      → Tracks (older ++ e ∷ newer) b o
+      → List.all older (BufferEntry-passes p e) ≡ true
+      → Left (older ++ newer) e b o
+  Tracks-leave [] _ _ (held x h) ready = held [] _ x refl h
+  Tracks-leave [] _ _ (fenced h) ready = fenced h
+  Tracks-leave (_ ∷ older) e newer (held y h) ready =
+      Left-held y (Tracks-leave older e newer h (and_right _ _ ready)) (and_left _ _ ready)
+  Tracks-leave (_ ∷ older) e newer (fenced h) ready =
+      absurd (false≢true (sym (stays_behind p e) ∙ and_left _ _ ready))
+
+  module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ where
+    record Sim (Q : Queues π) (B : Table (Agent π) (List Ex86Entry)) (O : Owed π) : Type 0 where
+      get : (i : Agent π) → Lags (Table.get Q i) (Table.get B i) (Table.get O i)
+
+    module _ {Q : Queues π} {B : Table (Agent π) (List Ex86Entry)} {O : Owed π} (h : Sim Q B O)
+        (i : Agent π) {q : List BufferEntry} where
+      Sim-set : {b : List Ex86Entry} {o : List MemEvent}
+          → Tracks q b o
+          → Sim (Table.set Q i q) (Table.set B i b) (Table.set O i o)
+      Sim-set {b} {o} k =
+          let lag : Lags q b o = record {
+            more = [];
+            rest = o;
+            tracks = rw append-nil k;
+            owes = refl;
+          } in
+          record {
+            get =
+                by_agent i (rw (get_set_same Q i q, get_set_same B i b, get_set_same O i o) lag)
+                  λ j c.
+                    rw (get_set_other Q i j q c, get_set_other B i j b c, get_set_other O i j o c)
+                      (h.get j);
+          }
+
+      Sim-buffer : {b : List Ex86Entry}
+          → Tracks q b (Table.get O i)
+          → Sim (Table.set Q i q) (Table.set B i b) O
+      Sim-buffer k = subst (Sim _ _) (set_get O i) (Sim-set k)
+
+      Sim-owe : {o : List MemEvent}
+          → Tracks q (Table.get B i) o
+          → Sim (Table.set Q i q) B (Table.set O i o)
+      Sim-owe {o} k = subst (λ X. Sim _ X (Table.set O i o)) (set_get B i) (Sim-set k)
+
+    module _ (final : Memory π) where
+      -- From `s`, the reference pays what it owes and serves `seen`.
+      record Finishes (s : Ex86 π) (owed : Owed π) (seen : History π) : Type 0 where
+        k : History π
+        last : Ex86 π
+        late : Agent π → List MemEvent
+        done : (i : Agent π)
+            → List.map Ex86Entry-event (Table.get last.buffer i) ++ late i
+              ≡ events (Table.get final.buffer i)
+        trace : Lts.Trace (ex86Memory p) s k last
+        mem : Agree last.contents final.contents
+        each : (i : Agent π) → eventsOf i k ++ late i ≡ Table.get owed i ++ eventsOf i seen
+        all : prompt k ≡ prompt seen
+
+      module _ (owed : Owed π) {seen : History π} (i : Agent π) (x : MemEvent) {s : Ex86 π} where
+        now : {s' : Ex86 π}
+            → Ex86.Serve s i x s'
+            → Table.get owed i ≡ []
+            → Finishes s' owed seen
+            → Finishes s owed ((i, x) ∷ seen)
+        now step paid f = record {
+          k = (i, x) ∷ f.k;
+          last = f.last;
+          late = f.late;
+          done = f.done;
+          trace = event step f.trace;
+          mem = f.mem;
+          each =
+              by_agent i (rw (eventsOf_same i x f.k, eventsOf_same i x seen, f.each i, paid))
+                λ j c. rw (eventsOf_other i j x f.k c, eventsOf_other i j x seen c) (f.each j);
+          all = by_cases (MemEvent-immediate x) (λ c. rw c (ap ((i, x) ∷◌) f.all)) λ c. rw c f.all;
+        }
+
+        later :
+            MemEvent-immediate x ≡ false
+            → Finishes s (Table.set owed i (Table.get owed i ++ [ x ])) seen
+            → Finishes s owed ((i, x) ∷ seen)
+        later c f = record {
+          k = f.k;
+          last = f.last;
+          late = f.late;
+          done = f.done;
+          trace = f.trace;
+          mem = f.mem;
+          each =
+              by_agent i (f.each i ∙ rw (get_set_same owed i, eventsOf_same i x seen, append_assoc))
+                λ j d. f.each j ∙ rw (get_set_other owed i j _ d, eventsOf_other i j x seen d);
+          all = rw c f.all;
+        }
+
+        pay : (o : List MemEvent) {s' : Ex86 π}
+            → Ex86.Serve s i x s'
+            → MemEvent-immediate x ≡ false
+            → Finishes s' (Table.set owed i o) seen
+            → Finishes s (Table.set owed i (x ∷ o)) seen
+        pay o step c f = record {
+          k = (i, x) ∷ f.k;
+          last = f.last;
+          late = f.late;
+          done = f.done;
+          trace = event step f.trace;
+          mem = f.mem;
+          each =
+              by_agent i
+                (rw (eventsOf_same i x f.k, f.each i, get_set_same owed i o,
+                  get_set_same owed i (x ∷ o)))
+                λ j d. rw (eventsOf_other i j x f.k d, f.each j, get_set_other owed i j o d,
+                  get_set_other owed i j (x ∷ o) d);
+          all = rw c f.all;
+        }
+
+      refill :
+          (owed : Owed π) {seen : History π} (i : Agent π) (o : List MemEvent) (b : List Ex86Entry)
+          (s : Ex86 π)
+          → Finishes
+              (record s { buffer = Table.set s.buffer i (Table.get s.buffer i ++ b) })
+              (Table.set owed i o)
+              seen
+          → Finishes s (Table.set owed i (List.map Ex86Entry-event b ++ o)) seen
+      refill owed i o [] s f = rw (append-nil, set_get s.buffer i) at f
+      refill owed i o (y ∷ b) s f =
+          pay owed i _ _ (Ex86.Serve.enqueue y) (lags y)
+            (refill owed i o b _ (rw (get_set_same s.buffer i, set_set s.buffer i, append_assoc) f))
+
+      silently : {s s' : Ex86 π} {owed : Owed π} {seen : History π} {i : Agent π}
+          → Ex86.Internal p s i s'
+          → Finishes s' owed seen
+          → Finishes s owed seen
+      silently step f = record {
+        k = f.k;
+        last = f.last;
+        late = f.late;
+        done = f.done;
+        trace = Lts.Trace.silent step f.trace;
+        mem = f.mem;
+        each = f.each;
+        all = f.all;
+      }
+
+      -- What the rest of a run gives, from these contents and buffers.
+      pub record Rest (c : Contents) (Q : Queues π) (seen : History π) : Type 0 where
+        run : (s : Ex86 π) (owed : Owed π)
+            → Agree s.contents c
+            → Sim Q s.buffer owed
+            → Finishes s owed seen
+
+      pub Rest-nil : Rest final.contents final.buffer []
+      Rest-nil = record {
+        run = λ s owed mem h. record {
+          k = [];
+          last = s;
+          late = Table.get owed;
+          done = λ i.
+              rw ((h.get i).owes, ← append_assoc, ← map-append) (Tracks-events (h.get i).tracks);
+          trace = nil;
+          mem = mem;
+          each = λ i. unfold eventsOf in sym (append-nil _);
+          all = refl;
+        };
+      }
+
+      pub Rest-follows : (m : Memory π) (h : History π)
+          → Rest m.contents m.buffer (cut shared h)
+          → Ex86Follows p shared m final h
+      unfolding Table.get Table.ofFn Memory-buffered
+      Rest-follows m h rest s owed trails =
+          let f =
+            rest.run s (Table.ofFn owed) (record { get = trails.0 })
+              (record { get = λ i. Lags-of-events _ _ _ (trails.1 i) }) in
+          (f.k, f.last, f.late, f.trace, (f.mem.get, f.done), f.each, f.all)
+
+      module _ {c : Contents} {Q : Queues π} {seen : History π} where
+        pub Rest-skip : (bytes : Bytes)
+            → Bytes-outside shared bytes ≡ true
+            → Rest (Contents-write c bytes) Q seen
+            → Rest c Q seen
+        Rest-skip bytes out rest = record {
+          run = λ s owed mem h. rest.run s owed (Agree-skip mem bytes out) h;
+        }
+
+        caught : (i : Agent π)
+            → ((s : Ex86 π) (owed : Owed π)
+                → Agree s.contents c
+                → Sim Q s.buffer owed
+                → Tracks (Table.get Q i) (Table.get s.buffer i) (Table.get owed i)
+                → Finishes s owed seen)
+            → Rest c Q seen
+        caught i rest = record {
+          run = λ s owed mem h.
+              let lag = h.get i in
+              subst (λ O. Finishes s O seen) (ap (Table.set owed i) (sym lag.owes) ∙ set_get owed i)
+                (refill owed i lag.rest lag.more s (
+                  rest _ _ mem (rw (set_get Q i) at (Sim-set h i lag.tracks))
+                    (rw (get_set_same s.buffer i, get_set_same owed i) lag.tracks)));
+        }
+
+      module _ {c : Contents} {Q : Queues π} {seen : History π} (i : Agent π) where
+        pub Rest-enqueue : (e : BufferEntry)
+            → Rest c (Table.set Q i (Table.get Q i ++ [ e ])) seen
+            → Rest c Q (cut shared [ (i, BufferEntry-event e) ] ++ seen)
+        Rest-enqueue e rest = elim (Image-total e) [
+          | inl z ↦
+              rw (← z)
+                unfold MemEvent-within BufferEntry-event MemEvent-immediate in
+                  caught i λ s owed mem h k.
+                    later owed i _ refl
+                      (rest.run s _ mem (rw (← z) (Sim-owe h i (Tracks-addFence k))))
+          | inr z ↦ rw (Image-event z.1) (
+              caught i λ s owed mem h k. elim (Tracks-add z.1 k) [
+                | inl y ↦
+                    now owed i _ (Ex86.Serve.enqueue z.0) y.0
+                      (rest.run _ owed mem (Sim-buffer h i y.1))
+                | inr y ↦ later owed i _ (lags z.0) (rest.run s _ mem (Sim-owe h i y))
+              ])
+        ]
+
+        pub Rest-load : {bytes : Bytes}
+            → Sees shared c (Table.get Q i) bytes
+            → Rest c Q seen
+            → Rest c Q (cut shared [ (i, load bytes) ] ++ seen)
+        unfolding MemEvent-within
+        Rest-load {bytes} sees rest = caught i λ s owed mem h k.
+            let view = Tracks-unfenced k sees.free mem in
+            now owed i _ (Ex86.Serve.load _ (Agree-sees view.1 bytes sees.get)) view.0
+              (rest.run s owed mem h)
+
+        pub Rest-lfence :
+            List.any (Table.get Q i) (BufferEntry-isFence mfence) ≡ false
+            → Rest c Q seen
+            → Rest c Q ((i, fence lfence) ∷ seen)
+        Rest-lfence free rest = caught i λ s owed mem h k.
+            now owed i _ Ex86.Serve.lfence (Tracks-unfenced k free mem).0 (rest.run s owed mem h)
+
+        module _ (s : Ex86 π) (owed : Owed π) (mem : Agree s.contents c) (h : Sim Q s.buffer owed)
+            {q : List BufferEntry} where
+          repeated : {e : BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+              → Left q e b o
+              → Table.get s.buffer i ≡ b
+              → Profile.allows p repeatedStores ≡ true
+              → BufferEntry-isWrite string e ≡ true
+              → Rest (Contents-write c (BufferEntry-bytes e)) Q seen
+              → Finishes s owed seen
+          unfolding BufferEntry-isWrite BufferEntry-bytes
+          repeated (held b d strung r _) hb allowed kind rest =
+              silently (Ex86.Internal.repeatStore b _ d hb r allowed)
+                (rest.run _ owed (Agree-write mem _) h)
+          repeated (held _ _ _ _ _) hb allowed kind rest = absurd (false≢true kind)
+          repeated (fenced _) hb allowed kind rest = absurd (false≢true kind)
+
+          dequeued : {e : BufferEntry} {b : List Ex86Entry} {o : List MemEvent}
+              → Left q e b o
+              → Table.get s.buffer i ≡ b
+              → Table.get owed i ≡ o
+              → Rest (Contents-write c (BufferEntry-bytes e)) (Table.set Q i q) seen
+              → Finishes s owed seen
+          dequeued (held {x} b d image r l) hb ho rest =
+              silently (Ex86.Internal.propagate b x d hb r)
+                (rest.run _ owed (Image-write image mem) (Sim-buffer h i (rw ho l)))
+          dequeued (fenced {b} {o} l) hb ho rest =
+              subst (λ O. Finishes s O seen) (ap (Table.set owed i) (sym ho) ∙ set_get owed i)
+                (pay owed i _ _ (Ex86.Serve.mfence hb) (unfold MemEvent-immediate in refl) (
+                  refill owed i o b s (
+                    rest.run _ _ (unfold Contents-write BufferEntry-bytes in mem)
+                      (Sim-set h i (rw hb l)))))
+
+      module _ (Q : Queues π) (m : Memory π) (i : Agent π) where
+        pub Rest-internal : {t : Memory π} {seen : History π} (q : List BufferEntry)
+            → Memory.Internal p m i t
+            → Table.get Q i ≡ Table.get m.buffer i ++ q
+            → Rest t.contents (Table.set Q i (Table.get t.buffer i ++ q)) seen
+            → Rest m.contents Q seen
+        unfolding Memory.setBuffer Memory.land Memory.overwrite
+        Rest-internal q (Memory.Internal.propagate older e newer queue ready) more rest =
+            caught i λ s owed mem h k.
+              dequeued i s owed mem h
+                (Tracks-leave older e (newer ++ q) (rw (more, queue, append_assoc) at k) ready) refl
+                refl (rw (get_set_same m.buffer i, append_assoc) at rest)
+        Rest-internal q (Memory.Internal.repeatStore older e newer queue ready allowed kind) more
+              rest =
+            caught i λ s owed mem h k.
+              repeated i s owed mem h
+                (Tracks-leave older e (newer ++ q) (rw (more, queue, append_assoc) at k) ready) refl
+                allowed kind (rw (← more, set_get Q i) at rest)
+
+        module _ (same : Table.get m.buffer i ≡ Table.get Q i) where
+          kept : {c : Contents} {seen : History π}
+              → Rest c (Table.set Q i (Table.get m.buffer i)) seen
+              → Rest c Q seen
+          kept rest = rw (same, set_get Q i) at rest
+
+          emptied : {b : List Ex86Entry} {o : List MemEvent}
+              → Memory.drained m i ≡ true
+              → Tracks (Table.get Q i) b o
+              → (b ≡ []) × (o ≡ [])
+          emptied d k = Tracks-empty (rw (← same, drained_empty m i d) at k)
+
+          pub Rest-serve : {q : Profile} {x : MemEvent} {t : Memory π} {seen : History π}
+              → Memory.Serve q m i x t
+              → Bytes-outside shared (MemEvent-foreign x) ≡ true
+              → Rest t.contents (Table.set Q i (Table.get t.buffer i)) seen
+              → Rest m.contents Q (cut shared [ (i, x) ] ++ seen)
+          unfolding MemEvent-within MemEvent-foreign Memory.noteWrites Memory.setPrefetched
+              Memory.enqueue Memory.setBuffer Memory.land Memory.overwrite Memory.addPrefetched
+              Memory.canRmw Memory.fenced BufferEntry-event
+          Rest-serve (Memory.Serve.load bytes ready current) out rest =
+              Rest-load i (rw same at (Sees-served shared (Memory.Serve.load bytes ready current)))
+                (kept rest)
+          Rest-serve (Memory.Serve.store kind bytes) out rest =
+              Rest-enqueue i (write kind bytes) (rw (get_set_same m.buffer i, same) at rest)
+          Rest-serve (Memory.Serve.buffered k) out rest =
+              Rest-enqueue i (fence k) (rw (get_set_same m.buffer i, same) at rest)
+          Rest-serve (Memory.Serve.rmw lock changes ready current) out rest =
+              let old : only (oldBytes changes)
+                  ≡ oldBytes (List.filter (λ c. shared c.addr) changes) =
+                unfold oldBytes in filter_map _ _ changes in
+              let new : only (newBytes changes)
+                  ≡ newBytes (List.filter (λ c. shared c.addr) changes) =
+                unfold newBytes in filter_map _ _ changes in
+              caught i λ s owed mem h k.
+                let found =
+                  subst (λ y. Contents-holds s.contents y ≡ true) old (Agree-holds mem _ current) in
+                now owed i _ (Ex86.Serve.rmw _ (emptied ready k).0 found) (emptied ready k).1
+                  ((kept rest).run _ owed (rw new at (Agree-write mem (newBytes changes))) h)
+          Rest-serve (Memory.Serve.rmw implicit _ _ _) out rest = Rest-skip _ out (kept rest)
+          Rest-serve (Memory.Serve.lfence ready) out rest =
+              Rest-lfence i (rw same at ready) (kept rest)
+          Rest-serve (Memory.Serve.drain ready) out rest = caught i λ s owed mem h k.
+              now owed i _ (Ex86.Serve.drain (emptied ready k).0) (emptied ready k).1
+                ((kept rest).run s owed mem h)
+          Rest-serve (Memory.Serve.walkUpdate _ _ _) out rest = Rest-skip _ out (kept rest)
+          Rest-serve _ out rest = kept rest
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (shared : PAddr → Bool) where
+  served : {m : Memory π} {i : Agent π} {x : MemEvent} {t : Memory π}
+      → Memory.Serve p m i x t
+      → Table.set m.buffer i (Table.get t.buffer i) ≡ t.buffer
+  unfolding Memory.noteWrites Memory.setPrefetched Memory.enqueue Memory.setBuffer Memory.land
+      Memory.overwrite Memory.addPrefetched Memory.dropRewritten Memory.afterFetch
+  served {m} {i} (Memory.Serve.store _ _) = rw (get_set_same m.buffer i)
+  served {m} {i} (Memory.Serve.buffered _) = rw (get_set_same m.buffer i)
+  served {m} {i} _ = set_get m.buffer i
+
+  moved : {m : Memory π} {i : Agent π} {t : Memory π}
+      → Memory.Internal p m i t
+      → Table.set m.buffer i (Table.get t.buffer i) ≡ t.buffer
+  unfolding Memory.setBuffer Memory.land Memory.overwrite
+  moved {m} {i} (Memory.Internal.propagate _ _ _ _ _) = rw (get_set_same m.buffer i)
+  moved {m} {i} _ = set_get m.buffer i
+
+  cut_cons : (x : Agent π × MemEvent) (h : History π) (y : Option MemEvent)
+      → MemEvent-within shared x.1 ≡ y
+      → cut shared (x ∷ h) ≡ cut shared [ x ] ++ cut shared h
+  cut_cons x h none e = rw e
+  cut_cons x h (some _) e = rw e
+
+  Rest-trace : {m : Memory π} {h : History π} {t : Memory π}
+      → Lts.Trace (x86Memory p) m h t
+      → List.all h (λ x. Bytes-outside shared (MemEvent-foreign x.1)) ≡ true
+      → Rest p shared t m.contents m.buffer (cut shared h)
+  Rest-trace nil out = Rest-nil p shared _
+  Rest-trace {m} (event {i} {e} {h} step rest) out = rw (cut_cons (i, e) h _ refl) (
+      Rest-serve p shared _ m.buffer m i refl step (and_left _ _ out)
+        (rw (served step) (Rest-trace rest (and_right _ _ out))))
+  Rest-trace {m} (Lts.Trace.silent {i} step rest) out =
+      Rest-internal p shared _ m.buffer m i [] step (sym (append-nil _))
+        (rw (append-nil, moved step) (Rest-trace rest out))
+
+-- The other direction.
+
+abbrev entry : Ex86Entry → BufferEntry
+entry (write bytes) = write plain bytes
+entry (nonTemporal bytes) = write nonTemporal bytes
+entry (string bytes) = write string bytes
+entry sfence = fence sfence
+entry endString = fence endString
+
+entry_events : (b : List Ex86Entry)
+    → List.map BufferEntry-event (List.map entry b) ≡ List.map Ex86Entry-event b
+unfolding BufferEntry-event Ex86Entry-event
+entry_events [] = refl
+entry_events (sfence ∷ b) = rw (entry_events b)
+entry_events (_ ∷ b) = rw (entry_events b)
+
+event_inj : (x y : BufferEntry) → BufferEntry-event x ≡ BufferEntry-event y → x ≡ y
+unfolding BufferEntry-event
+event_inj (write _ _) (write _ _) h = cc
+event_inj (fence _) (fence _) h = cc
+event_inj _ _ h = absurd cc
+
+events_inj :
+    (x y : List BufferEntry) → List.map BufferEntry-event x ≡ List.map BufferEntry-event y → x ≡ y
+events_inj [] [] h = refl
+events_inj (x ∷ xs) (y ∷ ys) h = rw (event_inj x y cc, events_inj xs ys cc)
+events_inj _ _ h = absurd cc
+
+entry_bytes : (y : Ex86Entry) → BufferEntry-bytes (entry y) ≡ Ex86Entry-bytes y
+unfolding BufferEntry-bytes Ex86Entry-bytes
+entry_bytes sfence = refl
+entry_bytes _ = refl
+
+unfenced : (b : List Ex86Entry) → List.any (List.map entry b) (BufferEntry-isFence mfence) ≡ false
+unfolding BufferEntry-isFence
+unfenced [] = refl
+unfenced (sfence ∷ b) = unfenced b
+unfenced (_ ∷ b) = unfenced b
+
+write_all : (b : List Ex86Entry) (t : Contents)
+    → List.foldl Contents-write t (List.map BufferEntry-bytes (List.map entry b))
+      ≡ Contents-write t (List.flatMap Ex86Entry-bytes b)
+write_all [] t = unfold Contents-write in refl
+write_all (y ∷ b) t = write_all b _ ∙ rw (entry_bytes y) (sym (write_append t _ _))
+
+module _ (π : Type 0) ⦃eqπ : DecidableEq π⦄ (p : Profile)
+    (mixes : Profile.allows p partialForwarding ≡ true)
+    (streams : Profile.allows p nonTemporalStoresReorder ≡ true) where
+  entry_passes : (y z : Ex86Entry)
+      → Ex86Entry-passes p y z ≡ true
+      → BufferEntry-passes p (entry y) (entry z) ≡ true
+  unfolding Ex86Entry-passes Ex86Entry-bytes BufferEntry-passes BufferEntry-unordered
+      BufferEntry-bytes
+  entry_passes sfence _ h = h
+  entry_passes _ sfence h = h
+  entry_passes (nonTemporal _) _ h = rw streams h
+  entry_passes _ (nonTemporal _) h = rw streams h
+  entry_passes _ _ h = h
+
+  entry_passes_all : (y : Ex86Entry) (b : List Ex86Entry)
+      → List.all b (Ex86Entry-passes p y) ≡ true
+      → List.all (List.map entry b) (BufferEntry-passes p (entry y)) ≡ true
+  entry_passes_all y [] h = refl
+  entry_passes_all y (z ∷ b) h =
+      rw (entry_passes y z (and_left _ _ h)) (entry_passes_all y b (and_right _ _ h))
+
+  record Same (c : Contents) (Q : Queues π) (s : Ex86 π) : Type 0 where
+    mem : c ≡ s.contents
+    queues : (i : Agent π) → Table.get Q i ≡ List.map entry (Table.get s.buffer i)
+
+  abbrev Reaches : Memory π → History π → Ex86 π → Type 0
+  Reaches m h s = (t : Memory π) × Lts.Trace (x86Memory p) m h t × Same t.contents t.buffer s
+
+  module _ (m : Memory π) {s : Ex86 π} (same : Same m.contents m.buffer s) (i : Agent π) where
+    Same-set : {c c' : Contents} (q : List BufferEntry) (b : List Ex86Entry)
+        → c ≡ c'
+        → q ≡ List.map entry b
+        → Same c
+            (Table.set m.buffer i q)
+            (record { contents = c'; buffer = Table.set s.buffer i b })
+    Same-set q b mem queue = record {
+      mem = mem;
+      queues = by_agent i (rw (get_set_same m.buffer i q, get_set_same s.buffer i b) queue) λ j c.
+          rw (get_set_other m.buffer i j q c, get_set_other s.buffer i j b c) (same.queues j);
+    }
+
+    Same-enqueue : (y : Ex86Entry)
+        → Same m.contents
+            (Table.set m.buffer i (Table.get m.buffer i ++ [ entry y ]))
+            (record s { buffer = Table.set s.buffer i (Table.get s.buffer i ++ [ y ]) })
+    Same-enqueue y = Same-set _ _ same.mem (rw (same.queues i, map-append))
+
+    free : Memory.fenced m i ≡ false
+    unfolding Memory.fenced
+    free = rw (same.queues i) (unfenced _)
+
+    drained : Table.get s.buffer i ≡ [] → Memory.drained m i ≡ true
+    drained e = empty_drained m i (same.queues i ∙ ap (List.map entry) e)
+
+    module _ {h : History π} {u : Ex86 π} where
+      next : {x : MemEvent} {t : Memory π}
+          → Memory.Serve p m i x t
+          → Reaches t h u
+          → Reaches m ((i, x) ∷ h) u
+      next step r = (r.0, event step r.1, r.2)
+
+      covers_internal : {s' : Ex86 π}
+          → Ex86.Internal p s i s'
+          → ((t : Memory π) → Same t.contents t.buffer s' → Reaches t h u)
+          → Reaches m h u
+      unfolding Memory.setBuffer Memory.land Memory.overwrite
+      covers_internal (Ex86.Internal.propagate older y newer buffer ready) ih =
+          let q = List.map entry older ++ List.map entry newer in
+          let r =
+            ih
+              (Memory.setBuffer
+                (Memory.land m (Memory.Agent-isProcessor i) (BufferEntry-bytes (entry y))) i q)
+              (Same-set q _ (rw (same.mem, entry_bytes y)) (rw map-append)) in
+          let step : Memory.Internal p m i _ =
+            Memory.Internal.propagate (List.map entry older) (entry y) (List.map entry newer)
+              (rw (same.queues i, buffer, map-append)) (entry_passes_all y older ready) in
+          (r.0, Lts.Trace.silent step r.1, r.2)
+      covers_internal (Ex86.Internal.repeatStore older y newer buffer ready allowed) ih =
+          let r =
+            ih (Memory.land m (Memory.Agent-isProcessor i) (BufferEntry-bytes (entry (string y))))
+              (record { mem = unfold BufferEntry-bytes in rw same.mem; queues = same.queues }) in
+          let step : Memory.Internal p m i _ =
+            Memory.Internal.repeatStore (List.map entry older) (entry (string y))
+              (List.map entry newer) (rw (same.queues i, buffer, map-append))
+              (entry_passes_all (string y) older ready) allowed
+              unfold BufferEntry-isWrite in refl in
+          (r.0, Lts.Trace.silent step r.1, r.2)
+
+      covers_serve : {x : MemEvent} {s' : Ex86 π}
+          → Ex86.Serve s i x s'
+          → ((t : Memory π) → Same t.contents t.buffer s' → Reaches t h u)
+          → Reaches m ((i, x) ∷ h) u
+      unfolding Memory.noteWrites Memory.setPrefetched Memory.enqueue Memory.setBuffer Memory.land
+          Memory.overwrite Memory.canRmw Memory.canLoad Memory.pending Ex86Entry-event
+      covers_serve (Ex86.Serve.load bytes current) ih =
+          next
+            (Memory.Serve.load bytes (rw (free, mixes))
+              (rw (seenBy_eq m i, same.queues i, write_all, same.mem) current))
+            (ih m same)
+      covers_serve (Ex86.Serve.enqueue sfence) ih =
+          next (Memory.Serve.buffered _) (ih _ (Same-enqueue sfence))
+      covers_serve (Ex86.Serve.enqueue endString) ih =
+          next (Memory.Serve.buffered _) (ih _ (Same-enqueue endString))
+      covers_serve (Ex86.Serve.enqueue y) ih = next (Memory.Serve.store _ _) (ih _ (Same-enqueue y))
+      covers_serve (Ex86.Serve.rmw changes e current) ih =
+          next (Memory.Serve.rmw lock changes (drained e) (rw same.mem current))
+            (ih _ (record { mem = rw same.mem; queues = same.queues }))
+      covers_serve (Ex86.Serve.mfence e) ih =
+          let t = Memory.enqueue m i mfenceEntry in
+          let back : Table.set t.buffer i [] ≡ m.buffer =
+            set_set m.buffer i _ []
+            ∙ ap (Table.set m.buffer i) (sym (drained_empty m i (drained e)))
+            ∙ set_get m.buffer i in
+          let r =
+            ih
+              (Memory.setBuffer
+                (Memory.land t (Memory.Agent-isProcessor i) (BufferEntry-bytes mfenceEntry)) i [])
+              unfold Contents-write BufferEntry-bytes in rw back same in
+          let step : Memory.Internal p t i _ =
+            Memory.Internal.propagate [] mfenceEntry []
+              (get_set_same m.buffer i _ ∙ rw (drained_empty m i (drained e))) refl in
+          next (Memory.Serve.buffered _) (r.0, Lts.Trace.silent step r.1, r.2)
+      covers_serve (Ex86.Serve.drain e) ih = next (Memory.Serve.drain (drained e)) (ih m same)
+      covers_serve Ex86.Serve.lfence ih = next (Memory.Serve.lfence free) (ih m same)
+
+  covers : {s : Ex86 π} {h : History π} {u : Ex86 π}
+      → Lts.Trace (ex86Memory p) s h u
+      → (m : Memory π) → Same m.contents m.buffer s
+      → Reaches m h u
+  covers nil m same = (m, nil, same)
+  covers (Lts.Trace.silent step rest) m same = covers_internal m same _ step (covers rest)
+  covers (event step rest) m same = covers_serve m same _ step (covers rest)
+
+pub memoryIsEx86 : Theorems.MemoryIsEx86
+unfolding Memory-buffered
+memoryIsEx86 π eq p m h =
+    (λ u shared trace out.
+        Rest-follows p shared ⦃eqπ = eq⦄ u m h (Rest-trace ⦃eqπ = eq⦄ p shared trace out),
+      λ s t mixes streams start trace.
+        let r = covers π ⦃eqπ = eq⦄ p mixes streams trace m (record {
+          mem = start.0;
+          queues = λ i. events_inj _ _ (start.1 i ∙ sym (entry_events _));
+        }) in
+        (r.0, r.1, (r.2.mem, λ i. rw (r.2.queues i) (entry_events _))))

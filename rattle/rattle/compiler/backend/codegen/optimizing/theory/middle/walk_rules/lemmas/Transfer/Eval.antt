@@ -1,0 +1,252 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- eval.rt computes on 64-bit words and then takes the low bits. These equations bring that back to
+-- the operation at the width.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.types use BinOp, UnOp
+from Rattle.walk_rules.specs.Lemmas.Arith use P, P_pos
+from Rattle.walk_rules.specs.Lemmas.Bits use bits'
+from Rattle.walk_rules.specs.Lemmas.Signs use
+    extend-neg, extend_pos, half, half_twice, to_neg, to_pos
+from Rattle.walk_rules.specs.Lemmas.Transfer.Clear use flip
+from Rattle.walk_rules.specs.Lemmas.Turns use or_rotate
+from Rattle.walk_rules.specs.Words use at, low
+from RattleIntegers.Integer use floor_div, magnitude, neg_ℤ, negsuc, pos, ℤ, ◌/ℤ◌ as quot_z
+from RattleLemmas.Bits use count_leading_zeros, count_trailing_zeros
+from RattleLemmas.Integers use extent
+from RattleLemmas.Proofs.Bits.Counting use count_leading_zeros_size, count_leading_zeros_unique
+from RattleLemmas.Proofs.Bits.Masks use bit_and-lt-two-pow
+from RattleLemmas.Proofs.Integers use extent-floor_div
+from RattleLemmas.Proofs.Widths use FitsSigned-to_ℤ
+from RattleLemmas.Widths use FitsSigned, Width, bits, of_ℤ, to_ℤ, w64
+from RattleLemmas.Words use sign_extend, truncate
+from native.Bits use bit_or-lt-two-pow, bit_or-mod-two-pow, bit_xor-lt-two-pow, two-pow-le-two-pow
+from native.Decide use dec_lt
+from native.Nat use
+    div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, div-lt_self, le_of_lt, mod-eq_of_lt, mod-lt,
+    mul-le-mul_left, mul-lt-mul_of_pos_right, pow-suc
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- word::sign_extend
+
+-- a number extended to a wider width reads as it did
+pub reads_extended :
+    (w v : Width) (a : ℕ) → bits w ≤ bits v → a < 2 ^ bits w → to_ℤ v (sign_extend w v a) ≡ to_ℤ w a
+reads_extended w v a wider word =
+    let order = two-pow-le-two-pow _ _ wider in
+    let twice_w = half_twice w in
+    let twice_v = half_twice v in
+    elim (dec_lt a (half w)) [
+      | yes clear ↦ rw (extend_pos w v a clear, to_pos w a clear) (to_pos v a omega)
+      | no set ↦
+          let large : half w ≤ a = omega in
+          rw (extend-neg w v a large word order, to_neg w a large)
+            (to_neg v (2 ^ bits v - 2 ^ bits w + a) omega ∙ ap negsuc omega)
+    ]
+
+-- the low bits of word::unsigned
+pub low_unsigned : (s : Size) (z : ℤ) → extent z < P s → low s (of_ℤ w64 z) ≡ of_ℤ (size s) z
+low_unsigned Size.S32 (pos n) fits = mod-eq_of_lt fits
+low_unsigned Size.S64 (pos n) fits = mod-eq_of_lt fits
+low_unsigned Size.S32 (negsuc n) fits = omega
+low_unsigned Size.S64 (negsuc n) fits = omega
+
+-- ---- bin
+pub eval_sub :
+    (s : Size) (a b : ℕ) → b < P s → low s ((a + 2 ^ 64 - b) % 2 ^ 64) ≡ bin BinOp.Sub (size s) a b
+unfolding bin
+eval_sub Size.S32 a b fits = omega
+eval_sub Size.S64 a b fits = omega
+
+pub eval_mul_high :
+    (s : Size) (a b : ℕ) → a < P s → b < P s → low s (a * b / P s) ≡ bin BinOp.MulHigh (size s) a b
+unfolding bin
+eval_mul_high s a b p q =
+    let pos' = P_pos s in
+    mod-eq_of_lt (
+      (div-lt_iff_lt-mul pos').1
+        (omega (mul-le-mul_left a (le_of_lt q), mul-lt-mul_of_pos_right p pos')))
+
+pub eval_sar : (s : Size) (a b : ℕ)
+    → a < P s
+    → low s (of_ℤ w64 (floor_div (to_ℤ (size s) a) (2 ^ (b % bits (size s)))))
+      ≡ bin BinOp.Sar (size s) a b
+unfolding bin
+eval_sar s a b fits =
+    let z = to_ℤ (size s) a in
+    let power = 2 ^ (b % bits (size s)) in
+    low_unsigned s (floor_div z power)
+      (omega (extent-floor_div z power, (FitsSigned-to_ℤ (size s) a).fits, half_twice (size s)))
+
+-- ---- un
+pub eval_not : (s : Size) (a : ℕ) → a < P s → low s (flip a) ≡ un UnOp.Not (size s) a
+unfolding un
+eval_not Size.S32 a fits = omega
+eval_not Size.S64 a fits = omega
+
+pub leading_of_word :
+    (k a : ℕ) → k ≤ 64 → a < 2 ^ k → count_leading_zeros 64 a ≡ 64 - k + count_leading_zeros k a
+leading_of_word k a small fits =
+    let (m, sum, under, least) = count_leading_zeros_size k a fits in
+    sym (count_leading_zeros_unique 64 a (64 - k + count_leading_zeros k a) m omega under least)
+
+-- the count ends at the lowest set bit, however many digits lie above it
+pub trailing_wider :
+    (k n a : ℕ) → k ≤ n → 0 < a → a < 2 ^ k → count_trailing_zeros n a ≡ count_trailing_zeros k a
+unfolding count_trailing_zeros
+trailing_wider zero n a wider positive fits = absurd omega
+trailing_wider (suc k) zero a wider positive fits = absurd omega
+trailing_wider (suc k) (suc n) a wider positive fits = elim (dec_lt (a % 2) 1) [
+  | yes even ↦ rw (trailing_wider k n (a / 2) omega omega (omega (pow-suc 2 k)))
+  | no odd ↦ let last : a % 2 ≡ 1 = omega in rw last
+]
+
+-- ---- the signed arms of div
+mag-neg : (r : ℕ) → extent (neg_ℤ (pos r)) ≡ r - 1
+mag-neg zero = refl
+mag-neg (suc r) = omega
+
+-- a quotient fits where the dividend does, but for the least number over -1
+pub quotient_fits :
+    (n : ℕ) (x y : ℤ) → extent x < n → (y ≡ negsuc 0 → magnitude x < n) → extent (quot_z x y) < n
+quotient_fits n (pos a) (pos b) fits room = omega (div-le_self a b)
+quotient_fits n (pos a) (negsuc b) fits room = omega (mag-neg (a / suc b), div-le_self a (suc b))
+quotient_fits n (negsuc a) (pos b) fits room = omega (mag-neg (suc a / b), div-le_self (suc a) b)
+quotient_fits n (negsuc a) (negsuc zero) fits room = omega (room refl)
+quotient_fits n (negsuc a) (negsuc (suc b)) fits room =
+    omega (div-lt_self {n = suc a} {k = suc (suc b)} omega omega)
+
+-- ---- the rest of bin
+-- a word of a size read as a number fits a word, and so does what a shift right leaves
+pub sfits_word : (s : Size) (z : ℤ) → FitsSigned (size s) z → FitsSigned w64 z
+sfits_word Size.S32 z f = record { fits = omega f.fits }
+sfits_word Size.S64 z f = f
+
+pub sfits_shr : (z : ℤ) (d : ℕ) → FitsSigned w64 z → FitsSigned w64 (floor_div z d)
+sfits_shr z d f = record { fits = omega (extent-floor_div z d, f.fits) }
+
+pub bits_pos : (s : Size) → 0 < bits (size s)
+bits_pos Size.S32 = omega
+bits_pos Size.S64 = omega
+
+small_count : (s : Size) (c : ℕ) → c < bits (size s) → c < P s
+small_count Size.S32 c small = omega
+small_count Size.S64 c small = omega
+
+low_word : (s : Size) (x : ℕ) → low s (x % 2 ^ 64) ≡ x % P s
+low_word Size.S32 x = omega
+low_word Size.S64 x = omega
+
+pub eval_add : (s : Size) (a b : ℕ) → low s ((a + b) % 2 ^ 64) ≡ bin BinOp.Add (size s) a b
+unfolding bin
+eval_add s a b = low_word s (a + b)
+
+pub eval_mul : (s : Size) (a b : ℕ) → low s (a * b % 2 ^ 64) ≡ bin BinOp.Mul (size s) a b
+unfolding bin
+eval_mul s a b = low_word s (a * b)
+
+pub eval_and :
+    (s : Size) (a b : ℕ) → a < P s → b < P s → low s (bit_and a b) ≡ bin BinOp.And (size s) a b
+unfolding bin
+eval_and s a b p q = mod-eq_of_lt (bit_and-lt-two-pow (bits (size s)) a b p q)
+
+pub eval_or :
+    (s : Size) (a b : ℕ) → a < P s → b < P s → low s (bit_or a b) ≡ bin BinOp.Or (size s) a b
+unfolding bin
+eval_or s a b p q = mod-eq_of_lt (bit_or-lt-two-pow (bits (size s)) a b p q)
+
+pub eval_xor :
+    (s : Size) (a b : ℕ) → a < P s → b < P s → low s (bit_xor a b) ≡ bin BinOp.Xor (size s) a b
+unfolding bin
+eval_xor s a b p q = mod-eq_of_lt (bit_xor-lt-two-pow (bits (size s)) a b p q)
+
+pub eval_shl : (s : Size) (a b c : ℕ)
+    → c ≡ b % bits (size s)
+    → low s (a * 2 ^ c % 2 ^ 64) ≡ bin BinOp.Shl (size s) a b
+unfolding bin
+eval_shl s a b c count = rw (← count) (low_word s (a * 2 ^ c))
+
+pub eval_Shr : (s : Size) (a b c : ℕ)
+    → c ≡ b % bits (size s)
+    → a < P s
+    → low s (a / 2 ^ c) ≡ bin BinOp.Shr (size s) a b
+unfolding bin
+eval_Shr s a b c count fits = rw (← count) (mod-eq_of_lt (omega (div-le_self a (2 ^ c))))
+
+pub size-bits : (s : Size) → bits (size s) ≤ 64
+size-bits Size.S32 = omega
+size-bits Size.S64 = omega
+
+wide_low : (s : Size) (p a : ℕ) → p ≤ P s → low s (2 ^ 64 - p + a) ≡ low s (P s - p + a)
+wide_low Size.S32 p a less = omega
+wide_low Size.S64 p a less = refl
+
+-- the low bits of a word extended to 64 bits are those of the word extended to the size
+pub wide_extend : (f : Width) (s : Size) (a : ℕ)
+    → bits f ≤ bits (size s)
+    → a < 2 ^ bits f
+    → low s (sign_extend f w64 a) ≡ truncate (size s) (sign_extend f (size s) a)
+wide_extend f s a wider word =
+    let twice_f = half_twice f in
+    let order = two-pow-le-two-pow _ _ wider in
+    let to_word = two-pow-le-two-pow _ _ (size-bits s) in
+    elim (dec_lt a (half f)) [
+      | yes clear ↦ rw (extend_pos f w64 a clear, extend_pos f (size s) a clear) refl
+      | no set ↦
+          let large : half f ≤ a = omega in
+          let to_word' : 2 ^ bits f ≤ 2 ^ bits w64 = omega in
+          rw (extend-neg f w64 a large word to_word', extend-neg f (size s) a large word order)
+            (wide_low s (2 ^ bits f) a omega)
+    ]
+
+-- a count of a shift is small
+pub count_small : (s : Size) (b c : ℕ) → c ≡ b % bits (size s) → c < 64
+count_small s b c count = rw count (omega (mod-lt b (bits_pos s), size-bits s))
+
+-- a rotate by no bits
+pub eval_rol_zero :
+    (s : Size) (a b : ℕ) → 0 ≡ b % bits (size s) → a < P s → low s a ≡ bin BinOp.Rol (size s) a b
+unfolding bin
+eval_rol_zero s a b count fits =
+    let all : bits (size s) - 0 ≡ bits (size s) = omega in
+    let nothing : a / 2 ^ (bits (size s) - 0) ≡ 0 = rw all (div-eq_of_lt fits) in
+    let same : a * 2 ^ 0 ≡ a = omega in
+    let plus : a + 0 ≡ a = omega in rw (← count, same, nothing, plus) refl
+
+-- a rotate by a count that is not 0
+pub eval_rol : (s : Size) (a b c : ℕ)
+    → c ≡ b % bits (size s)
+    → 0 < c
+    → a < P s
+    → low s (bit_or (a * 2 ^ c % 2 ^ 64) (a / 2 ^ (bits (size s) - c))) ≡ bin BinOp.Rol (size s) a b
+unfolding bin
+eval_rol s a b c count nonzero fits =
+    let n = bits (size s) in
+    let r = n - c in
+    let small : c < n = rw count (mod-lt b (bits_pos s)) in
+    let pow_pos' = P_pos s in
+    let left = a * 2 ^ c % P s in
+    let right = a / 2 ^ r in
+    let left_word : left < P s = mod-lt (a * 2 ^ c) pow_pos' in
+    let right_word : right < P s = omega (div-le_self a (2 ^ r)) in
+    let spread : low s (bit_or (a * 2 ^ c % 2 ^ 64) right) ≡ bit_or left right =
+      bit_or-mod-two-pow n (a * 2 ^ c % 2 ^ 64) right
+      ∙ ap₂ bit_or (low_word s (a * 2 ^ c)) (mod-eq_of_lt right_word) in
+    let keep_a : low s a ≡ a = mod-eq_of_lt fits in
+    let keep_c : low s c ≡ c = mod-eq_of_lt (omega (small_count s c small)) in
+    let keep_r : low s r ≡ r = mod-eq_of_lt (omega (small_count s r omega)) in
+    let shl_is : at s BinOp.Shl a c ≡ left = rw (keep_a, keep_c, mod-eq_of_lt small) refl in
+    let r_small : r < n = omega in
+    let shr_is : at s BinOp.Shr a r ≡ right = rw (keep_a, keep_r, mod-eq_of_lt r_small) refl in
+    let or_is : at s BinOp.Or left right ≡ bit_or left right =
+      rw (mod-eq_of_lt left_word, mod-eq_of_lt right_word) refl in
+    let sum : c + r ≡ bits' s = omega in
+    let rotate = or_rotate s a c r sum nonzero omega in
+    let rol_is : at s BinOp.Rol a c ≡ bin BinOp.Rol (size s) a b =
+      rw (keep_a, keep_c, mod-eq_of_lt small, count) refl in
+    spread ∙ sym or_is ∙ rw (← shl_is, ← shr_is) rotate ∙ rol_is

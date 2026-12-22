@@ -1,0 +1,208 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A fixed pool of threads that run parallel loops.
+//!
+//! `pool.map(inputs, f)` is a parallel `inputs.iter().map(f).collect()`. The closure may borrow
+//! from the caller's stack and may call `map` itself.
+//!
+//! A loop is cut into chunks (`chunk`, `task`), which threads claim through one counter
+//! (`indices`). Its caller starts on it at once, and idle workers may join it at any time
+//! (`workers`, `queue`). When every chunk is claimed, the caller sleeps until they finish, and a
+//! spare worker takes its place. If it helped other loops itself, its stack would have no bound.
+//!
+//! The same workers run jobs that wait for one another (`agenda`). `snapshot` serves only the proofs.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.pool.specs.Map use Accepts, Maps };
+ghost { from Rattle.pool.specs.Waiting use MayWait };
+ghost { from RattleLemmas.Quantifiers use All };
+
+mod agenda;
+mod chunk;
+mod indices;
+mod queue;
+mod snapshot;
+mod task;
+mod workers;
+
+pub use agenda::Agenda;
+use agenda::Shared;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
+use std::thread::JoinHandle;
+use workers::Workers;
+
+pub struct Pool {
+    workers: Workers,
+    is_brief: AtomicBool,
+}
+
+/// Dismisses the workers.
+impl Drop for Pool {
+    #[partial]
+    fn drop(&mut self)
+        total_if { MayWait this-call.lock_limit }
+        panics_only_if { ⊥ };
+}
+
+/// The threads that a pool has started. Without this, they exit in their own time.
+pub struct Started {
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for Started {
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { ⊥ };
+}
+
+impl Started {
+    pub fn new() -> Self {
+        Started {
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Pool {
+    /// The caller of `map` is one of the `threads`, so `Pool::new(1)` uses no other.
+    #[partial]
+    #[never_panics]
+    pub fn new(threads: usize) -> Self {
+        Pool::noting(threads, &Started::new())
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn noting(threads: usize, started: &Started) -> Self {
+        Pool {
+            workers: Workers::start(threads.saturating_sub(1), &mut *started.threads.lock()),
+            is_brief: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts more workers, unless there are this many threads already. They join what is running.
+    #[partial]
+    #[never_panics]
+    pub fn grow(&self, threads: usize, started: &Started) {
+        self.workers
+            .grow(threads.saturating_sub(1), &mut *started.threads.lock());
+    }
+
+    pub fn threads(&self) -> usize {
+        self.workers.len().saturating_add(1)
+    }
+
+    /// For a process that will exit with so little memory that the exit gives it back sooner.
+    pub fn set_brief(&self, is_brief: bool) {
+        self.is_brief.store(is_brief, Relaxed);
+    }
+
+    /// Whether it pays to give memory back before the process's exit, which does it on one thread.
+    pub fn frees_sooner(&self) -> bool {
+        self.threads() > 1 && !self.is_brief.load(Relaxed)
+    }
+
+    /// Lets the workers exit, and doesn't wait for them. A later `map` stays on its caller's thread.
+    #[partial]
+    pub fn dismiss_workers(&self)
+        total_if { MayWait this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        self.workers.dismiss();
+    }
+
+    /// For a process that is about to exit. If that pays, it waits for the workers to give their memory
+    /// back side by side.
+    #[partial]
+    #[never_panics]
+    pub fn end(self, started: Started) {
+        if !self.frees_sooner() {
+            return std::mem::forget((self, started));
+        }
+        let Started { threads } = started;
+        drop(self);
+
+        // This thread may keep some of their blocks.
+        std::alloc::release_kept();
+        for thread in threads.into_inner() {
+            thread.join();
+        }
+    }
+
+    /// A pool whose loops stay on the caller's thread.
+    pub fn alone(&self) -> Pool {
+        Pool {
+            workers: Workers::none(),
+            is_brief: AtomicBool::new(false),
+        }
+    }
+
+    /// Calls `f` on each input, in any order and on any thread, and returns the outputs in order.
+    ///
+    /// The caller makes some of the calls, so its stack should be as large as a worker's.
+    /// `f` mustn't panic, since [`Pool::new`] promises that its workers don't.
+    #[partial]
+    #[never_panics]
+    pub fn map<T: Send + Sync, U: Send + Drop, F: Drop + Fn<0>(&T) -> U + Send + Sync>(
+        &self,
+        inputs: &[T],
+        f: F,
+    ) -> Vec<U>
+        requires accepts { All (Accepts (record { pre = F-Fn.pre; post = F-Fn.post }) f) inputs.now }
+        requires never_panics { (call : _) (it : _) (arguments : _) → F-Fn.call-allows call it arguments panic → ⊥ }
+        ensures { Maps (record { pre = F-Fn.pre; post = F-Fn.post }) f inputs.now result }
+    {
+        let threads = self.threads().min(inputs.len());
+        if threads <= 1 {
+            return chunk::map_in_order(inputs, &f);
+        }
+
+        let chunks = chunk::split(inputs, &f, threads);
+        let outputs = task::run_all(chunks, &self.workers);
+        chunk::concat(outputs, inputs.len())
+    }
+
+    /// The same, for a closure that may panic.
+    ///
+    /// Each call starts up to [`Pool::threads`] threads of its own, so it suits long loops that don't nest. Each input
+    /// is a chunk of its own, since some may take much longer.
+    #[partial]
+    #[never_panics]
+    pub fn map_aside<T: Send + Sync, U: Send + Drop, F: Drop + Fn<0>(&T) -> U + Send + Sync>(
+        &self,
+        inputs: &[T],
+        f: F,
+    ) -> Vec<U>
+        requires { All (Accepts (record { pre = F-Fn.pre; post = F-Fn.post }) f) inputs.now }
+        ensures { Maps (record { pre = F-Fn.pre; post = F-Fn.post }) f inputs.now result }
+    {
+        let threads = self.threads().min(inputs.len());
+        if threads <= 1 {
+            return chunk::map_in_order(inputs, &f);
+        }
+
+        let chunks = chunk::split(inputs, &f, inputs.len());
+        let outputs = task::run_aside(chunks, self.workers.len());
+        chunk::concat(outputs, inputs.len())
+    }
+
+    /// Runs each job of the agenda once it is ready, on any thread, until none is ready or running.
+    /// With more than `jobs` of them, it uses fewer threads than it could.
+    #[partial]
+    pub fn work_off<A: Agenda>(&self, agenda: A, jobs: usize) -> A
+        requires ready { (call : _) (it : _) → A-Agenda.ready-allows call it panic → ⊥ }
+        requires take { (call : _) (it : _) → A-Agenda.take-allows call it panic → ⊥ }
+        requires run { (call : _) (job : _) (pool : _) → A-Agenda.run-allows call job pool panic → ⊥ }
+        requires finish { (call : _) (it : _) (done : _) → A-Agenda.finish-allows call it done panic → ⊥ }
+        panics_only_if { ⊥ }
+    {
+        let shared = Shared::new(agenda);
+        self.workers.run_agenda(&shared, jobs, self);
+        shared.into_agenda()
+    }
+}

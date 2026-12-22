@@ -1,0 +1,462 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The names that the source declares around each clause. This is trusted.
+//!
+//! A clause that doesn't bind such a name would get the prelude's item of that name, like `length` or
+//! `max`. So the prelude's is withheld there, and no form of clause has to hide it.
+//! The same goes for what an import brings.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.body.specs.Internal.Readers use HasNames };
+ghost { from Rattle.body.specs.Reading use read };
+
+use crate::data::is_description;
+use crate::stating::is_of_family;
+use crate::{Error, Located, Summaries, declared_method, described_type};
+use antt::{Import, Location};
+use base::{ItemId, ItemPath, Name, Span};
+use body::{Ranged, Variable};
+use drafts::{as_parameter, as_self, constants_named, names_an_isize, without_identity};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{HeadRef, ItemRef, KindRef, OwnerRef, ParameterRef, PartRef, TypeRef};
+
+#[derive(Drop)]
+pub struct Declared {
+    names: Vec<(Location, Vec<Name>)>,
+    /// Each function's body, with the function's names.
+    bodies: BTreeMap<ItemId, (Location, Vec<Name>)>,
+    /// Each variable, as a child of its function.
+    variables: BTreeSet<ItemId>,
+    imports: Vec<Import>,
+    /// Each level parameter, with its item.
+    levels: Vec<(Location, String)>,
+    /// Each other generic of a trait or an impl.
+    generics: Vec<Generic>,
+}
+
+#[derive(Drop)]
+struct Generic {
+    item: Location,
+    binder: String,
+    /// Its binder has the bits of a signed or a `bool` parameter, and a clause sees its value.
+    is_bits: bool,
+}
+
+impl Declared {
+    pub(crate) fn new() -> Self {
+        Declared {
+            names: Vec::new(),
+            bodies: BTreeMap::new(),
+            variables: BTreeSet::new(),
+            imports: Vec::new(),
+            levels: Vec::new(),
+            generics: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_item(&mut self, summaries: &Summaries, located: Located<'_>) {
+        let (item, file, written) = (located.item, located.file, located.syntax);
+        let mut names = Vec::new();
+        add_members(summaries, item, &mut names);
+        add_raw_generics(item, &mut names);
+
+        // A derived or inherited function has its type's or its impl's syntax.
+        if let syntax::ItemKind::Function(function) = written.kind() {
+            add_parameters(summaries, item, &mut names);
+            // A `drop`'s name stands for a body that it lacks.
+            let body = match function.body() {
+                Some(it) => Some(it.span()),
+                None if function.name().as_str() == "drop" => Some(function.name().span()),
+                None => None,
+            };
+            if let Some(span) = body {
+                self.bodies
+                    .insert(item.id(), (Location::new(file, span), names.clone()));
+            }
+        } else {
+            add_fields(item, &mut names);
+            if matches!(written.kind(), syntax::ItemKind::Const { .. }) {
+                self.bodies.insert(
+                    item.id(),
+                    (Location::new(file, written.span()), names.clone()),
+                );
+            }
+        }
+
+        let location = Location::new(file, written.span());
+        self.names.push((location, names));
+        for level in generics_of(written, true) {
+            self.levels.push((location, level));
+        }
+        if has_imports(written) {
+            self.add_generics(location, item);
+        }
+    }
+
+    fn add_generics(&mut self, location: Location, mut item: ItemRef<'_>) {
+        match item.kind() {
+            // The item of a generic associated type has its trait's or its impl's syntax.
+            _ if is_of_family(&item.kind()) => return,
+            KindRef::Trait(_) => {}
+            KindRef::Impl(it) => {
+                self.generics.push(Generic {
+                    item: location,
+                    binder: as_self(item),
+                    is_bits: false,
+                });
+                if is_description(it)
+                    && let HeadRef::Named(ty) = it.self_ty().head_ref()
+                {
+                    item = ty.item();
+                }
+            }
+            _ => return,
+        }
+
+        let (all, mut index) = (item.get().generics(), 0u32);
+        for parameter in item.parameters() {
+            if let ParameterRef::Type(name) | ParameterRef::Const(name) = parameter {
+                self.generics.push(Generic {
+                    item: location,
+                    binder: as_parameter(name, item, index),
+                    is_bits: !constants_named(all, name).is_empty() || names_an_isize(all, name),
+                });
+            }
+            index = index.saturating_add(1);
+        }
+    }
+
+    /// Takes what `add_item` gave another.
+    pub(crate) fn append_items(&mut self, other: &mut Declared) {
+        self.names.append(&mut other.names);
+        self.levels.append(&mut other.levels);
+        self.generics.append(&mut other.generics);
+        for (id, body) in std::mem::replace(&mut other.bodies, BTreeMap::new()) {
+            self.bodies.insert(id, body);
+        }
+    }
+
+    /// An import serves all of the file, module, trait or impl that it is in, and may name that one's generics.
+    pub fn add_imports(
+        &mut self,
+        file: u32,
+        parsed: &syntax::File<'_>,
+    ) -> Result<(), (Location, Error)>
+        panics_only_if { AnttMayPanic }
+    {
+        let mut pending = vec![(Span::new(0, u32::MAX), None, parsed.items())];
+        while let Some((scope, owner, items)) = pending.pop() {
+            for index in 0..items.len() {
+                let item = items.element(index);
+                if let Some(inner) = items_in(item) {
+                    pending.push((item.span(), Some(item), inner));
+                } else if let Some((text, span)) = import_text(item) {
+                    let (scope, at) = (Location::new(file, scope), Location::new(file, span));
+                    let mut import = Import::read(text, scope, at).ok_or((
+                        at,
+                        Error::UnclearImport,
+                    ))?;
+                    import.generics = self.named_by(&import, owner).map_err(|error| (at, error))?;
+                    self.add_import(import)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The levels and the binders that its arguments name. `owner` is the item that it is in.
+    fn named_by(
+        &self,
+        import: &Import,
+        owner: Option<syntax::Item<'_>>,
+    ) -> Result<Vec<String>, Error> {
+        if !may_be_imported(&import.path) {
+            return Err(Error::ImportOfProofs);
+        }
+
+        let (only_levels, mut named) = (import.terms.is_empty(), Vec::new());
+        let written = match owner {
+            Some(it) => generics_of(it, only_levels),
+            None => Vec::new(),
+        };
+        for word in &import.words {
+            if only_levels && !written.contains(word) {
+                return Err(Error::UnknownLevelInImport);
+            } else if let Some(binder) = self.binder_of(import.scope, word)? {
+                named.push(binder);
+            } else if written.contains(word) {
+                named.push(word.clone());
+            } else if self.declares(import.scope, word) {
+                return Err(Error::MemberInImport);
+            } else if self.declares(import.scope, &format!("r#{word}")) {
+                return Err(Error::RawNameInImport);
+            }
+        }
+        Ok(named)
+    }
+
+    fn binder_of(&self, item: Location, name: &str) -> Result<Option<String>, Error> {
+        for it in &self.generics {
+            if it.item == item && without_identity(&it.binder) == name {
+                return if it.is_bits {
+                    Err(Error::BitsInImport)
+                } else {
+                    Ok(Some(it.binder.clone()))
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    fn declares(&self, item: Location, name: &str) -> bool {
+        for (location, names) in &self.names {
+            if *location == item && names.contains(&Name::new(name)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An expansion's file gets the imports around the item that led to it. It has a copy of that item's own.
+    pub fn inherit_imports(
+        &mut self,
+        file: u32,
+        origin: Location,
+    ) -> Result<(), (Location, Error)> {
+        let mut copies = Vec::new();
+        for import in &self.imports {
+            if import.scope.has_start_of(&origin) && import.scope != origin {
+                copies.push(import.clone());
+            }
+        }
+
+        for mut copy in copies {
+            copy.scope = Location::new(file, Span::new(0, u32::MAX));
+            self.add_import(copy)?;
+        }
+        Ok(())
+    }
+
+    /// Each clause looks up an import's levels by name, so no inner item may declare one again.
+    fn add_import(&mut self, import: Import) -> Result<(), (Location, Error)> {
+        for (item, level) in &self.levels {
+            if import.generics.contains(level)
+                && import.scope.has_start_of(item)
+                && *item != import.scope
+            {
+                return Err((*item, Error::LevelHidesImport));
+            }
+        }
+        self.imports.push(import);
+        Ok(())
+    }
+
+    pub fn imports(&self) -> &[Import] {
+        self.imports.as_slice()
+    }
+
+    /// A variable counts throughout its function's body. A body with macros is all of another file.
+    pub fn add_variables(&mut self, function: ItemId, file: u32, body: Ranged<'_>)
+        requires { HasNames (read body) }
+    {
+        let (scope, mut names) = match self.bodies.get(&function) {
+            Some((written, _)) if written.file() == file => (*written, Vec::new()),
+            Some((_, outer)) => (Location::new(file, Span::new(0, u32::MAX)), outer.clone()),
+            None => return,
+        };
+
+        for index in 0..body.variable_count() {
+            let name = body.name(body.declared_at(Variable::from_index(index)));
+            if !name.is_empty() {
+                names.push(Name::new(name));
+                self.variables.insert(function.child(name));
+            }
+        }
+        self.names.push((scope, names));
+    }
+
+    pub(crate) fn has_variable(&self, function: ItemId, name: &str) -> bool {
+        self.variables.contains(&function.child(name))
+    }
+
+    pub fn withhold_in(self, project: &mut antt::Project) {
+        let Declared {
+            mut names,
+            imports,
+            ..
+        } = self;
+        for (_, each) in &mut names {
+            add_bare(each);
+        }
+        project.withhold(names);
+        project.import(imports);
+    }
+}
+
+/// A clause can't spell `r#move`, so its `move` mustn't mean something else.
+fn add_bare(names: &mut Vec<Name>) {
+    let mut bare = Vec::new();
+    for name in names.iter() {
+        if let Some(it) = name.as_str().strip_prefix("r#") {
+            bare.push(Name::new(it));
+        }
+    }
+    names.append(&mut bare);
+}
+
+fn items_in<'a>(item: syntax::Item<'a>) -> Option<syntax::List<'a, syntax::Item<'a>>> {
+    match item.kind() {
+        syntax::ItemKind::Module { items, .. } => items,
+        syntax::ItemKind::Trait(it) => Some(it.members()),
+        syntax::ItemKind::Impl(it) => Some(it.members()),
+        _ => None,
+    }
+}
+
+fn has_imports(item: syntax::Item<'_>) -> bool {
+    if let Some(members) = items_in(item) {
+        for index in 0..members.len() {
+            if matches!(members.element(index).kind(), syntax::ItemKind::GhostUse(_)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn generics_of(item: syntax::Item<'_>, only_levels: bool) -> Vec<String> {
+    let generics = match item.kind() {
+        syntax::ItemKind::Function(it) => it.generics(),
+        syntax::ItemKind::Struct(it) => it.generics(),
+        syntax::ItemKind::Enum(it) => it.generics(),
+        syntax::ItemKind::Trait(it) => it.generics(),
+        syntax::ItemKind::Impl(it) => it.generics(),
+        syntax::ItemKind::TypeAlias { generics, .. } => generics,
+        _ => return Vec::new(),
+    };
+
+    let mut names = Vec::new();
+    for index in 0..generics.len() {
+        let generic = generics.element(index);
+        if !only_levels || matches!(generic.kind(), syntax::GenericKind::Level) {
+            names.push(String::from(generic.name().as_str()));
+        }
+    }
+    names
+}
+
+fn import_text(item: syntax::Item<'_>) -> Option<(String, Span)> {
+    let syntax::ItemKind::GhostUse(text) = item.kind() else {
+        return None;
+    };
+    // Resolution refuses one with an attribute, unless `cfg` has taken it out.
+    if item.attributes().len() > 0 {
+        return None;
+    }
+    Some((String::from(text.as_str()), text.span()))
+}
+
+/// A contract may not depend on a crate's proofs or code.
+fn may_be_imported(module: &ItemPath) -> bool {
+    match module.names() {
+        [root, _, part, ..] if root.as_str() == "Rattle" =>
+            matches!(part.as_str(), "specs" | "types"),
+        [root, ..] => root.as_str() != "Rattle",
+        [] => false,
+    }
+}
+
+/// A function's parameters, and those of its trait's method or of what it defines.
+fn add_parameters(summaries: &Summaries, item: ItemRef<'_>, names: &mut Vec<Name>) {
+    if let KindRef::Function(function) = &item.kind() {
+        add_summarized(summaries, item.id(), names);
+        if let Some(method) = declared_method(*function) {
+            add_summarized(summaries, method, names);
+        }
+        if let Some(declared) = item.get().defines() {
+            add_summarized(summaries, declared, names);
+        }
+    }
+}
+
+/// The generic parameters that have raw names. A clause binds the other ones itself.
+fn add_raw_generics(item: ItemRef<'_>, names: &mut Vec<Name>) {
+    for parameter in &item.parameters() {
+        if let ParameterRef::Type(name) | ParameterRef::Const(name) = *parameter
+            && name.starts_with("r#")
+        {
+            names.push(Name::new(name));
+        }
+    }
+}
+
+/// The fields of a type, or of the one that an `impl Model` or `impl Owns` describes.
+fn add_fields(item: ItemRef<'_>, names: &mut Vec<Name>) {
+    let subject = match &item.kind() {
+        KindRef::Type(it) => Some(*it),
+        KindRef::Impl(it) => described_type(*it),
+        _ => None,
+    };
+
+    if let Some(ty) = &subject {
+        for variant in ty.get().variants() {
+            for field in variant.fields() {
+                names.push(Name::new(field.name()));
+            }
+        }
+    }
+}
+
+/// The ghost members of every trait that an item is, is in or names, and of those that they name.
+fn add_members(summaries: &Summaries, item: ItemRef<'_>, names: &mut Vec<Name>) {
+    let (mut rest, mut seen) = (vec![item], BTreeSet::new());
+    while let Some(next) = rest.pop() {
+        if seen.insert(next.id()) {
+            if let KindRef::Trait(_) = &next.kind() {
+                add_summarized(summaries, next.id(), names);
+            }
+            push_above(next, &mut rest);
+        }
+    }
+}
+
+/// Each trait that an item's header names, a function's owner, and a trait's generic associated types.
+fn push_above<'a>(item: ItemRef<'a>, above: &mut Vec<ItemRef<'a>>) {
+    for ty in item.types() {
+        push_trait(ty, above);
+    }
+
+    match &item.kind() {
+        KindRef::Function(it) => match &it.owner() {
+            OwnerRef::Impl(owner) => above.push(owner.item()),
+            OwnerRef::Trait(owner, _) => above.push(owner.item()),
+            _ => {}
+        },
+        KindRef::Trait(it) => {
+            for part in &it.parts() {
+                if let PartRef::Family(family) = part {
+                    above.push(family.as_trait().item());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_trait<'a>(bound: TypeRef<'a>, traits: &mut Vec<ItemRef<'a>>) {
+    if let HeadRef::Bound { of, .. } = &bound.head_ref() {
+        traits.push(of.item());
+    }
+}
+
+fn add_summarized(summaries: &Summaries, id: ItemId, names: &mut Vec<Name>) {
+    if let Some(summary) = summaries.find(id) {
+        for parameter in &summary.parameters {
+            names.push(parameter.clone());
+        }
+        for member in &summary.ghosts {
+            names.push(member.name.clone());
+        }
+    }
+}

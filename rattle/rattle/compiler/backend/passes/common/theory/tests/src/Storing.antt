@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `let x = 7; *&x` is safe, wherever the machine puts `x`.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Operations use Room, on_memory, reserve
+from RattleDenotation.Program use enter
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Bytes use Bytes, from_offset, number_bytes, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, free_stack, load, store
+from RattleLanguage.Syntax use
+    Body, Function, Ty, assign, constant, copy, deref, load, return, skip, store, with_storage, ◌⨾◌
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Byte, Pointer, Value, byte, no_provenance, uninit
+from RattleMachine.History use Access, History, collide, empty_history, learn
+from RattleMachine.Thread use at_node, new_thread
+from RattleMachine.World use World, perform_plain
+from RattleMachineTests.Run use at_root
+from RattleMemory.Memory use MemoryChoice, new_block, pointer_into, stack
+from RattleMemory.Result use Result, done
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleMirOptimizerTests.Examples use byte_type, function_of
+from RattleMirOptimizerTests.Returning use on_linux, untouched
+use RattleMirOptimizerTests.Settling
+from RattleMirOptimizerTests.Settling use HasNoThreadLocals, IfDone, IsSeven, Settles
+from RattleTrees.Proofs.Tree use node-bind, pure-bind
+from RattleTrees.Tree use node, op, pure, root
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub in_storage : Body → List (ℕ × Function)
+in_storage start = [
+  (0,
+      function_of [] [ byte_type, Ty.raw_pointer ] (
+        with_storage 1 byte_type (append start (assign 0 (load (deref (copy 1) byte_type)) ⨾ skip))
+        ⨾ return (copy 0)
+        ⨾ skip)),
+]
+
+abbrev pub storing : List (ℕ × Function)
+storing = in_storage (store (deref (copy 1) byte_type) (constant byte_type 7) ⨾ skip)
+
+at_least : (m n : ℕ) → m ≤ n → leb m n ≡ true
+at_least m n = (leb-eq-true_iff m n).1
+
+below : (m n : ℕ) → m < n → ltb m n ≡ true
+below m n = (ltb-eq-true_iff m n).1
+
+when_it_gives : {A : Type 0} (P : A → Type 0) {result : Result A} {a : A}
+    → result ≡ done a
+    → P a
+    → IfDone P result
+when_it_gives P p = subst (IfDone P) (sym p)
+
+-- The variable is at address `a`.
+mod _ (a : ℕ) where
+  abbrev then : (writes : Bool) → History → History
+  then writes history =
+      let new : Access = record {
+        location = record { block = 0; addresses = range a 1 };
+        writes = writes;
+        is_atomic = false;
+      } in
+      learn 0 (eqb (length history.accesses)) (record history {
+        accesses = history.accesses ++ [ new ];
+        messages = λ other. cond (writes && collide other new.location) [] (history.messages other);
+      })
+
+  abbrev world : (contents : ℕ → Byte) (live : Bool) → History → World
+  world contents live history = record untouched {
+    memory = [ record (new_block stack (range a 1) contents) { live = live } ];
+    history = history;
+  }
+
+  abbrev written : ℕ → Byte
+  written = overwrite (range a 1) (number_bytes little_endian 1 7 no_provenance) λ _. uninit
+
+  abbrev found : Bytes
+  found = overwrite (range 0 1) (from_offset a written) λ _. uninit
+
+  abbrev here : Pointer
+  here = pointer_into 0 a
+
+  aligned : eqb (a % 1) 0 ≡ true
+  aligned = (eqb-eq-true_iff (a % 1) 0).1 omega
+
+  meets : ltb (max a a) (min (a + 1) (a + 1)) ≡ true
+  meets = below (max a a) (min (a + 1) (a + 1)) omega
+
+  allocates : (P : Pointer × World → Type 0)
+      → (a < 2 ^ 64 → P (here, world (λ _. uninit) true (then true empty_history)))
+      → IfDone P (perform_plain x86_64 0 (allocate_stack 1 1) a untouched)
+  allocates P holds = by_tests (ltb 0 a) (ltb (a + 1) (2 ^ 64)) refl refl
+    where
+      by_tests : (first second : Bool)
+          → ltb 0 a ≡ first
+          → ltb (a + 1) (2 ^ 64) ≡ second
+          → IfDone P (perform_plain x86_64 0 (allocate_stack 1 1) a untouched)
+      by_tests false _ p _ = rw p tt
+      by_tests true false p q = rw (p, aligned, q) tt
+      by_tests true true p q =
+          rw (p, aligned, q) (holds (omega ((ltb-eq-true_iff (a + 1) (2 ^ 64)).0 q)))
+
+  stores :
+      perform_plain x86_64 0
+        (store here 1 1 (number_bytes little_endian 1 7 no_provenance))
+        tt
+        (world (λ _. uninit) true (then true empty_history))
+      ≡ done (tt, world written true (then true (then true empty_history)))
+  stores = rw (aligned, at_least a a omega, at_least (a + 1) (a + 1) omega, meets)
+
+  loads :
+      perform_plain x86_64 0
+        (load here 1 1)
+        tt
+        (world written true (then true (then true empty_history)))
+      ≡ done (found, world written true (then false (then true (then true empty_history))))
+  loads = rw (aligned, at_least a a omega, at_least (a + 1) (a + 1) omega, meets)
+
+  frees :
+      perform_plain x86_64 0
+        (free_stack here 1)
+        tt
+        (world written true (then false (then true (then true empty_history))))
+      ≡ done
+          (tt, world written false (then true (then false (then true (then true empty_history)))))
+  frees = rw (at_least a a omega, at_least (a + 1) (a + 1) omega, meets)
+
+  finds_seven : found 0 ≡ byte 7 no_provenance
+  finds_seven =
+      let is_first : a + 0 - a ≡ 0 = omega in
+      rw (at_least a (a + 0) omega, below (a + 0) (a + 1) omega, is_first)
+
+-- The same of `main`'s tree, in a form that can be rewritten.
+record At (steps : ℕ) (code : Code Value) (now : World) : Type 0 where
+  out : Settles (on_linux storing) IsSeven steps (at_node (root code) [ pure ]) now
+
+at_node_of : (steps : ℕ) (n : Root Value) (now : World)
+    → Settles (on_linux storing) IsSeven steps (at_node n [ pure ]) now
+    → At steps (node n) now
+at_node_of steps n now it = record {
+  out = at_root (λ t. Settles (on_linux storing) IsSeven steps t now) n [ pure ] it;
+}
+
+reserves : {steps : ℕ} (room : Room) (next : Unit {0} → Code Value) {now : World}
+    → At steps (next tt) now
+    → At (suc steps) (node (op (inl (reserve room)) next)) now
+reserves {steps} _ _ {now} it = at_node_of (suc steps) _ now it.out
+
+accesses :
+    {steps : ℕ} (o : MemoryOp) (next : MemoryAnswer o → Code Value) {now : World}
+    {answer : MemoryAnswer o} {after : World}
+    → ((choice : MemoryChoice o) → perform_plain x86_64 0 o choice now ≡ done (answer, after))
+    → after.sleepers ≡ []
+    → At steps (next answer) after
+    → At (suc steps) (node (op (inl (on_memory o)) next)) now
+accesses {steps} _ _ {now} gives awake it =
+    at_node_of (suc steps) _ now λ choice. when_it_gives _ (gives choice) (awake, it.out)
+
+returns_seven : (now : World) → HasNoThreadLocals now → At 2 (pure (Settling.byte 7)) now
+returns_seven now none_left =
+    at_node_of 2 _ now
+      (at_root (λ t. Settles (on_linux storing) IsSeven 1 t now) _ [] ((7, refl, refl), none_left))
+
+from_allocation : {steps : ℕ} (next : Pointer → Code Value)
+    → ((a : ℕ)
+        → a < 2 ^ 64
+        → At steps (next (here a)) (world a (λ _. uninit) true (then a true empty_history)))
+    → At (suc steps) (node (op (inl (on_memory (allocate_stack 1 1))) next)) untouched
+from_allocation {steps} _ each =
+    at_node_of (suc steps) _ untouched λ a. allocates a _ λ fits. (refl, (each a fits).out)
+
+from_entry : At 7 (enter (on_linux storing) (main_call 0)) untouched
+from_entry = reserves _ _ (
+    simp (pure-bind, node-bind)
+      (from_allocation _ λ a fits.
+        simp (at_least 0 a omega, below a (2 ^ 64) fits, pure-bind, node-bind)
+          (accesses _ _ (λ _. stores a) refl
+            (accesses _ _ (λ _. loads a) refl
+              (simp (finds_seven a, pure-bind, node-bind)
+                (accesses _ _ (λ _. frees a) refl
+                  (returns_seven _ (elim [ zero ↦ refl | suc _ ↦ refl ]))))))))
+
+pub storing_settles : Settles (on_linux storing) IsSeven 8 (new_thread (main_call 0)) untouched
+storing_settles = from_entry.out

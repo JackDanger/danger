@@ -1,0 +1,124 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An arena for a single thread. It keeps its unused bytes in a `Cell`.
+
+use crate::Ledger;
+use core::alloc::{AllocError, Allocator};
+use core::cell::{Cell, UnsafeCell};
+use core::marker::{Owns, PhantomData};
+use core::operations::{addr, store, with_addr};
+use core::ops::Deref;
+
+/// Allocate through `&*arena`.
+pub struct Arena<P: Allocator> {
+    /// Its `impl Owns` puts the heap's lifetime in place of `'static`.
+    cursor: Cursor<'static>,
+    size: usize,
+    parent: P,
+}
+
+unsafe impl<P: Allocator> Owns for Arena<P> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.local_arena_definition Self-mir P-Allocator.heap P-Allocator.Extra P-name };
+}
+
+unsafe impl<P: Allocator + Send> Send for Arena<P> {}
+
+impl<P: Allocator + Drop> Arena<P> {
+    pub fn new_in(size: usize, parent: P) -> Result<Arena<P>, AllocError> {
+        let start = parent.allocate(size, 1)?;
+        let top = unsafe { with_addr(start, addr(start) + size) };
+        let free = Cell::new(Free { start, top, life: PhantomData });
+        Ok(Arena { cursor: Cursor { start, free, ledger: PhantomData }, size, parent })
+    }
+}
+
+impl<P: Allocator> Arena<P> {
+    /// Takes every block back, freed or not.
+    pub fn reset(&mut self) {
+        let Cursor { start, free: _, ledger: PhantomData } = self.cursor;
+        let top = unsafe { with_addr(start, addr(start) + self.size) };
+        let free = Cell::new(Free { start, top, life: PhantomData });
+        unsafe { store(&raw mut self.cursor.free, free) }
+    }
+}
+
+impl<P: Allocator + Drop> Drop for Arena<P> {
+    fn drop(&mut self) {
+        let Cursor { start, free: _, ledger: PhantomData } = self.cursor;
+        unsafe { self.parent.deallocate(start, self.size, 1) }
+    }
+}
+
+impl<P: Allocator> Deref for Arena<P> {
+    type Target = Bump;
+
+    fn deref(&self) -> &Bump {
+        unsafe { &*(&raw const self.cursor as *const Bump) }
+    }
+}
+
+/// It owns the bytes from `start` to `top`, until `'heap` ends.
+#[derive(Drop)]
+struct Free<'heap> {
+    start: *mut u8,
+    top: *mut u8,
+    life: PhantomData<UnsafeCell<&'heap ()>>,
+}
+
+unsafe impl<'heap> Owns for Free<'heap> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.free_definition lifetime-heap };
+}
+
+unsafe impl<'heap> Send for Free<'heap> {}
+
+/// An arena's cursor, seen as an allocator. It is only ever borrowed.
+pub struct Bump(Cursor<'static>, Ledger);
+
+/// Blocks are cut from the top of the unused bytes.
+#[derive(Drop)]
+struct Cursor<'heap> {
+    start: *mut u8,
+    free: Cell<Free<'heap>>,
+    ledger: PhantomData<Ledger>,
+}
+
+unsafe impl Owns for Bump {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.local_bump_definition };
+}
+
+unsafe impl Allocator for &Bump {
+    ghost heap = { λ model. model };
+    ghost Extra = { specs.Nothing };
+
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let nowhere = unsafe { with_addr(0 as *const u8, align) };
+        if size == 0 {
+            return Ok(nowhere);
+        }
+        let cursor = *self as *const Bump as *const Cursor<'static>;
+        let free = unsafe { &(*cursor).free };
+        let Free { start, top, life: _ } = free.replace(Free { start: nowhere, top: nowhere, life: PhantomData });
+        let low = unsafe { addr(start) };
+        let high = unsafe { addr(top) };
+        if size <= high {
+            let latest = high - size;
+            let address = latest - (latest & (align - 1));
+            if low <= address {
+                let block = unsafe { with_addr(start, address) };
+                let Free { start: _, top: _, life: _ } = free.replace(Free { start, top: block, life: PhantomData });
+                return Ok(block);
+            }
+        }
+        let Free { start: _, top: _, life: _ } = free.replace(Free { start, top, life: PhantomData });
+        Err(AllocError)
+    }
+
+    unsafe fn deallocate(&self, _block: *mut u8, _size: usize, _align: usize) {}
+}

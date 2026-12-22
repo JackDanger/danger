@@ -1,0 +1,748 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a signature says about the caller's lifetimes, and the check that the body needs no more.
+
+mod assumptions;
+pub(crate) mod given;
+pub(crate) mod promised;
+pub(crate) mod returned;
+
+ghost { from Rattle.borrowck.specs.Ids.Rows use len };
+ghost {
+  from Rattle.borrowck.specs.Ids.Tables use
+    Grows, HasOrigin, IsAmong, IsInstance, IsReached, IsShape, OnlyAdds
+};
+ghost {
+  from Rattle.borrowck.specs.Internal.Known.Scopes use
+    Fills, FillsHome, Fits, FitsBound, Sees, Serves, Suits, Supplies, SuppliesBound
+};
+ghost { from Rattle.borrowck.specs.Internal.Terms.Instances use IsRequiring };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Machine use Leads };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Outcomes use only_growth };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Types use IsLonger };
+ghost { from Rattle.borrowck.types use signature-Unmet as Unmet };
+ghost { from Rattle.known.specs.Scopes use IsDeclaredIn, Opens, reach };
+ghost { from Rattle.known.specs.World use IsUsable };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::Subject;
+use crate::context::{Home, Scope};
+use crate::families::openings::Openings;
+use crate::families::projections::{assumed_projection, decide_projections, pop_assumed};
+use crate::families::{Clauses, Families};
+use crate::ids::{OriginId, StepId, key};
+use crate::origins::{Holder, static_origin};
+use crate::range::IdRange;
+use crate::regions::open::{add_unmet, split_open};
+use crate::regions::shapes::{Implied, Shape, shorter_region};
+use crate::regions::terms::{Frame, Next, OnRegions, Task, Term, Value};
+use crate::regions::unheld::Unheld;
+use crate::regions::{Argument, Instance, Region, Regions, Relations, Shortcuts};
+use crate::signature::given::Given;
+use crate::tables::Tables;
+use crate::witnesses::kept::Kept;
+use crate::witnesses::lasting::Lasting;
+use crate::witnesses::promises::{Unread, assume_promised, assume_promises, read_promises};
+use crate::witnesses::stored::Stored;
+use crate::witnesses::unconditional::Holding;
+pub use assumptions::Assumptions;
+use base::{Id, ItemIndex};
+use limits::LIFETIMES_TO_SHARE_SEARCHES;
+use stack::Step;
+use std::collections::HashMap;
+use types::{Item, Lifetime, Outlives, Parameter};
+use walk::Preorder;
+
+/// A bound between two of the caller's origins that the body needs and the signature lacks.
+#[derive(Clone, Copy)]
+pub struct Unmet {
+    pub longer: OriginId,
+    pub shorter: OriginId,
+    pub step: StepId,
+}
+
+/// The first origins are `'static` and the signature's lifetimes.
+pub fn lifetime_of(origin: OriginId) -> Lifetime {
+    match origin.index().checked_sub(1) {
+        Some(index) => Lifetime::Declared(index),
+        None => Lifetime::Static,
+    }
+}
+
+impl Relations {
+    pub fn new() -> Self {
+        Relations {
+            tables: Tables::new(),
+            assumptions: Assumptions::new(),
+            families: Families::new(),
+            unheld: Unheld::new(),
+            projections: HashMap::new(),
+            hidden: Vec::new(),
+            witness_depth: 0,
+            shared_witnesses: Vec::new(),
+            noted_references: Vec::new(),
+            kept: Kept::new(),
+            stored: Stored::new(),
+            holding: Holding::new(),
+            lasting: Lasting::new(),
+            promising: ItemIndex::new(),
+            is_step_in_use: false,
+            is_reading_promises: false,
+            openings: Openings::new(),
+            open_count: 0,
+            shortcuts: Shortcuts::Forbidden,
+            limits: Vec::new(),
+        }
+    }
+
+    /// Starts on a function or an impl, and assumes its bounds.
+    pub fn start(&mut self, scope: &Scope<'_>)
+        ensures locals { self.new.tables.locals ≡ 0 }
+        ensures steps { self.new.tables.steps ≡ 0 }
+        ensures serves { Serves scope.now self.new.tables }
+        ensures refused { self.old.tables.refused ≤ self.new.tables.refused }
+    {
+        self.start_body(scope, scope.generics.parameters().len());
+    }
+
+    /// The parameters after the first `chosen` are those of the `dyn`s that the body opens.
+    pub fn start_body(&mut self, scope: &Scope<'_>, chosen: usize)
+        ensures locals { self.new.tables.locals ≡ 0 }
+        ensures steps { self.new.tables.steps ≡ 0 }
+        ensures serves { Serves scope.now self.new.tables }
+        ensures refused { self.old.tables.refused ≤ self.new.tables.refused }
+    {
+        let (declared, open) = (scope.generics.lifetime_count(), self.open_count);
+        start_with(self, scope, declared as usize + open as usize, open);
+        let own = self.tables.own();
+        let home = scope.home();
+        assume_all(self, scope, home, scope.outlives(home), own);
+        assume_promises(self, scope, chosen);
+    }
+
+    #[inline]
+    pub fn require_outlives(&mut self, scope: &Scope<'_>, item: &Item, instance: Instance)
+        requires serves { Serves scope.now self.old.tables }
+        requires ids { IsInstance self.old.tables instance }
+        requires item { IsUsable (reach scope.now) item.now }
+        requires suits { Suits instance item.now.generics }
+        requires supplies {
+            Fills self.old.tables instance item.now (length item.now.generics.parameters)
+        }
+        ensures { Grows self.old.tables self.new.tables }
+    {
+        let bounds = Requiring::new(self, scope, item, instance);
+        if !bounds.is_empty() {
+            self.run(scope, Task::RequireOutlives(bounds));
+        }
+    }
+
+    /// There are none if the shorter is under a `for<..>` that hasn't been opened.
+    pub fn sides_of(
+        &mut self,
+        scope: &Scope<'_>,
+        home: Home<'_>,
+        bound: Outlives,
+        instance: Instance,
+    ) -> Option<(Regions, OriginId)>
+        requires serves { Serves scope.now self.old.tables }
+        requires ids { IsInstance self.old.tables instance }
+        requires opens { Opens scope.now home }
+        requires fits { FitsBound instance home bound }
+        requires supplies { SuppliesBound self.old.tables instance home bound }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid {
+            IfSome result
+              (λ it. (it.0.end ≤ self.new.tables.regions) × HasOrigin self.new.tables it.1)
+        }
+    {
+        let longer = match self.longer_side(scope, home, bound, instance) {
+            Longer::Regions(regions) => regions,
+            Longer::Of(term) => self.regions_of(scope, term.home, term.ty, &term.instance),
+        };
+        Some((longer, self.shorter_side(home, bound, instance)?))
+    }
+
+    #[inline]
+    pub fn longer_side<'a>(
+        &mut self,
+        scope: &Scope<'_>,
+        home: Home<'a>,
+        bound: Outlives,
+        instance: Instance,
+    ) -> Longer<'a>
+        requires serves { Serves scope.now self.old.tables }
+        requires ids { IsInstance self.old.tables instance }
+        requires opens { Opens scope.now home }
+        requires fits { FitsBound instance home bound }
+        requires supplies { SuppliesBound self.old.tables instance home bound }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IsLonger scope.now self.new.tables result }
+    {
+        match bound {
+            Outlives::Lifetime { longer, .. } => Longer::Regions(self.lifetimes(
+                &[longer],
+                &instance,
+            )),
+            Outlives::Type(ty, _) => {
+                let term = Term { home, ty, instance };
+                match self.leaf_regions(scope, &term) {
+                    Some(regions) => Longer::Regions(regions),
+                    None => Longer::Of(term),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn shorter_side(
+        &mut self,
+        home: Home<'_>,
+        bound: Outlives,
+        instance: Instance,
+    ) -> Option<OriginId>
+        requires ids { IsInstance self.old.tables instance }
+        requires fits { FitsBound instance home bound }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IfSome result (HasOrigin self.new.tables) }
+    {
+        let (Outlives::Lifetime { shorter, .. } | Outlives::Type(_, shorter)) = bound;
+        match self.region_of(shorter, &instance) {
+            Region::Origin(origin) => Some(origin),
+            _ => None,
+        }
+    }
+
+    pub fn is_known(&self, longer: OriginId, shorter: OriginId) -> bool {
+        self.is_each_known(Preorder::new(longer), shorter)
+    }
+
+    pub fn are_known(&self, longer: Regions, shorter: OriginId) -> bool
+        requires { longer.end ≤ self.now.tables.regions }
+    {
+        let mut origins = Preorder::empty();
+        self.enter_origins(&mut origins, longer, IdRange::empty());
+        self.is_each_known(origins, shorter)
+    }
+
+    fn is_each_known(&self, mut origins: Preorder<OriginId>, shorter: OriginId) -> bool {
+        while let Some(longer) = origins.next() {
+            if !self.assumptions.surely_chains(longer, shorter)
+                && !self.assumptions.has_chain(longer, shorter)
+                && !self.enter_arguments(&mut origins, longer)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// An associated type outlives whatever all of its trait's lifetimes and arguments do, so this
+    /// queues their origins. It gives `false` for any other origin.
+    pub fn enter_arguments(&self, origins: &mut Preorder<OriginId>, longer: OriginId) -> bool {
+        if let Some(it) = assumed_projection(self, longer) {
+            self.enter_origins(origins, it.arguments, IdRange::empty());
+            origins.push(it.family);
+            return true;
+        }
+
+        let Some(
+            Given {
+                part_of: Some((_, _, evidence)),
+                ..
+            },
+        ) = self.tables.find_given(longer)
+        else {
+            return false;
+        };
+        let of_trait = self.tables.evidence(evidence).of;
+        self.enter_origins(origins, of_trait.lifetimes, of_trait.binder);
+        for offset in (0..of_trait.arguments.len()).rev() {
+            let regions = self.argument_regions(of_trait.arguments.at(offset));
+            self.enter_origins(origins, regions, of_trait.binder);
+        }
+        true
+    }
+
+    /// It leaves out those of a `for<..>`, which an associated type has as its arguments.
+    fn enter_origins(
+        &self,
+        origins: &mut Preorder<OriginId>,
+        regions: Regions,
+        binder: IdRange<key::Origin>,
+    )
+        requires { regions.end ≤ self.now.tables.regions }
+    {
+        for offset in (0..regions.len()).rev() {
+            if let Region::Origin(origin) | Region::Applied { family: origin, .. } = self
+                .tables
+                .region(regions.at(offset))
+                && binder.offset_of(origin).is_none()
+            {
+                origins.push(origin);
+            }
+        }
+    }
+}
+
+/// The longer side of a bound: its regions, or the type to read for them.
+#[derive(Clone, Copy)]
+pub enum Longer<'a> {
+    Regions(Regions),
+    Of(Term<'a>),
+}
+
+/// The bounds on lifetimes that an instance has yet to meet.
+#[derive(Clone, Copy)]
+pub struct Requiring<'a> {
+    home: Home<'a>,
+    instance: Instance,
+    bounds: &'a [Outlives],
+    /// If they are a trait's promises, they are assumed instead.
+    promised: Option<Unread>,
+}
+
+impl<'a> Requiring<'a> {
+    #[inline]
+    pub fn new(relations: &Relations, scope: &Scope<'_>, item: &'a Item, instance: Instance) -> Self
+        requires serves { Serves scope.now relations.now.tables }
+        requires ids { IsInstance relations.now.tables instance }
+        requires item { IsUsable (reach scope.now) item.now }
+        requires suits { Suits instance item.now.generics }
+        requires supplies {
+            Fills relations.now.tables instance item.now (length item.now.generics.parameters)
+        }
+        ensures { IsRequiring scope.now relations.now.tables result }
+    {
+        let home = scope.home_of(item);
+        Requiring {
+            home,
+            instance,
+            bounds: scope.outlives(home),
+            promised: None,
+        }
+    }
+
+    #[inline]
+    pub fn promised_by(self, witness: Unread) -> Self
+        ensures { result ≡ record self { promised = Some witness } }
+    {
+        Requiring {
+            promised: Some(witness),
+            ..self
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bounds.is_empty()
+    }
+
+    pub fn require_rest(self, relations: &mut Relations, scope: &Scope<'a>) -> Next<'a>
+        requires { IsRequiring scope.now relations.old.tables self }
+        ensures { Leads scope.now (only_growth relations.old.tables) relations.new.tables result }
+    {
+        for index in 0..self.bounds.len() {
+            let bound = self.bounds[index];
+            match relations.longer_side(scope, self.home, bound, self.instance) {
+                Longer::Regions(longer) => self.require(relations, bound, longer),
+                Longer::Of(term) => {
+                    let bounds = &self.bounds[index + 1..];
+                    let frame = OnRegions::Longer(Requiring { bounds, ..self }, bound);
+                    return Step::Call(Task::Regions(term), Frame::Regions(frame));
+                }
+            }
+        }
+        Step::Done(Value::Nothing)
+    }
+
+    pub fn after_longer(
+        self,
+        relations: &mut Relations,
+        scope: &Scope<'a>,
+        bound: Outlives,
+        longer: Regions,
+    ) -> Next<'a>
+        requires state { IsRequiring scope.now relations.old.tables self }
+        requires bound { FitsBound self.instance self.home bound }
+        requires longer { longer.end ≤ relations.old.tables.regions }
+        ensures { Leads scope.now (only_growth relations.old.tables) relations.new.tables result }
+    {
+        self.require(relations, bound, longer);
+        self.require_rest(relations, scope)
+    }
+
+    #[inline]
+    fn require(&self, relations: &mut Relations, bound: Outlives, longer: Regions)
+        requires ids { IsInstance relations.old.tables self.now.instance }
+        requires bound { FitsBound self.now.instance self.now.home bound }
+        requires longer { longer.end ≤ relations.old.tables.regions }
+        ensures { Grows relations.old.tables relations.new.tables }
+    {
+        let Some(shorter) = relations.shorter_side(self.home, bound, self.instance) else {
+            return;
+        };
+        match self.promised {
+            Some(witness) => assume_promised(relations, witness, longer, shorter),
+            None => relations.outlive(longer, shorter),
+        }
+    }
+}
+
+/// The scope's own types, and the instance at which they are read.
+#[inline]
+pub fn at_home<'a>(relations: &Relations, scope: &Scope<'a>) -> (Home<'a>, Instance)
+    requires { Serves scope.now relations.now.tables }
+    ensures table { result.0.table.now ≡ scope.now.table.now }
+    ensures generics { result.0.generics.now ≡ scope.now.generics.now }
+    ensures opens { Opens scope.now result.0 }
+    ensures ids { IsInstance relations.now.tables result.1 }
+    ensures suits { Suits result.1 scope.now.generics.now }
+    ensures each {
+        (ty : _)
+        → Has scope.now.table.now ty
+        → Fits result.1 result.0 ty × Supplies relations.now.tables result.1 result.0 ty
+    }
+{
+    (scope.home(), relations.tables.own())
+}
+
+pub fn start_without_bounds(relations: &mut Relations, scope: &Scope<'_>, lifetime_count: usize)
+    ensures locals { relations.new.tables.locals ≡ 0 }
+    ensures steps { relations.new.tables.steps ≡ 0 }
+    ensures sees { Sees scope.now relations.new.tables }
+    ensures arguments {
+        length scope.now.generics.now.parameters ≤ relations.new.tables.own_arguments
+    }
+    ensures lifetimes { lifetime_count ≤ relations.new.tables.own_lifetimes }
+    ensures origins { lifetime_count < relations.new.tables.origins }
+    ensures refused { relations.old.tables.refused ≤ relations.new.tables.refused }
+{
+    start_with(relations, scope, lifetime_count, 0);
+}
+
+/// The last `open_count` lifetimes are still to be chosen.
+fn start_with(relations: &mut Relations, scope: &Scope<'_>, lifetime_count: usize, open_count: u32)
+    requires { open_count ≤ lifetime_count }
+    ensures locals { relations.new.tables.locals ≡ 0 }
+    ensures steps { relations.new.tables.steps ≡ 0 }
+    ensures sees { Sees scope.now relations.new.tables }
+    ensures arguments {
+        length scope.now.generics.now.parameters ≤ relations.new.tables.own_arguments
+    }
+    ensures lifetimes { lifetime_count ≤ relations.new.tables.own_lifetimes }
+    ensures origins { lifetime_count < relations.new.tables.origins }
+    ensures refused { relations.old.tables.refused ≤ relations.new.tables.refused }
+{
+    relations.tables.clear(scope);
+    relations.assumptions.clear();
+    relations.families.clear();
+    relations.unheld.clear();
+    relations.noted_references.clear();
+    relations.openings.clear();
+    relations.kept.clear();
+    relations.stored.clear();
+    relations.holding.clear();
+    relations.lasting.clear();
+    relations.shortcuts = Shortcuts::Forbidden;
+    if !relations.projections.is_empty() {
+        relations.projections.clear();
+    }
+    relations.is_step_in_use = false;
+    relations.is_reading_promises = false;
+    declare_generics(relations, scope, lifetime_count, open_count);
+}
+
+fn declare_generics(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    lifetime_count: usize,
+    open_count: u32,
+)
+    requires chosen { open_count ≤ lifetime_count }
+    requires sees { Sees scope.now relations.old.tables }
+    requires empty { (relations.old.tables.regions ≡ 0) × (relations.old.tables.arguments ≡ 0) }
+    requires forever { 0 < relations.old.tables.origins }
+    ensures adds { OnlyAdds relations.old.tables relations.new.tables }
+    ensures locals { relations.new.tables.locals ≡ relations.old.tables.locals }
+    ensures steps { relations.new.tables.steps ≡ relations.old.tables.steps }
+    ensures arguments {
+        length scope.now.generics.now.parameters ≤ relations.new.tables.own_arguments
+    }
+    ensures lifetimes { lifetime_count ≤ relations.new.tables.own_lifetimes }
+    ensures origins { lifetime_count < relations.new.tables.origins }
+{
+    for added in 0..lifetime_count {
+        let origin = relations.tables.add_origin(Holder::Caller);
+        relations.tables.push_region(Region::Origin(origin));
+    }
+    let lifetimes = relations.tables.regions_since(Id::new(0));
+    relations.tables.end_named_origins(open_count);
+
+    for parameter in scope.parameters_in(scope.home()) {
+        let origin = relations.tables.add_origin(Holder::Caller);
+        let subject = Subject::Type(relations.tables.next_argument().index());
+        relations.tables.push_given(Given::new(origin, subject));
+
+        let region = relations.tables.push_region(Region::Origin(origin));
+        let argument = match parameter {
+            Parameter::Type(_) => Argument::Type(relations.tables.regions_since(region)),
+            Parameter::Const(_) => Argument::Type(IdRange::empty()),
+            Parameter::Witness(bound) => Argument::Assumed(*bound, origin),
+        };
+        relations.tables.push_argument(argument);
+    }
+    relations.tables.set_own(Instance {
+        is_own: true,
+        ..Instance::new(lifetimes, relations.tables.arguments_since(Id::new(0)))
+    });
+}
+
+pub fn assume_all(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    home: Home<'_>,
+    bounds: &[Outlives],
+    instance: Instance,
+)
+    requires serves { Serves scope.now relations.old.tables }
+    requires ids { IsInstance relations.old.tables instance }
+    requires opens { Opens scope.now home }
+    requires fits { All (FitsBound instance home) bounds.now }
+    requires declared { IsDeclaredIn home }
+    requires supplies { FillsHome relations.old.tables instance home }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let clauses = relations.families.enter(Clauses::Ignored);
+    for bound in bounds {
+        if let Some((longer, shorter)) = relations.sides_of(scope, home, *bound, instance) {
+            assume(relations, longer, shorter);
+        }
+    }
+    relations.families.clauses = clauses;
+}
+
+pub fn assume(relations: &mut Relations, mut longer: Regions, shorter: OriginId)
+    requires { longer.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    while !longer.is_empty() {
+        if let Some(origin) = pop_assumed(relations, &mut longer) {
+            assume_origin(relations, origin, shorter);
+        }
+    }
+}
+
+pub fn assume_origin(relations: &mut Relations, longer: OriginId, shorter: OriginId)
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    relations.assumptions.push(longer, shorter);
+}
+
+/// Each caller shows that the types of the signature are well formed.
+pub fn assume_well_formed(relations: &mut Relations, shape: Shape, regions: Regions)
+    requires shape { IsShape relations.old.tables shape }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    for index in 0..shape.implied.len() {
+        let row = relations.tables.implied(shape, index);
+        if shape.may_skip(&relations.tables, row) {
+            continue;
+        }
+        let fitted = relations.fitted(shape, regions);
+        assume_between(relations, fitted, row.longer.index(), row.shorter.index());
+        if row.has_more() && !is_link(relations, fitted, row) {
+            assume_behind(relations, shape, fitted, row);
+        }
+    }
+}
+
+/// Whether a chain of assumed bounds can go through this one. Those to a placeholder don't chain.
+fn is_link(relations: &Relations, regions: Regions, bound: Implied) -> bool
+    requires regions { regions.end ≤ relations.now.tables.regions }
+    requires bound { IsAmong (len regions) bound }
+{
+    let tables = &relations.tables;
+    if let Region::Origin(_) = tables.region(regions.at(bound.longer.index()))
+        && let Region::Origin(shorter) = tables.region(regions.at(bound.shorter.index()))
+    {
+        return !matches!(tables.holder(shorter), Holder::Placeholder);
+    }
+    false
+}
+
+fn assume_behind(relations: &mut Relations, shape: Shape, regions: Regions, row: Implied)
+    requires shape { IsShape relations.old.tables shape }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    requires row { IsAmong (len regions) row }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let mut next = row.next(regions.len());
+    while let Some(bound) = next {
+        if !shape.may_skip(&relations.tables, bound) {
+            assume_between(
+                relations,
+                regions,
+                bound.longer.index(),
+                bound.shorter.index(),
+            );
+        }
+        next = bound.next(regions.len());
+    }
+}
+
+pub fn assume_between(relations: &mut Relations, regions: Regions, longer: u32, shorter: u32)
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    requires longer { longer < len regions }
+    requires shorter { shorter < len regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let mut rest = regions;
+    rest.split_front(longer);
+    if let Region::Origin(to) = shorter_region(relations, regions, longer, shorter)
+        && let Some(from) = pop_assumed(relations, &mut rest)
+    {
+        assume_origin(relations, from, to);
+    }
+}
+
+pub fn open_index(relations: &Relations, origin: OriginId) -> Option<u32> {
+    let index = relations
+        .tables
+        .own()
+        .lifetimes
+        .len()
+        .checked_sub(origin.index())?;
+    if index < relations.open_count {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+pub fn unmet_bounds(relations: &mut Relations, scope: &Scope<'_>) -> Vec<Unmet>
+    requires { Serves scope.now relations.old.tables }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures steps { All (λ (it : Unmet). IsReached relations.new.tables it.step) result }
+{
+    read_promises(relations, scope);
+    still_unmet(relations)
+}
+
+/// The same, if no type has been read since the promises were.
+pub fn still_unmet(relations: &mut Relations) -> Vec<Unmet>
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures steps { All (λ (it : Unmet). IsReached relations.new.tables it.step) result }
+{
+    decide_projections(relations, static_origin());
+    relations.assumptions.sort();
+    let (mut lifetimes, open) = split_open(relations);
+    let (met, mut unmet) = (find_met(relations, lifetimes), Vec::new());
+
+    while let Some(shorter) = lifetimes.pop_front() {
+        if is_marked(&met, shorter) {
+            continue;
+        }
+        relations.tables.start_search(shorter);
+        while let Some(longer) = relations.tables.next_found() {
+            if passes_bounds_on(relations, longer, shorter) {
+                relations.tables.search_backward();
+            } else if is_unmet(relations, longer, shorter) {
+                unmet.push(Unmet {
+                    longer,
+                    shorter,
+                    step: relations.tables.step_into_found(),
+                });
+            }
+        }
+    }
+    add_unmet(relations, open, &mut unmet);
+    unmet
+}
+
+/// By lifetime, whether it surely has no unmet bound. Shorter lifetimes usually come first, so
+/// going backward lets each search stop where a longer one's has been.
+fn find_met(relations: &mut Relations, named: IdRange<key::Origin>) -> Vec<bool>
+    requires { named.end ≤ relations.old.tables.origins }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if named.len() <= LIFETIMES_TO_SHARE_SEARCHES {
+        return Vec::new();
+    }
+    let mut met = vec![false; named.len() as usize];
+    let mut searched_for = vec![static_origin(); relations.tables.next_origin().index() as usize];
+    let mut left = named.len();
+    while left > 0 {
+        left -= 1;
+        let is_met = is_met(relations, named.at(left), &met, &mut searched_for);
+        if let Some(mark) = met.get_mut(left as usize) {
+            *mark = is_met;
+        }
+    }
+    met
+}
+
+fn is_met(
+    relations: &mut Relations,
+    shorter: OriginId,
+    met: &[bool],
+    searched_for: &mut [OriginId],
+) -> bool
+    requires { HasOrigin relations.old.tables shorter }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    relations.tables.start_search(shorter);
+    while let Some(longer) = relations.tables.next_found() {
+        if !passes_bounds_on(relations, longer, shorter) {
+            if is_unmet(relations, longer, shorter) {
+                return false;
+            }
+        } else if needs_search(&relations.assumptions, longer, shorter, met, searched_for) {
+            relations.tables.search_backward();
+        }
+    }
+    true
+}
+
+/// Whether to go on from the origin. There is no need if a search that found no unmet bound did so,
+/// for a lifetime that is known to outlive `shorter`.
+fn needs_search(
+    assumptions: &Assumptions,
+    origin: OriginId,
+    shorter: OriginId,
+    met: &[bool],
+    searched_for: &mut [OriginId],
+) -> bool {
+    if let Some(earlier) = searched_for.get_mut(origin.index() as usize) {
+        if is_marked(met, *earlier) && assumptions.surely_chains(*earlier, shorter) {
+            return false;
+        }
+        *earlier = shorter;
+    }
+    true
+}
+
+fn is_marked(marks: &[bool], origin: OriginId) -> bool {
+    matches!(marks.get(origin.index() as usize), Some(&true))
+}
+
+/// An opened lifetime has a name but is inferred, so nothing has to outlive it.
+#[inline]
+pub fn passes_bounds_on(relations: &Relations, origin: OriginId, shorter: OriginId) -> bool
+    requires { HasOrigin relations.now.tables origin }
+{
+    let is_callers = matches!(relations.tables.holder(origin), Holder::Caller);
+    is_callers == (origin == shorter) && !relations.assumptions.passes_only_loans(origin)
+}
+
+#[inline]
+pub fn is_unmet(relations: &Relations, longer: OriginId, shorter: OriginId) -> bool
+    requires { HasOrigin relations.now.tables longer }
+{
+    matches!(relations.tables.holder(longer), Holder::Caller)
+        && !relations.is_known(longer, shorter)
+}

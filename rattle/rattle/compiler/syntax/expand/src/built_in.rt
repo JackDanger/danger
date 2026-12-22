@@ -1,0 +1,367 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a rule writes if its body is `builtin # NAME MODULE`.
+//!
+//! The rule's matcher takes the input apart as usual, and `MODULE` is the path of the library's `fmt`.
+
+mod asm;
+mod debug;
+mod format;
+mod stringify;
+mod template;
+
+use crate::bindings::Matched;
+use crate::fragment::Value;
+use crate::rules::Rule;
+use crate::splice::text_of;
+use crate::token::{Group, Tokens, push_one, read};
+use crate::trace::Traces;
+use crate::{Conditions, Error};
+use format::Mode;
+use syntax::{
+    ExprKind, Fragment, Input, Kind, Nonterminal, Origin, Scratch, StatementKind, TokenBuf,
+    TokenKind, Trace,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltIn<'a> {
+    tokens: &'a Tokens,
+    body: Group,
+    /// That of what it quotes.
+    trace: Trace,
+}
+
+impl<'a> BuiltIn<'a> {
+    pub(crate) fn of(tokens: &'a Tokens, body: Group, trace: Trace) -> Option<Self> {
+        if tokens.spelling(body.open + 1) == "builtin"
+            && tokens.is(body.open + 2, TokenKind::Pound)
+        {
+            Some(BuiltIn {
+                tokens,
+                body,
+                trace,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn name(self) -> &'a str {
+        self.tokens.spelling(self.body.open + 3)
+    }
+
+    /// The last name of `MODULE`.
+    fn module(self) -> &'a str {
+        self.tokens.spelling(self.body.close.saturating_sub(1))
+    }
+
+    /// `mark` is a new one, for the variables that this declares.
+    pub(crate) fn write(
+        self,
+        rule: &Rule,
+        matched: &Matched<'_>,
+        mark: u32,
+        conditions: Conditions<'_>,
+        traces: &mut Traces,
+    ) -> Result<TokenBuf, Error> {
+        match self.name() {
+            "compile_error" => return Err(Error::Requested),
+            "stringify" => return stringify::write(&values(rule, matched, 0)),
+            "cfg_select" => return cfg_select(&values(rule, matched, 0), conditions),
+            "asm" => return asm::write_asm(self, &values(rule, matched, 0), mark),
+            "global_asm" => return asm::write_global_asm(self, &values(rule, matched, 0), mark),
+            _ => {}
+        }
+
+        let (first, others) = (only(&values(rule, matched, 0))?, &values(rule, matched, 1));
+        if let Some(mode) = Mode::named(self.name()) {
+            let is_in_rs = conditions.allows_any;
+            return format::write(self, mode, first, others, mark, is_in_rs, traces);
+        }
+        match self.name() {
+            "cfg" => condition(first, conditions),
+            "if_debug_assertions" => self.if_debug_assertions(first, conditions),
+            "pin" => self.pin(first),
+            "env" => variable(first, conditions),
+            "option_env" => self.optional_variable(first, conditions),
+            "with_tests" => self.with_tests(first, conditions, false),
+            "with_io_tests" => self.with_tests(first, conditions, true),
+            "derive_debug" => debug::write(self, first),
+            _ => Err(Error::MalformedRules),
+        }
+    }
+
+    /// What its output is sure to parse as, if it has only fixed code around plain input.
+    pub(crate) fn plain_form(self, rule: &Rule, matched: &Matched<'_>) -> Option<Nonterminal> {
+        if !self.is_module_path() {
+            return None;
+        }
+        match self.name() {
+            "format_args"
+            | "format_value"
+            | "format_args_nl"
+            | "print"
+            | "print_nl"
+            | "check_format" => {
+                let are_expressions =
+                    matches!(rule.variables.get(1), Some(it) if it.fragment == Fragment::Expr);
+                let are_plain = values(rule, matched, 1).iter().all(|it| it.is_plain());
+                (are_expressions && are_plain).then_some(Nonterminal::Expression)
+            }
+            "derive_debug" => {
+                let item = values(rule, matched, 0);
+                item.iter()
+                    .all(|it| it.has_plain_header())
+                    .then_some(Nonterminal::Items)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_module_path(self) -> bool {
+        let (first, after) = (self.body.open + 4, self.body.close);
+        let mut index = first + 1;
+        while index < after
+            && self.tokens.is(index, TokenKind::ColonColon)
+            && self.tokens.is(index + 1, TokenKind::Identifier)
+        {
+            index += 2;
+        }
+        index == after && self.tokens.is(first, TokenKind::Crate)
+    }
+
+    /// `callback! { ID => ::krate::name, .. }`, for the tests with `io` clauses or for the others.
+    fn with_tests(
+        self,
+        callback: Value<'_>,
+        conditions: Conditions<'_>,
+        has_io: bool,
+    ) -> Result<TokenBuf, Error> {
+        let mut out = TokenBuf::new();
+        callback.write(&mut out)?;
+        self.quote("! {", &mut out)?;
+        for test in &conditions.configuration.tests_below {
+            if test.has_io != has_io {
+                continue;
+            }
+            let (krate, name) = (test.krate.as_str(), test.name.as_str());
+            self.quote(
+                &format!("{} => ::{krate}::{name},", test.id.to_bits()),
+                &mut out,
+            )?;
+        }
+        self.quote("}", &mut out)?;
+        Ok(out)
+    }
+
+    /// The block never runs without them, but it is still checked.
+    fn if_debug_assertions(
+        self,
+        block: Value<'_>,
+        conditions: Conditions<'_>,
+    ) -> Result<TokenBuf, Error> {
+        let mut out = TokenBuf::new();
+        if !conditions.has_debug_assertions() {
+            self.quote("if false", &mut out)?;
+        }
+        block.write(&mut out)?;
+        Ok(out)
+    }
+
+    /// A `match` moves a place's value out. Unlike a block, it doesn't end the temporaries early.
+    fn pin(self, value: Value<'_>) -> Result<TokenBuf, Error> {
+        let (mut written, mut out) = (TokenBuf::new(), TokenBuf::new());
+        value.write(&mut written)?;
+        let is_place = may_be_place(&written);
+
+        self.quote(
+            if is_place {
+                "&pin mut match ("
+            } else {
+                "&pin mut ("
+            },
+            &mut out,
+        )?;
+        out.append(written.input());
+        self.quote(
+            if is_place {
+                ") { __pinned => __pinned }"
+            } else {
+                ")"
+            },
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Here the module is `Option`.
+    fn optional_variable(
+        self,
+        name: Value<'_>,
+        conditions: Conditions<'_>,
+    ) -> Result<TokenBuf, Error> {
+        let mut out = TokenBuf::new();
+        match conditions.configuration.variable(&name_in(name)?) {
+            Some(value) => {
+                self.quote("$::Some(", &mut out)?;
+                push_string(value, &mut out)?;
+                self.quote(")", &mut out)?;
+            }
+            None => self.quote("$::<&'static str>::None", &mut out)?,
+        }
+        Ok(out)
+    }
+
+    /// `#[derived]`, if the module is in `std`. It has the origin of a `$crate`, which no source can give
+    /// another name.
+    fn mark_derived(self, out: &mut TokenBuf) -> Result<(), Error> {
+        let origin = self.tokens.origin(self.body.open + 4);
+        if !matches!(origin, Origin::Crate(root) if root == base::ItemId::root("std")) {
+            return Ok(());
+        }
+        self.quote("#[", out)?;
+        push_one("derived", origin, out)?;
+        self.quote("]", out)
+    }
+
+    /// Appends the tokens of some fixed code, in which a `$` stands for the module.
+    fn quote(self, code: &str, out: &mut TokenBuf) -> Result<(), Error> {
+        for (_, written) in read(Input::source(code))? {
+            let token = &written.into_name();
+            if token.kind() == Kind::Plain(TokenKind::Unknown) {
+                self.tokens.copy(self.body.open + 4, self.body.close, out);
+            } else {
+                out.push_traced(token, Origin::Source, token.is_joint(), self.trace);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the expression may name a place, as a macro's call may.
+fn may_be_place(expression: &TokenBuf) -> bool {
+    let block = expression.input().surrounded("{(", ")}");
+    let Ok(body) = syntax::parse_body_input(block.input(), &mut Scratch::new()) else {
+        return true;
+    };
+    let Some(statement) = body.block().statements().get(0) else {
+        return true;
+    };
+    let StatementKind::Expr { value, .. } = statement.kind() else {
+        return true;
+    };
+    matches!(
+        value.kind(),
+        ExprKind::Path(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref(_)
+            | ExprKind::Macro { .. }
+    )
+}
+
+fn variable(name: Value<'_>, conditions: Conditions<'_>) -> Result<TokenBuf, Error> {
+    let name = name_in(name)?;
+    let value = conditions.configuration.variable(&name);
+    let mut out = TokenBuf::new();
+    push_string(value.ok_or(Error::NoVariable)?, &mut out)?;
+    Ok(out)
+}
+
+fn name_in(literal: Value<'_>) -> Result<String, Error> {
+    text_of(literal.tokens.spelling(literal.first.index), false).ok_or(Error::NoRuleMatches)
+}
+
+/// `true` or `false`.
+fn condition(value: Value<'_>, conditions: Conditions<'_>) -> Result<TokenBuf, Error> {
+    let mut written = TokenBuf::new();
+    value.write(&mut written)?;
+    let tokens = Tokens::of(written.input())?;
+    let holds = conditions.holds(&tokens, 0, tokens.len())?;
+
+    let mut out = TokenBuf::new();
+    push_one(
+        if holds { "true" } else { "false" },
+        Origin::Source,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Evaluates `cfg_select! { cfg => { ... } _ => { ... } }`, returning the first matching arm.
+fn cfg_select(items: &[Value<'_>], conditions: Conditions<'_>) -> Result<TokenBuf, Error> {
+    let mut written = TokenBuf::new();
+    for &item in items {
+        item.write(&mut written)?;
+    }
+    let tokens = Tokens::of(written.input())?;
+    let mut i = 0;
+    while i < tokens.len() {
+        let cond_start = i;
+        while i < tokens.len() && !tokens.is(i, TokenKind::FatArrow) {
+            i = tokens.at(i).after;
+        }
+        if i >= tokens.len() {
+            return Err(Error::NoRuleMatches);
+        }
+        let cond_end = i;
+        let holds = if cond_end == cond_start + 1 && tokens.spelling(cond_start) == "_" {
+            true
+        } else {
+            conditions.holds(&tokens, cond_start, cond_end)?
+        };
+        i += 1; // skip `=>`
+        if i >= tokens.len() {
+            return Err(Error::NoRuleMatches);
+        }
+        let mut out = TokenBuf::new();
+        if tokens.is(i, TokenKind::OpenBrace) {
+            let group = tokens.at(i).group();
+            let next = tokens.at(i).after;
+            if holds {
+                tokens.copy(group.open + 1, group.close, &mut out);
+                return Ok(out);
+            }
+            i = next;
+            if i < tokens.len() && tokens.is(i, TokenKind::Comma) {
+                i += 1;
+            }
+        } else {
+            let rhs_start = i;
+            while i < tokens.len() && !tokens.is(i, TokenKind::Comma) {
+                i = tokens.at(i).after;
+            }
+            let rhs_end = i;
+            if holds {
+                tokens.copy(rhs_start, rhs_end, &mut out);
+                return Ok(out);
+            }
+            if i < tokens.len() && tokens.is(i, TokenKind::Comma) {
+                i += 1;
+            }
+        }
+    }
+    Err(Error::Requested)
+}
+
+/// Its origin says that no source has this text.
+pub(crate) fn push_string(text: &str, out: &mut TokenBuf) -> Result<(), Error> {
+    push_one(&format!("{text:?}"), Origin::Mark(0), out)
+}
+
+/// All that the rule's `nth` variable matched, if it has that many.
+fn values<'a>(rule: &Rule, matched: &Matched<'a>, nth: usize) -> Vec<Value<'a>> {
+    match rule.variables.get(nth) {
+        Some(&variable) => matched.values_of(variable),
+        None => Vec::new(),
+    }
+}
+
+fn only<'a>(values: &[Value<'a>]) -> Result<Value<'a>, Error> {
+    match values {
+        [value] => Ok(*value),
+        _ => Err(Error::MalformedRules),
+    }
+}

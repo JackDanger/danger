@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An array of bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use stored
+from Rattle.layout.specs.Shape use multiples
+from Rattle.mir.specs.Constants use byte_constants
+from Rattle.x64_backend.specs.Statics use AreBytesFor, IsRow
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    Holder, WritesFields, Written, nothing_written, write_number
+from RattleLanguage.Syntax use Ty, aggregate_constant, int, u8
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Quantifiers use All
+from native.List use get_elem?, get_or, get_or-eq_default, length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev IsByte : ℕ → Type 0
+IsByte it = it < 256
+
+abbrev with_bytes : List ℕ → (start : ℕ) (earlier : ℕ → ℕ) → ℕ → ℕ
+with_bytes [] _ earlier = earlier
+with_bytes (first ∷ rest) start earlier =
+    with_bytes rest (start + 1) (stored 1 (0 + start) first earlier)
+
+bytes_keep : (bytes : List ℕ) (start : ℕ) (earlier : ℕ → ℕ) (i : ℕ)
+    → (i < start) ⊎ (start + length bytes ≤ i)
+    → with_bytes bytes start earlier i ≡ earlier i
+bytes_keep [] _ _ _ _ = refl
+bytes_keep (first ∷ rest) start earlier i outside =
+    bytes_keep rest (start + 1) _ i (omega only outside)
+    ∙ (stored_writes 1 (0 + start) first earlier).keeps i (omega only outside)
+
+stored_byte : (start byte : ℕ) (earlier : ℕ → ℕ) (i : ℕ)
+    → i ≡ start
+    → stored 1 (0 + start) byte earlier i ≡ byte % 256
+unfolding stored
+stored_byte start byte earlier i at = grind_qf only at
+
+bytes_show : (bytes : List ℕ) (start : ℕ) (earlier : ℕ → ℕ) (i j : ℕ)
+    → All IsByte bytes
+    → j < length bytes
+    → i ≡ start + j
+    → with_bytes bytes start earlier i ≡ get_or bytes j 0
+bytes_show [] _ _ _ _ _ inside _ = absurd omega
+bytes_show (first ∷ rest) start earlier i zero small _ at =
+    let is_low : first % 256 ≡ first = omega only (All-head IsByte first rest small) in
+    bytes_keep rest (start + 1) _ i (omega only at)
+    ∙ stored_byte start first earlier i (omega only at)
+    ∙ is_low
+bytes_show (first ∷ rest) start earlier i (suc j) small inside at =
+    bytes_show rest (start + 1) _ i j (All-tail IsByte first rest small) (omega only inside)
+      (omega only at)
+
+are_shown :
+    (bytes : List ℕ) → All IsByte bytes → (i : ℕ) → with_bytes bytes 0 (λ _. 0) i ≡ get_or bytes i 0
+are_shown bytes small i =
+    let cases : (i < length bytes) ⊎ (length bytes ≤ i) = omega only in
+    elim cases [
+      | inl inside ↦ bytes_show bytes 0 _ i i small inside (omega only)
+      | inr past ↦
+          bytes_keep bytes 0 _ i (omega only past) ∙ sym (get_or-eq_default bytes 0 {n = i} past)
+    ]
+
+mod _ (shapes : Shapes) (holder : Holder) (own : ShapeId)
+    (has_own : shapes.shape (int u8) ≡ some own) (is_one : shapes.size own ≡ 1) where
+  writes_bytes : (bytes : List ℕ) (start : ℕ) (offsets : ℕ → Option ℕ) (before : Written)
+      → ((index : ℕ) → offsets index ≡ get_elem? (multiples 1 start (length bytes)) index)
+      → WritesFields shapes holder
+          (byte_constants bytes)
+          offsets 0 before
+          (record before { bytes = with_bytes bytes start before.bytes })
+  writes_bytes [] _ _ _ _ = refl
+  writes_bytes (first ∷ rest) start offsets before are_these =
+      let middle = write_number (0 + start) 1 (some first) before in
+      (start, middle, are_these 0,
+        inr (own, has_own, ap (λ n. write_number (0 + start) n (some first) before) is_one),
+        writes_bytes rest (start + 1) (λ index. offsets (suc index)) middle
+          λ index. are_these (suc index))
+
+pub are_bytes_for : {shapes : Shapes} {ty : Ty} {shape own : ShapeId} {count : ℕ} (bytes : List ℕ)
+    → shapes.shape ty ≡ some shape
+    → shapes.shape (int u8) ≡ some own
+    → shapes.size own ≡ 1
+    → IsRow shapes shape 1 count
+    → count ≡ length bytes
+    → All IsByte bytes
+    → AreBytesFor shapes (aggregate_constant ty 0 (byte_constants bytes)) bytes
+are_bytes_for {shapes} {shape = shape} {own = own} bytes has_shape has_own is_one row is_count
+      small =
+    record {
+      writes = λ holder.
+          let after : Written = record { bytes = with_bytes bytes 0 λ _. 0; references = [] } in
+          let tag = shapes.tag shape in
+          (shape, after, has_shape,
+            writes_bytes shapes holder own has_own is_one bytes 0 (shapes.offset shape 0)
+              nothing_written
+              λ index. row.offsets index ∙ ap (λ n. get_elem? (multiples 1 0 n) index) is_count,
+            ap (λ number. write_number (0 + tag.start) tag.size number after) row.has_no_tag
+              ∙ ap (λ (it : ℕ → ℕ). record after { bytes = it }) (fun_ext (are_shown bytes small)));
+    }

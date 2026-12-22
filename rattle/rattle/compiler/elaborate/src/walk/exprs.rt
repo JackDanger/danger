@@ -1,0 +1,698 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Expressions as values.
+
+mod literals;
+mod operands;
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanDeliver, Has, HasAny, HasExpr, HasGiven, HasRvalue, HasTy, HasValue, IsReady, Keeps,
+    scope_count
+};
+ghost { from Rattle.typeck.specs.Ids use Column, HasRun };
+
+use crate::Error;
+use crate::draft::ScopeId;
+use crate::op::{Callee, Name, Op, Rvalue, Value, in_declared_order};
+use crate::place::{Place, Step};
+use crate::walk::places::{Need, need_for};
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Delivery, Destination, Walk};
+use base::Span;
+use base::checked::to_u32;
+use body::{BinaryOp, UnaryOp};
+pub(crate) use literals::numbered;
+use typeck::{Expr, ExprKind, Run};
+use types::{Access, Head, LangItem, Ty, Variance};
+
+/// What is left to do for an operand.
+#[derive(Clone, Copy)]
+pub(crate) enum Unfinished {
+    /// Finding the place that it is taken from.
+    Place(Need),
+    Value,
+}
+
+impl<'a> Walk<'a> {
+    /// Evaluates an expression whose temporaries end with it.
+    pub(crate) fn scoped(&mut self, todo: &mut Tasks<'a>, destination: Destination, expr: Expr)
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.outermost = Some(self.as_written(expr));
+        self.in_statement(todo, destination, expr);
+    }
+
+    /// The same, but those that are used as places last as long as `keeper`.
+    pub(crate) fn kept_by(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        expr: Expr,
+        keeper: ScopeId,
+    )
+        requires destination { HasAny self.old destination }
+        requires keeper { keeper < scope_count self.old }
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(expr);
+        self.outermost = Some(self.as_written(expr));
+        self.open.draft.open_scope(span);
+        self.open.draft.set_keeper(keeper);
+        then!(self, todo, after self.expr(todo, destination, expr), [Task::CloseScope(span)]);
+    }
+
+    /// Without the nodes that type checking put around it.
+    pub(crate) fn as_written(&self, expr: Expr) -> Expr
+        requires known { IsReady self.now × HasExpr self.now expr }
+        ensures typed { HasExpr self.now result }
+    {
+        let mut current = expr;
+        loop {
+            let written = self.tree.written(current);
+            current = match self.tree.kind(written) {
+                ExprKind::Called(inner) => inner,
+                ExprKind::Ascribe(inner, _) if self.tree.span(inner) == self.tree.span(written) =>
+                    inner,
+                _ => return written,
+            };
+        }
+    }
+
+    /// The same, where the scope is that of a statement or an arm around it.
+    pub(crate) fn in_statement(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        expr: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if self.leaves_no_temporary(destination, expr) {
+            return self.expr(todo, destination, expr);
+        }
+        let span = self.tree.span(expr);
+        self.open.draft.open_scope(span);
+        then!(self, todo, after self.expr(todo, destination, expr), [Task::CloseScope(span)]);
+    }
+
+    /// It leaves `is_outermost` changed, and the next task sets it again.
+    pub(crate) fn expr(&mut self, todo: &mut Tasks<'a>, destination: Destination, expr: Expr)
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.is_outermost = self.outermost == Some(expr);
+        self.evaluate(todo, destination, expr);
+    }
+
+    fn evaluate(&mut self, todo: &mut Tasks<'a>, destination: Destination, expr: Expr)
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        let mut to = Delivery {
+            destination,
+            expr,
+            name: std::mem::replace(&mut self.bound_to, Name::None),
+        };
+        if let Some(place) = destination
+            && self.cx.is_unit(ty)
+        {
+            let unit = Rvalue::Value(Value::Constant(ty, 0));
+            todo.push(self, Task::Push(span, Op::Assign(place, unit)));
+            (to.destination, to.name) = (None, Name::None);
+        }
+        self.evaluate_to(todo, to);
+    }
+
+    fn evaluate_to(&mut self, todo: &mut Tasks<'a>, to: Delivery)
+        requires to { CanDeliver self.old to }
+        requires known { IsReady self.old }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (destination, expr, span) = (to.destination, to.expr, self.tree.span(to.expr));
+        match self.tree.kind(expr) {
+            ExprKind::Constant(_) if destination.is_none() => {}
+            ExprKind::Call(callee, arguments) => self.call(todo, to, callee, arguments),
+            ExprKind::Const(id, types) if self.cx.types.literal(id).is_none() => {
+                let arguments = self.type_list(self.tree.types(types));
+                self.finish_call(to, Callee::Item(id, arguments), &[]);
+            }
+            ExprKind::Assign(None, place, value) => self.assignment(todo, span, place, value),
+            ExprKind::Assign(Some(op), target, source) => {
+                self.start_compound_assignment(todo, span, op, target, source)
+            }
+            ExprKind::Await(future, witness) => self.await_future(todo, to, future, witness),
+            ExprKind::Reborrow(source) => {
+                let place = self.or_temporary(destination, expr);
+                self.lend(todo, place, source);
+            }
+            // A callee may have no size, and then a call by value takes its reference.
+            ExprKind::Elements(_) | ExprKind::Subslice(..) => {
+                let place = self.or_temporary(destination, expr);
+                self.lend(todo, place, expr);
+            }
+            ExprKind::Value(inner) | ExprKind::Called(inner) => {
+                then!(self, todo, [Task::Expr(destination, inner)]);
+            }
+            ExprKind::Unpack(inner) => {
+                then!(self, todo, after self.place(todo, inner, Need::Move), [Task::Unpack(span)]);
+            }
+            ExprKind::NeverToAny(inner) => {
+                then!(
+                    self,
+                    todo,
+                    [Task::Expr(None, inner), Task::Push(span, Op::Unreachable)]
+                );
+            }
+
+            ExprKind::Block(statements, value) => {
+                self.block(todo, destination, span, statements, value)
+            }
+            ExprKind::Labeled(label, inner) => self.labeled(todo, destination, span, label, inner),
+            ExprKind::And(..) | ExprKind::Or(..) | ExprKind::Let(..) => {
+                self.truth_of(todo, destination, expr)
+            }
+            ExprKind::If(condition, on_true, on_false) => {
+                self.if_else(todo, destination, span, condition, on_true, on_false)
+            }
+            ExprKind::Match(origin, scrutinee, arms) => {
+                self.match_arms(todo, destination, span, origin, scrutinee, arms)
+            }
+            ExprKind::Loop(origin, label, inner) => {
+                self.repeat(todo, destination, span, origin, label, inner)
+            }
+            ExprKind::Finally(inner, cleanup) => {
+                self.with_finally(todo, destination, span, inner, cleanup)
+            }
+            ExprKind::Break(label, value) => self.break_out(todo, span, label, value),
+            ExprKind::Continue(label) => self.continue_loop(todo, span, label),
+            ExprKind::Return(value) => self.return_value(todo, span, value),
+            ExprKind::Unreachable => self.push(span, Op::Unreachable),
+            ExprKind::Prove(clause) => {
+                self.push(span, Op::Prove(to_u32(self.clauses.len())));
+                self.clauses.push(clause);
+            }
+
+            _ if self.may_call_library() => self.call_or_rvalue(todo, to),
+            _ => self.rvalue(todo, to),
+        }
+    }
+
+    pub(crate) fn deliver(&mut self, to: Delivery, rvalue: Rvalue)
+        requires rvalue { HasRvalue self.old rvalue }
+        requires known { IsReady self.old × CanDeliver self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        let place = self.or_temporary(to.destination, to.expr);
+        let assignment = Op::Assign(place, rvalue);
+        self.open
+            .draft
+            .push_named(self.tree.span(to.expr), to.name, assignment);
+        self.discard_unless_wanted(to.destination, place);
+    }
+
+    fn leaves_no_temporary(&self, destination: Destination, expr: Expr) -> bool
+        requires destination { HasAny self.now destination }
+        requires known { HasExpr self.now expr }
+    {
+        match self.tree.kind(expr) {
+            ExprKind::Variable(_) => destination.is_some(),
+            ExprKind::Block(..) => !self.tree.settings().late_temporaries,
+            kind => matches!(kind, ExprKind::Constant(_) | ExprKind::Unreachable),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn or_temporary(&mut self, destination: Destination, expr: Expr) -> Place
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old expr }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        match destination {
+            Some(place) => place,
+            None => self.temporary(self.tree.span(expr), self.tree.ty(expr)),
+        }
+    }
+
+    pub(crate) fn discard_unless_wanted(&mut self, destination: Destination, place: Place)
+        requires destination { HasAny self.old destination }
+        requires place { Has self.old place }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if destination.is_none() {
+            self.pending(place);
+        }
+    }
+
+    fn is_in_temporary(&self, place: Expr) -> bool
+        requires known { IsReady self.now × HasExpr self.now place }
+    {
+        let mut current = place;
+        loop {
+            current = match self.tree.kind(current) {
+                ExprKind::Field(base, _) => base,
+                ExprKind::Index(base, _) if self.cx.types.head(self.tree.ty(base)) == Head::Array =>
+                    base,
+                kind => return !kind.is_place(),
+            };
+        }
+    }
+
+    pub(crate) fn rvalue(&mut self, todo: &mut Tasks<'a>, to: Delivery)
+        requires known { IsReady self.old × CanDeliver self.old to }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let expr = to.expr;
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        match self.tree.kind(expr) {
+            ExprKind::Borrow(access, inner) => match self.short_path(inner) {
+                Some(place) => self.deliver_borrow(to, access, place),
+                None => then!(self, todo, after self.place(todo, inner, need_for(access)), [
+                    Task::Borrow(to, access)
+                ]),
+            },
+            ExprKind::Reserve(inner) => {
+                then!(self, todo, after self.place(todo, inner, Need::Write), [
+                    Task::Borrow(to, Access::Unique)
+                ]);
+            }
+            ExprKind::Address(inner) => {
+                if self.is_in_temporary(inner) {
+                    self.cx.report(span, Error::AddressOfTemporary);
+                }
+                let is_mutable = self.cx.types.head(ty) == Head::Pointer { is_mutable: true };
+                let need = if is_mutable { Need::Write } else { Need::Read };
+                then!(self, todo, after self.place(todo, inner, need), [
+                    Task::Address(to, is_mutable)
+                ]);
+            }
+            ExprKind::Unary(op, inner) => match self.start_operand(inner, true) {
+                Ok(value) => self.deliver(to, Rvalue::Unary(unary(op), value)),
+                Err(rest) => then!(self, todo, after self.finish_operand(todo, inner, rest), [
+                    Task::Unary(to, unary(op))
+                ]),
+            },
+            ExprKind::Binary(op, left, right) if self.is_lent(left) && !self.is_plain(right) =>
+                then!(
+                    self,
+                    todo,
+                    [
+                        Task::Place(left, Need::Read),
+                        Task::CopyLent(self.tree.span(left)),
+                        Task::LastOperand(right),
+                        Task::EndLoan(span),
+                        Task::BinaryOfBoth(to, binary(op)),
+                    ]
+                ),
+            ExprKind::Binary(op, left, right) => {
+                match self.start_operand(left, self.is_plain(right)) {
+                    Ok(first) => self.right_operand(todo, to, binary(op), first, right),
+                    Err(rest) => then!(self, todo, after self.finish_operand(todo, left, rest), [
+                        Task::RightOperand(to, binary(op), right)
+                    ]),
+                }
+            }
+            ExprKind::ConstParameter(it) => self.const_parameter(to, it),
+            ExprKind::Cast(inner) => match self.start_operand(inner, true) {
+                Ok(value) => self.deliver_cast(to, value),
+                Err(rest) => then!(self, todo, after self.finish_operand(todo, inner, rest), [
+                    Task::Cast(to)
+                ]),
+            },
+            ExprKind::WideConstant(bits) => self.deliver(to, Rvalue::WideConstant(bits)),
+            ExprKind::Text(id, count) => self.text(to, id, count),
+            ExprKind::Function(id, types) => {
+                let callee = self.item_callee(expr, id, types);
+                self.deliver(to, Rvalue::Function(callee));
+            }
+            ExprKind::Ascribe(inner, written) => {
+                let value = self.temporary(span, ty);
+                then!(
+                    self,
+                    todo,
+                    [
+                        Task::Expr(Some(value), inner),
+                        Task::Ascribed(to, value, written)
+                    ]
+                );
+            }
+            ExprKind::Update(fields, base) => self.updated(todo, to, fields, base),
+            ExprKind::Construct(variant, fields) => self.literal(todo, to, variant, fields),
+            ExprKind::Repeat(element, count) => {
+                then!(self, todo, after self.operand(todo, element), [Task::Repeat(to, element, count)]);
+            }
+            ExprKind::Closure(index) => self.closure(todo, to, index),
+            ExprKind::ToSlice(inner, _) if self.is_lasting_and_empty(inner) => self.empty_slice(to),
+            ExprKind::ToSlice(inner, count) => {
+                then!(self, todo, after self.last_operand(todo, inner), [Task::ToSlice(to, count)]);
+            }
+            ExprKind::Table(witnesses) => {
+                let list = self.type_list(self.tree.types(witnesses));
+                self.deliver(to, Rvalue::Table(ty, list));
+            }
+            _ => match self.start_operand(expr, true) {
+                Ok(value) => self.deliver_value(to, value),
+                Err(rest) => then!(self, todo, after self.finish_operand(todo, expr, rest), [
+                    Task::Deliver(to)
+                ]),
+            },
+        }
+    }
+
+    pub(crate) fn deliver_value(&mut self, to: Delivery, value: Value)
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × CanDeliver self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        self.used(value);
+        self.deliver(to, Rvalue::Value(value));
+    }
+
+    pub(crate) fn deliver_borrow(&mut self, to: Delivery, access: Access, place: Place)
+        requires place { Has self.old place }
+        requires known { IsReady self.old × CanDeliver self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        let (ty, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        let rvalue = self.borrow_as(span, access, place, ty);
+        self.deliver(to, rvalue);
+    }
+
+    pub(crate) fn right_operand(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        op: BinaryOp,
+        left: Value,
+        right: Expr,
+    )
+        requires left { HasValue self.old left }
+        requires known { IsReady self.old × CanDeliver self.old to × HasExpr self.old right }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match self.start_operand(right, true) {
+            Ok(value) => self.deliver(to, Rvalue::Binary(op, left, value)),
+            Err(rest) => then!(self, todo, after self.finish_operand(todo, right, rest), [
+                Task::Binary(to, op, left)
+            ]),
+        }
+    }
+
+    pub(crate) fn ascribed(&mut self, to: Delivery, value: Place, written: Ty)
+        requires value { Has self.old value }
+        requires known { IsReady self.old × CanDeliver self.old to × HasTy self.old written }
+        ensures { Keeps self.old self.new }
+    {
+        let ascription = Op::Ascribe(value, Variance::Invariant, written);
+        self.push(self.tree.span(to.expr), ascription);
+        self.deliver(to, Rvalue::Value(Value::Move(value)));
+    }
+
+    /// Whether this is `&mut []`, or `&[]` in a generic function. No static can stand for those, so a call does.
+    fn is_lasting_and_empty(&self, reference: Expr) -> bool
+        requires known { IsReady self.now × HasExpr self.now reference }
+    {
+        let mut value = reference;
+        while let ExprKind::Borrow(_, inner) | ExprKind::Deref(inner) = self.tree.kind(value) {
+            value = inner;
+        }
+        let ExprKind::Construct(_, elements) = self.tree.kind(value) else {
+            return false;
+        };
+        let is_unique = self.cx.access(self.tree.ty(reference)) == Some(Access::Unique);
+        let is_generic = !self.cx.types.header().generics().parameters().is_empty();
+        self.is_run_time && self.tree.fields(elements).is_empty() && (is_unique || is_generic)
+    }
+
+    fn empty_slice(&mut self, to: Delivery)
+        requires known { IsReady self.old × CanDeliver self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        let (ty, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        let function = if self.cx.lang_of(ty) == Some(LangItem::MutSlice) {
+            "empty_mut"
+        } else {
+            "empty"
+        };
+        if let Some(callee) = self.slice_function(span, &["slice", "views"], function, ty) {
+            self.finish_call(to, callee, &[]);
+        }
+    }
+
+    pub(crate) fn to_slice(&mut self, to: Delivery, count: Ty, reference: Value)
+        requires reference { HasValue self.old reference }
+        requires known { IsReady self.old × CanDeliver self.old to × HasTy self.old count }
+        ensures { Keeps self.old self.new }
+    {
+        let plain = self.as_unpinned(self.tree.span(to.expr), reference);
+        self.used(plain);
+        self.deliver(to, Rvalue::ToSlice(plain, count));
+    }
+
+    /// Makes a `&mut` of a `&pin mut`, for a `PinRef` to hold.
+    fn as_unpinned(&mut self, span: Span, reference: Value) -> Value
+        requires reference { HasValue self.old reference }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasValue self.new result }
+    {
+        if let Value::Move(holder) = reference
+            && self.cx.access(self.ty_of(holder)) == Some(Access::Pinned)
+            && let Some(&pointee) = self.cx.types.children(self.ty_of(holder)).first()
+        {
+            let place = self.step(holder, Step::Deref, pointee);
+            let ty = self.cx.types.reference(Access::Unique, pointee);
+            return self.computed(span, ty, Rvalue::Borrow(Access::Unique, place));
+        }
+        reference
+    }
+
+    // Assignments evaluate their right side first.
+
+    fn assignment(&mut self, todo: &mut Tasks<'a>, span: Span, target: Expr, source: Expr)
+        requires known { IsReady self.old × HasExpr self.old target × HasExpr self.old source }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let is_trivial = self.cx.is_trivial(self.tree.ty(target));
+        self.bound_to = self.name_of(target);
+        let is_one_step = is_trivial
+            && !self.may_call_library()
+            && matches!(
+                self.tree.kind(source),
+                ExprKind::Constant(_)
+                    | ExprKind::Unary(..)
+                    | ExprKind::Binary(..)
+                    | ExprKind::Cast(_)
+            );
+        if let ExprKind::Variable(variable) = self.tree.kind(target)
+            && is_one_step
+        {
+            let place = self.mention(variable, span.start());
+            return then!(self, todo, [Task::Expr(Some(place), source)]);
+        }
+
+        if let ExprKind::Construct(variant, fields) = self.tree.kind(source)
+            && !is_trivial
+            && self.cx.definition(self.tree.ty(source)).is_none()
+            && !self.is_quiet(target)
+        {
+            return self.assign_literal(todo, span, target, variant, fields);
+        }
+
+        // A closure captures only once its target has been found.
+        if matches!(self.tree.kind(source), ExprKind::Closure(_)) {
+            self.bound_to = Name::None;
+            then!(self, todo, after self.place(todo, target, Need::Write), [
+                Task::Operand(source),
+                Task::Store(span, is_trivial),
+            ]);
+        } else {
+            then!(self, todo, after self.operand(todo, source), [
+                Task::ForgetName,
+                Task::Place(target, Need::Write),
+                Task::Store(span, is_trivial),
+            ]);
+        }
+    }
+
+    pub(crate) fn store(&mut self, span: Span, is_trivial: bool, place: Place, value: Value)
+        requires place { Has self.old place }
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        self.used(value);
+        if is_trivial {
+            self.assign(span, place, Rvalue::Value(value));
+        } else {
+            self.replace(span, place, value);
+        }
+    }
+
+    /// A tuple's or an array's parts wait separately for the target, which may jump.
+    fn assign_literal(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        span: Span,
+        target: Expr,
+        variant: u32,
+        fields: Run,
+    )
+        requires known {
+            IsReady self.old
+            × HasExpr self.old target
+            × HasRun self.old.tree.now Column.fields fields
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.bound_to = Name::None;
+        let written = self.tree.fields(fields);
+        then!(self, todo, after self.field_operands(todo, written), [
+            Task::Place(target, Need::Write),
+            Task::StoreLiteral(span, target, variant, written),
+        ]);
+    }
+
+    pub(crate) fn store_literal(
+        &mut self,
+        span: Span,
+        target: Expr,
+        variant: u32,
+        values: Vec<(u32, Value)>,
+        place: Place,
+    )
+        requires values { HasGiven self.old values }
+        requires place { Has self.old place }
+        requires known { IsReady self.old × HasExpr self.old target }
+        ensures { Keeps self.old self.new }
+    {
+        let ty = self.tree.ty(target);
+        let rvalue = self.construct_nested(span, ty, variant, in_declared_order(values).as_slice());
+        let value = self.computed(span, ty, rvalue);
+        self.used(value);
+        self.replace(span, place, value);
+    }
+
+    pub(crate) fn compound_assignment(
+        &mut self,
+        span: Span,
+        op: typeck::BinaryOp,
+        target: Expr,
+        place: Place,
+        source: Expr,
+        value: Value,
+    )
+        requires place { Has self.old place }
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × HasExpr self.old target × HasExpr self.old source }
+        ensures { Keeps self.old self.new }
+    {
+        let (ty, name) = (self.tree.ty(target), self.name_of(target));
+        let right = (self.tree.ty(source), value);
+        let rvalue = self.compound_rvalue(span, op, (ty, Value::Copy(place)), right);
+        self.open
+            .draft
+            .push_named(span, name, Op::Assign(place, rvalue));
+    }
+
+    fn compound_rvalue(
+        &mut self,
+        span: Span,
+        op: typeck::BinaryOp,
+        left: (Ty, Value),
+        right: (Ty, Value),
+    ) -> Rvalue
+        requires left { HasValue self.old left.1 }
+        requires right { HasValue self.old right.1 }
+        requires known { IsReady self.old × HasTy self.old left.0 × HasTy self.old right.0 }
+        ensures keeps { Keeps self.old self.new }
+        ensures exists { HasRvalue self.new result }
+    {
+        let plain = Rvalue::Binary(binary(op), left.1, right.1);
+        let Some(lang) = self.checked_operator(op, left.0) else {
+            return plain;
+        };
+        if let Some(operator) = self.in_place(lang, left.0) {
+            return self.checked_rvalue(span, operator, left.1, right);
+        }
+        let Some((callee, values)) = self.operator_call(span, lang, left, right) else {
+            return plain;
+        };
+        let result = Value::Move(self.call_into_temporary(span, left.0, callee, values.as_slice()));
+        self.used(result);
+        Rvalue::Value(result)
+    }
+
+    /// The variable that a place starts from.
+    pub(crate) fn name_of(&self, place: Expr) -> Name
+        requires known { IsReady self.now × HasExpr self.now place }
+    {
+        let mut current = place;
+        loop {
+            current = match self.tree.kind(current) {
+                ExprKind::Variable(variable) => {
+                    return Name::Written(self.tree.variable(variable).name());
+                }
+                ExprKind::Field(base, _)
+                | ExprKind::Deref(base)
+                | ExprKind::Index(base, _)
+                | ExprKind::OverloadedDeref(base)
+                | ExprKind::OverloadedIndex(base, _)
+                | ExprKind::Elements(base)
+                | ExprKind::Subslice(base, _) => base,
+                _ => return Name::None,
+            };
+        }
+    }
+}
+
+fn unary(op: typeck::UnaryOp) -> UnaryOp {
+    match op {
+        typeck::UnaryOp::Neg => UnaryOp::Neg,
+        typeck::UnaryOp::Not => UnaryOp::Not,
+    }
+}
+
+fn binary(op: typeck::BinaryOp) -> BinaryOp {
+    match op {
+        typeck::BinaryOp::Add => BinaryOp::Add,
+        typeck::BinaryOp::Sub => BinaryOp::Sub,
+        typeck::BinaryOp::Mul => BinaryOp::Mul,
+        typeck::BinaryOp::Div => BinaryOp::Div,
+        typeck::BinaryOp::Rem => BinaryOp::Rem,
+        typeck::BinaryOp::BitAnd => BinaryOp::BitAnd,
+        typeck::BinaryOp::BitOr => BinaryOp::BitOr,
+        typeck::BinaryOp::BitXor => BinaryOp::BitXor,
+        typeck::BinaryOp::Shl => BinaryOp::Shl,
+        typeck::BinaryOp::Shr => BinaryOp::Shr,
+        typeck::BinaryOp::Eq => BinaryOp::Eq,
+        typeck::BinaryOp::Ne => BinaryOp::Ne,
+        typeck::BinaryOp::Lt => BinaryOp::Lt,
+        typeck::BinaryOp::Le => BinaryOp::Le,
+        typeck::BinaryOp::Gt => BinaryOp::Gt,
+        typeck::BinaryOp::Ge => BinaryOp::Ge,
+    }
+}

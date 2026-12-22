@@ -1,0 +1,329 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The locals of the parameters and the variables.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Homes use
+    IsStoredAt, scan_of, unused, usage_at, variables_of, with_parameters
+from Rattle.specializer.specs.Internal.Packing use
+    HasLocal, IsLaid, IsLaidOut, IsWriting, Job, Keeps, State, WritesHeader, WritesLocals, homes_at,
+    state
+from Rattle.specializer.specs.Internal.Terms.Steps use IsBefore, IsWrittenType, Writes, WritesAs
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Lemmas.Packing.Going use keeps_itself, keeps_then
+from Rattle.specializer.specs.Lemmas.Packing.Typing use
+    elsewhere, is_listed, keeps_terms, lives_alike, right_here, same_field, shared_later,
+    still_laid_out, still_local, type_means, wrote_type
+from Rattle.specializer.specs.Lemmas.Sweep.Rows use row_at, row_count
+from Rattle.specializer.specs.Lemmas.Walk.Sources use slice_at, slice_is_long
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.PackHomes use Homes
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Instruction as Instruction, pack-homes-Usage as Usage
+from Rattle.specializer_passes.specs.Lemmas.Packing.Finding use lives_are_found
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+from Rattle.specializer_passes.specs.Packing use IsShared, gives_value, no_home
+from RattleLists.Cases use same_found
+from RattleLists.Elements use at_end, front_or_end, is_below
+from RattleSpecializer.Meaning use at
+from native.Bool use eqb, ltb
+from native.List use
+    get_elem?, get_elem? as slice_get, get_elem?-eq-get_or, get_or, length, length-append,
+    length-set, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (store : Store) (code : Code) where
+  -- This many parameters and variables have their locals.
+  pub record IsHeaded (job : Job store code) (first : List Usage) (it : State) (early late : ℕ)
+      : Type 1 where
+    pub writing : IsWriting job it
+    pub count : length it.values ≡ length first
+    pub folds :
+        (value : ℕ) → (usage_at it.values value).is_folded ≡ (usage_at first value).is_folded
+    pub last : (value : ℕ) → (usage_at it.values value).last ≡ (usage_at first value).last
+    pub lends : (value : ℕ) → (usage_at it.values value).lends ≡ (usage_at first value).lends
+    pub given : (value : ℕ) → value < early → (usage_at it.values value).home ≡ value
+    pub found :
+        (value : ℕ) → early ≤ value → (usage_at it.values value).home ≡ (usage_at first value).home
+    pub parameters : (index : ℕ) → index < early → HasLocal job it index (at job.frame index).ty
+    pub variables : (number term : ℕ)
+        → number < late
+        → get_elem? (variables_of store code) number ≡ some term
+        → HasLocal job it (code.parameter_count + number) term
+    pub are_laid_out :
+        (index : ℕ) (ty : Ty) → get_elem? it.locals index ≡ some ty → IsLaidOut job it ty
+
+  pub record Heads (terms later : Terms) (first values : List Usage) (locals all : List Ty)
+      (parameters variables : ℕ) : Type 1 where
+    pub count : length all ≡ parameters + variables
+    pub fits : length all < 2 ^ 32
+    pub at : (graph : Graph)
+        → Keeps (state terms graph first locals) (state later graph values all)
+          × ((job : Job store code)
+              → IsWriting job (state terms graph first locals)
+              → length first ≡ code.instructions.len
+              → IsHeaded job first (state later graph values all) parameters variables)
+
+  pub heads_nothing : (terms : Terms) (first : List Usage) (locals : List Ty)
+      → Heads terms terms first first locals [] 0 0
+  heads_nothing terms first locals = record {
+    count = refl;
+    fits = omega;
+    at = λ graph. (record { changes = (keeps_itself (state terms graph first locals)).changes },
+        λ _ writing _. record {
+          writing = record {
+            holds = writing.holds;
+            output = writing.output;
+            reads = writing.reads;
+          };
+          count = refl;
+          folds = λ _. refl;
+          last = λ _. refl;
+          lends = λ _. refl;
+          given = λ _ never. absurd (omega never);
+          found = λ _ _. refl;
+          parameters = λ _ never. absurd (omega never);
+          variables = λ _ _ never _. absurd (omega never);
+          are_laid_out = λ _ _ never. absurd (cc only never);
+        });
+  }
+
+  record IsTyped (job : Job store code) (old new : State) (term : ℕ) : Type 1 where
+    writing : IsWriting job new
+    still : (local other : ℕ) → HasLocal job old local other → HasLocal job new local other
+    last : HasLocal job new (length old.locals) term
+    are_laid_out :
+        (index : ℕ) (other : Ty) → get_elem? new.locals index ≡ some other → IsLaidOut job new other
+
+  mod _ {middle later : Terms} (values : List Usage) (all : List Ty) (term : ℕ) (ty : Ty)
+      (steps : WritesAs middle later term
+        λ d. IsWrittenType d (graph_of later) later.output term (ty_of ty))
+      (writes : Writes middle later) (fits : length all + 1 < 2 ^ 32) where
+    is_typed :
+        (graph : Graph) (more : List Usage) (job : Job store code) {first : List Usage} {p v : ℕ}
+        → IsHeaded job first (state middle graph values all) p v
+        → IsLaid job.frame term
+        → IsTyped job (state middle graph values all) (state later graph more (all ++ [ ty ])) term
+    is_typed graph more job headed laid =
+        let keeps = keeps_terms graph values more all (all ++ [ ty ]) steps writes in
+        let longer : IsBefore all (all ++ [ ty ]) = record { more = [ ty ]; is = refl } in
+        let (writing, written) =
+          wrote_type job graph values more all (all ++ [ ty ]) term steps writes headed.writing
+            (type_means job.frame term laid) in
+        let (_, (own, value, _, _, has_layout)) = laid in
+        record {
+          writing = writing;
+          still = still_local job keeps headed.writing longer;
+          last = (ty, at_end all ty, written);
+          are_laid_out = λ index other there. elim (front_or_end all ty index there) [
+            | inl front ↦
+                still_laid_out job keeps headed.writing other
+                  (headed.are_laid_out index other front)
+            | inr (_, same) ↦
+                subst (IsLaidOut job (state later graph more (all ++ [ ty ]))) same
+                  (term, own, written, value, has_layout)
+          ];
+        }
+
+    pub adds_parameter :
+        {terms : Terms} {first : List Usage} {locals : List Ty} (index : ℕ) (row : Instruction)
+        (usage : Usage)
+        → index < code.parameter_count
+        → IsStoredAt store code index row × (term ≡ row.ty)
+        → usage ≡ usage_at values index
+        → Heads terms middle first values locals all index 0
+        → Heads terms later first
+            (set values index (record usage { home = index }))
+            locals
+            (all ++ [ ty ])
+            (index + 1)
+            0
+    adds_parameter index row usage early (stored, is_term) is_usage earlier =
+        let housed = record usage { home = index } in
+        let more = set values index housed in
+        record {
+          count = omega (earlier.count, length-append all [ ty ]);
+          fits = omega (fits, length-append all [ ty ]);
+          at = λ graph.
+              (keeps_then (earlier.at graph).0
+                  (keeps_terms graph values more all (all ++ [ ty ]) steps writes),
+                λ job writing count.
+                  let headed = (earlier.at graph).1 job writing count in
+                  let (is_parameter, (old_type, _, laid)) =
+                    job.is_frame.rows.parameters index (omega (early, job.is_frame.counts.0)) in
+                  let inside : index < length values = omega only (headed.count, count,
+                    row_count job.is_frame,
+                    is_listed job.frame index λ idle. cc only (idle, is_parameter)) in
+                  let found : slice_get values index ≡ Some usage =
+                    rw is_usage (get_elem?-eq-get_or values unused {n = index} inside) in
+                  let is =
+                    (row_at job.is_frame index (omega (inside, headed.count, count)) stored).is in
+                  let own : (at job.frame index).ty ≡ term = rw is (sym is_term) in
+                  let typed = is_typed graph more job headed (old_type, rw own at laid) in
+                  let others = λ (value : ℕ) (differs : ¬ (value ≡ index)).
+                    ap (λ (it : Usage). it.home)
+                      (elsewhere values index usage housed found value differs) in
+                  record {
+                    writing = typed.writing;
+                    count = length-set values index _ ∙ headed.count;
+                    folds = λ value.
+                        same_field values index usage housed found (λ it. it.is_folded) refl value
+                        ∙ headed.folds value;
+                    last = λ value.
+                        same_field values index usage housed found (λ it. it.last) refl value
+                        ∙ headed.last value;
+                    lends = λ value.
+                        same_field values index usage housed found (λ it. it.lends) refl value
+                        ∙ headed.lends value;
+                    given = λ value below.
+                        by_cases (eqb value index)
+                          (λ p.
+                            let same : value ≡ index = grind_qf only p in
+                            rw same (
+                              ap (λ (it : Usage). it.home)
+                                (right_here values index usage housed found)))
+                          λ p.
+                            others value (grind_qf only p)
+                            ∙ headed.given value (grind_qf only (p, below));
+                    found = λ value above.
+                        others value (λ p. omega (p, above)) ∙ headed.found value (omega above);
+                    parameters = λ value below.
+                        by_cases (eqb value index)
+                          (λ p.
+                            let same : value ≡ index = grind_qf only p in
+                            let place : length all ≡ index = omega earlier.count in
+                            rw (same, own) (rw place at typed.last))
+                          λ p.
+                            typed.still value _
+                              (headed.parameters value (grind_qf only (p, below)));
+                    variables = λ _ _ never _. absurd (omega never);
+                    are_laid_out = typed.are_laid_out;
+                  });
+        }
+
+    pub adds_variable : {terms : Terms} {first : List Usage} {locals : List Ty} (number : ℕ)
+        → number < code.variables.len
+        → term ≡ get_or store.lists (code.variables.start + number) 0
+        → Heads terms middle first values locals all code.parameter_count number
+        → Heads terms later first values locals (all ++ [ ty ]) code.parameter_count (number + 1)
+    adds_variable number early found earlier = record {
+      count = omega (earlier.count, length-append all [ ty ]);
+      fits = omega (fits, length-append all [ ty ]);
+      at = λ graph.
+          (keeps_then (earlier.at graph).0
+              (keeps_terms graph values values all (all ++ [ ty ]) steps writes),
+            λ job writing count.
+              let headed = (earlier.at graph).1 job writing count in
+              let listed =
+                slice_at store.lists code.variables.start code.variables.len number early
+                ∙ ap some (sym found) in
+              let (old_type, _, laid) = job.variables number term listed in
+              let typed = is_typed graph values job headed (old_type, laid) in
+              record {
+                writing = typed.writing;
+                count = headed.count;
+                folds = headed.folds;
+                last = headed.last;
+                lends = headed.lends;
+                given = headed.given;
+                found = headed.found;
+                parameters = λ value below. typed.still value _ (headed.parameters value below);
+                variables = λ other its below there.
+                    by_cases (eqb other number)
+                      (λ p.
+                        let same : other ≡ number = grind_qf only p in
+                        rw (same, same_found (rw same at there) listed)
+                          (rw earlier.count at typed.last))
+                      λ p.
+                        typed.still _ its
+                          (headed.variables other its (grind_qf only (p, below)) there);
+                are_laid_out = typed.are_laid_out;
+              });
+    }
+
+  is_header : {terms later : Terms} (old new : Homes) {locals all : List Ty}
+      → Heads terms later old.values new.values locals all code.parameter_count code.variables.len
+      → WritesHeader store code terms later old new locals all
+  is_header {terms} {later} old new {locals} {all} heads graph = ((heads.at graph).0,
+      λ job writing count found.
+        let headed = (heads.at graph).1 job writing count in
+        let homes = homes_at job (state later graph new.values all) in
+        let is_later : (value : ℕ)
+            → code.parameter_count ≤ value
+            → (homes.home value ≡ no_home)
+              ⊎ IsShared job.frame (variables_of store code) homes value =
+          λ value late.
+            let same = headed.found value late in
+            elim (found.each value) [
+              | inl nowhere ↦ inl (same ∙ nowhere)
+              | inr shared ↦ inr (
+                  shared_later job (state terms graph old.values locals)
+                    (state later graph new.values all) value same shared)
+            ] in
+        record {
+          writing = headed.writing;
+          count = headed.count ∙ count;
+          lives = lives_alike headed.folds refl (lives_are_found _ _ job.last (scan_of old) found);
+          each = λ value.
+              by_cases (ltb value code.parameter_count)
+                (λ p.
+                  let early : value < code.parameter_count = grind_qf only p in
+                  let home = headed.given value early in
+                  inr (
+                    inr (early,
+                      record {
+                        gives =
+                            ap gives_value
+                              (job.is_frame.rows.parameters value
+                                (omega (early, job.is_frame.counts.0))).0;
+                        is_local = omega (home, early, heads.count);
+                        no_variable = inl (omega (home, early));
+                        after_others = λ other same less.
+                            absurd
+                              (omega (headed.given other (omega (less, early)), same, home, less));
+                      })))
+                λ p. elim (is_later value (grind_qf only p)) [
+                  | inl nowhere ↦ inl nowhere
+                  | inr shared ↦ inr (inl shared)
+                ];
+          lasts = λ value. omega (found.covered value, headed.last value);
+          lenders = λ value. inl (headed.lends value ∙ found.lends_none value);
+          parameters = λ index early. (headed.given index early, headed.parameters index early);
+          variables = λ number term there.
+              headed.variables number term
+                (omega (is_below _ number there,
+                  slice_is_long store.lists code.variables.start code.variables.len))
+                there;
+          has_room = (omega heads.count, omega heads.fits);
+          are_laid_out = headed.are_laid_out;
+          owes = λ position _ early calls.
+              let own =
+                (job.is_frame.rows.parameters position (omega (early, job.is_frame.counts.0))).0 in
+              absurd (cc only (sym own ∙ calls));
+        })
+
+  -- The same, whichever homes are found afterwards.
+  abbrev pub HeadsAny :
+      (terms later : Terms) (locals all : List Ty) (parameters variables : ℕ) → Type 1
+  HeadsAny terms later locals all parameters variables =
+      (first : List Usage)
+      → Heads terms later first (with_parameters first parameters) locals all parameters variables
+
+  pub writes_locals : {terms later : Terms} {locals all : List Ty}
+      → HeadsAny terms later locals all code.parameter_count code.variables.len
+      → WritesLocals store code terms later locals all
+  writes_locals heads old new housed = is_header old new (rw housed (heads old.values))
+
+pub one_more_parameter : (values : List Usage) (count : ℕ)
+    → let earlier = with_parameters values count in
+      with_parameters values (count + 1)
+      ≡ set earlier count (record (usage_at earlier count) { home = count })
+one_more_parameter values count = let next : count + 1 ≡ suc count = omega in rw next

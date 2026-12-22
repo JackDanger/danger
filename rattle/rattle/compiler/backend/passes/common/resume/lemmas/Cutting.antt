@@ -1,0 +1,472 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The piece at which some code starts runs that code, and so does each label's.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.mir.specs.Walks use all_in_arms, all_in_body, all_in_statement
+from Rattle.resume.specs.Cutting use
+    Cut, State, after_plain, cut, cut_arms, cut_statement, has_label, is_label, placed_arms,
+    settled, starting
+from Rattle.resume.specs.Lemmas.Pieces use
+    AreWithin, added-within, goes-append, goes-block, goes-placed, goes-skip, is_added,
+    means-with_plain, same_branch, same_switch, still_within, with_plain-within
+from Rattle.resume.specs.Lemmas.Running use arm_for, then_skip
+from Rattle.resume.specs.Pieces use jump, placed
+from Rattle.resume.specs.Worlds use
+    Agrees, Handler, Run, World, downward, goes, handler, into, means
+from RattleDenotation.Coroutine use append, first_of, from_label, inside, inside_arms
+from RattleDenotation.Denotation use normally
+from RattleLanguage.Options use any, bind, find, is_some, only_if
+from RattleLanguage.Syntax use
+    Arms, Body, Operand, Statement, arm, block, label, loop, otherwise, skip, switch, with_storage,
+    with_witness, ◌⨾◌
+from RattleMirOptimizer.Proofs.Bodies use append-skip, append_assoc
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Code with no label
+
+neither : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+neither true _ never = absurd (false≢true (sym never))
+neither false _ is = (refl, is)
+
+abbrev HasNone : List Statement → Type 0
+HasNone all = any is_label all ≡ false
+
+mod _ (n : ℕ) where
+  mutual
+    not_in_body : (body : Body) (after : List Statement)
+        → HasNone (all_in_body body after)
+        → (from_label n body ≡ none) × HasNone after
+    not_in_body skip _ is = (refl, is)
+    not_in_body (first ⨾ rest) after is =
+        let others = all_in_body rest after in
+        let parts = neither (is_label first) (any is_label (all_in_statement first others)) is in
+        let own = not_inside first others parts.0 parts.1 in
+        let later = not_in_body rest after own.1 in
+        (λ i. first_of (bind (own.0 i) λ part. some (append part rest)) (later.0 i), later.1)
+
+    not_inside : (it : Statement) (after : List Statement)
+        → is_label it ≡ false
+        → HasNone (all_in_statement it after)
+        → (inside n it ≡ none) × HasNone after
+    not_inside (label _) _ never _ = absurd (false≢true (sym never))
+    not_inside (block body) after _ is =
+        let own = not_in_body body after is in
+        (λ i. bind (own.0 i) λ part. some (block part ⨾ skip), own.1)
+    not_inside (loop body) after _ is =
+        let own = not_in_body body after is in
+        (λ i. bind (own.0 i) λ part. some (block part ⨾ loop body ⨾ skip), own.1)
+    not_inside (with_storage _ _ body) after _ is = (refl, (not_in_body body after is).1)
+    not_inside (with_witness _ _ _ _ body) after _ is = (refl, (not_in_body body after is).1)
+    not_inside (Statement.cond _ on_true on_false) after _ is =
+        let own = not_in_body on_true (all_in_body on_false after) is in
+        let later = not_in_body on_false after own.1 in
+        (λ i. first_of (own.0 i) (later.0 i), later.1)
+    not_inside (switch _ arms) after _ is = not_in_arms arms after is
+    not_inside _ _ _ is = (refl, is)
+
+    not_in_arms : (arms : Arms) (after : List Statement)
+        → HasNone (all_in_arms arms after)
+        → (inside_arms n arms ≡ none) × HasNone after
+    not_in_arms (otherwise body) after is = not_in_body body after is
+    not_in_arms (arm _ body rest) after is =
+        let own = not_in_body body (all_in_arms rest after) is in
+        let later = not_in_arms rest after own.1 in (λ i. first_of (own.0 i) (later.0 i), later.1)
+
+-- ## What each step keeps
+
+abbrev pub HasLabels : State → Type 0
+HasLabels it = AreWithin (length it.pieces) (map (λ (each : ℕ × ℕ). each.1) it.labels)
+
+mod _ (w : World) where
+  abbrev pub entry : List (ℕ × ℕ) → (n : ℕ) → Option Run
+  entry [] _ = none
+  entry (first ∷ later) n = cond (eqb first.0 n) (some (w.piece first.1)) (entry later n)
+
+  abbrev pub or_else : Option Body → Handler → Option Run → Option Run
+  or_else (some part) h _ = some (goes w part h)
+  or_else none _ other = other
+
+  -- The labels that were added are those of `rests`.
+  pub record Adds (old new : State) (rests : ℕ → Option Body) (h : Handler) : Type 0 where
+    pub grows : length old.pieces ≤ length new.pieces
+    pub has_labels : HasLabels old → HasLabels new
+    pub earlier : Agrees w new.pieces → Agrees w old.pieces
+    pub labels :
+        Agrees w new.pieces
+        → (n : ℕ) → entry new.labels n ≡ or_else (rests n) h (entry old.labels n)
+
+  pub record Cuts (old : State) (it : Cut) (code : Body) (rests : ℕ → Option Body) (h : Handler)
+      : Type 0 where
+    pub adds : Adds old it.state rests h
+    pub has_no_arms : it.arms ≡ []
+    pub is_piece : it.code.1 ≤ length it.state.pieces
+    pub runs : Agrees w it.state.pieces → means w it.code ≡ goes w code h
+
+  pub record CutsArms (old : State) (it : Cut) (arms : Arms) (h : Handler) : Type 0 where
+    pub adds : Adds old it.state (λ n. inside_arms n arms) h
+    pub runs : (pieces : List Body)
+        → length it.state.pieces ≤ length pieces
+        → Agrees w it.state.pieces
+        → (bits : ℕ)
+        → goes w (arm_for (placed_arms pieces it.arms (placed pieces it.code)) bits) (into w pieces)
+          ≡ goes w (arm_for arms bits) h
+
+  in_turn :
+      {old middle new : State} {later earlier : ℕ → Option Body} {h k : Handler}
+      (all : ℕ → Option Body) (whole : Handler)
+      → Adds old middle later h
+      → Adds middle new earlier k
+      → (Agrees w middle.pieces
+          → (n : ℕ) (other : Option Run)
+          → or_else (earlier n) k (or_else (later n) h other) ≡ or_else (all n) whole other)
+      → Adds old new all whole
+  in_turn {old} {earlier} {k} _ _ first second joins = record {
+    grows = omega only (first.grows, second.grows);
+    has_labels = λ has. second.has_labels (first.has_labels has);
+    earlier = λ agrees. first.earlier (second.earlier agrees);
+    labels = λ agrees n.
+        let before = second.earlier agrees in
+        second.labels agrees n
+        ∙ ap (or_else (earlier n) k) (first.labels before n)
+        ∙ joins before n (entry old.labels n);
+  }
+
+  or_else-first_of : (a b : Option Body) (h : Handler) (other : Option Run)
+      → or_else a h (or_else b h other) ≡ or_else (first_of a b) h other
+  or_else-first_of (some _) _ _ _ = refl
+  or_else-first_of none _ _ _ = refl
+
+  or_else-bind : (found : Option Body) (around : Body → Body) (h k : Handler) (other : Option Run)
+      → ((part : Body) → goes w (around part) h ≡ goes w part k)
+      → or_else found k other ≡ or_else (bind found λ part. some (around part)) h other
+  or_else-bind (some part) _ _ _ _ same = λ i. some (sym (same part) i)
+  or_else-bind none _ _ _ _ _ = refl
+
+  adds_nothing : (it : State) (h : Handler) → Adds it it (λ _. none) h
+  adds_nothing _ _ = record {
+    grows = omega;
+    has_labels = λ has. has;
+    earlier = λ agrees. agrees;
+    labels = λ _ _. refl;
+  }
+
+  record Settles (old : State) (new : State × ℕ) (code : Body) (rests : ℕ → Option Body)
+      (h : Handler) : Type 0 where
+    adds : Adds old new.0 rests h
+    is_piece : new.1 ≤ length new.0.pieces
+    runs : Agrees w new.0.pieces → w.piece new.1 ≡ goes w code h
+
+  settles : {old : State} {code : Body} {rests : ℕ → Option Body} {h : Handler} (it : Cut)
+      → Cuts old it code rests h
+      → Settles old (settled it) code rests h
+  settles {old} it so_far =
+      let count = length (settled it).0.pieces in
+      let (more, is_piece) = added-within it.state.pieces it.code.0 it.code.1 so_far.is_piece in
+      let new = is_added w it.state.pieces it.code.0 it.code.1 so_far.is_piece in
+      let still = still_within (length it.state.pieces) count more in
+      record {
+        adds = record {
+          grows = (still [ length old.pieces ] (so_far.adds.grows, tt)).0;
+          has_labels = λ has. still _ (so_far.adds.has_labels has);
+          earlier = λ agrees. so_far.adds.earlier (new.earlier agrees);
+          labels = λ agrees. so_far.adds.labels (new.earlier agrees);
+        };
+        is_piece = is_piece;
+        runs = λ agrees. new.runs agrees ∙ so_far.runs (new.earlier agrees);
+      }
+
+  with_plain :
+      {old : State} {later : Body} {rests : ℕ → Option Body} (plain : Body) (exits : List ℕ)
+      (next : ℕ) (it : Cut)
+      → Cuts old it later rests (handler w exits next)
+      → AreWithin (length it.state.pieces) exits
+      → Cuts old
+          (after_plain plain exits it.code it.state)
+          (append plain later)
+          rests
+          (handler w exits next)
+  with_plain {later} plain exits next it so_far within = record {
+    adds = so_far.adds;
+    has_no_arms = refl;
+    is_piece = with_plain-within it.state.pieces plain exits it.code so_far.is_piece;
+    runs = λ agrees.
+        means-with_plain w it.state.pieces plain later exits next it.code (so_far.is_piece, within)
+          (so_far.runs agrees);
+  }
+
+  means-jump : (target : ℕ) → means w (jump target) ≡ w.piece target
+  means-jump target = goes-skip w (downward target) target
+
+  only_plain : (plain : Body) (exits : List ℕ) (next : ℕ) (old : State)
+      → AreWithin (length old.pieces) (next ∷ exits)
+      → Cuts old
+          (after_plain plain exits (jump next) old)
+          (append plain skip)
+          (λ _. none)
+          (handler w exits next)
+  only_plain plain exits next old within =
+      with_plain {later = skip} {rests = λ _. none} plain exits next (starting old (jump next))
+        (record {
+          adds = adds_nothing old (handler w exits next);
+          has_no_arms = refl;
+          is_piece = within.0;
+          runs = λ _. means-jump next ∙ sym (goes-skip w exits next);
+        })
+        within.1
+
+  kept : {old new : State} {rests : ℕ → Option Body} {h : Handler}
+      → Adds old new rests h
+      → (targets : List ℕ) → AreWithin (length old.pieces) targets
+      → AreWithin (length new.pieces) targets
+  kept {old} {new} it = still_within (length old.pieces) (length new.pieces) it.grows
+
+  -- ## Each kind of statement
+
+  abbrev IsRight : Body → Type 0
+  IsRight body =
+      (plain : Body) (exits : List ℕ) (next : ℕ) (old : State)
+      → AreWithin (length old.pieces) (next ∷ exits)
+      → Cuts old (cut plain body exits next old) (append plain body) (λ n. from_label n body)
+          (handler w exits next)
+
+  abbrev StatementIsRight : Statement → Type 0
+  StatementIsRight it =
+      (exits : List ℕ) (next : ℕ) (old : State)
+      → AreWithin (length old.pieces) (next ∷ exits)
+      → Cuts old (cut_statement it exits next old) (it ⨾ skip) (λ n. inside n it)
+          (handler w exits next)
+
+  abbrev AreRight : Arms → Type 0
+  AreRight arms =
+      (exits : List ℕ) (next : ℕ) (old : State)
+      → AreWithin (length old.pieces) (next ∷ exits)
+      → CutsArms old (cut_arms arms exits next old) arms (handler w exits next)
+
+  a_sequence : (first : Statement) (rest : Body)
+      → StatementIsRight first
+      → IsRight rest
+      → IsRight (first ⨾ rest)
+  a_sequence first rest of_first of_rest plain exits next old within =
+      let h = handler w exits next in
+      let later = settled (cut skip rest exits next old) in
+      let own = cut_statement first exits later.1 later.0 in
+      let whole = append plain (first ⨾ rest) in
+      let rests = λ (n : ℕ). from_label n (first ⨾ rest) in
+      let longer = append plain (first ⨾ skip) in
+      let by_test : (found : Bool)
+          → has_label first ≡ found
+          → Cuts old
+              (cond found (after_plain plain exits own.code own.state)
+                (cut longer rest exits next old))
+              whole rests h =
+        elim [
+          | true ↦ λ _.
+              let a = settles (cut skip rest exits next old) (of_rest skip exits next old within) in
+              let outer = kept a.adds exits within.1 in
+              let b = of_first exits later.1 later.0 (a.is_piece, outer) in
+              let then_rest = λ (agrees : Agrees w later.0.pieces) (part : Body).
+                goes-append w part rest exits next later.1 (a.runs agrees) in
+              let both : Cuts old own (first ⨾ rest) rests h = record {
+                adds = in_turn rests h a.adds b.adds λ agrees n other.
+                    or_else-bind (inside n first) (λ part. append part rest) h
+                      (handler w exits later.1) (or_else (from_label n rest) h other)
+                      (then_rest agrees)
+                    ∙ or_else-first_of (bind (inside n first) λ part. some (append part rest))
+                        (from_label n rest) h other;
+                has_no_arms = b.has_no_arms;
+                is_piece = b.is_piece;
+                runs = λ agrees.
+                    b.runs agrees ∙ sym (then_rest (b.adds.earlier agrees) (first ⨾ skip));
+              } in
+              with_plain plain exits next own both (kept b.adds exits outer)
+          | false ↦ λ has_none.
+              let parts =
+                neither (is_label first) (any is_label (all_in_statement first [])) has_none in
+              let same : (λ (n : ℕ). from_label n rest) ≡ rests = λ i n.
+                first_of
+                  (bind (sym (not_inside n first [] parts.0 parts.1).0 i)
+                    λ part. some (append part rest))
+                  (from_label n rest) in
+              let it = cut longer rest exits next old in
+              subst (λ all. Cuts old it whole all h) same
+                (subst (λ code. Cuts old it code (λ n. from_label n rest) h)
+                  (append_assoc plain (first ⨾ skip) rest) (of_rest longer exits next old within))
+        ] in
+      by_test (has_label first) refl
+
+  a_label : (number : ℕ) → StatementIsRight (label number)
+  a_label number exits next old within =
+      let h = handler w exits next in
+      let by_number : (is_it : Bool) (other : Option Run)
+          → cond is_it (some (w.piece next)) other ≡ or_else (only_if is_it skip) h other =
+        elim [ true ↦ λ _ i. some (sym (goes-skip w exits next) i) | false ↦ λ _. refl ] in
+      let passes : goes w (label number ⨾ skip) h ≡ goes w skip h =
+        λ i locals. then_skip w.context w.types (pure (normally locals)) i >>= h in
+      record {
+        adds = record {
+          grows = (adds_nothing old h).grows;
+          has_labels = λ has. (within.0, has);
+          earlier = λ agrees. agrees;
+          labels = λ _ n. by_number (eqb number n) (entry old.labels n);
+        };
+        has_no_arms = refl;
+        is_piece = within.0;
+        runs = λ _. means-jump next ∙ sym (passes ∙ goes-skip w exits next);
+      }
+
+  a_block : (body : Body) → IsRight body → StatementIsRight (block body)
+  a_block body of_body exits next old within =
+      let h = handler w exits next in
+      let it = of_body skip (next ∷ exits) next old (within.0, within) in
+      record {
+        adds =
+            in_turn (λ n. inside n (block body)) h (adds_nothing old h) it.adds
+              λ _ n other.
+                or_else-bind (from_label n body) (λ part. block part ⨾ skip) h
+                  (handler w (next ∷ exits) next) other λ part. goes-block w part exits next;
+        has_no_arms = refl;
+        is_piece = it.is_piece;
+        runs = λ agrees. it.runs agrees ∙ sym (goes-block w body exits next);
+      }
+
+  a_loop : (body : Body) → IsRight body → StatementIsRight (loop body)
+  a_loop body of_body exits next old within =
+      let h = handler w exits next in
+      let whole = loop body ⨾ skip in
+      let top = settled (after_plain whole exits (jump next) old) in
+      let a =
+        settles (after_plain whole exits (jump next) old)
+          (only_plain whole exits next old within) in
+      let b =
+        of_body skip (top.1 ∷ exits) top.1 top.0
+          (a.is_piece, (a.is_piece, kept a.adds exits within.1)) in
+      record {
+        adds =
+            in_turn (λ n. inside n (loop body)) h a.adds b.adds
+              λ agrees n other.
+                or_else-bind (from_label n body) (λ part. block part ⨾ whole) h
+                  (handler w (top.1 ∷ exits) top.1) other
+                  λ part.
+                    goes-append w (block part ⨾ skip) whole exits next top.1 (a.runs agrees)
+                    ∙ goes-block w part exits top.1;
+        has_no_arms = refl;
+        is_piece = (kept b.adds [ top.1 ] (a.is_piece, tt)).0;
+        runs = λ agrees. means-jump top.1 ∙ a.runs (b.adds.earlier agrees);
+      }
+
+  a_branch : (test : Operand) (on_true on_false : Body)
+      → IsRight on_true
+      → IsRight on_false
+      → StatementIsRight (Statement.cond test on_true on_false)
+  a_branch test on_true on_false of_true of_false exits next old within =
+      let h = handler w exits next in
+      let whole = Statement.cond test on_true on_false in
+      let later = cut skip on_false exits next old in
+      let own = cut skip on_true exits next later.state in
+      let pieces = own.state.pieces in
+      let a = of_false skip exits next old within in
+      let b = of_true skip exits next later.state (kept a.adds (next ∷ exits) within) in
+      record {
+        adds =
+            in_turn (λ n. inside n whole) h a.adds b.adds
+              λ _ n. or_else-first_of (from_label n on_true) (from_label n on_false) h;
+        has_no_arms = refl;
+        is_piece = (adds_nothing own.state h).grows;
+        runs = λ agrees.
+            same_branch w (into w pieces) h test (placed pieces own.code) (placed pieces later.code)
+              on_true on_false (goes-placed w pieces own.code b.is_piece ∙ b.runs agrees)
+              (goes-placed w pieces later.code (kept b.adds [ later.code.1 ] (a.is_piece, tt)).0
+                ∙ a.runs (b.adds.earlier agrees));
+      }
+
+  a_switch : (test : Operand) (arms : Arms) → AreRight arms → StatementIsRight (switch test arms)
+  a_switch test arms of_arms exits next old within =
+      let own = cut_arms arms exits next old in
+      let pieces = own.state.pieces in
+      let it = of_arms exits next old within in
+      record {
+        adds = it.adds;
+        has_no_arms = refl;
+        is_piece = (adds_nothing own.state (handler w exits next)).grows;
+        runs = λ agrees.
+            same_switch w (into w pieces) (handler w exits next) test
+              (placed_arms pieces own.arms (placed pieces own.code)) arms
+              (it.runs pieces omega agrees);
+      }
+
+  last_arm : (body : Body) → IsRight body → AreRight (otherwise body)
+  last_arm body of_body exits next old within =
+      let own = cut skip body exits next old in
+      let it = of_body skip exits next old within in
+      record {
+        adds = it.adds;
+        runs = λ pieces grows agrees bits.
+            (λ i.
+              goes w (arm_for (placed_arms pieces (it.has_no_arms i) (placed pieces own.code)) bits)
+                (into w pieces))
+            ∙ goes-placed w pieces own.code
+                (still_within (length own.state.pieces) (length pieces) grows [ own.code.1 ]
+                  (it.is_piece, tt)).0
+            ∙ it.runs agrees;
+      }
+
+  an_arm : (keys : List ℕ) (body : Body) (rest : Arms)
+      → IsRight body
+      → AreRight rest
+      → AreRight (arm keys body rest)
+  an_arm keys body rest of_body of_rest exits next old within =
+      let h = handler w exits next in
+      let later = cut_arms rest exits next old in
+      let own = cut skip body exits next later.state in
+      let a = of_rest exits next old within in
+      let b = of_body skip exits next later.state (kept a.adds (next ∷ exits) within) in
+      record {
+        adds =
+            in_turn (λ n. inside_arms n (arm keys body rest)) h a.adds b.adds
+              λ _ n. or_else-first_of (from_label n body) (inside_arms n rest) h;
+        runs = λ pieces (grows : length own.state.pieces ≤ length pieces) agrees bits.
+            let others = arm_for (placed_arms pieces later.arms (placed pieces later.code)) bits in
+            let by_key : (is_key : Bool)
+                → goes w (cond is_key (placed pieces own.code) others) (into w pieces)
+                  ≡ goes w (cond is_key body (arm_for rest bits)) h =
+              elim [
+                | true ↦
+                    goes-placed w pieces own.code
+                      (still_within (length own.state.pieces) (length pieces) grows [ own.code.1 ]
+                        (b.is_piece, tt)).0
+                    ∙ b.runs agrees
+                | false ↦
+                    a.runs pieces (omega only (b.adds.grows, grows)) (b.adds.earlier agrees) bits
+              ] in
+            by_key (is_some (find (eqb bits) keys));
+      }
+
+  mutual
+    is_right : (body : Body) → IsRight body
+    is_right skip = only_plain
+    is_right (first ⨾ rest) = a_sequence first rest (statement_is_right first) (is_right rest)
+
+    statement_is_right : (it : Statement) → StatementIsRight it
+    statement_is_right (label number) = a_label number
+    statement_is_right (block body) = a_block body (is_right body)
+    statement_is_right (loop body) = a_loop body (is_right body)
+    statement_is_right (Statement.cond test on_true on_false) =
+        a_branch test on_true on_false (is_right on_true) (is_right on_false)
+    statement_is_right (switch test arms) = a_switch test arms (are_right arms)
+    statement_is_right other = only_plain (other ⨾ skip)
+
+    are_right : (arms : Arms) → AreRight arms
+    are_right (otherwise body) = last_arm body (is_right body)
+    are_right (arm keys body rest) = an_arm keys body rest (is_right body) (are_right rest)
+
+  pub adds_labels : (body : Body) (old : State)
+      → Adds old (cut skip body [] 0 old).state (λ n. from_label n body) (handler w [] 0)
+  adds_labels body old = (is_right body skip [] 0 old (omega, tt)).adds

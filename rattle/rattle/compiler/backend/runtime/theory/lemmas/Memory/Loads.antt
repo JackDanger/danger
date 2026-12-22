@@ -1,0 +1,573 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loaded executable's memory is as the theorem about threads wants it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Machine use test
+from Rattle.link.specs.Link use is_cache
+from Rattle.link.specs.Memory use rights_of
+from Rattle.link.specs.Placement use start_of_item
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Stack use pointer_is_below_top
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    FirstLocal, LocalsAlign, Settings, contents-Contents as Kinds, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use first_local, locals_align, locals_size, region_size_for
+from Rattle.runtime_theory.specs.Lemmas.Bridge use passes_more
+from Rattle.runtime_theory.specs.Lemmas.Environment use pointer_is_high, top_is_low
+from Rattle.runtime_theory.specs.Lemmas.Memory.Finished use
+    IsFinished, finished_constants, finished_locals, finished_settings, finished_slots
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use
+    IsFirstMemory, IsResident, item_owns, resident_is_real
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, address_of, bounds_range, cache_is_zeros, cache_range, first_stack, has_item,
+    image_end, image_of, in_an_item, is_below_stack, is_fixed, is_from_file, is_in_item, is_local,
+    is_not_bounds, is_outside_cache, is_outside_locals, is_per_thread, is_present, item_is_inside,
+    items, linked_of, locals_range, may_be_written, not_in_other_item, owns_bounds, owns_settings,
+    owns_slots, place_of, same_or_apart, same_owner, settings_range, slots_range, stack_is_above,
+    which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, which_passes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use
+    IsSpace, keeps_file, locals_stay_zeros, prepared_has_bytes, prepared_ram, settings_are_in_image,
+    settings_are_present, settings_are_set, slots_are_zeros, tables_are_owned, tables_are_zeros
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use MayHold, each_at, each_fails
+from Rattle.runtime_theory.specs.Lemmas.Prepare use main_region
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, Space
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use RattleBehavior.Behavior
+from RattleFunction.Agreement use IsWellFormed, has_byte
+from RattleFunction.Processor use Image, Processor, Routine, in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleLinux.SystemCalls use linux_calls
+from RattleMemory.Memory use Block, Memory
+from RattleThreads.Build use Build, setting_of
+from RattleThreads.Kernel use Kernel
+from RattleThreads.Loaded use IsLaidOut, IsLoaded, local_place
+from RattleThreads.Start use no_pages
+from X86.Base.Bits use toNat
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+which_local : (id : StaticId) (size align : ℕ) (symbol : Symbol) (contents : Contents)
+    → is_local id size align symbol contents ≡ true
+    → (symbol ≡ Symbols.ThreadLocal id) × (contents ≡ Kinds.ThreadLocal size align)
+which_local _ _ _ (Symbols.ThreadLocal _) (Kinds.ThreadLocal _ _) matches = grind_qf only matches
+which_local _ _ _ _ _ matches = cc only matches
+
+one_is_below : (a b : Range)
+    → (0 < a.size) × (0 < b.size)
+    → ((address : ℕ) → in_range a address ≡ true → in_range b address ≡ false)
+    → (end_of a ≤ b.start) ⊎ (end_of b ≤ a.start)
+one_is_below a b have_bytes apart = grind_qf only (have_bytes, apart a.start, apart b.start)
+
+pub is_in_some_item : (mapped : Mapped) (test : Contents → Bool) (address : ℕ)
+    → in_an_item mapped test address ≡ true
+    → in_an_item mapped (λ _. true) address ≡ true
+is_in_some_item mapped test address found =
+    is_in_item mapped (λ _. true) (which_item mapped test address found).1 refl
+
+pub writable_is_present : (mapped : Mapped) (address : ℕ)
+    → may_be_written mapped address ≡ true
+    → is_present mapped address ≡ true
+writable_is_present mapped address may = grind_qf only (may, pointer_is_below_top mapped.is_valid,
+    is_in_some_item mapped (λ it. (rights_of it).may_write) address)
+
+pub file_is_below : (mapped : Mapped) (address : ℕ)
+    → is_from_file mapped address ≡ true
+    → address < (first_stack mapped).start
+file_is_below mapped address in_file =
+    let in_item : in_an_item mapped (λ _. true) address ≡ true
+        → address < (first_stack mapped).start =
+      λ found.
+        let owns = (which_item mapped (λ _. true) address found).1 in
+        omega only (owns.is_inside, item_is_inside mapped owns.is_item, stack_is_above mapped) in
+    grind_qf only (in_file, in_item, stack_is_above mapped, mapped.program.has_bounds.has_locals,
+      mapped.program.has_pointers.1, mapped.program.has_cache.is_in_range)
+
+pub present_is_low : (mapped : Mapped) (address : ℕ)
+    → is_present mapped address ≡ true
+    → (4096 ≤ address) × (address + 4096 < 2 ^ 47)
+present_is_low mapped address present =
+    let bounds = mapped.program.has_bounds in
+    let in_item : in_an_item mapped (λ _. true) address ≡ true
+        → (4096 ≤ address) × (address + 4096 < 2 ^ 47) =
+      λ found.
+        let owns = (which_item mapped (λ _. true) address found).1 in
+        omega only (owns.is_inside, item_is_inside mapped owns.is_item, bounds.in_user_space,
+          bounds.first) in
+    grind_qf only (present, in_item, bounds.in_user_space, bounds.has_locals, bounds.first,
+      mapped.program.has_pointers.1, mapped.program.has_cache.is_in_range,
+      pointer_is_high mapped.is_valid, top_is_low mapped.is_valid, mapped.vdso.is_low address)
+
+pub image_is_present :
+    (mapped : Mapped) (space : Space) (symbol_for : Routine → Option Symbol) (address : ℕ)
+    → is_some ((image_of mapped space symbol_for).bytes address) ≡ true
+    → is_present mapped address ≡ true
+image_is_present mapped space _ address found =
+    grind_qf only
+      (found, is_in_some_item mapped is_fixed address, settings_are_present mapped space address)
+
+pub image_is_not_cache :
+    (mapped : Mapped) (space : Space) (symbol_for : Routine → Option Symbol) (address : ℕ)
+    → is_some ((image_of mapped space symbol_for).bytes address) ≡ true
+    → in_range (cache_range mapped) address ≡ false
+image_is_not_cache mapped _ _ address found =
+    let fixed_is_other : (contents : Contents)
+        → is_fixed contents ≡ true
+        → is_cache contents ≡ false =
+      λ _ fixed. grind_qf only fixed in
+    let not_fixed : in_an_item mapped is_fixed address ≡ true
+        → in_range (cache_range mapped) address ≡ false =
+      λ inside.
+        let (it, owns, fixed) = which_item mapped is_fixed address inside in
+        is_outside_cache mapped owns (fixed_is_other it.contents fixed) in
+    let not_settings : in_range (settings_range mapped) address ≡ true
+        → in_range (cache_range mapped) address ≡ false =
+      λ inside.
+        is_outside_cache mapped (owns_settings mapped address inside)
+          (ap is_cache mapped.has_settings.1.1) in
+    grind_qf only (found, not_fixed, not_settings)
+
+pub locals_bounds : (mapped : Mapped)
+    → let linked = linked_of mapped in
+      (0 < locals_size linked)
+      × (locals_size linked % 4096 ≡ 0)
+      × (image_end mapped + 4096 ≤ 2 ^ 47)
+locals_bounds mapped =
+    let bounds = mapped.program.has_bounds in
+    omega only (bounds.is_aligned, bounds.has_locals, bounds.in_user_space)
+
+pub has_align : (mapped : Mapped)
+    → locals_align (linked_of mapped) ≡ mapped.program.offset (Symbols.Marker LocalsAlign)
+has_align mapped = omega only mapped.program.has_bounds.first
+
+pub settings_pass : (mapped : Mapped)
+    → AllPass (is_present mapped) (settings_range mapped)
+      × AllPass (may_be_written mapped) (settings_range mapped)
+settings_pass mapped =
+    let may_write : AllPass (may_be_written mapped) (settings_range mapped) = record {
+      each = λ address above below. rw (
+          is_in_item mapped (λ it. (rights_of it).may_write)
+            (owns_settings mapped address (grind_qf only (above, below)))
+            (ap (λ it. (rights_of it).may_write) mapped.has_settings.1.1));
+      is_low = omega only (mapped.program.has_bounds.last (Symbols.Runtime Settings) refl,
+          (locals_bounds mapped).2);
+    } in
+    (passes_more (is_present mapped) (writable_is_present mapped) may_write, may_write)
+
+mod _ (mapped : Mapped) (space : Space) (symbol_for : Routine → Option Symbol)
+    {processor : Processor} (kernel : Kernel processor) (source : Behavior.Source) where
+  abbrev pub build_of : Build processor
+  build_of = record {
+    source = source;
+    host = record {
+      kernel = kernel;
+      image = image_of mapped space symbol_for;
+      system_calls = linux_calls;
+      is_loaded = λ address. is_present mapped address || in_range space.stack address;
+      is_loaded_writable = λ address. may_be_written mapped address || in_range space.stack address;
+      stack_limit = toNat mapped.launch.stackLimit;
+      stack_room = no_pages;
+    };
+    region_size = λ asked.
+        region_size_for space.stack_size
+          (locals_size (linked_of mapped) + reserved_stack source.program + 16) asked;
+    least_region_size = locals_size (linked_of mapped) + reserved_stack source.program + 16;
+    locals_size = locals_size (linked_of mapped);
+    locals_align = locals_align (linked_of mapped);
+    thread_pointer_offset = 2 ^ 64 - first_local (linked_of mapped);
+    slots = (slots_range mapped).start;
+  }
+
+  abbrev image : Image
+  image = image_of mapped space symbol_for
+
+  record IsLocal (id : StaticId) (size align address : ℕ) : Type 0 where
+    it : Definition
+    is_item : IsIn (items mapped) it
+    has_symbol : symbol_of it ≡ Symbols.ThreadLocal id
+    is_local : it.contents ≡ Kinds.ThreadLocal size align
+    is_at : address ≡ (place_of mapped it).start
+
+  finds_local : (id : StaticId) (size align address : ℕ)
+      → image.thread_local_offset id size align ≡ some address
+      → IsLocal id size align address
+  finds_local id size align address found =
+      let test = λ (it : Definition). is_local id size align (symbol_of it) it.contents in
+      let facts : (any test (items mapped) ≡ true)
+          × (address ≡ address_of mapped (Symbols.ThreadLocal id)) =
+        grind_qf only found in
+      let (it, is_item, matches) = which_passes test (items mapped) facts.0 in
+      let (has_symbol, has_contents) =
+        which_local id size align (symbol_of it) it.contents matches in
+      record {
+        it = it;
+        is_item = is_item;
+        has_symbol = has_symbol;
+        is_local = has_contents;
+        is_at = rw has_symbol facts.1;
+      }
+
+  local_distance : {id : StaticId} {size align address : ℕ}
+      → IsLocal id size align address
+      → first_local (linked_of mapped) + (local_place build_of address size).start ≡ address
+  local_distance local = omega only (local.is_at,
+      rw local.is_local at (has_item mapped local.is_item).is_in_range, locals_bounds mapped,
+      (rw local.is_local at (has_item mapped local.is_item).fits_each_copy).0)
+
+  -- A static, or the settings.
+  record IsPlain (is_writable : Bool) (it : Definition) : Type 0 where
+    is_not_cache : is_cache it.contents ≡ false
+    is_shared : is_per_thread it.contents ≡ false
+    has_rights :
+        is_writable ≡ true
+        → ((rights_of it.contents).may_write ≡ true) × (is_fixed it.contents ≡ false)
+
+  is_plain : {it : Definition} (is_writable : Bool)
+      → MayHold is_writable it.contents
+      → IsPlain is_writable it
+  is_plain {it = record { contents = Kinds.Variable _; .. }} _ _ = record {
+    is_not_cache = refl;
+    is_shared = refl;
+    has_rights = λ _. (refl, refl);
+  }
+  is_plain {it = record { contents = Kinds.Zeroed _ _; .. }} _ _ = record {
+    is_not_cache = refl;
+    is_shared = refl;
+    has_rights = λ _. (refl, refl);
+  }
+  is_plain {it = record { contents = Kinds.Constant _; .. }} _ is_constant = record {
+    is_not_cache = refl;
+    is_shared = refl;
+    has_rights = λ is_not. cc only (is_constant, is_not);
+  }
+  is_plain _ never = absurd never
+
+  cache_is_not_settings : (address : ℕ)
+      → in_range (cache_range mapped) address ≡ true
+      → in_range (settings_range mapped) address ≡ false
+  cache_is_not_settings address inside =
+      let never : ¬ (in_range (settings_range mapped) address ≡ true) = λ also. cc only (inside,
+        is_outside_cache mapped (owns_settings mapped address also)
+          (ap is_cache mapped.has_settings.1.1)) in
+      grind_qf only never
+
+  pub tables_are_given :
+      IsSpace mapped space
+      → (address : ℕ) → in_range image.table_space address ≡ true
+      → (in_an_item mapped (λ it. (rights_of it).may_write) address ≡ true)
+        × (in_an_item mapped is_fixed address ≡ false)
+        × (in_range (settings_range mapped) address ≡ false)
+        × (in_range (locals_range mapped) address ≡ false)
+  tables_are_given is_space address inside =
+      let (owns, outside) = tables_are_owned mapped space is_space address inside in
+      let plain : IsPlain true mapped.settings = is_plain true (rw mapped.has_settings.1.1 tt) in
+      let rights = plain.has_rights refl in
+      (is_in_item mapped (λ it. (rights_of it).may_write) owns rights.0,
+        not_in_other_item mapped is_fixed owns rights.1, outside,
+        is_outside_locals mapped owns plain.is_shared)
+
+  slots_are_given : (address : ℕ)
+      → in_range (slots_range mapped) address ≡ true
+      → (in_an_item mapped (λ it. (rights_of it).may_write) address ≡ true)
+        × (in_an_item mapped is_fixed address ≡ false)
+        × (in_range (cache_range mapped) address ≡ false)
+        × (in_range (locals_range mapped) address ≡ false)
+  slots_are_given address inside =
+      let owns = owns_slots mapped address inside in
+      let plain : IsPlain true mapped.settings = is_plain true (rw mapped.has_settings.1.1 tt) in
+      let rights = plain.has_rights refl in
+      (is_in_item mapped (λ it. (rights_of it).may_write) owns rights.0,
+        not_in_other_item mapped is_fixed owns rights.1,
+        is_outside_cache mapped owns plain.is_not_cache,
+        is_outside_locals mapped owns plain.is_shared)
+
+  locals_are_not_constant : (address : ℕ)
+      → is_some (image.bytes address) ≡ true
+      → in_range (locals_range mapped) address ≡ false
+  locals_are_not_constant address found =
+      let fixed_is_shared : (contents : Contents)
+          → is_fixed contents ≡ true
+          → is_per_thread contents ≡ false =
+        λ _ fixed. grind_qf only fixed in
+      by_test (in_an_item mapped is_fixed address)
+        (λ in_item.
+          let (it, owns, fixed) = which_item mapped is_fixed address in_item in
+          is_outside_locals mapped owns (fixed_is_shared it.contents fixed))
+        λ elsewhere.
+          is_outside_locals mapped (owns_settings mapped address (grind_qf only (found, elsewhere)))
+            (ap is_per_thread mapped.has_settings.1.1)
+
+  abbrev IsForMain : (address : ℕ) → Type 0
+  IsForMain address =
+      (in_range space.stack address || eqb address (first_stack mapped).start ≡ true)
+      ⊎ (in_range (locals_range mapped) address ≡ true)
+
+  is_for_main :
+      IsSpace mapped space
+      → (address : ℕ) → IsForMain address
+      → is_some (image.bytes address) || in_cache image address ≡ false
+  is_for_main is_space address (inl on_stack) =
+      let in_file = λ (inside : in_range (settings_range mapped) address ≡ true).
+        is_in_item mapped (λ _. true) (owns_settings mapped address inside) refl in
+      grind_qf only (on_stack, is_space.is_apart address, file_is_below mapped address, in_file,
+        is_in_some_item mapped is_fixed address, tables_are_given is_space address,
+        is_in_some_item mapped (λ it. (rights_of it).may_write) address)
+  is_for_main is_space address (inr is_local) =
+      let not_cache : in_range (cache_range mapped) address ≡ false =
+        grind_qf only (is_local, mapped.program.has_cache.is_in_range) in
+      grind_qf only
+        (is_local, not_cache, tables_are_given is_space address, locals_are_not_constant address)
+
+  pub is_laid_out : IsSpace mapped space → IsLaidOut build_of
+  is_laid_out is_space = record {
+    has_locals = omega only (locals_bounds mapped);
+    has_align =
+        let has = mapped.program.has_bounds.has_first_local in rw (has_align mapped) (has.0, has.1);
+    locals_fit = λ id size align address found.
+        let local = finds_local id size align address found in
+        let fits = rw local.is_local at (has_item mapped local.is_item).fits_each_copy in
+        let is_distance : (local_place build_of address size).start
+            ≡ start_of_item mapped.program.offset local.it
+              - mapped.program.offset (Symbols.Marker FirstLocal) =
+          omega only (local.is_at, local_distance local) in
+        rw (is_distance, has_align mapped) (omega only fits.3, fits.2, fits.1);
+    locals_are_apart =
+        λ id other size align address other_size other_align other_address found other_found.
+          let first = finds_local id size align address found in
+          let second = finds_local other other_size other_align other_address other_found in
+          let when_same : id ≡ other → address ≡ other_address =
+            λ same. rw (first.is_at, second.is_at, first.has_symbol, second.has_symbol, same) in
+          let cases : (id ≡ other)
+              ⊎ (address + size ≤ other_address)
+              ⊎ (other_address + other_size ≤ address) =
+            elim (same_or_apart mapped first.is_item second.is_item) [
+              | inl same ↦
+                  inl (cc only (sym first.has_symbol ∙ ap symbol_of same ∙ second.has_symbol))
+              | inr apart ↦
+                  inr
+                    (rw (first.is_at, second.is_at) (rw (first.is_local, second.is_local) at apart))
+            ] in
+          let decides : (a b : ℕ)
+              → first_local (linked_of mapped) + a ≡ address
+              → first_local (linked_of mapped) + b ≡ other_address
+              → cond (eqb id other) (eqb address other_address)
+                  (not (overlap (range a size) (range b other_size)))
+                ≡ true =
+            λ _ _ is_a is_b. grind_qf only (when_same, cases, is_a, is_b) in
+          decides _ _ (local_distance first) (local_distance second);
+    is_in_user_space = λ address present.
+        grind_qf only (present, present_is_low mapped address, is_space.is_inside);
+    writable_is_loaded = λ address may. grind_qf only (may, writable_is_present mapped address);
+    image_is_loaded = λ address found. rw (image_is_present mapped space symbol_for address found);
+    cache_is_loaded = λ address inside. grind_qf only (inside,
+        image_is_not_cache mapped space symbol_for address, tables_are_given is_space address);
+    slots_are_loaded = λ address inside.
+        grind_qf only (inside, slots_are_given address inside, is_space.has_tables);
+  }
+
+  bounds_may_change : (address : ℕ)
+      → in_range (bounds_range mapped) address ≡ true
+      → in_an_item mapped is_fixed address ≡ false
+  bounds_may_change address inside =
+      not_in_other_item mapped is_fixed (owns_bounds mapped address inside)
+        (ap is_fixed mapped.input_bounds.2.1)
+
+  finished_image : {late : List Entry} {ram : ℕ → ℕ}
+      → IsSpace mapped space
+      → IsFinished mapped space late ram
+      → (address n : ℕ) → image.bytes address ≡ some n
+      → ram address ≡ n
+  finished_image is_space finished address _ found = grind_qf only (found,
+      image_is_present mapped space symbol_for address (ap is_some found),
+      bounds_may_change address, keeps_file mapped space is_space address,
+      settings_are_set mapped space is_space address,
+      settings_are_in_image mapped space symbol_for address,
+      finished_constants finished is_space address, finished_settings finished is_space address)
+
+  pub cache_starts_zeroed :
+      IsSpace mapped space
+      → (address : ℕ) → in_cache image address ≡ true
+      → prepared_ram mapped space address ≡ 0
+  cache_starts_zeroed is_space address inside =
+      let cases : (in_range (cache_range mapped) address ≡ true)
+          ⊎ (in_range image.table_space address ≡ true) =
+        grind_qf only inside in
+      elim cases [
+        | inl in_file ↦
+            keeps_file mapped space is_space address (grind_qf only in_file)
+              (cache_is_not_settings address in_file)
+              (is_not_bounds mapped address λ owns.
+                cc only
+                  (in_file, is_outside_cache mapped owns (ap is_cache mapped.input_bounds.2.1)))
+            ∙ cache_is_zeros mapped address in_file
+        | inr given ↦ tables_are_zeros mapped space is_space address given
+      ]
+
+  -- What the table runtime needs of memory, before MIR has any.
+  pub prepared_is_well_formed :
+      IsSpace mapped space
+      → IsWellFormed
+          (setting_of build_of (main_region (linked_of mapped) space))
+          []
+          (prepared_ram mapped space)
+  prepared_is_well_formed is_space =
+      let laid_out = is_laid_out is_space in
+      record {
+        has_bytes = prepared_has_bytes mapped space is_space;
+        has_image = finished_image {late = []} is_space (record {
+          are_bytes = prepared_has_bytes mapped space is_space;
+          in_variables = tt;
+          keeps = λ _ _ _ _. refl;
+        });
+        is_mapped = λ address inside. laid_out.is_in_user_space address (
+            grind_qf only (inside, laid_out.image_is_loaded address,
+              laid_out.cache_is_loaded address, laid_out.writable_is_loaded address));
+        image_is_apart = λ address outside. grind_qf only (outside, is_for_main is_space address);
+        cache_is_apart =
+            λ address inside. grind_qf only (laid_out.cache_is_loaded address inside).1;
+        has_statics = λ _ _ _ never. absurd (grind_qf only never);
+        are_disjoint = λ _ _ _ never. absurd (grind_qf only never);
+        owns_stack = λ _ _ _ never. absurd (grind_qf only never);
+      }
+
+  mod _ (is_space : IsSpace mapped space)
+      (fits : (reserved_stack source.program + 16 ≤ space.stack.size)
+        × (end_of space.stack ≡ (first_stack mapped).start))
+      (memory : Memory) where
+    -- What holds of each byte of a static.
+    abbrev IsApart : (is_writable : Bool) (address : ℕ) → Type 0
+    IsApart is_writable address =
+        (is_present mapped address && not (eqb address (first_stack mapped).start) ≡ true)
+        × (in_cache image address || in_range (locals_range mapped) address ≡ false)
+        × (is_writable ≡ true
+            → may_be_written mapped address && not (is_some (image.bytes address)) ≡ true)
+
+    beside_settings : (address : ℕ)
+        → ¬ (Owns mapped mapped.settings address)
+        → in_range (settings_range mapped) address || in_range image.table_space address ≡ false
+    beside_settings address is_not =
+        let no_setting : ¬ (in_range (settings_range mapped) address ≡ true) =
+          λ inside. is_not (owns_settings mapped address inside) in
+        let no_table : ¬ (in_range image.table_space address ≡ true) =
+          λ inside. is_not (tables_are_owned mapped space is_space address inside).0 in
+        grind_qf only (no_setting, no_table)
+
+    static_is_apart : (block : Block) (address : ℕ)
+        → IsResident mapped block
+        → has_byte address block ≡ true
+        → IsApart block.writable address
+    static_is_apart block address (inl ours) has =
+        let owns = item_owns mapped ours address has in
+        let plain = is_plain {it = ours.it} block.writable ours.may_hold in
+        let may_write : block.writable ≡ true
+            → (in_an_item mapped (λ it. (rights_of it).may_write) address ≡ true)
+              × (in_an_item mapped is_fixed address ≡ false) =
+          λ is_writable.
+            let (is_allowed, may_change) = plain.has_rights is_writable in
+            (is_in_item mapped (λ it. (rights_of it).may_write) owns is_allowed,
+              not_in_other_item mapped is_fixed owns may_change) in
+        grind_qf only (may_write, is_in_item mapped (λ _. true) owns refl,
+          file_is_below mapped address, is_outside_cache mapped owns plain.is_not_cache,
+          is_outside_locals mapped owns plain.is_shared,
+          beside_settings address λ also. cc only (
+            sym ours.has_symbol
+            ∙ ap symbol_of (same_owner mapped owns also)
+            ∙ mapped.has_settings.1.0))
+    static_is_apart _ address (inr strings) has =
+        let inside : in_range (first_stack mapped) address ≡ true =
+          grind_qf only (has, strings.is_inside) in
+        grind_qf only (inside, strings.is_read_only, has, strings.is_inside, stack_is_above mapped,
+          mapped.program.has_cache.is_in_range, mapped.program.has_bounds.has_locals,
+          beside_settings address λ owns. cc only (inside, is_below_stack mapped owns))
+
+    static_is_no_slot : (address : ℕ)
+        → in_range (slots_range mapped) address ≡ true
+        → (block : Block) → IsResident mapped block
+        → has_byte address block ≡ false
+    static_is_no_slot address inside block resident =
+        let slot = owns_slots mapped address inside in
+        let never : ¬ (has_byte address block ≡ true) = λ has. elim resident [
+          | inl ours ↦ cc only (
+              sym ours.has_symbol
+              ∙ ap symbol_of (same_owner mapped (item_owns mapped ours address has) slot)
+              ∙ mapped.has_settings.1.0)
+          | inr strings ↦ grind_qf only (has, strings.is_inside, is_below_stack mapped slot)
+        ] in
+        grind_qf only never
+
+    pub is_loaded :
+        {late : List Entry} {ram : ℕ → ℕ} {HasTables : Type 0} (tables : processor.Tables)
+        → let cache = processor.cache source.program (image_of mapped space symbol_for) in
+          IsFinished mapped space late ram
+          → ((address : ℕ)
+              → in_cache (image_of mapped space symbol_for) address ≡ true
+              → ram address ≡ cache.bytes tables address)
+          → HasTables
+          → IsFirstMemory mapped (cache.Describes tables) space late HasTables ram memory
+          → IsLoaded build_of (main_region (linked_of mapped) space) memory tables ram
+    is_loaded _ finished has_cache has_tables first = record {
+      has_bytes = finished.are_bytes;
+      has_image = finished_image is_space finished;
+      has_cache = has_cache;
+      has_statics = λ id block item found holds.
+          let resident = each_at (IsResident mapped) memory first.are_resident id block found in
+          (resident_is_real mapped block resident,
+            elim resident [
+              | inl ours ↦
+                  let same : ours.id ≡ item = grind_qf only (holds, ours.has_kind) in
+                  ours.is_inside.0 ∙ rw (ours.has_symbol, same)
+              | inr strings ↦
+                  let same : strings.id ≡ item = grind_qf only (holds, strings.has_kind) in
+                  strings.has_start ∙ λ i. address_of mapped (Symbols.Static (same i))
+            ]);
+      statics_agree = first.agree is_space finished has_tables;
+      statics_are_loaded = λ id block address found has. grind_qf only (
+          static_is_apart block address
+            (each_at (IsResident mapped) memory first.are_resident id block found) has);
+      is_region =
+          let bounds = mapped.program.has_bounds in
+          record {
+            has_stack = omega only (is_space.is_inside, fits);
+            has_room = omega only fits;
+            has_locals = omega only (bounds.is_aligned, bounds.is_above_null, locals_bounds mapped);
+            has_first_local = rw (has_align mapped) (bounds.has_first_local.2,
+                omega only bounds.has_first_local.3, omega only bounds.has_first_local.4);
+            are_apart = omega only (fits,
+                one_is_below space.stack (locals_range mapped)
+                  (omega only fits, (locals_bounds mapped).0)
+                  λ address inside. grind_qf only (is_space.is_apart address inside));
+          };
+      main_has_region = λ address inside.
+          let is_given : IsForMain address = grind_qf only (inside, fits) in
+          let not_static =
+            each_fails (IsResident mapped) (has_byte address)
+              (λ block ours.
+                let never : ¬ (has_byte address block ≡ true) = λ has.
+                  grind_qf only
+                    (is_given, is_space.is_apart address, static_is_apart block address ours has) in
+                grind_qf only never)
+              memory first.are_resident in
+          (grind_qf only is_given, rw (is_for_main is_space address is_given, not_static));
+      slots_are_empty = λ address inside.
+          let in_item = is_in_item mapped (λ _. true) (owns_slots mapped address inside) refl in
+          (finished_slots finished is_space address inside
+              ∙ slots_are_zeros mapped space is_space address inside,
+            grind_qf only (fits, in_item, is_space.is_apart address, file_is_below mapped address,
+              (slots_are_given address inside).3,
+              each_fails (IsResident mapped) (has_byte address) (static_is_no_slot address inside)
+                memory first.are_resident));
+      main_locals_are_zero = λ address inside.
+          finished_locals finished is_space address inside
+          ∙ locals_stay_zeros mapped space is_space address inside;
+    }

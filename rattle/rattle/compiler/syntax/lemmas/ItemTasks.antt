@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How the plans of the functions for items fit together.
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Input use Input
+from Rattle.syntax.specs.Internal.ItemTasks use
+    AreReady, AreSound, Lists, Opens, Plans, first_mark, kept, load, resume, room, round, rule_of
+from Rattle.syntax.specs.Internal.Nesting use unlimited
+from Rattle.syntax.specs.Internal.Productions use item_list_end, item_or_broken, items, items_up_to
+from Rattle.syntax.specs.Internal.State use
+    Advances, Follows, IsMarkAt, KeepsText, rest_len, stack_len, state_of
+from Rattle.syntax.specs.Internal.Steps use Rule, State, close
+from Rattle.syntax.specs.Types.Parser use Parser
+from Rattle.syntax.specs.Types.ParserItemsItemTask use ItemTask
+from Rattle.syntax.types use
+    CloseBrace, form-Form as Form, parser-Mark as Mark, parser-items-ItemTask as ItemTask-variants,
+    token-TokenKind as TokenKind
+from std.Bool use Bool
+from std.List use List, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Moves : (old new : Parser) → Type 0
+Moves old new =
+    KeepsText old new
+    × (new.tasks ≡ old.tasks)
+    × (rest_len new ≤ rest_len old)
+    × (stack_len old ≤ stack_len new)
+
+ready_at : (tasks : List ItemTask) (text : Input) (parser : Parser)
+    → parser.tokens.input ≡ text
+    → AreSound text tasks
+    → first_mark tasks ≤ stack_len parser
+    → rest_len parser ≤ room text tasks
+    → AreReady tasks parser
+ready_at tasks text parser same sound marks short =
+    (subst (λ it. AreSound it tasks) (sym same) sound, marks, omega (ap (λ it. room it tasks) same))
+
+kept_grows : (tasks : List ItemTask) (low high : ℕ) → low ≤ high → kept tasks low ≤ kept tasks high
+kept_grows tasks low high ordered = grind_qf
+
+pub finished : (rule : Rule) {spare rounds : ℕ} {old new : Parser} {tasks : List ItemTask}
+    → Follows (stack_len old) rule old new
+    → Plans rule spare rounds old tasks new tasks
+finished rule {old = old} {new = new} {tasks = tasks} (text, same, shorter, taller, state) =
+    record {
+      text = text;
+      tasks = same;
+      rest = omega;
+      floor = kept_grows tasks (stack_len old) (stack_len new) taller;
+      ready =
+          λ ready short. (ready_at tasks old.tokens.input new text.0 ready.0 omega omega, omega);
+      state = ap (resume tasks) state;
+    }
+
+pub preceded :
+    (rule : Rule) {later : Rule} {rounds : ℕ} {old middle new : Parser}
+    {before after : List ItemTask}
+    → Plans later 0 rounds middle before new after
+    → Moves old middle
+    → later unlimited (state_of middle) ≡ rule unlimited (state_of old)
+    → Plans rule 0 rounds old before new after
+preceded rule {rounds = rounds} {old} {middle} {before = before} {after} plan moves state = record {
+  text = (plan.text.0 ∙ moves.0.0, λ leaves. plan.text.1 (moves.0.1 leaves));
+  tasks = plan.tasks ∙ moves.1;
+  rest = omega;
+  floor = omega (kept_grows before (stack_len old) (stack_len middle) moves.3);
+  ready = λ ready short.
+      let still = ready_at before old.tokens.input middle moves.0.0 ready.0 omega omega in
+      let end = plan.ready still omega in
+      (end.0,
+        subst (λ it. load it after ≤ load it before + rounds * (round (room it before) + 1))
+          moves.0.0 end.1);
+  state = plan.state ∙ ap (resume before) state;
+}
+
+one_round_more : (rounds each : ℕ) → rounds * (each + 1) + 1 ≤ (rounds + 1) * (each + 1)
+one_round_more rounds each = grind
+
+pub closing :
+    (rule : Rule) (start : Mark) (form : Form) {later : Rule} {rounds : ℕ} {old middle new : Parser}
+    {before pushed after : List ItemTask}
+    → Plans later 0 rounds middle pushed new after
+    → pushed ≡ ItemTask-variants.Close start form ∷ before
+    → IsMarkAt start old
+    → Moves old middle
+    → close start.stack_len form unlimited (later unlimited (state_of middle))
+      ≡ rule unlimited (state_of old)
+    → Plans rule 0 (rounds + 1) old before new after
+closing rule start form {later} {rounds} {old} {middle} {new} {before} {after = after} inner pushed
+      mark moves state =
+    let first = λ (_ : _) (_ : State). later unlimited (state_of middle) in
+    let plan : Plans first 0 rounds old (ItemTask-variants.Close start form ∷ before) new after =
+      preceded first (subst (λ it. Plans later 0 rounds middle it new after) pushed inner) moves
+        refl in
+    record {
+      text = plan.text;
+      tasks = plan.tasks;
+      rest = plan.rest;
+      floor = grind_qf (plan.floor, mark);
+      ready = λ ready short.
+          let end = plan.ready ((mark.1, omega, ready.0), omega, ready.2) short in
+          (end.0, omega (end.1, one_round_more rounds (round (room old.tokens.input before))));
+      state = plan.state ∙ ap (resume before) state;
+    }
+
+pub guarded :
+    (rule : Rule) (start : Mark) {later : Rule} {rounds : ℕ} {old new : Parser}
+    {before pushed after : List ItemTask}
+    → Plans later 0 rounds old pushed new after
+    → pushed ≡ ItemTask-variants.Recover start old.tokens ∷ before
+    → IsMarkAt start old
+    → rule_of
+        (ItemTask-variants.Recover start old.tokens)
+        unlimited
+        (later unlimited (state_of old))
+      ≡ rule unlimited (state_of old)
+    → Plans rule 0 (rounds + 1) old before new after
+guarded rule start {later} {rounds} {old} {new} {before} {after = after} inner pushed mark state =
+    let plan = subst (λ it. Plans later 0 rounds old it new after) pushed inner in
+    record {
+      text = plan.text;
+      tasks = plan.tasks;
+      rest = omega plan.rest;
+      floor = grind_qf (plan.floor, mark);
+      ready = λ ready short.
+          let end =
+            plan.ready (((refl, ready.2, mark.1, mark.2), omega, ready.0), omega, ready.2) short in
+          (end.0, omega (end.1, one_round_more rounds (round (room old.tokens.input before))));
+      state = plan.state ∙ ap (resume before) state;
+    }
+
+pub unguarded :
+    (rule : Rule) {later : Rule} {rounds : ℕ} {old new : Parser} {before after : List ItemTask}
+    → Plans later 0 rounds old before new after
+    → later unlimited (state_of old) ≡ rule unlimited (state_of old)
+    → Plans rule 0 (rounds + 1) old before new after
+unguarded rule {rounds = rounds} {old} {before = before} plan state = record {
+  text = plan.text;
+  tasks = plan.tasks;
+  rest = plan.rest;
+  floor = plan.floor;
+  ready = λ ready short.
+      let end = plan.ready ready short in
+      (end.0, omega (end.1, one_round_more rounds (round (room old.tokens.input before))));
+  state = plan.state ∙ ap (resume before) state;
+}
+
+abbrev pub with_list : Mark → Bool → List ItemTask → List ItemTask
+with_list start in_c before =
+    ItemTask-variants.Items CloseBrace MAX_FILE_BYTES in_c
+    ∷ ItemTask-variants.ListEnd
+    ∷ ItemTask-variants.Close start Form.List
+    ∷ before
+
+pub opened : (rule : Rule) (start : Mark) (in_c : Bool) {old new : Parser} {before after : List ItemTask}
+    → after ≡ with_list start in_c before
+    → IsMarkAt start old
+    → Moves old new
+    → Advances old new
+    → close start.stack_len Form.List unlimited
+        (item_list_end unlimited (items CloseBrace unlimited (state_of new)))
+      ≡ rule unlimited (state_of old)
+    → Opens rule 3 old before new after
+opened rule start in_c {old} {new} {before} pushed mark moves reads state =
+    subst (Opens rule 3 old before new) (sym pushed) (record {
+      text = moves.0;
+      tasks = moves.1;
+      rest = omega;
+      floor = grind_qf (mark, moves.3);
+      ready = λ ready short.
+          (ready_at (with_list start in_c before) old.tokens.input new moves.0.0
+              (tt, omega, (tt, omega, (mark.1, omega, ready.0))) omega
+              (grind_qf (reads, short, moves.2)),
+            omega);
+      state = ap (resume before) state;
+    })
+
+round_is_enough : (limit space : ℕ)
+    → 0 < limit
+    → 0 < space
+    → (limit - 1) * (round space + 1) + 1 + (MAX_FILE_BYTES + 6) * (round (space - 1) + 1)
+      ≤ limit * (round space + 1)
+unfolding round
+round_is_enough (suc limit) (suc space) some any = grind
+round_is_enough _ _ some any = absurd omega
+
+pub one_more_item :
+    (closer : TokenKind) (limit : ℕ) (in_c : Bool) {old middle new : Parser} {before pushed after : List ItemTask}
+    → Opens item_or_broken 6 middle pushed new after
+    → pushed ≡ ItemTask-variants.Items closer (limit - 1) in_c ∷ before
+    → 0 < limit
+    → 0 < rest_len middle
+    → Moves old middle
+    → items_up_to (limit - 1) closer unlimited (item_or_broken unlimited (state_of middle))
+      ≡ items_up_to limit closer unlimited (state_of old)
+    → Lists (items_up_to limit closer) limit old before new after
+one_more_item closer limit in_c {old} {middle} {new} {before} {after = after} inner pushed some more
+      moves state =
+    let first = λ (_ : _) (_ : State). item_or_broken unlimited (state_of middle) in
+    let plan : Opens first 6 old (ItemTask-variants.Items closer (limit - 1) in_c ∷ before) new after =
+      preceded first (subst (λ it. Opens item_or_broken 6 middle it new after) pushed inner) moves
+        refl in
+    record {
+      text = plan.text;
+      tasks = plan.tasks;
+      rest = plan.rest;
+      floor = grind_qf plan.floor;
+      ready = λ ready short.
+          let end = plan.ready ((tt, omega, ready.0), ready.1, short) omega in
+          (end.0, omega (end.1, round_is_enough limit (room old.tokens.input before) some omega));
+      state = plan.state ∙ ap (resume before) state;
+    }

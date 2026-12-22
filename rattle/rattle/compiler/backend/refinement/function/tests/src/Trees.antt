@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shorthand for the examples' trees. Each example is function 0 at address 0, and may call `helper`.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, Room, call, on_memory, reserve
+from RattleFunction.Agreement use Encodes, is_private
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Operations use is_readable, is_writable, resumed
+from RattleFunction.Processor use Cpu, Encoding, Routine, Setting
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Proofs.Frame use Slots, no_slots, with_slot, with_slot_elsewhere, with_slot_here
+from RattleFunctionTests.Goes use Activation, Goes, IsLinked, IsReady, Keeps, entered
+from RattleFunctionTests.Rules use is_undefined, moves_by, opens
+from RattleFunctionTests.Toy use
+    Arguments, Instruction, PointsToCode, Registers, Represents, abort_address, get, integer, r0,
+    r1, r2, sp, word_of
+from RattleInstances.Thread use reserves
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use digits, range, read_digits
+from RattleLanguage.MemoryOp use free_stack, load, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use BlockId, Callee, Pointer, Value, int, no_provenance
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleTrees.Node use fault, op
+from RattleTrees.Tree use node, pure
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub helper : Callee
+helper = record { id = 1; generic_args = [] }
+
+abbrev pub unit_type : Concrete
+unit_type = scalar Ty.unit
+
+-- One thread of an executable with these functions, each at its address.
+abbrev pub setting_for : List (ℕ × (List Value → Computation)) → Setting
+setting_for functions = record {
+  program = record {
+    declarations = record {
+      target = x86_64;
+      limits = record { max_type_depth = 0 };
+      types = λ _. none;
+      impls = λ _. none;
+      any_trait = 0;
+      thread_locals = λ _. none;
+    };
+    functions = λ _. none;
+    statics = [];
+    system_calls = λ _. none;
+    foreign = λ id arguments _. elim (get_elem? functions id) [
+      | some found ↦ found.1 arguments
+      | none ↦ node fault
+    ];
+  };
+  image = record {
+    bytes = λ _. none;
+    code = range 0 0;
+    entry = elim [
+      | Routine.function callee _ _ ↦ bind (get_elem? functions callee.id) λ found. some found.0
+      | Routine.overflow ↦ some abort_address
+      | _ ↦ none
+    ];
+    static_address = λ _. 0;
+    thread_local_offset = λ _ _ _. none;
+    cache_words = range 0 0;
+    table_space = range 0 0;
+    instance = λ _. [];
+  };
+  stack = range 65536 4096;
+  thread_pointer = 0;
+}
+
+pub setting_is_linked :
+    (functions : List (ℕ × (List Value → Computation))) → IsLinked (setting_for functions)
+setting_is_linked _ = record { has_overflow = refl }
+
+mod _ (setting : Setting) (memory : Memory) (touched : List History.Access) (address : ℕ)
+    (is_free : is_private setting memory address ≡ true) where
+  pub private_is_writable : is_writable setting memory touched address ≡ true
+  private_is_writable = grind_qf only is_free
+
+  pub private_is_readable : is_readable setting memory touched address ≡ true
+  private_is_readable = grind_qf only is_free
+
+abbrev pub takes_one : (Value → Computation) → List Value → Computation
+takes_one body [ a ] = body a
+takes_one _ _ = node fault
+
+abbrev pub takes_two : (Value → Value → Computation) → List Value → Computation
+takes_two body [ a, b ] = body a b
+takes_two _ _ = node fault
+
+abbrev pub does : (o : Builtin) → (BuiltinAnswer o → Computation) → Computation
+does o rest = node (op (inl o) rest)
+
+abbrev pub invokes : Callee → List Value → Caller → Computation
+invokes callee arguments rest = node (op (inr (call callee arguments unit_type)) rest)
+
+abbrev pub if_some : {A : Type 0} → Option A → (A → Computation) → Computation
+if_some (some a) rest = rest a
+if_some none _ = node fault
+
+abbrev pub load_byte : Pointer → (ℕ → Computation) → Computation
+load_byte pointer rest =
+    does (on_memory (load pointer 1 1)) λ loaded. if_some (read_digits 1 loaded) rest
+
+abbrev pub store_byte : Pointer → ℕ → Computation → Computation
+store_byte pointer n rest = does (on_memory (store pointer 1 1 (digits n no_provenance))) λ _. rest
+
+abbrev pub free_and_return : Pointer → Value → Computation
+free_and_return slot result = does (on_memory (free_stack slot 1)) λ _. pure result
+
+mod _ {code : List Instruction} {setting : Setting} {address : ℕ} {body : List Value → Computation}
+    {it : Activation code setting address body} {memory : Memory} {cpu : Cpu Registers} where
+  pub when_some :
+      {fuel stepped executed : ℕ} {callers : List Caller} {frames : List Frame}
+      {touched : List History.Access} {A : Type 0} (found : Option A) (rest : A → Computation)
+      → ((a : A)
+          → found ≡ some a
+          → Goes it fuel stepped executed (resumed (rest a) callers) frames memory touched cpu)
+      → Goes it fuel stepped executed
+          (resumed (if_some found rest) callers)
+          frames memory touched cpu
+  when_some (some a) _ goes = goes a refl
+  when_some none _ _ = opens is_undefined
+
+  pub by_cases_on :
+      {fuel stepped executed : ℕ} {callers : List Caller} {frames : List Frame}
+      {touched : List History.Access} {A : Type 0} (a : A) (tree : A → Computation)
+      → ((case : A)
+          → a ≡ case
+          → Goes it fuel stepped executed (resumed (tree case) callers) frames memory touched cpu)
+      → Goes it fuel stepped executed (resumed (tree a) callers) frames memory touched cpu
+  by_cases_on a _ goes = goes a refl
+
+  pub has_reserved :
+      {fuel stepped executed : ℕ} {callers : List Caller} {frames : List Frame}
+      {touched : List History.Access} {room : Room} {rest : Unit {0} → Computation}
+      → Goes it fuel 1 executed
+          (resumed (rest tt) callers)
+          (frames_after (at_node (op (inl (reserve room)) rest) callers) frames)
+          memory touched cpu
+      → Goes it fuel stepped executed
+          (at_node (op (inl (reserve room)) rest) callers)
+          frames memory touched cpu
+  has_reserved {callers} {room} {rest} = moves_by (reserves room rest callers)
+
+  pub with_tree :
+      {fuel stepped executed : ℕ} {callers : List Caller} {frames : List Frame}
+      {touched : List History.Access} {known tree : Computation}
+      → known ≡ tree
+      → Goes it fuel stepped executed (resumed known callers) frames memory touched cpu
+      → Goes it fuel stepped executed (resumed tree callers) frames memory touched cpu
+  with_tree {fuel} {stepped} {executed} {callers} {frames} {touched} =
+      subst λ own. Goes it fuel stepped executed (resumed own callers) frames memory touched cpu
+
+  pub with_no_slots : {arguments : List Value}
+      → Keeps it no_slots memory cpu.bytes
+      → Arguments
+          (Encodes (PointsToCode setting.image) memory)
+          (get r0 cpu)
+          (get r1 cpu)
+          (get r2 cpu)
+          arguments
+      → (cpu.registers.now.limit ≡ (entered it).limit) × get sp cpu ≤ (entered it).sp
+      → IsReady it no_slots memory cpu arguments
+  with_no_slots keeps passes has_stack = record {
+    keeps = keeps;
+    passes = passes;
+    has_stack = has_stack;
+    above = λ _ block never. absurd (none-ne-some block never);
+  }
+
+pub integer_word : {encoding : Encoding} {ty : IntTy} {n : ℤ} {word : ℕ}
+    → Represents encoding (int ty n) word
+    → word ≡ word_of n
+integer_word (integer _) = refl
+
+pub only_slot : (P : Block → Type 0) (slots : Slots) (id : BlockId) (slot : Block)
+    → ((other : BlockId) → ¬ (other ≡ id) → slots other ≡ none)
+    → P slot
+    → (other : BlockId) (block : Block) → with_slot slots id (some slot) other ≡ some block
+    → P block
+only_slot P slots id slot no_others holds other block found =
+    by_equality other id
+      (λ same.
+        subst P
+          (some-injective slot block (
+            sym (with_slot_here slots id (some slot))
+            ∙ ap (with_slot slots id (some slot)) (sym same)
+            ∙ found))
+          holds)
+      λ differs. absurd (
+        none-ne-some block (
+          sym (with_slot_elsewhere slots id (some slot) other differs ∙ no_others other differs)
+          ∙ found))
+
+pub none_left : (slots : Slots) (id : BlockId)
+    → ((other : BlockId) → ¬ (other ≡ id) → slots other ≡ none)
+    → (other : BlockId) → with_slot slots id none other ≡ none
+none_left slots id no_others other =
+    by_equality other id (λ same. ap (with_slot slots id none) same ∙ with_slot_here slots id none)
+      λ differs. with_slot_elsewhere slots id none other differs ∙ no_others other differs

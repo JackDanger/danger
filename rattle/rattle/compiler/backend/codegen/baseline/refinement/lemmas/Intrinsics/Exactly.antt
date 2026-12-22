@@ -1,0 +1,379 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that computes the exact number behind an operator with two results.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use Core, bit, is_known, set_register
+from Rattle.x64_refinement.specs.Instructions use And, Mov, NotEqual, Rax, Rcx, Rdx, Reg, ShiftImm
+from Rattle.x64_refinement.specs.Internal.Codegen use int_width
+from Rattle.x64_refinement.specs.Internal.Frame use an_int
+from Rattle.x64_refinement.specs.Internal.Long use
+    ExactLong, OnWords, WidenOperand, exact_depth, exact_words, four_words, widened
+from Rattle.x64_refinement.specs.Internal.Number.Integer use AddExactly, bits_in, rightward
+from Rattle.x64_refinement.specs.Internal.Wide use
+    AddMore, AddMoreWords, CombineTwo, HighHalf, SecondResult, arithmetic_of, depth_past,
+    high_adder, low_adder
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, at_address, go, the_context
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Moving use AreRead
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use run_mask
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    extend_int-to_word, fits_word, low_bits-to_word, shift_right, to_word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Chains use
+    adding, chained_difference, chained_sum, subtracting
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Exact use
+    WithWidened, product_words, run_on_widened, run_product, run_widen_bool, run_widen_both,
+    run_widen_operand, slots_of, whole_carryless_rows
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Places use same_whole_product
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use deeper_bound, still_has
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Temporaries use IsWidened
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Masks use run_carryless_product
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Narrowing use
+    WithExact, high_word, is_whole, run_exact_difference, run_exact_product, run_exact_sum,
+    run_wrap_and_test
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use word_width
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use HasWords, run_sign_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use to_bits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use low_byte-bit
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Shuffles use run_zero_extend, width_is_power
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use both_equal, fill, long, word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.TwoResults use
+    AreAddends, IsAddend, IsWithin, fits_by_two_words, number_in, of_two, short_high_half,
+    with_more, with_one
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized, Represents
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use floor_div, modulo, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Bits use carryless_product
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use
+    IntTy, Operand, WideOp, i128, i64, overflowing_add, overflowing_mul, overflowing_sub, u128, u64,
+    widening_carryless_mul, widening_mul
+from RattleLanguage.Value use Provenance, Value, bool, fits, int, is_signed, to_bits, width
+from RattleMachine.Thread use Computation
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## In `rdx:rax`
+
+extended_words : (ty : IntTy) (n : ℤ) (low : ℕ)
+    → IsWordSized ty
+    → fits ty n ≡ true
+    → low ≡ word n 0
+    → HasWords low (fill (is_signed ty) low) n
+extended_words ty n _ is_sized does_fit same = (same,
+    ap (fill (is_signed ty)) same ∙ high_word (is_signed ty) n (fits_word ty n is_sized does_fit))
+
+addend_words : (Public : Provenance → Type 0) (ty : IntTy) (value : Value) (low : ℕ)
+    → IsAddend ty value
+    → Represents Public low value
+    → HasWords low (fill (is_signed ty) low) (number_in value)
+addend_words _ _ (bool _) _ _ represents = grind_qf only represents
+addend_words _ _ (int own n) low same represents =
+    rw (← same) (extended_words own n low represents.2 represents.0 represents.1)
+addend_words _ _ _ _ never _ = absurd never
+
+overflow_test : (ty : IntTy) (n : ℤ)
+    → IsWordSized ty
+    → IsWithin (2 ^ 128 - 2 ^ 64) n
+    → is_whole (an_int ty) (word n 0) (word n 1) ≡ fits ty n
+overflow_test ty n is_sized small =
+    both_equal _ _ _ _
+    ∙ ap (λ left. eqb (fill (is_signed ty) left) (word n 1) && eqb (word n 0) left)
+        (extend_int-to_word ty n is_sized)
+    ∙ sym (fits_by_two_words ty n (word_width ty is_sized) small)
+
+-- The low bits of the word are the second result.
+abbrev pub IsSecond : (tests : Bool) → IntTy → ℤ → (high : ℕ) → Type 0
+IsSecond true ty n high = high % 256 ≡ bit (not (fits ty n))
+IsSecond false ty n high = high % 2 ^ width ty ≡ to_bits ty (floor_div n (2 ^ width ty))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_combine_two : (operator : WideOp) (ty : IntTy) (a b : ℤ)
+      → CombineTwo operator (an_int ty) at from to
+      → IsWordSized ty
+      → (fits ty a ≡ true) × (fits ty b ≡ true)
+      → (s.register Rax ≡ word a 0) × (s.register Rcx ≡ word b 0)
+      → WithExact aim tree h to s (of_two operator ty a b)
+      → At aim tree h from s
+  run_combine_two overflowing_add ty a b code is_sized do_fit are_words rest =
+      run_sign_of at _ _ _ (is_signed ty) code.first λ _.
+        run_exact_sum at to (is_signed ty) a b code.rest
+          (extended_words ty a _ is_sized do_fit.0 are_words.0)
+          (extended_words ty b _ is_sized do_fit.1 are_words.1) rest
+  run_combine_two overflowing_sub ty a b code is_sized do_fit are_words rest =
+      run_sign_of at _ _ _ (is_signed ty) code.first λ _.
+        run_exact_difference at to (is_signed ty) a b code.rest
+          (extended_words ty a _ is_sized do_fit.0 are_words.0)
+          (extended_words ty b _ is_sized do_fit.1 are_words.1) rest
+  run_combine_two overflowing_mul ty a b code is_sized do_fit are_words rest =
+      run_exact_product at to (is_signed ty) a b code
+        (fits_word ty a is_sized do_fit.0, fits_word ty b is_sized do_fit.1) are_words rest
+  run_combine_two widening_mul ty a b code is_sized do_fit are_words rest =
+      run_exact_product at to (is_signed ty) a b code
+        (fits_word ty a is_sized do_fit.0, fits_word ty b is_sized do_fit.1) are_words rest
+  run_combine_two widening_carryless_mul ty a b code is_sized _ are_words rest =
+      let bits = bits_in (an_int ty) in
+      let has_width : bits ≡ width ty = (width_is_power ty is_sized).3 in
+      let is_short = word_width ty is_sized in
+      let is_a : s.register Rax % 2 ^ bits ≡ to_bits ty a =
+        rw (are_words.0, has_width) (low_bits-to_word ty a is_sized) in
+      let is_b : bit_and (s.register Rcx) (2 ^ bits - 1) ≡ to_bits ty b =
+        bit_and-two-pow-sub-one bits _
+        ∙ rw (are_words.1, has_width) (low_bits-to_word ty b is_sized) in
+      run_zero_extend at _ (int_width ty) code.first (
+        run_mask at _ And Rcx _ code.rest.first
+          (omega only
+            (two-pow-pos bits, two-pow-le-two-pow bits 64 (omega only (has_width, is_short))))
+          (λ _ _. tt)
+          λ _. run_carryless_product at to code.rest.rest λ t changes is_product.
+            assuming λ _ words.
+              let whole =
+                is_product
+                ∙ ap₂ (carryless_product 128) is_a is_b
+                ∙ same_whole_product 128 (2 * width ty) (width ty) _ _
+                    (to_bits-lt ty a, to_bits-lt ty b) (omega only is_short) in
+              rest t changes.keeps (two_words _ _ _ (words.register Rax, words.register Rdx) whole))
+    where
+      two_words : (low high n : ℕ)
+          → (low < 2 ^ 64) × (high < 2 ^ 64)
+          → high * 2 ^ 64 + low ≡ n
+          → HasWords low high (pos n)
+      two_words _ _ _ are_small same = omega only (are_small, same)
+
+  run_add_one : (operator : WideOp) (signed : Bool) (n more : ℤ)
+      → AddExactly (low_adder operator) (high_adder operator) signed at from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → HasWords (s.register Rcx) (fill signed (s.register Rcx)) more
+      → WithExact aim tree h to s (with_one operator n more)
+      → At aim tree h from s
+  run_add_one overflowing_sub signed n more = run_exact_difference at to signed n more
+  run_add_one _ signed n more = run_exact_sum at to signed n more
+
+  run_shift_down : (signed : Bool) (amount : ℕ)
+      → (Is (Mov Rdx (Reg Rax)) ▹ Is (ShiftImm (rightward signed) Rdx amount)) at from to
+      → ((t : Core)
+          → kept t ≡ kept s
+          → t.register Rax ≡ s.register Rax
+          → t.register Rdx ≡ shift_right signed (s.register Rax) (amount % 64)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_shift_down true _ code rest =
+      go code.first tt tt refl (go code.rest tt tt refl (rest _ refl refl refl))
+  run_shift_down false _ code rest =
+      go code.first tt tt refl (go code.rest tt tt refl (rest _ refl refl refl))
+
+  run_high_half : (ty : IntTy) (n : ℤ)
+      → HighHalf (an_int ty) at from to
+      → IsWordSized ty
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → ((t : Core)
+          → kept t ≡ kept s
+          → t.register Rax ≡ s.register Rax
+          → IsSecond false ty n (t.register Rdx)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_high_half u128 _ _ never _ _ = absurd never
+  run_high_half i128 _ _ never _ _ = absurd never
+  run_high_half u64 n code _ has_words rest =
+      at_address code (rest s refl refl (rw has_words.1 (mod-eq_of_lt (to_word-lt _))))
+  run_high_half i64 n code _ has_words rest =
+      at_address code (rest s refl refl (rw has_words.1 (mod-eq_of_lt (to_word-lt _))))
+  run_high_half ty n code _ has_words rest =
+      run_shift_down (is_signed ty) (width ty) code λ t keeps same is_shifted.
+        rest t keeps same (rw (is_shifted, has_words.0) (short_high_half ty n (omega only)))
+
+  pub run_second_result : (tests : Bool) (ty : IntTy) (n : ℤ)
+      → SecondResult tests (an_int ty) at from to
+      → IsWordSized ty
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → (tests ≡ true → IsWithin (2 ^ 128 - 2 ^ 64) n)
+      → ((t : Core)
+          → kept t ≡ kept s
+          → t.register Rax % 2 ^ width ty ≡ to_bits ty n
+          → IsSecond tests ty n (t.register Rdx)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_second_result false ty n code is_sized has_words _ rest =
+      run_high_half ty n code is_sized has_words λ t keeps same is_second.
+        rest t keeps (rw (same, has_words.0) (low_bits-to_word ty n is_sized)) is_second
+  run_second_result true ty n code is_sized has_words small rest =
+      run_wrap_and_test at _ (an_int ty) code.first λ t keeps is_wrapped _ has_flags.
+        go code.rest (ap (is_known NotEqual) has_flags) tt refl (
+          rest _ keeps
+            (ap (λ it. it % 2 ^ width ty)
+                (is_wrapped ∙ rw has_words.0 (extend_int-to_word ty n is_sized))
+              ∙ low_bits-to_word ty (wrap ty n) is_sized
+              ∙ to_bits-wrap ty n)
+            (low_byte-bit _ _
+              ∙ rw (has_flags, has_words.0, has_words.1)
+                  (ap (λ it. bit (not it)) (overflow_test ty n is_sized (small refl)))))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (operator : WideOp) where
+  pub run_add_more :
+      (ty : IntTy) (sources : List Operand) (values : List Value) (n : ℤ) (from to : ℕ) (s : Core)
+      → AddMore this.plan operator (an_int ty) sources at from to
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → AreRead (Expressions.read (the_context this) locals) sources values
+      → AreAddends ty values
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → WithExact aim tree h to s (with_more operator n values)
+      → At aim tree h from s
+  run_add_more _ [] [] _ _ _ s code _ _ _ has_words rest = at_address code (rest s refl has_words)
+  run_add_more ty (source ∷ others) (value ∷ more) n _ to s code ready are addends has_words rest =
+      run_load_scalar at _ ready Rcx source value code.first are.0 λ low represents.
+        run_add_one at _ {s = set_register Rcx low s} operator (is_signed ty) n (number_in value)
+          code.rest.first has_words (addend_words _ ty value low addends.0 represents)
+          λ t keeps has_sum.
+            run_add_more ty others more _ _ to t code.rest.rest
+              (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps ready) are.1 addends.1
+              has_sum λ u still_keeps. rest u (still_keeps ∙ keeps)
+  run_add_more _ _ _ _ _ _ _ _ _ never _ _ _ = absurd never
+
+-- ## In four words
+
+pub past_is_deeper : (depth : ℕ) (sources : List Operand) → depth ≤ depth_past depth sources
+past_is_deeper _ [] = omega only
+past_is_deeper depth (_ ∷ rest) =
+    omega only (deeper_bound depth 32, past_is_deeper (widened depth) rest)
+
+product_depths : (depth : ℕ)
+    → let third = widened (widened depth) in
+      (depth ≤ third) × (widened third ≤ widened (widened third))
+product_depths depth = omega only (deeper_bound depth 32, deeper_bound (widened depth) 32,
+    deeper_bound (widened (widened (widened depth))) 32)
+
+long_bits : (signed : Bool) (a b : ℤ)
+    → pos (carryless_product 256 (modulo a (2 ^ 128)) (modulo b (2 ^ 128)))
+      ≡ of_two widening_carryless_mul (long signed) a b
+long_bits true _ _ = refl
+long_bits false _ _ = refl
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (signed : Bool) where
+  pub run_exact_long : (operator : WideOp) (left right : Operand) (a b : ℤ)
+      → ExactLong this.plan scope.depth (arithmetic_of operator) left right at from to
+      → Expressions.read (the_context this) locals left ≡ some (int (long signed) a)
+      → Expressions.read (the_context this) locals right ≡ some (int (long signed) b)
+      → ((depth : ℕ) (t : Core)
+          → exact_words this.plan scope.depth (arithmetic_of operator) ≡ four_words depth
+          → (scope.depth ≤ depth)
+            × (widened depth ≤ exact_depth scope.depth (arithmetic_of operator))
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → IsWidened this depth (of_two operator (long signed) a b) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_exact_long overflowing_add left right a b code is_a is_b rest =
+      run_widen_both at to signed left right ready is_a is_b _ code λ _ _ combines now has_a has_b.
+        run_on_widened at to now scope.depth (omega only) _ adding (a +ℤ b) has_a has_b (omega only)
+          combines (chained_sum a b)
+          λ t last _.
+            rest scope.depth t refl (omega only (deeper_bound (widened scope.depth) 32)) last
+  run_exact_long overflowing_sub left right a b code is_a is_b rest =
+      run_widen_both at to signed left right ready is_a is_b _ code λ _ _ combines now has_a has_b.
+        run_on_widened at to now scope.depth (omega only) _ subtracting (a -ℤ b) has_a has_b
+          (omega only) combines (chained_difference a b)
+          λ t last _.
+            rest scope.depth t refl (omega only (deeper_bound (widened scope.depth) 32)) last
+  run_exact_long widening_carryless_mul left right a b code is_a is_b rest =
+      run_widen_both at to signed left right ready is_a is_b _ code λ _ _ combines now has_a has_b.
+        run_product at to now scope.depth (omega only) has_a has_b false combines λ t last has_rows.
+          rest _ t refl (product_depths scope.depth) last (
+            subst (λ n. IsWidened this (widened (widened scope.depth)) n t.bytes)
+              (ap pos (whole_carryless_rows a b) ∙ long_bits signed a b) has_rows)
+  run_exact_long _ left right a b code is_a is_b rest =
+      run_widen_both at to signed left right ready is_a is_b _ code λ _ _ combines now has_a has_b.
+        run_product at to now scope.depth (omega only) has_a has_b true combines λ t last has_rows.
+          rest _ t refl (product_depths scope.depth) last (record {
+            has_room = has_rows.has_room;
+            each = λ i is_inside. has_rows.each i is_inside ∙ product_words a b i is_inside;
+          })
+
+  mod _ (depth : ℕ) (is_deep : scope.depth ≤ depth) where
+    run_widen_addend : (source : Operand) (value : Value)
+        → WidenOperand this.plan depth source at from to
+        → Expressions.read (the_context this) locals source ≡ some value
+        → IsAddend (long signed) value
+        → WithWidened aim tree h to scope locals depth s (number_in value)
+        → At aim tree h from s
+    run_widen_addend source (bool b) code is_read _ =
+        run_widen_bool at to ready depth is_deep source b code is_read
+    run_widen_addend source (int _ n) code is_read same =
+        run_widen_operand at to ready depth is_deep source signed n code
+          (is_read ∙ ap (λ ty. some (int ty n)) same)
+    run_widen_addend _ _ _ _ never = absurd never
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (depth : ℕ)
+    (is_deep : scope.depth ≤ depth) where
+  run_add_words : (operator : WideOp) (later : ℕ) (n more : ℤ)
+      → IsWidened this depth n s.bytes
+      → IsWidened this later more s.bytes
+      → widened depth ≤ later
+      → OnWords
+          (low_adder operator)
+          (high_adder operator)
+          (four_words depth)
+          (four_words later)
+          4 at from to
+      → WithWidened aim tree h to scope locals depth s (with_one operator n more)
+      → At aim tree h from s
+  run_add_words overflowing_sub later n more has_n has_more is_later code =
+      run_on_widened at to ready depth is_deep later subtracting (n -ℤ more) has_n has_more is_later
+        code (chained_difference n more)
+  run_add_words _ later n more has_n has_more is_later code =
+      run_on_widened at to ready depth is_deep later adding (n +ℤ more) has_n has_more is_later code
+        (chained_sum n more)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (operator : WideOp) (signed : Bool) (depth : ℕ)
+    (is_deep : scope.depth ≤ depth) where
+  pub run_add_more_words :
+      (sources : List Operand) (values : List Value) (n : ℤ) (later from to : ℕ) (s : Core)
+      → AddMoreWords this.plan later operator (four_words depth) sources at from to
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → AreRead (Expressions.read (the_context this) locals) sources values
+      → AreAddends (long signed) values
+      → widened depth ≤ later
+      → IsWidened this depth n s.bytes
+      → ((t : Core)
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → IsWidened this depth (with_more operator n values) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_add_more_words [] [] _ _ _ _ s code ready _ _ _ has_n rest =
+      at_address code (rest s ready has_n)
+  run_add_more_words (source ∷ others) (value ∷ more) n later _ to _ code ready are addends is_later
+        has_n rest =
+      let next = deeper_bound later 32 in
+      run_widen_addend at _ ready signed later
+        (omega only (is_deep, is_later, deeper_bound depth 32)) source value code.first are.0
+        addends.0
+        λ _ now writes has_more.
+          run_add_words at _ now depth is_deep operator later n (number_in value)
+            (record {
+              has_room = has_n.has_room;
+              each =
+                  (still_has writes
+                    (omega only (next, is_later, has_more.has_room, scope.places.is_ordered))
+                    (slots_of has_n)).each;
+            })
+            has_more is_later code.rest.first
+            λ u last _ has_sum.
+              run_add_more_words others more _ (widened later) _ to u code.rest.rest last are.1
+                addends.1 (omega only (next, is_later)) has_sum rest
+  run_add_more_words _ _ _ _ _ _ _ _ _ never _ _ _ _ = absurd never

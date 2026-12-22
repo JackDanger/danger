@@ -1,0 +1,703 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Where the facts hold, a simplified expression does what the original did.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, performs, usize_value, with_layout
+from RattleDenotation.Expressions use
+    Locals, evaluate, read, read_as, union_value, update, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, intrinsic_action
+from RattleDenotation.Operations use on_memory
+from RattleDenotation.Vectors use as_index
+from RattleIntegers.Integer use negative, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Layout.Scalars use Layout, int_layout
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Operand, Place, Rvalue, Ty, add, addr, address_of, binary, constant, construct,
+    copy, deref, element_of, extract, field_of, further, int, intrinsic, load, mul, operand, strict,
+    u32, u8, unaligned, usize, variant_at, variant_of, with_addr, wrapping
+from RattleLanguage.Types use Concrete, array_of, scalar, simd_of
+from RattleLanguage.Value use
+    Pointer, Value, Values, aggregate, fits, from_values, int, ptr, to_values
+from RattleMirOptimizer.Proofs.Locals.Alike use SamePlace
+from RattleMirOptimizer.Proofs.Locals.Elements use
+    address_behind, at_first_element, later_element, with_address
+from RattleMirOptimizer.Proofs.Locals.Numbers use
+    address_result, and_true, around, around_twice, counted, counted_around, exact_result,
+    gives_injective, number_in, tag_constant, word_constant, word_of, wrapped_result
+from RattleMirOptimizer.Proofs.Locals.Operands use Next, read_tag
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_bind, at_most_equal, at_most_first, at_most_none, at_most_refl, at_most_rest,
+    at_most_trans
+use RattleMirOptimizer.Proofs.Locals.Picks as Picks
+from RattleMirOptimizer.Proofs.Locals.Picks use always_at_most
+from RattleMirOptimizer.Proofs.Locals.Places use
+    Stops, arrived, place_arrives, stopped, stops_never_gives
+from RattleMirOptimizer.Proofs.Locals.Simulation use Gives, Reads
+from RattleMirOptimizer.Proofs.Locals.Starts use at_first_field
+from RattleMirOptimizer.Propagate use
+    Assigned, Composed, Fact, Facts, HasSize, IsPlaceOf, Knows, Simplifies, Yields,
+    composed_address, composed_load, composed_variant, counted_address, counted_element, equals,
+    first_element_of, first_field_of, folded, from_address, from_pointer, has_count, has_field,
+    has_lanes, has_numbers, has_variant, ignores, is_address, is_further, is_scaled, known_field,
+    known_variant, operand_ignores, place_ignores, points_to, stays, then_element, then_field,
+    then_further, then_known_element, then_picked, then_unaligned, yields_address,
+    yields_bytes_further, yields_count, yields_equal, yields_field, yields_further, yields_pointer,
+    yields_scaled, yields_variant
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- When a fact is true of a value.
+pub data TrueOf (context : Context) (locals : Locals) (value : Value) : Fact → Type 0 where
+  true_equal : {a : Operand} → Reads context locals a value → TrueOf context locals value (equals a)
+  true_pointer : {place : Place}
+      → Gives context locals (address_of place) value
+      → TrueOf context locals value (points_to place)
+  true_variant : {variant : ℕ} (ty : Concrete) (fields : Values)
+      → aggregate ty variant fields ≡ value
+      → TrueOf context locals value (has_variant variant)
+  true_count : {count : ℕ} (ty : Concrete) (variant : ℕ) (fields : Values)
+      → aggregate ty variant fields ≡ value
+      → length (from_values fields) ≡ count
+      → TrueOf context locals value (has_count count)
+  true_field : {variant index : ℕ} {a : Operand} (ty : Concrete) (fields : Values) (field : Value)
+      → aggregate ty variant fields ≡ value
+      → get_elem? (from_values fields) index ≡ some field
+      → Reads context locals a field
+      → TrueOf context locals value (has_field variant index a)
+  true_address : {pointer : Operand} (p : Pointer)
+      → Reads context locals pointer (ptr p)
+      → usize_value context p.address ≡ value
+      → TrueOf context locals value (is_address pointer)
+  true_scaled : {count : Operand} {ty : Ty} (n : ℤ) (size : ℕ)
+      → Reads context locals count (int (word_of context) n)
+      → HasSize context ty size
+      → Value.int (word_of context) (n *ℤ pos size) ≡ value
+      → TrueOf context locals value (is_scaled count ty false)
+  true_scaled_around : {count : Operand} {ty : Ty} (n : ℤ) (size : ℕ)
+      → Reads context locals count (int (word_of context) n)
+      → HasSize context ty size
+      → Value.int (word_of context) (pos (around context (n *ℤ pos size))) ≡ value
+      → TrueOf context locals value (is_scaled count ty true)
+  true_further : {pointer count : Operand} {ty : Ty} (p : Pointer) (n : ℤ) (size : ℕ)
+      → Reads context locals pointer (ptr p)
+      → Reads context locals count (int (word_of context) n)
+      → HasSize context ty size
+      → fits (word_of context) (pos p.address +ℤ n *ℤ pos size) ≡ true
+      → Value.int (word_of context) (pos p.address +ℤ n *ℤ pos size) ≡ value
+      → TrueOf context locals value (is_further pointer count ty false)
+  true_around : {pointer count : Operand} {ty : Ty} (p : Pointer) (n : ℤ) (size : ℕ)
+      → Reads context locals pointer (ptr p)
+      → Reads context locals count (int (word_of context) n)
+      → HasSize context ty size
+      → Value.int (word_of context) (pos (around context (pos p.address +ℤ n *ℤ pos size))) ≡ value
+      → TrueOf context locals value (is_further pointer count ty true)
+  true_numbers : {numbers : List ℕ} (ty : Concrete) (variant : ℕ) (fields : Values)
+      → aggregate ty variant fields ≡ value
+      → traverse as_index (from_values fields) ≡ some numbers
+      → TrueOf context locals value (has_numbers numbers)
+  true_lanes : {lanes : List Operand} (ty : Ty) (count : ℕ) (values : List Value)
+      → aggregate (simd_of (scalar ty) count) 0 (to_values values) ≡ value
+      → traverse (read context λ _. none) lanes ≡ some values
+      → TrueOf context locals value (has_lanes lanes)
+
+pub record Holds (context : Context) (facts : Facts) (locals : Locals) : Type 0 where
+  pub each : (x : Local) (fact : Fact)
+      → Knows facts x fact
+      → (value : Value) × (locals x ≡ some value) × TrueOf context locals value fact
+
+pub update_other : (locals : Locals) (x y : Local) (value : Value)
+    → eqb y x ≡ false
+    → update locals x value y ≡ locals y
+update_other locals x y value other = ap (λ it. cond it (some value) (locals y)) other
+
+pub update_same :
+    (locals : Locals) (x : Local) (value : Value) → update locals x value x ≡ some value
+update_same locals x value =
+    ap (λ it. cond it (some value) (locals x)) ((eqb-eq-true_iff x x).1 refl)
+
+pub from_values-to_values : (values : List Value) → from_values (to_values values) ≡ values
+from_values-to_values [] = refl
+from_values-to_values (first ∷ rest) =
+    ap (λ (it : List Value). first ∷ it) (from_values-to_values rest)
+
+pub traverse_length : {A B : Type 0} (f : A → Option B) (list : List A) (results : List B)
+    → traverse f list ≡ some results
+    → length results ≡ length list
+traverse_length {B} _ [] results found =
+    ap (λ (it : List B). length it) (sym (some-injective [] results found))
+traverse_length {B} f (first ∷ rest) results found =
+    let (b, _, more) = bind_found (f first) _ found in
+    let (others, has_others, same) = bind_found (traverse f rest) _ more in
+    ap (λ (it : List B). length it) (sym (some-injective (b ∷ others) results same))
+    ∙ ap suc (traverse_length f rest others has_others)
+
+pub traverse_at : {A B : Type 0} (f : A → Option B) (list : List A) (results : List B) (index : ℕ)
+    → traverse f list ≡ some results
+    → bind (get_elem? list index) f ≡ get_elem? results index
+traverse_at _ [] results index found =
+    ap (λ it. get_elem? it index) (some-injective [] results found)
+traverse_at f (first ∷ rest) results zero found =
+    let (b, has_b, more) = bind_found (f first) _ found in
+    let (others, _, same) = bind_found (traverse f rest) _ more in
+    has_b ∙ ap (λ it. get_elem? it 0) (some-injective (b ∷ others) results same)
+traverse_at f (first ∷ rest) results (suc index) found =
+    let (b, _, more) = bind_found (f first) _ found in
+    let (others, has_others, same) = bind_found (traverse f rest) _ more in
+    traverse_at f rest others index has_others
+    ∙ ap (λ it. get_elem? it (suc index)) (some-injective (b ∷ others) results same)
+
+-- It makes no choice, and no operation but to abort.
+pub data Settles (result : Option Action) : Type 0 where
+  by_stopping : Stops result → Settles result
+  by_giving : (value : Value) → result ≡ gives value → Settles result
+
+settles_bind : {A : Type 0} (first : Option A) (rest : A → Option Action)
+    → ((a : A) → Settles (rest a))
+    → Settles (bind first rest)
+settles_bind none _ _ = by_stopping tt
+settles_bind (some a) _ each = each a
+
+pub read_of_gives : (context : Context) (locals : Locals) (a : Operand) (value : Value)
+    → Gives context locals (operand a) value
+    → read context locals a ≡ some value
+read_of_gives context locals a value given =
+    let (own, found, same) = bind_found (read context locals a) gives given.is_given in
+    found ∙ ap some (gives_injective own value same)
+
+pub built_of_gives :
+    (context : Context) (locals : Locals) (ty : Ty) (variant : ℕ) (fields : List Operand)
+    (value : Value)
+    → ((own : Concrete) → concrete context ty ≡ some own → has_overlaid_fields context.declarations own ≡ false)
+    → Gives context locals (construct ty variant fields) value
+    → (own : Concrete) × (values : List Value) × (concrete context ty ≡ some own)
+      × (traverse (read context locals) fields ≡ some values)
+      × (aggregate own variant (to_values values) ≡ value)
+built_of_gives context locals ty variant fields value not_overlaid given =
+    let (own, has_own, more) = bind_found (concrete context ty) _ given.is_given in
+    let (values, has_values, cond_eq) = bind_found (traverse (read context locals) fields) _ more in
+    let same : gives (aggregate own variant (to_values values)) ≡ gives value =
+      ap (λ b. cond b
+          (bind (union_value context.declarations own variant (to_values values)) gives)
+          (gives (aggregate own variant (to_values values))))
+        (sym (not_overlaid own has_own))
+      ∙ cond_eq in
+    (own, values, has_own, has_values, gives_injective _ value same)
+
+pub traverse_finds :
+    {A B : Type 0} (f : A → Option B) (list : List A) (results : List B) (index : ℕ) (a : A)
+    → traverse f list ≡ some results
+    → get_elem? list index ≡ some a
+    → (b : B) × (f a ≡ some b) × (get_elem? results index ≡ some b)
+traverse_finds {A} {B} f list results index a found has_a =
+    let (b, has_b) = by_cases list results index found has_a in
+    (b, has_b, sym (traverse_at f list results index found) ∙ ap (λ it. bind it f) has_a ∙ has_b)
+  where
+    by_cases : (items : List A) (others : List B) (position : ℕ)
+        → traverse f items ≡ some others
+        → get_elem? items position ≡ some a
+        → (b : B) × (f a ≡ some b)
+    by_cases [] _ _ _ h = absurd (none-ne-some a h)
+    by_cases (first ∷ _) _ zero all_found h =
+        let (b, has_b, _) = bind_found (f first) _ all_found in
+        (b, ap f (sym (some-injective first a h)) ∙ has_b)
+    by_cases (first ∷ rest) _ (suc position) all_found h =
+        let (_, _, more) = bind_found (f first) _ all_found in
+        let (others, has_others, _) = bind_found (traverse f rest) _ more in
+        by_cases rest others position has_others h
+
+mod _ (context : Context) (locals : Locals) (x : Local) (value : Value) where
+  operand_stays : (a : Operand)
+      → operand_ignores x a ≡ true
+      → AtMost (read context locals a) (read context (update locals x value) a)
+  operand_stays (copy y) h = at_most_equal (sym (update_other locals x y value (grind_qf only h)))
+  operand_stays (constant _ _) _ = at_most_refl
+
+  place_stays : (place : Place)
+      → place_ignores x place ≡ true
+      → (next : Next)
+      → AtMost
+          (with_place context locals place next)
+          (with_place context (update locals x value) place next)
+  place_stays (deref a _) h _ = at_most_first _ (at_most_first _ (operand_stays a h))
+  place_stays (field_of place _ _) h _ = place_stays place h _
+  place_stays (element_of place a) h _ =
+      at_most_bind (at_most_first _ (operand_stays a (and_true _ _ h).1))
+        λ _. place_stays place (and_true _ _ h).0 _
+  place_stays (further place a) h _ =
+      at_most_bind (at_most_first _ (operand_stays a (and_true _ _ h).1))
+        λ _. place_stays place (and_true _ _ h).0 _
+  place_stays (unaligned place) h next = place_stays place h next
+
+  still_reads : {a : Operand} {it : Value}
+      → operand_ignores x a ≡ true
+      → Reads context locals a it
+      → Reads context (update locals x value) a it
+  still_reads {a} {it} h reads = record { is_read = (operand_stays a h).keeps it reads.is_read }
+
+  stays_true : {it : Value} {fact : Fact}
+      → TrueOf context locals it fact
+      → ignores x fact ≡ true
+      → TrueOf context (update locals x value) it fact
+  stays_true (true_equal reads) h = true_equal (still_reads h reads)
+  stays_true (true_pointer {place} given) h =
+      true_pointer
+        (record { is_given = (place_stays place h λ p _. gives (ptr p)).keeps _ given.is_given })
+  stays_true (true_variant ty fields same) _ = true_variant ty fields same
+  stays_true (true_count ty variant fields same count) _ = true_count ty variant fields same count
+  stays_true (true_field ty fields field same found reads) h =
+      true_field ty fields field same found (still_reads h reads)
+  stays_true (true_address p reads same) h = true_address p (still_reads h reads) same
+  stays_true (true_scaled n size reads sized same) h =
+      true_scaled n size (still_reads h reads) sized same
+  stays_true (true_further {pointer} {count} p n size first second sized is_small same) h =
+      let both = and_true (operand_ignores x pointer) (operand_ignores x count) h in
+      true_further p n size (still_reads both.0 first) (still_reads both.1 second) sized is_small
+        same
+  stays_true (true_scaled_around n size reads sized same) h =
+      true_scaled_around n size (still_reads h reads) sized same
+  stays_true (true_around {pointer} {count} p n size first second sized same) h =
+      let both = and_true (operand_ignores x pointer) (operand_ignores x count) h in
+      true_around p n size (still_reads both.0 first) (still_reads both.1 second) sized same
+  stays_true (true_numbers ty variant fields same found) _ =
+      true_numbers ty variant fields same found
+  stays_true (true_lanes ty count values same found) _ = true_lanes ty count values same found
+
+  pub holds_after : {New : Fact → Type 0} {before after : Facts}
+      → Assigned x New before after
+      → Holds context before locals
+      → ((fact : Fact) → New fact → TrueOf context locals value fact)
+      → Holds context after (update locals x value)
+  holds_after assigned holds are_true = record {
+    each = λ y fact knows.
+        let (is_ignored, origin) = assigned.each y fact knows in
+        elim origin [
+          | inl (other, knew) ↦
+              let (it, has_it, is_true) = holds.each y fact knew in
+              (it, update_other locals x y value ((eqb-eq-false_iff y x).1 other) ∙ has_it,
+                stays_true is_true is_ignored)
+          | inr (same, is_new) ↦ (value,
+              ap (update locals x value) same ∙ update_same locals x value,
+              stays_true (are_true fact is_new) is_ignored)
+        ];
+  }
+
+construct_settles :
+    (context : Context) (locals : Locals) (ty : Ty) (variant : ℕ) (fields : List Operand)
+    → Settles (evaluate context locals (construct ty variant fields))
+construct_settles context locals ty variant fields = settles_bind (concrete context ty) _ λ own.
+    settles_bind (traverse (read context locals) fields) _
+      λ it. by_overlaid (has_overlaid_fields context.declarations own) own it
+  where
+    by_overlaid : (overlaid : Bool) (own : Concrete) (it : List Value)
+        → Settles (
+            cond overlaid
+              (bind (union_value context.declarations own variant (to_values it)) gives)
+              (gives (aggregate own variant (to_values it))))
+    by_overlaid true own it =
+        settles_bind (union_value context.declarations own variant (to_values it)) gives
+          λ v. by_giving v refl
+    by_overlaid false own it = by_giving (aggregate own variant (to_values it)) refl
+
+binary_settles : (context : Context) (locals : Locals) (operator : BinaryOp) (a b : Operand)
+    → Settles (
+        bind (read_as context locals usize a) λ left.
+          bind (read context locals b) λ right. bind (binary_value operator left right) gives)
+binary_settles context locals operator a b = settles_bind (read_as context locals usize a) _ λ left.
+    settles_bind (read context locals b) _
+      λ right. settles_bind (binary_value operator left right) gives λ it. by_giving it refl
+
+pointer_given : {context : Context} {locals : Locals} {value : Value} {place : Place}
+    → TrueOf context locals value (points_to place)
+    → Gives context locals (address_of place) value
+pointer_given (true_pointer given) = given
+
+pub byte_size : (context : Context) → HasSize context (int u8) 1
+byte_size context = record {
+  layout = int_layout context.declarations.target u8;
+  of_type = refl;
+  of_layout = refl;
+}
+
+pub yields_settles :
+    {context : Context} {facts : Facts} {e : Rvalue} {fact : Fact} (locals : Locals)
+    → Yields context facts e fact
+    → Settles (evaluate context locals e)
+yields_settles {context} locals (yields_equal a) =
+    settles_bind (read context locals a) gives λ it. by_giving it refl
+yields_settles {context} locals (yields_pointer place) = elim (place_arrives context locals place) [
+  | stopped result stops same ↦
+      by_stopping (subst Stops (sym (same λ pointer _. gives (ptr pointer))) stops)
+  | arrived pointer _ _ same ↦ by_giving (ptr pointer) (same λ it _. gives (ptr it))
+]
+yields_settles {context} locals (yields_variant ty variant fields _) =
+    construct_settles context locals ty variant fields
+yields_settles {context} locals (yields_count ty variant fields _) =
+    construct_settles context locals ty variant fields
+yields_settles {context} locals (yields_field ty variant _ fields _ _ _) =
+    construct_settles context locals ty variant fields
+yields_settles {context} locals (yields_address a others) =
+    settles_bind (traverse (read context locals) (a ∷ others)) (intrinsic_action context addr)
+      by_cases
+  where
+    by_cases : (values : List Value) → Settles (intrinsic_action context addr values)
+    by_cases [ ptr pointer ] = by_giving (usize_value context pointer.address) refl
+    by_cases _ = by_stopping tt
+yields_settles {context} locals (yields_scaled count _ size false _) =
+    binary_settles context locals (mul strict) count (constant usize size)
+yields_settles {context} locals (yields_scaled count _ size true _) =
+    binary_settles context locals (mul wrapping) count (constant usize size)
+yields_settles {context} locals (yields_further start bytes _ _ _ false _ _) =
+    binary_settles context locals (add strict) (copy start) (copy bytes)
+yields_settles {context} locals (yields_further start bytes _ _ _ true _ _) =
+    binary_settles context locals (add wrapping) (copy start) (copy bytes)
+yields_settles {context} locals (yields_bytes_further start _ bytes _) =
+    binary_settles context locals (add strict) (copy start) bytes
+
+times_one : (n : ℤ) → (n *ℤ pos 1) ≡ n
+times_one (pos n) = ap pos omega
+times_one (negsuc n) = let same : suc n * 1 ≡ suc n = omega in ap negative same
+
+mod _ (context : Context) (facts : Facts) (locals : Locals)
+    (holds : Holds context facts locals) where
+  is_further_on : {start bytes pointer count : Operand} {ty : Ty} {first second value : Value}
+      → Gives context locals (binary (add strict) usize start bytes) value
+      → Reads context locals start first
+      → Reads context locals bytes second
+      → TrueOf context locals first (is_address pointer)
+      → TrueOf context locals second (is_scaled count ty false)
+      → TrueOf context locals value (is_further pointer count ty false)
+  is_further_on {start} {bytes} {value} given has_first has_second (true_address p has_p is_first)
+        (true_scaled n size has_n sized is_second) =
+      let (a, b, has_a, has_b, is_small, is_sum) =
+        exact_result context locals true start bytes value given in
+      let same : (pos p.address +ℤ n *ℤ pos size) ≡ (a +ℤ b) =
+        ap₂ ◌+ℤ◌ (ap number_in (ap some is_first ∙ sym has_first.is_read ∙ has_a))
+          (ap number_in (ap some is_second ∙ sym has_second.is_read ∙ has_b)) in
+      true_further p n size has_p has_n sized (ap (fits (word_of context)) same ∙ is_small)
+        (ap (Value.int (word_of context)) same ∙ is_sum)
+
+  is_around_from : {start bytes pointer count : Operand} {ty : Ty} {first second value : Value}
+      → Gives context locals (binary (add wrapping) usize start bytes) value
+      → Reads context locals start first
+      → Reads context locals bytes second
+      → TrueOf context locals first (is_address pointer)
+      → TrueOf context locals second (is_scaled count ty true)
+      → TrueOf context locals value (is_further pointer count ty true)
+  is_around_from {start} {bytes} {value} given has_first has_second (true_address p has_p is_first)
+        (true_scaled_around n size has_n sized is_second) =
+      let (a, b, has_a, has_b, is_sum) =
+        wrapped_result context locals true start bytes value given in
+      let same : (pos p.address +ℤ pos (around context (n *ℤ pos size))) ≡ (a +ℤ b) =
+        ap₂ ◌+ℤ◌ (ap number_in (ap some is_first ∙ sym has_first.is_read ∙ has_a))
+          (ap number_in (ap some is_second ∙ sym has_second.is_read ∙ has_b)) in
+      true_around p n size has_p has_n sized (
+        ap (λ it. Value.int (word_of context) (pos it))
+          (sym (around_twice context p.address (n *ℤ pos size)) ∙ ap (around context) same)
+        ∙ is_sum)
+
+  pub yields_truth : {value : Value} {e : Rvalue} {fact : Fact}
+      → Yields context facts e fact
+      → Gives context locals e value
+      → TrueOf context locals value fact
+  yields_truth {value} (yields_equal a) given =
+      true_equal (record { is_read = read_of_gives context locals a value given })
+  yields_truth (yields_pointer _) given = true_pointer given
+  yields_truth {value} (yields_variant ty variant fields not_overlaid) given =
+      let (own, values, _, _, same) =
+        built_of_gives context locals ty variant fields value not_overlaid given in
+      true_variant own (to_values values) same
+  yields_truth {value} (yields_count ty variant fields not_overlaid) given =
+      let (own, values, _, has_values, same) =
+        built_of_gives context locals ty variant fields value not_overlaid given in
+      true_count own variant (to_values values) same (
+        ap (λ (it : List Value). length it) (from_values-to_values values)
+        ∙ traverse_length (read context locals) fields values has_values)
+  yields_truth {value} (yields_field ty variant index fields a not_overlaid has_a) given =
+      let (own, values, _, has_values, same) =
+        built_of_gives context locals ty variant fields value not_overlaid given in
+      let (field, reads, found) =
+        traverse_finds (read context locals) fields values index a has_values has_a in
+      true_field own (to_values values) field same
+        (ap (λ it. get_elem? it index) (from_values-to_values values) ∙ found)
+        (record { is_read = reads })
+  yields_truth {value} (yields_address pointer others) given =
+      let (p, has_p, same) =
+        address_result context locals (read context locals pointer)
+          (traverse (read context locals) others) value given.is_given in
+      true_address p (record { is_read = has_p }) same
+  yields_truth {value} (yields_scaled count _ size false sized) given =
+      let (n, s, has_n, has_s, _, same) =
+        exact_result context locals false count (constant usize size) value given in
+      true_scaled n size (record { is_read = has_n }) sized
+        (ap (λ it. Value.int (word_of context) (n *ℤ it))
+            (sym (word_constant context locals size s has_s))
+          ∙ same)
+  yields_truth {value} (yields_scaled count _ size true sized) given =
+      let (n, s, has_n, has_s, same) =
+        wrapped_result context locals false count (constant usize size) value given in
+      true_scaled_around n size (record { is_read = has_n }) sized
+        (ap (λ it. Value.int (word_of context) (pos (around context (n *ℤ it))))
+            (sym (word_constant context locals size s has_s))
+          ∙ same)
+  yields_truth (yields_further start bytes _ _ _ true of_start of_bytes) given =
+      let (first, has_first, is_first) = holds.each start _ of_start in
+      let (second, has_second, is_second) = holds.each bytes _ of_bytes in
+      is_around_from {first = first} {second = second} given (record { is_read = has_first })
+        (record { is_read = has_second }) is_first is_second
+  yields_truth (yields_further start bytes _ _ _ false of_start of_bytes) given =
+      let (first, has_first, is_first) = holds.each start _ of_start in
+      let (second, has_second, is_second) = holds.each bytes _ of_bytes in
+      is_further_on {first = first} {second = second} given (record { is_read = has_first })
+        (record { is_read = has_second }) is_first is_second
+  yields_truth {value} (yields_bytes_further start _ bytes of_start) given =
+      let (first, has_first, is_first) = holds.each start _ of_start in
+      let (_, n, _, has_n, _, _) =
+        exact_result context locals true (copy start) bytes value given in
+      let reads : Reads context locals bytes (int (word_of context) n) = record {
+        is_read = has_n;
+      } in
+      is_further_on {first = first} given (record { is_read = has_first }) reads is_first
+        (true_scaled n 1 reads (byte_size context) (ap (Value.int (word_of context)) (times_one n)))
+
+  behind_address : (x : Local) (ty : Ty) (base : Place)
+      → Knows facts x (points_to base)
+      → IsPlaceOf context base ty
+      → (next : Next)
+      → with_place context locals (deref (copy x) ty) next ≡ with_place context locals base next
+  behind_address x ty base found typed next =
+      let (value, has_value, is_true) = holds.each x (points_to base) found in
+      let given = pointer_given is_true in
+      elim (place_arrives context locals base) [
+        | stopped result stops same ↦ absurd (
+            stops_never_gives result value stops
+              (sym (same λ it _. gives (ptr it)) ∙ given.is_given))
+        | arrived pointer own has_own same ↦
+            ap₂
+              (λ (held : Option Value) (it : Option Concrete).
+                bind (bind held as_pointer) λ start. bind it (next start))
+              (has_value
+                ∙ ap some (
+                    gives_injective value (ptr pointer)
+                      (sym given.is_given ∙ same λ it _. gives (ptr it))))
+              (typed.has_type own has_own)
+            ∙ sym (same next)
+      ]
+
+  known_index : (index : ℕ)
+      → AtMost (bind (read context locals (constant usize index)) (as_usize context)) (some index)
+  known_index index = record {
+    keeps = λ n found.
+        let word = word_of context in
+        let (value, is_read, is_number) =
+          bind_found (read context locals (constant usize index)) (as_usize context) found in
+        let (made, is_made, checked) =
+          bind_found (RattleLanguage.Operators.constant_value (Ty.int word) index)
+            (λ it. only_if (RattleDenotation.Context.has_type context it usize) it) is_read in
+        let number = RattleLanguage.Value.from_bits word index in
+        let same : Value.int word number ≡ value =
+          (only_if_found _ (Value.int word number) is_made).1
+          ∙ (only_if_found (RattleDenotation.Context.has_type context made usize) made checked).1 in
+        let is_index = word_constant context locals index number (is_read ∙ ap some (sym same)) in
+        ap some
+          (only_if_found _ index
+            (ap (as_usize context) (ap (Value.int word) (sym is_index) ∙ same) ∙ is_number)).1;
+  }
+
+  element_at_most : (p : Place) (a : Operand) (index : ℕ) (next : Next)
+      → AtMost (bind (read context locals a) (as_usize context)) (some index)
+      → AtMost
+          (with_place context locals (element_of p a) next)
+          (with_place context locals (field_of p 0 index) next)
+  element_at_most p _ index next known =
+      at_most_bind {g = λ i. with_place context locals (field_of p 0 i) next} known λ i.
+        elim (place_arrives context locals p) [
+          | stopped _ _ same ↦ at_most_equal (same _ ∙ sym (same _))
+          | arrived pointer own _ same ↦ at_most_trans (at_most_equal (same _)) (
+              at_most_trans {b = with_field context locals 0 i next pointer own}
+                (elim own
+                  as (λ ty.
+                    AtMost
+                      (elim ty as (λ _. Option Action) [
+                        | array_of a n ↦ with_field context locals 0 i next pointer (array_of a n)
+                        | simd_of a n ↦ with_field context locals 0 i next pointer (simd_of a n)
+                        | _ ↦ none
+                      ])
+                      (with_field context locals 0 i next pointer ty)) [
+                        | array_of _ _ ↦ at_most_refl
+                        | simd_of _ _ ↦ at_most_refl
+                        | _ ↦ at_most_none
+                      ])
+                (at_most_equal (sym (same (with_field context locals 0 i next)))))
+        ]
+
+  pub composed_is_same :
+      {p q : Place} → Composed context facts p q → SamePlace context locals p locals q
+  composed_is_same (from_address x ty base found typed) = record {
+    leads = λ next. at_most_equal (behind_address x ty base found typed next);
+    align = sym typed.is_aligned;
+  }
+  composed_is_same (from_pointer _ _) = record { leads = λ _. at_most_refl; align = refl }
+  composed_is_same (first_field_of {q} a ty outer starts inner) =
+      let it = composed_is_same inner in
+      record {
+        leads = λ next.
+            subst (λ found. AtMost found (with_place context locals (field_of q 0 0) next))
+              (λ i.
+                bind (bind (read context locals a) as_pointer)
+                  λ pointer. sym (at_first_field context locals next starts pointer) i)
+              (it.leads (with_field context locals 0 0 next));
+        align = it.align;
+      }
+  composed_is_same (first_element_of {q} a ty outer _ is_array has_layout inner) =
+      let it = composed_is_same inner in
+      record {
+        leads = λ next.
+            subst (λ found. AtMost found (with_place context locals (field_of q 0 0) next))
+              (λ i.
+                bind (bind (read context locals a) as_pointer) λ pointer.
+                  sym (at_first_element context locals next is_array has_layout pointer) i)
+              (it.leads (with_field context locals 0 0 next));
+        align = it.align;
+      }
+  composed_is_same (then_field _ _ inner) =
+      let it = composed_is_same inner in record { leads = λ _. it.leads _; align = it.align }
+  composed_is_same (then_element a inner) =
+      let it = composed_is_same inner in
+      record {
+        leads = λ _. at_most_rest (bind (read context locals a) (as_usize context)) λ _. it.leads _;
+        align = it.align;
+      }
+  composed_is_same (then_known_element {p} index inner) =
+      let it = composed_is_same inner in
+      record {
+        leads = λ next.
+            at_most_trans (element_at_most p (constant usize index) index next (known_index index))
+              (it.leads _);
+        align = it.align;
+      }
+  composed_is_same (then_picked i inner picks) =
+      let it = composed_is_same inner in
+      record {
+        leads = λ next. at_most_trans (it.leads next) (always_at_most context locals i picks next);
+        align = it.align ∙ Picks.same_align context locals i (picks 0);
+      }
+  composed_is_same (then_further a inner) =
+      let it = composed_is_same inner in
+      record {
+        leads = λ _. at_most_rest (bind (read context locals a) (as_word context)) λ _. it.leads _;
+        align = it.align;
+      }
+  composed_is_same (then_unaligned inner) = record {
+    leads = (composed_is_same inner).leads;
+    align = refl;
+  }
+
+  constant_further : {pointer : Operand} {count size : ℕ} {ty : Ty} {value : Value}
+      → TrueOf context locals value (is_further pointer (constant usize count) ty false)
+      → HasSize context ty size
+      → (p : Pointer) × Reads context locals pointer (ptr p)
+        × (value ≡ usize_value context (p.address + count * size))
+  constant_further {count = count} {size} (true_further p n own has_p has_n has_own _ same) sized =
+      let is_size : own ≡ size =
+        sym has_own.of_layout
+        ∙ ap (λ (it : Layout). it.size)
+            (some-injective has_own.layout sized.layout (sym has_own.of_type ∙ sized.of_type))
+        ∙ sized.of_layout in
+      (p, has_p,
+        sym same
+          ∙ ap₂ (λ (m : ℤ) (it : ℕ). Value.int (word_of context) (pos p.address +ℤ m *ℤ pos it))
+              (word_constant context locals count n has_n.is_read) is_size)
+
+  pub simplifies_at_most : {e f : Rvalue}
+      → Simplifies context facts e f
+      → AtMost (evaluate context locals e) (evaluate context locals f)
+  simplifies_at_most (stays _) = at_most_refl
+  simplifies_at_most (folded _ _ it) = record { keeps = it.always locals }
+  simplifies_at_most (known_field x variant index a found) =
+      let (value, has_value, is_true) = holds.each x _ found in by_cases value has_value is_true
+    where
+      by_cases : (value : Value)
+          → locals x ≡ some value
+          → {v i : ℕ} {b : Operand} → TrueOf context locals value (has_field v i b)
+          → AtMost
+              (evaluate context locals (extract (copy x) v i))
+              (evaluate context locals (operand b))
+      by_cases _ has_value {v} {i} (true_field _ fields _ same has_it reads) = at_most_equal (
+          ap (λ (it : Option Value). evaluate context (λ _. it) (extract (copy 0) v i))
+            (has_value ∙ ap some (sym same))
+          ∙ ap₂ (λ (is_it : Bool) (it : Option Value). cond is_it (bind it gives) none)
+              ((eqb-eq-true_iff v v).1 refl) (has_it ∙ sym reads.is_read))
+  simplifies_at_most (known_variant x variant found is_small) =
+      let (value, has_value, is_true) = holds.each x _ found in
+      by_cases value has_value is_true is_small
+    where
+      by_cases : (value : Value)
+          → locals x ≡ some value
+          → {v : ℕ} → TrueOf context locals value (has_variant v)
+          → v < 2 ^ 32
+          → AtMost
+              (evaluate context locals (variant_of (copy x)))
+              (evaluate context locals (operand (constant (int u32) v)))
+      by_cases _ has_value {v} (true_variant _ _ same) bound = at_most_equal (
+          ap (λ (it : Option Value). evaluate context (λ _. it) (variant_of (copy 0)))
+            (has_value ∙ ap some (sym same))
+          ∙ sym (ap (λ (it : Option Value). bind it gives) (tag_constant context v bound)))
+  simplifies_at_most (composed_load {p} {q} place) =
+      let it = composed_is_same place in
+      subst
+        (λ (align : ℕ → ℕ). AtMost (evaluate context locals (load p)) (
+          with_place context locals q λ pointer ty. with_layout context ty λ layout.
+            performs
+              (on_memory (RattleLanguage.MemoryOp.load pointer layout.size (align layout.align)))
+              layout.decode))
+        it.align (it.leads _)
+  simplifies_at_most (composed_address place) = (composed_is_same place).leads _
+  simplifies_at_most (composed_variant {p} {q} place) =
+      let it = composed_is_same place in
+      subst
+        (λ (align : ℕ → ℕ).
+          AtMost (evaluate context locals (variant_at p))
+            (with_place context locals q (read_tag context align)))
+        it.align (it.leads _)
+  simplifies_at_most
+        (counted_element {element = element} address pointer _ first more found place typed is_array
+          of_step sized same inside) =
+      let (value, has_value, is_true) = holds.each address _ found in
+      let (p, has_p, is_sum) = constant_further is_true of_step in
+      let starts =
+        ((composed_is_same place).leads λ it _. gives (ptr it)).keeps _
+          (address_behind context locals pointer element p _ has_p is_array.of_element) in
+      at_most_equal (
+        with_address context locals pointer address p _ has_p
+          (has_value ∙ ap some (is_sum ∙ ap (λ it. usize_value context (p.address + it)) same))
+        ∙ sym (later_element context locals first more p typed is_array sized inside starts))
+  simplifies_at_most (counted_address address _ _ _ _ found place) =
+      let (value, has_value, is_true) = holds.each address _ found in
+      at_most_trans (at_most_equal (by_cases value has_value is_true))
+        ((composed_is_same place).leads λ it _. gives (ptr it))
+    where
+      by_cases : (value : Value)
+          → locals address ≡ some value
+          → {pointer count : Operand} {ty : Ty} {wraps : Bool}
+          → TrueOf context locals value (is_further pointer count ty wraps)
+          → evaluate context locals (intrinsic with_addr [ pointer, copy address ])
+            ≡ evaluate context locals (address_of (further (deref pointer ty) count))
+      by_cases _ has_value {pointer} {count} {ty}
+            (true_further p n size has_p has_n sized is_small same) =
+          counted context locals pointer count address ty size p n has_p has_n sized
+            (has_value ∙ ap some (sym same)) is_small
+      by_cases _ has_value {pointer} {count} {ty} (true_around p n size has_p has_n sized same) =
+          counted_around context locals pointer count address ty size p n has_p has_n sized
+            (has_value ∙ ap some (sym same))

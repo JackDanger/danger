@@ -1,0 +1,228 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How an allowance passes from one call to the next.
+mod Allowances {𝓁} where
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use Builtin, abort, on_world, system_call
+from RattleDescriptions.Calls use panic
+from RattleDescriptions.Mode {𝓁} use
+    Allowance, DoesNoMore, Effects, IsCallAmong, IsWithin, Permits, calling, extent_of,
+    fallible_allocations, is_a_panic, least_allowance, no_more, unrestricted
+from RattleGenerated.Prelude.CallNames use IsCallNamed, IsCallOn
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use heap_overflow, user_abort
+from RattleLanguage.Value use Value
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub record IsOther (operation : Builtin) : Type 0 where
+  pub no_panic : is_a_panic operation ≡ false
+
+-- The goal `-effects` of a call.
+abbrev pub DoesNoOther : (callee caller : Effects) → Type 𝓁
+DoesNoOther callee caller =
+    (operation : Builtin) → IsOther operation → callee operation → caller operation
+
+pub panic_or_other {κ} : (P : Builtin → Type κ)
+    → P panic
+    → ((operation : Builtin) → IsOther operation → P operation)
+    → (operation : Builtin) → P operation
+panic_or_other _ panics _ (abort user_abort) = panics
+panic_or_other _ _ others operation = others operation (record { no_panic = refl })
+
+-- The equation is `refl`, as for `by_panics`.
+pub by_both_parts : {Goal : Type 𝓁} {callee caller : Effects}
+    → DoesNoMore callee caller ≡ Goal
+    → (callee panic → caller panic)
+    → DoesNoOther callee caller
+    → Goal
+by_both_parts {callee} {caller} is_goal panics others =
+    subst (λ (It : Type 𝓁). It) is_goal
+      λ operation _. panic_or_other (λ o. callee o → caller o) panics others operation
+
+-- These read `keeping_to`. They take its parts at the operation, so that antt can infer them.
+mod _ {operation : Builtin} {Panics Others : Type 𝓁} (other : IsOther operation) where
+  pub is_kept_to : Others → cond (is_a_panic operation) Panics Others
+  is_kept_to = subst (λ b. cond b Panics Others) (sym other.no_panic)
+
+  pub was_kept_to : cond (is_a_panic operation) Panics Others → Others
+  was_kept_to = subst (λ b. cond b Panics Others) other.no_panic
+
+abbrev pub calls_in : Allowance → List String
+calls_in (calling names) = names
+calls_in _ = []
+
+-- These take each name from `listed`, so no proof rests on how names are compared.
+abbrev pub with_found : (listed : List String) (wanted : String) → List String → List String
+with_found [] _ later = later
+with_found (first ∷ rest) wanted later =
+    cond (is_named first wanted) (first ∷ later) (with_found rest wanted later)
+
+abbrev pub found_in : (listed wanted : List String) → List String
+found_in _ [] = []
+found_in listed (first ∷ rest) = with_found listed first (found_in listed rest)
+
+abbrev pub kept_by : Allowance → (wanted : List String) → List String
+kept_by unrestricted wanted = wanted
+kept_by allowance wanted = found_in (calls_in allowance) wanted
+
+abbrev pub has_no_abort : Allowance → Bool
+has_no_abort no_more = true
+has_no_abort fallible_allocations = true
+has_no_abort _ = false
+
+abbrev pub is_no_wider : (smaller larger : Allowance) → Bool
+is_no_wider smaller fallible_allocations = has_no_abort smaller
+is_no_wider smaller larger = leb (extent_of smaller) (extent_of larger)
+
+abbrev pub Fits : (smaller larger : Allowance) → Type 0
+Fits smaller larger =
+    ◌≡◌ {A = Bool × List String}
+      (is_no_wider smaller larger, kept_by larger (calls_in smaller))
+      (true, calls_in smaller)
+
+among_with_found : (listed : List String) (wanted : String) (later : List String) (it : Builtin)
+    → IsCallAmong (with_found listed wanted later) it
+    → IsCallAmong listed it ⊎ IsCallAmong later it
+among_with_found [] _ _ _ = inr
+among_with_found (first ∷ rest) wanted later it =
+    elim (is_named first wanted)
+      as (λ b. IsCallAmong (cond b (first ∷ later) (with_found rest wanted later)) it
+        → IsCallAmong (first ∷ rest) it ⊎ IsCallAmong later it) [
+      | true ↦ by_first it
+      | false ↦ λ cause. elim (among_with_found rest wanted later it cause) [
+        | inl among ↦ inl (by_rest it among)
+        | inr among ↦ inr among
+      ]
+    ]
+  where
+    by_first : (o : Builtin)
+        → IsCallAmong (first ∷ later) o → IsCallAmong (first ∷ rest) o ⊎ IsCallAmong later o
+    by_first (system_call _ _) (inl same) = inl (inl same)
+    by_first (system_call _ _) (inr among) = inr among
+    by_first _ never = absurd never
+
+    by_rest : (o : Builtin) → IsCallAmong rest o → IsCallAmong (first ∷ rest) o
+    by_rest (system_call _ _) among = inr among
+    by_rest o among = elim rest as (λ names. IsCallAmong names o → ⊥) [ [] ↦ λ x. x | _ ∷ _ ↦ λ x. x ] among
+
+among_found : (listed wanted : List String) (it : Builtin)
+    → IsCallAmong (found_in listed wanted) it
+    → IsCallAmong listed it
+among_found _ [] _ never = absurd never
+among_found listed (first ∷ rest) it cause =
+    elim (among_with_found listed first (found_in listed rest) it cause) [
+      | inl among ↦ among
+      | inr later ↦ among_found listed rest it later
+    ]
+
+abbrev HasExtent : Allowance → ℕ → Type 0
+HasExtent fallible_allocations extent = extent ≡ extent_of fallible_allocations
+HasExtent allowance extent = extent ≤ extent_of allowance
+
+abbrev IsNoWider : Allowance → Builtin → Type 0
+IsNoWider allowance it = HasExtent allowance (extent_of (least_allowance it))
+
+needs_some : (it : Builtin) → 1 ≤ extent_of (least_allowance it)
+needs_some (abort heap_overflow) = omega
+needs_some (on_world _) = omega
+needs_some _ = omega
+
+widened : (smaller larger : Allowance) (extent : ℕ)
+    → 1 ≤ extent
+    → is_no_wider smaller larger ≡ true
+    → HasExtent smaller extent
+    → HasExtent larger extent
+widened no_more fallible_allocations _ some _ narrow = absurd (omega (some, narrow))
+widened fallible_allocations fallible_allocations _ _ _ narrow = narrow
+widened _ fallible_allocations _ _ fits _ = absurd (grind only fits)
+widened _ _ _ _ fits narrow = grind_qf (fits, narrow)
+
+by_extent_or_name : (allowance : Allowance) (it : Builtin)
+    → Permits allowance it
+    → IsNoWider allowance it ⊎ IsCallAmong (calls_in allowance) it
+by_extent_or_name (calling _) _ cause = cause
+by_extent_or_name _ _ cause = inl cause
+
+by_extent : (allowance : Allowance) (it : Builtin) → IsNoWider allowance it → Permits allowance it
+by_extent (calling _) _ fits = inl fits
+by_extent _ _ fits = fits
+
+at_most_everything : (allowance : Allowance) → extent_of allowance ≤ extent_of unrestricted
+at_most_everything (calling _) = omega
+at_most_everything _ = omega
+
+by_name : (allowance : Allowance) (wanted : List String) (it : Builtin)
+    → IsCallAmong (kept_by allowance wanted) it
+    → Permits allowance it
+by_name unrestricted _ it _ = at_most_everything (least_allowance it)
+by_name (calling names) wanted it among = inr (among_found names wanted it among)
+by_name _ wanted it among = absurd (among_found [] wanted it among)
+
+pub within_larger : {smaller larger : Allowance} {operation : Builtin}
+    → Fits smaller larger
+    → IsWithin smaller operation
+    → IsWithin larger operation
+within_larger {smaller} {larger} {operation} fits it =
+    record {
+      fits = elim (by_extent_or_name smaller operation it.fits) [
+        | inl narrow ↦ by_extent larger operation
+          (widened smaller larger _ (needs_some operation) (λ i. (fits i).0) narrow)
+        | inr among ↦ by_name larger (calls_in smaller) operation
+          (subst (λ names. IsCallAmong names operation) (sym (λ i. (fits i).1)) among)
+      ];
+    }
+
+pub nothing_more : (operation : Builtin) → ¬ (IsWithin no_more operation)
+nothing_more operation it = omega (it.fits, needs_some operation)
+
+-- A callee does it by its allowance, which fits in the caller's, or else by its bounds.
+pub by_allowance_or :
+    {callee caller : Allowance} {Panics Given Others : Type 𝓁} {operation : Builtin}
+    → IsOther operation
+    → cond (is_a_panic operation) Panics (IsWithin callee operation ⊎ Given)
+    → Fits callee caller
+    → (Given → IsWithin caller operation ⊎ Others)
+    → IsWithin caller operation ⊎ Others
+by_allowance_or other does fits by_bounds =
+    elim (was_kept_to other does) [
+      | inl it ↦ inl (within_larger fits it)
+      | inr it ↦ by_bounds it
+    ]
+
+-- ---- A callee whose limit is one system call
+
+is_among_one : (name : String) (it : Builtin) → IsCallNamed name it → IsCallAmong [ name ] it
+is_among_one _ (system_call _ _) same = inl same
+is_among_one _ _ never = never
+
+is_named_too : (name : String) (number : ℕ) (it : Builtin)
+    → IsCallOn name number it
+    → IsCallNamed name it
+is_named_too _ _ (system_call _ (Value.int _ (pos _) ∷ _)) both = both.0
+is_named_too _ _ _ never = absurd never
+
+-- The last argument of each is `refl`.
+pub by_call_named : {name : String} {caller : Allowance} {Others : Type 𝓁} {operation : Builtin}
+    → Lift {0, 𝓁} (IsCallNamed name operation)
+    → Fits (calling [ name ]) caller
+    → IsWithin caller operation ⊎ Others
+by_call_named {name} {caller} {Others} {operation} does fits =
+    inl (
+      within_larger {smaller = calling [ name ]} {larger = caller} fits
+        (record { fits = inr (is_among_one name operation does.lower) }))
+
+pub by_call_on :
+    {name : String} {number : ℕ} {caller : Allowance} {Others : Type 𝓁} {operation : Builtin}
+    → Lift {0, 𝓁} (IsCallOn name number operation)
+    → Fits (calling [ name ]) caller
+    → IsWithin caller operation ⊎ Others
+by_call_on {name} {number} {caller} {Others} {operation} does =
+    by_call_named {name = name} {caller = caller} {operation = operation}
+      (record { lower = is_named_too name number operation does.lower })

@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds the borrows that become raw pointers. Borrow checking can't tell how long those have to last.
+
+ghost { from Rattle.typeck.specs.Ids use Grows, HasExpr, HasTy };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::checker::Checker;
+use crate::tree::is_in;
+use crate::{Computing, Expr, ExprKind};
+use base::{SmallVec, Span};
+use std::collections::HashSet;
+use types::Ty;
+use walk::{Preorder, Seen};
+
+impl Checker<'_> {
+    /// Each expression that gives a raw pointer, and the parts that the pointer may come from.
+    pub(crate) fn pointer_sources(&self) -> HashSet<u32> {
+        let mut sources = HashSet::new();
+        if self.cx.constants().is_empty() || !self.cx.any_is_raw_pointer() {
+            return sources;
+        }
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if self.makes_pointer(expr) {
+                self.add_sources(expr, &mut sources);
+            }
+        }
+        sources
+    }
+
+    /// The `const` blocks that make a raw pointer. It may come from any borrow in them.
+    pub(crate) fn blocks_with_pointers(&self) -> Vec<Span> {
+        let mut blocks = self.cx.const_block_spans();
+        blocks.retain(|block| self.makes_pointer_in(*block));
+        blocks
+    }
+
+    fn makes_pointer_in(&self, block: Span) -> bool {
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if is_in(self.cx.span(expr), block) && self.makes_pointer(expr) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A borrow that becomes a pointer in a constant's value is always computed, so it may apply operators.
+    pub(crate) fn promote_pointed(&mut self, whole: Expr)
+        requires { HasExpr self.old.cx whole }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut parts = Preorder::new(whole);
+        while let Some(part) = parts.next() {
+            self.enter_pointed(&mut parts, part);
+        }
+    }
+
+    fn enter_pointed(&mut self, parts: &mut Preorder<Expr>, expr: Expr)
+        requires { HasExpr self.old.cx expr × All (HasExpr self.old.cx) parts.old }
+        ensures { Grows self.old.cx self.new.cx × All (HasExpr self.new.cx) parts.new }
+    {
+        match self.cx.kind(expr) {
+            ExprKind::Address(source) | ExprKind::Cast(source) if self.makes_pointer(expr) => {
+                let lender = self.without_derefs(source);
+                parts.push(lender);
+                self.promote_if_plain(lender, Computing::Operators);
+            }
+            _ => parts.enter(self.kept_parts(expr).as_slice()),
+        }
+    }
+
+    fn makes_pointer(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        matches!(self.cx.kind(expr), ExprKind::Address(_) | ExprKind::Call(..) | ExprKind::Cast(_))
+            && self.has_raw_pointer(self.cx.ty(expr))
+    }
+
+    /// One that is only borrowed, as in `&*const T`, was made elsewhere and doesn't count.
+    fn has_raw_pointer(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        let (mut parts, mut seen) = (Preorder::new(ty), Seen::new());
+        while let Some(part) = parts.next() {
+            if self.cx.is_raw_pointer(self.cx.head(part)) {
+                return true;
+            }
+            if self.cx.lifetimes(part).is_empty() && seen.is_new(self.cx.resolve(part)) {
+                parts.enter(self.cx.children(part));
+            }
+        }
+        false
+    }
+
+    fn add_sources(&self, pointer: Expr, sources: &mut HashSet<u32>)
+        requires { HasExpr self.now.cx pointer }
+    {
+        let mut parts = Preorder::new(pointer);
+        while let Some(part) = parts.next() {
+            if sources.insert(part.0) {
+                parts.enter(self.lenders(part).as_slice());
+            }
+        }
+    }
+
+    /// The operands that the value may point into.
+    fn lenders(&self, expr: Expr) -> SmallVec<Expr>
+        requires { HasExpr self.now.cx expr }
+        ensures { All (HasExpr self.now.cx) result }
+    {
+        let mut parts = SmallVec::new();
+        match self.cx.kind(expr) {
+            ExprKind::Address(it)
+            | ExprKind::Block(_, it)
+            | ExprKind::Borrow(_, it)
+            | ExprKind::Cast(it)
+            | ExprKind::Elements(it)
+            | ExprKind::Index(it, _)
+            | ExprKind::OverloadedDeref(it)
+            | ExprKind::OverloadedIndex(it, _)
+            | ExprKind::Reserve(it)
+            | ExprKind::Subslice(it, _) => parts.push(it),
+            ExprKind::Call(_, arguments) => {
+                if self.makes_pointer(expr) || self.has_lifetime(self.cx.ty(expr)) {
+                    parts.extend_from_slice(self.cx.exprs(arguments));
+                }
+            }
+            ExprKind::If(_, then, otherwise) => parts.extend_from_slice(&[then, otherwise]),
+            ExprKind::Match(_, subject, arms) => {
+                parts.push(subject);
+                for arm in self.cx.arms(arms) {
+                    parts.push(arm.body());
+                }
+            }
+            _ => return self.kept_parts(expr),
+        }
+        parts
+    }
+}

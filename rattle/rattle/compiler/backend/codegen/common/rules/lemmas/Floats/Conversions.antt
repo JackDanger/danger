@@ -1,0 +1,546 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The sequences that convert between floats and integers.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat.Arith use arith
+from Rattle.assembler.specs.Machine use truncated_word
+from Rattle.machine.specs.Sizes use size, width as Number-width
+from Rattle.machine.types use Float as Kind, Size, Width
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, FloatCond, FloatOp
+from Rattle.o3_rules.specs.Lemmas.Floats.Halves use joined_halves
+from Rattle.o3_rules.specs.Lemmas.Floats.Instructions use
+    arithmetic_result, clean, from_signed, test_result
+from Rattle.o3_rules.specs.Lemmas.Floats.Operators use unless_nan_word
+from Rattle.o3_rules.specs.Lemmas.Floats.Parts use
+    Decides, above_is_number, above_power, above_zero, below_number, compares, number_part,
+    part_of_same, part_of_truncated, plus_zero, power, to_signed_word
+from Rattle.o3_rules.specs.Lemmas.Floats.Signs use whole_and, whole_or, whole_xor
+from Rattle.o3_tracking.specs.Floats use
+    arithmetic, by_half, by_parts, can_convert_int, can_convert_u64, can_join_parts, cap, cap_float,
+    cap_int, conversion_size, fitting, float_to_int, float_to_signed, float_to_u64, format_for,
+    has_top, high_part, int_to_float, is_negative, is_u64, low_part, power_of_two, raised,
+    range_end, range_start, range_top, saturate, signed_to_float, test, u64_to_float
+from Rattle.o3_tracking.specs.Numbers use int_type
+from Rattle.o3_tracking.specs.Operations use extend, largest, size_for, smallest, truncate, whole
+from Rattle.wide_run.specs.Run use Floats
+use Rattle.x64_refinement.specs.Instructions as X64
+from Rattle.x64_refinement.specs.Internal.Number.Float use two_to_the_63
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCasts use HasWholePart
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use flipped_sign
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnsigned use
+    doubled_half, lowered_word, sticky_half
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use IsResult, operation-same
+from RattleFunction.Proofs.Blocks use by_test
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use of_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use of_int, to_signed
+from RattleIeee.Float use Float, binary64, down, fin, inf, is_nan, nan, up
+from RattleIntegers.Integer use modulo, negative, negative_part, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Operators use clamp
+from RattleLanguage.Value use fits, to_bits, width
+from RattleLemmas.Lanes use join_lanes, lanes
+from RattleLemmas.Widths use bits, of_bool, sign_place, to_ℤ, w64
+from RattleLemmas.Words use truncate as cut
+from native.Bits use bit_laws, two-pow-le-two-pow, two-pow-pos
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## To a float
+
+reads_back : (w : Width) (signed : Bool) (n : ℤ)
+    → is_u64 w signed ≡ false
+    → fits (int_type w signed) n ≡ true
+    → let s = size (conversion_size w signed) in
+      to_ℤ s (cut s (extend w signed (size_for w) (to_bits (int_type w signed) n))) ≡ n
+reads_back Width.W64 false _ never _ = absurd (cc only never)
+reads_back Width.W8 true (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W8 true (negsuc _) _ in_range = grind_qf only in_range
+reads_back Width.W8 false (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W8 false (negsuc _) _ in_range = grind_qf only in_range
+reads_back Width.W16 true (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W16 true (negsuc _) _ in_range = grind_qf only in_range
+reads_back Width.W16 false (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W16 false (negsuc _) _ in_range = grind_qf only in_range
+reads_back Width.W32 true (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W32 true (negsuc _) _ in_range = grind_qf only in_range
+reads_back Width.W32 false (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W32 false (negsuc _) _ in_range = grind_qf only in_range
+reads_back Width.W64 true (pos _) _ in_range = grind_qf only in_range
+reads_back Width.W64 true (negsuc _) _ in_range = grind_qf only in_range
+
+reads_small : (x : ℕ) → x < 2 ^ 63 → to_ℤ w64 (cut w64 x) ≡ pos x
+reads_small x is_small = grind_qf
+
+sign_test : (x : ℕ)
+    → x < 2 ^ 64
+    → (is_negative x ≡ true → 2 ^ 63 ≤ x) × (is_negative x ≡ false → x < 2 ^ 63)
+unfolding compare
+sign_test x is_word = grind_qf
+
+halved : (x : ℕ)
+    → x < 2 ^ 64
+    → whole BinOp.Or (whole BinOp.Shr x 1) (whole BinOp.And x 1) ≡ sticky_half x
+halved x is_word =
+    let shifted : whole BinOp.Shr x 1 ≡ x / 2 = unfold bin in omega only is_word in
+    let lowest : whole BinOp.And x 1 ≡ x % 2 = whole_and x 1 is_word omega ∙ grind only bit_laws in
+    ap₂ (whole BinOp.Or) shifted lowest
+    ∙ whole_or (x / 2) (x % 2) (omega only is_word) (omega only)
+    ∙ grind only bit_laws
+
+mod _ (floats : Floats) (f : Kind) where
+  pub unsigned_result : (x : ℕ)
+      → x < 2 ^ 64
+      → IsPattern (format_for f) (signed_to_float f Size.S64 (fitting x))
+        × IsResult (format_for f) (by_half floats f x) (of_int (format_for f) (pos x))
+  unsigned_result x is_word =
+      let own = format_for f in
+      let converted = signed_to_float f Size.S64 (fitting x) in
+      let doubled = arithmetic floats f FloatOp.Add converted converted in
+      let converts = from_signed f Size.S64 (fitting x) in
+      let half = whole BinOp.Or (whole BinOp.Shr x 1) (whole BinOp.And x 1) in
+      let read = λ (word : ℕ). of_int own (to_ℤ w64 (cut w64 word)) in
+      (converts.is_small,
+        by_test (is_negative x)
+          (λ is_large.
+            let range : (2 ^ 63 ≤ x) × (x < 2 ^ 64) = ((sign_test x is_word).0 is_large, is_word) in
+            let is_half =
+              subst (IsResult own converted)
+                (ap read (ap (λ b. cond b half x) is_large ∙ halved x is_word)
+                  ∙ ap (of_int own) (reads_small (sticky_half x) (grind_qf only is_word)))
+                converts in
+            subst⁻¹ (λ b. IsResult own (cond b doubled converted) (of_int own (pos x))) is_large
+              (subst (IsResult own doubled)
+                (operation-same X64.FloatOp.Add own _ _ _ _ is_half.is is_half.is
+                  ∙ doubled_half own x range)
+                (arithmetic_result floats f FloatOp.Add converted converted converts.is_small)))
+          λ is_small.
+            subst⁻¹ (λ b. IsResult own (cond b doubled converted) (of_int own (pos x))) is_small
+              (subst (IsResult own converted)
+                (ap read (ap (λ b. cond b half x) is_small)
+                  ∙ ap (of_int own) (reads_small x ((sign_test x is_word).1 is_small)))
+                converts))
+
+  signed_result : (w : Width) (signed : Bool) (n : ℤ)
+      → is_u64 w signed ≡ false
+      → fits (int_type w signed) n ≡ true
+      → IsResult
+          (format_for f)
+          (signed_to_float f
+            (conversion_size w signed)
+            (extend w signed (size_for w) (to_bits (int_type w signed) n)))
+          (of_int (format_for f) n)
+  signed_result w signed n is_other in_range =
+      let s = conversion_size w signed in
+      let x = extend w signed (size_for w) (to_bits (int_type w signed) n) in
+      subst (λ it. IsResult (format_for f) (signed_to_float f s x) (of_int (format_for f) it))
+        (reads_back w signed n is_other in_range) (from_signed f s x)
+
+mod _ (floats : Floats) where
+  zipped_halves : (x : ℕ)
+      → x < 2 ^ 64
+      → (low_part floats x ≡ 1075 * 2 ^ 52 + x % 2 ^ 32)
+        × (high_part floats x ≡ 1107 * 2 ^ 52 + x / 2 ^ 32)
+  unfolding on_lanes join_lanes lanes
+  zipped_halves x is_word = omega only is_word
+
+  parts_result : (x : ℕ)
+      → x < 2 ^ 64
+      → (can_join_parts floats x ≡ true)
+        × IsResult binary64 (by_parts floats x) (of_int binary64 (pos x))
+  parts_result x is_word =
+      let (is_low, is_high) = zipped_halves x is_word in
+      let powers : ℕ = 0x4530_0000_0010_0000 in
+      let lowered = arithmetic floats Kind.F64 FloatOp.Sub (high_part floats x) powers in
+      let lowers =
+        arithmetic_result floats Kind.F64 FloatOp.Sub (high_part floats x) powers (omega only) in
+      let whole_number : x / 2 ^ 32 * 2 ^ 32 + x % 2 ^ 32 ≡ x = omega only in
+      (grind_qf only (is_low, is_high, is_word),
+        subst (IsResult binary64 (by_parts floats x))
+          (operation-same X64.FloatOp.Add binary64 _ _ _ _ refl lowers.is
+            ∙ ap₂
+                (λ low high.
+                  Arithmetic.add binary64 (of_bits binary64 low)
+                    (Arithmetic.sub binary64 (of_bits binary64 high) (of_bits binary64 powers)))
+                is_low is_high
+            ∙ joined_halves (x / 2 ^ 32) (x % 2 ^ 32) (omega only is_word)
+            ∙ ap (λ n. of_int binary64 (pos n)) whole_number)
+          (arithmetic_result floats Kind.F64 FloatOp.Add (low_part floats x) lowered
+            lowers.is_small))
+
+  u64_result : (f : Kind) (x : ℕ)
+      → x < 2 ^ 64
+      → (can_convert_u64 floats f x ≡ true)
+        × IsResult (format_for f) (u64_to_float floats f x) (of_int (format_for f) (pos x))
+  u64_result Kind.F64 x is_word = parts_result x is_word
+  u64_result Kind.F32 x is_word =
+      let (is_small, converts) = unsigned_result floats Kind.F32 x is_word in
+      (clean Kind.F32 _ is_small, converts)
+
+mod _ (floats : Floats) (f : Kind) where
+  pub int_result : (w : Width) (signed : Bool) (n : ℤ)
+      → fits (int_type w signed) n ≡ true
+      → let x = to_bits (int_type w signed) n in
+        (can_convert_int floats f w signed x ≡ true)
+        × IsResult (format_for f) (int_to_float floats f w signed x) (of_int (format_for f) n)
+  int_result Width.W64 false (negsuc _) never = absurd (grind_qf only never)
+  int_result Width.W64 false (pos n) in_range =
+      let same : n % 2 ^ 64 ≡ n = grind_qf only in_range in
+      let (can, converts) = u64_result floats f (n % 2 ^ 64) (omega only) in
+      (can,
+        subst
+          (λ m.
+            IsResult (format_for f) (u64_to_float floats f (n % 2 ^ 64))
+              (of_int (format_for f) (pos m)))
+          same converts)
+  int_result Width.W64 true n in_range =
+      (refl, signed_result floats f Width.W64 true n refl in_range)
+  int_result w signed n in_range = (refl, signed_result floats f w signed n refl in_range)
+
+-- ## From a float
+
+abbrev exponent : Width → (signed : Bool) → ℕ
+exponent w signed = sign_place (Number-width w) + of_bool (not signed)
+
+record Limits (f : Kind) (w : Width) (signed : Bool) : Type 0 where
+  end_is_small : IsPattern (format_for f) (range_end f w signed)
+  start_is_small : IsPattern (format_for f) (range_start f w signed)
+  is_end : of_bits (format_for f) (range_end f w signed) ≡ power false (exponent w signed)
+  is_start :
+      of_bits (format_for f) (range_start f w signed)
+      ≡ cond signed (power true (exponent w signed)) plus_zero
+  is_short : exponent w signed ≤ 64
+
+limits : (signed : Bool) (f : Kind) (w : Width) → Limits f w signed
+limits true Kind.F32 Width.W8 = search (arith, refl)
+limits true Kind.F64 Width.W8 = search (arith, refl)
+limits false Kind.F32 Width.W8 = search (arith, refl)
+limits false Kind.F64 Width.W8 = search (arith, refl)
+limits _ _ _ = search (arith, refl)
+
+limit_63 : (f : Kind) → power_of_two f 63 ≡ two_to_the_63 (format_for f)
+limit_63 Kind.F32 = refl
+limit_63 Kind.F64 = refl
+
+truncates : (w : Width) (signed : Bool) (n : ℤ)
+    → is_u64 w signed ≡ false
+    → fits (int_type w signed) n ≡ true
+    → let s = size (conversion_size w signed) in
+      ((negative_part n ≤ 2 ^ sign_place s) × (positive_part n < 2 ^ sign_place s))
+      × (truncate w (modulo n (2 ^ bits s)) ≡ to_bits (int_type w signed) n)
+truncates Width.W64 false _ never _ = absurd (cc only never)
+truncates Width.W8 true (pos _) _ in_range = grind_qf only in_range
+truncates Width.W8 true (negsuc _) _ in_range = grind_qf only in_range
+truncates Width.W8 false (pos _) _ in_range = grind_qf only in_range
+truncates Width.W8 false (negsuc _) _ in_range = grind_qf only in_range
+truncates Width.W16 true (pos _) _ in_range = grind_qf only in_range
+truncates Width.W16 true (negsuc _) _ in_range = grind_qf only in_range
+truncates Width.W16 false (pos _) _ in_range = grind_qf only in_range
+truncates Width.W16 false (negsuc _) _ in_range = grind_qf only in_range
+truncates Width.W32 true (pos _) _ in_range = grind_qf only in_range
+truncates Width.W32 true (negsuc _) _ in_range = grind_qf only in_range
+truncates Width.W32 false (pos _) _ in_range = grind_qf only in_range
+truncates Width.W32 false (negsuc _) _ in_range = grind_qf only in_range
+truncates Width.W64 true (pos _) _ in_range = grind_qf only in_range
+truncates Width.W64 true (negsuc _) _ in_range = grind_qf only in_range
+
+with_top : (rest : ℕ) → rest < 2 ^ 63 → whole BinOp.Xor rest (2 ^ 63) ≡ rest + 2 ^ 63
+with_top rest is_small =
+    whole_xor rest (2 ^ 63) (omega only is_small) (omega only)
+    ∙ flipped_sign binary64 rest (omega only is_small)
+    ∙ grind_qf only is_small
+
+mod _ (floats : Floats) (f : Kind) (x : ℕ) (has_x : IsPattern (format_for f) x) where
+  abbrev value : Float
+  value = of_bits (format_for f) x
+
+  pub large_word : (n : ℕ)
+      → HasWholePart value (pos n)
+      → (2 ^ 63 ≤ n) × (n < 2 ^ 64)
+      → float_to_signed floats f Size.S64 (arithmetic floats f FloatOp.Sub x (power_of_two f 63))
+        ≡ n - 2 ^ 63
+  large_word n has range =
+      let own = format_for f in
+      let subtracts =
+        arithmetic_result floats f FloatOp.Sub x (power_of_two f 63)
+          (limits true f Width.W64).end_is_small in
+      let is_less : n - 2 ^ 63 < 2 ^ 63 = omega only range in
+      to_signed_word floats f Size.S64 _ (pos (n - 2 ^ 63)) subtracts.is_small
+        (part_of_same _ _ _ subtracts.is (
+          part_of_truncated _ (n - 2 ^ 63)
+            (subst⁻¹
+              (λ limit. truncated_word (Arithmetic.sub own value (of_bits own limit)) ≡ n - 2 ^ 63)
+              (limit_63 f) (lowered_word own x n has.is range))
+            is_less))
+        (omega only is_less)
+      ∙ omega only is_less
+
+  unsigned_word :
+      (n : ℕ) → HasWholePart value (pos n) → n < 2 ^ 64 → float_to_u64 floats f x ≡ n % 2 ^ 64
+  unsigned_word n has is_word =
+      let bound = limits true f Width.W64 in
+      let limit = power_of_two f 63 in
+      let tested =
+        test_result f FloatCond.Lt x limit has_x bound.end_is_small
+        ∙ ap (Compare.lt value) bound.is_end in
+      let decides = (compares value 63 has.is_number omega).less in
+      let part = ap positive_part has.is in
+      let small = float_to_signed floats f Size.S64 x in
+      let rest = float_to_signed floats f Size.S64 (arithmetic floats f FloatOp.Sub x limit) in
+      let picks = λ (b : Bool). cond b small (whole BinOp.Xor rest (2 ^ 63)) in
+      by_test (Compare.lt value (power false 63))
+        (λ is_less.
+          ap picks (tested ∙ is_less)
+          ∙ to_signed_word floats f Size.S64 x (pos n) has_x has
+              (omega only (decides.0 is_less, part)))
+        λ is_more.
+          let range : (2 ^ 63 ≤ n) × (n < 2 ^ 64) = omega only (decides.1 is_more, part, is_word) in
+          ap picks (tested ∙ is_more)
+          ∙ ap (λ it. whole BinOp.Xor it (2 ^ 63)) (large_word n has range)
+          ∙ with_top (n - 2 ^ 63) (omega only range)
+          ∙ omega only range
+
+  signed_word : (w : Width) (signed : Bool) (n : ℤ)
+      → is_u64 w signed ≡ false
+      → HasWholePart value n
+      → fits (int_type w signed) n ≡ true
+      → truncate w (float_to_signed floats f (conversion_size w signed) x)
+        ≡ to_bits (int_type w signed) n
+  signed_word w signed n is_other has in_range =
+      let (bounds, same) = truncates w signed n is_other in_range in
+      ap (truncate w) (to_signed_word floats f (conversion_size w signed) x n has_x has bounds)
+      ∙ same
+
+  pub int_word : (w : Width) (signed : Bool) (n : ℤ)
+      → HasWholePart value n
+      → fits (int_type w signed) n ≡ true
+      → float_to_int floats f w signed x ≡ to_bits (int_type w signed) n
+  int_word Width.W64 false (negsuc _) _ never = absurd (grind_qf only never)
+  int_word Width.W64 false (pos n) has in_range = unsigned_word n has (grind_qf only in_range)
+  int_word Width.W64 true n has in_range = signed_word Width.W64 true n refl has in_range
+  int_word w signed n has in_range = signed_word w signed n refl has in_range
+
+-- ## Saturating
+
+-- The number, cut off at this many bits and a sign.
+abbrev pub narrowed : (h : ℕ) → ℤ → ℤ
+narrowed h (pos n) = pos (min n (2 ^ h - 1))
+narrowed h (negsuc n) = negsuc (min n (2 ^ h - 1))
+
+negative_min : (q limit : ℕ) → 0 < limit → negative (min (suc q) limit) ≡ negsuc (min q (limit - 1))
+negative_min q limit is_positive =
+    let same : min (suc q) limit ≡ suc (min q (limit - 1)) = omega in ap negative same
+
+narrows_negative : (h q : ℕ)
+    → (0 < 2 ^ h) × (2 ^ h ≤ 2 ^ 64)
+    → negative (min q (2 ^ h)) ≡ narrowed h (negative (min q (2 ^ 65)))
+narrows_negative h zero _ =
+    let none_left : (limit : ℕ) → min 0 limit ≡ 0 = λ _. omega only in
+    rw (none_left (2 ^ h), none_left (2 ^ 65)) (ap pos (sym (none_left (2 ^ h - 1))))
+narrows_negative h (suc q) bounds =
+    negative_min q (2 ^ h) bounds.0
+    ∙ ap negsuc (omega only bounds)
+    ∙ sym (ap (narrowed h) (negative_min q (2 ^ 65) (omega only)))
+
+pub narrows : (h : ℕ) (x : Float) → h ≤ 64 → to_signed h x ≡ narrowed h (to_signed 65 x)
+narrows h x is_small = by_kind x (two-pow-pos h, two-pow-le-two-pow _ _ is_small)
+  where
+    by_kind :
+        (y : Float) → (0 < 2 ^ h) × (2 ^ h ≤ 2 ^ 64) → to_signed h y ≡ narrowed h (to_signed 65 y)
+    by_kind (nan _ _ _) _ = ap pos (omega only)
+    by_kind (inf false) bounds = ap pos (omega only bounds)
+    by_kind (inf true) bounds = ap negative (omega only bounds) ∙ narrows_negative h (2 ^ 65) bounds
+    by_kind (fin false m e) bounds = ap pos (omega only bounds)
+    by_kind (fin true m e) bounds = narrows_negative h (m * up e / down e) bounds
+
+word_sized : (w : Width) (signed : Bool)
+    → let ty = int_type w signed in (width ty ≤ 64) × (0 ≡ to_bits ty (clamp ty (pos 0)))
+word_sized Width.W8 true = (omega, refl)
+word_sized _ true = (omega, refl)
+word_sized _ _ = (omega, refl)
+
+nan_part : (h : ℕ) (x : Float) → is_nan x ≡ true → to_signed h x ≡ pos 0
+nan_part _ (nan _ _ _) _ = refl
+nan_part _ _ never = absurd (cc only never)
+
+abbrev saturated : (w : Width) (signed : Bool) → ℤ → ℕ
+saturated w signed n = let ty = int_type w signed in to_bits ty (clamp ty (narrowed (width ty) n))
+
+abbrev least : Width → (signed : Bool) → ℤ
+least w signed = cond signed (negsuc (2 ^ exponent w signed - 1)) (pos 0)
+
+abbrev IsAbove : Width → (signed is_above : Bool) → ℤ → Type 0
+IsAbove w true is_above n =
+    Decides is_above (negative_part n < 2 ^ exponent w true) (2 ^ exponent w true ≤ negative_part n)
+IsAbove w false is_above n = Decides is_above (negative_part n ≡ 0) (positive_part n ≡ 0)
+
+abbrev IsRaised : Width → (signed : Bool) → ℤ → Type 0
+IsRaised w signed n = negative_part n ≤ negative_part (least w signed)
+
+raises : (w : Width) (signed : Bool) (n : ℤ) (is_above : Bool)
+    → IsAbove w signed is_above n
+    → let raised = cond is_above n (least w signed) in
+      IsRaised w signed raised × (saturated w signed raised ≡ saturated w signed n)
+raises Width.W8 true (pos _) _ above = grind_qf only above
+raises _ true (pos _) _ above = grind_qf only above
+raises _ true (negsuc _) _ above = grind_qf only above
+raises _ false (pos _) _ above = grind_qf only above
+raises _ false (negsuc _) _ above = grind_qf only above
+
+above_test : (w : Width) (signed : Bool) (x : Float)
+    → exponent w signed ≤ 64
+    → (signed ≡ true → is_nan x ≡ false)
+    → IsAbove w signed
+        (Compare.lt (cond signed (power true (exponent w signed)) plus_zero) x)
+        (to_signed 65 x)
+above_test w true x is_short is_number = above_power x (exponent w true) (is_number refl) is_short
+above_test _ false x _ _ = above_zero x
+
+start_part : (w : Width) (signed : Bool)
+    → HasWholePart (cond signed (power true (exponent w signed)) plus_zero) (least w signed)
+start_part Width.W8 true = record { is_number = refl; is = refl }
+start_part _ true = record { is_number = refl; is = refl }
+start_part _ false = record { is_number = refl; is = refl }
+
+-- By the float of the last number, or by the word of it.
+caps_before : (w : Width) (signed : Bool) (n : ℤ) (is_below : Bool)
+    → IsRaised w signed n
+    → Decides is_below
+        (positive_part n < 2 ^ exponent w signed - 1)
+        (2 ^ exponent w signed - 1 ≤ positive_part n)
+    → let inside = cond is_below n (pos (2 ^ exponent w signed - 1)) in
+      (fits (int_type w signed) inside ≡ true)
+      × (to_bits (int_type w signed) inside ≡ saturated w signed n)
+caps_before Width.W8 true (pos _) _ low high = grind_qf only (low, high)
+caps_before _ true (pos _) _ low high = grind_qf only (low, high)
+caps_before _ true (negsuc _) _ low high = grind_qf only (low, high)
+caps_before _ false (pos _) _ low high = grind_qf only (low, high)
+caps_before _ false (negsuc _) _ low high = grind_qf only (low, high)
+
+caps_after : (w : Width) (signed : Bool) (n : ℤ) (is_high : Bool) (converted : ℕ)
+    → IsRaised w signed n
+    → Decides is_high
+        (2 ^ exponent w signed ≤ positive_part n)
+        (positive_part n < 2 ^ exponent w signed)
+    → (fits (int_type w signed) n ≡ true → converted ≡ to_bits (int_type w signed) n)
+    → cond is_high (largest w signed) converted ≡ saturated w signed n
+caps_after Width.W8 true (pos _) _ _ low high inside = grind_qf only (low, high, inside)
+caps_after _ true (pos _) _ _ low high inside = grind_qf only (low, high, inside)
+caps_after _ true (negsuc _) _ _ low high inside = grind_qf only (low, high, inside)
+caps_after _ false (pos _) _ _ low high inside = grind_qf only (low, high, inside)
+caps_after _ false (negsuc _) _ _ low high inside = grind_qf only (low, high, inside)
+
+abbrev IsTop : Kind → Width → (signed has_one : Bool) → Type 0
+IsTop _ _ _ false = Unit
+IsTop f w signed true =
+    let top = range_top f w signed in
+    IsPattern (format_for f) top
+    × (of_bits (format_for f) top ≡ fin false (2 ^ exponent w signed - 1) (pos 0))
+    × (0 < 2 ^ exponent w signed - 1)
+    × (2 ^ exponent w signed - 1 < 2 ^ 64)
+
+is_top : (signed : Bool) (f : Kind) (w : Width) → IsTop f w signed (has_top f w signed)
+is_top true Kind.F32 Width.W8 = (omega, refl, omega, omega)
+is_top true Kind.F32 Width.W16 = (omega, refl, omega, omega)
+is_top true Kind.F32 _ = tt
+is_top false Kind.F32 Width.W8 = (omega, refl, omega, omega)
+is_top false Kind.F32 Width.W16 = (omega, refl, omega, omega)
+is_top false Kind.F32 _ = tt
+is_top true Kind.F64 Width.W64 = tt
+is_top true Kind.F64 _ = (omega, refl, omega, omega)
+is_top false Kind.F64 Width.W64 = tt
+is_top false Kind.F64 _ = (omega, refl, omega, omega)
+
+either_part : (f : Kind) (b : Bool) (x y : ℕ) (m n : ℤ)
+    → (b ≡ true → IsPattern (format_for f) x × HasWholePart (of_bits (format_for f) x) m)
+    → IsPattern (format_for f) y × HasWholePart (of_bits (format_for f) y) n
+    → IsPattern (format_for f) (cond b x y)
+      × HasWholePart (of_bits (format_for f) (cond b x y)) (cond b m n)
+either_part _ true _ _ _ _ first _ = first refl
+either_part _ false _ _ _ _ _ second = second
+
+mod _ (floats : Floats) (f : Kind) (w : Width) (signed : Bool) where
+  capped_word : (has_one : Bool) (x : ℕ) (n : ℤ)
+      → IsTop f w signed has_one
+      → IsPattern (format_for f) x × HasWholePart (of_bits (format_for f) x) n
+      → IsRaised w signed n
+      → cond has_one (cap_float floats f w signed x) (cap_int floats f w signed x)
+        ≡ saturated w signed n
+  capped_word false x n _ (has_x, has) is_raised =
+      let y = of_bits (format_for f) x in
+      let bound = limits signed f w in
+      let tested =
+        test_result f FloatCond.Le (range_end f w signed) x bound.end_is_small has_x
+        ∙ ap (λ limit. Compare.le limit y) bound.is_end in
+      let decides = (compares y (exponent w signed) has.is_number bound.is_short).at_least in
+      caps_after w signed n _ _ is_raised (rw (tested, sym has.is) decides)
+        (int_word floats f x has_x w signed n has)
+  capped_word true x n (is_small, is_last, is_positive, is_short) (has_x, has) is_raised =
+      let top = range_top f w signed in
+      let y = of_bits (format_for f) x in
+      let last = 2 ^ exponent w signed - 1 in
+      let is_below = test f FloatCond.Lt x top in
+      let tested = test_result f FloatCond.Lt x top has_x is_small ∙ ap (Compare.lt y) is_last in
+      let decides = below_number y last has.is_number (is_positive, is_short) in
+      let (has_inside, part) =
+        either_part f is_below x top n (pos last) (λ _. (has_x, has)) (is_small,
+            subst⁻¹ (λ it. HasWholePart it (pos last)) is_last (number_part last is_short)) in
+      let (does_fit, is) =
+        caps_before w signed n is_below is_raised (rw (tested, sym has.is) decides) in
+      int_word floats f _ has_inside w signed _ part does_fit ∙ is
+
+  -- An unsigned type's smallest number is what a NaN gives.
+  raised_word : (x : ℕ)
+      → IsPattern (format_for f) x
+      → let y = of_bits (format_for f) x in
+        (signed ≡ true → is_nan y ≡ false)
+        → cap floats f w signed (raised f w signed x)
+          ≡ to_bits
+              (int_type w signed)
+              (clamp (int_type w signed) (to_signed (width (int_type w signed)) y))
+  raised_word x has_x is_number =
+      let ty = int_type w signed in
+      let y = of_bits (format_for f) x in
+      let bound = limits signed f w in
+      let start = range_start f w signed in
+      let is_above = test f FloatCond.Lt start x in
+      let tested =
+        test_result f FloatCond.Lt start x bound.start_is_small has_x
+        ∙ ap (λ limit. Compare.lt limit y) bound.is_start in
+      let (is_raised, same) = raises w signed (to_signed 65 y) is_above (
+        subst⁻¹ (λ b. IsAbove w signed b (to_signed 65 y)) tested
+          (above_test w signed y bound.is_short is_number)) in
+      capped_word (has_top f w signed) _ _ (is_top signed f w)
+        (either_part f is_above x start (to_signed 65 y) (least w signed)
+          (λ is. (has_x, record { is_number = above_is_number _ y (sym tested ∙ is); is = refl }))
+          (bound.start_is_small,
+            subst⁻¹ (λ it. HasWholePart it (least w signed)) bound.is_start (start_part w signed)))
+        is_raised
+      ∙ same
+      ∙ ap (λ n. to_bits ty (clamp ty n)) (sym (narrows (width ty) y (word_sized w signed).0))
+
+pub saturated_word : (floats : Floats) (f : Kind) (w : Width) (signed : Bool) (x : ℕ)
+    → IsPattern (format_for f) x
+    → let ty = int_type w signed in
+      saturate floats f w signed x
+      ≡ to_bits ty (clamp ty (to_signed (width ty) (of_bits (format_for f) x)))
+saturated_word floats f w false x has_x =
+    raised_word floats f w false x has_x λ never. absurd (cc only never)
+saturated_word floats f w true x has_x =
+    let ty = int_type w true in
+    let y = of_bits (format_for f) x in
+    let capped = cap floats f w true (raised f w true x) in
+    unless_nan_word f x capped 0 has_x
+    ∙ by_test (is_nan y)
+        (λ is_one.
+          ap (λ b. cond (not b) capped 0) is_one
+          ∙ (word_sized w true).1
+          ∙ ap (λ n. to_bits ty (clamp ty n)) (sym (nan_part (width ty) y is_one)))
+        λ is_number.
+          ap (λ b. cond (not b) capped 0) is_number
+          ∙ raised_word floats f w true x has_x λ _. is_number

@@ -1,0 +1,301 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread does with its thread locals once it has returned.
+mod Ending {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, never, ◌or◌
+from RattleAssertions.Quantifiers use exists, given
+from RattleAssertions.Shares use whole
+from RattleDenotation.Operations use on_memory, plain
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.MemoryOp use MemoryOp, free_thread_local
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.World use World
+from RattleMemory.Memory use
+    Block, BlockKind, ThreadId, block_id, is_thread_local, pointer_into, thread_local
+from RattleMemory.ThreadLocals use cleanup
+from RattleSep.Obtaining use learn
+from RattleSep.Proofs.Rule {𝓁} use allowed_mono
+from RattleSep.Script {𝓁} use refute, without_world, ◌▸◌
+from RattleSep.State.Allocating {𝓁} use heap_apart, heap_free
+from RattleSep.State.Blocks {𝓁} use described, layout_knows
+from RattleSep.State.Finding {𝓁} use
+    heap_lists, listed_locals, local_allocations, local_label, locals_apart, to_described
+from RattleSep.State.Steps {𝓁} use performs_by_heap
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, applied, assoc, assoc', assuming, at_split, comm, first, forget, from_view, itself, mono,
+    rotate, same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each, give
+from RattleSpecs.Proofs.SepRule {𝓁} use allowed_beside, no_shift, shift_mono, shift_then
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, cases, entailed, exact, finish, from, have, ◌>>=◌, ◌>>◌
+from RattleTriples.Fold use Allows
+from RattleTriples.Memory {𝓁} use
+    BlockState, Machine, ThreadLocal, bytes_at, freed as was_freed, in_use, local_allocation,
+    thread_locals
+from RattleTriples.Rule {𝓁} use
+    Claim, Cleanup, Logic, Operation, finishes_in, may_stop, performs, shift, stops_or_cleans,
+    unless_spawn
+from RattleTriples.State {𝓁} use machine_state
+from RattleTriples.State.Blocks {𝓁} use description, local_in, local_with
+from RattleTriples.State.Bytes {𝓁} use shape, shape_of, shapes
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+data Chosen (me : ThreadId) (b : BlockId) (it : Block) : MemoryOp → Type 0 where
+  freeing : (id : StaticId)
+      → it.kind ≡ thread_local id me
+      → it.live ≡ true
+      → Chosen me b it (free_thread_local (pointer_into b it.addresses.start) it.addresses.size)
+
+chosen_by_kind : (me : ThreadId) (b : BlockId) (it : Block) (next : MemoryOp) (kind : BlockKind)
+    → it.kind ≡ kind
+    → cleanup me b (record it { kind = kind }) ≡ some next
+    → Chosen me b it next
+chosen_by_kind me b it next (thread_local id owner) kind e =
+    let found =
+      only_if_found {A = MemoryOp} (eqb owner me && it.live)
+        (free_thread_local (pointer_into b it.addresses.start) it.addresses.size) e in
+    let test = found.0 in
+    let parts : (owner ≡ me) × (it.live ≡ true) = grind only test in
+    subst (Chosen me b it) found.1
+      (freeing id (kind ∙ ap {B = BlockKind} (λ t. thread_local id t) parts.0) parts.1)
+chosen_by_kind me b it next _ kind e = absurd (cc only e)
+
+what_was_chosen : {me : ThreadId} {w : World} (next : Cleanup me w)
+    → (it : Block) × (get_elem? w.memory next.block ≡ some it)
+      × Chosen me next.block it next.operation
+what_was_chosen {me} {w} next =
+    let found = bind_found (get_elem? w.memory next.block) (cleanup me next.block) next.chosen in
+    (found.0, found.1, chosen_by_kind me next.block found.0 _ found.0.kind refl found.2)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- P lets the thread stop in any state.
+  abbrev pub Stops : Claim → Value → Assertion → Type (𝓁 + 1)
+  Stops c result P =
+      (w : World) (n : ℕ) → machine_state w n ∗ P ⊢ machine_state w n ∗ may_stop c result w
+
+  abbrev pub local_bytes : ThreadLocal → Assertion
+  local_bytes l = exists (bytes_at whole l.pointer l.size)
+
+  abbrev pub all_local_bytes : List ThreadLocal → Assertion
+  all_local_bytes [] = emp
+  all_local_bytes (l ∷ rest) = local_bytes l ∗ all_local_bytes rest
+
+  abbrev cleans : Claim → (rest : Assertion) → World → ℕ → MemoryOp → Assertion
+  cleans c rest w n next =
+      machine_state w n
+      ∗ shift
+          (given (Allows c.fold (on_memory next)) (unless_spawn c (inl (on_memory next)) λ _. rest))
+
+  one_cleanup : (c : Claim) (result : Value) (more : ℕ) (P : Assertion)
+      → Stops c result P
+      → ((w : World) (n : ℕ) (b : BlockId) (it : Block)
+          → get_elem? w.memory b ≡ some it
+          → (next : MemoryOp) → Chosen c.thread b it next
+          → Update emp (machine_state w n ∗ P) (cleans c (finishes_in more c result) w n next))
+      → P ⊢ finishes_in (suc more) c result
+  one_cleanup c result more P stops step =
+      (for_all λ s. assuming _ _ _ (comm _ _ ⨾ either_way s.0 s.1 s.2)) ⨾ no_shift
+    where
+      either_way : (w : World) (n : ℕ) (next : Option (Cleanup c.thread w))
+          → machine_state w n ∗ P ⊢ stops_or_cleans c result (finishes_in more c result) w n next
+      either_way w n none = stops w n
+      either_way w n (some next) =
+          let z = what_was_chosen next in
+          without_world (step w n next.block z.0 z.1 next.operation z.2)
+
+  abbrev gone : ThreadLocal → Assertion
+  gone l = exists λ (z : (b : BlockId) × (block_id l.pointer ≡ some b) × (BlockKind × Range)).
+      described z.0 (was_freed z.2)
+
+  -- At most n of these are still there.
+  abbrev unfreed : ThreadId → List ThreadLocal → ℕ → Assertion
+  unfreed me [] n = emp
+  unfreed me (l ∷ rest) n =
+      gone l ∗ unfreed me rest n
+      or exists λ (z : (k : ℕ) × (suc k ≡ n)).
+        (local_allocation me l ∗ local_bytes l) ∗ unfreed me rest z.0
+
+  all_unfreed : (me : ThreadId) (locals : List ThreadLocal)
+      → local_allocations me locals ∗ all_local_bytes locals ⊢ unfreed me locals (length locals)
+  all_unfreed me [] = forget
+  all_unfreed me (l ∷ rest) =
+      assoc _ _ _
+      ⨾ mono itself (rotate _ _ _)
+      ⨾ assoc' _ _ _
+      ⨾ choosing _ (length rest, refl) (mono itself (all_unfreed me rest))
+      ⨾ on_right _
+
+  abbrev to_free : ThreadId → ThreadLocal → List ThreadLocal → ℕ → Assertion
+  to_free me l locals n = exists λ (z : (k : ℕ) × (suc k ≡ n)).
+      (local_allocation me l ∗ local_bytes l) ∗ (gone l -∗ unfreed me locals z.0)
+
+  one_unfreed : (me : ThreadId) (id : StaticId) (found : ThreadLocal) (locals : List ThreadLocal)
+      → local_with id locals ≡ some found
+      → (n : ℕ) → unfreed me locals n ⊢ gone found or to_free me found locals n
+  one_unfreed me id found [] e n = absurd (cc only e)
+  one_unfreed me id found (l ∷ rest) e n = by_head (one_unfreed me id found rest) (eqb l.id id) e
+    where
+      at_head : unfreed me (l ∷ rest) n ⊢ gone l or to_free me l (l ∷ rest) n
+      at_head = either (first _ ⨾ on_left _) (
+          (for_each λ z. choosing _ z (mono itself (assuming _ _ _ (comm _ _ ⨾ on_left _))))
+          ⨾ on_right _)
+
+      by_head :
+          (local_with id rest ≡ some found
+            → (k : ℕ) → unfreed me rest k ⊢ gone found or to_free me found rest k)
+          → (t : Bool) → cond t (some l) (local_with id rest) ≡ some found
+          → unfreed me (l ∷ rest) n ⊢ gone found or to_free me found (l ∷ rest) n
+      by_head further true h =
+          let is : l ≡ found = cc only h in
+          at_head ⨾ along (λ k. gone k or to_free me k (l ∷ rest) n) is
+      by_head further false h = by do
+        from [ "all" ]
+        cases "all" itself do
+          have [ "all" ] [ "head", "rest" ] itself
+          cases "rest" (further h n) (exact [ "rest" ] (on_left _))
+          z ← obtain "rest" itself
+          exact [ "head", "rest" ] (
+              choosing _ z (
+                rotate _ _ _
+                ⨾ mono itself (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (applied _) ⨾ on_left _)))
+              ⨾ on_right _)
+        y ← obtain "all" itself
+        have [ "all" ] [ "head", "rest" ] itself
+        cases "rest" (further h y.0) (exact [ "rest" ] (on_left _))
+        z ← obtain "rest" itself
+        exact [ "head", "rest" ] (
+            choosing _ y (
+              rotate _ _ _
+              ⨾ mono itself (
+                  assuming _ _ _
+                    (assoc _ _ _ ⨾ choosing _ z (mono itself (applied _)) ⨾ on_right _)))
+            ⨾ on_right _)
+
+  live_not_gone : (w : World) (n : ℕ) (b : BlockId) (it : Block) (id : StaticId)
+      → get_elem? w.memory b ≡ some it
+      → it.live ≡ true
+      → machine_state w n ∗ gone (local_in b it.addresses id) ⊢ never
+  unfolding machine_state
+  live_not_gone w n b it id got live = by do
+    from [ "state", "gone" ]
+    z ← obtain "gone" itself
+    let e = z.1
+    let is : z.0 ≡ b = cc only e
+    known ← learn [ "state", "gone" ] (
+        mono (first _ ⨾ heap_apart _ _ ⨾ first _ ⨾ second _)
+          (along (λ j. described j (was_freed z.2)) is)
+        ⨾ layout_knows (shapes w.memory) b (was_freed z.2))
+    let both = sym (ap shape_of got) ∙ known.1
+    let same_block : shape it ≡ known.0 = cc only both
+    let clash : ◌≡◌ {A = BlockState} (in_use (it.kind, it.addresses)) (was_freed z.2) =
+        ap {B = BlockState}
+          (λ t. cond t (in_use (it.kind, it.addresses)) (was_freed (it.kind, it.addresses)))
+          (sym live)
+        ∙ ap description same_block
+        ∙ known.2
+    absurd (cc only clash)
+
+  free_one : (c : Claim) (b : BlockId) (r : Range) (id : StaticId) (xs : Bytes)
+      → bytes_at whole (pointer_into b r.start) r.size xs
+          ∗ described b (in_use (thread_local id c.thread, r))
+        ⊢ performs c
+            (plain (free_thread_local (pointer_into b r.start) r.size))
+            λ _. described b (was_freed (thread_local id c.thread, r))
+  free_one c b r id xs =
+      let p = pointer_into b r.start in
+      performs_by_heap c _ (plain (free_thread_local p r.size))
+        (λ _. described b (was_freed (thread_local id c.thread, r)))
+        λ w _.
+          entailed
+            (mono itself (at_split _ _ _ ⨾ mono itself (from_view _ (variable_objective _ _ _ _))))
+          ▸ heap_free c.thread w (free_thread_local p r.size) tt tt (thread_local id c.thread)
+              is_thread_local b p r.size xs refl refl refl refl refl
+
+  mod _ (c : Claim) (result : Value) (locals : List ThreadLocal) (P : Assertion)
+      (stops : Stops c result P) where
+    abbrev freeing_state : ℕ → Assertion
+    freeing_state left = P ∗ listed_locals c.thread locals ∗ unfreed c.thread locals left
+
+    free_step : (left : ℕ)
+        → ((k : ℕ) → suc k ≡ left → shift (freeing_state k) ⊢ finishes_in left c result)
+        → freeing_state left ⊢ finishes_in (suc left) c result
+    unfolding machine_state
+    free_step left rest =
+        one_cleanup c result left _ (λ w n. mono itself (first _) ⨾ stops w n) step
+      where
+        step : (w : World) (n : ℕ) (b : BlockId) (it : Block)
+            → get_elem? w.memory b ≡ some it
+            → (next : MemoryOp) → Chosen c.thread b it next
+            → Update emp
+                (machine_state w n ∗ freeing_state left)
+                (cleans c (finishes_in left c result) w n next)
+        step w n b it got _ (freeing id kind live) = by do
+          begin [ "state", "p", "list", "unfreed" ]
+          let r = it.addresses
+          let l = local_in b r id
+          let o : Operation = inl (on_memory (free_thread_local l.pointer l.size))
+          complete ←
+              learn [ "state", "list" ]
+                (mono (first _) itself ⨾ heap_lists w.memory w.history c.thread locals)
+          cases "unfreed"
+              (one_unfreed c.thread id l locals
+                (complete b r id (local_label w.memory b it got kind)) left)
+              (refute [ "state", "unfreed" ] (live_not_gone w n b it id got live))
+          z ← obtain "unfreed" itself
+          have [ "unfreed" ] [ "token", "bytes", "back" ]
+              (assoc _ _ _ ⨾ mono (to_described (thread_local id c.thread) b r) itself)
+          xs ← obtain "bytes" itself
+          let F = P ∗ listed_locals c.thread locals ∗ (gone l -∗ unfreed c.thread locals z.0)
+          let freed =
+              allowed_beside c o (λ _. described b (was_freed (thread_local id c.thread, r)))
+                (λ _. shift (freeing_state z.0)) F
+                λ _.
+                  rotate _ _ _
+                  ⨾ mono itself (
+                      rotate _ _ _
+                      ⨾ mono itself (
+                          comm _ _
+                          ⨾ mono itself (
+                              choosing _ (b, refl, (thread_local id c.thread, r)) itself
+                              ⨾ same (gone l))
+                          ⨾ applied _))
+                  ⨾ no_shift
+          have [ "bytes", "token", "p", "list", "back" ] [ "free" ] (
+              assoc' _ _ _
+              ⨾ mono (free_one c b r id xs) itself
+              ⨾ freed
+              ⨾ no_shift
+              ⨾ shift_mono (
+                  allowed_mono c o (λ _. shift (freeing_state z.0)) (λ _. finishes_in left c result)
+                    (λ _. rest z.0 z.1)
+                  ⨾ give tt))
+          finish [ "state", "free" ] itself
+
+    free_rest : (left : ℕ) → freeing_state left ⊢ finishes_in (suc left) c result
+    free_rest zero = free_step 0 λ k e. absurd (omega only e)
+    free_rest (suc left) = free_step (suc left) λ k e.
+        let is : k ≡ left = omega only e in (shift_then _) (along freeing_state is ⨾ free_rest left)
+
+    pub free_all :
+        thread_locals c.thread locals ∗ all_local_bytes locals ∗ P
+        ⊢ finishes_in (suc (length locals)) c result
+    free_all = by do
+      from [ "locals", "bytes", "p" ]
+      have [ "locals" ] [ "allocations", "list" ] (locals_apart c.thread locals)
+      have [ "allocations", "bytes" ] [ "unfreed" ] (all_unfreed c.thread locals)
+      exact [ "p", "list", "unfreed" ] (free_rest (length locals))

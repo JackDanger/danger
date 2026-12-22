@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Expressions that compute a number from numbers. They also run in the lanes of a vector.
+
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Bits use top
+from RattleIeee.Float use Format
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Intrinsic, Operand, Rvalue, Ty, UnaryOp, abs, addr, binary, bit_cast, bool,
+    cast, distance, funnel_shl, funnel_shr, int, intrinsic, neg, non_null, offset, operand,
+    raw_pointer, saturating_cast, strict, truncating_cast, u64, unary, with_addr
+from RattleLanguage.Types use Concrete, scalar
+use RattleMini.Arithmetic
+from RattleMini.Numbers use Number, of_word
+from RattleMini.Operands use Reader
+use RattleMini.Words
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub as_int : Concrete → Option IntTy
+as_int (scalar (int ty)) = some ty
+as_int _ = none
+
+-- A float's sign is its highest bit.
+unfoldable pub by_sign : Format → (bits if_positive if_negative : Words.Word) → Number
+by_sign format bits if_positive if_negative = of_word (
+    Words.choose (Words.binary Words.is_below bits (Words.number (top format))) if_positive
+      if_negative)
+
+abbrev pub without_sign : Format → Words.Word → Words.Word
+without_sign format bits = Words.binary Words.subtract bits (Words.number (top format))
+
+abbrev pub negated : Format → Number → Number
+negated format a =
+    by_sign format a.low (Words.binary Words.add a.low (Words.number (top format)))
+      (without_sign format a.low)
+
+abbrev pub absolute : Format → Number → Number
+absolute format a = by_sign format a.low a.low (without_sign format a.low)
+
+abbrev pub apply_unary : UnaryOp → Concrete → Number → Option Number
+apply_unary op (scalar (int ty)) a = Arithmetic.unary ty op a
+apply_unary UnaryOp.not (scalar bool) a = some (Arithmetic.bool_not a)
+apply_unary neg (scalar (Ty.float format)) a = some (negated format a)
+apply_unary (abs strict) (scalar (Ty.float format)) a = some (absolute format a)
+apply_unary _ _ _ = none
+
+abbrev pub apply_binary : BinaryOp → Concrete → Number → Number → Option Number
+apply_binary op (scalar (int ty)) a b = Arithmetic.binary ty op a b
+apply_binary op (scalar bool) a b = Arithmetic.bool_binary op a b
+apply_binary op (scalar raw_pointer) a b = Arithmetic.binary u64 op a b
+apply_binary op (scalar non_null) a b = Arithmetic.binary u64 op a b
+apply_binary _ _ _ _ = none
+
+-- A cast from one of these to an integer keeps the low bits.
+abbrev pub if_whole : Concrete → Number → Option Number
+if_whole (scalar (int _)) a = some a
+if_whole (scalar bool) a = some a
+if_whole _ _ = none
+
+abbrev pub if_has_bits : Concrete → Number → Option Number
+if_has_bits (scalar (Ty.maybe_nan _)) _ = none
+if_has_bits _ a = some a
+
+mod _ (context : Context) (reader : Reader) where
+  abbrev pub resized : (from to : Ty) → Operand → Option Number
+  resized from to a = do
+    old ← concrete context from
+    _ ← concrete context to >>= as_int
+    reader.number a >>= if_whole old
+
+  abbrev pub on_words : Words.Binary → Operand → Operand → Option Number
+  on_words op a b =
+      bind (reader.number a)
+        λ x. bind (reader.number b) λ y. some (of_word (Words.binary op x.low y.low))
+
+  abbrev pub funneled : (to_the_left : Bool) (a b c : Operand) → Option Number
+  funneled to_the_left a b c = do
+    ty ← reader.type a >>= as_int
+    high ← reader.number a
+    low ← reader.number b
+    reader.number c >>= Arithmetic.funnel ty to_the_left high low
+
+  abbrev pub computed_intrinsic : Intrinsic → List Operand → Option Number
+  computed_intrinsic offset [ a, b ] = on_words Words.add a b
+  computed_intrinsic distance [ a, b ] = on_words Words.subtract a b
+  computed_intrinsic addr [ a ] = reader.number a
+  computed_intrinsic with_addr [ a, b ] = bind (reader.number a) λ _. reader.number b
+  computed_intrinsic funnel_shl [ a, b, c ] = funneled true a b c
+  computed_intrinsic funnel_shr [ a, b, c ] = funneled false a b c
+  computed_intrinsic _ _ = none
+
+  unfoldable pub computed : Rvalue → Option Number
+  computed (operand a) = bind (reader.type a) λ ty. reader.number a >>= if_has_bits ty
+  computed (unary op ty a) =
+      bind (concrete context ty) λ own. reader.number a >>= apply_unary op own
+  computed (binary op ty a b) = do
+    own ← concrete context ty
+    x ← reader.number a
+    reader.number b >>= apply_binary op own x
+  computed (cast from to a) = resized from to a
+  computed (truncating_cast from to a) = resized from to a
+  computed (saturating_cast from to a) = do
+    old ← concrete context from >>= as_int
+    new ← concrete context to >>= as_int
+    bind (reader.number a) λ x. some (Arithmetic.saturating_cast old new x)
+  computed (bit_cast _ _ a) = reader.number a
+  computed (intrinsic name operands) = computed_intrinsic name operands
+  computed _ = none

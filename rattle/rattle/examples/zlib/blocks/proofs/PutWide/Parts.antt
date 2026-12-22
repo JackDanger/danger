@@ -1,0 +1,344 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code finds the parts of sixteen tokens.
+from RattleGenerated.Prelude use ThisTarget
+mod Parts {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_xor
+from Rattle.blocks.crate.proofs.PutWide.Call {𝓁} use
+    At, Call, Kept, Lanes, Reads, answer, body, call
+from Rattle.blocks.crate.proofs.PutWide.Stages use Rest, begins, steps
+from Rattle.blocks.specs.Labels use pairs, parts
+from Rattle.blocks.specs.Wide use first_part, second_part
+from Rattle.common.specs.Lists use at
+from Rattle.lemmas.specs.Base use
+    List, and_mask, ap, bit_and, cond, drop, eq_of_all_below, eqb, length, mod-eq_of_lt, mod-lt,
+    not, pow_pos, refl, some, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.Vectors.Lanes use down, halves
+from RattleAssembly.Calls use Scalar
+from RattleAssembly.Machine use after_label
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lt
+from RattleAssembly.Proofs.Masks use has_bit-with_bits
+from RattleAssembly.Proofs.Running use Contents, job, within
+from RattleAssembly.State use
+    Registers, Size, bits, bytes, joined, lane, size16, size32, size64, size8
+from RattleAssembly.Wide use has_bit, lane_of_two, with_bits
+from native.Bits use bit_and-two-pow, bit_xor-div-two-pow, bit_xor_step, test_bit_def
+
+-- ---- Lanes
+
+mix : (mask a b : ℕ) → ℕ
+mix mask a b = joined size16 32 λ k. cond (has_bit mask k) (lane size16 k b) (lane size16 k a)
+
+mixed : (mask a b : ℕ)
+    → Lanes size16 (mix mask a b) λ k. cond (has_bit mask k) (lane size16 k b) (lane size16 k a)
+unfolding mix
+mixed mask a b k h = lane-joined size16 k 32 _ h ∙ grind_qf (lane-lt size16 k a, lane-lt size16 k b)
+
+abbrev test : (v bit : ℕ) → ℕ
+test v bit = with_bits 32 λ k. not (eqb (bit_and (lane size16 k v) (lane size16 k bit)) 0)
+
+tested : (n v bit : ℕ)
+    → Lanes size16 bit (λ _. 2 ^ n)
+    → (k : ℕ) → k < 32
+    → has_bit (test v bit) k ≡ has_bit (lane size16 k v) n
+tested n v bit is k h =
+    has_bit-with_bits 32 _ k h ∙ rw (is k h, bit_and-two-pow, test_bit_def) (grind_qf (pow_pos n))
+
+flipped : (a b k : ℕ) → bit_xor a b / 2 ^ k % 2 ≡ (a / 2 ^ k % 2 + b / 2 ^ k % 2) % 2
+flipped a b k = rw bit_xor-div-two-pow (omega (bit_xor_step (a / 2 ^ k) (b / 2 ^ k)))
+
+abbrev look : Size → (indices : ℕ) (table : ℕ → ℕ) (from : ℕ) → ℕ
+look size indices table from =
+    let n = 64 / bytes size in
+    joined size n λ k.
+      lane_of_two size (lane size k indices % (2 * n)) (joined size n λ j. table (from + j))
+        (joined size n λ j. table (from + n + j))
+
+looked : (size : Size) (indices : ℕ) (table : ℕ → ℕ)
+    → ((j : ℕ) → table j < 2 ^ bits size)
+    → (from : ℕ)
+    → Lanes size
+        (look size indices table from)
+        λ k. table (from + lane size k indices % (2 * (64 / bytes size)))
+looked size indices table fit from k h =
+    let n = 64 / bytes size in
+    let x = lane size k indices % (2 * n) in
+    let inside : x < 2 * n = mod-lt _ omega in
+    let whole = mod-eq_of_lt (fit (from + x)) in
+    let found : lane_of_two size x (joined size n λ j. table (from + j))
+          (joined size n λ j. table (from + n + j))
+        ≡ table (from + x) =
+      grind_qf (lane-joined size x n λ j. table (from + j),
+        lane-joined size (x - n) n λ j. table (from + n + j)) in
+    lane-joined size k n _ h ∙ ap (λ y. y % 2 ^ bits size) found ∙ whole
+
+-- the halves of a lane of 32 bits
+split : (v k : ℕ)
+    → (lane size16 (2 * k) v ≡ lane size32 k v % 2 ^ 16)
+      × (lane size16 (2 * k + 1) v ≡ lane size32 k v / 2 ^ 16)
+split v k = omega (halves size16 k v refl, lane-lt size16 (2 * k) v)
+
+low_byte : (v j : ℕ) → lane size8 (2 * j) v ≡ lane size16 j v % 256
+low_byte v j = omega (halves size8 j v refl, lane-lt size8 (2 * j) v)
+
+cleared : (v : ℕ) → Lanes size64 v (λ _. 0) → Lanes size16 v λ _. 0
+cleared v none j h =
+    grind_qf (none (j / 4), halves size32 (j / 4) v refl, halves size16 (j / 2) v refl)
+
+abbrev low : (v mask : ℕ) → ℕ
+low v mask = joined size32 16 λ k. bit_and (lane size32 k v) (lane size32 k mask)
+
+apart : (v mask : ℕ) (f g : ℕ → ℕ)
+    → Lanes size32 mask (λ _. 2 ^ 16 - 1)
+    → ((k : ℕ) → k < 16 → (lane size16 (2 * k) v ≡ f k) × (lane size16 (2 * k + 1) v ≡ g k))
+    → Lanes size32 (low v mask) f × Lanes size32 (down size32 16 v 16) g
+apart v mask f g is each =
+    (λ k h. lane-joined size32 k 16 _ h ∙ rw (is k h, and_mask _ 16) (omega (split v k, each k h)),
+      λ k h. lane-joined size32 k 16 _ h ∙ omega (split v k, each k h, lane-lt size32 k v))
+
+mod _ (v odd : ℕ) (is_odd : odd ≡ 0xaaaa_aaaa) where
+  picks : (j : ℕ) → j < 32 → odd / 2 ^ j % 2 ≡ j % 2
+  picks = rw is_odd (eq_of_all_below 32 (λ j. 0xaaaa_aaaa / 2 ^ j % 2) (λ j. j % 2) refl)
+
+  -- the low halves of `a`, and the high halves of v once it is shifted
+  under : (a n k : ℕ)
+      → k < 16
+      → let both = mix odd a (down size32 16 v n) in
+        (lane size16 (2 * k) both ≡ lane size16 (2 * k) a)
+        × (lane size16 (2 * k + 1) both ≡ lane size32 k v / 2 ^ n % 2 ^ 32 / 2 ^ 16)
+  under a n k h =
+      let b = down size32 16 v n in
+      (mixed odd a b _ omega ∙ grind_qf (picks (2 * k)),
+        mixed odd a b _ omega
+          ∙ grind_qf (picks (2 * k + 1), split b k,
+              lane-joined size32 k 16 (λ k. lane size32 k v / 2 ^ n) h))
+
+  mod _ (codes symbols : ℕ → ℕ) (fit : (j : ℕ) → (codes j < 2 ^ 16) × (symbols j < 2 ^ 8))
+      (b6 b7 b8 none : ℕ) (is6 : Lanes size16 b6 λ _. 64) (is7 : Lanes size16 b7 λ _. 128)
+      (is8 : Lanes size16 b8 λ _. 256) (is_none : Lanes size64 none λ _. 0) where
+    abbrev byte : ℕ
+    byte = mix odd v (down size32 16 v 7)
+
+    abbrev symbol : ℕ
+    symbol = mix (test byte b7) (look size8 v symbols 0) (look size8 v symbols 128)
+
+    abbrev index : ℕ
+    index = mix odd symbol (down size32 16 v 8)
+
+    abbrev half : (from : ℕ) → ℕ
+    half from =
+        mix (test byte b6) (look size16 byte codes from) (look size16 byte codes (from + 64))
+
+    abbrev literal : ℕ
+    literal = mix (test byte b7) (half 0) (half 128)
+
+    abbrev code : ℕ
+    code = mix (bit_xor (test byte b8) odd) literal (look size16 index codes 256)
+
+    abbrev extra : ℕ
+    extra = mix (bit_xor (test byte b8) odd) none (look size16 index codes 320)
+
+    finds_literal : Lanes size16 literal λ j. codes (lane size16 j byte % 256)
+    finds_literal j h =
+        rw (mixed _ _ _ j h, mixed _ _ _ j h, mixed _ _ _ j h, tested 6 byte b6 is6 j h,
+            tested 7 byte b7 is7 j h)
+          let l = λ (from : ℕ). looked size16 byte codes (λ j. (fit j).0) from j h in
+            grind_qf only (l 0, l 64, l 128, l 192)
+
+    finds_symbol :
+        (k : ℕ) → k < 16 → lane size16 (2 * k) symbol % 256 ≡ symbols (lane size32 k v % 256)
+    finds_symbol k h =
+        let b = λ (from : ℕ). low_byte (look size8 v symbols from) (2 * k) in
+        let l = λ (from : ℕ). looked size8 v symbols (λ j. (fit j).1) from (2 * (2 * k)) omega in
+        rw (mixed _ _ _ (2 * k) omega, tested 7 byte b7 is7 (2 * k) omega, (under v 7 k h).0)
+          (grind_qf only (b 0, b 128, l 0, l 128, low_byte v (2 * k), split v k))
+
+    finds : (j : ℕ)
+        → j < 32
+        → let x = lane size16 j byte in
+          let y = lane size16 j index % 64 in
+          let is_match = eqb ((x / 256 + j) % 2) 1 in
+          (lane size16 j code ≡ cond is_match (codes (256 + y)) (codes (x % 256)))
+          × (lane size16 j extra ≡ cond is_match (codes (320 + y)) 0)
+    finds j h =
+        let l = λ (from : ℕ). looked size16 index codes (λ j. (fit j).0) from j h in
+        let which : has_bit (bit_xor (test byte b8) odd) j
+            ≡ eqb ((lane size16 j byte / 256 + j) % 2) 1 =
+          grind_qf only (flipped (test byte b8) odd j, picks j h, tested 8 byte b8 is8 j h) in
+        (mixed _ _ _ j h ∙ rw (which, finds_literal j h, l 256),
+          mixed _ _ _ j h ∙ rw (which, cleared none is_none j h, l 320))
+
+    finds_parts : (cs ss : List ℕ)
+        → ((j : ℕ) → (codes j ≡ at cs j) × (symbols j ≡ at ss j))
+        → (k : ℕ) → k < 16
+        → let a = first_part cs ss (lane size32 k v) in
+          let b = second_part cs ss (lane size32 k v) in
+          ((lane size16 (2 * k) code ≡ a.0) × (lane size16 (2 * k + 1) code ≡ b.0))
+          × ((lane size16 (2 * k) extra ≡ a.1) × (lane size16 (2 * k + 1) extra ≡ b.1))
+    unfolding first_part second_part
+    finds_parts cs ss same k h =
+        let t = lane size32 k v in
+        let m = symbols (t % 256) % 64 in
+        let d = t / 2 ^ 24 % 64 in
+        grind_qf only (finds (2 * k) omega, finds (2 * k + 1) omega, finds_symbol k h, split v k,
+          under v 7 k h, under symbol 8 k h, lane-lt size32 k v, same (t % 256), (same (256 + m)).0,
+          (same (320 + m)).0, (same (256 + d)).0, (same (320 + d)).0, (same (t / 2 ^ 23 % 256)).0)
+
+-- ---- The code
+
+abbrev pub HasParts : (it : Call) (i : ℕ) → Registers → Type 0
+HasParts it i s =
+    let t = λ (k : ℕ). at it.tokens (i + k) in
+    Lanes size32 (s.vector 0) t
+    × Lanes size32 (s.vector 2) (λ k. (first_part it.codes it.symbols (t k)).0)
+    × Lanes size32 (s.vector 4) (λ k. (first_part it.codes it.symbols (t k)).1)
+    × Lanes size32 (s.vector 3) (λ k. (second_part it.codes it.symbols (t k)).0)
+    × Lanes size32 (s.vector 5) λ k. (second_part it.codes it.symbols (t k)).1
+
+mod _ (it : Call) (i place word count : ℕ) (c : Contents) (reads : Reads it c)
+    (more : i + 16 ≤ length it.tokens)
+    (next : (s : Registers)
+      → Kept it i place word count s
+      → HasParts it i s
+      → At it pairs s c) where
+  abbrev Left : ℕ → Registers → Type 0
+  Left n s =
+      Rest (job body.code (call it) (some (Scalar.word size64 (answer it).0)) it.entry)
+        (drop n (after_label parts body.code)) s c
+
+  abbrev Same : Registers → Type 0
+  Same = Kept it i place word count
+
+  abbrev v : ℕ
+  v = joined size32 16 λ k. c 0 (i + k)
+
+  fit : (j : ℕ) → (c 1 j < 2 ^ 16) × (c 2 j < 2 ^ 8)
+  fit j = omega (reads j, it.valid j)
+
+  mod _ (s : Registers) (kept : Same s) where
+    abbrev the_byte : ℕ
+    the_byte =
+        byte v _ kept.2.1 (c 1) (c 2) fit _ _ _ _ kept.2.0.0 kept.2.0.1.0 kept.2.0.1.1.0
+          kept.2.0.1.1.1.1.1.1.1.1.1.1.1.0
+
+    abbrev the_index : ℕ
+    the_index =
+        index v _ kept.2.1 (c 1) (c 2) fit _ _ _ _ kept.2.0.0 kept.2.0.1.0 kept.2.0.1.1.0
+          kept.2.0.1.1.1.1.1.1.1.1.1.1.1.0
+
+    abbrev the_literal : ℕ
+    the_literal =
+        literal v _ kept.2.1 (c 1) (c 2) fit _ _ _ _ kept.2.0.0 kept.2.0.1.0 kept.2.0.1.1.0
+          kept.2.0.1.1.1.1.1.1.1.1.1.1.1.0
+
+    abbrev HasByte : Type 0
+    HasByte = (s.vector 0 ≡ v) × (s.vector 1 ≡ the_byte)
+
+    abbrev HasMasks : Type 0
+    HasMasks =
+        (s.mask 2 ≡ test the_byte (s.vector 16))
+        × (s.mask 3 ≡ test the_byte (s.vector 17))
+        × (s.mask 4 ≡ bit_xor (test the_byte (s.vector 18)) (s.mask 1))
+
+  from_literal : (s : Registers) (kept : Same s)
+      → HasByte s kept
+      → HasMasks s kept
+      → (s.vector 6 ≡ the_index s kept) × (s.vector 2 ≡ the_literal s kept)
+      → Left 25 s
+  unfolding mix
+  from_literal s kept bytes masks is =
+      let fits = it.fits in
+      let places = kept.1 in
+      let set = kept.2.0 in
+      let tokens : Lanes size32 v λ k. at it.tokens (i + k) =
+        λ k h. lane-joined size32 k 16 _ h ∙ omega (reads (i + k), it.valid (i + k)) in
+      let found = λ (k : ℕ) (h : k < 16). rw (tokens k h) at (
+        finds_parts v _ kept.2.1 (c 1) (c 2) fit _ _ _ _ kept.2.0.0 kept.2.0.1.0 kept.2.0.1.1.0
+          kept.2.0.1.1.1.1.1.1.1.1.1.1.1.0 it.codes it.symbols (λ j. ((reads j).1, (reads j).2)) k
+          h) in
+      let code = mix (s.mask 4) (s.vector 2) (look size16 (s.vector 6) (c 1) 256) in
+      let extra = mix (s.mask 4) (s.vector 27) (look size16 (s.vector 6) (c 1) 320) in
+      let codes = apart code _ _ _ set.1.1.1.0 λ k h. rw (masks.2, is.0, is.1) (found k h).0 in
+      let extras = apart extra _ _ _ set.1.1.1.0 λ k h. rw (masks.2, is.0) (found k h).1 in
+      record {
+        block = within 1 256 omega (
+            within 1 288 omega (
+              within 1 320 omega (
+                within 1 352 omega
+                  (next _ kept (rw bytes.0 tokens, codes.0, extras.0, codes.1, extras.1)))));
+      }
+
+  from_index : (s : Registers) (kept : Same s)
+      → HasByte s kept
+      → HasMasks s kept
+      → s.vector 6 ≡ the_index s kept
+      → Left 14 s
+  unfolding mix
+  from_index s kept bytes masks is =
+      let fits = it.fits in
+      let places = kept.1 in
+      let half = λ (mask byte from : ℕ).
+        mix mask (look size16 byte (c 1) from) (look size16 byte (c 1) (from + 64)) in
+      steps (
+        within 1 0 omega (
+          steps (
+            within 1 32 omega (
+              steps (
+                within 1 64 omega (
+                  steps (
+                    within 1 96 omega (
+                      steps (
+                        within 1 128 omega (
+                          steps (
+                            within 1 160 omega (
+                              steps (
+                                within 1 192 omega (
+                                  steps (
+                                    within 1 224 omega (
+                                      steps (steps (steps (
+                                        from_literal _ kept bytes masks (is,
+                                          λ j.
+                                            mix (masks.1 j) (half (masks.0 j) (bytes.1 j) 0)
+                                              (half (masks.0 j) (bytes.1 j) 128)))))))))))))))))))))
+
+  from_masks : (s : Registers) (kept : Same s) → HasByte s kept → HasMasks s kept → Left 7 s
+  unfolding mix
+  from_masks s kept bytes masks =
+      let fits = it.fits in
+      let places = kept.1 in
+      let symbol = λ (mask v : ℕ). mix mask (look size8 v (c 2) 0) (look size8 v (c 2) 128) in
+      steps (
+        within 2 0 omega (
+          steps (
+            within 2 64 omega (
+              steps (
+                within 2 128 omega (
+                  steps (
+                    within 2 192 omega (
+                      steps (steps (steps (
+                        from_index _ kept bytes masks λ j.
+                          mix (s.mask 1) (symbol (masks.1 j) (bytes.0 j))
+                            (down size32 16 (bytes.0 j) 8))))))))))))
+
+  from_byte : (s : Registers) (kept : Same s) → HasByte s kept → Left 3 s
+  from_byte s kept bytes = steps (steps (steps (steps (
+        from_masks _ kept bytes (λ j. test (bytes.1 j) (s.vector 16),
+          λ j. test (bytes.1 j) (s.vector 17),
+          λ j. bit_xor (test (bytes.1 j) (s.vector 18)) (s.mask 1))))))
+
+  from_start : (s : Registers) → Same s → Left 0 s
+  unfolding mix
+  from_start s kept =
+      let fits = it.fits in
+      let places = kept.1 in
+      let now = kept.3 in steps (within 0 i omega (steps (steps (from_byte _ kept (refl, refl)))))
+
+pub by_parts : (it : Call) (i place word count : ℕ) (s : Registers) (c : Contents)
+    → Kept it i place word count s
+    → Reads it c
+    → i + 16 ≤ length it.tokens
+    → ((s : Registers) → Kept it i place word count s → HasParts it i s → At it pairs s c)
+    → At it parts s c
+by_parts it i place word count s c kept reads more next =
+    begins (from_start it i place word count c reads more next s kept)

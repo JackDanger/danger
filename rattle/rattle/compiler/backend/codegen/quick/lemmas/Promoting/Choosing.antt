@@ -1,0 +1,539 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The objects that are promoted get their variables.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Cells use IsFew, Peeks, layout_of
+from Rattle.flat.specs.Internal.Marking use
+    AddsCells, AddsFloats, AddsVariables, AddsWord, AreFresh, HasChosen, HasWidth, IsChoosing,
+    IsMarked, IsNoted, IsPromoted, IsValue, access_of, end_of, offset_of, size_of, unused
+from Rattle.flat.specs.Internal.Promoting use
+    HasNames, IsAccess, IsChoice, IsChosen, Matches, choice_of, keeps_whole, table_of
+from Rattle.flat.specs.Lemmas.Readers.Cells.Layout use before_next, has_vector, variable_is_inside
+from Rattle.flat.specs.Open use AddsVariable, unknown
+from Rattle.flat.specs.View use IsCounted, IsNumbered, program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, cells-Cells as Table, promote-Accesses as Accesses,
+    promote-Promoter as Promoter
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use IsShaped, kind_at, op_at
+from Rattle.flat_ir.types use Kind, Op, Room
+from Rattle.flat_rules.specs.Cells use Cells
+from Rattle.flat_rules.specs.Rebuilt use AreCells, Choice, IsInCells, Matters, missing
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLists.Elements use at_below, at_end, at_front, at_set, is_below, or_is
+from native.Bool use eqb, ltb
+from native.List use
+    get_elem?, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same, length, length-append,
+    length-set, set
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The offsets that are added as halves agree with those that are added as words.
+pub offsets_agree : (first second offset : ℕ)
+    → (first < 2 ^ 32) × (second < 2 ^ 32)
+    → (widened first + widened second) % 2 ^ 64 ≡ offset
+    → offset ≤ 256
+    → (first + second) % 2 ^ 32 ≡ offset
+offsets_agree _ _ _ short sum small = grind_qf only (short, sum, small)
+
+-- ## Variables
+
+pub adds_none : (b : Builder) → AddsVariables b b
+adds_none _ = record {
+  keeps = refl;
+  are_more = omega only;
+  fit = λ few. few;
+  same = λ _ _. refl;
+  numbers = λ _. refl;
+}
+
+pub adds_more : {first second third : Builder}
+    → AddsVariables first second
+    → AddsVariables second third
+    → AddsVariables first third
+adds_more early late = record {
+  keeps = late.keeps ∙ rw early.keeps refl;
+  are_more = omega only (early.are_more, late.are_more);
+  fit = λ few. late.fit (early.fit few);
+  same = λ variable inside.
+      late.same variable (omega only (inside, early.are_more)) ∙ early.same variable inside;
+  numbers = λ variable. late.numbers variable ∙ early.numbers variable;
+}
+
+pub adds_one : {old new : Builder} {is_float : Bool} {result : ℕ}
+    → AddsVariable old new is_float result
+    → AddsVariables old new × (length new.variables ≡ length old.variables + 1)
+adds_one {old} {new} {is_float} adds =
+    let longer : length new.variables ≡ length old.variables + 1 =
+      ap length adds.adds ∙ length-append old.variables [ unknown is_float ] in
+    let same = λ (variable : ℕ) (inside : variable < length old.variables).
+      ap (λ list. get_elem? list variable) adds.adds
+      ∙ at_front old.variables [ unknown is_float ] variable inside in
+    (record {
+      keeps = adds.keeps;
+      are_more = omega only longer;
+      fit = λ _. adds.fits;
+      same = same;
+      numbers = λ variable.
+          by_test (ltb variable (length old.variables))
+            (λ inside. rw (same variable (grind_qf only inside)) refl)
+            λ past.
+              let none_before =
+                get_elem?-eq-none old.variables {n = variable} (grind_qf only past) in
+              by_test (eqb variable (length old.variables))
+                (λ equal.
+                  let last : variable ≡ length old.variables = grind_qf only equal in
+                  let there : get_elem? new.variables variable ≡ some (unknown is_float) =
+                    rw (adds.adds, last) (at_end old.variables _) in
+                  rw (there, none_before) refl)
+                λ beyond.
+                  rw
+                    (get_elem?-eq-none new.variables {n = variable}
+                        (grind_qf only (past, beyond, longer)),
+                      none_before)
+                    refl;
+    },
+      longer)
+
+pub adds_float : {old new : Builder} {is_float : Bool} {result : ℕ}
+    → AddsVariable old new is_float result
+    → is_float ≡ true
+    → AddsFloats old new
+adds_float {old} {new} {is_float} adds float variable (late, inside) =
+    let last : variable ≡ length old.variables = omega only (late, inside, (adds_one adds).1) in
+    let there : get_elem? new.variables variable ≡ some (unknown is_float) =
+      rw (adds.adds, last) (at_end old.variables _) in
+    rw there float
+
+pub adds_floats : (first : Builder) {second third : Builder}
+    → AddsVariables second third
+    → AddsFloats first second × AddsFloats second third
+    → AddsFloats first third
+adds_floats _ {second} late (early, more) variable (new, inside) =
+    by_test (ltb variable (length second.variables))
+      (λ before.
+        let was : variable < length second.variables = grind_qf only before in
+        rw (late.same variable was) (early variable (new, was)))
+      λ past. more variable (grind_qf only past, inside)
+
+pub adds_next_word : {first second third : Builder} (halved word : ℕ)
+    → AddsCells first second halved word
+    → AddsWord second third halved word
+    → AddsCells first third halved (word + 1)
+adds_next_word halved word (early, count) (late, more) = (adds_more early late,
+    λ few.
+      let same : word % 32 ≡ word = omega only few in
+      let next : word + 1 ≡ suc word = omega only in
+      rw (next, before_next halved word) (omega only (count (omega only few), rw same at more)))
+
+pub still_numbered : {old new : Builder} → AddsVariables old new → IsNumbered old → IsNumbered new
+still_numbered adds numbered = record {
+  reads_are_few = rw adds.keeps numbered.reads_are_few;
+  reads_are_numbered = λ position is_get.
+      rw adds.numbers
+        (rw adds.keeps (numbered.reads_are_numbered position (rw adds.keeps at is_get)));
+  numbers_fit = λ variable. rw adds.numbers (rw adds.keeps (numbered.numbers_fit variable));
+  numbers_differ = λ first second.
+      rw (adds.numbers first, adds.numbers second)
+        (rw adds.keeps (numbered.numbers_differ first second));
+  loops_are_known = rw adds.keeps numbered.loops_are_known;
+  labels_exist = rw adds.keeps numbered.labels_exist;
+}
+
+-- ## One object after another
+
+mod _ (p q : Promoter) (old b : Builder) (promotes : Bool) (index : ℕ)
+    (has : HasChosen p q old b promotes index) where
+  pub leaves_one : HasChosen p q old b promotes (index + 1)
+  leaves_one =
+      let (same, adds, unchanged, so_far) = has in
+      (same, adds, unchanged,
+        λ fresh.
+          let choosing = so_far fresh in
+          record {
+            all_objects = choosing.all_objects;
+            same = choosing.same;
+            are_few = choosing.are_few;
+            promoted = λ object is_it.
+                let given = choosing.promoted object is_it in
+                record {
+                  is_early = omega only given.is_early;
+                  is_used = given.is_used;
+                  stays = given.stays;
+                  are_new = given.are_new;
+                  exist = given.exist;
+                  are_floats = given.are_floats;
+                };
+            apart = choosing.apart;
+          })
+
+  pub promotes_one : (new : Builder) (it : Accesses) (room : Room)
+      → (get_elem? q.accesses index ≡ some it) × (get_elem? b.objects index ≡ some room)
+      → (it.is_used ≡ true) × (it.escapes ≡ false)
+      → AddsCells b new it.halved ((room.size + 7) / 8)
+      → (keeps_whole it ≡ true → AddsFloats b new)
+      → HasChosen p
+          (record q { accesses = set q.accesses index (record it { first = length b.variables }) })
+          old new true
+          (index + 1)
+  promotes_one new it room (is_it, is_room) (used, stays) (adds, count) floats =
+      let (same_rest, added_before, _, so_far) = has in
+      let entry = record it { first = length b.variables } in
+      let chosen = set q.accesses index entry in
+      let here : access_of chosen index ≡ entry =
+        get_or-set_same q.accesses index entry unused (is_below q.accesses index is_it) in
+      let elsewhere = λ (object : ℕ) (differs : ¬ (index ≡ object)).
+        get_or-set-ne q.accesses index object entry unused differs in
+      let was : access_of q.accesses index ≡ it = or_is q.accesses index unused is_it in
+      let size : size_of old index ≡ room.size =
+        ap (λ (own : Room). own.size)
+          (or_is old.objects index _ (rw added_before.keeps at is_room)) in
+      (rw same_rest refl, adds_more added_before adds, λ never. absurd (cc only never),
+        λ fresh.
+          let choosing = so_far fresh in
+          let noted = rw was at (choosing.same index) in
+          let used_before : (access_of p.accesses index).is_used ≡ true =
+            sym (ap (λ (own : Accesses). own.is_used) noted) ∙ used in
+          let kept_before : (access_of p.accesses index).escapes ≡ false =
+            sym (ap (λ (own : Accesses). own.escapes) noted) ∙ stays in
+          let small : room.size ≤ 256 = elim ((fresh index).2 used_before) [
+            | inl escapes ↦ absurd (cc only (escapes, kept_before))
+            | inr few ↦ rw size at few
+          ] in
+          let added = count (omega only small) in
+          let end : end_of old new p.accesses chosen index ≡ length new.variables =
+            rw (here, size) (sym added) in
+          let older =
+            λ (object : ℕ) (differs : ¬ (index ≡ object))
+                (promoted : IsPromoted old new p.accesses chosen object).
+              choosing.promoted object λ never.
+                promoted (ap (λ (own : Accesses). own.first) (elsewhere object differs) ∙ never) in
+          record {
+            all_objects = length-set q.accesses index entry ∙ choosing.all_objects;
+            same = λ object.
+                by_test (eqb index object)
+                  (λ equal.
+                    let same : index ≡ object = grind_qf only equal in
+                    rw (← same, here)
+                      (ap (λ (own : Accesses). record own { first = entry.first }) noted))
+                  λ differs. rw (elsewhere object (grind_qf only differs)) (choosing.same object);
+            are_few = λ few. adds.fit (choosing.are_few few);
+            promoted = λ object promoted.
+                by_test (eqb index object)
+                  (λ equal.
+                    let same : index ≡ object = grind_qf only equal in
+                    rw (← same) (record {
+                      is_early = omega only;
+                      is_used = used_before;
+                      stays = kept_before;
+                      are_new = rw here added_before.are_more;
+                      exist = omega only end;
+                      are_floats = λ wide variable (late, early).
+                          floats (ap keeps_whole noted ∙ wide) variable
+                            (rw here at late, omega only (early, end));
+                    }))
+                  λ differs.
+                    let apart : ¬ (index ≡ object) = grind_qf only differs in
+                    let given = older object apart promoted in
+                    record {
+                      is_early = omega only given.is_early;
+                      is_used = given.is_used;
+                      stays = given.stays;
+                      are_new = rw (elsewhere object apart) given.are_new;
+                      exist = rw (elsewhere object apart) (omega only (given.exist, adds.are_more));
+                      are_floats = λ wide variable within.
+                          let was = rw (elsewhere object apart) at within in
+                          rw (adds.same variable (omega only (was.1, given.exist)))
+                            (given.are_floats wide variable was);
+                    };
+            apart = λ object later order (first, second).
+                by_test (eqb index object)
+                  (λ equal.
+                    let same : index ≡ object = grind_qf only equal in
+                    let given = older later (omega only (same, order)) second in
+                    absurd (omega only (given.is_early, same, order)))
+                  λ differs.
+                    let apart : ¬ (index ≡ object) = grind_qf only differs in
+                    by_test (eqb index later)
+                      (λ equal.
+                        let same : index ≡ later = grind_qf only equal in
+                        rw (← same, here, elsewhere object apart) (older object apart first).exist)
+                      λ other.
+                        let also : ¬ (index ≡ later) = grind_qf only other in
+                        rw (elsewhere object apart, elsewhere later also)
+                          (choosing.apart object later order (rw (elsewhere object apart) at first,
+                            rw (elsewhere later also) at second));
+          })
+
+-- ## The choice
+
+pub are_fresh : (b : Builder) {marks last_sets : List ℕ} {accesses : List Accesses}
+    → IsMarked b marks accesses last_sets 1
+    → AreFresh b accesses
+are_fresh _ marked object = ((marked.fresh object).0, (marked.fresh object).1, marked.tame object)
+
+mod _ (old new : Builder) {marks last_sets : List ℕ} {noted chosen : List Accesses}
+    (shaped : IsShaped (program_of old)) (counted : IsCounted old)
+    (marked : IsMarked old marks noted last_sets 1) (inside : 0 < length marks)
+    (choosing : IsChoosing old new noted chosen (length noted)) where
+  abbrev values : List ℕ
+  values = set marks 0 0
+
+  abbrev choice : Choice
+  choice = choice_of values chosen old
+
+  abbrev table : (object : ℕ) → Table
+  table object = record {
+    first = (access_of chosen object).first;
+    size = size_of old object;
+    halved = (access_of chosen object).halved;
+    are_vectors = keeps_whole (access_of chosen object);
+  }
+
+  has_table : (object : ℕ) (it : Table)
+      → table_of chosen old.objects object ≡ some it
+      → (table object ≡ it) × IsPromoted old new noted chosen object × (object < length old.objects)
+  has_table object _ found =
+      let (entry, is_entry, rest) = bind_found (get_elem? chosen object) _ found in
+      let (room, is_room, last) = bind_found (get_elem? old.objects object) _ rest in
+      let (promoted, same) = only_if_found (not (eqb entry.first missing)) _ last in
+      let here = or_is chosen object unused is_entry in
+      (ap
+            (λ (own : Accesses). record (table object) {
+              first = own.first;
+              halved = own.halved;
+              are_vectors = keeps_whole own;
+            })
+            here
+          ∙ ap
+              (λ (own : Room). record (table object) {
+                first = entry.first;
+                size = own.size;
+                halved = entry.halved;
+                are_vectors = keeps_whole entry;
+              })
+              (or_is old.objects object _ is_room)
+          ∙ same,
+        λ never. grind_qf only (promoted, never, ap (λ (own : Accesses). own.first) here),
+        is_below old.objects object is_room)
+
+  has_cells : (object : ℕ) (cells : Cells)
+      → choice.cells object ≡ some cells
+      → (layout_of (table object) ≡ cells)
+        × IsPromoted old new noted chosen object
+        × (object < length old.objects)
+  has_cells object cells found =
+      let (it, is_it, last) = bind_found (table_of chosen old.objects object) _ found in
+      let (same, promoted, exists) = has_table object it is_it in
+      (ap layout_of same ∙ some-injective _ cells last, promoted, exists)
+
+  is_few : (object : ℕ) → IsPromoted old new noted chosen object → IsFew (table object)
+  is_few object promoted =
+      let given = choosing.promoted object promoted in
+      let halved = ap (λ (own : Accesses). own.halved) (choosing.same object) in
+      (elim (marked.tame object given.is_used) [
+        | inl escapes ↦ absurd (cc only (escapes, given.stays))
+        | inr small ↦ small
+      ],
+        rw halved (marked.fresh object).1,
+        omega only (given.exist, choosing.are_few (omega only counted.1)))
+
+  are_cells : AreCells (program_of old) choice
+  are_cells = record {
+    fit = λ object cells found.
+        let (same, _, exists) = has_cells object cells found in
+        let (room, is_room) = at_below old.objects object exists in
+        (room, is_room,
+          sym (ap (λ (own : Cells). own.size) same)
+            ∙ ap (λ (own : Room). own.size) (or_is old.objects object _ is_room));
+    are_new = λ object variable cells found read.
+        let (same, promoted, _) = has_cells object cells found in
+        let after = (choosing.promoted object promoted).are_new in
+        let known : variable < length old.variables =
+          by_test (ltb variable (length old.variables)) (λ early. grind_qf only early)
+            λ past. absurd (
+              cc only (
+                rw (get_elem?-eq-none old.variables {n = variable} (grind_qf only past)) at
+                  read)) in
+        inl (omega only (known, after, ap (λ (own : Cells). own.first) same));
+    are_apart = λ object other offset cells others (found, also) within.
+        let (same, promoted, _) = has_cells object cells found in
+        let (same_too, promoted_too, _) = has_cells other others also in
+        let first = ap (λ (own : Cells). own.first) same in
+        let end = ap (λ (own : Cells). own.end) same in
+        let variable = ap (λ (own : Cells). own.variable offset) same_too in
+        let (low, high) =
+          variable_is_inside (table other) offset
+            (omega only (within, ap (λ (own : Cells). own.size) same_too)) in
+        by_test (ltb object other)
+          (λ early.
+            let order =
+              choosing.apart object other (grind_qf only early) (promoted, promoted_too) in
+            inr (inr (omega only (order, low, end, variable))))
+          λ late.
+            by_test (ltb other object)
+              (λ early.
+                let order =
+                  choosing.apart other object (grind_qf only early) (promoted_too, promoted) in
+                inr (inl (omega only (order, high, first, variable))))
+              λ level. inl (grind_qf only (late, level));
+    are_inside = λ object offset cells found within.
+        let (same, _, _) = has_cells object cells found in
+        let (low, high) =
+          subst
+            (λ (own : Cells).
+              offset < own.size
+              → (own.first ≤ own.variable offset) × (own.variable offset < own.end))
+            same
+            (λ small.
+              let (low, high) = variable_is_inside (table object) offset small in (low, high))
+            within in
+        elim [ inl early ↦ omega only (early, low) | inr late ↦ omega only (late, high) ];
+  }
+
+  same_mark : (index : ℕ) → 0 < index → get_or values index 0 ≡ get_or marks index 0
+  same_mark index late = get_or-set-ne marks 0 index 0 0 (omega only late)
+
+  was_marked :
+      (index : ℕ) → (choice.is_used index ≡ true) × (0 < index) → ¬ (get_or marks index 0 ≡ 0)
+  was_marked index (used, late) = grind_qf only (used, same_mark index late)
+
+  is_used : (index : ℕ) → 0 < index → ¬ (get_or marks index 0 ≡ 0) → choice.is_used index ≡ true
+  is_used index late is_marked = grind_qf only (is_marked, same_mark index late)
+
+  matters : (index : ℕ) → IsValue marks index → Matters (program_of old) choice index
+  matters _ (inl any) = inl any
+  matters index (inr value) =
+      by_test (eqb index 0) (λ any. inl (grind_qf only any))
+        λ other.
+          let late : 0 < index = grind_qf only other in
+          inr (is_used index late (omega only value),
+            λ cells (frame, found).
+              let (_, promoted, _) = has_cells _ cells found in
+              let stays = (choosing.promoted _ promoted).stays in
+              cc only (stays, (marked.frames index late (omega only value, frame)).1 value))
+
+  has_names : AddsVariables old new → HasNames (program_of old) chosen new
+  has_names adds = record {
+    labels = λ position label. rw adds.keeps (elim [
+      | inl is_loop ↦
+          let (_, _, found, _) = counted.0.loops_are_known label position is_loop in
+          is_below old.targets label found
+      | inr is_jump ↦ counted.0.labels_exist label position (inr is_jump)
+    ]);
+    cells = λ object it found.
+        let (same, promoted, _) = has_table object it found in
+        rw (← same) (choosing.promoted object promoted).exist;
+    vectors = λ object it found.
+        let (same, promoted, _) = has_table object it found in
+        let noted_so = ap keeps_whole (choosing.same object) in
+        rw (← same)
+          λ wide. (choosing.promoted object promoted).are_floats (grind_qf only (noted_so, wide));
+  }
+
+  pub is_choice : IsChoice (program_of old) choice chosen last_sets
+  is_choice = record {
+    are_cells = are_cells;
+    all_objects = choosing.all_objects ∙ marked.all_objects;
+    are_few = λ object it found.
+        let (same, promoted, _) = has_table object it found in
+        subst IsFew same (is_few object promoted);
+    dropped = λ position (late, within) unmarked.
+        elim (marked.dropped position (late, within)
+          (grind_qf only (unmarked, same_mark position late))) [
+            | inl may ↦ inl may
+            | inr (inl (is_set, unread)) ↦ inr (inl (is_set, grind_qf only unread))
+            | inr (inr frame) ↦ inr (inr frame)
+          ];
+    operands = λ position built.
+        let op = op_at (program_of old) position in
+        let (first, second, last) = marked.operands position built.1 (was_marked position built) in
+        (elim first [
+          | inl value ↦ inl (matters op.a value)
+          | inr ((access, no_index, frame), is_marked, is_noted) ↦
+              by_cells op access no_index frame is_marked is_noted _ refl
+        ],
+          matters op.b second, matters _ last);
+    variables = λ position built. elim [
+      | inl is_get ↦
+          grind_qf only (counted.0.reads_are_numbered position is_get, counted.0.reads_are_few,
+            shaped.is_small.0)
+      | inr is_set ↦
+          grind_qf only (marked.sets position built.1 (was_marked position built, is_set)).0
+    ];
+    frames = λ position it (built, frame) found.
+        let object = (op_at (program_of old) position).c in
+        sym (ap (λ (own : Accesses). own.is_used) (or_is chosen object unused found))
+        ∙ ap (λ (own : Accesses). own.is_used) (choosing.same object)
+        ∙ (marked.frames position built.1 (was_marked position built, frame)).0;
+    last = λ position (built, is_set).
+        (marked.sets position built.1 (was_marked position built, is_set)).1;
+  }
+    where
+      by_cells : (op : Op) (access : IsAccess op)
+          → op.b ≡ 0
+          → kind_at (program_of old) op.a ≡ Kind.Frame
+          → ¬ (get_or marks op.a 0 ≡ 0)
+          → IsNoted old noted op
+          → (found : Option Cells) → choice.cells (op_at (program_of old) op.a).c ≡ found
+          → Matters (program_of old) choice op.a
+            ⊎ (IsAccess op
+                × (cells : Cells) × (offset : ℕ) × IsInCells (program_of old) choice op cells offset
+                × Matches cells offset op)
+      by_cells op _ _ _ is_marked _ none kept =
+          by_test (eqb op.a 0) (λ any. inl (inl (grind_qf only any)))
+            λ other. inl (
+              inr (is_used op.a (grind_qf only other) is_marked,
+                λ _ (_, found). cc only (found, kept)))
+      by_cells op access no_index frame _ is_noted (some cells) found =
+          let (same, promoted, _) = has_cells _ cells found in
+          let given = choosing.promoted _ promoted in
+          let object = (op_at (program_of old) op.a).c in
+          let (within, _, has) : (offset_of old op + op.width ≤ size_of old object)
+              × (size_of old object ≤ 256)
+              × HasWidth (access_of noted object) (offset_of old op) op.width
+                  (Peeks op (offset_of old op)) =
+            elim is_noted [
+              | inl escapes ↦ absurd (cc only (escapes, given.stays))
+              | inr inside ↦ inside
+            ] in
+          let noted_so = ap keeps_whole (choosing.same object) in
+          inr (access, cells, offset_of old op,
+            record {
+              is_promoted = (frame, found);
+              has_no_index = no_index;
+              is_at = refl;
+              is_inside = omega only (within, ap (λ (own : Cells). own.size) same);
+            },
+            λ wide.
+              let are =
+                sym (has_vector (table object) (offset_of old op))
+                ∙ ap (λ (own : Cells). eqb (own.width (offset_of old op)) 16) same
+                ∙ wide in
+              has (grind_qf only (are, noted_so)))
+
+pub is_chosen : (p q : Promoter) (old new : Builder) (promotes : Bool) (marks : List ℕ)
+    → IsMarked old marks p.accesses p.last_sets 1
+    → (0 < length marks) × (p.values ≡ set marks 0 0)
+    → HasChosen p q old new promotes (length p.accesses)
+    → IsShaped (program_of old) × IsCounted old
+    → IsChosen q old new
+is_chosen p _ old new _ marks marked (inside, cleared) (same, adds, _, choosing) (shaped, counted) =
+    record {
+      keeps = adds.keeps;
+      floats = λ variable early. rw (adds.same variable early) refl;
+      same_numbers = adds.numbers;
+      any = rw (same, cleared) (at_set marks 0 0 inside);
+      names =
+          rw same
+            (has_names old new shaped counted marked inside (choosing (are_fresh old marked)) adds);
+      is_choice =
+          rw (same, cleared)
+            (is_choice old new shaped counted marked inside (choosing (are_fresh old marked)));
+    }

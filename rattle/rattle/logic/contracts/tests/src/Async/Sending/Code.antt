@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program, in MIR.
+mod Code {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Async.Executor.Code use spare_context_id
+from RattleContractsTests.Async.Futures.Code use poll_type
+from RattleContractsTests.Async.Library.Code {𝓁} use
+    boxed_id, bump_drop_id, bump_id, bump_poll_id, bump_type, byte, discard_id
+from RattleContractsTests.Queue.Mir.Ids use
+    fn_trait, guard_drop_id, guard_get_id, guard_type, join_id, mutex_lock_id, mutex_new_id,
+    mutex_type
+from RattleLanguage.Syntax use
+    Function, Impl, Term, TypeDefinition, abort, arm, block, call, constant, construct, copy,
+    default_repr, exit, extract, function, generic, impl_term, int, known, load, loop, named_term,
+    non_null, operand, otherwise, return, skip, store, switch, type_term, u32, unit, user_abort,
+    variant_of, with_storage, ◌⨾◌
+from RattleMachineTests.Build use at, generic_fn, over, ◌≔◌
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub slot_type : ℕ
+slot_type = 1107
+
+abbrev pub finisher_id : ℕ
+finisher_id = 1120
+
+abbrev pub canceler_id : ℕ
+canceler_id = 1121
+
+abbrev pub idle_id : ℕ
+idle_id = 1122
+
+abbrev pub take_id : ℕ
+take_id = 1123
+
+-- It names both the closure's function and its impl of `Fn`.
+abbrev pub worker_id : (finishes : Bool) → ℕ
+worker_id finishes = cond finishes finisher_id canceler_id
+
+-- enum Option<T> { None, Some(T) }
+abbrev pub slot_definition : TypeDefinition
+slot_definition = record {
+  generics = over 1 [];
+  variants = [ [], [ generic 0 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- 0 = (), 1 = Poll<()>, 2 = Bump, 3 = Pin<Box<Bump>>, 4 = Option<that>, 5 = Mutex<that>, 6 = its guard, 7 = Bump: Drop
+abbrev pub mailbox_terms : List Term
+mailbox_terms = [ type_term unit, named_term poll_type [ 0 ], named_term bump_type [],
+    type_term non_null, named_term slot_type [ 3 ], named_term mutex_type [ 4 ],
+    named_term guard_type [ 4 ], impl_term bump_drop_id [] ]
+
+-- A closure that is just the mutex that it captures.
+abbrev pub fn_by : (function_id : ℕ) → Impl
+fn_by id = record {
+  trait = fn_trait;
+  generics = over 0 mailbox_terms;
+  parts = [ 5 ];
+  constants = [];
+  methods = [ (id, []) ];
+}
+
+--     mailbox.lock().take().unwrap()
+abbrev pub take : Function
+take =
+    generic_fn (over 0 mailbox_terms) [ non_null ] (generic 3)
+      [ non_null, generic 6, non_null, generic 4, generic 4, generic 3, unit ]
+      λ mailbox guard locked slot taken empty boxed nothing.
+        with_storage guard (generic 6) (
+          call locked (function mutex_lock_id [ known 4, known 7 ]) [ copy mailbox ]
+          ⨾ store (at guard (generic 6)) (copy locked)
+          ⨾ call slot (function guard_get_id [ known 4, known 7 ]) [ copy guard ]
+          ⨾ taken ≔ load (at slot (generic 4))
+          ⨾ empty ≔ construct (generic 4) 0 []
+          ⨾ store (at slot (generic 4)) (copy empty)
+          ⨾ call nothing (function guard_drop_id [ known 4, known 7 ]) [ copy guard ]
+          ⨾ skip)
+        ⨾ boxed ≔ extract (copy taken) 1 0
+        ⨾ return (copy boxed)
+        ⨾ skip
+
+--     || { let mut future = take(mailbox); if FINISHES { while future.poll(cx).is_pending() {} } }
+abbrev pub worker : (finishes : Bool) → Function
+worker finishes =
+    generic_fn (over 0 mailbox_terms) [ non_null ] unit
+      [ generic 3, non_null, generic 1, int u32, unit, non_null ]
+      λ mailbox boxed future polled which nothing cx.
+        call boxed (function take_id []) [ copy mailbox ]
+        ⨾ block (
+            cond finishes
+              (future ≔ operand (copy boxed)
+                ⨾ call cx (function spare_context_id []) []
+                ⨾ loop (
+                    call polled (function bump_poll_id []) [ copy future, copy cx ]
+                    ⨾ which ≔ variant_of (copy polled)
+                    ⨾ switch (copy which) (arm [ 1 ] (exit 1 ⨾ skip) (otherwise skip))
+                    ⨾ skip)
+                ⨾ skip)
+              skip)
+        ⨾ call nothing (function discard_id [ known 2, known 7 ]) [ copy boxed ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+--     let mut out = 0;
+--     let mut future = Box::pin(bump(&mut out));
+--     assert!(future.poll(cx).is_pending());
+--     let mailbox = Mutex::new(Some(future));
+--     join(&worker, &|| ());
+--     out
+abbrev pub sends : (finishes : Bool) → Function
+sends finishes =
+    generic_fn
+      (over 0 (mailbox_terms ++ [ impl_term (worker_id finishes) [], impl_term idle_id [] ])) []
+      byte [ non_null, non_null, generic 2, generic 3, non_null, generic 1, int u32, generic 4,
+        generic 5, unit, byte, non_null ]
+      λ out mailbox made boxed future polled which slot mutex nothing result cx.
+        with_storage out byte (
+          with_storage mailbox (generic 5) (
+            store (at out byte) (constant byte 0)
+            ⨾ call made (function bump_id []) [ copy out ]
+            ⨾ call boxed (function boxed_id [ known 2 ]) [ copy made ]
+            ⨾ future ≔ operand (copy boxed)
+            ⨾ call cx (function spare_context_id []) []
+            ⨾ call polled (function bump_poll_id []) [ copy future, copy cx ]
+            ⨾ which ≔ variant_of (copy polled)
+            ⨾ switch (copy which) (arm [ 1 ] (abort user_abort ⨾ skip) (otherwise skip))
+            ⨾ slot ≔ construct (generic 4) 1 [ copy boxed ]
+            ⨾ call mutex (function mutex_new_id [ known 4, known 7 ]) [ copy slot ]
+            ⨾ store (at mailbox (generic 5)) (copy mutex)
+            ⨾ call nothing
+                (function join_id [ known 5, known 7, known 8, known 5, known 7, known 9 ])
+                [ copy mailbox, copy mailbox ]
+            ⨾ result ≔ load (at out byte)
+            ⨾ return (copy result)
+            ⨾ skip)
+          ⨾ skip)
+        ⨾ skip

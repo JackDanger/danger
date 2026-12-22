@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From one position to the next.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Objects use is_hidden_in
+from Rattle.flat.specs.Internal.Writing.Scan use
+    IsDue, Leaves, Plan, Scans, crossed, plan_of, tenant_at
+from Rattle.flat.specs.Internal.Writing.Turns use AreLined, IsTurn, Pops, key
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Kept use
+    kept_at, kept_class, kept_frame, kept_kind, start_of_value, swept_count, value_is_float,
+    value_needs, variable_is_float, variable_needs
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Steps use ignores_tables
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Tenants use none_lives
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Waiting use
+    others_line_up, pops, start_later, still_wait
+from Rattle.flat.specs.Swept use IsSwept, count, kept, life_at, start_of, swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use allocate-Allocator as Allocator, builder-Builder as Builder
+from Rattle.flat_ir.specs.Program use IsShaped, gives_value, is_frame_of, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLemmas.Proofs.Bits.Sets use eq-zero_iff_no_bits
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLemmas.Proofs.Lists.Parts use take_next-get_or
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLists.Cases use below_or_beyond, same_or_not
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use
+    get_elem?, get_or, get_or-eq_default, get_or-replicate, get_or-set_same, length, length-map,
+    length-replicate, length-set, replicate, set, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+any_more : {A : Type 0} (test : A → Bool) (front : List A) (last : A)
+    → any test (front ++ [ last ]) ≡ any test front || test last
+any_more test [] last = grind_qf only
+any_more test (first ∷ rest) last = grind_qf only (any_more test rest last)
+
+all_same : (count index it : ℕ) → get_or (replicate count it) index it ≡ it
+all_same count index it = elim (below_or_beyond index count) [
+  | inl inside ↦ get_or-replicate it it count inside
+  | inr beyond ↦ get_or-eq_default (replicate count it) it {n = index} (rw length-replicate beyond)
+]
+
+value_is_no_frame :
+    (object : ℕ) (op : Op) → gives_value op.kind ≡ true → is_frame_of object op ≡ false
+value_is_no_frame object op gives = grind_qf only gives
+
+mod _ (b : Builder) (origin : Sweeper) (shaped : IsShaped (swept b origin))
+    (is_swept : IsSwept b origin) where
+  abbrev plan : Plan
+  plan = plan_of b origin
+
+  pub few_ops : count b origin < 2 ^ 31
+  few_ops = rw (swept_count b origin) at shaped.is_small.0
+
+  pub first_is_any : op_at (swept b origin) 0 ≡ record nothing { kind = Kind.Constant; class = 0 }
+  first_is_any = by (swept b origin).ops shaped.starts_with_any
+    where
+      by : (ops : List Op) {op : Op} → get_elem? ops 0 ≡ some op → get_or ops 0 nothing ≡ op
+      by [] never = absurd cc
+      by (_ ∷ _) found = cc
+
+  pub some_ops : 0 < count b origin
+  some_ops = rw (swept_count b origin) at (index_in_bounds _ 0 _ shaped.starts_with_any)
+
+  mentioned_more : (position object : ℕ)
+      → position < count b origin
+      → any (is_frame_of object) (take (position + 1) (swept b origin).ops)
+        ≡ any (is_frame_of object) (take position (swept b origin).ops)
+          || is_frame_of object (op_at (swept b origin) position)
+  mentioned_more position object inside =
+      rw (take_next-get_or (swept b origin).ops position nothing (rw (swept_count b origin) inside))
+        (any_more (is_frame_of object) (take position (swept b origin).ops)
+          (op_at (swept b origin) position))
+
+  pub first_turn : (a : Allocator) (waiting : List ℕ) (soonest : ℕ)
+      → (a.busy ≡ 0)
+        × (a.reloaded ≡ [])
+        × (a.frame_size ≡ origin.stack_slots * 8)
+        × (a.tenants ≡ replicate origin.stack_slots (tenant_at [] 0))
+      → ((a.calls ≡ crossed b origin.calls) × (a.calls_left ≡ length a.calls))
+        × (a.divisions_left ≡ length origin.divisions)
+      → a.offsets ≡ replicate (length b.objects) 0xffffffff
+      → AreLined b origin [] 1 waiting × (length waiting ≡ length origin.assigned + 1)
+      → Pops waiting a.waiting soonest
+      → IsTurn b origin 1 1 soonest origin a
+  first_turn a waiting soonest (idle, none, size, empty) (calls, divisions) unmarked (lined, _)
+        popped =
+      let low = is_swept.has_tables.are_few.1 in
+      record {
+        placed = [];
+        now = 0;
+        is_past = omega only;
+        scan = record {
+          have_started = λ _ never. absurd never;
+          have_homes = λ _ never. absurd never;
+          suit = λ _ never. absurd never;
+          are_apart = λ _ _ never. absurd never;
+          are_held = λ _ never. absurd never;
+          holders = λ it busy. absurd ((eq-zero_iff_no_bits a.busy).0 idle it busy);
+          holders_suit = λ it busy. absurd ((eq-zero_iff_no_bits a.busy).0 idle it busy);
+          hints_stay = λ _ _. refl;
+          are_slots = record {
+            has_tenants = record {
+              count = rw (empty, length-replicate) (omega only size);
+              are_there = λ word. inl (rw (empty, none_lives origin.stack_slots word) refl);
+              are_last = λ life has. absurd (has (is_swept.has_no_slots life));
+            };
+            size_fits = (omega only (size, low), omega only (size, low));
+            inside = λ life has. absurd (has (is_swept.has_no_slots life));
+            differ = λ life _ has. absurd (has (is_swept.has_no_slots life));
+            are_needed = λ life _. is_swept.has_no_slots life;
+            are_wide = λ life has. absurd (has (is_swept.has_no_slots life));
+          };
+          reloads_ascend = rw none tt;
+          are_reloads = λ it is. absurd (rw none at is);
+          calls_gone = (rw calls.0,
+              λ index from inside.
+                absurd (omega only (rw calls.0 at calls.1, from, rw length-map at inside)));
+          divisions_gone = λ index from inside. absurd (omega only (divisions, from, inside));
+        };
+        values = λ life early needed.
+            let first : life ≡ 0 = omega only early in
+            absurd (
+              grind_qf only (rw first at needed, value_needs b origin 0 some_ops,
+                ap (λ (op : Op). op.kind) first_is_any));
+        variables = pops b origin a.waiting soonest lined popped;
+        marks = (rw (unmarked, length-replicate),
+            λ object.
+              let hidden : get_or a.offsets object 0xffffffff ≡ 0xffffffff =
+                rw unmarked (all_same (length b.objects) object 0xffffffff) in
+              let more = mentioned_more 0 object some_ops in rw (hidden, more, first_is_any));
+      }
+
+  mod _ {position from soonest : ℕ} {s : Sweeper} {a : Allocator}
+      (turn : IsTurn b origin position from soonest s a) (inside : position < count b origin) where
+    mod _ (number : ℕ) (below : number < length origin.assigned)
+        (is : soonest ≡ key b origin number)
+        (starts : start_of b origin (count b origin + number) ≡ from) (here : from ≡ position) where
+      pub variable_is_due :
+          IsDue plan (count b origin + number) position ((swept b origin).is_float number)
+      variable_is_due = record {
+        is_needed = variable_needs b origin number ∙ grind_qf only (starts, here, inside);
+        starts = starts ∙ here;
+        kind = variable_is_float b origin number;
+      }
+
+      pub variable_turn : (new_s : Sweeper) (new : Allocator) (waiting : List ℕ) (next : ℕ)
+          → Leaves a new 32
+          → Scans plan ((count b origin + number) ∷ turn.placed) position new_s new
+          → Pops new.waiting waiting next
+          → IsTurn b origin position from next new_s (record new { waiting = waiting })
+      variable_turn new_s new waiting next leaves scan popped =
+          let few = is_swept.has_tables.are_few.0 in
+          let early : from < 2 ^ 31 = omega only (here, inside, few_ops) in
+          record {
+            placed = (count b origin + number) ∷ turn.placed;
+            now = position;
+            is_past = omega only;
+            scan = ignores_tables plan _ position scan new.offsets waiting;
+            values = λ life early needed. inr (turn.values life early needed);
+            variables =
+                pops b origin waiting next
+                  (others_line_up b origin turn.variables few early number below is)
+                  (rw leaves.waiting at popped);
+            marks = rw leaves.offsets turn.marks;
+          }
+
+    pub variables_are_done :
+        from ≡ position
+        → ¬ (soonest / 2 ^ 32 ≡ position)
+        → IsTurn b origin position (from + 1) soonest s a
+    variables_are_done here other = record {
+      placed = turn.placed;
+      now = turn.now;
+      is_past = turn.is_past;
+      scan = turn.scan;
+      values = turn.values;
+      variables =
+          start_later b origin turn.variables is_swept.has_tables.are_few.0
+            (omega only (here, inside, few_ops)) (rw here other);
+      marks = turn.marks;
+    }
+
+    abbrev op : Op
+    op = op_at (program_of b) position
+
+    abbrev kept_op : Op
+    kept_op = op_at (swept b origin) position
+
+    one_more_value : (placed : List ℕ)
+        → ((life : ℕ) → IsIn life turn.placed → IsIn life placed)
+        → (plan.needs_home position ≡ true → IsIn position placed)
+        → (life : ℕ) → life < position + 1
+        → plan.needs_home life ≡ true
+        → IsIn life placed
+    one_more_value placed more here life early needed = elim (same_or_not life position) [
+      | inl same ↦ rw same (here (rw same at needed))
+      | inr other ↦ more life (turn.values life (omega only (early, other)) needed)
+    ]
+
+    needs_nothing : (offsets : List ℕ)
+        → plan.needs_home position ≡ false
+        → length offsets ≡ length a.offsets
+        → ((object : ℕ)
+            → is_hidden_in offsets object
+              ≡ is_hidden_in a.offsets object && not (is_frame_of object kept_op))
+        → IsTurn b origin (position + 1) from soonest s (record a { offsets = offsets })
+    needs_nothing offsets unneeded as_long marked = record {
+      placed = turn.placed;
+      now = turn.now;
+      is_past = omega only turn.is_past;
+      scan = ignores_tables plan _ _ turn.scan offsets a.waiting;
+      values = one_more_value turn.placed (λ _ is. is) λ needed. absurd cc;
+      variables = turn.variables;
+      marks = (as_long ∙ turn.marks.0,
+          λ object.
+            grind_qf only
+              (marked object, turn.marks.1 object, mentioned_more position object inside));
+    }
+
+    skips :
+        plan.needs_home position ≡ false
+        → ((object : ℕ) → is_frame_of object kept_op ≡ false)
+        → IsTurn b origin (position + 1) from soonest s a
+    skips unneeded no_frame =
+        needs_nothing a.offsets unneeded refl λ object. grind_qf only (no_frame object)
+
+    frame_here : (object : ℕ)
+        → is_frame_of object kept_op
+          ≡ ltb position (life_at b origin position).end && is_frame_of object op
+    frame_here object =
+        rw (kept_at b origin position inside) (kept_frame b origin position object op)
+
+    pub skips_unused :
+        (life_at b origin position).end ≤ position → IsTurn b origin (position + 1) from soonest s a
+    skips_unused ended =
+        skips (grind_qf only (value_needs b origin position inside, ended))
+          λ object. grind_qf only (frame_here object, ended)
+
+    pub skips_shared :
+        ¬ ((life_at b origin position).shared ≡ 0) → IsTurn b origin (position + 1) from soonest s a
+    skips_shared shares =
+        skips (grind_qf only (value_needs b origin position inside, shares)) λ object.
+          elim (is_swept.has_tables.only_values_share position) [
+            | inl alone ↦ absurd (shares alone)
+            | inr (gives, _) ↦ value_is_no_frame object kept_op gives
+          ]
+
+    static_needs_nothing : gives_value op.kind ≡ false → plan.needs_home position ≡ false
+    static_needs_nothing static =
+        let kind =
+          kept_kind b origin position op kept_op.kind
+            (ap (λ (it : Op). it.kind) (sym (kept_at b origin position inside))) in
+        let none : gives_value kept_op.kind ≡ false = by kept_op.kind kind in
+        grind_qf only (value_needs b origin position inside, none)
+      where
+        by : (kind : Kind) → (¬ (kind ≡ Kind.Nothing) → op.kind ≡ kind) → gives_value kind ≡ false
+        by Kind.Nothing _ = refl
+        by _ same = ap gives_value (sym (same cc)) ∙ static
+
+    pub skips_constant : op.kind ≡ Kind.Constant → IsTurn b origin (position + 1) from soonest s a
+    skips_constant constant = skips (static_needs_nothing (rw constant)) λ object.
+        let none : is_frame_of object op ≡ false = rw constant in
+        grind_qf only (frame_here object, none)
+
+    pub marks_frame :
+        op.kind ≡ Kind.Frame
+        → position < (life_at b origin position).end
+        → IsTurn b origin
+            (position + 1)
+            from soonest s
+            (record a { offsets = set a.offsets op.c 0 })
+    marks_frame frame used =
+        let stays : kept_op ≡ record op { x = 0 } =
+          rw (kept_at b origin position inside, kept, frame, ltb_of_lt _ _ used) in
+        let exists = shaped.frames_exist position (rw stays frame) in
+        let within : op.c < length a.offsets = rw turn.marks.0 (rw stays at exists) in
+        needs_nothing _ (static_needs_nothing (rw frame)) (length-set a.offsets op.c 0) λ object.
+          let is : is_frame_of object op ≡ eqb op.c object = rw frame in
+          elim (same_or_not object op.c) [
+            | inl same ↦ grind_qf only (frame_here object, is, used, same,
+                get_or-set_same a.offsets op.c 0 0xffffffff within)
+            | inr other ↦ grind_qf only (frame_here object, is, other,
+                get_or-set_other a.offsets op.c object 0 0xffffffff other)
+          ]
+
+    mod _ (used : position < (life_at b origin position).end)
+        (alone : (life_at b origin position).shared ≡ 0)
+        (computed : ¬ (op.kind ≡ Kind.Constant) × ¬ (op.kind ≡ Kind.Frame)) where
+      gives : gives_value kept_op.kind ≡ true
+      gives =
+          let kind = λ (it : Kind) (same : kept_op.kind ≡ it).
+            kept_kind b origin position op it (rw (kept_at b origin position inside) at same) in
+          elim (is_swept.only_values_last position inside used) [
+            | inl is ↦ is
+            | inr (inl constant) ↦ absurd (computed.0 (kind Kind.Constant constant cc))
+            | inr (inr frame) ↦ absurd (computed.1 (kind Kind.Frame frame cc))
+          ]
+
+      pub value_is_due : IsDue plan position position (eqb op.class 16)
+      value_is_due =
+          let here = kept_at b origin position inside in
+          record {
+            is_needed = grind_qf only (value_needs b origin position inside, gives, used, alone);
+            starts = start_of_value b origin position inside;
+            kind =
+                value_is_float b origin position inside
+                ∙ rw (here, kept_class b origin position op (rw here at gives));
+          }
+
+      pub value_turn : (new_s : Sweeper) (new : Allocator)
+          → Leaves a new 32
+          → Scans plan (position ∷ turn.placed) position new_s new
+          → IsTurn b origin (position + 1) from soonest new_s new
+      value_turn new_s new leaves scan = record {
+        placed = position ∷ turn.placed;
+        now = position;
+        is_past = omega only;
+        scan = scan;
+        values = one_more_value (position ∷ turn.placed) (λ _ is. inr is) λ _. inl refl;
+        variables = rw leaves.waiting (still_wait b origin turn.variables position);
+        marks = rw leaves.offsets (turn.marks.0,
+            λ object. grind_qf only (turn.marks.1 object, mentioned_more position object inside,
+              value_is_no_frame object kept_op gives));
+      }

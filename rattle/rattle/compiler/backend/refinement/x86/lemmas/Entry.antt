@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that enter the kernel.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, GetsTo, Host, IsAllowed, IsOrdinary, KeepsControl, MayResume, Progress, Registers,
+    control_state, has_byte, is_kernel_entry, registers_of
+from Rattle.x86_processor.specs.Lemmas.Attempt use
+    environment, granted, is_usual, space_of, stays_on_track
+from Rattle.x86_processor.specs.Lemmas.Breakpoint use Goes, breaks, is_harmless
+from Rattle.x86_processor.specs.Lemmas.Rows use AsksOnce, at_start, keeps_asking_once
+from Rattle.x86_processor.specs.Lemmas.SystemCall use IsSystemCall, system_call
+from Rattle.x86_processor.specs.Lemmas.Text use
+    HasInstruction, IsTrapFault, entry_instruction, trap_byte
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleX86Execution.Environment use
+    CanEnter, Environment, IsPaging, OnlyPages, SavingWp, context_of as env
+from RattleX86Execution.Proofs.Rules use CanEnter-general, Wp-Yields, Wp-regs, Wp-when
+from RattleX86Execution.Proofs.Saving use SavingWp-bind, SavingWp_of_Wp
+from RattleX86Execution.Trees use saving_wp
+from RattleX86Execution.User use IsUserState
+from RattleX86Instructions.Atomicity use OnlyAsks, at_most_once
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Proofs.Atomicity use at_most_once-instructionCycle
+from RattleX86Instructions.Proofs.Checks use Yields-checkEndbranch
+from RattleX86Instructions.Proofs.Cycle use SavingWp-instructionCycle, saving_wp-run
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+use X86.Cycle
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use ExecUnit, Instr-unit
+use X86.Insn.General.Move
+use X86.Insn.Instr
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+use X86.Sem.Sem
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs, UserRegs, eqGpr
+use X86.State.Segment
+use X86.Syntax.General
+from X86.Syntax.General use FarInstr
+from X86.Syntax.Instr use Instr
+from X86User.Machine.Entry use clobber, clobberSegment, nullDataSegments
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub clobber_is_harmless : (u : UserRegs) (junk : Bits 896)
+    → IsOrdinary u
+    → IsOrdinary (clobber u junk)
+      × ((resumes : Bool) → MayResume resumes u → MayResume resumes (clobber u junk))
+unfolding clobber clobberSegment nullDataSegments Segment.readable Segment.isCode
+clobber_is_harmless _ _ ordinary = (assumption ordinary, λ _ may set. rw (may set) refl)
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt host image rights cpu) where
+  abbrev pub has_opcode : (second : ℕ) → Bool
+  has_opcode = has_byte image (toNat cpu.registers.rip + 1)
+
+  abbrev pub IsEntering : (saved : Regs) → Prog Regs → Type 0
+  IsEntering saved (Prog.ret r) =
+      (saved ≡ attempt.start) × (has_opcode 0x05 ≡ true) × IsSystemCall attempt.start r
+  IsEntering saved (Prog.exit (Exit.raise fault)) =
+      (saved ≡ attempt.start)
+      × (IsAllowed attempt (Prog.exit (Exit.raise fault))
+          ⊎ ((is_panic : Bool) × IsTrapFault is_panic fault
+              × (has_opcode (trap_byte is_panic) ≡ true)))
+  IsEntering _ (Prog.exit _) = ⊥
+  IsEntering saved (Prog.ask request next) =
+      KeepsControl attempt saved
+      × IsAllowed attempt (Prog.ask request next)
+      × (is_harmless request ≡ true)
+
+  abbrev own_environment : Environment
+  own_environment = environment attempt (λ _. attempt.may_page ≡ true) λ _. ⊥
+
+  abbrev usual : IsUserState attempt.start
+  usual = is_usual attempt.start attempt.is_ordinary.1 attempt.is_ordinary.0 attempt.is_ordinary.2
+
+  abbrev rip : ℕ
+  rip = toNat cpu.registers.rip
+
+  runs_system_call : (next : Bits 64)
+      → toNat next ≡ rip + 2
+      → (P : Prog (Unit {0} × Regs) → Type 0)
+      → ((r : Regs)
+          → r.systemFlags.tf ≡ false
+          → IsSystemCall attempt.start r
+          → P (Prog.ret (tt, r)))
+      → P (
+          Instr.exec
+            (Instr.far General.FarInstr.syscall)
+            (env own_environment)
+            (after_fetch attempt.start next))
+  runs_system_call next is_next P holds =
+      let (r, no_trap, is_call, runs) =
+        system_call host.config (host.config.cfg.cpu attempt.core) attempt.start next
+          attempt.is_ordinary
+          (is_next ∙ ap (λ (it : Registers). toNat it.rip + 2) (sym attempt.has_registers)) in
+      subst⁻¹ P runs (holds r no_trap is_call)
+
+  abbrev Faults : Exception → Regs → Contents → Type 0
+  Faults fault saved _ = IsEntering saved (Prog.exit (Exit.raise fault))
+
+  abbrev Retires : Regs → Regs → Contents → Type 0
+  Retires r saved _ = IsEntering saved (Prog.ret r)
+
+  is_paging : (fault : Exception) (contents : Contents)
+      → IsPaging own_environment contents fault
+      → Faults fault attempt.start contents
+  is_paging _ _ (IsPaging.paged_out {kind} may paged) =
+      (refl, inl (granted attempt kind _ may, paged))
+
+  stops : OnlyPages own_environment Faults attempt.start
+  stops = (λ _ never. never, is_paging)
+
+  is_entering : (rest : Prog Regs) (saved : Regs) (contents : Contents) (has_accessed : Bool)
+      → KeepsControl attempt saved
+      → saving_wp (space_of attempt λ _. ⊥) Faults Retires rest saved contents
+      → AsksOnce attempt (λ _. ⊥) false rest has_accessed
+      → IsEntering saved rest
+  is_entering (Prog.ret _) _ _ _ _ holds _ = holds
+  is_entering (Prog.exit (Exit.raise _)) _ _ _ _ holds _ = holds
+  is_entering (Prog.exit _) _ _ _ _ never _ = never
+  is_entering (Prog.ask (Req.translate _ _) _) _ _ _ kept holds _ = (kept, inl holds.0, refl)
+  is_entering (Prog.ask (Req.fetch _) _) _ _ _ kept holds _ = (kept, holds.0, refl)
+  is_entering (Prog.ask _ _) _ _ _ _ _ asks = absurd asks.1
+
+  mod _ {instruction : Instr} (code : HasInstruction host image rip instruction (rip + 2))
+      (is_general : Instr-unit instruction ≡ ExecUnit.general)
+      (asks_nothing : (next : Bits 64)
+        → toNat next ≡ rip + 2
+        → OnlyAsks own_environment
+            (λ _. ⊥)
+            false attempt.contents instruction
+            (after_fetch attempt.start next))
+      (ends_well : (next : Bits 64)
+        → toNat next ≡ rip + 2
+        → SavingWp own_environment Faults
+            (Instr.exec instruction)
+            attempt.start
+            (after_fetch attempt.start next)
+            attempt.contents
+            λ _ saved r contents. (r.systemFlags.tf ≡ false) × Retires r saved contents) where
+    enters_by : (now : Progress) → GetsTo attempt now → IsEntering now.saved now.rest
+    unfolding Instr.run Instr.dispatch
+    enters_by now gets =
+        let is_at = at_start attempt (λ _. attempt.may_page ≡ true) (λ _. ⊥) refl code in
+        let runs : SavingWp own_environment Faults Cycle.instructionCycle attempt.start
+            attempt.start attempt.contents λ _ saved r. Retires r saved =
+          SavingWp-instructionCycle {env = own_environment} usual (record { out = λ paged. paged })
+            is_at stops
+            λ next is_next.
+              let dispatches = λ (_ : Unit {0}).
+                SavingWp-bind {first = ExecUnit.enter (Instr-unit instruction)}
+                  {second = λ _. Instr.exec instruction}
+                  (SavingWp_of_Wp stops (
+                    subst⁻¹
+                      (CanEnter own_environment (after_fetch attempt.start next) attempt.contents)
+                      is_general CanEnter-general
+                      (λ _ r contents.
+                        SavingWp own_environment Faults (Instr.exec instruction) attempt.start r
+                          contents
+                          λ _ saved r contents.
+                            (r.systemFlags.tf ≡ false) × Retires r saved contents)
+                      (ends_well next is_next))) in
+              SavingWp-bind (
+                SavingWp_of_Wp stops (
+                  Wp-regs (SavingWp-bind (
+                    SavingWp_of_Wp stops (
+                      Wp-when _ (λ _. Wp-Yields (Yields-checkEndbranch usual) (dispatches tt))
+                        λ _. dispatches tt))))) in
+        let on_track =
+          stays_on_track attempt (λ _. ⊥) Faults Retires (refl, saving_wp-run {Then = Retires} runs)
+            now gets in
+        is_entering now.rest now.saved now.contents now.has_accessed on_track.0 on_track.1 (
+          keeps_asking_once attempt (λ _. ⊥) false (λ _ never. absurd never)
+            (at_most_once-instructionCycle (λ _. ⊥) false is_general is_at asks_nothing) now gets)
+
+  is_breaking :
+      has_opcode (trap_byte false) ≡ true
+      → (saved : Regs) (rest : Prog Regs) → saved ≡ attempt.start
+      → Goes attempt (λ _. ⊥) rest
+      → IsEntering saved rest
+  is_breaking _ _ (Prog.exit (Exit.raise _)) is_saved (inl paging) = (is_saved, inl paging)
+  is_breaking opcode _ (Prog.exit (Exit.raise _)) is_saved (inr at_gate) =
+      (is_saved, inr (false, at_gate, opcode))
+  is_breaking _ _ (Prog.ask _ next) is_saved goes = (ap control_state is_saved, goes.1 next, goes.0)
+  is_breaking _ _ _ _ never = absurd never
+
+  -- Such an instruction fetches itself, and touches nothing else.
+  pub enters :
+      is_kernel_entry image (toNat cpu.registers.rip) ≡ true
+      → (now : Progress) → GetsTo attempt now
+      → IsEntering now.saved now.rest
+  unfolding Instr-unit Sem.raise Sem.lift Prog.bind
+  enters is_entry = elim (entry_instruction host image rip is_entry) [
+    | inl (opcode, code) ↦
+        enters_by code refl
+          (λ next is_next Then holds. record {
+            out =
+                runs_system_call next is_next
+                  (λ rest.
+                    at_most_once (space_of attempt λ _. ⊥) (λ _. ⊥) attempt.contents
+                      (λ it touched. Then it.0 it.1 touched) rest false)
+                  λ r no_trap _. holds r no_trap;
+          })
+          λ next is_next. record {
+            out =
+                runs_system_call next is_next
+                  (λ rest.
+                    saving_wp (space_of attempt λ _. ⊥) Faults
+                      (λ it saved contents.
+                        (it.1.systemFlags.tf ≡ false) × Retires it.1 saved contents)
+                      rest attempt.start attempt.contents)
+                  λ r no_trap is_call. (no_trap, (refl, opcode, is_call));
+          }
+    | inr (true, opcode, code) ↦
+        enters_by code refl (λ _ _ _ _. unfold Instr.exec Move.run in record { out = refl })
+          λ _ _. unfold Instr.exec Move.run in record { out = (refl, inr (true, refl, opcode)) }
+    | inr (false, opcode, code) ↦ λ now gets.
+        let (is_saved, _, goes) = breaks attempt (at_start attempt _ _ refl code) now gets in
+        is_breaking opcode now.saved now.rest is_saved goes
+  ]

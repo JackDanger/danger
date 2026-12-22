@@ -1,0 +1,359 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread keeps off the pages in the window of another's call.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.linux.specs.Lemmas.Follows.Buffers use waits_on_word
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never
+from Rattle.linux.specs.Lemmas.Follows.Follows use Folds, Guards, Stay
+from Rattle.linux.specs.Lemmas.Follows.Frame use
+    all_sound, all_unfiltered, all_waiters, has_bytes, space_has_pages
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use InWindow, in_window
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    AllSound, InKernel, InUser, IsInside, IsThread, Purpose, RealThread, Returning, StaysSound,
+    Tied, guarded_is_steady, paging, working as at_work
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Scene, Sees, Setup, host_of, linux_of, one_seat, pages_in, processor_of
+from Rattle.linux.specs.Lemmas.Follows.UserSteps use at_clock, in_user_now
+from Rattle.linux.specs.NewMemory use
+    AreOutside, Avoids, BufferAvoids, InstructionAvoids, PeekAvoids
+from Rattle.x86_processor.specs.Instruction use
+    IsAllowed, IsGranted, ReadsGate, Registers, grants, registers_with
+from Rattle.x86_processor.specs.Lemmas.Entry use IsEntering, enters
+from Rattle.x86_processor.specs.Lemmas.Fetching use IsFetching
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    HasRights, granted_has_right, granted_is_readable, granted_place
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    HasStablePages, alone_has_rights, attempt_is_safe, code_has_rights, granted_lets_read,
+    same_write_rights
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InAttempt, InUserMode, after_last_access, code_only, in_entry, in_instruction, is_between
+from RattleFunction.Processor use Cpu, Processor, Rights
+from RattleLanguage.Bytes use Range, in_range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use claims_stack, discards, maps, remaps, whole_pages
+from RattleThreads.Machine use Task, absent, in_kernel, is_new, working
+from RattleThreads.Runs use IsDelivered, is_pinned, is_waiting_on, service_of
+from X86.Base.Address use Loc
+from X86.Base.Bits use Bits, toNat
+from X86.Init use ◌∈◌
+from X86.Machine.Memory use Memory, RmwKind, StoreKind
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Basics use by_cases
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs, UserRegs
+from X86.State.Translation use Access, AccessKind
+from X86User.Linux.Kernel use pageFault
+from X86User.Linux.Mm.Stack use growingStack, stillHeld, unreachedBuffers
+from X86User.Linux.Mm.Touch use touchingBuffers
+from X86User.Linux.Monad use M, forM, when
+from X86User.Machine.AddressSpace use Buffer, Buffer-forStore, Buffer-word32
+from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
+from X86User.Machine.KernelOps use get, getModifyState, request
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelReq, KernelReq-ranges, ask
+from X86User.Machine.UserConfig use idtBase
+from X86User.Machine.UserMachine use Pin, Pins, Thread, Threads-get
+from X86User.Proofs.Basics use mem_singleton
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} where
+  window_cases : (task : Task processor) (address : ℕ)
+      → in_window task address ≡ true
+      → (is_new task address ≡ true)
+        ⊎ ((probe : ℕ) × (service_of task ≡ claims_stack probe))
+        ⊎ ((registers : processor.Registers) × (part : Range) × (task ≡ in_kernel registers
+                (discards part)
+                working)
+            × (in_range (whole_pages part) address ≡ true))
+  window_cases (in_kernel registers (discards part) working) _ inside =
+      inr (inr (registers, part, refl, inside))
+  window_cases (in_kernel _ (claims_stack probe) _) _ _ = inr (inl (probe, refl))
+  window_cases (in_kernel _ (maps _) _) _ inside = inl inside
+  window_cases (in_kernel _ (remaps _ _) _) _ inside = inl inside
+  window_cases _ _ never = absurd (false≢true never)
+
+  user_is_there : (task : Task processor) (address : ℕ)
+      → is_pinned task address || is_waiting_on task address ≡ true
+      → task ≢ absent
+  user_is_there _ address uses gone =
+      false≢true
+        (sym (ap (λ task. is_pinned task address || is_waiting_on task address) gone) ∙ uses)
+
+gate_is_high : (address : Bits 64) (access : Access)
+    → ReadsGate address access
+    → ¬ (toNat address / 4096 + 1 < 2 ^ 35)
+unfolding readsBreakpointGate inBreakpointGate idtBase
+gate_is_high address _ reads is_low = grind_qf only (reads.0, is_low)
+
+mod _ {setup : Setup} {now : Scene setup} (scene : IsScene now) (sound : AllSound now)
+    {other page : ℕ} (window : InWindow setup.loading now.seats now.process.tasks other page)
+    {id : ThreadId} (differ : window.0 ≢ id) where
+  abbrev IsOutside : (address : ℕ) → Type 0
+  IsOutside address = ¬ (address / 4096 ≡ page)
+
+  loaded_is_outside : (address : ℕ) → setup.loading.is_loaded address ≡ true → IsOutside address
+  loaded_is_outside address loaded inside = false≢true (sym (window.3 address inside).0 ∙ loaded)
+
+  -- What a task may use is in no other task's window.
+  used_is_outside : (address : ℕ)
+      → now.process.tasks id ≢ absent
+      → (pages_in now).is_present address ≡ true
+      → IsDelivered (host_of setup) now.process id address
+      → IsOutside address
+  used_is_outside address is_there present delivered inside =
+      let owner = window.0 in
+      elim (window_cases (now.process.tasks owner) address (window.3 address inside).2) [
+        | inl new ↦ differ (delivered owner new)
+        | inr (inl (probe, claims)) ↦ elim ((sound owner).claims_alone probe id claims) [
+          | inl same ↦ differ (sym same)
+          | inr gone ↦ is_there gone
+        ]
+        | inr (inr (registers, part, discarding, within)) ↦
+            let leaving = (sound owner).still_leaving registers part address discarding within in
+            false≢true (sym (scene.leaving.each address leaving).0 ∙ present)
+      ]
+
+  -- ## In user mode
+
+  mod _ {rights : Rights} {last : Cpu Registers} {current : ℕ → ℕ} {saved : Regs}
+      {may_page has_accessed : Bool} (fits : HasRights (pages_in now) rights)
+      (outside : (address : ℕ)
+        → grants setup.loading.image rights AccessKind.read address ≡ true
+        → IsOutside address) where
+    abbrev Within : Prog Regs → Type 0
+    Within rest =
+        InAttempt setup.chip setup.loading.image (pages_in now).frame_of rights last current saved
+          may_page rest has_accessed
+
+    granted_is_outside : {rest : Prog Regs} (inside : Within rest) (kind : AccessKind) (loc : Loc)
+        → IsGranted inside.attempt kind loc
+        → AreOutside ((linux_of setup).space now.kernel) page kind loc
+    granted_is_outside inside kind loc allowed place listed =
+        let pages = space_has_pages scene in
+        let (address, placed, may) =
+          granted_place pages.are_valid fits inside kind loc allowed place listed in
+        (address,
+          pages.looks_up kind address (granted_has_right fits kind address may) ∙ ap some placed,
+          outside address (granted_is_readable setup.loading.image rights kind address may))
+
+    allowed_avoids : (rest : Prog Regs) (inside : Within rest)
+        → IsAllowed inside.attempt rest
+        → InstructionAvoids ((linux_of setup).space now.kernel) page rest
+    allowed_avoids (Prog.exit (Exit.raise (Exception.pageFault address access _))) _ allowed =
+        outside (toNat address)
+          (granted_is_readable setup.loading.image rights access.kind (toNat address) allowed.0)
+    allowed_avoids (Prog.ask (Req.translate address access) _) _ (inl allowed) =
+        outside (toNat address)
+          (granted_is_readable setup.loading.image rights access.kind (toNat address) allowed.2.1)
+    allowed_avoids (Prog.ask (Req.translate address access) _) _ (inr at_gate) =
+        λ same. gate_is_high address access at_gate (omega only (same, window.2))
+    allowed_avoids (Prog.ask (Req.fetch loc) _) inside allowed =
+        granted_is_outside inside AccessKind.execute loc allowed
+    allowed_avoids (Prog.ask (Req.load loc) _) inside allowed =
+        granted_is_outside inside AccessKind.read loc allowed
+    allowed_avoids (Prog.ask (Req.store StoreKind.nonTemporal _) _) _ never = absurd never
+    allowed_avoids (Prog.ask (Req.store _ _) _) inside allowed =
+        granted_is_outside inside AccessKind.write _ allowed
+    allowed_avoids (Prog.ask (Req.rmw RmwKind.lock loc _) _) inside allowed =
+        granted_is_outside inside AccessKind.write loc allowed
+    allowed_avoids (Prog.ask (Req.rmw _ _ _) _) _ never = absurd never
+    allowed_avoids _ _ _ = tt
+
+    -- The fault of `int3` is at an address of the kernel's.
+    entering_avoids : (rest : Prog Regs) (inside : Within rest)
+        → IsEntering inside.attempt saved rest
+        → InstructionAvoids ((linux_of setup).space now.kernel) page rest
+    entering_avoids (Prog.ask asked next) inside entering =
+        allowed_avoids (Prog.ask asked next) inside entering.1
+    entering_avoids (Prog.exit (Exit.raise (Exception.pageFault address access cause))) inside
+          entering =
+        elim (entering.1) [
+          | inl allowed ↦ allowed_avoids _ inside allowed
+          | inr (true, never, _) ↦ absurd (cc never)
+          | inr (false, at_gate, _) ↦
+              λ same. gate_is_high address access at_gate (omega only (same, window.2))
+        ]
+    entering_avoids _ _ _ = tt
+
+  code_is_loaded : (address : ℕ)
+      → grants setup.loading.image code_only AccessKind.read address ≡ true
+      → IsOutside address
+  code_is_loaded address may =
+      loaded_is_outside address
+        (scene.layout.is_loading.image_is_constant address (grind_qf only may)).0
+
+  fetching_avoids : (rip : Bits 64) (rest : Prog Regs)
+      → setup.loading.clock.is_entry (toNat rip) ≡ true
+      → IsFetching rip rest
+      → InstructionAvoids ((linux_of setup).space now.kernel) page rest
+  fetching_avoids rip (Prog.exit (Exit.raise (Exception.pageFault address _ _))) is_entry
+        (_, is_fault) =
+      let same : address ≡ rip = cc is_fault in
+      λ inside. false≢true (sym (window.3 (toNat rip) (rw same at inside)).1 ∙ is_entry)
+  fetching_avoids rip (Prog.ask (Req.translate _ _) _) is_entry fetching =
+      λ inside. false≢true (sym (window.3 (toNat rip) (rw fetching.0 at inside)).1 ∙ is_entry)
+  fetching_avoids _ (Prog.ask _ _) _ never = absurd never
+  fetching_avoids _ _ _ _ = tt
+
+  user_avoids : {thread : RealThread} {has_retired : Bool} (task : Task (processor_of setup))
+      → now.process.tasks id ≡ task
+      → InUser now id thread task has_retired
+      → Avoids ((linux_of setup).space now.kernel) page thread
+  user_avoids _ _ (is_between _) = tt
+  user_avoids _ is_task (InUserMode.is_running {rest} (in_instruction within each)) =
+      let held : HasStablePages setup.chip setup.abi (host_of setup) (pages_in now).frame_of
+          (pages_in now).is_spare now.process.mapped (now.process.stable id) =
+        record { are_valid = (space_has_pages scene).are_valid; are_mapped = within } in
+      let (rights, _, alone, _, _, _, delivered) = (sound id).instruction _ _ is_task in
+      let under_way = each _ _ true alone λ _. refl in
+      let fits = alone_has_rights held alone in
+      allowed_avoids fits
+        (λ address may.
+          by_cases (setup.loading.is_loaded address) (loaded_is_outside address) λ elsewhere.
+            used_is_outside address (λ gone. cc (is_task, gone)) (fits.to_read address may)
+              (delivered address (
+                grind_qf only (may, elsewhere, same_write_rights rights address,
+                  granted_lets_read rights address,
+                  scene.layout.is_loading.image_is_constant address))))
+        rest under_way.inside (attempt_is_safe held alone under_way.retries under_way.inside).1
+  user_avoids _ _ (InUserMode.is_running {rest} (in_entry _ _ _ is_entry each)) =
+      let inside = each true λ _. refl in
+      entering_avoids (code_has_rights (space_has_pages scene).are_valid) code_is_loaded rest inside
+        (enters inside.attempt is_entry _ inside.gets)
+  user_avoids _ _ (InUserMode.is_running (after_last_access _ _ _)) = tt
+  user_avoids _ _
+        (InUserMode.is_fetching {saved} {resumes} {rest} service asks is_outside _ fetching) =
+      fetching_avoids saved.rip rest
+        (grind_qf only (
+          at_clock setup.loading.clock setup.loading.image (registers_with resumes saved.user)
+            service asks is_outside))
+        fetching
+
+  -- ## In the kernel
+
+  pinned_is_outside :
+      (address : ℕ) → is_pinned (now.process.tasks id) address ≡ true → IsOutside address
+  pinned_is_outside address pinned =
+      let uses = ap (◌|| is_waiting_on (now.process.tasks id) address) pinned in
+      used_is_outside address (user_is_there _ address uses)
+        ((sound id).pins address pinned).is_mapped ((sound id).uses_delivered address uses)
+
+  awaited_is_outside :
+      (address : ℕ) → is_waiting_on (now.process.tasks id) address ≡ true → IsOutside address
+  awaited_is_outside address waiting =
+      let uses : is_pinned (now.process.tasks id) address
+            || is_waiting_on (now.process.tasks id) address
+          ≡ true =
+        grind_qf only waiting in
+      used_is_outside address (user_is_there _ address uses)
+        ((sound id).futex address waiting).is_mapped ((sound id).uses_delivered address uses)
+
+mod _ {setup : Setup} {slot : ℕ} (stay : Stay setup) {now : Scene setup}
+    (sees : Sees slot stay.local now) {other page : ℕ}
+    (window : InWindow setup.loading now.seats now.process.tasks other page)
+    (differ : window.0 ≢ stay.local.id) where
+  abbrev KeepsOff : Buffer → Type 0
+  KeepsOff = BufferAvoids ((linux_of setup).space now.kernel) page
+
+  guarded_avoids : (buffer : Buffer) → Guards setup stay.local.task buffer → KeepsOff buffer
+  guarded_avoids buffer guards offset within =
+      let address = toNat buffer.start + offset in
+      let steady = guarded_is_steady sees.knows buffer guards address omega omega in
+      by_cases (is_pinned (now.process.tasks stay.local.id) address)
+        (pinned_is_outside sees.scene sees.sound window differ address)
+        λ free.
+          loaded_is_outside sees.scene sees.sound window differ address
+            (grind_qf only (steady, free))
+
+  only_range : (buffer : Buffer) → KeepsOff buffer → (it : Buffer) → it ∈ [ buffer ] → KeepsOff it
+  only_range _ holds _ member = subst KeepsOff (sym (mem_singleton member)) holds
+
+  mod _ (Returns : UserRegs → Stay setup → Type 0) where
+    ranges_avoid : (rest : M UserRegs)
+        → Folds slot Returns Never rest stay
+        → (buffer : Buffer) → buffer ∈ KernelProg.ranges rest
+        → KeepsOff buffer
+    unfolding KernelProg.ranges KernelReq-ranges
+    ranges_avoid (ask (KernelReq.pinRead buffer) _) follows =
+        only_range buffer (guarded_avoids buffer follows.0)
+    ranges_avoid (ask (KernelReq.pin buffer) _) follows =
+        only_range buffer (guarded_avoids buffer follows.0)
+    ranges_avoid (ask (KernelReq.pinLoose buffer) _) follows =
+        only_range buffer (guarded_avoids buffer follows.0)
+    ranges_avoid (ask (KernelReq.store start bytes) _) follows =
+        only_range _ (guarded_avoids (Buffer-forStore start bytes) follows.0)
+    ranges_avoid (ask (KernelReq.load start _) _) follows =
+        only_range (Buffer-word32 start AccessKind.read) λ offset within.
+          awaited_is_outside sees.scene sees.sound window differ (toNat start + offset)
+            (waits_on_word sees (toNat start) follows.1 (toNat start + offset) omega omega)
+    ranges_avoid (ask (KernelReq.rmw _ _) _) never = absurd never
+    ranges_avoid _ _ = λ _ member. elim member [ ]
+
+    peek_avoids : (rest : M UserRegs)
+        → Folds slot Returns Never rest stay
+        → PeekAvoids ((linux_of setup).space now.kernel) page rest
+    peek_avoids (ask (KernelReq.peek buffer) _) follows = guarded_avoids buffer (follows now sees).0
+    peek_avoids _ _ = tt
+
+mod _ {setup : Setup} {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup}
+    {retired : ℕ → Bool} (tied : Tied threads memory now retired) (safe : StaysSound now)
+    (slot other page : ℕ) (differ : other ≢ slot)
+    (window : InWindow setup.loading now.seats now.process.tasks other page) where
+  is_another : (id : ThreadId) → now.seats slot ≡ some id → window.0 ≢ id
+  is_another id own same =
+      differ (one_seat tied.scene.seating other slot id (window.1 ∙ ap some same) own)
+
+  mod _ {purpose : Purpose setup} {stay : Stay setup} {pins : Pins}
+      (inside : IsInside now slot purpose stay pins) where
+    sees : Sees slot stay.local now
+    sees = record {
+      scene = tied.scene;
+      knows = inside.knows;
+      sound = all_sound tied.scene safe;
+      stays_sound = λ labels later steps alive. (safe labels later steps alive).0;
+      unfiltered = all_unfiltered tied.scene safe;
+      waiters = all_waiters tied.scene safe;
+      code = tied.matches.has_image;
+      bytes = has_bytes tied.matches;
+    }
+
+    pins_avoid : (it : Pin)
+        → it ∈ pins.held
+        → BufferAvoids ((linux_of setup).space now.kernel) page it.buffer
+    pins_avoid it member =
+        guarded_avoids stay sees window (is_another _ inside.knows.seat) it.buffer
+          (inside.has_pins.guarded it.buffer (inside.has_pins.held it member).0)
+
+  kernel_avoids : {pins : Pins} {rest : M UserRegs}
+      → InKernel now slot pins rest
+      → Avoids ((linux_of setup).space now.kernel) page (Thread.inKernel pins rest)
+  kernel_avoids {rest} (at_work purpose stay inside follows) =
+      let another = is_another _ inside.knows.seat in
+      (pins_avoid inside,
+        ranges_avoid stay (sees inside) window another (Returning slot purpose) rest follows.holds,
+        peek_avoids stay (sees inside) window another (Returning slot purpose) rest follows.holds)
+  kernel_avoids {pins} (paging _ context _ address access inside _ same) =
+      subst (λ rest. Avoids ((linux_of setup).space now.kernel) page (Thread.inKernel pins rest))
+        (sym same)
+        unfold pageFault get getModifyState request KernelProg.bind KernelProg.ranges
+            touchingBuffers growingStack unreachedBuffers stillHeld forM KernelReq-ranges when in
+          (pins_avoid inside, λ _ member. elim member [ ], tt)
+
+  thread_avoids : (thread : RealThread)
+      → IsThread now slot thread (retired slot)
+      → Avoids ((linux_of setup).space now.kernel) page thread
+  thread_avoids (Thread.inKernel _ _) it = kernel_avoids it.1
+  thread_avoids (Thread.running _ _ _) (id, task, knows, mode) =
+      user_avoids tied.scene (all_sound tied.scene safe) window (is_another id knows.seat) _ refl
+        (in_user_now tied safe slot id task knows mode)
+  thread_avoids _ _ = tt
+
+  pub avoids_window : Avoids ((linux_of setup).space now.kernel) page (Threads-get threads slot)
+  avoids_window = thread_avoids _ (tied.each slot)

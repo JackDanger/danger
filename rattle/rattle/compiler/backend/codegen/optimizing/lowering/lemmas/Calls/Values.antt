@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that pass a value.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.lanes_theory.specs.Lane use result
+from Rattle.lanes_theory.specs.Lemmas.Lowest use zip_word
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, effect, operand
+from Rattle.mid.types use Addr, Inst, LaneOp, Operand as Word, Reg-Type as Reg, VectorOp
+from Rattle.to_mid.specs.Internal.Calls use IsGivenBack, IsHandedOver, KeepsLowHalf, passing_for
+from Rattle.to_mid.specs.Internal.Code use Instructions, Nothing, Writes
+from Rattle.to_mid.specs.Internal.Moves use
+    IsKnown, IsReadable, IsScratch, IsWordOf, Matches, Moves, Nowhere, Reads, ReadsLong, ReadsWords,
+    Spills, nothing, padded, start_of
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesWhen, Gives, GivesIn, World, address_at, count, is_earlier
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always_in
+from Rattle.to_mid.specs.Lemmas.Building.Writing use start_of_start, weaken, ◌▷◌
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    computing_advances, kept_word, moves_by_computing, moves_less, moves_once, moves_then
+from Rattle.to_mid.specs.Lemmas.Moving.Values use IsSame, kept_address, kept_value
+from Rattle.to_mid.types use
+    builder-Builder as Builder, operator-long-Long as Long, value-Value as Value
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, in_float, in_many_words, in_two_words, in_word, word_bytes
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Hands : (old new : Builder) → Value → Passing → List Word → Type 0
+Hands old new value passing words =
+    Moves old new nothing Nowhere (λ world regs. IsReadable world regs value)
+      λ world regs new_regs new_bytes.
+        IsHandedOver old new value world regs new_regs new_bytes passing words
+
+matched_before : {value : Value} {world : World} {regs last : Regs} {actual : ℕ → ℕ}
+    → IsSame value world regs world last
+    → Matches world last value actual
+    → Matches world regs value actual
+matched_before same matches = record {
+  each = λ i n inside found. matches.each i n inside (same.bytes i inside ∙ found);
+}
+
+-- What is read is said of the registers that the code starts with.
+reading :
+    {old new : Builder} (value : Value) (Read : World → Regs → Type 0)
+    (Gives : World → Regs → Regs → Bytes → Type 0)
+    → IsKnown old value
+    → ComputesWhen old new (λ world regs. IsReadable world regs value) Read
+    → ((world : World) (regs last : Regs) (bytes : Bytes)
+        → IsSame value world regs world last
+        → IsReadable world last value
+        → Read world last
+        → Gives world regs last bytes)
+    → Moves old new nothing Nowhere (λ world regs. IsReadable world regs value) Gives
+reading {old} value _ Gives known computes gives =
+    let advances = (computing_advances computes).0 in
+    moves_less nothing Nowhere _ Gives (moves_by_computing computes nothing Nowhere)
+      λ world regs whole readable.
+        let same = λ (last : Regs) (keeps : _).
+          kept_value old value world regs last world.memory.at known
+            (start_of_start old.pieces advances.pieces.0 advances.pieces.1 whole)
+            (λ register early. keeps register (inl early)) (λ are_bytes. are_bytes)
+            λ _ _ _ _. refl in
+        (λ last keeps _. (same last keeps).readable readable, λ _ unused. unused, λ _ never. never,
+          λ last bytes _ (_, keeps, read).
+            gives world regs last bytes (same last keeps) ((same last keeps).readable readable)
+              read)
+
+hands_one_word : {old new : Builder} (value : Value) (word : Word)
+    → IsKnown old value
+    → Reads old new value word
+    → Hands old new value in_word [ word ]
+hands_one_word value _ known reads =
+    reading value _ _ known reads λ _ _ _ _ same readable read fits.
+      let it = read readable fits in
+      record { is_clean = it.is_clean; matches = matched_before same it.matches }
+
+pub hands_word : {old new : Builder} (value : Value) (class : Class) (word : Word)
+    → IsKnown old value
+    → Reads old new value word
+    → Hands old new value (passing_for class) [ word ]
+hands_word value Class.Float word known reads =
+    moves_less nothing Nowhere _ _ (hands_one_word value word known reads) λ _ _ _ readable.
+      (readable, λ _ same. same, λ _ never. never, λ _ _ _ handed fits. (handed fits).matches)
+hands_word value _ word known reads = hands_one_word value word known reads
+
+low_byte : (x y i : ℕ) → x % 2 ^ 32 ≡ y % 2 ^ 32 → i < 4 → word_bytes x i ≡ word_bytes y i
+low_byte x y zero same _ = omega only same
+low_byte x y (suc zero) same _ = omega only same
+low_byte x y (suc (suc zero)) same _ = omega only same
+low_byte x y (suc (suc (suc zero))) same _ = omega only same
+low_byte x y (suc (suc (suc (suc i)))) _ inside = absurd (omega only inside)
+
+pub hands_single : {old read held new : Builder} (value : Value) (word : Word) (low sent : Reg)
+    → IsKnown old value
+    → value.size ≡ 4
+    → Reads old read value word
+    → is_earlier (count read) word ≡ true
+    → Gives read held (Word.Reg low) (λ regs. operand regs word)
+    → KeepsLowHalf held new low sent
+    → Hands old new value in_float [ Word.Reg sent ]
+hands_single {read} value word low sent known four reads early holds keeps_low =
+    let in_register =
+      moves_then
+        (λ world regs new_regs _. value.size ≤ 8 → IsWordOf world regs value (new_regs low.id))
+        (hands_one_word value word known reads)
+        (moves_by_computing (always_in _ holds) nothing Nowhere)
+        λ _ _ between _ _ _ _ handed. record {
+          needs = λ _ _ _. tt;
+          may = λ _ never. never;
+          gives = λ last _ _ (_, keeps, is_word) fits.
+              rw (is_word,
+                  kept_word (count read) between last word early
+                    λ register before. keeps register (inl before))
+                (handed fits);
+        } in
+    moves_then _ in_register keeps_low λ _ _ between _ _ _ _ handed. record {
+      needs = tt;
+      may = λ _ never. never;
+      gives = λ last _ _ same fits. record {
+        each = λ i n inside found.
+            low_byte (last sent.id) (between low.id) i same (omega only (inside, four))
+            ∙ (handed fits).matches.each i n inside found;
+      };
+    }
+
+pub keeps_low_half : {old made set again new : Builder} (low any sent : Reg)
+    → low.id < count old
+    → (any.id ≡ count old) × (count made ≡ count old + 1)
+    → Writes old made Nothing
+    → Writes made set (Instructions [ Inst.Havoc any ])
+    → (sent.id ≡ count set) × (count again ≡ count set + 1)
+    → Writes set again Nothing
+    → Writes again new (
+        Instructions
+          [ Inst.Lanes
+              (LaneOp.Vector VectorOp.ZipLow)
+              Width.W32 sent
+              (Word.Reg low)
+              (Word.Reg any) ])
+    → KeepsLowHalf old new low sent
+unfolding effect
+keeps_low_half low any sent early fresh makes havocs fresh_again makes_again zips =
+    let later = havocs.grows in
+    let last = zips.grows in
+    let first =
+      moves_once (Inst.Havoc any) nothing Nowhere (λ _ _. Unit)
+        (λ _ regs new_regs _. new_regs low.id ≡ regs low.id)
+        (weaken (makes ▷ havocs) λ _ _ _ (_, same, written). same ∙ written) (λ _. refl)
+        λ world regs are_bytes _ word _.
+          (record {
+            registers = λ register outside _.
+                update_other regs any.id word register (grind_qf only (outside, fresh, later));
+            memory = λ _. inl refl;
+            are_bytes = are_bytes;
+          },
+            update_other regs any.id word low.id (grind_qf only (early, fresh))) in
+    let second =
+      moves_once
+        (Inst.Lanes (LaneOp.Vector VectorOp.ZipLow) Width.W32 sent (Word.Reg low) (Word.Reg any))
+        nothing Nowhere (λ _ _. Unit)
+        (λ _ regs new_regs _. new_regs sent.id % 2 ^ 32 ≡ regs low.id % 2 ^ 32)
+        (weaken (makes_again ▷ zips) λ _ _ _ (_, same, written). same ∙ written) (λ _. refl)
+        λ world regs are_bytes _.
+          let zipped =
+            result world.memory.space.floats (LaneOp.Vector VectorOp.ZipLow) Width.W32 (regs low.id)
+              (regs any.id) in
+          (record {
+            registers = λ register outside _.
+                update_other regs sent.id zipped register
+                  (grind_qf only (outside, fresh_again, last));
+            memory = λ _. inl refl;
+            are_bytes = are_bytes;
+          },
+            omega only (update_same regs sent.id zipped,
+              zip_word world.memory.space.floats (regs low.id) (regs any.id))) in
+    moves_then _ first second λ _ _ _ _ _ _ _ kept. record {
+      needs = tt;
+      may = λ _ never. never;
+      gives = λ _ _ _ same. rw kept at same;
+    }
+
+pub as_many_words : {old new : Builder} {value : Value} (total : ℕ) (words : List Word)
+    → Hands old new value in_word words
+    → Hands old new value (in_many_words total) words
+as_many_words _ [ _ ] hands = hands
+as_many_words _ _ hands = hands
+
+pub gives_words : {old new : Builder} (value : Value) (total : ℕ) (words : List Word)
+    → IsKnown old value
+    → ReadsWords old new value words × (length words ≡ min total 7)
+    → Moves old new nothing Nowhere
+        (λ world regs. IsReadable world regs value)
+        λ world regs new_regs new_bytes.
+          IsGivenBack old new value world regs new_regs new_bytes (in_many_words total) words
+gives_words value _ _ known (reads, counted) =
+    reading value _ _ known reads λ _ _ _ _ same readable read.
+      (counted, λ i n inside found. read readable i n inside (same.bytes i inside.0 ∙ found))
+
+pub hands_two_words : {old new : Builder} (value : Value) (both : Long)
+    → IsKnown old value
+    → ReadsLong old new value both
+    → Hands old new value in_two_words [ both.low, both.high ]
+hands_two_words value _ known reads =
+    reading value _ _ known reads λ _ _ _ _ same readable read fits.
+      let it = read readable fits in
+      record {
+        are_words = it.are_words;
+        is_clean = it.is_clean;
+        matches = matched_before same it.matches;
+      }
+
+pub hands_address : {old middle new : Builder} (value : Value) (address : Addr) (pointer : Word)
+    → Spills old middle value address
+    → GivesIn middle new pointer (λ _ _. true) (λ world regs. address_at world regs address)
+    → Hands old new value by_address [ pointer ]
+hands_address {old} {middle} {new} value address pointer (is_early, spills) points =
+    let computes = always_in _ points in
+    let depth = (computing_advances computes).1 in
+    moves_then _ spills (moves_by_computing computes nothing Nowhere)
+      λ world regs between later _ _ _ (place, matches). record {
+        needs = λ _ _ _. tt;
+        may = λ _ never. never;
+        gives = λ last bytes _ (same_bytes, keeps, is_address).
+            let is_start : operand last pointer ≡ address_at world between address =
+              is_address
+              ∙ kept_address _ world.area between last address is_early
+                  λ register early. keeps register (inl early) in
+            let lies : (start : ℕ)
+                → (start_of world regs value ≡ some start)
+                  ⊎ ((0 < world.room) × IsScratch old middle world start (padded value.size))
+                → (start_of world regs value ≡ some start)
+                  ⊎ ((0 < world.room) × IsScratch old new world start (padded value.size)) =
+              λ _. elim [
+                | inl own ↦ inl own
+                | inr (has_room, scratch) ↦ inr (has_room,
+                    record {
+                      is_above = scratch.is_above;
+                      is_below = rw depth scratch.is_below;
+                      is_aligned = scratch.is_aligned;
+                      can_write = scratch.can_write;
+                    })
+              ] in
+            rw (is_start, same_bytes) (lies _ place, matches);
+      }

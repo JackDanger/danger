@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An executable whose descriptors may lead to copies of generic functions.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Meets
+from Rattle.codegen.specs.Closed use IsClosed
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Files use Origin
+from Rattle.codegen.specs.Internal.Definitions use Adds, HasCode, HasEach, HasRecipe
+from Rattle.codegen.specs.Internal.Descriptions use Describes
+pub from Rattle.codegen.specs.Internal.Descriptions use
+    AlwaysEvaluate, CallsLast, last_name, name_called
+from Rattle.codegen.specs.Internal.Index use Every, functions_of
+from Rattle.codegen.specs.Internal.Names use NamesOnly
+from Rattle.codegen.specs.Internal.Pointed use pointed_in
+from Rattle.codegen.specs.Internal.Sides use HasSame, IsNew, IsPointee, IsThere, function_in
+from Rattle.codegen.specs.Program use code_of, program_of
+from Rattle.codegen.specs.Types.CompareSides use Sides
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.link.specs.Loading use file_of
+use Rattle.linux.specs.Internal.Executable as Backend
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use generic_arg_of, term_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.mir.types use
+    item-Declaration as Kinds, rvalue-GenericArg as GenericArg, ty-Term as Term-variants,
+    ty-Ty as Ty
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Object use Definition, symbol_of
+pub from Rattle.object.specs.Symbol use startup_id
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.recipes.specs.Recipes use IsCopyRecipe
+from Rattle.recipes.types use data-Reference as Reference, writer-Written as Written
+from Rattle.x64_linking.specs.Objects use AreAdjacent
+from Rattle.x64_refinement.specs.Internal.Startup use StartupCode
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleGuarantees.Guarantee use main_call
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use Instances
+from RattleInstances.Proofs.Calls.Trees use Foreign
+from RattleLanguage.Limits use CompilationConfig
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Callee
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## Descriptions
+
+abbrev pub AreListed : List (Named Function) → Instances → Type 0
+AreListed copies instances =
+    (callee : Callee) (id : ℕ)
+    → IsIn id (instances callee)
+    → (it : Named Function) × IsIn it copies × (it.id ≡ id) × CallsLast (function_of it.item) callee
+
+abbrev pub with_foreign : Program → Foreign → Program
+with_foreign program foreign = record program { foreign = foreign }
+
+-- An optimizer has to show that each copy stands for what its description calls.
+pub record IsBuiltBeside (foreign : Foreign) (limits : CompilationConfig) (config : RuntimeConfig)
+    (crates : List Crate) (copies : List (Named Function)) (main : ℕ) (bytes : List ℕ)
+    : Type 1 where
+  pub instances : Instances
+  pub are_listed : AreListed copies instances
+  pub if_closed :
+      let program = with_foreign (program_of limits (map code_of crates)) foreign in
+      IsClosed program
+      → Backend.IsExecutableOf
+          (declaring
+            (record { program = program; main = main_call main; config = config })
+            instances)
+          (file_of bytes)
+
+abbrev pub IsBuiltWith :
+    CompilationConfig
+    → RuntimeConfig
+    → List Crate
+    → (copies : List (Named Function)) (main : ℕ) (bytes : List ℕ) → Type 1
+IsBuiltWith = IsBuiltBeside no_foreign_code
+
+-- ## What the link checks
+
+abbrev pub IsBelow : (count : ℕ) → Ty → Type 0
+IsBelow count (Ty.Term index) = index < count
+IsBelow _ _ = Unit
+
+abbrev pub AreBelow : (count : ℕ) → List ℕ → Type 0
+AreBelow _ [] = Unit
+AreBelow count (first ∷ rest) = first < count × AreBelow count rest
+
+abbrev pub IsEvident : (count : ℕ) → Term → Type 0
+IsEvident count (Term-variants.«Type» ty) = IsBelow count ty
+IsEvident count (Term-variants.FixedArray ty _) = IsBelow count ty
+IsEvident count (Term-variants.FixedSimd ty _) = IsBelow count ty
+IsEvident count (Term-variants.MaybeUninit ty) = IsBelow count ty
+IsEvident count (Term-variants.Named _ arguments) = AreBelow count arguments
+IsEvident count (Term-variants.Impl _ arguments) = AreBelow count arguments
+IsEvident _ (Term-variants.Const n) = n < 2 ^ 64
+IsEvident _ _ = ⊥
+
+abbrev pub AreEvident : (count : ℕ) → List Term → Type 0
+AreEvident _ [] = Unit
+AreEvident count (first ∷ rest) = IsEvident count first × AreEvident (count + 1) rest
+
+pub record IsRecipeFor (copy : Named Function) (it : Written) : Type 0 where
+  pub callee : ℕ
+  pub arguments : List GenericArg
+  pub is_last :
+      last_name (function_of copy.item).body
+      ≡ some (Mir.FunctionRef.function callee (map generic_arg_of arguments))
+  pub values : AlwaysEvaluate (function_of copy.item).generics
+  pub is_recipe : IsCopyRecipe (function_of copy.item).generics callee arguments copy.id it
+
+abbrev pub is_thunk : (main : ℕ) → Symbol → Bool
+is_thunk main (Symbols.Thunk id) = eqb id main
+is_thunk _ _ = false
+
+abbrev pub without_thunk : (main : ℕ) → List Definition → List Definition
+without_thunk _ [] = []
+without_thunk main (it ∷ rest) =
+    cond (is_thunk main (symbol_of it)) (without_thunk main rest) (it ∷ without_thunk main rest)
+
+pub record IsWithoutThunk (main : ℕ) (old new : List Definition) : Type 0 where
+  pub same : new ≡ without_thunk main old
+
+-- The new definitions lack nothing but `main`'s thunk.
+pub record Drops (main : ℕ) (old new : List Definition) : Type 0 where
+  pub keeps : (it : Definition) → is_thunk main (symbol_of it) ≡ false → IsIn it old → IsIn it new
+  pub keeps_pair : (a b : Definition)
+      → is_thunk main (symbol_of a) ≡ false
+      → is_thunk main (symbol_of b) ≡ false
+      → AreAdjacent a b old
+      → AreAdjacent a b new
+  pub had : (it : Definition) → IsIn it new → IsIn it old
+
+pub record HasThunk (main : ℕ) (ids : List ℕ) (whole : List Definition) : Type 0 where
+  pub code : Code
+  pub meets : Meets code (StartupCode main ids)
+  pub is_defined : HasCode (Symbols.Thunk main) code whole
+
+pub record Replaces (main : ℕ) (ids : List ℕ) (old new : List Definition) : Type 0 where
+  pub adds : Adds (without_thunk main old) new (HasThunk main ids)
+
+-- What a link knows of a copy, its recipe and the recipe's id.
+abbrev pub Fitting : Type 1
+Fitting = (copy : Named Function) (id : ℕ) → Written → Type 0
+
+mod _ (Fits : Fitting) where
+  pub record DefinesCopy (copy : Named Function) (id : ℕ) (whole : List Definition) : Type 0 where
+    pub written : Written
+    pub is_recipe : IsRecipeFor copy written
+    pub fits : Fits copy id written
+    pub is_defined : HasRecipe id written true whole
+
+  pub record HasCopy (copies : List (Named Function)) (id : ℕ) (whole : List Definition)
+      : Type 0 where
+    pub copy : Named Function
+    pub is_listed : IsIn copy copies
+    pub defines : DefinesCopy copy id whole
+
+abbrev pub IsForTables : Reference → Type 0
+IsForTables (Reference.Descriptor _) = ⊥
+IsForTables (Reference.Static _) = ⊥
+IsForTables _ = Unit
+
+-- The recipe names only what the description names, and the copy's thunk.
+pub record IsDescribed (copy : Named Function) (id : ℕ) (written : Written) : Type 0 where
+  pub has_id : id ≡ startup_id copy.id
+  pub names :
+      NamesOnly
+        (map term_of copy.item.generics.terms)
+        (pointed_in (body_of copy.item.body))
+        (Some copy.id)
+        written.references
+  pub are_for_tables : Every IsForTables written.references
+
+-- For a build that has a theorem of its own.
+pub record StartsListed (main : ℕ) (copies : List (Named Function)) (old : List Definition)
+    (entry : Symbol) (new : List Definition) : Type 0 where
+  pub ids : List ℕ
+  pub declared : List Definition
+  pub adds : Adds old declared (HasEach (HasCopy IsDescribed copies) ids)
+  pub enters :
+      ((entry ≡ Symbols.Function main) × (new ≡ declared))
+      ⊎ ((entry ≡ Symbols.Thunk main) × ¬ (copies ≡ []) × Replaces main ids declared new)
+
+mod _ (sides : Sides) where
+  pub record HasPlainMain : Type 0 where
+    pub f : Mir.Function
+    pub is_main : function_in (functions_of sides.crates.now) sides.main ≡ some f
+    pub values : AlwaysEvaluate f.generics
+
+  pub record IsPresent (copy : Named Function) (id : ℕ) (written : Written) : Type 0 where
+    pub are_there : Every (IsThere sides) written.references
+    pub is_new : IsNew sides id
+
+  abbrev pub IsKept : (copies : List (Named Function)) → Named Function → Type 0
+  IsKept copies it = IsIn it copies × IsPointee sides it.id
+
+  -- A function's recipe may put it behind a descriptor.
+  pub record IsUsable (copies : List (Named Function)) (it : Named Function) : Type 0 where
+    pub is_listed : HasSame copies it
+    pub has_thunk : IsPointee sides it.id
+    pub callee : ℕ
+    pub terms : List ℕ
+    pub describes : Describes it callee terms
+
+  abbrev pub UsesOnly : (copies : List (Named Function)) → Origin → Type 0
+  UsesOnly copies origin = Every (IsUsable copies) origin.used
+
+  -- `whole` is what is linked, and `compiled` also has the thunk that was dropped.
+  pub record HasStartup (ids : List ℕ) (compiled whole : List Definition) : Type 0 where
+    pub main : HasPlainMain
+    pub drops : Drops sides.main compiled whole
+    pub thunk : HasThunk sides.main ids whole
+
+  pub record StartsCopies (copies : List (Named Function)) (old : List Definition) (entry : Symbol)
+      (new : List Definition) : Type 0 where
+    pub ids : List ℕ
+    pub declared : List Definition
+    pub adds : Adds old declared (HasEach (HasCopy IsPresent copies) ids)
+    pub enters :
+        ((entry ≡ Symbols.Function sides.main) × (new ≡ declared))
+        ⊎ ((entry ≡ Symbols.Thunk sides.main) × HasPlainMain × Replaces sides.main ids declared new)

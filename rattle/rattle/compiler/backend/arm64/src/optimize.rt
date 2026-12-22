@@ -1,0 +1,161 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Whole-program MIR O3 optimization pipeline for the ARM64 backend.
+//!
+//! Runs pruning, method hollowing, static constant folding, single-thread atomic
+//! relaxation, MIR specialization/inlining/SROA/constant-propagation, tail-recursion
+//! lowering, and final pruning before AArch64 instruction selection.
+
+use base::ItemId;
+use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir::{PackedDeclaration, PackedFunction};
+use mir_library::{Bodies, Declared, Defined, Hint, Library, Source};
+use mir_optimizer::Budget;
+use pool::Pool;
+use std::collections::HashSet;
+
+#[partial]
+fn as_one(units: &[Unit]) -> Bodies {
+    let mut functions = Vec::new();
+    let mut declarations = Vec::new();
+    // The address and description must reach instruction selection. Inlining
+    // the fallback body would turn a supported hint into an unconditional abort.
+    let asm = ItemId::root("core").child("inline_asm").child("block");
+    for unit in units {
+        for named in unit.functions() {
+            if named.id() == asm {
+                continue;
+            }
+            functions.push(Defined {
+                id: named.id(),
+                name: named.name().clone(),
+                header: None,
+                source: Some(Source::new(named.item().clone(), Hint::UNMARKED)),
+            });
+        }
+        for named in unit.declarations() {
+            declarations.push(Declared {
+                id: named.id(),
+                name: named.name().clone(),
+                declaration: named.item().clone(),
+            });
+        }
+    }
+    Bodies::new(functions, declarations, Vec::new())
+}
+
+#[partial]
+fn recur_crates(units: &[Unit]) -> Vec<Unit> {
+    let mut out = Vec::with_capacity(units.len());
+    for unit in units {
+        let mut funcs = Vec::with_capacity(unit.functions().len());
+        for named in unit.functions() {
+            let id = named.id();
+            let name = named.name().clone();
+            let item = match recursion::recur(id, &named.item().get()) {
+                Some(turned) => turned,
+                None => named.item().clone(),
+            };
+            funcs.push(Named::new(id, name, item));
+        }
+        let mut decls: Vec<Named<PackedDeclaration>> = Vec::with_capacity(unit.declarations().len());
+        for d in unit.declarations() {
+            decls.push(Named::new(d.id(), d.name().clone(), d.item().clone()));
+        }
+        out.push(Unit::new(funcs, decls));
+    }
+    out
+}
+
+#[partial]
+fn clone_ids(ids: &[ItemId]) -> Vec<ItemId> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.push(id);
+    }
+    out
+}
+
+/// Optimize a whole executable's MIR before ARM64 lowering.
+/// Returns `None` if any pass declines, allowing the caller to fall back to `crates`.
+#[partial]
+pub fn optimize_program(
+    crates: &[Unit],
+    main_id: ItemId,
+    entry_roots: &[ItemId],
+    has_foreign: bool,
+    limits: CompilationConfig,
+) -> Option<Vec<Unit>> {
+    let pool = Pool::new(1);
+
+    let pruned = match pruning::prune_from(crates, main_id, clone_ids(entry_roots), &pool) {
+        Ok(kept) => kept,
+        Err(_) => return None,
+    };
+    let pruned = match pruning::hollow(&pruned, main_id, entry_roots, &pool) {
+        Some(hollowed) => {
+            match pruning::prune_from(&hollowed, main_id, clone_ids(entry_roots), &pool) {
+                Ok(kept) => kept,
+                Err(_) => hollowed,
+            }
+        }
+        None => pruned,
+    };
+
+    let folded_before = static_loads::fold_loads_before(&pruned, HashSet::new(), &pool);
+    let plain = if !has_foreign {
+        plain_atomics::make_plain(&folded_before)
+    } else {
+        None
+    };
+    let source: &[Unit] = match &plain {
+        Some(p) => p.as_slice(),
+        None => folded_before.as_slice(),
+    };
+
+    let own = [as_one(source)];
+    let mut orig: Vec<Bodies> = Vec::new();
+    if plain.is_some() {
+        orig.push(as_one(&folded_before));
+    }
+    let library = Library::new(&own, limits);
+    let orig_slice: &[Bodies] = if orig.is_empty() { &own } else { orig.as_slice() };
+    let originals = Library::of_functions(orig_slice, limits);
+
+    let budget = Budget {
+        sees_all_calls: entry_roots.is_empty(),
+        specializes_pointers: false,
+        ..Budget::large()
+    };
+    let Some(first_own) = own.first() else {
+        return None;
+    };
+    let run = mir_optimizer::rewrite(
+        ItemId::root("the whole program"),
+        first_own,
+        library.lend(),
+        originals.lend(),
+        budget,
+        &pool,
+    );
+    let runs = [run];
+    let applied = match apply::apply(source, &runs, limits) {
+        Ok(units) => units,
+        Err(_) => return None,
+    };
+
+    let recurred = recur_crates(&applied);
+    let folded = static_loads::fold_loads(&recurred, &pool);
+    let hollowed = match pruning::hollow(&folded, main_id, entry_roots, &pool) {
+        Some(h) => h,
+        None => folded,
+    };
+    let kept = match pruning::prune_from(&hollowed, main_id, clone_ids(entry_roots), &pool) {
+        Ok(k) => k,
+        Err(_) => hollowed,
+    };
+    Some(kept)
+}

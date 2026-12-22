@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The declarations that a crate knows: its own and its dependencies'. A crate is proved for every
+-- program that includes them, and what it computes from them holds of that program too.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleDenotation.Denotation use of_trait
+from RattleDenotation.Expressions use method_of
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Syntax use
+    Generics, Impl, Term, Ty, TypeDefinition, apply_term, array, array_term, const_term, generic,
+    impl_term, maybe_uninit, named_term, part_term, simd, simd_term, type_term
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, add_terms, apply_witness, array_of, as_const,
+    concrete_term, concrete_type, environment_by, from_args, instance_of, instantiate, lookup,
+    maybe_uninit_of, part_of, simd_of, to_args, variants_of, witness_of
+from RattleLanguage.Value use Callee
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- If the first has a value, the second has the same one.
+abbrev pub Extends : {A : Type 0} → Option A → Option A → Type 0
+Extends {A} a b = (x : A) → a ≡ some x → b ≡ some x
+
+pub record Known ⦃D : Declarations⦄ : Type 0 where
+  pub types : ℕ → Option TypeDefinition
+  pub impls : ℕ → Option Impl
+  pub has_types : (id : ℕ) → Extends (types id) (D.types id)
+  pub has_impls : (id : ℕ) → Extends (impls id) (D.impls id)
+  -- The program follows chains of associated types at least this far.
+  pub depth : ℕ
+  pub has_depth : depth ≤ D.limits.max_type_depth
+
+abbrev pub known_part : ⦃D : Declarations⦄ → Known → Declarations
+known_part ⦃D⦄ K = record D {
+  types = K.types;
+  impls = K.impls;
+  limits = record D.limits { max_type_depth = K.depth };
+}
+
+pub nothing_extends : {A : Type 0} (b : Option A) → Extends none b
+nothing_extends b x e = absurd (none-ne-some x e)
+
+abbrev pub nothing_known : ⦃D : Declarations⦄ → Known
+nothing_known ⦃D⦄ = record {
+  types = λ _. none;
+  impls = λ _. none;
+  has_types = λ id. nothing_extends (D.types id);
+  has_impls = λ id. nothing_extends (D.impls id);
+  depth = 0;
+  has_depth = omega;
+}
+
+abbrev pub to_depth :
+    ⦃D : Declarations⦄ (depth : ℕ) → depth ≤ D.limits.max_type_depth → Known → Known
+to_depth depth has K = record K { depth = depth; has_depth = has }
+
+pub bind_extends : {A B : Type 0} (a b : Option A) (f g : A → Option B)
+    → Extends a b
+    → ((x : A) → Extends (f x) (g x))
+    → Extends (bind a f) (bind b g)
+bind_extends none b f g e h = nothing_extends _
+bind_extends (some x) b f g e h = λ y found. ap (λ o. bind o g) (e x refl) ∙ h x y found
+
+then_extends :
+    {A B : Type 0} (a b : Option A) (f : A → Option B) → Extends a b → Extends (bind a f) (bind b f)
+then_extends a b f e = bind_extends a b f f e λ _ _ found. found
+
+pub traverse_extends : {A B : Type 0} (f g : A → Option B)
+    → ((x : A) → Extends (f x) (g x))
+    → (list : List A) → Extends (traverse f list) (traverse g list)
+traverse_extends f g h [] = λ _ found. found
+traverse_extends f g h (x ∷ rest) =
+    bind_extends (f x) (g x) (λ b. bind (traverse f rest) λ others. some (b ∷ others))
+      (λ b. bind (traverse g rest) λ others. some (b ∷ others)) (h x)
+      λ b.
+        then_extends (traverse f rest) (traverse g rest) (λ others. some (b ∷ others))
+          (traverse_extends f g h rest)
+
+-- The second has each value that the first has.
+pub data Fuller : Environment → Environment → Type 0 where
+  both_empty : Fuller [] []
+  both_longer : {a b : Option Concrete} {e f : Environment}
+      → Extends a b
+      → Fuller e f
+      → Fuller (a ∷ e) (b ∷ f)
+
+pub fuller_refl : (e : Environment) → Fuller e e
+fuller_refl [] = both_empty
+fuller_refl (a ∷ e) = both_longer (λ _ found. found) (fuller_refl e)
+
+pub fuller_append : {e f : Environment} (a b : Option Concrete)
+    → Fuller e f
+    → Extends a b
+    → Fuller (e ++ [ a ]) (f ++ [ b ])
+fuller_append a b both_empty h = both_longer h both_empty
+fuller_append a b (both_longer first rest) h = both_longer first (fuller_append a b rest h)
+
+pub lookup_extends : {e f : Environment} → Fuller e f → (i : ℕ) → Extends (lookup e i) (lookup f i)
+lookup_extends both_empty i = λ _ found. found
+lookup_extends (both_longer first rest) zero = first
+lookup_extends (both_longer first rest) (suc i) = lookup_extends rest i
+
+pub type_extends : {e f : Environment} (target : Target)
+    → Fuller e f
+    → (ty : Ty) → Extends (concrete_type target e ty) (concrete_type target f ty)
+type_extends {e} {f} target h (array ty count) =
+    then_extends (concrete_type target e ty) (concrete_type target f ty)
+      (λ element. some (array_of element count)) (type_extends target h ty)
+type_extends {e} {f} target h (simd ty count) =
+    then_extends (concrete_type target e ty) (concrete_type target f ty)
+      (λ lane. some (simd_of lane count)) (type_extends target h ty)
+type_extends {e} {f} target h (maybe_uninit ty) =
+    then_extends (concrete_type target e ty) (concrete_type target f ty)
+      (λ inner. some (maybe_uninit_of inner)) (type_extends target h ty)
+type_extends target h (generic i) = lookup_extends h i
+type_extends target h _ = λ _ found. found
+
+mod _ (target : Target) (p q : Concrete → ℕ → Option Concrete)
+    (parts : (w : Concrete) (i : ℕ) → Extends (p w i) (q w i)) where
+  pub term_extends : {e f : Environment}
+      → Fuller e f
+      → (t : Term) → Extends (concrete_term target p e t) (concrete_term target q f t)
+  term_extends h (type_term ty) = type_extends target h ty
+  term_extends h (const_term n) = λ _ found. found
+  term_extends {e} {f} h (named_term id list) =
+      then_extends (traverse (lookup e) list) (traverse (lookup f) list)
+        (λ found. some (instance_of id (to_args found)))
+        (traverse_extends (lookup e) (lookup f) (lookup_extends h) list)
+  term_extends {e} {f} h (impl_term id list) =
+      then_extends (traverse (lookup e) list) (traverse (lookup f) list)
+        (λ found. some (witness_of id (to_args found)))
+        (traverse_extends (lookup e) (lookup f) (lookup_extends h) list)
+  term_extends {e} {f} h (array_term element count) =
+      bind_extends (lookup e element) (lookup f element)
+        (λ ty. bind (bind (lookup e count) as_const) λ n. some (array_of ty n))
+        (λ ty. bind (bind (lookup f count) as_const) λ n. some (array_of ty n))
+        (lookup_extends h element)
+        λ ty.
+          then_extends (bind (lookup e count) as_const) (bind (lookup f count) as_const)
+            (λ n. some (array_of ty n))
+            (then_extends (lookup e count) (lookup f count) as_const (lookup_extends h count))
+  term_extends {e} {f} h (simd_term lane count) =
+      bind_extends (lookup e lane) (lookup f lane)
+        (λ ty. bind (bind (lookup e count) as_const) λ n. some (simd_of ty n))
+        (λ ty. bind (bind (lookup f count) as_const) λ n. some (simd_of ty n))
+        (lookup_extends h lane)
+        λ ty.
+          then_extends (bind (lookup e count) as_const) (bind (lookup f count) as_const)
+            (λ n. some (simd_of ty n))
+            (then_extends (lookup e count) (lookup f count) as_const (lookup_extends h count))
+  term_extends {e} {f} h (apply_term witness list) =
+      bind_extends (traverse (lookup e) list) (traverse (lookup f) list)
+        (λ more. bind (lookup e witness) (apply_witness more))
+        (λ more. bind (lookup f witness) (apply_witness more))
+        (traverse_extends (lookup e) (lookup f) (lookup_extends h) list)
+        λ more.
+          then_extends (lookup e witness) (lookup f witness) (apply_witness more)
+            (lookup_extends h witness)
+  term_extends {e} {f} h (part_term witness i) =
+      bind_extends (lookup e witness) (lookup f witness) (λ w. p w i) (λ w. q w i)
+        (lookup_extends h witness) λ w. parts w i
+
+  pub terms_fuller : (terms : List Term) (e f : Environment)
+      → Fuller e f
+      → Fuller (add_terms target p terms e) (add_terms target q terms f)
+  terms_fuller [] e f h = h
+  terms_fuller (t ∷ rest) e f h =
+      terms_fuller rest _ _ (
+        fuller_append (concrete_term target p e t) (concrete_term target q f t) h
+          (term_extends h t))
+
+  environment_extends :
+      {B : Type 0} (generics : Generics) (arguments : List Concrete) (next : Environment → Option B)
+      → ((e f : Environment) → Fuller e f → Extends (next e) (next f))
+      → Extends
+          (bind (environment_by target p generics arguments) next)
+          (bind (environment_by target q generics arguments) next)
+  environment_extends generics arguments next h =
+      let e = add_terms target p generics.terms (map some arguments) in
+      let f = add_terms target q generics.terms (map some arguments) in
+      elim (eqb (length arguments) generics.parameter_count)
+        as (λ b. Extends (bind (only_if b e) next) (bind (only_if b f) next)) [
+          | true ↦ h e f (terms_fuller generics.terms _ _ (fuller_refl (map some arguments)))
+          | false ↦ nothing_extends none
+        ]
+
+mod _ ⦃D : Declarations⦄ (K : Known) where
+  pub parts_within : (less more : ℕ)
+      → less ≤ more
+      → (w : Concrete) (i : ℕ) → Extends (part_of (known_part K) less w i) (part_of D more w i)
+  parts_within (suc less) zero never _ _ = absurd (omega only never)
+  parts_within (suc less) (suc more) below (witness_of id arguments) i =
+      let found = λ (impl : Impl) (e : Environment). bind (get_elem? impl.parts i) (lookup e) in
+      let within = λ (d : Declarations) (depth : ℕ) (impl : Impl).
+        bind
+          (environment_by D.target (λ w j. part_of d depth w j) impl.generics (from_args arguments))
+          (found impl) in
+      bind_extends (K.impls id) (D.impls id) (within (known_part K) less) (within D more)
+        (K.has_impls id)
+        λ impl.
+          environment_extends D.target (λ w j. part_of (known_part K) less w j)
+            (λ w j. part_of D more w j) (λ w j. parts_within less more (omega only below) w j)
+            impl.generics (from_args arguments) (found impl)
+            λ e f h.
+              bind_extends (get_elem? impl.parts i) (get_elem? impl.parts i) (lookup e) (lookup f)
+                (λ _ same. same) (lookup_extends h)
+  parts_within _ _ _ _ _ = nothing_extends _
+
+  pub known_parts : (w : Concrete) (i : ℕ)
+      → Extends (part_of (known_part K) K.depth w i) (part_of D D.limits.max_type_depth w i)
+  known_parts = parts_within K.depth D.limits.max_type_depth K.has_depth
+
+  instance_extends :
+      {B : Type 0} (generics : Generics) (arguments : List Concrete) (next : Environment → Option B)
+      → ((e f : Environment) → Fuller e f → Extends (next e) (next f))
+      → Extends
+          (bind (instantiate (known_part K) generics arguments) next)
+          (bind (instantiate D generics arguments) next)
+  instance_extends =
+      environment_extends D.target (part_of (known_part K) K.depth)
+        (part_of D D.limits.max_type_depth) known_parts
+
+  pub known_variants : (c : Concrete) → Extends (variants_of (known_part K) c) (variants_of D c)
+  known_variants (instance_of id arguments) =
+      let fields = λ (definition : TypeDefinition) (e : Environment).
+        traverse (traverse (concrete_type D.target e)) definition.variants in
+      let within = λ (d : Declarations) (definition : TypeDefinition).
+        bind (instantiate d definition.generics (from_args arguments)) (fields definition) in
+      bind_extends (K.types id) (D.types id) (within (known_part K)) (within D) (K.has_types id)
+        λ definition.
+          instance_extends definition.generics (from_args arguments) (fields definition) λ e f h.
+            traverse_extends (traverse (concrete_type D.target e))
+              (traverse (concrete_type D.target f))
+              (traverse_extends (concrete_type D.target e) (concrete_type D.target f)
+                (type_extends D.target h))
+              definition.variants
+  known_variants _ = λ _ found. found
+
+  -- The program's, which compute wherever the known ones do.
+  abbrev pub variants_in : Concrete → Option (List (List Concrete))
+  variants_in c = elim (variants_of (known_part K) c) [
+    | some found ↦ some found
+    | none ↦ variants_of D c
+  ]
+
+  pub all_variants : (c : Concrete) → variants_of D c ≡ variants_in c
+  all_variants c =
+      (elim (variants_of (known_part K) c)
+          as (λ o.
+            Extends o (variants_of D c)
+            → variants_of D c ≡ elim o as (λ _. Option (List (List Concrete))) [
+              | some found ↦ some found
+              | none ↦ variants_of D c
+            ]) [ some found ↦ λ h. h found refl | none ↦ λ _. refl ])
+        (known_variants c)
+
+  pub known_trait : (trait : ℕ) (witness : Concrete)
+      → Extends (of_trait (known_part K) trait witness) (of_trait D trait witness)
+  known_trait trait (witness_of id arguments) =
+      let found = λ (impl : Impl) (_ : Environment).
+        only_if (eqb impl.trait trait) (witness_of id arguments) in
+      let within = λ (d : Declarations) (impl : Impl).
+        bind (instantiate d impl.generics (from_args arguments)) (found impl) in
+      bind_extends (K.impls id) (D.impls id) (within (known_part K)) (within D) (K.has_impls id)
+        λ impl.
+          instance_extends impl.generics (from_args arguments) (found impl) λ _ _ _ _ same. same
+  known_trait _ _ = nothing_extends none
+
+  pub known_method : (witness : Concrete) (trait index : ℕ) (more : List Concrete)
+      → Extends
+          (method_of (known_part K) witness trait index more)
+          (method_of D witness trait index more)
+  known_method (witness_of id arguments) trait index more =
+      let callee = λ (impl : Impl) (entry : ℕ × List ℕ) (own : List Concrete).
+        only_if {A = Callee} (eqb impl.trait trait)
+          (record { id = entry.0; generic_args = own ++ more }) in
+      let filled = λ (impl : Impl) (e : Environment) (entry : ℕ × List ℕ).
+        bind (traverse (lookup e) entry.1) (callee impl entry) in
+      let found =
+        λ (impl : Impl) (e : Environment). bind (get_elem? impl.methods index) (filled impl e) in
+      let within = λ (d : Declarations) (impl : Impl).
+        bind (instantiate d impl.generics (from_args arguments)) (found impl) in
+      bind_extends (K.impls id) (D.impls id) (within (known_part K)) (within D) (K.has_impls id)
+        λ impl. instance_extends impl.generics (from_args arguments) (found impl) λ e f h.
+          bind_extends (get_elem? impl.methods index) (get_elem? impl.methods index) (filled impl e)
+            (filled impl f) (λ _ same. same)
+            λ entry.
+              then_extends (traverse (lookup e) entry.1) (traverse (lookup f) entry.1)
+                (callee impl entry)
+                (traverse_extends (lookup e) (lookup f) (lookup_extends h) entry.1)
+  known_method _ _ _ _ = nothing_extends none

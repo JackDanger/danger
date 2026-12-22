@@ -1,0 +1,565 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A draft's places, as one tree for each variable, and what the draft does with each.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Ends use
+    FindsBelow, Holds, HoldsAll, HoldsAny, PlaceSizes, Stays, entry_end, origin_end, step_end,
+    ty_end
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from native.List use length as vec_len };
+
+use base::checked::to_u32;
+use base::{ItemId, ItemIndex, SmallVec, Span};
+use limits::MANY_CHILDREN;
+use std::marker::Model;
+use types::Ty;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place(u32);
+
+impl Place {
+    pub fn index(self) -> usize
+        ensures { result ≡ self.field-0 }
+    {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Also from a slice or a `dyn` pointer to its contents, which a typed body has no step for.
+    Deref,
+    Field(u32),
+    Payload { variant: u32, index: u32 },
+    /// At the index in this variable.
+    Element(Place),
+}
+
+/// A step that names no place, and so means the same in every draft.
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    Deref,
+    Field { variant: u32, index: u32 },
+}
+
+/// Each part comes with the type that it leads to.
+pub(crate) type Path = Vec<(Part, Ty)>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Local {
+    /// Empty for a temporary.
+    pub(crate) name: Span,
+    pub(crate) span: Span,
+    pub(crate) is_mutable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    Variable(Local),
+    Inside(Place, Step),
+}
+
+/// What is done with exactly one place, somewhere in the draft.
+#[derive(Clone, Copy)]
+pub(crate) enum Use {
+    Read,
+    Switched,
+    Shared,
+    Lent,
+    Written,
+    Moved,
+    Unpacked,
+    /// One of its parts is moved or dropped on its own.
+    Split,
+    Released,
+    /// A reachable statement assigns over it.
+    Stored,
+    /// It can't be left full at the end of its scope.
+    Tracked,
+    /// A variable that is such a place, or has one in it or behind it.
+    HoldsTracked,
+    Dropped,
+    /// A variable with something in it or behind it that is dropped.
+    DroppedFrom,
+    /// A variable with a drop flag somewhere in it or behind it.
+    Flagged,
+    /// It is in scope, and may hold a value, at an `await`.
+    Suspended,
+    /// The future of an `await`.
+    Awaited,
+    /// Its `let` has no value.
+    Unassigned,
+    Pinned,
+    /// A variable that isn't pinned until a borrow pins it, and whose type isn't `Unpin`.
+    PinnedLater,
+    /// It holds what was in a box that is dropped at another time.
+    Unboxed,
+    /// Patterns leave nothing in it whose drop does anything.
+    Emptied,
+    /// It is or holds a box whose value has been moved to a variable.
+    HoldsEmptied,
+    /// Such a variable, if a loop that began after the move uses it.
+    UsedInLoop,
+    /// Such a variable, if it outlasts a turn of the loop that the move is in.
+    OutlastsTurn,
+    /// Such a variable, if its scope may go on without the move.
+    MayBeUnfilled,
+    /// An element whose index has been checked.
+    InBounds,
+    /// An operand that is released if its statement isn't reached.
+    Pending,
+    /// A shared reference that a guard has in place of a variable that will be a mutable one.
+    StandIn,
+}
+
+fn bit(it: Use) -> u32 {
+    match it {
+        Use::Read => 1 << 0,
+        Use::Switched => 1 << 1,
+        Use::Shared => 1 << 2,
+        Use::Lent => 1 << 3,
+        Use::Written => 1 << 4,
+        Use::Moved => 1 << 5,
+        Use::Unpacked => 1 << 6,
+        Use::Split => 1 << 7,
+        Use::Released => 1 << 8,
+        Use::Suspended => 1 << 9,
+        Use::Unassigned => 1 << 10,
+        Use::Pinned => 1 << 11,
+        Use::Dropped => 1 << 12,
+        Use::Flagged => 1 << 13,
+        Use::Tracked => 1 << 14,
+        Use::Pending => 1 << 15,
+        Use::Unboxed => 1 << 16,
+        Use::Emptied => 1 << 17,
+        Use::Stored => 1 << 18,
+        Use::StandIn => 1 << 19,
+        Use::HoldsEmptied => 1 << 20,
+        Use::UsedInLoop => 1 << 21,
+        Use::InBounds => 1 << 22,
+        Use::DroppedFrom => 1 << 23,
+        Use::Awaited => 1 << 24,
+        Use::PinnedLater => 1 << 25,
+        Use::HoldsTracked => 1 << 26,
+        Use::OutlastsTurn => 1 << 27,
+        Use::MayBeUnfilled => 1 << 28,
+    }
+}
+
+fn key(parent: Place, step: Step) -> ItemId {
+    let low = match step {
+        Step::Deref => 0,
+        Step::Field(index) | Step::Element(Place(index)) => index,
+        Step::Payload { variant, index } => variant.rotate_left(16) ^ index,
+    };
+    ItemId::from_bits((parent.0 as u64) << 32 | low as u64)
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    ty: Ty,
+    origin: Origin,
+    uses: u32,
+    last_child: Option<Place>,
+    earlier_sibling: Option<Place>,
+    child_count: u32,
+}
+
+#[derive(Drop)]
+pub(crate) struct Places {
+    entries: Vec<Entry>,
+    /// Once some place has many children, every child by its parent and step.
+    children: Option<Box<ItemIndex>>,
+    ghost invariant: {
+        (bound entries entry_end ≤ vec_len entries)
+          × IfSome children λ index. FindsBelow (index) (vec_len entries)
+    },
+}
+
+/// A contract sees only how many there are, and how many types they need.
+impl Model for Places {
+    ghost Value = { PlaceSizes };
+
+    ghost Places = {
+        λ entries children. record {
+          count = vec_len entries;
+          terms = bound entries (λ x. ty_end x.ty);
+        }
+    };
+}
+
+impl Places {
+    pub fn new() -> Self
+        ensures has { result.count ≡ 0 }
+        ensures typed { result.terms ≡ 0 }
+    {
+        Places {
+            entries: Vec::new(),
+            children: None,
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures typed { self.new.terms ≡ 0 }
+    {
+        self.entries.clear();
+        self.children = None;
+    }
+
+    pub fn len(&self) -> u32
+        ensures { result ≡ self.now.count }
+    {
+        to_u32(self.entries.len())
+    }
+
+    pub fn at(&self, index: u32) -> Place
+        requires { index < self.now.count }
+        ensures { Holds self.now result }
+    {
+        Place(index)
+    }
+
+    #[inline(always)]
+    pub fn add_variable(&mut self, local: Local, ty: Ty) -> Place
+        ensures has { Holds self.new result }
+        ensures grows { self.old.count ≤ self.new.count }
+        ensures typed { self.new.terms ≤ max self.old.terms (ty_end ty) }
+    {
+        self.add(Origin::Variable(local), ty)
+    }
+
+    pub fn add_child(&mut self, parent: Place, step: Step, ty: Ty) -> Place
+        requires parent { Holds self.old parent }
+        requires step { step_end step ≤ self.old.count }
+        ensures has { Holds self.new result }
+        ensures grows { self.old.count ≤ self.new.count }
+        ensures typed { self.new.terms ≤ max self.old.terms (ty_end ty) }
+    {
+        let place = self.add(Origin::Inside(parent, step), ty);
+        self.attach(place, parent, step);
+        place
+    }
+
+    /// Makes a variable, with all that is in it, a part of another place.
+    pub fn attach(&mut self, place: Place, parent: Place, step: Step)
+        requires place { Holds self.old place }
+        requires parent { Holds self.old parent }
+        requires step { step_end step ≤ self.old.count }
+        ensures { Stays self.old self.new }
+    {
+        let sibling = self.last_child(parent);
+        let part = &mut self.entries[place.index()];
+        part.origin = Origin::Inside(parent, step);
+        part.earlier_sibling = sibling;
+        self.set_last_child(parent, place);
+        if self.children.is_some() || self.entries[parent.index()].child_count >= MANY_CHILDREN {
+            self.note_child(place, parent, step);
+        }
+    }
+
+    #[cold]
+    fn note_child(&mut self, place: Place, parent: Place, step: Step)
+        requires { Holds self.old place }
+        ensures { Stays self.old self.new }
+    {
+        match &mut self.children {
+            Some(children) => children.insert(key(parent, step), place.index()),
+            None => self.children = Some(Box::new(self.all_children())),
+        }
+    }
+
+    fn all_children(&self) -> ItemIndex
+        ensures { FindsBelow result self.now.count }
+    {
+        let mut children = ItemIndex::new();
+        for index in 0..self.len() {
+            if let Origin::Inside(parent, step) = self.origin(Place(index)) {
+                children.insert(key(parent, step), index as usize);
+            }
+        }
+        children
+    }
+
+    fn set_last_child(&mut self, parent: Place, child: Place)
+        requires parent { Holds self.old parent }
+        requires child { Holds self.old child }
+        ensures { Stays self.old self.new }
+    {
+        let whole = &mut self.entries[parent.index()];
+        whole.last_child = Some(child);
+        whole.child_count = whole.child_count.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn ty(&self, place: Place) -> Ty
+        requires { Holds self.now place }
+        ensures typed { ty_end result ≤ self.now.terms }
+    {
+        self.entries[place.index()].ty
+    }
+
+    pub fn set_ty(&mut self, place: Place, ty: Ty)
+        requires { Holds self.old place }
+        ensures has { self.new.count ≡ self.old.count }
+        ensures typed { self.new.terms ≤ max self.old.terms (ty_end ty) }
+    {
+        let entry = &mut self.entries[place.index()];
+        entry.ty = ty;
+    }
+
+    #[inline]
+    pub fn origin(&self, place: Place) -> Origin
+        requires { Holds self.now place }
+        ensures { origin_end result ≤ self.now.count }
+    {
+        self.entries[place.index()].origin
+    }
+
+    pub fn step(&self, place: Place) -> Option<Step>
+        requires { Holds self.now place }
+    {
+        match self.origin(place) {
+            Origin::Variable(_) => None,
+            Origin::Inside(_, step) => Some(step),
+        }
+    }
+
+    pub fn root(&self, place: Place) -> Place
+        requires { Holds self.now place }
+        ensures { Holds self.now result }
+    {
+        let mut current = place;
+        while let Origin::Inside(parent, _) = self.origin(current) {
+            current = parent;
+        }
+        current
+    }
+
+    /// The first array or slice on the way to a place, since any two indices may be equal. Or else the place.
+    pub fn outside_elements(&self, place: Place) -> Place
+        requires { Holds self.now place }
+    {
+        let (mut whole, mut current) = (place, place);
+        while let Origin::Inside(parent, step) = self.origin(current) {
+            if let Step::Element(_) = step {
+                whole = parent;
+            }
+            current = parent;
+        }
+        whole
+    }
+
+    pub fn is_within(&self, place: Place, whole: Place) -> bool
+        requires { Holds self.now place }
+    {
+        let mut current = place;
+        while current != whole
+            && let Origin::Inside(parent, _) = self.origin(current)
+        {
+            current = parent;
+        }
+        current == whole
+    }
+
+    /// The first variable that has its address taken, or a part's.
+    pub fn first_addressed(&self) -> Option<Span> {
+        for it in &self.entries {
+            if it.uses & (bit(Use::Shared) | bit(Use::Lent)) != 0
+                && let Some(span) = self.variable_holding(it.origin)
+            {
+                return Some(span);
+            }
+        }
+        None
+    }
+
+    fn variable_holding(&self, origin: Origin) -> Option<Span>
+        requires { origin_end origin ≤ self.now.count }
+    {
+        let mut current = origin;
+        loop {
+            match current {
+                Origin::Variable(local) => return Some(local.span),
+                Origin::Inside(_, Step::Deref) => return None,
+                Origin::Inside(parent, _) => current = self.origin(parent),
+            }
+        }
+    }
+
+    pub fn is_in_payload(&self, place: Place) -> bool
+        requires { Holds self.now place }
+    {
+        let mut current = place;
+        while let Origin::Inside(parent, step) = self.origin(current) {
+            if matches!(step, Step::Payload { .. }) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn find(&self, parent: Place, step: Step) -> Option<Place>
+        requires { Holds self.now parent }
+        ensures { HoldsAny self.now result }
+    {
+        match &self.children {
+            Some(children) => self.look_up(children, parent, step),
+            None => self.search(parent, step),
+        }
+    }
+
+    #[cold]
+    fn look_up(&self, children: &ItemIndex, parent: Place, step: Step) -> Option<Place>
+        requires parent { Holds self.now parent }
+        requires children { FindsBelow children.now self.now.count }
+        ensures { HoldsAny self.now result }
+    {
+        let child = Place(children.get(key(parent, step))? as u32);
+        // Another child may have the same key.
+        match self.origin(child) {
+            Origin::Inside(above, other) if above == parent && other == step => Some(child),
+            _ => self.search(parent, step),
+        }
+    }
+
+    #[inline(always)]
+    fn search(&self, parent: Place, step: Step) -> Option<Place>
+        requires { Holds self.now parent }
+        ensures { HoldsAny self.now result }
+    {
+        let mut candidate = self.last_child(parent);
+        while let Some(child) = candidate {
+            if matches!(self.origin(child), Origin::Inside(_, other) if other == step) {
+                break;
+            }
+            candidate = self.earlier_sibling(child);
+        }
+        candidate
+    }
+
+    /// With `earlier_sibling`, this lists the children without copying them.
+    #[inline]
+    pub fn last_child(&self, parent: Place) -> Option<Place>
+        requires { Holds self.now parent }
+        ensures { HoldsAny self.now result }
+    {
+        self.entries[parent.index()].last_child
+    }
+
+    #[inline]
+    pub fn earlier_sibling(&self, child: Place) -> Option<Place>
+        requires { Holds self.now child }
+        ensures { HoldsAny self.now result }
+    {
+        self.entries[child.index()].earlier_sibling
+    }
+
+    #[inline]
+    pub fn has_children(&self, parent: Place) -> bool
+        requires { Holds self.now parent }
+    {
+        self.entries[parent.index()].last_child.is_some()
+    }
+
+    pub fn children(&self, parent: Place) -> SmallVec<Place>
+        requires { Holds self.now parent }
+        ensures { HoldsAll self.now result }
+    {
+        let mut children = SmallVec::new();
+        let mut next = self.last_child(parent);
+        while let Some(child) = next {
+            children.push(child);
+            next = self.earlier_sibling(child);
+        }
+        children
+    }
+
+    /// The next place in a walk from `whole` over all that is within it. Each place comes before
+    /// its `children`, which are skipped unless the walk `enters` it.
+    pub fn next_within(&self, whole: Place, place: Place, enters: bool) -> Option<Place>
+        requires { Holds self.now place }
+        ensures { HoldsAny self.now result }
+    {
+        if enters && self.has_children(place) {
+            return self.last_child(place);
+        }
+        let mut current = place;
+        while current != whole
+            && let Origin::Inside(parent, _) = self.origin(current)
+        {
+            let sibling = self.earlier_sibling(current);
+            if sibling.is_some() {
+                return sibling;
+            }
+            current = parent;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn mark(&mut self, place: Place, it: Use)
+        requires { Holds self.old place }
+        ensures { Stays self.old self.new }
+    {
+        let entry = &mut self.entries[place.index()];
+        entry.uses |= bit(it);
+    }
+
+    #[inline]
+    pub fn is(&self, place: Place, it: Use) -> bool
+        requires { Holds self.now place }
+    {
+        self.entries[place.index()].uses & bit(it) != 0
+    }
+
+    pub fn is_passed_on(&self, place: Place) -> bool
+        requires { Holds self.now place }
+    {
+        self.is(place, Use::Read) || self.is(place, Use::Shared)
+    }
+
+    pub fn is_used(&self, place: Place) -> bool
+        requires { Holds self.now place }
+    {
+        self.entries[place.index()].uses & !bit(Use::HoldsEmptied) != 0
+    }
+
+    /// Whether it, or a part of it that isn't behind a pointer, is written or lent.
+    pub fn is_changed(&self, place: Place) -> bool
+        requires { Holds self.now place }
+    {
+        let mut next = Some(place);
+        while let Some(part) = next {
+            let is_inline = part == place || self.step(part) != Some(Step::Deref);
+            if is_inline && (self.is(part, Use::Written) || self.is(part, Use::Lent)) {
+                return true;
+            }
+            next = self.next_within(place, part, is_inline);
+        }
+        false
+    }
+
+    fn add(&mut self, origin: Origin, ty: Ty) -> Place
+        requires { origin_end origin ≤ self.old.count }
+        ensures has { Holds self.new result }
+        ensures grows { self.old.count ≤ self.new.count }
+        ensures typed { self.new.terms ≤ max self.old.terms (ty_end ty) }
+    {
+        let place = Place(self.len());
+        self.entries.push(Entry {
+            ty,
+            origin,
+            uses: 0,
+            last_child: None,
+            earlier_sibling: None,
+            child_count: 0,
+        });
+        place
+    }
+}

@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Reading signals from a descriptor.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBits, eqList, eqNat, eqOption, none, some, if◌then◌else◌, ◌!=◌,
+  ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Commands.{FileKind, eqFileKind}
+use X86User.Abi.Signal.{
+  NSIGPOLL, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP, SI_SIGIO, SI_TIMER, SI_USER,
+  Signo,
+}
+use X86User.Linux.Descriptors.{State-fdInfo, State-refuses, State-since, atRequest, onReply}
+use X86User.Linux.Interface.{SigInfo, SyscallReply}
+use X86User.Linux.Monad.{M, isErrno}
+use X86User.Linux.Signal.Pending.{siginfoBytes, timerOf}
+use X86User.Linux.State.{Reading, State, ThreadGroup-dying}
+use X86User.Machine.KernelOps.{admitIf}
+use X86User.Machine.KernelProg
+
+-- Where details go: the offset in the record, that in `SigInfo.fields`, and the size. Those of
+-- faults are left out.
+unfoldable pub recordLayout : (signo : Signo) (code : Bits 32) → List (Nat × Nat × Nat)
+recordLayout signo code =
+    let sender : List (Nat × Nat × Nat) = [ (12, 0, 8) ] in
+    let value : List (Nat × Nat × Nat) = [ (44, 8, 4), (48, 8, 8) ] in
+    let poll : List (Nat × Nat × Nat) = [ (20, 8, 4), (28, 0, 4) ] in
+    if code == SI_TIMER then (24, 0, 4) ∷ value
+    else if code == SI_SIGIO then poll
+    else if Bits.msb code then sender ++ value
+    else if code == SI_USER then sender
+    else if List.contains [ SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS ] signo then []
+    else if NSIGPOLL <ᵇ Bits.toNat code then sender
+    else if signo == SIGCHLD then (40, 8, 4) ∷ (56, 16, 16) ∷ sender
+    else poll
+
+-- The bytes start with the 128 of `signalfd_siginfo`.
+unfoldable pub isRecord : (g : SigInfo) (bytes : List Byte) → Bool
+isRecord g bytes =
+    128 ≤ᵇ List.length bytes
+    && List.take 12 bytes == List.take 12 (siginfoBytes g)
+    && List.all (recordLayout g.signo (Option.getD g.code SI_USER)) λ y.
+      List.take y.2 (List.drop y.0 bytes) == List.take y.2 (List.drop y.1 (Bits.toBytes g.fields))
+
+-- One record for each signal taken. That of a timer may be missing.
+unfoldable pub reports : (bytes : List Byte) (taken : List SigInfo) → Bool
+reports bytes [] = List.isEmpty bytes
+reports bytes (g ∷ rest) =
+    (isRecord g bytes && reports (List.drop 128 bytes) rest)
+    || (Option.isSome (timerOf g) && reports bytes rest)
+
+-- The kind of file, if that has held since the read began.
+unfoldable pub Reading-kind : (r : Reading) (x : State) → Option FileKind
+Reading-kind r x = (State-fdInfo (State-since x r.thread r.table) r.fd).kind
+
+-- The thread may be reading a `signalfd`, and has room left.
+unfoldable pub State-mayTake : (x : State) (i : Nat) → Bool
+State-mayTake x i = List.any x.readings λ r.
+    r.thread == i
+    && Option.all (λ k. k == FileKind.signalfd) (Reading-kind r x)
+    && Option.all (λ k. List.countP (λ g. timerOf g == none) r.taken <ᵇ k) r.room
+
+unfoldable pub noteTaken : (i : Nat) (taken : Option SigInfo) (x : State) → State
+noteTaken i taken x = record x {
+  readings =
+      List.map
+        (λ (r : Reading).
+          if r.thread == i then record r { taken = r.taken ++ List.ofOption taken } else r)
+        x.readings;
+}
+
+unfoldable pub setReading : (i : Nat) (new : List Reading) (x : State) → State
+setReading i new x = record x { readings = new ++ List.filter (λ r. r.thread != i) x.readings }
+
+-- A read of a known `signalfd` gives the records of the signals taken.
+unfoldable pub Reading-fits : (r : Reading) (x : State) (a : SyscallReply) → Bool
+Reading-fits r x a =
+    Reading-kind r x != some FileKind.signalfd
+    || reports
+        (if isErrno a.result then [] else List.take (Bits.toNat a.result) (List.headD a.outputs []))
+        r.taken
+
+unfoldable pub readingSignals :
+    (i fd : Nat) (x : State) (room : Option Nat) (c : M SyscallReply) → M SyscallReply
+readingSignals i fd x room c =
+    let new : Reading = record { thread = i; fd = fd; table = x.fds; room = room; taken = [] } in
+    let fits : State → SyscallReply → Bool = λ y a.
+      Reading-fits (Option.getD (List.find? (λ r. r.thread == i) y.readings) new) y a
+      || Option.isNone room
+      || ThreadGroup-dying y.group
+      || State-refuses y a.result in
+    atRequest (setReading i [ new ])
+      (KernelProg.interpret (onReply λ a y. admitIf (fits y) a (setReading i [] y)) c)

@@ -1,0 +1,546 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bare predicates pass through bind, so they can be proved of MIR a statement at a time.
+from RattleDenotation.Context use Action, Context, concrete, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, check_result, context_of, denotation, exiting, finish_with, goes_on, normally,
+    or_fault, reserving, returned_value, returning, run_action, run_body, run_function,
+    run_statement
+from RattleDenotation.Expressions use Locals, callee_too_deep, evaluate, read, read_callee, update
+from RattleDenotation.Operations use
+    Builtin, Call, Invocation, Op, Room, abort, call, for_frame, for_tables, reserve
+from RattleDenotation.Program use Program, enter
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    Body, Function, Local, Rvalue, Statement, Ty, assign, return, seq, skip, type_overflow
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleSep.Proofs.OneStep use as_one_step, may_loop
+from RattleSep.Proofs.Solution use interp_calls-bind, interp_calls-node, solution_unfold
+from RattleSep.Triple.Predicates use
+    HasPathTo, MayReturn, PerformsOnly, ReturnsOnly, here, solution, through
+from RattleSpecs.Termination use
+    HasChild, HasPathToDo, IsFree, IsTerminating, MayPerform, PathsEnd, Root, every_child, further,
+    interp_calls, is_wait, now, waits
+from RattleTrees.Proofs.Tree use root-bind, root-node
+from RattleTrees.Tree use
+    Choice, Node, Signature, Tree, choose, fault, fin, graft, node, op, pure, ret, root, trigger,
+    ◌>>=◌, ◌⊕◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub followed_by :
+    {E : Signature} {A B : Type 0} → Node E A (Tree E A) → (A → Tree E B) → Node E B (Tree E B)
+followed_by n next = graft (λ a. root (next a)) (λ u. u >>= next) n
+
+mod _ {A B : Type 0} (next : A → Tree Op B) where
+  abbrev PathBy : Root A → B → Type 0
+  PathBy first b = (a : A) × HasPathTo a first × MayReturn (next a) b
+
+  longer : (b : B) (first child : Root A) → HasChild first child → PathBy child b → PathBy first b
+  longer b first child is_child (a, path, rest) = (a, through first child is_child path, rest)
+
+  one_step_back : (b : B) (child : Root B) (first : Root A)
+      → HasChild (followed_by first next) child
+      → HasPathTo b child
+      → ((n : Root A) → followed_by n next ≡ child → PathBy n b)
+      → PathBy first b
+  one_step_back b child (ret a) is_child path _ = (a, here, through _ child is_child path)
+  one_step_back b child fault is_child _ _ = absurd is_child
+  one_step_back b child (choose arity k) (x, e) _ rest =
+      longer b (choose arity k) (root (k x)) (x, refl)
+        (rest (root (k x)) (sym (root-bind (k x) next) ∙ e))
+  one_step_back b child (op o k) (x, e) _ rest =
+      longer b (op o k) (root (k x)) (x, refl) (rest (root (k x)) (sym (root-bind (k x) next) ∙ e))
+
+  at_the_end : (b : B) (first : Root A) → followed_by first next ≡ ret b → PathBy first b
+  at_the_end b (ret a) e = (a, here, subst (HasPathTo b) (sym e) here)
+  at_the_end b _ e = absurd cc
+
+  path_splits : (b : B) (whole : Root B)
+      → HasPathTo b whole
+      → (first : Root A) → followed_by first next ≡ whole
+      → PathBy first b
+  path_splits b _ here first e = at_the_end b first e
+  path_splits b _ (through parent child is_child path) first e =
+      one_step_back b child first (subst (λ n. HasChild n child) (sym e) is_child) path
+        λ n f. path_splits b child path n f
+
+  ends_at_node : (first : Root A)
+      → waits first ≡ false
+      → ((a : A) → HasPathTo a first → IsTerminating (next a))
+      → ((child : Root A) → HasChild first child → PathsEnd (followed_by child next))
+      → PathsEnd (followed_by first next)
+  ends_at_node (ret a) _ after _ = after a here
+  ends_at_node fault _ _ _ = every_child fault refl λ _ h. absurd h
+  ends_at_node (choose arity k) _ _ each = every_child _ refl λ child h.
+      subst PathsEnd (sym (root-bind (k h.0) next) ∙ h.1) (each (root (k h.0)) (h.0, refl))
+  ends_at_node (op o k) prompt _ each = every_child _ prompt λ child h.
+      subst PathsEnd (sym (root-bind (k h.0) next) ∙ h.1) (each (root (k h.0)) (h.0, refl))
+
+  both_end : (first : Root A)
+      → PathsEnd first
+      → ((a : A) → HasPathTo a first → IsTerminating (next a))
+      → PathsEnd (followed_by first next)
+  both_end _ (every_child first prompt each) after =
+      ends_at_node first prompt after λ child is_child.
+        both_end child (each child is_child) λ a path. after a (through first child is_child path)
+
+  abbrev DoneBy : Root A → Builtin → Type 0
+  DoneBy first o = HasPathToDo o first ⊎ ((a : A) × HasPathTo a first × MayPerform (next a) o)
+
+  done_later :
+      (o : Builtin) (first child : Root A) → HasChild first child → DoneBy child o → DoneBy first o
+  done_later _ first child is_child (inl path) = inl (further first child is_child path)
+  done_later _ first child is_child (inr (a, path, rest)) =
+      inr (a, through first child is_child path, rest)
+
+  done_after : (o : Builtin) (child : Root B) (first : Root A)
+      → HasChild (followed_by first next) child
+      → HasPathToDo o child
+      → ((n : Root A) → followed_by n next ≡ child → DoneBy n o)
+      → DoneBy first o
+  done_after _ child (ret a) is_child path _ = inr (a, here, further _ child is_child path)
+  done_after _ _ fault is_child _ _ = absurd is_child
+  done_after o _ (choose arity k) (x, e) _ rest =
+      done_later o (choose arity k) (root (k x)) (x, refl)
+        (rest (root (k x)) (sym (root-bind (k x) next) ∙ e))
+  done_after o _ (op p k) (x, e) _ rest =
+      done_later o (op p k) (root (k x)) (x, refl)
+        (rest (root (k x)) (sym (root-bind (k x) next) ∙ e))
+
+  done_now : (o : Builtin) (k : Op.Answer o → Tree Op B) (first : Root A)
+      → followed_by first next ≡ op o k
+      → DoneBy first o
+  done_now o k (ret a) e = inr (a, here, subst (HasPathToDo o) (sym e) (now k))
+  done_now o _ (op p k) e =
+      let name = λ (n : Root B). elim n as (λ _. Builtin) [ op it _ ↦ it | _ ↦ o ] in
+      inl (subst (λ it. HasPathToDo it (op p k)) (ap name e) (now k))
+  done_now _ _ _ e = absurd cc
+
+  doing_splits : (o : Builtin) (whole : Root B)
+      → HasPathToDo o whole
+      → (first : Root A) → followed_by first next ≡ whole
+      → DoneBy first o
+  doing_splits o _ (now k) first e = done_now o k first e
+  doing_splits o _ (further parent child is_child path) first e =
+      done_after o child first (subst (λ n. HasChild n child) (sym e) is_child) path
+        λ n f. doing_splits o child path n f
+
+-- What a node needs, if its children need `Holds` and its operation `Fine`.
+abbrev pub AtNode : {A : Type 0} (Holds : Tree Op A → Type 0) (Fine : Builtin → Type 0)
+    → (A → Type 0)
+    → Root A
+    → Type 0
+AtNode _ _ Q (ret a) = Q a
+AtNode _ _ _ fault = Unit {0}
+AtNode Holds _ _ (choose arity next) = (choice : Choice arity) → Holds (next choice)
+AtNode Holds Fine _ (op o next) = Fine o × ((answer : Op.Answer o) → Holds (next answer))
+
+child_holds :
+    {A : Type 0} (Holds : Tree Op A → Type 0) (Fine : Builtin → Type 0) (Q : A → Type 0)
+    (n child : Root A)
+    → AtNode Holds Fine Q n
+    → HasChild n child
+    → (t : Tree Op A) × (root t ≡ child) × Holds t
+child_holds _ _ _ (choose _ next) _ h (x, e) = (next x, e, h x)
+child_holds _ _ _ (op _ next) _ h (x, e) = (next x, e, h.1 x)
+child_holds _ _ _ _ _ _ none_such = absurd none_such
+
+-- It returns only what Q allows, and terminates if `ends`.
+pub record Yields {A : Type 0} (ends : Bool) (run : Tree Op A) (Q : A → Type 0) : Type 0 where
+  pub results : ReturnsOnly run Q
+  pub terminating : ends ≡ true → IsTerminating run
+
+mod _ {A : Type 0} (ends : Bool) (Q : A → Type 0) where
+  abbrev pub NodeYields : Root A → Type 0
+  NodeYields = AtNode (λ t. Yields ends t Q) (λ o. ends ≡ true → is_wait o ≡ false) Q
+
+  child_yields : (n child : Root A)
+      → NodeYields n
+      → HasChild n child
+      → (t : Tree Op A) × (root t ≡ child) × Yields ends t Q
+  child_yields = child_holds (λ t. Yields ends t Q) (λ o. ends ≡ true → is_wait o ≡ false) Q
+
+  node_results : (a : A) (n : Root A) → HasPathTo a n → NodeYields n → Q a
+  node_results a _ here h = h
+  node_results a _ (through n child is_child path) h =
+      let (t, e, rest) = child_yields n child h is_child in
+      rest.results a (subst (HasPathTo a) (sym e) path)
+
+  is_prompt : (n : Root A) → NodeYields n → ends ≡ true → waits n ≡ false
+  is_prompt (op o _) h = h.0
+  is_prompt _ h = λ _. refl
+
+mod _ {A : Type 0} {ends : Bool} {Q : A → Type 0} where
+  pub yields_more : {run : Tree Op A} {P : A → Type 0}
+      → Yields ends run P
+      → ((a : A) → P a → Q a)
+      → Yields ends run Q
+  yields_more h more = record {
+    results = λ a path. more a (h.results a path);
+    terminating = h.terminating;
+  }
+
+  pub node_yields : (n : Root A) → NodeYields ends Q n → Yields ends (node n) Q
+  node_yields n h = record {
+    results = λ a path. node_results ends Q a n (subst (HasPathTo a) (root-node n) path) h;
+    terminating = λ must. subst PathsEnd (sym (root-node n)) (
+        every_child n (is_prompt ends Q n h must) λ child is_child.
+          let (t, e, rest) = child_yields ends Q n child h is_child in
+          subst PathsEnd e (rest.terminating must));
+  }
+
+  pub bind_yields : {B : Type 0} (t : Tree Op B) (next : B → Tree Op A)
+      → Yields ends t (λ b. Yields ends (next b) Q)
+      → Yields ends (t >>= next) Q
+  bind_yields t next h = record {
+    results = λ a path.
+        let (b, first, rest) = path_splits next a _ path (root t) (sym (root-bind t next)) in
+        (h.results b first).results a rest;
+    terminating = λ must.
+        subst PathsEnd (sym (root-bind t next)) (
+          both_end next (root t) (h.terminating must)
+            λ b path. (h.results b path).terminating must);
+  }
+
+-- It returns only what Q allows, and performs only what `Allowed` allows or no limit can ban.
+pub record KeepsTo {A : Type 0} (Allowed : Builtin → Type 0) (run : Tree Op A) (Q : A → Type 0)
+    : Type 0 where
+  pub results : Yields false run Q
+  pub performs : PerformsOnly run Allowed
+
+mod _ {A : Type 0} (Allowed : Builtin → Type 0) (Q : A → Type 0) where
+  abbrev pub NodeKeepsTo : Root A → Type 0
+  NodeKeepsTo = AtNode (λ t. KeepsTo Allowed t Q) (λ o. IsFree o ⊎ Allowed o) Q
+
+  node_still_yields : (n : Root A) → NodeKeepsTo n → NodeYields false Q n
+  node_still_yields (choose _ _) h = λ x. (h x).results
+  node_still_yields (op _ _) h = (λ clash. absurd (cc only clash), λ x. (h.1 x).results)
+  node_still_yields _ h = h
+
+  node_performs :
+      (o : Builtin) (n : Root A) → HasPathToDo o n → NodeKeepsTo n → IsFree o ⊎ Allowed o
+  node_performs _ _ (now _) h = h.0
+  node_performs o _ (further n child is_child path) h =
+      let (t, e, rest) =
+        child_holds (λ t. KeepsTo Allowed t Q) (λ it. IsFree it ⊎ Allowed it) Q n child h
+          is_child in
+      rest.performs o (subst (HasPathToDo o) (sym e) path)
+
+  pub node_keeps_to : (n : Root A) → NodeKeepsTo n → KeepsTo Allowed (node n) Q
+  node_keeps_to n h = record {
+    results = node_yields n (node_still_yields n h);
+    performs = λ o path. node_performs o n (subst (HasPathToDo o) (root-node n) path) h;
+  }
+
+  pub bind_keeps_to : {B : Type 0} (t : Tree Op B) (next : B → Tree Op A)
+      → KeepsTo Allowed t (λ b. KeepsTo Allowed (next b) Q)
+      → KeepsTo Allowed (t >>= next) Q
+  bind_keeps_to t next h = record {
+    results = bind_yields t next (yields_more h.results λ _ it. it.results);
+    performs = λ o path. elim (doing_splits next o _ path (root t) (sym (root-bind t next))) [
+      | inl early ↦ h.performs o early
+      | inr (b, first, rest) ↦ (h.results.results b first).performs o rest
+    ];
+  }
+
+-- A predicate that is proved a node at a time.
+pub record Walk : Type 1 where
+  pub Holds : {A : Type 0} → Tree Op A → (A → Type 0) → Type 0
+  pub Fine : Builtin → Type 0
+  pub more : {A : Type 0} {run : Tree Op A} {P Q : A → Type 0}
+      → Holds run P
+      → ((a : A) → P a → Q a)
+      → Holds run Q
+  pub at_node : {A : Type 0} {Q : A → Type 0} (n : Root A)
+      → AtNode (λ t. Holds t Q) Fine Q n
+      → Holds (node n) Q
+  pub then : {A B : Type 0} {Q : A → Type 0} (t : Tree Op B) (next : B → Tree Op A)
+      → Holds t (λ b. Holds (next b) Q)
+      → Holds (t >>= next) Q
+  pub overflows : Fine (abort type_overflow)
+  pub reserves : (room : Room) → Fine (reserve room)
+
+abbrev pub yielding : (ends : Bool) → Walk
+yielding ends = record {
+  Holds = Yields ends;
+  Fine = λ o. ends ≡ true → is_wait o ≡ false;
+  more = yields_more;
+  at_node = node_yields;
+  then = bind_yields;
+  overflows = λ _. refl;
+  reserves = λ _ _. refl;
+}
+
+abbrev pub keeping_to : (Allowed : Builtin → Type 0) → Walk
+keeping_to Allowed = record {
+  Holds = KeepsTo Allowed;
+  Fine = λ o. IsFree o ⊎ Allowed o;
+  more = λ h more. record { results = yields_more h.results more; performs = h.performs };
+  at_node = λ {A} {Q}. node_keeps_to Allowed Q;
+  then = λ {A} {B} {Q}. bind_keeps_to Allowed Q;
+  overflows = inl tt;
+  reserves = λ _. inl tt;
+}
+
+-- A fault passes, so `none` asks nothing.
+abbrev pub IfAny : {A : Type 0} → Option A → (A → Type 0) → Type 0
+IfAny (some a) Q = Q a
+IfAny none Q = Unit {0}
+
+pub when_found :
+    {A : Type 0} {a : A} (found : Option A) (Q : A → Type 0) → found ≡ some a → Q a → IfAny found Q
+when_found found Q e = subst (λ o. IfAny o Q) (sym e)
+
+for_any_found : {A : Type 0} (found : Option A) (Q : A → Type 0)
+    → ((a : A) → found ≡ some a → Q a)
+    → IfAny found Q
+for_any_found (some a) Q h = h a refl
+for_any_found none Q h = tt
+
+-- ---- MIR
+
+mod _ (program : Program) (walk : Walk) where
+  abbrev pub Gives : {A : Type 0} → Tree (Op ⊕ Call) A → (A → Type 0) → Type 0
+  Gives t = walk.Holds (interp_calls program t)
+
+  gives_pure : {A : Type 0} (a : A) (Q : A → Type 0) → Q a → Gives (pure a) Q
+  gives_pure a Q h =
+      subst (λ t. walk.Holds t Q) (sym (interp_calls-node program (ret a))) (walk.at_node (ret a) h)
+
+  gives_found :
+      {A : Type 0} (found : Option A) (Q : A → Type 0) → IfAny found Q → Gives (or_fault found) Q
+  gives_found (some a) Q h = gives_pure a Q h
+  gives_found none Q h =
+      subst (λ t. walk.Holds t Q) (sym (interp_calls-node program fault)) (walk.at_node fault tt)
+
+  gives_bind :
+      {A B : Type 0} {P : A → Type 0} {Q : B → Type 0} (t : Tree (Op ⊕ Call) A)
+      (next : A → Tree (Op ⊕ Call) B)
+      → Gives t P
+      → ((a : A) → P a → Gives (next a) Q)
+      → Gives (t >>= next) Q
+  gives_bind {Q} t next first rest =
+      subst (λ u. walk.Holds u Q) (sym (interp_calls-bind program t next))
+        (walk.then _ _ (walk.more first rest))
+
+  after_finding :
+      {A B : Type 0} {Q : B → Type 0} (found : Option A) (P : A → Type 0)
+      (next : A → Tree (Op ⊕ Call) B)
+      → IfAny found P
+      → ((a : A) → P a → Gives (next a) Q)
+      → Gives (or_fault found >>= next) Q
+  after_finding found P next h = gives_bind _ next (gives_found found P h)
+
+  gives_overflow : {A : Type 0} (Q : A → Type 0) → Gives (aborting type_overflow) Q
+  gives_overflow Q =
+      subst (λ t. walk.Holds t Q)
+        (sym (interp_calls-node program (op (inl (abort type_overflow)) absurd)))
+        (walk.at_node (op (abort type_overflow) λ x. interp_calls program (absurd x))
+          (walk.overflows, λ x. absurd x))
+
+  gives_reserving :
+      {A : Type 0} {Q : A → Type 0} (needed : Bool) (room : Room) (t : Tree (Op ⊕ Call) A)
+      → Gives t Q
+      → Gives (reserving needed room t) Q
+  gives_reserving {Q} true room t h =
+      subst (λ u. walk.Holds u Q) (sym (interp_calls-node program (op (inl (reserve room)) λ _. t)))
+        (walk.at_node (op (reserve room) λ _. interp_calls program t) (walk.reserves room, λ _. h))
+  gives_reserving false _ _ h = h
+
+  unless_too_deep :
+      {A B : Type 0} {Q : B → Type 0} (too_deep : Bool) (found : Option A) (P : A → Type 0)
+      (next : A → Tree (Op ⊕ Call) B)
+      → IfAny found P
+      → ((a : A) → P a → Gives (next a) Q)
+      → Gives (cond too_deep (aborting type_overflow) (or_fault found) >>= next) Q
+  unless_too_deep true _ _ next _ _ =
+      gives_bind (aborting type_overflow) next (gives_overflow λ _. ⊥) λ _ never. absurd never
+  unless_too_deep false found P next h rest = after_finding found P next h rest
+
+  gives_checked : {A : Type 0} (passes : Bool) (a : A) (Q : A → Type 0)
+      → Q a
+      → Gives (or_fault (only_if passes a)) Q
+  gives_checked true a Q h = gives_found (some a) Q h
+  gives_checked false a Q h = gives_found none Q tt
+
+  abbrev pub ActionGives : Action → (Value → Type 0) → Type 0
+  ActionGives (ret value) Q = Q value
+  ActionGives (choose arity next) Q = (choice : Choice arity) → IfAny (next choice) Q
+  ActionGives (op (inl o) next) Q = walk.Fine o × ((answer : Op.Answer o) → IfAny (next answer) Q)
+  ActionGives other Q = Gives (run_action (some other)) Q
+
+  gives_action : (action : Option Action) (Q : Value → Type 0)
+      → IfAny action (λ it. ActionGives it Q)
+      → Gives (run_action action) Q
+  gives_action none Q h = gives_found none Q tt
+  gives_action (some (ret value)) Q h = gives_pure value Q h
+  gives_action (some (choose arity next)) Q h =
+      subst (λ t. walk.Holds t Q)
+        (sym (interp_calls-node program (choose arity λ x. or_fault (next x))))
+        (walk.at_node (choose arity λ x. interp_calls program (or_fault (next x)))
+          λ x. gives_found (next x) Q (h x))
+  gives_action (some (op (inl o) next)) Q h =
+      subst (λ t. walk.Holds t Q)
+        (sym (interp_calls-node program (op (inl o) λ x. or_fault (next x))))
+        (walk.at_node (op o λ x. interp_calls program (or_fault (next x)))
+          (h.0, λ x. gives_found (next x) Q (h.1 x)))
+  gives_action (some _) Q h = h
+
+  abbrev pub Continues : (rest : Locals → Type 0) (Q : Flow → Type 0) → Flow → Type 0
+  Continues rest Q (normally locals) = rest locals
+  Continues rest Q flow = Q flow
+
+  mod _ (context : Context) (types : List Ty) where
+    abbrev pub AssignmentGives :
+        Local → Rvalue → Locals → (Flow → Type 0) → (may_loop : Bool) → Type 0
+    AssignmentGives target rvalue locals Q true =
+        Gives (run_statement context types (assign target rvalue) locals) Q
+    AssignmentGives target rvalue locals Q false =
+        IfAny (evaluate context locals rvalue)
+          λ it. ActionGives it λ value. Q (normally (update locals target value))
+
+    -- A call leaves a goal about its callee's whole tree. Any statement but these three is left as it is.
+    abbrev pub StatementGives : Statement → Locals → (Flow → Type 0) → Type 0
+    StatementGives (assign target rvalue) locals Q =
+        AssignmentGives target rvalue locals Q (may_loop rvalue)
+    StatementGives (Statement.call target name arguments) locals Q =
+        IfAny (read_callee context locals name) λ callee.
+          IfAny (traverse (read context locals) arguments) λ values.
+            IfAny (bind (get_elem? types target) (concrete context)) λ result.
+              walk.Holds (solution program (call callee values result))
+                λ value. Q (normally (update locals target value))
+    StatementGives (return source) locals Q =
+        IfAny (bind (read context locals source) λ value. some (returning value)) Q
+    StatementGives other locals Q = Gives (run_statement context types other locals) Q
+
+    abbrev pub BodyGives : Body → Locals → (Flow → Type 0) → Type 0
+    BodyGives skip locals Q = Q (normally locals)
+    BodyGives (seq first rest) locals Q =
+        StatementGives first locals (Continues (λ next. BodyGives rest next Q) Q)
+
+    gives_written : (locals : Locals) (target : Local) (Q : Flow → Type 0) (value : Value)
+        → Q (normally (update locals target value))
+        → Gives (finish_with context types locals target value) Q
+    gives_written locals target Q value h = gives_found _ Q (at_type (get_elem? types target))
+      where
+        if_typed : (b : Bool)
+            → IfAny (bind (only_if b (update locals target value)) λ next. some (normally next)) Q
+        if_typed true = h
+        if_typed false = tt
+
+        at_type : (ty : Option Ty)
+            → IfAny
+                (bind
+                  (bind ty λ t. only_if (has_type context value t) (update locals target value))
+                  λ next. some (normally next))
+                Q
+        at_type none = tt
+        at_type (some t) = if_typed (has_type context value t)
+
+    gives_assigned :
+        (target : Local) (rvalue : Rvalue) (locals : Locals) (Q : Flow → Type 0) (loops : Bool)
+        → loops ≡ may_loop rvalue
+        → AssignmentGives target rvalue locals Q loops
+        → Gives (run_statement context types (assign target rvalue) locals) Q
+    gives_assigned _ _ _ _ true _ h = h
+    gives_assigned target rvalue locals Q false e h =
+        let action = evaluate context locals rvalue in
+        let Next : Value → Type 0 = λ value. Q (normally (update locals target value)) in
+        let one = subst (λ b. cond b ⊥ (Unit {0})) e tt in
+        gives_bind _ _
+          (subst (λ t. Gives t Next)
+            (sym (as_one_step context.declarations.target action rvalue one))
+            (gives_action action Next h))
+          (gives_written locals target Q)
+
+    gives_statement : (s : Statement) (locals : Locals) (Q : Flow → Type 0)
+        → StatementGives s locals Q
+        → Gives (run_statement context types s locals) Q
+    gives_statement (assign target rvalue) locals Q h =
+        gives_assigned target rvalue locals Q (may_loop rvalue) refl h
+    gives_statement (Statement.call target name arguments) locals Q h =
+        unless_too_deep (callee_too_deep context locals name) (read_callee context locals name) _ _
+          h
+          λ callee h. after_finding (traverse (read context locals) arguments) _ _ h λ values h.
+            after_finding (bind (get_elem? types target) (concrete context)) _ _ h λ result h.
+              gives_bind (trigger (inr (call callee values result))) _ h
+                (gives_written locals target Q)
+    gives_statement (return source) locals Q h = gives_found _ Q h
+    gives_statement _ locals Q h = h
+
+    gives_body : (body : Body) (locals : Locals) (Q : Flow → Type 0)
+        → BodyGives body locals Q
+        → Gives (run_body context types body locals) Q
+    gives_body skip locals Q h = gives_pure _ Q h
+    gives_body (seq first rest) locals Q h =
+        gives_bind _ _
+          (gives_reserving (is_some (late_method first)) for_tables _
+            (gives_statement first locals _ h))
+          (elim [
+            | normally next ↦ gives_body rest next Q
+            | exiting depth next ↦ gives_pure _ Q
+            | returning value ↦ gives_pure _ Q
+          ])
+
+  abbrev pub ReturnsWith : (Value → Type 0) → Flow → Type 0
+  ReturnsWith Q (returning value) = Q value
+  ReturnsWith Q _ = Unit {0}
+
+  mod _ (f : Function) (arguments : List Value) (result : Concrete) (Q : Value → Type 0) where
+    abbrev pub FunctionGives : Context → Type 0
+    FunctionGives context =
+        BodyGives context (RattleLanguage.Syntax.local_types f) f.body (get_elem? arguments)
+          (ReturnsWith Q)
+
+    gives_result : (context : Context) (flow : Flow)
+        → ReturnsWith Q flow
+        → Gives (or_fault (returned_value context f.result flow)) Q
+    gives_result context (returning value) h = gives_checked _ value Q h
+    gives_result context _ h = gives_found none Q tt
+
+    gives_started : (context : Context)
+        → FunctionGives context
+        → (starts : Bool)
+        → Gives
+            (cond starts
+              (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+              (aborting type_overflow))
+            Q
+    gives_started context h true =
+        let types = RattleLanguage.Syntax.local_types f in
+        after_finding (check_result context f result) (λ _. Unit {0}) _
+          (for_any_found _ _ λ _ _. tt)
+          λ _ _.
+            gives_bind _ _
+              (gives_checked (have_types context arguments f.parameters) (get_elem? arguments)
+                (λ locals. BodyGives context types f.body locals (ReturnsWith Q)) h)
+              λ locals body.
+                gives_bind _ _ (gives_body context types f.body locals _ body)
+                  (gives_result context)
+    gives_started context h false = gives_overflow Q
+
+    pub by_body : (generic_args : List Concrete)
+        → IfAny (context_of program.declarations f generic_args) FunctionGives
+        → Gives (denotation program.declarations f generic_args arguments result) Q
+    by_body generic_args h =
+        let has_tables = builds_tables f in
+        gives_reserving true for_frame _ (
+          gives_reserving has_tables for_tables _ (
+            after_finding _ FunctionGives _ h
+              λ context rest. gives_started context rest (goes_on context f arguments result)))
+
+  pub call_gives : (invocation : Invocation) (Q : Value → Type 0)
+      → Gives (enter program invocation) Q
+      → walk.Holds (solution program invocation) Q
+  call_gives invocation Q body =
+      subst (λ t. walk.Holds t Q) (sym (solution_unfold program invocation))
+        (walk.at_node (choose (fin 0) λ _. interp_calls program (enter program invocation))
+          λ _. body)

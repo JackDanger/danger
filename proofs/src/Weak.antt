@@ -1,0 +1,421 @@
+from Prim.Native.Nat use suc, zero, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Message : Type 0 where
+  access : ℕ
+  value : ℕ
+  view : List ℕ
+  coherence : List ℕ
+  update : Bool
+
+pub data Op : Type 0 where
+  load : ℕ → Op
+  store : ℕ → ℕ → Op
+  fetch_add : ℕ → Op
+  load_acquire : ℕ → Op
+  store_release : ℕ → ℕ → Op
+  load_seq_cst : ℕ → Op
+  acquire_fence : Op
+  release_fence : Op
+  acquire_release_fence : Op
+  seq_cst_fence : Op
+  plain_load : ℕ → Op
+  plain_store : ℕ → ℕ → Op
+
+pub record State : Type 0 where
+  next : ℕ
+  views : ℕ → List ℕ
+  observed : ℕ → List ℕ
+  released : ℕ → List ℕ
+  released_coherence : ℕ → List ℕ
+  pending : ℕ → List ℕ
+  pending_coherence : ℕ → List ℕ
+  messages : ℕ → List Message
+  fenced : List ℕ
+  fenced_coherence : List ℕ
+  seen : ℕ → List ℕ
+  ok : Bool
+  raced : Bool
+
+abbrev pub start : State
+start = record {
+  next = 1; views = λ _. []; observed = λ _. []; released = λ _. []; released_coherence = λ _. [];
+  pending = λ _. []; pending_coherence = λ _. []; messages = λ _. []; fenced = []; fenced_coherence = [];
+  seen = λ _. []; ok = true; raced = false
+}
+
+abbrev pub member : ℕ → List ℕ → Bool
+member x [] = false
+member x (y ∷ ys) = eqb x y || member x ys
+
+abbrev pub initial : Message
+initial = record { access = 0; value = 0; view = []; coherence = []; update = false }
+
+abbrev pub or_initial : List Message → List Message
+or_initial [] = initial ∷ []
+or_initial (m ∷ ms) = m ∷ ms
+
+abbrev pub size : {A : Type 0} → List A → ℕ
+size [] = 0
+size (a ∷ rest) = suc (size rest)
+
+abbrev pub passes_only_unseen : List ℕ → ℕ → List Message → Bool
+passes_only_unseen view zero ms = true
+passes_only_unseen view (suc k) [] = true
+passes_only_unseen view (suc k) (m ∷ ms) = not (member m.access view) && passes_only_unseen view k ms
+
+abbrev pub all_seen : List ℕ → List Message → Bool
+all_seen view [] = true
+all_seen view (m ∷ ms) = member m.access (0 ∷ view) && all_seen view ms
+
+abbrev pub has_age : ℕ → List Message → Bool
+has_age k [] = false
+has_age zero (m ∷ ms) = true
+has_age (suc k) (m ∷ ms) = has_age k ms
+
+abbrev pub at_age : ℕ → List Message → Message
+at_age k [] = initial
+at_age zero (m ∷ ms) = m
+at_age (suc k) (m ∷ ms) = at_age k ms
+
+abbrev pub follows_no_update : ℕ → List Message → Bool
+follows_no_update zero ms = true
+follows_no_update (suc k) ms = not (at_age k ms).update
+
+abbrev pub place : ℕ → Message → List Message → List Message
+place zero made ms = made ∷ ms
+place (suc k) made [] = made ∷ []
+place (suc k) made (m ∷ ms) = m ∷ place k made ms
+
+abbrev pub learn : ℕ → List ℕ → (ℕ → List ℕ) → ℕ → List ℕ
+learn me view views id = cond (eqb id me) (view ++ views id) (views id)
+
+abbrev pub remember : ℕ → ℕ → (ℕ → List ℕ) → ℕ → List ℕ
+remember me value seen id = cond (eqb id me) (seen id ++ (value ∷ [])) (seen id)
+
+abbrev pub set_view : ℕ → List ℕ → (ℕ → List ℕ) → ℕ → List ℕ
+set_view me view views id = cond (eqb id me) view (views id)
+
+abbrev pub set_messages : ℕ → List Message → (ℕ → List Message) → ℕ → List Message
+set_messages location ms messages other = cond (eqb other location) ms (messages other)
+
+abbrev pub message : ℕ → ℕ → List ℕ → List ℕ → Bool → Message
+message access value view coherence update =
+    record { access = access; value = value; view = view; coherence = coherence; update = update }
+
+abbrev pub step : ℕ → Op → ℕ → State → State
+step me (load location) age s =
+    let ms = or_initial (s.messages location) in
+    let found = at_age age ms in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ []) s.views;
+      observed = learn me (found.access ∷ []) s.observed;
+      pending = learn me found.view s.pending;
+      pending_coherence = learn me found.coherence s.pending_coherence;
+      seen = remember me found.value s.seen;
+      ok = s.ok && (has_age age ms && passes_only_unseen (s.views me ++ s.observed me) age ms);
+    }
+step me (store location value) age s =
+    let ms = or_initial (s.messages location) in
+    let made = message s.next value (s.next ∷ s.released me) (s.next ∷ s.released_coherence me) false in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ []) s.views;
+      observed = learn me (s.next ∷ []) s.observed;
+      messages = set_messages location (place age made ms) s.messages;
+      ok = s.ok && (has_age age ms && (passes_only_unseen (s.views me ++ s.observed me) age ms &&
+        follows_no_update age ms));
+    }
+step me (fetch_add location) age s =
+    let ms = or_initial (s.messages location) in
+    let found = at_age age ms in
+    let made = message s.next (suc found.value) (s.next ∷ (s.released me ++ found.view))
+      (s.next ∷ (s.released_coherence me ++ found.coherence)) true in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ []) s.views;
+      observed = learn me (found.access ∷ (s.next ∷ [])) s.observed;
+      pending = learn me found.view s.pending;
+      pending_coherence = learn me found.coherence s.pending_coherence;
+      messages = set_messages location (place age made ms) s.messages;
+      seen = remember me found.value s.seen;
+      ok = s.ok && (has_age age ms && (passes_only_unseen (s.views me ++ s.observed me) age ms &&
+        follows_no_update age ms));
+    }
+step me (load_acquire location) age s =
+    let ms = or_initial (s.messages location) in
+    let found = at_age age ms in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ found.view) s.views;
+      observed = learn me (found.access ∷ found.coherence) s.observed;
+      seen = remember me found.value s.seen;
+      ok = s.ok && (has_age age ms && passes_only_unseen (s.views me ++ s.observed me) age ms);
+    }
+step me (store_release location value) age s =
+    let ms = or_initial (s.messages location) in
+    let made = message s.next value (s.next ∷ s.views me) (s.next ∷ s.observed me) false in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ []) s.views;
+      observed = learn me (s.next ∷ []) s.observed;
+      messages = set_messages location (place age made ms) s.messages;
+      ok = s.ok && (has_age age ms && (passes_only_unseen (s.views me ++ s.observed me) age ms &&
+        follows_no_update age ms));
+    }
+step me (load_seq_cst location) age s =
+    let ms = or_initial (s.messages location) in
+    let found = at_age age ms in
+    record s {
+      next = suc s.next;
+      views = learn me (s.fenced ++ (s.next ∷ found.view)) s.views;
+      observed = learn me (s.fenced_coherence ++ (found.access ∷ found.coherence)) s.observed;
+      seen = remember me found.value s.seen;
+      ok = s.ok && (has_age age ms &&
+        passes_only_unseen ((s.fenced ++ s.views me) ++ (s.fenced_coherence ++ s.observed me)) age ms);
+    }
+step me acquire_fence age s =
+    record s {
+      views = learn me (s.pending me) s.views;
+      observed = learn me (s.pending_coherence me) s.observed;
+    }
+step me release_fence age s =
+    record s {
+      released = set_view me (s.views me) s.released;
+      released_coherence = set_view me (s.observed me) s.released_coherence;
+    }
+step me acquire_release_fence age s =
+    record s {
+      views = learn me (s.pending me) s.views;
+      observed = learn me (s.pending_coherence me) s.observed;
+      released = set_view me (s.pending me ++ s.views me) s.released;
+      released_coherence = set_view me (s.pending_coherence me ++ s.observed me) s.released_coherence;
+    }
+step me seq_cst_fence age s =
+    let acquired = s.pending me ++ s.views me in
+    let acquired_coherence = s.pending_coherence me ++ s.observed me in
+    record s {
+      views = learn me (s.pending me ++ s.fenced) s.views;
+      observed = learn me (s.pending_coherence me ++ s.fenced_coherence) s.observed;
+      released = set_view me acquired s.released;
+      released_coherence = set_view me acquired_coherence s.released_coherence;
+      fenced = acquired ++ s.fenced;
+      fenced_coherence = acquired_coherence ++ s.fenced_coherence;
+    }
+step me (plain_load location) age s =
+    let ms = or_initial (s.messages location) in
+    let found = at_age 0 ms in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ []) s.views;
+      seen = remember me found.value s.seen;
+      raced = s.raced || not (all_seen (s.views me) ms);
+    }
+step me (plain_store location value) age s =
+    let ms = or_initial (s.messages location) in
+    record s {
+      next = suc s.next;
+      views = learn me (s.next ∷ []) s.views;
+      observed = learn me (s.next ∷ []) s.observed;
+      messages = set_messages location (message s.next value (s.next ∷ []) (s.next ∷ []) false ∷ ms) s.messages;
+      raced = s.raced || not (all_seen (s.views me) ms);
+    }
+
+abbrev pub choices : Op → State → ℕ
+choices (load location) s = size (or_initial (s.messages location))
+choices (store location value) s = size (or_initial (s.messages location))
+choices (fetch_add location) s = size (or_initial (s.messages location))
+choices (load_acquire location) s = size (or_initial (s.messages location))
+choices (store_release location value) s = size (or_initial (s.messages location))
+choices (load_seq_cst location) s = size (or_initial (s.messages location))
+choices _ s = 1
+
+abbrev pub has_op : ℕ → List (List Op) → Bool
+has_op i [] = false
+has_op zero ([] ∷ ps) = false
+has_op zero ((o ∷ os) ∷ ps) = true
+has_op (suc i) (p ∷ ps) = has_op i ps
+
+abbrev pub op_at : ℕ → List (List Op) → Op
+op_at i [] = acquire_fence
+op_at zero ([] ∷ ps) = acquire_fence
+op_at zero ((o ∷ os) ∷ ps) = o
+op_at (suc i) (p ∷ ps) = op_at i ps
+
+abbrev pub pop : ℕ → List (List Op) → List (List Op)
+pop i [] = []
+pop zero ([] ∷ ps) = [] ∷ ps
+pop zero ((o ∷ os) ∷ ps) = os ∷ ps
+pop (suc i) (p ∷ ps) = p ∷ pop i ps
+
+abbrev pub total : List (List Op) → ℕ
+total [] = 0
+total ([] ∷ ps) = total ps
+total ((o ∷ os) ∷ ps) = suc (total (os ∷ ps))
+
+abbrev pub some_below : ℕ → (ℕ → Bool) → Bool
+some_below zero p = false
+some_below (suc n) p = some_below n p || p n
+
+abbrev pub explore : ℕ → List (List Op) → (State → Bool) → State → Bool
+explore zero ps goal s = goal s
+explore (suc fuel) ps goal s =
+    some_below (size ps) λ i.
+      has_op i ps && some_below (choices (op_at i ps) s) λ age.
+        let t = step i (op_at i ps) age s in
+        t.ok && explore fuel (pop i ps) goal t
+
+abbrev pub same_list : List ℕ → List ℕ → Bool
+same_list [] [] = true
+same_list (x ∷ xs) (y ∷ ys) = eqb x y && same_list xs ys
+same_list _ _ = false
+
+abbrev pub saw_from : ℕ → List (List ℕ) → State → Bool
+saw_from i [] s = true
+saw_from i (o ∷ os) s = same_list (s.seen i) o && saw_from (suc i) os s
+
+abbrev pub ends_from : ℕ → List ℕ → State → Bool
+ends_from location [] s = true
+ends_from location (v ∷ vs) s =
+    eqb (at_age 0 (or_initial (s.messages location))).value v && ends_from (suc location) vs s
+
+abbrev pub runs_to : List (List Op) → (State → Bool) → Bool
+runs_to program goal = explore (total program) program goal start
+
+abbrev pub reaches : List (List Op) → List (List ℕ) → Bool
+reaches program outcome = runs_to program λ s. not s.raced && saw_from 0 outcome s
+
+abbrev pub reaches_ending : List (List Op) → List (List ℕ) → List ℕ → Bool
+reaches_ending program outcome final =
+    runs_to program λ s. not s.raced && (saw_from 0 outcome s && ends_from 0 final s)
+
+abbrev pub races : List (List Op) → List (List ℕ) → Bool
+races program outcome = runs_to program λ s. s.raced && saw_from 0 outcome s
+
+abbrev pub x : ℕ
+x = 0
+
+abbrev pub y : ℕ
+y = 1
+
+abbrev pub d : ℕ
+d = 2
+
+pub mp_through_release_and_acquire_fences_never_reads_stale_data :
+    reaches ((store x 1 ∷ (release_fence ∷ (store y 1 ∷ []))) ∷ ((load y ∷ (acquire_fence ∷ (load x ∷ []))) ∷ []))
+      ([] ∷ ((1 ∷ (0 ∷ [])) ∷ [])) ≡ false
+mp_through_release_and_acquire_fences_never_reads_stale_data = refl
+
+pub mp_through_release_and_acquire_fences_reaches_every_other_state :
+    reaches ((store x 1 ∷ (release_fence ∷ (store y 1 ∷ []))) ∷ ((load y ∷ (acquire_fence ∷ (load x ∷ []))) ∷ []))
+      ([] ∷ ((1 ∷ (1 ∷ [])) ∷ [])) &&
+    (reaches ((store x 1 ∷ (release_fence ∷ (store y 1 ∷ []))) ∷ ((load y ∷ (acquire_fence ∷ (load x ∷ []))) ∷ []))
+      ([] ∷ ((0 ∷ (0 ∷ [])) ∷ [])) &&
+    reaches ((store x 1 ∷ (release_fence ∷ (store y 1 ∷ []))) ∷ ((load y ∷ (acquire_fence ∷ (load x ∷ []))) ∷ []))
+      ([] ∷ ((0 ∷ (1 ∷ [])) ∷ []))) ≡ true
+mp_through_release_and_acquire_fences_reaches_every_other_state = refl
+
+pub mp2w_with_relaxed_stores_reads_the_older_store :
+    reaches ((store x 1 ∷ (store x 2 ∷ (store y 1 ∷ []))) ∷ ((load y ∷ (load x ∷ [])) ∷ []))
+      ([] ∷ ((1 ∷ (1 ∷ [])) ∷ [])) ≡ true
+mp2w_with_relaxed_stores_reads_the_older_store = refl
+
+pub a_release_sequence_through_another_threads_fetch_add_carries_the_data :
+    reaches ((store d 1 ∷ (release_fence ∷ (store x 1 ∷ []))) ∷ ((fetch_add x ∷ []) ∷
+      ((load x ∷ (acquire_fence ∷ (load d ∷ []))) ∷ [])))
+      ([] ∷ ((1 ∷ []) ∷ ((2 ∷ (0 ∷ [])) ∷ []))) ≡ false
+a_release_sequence_through_another_threads_fetch_add_carries_the_data = refl
+
+pub without_the_release_fence_the_fetch_add_carries_nothing :
+    reaches ((store d 1 ∷ (store x 1 ∷ [])) ∷ ((fetch_add x ∷ []) ∷
+      ((load x ∷ (acquire_fence ∷ (load d ∷ []))) ∷ [])))
+      ([] ∷ ((1 ∷ []) ∷ ((2 ∷ (0 ∷ [])) ∷ []))) ≡ true
+without_the_release_fence_the_fetch_add_carries_nothing = refl
+
+pub relaxed_loads_never_read_older_than_they_have_read :
+    reaches ((store x 1 ∷ []) ∷ ((load x ∷ (load x ∷ [])) ∷ [])) ([] ∷ ((1 ∷ (0 ∷ [])) ∷ [])) ≡ false
+relaxed_loads_never_read_older_than_they_have_read = refl
+
+pub a_later_seq_cst_fence_can_miss_a_relaxed_store :
+    reaches ((store x 1 ∷ (seq_cst_fence ∷ [])) ∷ ((seq_cst_fence ∷ (load x ∷ [])) ∷ [])) ([] ∷ ((0 ∷ []) ∷ [])) ≡ true
+a_later_seq_cst_fence_can_miss_a_relaxed_store = refl
+
+pub a_seq_cst_load_can_miss_a_fenced_relaxed_store :
+    reaches ((store x 1 ∷ (seq_cst_fence ∷ [])) ∷ ((load_seq_cst y ∷ (load x ∷ [])) ∷ []))
+      ([] ∷ ((0 ∷ (0 ∷ [])) ∷ [])) ≡ true
+a_seq_cst_load_can_miss_a_fenced_relaxed_store = refl
+
+pub a_seq_cst_load_of_the_flag_sees_the_data_behind_a_fence :
+    reaches ((store x 1 ∷ (seq_cst_fence ∷ (store y 1 ∷ []))) ∷ ((load_seq_cst y ∷ (load x ∷ [])) ∷ []))
+      ([] ∷ ((1 ∷ (0 ∷ [])) ∷ [])) ≡ false
+a_seq_cst_load_of_the_flag_sees_the_data_behind_a_fence = refl
+
+pub a_release_store_passes_on_what_a_relaxed_load_read :
+    reaches ((store x 1 ∷ []) ∷ ((load x ∷ (store_release y 1 ∷ [])) ∷ ((load_acquire y ∷ (load x ∷ [])) ∷ [])))
+      ([] ∷ ((1 ∷ []) ∷ ((1 ∷ (0 ∷ [])) ∷ []))) ≡ false
+a_release_store_passes_on_what_a_relaxed_load_read = refl
+
+pub a_release_fence_passes_on_what_a_relaxed_load_read :
+    reaches ((store x 1 ∷ []) ∷ ((load x ∷ (release_fence ∷ (store y 1 ∷ []))) ∷
+      ((load y ∷ (acquire_fence ∷ (load x ∷ []))) ∷ [])))
+      ([] ∷ ((1 ∷ []) ∷ ((1 ∷ (0 ∷ [])) ∷ []))) ≡ false
+a_release_fence_passes_on_what_a_relaxed_load_read = refl
+
+pub seq_cst_fences_forbid_store_buffering :
+    reaches ((store x 1 ∷ (seq_cst_fence ∷ (load y ∷ []))) ∷ ((store y 1 ∷ (seq_cst_fence ∷ (load x ∷ []))) ∷ []))
+      ((0 ∷ []) ∷ ((0 ∷ []) ∷ [])) ≡ false
+seq_cst_fences_forbid_store_buffering = refl
+
+pub acquire_fences_allow_store_buffering :
+    reaches ((store x 1 ∷ (acquire_fence ∷ (load y ∷ []))) ∷ ((store y 1 ∷ (acquire_fence ∷ (load x ∷ []))) ∷ []))
+      ((0 ∷ []) ∷ ((0 ∷ []) ∷ [])) ≡ true
+acquire_fences_allow_store_buffering = refl
+
+pub release_stores_and_acquire_loads_allow_store_buffering :
+    reaches ((store_release x 1 ∷ (load_acquire y ∷ [])) ∷ ((store_release y 1 ∷ (load_acquire x ∷ [])) ∷ []))
+      ((0 ∷ []) ∷ ((0 ∷ []) ∷ [])) ≡ true
+release_stores_and_acquire_loads_allow_store_buffering = refl
+
+pub relaxed_fetch_adds_are_atomic :
+    reaches ((fetch_add x ∷ []) ∷ ((fetch_add x ∷ []) ∷ [])) ((0 ∷ []) ∷ ((0 ∷ []) ∷ [])) ≡ false
+relaxed_fetch_adds_are_atomic = refl
+
+pub relaxed_accesses_never_buffer_loads :
+    reaches ((load x ∷ (store y 1 ∷ [])) ∷ ((load y ∷ (store x 1 ∷ [])) ∷ [])) ((1 ∷ []) ∷ ((1 ∷ []) ∷ [])) ≡ false
+relaxed_accesses_never_buffer_loads = refl
+
+pub seq_cst_fences_forbid_stale_data_after_the_flag :
+    reaches ((store x 1 ∷ (seq_cst_fence ∷ (store y 1 ∷ []))) ∷ ((load y ∷ (seq_cst_fence ∷ (load x ∷ []))) ∷ []))
+      ([] ∷ ((1 ∷ (0 ∷ [])) ∷ [])) ≡ false
+seq_cst_fences_forbid_stale_data_after_the_flag = refl
+
+pub seq_cst_fences_forbid_r :
+    reaches_ending ((store x 1 ∷ (seq_cst_fence ∷ (store y 1 ∷ []))) ∷ ((store y 2 ∷ (seq_cst_fence ∷ (load x ∷ []))) ∷ []))
+      ([] ∷ ((0 ∷ []) ∷ [])) (1 ∷ (2 ∷ [])) ≡ false
+seq_cst_fences_forbid_r = refl
+
+pub seq_cst_fences_forbid_two_plus_two_writes :
+    reaches_ending ((store x 1 ∷ (seq_cst_fence ∷ (store y 2 ∷ []))) ∷ ((store y 1 ∷ (seq_cst_fence ∷ (store x 2 ∷ []))) ∷ []))
+      ([] ∷ ([] ∷ [])) (1 ∷ (1 ∷ [])) ≡ false
+seq_cst_fences_forbid_two_plus_two_writes = refl
+
+pub seq_cst_fences_forbid_iriw :
+    reaches ((store x 1 ∷ []) ∷ ((store y 1 ∷ []) ∷ ((load x ∷ (seq_cst_fence ∷ (load y ∷ []))) ∷
+      ((load y ∷ (seq_cst_fence ∷ (load x ∷ []))) ∷ []))))
+      ([] ∷ ([] ∷ ((1 ∷ (0 ∷ [])) ∷ ((1 ∷ (0 ∷ [])) ∷ [])))) ≡ false
+seq_cst_fences_forbid_iriw = refl
+
+pub a_plain_load_after_a_relaxed_flag_races :
+    races ((plain_store d 1 ∷ (store x 1 ∷ [])) ∷ ((load x ∷ (plain_load d ∷ [])) ∷ [])) ([] ∷ ((1 ∷ (1 ∷ [])) ∷ [])) ≡ true
+a_plain_load_after_a_relaxed_flag_races = refl
+
+pub fences_make_the_plain_load_after_the_flag_race_free :
+    races ((plain_store d 1 ∷ (release_fence ∷ (store x 1 ∷ []))) ∷ ((load x ∷ (acquire_fence ∷ (plain_load d ∷ []))) ∷ []))
+      ([] ∷ ((1 ∷ (1 ∷ [])) ∷ [])) ||
+    reaches ((plain_store d 1 ∷ (release_fence ∷ (store x 1 ∷ []))) ∷ ((load x ∷ (acquire_fence ∷ (plain_load d ∷ []))) ∷ []))
+      ([] ∷ ((1 ∷ (0 ∷ [])) ∷ [])) ≡ false
+fences_make_the_plain_load_after_the_flag_race_free = refl

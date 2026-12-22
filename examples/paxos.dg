@@ -1,0 +1,165 @@
+// Single-decree Paxos (Lamport, "Paxos Made Simple") over a network that delays and reorders
+// messages arbitrarily, with proposers that may time out at any moment and retry at a higher ballot.
+// Links are FIFO per sender and receiver (as over TCP); messages from different senders interleave
+// arbitrarily. For safety, losing a message is the same as delaying it forever, which the behaviors
+// where a proposer times out already cover, so the model sends reliably.
+//
+// The safety specification is TLA+'s Consensus module, written below as a `spec`: the set of
+// chosen values starts empty and can only ever grow to exactly one value. `refines Consensus` maps
+// the implementation's aux vote history onto it and checks every transition, not just the end.
+//
+// Acceptors are P-style machines; proposers are processes with selective receives and timeouts.
+// Each bug is a variant; the expectations at the end of the file state what checking finds:
+//   propose_own    a proposer ignores the values in its promises and proposes its own
+//   first_promise  a proposer adopts the value of the first promise that carries one instead of the
+//                  highest-ballot one. Needs three ballots and a minority acceptance to go wrong;
+//                  random testing essentially never hits it
+//
+//   danger test examples/paxos.dg
+//   danger run  examples/paxos.dg     runs the real thing on 5 threads
+
+use std::collections::BTreeSet;
+
+param ACCEPTORS: usize = 3;
+param PROPOSERS: usize = 2;
+param ROUNDS_FIRST: u64 = 50;
+param ROUNDS_REST: u64 = 50;
+// The model needs three ballots for the subtle bug: proposer 0 tries twice, proposer 1 once.
+model { ROUNDS_FIRST = 2; ROUNDS_REST = 1; }
+
+variant propose_own;
+variant first_promise;
+
+fn majority() -> usize {
+    ACCEPTORS / 2 + 1
+}
+
+fn rounds_for(p: usize) -> u64 {
+    if p == 0 { ROUNDS_FIRST } else { ROUNDS_REST }
+}
+
+fn own_value(p: usize) -> u64 {
+    100 + p as u64
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Prepare { ballot: u64 },
+    Accept { ballot: u64, value: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Promise { ballot: u64, accepted: Option<(u64, u64)> },
+    Accepted { ballot: u64 },
+}
+
+fn chosen_by(votes: &BTreeSet<(u64, u64, usize)>) -> BTreeSet<u64> {
+    votes
+        .iter()
+        .filter(|(b, v, _)| votes.iter().filter(|(b2, v2, _)| b2 == b && v2 == v).count() >= majority())
+        .map(|&(_, v, _)| v)
+        .collect()
+}
+
+aux votes: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
+aux chosen: BTreeSet<u64> = BTreeSet::new();
+
+machine acceptor[a in 0..ACCEPTORS] daemon mailbox<Request, reply Reply> {
+    var promised: u64 = 0;
+    var accepted: Option<(u64, u64)> = None;
+
+    start state Serving {
+        on Request::Prepare { ballot } from proposer
+            ensures monotone { promised.old ≤ promised.new }
+        => {
+            if ballot > promised {
+                promised = ballot;
+                send to proposer: Reply::Promise { ballot, accepted };
+            }
+        }
+        on Request::Accept { ballot, value } from proposer
+            ensures monotone { promised.old ≤ promised.new }
+        => {
+            if ballot >= promised {
+                promised = ballot;
+                accepted = Some((ballot, value));
+                aux {
+                    votes.insert((ballot, value, a));
+                    chosen = chosen_by(&votes);
+                }
+                send to proposer: Reply::Accepted { ballot };
+            }
+        }
+    }
+}
+
+proc proposer[p in 0..PROPOSERS] mailbox<Reply> {
+    for round in 0..rounds_for(p) {
+        let ballot = round * PROPOSERS as u64 + p as u64 + 1;
+        for k in 0..ACCEPTORS {
+            send to acceptor[k]: Request::Prepare { ballot };
+        }
+        let mut promises: usize = 0;
+        let mut highest: Option<(u64, u64)> = None;
+        let mut gave_up = false;
+        while promises < majority() && !gave_up {
+            receive {
+                Reply::Promise { ballot: b, accepted } if b == ballot => {
+                    promises += 1;
+                    if first_promise {
+                        if highest.is_none() { highest = accepted; }
+                    } else if accepted > highest {
+                        highest = accepted;
+                    }
+                }
+                Reply::Promise { .. } | Reply::Accepted { .. } => {}
+                else => { gave_up = true; }
+            }
+        }
+        if !gave_up {
+            let value: u64 = match highest {
+                Some((_, v)) if !propose_own => v,
+                _ => own_value(p),
+            };
+            for k in 0..ACCEPTORS {
+                send to acceptor[k]: Request::Accept { ballot, value };
+            }
+            let mut acks: usize = 0;
+            while acks < majority() && !gave_up {
+                receive {
+                    Reply::Accepted { ballot: b } if b == ballot => { acks += 1; }
+                    Reply::Promise { .. } | Reply::Accepted { .. } => {}
+                    else => { gave_up = true; }
+                }
+            }
+            if !gave_up {
+                aux { assert!(chosen.contains(&value), "proposer {p} learned {value}, which is not chosen"); }
+                log!("proposer {p}: value {value} chosen at ballot {ballot}");
+                break;
+            }
+        }
+    }
+}
+
+invariant agreement: chosen.len() <= 1;
+
+spec Consensus {
+    var chosen: BTreeSet<u64> = BTreeSet::new();
+
+    fair action decide(v in (0..PROPOSERS).map(own_value)) when chosen.is_empty() {
+        chosen.insert(v);
+    }
+
+    invariant at_most_one: chosen.len() <= 1;
+    property decides: eventually !chosen.is_empty();
+}
+
+refines Consensus {
+    chosen: chosen.clone(),
+}
+
+#[slow]
+expect [] => pass;
+expect [propose_own] => violates agreement;
+expect [first_promise] => violates agreement;

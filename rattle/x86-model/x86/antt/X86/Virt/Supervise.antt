@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Guest mode is a handler around the programs that a guest runs. It follows the saved registers and
+-- the event being delivered, and replaces the rest of a program by an exit where the host takes a
+-- fault or a notice. Fault handlers inside the program see a refusal by the host's page tables as a
+-- page fault, and see no other exit.
+use X86.Init.{Option, none, some, true, ◌||◌}
+use X86.Machine.Guest.Arrival.{Arrival}
+use X86.Machine.Guest.Arrival.Arrival.{owed, preemption, virtualNmi}
+use X86.Machine.Guest.GuestNotice.GuestNotice.{
+  delivered, delivering, lockedBus, refused, userInterrupt, writesApic,
+}
+use X86.Machine.Prog.{Exit, Prog, Stop}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.Machine.Request.Req.{persist, rmw, translate, virt}
+use X86.Machine.Request.VirtReq.{notify}
+use X86.Sem.BusLock.{crossesLine}
+use X86.Sem.PageRoot.{dropFaulted}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, ask, cpu, lift, modifyRegs, onFault, pure, raise, regs, stop, stuck, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Exception, Exception-escalate, Exception-report}
+use X86.State.Interrupt.Exception.{alignmentCheck, doubleFault}
+use X86.State.Regs.{ExceptionClass, Regs}
+use X86.State.SvmState.{SvmGuest}
+use X86.State.Virt.{VmExit}
+use X86.State.Virt.VirtMode.{svmGuest, vmxGuest}
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{
+  ActivityState, ActivityState-ofStop, Virt-ExitContext, Virt-ExitContext-start, Virt-persistVirt,
+  Virt-vmExit,
+}
+use X86.Virt.Space.{Virt-noteNestedFault}
+use X86.Virt.Svm.Event.{
+  SvmGuest-arrive, SvmGuest-boundary, SvmGuest-onException, SvmGuest-onRequest, SvmGuest-onShutdown,
+  SvmGuest-onStop,
+}
+use X86.Virt.Vmx.ApicAccess.{Virt-orSpurious, VmxGuest-Operation, VmxGuest-throughApic}
+use X86.Virt.Vmx.Boundary.{VmxGuest-boundary}
+use X86.Virt.Vmx.Event.{
+  VmxGuest-onDone, VmxGuest-onException, VmxGuest-onRequest, VmxGuest-onShutdown, VmxGuest-onStop,
+}
+use X86.Virt.Vmx.Signal.{VmxGuest-exitOnArrival}
+use X86.Virt.Vmx.Timer.{VmxGuest-startTimeout, VmxGuest-translate}
+
+-- Run the case for the kind of guest.
+unfoldable pub Virt-byGuest :
+    (vmx : VmxGuest → Sem Unit) (svm : SvmGuest → Sem Unit) (host : Sem Unit) → Sem Unit
+Virt-byGuest vmx svm host = do
+  elim (← regs).virt.mode [ vmxGuest g ↦ vmx g | svmGuest g ↦ svm g | _ ↦ host ]
+
+unfoldable pub Virt-whenVmx : (m : VmxGuest → Sem Unit) → Sem Unit
+Virt-whenVmx m = Virt-byGuest m (λ _. pure tt) (pure tt)
+
+unfoldable pub Virt-onException : (during : Virt-ExitContext) (e : Exception) → Sem Unit
+Virt-onException during e =
+    Virt-byGuest (λ x. VmxGuest-onException x during e) (λ x. SvmGuest-onException x during e)
+      (pure tt)
+
+-- A program raises a double fault only in place of an alignment fault that shuts the processor
+-- down.
+unfoldable pub Virt-asRaised : Exception → Exception
+Virt-asRaised doubleFault = alignmentCheck true
+Virt-asRaised e = e
+
+-- The host may take the fault, or what it turns into. SDM 3C 28.2, APM 2 15.7.3.
+unfoldable pub Virt-onRaise : (during : Virt-ExitContext) (raised : Exception) → Sem Unit
+Virt-onRaise during raised = do
+  e ← Virt-orSpurious raised
+  Virt-noteNestedFault e
+  dropFaulted e
+  Virt-onException during (Virt-asRaised e)
+  modifyRegs λ x. Exception-report x e
+  elim (Exception-escalate e (Option.getD (← regs).delivering ExceptionClass.benign)) [
+    | some doubleFault ↦ Virt-onException during doubleFault
+    | some _ ↦ pure tt
+    | none ↦
+        Virt-byGuest (λ x. VmxGuest-onShutdown x during) (λ x. SvmGuest-onShutdown x during)
+          (pure tt)
+  ]
+  raise e
+
+unfoldable pub Virt-onRequest : (during : Virt-ExitContext) (q : Req) → Sem Unit
+Virt-onRequest during q =
+    Virt-byGuest (λ g. onFault (VmxGuest-onRequest g during q) (Virt-onRaise during))
+      (λ x. SvmGuest-onRequest x during q) (pure tt)
+
+unfoldable pub Virt-answer : (q : Req) → Sem (Req-Ans q)
+Virt-answer (translate la acc) = do
+  elim (← regs).virt.mode [ vmxGuest g ↦ VmxGuest-translate g la acc | _ ↦ ask (translate la acc) ]
+Virt-answer q = ask q
+
+-- What a request adds to the record.
+unfoldable pub Virt-ExitContext-after : (during : Virt-ExitContext) → Req → Virt-ExitContext
+Virt-ExitContext-after during (virt (notify (delivering e returnTo))) = record during {
+  event = some (e, returnTo);
+  activity = ActivityState.active;
+}
+Virt-ExitContext-after during (virt (notify delivered)) = record during { event = none }
+Virt-ExitContext-after during (virt (notify userInterrupt)) = record during { userInterrupt = true }
+Virt-ExitContext-after during (virt (notify (refused next b))) = record during {
+  next = some next;
+  readsFirst = b;
+}
+Virt-ExitContext-after during (virt (notify (writesApic offset))) = record during {
+  apicWrite = some offset;
+}
+Virt-ExitContext-after during (virt (notify lockedBus)) = record during { lockedBus = true }
+Virt-ExitContext-after during (rmw _ loc _) = record during {
+  lockedBus = during.lockedBus || crossesLine (List.headD loc 0) (List.length loc);
+}
+Virt-ExitContext-after during _ = during
+
+unfoldable pub Virt-savedAfter : (saved : Regs) → Req → Regs
+Virt-savedAfter saved (persist f) = f saved
+Virt-savedAfter saved _ = saved
+
+-- Runs on the saved registers.
+unfoldable pub Virt-supervise : (during : Virt-ExitContext) → Prog Regs → Sem Unit
+Virt-supervise during (Prog.ret r) = do
+  modifyRegs λ _. r
+  Virt-whenVmx λ x. VmxGuest-onDone x during
+Virt-supervise during (Prog.exit (Exit.raise e)) = Virt-onRaise during e
+Virt-supervise during (Prog.exit (Exit.stop s)) = do
+  Virt-byGuest (λ x. VmxGuest-onStop x during s) (λ x. SvmGuest-onStop x during s) (pure tt)
+  stop s
+Virt-supervise during (Prog.exit x) = lift (Prog.exit x)
+Virt-supervise during (Prog.ask q k) = do
+  Virt-onRequest during q
+  a ← Virt-answer q
+  modifyRegs λ x. Virt-savedAfter x q
+  Virt-supervise (Virt-ExitContext-after during q) (k a)
+
+unfoldable pub Virt-forgetInjected : Sem Unit
+Virt-forgetInjected = do
+  when (Option.isSome (← regs).virt.injected) (Virt-persistVirt λ v. record v { injected = none })
+
+unfoldable pub Virt-supervised : (stopped : Option Stop) (m : Sem Unit) → Sem Unit
+Virt-supervised stopped m = do
+  Virt-forgetInjected
+  Virt-supervise (Virt-ExitContext-start (ActivityState-ofStop stopped))
+      (Sem.run m (← cpu) (← regs))
+
+-- For work that starts between instructions, which may start the instruction time-out.
+unfoldable pub Virt-started : (stopped : Option Stop) (m : Sem Unit) → Sem Unit
+Virt-started stopped m = do
+  Virt-whenVmx λ x. VmxGuest-startTimeout x stopped
+  Virt-supervised stopped m
+
+unfoldable pub Virt-boundary : (stopped : Option Stop) (otherwise : Sem Unit) → Sem Unit
+Virt-boundary stopped otherwise =
+    Virt-byGuest (λ x. VmxGuest-boundary x stopped otherwise)
+      (λ x. SvmGuest-boundary x stopped otherwise) otherwise
+
+unfoldable pub Virt-delivering : (m : Sem Unit) → Sem Unit
+Virt-delivering m = Virt-byGuest (λ x. VmxGuest-throughApic x VmxGuest-Operation.other m) (λ _. m) m
+
+unfoldable pub Virt-arrive : (stopped : Option Stop) → Arrival → Sem Unit
+Virt-arrive stopped virtualNmi = Virt-boundary stopped (stuck system)
+Virt-arrive stopped owed = Virt-boundary stopped (stuck system)
+Virt-arrive stopped preemption = Virt-boundary stopped (stuck system)
+Virt-arrive stopped x =
+    Virt-byGuest
+      (λ g. do
+        Virt-vmExit (VmExit.vmx (← VmxGuest-exitOnArrival g (ActivityState-ofStop stopped) x)))
+      (λ y. SvmGuest-arrive y stopped x) (stuck system)

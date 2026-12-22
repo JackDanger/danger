@@ -1,0 +1,334 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two instructions that use a word of the cache while other threads may be changing it.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasLabels, Is, Label as Bound, Placement
+from Rattle.assembler.specs.Follows use Allows, Suits
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use From, forget_flags, state_of, the_processor
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, compute, destination, effective, execute, load,
+    set_register, stored
+from Rattle.assembler.types use
+    Bits64, Locked, Mem, Mov, Rax, instruction-Address as Address,
+    instruction-Instruction as Instruction, instruction-LockedOp as LockedOp,
+    instruction-Register as Physical
+from Rattle.tables.specs.Lemmas.Running.Matching use
+    Entry, Grown, HasBytes, activation, if_private, is_shared, loads_shared, our_cache, runner_of,
+    word_is_shared, world_with
+from Rattle.tables.specs.Lemmas.Running.Words use agree, differ, is_place, stored_digit
+from RattleFunction.Cache use Purpose, then_update
+from RattleFunction.Processor use Access, atomic, reads, updates
+from RattleFunction.Simulation use Reaches, assumes, by_cache, is_cache_word
+from RattleLanguage.Bytes use range
+from RattleTableAssembly.Machine use Stack, with_tables
+from RattleTableCache.Instance use byte_of, word_around
+from RattleTableCache.Proofs use updates_grow, word_of_fits
+from RattleTableRuntime.Meaning use Exchanges, IsCacheWord, Postcondition, Reads
+from RattleTableRuntime.Protocol use IsCache, word_of
+from RattleTables.Stored use Tables
+from native.Bool use eqb
+from native.Decide use dec_le, ℕ_discrete
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+outside : (address place other : ℕ)
+    → place ≡ address
+    → (address ≤ other → other < address + 8 → ⊥)
+    → (other < place) ⊎ (place + 8 ≤ other)
+outside address place other same elsewhere = elim (dec_le address other) [
+  | yes above ↦ inr (omega only (same, elsewhere above))
+  | no under ↦ inl (omega only (same, under))
+]
+
+mod _ (it : Entry) where
+  abbrev pub refreshed : Tables → Core → Core
+  refreshed tables s = record s {
+    bytes = λ address.
+        cond (is_shared it address) (byte_of it.caller.executable tables address) (s.bytes address);
+  }
+
+  abbrev pub HasTables : Tables → (bytes : ℕ → ℕ) → Type 0
+  HasTables tables bytes =
+      (address : ℕ)
+      → is_shared it address ≡ true
+      → bytes address ≡ byte_of it.caller.executable tables address
+
+  abbrev pub SameOutside : (old new : ℕ → ℕ) → Type 0
+  SameOutside old new = (address : ℕ) → is_shared it address ≡ false → new address ≡ old address
+
+  is_refreshed : (tables : Tables) (s : Core) → HasTables tables (refreshed tables s).bytes
+  is_refreshed tables s address shared =
+      ap (λ b. cond b (byte_of it.caller.executable tables address) (s.bytes address)) shared
+
+  keeps_the_rest : (tables : Tables) (s : Core) → SameOutside s.bytes (refreshed tables s).bytes
+  keeps_the_rest tables s address apart =
+      ap (λ b. cond b (byte_of it.caller.executable tables address) (s.bytes address)) apart
+
+  pub still_has_bytes : {stack : Stack} {old : ℕ → ℕ}
+      → HasBytes it stack old
+      → (new : ℕ → ℕ) → SameOutside old new
+      → HasBytes it stack new
+  still_has_bytes {old} has new same = record {
+    stack_fits = has.stack_fits;
+    has_stack = λ address bounds.
+        load_cong 8 address address old new (λ i inside. ap (◌% 256) (
+          same _
+            (if_private it _ (
+              it.may_call.has_stack.each (address + i) (omega only bounds)
+                (omega only (bounds, inside)))).0))
+        ∙ has.has_stack address bounds;
+    keeps = λ address outside apart. same address apart ∙ has.keeps address outside apart;
+  }
+
+  pub record Site : Type 0 where
+    pub base : ℕ
+    pub offset : Bound → ℕ
+    pub has_label : HasLabels it.linked base offset
+
+  abbrev pub placement_of : Site → Placement
+  placement_of site = record {
+    image = it.linked;
+    base = site.base;
+    offset = site.offset;
+    has_label = site.has_label;
+  }
+
+  -- No update depends on it.
+  abbrev purpose : Purpose
+  purpose = record { callee = record { id = 0; generic_args = [] } }
+
+  abbrev Outcome : Instruction → (to : ℕ) → Core → Tables → Type 0
+  Outcome i to s seen =
+      (after : Tables) × ((after ≡ seen) ⊎ (our_cache it.host).Update purpose seen after)
+      × ((result : ℕ)
+          → MayGive i (refreshed seen s) result
+          → HasTables after (execute i to result (refreshed seen s)).bytes
+            × From it.goal (world_with it after) (destination i to (refreshed seen s))
+                (execute i to result (refreshed seen s)))
+
+  run_on_cache :
+      (site : Site) (i : Instruction) (from to : ℕ) (s : Core) (tables : Tables) (access : Access)
+      → Is i (placement_of site) from to
+      → is_cache_word it.host.setting.image access ≡ true
+      → ((seen : Tables)
+          → CanExecute i to (refreshed seen s)
+            × Allows (atomic access) (access_of i (refreshed seen s))
+            × Suits (atomic access) i)
+      → ((seen : Tables) → Grown it.host tables seen → Outcome i to s seen)
+      → From it.goal (world_with it tables) from s
+  run_on_cache site i from to s tables access code is_word allowed outcome = record {
+    reaches = λ registers steps count shows counts. assumes λ valid.
+        let runs = λ (seen : Tables).
+          it.host.follows.executes it.host.setting.image (placement_of site) (atomic access) i from
+            to registers (refreshed seen s) it.host.has_code code
+            (record {
+              is_at = shows.is_at;
+              register = shows.register;
+              xmm = shows.xmm;
+              wide = shows.wide;
+              flags = shows.flags;
+            })
+            (λ address.
+              are_bytes (is_shared it address) _ (s.bytes address) (valid.0.has_bytes address))
+            (λ address n found.
+              subst (◌< 256) (valid.0.has_image address n found) (valid.0.has_bytes address))
+            (allowed seen).0 (allowed seen).1 (allowed seen).2 in
+        by_cache {access = access} {callee = purpose.callee} it.may_call.depth is_word
+          it.may_call.is_running (λ seen grown. (outcome seen grown).0)
+          (λ seen grown. ((outcome seen grown).1, ((runs seen).0,
+            λ cpu went.
+              let (result, may_give, _, has_bytes) = (runs seen).1 cpu went in
+              subst⁻¹ (HasTables (outcome seen grown).0) has_bytes
+                ((outcome seen grown).2 result may_give).0)))
+          λ seen cpu grown went.
+            let (result, may_give, now_shows, has_bytes) = (runs seen).1 cpu went in
+            subst⁻¹
+              (λ bytes. Reaches (the_processor (runner_of it.host)) it.host.setting it.goal.Holds (
+                state_of (world_with it (outcome seen grown).0) cpu.registers bytes steps
+                  (suc count)))
+              has_bytes
+              (((outcome seen grown).2 result may_give).1.reaches cpu.registers steps (suc count)
+                now_shows (omega only counts));
+  }
+    where
+      are_bytes : (b : Bool) (m n : ℕ) → n < 256 → cond b (m % 256) n < 256
+      are_bytes true m n _ = omega
+      are_bytes false m n small = small
+
+  is_a_word : (address place : ℕ)
+      → place ≡ address
+      → IsCacheWord it.caller address
+      → (is_cache_word it.host.setting.image (reads (range place 8)) ≡ true)
+        × (place % 8 ≡ 0)
+        × IsUserAddress (place + 8)
+  is_a_word address place same inside =
+      let linked = it.caller.is_linked in
+      (rw (it.host.has_runtime.cache, it.host.has_runtime.shortcut_words)
+          (grind_qf only (same, inside)),
+        omega only (same, inside),
+        omega only (same, inside, linked.is_placed.words_fit, linked.is_placed.cache_fits))
+
+  pub run_read :
+      (site : Site) (into : Physical) (place : Address) (from to address : ℕ) (s : Core)
+      (tables : Tables)
+      → Is (Mov into (Mem place)) (placement_of site) from to
+      → effective place s ≡ address
+      → IsCacheWord it.caller address
+      → IsCache it.caller.is_linked tables
+      → ((seen : Tables) (bytes : ℕ → ℕ) (word : ℕ)
+          → Grown it.host tables seen
+          → SameOutside s.bytes bytes
+          → word ≡ word_of it.caller.executable seen address
+          → From it.goal
+              (world_with it seen)
+              to
+              (set_register into word (record s { bytes = bytes })))
+      → From it.goal (world_with it tables) from s
+  run_read site into place from to address s tables code is_address inside cache rest =
+      let facts = is_a_word address (effective place s) is_address inside in
+      run_on_cache site _ from to s tables (reads (range (effective place s) 8)) code facts.0
+        (λ _. (tt, (refl, facts.1, facts.2), tt))
+        λ seen grown.
+          let now = (updates_grow it.caller.is_linked it.host.IsConstant cache grown).is_cache in
+          let goes =
+            rest seen _ (load 8 (effective place s) (refreshed seen s).bytes) grown
+              (keeps_the_rest seen s)
+              (ap (λ a. load 8 a (refreshed seen s).bytes) is_address
+                ∙ loads_shared it now _ (is_refreshed seen s) address inside) in
+          (seen, inl refl, λ _ _. (is_refreshed seen s, goes))
+
+  -- The same, where the proof may name a table as it reads.
+  pub run_naming_read :
+      (site : Site) (into : Physical) (place : Address) (from to address : ℕ) (s : Core)
+      (tables : Tables) (Then : Postcondition)
+      → Is (Mov into (Mem place)) (placement_of site) from to
+      → effective place s ≡ address
+      → IsCache it.caller.is_linked tables
+      → Reads it.caller (with_tables (activation it) tables) address Then
+      → ((after : Tables) (bytes : ℕ → ℕ) (word n : ℕ)
+          → Grown it.host tables after
+          → SameOutside s.bytes bytes
+          → (word ≡ n) × n < 2 ^ 64
+          → Then n (with_tables (activation it) after)
+          → From it.goal
+              (world_with it after)
+              to
+              (set_register into word (record s { bytes = bytes })))
+      → From it.goal (world_with it tables) from s
+  run_naming_read site into place from to address s tables Then code is_address cache read rest =
+      let facts = is_a_word address (effective place s) is_address read.is_inside in
+      run_on_cache site _ from to s tables (reads (range (effective place s) 8)) code facts.0
+        (λ _. (tt, (refl, facts.1, facts.2), tt))
+        λ seen grown.
+          let grows = updates_grow it.caller.is_linked it.host.IsConstant cache grown in
+          let (after, update, same, holds) = read.goes_on seen grows in
+          let is_word =
+            ap (λ a. load 8 a (refreshed seen s).bytes) is_address
+            ∙ loads_shared it grows.is_cache _ (is_refreshed seen s) address read.is_inside in
+          (after, inr update,
+            λ _ _.
+              (λ other shared.
+                  is_refreshed seen s other shared
+                  ∙ ap (λ word. word / 256 ^ (other % 8) % 256) (sym (same (word_around other))),
+                rest after _ (load 8 (effective place s) (refreshed seen s).bytes) _
+                  (then_update grown purpose refl update) (keeps_the_rest seen s)
+                  (is_word, word_of_fits it.caller.is_linked grows.is_cache address) holds))
+
+  writes_word : (seen after : Tables) (bytes : ℕ → ℕ) (address place new word : ℕ)
+      → HasTables seen bytes
+      → place ≡ address
+      → address % 8 ≡ 0
+      → word ≡ new
+      → ((other : ℕ)
+          → word_of it.caller.executable after other
+            ≡ cond (eqb other address) new (word_of it.caller.executable seen other))
+      → HasTables after (stored 8 place word bytes)
+  writes_word seen after bytes address place new word has is_place aligned is_word words other
+        shared =
+      let digit : ℕ → ℕ = λ n. n / 256 ^ (other % 8) % 256 in
+      elim (ℕ_discrete (word_around other) address) [
+        | yes same ↦
+            stored_digit 8 place word bytes (other % 8) other omega (omega only (same, is_place))
+            ∙ ap digit (is_word ∙ sym (words (word_around other) ∙ agree _ _ _ _ same))
+        | no differs ↦
+            (stored_writes 8 place word bytes).keeps other (omega only (differs, is_place, aligned))
+            ∙ has other shared
+            ∙ ap digit (
+                sym (
+                  words (word_around other)
+                  ∙ differ _ _ (word_around other) address _ _ (λ x. x) refl refl differs))
+      ]
+
+  pub run_exchange :
+      (site : Site) (place : Address) (source : Physical) (from to address expected new : ℕ)
+      (s : Core) (tables : Tables) (Then : Postcondition)
+      → Is (Locked LockedOp.CompareSwap Bits64 place source) (placement_of site) from to
+      → effective place s ≡ address
+      → s.register Rax ≡ expected
+      → s.register source ≡ new
+      → expected < 2 ^ 64 × new < 2 ^ 64
+      → IsCache it.caller.is_linked tables
+      → Exchanges it.caller (with_tables (activation it) tables) address expected new Then
+      → ((after : Tables) (bytes : ℕ → ℕ) (word n : ℕ)
+          → Grown it.host tables after
+          → SameOutside s.bytes bytes
+          → word % 2 ^ 64 ≡ n
+          → Then n (with_tables (activation it) after)
+          → From it.goal (world_with it after) to (compute Rax word (record s { bytes = bytes })))
+      → From it.goal (world_with it tables) from s
+  run_exchange site place source from to address expected new s tables Then code is_address
+        is_expected is_new fits cache exchanges rest =
+      let facts = is_a_word address (effective place s) is_address exchanges.is_inside in
+      run_on_cache site _ from to s tables (updates (range (effective place s) 8)) code facts.0
+        (λ _. (tt, (refl, facts.1, facts.2), tt))
+        λ seen grown.
+          let grows = updates_grow it.caller.is_linked it.host.IsConstant cache grown in
+          let bytes = (refreshed seen s).bytes in
+          let old = load 8 (effective place s) bytes in
+          let is_old : old ≡ word_of it.caller.executable seen address =
+            ap (λ a. load 8 a bytes) is_address
+            ∙ loads_shared it grows.is_cache _ (is_refreshed seen s) address exchanges.is_inside in
+          let is_wanted : s.register Rax % 256 ^ 8 ≡ expected = omega only (is_expected, fits) in
+          elim (ℕ_discrete (word_of it.caller.executable seen address) expected) [
+            | yes same ↦
+                let (after, update, words, holds) = exchanges.succeeds seen grows same fits.1 in
+                (after, inr update,
+                  λ result gives.
+                    (writes_word seen after bytes address _ new _ (is_refreshed seen s) is_address
+                        exchanges.is_inside.1
+                        (agree _ _ _ _ (is_old ∙ same ∙ sym is_wanted) ∙ is_new) words,
+                      forget_flags (
+                        rest after _ result expected (then_update grown purpose refl update)
+                          (keeps_outside seen _) (gives ∙ is_old ∙ same) holds)))
+            | no differs ↦ (seen, inl refl,
+                λ result gives.
+                  (writes_word seen seen bytes address _ (word_of it.caller.executable seen address)
+                      _ (is_refreshed seen s) is_address exchanges.is_inside.1
+                      (differ _ _ _ expected _ _ (λ x. x) is_old is_wanted differs ∙ is_old)
+                      (unchanged (word_of it.caller.executable seen) address),
+                    forget_flags (
+                      rest seen _ result _ grown (keeps_outside seen _) (gives ∙ is_old)
+                        (exchanges.fails seen grows differs))))
+          ]
+    where
+      unchanged :
+          (words : ℕ → ℕ) (a other : ℕ) → words other ≡ cond (eqb other a) (words a) (words other)
+      unchanged words a other = elim (ℕ_discrete other a) [
+        | yes same ↦ ap words same ∙ sym (agree _ _ _ _ same)
+        | no differs ↦ sym (differ _ _ other a _ _ (λ x. x) refl refl differs)
+      ]
+
+      keeps_outside : (seen : Tables) (word : ℕ)
+          → SameOutside s.bytes (stored 8 (effective place s) word (refreshed seen s).bytes)
+      keeps_outside seen word other apart =
+          let elsewhere : address ≤ other → other < address + 8 → ⊥ = λ above under.
+            cc only (apart, word_is_shared it address other exchanges.is_inside (above, under)) in
+          (stored_writes 8 (effective place s) word (refreshed seen s).bytes).keeps other
+            (outside address _ other is_address elsewhere)
+          ∙ keeps_the_rest seen s other apart

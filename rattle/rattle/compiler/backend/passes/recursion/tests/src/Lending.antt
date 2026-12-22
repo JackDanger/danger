@@ -1,0 +1,322 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function that lends its storage to a call of itself is safe.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌^◌
+from RattleBehavior.Behavior use IsSafe
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, and_then, finish_with, or_fault, returned_value, run_action, run_body, write
+from RattleDenotation.Expressions use Locals, end_storage, update
+from RattleDenotation.Operations use
+    Call, Invocation, Op, call, for_frame, on_memory, plain, reserve
+from RattleDenotation.Program use enter
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, digits, overwrite, range
+from RattleLanguage.MemoryOp use MemoryOp, allocate_stack, free_stack
+from RattleLanguage.Syntax use
+    Body, Function, Operand, Statement, Ty, arm, constant, copy, function, otherwise, return, skip,
+    store, switch, u8, with_storage, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Byte, Pointer, Value, no_provenance, uninit
+from RattleMachine.History use Access, History, collide, empty_history, learn
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World
+from RattleMachineTests.Build use at, fn
+from RattleMemory.Memory use new_block, pointer_into, stack
+from RattleMirOptimizerTests.Examples use byte_type
+from RattleMirOptimizerTests.Returning use on_linux, seven, untouched
+from RattleRecursionTests.Example use Code, running
+from RattleRecursionTests.Safety use
+    Performs, Safe, at_tree, by_call, by_exit, by_request, by_reserving, by_return, holds,
+    is_safe_from_start, never_happens
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev byte : ℕ → Operand
+byte = constant byte_type
+
+abbrev pub lending : (last : Body) → Function
+lending last =
+    fn [ byte_type, Ty.raw_pointer ] byte_type [ Ty.raw_pointer, byte_type ] λ n lent cell _.
+      switch (copy n)
+        (arm [ 0 ] (store (at lent byte_type) (byte 1) ⨾ return (byte 7) ⨾ skip) (otherwise skip))
+      ⨾ with_storage cell byte_type last
+      ⨾ skip
+
+abbrev pub lends_nothing : Function
+lends_nothing = fn [] byte_type [ byte_type ] λ out.
+    Statement.call out (function 1 []) [ byte 1, constant Ty.raw_pointer 0 ]
+    ⨾ return (copy out)
+    ⨾ skip
+
+abbrev pub lends : Code
+lends = [
+  (0, lends_nothing),
+  (1, lending (Statement.call 3 (function 1 []) [ byte 0, copy 2 ] ⨾ return (copy 3) ⨾ skip)),
+]
+
+-- ## Memory, wherever the machine puts the storage
+
+by_test : {P : Type 0} (test : Bool) → (test ≡ true → P) → (test ≡ false → P) → P
+by_test true it _ = it refl
+by_test false _ it = it refl
+
+mod _ (address : ℕ) where
+  abbrev lent : Pointer
+  lent = pointer_into 0 address
+
+  abbrev writing : Access
+  writing = record {
+    location = record { block = 0; addresses = range address 1 };
+    writes = true;
+    is_atomic = false;
+  }
+
+  abbrev wrote : History → History
+  wrote history = learn 0 (eqb (length history.accesses)) (record history {
+    accesses = history.accesses ++ [ writing ];
+    messages = λ other. cond (collide other writing.location) [] (history.messages other);
+  })
+
+  abbrev holding : (contents : ℕ → Byte) (live : Bool) → History → World
+  holding contents live history = record untouched {
+    memory = [ record (new_block stack (range address 1) contents) { live = live } ];
+    history = history;
+  }
+
+  starts : leb address address ≡ true
+  starts = grind_qf
+
+  ends : leb (address + 1) (address + 1) ≡ true
+  ends = grind_qf
+
+  meets : ltb (max address address) (min (address + 1) (address + 1)) ≡ true
+  meets = grind_qf
+
+  aligned : eqb (address % 1) 0 ≡ true
+  aligned = grind_qf
+
+  low : leb 0 address ≡ true
+  low = grind_qf
+
+  stores : {P : Unit {0} × World → Type 0} {bytes : Bytes}
+      → ((contents : ℕ → Byte) → P (tt, holding contents true (wrote (wrote empty_history))))
+      → Performs
+          (plain (MemoryOp.store lent 1 1 bytes))
+          (holding (λ _. uninit) true (wrote empty_history))
+          P
+  stores {bytes} it = record {
+    each = λ _.
+        rw (aligned, starts, ends, meets)
+          (holds (it (overwrite (range address 1) bytes λ _. uninit)));
+  }
+
+  frees : {P : Unit {0} × World → Type 0} (contents : ℕ → Byte)
+      → P (tt, holding contents false (wrote (wrote (wrote empty_history))))
+      → Performs (plain (free_stack lent 1)) (holding contents true (wrote (wrote empty_history))) P
+  frees _ it = record { each = λ _. rw (starts, ends, meets) (holds it) }
+
+allocates : {P : Pointer × World → Type 0}
+    → ((address : ℕ)
+        → ltb address (256 ^ 8) ≡ true
+        → P (lent address, holding address (λ _. uninit) true (wrote address empty_history)))
+    → Performs (plain (allocate_stack 1 1)) untouched P
+allocates it = record {
+  each = λ (address : ℕ).
+      by_test (ltb 0 address && eqb (address % 1) 0)
+        (λ p.
+          by_test (ltb (address + 1) (256 ^ 8))
+            (λ q. rw (p, q) (holds (it address (grind_qf only q)))) λ q. rw (p, q) never_happens)
+        λ p. rw p never_happens;
+}
+
+-- ## What each call does
+
+abbrev calling : (rounds : ℕ) → Pointer → Invocation
+calling rounds pointer =
+    call (record { id = 1; generic_args = [] }) [ Value.int u8 (pos rounds), Value.ptr pointer ]
+      (scalar byte_type)
+
+abbrev null : Pointer
+null = record { address = 0; provenance = no_provenance }
+
+abbrev framed : Computation → Computation
+framed next = node (op (inl (reserve for_frame)) λ _. next)
+
+abbrev allocating : (Pointer → Computation) → Node (Op ⊕ Call) Value Computation
+allocating next = op (inl (on_memory (allocate_stack 1 1))) next
+
+abbrev storing : (address : ℕ) → Node (Op ⊕ Call) Value Computation
+storing address =
+    op (inl (on_memory (MemoryOp.store (lent address) 1 1 (digits 1 no_provenance))))
+      λ _. pure seven
+
+abbrev freeing : (address : ℕ) → Node (Op ⊕ Call) Value Computation
+freeing address = op (inl (on_memory (free_stack (lent address) 1))) λ _. pure seven
+
+abbrev Fits : (address : ℕ) → Type 0
+Fits address = ltb address (256 ^ 8) ≡ true
+
+-- Any program whose calls go this way is safe.
+mod _ (code : Code) (first : Caller) (inside : Pointer → Computation) (second : ℕ → Caller)
+    (at_main : enter (on_linux code) (main_call 0)
+      ≡ framed (node (op (inr (calling 1 null)) first)))
+    (at_first : enter (on_linux code) (calling 1 null) ≡ framed (node (allocating inside)))
+    (at_inside : (address : ℕ)
+      → Fits address
+      → inside (lent address) ≡ node (op (inr (calling 0 (lent address))) (second address)))
+    (at_second : (address : ℕ)
+      → Fits address
+      → enter (on_linux code) (calling 0 (lent address)) ≡ framed (node (storing address)))
+    (after_second : (address : ℕ) → second address seven ≡ node (freeing address))
+    (after_first : first seven ≡ pure seven) where
+  abbrev reserving : Computation → Node (Op ⊕ Call) Value Computation
+  reserving next = op (inl (reserve for_frame)) λ _. next
+
+  after_storing : (address : ℕ) (contents : ℕ → Byte)
+      → Safe code
+          (root (pure seven))
+          [ second address, first, pure ]
+          (holding address contents true (wrote address (wrote address empty_history)))
+  after_storing address contents =
+      let freed =
+        holding address contents false
+          (wrote address (wrote address (wrote address empty_history))) in
+      at_tree code (ret seven) refl (
+        by_return (
+          at_tree code (freeing address) (after_second address) (
+            by_request (λ it. (tt, freed) ≡ it) (frees address contents refl)
+              (λ _ is i. (sym is i).1.sleepers)
+              λ _ is.
+                subst
+                  (λ (it : Unit {0} × World). Safe code (root (pure seven)) [ first, pure ] it.1) is
+                  (at_tree code (ret seven) refl (
+                    by_return (
+                      at_tree code (ret seven) after_first (
+                        by_return (
+                          at_tree code (ret seven) refl
+                            (by_exit (7, refl, elim [ zero ↦ refl | suc _ ↦ refl ]))))))))))
+
+  after_allocating : (address : ℕ)
+      → Fits address
+      → Safe code
+          (root (inside (lent address)))
+          [ first, pure ]
+          (holding address (λ _. uninit) true (wrote address empty_history))
+  after_allocating address fits =
+      let stored = λ (contents : ℕ → Byte).
+        holding address contents true (wrote address (wrote address empty_history)) in
+      at_tree code (op (inr (calling 0 (lent address))) (second address)) (at_inside address fits) (
+        by_call (
+          at_tree code (reserving (node (storing address))) (at_second address fits) (
+            by_reserving (
+              at_tree code (storing address) refl (
+                by_request (λ it. (contents : ℕ → Byte) × ((tt, stored contents) ≡ it))
+                  (stores address λ contents. (contents, refl))
+                  (λ _ (_, is) i. (sym is i).1.sleepers)
+                  λ _ (contents, is).
+                    subst
+                      (λ (it : Unit {0} × World).
+                        Safe code (root (pure seven)) [ second address, first, pure ] it.1)
+                      is (after_storing address contents))))))
+
+  lends_safely : IsSafe (running code)
+  lends_safely =
+      let placed =
+        λ (address : ℕ). holding address (λ _. uninit) true (wrote address empty_history) in
+      is_safe_from_start code (running code).config (
+        by_call (
+          at_tree code (reserving (node (op (inr (calling 1 null)) first))) at_main (
+            by_reserving (
+              at_tree code (op (inr (calling 1 null)) first) refl (
+                by_call (
+                  at_tree code (reserving (node (allocating inside))) at_first (
+                    by_reserving (
+                      at_tree code (allocating inside) refl (
+                        by_request
+                          (λ it.
+                            (address : ℕ) × Fits address × ((lent address, placed address) ≡ it))
+                          (allocates λ address fits. (address, fits, refl))
+                          (λ _ (_, _, is) i. (sym is i).1.sleepers)
+                          λ _ (address, fits, is).
+                            subst
+                              (λ (it : Pointer × World).
+                                Safe code (root (inside it.0)) [ first, pure ] it.1)
+                              is (after_allocating address fits))))))))))
+
+-- ## This program's calls
+
+abbrev context : Context
+context = record { declarations = (on_linux lends).declarations; environment = [] }
+
+abbrev finish : Flow → Computation
+finish flow = or_fault (returned_value context byte_type flow)
+
+abbrev after_first : Caller
+after_first value =
+    finish_with context [ byte_type ] (get_elem? []) 0 value
+    >>= and_then (run_body context [ byte_type ] (return (copy 0) ⨾ skip))
+    >>= finish
+
+main_calls :
+    enter (on_linux lends) (main_call 0) ≡ framed (node (op (inr (calling 1 null)) after_first))
+main_calls = simp (pure-bind, bind_assoc, node-bind)
+
+main_returns : after_first seven ≡ pure seven
+main_returns = simp pure-bind
+
+abbrev types : List Ty
+types = [ byte_type, Ty.raw_pointer, Ty.raw_pointer, byte_type ]
+
+abbrev arguments : Locals
+arguments = get_elem? [ Value.int u8 (pos 1), Value.ptr null ]
+
+abbrev leaving : Pointer → Flow → Computation
+leaving cell flow = run_action (end_storage context byte_type (Value.ptr cell)) >>= λ _.
+    and_then (run_body context types skip) flow >>= finish
+
+abbrev in_storage : Pointer → Computation
+in_storage cell = or_fault (write context types arguments 2 (Value.ptr cell)) >>= λ inner.
+    run_body context types
+      (Statement.call 3 (function 1 []) [ byte 0, copy 2 ] ⨾ return (copy 3) ⨾ skip) inner
+    >>= leaving cell
+
+abbrev after_second : Pointer → Caller
+after_second cell value =
+    finish_with context types (update arguments 2 (Value.ptr cell)) 3 value
+    >>= and_then (run_body context types (return (copy 3) ⨾ skip))
+    >>= leaving cell
+
+first_call_allocates :
+    enter (on_linux lends) (calling 1 null)
+    ≡ framed (node (op (inl (on_memory (allocate_stack 1 1))) λ cell. in_storage cell))
+first_call_allocates = simp (pure-bind, bind_assoc, node-bind)
+
+first_call_lends : (address : ℕ)
+    → Fits address
+    → in_storage (lent address)
+      ≡ node (op (inr (calling 0 (lent address))) (after_second (lent address)))
+first_call_lends address high = simp (low address, high, pure-bind, bind_assoc, node-bind)
+
+second_call_stores : (address : ℕ)
+    → Fits address
+    → enter (on_linux lends) (calling 0 (lent address)) ≡ framed (node (storing address))
+second_call_stores address high = simp (low address, high, pure-bind, bind_assoc, node-bind)
+
+first_call_frees : (address : ℕ) → after_second (lent address) seven ≡ node (freeing address)
+first_call_frees address = simp (pure-bind, node-bind)
+
+pub lending_is_safe : IsSafe (running lends)
+lending_is_safe =
+    lends_safely lends after_first in_storage (λ address. after_second (lent address)) main_calls
+      first_call_allocates first_call_lends second_call_stores first_call_frees main_returns

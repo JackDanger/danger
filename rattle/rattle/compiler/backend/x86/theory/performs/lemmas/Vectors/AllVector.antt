@@ -1,0 +1,320 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Each valid operation on vector registers performs its row.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.machine.types use Float, Vreg, Width
+from Rattle.x64.specs.Exec use exec, longer, meaning
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Needs use state
+from Rattle.x64.specs.Operand use Form, at128, at256, encoding
+use Rattle.x64.specs.Valid
+from Rattle.x64.specs.Valid use
+    FitWhole, RealLong, RealRm, RealXm, Valid, above8, fourfold, has_long, has_op, has_whole,
+    is_plain, is_reg
+from Rattle.x64.types use
+    Coding, Inst, Op-Type as Op, Rm, ShiftOp, Xm, vector-Lane as Lane, vector-LaneOp as LaneOp,
+    vector-Long as Long, vector-Mix as Mix, vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use tmem
+from Rattle.x64_performs.specs.Lemmas.Performs use Performs
+use Rattle.x64_performs.specs.Lemmas.Vectors.Blends
+use Rattle.x64_performs.specs.Lemmas.Vectors.Converts
+use Rattle.x64_performs.specs.Lemmas.Vectors.FloatLanes
+from Rattle.x64_performs.specs.Lemmas.Vectors.Forms use
+    RealAt, Row, WholeAt, enc, len, row_runs, source, view, whole_128, whole_256
+use Rattle.x64_performs.specs.Lemmas.Vectors.Lanes
+from Rattle.x64_performs.specs.Lemmas.Vectors.Lanes use Count, Fourfold, Real
+use Rattle.x64_performs.specs.Lemmas.Vectors.Moves
+use Rattle.x64_performs.specs.Lemmas.Vectors.Scalars
+use Rattle.x64_performs.specs.Lemmas.Vectors.Shuffles
+use Rattle.x64_performs.specs.Lemmas.Vectors.Sums
+from Rattle.x64_support.specs.Vectors use is_vector
+from RattleLists.Cases use both_true, both_true as and_right
+from RattleX86Execution.Representation use ExecutesRestartably
+use X86.Syntax.Operand as O
+from X86.Syntax.Operand use Encoding
+from std.Bool use Bool, false, false≢true, not, true
+from std.Logic use ◌≢◌
+from std.Path use refl, ◌≡◌
+
+-- ---- operands
+
+real_at : (e : Encoding) (p : Xm) → RealXm p → (e ≡ Encoding.legacy → is_reg p ≡ true) → RealAt e p
+real_at e (Xm.Xmm x) h n = h
+real_at e (Xm.Mem a) h n = (tmem a h, λ z. false≢true (n z))
+
+real_xm : (p : Xm) → RealXm p → Scalars.RealXm p
+real_xm (Xm.Xmm x) h = h
+real_xm (Xm.Mem a) h = tmem a h
+
+real_rm : (p : Rm) → RealRm p → Scalars.RealRm p
+real_rm (Rm.Reg g) h = h
+real_rm (Rm.Mem a) h = tmem a h
+
+from : (e : Encoding) (p : Xm) → RealAt e p → Converts.Source e p
+from e (Xm.Xmm x) h = h
+from Encoding.legacy (Xm.Mem a) h = h.1 refl
+from e (Xm.Mem a) h = h.0
+
+tied : (k : Coding) (d x : Vreg) → Valid.Tied k d x → Scalars.Tied k d x
+tied Coding.Plain d x h = h refl
+tied _ d x h = tt
+
+count :
+    (o : ShiftOp) (w : Width) (n : ℕ) → above8 w ≡ true → n < 256 → o ≢ ShiftOp.Rol → Count o w n
+count o w n a b c = record { wide = grind_qf; short = b; straight = c }
+
+four : (u v : Width) → fourfold u v ≡ true → Fourfold u v
+four Width.W8 Width.W32 e = Fourfold.from8
+four Width.W16 Width.W64 e = Fourfold.from16
+four _ _ e = absurd (false≢true e)
+
+real : (f : Form) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → x.n < 16
+    → RealXm p
+    → (enc f ≡ Encoding.legacy → (is_reg p ≡ true) × (d.n ≡ x.n))
+    → Real f d x p
+real f d x p a b c t = record {
+  dst = a;
+  first = b;
+  src = real_at (enc f) p c λ e. (t e).0;
+  tied = λ e. (t e).1;
+}
+
+real256 : (d x : Vreg) (p : Xm) → d.n < 16 → x.n < 16 → RealXm p → Real at256 d x p
+real256 d x p a b c = real _ d x p a b c λ e. cc
+
+-- ---- on whole registers
+
+-- The rows that are stated for a form.
+abbrev Formed : Whole → Type 0
+Formed (Whole.Lanes LaneOp.Extend w) = ⊥
+Formed (Whole.Packed PackedOp.Cvtdq2ps) = ⊥
+Formed (Whole.Packed PackedOp.Cvttps2dq) = ⊥
+Formed (Whole.Packed PackedOp.Cvtps2pd) = ⊥
+Formed (Whole.Packed PackedOp.Cvtpd2ps) = ⊥
+Formed (Whole.Packed PackedOp.Cvtdq2pd) = ⊥
+Formed (Whole.Packed PackedOp.Cvttpd2dq) = ⊥
+Formed (Whole.ShiftAll o w) = ⊥
+Formed (Whole.Spread w) = ⊥
+Formed (Whole.Clmul n) = ⊥
+Formed _ = Unit {0}
+
+mod _ (f : Form) (d x : Vreg) (p : Xm) (h : Real f d x p) (short : Bool) where
+  whole_at : (by : Whole) → FitWhole by → has_whole short by ≡ true → Formed by → WholeAt f by d x p
+  whole_at (Whole.Lanes o w) a e t = Lanes.lanes_at o w f d x p h grind_qf
+  whole_at (Whole.Floats o u) a e t =
+      FloatLanes.floats_row o u f d x p h.dst h.first (grind_qf h.tied)
+        (source (enc f) (len f) p h.src)
+  whole_at (Whole.Packed PackedOp.Pshufb) a e t = Sums.pshufb f d x p h.dst h.first h.src h.tied
+  whole_at (Whole.Packed PackedOp.Pmaddwd) a e t = Sums.pmaddwd f d x p h.dst h.first h.src h.tied
+  whole_at (Whole.Packed PackedOp.Pmaddubsw) a e t =
+      Sums.pmaddubsw f d x p h.dst h.first h.src h.tied
+  whole_at (Whole.Packed PackedOp.Psadbw) a e t = Sums.psadbw f d x p h.dst h.first h.src h.tied
+  whole_at (Whole.Packed o) a e t = Lanes.packed_at o f d x p h t
+  whole_at (Whole.Align n) a e t = Sums.palignr f d x p h.dst h.first h.src h.tied n a
+  whole_at (Whole.ShiftBy o w) a e t = Lanes.shift_by_at h o w
+  whole_at (Whole.ShiftAll o w) a e t = absurd t
+  whole_at (Whole.Spread w) a e t = absurd t
+  whole_at (Whole.Clmul n) a e t = absurd t
+
+vector128 : (k : Coding) (by : Whole) (d x : Vreg) (p : Xm)
+    → Real (at128 k) d x p
+    → RealAt (encoding k) p
+    → FitWhole by
+    → has_whole (is_reg p) by ≡ true
+    → Row k (Op.Vector by d x p)
+vector128 k (Whole.Lanes LaneOp.Extend w) d x (Xm.Xmm y) h q a e =
+    Lanes.extend_128 k w d x y grind_qf h.dst q
+vector128 k (Whole.Lanes LaneOp.Extend w) d x (Xm.Mem m) h q a e = absurd (false≢true e)
+vector128 k (Whole.Packed PackedOp.Cvtdq2ps) d x p h q a e = record {
+  out = Converts.cvtdq2ps k d x p h.dst (from _ p q);
+}
+vector128 k (Whole.Packed PackedOp.Cvttps2dq) d x p h q a e = record {
+  out = Converts.cvttps2dq k d x p h.dst (from _ p q);
+}
+vector128 k (Whole.Packed PackedOp.Cvtpd2ps) d x p h q a e = record {
+  out = Converts.cvtpd2ps k d x p h.dst (from _ p q);
+}
+vector128 k (Whole.Packed PackedOp.Cvttpd2dq) d x p h q a e = record {
+  out = Converts.cvttpd2dq k d x p h.dst (from _ p q);
+}
+vector128 k (Whole.Packed PackedOp.Cvtps2pd) d x (Xm.Xmm y) h q a e = record {
+  out = Converts.cvtps2pd k d x y h.dst q;
+}
+vector128 k (Whole.Packed PackedOp.Cvtps2pd) d x (Xm.Mem m) h q a e = absurd (false≢true e)
+vector128 k (Whole.Packed PackedOp.Cvtdq2pd) d x (Xm.Xmm y) h q a e = record {
+  out = Converts.cvtdq2pd k d x y h.dst q;
+}
+vector128 k (Whole.Packed PackedOp.Cvtdq2pd) d x (Xm.Mem m) h q a e = absurd (false≢true e)
+vector128 k (Whole.ShiftAll o w) d x p h q a e =
+    whole_128 k (Whole.ShiftAll o w) d x p (Lanes.shift_all_at o w k d x p h grind_qf grind_qf)
+vector128 k (Whole.Spread w) d x (Xm.Xmm y) h q a e = record {
+  out = Shuffles.spread k w d x y h.dst q;
+}
+vector128 k (Whole.Spread w) d x (Xm.Mem m) h q a e = absurd (false≢true e)
+vector128 k (Whole.Clmul n) d x (Xm.Xmm y) h q a e =
+    whole_128 k (Whole.Clmul n) d x (Xm.Xmm y)
+      (Sums.pclmulqdq (at128 k) d x (Xm.Xmm y) h.dst h.first h.src h.tied n)
+vector128 k (Whole.Clmul n) d x (Xm.Mem m) h q a e = absurd (false≢true e)
+vector128 k by d x p h q a e = whole_128 k by d x p (whole_at _ d x p h (is_reg p) by a e tt)
+
+plain_reg : (k : Coding) (by : Whole) (d x : Vreg) (p : Xm)
+    → has_op k (Op.Vector by d x p) ≡ true
+    → (has_whole (is_reg p) by ≡ true) × (k ≡ Coding.Plain → is_reg p ≡ true)
+plain_reg Coding.Plain by d x (Xm.Xmm y) e = (e, λ _. refl)
+plain_reg Coding.Plain by d x (Xm.Mem m) e = absurd (false≢true e)
+plain_reg k by d x (Xm.Xmm y) e = (e, λ _. refl)
+plain_reg k by d x (Xm.Mem m) e = (e, λ z. cc)
+
+sse : (k : Coding)
+    → (enc (at128 k) ≡ Encoding.legacy → k ≡ Coding.Plain)
+      × (encoding k ≡ Encoding.legacy → k ≡ Coding.Plain)
+sse k = grind_qf
+
+vector256 : (k : Coding) (by : Whole) (d x : Vreg) (p : Xm)
+    → k ≢ Coding.Plain
+    → Real at256 d x p
+    → RealAt (encoding k) p
+    → FitWhole by
+    → has_whole false by ≡ true
+    → Row k (Op.Long (Long.Vector by d x p))
+vector256 k (Whole.Packed PackedOp.Cvtdq2ps) d x p n h q a e = record {
+  out = Converts.long_cvtdq2ps k d x p grind_qf h.dst (from _ p q);
+}
+vector256 k (Whole.Packed PackedOp.Cvttps2dq) d x p n h q a e = record {
+  out = Converts.long_cvttps2dq k d x p grind_qf h.dst (from _ p q);
+}
+vector256 k by d x p n h q a e = whole_256 k by d x p n (whole_at _ d x p h false by a e grind_qf)
+
+fma128 : (k : Coding) (t : Mix) (d x : Vreg) (p : Xm)
+    → k ≢ Coding.Plain
+    → d.n < 16
+    → x.n < 16
+    → RealXm p
+    → Row k (Op.MixLanes t d x p) × Row k (Op.Long (Long.Mix t d x p))
+unfolding meaning longer
+fma128 Coding.Plain t d x p n a b c = absurd (n refl)
+fma128 k Mix.Singles d x p n a b c =
+    let q = real_at (encoding k) p c λ e. cc in
+    (FloatLanes.fma_row Float.F32 (at128 k) d x p a b tt (source _ O.Length.v128 p q),
+      FloatLanes.fma_row Float.F32 at256 d x p a b tt (source _ O.Length.v256 p q))
+fma128 k Mix.Doubles d x p n a b c =
+    let q = real_at (encoding k) p c λ e. cc in
+    (FloatLanes.fma_row Float.F64 (at128 k) d x p a b tt (source _ O.Length.v128 p q),
+      FloatLanes.fma_row Float.F64 at256 d x p a b tt (source _ O.Length.v256 p q))
+fma128 k Mix.Tops d x p n a b c =
+    let q = real_at (encoding k) p c λ e. cc in
+    (Blends.tops_row O.v128 d x p a b (source _ O.Length.v128 p q),
+      Blends.tops_row O.v256 d x p a b (source _ O.Length.v256 p q))
+
+-- ---- by constructor
+
+of_row : (i : Inst) → ExecutesRestartably view (state i) (exec i) (instr i) → Performs i
+of_row i h = record { out = h }
+
+abbrev Plainly : Long → Type 0
+Plainly (Long.Store a x) = ⊥
+Plainly _ = Unit {0}
+
+long_row : (k : Coding) (o : Long)
+    → k ≢ Coding.Plain
+    → has_long o ≡ true
+    → RealLong o
+    → Plainly o
+    → Row k (Op.Long o)
+long_row Coding.Plain o n e h t = absurd (n refl)
+long_row k (Long.Vector by d x p) n e h t =
+    vector256 k by d x p n (real256 d x p h.1 h.2 h.3) (real_at _ p h.3 λ z. cc) h.0 e
+long_row k (Long.Load d a) n e h t = Moves.long_load k d a h.0 (tmem a h.1) n
+long_row k (Long.Store a x) n e h t = absurd t
+long_row k (Long.Move d x) n e h t = Moves.long_move k d x h.0 h.1 n
+long_row k (Long.Shift o w d x i) n e h t =
+    Lanes.shift_256 k o w d x i (count o w i e h.2 h.3) n (real256 d x (Xm.Xmm x) h.0 h.1 h.1)
+long_row k (Long.Pshufd d x i) n e h t = record { out = Shuffles.long_pshufd k i d x n h.0 h.1 }
+long_row k (Long.Insert d x y up) n e h t = record {
+  out = Shuffles.long_insert k up d x y n h.0 h.1 h.2;
+}
+long_row k (Long.Extract d x) n e h t = record { out = Shuffles.long_extract k d x n h.0 h.1 }
+long_row k (Long.Widen s w d p) n e h t =
+    Lanes.widen_256 k s w d p n grind_qf h.0 (real_at _ p h.1 λ z. cc)
+long_row k (Long.Broadcast w d (Lane.Xmm x)) n e h t = record {
+  out = Shuffles.long_broadcast_xmm k w d x n h.0 h.1;
+}
+long_row k (Long.Broadcast w d (Lane.Mem a)) n e h t = record {
+  out = Shuffles.long_broadcast_mem k w a d n (tmem a h.1) h.0;
+}
+long_row k (Long.Grow s u v d x) n e h t = Lanes.grow_256 k s d x n (four u v e) h.0 h.1
+long_row k (Long.Mix u d x p) n e h t = (fma128 k u d x p n h.0 h.1 h.2).1
+long_row Coding.Vex (Long.Signs w g x) n e h t = record {
+  out = Shuffles.long_signs w g x grind_qf h.0 h.1;
+}
+long_row k (Long.Vpermq d x i) n e h t = record { out = Shuffles.vpermq k i d x n h.0 h.1 }
+long_row k (Long.WidenFloats s d p) n e h t = record {
+  out =
+      Converts.widen_floats k s d p tt h.0
+        (from (encoding k) p (real_at (encoding k) p h.1 λ z. cc));
+}
+
+long : (k : Coding) (o : Long)
+    → k ≢ Coding.Plain
+    → has_long o ≡ true
+    → RealLong o
+    → Performs (Inst.Op k (Op.Long o))
+long k (Long.Store a x) n e h = record { out = Moves.long_store k a x (tmem a h.0) h.1 n }
+long k o n e h = of_row _ (row_runs k (Op.Long o) (long_row k o n e h tt))
+
+ran : (k : Coding) (o : Op)
+    → Scalars.Row k o
+    → ExecutesRestartably view (encoding k) (exec (Inst.Op k o)) (instr (Inst.Op k o))
+ran k o h = row_runs k o (record { out = h })
+
+not_plain : (k : Coding) → not (is_plain k) ≡ true → k ≢ Coding.Plain
+not_plain k e = grind_qf
+
+only : (j k : Coding) (o : Op) → k ≡ j → Performs (Inst.Op j o) → Performs (Inst.Op k o)
+only j k o e h = rw e h
+
+pub vector :
+    (k : Coding) (o : Op) → is_vector o ≡ true → Valid (Inst.Op k o) → Performs (Inst.Op k o)
+vector k (Op.FloatLoad t d a) v (e, h) =
+    of_row _ (row_runs k _ (Moves.float_load k t d a h.0 (tmem a h.1)))
+vector k (Op.FloatStore t a x) v (e, h) =
+    of_row _ (row_runs k _ (Moves.float_store k t a x (tmem a h.0) h.1))
+vector k (Op.Movaps d x) v (e, h) = of_row _ (row_runs k _ (Moves.movaps k d x h.0 h.1))
+vector k (Op.VecLoad d a) v (e, h) = of_row _ (row_runs k _ (Moves.vec_load k d a h.0 (tmem a h.1)))
+vector k (Op.VecStore a x) v (e, h) = record { out = Moves.vec_store k a x (tmem a h.0) h.1 }
+vector k (Op.ToXmm s d g) v (e, h) = of_row _ (row_runs k _ (Moves.to_xmm k s d g h.0 h.1))
+vector k (Op.FromXmm s g x) v (e, h) = of_row _ (row_runs k _ (Moves.from_xmm k s g x h.0 h.1))
+vector k (Op.FloatArith o t d x p) v (e, h) =
+    of_row _
+      (ran k _ (Scalars.float_arith k o t d x p grind_qf h.0 h.1 (real_xm p h.2) (tied k d x h.3)))
+vector k (Op.Fma t d x p) v (e, h) =
+    of_row _ (ran k _ (Scalars.fma k t d x p h.0 h.1 (real_xm p h.2) grind_qf))
+vector k (Op.MixLanes t d x p) v (e, h) =
+    of_row _ (row_runs k _ (fma128 k t d x p grind_qf h.0 h.1 h.2).0)
+vector k (Op.Ucomis t x p) v (e, h) =
+    of_row _ (ran k _ (Scalars.ucomis k t x p h.0 (real_xm p h.1)))
+vector k (Op.IntToFloat t s d x p) v (e, h) =
+    of_row _ (ran k _ (Scalars.int_to_float k t s d x p h.0 h.1 (real_rm p h.2) (tied k d x h.3)))
+vector k (Op.FloatToInt t s g p) v (e, h) =
+    of_row _ (ran k _ (Scalars.float_to_int k t s g p h.0 (real_xm p h.1)))
+vector k (Op.FloatToFloat t d x p) v (e, h) =
+    of_row _ (ran k _ (Scalars.float_to_float k t d x p h.0 h.1 (real_xm p h.2) (tied k d x h.3)))
+vector k (Op.Vector by d x p) v (e, h) =
+    let z = plain_reg k by d x p e in
+    of_row _ (
+      row_runs k _ (
+        vector128 k by d x p (real _ d x p h.1 h.2 h.3 λ y. (z.1 ((sse k).0 y), h.4 ((sse k).0 y)))
+          (real_at _ p h.3 λ y. z.1 ((sse k).1 y)) h.0 z.0))
+vector k (Op.ShiftLanes o w d x i) v (e, h) = of_row _ (
+    row_runs k _ (
+      Lanes.shift_128 k o w d x i (count o w i e h.2 h.3)
+        (real _ d x (Xm.Xmm x) h.0 h.1 h.1 λ y. (refl, h.4 ((sse k).0 y)))))
+vector k (Op.Pshufd d x i) v (e, h) = of_row _ (ran k _ (Shuffles.pshufd k i d x h.0 h.1))
+vector k (Op.Signs w g x) v (e, h) = of_row _ (ran k _ (Shuffles.signs k w g x grind_qf h.0 h.1))
+vector k (Op.Long o) v (e, h) =
+    long k o (not_plain k ((both_true _ (has_long o) e).0)) ((and_right (not (is_plain k)) _ e).1) h
+vector k o v h = absurd (false≢true v)

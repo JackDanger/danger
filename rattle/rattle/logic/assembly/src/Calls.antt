@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of some code: what it finds, what it may touch, and what it has to leave.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use Instruction, Memory, Rights, Runs, read
+from RattleAssembly.State use
+    Register, Registers, Size, bits, bytes, lane, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx,
+    rdi, rdx, rsi, rsp, size64, size8, unknown_flags
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Areas
+
+-- An array of `count` numbers in memory.
+pub record Area : Type 0 where
+  pub start : ℕ
+  pub size : Size
+  pub count : ℕ
+  pub is_writable : Bool
+
+abbrev pub area : (start : ℕ) → Size → (count : ℕ) (is_writable : Bool) → Area
+area start size count is_writable = record {
+  start = start;
+  size = size;
+  count = count;
+  is_writable = is_writable;
+}
+
+abbrev pub area_at : List Area → ℕ → Area
+area_at areas k = get_or areas k (area 0 size8 0 false)
+
+abbrev pub address_of : Area → (index : ℕ) → ℕ
+address_of it index = it.start + bytes it.size * index
+
+abbrev pub Contains : Area → (address : ℕ) → Type 0
+Contains it address = it.start ≤ address × address < address_of it it.count
+
+abbrev pub element : Area → Memory → (index : ℕ) → ℕ
+element it m index = read (address_of it index) (bytes it.size) m
+
+abbrev pub Holds : Area → Memory → (numbers : ℕ → ℕ) → Type 0
+Holds it m numbers = (index : ℕ) → index < it.count → element it m index ≡ numbers index
+
+abbrev pub rights_to : List Area → Rights
+rights_to areas = record {
+  Reads = λ a. (k : ℕ) × Contains (area_at areas k) a;
+  Writes = λ a. (k : ℕ) × Contains (area_at areas k) a × ((area_at areas k).is_writable ≡ true);
+}
+
+-- A writable area overlaps no other.
+abbrev pub AreApart : List Area → Type 0
+AreApart areas =
+    (k other address : ℕ)
+    → (area_at areas k).is_writable ≡ true
+    → Contains (area_at areas k) address
+    → Contains (area_at areas other) address
+    → other ≡ k
+
+abbrev pub Fits : Area → Type 0
+Fits it = address_of it it.count < 2 ^ 64 × bytes it.size * it.count < 2 ^ 63
+
+-- ## The convention
+
+-- A number's bits, in a general register or a vector one. The bits above them are arbitrary.
+pub data Scalar : Type 0 where
+  word : Size → ℕ → Scalar
+  float : Size → ℕ → Scalar
+
+-- The code may write through a pointer that has an `after`.
+pub data Passed : Type 0 where
+  scalar : Scalar → Passed
+  pointer : Size → (count : ℕ) (before : ℕ → ℕ) (after : Option (ℕ → ℕ)) → Passed
+
+abbrev pub low : Size → ℕ → ℕ
+low size64 n = n
+low size n = n % 2 ^ bits size
+
+abbrev pub FRAME_WORDS : ℕ
+FRAME_WORDS = 128
+
+abbrev pub saved : Registers → List ℕ
+saved s = [ s.general rsp, s.general rbx, s.general rbp, s.general r12, s.general r13,
+    s.general r14, s.general r15 ]
+
+abbrev pub float_count : List Passed → ℕ
+float_count [] = 0
+float_count (scalar (float _ _) ∷ rest) = float_count rest + 1
+float_count (_ ∷ rest) = float_count rest
+
+abbrev pub Returns : Option Scalar → Registers → Type 0
+Returns none _ = Unit
+Returns (some (word size n)) s = low size (s.general rax) ≡ n
+Returns (some (float size n)) s = lane size 0 (s.vector 0) ≡ n
+
+-- The state at the first instruction.
+pub record Entry : Type 0 where
+  pub general : Register → ℕ
+  pub vector : ℕ → ℕ
+  pub mask : ℕ → ℕ
+  pub memory : Memory
+
+-- Below, `words` and `floats` count the arguments that come before the list.
+mod _ (entry : Entry) where
+  abbrev pub registers_at : Registers
+  registers_at = record {
+    general = entry.general;
+    vector = entry.vector;
+    mask = entry.mask;
+    flags = unknown_flags;
+  }
+
+  abbrev pub frame : Area
+  frame = area (entry.general rsp - 8 * FRAME_WORDS) size64 FRAME_WORDS true
+
+  -- Words after the sixth lie above the return address.
+  abbrev pub on_stack : (words : ℕ) → Area
+  on_stack words = area (entry.general rsp + 8) size64 (words - 6) false
+
+  abbrev pub word_at : (words : ℕ) → ℕ
+  word_at words =
+      cond (ltb words 6) (entry.general (get_or [ rdi, rsi, rdx, rcx, r8, r9 ] words rdi))
+        (element (on_stack 0) entry.memory (words - 6))
+
+  abbrev pub areas_of : List Passed → (words : ℕ) → List Area
+  areas_of [] words = [ frame, on_stack words ]
+  areas_of (scalar (word _ _) ∷ rest) words = areas_of rest (words + 1)
+  areas_of (scalar (float _ _) ∷ rest) words = areas_of rest words
+  areas_of (pointer size count _ after ∷ rest) words =
+      area (word_at words) size count (elim after [ none ↦ false | some _ ↦ true ])
+      ∷ areas_of rest (words + 1)
+
+  abbrev pub Passes : List Passed → (words floats : ℕ) → Type 0
+  Passes [] words _ =
+      (entry.general rsp % 16 ≡ 8) × 8 * FRAME_WORDS ≤ entry.general rsp × Fits (on_stack words)
+  Passes (scalar (word size n) ∷ rest) words floats =
+      (low size (word_at words) ≡ n) × Passes rest (words + 1) floats
+  Passes (scalar (float size n) ∷ rest) words floats =
+      (lane size 0 (entry.vector floats) ≡ n) × Passes rest words (floats + 1)
+  Passes (pointer size count _ _ ∷ rest) words floats =
+      Fits (area (word_at words) size count false) × Passes rest (words + 1) floats
+
+  -- What each area holds at first.
+  abbrev pub found : List Passed → List (ℕ → ℕ)
+  found [] = [ element frame entry.memory, element (on_stack 0) entry.memory ]
+  found (scalar _ ∷ rest) = found rest
+  found (pointer _ _ before _ ∷ rest) = before ∷ found rest
+
+  abbrev pub found_in : List Passed → (area index : ℕ) → ℕ
+  found_in arguments k = get_or (found arguments) k λ _. 0
+
+  pub record IsEntry (arguments : List Passed) : Type 0 where
+    pub are_words : (r : Register) → entry.general r < 2 ^ 64
+    pub are_vectors : (index : ℕ) → entry.vector index < 2 ^ 512
+    pub are_masks : (index : ℕ) → entry.mask index < 2 ^ 64
+    pub passes : Passes arguments 0 0
+    pub are_apart : AreApart (areas_of arguments 0)
+    pub holds :
+        (k : ℕ) → Holds (area_at (areas_of arguments 0) k) entry.memory (found_in arguments k)
+
+-- The areas from `k` on hold each `after`.
+abbrev pub Leaves : (contents : (area index : ℕ) → ℕ) → List Passed → (k : ℕ) → Type 0
+Leaves _ [] _ = Unit
+Leaves contents (scalar _ ∷ rest) k = Leaves contents rest k
+Leaves contents (pointer _ _ _ none ∷ rest) k = Leaves contents rest (k + 1)
+Leaves contents (pointer _ count _ (some after) ∷ rest) k =
+    ((index : ℕ) → index < count → contents k index ≡ after index) × Leaves contents rest (k + 1)
+
+abbrev pub IsExit :
+    Entry → List Passed → Option Scalar → Registers → (contents : (area index : ℕ) → ℕ) → Type 0
+IsExit entry arguments result s contents =
+    (saved s ≡ saved (registers_at entry)) × Returns result s × Leaves contents arguments 0
+
+pub record Computes (code : List Instruction) (arguments : List Passed) (result : Option Scalar)
+    : Type 0 where
+  pub floats_fit : float_count arguments ≤ 8
+  pub runs : (entry : Entry)
+      → IsEntry entry arguments
+      → let areas = areas_of entry arguments 0 in
+        Runs code
+          (rights_to areas)
+          (λ s m. IsExit entry arguments result s λ k. element (area_at areas k) m)
+          code
+          (registers_at entry)
+          entry.memory

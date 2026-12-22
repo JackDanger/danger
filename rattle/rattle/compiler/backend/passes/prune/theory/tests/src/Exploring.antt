@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program of one thread is safe if every path through its script ends well.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleBehavior.Behavior use IsSafe, Shows, Status
+from RattleDenotation.Operations use Request, RequestAnswer, abort, on_world, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use enter
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, cleans_up, exhausts, first_step, halted, halts, is_asleep,
+    moves, pauses, performs, returned, running, schedules, start, violates, wakes_up
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use Thread, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMachineTests.Run use ScriptCaller, ScriptThread, at_root, callers_of, thread_of
+from RattleMachineTests.Script use Script, choose_script, op_script, ret_script, scripted_enter
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattlePruningTests.Accepted use no_code
+from RattlePruningTests.Programs use linked, usual
+from RattleTrees.Node use Choice, choose, fault, op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root
+from native.List use get_elem?
+from std.Bool use false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Then : {A : Type 0} → Result A → (A → Type 0) → Type 0
+Then (done a) P = P a
+Then undefined _ = ⊥
+Then impossible _ = Unit
+
+then_weaken : {A : Type 0} {P Q : A → Type 0} (result : Result A)
+    → ((a : A) → P a → Q a)
+    → Then result P
+    → Then result Q
+then_weaken (done a) f it = f a it
+then_weaken undefined _ never = never
+then_weaken impossible _ _ = tt
+
+-- A record, so that comparing two of these doesn't run the request.
+pub record AfterRequest (request : Request) (choice : RequestChoice request) (world : World)
+    (P : RequestAnswer request × World → Type 0) : Type 0 where
+  pub holds : Then (perform x86_64 0 request choice world) P
+
+abbrev pub Exits : Value → World → Type 0
+Exits value world =
+    ((code : ℕ) × (Value.int u8 (pos code) ≡ value))
+    × ((id : ℕ) → bind (get_elem? world.memory id) (cleanup 0 id) ≡ none)
+
+abbrev pub first_world : Memory → World
+first_world memory = record { memory = memory; history = empty_history; sleepers = []; trace = [] }
+
+abbrev IsShown : Outcome → List Event → Type 0
+IsShown outcome trace =
+    (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+
+mod _ (code : CrateCode) where
+  abbrev EndsWell : (steps : ℕ) → Thread → World → Type 0
+  EndsWell (suc n) (at_node (ret value) []) world = Exits value world
+  EndsWell (suc n) (at_node (ret value) (caller ∷ callers)) world =
+      EndsWell n (at_node (root (caller value)) callers) world
+  EndsWell (suc n) (at_node (choose arity next) callers) world =
+      (choice : Choice arity) → EndsWell n (at_node (root (next choice)) callers) world
+  EndsWell (suc n) (at_node (op (inr invocation) next) callers) world =
+      EndsWell n (at_node (root (enter (linked code) invocation)) (next ∷ callers)) world
+  EndsWell (suc n) (at_node (op (inl (reserve _)) next) callers) world =
+      EndsWell n (at_node (root (next tt)) callers) world
+  EndsWell (suc n) (at_node (op (inl (on_world request)) next) callers) world =
+      (choice : RequestChoice request)
+      → Then (perform x86_64 0 request choice world) λ (after : RequestAnswer request × World).
+        (after.1.sleepers ≡ []) × EndsWell n (at_node (root (next after.0)) callers) after.1
+  EndsWell _ _ _ = ⊥
+
+  -- The same for a script, which computes where a tree doesn't.
+  abbrev Explored : (steps : ℕ) → Script Value → List ScriptCaller → World → Type 0
+  Explored (suc n) (ret_script value) [] world = Exits value world
+  Explored (suc n) (ret_script value) (caller ∷ callers) world =
+      Explored n (caller value) callers world
+  Explored (suc n) (choose_script arity next) callers world =
+      (choice : Choice arity) → Explored n (next choice) callers world
+  Explored (suc n) (op_script (inr invocation) next) callers world =
+      Explored n (scripted_enter (linked code) (no_code code) invocation).script (next ∷ callers)
+        world
+  Explored (suc n) (op_script (inl (reserve _)) next) callers world =
+      Explored n (next tt) callers world
+  Explored (suc n) (op_script (inl (on_world request)) next) callers world =
+      (choice : RequestChoice request)
+      → Then (perform x86_64 0 request choice world) λ (after : RequestAnswer request × World).
+        (after.1.sleepers ≡ []) × Explored n (next after.0) callers after.1
+  Explored _ _ _ _ = ⊥
+
+  more_steps : (n : ℕ) (script : Script Value) (callers : List ScriptCaller) (world : World)
+      → Explored n script callers world
+      → Explored (suc n) script callers world
+  more_steps (suc n) (ret_script _) [] _ it = it
+  more_steps (suc n) (ret_script value) (caller ∷ callers) world it =
+      more_steps n (caller value) callers world it
+  more_steps (suc n) (choose_script _ next) callers world it =
+      λ choice. more_steps n (next choice) callers world (it choice)
+  more_steps (suc n) (op_script (inr invocation) next) callers world it =
+      more_steps n (scripted_enter (linked code) (no_code code) invocation).script (next ∷ callers)
+        world it
+  more_steps (suc n) (op_script (inl (reserve _)) next) callers world it =
+      more_steps n (next tt) callers world it
+  more_steps (suc n) (op_script (inl (on_world request)) next) callers world it = λ choice.
+      then_weaken (perform x86_64 0 request choice world)
+        (λ after p. (p.0, more_steps n (next after.0) callers after.1 p.1)) (it choice)
+  more_steps _ _ _ _ never = absurd never
+
+  -- A record, so that comparing two of these doesn't explore.
+  pub record Explores (steps : ℕ) (thread : ScriptThread) (world : World) : Type 0 where
+    holds : Explored steps thread.0 thread.1 world
+
+  -- The step that involves no choice, if there is one.
+  abbrev pub after_silence : Script Value → List ScriptCaller → ScriptThread
+  after_silence (ret_script value) (caller ∷ callers) = (caller value, callers)
+  after_silence (op_script (inr invocation) next) callers =
+      ((scripted_enter (linked code) (no_code code) invocation).script, next ∷ callers)
+  after_silence (op_script (inl (reserve _)) next) callers = (next tt, callers)
+  after_silence script callers = (script, callers)
+
+  one_silent : (n : ℕ) (script : Script Value) (callers : List ScriptCaller) (world : World)
+      → Explored n (after_silence script callers).0 (after_silence script callers).1 world
+      → Explored (suc n) script callers world
+  one_silent _ (ret_script _) (_ ∷ _) _ it = it
+  one_silent _ (op_script (inr _) _) _ _ it = it
+  one_silent _ (op_script (inl (reserve _)) _) _ _ it = it
+  one_silent n script callers world it = more_steps n script callers world it
+
+  abbrev pub silently : (count : ℕ) → ScriptThread → ScriptThread
+  silently zero thread = thread
+  silently (suc count) thread = silently count (after_silence thread.0 thread.1)
+
+  pub by_silence : (count n : ℕ) {thread : ScriptThread} {world : World}
+      → Explores n (silently count thread) world
+      → Explores (count + n) thread world
+  by_silence zero n {thread} {world} it =
+      let same : n ≡ 0 + n = omega in subst (λ m. Explores m thread world) same it
+  by_silence (suc count) n {thread} {world} it =
+      let same : suc (count + n) ≡ suc count + n = omega in
+      subst (λ m. Explores m thread world) same
+        (record {
+          holds =
+              one_silent (count + n) thread.0 thread.1 world
+                (by_silence count n {thread = after_silence thread.0 thread.1} it).holds;
+        })
+
+  -- What is left to show at a choice, a request or the end.
+  abbrev pub Next : (steps : ℕ) → Script Value → List ScriptCaller → World → Type 0
+  Next _ (ret_script value) [] world = Exits value world
+  Next n (choose_script arity next) callers world =
+      (choice : Choice arity) → Explores n (next choice, callers) world
+  Next n (op_script (inl (on_world request)) next) callers world =
+      (choice : RequestChoice request)
+      → AfterRequest request choice world λ (after : RequestAnswer request × World).
+        (after.1.sleepers ≡ []) × Explores n (next after.0, callers) after.1
+  Next _ _ _ _ = ⊥
+
+  one_next : (n : ℕ) (script : Script Value) (callers : List ScriptCaller) (world : World)
+      → Next n script callers world
+      → Explored (suc n) script callers world
+  one_next _ (ret_script _) [] _ it = it
+  one_next _ (choose_script _ _) _ _ it = λ choice. (it choice).holds
+  one_next _ (op_script (inl (on_world request)) _) _ world it = λ choice.
+      then_weaken (perform x86_64 0 request choice world) (λ _ p. (p.0, p.1.holds))
+        (it choice).holds
+  one_next _ _ _ _ never = absurd never
+
+  pub by_step : (count n : ℕ) {thread : ScriptThread} {world : World}
+      → Next n (silently count thread).0 (silently count thread).1 world
+      → Explores (count + suc n) thread world
+  by_step count n {thread} {world} it =
+      by_silence count (suc n)
+        (record { holds = one_next n (silently count thread).0 (silently count thread).1 world it })
+
+  by_script : (steps : ℕ) (script : Script Value) (callers : List ScriptCaller) (world : World)
+      → Explored steps script callers world
+      → EndsWell steps (thread_of (script, callers)) world
+  by_script (suc n) (ret_script value) [] world it = at_root (λ t. EndsWell (suc n) t world) _ _ it
+  by_script (suc n) (ret_script value) (caller ∷ callers) world it =
+      at_root (λ t. EndsWell (suc n) t world) _ _ (by_script n (caller value) callers world it)
+  by_script (suc n) (choose_script arity next) callers world it =
+      at_root (λ t. EndsWell (suc n) t world) _ _
+        λ choice. by_script n (next choice) callers world (it choice)
+  by_script (suc n) (op_script (inr invocation) next) callers world it =
+      let entered = scripted_enter (linked code) (no_code code) invocation in
+      at_root (λ t. EndsWell (suc n) t world) _ _
+        (subst (λ tree. EndsWell n (at_node (root tree) (callers_of (next ∷ callers))) world)
+          (entered.denotes tt) (by_script n entered.script (next ∷ callers) world it))
+  by_script (suc n) (op_script (inl (reserve _)) next) callers world it =
+      at_root (λ t. EndsWell (suc n) t world) _ _ (by_script n (next tt) callers world it)
+  by_script (suc n) (op_script (inl (on_world request)) next) callers world it =
+      at_root (λ t. EndsWell (suc n) t world) _ _
+        λ choice.
+          then_weaken (perform x86_64 0 request choice world)
+            (λ after p. (p.0, by_script n (next after.0) callers after.1 p.1)) (it choice)
+  by_script _ _ _ _ never = absurd never
+
+  abbrev Invariant : State → Type 0
+  Invariant (running [ thread ] world) =
+      (world.sleepers ≡ []) × (steps : ℕ) × EndsWell steps thread world
+  Invariant (running _ _) = ⊥
+  Invariant (halted outcome trace) = IsShown outcome trace
+
+  after_own : (n : ℕ) (alone : Thread) {thread : Thread} {after : State} (world : World)
+      → StepBy (linked code) [ alone ] world 0 thread after
+      → world.sleepers ≡ []
+      → EndsWell (suc n) thread world
+      → Invariant after
+  after_own n _ _ (moves (chooses _ _ _ choice)) awake it = (awake, n, it choice)
+  after_own n _ _ (moves (calls _ _ _)) awake it = (awake, n, it)
+  after_own n _ _ (moves (reserves _ _ _)) awake it = (awake, n, it)
+  after_own n _ _ (moves (returns _ _ _)) awake it = (awake, n, it)
+  after_own _ _ world (halts (at_node (ret value) []) outcome ends) _ it =
+      subst (λ o. IsShown o world.trace)
+        (ap returned it.0.1 ∙ some-injective (returned value) outcome ends)
+        (Status.exited it.0.0, _, Shows.has_returned)
+  after_own _ _ _ (halts (at_node (op (inl (abort _)) _) _) _ _) _ never = absurd never
+  after_own _ _ _ (halts (at_node fault _) _ _) _ never = absurd never
+  after_own _ _ _ (halts _ outcome never) _ _ = absurd (none-ne-some outcome never)
+  after_own n _ _ (performs request next callers choice answer after is_done) _ it =
+      let later =
+        subst
+          (λ result. Then result λ (a : RequestAnswer request × World).
+            (a.1.sleepers ≡ []) × EndsWell n (at_node (root (next a.0)) callers) a.1)
+          is_done (it choice) in
+      (later.0, n, later.1)
+  after_own n _ _ (violates request next callers choice is_undefined) _ it = absurd (
+      subst
+        (λ result. Then result λ (a : RequestAnswer request × World).
+          (a.1.sleepers ≡ []) × EndsWell n (at_node (root (next a.0)) callers) a.1)
+        is_undefined (it choice))
+  after_own _ _ _ (exhausts _ _) _ _ = (_, _, Shows.has_aborted)
+  after_own _ _ _ (cleans_up _ id o p) _ it = absurd (none-ne-some o (sym (it.1 id) ∙ p))
+  after_own _ _ _ _ _ never = absurd never
+
+  after_step : {a b : State} → Step (linked code) a b → Invariant a → Invariant b
+  after_step (schedules [ alone ] world zero thread {after} found _ step) (awake, steps, it) =
+      by_count steps (subst (λ t. EndsWell steps t world) (some-injective alone thread found) it)
+    where
+      by_count : (left : ℕ) → EndsWell left thread world → Invariant after
+      by_count zero never = absurd never
+      by_count (suc n) own = after_own n alone world step awake own
+  after_step (schedules [ _ ] _ (suc _) thread never _ _) _ = absurd (none-ne-some thread never)
+  after_step (wakes_up [ _ ] world id asleep) it = absurd (false≢true
+        (ap (λ s. is_asleep (record world { sleepers = s }) id) (sym it.0) ∙ asleep))
+  after_step (pauses _) it = it
+  after_step _ never = absurd never
+
+  after_steps : {a b : State} → Steps (linked code) a b → Invariant a → Invariant b
+  after_steps (Steps.no_steps _) it = it
+  after_steps (first_step step more) it = after_steps more (after_step step it)
+
+  abbrev pub ExploredFrom : (steps : ℕ) → Memory → Type 0
+  ExploredFrom steps memory =
+      Explores steps (op_script (inr (main_call 0)) ret_script, []) (first_world memory)
+
+  at_first : (steps : ℕ) (first : Result Memory) (state : State)
+      → start (main_call 0) first ≡ some state
+      → Then first (ExploredFrom steps)
+      → Invariant state
+  at_first steps (done memory) state is it = subst Invariant (some-injective _ state is) (refl,
+      steps,
+      subst (λ n. EndsWell steps (at_node n []) (first_world memory))
+        (root-node (op (inr (main_call 0)) pure))
+        (by_script steps (op_script (inr (main_call 0)) ret_script) [] (first_world memory)
+          it.holds))
+  at_first _ undefined _ _ never = absurd never
+  at_first _ impossible state never _ = absurd (none-ne-some state never)
+
+  pub safe_by_exploring : (steps : ℕ)
+      → ((placement : Placement x86_64)
+          → Then (initial_memory (linked code) placement) (ExploredFrom steps))
+      → IsSafe (usual code)
+  safe_by_exploring steps explored _ _ (a, starts, taken) =
+      ∣ after_steps taken (at_first steps _ a starts.1 (explored starts.0)) ∣₁

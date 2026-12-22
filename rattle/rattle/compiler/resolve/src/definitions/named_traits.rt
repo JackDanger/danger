@@ -1,0 +1,250 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which traits a module can name.
+
+use crate::definitions::Definitions;
+use crate::definitions::glob_traits::GlobTraits;
+use crate::names::imports::Glob;
+use crate::names::{Binding, Names, Target};
+use base::ItemId;
+use limits::HEADERS_PER_TASK;
+use parallel::{cheap_tasks, concat};
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use types::{Items, Sort};
+use walk::Distinct;
+
+impl Definitions {
+    /// Finds the traits in each module's scope.
+    pub(crate) fn index_named_traits(&mut self, pool: &Pool, globs: &[Glob])
+        ensures { self.new.items ≡ self.old.items }
+    {
+        let items = &self.items;
+        let bindings = concat(pool.map(&cheap_tasks(pool, self.names.added()), |task| {
+            of_traits(items, task)
+        }));
+        let by_module = &self.index_traits(bindings, globs);
+        if self.defers_globs(by_module) {
+            return;
+        }
+
+        let names = &self.names;
+        let found = pool.map(&parallel::tasks(pool, globs, HEADERS_PER_TASK), |task| {
+            brought_by(names, by_module, task)
+        });
+        for (traits, mut contested) in found {
+            self.name_traits(&traits);
+            self.contested_traits.append(&mut contested);
+        }
+    }
+
+    pub(super) fn index_traits(
+        &mut self,
+        mut added: Vec<Binding>,
+        globs: &[Glob],
+    ) -> HashMap<ItemId, Vec<Binding>>
+        ensures { self.new.items ≡ self.old.items }
+    {
+        let mut of_traits = shared_traits(&self.items, &self.names);
+        of_traits.append(&mut added);
+
+        self.named_traits = HashSet::with_capacity(of_traits.len());
+        let mut by_module: HashMap<ItemId, Vec<Binding>> = HashMap::new();
+        for binding in of_traits {
+            let parent = binding.parent;
+            if !self.names.is_hidden_by_prelude(&binding) {
+                self.named_traits.insert((parent, binding.target.id()));
+            }
+            if !globs.is_empty() {
+                let mut bindings = by_module.remove(&parent).unwrap_or(Vec::new());
+                bindings.push(binding);
+                by_module.insert(parent, bindings);
+            }
+        }
+        by_module
+    }
+
+    fn defers_globs(&mut self, by_module: &HashMap<ItemId, Vec<Binding>>) -> bool
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.glob_traits = GlobTraits::new();
+        if self.names.globs().len() <= limits::MAX_LISTED_GLOBS {
+            return false;
+        }
+        self.glob_traits = glob_traits_of(&self.names, by_module);
+        true
+    }
+
+    #[inline]
+    fn names_trait(&self, module: ItemId, trait_id: ItemId) -> bool {
+        self.named_traits.contains(&(module, trait_id))
+            || self.glob_traits.brings(&self.names, module, trait_id)
+    }
+
+    fn name_traits(&mut self, traits: &[(ItemId, ItemId)])
+        ensures { self.new.items ≡ self.old.items }
+    {
+        for &pair in traits {
+            self.named_traits.insert(pair);
+        }
+    }
+
+    /// The same after an update in place, which never changes what a glob brings.
+    pub(crate) fn reindex_named_traits(&mut self) {
+        let mut globs = Vec::new();
+        for &(module, _, _) in self.names.globs() {
+            globs.push(Glob::somewhere_in(module));
+        }
+        let by_module = self.index_traits(of_traits(&self.items, self.names.added()), &globs);
+        if self.defers_globs(&by_module) {
+            return;
+        }
+        let (traits, _contested) = brought_by(&self.names, &by_module, &globs);
+        self.name_traits(&traits);
+    }
+
+    pub(crate) fn is_trait_in_scope(&self, mut module: ItemId, trait_id: ItemId) -> bool {
+        while let Some(outer) = self.names.around_block(module) {
+            if self.names_trait(module, trait_id) {
+                return true;
+            }
+            module = outer;
+        }
+
+        if self.names.may_loosen(module, trait_id)
+            && let Some(declared) = self.items.find(trait_id)
+        {
+            if self.names.lists_trait("prelude", declared) {
+                // An import of the lawful trait hides it.
+                return match declared.lang().and_then(|it| self.items.lang(it.lawful())) {
+                    Some(lawful) => {
+                        !self.names_trait(module, lawful) || self.names_trait(module, trait_id)
+                    }
+                    None => true,
+                };
+            } else if self.names.lists_trait("native", declared) {
+                return self.names_trait(module, trait_id);
+            }
+        }
+        self.names_trait(module, trait_id)
+            || self.names_trait(self.names.prelude().unwrap_or(module), trait_id)
+            || self
+                .names
+                .std_preludes()
+                .iter()
+                .any(|it| self.names_trait(*it, trait_id))
+    }
+
+    /// Whether only an ambiguous name would bring the trait into scope, so that a use of it is ambiguous too.
+    pub(crate) fn is_trait_contested(&self, module: ItemId, trait_id: ItemId) -> bool {
+        let mut next = Some(module);
+        while !(self.contested_traits.is_empty() && self.glob_traits.is_empty())
+            && let Some(scope) = next
+        {
+            if self.contested_traits.contains(&(scope, trait_id))
+                || self.glob_traits.contests(&self.names, scope, trait_id)
+            {
+                return !self.is_trait_in_scope(module, trait_id);
+            }
+            next = self.names.around_block(scope);
+        }
+        false
+    }
+
+    pub(crate) fn is_any_contested(&self, module: ItemId, traits: &[ItemId]) -> bool {
+        traits.iter().any(|id| self.is_trait_contested(module, *id))
+    }
+}
+
+fn of_traits(items: &Items, bindings: &[Binding]) -> Vec<Binding> {
+    let mut found = Vec::new();
+    for binding in bindings {
+        if is_trait(items, binding.target) {
+            found.push(binding.clone());
+        }
+    }
+    found
+}
+
+/// The libraries' bindings that could bring a trait into one of the crate's modules.
+fn shared_traits(items: &Items, names: &Names) -> Vec<Binding> {
+    let mut modules: Vec<ItemId> = names.globs().iter().map(|glob| glob.1).collect();
+    modules.extend(names.prelude());
+    modules.extend_from_slice(names.std_preludes());
+    modules.sort_unstable();
+    modules.dedup();
+
+    let mut bindings = Vec::new();
+    for &module in &modules {
+        names.push_shared(module, &mut bindings);
+    }
+    bindings.retain(|it| is_trait(items, it.target));
+    bindings.iter().map(|it| (*it).clone()).collect()
+}
+
+pub(super) fn is_trait(items: &Items, target: Target) -> bool {
+    let Target::Item(id) = target else {
+        return false;
+    };
+    items.has(id, Sort::Trait)
+}
+
+type TraitsByModule = Vec<(ItemId, ItemId)>;
+
+/// Each module with each trait that its globs bring, and then with each whose name is ambiguous.
+pub(super) fn brought_by(
+    names: &Names,
+    by_module: &HashMap<ItemId, Vec<Binding>>,
+    globs: &[Glob],
+) -> (TraitsByModule, TraitsByModule) {
+    let (mut brought, mut contested, mut done) = (Vec::new(), Vec::new(), None);
+    for &glob in globs {
+        if done == Some(glob.module) {
+            continue;
+        }
+        done = Some(glob.module);
+
+        for binding in offered_to(names, by_module, glob.module) {
+            match names.visibility_in(glob.module, binding) {
+                Ok(Some(_)) => brought.push((glob.module, binding.target.id())),
+                Ok(None) => {
+                    if let Some(id) = names.replacement_in(glob.module, binding) {
+                        brought.push((glob.module, id));
+                    }
+                }
+                Err(_) => contested.push((glob.module, binding.target.id())),
+            }
+        }
+    }
+    (brought, contested)
+}
+
+/// Those of `by_module` that a glob could bring into the module.
+fn offered_to<'b>(
+    names: &Names,
+    by_module: &'b HashMap<ItemId, Vec<Binding>>,
+    module: ItemId,
+) -> Vec<&'b Binding> {
+    let mut globs = Distinct::new(Vec::new());
+    names.push_globs_into(module, &mut globs);
+
+    let mut offered = Vec::new();
+    for &(_, from) in globs.as_slice() {
+        let Some(bindings) = by_module.get(&from) else {
+            continue;
+        };
+        for binding in bindings {
+            offered.push(binding);
+        }
+    }
+    offered
+}
+
+fn glob_traits_of(names: &Names, by_module: &HashMap<ItemId, Vec<Binding>>) -> GlobTraits {
+    let mut all = GlobTraits::new();
+    for bindings in by_module.values() {
+        all.add_all(names, bindings);
+    }
+    all
+}

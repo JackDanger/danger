@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The elements of a packed list, as it is read and written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
+from Rattle.mir.specs.Internal.Parser use
+    Bytes, IsWhole, Parser, Raw, Reads, ReadsNext, Writes, empty_raw, items, list, repeat, u32
+use Rattle.mir.specs.Internal.Shape
+from Rattle.mir.specs.Internal.Shape use Shape
+from Rattle.mir.specs.Internal.Sound use Spells, SpellsAll
+from Rattle.mir.specs.Lemmas.Parsers use
+    Writes-counted_bytes, Writes-four_bytes, Writes-list, Writes-raw, drop-length, take-length
+from Rattle.mir.specs.Lemmas.Spelling use
+    Spells-counted_bytes, Spells-elsewhere, Spells-list, Spells-raw, SpellsAll-accepted,
+    SpellsAll-empty, SpellsAll-more
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Widths use w32
+from native.List use drop, length, length-append, take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, ◌≡◌
+
+mod _ {A : Type 0} (element : Parser A) where
+  unfolding items
+
+  length-repeat : (n : ℕ) (input : Bytes) → length (repeat element n input).0 ≡ n
+  length-repeat zero _ = refl
+  length-repeat (suc n) input = ap suc (length-repeat n (element.run input).1)
+
+  pub length-items : (packed : Raw) → length (items element packed) ≡ packed.count
+  length-items packed = length-repeat packed.count packed.bytes
+
+  pub items_none : (packed : Raw) → packed.count ≡ 0 → items element packed ≡ []
+  items_none packed none = rw none
+
+  pub items_first : (old new : Raw) (first : A)
+      → old.count ≡ new.count + 1
+      → Reads element first old.bytes new.bytes
+      → items element old ≡ first ∷ items element new
+  items_first old new first counts reads =
+      let next : old.count ≡ suc new.count = omega in rw (next, reads)
+
+  pub items_next : (old : Raw) (first : Option A) (new : Raw)
+      → ReadsNext element old first new
+      → YieldsFirst (items element old) first (items element new)
+  items_next old None new reads = rw (reads.1, items_none old reads.0) grind
+  items_next old (Some first) new reads = rw (items_first old new first reads.0 reads.1) grind
+
+  repeat_last : (n : ℕ) (input : Bytes)
+      → let earlier = repeat element n input in
+        repeat element (suc n) input
+        ≡ (earlier.0 ++ [ (element.run earlier.1).0 ], (element.run earlier.1).1)
+  repeat_last zero _ = refl
+  repeat_last (suc n) input =
+      let prepend : List A × Bytes → List A × Bytes =
+        λ later. ((element.run input).0 ∷ later.0, later.1) in
+      ap prepend (repeat_last n (element.run input).1)
+
+  pub IsWhole-empty : IsWhole element empty_raw
+  IsWhole-empty = record { ends = λ _. refl }
+
+  pub items_last : {old new : Raw} {last : A}
+      → IsWhole element old
+      → new.count ≡ old.count + 1
+      → Writes element last old.bytes new.bytes
+      → IsWhole element new × (items element new ≡ items element old ++ [ last ])
+  items_last {old} {new} {last} whole counts writes =
+      (record { ends = λ rest. rw all (ends rest) }, all)
+    where
+      ends : (rest : Bytes)
+          → repeat element new.count (new.bytes ++ rest) ≡ (items element old ++ [ last ], rest)
+      ends rest =
+          let input : new.bytes ++ rest ≡ old.bytes ++ (writes.written ++ rest) =
+            cc (writes.appends, append_assoc old.bytes writes.written rest) in
+          let next : new.count ≡ suc old.count = omega in
+          rw (next, input)
+            (rw (whole.ends (writes.written ++ rest), writes.reads_back rest) at
+              (repeat_last old.count (old.bytes ++ (writes.written ++ rest))))
+
+      all : items element new ≡ items element old ++ [ last ]
+      all = ap (λ (result : List A × Bytes). result.0) (rw (append-nil new.bytes) at (ends []))
+
+  repeat_more : (m n : ℕ) (input : Bytes)
+      → let earlier = repeat element m input in
+        let later = repeat element n earlier.1 in
+        repeat element (m + n) input ≡ (earlier.0 ++ later.0, later.1)
+  repeat_more zero n _ = let same : 0 + n ≡ n = omega in rw same
+  repeat_more (suc m) n input =
+      let next : suc m + n ≡ suc (m + n) = omega in
+      let prepend : List A × Bytes → List A × Bytes =
+        λ later. ((element.run input).0 ∷ later.0, later.1) in
+      rw next (ap prepend (repeat_more m n (element.run input).1))
+
+  pub items_joined : {old later new : Raw}
+      → IsWhole element old
+      → IsWhole element later
+      → new.count ≡ old.count + later.count
+      → new.bytes ≡ old.bytes ++ later.bytes
+      → IsWhole element new × (items element new ≡ items element old ++ items element later)
+  items_joined {old} {later} {new} first second counts appends =
+      (record { ends = λ rest. rw all (ends rest) }, all)
+    where
+      ends : (rest : Bytes)
+          → repeat element new.count (new.bytes ++ rest)
+            ≡ (items element old ++ items element later, rest)
+      ends rest =
+          rw (counts, appends, append_assoc old.bytes later.bytes rest)
+            (rw (first.ends (later.bytes ++ rest), second.ends rest) at
+              (repeat_more old.count later.count (old.bytes ++ (later.bytes ++ rest))))
+
+      all : items element new ≡ items element old ++ items element later
+      all = ap (λ (result : List A × Bytes). result.0) (rw (append-nil new.bytes) at (ends []))
+
+-- The output has `start`, four bytes for a count that isn't known yet, and then `xs`.
+pub record Wrote {A : Type 0} (element : Parser A) (shape : Shape) (xs : List A)
+    (start output : Bytes) : Type 0 where
+  pub packed : Raw
+  pub whole : IsWhole element packed
+  pub spelled : SpellsAll shape packed
+  pub items_are : items element packed ≡ xs
+  pub output_is : output ≡ (start ++ [ 0, 0, 0, 0 ]) ++ packed.bytes
+
+mod _ {A : Type 0} {element : Parser A} {shape : Shape} {start old : Bytes} where
+  pub Wrote-nothing : old ≡ start ++ [ 0, 0, 0, 0 ] → Wrote element shape [] start old
+  Wrote-nothing reserves = record {
+    packed = empty_raw;
+    whole = IsWhole-empty element;
+    spelled = SpellsAll-empty shape;
+    items_are = items_none element empty_raw refl;
+    output_is = rw append-nil reserves;
+  }
+
+  pub Wrote-more : {xs : List A} {last : A} {new : Bytes}
+      → Wrote element shape xs start old
+      → (writes : Writes element last old new) → Spells shape old new
+      → Wrote element shape (xs ++ [ last ]) start new
+  Wrote-more {last} wrote writes spells =
+      let packed : Raw = record {
+        count = wrote.packed.count + 1;
+        bytes = wrote.packed.bytes ++ writes.written;
+      } in
+      let (whole, adds) =
+        items_last element {new = packed} {last = last} wrote.whole refl
+          (record { written = writes.written; appends = refl; reads_back = writes.reads_back }) in
+      record {
+        packed = packed;
+        whole = whole;
+        spelled =
+            SpellsAll-more shape {new = packed} wrote.spelled refl
+              (Spells-elsewhere wrote.packed.bytes _ spells writes.appends);
+        items_are = rw (adds, wrote.items_are);
+        output_is = cc (writes.appends, wrote.output_is,
+            append_assoc (start ++ [ 0, 0, 0, 0 ]) wrote.packed.bytes writes.written);
+      }
+
+  pub Wrote-Writes : {xs : List A} {first new : Bytes}
+      → Writes u32 (suc (length xs)) first start
+      → Spells Shape.u32 first start
+      → Wrote element shape xs start old
+      → let count = length old - (length start + 4) in
+        count < 2 ^ 32
+        → new ≡ take (length start) old ++ to_le_bytes w32 count ++ drop (length start + 4) old
+        → Writes (list element) xs first new × Spells (Shape.list shape) first new
+  Wrote-Writes {first = first} {new = new} counts spells wrote fits patches =
+      let bytes = wrote.packed.bytes in
+      let zeros : Bytes = [ 0, 0, 0, 0 ] in
+      let reserved : length start + 4 ≡ length (start ++ zeros) =
+        omega (length-append start zeros) in
+      let count_is : length old - (length start + 4) ≡ length bytes =
+        omega (ap length wrote.output_is, length-append (start ++ zeros) bytes) in
+      let before : take (length start) old ≡ start =
+        rw (wrote.output_is, append_assoc, take-length) in
+      let after : drop (length start + 4) old ≡ bytes =
+        rw (reserved, wrote.output_is, drop-length) in
+      let is_new : new ≡ (start ++ to_le_bytes w32 (length bytes)) ++ bytes = cc only (patches,
+        before, after, ap (to_le_bytes w32) count_is,
+        append_assoc start (to_le_bytes w32 (length bytes)) bytes) in
+      let count : Writes u32 (suc wrote.packed.count) first start =
+        rw (← length-items element wrote.packed, wrote.items_are) counts in
+      let counted = Writes-counted_bytes bytes {old = start} omega is_new in
+      let whole = Writes-raw wrote.packed count counted in
+      (Writes-list element whole wrote.items_are,
+        Spells-list shape whole
+          (Spells-raw wrote.packed count spells counted
+            (Spells-counted_bytes bytes counted (Writes-four_bytes _ omega refl) is_new))
+          (SpellsAll-accepted shape wrote.spelled))

@@ -1,0 +1,643 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copied statement refines the original, given that its bodies do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Bulk use bulk_transfer
+from RattleDenotation.Context use
+    Context, as_bits, as_bool, as_pointer, concrete, gives, type_layout
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, and_then, exiting, finish_with, normally,
+    or_fault, returning, run_action, run_arms, run_body, run_rvalue, run_statement, run_transfer,
+    write
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, evaluate, read, store_action, update
+from RattleDenotation.Operations use Call, Op, abort, call
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, BulkOp, FunctionRef, Local, Operand, Place, Rvalue, Statement, Ty, abort,
+    arm, assign, block, bulk, call, copy, exit, generic, label, loop, operand, otherwise, return,
+    skip, store, switch, type_overflow, unreachable, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Copying use
+    AreEarly, Guest, Host, IsPlaced, are_empty, by_exit, is_pure, local_type, names, to_caller
+from RattleMirOptimizer.Matching use Pairs, SameCallee, SamePlace, SameRvalue
+from RattleMirOptimizer.Proofs.Copying.Agreement use
+    Agree, Flows, Keeps, accepts, agree_drop, agree_update, assigning, bad_after_free, both_exit,
+    both_store, by_accepting, finish_with-accepts, fits_result, go_on, guarded_unless, is_declared,
+    kept_at, left_result, refines_unless, returned, run_body-finish, same_unless, source_finds,
+    source_if, takes, unset_store, update-same, write-accepts
+from RattleMirOptimizer.Proofs.Copying.Guarded use
+    Guarded, guarded_at, guarded_bad, guarded_bind, guarded_fault, guarded_iterate, guarded_plain,
+    guarded_pure, plain_then_guarded, source_is, target_is
+from RattleMirOptimizer.Proofs.Copying.Pure use pure_is_quiet, skip_quiet
+from RattleMirOptimizer.Proofs.Refinement use
+    Either, refines_abort, refines_after, refines_bind, refines_fault, refines_pure, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, callee_at, kept_callee, kept_found, kept_operand, kept_operands, kept_run, kept_store,
+    kept_then, known_callee_at, mapped, unchanged, was_faulty, with_two
+from RattleMirOptimizer.Renaming use
+    Renaming, SameOperand, SameType, known_callee, matching, new_context, old_context
+from RattleTrees.Node use fault, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, trigger, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub callee_tree : Bool × Option Callee → Code Callee
+callee_tree it = cond it.0 (aborting type_overflow) (or_fault it.1)
+
+mod _ (context : Context) (types : List Ty) (locals : Locals) (x : Local)
+    (arguments : List Operand) where
+  abbrev pub calling : Callee → Code Value
+  calling callee = do
+    values ← or_fault (traverse (read context locals) arguments)
+    result ← or_fault (local_type context types x)
+    trigger {E = Op ⊕ Call} (inr (call callee values result))
+
+  abbrev pub call_result : FunctionRef → Code Value
+  call_result name = callee_tree (callee_at context locals name) >>= calling
+
+  pub run_statement-call : (name : FunctionRef)
+      → run_statement context types (call x name arguments) locals
+        ≡ (call_result name >>= finish_with context types locals x)
+  run_statement-call name =
+      let finish = finish_with context types locals x in
+      let values = or_fault (traverse (read context locals) arguments) in
+      sym (
+        bind_assoc (callee_tree (callee_at context locals name)) calling finish ∙ λ i.
+        callee_tree (callee_at context locals name) >>= λ callee.
+        (bind_assoc values
+              (λ vs. or_fault (local_type context types x) >>= λ result.
+                trigger {E = Op ⊕ Call} (inr (call callee vs result)))
+              finish
+            ∙ λ j. values >>= λ vs.
+                bind_assoc (or_fault (local_type context types x))
+                  (λ result. trigger {E = Op ⊕ Call} (inr (call callee vs result))) finish j)
+          i)
+
+  pub call_result-known : (name : FunctionRef) (callee : Callee)
+      → known_callee context name ≡ some callee
+      → call_result name ≡ calling callee
+  call_result-known name callee p =
+      (λ i. callee_tree (known_callee_at context locals name callee p i) >>= calling)
+      ∙ pure-bind callee calling
+
+run_empty_arms : (context : Context) (types : List Ty) (arms : Arms)
+    → are_empty arms ≡ true
+    → (bits : ℕ) (locals : Locals)
+    → run_arms context types arms bits locals ≡ pure (normally locals)
+run_empty_arms context types (arm keys skip rest) p bits locals =
+    by_test (run_empty_arms context types rest p bits locals) (is_some (find (eqb bits) keys))
+  where
+    by_test : {t : Code Flow}
+        → t ≡ pure (normally locals)
+        → (b : Bool) → cond b (pure (normally locals)) t ≡ pure (normally locals)
+    by_test _ true = refl
+    by_test q false = q
+run_empty_arms _ _ (otherwise skip) _ _ _ = refl
+run_empty_arms _ _ _ p _ _ = absurd (false≢true p)
+
+mod _ (host : Host) (setting : Setting) where
+  mod _ (g : Guest) where
+    pub record Sound (depth : ℕ) (new old : Locals → Code Flow) : Type 1 where
+      pub at : (outer l' l : Locals)
+          → Agree g outer l' l
+          → Guarded setting (fits_result host g) (Flows g depth outer) (new l') (old l)
+
+    abbrev pub SoundBody : (depth : ℕ) (old new : Body) → Type 1
+    SoundBody depth old new =
+        Sound depth (run_body (new_context (names host g)) host.types new)
+          (run_body (old_context (names host g)) g.types old)
+
+    abbrev pub SoundStatement : (depth : ℕ) (old new : Statement) → Type 1
+    SoundStatement depth old new =
+        Sound depth (run_statement (new_context (names host g)) host.types new)
+          (run_statement (old_context (names host g)) g.types old)
+
+    abbrev pub SoundArms : (depth : ℕ) (old new : Arms) → Type 1
+    SoundArms depth old new =
+        (bits : ℕ)
+        → Sound depth (run_arms (new_context (names host g)) host.types new bits)
+            (run_arms (old_context (names host g)) g.types old bits)
+
+mod _ (host : Host) (setting : Setting) (g : Guest) (placed : IsPlaced host g) (depth : ℕ) where
+  abbrev r : Renaming
+  r = names host g
+
+  pub both_finish : (outer l' l : Locals)
+      → Agree g outer l' l
+      → (x y : Local) → g.local x ≡ some y
+      → (value : Value)
+      → Refines setting
+          (Flows g depth outer)
+          (finish_with (new_context r) host.types l' y value)
+          (finish_with (old_context r) g.types l x value)
+  both_finish outer l' l h x y renamed value =
+      target_is (finish_with-accepts (new_context r) host.types l' y value) (
+        source_is (finish_with-accepts (old_context r) g.types l x value) (
+          by_accepting placed x y renamed value
+            (λ new old.
+              Refines setting (Flows g depth outer)
+                (cond new (pure (normally (update l' y value))) (node fault))
+                (cond old (pure (normally (update l x value))) (node fault)))
+            (λ _. refines_fault)
+            λ declared. refines_pure _ _ (go_on _ _ (agree_update placed x y declared renamed h))))
+
+  pub assign_sound : (x y : Local) (e e' : Rvalue)
+      → g.local x ≡ some y
+      → SameRvalue (matching r) e e'
+      → SoundStatement host setting g depth (assign x e) (assign y e')
+  assign_sound x y _ _ renamed same = record {
+    at = λ outer l' l h.
+        guarded_plain
+          (refines_unless (kept_run r l l' h.carries same) (both_finish outer l' l h x y renamed));
+  }
+
+  pub store_sound : (p q : Place) (a b : Operand)
+      → SamePlace (matching r) p q
+      → SameOperand r a b
+      → SoundStatement host setting g depth (store p a) (store q b)
+  store_sound p q a b place value = record {
+    at = λ _ l' l h. guarded_plain (
+        both_store (store_action (old_context r) l p a) (store_action (new_context r) l' q b)
+          (kept_operand r l l' h.carries value) (kept_store r l l' h.carries place value)
+          (unset_store (old_context r) l p a) (refines_pure _ _ (go_on l' l h)));
+  }
+
+  pub bulk_sound : (x y : Local) (it : BulkOp) (olds news : List Operand)
+      → g.local x ≡ some y
+      → Pairs (SameOperand r) olds news
+      → SoundStatement host setting g depth (bulk x it olds) (bulk y it news)
+  bulk_sound x y it _ _ renamed same = record {
+    at = λ outer l' l h. guarded_plain (
+        refines_unless
+          (mapped or_fault
+            (kept_then (bulk_transfer (old_context r) it) (kept_operands r l l' h.carries same)))
+          λ transfer. refines_after (run_transfer transfer) (both_finish outer l' l h x y renamed));
+  }
+
+  pub kept_type : (x y : Local)
+      → g.local x ≡ some y
+      → Kept (local_type (old_context r) g.types x) (local_type (new_context r) host.types y)
+  kept_type x y renamed = by_type _ refl
+    where
+      by_type : (it : Option Concrete)
+          → local_type (old_context r) g.types x ≡ it
+          → Kept (local_type (old_context r) g.types x) (local_type (new_context r) host.types y)
+      by_type none p = was_faulty p
+      by_type (some ty) p =
+          unchanged (placed.typed x y (is_declared (old_context r) g.types x ty p) renamed)
+
+  mod _ (outer l' l : Locals) (h : Agree g outer l' l) (x y : Local) (olds news : List Operand)
+      (types : Kept
+        (local_type (old_context (names host g)) g.types x)
+        (local_type (new_context (names host g)) host.types y))
+      (same : Pairs (SameOperand (names host g)) olds news) where
+    both_calling : (old new : Callee)
+        → ((values : List Value) (result : Concrete)
+            → Refines setting
+                (Same {A = Value})
+                (trigger (inr (call new values result)))
+                (trigger (inr (call old values result))))
+        → Refines setting Same
+            (calling (new_context r) host.types l' y news new)
+            (calling (old_context r) g.types l x olds old)
+    both_calling _ _ calls =
+        refines_unless (mapped or_fault (kept_operands r l l' h.carries same))
+          λ values. refines_unless (mapped or_fault types) (calls values)
+
+    both_results : (old new : FunctionRef)
+        → SameCallee (matching r) old new
+        → Refines setting Same
+            (call_result (new_context r) host.types l' y news new)
+            (call_result (old_context r) g.types l x olds old)
+    both_results _ _ name =
+        refines_unless (mapped callee_tree (kept_callee r l l' h.carries name))
+          λ callee. both_calling callee callee λ _ _. refines_refl _
+
+  by_results : (x y : Local) (old new : FunctionRef) (olds news : List Operand)
+      → g.local x ≡ some y
+      → ((outer l' l : Locals)
+          → Agree g outer l' l
+          → Refines setting Same
+              (call_result (new_context r) host.types l' y news new)
+              (call_result (old_context r) g.types l x olds old))
+      → SoundStatement host setting g depth (call x old olds) (call y new news)
+  by_results x y old new olds news renamed results = record {
+    at = λ outer l' l h. guarded_plain (
+        target_is (run_statement-call (new_context r) host.types l' y news new) (
+          source_is (run_statement-call (old_context r) g.types l x olds old) (
+            refines_bind (results outer l' l h) λ value _ p.
+              source_is (ap (finish_with (old_context r) g.types l x) (sym p))
+                (both_finish outer l' l h x y renamed value))));
+  }
+
+  pub call_sound : (x y : Local) (old new : FunctionRef) (olds news : List Operand)
+      → g.local x ≡ some y
+      → SameCallee (matching r) old new
+      → Pairs (SameOperand r) olds news
+      → SoundStatement host setting g depth (call x old olds) (call y new news)
+  call_sound x y old new olds news renamed name same =
+      by_results x y old new olds news renamed λ outer l' l h.
+        both_results outer l' l h x y olds news (kept_type x y renamed) same old new name
+
+  pub known_call_sound :
+      (x y : Local) (old new : FunctionRef) (olds news : List Operand) (callee other : Callee)
+      → known_callee (old_context r) old ≡ some callee
+      → known_callee (new_context r) new ≡ some other
+      → ((values : List Value) (result : Concrete)
+          → Refines setting
+              (Same {A = Value})
+              (trigger (inr (call other values result)))
+              (trigger (inr (call callee values result))))
+      → g.local x ≡ some y
+      → Pairs (SameOperand r) olds news
+      → SoundStatement host setting g depth (call x old olds) (call y new news)
+  known_call_sound x y old new olds news callee other p q calls renamed same =
+      by_results x y old new olds news renamed λ outer l' l h.
+        target_is (call_result-known (new_context r) host.types l' y news new other q) (
+          source_is (call_result-known (old_context r) g.types l x olds old callee p) (
+            both_calling outer l' l h x y olds news (kept_type x y renamed) same callee other
+              calls))
+
+  both_write : (outer l' l : Locals)
+      → Agree g outer l' l
+      → (x y : Local) → g.local x ≡ some y
+      → (value : Value)
+      → Refines setting
+          (Agree g outer)
+          (or_fault (write (new_context r) host.types l' y value))
+          (or_fault (write (old_context r) g.types l x value))
+  both_write outer l' l h x y renamed value =
+      target_is (ap or_fault (write-accepts (new_context r) host.types l' y value)) (
+        source_is (ap or_fault (write-accepts (old_context r) g.types l x value)) (
+          by_accepting placed x y renamed value
+            (λ new old.
+              Refines setting (Agree g outer) (or_fault (only_if new (update l' y value)))
+                (or_fault (only_if old (update l x value))))
+            (λ _. refines_fault)
+            λ declared. refines_pure _ _ (agree_update placed x y declared renamed h)))
+
+  pub empty_cond_sound : (a : Operand) (on_true on_false : Body)
+      → SoundBody host setting g depth on_true skip
+      → SoundBody host setting g depth on_false skip
+      → Sound host setting g depth
+          (λ l. pure (normally l))
+          (run_statement (old_context r) g.types (Statement.cond a on_true on_false))
+  empty_cond_sound a _ _ on_true on_false = record {
+    at = λ outer l' l h.
+        source_finds (bind (read (old_context r) l a) as_bool) _
+          (elim [ true ↦ on_true.at outer l' l h | false ↦ on_false.at outer l' l h ]);
+  }
+
+  pub empty_switch_sound : (a : Operand) (old new : Arms)
+      → SoundArms host setting g depth old new
+      → are_empty new ≡ true
+      → Sound host setting g depth
+          (λ l. pure (normally l))
+          (run_statement (old_context r) g.types (switch a old))
+  empty_switch_sound a _ new arms p = record {
+    at = λ outer l' l h. source_finds (bind (read (old_context r) l a) as_bits) _ λ bits.
+        guarded_at (sym (run_empty_arms (new_context r) host.types new p bits l')) refl
+          ((arms bits).at outer l' l h);
+  }
+
+  pub with_storage_sound : (x y : Local) (s t : Ty) (old new : Body)
+      → g.local x ≡ some y
+      → SameType r s t
+      → SoundBody host setting g depth old new
+      → SoundStatement host setting g depth (with_storage x s old) (with_storage y t new)
+  with_storage_sound x y s _ _ _ renamed same body = record {
+    at = λ outer l' l h.
+        guarded_unless
+          (unchanged
+            λ i. run_action (begin_storage (with_two r.declarations (same i) none) (generic 0)))
+          λ pointer.
+            plain_then_guarded (both_write outer l' l h x y renamed pointer) λ inner' inner agree.
+              guarded_bind (body.at outer inner' inner agree)
+                (λ flow' flow flows.
+                  guarded_unless
+                    (unchanged λ i.
+                      run_action
+                        (end_storage (with_two r.declarations (same i) none) (generic 0) pointer))
+                    λ _. guarded_pure flow' flow flows)
+                (bad_after_free (type_layout (old_context r) s) (as_pointer pointer));
+  }
+
+  pub cond_sound : (a b : Operand) (old new old' new' : Body)
+      → SameOperand r a b
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth old' new'
+      → SoundStatement host setting g depth (Statement.cond a old old') (Statement.cond b new new')
+  cond_sound _ _ _ _ _ _ test on_true on_false = record {
+    at = λ outer l' l h.
+        guarded_unless (mapped or_fault (kept_then as_bool (kept_operand r l l' h.carries test)))
+          (elim [ true ↦ on_true.at outer l' l h | false ↦ on_false.at outer l' l h ]);
+  }
+
+  pub switch_sound : (a b : Operand) (old new : Arms)
+      → SameOperand r a b
+      → SoundArms host setting g depth old new
+      → SoundStatement host setting g depth (switch a old) (switch b new)
+  switch_sound _ _ _ _ test arms = record {
+    at = λ outer l' l h.
+        guarded_unless (mapped or_fault (kept_then as_bits (kept_operand r l l' h.carries test)))
+          λ bits. (arms bits).at outer l' l h;
+  }
+
+  pub either_sound : (test : Bool) {f' f h' h : Locals → Code Flow}
+      → Sound host setting g depth f' f
+      → Sound host setting g depth h' h
+      → Sound host setting g depth (λ l. cond test (f' l) (h' l)) λ l. cond test (f l) (h l)
+  either_sound true first _ = first
+  either_sound false _ second = second
+
+  -- A bad result passes through anything that passes results on.
+  passes_on : {A B : Type 0} {Q : A → B → Type 0} {is_good : B → Bool} (next : Flow → Code B)
+      → ((value : Value)
+          → fits_result host g (returning value) ≡ false
+          → (t : Code A) → Guarded setting is_good Q t (next (returning value)))
+      → (flow : Flow) → fits_result host g flow ≡ false
+      → (t : Code A) → Guarded setting is_good Q t (next flow)
+  passes_on _ h (returning value) p = h value p
+  passes_on _ _ _ p = absurd (true≢false p)
+
+  leave_block : {outer : Locals} {new old : Flow}
+      → Flows g (suc depth) outer new old
+      → Flows g depth outer (after_block new) (after_block old)
+  leave_block (go_on l' l h) = go_on l' l h
+  leave_block (both_exit zero l' l _ h) = go_on l' l h
+  leave_block (both_exit (suc levels) l' l below h) = both_exit levels l' l omega h
+  leave_block (returned value p) = returned value p
+  leave_block (left_result value y l' p keeps) = left_result value y l' p keeps
+
+  pub block_sound : (old new : Body)
+      → SoundBody host setting g (suc depth) old new
+      → SoundStatement host setting g depth (block old) (block new)
+  block_sound _ _ body = record {
+    at = λ outer l' l h.
+        guarded_bind (body.at outer l' l h) (λ _ _ flows. guarded_pure _ _ (leave_block flows))
+          (passes_on (λ flow. pure (after_block flow))
+            λ value p _. guarded_bad (returning value) p);
+  }
+
+  end_iteration : {outer : Locals} {new old : Flow}
+      → Flows g (suc depth) outer new old
+      → Either (Agree g outer) (Flows g depth outer) (after_iteration new) (after_iteration old)
+  end_iteration (go_on _ _ h) = h
+  end_iteration (both_exit zero _ _ _ h) = h
+  end_iteration (both_exit (suc levels) l' l below h) = both_exit levels l' l omega h
+  end_iteration (returned value p) = returned value p
+  end_iteration (left_result value y l' p keeps) = left_result value y l' p keeps
+
+  pub loop_sound : (old new : Body)
+      → SoundBody host setting g (suc depth) old new
+      → SoundStatement host setting g depth (loop old) (loop new)
+  loop_sound _ _ body = record {
+    at = λ outer. guarded_iterate {Again = Agree g outer} _ _ λ l' l h.
+        guarded_bind (body.at outer l' l h)
+          (λ new old flows.
+            guarded_pure (after_iteration new) (after_iteration old) (end_iteration flows))
+          (passes_on (λ flow. pure (after_iteration flow))
+            λ value p _. guarded_bad (inr (returning value)) p);
+  }
+
+  pub exit_sound : (levels : ℕ)
+      → levels < depth
+      → SoundStatement host setting g depth (exit levels) (exit levels)
+  exit_sound levels below = record {
+    at = λ _ l' l h. guarded_pure _ _ (both_exit levels l' l below h);
+  }
+
+  by_operand : {Q : Flow → Flow → Type 0} {old new : Option Value} (f' f : Option Value → Code Flow)
+      → Kept old new
+      → f none ≡ node fault
+      → ((value : Value)
+          → Guarded setting (fits_result host g) Q (f' (some value)) (f (some value)))
+      → Guarded setting (fits_result host g) Q (f' new) (f old)
+  by_operand {old = none} _ _ _ faults _ = guarded_at refl faults guarded_fault
+  by_operand {old = some value} f' _ kept _ next =
+      guarded_at (ap f' (kept_found kept refl)) refl (next value)
+
+  pub return_sound : (a b : Operand)
+      → g.returning ≡ to_caller
+      → SameOperand r a b
+      → SoundStatement host setting g depth (return a) (return b)
+  return_sound _ _ p same = record {
+    at = λ _ l' l h.
+        by_operand giving giving (kept_operand r l l' h.carries same) refl
+          λ value. guarded_pure _ _ (returned value p);
+  }
+    where
+      giving : Option Value → Code Flow
+      giving it = or_fault (bind it λ value. some (returning value))
+
+  pub abort_sound :
+      (kind : AbortKind) → SoundStatement host setting g depth (abort kind) (abort kind)
+  abort_sound kind = record { at = λ _ _ _ _. guarded_plain (refines_abort kind) }
+
+  pub unreachable_sound : SoundStatement host setting g depth unreachable unreachable
+  unreachable_sound = record { at = λ _ _ _ _. guarded_fault }
+
+  pub skip_sound : SoundBody host setting g depth skip skip
+  skip_sound = record { at = λ _ l' l h. guarded_pure _ _ (go_on l' l h) }
+
+  pub then_sound : {f' f h' h : Locals → Code Flow}
+      → Sound host setting g depth f' f
+      → Sound host setting g depth h' h
+      → Sound host setting g depth (λ l. f' l >>= and_then h') λ l. f l >>= and_then h
+  then_sound {h'} {h} first second = record {
+    at = λ outer l' l agree.
+        guarded_bind (first.at outer l' l agree) (λ _ _. next outer)
+          (passes_on (and_then h) λ value p _. guarded_bad (returning value) p);
+  }
+    where
+      next : (outer : Locals) {new old : Flow}
+          → Flows g depth outer new old
+          → Guarded setting
+              (fits_result host g)
+              (Flows g depth outer)
+              (and_then h' new)
+              (and_then h old)
+      next outer (go_on l' l agree) = second.at outer l' l agree
+      next _ flows = guarded_pure _ _ flows
+
+  pub label_sound : (number : ℕ) (old new : Body)
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth (label number ⨾ old) new
+  label_sound _ _ _ rest = record {
+    at = λ outer l' l h. guarded_at refl (pure-bind (normally l) _) (rest.at outer l' l h);
+  }
+
+  pure_runs : (x : Local) (e : Rvalue)
+      → is_pure (old_context r) e ≡ true
+      → (late_method (assign x e) ≡ none) × (run_rvalue r.declarations.target e ≡ run_action)
+  pure_runs _ (Rvalue.function_pointer (FunctionRef.method _ _ _ _)) p =
+      absurd (std.Bool.false≢true p)
+  pure_runs _ (Rvalue.intrinsic (RattleLanguage.Syntax.fetch _ _ _) _) p =
+      absurd (std.Bool.false≢true p)
+  pure_runs _ _ _ = (refl, refl)
+
+  pub drop_sound : (x : Local) (e : Rvalue) (old new : Body)
+      → g.is_dead x ≡ true
+      → is_pure (old_context r) e ≡ true
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth (assign x e ⨾ old) new
+  drop_sound x e old new dead is_quiet rest = record {
+    at = λ outer l' l h.
+        guarded_at (sym (pure-bind tt λ (_ : Unit {0}). run_body (new_context r) host.types new l'))
+          (run_body-finish (old_context r) g.types (assign x e) x
+            (run_action (evaluate (old_context r) l e)) old l (pure_runs x e is_quiet).0
+            λ i.
+              (pure_runs x e is_quiet).1 i (evaluate (old_context r) l e)
+              >>= finish_with (old_context r) g.types l x)
+          (plain_then_guarded (skip_quiet _ _ (pure_is_quiet (old_context r) l e is_quiet))
+            λ _ value _.
+              source_if (accepts (old_context r) g.types x value)
+                λ p. rest.at outer l' _ (agree_drop x (takes (old_context r) g x value p) dead h));
+  }
+
+  pub join_sound :
+      (temporary x y : Local) (s t : Statement) (old new : Body)
+      (action action' : Locals → Code Value)
+      → late_method s ≡ none
+      → late_method t ≡ none
+      → g.is_dead temporary ≡ true
+      → g.local x ≡ some y
+      → ((l : Locals)
+          → run_statement (old_context r) g.types s l
+            ≡ (action l >>= finish_with (old_context r) g.types l temporary))
+      → ((l : Locals)
+          → run_statement (new_context r) host.types t l
+            ≡ (action' l >>= finish_with (new_context r) host.types l y))
+      → ((outer l' l : Locals) → Agree g outer l' l → Refines setting Same (action' l') (action l))
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth (s ⨾ assign x (operand (copy temporary)) ⨾ old) (t ⨾ new)
+  join_sound temporary x y s t old new action action' early early' dead renamed runs runs' same
+        rest =
+      record {
+        at = λ outer l' l h.
+            guarded_at
+              (run_body-finish (new_context r) host.types t y (action' l') new l' early' (runs' l'))
+              (run_body-finish (old_context r) g.types s temporary (action l) second l early
+                (runs l))
+              (plain_then_guarded (same outer l' l h) λ value _ p.
+                guarded_at refl (ap (assigning (old_context r) g.types l temporary second) (sym p))
+                  (source_if (accepts (old_context r) g.types temporary value) λ fits.
+                    guarded_at refl (copied l value) (
+                      by_accepting placed x y renamed value
+                        (λ a b.
+                          Guarded setting (fits_result host g) (Flows g depth outer)
+                            (cond a (run_body (new_context r) host.types new (update l' y value))
+                              (node fault))
+                            (cond b
+                              (run_body (old_context r) g.types old
+                                (update (update l temporary value) x value))
+                              (node fault)))
+                        (λ _. guarded_fault)
+                        λ declared. rest.at outer _ _ (
+                          agree_update placed x y declared renamed (
+                            agree_drop temporary (takes (old_context r) g temporary value fits) dead
+                              h)))));
+      }
+    where
+      second : Body
+      second = assign x (operand (copy temporary)) ⨾ old
+
+      copied : (l : Locals) (value : Value)
+          → run_body (old_context r) g.types second (update l temporary value)
+            ≡ assigning (old_context r) g.types (update l temporary value) x old value
+      copied l value =
+          let next = assigning (old_context r) g.types (update l temporary value) x old in
+          run_body-finish (old_context r) g.types (assign x (operand (copy temporary))) x
+            (run_action (bind (update l temporary value temporary) gives)) old
+            (update l temporary value) refl refl
+          ∙ (λ i. run_action (bind (update-same l temporary temporary value refl i) gives) >>= next)
+          ∙ pure-bind value next
+
+  pub join_assignment_sound : (temporary x y : Local) (e e' : Rvalue) (old new : Body)
+      → AreEarly (assign temporary e) (assign y e')
+      → g.is_dead temporary ≡ true
+      → g.local x ≡ some y
+      → SameRvalue (matching r) e e'
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth
+          (assign temporary e ⨾ assign x (operand (copy temporary)) ⨾ old)
+          (assign y e' ⨾ new)
+  join_assignment_sound temporary x y e e' old new early dead renamed same =
+      join_sound temporary x y (assign temporary e) (assign y e') old new
+        (λ l. run_rvalue r.declarations.target e (evaluate (old_context r) l e))
+        (λ l. run_rvalue r.declarations.target e' (evaluate (new_context r) l e')) early.0 early.1
+        dead renamed (λ _. refl) (λ _. refl)
+        λ _ l' l h. same_unless (kept_run r l l' h.carries same)
+
+  pub join_call_sound :
+      (temporary x y : Local) (name name' : FunctionRef) (olds news : List Operand) (old new : Body)
+      → AreEarly (call temporary name olds) (call y name' news)
+      → g.is_dead temporary ≡ true
+      → g.local x ≡ some y
+      → get_elem? g.types temporary ≡ get_elem? g.types x
+      → SameCallee (matching r) name name'
+      → Pairs (SameOperand r) olds news
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth
+          (call temporary name olds ⨾ assign x (operand (copy temporary)) ⨾ old)
+          (call y name' news ⨾ new)
+  join_call_sound temporary x y name name' olds news old new early dead renamed typed callee same =
+      join_sound temporary x y (call temporary name olds) (call y name' news) old new
+        (λ l. call_result (old_context r) g.types l temporary olds name)
+        (λ l. call_result (new_context r) host.types l y news name') early.0 early.1 dead renamed
+        (λ l. run_statement-call (old_context r) g.types l temporary olds name)
+        (λ l. run_statement-call (new_context r) host.types l y news name')
+        λ outer l' l h.
+          both_results outer l' l h temporary y olds news
+            (kept_at (λ i. bind (typed i) (concrete (old_context r))) refl (kept_type x y renamed))
+            same name name' callee
+
+  pub inline_return_sound : (y : Local) (a b : Operand) (old new : Body)
+      → g.returning ≡ by_exit y
+      → SameOperand r a b
+      → SoundBody host setting g depth (return a ⨾ old) (assign y (operand b) ⨾ exit depth ⨾ new)
+  inline_return_sound y _ b old new p same = record {
+    at = λ outer l' l h.
+        let after = assigning (new_context r) host.types l' y (exit depth ⨾ new) in
+        guarded_at
+          (run_body-finish (new_context r) host.types (assign y (operand b)) y
+            (run_action (bind (read (new_context r) l' b) gives)) (exit depth ⨾ new) l' refl refl)
+          refl
+          (by_operand (λ it. run_action (bind it gives) >>= after)
+            (λ it.
+              or_fault (bind it λ value. some (returning value))
+              >>= and_then (run_body (old_context r) g.types old))
+            (kept_operand r l l' h.carries same) (fault-bind _)
+            λ value.
+              guarded_at (pure-bind value after) (pure-bind (returning value) _)
+                (by_test outer l' h.keeps value _ refl));
+  }
+    where
+      by_test : (outer l' : Locals)
+          → Keeps g outer l'
+          → (value : Value) (test : Bool) → accepts (new_context r) host.types y value ≡ test
+          → Guarded setting
+              (fits_result host g)
+              (Flows g depth outer)
+              (cond test
+                (run_body (new_context r) host.types (exit depth ⨾ new) (update l' y value))
+                (node fault))
+              (pure (returning value))
+      by_test _ l' keeps value true _ =
+          guarded_at (pure-bind (exiting depth (update l' y value)) _) refl
+            (guarded_pure _ _ (left_result value y l' p keeps))
+      by_test _ _ _ value false q =
+          guarded_bad (returning value)
+            ((λ i. fits_result host (record g { returning = p i }) (returning value)) ∙ q)

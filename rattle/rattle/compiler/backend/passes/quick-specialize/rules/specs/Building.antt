@@ -1,0 +1,567 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the builder knows, and what it has written so far.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Following use Side, Widens
+from Rattle.specializer_rules.specs.Open use
+    AreLike, Brings, IsOpen, IsSettled, IsTargeted, exits, row
+from Rattle.specializer_rules.specs.Remembering use Remembers
+from Rattle.specializer_rules.specs.Shifting use Stops
+use RattleDenotation.Context
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use Flow, exiting, normally, returning
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Body, GenericArg, Operand, Place, Rvalue, Ty, add, block, exit, loop, mul, store, strict
+from RattleLanguage.Types use Concrete, scalar
+use RattleLanguage.Value
+from RattleLanguage.Value use Callee, Pointer, Value, Values, aggregate, ptr
+from RattleMirOptimizer.Proofs.Hiding.Relation use Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, Gives
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleSpecializer.Code use
+    Constant, Instruction, Listing, Op, Store, by_itself, constant_at, is_address
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    AreAmong, CanRun, Computes, Each, Frame, HasType, IsArgument, IsOperand, IsTerm, IsType,
+    Reaches, Ready, Steps, Target, at, local_of, operands_of, variable
+from RattleTables.Table use IsIn
+from RattleTrees.Node use ret
+from native.Bool use eqb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub IsStartOf : {A : Type 0} (old new : List A) → Type 0
+IsStartOf {A} old new = (i : ℕ) (it : A) → get_elem? old i ≡ some it → get_elem? new i ≡ some it
+
+abbrev pub no_index : ℕ
+no_index = 2 ^ 32 - 1
+
+-- ## The builder
+
+pub record Variable : Type 0 where
+  pub ty : ℕ
+  pub value : ℕ
+  pub since : ℕ
+
+pub record Held : Type 0 where
+  pub storage : ℕ
+  pub value : ℕ
+  pub variant : ℕ
+
+pub record State : Type 0 where
+  pub store : Store
+  pub out : Listing
+  pub variables : List Variable
+  pub trail : List ℕ
+  pub floor : ℕ
+  pub is_reachable : Bool
+  pub held : Held
+
+abbrev pub is_lasting : Op → Bool
+is_lasting Op.block = false
+is_lasting Op.end_block = false
+is_lasting Op.exit = false
+is_lasting _ = true
+
+abbrev pub is_target : Op → Bool
+is_target Op.block = true
+is_target Op.loop = true
+is_target _ = false
+
+mod _ (out : Listing) where
+  abbrev pub IsExit : (position target : ℕ) → Type 0
+  IsExit position target = ((row out position).op ≡ Op.exit) × ((row out position).c ≡ target)
+
+  -- The exits that are linked from `first` on.
+  abbrev pub IsChain : (first : ℕ) → List ℕ → Type 0
+  IsChain first [] = first ≡ no_index
+  IsChain first (head ∷ rest) =
+      (first ≡ head) × (head < no_index) × ¬ (IsIn head rest) × IsChain (row out head).b rest
+
+  pub record IsLinked (target : ℕ) : Type 0 where
+    pub exits : List ℕ
+    pub chain : IsChain (row out target).b exits
+    pub are_exits : (position : ℕ) → IsIn position exits → IsExit position target
+    pub has_all : (position : ℕ) → IsExit position target → IsIn position exits
+
+  -- Only ends of blocks come after it.
+  abbrev pub IsTrailing : (position : ℕ) → Type 0
+  IsTrailing position =
+      (later : ℕ) → position < later → later < length out → (row out later).op ≡ Op.end_block
+
+  abbrev pub IsOnly : (target : ℕ) → Type 0
+  IsOnly target = (position : ℕ) → IsExit position target → IsTrailing position
+
+pub record AreLinked (out : Listing) : Type 0 where
+  pub linked : (target : ℕ) → is_target (row out target).op ≡ true → IsLinked out target
+  pub targets : (position target : ℕ)
+      → IsExit out position target
+      → (target < position) × (is_target (row out target).op ≡ true)
+  pub plain : (position : ℕ) → (row out position).op ≡ Op.exit → (row out position).folds ≡ false
+  pub needed : (end : ℕ)
+      → (row out end).op ≡ Op.end_block
+      → IsTargeted out (row out end).c
+        × ((row out (row out end).c).op ≡ Op.block)
+        × (row out end).c < end
+  pub ends_once : (first second : ℕ)
+      → ((row out first).op ≡ Op.end_block) × ((row out second).op ≡ Op.end_block)
+      → (row out first).c ≡ (row out second).c
+      → first ≡ second
+
+pub record IsWritten (out : Listing) (is_reachable : Bool) : Type 0 where
+  pub links : length out ≤ no_index → AreLinked out
+  pub after_exit : (position : ℕ)
+      → (row out position).op ≡ Op.exit
+      → ¬ ((row out (suc position)).op ≡ Op.exit)
+        × ((row out (suc position)).op ≡ Op.end_block → (row out (suc position)).a ≡ 0)
+        × (suc position ≡ length out → is_reachable ≡ false)
+
+abbrev pub IsBuilt : State → Type 0
+IsBuilt state = IsWritten state.out state.is_reachable
+
+-- No block that has ended is this one, or is around it.
+pub record IsOpenAt (out : Listing) (target : ℕ) : Type 0 where
+  pub is_one : is_target (row out target).op ≡ true
+  pub not_ended :
+      (end : ℕ) → (row out end).op ≡ Op.end_block → target < end → target < (row out end).c
+
+-- A bound of `2 ^ 32` or more is no bound.
+abbrev pub KeepsOpen : (old new : Listing) (below : ℕ) → Type 0
+KeepsOpen old new below =
+    (target : ℕ) → (below < 2 ^ 32 → target < below) → IsOpenAt old target → IsOpenAt new target
+
+abbrev pub has_list : Op → Bool
+has_list Op.construct = true
+has_list Op.call = true
+has_list Op.other = true
+has_list _ = false
+
+mod _ (all : Store) (floor : ℕ) where
+  -- The end of its operands, and then of an `Other`'s terms.
+  abbrev pub list_end : Instruction → ℕ
+  list_end it = it.a + it.b + elim it.op [
+    | Op.other ↦ elim (get_elem? all.others it.c) [ some leaf ↦ leaf.term_count | none ↦ 0 ]
+    | _ ↦ 0
+  ]
+
+  abbrev pub IsListed : Instruction → Type 0
+  IsListed it =
+      (floor ≤ it.a)
+      × (list_end it ≤ length all.lists)
+      × (it.op ≡ Op.other → it.c < length all.others)
+
+  pub record AreListed (out : Listing) : Type 0 where
+    pub inside : (here : ℕ) → has_list (row out here).op ≡ true → IsListed (row out here)
+    pub apart : (here later : ℕ)
+        → here < later
+        → (has_list (row out here).op ≡ true) × (has_list (row out later).op ≡ true)
+        → list_end (row out here) ≤ (row out later).a
+
+  -- The new row's list comes after all others.
+  abbrev pub ListsLast : Listing → Instruction → Type 0
+  ListsLast out new =
+      has_list new.op ≡ true
+      → IsListed new
+        × ((here : ℕ) → has_list (row out here).op ≡ true → list_end (row out here) ≤ new.a)
+
+-- Nothing has been learned of the variable since the trail had `mark` entries.
+abbrev pub IsUntouched : State → (mark number : ℕ) → Variable → Type 0
+IsUntouched state mark number entry =
+    (get_elem? state.variables number ≡ some entry)
+    × ¬ (entry.value ≡ no_index)
+    × ¬ (IsIn number (drop mark state.trail))
+
+abbrev pub Spares : (old new : State) (Touched : (number : ℕ) → Type 0) → Type 0
+Spares old new Touched =
+    (mark number : ℕ) (entry : Variable)
+    → mark ≤ length old.trail × mark ≤ length new.trail
+    → ¬ (Touched number)
+    → IsUntouched old mark number entry
+    → IsUntouched new mark number entry
+
+pub record StoreBegins (old new : Store) : Type 0 where
+  pub lists : IsStartOf old.lists new.lists
+  pub constants : IsStartOf old.constants new.constants
+  pub arms : IsStartOf old.arms new.arms
+  pub keys : IsStartOf old.keys new.keys
+  pub others : IsStartOf old.others new.others
+
+-- Only a loop's list of exits changes.
+abbrev pub IsRow : (old new : Instruction) → Type 0
+IsRow old new = (new ≡ old) ⊎ ((old.op ≡ Op.loop) × (new ≡ record old { b = new.b }))
+
+abbrev pub RowsLast : (old new : Listing) → Type 0
+RowsLast old new =
+    (position : ℕ) (now : Instruction)
+    → get_elem? old position ≡ some now
+    → is_lasting now.op ≡ true
+    → (later : Instruction) × (get_elem? new position ≡ some later) × IsRow now later
+
+pub record Lasts (old new : State) : Type 0 where
+  pub rows : RowsLast old.out new.out
+  pub blocks : (position : ℕ)
+      → (row old.out position).op ≡ Op.block
+      → (position < length new.out)
+        × ((((row new.out position).op ≡ Op.block)
+              × ((row new.out position).a ≡ (row old.out position).a))
+            ⊎ ((row new.out position).op ≡ Op.nothing))
+  pub variables : (number : ℕ) (entry : Variable)
+      → get_elem? old.variables number ≡ some entry
+      → (later : Variable) × (get_elem? new.variables number ≡ some later) × (later.ty ≡ entry.ty)
+  pub store : StoreBegins old.store new.store
+  pub untouched : (mark number : ℕ) (entry : Variable)
+      → mark ≤ length old.trail × mark ≤ length new.trail
+      → IsUntouched new mark number entry
+      → IsUntouched old mark number entry
+
+-- No block that stays has another `ty`.
+abbrev pub KeepsTypes : (old new : State) → Type 0
+KeepsTypes old new =
+    (position : ℕ)
+    → (row old.out position).op ≡ Op.block
+    → (row new.out position).op ≡ Op.block
+    → (row new.out position).ty ≡ (row old.out position).ty
+
+-- ## The finished function
+
+pub record World : Type 0 where
+  pub frame : Frame
+  pub variables : List ℕ  -- their types
+
+abbrev pub side_of : Frame → Side
+side_of it = record { context = it.context; types = it.types }
+
+abbrev pub IsLaid : Frame → (term : ℕ) → Type 0
+IsLaid it term =
+    (own : Concrete) × (it.reading.value term ≡ some own)
+    × (is_some (layout_of it.context.declarations own) ≡ true)
+
+-- It has a term for every value, and names each callee by itself.
+pub record IsWorld (world : World) : Type 0 where
+  pub counted : world.frame.variable_count ≡ length world.variables
+  pub variables : (number term : ℕ)
+      → get_elem? world.variables number ≡ some term
+      → HasType world.frame (variable world.frame number) term
+  pub values : (position : ℕ)
+      → position < length world.frame.listing
+      → let it = at world.frame position in
+        (is_address it.op ≡ true
+          → get_elem? world.frame.types (local_of world.frame position) ≡ some Ty.raw_pointer)
+        × (is_address it.op ≡ false
+            → IsLaid world.frame it.ty
+            → HasType world.frame (local_of world.frame position) it.ty)
+  pub terms : (term : ℕ) (own : Concrete)
+      → world.frame.reading.value term ≡ some own
+      → (index : ℕ) × IsTerm world.frame term index
+  pub arguments : (term : ℕ) (callee : Callee)
+      → world.frame.reading.callee term ≡ some callee
+      → (written : List GenericArg) × Each (IsArgument world.frame) callee.generic_args written
+  pub names : (term : ℕ) → world.frame.reading.name term ≡ some by_itself
+  pub has_unit : world.frame.reading.value 0 ≡ some (scalar Ty.unit)
+  pub unit_value :
+      constant_at world.frame.store (2 ^ 31)
+      ≡ some (record { bits = 0; ty = 0; size_of = no_index })
+  pub cond_keys :
+      (get_elem? world.frame.store.arms 0 ≡ some (record { start = 0; len = 1 }))
+      × (get_elem? world.frame.store.keys 0 ≡ some 1)
+  pub cond_last : get_elem? world.frame.store.arms 1 ≡ some (record { start = 0; len = 0 })
+  pub is_small :
+      (length world.frame.listing ≤ 2 ^ 31) × (length world.frame.store.constants < 2 ^ 31 - 2)
+
+pub record Expects (world : World) (state : State) : Type 0 where
+  pub rows : RowsLast state.out world.frame.listing
+  pub variables : (number : ℕ) (entry : Variable)
+      → get_elem? state.variables number ≡ some entry
+      → get_elem? world.variables number ≡ some entry.ty
+  pub store : StoreBegins state.store world.frame.store
+
+-- ## What holds when control is here
+
+-- It gives a value, or nothing at all.
+abbrev pub can_be_read : Op → Bool
+can_be_read Op.nothing = false
+can_be_read Op.set = false
+can_be_read Op.store = false
+can_be_read Op.end_storage = false
+can_be_read Op.block = false
+can_be_read Op.end_block = false
+can_be_read Op.loop = false
+can_be_read Op.end_loop = false
+can_be_read Op.switch = false
+can_be_read Op.case = false
+can_be_read Op.end_switch = false
+can_be_read Op.exit = false
+can_be_read Op.return = false
+can_be_read (Op.abort _) = false
+can_be_read Op.unreachable = false
+can_be_read _ = true
+
+abbrev pub IsReady : Ready → (value : ℕ) → Type 0
+IsReady ready value = value < 2 ^ 31 → ready value ≡ true
+
+abbrev pub CanRead : Frame → Ready → (value : ℕ) → Type 0
+CanRead it ready value =
+    value < 2 ^ 31 → (ready value ≡ true) × (can_be_read (at it value).op ≡ true)
+
+abbrev pub ReadsEarlier : Frame → (position : ℕ) → Type 0
+ReadsEarlier it position =
+    (value : ℕ)
+    → IsIn value (operands_of it (at it position))
+    → value < 2 ^ 31
+    → (value < position) × (can_be_read (at it value).op ≡ true)
+
+abbrev pub is_defined : Op → Bool
+is_defined Op.size_of = true
+is_defined (Op.binary (add strict)) = true
+is_defined (Op.binary (mul strict)) = true
+is_defined Op.addr = true
+is_defined Op.construct = true
+is_defined Op.variant_of = true
+is_defined _ = false
+
+-- A field's address that has a local is the address of a place.
+abbrev pub IsPlaced : Frame → (position : ℕ) → Type 0
+IsPlaced it position =
+    (at it position).op ≡ Op.field
+    → (at it position).folds ≡ false
+    → (place : Place) × Steps it (at it position) place
+
+abbrev pub IsThere : Frame → (value : ℕ) → Type 0
+IsThere it value = value < 2 ^ 31 ⊎ ((own : Constant) × (constant_at it.store value ≡ some own))
+
+abbrev pub HasConstants : Frame → Instruction → Type 0
+HasConstants it row = (value : ℕ) → IsIn value (operands_of it row) → IsThere it value
+
+-- What the builder may look into stands for a place or a value.
+pub record IsSaid (it : Frame) (position : ℕ) : Type 0 where
+  pub placed : IsPlaced it position
+  pub constants : is_address (at it position).op ≡ true → HasConstants it (at it position)
+  pub computed :
+      is_defined (at it position).op ≡ true
+      → (e : Rvalue) × Computes it (at it position) (at it position).op e
+
+pub record IsAtHand (it : Frame) (ready : Ready) (value : ℕ) : Type 0 where
+  pub is_ready : CanRead it ready value
+  pub operand : Operand
+  pub is_operand : IsOperand it value operand
+
+pub record Has (world : World) (l : Locals) (value : ℕ) (x : Value) : Type 0 where
+  pub operand : Operand
+  pub is_operand : IsOperand world.frame value operand
+  pub reads : read world.frame.context l operand ≡ some x
+
+-- A variable of type `()` is never written.
+pub record Holds (world : World) (l : Locals) (number : ℕ) (x : Value) : Type 0 where
+  pub ty : ℕ
+  pub has_type : get_elem? world.variables number ≡ some ty
+  pub value : cond (eqb ty 0) (x ≡ Value.unit) (l (variable world.frame number) ≡ some x)
+  pub typed :
+      (own : Ty) → IsType world.frame ty own → Context.has_type world.frame.context x own ≡ true
+
+mod _ (world : World) (l : Locals) where
+  abbrev it : Frame
+  it = world.frame
+
+  abbrev pub IsTrue : (number : ℕ) → Variable → Type 0
+  IsTrue number entry = (x : Value) × Has world l entry.value x × Holds world l number x
+
+  -- The value is what its instruction gives, unless that has a choice.
+  pub record IsDefined (position : ℕ) : Type 0 where
+    pub computed :
+        is_defined (at it position).op ≡ true
+        → (e : Rvalue) × (x : Value) × (action : Action) × Computes it
+            (at it position)
+            (at it position).op
+            e
+          × (l (local_of it position) ≡ some x)
+          × (evaluate it.context l e ≡ some action)
+          × ((other : Value) → action ≡ ret other → other ≡ x)
+          × Fits it.context it.types (local_of it position) x
+    pub stepped :
+        (at it position).op ≡ Op.field
+        → (at it position).folds ≡ false
+        → (place : Place) × (pointer : Pointer) × Steps it (at it position) place
+          × Reaches it place (at it position).ty
+          × (l (local_of it position) ≡ some (ptr pointer))
+          × Gives it.context l (Rvalue.address_of place) (ptr pointer)
+
+  abbrev pub AreDefined : Ready → Type 0
+  AreDefined ready = (position : ℕ) → ready position ≡ true → IsDefined position
+
+  pub record IsHeld (held : Held) (now : Secrets) : Type 0 where
+    pub pointer : Pointer
+    pub ty : Concrete
+    pub value : Value
+    pub has_pointer : Has world l held.storage (ptr pointer)
+    pub has_type : it.reading.value (at it held.storage).c ≡ some ty
+    pub has_value : Has world l held.value value
+    pub remembers : Remembers it.context.declarations now.known pointer ty value
+    pub variant :
+        ¬ (held.variant ≡ no_index)
+        → (own : Concrete) × (fields : Values) × (value ≡ aggregate own held.variant fields)
+
+  pub record Knows (state : State) (ready : Ready) (now : Secrets) : Type 0 where
+    pub known : (number : ℕ) (entry : Variable)
+        → get_elem? state.variables number ≡ some entry
+        → ¬ (entry.value ≡ no_index)
+        → state.floor ≤ entry.since
+        → IsTrue number entry
+    pub defined : AreDefined ready
+    pub held : ¬ (state.held.storage ≡ no_index) → IsHeld state.held now
+
+abbrev pub IsClosed : Frame → Ready → Type 0
+IsClosed it ready = (position : ℕ) → ready position ≡ true → CanRun it ready position
+
+pub record AreAtHand (it : Frame) (state : State) (ready : Ready) : Type 0 where
+  pub known : (number : ℕ) (entry : Variable)
+      → get_elem? state.variables number ≡ some entry
+      → ¬ (entry.value ≡ no_index)
+      → state.floor ≤ entry.since
+      → IsAtHand it ready entry.value
+  pub held :
+      ¬ (state.held.storage ≡ no_index)
+      → (state.held.storage < 2 ^ 31)
+        × CanRead it ready state.held.storage
+        × IsAtHand it ready state.held.value
+        × ((at it state.held.storage).op ≡ Op.storage)
+
+pub record AreReady (it : Frame) (state : State) (ready : Ready) : Type 0 where
+  pub closed : IsClosed it ready
+  pub earlier : (position : ℕ)
+      → position < length state.out
+      → is_lasting (row state.out position).op ≡ true
+      → ReadsEarlier it position
+        × ((value : ℕ)
+            → IsIn value (operands_of it (at it position))
+            → value < 2 ^ 31
+            → is_lasting (row state.out value).op ≡ true)
+        × IsSaid it position
+  pub written : (position : ℕ)
+      → ready position ≡ true
+      → (position < length state.out) × (is_lasting (row state.out position).op ≡ true)
+  pub at_hand : state.is_reachable ≡ true → AreAtHand it state ready
+
+-- What is ready at an exit that may yet be taken back.
+pub record IsTail (it : Frame) (state : State) (before tail ready : Ready) : Type 0 where
+  pub among : AreAmong before tail × AreAmong tail ready
+  pub closed : IsClosed it tail
+  pub at_hand : (position : ℕ)
+      → (row state.out position).op ≡ Op.exit
+      → IsTrailing state.out position
+      → AreAtHand it state tail
+  pub nothing_held : (last : ℕ)
+      → suc last ≡ length state.out
+      → (row state.out last).op ≡ Op.end_block
+      → state.held.storage ≡ no_index
+
+-- ## The innermost body that is open
+
+-- The index stays the same all through a run of the body.
+abbrev pub Condition : (Index : Type 0) → Type 1
+Condition Index = Index → Relation Locals (Code Flow)
+
+pub record Scene : Type 1 where
+  pub setting : Setting
+  pub Index : Type 0
+  pub Last : Index → Relation Flow Flow
+  pub world : World
+  pub around : List Target
+  pub before : Ready
+  pub from : ℕ
+  pub mark : ℕ
+  pub kept : (number : ℕ) → Option Variable  -- what stays true all through it
+  pub Before : Condition Index
+  pub Lands : (target : ℕ) → Condition Index
+  pub Returns : Index → Relation Value (Code Flow)
+
+mod _ (scene : Scene) where
+  pub record Foresees (state : State) : Type 0 where
+    pub expects : Expects scene.world state
+    pub untouched : (number : ℕ) (entry : Variable)
+        → scene.kept number ≡ some entry
+        → IsUntouched state scene.mark number entry
+
+  abbrev pub Keeps : Locals → Type 0
+  Keeps l =
+      (number : ℕ) (entry : Variable)
+      → scene.kept number ≡ some entry
+      → IsTrue scene.world l number entry
+
+  mod _ (state : State) (ready : Ready) (Here : Condition scene.Index) where
+    abbrev pub Falls : Condition scene.Index
+    Falls i now l left = Knows scene.world l state ready now × Keeps l × Here i now l left
+
+    abbrev pub After : (tail : Ready) → scene.Index → Relation Flow (Code Flow)
+    After _ i now (normally l) left = (state.is_reachable ≡ true) × Falls i now l left
+    After tail i now (exiting depth l) left =
+        (target : ℕ) × (there : Ready) × (get_elem? scene.around depth ≡ some (target, there))
+        × IsTargeted state.out target
+        × AreDefined scene.world l there
+        × Keeps l
+        × (IsOnly state.out target → Knows scene.world l state tail now)
+        × scene.Lands target i now l left
+    After _ i now (returning value) left = scene.Returns i now value left
+
+    pub record IsUnderWay : Type 1 where
+      pub body : Body
+      pub tail : Ready
+      pub opened :
+          IsOpen scene.world.frame state.out tail scene.around scene.before scene.from
+            (length state.out)
+            body ready
+      pub stops : state.is_reachable ≡ false → Stops body
+      pub brings : (i : scene.Index)
+          → Brings scene.setting
+              (scene.Last i)
+              (side_of scene.world.frame)
+              (scene.Before i)
+              body
+              (After tail i)
+      pub are_ready : AreReady scene.world.frame state ready
+      pub still_ready : AreAmong scene.before ready
+      pub is_tail : IsTail scene.world.frame state scene.before tail ready
+      pub kept_ready : (number : ℕ) (entry : Variable)
+          → scene.kept number ≡ some entry
+          → IsAtHand scene.world.frame scene.before entry.value
+      pub opener : IsSettled scene.world.frame state.out (scene.from - 1) scene.from
+      pub marked : scene.mark ≤ length state.trail
+      pub targets : (depth target : ℕ) (there : Ready)
+          → get_elem? scene.around depth ≡ some (target, there)
+          → (target < scene.from) × (is_target (row state.out target).op ≡ true)
+
+  pub record GoesOn (old new : State) (ready : Ready) (Here : Condition scene.Index) : Type 1 where
+    pub more : Ready
+    pub among : AreAmong ready more
+    pub under_way : IsUnderWay new more Here
+    pub earlier : AreLike (λ target. target) old.out new.out 0 scene.from
+
+-- Some steps later, these values and all other variables are as they were.
+pub record IsLater (world : World) (ready : Ready) (Changed : (number : ℕ) → Type 0)
+    (earlier : Secrets) (old : Locals) (now : Secrets) (l : Locals) : Type 0 where
+  pub widens : Widens earlier now.known
+  pub same_blocks : now.own ≡ earlier.own
+  pub values : (position : ℕ)
+      → ready position ≡ true
+      → l (local_of world.frame position) ≡ old (local_of world.frame position)
+  pub variables : (number : ℕ)
+      → number < length world.variables
+      → ¬ (Changed number)
+      → l (variable world.frame number) ≡ old (variable world.frame number)
+
+-- `Here` held, only the new side has moved since, and `P` holds now.
+abbrev pub Since : {Index : Type 0}
+    → World
+    → Ready
+    → (Changed : ℕ → Type 0) (Here : Condition Index) (P : (old l : Locals) → Type 0)
+    → Condition Index
+Since world ready Changed Here P i now l left =
+    (old : Locals) × Here i now old left × IsLater world ready Changed now old now l × P old l

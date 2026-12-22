@@ -1,0 +1,346 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A VM entry loads the guest. SDM 3C 29.3.2 to 29.8.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  apicPageMissed, exitLosesUpperHalves, exitsIgnoreInterruptShadow, failedEntryLoads,
+  inactiveControlsAct, injectedIntSteps,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Vmx.{Vmcs}
+use X86.Delivery.EventKind.{eqEventKind}
+use X86.Delivery.EventKind.EventKind.{softwareException, softwareInterrupt}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, false, max, min, mulNat, none, some, true, !◌, if◌then◌else◌,
+  ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{anyWithin, bitsAt, bitsBelow}
+use X86.Msr.VmxSupport
+use X86.Sem.Breakpoint.{resetDue}
+use X86.Sem.Fault.{stuckIf, stuckUnless}
+use X86.Sem.PageRoot.{checkShortRoot}
+use X86.Sem.Registers.{forgetUpperHalf, writeApic}
+use X86.Sem.SegmentLoad.{setSegment}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, anyOf, cpu, maybe, modifyRegs, onFault, pure, regs, showsBare, showsIf, startRegs,
+  when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{clearUpperRsp}
+use X86.State.Control.{Cr3-ofBits, Flags-ofBits}
+use X86.State.Mode.{Regs-in64BitMode, Regs-paging, Regs-stepsInstructions}
+use X86.State.Regs.{Gpr, InterruptShadow, Regs, Seg, eqGpr, eqInterruptShadow, eqSeg}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.State.Segment.{Segment, SystemSegment-empty}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  Slot, apicAccess, entryMsrLoad, entryMsrLoadCount, eptpList, exitQualification, exitReason,
+  guestCr3, guestGdtrBase, guestGdtrLimit, guestIdtrBase, guestIdtrLimit, guestRflags, guestRip,
+  guestRsp, guestSysenterCs, guestSysenterEip, guestSysenterEsp, ioBitmapA, ioBitmapB,
+  lastPidPointer, msrBitmaps, pendingDebug, pidPointerTable, pmlAddress, pmlIndex, postedDescriptor,
+  veInformation, virtualApic, vmreadBitmap, vmwriteBitmap,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has, VmxControl}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest, VmxRoot}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{
+  ActivityState, EventWord-isOneOf, EventWord-kind, EventWord-namesTrap, EventWord-valid,
+  Virt-resume, eqActivityState,
+}
+use X86.Virt.Common.ActivityState.{active, halted, shutdown, waitForSipi}
+use X86.Virt.ControlMemory.{Virt-lease, Virt-misusedIf}
+use X86.Virt.Rights.{Virt-segment, Virt-system}
+use X86.Virt.Space.{Virt-enterSpace, Virt-leaveLongModeUnless, Virt-openLog}
+use X86.Virt.Vmx.Apic.{VmxGuest-changingApic, VmxGuest-virtualizePpr, VmxGuest-virtualizeTpr}
+use X86.Virt.Vmx.Check.{EntryRules-hold, Vmcs-loadable}
+use X86.Virt.Vmx.CheckControls.{Vmcs-msrLists, Vmcs-pages, Vmcs-settingsAllowed}
+use X86.Virt.Vmx.CheckGuest.{Vmcs-eferRules, VmxGuest-guestFailure}
+use X86.Virt.Vmx.Exit.{VmxGuest-delivers, VmxGuest-loadHost, VmxGuest-savePpr, anyUnusable}
+use X86.Virt.Vmx.Field.{VmxRoot-activated, VmxRoot-hold}
+use X86.Virt.Vmx.Format.{
+  ActivityState-all, ExitReason-entryFailed, PendingDebug-busLock, PendingDebug-enabled,
+  PendingDebug-hits, PendingDebug-singleStep, PendingDebug-transaction,
+  SegmentFields-isWritableData, SegmentFields-long, SegmentFields-taskSize, SegmentFields-usable,
+  Vmcs-Slot-ofSeg, Vmcs-blockedByMovSs, Vmcs-blockedByNmi, Vmcs-blockedBySti, Vmcs-cr0, Vmcs-cr4,
+  Vmcs-cs, Vmcs-flags, Vmcs-inState, Vmcs-injected, Vmcs-injectsMonitorTrap, Vmcs-leftEnclave,
+  Vmcs-pends, Vmcs-segmentFields, Vmcs-shadowVmcs, VmxGuest-setGuest,
+}
+use X86.Virt.Vmx.Space.{Vmcs-space}
+use X86.Virt.Vmx.Swap.{
+  Vmcs-loadGuestMsr, Vmcs-loadPlace, Vmcs-msrEntries, Vmcs-select, Vmcs-sysenter,
+  VmcsRegister-Places, VmcsRegister-loadedAtEntry, VmcsRegister-outlastingEntry,
+}
+use X86.Virt.Vmx.Timer.{VmxGuest-startTimer}
+
+unfoldable pub VmxGuest-guestSegment : (v : Vmcs) (k : Slot) → Segment
+VmxGuest-guestSegment v k =
+    let s = Vmcs-segmentFields v k in
+    Virt-segment s.selector s.base s.limit (Bits.zext 16 s.rights) (SegmentFields-usable s)
+
+unfoldable pub VmxGuest-guestRegs : (v : Vmcs) (r : Regs) → Regs
+VmxGuest-guestRegs v r =
+    let long = Vmcs-has v VmxControl.guest64 in
+    let ldtr = Virt-system (VmxGuest-guestSegment v Vmcs.Slot.ldtr) in
+    record (resetDue false r) {
+      cr0 = record (Vmcs-cr0 v) { cd = r.cr0.cd; nw = r.cr0.nw };
+      cr3 = Cr3-ofBits (Vmcs.get v guestCr3);
+      cr4 = Vmcs-cr4 v;
+      efer = record r.efer { lma = long; lme = if (Vmcs-cr0 v).pg then long else r.efer.lme };
+      sysenter = Vmcs-sysenter v guestSysenterCs guestSysenterEsp guestSysenterEip;
+      cs = VmxGuest-guestSegment v Vmcs.Slot.cs;
+      cpl = (VmxGuest-guestSegment v Vmcs.Slot.ss).dpl;
+      ldtr =
+          if SegmentFields-usable (Vmcs-segmentFields v Vmcs.Slot.ldtr)
+          then ldtr
+          else SystemSegment-empty ldtr.selector;
+      tr = record {
+        toSystemSegment = Virt-system (VmxGuest-guestSegment v Vmcs.Slot.tr);
+        size = SegmentFields-taskSize (Vmcs-segmentFields v Vmcs.Slot.tr);
+      };
+      gdtr = record {
+        base = Vmcs.get v guestGdtrBase;
+        limit = Bits.zext 16 (Vmcs.get v guestGdtrLimit);
+      };
+      idtr = record {
+        base = Vmcs.get v guestIdtrBase;
+        limit = Bits.zext 16 (Vmcs.get v guestIdtrLimit);
+      };
+      gpr = Table.set r.gpr Gpr.rsp (Vmcs.get v guestRsp);
+      rip = Vmcs.get v guestRip;
+      flags = Flags-ofBits (Vmcs.get v guestRflags);
+      systemFlags = Vmcs-flags v;
+      interruptShadow =
+          if Vmcs-blockedBySti v then InterruptShadow.sti
+          else if Vmcs-blockedByMovSs v then InterruptShadow.movSs
+          else InterruptShadow.none;
+      nmiBlocked = Vmcs-blockedByNmi v;
+      monitored = [];
+    }
+
+unfoldable pub VmxGuest-unusableBase : (base : Bits 64) → Seg → Sem (Bits 64)
+VmxGuest-unusableBase base fs = pure base
+VmxGuest-unusableBase base gs = pure base
+VmxGuest-unusableBase base cs = pure base
+VmxGuest-unusableBase base ss = anyWithin (0xFFFFFFF0 # 64)
+VmxGuest-unusableBase base ds = anyWithin (bitsBelow 32)
+VmxGuest-unusableBase base es = anyWithin (bitsBelow 32)
+
+unfoldable pub VmxGuest-loadGuestData : (v : Vmcs) (seg : Seg) → Sem Unit
+VmxGuest-loadGuestData v seg = do
+  let s = VmxGuest-guestSegment v (Vmcs-Slot-ofSeg seg)
+  if SegmentFields-usable (Vmcs-segmentFields v (Vmcs-Slot-ofSeg seg)) then setSegment seg s else do
+    x ← anyUnusable s.selector (← VmxGuest-unusableBase s.base seg)
+    setSegment seg (if seg == ss then record x { dpl = s.dpl } else x)
+
+unfoldable pub VmxGuest-activity : (g : VmxGuest) → ActivityState
+VmxGuest-activity g =
+    if g.injecting
+    then active
+    else Option.getD (List.find? (Vmcs-inState g.vmcs) ActivityState-all) active
+
+-- Traps outlast an injection only as they would an INT n after MOV SS.
+unfoldable pub VmxGuest-keepsTraps : (g : VmxGuest) → Sem Bool
+VmxGuest-keepsTraps g = do
+  r ← regs
+  let event = Vmcs-injected g.vmcs
+  let software = EventWord-isOneOf event [ softwareInterrupt, softwareException ]
+  if ! g.injecting then pure (VmxGuest-activity g == active || VmxGuest-activity g == halted)
+      else if r.cr4.fred || r.interruptShadow != InterruptShadow.movSs || ! software then pure false
+      else if EventWord-kind event == softwareInterrupt || EventWord-namesTrap event then pure true
+      else anyBool
+
+-- After MOV SS the next instruction makes its own single-step trap. A step held over one that
+-- is not stepped is not modelled.
+unfoldable pub VmxGuest-loadTraps : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-loadTraps g = do
+  r ← regs
+  let pending = if (← VmxGuest-keepsTraps g) then Vmcs.get g.vmcs pendingDebug else 0 # 64
+  stepped ←
+      if g.injecting
+      then showsIf injectedIntSteps (Bits.bit pending PendingDebug-singleStep)
+      else pure (r.interruptShadow != InterruptShadow.movSs)
+  stuckIf (Vmcs-pends g.vmcs PendingDebug-transaction)
+  stuckUnless (
+      ! Bits.bit pending PendingDebug-singleStep
+      || r.interruptShadow != InterruptShadow.movSs
+      || Regs-stepsInstructions r)
+  pure (record g {
+    noted = pending &&& (PendingDebug-hits ||| bitsAt [ PendingDebug-busLock ]);
+    stepTrap = Bits.bit pending PendingDebug-singleStep && stepped;
+    breakTrap = Bits.bit pending PendingDebug-enabled;
+  })
+
+unfoldable pub VmxGuest-failEntry : (g : VmxGuest) (code info : Nat) → Sem Unit
+VmxGuest-failEntry g code info = do
+  let blocked = (← startRegs).nmiBlocked
+  modifyRegs λ r. record r { nmiBlocked = blocked }
+  VmxGuest-loadHost g (
+      Vmcs.setAll g.vmcs [
+        (exitReason, Bits.setBit (Bits.ofNat 64 code) ExitReason-entryFailed true),
+        (exitQualification, Bits.ofNat 64 info),
+      ])
+
+-- Valid parts of the state may be loaded before a check fails.
+unfoldable pub VmxGuest-failGuestState : (g : VmxGuest) (info : Nat) → Sem Unit
+VmxGuest-failGuestState g info = do
+  let v = g.vmcs
+  let loadValid : VmxControl × VmcsRegister-Places → Sem Unit = λ row. do
+    when (← Vmcs-loadable v (← cpu) none [ row ])
+        (Sem.forM (Vmcs-loadPlace v) (Vmcs-select v [ row ]))
+  let apart =
+      List.flatMap (λ row. List.map (λ x. (row.0, [ x ])) row.1) VmcsRegister-outlastingEntry
+  Sem.forM (λ row. whenShown failedEntryLoads (loadValid row)) apart
+  VmxGuest-failEntry g VmxExit.invalidGuest info
+
+-- The pages and lists that the guest's run depends on. SDM 3C 27.11.4 and 32.1.
+unfoldable pub VmxGuest-leaseStructures : (g : VmxGuest) → Sem Unit
+VmxGuest-leaseStructures g = do
+  let v = g.vmcs
+  Sem.forM (λ f. Virt-lease (Bits.toNat (Vmcs.get v f)) pageBytes)
+      (Vmcs-select v [
+        (VmxControl.ioBitmaps, [ ioBitmapA, ioBitmapB ]),
+        (VmxControl.useMsrBitmaps, [ msrBitmaps ]),
+        (VmxControl.eptpSwitching, [ eptpList ]),
+        (VmxControl.shadowing, [ vmreadBitmap, vmwriteBitmap ]),
+      ])
+  when (Vmcs-has v VmxControl.pml) (Virt-openLog (Vmcs.get v pmlAddress) (Vmcs.get v pmlIndex))
+  entries ← Sem.mapM (λ x. Vmcs-msrEntries v x.0 x.1) Vmcs-msrLists
+  Sem.forM (λ x. Virt-lease x 16) (← anyOf [] (List.map (λ x. [ x ]) (List.flatten entries)))
+
+-- Each structure in use, with its size.
+unfoldable pub VmxGuest-structures : (g : VmxGuest) → List (PAddr × Nat)
+VmxGuest-structures g =
+    let v = g.vmcs in
+    let sized : Nat → Nat → Nat × Nat = λ field size. (Bits.toNat (Vmcs.get v field), size) in
+    List.map (λ x. (x, pageBytes))
+      (g.root.region ∷ List.ofOption (Vmcs-shadowVmcs v) ++ List.map (λ x. x.0) g.root.active)
+    ++ List.map (λ x. sized x pageBytes) (Vmcs-select v Vmcs-pages)
+    ++ List.map (λ x. sized x.0 (16 * Bits.toNat (Vmcs.get v x.1))) Vmcs-msrLists
+    ++ Vmcs-select v [
+      (VmxControl.postedInterrupts, [ sized postedDescriptor 64 ]),
+      (VmxControl.ipiVirtualization,
+          [ sized pidPointerTable (8 * Bits.toNat (Vmcs.get v lastPidPointer) + 8) ]),
+    ]
+
+-- What changes as the guest runs, and the APIC-access page, overlap another structure.
+-- SDM 3C 27.11 and 32.4.6.2.
+unfoldable pub VmxGuest-aliased : (g : VmxGuest) → Bool
+VmxGuest-aliased g =
+    let alone : List (Nat × Nat) = Vmcs-select g.vmcs [
+      (VmxControl.tprShadow, [ (virtualApic, pageBytes) ]),
+      (VmxControl.apicAccesses, [ (apicAccess, pageBytes) ]),
+      (VmxControl.pml, [ (pmlAddress, pageBytes) ]),
+      (VmxControl.eptViolationVe, [ (veInformation, pageBytes) ]),
+      (VmxControl.postedInterrupts, [ (postedDescriptor, 64) ]),
+    ] in
+    List.any alone λ x.
+      let start = Bits.toNat (Vmcs.get g.vmcs x.0) in
+      1 <ᵇ List.length
+        (List.filter (λ y. max start y.0 <ᵇ min (start + x.1) (y.0 + y.1)) (VmxGuest-structures g))
+
+-- An exit for the TPR threshold that waits for the end of a shutdown is not modelled.
+-- SDM 3C 29.3.2.5 and 29.7.7.
+unfoldable pub VmxGuest-loadApic : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-loadApic g = do
+  let acts =
+      VmxGuest-delivers g
+      || (Vmcs-has g.vmcs VmxControl.apicAccesses && VmxGuest-activity g != waitForSipi)
+  next ← VmxGuest-changingApic g (if acts then VmxGuest-virtualizeTpr g else pure g)
+  stuckUnless (Option.isNone next.trapExit || VmxGuest-activity g != shutdown)
+  pure next
+
+-- The entry makes a shadow VMCS active. SDM 3C 27.1.
+unfoldable pub VmxGuest-withShadowVmcs : (g : VmxGuest) → Sem VmxRoot
+VmxGuest-withShadowVmcs g = elim (Vmcs-shadowVmcs g.vmcs) [
+  | some a ↦ do pure (VmxRoot-hold g.root a (← VmxRoot-activated g.root a))
+  | none ↦ pure g.root
+]
+
+unfoldable pub VmxGuest-ofRoot : (x : VmxRoot) (a : PAddr) (v : Vmcs) → VmxGuest
+VmxGuest-ofRoot x a v = record {
+  root = x;
+  address = a;
+  vmcs = v;
+  delaysExits = true;
+  exitsEarly = false;
+  noted = 0 # 64;
+  injecting = EventWord-valid (Vmcs-injected v) && ! Vmcs-injectsMonitorTrap v;
+  trapExit = none;
+  lockExit = false;
+  mtfExit = Vmcs-injectsMonitorTrap v;
+  stepTrap = false;
+  breakTrap = false;
+  recognized = false;
+  priority = 0 # 8;
+  apicWrite = none;
+  oneElement = false;
+  pauses = none;
+  deepWait = none;
+  timeout = none;
+}
+
+unfoldable pub VmxGuest-narrowStack : Sem Unit
+VmxGuest-narrowStack = do
+  maybe clearUpperRsp
+  whenShown exitLosesUpperHalves (forgetUpperHalf Gpr.rsp)
+
+-- Not modelled: controls or EFER that went unchecked, a CS that is unusable or 64-bit data, and
+-- events or waits after an enclave was interrupted.
+unfoldable pub VmxGuest-enter : (g : VmxGuest) → Sem Unit
+VmxGuest-enter g = do
+  let v = g.vmcs
+  whenShownIf failedEntryLoads (VmxGuest-delivers g)
+      do VmxGuest-savePpr (← VmxGuest-virtualizePpr g)
+  Sem.forM (VmxGuest-failGuestState g) (List.ofOption (← VmxGuest-guestFailure g))
+  stuckUnless (Vmcs-settingsAllowed v (← cpu) && EntryRules-hold (Vmcs-eferRules v))
+  let quiet =
+      ! EventWord-valid (Vmcs-injected v)
+      && Vmcs.get v pendingDebug == 0 # 64
+      && Vmcs-inState v active
+  stuckUnless (
+      SegmentFields-usable (Vmcs-cs v)
+      && ! (
+          SegmentFields-isWritableData (Vmcs-cs v)
+          && SegmentFields-long (Vmcs-cs v)
+          && Vmcs-has v VmxControl.guest64))
+  stuckUnless (quiet || ! Vmcs-leftEnclave v)
+  let idle =
+      List.any [ VmxControl.enableInvpcid, VmxControl.enableVpid ]
+        λ c. Bits.bit (Vmcs.get v c.field) c.bit
+  stuckIf (← showsIf inactiveControlsAct (idle && ! Vmcs-has v VmxControl.secondary))
+  Virt-misusedIf (VmxGuest-aliased g)
+  Virt-leaveLongModeUnless (Vmcs-has v VmxControl.guest64)
+  modifyRegs (VmxGuest-guestRegs v)
+  checkShortRoot (Regs-paging (← regs))
+  Sem.forM (VmxGuest-loadGuestData v) [ es, ss, ds, fs, gs ]
+  Sem.forM (Vmcs-loadPlace v) (Vmcs-select v VmcsRegister-loadedAtEntry)
+  when (! Regs-in64BitMode (← regs)) VmxGuest-narrowStack
+  VmxGuest-setGuest g
+  Virt-enterSpace (record (Vmcs-space v (← startRegs) (VmxSupport.eptVpid (← cpu).vmx)) {
+    sharesMisses = (← showsIf apicPageMissed (Vmcs-has v VmxControl.apicAccesses));
+  })
+  Sem.forM
+      (λ x.
+        onFault (Vmcs-loadGuestMsr v x.0) λ _. VmxGuest-failEntry g VmxExit.msrLoading (x.1 + 1))
+      (List.zipIdx (← Vmcs-msrEntries v entryMsrLoad entryMsrLoadCount))
+  next ← if Vmcs-has v VmxControl.tprShadow then VmxGuest-loadApic g else pure g
+  VmxGuest-leaseStructures g
+  timer ← VmxGuest-startTimer g
+  writeApic λ a. record a { sipiVector = none; preemptionTimer = timer }
+  prompt ← showsBare exitsIgnoreInterruptShadow
+  VmxGuest-setGuest (record (← VmxGuest-loadTraps next) {
+    root = (← VmxGuest-withShadowVmcs g);
+    vmcs = record v { launched = true };
+    delaysExits = ! prompt;
+    exitsEarly = prompt && CpuModel-has (← cpu) Feature.hypervisor;
+  })
+  Virt-resume (VmxGuest-activity g)

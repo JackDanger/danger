@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Moving numbers between memory and the x87 stack.
+use X86.Arith.Extended
+use X86.Arith.Extended.{Rounded, X87Value, format, indefinite}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{ExactResult}
+use X86.Arith.Ieee.ExactResult.{ratio}
+use X86.Arith.Series
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.Size.{b16, b32, b64}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{laterFaultFirst, stoppedStoreChecked}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{Nat, [], addNat, divNat, eqNat, false, min, if◌then◌else◌, ◌+++◌, ◌/◌, ◌==◌, ◌∷◌}
+use X86.Insn.ReadWrite.{Address-plus, locateMem, readMem, storeInTwo}
+use X86.Insn.X87.Stack.{
+  Rounded-report, beforePush, computeOne, copySt, fullPrecision, storeStops, valueSt, writeSt, x87,
+}
+use X86.Sem.Access.{loadAs, store}
+use X86.Sem.Order.{loadInTurn}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Sem.{Sem, pure, quirk, undefinedResult, void, whenShown, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.State.X87
+use X86.State.X87.{X87Control, st0}
+use X86.Std.List
+use X86.Syntax.Operand.{Address}
+use X86.Syntax.X87Instr.{ShortFormat, StMem, X87Constant, X87Format}
+use X86.Syntax.X87Instr.ShortFormat.{double, int16, int32, single}
+use X86.Syntax.X87Instr.StMem.{mem, reg}
+use X86.Syntax.X87Instr.X87Constant.{fld1, fldl2e, fldl2t, fldlg2, fldln2, fldpi, fldz}
+use X86.Syntax.X87Instr.X87Format.{bcd, extended, int64, short}
+
+-- A ten-byte number is accessed as eight bytes and two, neither promised to be atomic.
+unfoldable pub readTenBytes : (a : Address) → Sem (Bits 80)
+readTenBytes a = do
+  (low, high) ←
+      loadInTurn laterFaultFirst (do loadAs Atomicity.bytewise 64 (← locateMem a 8 read))
+        do loadAs Atomicity.bytewise 16 (← locateMem (Address-plus a 8) 2 read)
+  pure (high +++ low)
+
+-- A stopped store may still fault on its address.
+unfoldable pub writeNumber : {n : Nat} (a : Address) (x : Bits n) → Sem Unit
+writeNumber {n} a x = do
+  if X87.stopped (← x87) storeStops
+      then do
+        whenShown stoppedStoreChecked (void (locateMem a (min 8 (n / 8)) write))
+        whenShownIf stoppedStoreChecked (n == 80) (void (locateMem (Address-plus a 8) 2 write))
+      else if n == 80
+      then do
+        storeInTwo (← quirk Quirk.tenBytesCheckedFirst) a (Bits.zext 64 x) (Bits.slice x 64 16)
+      else do store (← locateMem a (n / 8) write) x
+
+unfoldable pub ShortFormat-read : (a : Address) → ShortFormat → Sem X87Value
+ShortFormat-read a single = do pure (Extended.ofFloat Ieee.single (← readMem b32 a))
+ShortFormat-read a double = do pure (Extended.ofFloat Ieee.double (← readMem b64 a))
+ShortFormat-read a int16 = do pure (Extended.ofSigned (← readMem b16 a))
+ShortFormat-read a int32 = do pure (Extended.ofSigned (← readMem b32 a))
+
+unfoldable pub StMem-value : StMem ShortFormat → Sem X87Value
+StMem-value (reg i) = valueSt i
+StMem-value (mem format a) = ShortFormat-read a format
+
+unfoldable pub readDecimal : (a : Address) → Sem (Bits 80)
+readDecimal a = do
+  x ← readTenBytes a
+  if List.all (Extended.digits x) (◌<ᵇ 10)
+      then computeOne Ieee.exactly (Extended.ofDecimal x)
+      else do pure ((← undefinedResult ChipResult.badDecimal 80) [ Bits.toNat x ])
+
+-- The value a load pushes.
+unfoldable pub StMem-loaded : StMem X87Format → Sem (Bits 80)
+StMem-loaded (reg i) = beforePush indefinite (copySt i)
+StMem-loaded (mem (short format) a) = do
+  computeOne Ieee.exactly (← beforePush X87Value.unsupported (ShortFormat-read a format))
+StMem-loaded (mem extended a) = beforePush indefinite (readTenBytes a)
+StMem-loaded (mem int64 a) =
+    beforePush indefinite do computeOne Ieee.exactly (Extended.ofSigned (← readMem b64 a))
+StMem-loaded (mem bcd a) = beforePush indefinite (readDecimal a)
+
+unfoldable pub X87Constant-exact : X87Constant → ExactResult
+X87Constant-exact fldz = ratio false 0 1
+X87Constant-exact fld1 = ratio false 1 1
+X87Constant-exact fldpi = ratio false Series.pi Series.unit
+X87Constant-exact fldl2t = ratio false Series.ln10 Series.ln2
+X87Constant-exact fldl2e = ratio false Series.unit Series.ln2
+X87Constant-exact fldlg2 = ratio false Series.ln2 Series.ln10
+X87Constant-exact fldln2 = ratio false Series.ln2 Series.unit
+
+-- Rounding a constant reports nothing. SDM 1 8.3.4.
+unfoldable pub X87Constant-value : (c : X87Constant) → Sem (Bits 80)
+X87Constant-value c = do
+  pure (Extended.round (← fullPrecision) [] (Ieee.scale Extended.one 1 (X87Constant-exact c))).value
+
+unfoldable pub writeConverted :
+    {n : Nat} (a : Address) (convert : X87Control → X87Value → Rounded n) → Sem Unit
+writeConverted a convert = do
+  writeNumber a (← Rounded-report (convert (← x87).control (← valueSt st0)))
+
+unfoldable pub X87Format-write : (a : Address) → X87Format → Sem Unit
+X87Format-write a (short single) = writeConverted a (Extended.toFloat Ieee.single)
+X87Format-write a (short double) = writeConverted a (Extended.toFloat Ieee.double)
+X87Format-write a (short int16) = writeConverted a λ c. Extended.toSigned 16 c.mode
+X87Format-write a (short int32) = writeConverted a λ c. Extended.toSigned 32 c.mode
+X87Format-write a int64 = writeConverted a λ c. Extended.toSigned 64 c.mode
+X87Format-write a bcd = writeConverted a λ c. Extended.toDecimal c.mode
+X87Format-write a extended = do writeNumber a (← copySt st0)
+
+unfoldable pub StMem-writeTop :
+    {Format : Type 0} (embed : Format → X87Format) → StMem Format → Sem Unit
+StMem-writeTop embed (reg i) = do writeSt i (← copySt st0)
+StMem-writeTop embed (mem f a) = X87Format-write a (embed f)

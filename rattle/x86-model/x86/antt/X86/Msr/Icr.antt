@@ -1,0 +1,173 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Sending interrupts. A command holds a vector, a delivery mode and a destination.
+-- SDM 3A 13.5.3, 13.6.1 and 13.12.9, APM 2 16.5 and 16.13.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.Choice.{apicCornersFree, initLowered, startupUnordered}
+use X86.Config.Config.{CpuModel-apicId}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, DecidableEq, [], eqBits, false, ofDiscrete, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌==◌,
+  ◌||◌, ◌∷◌,
+}
+use X86.Machine.ApicRules.{Apic-admit, Apic-fail, Apic-request}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Machine.Request.{PlatformReq, Req}
+use X86.Sem.Fault.{gp, gpIf, stuckIf}
+use X86.Sem.Registers.{writeApic}
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, ask, askPlatform, cpu, maybe, pure, quirk, showsBare, stuck, unlessShown,
+  when, whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Apic.{
+  ApicError, ApicSignal, DeliveryMode, DeliveryMode-of, Destination, Destination-includes, Trigger,
+  eqDeliveryMode, legalVector,
+}
+use X86.State.Apic.ApicError.{lowestRefused, sentIllegal}
+use X86.State.Apic.ApicSignal.{fixed, init, nmi, sipi}
+use X86.State.Apic.DeliveryMode.{extInt, fixed, init, lowest, nmi, reserved, sipi, smi}
+use X86.State.Apic.Destination.{all, allBut, cluster, one}
+use X86.State.Apic.Trigger.{edge, level}
+use X86.Std.List
+
+pub data Shorthand : Type 0 where
+  none self allIncludingSelf allExcludingSelf : Shorthand
+
+instance abbrev pub eqShorthand : DecidableEq Shorthand
+eqShorthand = ofDiscrete hlevel
+
+unfoldable pub vector : (v : Bits 64) → Bits 8
+vector v = Bits.slice v 0 8
+
+unfoldable pub logical : (v : Bits 64) → Bool
+logical v = Bits.bit v 11
+
+unfoldable pub asserts : (v : Bits 64) → Bool
+asserts v = Bits.bit v 14
+
+unfoldable pub levelTriggered : (v : Bits 64) → Bool
+levelTriggered v = Bits.bit v 15
+
+unfoldable pub toAll : (v : Bits 64) → Bool
+toAll v = Bits.bit v 19
+
+unfoldable pub target : (v : Bits 64) → Bits 32
+target v = Bits.slice v 32 32
+
+unfoldable pub shorthand : (v : Bits 64) → Shorthand
+shorthand v = match (toAll v) (Bits.bit v 18)
+  where
+    match : Bool → Bool → Shorthand
+    match false false = none
+    match false true = self
+    match true false = allIncludingSelf
+    match true true = allExcludingSelf
+
+unfoldable pub destination : (own : Bits 32) (v : Bits 64) → Destination
+destination own v = elim (shorthand v) [
+  | none ↦
+      if target v == Bits.allOnes 32 then all
+      else if logical v then cluster (target v)
+      else one (target v)
+  | self ↦ one own
+  | allIncludingSelf ↦ all
+  | allExcludingSelf ↦ allBut own
+]
+
+unfoldable pub toSelf : (v : Bits 64) → Bits 64
+toSelf v = Bits.setBit v 18 true
+
+unfoldable pub post : (s : ApicSignal) (d : Destination) → Sem Unit
+post s d = askPlatform (PlatformReq.ipi (record { signal = s; dest = d }))
+
+unfoldable pub report : (e : ApicError) → Sem Unit
+report e = writeApic λ x. Apic-fail x e
+
+-- A level-triggered command usually acts as an edge, or sends nothing if it lowers the level.
+-- Broadcasts and rarer modes may differ.
+unfoldable pub oddLevel : (v : Bits 64) → Sem Bool
+oddLevel v =
+    let broadcast = toAll v || target v == Bits.allOnes 32 in
+    if ! broadcast && List.contains [ fixed, nmi ] (DeliveryMode-of v)
+    then showsBare apicCornersFree
+    else anyBool
+
+-- A request for level triggering is followed or, as Intel documents, ignored.
+unfoldable pub trigger : (v : Bits 64) → Sem Trigger
+trigger v =
+    if levelTriggered v
+    then do pure (if (← oddLevel v) then level else edge)
+    else pure edge
+
+-- A disabled controller may still take its own interrupt. An illegal vector may stay unsent.
+unfoldable pub sendFixed : (v : Bits 64) → Sem Unit
+sendFixed v = do
+  let own = CpuModel-apicId (← cpu)
+  let dest = destination own v
+  t ← trigger v
+  when (Destination-includes own dest && ! (← ask Req.readApic).enabled)
+      (maybe (writeApic λ x. Apic-admit x (vector v) t))
+  if legalVector (vector v)
+      then post (fixed (vector v) t) dest
+      else do report sentIllegal; maybe (post (fixed (vector v) t) dest)
+
+-- The short forms that include the sender are valid only for ordinary interrupts.
+unfoldable pub sendSpecial : (v : Bits 64) (s : ApicSignal) → Sem Unit
+sendSpecial v s = do
+  let own = CpuModel-apicId (← cpu)
+  if shorthand v == none || shorthand v == allExcludingSelf then post s (destination own v) else do
+    maybe gp
+    maybe (post s (one own))
+    when (shorthand v == allIncludingSelf) (maybe (post s (allBut own)))
+
+-- A mode that x2APIC reserves. At most one destination is reached; after a broadcast it may be
+-- the sender.
+unfoldable pub sendToLowest : (v : Bits 64) → Sem Unit
+sendToLowest v = do
+  maybe gp
+  when (! legalVector (vector v)) (maybe (report sentIllegal))
+  chosen ← anyBits 32
+  when (! (← quirk Quirk.amdApic)) (maybe (report lowestRefused))
+  when
+      (shorthand v == allExcludingSelf
+        || Destination-includes chosen (destination (CpuModel-apicId (← cpu)) v))
+      (post (fixed (vector v) (← trigger v)) (one chosen))
+
+-- The vector of INIT must be zero. A startup signal may be lost.
+unfoldable pub sendAs : (v : Bits 64) → DeliveryMode → Sem Unit
+sendAs v fixed = sendFixed v
+sendAs v nmi = sendSpecial v (nmi (vector v))
+sendAs v init = if vector v == 0 # 8 then sendSpecial v init else stuck system
+sendAs v sipi = unlessShown startupUnordered (sendSpecial v (sipi (vector v)))
+sendAs v lowest = sendToLowest v
+sendAs v smi = stuck system
+sendAs v reserved = stuck system
+sendAs v extInt = stuck system
+
+-- Chips compare only the low bits of a target: at least 25 on AMD, and on Intel 15, or 11 of a
+-- cluster's number. Intel reserves the largest ID, so it and its cluster count as wide too.
+-- SDM 3A 13.12.1.3 and 13.12.10.1.
+unfoldable pub wideTarget : (amd : Bool) (v : Bits 64) → Bool
+wideTarget amd v =
+    let first = if amd then 0x2000000 # 32 else if logical v then 0x7FF0000 # 32 else 0x7FFF # 32 in
+    shorthand v == none && target v != Bits.allOnes 32 && ! Bits.ult (target v) first
+
+-- A command to lower a level may send nothing.
+unfoldable pub send : (v : Bits 64) → Sem Unit
+send v = do
+  stuckIf (wideTarget (← quirk Quirk.amdApic) v)
+  if ! levelTriggered v || asserts v then sendAs v (DeliveryMode-of v)
+      else if DeliveryMode-of v == init then whenShown initLowered (sendAs v init)
+      else do when (← oddLevel v) (sendAs v (DeliveryMode-of v))
+
+-- The request is recorded at once. SDM 3A 13.12.11, APM 2 16.15. A disabled controller may
+-- refuse it.
+unfoldable pub sendToSelf : (x : Bits 8) → Sem Unit
+sendToSelf x = do
+  let enabled = (← ask Req.readApic).enabled
+  when (! enabled) do gpIf (← showsBare apicCornersFree)
+  if enabled && legalVector x
+      then writeApic (λ y. Apic-request y x edge)
+      else sendFixed (toSelf (Bits.zext 64 x))

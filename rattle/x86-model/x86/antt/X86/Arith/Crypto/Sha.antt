@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- SHA-1, SHA-256 and SHA-512, FIPS 180-4.
+use X86.Arith.Crypto.Words.{
+  HashState, HashState-abef, HashState-ofRegisters, majority, recurrence, rotateLeft, selectBits,
+  xorRightRotations,
+}
+use X86.Arith.Lanes.{reverseLanes, setLanes, zipLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Nat, [], addBits, addNat, mulNat, ◌#◌, ◌*◌, ◌+++◌, ◌+◌, ◌>>>◌, ◌^^^◌, ◌∷◌}
+use X86.Std.List
+use X86.Syntax.Simd.{ScheduleStep, Sha1Stage, ShaOp}
+use X86.Syntax.Simd.ScheduleStep.{msg1, msg2}
+use X86.Syntax.Simd.Sha1Stage.{first, fourth, second, third}
+use X86.Syntax.Simd.ShaOp.{sha1msg, sha1nexte, sha1rnds4, sha256msg, sha256rnds2}
+
+-- SHA-1. The first word of a register is in the highest lane.
+
+unfoldable pub Sha1Stage-mix : (x y z : Bits 32) → Sha1Stage → Bits 32
+Sha1Stage-mix x y z first = selectBits x y z
+Sha1Stage-mix x y z third = majority x y z
+Sha1Stage-mix x y z second = x ^^^ y ^^^ z
+Sha1Stage-mix x y z fourth = x ^^^ y ^^^ z
+
+unfoldable pub Sha1Stage-constant : Sha1Stage → Bits 32
+Sha1Stage-constant first = 0x5A827999 # 32
+Sha1Stage-constant second = 0x6ED9EBA1 # 32
+Sha1Stage-constant third = 0x8F1BBCDC # 32
+Sha1Stage-constant fourth = 0xCA62C1D6 # 32
+
+pub record Sha1State : Type 0 where
+  pub a : Bits 32
+  pub b : Bits 32
+  pub c : Bits 32
+  pub d : Bits 32
+  pub e : Bits 32
+
+unfoldable pub Sha1-round : (stage : Sha1Stage) (s : Sha1State) (word : Bits 32) → Sha1State
+Sha1-round stage s word = record {
+  a = rotateLeft 5 s.a + Sha1Stage-mix s.b s.c s.d stage + s.e + Sha1Stage-constant stage + word;
+  b = s.a;
+  c = rotateLeft 30 s.b;
+  d = s.c;
+  e = s.d;
+}
+
+-- The variable `e` is already added to the first word.
+unfoldable pub Sha1-fourRounds : (stage : Sha1Stage) (abcd words : Bits 128) → Bits 128
+Sha1-fourRounds stage abcd words =
+    let start : Sha1State = record {
+      a = Bits.lane abcd 32 3;
+      b = Bits.lane abcd 32 2;
+      c = Bits.lane abcd 32 1;
+      d = Bits.lane abcd 32 0;
+      e = 0 # 32;
+    } in
+    let s = List.foldl (Sha1-round stage) start (List.map (Bits.lane words 32) [ 3, 2, 1, 0 ]) in
+    Bits.ofList 128 [ s.d, s.c, s.b, s.a ]
+
+-- Add to the first word the `e` that four rounds from `abcd` leave.
+unfoldable pub Sha1-addNextE : (abcd words : Bits 128) → Bits 128
+Sha1-addNextE abcd words =
+    setLanes words [ (3, Bits.lane words 32 3 + rotateLeft 30 (Bits.lane abcd 32 3)) ]
+
+-- `msg1` combines the words 16 and 14 places back; `msg2` brings in the word 3 places back.
+unfoldable pub Sha1-schedule : (old src : Bits 128) → ScheduleStep → Bits 128
+Sha1-schedule old src msg1 = old ^^^ Bits.slice (old +++ src) 64 128
+Sha1-schedule old src msg2 =
+    let next : Bits 128 → Bits 32 → Bits 32 =
+      λ window x. rotateLeft 1 (x ^^^ Bits.lane window 32 1) in
+    reverseLanes 32 (recurrence next (reverseLanes 32 src) (reverseLanes 32 old))
+
+-- SHA-2. The first message word of a register is in the lowest lane.
+
+-- A variant of SHA-2: the functions that depend on the word size.
+pub record Sha2 (w : Nat) : Type 0 where
+  pub bigSigma0 : Bits w → Bits w
+  pub bigSigma1 : Bits w → Bits w
+  pub smallSigma0 : Bits w → Bits w
+  pub smallSigma1 : Bits w → Bits w
+
+unfoldable pub sha256 : Sha2 32
+sha256 = record {
+  bigSigma0 = xorRightRotations [ 2, 13, 22 ];
+  bigSigma1 = xorRightRotations [ 6, 11, 25 ];
+  smallSigma0 = λ x. xorRightRotations [ 7, 18 ] x ^^^ (x >>> 3);
+  smallSigma1 = λ x. xorRightRotations [ 17, 19 ] x ^^^ (x >>> 10);
+}
+
+unfoldable pub sha512 : Sha2 64
+sha512 = record {
+  bigSigma0 = xorRightRotations [ 28, 34, 39 ];
+  bigSigma1 = xorRightRotations [ 14, 18, 41 ];
+  smallSigma0 = λ x. xorRightRotations [ 1, 8 ] x ^^^ (x >>> 7);
+  smallSigma1 = λ x. xorRightRotations [ 19, 61 ] x ^^^ (x >>> 6);
+}
+
+-- The round constant is already added to `word`.
+unfoldable pub Sha2-round : {w : Nat} (sha : Sha2 w) (s : HashState w) (word : Bits w) → HashState w
+Sha2-round sha s word =
+    let t1 = s.h + sha.bigSigma1 s.e + selectBits s.e s.f s.g + word in
+    let t2 = sha.bigSigma0 s.a + majority s.a s.b s.c in
+    record { a = t1 + t2; b = s.a; c = s.b; d = s.c; e = s.d + t1; f = s.e; g = s.f; h = s.g }
+
+unfoldable pub Sha2-twoRounds :
+    {w : Nat} (sha : Sha2 w) (cdgh abef words : Bits (4 * w)) → Bits (4 * w)
+Sha2-twoRounds {w} sha cdgh abef words =
+    let start = HashState-ofRegisters w abef cdgh in
+    HashState-abef
+      (Sha2-round sha (Sha2-round sha start (Bits.lane words w 0)) (Bits.lane words w 1))
+
+-- `msg1` combines the words 16 and 15 places back; `msg2` brings in the word 2 places back.
+unfoldable pub Sha2-schedule :
+    {w : Nat} (sha : Sha2 w) (old src : Bits (4 * w)) → ScheduleStep → Bits (4 * w)
+Sha2-schedule {w} sha old src msg1 =
+    zipLanes w (λ x y. x + sha.smallSigma0 y) old (Bits.slice (src +++ old) w (4 * w))
+Sha2-schedule {w} sha old src msg2 =
+    recurrence (λ window x. x + sha.smallSigma1 (Bits.lane window w 2)) src old
+
+module _ (old src words : Bits 128) where
+  unfoldable pub ShaOp-apply : ShaOp → Bits 128
+  ShaOp-apply (sha1msg step) = Sha1-schedule old src step
+  ShaOp-apply sha1nexte = Sha1-addNextE old src
+  ShaOp-apply (sha1rnds4 stage) = Sha1-fourRounds stage old src
+  ShaOp-apply (sha256msg step) = Sha2-schedule sha256 old src step
+  ShaOp-apply sha256rnds2 = Sha2-twoRounds sha256 old src words

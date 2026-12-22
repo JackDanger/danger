@@ -1,0 +1,403 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ways in their places.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Deciding use Betters
+from Rattle.flat.specs.Dispatching use CanCheck, IsInserted, MayInsert, head_at, searches_of
+from Rattle.flat.specs.Lemmas.Deciding.Dropping use drops, marked_inside, still_ready
+from Rattle.flat.specs.Lemmas.Deciding.Inserting use
+    IsNamed, earlier_item, last_item, moves_in, tables_agree
+from Rattle.flat.specs.Lemmas.Deciding.Walks use copies_by, idles_by, names_by, passes_by
+from Rattle.flat.specs.Lemmas.Passes.Bridging use gap_shows, is_copy_or_last, widens
+from Rattle.flat.specs.Lemmas.Passes.Bypassing use improves
+from Rattle.flat.specs.Lemmas.Passes.Naming use in_last
+from Rattle.flat.specs.Lemmas.Passes.Picking.Parts use is_part
+from Rattle.flat.specs.Passes.Bypassing use
+    AreDone, AreLocal, AreOwn, Bypasses, Holding, IsBypass, IsHoist, Reruns, cell, is_still, unknown
+from Rattle.flat.specs.Passes.Inserting use MakesRoom, Searches, moved
+from Rattle.flat.specs.Passes.Pruning use may_go
+from Rattle.flat.specs.Pruning use HasDropped, is_marked
+from Rattle.flat.specs.Threading use
+    AreFound, AreFoundBelow, AreMoved, CanVerify, Copies, HasRerun, IsFollowing, IsLatest, IsReadAt,
+    IsRerunning, IsVerified, Names, Repeats, Skips, Takes, last_of, plan_of
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, improve-thread-cells-Cell as Cell,
+    improve-thread-cells-Known as Known, improve-thread-lives-Lives as Lives,
+    improve-thread-plan-Search as Search, improve-thread-walk-Walk as Walk
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside, listed_at
+from Rattle.flat_ir.specs.Program use IsShaped, has_third, kind_at, nothing, op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use eqb, ltb
+from native.List use get_or, get_or-eq_default, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lives
+
+pub finds_next : (b : Builder) (old new : Lives) (first second : List ℕ) (position latest : ℕ)
+    → let op = op_at (program_of b) position in
+      AreFoundBelow b old position
+      → IsReadAt old.last_reads first op.a position
+        × IsReadAt first second op.b position
+        × IsReadAt second new.last_reads (third op) position
+      → new.loops ≡ old.loops ++ [ latest ]
+      → ((earlier : ℕ)
+          → earlier ≤ position
+          → kind_at (program_of b) earlier ≡ Kind.Loop
+          → earlier ≤ latest)
+      → AreFoundBelow b new (position + 1)
+finds_next b old new _ _ position latest so_far ((x, a), (y, b'), (z, c)) loops is_latest = record {
+  sizes = (z ∙ y ∙ x ∙ so_far.sizes.0, rw (loops, length-append) (omega only so_far.sizes.1));
+  reads = λ other index inside reads.
+      by_test (eqb other position)
+        (λ here.
+          let same : other ≡ position = grind_qf only here in
+          grind_qf only (rw same at reads, same, a index, b' index, c index))
+        λ apart.
+          let early : other < position = grind_qf only (apart, inside) in
+          grind_qf only (early, so_far.reads other index early reads, a index, b' index, c index);
+  are_early = λ index. grind_qf only (so_far.are_early index, a index, b' index, c index);
+  loops = λ other earlier (before, inside) kind.
+      by_test (eqb other position)
+        (λ here.
+          let same : other ≡ length old.loops = grind_qf only (here, so_far.sizes.1) in
+          rw (loops, same, last_item old.loops latest 0)
+            (is_latest earlier (omega only (before, inside)) kind))
+        λ apart.
+          let early : other < position = grind_qf only (apart, inside) in
+          rw (loops, earlier_item old.loops [ latest ] other 0 (rw so_far.sizes.1 early))
+            (so_far.loops other earlier (before, early) kind);
+}
+
+are_local :
+    (b : Builder) (lives : Lives) → AreFound b lives → AreLocal (program_of b) (last_of lives)
+are_local b lives found = record {
+  reads = λ index position positive reads.
+      by_test (ltb position (length b.ops))
+        (λ inside.
+          grind_qf only (positive, found.reads position index (grind_qf only inside) reads))
+        λ past.
+          let none_there : op_at (program_of b) position ≡ nothing =
+            get_or-eq_default b.ops nothing (grind_qf only past) in
+          absurd (grind_qf only (positive, rw none_there at reads));
+  has_no_loop = λ index position positive within kind.
+      let last = max (get_or lives.last_reads index 0) index in
+      let inside = is_inside (program_of b) position λ never. cc only (never, kind) in
+      let facts : (position ≤ last) × (get_or lives.loops last 0 ≤ index) =
+        grind_qf only (positive, within) in
+      omega only (facts, within,
+        found.loops last position (facts.0, omega only (found.are_early index, inside, within))
+          kind);
+}
+
+-- ## Walks
+
+mod _ (b : Builder) (search : Search) where
+  mod _ (walk : Walk) (latest : IsLatest b search.lives walk) where
+    pub are_own : walk.latest < 2 ^ 32 - 1 → AreOwn (program_of b) (plan_of search) walk.cells
+    are_own known it is_in simple = (latest it is_in simple known).0
+
+    pub are_done : (position : ℕ)
+        → (walk.latest < position) × (position < 2 ^ 32)
+        → AreDone (program_of b) (plan_of search) walk.cells position
+    are_done _ (early, small) =
+        let known : walk.latest < 2 ^ 32 - 1 = omega only (early, small) in
+        (are_own known, λ it is_in simple. omega only (early, (latest it is_in simple known).1))
+
+  mod _ (start : ℕ) (old new : Walk) where
+    pub follows_skip : (has_moved : Bool)
+        → IsFollowing b search start old
+        → Skips b search.plan old new has_moved
+        → IsFollowing b search start new
+    follows_skip true so_far ((rest, _), walks) = record {
+      along = rw rest so_far.along;
+      is_at = walks refl _ _ so_far.along so_far.is_at;
+      latest = rw rest so_far.latest;
+    }
+    follows_skip false so_far ((rest, stays), _) = rw (rest, stays refl) so_far
+
+    pub follows_take : (op : Op)
+        → IsFollowing b search start old
+        → (old.index < (head_at search.plan start).len)
+          × (op ≡ (searches_of search.plan).op start old.index)
+        → Takes b search.plan search.lives old new op
+        → IsFollowing b search start new
+    follows_take _ so_far (inside, is) takes = record {
+      along = rw (takes.same.0, takes.same.1) so_far.along;
+      is_at = takes.passes _ _ so_far.along (inside, sym is) so_far.is_at;
+      latest = takes.latest so_far.latest;
+    }
+
+    pub reruns_next : (first : Holding)
+        → IsRerunning b search start first old
+        → old.position < (head_at search.plan start).value
+        → Repeats b search old new
+        → IsRerunning b search start first new
+    reruns_next _ so_far before repeats = record {
+      along = rw (repeats.same.0, repeats.same.1) so_far.along;
+      place = omega only (so_far.place, repeats.next);
+      is_at =
+          repeats.passes _ _ so_far.along (omega only (so_far.place, before), rw so_far.place)
+            so_far.is_at;
+      are_moved = repeats.are_moved so_far.are_moved;
+      are_quiet = λ position from within.
+          by_test (eqb position old.position)
+            (λ here.
+              let same : position ≡ old.position = grind_qf only here in rw same repeats.is_quiet.0)
+            λ apart. so_far.are_quiet position from (grind_qf only (apart, within, repeats.next.0));
+      are_together = λ position from within.
+          by_test (eqb position (old.position + 1))
+            (λ here.
+              let same : position ≡ old.position + 1 = grind_qf only here in
+              rw same repeats.is_quiet.1)
+            λ apart.
+              so_far.are_together position from (grind_qf only (apart, within, repeats.next.0));
+    }
+
+  mod _ (old : Walk) (op : Op)
+      (is_moved : op ≡ moved (searches_of search.plan) (op_at (program_of b) old.position))
+      (place : old.base + old.index ≡ (searches_of search.plan).shift old.position)
+      (no_gap : (searches_of search.plan).len (old.position + 1) ≡ 0) where
+    one_more : (known : Known) (cells : List Cell)
+        → cells ≡ old.cells ++ [ cell old.position (old.base + old.index) known ]
+        → AreMoved search.plan old
+        → AreMoved search.plan (record old { cells = cells })
+    one_more _ _ same earlier it is_in = elim (in_last (rw same at is_in)) [
+      | inl was ↦ earlier it was
+      | inr last ↦ rw last place
+    ]
+
+    pub repeats_copy :
+        (new : Walk) → Copies b search.plan search.lives old new op → Repeats b search old new
+    repeats_copy new it = record {
+      same = rw it.after (refl, refl);
+      next = rw it.after (refl, refl);
+      is_quiet = (inl it.is_simple, no_gap);
+      are_moved = one_more it.known new.cells (rw it.after);
+      passes = rw (← is_moved) (copies_by b search.plan old search.lives new op it);
+    }
+
+    mod _ (within : (old.start < old.position) × (old.position < length b.ops))
+        (still : is_still (op_at (program_of b) old.position) ≡ true) where
+      pub repeats_nothing :
+          IsShaped (program_of b)
+          → kind_at (program_of b) old.position ≡ Kind.Nothing
+          → (searches_of search.plan).shift 0 ≡ 0
+          → Repeats b search old (record old { index = old.index + 1; position = old.position + 1 })
+      repeats_nothing shaped kind any =
+          let later : 0 < old.position = omega only within in
+          let own = op_at (program_of b) old.position in
+          let bare : (own.a ≡ 0) × (own.b ≡ 0) =
+            grind_qf only (rw kind at (shaped.are_valid old.position later)) in
+          let same : moved (searches_of search.plan) own ≡ own = rw (kind, bare.0, bare.1, any) in
+          let middle = record old { index = old.index + 1 } in
+          record {
+            same = (refl, refl);
+            next = (refl, refl);
+            is_quiet = (inr still, no_gap);
+            are_moved = λ earlier. earlier;
+            passes = λ way first along here earlier.
+                (passes_by b search.plan middle within (inl still)).1 refl way first along
+                  (idles_by b search.plan old _ (later, kind, same) way first along here earlier);
+          }
+
+      pub repeats_name : (new : Walk)
+          → Names b old new old.position op
+          → Repeats b search old (record new { position = new.position + 1 })
+      repeats_name new it = record {
+        same = rw it.2 (refl, refl);
+        next = rw it.2 (refl, refl);
+        is_quiet = (inr still, no_gap);
+        are_moved = one_more unknown new.cells (rw it.2);
+        passes = λ way first along here earlier.
+            (passes_by b search.plan new (rw it.2 within) (inl (rw it.2 still))).1 refl way first
+              (rw it.2 along)
+              (names_by b search.plan old new old.position op it way first along (rw is_moved here)
+                earlier);
+      }
+
+  pub reruns : (start : ℕ) (first : Holding) (walk : Walk) (Then : List Cell → Type 0)
+      → HasRerun b search start first walk (head_at search.plan start).value
+      → Then walk.cells
+      → Reruns (program_of b) (plan_of search) start first Then
+  reruns _ _ walk _ (it, place) then =
+      (walk.index, walk.cells, _, it.place ∙ place, rw place at it.is_at, it.are_moved, then)
+
+-- ## The builder
+
+mod _ (old middle : Builder) (search : Search) (can : CanVerify old search)
+    (verified : IsVerified old search)
+    (dropped : HasDropped old middle search.are_dropped (length old.ops)) where
+  abbrev all : Searches
+  all = searches_of search.plan
+
+  kinds : (position : ℕ)
+      → position < length old.ops
+      → is_marked search.are_dropped position ≡ true
+      → may_go (kind_at (program_of old) position) ≡ true
+  kinds position inside is = rw ((verified.are_right position inside).is_marked.1 is).0 refl
+
+  none_past : (position : ℕ) → length old.ops ≤ position → all.len position ≡ 0
+  none_past position past = rw (get_or-eq_default search.plan.heads _ (rw can.0.tables.1 past))
+
+  is_inside_if : (start : ℕ) → 0 < all.len start → start < length old.ops
+  is_inside_if start some_ops =
+      by_test (ltb start (length old.ops)) (λ inside. grind_qf only inside)
+        λ past. absurd (omega only (some_ops, none_past start (grind_qf only past)))
+
+  room : MakesRoom all
+  room = (verified.sizes.0,
+      λ position.
+        by_test (ltb position (length old.ops))
+          (λ inside. (verified.are_right position (grind_qf only inside)).room)
+          λ past.
+            grind_qf only (past, can.0.tables.1, none_past (suc position) (grind_qf only past)))
+
+  can_check : CanCheck middle search.plan
+  can_check = record {
+    is_ready = still_ready old middle search.are_dropped can.3 dropped kinds can.0.is_ready;
+    tables = rw dropped.size can.0.tables;
+    labels = rw dropped.rest can.0.labels;
+  }
+
+  pub may_insert : MayInsert middle search.plan
+  may_insert =
+      (record {
+        is_indexed = can_check.is_ready.2;
+        tables = (can_check.tables.0, can_check.tables.1, verified.sizes.3);
+        room = (room,
+            by_test (eqb (all.len 0) 0) (λ none. grind_qf only none)
+              λ other.
+                let some_ops : 0 < all.len 0 = grind_qf only other in
+                let gap = ((verified.are_right 0 (is_inside_if 0 some_ops)).is_way some_ops).0 in
+                absurd (omega only (gap.room.0, some_ops, room.0)));
+        fit = λ start.
+            by_test (eqb (all.len start) 0) (λ none. inr (grind_qf only none))
+              λ other.
+                let some_ops : 0 < all.len start = grind_qf only other in
+                inl
+                  ((verified.are_right start (is_inside_if start some_ops)).is_way
+                    some_ops).0.fits.0;
+      },
+        rw dropped.rest verified.sizes.2)
+
+  inside_is_early :
+      (position : ℕ) → is_marked search.are_inside position ≡ true → position < length old.ops
+  inside_is_early position is =
+      by_test (ltb position (length old.ops)) (λ inside. grind_qf only inside)
+        λ past.
+          by_test (eqb position (length old.ops))
+            (λ here.
+              let same : position ≡ length old.ops = grind_qf only here in
+              absurd (cc only (rw same at is, verified.ends_outside)))
+            λ other.
+              let late : length search.are_inside ≤ position = grind_qf only (past, other, can.2) in
+              absurd (cc only (is, get_or-eq_default search.are_inside false late))
+
+  mod _ (new : Builder) (it : IsInserted middle new search.plan) where
+    fits : all.shift (length middle.ops) < 2 ^ 31
+    fits = rw dropped.size verified.sizes.1
+
+    abbrev bypasses : Bypasses (program_of old) (program_of new)
+    bypasses =
+        let own = moves_in middle new search.plan can_check may_insert fits it in
+        record {
+          plan = plan_of search;
+          middle = program_of middle;
+          drops = drops old middle search.are_dropped can.3 dropped kinds;
+          same_drops = refl;
+          room = own.room;
+          header = own.header;
+          floats = own.floats;
+          size = own.size;
+          outside = own.outside;
+          inside = own.inside;
+          labels_are_old = own.labels_are_old;
+          gaps = λ start some_ops.
+              elim ((verified.are_right start (is_inside_if start some_ops)).is_way some_ops).1 [
+                | inl bypass ↦ inl bypass
+                | inr (inl hoist) ↦ inr (inl hoist)
+                | inr (inr picked) ↦ inr (inr picked.0)
+              ];
+          are_local = are_local old search.lives can.1;
+          only_branches = λ position is.
+              let inside =
+                marked_inside old middle search.are_dropped can.3 dropped kinds position is in
+              (verified.are_right position inside).is_marked.1 is;
+          entered = λ position is.
+              let next : position + 1 ≡ suc position = omega only in
+              let inside : position < length old.ops =
+                omega only (inside_is_early (suc position) is) in
+              (verified.are_right position inside).is_marked.2 (rw next is);
+          has_no_label = λ position is.
+              let inside = inside_is_early position is in
+              let (later, other, also) = (verified.are_right position inside).is_marked.0 is in
+              (later, inside, (other, also));
+        }
+
+    copy_is_named : (start index : ℕ)
+        → index < all.len start
+        → IsBypass (program_of old) (plan_of search) start
+          ⊎ IsHoist (program_of old) (plan_of search) start
+        → IsNamed old search.plan start index
+    copy_is_named start index inside way =
+        let shaped = can.0.is_ready.0 in
+        let some_ops : 0 < all.len start = omega only inside in
+        let later = (gap_shows shaped bypasses start some_ops).is_later.1 in
+        elim (is_copy_or_last shaped bypasses start index inside way) [
+          | inl plain ↦
+              let (a, b, _) = plain.is_fine.operands (omega only later) in
+              let source = plain.source in
+              by_test (ltb source (length old.ops))
+                (λ within.
+                  let (names, reads) =
+                    can.0.is_ready.2.0.operands source _
+                      (listed_at (program_of old) source (grind_qf only within)) in
+                  ((a.0, b.0,
+                      rw plain.is_copy (grind_qf only (names.2, rw plain.is_copy at plain.kind.2))),
+                    rw plain.is_copy reads))
+                λ past.
+                  let none_there : op_at (program_of old) source ≡ nothing =
+                    get_or-eq_default old.ops nothing (grind_qf only past) in
+                  ((a.0, b.0, rw (plain.is_copy, none_there) (omega only)),
+                    rw (plain.is_copy, none_there) (omega only))
+          | inr (last, bare, kind) ↦
+              let gap =
+                ((verified.are_right start (is_inside_if start some_ops)).is_way some_ops).0 in
+              let named = rw (← last, can.0.labels.1) at gap.names in
+              elim kind [
+                | inl is ↦ rw is (omega only (bare, later, named), omega only)
+                | inr is ↦ rw is (omega only (bare, later, named), omega only)
+              ]
+        ]
+
+    is_named : (start index : ℕ) → index < all.len start → IsNamed old search.plan start index
+    is_named start index inside =
+        let some_ops : 0 < all.len start = omega only inside in
+        elim ((verified.are_right start (is_inside_if start some_ops)).is_way some_ops).1 [
+          | inl bypass ↦ copy_is_named start index inside (inl bypass)
+          | inr (inl hoist) ↦ copy_is_named start index inside (inr hoist)
+          | inr (inr ((pick, _), named)) ↦
+              let shows = gap_shows can.0.is_ready.0 bypasses start some_ops in
+              let (fine, (_, frame, _), _) = is_part can.0.is_ready.0 pick shows index inside in
+              let (a, b, c) = fine.operands (omega only shows.is_later.1) in
+              let (thing, reads) = named index inside in
+              ((a.0, b.0,
+                  by_test (has_third (all.op start index).kind) (λ has. grind_qf only (has, c.0))
+                    λ other. grind_qf only (other, thing other)),
+                reads)
+        ]
+
+    pub threads : Betters old new
+    threads =
+        let (counted, indexed, unlinked) =
+          tables_agree middle new search.plan can_check may_insert fits it
+            (widens can.0.is_ready.0 bypasses)
+            λ start index inside. rw dropped.rest (is_named start index inside) in
+        (improves can.0.is_ready.0 bypasses, counted, indexed, unlinked)

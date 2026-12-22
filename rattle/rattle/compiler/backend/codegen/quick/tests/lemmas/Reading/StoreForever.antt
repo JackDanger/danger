@@ -1,0 +1,318 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `storing_forever` follows `store_forever`.
+
+from Prim.Native.Nat use ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.flat_ir.specs.Meaning use State, meaning, word_for
+from Rattle.flat_ir.specs.Program use Placement, find_target, parameter_keys
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_rules.specs.Lemmas.Accesses use agrees_after_store, may_write
+from Rattle.flat_rules.specs.Lemmas.Entry use GoesFromEntry, HasEntered, code_is_read
+from Rattle.flat_rules.specs.Lemmas.Idling use by_prologue, by_turning, still_agrees, still_laid_out
+from Rattle.flat_rules.specs.Lemmas.Steps use
+    address_is, arrived, at_constant, at_incoming, at_jump, at_loop, at_store, by_running, in_loop,
+    number_came, runs
+from Rattle.flat_rules.specs.Running use IsRunning, Steps, reading
+from Rattle.flat_stages.specs.Stages use ReadsCode
+from Rattle.flat_tests.specs.Lemmas.Reading.Plain use
+    came_stands, has_signature, incoming_value, is_plain, is_pointer, is_u64, pointer_in_word,
+    stores
+from Rattle.flat_tests.specs.Lemmas.Settling use came
+use Rattle.flat_tests.specs.Samples
+from Rattle.flat_tests.specs.Samples use any_word, store_forever, storing_forever
+from Rattle.o3_interface.specs.Boundary use entry_words
+from Rattle.o3_interface.specs.Lowered use MirState, Points, held_at, mir_of
+from Rattle.o3_refinement_tests.specs.Lemmas.SubtractLowered use plain
+from Rattle.o3_rules.specs.Lemmas.Function.Functions use whole_body
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use HasStored, by_store
+from Rattle.o3_rules.specs.Lemmas.Machine.Entering use IsTyped
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Describes, Goes, IsLaidOut, Public, setting
+from Rattle.o3_tracking.specs.Tracks use Tracks, either, no_points
+from Rattle.o3_tracking.specs.Words use AreArguments, Received
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use after_arguments, in_word, none_taken
+from Rattle.x64_refinement.specs.Lemmas.Activation use Host
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, have_types, performs
+from RattleDenotation.Denotation use
+    Flow, after_iteration, and_then, normally, or_fault, prologue, returned_value, run_body
+from RattleDenotation.Expressions use Locals, store_action
+from RattleDenotation.Operations use Builtin, Call, Op, on_memory
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Proofs.Frame use no_slots, stays_public
+from RattleFunction.Proofs.Moves use may_follow_shared, public_is_shared
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use digits
+use RattleLanguage.MemoryOp
+from RattleLanguage.Syntax use Body, Ty, copy, deref, skip, store, u64, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value, fits, int, no_provenance, ptr, to_bits, unit
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, iterate, node, pure, step, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ## The function
+
+abbrev types : List Ty
+types = [ Ty.raw_pointer, Ty.int u64 ]
+
+abbrev round : Body
+round = store (deref (copy 0) (Ty.int u64)) (copy 1) ⨾ skip
+
+has_arguments : (context : Context) (arguments : List Value)
+    → have_types context arguments types ≡ true
+    → (pointer : Pointer) × (n : ℤ) × (arguments ≡ [ ptr pointer, int u64 n ]) × (fits u64 n ≡ true)
+has_arguments context [ first, second ] are_typed =
+    let (pointer, is_first) = is_pointer context first (grind_qf only are_typed) in
+    let (n, is_second, small) = is_u64 context second (grind_qf only are_typed) in
+    (pointer, n, λ i. [ is_first i, is_second i ], small)
+has_arguments _ [] never = absurd (cc only never)
+has_arguments _ [ _ ] never = absurd (grind_qf only never)
+has_arguments _ (_ ∷ _ ∷ _ ∷ _) never = absurd (grind_qf only never)
+
+mod _ (declarations : Declarations) (pointer : Pointer) (n : ℤ) where
+  abbrev locals : Locals
+  locals = get_elem? [ ptr pointer, int u64 n ]
+
+  abbrev turn : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn current =
+      run_body (plain declarations) types round current >>= λ flow. pure (after_iteration flow)
+
+  abbrev after_loop : Flow → Computation
+  after_loop flow = and_then (run_body (plain declarations) types skip) flow >>= λ last.
+      or_fault (returned_value (plain declarations) (Ty.int u64) last)
+
+  abbrev looping : Computation
+  looping = iterate turn locals >>= after_loop
+
+  abbrev storing : Builtin
+  storing = on_memory (MemoryOp.store pointer 8 8 (digits (to_bits u64 n) no_provenance))
+
+  starts_loop : whole_body (plain declarations) store_forever locals ≡ looping
+  starts_loop = bind_assoc _ _ _
+
+  stores_each_time :
+      declarations.target ≡ x86_64
+      → fits u64 n ≡ true
+      → looping ≡ node (op (inl storing) λ _. step looping)
+  stores_each_time is_for_x86 small =
+      let context = plain declarations in
+      let acts : store_action context locals (deref (copy 0) (Ty.int u64)) (copy 1) 0
+          ≡ performs storing λ _. some unit =
+        rw (is_for_x86, small) in
+      let next = λ (outcome : Locals ⊎ Flow). again turn outcome >>= after_loop in
+      let ends = λ (flow : Flow). pure (after_iteration flow) >>= next in
+      ap (λ t. t >>= after_loop) (iterate_unfold turn locals)
+      ∙ bind_assoc (turn locals) (again turn) after_loop
+      ∙ bind_assoc (run_body context types round locals) (λ flow. pure (after_iteration flow)) next
+      ∙ bind_assoc _ (and_then (run_body context types skip)) ends
+      ∙ stores context types locals (deref (copy 0) (Ty.int u64)) (copy 1) storing
+          (λ flow. and_then (run_body context types skip) flow >>= ends) refl acts
+      ∙ ap (λ t. node (op (inl storing) λ _. t))
+          (pure-bind (normally locals) ends
+            ∙ pure-bind (after_iteration (normally locals)) next
+            ∙ step-bind (iterate turn locals) after_loop)
+
+-- ## The program
+
+mod _ (call : Activation) (placement : Placement)
+    (running : IsRunning call storing_forever placement) (pointer : Pointer) (n : ℤ)
+    (is_word : pointer.address < 2 ^ 64) (small : fits u64 n ≡ true) where
+  abbrev this : Activation
+  this = reading call storing_forever placement
+
+  abbrev tree : Computation
+  tree = looping (setting call).program.declarations pointer n
+
+  record AtHead (now : MirState) : Type 0 where
+    is_looping : now.thread ≡ resumed tree call.site.callers
+    is_laid_out : IsLaidOut this no_slots now
+    is_public : Public this now pointer.provenance
+
+  record IsLooping (now : MirState) (s : State) (bytes : Bytes) : Type 0 where
+    position : s.position ≡ 3
+    outgoing : s.outgoing ≡ []
+    sent : s.sent ≡ none
+    first : s.values 1 ≡ some (came pointer.address)
+    second : s.values 2 ≡ some (came (to_bits u64 n))
+    agrees : Agrees this now bytes
+
+  abbrev head : Points (meaning storing_forever placement)
+  head = record { At = AtHead; Related = λ {now} _. IsLooping now }
+
+  goes_round : {now later : MirState} {thread : Thread}
+      → HasStored this no_slots now pointer 8 (digits (to_bits u64 n) no_provenance) thread later
+      → (s : State) (bytes : Bytes) → IsLooping now s bytes
+      → Steps call.frame storing_forever placement
+          (held_at call.frame later)
+          (IsLooping later)
+          s bytes
+  goes_round {now} stored s bytes it =
+      let inside = in_loop storing_forever placement s in
+      let word = came (to_bits u64 n) in
+      at_loop running (Samples.op Kind.Loop 0 0 0 0 0)
+        (record { has_op = rw it.position; may_run = rw it.outgoing }) refl
+        (runs running (
+          at_store running (Samples.op Kind.Store 0 1 0 2 0)
+            (record { has_op = rw it.position; may_run = rw it.outgoing }) it.sent pointer.address
+            word refl refl
+            (address_is storing_forever placement inside (Samples.op Kind.Store 0 1 0 2 0)
+                pointer.address refl refl
+                (number_came storing_forever placement inside 1 _ refl (rw it.position it.first)
+                  is_word)
+              ∙ ap some (omega only is_word))
+            (rw it.position it.second) (may_write this storing_forever placement stored)
+            λ is_plain fill. runs running (
+              at_jump running (Samples.op Kind.Jump 0 0 0 0 0)
+                (record { has_op = rw it.position; may_run = rw it.outgoing }) 3 refl
+                (rw it.position unfold find_target in refl)
+                (arrived running (record {
+                  position = refl;
+                  outgoing = it.outgoing;
+                  sent = it.sent;
+                  first = rw it.position it.first;
+                  second = rw it.position it.second;
+                  agrees =
+                      agrees_after_store this (λ _. none) stored word fill bytes it.agrees
+                        (came_stands this (λ _. none) now _ no_provenance tt) is_plain;
+                })))))
+
+  turns : (now : MirState)
+      → AtHead now
+      → Goes this (either (no_points this.mid) head) false false now (IsLooping now)
+  turns now point =
+      let declarations = (setting call).program.declarations in
+      let o = storing declarations pointer n in
+      by_store this pointer 8 8 _ (λ _. step tree) call.site.callers
+        (point.is_looping
+          ∙ ap (λ t. resumed t call.site.callers)
+              (stores_each_time declarations pointer n call.scene.host.is_linked.is_for_x86 small)
+          ∙ ap (λ it. at_node it call.site.callers) (root-node _))
+        point.is_laid_out
+        (let shared = public_is_shared (Describes this now) now.memory pointer point.is_public in
+          (may_follow_shared (setting this) now.memory pointer shared, λ _. shared))
+        λ later stored. by_running running (IsLooping later) (goes_round stored) (
+          by_turning this tree call.site.callers stored.is_laid_out stored.goes_on λ last idled.
+            Tracks.arrives
+              (inr (record {
+                is_looping = idled.thread;
+                is_laid_out =
+                    still_laid_out this later last idled.memory idled.tables stored.is_laid_out;
+                is_public =
+                    rw (idled.memory, idled.tables, stored.tables)
+                      (stays_public (Describes this now) stored.grows _ point.is_public);
+              }))
+              λ _ _ it. record {
+                position = it.position;
+                outgoing = it.outgoing;
+                sent = it.sent;
+                first = it.first;
+                second = it.second;
+                agrees = still_agrees this later last idled.memory idled.tables it.agrees;
+              })
+
+  enters : (bytes : Bytes)
+      → HasEntered call store_forever storing_forever placement bytes
+      → call.site.arguments ≡ [ ptr pointer, int u64 n ]
+      → word_for (parameter_keys 0) (entry_words call.frame) 7 ≡ some pointer.address
+      → word_for (parameter_keys 0) (entry_words call.frame) 6 ≡ some (to_bits u64 n)
+      → Public this (mir_of call.scene call.start) pointer.provenance
+      → GoesFromEntry call store_forever storing_forever placement bytes
+  enters bytes entered same_arguments first second is_public =
+      let declarations = (setting call).program.declarations in
+      let start = mir_of call.scene call.start in
+      let begun = entered.has_begun in
+      let runs_loop : whole_body entered.typed.context store_forever (get_elem? call.site.arguments)
+          ≡ tree =
+        rw
+          (← is_plain declarations types [] store_forever.body _ entered.typed.context
+              entered.typed.has_context,
+            same_arguments)
+          (starts_loop declarations pointer n) in
+      by_prologue this tree call.site.callers begun.is_laid_out store_forever
+        (entered.is_waiting
+          ∙ ap (λ t. resumed (prologue store_forever t) call.site.callers) runs_loop)
+        λ later idled.
+          by_running running (IsLooping later)
+            (λ _ _ (junk, is_first, same).
+              rw (is_first, same)
+                (at_constant running any_word (record { has_op = refl; may_run = refl }) refl
+                  (runs running (
+                    at_incoming running (Samples.op Kind.Incoming 7 0 0 0 0)
+                      (record { has_op = refl; may_run = refl }) _ refl refl first
+                      (runs running (
+                        at_incoming running (Samples.op Kind.Incoming 6 0 0 0 0)
+                          (record { has_op = refl; may_run = refl }) _ refl refl second
+                          (arrived running (record {
+                            position = refl;
+                            outgoing = refl;
+                            sent = refl;
+                            first = refl;
+                            second = refl;
+                            agrees =
+                                still_agrees this start later idled.memory idled.tables
+                                  begun.agrees;
+                          }))))))))
+            (Tracks.by_loop head
+              (record {
+                is_looping = idled.thread;
+                is_laid_out =
+                    still_laid_out this start later idled.memory idled.tables begun.is_laid_out;
+                is_public = rw (idled.memory, idled.tables) is_public;
+              })
+              (λ _ _ it. it) turns)
+
+are_in_words : {linked : Linked} (host : Host linked) (site : CallSite) (pointer : Pointer) (n : ℤ)
+    → IsTyped host.setting.program.declarations store_forever site
+    → site.way ≡ 0
+    → site.arguments ≡ [ ptr pointer, int u64 n ]
+    → (signature_in host.linking host.setting (routine_of site) site.arguments).parameters
+      ≡ [ in_word, in_word ]
+are_in_words host site _ _ typed is_direct same =
+    rw (has_signature host.linking host.setting site types [] store_forever.body typed is_direct,
+        same)
+      (ap (λ first. [ first, in_word ])
+        (pointer_in_word host.setting.program.declarations host.is_linked.is_for_x86))
+
+pub is_read : (declarations : Declarations) → ReadsCode declarations store_forever storing_forever
+is_read declarations =
+    code_is_read declarations store_forever storing_forever
+      (λ _ host site _ is_direct.
+        (λ context found. rw (← is_plain _ types [] store_forever.body _ context found),
+          λ typed.
+            let (pointer, n, same, _) =
+              has_arguments typed.context site.arguments typed.are_typed in
+            ap (λ passings. (after_arguments passings none_taken).stack)
+              (sym (are_in_words host site pointer n typed is_direct same))))
+      λ call placement bytes _ entered.
+        let this = reading call storing_forever placement in
+        let start = mir_of call.scene call.start in
+        let typed = entered.typed in
+        let (pointer, n, same, small) =
+          has_arguments typed.context call.site.arguments typed.are_typed in
+        let passed =
+          subst₂
+            (λ own values.
+              AreArguments this start bytes
+                (Received call.scene.names.parameters (entry_words call.frame)) own values
+                none_taken)
+            (are_in_words call.scene.host call.site pointer n typed entered.is_direct same) same
+            entered.has_begun.passes.has_arguments in
+        let (_, first, (is_word, is_address, is_public)) =
+          incoming_value start bytes 7 (ptr pointer) entered.is_running refl refl passed.0 in
+        let (_, second, (_, is_bits, _)) =
+          incoming_value start bytes 6 (int u64 n) entered.is_running refl refl passed.1.0 in
+        enters call placement entered.is_running pointer n (omega only (is_word, is_address)) small
+          bytes entered same (first ∙ ap some is_address) (second ∙ ap some is_bits) is_public

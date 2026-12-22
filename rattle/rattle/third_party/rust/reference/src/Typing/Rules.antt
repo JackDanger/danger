@@ -1,0 +1,131 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What inference keeps as it goes through a body. `Bodies.infer` has its steps.
+
+from RattleReference.Names.Items use Id, item, members
+from RattleReference.Names.Queries use trait_of
+from RattleReference.Prelude use
+    Action, Bool, List, Option, String, [], attempt, expect, false, find, for_each, get, invalid,
+    map, modify, pure, spells, starting_from, try_map, when, ℕ, if◌then◌else◌, ◌+◌, ◌>>=◌, ◌>>◌,
+    ◌||◌, ◌∷◌
+from RattleReference.Traits use
+    Infer, Inference, ParamEnv, demand, fresh, has_unknown, normalize, resolve, solve_pending, unify
+from RattleReference.Types use
+    Bound, Head, Ty, any_type, fold, function_ty, is_unknown, never, of_hole, of_named,
+    of_projection, parts, same, shape, substitute, tuple_of
+from RattleReference.Typing.Literals use is_unsized
+from RattleReference.Typing.Tree use Expr, Label, type_of
+mod Rules (env : ParamEnv) where
+
+pub record State : Type 0 where
+  pub inference : Inference
+  pub fallbacks : List (Ty × Ty)  -- what an unknown becomes if nothing decides it
+  pub count : ℕ  -- of variables, labels, closures and promoted values
+  pub broken : List Label  -- those that a `break` has named
+  pub diverges : Bool
+  pub promoted : List (ℕ × Expr)
+
+abbrev pub Rule : Type 0 → Type 0
+Rule = Action State
+
+-- What an expression is told of its type before it is checked.
+pub data Expectation : Type 0 where
+  no_expectation : Expectation
+  has_type : Ty → Expectation
+  unsizes_to : Ty → Expectation  -- only a hint, as for the `x` of `&x` where a `&dyn T` is expected
+
+abbrev pub Checker : Type 0
+Checker = Expectation → Rule Expr
+
+abbrev pub expecting : Ty → Expectation
+expecting τ = if is_unsized τ then unsizes_to τ else has_type τ
+
+abbrev pub function_type : (is_unsafe : Bool) (parameters : List Ty) (result : Ty) → Ty
+function_type is_unsafe parameters = function_ty is_unsafe (tuple_of parameters)
+
+abbrev pub sequence : {A : Type 0} → List (Rule A) → Rule (List A)
+sequence rules = try_map rules λ it. it
+
+abbrev pub solver : {A : Type 0} → Infer A → Rule A
+solver action = do
+  (result, later) ← starting_from (← get).inference action
+  modify λ it. record it { inference = later }
+  pure result
+
+abbrev pub unknown : Rule Ty
+unknown = solver (fresh any_type)
+
+abbrev pub equate : Ty → Ty → Rule Unit
+equate σ τ = solver (unify σ τ)
+
+abbrev pub falls_back : (τ default : Ty) → Rule Unit
+falls_back τ default = modify λ it. record it { fallbacks = (τ, default) ∷ it.fallbacks }
+
+-- All that follows about a type so far.
+abbrev pub known : Ty → Rule Ty
+known τ = solver do when (has_unknown (← resolve τ)) (solve_pending env); resolve τ
+
+abbrev pub known_type : Expr → Rule Ty
+known_type value = do
+  τ ← known (type_of value)
+  if is_unknown τ then invalid "a type has to be known here" else pure τ
+
+abbrev pub hinted_type : Expectation → Rule Ty
+hinted_type no_expectation = unknown
+hinted_type (has_type τ) = known τ
+hinted_type (unsizes_to τ) = known τ
+
+-- The type that a block or a branch is coerced to.
+abbrev pub coercion_target : Expectation → Rule Ty
+coercion_target (has_type τ) = known τ
+coercion_target _ = unknown
+
+-- Leaves no trace, even if it succeeds.
+abbrev pub suppose : {A : Type 0} → Rule A → Rule (Option A)
+suppose rule = do (result, _) ← starting_from (← get) (attempt rule); pure result
+
+abbrev pub bounds_of : Id → (arguments : List Ty) → List Bound
+bounds_of id arguments = map (substitute arguments) (item env.items id).generics.bounds
+
+abbrev pub needs : List Bound → Rule Unit
+needs bounds = solver (for_each bounds (demand env))
+
+-- Each hole becomes an unknown, and the bounds of each struct or enum have to hold.
+abbrev pub instantiate : Ty → Rule Ty
+instantiate τ = fold step τ >>= λ it. solver (normalize env it)
+  where
+    step : Head → List (Rule Ty) → Rule Ty
+    step of_hole _ = unknown
+    step top below = do
+      types ← sequence below
+      needs (elim top [ of_named id ↦ bounds_of id types | _ ↦ [] ])
+      pure (shape top types)
+
+abbrev pub associated : (name : String) → Bound → Rule Ty
+associated name bound = do
+  let own = members env.items (trait_of env.items bound).id
+  it ← expect "no such associated type" (find (λ it. spells name it.name) own)
+  needs [ bound ]
+  instantiate (shape (of_projection it.id) (parts bound)) >>= known
+
+abbrev pub new_number : Rule ℕ
+new_number = do modify λ it. record it { count = it.count + 1 }; pure (← get).count
+
+abbrev pub diverges_if : Bool → Rule Unit
+diverges_if always = modify λ it. record it { diverges = it.diverges || always }
+
+-- For code that may not run. It also tells whether that code always diverges.
+abbrev pub maybe_run : {A : Type 0} → Rule A → Rule (A × Bool)
+maybe_run rule = do
+  before ← get
+  modify λ it. record it { diverges = false }
+  result ← rule
+  after ← get
+  modify λ it. record it { diverges = before.diverges }
+  pure (result, after.diverges)
+
+abbrev pub evaluated : Expr → Rule Expr
+evaluated value = do diverges_if (same (← known (type_of value)) never); pure value
+
+abbrev pub inferred : Checker → Rule Expr
+inferred operand = operand no_expectation >>= evaluated

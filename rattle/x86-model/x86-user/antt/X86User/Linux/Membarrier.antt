@@ -1,0 +1,80 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `membarrier`.
+use X86.Init.{
+  Bool, List, Nat, [], divNat, eqNat, false, mulNat, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌/◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86User.Abi.Errno.{EINVAL, EPERM}
+use X86User.Abi.Flags.{
+  MEMBARRIER_CMD_FLAG_CPU, MEMBARRIER_CMD_GET_REGISTRATIONS, MEMBARRIER_CMD_GLOBAL,
+  MEMBARRIER_CMD_GLOBAL_EXPEDITED, MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+  MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+  MEMBARRIER_CMD_QUERY,
+}
+use X86User.Linux.Interface.{Notice}
+use X86User.Linux.Monad.{
+  M, demand, drain, fail, inAnyOrder, modifyState, notify, returnZero, unmodelled, when,
+}
+use X86User.Linux.State
+use X86User.Linux.State.{State}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, request}
+use X86User.Machine.KernelProg.{KernelReq, pure, ◌>>=◌, ◌>>◌}
+
+-- Thread `j` is drained. With `syncCore` it first drops the code it fetched early.
+unfoldable pub membarrierIpi : (syncCore : Bool) (j : Nat) → M Unit
+membarrierIpi syncCore j = do
+  when syncCore (request (KernelReq.flushCode λ _ thread _. thread == j))
+  request (KernelReq.drainOther j)
+
+-- As far as threads can tell, the stores of each reach memory at some time during the call.
+unfoldable pub barrier : (threads : State → List Nat) (syncCore : Bool) → M Unit
+barrier threads syncCore = do
+  drain
+  x ← get
+  inAnyOrder (membarrierIpi syncCore) (threads x) (List.length (threads x))
+
+-- A barrier for the caller's address space. Aimed at `oneCpu`, it may reach no other thread.
+unfoldable pub privateBarrier : (syncCore oneCpu : Bool) → M Unit
+privateBarrier syncCore oneCpu = do
+  when (List.length (State.mmUsers (← get)) != 1 || syncCore)
+      (if oneCpu then drain else barrier (λ y. State.mmUsers y) syncCore)
+
+unfoldable pub expedited : List Nat
+expedited = [ MEMBARRIER_CMD_GLOBAL_EXPEDITED, MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ ]
+
+-- Each command is one bit, and the query lists them. The command that registers for a barrier has
+-- twice its number. `MEMBARRIER_CMD_GLOBAL` orders all processes and needs no registering, but is
+-- missing under `nohzFull`.
+unfoldable pub orderThreads : (kind flags : Nat) → M U64
+orderThreads kind flags = do
+  x ← get
+  let oneCpu = kind == MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ && flags == MEMBARRIER_CMD_FLAG_CPU
+  if flags != 0 && ! oneCpu then fail EINVAL
+      else if kind == MEMBARRIER_CMD_QUERY
+      then (if x.boot.nohzFull then pure (0x3FE # 64) else pure (0x3FF # 64))
+      else if kind == MEMBARRIER_CMD_GLOBAL
+      then (if x.boot.nohzFull
+          then fail EINVAL
+          else returnZero (barrier (λ y. List.flatMap (λ z. z.threads) (State.processes y)) false))
+      else if List.any expedited (λ y. 2 * y == kind)
+      then returnZero (modifyState λ y. record y { barriers = kind / 2 ∷ y.barriers })
+      else if kind == MEMBARRIER_CMD_GLOBAL_EXPEDITED then unmodelled
+      else if List.contains x.barriers kind
+      then returnZero (privateBarrier (kind == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) oneCpu)
+      else do
+        demand (kind != MEMBARRIER_CMD_GET_REGISTRATIONS)
+        fail (if List.contains expedited kind then EPERM else EINVAL)
+
+-- Registering again does nothing.
+unfoldable pub membarrier : (kind flags : Nat) → M U64
+membarrier kind flags = do
+  let global = MEMBARRIER_CMD_GLOBAL_EXPEDITED
+  let again = kind == 2 * global && List.contains (← get).barriers global
+  result ← orderThreads kind flags
+  when (! again && List.contains [ MEMBARRIER_CMD_GLOBAL, 2 * global ] kind)
+      do drain; notify (Notice.barrier kind)
+  pure result

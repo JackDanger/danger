@@ -1,0 +1,739 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the checker knows of one function's types, callees and locals.
+--
+-- A type is a number, and its lifetimes go by position. So the checker never substitutes into a type
+-- or compares two, and `Meaning` can make each stand for any `Name`.
+mod Tables {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleChecker.Operators {𝓁} use same_scalar
+from RattleChecker.Tests use
+    Table, Test, always, equal, find, for_every, is, isn't, nth, passes, ◌&◌
+from RattleDescriptions.Calls use Receiver, as_a_value, in_place
+from RattleDescriptions.Heads use Variance, contravariant, covariant, unvarying
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleOwnership.Values use or_else
+from RattleTyping.Context.Releasing {𝓁} use released
+from RattleTyping.Loans {𝓁} use Key, forever, has_key
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- It ends with the first of its keys. Key 0 is `'static`, and the lifetime parameters follow.
+abbrev pub Region : Type 0
+Region = List Key
+
+abbrev pub both_regions : Region → Region → Region
+both_regions a b = a ++ b
+
+pub record Kind : Type 0 where
+  pub type : ℕ
+  pub regions : List Region
+
+abbrev pub kind : ℕ → List Region → Kind
+kind type regions = record { type = type; regions = regions }
+
+-- A type inside another, or in a signature. Its lifetimes are the outer ones, counting from 1, or 0
+-- for `'static`.
+pub record Scheme : Type 0 where
+  pub type : ℕ
+  pub positions : List ℕ
+
+abbrev pub scheme : ℕ → List ℕ → Scheme
+scheme type positions = record { type = type; positions = positions }
+
+-- The checker can't compute with a const parameter's value, so it goes by the MIR's term.
+pub data Length : Type 0 where
+  fixed_length : ℕ → Length
+  generic_length : (term : ℕ) → Length
+
+abbrev pub same_length : Length → Length → Test
+same_length (fixed_length m) (fixed_length n) = equal m n
+same_length (generic_length m) (generic_length n) = equal m n
+same_length _ _ = is false
+
+-- Its elements are the type's referent.
+pub data Sequence : Type 0 where
+  no_sequence a_shared_slice a_mut_slice : Sequence
+  -- A reference to a `dyn`, which is its referent, has two words as a slice does.
+  a_dyn_reference : (is_mut : Bool) → Sequence
+  -- It has the steps of a `&mut dyn`.
+  a_pinned_dyn : Sequence
+  an_array : Length → Sequence
+
+pub data Pinning : Type 0 where
+  not_pinned an_unpin : Pinning
+  -- A variable of that type has this one while it is pinned.
+  pinned_from : (type : ℕ) → Pinning
+  a_pin_mut : (referent_is_unpin : Bool) → Pinning
+  -- The function reaches this whole, behind a `&pin mut`.
+  behind_a_pin : Pinning
+  -- A struct or an enum that the function goes into while it is pinned. These are its `pin` fields.
+  with_pins : (pins : List (ℕ × ℕ)) → Pinning
+  -- Both that and `pinned_from`.
+  pinned_with : (type : ℕ) (pins : List (ℕ × ℕ)) → Pinning
+
+abbrev pub shows_pins : Pinning → Bool
+shows_pins = elim [ with_pins _ ↦ true | pinned_with _ _ ↦ true | _ ↦ false ]
+
+abbrev pub is_reached_pinned : Pinning → Bool
+is_reached_pinned behind_a_pin = true
+is_reached_pinned how = shows_pins how
+
+abbrev pub pin_fields : Pinning → List (ℕ × ℕ)
+pin_fields = elim [ with_pins pins ↦ pins | pinned_with _ pins ↦ pins | _ ↦ [] ]
+
+abbrev pub is_a_pin_mut : Pinning → Bool
+is_a_pin_mut = elim [ a_pin_mut _ ↦ true | _ ↦ false ]
+
+abbrev pub is_an_unpin : Pinning → Bool
+is_an_unpin = elim [ an_unpin ↦ true | _ ↦ false ]
+
+-- A `&pin mut` is, whatever its referent is.
+abbrev pub is_itself_unpin : Pinning → Bool
+is_itself_unpin = elim [ an_unpin ↦ true | a_pin_mut _ ↦ true | _ ↦ false ]
+
+abbrev pub may_unpin : Pinning → Bool
+may_unpin = elim [ a_pin_mut is_unpin ↦ is_unpin | _ ↦ false ]
+
+abbrev pub is_a_pinned : Pinning → Bool
+is_a_pinned = elim [ pinned_from _ ↦ true | pinned_with _ _ ↦ true | _ ↦ false ]
+
+abbrev pub is_pinned_from : (type : ℕ) → Pinning → Test
+is_pinned_from type (pinned_from its) = equal its type
+is_pinned_from type (pinned_with its _) = equal its type
+is_pinned_from _ _ = is false
+
+pub record TypeInfo : Type 0 where
+  pub mir : Mir.Ty
+  -- A type that the body never names, such as an untouched field's, has no MIR.
+  pub has_mir : Bool
+  pub variances : List Variance
+  -- The positions of the `&mut`s that the function goes behind, in a variable of this type.
+  pub entered : List ℕ
+  pub is_copy : Bool
+  -- A number, `bool` or `()`.
+  pub is_scalar : Bool
+  pub is_char : Bool
+  pub is_mut : Bool
+  pub is_shared : Bool
+  pub sequence : Sequence
+  -- The MIR's term for an array's length, if it has one.
+  pub length_term : Option ℕ
+  pub pinning : Pinning
+  pub referent : Scheme
+  -- Whether the function looks inside it. Otherwise no variants are listed.
+  pub is_opened : Bool
+  pub variants : List (List Scheme)
+  pub has_invariant : Bool
+  -- Each lifetime that is covariant here can lose an atom that never ends. It is empty with no such law.
+  pub elastic_variances : List Variance
+  -- For each of its laws for releasing `&mut`s, the positions of their lifetimes.
+  pub released : List (List ℕ)
+
+abbrev pub is_data : TypeInfo → Bool
+is_data it = not it.is_mut && it.is_opened
+
+abbrev pub opaque_type : Mir.Ty → List Variance → (is_copy : Bool) → TypeInfo
+opaque_type mir variances is_copy = record {
+  mir = mir;
+  has_mir = true;
+  variances = variances;
+  entered = [];
+  is_copy = is_copy;
+  is_scalar = false;
+  is_char = false;
+  is_mut = false;
+  is_shared = false;
+  sequence = no_sequence;
+  length_term = none;
+  pinning = not_pinned;
+  referent = scheme 0 [];
+  is_opened = false;
+  variants = [];
+  has_invariant = false;
+  elastic_variances = [];
+  released = [];
+}
+
+abbrev pub scalar_info : Mir.Ty → TypeInfo
+scalar_info mir = record (opaque_type mir [] true) { is_scalar = true }
+
+abbrev pub char_info : TypeInfo
+char_info = record (opaque_type (Mir.Ty.int Mir.u32) [] true) { is_char = true }
+
+abbrev pub unnamed_type : List Variance → TypeInfo
+unnamed_type variances = record (opaque_type Mir.Ty.unit variances false) { has_mir = false }
+
+abbrev pub mut_type : List Variance → (entered : List ℕ) (referent : Scheme) → TypeInfo
+mut_type variances entered referent = record (opaque_type Mir.non_null variances false) {
+  entered = entered;
+  is_mut = true;
+  referent = referent;
+}
+
+abbrev pub shared_type : List Variance → (referent : Scheme) → TypeInfo
+shared_type variances referent = record (opaque_type Mir.non_null variances true) {
+  is_shared = true;
+  referent = referent;
+}
+
+abbrev pub is_a_slice : (is_mut : Bool) → Sequence → Bool
+is_a_slice is_mut = elim [ a_shared_slice ↦ not is_mut | a_mut_slice ↦ is_mut | _ ↦ false ]
+
+abbrev pub is_a_dyn_reference : (is_mut : Bool) → Sequence → Bool
+is_a_dyn_reference is_mut = elim [
+  | a_dyn_reference its ↦ cond its is_mut (not is_mut)
+  | a_pinned_dyn ↦ is_mut
+  | _ ↦ false
+]
+
+abbrev pub pins_its_dyn : Sequence → Bool
+pins_its_dyn = elim [ a_pinned_dyn ↦ true | _ ↦ false ]
+
+abbrev pub elastic_type : List Variance → TypeInfo → TypeInfo
+elastic_type variances it = record it { elastic_variances = variances }
+
+abbrev pub is_elastic : TypeInfo → Bool
+is_elastic it = ltb 0 (length it.elastic_variances)
+
+abbrev pub sequence_type :
+    Sequence → (element : Scheme) (length_term : Option ℕ) (entered : List ℕ) → TypeInfo → TypeInfo
+sequence_type sequence element term entered it = record it {
+  sequence = sequence;
+  referent = element;
+  length_term = term;
+  entered = entered;
+}
+
+abbrev pub is_an_array : Sequence → Bool
+is_an_array = elim [ an_array _ ↦ true | _ ↦ false ]
+
+abbrev pub element_count : Sequence → Length
+element_count = elim [ an_array count ↦ count | _ ↦ fixed_length 0 ]
+
+abbrev pub pin_mut_info : List Variance → (referent : Scheme) (referent_is_unpin : Bool) → TypeInfo
+pin_mut_info variances referent is_unpin = record (opaque_type Mir.non_null variances false) {
+  pinning = a_pin_mut is_unpin;
+  referent = referent;
+}
+
+abbrev pub with_entered : (positions : List ℕ) → TypeInfo → TypeInfo
+with_entered positions it = record it { entered = positions }
+
+abbrev pub with_pinning : Pinning → TypeInfo → TypeInfo
+with_pinning pinning it = record it { pinning = pinning }
+
+abbrev pub pinned_info : List Variance → (unpinned_type : ℕ) → TypeInfo
+pinned_info variances type = record (unnamed_type variances) { pinning = pinned_from type }
+
+abbrev pub with_releases : List (List ℕ) → TypeInfo → TypeInfo
+with_releases released it = record it { released = released }
+
+abbrev pub data_type :
+    TypeInfo → (entered : List ℕ) → List (List Scheme) → (has_invariant : Bool) → TypeInfo
+data_type it entered variants has_invariant = record it {
+  entered = entered;
+  is_opened = true;
+  variants = variants;
+  has_invariant = has_invariant;
+}
+
+-- A call through a `dyn` first puts the pointer's two words in these scratch locals.
+pub record ObjectCall : Type 0 where
+  pub cursor : ℕ
+  pub table : ℕ
+  -- The part of the table that has the method, or 0 for the table itself.
+  pub part : ℕ
+  pub trait : ℕ
+  pub index : ℕ
+
+-- Making a pointer to a function, a table or a static is checked like a call with no arguments, and a
+-- call through a pointer takes it as its first argument.
+pub data PointerUse : Type 0 where
+  to_function through_pointer to_table : PointerUse
+  through_object : ObjectCall → PointerUse
+  -- The method takes the value out of a box. Then the function `free` is called, into the local `unit`.
+  through_box : ObjectCall → (unit free : ℕ) → PointerUse
+  to_static : Mir.StaticId → PointerUse
+  -- An operator on something besides numbers, such as raw pointers.
+  by_operator : (arity : ℕ) → (List Mir.Operand → Mir.Rvalue) → PointerUse
+  on_vectors : (List Mir.Operand → Mir.VectorOp) → PointerUse
+  -- A raw pointer to what a reference points to, which has this type and its MIR.
+  to_referent : (type : ℕ) → Mir.Ty → PointerUse
+  -- An array of copies of a constant that isn't `Copy`. It goes to this local, of this type and its MIR.
+  to_copies : (local type : ℕ) → Mir.Ty → PointerUse
+  -- Reading an enum's bytes as an integer. The entry names the enum as its one generic argument.
+  to_tag : Mir.IntTy → PointerUse
+
+-- A function at its generic arguments, which leave only lifetimes open.
+pub record CalleeInfo : Type 0 where
+  pub pointer_use : Option PointerUse
+  -- The type of the ghost variable that `call_with` lends it.
+  pub ghost : ℕ
+  -- The type that it comes back with, if that differs.
+  pub ghost_after : Option ℕ
+  -- The positions that are always one of the caller's lifetime parameters.
+  pub fixed : List (ℕ × Key)
+  -- For a drop, the positions that may have ended.
+  pub dangling : List ℕ
+  pub name : Mir.FunctionRef
+  pub receiver : Receiver
+  pub parameters : List Scheme
+  pub result : Scheme
+  -- By position. In each pair, the second outlives the first.
+  pub bounds : List (ℕ × ℕ)
+  -- How its contract joins some of those into one. See `Generics/Meets`.
+  pub merges : List ℕ
+
+abbrev pub callee_info : Mir.FunctionRef → List Scheme → Scheme → List (ℕ × ℕ) → CalleeInfo
+callee_info name parameters result bounds = record {
+  pointer_use = none;
+  name = name;
+  ghost = 0;
+  ghost_after = none;
+  fixed = [];
+  dangling = [];
+  receiver = as_a_value;
+  parameters = parameters;
+  result = result;
+  bounds = bounds;
+  merges = [];
+}
+
+abbrev pub is_by_name : Option PointerUse → Bool
+is_by_name none = true
+is_by_name (some _) = false
+
+abbrev pub pointer_info : PointerUse → Mir.FunctionRef → List Scheme → Scheme → CalleeInfo
+pointer_info how name parameters result = record (callee_info name parameters result []) {
+  pointer_use = some how;
+}
+
+-- A table's entry names any method of its witness.
+abbrev pub witness_term : Mir.FunctionRef → Option ℕ
+witness_term (Mir.method (Mir.known term) _ _ []) = some term
+witness_term _ = none
+
+abbrev pub type_term : Mir.FunctionRef → Option ℕ
+type_term (Mir.function _ [ Mir.known term ]) = some term
+type_term _ = none
+
+abbrev pub tag_code_of : (term : ℕ) → Mir.IntTy → List Mir.Operand → Mir.Rvalue
+tag_code_of term ty = Mir.intrinsic (Mir.transmute (Mir.generic term) (Mir.Ty.int ty))
+
+abbrev pub object_method : (table part trait index : ℕ) → Mir.FunctionRef
+object_method table zero trait index = Mir.method (Mir.from_table (Mir.copy table)) trait index []
+object_method table (suc n) trait index =
+    Mir.method (Mir.table_part (Mir.copy table) (suc n)) trait index []
+
+abbrev pub call_statement :
+    Option PointerUse → (destination : ℕ) → Mir.FunctionRef → List Mir.Operand → Mir.Statement
+call_statement none x name sources = Mir.call x name sources
+call_statement (some to_function) x name _ = Mir.assign x (Mir.function_pointer name)
+call_statement (some (to_static id)) x _ _ = Mir.assign x (Mir.static_pointer id)
+call_statement (some (by_operator _ code)) x _ sources = Mir.assign x (code sources)
+call_statement (some (on_vectors code)) x _ sources = Mir.vector x (code sources)
+call_statement (some (to_referent _ ty)) x _ sources =
+    Mir.assign x (Mir.address_of (Mir.deref (nth (Mir.copy 0) sources 0) ty))
+call_statement (some (to_copies _ _ ty)) x _ sources =
+    Mir.assign x (Mir.intrinsic (Mir.Intrinsic.repeat ty) sources)
+call_statement (some (to_tag ty)) x name sources =
+    Mir.assign x (tag_code_of (or_else 0 (type_term name)) ty sources)
+call_statement (some through_pointer) x name [] = Mir.call x name []
+call_statement (some through_pointer) x _ (pointer ∷ sources) =
+    Mir.call x (Mir.indirect pointer) sources
+call_statement (some to_table) x name _ =
+    Mir.assign x (Mir.table_pointer (or_else 0 (witness_term name)))
+call_statement (some (through_object it)) _ _ sources =
+    Mir.assign it.cursor (Mir.extract (nth (Mir.copy 0) sources 0) 0 0)
+call_statement (some (through_box it _ _)) _ _ sources =
+    Mir.assign it.cursor (Mir.extract (nth (Mir.copy 0) sources 0) 0 0)
+
+abbrev pub by_its_table :
+    ObjectCall → (destination : ℕ) → Mir.Operand → List Mir.Operand → (rest : Mir.Body) → Mir.Body
+by_its_table it x pointer sources rest = Mir.seq (Mir.assign it.table (Mir.extract pointer 0 1)) (
+    Mir.seq
+      (Mir.call x (object_method it.table it.part it.trait it.index) (Mir.copy it.cursor ∷ sources))
+      rest)
+
+abbrev pub free_box : ObjectCall → (unit free : ℕ) → Mir.Statement
+free_box it unit free =
+    Mir.call unit (Mir.function free []) [ Mir.copy it.cursor, Mir.copy it.table ]
+
+-- What follows that statement.
+abbrev pub call_rest :
+    Option PointerUse → (destination : ℕ) → List Mir.Operand → (rest : Mir.Body) → Mir.Body
+call_rest (some (through_object it)) x (pointer ∷ sources) rest =
+    by_its_table it x pointer sources rest
+call_rest (some (through_box it unit free)) x (pointer ∷ sources) rest =
+    by_its_table it x pointer sources (Mir.seq (free_box it unit free) rest)
+call_rest _ _ _ rest = rest
+
+abbrev pub leaves_out : (local : ℕ) → Mir.Operand → Test
+leaves_out x (Mir.copy y) = isn't (eqb y x)
+leaves_out _ (Mir.constant _ _) = always
+
+abbrev pub spares_operands : ObjectCall → List Mir.Operand → Test
+spares_operands it (Mir.copy pointer ∷ sources) =
+    (isn't (eqb pointer it.cursor) & isn't (eqb it.cursor it.table))
+    & for_every (leaves_out it.cursor) sources
+    & for_every (leaves_out it.table) sources
+spares_operands _ _ = is false
+
+abbrev pub has_arity : List Mir.Operand → ℕ → Bool
+has_arity [] zero = true
+has_arity (_ ∷ rest) (suc n) = has_arity rest n
+has_arity _ _ = false
+
+abbrev pub is_well_formed :
+    Option PointerUse → (destination : ℕ) → Mir.FunctionRef → List Mir.Operand → Test
+is_well_formed (some to_table) _ name _ = is (is_some (witness_term name))
+is_well_formed (some (by_operator arity _)) _ _ sources = is (has_arity sources arity)
+is_well_formed (some (to_referent _ _)) _ _ sources = is (has_arity sources 1)
+is_well_formed (some (to_copies local _ _)) x _ sources = is (has_arity sources 1) & equal local x
+is_well_formed (some (to_tag _)) _ name sources =
+    is (is_some (type_term name)) & is (has_arity sources 1)
+is_well_formed (some (through_object it)) _ _ sources = spares_operands it sources
+is_well_formed (some (through_box it unit _)) x _ sources =
+    spares_operands it sources
+    & isn't (eqb unit x)
+    & isn't (eqb it.cursor x)
+    & isn't (eqb it.table x)
+is_well_formed _ _ _ _ = always
+
+abbrev pub returned_ghost : CalleeInfo → ℕ
+returned_ghost it = elim it.ghost_after [ some type ↦ type | none ↦ it.ghost ]
+
+-- It is also called by its name.
+abbrev pub KeepsGhost : (type : ℕ) → CalleeInfo → Type 0
+KeepsGhost type it =
+    ◌≡◌ {A = ℕ × ℕ × Option PointerUse} (type, it.ghost, none)
+      (it.ghost, returned_ghost it, it.pointer_use)
+
+abbrev pub drop_info : Mir.FunctionRef → (dropped unit : Scheme) → CalleeInfo
+drop_info name dropped unit = record (callee_info name [ dropped ] unit []) {
+  receiver = in_place true;
+}
+
+abbrev pub with_bounds : List (ℕ × ℕ) → CalleeInfo → CalleeInfo
+with_bounds bounds it = record it { bounds = bounds }
+
+abbrev pub with_merges : List ℕ → CalleeInfo → CalleeInfo
+with_merges merges it = record it { merges = merges }
+
+abbrev pub takes_pinned : Receiver → Bool
+takes_pinned as_a_value = false
+takes_pinned (in_place may_be_pinned) = may_be_pinned
+
+abbrev pub is_in_place : Receiver → Bool
+is_in_place as_a_value = false
+is_in_place (in_place _) = true
+
+pub data LocalUse : Type 0 where
+  a_value : (type : ℕ) → LocalUse
+  -- Of a variable in memory, or of the place that a statement is on its way to.
+  an_address : LocalUse
+  a_flag : (variable : ℕ) → LocalUse
+  a_scratch : Mir.Ty → LocalUse
+
+abbrev pub is_value_of : (type : ℕ) (is_reference : Bool) → LocalUse → Test
+is_value_of type _ (a_value its) = equal its type
+is_value_of _ is_reference an_address = is is_reference
+is_value_of _ _ _ = is false
+
+abbrev pub is_an_address : LocalUse → Bool
+is_an_address = elim [ an_address ↦ true | _ ↦ false ]
+
+abbrev pub is_a_count : LocalUse → Bool
+is_a_count (a_scratch Mir.usize) = true
+is_a_count _ = false
+
+abbrev pub is_the_unit : Mir.Ty → Bool
+is_the_unit Mir.Ty.unit = true
+is_the_unit _ = false
+
+abbrev pub is_a_flag : LocalUse → Bool
+is_a_flag = elim [ a_flag _ ↦ true | _ ↦ false ]
+
+abbrev pub bool_id : ℕ
+bool_id = 0
+
+-- A variable that a proof by hand takes or gives back. One whose type has no MIR is a ghost: it has no
+-- local, and owns its type's `resource`.
+pub record Slot : Type 0 where
+  -- Of its hypothesis.
+  pub name : String
+  pub variable : ℕ
+  pub is_in_memory : Bool
+  pub is_full : Bool
+  pub scheme : Scheme
+
+abbrev pub a_slot : String → (variable : ℕ) (is_in_memory is_full : Bool) → Scheme → Slot
+a_slot name variable is_in_memory is_full it = record {
+  name = name;
+  variable = variable;
+  is_in_memory = is_in_memory;
+  is_full = is_full;
+  scheme = it;
+}
+
+abbrev pub with_dangling : (positions : List ℕ) → CalleeInfo → CalleeInfo
+with_dangling positions it = record it { dangling = positions }
+
+abbrev pub with_fixed : List (ℕ × Key) → CalleeInfo → CalleeInfo
+with_fixed all it = record it { fixed = all }
+
+abbrev pub taking_in_place : (may_be_pinned : Bool) → CalleeInfo → CalleeInfo
+taking_in_place may_be_pinned it = record it { receiver = in_place may_be_pinned }
+
+abbrev pub ghost_slot : (variable type : ℕ) → Slot
+ghost_slot variable type = a_slot "rest" variable false true (scheme type [])
+
+pub record HandInfo : Type 0 where
+  -- With none, it is an exchange of resources, such as a starred clause asks for.
+  pub code : Option Mir.Statement
+  -- If the statement has no bodies, then more like it may follow.
+  pub following : Option (List Mir.Statement)
+  pub inputs : List Slot
+  pub outputs : List Slot
+  -- The locals of the other variables, and their flags.
+  pub kept : List ℕ
+
+abbrev pub hand_info :
+    Option Mir.Statement → (inputs outputs : List Slot) (kept : List ℕ) → HandInfo
+hand_info code inputs outputs kept = record {
+  code = code;
+  following = none;
+  inputs = inputs;
+  outputs = outputs;
+  kept = kept;
+}
+
+-- A function's own starred clauses are two types of one ghost variable.
+pub record Starring : Type 0 where
+  pub variable : ℕ
+  pub on_entry : ℕ
+  pub on_return : ℕ
+  -- It has the thread's account, so every call and loop may look at it.
+  pub is_debts : Bool
+
+-- What lowering adds to the body of an `async fn`.
+pub record FrameInfo : Type 0 where
+  pub mir : Mir.Ty
+  -- The fields after its state. One that variables share is an enum, with a variant for each.
+  pub slots : List LocalUse
+  pub finished : ℕ
+  -- Any pinned type. Variables 0 and 1 have it, and are always empty.
+  pub argument_type : ℕ
+  -- Scratch locals.
+  pub cursor : ℕ
+  pub tag : ℕ
+  pub unit : ℕ
+
+abbrev pub no_frame : FrameInfo
+no_frame = record {
+  mir = Mir.Ty.unit;
+  slots = [];
+  finished = 0;
+  argument_type = 0;
+  cursor = 0;
+  tag = 0;
+  unit = 0;
+}
+
+abbrev pub one_ghost : (variable type : ℕ) → Starring
+one_ghost x type = record { variable = x; on_entry = type; on_return = type; is_debts = false }
+
+abbrev pub debts_ghost : (variable type : ℕ) → Starring
+debts_ghost x type = record (one_ghost x type) { is_debts = true }
+
+abbrev pub if_debts : Option Starring → Option Starring
+if_debts none = none
+if_debts (some it) = cond it.is_debts (some it) none
+
+pub record Tables : Type 0 where
+  -- The first is `bool`.
+  pub types : List TypeInfo
+  pub callees : List CalleeInfo
+  pub local_count : ℕ
+  pub locals : Table LocalUse
+  pub lifetime_count : ℕ
+  -- Those that may have ended, as a drop that ignores one allows.
+  pub dangling : List Key
+  -- A key from here on is never begun. It stands for a lifetime that has ended, in the type of a
+  -- variable that is still to be dropped.
+  pub first_retired_key : Key
+  -- Those whose lifetimes were begun outside an opening, and are known inside it. None is begun again.
+  pub fixed_keys : List Key
+  -- Between the lifetime parameters' keys, with all that follow from them.
+  pub bounds : List (Key × Key)
+  -- Then the function is proved only for 64-bit pointers.
+  pub has_wide_words : Bool
+  pub result : Kind
+  pub hands : List HandInfo
+  pub starring : Option Starring
+  pub frame : FrameInfo
+  -- Upper bounds on the projections in a path, and on the guards that are out at once.
+  pub longest_path : ℕ
+  pub most_guards : ℕ
+
+abbrev pub region_for : List Region → (position : ℕ) → Region
+region_for _ zero = []
+region_for regions (suc i) = nth [] regions i
+
+abbrev pub applied_to : List Region → Scheme → Kind
+applied_to regions it = kind it.type (map (region_for regions) it.positions)
+
+abbrev pub is_retired : Tables → Region → Bool
+is_retired _ [] = false
+is_retired P (key ∷ rest) =
+    (leb P.first_retired_key key || has_key P.dangling key) || is_retired P rest
+
+abbrev pub not_retired : Tables → List Region → (positions : List ℕ) → List ℕ
+not_retired _ _ [] = []
+not_retired P regions (it ∷ rest) =
+    cond (is_retired P (region_for regions it)) (not_retired P regions rest)
+      (it ∷ not_retired P regions rest)
+
+abbrev pub all_regions : List Region → (positions : List ℕ) → Region
+all_regions _ [] = []
+all_regions regions (position ∷ rest) = region_for regions position ++ all_regions regions rest
+
+abbrev pub same_region : Region → Region → Test
+same_region [] [] = always
+same_region (j ∷ these) (k ∷ those) = equal j k & same_region these those
+same_region _ _ = is false
+
+abbrev pub same_regions : List Region → List Region → Test
+same_regions [] [] = always
+same_regions (a ∷ these) (b ∷ those) = same_region a b & same_regions these those
+same_regions _ _ = is false
+
+abbrev pub same_kind : Kind → Kind → Test
+same_kind a b = equal a.type b.type & same_regions a.regions b.regions
+
+abbrev pub by_a_bound : List (Key × Key) → Region → Key → Bool
+by_a_bound [] _ _ = false
+by_a_bound (it ∷ rest) region key =
+    (eqb it.1 key && has_key region it.0) || by_a_bound rest region key
+
+mod _ (P : Tables) where
+  abbrev pub info : (type : ℕ) → TypeInfo
+  info = nth (opaque_type Mir.Ty.unit [] false) P.types
+
+  abbrev pub callee : ℕ → CalleeInfo
+  callee = nth (callee_info (Mir.function 0 []) [] (scheme 0 []) []) P.callees
+
+  abbrev pub hand : ℕ → HandInfo
+  hand = nth (hand_info none [] [] []) P.hands
+
+  abbrev pub has_a_local : (is_in_memory : Bool) (type : ℕ) → Bool
+  has_a_local is_in_memory type = is_in_memory || (info type).has_mir
+
+  abbrev pub is_pinned : (type : ℕ) → Bool
+  is_pinned type = is_a_pinned (info type).pinning
+
+  abbrev pub is_pinned_as : (unpinned pinned : Kind) → Test
+  is_pinned_as it pinned =
+      is_pinned_from it.type (info pinned.type).pinning & same_regions it.regions pinned.regions
+
+  -- The rules for places reach into such a variable.
+  abbrev pub has_places : (is_in_memory : Bool) (type : ℕ) → Bool
+  has_places is_in_memory type = cond is_in_memory (not (is_pinned type)) (info type).has_mir
+
+  -- It is a `&pin mut` that the function goes behind.
+  abbrev pub projects_pin : (type : ℕ) → Test
+  projects_pin type =
+      let it = info type in
+      (is (is_a_pin_mut it.pinning) & is (is_reached_pinned (info it.referent.type).pinning))
+      & (isn't (is_data it) & isn't it.is_mut)
+      & isn't (is_a_slice true it.sequence)
+      & isn't (is_an_array it.sequence)
+      & isn't (is_a_dyn_reference true it.sequence)
+
+  -- Such a variable is held in a form that has the fields of a pinned struct.
+  abbrev pub is_projected : (is_in_memory : Bool) (type : ℕ) → Bool
+  is_projected true type = is_pinned type && shows_pins (info type).pinning
+  is_projected false type = passes (projects_pin type)
+
+  abbrev pub field_schemes : (type variant : ℕ) → List Scheme
+  field_schemes type variant = nth [] (info type).variants variant
+
+  abbrev pub field_scheme : (type variant index : ℕ) → Scheme
+  field_scheme type variant index = nth (scheme 0 []) (field_schemes type variant) index
+
+  abbrev pub referent_kind : Kind → Kind
+  referent_kind it = applied_to it.regions (info it.type).referent
+
+  -- A variable can be put back together while this is alive.
+  abbrev pub entered_positions : Kind → List ℕ
+  entered_positions it = not_retired P it.regions (info it.type).entered
+
+  abbrev pub entered_region : Kind → Region
+  entered_region it = all_regions it.regions (entered_positions it)
+
+  abbrev pub is_within : (shorter longer : Region) → Test
+  is_within shorter =
+      for_every λ key. is (has_key shorter key || by_a_bound P.bounds (forever ∷ shorter) key)
+
+  abbrev pub varies : List Variance → (from to : ℕ → Region) → Test
+  varies [] _ _ = always
+  varies (how ∷ rest) from to =
+      let this : Test = elim how [
+        | covariant ↦ is_within (to 0) (from 0)
+        | contravariant ↦ is_within (from 0) (to 0)
+        | unvarying ↦ same_region (from 0) (to 0)
+      ] in
+      this & varies rest (λ i. from (suc i)) λ i. to (suc i)
+
+  abbrev pub is_subtype : (from to : Kind) → Test
+  is_subtype from to =
+      equal from.type to.type
+      & varies (info from.type).variances (nth [] from.regions) (nth [] to.regions)
+
+  abbrev pub holds_value : (local type : ℕ) → Test
+  holds_value x type =
+      is (ltb x P.local_count)
+      & is_value_of type
+          ((info type).is_mut || ((info type).is_shared || is_a_pin_mut (info type).pinning))
+          (find P.locals x)
+      & is (info type).has_mir
+
+  abbrev pub is_the_scalar : (type : ℕ) → Mir.Ty → Test
+  is_the_scalar type ty = is (info type).is_scalar & is (same_scalar (info type).mir ty)
+
+  abbrev pub is_the_number : (type : ℕ) (as_char : Bool) → Mir.Ty → Test
+  is_the_number type as_char ty =
+      is (cond as_char (info type).is_char (info type).is_scalar)
+      & is (same_scalar (cond as_char (Mir.Ty.int Mir.u32) (info type).mir) ty)
+
+  -- A `char` is a `u32` in MIR.
+  abbrev pub is_erased_to : (type : ℕ) → Mir.Ty → Test
+  is_erased_to type ty = is_the_number type (info type).is_char ty
+
+  abbrev pub holds_address : (local : ℕ) → Test
+  holds_address x = is (ltb x P.local_count) & is (is_an_address (find P.locals x))
+
+  abbrev pub holds_unit : (local : ℕ) → Test
+  holds_unit x =
+      is (ltb x P.local_count)
+      & is (elim (find P.locals x) [ a_value type ↦ is_the_unit (info type).mir | _ ↦ false ])
+
+  abbrev pub is_flag : (local : ℕ) → Bool
+  is_flag x = is_a_flag (find P.locals x)
+
+  abbrev pub is_flag_of : (variable local : ℕ) → Bool
+  is_flag_of owner x = elim (find P.locals x) [ a_flag its ↦ eqb its owner | _ ↦ false ]
+
+abbrev pub mir_of_local : Tables → LocalUse → Mir.Ty
+mir_of_local P (a_value type) = (info P type).mir
+mir_of_local _ an_address = Mir.non_null
+mir_of_local _ (a_flag _) = Mir.Ty.bool
+mir_of_local _ (a_scratch ty) = ty

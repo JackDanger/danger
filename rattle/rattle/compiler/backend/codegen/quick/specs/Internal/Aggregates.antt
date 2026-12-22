@@ -1,0 +1,482 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions on fields, variants and elements write.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use IsBits
+from Rattle.flat.specs.Internal.Data use
+    AreApart, Finds, Goes, Holds, IsFit, IsFree, IsMade, IsNumber, IsThere, IsUnder, IsWhole,
+    IsWord, KeepsLists, Lowers, NoVariable, Points, Runs, Spells, Writes, WritesAiming, code_of,
+    made_of
+from Rattle.flat.specs.Internal.Fine use AreFine, IsSide, Makes
+from Rattle.flat.specs.Internal.Types use CanTest, IsType, is_float, is_scalar
+from Rattle.flat.specs.Open use Reaches, count
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer,
+    data-Type as Kept
+from Rattle.flat_ir.specs.Meaning use word
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use Program, is_jump_to, op_at
+from Rattle.flat_ir.specs.Words use Word, digit
+from Rattle.flat_rules.specs.Holding use Stands
+from Rattle.flat_rules.specs.Reading.Data use IsExtended, sign, zeros
+from Rattle.flat_rules.specs.Reading.Known use Run, start_of, this
+from Rattle.flat_rules.specs.Reading.Moving use Allowed, Facts, Moves, behind, nothing
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Shape use offsets_in, tags_in
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.limits.specs.TheConstants use MAX_FIXED_VALUE_BYTES
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_tracking.specs.Activation as Shared
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.x64_refinement.specs.Convention use padded
+use Rattle.x64_refinement.specs.Internal.Place
+from RattleLanguage.Bytes use Bytes, digits, from_offset, read_digits
+from RattleLanguage.Layout.Shapes use index_of_tag
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use no_provenance, uninit
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Parts
+
+-- Only memory has memory in it.
+abbrev pub Nests : (part whole : Kept) → Type 0
+Nests part whole = part.form ≡ Form.Memory → whole.form ≡ Form.Memory
+
+mod _ (it : Run) (now : MirState) where
+  -- Of a whole in memory, only the part has to be there.
+  abbrev pub HasPart : Lowerer → (whole : Datum) (address offset size : ℕ) → Bytes → Facts
+  HasPart l whole address offset size image regs bytes =
+      ((whole.ty.form ≡ Form.Memory)
+        × (¬ (whole.at ≡ 2 ^ 32 - 1)
+            → (mark : Option ℕ) × Points it now whole.at mark address regs bytes
+              × IsUnder it now mark (address + offset) size (from_offset offset image) regs bytes))
+      ⊎ (¬ (whole.ty.form ≡ Form.Memory) × Holds it now l whole address image regs bytes)
+
+  -- The word's low bytes are these, and it is extended if they can be a scalar's.
+  abbrev pub SpellsExtended : (value width : ℕ) (is_signed : Bool) → Bytes → Facts
+  SpellsExtended value width is_signed image regs _ =
+      (own : Word) × (word it.program it.placement regs.state value ≡ some own)
+      × ((i : ℕ) → (i < width) × (i < 8) → Stands (this it) regs.hiding now (image i) (own i))
+      × (is_width width ≡ true
+          → IsWhole Form.Unsigned width image
+          → IsExtended (cond is_signed sign zeros) width own)
+
+mod _ (old new : Lowerer) where
+  abbrev pub TakesBytes :
+      (whole : Datum) (offset width : ℕ) (is_signed : Bool) (result : ℕ) → Type 1
+  TakesBytes whole offset width is_signed result =
+      (new ≡ record old { b = new.b })
+      × Lowers old new (
+          IsThere old whole × (whole.ty.form ≡ Form.Words)
+          → (0 < width) × (width ≤ 8) × (offset + width ≤ whole.ty.size)
+          → IsWord new result
+            × Runs old new NoVariable λ it known now.
+              (address : ℕ) (image : Bytes)
+              → Goes old new it known now nothing (Holds it now old whole address image)
+                  (SpellsExtended it now result width is_signed (from_offset offset image)))
+
+  abbrev pub TakesPart : (whole : Datum) (offset : ℕ) → Kept → (result : Datum) → Type 1
+  TakesPart whole offset ty result = Lowers old new (
+      IsThere old whole
+        × IsType ty
+        × (is_scalar ty.form ≡ false → whole.ty.form ≡ Form.Words → IsType whole.ty)
+      → KeepsLists old new
+        × (result.ty ≡ ty)
+        × ((whole.ty.form ≡ Form.Memory → ¬ (whole.at ≡ 2 ^ 32 - 1)) × Nests ty whole.ty)
+        × Finds old new result (ℕ × Bytes)
+            (λ it now asked regs bytes.
+              HasPart it now old whole asked.0 offset ty.size asked.1 regs bytes
+              × IsWhole ty.form ty.size (from_offset offset asked.1))
+            (λ asked. asked.0 + offset) λ asked. from_offset offset asked.1)
+
+  abbrev pub Rereads : (value : Datum) → Kept → (result : Datum) → Type 1
+  Rereads value ty result = Lowers old new (
+      (IsThere old value × IsType value.ty) × IsType ty
+      → KeepsLists old new
+        × (result.ty ≡ ty)
+        × Finds old new result (ℕ × Bytes)
+            (λ it now asked regs bytes.
+              Holds it now old value asked.0 asked.1 regs bytes
+              × (ty.size ≤ value.ty.size)
+              × IsWhole ty.form ty.size asked.1)
+            (λ asked. asked.0) λ asked. asked.1)
+
+-- ## Fields
+
+abbrev pub Fields : Type 0
+Fields = List (ℕ × Datum)
+
+pub record AreInOrder (fields : Fields) : Type 0 where
+  pub have_bytes : (field : ℕ × Datum) → IsIn field fields → 0 < field.1.ty.size
+  pub ascend : (first second : ℕ) (a b : ℕ × Datum)
+      → first < second
+      → get_elem? fields first ≡ some a
+      → get_elem? fields second ≡ some b
+      → a.0 + a.1.ty.size ≤ b.0
+
+-- A field with no initialized byte is left out.
+pub record Lists (old new : Fields) (offset : ℕ) (field : Datum) : Type 0 where
+  pub keeps : (other : ℕ × Datum) → IsIn other old → IsIn other new
+  pub adds : IsIn (offset, field) new ⊎ (field.ty.size ≡ 0) ⊎ (field.at ≡ 2 ^ 32 - 1)
+  pub only : (other : ℕ × Datum)
+      → IsIn other new
+      → IsIn other old
+        ⊎ ((other ≡ (offset, field)) × (0 < field.ty.size) × ¬ (field.at ≡ 2 ^ 32 - 1))
+  pub in_order :
+      AreInOrder old
+      → ((other : ℕ × Datum)
+          → IsIn other old
+          → 0 < field.ty.size
+          → AreApart other.0 other.1.ty.size offset field.ty.size)
+      → AreInOrder new
+
+abbrev pub AreThere : Lowerer → Type 0
+AreThere l = (field : ℕ × Datum) → IsIn field l.fields → IsThere l field.1 × IsType field.1.ty
+
+abbrev pub variant_for : Shape → (tag : ℕ) → Option ℕ
+variant_for shape tag = index_of_tag tag 0 (tags_in shape.parts) (to_maybe shape.untagged)
+
+abbrev pub tag_at : Shape → (variant : ℕ) → Option ℕ
+tag_at shape variant = bind (get_elem? (tags_in shape.parts) variant) λ tag. tag
+
+mod _ (old new : Lowerer) where
+  abbrev pub AddsField : (offset : ℕ) (field : Datum) → Type 0
+  AddsField offset field =
+      (new ≡ record old { fields = new.fields }) × Lists old.fields new.fields offset field
+
+  pub data Tags (shape : Shape) (variant : ℕ) : Type 1 where
+    has_no_tag :
+        (shape.tag.size ≡ 0) ⊎ (tag_at shape variant ≡ none) → new ≡ old → Tags shape variant
+    has_tag : (number : ℕ) (field : Datum)
+        → tag_at shape variant ≡ some number
+        → (field.ty ≡ record { form = Form.Unsigned; size = shape.tag.size }) × IsType field.ty
+        → new ≡ record old { b = new.b; fields = new.fields; is_supported = new.is_supported }
+        → Lists old.fields new.fields shape.tag.offset field
+        → Finds old new field
+            (number < 256 ^ shape.tag.size)
+            (λ _ _ _ _ _. Unit)
+            (λ _. 0)
+            (λ _. digits number no_provenance)
+        → Tags shape variant
+
+  abbrev pub AddsTag : Shape → (variant : ℕ) → Type 1
+  AddsTag shape variant = Lowers old new (Tags shape variant)
+
+-- ## Wholes
+
+-- The bytes that the code may overwrite before it has read its sources.
+abbrev pub span : Kept → (room : ℕ) → ℕ
+span ty room = cond (eqb room 0) (padded ty.size) ty.size
+
+abbrev pub IsGiven : Kept → (room : ℕ) → Type 0
+IsGiven ty room = (ty.form ≡ Form.Memory) × ¬ (room ≡ 0)
+
+abbrev pub IsElsewhere : (value : Datum) (source target size : ℕ) → Type 0
+IsElsewhere value source target size =
+    value.ty.form ≡ Form.Memory → AreApart source value.ty.size target size
+
+abbrev pub HoldsCopies :
+    (it : Run) → MirState → Lowerer → (element : Datum) (source count : ℕ) → Bytes → Facts
+HoldsCopies it now l element source count image regs bytes =
+    (index : ℕ)
+    → index < count
+    → Holds it now l element source (from_offset (index * element.ty.size) image) regs bytes
+
+-- If the element is a byte, it is this one, and so is all of the image.
+abbrev pub HoldsByte : (it : Run) → MirState → (element : Datum) (n size : ℕ) → Bytes → Facts
+HoldsByte it now element n size image regs bytes =
+    (element.ty.form ≡ Form.Unsigned) × (element.ty.size ≡ 1)
+    → IsNumber it now element.at n regs bytes
+      × ((n < 256) × ((i : ℕ) → i < size → Shared.Stands (this it) now (image i) n))
+
+-- A constant that has no other byte.
+abbrev pub IsOnlyByte : Builder → (element : Datum) (n : ℕ) → Type 0
+IsOnlyByte b element n =
+    (is_scalar element.ty.form ≡ true)
+    × (is_float element.ty.form ≡ false)
+    × (bits : ℕ) × IsBits b element.at bits
+    × ((i : ℕ) → i < element.ty.size → digit bits i ≡ n)
+
+-- Copies of the result have the bytes that copies of the element have.
+pub record Widens (old new : Lowerer) (size : ℕ) (element result : Datum) : Type 1 where
+  pub keeps : (new ≡ record old { b = new.b }) × (new.b.objects ≡ old.b.objects)
+  pub is_there : IsThere new result × IsType result.ty
+  pub is_same : result.ty.form ≡ Form.Memory → result ≡ element
+  pub runs : Runs old new NoVariable λ it known now. (source count : ℕ) (image : Bytes)
+      → count * element.ty.size ≡ size
+      → (many : ℕ) × (many * result.ty.size ≡ size)
+        × Goes old new it known now nothing
+            (HoldsCopies it now old element source count image)
+            (HoldsCopies it now new result source many image)
+
+abbrev pub WidensIf : (old new : Lowerer) (size : ℕ) (element result : Datum) → Type 1
+WidensIf old new size element result =
+    (new.is_supported ≡ old.is_supported)
+    × (IsFit old.b
+        → IsThere old element × IsType element.ty × (0 < size)
+        → Widens old new size element result)
+
+-- It stores the element again and again.
+abbrev pub Spreads : (old new : Lowerer) (start size : ℕ) (element : Datum) → Type 1
+Spreads old new start size element = Lowers old new (
+    IsWord old start × (IsThere old element × IsType element.ty) × (0 < size) × (size ≤ MAX_FIXED_VALUE_BYTES)
+    → KeepsLists old new
+      × (new.b.objects ≡ old.b.objects)
+      × (old.b.is_reached ≡ true → new.b.is_reached ≡ true)
+      × Writes old new NoVariable λ it.
+        (known : Known) (now : MirState) (source count : ℕ) (image : Bytes) (mark : Option ℕ)
+        (target : ℕ)
+        → (count * element.ty.size ≡ size) × IsElsewhere element source target size
+        → old.b.is_reached ≡ true
+        → Moves it (made_of old) (code_of new) known now (behind it mark target size)
+            (λ regs bytes.
+              HoldsCopies it now old element source count image regs bytes
+              × IsFree it now start mark target size regs bytes)
+            λ _ _ regs bytes.
+              Points it now start mark target regs bytes
+              × IsUnder it now mark target size image regs bytes)
+
+-- The same, for code that knows the byte.
+abbrev pub SpreadsKnown : (old new : Lowerer) (start size : ℕ) (element : Datum) → Type 1
+SpreadsKnown old new start size element = Lowers old new (
+    IsWord old start × (IsThere old element × IsType element.ty) × (0 < size) × (size ≤ MAX_FIXED_VALUE_BYTES)
+    → KeepsLists old new
+      × (new.b.objects ≡ old.b.objects)
+      × (old.b.is_reached ≡ true → new.b.is_reached ≡ true)
+      × Writes old new NoVariable λ it.
+        (known : Known) (now : MirState) (source count n : ℕ) (image : Bytes) (mark : Option ℕ)
+        (target : ℕ)
+        → (count * element.ty.size ≡ size) × IsElsewhere element source target size
+        → old.b.is_reached ≡ true
+        → Moves it (made_of old) (code_of new) known now (behind it mark target size)
+            (λ regs bytes.
+              (HoldsCopies it now old element source count image regs bytes
+                × HoldsByte it now element n size image regs bytes)
+              × IsFree it now start mark target size regs bytes)
+            λ _ _ regs bytes.
+              Points it now start mark target regs bytes
+              × IsUnder it now mark target size image regs bytes)
+
+mod _ (old new : Lowerer) (ty : Kept) (room : ℕ) where
+  abbrev pub filling : (it : Run) (mark : Option ℕ) (target : ℕ) → Allowed
+  filling it mark target = record {
+    Variable = λ _. ⊥;
+    Hidden =
+        λ object offset. IsGiven ty room × (behind it mark target ty.size).Hidden object offset;
+    Address = λ address. IsGiven ty room × (behind it mark target ty.size).Address address;
+    objects = length new.b.objects;
+  }
+
+  -- It builds a value in words, in the room that it is given, or in a new one.
+  pub record Fills (result : Datum) (to : Option ℕ) (Asked : Type 0)
+      (IsFair : Asked → (target : ℕ) → Type 0) (Needs : (it : Run) → MirState → Asked → Facts)
+      (image : Asked → Bytes) : Type 1 where
+    pub has_type : result.ty ≡ ty
+    pub is_there : IsThere new result
+    pub lists : (new.fields ≡ []) × (new.arguments ≡ old.arguments) × (new.outgoing ≡ old.outgoing)
+    pub place :
+        ty.form ≡ Form.Memory
+        → ((room ≡ 0) × IsMade old new result.at (length old.b.objects) ty.size)
+          ⊎ (¬ (room ≡ 0) × (result.at ≡ room) × (new.b.objects ≡ old.b.objects))
+    pub nests : (field : ℕ × Datum) → IsIn field old.fields → Nests field.1.ty ty
+    pub writes : Writes old new NoVariable λ it.
+        (known : Known) (now : MirState) (asked : Asked) (mark : Option ℕ) (target : ℕ)
+        → (ty.form ≡ Form.Memory → room ≡ 0 → target ≡ start_of it (length old.b.objects))
+        → IsFair asked target
+        → Moves it
+            (made_of old)
+            to known now
+            (filling it mark target)
+            (λ regs bytes.
+              Needs it now asked regs bytes
+              × (IsGiven ty room → IsFree it now room mark target ty.size regs bytes))
+            λ _ _. Holds it now new result target (image asked)
+
+  -- The image has each field's bytes, and no others. A field may be in its place already.
+  pub record AreFields (image : Bytes) (source : (offset : ℕ) → ℕ) (target : ℕ) : Type 0 where
+    pub in_order : AreInOrder old.fields
+    pub rest : (i : ℕ)
+        → i < ty.size
+        → (image i ≡ uninit)
+          ⊎ ((field : ℕ × Datum) × IsIn field old.fields
+              × (field.0 ≤ i)
+              × (i < field.0 + field.1.ty.size))
+    pub are_clear : (field : ℕ × Datum)
+        → IsIn field old.fields
+        → (¬ (room ≡ 0) × (source field.0 ≡ target + field.0))
+          ⊎ IsElsewhere field.1 (source field.0) target (span ty room)
+
+  abbrev pub HoldsFields : (it : Run) → MirState → Bytes → (source : (offset : ℕ) → ℕ) → Facts
+  HoldsFields it now image source regs bytes =
+      (field : ℕ × Datum)
+      → IsIn field old.fields
+      → Holds it now old field.1 (source field.0) (from_offset field.0 image) regs bytes
+
+  abbrev pub Constructs : (result : Datum) → Type 1
+  Constructs result = Lowers old new (
+      IsType ty × AreThere old × IsWord old room
+      → (new.b.is_reached ≡ old.b.is_reached)
+        × Fills result (some (count new.b)) (Bytes × (ℕ → ℕ)) (λ asked. AreFields asked.0 asked.1)
+            (λ it now asked. HoldsFields it now asked.0 asked.1) λ asked. asked.0)
+
+  pub record Copied : Type 0 where
+    pub image : Bytes
+    pub source : ℕ
+    pub count : ℕ
+    pub byte : ℕ
+
+  abbrev pub Gathers : (element result : Datum) → Type 1
+  Gathers element result = Lowers old new (
+      IsType ty × (IsThere old element × IsType element.ty) × IsWord old room × (old.fields ≡ [])
+      → (old.b.is_reached ≡ true → new.b.is_reached ≡ true)
+        × ((More : (it : Run) → MirState → Copied → Facts)
+            → Fills result (code_of new) Copied
+                (λ asked target.
+                  (asked.count * element.ty.size ≡ ty.size)
+                  × IsElsewhere element asked.source target (span ty room)
+                  × (old.b.is_reached ≡ true))
+                (λ it now asked regs bytes.
+                  HoldsCopies it now old element asked.source asked.count asked.image regs bytes
+                  × More it now asked regs bytes)
+                λ asked. asked.image))
+
+  abbrev pub Repeats : (element result : Datum) → Type 1
+  Repeats element result = Lowers old new (
+      IsType ty × (IsThere old element × IsType element.ty) × IsWord old room × (old.fields ≡ [])
+      → (old.b.is_reached ≡ true → new.b.is_reached ≡ true)
+        × Fills result (code_of new) Copied
+            (λ asked target.
+              (asked.count * element.ty.size ≡ ty.size)
+              × IsElsewhere element asked.source target (span ty room)
+              × (old.b.is_reached ≡ true))
+            (λ it now asked regs bytes.
+              HoldsCopies it now old element asked.source asked.count asked.image regs bytes
+              × HoldsByte it now element asked.byte ty.size asked.image regs bytes)
+            (λ asked. asked.image)
+        × Nests element.ty ty)
+
+mod _ (old new : Lowerer) where
+  -- The bytes count from the start of the first word that changes.
+  pub record Puts (offset width value : ℕ) : Type 1 where
+    pub keeps : new ≡ record old { b = new.b; words = new.words }
+    pub same_count : length new.words ≡ length old.words
+    pub others : (index : ℕ)
+        → (0 < width) × (width ≤ 8)
+        → (index < offset / 8) ⊎ (offset + width ≤ 8 * index)
+        → get_or new.words index 0 ≡ get_or old.words index 0
+    pub writes :
+        IsFit old.b
+        → (0 < width) × (width ≤ 8)
+        → offset + width ≤ 8 * length old.words
+        → IsWord old value × IsWord old (get_or old.words (offset / 8) 0)
+        → IsWord new (get_or new.words (offset / 8) 0)
+          × (8 < offset % 8 + width → IsWord new (get_or new.words (offset / 8 + 1) 0))
+          × Runs old
+              (record old { b = new.b })
+              NoVariable
+              λ it known now. (image : Bytes)
+                → Goes old new it known now nothing
+                    (λ regs bytes.
+                      Spells it now (get_or old.words (offset / 8) 0) (offset % 8) image regs bytes
+                      × Spells it now value width (from_offset (offset % 8) image) regs bytes)
+                    λ regs bytes.
+                      Spells it now
+                        (get_or new.words (offset / 8) 0)
+                        (offset % 8 + width)
+                        image regs bytes
+                      × (8 < offset % 8 + width
+                          → Spells it now
+                              (get_or new.words (offset / 8 + 1) 0)
+                              (offset % 8 + width - 8)
+                              (from_offset 8 image)
+                              regs bytes)
+
+-- ## Variants and keys
+
+-- The result is this function of the number in `value`.
+abbrev pub Maps : (old new : Builder) (value result : ℕ) (f : ℕ → ℕ) → Type 1
+Maps old new value result f =
+    AreFine old × IsSide old false value
+    → Makes old new false result
+      × ((l : Lowerer)
+          → Runs (record l { b = old }) (record l { b = new }) NoVariable
+              λ it known now.
+                (x : ℕ)
+                → Goes (record l { b = old }) (record l { b = new }) it known now nothing
+                    (IsNumber it now value x) (IsNumber it now result (f x)))
+
+-- The same, for some function that relates each number below `limit` to its result.
+pub record MapsBelow (old new : Builder) (value result limit : ℕ) (Relates : ℕ → ℕ → Type 0)
+    : Type 1 where
+  pub function : ℕ → ℕ
+  pub maps : Maps old new value result function
+  pub relates : (x : ℕ) → x < limit → Relates x (function x)
+
+abbrev pub IsCounted : Place.Run → (untagged : Option ℕ) (limit number found : ℕ) → Type 0
+IsCounted run untagged limit number found =
+    (steps : ℕ) × (steps < limit)
+    × Place.IsAfter limit run.first steps number
+    × Place.IsPicked run untagged steps found
+
+-- Each number stands for one variant at most.
+pub record IsDecodable (shape : Shape) : Type 0 where
+  pub tagged : (variant number : ℕ)
+      → tag_at shape variant ≡ some number
+      → (number < 256 ^ shape.tag.size) × (variant_for shape number ≡ some variant)
+  pub untagged : (variant : ℕ)
+      → to_maybe shape.untagged ≡ some variant
+      → (variant < length (offsets_in shape.parts)) × (tag_at shape variant ≡ none)
+
+-- The jumps so far to the label go on at this code, which comes later.
+abbrev pub AimsAt : Lowerer → Program → (label : ℕ) (to : Option ℕ) → Type 0
+AimsAt l whole label to =
+    (from : ℕ)
+    → is_jump_to label (op_at (program_of l.b) from) ≡ true
+    → (position : ℕ) × (to ≡ some position)
+      × (count l.b ≤ position)
+      × Reaches whole label from position
+
+mod _ (old new : Lowerer) where
+  abbrev pub Decodes : (whole : Datum) → Shape → (result : ℕ) → Type 1
+  Decodes whole shape result = Lowers old new (
+      IsThere old whole
+      → KeepsLists old new
+        × IsWord new result
+        × Runs old new NoVariable λ it known now.
+          (address number variant : ℕ) (image : Bytes)
+          → IsDecodable shape
+          → read_digits shape.tag.size (from_offset shape.tag.offset image) ≡ some number
+          → variant_for shape number ≡ some variant
+          → Goes old new it known now nothing
+              (λ regs bytes.
+                0 < shape.tag.size
+                → HasPart it now old whole address shape.tag.offset shape.tag.size image regs bytes)
+              (IsNumber it now result variant))
+
+  abbrev pub TestsKey : (tested : Datum) (key : ℕ) (is_last : Bool) (taken next : ℕ) → Type 1
+  TestsKey tested key is_last taken next = Lowers old new (
+      IsThere old tested × IsType tested.ty
+      → CanTest tested.ty
+      → cond is_last next taken < length old.b.targets
+      → KeepsLists old new
+        × (new.b.is_reached ≡ true → old.b.is_reached ≡ true)
+        × WritesAiming old new NoVariable
+            (λ it.
+              (known : Known) (now : MirState) (bits : ℕ) (image : Bytes) (there : Option ℕ)
+              → old.b.is_reached ≡ true
+              → read_digits tested.ty.size image ≡ some bits
+              → AimsAt new it.program (cond is_last next taken) there
+              → Moves it (made_of old)
+                  (cond (cond is_last (not (eqb bits key)) (eqb bits key)) there (code_of new))
+                  known now nothing (Holds it now old tested 0 image) λ _ _ _ _. Unit)
+            (length old.b.targets) (cond is_last next taken))

@@ -1,0 +1,313 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Reads and checks what a type asks of its layout.
+
+ghost { from Rattle.layout.specs.Errors use to_maybe };
+ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
+ghost { from Rattle.layout.specs.Internal.Variants use IsRestricted, Undoes };
+ghost { from Rattle.layout.specs.Shape use types_in };
+ghost { from Rattle.layout.types use shape-Parts as Parts_variants_ };
+ghost { from Rattle.mir.specs.Items use integer_of, repr_of };
+ghost { from Rattle.mir.specs.Meaning use int_ty_of, option_of };
+ghost { use RattleIntegers.Integer };
+ghost { from RattleIntegers.Integer use negative_part, positive_part };
+ghost { from RattleLanguage.Layout.Rules use largest };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLanguage.Target use max_align, x86_64 };
+ghost { from RattleLanguage.Types use scalar };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleLanguage.Layout use is_overlaid };
+ghost {
+  from RattleUsable.Conditions use
+    can_pack_for, fits_form_for, is_order, is_plain_repr, is_shaped_for, is_supported_repr,
+    widest_tag
+};
+ghost { from native.List use get_or };
+ghost { from std.List use map };
+ghost { from std.Option use map as option_map, none, some };
+
+use crate::layout::{Layout, Niche, int_size};
+use crate::tags::{fits_between, modulus, split, wrap};
+use crate::third_party::enum_layout::niches::niche_in_front;
+use crate::variant::Variant;
+use base::IdVec;
+use limits::MAX_ALIGN;
+use mir::{Element, Form, IntTy, List, Repr, Ty};
+
+/// Checks the tag, the discriminants and the alignment.
+#[inline]
+pub fn is_supported(repr: &Repr<'_>) -> bool
+    ensures { IsTrue result → is_supported_repr (repr_of repr.now) ≡ true }
+{
+    let size = widest_tag(repr.tag);
+    if size > 8 || !is_supported_align(repr.align) {
+        return false;
+    }
+    let (below_zero, above_zero) = bounds(&repr.discriminants);
+    fits_between(size, below_zero, above_zero)
+}
+
+/// Checks the packing and the form against the count of variants.
+#[inline]
+pub fn is_shaped(repr: &Repr<'_>, count: u32) -> bool
+    ensures { IsTrue result → is_shaped_for (repr_of repr.now) count ≡ true }
+{
+    can_pack(repr, count) && fits_form(repr, count)
+}
+
+/// Only a struct or a union can be packed, to a power of two, with no alignment or tag of its own.
+fn can_pack(repr: &Repr<'_>, count: u32) -> bool
+    ensures { IsTrue result → can_pack_for (repr_of repr.now) count ≡ true }
+{
+    let Some(most) = repr.pack else {
+        return true;
+    };
+    if most == 0 || most & (most - 1) != 0 || most > MAX_ALIGN || repr.align != 1 {
+        return false;
+    }
+    if count != 1 && !overlays(repr) {
+        return false;
+    }
+    lacks_tag(repr)
+}
+
+/// A C enum has a tag. A union has none, nor discriminants or a valid range, and has a variant.
+fn fits_form(repr: &Repr<'_>, count: u32) -> bool
+    ensures { IsTrue result → fits_form_for (repr_of repr.now) count ≡ true }
+{
+    match repr.form {
+        Form::Rust => true,
+        Form::CPayloads => !lacks_tag(repr),
+        Form::Overlaid => {
+            lacks_tag(repr)
+                && repr.discriminants.len() == 0
+                && lacks_range(repr.valid)
+                && count > 0
+        }
+    }
+}
+
+/// Whether it is a union, whose variants overlap.
+#[inline]
+pub(crate) fn overlays(repr: &Repr<'_>) -> bool
+    ensures { result ≡ is_overlaid (repr_of repr.now) }
+{
+    match repr.form {
+        Form::Rust => false,
+        Form::CPayloads => false,
+        Form::Overlaid => true,
+    }
+}
+
+#[inline]
+fn lacks_tag(repr: &Repr<'_>) -> bool
+    ensures { result ≡ elim (repr_of repr.now).tag [ some _ ↦ false | none ↦ true ] }
+{
+    match repr.tag {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[inline]
+fn lacks_range(valid: Option<(u64, u64)>) -> bool
+    ensures { result ≡ elim (option_of valid) [ some _ ↦ false | none ↦ true ] }
+{
+    match valid {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// Whether the runtime can lay it out: neither packed, nor a union, nor a C enum with fields.
+#[inline]
+pub fn is_plain(repr: &Repr<'_>) -> bool
+    ensures { IsTrue result → is_plain_repr (repr_of repr.now) ≡ true }
+{
+    match repr.pack {
+        Some(_) => false,
+        None => match repr.form {
+            Form::Rust => true,
+            Form::CPayloads => false,
+            Form::Overlaid => false,
+        },
+    }
+}
+
+#[inline]
+fn widest_tag(tag: Option<IntTy>) -> u64
+    ensures {
+        result ≡ widest_tag
+          (record Syntax.default_repr { tag = to_maybe (option_map int_ty_of tag) })
+    }
+{
+    match tag {
+        Some(int) => int_size(int),
+        None => 8,
+    }
+}
+
+#[inline]
+fn is_supported_align(align: u64) -> bool
+    ensures { IsTrue result → (0 < align) × (max_align x86_64 % align ≡ 0) }
+{
+    align != 0 && MAX_ALIGN % align == 0
+}
+
+#[inline]
+fn bounds(numbers: &List<'_, i64>) -> (u64, u64)
+    ensures below { result.0 ≡ largest negative_part (map integer_of numbers.now) }
+    ensures above { result.1 ≡ largest positive_part (map integer_of numbers.now) }
+{
+    let mut below_zero: u64 = 0;
+    let mut above_zero: u64 = 0;
+    for number in numbers.copy() {
+        let (below, above) = split(number);
+        below_zero = below_zero.max(below);
+        above_zero = above_zero.max(above);
+    }
+    (below_zero, above_zero)
+}
+
+#[inline]
+pub(crate) fn next_discriminant(given: &mut List<'_, i64>, index: u32) -> i64
+    ensures value { integer_of result ≡ get_or (map integer_of given.old) 0 (Integer.pos index) }
+    ensures rest { given.new ≡ drop 1 given.old }
+{
+    match given.next() {
+        Some(discriminant) => discriminant,
+        None => index as i64,
+    }
+}
+
+#[inline]
+pub(crate) fn next_order<'a>(orders: &mut List<'a, List<'a, u32>>) -> IdVec<u32, u32>
+    ensures value { result ≡ get_or orders.old 0 [] }
+    ensures rest { orders.new ≡ drop 1 orders.old }
+{
+    match orders.next() {
+        Some(numbers) => unpack(&numbers),
+        None => IdVec::new(),
+    }
+}
+
+fn unpack(numbers: &List<'_, u32>) -> IdVec<u32, u32>
+    ensures { result ≡ numbers.now }
+{
+    let mut order = IdVec::with_capacity(numbers.len());
+    for number in numbers.copy() {
+        order.push(number);
+    }
+    order
+}
+
+/// Whether it is empty, or has each of `count` fields once.
+#[inline]
+pub fn is_order(count: u32, order: &[u32]) -> bool
+    ensures { IsTrue result → is_order count order.now ≡ true }
+{
+    if order.is_empty() {
+        return true;
+    }
+    if order.len() != count as usize {
+        return false;
+    }
+    let inverse = invert(order);
+    are_inverses(count, order, inverse.as_slice())
+}
+
+fn invert(order: &[u32]) -> Vec<u32>
+    requires { length order.now < 2 ^ 32 }
+    ensures { length result ≡ length order.now }
+{
+    let mut inverse = vec![0; order.len()];
+    let mut position: u32 = 0;
+    for number in order {
+        if (*number as usize) < inverse.len() {
+            inverse[*number as usize] = position;
+        }
+        position += 1;
+    }
+    inverse
+}
+
+fn are_inverses(count: u32, order: &[u32], inverse: &[u32]) -> bool
+    requires { (length order.now ≡ count) × (length inverse.now ≡ count) }
+    ensures { IsTrue result → is_order count order.now ≡ true }
+{
+    if !undoes(order, inverse) {
+        return false;
+    }
+    undoes(inverse, order)
+}
+
+fn undoes(first: &[u32], second: &[u32]) -> bool
+    ensures { IsTrue result → Undoes first.now second.now }
+{
+    for index in 0..first.len() {
+        let value = first[index] as usize;
+        if value >= second.len() {
+            return false;
+        }
+        if second[value] as usize != index {
+            return false;
+        }
+    }
+    true
+}
+
+/// Narrows a struct of one integer to a range of valid values. `None` for any other type.
+#[inline]
+pub(crate) fn restrict(
+    variants: &[Variant],
+    layout: Layout,
+    valid: Option<(u64, u64)>,
+) -> Option<Niche>
+    ensures { IfSome result (IsRestricted variants.now layout (to_maybe valid)) }
+{
+    let Some((first, last)) = valid else {
+        return Some(layout.niche);
+    };
+    let size = int_size(sole_integer(variants)?);
+    if size != layout.size || size > 8 || first > last {
+        return None;
+    }
+
+    let count = modulus(layout.size);
+    if first as u128 >= count {
+        return None;
+    }
+    let past = (last as u128 + 1).min(count);
+    Some(niche_in_front(
+        layout.size,
+        wrap(past, count),
+        count - (past - first as u128),
+    ))
+}
+
+fn sole_integer(variants: &[Variant]) -> Option<IntTy>
+    ensures {
+        IfSome result λ int. (m : Meaning)
+          → map (map (value_of m)) (types_in (Parts_variants_.Variants variants.now))
+            ≡ [ [ scalar (Syntax.int (int_ty_of int)) ] ]
+    }
+{
+    let variant = sole(variants)?;
+    let field = sole(variant.fields.as_slice())?;
+    let Ty::Int(int) = field.ty.as_scalar()? else {
+        return None;
+    };
+    Some(int)
+}
+
+fn sole<T>(items: &[T]) -> Option<&T>
+    ensures { IfSome result (λ item. items.now ≡ [ item.now ]) }
+{
+    if items.len() != 1 {
+        return None;
+    }
+    Some(&items[0])
+}

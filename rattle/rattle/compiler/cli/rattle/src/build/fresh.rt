@@ -1,0 +1,67 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Specializes a session's program as a fresh build does, which leaves out some code that nothing uses.
+//! So an error there mustn't fail the session either.
+
+use super::crates::Crate;
+use super::kept::Kept;
+use crate::{bodies, config};
+use backend::Generator;
+use cli::arguments::Arguments;
+use cli::exports::Export;
+use cli::{messages, steps};
+use object::Object;
+use objects::{Afterward, Policy};
+use pool::Pool;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[never_panics]
+#[unconfined]
+pub fn objects(
+    listed: &[Crate<'_>],
+    crates: &[Option<Kept>],
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+) -> Result<Vec<Arc<Object>>, String> {
+    let policy = match config::of(arguments).generator() {
+        Generator::Quick(policy) => policy,
+        Generator::Baseline | Generator::Optimizing => Policy::with_exposed(0),
+    };
+    let (mut objects, mut versions, mut imported) = (Vec::new(), Vec::new(), HashSet::new());
+    let (mut own, mut exports) = (Vec::new(), Vec::new());
+    for it in listed {
+        let Some(Some(kept)) = crates.get(it.position) else {
+            continue;
+        };
+        if let (Some(stem), Some(object)) = (it.built(), &kept.object) {
+            let (exported, export) = Export::open(&format!("{stem}.rtg"), arguments.limits)?;
+            exports.push(export);
+            imported.extend(object.imports().iter().filter_map(|it| it.symbol().item()));
+            let mut recorded = kept.versions.copy();
+            recorded.add_dependency(&exported);
+            versions.push(recorded);
+            objects.push(Arc::clone(object));
+        } else if let Some(specialized) = &kept.specialized {
+            own.extend(specialized.bodies());
+        }
+    }
+    steps::check_versions(&versions)?;
+
+    let below = [bodies::read_reached(&own, &exports, pool)?];
+    match objects::compile_reached(
+        arguments.crate_name,
+        imported,
+        &own,
+        &below,
+        policy,
+        arguments.limits,
+        Afterward::GoesOn,
+        pool,
+    ) {
+        Ok(compiled) => objects.push(Arc::new(bodies::noted(compiled, arguments.wants_notes())?)),
+        Err(error) => return Err(format!("error: {}", messages::build_error(&error, "main"))),
+    }
+    Ok(objects)
+}

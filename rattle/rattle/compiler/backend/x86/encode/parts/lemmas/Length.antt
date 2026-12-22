@@ -1,0 +1,266 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes do not turn on what follows them, and there are at most 15.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.parts.specs.Lay use
+    fields, has_rex, high_bits, is_short_vex, lay, lay_disp, lay_head, lay_mem, lay_operands,
+    lay_prefix, lay_rm, lay_start, lay_tail, lay_vex, little, mode_of, numbers, opcode_of,
+    optionally, prefix_bits, rex_bits, scale_bits, short, short_after
+from Rattle.parts.types use Operands, Parts, Prefix, Trailer
+from Rattle.x64.types use Mem-Type as Mem, Rm
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use of_bool, of_ℤ, w32
+from native.Bool use eqb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- f puts at most n bytes before its argument
+abbrev pub Puts : ℕ → (List ℕ → List ℕ) → Type 0
+Puts n f = ((l r : List ℕ) → f (l ++ r) ≡ f l ++ r) × ((l : List ℕ) → length (f l) ≤ n + length l)
+
+both : (m n : ℕ) (f g : List ℕ → List ℕ) → Puts m f → Puts n g → Puts (m + n) λ l. f (g l)
+both m n f g p q = (λ l r. ap f (q.0 l r) ∙ p.0 (g l) r, λ l. omega (p.1 (g l), q.1 l))
+
+more : (m n : ℕ) (f : List ℕ → List ℕ) → m ≤ n → Puts m f → Puts n f
+more m n f h p = (p.0, λ l. omega (p.1 l))
+
+nothing : (n : ℕ) → Puts n λ l. l
+nothing n = (λ l r. refl, λ l. omega)
+
+one : (b : ℕ) → Puts 1 λ l. b ∷ l
+one b = (λ l r. refl, λ l. omega)
+
+little-Puts : (n v : ℕ) → Puts n (little n v)
+unfolding little
+little-Puts zero v = nothing 0
+little-Puts (suc n) v =
+    more (1 + n) (suc n) (little (suc n) v) omega
+      (both 1 n (λ l. v % 256 ∷ l) (little n (v / 256)) (one (v % 256)) (little-Puts n (v / 256)))
+
+optional-Puts : (t : Bool) (b : ℕ) → Puts 1 (optionally t b)
+optional-Puts true b = one b
+optional-Puts false b = nothing 1
+
+-- the most bytes that a prefix takes
+abbrev room : Prefix → ℕ
+room Prefix.ShortLock = 2
+room p = 1
+
+room_range : (p : Prefix) → (1 ≤ room p) × (room p ≤ 2)
+room_range Prefix.Bare = (omega, omega)
+room_range Prefix.P66 = (omega, omega)
+room_range Prefix.PF2 = (omega, omega)
+room_range Prefix.PF3 = (omega, omega)
+room_range Prefix.Lock = (omega, omega)
+room_range Prefix.ShortLock = (omega, omega)
+
+prefix-Puts : (p : Prefix) → Puts (room p) (lay_prefix p)
+prefix-Puts Prefix.Bare = nothing 1
+prefix-Puts Prefix.P66 = one 0x66
+prefix-Puts Prefix.PF2 = one 0xf2
+prefix-Puts Prefix.PF3 = one 0xf3
+prefix-Puts Prefix.Lock = one 0xf0
+prefix-Puts Prefix.ShortLock = both 1 1 (λ l. 0xf0 ∷ l) (λ l. 0x66 ∷ l) (one 0xf0) (one 0x66)
+
+head-Puts :
+    (p : Prefix) (b w : Bool) (n : ℕ × ℕ × ℕ) (o : ℕ) → Puts (room p + 4) (lay_head p b w n o)
+unfolding lay_head
+head-Puts p b w n o = both (room p) 4 (lay_prefix p) _ (prefix-Puts p) (
+    both 1 3 (optionally (has_rex b w n) (0x40 + rex_bits w n)) _
+      (optional-Puts (has_rex b w n) (0x40 + rex_bits w n))
+      (both 1 2 (optionally (ltb 255 o) 0x0f) _ (optional-Puts (ltb 255 o) 0x0f) (
+        both 1 1 (optionally (ltb 0x0fff o) (o / 256)) (λ l. o % 256 ∷ l)
+          (optional-Puts (ltb 0x0fff o) (o / 256)) (one (o % 256)))))
+
+abbrev pub short_vex : Prefix → ℕ × ℕ × ℕ → ℕ → Bool → ℕ → List ℕ
+short_vex p n s l o =
+    0xc5
+    ∷ ((7 - high_bits n) / 4 * 128 + (15 - s) * 8 + of_bool l * 4 + prefix_bits p)
+    ∷ o % 256
+    ∷ []
+
+abbrev pub long_vex : Prefix → Bool → ℕ × ℕ × ℕ → ℕ → Bool → ℕ → List ℕ
+long_vex p w n s l o =
+    0xc4
+    ∷ ((7 - high_bits n) * 32 + o / 256 % 32)
+    ∷ (of_bool w * 128 + (15 - s) * 8 + of_bool l * 4 + prefix_bits p)
+    ∷ o % 256
+    ∷ []
+
+vex_Puts_by : (p : Prefix) (w : Bool) (n : ℕ × ℕ × ℕ) (s : ℕ) (g : Bool) (o : ℕ) (t : Bool)
+    → is_short_vex w n o ≡ t
+    → Puts 5 (lay_vex p w n s g o)
+unfolding lay_vex
+vex_Puts_by p w n s g o true e = (λ l r. rw e, λ l. rw e omega)
+vex_Puts_by p w n s g o false e = (λ l r. rw e, λ l. rw e omega)
+
+vex-Puts : (p : Prefix) (w : Bool) (n : ℕ × ℕ × ℕ) (s : ℕ) (g : Bool) (o : ℕ)
+    → Puts 5 (lay_vex p w n s g o)
+vex-Puts p w n s g o = vex_Puts_by p w n s g o (is_short_vex w n o) refl
+
+pub vex_bytes : (p : Prefix) (w : Bool) (n : ℕ × ℕ × ℕ) (s : ℕ) (g : Bool) (o : ℕ)
+    → lay_vex p w n s g o []
+      ≡ cond (is_short_vex w n o) (short_vex p n s g o) (long_vex p w n s g o)
+unfolding lay_vex
+vex_bytes p w n s g o = refl
+
+pub start-Puts :
+    (p : Prefix) (b w : Bool) (ops : Operands) (o : ℕ) → Puts (room p + 4) (lay_start p b w ops o)
+start-Puts p b w Operands.None o = head-Puts p b w _ _
+start-Puts p b w (Operands.InOpcode r) o = head-Puts p b w _ _
+start-Puts p b w (Operands.ModRm r q) o = head-Puts p b w _ _
+start-Puts p b w (Operands.Rip r) o = head-Puts p b w _ _
+start-Puts p b w Operands.Missing o = head-Puts p b w _ _
+start-Puts p b w (Operands.Vex r s l q) o =
+    more 5 (room p + 4) _ (omega ((room_range p).0)) (vex-Puts p w _ s l o)
+start-Puts p b w Operands.VexAlone o =
+    more 5 (room p + 4) _ (omega ((room_range p).0)) (vex-Puts p w _ 0 false o)
+
+disp-Puts : (m : ℕ) (d : ℤ) → Puts 4 (lay_disp m d)
+unfolding lay_disp
+disp-Puts zero d = nothing 4
+disp-Puts (suc zero) d = more 1 4 (little 1 (of_ℤ w32 d)) omega (little-Puts 1 (of_ℤ w32 d))
+disp-Puts (suc (suc m)) d = little-Puts 4 (of_ℤ w32 d)
+
+two_then :
+    (a : ℕ) (f : List ℕ → List ℕ) (m : ℕ) (d : ℤ) → Puts 1 f → Puts 6 λ l. a ∷ f (lay_disp m d l)
+two_then a f m d p =
+    both 1 5 (λ l. a ∷ l) (λ l. f (lay_disp m d l)) (one a)
+      (both 1 4 f (lay_disp m d) p (disp-Puts m d))
+
+mem-Puts : (r : ℕ) (m : Mem) → Puts 6 (lay_mem r m)
+mem-Puts r (Mem.Base b d) =
+    two_then (fields (mode_of b.n d) r b.n) (optionally (eqb (b.n % 8) 4) (fields 0 4 b.n))
+      (mode_of b.n d) d (optional-Puts (eqb (b.n % 8) 4) (fields 0 4 b.n))
+mem-Puts r (Mem.Indexed b i k d) =
+    two_then (fields (mode_of b.n d) r 4) (λ l. fields (scale_bits k) i.n b.n ∷ l) (mode_of b.n d) d
+      (one (fields (scale_bits k) i.n b.n))
+mem-Puts r (Mem.Scaled i k d) =
+    two_then (fields 0 r 4) (λ l. fields (scale_bits k) i.n 5 ∷ l) 2 d
+      (one (fields (scale_bits k) i.n 5))
+
+rm-Puts : (r : ℕ) (q : Rm) → Puts 6 (lay_rm r q)
+unfolding lay_rm
+rm-Puts r (Rm.Reg q) = more 1 6 (λ l. fields 3 r q.n ∷ l) omega (one (fields 3 r q.n))
+rm-Puts r (Rm.Mem m) = mem-Puts r m
+
+Operands-Puts : (ops : Operands) → Puts 6 (lay_operands ops)
+Operands-Puts Operands.None = nothing 6
+Operands-Puts (Operands.InOpcode r) = nothing 6
+Operands-Puts (Operands.ModRm r q) = rm-Puts r q
+Operands-Puts (Operands.Rip r) = more 1 6 (λ l. fields 0 r 5 ∷ l) omega (one (fields 0 r 5))
+Operands-Puts Operands.Missing = nothing 6
+Operands-Puts Operands.VexAlone = nothing 6
+Operands-Puts (Operands.Vex r s l q) = rm-Puts r q
+
+then_tail : (ops : Operands) (n : ℕ) (g : List ℕ → List ℕ)
+    → n ≤ 4
+    → Puts n g
+    → Puts 10 λ l. lay_operands ops (g l)
+then_tail ops n g h p = both 6 4 (lay_operands ops) g (Operands-Puts ops) (more n 4 g h p)
+
+after-Puts : (ops : Operands) (t : Trailer)
+    → Passes (short_after ops t)
+    → Puts 10 λ l. lay_operands ops (lay_tail t l)
+after-Puts ops Trailer.None s = then_tail ops 0 (λ l. l) omega (nothing 0)
+after-Puts ops (Trailer.One v) s = then_tail ops 1 (λ l. v ∷ l) omega (one v)
+after-Puts ops (Trailer.Two v) s = then_tail ops 2 (little 2 v) omega (little-Puts 2 v)
+after-Puts ops (Trailer.Four v) s = then_tail ops 4 (little 4 v) omega (little-Puts 4 v)
+after-Puts Operands.None (Trailer.Eight v) s = more 8 10 (little 8 v) omega (little-Puts 8 v)
+after-Puts (Operands.InOpcode r) (Trailer.Eight v) s =
+    more 8 10 (little 8 v) omega (little-Puts 8 v)
+after-Puts (Operands.ModRm r q) (Trailer.Eight v) s = absurd s
+after-Puts (Operands.Rip r) (Trailer.Eight v) s =
+    more 9 10 (λ l. fields 0 r 5 ∷ little 8 v l) omega
+      (both 1 8 (λ l. fields 0 r 5 ∷ l) (little 8 v) (one (fields 0 r 5)) (little-Puts 8 v))
+after-Puts Operands.Missing (Trailer.Eight v) s = more 8 10 (little 8 v) omega (little-Puts 8 v)
+after-Puts Operands.VexAlone (Trailer.Eight v) s = more 8 10 (little 8 v) omega (little-Puts 8 v)
+after-Puts (Operands.Vex r s l q) (Trailer.Eight v) t = absurd t
+
+short-Puts : (p : Prefix) (ops : Operands) (t : Trailer)
+    → Passes (short p ops t)
+    → Puts (11 - room p) λ l. lay_operands ops (lay_tail t l)
+short-Puts Prefix.Bare ops t s = after-Puts ops t s
+short-Puts Prefix.P66 ops t s = after-Puts ops t s
+short-Puts Prefix.PF2 ops t s = after-Puts ops t s
+short-Puts Prefix.PF3 ops t s = after-Puts ops t s
+short-Puts Prefix.Lock ops t s = after-Puts ops t s
+short-Puts Prefix.ShortLock ops Trailer.None s =
+    more 6 9 (lay_operands ops) omega (Operands-Puts ops)
+short-Puts Prefix.ShortLock ops (Trailer.One v) s = absurd s
+short-Puts Prefix.ShortLock ops (Trailer.Two v) s = absurd s
+short-Puts Prefix.ShortLock ops (Trailer.Four v) s = absurd s
+short-Puts Prefix.ShortLock ops (Trailer.Eight v) s = absurd s
+
+abbrev pub start_of : Parts → List ℕ → List ℕ
+start_of p = lay_start p.prefix p.force_rex p.rex_w p.operands p.opcode
+
+pub lay-Puts : (p : Parts) → Passes (short p.prefix p.operands p.tail) → Puts 15 (lay p)
+lay-Puts p s =
+    let r = room_range p.prefix in
+    more (room p.prefix + 4 + (11 - room p.prefix)) 15 (lay p) (omega (r.0, r.1)) (
+      both (room p.prefix + 4) (11 - room p.prefix) (start_of p)
+        (λ l. lay_operands p.operands (lay_tail p.tail l))
+        (start-Puts p.prefix p.force_rex p.rex_w p.operands p.opcode)
+        (short-Puts p.prefix p.operands p.tail s))
+
+-- ---- the runs of bytes that `emit` writes
+
+pub runs :
+    (p : Parts) → lay p [] ≡ start_of p [] ++ (lay_operands p.operands [] ++ lay_tail p.tail [])
+runs p =
+    let t = lay_tail p.tail [] in
+    (start-Puts p.prefix p.force_rex p.rex_w p.operands p.opcode).0 [] (lay_operands p.operands t)
+    ∙ ap (λ (l : List ℕ). start_of p [] ++ l) ((Operands-Puts p.operands).0 [] t)
+
+pub sizes : (p : Parts)
+    → Passes (short p.prefix p.operands p.tail)
+    → (length (start_of p []) ≤ 6)
+      × (length (start_of p [])
+            + (length (lay_operands p.operands []) + length (lay_tail p.tail []))
+          ≤ 15)
+sizes p s =
+    let t = lay_tail p.tail [] in
+    let both' : length (lay_operands p.operands t)
+        ≡ length (lay_operands p.operands []) + length t =
+      ap length ((Operands-Puts p.operands).0 [] t)
+      ∙ length-append (lay_operands p.operands []) t in
+    let r = room_range p.prefix in
+    let head = (start-Puts p.prefix p.force_rex p.rex_w p.operands p.opcode).1 [] in
+    (omega (head, r.0, r.1),
+      omega (both', head, (short-Puts p.prefix p.operands p.tail s).1 [], r.0, r.1))
+
+abbrev pub rex_of : Bool → Bool → ℕ × ℕ × ℕ → List ℕ → List ℕ
+rex_of b w n = optionally (has_rex b w n) (0x40 + rex_bits w n)
+
+abbrev pub opcode_bytes : ℕ → List ℕ
+opcode_bytes o = optionally (ltb 255 o) 0x0f (optionally (ltb 0x0fff o) (o / 256) (o % 256 ∷ []))
+
+-- the three runs of a head that is not VEX's
+pub head_runs : (p : Prefix) (b w : Bool) (n : ℕ × ℕ × ℕ) (o : ℕ)
+    → lay_head p b w n o [] ≡ lay_prefix p [] ++ (rex_of b w n [] ++ opcode_bytes o)
+unfolding lay_head
+head_runs p b w n o =
+    (prefix-Puts p).0 [] (rex_of b w n (opcode_bytes o))
+    ∙ ap (λ (l : List ℕ). lay_prefix p [] ++ l)
+        ((optional-Puts (has_rex b w n) (0x40 + rex_bits w n)).0 [] (opcode_bytes o))
+
+-- a head that is not VEX's
+pub start_plain : (p : Prefix) (b w : Bool) (ops : Operands) (o : ℕ)
+    → ((x y : ℕ) (g : Bool) (q : Rm) → ops ≡ Operands.Vex x y g q → ⊥)
+    → (ops ≡ Operands.VexAlone → ⊥)
+    → lay_start p b w ops o [] ≡ lay_head p b w (numbers ops) (opcode_of o ops) []
+start_plain p b w Operands.None o f k = refl
+start_plain p b w (Operands.InOpcode r) o f k = refl
+start_plain p b w (Operands.ModRm r q) o f k = refl
+start_plain p b w (Operands.Rip r) o f k = refl
+start_plain p b w Operands.Missing o f k = refl
+start_plain p b w (Operands.Vex r s l q) o f k = absurd (f r s l q refl)
+start_plain p b w Operands.VexAlone o f k = absurd (k refl)
+
+pub optional_then : (t : Bool) (b : ℕ) (l : List ℕ) → optionally t b l ≡ optionally t b [] ++ l
+optional_then t b l = (optional-Puts t b).0 [] l

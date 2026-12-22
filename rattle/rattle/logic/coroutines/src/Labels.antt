@@ -1,0 +1,187 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for the code around a label, which saves and restores locals.
+mod Labels {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌, ◌⊢◌
+from RattleCoroutines.Frames {𝓁} use
+    FrameCode, Kept, Slots, fframe, restore_all, save_all, set_state, whole_frame
+from RattleCoroutines.Proofs.Frames {𝓁} use
+    Check, Passes, after_restoring, after_saving, can_restore, can_save, checking, frame_at,
+    restoring_all, saving_all, ◌also◌
+from RattleCoroutines.Proofs.Resuming {𝓁} use before_label, up_to_cut
+from RattleCoroutines.Suspending {𝓁} use
+    Entry, MayStop, Resume, States, Suspends, arm_for, at_label, by_rule, enclosing, fin_state,
+    state_value
+from RattleLanguage.Syntax use Body, Ty, constant, field_of, label, seq, skip, u32
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Formula {𝓁} use Formula, feither, ◌⋆◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Place {𝓁} use room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use int_type
+from RattleSep.Statements.Accesses {𝓁} use storing
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Executes, Position, Stack, about, before_body, execution_laws, in_function, settled,
+    to_go_on
+from RattleSep.Statements.Rules {𝓁} use HasValues, knows_fewer, values_in
+from RattleSep.Statements.Steps {𝓁} use After
+use RattleSep.Statements.Symbolic as Symbolic
+from RattleSep.Statements.Symbolic use Assigned, Frame, operand_in, place_in
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, assoc, assoc', first, itself, mono, rotate, ◌⨾◌
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, taking
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use subst
+
+-- An `await` starts with this. Control falls into the label, so the poll after it needs no loop.
+abbrev pub checkpoint : FrameCode → (state : ℕ) → List Kept → (rest : Body) → Body
+checkpoint code k kept rest =
+    save_all code kept (seq (set_state code k) (seq (label k) (restore_all code kept rest)))
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- What a coroutine has while it runs.
+  abbrev pub running_with : Concrete → Pointer → Slots → (tag own passed : Assertion) → Hypotheses
+  running_with frame p slots tag P passed =
+      [ ("frame", frame_at frame p slots), ("tag", tag), ("state", P), ("passed", passed) ]
+
+  pub with_fewer :
+      {X : Activation} {P Q : Assertion} {A : Assigned} (position : Position) (B : Assigned)
+      → HasValues A B
+      → P ⊢ Q
+      → Executes X Q B position
+      → Executes X P A position
+  with_fewer (about _ _) B has e h = record {
+    it = λ begun l knows typed. strengthen e (h.it begun l (knows_fewer B has knows) typed);
+  }
+
+  abbrev pub can_set_state : Frame → Assigned → FrameCode → ℕ → (tag : Pointer) → Check
+  can_set_state F A code k tag =
+      checking {A = Option Symbolic.Typed × Option ((Concrete × Pointer) × Bool)}
+        (operand_in A (constant (Ty.int u32) k), place_in F A (field_of (whole_frame code) 0 0))
+        (some (int_type u32, state_value k), some ((int_type u32, tag), true))
+
+  mod _ (c : Resume) (code : FrameCode) (frame : Concrete) (p : Pointer) (k : ℕ)
+      (kept : List Kept) where
+    -- A proof that goes on from state k, once its locals are back.
+    abbrev pub Restored : Entry c.tag → Slots → Assertion → Body → Stack → Type (𝓁 + 2)
+    Restored e slots P rest s =
+        After e.call (running_with frame p slots (mean (fin_state c.tag k)) P e.passed)
+          (after_restoring e.call.frame code frame p slots kept e.arguments) (before_body rest s)
+
+    restored : (e : Entry c.tag) (slots : Slots) (P : Formula) (rest : Body) (s : Stack)
+        → Passes (can_restore e.call.frame code frame p slots kept e.arguments)
+        → Restored e slots (mean P) rest s
+        → Executes e.call
+            (mean (fin_state c.tag k) ∗ mean (fframe frame p slots ⋆ P) ∗ e.passed)
+            e.arguments
+            (settled to_go_on (before_body (restore_all code kept rest) s))
+    restored e slots P rest s checks next =
+        (execution_laws e.call).weaken _ _
+          (e.arguments, settled to_go_on (before_body (restore_all code kept rest) s))
+          (mono itself (assoc _ _ _ ⨾ mono itself (mono itself alone)) ⨾ rotate _ _ _)
+          (restoring_all code frame p rest s slots kept e.arguments checks next).it
+
+    abbrev pub can_enter : (Body → Body) → Slots → (rest on_cancel : Body) → Stack → Check
+    can_enter around slots rest on_cancel s =
+        checking (around (up_to_cut (before_body (restore_all code kept rest) s) skip))
+          (arm_for c.resuming.body k)
+        also checking (restore_all code kept on_cancel) (arm_for c.dropping.body k)
+        also can_restore c.resuming.call.frame code frame p slots kept c.resuming.arguments
+        also can_restore c.dropping.call.frame code frame p slots kept c.dropping.arguments
+
+    abbrev pub fstate : Slots → States → States
+    fstate slots P m = fin_state c.tag k ⋆ fframe frame p slots ⋆ P m
+
+    -- A label, whose state owns P and a frame with these slots.
+    pub restoring_at :
+        {around : Body → Body} {Y : States} (slots : Slots) (P : States) (rest on_cancel : Body)
+        (s : Stack)
+        → Passes (can_enter around slots rest on_cancel s)
+        → Restored c.dropping slots (mean (P c.dropped)) on_cancel in_function
+        → Suspends c (enclosing s around) Y (
+            MayStop c k (λ m. fframe frame p slots ⋆ P m)
+            → Restored c.resuming slots (mean (P c.now)) rest s)
+        → Suspends c
+            (enclosing s around)
+            (λ m. feither (fstate slots P m) (Y m))
+            (MayStop c k (λ m. fframe frame p slots ⋆ P m)
+              × Executes c.resuming.call
+                  (mean (fin_state c.tag k)
+                    ∗ mean (fframe frame p slots ⋆ P c.now)
+                    ∗ c.resuming.passed)
+                  c.resuming.arguments
+                  (settled to_go_on (before_body (restore_all code kept rest) s)))
+    restoring_at {around} slots P rest on_cancel s e cancels goes_on =
+        at_label {code = around} (before_body (restore_all code kept rest) s) k
+          (λ m. fframe frame p slots ⋆ P m) (λ i. (e i).0)
+          (subst
+            (λ body.
+              Executes c.dropping.call
+                (mean (fin_state c.tag k)
+                  ∗ mean (fframe frame p slots ⋆ P c.dropped)
+                  ∗ c.dropping.passed)
+                c.dropping.arguments (settled to_go_on (before_body body in_function)))
+            (λ i. (e i).1.0)
+            (restored c.dropping slots (P c.dropped) on_cancel in_function (λ i. (e i).1.1.1)
+              cancels))
+          (by_rule
+            (λ next may. restored c.resuming slots (P c.now) rest s (λ i. (e i).1.1.0) (next may))
+            goes_on)
+
+    abbrev pub once_saved : Assigned → Slots → Assigned × Slots
+    once_saved = after_saving c.resuming.call.frame code frame p kept
+
+    abbrev pub can_stop : Assigned → Slots → Check
+    can_stop A slots =
+        let B = (once_saved A slots).0 in
+        can_save c.resuming.call.frame code frame p kept A slots
+        also can_set_state c.resuming.call.frame B code k c.tag
+        also checking (values_in B c.resuming.arguments)
+            (values_in c.resuming.arguments c.resuming.arguments)
+
+    pub at_checkpoint :
+        {around : Body → Body} {Y : States} (A : Assigned) (slots : Slots) (P : States)
+        (rest on_cancel : Body) (s : Stack)
+        → Passes (can_stop A slots also can_enter around (once_saved A slots).1 rest on_cancel s)
+        → Restored c.dropping (once_saved A slots).1 (mean (P c.dropped)) on_cancel in_function
+        → Suspends c (enclosing s around) Y (
+            MayStop c k (λ m. fframe frame p (once_saved A slots).1 ⋆ P m)
+            → Restored c.resuming (once_saved A slots).1 (mean (P c.now)) rest s)
+        → Suspends c
+            (enclosing s around)
+            (λ m. feither (fstate (once_saved A slots).1 P m) (Y m))
+            (After c.resuming.call
+              (running_with frame p slots
+                (room (int_type u32) c.tag)
+                (mean (P c.now))
+                c.resuming.passed)
+              A
+              (before_body (checkpoint code k kept rest) s))
+    at_checkpoint {around} A slots P rest on_cancel s e cancels goes_on =
+        let saved = once_saved A slots in
+        let after = before_body (restore_all code kept rest) s in
+        by_rule
+          (λ (_, resumes).
+            saving_all code frame p
+              (seq (set_state code k) (seq (label k) (restore_all code kept rest))) s kept A slots
+              (λ i. (e i).0.0)
+              (record {
+                it =
+                    before_label (set_state code k) k (restore_all code kept rest) s
+                      ((storing
+                          {Γ = running_with frame p saved.1 (room (int_type u32) c.tag)
+                            (mean (P c.now)) c.resuming.passed}
+                          {A = saved.0} {s = after} {c = int_type u32} {p = c.tag}
+                          {v = state_value k} "tag" (λ i. (e i).0.1.0) itself).run
+                        (taking [ "tag", "frame", "state", "passed" ] (
+                          with_fewer (settled to_go_on after) c.resuming.arguments
+                            (λ i. (e i).0.1.1) (first _ ⨾ mono itself (assoc' _ _ _)) resumes))).it;
+              }))
+          (restoring_at {around = around} saved.1 P rest on_cancel s (λ i. (e i).1) cancels goes_on)

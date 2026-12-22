@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stores.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use Goal
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Convention use type_of
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleDenotation.Context use Action, concrete, has_type, performs, type_layout, with_layout
+from RattleDenotation.Denotation use Flow, normally, or_fault, run_action
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals, holds_of, needed_align, store_action
+from RattleDenotation.Operations use Call, Op, on_memory
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use stays_encoded
+from RattleIeee.Bits use nan_bits
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Floats use forget_nan, is_pattern
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place, Ty, constant, copy
+from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
+from RattleLanguage.Value use Pointer, Value, any_bytes, has_nan, uninit, unit
+use RattleMachine.History
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleMini.Objects use Object, size
+from RattleMini.Operands use local, place, read, write
+from RattleMini.Simple use simple, sized_place
+from RattleMini.Words use Command
+from RattleMiniProof.Activation.Accesses use HasStored, after_storing, is_aside, mirs_are_apart
+from RattleMiniProof.Activation.Assigning use
+    Poised, home_is, poised, scene_in, temporary_is_scratch, view_of
+from RattleMiniProof.Activation.Changes use home_address, home_facts, value_is_of
+from RattleMiniProof.Activation.Trees use along, choosing, if_found, no_action, regrouped
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, AgreeOutside, At, Described, Heap, IsFrame, IsOwed, PublicIn, Scope, encoding_in
+from RattleMiniProof.Machine.Scene use after_in
+from RattleMiniProof.Objects.Building use copy_copies, move_found
+from RattleMiniProof.Objects.Claims use Changes, SameOutside
+from RattleMiniProof.Objects.Layouts use size_found
+from RattleMiniProof.Objects.Typing use is_of_encoded, size_of_value, stands_for
+from RattleMiniProof.Operands.Places use by_option, located, on_x86, still_points
+from RattleMiniProof.Operands.Reading use local_found, write_writes
+from RattleMiniProof.Simple.Claims use IsSimple
+from RattleMiniProof.Simple.Memory.Steps use as_action, layout_found, view_later
+from RattleTrees.Node use choose, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use node-bind, pure-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {h : Heap}
+    {s : Core} (now : Poised this scope locals h s) where
+  -- The code catches up with what MIR has stored.
+  pub caught_up :
+      (pointer : Pointer) (is_public : PublicIn this h.memory pointer.provenance) (count align : ℕ)
+      (encoded : Bytes) (memory : Memory) (touched : List History.Access) (new : ℕ → ℕ)
+      → HasStored h s now.frame now.well_formed pointer is_public count align encoded memory touched
+      → SameOutside (pointer.address % 2 ^ 64) count new s.bytes
+      → ((i : ℕ)
+          → i < count
+          → encoding_in this h.memory (encoded i) (new (pointer.address % 2 ^ 64 + i)))
+      → (bytes : ℕ → ℕ) → AgreeOutside this bytes new
+      → IsFrame this scope locals memory bytes
+  caught_up pointer _ count _ encoded _ _ new stored only stands bytes agree =
+      let start = pointer.address % 2 ^ 64 in
+      stored.catches_up bytes
+        (λ i inside.
+          subst (encoding_in this h.memory (encoded i))
+            (sym (
+              agree (start + i)
+                (is_aside stored.hidden stored.are_mirs (start + i) omega (omega only inside)).0))
+            (stands i inside))
+        λ a. elim (temporary_is_scratch now a) [
+          | inr is_scratch ↦ inr (inr is_scratch)
+          | inl is_not ↦
+              let cases : ((a < start) ⊎ (start + count ≤ a))
+                  ⊎ ((start ≤ a) × (a < start + count)) =
+                omega in
+              elim cases [
+                | inl outside ↦ inl (agree a is_not ∙ only a outside)
+                | inr inside ↦ inr (inl inside)
+              ]
+        ]
+
+  picks_nans :
+      {goal : Goal (runner_of this.host)} {frames : List Stack.Frame} {pc : ℕ} (test : Bool)
+      (nans : ℕ) (next : ℕ → Computation)
+      → At this goal frames (next (cond test nans 0)) h pc s
+      → At this goal frames (cond test (node (choose ω pure)) (pure 0) >>= next) h pc s
+  picks_nans false _ next rest = along (pure-bind 0 next) rest
+  picks_nans true nans next rest =
+      along (node-bind _ next)
+        (choosing ω (λ it. pure it >>= next) nans (along (pure-bind nans next) rest))
+
+scalar_has_bits : (ty : Ty) (bits : ℕ) (value : Value)
+    → constant_value ty bits ≡ some value
+    → (has_nan value ≡ false)
+      ⊎ ((format : _) × (ty ≡ Ty.maybe_nan format)
+          × (nan_bits format bits ≡ true)
+          × (type_of value ≡ scalar (Ty.maybe_nan format)))
+scalar_has_bits (Ty.maybe_nan format) bits value found =
+    let same = (only_if_found (is_pattern format bits) (forget_nan format bits) found).1 in
+    by_test (nan_bits format bits) (λ is_nan. inr (format, refl, is_nan, ap type_of (sym same)))
+      λ is_not. inl (ap has_nan (sym same) ∙ rw is_not)
+scalar_has_bits Ty.unit _ _ found = inl (ap has_nan (sym (only_if_found _ _ found).1))
+scalar_has_bits Ty.bool _ _ found = inl (ap has_nan (sym (only_if_found _ _ found).1))
+scalar_has_bits (Ty.int _) _ _ found = inl (ap has_nan (sym (only_if_found _ _ found).1))
+scalar_has_bits (Ty.float _) _ _ found = inl (ap has_nan (sym (only_if_found _ _ found).1))
+scalar_has_bits Ty.raw_pointer _ _ found = inl (ap has_nan (sym (some-injective _ _ found)))
+scalar_has_bits _ _ _ found = absurd (cc only found)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- A constant that the code writes is no NaN without bits.
+  has_no_nan :
+      (ty : Ty) (bits : ℕ) (to : Object) (command : Command) (value : Value) (locals : Locals)
+      → write this.context this.plan this.host.places (constant ty bits) to ≡ some command
+      → Meaning.read this.context locals (constant ty bits) ≡ some value
+      → (type_of value ≡ to.type)
+        ⊎ ((type_of value ≡ scalar Ty.raw_pointer) × (to.type ≡ scalar Ty.non_null))
+      → has_nan value ≡ false
+  unfolding write read
+  has_no_nan ty bits to command value _ writes found typed =
+      let (first, is_first, kept) = bind_found _ _ found in
+      let same : first ≡ value = (only_if_found (has_type this.context first ty) first kept).1 in
+      let (own, is_own, made) = bind_found (concrete this.context ty) _ is_first in
+      subst (λ it. has_nan it ≡ false) same (by_type own first is_own made (rw same typed))
+    where
+      by_type : (own : Concrete) (first : Value)
+          → concrete this.context ty ≡ some own
+          → (elim own as (λ _. Option Value) [
+            | scalar known ↦ constant_value known bits
+            | maybe_uninit_of inner ↦
+                bind
+                  (type_layout this.context ty)
+                  λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+            | _ ↦ none
+          ])
+            ≡ some first
+          → (type_of first ≡ to.type)
+            ⊎ ((type_of first ≡ scalar Ty.raw_pointer) × (to.type ≡ scalar Ty.non_null))
+          → has_nan first ≡ false
+      by_type (scalar known) first is_own made fits = elim (scalar_has_bits known bits first made) [
+        | inl plain ↦ plain
+        | inr (format, is_kind, is_nan, is_type) ↦ elim fits [
+          | inl own ↦ absurd (cc only (rw (sym own ∙ is_type, is_own, is_kind, is_nan) at writes))
+          | inr (is_raw, _) ↦ absurd (cc only (sym is_type ∙ is_raw))
+        ]
+      ]
+      by_type (maybe_uninit_of _) _ _ made _ =
+          let (_, _, it) = bind_found (type_layout this.context ty) _ made in
+          ap has_nan (sym (only_if_found (eqb bits 0) _ it).1)
+      by_type _ _ _ made _ = absurd (cc only made)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {h : Heap}
+    {s : Core} (now : Poised this scope locals h s) (name : Place) (to : Object)
+    (is_place : place this.context this.plan this.host.places name ≡ some to) (command : Command)
+    (pointer : Pointer)
+    (finds : (next : Pointer → Concrete → Option Action)
+      → Meaning.with_place this.context locals name next ≡ next pointer to.type)
+    (is_public : PublicIn this h.memory pointer.provenance) (layout : Layout)
+    (has_layout : layout_of this.context.declarations to.type ≡ some layout)
+    (has_size : size this.context.declarations to.type ≡ some layout.size) (value : Value) where
+  abbrev start : ℕ
+  start = pointer.address % 2 ^ 64
+
+  -- With this choice of bits for NaNs, the command stores what MIR does.
+  abbrev Stores : (nans : ℕ) → Type 0
+  Stores nans =
+      (encoded : Bytes) (memory : Memory) (touched : List History.Access)
+      → layout.encode nans value ≡ some encoded
+      → HasStored h s now.frame now.well_formed pointer is_public layout.size
+          (needed_align name layout.align) encoded memory touched
+      → IsOwed this scope command locals (record { memory = memory; touched = touched }) s
+
+  is_owed :
+      (encoded : Bytes) (memory : Memory) (touched : List History.Access)
+      (stored : HasStored h s now.frame now.well_formed pointer is_public layout.size
+        (needed_align name layout.align)
+        encoded memory touched)
+      → let scene = scene_in (
+          view_later now
+            (record { memory = memory; touched = touched })
+            stored.grows.0 stored.hidden) in
+        Changes scene command start layout.size
+        → ((i : ℕ)
+            → i < layout.size
+            → encoding_in this h.memory (encoded i) (after_in scene command (start + i)))
+        → IsOwed this scope command locals (record { memory = memory; touched = touched }) s
+  is_owed encoded memory touched stored changes stands = record {
+    registers = now.registers;
+    has_image = now.frame.is_laid_out.has_image;
+    can_run = changes.can_run;
+    gives =
+        caught_up now pointer is_public layout.size _ encoded memory touched _ stored changes.only
+          stands;
+  }
+
+  stores_operand : (a : Operand)
+      → write this.context this.plan this.host.places a to ≡ some command
+      → Meaning.read this.context locals a ≡ some value
+      → (nans : ℕ) × Stores (cond (has_nan value) nans 0)
+  unfolding write
+  stores_operand (copy index) writes is_value =
+      let has = now.frame.has_values index value is_value in
+      let facts = home_facts this index has.home has.is_home in
+      let (from, is_local, moves) =
+        bind_found (local this.context this.plan this.host.places index) _ writes in
+      let (home, is_home, is_object) = local_found {this = this} index from is_local in
+      let same_home : home ≡ has.home = some-injective _ _ (sym is_home ∙ has.is_home) in
+      let (room, has_room, is_copy) = move_found this.context.declarations to from command moves in
+      let same_room : room ≡ layout.size = some-injective _ _ (sym has_room ∙ has_size) in
+      (has.holds.nans,
+        λ encoded memory touched encodes stored.
+          let later : Heap = record { memory = memory; touched = touched } in
+          let view = view_later now later stored.grows.0 stored.hidden in
+          let (sized, stands) =
+            stands_for this.context.declarations (on_x86 this) (Described this) h.memory to.type
+              layout _ value encoded _ has.holds has_layout encodes λ is_nan. rw is_nan in
+          let same_size : layout.size ≡ has.home.size =
+            sym sized
+            ∙ size_of_value this.context.declarations value has.home.type has.home.size
+                (value_is_of this has) facts.has_size in
+          let (changes, copies) =
+            copy_copies (scene_in view) to.address from.address start (home_address this has.home)
+              layout.size (still_points view name to pointer is_place finds)
+              (rw (is_object, same_home)
+                (home_is this later s.bytes now.well_formed.has_bytes has.home facts))
+              stored.can_write (rw same_size (view.can_read has.home facts))
+              (omega only (same_size,
+                mirs_are_apart stored.hidden stored.are_mirs (home_address this has.home)
+                  has.home.size
+                  λ a low high. inl (inl (omega only (facts.is_inside, low, high))))) in
+          is_owed encoded memory touched stored (rw (is_copy, same_room) changes)
+            λ i inside. rw (is_copy, same_room, copies i inside) (stands i inside))
+  stores_operand (constant ty bits) writes is_value = (0,
+      λ encoded memory touched encodes stored.
+        let later : Heap = record { memory = memory; touched = touched } in
+        let view = view_later now later stored.grows.0 stored.hidden in
+        let plain =
+          has_no_nan this ty bits to command value locals writes is_value
+            (own_layout this.context.declarations to.type layout _ value encoded has_layout
+              encodes).4 in
+        let at_zero : layout.encode 0 value ≡ some encoded = rw plain at encodes in
+        let done =
+          write_writes view (constant ty bits) to command start layout.size value writes is_value
+            (is_of_encoded this.context.declarations value to.type layout encoded has_layout
+              at_zero)
+            has_size (still_points view name to pointer is_place finds) stored.can_write
+            λ _ _ never. absurd (cc only never) in
+        let (_, stands) =
+          stands_for this.context.declarations (on_x86 this) (Described this) memory to.type layout
+            0 value encoded _ done.holds has_layout at_zero
+            λ is_nan. absurd (cc only (sym plain ∙ is_nan)) in
+        is_owed encoded memory touched stored done.changes
+          λ i inside. stays_encoded (Described this) stored.grows.1 _ _ (stands i inside))
+
+pub stores :
+    {linked : Linked} (this : Activation linked) (scope : Scope this) (to : Place) (a : Operand)
+    → IsSimple this scope (Mir.store to a)
+unfolding simple
+stores this scope name a command found goal locals h pc s rest ready next =
+    let (it, is_sized, writes) =
+      bind_found (sized_place this.context this.plan this.host.places name) _ found in
+    let (to, is_place, more) =
+      bind_found (place this.context this.plan this.host.places name) _ is_sized in
+    let (room, has_room, same) = bind_found (size this.context.declarations to.type) _ more in
+    let (layout, has_layout, is_room) =
+      size_found this.context.declarations to.type room has_room in
+    let has_size = has_room ∙ ap some (sym is_room) in
+    let source = Meaning.read this.context locals a in
+    let ending : Value → Tree (Op ⊕ Call) Flow = λ _. pure (normally locals) in
+    let then = λ (nans : ℕ). run_action (store_action this.context locals name a nans) >>= ending in
+    let afterwards = λ (it : Value). ending it >>= rest in
+    let storing = λ (pointer : Pointer) (layout : Layout) (bytes : Bytes).
+      performs (on_memory (store pointer layout.size (needed_align name layout.align) bytes))
+        λ _. some unit in
+    let encoding = λ (nans : ℕ) (pointer : Pointer) (layout : Layout).
+      bind (bind source (layout.encode nans)) (storing pointer layout) in
+    let action = λ (nans : ℕ) (pointer : Pointer) (ty : Concrete).
+      with_layout this.context ty (encoding nans pointer) in
+    poised ready.registers ready.frame λ now.
+      regrouped _ then rest (elim (located (view_of now) name to is_place) [
+        | inl faults ↦
+            picks_nans now (holds_of source has_nan) 0 (λ nans. then nans >>= rest)
+              (regrouped _ ending rest
+                (as_action now afterwards (faults (action _)) (no_action afterwards)))
+        | inr (pointer, finds, _, is_public) ↦
+            let laid = λ (nans : ℕ).
+              finds (action nans)
+              ∙ layout_found this.context to.type layout (encoding nans pointer) has_layout in
+            by_option source
+              (λ missing.
+                picks_nans now (holds_of source has_nan) 0 (λ nans. then nans >>= rest)
+                  (regrouped _ ending rest (
+                    as_action now afterwards
+                      (laid _
+                        ∙ ap
+                            (λ it.
+                              bind (bind it (layout.encode (cond (holds_of source has_nan) 0 0)))
+                                (storing pointer layout))
+                            missing)
+                      (no_action afterwards))))
+              λ value is_value.
+                let (nans, does) =
+                  stores_operand now name to is_place command pointer finds is_public layout
+                    has_layout has_size value a (rw (some-injective to it same) writes) is_value in
+                let chosen = cond (holds_of source has_nan) nans 0 in
+                picks_nans now (holds_of source has_nan) nans (λ nans. then nans >>= rest)
+                  (regrouped _ ending rest (
+                    as_action now afterwards (laid chosen) (
+                      if_found afterwards (bind source (layout.encode chosen))
+                        (storing pointer layout)
+                        λ encoded encodes. along (node-bind _ afterwards) (
+                          after_storing h s now.frame now.well_formed pointer is_public layout.size
+                            _ encoded (λ _. or_fault (some unit) >>= afterwards)
+                            λ memory touched stored.
+                              along (pure-bind unit afterwards ∙ pure-bind (normally locals) rest) (
+                                next locals _ s
+                                  (does encoded memory touched (rw is_value at encodes) stored))))))
+      ])

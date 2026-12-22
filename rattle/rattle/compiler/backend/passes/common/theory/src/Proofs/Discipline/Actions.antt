@@ -1,0 +1,469 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- An expression neither allocates nor frees storage, and only its intrinsic can sleep or ask.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use
+    Action, Context, as_number, as_pointer, as_usize, concrete, gives, has_type, type_layout
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, cast_by, evaluate, gives_in, part_too_deep, read_any, read_as,
+    read_generic, read_pointee, store_action, union_value, with_bits, with_field, with_place
+from RattleDenotation.Intrinsics use
+    as_callee, as_struct, as_word, atomic_layout, fetched, in_one_block, intrinsic_action, updating
+from RattleDenotation.Operations use find_thread_local, on_world
+from RattleDenotation.Vectors use
+    Plan, as_all_ones, as_index, as_vector, bitmask, build, fold_from, for_lanes, in_lane,
+    is_active, just, lane_of, lane_pointer, loads, plan_for, read_lane, read_lane_as, read_vector,
+    read_words, shuffled, stores, top_bit
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.Layout use has_overlaid_fields, layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, funnel_value, mul_add_value, reinterpreted_value,
+    rounded_value, saturated_value, truncated_value, unary_mode, unary_value, wide_values
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Mask, Mode, Operand, Ordering, Place, Rvalue, Ty, VectorOp, any_nan,
+    can_fetch, deref, element_of, field_of, further, u32, u64, unaligned, works_on_lanes
+from RattleLanguage.Target use has_intrinsic, signed_word
+from RattleLanguage.Types use
+    Concrete, array_of, as_const, instantiate, lookup, same_type, scalar, simd_of, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, byte, eqb_IntTy, from_values, has_nan, no_provenance, ptr, to_values
+from RattleMirOptimizer.Proofs.Discipline.Modes use intrinsic_suits, rvalue_suits, vector_suits
+from RattleMirOptimizer.Proofs.Discipline.Trees use Effect, effect_of, no_effect, requests, sleeps
+from RattleMirOptimizer.Proofs.Renaming use or_overflow
+from RattleTrees.Node use op
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub suits : (loose mode : Bool) → Effect → Bool
+suits loose mode sleeps = loose || mode
+suits loose mode requests = loose || not mode
+suits _ _ no_effect = true
+suits _ _ _ = false
+
+abbrev pub is_flat : (loose mode : Bool) → Option Action → Bool
+is_flat loose mode (some (op o _)) = suits loose mode (effect_of o)
+is_flat _ _ _ = true
+
+pub record Flat (loose mode : Bool) (action : Option Action) : Type 0 where
+  pub out : is_flat loose mode action ≡ true
+
+abbrev pub AreFlat : (loose mode : Bool) → List (Option Action) → Type 0
+AreFlat _ _ [] = Unit
+AreFlat loose mode (first ∷ rest) = Flat loose mode first × AreFlat loose mode rest
+
+abbrev pub LanesAreFlat : (loose mode : Bool) → Option Plan → Type 0
+LanesAreFlat loose mode (some it) = AreFlat loose mode it.lanes
+LanesAreFlat _ _ none = Unit
+
+pub record FlatPlan (loose mode : Bool) (it : Option Plan) : Type 0 where
+  pub out : LanesAreFlat loose mode it
+
+abbrev GoesOnFlat : (loose mode : Bool) → (Pointer → Concrete → Option Action) → Type 0
+GoesOnFlat loose mode next = (pointer : Pointer) (ty : Concrete) → Flat loose mode (next pointer ty)
+
+mod _ {loose mode : Bool} where
+  pub flat : {action : Option Action} → is_flat loose mode action ≡ true → Flat loose mode action
+  flat p = record { out = p }
+
+  pub flat_bind : {A : Type 0} (first : Option A) {f : A → Option Action}
+      → ((a : A) → Flat loose mode (f a))
+      → Flat loose mode (bind first f)
+  flat_bind (some a) h = h a
+  flat_bind none _ = flat refl
+
+  flat_cond : (test : Bool) {a b : Option Action}
+      → Flat loose mode a
+      → Flat loose mode b
+      → Flat loose mode (cond test a b)
+  flat_cond true h _ = h
+  flat_cond false _ h = h
+
+  flat_layout : (it : Option Layout) {f : Layout → Option Action}
+      → ((a : Layout) → Flat loose mode (f a))
+      → Flat loose mode (or_overflow it f)
+  flat_layout (some a) h = h a
+  flat_layout none _ = flat refl
+
+  flat_bits : (value : Value) → Flat loose mode (with_bits value)
+  flat_bits (Value.maybe_nan _ (some _)) = flat refl
+  flat_bits _ = flat refl
+
+  flat_in : (how : Mode) (value : Value) → Flat loose mode (gives_in how value)
+  flat_in any_nan value = flat_bits value
+  flat_in _ _ = flat refl
+
+  plan_bind : {A : Type 0} (first : Option A) {f : A → Option Plan}
+      → ((a : A) → FlatPlan loose mode (f a))
+      → FlatPlan loose mode (bind first f)
+  plan_bind (some a) h = h a
+  plan_bind none _ = record { out = tt }
+
+  plan_if : (test : Bool) (value : Value) → FlatPlan loose mode (cond test (just value) none)
+  plan_if true _ = record { out = tt }
+  plan_if false _ = record { out = tt }
+
+  one_lane : (action : Option Action) (result : List Value → Value)
+      → Flat loose mode action
+      → FlatPlan loose mode (some (record { lanes = [ action ]; result = result }))
+  one_lane _ _ h = record { out = (h, tt) }
+
+  flat_lanes : (count : ℕ) (f : ℕ → Option Action)
+      → ((i : ℕ) → Flat loose mode (f i))
+      → AreFlat loose mode (for_lanes count f)
+  flat_lanes zero _ _ = tt
+  flat_lanes (suc count) f h = (h 0, flat_lanes count (λ i. f (suc i)) λ i. h (suc i))
+
+  many_lanes : (count : ℕ) (f : ℕ → Option Action) (result : List Value → Value)
+      → ((i : ℕ) → Flat loose mode (f i))
+      → FlatPlan loose mode (some (record { lanes = for_lanes count f; result = result }))
+  many_lanes count f _ h = record { out = flat_lanes count f h }
+
+mod _ {loose mode : Bool} (context : Context) where
+  update_is_flat : (how : BinaryOp) (order : Ordering) (ty : Ty) (pointer : Pointer) (value : Value)
+      → Flat loose mode (updating context how order ty pointer value)
+  update_is_flat how _ ty _ value = flat_bind (atomic_layout context ty) λ it.
+      flat_bind
+        (cond (can_fetch how)
+          (bind (bind (it.decode λ _. byte 0 no_provenance) λ old. fetched context how old value)
+            (it.encode 0))
+          none)
+        λ _. flat refl
+
+  intrinsic_is_flat : (name : Intrinsic) (values : List Value)
+      → intrinsic_suits loose mode name ≡ true
+      → Flat loose mode (intrinsic_action context name values)
+  intrinsic_is_flat (Intrinsic.wide how pair) values _ =
+      flat_bind (bind (concrete context pair) (as_struct context))
+        λ _. flat_bind (wide_values how values) λ _. flat refl
+  intrinsic_is_flat Intrinsic.funnel_shl values _ =
+      flat_bind (funnel_value true values) λ _. flat refl
+  intrinsic_is_flat Intrinsic.funnel_shr values _ =
+      flat_bind (funnel_value false values) λ _. flat refl
+  intrinsic_is_flat (Intrinsic.select ty) [ Value.bool _, a, b ] _ =
+      flat_cond (has_type context a ty && has_type context b ty) (flat refl) (flat refl)
+  intrinsic_is_flat (Intrinsic.repeat ty) [ a ] _ = flat_bind (concrete context ty) (elim [
+    | array_of element _ ↦
+        flat_bind (layout_of context.declarations element)
+          λ it. flat_bind (it.encode 0 a) λ _. flat refl
+    | _ ↦ flat refl
+  ])
+  intrinsic_is_flat (Intrinsic.transmute from to) [ a ] _ =
+      flat_bind (type_layout context from) λ old. flat_bind (type_layout context to) λ new.
+        flat_cond (has_nan a) (flat refl) (
+          flat_bind (cond (eqb old.size new.size) (bind (old.encode 0 a) new.decode) none)
+            λ _. flat refl)
+  intrinsic_is_flat (Intrinsic.black_box ty) [ a ] _ =
+      flat_cond (has_type context a ty) (flat refl) (flat refl)
+  intrinsic_is_flat Intrinsic.prefetch [ ptr _ ] _ = flat refl
+  intrinsic_is_flat Intrinsic.spin_loop [] _ = flat refl
+  intrinsic_is_flat Intrinsic.offset [ ptr _, Value.int ty _ ] _ =
+      flat_cond (eqb_IntTy ty (signed_word context.declarations.target)) (flat refl) (flat refl)
+  intrinsic_is_flat Intrinsic.distance [ ptr to, ptr from ] _ =
+      flat_cond (in_one_block to.provenance from.provenance || eqb to.address from.address)
+        (flat refl) (flat refl)
+  intrinsic_is_flat Intrinsic.addr [ ptr _ ] _ = flat refl
+  intrinsic_is_flat Intrinsic.with_addr [ ptr _, a ] _ =
+      flat_bind (as_usize context a) λ _. flat refl
+  intrinsic_is_flat Intrinsic.expose_provenance [ ptr _ ] _ = flat refl
+  intrinsic_is_flat Intrinsic.with_exposed_provenance [ a ] _ =
+      flat_bind (as_usize context a) λ _. flat refl
+  intrinsic_is_flat Intrinsic.map_pages [ a ] h = flat_bind (as_usize context a) λ _. flat h
+  intrinsic_is_flat Intrinsic.unmap_pages [ ptr _, a ] h =
+      flat_bind (as_usize context a) λ _. flat h
+  intrinsic_is_flat Intrinsic.remap_pages [ ptr _, a, b ] h =
+      flat_bind (as_usize context a) λ _. flat_bind (as_usize context b) λ _. flat h
+  intrinsic_is_flat Intrinsic.map_file [ a, b, c ] h =
+      flat_bind (as_usize context a)
+        λ _. flat_bind (as_usize context b) λ _. flat_bind (as_usize context c) λ _. flat h
+  intrinsic_is_flat Intrinsic.advise_file [ ptr _, a, b ] h =
+      flat_bind (as_usize context a) λ _. flat_bind (as_usize context b) λ _. flat h
+  intrinsic_is_flat (Intrinsic.atomic_load _ ty) [ ptr _ ] _ =
+      flat_bind (atomic_layout context ty) λ it. flat refl
+  intrinsic_is_flat (Intrinsic.atomic_store _ ty) [ ptr _, a ] _ =
+      flat_bind (atomic_layout context ty) λ it. flat_bind (it.encode 0 a) λ _. flat refl
+  intrinsic_is_flat (Intrinsic.swap _ ty) [ ptr _, a ] _ =
+      flat_bind (atomic_layout context ty) λ it. flat_bind (it.encode 0 a) λ _. flat refl
+  intrinsic_is_flat (Intrinsic.compare_exchange _ ty) [ ptr _, a, b ] _ =
+      flat_bind (atomic_layout context ty) λ it.
+        flat_bind
+          (bind (it.encode 0 a) (read_number context.declarations.target.endianness it.size))
+          λ _. flat_bind (it.encode 0 b) λ _. flat refl
+  intrinsic_is_flat (Intrinsic.fetch how order ty) [ ptr pointer, a ] _ =
+      update_is_flat how order ty pointer a
+  intrinsic_is_flat Intrinsic.fence [] _ = flat refl
+  intrinsic_is_flat Intrinsic.spawn [ a, ptr _, b ] h =
+      flat_bind (as_callee a) λ _. flat_bind (as_number u64 b) λ _. flat h
+  intrinsic_is_flat Intrinsic.wait [ ptr _, a ] h = flat_bind (as_number u32 a) λ _. flat h
+  intrinsic_is_flat Intrinsic.wait [ ptr _, a, b ] h =
+      flat_bind (as_number u64 b) λ _. flat_bind (as_number u32 a) λ _. flat h
+  intrinsic_is_flat Intrinsic.wake [ ptr _ ] _ = flat refl
+  intrinsic_is_flat Intrinsic.wake [ ptr _, a ] _ = flat_bind (as_number u32 a) λ _. flat refl
+  intrinsic_is_flat _ _ _ = flat refl
+
+  mod _ (locals : Locals) where
+    field_is_flat : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+        → GoesOnFlat loose mode next
+        → GoesOnFlat loose mode (with_field context locals variant index next)
+    field_is_flat variant index _ h _ ty = flat_layout (layout_of context.declarations ty) λ _.
+        flat_bind (shape_of context.declarations ty) λ shape.
+          flat_bind (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) λ _.
+            flat_bind (variants_of context.declarations ty) λ variants.
+              flat_bind (bind (get_elem? variants variant) λ types. get_elem? types index)
+                λ _. h _ _
+
+    place_is_flat : (place : Place) (next : Pointer → Concrete → Option Action)
+        → GoesOnFlat loose mode next
+        → Flat loose mode (with_place context locals place next)
+    place_is_flat (deref a ty) _ h =
+        flat_bind (bind (Expressions.read context locals a) as_pointer)
+          λ pointer. flat_bind (concrete context ty) (h pointer)
+    place_is_flat (field_of place variant index) next h =
+        place_is_flat place _ (field_is_flat variant index next h)
+    place_is_flat (unaligned place) next h = place_is_flat place next h
+    place_is_flat (further place a) _ h =
+        flat_bind (bind (Expressions.read context locals a) (as_word context)) λ _.
+          place_is_flat place _ λ _ ty. flat_layout (layout_of context.declarations ty) λ _. h _ _
+    place_is_flat (element_of place a) next h =
+        flat_bind (bind (Expressions.read context locals a) (as_usize context)) λ index.
+          place_is_flat place _ λ pointer. elim [
+            | array_of element count ↦ field_is_flat 0 index next h pointer (array_of element count)
+            | simd_of element count ↦ field_is_flat 0 index next h pointer (simd_of element count)
+            | _ ↦ flat refl
+          ]
+
+    pub store_is_flat : (place : Place) (source : Operand) (nans : ℕ)
+        → Flat loose mode (store_action context locals place source nans)
+    store_is_flat place a nans = place_is_flat place _ λ _ ty.
+        flat_layout (layout_of context.declarations ty)
+          λ it. flat_bind (bind (Expressions.read context locals a) (it.encode nans)) λ _. flat refl
+
+    pub evaluate_is_flat : (rvalue : Rvalue)
+        → rvalue_suits loose mode rvalue ≡ true
+        → Flat loose mode (evaluate context locals rvalue)
+    evaluate_is_flat (Rvalue.operand a) _ =
+        flat_bind (Expressions.read context locals a) λ _. flat refl
+    evaluate_is_flat (Rvalue.unary how ty a) _ =
+        flat_bind (bind (read_as context locals ty a) (unary_value how)) (flat_in (unary_mode how))
+    evaluate_is_flat (Rvalue.binary how ty a b) _ = flat_bind (read_as context locals ty a) λ x.
+        flat_bind (Expressions.read context locals b)
+          λ y. flat_bind (binary_value how x y) (flat_in (binary_mode how))
+    evaluate_is_flat (Rvalue.mul_add how ty a b c) _ = flat_bind (read_as context locals ty a) λ x.
+        flat_bind (Expressions.read context locals b) λ y.
+          flat_bind (Expressions.read context locals c)
+            λ z. flat_bind (mul_add_value how x y z) (flat_in how)
+    evaluate_is_flat (Rvalue.cast from to a) _ =
+        flat_bind (cast_by context locals cast_value from to a) λ _. flat refl
+    evaluate_is_flat (Rvalue.truncating_cast from to a) _ =
+        flat_bind (cast_by context locals truncated_value from to a) λ _. flat refl
+    evaluate_is_flat (Rvalue.saturating_cast from to a) _ =
+        flat_bind (cast_by context locals saturated_value from to a) λ _. flat refl
+    evaluate_is_flat (Rvalue.bit_cast from to a) _ =
+        flat_bind (cast_by context locals reinterpreted_value from to a) λ _. flat refl
+    evaluate_is_flat (Rvalue.rounding_cast how from to a) _ =
+        flat_bind (cast_by context locals (rounded_value how) from to a) (flat_in how)
+    evaluate_is_flat (Rvalue.choose_bits format a) _ =
+        flat_bind (read_as context locals (Ty.maybe_nan format) a) flat_bits
+    evaluate_is_flat (Rvalue.construct ty variant sources) _ =
+        flat_bind (concrete context ty) λ own.
+          flat_bind (traverse (Expressions.read context locals) sources) λ values.
+            flat_cond (has_overlaid_fields context.declarations own)
+              (flat_bind (union_value context.declarations own variant (to_values values)) λ _. flat refl)
+              (flat refl)
+    evaluate_is_flat (Rvalue.extract a variant index) _ =
+        flat_bind (Expressions.read context locals a) (elim [
+          | aggregate _ own fields ↦
+              flat_cond (eqb own variant)
+                (flat_bind (get_elem? (from_values fields) index) λ _. flat refl) (flat refl)
+          | _ ↦ flat refl
+        ])
+    evaluate_is_flat (Rvalue.variant_of a) _ =
+        flat_bind (Expressions.read context locals a)
+          (elim [ aggregate _ _ _ ↦ flat refl | _ ↦ flat refl ])
+    evaluate_is_flat (Rvalue.load place) _ =
+        place_is_flat place _ λ _ ty. flat_layout (layout_of context.declarations ty) λ _. flat refl
+    evaluate_is_flat (Rvalue.address_of place) _ = place_is_flat place _ λ _ _. flat refl
+    evaluate_is_flat (Rvalue.variant_at place) _ = place_is_flat place _ λ _ ty.
+        flat_layout (layout_of context.declarations ty)
+          λ _. flat_bind (shape_of context.declarations ty) λ _. flat refl
+    evaluate_is_flat (Rvalue.size_of own) _ =
+        flat_bind (concrete context own)
+          λ ty. flat_layout (layout_of context.declarations ty) λ _. flat refl
+    evaluate_is_flat (Rvalue.align_of own) _ =
+        flat_bind (concrete context own)
+          λ ty. flat_layout (layout_of context.declarations ty) λ _. flat refl
+    evaluate_is_flat (Rvalue.size_from a) _ =
+        flat_cond (part_too_deep context locals a) (flat refl) (
+          flat_bind (bind (read_generic context locals a) (layout_of context.declarations))
+            λ _. flat refl)
+    evaluate_is_flat (Rvalue.align_from a) _ =
+        flat_cond (part_too_deep context locals a) (flat refl) (
+          flat_bind (bind (read_generic context locals a) (layout_of context.declarations))
+            λ _. flat refl)
+    evaluate_is_flat (Rvalue.function_pointer a) _ =
+        flat_cond (callee_too_deep context locals a) (flat refl)
+          (flat_bind (read_pointee context locals a) λ _. flat refl)
+    evaluate_is_flat (Rvalue.table_pointer index) _ =
+        flat_bind (lookup context.environment index) λ _. flat refl
+    evaluate_is_flat (Rvalue.thread_local_pointer id) _ =
+        flat_bind
+          (cond context.declarations.target.has_thread_locals
+            (context.declarations.thread_locals id) none)
+          λ item.
+            flat_bind
+              (instantiate context.declarations (record { parameter_count = 0; terms = item.terms })
+                [])
+              λ terms.
+                flat_bind (type_layout (record context { environment = terms }) item.type)
+                  {f = λ it.
+                    RattleDenotation.Context.performs
+                      (on_world (find_thread_local id it.size it.align)) λ p. some (ptr p)}
+                  λ _. flat refl
+    evaluate_is_flat (Rvalue.const_value index) _ =
+        flat_bind (bind (lookup context.environment index) as_const) λ _. flat refl
+    evaluate_is_flat (Rvalue.is_same a b) _ =
+        flat_cond (part_too_deep context locals a) (flat refl) (
+          flat_bind (read_any context locals a) λ _.
+            flat_cond (part_too_deep context locals b) (flat refl)
+              (flat_bind (read_any context locals b) λ _. flat refl))
+    evaluate_is_flat (Rvalue.intrinsic name sources) h =
+        flat_cond (has_intrinsic context.declarations.target name)
+          (flat_bind (traverse (Expressions.read context locals) sources)
+            λ values. intrinsic_is_flat name values h)
+          (flat refl)
+    evaluate_is_flat _ _ = flat refl
+
+  mod _ (locals : Locals) (ty : Ty) (nans : ℕ) where
+    built_is_flat : (f : Ty → ℕ → ℕ → Option Action)
+        → ((own : Ty) (count i : ℕ) → Flat loose mode (f own count i))
+        → FlatPlan loose mode (build context locals ty nans f)
+    built_is_flat f h = plan_bind (concrete context ty) (elim [
+      | simd_of (scalar own) count ↦ record { out = flat_lanes count (f own count) (h own count) }
+      | _ ↦ record { out = tt }
+    ])
+
+    lane_is_flat : (rvalue : Rvalue)
+        → rvalue_suits loose mode rvalue ≡ true
+        → (count i : ℕ) → Flat loose mode (in_lane context locals ty nans rvalue count i)
+    lane_is_flat rvalue h count i =
+        flat_cond (works_on_lanes rvalue)
+          (evaluate_is_flat (λ x. bind (locals x) (lane_of count i)) rvalue h) (flat refl)
+
+    ones_are_flat : (own : Ty) (action : Action) → Flat loose mode (as_all_ones own action)
+    ones_are_flat _ _ = flat grind_qf
+
+    stores_are_flat : (is_scattered : Bool) (mask : Mask) (a b : Operand)
+        → FlatPlan loose mode (stores context locals ty nans is_scattered mask a b)
+    stores_are_flat is_scattered mask a b = plan_bind (read_vector context locals ty nans b) λ it.
+        plan_bind (type_layout context it.lane_type) λ own. many_lanes (length it.values) _ _ λ i.
+          flat_bind (is_active context locals ty nans mask (length it.values) i) λ active.
+            flat_bind
+              (lane_pointer context locals ty nans is_scattered a (length it.values) i own.size)
+              λ _.
+                flat_bind (bind (get_elem? it.values i) (own.encode (nans / 256 ^ (i * own.size))))
+                  λ _. flat_cond active (flat refl) (flat refl)
+
+    loads_are_flat : (is_scattered : Bool) (mask : Mask) (a b : Operand)
+        → FlatPlan loose mode (loads context locals ty nans is_scattered mask a b)
+    loads_are_flat is_scattered mask a b = built_is_flat _ λ own count i.
+        flat_bind (is_active context locals ty nans mask count i) λ active.
+          flat_bind (read_lane_as context locals ty nans own b count i) λ _.
+            flat_bind (type_layout context own) λ it.
+              flat_bind (lane_pointer context locals ty nans is_scattered a count i it.size)
+                λ _. flat_cond active (flat refl) (flat refl)
+
+    shuffle_is_flat : (a b : Operand) (pick : ℕ → ℕ → Option ℕ)
+        → FlatPlan loose mode (shuffled context locals ty nans a b pick)
+    shuffle_is_flat a b pick = built_is_flat _ λ own count i.
+        flat_bind (read_vector context locals ty nans a) λ x.
+          flat_bind (read_vector context locals ty nans b) λ y. flat_bind (pick count i) λ index.
+            flat_cond (same_type (scalar x.lane_type) (scalar y.lane_type))
+              (flat_bind (get_elem? (x.values ++ y.values) index) λ _. flat refl) (flat refl)
+
+    pub plan_is_flat : (operation : VectorOp)
+        → vector_suits loose mode operation ≡ true
+        → FlatPlan loose mode (plan_for context locals ty nans operation)
+    plan_is_flat (VectorOp.each_lane rvalue) h = built_is_flat _ λ _. lane_is_flat rvalue h
+    plan_is_flat (VectorOp.all_ones_if test) _ =
+        built_is_flat _
+          λ own count i. flat_bind (in_lane context locals ty nans test count i) (ones_are_flat own)
+    plan_is_flat VectorOp.lane_indices _ =
+        built_is_flat (λ own _ i. elim own [ Ty.int it ↦ gives (Value.int it (pos i)) | _ ↦ none ])
+          (elim [ Ty.int _ ↦ λ _ _. flat refl | _ ↦ λ _ _. flat refl ])
+    plan_is_flat (VectorOp.select mask a b) _ = built_is_flat _ λ own count i.
+        flat_bind (is_active context locals ty nans mask count i) λ _.
+          flat_bind (read_lane_as context locals ty nans own a count i)
+            λ _. flat_bind (read_lane_as context locals ty nans own b count i) λ _. flat refl
+    plan_is_flat (VectorOp.fold how a b) _ = plan_bind (read_vector context locals ty nans b) λ it.
+        plan_bind (Expressions.read context locals a) λ x.
+          plan_bind (fold_from how x it.values)
+            λ y. one_lane (gives_in (binary_mode how) y) _ (flat_in (binary_mode how) y)
+    plan_is_flat (VectorOp.get_lane a b) _ = plan_bind (read_vector context locals ty nans a) λ it.
+        plan_bind (bind (Expressions.read context locals b) as_index)
+          λ index. plan_bind (get_elem? it.values index) λ _. record { out = tt }
+    plan_is_flat (VectorOp.set_lane a b c) _ = built_is_flat _ λ own count i.
+        flat_bind (bind (Expressions.read context locals b) as_index) λ index.
+          flat_bind (read_lane_as context locals ty nans own a count i) λ _.
+            flat_bind (Expressions.read context locals c)
+              λ _. flat_cond (ltb index count) (flat refl) (flat refl)
+    plan_is_flat (VectorOp.shuffle a b indices) _ =
+        shuffle_is_flat a b λ count i. cond (eqb (length indices) count) (get_elem? indices i) none
+    plan_is_flat (VectorOp.shuffle_by a b indices) _ =
+        shuffle_is_flat a b
+          λ count i. bind (read_lane context locals ty nans indices count i) as_index
+    plan_is_flat (VectorOp.swizzle block a b) _ = built_is_flat _ λ own count i.
+        flat_bind (read_vector context locals ty nans a) λ it.
+          flat_bind (bind (read_lane context locals ty nans b count i) as_index) λ _.
+            flat_bind
+              (elim it.lane_type as (λ _. Option Value) [
+                | Ty.int k ↦ some (Value.int k (pos 0))
+                | _ ↦ none
+              ])
+              λ _.
+                flat_bind
+                  (elim block as (λ _. Option (List Value)) [
+                    | some size ↦
+                        only_if (eqb (length it.values) count && eqb (count % size) 0)
+                          (take size (drop (i / size * size) it.values))
+                    | none ↦ some it.values
+                  ])
+                  λ _. flat refl
+    plan_is_flat (VectorOp.to_bitmask mask) _ =
+        plan_bind
+          (bind (read_vector context locals ty nans mask) λ it.
+            traverse {B = Bool} (elim [ Value.bool holds ↦ some holds | other ↦ top_bit other ])
+              it.values)
+          λ active. plan_if (leb (length active) 64) (Value.int u64 (pos (bitmask active)))
+    plan_is_flat (VectorOp.to_bools mask) _ =
+        built_is_flat _
+          λ own count i. flat_bind (is_active context locals ty nans mask count i) λ _. flat refl
+    plan_is_flat (VectorOp.from_array a) _ =
+        plan_bind (Expressions.read context locals a)
+          (elim [ aggregate (array_of _ _) _ _ ↦ record { out = tt } | _ ↦ record { out = tt } ])
+    plan_is_flat (VectorOp.to_array a) _ =
+        plan_bind (Expressions.read context locals a)
+          (elim [ aggregate (simd_of _ _) _ _ ↦ record { out = tt } | _ ↦ record { out = tt } ])
+    plan_is_flat (VectorOp.reinterpret a) _ = plan_bind (read_vector context locals ty nans a) λ it.
+        plan_bind (type_layout context (Ty.simd it.lane_type (length it.values))) λ old.
+          plan_bind (type_layout context ty) λ new.
+            plan_bind (bind (bind (Expressions.read context locals a) (old.encode nans)) new.decode)
+              λ value. plan_if (eqb old.size new.size && is_some (as_vector value)) value
+    plan_is_flat (VectorOp.masked_load mask a b) _ = loads_are_flat false mask a b
+    plan_is_flat (VectorOp.gather mask a b) _ = loads_are_flat true mask a b
+    plan_is_flat (VectorOp.masked_store mask a b) _ = stores_are_flat false mask a b
+    plan_is_flat (VectorOp.scatter mask a b) _ = stores_are_flat true mask a b
+    plan_is_flat (VectorOp.sha256_rounds a b) _ =
+        plan_bind (read_words context locals ty nans 8 a)
+          λ _. plan_bind (read_words context locals ty nans 4 b) λ _. record { out = tt }
+    plan_is_flat (VectorOp.sha256_schedule a) _ =
+        plan_bind (read_words context locals ty nans 16 a) λ _. record { out = tt }

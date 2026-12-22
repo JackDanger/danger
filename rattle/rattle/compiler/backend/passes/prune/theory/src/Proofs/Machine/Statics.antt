@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A static that both programs have gets the same layout and first value.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use ptr, uninit
+from RattleMachine.Statics use
+    Placement, add_static, position_of, value_of_constant, values_of_constants
+from RattleMemory.Memory use Block, Memory, allocate, holds_static, new_block, pointer_into, static
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
+from RattlePruning.Names use in_constant, in_constants, in_static, in_term, in_type
+from RattlePruning.Proofs.Code.Contexts use type_layouts_agree
+from RattlePruning.Proofs.Code.Operands use scalars_agree, to_values_is_live
+from RattlePruning.Proofs.Code.Types use
+    concrete_is_live, instances_agree, lookup_is_live, lookups_are_live
+from RattlePruning.Proofs.Covering use shows_each
+from RattlePruning.Proofs.Live use
+    Agree, Every, IfSome, LiveLayout, LiveNames, LiveTerms, LiveValue, LiveValues, Scene, Shown,
+    Visible, from_static, new_context, old, old_context, plain_scene, target
+from RattlePruning.Proofs.Options use
+    agree_bind, agree_some, every_head, every_left, every_repeat, every_right, found_holds,
+    if_found, no_element
+from RattlePruning.Pruned use PruningKeepsStatics, context_in, static_terms
+from RattlePruning.Vacated use all_pointed_to, pointed_to
+from RattleTables.Table use IsIn, gather
+from std.Bool use not
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub same_after : {A B : Type 0} (first : Result A) (f g : A → Result B)
+    → ((a : A) → f a ≡ g a)
+    → (first >>= f) ≡ (first >>= g)
+same_after (done a) _ _ same = same a
+same_after undefined _ _ _ = refl
+same_after impossible _ _ _ = refl
+
+same_if_found : {A B : Type 0} (new old : Option A) (f g : A → Result B)
+    → new ≡ old
+    → ((a : A) → old ≡ some a → f a ≡ g a)
+    → (required new >>= f) ≡ (required old >>= g)
+same_if_found _ (some a) f _ same next = ap (λ it. required it >>= f) same ∙ next a refl
+same_if_found _ none f _ same _ = ap (λ it. required it >>= f) same
+
+abbrev pub holding : List Static → Program → Program
+holding statics program = record program { statics = statics }
+
+-- The last steps of `add_static`.
+mod _ (program : Program) (placement : Placement program.declarations.target) (item : Static)
+    (memory : Memory) where
+  abbrev pub block_of : Layout → Bytes → Block
+  block_of layout bytes =
+      let addresses = range (placement.of_static item.id) layout.size in
+      record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+        writable = item.writable;
+      }
+
+  abbrev pub placing : Layout → Bytes → Result Memory
+  placing layout bytes =
+      allocate program.declarations.target (block_of layout bytes) layout.align memory
+      >>= λ allocated. done allocated.1
+
+  mod _ (contents : Static → Context → Layout → Option Bytes) (terms : Environment) where
+    abbrev pub filling : Layout → Result Memory
+    filling layout = required (contents item (context_in program terms) layout) >>= placing layout
+
+    abbrev pub laying : Result Memory
+    laying = required (type_layout (context_in program terms) item.type) >>= filling
+
+mod _ (scene : Scene) where
+  abbrev pub LiveStatic : Static → Type 0
+  LiveStatic item = LiveNames scene (in_static item) × Every (Shown scene) (pointed_to item.initial)
+
+  pub own_is_live :
+      (item : Static) → IsIn item scene.source.statics → Shown scene item.id → LiveStatic item
+  own_is_live item listed shown =
+      (record { at = λ _ found. from_static scene item listed shown found },
+        record { at = λ id found. scene.covers.of_pointer item id listed shown found })
+
+  mod _ (item : Static) (layout_names : LiveStatic item) where
+    front_names : LiveNames scene (gather in_term item.terms ++ in_type item.type)
+    front_names = every_left _ (in_constant item.initial) layout_names.0
+
+    pub static_terms_agree :
+        Agree (LiveTerms scene) (static_terms (target scene) item) (static_terms scene.source item)
+    static_terms_agree =
+        instances_agree scene (record { parameter_count = 0; terms = item.terms }) []
+          (every_left _ (in_type item.type) front_names) no_element
+
+    constant_names : LiveNames scene (in_constant item.initial)
+    constant_names = every_right (gather in_term item.terms ++ in_type item.type) _ layout_names.0
+
+    pub static_layouts_agree : (terms : Environment)
+        → static_terms scene.source item ≡ some terms
+        → Agree
+            (LiveLayout scene)
+            (type_layout (new_context scene terms) item.type)
+            (type_layout (old_context scene terms) item.type)
+    static_layouts_agree terms found =
+        type_layouts_agree scene terms
+          (found_holds (LiveTerms scene) found static_terms_agree.holds) item.type
+          (every_right (gather in_term item.terms) _ front_names)
+
+  -- The old program may put the hidden statics elsewhere.
+  pub record Moved (news olds : List Static) (placement : Placement (old scene).target)
+      (place : StaticId → ℕ) : Type 0 where
+    pub same_position : (id : StaticId) → position_of id news ≡ position_of id olds
+    pub is_visible : (id : StaticId) → Shown scene id → IfSome (Visible scene) (position_of id olds)
+    pub same_place : (id : StaticId) → Shown scene id → placement.of_static id ≡ place id
+
+  mod _ (news olds : List Static) (placement : Placement (old scene).target) (place : StaticId → ℕ)
+      (moved : Moved news olds placement place) where
+    abbrev pub elsewhere : Placement (old scene).target
+    elsewhere = record placement { of_static = place }
+
+    mod _ (inside : StaticId) (terms : Environment) (live_terms : LiveTerms scene terms) where
+      mutual
+        value_agrees : (constant : Constant)
+            → LiveNames scene (in_constant constant)
+            → Every (Shown scene) (pointed_to constant)
+            → Agree
+                (LiveValue scene)
+                (value_of_constant
+                  (holding news (target scene))
+                  placement inside
+                  (new_context scene terms)
+                  constant)
+                (value_of_constant
+                  (holding olds scene.source)
+                  elsewhere inside
+                  (old_context scene terms)
+                  constant)
+        value_agrees (scalar_constant ty bits) names _ =
+            scalars_agree scene terms live_terms ty bits names
+        value_agrees (aggregate_constant ty _ fields) names shown =
+            let later = values_agree fields (every_right (in_type ty) _ names) shown in
+            agree_bind _ _ _ _
+              (concrete_is_live scene terms ty live_terms (every_left (in_type ty) _ names))
+              λ _ is_live. agree_bind _ _ _ _ later λ _ are_live. agree_some _ (is_live, are_live)
+        value_agrees (repeat_constant ty count element) names shown =
+            let each = value_agrees element (every_right (in_type ty) _ names) shown in
+            agree_bind _ _ _ _
+              (concrete_is_live scene terms ty live_terms (every_left (in_type ty) _ names))
+              λ _ is_live. agree_bind _ _ _ _ each λ value live.
+                agree_some _ (is_live, to_values_is_live scene _ (every_repeat count value live))
+        value_agrees (function_constant _ indices) names _ =
+            agree_bind _ _ _ _ (lookups_are_live scene terms indices live_terms)
+              λ _ are_live. agree_some _ (every_head names, are_live)
+        value_agrees (table_constant index) _ _ =
+            agree_bind _ _ _ _ (lookup_is_live scene terms index live_terms)
+              λ _ is_live. agree_some _ is_live
+        value_agrees (static_constant id offset) _ shown =
+            agree_bind {P = Visible scene} _ _ _ _
+              (record {
+                same = moved.same_position id;
+                holds = moved.is_visible id (every_head shown);
+              })
+              λ position visible. record {
+                same = λ i. some (ptr
+                      (pointer_into position (moved.same_place id (every_head shown) i + offset)));
+                holds = visible;
+              }
+
+        values_agree : (constants : Constants)
+            → LiveNames scene (in_constants constants)
+            → Every (Shown scene) (all_pointed_to constants)
+            → Agree
+                (LiveValues scene)
+                (values_of_constants
+                  (holding news (target scene))
+                  placement inside
+                  (new_context scene terms)
+                  constants)
+                (values_of_constants
+                  (holding olds scene.source)
+                  elsewhere inside
+                  (old_context scene terms)
+                  constants)
+        values_agree no_constants _ _ = agree_some _ tt
+        values_agree (next_constant first rest) names shown =
+            let now =
+              value_agrees first (every_left (in_constant first) _ names)
+                (every_left (pointed_to first) _ shown) in
+            let later =
+              values_agree rest (every_right (in_constant first) _ names)
+                (every_right (pointed_to first) _ shown) in
+            agree_bind _ _ _ _ now
+              λ _ is_live. agree_bind _ _ _ _ later λ _ are_live. agree_some _ (is_live, are_live)
+
+    pub first_values_agree : (item : Static) (terms : Environment)
+        → LiveStatic item
+        → static_terms (holding olds scene.source) item ≡ some terms
+        → Agree
+            (LiveValue scene)
+            (value_of_constant
+              (holding news (target scene))
+              placement item.id
+              (new_context scene terms)
+              item.initial)
+            (value_of_constant
+              (holding olds scene.source)
+              elsewhere item.id
+              (old_context scene terms)
+              item.initial)
+    first_values_agree item terms listed found =
+        value_agrees item.id terms
+          (found_holds (LiveTerms scene) found (static_terms_agree item listed).holds) item.initial
+          (constant_names item listed) listed.1
+
+    mod _ (new_contents old_contents : Static → Context → Layout → Option Bytes)
+        (same_contents : (item : Static) (terms : Environment) (layout : Layout)
+          → LiveStatic item
+          → static_terms (holding olds scene.source) item ≡ some terms
+          → new_contents item (new_context scene terms) layout
+            ≡ old_contents item (old_context scene terms) layout) where
+      pub adds_same : (item : Static) (memory : Memory)
+          → LiveStatic item
+          → add_static (holding news (target scene)) placement new_contents item memory
+            ≡ add_static (holding olds scene.source) placement old_contents item memory
+      adds_same item memory listed =
+          same_after (require (all (λ block. not (holds_static item.id block)) memory)) _ _ λ _.
+            same_if_found (static_terms (holding news (target scene)) item)
+              (static_terms (holding olds scene.source) item)
+              (laying (holding news (target scene)) placement item memory new_contents)
+              (laying (holding olds scene.source) placement item memory old_contents)
+              (static_terms_agree item listed).same
+              λ terms found.
+                same_if_found (type_layout (new_context scene terms) item.type)
+                  (type_layout (old_context scene terms) item.type)
+                  (filling (holding news (target scene)) placement item memory new_contents terms)
+                  (filling (holding olds scene.source) placement item memory old_contents terms)
+                  (static_layouts_agree item listed terms found).same
+                  λ layout _.
+                    same_if_found (new_contents item (new_context scene terms) layout)
+                      (old_contents item (old_context scene terms) layout)
+                      (placing (holding olds scene.source) placement item memory layout)
+                      (placing (holding olds scene.source) placement item memory layout)
+                      (same_contents item terms layout listed found) λ _ _. refl
+
+pub pruning_keeps_statics : PruningKeepsStatics
+pruning_keeps_statics source main kept item pruned listed =
+    let scene = plain_scene pruned in
+    let live = own_is_live scene item listed refl in
+    ((static_terms_agree scene item live).same,
+      λ terms found. ((static_layouts_agree scene item live terms found).same,
+        λ placement.
+          (first_values_agree scene source.statics source.statics placement placement.of_static
+            (record {
+              same_position = λ _. refl;
+              is_visible = λ id _.
+                  if_found (Visible scene) _ λ position _. shows_each source.statics position;
+              same_place = λ _ _. refl;
+            })
+            item terms live found).same))

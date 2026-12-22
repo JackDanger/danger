@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What happens after a statement, and the invariant of the simulation.
+--
+-- The invariant can't mention `Reaches`, whose goal mentions the invariant. So it describes the rest
+-- of the function by the code that surrounds a statement.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use Goal, state_of, the_processor
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, or_fault, returned_value,
+    returning
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Function use BothMoved, CallsThen, IsExit
+from RattleFunction.Simulation use State
+from RattleLanguage.Syntax use Arms, Body, Operand, Statement, Ty, loop
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleMini.Code use Code, jump_size, size_of
+from RattleMini.Commands use jump_over
+from RattleMini.Control use run_arms, run_body, run_statement
+from RattleMini.Numbers use Number
+from RattleMini.Statements.Calls use return_code
+from RattleMiniProof.Control.Claims use IsAt, body_tree, statement_tree
+from RattleMiniProof.Control.Inside use Inside, ending
+from RattleMiniProof.Control.Returned use HasReturned
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Heap, Ready, Scope, world_at
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use again
+from RattleTrees.Tree use Tree, pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool
+from std.List use List, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- Where in its function a statement runs. A position counts bytes back from `end`.
+  pub record Position : Type 0 where
+    pub scope : Scope this
+    pub exits : List ℕ
+    pub end : ℕ
+    pub is_low : IsUserAddress end
+
+  abbrev pub with_exit : (position : ℕ) → Position → Position
+  with_exit position here = record here { exits = position ∷ here.exits }
+
+  mod _ (here : Position) where
+    abbrev pub statement_code : Statement → (position : ℕ) → Code
+    statement_code statement =
+        run_statement this.host.places this.context this.plan this.site.result_type statement
+          here.scope.top here.exits
+
+    abbrev pub body_code : Body → (position : ℕ) → Code
+    body_code body =
+        run_body this.host.places this.context this.plan this.site.result_type body here.scope.top
+          here.exits
+
+    abbrev pub arms_code : Arms → Bool → Number → (position : ℕ) → Code
+    arms_code arms is_long bits =
+        run_arms this.host.places this.context this.plan this.site.result_type arms is_long bits
+          here.scope.top here.exits
+
+    -- The code starts at this address, and ends at this position.
+    pub record Spans (code : Code) (from position : ℕ) : Type 0 where
+      pub is_at : IsAt this code from
+      pub ends : from + size_of code + position ≡ here.end
+
+  -- The code is about to return a value.
+  pub record Returns (scope : Scope this) (value : Value) (memory : Memory) (pc : ℕ) (s : Core)
+      : Type 0 where
+    pub source : Operand
+    pub locals : Locals
+    pub code : Code
+    pub is_code :
+        return_code this.context this.plan this.host.places this.site.result_type source ≡ some code
+    pub is_at : IsAt this code pc
+    pub reads : read this.context locals source ≡ some value
+    pub ready : Ready this scope locals memory s
+
+  -- Where the code is when MIR leaves a statement.
+  abbrev pub Leaves : Position → (position : ℕ) → Flow → Memory → (pc : ℕ) → Core → Type 0
+  Leaves here position (normally locals) memory pc s =
+      (pc + position ≡ here.end) × Ready this here.scope locals memory s
+  Leaves here _ (exiting count locals) memory pc s =
+      (target : ℕ) × (get_elem? here.exits count ≡ some target)
+      × (pc + target ≡ here.end)
+      × Ready this here.scope locals memory s
+  Leaves here _ (returning value) memory pc s = Returns here.scope value memory pc s
+
+  abbrev pub Continues :
+      Goal (runner_of this.host) → Position → (position : ℕ) (rest : Flow → Computation) → Type 0
+  Continues goal here position rest =
+      (flow : Flow) (h : Heap) (pc : ℕ) (s : Core)
+      → Leaves here position flow h.memory pc s
+      → At this goal here.scope.frames (rest flow) h pc s
+
+  abbrev pub turn_of : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn_of body locals = body_tree this body locals >>= λ flow. pure (after_iteration flow)
+
+  abbrev pub after_body : Flow → Computation
+  after_body flow = or_fault (returned_value this.context this.f.result flow)
+
+  pub data Continuation : Position → (position : ℕ) (rest : Flow → Computation) → Type 0 where
+    function_ends : (here : Position) (position : ℕ)
+        → ((id : BlockId) → here.scope.blocks id ≡ none)
+        → here.scope.frames ≡ this.start.frames
+        → Continuation here position after_body
+    body_follows : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)
+        → Spans here (body_code here body position) from position
+        → Continuation here position rest
+        → Continuation here
+            (position + size_of (body_code here body position))
+            λ flow. and_then (body_tree this body) flow >>= rest
+    skips : (here : Position) (distance from position : ℕ) (rest : Flow → Computation)
+        → Spans here (jump_over distance) from (position + distance)
+        → Continuation here position rest
+        → Continuation here (position + distance + size_of (jump_over distance)) rest
+    block_ends : (here : Position) (position : ℕ) (rest : Flow → Computation)
+        → Continuation here position rest
+        → Continuation (with_exit position here) position λ flow. pure (after_block flow) >>= rest
+    turn_ends : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)
+        → Spans here (statement_code here (loop body) position) from position
+        → Continuation here position rest
+        → Continuation
+            (with_exit (position + jump_size) here)
+            (position + jump_size)
+            λ flow. again (turn_of body) (after_iteration flow) >>= rest
+    storage_ends :
+        (here : Position) (ty : Ty) (it : Inside this here.scope ty) (position : ℕ)
+        (rest : Flow → Computation)
+        → Continuation here position rest
+        → Continuation (record here { scope = it.inner }) position (ending this it rest)
+
+  pub data Invariant : State (the_processor (runner_of this.host)) → Type 0 where
+    at_loop : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)
+        → Spans here (statement_code here (loop body) position) from position
+        → Continuation here position rest
+        → (locals : Locals) (h : Heap) (s : Core) (registers : this.host.chip.Registers)
+          (steps instructions : ℕ)
+        → Shows this.host.chip registers from s
+        → Ready this here.scope locals h.memory s
+        → Invariant (
+            state_of
+              (world_at this here.scope.frames (statement_tree this (loop body) locals >>= rest) h)
+              registers s.bytes steps instructions)
+    after_a_call :
+        (here : Position) (to position : ℕ) (rest : Flow → Computation)
+        (now : State (the_processor (runner_of this.host)))
+        → to + position ≡ here.end
+        → Continuation here position rest
+        → HasReturned this here.scope to rest now
+        → Invariant now
+
+  -- What `Simulation` asks for, from a state where the invariant holds.
+  abbrev pub goal_from : State (the_processor (runner_of this.host)) → Goal (runner_of this.host)
+  goal_from origin =
+      let processor = the_processor (runner_of this.host) in
+      record {
+        Holds = λ next.
+            IsExit processor this.host.setting this.site this.start next
+            ⊎ (BothMoved processor this.host.setting origin next
+                × (Invariant next ⊎ CallsThen processor this.host.setting Invariant next));
+        steps = origin.steps;
+        instructions = origin.instructions;
+      }

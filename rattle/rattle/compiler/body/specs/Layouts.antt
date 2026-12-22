@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a `dyn` points to, besides its data. Making a table, calling through one and opening one
+-- all go by the same layout.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.body.specs.Shapes use agrees, pairs
+from Rattle.body.specs.Storage use within
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Typing use children_of, declared, head_of, tables_in
+from Rattle.body.types use
+    handle-Variable as Variable, statement-Callee as Callee, statement-Operand as Operand,
+    statement-Rvalue as Rvalue, statement-Statement as Statement
+from Rattle.types.specs.Checks.Kinds use World, is_binding, part_shows, shows, trait_in
+from Rattle.types.specs.Checks.Settled use is_marker, is_marker_trait
+from Rattle.types.specs.Closure.Mentions use bound_of, header_of, parts_of, witness_of
+from Rattle.types.specs.Table use node_at
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.types use head-Head as Head, lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use all
+from RattleLemmas.Lists use filter_map
+from RattleLemmas.Options use and_then
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], foldl, ◌++◌, ◌∷◌
+from std.Option use Option, map, none as None, some as Some
+
+abbrev pub is_this : Option ℕ → ℕ → Bool
+is_this (Some found) wanted = eqb found wanted
+is_this None _ = false
+
+abbrev pub is_bundle : Head → Bool
+is_bundle Head.DynTable = true
+is_bundle _ = false
+
+mod _ (world : World) (lang : LangItem → Option ℕ) (it : Function) where
+  abbrev pub is_drop : (trait : ℕ) → Bool
+  is_drop = is_this (lang LangItem.Drop)
+
+  -- A marker has no table.
+  abbrev pub table_trait : (bound : Ty) → Option ℕ
+  table_trait bound =
+      let trait = trait_in it.table bound in cond (is_marker_trait world trait) None trait
+
+  abbrev pub place : List ℕ → (trait : ℕ) → List ℕ
+  place done trait = cond (is_drop trait) (trait ∷ done) (done ++ [ trait ])
+
+  -- In the order of the bounds, but with `Drop` first.
+  abbrev pub table_traits : (bounds : List Ty) → List ℕ
+  table_traits bounds = foldl place [] (filter_map table_trait bounds)
+
+  -- Of the `dyn` that is this child of the variable's type.
+  abbrev pub traits_at : (index : ℕ) → Variable → Option (List ℕ)
+  traits_at index x =
+      map (λ object. table_traits (children_of world it object))
+        (and_then (λ its. get_elem? (children_of world it its.ty) index) (declared world it x))
+
+  -- With one trait other than `Drop`, it points to that trait's table. Otherwise it points to a
+  -- bundle: `Self`, and then the tables.
+  abbrev pub lone : List ℕ → Option ℕ
+  lone [ trait ] = cond (is_drop trait) None (Some trait)
+  lone _ = None
+
+  abbrev pub show_in_order : (witnesses : List Ty) (traits : List ℕ) → Bool
+  show_in_order [] [] = true
+  show_in_order (witness ∷ witnesses) (trait ∷ traits) =
+      is_this (shows world it.table it.generics witness) trait && show_in_order witnesses traits
+  show_in_order _ _ = false
+
+  abbrev pub are_parts : (parts : List Ty) (traits : List ℕ) → Bool
+  are_parts (self ∷ tables) traits =
+      not (is_marker world it.table it.generics self) && show_in_order tables traits
+  are_parts [] _ = false
+
+  abbrev pub is_table_for : (witness : Ty) (traits : List ℕ) → Bool
+  is_table_for witness traits = elim (lone traits) [
+    | Some trait ↦ is_this (shows world it.table it.generics witness) trait
+    | None ↦ is_bundle (head_of world it witness) && are_parts (children_of world it witness) traits
+  ]
+
+  abbrev pub is_part_for : (part : Option ℕ) (wanted : ℕ) (traits : List ℕ) → Bool
+  is_part_for None wanted traits = is_this (lone traits) wanted
+  is_part_for (Some index) wanted traits = elim (lone traits) [
+    | Some trait ↦ is_this (part_shows world trait index) wanted
+    | None ↦ ltb 0 index && is_this (get_elem? traits (index - 1)) wanted
+  ]
+
+  -- ## Whole bounds
+
+  abbrev pub place_bound : List Ty → (bound : Ty) → List Ty
+  place_bound done bound = elim (table_trait bound) [
+    | Some trait ↦ cond (is_drop trait) (bound ∷ done) (done ++ [ bound ])
+    | None ↦ done
+  ]
+
+  -- In the order of `table_traits`.
+  abbrev pub table_bounds : (bounds : List Ty) → List Ty
+  table_bounds = foldl place_bound []
+
+  abbrev pub before_bindings : List Ty → List Ty
+  before_bindings [] = []
+  before_bindings (first ∷ rest) =
+      cond (is_binding (head_of world it first)) [] (first ∷ before_bindings rest)
+
+  abbrev pub agree_here : (given wanted : List Ty) → Bool
+  agree_here given wanted = all (agrees it.table it.table []) (pairs true given wanted)
+
+  abbrev pub agree_in : Header → (arguments : List Ty) (bound : Option Ty) → List Ty → Bool
+  agree_in item arguments (Some bound) wanted =
+      all (agrees it.table item.table arguments)
+        (pairs false (node_at item.table bound).children wanted)
+  agree_in _ _ None _ = true
+
+  abbrev pub with_item : Option ℕ → (Header → Bool) → Bool
+  with_item id test = elim (and_then world id) [ Some item ↦ test item | None ↦ true ]
+
+  -- The witness is for `Self` and these arguments of its trait.
+  abbrev pub is_for : (witness : Ty) (wanted : List Ty) → Bool
+  is_for witness wanted =
+      let given = children_of world it witness in
+      elim (head_of world it witness) [
+        | Head.Parameter index ↦ elim (and_then bound_of (get_elem? it.generics.parameters index)) [
+          | Some bound ↦ agree_here (children_of world it bound) wanted
+          | None ↦ true
+        ]
+        | Head.BuiltIn _ ↦ agree_here given wanted
+        | Head.Impl id ↦
+            with_item (Some id) λ item. agree_in item given (header_of item.kind) wanted
+        | Head.Part index ↦
+            with_item (and_then (shows world it.table it.generics) (get_elem? given 0)) λ item.
+              agree_in item [] (and_then witness_of (get_elem? (parts_of item.kind) index)) wanted
+        | _ ↦ true
+      ]
+
+  abbrev pub are_for : (self : Ty) (witnesses bounds : List Ty) → Bool
+  are_for self (witness ∷ witnesses) (bound ∷ bounds) =
+      is_for witness (self ∷ before_bindings (children_of world it bound))
+      && are_for self witnesses bounds
+  are_for _ _ _ = true
+
+  -- The variable is a table for `Self` and a `dyn`.
+  abbrev pub meets_bounds : (witness : Ty) → Variable → Bool
+  meets_bounds witness x = elim (declared world it x) [
+    | Some its ↦ elim (children_of world it its.ty) [
+      | self ∷ object ∷ _ ↦
+          are_for self (tables_in world it witness) (table_bounds (children_of world it object))
+      | _ ↦ true
+    ]
+    | None ↦ true
+  ]
+
+  abbrev pub are_same : List Ty → List Ty → Bool
+  are_same [] [] = true
+  are_same (one ∷ these) (other ∷ those) = eqb one.index other.index && are_same these those
+  are_same _ _ = false
+
+  abbrev pub adds_self : (asked bound : Head) → Bool
+  adds_self (Head.Bound true binds trait) (Head.Bound false its_binds its_trait) =
+      eqb binds its_binds && eqb trait its_trait
+  adds_self _ _ = false
+
+  -- The parameter is a witness for the bound, of the hidden type.
+  abbrev pub is_asked : (hidden : Ty) (parameter : ℕ) (bound : Ty) → Bool
+  is_asked hidden parameter bound =
+      elim (and_then bound_of (get_elem? it.generics.parameters parameter)) [
+        | Some asked ↦
+            adds_self (head_of world it asked) (head_of world it bound)
+            && are_same (children_of world it asked) (hidden ∷ children_of world it bound)
+        | None ↦ false
+      ]
+
+  abbrev pub are_asked_from : (hidden : Ty) (first : ℕ) (bounds : List Ty) → Bool
+  are_asked_from _ _ [] = true
+  are_asked_from hidden first (bound ∷ rest) =
+      is_asked hidden first bound && are_asked_from hidden (first + 1) rest
+
+  abbrev pub opens : (function : ℕ) → Bool
+  opens id =
+      is_this (lang LangItem.OpenRef) id
+      || is_this (lang LangItem.OpenMut) id
+      || is_this (lang LangItem.OpenBox) id
+
+  -- The generic arguments of an opening are the hidden type and the `dyn`.
+  abbrev pub has_witnesses : (arguments : List Ty) → Bool
+  has_witnesses [ hidden, object ] = elim (head_of world it hidden) [
+    | Head.Parameter index ↦ are_asked_from hidden (index + 1) (children_of world it object)
+    | _ ↦ true
+  ]
+  has_witnesses _ = true
+
+  abbrev pub receiver_traits : Operand → Option (List ℕ)
+  receiver_traits (Operand.Copy x) = traits_at 0 x
+  receiver_traits (Operand.Move x) = traits_at 0 x
+  receiver_traits _ = None
+
+  abbrev pub is_laid_out_call : Callee → List Operand → Bool
+  is_laid_out_call (Callee.Function id arguments) _ =
+      cond (opens id) (has_witnesses (within it.tables.types arguments.terms)) true
+  is_laid_out_call (Callee.DynMethod part trait _ _) operands =
+      elim (and_then receiver_traits (get_elem? operands 0)) [
+        | Some traits ↦ is_part_for part trait traits
+        | None ↦ true
+      ]
+  is_laid_out_call _ _ = true
+
+  abbrev pub is_laid_out : Statement → Bool
+  is_laid_out (Statement.Assign x (Rvalue.ToTable witness _)) =
+      elim (traits_at 1 x) [ Some traits ↦ is_table_for witness traits | None ↦ true ]
+      && meets_bounds witness x
+  is_laid_out (Statement.Call _ callee operands) =
+      elim (get_elem? it.tables.callees callee.field-0) [
+        | Some its ↦ is_laid_out_call its (within it.tables.operands operands.field-0)
+        | None ↦ true
+      ]
+  is_laid_out _ = true

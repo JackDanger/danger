@@ -1,0 +1,326 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linux reads a list of buffers, and finds what the middle machine has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never
+from Rattle.linux.specs.Lemmas.Follows.Follows use Stay, Wp
+from Rattle.linux.specs.Lemmas.Follows.Rules use unchanged, wp_bind, wp_demand, wp_pure, wp_request
+from Rattle.linux.specs.Lemmas.Follows.Scene use Setup
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Gather use
+    AreWithin, buffer_for, gathered, guards_sent, split_within
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Perform use pinned_is_low, wp_user_start
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Phases use Caller
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Pieces use
+    as_buffers, as_ranges, has_pair, joined, length_of_listed, read_from, shows_sizes, size_bytes,
+    sizes_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Read use still_holds
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Scatter use AreInside, AreLow, all_scattered
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use
+    length_of_numbers, numbers_are_bytes, offset_address, same_length, take_all
+from Rattle.linux.specs.Lemmas.Listed use is_valid_list, listed, may_be_listed
+from Rattle.linux.specs.Observe use numbers, words_in
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use all
+from RattleThreads.Kernel use filled_with, fits_buffers
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Commands use UIO_MAXIOV
+from X86User.Abi.Limits use taskSize
+from X86User.Linux.External.Marshal use
+    Marshalled, Marshalled-plain, OutBuffer, OutBuffer-fits, Param-marshal, Param-nullable, argNat,
+    disjointFrom, importIovec, importOutIovec, marshalArg, marshalIn, marshalOut, outAtLeast,
+    pinData, pinIovecs, totalSize
+from X86User.Linux.External.Signature use Param, eqRaise
+from X86User.Linux.Interface use Arg
+from X86User.Linux.Monad use mapM, pinRead, u64At
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub list_param : (fills : Bool) → Param
+list_param fills = cond fills (Param.outIovec 2) (Param.inIovec 2)
+
+abbrev pub as_input : List Buffer → (contents : List (List Byte)) → Marshalled
+as_input buffers contents = record {
+  arg = Arg.input (joined contents);
+  out = none;
+  maxResult = some (totalSize buffers);
+}
+
+abbrev pub as_output : List Buffer → Marshalled
+as_output buffers = record {
+  arg = Arg.output (totalSize buffers);
+  out = some (record { ranges = buffers; minWritten = λ n. n; exact = false; valid = λ _. true });
+  maxResult = some (totalSize buffers);
+}
+
+pub data WasListed (memory : ℕ → ℕ) : (fills : Bool) → List Range → Marshalled → Type 0 where
+  were_sent : (items : List (U64 × U64)) (contents : List (List Byte))
+      → map numbers contents ≡ read_from memory (as_ranges AccessKind.read items)
+      → WasListed memory false
+          (as_ranges AccessKind.read items)
+          (as_input (as_buffers AccessKind.read items) contents)
+  are_rooms : (items : List (U64 × U64))
+      → WasListed memory true
+          (as_ranges AccessKind.write items)
+          (as_output (as_buffers AccessKind.write items))
+
+abbrev pub StartLow : List Range → Type 0
+StartLow parts = all (λ (part : Range). leb (part.start + 4096) (2 ^ 47)) parts ≡ true
+
+pub start_low : (fills : Bool) (list : Range) (parts : List Range)
+    → all (may_be_listed fills list) parts ≡ true
+    → AreLow parts
+    → StartLow parts
+start_low _ _ [] _ _ = refl
+start_low fills list (part ∷ rest) are_valid are_low = grind_qf only (are_valid, are_low part.start,
+    start_low fills list rest (grind_qf only are_valid)
+      λ address later. are_low address (grind_qf only later))
+
+pub are_inside : (filled : List Range) (items : List (U64 × U64)) (others : List Buffer)
+    → StartLow (as_ranges AccessKind.write items)
+    → AreWithin (as_ranges AccessKind.write items) filled
+    → AreInside filled others
+    → AreInside filled (as_buffers AccessKind.write items ++ others)
+are_inside _ [] _ _ _ later = later
+are_inside filled (_ ∷ rest) others are_low within later =
+    (record {
+      writes = refl;
+      starts_low = grind_qf only are_low;
+      within = λ address inside. within address (grind_qf only inside);
+    },
+      are_inside filled rest others (grind_qf only are_low)
+        (λ address inside. within address (grind_qf only inside)) later)
+
+miss_the_list : (start : U64) (size : ℕ) (items : List (U64 × U64))
+    → all (may_be_listed true (range (toNat start) size)) (as_ranges AccessKind.write items) ≡ true
+    → List.all (as_buffers AccessKind.write items) (disjointFrom start size) ≡ true
+unfolding disjointFrom
+miss_the_list _ _ [] _ = refl
+miss_the_list start size (_ ∷ rest) are_valid =
+    grind_qf only (are_valid, miss_the_list start size rest)
+
+-- ## Reading the list and its buffers
+
+mod _ (setup : Setup) (caller : Caller) (old : ℕ → ℕ) where
+  abbrev TakesItems :
+      (Returns : List Buffer → Stay setup → Type 0) → AccessKind → (count start : ℕ) → Type 0
+  TakesItems Returns kind count start =
+      (items : List (U64 × U64)) (pins : List Buffer)
+      → as_ranges kind items ≡ listed old count start
+      → Returns (as_buffers kind items) (gathered setup caller old pins)
+
+  reads_items :
+      (count : ℕ) {Returns : List Buffer → Stay setup → Type 0} (start : U64) (kind : AccessKind)
+      (pins : List Buffer)
+      → AreWithin [ range (toNat start) (16 * count) ] caller.wants.sent
+      → TakesItems Returns kind count (toNat start)
+      → Wp caller.slot Returns Never (pinIovecs start kind count) (gathered setup caller old pins)
+  unfolding pinIovecs pinRead
+  reads_items zero _ _ pins _ next = wp_pure (next [] pins refl)
+  reads_items (suc count) start kind pins within next =
+      let buffer = buffer_for AccessKind.read start 16 in
+      let first_within : AreWithin [ range (toNat start) 16 ] caller.wants.sent =
+        λ address inside. within address (grind_qf only inside) in
+      wp_bind _ _ (
+        wp_request (KernelReq.pinRead buffer) (guards_sent setup caller start 16 first_within,
+          λ _ sees item found.
+            let first =
+              has_pair old (toNat start) item
+                (found ∙ still_holds setup caller old sees (toNat start) 16 first_within) in
+            let is_low =
+              pinned_is_low sees refl (toNat start) (grind_qf only (first_within (toNat start))) in
+            let place = offset_address start 16 (omega is_low.1) in
+            (_, unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+              wp_bind _ _ (
+                reads_items count (BitVec.add start (ofNat 64 16)) kind (buffer ∷ pins)
+                  (λ address inside. within address (grind_qf only (inside, place)))
+                  λ items more same. wp_pure (
+                    next ((u64At item 0, u64At item 8) ∷ items) more
+                      λ i. first i ∷ (same ∙ ap (listed old count) place) i)))))
+
+  pub reads_list :
+      (count : ℕ) {Returns : List Buffer → Stay setup → Type 0} (start : U64) (kind : AccessKind)
+      (pins : List Buffer)
+      → (count ≤ᵇ UIO_MAXIOV) ≡ true
+      → AreWithin [ range (toNat start) (16 * count) ] caller.wants.sent
+      → TakesItems Returns kind count (toNat start)
+      → Wp caller.slot Returns Never (importIovec start count kind) (gathered setup caller old pins)
+  unfolding importIovec
+  reads_list count start kind pins are_few within next =
+      rw are_few (wp_bind _ _ (wp_demand _ refl (reads_items count start kind pins within next)))
+
+  reads_contents :
+      (items : List (U64 × U64)) {Returns : List (List Byte) → Stay setup → Type 0}
+      (pins : List Buffer)
+      → StartLow (as_ranges AccessKind.read items)
+      → AreWithin (as_ranges AccessKind.read items) caller.wants.sent
+      → ((contents : List (List Byte)) (more : List Buffer)
+          → map numbers contents ≡ read_from old (as_ranges AccessKind.read items)
+          → Returns contents (gathered setup caller old more))
+      → Wp caller.slot Returns Never
+          (mapM pinData (as_buffers AccessKind.read items))
+          (gathered setup caller old pins)
+  unfolding mapM pinData taskSize
+  reads_contents [] pins _ _ next = wp_pure (next [] pins refl)
+  reads_contents ((start, size) ∷ rest) pins are_low within next =
+      let buffer = buffer_for AccessKind.read start (toNat size) in
+      let parts =
+        split_within (range (toNat start) (toNat size)) (as_ranges AccessKind.read rest)
+          caller.wants.sent within in
+      wp_bind _ _ (
+        wp_bind _ _ (
+          wp_request (KernelReq.pinLoose buffer)
+            (guards_sent setup caller start (toNat size) parts.0,
+              λ _ sees bytes found.
+                let first =
+                  found refl
+                  ∙ still_holds setup caller old sees (toNat start) (toNat size) parts.0 in
+                (_, unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+                  wp_bind _ _ (
+                    wp_user_start buffer (grind_qf only are_low) (
+                      wp_pure (
+                        wp_bind _ _ (
+                          reads_contents rest (buffer ∷ pins) (grind_qf only are_low) parts.1
+                            λ contents more same.
+                              wp_pure (next (bytes ∷ contents) more λ i. first i ∷ same i)))))))))
+
+  mod _ (file start count : U64) (others : List U64) where
+    abbrev the_parts : List Range
+    the_parts = listed old (toNat count) (toNat start)
+
+    abbrev pub HasList : (fills : Bool) → Type 0
+    HasList fills =
+        (is_valid_list fills (λ i. toNat (cond (eqb i 1) start count)) old ≡ true)
+        × AreWithin [ range (toNat start) (16 * toNat count) ] caller.wants.sent
+        × AreWithin (cond fills [] the_parts) caller.wants.sent
+
+    abbrev Marshals :
+        (Marshalled → Stay setup → Type 0) → Param → U64 → (pins : List Buffer) → Type 0
+    Marshals Returns param word pins =
+        Wp caller.slot Returns Never (marshalArg (file ∷ start ∷ count ∷ others) (param, word))
+          (gathered setup caller old pins)
+
+    pub marshals_list :
+        {Returns : Marshalled → Stay setup → Type 0} (fills : Bool) (pins : List Buffer)
+        → HasList fills
+        → StartLow the_parts
+        → ((list : Marshalled) (more : List Buffer)
+            → WasListed old fills the_parts list
+            → Returns list (gathered setup caller old more))
+        → Marshals Returns (list_param fills) start pins
+    unfolding marshalArg Param-nullable Param-marshal argNat marshalIn marshalOut outAtLeast
+        importOutIovec
+    marshals_list false first has are_low next = wp_bind _ _ (
+        reads_list (toNat count) start AccessKind.read first (grind_qf only has.0) has.1
+          λ items pins same. wp_bind _ _ (
+            reads_contents items pins (subst StartLow (sym same) are_low)
+              (subst (λ it. AreWithin it caller.wants.sent) (sym same) has.2)
+              λ contents more were_read.
+                let list = as_input (as_buffers AccessKind.read items) contents in
+                wp_pure (
+                  next list more (
+                    subst (λ it. WasListed old false it list) same
+                      (were_sent items contents were_read)))))
+    marshals_list true first has _ next = wp_bind _ _ (
+        wp_bind _ _ (
+          reads_list (toNat count) start AccessKind.write first (grind_qf only has.0) has.1
+            λ items pins same.
+              let list = as_output (as_buffers AccessKind.write items) in
+              let may_list = may_be_listed true (range (toNat start) (16 * toNat count)) in
+              wp_bind _ _ (
+                wp_demand _
+                  (miss_the_list start (16 * toNat count) items
+                    (ap (all may_list) same ∙ grind_qf only has.0))
+                  (wp_pure (wp_pure (
+                      next list pins
+                        (subst (λ it. WasListed old true it list) same (are_rooms items))))))))
+
+    pub marshals_count :
+        {Returns : Marshalled → Stay setup → Type 0} (fills : Bool) (pins : List Buffer)
+        → HasList fills
+        → ((sizes : List Byte) (more : List Buffer)
+            → length sizes / 8 ∷ words_in (length sizes / 8) sizes
+              ≡ toNat count ∷ sizes_of the_parts
+            → Returns (Marshalled-plain (Arg.input sizes)) (gathered setup caller old more))
+        → Marshals Returns (Param.iovcnt 1) count pins
+    unfolding marshalArg Param-nullable Param-marshal
+    marshals_count _ pins has next =
+        let are_few : (toNat count ≤ᵇ UIO_MAXIOV) ≡ true = grind_qf only has.0 in
+        wp_bind _ _ (
+          reads_list (toNat count) start AccessKind.read pins are_few has.1 λ items more same.
+            rw are_few (
+              wp_pure (
+                next (size_bytes (as_buffers AccessKind.read items)) more (
+                  shows_sizes AccessKind.read items
+                  ∙ ap₂ ◌∷◌ (ap length same ∙ length_of_listed old (toNat count) (toNat start))
+                      (ap sizes_of same)))))
+
+-- ## Buffers that are filled after the list's
+
+pub data AreRooms : List OutBuffer → List Range → Type 0 where
+  no_rooms : AreRooms [] []
+  one_more_room :
+      {targets : List OutBuffer} {parts : List Range} (start : U64) (size : ℕ) (least : ℕ → ℕ)
+      (exact : Bool) (valid : List Byte → Bool)
+      → 0 < size
+      → AreRooms targets parts
+      → AreRooms
+          (record {
+            ranges = [ buffer_for AccessKind.write start size ];
+            minWritten = least;
+            exact = exact;
+            valid = valid;
+          }
+            ∷ targets)
+          (range (toNat start) size ∷ parts)
+
+pub no_targets : {targets : List OutBuffer} → AreRooms targets [] → targets ≡ []
+no_targets no_rooms = refl
+
+pub rooms_are_inside : {targets : List OutBuffer} {parts : List Range} (filled : List Range)
+    → AreRooms targets parts
+    → AreLow filled
+    → AreWithin parts filled
+    → AreInside filled (List.flatMap (λ (it : OutBuffer). it.ranges) targets)
+rooms_are_inside _ no_rooms _ _ = tt
+rooms_are_inside filled (one_more_room start _ _ _ _ has_bytes rest) are_low within =
+    (record {
+      writes = refl;
+      starts_low =
+          omega only (are_low (toNat start) (within (toNat start) (grind_qf only has_bytes)));
+      within = λ address inside. within address (grind_qf only inside);
+    },
+      rooms_are_inside filled rest are_low λ address inside. within address (grind_qf only inside))
+
+abbrev pub fit_targets : (result : U64) → List OutBuffer → (written : List (List Byte)) → Bool
+fit_targets result targets written =
+    eqb (List.length targets) (List.length written)
+    && List.all (List.zip targets written) λ it. OutBuffer-fits it.0 result it.1
+
+pub rooms_are_filled : {targets : List OutBuffer} {parts : List Range} (result : U64)
+    → AreRooms targets parts
+    → (written : List (List Byte)) → fit_targets result targets written ≡ true
+    → (fits_buffers parts (map numbers written) ≡ true)
+      × ((before : ℕ → ℕ)
+          → all_scattered (List.zip targets written) before
+            ≡ filled_with parts (map numbers written) before)
+unfolding OutBuffer-fits totalSize
+rooms_are_filled _ no_rooms [] _ = (refl, λ _. refl)
+rooms_are_filled result (one_more_room _ size _ _ _ _ rest) (bytes ∷ written) fit =
+    let is_short : length bytes ≤ size = grind_qf only (fit, same_length bytes) in
+    let later = rooms_are_filled result rest written (grind_qf only fit) in
+    (grind_qf only (is_short, later.0, length_of_numbers bytes, numbers_are_bytes bytes),
+      λ _. rw (take_all size bytes is_short) (later.1 _))
+rooms_are_filled _ _ _ never = absurd (grind_qf only never)

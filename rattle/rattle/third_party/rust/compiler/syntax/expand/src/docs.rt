@@ -1,0 +1,237 @@
+// Modified by Anthropic, 2026-12-14
+
+//! A macro sees a doc comment in its arguments as the attribute `#[doc = r".."]`, or as an inner one.
+//! So does a derive, in its type. Anywhere else, a doc comment is only a comment.
+
+use crate::Error;
+use crate::token::{Placed, Tokens, read, stays_joint};
+use crate::trace::Stamp;
+use std::collections::HashSet;
+use syntax::TokenKind::{
+    Bang, CloseBrace, CloseParen, Colon, Enum, FatArrow, OpenBrace, OpenBracket, OpenParen, Plus,
+    Pound, Question, Semicolon, Star, Struct,
+};
+use syntax::{Input, Kind, TokenBuf};
+
+/// For a call in the item's own text, whose arguments begin at `offset`. It may give `None` if they
+/// don't change.
+pub(crate) fn in_arguments(input: Input<'_>, offset: usize) -> Result<Option<TokenBuf>, Error> {
+    let text = input.as_str();
+    if !may_have_any(text) {
+        return Ok(None);
+    }
+
+    let (mut list, mut end) = (Vec::new(), 0);
+    for (start, token) in read(input)? {
+        add_attributes(text, end, start, &mut list)?;
+        end = start.saturating_add(token.spelling().len());
+        list.push((start, token));
+    }
+    add_attributes(text, end, text.len(), &mut list)?;
+
+    let (stamp, mut out) = (Stamp::in_item(offset), TokenBuf::new());
+    for (index, placed) in list.iter().enumerate() {
+        let (is_joint, (start, token)) = (
+            stays_joint(placed, list.get(index.saturating_add(1))),
+            placed,
+        );
+        out.push_traced(token, token.origin(), is_joint, stamp.at(*start));
+    }
+    Ok(Some(out))
+}
+
+/// For the calls and the types in a macro's rules. `written` has the tokens of their `text`.
+pub(crate) fn in_rules(text: &str, written: Vec<Placed>) -> Result<Vec<Placed>, Error> {
+    if !may_have_any(text) {
+        return Ok(written);
+    }
+
+    let tokens = Tokens::new(written, 0)?;
+    let (mut list, mut around) = (Vec::new(), Around::start(&tokens));
+    for (index, (start, token)) in tokens.all().iter().enumerate() {
+        if around.keeps_docs_before(index) {
+            let end = tokens.at(index.saturating_sub(1)).end;
+            add_attributes(text, end, *start, &mut list)?;
+        }
+        if index >= around.call.max(around.matcher) {
+            around.enter(&tokens, index);
+        }
+        list.push((*start, token.clone()));
+    }
+    Ok(list)
+}
+
+/// The index of the token after this one, past any doc comments.
+pub(crate) fn next_token(tokens: &Tokens, index: usize) -> usize {
+    let mut next = tokens.at(index.saturating_add(1));
+    loop {
+        let open = tokens.at(next.index + 1 + tokens.is(next.index + 1, Bang) as usize);
+        if next.kind != Kind::Plain(Pound) || tokens.spelling(open.index + 1) != "doc" {
+            return next.index;
+        }
+        next = tokens.at(open.after);
+    }
+}
+
+/// Where the latest group of each kind ends, by the index of the token after it.
+#[derive(Drop)]
+struct Around {
+    call: usize,
+    /// Whatever else may turn out to be a call's arguments.
+    possible_call: usize,
+    /// A type's variants or fields, which a derive may read.
+    members: usize,
+    /// Whether a `struct` or an `enum` has begun, and not yet had its braces or its `;`.
+    is_in_type: bool,
+    matcher: usize,
+    /// A rule's body.
+    body: usize,
+    /// The rules of a macro that such a body defines.
+    definition: usize,
+    /// The name of each `$name:tt`.
+    trees: HashSet<String>,
+}
+
+impl Around {
+    fn start(tokens: &Tokens) -> Self {
+        let mut trees = HashSet::new();
+        for index in 0..tokens.len() {
+            if tokens.is(index + 1, Colon) && tokens.spelling(index + 2) == "tt" {
+                trees.insert(String::from(tokens.spelling(index)));
+            }
+        }
+        Around {
+            call: 0,
+            possible_call: 0,
+            members: 0,
+            is_in_type: false,
+            matcher: 0,
+            body: 0,
+            definition: 0,
+            trees,
+        }
+    }
+
+    fn keeps_docs_before(&self, index: usize) -> bool {
+        index < self.call.max(self.possible_call).max(self.members) && index >= self.matcher
+    }
+
+    /// Looks at the tree that this token starts.
+    fn enter(&mut self, tokens: &Tokens, index: usize) {
+        let (previous, after) = (index.saturating_sub(1), tokens.at(index).after);
+        let is_among_rules = index >= self.body || index < self.definition;
+
+        if is_among_rules && may_precede_rule(tokens, previous) && tokens.is(after, FatArrow) {
+            self.matcher = after;
+        } else if tokens.is(previous, FatArrow) {
+            self.body = self.body.max(after);
+        } else if names_definition(tokens, previous) {
+            self.definition = self.definition.max(after);
+        } else if tokens.is(previous, Bang) {
+            self.call = after;
+        } else if self.may_write_bang(tokens, previous) {
+            self.possible_call = after;
+        }
+
+        if index >= self.members {
+            self.follow_type(tokens, index);
+        }
+    }
+
+    fn follow_type(&mut self, tokens: &Tokens, index: usize) {
+        let tree = tokens.at(index);
+        match tree.kind {
+            Kind::Plain(Enum | Struct) if !is_variable(tokens, index) => self.is_in_type = true,
+            Kind::Plain(OpenBracket | OpenParen) if self.is_in_type => self.members = tree.after,
+            Kind::Plain(OpenBrace) if self.is_in_type => {
+                (self.members, self.is_in_type) = (tree.after, false);
+            }
+            Kind::Plain(CloseBrace | CloseParen | Semicolon) => self.is_in_type = false,
+            _ => {}
+        }
+    }
+
+    /// Whether what has been written may end in a `!`, after this token. An attribute that reaches no
+    /// macro after all is erased.
+    fn may_write_bang(&self, tokens: &Tokens, index: usize) -> bool {
+        match tokens.at(index).kind {
+            Kind::Plain(Plus | Question | Star) => true,
+            _ => is_variable(tokens, index) && self.trees.contains(tokens.spelling(index)),
+        }
+    }
+}
+
+fn may_precede_rule(tokens: &Tokens, index: usize) -> bool {
+    matches!(
+        tokens.spelling(index),
+        "(" | "[" | "{" | ";" | ")" | "*" | "+" | "?"
+    ) || is_variable(tokens, index)
+}
+
+fn is_variable(tokens: &Tokens, index: usize) -> bool {
+    tokens.is_dollar(index.saturating_sub(1))
+}
+
+/// Whether this token ends a `macro_rules! name` or a `macro_rules! $name`.
+fn names_definition(tokens: &Tokens, index: usize) -> bool {
+    let distance = if is_variable(tokens, index) { 3 } else { 2 };
+    tokens.spelling(index.saturating_sub(distance)) == "macro_rules"
+}
+
+fn may_have_any(text: &str) -> bool {
+    text.contains('/') && (text.contains("///") || text.contains("//!") || text.contains("/*"))
+}
+
+/// Adds the tokens for the doc comments that lie between two tokens. Each is placed at its comment.
+fn add_attributes(text: &str, from: usize, to: usize, list: &mut Vec<Placed>) -> Result<(), Error> {
+    let mut rest = text.get(from..to).ok_or(Error::UnsupportedInput)?;
+    loop {
+        rest = rest.trim_start();
+        if !rest.starts_with("/") {
+            return Ok(());
+        }
+
+        let len = syntax::unit_len(rest.as_bytes());
+        if let Some(attribute) = &attribute_for(rest.get(..len).ok_or(Error::UnsupportedInput)?) {
+            for (_, token) in read(Input::source(attribute))? {
+                list.push((to.saturating_sub(rest.len()), token));
+            }
+        }
+        rest = rest.get(len..).ok_or(Error::UnsupportedInput)?;
+    }
+}
+
+/// It is `None` for a plain comment, such as one that starts with `////` or `/***`.
+fn attribute_for(comment: &str) -> Option<String> {
+    let (opener, rest) = (comment.get(..3)?, comment.get(3..)?);
+    let pound = match opener {
+        "//!" | "/*!" => "#!",
+        "///" if !rest.starts_with("/") => "#",
+        "/**" if !rest.starts_with("*") => "#",
+        _ => return None,
+    };
+    let inside = if opener.starts_with("//") {
+        rest.strip_suffix("\r").unwrap_or(rest)
+    } else {
+        rest.strip_suffix("*/")?
+    };
+
+    let (text, hashes) = (inside.replace("\r\n", "\n"), hashes_for(inside));
+    Some(format!("{pound}[doc = r{hashes}\"{text}\"{hashes}] "))
+}
+
+/// The fewest with which a raw string can hold this text.
+fn hashes_for(text: &str) -> String {
+    let (mut hashes, mut needed) = (String::new(), 0usize);
+    for &byte in text.as_bytes() {
+        needed = match byte {
+            b'"' => 1,
+            b'#' if needed > 0 => needed.saturating_add(1),
+            _ => 0,
+        };
+        if needed > hashes.len() {
+            hashes.push('#');
+        }
+    }
+    hashes
+}

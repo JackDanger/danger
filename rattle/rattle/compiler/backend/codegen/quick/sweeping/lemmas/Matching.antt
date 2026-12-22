@@ -1,0 +1,525 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation that is kept makes the same move in both programs.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌+◌, ◌^◌
+use Rattle.flat_ir.specs.Meaning
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, address, changed, computed, extended, fits_vector, forbidden,
+    giving, goes, has_class, is_as, is_float_value, onward, pending, sending, settle_all,
+    stack_words, step, value, word
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use Placement, Program, key_of, parameter_keys, result_keys, third
+from Rattle.flat_ir.specs.Words use Word, is_marked, low_part, number_in, plain, settled, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Live use goes_on
+from Rattle.flat_rules.specs.Lockstep use Again, Together
+from Rattle.flat_sweeping.specs.Lemmas.Operands use IsSame, same_address, same_result, same_word
+from Rattle.flat_sweeping.specs.Lemmas.Plain use
+    IfFound, IsPlain, extended_is_plain, low_is_plain, number_is_plain, reaches_nothing,
+    result_is_plain, unknown_is_plain
+from Rattle.flat_sweeping.specs.Steps use Row, absent, is_noted
+from Rattle.wide_run.specs.Run use Junk
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use only_if_found
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record SameValues (IsKept : ℕ → Type 0) (source target : ℕ → Option Word) : Type 0 where
+  pub each : (index : ℕ) → IsKept index → (target index ≡ source index) × IfFound (source index)
+
+pub record SameVariables (number : ℕ → ℕ) (row : Row) (source target : ℕ → Word) : Type 0 where
+  pub each : (variable : ℕ)
+      → ¬ (number variable ≡ absent)
+      → row (number variable) ≡ true
+      → (target (number variable) ≡ source variable) × IsPlain (source variable)
+
+pub record SameFlags (s t : State) : Type 0 where
+  pub gives_up : t.gives_up ≡ s.gives_up
+  pub base : t.base ≡ s.base
+  pub thread : t.thread_pointer ≡ s.thread_pointer
+  pub outgoing : t.outgoing ≡ s.outgoing
+  pub sent : t.sent ≡ s.sent
+
+abbrev pub HasArrived : (s t : State) → Type 0
+HasArrived s t = (key n : ℕ) → s.incoming key ≡ some n → t.incoming key ≡ some n
+
+pub record Agree (IsKept : ℕ → Type 0) (number : ℕ → ℕ) (row : Row) (s t : State) : Type 0 where
+  pub flags : SameFlags s t
+  pub values : SameValues IsKept s.values t.values
+  pub variables : SameVariables number row s.variables t.variables
+
+abbrev pub beside : (s other : State) → State
+beside s other = record s {
+  values = other.values;
+  variables = other.variables;
+  hidden = other.hidden;
+  incoming = other.incoming;
+}
+
+pub both_get : {IsKept : ℕ → Type 0} {source target : ℕ → Option Word} (at own : ℕ) (it : Word)
+    → own ≡ at
+    → IsPlain it
+    → SameValues IsKept source target
+    → SameValues IsKept (changed source at (some it)) (changed target own (some it))
+both_get at _ it same is_plain old = record {
+  each = λ index kept. rw same (
+      by_test (eqb index at)
+        (λ here. rw here (refl,
+          record { holds = λ other found. subst IsPlain (some-injective it other found) is_plain }))
+        λ apart. rw apart (old.each index kept));
+}
+
+abbrev fits : Op → Bool
+fits op = eqb op.class (cond (leb 16 op.x && ltb op.x 32) 16 8)
+
+abbrev arrival : (bits : ℕ) → Word
+arrival bits = low_part 8 (plain bits) unknown
+
+mod _ (old new : Program) (placement : Placement) (symbol : ℕ → ℕ)
+    (Related : (rank : ℕ) (source target : State) → Type 0) where
+  pub record Match (source target : Option Move) : Type 0 where
+    pub holds : (move : Move)
+        → source ≡ some move
+        → (other : Move) × (target ≡ some other)
+          × Together old new placement symbol Related move other
+
+  pub both : {a b : Move} → Together old new placement symbol Related a b → Match (some a) (some b)
+  both {a} {b} together = record {
+    holds = λ move same. (b, refl,
+        subst (λ it. Together old new placement symbol Related it b) (some-injective a move same)
+          together);
+  }
+
+  pub neither : {b : Option Move} → Match none b
+  neither = record { holds = λ _ never. absurd (cc only never) }
+
+  pub then : {A : Type 0} (first other : Option A) (f g : A → Option Move)
+      → other ≡ first
+      → ((it : A) → first ≡ some it → Match (f it) (g it))
+      → Match (first >>= f) (other >>= g)
+  then (some it) _ _ _ same each = rw same (each it refl)
+  then none _ _ _ _ _ = neither
+
+  pub either : (test other : Bool) {a b c d : Option Move}
+      → other ≡ test
+      → (test ≡ true → Match a c)
+      → (test ≡ false → Match b d)
+      → Match (cond test a b) (cond other c d)
+  either true _ same first _ = rw same (first refl)
+  either false _ same _ second = rw same (second refl)
+
+  either_move : (test other : Bool) {a b c d : Move}
+      → other ≡ test
+      → Match (some a) (some c)
+      → Match (some b) (some d)
+      → Match (some (cond test a b)) (some (cond other c d))
+  either_move true _ same first _ = rw same first
+  either_move false _ same _ second = rw same second
+
+  mod _ (IsKept : ℕ → Type 0) (number : ℕ → ℕ) (row : Row) where
+    -- Where both are after a move from this position.
+    pub record IsNext (position : ℕ) (falls : Bool) (s t : State) : Type 0 where
+      pub same_place : t.position ≡ s.position
+      pub is_near :
+          (s.position ≡ position)
+          ⊎ ((s.position ≡ suc position) × (falls ≡ true))
+          ⊎ (s.position ≡ length old.ops)
+      pub agree : Agree IsKept number row s t
+      pub arrived : HasArrived s t
+
+    mod _ (s other : State) (same_length : length new.ops ≡ length old.ops)
+        (agree : Agree IsKept number row s (beside s other)) where
+      abbrev t : State
+      t = beside s other
+
+      same_place : t.position ≡ s.position
+      same_place = refl
+
+      both_give_up : (falls : Bool)
+          → ((a b : State)
+              → IsNext s.position falls a b
+              → Again old new placement symbol Related a b)
+          → Together old new placement symbol Related
+              (forbidden old placement s)
+              (forbidden new placement t)
+      both_give_up _ next = (refl, refl,
+          λ _ _. next _ _ (record {
+            same_place = same_length;
+            is_near = inr (inr refl);
+            agree = record {
+              flags = record {
+                gives_up = refl;
+                base = agree.flags.base;
+                thread = agree.flags.thread;
+                outgoing = agree.flags.outgoing;
+                sent = agree.flags.sent;
+              };
+              values = agree.values;
+              variables = agree.variables;
+            };
+            arrived = λ _ _ never. absurd (cc only never);
+          }))
+
+      mod _ (op : Op) (falls : Bool) (arrived : HasArrived s t)
+          (first : IsSame old new placement s t op.a × IfFound (value old placement s op.a))
+          (second : IsSame old new placement s t op.b × IfFound (value old placement s op.b))
+          (next : (a b : State)
+            → IsNext s.position falls a b
+            → Again old new placement symbol Related a b) where
+        -- Only these fields may have changed.
+        after : (a b : State)
+            → (a.position ≡ s.position) × (b.position ≡ t.position)
+              ⊎ (a.position ≡ suc s.position) × (b.position ≡ suc t.position) × (falls ≡ true)
+              ⊎ (a.position ≡ length old.ops) × (b.position ≡ length new.ops)
+            → (b.gives_up ≡ a.gives_up)
+              × (b.thread_pointer ≡ a.thread_pointer)
+              × (b.outgoing ≡ a.outgoing)
+              × (b.sent ≡ a.sent)
+            → (a.base ≡ s.base)
+              × (b.base ≡ t.base)
+              × (a.variables ≡ s.variables)
+              × (b.variables ≡ t.variables)
+            → SameValues IsKept a.values b.values
+            → HasArrived a b
+            → Again old new placement symbol Related a b
+        after a b place (gives_up, thread, outgoing, sent)
+              (base, own_base, variables, own_variables) values has_arrived =
+            next a b (record {
+              same_place = omega only (place, same_length);
+              is_near = elim place [
+                | inl stays ↦ inl stays.0
+                | inr (inl fell) ↦ inr (inl (fell.0, fell.2))
+                | inr (inr ends) ↦ inr (inr ends.0)
+              ];
+              agree = record {
+                flags = record {
+                  gives_up = gives_up;
+                  base = own_base ∙ sym base;
+                  thread = thread;
+                  outgoing = outgoing;
+                  sent = sent;
+                };
+                values = values;
+                variables = rw (variables, own_variables) agree.variables;
+              };
+              arrived = has_arrived;
+            })
+
+        abbrev Goal : Kind → Type 0
+        Goal kind =
+            let own = record op { kind = kind } in
+            Match (step old placement s symbol own) (step new placement t symbol own)
+
+        give_up : Match (some (forbidden old placement s)) (some (forbidden new placement t))
+        give_up = both (both_give_up falls next)
+
+        by_sent : (pause : Junk → List ℕ) (f g : List ℕ → Option Move) (sent : Option (List ℕ))
+            → ((numbers : List ℕ) → Match (f numbers) (g numbers))
+            → Match
+                (elim sent [
+                  | none ↦ some (goes λ junk. about_to_send old placement s junk (pause junk))
+                  | some numbers ↦ f numbers
+                ])
+                (elim sent [
+                  | none ↦ some (goes λ junk. about_to_send new placement t junk (pause junk))
+                  | some numbers ↦ g numbers
+                ])
+        by_sent _ _ _ (some numbers) each = each numbers
+        by_sent pause _ _ none _ = both λ junk. (junk,
+            after (about_to_send old placement s junk (pause junk))
+              (about_to_send new placement t junk (pause junk)) (inl (refl, refl))
+              (refl, refl, refl, refl) (refl, refl, refl, refl) agree.values
+              λ _ _ never. absurd (cc only never))
+
+        sends : (words : List Word) (f g : List ℕ → Move)
+            → ((numbers : List ℕ) → Match (some (f numbers)) (some (g numbers)))
+            → Match
+                (some (sending old placement s words f))
+                (some (sending new placement t words g))
+        sends words f g each = either_move (any (is_marked 8) words) _ refl give_up (by s.sent)
+          where
+            by : (sent : Option (List ℕ))
+                → Match
+                    (some (elim sent [
+                      | none ↦
+                          goes λ junk. about_to_send old placement s junk (settle_all words junk)
+                      | some numbers ↦ f numbers
+                    ]))
+                    (some (elim sent [
+                      | none ↦
+                          goes λ junk. about_to_send new placement t junk (settle_all words junk)
+                      | some numbers ↦ g numbers
+                    ]))
+            by (some numbers) = each numbers
+            by none = by_sent (settle_all words) (λ it. some (f it)) (λ it. some (g it)) none each
+
+        gives : (it : Word)
+            → IsPlain it
+            → falls ≡ true
+            → Again old new placement symbol Related
+                (giving old placement s (onward old placement s) it)
+                (giving new placement t (onward new placement t) it)
+        gives it is_plain goes_onward =
+            after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+              (refl, refl, refl, refl)
+              (both_get s.position t.position it same_place is_plain agree.values)
+              λ _ _ never. absurd (cc only never)
+
+        loads : falls ≡ true → Goal Kind.Load
+        unfolding step
+        loads goes_onward =
+            then (only_if (cond (eqb op.class 16) (fits_vector op.width) (is_width op.width)) tt) _
+              _ _ refl
+              λ _ _.
+                then (address old placement s op) _ _ _
+                  (same_address old new placement s t op first.0 second.0)
+                  λ at _.
+                    either (leb (2 ^ 63) at) _ refl
+                      (λ _. rw (reaches_nothing old placement s op.a first.1 at op.width) neither)
+                      λ _. both (refl, refl,
+                        λ bits later found.
+                          let whole =
+                            cond (eqb op.class 16) (low_part op.width (plain bits) unknown)
+                              (extended old placement s op (not (eqb op.c 0)) (plain bits)) in
+                          let (fits, same) =
+                            only_if_found
+                              (has_class old placement s (record op { kind = Kind.Load }) whole) _
+                              found in
+                          let is_plain : IsPlain whole =
+                            by_test (eqb op.class 16)
+                              (λ float.
+                                rw float (low_is_plain _ (number_is_plain bits) unknown_is_plain))
+                              λ other.
+                                rw other
+                                  (extended_is_plain old placement s op _ (number_is_plain bits)) in
+                          (giving new placement t (onward new placement t) whole,
+                            ap
+                              (λ test.
+                                only_if test
+                                  (giving new placement t (onward new placement t) whole))
+                              fits,
+                            subst (λ it. Again old new placement symbol Related it _) same
+                              (gives whole is_plain goes_onward)))
+
+        stores : falls ≡ true → IsSame old new placement s t op.c → Goal Kind.Store
+        unfolding step
+        stores goes_onward stored = rw stored.has_class (
+            then
+              (only_if
+                (cond (is_float_value old placement op.c) (fits_vector op.width)
+                  (is_width op.width))
+                tt)
+              _ _ _ refl
+              λ _ _.
+                then (address old placement s op) _ _ _
+                  (same_address old new placement s t op first.0 second.0)
+                  λ at _. then (value old placement s op.c) _ _ _ stored.has_value λ it _.
+                    either (leb (2 ^ 63) at) _ refl
+                      (λ _. rw (reaches_nothing old placement s op.a first.1 at op.width) neither)
+                      λ _.
+                        either (is_marked op.width it) _ refl (λ _. give_up)
+                          λ _.
+                            by_sent (λ junk. [ settled op.width it (junk 1) ]) _ _ s.sent
+                              λ _. both (refl, refl, refl,
+                                after _ _ (inr (inl (refl, refl, goes_onward)))
+                                  (refl, refl, refl, refl) (refl, refl, refl, refl) agree.values
+                                  λ _ _ never. absurd (cc only never)))
+
+        copies : falls ≡ true → Goal Kind.Copy
+        unfolding step
+        copies goes_onward =
+            then (word old placement s op.a) _ _ _ (same_word old new placement s t first.0) λ to _.
+              then (word old placement s op.b) _ _ _ (same_word old new placement s t second.0)
+                λ from _.
+                  either (is_marked 8 to || is_marked 8 from) _ refl (λ _. give_up)
+                    λ _.
+                      by_sent (λ _. []) _ _ s.sent
+                        λ _. then (number_in 8 to) _ _ _ refl λ at _.
+                          then (number_in 8 from) _ _ _ refl λ source _.
+                            either
+                              (leb 16 op.d
+                                && ltb (max at source + op.d) (2 ^ 63)
+                                && (eqb at source
+                                    || leb (at + op.d) source
+                                    || leb (source + op.d) at))
+                              _ refl
+                              (λ _. both (refl, refl, refl,
+                                after _ _ (inr (inl (refl, refl, goes_onward)))
+                                  (refl, refl, refl, refl) (refl, refl, refl, refl) agree.values
+                                  λ _ _ never. absurd (cc only never)))
+                              λ _. neither
+
+        syncs : falls ≡ true → IsSame old new placement s t op.c → Goal Kind.Atomic
+        unfolding step
+        syncs goes_onward other_word =
+            then (only_if (is_width op.width && leb op.x 4 && eqb op.class 8) tt) _ _ _ refl λ _ _.
+              then (word old placement s op.a) _ _ _ (same_word old new placement s t first.0)
+                λ a _.
+                  then (word old placement s op.b) _ _ _ (same_word old new placement s t second.0)
+                    λ b _.
+                      then (word old placement s op.c) _ _ _
+                        (same_word old new placement s t other_word)
+                        λ c _. sends [ a, b, c ] _ _ λ _. both (refl, refl,
+                          λ results _.
+                            let it =
+                              cond (eqb op.x 1) unknown
+                                (low_part op.width (plain (get_or results 0 0)) unknown) in
+                            let is_plain : IsPlain it =
+                              by_test (eqb op.x 1) (λ stores. rw stores unknown_is_plain)
+                                λ reads.
+                                  rw reads (low_is_plain _ (number_is_plain _) unknown_is_plain) in
+                            after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+                              (refl, refl, refl, refl)
+                              (both_get s.position t.position it same_place is_plain agree.values)
+                              λ _ _ never. absurd (cc only never))
+
+        calls : falls ≡ not (eqb op.x 3) → Goal Kind.Call
+        unfolding step
+        calls is_it =
+            either_move (eqb op.x 3 || placement.may_call) _ refl
+              (sends (map (pending s.outgoing) (parameter_keys (stack_words s.outgoing))) _ _ λ _.
+                both (refl, refl,
+                  λ _ _.
+                    after _ _
+                      (by_test (eqb op.x 3) (λ for_good. inr (inr (rw for_good (refl, refl))))
+                        λ returns. inr (inl (rw returns (refl, refl, is_it ∙ ap not returns))))
+                      (refl, refl, refl, refl) (refl, refl, refl, refl) agree.values
+                      λ _ _ same. same))
+              give_up
+
+        computes : (kind : Kind)
+            → ¬ (kind ≡ Kind.Get) × ¬ (kind ≡ Kind.Incoming)
+            → falls ≡ true
+            → let own = record op { kind = kind } in
+              IsSame old new placement s t (third own)
+              → Match
+                  (computed old placement s symbol own >>= λ it.
+                    only_if
+                      (has_class old placement s own it)
+                      (goes λ _. giving old placement s (onward old placement s) it))
+                  (computed new placement t symbol own >>= λ it.
+                    only_if
+                      (has_class new placement t own it)
+                      (goes λ _. giving new placement t (onward new placement t) it))
+        computes kind others goes_onward last =
+            let own = record op { kind = kind } in
+            then (computed old placement s symbol own) _ _ _
+              (same_result old new placement s t own first.0 second.0 symbol kind refl others
+                (refl, last))
+              λ it found.
+                either (has_class old placement s own it) _ refl
+                  (λ _. both λ junk. (junk,
+                    gives it
+                      ((result_is_plain old placement s own first.1 second.1 symbol kind refl
+                          λ is_get. absurd (others.0 is_get)).holds
+                        it found)
+                      goes_onward))
+                  λ _. neither
+
+        pub matches : (kind : Kind)
+            → is_noted kind ≡ true
+            → let own = record op { kind = kind } in
+              falls ≡ goes_on own → IsSame old new placement s t (third own) → Goal kind
+        unfolding step computed
+        matches Kind.Load _ is_it _ = loads is_it
+        matches Kind.Store _ is_it last = stores is_it last
+        matches Kind.Copy _ is_it _ = copies is_it
+        matches Kind.Atomic _ is_it last = syncs is_it last
+        matches Kind.Call _ is_it _ = calls is_it
+        matches Kind.Return _ _ _ = sends (map (pending s.outgoing) result_keys) _ _ λ _. both refl
+        matches Kind.Expose _ goes_onward _ =
+            then (word old placement s op.a) _ _ _ (same_word old new placement s t first.0) λ it _.
+              either_move (is_marked 8 it) _ refl give_up (
+                both λ junk. (junk,
+                  after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+                    (refl, refl, refl, refl) agree.values λ _ _ never. absurd (cc only never)))
+        matches Kind.Barrier _ goes_onward _ = both (refl, refl,
+            λ _ _.
+              after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+                (refl, refl, refl, refl) agree.values λ _ _ never. absurd (cc only never))
+        matches Kind.Outgoing _ goes_onward _ = rw first.0.has_class (
+            then (only_if (eqb op.x 32 || is_as old placement (leb 16 op.x) op.a) tt) _ _ _ refl
+              λ _ _. then (value old placement s op.a) _ _ _ first.0.has_value λ it _. both λ junk.
+                (junk,
+                  after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+                    (refl, refl, refl, refl) agree.values λ _ _ never. absurd (cc only never)))
+        matches Kind.Loop _ goes_onward _ = both λ junk. (junk,
+            after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+              (refl, refl, refl, refl)
+              (record {
+                each = λ index kept.
+                    by_test (ltb index s.position)
+                      (λ earlier. rw earlier (agree.values.each index kept))
+                      λ later.
+                        rw later (refl, record { holds = λ _ never. absurd (cc only never) });
+              })
+              λ _ _ never. absurd (cc only never))
+        matches Kind.Incoming _ goes_onward _ = arrives goes_onward _ _ refl refl
+          where
+            arrives :
+                falls ≡ true
+                → (test : Bool) (came : Option ℕ) → fits op ≡ test
+                → s.incoming (key_of op) ≡ came
+                → Match
+                    ((only_if (fits op) tt >>= λ _.
+                        s.incoming (key_of op) >>= λ bits. some (arrival bits))
+                      >>= λ it.
+                          some (goes λ _. giving old placement s (Meaning.next old placement s) it))
+                    ((only_if (fits op) tt >>= λ _.
+                        t.incoming (key_of op) >>= λ bits. some (arrival bits))
+                      >>= λ it.
+                          some (goes λ _. giving new placement t (Meaning.next new placement t) it))
+            arrives _ false _ same _ = rw same neither
+            arrives _ true none same came = rw (same, came) neither
+            arrives goes_onward true (some bits) same came =
+                rw (same, came, arrived (key_of op) bits came)
+                  (both λ junk. (junk,
+                    after _ _ (inr (inl (refl, refl, goes_onward))) (refl, refl, refl, refl)
+                      (refl, refl, refl, refl)
+                      (both_get s.position t.position (arrival bits) same_place
+                        (low_is_plain 8 (number_is_plain bits) unknown_is_plain) agree.values)
+                      arrived))
+        matches Kind.Symbol _ is_it last = computes Kind.Symbol (cc only, cc only) is_it last
+        matches Kind.Address _ is_it last = computes Kind.Address (cc only, cc only) is_it last
+        matches Kind.Alu _ is_it last = computes Kind.Alu (cc only, cc only) is_it last
+        matches Kind.Multiply _ is_it last = computes Kind.Multiply (cc only, cc only) is_it last
+        matches Kind.Shift _ is_it last = computes Kind.Shift (cc only, cc only) is_it last
+        matches Kind.MultiplyHigh _ is_it last =
+            computes Kind.MultiplyHigh (cc only, cc only) is_it last
+        matches Kind.Divide _ is_it last = computes Kind.Divide (cc only, cc only) is_it last
+        matches Kind.Extend _ is_it last = computes Kind.Extend (cc only, cc only) is_it last
+        matches Kind.Insert _ is_it last = computes Kind.Insert (cc only, cc only) is_it last
+        matches Kind.Compare _ is_it last = computes Kind.Compare (cc only, cc only) is_it last
+        matches Kind.FloatBinary _ is_it last =
+            computes Kind.FloatBinary (cc only, cc only) is_it last
+        matches Kind.FloatUnary _ is_it last =
+            computes Kind.FloatUnary (cc only, cc only) is_it last
+        matches Kind.ToFloat _ is_it last = computes Kind.ToFloat (cc only, cc only) is_it last
+        matches Kind.FromFloat _ is_it last = computes Kind.FromFloat (cc only, cc only) is_it last
+        matches Kind.IntToFloat _ is_it last =
+            computes Kind.IntToFloat (cc only, cc only) is_it last
+        matches Kind.FloatToInt _ is_it last =
+            computes Kind.FloatToInt (cc only, cc only) is_it last
+        matches Kind.Count _ is_it last = computes Kind.Count (cc only, cc only) is_it last
+        matches Kind.Rotate _ is_it last = computes Kind.Rotate (cc only, cc only) is_it last
+        matches Kind.Lanes _ is_it last = computes Kind.Lanes (cc only, cc only) is_it last
+        matches Kind.LanesBy _ is_it last = computes Kind.LanesBy (cc only, cc only) is_it last
+        matches Kind.Broadcast _ is_it last = computes Kind.Broadcast (cc only, cc only) is_it last
+        matches Kind.Signs _ is_it last = computes Kind.Signs (cc only, cc only) is_it last
+        matches Kind.GetLane _ is_it last = computes Kind.GetLane (cc only, cc only) is_it last
+        matches Kind.SetLane _ is_it last = computes Kind.SetLane (cc only, cc only) is_it last
+        matches Kind.Select _ is_it last = computes Kind.Select (cc only, cc only) is_it last
+        matches Kind.FloatMulAdd _ is_it last =
+            computes Kind.FloatMulAdd (cc only, cc only) is_it last
+        matches Kind.DivideLong _ is_it last =
+            computes Kind.DivideLong (cc only, cc only) is_it last
+        matches Kind.Carry _ is_it last = computes Kind.Carry (cc only, cc only) is_it last
+        matches _ never _ _ = absurd (cc only never)

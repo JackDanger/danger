@@ -1,0 +1,776 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Calls, and `await`, which calls `poll`.
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, OwesValue, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanAwait, CanCall, CanDeliver, Has, HasAnyTy, HasCallee, HasExpr, HasOperands, HasTy, HasValue,
+    HasValues, IsReady, Keeps, scope_count
+};
+ghost { from Rattle.typeck.specs.Ids use Column, HasRun };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+mod opening;
+
+use crate::Error;
+use crate::context::lang::TraitMethod;
+use crate::draft::ScopeId;
+use crate::drops::may_be_empty;
+use crate::drops::unwind::Unwinding;
+use crate::op::{Callee, List, Name, Op, Rvalue, Value};
+use crate::place::{Place, Use};
+use crate::walk::places::need_for;
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Delivery, Need, Walk, Way, unnamed};
+use base::{ItemId, SmallVec, Span};
+use limits::TUPLE_WIDTH;
+use typeck::{Expr, ExprKind, Run};
+use types::{Access, Head, LangItem, Lifetime, Ty};
+
+/// An `await` whose future is being evaluated.
+#[derive(Clone, Copy)]
+pub(crate) struct Awaiting {
+    result: Place,
+    future: Ty,
+    witness: Ty,
+    poll: ItemId,
+}
+
+impl<'a> Walk<'a> {
+    pub(crate) fn call(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        callee: typeck::Callee,
+        arguments: Run,
+    )
+        requires known {
+            IsReady self.old
+            × CanDeliver self.old to
+            × CanCall self.old callee
+            × HasRun self.old.tree.now Column.exprs arguments
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let arguments = self.tree.exprs(arguments);
+        let target = match callee {
+            typeck::Callee::Item(id, types) => {
+                self.check_orderings(id, arguments);
+                if !arguments.is_empty()
+                    && self.known_indices(to.expr).is_some()
+                    && let Some(callee) = self.shuffle_callee(to.expr, arguments[0])
+                {
+                    return self.call_with(todo, to, callee, &arguments[..arguments.len() - 1]);
+                }
+                self.called_item(to.expr, id, types)
+            }
+            typeck::Callee::Dyn(id, types) => Callee::Dyn(
+                id,
+                self.type_list(self.tree.types(types)),
+            ),
+            typeck::Callee::Pointer(pointer) => {
+                return then!(self, todo, after self.operand(todo, pointer), [
+                    Task::CallPointer(to, arguments)
+                ]);
+            }
+            typeck::Callee::Value(function) => {
+                return self.call_value(todo, to, function, arguments);
+            }
+        };
+        self.call_with(todo, to, target, arguments);
+    }
+
+    pub(crate) fn item_callee(&mut self, expr: Expr, id: ItemId, types: Run) -> Callee
+        requires known {
+            IsReady self.old × HasExpr self.old expr × HasRun self.old.tree.now Column.types types
+        }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasCallee self.new result }
+    {
+        match self.tree.written_instance(expr) {
+            Some(instance) => Callee::Written(id, instance),
+            None => Callee::Item(id, self.type_list(self.tree.types(types))),
+        }
+    }
+
+    pub(crate) fn finish_call(&mut self, to: Delivery, callee: Callee, values: &[Value])
+        requires callee { HasCallee self.old callee }
+        requires values { HasValues self.old values.now }
+        requires known { IsReady self.old × CanDeliver self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        let span = self.tree.span(to.expr);
+        let mut operands = self.use_arguments(to.expr, values);
+        if !self.cx.openings.is_empty()
+            && let Some(opened) = self.open_receiver(span, callee, operands)
+        {
+            operands = opened;
+        }
+        let place = self.or_temporary(to.destination, to.expr);
+        self.push_call_op(span, to.name, place, callee, operands);
+        self.discard_unless_wanted(to.destination, place);
+    }
+
+    fn push_call_op(&mut self, span: Span, name: Name, destination: Place, callee: Callee, operands: List)
+        requires destination { Has self.old destination }
+        requires callee { HasCallee self.old callee }
+        requires operands { HasOperands self.old operands }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(unwinding) = self.unwinding_at(callee) else {
+            self.open
+                .draft
+                .push_named(span, name, Op::Call(destination, callee, operands));
+            return;
+        };
+        let releases = self.unwind_releases(unwinding);
+        if releases.is_empty() {
+            self.open
+                .draft
+                .push_named(span, name, Op::Call(destination, callee, operands));
+            return;
+        }
+        let ty = self.ty_of(destination);
+        if self.cx.is_trivial(ty)
+            || (!may_be_empty(&self.cx, self.open.draft.places(), destination)
+                && !releases.iter().any(|&p| p == destination))
+        {
+            self.open
+                .draft
+                .push_named(span, name, Op::Call(destination, callee, operands));
+            self.write_unwound_check(span, unwinding, releases.as_slice());
+        } else {
+            let result = self.open.draft.add_temporary(span, ty);
+            self.open
+                .draft
+                .push_named(span, name, Op::Call(result, callee, operands));
+            self.write_unwound_check(span, unwinding, releases.as_slice());
+            self.assign(span, destination, Rvalue::Value(Value::Move(result)));
+        }
+    }
+
+    pub(crate) fn replace_unwinding(&mut self, span: Span, place: Place, value: Value) -> bool
+        requires place { Has self.old place }
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(replace) = self.unwinding.and_then(Unwinding::replace) else {
+            return false;
+        };
+        let ty = self.ty_of(place);
+        if (may_be_empty(&self.cx, self.open.draft.places(), place)
+            && !self.open.draft.is_definitely_full(place))
+            || self.open.draft.places().is(place, Use::HoldsEmptied)
+            || self.open.draft.places().is(place, Use::Pinned)
+            || self.cx.witness(LangItem::Drop, ty).is_none()
+        {
+            return false;
+        }
+        let callee = Callee::Item(replace, self.type_list(&[ty]));
+        let lent = self.borrowed(span, Access::Unique, place);
+        let old = self.open.draft.add_temporary(span, ty);
+        self.push_call(span, old, callee, &[lent, value]);
+        self.push(span, Op::Release(old));
+        if let Some(unwinding) = self.unwinding
+            && !self.open.is_async
+            && self.cx.openings.is_empty()
+            && self.open.draft.may_write_unwind_check()
+        {
+            let releases = self.unwind_releases(unwinding);
+            if !releases.is_empty() {
+                self.write_unwound_check(span, unwinding, releases.as_slice());
+            }
+        }
+        true
+    }
+
+    fn unwinding_at(&self, callee: Callee) -> Option<Unwinding> {
+        let unwinding = self.unwinding?;
+        let may_check = !self.open.is_async
+            && self.cx.openings.is_empty()
+            && self.open.draft.may_write_unwind_check()
+            && unwinding.may_unwind_from(self.cx.types.items(), callee);
+        if may_check { Some(unwinding) } else { None }
+    }
+
+    fn unwind_releases(&mut self, unwinding: Unwinding) -> Vec<Place>
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let mut releases = Vec::new();
+        for place in self.open.draft.unwind_cleanups() {
+            let ty = self.ty_of(place);
+            if self.cx.is_trivial(ty) {
+                continue;
+            }
+            let droppable = self.cx.witness(LangItem::Drop, ty).is_some()
+                || (unwinding.in_tail.is_some()
+                    && matches!(self.cx.types.head(ty), Head::Parameter(_)));
+            if droppable {
+                releases.push(place);
+            }
+        }
+        releases
+    }
+
+    fn write_unwound_check(&mut self, span: Span, unwinding: Unwinding, releases: &[Place])
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let flag = self.open.draft.add_temporary(span, self.cx.types.boolean());
+        let never = self.cx.types.leaf(Head::Never);
+        let landed = self.open.draft.add_temporary(span, never);
+        self.open
+            .draft
+            .write_unwind_check(span, unwinding, flag, landed, releases);
+    }
+
+    /// A function pointer takes the arguments past `TUPLE_WIDTH` in a tuple.
+    fn use_arguments(&mut self, call: Expr, values: &[Value]) -> List
+        requires values { HasValues self.old values.now }
+        requires known { IsReady self.old × HasExpr self.old call }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasOperands self.new result }
+    {
+        if values.len() > TUPLE_WIDTH
+            && let ExprKind::Call(typeck::Callee::Pointer(pointer), _) = self.tree.kind(call)
+            && let Some(rest) = self.cx.types.rest_of_pointer(self.tree.ty(pointer))
+        {
+            let span = self.tree.span(call);
+            let later = self.construct_nested(span, rest, 0, &values[TUPLE_WIDTH..]);
+            let mut packed = SmallVec::from_slice(&values[..TUPLE_WIDTH]);
+            packed.push(self.computed(span, rest, later));
+            return self.use_all(packed.as_slice());
+        }
+        self.use_plain_arguments(call, values)
+    }
+
+    /// Calls the first method of a trait that the compiler knows.
+    pub(crate) fn call_method(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        span: Span,
+        destination: Place,
+        lang: LangItem,
+        receiver: Expr,
+        argument: Option<Expr>,
+    )
+        requires destination { Has self.old destination }
+        requires known {
+            IsReady self.old × HasExpr self.old receiver × IfSome argument (HasExpr self.old)
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (self_ty, result) = (self.tree.ty(receiver), self.ty_of(destination));
+        let other = match argument {
+            Some(it) => Some(self.tree.ty(it)),
+            None => None,
+        };
+        let Some((method, callee)) = self.find_method(span, lang, self_ty, other, result) else {
+            return;
+        };
+
+        match argument {
+            Some(expr) => then!(self, todo, after self.receiver(todo, method, receiver), [
+                Task::LastOperand(expr),
+                Task::PushCall(span, destination, callee, 2),
+            ]),
+            None => then!(self, todo, after self.receiver(todo, method, receiver), [
+                Task::PushCall(span, destination, callee, 1)
+            ]),
+        }
+    }
+
+    fn call_value(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        function: Expr,
+        arguments: &'a [Expr],
+    )
+        requires known {
+            IsReady self.old
+            × CanDeliver self.old to
+            × HasExpr self.old function
+            × All (HasExpr self.old) arguments.now
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if self.is_new_closure(function) {
+            return then!(self, todo, after self.place(todo, function, Need::Read), [
+                Task::CallNewClosure(to, function, arguments)
+            ]);
+        }
+
+        let (mut ty, span) = (self.tree.ty(function), self.tree.span(to.expr));
+        let object = self.cx.object_behind(ty);
+        let is_dyn = object.is_some();
+        if let Some(object) = object {
+            ty = object;
+        }
+        let tuple = self.tuple_of(arguments);
+        let (lang, result) = (self.call_trait(ty), self.tree.ty(to.expr));
+        let Some((method, callee)) = self.find_method(span, lang, ty, Some(tuple), result) else {
+            return;
+        };
+
+        then!(
+            self,
+            todo,
+            [
+                Task::Packed(span, tuple, arguments),
+                Task::FinishCall(to, callee, 2)
+            ]
+        );
+        if is_dyn {
+            self.dyn_receiver(todo, method, function, ty);
+        } else {
+            self.receiver(todo, method, function);
+        }
+    }
+
+    fn tuple_of(&mut self, arguments: &[Expr]) -> Ty
+        requires known { IsReady self.old × All (HasExpr self.old) arguments.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { HasTy self.new result }
+    {
+        let mut types = SmallVec::new();
+        for &argument in arguments {
+            types.push(self.tree.ty(argument));
+        }
+        self.cx.tuple(types.as_slice())
+    }
+
+    pub(crate) fn packed(&mut self, todo: &mut Tasks<'a>, span: Span, tuple: Ty, arguments: &[Expr])
+        requires known {
+            IsReady self.old × HasTy self.old tuple × All (HasExpr self.old) arguments.now
+        }
+        requires todo { OwesValue self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if arguments.is_empty() {
+            return todo.give_value(self, Value::Constant(tuple, 0));
+        }
+        then!(self, todo, after self.operands(todo, arguments), [
+            Task::Pack(span, tuple, arguments.len())
+        ]);
+    }
+
+    fn is_new_closure(&self, function: Expr) -> bool
+        requires known { IsReady self.now × HasExpr self.now function }
+    {
+        !self.tree.kind(function).is_place()
+            && matches!(self.cx.types.head(self.tree.ty(function)), Head::Closure(index) if self.cx.types.captures(index).is_none())
+    }
+
+    /// A closure's trait is known only once it has been evaluated.
+    pub(crate) fn call_new_closure(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        function: Expr,
+        place: Place,
+        arguments: &[Expr],
+    )
+        requires place { Has self.old place }
+        requires known {
+            IsReady self.old
+            × CanDeliver self.old to
+            × HasExpr self.old function
+            × All (HasExpr self.old) arguments.now
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (ty, span) = (self.tree.ty(function), self.tree.span(to.expr));
+        let tuple = self.tuple_of(arguments);
+        let (lang, result) = (self.call_trait(ty), self.tree.ty(to.expr));
+        let Some((method, callee)) = self.find_method(span, lang, ty, Some(tuple), result) else {
+            return;
+        };
+
+        let waiting = self.wait_if_used_up(span, lang, place);
+        then!(self, todo, after self.packed(todo, span, tuple, arguments), [
+            Task::CallWaiting(to, callee, method.passing(), waiting)
+        ]);
+    }
+
+    pub(crate) fn call_waiting(
+        &mut self,
+        to: Delivery,
+        callee: Callee,
+        passing: Option<Access>,
+        waiting: Place,
+        packed: Value,
+    )
+        requires callee { HasCallee self.old callee }
+        requires waiting { Has self.old waiting }
+        requires packed { HasValue self.old packed }
+        requires known { IsReady self.old × CanDeliver self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        let span = self.tree.span(to.expr);
+        self.used(Value::Move(waiting));
+        let receiver = match passing {
+            Some(access) => self.borrowed(span, access, waiting),
+            None => self.consume(span, waiting),
+        };
+        self.finish_call(to, callee, &[receiver, packed]);
+    }
+
+    /// A closure that its call uses up waits as an operand, and is dropped as one if an argument jumps away.
+    fn wait_if_used_up(&mut self, span: Span, lang: LangItem, closure: Place) -> Place
+        requires closure { Has self.old closure }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        if lang != LangItem::FnOnce {
+            return closure;
+        }
+        let waiting = self.temporary(span, self.ty_of(closure));
+        let value = self.consume(span, closure);
+        self.assign(span, waiting, Rvalue::Value(value));
+        self.pending(waiting);
+        waiting
+    }
+
+    fn call_trait(&mut self, ty: Ty) -> LangItem
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        if let Head::Closure(index) = self.cx.types.head(ty)
+            && let Some(captures) = self.cx.types.captures(index)
+        {
+            return captures.kind;
+        }
+        if self.may_implement(ty, LangItem::Fn) {
+            LangItem::Fn
+        } else if self.may_implement(ty, LangItem::FnMut) {
+            LangItem::FnMut
+        } else if self.cx.types.head(ty) == Head::Dyn {
+            LangItem::DynFnOnce
+        } else {
+            LangItem::FnOnce
+        }
+    }
+
+    fn may_implement(&mut self, ty: Ty, lang: LangItem) -> bool
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(trait_id) = self.cx.types.lang(lang) else {
+            return false;
+        };
+        if self.cx.types.head(ty) != Head::Dyn {
+            return self.cx.types.has_candidate(trait_id, ty);
+        }
+        let bound = self.cx.types.dyn_bound(ty, trait_id);
+        bound.is_some()
+    }
+
+    /// `output` is the type that the call has to have.
+    pub(crate) fn find_method(
+        &mut self,
+        span: Span,
+        lang: LangItem,
+        self_ty: Ty,
+        other: Option<Ty>,
+        output: Ty,
+    ) -> Option<(TraitMethod, Callee)>
+        requires known {
+            IsReady self.old
+            × HasTy self.old self_ty
+            × HasAnyTy self.old other
+            × HasTy self.old output
+        }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (λ it. HasCallee self.new it.1) }
+    {
+        let method = self.cx.lang_method(span, lang)?;
+        let Some(arguments) = self.cx.method_arguments(method.id, self_ty, other) else {
+            self.cx
+                .report(span, Error::Unimplemented(method.trait_id, self_ty));
+            return None;
+        };
+        let list = self.type_list(arguments.as_slice());
+        if self.cx.types.head(self_ty) == Head::Dyn {
+            return Some((method, Callee::Dyn(method.id, list)));
+        }
+
+        self.cx
+            .check_result(span, method.id, arguments.as_slice(), output);
+        Some((method, Callee::Item(method.id, list)))
+    }
+
+    fn receiver(&mut self, todo: &mut Tasks<'a>, method: TraitMethod, expr: Expr)
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { OwesValue self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let Some(access) = method.passing() else {
+            return self.operand(todo, expr);
+        };
+        then!(
+            self,
+            todo,
+            [
+                Task::Place(expr, need_for(access)),
+                Task::Borrowed(self.tree.span(expr), access),
+            ]
+        );
+    }
+
+    /// A pointer gives no more access than it has.
+    fn check_dyn_receiver(&mut self, method: TraitMethod, expr: Expr)
+        requires { IsReady self.old × HasExpr self.old expr }
+        ensures { Keeps self.old self.new }
+    {
+        let pointer = self.cx.lang_of(self.tree.ty(expr));
+        if !can_pass(pointer, method.passing()) {
+            let span = self.tree.span(expr);
+            // The shim is private, so the error names the trait that it stands for.
+            let shown = match method.passing() {
+                Some(Access::Owning) => self.cx.types.lang(LangItem::FnOnce),
+                _ => None,
+            };
+            self.cx.report(
+                span,
+                Error::Unimplemented(shown.unwrap_or(method.trait_id), self.tree.ty(expr)),
+            );
+        }
+    }
+
+    fn dyn_receiver(&mut self, todo: &mut Tasks<'a>, method: TraitMethod, expr: Expr, object: Ty)
+        requires known { IsReady self.old × HasExpr self.old expr × HasTy self.old object }
+        requires todo { OwesValue self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.check_dyn_receiver(method, expr);
+        let lang = match method.passing() {
+            Some(Access::Shared) => LangItem::RefDyn,
+            Some(Access::Unique) => LangItem::MutDyn,
+            _ => return self.operand(todo, expr),
+        };
+        let span = self.tree.span(expr);
+        let Some(id) = self.cx.required(span, lang) else {
+            return self.operand(todo, expr);
+        };
+        let head = Head::Named(id);
+        let ty = self.cx.types.make(head, &[Lifetime::Inferred], &[object]);
+        let lent = self.temporary(span, ty);
+        then!(self, todo, after self.reborrow(todo, lent, expr), [Task::Pending(lent)]);
+    }
+
+    /// From a slice or a `dyn` pointer. A box lends by a call.
+    pub(crate) fn reborrow(&mut self, todo: &mut Tasks<'a>, destination: Place, source: Expr)
+        requires destination { Has self.old destination }
+        requires known { IsReady self.old × HasExpr self.old source }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let access = if self.cx.is_exclusive(self.ty_of(destination)) {
+            Access::Unique
+        } else {
+            Access::Shared
+        };
+        then!(
+            self,
+            todo,
+            [
+                Task::Place(source, need_for(access)),
+                Task::Reborrow(self.tree.span(source), destination, access),
+            ]
+        );
+    }
+
+    pub(crate) fn reborrow_from(
+        &mut self,
+        span: Span,
+        destination: Place,
+        access: Access,
+        pointer: Place,
+    )
+        requires destination { Has self.old destination }
+        requires pointer { Has self.old pointer }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(object) = self
+            .cx
+            .types
+            .argument_of(LangItem::BoxDyn, self.ty_of(pointer))
+        else {
+            let is_dyn = access == Access::Unique
+                && matches!(
+                    self.cx.lang_of(self.ty_of(pointer)),
+                    Some(LangItem::MutDyn | LangItem::PinDyn)
+                );
+            let source = self.out_of_element(span, pointer, is_dyn);
+            let contents = self.lent_contents(span, access, source);
+            return self.assign(span, destination, Rvalue::Reborrow(access, contents));
+        };
+
+        let boxed = self.borrowed(span, access, pointer);
+        let Some(callee) = self.box_lender(span, access, object) else {
+            return;
+        };
+        self.push_call(span, destination, callee, &[boxed]);
+    }
+
+    fn box_lender(&mut self, span: Span, access: Access, object: Ty) -> Option<Callee>
+        requires known { IsReady self.old × HasTy self.old object }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (HasCallee self.new) }
+    {
+        let lang = if access == Access::Shared {
+            LangItem::BoxDynRef
+        } else {
+            LangItem::BoxDynMut
+        };
+        let lend = self.cx.required(span, lang)?;
+        Some(Callee::Item(lend, self.type_list(&[object])))
+    }
+
+    pub(crate) fn borrowed(&mut self, span: Span, access: Access, place: Place) -> Value
+        requires place { Has self.old place }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasValue self.new result }
+    {
+        let pointee = self.ty_of(place);
+        let ty = self.cx.types.reference(access, pointee);
+        let rvalue = self.borrow(span, access, place);
+        self.computed(span, ty, rvalue)
+    }
+
+    pub(crate) fn push_call(
+        &mut self,
+        span: Span,
+        destination: Place,
+        callee: Callee,
+        values: &[Value],
+    )
+        requires destination { Has self.old destination }
+        requires callee { HasCallee self.old callee }
+        requires values { HasValues self.old values.now }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let list = self.use_all(values);
+        self.push_call_op(span, Name::None, destination, callee, list);
+    }
+
+    /// The future moves to a temporary, where it is pinned until it is dropped.
+    pub(crate) fn await_future(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        awaited: Expr,
+        witness: Ty,
+    )
+        requires known {
+            IsReady self.old
+            × CanDeliver self.old to
+            × HasExpr self.old awaited
+            × HasTy self.old witness
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(to.expr);
+        if self.open.floor > 0 {
+            return self.cx.report(span, Error::JumpOutOfFinally);
+        }
+        let Some(poll) = self.cx.required(span, LangItem::Poll) else {
+            return;
+        };
+        let it = Awaiting {
+            result: self.or_temporary(to.destination, to.expr),
+            future: self.tree.ty(awaited),
+            witness,
+            poll,
+        };
+        then!(self, todo, after self.last_operand(todo, awaited), [Task::Await(to, it)]);
+    }
+
+    pub(crate) fn await_value(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        it: Awaiting,
+        value: Value,
+    )
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × CanDeliver self.old to × CanAwait self.old it }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (output, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        let poll_ty = self.cx.types.make(Head::Named(it.poll), &[], &[output]);
+        self.used(value);
+
+        let scope = self.open.draft.open_scope(span);
+        let future = self.pinned(scope, span, it.future, value);
+
+        let polled = self.temporary(span, poll_ty);
+        let live = self.open.draft.suspend();
+        self.open.draft.open(
+            span,
+            to.name,
+            Op::Await {
+                destination: it.result,
+                future,
+                polled,
+                witness: it.witness,
+                live,
+            },
+        );
+        then!(
+            self,
+            todo,
+            [
+                Task::Close(span),
+                Task::CloseScope(span),
+                Task::DiscardUnlessWanted(to.destination, it.result),
+            ]
+        );
+        if !self.cx.is_linear_future {
+            self.leave(todo, span, Way::Cancel);
+        }
+    }
+
+    fn pinned(&mut self, scope: ScopeId, span: Span, ty: Ty, value: Value) -> Place
+        requires scope { scope < scope_count self.old }
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let place = self.open.draft.declare(scope, unnamed(span), ty);
+        self.assign(span, place, Rvalue::Value(value));
+        self.open.draft.mark(place, Use::Pinned);
+        self.release_later(scope, place);
+        place
+    }
+}
+
+fn can_pass(pointer: Option<LangItem>, passing: Option<Access>) -> bool {
+    match pointer {
+        Some(LangItem::RefDyn) => passing == Some(Access::Shared),
+        Some(LangItem::MutDyn) => matches!(passing, Some(Access::Shared | Access::Unique)),
+        Some(LangItem::PinDyn) => matches!(passing, Some(Access::Shared | Access::Pinned)),
+        Some(LangItem::PinBoxDyn) => false,
+        _ => true,
+    }
+}

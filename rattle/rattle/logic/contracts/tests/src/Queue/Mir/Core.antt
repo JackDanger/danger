@@ -1,0 +1,643 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The only unsafe crate: a lock, join, an allocator and boxes.
+
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Queue.Mir.Ids use
+    allocate_id, box_clone_id, box_drop_id, box_get_id, box_new_id, box_type, byte_clone_id,
+    cell_drop_id, cell_type, clone_trait, drop_for_cell_id, drop_for_free_list_id,
+    drop_for_guard_id, drop_for_ptr_id, drop_for_u32_id, drop_trait, dyn_box_drop_id, dyn_box_type,
+    fn_once_trait, fn_trait, free_id, free_list_push_id, free_list_type, guard_drop_id,
+    guard_get_id, guard_type, join_child_id, mmap_id, mutex_drop_id, mutex_lock_id, mutex_type,
+    no_drop_id, option_drop_id, option_type, replace_id, shared_drop_id, shared_type
+from RattleLanguage.Syntax use
+    Function, Impl, Intrinsic, Statement, Static, TypeDefinition, abort, acquire_release, add, addr,
+    address_of, aggregate_constant, align_of, arm, atomic_load, atomic_store, binary, bit_and,
+    block, bool, call, constant, construct, copy, default_repr, exit, extract, field_of, from_table,
+    function, function_pointer, generic, gt, heap_overflow, impl_term, int, intrinsic, isize, known,
+    load, loop, lt, map_pages, method, named, named_term, next_constant, no_constants, non_null,
+    operand, otherwise, raw_pointer, return, scalar_constant, size_from, size_of, skip, spawn,
+    static_pointer, store, strict, swap, switch, table_part, table_pointer, type_term, u32, u64, u8,
+    unit, unmap_pages, user_abort, usize, variant_at, with_addr, with_storage, ◌⨾◌
+from RattleMachineTests.Build use at, generic_fn, over, word, ◌≔◌
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+
+-- Option<T> = () | (T)
+abbrev pub option_definition : TypeDefinition
+option_definition = record {
+  generics = over 1 [];
+  variants = [ [], [ generic 0 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- Cell<T> = (T)
+abbrev pub cell_definition : TypeDefinition
+cell_definition = record {
+  generics = over 1 [];
+  variants = [ [ generic 0 ] ];
+  repr = default_repr;
+  hides_niche = true;
+}
+
+-- Mutex<T> = (Cell<u32>, Cell<T>)
+abbrev pub mutex_definition : TypeDefinition
+mutex_definition = record {
+  generics = over 1 [ type_term (int u32), named_term cell_type [ 1 ], named_term cell_type [ 0 ] ];
+  variants = [ [ generic 2, generic 3 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- Guard<T> = (ref)
+abbrev pub guard_definition : TypeDefinition
+guard_definition = record {
+  generics = over 1 [];
+  variants = [ [ non_null ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- Shared = (ref, Cell<u32>)
+abbrev pub shared_definition : TypeDefinition
+shared_definition = record {
+  generics = over 0 [ type_term (int u32), named_term cell_type [ 0 ] ];
+  variants = [ [ non_null, generic 1 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- FreeList = (ptr)
+abbrev pub free_list_definition : TypeDefinition
+free_list_definition = record {
+  generics = over 0 [];
+  variants = [ [ raw_pointer ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- Box<T> = (ref)
+abbrev pub box_definition : TypeDefinition
+box_definition = record {
+  generics = over 1 [];
+  variants = [ [ non_null ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- DynBox = (ref, ref)
+abbrev pub dyn_box_definition : TypeDefinition
+dyn_box_definition = record {
+  generics = over 0 [];
+  variants = [ [ non_null, non_null ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev pub drop_for_u8 : Impl
+drop_for_u8 = record {
+  trait = drop_trait;
+  generics = over 0 [ type_term (int u8) ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (no_drop_id, []) ];
+}
+
+abbrev pub drop_for_u32 : Impl
+drop_for_u32 = record {
+  trait = drop_trait;
+  generics = over 0 [ type_term (int u32) ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (no_drop_id, []) ];
+}
+
+abbrev pub drop_for_ptr : Impl
+drop_for_ptr = record {
+  trait = drop_trait;
+  generics = over 0 [ type_term raw_pointer ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (no_drop_id, []) ];
+}
+
+abbrev pub drop_for_option : Impl
+drop_for_option = record {
+  trait = drop_trait;
+  generics = over 2 [ named_term option_type [ 0 ] ];
+  parts = [ 2 ];
+  constants = [];
+  methods = [ (option_drop_id, [ 0, 1 ]) ];
+}
+
+abbrev pub drop_for_cell : Impl
+drop_for_cell = record {
+  trait = drop_trait;
+  generics = over 2 [ named_term cell_type [ 0 ] ];
+  parts = [ 2 ];
+  constants = [];
+  methods = [ (cell_drop_id, [ 0, 1 ]) ];
+}
+
+abbrev pub drop_for_mutex : Impl
+drop_for_mutex = record {
+  trait = drop_trait;
+  generics = over 2 [ named_term mutex_type [ 0 ] ];
+  parts = [ 2 ];
+  constants = [];
+  methods = [ (mutex_drop_id, [ 0, 1 ]) ];
+}
+
+abbrev pub drop_for_guard : Impl
+drop_for_guard = record {
+  trait = drop_trait;
+  generics = over 2 [ named_term guard_type [ 0 ] ];
+  parts = [ 2 ];
+  constants = [];
+  methods = [ (guard_drop_id, [ 0, 1 ]) ];
+}
+
+abbrev pub drop_for_shared : Impl
+drop_for_shared = record {
+  trait = drop_trait;
+  generics = over 0 [ named_term shared_type [] ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (shared_drop_id, []) ];
+}
+
+abbrev pub drop_for_free_list : Impl
+drop_for_free_list = record {
+  trait = drop_trait;
+  generics = over 0 [ named_term free_list_type [] ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (no_drop_id, []) ];
+}
+
+abbrev pub drop_for_box : Impl
+drop_for_box = record {
+  trait = drop_trait;
+  generics = over 2 [ named_term box_type [ 0 ] ];
+  parts = [ 2 ];
+  constants = [];
+  methods = [ (box_drop_id, [ 0, 1 ]) ];
+}
+
+abbrev pub drop_for_dyn_box : Impl
+drop_for_dyn_box = record {
+  trait = drop_trait;
+  generics = over 0 [ named_term dyn_box_type [] ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (dyn_box_drop_id, []) ];
+}
+
+abbrev pub clone_for_box : Impl
+clone_for_box = record {
+  trait = clone_trait;
+  generics = over 3 [ named_term box_type [ 0 ] ];
+  parts = [ 3 ];
+  constants = [];
+  methods = [ (box_clone_id, [ 0, 1, 2 ]) ];
+}
+
+abbrev pub clone_for_u8 : Impl
+clone_for_u8 = record {
+  trait = clone_trait;
+  generics = over 0 [ type_term (int u8) ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (byte_clone_id, []) ];
+}
+
+-- Drop glue for a type that owns nothing.
+abbrev pub no_drop : Function
+no_drop = generic_fn (over 0 []) [ non_null ] unit [] λ _. return (constant unit 0) ⨾ skip
+
+-- Drop glue.
+-- 0 = T, 1 = T: Drop, 2 = Option<T>
+abbrev pub option_drop : Function
+option_drop =
+    generic_fn (over 2 [ named_term option_type [ 0 ] ]) [ non_null ] unit
+      [ non_null, int u32, unit ]
+      λ place part variant nothing.
+        variant ≔ variant_at (at place (generic 2))
+        ⨾ switch (copy variant) (
+            arm [ 0 ] skip (
+              otherwise (
+                part ≔ address_of (field_of (at place (generic 2)) 1 0)
+                ⨾ call nothing (method (known 1) drop_trait 0 []) [ copy part ]
+                ⨾ skip)))
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- Drop glue.
+-- 0 = T, 1 = T: Drop, 2 = Cell<T>
+abbrev pub cell_drop : Function
+cell_drop =
+    generic_fn (over 2 [ named_term cell_type [ 0 ] ]) [ non_null ] unit [ non_null, unit ]
+      λ place part nothing.
+        part ≔ address_of (field_of (at place (generic 2)) 0 0)
+        ⨾ call nothing (method (known 1) drop_trait 0 []) [ copy part ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- Drop glue.
+-- 0 = T, 1 = T: Drop, 2 = Mutex<T>, 3 = u32, 4 = u32: Drop, 5 = Cell<u32>: Drop, 6 = Cell<T>: Drop
+abbrev pub mutex_drop : Function
+mutex_drop =
+    generic_fn
+      (over 2 [ named_term mutex_type [ 0 ], type_term (int u32), impl_term drop_for_u32_id [],
+        impl_term drop_for_cell_id [ 3, 4 ], impl_term drop_for_cell_id [ 0, 1 ] ])
+      [ non_null ] unit [ non_null, unit ]
+      λ place part nothing.
+        part ≔ address_of (field_of (at place (generic 2)) 0 0)
+        ⨾ call nothing (method (known 5) drop_trait 0 []) [ copy part ]
+        ⨾ part ≔ address_of (field_of (at place (generic 2)) 0 1)
+        ⨾ call nothing (method (known 6) drop_trait 0 []) [ copy part ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- Drop glue.
+-- 0 = u32, 1 = u32: Drop, 2 = Cell<u32>: Drop
+abbrev pub shared_drop : Function
+shared_drop =
+    generic_fn
+      (over 0
+        [ type_term (int u32), impl_term drop_for_u32_id [], impl_term drop_for_cell_id [ 0, 1 ] ])
+      [ non_null ] unit [ non_null, unit ]
+      λ place part nothing.
+        part ≔ address_of (field_of (at place (named shared_type)) 0 1)
+        ⨾ call nothing (method (known 2) drop_trait 0 []) [ copy part ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = T, 1 = T: Drop
+abbrev pub replace : Function
+replace =
+    generic_fn (over 2 []) [ non_null, generic 0 ] (generic 0) [ generic 0 ] λ place value old.
+      old ≔ load (at place (generic 0))
+      ⨾ store (at place (generic 0)) (copy value)
+      ⨾ return (copy old)
+      ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = Mutex<T>, 3 = u32, 4 = Cell<u32>, 5 = Cell<T>
+abbrev pub mutex_new : Function
+mutex_new =
+    generic_fn
+      (over 2 [ named_term mutex_type [ 0 ], type_term (int u32), named_term cell_type [ 3 ],
+        named_term cell_type [ 0 ] ])
+      [ generic 0 ] (generic 2) [ generic 4, generic 5, generic 2 ]
+      λ value held inner mutex.
+        held ≔ construct (generic 4) 0 [ constant (int u32) 0 ]
+        ⨾ inner ≔ construct (generic 5) 0 [ copy value ]
+        ⨾ mutex ≔ construct (generic 2) 0 [ copy held, copy inner ]
+        ⨾ return (copy mutex)
+        ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = Guard<T>, 3 = Mutex<T>
+abbrev pub mutex_lock : Function
+mutex_lock =
+    generic_fn (over 2 [ named_term guard_type [ 0 ], named_term mutex_type [ 0 ] ]) [ non_null ]
+      (generic 2) [ non_null, int u32, generic 2 ]
+      λ mutex held was guard.
+        held ≔ address_of (field_of (at mutex (generic 3)) 0 0)
+        ⨾ block (
+            loop (
+              was ≔ intrinsic (swap acquire_release (int u32)) [ copy held, constant (int u32) 1 ]
+              ⨾ switch (copy was) (arm [ 1 ] skip (otherwise (exit 1 ⨾ skip)))
+              ⨾ skip)
+            ⨾ skip)
+        ⨾ guard ≔ construct (generic 2) 0 [ copy mutex ]
+        ⨾ return (copy guard)
+        ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = Guard<T>, 3 = Mutex<T>
+abbrev pub guard_get : Function
+guard_get =
+    generic_fn (over 2 [ named_term guard_type [ 0 ], named_term mutex_type [ 0 ] ]) [ non_null ]
+      non_null [ non_null, non_null ]
+      λ guard mutex value.
+        mutex ≔ load (field_of (at guard (generic 2)) 0 0)
+        ⨾ value ≔ address_of (field_of (field_of (at mutex (generic 3)) 0 1) 0 0)
+        ⨾ return (copy value)
+        ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = Guard<T>, 3 = Mutex<T>
+abbrev pub guard_drop : Function
+guard_drop =
+    generic_fn (over 2 [ named_term guard_type [ 0 ], named_term mutex_type [ 0 ] ]) [ non_null ]
+      unit [ non_null, non_null, unit ]
+      λ guard mutex held nothing.
+        mutex ≔ load (field_of (at guard (generic 2)) 0 0)
+        ⨾ held ≔ address_of (field_of (at mutex (generic 3)) 0 0)
+        ⨾ nothing ≔ intrinsic (atomic_store acquire_release (int u32))
+            [ copy held, constant (int u32) 0 ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = A, 1 = A: Drop, 2 = A: Fn
+abbrev pub join_child : Function
+join_child =
+    generic_fn (over 3 []) [ raw_pointer ] unit [ non_null, non_null, unit ]
+      λ shared work flag nothing.
+        work ≔ load (field_of (at shared (named shared_type)) 0 0)
+        ⨾ call nothing (method (known 2) fn_trait 0 []) [ copy work ]
+        ⨾ flag ≔ address_of (field_of (at shared (named shared_type)) 0 1)
+        ⨾ nothing ≔ intrinsic (atomic_store acquire_release (int u32))
+            [ copy flag, constant (int u32) 1 ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = A, 1 = A: Drop, 2 = A: Fn, 3 = B, 4 = B: Drop, 5 = B: Fn, 6 = u32, 7 = Cell<u32>
+abbrev pub join : Function
+join =
+    generic_fn (over 6 [ type_term (int u32), named_term cell_type [ 6 ] ]) [ non_null, non_null ]
+      unit [ non_null, generic 7, named shared_type, non_null, bool, non_null, int u32, unit ]
+      λ a b shared unset both entry started flag seen nothing.
+        with_storage shared (named shared_type) (
+          unset ≔ construct (generic 7) 0 [ constant (int u32) 0 ]
+          ⨾ both ≔ construct (named shared_type) 0 [ copy a, copy unset ]
+          ⨾ store (at shared (named shared_type)) (copy both)
+          ⨾ entry ≔ function_pointer (function join_child_id [ known 0, known 1, known 2 ])
+          ⨾ started ≔ intrinsic spawn [ copy entry, copy shared, constant (int u64) 0 ]
+          ⨾ Statement.cond (copy started) skip (abort user_abort ⨾ skip)
+          ⨾ call nothing (method (known 5) fn_trait 0 []) [ copy b ]
+          ⨾ flag ≔ address_of (field_of (at shared (named shared_type)) 0 1)
+          ⨾ block (
+              loop (
+                seen ≔ intrinsic (atomic_load acquire_release (int u32)) [ copy flag ]
+                ⨾ switch (copy seen) (arm [ 0 ] skip (otherwise (exit 1 ⨾ skip)))
+                ⨾ skip)
+              ⨾ skip)
+          ⨾ return (constant unit 0)
+          ⨾ skip)
+        ⨾ skip
+
+-- How the tests' allocators give up on a request that they don't support, such as a large alignment.
+abbrev pub no_room : RattleLanguage.Syntax.Body
+no_room = abort heap_overflow ⨾ skip
+
+-- Blocks are aligned to 64, which a target's pages need not be.
+abbrev pub mmap : Function
+mmap = generic_fn (over 0 []) [ usize ] raw_pointer [ raw_pointer, usize ] λ size page address.
+    page ≔ intrinsic map_pages [ copy size ]
+    ⨾ address ≔ intrinsic addr [ copy page ]
+    ⨾ switch (copy address) (arm [ 0 ] (abort heap_overflow ⨾ skip) (otherwise skip))
+    ⨾ address ≔ binary bit_and usize (copy address) (word 63)
+    ⨾ switch (copy address) (arm [ 0 ] skip (otherwise no_room))
+    ⨾ return (copy page)
+    ⨾ skip
+
+-- 0 = ptr, 1 = ptr: Drop
+abbrev pub free_list_push : Function
+free_list_push =
+    generic_fn (over 0 [ type_term raw_pointer, impl_term drop_for_ptr_id [] ])
+      [ non_null, raw_pointer ] unit [ non_null, raw_pointer ]
+      λ list piece head next.
+        head ≔ address_of (field_of (at list (named free_list_type)) 0 0)
+        ⨾ call next (function replace_id [ known 0, known 1 ]) [ copy head, copy piece ]
+        ⨾ store (at piece raw_pointer) (copy next)
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = FreeList, 1 = Guard<FreeList>, 2 = FreeList: Drop, 3 = Guard<FreeList>: Drop, 4 = ptr, 5 =
+-- ptr: Drop
+abbrev pub allocate : Function
+allocate =
+    generic_fn
+      (over 0 [ named_term free_list_type [], named_term guard_type [ 0 ],
+        impl_term drop_for_free_list_id [], impl_term drop_for_guard_id [ 0, 2 ],
+        type_term raw_pointer, impl_term drop_for_ptr_id [] ])
+      [ usize ] raw_pointer [ non_null, bool, non_null, generic 1, non_null, non_null, raw_pointer,
+        raw_pointer, usize, usize, raw_pointer, unit ]
+      λ size guard test heap locked list head piece page address offset next nothing.
+        with_storage guard (generic 1) (
+          test ≔ binary gt usize (copy size) (word 64)
+          ⨾ Statement.cond (copy test)
+              (call piece (function mmap_id []) [ copy size ] ⨾ return (copy piece) ⨾ skip) skip
+          ⨾ heap ≔ static_pointer 0
+          ⨾ call locked (function mutex_lock_id [ known 0, known 2 ]) [ copy heap ]
+          ⨾ store (at guard (generic 1)) (copy locked)
+          ⨾ call list (function guard_get_id [ known 0, known 2 ]) [ copy guard ]
+          ⨾ head ≔ address_of (field_of (at list (named free_list_type)) 0 0)
+          ⨾ piece ≔ load (at head raw_pointer)
+          ⨾ address ≔ intrinsic addr [ copy piece ]
+          ⨾ switch (copy address) (
+              arm [ 0 ]
+                (call page (function mmap_id []) [ word 4096 ]
+                  ⨾ offset ≔ operand (word 0)
+                  ⨾ block (
+                      loop (
+                        test ≔ binary lt usize (copy offset) (word 4096)
+                        ⨾ Statement.cond (copy test) skip (exit 1 ⨾ skip)
+                        ⨾ address ≔ intrinsic addr [ copy page ]
+                        ⨾ address ≔ binary (add strict) usize (copy address) (copy offset)
+                        ⨾ piece ≔ intrinsic with_addr [ copy page, copy address ]
+                        ⨾ call nothing (function free_list_push_id []) [ copy list, copy piece ]
+                        ⨾ offset ≔ binary (add strict) usize (copy offset) (word 64)
+                        ⨾ skip)
+                      ⨾ skip)
+                  ⨾ skip)
+                (otherwise skip))
+          ⨾ piece ≔ load (at head raw_pointer)
+          ⨾ next ≔ load (at piece raw_pointer)
+          ⨾ call piece (function replace_id [ known 4, known 5 ]) [ copy head, copy next ]
+          ⨾ call nothing (method (known 3) drop_trait 0 []) [ copy guard ]
+          ⨾ return (copy piece)
+          ⨾ skip)
+        ⨾ skip
+
+-- 0 = FreeList, 1 = Guard<FreeList>, 2 = FreeList: Drop, 3 = Guard<FreeList>: Drop
+abbrev pub free : Function
+free =
+    generic_fn
+      (over 0 [ named_term free_list_type [], named_term guard_type [ 0 ],
+        impl_term drop_for_free_list_id [], impl_term drop_for_guard_id [ 0, 2 ] ])
+      [ raw_pointer, usize ] unit [ non_null, bool, non_null, generic 1, non_null, unit ]
+      λ piece size guard large heap locked list nothing.
+        with_storage guard (generic 1) (
+          large ≔ binary gt usize (copy size) (word 64)
+          ⨾ Statement.cond (copy large)
+              (nothing ≔ intrinsic unmap_pages [ copy piece, copy size ] ⨾ skip)
+              (heap ≔ static_pointer 0
+                ⨾ call locked (function mutex_lock_id [ known 0, known 2 ]) [ copy heap ]
+                ⨾ store (at guard (generic 1)) (copy locked)
+                ⨾ call list (function guard_get_id [ known 0, known 2 ]) [ copy guard ]
+                ⨾ call nothing (function free_list_push_id []) [ copy list, copy piece ]
+                ⨾ call nothing (method (known 3) drop_trait 0 []) [ copy guard ]
+                ⨾ skip)
+          ⨾ return (constant unit 0)
+          ⨾ skip)
+        ⨾ skip
+
+-- 0 = u8, 1 = Option<u8>
+abbrev pub read : Function
+read =
+    generic_fn (over 0 [ type_term (int u8), named_term option_type [ 0 ] ]) [] (generic 1)
+      [ non_null, isize, bool, int u8, generic 1 ]
+      λ buffer count error byte result.
+        with_storage buffer (int u8) (
+          store (at buffer (int u8)) (constant (int u8) 0)
+          ⨾ count ≔ intrinsic (Intrinsic.system_call "read")
+              [ constant (int u32) 0, copy buffer, word 1 ]
+          ⨾ error ≔ binary lt isize (copy count) (constant isize 0)
+          ⨾ Statement.cond (copy error) (abort user_abort ⨾ skip) skip
+          ⨾ switch (copy count) (
+              arm [ 0 ] (result ≔ construct (generic 1) 0 [] ⨾ skip) (
+                otherwise (
+                  byte ≔ load (at buffer (int u8))
+                  ⨾ result ≔ construct (generic 1) 1 [ copy byte ]
+                  ⨾ skip)))
+          ⨾ return (copy result)
+          ⨾ skip)
+        ⨾ skip
+
+abbrev pub write : Function
+write = generic_fn (over 0 []) [ int u8 ] unit [ non_null, isize, bool ] λ byte buffer count error.
+    with_storage buffer (int u8) (
+      store (at buffer (int u8)) (copy byte)
+      ⨾ block (
+          loop (
+            count ≔ intrinsic (Intrinsic.system_call "write")
+                [ constant (int u32) 1, copy buffer, word 1 ]
+            ⨾ error ≔ binary lt isize (copy count) (constant isize 0)
+            ⨾ Statement.cond (copy error) (abort user_abort ⨾ skip) skip
+            ⨾ switch (copy count) (arm [ 0 ] skip (otherwise (exit 1 ⨾ skip)))
+            ⨾ skip)
+          ⨾ skip)
+      ⨾ return (constant unit 0)
+      ⨾ skip)
+    ⨾ skip
+
+-- The allocator aligns to 64, so it has no room for a type that needs more, such as a long vector.
+abbrev pub is_overaligned : (align : ℕ) → RattleLanguage.Syntax.Rvalue
+is_overaligned align = binary gt usize (copy align) (word 64)
+
+abbrev pub no_room_if : (test : ℕ) → Statement
+no_room_if test = Statement.cond (copy test) no_room skip
+
+-- 0 = T, 1 = T: Drop, 2 = Box<T>
+abbrev pub box_new : Function
+box_new =
+    generic_fn (over 2 [ named_term box_type [ 0 ] ]) [ generic 0 ] (generic 2)
+      [ usize, bool, raw_pointer, generic 2 ]
+      λ value size test place boxed.
+        size ≔ align_of (generic 0)
+        ⨾ test ≔ is_overaligned size
+        ⨾ no_room_if test
+        ⨾ size ≔ size_of (generic 0)
+        ⨾ call place (function allocate_id []) [ copy size ]
+        ⨾ store (at place (generic 0)) (copy value)
+        ⨾ boxed ≔ construct (generic 2) 0 [ copy place ]
+        ⨾ return (copy boxed)
+        ⨾ skip
+
+-- Both get and get_mut.
+-- 0 = T, 1 = T: Drop, 2 = Box<T>
+abbrev pub box_get : Function
+box_get =
+    generic_fn (over 2 [ named_term box_type [ 0 ] ]) [ non_null ] non_null [ non_null ]
+      λ boxed place. place ≔ load (field_of (at boxed (generic 2)) 0 0) ⨾ return (copy place) ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = Box<T>
+abbrev pub box_into_inner : Function
+box_into_inner =
+    generic_fn (over 2 [ named_term box_type [ 0 ] ]) [ generic 2 ] (generic 0)
+      [ non_null, generic 0, usize, unit ]
+      λ boxed place value size nothing.
+        place ≔ extract (copy boxed) 0 0
+        ⨾ value ≔ load (at place (generic 0))
+        ⨾ size ≔ size_of (generic 0)
+        ⨾ call nothing (function free_id []) [ copy place, copy size ]
+        ⨾ return (copy value)
+        ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = T: Clone, 3 = Box<T>
+abbrev pub box_clone : Function
+box_clone =
+    generic_fn (over 3 [ named_term box_type [ 0 ] ]) [ non_null ] (generic 3)
+      [ non_null, generic 0, generic 3 ]
+      λ boxed place value result.
+        call place (function box_get_id [ known 0, known 1 ]) [ copy boxed ]
+        ⨾ call value (method (known 2) clone_trait 0 []) [ copy place ]
+        ⨾ call result (function box_new_id [ known 0, known 1 ]) [ copy value ]
+        ⨾ return (copy result)
+        ⨾ skip
+
+abbrev pub byte_clone : Function
+byte_clone =
+    generic_fn (over 0 []) [ non_null ] (int u8) [ int u8 ]
+      λ place byte. byte ≔ load (at place (int u8)) ⨾ return (copy byte) ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = Box<T>
+abbrev pub box_drop : Function
+box_drop =
+    generic_fn (over 2 [ named_term box_type [ 0 ] ]) [ non_null ] unit [ non_null, usize, unit ]
+      λ boxed place size nothing.
+        place ≔ load (field_of (at boxed (generic 2)) 0 0)
+        ⨾ call nothing (method (known 1) drop_trait 0 []) [ copy place ]
+        ⨾ size ≔ size_of (generic 0)
+        ⨾ call nothing (function free_id []) [ copy place, copy size ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = T, 1 = T: Drop, 2 = T: FnOnce, 3 = Box<T>
+abbrev pub dyn_box_new : Function
+dyn_box_new =
+    generic_fn (over 3 [ named_term box_type [ 0 ] ]) [ generic 3 ] (named dyn_box_type)
+      [ non_null, non_null, named dyn_box_type ]
+      λ boxed place table result.
+        place ≔ extract (copy boxed) 0 0
+        ⨾ table ≔ table_pointer 2
+        ⨾ result ≔ construct (named dyn_box_type) 0 [ copy place, copy table ]
+        ⨾ return (copy result)
+        ⨾ skip
+
+abbrev pub dyn_box_call : Function
+dyn_box_call =
+    generic_fn (over 0 []) [ named dyn_box_type, non_null ] unit [ non_null, non_null, usize, unit ]
+      λ task argument place table size nothing.
+        place ≔ extract (copy task) 0 0
+        ⨾ table ≔ extract (copy task) 0 1
+        ⨾ call nothing (method (from_table (copy table)) fn_once_trait 0 [])
+            [ copy place, copy argument ]
+        ⨾ size ≔ size_from (table_part (copy table) 0)
+        ⨾ call nothing (function free_id []) [ copy place, copy size ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+abbrev pub dyn_box_drop : Function
+dyn_box_drop =
+    generic_fn (over 0 []) [ non_null ] unit [ non_null, non_null, usize, unit ]
+      λ task place table size nothing.
+        place ≔ load (field_of (at task (named dyn_box_type)) 0 0)
+        ⨾ table ≔ load (field_of (at task (named dyn_box_type)) 0 1)
+        ⨾ call nothing (method (table_part (copy table) 1) drop_trait 0 []) [ copy place ]
+        ⨾ size ≔ size_from (table_part (copy table) 0)
+        ⨾ call nothing (function free_id []) [ copy place, copy size ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+abbrev pub free_blocks : Static
+free_blocks = record {
+  id = 0;
+  terms = [ named_term free_list_type [], named_term mutex_type [ 0 ], type_term (int u32),
+      named_term cell_type [ 2 ], named_term cell_type [ 0 ] ];
+  type = generic 1;
+  initial = aggregate_constant (generic 1) 0 (
+      next_constant
+        (aggregate_constant (generic 3) 0
+          (next_constant (scalar_constant (int u32) 0) no_constants))
+        (next_constant
+          (aggregate_constant (generic 4) 0 (
+            next_constant
+              (aggregate_constant (named free_list_type) 0
+                (next_constant (scalar_constant raw_pointer 0) no_constants))
+              no_constants))
+          no_constants));
+  writable = true;
+}

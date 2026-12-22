@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The queue's client, and the goals that its generated proofs leave. None needs separation logic.
+--
+--     fn visit<'a, T>(queue: &Queue<'a>, tree: &'a mut Tree<T>, above: T, step: Step<T>)
+--         ghost f: { T → T → T × T }
+--         requires { AreScans f jobs × Computes f step }
+--         ensures { Drains jobs queue.now → tree.new ≡ scan f above tree.old }
+--
+--     pub fn scan<T>(tree: &mut Tree<T>, top: T, step: Step<T>)
+--         ghost f: { T → T → T × T }
+--         requires { Computes f step }
+--         ensures { tree.new ≡ scan f top tree.old }
+--
+-- The closure in each has the clauses of `visit`.
+
+mod Trees {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDescriptions.Callable {𝓁} use callable
+from RattleDescriptions.Calls use as_a_value, partial_calls
+from RattleDescriptions.DataType {𝓁} use type_name
+from RattleDescriptions.Function {𝓁} use FunctionContract
+from RattleDescriptions.Heads use covariant
+from RattleDescriptions.Mode {𝓁} use any_effects
+from RattleDescriptions.Pointers {𝓁} use fn_source
+from RattleDescriptions.Prototype {𝓁} use prototype
+from RattleDescriptions.Reader use
+    Reader, a_field, by_cases, last_case, making, next_case, recursively
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use Model, left_of, listed, number, number_of, pair, right_of
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.References use MutValue, RefValue, decode_mut
+from RattleOwnership.Source {𝓁} use SourceType, mut_source, ref_source, unit_source, unsigned_source
+from RattleStatementsTests.Queue.Jobs {𝓁} use CanRun, DoesJobs, Drains, Jobs, Keeps, Spawned
+from RattleStatementsTests.Queue.Tasks {𝓁} use queue_source
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use Lift
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Tree (A : Type 0) : Type 0 where
+  leaf : Tree A
+  node : A → (left right : Tree A) → Tree A
+
+abbrev pub scan : {A : Type 0} → (A → A → A × A) → (above : A) → Tree A → Tree A
+scan _ _ leaf = leaf
+scan f above (node label left right) =
+    node (f label above).0 (scan f (f label above).1 left) (scan f (f label above).1 right)
+
+abbrev read_tree : {A : Type 0} → Reader A → Reader (Tree A)
+read_tree {A} read = recursively {A = Tree A} leaf λ self. next_case (making leaf) (
+    last_case (
+      a_field read
+        λ label. a_field self λ left. a_field self λ right. making (node label left right)))
+
+abbrev tree_source : SourceType → SourceType
+tree_source T = record {
+  name =
+      type_name (record { id = 610; declared = 610; variances = [ covariant ]; is_elastic = false })
+        [ concrete_of T.name ] [] [ T.name ];
+  Value = Tree T.Value;
+  decode = λ π. read_tree (T.decode π);
+}
+
+-- The contract of a `fn(&mut T, T) -> T`.
+pub record StepMembers (A : Type 0) : Type (𝓁 + 1) where
+  pub requires : (step : Model) → MutValue A → A → Type 𝓁
+  pub ensures : (step : Model) → MutValue A → (above result : A) → Type 𝓁
+
+-- What both closures capture.
+record Visit (A : Type 0) : Type 0 where
+  tree : MutValue (Tree A)
+  above : A
+  step : Model
+
+abbrev field_at : (fields : Model) (position : ℕ) → Model
+field_at fields zero = left_of fields
+field_at fields (suc i) = field_at (right_of fields) i
+
+-- A job's tag says where its closure keeps each, so no contract depends on their order.
+abbrev positions : (tree above step : ℕ) → Model
+positions tree above step = listed [ number tree, number above, number step ]
+
+mod _ (T : SourceType) (members : StepMembers T.Value)
+    (f : T.Value → T.Value → T.Value × T.Value) where
+  abbrev pub Computes : (step : Model) → Type 𝓁
+  Computes step =
+      (label : MutValue T.Value) (above : T.Value)
+      → members.requires step label above
+        × ((result : T.Value)
+            → members.ensures step label above result
+            → f label.old above ≡ (label.new, result))
+
+  abbrev IsScanned : Visit T.Value → Type 0
+  IsScanned it = it.tree.new ≡ scan f it.above it.tree.old
+
+  abbrev visit_in : (tag : Model) → Ends → (closure : Model) → Visit T.Value
+  visit_in tag π closure =
+      let captured = λ (i : ℕ). field_at (right_of closure) (number_of (field_at tag i)) in
+      record {
+        tree = decode_mut (tree_source T).decode π (captured 0);
+        above = T.decode π (captured 1);
+        step = captured 2;
+      }
+
+  -- A closure that captures `step` second is read as the compiler would read it.
+  in_any_order : (π : Ends) (m : Model)
+      → visit_in (positions 0 2 1) π m
+        ≡ by_cases
+            (last_case (
+              a_field (decode_mut (tree_source T).decode π) λ tree.
+                a_field {X = Model}
+                  (λ x. x)
+                  λ step. a_field (T.decode π) λ above.
+                    making {A = Visit T.Value}
+                      (record { tree = tree; above = above; step = step })))
+            m
+  in_any_order _ _ = refl
+
+  -- `scan` gives this to `run`.
+  abbrev scans : Jobs
+  scans = record {
+    IsReady = λ π job. Computes (visit_in (left_of job) π (right_of job)).step;
+    IsKept = λ π job. Lift {0, 𝓁} (IsScanned (visit_in (left_of job) π (right_of job)));
+  }
+
+  abbrev pub AreScans : Jobs → Type 𝓁
+  AreScans jobs =
+      (π : Ends) (job : Model)
+      → (jobs.IsReady π job → scans.IsReady π job)
+        × (scans.IsReady π job → jobs.IsReady π job)
+        × (jobs.IsKept π job → scans.IsKept π job)
+        × (scans.IsKept π job → jobs.IsKept π job)
+
+  -- ---- The goals
+
+  scans_are_scans : AreScans scans
+  scans_are_scans _ _ = (λ h. h, λ h. h, λ h. h, λ h. h)
+
+  mod _ (jobs : Jobs) (are_scans : AreScans jobs) (tag : Model) where
+    abbrev closure-requires : Visit T.Value → RefValue Spawned → Type 𝓁
+    closure-requires it _ = AreScans jobs × Computes it.step
+
+    abbrev closure-ensures : Visit T.Value → RefValue Spawned → Type 𝓁
+    closure-ensures it queue = Drains jobs queue.now → IsScanned it
+
+    -- `run` asks the same.
+    spawn-requires : (π : Ends) (task : Visit T.Value)
+        → Computes task.step
+        → DoesJobs jobs (visit_in tag) tag closure-requires closure-ensures
+          × CanRun jobs (visit_in tag) tag π task
+    spawn-requires π _ computes =
+        (λ m queue ready.
+            let same = are_scans queue.now.ends (pair tag m) in
+            ((are_scans, same.0 ready),
+              λ ensures drains. same.3 (record { lower = ensures drains })),
+          λ m e.
+            (are_scans π (pair tag m)).1
+              (subst (λ (it : Visit T.Value). Computes it.step) (sym e) computes))
+
+    -- Of both `visit` and `scan`.
+    returns :
+        (π : Ends) (task : Visit T.Value) → Keeps jobs (visit_in tag) tag π task → IsScanned task
+    returns π _ (m, e, kept) = subst IsScanned e ((are_scans π (pair tag m)).2 kept).lower
+
+  -- The closure, once it has split a node and visited the children that are listed.
+  abbrev ReturnsInNode : (visits_right : Bool) → Type 1
+  ReturnsInNode visits_right =
+      (Drained : Type 0) (label : MutValue T.Value) (left right : MutValue (Tree T.Value))
+      (above below : T.Value)
+      → f label.old above ≡ (label.new, below)
+      → (Drained → left.new ≡ scan f below left.old)
+      → cond visits_right (Drained → right.new ≡ scan f below right.old) (right.new ≡ right.old)
+      → Drained
+      → node label.new left.new right.new ≡ scan f above (node label.old left.old right.old)
+
+  returns-in-Node : ReturnsInNode true
+  returns-in-Node _ label left right _ _ stepped on_left on_right drains =
+      (λ i. node label.new (on_left drains i) (on_right drains i))
+      ∙ ap (λ (it : T.Value × T.Value). node it.0 (scan f it.1 left.old) (scan f it.1 right.old))
+          (sym stepped)
+
+abbrev right_label : Tree ℕ → ℕ
+right_label (node _ _ (node label _ _)) = label
+right_label _ = 0
+
+-- A closure that forgets to visit the right child has a false goal.
+forgetting_a_child : (members : StepMembers ℕ)
+    → ¬ (ReturnsInNode (unsigned_source RattleLanguage.Syntax.u8) members (λ _ _. (1, 1)) false)
+forgetting_a_child _ goal =
+    let child = node 0 leaf leaf in
+    let clash : 0 ≡ 1 = ap right_label (
+      goal (Unit {0}) (record { old = 0; new = 1 }) (record { old = leaf; new = leaf })
+        (record { old = child; new = child }) 0 1 refl (λ _. refl) refl tt) in
+    omega only clash
+
+-- ---- The contracts, less the bounds on T
+
+pub record ScanGenerics : Type (𝓁 + 1) where
+  pub T : SourceType
+  pub step : StepMembers T.Value
+
+abbrev step_source : ScanGenerics → SourceType
+step_source g = fn_source (partial_calls []) (
+    prototype 1
+      (λ step.
+        callable as_a_value 1 (λ _. []) (λ κ. [ mut_source (κ 0) g.T, g.T ]) (λ _. g.T) (Unit {𝓁})
+          λ _ _. record {
+            requires = λ _. g.step.requires step;
+            ensures = λ _. g.step.ensures step;
+            total_if = λ _ _ _. Lift {0, 𝓁} ⊥;
+            allows = λ _ _ _. any_effects;
+          })
+      λ _ κ. (κ, tt))
+
+abbrev pub visit-contract : FunctionContract
+visit-contract = record {
+  id = 611;
+  is_confined = false;
+  Generics = ScanGenerics × Jobs;
+  at_generics = λ _ (g, jobs). record {
+    generic_args = [ concrete_of g.T.name ];
+    constraints = [];
+    callable =
+        callable as_a_value 2 (λ κ. [ (κ 1, κ 0) ])
+          (λ κ. [ ref_source (κ 1) (queue_source jobs (κ 0)), mut_source (κ 0) (tree_source g.T),
+            g.T, step_source g ])
+          (λ _. unit_source) (Lift {0, 𝓁} (g.T.Value → g.T.Value → g.T.Value × g.T.Value))
+          λ _ record { lower = f }. record {
+            requires = λ _ _ _ _ step. AreScans g.T g.step f jobs × Computes g.T g.step f step;
+            ensures =
+                λ _ queue tree above _ _. Drains jobs queue.now → tree.new ≡ scan f above tree.old;
+            total_if = λ _ _ _ _ _. Lift {0, 𝓁} ⊥;
+            allows = λ _ _ _ _ _. any_effects;
+          };
+  };
+}
+
+abbrev pub scan-contract : FunctionContract
+scan-contract = record {
+  id = 612;
+  is_confined = false;
+  Generics = ScanGenerics;
+  at_generics = λ _ g. record {
+    generic_args = [ concrete_of g.T.name ];
+    constraints = [];
+    callable =
+        callable as_a_value 1 (λ _. [])
+          (λ κ. [ mut_source (κ 0) (tree_source g.T), g.T, step_source g ]) (λ _. unit_source)
+          (Lift {0, 𝓁} (g.T.Value → g.T.Value → g.T.Value × g.T.Value))
+          λ _ record { lower = f }. record {
+            requires = λ _ _ _ step. Computes g.T g.step f step;
+            ensures = λ _ tree top _ _. Lift {0, 𝓁} (tree.new ≡ scan f top tree.old);
+            total_if = λ _ _ _ _. Lift {0, 𝓁} ⊥;
+            allows = λ _ _ _ _. any_effects;
+          };
+  };
+}

@@ -1,0 +1,171 @@
+// -------------------------------------------------------------------------
+//
+// wchar.c
+// Functions for working with multibyte characters in various encodings.
+//
+// Portions Copyright (c) 1998-2025, PostgreSQL Global Development Group
+//
+// IDENTIFICATION
+// src/common/wchar.c
+//
+// -------------------------------------------------------------------------
+// Modified by Anthropic, 2026-12-14
+
+//! Passing over valid UTF-8 with no branch on its content.
+//!
+//! A state is a position in a 64-bit row. Each byte has a row, whose six bits at a state are the next state.
+//! So a step is one load and one shift.
+
+use super::is_continuation;
+use crate::slice::ascii::runs::is_ascii_stride;
+use crate::str::scanning::is_ascii_word;
+
+/// Every row has zeros here, so no byte leaves this state.
+const ERROR: u64 = 0;
+
+const BETWEEN: u64 = 6;
+
+const ONE_LEFT: u64 = 12;
+
+const TWO_LEFT: u64 = 18;
+
+const THREE_LEFT: u64 = 24;
+
+const AFTER_E0: u64 = 30;
+
+const AFTER_ED: u64 = 36;
+
+const AFTER_F0: u64 = 42;
+
+const AFTER_F4: u64 = 48;
+
+const STATE_BITS: u64 = 63;
+
+const BLOCK: usize = 16;
+
+const STRIDE: usize = 128;
+
+const fn row(byte: u8) -> u64 {
+    let inside = BETWEEN << ONE_LEFT | ONE_LEFT << TWO_LEFT | TWO_LEFT << THREE_LEFT;
+    match byte {
+        0x00..=0x7f => BETWEEN << BETWEEN,
+        0x80..=0x8f => inside | ONE_LEFT << AFTER_ED | TWO_LEFT << AFTER_F4,
+        0x90..=0x9f => inside | ONE_LEFT << AFTER_ED | TWO_LEFT << AFTER_F0,
+        0xa0..=0xbf => inside | ONE_LEFT << AFTER_E0 | TWO_LEFT << AFTER_F0,
+        0xc2..=0xdf => ONE_LEFT << BETWEEN,
+        0xe0 => AFTER_E0 << BETWEEN,
+        0xed => AFTER_ED << BETWEEN,
+        0xe1..=0xef => TWO_LEFT << BETWEEN,
+        0xf0 => AFTER_F0 << BETWEEN,
+        0xf1..=0xf3 => THREE_LEFT << BETWEEN,
+        0xf4 => AFTER_F4 << BETWEEN,
+        _ => ERROR,
+    }
+}
+
+const ROWS: &[u64; 256] = &{
+    let mut rows = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        rows[byte] = row(byte as u8);
+        byte += 1;
+    }
+    rows
+};
+
+/// A length up to which the bytes are UTF-8. It stops within a block and a character of the first fault.
+pub(super) fn skip_valid(bytes: &[u8]) -> usize
+    ensures inside { result ≤ length bytes.now }
+    ensures valid { specs.utf8.IsUtf8 (take result bytes.now) }
+{
+    let (len, rows) = (bytes.len(), ROWS);
+    let (mut index, mut state) = (ascii_start(bytes), BETWEEN);
+    while index < len {
+        while len - index >= BLOCK && is_ascii_block(bytes, index + BLOCK) && state == BETWEEN {
+            index += BLOCK;
+        }
+        if len - index < BLOCK && state == BETWEEN && is_ascii_tail(bytes, index) {
+            return len;
+        }
+
+        // The bits above a state are left in place until the block ends, so that a step waits only for the shift.
+        let end = if len - index < BLOCK {
+            len
+        } else {
+            index + BLOCK
+        };
+        let (mut position, mut shifted) = (index, state);
+        while position < end {
+            shifted = rows[bytes[position] as usize] >> (shifted & STATE_BITS);
+            position += 1;
+        }
+        if shifted & STATE_BITS == ERROR {
+            break;
+        }
+        index = end;
+        state = shifted & STATE_BITS;
+    }
+    if state == BETWEEN {
+        index
+    } else {
+        last_start(bytes, index)
+    }
+}
+
+/// A long text is often all ASCII. This gives how much of its start is, in whole strides.
+#[inline]
+fn ascii_start(bytes: &[u8]) -> usize
+    ensures inside { result ≤ length bytes.now }
+    ensures ascii { (i : ℕ) → i < result → specs.utf8.byte_at bytes.now i < 0x80 }
+{
+    let mut index = 0;
+    while bytes.len() - index >= STRIDE && is_ascii_stride(bytes, index + STRIDE) {
+        index += STRIDE;
+    }
+    index
+}
+
+/// Whether the block before `end` is all ASCII.
+#[inline]
+fn is_ascii_block(bytes: &[u8], end: usize) -> bool
+    requires { 16 ≤ end × end ≤ length bytes.now }
+    ensures { result ≡ true → (i : ℕ) → end - 16 ≤ i → i < end → specs.utf8.byte_at bytes.now i < 0x80 }
+{
+    is_ascii_word(bytes, end - 8) & is_ascii_word(bytes, end)
+}
+
+/// Whether what follows `start` is all ASCII. The words overlap, so it may miss that after other text.
+#[inline]
+fn is_ascii_tail(bytes: &[u8], start: usize) -> bool
+    requires { start ≤ length bytes.now × length bytes.now < start + 16 }
+    ensures {
+        result ≡ true → (i : ℕ) → start ≤ i → i < length bytes.now → specs.utf8.byte_at bytes.now i < 0x80
+    }
+{
+    let len = bytes.len();
+    if len - start >= 8 {
+        return is_ascii_word(bytes, start + 8) & is_ascii_word(bytes, len);
+    }
+    if len >= 8 {
+        return is_ascii_word(bytes, len);
+    }
+
+    let mut index = start;
+    while index < len && bytes[index] < 0x80 {
+        index += 1;
+    }
+    index >= len
+}
+
+/// Where the last character before `end` starts.
+fn last_start(bytes: &[u8], end: usize) -> usize
+    requires { 0 < end × end ≤ length bytes.now }
+    ensures before { result < end }
+    ensures starts { (result ≡ 0) ⊎ specs.str.IsBoundary bytes.now result }
+{
+    let mut start = end - 1;
+    while start > 0 && is_continuation(bytes[start]) {
+        start -= 1;
+    }
+    start
+}

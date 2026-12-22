@@ -1,0 +1,405 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Patterns for the fields of a value.
+
+ghost { from Rattle.typeck.specs.Ids use Grows, HasError, HasTy, error_needs };
+ghost {
+  from Rattle.typeck.specs.Patterns use
+    HasConstructor, HasNamed, HasPositional, HasStep, HasTest, HasWhole
+};
+ghost { from Rattle.types.specs.Ranges use count };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+
+use super::steps::{Step, Waiting};
+use super::{Source, Test};
+use crate::checker::Checker;
+use crate::checker::structs::{field_named, mentions, union_field_named};
+use crate::node::element_number;
+use crate::tree::Filling;
+use crate::{Error, PatternKind, Run};
+use base::{SmallVec, checked};
+use resolve::Value;
+use syntax::{FieldPattern, Ident, List};
+use types::{Form, Head, Item, Scalar, Ty, Variant};
+
+/// What a pattern's path names.
+#[derive(Clone, Copy)]
+pub(super) struct Constructor<'src> {
+    ty: Ty,
+    index: u32,
+    item: &'src Item,
+    variant: &'src Variant,
+}
+
+/// The tuple, variant or array whose fields a positional pattern matches.
+#[derive(Clone, Copy)]
+pub(super) enum Whole<'src> {
+    /// With the types of its fields.
+    Tuple(Ty, Run),
+    Variant(Constructor<'src>),
+    ArrayOf(Ty),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Positional<'src> {
+    test: Test<'src>,
+    whole: Whole<'src>,
+    positions: Positions<'src>,
+    pub(super) filled: Filling,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Named<'src> {
+    test: Test<'src>,
+    constructor: Constructor<'src>,
+    written: List<'src, FieldPattern<'src>>,
+    next: usize,
+    has_rest: bool,
+    pub(super) filled: Filling,
+}
+
+impl<'src> Checker<'src> {
+    /// Reports why, if the path isn't a constructor.
+    fn constructor(
+        &mut self,
+        test: Test<'src>,
+        path: syntax::Path<'src>,
+        has_braces: bool,
+    ) -> Option<Constructor<'src>>
+        requires { HasTest self.old.cx test }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasConstructor self.new.cx) }
+    {
+        let span = self.at(path.span());
+        let Value::Constructor(ty, index) = self.resolve_path(path, has_braces, None)? else {
+            self.report(span, Error::WrongConstructor);
+            return None;
+        };
+        self.expect(span, ty, test.subject.ty);
+        let Some((item, variant)) = self.variant(ty, index) else {
+            self.report(self.at(test.source.span()), Error::Internal);
+            return None;
+        };
+        Some(Constructor {
+            ty,
+            index,
+            item,
+            variant,
+        })
+    }
+
+    // By position
+
+    pub(super) fn tuple_pattern(
+        &mut self,
+        test: Test<'src>,
+        written: List<'src, Source<'src>>,
+    ) -> Step<'src>
+        requires { HasTest self.old.cx test }
+        ensures { Grows self.old.cx self.new.cx × HasStep self.new.cx result }
+    {
+        let mut tuple = test.subject.ty;
+        if self.cx.head(tuple) == Head::Scalar(Scalar::Unit)
+            && written.len() == 1
+            && matches!(written.element(0).kind(), syntax::PatternKind::Rest)
+        {
+            return Step::Done(self.skip_test(test));
+        }
+        if self.cx.head(tuple) != Head::Tuple {
+            let mut types = SmallVec::new();
+            for _ in 0..written.len() {
+                types.push(self.fresh());
+            }
+            tuple = self.tuple_type(types.as_slice());
+            self.expect(self.at(test.source.span()), tuple, test.subject.ty);
+        }
+
+        let parts = self.cx.tuple_fields(tuple);
+        if parts.is_empty() {
+            return Step::Done(self.skip_test(test));
+        }
+        let run = self.cx.add_types(parts.as_slice());
+        self.positional_fields(test, Whole::Tuple(tuple, run), written, parts.len())
+    }
+
+    pub(super) fn positional_pattern(
+        &mut self,
+        test: Test<'src>,
+        path: syntax::Path<'src>,
+        written: List<'src, Source<'src>>,
+    ) -> Step<'src>
+        requires { HasTest self.old.cx test }
+        ensures { Grows self.old.cx self.new.cx × HasStep self.new.cx result }
+    {
+        let Some(constructor) = self.constructor(test, path, false) else {
+            return Step::Done(self.skip_test(test));
+        };
+        if constructor.variant.form() != Form::Tuple {
+            return Step::Done(self.reject_test(test, Error::WrongConstructor));
+        }
+        if !self.can_see_fields(constructor.variant) {
+            return Step::Done(self.reject_test(test, Error::PrivateField));
+        }
+        let count = constructor.variant.fields().len();
+        self.positional_fields(test, Whole::Variant(constructor), written, count)
+    }
+
+    pub(super) fn positional_fields(
+        &mut self,
+        test: Test<'src>,
+        whole: Whole<'src>,
+        written: List<'src, Source<'src>>,
+        count: usize,
+    ) -> Step<'src>
+        requires { HasTest self.old.cx test × HasWhole self.old.cx whole count }
+        ensures { Grows self.old.cx self.new.cx × HasStep self.new.cx result }
+    {
+        match Positions::new(written, count) {
+            Ok(positions) => self.next_positional_pattern(Positional {
+                test,
+                whole,
+                positions,
+                filled: Filling::new(written.len()),
+            }),
+            Err(error) => Step::Done(self.reject_test(test, error)),
+        }
+    }
+
+    pub(super) fn next_positional_pattern(&mut self, mut fields: Positional<'src>) -> Step<'src>
+        requires { HasPositional self.old.cx fields }
+        ensures { Grows self.old.cx self.new.cx × HasStep self.new.cx result }
+    {
+        'fields: while let Some((position, source)) = fields.positions.next() {
+            let (field, ty) = self.field_of(fields.whole, position, fields.positions.count, source);
+            let subject = match fields.whole {
+                Whole::Variant(it) => fields.test.subject.field(ty, it.variant, field),
+                _ => fields.test.subject.part(ty),
+            };
+            let Some(plain) = self.plain_pattern(source, subject) else {
+                return self.inner_compound(
+                    source,
+                    subject,
+                    Waiting::PositionalField(fields, field),
+                );
+            };
+            fields.filled = self.cx.fill_subpattern(fields.filled, (field, plain));
+        }
+
+        let (span, written) = (self.at(fields.test.source.span()), fields.filled.run());
+        let (index, path, run) = match fields.whole {
+            Whole::Tuple(tuple, _) => (0, None, self.nest_subpatterns(span, tuple, written)),
+            Whole::Variant(constructor) => (constructor.index, Some(constructor.ty), written),
+            Whole::ArrayOf(_) => (0, None, written),
+        };
+        let kind = PatternKind::Construct(index, run);
+        Step::Done(self.accept_test(fields.test, kind, path))
+    }
+
+    fn field_of(
+        &mut self,
+        whole: Whole<'src>,
+        position: usize,
+        count: usize,
+        source: Source<'src>,
+    ) -> (u32, Ty)
+        requires { HasWhole self.old.cx whole (position + 1) }
+        ensures { Grows self.old.cx self.new.cx × HasTy self.new.cx result.1 }
+    {
+        match whole {
+            Whole::Tuple(_, types) => (checked::to_u32(position), self.cx.type_in(types, position)),
+            Whole::Variant(it) => {
+                let span = self.at(source.span());
+                self.field_at(span, it.item, it.variant, position, it.ty)
+            }
+            Whole::ArrayOf(element) => (element_number(position, count), element),
+        }
+    }
+
+    // By name
+
+    pub(super) fn struct_pattern(
+        &mut self,
+        test: Test<'src>,
+        path: syntax::Path<'src>,
+        written: List<'src, FieldPattern<'src>>,
+        has_rest: bool,
+    ) -> Step<'src>
+        requires { HasTest self.old.cx test }
+        ensures { Grows self.old.cx self.new.cx × HasStep self.new.cx result }
+    {
+        let Some(mut constructor) = self.constructor(test, path, true) else {
+            return Step::Done(self.skip_test(test));
+        };
+        match self.union_constructor(constructor, written, has_rest) {
+            None => {}
+            Some(Ok(it)) => constructor = it,
+            Some(Err(error)) => return Step::Done(self.reject_test(test, error)),
+        }
+        self.next_named_pattern(Named {
+            test,
+            constructor,
+            written,
+            next: 0,
+            has_rest,
+            filled: Filling::new(written.len()),
+        })
+    }
+
+    pub(super) fn next_named_pattern(&mut self, mut fields: Named<'src>) -> Step<'src>
+        requires { HasNamed self.old.cx fields }
+        ensures { Grows self.old.cx self.new.cx × HasStep self.new.cx result }
+    {
+        let (test, constructor, count) = (fields.test, fields.constructor, fields.written.len());
+        for index in fields.next..count {
+            let written = fields.written.element(index);
+            let (field, ty) = match self.unmatched_field(&fields, written.name()) {
+                Ok(found) => found,
+                Err(error) => return Step::Done(self.reject_test(test, error)),
+            };
+            let source = written.pattern();
+            let subject = test.subject.field(ty, constructor.variant, field);
+            let Some(plain) = self.plain_pattern(source, subject) else {
+                fields.next = index + 1;
+                return self.inner_compound(source, subject, Waiting::NamedField(fields, field));
+            };
+            fields.filled = self.cx.fill_subpattern(fields.filled, (field, plain));
+        }
+
+        let variant = constructor.variant;
+        if !fields.has_rest && (self.hides_fields(variant) || count < variant.fields().len()) {
+            let matched = self.cx.subpatterns(fields.filled.run());
+            let error = self.missing_fields(constructor.ty, constructor.index, matched);
+            return Step::Done(self.reject_test(test, error));
+        }
+        let kind = PatternKind::Construct(constructor.index, fields.filled.run());
+        Step::Done(self.accept_test(test, kind, Some(constructor.ty)))
+    }
+
+    /// A union's pattern names one field, whose variant it matches; reading it is `unsafe`, as an
+    /// expression's is, unless it is `_`.
+    fn union_constructor(
+        &mut self,
+        constructor: Constructor<'src>,
+        written: List<'src, FieldPattern<'src>>,
+        has_rest: bool,
+    ) -> Option<Result<Constructor<'src>, Error>>
+        requires { HasConstructor self.old.cx constructor }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. IfOk it (HasConstructor self.new.cx) × IfErr it (HasError self.new.cx))
+        }
+    {
+        let Head::Named(id) = self.cx.head(constructor.ty) else {
+            return None;
+        };
+        if !self.cx.definition(id).1.is_union() {
+            return None;
+        }
+        if has_rest {
+            return Some(Err(Error::UnionPatternRest));
+        }
+        if written.len() != 1 {
+            return Some(Err(Error::UnionPattern));
+        }
+        let field = written.element(0);
+        let Some((index, _)) = union_field_named(self.cx.definition(id).1, field.name().as_str())
+        else {
+            return Some(Err(Error::NoSuchField(constructor.ty)));
+        };
+        let Some((item, variant)) = self.variant(constructor.ty, index) else {
+            return Some(Err(Error::Internal));
+        };
+        if !self.is_unsafe && !matches!(field.pattern().kind(), syntax::PatternKind::Wildcard) {
+            self.report(self.at(field.name().span()), Error::UnionFieldNeedsUnsafe);
+        }
+        Some(Ok(Constructor {
+            ty: constructor.ty,
+            index,
+            item,
+            variant,
+        }))
+    }
+
+    fn unmatched_field(
+        &mut self,
+        fields: &Named<'src>,
+        name: Ident<'src>,
+    ) -> Result<(u32, Ty), Error>
+        requires { HasNamed self.old.cx fields.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfOk result (λ it. HasTy self.new.cx it.1)
+            × IfErr result (HasError self.new.cx)
+        }
+    {
+        let Constructor {
+            ty,
+            item,
+            variant,
+            ..
+        } = fields.constructor;
+        let (field, declared) = field_named(variant, name.as_str()).ok_or(Error::NoSuchField(ty))?;
+        if mentions(self.cx.subpatterns(fields.filled.run()), field) {
+            return Err(Error::RepeatedField);
+        }
+        Ok((
+            field,
+            self.field_type(self.at(name.span()), item, declared, ty),
+        ))
+    }
+}
+
+/// Each pattern's position among `count` fields, where one `..` may stand for any number.
+#[derive(Clone, Copy)]
+struct Positions<'src> {
+    written: List<'src, Source<'src>>,
+    count: usize,
+    /// The index of the next pattern, and its position.
+    next: (usize, usize),
+    /// The index of the `..`, and the value of `next` after it.
+    rest: Option<(usize, (usize, usize))>,
+}
+
+impl<'src> Positions<'src> {
+    fn new(written: List<'src, Source<'src>>, count: usize) -> Result<Self, Error>
+        ensures { IfOk result (λ it. it.count ≡ count) × IfErr result (λ it. error_needs it ≡ 0) }
+    {
+        let mut rest = None;
+        for index in 0..written.len() {
+            if rest.is_none()
+                && matches!(written.element(index).kind(), syntax::PatternKind::Rest)
+                && written.len() - 1 <= count
+            {
+                rest = Some((index, (index + 1, count - (written.len() - 1 - index))));
+            }
+        }
+
+        if rest.is_none() && written.len() != count {
+            return Err(Error::WrongFieldCount { expected: count });
+        }
+        Ok(Positions {
+            written,
+            count,
+            next: (0, 0),
+            rest,
+        })
+    }
+
+    fn next(&mut self) -> Option<(usize, Source<'src>)>
+        ensures { (self.new.count ≡ self.old.count) × IfSome result (λ it. it.0 < self.new.count) }
+    {
+        if let Some((rest, after)) = self.rest
+            && rest == self.next.0
+        {
+            self.next = after;
+        }
+        let (index, position) = self.next;
+        if index >= self.written.len() || position >= self.count {
+            return None;
+        }
+        self.next = (index + 1, position + 1);
+        Some((position, self.written.element(index)))
+    }
+}

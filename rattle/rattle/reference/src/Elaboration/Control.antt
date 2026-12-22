@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Statements, conditions and matches.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from RattleReference.Checks.Boxes use check_move_from, match_leaves_rest
+from RattleReference.Checks.Exhaustiveness use require_exhaustive
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, Steps, emit, move_to, temporary_scope, variable_scope
+from RattleReference.Elaboration.Jumps use
+    Fallible, drop_scope, fail_unless, first_success, in_new, on_failure
+from RattleReference.Elaboration.Patterns use
+    Way, every_way, give_places, match_any, use_by_patterns, variables_of, ways
+from RattleReference.Elaboration.Places use Place, empties, is_owned, reading
+from RattleReference.Elaboration.Temporaries use
+    Elaborator, Position, as_operand, as_place, as_temporary_scope, ordinary
+from RattleReference.Elaboration.Uses use use_place
+from RattleReference.Prelude use
+    Bool, List, [], any, done, false, for_each, is_empty, map, not, only_if, some, when, without,
+    if◌then◌else◌, ◌&&◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Typing.Tree use
+    Expr, Pattern, Tree, absent, arm, bind, case, declare, discard, expr, from_many, holds, many,
+    matches, maybe, present, statement, test, type_of
+
+mod _ ⦃inner : Elaborator⦄ where
+  -- Each pattern comes with whether it has a guard.
+  abbrev scrutinee : Position → List (Pattern × Bool) → Expr → Build Place
+  scrutinee position patterns value = do
+    how ← use_by_patterns (map (λ it. it.0) patterns)
+    when (empties how) (check_move_from value (match_leaves_rest (type_of value) patterns))
+    as_place position how value
+
+  abbrev match_place : DropScope → Pattern → Place → Fallible
+  match_place scope wanted place = match_any scope (ways wanted place) λ _. done
+
+  abbrev pub bind_place : DropScope → Pattern → Place → Steps
+  bind_place scope wanted place = do
+    require_exhaustive place [ wanted ]
+    match_place scope wanted place (emit Code.unreachable)
+
+  abbrev test_all : DropScope → Tree (many test) → Fallible
+  test_all scope tests fail = for_each (from_many tests) (elim [
+    | holds condition ↦ do fail_unless (← as_temporary_scope ordinary condition) fail
+    | matches wanted value ↦ do
+      place ← scrutinee ordinary [ (wanted, false) ] value
+      use_place reading place  -- so a closure captures all of it
+      match_place scope wanted place fail
+  ])
+
+  -- If `let (None, _) = (a(), &b()) else { .. }` fails, it drops the tuple and then `b()`, before
+  -- the `else`.
+  abbrev run_let : DropScope → Pattern → Expr → (otherwise : Tree (maybe expr)) → Steps
+  run_let scope wanted value otherwise =
+      let has_ref = any (λ it. it.is_written_ref && is_owned it.source) (variables_of wanted) in
+      let position = record ordinary { extending = some scope; extended = only_if has_ref scope } in
+      let place = scrutinee position [ (wanted, false) ] value in
+      elim otherwise [
+        | absent ↦ in_new temporary_scope λ _. place >>= bind_place scope wanted
+        | present diverging ↦
+            on_failure
+              (λ fail. in_new temporary_scope λ _. do match_place scope wanted (← place) fail)
+              (drop_scope scope >> as_temporary_scope ordinary diverging >> emit Code.unreachable)
+      ]
+
+  -- Each `let` starts a scope that lasts for the rest of the block.
+  abbrev pub run_block : List (Tree statement) → (last : Build Variable) → Build Variable
+  run_block [] last = last
+  run_block (discard value ∷ rest) last =
+      in_new temporary_scope (λ scope. as_operand scope ordinary value) >> run_block rest last
+  run_block (declare wanted ∷ rest) last =
+      in_new variable_scope λ scope. give_places scope (variables_of wanted) >> run_block rest last
+  run_block (bind wanted value otherwise ∷ rest) last =
+      in_new variable_scope λ scope. run_let scope wanted value otherwise >> run_block rest last
+
+  abbrev pub run_if :
+      Position → Tree (many test) → (on_true on_false : Expr) (result : Variable) → Steps
+  run_if position tests on_true on_false result =
+      let branch = λ (it : Expr). as_temporary_scope position it >>= move_to result in
+      on_failure
+        (λ fail. in_new temporary_scope λ scope. test_all scope tests fail >> branch on_true)
+        (branch on_false)
+
+  -- A guard runs again for each way that its pattern matches.
+  abbrev try_arm : Position → Place → (result : Variable) → Tree arm → Fallible
+  try_arm position place result (case wanted guard body) fail = do
+    let try_ways = λ (some_ways : List Way) (next : Steps). in_new temporary_scope λ scope. do
+      match_any scope some_ways (test_all scope guard) next
+      as_temporary_scope position body >>= move_to result
+    if is_empty (from_many guard)
+        then try_ways (ways wanted place) fail
+        else first_success (map (λ way. try_ways [ way ]) (every_way wanted place)) fail
+
+  abbrev pub run_match : Position → Expr → List (Tree arm) → (result : Variable) → Steps
+  run_match position value arms result = do
+    let patterns : List (Pattern × Bool) =
+        map (elim [ case wanted guard _ ↦ (wanted, not (is_empty (from_many guard))) ]) arms
+    place ← scrutinee ordinary patterns value
+    require_exhaustive place (map (λ it. it.0) (without (λ it. it.1) patterns))
+    first_success (map (try_arm position place result) arms) (emit Code.unreachable)

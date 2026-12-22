@@ -1,0 +1,91 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Finding a place one step at a time.
+
+from Prim.Native.Nat use ℕ
+from Rattle.body.specs.Erasure use LangItems
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use Convention, Location, in_field, in_memory, in_variable, ◌+++◌
+from Rattle.body.specs.Syntax use Function
+from Rattle.lower.specs.Internal.Emitting use Finds, location_of
+from Rattle.lower.specs.Internal.Scene use Scene
+from Rattle.lower.specs.Lemmas.Sequences use append_skip, appends_then, keeps_then, kept_fits
+from Rattle.lower.types use emitter-Emitter as Emitter, emitter-places-Location as found-Location
+from Rattle.mir.specs.Meaning use project
+from Rattle.mir.types use rvalue-Projection as Projection
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub project_more : (place : Mir.Place) (first rest : List Projection)
+    → project place (first ++ rest) ≡ project (project place first) rest
+project_more _ [] _ = refl
+project_more place (Projection.Further count ∷ first) rest =
+    project_more (project place [ Projection.Further count ]) first rest
+project_more place (Projection.Unaligned ∷ first) rest =
+    project_more (project place [ Projection.Unaligned ]) first rest
+project_more place (Projection.Field variant index ∷ first) rest =
+    project_more (project place [ Projection.Field variant index ]) first rest
+project_more place (Projection.Element index ∷ first) rest =
+    project_more (project place [ Projection.Element index ]) first rest
+
+-- `follow`, `select`, `select_in`, `in_array`, `in_slice` and `by_address` only add to what came
+-- before.
+abbrev pub OnlyAdds : (Mir.Body × Location → Option (Mir.Body × Location)) → Type 0
+OnlyAdds step =
+    (before : Mir.Body) (at : Location)
+    → step (before, at)
+      ≡ bind (step (Mir.skip, at)) λ (it : Mir.Body × Location). some (before +++ it.0, it.1)
+
+-- For a step that writes nothing.
+nothing_added : (before : Mir.Body) (at : Location)
+    → ◌≡◌ {A = Option (Mir.Body × Location)} (some (before, at)) (some (before +++ Mir.skip, at))
+nothing_added before at = rw (append_skip before)
+
+mod _ (lang : LangItems) (f : Function) (convention : Convention) where
+  pub follow_only_adds :
+      (pointer pointee : ℕ) → OnlyAdds (Lower.follow lang f convention pointer pointee)
+  follow_only_adds _ _ before (in_variable _) = nothing_added before _
+  follow_only_adds _ _ _ _ = refl
+
+  pub select_only_adds :
+      (variant index : ℕ) → OnlyAdds (Lower.select lang f convention variant index)
+  select_only_adds _ _ _ (in_field _ _ _) = refl
+  select_only_adds _ _ before _ = nothing_added before _
+
+  pub select_in_only_adds :
+      (packed : Bool) (variant index : ℕ)
+      → OnlyAdds (Lower.select_in lang f convention packed variant index)
+  select_in_only_adds true _ _ _ (in_memory _) = refl
+  select_in_only_adds _ variant index before at = select_only_adds variant index before at
+
+  pub in_slice_only_adds : (index ty : ℕ) → OnlyAdds (Lower.in_slice lang f convention index ty)
+  in_slice_only_adds _ _ _ (in_memory _) = refl
+  in_slice_only_adds _ _ _ _ = refl
+
+  pub by_address_only_adds : (to ty : ℕ) → OnlyAdds (Lower.by_address lang f convention to ty)
+  by_address_only_adds _ _ _ (in_memory _) = refl
+  by_address_only_adds _ _ _ _ = refl
+
+pub finds_then :
+    {a b c : Emitter} (base next : found-Location) (first : Scene → Option (Mir.Body × Location))
+    (step : Scene → Mir.Body × Location → Option (Mir.Body × Location))
+    → ((s : Scene) → OnlyAdds (step s))
+    → Finds a b base first
+    → Finds b c next (λ s. step s (Mir.skip, location_of b base))
+    → Finds a c next λ s. bind (first s) (step s)
+finds_then {b} base _ _ step only_adds before after = (keeps_then before.0 after.0,
+    λ s fits.
+      let (own, is_own, adds_own) = before.1 s fits in
+      let (more, is_more, adds_more) = after.1 s (kept_fits before.0 s fits) in
+      (own +++ more,
+        ap (λ it. bind it (step s)) is_own
+          ∙ only_adds s own (location_of b base)
+          ∙ ap (λ it. bind it λ (next : Mir.Body × Location). some (own +++ next.0, next.1))
+              is_more,
+        appends_then own more before.0 after.0 adds_own adds_more))

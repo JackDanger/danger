@@ -1,0 +1,502 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The rule that a type with an invariant on an atomic has for each method.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Threads.AtomicWord use
+    AtomicInvariant, History, HoldsContent, IsJustA, IsKind, Kind, MarksAnAtomic, WrapsAnAtomic,
+    Writers, any_history, history_under, only_field, only_seq_cst, only_updates, shared_word
+from RattleAssertions.Views use ◌⊆◌
+from RattleDenotation.Operations use AtomicOp
+from RattleDescriptions.Calls use Asked
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Types use Concrete, Declarations, instance_of, next_arg
+from RattleLanguage.Value use Pointer, Value, aggregate, no_values, ptr, to_values, unit
+from RattleMachine.History use Message, View, join
+from RattleMachine.World use reads
+from RattleOwnership.Fences use facq, facq_here, frel, frel_here
+from RattleOwnership.Formula use Definition, Formula, Row, fat, fhere, flaw, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.Needs use Home, Needs
+from RattleOwnership.References use reference
+from RattleOwnership.Values use
+    IsPlace, bool_type, field_pointer, raw_pointer_type, type_size, unit_type
+from RattleOwnership.Word use fseen
+from RattleSpecs.Forms.Picking use Contract, contract, row_of
+from RattleTriples.State.Messages use AtomicStep, messages_after, stored_by
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Method : Type 0 where
+  load store swap fetch_add exchange : Method
+
+-- `SeqCst` is the last of `Ordering`'s five variants.
+abbrev pub is_seq_cst : (variant : ℕ) → Bool
+is_seq_cst order = eqb order 4
+
+-- `Relaxed` is the first. A method given it calls the `relaxed_` method, so only that one's rows apply.
+abbrev pub is_relaxed : (variant : ℕ) → Bool
+is_relaxed order = eqb order 0
+
+abbrev pub contains {𝓁} : (self word : Value) → Formula {𝓁}
+contains self word = ftruth (only_field (only_field self) ≡ word)
+
+-- An `Atomic<T>` is laid out as a T.
+abbrev pub IsJustItsContent : ⦃D : Declarations⦄ (atomic : Concrete) → Type 0
+IsJustItsContent (instance_of id (next_arg T rest)) = IsJustA T (instance_of id (next_arg T rest))
+IsJustItsContent _ = ⊥
+
+mod _ ⦃kind : Kind⦄ where
+  abbrev pub Content : Type 0
+  Content = kind.Content
+
+  pub data Operation : Type 0 where
+    loads : Operation
+    stores swaps adds : Content → Operation
+    exchanges : (expected new : Content) → Operation
+
+  abbrev pub method_for : Operation → Method
+  method_for loads = load
+  method_for (stores _) = store
+  method_for (swaps _) = swap
+  method_for (adds _) = fetch_add
+  method_for (exchanges _ _) = exchange
+
+  abbrev pub operands : Operation → List Content
+  operands loads = []
+  operands (stores n) = [ n ]
+  operands (swaps n) = [ n ]
+  operands (adds n) = [ n ]
+  operands (exchanges expected n) = [ expected, n ]
+
+  abbrev pub is_read : Operation → Bool
+  is_read (stores _) = false
+  is_read _ = true
+
+  abbrev pub matches : (old expected : Content) → Bool
+  matches old expected = eqb (kind.bits old) (kind.bits expected)
+
+  abbrev pub new_content : Operation → (old : Content) → Option Content
+  new_content loads _ = none
+  new_content (stores n) _ = some n
+  new_content (swaps n) _ = some n
+  new_content (adds n) old = some (kind.sum old n)
+  new_content (exchanges expected n) old = cond (matches old expected) (some n) none
+
+  abbrev pub FindsLatest : Writers → Operation → (is_seq_cst : Bool) → Type 0
+  FindsLatest only_updates (swaps _) _ = Unit {0}
+  FindsLatest only_updates (adds _) _ = Unit {0}
+  FindsLatest only_updates _ _ = ⊥
+  FindsLatest only_seq_cst _ is_seq_cst = is_seq_cst ≡ true
+
+  -- A value's writer left I at its view W, which only a read acquires.
+  abbrev pub before {𝓁} : Operation → (I : Content → Formula {𝓁}) (old : Content) (W : View) → Formula {𝓁}
+  before action I old W = fat W (I old) ⋆ cond (is_read action) (fseen W) ftrue
+
+  abbrev pub after {𝓁} : Option Content → (I : Content → Formula {𝓁}) (old : Content) (W : View) → Formula {𝓁}
+  after (some new) I _ _ = I new
+  after none I old W = fat W (I old)
+
+  abbrev pub if_written {𝓁} : Option Content → (K : Content → Formula {𝓁}) → Formula {𝓁}
+  if_written (some new) K = K new
+  if_written none _ = ftrue
+
+  -- A ghost step that keeps an invariant across the operation, and turns P into Q of the value found.
+  -- I is of the latest value, and K is of each.
+  abbrev pub keeps_latest {𝓁} :
+      (I K : Content → Formula {𝓁}) → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  keeps_latest I K action P Q =
+      flaw (Content × View) (λ (old, W). before action I old W ⋆ P)
+        λ (old, W).
+          after (new_content action old) I old W ⋆ if_written (new_content action old) K ⋆ Q old
+
+  abbrev pub keeps_each {𝓁} :
+      (K : Content → Formula {𝓁}) → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  keeps_each K action P Q =
+      flaw (Content × View) (λ (old, W). before action K old W ⋆ P)
+        λ (old, W). fat W (K old) ⋆ if_written (new_content action old) K ⋆ Q old
+
+  abbrev pub Finding : (expected : Content) (is_match : Bool) → Type 0
+  Finding expected is_match = (old : Content) × View × (matches old expected ≡ is_match)
+
+  -- An exchange that writes has found the latest value. One that doesn't may have found any.
+  abbrev pub keeps_either {𝓁} :
+      (I K : Content → Formula {𝓁}) (expected new : Content) (P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+      → Formula {𝓁}
+  keeps_either I K expected new P Q =
+      let action = exchanges expected new in
+      flaw (Finding expected true) (λ z. before action I z.0 z.1 ⋆ P) (λ z. I new ⋆ K new ⋆ Q z.0)
+      ⋆ flaw (Finding expected false) (λ z. before action K z.0 z.1 ⋆ P)
+          λ z. fat z.1 (K z.0) ⋆ Q z.0
+
+  -- Which of the three a caller may use.
+  pub data MayUse {𝓁} (action : Operation) (is_seq_cst : Bool) (P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+      : AtomicInvariant {𝓁} → Formula {𝓁} → Type (𝓁 + 1) where
+    on_latest : (writers : Writers) (I K : Content → Formula {𝓁})
+        → FindsLatest writers action is_seq_cst
+        → MayUse action is_seq_cst P Q
+            (record { each = K; latest = some (writers, I) })
+            (keeps_latest I K action P Q)
+    on_either : (I K : Content → Formula {𝓁}) (expected new : Content)
+        → exchanges expected new ≡ action
+        → MayUse action is_seq_cst P Q
+            (record { each = K; latest = some (only_updates, I) })
+            (keeps_either I K expected new P Q)
+    any_load : (it : AtomicInvariant {𝓁})
+        → loads ≡ action
+        → MayUse action is_seq_cst P Q it (keeps_each it.each action P Q)
+    any_operation : (K : Content → Formula {𝓁})
+        → MayUse action is_seq_cst P Q
+            (record { each = K; latest = none })
+            (keeps_each K action P Q)
+
+  -- ---- The `Relaxed` row, which acquires and releases nothing
+
+  -- A relaxed read gets what the value's writer left at its view W, but not W itself.
+  abbrev pub relaxes_latest {𝓁} :
+      (I K : Content → Formula {𝓁}) → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  relaxes_latest I K action P Q =
+      flaw (Content × View) (λ (old, W). fat W (I old) ⋆ P)
+        λ (old, W).
+          after (new_content action old) I old W ⋆ if_written (new_content action old) K ⋆ Q old
+
+  abbrev pub relaxes_each {𝓁} :
+      (K : Content → Formula {𝓁}) → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  relaxes_each K action P Q =
+      flaw (Content × View) (λ (old, W). fat W (K old) ⋆ P)
+        λ (old, W). fat W (K old) ⋆ if_written (new_content action old) K ⋆ Q old
+
+  -- An invariant that is only a fact about the value, and so holds at every view.
+  abbrev pub pure {𝓁} : (Content → Type 0) → Content → Formula {𝓁}
+  pure A n = ftruth (A n)
+
+  -- ---- The released case, after iRC11: a relaxed write keeps more than a fact
+
+  -- What a relaxed operation of the thread with home h finds: what the value's writer left at its view
+  -- W, and, if it reads, that h's next acquire fence sees W. With `fat W (K old)` that is `facq h (K old)`.
+  abbrev pub found_relaxed {𝓁} :
+      Home → Operation → (K : Content → Formula {𝓁}) (old : Content) (W : View) → Formula {𝓁}
+  found_relaxed h action K old W = fat W (K old) ⋆ cond (is_read action) (facq h (fseen W)) ftrue
+
+  -- What a relaxed write of h leaves: K of the new value, as h had it at its last release fence.
+  abbrev pub if_released {𝓁} : Home → Option Content → (K : Content → Formula {𝓁}) → Formula {𝓁}
+  if_released h (some new) K = frel h (K new)
+  if_released h none _ = ftrue
+
+  abbrev pub releases_each {𝓁} :
+      Home → (K : Content → Formula {𝓁}) → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+      → Formula {𝓁}
+  releases_each h K action P Q =
+      flaw (Content × View) (λ (old, W). found_relaxed h action K old W ⋆ P)
+        λ (old, W). fat W (K old) ⋆ if_released h (new_content action old) K ⋆ Q old
+
+  -- The same, for the thread that calls.
+  abbrev pub relaxes_released {𝓁} :
+      (K : Content → Formula {𝓁}) → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  relaxes_released K action P Q = fhere λ h. releases_each h K action P Q
+
+  -- Which invariants a relaxed operation may keep. One that writes keeps a fact about the values, or
+  -- what its thread had at its last release fence, since a relaxed write publishes only that view.
+  pub data MayRelax {𝓁} (action : Operation) (is_seq_cst : Bool) (P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+      : AtomicInvariant {𝓁} → Formula {𝓁} → Type (𝓁 + 1) where
+    relaxed_latest : (writers : Writers) (I K : Content → Type 0)
+        → FindsLatest writers action is_seq_cst
+        → MayRelax action is_seq_cst P Q
+            (record { each = pure K; latest = some (writers, pure I) })
+            (relaxes_latest (pure I) (pure K) action P Q)
+    relaxed_load : (it : AtomicInvariant {𝓁})
+        → loads ≡ action
+        → MayRelax action is_seq_cst P Q it (relaxes_each it.each action P Q)
+    relaxed_any : (K : Content → Type 0)
+        → MayRelax action is_seq_cst P Q
+            (record { each = pure K; latest = none })
+            (relaxes_each (pure K) action P Q)
+    relaxed_released : (K : Content → Formula {𝓁})
+        → MayRelax action is_seq_cst P Q
+            (record { each = K; latest = none })
+            (relaxes_released K action P Q)
+
+  abbrev pub of_latest {𝓁} : Option (Writers × (Content → Formula {𝓁})) → Content → Formula {𝓁}
+  of_latest none _ = ftrue
+  of_latest (some (_, I)) n = I n
+
+  abbrev pub only_latest {𝓁} : Writers → (I : Content → Formula {𝓁}) → AtomicInvariant {𝓁}
+  only_latest writers I = record { each = λ _. ftrue; latest = some (writers, I) }
+
+  abbrev pub answer_type : Operation → Concrete
+  answer_type action = cond (is_read action) kind.type unit_type
+
+  abbrev pub answer : Operation → (old : Content) → Value
+  answer action old = cond (is_read action) (kind.value old) unit
+
+  -- One call of a method.
+  pub record Access : Type 0 where
+    pub action : Operation
+    pub lifetime : Lifetime
+    pub address : Pointer
+    pub order : ℕ
+    pub is_order : order < 5
+
+  -- What is in an owner's MIR value.
+  abbrev pub content_in : Value → Content
+  content_in self = kind.content (only_field (only_field self))
+
+mod _ {𝓁} ⦃D : Declarations⦄ where
+  -- Another crate's proofs can't see an atomic's private field, so making one tells them its layout.
+  abbrev pub is_made_from : (self : Concrete) (result word : Value) → Formula {𝓁}
+  is_made_from self result word =
+      ftruth (IsJustItsContent self × (only_field (only_field result) ≡ word))
+
+mod _ ⦃D : Declarations⦄ ⦃kind : Kind⦄ where
+  -- What a `&` has, for a type with an invariant on its atomic.
+  abbrev pub shared_under {𝓁} : AtomicInvariant {𝓁} → Lifetime → Pointer → Formula {𝓁}
+  shared_under it κ p = shared_word κ p (history_under it p)
+
+  abbrev pub owned_under {𝓁} : AtomicInvariant {𝓁} → Content → Formula {𝓁}
+  owned_under it n = of_latest it.latest n ⋆ it.each n
+
+  -- The meaning of a struct whose only field is such an atomic.
+  abbrev pub definition_under {𝓁} : (self : Concrete) → (Model → AtomicInvariant {𝓁}) → Definition {𝓁}
+  definition_under self it = record {
+    owned = λ m v. fgiven (WrapsAnAtomic self) (owned_under (it m) (content_in (only_field v)));
+    lent = λ κ m p. fgiven (IsPlace self p) (shared_under (it m) κ p);
+    pinned = none;
+  }
+
+  -- The same with a `PhantomData` after it, so that the invariant can name the struct's parameters.
+  abbrev pub definition_marked {𝓁} : (self : Concrete) → (Model → AtomicInvariant {𝓁}) → Definition {𝓁}
+  definition_marked self it = record {
+    owned = λ m v. fgiven (MarksAnAtomic self) (owned_under (it m) (content_in (only_field v)));
+    lent = λ κ m p. fgiven (IsPlace self p) (shared_under (it m) κ (field_pointer self 0 0 p));
+    pinned = none;
+  }
+
+  -- ---- Any rule on the writes, for a protocol that needs their order or who has seen them
+
+  abbrev pub word_size : ℕ
+  word_size = type_size kind.type
+
+  -- What an operation wrote, as a value and as bytes.
+  abbrev pub Wrote : Pointer → Option Content → Option Bytes → Type 0
+  Wrote p none none = Unit {0}
+  Wrote p (some n) (some bytes) = HoldsContent p n bytes
+  Wrote p _ _ = ⊥
+
+  pub record IsOperation (p : Pointer) (action : Operation) (o : AtomicOp) : Type 0 where
+    pub reading : is_read action ≡ reads o
+    pub writing : (old : Content) (b : Bytes)
+        → HoldsContent p old b
+        → Wrote p (new_content action old) (stored_by o word_size b)
+
+  -- One way for the operation to go. It finds no write from before one that its thread has seen.
+  pub record Landing (p : Pointer) (action : Operation) : Type 0 where
+    pub messages : List Message
+    -- The views that sharing began with, that the history is held at, and that the thread has.
+    pub born : View
+    pub held : View
+    pub view : View
+    pub since : born ⊆ view
+    pub operation : AtomicOp
+    pub is : IsOperation p action operation
+    pub step : AtomicStep operation word_size view messages
+    pub found : (old : Content) × HoldsContent p old step.position.found.bytes
+
+  abbrev pub before_landing {𝓁} : {p : Pointer} {action : Operation}
+      → History {𝓁}
+      → (P : Formula {𝓁}) → Landing p action
+      → Formula {𝓁}
+  before_landing J P z = fat z.held (J z.born z.messages) ⋆ fat z.view P
+
+  abbrev pub after_landing {𝓁} : {p : Pointer} {action : Operation}
+      → History {𝓁}
+      → (Q : Content → Formula {𝓁}) → Landing p action
+      → Formula {𝓁}
+  after_landing {p} J Q z =
+      fat (join z.held z.step.view) (J z.born (messages_after z.step))
+      ⋆ fsome ((old : Content) × HoldsContent p old z.step.position.found.bytes)
+          λ found. fat z.step.view (Q found.0)
+
+  abbrev pub keeps_history {𝓁} :
+      History {𝓁} → Pointer → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  keeps_history J p action P Q = flaw (Landing p action) (before_landing J P) (after_landing J Q)
+
+  abbrev pub with_contents {𝓁} : History {𝓁} → Pointer → History {𝓁}
+  with_contents J p born messages = any_history p born messages ⋆ J born messages
+
+  abbrev pub shared_by {𝓁} : History {𝓁} → Lifetime → Pointer → Formula {𝓁}
+  shared_by J κ p = shared_word κ p (with_contents J p)
+
+  abbrev pub by_history {𝓁} :
+      History {𝓁} → Lifetime → Pointer → Operation → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Formula {𝓁}
+  by_history J κ p action P Q = shared_by J κ p ⋆ keeps_history J p action P Q ⋆ P
+
+  abbrev pub method {𝓁} :
+      (ordering : Concrete) → Needs → Access → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Contract {𝓁, 𝓁}
+  method ordering needs a P Q =
+      contract (reference ∷ map (λ _. kind.type) (operands a.action) ++ [ ordering ])
+        (answer_type a.action) (Unit {𝓁})
+        (λ _.
+          ptr a.address ∷ map kind.value (operands a.action)
+          ++ [ aggregate ordering a.order no_values ])
+        (λ _. needs) (λ _. a.lifetime) (λ _. P)
+        λ _ result. fsome ((old : Content) × (answer a.action old ≡ result)) λ z. Q z.0
+
+  -- A `relaxed_` method, which takes no ordering.
+  abbrev pub bare {𝓁} : Needs → Access → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Contract {𝓁, 𝓁}
+  bare needs a P Q =
+      contract (reference ∷ map (λ _. kind.type) (operands a.action))
+        (answer_type a.action) (Unit {𝓁})
+        (λ _. ptr a.address ∷ map kind.value (operands a.action))
+        (λ _. needs) (λ _. a.lifetime) (λ _. P)
+        λ _ result. fsome ((old : Content) × (answer a.action old ≡ result)) λ z. Q z.0
+
+  abbrev pub one_step {𝓁} : (ordering : Concrete)
+      → Needs
+      → Access
+      → AtomicInvariant {𝓁}
+      → (step P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Contract {𝓁, 𝓁}
+  one_step ordering needs a it step P Q =
+      method ordering needs a (shared_under it a.lifetime a.address ⋆ step ⋆ P) Q
+
+  -- One call of `compare_exchange`.
+  pub record Comparison : Type 0 where
+    pub expected : Content
+    pub new : Content
+    pub lifetime : Lifetime
+    pub address : Pointer
+    pub success : ℕ
+    pub failure : ℕ
+    pub are_orders : success < 5 × failure < 5
+
+  -- `Ok` or `Err` of what it found.
+  abbrev pub outcome : (result : Concrete) (expected old : Content) → Value
+  outcome result expected old =
+      aggregate result (cond (matches old expected) 0 1) (to_values [ kind.value old ])
+
+  abbrev pub comparison {𝓁} : (ordering result : Concrete)
+      → Needs
+      → Comparison
+      → (P : Formula {𝓁}) (Q : Content → Formula {𝓁}) → Contract {𝓁, 𝓁}
+  comparison ordering result needs a P Q =
+      contract [ reference, kind.type, kind.type, ordering, ordering ] result (Unit {𝓁})
+        (λ _. [ ptr a.address, kind.value a.expected, kind.value a.new,
+          aggregate ordering a.success no_values, aggregate ordering a.failure no_values ])
+        (λ _. needs) (λ _. a.lifetime) (λ _. P)
+        λ _ v. fsome ((old : Content) × (outcome result a.expected old ≡ v)) λ z. Q z.0
+
+mod _ {𝓁} ⦃D : Declarations⦄ where
+  -- A method's rows, for an atomic T: a call is one step, so a caller can keep an invariant across it.
+  pub data IsOneStep (name : Method) (T ordering : Name {𝓁}) (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+    one_step_row : ⦃kind : Kind⦄
+        → IsKind kind
+        → (a : Access) (it : AtomicInvariant {𝓁}) (step P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+        → ◌≡◌ {A = Method × Concrete} (method_for a.action, kind.type) (name, concrete_of T)
+        → is_relaxed a.order ≡ false
+        → MayUse a.action (is_seq_cst a.order) P Q it step
+        → IsOneStep name T ordering asked
+            (row_of (one_step (concrete_of ordering) asked.needs a it step P Q))
+    history_row : ⦃kind : Kind⦄
+        → IsKind kind
+        → (a : Access) (J : History {𝓁}) (P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+        → ◌≡◌ {A = Method × Concrete} (method_for a.action, kind.type) (name, concrete_of T)
+        → is_relaxed a.order ≡ false
+        → IsOneStep name T ordering asked (
+            row_of (
+              method (concrete_of ordering) asked.needs a
+                (by_history J a.lifetime a.address a.action P Q) Q))
+    relaxed_row : ⦃kind : Kind⦄
+        → IsKind kind
+        → (a : Access) (it : AtomicInvariant {𝓁}) (step P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+        → ◌≡◌ {A = Method × Concrete} (method_for a.action, kind.type) (name, concrete_of T)
+        → is_relaxed a.order ≡ false
+        → MayRelax a.action (is_seq_cst a.order) P Q it step
+        → IsOneStep name T ordering asked
+            (row_of (one_step (concrete_of ordering) asked.needs a it step P Q))
+
+  -- A `relaxed_` method's rows, which keep only what a relaxed operation may.
+  pub data IsRelaxedStep (name : Method) (T : Name {𝓁}) (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+    relaxed_step_row : ⦃kind : Kind⦄
+        → IsKind kind
+        → (a : Access) (it : AtomicInvariant {𝓁}) (step P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+        → ◌≡◌ {A = Method × Concrete} (method_for a.action, kind.type) (name, concrete_of T)
+        → MayRelax a.action false P Q it step
+        → IsRelaxedStep name T asked
+            (row_of (bare asked.needs a (shared_under it a.lifetime a.address ⋆ step ⋆ P) Q))
+
+  -- The same for `compare_exchange`, which is `SeqCst` if either of its orderings is, and relaxed only if
+  -- both are. A relaxed one has no rows here.
+  pub data IsOneComparison (T ordering result : Name {𝓁}) (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+    comparison_row : ⦃kind : Kind⦄
+        → IsKind kind
+        → (a : Comparison) (it : AtomicInvariant {𝓁}) (step P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+        → kind.type ≡ concrete_of T
+        → (is_relaxed a.success && is_relaxed a.failure) ≡ false
+        → MayUse
+            (exchanges a.expected a.new)
+            (is_seq_cst a.failure || is_seq_cst a.success)
+            P Q it step
+        → IsOneComparison T ordering result asked (
+            row_of (
+              comparison
+                (concrete_of ordering)
+                (concrete_of result)
+                asked.needs a
+                (shared_under it a.lifetime a.address ⋆ step ⋆ P)
+                Q))
+    history_comparison_row : ⦃kind : Kind⦄
+        → IsKind kind
+        → (a : Comparison) (J : History {𝓁}) (P : Formula {𝓁}) (Q : Content → Formula {𝓁})
+        → kind.type ≡ concrete_of T
+        → (is_relaxed a.success && is_relaxed a.failure) ≡ false
+        → IsOneComparison T ordering result asked (
+            row_of (
+              comparison (concrete_of ordering) (concrete_of result) asked.needs a
+                (by_history J a.lifetime a.address (exchanges a.expected a.new) P Q) Q))
+
+-- The rows of the test in a pointer's `compare_exchange`.
+abbrev pub address_test {𝓁} : Needs → Lifetime → (one other : Pointer) → Contract {𝓁, 𝓁}
+address_test needs κ one other =
+    contract [ raw_pointer_type, raw_pointer_type ] bool_type (Unit {𝓁})
+      (λ _. [ ptr one, ptr other ]) (λ _. needs) (λ _. κ) (λ _. ftrue)
+      λ _ result. ftruth (result ≡ Value.bool (eqb one.address other.address))
+
+pub data ComparesAddresses {𝓁} (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+  address_row : (κ : Lifetime) (one other : Pointer)
+      → ComparesAddresses asked (row_of (address_test {𝓁} asked.needs κ one other))
+
+-- ---- The fence functions, with iRC11's fence rules for the thread that calls
+
+-- A fence function's contract: it takes nothing, returns `()`, and turns P into Q.
+abbrev pub fence_contract {𝓁} : Needs → Lifetime → (P Q : Formula {𝓁}) → Contract {𝓁, 𝓁}
+fence_contract needs κ P Q =
+    contract [] unit_type (Unit {𝓁}) (λ _. []) (λ _. needs) (λ _. κ) (λ _. P)
+      λ _ result. ftruth (result ≡ unit) ⋆ Q
+
+-- What the thread has is then released. `kept` stays as it is, so a duplicable P is both kept and
+-- released.
+pub data IsReleaseFence {𝓁} (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+  release_row : (κ : Lifetime) (kept R : Formula {𝓁})
+      → IsReleaseFence asked
+          (row_of (fence_contract asked.needs κ (kept ⋆ R) (kept ⋆ frel_here R)))
+
+pub data IsAcquireFence {𝓁} (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+  acquire_row : (κ : Lifetime) (kept A : Formula {𝓁})
+      → IsAcquireFence asked
+          (row_of (fence_contract asked.needs κ (kept ⋆ facq_here A) (kept ⋆ A)))
+
+-- `acquire_release_fence` and `seq_cst_fence` acquire and then release, so what they acquire can be
+-- released too. `seq_cst_fence` keeps what its `SeqCst` swap gives through the swap's own rows.
+pub data IsBothFence {𝓁} (asked : Asked) : Row {𝓁} → Type (𝓁 + 1) where
+  both_row : (κ : Lifetime) (kept A R : Formula {𝓁})
+      → IsBothFence asked
+          (row_of (fence_contract asked.needs κ (kept ⋆ facq_here A ⋆ R) (kept ⋆ A ⋆ frel_here R)))
+  both_released_row : (κ : Lifetime) (kept A R : Formula {𝓁})
+      → IsBothFence asked
+          (row_of (fence_contract asked.needs κ (kept ⋆ facq_here A ⋆ R) (kept ⋆ frel_here (A ⋆ R))))

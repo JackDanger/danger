@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's two kinds of float, in a register.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Double, FloatOp, Precision, Single, TiesEven
+from Rattle.assembler.specs.Machine use HasFloat, float_operation, float_part, format_of
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, scalar_of, scalar_of_int
+from RattleIeee.Bits use nan_bits, of_bits, to_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, inf, is_nan, nan
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Floats use FloatTy, as_float, float_result, float_value, is_pattern
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use IntTy, Mode, any_nan, saturating, strict, wrapping
+from RattleLanguage.Value use Provenance, Value, float, int, maybe_nan
+from RattleMiniProof.Control.Floats.Theory use
+    FitsFormat, IsPattern, nan_bits-is_nan, rounded-of_bits, to_bits-of_bits
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A `maybe_nan` forgets its NaN's bits.
+abbrev pub seen : (is_maybe_nan : Bool) → Float → Float
+seen forgets x = cond forgets (canonicalize x) x
+
+abbrev pub float_type : Format → (is_maybe_nan : Bool) → FloatTy
+float_type format forgets = record { format = format; is_maybe_nan = forgets }
+
+pub pattern_bound :
+    (format : Format) (word : ℕ) → (is_pattern format word ≡ true) ↔ IsPattern format word
+pattern_bound binary32 word = (grind_qf, grind_qf)
+pattern_bound binary64 word = (grind_qf, grind_qf)
+
+-- The word holds a value that MIR reads as this float.
+pub record IsFloatOperand (word : ℕ) (value : Value) (format : Format) (forgets : Bool)
+    : Type 0 where
+  pub is_small : IsPattern format word
+  pub reads_as :
+      as_float value ≡ some (float_type format forgets, seen forgets (of_bits format word))
+  pub has_sign :
+      (value ≡ maybe_nan format none) ⊎ (seen forgets (of_bits format word) ≡ of_bits format word)
+
+canonicalize-cond : (x : Float) → canonicalize x ≡ cond (is_nan x) canonical_nan x
+canonicalize-cond (inf _) = refl
+canonicalize-cond _ = refl
+
+pub canonicalize-of_bits : (format : Format) (word : ℕ) (b : Bool)
+    → nan_bits format word ≡ b
+    → canonicalize (of_bits format word) ≡ cond b canonical_nan (of_bits format word)
+canonicalize-of_bits format word b same =
+    canonicalize-cond (of_bits format word)
+    ∙ ap (λ c. cond c canonical_nan (of_bits format word))
+        (sym (nan_bits-is_nan format word) ∙ same)
+
+forgetting_operand : (format : Format) (word : ℕ) (b : Bool)
+    → nan_bits format word ≡ b
+    → IsPattern format word
+    → IsFloatOperand word (maybe_nan format (only_if (not b) word)) format true
+forgetting_operand format word true same is_small = record {
+  is_small = is_small;
+  reads_as =
+      ap (λ (x : Float). some (float_type format true, x))
+        (sym (canonicalize-of_bits format word true same));
+  has_sign = inl refl;
+}
+forgetting_operand format word false same is_small = record {
+  is_small = is_small;
+  reads_as =
+      ap (λ (x : Float). some (float_type format true, x))
+        (sym (canonicalize-of_bits format word false same));
+  has_sign = inr (canonicalize-of_bits format word false same);
+}
+
+pub int_is_no_float :
+    (ty : IntTy) (n : ℤ) (format : Format) → ¬ (scalar_of (int ty n) ≡ some (a_float format))
+int_is_no_float ty n format has_kind = cc only (scalar_of_int ty n (a_float format) has_kind).1
+
+pub float_operand : (Public : Provenance → Type 0) (word : ℕ) (value : Value) (format : Format)
+    → Represents Public word value
+    → scalar_of value ≡ some (a_float format)
+    → (forgets : Bool) × IsFloatOperand word value format forgets
+float_operand _ word (float own bits) format (is_small, is_word) has_kind =
+    let same : own ≡ format = cc only has_kind in
+    (false,
+      subst (λ f. IsFloatOperand word (float own bits) f false) same
+        (subst⁻¹ (λ w. IsFloatOperand w (float own bits) own false) is_word
+          (record {
+            is_small = (pattern_bound own bits).0 is_small;
+            reads_as = refl;
+            has_sign = inr refl;
+          })))
+float_operand _ word (maybe_nan own bits) format (is_small, is_word) has_kind =
+    let same : own ≡ format = cc only has_kind in
+    (true,
+      subst (λ f. IsFloatOperand word (maybe_nan own bits) f true) same
+        (subst⁻¹ (λ it. IsFloatOperand word (maybe_nan own it) own true) is_word
+          (forgetting_operand own word _ refl ((pattern_bound own word).0 is_small))))
+float_operand _ _ (int ty n) format _ has_kind = absurd (int_is_no_float ty n format has_kind)
+float_operand _ word _ format _ has_kind = absurd (cc only has_kind)
+
+-- The word is this float, or any NaN if it is one.
+pub record IsResult (format : Format) (word : ℕ) (x : Float) : Type 0 where
+  pub is_small : IsPattern format word
+  pub is : canonicalize (of_bits format word) ≡ canonicalize x
+
+pub is_own_rounding : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → IsResult format word (rounded format (of_bits format word))
+is_own_rounding format word is_small = record {
+  is_small = is_small;
+  is = twice (of_bits format word) ∙ ap canonicalize (sym (rounded-of_bits word format));
+}
+  where
+    twice : (x : Float) → canonicalize x ≡ canonicalize (canonicalize x)
+    twice (inf _) = refl
+    twice _ = refl
+
+result_by_cases : (format : Format) (word : ℕ) (x : Float) (b : Bool)
+    → is_nan x ≡ b
+    → IsPattern format word
+    → FitsFormat format x
+    → cond b (nan_bits format word ≡ true) (word ≡ to_bits format x)
+    → IsResult format word x
+result_by_cases format word x true same is_small _ has = record {
+  is_small = is_small;
+  is =
+      canonicalize-of_bits format word true has
+      ∙ sym (canonicalize-cond x ∙ ap (λ c. cond c canonical_nan x) same);
+}
+result_by_cases format word x false _ is_small is_held has = record {
+  is_small = is_small;
+  is = ap canonicalize (ap (of_bits format) has ∙ is_held.reads_back);
+}
+
+pub result_in_xmm : (p : Precision) (word : ℕ) (x : Float)
+    → word < 2 ^ 64
+    → FitsFormat (format_of p) x
+    → HasFloat p word x
+    → IsResult (format_of p) (float_part p word) x
+result_in_xmm Single word x _ = result_by_cases binary32 (word % 2 ^ 32) x (is_nan x) refl omega
+result_in_xmm Double word x is_word = result_by_cases binary64 word x (is_nan x) refl omega
+
+float_result-canonicalize : (x : Float) (mode : Mode) (format : Format) (forgets : Bool)
+    → float_result mode (float_type format forgets) (canonicalize x)
+      ≡ float_result mode (float_type format forgets) x
+float_result-canonicalize (nan _ _ _) strict _ true = refl
+float_result-canonicalize _ _ _ _ = refl
+
+mod _ (Public : Provenance → Type 0) (format : Format) (word : ℕ) where
+  pub represents_exactly : (forgets : Bool)
+      → IsPattern format word
+      → Represents Public word (float_value (float_type format forgets) (of_bits format word))
+  represents_exactly false is_small =
+      let same = to_bits-of_bits format word is_small in
+      (ap (is_pattern format) same ∙ (pattern_bound format word).1 is_small, sym same)
+  represents_exactly true is_small = ((pattern_bound format word).1 is_small,
+      ap (only_if (not (is_nan (of_bits format word)))) (to_bits-of_bits format word is_small)
+        ∙ ap (λ b. only_if (not b) word) (sym (nan_bits-is_nan format word)))
+
+  represents_own_result : (mode : Mode) (forgets : Bool) (result : Value)
+      → IsPattern format word
+      → float_result mode (float_type format forgets) (of_bits format word) ≡ some result
+      → Represents Public word result
+  represents_own_result strict forgets result is_small gives =
+      subst (Represents Public word)
+        (only_if_found (forgets || not (is_nan (of_bits format word))) _ gives).1
+        (represents_exactly forgets is_small)
+  represents_own_result any_nan forgets result is_small gives =
+      subst (Represents Public word) (only_if_found true _ gives).1
+        (represents_exactly true is_small)
+  represents_own_result wrapping _ _ _ gives = absurd (cc only gives)
+  represents_own_result saturating _ _ _ gives = absurd (cc only gives)
+
+  pub represents_result : (x : Float) (mode : Mode) (forgets : Bool) (result : Value)
+      → IsResult format word x
+      → float_result mode (float_type format forgets) x ≡ some result
+      → Represents Public word result
+  represents_result x mode forgets result has gives =
+      represents_own_result mode forgets result has.is_small (
+        sym (float_result-canonicalize (of_bits format word) mode format forgets)
+        ∙ ap (float_result mode (float_type format forgets)) has.is
+        ∙ float_result-canonicalize x mode format forgets
+        ∙ gives)
+
+-- ## No operation looks at a NaN's bits
+
+pub by_seen : {A : Type 0} (f : Float → Float → A)
+    → ((x y : Float) → (f (canonicalize x) y ≡ f x y) × (f x (canonicalize y) ≡ f x y))
+    → (a b : Bool) (x y : Float) → f (seen a x) (seen b y) ≡ f x y
+by_seen f ignores true true x y = (ignores x (canonicalize y)).0 ∙ (ignores x y).1
+by_seen f ignores true false x y = (ignores x y).0
+by_seen f ignores false true x y = (ignores x y).1
+by_seen f ignores false false x y = refl
+
+operation_ignores : (x y : Float) (o : FloatOp) (format : Format)
+    → (float_operation o format (canonicalize x) y ≡ float_operation o format x y)
+      × (float_operation o format x (canonicalize y) ≡ float_operation o format x y)
+operation_ignores (nan _ _ _) (nan _ _ _) (FloatOp.Round TiesEven) _ = (refl, refl)
+operation_ignores (nan _ _ _) _ FloatOp.Add _ = (refl, refl)
+operation_ignores _ (nan _ _ _) (FloatOp.Round TiesEven) _ = (refl, refl)
+operation_ignores _ _ _ _ = (refl, refl)
+
+pub operation-seen : (o : FloatOp) (format : Format) (a b : Bool) (x y : Float)
+    → float_operation o format (seen a x) (seen b y) ≡ float_operation o format x y
+operation-seen o format = by_seen (float_operation o format) λ x y. operation_ignores x y o format
+
+comparisons_ignore : (x y : Float)
+    → ((Compare.lt (canonicalize x) y ≡ Compare.lt x y)
+        × (Compare.lt x (canonicalize y) ≡ Compare.lt x y))
+      × ((Compare.eq (canonicalize x) y ≡ Compare.eq x y)
+          × (Compare.eq x (canonicalize y) ≡ Compare.eq x y))
+comparisons_ignore (nan _ _ _) (nan _ _ _) = ((refl, refl), (refl, refl))
+comparisons_ignore _ (nan _ _ _) = ((refl, refl), (refl, refl))
+comparisons_ignore _ _ = ((refl, refl), (refl, refl))
+
+pub lt-seen : (a b : Bool) (x y : Float) → Compare.lt (seen a x) (seen b y) ≡ Compare.lt x y
+lt-seen = by_seen Compare.lt λ x y. (comparisons_ignore x y).0
+
+pub eq-seen : (a b : Bool) (x y : Float) → Compare.eq (seen a x) (seen b y) ≡ Compare.eq x y
+eq-seen = by_seen Compare.eq λ x y. (comparisons_ignore x y).1
+
+pub le-seen : (a b : Bool) (x y : Float) → Compare.le (seen a x) (seen b y) ≡ Compare.le x y
+le-seen a b x y =
+    ap (λ c. c || Compare.eq (seen a x) (seen b y)) (lt-seen a b x y)
+    ∙ ap (λ c. Compare.lt x y || c) (eq-seen a b x y)

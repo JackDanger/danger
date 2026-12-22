@@ -1,0 +1,207 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that is verified, straight from the machine's steps, on a target with no Linux.
+--
+--     fn main() -> u8 ensures { result ≡ 7 } { 7 }
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use for_frame, reserve
+from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, NoIo, main_call
+from RattleGuarantees.Typed use next_crate, no_crates
+from RattleGuarantees.Verified use IsVerified
+from RattleGuaranteesTests.Endings use crate_of
+from RattleGuaranteesTests.Endless use untouched
+from RattleGuaranteesTests.IllFormed use declaring, returning, taking
+from RattleGuaranteesTests.Kernel use bare_loader, is_verified
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, stack_overflow, u8
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, StepBy, Steps, aborted, cleans_up, ending, exhausts, first_step,
+    halted, halts, is_asleep, moves, no_steps, pauses, returned, running, runs_out, schedules,
+    trace_of, wakes_up
+from RattleMachine.Thread use Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleMachineTests.Build use usual_limits
+from RattleMachineTests.Run use ScriptCaller, at_root, placement, thread_of
+from RattleMachineTests.Script use Script, no_scripts, op_script, ret_script, scripted_enter
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use op, ret
+from RattleTrees.Tree use pure, root
+from native.List use get_elem?
+from std.Bool use false, false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev crates : List CrateCode
+crates = [ crate_of [ (0, returning 7) ] ]
+
+abbrev bare : Target
+bare = record x86_64 { has_system_calls = false; has_mapping = false; has_threads = false }
+
+abbrev program : Program
+program = link bare usual_limits (λ _. none) crates
+
+abbrev claim : Claim {0, 0}
+claim = record {
+  always = NoIo;
+  ensures = λ status _. status ≡ 7;
+  may_panic = false;
+  total = none;
+  detaches = false;
+  limit = none;
+}
+
+abbrev seven : Value
+seven = Value.int u8 (pos 7)
+
+-- ---- The one thread
+
+-- Within this many steps it returns 7. On the way it only calls `main`, and asks for room.
+abbrev Returns : (steps : ℕ) → Thread → Type 0
+Returns zero _ = ⊥
+Returns (suc n) (at_node (op (inr invocation) next) callers) =
+    (main_call 0 ≡ invocation)
+    × Returns n (at_node (root (enter program invocation)) (next ∷ callers))
+Returns (suc n) (at_node (op (inl (reserve for_frame)) next) callers) =
+    Returns n (at_node (root (next tt)) callers)
+Returns (suc n) (at_node (ret value) (caller ∷ callers)) =
+    Returns n (at_node (root (caller value)) callers)
+Returns (suc _) (at_node (ret value) []) = seven ≡ value
+Returns (suc _) _ = ⊥
+
+-- The same for a script, which computes where a tree doesn't.
+abbrev ScriptReturns : (steps : ℕ) → Script Value → List ScriptCaller → Type 0
+ScriptReturns (suc n) (op_script (inl (reserve for_frame)) next) callers =
+    ScriptReturns n (next tt) callers
+ScriptReturns (suc n) (ret_script value) (caller ∷ callers) = ScriptReturns n (caller value) callers
+ScriptReturns (suc _) (ret_script value) [] = seven ≡ value
+ScriptReturns _ _ _ = ⊥
+
+by_script : (steps : ℕ) (script : Script Value) (callers : List ScriptCaller)
+    → ScriptReturns steps script callers
+    → Returns steps (thread_of (script, callers))
+by_script (suc n) (op_script (inl (reserve for_frame)) next) callers later =
+    at_root (Returns (suc n)) _ _ (by_script n (next tt) callers later)
+by_script (suc n) (ret_script value) (caller ∷ callers) later =
+    at_root (Returns (suc n)) _ _ (by_script n (caller value) callers later)
+by_script (suc n) (ret_script _) [] same = at_root (Returns (suc n)) _ _ same
+by_script _ _ _ never = absurd never
+
+main_returns : Returns 8 (new_thread (main_call 0))
+main_returns =
+    let entered = scripted_enter program (no_scripts program) (main_call 0) in
+    (refl,
+      subst (λ tree. Returns 7 (at_node (root tree) [ pure ])) (entered.denotes tt)
+        (by_script 7 entered.script [ ret_script ] refl))
+
+at_ending : (steps : ℕ) (thread : Thread) (outcome : Outcome)
+    → Returns steps thread
+    → ending 0 thread ≡ some outcome
+    → returned seven ≡ outcome
+at_ending (suc _) (at_node (ret _) []) _ same ends = ap returned same ∙ some-injective _ _ ends
+at_ending (suc _) (at_node (ret _) (_ ∷ _)) outcome _ never = absurd (none-ne-some outcome never)
+at_ending (suc _) (at_node (op (inr _) _) _) outcome _ never = absurd (none-ne-some outcome never)
+at_ending (suc _) (at_node (op (inl (reserve for_frame)) _) _) outcome _ never =
+    absurd (none-ne-some outcome never)
+at_ending _ _ _ never _ = absurd never
+
+only_the_stack : (steps : ℕ) (thread : Thread) (kind : AbortKind)
+    → Returns steps thread
+    → runs_out thread ≡ some kind
+    → stack_overflow ≡ kind
+only_the_stack (suc _) (at_node (op (inl (reserve for_frame)) _) _) _ _ same =
+    some-injective _ _ same
+only_the_stack (suc _) (at_node (ret _) _) kind _ never = absurd (none-ne-some kind never)
+only_the_stack (suc _) (at_node (op (inr _) _) _) kind _ never = absurd (none-ne-some kind never)
+only_the_stack _ _ _ never _ = absurd never
+
+after_move : (steps : ℕ) {before after : Thread}
+    → ThreadStep program before after
+    → Returns steps before
+    → (left : ℕ) × Returns left after
+after_move (suc n) (calls _ _ _) later = (n, later.1)
+after_move (suc n) (reserves for_frame _ _) later = (n, later)
+after_move (suc n) (returns _ _ _) later = (n, later)
+after_move _ _ never = absurd never
+
+-- ---- What holds at each step
+
+abbrev Invariant : State → Type 0
+Invariant (running [ thread ] world) = (untouched ≡ world) × (steps : ℕ) × Returns steps thread
+Invariant (running _ _) = ⊥
+Invariant (halted outcome trace) = ([] ≡ trace) × MayEndAs claim outcome []
+
+after_own_step : (steps : ℕ) (only : Thread) (world : World) {thread : Thread} {after : State}
+    → StepBy program [ only ] world 0 thread after
+    → untouched ≡ world
+    → Returns steps thread
+    → Invariant after
+after_own_step steps _ _ (moves move) is_empty later =
+    let next = after_move steps move later in (is_empty, next.0, next.1)
+after_own_step steps _ _ (halts thread outcome ends) is_empty later = (λ i. (is_empty i).trace,
+    subst (λ it. MayEndAs claim it []) (at_ending steps thread outcome later ends)
+      (7, omega, refl, refl))
+after_own_step steps _ _ (exhausts thread same) is_empty later = (λ i. (is_empty i).trace,
+    subst (λ it. MayEndAs claim (aborted it) []) (only_the_stack steps thread _ later same) tt)
+after_own_step _ _ _ (cleans_up _ id o found) is_empty _ = absurd (
+    none-ne-some o
+      (ap (λ (it : World). bind (get_elem? it.memory id) (cleanup 0 id)) is_empty ∙ found))
+after_own_step zero _ _ _ _ never = absurd never
+after_own_step (suc _) _ _ _ _ never = absurd never
+
+after_step : {before after : State} → Step program before after → Invariant before → Invariant after
+after_step (schedules [ only ] world zero thread found _ move) holds =
+    after_own_step holds.1 only world move holds.0
+      (subst (Returns holds.1) (some-injective only thread found) holds.2)
+after_step (schedules [ _ ] _ (suc _) thread never _ _) _ = absurd (none-ne-some thread never)
+after_step (wakes_up [ _ ] _ id asleep) holds =
+    absurd (false≢true (ap (λ it. is_asleep it id) holds.0 ∙ asleep))
+after_step (pauses _) holds = holds
+after_step _ never = absurd never
+
+after_steps :
+    {before after : State} → Steps program before after → Invariant before → Invariant after
+after_steps (no_steps _) holds = holds
+after_steps (first_step move rest) holds = after_steps rest (after_step move holds)
+
+from_the_start : (first last : State)
+    → Starts program (main_call 0) first
+    → Steps program first last
+    → Invariant last
+from_the_start _ _ starts steps =
+    after_steps steps (subst Invariant (some-injective _ _ starts.1) (refl, 8, main_returns))
+
+is_silent : (state : State) → Invariant state → ◌≡◌ {A = List Event} [] (trace_of state)
+is_silent (running [ _ ] _) holds = λ i. (holds.0 i).trace
+is_silent (halted _ _) holds = holds.0
+is_silent _ never = absurd never
+
+it_is_correct : IsCorrect program 0 claim
+it_is_correct = record {
+  starts = (running [ new_thread (main_call 0) ] untouched, (placement program (no_scripts program),
+      refl));
+  always = λ _ (first, last, starts, steps, same).
+      let silent = is_silent last (from_the_start first last starts steps) ∙ same in
+      ∣ record { lower = ap calls_in silent } ∣₁;
+  ends_well = λ outcome trace (first, starts, steps).
+      let holds = from_the_start first (halted outcome trace) starts steps in
+      ∣ subst (MayEndAs claim outcome) holds.0 holds.1 ∣₁;
+  terminates = λ it never. absurd (none-ne-some it never);
+  threads_return = λ it never. absurd (none-ne-some it never);
+  keeps_limit = tt;
+}
+
+it_is_verified : IsVerified bare usual_limits (λ _. none) bare_loader crates 0 λ _. claim
+it_is_verified =
+    is_verified bare usual_limits (λ _. none) crates 0 claim
+      (record { each = next_crate _ (declaring [ taking [] ]) refl no_crates; agree = refl })
+      it_is_correct

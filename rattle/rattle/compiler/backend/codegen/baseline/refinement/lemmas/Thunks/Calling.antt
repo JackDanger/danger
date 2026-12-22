@@ -1,0 +1,560 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thunk, from when its frame is filled until it has returned.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement, RefersToSymbol, ◌▹◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    From, assume_valid, call_ends_low, forget_instruction, from_state, run_call, same_address,
+    state_of, symbol_is_low, the_processor, world_of
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load, push, set_flags, set_register, unknown_flags
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    HasArguments, HasReturned, Passing, Taken, arguments_end, by_address, in_word, none_taken,
+    padded, result_place, returning_by_size, type_size
+from Rattle.x64_refinement.specs.Instructions use Call, R10, R11, R15, Rax, Rbp, Rsp
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, own_signature, passing_of, repr_of, returning_of
+from Rattle.x64_refinement.specs.Internal.Thunk use
+    CallDirectly, LeaveThunk, PlaceResult, Returning, as_it_is, parameter_total, returning
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, HoldsIn, IsWhole, advances_reflexive,
+    at_address, entry_core, frame_base, no_reserves, runner_of, stack_limit, still_encodes,
+    the_declarations, updates_extend, world_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use result_past_frame
+from Rattle.x64_refinement.specs.Lemmas.Invariant use bounds, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use first_heap, is_free, write_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Start use HasSeen
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use run_load_known
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use seeing
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Forwarding use
+    AllConvert, HasResultTable, HasTop, IsBelow, IsLent, StandsIn, WasInCaller, forwards_all,
+    lends_frame, reads_saved, still_in_caller, was_private, word_signature
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Launching use
+    HasLeft, IsComingBack, IsThunkCall, ReturnsBy, has_left, launch_aim, launches, leaves_room,
+    outer_start
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Leaving use
+    Ends, Gives, callers_address, gives_result, keeping, leaves_thunk, not_spilled, result_address,
+    returned_bytes, spill_address, spilling, taking_float
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Saving use
+    HasExitWords, InThunk, IsPrepared, KeepsAbove, after_storing, still_has_inputs, table_place,
+    thunk_bottom
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Sizing use tests_size
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Slots use
+    after_the_call, argument_registers, arguments_take, same_outgoing, take_words, words_taken_is
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Types use as_its_type, as_many_values
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves
+from RattleFunction.Agreement use Encodes, MayBecome
+from RattleFunction.Proofs.Frame use InFrame, frame_after_others, frame_at_exit, no_slots
+from RattleFunction.Simulation use Reaches, State
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Value use Byte, Value
+from RattleLists.Cases use both_true
+from RattleMachine.Thread use Computation, at_node
+from RattleTables.Stored use Tables
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.Bool use leb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub place_by : Passing → (address size otherwise : ℕ) → Range
+place_by passing address size otherwise = elim passing [
+  | by_address ↦ range address (padded size)
+  | _ ↦ range otherwise 0
+]
+
+outside_range :
+    (part : Range) (a : ℕ) → (a < part.start) ⊎ (end_of part ≤ a) → in_range part a ≡ false
+outside_range part a outside = grind_qf
+
+pub in_no_range : (start a : ℕ) → in_range (range start 0) a ≡ true → ⊥
+in_no_range start a never = grind_qf
+
+kept_if : (top a : ℕ) (is_lent : Bool) → top ≤ a → is_lent ≡ false → leb top a && not is_lent ≡ true
+kept_if top a is_lent is_above not_lent = grind_qf
+
+pub thunk_top :
+    {linked : Linked} (this : Activation linked) ⦃whole : IsWhole this⦄ {tree : Computation}
+    → IsThunkCall this tree
+    → HasTop this
+thunk_top this called =
+    let is_end =
+      ap (λ it. arguments_end this.host.setting it (entry_core this)) called.outer_signature in
+    let all_taken = take_words this.site.arguments 0 (parameter_total this.plan) (
+      omega only
+        (as_many_values this this.plan.f.parameters this.site.arguments called.are_typed)) in
+    (is_end,
+      omega only (is_end, ap (λ (it : Taken). it.stack) all_taken,
+        (words_taken_is (parameter_total this.plan)).1, (bounds this).1))
+
+mod _ (at : Placement) (this : Activation at.image) ⦃whole : IsWhole this⦄ (tree : Computation)
+    (tables : Tables) (own : ℕ) (called : IsThunkCall this tree) (seen : HasSeen this tables) where
+  abbrev heap : Heap
+  heap = seeing tables (first_heap this)
+
+  abbrev result_size : ℕ
+  result_size = type_size (the_declarations this) this.site.result_type
+
+  abbrev result_repr : Repr
+  result_repr = repr_of this.plan.shapes this.plan.f.result
+
+  abbrev inner_end : Core → ℕ
+  inner_end = arguments_end this.host.setting (own_signature this.plan)
+
+  abbrev outer_place : Passing → Range
+  outer_place outer =
+      place_by outer ((entry_core this).register R11) result_size
+        (arguments_end this.host.setting (word_signature this) (entry_core this))
+
+  advances : Advances this (first_heap this).shared heap.shared
+  advances = record {
+    memory = (advances_reflexive {this = this} {shared = (first_heap this).shared}).memory;
+    tables = (updates_extend this.host this.start.tables tables seen.updates).0;
+  }
+
+  pub still_stands :
+      (it : Byte) (n : ℕ) → StandsIn this this.start.tables it n → StandsIn this tables it n
+  still_stands = still_encodes advances
+
+  abbrev Inner : Core → Type 0
+  Inner = IsBelow this
+
+  abbrev pub outer_way : Passing
+  outer_way = returning_by_size result_size
+
+  abbrev Suits : (size : ℕ) (outer inner : Passing) → Returning → Type 0
+  Suits = Gives (HasResultTable this tables.view own)
+
+  places_result : {outer inner : Passing} {way : Returning}
+      → Suits result_size outer inner way
+      → (from to : ℕ) (s : Core) → IsPrepared this tables own (kept s)
+      → s.register R11 ≡ (entry_core this).register R11
+      → PlaceResult this.plan way at from to
+      → ((t : Core)
+          → (kept t ≡ kept s) × (argument_registers t ≡ argument_registers s)
+          → t.register R11 ≡ result_address this outer way
+          → At (launch_aim this) tree heap to t)
+      → At (launch_aim this) tree heap from s
+  places_result (spilling term outer found facts) from to s prepared _ code rest =
+      tests_size at this (launch_aim this) tree tables own (thunk_top this called) still_stands from
+        to s term prepared code found
+        λ t same chosen.
+          rest t same (chosen.1 facts.0 ∙ sym (spill_address this result_size outer term facts))
+  places_result (not_spilled term found is_large) from to s prepared has_r11 code rest =
+      tests_size at this (launch_aim this) tree tables own (thunk_top this called) still_stands from
+        to s term prepared code found λ t same chosen. rest t same (chosen.0 is_large ∙ has_r11)
+  places_result (keeping way) from to s _ has_r11 code rest =
+      at_address code (rest s (refl, refl) (has_r11 ∙ callers_address this way as_it_is tt))
+  places_result taking_float from to s _ has_r11 code rest =
+      at_address code (rest s (refl, refl) has_r11)
+
+  abbrev LendsAs : Core → (outer : Passing) → Range → Type 0
+  LendsAs u outer place =
+      IsLent at this (launch_aim this) tree tables own (thunk_top this called) still_stands u place
+      × ((a : ℕ)
+          → table_place this + 8 ≤ a
+          → in_range (outer_place outer) a ≡ false
+          → in_range place a ≡ false)
+
+  lends_nothing : (u : Core) (outer : Passing) → Inner u → LendsAs u outer (range (inner_end u) 0)
+  lends_nothing u _ inner =
+      (record {
+        is_above = omega only (inner.ends_low, bounds this);
+        each = λ a never. absurd (in_no_range (inner_end u) a never);
+      },
+        λ a is_above _. outside_range _ a (inr (omega only (inner.ends_low, is_above))))
+
+  lends_result : {outer inner : Passing} {way : Returning}
+      → Suits result_size outer inner way
+      → (u : Core) → Inner u
+      → WasInCaller at this
+          (launch_aim this)
+          tree tables own
+          (thunk_top this called)
+          still_stands
+          (outer_place outer)
+      → LendsAs u outer (place_by inner (result_address this outer way) result_size (inner_end u))
+  lends_result (keeping by_address) u inner before =
+      (still_in_caller at this (launch_aim this) tree tables own (thunk_top this called)
+          still_stands inner before,
+        λ _ _ outside. outside)
+  lends_result (keeping way) u inner _ = lends_nothing u way inner
+  lends_result taking_float u inner _ = lends_nothing u in_word inner
+  lends_result (not_spilled _ _ _) u inner before =
+      (still_in_caller at this (launch_aim this) tree tables own (thunk_top this called)
+          still_stands inner before,
+        λ _ _ outside. outside)
+  lends_result (spilling term outer _ facts) u inner _ =
+      let ends : table_place this - 48 + padded result_size ≤ table_place this + 8 =
+        omega only (facts.0, inner.fits) in
+      subst⁻¹ (λ start. LendsAs u outer (range start (padded result_size)))
+        (spill_address this result_size outer term facts)
+        (lends_frame at this (launch_aim this) tree tables own (thunk_top this called) still_stands
+            inner _ (omega only (ends, inner.fits, bounds this)),
+          λ a is_above _. outside_range _ a (inr (omega only (ends, is_above))))
+
+  mod _
+      (suits : Gives
+        (HasResultTable this tables.view own)
+        result_size outer_way
+        (returning_of result_repr)
+        (returning this.plan)) where
+    abbrev pub target : ℕ
+    target = result_address this outer_way (returning this.plan)
+
+    record IsDirect (back : ℕ) (u : Core) : Type 0 where
+      inner : Inner u
+      has_registers :
+          (u.register Rbp ≡ frame_base this)
+          × ((kept u).others ≡ (kept (entry_core this)).others)
+          × (u.register R11 ≡ target)
+      returns_to : load 8 (u.register Rsp) u.bytes ≡ back
+      in_frame :
+          InFrame (the_start this) (DescribedIn this tables) no_slots this.start.memory u.bytes
+
+    lends : (u : Core)
+        → Inner u
+        → u.register R11 ≡ target
+        → LendsAs u outer_way
+            (result_place this.host.setting (own_signature this.plan) u this.site.result_type)
+    lends u inner has_r11 =
+        subst⁻¹
+          (λ it.
+            LendsAs u outer_way (place_by (returning_of result_repr) it result_size (inner_end u)))
+          has_r11 (lends_result suits u inner (outer_start this called).has_result_place)
+
+    mod _ (back to : ℕ) (u : Core) (direct : IsDirect back u)
+        (code : LeaveThunk this.plan at back to) (result : Value)
+        (after : State (the_processor (runner_of this.host)))
+        (coming : IsComingBack this result after)
+        (by_own : ReturnsBy this result after (own_signature this.plan) u) where
+      abbrev last_heap : Heap
+      last_heap = record {
+        shared = record { memory = after.memory; tables = after.tables };
+        touched = after.touched;
+        reserves = no_reserves;
+      }
+
+      abbrev exit_aim : Aim this
+      exit_aim = record {
+        goal = record { Holds = HasLeft this; steps = 0; instructions = 0 };
+        frames = this.start.frames;
+      }
+
+      abbrev lent_place : Range
+      lent_place = outer_place outer_way
+
+      is_lent_there : (a : ℕ) → (the_start this).is_lent a ≡ in_range lent_place a
+      is_lent_there a =
+          ap
+            (λ it.
+              in_range (result_place this.host.setting it (entry_core this) this.site.result_type)
+                a)
+            called.outer_signature
+
+      is_kept_there : (a : ℕ)
+          → table_place this + 8 ≤ a
+          → in_range lent_place a ≡ false
+          → leb (inner_end u) a
+              && not (
+                  in_range
+                    (result_place this.host.setting
+                      (own_signature this.plan)
+                      u this.site.result_type)
+                    a)
+            ≡ true
+      is_kept_there a is_above outside =
+          kept_if (inner_end u) a _ (omega only (is_above, direct.inner.ends_low))
+            ((lends u direct.inner direct.has_registers.2).1 a is_above outside)
+
+      keeps_word : (address : ℕ)
+          → (table_place this + 8 ≤ address) × (address ≤ frame_base this + 8)
+          → load 8 address after.cpu.bytes ≡ load 8 address u.bytes
+      keeps_word address inside = load_cong 8 address address u.bytes after.cpu.bytes λ i within.
+          let limits = bounds this & direct.inner.fits & inside & within in
+          ap (λ n. n % 256)
+            (by_own.1.same_private_bytes (address + i)
+              (is_kept_there _ (omega only limits) (
+                outside_range lent_place _ (
+                  inl (
+                    omega only (limits, (thunk_top this called).0,
+                      (outer_start this called).has_result_place.is_above.0)))))
+              (is_free this _ (omega only limits)))
+
+      is_ending : Ends at this exit_aim (pure result) last_heap (core_of this.host.chip after.cpu)
+      is_ending = record {
+        has_rbp = cc only (by_own.0.keeps_registers, direct.has_registers.0);
+        keeps_others = cc only (by_own.0.keeps_registers, direct.has_registers.1);
+        has_words = λ index a inside is_at.
+            keeps_word a (omega only (inside, is_at, direct.inner.fits))
+            ∙ direct.inner.has_words index a inside is_at;
+        has_return_address =
+            keeps_word _ (omega only direct.inner.fits)
+            ∙ load_cong 8 _ _ this.start.cpu.bytes u.bytes λ i within.
+              ap (λ n. n % 256)
+                (direct.inner.keeps_above (frame_base this + 8 + i)
+                  (omega only (within, bounds this)));
+        in_frame =
+            frame_after_others direct.in_frame (DescribedIn this after.tables)
+              (λ a _ holds. (both_true _ _ holds).1) by_own.1
+              (λ a is_above not_lent.
+                is_kept_there a (omega only (is_above, bounds this, direct.inner.fits))
+                  (sym (is_lent_there a) ∙ not_lent))
+              coming.in_sync;
+      }
+
+      is_out : (pc : ℕ) (t : Core)
+          → InFrame (the_start this) (DescribedIn this after.tables) no_slots after.memory t.bytes
+          → HasReturned this.host.setting
+              (word_signature this)
+              (entry_core this)
+              (Encodes (DescribedIn this after.tables) after.memory)
+              result pc
+              (set_flags unknown_flags t)
+          → At exit_aim (pure result) last_heap pc t
+      is_out pc t in_frame has_returned = record {
+        from = record {
+          reaches = λ registers steps count shows _.
+              let now =
+                state_of (world_at this this.start.frames (pure result) last_heap) registers t.bytes
+                  steps count in
+              let same : ◌≡◌ {A = ℕ × Core}
+                  (this.host.chip.program_counter registers, core_of this.host.chip now.cpu)
+                  (pc, set_flags unknown_flags t) =
+                λ i. (shows.is_at i,
+                  record {
+                    register = shows.register i;
+                    xmm = shows.xmm i;
+                    wide = shows.wide i;
+                    flags = unknown_flags;
+                    bytes = t.bytes;
+                  }) in
+              Reaches.arrives (
+                has_left this result now called
+                  (record {
+                    is_returning = ap (λ n. at_node n this.site.callers) (root-node (ret result));
+                    same_frames = refl;
+                    is_typed = coming.is_typed;
+                    in_sync = in_frame.agree;
+                    has_seen = coming.has_seen;
+                  })
+                  (subst⁻¹
+                      (λ (it : ℕ × Core).
+                        HasReturned this.host.setting (word_signature this) (entry_core this)
+                          (Encodes (DescribedIn this after.tables) after.memory) result it.0 it.1)
+                      same has_returned,
+                    subst
+                      (λ it.
+                        MayBecome this.host.setting
+                          (λ a.
+                            leb (arguments_end this.host.setting it (entry_core this)) a
+                            && not (
+                                in_range
+                                  (result_place this.host.setting it (entry_core this)
+                                    this.site.result_type)
+                                  a))
+                          this.start.memory this.start.cpu.bytes after.memory t.bytes)
+                      called.outer_signature (frame_at_exit in_frame λ _. refl)));
+        };
+      }
+
+      comes_back :
+          Reaches (the_processor (runner_of this.host)) this.host.setting (HasLeft this) after
+      comes_back =
+          let s = core_of this.host.chip after.cpu in
+          let fits = direct.inner.fits in
+          let (ty, is_type, has_size, _) =
+            as_its_type this this.plan.f.result result coming.is_typed in
+          let same_type : ty ≡ this.site.result_type = cc only (is_type, called.has_result) in
+          let same_size = has_size ∙ ap (type_size (the_declarations this)) same_type in
+          let goes : At exit_aim (pure result) last_heap back s =
+            gives_result at this exit_aim (pure result) last_heap fits
+              (HasResultTable this tables.view own) result
+              (subst⁻¹ (λ it. Suits it outer_way (returning_of result_repr) (returning this.plan))
+                same_size suits)
+              back code.middle s is_ending code.first
+              (subst
+                (λ it.
+                  HoldsIn this last_heap.shared result
+                    (returned_bytes (returning_of result_repr) it s))
+                direct.has_registers.2 by_own.0.has_result)
+              λ t ending holds.
+                leaves_thunk at this exit_aim (pure result) last_heap fits code.middle to t ending
+                  code.rest
+                  (is_out _ _ ending.in_frame (record {
+                    has_result = holds_moves _ holds λ i _.
+                        result_past_frame this.host.setting (word_signature this) (entry_core this)
+                          t _ _ _ i;
+                    is_back = (refl, refl);
+                    keeps_registers = cc only ending.keeps_others;
+                  })) in
+          let is_world : world_at this this.start.frames (pure result) last_heap
+              ≡ world_of (runner_of this.host) after =
+            let has_thread =
+              ap (λ n. at_node n this.site.callers) (root-node (ret result))
+              ∙ sym coming.is_returning in
+            λ i. record (world_of (runner_of this.host) after) {
+              thread = has_thread i;
+              frames = sym coming.same_frames i;
+            } in
+          from_state exit_aim.goal after (omega only fits) (
+            same_address (sym (by_own.0.is_back.0 ∙ direct.returns_to))
+              (subst (λ w. From exit_aim.goal w back s) is_world goes.from))
+
+    -- The arguments are in their slots, and the call is next.
+    pub record IsReady (v : Core) : Type 0 where
+      pub in_thunk : InThunk this (record (kept v) { bytes = λ _. 0 })
+      pub has_words : HasExitWords this v.bytes
+      pub keeps_above : KeepsAbove this v.bytes
+      pub in_frame :
+          InFrame (the_start this) (DescribedIn this tables) no_slots this.start.memory v.bytes
+      pub has_r10 : v.register R10 ≡ (entry_core this).register R10
+      pub has_r11 : v.register R11 ≡ target
+
+    abbrev pub called_from : (back junk : ℕ) → Core → Core
+    called_from back junk v = set_flags unknown_flags (push back (set_register Rax junk v))
+
+    pub calls : (from to : ℕ) (v : Core)
+        → IsReady v
+        → (code : (RefersToSymbol Call (Symbol.Function this.site.callee.id) ▹ LeaveThunk this.plan)
+            at from to)
+        → ((junk : ℕ)
+            → Inner (called_from code.middle junk v)
+            → ((a : ℕ) → (called_from code.middle junk v).bytes a < 256)
+            → HasArguments this.host.setting
+                (own_signature this.plan)
+                (called_from code.middle junk v)
+                (StandsIn this tables)
+                (was_private this)
+                (own_signature this.plan).parameters
+                this.site.arguments none_taken)
+        → At (launch_aim this) tree heap from v
+    calls from to v ready calling has_arguments =
+        let before = outer_start this called in
+        let back = calling.middle in
+        let limits = bounds this & ready.in_thunk.fits & ready.in_thunk.has_registers in
+        let is_low = call_ends_low calling.first in
+        let in_frame =
+          after_storing this tables ready.in_frame (v.register Rsp - 8) back (omega only limits) in
+        let writes = stored_writes 8 (v.register Rsp - 8) back v.bytes in
+        let returns_to : load 8 (v.register Rsp - 8) (push back v).bytes ≡ back =
+          load-stored 8 (v.register Rsp - 8) back v.bytes ∙ omega only is_low in
+        let has_limit : v.register R15 ≡ stack_limit this = cc only ready.in_thunk.keeps_others in
+        record {
+          from =
+              run_call calling.first (symbol_is_low at.image _) (omega only limits)
+                (record {
+                  each =
+                      write_private this heap (v.register Rsp - 8) 8
+                        λ a here. is_free this a (omega only (limits, here));
+                  is_low = omega only limits;
+                })
+                λ junk. forget_instruction (
+                  assume_valid λ valid.
+                    let u = called_from back junk v in
+                    let inner : Inner u = record {
+                      fits = ready.in_thunk.fits;
+                      has_words = λ index a listed is_at.
+                          load_unchanged 8 a writes (inr (omega only (limits, listed, is_at)))
+                          ∙ ready.has_words index a listed is_at;
+                      keeps_above = λ a is_above.
+                          writes.keeps a (inr (omega only (limits, is_above)))
+                          ∙ ready.keeps_above a is_above;
+                      ends_low = omega only (limits,
+                          arguments_take (λ ty. passing_of (repr_of this.plan.shapes ty))
+                            this.plan.f.parameters none_taken);
+                    } in
+                    (launches this tables (push back (set_register Rax junk v)) called seen
+                      in_frame.agree
+                      (record {
+                        has_arguments = has_arguments junk inner valid.well_formed.has_bytes;
+                        has_descriptor = λ agree is_generic.
+                            rw ready.has_r10 (
+                              advances.tables.table_at _ _
+                                (before.has_descriptor agree is_generic));
+                        has_result_place = (lends u inner ready.has_r11).0;
+                        can_return = subst⁻¹ IsUserAddress returns_to is_low;
+                        is_aligned = omega only limits;
+                        has_thread_pointer =
+                            cc only (ready.in_thunk.keeps_others, before.has_thread_pointer);
+                        has_limit = omega only (has_limit, before.has_limit);
+                        is_above_limit = omega only (has_limit, limits);
+                      },
+                        leaves_room this (inner_end u)
+                          (omega only (limits, inner.ends_low, (thunk_top this called).1)))
+                      (comes_back back to u
+                        (record {
+                          inner = inner;
+                          has_registers = (ready.in_thunk.has_registers.1,
+                              ready.in_thunk.keeps_others, ready.has_r11);
+                          returns_to = returns_to;
+                          in_frame = in_frame;
+                        })
+                        calling.rest)).from);
+        }
+
+    pub calls_directly : (from to : ℕ) (s : Core)
+        → AllConvert at this
+            (launch_aim this)
+            tree tables own
+            (thunk_top this called)
+            still_stands this.plan.f.parameters this.site.arguments
+        → IsPrepared this tables own (kept s)
+        → CallDirectly this.plan this.site.callee.id at from to
+        → At (launch_aim this) tree (seeing tables (first_heap this)) from s
+    calls_directly from to s all_convert prepared code =
+        let calling = code.rest.rest.rest.rest in
+        let descriptor = (entry_core this).register R10 in
+        forwards_all at this (launch_aim this) tree tables own (thunk_top this called) still_stands
+          code.middle _ _ 0 from none_taken s all_convert (omega only prepared.in_thunk.fits)
+          prepared code.first (outer_start this called).has_arguments
+          λ t forwarded _ has_arguments.
+            run_load_known t _ code.rest.first
+              (reads_saved at this (launch_aim this) tree tables own (thunk_top this called)
+                still_stands t forwarded 2 (omega only prepared.in_thunk.fits))
+              (places_result suits code.rest.middle code.rest.rest.middle
+                (set_register R11 ((entry_core this).register R11) t) forwarded refl
+                code.rest.rest.first
+                λ v same has_r11.
+                  let ready = subst⁻¹ (IsPrepared this tables own) same.0 forwarded in
+                  let limits = bounds this & ready.in_thunk.fits & ready.in_thunk.has_registers in
+                  run_load_known v descriptor code.rest.rest.rest.first
+                    (reads_saved at this (launch_aim this) tree tables own (thunk_top this called)
+                      still_stands v ready 1 (omega only limits))
+                    (calls _ to (set_register R10 descriptor v)
+                      (record {
+                        in_thunk = ready.in_thunk;
+                        has_words = λ index a listed.
+                            ready.has_inputs.has_words index a (omega only listed);
+                        keeps_above = ready.has_inputs.keeps_above;
+                        in_frame = ready.in_frame;
+                        has_r10 = refl;
+                        has_r11 = has_r11;
+                      })
+                      calling
+                      λ junk below are_bytes.
+                        has_arguments
+                          (called_from calling.middle junk (set_register R10 descriptor v))
+                          (record {
+                            fits = below.fits;
+                            has_inputs =
+                                still_has_inputs this ready.has_inputs (v.register Rsp - 8)
+                                  calling.middle (omega only limits);
+                            are_bytes = are_bytes;
+                            ends_low = below.ends_low;
+                          })
+                          λ slot.
+                            after_the_call this.host.setting (own_signature this.plan)
+                              (thunk_bottom this) calling.middle descriptor junk v
+                              (omega only limits) slot
+                            ∙ same_outgoing (thunk_bottom this) t v same.1 (λ i. (same.0 i).bytes)
+                                slot))

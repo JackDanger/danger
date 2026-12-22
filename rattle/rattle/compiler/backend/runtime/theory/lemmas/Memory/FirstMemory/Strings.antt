@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No object defines the two symbols on Linux's stack or refers to one, so they may have any address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Item use input_bytes_id, input_pointers_id
+from Rattle.link.specs.Link use
+    AllTargets, CanLink, Defines, IsDefined, IsPlaceable, MayUse, declared_symbols, definitions_of,
+    is_from_linux, is_from_runtime, suits
+from Rattle.link.specs.Loading use HasBytes, read_only
+from Rattle.link.specs.Memory use
+    HasItem, HasProgram, bytes_at, initial_bytes, pointer_entries, pointer_entry, rights_of
+from Rattle.link.specs.Placement use AreTogether, FitsEachCopy, IsInRange
+from Rattle.object.specs.Code use distance, fill, is_near, overwrite, relocate, width
+from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
+from Rattle.object.specs.Lemmas.Relocate use length-little_endian
+from Rattle.object.specs.Object use Declaration, Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    PointersEnd, PointersStart, contents-Contents as Kinds, contents-Pointer as Pointer,
+    relocation-Field as Field, relocation-Field as Fields, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use
+    IsIn, first_is_in, first_or_later, holds_of_one, index_is_in, later_is_in, part_is_in
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLemmas.Tests use MatchBool
+from X86User.Linux.Execve.Loaded use ProcessImage
+from native.Bool use eqb
+from native.List use get_or, length, length-append, length-drop, length-take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub strings_symbol : Symbol
+strings_symbol = Symbols.Static input_bytes_id
+
+abbrev pub lists_symbol : Symbol
+lists_symbol = Symbols.Static input_pointers_id
+
+pub is_either : (symbol : Symbol)
+    → is_from_linux symbol ≡ true
+    → (symbol ≡ strings_symbol) ⊎ (symbol ≡ lists_symbol)
+is_either (Symbols.Static id) is =
+    let which : (id ≡ input_bytes_id) ⊎ (id ≡ input_pointers_id) = grind_qf only is in
+    elim which [
+      | inl same ↦ inl λ i. Symbols.Static (same i)
+      | inr same ↦ inr λ i. Symbols.Static (same i)
+    ]
+is_either _ never = absurd (cc only never)
+
+abbrev pub IsLinked : Symbol → Type 0
+IsLinked symbol = is_from_linux symbol ≡ false
+
+suited_is_linked :
+    (symbol : Symbol) (contents : Contents) → suits symbol contents ≡ true → IsLinked symbol
+suited_is_linked (Symbols.Static _) _ is_suited = grind_qf only is_suited
+suited_is_linked _ _ _ = refl
+
+-- ## Lists
+
+abbrev Each : {X : Type 0} → (X → Type 0) → List X → Type 0
+Each {X} P xs = (x : X) → IsIn xs x → P x
+
+mod _ {X : Type 0} (P : X → Type 0) where
+  in_both : (left right : List X) → Each P left → Each P right → Each P (left ++ right)
+  in_both [] _ _ later = later
+  in_both (first ∷ rest) right each later = λ x inside. elim (first_or_later inside) [
+    | inl same ↦ subst P same (each first (first_is_in first rest))
+    | inr after ↦ in_both rest right (λ y is_in. each y (later_is_in first is_in)) later x after
+  ]
+
+  in_parts : {Y : Type 0} (parts : Y → List X) (ys : List Y)
+      → Each (λ y. Each P (parts y)) ys
+      → Each P (flat_map parts ys)
+  in_parts _ [] _ = λ _ inside. absurd (omega only inside.is_index)
+  in_parts parts (first ∷ rest) each =
+      in_both (parts first) (flat_map parts rest) (each first (first_is_in first rest))
+        (in_parts parts rest λ y is_in. each y (later_is_in first is_in))
+
+  in_mapped : {Y : Type 0} (f : Y → X) (ys : List Y) → Each (λ y. P (f y)) ys → Each P (map f ys)
+  in_mapped _ [] _ _ inside = absurd (omega only inside.is_index)
+  in_mapped f (first ∷ rest) each x inside = elim (first_or_later inside) [
+    | inl same ↦ subst P same (each first (first_is_in first rest))
+    | inr after ↦ in_mapped f rest (λ y is_in. each y (later_is_in first is_in)) x after
+  ]
+
+same_parts : {X Y : Type 0} (f g : X → List Y) (xs : List X)
+    → Each (λ x. f x ≡ g x) xs
+    → flat_map f xs ≡ flat_map g xs
+same_parts _ _ [] _ = refl
+same_parts f g (first ∷ rest) each = λ i.
+    each first (first_is_in first rest) i
+    ++ same_parts f g rest (λ x is_in. each x (later_is_in first is_in)) i
+
+-- ## Fields
+
+-- Writing past the end would add bytes.
+abbrev Grows : (end : ℕ) (before after : List ℕ) → Type 0
+Grows end before after =
+    (length before < length after) ⊎ ((length before ≡ length after) × (end ≤ length before))
+
+overwritten_size : (offset word : ℕ) (bytes : List ℕ)
+    → length (overwrite offset word bytes)
+      ≡ offset - (offset - length bytes) + 4 + (length bytes - (offset + 4))
+unfolding overwrite
+overwritten_size _ _ _ = simp (length-append, length-take, length-drop, length-little_endian) omega
+
+overwrite_grows :
+    (offset word : ℕ) (bytes : List ℕ) → Grows (offset + 4) bytes (overwrite offset word bytes)
+overwrite_grows offset word bytes = omega only (overwritten_size offset word bytes)
+
+fill_grows : (field : Field) (offset place target : ℕ) (bytes : List ℕ)
+    → Grows (offset + width field) bytes (fill field offset place target bytes)
+      ⊎ ((is_near field ≡ false) × (length bytes ≤ length (fill field offset place target bytes)))
+fill_grows (Fields.Address _) offset place target bytes =
+    inl (omega only (overwrite_grows (offset + 3) (distance (place + 7) target) bytes))
+fill_grows (Fields.AddressOrStub gap) offset place target bytes = inr (refl,
+    grind_qf only (overwrite_grows (offset + 3) (distance (place + 7) target) bytes,
+      overwrite_grows offset 0xE9 bytes,
+      overwrite_grows (offset + 1) gap (overwrite offset 0xE9 bytes)))
+fill_grows _ offset _ _ bytes = inl (overwrite_grows offset _ bytes)
+
+mod _ (address : Symbol → ℕ) (base : ℕ) where
+  relocate_grows : (relocations : List (Relocation Symbol)) (bytes : List ℕ)
+      → length bytes ≤ length (relocate address base relocations bytes)
+  relocate_grows [] _ = omega only
+  relocate_grows (it ∷ rest) bytes =
+      omega only (fill_grows it.field it.offset (base + it.offset) (address it.target) bytes,
+        relocate_grows rest (fill it.field it.offset (base + it.offset) (address it.target) bytes))
+
+  pub near_field_is_inside : (relocations : List (Relocation Symbol)) (bytes : List ℕ)
+      → length (relocate address base relocations bytes) ≤ length bytes
+      → All
+          (λ (it : Relocation Symbol).
+            is_near it.field ≡ true → it.offset + width it.field ≤ length bytes)
+          relocations
+  near_field_is_inside [] _ _ _ _ never _ = absurd (omega only never)
+  near_field_is_inside (it ∷ rest) bytes same zero _ _ near = grind_qf only (near, same,
+      fill_grows it.field it.offset (base + it.offset) (address it.target) bytes,
+      relocate_grows rest (fill it.field it.offset (base + it.offset) (address it.target) bytes))
+  near_field_is_inside (it ∷ rest) bytes same (suc k) d inside near =
+      let filled = fill it.field it.offset (base + it.offset) (address it.target) bytes in
+      omega only (same, relocate_grows rest filled,
+        near_field_is_inside rest filled (omega only (same, relocate_grows [ it ] bytes)) k d
+          (omega only inside) near)
+
+-- ## What the linker refuses
+
+mod _ {objects : List Object} (can_link : CanLink objects) where
+  pub item_is_linked :
+      {it : Definition} → IsIn (definitions_of objects) it → IsLinked (symbol_of it)
+  item_is_linked {it} is_item =
+      suited_is_linked (symbol_of it) it.contents
+        (holds_of_one IsPlaceable can_link.can_lay_out.are_placeable is_item).0.0
+
+  defined_is_linked : (symbol : Symbol) → Defines objects symbol → IsLinked symbol
+  defined_is_linked _ (k, it, is_index, is_at, same) =
+      subst IsLinked (ap symbol_of is_at ∙ same)
+        (item_is_linked (index_is_in (definitions_of objects) k it is_index))
+
+  mod _ (object : Object) (has_object : IsIn objects object) where
+    declared_is_linked :
+        (symbol : Symbol) → Contains (declared_symbols object) symbol → IsLinked symbol
+    declared_is_linked symbol (k, is_index, is_it) =
+        let imports =
+          holds_of_one (λ (it : Object). All (IsDefined objects) it.imports) can_link.has_imports
+            has_object in
+        subst IsLinked is_it (
+          in_both IsLinked (map symbol_of object.definitions)
+            (map (λ (it : Declaration). it.symbol) object.imports)
+            (in_mapped IsLinked symbol_of object.definitions λ _ is_in.
+              item_is_linked
+                (part_is_in (λ (it : Object). it.definitions) objects has_object is_in))
+            (in_mapped IsLinked (λ (it : Declaration). it.symbol) object.imports
+              λ import is_in.
+                let (index, it, inside, is_there, declares) =
+                  holds_of_one (IsDefined objects) imports is_in in
+                defined_is_linked import.symbol
+                  (index, it, inside, is_there, λ i. (declares i).symbol))
+            _ (index_is_in (declared_symbols object) k symbol is_index))
+
+    used_is_linked : (symbol : Symbol) → MayUse objects object symbol → IsLinked symbol
+    used_is_linked (Symbols.Static id) =
+        let symbol = Symbols.Static id in
+        elim (is_from_runtime symbol)
+          as (λ test.
+            (elim test as (λ _. Type 0) [
+              | true ↦ Defines objects symbol
+              | false ↦ Contains (declared_symbols object) symbol
+            ])
+            → IsLinked symbol) [
+              | true ↦ defined_is_linked symbol
+              | false ↦ declared_is_linked symbol
+            ]
+    used_is_linked _ = λ _. refl
+
+  pub targets_are_linked :
+      {it : Definition} → IsIn (definitions_of objects) it → AllTargets IsLinked it
+  targets_are_linked {it} =
+      in_parts (AllTargets IsLinked) (λ (object : Object). object.definitions) objects
+        (λ object has_object item is_in.
+          let uses =
+            holds_of_one (AllTargets (MayUse objects object))
+              (holds_of_one
+                (λ (own : Object). All (AllTargets (MayUse objects own)) own.definitions)
+                can_link.has_targets has_object)
+              is_in in
+          (λ k d inside.
+              used_is_linked object has_object (get_or (relocations_of item.contents) k d).target
+                (uses.0 k d inside),
+            λ k d inside.
+              used_is_linked object has_object (get_or (pointers_of item.contents) k d).target
+                (uses.1 k d inside)))
+        it
+
+  -- ## Moving the symbol
+
+  mod _ {process : ProcessImage} (program : HasProgram objects process)
+      (to_strings to_lists : ℕ) where
+    abbrev on_stack : Symbol → ℕ
+    on_stack (Symbols.Static id) = cond (eqb id input_bytes_id) to_strings to_lists
+    on_stack _ = 0
+
+    abbrev old : Symbol → ℕ
+    old = program.offset
+
+    abbrev new : Symbol → ℕ
+    new symbol = cond (is_from_linux symbol) (on_stack symbol) (program.offset symbol)
+
+    stays : (symbol : Symbol) → IsLinked symbol → new symbol ≡ old symbol
+    stays symbol is_linked = λ i. cond (is_linked i) (on_stack symbol) (old symbol)
+
+    same_code : (start : ℕ) (relocations : List (Relocation Symbol)) (bytes : List ℕ)
+        → All (λ (it : Relocation Symbol). IsLinked it.target) relocations
+        → relocate new start relocations bytes ≡ relocate old start relocations bytes
+    same_code _ [] _ _ = refl
+    same_code start (first ∷ rest) bytes each = λ i.
+        same_code start rest
+          (fill first.field first.offset (start + first.offset)
+            (stays first.target (each 0 first (omega only)) i) bytes)
+          (λ k d inside. each (suc k) d (omega only inside)) i
+
+    same_bytes : (start : ℕ) (contents : Contents)
+        → All (λ (it : Relocation Symbol). IsLinked it.target) (relocations_of contents)
+        → bytes_at new start contents ≡ bytes_at old start contents
+    same_bytes start (Kinds.Code code) each = same_code start code.relocations code.bytes each
+    same_bytes _ _ _ = refl
+
+    stays_at : (k : ℕ) (d : Definition)
+        → k < length (definitions_of objects)
+        → let symbol = symbol_of (get_or (definitions_of objects) k d) in new symbol ≡ old symbol
+    stays_at k d inside = stays _ (item_is_linked (index_is_in (definitions_of objects) k d inside))
+
+    still_has :
+        {it : Definition} → IsIn (definitions_of objects) it → HasItem new process program.base it
+    still_has {it} is_item =
+        let had = holds_of_one (HasItem old process program.base) program.has_items is_item in
+        let starts = stays (symbol_of it) (item_is_linked is_item) in
+        let bytes : initial_bytes new it ≡ initial_bytes old it =
+          λ i. same_bytes (starts i) it.contents (targets_are_linked is_item).0 i in
+        record {
+          has_bytes =
+              coe 1 0
+                (i. HasBytes process (program.base + starts i) (rights_of it.contents) (bytes i))
+                had.has_bytes;
+          has_size = (λ i. length (bytes i)) ∙ had.has_size;
+          is_aligned = (λ i. starts i % align_of it.contents) ∙ had.is_aligned;
+          starts_a_slot = rw starts had.starts_a_slot;
+          base_is_aligned = had.base_is_aligned;
+          fits_each_copy =
+              subst⁻¹ (λ start. FitsEachCopy old start it.contents) starts had.fits_each_copy;
+          is_in_range =
+              subst⁻¹ (λ start. IsInRange old start (start + size_of it.contents) it.contents)
+                starts had.is_in_range;
+          reaches = had.reaches;
+        }
+
+    abbrev still_together : {test : Contents → Bool}
+        → AreTogether test old (definitions_of objects)
+        → AreTogether test new (definitions_of objects)
+    still_together {test} were = record {
+      start = were.start;
+      end = were.end;
+      is_in_range = were.is_in_range;
+      separates = λ k d inside.
+          let it = get_or (definitions_of objects) k d in
+          subst⁻¹
+            (λ start.
+              MatchBool (test it.contents)
+                ((were.start ≤ start) × (start + size_of it.contents ≤ were.end))
+                ((start + size_of it.contents ≤ were.start) ⊎ (were.end ≤ start)))
+            (stays_at k d inside) (were.separates k d inside);
+    }
+
+    pub with_strings_at :
+        (it : HasProgram objects process) × (it.base ≡ program.base)
+        × (it.offset strings_symbol ≡ to_strings)
+        × (it.offset lists_symbol ≡ to_lists)
+        × ((symbol : Symbol) → IsLinked symbol → it.offset symbol ≡ program.offset symbol)
+    with_strings_at =
+        let bounds = program.has_bounds in
+        let entries =
+          same_parts (pointer_entries new) (pointer_entries old) (definitions_of objects)
+            λ it is_item. same_parts _ _ (pointers_of it.contents) λ pointer is_in i.
+              pointer_entry (stays (symbol_of it) (item_is_linked is_item) i + pointer.offset) (
+                stays pointer.target
+                  (holds_of_one (λ (own : Pointer). IsLinked own.target)
+                    (targets_are_linked is_item).1 is_in)
+                  i
+                + pointer.addend) in
+        (record {
+          base = program.base;
+          offset = new;
+          has_bounds = record {
+            is_aligned = bounds.is_aligned;
+            has_locals = bounds.has_locals;
+            has_first_local = bounds.has_first_local;
+            first = bounds.first;
+            last = λ symbol is_linked.
+                omega only (stays symbol is_linked, bounds.last symbol is_linked);
+            is_above_null = bounds.is_above_null;
+            in_user_space = bounds.in_user_space;
+          };
+          has_items = λ k d inside. still_has (index_is_in (definitions_of objects) k d inside);
+          are_disjoint = λ i j d before inside.
+              omega only (program.are_disjoint i j d before inside,
+                stays_at i d (omega only (before, inside)), stays_at j d inside);
+          has_labels = λ k d inside is_label is_empty is_next.
+              stays_at k d (omega only inside)
+              ∙ program.has_labels k d inside is_label is_empty is_next
+              ∙ sym (stays_at (k + 1) d inside);
+          has_text = still_together program.has_text;
+          has_cache = still_together program.has_cache;
+          cache_is_zeros = program.cache_is_zeros;
+          locals_are_zeros = program.locals_are_zeros;
+          locals_are_tight = program.locals_are_tight;
+          is_small = program.is_small;
+          has_pointers =
+              subst⁻¹
+                (λ (all : List ℕ).
+                  HasBytes process (program.base + old (Symbols.Marker PointersStart)) read_only all
+                  × (old (Symbols.Marker PointersEnd)
+                      ≡ old (Symbols.Marker PointersStart) + length all))
+                entries program.has_pointers;
+          starts = program.starts;
+        },
+          refl, refl, refl, stays)

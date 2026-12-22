@@ -1,0 +1,11 @@
+# The findings of the kind `MissingCases`
+
+*Made by `tools/codes-page/codes.py --write` from the declarations in the sources. `devloop.sh` fails if they differ, so do not edit it by hand.*
+
+Declared in `crates/antt-elab/src/matter/missing_cases.rs`. What the columns are: `README.md`.
+
+| Code | Variant | What was found | Fields |
+|---|---|---|---|
+| `match-elim-with-no-cases-is-missing-a-case` | `MatchElimWithNoCasesIsMissingACase` | The text writes `elim y [ ]`, which claims that no constructor fits the type of `y`, and a case is not ruled out by its index equations (the matches specification, 4.8, 12.2). `state`: what is in scope at the case's end. `cases`: EVERY case that is not ruled out (of very many long ones the first few, and the words say so), in the order of the match, the one at `of` first, each as the clause to write. Sought in the second run of a refused declaration, for the words (the matches specification, 18.2): empty until then. A case may be told as several, by definitions marked `pattern`. | `of: Box<Of>`; `state: Vec<Entry>`; `cases: Vec<Missing>` |
+| `match-missing-case` | `MatchMissingCase` | No clause, or no case of an `elim`, covers a case, and the case's index equations do not rule it out (the matches specification, 4.8, 12.2). `state`: what is in scope at the case's end. `cases`: EVERY case that no clause covers (of very many long ones the first few, and the words say so), in the order of the match, the one at `of` first, each as the clause to write. Sought in the second run of a refused declaration, for the words alone (the matches specification, 18.2): empty until then. A case may be told as several, by definitions marked `pattern`. | `of: Box<Of>`; `state: Vec<Entry>`; `cases: Vec<Missing>` |
+| `match-no-case-for-a-constructor-under-a-written-motive` | `MatchNoCaseForAConstructorUnderAWrittenMotive` | An `elim … as`, which has a written motive, has no case for a constructor of the data type: under a written motive no case is ruled out by its indices (the matches specification, 12.1). `data_type`: the data type that is matched on. `left_out`: the constructors with no case. `of_its_block`: whether one of them belongs to another type of `data_type`'s `mutual` block: a motive is written for each type. | `of: Box<Of>`; `data_type: Box<NamedItem>`; `left_out: Vec<LeftOut>`; `of_its_block: bool` |

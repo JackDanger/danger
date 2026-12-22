@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Bit tests, scans, counts and fields, SETcc and CRC32.
+use X86.Arith.Crypto.Galois.{crc32c}
+use X86.Arith.Scalar.{
+  BlsOp-apply, BlsOp-carry, BtOp-apply, Cond-holds, Half-firstSet, Half-pick, Half-zeros, lowBits,
+  resultFlags,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16Up-size, Size32Up-bits, Size32Up-size, bits as Size-bits, bytes as Size-bytes, eqSize,
+}
+use X86.Base.Size.Size.{b32, b8}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.ChipResult.ChipResult.{
+  andn, bextr, bitTest, blsi, blsmsk, blsr, bsf, bsr, bzhi, lzcnt, tzcnt,
+}
+use X86.Config.Choice.Choice.{
+  bitTestByteAccess, bitTestFreesZero, scanKeepsFlags, zeroScanClearsUpperHalf,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Nat, [], addBits, eqNat, false, modNat, if◌then◌else◌, ~~~◌, ◌%◌, ◌&&&◌, ◌+◌, ◌==◌,
+  ◌>>>◌, ◌∷◌,
+}
+use X86.Insn.General.FlagChange.{FlagChange, FlagEffect-write}
+use X86.Insn.General.FlagChange.FlagChange.{exact, leaving}
+use X86.Insn.ReadWrite.{
+  RegMem-read, RegMem-write, RmwDest-flagsFirst, RmwDest-modify, readGpr, readMem, readReg,
+  writeGpr,
+}
+use X86.Sem.Registers.{gpr, setFlag, setGpr, setOnlyFlag, undefine}
+use X86.Sem.Sem.{
+  Sem, anyBool, pure, quirk, regs, shows, unlessShown, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flag, Flags, Flags-only}
+use X86.State.Control.Flag.{af, cf, of, pf, sf, zf}
+use X86.State.Regs.{Gpr}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Syntax.General.{BitOps, BlsOp, BtOp, FlagEffect}
+use X86.Syntax.General.BitOps.{
+  andn, bextr, bitModify, bls, bt, bzhi, countZeros, crc32, pdep, pext, popcnt, scan, setcc,
+  setzucc,
+}
+use X86.Syntax.General.BlsOp.{blsi, blsmsk, blsr}
+use X86.Syntax.Operand.{Address, Half, RegImm, RegMem, RmwDest}
+use X86.Syntax.Operand.RmwDest.{mem, reg}
+
+unfoldable pub setBitTestFlags : (bit : Bool) → Sem Unit
+setBitTestFlags bit = do
+  setFlag cf bit
+  undefine bitTest [ Bits.ofBool 1 bit ] [ pf, af, sf, of ]
+  whenShown bitTestFreesZero do setFlag zf (← anyBool)
+
+-- A register holds a signed offset into a bit string; a constant stays inside one word.
+unfoldable pub bitOffset : {size : Size} → RegImm size → Sem (Bits 64)
+bitOffset {size} (RegImm.imm v) = pure (Bits.ofNat 64 (Bits.toNat v % Size-bits size))
+bitOffset (RegImm.reg r) = do pure (Bits.sext 64 (← readReg r))
+
+-- The word of memory that holds bit `k`. It may be just one byte.
+unfoldable pub bitAddress : (size : Size) (k : Bits 64) (a : Address) → Sem (Size × Address)
+bitAddress size k a = do
+  let accessed = if (← shows bitTestByteAccess) then b8 else size
+  let bytes = Bits.sshiftRight k 3 &&& BitVec.neg (Bits.ofNat 64 (Size-bytes accessed))
+  pure (accessed, record a { disp = a.disp + bytes })
+
+unfoldable pub readBit : {size : Size} (k : Bits 64) → RegMem size → Sem Bool
+readBit {size} k (RegMem.reg r) = do pure (Bits.bit (← readReg r) (Bits.toNat k % Size-bits size))
+readBit {size} k (RegMem.mem a) = do
+  (width, word) ← bitAddress size k a
+  pure (Bits.bit (← readMem width word) (Bits.toNat k % Size-bits width))
+
+unfoldable pub BtOp-inWord :
+    (op : BtOp) (k : Bits 64) (size : Size) (word : RmwDest size) → Sem Bool
+BtOp-inWord op k size word = do
+  let i = Bits.toNat k % Size-bits size
+  RmwDest-flagsFirst (λ a. setBitTestFlags (Bits.bit a i)) word
+  pure (Bits.bit (← RmwDest-modify word λ a. BtOp-apply a i op) i)
+
+unfoldable pub BtOp-run : {size : Size} (op : BtOp) (k : Bits 64) → RmwDest size → Sem Bool
+BtOp-run {size} op k (reg r) = BtOp-inWord op k size (reg r)
+BtOp-run {size} op k (mem lock a) = do
+  (width, word) ← bitAddress size k a
+  BtOp-inWord op k width (mem lock word)
+
+-- A zero source usually leaves `dst` alone.
+unfoldable pub writeIndex :
+    (start : Half) (size : Size) (dst : Gpr) (x : Bits (Size-bits size)) → Sem Unit
+writeIndex start size dst x = do
+  old ← readGpr size dst
+  if Bits.toNat x == 0
+      then do whenShownIf zeroScanClearsUpperHalf (size == b32) (writeGpr size dst old)
+      else writeGpr size dst (Bits.ofNat (Size-bits size) (Half-firstSet x start))
+
+-- Intel usually clears the flags other than ZF, but chips and SDM 2A BSF differ on PF.
+unfoldable pub setScanFlags : {n : Nat} (u : ChipResult) (x : Bits n) → Sem Unit
+setScanFlags u x = do
+  let empty = Bits.toNat x == 0
+  setFlag zf empty
+  if (← quirk Quirk.scanFreesFlags)
+      then undefine u [ x ] [ cf, pf, af, sf, of ]
+      else unlessShown scanKeepsFlags do setOnlyFlag zf empty; undefine u [ x ] [ pf ]
+
+unfoldable pub writeNat : (size : Size) (dst : Gpr) (k : Nat) → Sem Unit
+writeNat size dst k = writeGpr size dst (Bits.ofNat (Size-bits size) k)
+
+unfoldable pub BlsOp-undefined : BlsOp → ChipResult
+BlsOp-undefined blsi = blsi
+BlsOp-undefined blsmsk = blsmsk
+BlsOp-undefined blsr = blsr
+
+-- PF and AF are undefined, and so are the flags in `more`.
+unfoldable pub bitFieldFlags :
+    {n : Nat} (u : ChipResult) (x : Bits n) (carry : Bool) (more : List Flag) → FlagChange
+bitFieldFlags u x carry more =
+    leaving (λ f. record (resultFlags x f) { cf = carry; of = false }) (pf ∷ af ∷ more) u [ x ]
+
+unfoldable pub writeWithFlags :
+    (effect : FlagEffect) (u : ChipResult) (size : Size) (dst : Gpr) (x : Bits (Size-bits size))
+    (carry : Bool)
+    → Sem Unit
+writeWithFlags effect u size dst x carry = do
+  writeGpr size dst x
+  FlagEffect-write (bitFieldFlags u x carry []) effect
+
+unfoldable pub run : BitOps → Sem Unit
+run (bt _ base offset) = do setBitTestFlags (← readBit (← bitOffset offset) base)
+run (bitModify op _ base offset) = do setBitTestFlags (← BtOp-run op (← bitOffset offset) base)
+run (scan start size dst src) = do  -- BSF BSR
+  x ← RegMem-read src
+  writeIndex start (Size16Up-size size) dst x
+  setScanFlags (Half-pick bsf bsr start) x
+run (countZeros start size dst src effect) = do  -- TZCNT LZCNT
+  x ← RegMem-read src
+  writeNat (Size16Up-size size) dst (Half-zeros x start)
+  FlagEffect-write
+      (leaving (λ (f : Flags). record f { cf = Bits.toNat x == 0; zf = Half-zeros x start == 0 })
+        [ pf, af, sf, of ] (Half-pick tzcnt lzcnt start) [ x ])
+      effect
+run (popcnt size dst src effect) = do
+  x ← RegMem-read src
+  writeNat (Size16Up-size size) dst (List.length (Bits.onePositions x))
+  FlagEffect-write (exact (Flags-only zf (Bits.toNat x == 0))) effect
+run (bls op size dst src effect) = do
+  x ← RegMem-read src
+  writeWithFlags effect (BlsOp-undefined op) (Size32Up-size size) dst (BlsOp-apply x op)
+      (BlsOp-carry x op)
+run (andn size dst left right effect) = do
+  let x = ~~~ (← readGpr (Size32Up-size size) left) &&& (← RegMem-read right)
+  writeWithFlags effect andn (Size32Up-size size) dst x false
+run (bextr size dst src control effect) = do
+  c ← gpr control
+  let x = lowBits ((← RegMem-read src) >>> Bits.field c 0 8) (Bits.field c 8 8)
+  writeGpr (Size32Up-size size) dst x
+  FlagEffect-write (bitFieldFlags bextr x false [ sf ]) effect
+run (bzhi size dst src index effect) = do
+  let k = Bits.field (← gpr index) 0 8
+  writeWithFlags effect bzhi (Size32Up-size size) dst (lowBits (← RegMem-read src) k)
+      (Size32Up-bits size ≤ᵇ k)
+run (pdep size dst src mask) = do
+  writeGpr (Size32Up-size size) dst
+      (Bits.pdep (← readGpr (Size32Up-size size) src) (← RegMem-read mask))
+run (pext size dst src mask) = do
+  writeGpr (Size32Up-size size) dst
+      (Bits.pext (← readGpr (Size32Up-size size) src) (← RegMem-read mask))
+run (setcc cond dst) = do RegMem-write dst (Bits.ofBool 8 (Cond-holds (← regs).flags cond))
+run (setzucc cond dst) = do setGpr dst (Bits.ofBool 64 (Cond-holds (← regs).flags cond))
+run (crc32 _ dst src) = do writeGpr b32 dst (crc32c (← readGpr b32 dst) (← RegMem-read src))

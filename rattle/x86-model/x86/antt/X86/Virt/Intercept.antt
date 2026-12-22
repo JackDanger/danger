@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- An intercepted instruction raises some of its faults and then exits. The vendors differ on
+-- which. SDM 3C 28.1.1, APM 2 15.9.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+  Bool, List, Nat, Option, addNat, divNat, eqNat, false, modNat, mulNat, none, subBits, true, ◌%◌,
+  ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌,
+}
+use X86.Insn.General.PortInstr.{Port-bytes, Port-numbered}
+use X86.Insn.Instr
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{Port, Req}
+use X86.Machine.Request.PlatformReq.{clock, readMsr}
+use X86.Machine.Request.Req.{any, choice, platform, readApic}
+use X86.Sem.Sem.{Sem, detach, lift, pure, scratch, ◌>>=◌}
+use X86.State.Regs
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{PortInstr, Times}
+use X86.Syntax.General.PortInstr.{inPort, ins, outPort, outs}
+use X86.Syntax.Instr.{Instr}
+
+-- Requests that only look at the processor's settings.
+unfoldable pub Req-isCheck : Req → Bool
+Req-isCheck (any _) = true
+Req-isCheck (choice _) = true
+Req-isCheck (platform (readMsr _)) = true
+Req-isCheck readApic = true
+Req-isCheck _ = false
+
+-- The faults that a program raises before its first request outside `passes`. A stuck program has
+-- reached its effect.
+unfoldable pub Prog-faultsWhile : {α : Type 0} (passes : Req → Bool) → Prog α → Prog Unit
+Prog-faultsWhile passes (exit (Exit.raise e)) = exit (Exit.raise e)
+Prog-faultsWhile passes (ret _) = ret tt
+Prog-faultsWhile passes (exit _) = ret tt
+Prog-faultsWhile passes (ask q k) = elim (passes q) [
+  | true ↦ ask q λ a. Prog-faultsWhile passes (k a)
+  | false ↦ ret tt
+]
+
+-- The same program, with each reading of the clock changed by `f`.
+unfoldable pub Prog-mapClock : {α : Type 0} (f : Nat → Nat) → Prog α → Prog α
+Prog-mapClock f (ask (platform clock) k) = ask (platform clock) λ time. Prog-mapClock f (k (f time))
+Prog-mapClock f (ask q k) = ask q λ a. Prog-mapClock f (k a)
+Prog-mapClock f t = t
+
+-- Run `m` with the time-stamp counter seen through `f`.
+unfoldable pub Virt-withTsc : (f : Bits 64 → Bits 64) (m : Sem Unit) → Sem Unit
+Virt-withTsc f m =
+    λ c r. Prog-mapClock (λ time. Bits.toNat (f (Regs.timeStamp r time) - r.tscAdjust)) (m c r)
+
+unfoldable pub Virt-faultsOf : (passes : Req → Bool) (m : Sem Unit) → Sem Unit
+Virt-faultsOf passes m = do lift (Prog-faultsWhile passes (← detach (scratch m)))
+
+-- The faults of an instruction that has no memory operand.
+unfoldable pub Virt-checksOf : (i : Instr) → Sem Unit
+Virt-checksOf i = Virt-faultsOf Req-isCheck (Instr.dispatch i)
+
+pub record Virt-PortUse : Type 0 where
+  pub port : Port
+  pub input : Bool
+  pub string : Bool
+  pub repeated : Bool
+  pub immediate : Bool
+
+unfoldable pub Virt-Times-repeats : Times → Bool
+Virt-Times-repeats Times.once = false
+Virt-Times-repeats Times.counted = true
+
+unfoldable pub Virt-portUse : PortInstr → Sem Virt-PortUse
+Virt-portUse (inPort size n) = do
+  pure (record {
+    port = record { number = (← Port-numbered n); width = size };
+    input = true;
+    string = false;
+    repeated = false;
+    immediate = Option.isSome n;
+  })
+Virt-portUse (outPort size n) = do
+  pure (record {
+    port = record { number = (← Port-numbered n); width = size };
+    input = false;
+    string = false;
+    repeated = false;
+    immediate = Option.isSome n;
+  })
+Virt-portUse (ins size _ times) = do
+  pure (record {
+    port = record { number = (← Port-numbered none); width = size };
+    input = true;
+    string = true;
+    repeated = Virt-Times-repeats times;
+    immediate = false;
+  })
+Virt-portUse (outs size _ _ times) = do
+  pure (record {
+    port = record { number = (← Port-numbered none); width = size };
+    input = false;
+    string = true;
+    repeated = Virt-Times-repeats times;
+    immediate = false;
+  })
+
+unfoldable pub Virt-PortUse-numbers : (u : Virt-PortUse) → List Nat
+Virt-PortUse-numbers u = List.range' (Bits.toNat u.port.number) (Port-bytes u.port)
+
+-- The position of an MSR among ranges of 2000H numbers.
+unfoldable pub Virt-msrPlace : (ranges : List Nat) (index : Bits 32) → Option Nat
+Virt-msrPlace ranges index =
+    Option.map (λ x. 0x2000 * x.1 + Bits.toNat index % 0x2000)
+      (List.find? (λ x. x.0 / 0x2000 == Bits.toNat index / 0x2000) (List.zipIdx ranges))

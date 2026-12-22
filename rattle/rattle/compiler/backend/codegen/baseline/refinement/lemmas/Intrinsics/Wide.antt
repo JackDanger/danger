@@ -1,0 +1,339 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic with two results.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement, ◌▹◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit, byte_count, set_register
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Bits64, Rax, Rcx
+from Rattle.x64_refinement.specs.Internal.Codegen use operand_repr
+from Rattle.x64_refinement.specs.Internal.Frame use an_int, is_long, is_signed_long, local_ty
+from Rattle.x64_refinement.specs.Internal.Long use exact_depth
+from Rattle.x64_refinement.specs.Internal.Wide use
+    AddMoreWords, FillField, FillSecond, LongWide, WideCode, WideFields, WordWide, arithmetic_of,
+    depth_past, overflows, second_width
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use Performs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use giving, if_found, in_word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Exactly use
+    IsSecond, past_is_deeper, run_add_more, run_add_more_words, run_combine_two, run_exact_long,
+    run_second_result
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Filling use
+    Filled, Spells, SpellsSecond, result_fits, run_fill_from_four, run_fill_from_pair, run_finish
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Moving use AreRead, are_read
+from Rattle.x64_refinement.specs.Lemmas.Invariant use CanHold, IsFrame, Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    constant_cases, finishing, has_encoding, repr_of_operand, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use encoded_int_fits
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use long_operand
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use deeper_bound
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use word_width
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use by_choice
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use to_bits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.TwoResults use
+    Gives, IsWithin, first_result, fits_by_four_words, gives_of, integer_found, long_high_half,
+    long_low_half, long_magnitude, of_two, second_result, short_magnitude, with_more
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, bytes_of_low_part, holds_int, holds_moves, int_size, scalar_of_int
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use finish_with
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Intrinsics use as_struct, intrinsic_action
+from RattleIntegers.Integer use floor_div, ℤ
+from RattleLanguage.Operators use as_integer, wide_values
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use
+    IntTy, Intrinsic, Local, Operand, Ty, WideOp, assign, constant, copy, intrinsic, local_types, u8
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Value, aggregate, bool, fits, int, to_bits, to_values, unsigned_of, width
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use ◌>>=◌
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The bytes of the results
+
+whole_bytes :
+    (ty : IntTy) → (256 ^ (width ty / 8) ≡ 2 ^ width ty) × (width (unsigned_of ty) ≡ width ty)
+whole_bytes u8 = (refl, refl)
+whole_bytes _ = (refl, refl)
+
+operand_fits :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ}
+    → IsFrame scope locals shared bytes
+    → (source : Operand) (ty : IntTy) (n : ℤ)
+    → Expressions.read (the_context this) locals source ≡ some (int ty n)
+    → fits ty n ≡ true
+operand_fits {this} {locals} frame source ty n is_read =
+    let (own, is_typed) = typed source is_read in
+    let (layout, bytes, has_layout, encodes) =
+      has_encoding (the_context this) own (int ty n) is_typed in
+    encoded_int_fits (the_declarations this) ty n layout 0 bytes has_layout encodes
+  where
+    typed : (it : Operand)
+        → Expressions.read (the_context this) locals it ≡ some (int ty n)
+        → (own : Ty) × (has_type (the_context this) (int ty n) own ≡ true)
+    typed (copy local) reads =
+        (local_ty this.plan local, (frame.has_values local _ reads).can_hold.is_typed)
+    typed (constant own bits) reads = (own, (constant_cases (the_context this) own bits _ reads).0)
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) (number : ℕ) where
+  holds_low_bits : (ty : IntTy) (n : ℤ)
+      → fits ty n ≡ true
+      → number % 2 ^ width ty ≡ to_bits ty n
+      → HoldsIn this shared (int ty n) (word_bytes number)
+  holds_low_bits ty n does_fit same =
+      (holds_int (the_declarations this) this.host.is_linked.is_for_x86
+          (DescribedIn this shared.tables) shared.memory ty n number).1
+        (does_fit, rw (whole_bytes ty).0 (same ∙ sym (mod-eq_of_lt (to_bits-lt ty n))))
+
+  holds_flag : (b : Bool) → number % 256 ≡ bit b → HoldsIn this shared (bool b) (word_bytes number)
+  holds_flag b same =
+      holds_moves _ (in_word_bytes this shared (bit b) (bool b) refl)
+        (bytes_of_low_part 1 number (bit b) (omega only same))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (is_running : IsRunning this aim.frames) (target : Local)
+    (pair : Concrete) (ty : IntTy) (n : ℤ) where
+  abbrev CanTake : (tests : Bool) → Type 0
+  CanTake tests =
+      CanHold this target
+        (aggregate pair 0 (to_values [ first_result tests ty n, second_result tests ty n ]))
+
+  abbrev SpellsResult : (tests : Bool) → CanTake tests → (number size : ℕ) → Value → Type 0
+  SpellsResult tests =
+      Spells at aim tree h scope locals is_running target pair (first_result tests ty n)
+        (second_result tests ty n)
+
+  spells_first : (tests : Bool) (can_hold : CanTake tests) (number size : ℕ)
+      → number % 2 ^ width ty ≡ to_bits ty n
+      → width ty / 8 ≡ size
+      → SpellsResult tests can_hold number size (first_result tests ty n)
+  spells_first true can_hold number _ same has_size =
+      (holds_low_bits this h.shared number ty _
+          (result_fits at aim tree h scope locals is_running target pair _ _ can_hold 0 ty _ refl)
+          (same ∙ sym (to_bits-wrap ty n)),
+        has_size)
+  spells_first false can_hold number _ same has_size =
+      let has_width = (whole_bytes ty).1 in
+      (holds_low_bits this h.shared number (unsigned_of ty) _
+          (result_fits at aim tree h scope locals is_running target pair _ _ can_hold 0
+            (unsigned_of ty) _ refl)
+          (rw has_width (same ∙ sym (mod-eq_of_lt (to_bits-lt ty n)))),
+        ap (λ it. it / 8) has_width ∙ has_size)
+
+  spells_high : (can_hold : CanTake false) (number size : ℕ)
+      → number % 2 ^ width ty ≡ to_bits ty (floor_div n (2 ^ width ty))
+      → width ty / 8 ≡ size
+      → SpellsResult false can_hold number size (second_result false ty n)
+  spells_high can_hold number _ same has_size =
+      (holds_low_bits this h.shared number ty _
+          (result_fits at aim tree h scope locals is_running target pair _ _ can_hold 1 ty _ refl)
+          same,
+        has_size)
+
+  spells_second_word : (tests : Bool) (can_hold : CanTake tests) (number : ℕ)
+      → IsWordSized ty
+      → IsSecond tests ty n number
+      → SpellsResult tests can_hold number
+          (byte_count (second_width tests (an_int ty)))
+          (second_result tests ty n)
+  spells_second_word true _ number _ same = (holds_flag this h.shared number _ same, refl)
+  spells_second_word false can_hold number is_sized same =
+      spells_high can_hold number _ same (int_size ty is_sized)
+
+long_size : (signed : Bool) → width (long signed) / 8 ≡ 16
+long_size true = refl
+long_size false = refl
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (is_running : IsRunning this aim.frames) (target : Local)
+    (pair : Concrete) (signed : Bool) (n : ℤ) where
+  spells_second_long :
+      (tests : Bool)
+      (can_hold : CanTake at aim tree h scope locals is_running target pair (long signed) n tests)
+      → (tests ≡ true → IsWithin (2 ^ 256 - 2 ^ 128) n)
+      → SpellsSecond at aim tree h scope locals is_running target pair
+          (first_result tests (long signed) n)
+          (second_result tests (long signed) n)
+          can_hold n tests signed
+  spells_second_long true _ small =
+      (holds_flag this h.shared _ _ (grind_qf only (fits_by_four_words signed n (small refl))),
+        refl)
+  spells_second_long false can_hold _ =
+      spells_high at aim tree h scope locals is_running target pair (long signed) n can_hold _ 16
+        (long_high_half signed n) (long_size signed)
+
+-- ## The code
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (is_running : IsRunning this aim.frames) (target : Local)
+    (pair : Concrete) (operator : WideOp) (left right : Operand) (others : List Operand) (a b : ℤ)
+    (more fields : List Value) (from to : ℕ) (s : Core)
+    (ready : Ready scope scope.bottom locals h.shared (kept s))
+    (are_more : AreRead (Expressions.read (the_context this) locals) others more) where
+  abbrev exact : IntTy → ℤ
+  exact ty = with_more operator (of_two operator ty a b) more
+
+  abbrev CanTakeBoth : IntTy → Type 0
+  CanTakeBoth ty =
+      CanTake at aim tree h scope locals is_running target pair ty (exact ty) (overflows operator)
+
+  -- Code for operands of this type fills both fields.
+  abbrev FillsBoth : IntTy → Type 0
+  FillsBoth ty =
+      Expressions.read (the_context this) locals left ≡ some (int ty a)
+      → Expressions.read (the_context this) locals right ≡ some (int ty b)
+      → Gives operator ty a b more fields
+      → (can_hold : CanTakeBoth ty)
+      → Filled at aim tree h scope locals is_running target pair
+          (first_result (overflows operator) ty (exact ty))
+          (second_result (overflows operator) ty (exact ty)) can_hold to
+      → At aim tree h from s
+
+  run_word_wide : (ty : IntTy)
+      → WordWide this.plan scope.depth target operator (an_int ty) left right others at from to
+      → IsWordSized ty
+      → FillsBoth ty
+  run_word_wide ty code is_sized is_a is_b it can_hold rest =
+      let tests = overflows operator in
+      let tail = code.rest.rest.rest in
+      let is_short = word_width ty is_sized in
+      let still : (t : Core) → kept t ≡ kept s → Ready scope scope.bottom locals h.shared (kept t) =
+        λ _ keeps. subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps ready in
+      run_load_scalar at _ ready Rax left _ code.first is_a λ x has_a.
+        run_load_scalar at _ {s = set_register Rax x s} ready Rcx right _ code.rest.first is_b
+          λ _ has_b.
+            run_combine_two at _ operator ty a b code.rest.rest.first is_sized (has_a.0, has_b.0)
+              (has_a.1, has_b.1)
+              λ t keeps has_two.
+                run_add_more at aim tree h scope locals operator ty others more _ _ _ t tail.first
+                  (still t keeps) are_more it.are_addends has_two
+                  λ u again has_all.
+                    run_second_result at _ tests ty (exact ty) tail.rest.first is_sized has_all
+                      (λ does_test. omega only (
+                        it.is_small (2 ^ 64 - 1) does_test (short_magnitude ty a is_short has_a.0,
+                          short_magnitude ty b is_short has_b.0, omega only)))
+                      λ v last is_first is_second.
+                        run_fill_from_pair at aim tree h scope locals is_running target pair _ _
+                          can_hold _ to v _ _ tail.rest.rest (still v (last ∙ again ∙ keeps))
+                          (spells_first at aim tree h scope locals is_running target pair ty
+                            (exact ty) tests can_hold _ _ is_first (int_size ty is_sized))
+                          (spells_second_word at aim tree h scope locals is_running target pair ty
+                            (exact ty) tests can_hold _ is_sized is_second)
+                          rest
+
+  run_long_wide : (signed : Bool)
+      → LongWide this.plan scope.depth target operator signed left right others at from to
+      → FillsBoth (long signed)
+  run_long_wide signed code is_a is_b it can_hold rest =
+      let ty = long signed in
+      let tests = overflows operator in
+      let later = exact_depth scope.depth (arithmetic_of operator) in
+      let last = depth_past later others in
+      run_exact_long at _ ready signed operator left right a b code.first is_a is_b
+        λ depth t is_place depths now has_two.
+          let tail =
+            subst
+              (λ place.
+                (AddMoreWords this.plan later operator place others
+                    ▹ FillField this.plan target 0 place Bits64 2
+                    ▹ FillSecond this.plan tests last target place signed)
+                  at code.middle to)
+              is_place code.rest in
+          run_add_more_words at aim tree h scope locals operator signed depth depths.0 others more _
+            later _ _ t tail.first now are_more it.are_addends depths.1 has_two
+            λ u still has_all.
+              run_fill_from_four at aim tree h scope locals is_running target pair _ _ can_hold
+                (exact ty) depth depths.0 _ to last u tests signed tail.rest
+                (omega only (depths, deeper_bound depth 32, past_is_deeper later others)) still
+                has_all
+                (spells_first at aim tree h scope locals is_running target pair ty (exact ty) tests
+                  can_hold _ 16 (long_low_half signed (exact ty)) (long_size signed))
+                (spells_second_long at aim tree h scope locals is_running target pair signed
+                  (exact ty) tests can_hold
+                  λ does_test. omega only (
+                    it.is_small (2 ^ 128 - 1) does_test
+                      (long_magnitude signed a (operand_fits ready.frame left ty a is_a),
+                        long_magnitude signed b (operand_fits ready.frame right ty b is_b),
+                        omega only)))
+                rest
+
+  run_wide_fields : (ty : IntTy)
+      → WideFields this.plan scope.depth target operator left right others at from to
+      → FillsBoth ty
+  run_wide_fields ty code is_a =
+      let repr = operand_repr this.plan left in
+      by_choice (is_long this.plan.shapes repr) _ _ at from to code
+        (λ is own.
+          let signed = is_signed_long this.plan.shapes repr in
+          let is_ty : ty ≡ long signed = cc only (long_operand ready.frame left _ is_a is).1 in
+          subst⁻¹ FillsBoth is_ty (run_long_wide signed own) is_a)
+        λ _ own.
+          let (is_sized, is_kind) = scalar_of_int ty a _ (
+            subst (λ it. HasRepr this it (int ty a)) own.fact
+              (repr_of_operand ready.frame left _ is_a)) in
+          run_word_wide ty
+            (subst⁻¹
+              (λ kind.
+                WordWide this.plan scope.depth target operator kind left right others at from to)
+              is_kind own.code)
+            is_sized is_a
+
+pub wide_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (operator : WideOp) (pair : Ty) (operands : List Operand)
+    → WideCode this.plan scope.depth target operator operands at from to
+    → Performs aim scope from to (assign target (intrinsic (Intrinsic.wide operator pair) operands))
+wide_performs at {this} aim scope from to target operator pair operands code locals h s rest budget
+      ready continues =
+    along (bind_assoc _ _ rest) (
+      if_found next (traverse reading operands)
+        (intrinsic_action (the_context this) (Intrinsic.wide operator pair))
+        λ values found.
+          if_found next (bind (concrete (the_context this) pair) (as_struct (the_context this))) _
+            λ ty _. if_found next (wide_values operator values) _ λ fields has_fields.
+              giving next (aggregate ty 0 (to_values fields)) (
+                on_values ty fields operands values code (are_read reading operands values found)
+                  has_fields))
+  where
+    next : Value → Computation
+    next value =
+        finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+    reading : Operand → Option Value
+    reading = Expressions.read (the_context this) locals
+
+    on_values : (ty : Concrete) (fields : List Value) (sources : List Operand) (values : List Value)
+        → WideCode this.plan scope.depth target operator sources at from to
+        → AreRead reading sources values
+        → wide_values operator values ≡ some fields
+        → At aim (next (aggregate ty 0 (to_values fields))) h from s
+    on_values ty fields (left ∷ right ∷ others) (int own a ∷ second ∷ more) own_code are found =
+        let (b, is_b, has_fields) = bind_found (as_integer own second) _ found in
+        let it = gives_of operator own a b more fields has_fields in
+        subst (λ those. At aim (next (aggregate ty 0 (to_values those))) h from s) it.has_fields
+          (finishing locals target _ rest λ can_hold.
+            run_wide_fields at aim _ h scope locals budget.0 target ty operator left right others a
+              b more fields from _ s ready are.1.1 own own_code.first are.0
+              (are.1.0 ∙ ap some (integer_found own second b is_b)) it can_hold
+              (run_finish at aim _ h scope locals budget.0 target ty _ _ can_hold _ to own_code.rest
+                (continues _ h)))
+    on_values _ _ (_ ∷ _ ∷ _) _ _ _ found = absurd (cc only found)
+    on_values _ _ _ _ never _ _ = absurd never

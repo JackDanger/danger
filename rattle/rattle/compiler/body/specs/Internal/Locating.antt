@@ -1,0 +1,114 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Structure`, in two parts: what `Checking` gives, and what it leaves.
+
+from Prim.Native.Nat use ℕ
+from Rattle.body.specs.Erasure use LangItems, is_slice
+from Rattle.body.specs.Internal.Structuring use AreHeld, HasDrops
+from Rattle.body.specs.Layouts use is_laid_out
+from Rattle.body.specs.Structure use
+    IsCallee, IsErased, IsOperand, IsReadable, IsStored, IsWritable, ShowsLang, holds_slice,
+    is_in_memory, is_indexed, is_number
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.specs.Typing use OfPlace, entry_of, head_of
+from Rattle.body.types use
+    function-Declaration as Declaration, function-Home as Home, function-Node as Node,
+    place-Entry as Entry, place-Place as Place, statement-Rvalue as Rvalue,
+    statement-Statement as Statement
+from Rattle.types.specs.Checks.Kinds use World, named_in
+from Rattle.types.specs.Checks.Settled use FitsFamilies, IsSettled
+from Rattle.types.types use lang-LangItem as LangItem, table-Ty as Ty
+from RattleGenerated.Prelude use ⊤
+from RattleLemmas.Options use IsSome
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use IsTrue
+from std.Bool use Bool, false, true
+from std.Option use Option, some as Some
+from std.Path use ◌≡◌
+
+mod _ (world : World) (lang : LangItem → Option ℕ) (it : Function) where
+  -- ## Places, flags and `await`s
+
+  abbrev pub FindsValue : Rvalue → Type 0
+  FindsValue (Rvalue.Read place) = IsReadable world lang it place
+  FindsValue (Rvalue.Take place) = IsReadable world lang it place
+  FindsValue (Rvalue.Borrow _ place) = IsStored world lang it place
+  FindsValue (Rvalue.Address place) = IsStored world lang it place
+  FindsValue (Rvalue.VariantOf place) = IsWritable world lang it place
+  FindsValue (Rvalue.Reborrow place) = IsWritable world lang it place
+  FindsValue _ = ⊤
+
+  abbrev pub FindsPlace : (may_await : Bool) → Statement → Type 0
+  FindsPlace _ (Statement.Assign _ value) = FindsValue value
+  FindsPlace _ (Statement.Write place _) = IsWritable world lang it place
+  FindsPlace _ (Statement.Replace place _ _) = IsStored world lang it place
+  FindsPlace _ (Statement.Drop place _) = IsStored world lang it place
+  FindsPlace _ (Statement.Switch place _ _) =
+      OfPlace world it place
+        λ ty. is_number (head_of world it ty) ≡ false → IsWritable world lang it place
+  FindsPlace may_await (Statement.Await its _) =
+      IsTrue may_await × IsTrue (is_in_memory world lang it its.future)
+  FindsPlace _ _ = ⊤
+
+  pub record IsLocated (may_await : Bool) : Type 0 where
+    pub flags : All (λ place. is_indexed world lang it place ≡ false) it.tables.flagged
+    pub statements : All (λ (node : Node). FindsPlace may_await node.statement) it.tables.nodes
+
+  -- ## The rest
+
+  abbrev pub ValueHasTerms : Rvalue → Type 0
+  ValueHasTerms (Rvalue.Operand a) = IsOperand world lang it a
+  ValueHasTerms (Rvalue.ConstValue ty) = IsErased world lang it ty
+  ValueHasTerms (Rvalue.Unary _ a) = IsOperand world lang it a
+  ValueHasTerms (Rvalue.Binary _ a b) = IsOperand world lang it a × IsOperand world lang it b
+  ValueHasTerms (Rvalue.Cast a) = IsOperand world lang it a
+  ValueHasTerms (Rvalue.Repeat a _) = IsOperand world lang it a
+  ValueHasTerms (Rvalue.ToSlice a count) = IsOperand world lang it a × IsErased world lang it count
+  ValueHasTerms (Rvalue.ToTable witness _) = IsErased world lang it witness
+  ValueHasTerms _ = ⊤
+
+  abbrev pub HasTerms : Statement → Type 0
+  HasTerms (Statement.Assign _ value) = ValueHasTerms value
+  HasTerms (Statement.Write _ value) = IsOperand world lang it value
+  HasTerms (Statement.Replace _ value witness) =
+      IsOperand world lang it value × ShowsLang world lang it LangItem.Drop 1 witness
+  HasTerms (Statement.Drop _ witness) = ShowsLang world lang it LangItem.Drop 1 witness
+  HasTerms (Statement.Branch condition _ _) = IsOperand world lang it condition
+  HasTerms (Statement.Return value) = IsOperand world lang it value
+  HasTerms (Statement.Await its _) = ShowsLang world lang it LangItem.Future 2 its.witness
+  HasTerms _ = ⊤
+
+  pub record IsErasable (may_await : Bool) : Type 0 where
+    pub settled : IsSettled world it.table it.generics (lang LangItem.Drop)
+    pub families : FitsFamilies world it.table it.generics false
+    pub drops : HasDrops world lang it
+    pub result : IsErased world lang it it.result
+    pub values : All (λ (entry : Entry). IsErased world lang it entry.ty) it.tables.places.entries
+    pub operands : All (IsOperand world lang it) it.tables.operands
+    pub callees : All (IsCallee world lang it) it.tables.callees
+    pub homes :
+        All
+          (λ (its : Declaration). its.home ≡ Home.InFrame → IsTrue may_await)
+          it.tables.declarations
+    pub statements : All (λ (node : Node). HasTerms node.statement) it.tables.nodes
+    pub layouts :
+        All (λ (node : Node). IsTrue (is_laid_out world lang it node.statement)) it.tables.nodes
+
+  -- What the typed body's table calls a slice is one here too.
+  abbrev pub KeepsSlices : LangItems → Types.Table → (number : Ty → Types.Ty) → Type 0
+  KeepsSlices known table number =
+      (place : Place) (entry : Entry)
+      → entry_of world it place ≡ Some entry
+      → IsTrue (is_slice known table (number entry.ty))
+      → IsTrue (holds_slice world lang it place)
+
+-- What `Checking` leaves of `IsPlanned`.
+pub record IsFramed (world : World) (lang : LangItem → Option ℕ) (it : Coroutine) : Type 0 where
+  pub function : IsErasable world lang it.function true
+  pub frame : IsSome (named_in (head_of world it.function it.frame))
+  pub poll : IsErased world lang it.function it.poll
+  pub shared : All (λ slot. IsErased world lang it.function slot.0) it.shared
+  pub fields : AreHeld world lang it

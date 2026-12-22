@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mid's operations on floats, where processors differ, and the two steps of a carry chain, which
+-- take three words as a fused product does. A result that MIR fixes is `RattleIeee`'s, and φ
+-- chooses any other.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.machine.specs.Floats use unary
+from Rattle.machine.specs.Sizes use format
+from Rattle.mid.types use FloatOp, ThreeOp
+from Rattle.wide_run.specs.Run use Floats, least_quiet
+from RattleIeee.Arithmetic use add, div, mul, mul_add, sub
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+from RattleIeee.Convert use to_signed
+from RattleIeee.Float use Float, Format, canonical_nan, inf, is_nan
+from RattleIntegers.Integer use pos
+from RattleLemmas.Integers use leb_by_signs
+from RattleLemmas.Widths use Width, bits, of_bool, of_ℤ, sign_place, w64, width_of
+from RattleLemmas.Words use truncate, wrapping_add, wrapping_sub
+from native.Bool use leb, ltb
+from std.Bool use cond, false, ◌&&◌, ◌||◌
+
+abbrev pub operation : FloatOp → Format → Float → Float → Float
+operation FloatOp.Add = add
+operation FloatOp.Sub = sub
+operation FloatOp.Mul = mul
+operation FloatOp.Div = div
+operation (FloatOp.Of u) = λ f x y. unary u f y
+
+-- what stands as the first operand: an operation on one float reads the second alone
+abbrev pub first : FloatOp → ℕ → ℕ → ℕ
+first FloatOp.Add a b = a
+first FloatOp.Sub a b = a
+first FloatOp.Mul a b = a
+first FloatOp.Div a b = a
+first (FloatOp.Of u) a b = b
+
+-- the second operand as the choice of a NaN sees it: 0 unless it is a NaN, and itself in an
+-- operation on one float
+abbrev pub second : FloatOp → Format → ℕ → ℕ
+second FloatOp.Add f b = cond (nan_bits f b) b 0
+second FloatOp.Sub f b = cond (nan_bits f b) b 0
+second FloatOp.Mul f b = cond (nan_bits f b) b 0
+second FloatOp.Div f b = cond (nan_bits f b) b 0
+second (FloatOp.Of u) f b = b
+
+-- n, if it is the pattern of a quiet NaN, and else some quiet NaN
+abbrev pub as_nan : Format → ℕ → ℕ
+as_nan f n =
+    cond (leb (least_quiet f) (n % top f) && ltb n (2 ^ bits (width_of f))) n (least_quiet f)
+
+unfoldable pub arith : Floats → FloatOp → Format → ℕ → ℕ → ℕ
+arith φ op f a b =
+    let r = operation op f (of_bits f a) (of_bits f b) in
+    cond (is_nan r) (as_nan f (φ.nan f (first op a b) (second op f b))) (to_bits f r)
+
+unfoldable pub fused : Floats → Format → ℕ → ℕ → ℕ → ℕ
+fused φ f a b c =
+    let r = mul_add f (of_bits f a) (of_bits f b) (of_bits f c) in
+    cond (is_nan r) (as_nan f (φ.nan3 f a b c)) (to_bits f r)
+
+-- what a step of a carry chain adds or takes: a word and the low bit of another
+abbrev pub chained : ℕ → ℕ → ℕ
+chained b c = truncate w64 b + c % 2
+
+unfoldable pub three : Floats → ThreeOp → ℕ → ℕ → ℕ → ℕ
+three φ (ThreeOp.Fma f) a b c =
+    let w = width_of (format f) in fused φ (format f) (truncate w a) (truncate w b) (truncate w c)
+three φ (ThreeOp.Sum less) a b c =
+    cond less (wrapping_sub w64 (truncate w64 a) (chained b c))
+      (wrapping_add w64 (truncate w64 a) (chained b c))
+three φ (ThreeOp.Carry less) a b c =
+    of_bool
+      (cond less (ltb (truncate w64 a) (chained b c)) (leb (2 ^ 64) (truncate w64 a + chained b c)))
+three φ (ThreeOp.Divide rest) a b c =
+    let whole = truncate w64 a * 2 ^ 64 + truncate w64 b in
+    cond rest (whole % truncate w64 c) (whole / truncate w64 c)
+
+-- what the choice of an integer sees of a float that has none: whether it is a NaN
+abbrev pub beyond : Format → Float → ℕ
+beyond f x = to_bits f (cond (is_nan x) canonical_nan (inf false))
+
+-- toward zero; the signed minimum below the range, and φ's choice above it or at a NaN
+unfoldable pub to_int : Floats → Format → Width → ℕ → ℕ
+to_int φ f w a =
+    let x = of_bits f a in
+    cond (is_nan x || leb_by_signs (pos (2 ^ sign_place w)) (to_signed (suc (sign_place w)) x))
+      (truncate w (φ.above f w (beyond f x))) (of_ℤ w (to_signed (sign_place w) x))

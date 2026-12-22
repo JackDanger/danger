@@ -1,0 +1,236 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+#[cfg(panic = "abort")]
+mod object;
+
+#[cfg(panic = "abort")]
+pub use object::{MutexGuardDyn, RefMutex};
+
+use core::ops::{Deref, DerefMut};
+use crate::fmt::{self, Debug, Display, Formatter};
+use crate::sync;
+use super::{LockResult, TryLockError, TryLockResult};
+
+#[cfg(panic = "unwind")]
+use core::sync::atomic::AtomicBool;
+#[cfg(panic = "unwind")]
+use core::sync::atomic::Ordering::Relaxed;
+#[cfg(panic = "unwind")]
+use super::{PoisonError, errors::Poison};
+
+#[cfg(panic = "abort")]
+#[derive(Drop)]
+#[tail_ref_form(RefMutex)]
+pub struct Mutex<T>(sync::Mutex<T>);
+
+/// In an unwind program a guard dropped by a panic's cleanup poisons it, as Rust's does. A
+/// `Mutex<dyn Trait>` has no form here.
+#[cfg(panic = "unwind")]
+#[derive(Drop)]
+pub struct Mutex<T> {
+    poisoned: AtomicBool,
+    inner: sync::Mutex<T>,
+}
+
+#[cfg(panic = "abort")]
+impl<T> Mutex<T> {
+    pub const fn new(value: T) -> Mutex<T> {
+        Mutex(sync::Mutex::new(value))
+    }
+
+    #[partial]
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        Ok(MutexGuard { mutex: self, held: self.0.lock() })
+    }
+
+    #[partial]
+    pub(super) fn relock(&self) -> MutexGuard<'_, T> {
+        MutexGuard { mutex: self, held: self.0.relock() }
+    }
+
+    #[partial]
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Ok(held) => Ok(MutexGuard { mutex: self, held }),
+            Err(_) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        Ok(self.0.get_mut())
+    }
+
+    pub fn into_inner(self) -> LockResult<T> {
+        Ok(self.0.into_inner())
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    pub fn clear_poison(&self) {}
+}
+
+#[cfg(panic = "unwind")]
+impl<T> Mutex<T> {
+    pub const fn new(value: T) -> Mutex<T> {
+        Mutex { poisoned: AtomicBool::new(false), inner: sync::Mutex::new(value) }
+    }
+
+    #[partial]
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        self.guarded(self.inner.lock())
+    }
+
+    #[partial]
+    pub(super) fn relock(&self) -> MutexGuard<'_, T> {
+        MutexGuard { mutex: self, poison: Poison::of(&self.poisoned), held: self.inner.relock() }
+    }
+
+    /// After a `Condvar` wait, as `lock`: `Err` if the mutex is poisoned.
+    #[partial]
+    pub(super) fn relock_checked(&self) -> LockResult<MutexGuard<'_, T>> {
+        self.guarded(self.inner.relock())
+    }
+
+    #[partial]
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+        match self.inner.try_lock() {
+            Ok(held) => match self.guarded(held) {
+                Ok(guard) => Ok(guard),
+                Err(error) => Err(TryLockError::Poisoned(error)),
+            },
+            Err(_) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        let poisoned = self.is_poisoned();
+        let value = self.inner.get_mut();
+        if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+    }
+
+    pub fn into_inner(self) -> LockResult<T> {
+        let Mutex { poisoned, inner } = self;
+        let value = inner.into_inner();
+        if poisoned.load(Relaxed) { Err(PoisonError::new(value)) } else { Ok(value) }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Relaxed)
+    }
+
+    pub fn clear_poison(&self) {
+        self.poisoned.store(false, Relaxed);
+    }
+
+    #[partial]
+    fn guarded<'a>(&'a self, held: sync::MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+        let guard = MutexGuard { mutex: self, poison: Poison::of(&self.poisoned), held };
+        if self.is_poisoned() { Err(PoisonError::new(guard)) } else { Ok(guard) }
+    }
+}
+
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Mutex<T> {
+        Mutex::new(T::default())
+    }
+}
+
+impl<T> From<T> for Mutex<T> {
+    fn from(value: T) -> Mutex<T> {
+        Mutex::new(value)
+    }
+}
+
+#[cfg(panic = "abort")]
+impl<T: Debug> Debug for Mutex<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut fields = f.debug_struct("Mutex");
+        match self.0.try_lock() {
+            Ok(value) => fields.field("data", &value),
+            Err(_) => fields.field("data", &"<locked>"),
+        };
+        fields.field("poisoned", &false).finish_non_exhaustive()
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Debug> Debug for Mutex<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut fields = f.debug_struct("Mutex");
+        match self.inner.try_lock() {
+            Ok(value) => fields.field("data", &value),
+            Err(_) => fields.field("data", &"<locked>"),
+        };
+        fields.field("poisoned", &self.is_poisoned()).finish_non_exhaustive()
+    }
+}
+
+// ---- The guard
+
+#[cfg(panic = "abort")]
+#[derive(Drop)]
+#[dyn_form(MutexGuardDyn)]
+pub struct MutexGuard<'a, T> {
+    mutex: &'a Mutex<T>,
+    held: sync::MutexGuard<'a, T>,
+}
+
+/// `poison` is dropped before `held`, so the flag is set before the lock is released.
+#[cfg(panic = "unwind")]
+#[derive(Drop)]
+pub struct MutexGuard<'a, T> {
+    mutex: &'a Mutex<T>,
+    poison: Poison<'a>,
+    held: sync::MutexGuard<'a, T>,
+}
+
+#[cfg(panic = "abort")]
+impl<'a, T> MutexGuard<'a, T> {
+    /// Unlocks the mutex, and returns it.
+    pub(super) fn release(this: MutexGuard<'a, T>) -> &'a Mutex<T> {
+        let MutexGuard { mutex, held: _held } = this;
+        mutex
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<'a, T> MutexGuard<'a, T> {
+    /// Unlocks the mutex, and returns it.
+    pub(super) fn release(this: MutexGuard<'a, T>) -> &'a Mutex<T> {
+        let MutexGuard { mutex, poison: _poison, held: _held } = this;
+        mutex
+    }
+}
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &*self.held
+    }
+}
+
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut *self.held
+    }
+}
+
+impl<T: Debug> Debug for MutexGuard<'_, T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        T::fmt(&**self, f)
+    }
+}
+
+impl<T: Display> Display for MutexGuard<'_, T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        T::fmt(&**self, f)
+    }
+}

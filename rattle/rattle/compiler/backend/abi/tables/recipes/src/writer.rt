@@ -1,0 +1,340 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns a recipe's data into bytes and relocations.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.object.specs.Code use AreInside, width };
+ghost {
+  from Rattle.recipes.specs.Fitting use
+    AreListed, AreLoose, FitFrom, FitsAt, FollowFrom, IfPlain, IsBody, IsFrameAfter, IsKnown,
+    IsListed, MayEmit, units_in
+};
+ghost { from Rattle.recipes.specs.Loops use Repeats };
+ghost {
+  from Rattle.recipes.specs.Writing use
+    Emits, EmitsNumber, IsAt, IsWrittenAs, Output, Resolves, ResolvesOperand, ResolvesPlain,
+    ResolvesScalar, Writes, WritesPlain, code_of, no_output, target_of, with_bytes, with_distance,
+    with_field, with_reference
+};
+ghost { from Rattle.recipes.types use data-Datum as Datum };
+ghost { from Rattle.table_linking.specs.Codes use symbol_for };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleTables.Table use globals };
+
+use crate::Error;
+use crate::data::{Datum, Operand, Reference};
+use crate::few::with_room;
+use crate::format::{ARGUMENT, CONSTANT, FIRST_CONSTANT, REGISTER, SLOT};
+use crate::frame::{Frame, find};
+use base::ItemId;
+use limits::{MAX_OFFSET, MAX_RECIPE_UNIT};
+use object::{Code, Field, Relocation, Symbol};
+use std::marker::Model;
+
+#[derive(Drop)]
+pub struct Written {
+    pub code: Code,
+    /// What its distances lead to, with repeats.
+    pub references: Vec<Reference>,
+    /// How many slots a plain function has.
+    pub globals: usize,
+}
+
+/// A datum whose number is known.
+#[derive(Clone, Copy)]
+pub enum Raw {
+    Number(u128),
+    Word(u128),
+    Distance(Reference),
+    /// The position that comes next.
+    At(u128),
+}
+
+pub fn write(
+    head: &[Datum],
+    body: &[Datum],
+    globals: usize,
+    scratch: &mut Frame,
+) -> Result<Written, Error>
+    requires { AreLoose head.now × 0 < units_in head.now × IsBody body.now }
+    ensures { IfOk result (IsWrittenAs head.now body.now globals) }
+{
+    if head.len() > MAX_OFFSET as usize || body.len() > MAX_OFFSET as usize {
+        return Err(Error::TooLarge);
+    }
+    scratch.fit(head, body);
+    write_in(scratch, head, body, globals)
+}
+
+fn write_in(frame: &Frame, head: &[Datum], body: &[Datum], globals: usize) -> Result<Written, Error>
+    requires data { AreLoose head.now × 0 < units_in head.now × FitFrom 0 0 body.now }
+    requires frame { IsFrameAfter (units_in head.now) frame.now }
+    requires listed {
+        AreListed frame.now.plain head.now × AreListed frame.now.plain body.now
+    }
+    ensures { IfOk result (IsWrittenAs head.now body.now globals) }
+{
+    let mut writer = Writer::new(frame.byte_count(), frame.distances);
+
+    writer.write_all(frame, head)?;
+    writer.write_all(frame, frame.padding.as_slice())?;
+    writer.write_plain(frame.plain.as_slice())?;
+    writer.write_all(frame, body)?;
+    Ok(writer.finish(globals))
+}
+
+#[derive(Drop)]
+struct Writer {
+    bytes: Vec<u8>,
+    relocations: Vec<Relocation<Symbol>>,
+    references: Vec<Reference>,
+    ghost invariant: {
+        AreInside relocations (length bytes)
+    },
+}
+
+impl Model for Writer {
+    ghost Value = { Output };
+
+    ghost Writer = {
+        λ bytes relocations references. record {
+          bytes = bytes;
+          relocations = relocations;
+          references = references;
+        }
+    };
+}
+
+impl Writer {
+    /// With exact sizes, nothing has to grow or shrink.
+    fn new(size: usize, distances: usize) -> Writer
+        ensures { result ≡ no_output }
+    {
+        Writer {
+            bytes: with_room(size),
+            relocations: with_room(distances.saturating_mul(2)),
+            references: with_room(distances),
+        }
+    }
+
+    fn size(&self) -> usize
+        ensures { result ≡ length self.now.bytes }
+    {
+        self.bytes.len()
+    }
+
+    fn finish(self, globals: usize) -> Written
+        ensures code { result.code ≡ code_of self }
+        ensures references { result.references ≡ self.references }
+        ensures globals { result.globals ≡ globals }
+    {
+        let Writer {
+            bytes,
+            relocations,
+            references,
+        } = self;
+        Written {
+            code: Code::new(bytes, relocations),
+            references,
+            globals,
+        }
+    }
+
+    fn write_all(&mut self, frame: &Frame, items: &[Datum]) -> Result<(), Error>
+        requires fit {
+            (position : ℕ) × IsAt self.old position × FitFrom frame.now.base position items.now
+        }
+        requires listed { AreListed frame.now.plain items.now }
+        ensures {
+            OnOk result
+              (Repeats (Writes frame.now.base frame.now.plain) self.old items.now self.new)
+        }
+    {
+        for item in items {
+            self.write_one(frame, *item)?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_one(&mut self, frame: &Frame, datum: Datum) -> Result<(), Error>
+        requires fit {
+            (position : ℕ) × IsAt self.old position × FitsAt frame.now.base position datum
+        }
+        requires listed { IfPlain (IsListed frame.now.plain) datum }
+        ensures {
+            OnOk result (Writes frame.now.base frame.now.plain self.old datum self.new)
+        }
+    {
+        let raw = resolve(frame, datum);
+        self.emit(raw)
+    }
+
+    fn write_plain(&mut self, items: &[(ItemId, u64)]) -> Result<(), Error>
+        requires { (position : ℕ) × IsAt self.old position × FollowFrom position items.now }
+        ensures { OnOk result (Repeats WritesPlain self.old items.now self.new) }
+    {
+        for item in items {
+            self.write_one_plain(*item)?;
+        }
+        Ok(())
+    }
+
+    fn write_one_plain(&mut self, plain: (ItemId, u64)) -> Result<(), Error>
+        requires { IsAt self.old (plain.1 * 4) }
+        ensures { OnOk result (WritesPlain self.old plain self.new) }
+    {
+        self.emit(Raw::Distance(Reference::Named(plain.0)))
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, raw: Raw) -> Result<(), Error>
+        requires { MayEmit self.old raw }
+        ensures { OnOk result (Emits self.old raw self.new) }
+    {
+        match raw {
+            Raw::Number(n) => self.emit_unit(n),
+            Raw::Word(n) => self.emit_word(n),
+            Raw::Distance(to) => self.emit_distance(to),
+            Raw::At(_) => Ok(()),
+        }
+    }
+
+    #[inline(always)]
+    fn emit_unit(&mut self, n: u128) -> Result<(), Error>
+        ensures { OnOk result (EmitsNumber 2 self.old n self.new) }
+    {
+        if n > MAX_RECIPE_UNIT as u128 {
+            return Err(Error::TooLarge);
+        }
+        let unit = n as u16;
+        self.push_byte((unit % 256) as u8);
+        self.push_byte((unit / 256) as u8);
+        Ok(())
+    }
+
+    fn emit_word(&mut self, n: u128) -> Result<(), Error>
+        ensures { OnOk result (EmitsNumber 8 self.old n self.new) }
+    {
+        if n > u64::MAX as u128 {
+            return Err(Error::TooLarge);
+        }
+        self.push_bytes(&(n as u64).to_le_bytes());
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, byte: u8)
+        ensures { self.new ≡ with_bytes self.old [ byte ] }
+    {
+        self.bytes.push(byte);
+    }
+
+    fn push_bytes(&mut self, more: &[u8])
+        ensures { self.new ≡ with_bytes self.old more.now }
+    {
+        self.bytes.extend_from_slice(more);
+    }
+
+    fn emit_distance(&mut self, to: Reference) -> Result<(), Error>
+        ensures { OnOk result (self.new ≡ with_distance self.old to) }
+    {
+        let symbol = to.symbol();
+        self.emit_field(Field::WordLow, symbol)?;
+        self.emit_field(Field::WordHigh, symbol)?;
+
+        self.push_reference(to);
+        Ok(())
+    }
+
+    fn push_reference(&mut self, to: Reference)
+        ensures { self.new ≡ with_reference self.old to }
+    {
+        self.references.push(to);
+    }
+
+    fn emit_field(&mut self, field: Field, symbol: Symbol) -> Result<(), Error>
+        requires { width field ≡ 4 }
+        ensures { OnOk result (self.new ≡ with_field self.old field symbol) }
+    {
+        if self.size() > MAX_OFFSET as usize {
+            return Err(Error::TooLarge);
+        }
+        self.push_field(field, symbol);
+        Ok(())
+    }
+
+    fn push_field(&mut self, field: Field, symbol: Symbol)
+        requires { length self.old.bytes ≤ MAX_OFFSET × (width field ≡ 4) }
+        ensures { self.new ≡ with_field self.old field symbol }
+    {
+        self.relocations
+            .push(Relocation::new(self.bytes.len() as u32, field, symbol));
+        self.bytes.extend_from_slice(&[0, 0, 0, 0]);
+    }
+}
+
+impl Reference {
+    pub fn symbol(self) -> Symbol
+        ensures { result ≡ symbol_for (target_of self) }
+    {
+        match self {
+            Reference::Named(id) => Symbol::Recipe(id),
+            Reference::Impl(id) => Symbol::Recipe(id),
+            Reference::Function(id) => Symbol::Recipe(id),
+            Reference::Thunk(id) => Symbol::Thunk(id),
+            Reference::Descriptor(id) => Symbol::Descriptors(id),
+            Reference::Static(id) => Symbol::Static(id),
+        }
+    }
+}
+
+#[inline(always)]
+fn resolve(frame: &Frame, datum: Datum) -> Raw
+    requires fit { (position : ℕ) × FitsAt frame.now.base position datum }
+    requires listed { IfPlain (IsListed frame.now.plain) datum }
+    ensures { Resolves frame.now.base frame.now.plain datum result }
+{
+    let base = frame.base as u128;
+    match datum {
+        Datum::Number(n) => Raw::Number(n as u128),
+        Datum::Operand(operand) => resolve_operand(frame, operand),
+        Datum::Distance(to) => Raw::Distance(to),
+        Datum::Position(place) => Raw::Number(base + place as u128),
+        Datum::Mark(place) => Raw::At(base + place as u128),
+        Datum::Word(n) => Raw::Word(n as u128),
+        Datum::Back(place) => Raw::Word(2 * (base + place as u128)),
+    }
+}
+
+#[inline(always)]
+fn resolve_operand(frame: &Frame, operand: Operand) -> Raw
+    requires { IsKnown operand × IfPlain (IsListed frame.now.plain) (Datum.Operand operand) }
+    ensures { ResolvesOperand frame.now.plain operand result }
+{
+    match operand {
+        Operand::Argument(index) => Raw::Number(4 * index as u128 + ARGUMENT as u128),
+        Operand::Slot(index) => Raw::Number(4 * index as u128 + SLOT as u128),
+        Operand::Register(index) => Raw::Number(4 * index as u128 + REGISTER as u128),
+        Operand::Scalar(index) => resolve_scalar(index),
+        Operand::Plain(id) => resolve_plain(frame, id),
+    }
+}
+
+#[inline(always)]
+fn resolve_scalar(index: u16) -> Raw
+    requires { index < 18 }
+    ensures { ResolvesScalar index result }
+{
+    Raw::Number(4 * index as u128 + CONSTANT as u128)
+}
+
+fn resolve_plain(frame: &Frame, id: ItemId) -> Raw
+    requires { IsListed frame.now.plain id }
+    ensures { ResolvesPlain frame.now.plain id result }
+{
+    let plain = frame.plain.as_slice();
+    let found = plain[find(plain, id).unwrap()];
+    Raw::Number(4 * (FIRST_CONSTANT as u128 + found.1 as u128) + CONSTANT as u128)
+}

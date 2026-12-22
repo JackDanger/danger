@@ -1,0 +1,309 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The iterators over a `VecDeque`.
+
+use super::VecDeque;
+use super::ring::{self, position};
+use crate::fmt::{self, Debug, Formatter};
+use core::iter::FusedIterator;
+use core::marker::Model;
+use core::ops::{Range, RangeBounds};
+use core::slice;
+
+/// It has the elements before the end of the buffer, and then those that wrapped around.
+/// A contract sees the elements that are left.
+#[derive_where(Drop)]
+pub struct Iter<'a, T> {
+    front: slice::Iter<'a, T>,
+    back: slice::Iter<'a, T>,
+
+    ghost fits: { length front + length back < 2 ^ usize_bits },
+}
+
+impl<'a, T> Model for Iter<'a, T> {
+    ghost Value = { List T };
+    ghost Iter = { λ front back. front ++ back };
+}
+
+pub struct IterMut<'a, T> {
+    front: slice::IterMut<'a, T>,
+    back: slice::IterMut<'a, T>,
+    len: usize,
+}
+
+impl<'a, T> Model for IterMut<'a, T> {
+    ghost Value = { specs.iter.Lending T };
+    ghost IterMut = {
+        λ front back len. record {
+            rest = record { old = front.rest.old ++ back.rest.old; new = front.rest.new ++ back.rest.new };
+            len = len;
+        }
+    };
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for IterMut<'a, T> {
+    ghost dropped = { λ it. Lift {0, m} (it.rest.new ≡ it.rest.old) };
+
+    #[inline]
+    fn drop(&mut self);
+}
+
+#[derive(Clone)]
+pub struct IntoIter<T> {
+    queue: VecDeque<T>,
+}
+
+impl<T> Model for IntoIter<T> {
+    ghost Value = { List T };
+    ghost IntoIter = { λ queue. queue };
+}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for IntoIter<T> {
+    ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if { specs.vec.All self (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+        };
+}
+
+impl<T> VecDeque<T> {
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, T>
+        ensures value { result ≡ self.now }
+        ensures fits { length result < 2 ^ 64 }
+    {
+        let ((front, back), _len) = (self.as_slices(), self.len());
+        Iter { front: front.iter(), back: back.iter() }
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> IterMut<'_, T>
+        ensures value { specs.iter.LendsAll self result }
+        ensures fits { result.len < 2 ^ 64 }
+    {
+        let len = self.len();
+        let (front, back) = self.as_mut_slices();
+        IterMut { front: front.iter_mut(), back: back.iter_mut(), len }
+    }
+
+    /// It panics unless the range fits.
+    pub fn range<R: RangeBounds<usize> + Drop>(&self, range: R) -> Iter<'_, T>
+        ensures value {
+            specs.bound.Picks (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.now)
+                λ start end. result ≡ specs.slice.between self.now start end
+        }
+        panics_only_if {
+            specs.bound.Misses (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.now)
+                (λ _ _. ⊤)
+            ⊎ R-RangeBounds.start_bound-allows this-call (record { now = range }) panic
+            ⊎ R-RangeBounds.end_bound-allows this-call (record { now = range }) panic
+            ⊎ R-Drop.drop-allows this-call range panic
+        }
+    {
+        let Range { start, end } = slice::range(range, ..self.len);
+        let first = position(self.slots.capacity(), self.head, start);
+        let (front, back) = ring::halves(self.slots.as_slice(), first, end - start);
+        Iter { front: front.iter(), back: back.iter() }
+    }
+
+    pub fn range_mut<R: RangeBounds<usize> + Drop>(&mut self, range: R) -> IterMut<'_, T>
+        ensures value {
+            specs.bound.Picks (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.old)
+                λ start end. specs.slice.LendsBetween self start end result.rest
+        }
+        ensures counted { specs.iter.IsCounted result }
+        panics_only_if {
+            specs.bound.Misses (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.old)
+                (λ _ _. ⊤)
+            ⊎ R-RangeBounds.start_bound-allows this-call (record { now = range }) panic
+            ⊎ R-RangeBounds.end_bound-allows this-call (record { now = range }) panic
+            ⊎ R-Drop.drop-allows this-call range panic
+        }
+    {
+        let Range { start, end } = slice::range(range, ..self.len);
+        let first = position(self.slots.capacity(), self.head, start);
+        let (front, back) = ring::halves_mut(self.slots.as_mut_slice(), first, end - start);
+        IterMut { front: front.iter_mut(), back: back.iter_mut(), len: end - start }
+    }
+}
+
+impl<T> Clone for Iter<'_, T> {
+    ghost is_clone = { specs.clone.Equal };
+
+    fn clone(&self) -> Self {
+        Iter { front: self.front.clone(), back: self.back.clone() }
+    }
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstRef };
+    ghost remaining = { specs.remaining.from_first λ it. it.now };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a T> {
+        match self.front.next() {
+            Some(item) => Some(item),
+            None => self.back.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.front.as_slice().len() + self.back.as_slice().len();
+        (len, Some(len))
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLastRef };
+    ghost remaining_back = { specs.remaining.from_last λ it. it.now };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a T> {
+        match self.back.next_back() {
+            Some(item) => Some(item),
+            None => self.front.next_back(),
+        }
+    }
+}
+
+impl<T> ExactSizeIterator for Iter<'_, T> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.front.as_slice().len() + self.back.as_slice().len()
+    }
+}
+
+impl<T> FusedIterator for Iter<'_, T> {}
+
+impl<T: Debug> Debug for Iter<'_, T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Iter").field(&self.front.as_slice()).field(&self.back.as_slice()).finish()
+    }
+}
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = &'a mut T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstMut };
+    ghost remaining = { specs.remaining.lent_from_first };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut T> {
+        let item = match self.front.next() {
+            Some(item) => item,
+            None => self.back.next()?,
+        };
+        self.len = self.len.wrapping_sub(1);
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len;
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLastMut };
+    ghost remaining_back = { specs.remaining.lent_from_last };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a mut T> {
+        let item = match self.back.next_back() {
+            Some(item) => item,
+            None => self.front.next_back()?,
+        };
+        self.len = self.len.wrapping_sub(1);
+        Some(item)
+    }
+}
+
+impl<T> ExactSizeIterator for IterMut<'_, T> {
+    ghost len_gives = { λ it len. len ≡ it.len };
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<T> FusedIterator for IterMut<'_, T> {}
+
+impl<T> IntoIter<T> {
+    #[inline]
+    pub(super) fn new(queue: VecDeque<T>) -> IntoIter<T>
+        ensures { result ≡ queue }
+    {
+        IntoIter { queue }
+    }
+}
+
+impl<T: Debug> Debug for IterMut<'_, T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IterMut").field(&self.front.as_slice()).field(&self.back.as_slice()).finish()
+    }
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        self.queue.pop_front()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.queue.len();
+        (len, Some(len))
+    }
+
+    fn count(self) -> usize
+    where
+        Self: Drop,
+    {
+        self.len()
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLast };
+    ghost remaining_back = { specs.remaining.from_last λ it. it };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        self.queue.pop_back()
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+impl<T> FusedIterator for IntoIter<T> {}
+
+impl<T: Debug> Debug for IntoIter<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.queue).finish()
+    }
+}

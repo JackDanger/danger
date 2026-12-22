@@ -1,0 +1,228 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a search finds is listed.
+
+from Prim.Native.Nat use ℕ
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
+from Rattle.object.types use symbol-Symbol as Symbol
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Proofs.Quantifiers use
+    Contains-append_left, Contains-append_right, Contains-cons, Contains-head
+from RattleLemmas.Quantifiers use Contains
+from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
+from RattleMini.Linker.Directory use
+    Batch, Batches, Entries, Entry, Hints, batch, batches_before, compare_items, compare_symbols,
+    entries_before, entries_of, entry, entry_for, hash, is_listed, look_up, no_entries, places,
+    same_item, same_symbol, search, search_all, search_entries, sections_for, split
+from RattleMini.Symbols use symbol_at
+from RattleMiniProof.Link.Entries use all_entries, entries_in
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+decided :
+    {A : Type 0} (it : Dec A) → (elim it as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true → A
+decided (yes holds) _ = holds
+decided (no _) never = absurd (cc only never)
+
+decides :
+    {A : Type 0} (it : Dec A) → A → (elim it as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true
+decides (yes _) _ = refl
+decides (no fails) holds = absurd (fails holds)
+
+pub same_item-eq : (a b : Item) → same_item a b ≡ true → a ≡ b
+unfolding same_item
+same_item-eq a b = decided (compare_items a b)
+
+pub same_symbol-eq : (a b : Symbol) → same_symbol a b ≡ true → a ≡ b
+unfolding same_symbol
+same_symbol-eq a b = decided (compare_symbols a b)
+
+pub same_symbol_of_eq : (a b : Symbol) → a ≡ b → same_symbol a b ≡ true
+unfolding same_symbol
+same_symbol_of_eq a b = decides (compare_symbols a b)
+
+keeps_entry : (tree : Entries) (rest : List Entry) (it : Entry)
+    → Contains rest it
+    → Contains (entries_before tree rest) it
+keeps_entry no_entries _ _ listed = listed
+keeps_entry (entry left _ here right) rest it listed =
+    keeps_entry left _ it (Contains-cons here _ it (keeps_entry right rest it listed))
+
+keeps_batch : (tree : Batches) (rest : List Batch) (it : Entry)
+    → Contains (flat_map entries_of rest) it
+    → Contains (flat_map entries_of (batches_before tree rest)) it
+keeps_batch (batch here) _ it listed = Contains-append_right (entries_of here) _ it listed
+keeps_batch (split left _ _ right) rest it listed =
+    keeps_batch left _ it (keeps_batch right rest it listed)
+
+mod _ (by : (key offset : ℕ) → ℕ) (wanted : ℕ) where
+  finds_entry : (tree : Entries) (rest : List Entry) (it : Entry)
+      → search_entries by wanted tree ≡ some it
+      → Contains (entries_before tree rest) it
+  finds_entry no_entries _ _ = λ never. absurd (cc only never)
+  finds_entry (entry left key here right) rest it =
+      by_tests (finds_entry left _ it) (finds_entry right rest it) (ltb wanted (by key here.offset))
+        (eqb wanted (by key here.offset))
+    where
+      by_tests :
+          (search_entries by wanted left ≡ some it
+            → Contains (entries_before left (here ∷ entries_before right rest)) it)
+          → (search_entries by wanted right ≡ some it → Contains (entries_before right rest) it)
+          → (below same : Bool)
+          → (elim below as (λ _. Option Entry) [
+            | true ↦ search_entries by wanted left
+            | false ↦ elim same as (λ _. Option Entry) [
+              | true ↦ some here
+              | false ↦ search_entries by wanted right
+            ]
+          ])
+            ≡ some it
+          → Contains (entries_before left (here ∷ entries_before right rest)) it
+      by_tests on_left _ true _ found = on_left found
+      by_tests _ _ false true found = keeps_entry left _ it (
+          subst (Contains (here ∷ entries_before right rest)) (some-injective here it found)
+            (Contains-head here _))
+      by_tests _ on_right false false found =
+          keeps_entry left _ it (Contains-cons here _ it (on_right found))
+
+  finds_batch : (tree : Batches) (rest : List Batch) (it : Entry)
+      → search by wanted tree ≡ some it
+      → Contains (flat_map entries_of (batches_before tree rest)) it
+  finds_batch (batch here) _ it = λ found.
+      Contains-append_left (entries_of here) _ it (finds_entry (here.entries tt) [] it found)
+  finds_batch (split left key offset right) rest it =
+      by_test (finds_batch left _ it) (finds_batch right rest it) (ltb wanted (by key offset))
+    where
+      by_test :
+          (search by wanted left ≡ some it
+            → Contains (flat_map entries_of (batches_before left (batches_before right rest))) it)
+          → (search by wanted right ≡ some it
+              → Contains (flat_map entries_of (batches_before right rest)) it)
+          → (below : Bool)
+          → (elim below as (λ _. Option Entry) [
+            | true ↦ search by wanted left
+            | false ↦ search by wanted right
+          ])
+            ≡ some it
+          → Contains (flat_map entries_of (batches_before left (batches_before right rest))) it
+      by_test on_left _ true found = on_left found
+      by_test _ on_right false found = keeps_batch left _ it (on_right found)
+
+  mod _ (whole : List Entry) where
+    abbrev AreCovered : List Batches → Type 0
+    AreCovered [] = Unit
+    AreCovered (first ∷ rest) =
+        ((it : Entry)
+          → Contains (flat_map entries_of (batches_before first [])) it
+          → Contains whole it)
+        × AreCovered rest
+
+    finds_any : (trees : List Batches) (it : Entry)
+        → AreCovered trees
+        → search_all by wanted trees ≡ some it
+        → Contains whole it
+    finds_any [] _ _ = λ never. absurd (cc only never)
+    finds_any (first ∷ rest) it covered =
+        by_result (finds_any rest it covered.1) (search by wanted first) refl
+      where
+        by_result :
+            (search_all by wanted rest ≡ some it → Contains whole it)
+            → (result : Option Entry) → search by wanted first ≡ result
+            → (elim result as (λ _. Option Entry) [
+              | some found ↦ some found
+              | none ↦ search_all by wanted rest
+            ])
+              ≡ some it
+            → Contains whole it
+        by_result _ (some found) is_found same =
+            subst (Contains whole) (some-injective found it same)
+              (covered.0 found (finds_batch first [] found is_found))
+        by_result later none _ found = later found
+
+mod _ (hints : Hints) where
+  abbrev Covers : List Entry → Type 0
+  Covers part = (it : Entry) → Contains part it → Contains (all_entries hints) it
+
+  covers :
+      Covers (entries_in hints Rodata)
+      × Covers (entries_in hints Text)
+      × Covers (entries_in hints Data)
+      × Covers (entries_in hints Bss)
+      × Covers (entries_in hints ThreadLocals)
+  covers =
+      let past = λ (xs ys : List Entry) (it : Entry). Contains-append_right xs ys it in
+      let here = λ (xs ys : List Entry) (it : Entry). Contains-append_left xs ys it in
+      let a = entries_in hints Rodata in
+      let b = entries_in hints Text in
+      let c = entries_in hints Data in
+      let d = entries_in hints Bss in
+      (λ it listed. here a _ it listed, λ it listed. past a _ it (here b _ it listed),
+        λ it listed. past a _ it (past b _ it (here c _ it listed)),
+        λ it listed. past a _ it (past b _ it (past c _ it (here d _ it listed))),
+        λ it listed. past a _ it (past b _ it (past c _ it (past d _ it listed))))
+
+  sections_are_covered : (item : Item)
+      → AreCovered (λ key _. key) (hash item) (all_entries hints) (sections_for hints item)
+  sections_are_covered (function_item _) = (covers.1, tt)
+  sections_are_covered (local_item _) = (covers.4, tt)
+  sections_are_covered (routine_item _) = (covers.1, (covers.3, tt))
+  sections_are_covered _ = (covers.2, (covers.0, (covers.3, tt)))
+
+  looked_up : (item : Item) (it : Entry)
+      → look_up hints item ≡ some it
+      → Contains (all_entries hints) it × (it.item ≡ item)
+  unfolding look_up
+  looked_up item it found =
+      let (other, is_other, same) =
+        bind_found (search_all (λ key _. key) (hash item) (sections_for hints item)) _ found in
+      let (passes, is_it) = only_if_found (same_item other.item item) other same in
+      subst (λ (at : Entry). Contains (all_entries hints) at × (at.item ≡ item)) is_it
+        (finds_any _ _ _ _ other (sections_are_covered item) is_other,
+          same_item-eq other.item item passes)
+
+  pub placed_is_listed : (item : Item) (offset : ℕ)
+      → places hints item ≡ some offset
+      → Contains (all_entries hints) (record { item = item; offset = offset })
+  unfolding places
+  placed_is_listed item offset placed =
+      let (it, found, same) = bind_found (look_up hints item) _ placed in
+      let (listed, is_item) = looked_up item it found in
+      let is_offset = some-injective it.offset offset same in
+      subst (Contains (all_entries hints)) (λ i. record { item = is_item i; offset = is_offset i })
+        listed
+
+  entry_is_listed : (symbol : Symbol) (it : Entry)
+      → entry_for hints symbol ≡ some it
+      → Contains (all_entries hints) it
+  entry_is_listed (Symbol.Function _) it = finds_any _ _ _ [ hints.text ] it (covers.1, tt)
+  entry_is_listed (Symbol.Descriptors _) it =
+      finds_any _ _ _ [ hints.variables, hints.rodata ] it (covers.2, (covers.0, tt))
+  entry_is_listed (Symbol.Recipe _) it =
+      finds_any _ _ _ [ hints.variables, hints.rodata ] it (covers.2, (covers.0, tt))
+  entry_is_listed (Symbol.Static id) it = λ found. (looked_up (static_item id) it found).0
+  entry_is_listed (Symbol.ThreadLocal id) it = λ found. (looked_up (local_item id) it found).0
+  entry_is_listed (Symbol.Runtime name) it = λ found. (looked_up (routine_item name) it found).0
+  entry_is_listed _ _ = λ never. absurd (cc only never)
+
+  pub listed_has_entry : (symbol : Symbol)
+      → is_listed hints symbol ≡ true
+      → (it : Entry) × Contains (all_entries hints) it × (symbol_at it.item it.offset ≡ symbol)
+  unfolding is_listed
+  listed_has_entry symbol = by_result (entry_for hints symbol) refl
+    where
+      by_result : (result : Option Entry)
+          → entry_for hints symbol ≡ result
+          → (elim result as (λ _. Bool) [
+            | some it ↦ same_symbol (symbol_at it.item it.offset) symbol
+            | none ↦ false
+          ])
+            ≡ true
+          → (it : Entry) × Contains (all_entries hints) it × (symbol_at it.item it.offset ≡ symbol)
+      by_result (some it) found same =
+          (it, entry_is_listed symbol it found, same_symbol-eq _ symbol same)
+      by_result none _ never = absurd (cc only never)

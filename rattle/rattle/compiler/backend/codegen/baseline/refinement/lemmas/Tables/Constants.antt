@@ -1,0 +1,319 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading a witness's constant.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use assume_valid, symbol_is_low, use_memory
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register, wrap
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use Read
+from Rattle.x64_refinement.specs.Internal.Frame use above
+from Rattle.x64_refinement.specs.Internal.Generic use FindConstant, finding_constant
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, PublicIn, along, assuming, at_fault, go, no_reserves,
+    passed, the_context, the_declarations, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Changes use Performs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Addresses use
+    is_some_real, static_found, static_is_possible
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use at_root
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Ready, Scope, bounds, in_range_of, kept, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    finishing, place_has_room, place_is_own, read_is_housed, run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Accesses use after_load
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use holds_of_decode
+from Rattle.x64_refinement.specs.Lemmas.Places.Loads use mirs_are_clear, mirs_avoid_local
+from Rattle.x64_refinement.specs.Lemmas.Places.Moving use run_read_at
+from Rattle.x64_refinement.specs.Lemmas.Tables.Arguments use
+    IsFoundOrAborts, as_vtable, run_table_of
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use same_declarations, seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    IsRunning, allows_nothing, can_call_from, rsp_is_below, seeing, serve, served_ready
+from Rattle.x64_refinement.specs.Lemmas.Tables.Rvalues use is_word_for
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_load_slot
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_of_represents, value_size, word_bytes-load
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Context use concrete, gives, performs, type_layout, usize_value
+from RattleDenotation.Denotation use
+    Flow, aborting, finish_with, load_constant, normally, or_fault, run_action
+from RattleDenotation.Expressions use
+    Locals, impl_of, load_from, part_too_deep, read_generic, update
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use is_own
+from RattleFunction.Operations use IsOverflowing
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use is_inside
+from RattleLanguage.Layout use Layout, layout_of
+use RattleLanguage.MemoryOp as Mir
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    GenericArg, Local, TraitId, Ty, known, local_types, read_constant, type_overflow
+from RattleLanguage.Target use unsigned_word, x86_64
+from RattleLanguage.Types use Concrete, Declarations, lookup, witness_of
+from RattleLanguage.Value use Pointer, Value, int
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Memory, pointer_into
+use RattleTables.Prepared
+from RattleTables.Proofs.Lists use inspect, value_in
+from RattleTables.Queries use constant_query
+from RattleTables.Requests use constant_request
+from RattleTables.Stored use Tables
+from RattleTrees.Proofs.Tree use
+    bind_assoc, fault-bind, node-bind, pure-bind, root-node, trigger-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev assigning : {linked : Linked}
+    → Activation linked
+    → Locals
+    → Local
+    → (Flow → Computation)
+    → Value
+    → Computation
+assigning this locals target rest value =
+    finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+has_impl : (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    → is_some (constant_of declarations witness trait index) ≡ true
+    → is_some (impl_of declarations witness) ≡ true
+has_impl declarations (witness_of id _) _ _ exists =
+    ap is_some (bind_found (declarations.impls id) _ (value_in _ exists).1).1
+has_impl _ _ _ _ never = absurd (cc only never)
+
+usize_has_size : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (n : ℕ) → value_size declarations (int (unsigned_word declarations.target) (pos n)) ≡ 8
+usize_has_size declarations is_x86 n =
+    ap (λ target. value_size declarations (int (unsigned_word target) (pos n))) is_x86
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) (is_running : IsRunning this aim.frames)
+    (trait : TraitId) (index : ℕ) where
+  run_find_constant : (source : GenericArg)
+      → FindConstant this.plan source index at from to
+      → IsFoundOrAborts this tree locals source
+      → let IsFound : Concrete → Type 0 = λ witness.
+        (part_too_deep (the_context this) locals source ≡ false)
+        × (read_generic (the_context this) locals source ≡ some witness) in
+        ((witness : Concrete)
+          → IsFound witness
+          → is_some (constant_of (the_declarations this) witness trait index) ≡ true)
+        → ((witness : Concrete) (tables : Tables) (t : Core)
+            → IsFound witness
+            → Ready scope rsp locals (seeing tables h).shared (kept t)
+            → Prepared.IsConstant this.host.linking.executable tables.view
+                (t.register Rsi)
+                witness index
+            → At aim tree (seeing tables h) to t)
+        → At aim tree h from s
+  run_find_constant (known term) code mir _ rest =
+      let (witness, found) = value_in (lookup this.environment term) (mir.is_found refl) in
+      run_load_slot at to ready Rsi (constant_request term index) code λ n answers.
+        rest witness h.shared.tables (set_register Rsi n s) (refl, found) ready
+          (answers witness found)
+  run_find_constant source code mir exists rest = assuming λ well_formed _.
+      run_table_of at _ ready is_running source code.first.first mir
+        λ witness first same is_found it.
+          let first_ready = subst⁻¹ (Ready scope rsp locals h.shared) same ready in
+          let own =
+            as_vtable this h.shared.tables.view source (first.register Rax) witness refl
+              (has_impl (the_declarations this) witness trait index (exists witness is_found)) it in
+          go code.first.rest.first tt tt refl (
+            run_load_word at _ Rsi index code.first.rest.rest.code
+              (omega only code.first.rest.rest.fact)
+              (serve at _ (set_register Rsi index (set_register Rdi (first.register Rax) first))
+                (can_call_from h first_ready well_formed) false (constant_query witness trait)
+                finding_constant (λ _. none) code.rest.first refl is_running
+                (allows_nothing this tree h) (λ _ _ wrong. absurd (cc only wrong)) (own.is_vtable,
+                  ap (λ one. is_some (constant_of one witness trait index)) (same_declarations this)
+                    ∙ exists witness is_found)
+                λ tables t served answer. go code.rest.rest tt tt refl (
+                  rest witness tables (set_register Rsi (t.register Rax) t) is_found
+                    (served_ready served first_ready) answer)))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) {scope : Scope this}
+    {locals : Locals} (h : Heap) (from to : ℕ) (s : Core)
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (target : Local)
+    (code : Read this.plan target (above Rsi 0) at from to) (rest : Flow → Computation)
+    (continues : (changed : Locals) (after : Heap) (t : Core)
+      → Ready scope scope.bottom changed after.shared (kept t)
+      → At aim (rest (normally changed)) after to t) where
+  run_read_static : (pointer : Pointer) (ty : Concrete) (layout : Layout)
+      → PublicIn this h.shared pointer.provenance
+      → (s.register Rsi ≡ pointer.address) × pointer.address < 2 ^ 47
+      → layout_of (the_declarations this) ty ≡ some layout
+      → At aim
+          (run_action
+              (performs (on_memory (Mir.load pointer layout.size layout.align)) layout.decode)
+            >>= (assigning this locals target rest))
+          h from s
+  run_read_static pointer ty layout is_public is_at has_layout = assuming λ well_formed _.
+      after_load h s ready.frame well_formed pointer is_public layout.size layout.align
+        (assigning this locals target rest) layout.decode
+        λ loaded value touched decodes _ are_mirs can_read stands.
+          finishing locals target value rest λ can_hold.
+            let after = record h { touched = touched; reserves = no_reserves } in
+            let (holds, has_size) =
+              holds_of_decode (the_declarations this) this.host.is_linked.is_for_x86
+                (DescribedIn this h.shared.tables) h.shared.memory ty layout loaded value
+                (bytes_from (wrap pointer.address) s.bytes) has_layout decodes stands in
+            run_read_at at {h = after} to {s = s} ready target (above Rsi 0) value
+              (wrap pointer.address) layout.size code can_hold (inl refl, omega)
+              (omega only is_at, has_size) can_read
+              (mirs_are_clear ready.frame well_formed are_mirs,
+                omega only (
+                  mirs_avoid_local ready.frame well_formed are_mirs target value can_hold
+                    (read_is_housed code) has_size))
+              holds (continues (update locals target value) after)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) {scope : Scope this}
+    {locals : Locals} (h : Heap) (from to : ℕ) (s : Core)
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (target : Local)
+    (code : Read this.plan target (above Rsi 0) at from to) (rest : Flow → Computation)
+    (continues : (changed : Locals) (after : Heap) (t : Core)
+      → Ready scope scope.bottom changed after.shared (kept t)
+      → At aim (rest (normally changed)) after to t) where
+  run_read_held : (ty : Ty) (it : Held)
+      → Prepared.Holds this.host.linking.executable h.shared.tables.view (s.register Rsi) it
+      → At aim
+          (load_constant (the_context this) ty it >>= (assigning this locals target rest))
+          h from s
+  run_read_held _ (by_table n) is_filled =
+      let value = usize_value (the_context this) n in
+      along (pure-bind value (assigning this locals target rest)) (
+        finishing locals target value rest λ can_hold. seeing_cache λ cache. record {
+          from = assume_valid λ valid.
+              let address = s.register Rsi in
+              let is_apart =
+                this.host.has_table_runtime.is_off_stack _ s.bytes address n valid is_filled
+                  (omega only (bounds this, scope.places.is_ordered)) in
+              let (is_low, can_read, has_word) = cache.word address n is_filled in
+              let has_size : value_size (the_declarations this) value ≡ 8 =
+                usize_has_size (the_declarations this) this.host.is_linked.is_for_x86 n in
+              let start = (local_place scope target).start in
+              let order = rsp_is_below ready in
+              let is_on_stack = order.1 start (
+                place_is_own ready.frame target start (
+                  in_range_of (local_place scope target) start (
+                    omega only (has_size,
+                      (place_has_room ready.frame target value can_hold
+                        (read_is_housed code)).0)))) in
+              (run_read_at at {h = h} to {s = s} ready target (above Rsi 0) value address 8 code
+                can_hold (inl refl, omega) (omega only is_low, has_size) can_read
+                (omega only (is_apart, order.0, ready.has_rsp, bounds this),
+                  omega only (is_apart, is_on_stack, ready.has_rsp, bounds this))
+                (holds_moves (bytes_from address s.bytes)
+                  (holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+                    (DescribedIn this h.shared.tables) h.shared.memory n value
+                    (is_word_for this h.shared n n refl
+                      (cache.are_tables.words address n is_filled).0))
+                  λ i is_inside.
+                    omega only
+                      (ap (λ word. word_bytes word i) (sym has_word)
+                          ∙ word_bytes-load 8 address i s.bytes (omega only (is_inside, has_size)),
+                        valid.well_formed.has_bytes (address + i)))
+                (continues (update locals target value) h)).from;
+        })
+  run_read_held ty (by_static id) has_address = assuming λ well_formed _.
+      let next = assigning this locals target rest in
+      let loading =
+        λ (pointer : Pointer). run_action (load_from (the_context this) ty pointer) >>= next in
+      along (bind_assoc _ _ next ∙ trigger-bind _ loading) (
+        at_root _ (
+          use_memory (find_static id) _ this.site.callers refl tt tt
+            (λ _. static_is_possible id h.shared.memory)
+            λ _ answer memory gives.
+              let (own, it, has_block, is_static, same) =
+                static_found id h.shared.memory (answer, memory) gives in
+              let (is_really, is_placed) = well_formed.has_statics own it id has_block is_static in
+              let pointer = pointer_into own it.addresses.start in
+              let is_at = is_placed ∙ this.host.is_linked.static_address id in
+              let given = λ (found : Option Layout).
+                run_action (
+                  bind found λ layout.
+                    performs (on_memory (Mir.load pointer layout.size layout.align)) layout.decode)
+                >>= next in
+              (subst
+                (λ (pair : Pointer × Memory).
+                  At aim (loading pair.0) (record (passed h) { shared.memory = pair.1 }) from s)
+                same
+                (elim (inspect (type_layout (the_context this) ty)) [
+                  | inl missing ↦ along (ap given missing ∙ fault-bind next) at_fault
+                  | inr (layout, found) ↦
+                      let (concrete_type, _, has_layout) =
+                        bind_found (concrete (the_context this) ty) _ found in
+                      along (ap given found) (
+                        run_read_static at aim (passed h) from to s ready target code rest continues
+                          pointer concrete_type layout (ap is_some_real has_block ∙ is_really)
+                          (this.host.has_table_runtime.data_agree.has_statics id _ has_address
+                              ∙ sym is_at,
+                            omega only (is_at, symbol_is_low at.image (Symbol.Static id)))
+                          has_layout)
+                ])).from))
+
+pub read_constant_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (source : GenericArg) (trait : TraitId) (index : ℕ)
+    → (FindConstant this.plan source index ▹ Read this.plan target (above Rsi 0)) at from to
+    → Performs aim scope from to (read_constant target source trait index)
+read_constant_performs at {this} aim _ from to target source trait index code locals h s rest budget
+      ready continues =
+    let types = local_types this.plan.f in
+    let finish = finish_with (the_context this) types locals target in
+    let with_held = λ (it : Held). or_fault (get_elem? types target) >>= λ ty.
+    load_constant (the_context this) ty it >>= finish in
+    let with_witness = λ (witness : Concrete).
+      or_fault (constant_of (the_declarations this) witness trait index) >>= with_held in
+    let given = λ (deep : Bool) (found : Option Concrete).
+      (cond deep (aborting type_overflow) (or_fault found) >>= with_witness) >>= rest in
+    let found = read_generic (the_context this) locals source in
+    by_test (part_too_deep (the_context this) locals source)
+      (λ is_deep.
+        along
+          (ap (λ deep. given deep found) is_deep ∙ bind_assoc _ with_witness rest ∙ node-bind _ _)
+          (run_find_constant at _ ready budget.0 trait index source code.first
+            (record {
+              if_too_deep =
+                  λ _. subst⁻¹ (λ n. IsOverflowing (at_node n this.site.callers)) (root-node _) tt;
+              is_found = λ is_shallow. absurd (cc only (is_deep, is_shallow));
+            })
+            (λ _ is_found. absurd (cc only (is_deep, is_found.0)))
+            λ _ _ _ is_found _ _. absurd (cc only (is_deep, is_found.0))))
+      λ is_shallow.
+        along (ap (λ deep. given deep found) is_shallow ∙ bind_assoc _ with_witness rest) (
+          unless_fault found λ witness has_witness. along (bind_assoc _ with_held rest) (
+            unless_fault (constant_of (the_declarations this) witness trait index) λ it is_held.
+              along (bind_assoc _ _ rest) (
+                unless_fault (get_elem? types target) λ ty _.
+                  along (bind_assoc _ finish rest)
+                    let has_same = λ (own : Concrete) (is_own : found ≡ some own).
+                        ap (λ one. constant_of (the_declarations this) one trait index)
+                          (some-injective own witness (sym is_own ∙ has_witness))
+                        ∙ is_held in
+                      run_find_constant at _ ready budget.0 trait index source code.first
+                        (record {
+                          if_too_deep = λ is_deep. absurd (cc only (is_deep, is_shallow));
+                          is_found = λ _. ap is_some has_witness;
+                        })
+                        (λ own is_found. ap is_some (has_same own is_found.1))
+                        λ own tables t is_found now_ready is_constant.
+                          run_read_held at aim (seeing tables h) _ to t now_ready target code.rest
+                            rest continues ty it
+                            (is_constant trait it (
+                              ap (λ one. constant_of one own trait index) (same_declarations this)
+                              ∙ has_same own is_found.1)))))

@@ -1,0 +1,212 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Emptying the statics that nothing reaches. The first becomes a hole that keeps their room.
+
+mod check;
+mod room;
+
+ghost { from Rattle.mir.specs.Items use static_of };
+ghost { from Rattle.pruned.specs.Vacated use Vacates };
+ghost { from Rattle.pruning.specs.Shown use IsStatic, Writes, WritesAll };
+ghost { from Rattle.pruning.specs.Walk use is_gone };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLinuxInputs.Inputs use input_bounds_id, input_bytes_id, input_pointers_id };
+ghost { from RattlePruning.Vacated use zeros };
+
+use crate::emptying::check::all_used;
+use crate::emptying::is_used;
+use crate::names::{add_declaration, add_function};
+use crate::walk::{Item, Waiting, copy_declaration, copy_function, index, take_next};
+use base::ItemId;
+use codegen::{Named, Unit};
+use limits::{CompilationConfig, MAX_OFFSET};
+use mir::{
+    AllStatements, Body, Constant, ConstantBuf, Declaration, IntTy, PackedDeclaration,
+    PackedFunction, Rvalue, Statement, Static, Term, TermBuf, Ty, VectorOp,
+};
+use pool::Pool;
+use std::collections::HashMap;
+
+/// `None` if fewer than two statics would go, or one has no known size. What only they named is
+/// left for pruning.
+#[partial]
+#[never_panics]
+pub fn vacate(
+    units: &[Unit],
+    main: ItemId,
+    others: &[ItemId],
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Option<Vec<Unit>>
+    ensures { IfSome result (λ it. Vacates limits units.now main others.now it) }
+{
+    let mut waiting = index(units).ok()?;
+    let items = room::items_of(units, limits);
+    find_shown(&mut waiting, named_by_all(units, pool), main, others);
+
+    if !is_used(&waiting, main) || !all_used(&waiting, others) || !has_inputs(&waiting) {
+        return None;
+    }
+    if !check::units_show(&waiting, units, pool) || limits.max_type_depth() == 0 {
+        return None;
+    }
+    let hidden = room::measure(units, &waiting, &items)?;
+    if hidden.count < 2 || hidden.room > MAX_OFFSET as u64 {
+        return None;
+    }
+    write(units, &waiting, hidden.room)
+}
+
+/// `check` confirms what it finds.
+fn find_shown(
+    waiting: &mut Waiting<'_>,
+    mut named: HashMap<u64, Vec<ItemId>>,
+    main: ItemId,
+    others: &[ItemId],
+) {
+    let mut names = others.to_vec();
+    names.push(main);
+    for _ in 0..waiting.len() {
+        match take_next(waiting, &mut names) {
+            Some((id, Item::Function(_))) => {
+                names.append(&mut named.remove(&id.to_bits()).unwrap_or(Vec::new()));
+            }
+            Some((_, Item::Declaration(it))) => {
+                add_declaration(it.get(), &mut names);
+                check::add_statics(it.get(), &mut names);
+            }
+            None => break,
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+fn named_by_all(units: &[Unit], pool: &Pool) -> HashMap<u64, Vec<ItemId>> {
+    let mut all = HashMap::new();
+    for unit in units {
+        for (id, names) in pool.map(unit.functions(), |it: &Named<PackedFunction>| named_by(it)) {
+            all.insert(id.to_bits(), names);
+        }
+    }
+    all
+}
+
+fn named_by(named: &Named<PackedFunction>) -> (ItemId, Vec<ItemId>) {
+    let mut names = Vec::new();
+    add_function(named.item().get(), &mut names);
+    add_pointers(named.item().get().body, &mut names);
+    (named.id(), names)
+}
+
+fn add_pointers(body: Body<'_>, out: &mut Vec<ItemId>) {
+    for statement in AllStatements::new(body) {
+        match statement {
+            Statement::Assign(_, Rvalue::StaticPointer(id))
+            | Statement::Vector(_, VectorOp::EachLane(Rvalue::StaticPointer(id)))
+            | Statement::Vector(_, VectorOp::AllOnesIf(Rvalue::StaticPointer(id))) => out.push(id),
+            _ => {}
+        }
+    }
+}
+
+/// The statics that the loader adds.
+fn has_inputs(waiting: &Waiting<'_>) -> bool
+    ensures {
+        result ≡ true
+        → (is_gone waiting.now input_bytes_id ≡ true)
+          × (is_gone waiting.now input_pointers_id ≡ true)
+          × (is_gone waiting.now input_bounds_id ≡ true)
+    }
+{
+    is_used(waiting, ItemId::input_bytes())
+        && is_used(waiting, ItemId::input_pointers())
+        && is_used(waiting, ItemId::input_bounds())
+}
+
+fn write(units: &[Unit], waiting: &Waiting<'_>, room: u64) -> Option<Vec<Unit>>
+    ensures {
+        IfSome result
+          λ it. (after : Bool) × WritesAll (is_gone waiting.now) room false units.now it after
+    }
+{
+    let mut has_hole = false;
+    let mut written = Vec::with_capacity(units.len());
+    for unit in units {
+        let declarations = write_declarations(unit.declarations(), waiting, room, &mut has_hole)?;
+        written.push(Unit::new(copy_functions(unit.functions()), declarations));
+    }
+    Some(written)
+}
+
+fn copy_functions(items: &[Named<PackedFunction>]) -> Vec<Named<PackedFunction>>
+    ensures { result ≡ items.now }
+{
+    let mut copies = Vec::with_capacity(items.len());
+    for it in items {
+        copies.push(copy_function(it));
+    }
+    copies
+}
+
+fn write_declarations(
+    items: &[Named<PackedDeclaration>],
+    waiting: &Waiting<'_>,
+    room: u64,
+    has_hole: &mut bool,
+) -> Option<Vec<Named<PackedDeclaration>>>
+    ensures {
+        IfSome result
+          λ it. Writes (is_gone waiting.now) room has_hole.old items.now it has_hole.new
+    }
+{
+    let mut written = Vec::with_capacity(items.len());
+    for named in items {
+        written.push(write_item(named, waiting, room, has_hole)?);
+    }
+    Some(written)
+}
+
+fn write_item(
+    named: &Named<PackedDeclaration>,
+    waiting: &Waiting<'_>,
+    room: u64,
+    has_hole: &mut bool,
+) -> Option<Named<PackedDeclaration>>
+    ensures {
+        IfSome result
+          λ it. Writes (is_gone waiting.now) room has_hole.old [ named.now ] [ it ] has_hole.new
+    }
+{
+    let Declaration::Static(it) = named.item().get() else {
+        return Some(copy_declaration(named));
+    };
+    if is_used(waiting, it.id) {
+        return Some(copy_declaration(named));
+    }
+    let count = if *has_hole { 0 } else { room };
+    *has_hole = true;
+    let empty = zeros(it.id, count)?;
+    Some(Named::new(named.id(), named.name().clone(), empty))
+}
+
+fn zeros(id: ItemId, count: u64) -> Option<PackedDeclaration>
+    ensures { IfSome result (IsStatic (zeros id count)) }
+{
+    let byte = Ty::Int(IntTy::U8);
+    let mut terms = TermBuf::new();
+    terms.push(&Term::FixedArray(byte, count));
+    let mut element = ConstantBuf::new();
+    element.push(&Constant::Scalar(byte, 0));
+    let mut whole = ConstantBuf::new();
+    whole.push_repeat(Ty::Term(0), count, &mut element);
+
+    Some(PackedDeclaration::new(&Declaration::Static(Static {
+        id,
+        terms: terms.as_list(),
+        ty: Ty::Term(0),
+        initial: whole.as_constants().next()?,
+        writable: true,
+    })))
+}

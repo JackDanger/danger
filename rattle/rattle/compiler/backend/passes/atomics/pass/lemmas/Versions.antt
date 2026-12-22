@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function that stays as it is, and one that is rewritten.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Items use enter as mir-specs-Items-enter, function_of, written_function_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Entry as Entry-variants, ty-Ty as Ty
+from Rattle.one_thread.specs.Pass use arms_are_alone, is_alone, statement_is_alone
+from Rattle.plain_atomics.specs.Rewriting use IsPlainVersion, are_small
+from RattleDenotation.Coroutine use
+    append, entries, first_of, from_label, inside, inside_arms, or_abort
+from RattleLanguage.Options use all, bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Statement, local_types, ◌⨾◌
+from RattleMirOptimizer.Operands use with_body
+from RattleOneThread.Plain use
+    PlainArms, PlainBody, PlainFunction, PlainStatement, in_arm, in_block, in_cond, in_loop,
+    in_otherwise, in_storage, in_switch, in_witness, is_bool, is_integer, keeping, made_plain,
+    no_statements, staying
+from native.Bool use eqb
+from native.List use length, length-append, length-map
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, map, map-append, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+left : (a b : Bool) → a && b ≡ true → a ≡ true
+left _ _ both = grind_qf only both
+
+right : (a b : Bool) → a && b ≡ true → b ≡ true
+right _ _ both = grind_qf only both
+
+mutual
+  same_body : (body : Body) (types : List Mir.Ty)
+      → is_alone body ≡ true
+      → PlainBody (length types) types body body
+  same_body Mir.skip _ _ = no_statements
+  same_body (first ⨾ rest) types alone =
+      keeping (same_statement first types (left _ (is_alone rest) alone))
+        (same_body rest types (right (statement_is_alone first) _ alone))
+
+  same_statement : (it : Statement) (types : List Mir.Ty)
+      → statement_is_alone it ≡ true
+      → PlainStatement (length types) types it it
+  same_statement (Mir.assign _ (Mir.intrinsic Mir.spawn _)) _ never = absurd (false≢true never)
+  same_statement (Mir.with_storage _ _ body) types alone = in_storage (same_body body types alone)
+  same_statement (Mir.with_witness _ _ _ variables body) types alone = in_witness refl (
+      subst (λ n. PlainBody n (types ++ variables) body body) (length-append types variables)
+        (same_body body (types ++ variables) alone))
+  same_statement (Statement.cond _ a b) types alone =
+      in_cond (same_body a types (left _ (is_alone b) alone))
+        (same_body b types (right (is_alone a) _ alone))
+  same_statement (Mir.switch _ arms) types alone = in_switch (same_arms arms types alone)
+  same_statement (Mir.block body) types alone = in_block (same_body body types alone)
+  same_statement (Mir.loop body) types alone = in_loop (same_body body types alone)
+  same_statement _ _ _ = staying refl
+
+  same_arms : (arms : Arms) (types : List Mir.Ty)
+      → arms_are_alone arms ≡ true
+      → PlainArms (length types) types arms arms
+  same_arms (Mir.arm _ body rest) types alone =
+      in_arm (same_body body types (left _ (arms_are_alone rest) alone))
+        (same_arms rest types (right (is_alone body) _ alone))
+  same_arms (Mir.otherwise body) types alone = in_otherwise (same_body body types alone)
+
+alone-append : (a b : Body) → is_alone a ≡ true → is_alone b ≡ true → is_alone (append a b) ≡ true
+alone-append Mir.skip _ _ second = second
+alone-append (first ⨾ rest) b alone second =
+    let later = alone-append rest b (right (statement_is_alone first) _ alone) second in
+    let own = left _ (is_alone rest) alone in λ i. own i && later i
+
+abbrev IfAlone : Option Body → Type 0
+IfAlone (some body) = is_alone body ≡ true
+IfAlone none = Unit
+
+either : (a b : Option Body) → IfAlone a → IfAlone b → IfAlone (first_of a b)
+either (some _) _ first _ = first
+either none _ _ second = second
+
+around : (found : Option Body) (f : Body → Body)
+    → IfAlone found
+    → ((part : Body) → is_alone part ≡ true → is_alone (f part) ≡ true)
+    → IfAlone (bind found λ part. some (f part))
+around (some part) _ alone keeps = keeps part alone
+around none _ _ _ = tt
+
+mod _ (number : ℕ) where
+  mutual
+    alone_from : (body : Body) → is_alone body ≡ true → IfAlone (from_label number body)
+    alone_from Mir.skip _ = tt
+    alone_from (first ⨾ rest) alone =
+        let later = right (statement_is_alone first) _ alone in
+        either _ (from_label number rest)
+          (around (inside number first) (λ part. append part rest)
+            (alone_inside first (left _ (is_alone rest) alone))
+            λ part own. alone-append part rest own later)
+          (alone_from rest later)
+
+    alone_inside : (it : Statement) → statement_is_alone it ≡ true → IfAlone (inside number it)
+    alone_inside (Mir.label own) _ =
+        elim (eqb own number) as (λ test. IfAlone (RattleLanguage.Options.only_if test Mir.skip)) [
+          | true ↦ refl
+          | false ↦ tt
+        ]
+    alone_inside (Mir.block body) alone =
+        around (from_label number body) (λ part. Mir.block part ⨾ Mir.skip) (alone_from body alone)
+          λ _ own i. own i && true
+    alone_inside (Mir.loop body) alone =
+        around (from_label number body) (λ part. Mir.block part ⨾ Mir.loop body ⨾ Mir.skip)
+          (alone_from body alone) λ _ own i. own i && (alone i && true)
+    alone_inside (Statement.cond _ a b) alone =
+        either (from_label number a) (from_label number b)
+          (alone_from a (left _ (is_alone b) alone)) (alone_from b (right (is_alone a) _ alone))
+    alone_inside (Mir.switch _ arms) alone = alone_in_arms arms alone
+    alone_inside _ _ = tt
+
+    alone_in_arms : (arms : Arms) → arms_are_alone arms ≡ true → IfAlone (inside_arms number arms)
+    alone_in_arms (Mir.arm _ body rest) alone =
+        either (from_label number body) (inside_arms number rest)
+          (alone_from body (left _ (arms_are_alone rest) alone))
+          (alone_in_arms rest (right (is_alone body) _ alone))
+    alone_in_arms (Mir.otherwise body) alone = alone_from body alone
+
+or_aborting : (found : Option Body) → IfAlone found → is_alone (or_abort found) ≡ true
+or_aborting (some _) alone = alone
+or_aborting none _ = refl
+
+alone_entries :
+    (body : Body) (count : ℕ) → is_alone body ≡ true → arms_are_alone (entries body count) ≡ true
+alone_entries _ zero _ = refl
+alone_entries body (suc number) alone =
+    let later = alone_entries body number alone in
+    λ i. or_aborting (from_label number body) (alone_from number body alone) i && later i
+
+runs_alone : (entry : Entry) (f : Mir.Function)
+    → is_alone f.body ≡ true
+    → is_alone (mir-specs-Items-enter entry f).body ≡ true
+runs_alone Entry-variants.Start _ alone = alone
+runs_alone (Entry-variants.Resume _ _ count) f alone =
+    λ i. alone_entries f.body count alone i && true
+
+pub as_it_was : (it : Function) → is_alone (body_of it.body) ≡ true → IsPlainVersion it it
+as_it_was it alone =
+    let f = function_of it in
+    let types = local_types f in
+    record {
+      plain =
+          subst (λ more. PlainFunction (some f) (some (record f { variables = more })))
+            (append-nil f.variables)
+            (made_plain f [] f.body refl (
+              subst (λ all. PlainBody (length types) all f.body f.body) (sym (append-nil types))
+                (same_body f.body types (runs_alone it.entry (written_function_of it) alone))));
+    }
+
+pub small-append :
+    (a b : List Ty) → are_small a ≡ true → are_small b ≡ true → are_small (a ++ b) ≡ true
+small-append [] _ _ second = second
+small-append (first ∷ rest) b both second =
+    let test = is_integer (ty_of first) || is_bool (ty_of first) in
+    let later = small-append rest b (right test _ both) second in
+    let own = left test _ both in λ i. own i && later i
+
+pub rewritten : (old new : Function) (more : List Ty) (count : ℕ)
+    → old.entry ≡ Entry-variants.Start
+    → new ≡ record old {
+      variables = old.variables ++ more;
+      entry = Entry-variants.Start;
+      body = new.body;
+    }
+    → count ≡ length old.parameters + length old.variables
+    → are_small more ≡ true
+    → ((base : List Mir.Ty)
+        → length base ≡ count
+        → PlainBody count (base ++ map ty_of more) (body_of old.body) (body_of new.body))
+    → IsPlainVersion old new
+rewritten old new more count starts is counted small plain =
+    let f = written_function_of old in
+    let added = map ty_of more in
+    let body = body_of new.body in
+    let locals : length (local_types f) ≡ count = omega only (counted,
+      length-append f.parameters f.variables, length-map old.parameters ty_of,
+      length-map old.variables ty_of) in
+    let related =
+      subst (λ n. PlainBody n (local_types f ++ added) f.body body) (sym locals)
+        (plain (local_types f) locals) in
+    let was : function_of old ≡ f = ap (λ entry. mir-specs-Items-enter entry f) starts in
+    let becomes : function_of new ≡ with_body f added body =
+      ap function_of is
+      ∙ ap (λ variables. record f { variables = variables; body = body })
+          (map-append ty_of old.variables more) in
+    record {
+      plain =
+          coe 1 0 (i. PlainFunction (some (was i)) (some (becomes i)))
+            (made_plain f added body small related);
+    }

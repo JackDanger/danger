@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the check of register allocation establishes, after Rideau and Leroy, "Validating register
+-- allocation and spilling": there are equations for the start of each block, and one walk over the
+-- block before and after allocation needs no others.
+from Prim.Native.Nat use ℕ
+from Rattle.alloc_theory.specs.Alike use Alike, SameCond
+from Rattle.alloc_theory.specs.Names use
+    All, Demand, Names, Read, Side, both, reg, set, vreg, write, write_after, write_before, writes,
+    ◌⇒◌, ◌∈◌
+from Rattle.equation.types use Equation, Pair, Val
+from Rattle.ids.types use FnId
+from Rattle.machine.types use Reg
+from Rattle.wide_low.specs.Graph use Code, End, Graph, either, jcc, jmp, ret, table, trap
+from Rattle.wide_low.specs.Meaning use holds_bits, keeps
+from Rattle.wide_low.specs.Target use Scribbles, Sets, Target, Touches
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from RattleLemmas.Tests use Passes
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ---- locations, as calls see them
+abbrev pub virtual : {O C : Type 0} (τ : Target O C) → Loc → Bool
+virtual τ (Loc.Gpr r) = leb τ.first r.n
+virtual τ (Loc.Xmm x) = leb τ.first x.n
+virtual τ (Loc.In k) = false
+virtual τ (Loc.Out k) = false
+
+abbrev pub clobbered : {O C : Type 0} (τ : Target O C) → Loc → Bool
+clobbered τ (Loc.Gpr r) = not (keeps τ r.n)
+clobbered τ (Loc.Xmm x) = not (leb τ.first x.n)
+clobbered τ (Loc.In k) = false
+clobbered τ (Loc.Out k) = true
+
+-- where a word is for the function that passes it, and for the one that it is passed to
+abbrev pub sent : Where → Loc
+sent (gpr r) = reg r
+sent (vec x) = vreg x
+sent (stack k) = Loc.Out k
+
+abbrev pub received : Where → Loc
+received (gpr r) = reg r
+received (vec x) = vreg x
+received (stack k) = Loc.In k
+
+-- ---- instructions that allocation may add or drop
+pub data Free {O C : Type 0} (τ : Target O C) (s : Side) : Inst O → Side → Type 0 where
+  nop : Free τ s Inst.Nop s
+  move : (d p : Loc) → holds_bits d ≡ holds_bits p → Free τ s (Inst.Move d p) (set s d (s p))
+  constant : {a : O} (d : Reg) (c : ℕ)
+      → Sets τ a d c
+      → Free τ s (Inst.Op a) (set s (Loc.Gpr d) (some (Val.Const c)))
+
+abbrev pub with_before : Names → Side → Names
+with_before σ s = record { before = s; after = σ.after; locals = σ.locals }
+
+abbrev pub with_after : Names → Side → Names
+with_after σ s = record { before = σ.before; after = s; locals = σ.locals }
+
+-- the list names every location that a call clobbers, but for those of which nothing is known
+pub record Clobbers {O C : Type 0} (τ : Target O C) (σ : Names) (xs : List Loc) : Type 0 where
+  pub only : All (λ x. Passes (clobbered τ x)) xs
+  pub every :
+      (x : Loc) → Passes (clobbered τ x) → x ∈ xs ⊎ ((σ.before x ≡ none) × (σ.after x ≡ none))
+
+mod _ {O C : Type 0} (τ : Target O C) (π : ℕ → Places) (id : ℕ) (E : ℕ → List Equation)
+    (here : List Equation) where
+  -- ---- instructions that stand on both sides
+  pub data Paired (σ : Names) : Inst O → Inst O → Names → Type 0 where
+    op : {a b : O} (rs ws : List Pair)
+        → Alike τ a b rs ws
+        → All (Read here σ) rs
+        → Paired σ (Inst.Op a) (Inst.Op b) (writes σ ws)
+    havoc : (x l : Loc)
+        → holds_bits x ≡ holds_bits l
+        → Paired σ (Inst.Havoc x) (Inst.Havoc l) (write σ (x ⇒ l))
+    unused : {a : O} (x : Reg) (l : Loc)
+        → Touches τ a x
+        → Paired σ (Inst.Op a) (Inst.Havoc l) (write_after (write_before σ (Loc.Gpr x)) l)
+    address : (x l : Reg) (at : ℕ)
+        → Paired σ (Inst.Address x at) (Inst.Address l at) (write σ (Loc.Gpr x ⇒ Loc.Gpr l))
+    call : (g : FnId) (xs : List Loc)
+        → (π g.id).in_line ≡ false
+        → All (λ p. Read here σ (both (sent p))) (π g.id).params
+        → All (λ p. Passes (clobbered τ (received p))) (π g.id).results
+        → Clobbers τ σ xs
+        → Paired σ (Inst.Call g) (Inst.Call g) (writes σ (map both xs))
+    call_in_line : (g : FnId) (rs : List ℕ)
+        → (π g.id).in_line ≡ true
+        → All (λ p. Read here σ (both (sent p))) (π g.id).params
+        → (π g.id).results ≡ map gpr rs
+        → Paired σ (Inst.Call g) (Inst.Call g) (writes σ (map (λ r. both (reg r)) rs))
+
+  abbrev pub Edge : Names → ℕ → Type 0
+  Edge σ b = All (Demand here σ) (E b)
+
+  pub data Ends (σ : Names) : End C → End C → Type 0 where
+    jumps : (b : ℕ) → Edge σ b → Ends σ (jmp b) (jmp b)
+    branches : {c c' : C} (a b : ℕ) (rs : List Pair)
+        → SameCond τ rs c c'
+        → All (Read here σ) rs
+        → Edge σ a
+        → Edge σ b
+        → Ends σ (jcc c a b) (jcc c' a b)
+    branches₂ : {c c' d d' : C} (a b : ℕ) (rs ss : List Pair)
+        → SameCond τ rs c c'
+        → All (Read here σ) rs
+        → SameCond τ ss d d'
+        → All (Read here σ) ss
+        → Edge σ a
+        → Edge σ b
+        → Ends σ (either c d a b) (either c' d' a b)
+    switches : (i b t i' b' t' : ℕ) (ls : List ℕ)
+        → Read here σ (reg i ⇒ reg i')
+        → All (Edge (writes σ [ reg b ⇒ reg b', reg t ⇒ reg t' ])) ls
+        → Ends σ (table i b t ls) (table i' b' t' ls)
+    returns :
+        All (λ p. Read here σ (both (received p))) (π id).results
+        → All (λ r. Read here σ (both (reg r))) τ.saved
+        → Ends σ ret ret
+    traps : (e : End C) → Ends σ trap e
+
+  pub data Walk (e e' : End C) : Names → List (Inst O) → List (Inst O) → Type 0 where
+    drop : {σ : Names} {x : Inst O} {s : Side} {xs ls : List (Inst O)}
+        → Free τ σ.before x s
+        → Walk e e' (with_before σ s) xs ls
+        → Walk e e' σ (x ∷ xs) ls
+    add : {σ : Names} {l : Inst O} {s : Side} {xs ls : List (Inst O)}
+        → Free τ σ.after l s
+        → Walk e e' (with_after σ s) xs ls
+        → Walk e e' σ xs (l ∷ ls)
+    scribbles : {σ : Names} {a : O} {xs ls : List (Inst O)} (d : Reg)
+        → Scribbles τ a d
+        → Walk e e' (write_after σ (Loc.Gpr d)) xs ls
+        → Walk e e' σ xs (Inst.Op a ∷ ls)
+    pair : {σ τ : Names} {x l : Inst O} {xs ls : List (Inst O)}
+        → Paired σ x l τ
+        → Walk e e' τ xs ls
+        → Walk e e' σ (x ∷ xs) (l ∷ ls)
+    end : {σ : Names} → Ends σ e e' → Walk e e' σ [] []
+
+-- each location holds what it held at the start
+abbrev pub Blank : Side → Loc → Type 0
+Blank s x = (s x ≡ some (Val.Entry x)) ⊎ (s x ≡ none)
+
+pub record Block {O C : Type 0} (τ : Target O C) (π : ℕ → Places) (id : ℕ) (E : ℕ → List Equation)
+    (b : ℕ) (c c' : Code O C) : Type 0 where
+  pub start : Names
+  pub before : (x : Loc) → Blank start.before x
+  pub after : (l : Loc) → Blank start.after l
+  pub walk : Walk τ π id E (E b) c.1 c'.1 start c.0 c'.0
+
+-- A virtual register holds any number where a call starts, so it may as well hold what `pick`
+-- names: a constant, or what a location holds after allocation.
+abbrev pub Met : Side → Equation → Type 0
+Met pick (Equation.Same x l) = (pick x ≡ some (Val.Entry l)) × (holds_bits x ≡ holds_bits l)
+Met pick (Equation.BeforeIs x c) = pick x ≡ some (Val.Const c)
+Met pick (Equation.AfterIs l c) = ⊥
+
+pub record Entered {O C : Type 0} (τ : Target O C) (params : List Where) (first : List Equation)
+    : Type 0 where
+  pub real : All (λ p. Passes (not (virtual τ (received p)))) params
+  pub pick : Side
+  pub fixed : (x : Loc) → Passes (not (virtual τ x)) → Blank pick x
+  pub met : All (Met pick) first
+
+pub record Allocated {O C : Type 0} {τ : Target O C} (π : ℕ → Places) (G G' : Graph τ)
+    : Type 0 where
+  pub id : G'.id ≡ G.id
+  pub outgoing : G'.outgoing ≡ G.outgoing
+  pub area : G'.area ≡ G.area
+  pub equations : ℕ → List Equation
+  pub entered : Entered τ (π G.id).params (equations 0)
+  pub blocks : (b : ℕ) (c : Code O C)
+      → get_elem? G.blocks b ≡ some c
+      → (c' : Code O C) × (get_elem? G'.blocks b ≡ some c') × Block τ π G.id equations b c c'

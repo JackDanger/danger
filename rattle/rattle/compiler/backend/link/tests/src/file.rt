@@ -1,0 +1,281 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The parts of the executable that only tools read, and that the whole is deterministic.
+
+use crate::programs::{
+    define, jumps_to, link_on, link_sparse, object_of, points_into, returns, symbol,
+};
+use crate::reader::{load_alignment, number, range, section, section_header, section_name, string};
+use base::{ItemId, Name};
+use object::{Contents, Data, Declaration, Definition, Object, Rope, Run, Symbol};
+
+const BUILD_ID: usize = 1;
+
+const DYNAMIC: usize = 4;
+
+const SYMTAB: usize = 13;
+
+const STRTAB: usize = 14;
+
+/// An item of each kind. The one constant has this name and this byte.
+fn executable(name: &str, byte: u8) -> Vec<u8> {
+    let definitions = vec![
+        define("function", returns()),
+        define("trait", Contents::Zeroed(0, 1)),
+        define(
+            name,
+            Contents::Constant(Data::new(vec![byte], Vec::new(), 1))
+        ),
+        define("table", points_into(symbol("function"))),
+        define(
+            "aligned",
+            Contents::Variable(Data::new(vec![1, 2], Vec::new(), 64))
+        ),
+        define("arena", Contents::Zeroed(0x10000, 1)),
+        define("cache", Contents::Cache(8, 8)),
+        define("local", Contents::ThreadLocal(4, 4)),
+    ];
+    link_on(1, vec![object_of(definitions)]).expect("the program links")
+}
+
+/// Two objects that each fill several batches.
+fn large_executable(threads: usize) -> Vec<u8> {
+    let mut objects = Vec::new();
+    for prefix in ['a', 'b'] {
+        let mut definitions = Vec::new();
+        for i in 0..500u32 {
+            let (function, table) = (format!("{prefix}::f{i}"), format!("{prefix}::T{i}"));
+            definitions.push(define(&function, jumps_to(symbol(&table))));
+            definitions.push(define(&table, points_into(symbol(&function))));
+        }
+        objects.push(object_of(definitions));
+    }
+    link_on(threads, objects).expect("the program links")
+}
+
+#[test]
+fn the_number_of_threads_does_not_matter() {
+    assert!(large_executable(1) == large_executable(8));
+}
+
+/// The same 600 statics, in objects of this size.
+fn grouped_executable(size: u32) -> Vec<u8> {
+    let mut objects = Vec::new();
+    let mut definitions = Vec::new();
+
+    for i in 1..=600u32 {
+        let value = Data::new(vec![(i % 256) as u8; 200], Vec::new(), 1);
+        definitions.push(define(&format!("s{i}"), Contents::Variable(value)));
+
+        if i.checked_rem(size) == Some(0) {
+            objects.push(object_of(definitions));
+            definitions = Vec::new();
+        }
+    }
+    link_on(4, objects).expect("the program links")
+}
+
+#[test]
+fn the_grouping_of_definitions_does_not_matter() {
+    assert!(grouped_executable(600) == grouped_executable(25));
+}
+
+/// A constant and a variable, each of which has this many zeros after each of two bytes.
+fn with_zeros(zeros: usize, are_stored: bool) -> Vec<Object> {
+    let runs = vec![Run::new(vec![1], zeros), Run::new(vec![2], zeros)];
+    let mut bytes = Rope::from_runs(runs).expect("the length fits");
+    if are_stored {
+        bytes = Rope::from_vec(bytes.to_vec());
+    }
+
+    let value = Data::from_rope(bytes, Vec::new(), 64);
+    vec![object_of(vec![
+        define("first", points_into(symbol("first"))),
+        define("constant", Contents::Constant(value.clone())),
+        define("variable", Contents::Variable(value)),
+        define("last", points_into(symbol("first"))),
+    ])]
+}
+
+#[test]
+fn holes_change_only_the_build_id() {
+    for zeros in [0, 63, 64, 5000] {
+        let sparse = link_on(1, with_zeros(zeros, false)).expect("the program links");
+        let dense = link_on(1, with_zeros(zeros, true)).expect("the program links");
+        assert!(sparse.get(..0x1d8) == dense.get(..0x1d8));
+        assert!(sparse.get(0x1e0..) == dense.get(0x1e0..));
+    }
+}
+
+#[test]
+fn holes_take_no_memory() {
+    let file = link_sparse(1, with_zeros(1 << 37, false)).expect("the program links");
+    assert!(file.len() > 1 << 39);
+    assert!(file.runs().iter().all(|run| run.parts().0.len() <= 4096));
+}
+
+#[test]
+fn room_to_align_takes_no_memory() {
+    let value = Contents::Variable(Data::new(vec![1], Vec::new(), 1 << 38));
+    let file = link_sparse(1, vec![object_of(vec![define("far", value)])]).expect("it links");
+    assert!(file.len() > 1 << 38);
+    assert!(file.runs().iter().all(|run| run.parts().0.len() <= 4096));
+}
+
+const SECTIONS: &str = "
+.note.gnu.build-id  7 2    1c8    1c8     18 0 0    4  0
+.dynsym             b 2    1e0    1e0     18 5 1    8 18
+.hash               5 2    1f8    1f8     10 2 0    4  4
+.dynamic            6 2    208    208     a0 5 0    8 10
+.dynstr             3 2    2a8    2a8      1 0 0    1  0
+.rela.dyn           4 2   1000   1000     18 2 0    8 18
+.rodata             1 2   2000   2000     10 0 0 1000  0
+.text               1 6   3000   3000     20 0 0 1000  0
+.data               1 3   4000   4000     60 0 0 1000  0
+.bss                8 3   5000   5000  10000 0 0 1000  0
+.bss.tables         8 3  16000  16000     10 0 0 1000  0
+.bss.thread         8 3  17000  17000   1000 0 0 1000  0
+.symtab             2 0      0   5000     d8 e 1    8 18
+.strtab             3 0      0   50d8     3a 0 0    1  0
+.shstrtab           3 0      0   5112     88 0 0    1  0";
+
+/// The columns are the type, flags, address, offset, size, link, info, alignment and entry size.
+#[test]
+fn the_sections_are_as_listed() {
+    let file = executable("constant", 7);
+
+    let mut listing = String::new();
+    for index in 1..number(&file, 60, 2) {
+        listing.push_str(&format!("\n{:<18}", section_name(&file, index)));
+
+        let header = section_header(&file, index);
+        for (offset, size, width) in [
+            (4, 4, 2usize),
+            (8, 8, 1),
+            (16, 8, 6),
+            (24, 8, 6),
+            (32, 8, 6),
+            (40, 4, 1),
+            (44, 4, 1),
+            (48, 8, 4),
+            (56, 8, 2),
+        ] {
+            listing.push_str(&format!(" {:width$x}", number(&header, offset, size)));
+        }
+    }
+    assert_eq!(listing, SECTIONS);
+}
+
+/// A symbol's name, kind, section, address and size.
+fn describe_symbol(file: &[u8], index: usize) -> String {
+    let entry = range(&section(file, SYMTAB), index.saturating_mul(24), 24);
+    let name = string(&section(file, STRTAB), number(&entry, 0, 4));
+    let home = section_name(file, number(&entry, 6, 2));
+    let (kind, address, size) = (
+        number(&entry, 4, 1),
+        number(&entry, 8, 8),
+        number(&entry, 16, 8),
+    );
+
+    format!("{name} {kind:x} {home} {address:x} {size:x}")
+}
+
+fn describe_symbols(file: &[u8]) -> String {
+    let mut listing = String::new();
+    for index in 1..section(file, SYMTAB).len() / 24 {
+        listing.push_str(&format!("\n{}", describe_symbol(file, index)));
+    }
+    listing
+}
+
+const SYMBOLS: &str = "
+function 12 .text 3000 1
+constant 11 .rodata 2000 1
+table 11 .data 4000 8
+aligned 11 .data 4040 2
+arena 11 .bss 5000 10000
+cache 11 .bss.tables 16000 8
+local 11 .bss.thread 17000 4
+_start 12 .text 3010 1";
+
+#[test]
+fn the_symbols_are_as_listed() {
+    assert_eq!(describe_symbols(&executable("constant", 7)), SYMBOLS);
+}
+
+const ALIGNED_SYMBOLS: &str = "
+constant 11 .rodata 4000 1
+zeros 11 .bss 20000 8
+local_first 11 .bss.thread 31010 1
+local_wide 11 .bss.thread 32000 1
+local_widest 11 .bss.thread 30000 8
+local_last 11 .bss.thread 33020 1
+_start 12 .text 7000 1";
+
+#[test]
+fn items_are_aligned_beyond_a_page() {
+    let definitions = vec![
+        define(
+            "constant",
+            Contents::Constant(Data::new(vec![7], Vec::new(), 0x4000))
+        ),
+        define("zeros", Contents::Zeroed(8, 0x2_0000)),
+        define("local_first", Contents::ThreadLocal(1, 1)),
+        define("local_wide", Contents::ThreadLocal(1, 0x2000)),
+        define("local_widest", Contents::ThreadLocal(8, 0x1_0000)),
+        define("local_last", Contents::ThreadLocal(1, 1)),
+    ];
+    let file = link_on(1, vec![object_of(definitions)]).expect("the program links");
+
+    assert_eq!(describe_symbols(&file), ALIGNED_SYMBOLS);
+    assert_eq!(number(&file, 0x4000, 1), 7);
+    assert_eq!(load_alignment(&file), 0x2_0000);
+}
+
+#[test]
+fn recipes_and_literals_are_not_listed() {
+    let recipe = Declaration::new(
+        Symbol::Recipe(ItemId::root("f")),
+        Name::new("f"),
+        Vec::new(),
+    );
+    let constant = || Contents::Constant(Data::new(vec![7], Vec::new(), 1));
+    let definitions = vec![
+        Definition::new(recipe, returns()),
+        define("f::string-0", constant()),
+        define("impl-T::TABLE", constant()),
+        define("f", returns()),
+    ];
+    let file = link_on(1, vec![object_of(definitions)]).expect("the program links");
+
+    assert_eq!(describe_symbol(&file, 1), "impl-T::TABLE 11 .rodata 2010 1");
+    assert_eq!(describe_symbol(&file, 2), "f 12 .text 3010 1");
+}
+
+#[test]
+fn a_later_batch_finds_its_names() {
+    assert_eq!(
+        describe_symbol(&large_executable(8), 1999),
+        "b::f499 12 .text be70 5"
+    );
+}
+
+#[test]
+fn the_dynamic_table_marks_a_pie_and_finds_its_pointers() {
+    let dynamic = section(&executable("constant", 7), DYNAMIC);
+    let word = |index: u8| number(&dynamic, 8 * index as usize, 8);
+
+    assert_eq!([word(0), word(1)], [0x6fff_fffb, 0x800_0000]); // DT_FLAGS_1 and DF_1_PIE
+    assert_eq!([word(2), word(3), word(4), word(5)], [7, 0x1000, 8, 24]); // DT_RELA and its size
+    assert!(dynamic.ends_with(&[0; 16])); // DT_NULL
+}
+
+#[test]
+fn the_build_id_depends_on_contents_and_names() {
+    let original = section(&executable("a", 7), BUILD_ID);
+
+    assert!(original.starts_with(b"\x04\0\0\0\x08\0\0\0\x03\0\0\0GNU\0"));
+    assert_ne!(original, section(&executable("b", 7), BUILD_ID));
+    assert_ne!(original, section(&executable("a", 8), BUILD_ID));
+}

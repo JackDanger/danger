@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Script steps for `transmute`, `select`, `black_box`, `spin_loop`, a saturating cast and comparing
+-- pointers.
+
+mod Conversions {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleDenotation.Context use Action, gives, has_type, type_layout
+from RattleDenotation.Denotation use finish_with, or_fault, run_action
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read_as
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Operators use binary_mode, binary_value, clamp, saturated_value
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Intrinsic, Mode, Operand, Rvalue, Ty, assign, binary, intrinsic,
+    saturating_cast, strict
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value, has_nan
+from RattleOwnership.Values use HasType, bool_type, int_type, layout_for, type_size, unit_type
+from RattleSep.Places.Typing use Stored, bool_typed, int_typed, stored_with, unit_typed
+from RattleSep.Proofs.OneStep use IsOneStep
+from RattleSep.Proofs.Operators use fits-clamp
+from RattleSep.Statements.Accesses {𝓁} use storage_layout
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Knows, Stack, context_for, post_of, resume, same_code
+from RattleSep.Statements.Operands {𝓁} use bind_as, operand_reads, passes
+from RattleSep.Statements.Rules {𝓁} use assign_rule, receive_rule, value_rule
+from RattleSep.Statements.Scalars use bool_of, typed_bool
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use Assigned, Frame, Typed, local_type, operand_in, type_in
+from RattleSep.Triple {𝓁} use choose_rule
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Plain, held
+from RattleTrees.Proofs.Tree use node-bind
+from RattleTrees.Tree use choose, ω, ◌>>=◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Logic
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ ⦃D : Declarations⦄ where
+  -- The operand is the value v of type c, and the local x is a d.
+  abbrev pub Converts :
+      Frame → Assigned → (x : ℕ) (from to : Ty) → Operand → (c d : Concrete) (v : Value) → Type 0
+  Converts F A x from to source c d v =
+      ◌≡◌ {A = Option Concrete × Option Concrete × Option Concrete × Option Typed}
+        (local_type F x, type_in F from, type_in F to, operand_in A source)
+        (some d, some c, some d, some (c, v))
+
+  -- However v is stored, its bytes are a d that passes the test. Padding is stored uninitialized.
+  abbrev pub TransmutesTo : (c d : Concrete) (v : Value) (Test : Value → Type 0) → Type 0
+  TransmutesTo c d v Test =
+      (nans : ℕ) (it : Stored c v nans)
+      → (w : Value) × ((layout_for d).decode it.bytes ≡ some w) × HasType d w × Test w
+
+  read_at : (F : Frame) (l : Locals) {A : Assigned}
+      → Knows A l
+      → (ty : Ty) (source : Operand) (c : Concrete) (v : Value) → type_in F ty ≡ some c
+      → operand_in A source ≡ some (c, v)
+      → read_as (context_for F) l ty source ≡ some v
+  read_at F l knows ty source c v is_c is_v =
+      let it = operand_reads F l knows source (c, v) is_v in
+      bind_as (λ w. only_if (has_type (context_for F) w ty) w) it.0 ∙ λ i.
+      only_if (passes F ty c v is_c it.1 i) v
+
+abbrev all_three : (a b c : Option Value) → Option (List Value)
+all_three a b c = traverse (λ (it : Option Value). it) [ a, b, c ]
+
+abbrev reread : (old new : Layout) → Value → (nans : ℕ) → Option Value
+reread old new v nans = cond (eqb old.size new.size) (bind (old.encode nans v) new.decode) none
+
+abbrev rereading : (old new : Layout) → Value → (chooses : Bool) → Option Action
+rereading old new v chooses =
+    cond chooses (some (choose ω (reread old new v))) (bind (reread old new v 0) gives)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {X : Activation} {Γ : Hypotheses}
+    {A : Assigned} {s : Stack} {x : ℕ} where
+  evaluated : {r : Rvalue} ⦃one : IsOneStep r⦄ (c : Concrete) (v : Value)
+      → local_type X.frame x ≡ some c
+      → ((l : Locals) → Knows A l → (evaluate (context_for X.frame) l r ≡ gives v) × HasType c v)
+      → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (assign x r) s)
+  evaluated {r} c v is_c it = record {
+    run = λ rest. record {
+      it = record {
+        it = λ begun l knows.
+            (value_rule {X = X} {A = A} {s = s} {x = x} {r = r} v
+                (λ _ now known. inl (it now known).0)
+                (receive_rule c v is_c refl (it l knows).1 rest.it)).it
+              begun l knows;
+      };
+    };
+  }
+
+  pub selecting_one : {ty : Ty} {condition first second : Operand} {c : Concrete} {test a b : Value}
+      → ◌≡◌ {A = Option Concrete × Option Concrete × Option Typed × Option Typed × Option Typed}
+          (local_type X.frame x, type_in X.frame ty, operand_in A condition, operand_in A first,
+            operand_in A second)
+          (some c, some c, some (bool_type, test), some (c, a), some (c, b))
+      → Plain
+          (After X Γ ((x, (c, cond (bool_of test) a b)) ∷ A) s)
+          (At X Γ A (assign x (intrinsic (Intrinsic.select ty) [ condition, first, second ])) s)
+  selecting_one {ty} {condition} {first} {second} {c} {test} {a} {b} e =
+      evaluated c (cond (bool_of test) a b) (λ i. (e i).0)
+        λ l knows.
+          let t = operand_reads X.frame l knows condition (bool_type, test) λ i. (e i).2 in
+          let u = operand_reads X.frame l knows first (c, a) λ i. (e i).3 in
+          let v = operand_reads X.frame l knows second (c, b) λ i. (e i).4 in
+          let is_bool = t.0 ∙ ap some (typed_bool t.1) in
+          let fits = λ (w : Value). passes X.frame ty c w λ i. (e i).1 in
+          ((λ i.
+                bind (all_three (is_bool i) (u.0 i) (v.0 i))
+                  (intrinsic_action (context_for X.frame) (Intrinsic.select ty)))
+              ∙ λ i. cond (fits a u.1 i && fits b v.1 i) (gives (cond (bool_of test) a b)) none,
+            elim (bool_of test) as (λ it. HasType c (cond it a b)) [ true ↦ u.1 | false ↦ v.1 ])
+
+  pub hiding_value : {ty : Ty} {source : Operand} {c : Concrete} {v : Value}
+      → Converts X.frame A x ty ty source c c v
+      → Plain
+          (After X Γ ((x, (c, v)) ∷ A) s)
+          (At X Γ A (assign x (intrinsic (Intrinsic.black_box ty) [ source ])) s)
+  hiding_value {ty} {source} {c} {v} e =
+      evaluated c v (λ i. (e i).0)
+        λ l knows.
+          let it = operand_reads X.frame l knows source (c, v) λ i. (e i).3 in
+          ((λ i.
+                bind (bind (it.0 i) λ w. some [ w ])
+                  (intrinsic_action (context_for X.frame) (Intrinsic.black_box ty)))
+              ∙ λ i. cond (passes X.frame ty c v (λ j. (e j).1) it.1 i) (gives v) none,
+            it.1)
+
+  pub pausing : local_type X.frame x ≡ some unit_type
+      → Plain
+          (After X Γ ((x, (unit_type, Value.unit)) ∷ A) s)
+          (At X Γ A (assign x (intrinsic Intrinsic.spin_loop [])) s)
+  pausing e = evaluated unit_type Value.unit e λ _ _. (refl, unit_typed)
+
+  -- From an integer n, or a float that rounds to it.
+  pub saturating_to :
+      {from to : Ty} {source : Operand} {c : Concrete} {t : IntTy} {v : Value} (n : ℤ)
+      → Converts X.frame A x from to source c (int_type t) v
+      → saturated_value (Ty.int t) v ≡ some (Value.int t (clamp t n))
+      → Plain
+          (After X Γ ((x, (int_type t, Value.int t (clamp t n))) ∷ A) s)
+          (At X Γ A (assign x (saturating_cast from to source)) s)
+  saturating_to {from} {source} {c} {t} {v} n e is =
+      evaluated (int_type t) (Value.int t (clamp t n)) (λ i. (e i).0)
+        λ l knows.
+          let reads = read_at X.frame l knows from source c v (λ i. (e i).1) λ i. (e i).3 in
+          (bind_as gives (
+              (λ i. bind (reads i) λ w.
+                bind {B = Value} (e i).2 (elim [ scalar ty ↦ saturated_value ty w | _ ↦ none ]))
+              ∙ is),
+            int_typed t (clamp t n) (fits-clamp t n))
+
+  pub comparing_pointers :
+      {o : BinaryOp} {ty : Ty} {left right : Operand} {c d : Concrete} {a b : Value} {answer : Bool}
+      → ◌≡◌ {A = Option Concrete × Option Concrete × Option Typed × Option Typed × Mode}
+          (local_type X.frame x, type_in X.frame ty, operand_in A left, operand_in A right,
+            binary_mode o)
+          (some bool_type, some c, some (c, a), some (d, b), strict)
+      → binary_value o a b ≡ some (Value.bool answer)
+      → Plain
+          (After X Γ ((x, (bool_type, Value.bool answer)) ∷ A) s)
+          (At X Γ A (assign x (binary o ty left right)) s)
+  comparing_pointers {o} {ty} {left} {right} {c} {d} {a} {b} {answer} e is =
+      evaluated bool_type (Value.bool answer) (λ i. (e i).0)
+        λ l knows.
+          let u = read_at X.frame l knows ty left c a (λ i. (e i).1) λ i. (e i).2 in
+          let v = (operand_reads X.frame l knows right (d, b) λ i. (e i).3).0 in
+          ((λ i. bind (u i) λ p. bind (v i) λ q. bind (binary_value o p q) (gives_in (e i).4))
+              ∙ bind_as gives is,
+            bool_typed answer)
+
+  pub transmuting :
+      {from to : Ty} {source : Operand} {c d : Concrete} {v : Value} (Test : Value → Type 0)
+      → Converts X.frame A x from to source c d v
+      → type_size c ≡ type_size d
+      → TransmutesTo c d v Test
+      → ((result : (w : Value) × Test w) → After X Γ ((x, (d, result.0)) ∷ A) s)
+      → At X Γ A (assign x (intrinsic (Intrinsic.transmute from to) [ source ])) s
+  transmuting {from} {to} {source} {c} {d} {v} Test e sizes valid rest = record {
+    it = assign_rule λ begun l knows.
+        let context = context_for X.frame in
+        let it = operand_reads X.frame l knows source (c, v) λ i. (e i).3 in
+        let old = layout_for c in
+        let new = layout_for d in
+        let acts : evaluate context l (intrinsic (Intrinsic.transmute from to) [ source ])
+            ≡ rereading old new v (has_nan v) =
+          (λ i.
+            bind (bind (it.0 i) λ w. some [ w ])
+              (intrinsic_action context (Intrinsic.transmute from to)))
+          ∙ storage_layout X.frame from c
+              (λ a. bind (type_layout context to) λ b. rereading a b v (has_nan v)) (λ i. (e i).1)
+              it.1.has_layout
+          ∙ storage_layout X.frame to d (λ b. rereading old b v (has_nan v)) (λ i. (e i).2)
+              (begun.each x d λ i. (e i).0) in
+        let k = λ (w : Value). finish_with context X.frame.locals l x w >>= resume X.frame s in
+        let result = λ (nans : ℕ). valid nans (stored_with nans it.1) in
+        let sized : eqb (type_size c) (type_size d) ≡ true = grind only sizes in
+        let is : (nans : ℕ) → reread old new v nans ≡ some (result nans).0 = λ nans.
+          (λ i. cond (sized i) (bind ((stored_with nans it.1).encodes i) new.decode) none)
+          ∙ (result nans).1 in
+        let goes_on = λ (nans : ℕ).
+          let r = result nans in
+          (receive_rule {X = X} {A = A} {s = s} {x = x} d r.0 (λ i. (e i).0) refl r.2
+              (rest (r.0, r.3)).it).it
+            begun l knows tt in
+        let value = λ (nans : ℕ). or_fault (reread old new v nans) in
+        same_code (ap (λ action. run_action action >>= k) acts)
+          (elim (has_nan v)
+            as (λ b.
+              Triple X.claim (held Γ) (run_action (rereading old new v b) >>= k) (post_of X s)) [
+                | true ↦ same_code (node-bind (choose ω value) k) (
+                    choose_rule ω (λ nans. value nans >>= k)
+                      λ nans. same_code (λ i. or_fault (is nans i) >>= k) (goes_on nans))
+                | false ↦ same_code (λ i. run_action (bind (is 0 i) gives) >>= k) (goes_on 0)
+              ]);
+  }

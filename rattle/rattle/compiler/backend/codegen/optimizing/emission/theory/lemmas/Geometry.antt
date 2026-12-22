@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the parts of the frame lie.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use flip_sign
+from Rattle.o3_emission.specs.Internal.Setup use
+    Setup, base, body_rsp, entry_rsp, frame, layout, opened_rsp, tight
+from Rattle.o3_emission.specs.Internal.Tracks use Room
+from Rattle.o3_emission.specs.Rewritten use TakesFrame
+from Rattle.o3_interface.specs.Frame use is_spill, top
+from Rattle.wide_run.specs.Places use Where
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Agrees use Area, Body
+from Rattle.x64_layout_theory.specs.Laid use Begins, Bumps, Opens
+from RattleIntegers.Integer use neg_ℤ, pos
+from RattleLanguage.Bytes use in_range
+from RattleLemmas.Words use displace
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub lowered_by : (word amount : ℕ) → ℕ
+lowered_by word amount = (word + 2 ^ 64 - amount) % 2 ^ 64
+
+pub past_negative : (word amount : ℕ)
+    → amount < 2 ^ 64
+    → displace word (neg_ℤ (pos amount)) ≡ lowered_by word amount
+past_negative _ zero _ = omega
+past_negative _ (suc _) small = omega
+
+-- A difference that wraps is negative, so the signed comparison is right for it too.
+pub compares_exactly : (word amount limit : ℕ)
+    → word < 2 ^ 47
+    → amount < 2 ^ 47
+    → limit < 2 ^ 48
+    → ltb (flip_sign (lowered_by word amount)) (flip_sign limit) ≡ ltb word (limit + amount)
+compares_exactly _ _ _ low small near = grind_qf
+
+mod _ {items : List Item} {places : List Where} where
+  pub frame_is_small : {size first start : ℕ} → Opens items places size first start → size < 2 ^ 31
+  frame_is_small (Opens.plain small _) = small
+
+  mod _ {whole : ℕ} (takes : TakesFrame items whole) where
+    pub begins_at_once : {lowered : Bool} {first : ℕ}
+        → Begins items places lowered first
+        → (lowered ≡ false) × (first ≡ 0)
+    begins_at_once Begins.at_once = (refl, refl)
+    begins_at_once (Begins.lowers _ _ _ copy _ _ _) = absurd (cc only (copy, takes.1))
+
+    pub opens_at_once : {size first start : ℕ}
+        → Opens items places size first start
+        → first ≡ 0
+        → whole ≡ size + 8
+        → start ≡ 1
+    opens_at_once (Opens.plain _ Bumps.stays) _ same = absurd (omega only (same, takes.3))
+    opens_at_once (Opens.plain _ (Bumps.moved _ _ _)) is_first _ = ap suc is_first
+
+mod _ (it : Setup) where
+  pub is_in_place :
+      TakesFrame it.items it.size
+      → ((layout it).lowered ≡ false) × (it.size ≡ (layout it).top + 8) × 0 < (layout it).top
+  is_in_place takes =
+      let stays = (begins_at_once takes it.laid.begins).0 in
+      let sized : it.size ≡ (layout it).top + 8 = omega only (rw stays at it.laid.sized) in
+      (stays, sized, omega only (sized, takes.3))
+
+  pub top_is_small : (layout it).top < 2 ^ 31
+  top_is_small = frame_is_small it.laid.opens
+
+  pub top_is : top (frame it) ≡ entry_rsp it + 8 + 8 * (layout it).incoming
+  top_is =
+      ap (λ words. entry_rsp it + 8 + 8 * words)
+        (sym (it.laid.incoming ∙ it.rewritten.receives.words))
+
+  pub by_lowering :
+      (((layout it).lowered ≡ false) × (opened_rsp it ≡ entry_rsp it))
+      ⊎ ((layout it).lowered ≡ true)
+  by_lowering = by _ refl
+    where
+      by : (lowered : Bool)
+          → (layout it).lowered ≡ lowered
+          → (((layout it).lowered ≡ false) × (opened_rsp it ≡ entry_rsp it))
+            ⊎ ((layout it).lowered ≡ true)
+      by true lowered = inr lowered
+      by false stays = inl (stays, rw stays refl)
+
+  mod _ (room : Room it) where
+    pub opened_is_below : opened_rsp it ≤ entry_rsp it
+    opened_is_below = elim by_lowering [
+      | inl (_, same) ↦ omega
+      | inr lowered ↦ omega (room.is_lowered lowered)
+    ]
+
+    pub area_is_below : base it + it.function.area ≤ opened_rsp it
+    area_is_below =
+        omega only (room.has_top, it.laid.area, it.laid.apart.area, it.laid.apart.vectors,
+          it.laid.apart.cells)
+
+    pub spill_is_not_rom :
+        (address : ℕ) → is_spill (frame it) address ≡ true → (tight it).rom address ≡ false
+    spill_is_not_rom address spill = by _ refl
+      where
+        by : (rom : Bool) → (tight it).rom address ≡ rom → rom ≡ false
+        by false _ = refl
+        by true rom = grind_qf only (spill, (room.sane.image_is_apart address rom).0)
+
+    pub is_spill_at : (address : ℕ)
+        → it.x86.setting.stack.start ≤ address
+        → address < top (frame it)
+        → (address < base it) ⊎ (base it + it.function.area ≤ address)
+        → is_spill (frame it) address ≡ true
+    is_spill_at address above below outside =
+        grind_qf only (above, below, outside, room.entered.is_on_stack)
+
+    -- The saved stack pointer, the return address and the incoming words.
+    pub above_is_spill : (address : ℕ)
+        → opened_rsp it ≤ address
+        → address < top (frame it)
+        → is_spill (frame it) address ≡ true
+    above_is_spill address above below =
+        is_spill_at address (omega only (above, room.is_deep, room.has_top)) below
+          (inr (omega only (above, area_is_below)))
+
+    pub top_is_low : top (frame it) < 2 ^ 47
+    top_is_low =
+        let last : in_range it.x86.setting.stack (top (frame it) - 1) ≡ true =
+          grind_qf only
+            (room.entered.is_on_stack, room.is_deep, room.has_top, top_is, opened_is_below) in
+        omega only (room.sane.stack_is_mapped _ last).1
+
+    pub body_is_spill : (address : ℕ)
+        → Body (layout it) (body_rsp it) address
+        → ¬ Area (layout it) (body_rsp it) address
+        → is_spill (frame it) address ≡ true
+    body_is_spill address body outside =
+        is_spill_at address (omega only (body.0, room.is_deep))
+          (omega only (body.1, room.has_top, top_is, opened_is_below))
+          (grind_qf only (outside, it.laid.area))

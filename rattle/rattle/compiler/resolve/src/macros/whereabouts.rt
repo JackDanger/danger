@@ -1,0 +1,265 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What `line!`, `column!`, `file!`, `module_path!`, `include_str!` and `include_bytes!` need to know.
+
+use super::{Expansion, Found};
+use crate::Definitions;
+use crate::collect::Source;
+use base::{ItemId, Span};
+use expansion::{Error, Question};
+use std::collections::{HashMap, HashSet};
+
+/// A source's path, and the files that it includes.
+#[derive(Drop, PartialEq)]
+pub struct Surroundings {
+    pub path: String,
+    /// Each one's path as it is written, and its text.
+    pub included: Vec<(String, String)>,
+    /// For `include_bytes!`, each one's path as it is written, and its bytes as a byte string's body.
+    pub included_bytes: Vec<(String, String)>,
+    /// Where they were read from.
+    pub included_paths: Vec<String>,
+}
+
+/// The sources and the expansions, by id. Each source comes with its breaks.
+#[derive(Drop)]
+pub(super) struct Files<'a, 's> {
+    sources: HashMap<ItemId, (Source<'s>, &'a Breaks)>,
+    /// Each with its position, which is past its parent's.
+    expansions: HashMap<ItemId, (usize, &'a Expansion)>,
+    pub(super) are_given: bool,
+}
+
+impl<'a, 's> Files<'a, 's> {
+    pub(super) fn none() -> Self {
+        Files {
+            sources: HashMap::new(),
+            expansions: HashMap::new(),
+            are_given: false,
+        }
+    }
+
+    pub(super) fn of(
+        sources: &[Source<'s>],
+        breaks: &'a [Breaks],
+        expansions: &'a [Expansion],
+    ) -> Self {
+        let mut files = Files::none();
+        files.are_given = true;
+        for (source, breaks) in sources.iter().zip(breaks.iter()) {
+            if !files.sources.contains_key(&source.module()) {
+                let known = (*source, breaks);
+                files.sources.insert(source.module(), known);
+            }
+        }
+        for (position, expansion) in expansions.iter().enumerate() {
+            files.expansions.insert(expansion.id, (position, expansion));
+        }
+        files
+    }
+}
+
+/// The offsets in a source of its line breaks, and of the bytes that don't start a character.
+#[derive(Drop)]
+pub struct Breaks {
+    lines: Vec<usize>,
+    inside: Vec<usize>,
+}
+
+impl Breaks {
+    pub fn of(text: &str) -> Self
+        ensures { length result.lines ≤ length text.now }
+    {
+        let (mut rest, mut start) = (text, 0usize);
+        let (mut lines, mut inside) = (Vec::new(), Vec::new());
+        'breaks: while let Some((line, after)) = rest.split_once('\n') {
+            add_continuations(line, start, &mut inside);
+            let end = start.saturating_add(line.len());
+            lines.push(end);
+            (rest, start) = (after, end.saturating_add(1));
+        }
+        add_continuations(rest, start, &mut inside);
+        Breaks { lines, inside }
+    }
+
+    /// How many lines come before it, and how many characters of its line.
+    pub fn before(&self, offset: usize) -> (usize, usize)
+        ensures { result.0 ≤ length self.now.lines × result.1 ≤ offset }
+    {
+        let line = self.lines.partition_point(|it| *it < offset);
+        let start = match line.checked_sub(1).and_then(|last| self.lines.get(last)) {
+            Some(&end) => end.saturating_add(1),
+            None => 0,
+        };
+        let passed = self.inside.partition_point(|it| *it < offset);
+        let earlier = self.inside.partition_point(|it| *it < start);
+        let bytes = offset.saturating_sub(start);
+        (line, bytes.saturating_sub(passed.saturating_sub(earlier)))
+    }
+
+    /// Both count from 1.
+    pub fn line_and_column(&self, offset: usize) -> (usize, usize) {
+        let (lines, characters) = self.before(offset);
+        (lines.saturating_add(1), characters.saturating_add(1))
+    }
+}
+
+fn add_continuations(line: &str, start: usize, out: &mut Vec<usize>) {
+    if line.is_ascii() {
+        return;
+    }
+    for (offset, byte) in line.bytes().enumerate() {
+        if matches!(byte, 0x80..0xc0) {
+            out.push(start.saturating_add(offset));
+        }
+    }
+}
+
+/// Those of each source.
+pub(super) fn breaks_in(sources: &[Source<'_>]) -> Vec<Breaks> {
+    let mut all = Vec::with_capacity(sources.len());
+    for source in sources {
+        all.push(Breaks::of(source.text()));
+    }
+    all
+}
+
+impl Definitions {
+    /// Whether the calls in a function may ask where they are.
+    pub fn may_ask(&self, function: syntax::Input<'_>) -> bool {
+        self.writers.may_ask(function)
+    }
+}
+
+/// Where an item is, for the calls in it.
+#[derive(Drop)]
+pub struct Whereabouts<'a> {
+    /// These four are of the source that has the item, or led to it.
+    path: &'a str,
+    included: &'a [(String, String)],
+    included_bytes: &'a [(String, String)],
+    breaks: &'a Breaks,
+    /// The expansion that has the item, if any, and then each that led to that.
+    expansions: Vec<&'a Expansion>,
+    /// Where the item starts in its own file.
+    start: u32,
+}
+
+impl<'a> Whereabouts<'a> {
+    /// For a function whose body is expanded when it is checked. It can't include a file.
+    pub fn of_function(
+        path: &'a str,
+        breaks: &'a Breaks,
+        expansions: Vec<&'a Expansion>,
+        start: u32,
+    ) -> Self {
+        Whereabouts {
+            path,
+            included: &[],
+            included_bytes: &[],
+            breaks,
+            expansions,
+            start,
+        }
+    }
+
+    /// The item is in `file`, which is one of the sources or the expansions.
+    pub(super) fn of(files: &'a Files<'_, '_>, mut file: ItemId, start: u32) -> Option<Self> {
+        let (mut expansions, mut last) = (Vec::new(), usize::MAX);
+        while let Some(&(position, expansion)) = files.expansions.get(&file)
+            && position < last
+        {
+            expansions.push(expansion);
+            (file, last) = (expansion.parent, position);
+        }
+
+        let (source, breaks) = files.sources.get(&file)?;
+        let surroundings = source.surroundings()?;
+        Some(Whereabouts {
+            path: surroundings.path.as_str(),
+            included: surroundings.included.as_slice(),
+            included_bytes: surroundings.included_bytes.as_slice(),
+            breaks,
+            expansions,
+            start,
+        })
+    }
+
+    pub(super) fn answer(&self, question: &Question) -> Result<String, Error> {
+        match question {
+            Question::Line(call) => Ok(self.line_and_column(*call).0.to_string()),
+            Question::Column(call) => Ok(self.line_and_column(*call).1.to_string()),
+            Question::Text(path) => self.text(path.as_str()).ok_or(Error::NotIncluded),
+            Question::Bytes(path) => self.bytes(path.as_str()).ok_or(Error::NotIncluded),
+            _ => Ok(String::from(self.path)),
+        }
+    }
+
+    /// It follows one of the item's calls back to the source.
+    fn line_and_column(&self, call: Span) -> (usize, usize) {
+        let mut span = Span::new(self.start.saturating_add(call.start()), call.len());
+        for expansion in &self.expansions {
+            span = expansion.trace_call(span);
+        }
+        self.breaks.line_and_column(span.start() as usize)
+    }
+
+    fn text(&self, path: &str) -> Option<String> {
+        written_at(self.included, path)
+    }
+
+    fn bytes(&self, path: &str) -> Option<String> {
+        written_at(self.included_bytes, path)
+    }
+}
+
+fn written_at(files: &[(String, String)], path: &str) -> Option<String> {
+    for (written, contents) in files {
+        if written.as_str() == path {
+            return Some(contents.clone());
+        }
+    }
+    None
+}
+
+pub(super) fn has_line(definitions: &Definitions, found: &[Found]) -> bool {
+    for it in found {
+        if let Some(known) = definitions.macros.get(&it.id)
+            && matches!(known.rules(), Some(rules) if matches!(rules.built_in(), "column" | "line"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn note_line(with_lines: &mut HashSet<ItemId>, source: ItemId, is_asked: bool) {
+    if is_asked {
+        with_lines.insert(source);
+    }
+}
+
+/// A `line!` in an expansion moves with the source that led to it.
+pub(super) fn add_parents(with_lines: &mut HashSet<ItemId>, expansions: &[Expansion]) {
+    for expansion in expansions.iter().rev() {
+        if with_lines.contains(&expansion.id) {
+            with_lines.insert(expansion.parent);
+        }
+    }
+}
+
+/// It leaves out the functions and the blocks that a module is in.
+pub(super) fn module_path(definitions: &Definitions, module: ItemId) -> String {
+    let (names, mut inner) = (definitions.names(), String::new());
+    let mut current = names.named_module(module);
+    while let Some(path) = names.path_of(current)
+        && let Some(parent) = names.named_parent(current)
+    {
+        let name = path.as_str().rsplit_once("::").map_or("", |parts| parts.1);
+        inner = format!("::{name}{inner}");
+        current = parent;
+    }
+    format!("{}{inner}", definitions.krate())
+}

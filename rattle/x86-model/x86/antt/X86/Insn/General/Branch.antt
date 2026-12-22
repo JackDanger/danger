@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Near jumps, calls and returns.
+use X86.Arith.Scalar.{Cond-holds, LoopOp-continues}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{
+  Size, Size16Up-bits, Size16Up-size, bits as Size-bits, bytes as Size-bytes, eqSize,
+}
+use X86.Config.Choice.Choice.{
+  badCallChecksStack, badCallPushes, lastBranchFaults, returnTargetCheckedFirst, shadowOrderFree,
+  shadowSavesWholeIp,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, Nat, [], addBits, divNat, eqBits, eqNat, false, max, subBits, true, !◌, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{RegMem-read, readGpr, writeGpr}
+use X86.Sem.Access.{load, locate, store}
+use X86.Sem.ControlFlow.{addSsp, loadShadow, storeShadow, waitUnlessSuppressed}
+use X86.Sem.Fault.{gp}
+use X86.Sem.Order.{inTurn}
+use X86.Sem.Sem.{
+  Sem, beforeFault, maybe, parAllUnder, persist, pure, quirk, raiseIf, regs, showsIf, unlessShown,
+  void, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{checkTarget, jump, moveStack, popValue, pushValue, stackOffset, stackSlot}
+use X86.State.Interrupt.{ControlFault, Exception}
+use X86.State.Mode.{Regs-cetControl, Regs-in64BitMode, Regs-shadowActive}
+use X86.State.Regs.{Seg}
+use X86.State.Regs.Gpr.{rcx}
+use X86.State.Translation.{AccessKind}
+use X86.Std.BitVec
+use X86.Syntax.General.{Branch, Tracking, eqTracking}
+use X86.Syntax.General.Branch.{call, callIndirect, jcc, jmp, jmpIndirect, jmpabs, jrcxz, loop, ret}
+
+unfoldable pub relativeTarget : (size : Size) (offset : Bits 64) → Sem (Bits (Size-bits size))
+relativeTarget size offset = do pure (Bits.zext (Size-bits size) ((← regs).rip + offset))
+
+unfoldable pub jumpTo : (size : Size) (target : Bits (Size-bits size)) → Sem Unit
+jumpTo size target = jump (Bits.zext 64 target)
+
+unfoldable pub jumpIf : (taken : Bool) (size : Size) (offset : Bits 64) → Sem Unit
+jumpIf taken size offset = do
+  r ← regs
+  when taken do
+    whenShownIf lastBranchFaults (! Regs-in64BitMode r && r.rip == Bits.zext 64 r.cs.limit + 1 # 64)
+        gp
+    jumpTo size (← relativeTarget size offset)
+
+-- A 16-bit address takes 32 bits of shadow stack.
+unfoldable pub shadowBits : (size : Size) → Nat
+shadowBits size = max 32 (Size-bits size)
+
+-- `guard` runs before the ordinary push, perhaps after the push to the shadow stack.
+unfoldable pub pushReturn : (size : Size) (shadowed : Bool) (guard : Sem Unit) → Sem Unit
+pushReturn size shadowed guard = do
+  r ← regs
+  let next = Bits.zext (Size-bits size) r.rip
+  let slot = Bits.ofNat 64 (shadowBits size / 8)
+  if shadowed && Regs-shadowActive r
+      then do
+        let push : Sem Unit = do guard; store (← stackSlot (Size-bits size) 1) next
+        let saved =
+            if (← showsIf shadowSavesWholeIp (size == Size.b16)) then r.rip else Bits.zext 64 next
+        let shadow = storeShadow (r.ssp - slot) (Bits.zext (shadowBits size) saved)
+        early ← quirk Quirk.shadowPushedFirst
+        void (parAllUnder shadowOrderFree (if early then [ shadow, push ] else [ push, shadow ]))
+        moveStack (BitVec.neg (Bits.ofNat 64 (Size-bytes size)))
+        addSsp (BitVec.neg slot)
+      else do guard; pushValue next
+
+unfoldable pub popReturn : (size : Size) → Sem (Bits (Size-bits size))
+popReturn size = do
+  r ← regs
+  if Regs-shadowActive r
+      then do
+        let top : Sem (Bits (Size-bits size)) = do
+          target ←
+              load (Size-bits size)
+                (← locate Seg.ss (← stackOffset (0 # 64)) (Size-bytes size) AccessKind.read)
+          whenShown returnTargetCheckedFirst (checkTarget (Bits.zext 64 target))
+          pure target
+        (target, saved) ← inTurn shadowOrderFree top (loadShadow (shadowBits size) r.ssp)
+        raiseIf (Bits.zext (shadowBits size) target != saved)
+            (Exception.controlProtection ControlFault.nearReturn)
+        moveStack (Bits.ofNat 64 (Size-bytes size))
+        addSsp (Bits.ofNat 64 (shadowBits size / 8))
+        pure target
+      else popValue (Size-bits size)
+
+-- Outside 64-bit mode a fault after the push may pop the shadow stack, even if the call pushed
+-- nothing there.
+unfoldable pub popAtFault : (size : Size) (check : Sem Unit) → Sem Unit
+popAtFault size check = do
+  r ← regs
+  when (Regs-shadowActive r && ! Regs-in64BitMode r) (
+      beforeFault check (
+        maybe do
+          addSsp (Bits.ofNat 64 (shadowBits size / 8))
+          let ssp = (← regs).ssp
+          persist λ s. record s { ssp = ssp }))
+
+-- A bad target faults before or after the push, or once the stack slot is checked.
+unfoldable pub callTo : (size : Size) (target : Bits (Size-bits size)) (shadowed : Bool) → Sem Unit
+callTo size target shadowed = do
+  let check = checkTarget (Bits.zext 64 target)
+  let early = beforeFault check (whenShown badCallChecksStack (void (stackSlot (Size-bits size) 1)))
+  pushReturn size shadowed (unlessShown badCallPushes early)
+  popAtFault size check
+  jumpTo size target
+
+unfoldable pub Tracking-apply : (t : Tracking) → Sem Unit
+Tracking-apply t = do
+  when (t == Tracking.tracked || ! (Regs-cetControl (← regs)).noTrackEn) waitUnlessSuppressed
+
+unfoldable pub conditional : Branch → Bool
+conditional (jcc _ _ _) = true
+conditional (jrcxz _ _ _) = true
+conditional (loop _ _ _ _) = true
+conditional _ = false
+
+-- Whether the instruction branches. A loop has already counted down.
+unfoldable pub taken : Branch → Sem Bool
+taken (jcc cond _ _) = do pure (Cond-holds (← regs).flags cond)
+taken (jrcxz counter _ _) = do pure (Bits.toNat (← readGpr (Size16Up-size counter) rcx) == 0)
+taken (loop op counter _ _) = do
+  pure (
+      Bits.toNat (← readGpr (Size16Up-size counter) rcx) != 0 && LoopOp-continues (← regs).flags op)
+taken (jmp _ _) = pure true
+taken (jmpabs _) = pure true
+taken (jmpIndirect _ _ _) = pure true
+taken (call _ _) = pure true
+taken (callIndirect _ _ _) = pure true
+taken (ret _ _) = pure true
+
+unfoldable pub run : (i : Branch) → Sem Unit
+run i = elim i as (λ _. Sem Unit) [
+  | jcc _ size offset ↦ do jumpIf (← taken i) (Size16Up-size size) offset
+  | jrcxz _ size offset ↦ do jumpIf (← taken i) (Size16Up-size size) offset
+  | loop _ counter size offset ↦ do
+    writeGpr (Size16Up-size counter) rcx
+        ((← readGpr (Size16Up-size counter) rcx) - 1 # Size16Up-bits counter)
+    jumpIf (← taken i) (Size16Up-size size) offset
+  | jmp size offset ↦ do jumpTo (Size16Up-size size) (← relativeTarget (Size16Up-size size) offset)
+  | jmpabs target ↦ jump target
+  | jmpIndirect tracking size target ↦ do
+    jumpTo (Size16Up-size size) (← RegMem-read target)
+    Tracking-apply tracking
+  -- A CALL to the next instruction, used to read RIP, leaves the shadow stack alone.
+  | call size offset ↦ do
+    callTo (Size16Up-size size) (← relativeTarget (Size16Up-size size) offset) (offset != 0 # 64)
+  | callIndirect tracking size target ↦ do
+    callTo (Size16Up-size size) (← RegMem-read target) true
+    Tracking-apply tracking
+  | ret size popBytes ↦ do
+    jumpTo (Size16Up-size size) (← popReturn (Size16Up-size size))
+    moveStack (Bits.zext 64 popBytes)
+]

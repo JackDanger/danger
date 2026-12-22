@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/intrinsic.rt` emits, and the arms of `src/statement/assign.rt` that
+-- take an address.
+
+pub mod Sha256
+pub mod Lanewise
+pub mod Eights
+pub mod Vector
+pub mod Lanes
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Given, Is, Nothing, RefersToLabel, RefersToSymbol, When, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use bit
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use word_register
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Alu, And, Below, Bits8, Cmov, Cmp, Imm, Imul, JumpIf, Less, Load, LoadAddress, Locked,
+    LockedOp, Mov, NotEqual, Pause, R14, R8, Rax, Rcx, Rdi, Rdx, Reg, Register, Rsi, Store, Sub,
+    Width
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CallRuntime, Extend, IsScalar, LoadScalar, LoadWord, Never, StoreWord, as_scalar, has_sign,
+    scalar_width, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, Scalar, above, home, local_repr, minus, repr_of, scalar_repr, tables_home, unit_repr
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use RepeatCode
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use Unary, WordBinary
+from Rattle.x64_refinement.specs.Internal.Value use MoveValue, moves_value
+from Rattle.x64_refinement.specs.Internal.Wide use TwoWordCode, gives_two
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionId, Intrinsic, Local, Operand, StaticId, Ty, UnaryOp, acquire_release,
+    expose_provenance, seq_cst, with_addr, with_exposed_provenance
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+abbrev pub LockedUpdate : LockedOp → Width → (operand : Register) → Fragment
+LockedUpdate o w operand = Is (Mov Rax (Reg Rsi)) ▹ Is (Locked o w (above Rdi 0) operand)
+
+abbrev pub StaticPointer : StaticId → Fragment
+StaticPointer id = RefersToSymbol (LoadAddress Rax) (Symbol.Static id)
+
+abbrev pub ThreadLocalPointer : StaticId → Fragment
+ThreadLocalPointer id =
+    RefersToSymbol (LoadAddress Rax) (Symbol.ThreadLocal id) ▹ Is (Alu Add Rax (Reg R14))
+
+abbrev pub CFunctionPointer : FunctionId → Fragment
+CFunctionPointer id = RefersToSymbol (LoadAddress Rax) (Symbol.Function id)
+
+abbrev pub is_repeat : Intrinsic → Bool
+is_repeat (Intrinsic.repeat _) = true
+is_repeat _ = false
+
+-- x86 has no instruction for such a `fetch`.
+abbrev pub retries : Intrinsic → Bool
+retries (Intrinsic.fetch (Mir.add _) _ _) = false
+retries (Intrinsic.fetch (Mir.sub _) _ _) = false
+retries (Intrinsic.fetch _ _ _) = true
+retries _ = false
+
+mod _ (plan : Plan) where
+  abbrev pub AtWidth : Ty → (Width → Fragment) → Fragment
+  AtWidth ty fragment =
+      Given (IsScalar (repr_of plan.shapes ty))
+        (fragment (scalar_width (as_scalar (repr_of plan.shapes ty))))
+
+  abbrev pub LoadOperands : (first : ℕ) → List Operand → Fragment
+  LoadOperands _ [] = Nothing
+  LoadOperands index (source ∷ rest) =
+      When (ltb index 6)
+        (LoadScalar plan (word_register index) source ▹ LoadOperands (suc index) rest)
+
+  -- `count` is the number of operands.
+  abbrev pub Operate : Intrinsic → (count : ℕ) → Fragment
+  Operate Mir.addr _ = Is (Mov Rax (Reg Rdi))
+  Operate expose_provenance _ = Is (Mov Rax (Reg Rdi))
+  Operate with_exposed_provenance _ = Is (Mov Rax (Reg Rdi))
+  Operate with_addr _ = Is (Mov Rax (Reg Rsi))
+  Operate Intrinsic.offset _ = Is (Mov Rax (Reg Rdi)) ▹ Is (Alu Add Rax (Reg Rsi))
+  Operate Intrinsic.distance _ = Is (Mov Rax (Reg Rdi)) ▹ Is (Alu Sub Rax (Reg Rsi))
+  Operate Intrinsic.prefetch _ = Nothing
+  Operate Intrinsic.spin_loop _ = Is Pause
+  Operate (Intrinsic.atomic_load _ ty) _ = AtWidth ty λ w. Is (Load Rax w (above Rdi 0))
+  Operate (Intrinsic.atomic_store acquire_release ty) _ =
+      AtWidth ty λ w. Is (Store w (above Rdi 0) Rsi)
+  Operate (Intrinsic.atomic_store seq_cst ty) _ = AtWidth ty λ w. LockedUpdate LockedOp.Swap w Rax
+  Operate (Intrinsic.swap _ ty) _ = AtWidth ty λ w. LockedUpdate LockedOp.Swap w Rax
+  Operate (Intrinsic.fetch (Mir.add Mir.wrapping) _ ty) _ =
+      AtWidth ty λ w. LockedUpdate LockedOp.Add w Rax
+  Operate (Intrinsic.fetch (Mir.sub _) _ ty) _ =
+      Is (Imul Rsi (Imm (minus 1))) ▹ AtWidth ty λ w. LockedUpdate LockedOp.Add w Rax
+  Operate (Intrinsic.compare_exchange _ ty) _ =
+      AtWidth ty λ w. LockedUpdate LockedOp.CompareSwap w Rdx
+  Operate Intrinsic.fence _ =
+      Is (Mov Rax (small 0)) ▹ Is (Locked LockedOp.Add Bits8 tables_home Rax)
+  Operate Intrinsic.map_pages _ = CallRuntime Runtime.MapPages
+  Operate Intrinsic.unmap_pages _ = CallRuntime Runtime.UnmapPages
+  Operate Intrinsic.remap_pages _ = CallRuntime Runtime.RemapPages
+  Operate Intrinsic.spawn _ = CallRuntime Runtime.Spawn
+  Operate Intrinsic.wake count =
+      When (eqb count 1) (LoadWord Rsi (2 ^ 32 - 1)) ▹ CallRuntime Runtime.Wake
+  Operate Intrinsic.wait count =
+      Is (Mov Rcx (Reg Rdx)) ▹ Is (Mov Rdx (small (bit (eqb count 3)))) ▹ CallRuntime Runtime.Wait
+  Operate (Intrinsic.system_call name) _ =
+      CallRuntime (Runtime.SystemCall (plan.system_call_id name))
+  Operate _ _ = Never
+
+  abbrev pub TakeAnswer : Repr → Local → Fragment
+  TakeAnswer unit_repr _ = Nothing
+  TakeAnswer (scalar_repr kind) local = Extend kind ▹ StoreWord (home plan local) Rax
+  TakeAnswer _ _ = Never
+
+  abbrev pub ScalarIntrinsic : Local → Intrinsic → List Operand → Fragment
+  ScalarIntrinsic local name operands =
+      LoadOperands 0 operands
+      ▹ Operate name (length operands)
+      ▹ TakeAnswer (local_repr plan local) local
+
+  -- What `binary` emits for the operators that a `fetch` retries.
+  abbrev pub FetchOperator : BinaryOp → Scalar → (right : Operand) → Fragment
+  FetchOperator Mir.bit_and kind right = WordBinary plan Mir.bit_and kind right
+  FetchOperator Mir.bit_or kind right = WordBinary plan Mir.bit_or kind right
+  FetchOperator Mir.bit_xor kind right = WordBinary plan Mir.bit_xor kind right
+  FetchOperator Mir.bit_nand kind right =
+      LoadScalar plan Rcx right ▹ Is (Alu And Rax (Reg Rcx)) ▹ Unary UnaryOp.not kind
+  FetchOperator (BinaryOp.min _) kind right =
+      LoadScalar plan Rcx right
+      ▹ Is (Alu Cmp Rcx (Reg Rax))
+      ▹ Is (Cmov (cond (has_sign kind) Less Below) Rax Rcx)
+  FetchOperator (BinaryOp.max _) kind right =
+      LoadScalar plan Rcx right
+      ▹ Is (Alu Cmp Rax (Reg Rcx))
+      ▹ Is (Cmov (cond (has_sign kind) Less Below) Rax Rcx)
+  FetchOperator _ _ _ = Never
+
+  -- From the old value in `rax`, this leaves the new one in `rdx`.
+  abbrev pub PrepareTry : BinaryOp → Scalar → (pointer value : Operand) → Fragment
+  PrepareTry operator kind pointer value =
+      Extend kind
+      ▹ Is (Mov R8 (Reg Rax))
+      ▹ FetchOperator operator kind value
+      ▹ Is (Mov Rdx (Reg Rax))
+      ▹ Is (Mov Rax (Reg R8))
+      ▹ LoadScalar plan Rdi pointer
+
+  abbrev pub RetryLoop : BinaryOp → Scalar → (pointer value : Operand) → Fragment
+  RetryLoop operator kind pointer value = WithLabel λ retry.
+      LoadScalar plan Rdi pointer
+      ▹ Is (Load Rax (scalar_width kind) (above Rdi 0))
+      ▹ Binds retry
+      ▹ PrepareTry operator kind pointer value
+      ▹ Is (Locked LockedOp.CompareSwap (scalar_width kind) (above Rdi 0) Rdx)
+      ▹ RefersToLabel (JumpIf NotEqual) retry
+
+  abbrev pub FetchByRetrying : Local → Intrinsic → List Operand → Fragment
+  FetchByRetrying local (Intrinsic.fetch operator _ ty) (pointer ∷ value ∷ _) =
+      let repr = repr_of plan.shapes ty in
+      Given (IsScalar repr) (
+        RetryLoop operator (as_scalar repr) pointer value
+        ▹ TakeAnswer (local_repr plan local) local)
+  FetchByRetrying _ _ _ = Never
+
+  abbrev pub IntrinsicCode : (depth : ℕ) → Local → Intrinsic → List Operand → Fragment
+  IntrinsicCode depth local name operands =
+      cond (is_repeat name) (RepeatCode plan depth local operands) (
+        cond (retries name) (FetchByRetrying local name operands) (
+          cond (moves_value name) (MoveValue plan local name operands) (
+            cond (gives_two name) (TwoWordCode plan depth local name operands)
+              (ScalarIntrinsic local name operands))))

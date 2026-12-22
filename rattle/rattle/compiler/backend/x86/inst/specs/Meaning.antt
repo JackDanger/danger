@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each operation as a row. `none` is a fault, or a value that the x86 model leaves open.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.x64.specs.Bitwise use
+    bit_flags, bit_val, bits_flags, bits_val, rorx_val, shift_flags, shift_val, three_flags,
+    three_val
+from Rattle.x64.specs.Floats use arith, compare_flags, fused, of_int, scalar, to_format, to_int
+from Rattle.x64.specs.Mixes use mixed
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64.specs.Places use
+    Dst, Micro, Result, Src, fetched, imm_val, imm_width, narrow, put, rax, rcx, rdx, rm, stored,
+    to_rm, xm, xm_of
+from Rattle.x64.specs.Shuffles use signs_val
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use
+    Flags, alu_flags, alu_val, carry, extend_val, holds, imul_flags, keeping_carry, mul_flags,
+    not_val, spread_val, swap_val, undefined
+pub from Rattle.x64.specs.Vectors use four, lane_of
+unfoldable pub from Rattle.x64.specs.Vectors use longer
+from Rattle.x64.specs.Wide use divided, high_half, low_half
+from Rattle.x64.types use AluOp, BitOp, Op-Type as Op, ShiftOp, ThreeOp, UnaryOp, WideOp
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Floats use other_format
+from RattleLemmas.Instructions use
+    address_of, gives, gpr, mem, move, perform, reading0, reading1, reading2, reading3, to_gpr,
+    to_mem, to_vec, vec
+from RattleLemmas.Lanes use map_lanes
+from RattleLemmas.Widths use Width, bits, bytes, of_bool, of_ℤ, w128, w32, w64, w8, width_of
+from RattleLemmas.Words use low_part, replace_low, truncate
+from X86.Syntax.General use Sign
+from X86.Syntax.Operand use Length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+
+abbrev pub alu_writes : AluOp → Dst → List Dst
+alu_writes AluOp.Cmp d = []
+alu_writes _ d = [ d ]
+
+abbrev pub alu : AluOp → Width → ℕ → ℕ → Flags → Result
+alu op w a b f = carry op f >>= λ c.
+    gives (put w a (alu_val op c w (low_part w a) (low_part w b)))
+      (alu_flags op c w (low_part w a) (low_part w b))
+
+abbrev pub by_one : AluOp → Width → ℕ → Flags → Result
+by_one op w a f =
+    gives (put w a (alu_val op 0 w (low_part w a) 1))
+      (keeping_carry f (alu_flags op 0 w (low_part w a) 1))
+
+abbrev pub unary : UnaryOp → Width → ℕ → Flags → Result
+unary UnaryOp.Not w a f = gives (put w a (not_val w (low_part w a))) f
+unary UnaryOp.Neg w a f =
+    gives (put w a (alu_val AluOp.Sub 0 w 0 (low_part w a)))
+      (alu_flags AluOp.Sub 0 w 0 (low_part w a))
+unary UnaryOp.Swap w a f = gives (put w a (swap_val w a)) f
+unary UnaryOp.Inc w a f = by_one AluOp.Add w a f
+unary UnaryOp.Dec w a f = by_one AluOp.Sub w a f
+
+abbrev pub shift : ShiftOp → Width → ℕ → ℕ → Flags → Result
+shift op w a n f =
+    gives (shift_val op w (low_part w a) (n % bits w))
+      (shift_flags op w (low_part w a) (n % bits w) f)
+
+abbrev pub bit_writes : BitOp → Dst → List Dst
+bit_writes BitOp.Test d = []
+bit_writes _ d = [ d ]
+
+abbrev pub one_bit : BitOp → Width → ℕ → ℕ → Result
+one_bit op w a n =
+    gives (bit_val op w (low_part w a) (n % bits w)) (bit_flags w (low_part w a) (n % bits w))
+
+abbrev pub three : ThreeOp → Width → ℕ → ℕ → Flags → Result
+three op w a b f = gives (three_val op w a b) (three_flags op w a b f)
+
+abbrev pub imul : Width → ℕ → ℕ → Result
+imul w a b = gives (low_half Sign.signed (bits w) a b) (imul_flags w a b)
+
+abbrev pub mulx : Width → ℕ → ℕ → Flags → Result
+mulx w a b f =
+    some ([ low_half Sign.unsigned (bits w) a b, high_half Sign.unsigned (bits w) a b ], f)
+
+abbrev pub dividing : Sign → Width → ℕ → ℕ → ℕ → Result
+dividing sign w lo hi b = divided sign (bits w) hi lo b >>= λ r. some ([ r.0, r.1 ], undefined)
+
+-- From rax, rdx and the operand to rax and rdx.
+abbrev pub wide : WideOp → Width → ℕ → ℕ → ℕ → Result
+wide WideOp.Mul w lo hi b = mulx w lo b (mul_flags w lo b)
+wide WideOp.Div w lo hi b = dividing Sign.unsigned w lo hi b
+wide WideOp.Idiv w lo hi b = dividing Sign.signed w lo hi b
+wide WideOp.Imul w lo hi b =
+    some ([ low_half Sign.signed (bits w) lo b, high_half Sign.signed (bits w) lo b ],
+      imul_flags w lo b)
+
+-- mul and imul do not read rdx
+abbrev pub wide_high : WideOp → Src
+wide_high WideOp.Mul = gpr rax
+wide_high WideOp.Imul = gpr rax
+wide_high _ = gpr rdx
+
+unfoldable pub meaning : Op → Micro
+meaning (Op.Mov s d p) = move (rm (size s) p) (to_gpr d.n) (low_part (size s))
+meaning (Op.Const d v) = reading0 [ to_gpr d.n ] (gives (v % 2 ^ 64))
+meaning (Op.Store w m r) = move (gpr r.n) (to_mem m (bytes (width w))) (low_part (width w))
+meaning (Op.StoreImm m i) = reading0 [ to_mem m (bytes (imm_width i)) ] (gives (imm_val i))
+meaning (Op.Movzx n d p) = move (rm (narrow n) p) (to_gpr d.n) (low_part (narrow n))
+meaning (Op.Movsx n s d p) =
+    move (rm (narrow n) p) (to_gpr d.n) λ a. extend_val (narrow n) (size s) (low_part (narrow n) a)
+meaning (Op.Movsxd d p) = move (rm w32 p) (to_gpr d.n) λ a. extend_val w32 w64 (low_part w32 a)
+meaning (Op.Lea s d m) = move (address_of m) (to_gpr d.n) (low_part (size s))
+meaning (Op.Prefetch m) = reading1 (address_of m) [] λ a f. some ([], f)
+meaning (Op.Alu op w d p) =
+    reading2 (gpr d.n) (rm (width w) p) (alu_writes op (to_gpr d.n)) (alu op (width w))
+meaning (Op.AluTo op w p r) =
+    reading2 (rm (width w) p) (gpr r.n) (alu_writes op (to_rm (width w) p)) (alu op (width w))
+meaning (Op.AluImm op p i) =
+    reading1 (rm (imm_width i) p) (alu_writes op (to_rm (imm_width i) p))
+      λ a. alu op (imm_width i) a (imm_val i)
+meaning (Op.Test w p r) = reading2 (rm (width w) p) (gpr r.n) [] (alu AluOp.And (width w))
+meaning (Op.TestImm p i) =
+    reading1 (rm (imm_width i) p) [] λ a. alu AluOp.And (imm_width i) a (imm_val i)
+meaning (Op.Unary op w p) = reading1 (rm (width w) p) [ to_rm (width w) p ] (unary op (width w))
+meaning (Op.Shift op s p n) =
+    reading1 (rm (size s) p) [ to_rm (size s) p ] λ a. shift op (size s) a n
+meaning (Op.ShiftCl op s p) =
+    reading2 (rm (size s) p) (gpr rcx) [ to_rm (size s) p ] (shift op (size s))
+meaning (Op.Imul s d p) =
+    reading2 (gpr d.n) (rm (size s) p) [ to_gpr d.n ]
+      λ a b f. imul (size s) (low_part (size s) a) (low_part (size s) b)
+meaning (Op.ImulImm s d p z) =
+    reading1 (rm (size s) p) [ to_gpr d.n ]
+      λ a f. imul (size s) (low_part (size s) a) (of_ℤ (size s) z)
+meaning (Op.Wide op s p) =
+    reading3 (gpr rax) (wide_high op) (rm (size s) p) [ to_gpr rax, to_gpr rdx ]
+      λ a h b f. wide op (size s) (low_part (size s) a) (low_part (size s) h) (low_part (size s) b)
+meaning (Op.Mulx s h l p) =
+    reading2 (gpr rdx) (rm (size s) p) [ to_gpr l.n, to_gpr h.n ]
+      λ a b. mulx (size s) (low_part (size s) a) (low_part (size s) b)
+meaning (Op.Cdq s) = move (gpr rax) (to_gpr rdx) λ a. spread_val (size s) (low_part (size s) a)
+meaning (Op.Set k p) =
+    reading1 (rm w8 p) [ to_rm w8 p ] λ a f. holds k f >>= λ t. gives (put w8 a (of_bool t)) f
+meaning (Op.Cmov k s d p) =
+    reading2 (gpr d.n) (rm (size s) p) [ to_gpr d.n ]
+      λ a b f. holds k f >>= λ t. gives (low_part (size s) (cond t b a)) f
+meaning (Op.Bits op s d p) = reading1 (rm (size s) p) [ to_gpr d.n ] λ a f.
+    gives (bits_val op (size s) (low_part (size s) a))
+      (bits_flags op (size s) (low_part (size s) a))
+meaning (Op.Three op s d p r) =
+    reading2 (rm (size s) p) (gpr r.n) [ to_gpr d.n ]
+      λ a b. three op (size s) (low_part (size s) a) (low_part (size s) b)
+meaning (Op.Rorx s d p n) =
+    move (rm (size s) p) (to_gpr d.n) λ a. rorx_val (size s) (low_part (size s) a) n
+meaning (Op.Bit op s d r) =
+    reading2 (gpr d.n) (gpr r.n) (bit_writes op (to_gpr d.n)) λ a n f. one_bit op (size s) a n
+meaning (Op.FloatLoad t d m) = move (mem m (bytes (width_of (format t)))) (to_vec d.n) λ a. a
+meaning (Op.FloatStore t m x) =
+    move (vec x.n) (to_mem m (bytes (width_of (format t)))) (truncate (width_of (format t)))
+meaning (Op.Movaps d x) = move (vec x.n) (to_vec d.n) λ a. a
+meaning (Op.VecLoad d m) = fetched 16 m (to_vec d.n)
+meaning (Op.VecStore m x) = stored 16 (vec x.n) m
+meaning (Op.ToXmm s d r) = move (gpr r.n) (to_vec d.n) (low_part (size s))
+meaning (Op.FromXmm s d x) = move (vec x.n) (to_gpr d.n) (truncate (size s))
+meaning (Op.FloatArith op t d x p) =
+    scalar (format t) d x (xm (format t) p)
+      λ a b. arith op (format t) a (truncate (width_of (format t)) b)
+meaning (Op.Fma t d x p) =
+    let w = width_of (format t) in
+    reading3 (vec d.n) (vec x.n) (xm (format t) p) [ to_vec d.n ] λ a b c f.
+      gives (replace_low w a (fused (format t) (truncate w b) (truncate w c) (truncate w a))) f
+meaning (Op.MixLanes t d x p) =
+    reading3 (vec d.n) (vec x.n) (xm_of w128 p) [ to_vec d.n ] λ a b c f. gives (mixed 16 t b c a) f
+meaning (Op.Ucomis t x p) =
+    let w = width_of (format t) in
+    reading2 (vec x.n) (xm (format t) p) []
+      λ a b f. some ([], compare_flags (format t) (truncate w a) (truncate w b))
+meaning (Op.IntToFloat t s d x p) =
+    scalar (format t) d x (rm (size s) p) λ a b. of_int (format t) (size s) (low_part (size s) b)
+meaning (Op.FloatToInt t s d p) =
+    move (xm (format t) p) (to_gpr d.n)
+      λ a. to_int (format t) (size s) (truncate (width_of (format t)) a)
+meaning (Op.FloatToFloat t d x p) =
+    scalar (format t) d x (xm (other_format (format t)) p)
+      λ a b. to_format (format t) (truncate (width_of (other_format (format t))) b)
+meaning (Op.Vector by d x p) =
+    reading2 (vec x.n) (xm_of w128 p) [ to_vec d.n ] λ a b f. gives (whole_val by a b) f
+meaning (Op.ShiftLanes op w d x n) =
+    move (vec x.n) (to_vec d.n) (map_lanes 16 (width w) λ a. shift_val op (width w) a n)
+meaning (Op.Pshufd d x n) = move (vec x.n) (to_vec d.n) (four n)
+meaning (Op.Signs w d x) = move (vec x.n) (to_gpr d.n) (signs_val Length.v128 (width w))
+meaning (Op.Long op) = longer op
+
+abbrev pub exec_op : Op → Core → Option Core
+exec_op op = perform (meaning op)

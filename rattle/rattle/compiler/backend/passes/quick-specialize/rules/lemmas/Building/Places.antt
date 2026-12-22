@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a place leads.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.specializer_rules.specs.Lemmas.Sharing use aborts
+from Rattle.specializer_rules.specs.Moves use Arrives
+from Rattle.specializer_rules.specs.Shifting use Stops
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, has_type, type_layout
+from RattleDenotation.Expressions use Locals, evaluate, read, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+use RattleDenotation.Operations
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.EveryLayout use of_every_layout
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Operand, Place, Rvalue, Ty, abort, deref
+use RattleLanguage.Target
+from RattleLanguage.Target use word_bytes
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of, variants_of
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value, aggregate, next_value, no_values, ptr
+use RattleMirOptimizer.Proofs.Locals.Places
+from RattleMirOptimizer.Proofs.Locals.Places use arrived, place_arrives, stopped
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleMirOptimizer.Propagate use type_of_place
+from RattleSpecializer.Code use Instruction, reached
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use Frame, PointsTo, Steps, aligned_as, at
+use RattleTrees.Node
+from RattleTrees.Node use Node, ret
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+record TakesAddresses (target : Target.Target) (layout : Layout) : Type 0 where
+  each : (pointer : Pointer) (bytes : Bytes)
+      → layout.encode 0 (ptr pointer) ≡ some bytes
+      → ltb pointer.address (256 ^ word_bytes target) ≡ true
+
+takes_addresses : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → TakesAddresses declarations.target layout
+takes_addresses declarations =
+    of_every_layout declarations (TakesAddresses declarations.target) (record {
+      of_scalar = elim [
+        | Ty.raw_pointer ↦ record { each = λ _ _ found. grind_qf only (only_if_found _ _ found).0 }
+        | Ty.non_null ↦ record { each = λ _ _ found. grind_qf only (only_if_found _ _ found).0 }
+        | Ty.int _ ↦ record { each = λ _ bytes never. absurd (none-ne-some bytes never) }
+        | Ty.unit ↦ record { each = λ _ bytes never. absurd (none-ne-some bytes never) }
+        | Ty.bool ↦ record { each = λ _ bytes never. absurd (none-ne-some bytes never) }
+        | Ty.float _ ↦ record { each = λ _ bytes never. absurd (none-ne-some bytes never) }
+        | Ty.maybe_nan _ ↦ record { each = λ _ bytes never. absurd (none-ne-some bytes never) }
+        | _ ↦ tt
+      ];
+      of_maybe_uninit =
+          λ _ _ _. record { each = λ _ bytes never. absurd (none-ne-some bytes never) };
+      of_shape =
+          λ _ _ _ _ _ _. record { each = λ _ bytes never. absurd (none-ne-some bytes never) };
+      of_restricted = λ _ _ _ plain _ _ it. record {
+        each = λ pointer _ found.
+            let (bytes, encodes, _) = bind_found (plain.encode 0 (ptr pointer)) _ found in
+            it.each pointer bytes encodes;
+      };
+      with_niche = λ _ _ it. record { each = it.each };
+    })
+
+pub pointer_fits : (new old : Context) (ty : Ty) (pointer : Pointer)
+    → new.declarations ≡ old.declarations
+    → has_type old (ptr pointer) ty ≡ true
+    → has_type new (ptr pointer) Ty.raw_pointer ≡ true
+pointer_fits _ old ty pointer same typed_pointer =
+    let (bytes, found) =
+      some_found (bind (type_layout old ty) λ layout. layout.encode 0 (ptr pointer))
+        typed_pointer in
+    let (layout, has_layout, encodes) = bind_found (type_layout old ty) _ found in
+    let (own, _, laid) = bind_found (concrete old ty) (layout_of old.declarations) has_layout in
+    let small = (takes_addresses old.declarations own layout laid).each pointer bytes encodes in
+    rw same (grind_qf only small)
+
+mod _ (context : Context) (l : Locals) where
+  pub address_gives : (place : Place) (action : Action)
+      → evaluate context l (Rvalue.address_of place) ≡ some action
+      → aborts (some action) ≡ false
+      → (pointer : Pointer) × (action ≡ ret (ptr pointer))
+  address_gives place action found runs = elim (place_arrives context l place) [
+    | stopped result stops same ↦ absurd (by_result result stops (sym (same _) ∙ found))
+    | arrived pointer _ _ same ↦ (pointer, sym (some-injective _ action (sym (same _) ∙ found)))
+  ]
+    where
+      by_result : (result : Option Action) → Places.Stops result → ¬ (result ≡ some action)
+      by_result none _ never = none-ne-some action never
+      by_result (some (Node.op (inl (Operations.abort _)) _)) _ is =
+          false≢true (sym runs ∙ ap aborts (sym is))
+      by_result _ never _ = absurd never
+
+  pub arrives_once : (place : Place) (p q : Pointer) (s t : Concrete)
+      → Arrives context l place p s
+      → Arrives context l place q t
+      → (p ≡ q) × (s ≡ t)
+  arrives_once _ p q s t one two =
+      let both =
+        λ (a : Pointer) (b : Concrete). gives (aggregate b 0 (next_value (ptr a) no_values)) in
+      let same = sym (one both) ∙ two both in (cc only same, cc only same)
+
+  abbrev pub Faults : Place → Type 0
+  Faults place =
+      (next : Pointer → Concrete → Option Action) → with_place context l place next ≡ none
+
+  abbrev pub LandsOn : Place → (Concrete → Type 0) → Type 0
+  LandsOn place P =
+      Faults place
+      ⊎ ((pointer : Pointer) × (ty : Concrete) × Arrives context l place pointer ty × P ty)
+
+  pub faults_either : (kind : Bool) (place : Place) → Faults place → Faults (aligned_as kind place)
+  faults_either true _ faults = faults
+  faults_either false _ faults = faults
+
+  pub arrives_either : (kind : Bool) (place : Place) (pointer : Pointer) (ty : Concrete)
+      → (Arrives context l place pointer ty → Arrives context l (aligned_as kind place) pointer ty)
+        × (Arrives context l (aligned_as kind place) pointer ty
+            → Arrives context l place pointer ty)
+  arrives_either true _ _ _ = (λ arrives. arrives, λ arrives. arrives)
+  arrives_either false _ _ _ = (λ arrives. arrives, λ arrives. arrives)
+
+  pub is_typed : (place : Place) (pointer : Pointer) (ty : Concrete)
+      → Arrives context l place pointer ty
+      → type_of_place context place ≡ some ty
+  is_typed place pointer ty arrives = elim (place_arrives context l place) [
+    | stopped result stops same ↦ absurd (
+        subst Places.Stops (sym (same λ _ _. gives Value.unit) ∙ arrives λ _ _. gives Value.unit)
+          stops)
+    | arrived other own is same ↦
+        is ∙ ap some (arrives_once place other pointer own ty same arrives).1
+  ]
+
+  abbrev pub Next' : Type 0
+  Next' = Pointer → Concrete → Option Action
+
+  abbrev pub Ends : (Next' → Option Action) → Type 0
+  Ends f =
+      ((next : Next') → f next ≡ none)
+      ⊎ ((pointer : Pointer) × (ty : Concrete) × ((next : Next') → f next ≡ next pointer ty) × Unit)
+
+  ends_after : {A : Type 0} (first : Option A) (f : A → Next' → Option Action)
+      → ((a : A) → Ends (f a))
+      → Ends λ next. bind first λ a. f a next
+  ends_after none _ _ = inl λ _. refl
+  ends_after (some a) _ rest = rest a
+
+  field_ends : (variant index : ℕ) (pointer : Pointer) (ty : Concrete) (layout : Layout)
+      → layout_of context.declarations ty ≡ some layout
+      → Ends λ next. with_field context l variant index next pointer ty
+  field_ends variant index _ ty _ laid = rw laid (
+      ends_after (shape_of context.declarations ty) _ λ shape.
+        ends_after (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _ λ _.
+          ends_after (variants_of context.declarations ty) _ λ variants.
+            ends_after (bind (get_elem? variants variant) λ types. get_elem? types index) _
+              λ _. inr (_, _, λ _. refl, tt))
+
+  ends_from : (place : Place) (f : Next' → Pointer → Concrete → Option Action)
+      → LandsOn place (λ ty. is_some (layout_of context.declarations ty) ≡ true)
+      → ((pointer : Pointer) (ty : Concrete) (layout : Layout)
+          → layout_of context.declarations ty ≡ some layout
+          → Ends λ next. f next pointer ty)
+      → Ends λ next. with_place context l place (f next)
+  ends_from _ _ (inl faults) _ = inl λ _. faults _
+  ends_from _ f (inr (pointer, ty, arrives, laid)) rest =
+      let (layout, has_layout) = some_found _ laid in
+      elim (rest pointer ty layout has_layout) [
+        | inl faults ↦ inl λ next. arrives (f next) ∙ faults next
+        | inr (p, t, same, _) ↦ inr (p, t, λ next. arrives (f next) ∙ same next, tt)
+      ]
+
+mod _ (it : Frame) (l : Locals) where
+  abbrev IsSized : Concrete → Type 0
+  IsSized ty = is_some (layout_of it.context.declarations ty) ≡ true
+
+  sized : (place : Place) (P : Concrete → Type 0)
+      → LandsOn it.context l place (λ ty. IsSized ty × P ty)
+      → LandsOn it.context l place IsSized
+  sized _ _ (inl faults) = inl faults
+  sized _ _ (inr (pointer, ty, arrives, facts)) = inr (pointer, ty, arrives, facts.0)
+
+  through_pointer : (a : Operand) (ty : Ty) (own : Concrete) (P : Concrete → Type 0)
+      → concrete it.context ty ≡ some own
+      → P own
+      → (found : Option Pointer) → bind (read it.context l a) as_pointer ≡ found
+      → LandsOn it.context l (deref a ty) P
+  through_pointer _ _ own _ is facts (some pointer) p =
+      inr (pointer, own, λ _. rw (p, is) refl, facts)
+  through_pointer _ _ _ _ _ _ none p = inl λ _. rw p refl
+
+  mutual
+    -- No type on the way lacks a layout, so it doesn't abort.
+    pub arrives_or_faults : {value term : ℕ} {place : Place}
+        → PointsTo it value term place
+        → LandsOn it.context l place
+            λ ty. IsSized ty × ((it.reading.value term ≡ some ty) ⊎ (term ≡ reached))
+    arrives_or_faults (Meaning.by_pointer {pointer = a} {ty} _ (own, value, is, _, laid)) =
+        through_pointer a ty own _ is (laid, inl value) _ refl
+    arrives_or_faults (Meaning.by_folding {place = place} _ _ step reaches) =
+        elim (step_ends step) [
+          | inl faults ↦ inl faults
+          | inr (pointer, ty, arrives, _) ↦
+              let typed_place = is_typed it.context l place pointer ty arrives in
+              inr (pointer, ty, arrives,
+                elim reaches [
+                  | inl (_, value, laid, same) ↦ rw (same ty typed_place) (laid, inl value)
+                  | inr (_, unnamed, laid) ↦ (laid ty typed_place, inr unnamed)
+                ])
+        ]
+
+    pub step_ends : {row : Instruction} {place : Place}
+        → Steps it row place
+        → Ends it.context l (with_place it.context l place)
+    step_ends {row} (Meaning.to_field {place = base} _ points) =
+        ends_from it.context l base (with_field it.context l _ _)
+          (sized base _ (arrives_or_faults points))
+          (field_ends it.context l (row.b / 2 ^ 16) (row.b % 2 ^ 16))
+    step_ends (Meaning.to_element {place = base} {index} _ points _) =
+        ends_after it.context l (bind (read it.context l index) (as_usize it.context)) _ λ at.
+          ends_from it.context l base _ (sized base _ (arrives_or_faults points)) λ pointer. elim [
+            | array_of a n ↦ field_ends it.context l 0 at pointer (array_of a n)
+            | simd_of a n ↦ field_ends it.context l 0 at pointer (simd_of a n)
+            | _ ↦ λ _ _. inl λ _. refl
+          ]
+    step_ends (Meaning.to_further {place = base} {count} _ points _) =
+        ends_after it.context l (bind (read it.context l count) (as_word it.context)) _ λ n.
+          ends_from it.context l base _ (sized base _ (arrives_or_faults points))
+            λ pointer ty layout laid.
+              inr (moved_by it.context pointer (n *ℤ pos layout.size), ty, λ _. rw laid refl, tt)

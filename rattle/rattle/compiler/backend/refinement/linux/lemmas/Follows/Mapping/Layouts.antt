@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The five ways in which the process's pages change.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use Opens
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    Growth, HasVdso, IsLayout, IsPlaced, IsUnclaimed, Layout, Loading, Reservations, frame_for,
+    fresh_is_not_read_only, is_read_only, pages_of, stack_page, writable_is_not_read_only
+from Rattle.x86_processor.specs.Lemmas.User.Matches use has_right
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+use X86.Base.Table
+from X86.State.Translation use AccessKind
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.Pages use mappingOf, readWrite
+from X86User.Linux.State use PageRange, PageState, UserPage
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub by_cases : {A : Type 0} (test : Bool) → (test ≡ true → A) → (test ≡ false → A) → A
+by_cases true on _ = on refl
+by_cases false _ off = off refl
+
+-- Only the entries of these pages change, and perhaps the next frame.
+pub record Rewrites (part : PageRange) (entry : ℕ → Option UserPage) (old new : Layout)
+    : Type 0 where
+  pub same_vdso : new.vdso ≡ old.vdso
+  pub pages : (page : ℕ)
+      → Table.get new.pages page
+        ≡ cond (PageRange.contains part page) (entry page) (Table.get old.pages page)
+  pub exact : (page : ℕ)
+      → PageRange.contains part page ≡ false
+      → Table.get new.exact page ≡ Table.get old.exact page
+
+keeps_vdso : {loading : Loading} {part : PageRange} {entry : ℕ → Option UserPage} {old new : Layout}
+    → HasVdso loading old
+    → Rewrites part entry old new
+    → ((page : ℕ)
+        → PageRange.contains part page ≡ true
+        → is_read_only (Table.get old.pages page) ≡ false)
+    → HasVdso loading new
+keeps_vdso was change is_apart = record {
+  has_room = rw change.same_vdso was.has_room;
+  has_pages = λ page inside. grind_qf only (was.has_pages page (rw change.same_vdso at inside),
+      change.pages page, change.exact page, is_apart page);
+  has_clock = rw change.same_vdso was.has_clock;
+}
+
+mod _ (loading : Loading) {part : PageRange} {entry : ℕ → Option UserPage} {old new : Layout}
+    {window : ℕ → Bool} (change : Rewrites part entry old new) where
+  pub opens_only_part :
+      ((page : ℕ) → PageRange.contains part page ≡ true → is_read_only (entry page) ≡ false)
+      → ((address : ℕ)
+          → PageRange.contains part (address / 4096) ≡ true
+          → (loading.is_loaded address ≡ false) × (window address ≡ true))
+      → Opens loading old new window
+  opens_only_part is_writable is_window kind page _ found =
+      by_cases (PageRange.contains part page)
+        (λ inside. inr (grind_qf only (inside, change.pages page, is_writable page inside),
+          λ address same. is_window address (rw same inside)))
+        λ outside. inl (grind_qf only (found, outside, change.pages page))
+
+  pub opens_no_part :
+      ((kind : AccessKind) (page : ℕ) → frame_for kind (entry page) ≡ none)
+      → Opens loading old new window
+  opens_no_part is_closed kind page _ found =
+      inl (grind_qf only (found, is_closed kind page, change.pages page))
+
+pub record IsFree (layout : Layout) (part : PageRange) : Type 0 where
+  pub in_bounds : 0 < part.first × part.first + part.count < 2 ^ 35
+  pub is_empty :
+      (page : ℕ) → PageRange.contains part page ≡ true → Table.get layout.pages page ≡ none
+
+abbrev pub with_reserved : Reservations → (slot next_frame : ℕ) → PageRange → Reservations
+with_reserved old slot next_frame part = record {
+  holder = λ page. cond (PageRange.contains part page) (some slot) (old.holder page);
+  frame_of = λ page.
+      cond (PageRange.contains part page) (next_frame + page - part.first) (old.frame_of page);
+  page_of =
+      λ frame. cond (leb next_frame frame) (part.first + frame - next_frame) (old.page_of frame);
+  first_spare = next_frame + part.count;
+}
+
+abbrev pub with_released : Reservations → PageRange → Reservations
+with_released old part = record old {
+  holder = λ page. cond (PageRange.contains part page) none (old.holder page);
+}
+
+pub contains_is : (part : PageRange) (page : ℕ)
+    → PageRange.contains part page ≡ leb part.first page && ltb page (part.first + part.count)
+unfolding PageRange.contains
+contains_is _ _ = grind_qf
+
+pub is_an_entry : (kind : AccessKind) (found : Option UserPage) {frame : ℕ}
+    → frame_for kind found ≡ some frame
+    → is_some found ≡ true
+unfolding frame_for
+is_an_entry _ (some _) _ = refl
+is_an_entry _ none same = absurd (none-ne-some _ same)
+
+pub absent_grants_nothing : (kind : AccessKind) → frame_for kind none ≡ none
+unfolding frame_for
+absent_grants_nothing _ = refl
+
+pub reserved_grants_nothing : (kind : AccessKind) (frame : ℕ)
+    → frame_for kind (some (mappingOf readWrite frame PageState.inTransition)) ≡ none
+unfolding x86_user-specs-Proofs-Unfold-all frame_for
+reserved_grants_nothing AccessKind.read _ = refl
+reserved_grants_nothing AccessKind.write _ = refl
+reserved_grants_nothing AccessKind.execute _ = refl
+reserved_grants_nothing _ _ = refl
+
+mapping_grants : (frame : ℕ)
+    → (frame_for AccessKind.read (some (mappingOf readWrite frame PageState.normal)) ≡ some frame)
+      × (frame_for AccessKind.write (some (mappingOf readWrite frame PageState.normal))
+          ≡ some frame)
+unfolding x86_user-specs-Proofs-Unfold-all frame_for
+mapping_grants _ = (refl, refl)
+
+stack_grants : (frame : ℕ) (executable : Bool)
+    → (frame_for AccessKind.read (some (stack_page frame executable)) ≡ some frame)
+      × (frame_for AccessKind.write (some (stack_page frame executable)) ≡ some frame)
+unfolding x86_user-specs-Proofs-Unfold-all frame_for
+stack_grants _ _ = (refl, refl)
+
+mod _ {loading : Loading} {old : Layout} {reserved : Reservations} {mapped : ℕ → Bool}
+    {has_stack : Bool} {growth : Growth}
+    (it : IsLayout loading old reserved mapped has_stack growth) where
+  pub has_entry : (address : ℕ)
+      → loading.is_loaded address || mapped address ≡ true
+      → is_some (Table.get old.pages (address / 4096)) ≡ true
+  has_entry address found = is_an_entry AccessKind.read _ (it.rights AccessKind.read address found)
+
+  pub mapped_is_writable : (address : ℕ)
+      → mapped address ≡ true
+      → is_read_only (Table.get old.pages (address / 4096)) ≡ false
+  mapped_is_writable address found =
+      writable_is_not_read_only _ (it.rights AccessKind.write address (grind_qf only found))
+
+  same_rights : (other : Reservations) (kind : AccessKind) (address : ℕ)
+      → has_right (pages_of loading other mapped) kind address ≡ true
+      → has_right (pages_of loading reserved mapped) kind address ≡ true
+  same_rights _ AccessKind.read _ granted = granted
+  same_rights _ _ _ granted = granted
+
+  pub with_growth : (other : Growth)
+      → (has_stack ≡ false → other ≡ growth)
+      → IsLayout loading old reserved mapped has_stack other
+  with_growth _ same = record {
+    is_loading = it.is_loading;
+    is_apart = it.is_apart;
+    present = it.present;
+    rights = it.rights;
+    held = it.held;
+    spare_is_early = it.spare_is_early;
+    unclaimed = λ first. rw (same first) (it.unclaimed first);
+    is_low = it.is_low;
+    has_vdso = it.has_vdso;
+  }
+
+  mod _ (was : IsUnclaimed loading old reserved mapped growth) where
+    pub after_growing : {new : Layout} (grown : Growth)
+        → loading.stack_room.start / 4096 ≤ grown.low × grown.low < growth.low
+        → Rewrites
+            (PageRange.span grown.low growth.low)
+            (λ page. some (stack_page (reserved.first_spare + page) was.executable))
+            old new
+        → (grown.loaded ≡ growth.loaded)
+          × (grown.set_aside ≡ growth.set_aside)
+          × (new.next_frame ≡ old.next_frame)
+        → (grown.maybe_mapped ≡ []) × (grown.remapping ≡ [])
+        → IsLayout loading new reserved mapped has_stack grown
+    after_growing {new} grown inside change frames is_sure =
+        let entry = λ (page : ℕ). rw contains_is at (change.pages page) in
+        record {
+          is_loading = it.is_loading;
+          is_apart = it.is_apart;
+          present = it.present;
+          rights = λ kind address granted.
+              let had = it.rights kind address granted in
+              grind_qf only (had, is_an_entry kind _ had, inside, entry (address / 4096),
+                was.free (address / 4096));
+          held = λ page is_held. absurd (true≢false (sym is_held ∙ was.none_held page));
+          spare_is_early = rw frames.2 it.spare_is_early;
+          unclaimed = λ _. record {
+            first_low = was.first_low;
+            executable = was.executable;
+            is_mapped = was.is_mapped;
+            bounds = omega (inside, was.bounds);
+            first_page = (was.first_page.0,
+                grind_qf only (was.first_page.1, was.bounds, entry was.first_low),
+                rw frames.0 was.first_page.2);
+            gained = λ page above. grind_qf only (above, inside, entry page, was.gained page);
+            free = λ page below. grind_qf only (below, inside, entry page, was.free page);
+            frames = rw (frames.1, frames.2) was.frames;
+            is_sure = is_sure;
+            none_held = was.none_held;
+          };
+          is_low =
+              λ page exists. grind_qf only (exists, entry page, it.is_low page, was.bounds, inside);
+          has_vdso =
+              keeps_vdso it.has_vdso change
+                λ page found. grind_qf only (rw contains_is at found, inside, was.free page);
+        }
+
+    abbrev pub with_gained : Reservations
+    with_gained = record reserved {
+      frame_of = λ page.
+          cond (leb growth.low page && ltb page was.first_low) (reserved.first_spare + page)
+            (reserved.frame_of page);
+      page_of = λ frame.
+          cond (leb reserved.first_spare frame) (frame - reserved.first_spare)
+            (reserved.page_of frame);
+      first_spare = old.next_frame;
+    }
+
+    pub not_gained : (address : ℕ)
+        → loading.is_loaded address || mapped address ≡ true
+        → leb growth.low (address / 4096) && ltb (address / 4096) was.first_low ≡ false
+    not_gained address found = grind_qf only (it.rights AccessKind.read address found,
+        (it.present address found).0.2, was.gained (address / 4096),
+        stack_grants (reserved.first_spare + address / 4096) was.executable)
+
+    mod _ (in_part : ℕ → Bool)
+        (is_above : (address : ℕ)
+          → in_part address ≡ true
+          → (in_range loading.stack_room address ≡ true) × growth.low ≤ address / 4096) where
+      pub is_gained : (address : ℕ)
+          → in_part address ≡ true
+          → mapped address ≡ false
+          → growth.low ≤ address / 4096 × address / 4096 < was.first_low
+      is_gained address inside absent =
+          grind_qf only (absent, is_above address inside, was.is_mapped address)
+
+      claimed_is_apart : (address : ℕ) → in_part address ≡ true → loading.is_loaded address ≡ false
+      claimed_is_apart address inside =
+          grind_qf only (it.is_apart address, is_gained address inside, not_gained address)
+
+      -- The process takes part of what the stack has.
+      pub after_claiming : IsLayout loading old with_gained in_part true growth
+      after_claiming = record {
+        is_loading = it.is_loading;
+        is_apart = claimed_is_apart;
+        present = λ address found.
+            by_cases (loading.is_loaded address || mapped address)
+              (λ before.
+                grind_qf only
+                  (it.present address before, not_gained address before, it.spare_is_early))
+              λ before.
+                let inside : in_part address ≡ true = grind_qf only (found, before) in
+                let bounds = is_gained address inside (grind_qf only before) in
+                grind_qf only (bounds, is_above address inside, was.bounds, was.frames.1,
+                  was.none_held (address / 4096));
+        rights = λ kind address granted. grind_qf only (granted, it.rights kind address,
+            not_gained address, is_gained address, was.gained (address / 4096),
+            stack_grants (reserved.first_spare + address / 4096) was.executable,
+            it.is_loading.image_is_constant address, it.is_loading.writable_is_loaded address);
+        held = λ page is_held. absurd (true≢false (sym is_held ∙ was.none_held page));
+        spare_is_early = omega;
+        unclaimed = λ never. absurd (true≢false never);
+        is_low = it.is_low;
+        has_vdso = it.has_vdso;
+      }
+
+  mod _ {new : Layout} (slot : ℕ) {part : PageRange} (free : IsFree old part)
+      (change : Rewrites part
+        (λ page.
+          some (mappingOf readWrite (old.next_frame + page - part.first) PageState.inTransition))
+        old new)
+      (more_frames : old.next_frame + part.count ≤ new.next_frame) where
+    abbrev after : Reservations
+    after = with_reserved reserved slot old.next_frame part
+
+    pub is_elsewhere : (page : ℕ)
+        → is_some (Table.get old.pages page) ≡ true
+        → PageRange.contains part page ≡ false
+    is_elsewhere page exists = grind_qf only (exists, free.is_empty page)
+
+    stays_placed : (page : ℕ)
+        → PageRange.contains part page ≡ false
+        → IsPlaced reserved page
+        → IsPlaced after page
+    stays_placed page outside was = (was.0, was.1,
+        grind_qf only (outside, was.2, it.spare_is_early),
+        grind_qf only (outside, was.2, was.3, it.spare_is_early))
+
+    is_placed : (page : ℕ) → PageRange.contains part page ≡ true → IsPlaced after page
+    is_placed page inside =
+        let bounds : part.first ≤ page × page < part.first + part.count =
+          grind_qf only (inside, contains_is part page) in
+        (omega (bounds.0, free.in_bounds.0), omega (bounds.1, free.in_bounds.1),
+          grind_qf only (inside, bounds.0, bounds.1), grind_qf only (inside, bounds.0))
+
+    pub after_reserving : {other : Growth}
+        → has_stack ≡ true
+        → IsLayout loading new
+            (with_reserved reserved slot old.next_frame part)
+            mapped has_stack other
+    after_reserving claimed = record {
+      is_loading = it.is_loading;
+      is_apart = it.is_apart;
+      present = λ address found.
+          let outside = is_elsewhere _ (has_entry address found) in
+          (stays_placed _ outside (it.present address found).0,
+            grind_qf only (outside, (it.present address found).1));
+      rights = λ kind address granted.
+          let was = it.rights kind address (same_rights after kind address granted) in
+          grind_qf only
+            (was, is_elsewhere _ (is_an_entry kind _ was), change.pages (address / 4096));
+      held = λ page is_held.
+          by_cases (PageRange.contains part page)
+            (λ inside. (is_placed page inside, grind_qf only (inside, change.pages page)))
+            λ outside.
+              let was = it.held page (grind_qf only (outside, is_held)) in
+              (stays_placed page outside was.0, grind_qf only (outside, was.1, change.pages page));
+      spare_is_early = omega more_frames;
+      unclaimed = λ never. absurd (true≢false (sym claimed ∙ never));
+      is_low = λ page exists.
+          grind_qf only
+            (exists, change.pages page, contains_is part page, free.in_bounds, it.is_low page);
+      has_vdso =
+          keeps_vdso it.has_vdso change λ page inside. ap is_read_only (free.is_empty page inside);
+    }
+
+  mod _ {new : Layout} {part : PageRange} {entry : ℕ → Option UserPage}
+      (change : Rewrites part entry old new) (no_fewer : old.next_frame ≤ new.next_frame)
+      (in_part : ℕ → Bool)
+      (is_part : (address : ℕ) → in_part address ≡ PageRange.contains part (address / 4096)) where
+    mod _
+        (is_held : (page : ℕ)
+          → PageRange.contains part page ≡ true
+          → is_some (reserved.holder page) ≡ true)
+        (is_ready : (page : ℕ)
+          → PageRange.contains part page ≡ true
+          → entry page ≡ some (mappingOf readWrite (reserved.frame_of page) PageState.normal)) where
+      pub was_absent : (address : ℕ)
+          → in_part address ≡ true
+          → loading.is_loaded address || mapped address ≡ false
+      was_absent address inside =
+          grind_qf only (is_held (address / 4096) (sym (is_part address) ∙ inside),
+            λ (found : loading.is_loaded address || mapped address ≡ true).
+              (it.present address found).1)
+
+      promised_rights : (kind : AccessKind) (address : ℕ)
+          → has_right
+              (pages_of loading (with_released reserved part) λ a. in_part a || mapped a)
+              kind address
+            ≡ true
+          → frame_for kind (Table.get new.pages (address / 4096))
+            ≡ some (reserved.frame_of (address / 4096))
+      promised_rights kind address granted = grind_qf only (granted, it.rights kind address,
+          is_part address, change.pages (address / 4096), is_ready (address / 4096),
+          mapping_grants (reserved.frame_of (address / 4096)), was_absent address,
+          it.is_loading.image_is_constant address)
+
+      pub after_promising : {other : Growth}
+          → has_stack ≡ true
+          → IsLayout loading new
+              (with_released reserved part)
+              (λ address. in_part address || mapped address)
+              has_stack other
+      after_promising claimed = record {
+        is_loading = it.is_loading;
+        is_apart = λ address found. grind_qf only (found, it.is_apart address, was_absent address);
+        present = λ address found.
+            by_cases (PageRange.contains part (address / 4096))
+              (λ inside. ((it.held _ (is_held _ inside)).0, grind_qf only inside))
+              λ outside.
+                let was = it.present address (grind_qf only (found, outside, is_part address)) in
+                (was.0, grind_qf only (outside, was.1));
+        rights = promised_rights;
+        held = λ page still_held.
+            let was = it.held page (grind_qf only still_held) in
+            (was.0, grind_qf only (still_held, was.1, change.pages page));
+        spare_is_early = omega (no_fewer, it.spare_is_early);
+        unclaimed = λ never. absurd (true≢false (sym claimed ∙ never));
+        is_low = λ page exists.
+            by_cases (PageRange.contains part page)
+              (λ inside.
+                let placed = (it.held page (is_held page inside)).0 in (placed.0, placed.1))
+              λ outside. it.is_low page (grind_qf only (exists, outside, change.pages page));
+        has_vdso = keeps_vdso it.has_vdso change λ page inside.
+            ap is_read_only (it.held page (is_held page inside)).1
+            ∙ fresh_is_not_read_only (reserved.frame_of page) PageState.inTransition;
+      }
+
+    mod _
+        (is_own : (address : ℕ)
+          → in_part address ≡ true
+          → (loading.is_loaded address ≡ false)
+            × (is_read_only (Table.get old.pages (address / 4096)) ≡ false)
+            × (is_some (reserved.holder (address / 4096)) ≡ false))
+        (is_gone : (page : ℕ)
+          → is_some (entry page) ≡ true
+          → is_some (Table.get old.pages page) ≡ true)
+        (claimed : has_stack ≡ true) where
+      is_ours : (page : ℕ)
+          → PageRange.contains part page ≡ true
+          → (is_read_only (Table.get old.pages page) ≡ false)
+            × (is_some (reserved.holder page) ≡ false)
+      is_ours page inside =
+          let same : page * 4096 / 4096 ≡ page = omega in
+          let own =
+            is_own (page * 4096)
+              (is_part (page * 4096) ∙ ap (PageRange.contains part) same ∙ inside) in
+          (rw same at own.1, rw same at own.2)
+
+      remaining_rights : (kind : AccessKind) (address : ℕ)
+          → has_right (pages_of loading reserved λ a. not (in_part a) && mapped a) kind address
+            ≡ true
+          → frame_for kind (Table.get new.pages (address / 4096))
+            ≡ some (reserved.frame_of (address / 4096))
+      remaining_rights kind address granted = grind_qf only (granted, it.rights kind address,
+          is_part address, change.pages (address / 4096), is_own address, it.is_apart address,
+          it.is_loading.image_is_constant address, it.is_loading.writable_is_loaded address)
+
+      pub after_unmapping : {other : Growth}
+          → IsLayout loading new reserved
+              (λ address. not (in_part address) && mapped address)
+              has_stack other
+      after_unmapping = record {
+        is_loading = it.is_loading;
+        is_apart = λ address found. grind_qf only (found, it.is_apart address);
+        present = λ address found. it.present address (grind_qf only found);
+        rights = remaining_rights;
+        held = λ page is_held.
+            let was = it.held page is_held in
+            (was.0, grind_qf only (is_held, was.1, change.pages page, is_ours page));
+        spare_is_early = omega (no_fewer, it.spare_is_early);
+        unclaimed = λ never. absurd (true≢false (sym claimed ∙ never));
+        is_low =
+            λ page exists. it.is_low page (grind_qf only (exists, is_gone page, change.pages page));
+        has_vdso = keeps_vdso it.has_vdso change λ page inside. (is_ours page inside).0;
+      }

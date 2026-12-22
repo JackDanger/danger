@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one more read or write does to a program's calls.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.std.specs.System.Io use
+    Reads, ReadsList, Transfers, Writes, WritesList, WritesOn, bytes_gathered, bytes_in, bytes_out,
+    bytes_read, bytes_scattered, bytes_written, count_of, input_of, is_counted, is_transfer,
+    is_vectored, joined, no_write_yet, one_more_write, output_of
+from RattleDenotation.Platform use Exchange
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use all
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], foldr, map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub append_assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] _ _ = refl
+append_assoc (x ∷ a) b c = ap (x ∷◌) (append_assoc a b c)
+
+pub append_nothing : (a : List ℕ) → a ++ [] ≡ a
+append_nothing [] = refl
+append_nothing (x ∷ a) = ap (x ∷◌) (append_nothing a)
+
+pub take-drop : (count : ℕ) (a : List ℕ) → take count a ++ drop count a ≡ a
+take-drop zero _ = refl
+take-drop (suc _) [] = refl
+take-drop (suc count) (x ∷ a) = ap (x ∷◌) (take-drop count a)
+
+pub length_joined : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+length_joined [] _ = omega
+length_joined (_ ∷ a) b = omega (length_joined a b)
+
+pub total_length :
+    (buffers : List (List ℕ)) → length (joined buffers) ≡ foldr ◌+◌ 0 (map length buffers)
+total_length [] = refl
+total_length (first ∷ rest) = omega only (length_joined first (joined rest), total_length rest)
+
+pub joined_append : (a b : List (List ℕ)) → joined (a ++ b) ≡ joined a ++ joined b
+joined_append [] _ = refl
+joined_append (x ∷ a) b =
+    ap (x ++◌) (joined_append a b) ∙ sym (append_assoc x (joined a) (joined b))
+
+pub joined_parts : (count : ℕ) (buffers : List (List ℕ))
+    → joined (take count buffers) ++ joined (drop count buffers) ≡ joined buffers
+joined_parts zero _ = refl
+joined_parts (suc _) [] = refl
+joined_parts (suc count) (x ∷ rest) = append_assoc x _ _ ∙ ap (x ++◌) (joined_parts count rest)
+
+pub taken_is_shorter : {front : List (List ℕ)} (count : ℕ) (buffers : List (List ℕ))
+    → front ≡ take count buffers
+    → length (joined front) ≤ length (joined buffers)
+taken_is_shorter count buffers is = omega only (ap (λ it. length (joined it)) is,
+    ap length (joined_parts count buffers),
+    length_joined (joined (take count buffers)) (joined (drop count buffers)))
+
+pub take_front : (count : ℕ) (a b : List ℕ) → count ≤ length a → take count (a ++ b) ≡ take count a
+take_front zero _ _ _ = refl
+take_front (suc _) [] _ few = absurd (omega only few)
+take_front (suc count) (x ∷ a) b few = ap (x ∷◌) (take_front count a b (omega only few))
+
+pub or_true : (a : Bool) → a || true ≡ true
+or_true true = refl
+or_true false = refl
+
+pub all_and_one_more : (test : Exchange → Bool) (calls : List Exchange) (call : Exchange)
+    → test call ≡ true
+    → all test (calls ++ [ call ]) ≡ all test calls
+all_and_one_more _ [] _ passes = ap (◌&& true) passes
+all_and_one_more test (first ∷ rest) call passes =
+    ap (test first &&◌) (all_and_one_more test rest call passes)
+
+pub count_is : (call : Exchange) (count : ℕ) → call.result ≡ pos count → count_of call ≡ count
+count_is call _ is = ap (λ (it : ℤ). count_of (record call { result = it })) is
+
+abbrev gather : (Exchange → List ℕ) → List Exchange → List ℕ
+gather part calls = joined (map part calls)
+
+gather_one_more : (part : Exchange → List ℕ) (calls : List Exchange) (call : Exchange)
+    → gather part (calls ++ [ call ]) ≡ gather part calls ++ part call
+gather_one_more part [] call = append_nothing (part call)
+gather_one_more part (first ∷ rest) call =
+    ap (part first ++◌) (gather_one_more part rest call) ∙ sym (append_assoc (part first) _ _)
+
+adds :
+    {after : List Exchange} {name : String} {moved : List ℕ} (part : Exchange → List ℕ)
+    (before : List Exchange) (call : Exchange)
+    → before ++ [ call ] ≡ after
+    → call.request.name ≡ name
+    → part (record call { request = record call.request { name = name } }) ≡ moved
+    → gather part after ≡ gather part before ++ moved
+adds part before call is_next is_name is =
+    let named =
+      λ (name : String). part (record call { request = record call.request { name = name } }) in
+    ap (gather part) (sym is_next)
+    ∙ gather_one_more part before call
+    ∙ ap (gather part before ++◌) (ap named is_name ∙ is)
+
+if_it_passes : {name : String} (test : Exchange → Bool) (call : Exchange) (moved : List ℕ)
+    → call.request.name ≡ name
+    → test call ≡ true
+    → cond (test (record call { request = record call.request { name = name } })) moved [] ≡ moved
+if_it_passes test call moved is_name passes =
+    let named =
+      λ (name : String). test (record call { request = record call.request { name = name } }) in
+    ap (λ (b : Bool). cond b moved []) (ap named (sym is_name) ∙ passes)
+
+is_that_transfer : (name : String) (file size : ℕ) (call : Exchange)
+    → is_named name name ≡ true
+    → call.request.name ≡ name
+    → call.request.arguments ≡ [ file, size ]
+    → 0 < size
+    → is_transfer name file call ≡ true
+is_that_transfer _ _ zero _ _ _ _ positive = absurd (omega only positive)
+is_that_transfer name file (suc _) call same is_name arguments _ =
+    let own : eqb file file ≡ true = grind in
+    (λ i.
+      is_transfer name file (record call {
+        request = record call.request { name = is_name i; arguments = arguments i };
+      }))
+    ∙ λ i. same i && own i
+
+is_that_list : {rest : List ℕ} (name : String) (file : ℕ) (call : Exchange)
+    → is_named name name ≡ true
+    → call.request.name ≡ name
+    → call.request.arguments ≡ file ∷ rest
+    → is_vectored name file call ≡ true
+is_that_list name file call same is_name arguments =
+    let own : eqb file file ≡ true = grind in
+    (λ i.
+      is_vectored name file (record call {
+        request = record call.request { name = is_name i; arguments = arguments i };
+      }))
+    ∙ λ i. same i && own i
+
+mod _ {file size : ℕ} {before after : List Exchange} (it : Reads file size before after) where
+  pub is_a_read : is_transfer "read" file it.call ≡ true
+  is_a_read = is_that_transfer "read" file size it.call refl it.name it.arguments it.not_empty
+
+  pub read_adds_input : bytes_in file after ≡ bytes_in file before ++ bytes_read it.call
+  read_adds_input =
+      adds (input_of file) before it.call it.is_next it.name
+        (if_it_passes (is_transfer "read" file) it.call (bytes_read it.call) it.name is_a_read)
+
+  pub read_adds_no_output : (other : ℕ) → bytes_out other after ≡ bytes_out other before ++ []
+  read_adds_no_output other = adds (output_of other) before it.call it.is_next it.name refl
+
+mod _ {file : ℕ} {bytes : List ℕ} {before after : List Exchange}
+    (it : Writes file bytes before after) where
+  pub is_a_write : is_transfer "write" file it.call ≡ true
+  is_a_write =
+      is_that_transfer "write" file (length bytes) it.call refl it.name it.arguments it.not_empty
+
+  pub write_adds_output :
+      bytes_out file after ≡ bytes_out file before ++ take (count_of it.call) bytes
+  write_adds_output =
+      adds (output_of file) before it.call it.is_next it.name
+        (if_it_passes (is_transfer "write" file) it.call (bytes_written it.call) it.name is_a_write)
+      ∙ ap
+          (λ (sent : List (List ℕ)).
+            bytes_out file before ++ take (count_of it.call) (get_or sent 0 []))
+          it.sent
+
+  pub write_adds_no_input : (other : ℕ) → bytes_in other after ≡ bytes_in other before ++ []
+  write_adds_no_input other = adds (input_of other) before it.call it.is_next it.name refl
+
+mod _ {file : ℕ} {sizes : List ℕ} {before after : List Exchange}
+    (it : ReadsList file sizes before after) where
+  pub is_a_readv : is_vectored "readv" file it.call ≡ true
+  is_a_readv = is_that_list "readv" file it.call refl it.name it.arguments
+
+  pub readv_adds_input : bytes_in file after ≡ bytes_in file before ++ bytes_scattered it.call
+  readv_adds_input =
+      adds (input_of file) before it.call it.is_next it.name (
+        if_it_passes (is_vectored "readv" file) it.call (bytes_scattered it.call) it.name
+          is_a_readv)
+
+  pub readv_adds_no_output : (other : ℕ) → bytes_out other after ≡ bytes_out other before ++ []
+  readv_adds_no_output other = adds (output_of other) before it.call it.is_next it.name refl
+
+mod _ {file : ℕ} {buffers : List (List ℕ)} {before after : List Exchange}
+    (it : WritesList file buffers before after) where
+  pub is_a_writev : is_vectored "writev" file it.call ≡ true
+  is_a_writev = is_that_list "writev" file it.call refl it.name it.arguments
+
+  pub writev_adds_output :
+      bytes_out file after ≡ bytes_out file before ++ take (count_of it.call) (joined buffers)
+  writev_adds_output = adds (output_of file) before it.call it.is_next it.name (
+      if_it_passes (is_vectored "writev" file) it.call (bytes_gathered it.call) it.name is_a_writev
+      ∙ ap (λ sent. take (count_of it.call) (joined sent)) it.sent)
+
+  pub writev_adds_no_input : (other : ℕ) → bytes_in other after ≡ bytes_in other before ++ []
+  writev_adds_no_input other = adds (input_of other) before it.call it.is_next it.name refl
+
+mod _ {input output : ℕ} {before after : List Exchange} {read written : List ℕ}
+    (so_far : Transfers input output before read written) where
+  still_nothing_else : (call : Exchange)
+      → before ++ [ call ] ≡ after
+      → is_counted input output call ≡ true
+      → all (is_counted input output) after ≡ true
+  still_nothing_else call is_next counts =
+      ap (all (is_counted input output)) (sym is_next)
+      ∙ all_and_one_more (is_counted input output) before call counts
+      ∙ so_far.nothing_else
+
+  pub read_transfers : {size : ℕ} (it : Reads input size before after)
+      → Transfers input output after (read ++ bytes_read it.call) written
+  read_transfers it = record {
+    nothing_else = still_nothing_else it.call it.is_next λ i.
+        (is_a_read it i || is_vectored "readv" input it.call)
+        || (is_transfer "write" output it.call || is_vectored "writev" output it.call);
+    reads = read_adds_input it ∙ ap (◌++ bytes_read it.call) so_far.reads;
+    writes = read_adds_no_output it output ∙ append_nothing _ ∙ so_far.writes;
+  }
+
+  pub write_transfers : {bytes : List ℕ} (it : Writes output bytes before after)
+      → Transfers input output after read (written ++ take (count_of it.call) bytes)
+  write_transfers {bytes} it =
+      let reading = is_transfer "read" input it.call || is_vectored "readv" input it.call in
+      record {
+        nothing_else = still_nothing_else it.call it.is_next (
+          (λ i. reading || (is_a_write it i || is_vectored "writev" output it.call))
+          ∙ or_true reading);
+        reads = write_adds_no_input it input ∙ append_nothing _ ∙ so_far.reads;
+        writes = write_adds_output it ∙ ap (◌++ take (count_of it.call) bytes) so_far.writes;
+      }
+
+-- For `write_all`.
+pub writes_transfer :
+    {input output : ℕ} {read written bytes : List ℕ} {before after : List Exchange} {left : List ℕ}
+    → Transfers input output before read written
+    → WritesOn output bytes before after left
+    → (sent : List ℕ) × (sent ++ left ≡ bytes) × Transfers input output after read (written ++ sent)
+writes_transfer {input} {output} {read} {written} {before} so_far no_write_yet =
+    ([], refl, subst (Transfers input output before read) (sym (append_nothing written)) so_far)
+writes_transfer {input} {output} {read} {written} so_far (one_more_write _ after left earlier it) =
+    let (sent, is_all, until_then) = writes_transfer so_far earlier in
+    let count = count_of it.call in
+    (sent ++ take count left,
+      append_assoc sent _ _ ∙ ap (sent ++◌) (take-drop count left) ∙ is_all,
+      subst (Transfers input output after read) (append_assoc written sent _)
+        (write_transfers until_then it))
+
+-- A buffer of `AreFilled`, as a function of what it received.
+pub filled_with : {old new got : List ℕ}
+    → take (length got) new ≡ got
+    → drop (length got) new ≡ drop (length got) old
+    → new ≡ got ++ drop (length got) old
+filled_with {new = new} {got = got} start rest = sym (take-drop (length got) new) ∙ λ i. start i ++ rest i

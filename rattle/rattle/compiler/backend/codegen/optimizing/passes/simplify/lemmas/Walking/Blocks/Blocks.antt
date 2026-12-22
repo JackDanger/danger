@@ -1,0 +1,503 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- walk_block's clause from its callees' clauses, in the order of the code.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.mid.specs.Edges use edge_at, edge_count
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, branch, graph, jump, return, stuck, switch
+from Rattle.mid.specs.TheConstants use REGS
+from Rattle.mid.types use Term
+from Rattle.mid_flow.types use dom-Dom as Dom
+from Rattle.simplify.specs.Checks.Forming use
+    Earlier, Listed, Numbered, depth_of, extent, idom, nth, place
+from Rattle.simplify.specs.Kept use Good
+from Rattle.simplify.specs.Lemmas.Editing.Trees use Listed-nth, parent_is
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Lines use code_is, has_code, in_taken, taken_in
+from Rattle.simplify.specs.Walk.Between use
+    At, Ended, Ending, EntersBlock, Finishes, Gone, Leaves', Passes', Point, Ready, Rewinds,
+    Rewound, RewritesEnd, Setting, StartsRows, Stays, Tries, ValuesMoved, Whole, WritesPhis,
+    block_at, code_in, live_after, order_in, parent_in, parent_raw, source_end, source_of
+from Rattle.simplify.specs.Walk.Told use WalkOk, out_of, values_of
+from Rattle.simplify.specs.Walk.Values use History, Undone, known_at, log_at
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-state-Walk as Walker, walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Uses use All
+from Rattle.walk_theory.specs.Defined use block_lines, has
+from Rattle.walk_theory.specs.Formed use skeleton
+from Rattle.walk_theory.specs.Lemmas.Defined use
+    Above-then, Bool-cases, at_has, has-mem, mem-has, mem_index
+from Rattle.walk_theory.specs.Lemmas.Running use All-Paid, Walked-from
+from Rattle.walk_theory.specs.Running use Due, Finished, Log, Settled
+from Rattle.walk_theory.specs.Walked use
+    Above, Leads, SourceClear, Strict, TargetClear, Tree, Wordy, here, up
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb, false_unless_Passes
+from RattleLemmas.Tests use Passes as T
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_or, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- undoing the log
+pub History-Undone : (v v' : Values) (mark : ℕ) (h : ℕ → ℕ → Known)
+    → mark ≤ v.nlog
+    → Undone v v' mark
+    → History v h
+    → History v' h
+History-Undone v v' mark h low u H =
+    (λ r l. subst (λ (n : ℕ). h n r ≡ known_at v' r) (sym u.at_mark) (sym (u.back h H r l)),
+      λ i r l m.
+        let below : i < mark = subst (λ (n : ℕ). i < n) u.at_mark l in
+        let step = H.1 i r (omega (below, low)) m in rw (u.kept i below) step)
+
+-- a register that no entry of the log from j on names knows at j what it knows now
+pub History-clean : (v : Values) (h : ℕ → ℕ → Known) (x : ℕ)
+    → x < REGS
+    → History v h
+    → (d j : ℕ) → j + d ≡ v.nlog
+    → ((i : ℕ) → j ≤ i → i < v.nlog → ¬ (x ≡ (log_at v i).reg.id))
+    → h j x ≡ known_at v x
+History-clean v h x small H zero j e free =
+    let at_end : j ≡ v.nlog = omega e in rw at_end (H.0 x small)
+History-clean v h x small H (suc d) j e free =
+    let step = H.1 j x (omega e) small in
+    let next = History-clean v h x small H d (j + 1) (omega e) λ i l m. free i (omega l) m in
+    rw
+      (false_unless_Passes (eqb x (log_at v j).reg.id)
+        λ t. free j omega (omega e) (eq_of_Passes-eqb x (log_at v j).reg.id t))
+      at step
+    ∙ next
+
+-- ---- the tree
+
+mod _ (S : Setting) (ready : Ready S) where
+  abbrev D : Dom
+  D = S.a.dom
+
+  abbrev N : Numbered S.f S.a S.roles
+  N = ready.ssa.1
+
+  pub not_root : (i : ℕ) → 0 < i → i < S.a.graph.norder → ¬ (block_at S i ≡ 0)
+  not_root i z l e =
+      let p : place D (block_at S i) ≡ i = N.tree.placed i l in
+      let q : place D (block_at S 0) ≡ 0 = N.tree.placed 0 N.tree.some_block in
+      let r : block_at S 0 ≡ 0 = N.tree.rooted.entry in
+      let p₀ : place D 0 ≡ i = rw e at p in let q₀ : place D 0 ≡ 0 = rw r at q in omega (p₀, q₀, z)
+
+  -- the block's parent is above the block before it
+  pub parent_live : (i : ℕ)
+      → 0 < i
+      → i < S.a.graph.norder
+      → Above (skeleton (parent_raw S)) (idom D (block_at S i)) (block_at S (i - 1))
+  parent_live i z l =
+      let pa = idom D (block_at S i) in
+      let listed = N.tree.rooted.parents i l z in
+      let ins = N.inside i z l in
+      let q = place D pa in
+      let closed = N.tree.closed q (omega (listed.0, l)) in
+      let e : extent D (nth D q) ≡ extent D pa = ap (extent D) listed.1 in
+      let top : i - 1 < q + extent D (nth D q) = omega (ins.1, N.wide i l, e, z) in
+      rw listed.1 at (closed.1 (i - 1) (omega (listed.0, z)) top)
+
+  -- a block above a block that is no root is above its parent
+  pub Strict-parent : (i a : ℕ)
+      → 0 < i
+      → i < S.a.graph.norder
+      → Strict (skeleton (parent_raw S)) a (block_at S i)
+      → Above (skeleton (parent_raw S)) a (idom D (block_at S i))
+  Strict-parent i a z l s =
+      let same_p : s.parent ≡ idom D (block_at S i) =
+        some-injective _ _ (sym s.of ∙ parent_is D (block_at S i) (not_root i z l)) in
+      rw (← same_p) s.above
+
+-- ---- places in the tree
+mod _ (S : Setting) (ready : Ready S) where
+  abbrev D₂ : Dom
+  D₂ = S.a.dom
+
+  abbrev N₂ : Numbered S.f S.a S.roles
+  N₂ = ready.ssa.1
+
+  abbrev n : ℕ
+  n = S.a.graph.norder
+
+  pub parent_place : {c p : ℕ}
+      → Listed D₂ n c
+      → parent_raw S c ≡ some p
+      → (place D₂ p < place D₂ c) × Listed D₂ n p
+  parent_place {c} {p} l e =
+      let not_root : ¬ (c ≡ 0) = λ z. none-ne-some p (rw z at e) in
+      let at_c : nth D₂ (place D₂ c) ≡ c = l.1 in
+      let positive : 0 < place D₂ c = elim (ℕ_discrete (place D₂ c) 0) [
+        | yes z ↦ absurd (not_root (sym at_c ∙ rw z N₂.tree.rooted.entry))
+        | no z ↦ omega z
+      ] in
+      let up_is : p ≡ idom D₂ c = some-injective p _ (sym e ∙ parent_is D₂ c not_root) in
+      let Listed-p = rw at_c at (N₂.tree.rooted.parents (place D₂ c) l.0 positive) in
+      rw up_is (Listed-p.0, (omega (Listed-p.0, l.0), Listed-p.1))
+
+  pub Above-place :
+      {a c : ℕ} → Listed D₂ n c → Above (skeleton (parent_raw S)) a c → place D₂ a ≤ place D₂ c
+  Above-place l here = omega
+  Above-place l (up e h) = let st = parent_place l e in omega (st.0, Above-place st.1 h)
+
+  pub Strict-place :
+      {a c : ℕ} → Listed D₂ n c → Strict (skeleton (parent_raw S)) a c → place D₂ a < place D₂ c
+  Strict-place l s = let st = parent_place l s.of in omega (st.0, Above-place st.1 s.above)
+
+  pub Listed-has : {x : ℕ} → Listed D₂ n x → has (order_in S) x ≡ true
+  Listed-has {x} l = mem-has (order_in S) x (
+      rw (← l.1) (
+        taken_in (λ (q : Label). q.id) D₂.preorder n (place D₂ x) (record { id = 0 }) l.0
+          (omega (l.0, N₂.tree.rows))))
+
+  pub has-Listed : {x : ℕ} → has (order_in S) x ≡ true → Listed D₂ n x
+  has-Listed {x} e =
+      let k =
+        in_taken (λ (q : Label). q.id) D₂.preorder n (record { id = 0 }) x
+          (has-mem (order_in S) x e) in
+      rw (← k.2) (Listed-nth D₂ n S.f.nblocks N₂.tree k.0 k.1)
+
+  pub block_Listed : (i : ℕ) → i < n → Listed D₂ n (block_at S i)
+  block_Listed i l = Listed-nth D₂ n S.f.nblocks N₂.tree i l
+
+  pub above_in : {a c : ℕ}
+      → Listed D₂ n c
+      → Above (skeleton (parent_raw S)) a c
+      → Above (skeleton (parent_in S)) a c
+  above_in l here = here
+  above_in l (up {b} {p} e h) =
+      let st = parent_place l e in up {b = b} {p = p} (rw (Listed-has l) e) (above_in st.1 h)
+
+-- ---- undoing the log
+mod _ (S : Setting) (ready : Ready S) (i : ℕ) (w w' : Walker) (mark : ℕ) (ok : WalkOk w)
+    (pos : 0 < i) (small : i < S.a.graph.norder) (at : w.block.id ≡ block_at S i)
+    (gone : Gone S i w) (only : ValuesMoved w w')
+    (undone : Undone (values_of w) (values_of w') mark) where
+  abbrev p₀ : ℕ
+  p₀ = idom S.a.dom (block_at S i)
+
+  abbrev E₀ : ℕ → Ended
+  E₀ = gone.ended
+
+  live_p : live_after S i p₀
+  live_p = (pos, parent_live S ready i pos small)
+
+  Stays-p : Stays S (E₀ p₀) p₀ w gone.history
+  Stays-p = gone.tied.stays p₀ live_p
+
+  pub rewinds_of : mark ≡ get_or (values_of w).log_at_depth (depth_of S.a.dom p₀) 0 → Rewound S i w'
+  rewinds_of is_mark =
+      let h = gone.history in
+      let T₀ = gone.tied in
+      let mark_p : mark ≡ (E₀ p₀).values.nlog = is_mark ∙ gone.tied.marks p₀ live_p in
+      let low : mark ≤ (values_of w).nlog = rw mark_p Stays-p.short in
+      let H' = History-Undone (values_of w) (values_of w') mark h low undone T₀.history in
+      let listed = ready.ssa.1.tree.rooted.parents i small pos in
+      let settled_p : T (gone.log.settled p₀) =
+        rw listed.1 at (gone.ledger.settled (place S.a.dom p₀) listed.0) in
+      let has_p : has (order_in S) p₀ ≡ true =
+        Listed-has S ready (omega (listed.0, small), listed.1) in
+      let near : (r : ℕ) → T ((E₀ p₀).sc r) → r < REGS =
+        λ r s. omega (Stays-p.below r s, ok.readable.sized.nregs) in
+      let below_mark : (j : ℕ) → j < (values_of w').nlog → j < mark =
+        λ j l. rw undone.at_mark at l in
+      record {
+        log = gone.log;
+        ended = E₀;
+        history = h;
+        ever = gone.ever;
+        block = rw only.block at;
+        ledger = gone.ledger;
+        tied = record {
+          works = record {
+            source = only.source ∙ T₀.works.source;
+            analyses = only.analyses ∙ T₀.works.analyses;
+            area = rw only.out T₀.works.area;
+            nblocks = rw only.out T₀.works.nblocks;
+            regs = rw only.out T₀.works.regs;
+            params = rw only.out T₀.works.params;
+            roles = λ r l. rw only.roles (T₀.works.roles r l);
+          };
+          codes = λ b l t. rw only.out (T₀.codes b l t);
+          runs = λ b j l t m. rw only.out (T₀.runs b j l t (rw only.out at m));
+          history = H';
+          logged =
+              λ j l. let m = below_mark j l in rw (undone.kept j m) (T₀.logged j (omega (m, low)));
+          ever_below = λ x e. rw only.out (T₀.ever_below x e);
+          marks = λ a s. rw undone.same.depths (
+              T₀.marks a (pos,
+                Above-then (skeleton (parent_raw S)) (Strict-parent S ready i a pos small s)
+                  (parent_live S ready i pos small)));
+          names_fresh = λ x. rw only.versions (T₀.names_fresh x);
+          version_below = λ l m. rw (only.edges, only.versions) (T₀.version_below l m);
+          keeping = λ l v m z t n c. rw only.edges (T₀.keeping l v m z t n c);
+          entered_home = λ l m. rw only.edges (T₀.entered_home l m);
+          entered_from = λ l m. rw only.edges (T₀.entered_from l m);
+          ends_read = λ b m. rw only.out (T₀.ends_read b m);
+          ends_words = λ b m. rw only.out (T₀.ends_words b m);
+          version_now = rw (only.version, only.versions) T₀.version_now;
+          sc-ever = T₀.sc-ever;
+          unclosed = λ x l n. rw only.out (T₀.unclosed x l n);
+          from_settled = λ l m z. rw only.edges (T₀.from_settled l m (rw only.edges at z));
+          unwalked = λ x e q. T₀.unwalked x e (rw only.edges at q);
+          join_names = λ x a l e. rw undone.same.names (T₀.join_names x a l e);
+          inputs_in = λ r n q v k e. T₀.inputs_in r n q v k (rw only.phis at e);
+          homes_in = λ x e. rw undone.same.home (T₀.homes_in x e);
+          stays = λ a s.
+              let above = Strict-parent S ready i a pos small s in
+              let st = T₀.stays a (pos,
+                Above-then (skeleton (parent_raw S)) above (parent_live S ready i pos small)) in
+              record {
+                short = rw (undone.at_mark, mark_p) (gone.ledger.rising a p₀ has_p settled_p above);
+                log = λ j l.
+                    let m : j < mark =
+                      rw mark_p (omega (l, gone.ledger.rising a p₀ has_p settled_p above)) in
+                    undone.kept j m ∙ st.log j l;
+                known = st.known;
+                writer = λ r q. rw undone.same.writer (st.writer r q);
+                home = λ r q. rw undone.same.home (st.home r q);
+                below = λ r q. rw only.out (st.below r q);
+                names = λ r q. rw undone.same.names (st.names r q);
+                rows = rw only.table st.rows;
+                kept = λ j l. rw only.table (st.kept j l);
+                later = λ j l m. rw only.table (st.later j l (rw only.table at m));
+                insts = rw only.out st.insts;
+                same_rows = λ j l. rw only.out (st.same_rows j l);
+              };
+          books = rw (only.phis, only.edges) T₀.books;
+          fresh = λ x low₁ no.
+              let low₂ : x < REGS = omega (low₁, ready.good.0.nregs) in
+              let clean =
+                History-clean (values_of w) h x low₂ T₀.history ((values_of w).nlog - mark) mark
+                  (omega low) λ j l m e. no (rw e (T₀.logged j m)) in
+              let kept = T₀.fresh x low₁ no in
+              (undone.back h T₀.history x low₂ ∙ clean ∙ kept.0, rw undone.same.writer kept.1,
+                rw undone.same.home kept.2);
+          unborn = λ x l n. rw undone.same.names (T₀.unborn x l n);
+          value_role = λ x e. rw only.roles (T₀.value_role x e);
+          written = T₀.written;
+          home_says = λ x e t. rw undone.same.home (T₀.home_says x e (rw undone.same.home at t));
+        };
+        entered_only = gone.entered_only;
+        homes_settled = λ x e. rw undone.same.home (gone.homes_settled x e);
+        empty = λ e. absurd (omega (e, pos));
+        root_names_lem = λ e. absurd (omega (e, pos));
+        root_inputs = λ e. absurd (omega (e, pos));
+        root_kept = λ e. absurd (omega (e, pos));
+        rows_walked = λ j l. rw only.table (gone.rows_walked j (rw only.table at l));
+        counted = λ l m. rw only.edges (gone.counted l m);
+        back = λ p e.
+            let same_p : p ≡ p₀ =
+              some-injective _ _
+                (sym e ∙ parent_is S.a.dom (block_at S i) (not_root S ready i pos small)) in
+            rw same_p (undone.at_mark ∙ mark_p,
+              λ r s. undone.back h T₀.history r (near r s) ∙ rw mark_p (Stays-p.known r s));
+      }
+
+-- ---- the end of the walk
+pub lines_at :
+    (G : Graph) (b : ℕ) (c : Code) → get_elem? G.blocks b ≡ some c → block_lines G b ≡ c.0
+lines_at G b c at = rw (block_lines, at) refl
+
+pub Above-same :
+    (T U : Tree) → ((b : ℕ) → T.parent b ≡ U.parent b) → {a b : ℕ} → Above T a b → Above U a b
+Above-same T U same here = here
+Above-same T U same (up {b} {p} e h) = up {b = b} {p = p} (sym (same b) ∙ e) (Above-same T U same h)
+
+pub Strict-same :
+    (T U : Tree) → ((b : ℕ) → T.parent b ≡ U.parent b) → {a b : ℕ} → Strict T a b → Strict U a b
+Strict-same T U same s = record {
+  parent = s.parent;
+  of = sym (same _) ∙ s.of;
+  above = Above-same T U same s.above;
+}
+
+mod _ (S : Setting) (ready : Ready S) (w : Walker) (good : Good (out_of w))
+    (wordy : (b : ℕ) (c' : Code) → get_elem? (graph (out_of w)).blocks b ≡ some c' → All Wordy c'.0)
+    (gone : Gone S S.a.graph.norder w) where
+  abbrev L : Log
+  L = gone.log
+
+  abbrev E : ℕ → Ended
+  E = gone.ended
+
+  in_order : (b : ℕ) → has (order_in S) b ≡ true → T (L.settled b)
+  in_order b e =
+      let k =
+        in_taken (λ (l : Label). l.id) S.a.dom.preorder S.a.graph.norder (record { id = 0 }) b
+          (has-mem (order_in S) b e) in
+      rw (← k.2) (gone.ledger.settled k.0 k.1)
+
+  all_settled : (b : ℕ) → T (L.settled b)
+  all_settled b = elim (Bool-cases (has (order_in S) b)) [
+    | inl e ↦ in_order b e
+    | inr e ↦ (gone.ledger.outside b e).0
+  ]
+
+  root_none : parent_in S 0 ≡ none
+  root_none = elim (Bool-cases (has (order_in S) 0)) [ inl e ↦ rw e refl | inr e ↦ rw e refl ]
+
+  pub finished : Finished (parent_in S) (source_of S) (graph (out_of w)) L
+  unfolding graph
+  finished = record {
+    area = gone.tied.works.area;
+    params = gone.tied.works.params;
+    root = root_none;
+    first = gone.ledger.first (gone.ledger.entered 0 (all_settled 0));
+    stable = gone.ledger.stable;
+    clear = λ a b c c' s at at'.
+        let same_c = lines_at (source_of S) b c at in
+        let same_c' : code_in (out_of w) b ≡ c' =
+          sym (code_is (out_of w) S.roles good b c' at').1 in
+        let near₀ : b < S.f.nblocks = (code_is S.f S.roles ready.good b c at).0 in
+        let same_e : (E b).code ≡ c' = sym (gone.tied.codes b near₀ (all_settled b)) ∙ same_c' in
+        let held = gone.ledger.clear a b (all_settled b) (Strict-same _ _ (λ x. refl) s) in
+        subst (λ (ls : List Line). All (λ f. SourceClear ls f × TargetClear c'.0 f) (L.facts a))
+          same_c
+          (subst
+            (λ (p : Code).
+              All (λ f. SourceClear (block_lines (source_of S) b) f × TargetClear p.0 f)
+                (L.facts a))
+            same_e held);
+    unnamed = λ a b s. gone.ledger.unnamed a b (all_settled b) (Strict-same _ _ (λ x. refl) s);
+    met = All-Paid L gone.ledger.paid (entered-All L.due gone.ledger.dues_in);
+    blocks = λ b c at.
+        let h = code_is S.f S.roles ready.good b c at in
+        let near : b < (out_of w).nblocks = omega (h.0, gone.tied.works.nblocks) in
+        let same_c : source_end S b ≡ c.1 = rw h.1 refl in
+        let same_e : (E b).code ≡ code_in (out_of w) b =
+          sym (gone.tied.codes b h.0 (all_settled b)) in
+        let held = gone.ledger.walked b (all_settled b) in
+        let out =
+          subst
+            (λ (p : Code).
+              Settled (parent_in S) (source_of S) L b p.1 (source_end S b)
+                (block_lines (source_of S) b) p.0)
+            same_e held in
+        let mid =
+          subst
+            (λ (e : End).
+              Settled (parent_in S) (source_of S) L b (code_in (out_of w) b).1 e
+                (block_lines (source_of S) b) (code_in (out_of w) b).0)
+            same_c out in
+        (code_in (out_of w) b, has_code (out_of w) S.roles good b near,
+          subst
+            (λ (ls : List Line).
+              Settled (parent_in S) (source_of S) L b (code_in (out_of w) b).1 c.1 ls
+                (code_in (out_of w) b).0)
+            (lines_at (source_of S) b c at) mid);
+    wordy = wordy;
+  }
+    where
+      entered-All : (ds : List Due)
+          → All (λ (d : Due). (has (order_in S) d.to ≡ true) × ¬ (d.to ≡ 0)) ds
+          → All (λ (d : Due). T (L.entered d.to)) ds
+      entered-All [] h = tt
+      entered-All (d ∷ ds) h = (gone.ledger.entered d.to (all_settled d.to), entered-All ds h.1)
+
+pub finishes : (w : Walker) → Finishes w
+finishes w S ready good wordy gone =
+    Walked-from (parent_in S) (source_of S) (graph (out_of w)) gone.log
+      (finished S ready w good wordy gone)
+
+-- where a block goes does not turn on the tree
+Leads-raw : (t t' : Tree) (b : ℕ) (e : End) (l : ℕ) → Leads t b e l → Leads t' b e l
+Leads-raw t t' b (jump x) l h = h
+Leads-raw t t' b (branch q x y) l h = h
+Leads-raw t t' b (switch r cs o) l h = h
+Leads-raw t t' b (return vs) l h = h
+Leads-raw t t' b stuck l h = h
+
+-- an edge of an end goes to a block of the walk
+Ending-order :
+    (S : Setting) (ready : Ready S) (i : ℕ) (small : i < S.a.graph.norder) (w : Walker) (g : Point)
+    (term : Term)
+    → Ending S i w g term
+    → (k : ℕ) → k < edge_count term
+    → has (order_in S) (edge_at (out_of w) term k) ≡ true
+Ending-order S ready i small w g term C k l =
+    let b = block_at S i in
+    let lead = C.kept _ (C.leads k l) in
+    let inside = has-mem (order_in S) b (Listed-has S ready (block_Listed S ready i small)) in
+    let index = mem_index (order_in S) b inside in
+    let near : b < S.f.nblocks = ready.ssa.1.tree.rooted.inside i small in
+    let code = has_code S.f S.roles ready.good b near in
+    let e₃ =
+      ready.ssa.0.edges index.0 b _ _ index.1 code
+        (Leads-raw (skeleton (parent_in S)) (skeleton (parent_raw S)) b (source_end S b) _ lead) in
+    at_has (order_in S) e₃.1.0 _ e₃.1.1
+
+mod _ (S : Setting) (i : ℕ) (ready : Ready S) (small : i < S.a.graph.norder) where
+  -- the block is cut off
+  pub cut_off : (w₀ w₁ w₂ w₃ : Walker)
+      → w₀.block.id ≡ block_at S i
+      → Rewinds w₀ w₁
+      → EntersBlock w₁ w₂ false
+      → Passes' w₂ w₃
+      → Gone S i w₀
+      → Whole w₂
+      → Gone S (i + 1) w₃
+  cut_off w₀ w₁ w₂ w₃ at rewinds enters passes gone whole =
+      passes S i ready small
+        ((enters S i ready small (rewinds S i ready small at gone) whole).1 refl)
+
+  -- the block is entered: each step goes on where nothing has run out by its end, and a table that
+  -- ran out stays so
+  pub entered : (w₀ w₁ w₂ w₃ w₄ w₅ w₆ w₇ w₈ w₉ : Walker) (term : Term)
+      → w₀.block.id ≡ block_at S i
+      → Rewinds w₀ w₁
+      → EntersBlock w₁ w₂ true
+      → StartsRows w₂ w₃
+      → ((g : Point)
+          → At S i 0 w₃ g
+          → Whole w₄
+          → (g' : Point) × At S i (length (block_lines (source_of S) (block_at S i))) w₄ g')
+      → RewritesEnd w₄ w₅ term
+      → WritesPhis w₅ w₆ term
+      → Leaves' w₆ w₇ term
+      → Tries w₇ w₈ term
+      → Passes' w₈ w₉
+      → ((k : ℕ) → edge_at (out_of w₇) term k ≡ edge_at (out_of w₆) term k)
+      → Gone S i w₀
+      → Whole w₂
+      → Whole w₃
+      → Whole w₄
+      → Whole w₅
+      → Whole w₆
+      → Whole w₇
+      → Whole w₈
+      → Gone S (i + 1) w₉
+  entered w₀ w₁ w₂ w₃ w₄ w₅ w₆ w₇ w₈ w₉ term at rewinds enters starts lines ends phis leaves tries
+        passes same_edges gone h₂ h₃ h₄ h₅ h₆ h₇ h₈ =
+      let s₀ = (enters S i ready small (rewinds S i ready small at gone) h₂).0 refl in
+      let s₁ = lines s₀.0 (starts S i s₀.0 ready s₀.1 s₀.2 s₀.3 h₃) h₄ in
+      let s₂ = ends S i s₁.0 ready small s₁.1 h₅ in
+      let s₃ = phis S i s₂.0 ready small s₂.1 h₆ in
+      let in_order₂ : (k : ℕ)
+          → k < edge_count term
+          → has (order_in S) (edge_at (out_of w₇) term k) ≡ true =
+        λ k l. rw (same_edges k) (Ending-order S ready i small w₆ s₃.0 term s₃.1.ending k l) in
+      passes S i ready small
+        (tries S i ready in_order₂ (leaves S i s₃.0 ready small s₃.1 s₃.2 h₇) h₈)
+
+-- a parent in the analyses is a parent in the walk
+pub Strict-in : (S : Setting) (ready : Ready S) (i : ℕ) (small : i < S.a.graph.norder) (a : ℕ)
+    → Strict (skeleton (parent_raw S)) a (block_at S i)
+    → Strict (skeleton (parent_in S)) a (block_at S i)
+Strict-in S ready i small a s =
+    let l = block_Listed S ready i small in
+    record {
+      parent = s.parent;
+      of = rw (Listed-has S ready l) s.of;
+      above = above_in S ready (parent_place S ready l s.of).1 s.above;
+    }
+
+-- what is earlier than a line is earlier than the next
+pub Earlier-up : (d : Dom) (i k a : ℕ) (j : Option ℕ) → Earlier d i k a j → Earlier d i (k + 1) a j
+Earlier-up d i k a none e = tt
+Earlier-up d i k a (some y) e = elim e [ inl l ↦ inl l | inr p ↦ inr (p.0, omega p.1) ]

@@ -1,0 +1,207 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Reading and writing vector operands.
+use X86.Arith.Lanes.{setLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, bits as Size-bits}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  evexNeedsSse, halfReadChecksWhole, legacyFormRestarts, unpackReadsHalf, vexNeedsSse,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, Nat, eqBits, eqNat, max, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌==◌, ◌|||◌, ◌||◌,
+}
+use X86.Insn.ReadWrite.{linearPart, readMem, requireAligned}
+use X86.Insn.Simd.VecMemory.{
+  activeLanes, activeWithin, checkElementRange, loadBroadcast, loadUnmasked, loadVec, storeVec,
+  touchMasked, writeMask,
+}
+use X86.Sem.Access.{checkAlignment}
+use X86.Sem.Fault.{nmIf, udIf}
+use X86.Sem.Physical.Atomicity.{ordinary}
+use X86.Sem.Progress.{restart, setResumeFlag}
+use X86.Sem.Sem.{
+  Sem, anyBits, maybe, modifyRegs, pure, quirk, regs, shows, showsIf, startRegs, void, when,
+  whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flags-toBits}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Mxcsr
+use X86.State.Regs.{KReg, VReg}
+use X86.State.Translation.AccessKind.{read}
+use X86.Std.List
+use X86.Syntax.Operand.{Address, Encoding, Length, Masking, VecDest, VecMem, VecSource, eqEncoding}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem, reg}
+use X86.Syntax.VecShape.{Length-bits, Operands, Shape, Shape-bits, Shape-whole, VecMem-source}
+
+-- The operating system must have enabled the register state. SDM 2A 2.5, 2.8.
+unfoldable pub requireSimd : (encoding : Encoding) → Sem Unit
+requireSimd encoding = do
+  r ← regs
+  let sse = r.cr4.osfxsr && ! r.cr0.em
+  let avx = r.cr4.osxsave && r.xcr0.sse && r.xcr0.avx
+  let enabled : Bool = elim encoding [
+    | legacy ↦ sse
+    | vex ↦ avx
+    | evex ↦ avx && r.xcr0.opmask && r.xcr0.zmmHi256 && r.xcr0.hi16Zmm
+  ]
+  udIf (! enabled)
+  let doubt : Choice = elim encoding [
+    | legacy ↦ vexNeedsSse
+    | vex ↦ vexNeedsSse
+    | evex ↦ evexNeedsSse
+  ]
+  udIf (← showsIf doubt (! sse && (← quirk Quirk.avxMayNeedSse)))
+  nmIf r.cr0.ts
+
+unfoldable pub readVec : (n : Nat) (v : VReg) → Sem (Bits n)
+readVec n v = do pure (Bits.zext n (Table.get (← regs).vec v))
+
+-- The upper half is untouched while XCR0 disables it (SDM 1 13.3); see `setXcr0` for AMD.
+unfoldable pub setVec : (v : VReg) (x : Bits 512) → Sem Unit
+setVec v x = modifyRegs λ r.
+    let enabled = if r.xcr0.zmmHi256 then 512 else 256 in
+    record r { vec = Table.set r.vec v (Bits.splice (Table.get r.vec v) 0 (Bits.zext enabled x)) }
+
+-- Legacy encodings keep the upper bits of the register; the others clear them.
+unfoldable pub writeVec : {n : Nat} (encoding : Encoding) (v : VReg) (x : Bits n) → Sem Unit
+writeVec encoding v x = do
+  upper ← if encoding == legacy then readVec 512 v else pure (0 # 512)
+  setVec v (Bits.splice upper 0 x)
+
+-- Clear all but the low `n` bits.
+abbrev pub keepLowBits : (n : Nat) (v : VReg) → Sem Unit
+keepLowBits n v = do writeVec vex v (← readVec n v)
+
+-- A legacy form may start again before `finish` writes its result. It keeps the flags and some of
+-- the MXCSR exceptions it has set, so this shows only if it has set any.
+unfoldable pub writeOrRestart : (encoding : Encoding) (finish : Sem Unit) → Sem Unit
+writeOrRestart encoding finish = do
+  start ← startRegs
+  r ← regs
+  let changed =
+      Flags-toBits r.flags != Flags-toBits start.flags
+      || Mxcsr.toBits r.mxcsr != Mxcsr.toBits start.mxcsr
+  if (← showsIf legacyFormRestarts (encoding == legacy && changed))
+      then do
+        let kept =
+            Mxcsr.toBits start.mxcsr ||| (Mxcsr.toBits r.mxcsr &&& Bits.zext 32 (← anyBits 6))
+        -- If `kept` has no new exception, all are kept, so MXCSR soon stops changing.
+        when (kept != Mxcsr.toBits start.mxcsr)
+            (modifyRegs λ s. record s { mxcsr = Mxcsr.ofBits kept })
+        when start.systemFlags.rf setResumeFlag
+        restart
+      else finish
+
+-- Fault suppression, the usual case, leaves the shape as it is: only active lanes of memory are
+-- read. SDM 2A 2.8, classes such as E4.
+abbrev pub Shape-faultSuppression : (s : Shape) → Shape
+Shape-faultSuppression s = s
+
+-- No fault suppression: all of memory is read, and may fault. Classes such as E4NF.
+unfoldable pub Shape-noFaultSuppression : (s : Shape) → Shape
+Shape-noFaultSuppression s = record s { masking = Masking.none }
+
+-- Without fault suppression, and with lanes of size `lane`.
+abbrev pub Shape-allLanesOf : (lane : Size) (s : Shape) → Shape
+Shape-allLanesOf lane s = record (Shape-noFaultSuppression s) { lane = lane }
+
+unfoldable pub requireSseAligned : (a : Address) → Sem Unit
+requireSseAligned a = do when (! (← regs).mxcsr.allowsMisaligned) (requireAligned a 16)
+
+-- `n` bits in lanes of `s.lane`.
+unfoldable pub readSource : (s : Shape) (n : Nat) → VecSource → Sem (Bits n)
+readSource s n (reg v) = readVec n v
+readSource s n (broadcast a) = do loadBroadcast n s.lane a s.masking (← activeWithin s n)
+readSource s n (mem a) = do
+  when (s.encoding == legacy && n == 128) (requireSseAligned a)
+  loadVec s ordinary n a
+
+unfoldable pub readUnaligned : (n : Nat) → VecMem → Sem (Bits n)
+readUnaligned n (reg v) = readVec n v
+readUnaligned n (mem a) = loadUnmasked ordinary n a
+
+abbrev pub loadScalar : (s : Shape) (a : Address) → Sem (Bits (Size-bits s.lane))
+loadScalar s a = do
+  if List.contains (← activeLanes s) 0
+      then do checkElementRange s.lane a s.masking; readMem s.lane a
+      else do touchMasked (Size-bits s.lane) a read; pure (0 # Size-bits s.lane)
+
+unfoldable pub readScalar : (s : Shape) → VecSource → Sem (Bits (Size-bits s.lane))
+readScalar s (reg v) = readVec (Size-bits s.lane) v
+readScalar s (mem a) = loadScalar s a
+readScalar s (broadcast a) = loadScalar s a
+
+-- What inactive lanes of a destination register hold afterwards.
+unfoldable pub inactiveLanes : (n : Nat) (dst : VReg) → Masking → Sem (Bits n)
+inactiveLanes n dst (Masking.zero _) = pure (0 # n)
+inactiveLanes n dst Masking.none = readVec n dst
+inactiveLanes n dst (Masking.merge _) = readVec n dst
+
+-- A result narrower than 128 bits is padded with zeros.
+unfoldable pub writeLanes : {n : Nat} (s : Shape) (dst : VReg) (x : Bits n) → Sem Unit
+writeLanes {n} s dst x = do
+  rest ← inactiveLanes n dst s.masking
+  lanes ← activeWithin s n
+  let merged = setLanes rest (List.map (λ i. (i, Bits.lane x (Size-bits s.lane) i)) lanes)
+  writeVec s.encoding dst (Bits.zext (max n 128) merged)
+
+-- Only the lowest lane is masked.
+unfoldable pub writeScalar : (s : Shape) (dst : VReg) (x : Bits 128) → Sem Unit
+writeScalar s dst x = do
+  rest ← inactiveLanes (Size-bits s.lane) dst s.masking
+  let active = List.contains (← activeLanes s) 0
+  writeVec s.encoding dst (if active then x else Bits.splice x 0 rest)
+
+unfoldable pub VecDest-write : {n : Nat} (s : Shape) (x : Bits n) → VecDest → Sem Unit
+VecDest-write s x (VecDest.reg _ dst _) = writeLanes s dst x
+VecDest-write s x (VecDest.mem _ dst _) = storeVec s ordinary dst x
+
+unfoldable pub writeBits : (s : Shape) (dst : KReg) (bit : Nat → Bool) → Sem Unit
+writeBits s dst bit = do
+  writeMask dst (Bits.ofFlags 64 (List.map (λ i. (i, bit i)) (← activeLanes s)))
+
+-- A function of the old destination and the two sources, at any vector width.
+abbrev pub VecFn : Type 0
+VecFn = (n : Nat) (old left right : Bits n) → Bits n
+
+-- `source` gives the shape of the right source, such as `Shape.faultSuppression` or
+-- `Shape.noFaultSuppression`.
+unfoldable pub Operands-run : (v : Operands) (source : Shape → Shape) (f : VecFn) → Sem Unit
+Operands-run v source f = do
+  right ← readSource (source v.shape) (Shape-bits (source v.shape)) v.right
+  let n = Shape-bits v.shape
+  writeLanes v.shape v.dst (f n (← readVec n v.dst) (← readVec n v.left) (Bits.zext n right))
+
+unfoldable pub readPair :
+    (s : Shape) (left : VReg) (right : VecSource) → Sem (Bits (Shape-bits s) × Bits (Shape-bits s))
+readPair s left right = do
+  pure ((← readVec (Shape-bits s) left), (← readSource s (Shape-bits s) right))
+
+-- An SSE instruction that uses only the low half of its memory operand may read no more, yet
+-- check the range of the whole.
+unfoldable pub runOnLowHalf :
+    (dst : VReg) (a : Address) (f : (left right : Bits 128) → Bits 128) → Sem Unit
+runOnLowHalf dst a f = do
+  requireSseAligned a
+  let whole = void (linearPart a 0 16 read)
+  if Regs-in64BitMode (← regs) then maybe whole else whenShown halfReadChecksWhole whole
+  checkAlignment (← linearPart a 0 8 read) 16
+  right ← readUnaligned (if (← shows unpackReadsHalf) then 64 else 128) (mem a)
+  writeVec legacy dst (f (← readVec 128 dst) (Bits.zext 128 right))
+
+-- An instruction with one vector length.
+unfoldable pub runAt :
+    (encoding : Encoding) (length : Length) (dst left : VReg) (right : VecMem)
+    (f : (old left right : Bits (Length-bits length)) → Bits (Length-bits length))
+    → Sem Unit
+runAt encoding length dst left right f = do
+  y ← readSource (Shape-whole encoding length Size.b64) (Length-bits length) (VecMem-source right)
+  writeVec encoding dst
+      (f (← readVec (Length-bits length) dst) (← readVec (Length-bits length) left) y)

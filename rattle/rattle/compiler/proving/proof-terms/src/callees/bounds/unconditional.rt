@@ -1,0 +1,307 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Closures with no precondition. Calling one leaves no goal, and an `Unconditional` bound needs one.
+//!
+//! An `ExactClone` bound has the same sort of law, so it is checked here too.
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::callees::bounds::Called;
+use crate::callees::pointer_methods::as_closure;
+use crate::certificate::wordings::{forwards_pre, forwards_pre_to_field};
+use crate::items::Callable;
+use crate::terms::expr::Expr;
+use crate::terms::instances::{Instance, Type};
+use statements::{
+    Arguments, Constraint, Error, Form, Shape, Slot, Sort, Terms, Value, all_constraints,
+    cloned_contents, if_stated,
+};
+use types::{Head, ImplRef, Origin, OwnerRef};
+
+const MAY_REQUIRE: &str = "passing something that may have a `requires` as `Unconditional`";
+
+fn has_same_type<'a>(all: &[Value<'a>], witness: &Value<'a>) -> bool {
+    for other in all {
+        if other.is_same_type(witness) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The bound of a slot for `Unconditional`.
+fn unconditional_bound<'a>(
+    terms: &mut Terms<'a>,
+    slot: &Slot,
+    own: &Arguments<'a>,
+) -> Result<Option<Value<'a>>, Error> {
+    match slot.sort {
+        Sort::Unconditional => if_stated(terms.scope.follow(&slot.path, own)),
+        _ => Ok(None),
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// A proof of a call's `requires`, if it calls such a closure.
+    pub(crate) fn unconditional_call(
+        &self,
+        called: &Called<'a>,
+        decoded: &[Expr<'a>],
+    ) -> Option<Expr<'a>> {
+        let x = self.exprs;
+        let &[receiver, arguments] = decoded else {
+            return None;
+        };
+        let closure = match called.function.item().name() {
+            "call" => x.field(receiver, "now"),
+            "call_mut" => x.field(receiver, "old"),
+            "call_once" => receiver,
+            _ => return None,
+        };
+
+        let witness = match (&called.bound, called.function.declared.owner()) {
+            (Some((witness, _)), _) => witness.clone(),
+            (None, OwnerRef::Impl(it)) if it.get().implements().is_some() => Instance::witness(
+                it,
+                &called.lifetimes,
+                called.function.levels,
+                &called.arguments,
+            ),
+            (None, OwnerRef::Trait(..)) => called
+                .arguments
+                .last()
+                .filter(|it| as_closure(it).is_some())?
+                .clone(),
+            _ => return None,
+        };
+
+        // The call's lifetimes aren't in scope here.
+        let anywhere = self.at_static(&witness);
+        self.meets_unconditional(&anywhere, false).ok()?;
+        let Some(law) = self.cited_law(&anywhere).ok()? else {
+            return Some(x.unit());
+        };
+        let inner = self.inner_closure(&anywhere, closure).ok()?;
+        Some(x.apply(law, &[inner, arguments]))
+    }
+
+    /// Refuses a call that doesn't meet an `Unconditional` bound, which antt would do less clearly.
+    pub(crate) fn check_unconditional(&mut self, called: &Called<'a>) -> Result<(), Unsupported> {
+        self.check_bound_laws(called, true)
+    }
+
+    /// The same for only `ExactClone`, since a generic member's own closures have no `pre`.
+    pub(crate) fn check_exact(&mut self, called: &Called<'a>) -> Result<(), Unsupported> {
+        self.check_bound_laws(called, false)
+    }
+
+    fn check_bound_laws(
+        &mut self,
+        called: &Called<'a>,
+        of_closures: bool,
+    ) -> Result<(), Unsupported> {
+        let (mut terms, other) = (
+            self.scope_of(called.function)?,
+            self.scope_of(called.function)?,
+        );
+        for slot in other.scope.slots() {
+            let bound = unconditional_bound(&mut terms, slot, &other.scope.own());
+            if let Some(bound) = self.stated(bound)?
+                && (of_closures || self.stated(terms.scope.as_clone(&bound))?.is_some())
+            {
+                let witness = self.at_arguments(&mut terms, &bound, called);
+                if let Err(reason) = self.meets_unconditional(&witness, false) {
+                    return self.unsupported(reason);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// For each of a function's needs, whether it is the `clone` of an `ExactClone` bound.
+    pub(crate) fn exact_needs(&self, function: Callable<'a>) -> Result<Vec<bool>, Unsupported> {
+        let (mut terms, mut all) = (self.scope_of(function)?, Vec::new());
+        for constraint in &self.stated(all_constraints(&mut terms, self.plan.summaries()))? {
+            all.push(match constraint {
+                Constraint::Method(bound, ..) => self.stated(terms.scope.as_clone(bound))?.is_some()
+                    && self.stated(terms.own_exact(bound))?.is_some(),
+                _ => false,
+            });
+        }
+        Ok(all)
+    }
+
+    pub(crate) fn law_of_equal_clones(&self, witness: &Type<'a>) -> Result<Expr<'a>, Unsupported> {
+        if let Err(reason) = self.meets_unconditional(witness, false) {
+            return self.unsupported(reason);
+        }
+        let (mut terms, value, variables) = self.in_own_scope(witness)?;
+        let law = self.stated(terms.unconditional(&value))?;
+        Ok(self.import(&law.apply(statements::logic("Trivial")), &variables))
+    }
+
+    /// From `ensured`, which is the clause of this witness's `clone`, that the clone is equal.
+    pub(crate) fn equal_clone(
+        &self,
+        witness: &Type<'a>,
+        clone: Callable<'a>,
+    ) -> Result<Expr<'a>, Unsupported> {
+        let (x, law) = (self.exprs, self.law_of_equal_clones(witness)?);
+        let (mut related, inferred) = (x.the("ensured"), x.call("inferred", &[x.refl()]));
+        if self.is_raised(clone, "ensures") {
+            related = x.field(related, "lower");
+        }
+        Ok(self.at_level(
+            clone,
+            "ensures",
+            x.apply(law, &[inferred, inferred, related]),
+        ))
+    }
+
+    /// The closure's `pre`, at the arguments that antt finds from the goal.
+    pub(crate) fn always_allowed(&self, witness: &Type<'a>) -> Result<Expr<'a>, Unsupported> {
+        if let Err(reason) = self.meets_unconditional(witness, true) {
+            return self.unsupported(reason);
+        }
+        let x = self.exprs;
+        Ok(match self.cited_law(witness)? {
+            Some(law) => x.apply(law, &[x.call("inferred", &[x.refl()]); 2]),
+            None => x.unit(),
+        })
+    }
+
+    /// The closure that gets a call of this one, which may be a reference to it.
+    fn inner_closure(&self, witness: &Type<'a>, outer: Expr<'a>) -> Result<Expr<'a>, Unsupported> {
+        let ((mut terms, mut inner, _), mut closure) = (self.in_own_scope(witness)?, outer);
+        while let Some((next, field)) = self.stated(terms.scope.forwards_to(&inner))? {
+            inner = next;
+            if let Some(name) = field {
+                closure = self.exprs.field(closure, name);
+            }
+        }
+        Ok(closure)
+    }
+
+    /// That closure's law. Any other witness that meets `Unconditional` has a `pre` that computes to `⊤`.
+    fn cited_law(&self, witness: &Type<'a>) -> Result<Option<Expr<'a>>, Unsupported> {
+        let (mut terms, mut inner, variables) = self.in_own_scope(witness)?;
+        while let Some((next, _)) = self.stated(terms.scope.forwards_to(&inner))? {
+            inner = next;
+        }
+
+        if !matches!(inner.shape(), Shape::Assumed(_)) {
+            return Ok(None);
+        }
+        let law = self.stated(terms.unconditional(&inner))?;
+        Ok(Some(self.import(&law.apply(statements::logic("Trivial")), &variables)))
+    }
+
+    /// What is wrong, if anything, with passing this witness for an `Unconditional` bound. A law can be
+    /// cited at a struct's field only if antt `infers` its arguments.
+    fn meets_unconditional(&self, witness: &Type<'a>, infers: bool) -> Result<(), &'static str> {
+        let (mut terms, whole, _) = self.in_own_scope(witness).map_err(|it| it.1)?;
+        if self.or_cause(terms.scope.as_clone(&whole))?.is_some() {
+            return self.may_be_exact(&mut terms, whole);
+        }
+
+        let (mut inner, mut is_in_field) = (whole.clone(), false);
+        while let Some((next, _)) = self.or_cause(terms.scope.forwards_to(&inner))? {
+            if let Some(it) = inner.as_impl()
+                && self.has_own_pre(it)
+            {
+                if !self.has_pre_of_field(it) {
+                    return Err(MAY_REQUIRE);
+                }
+                is_in_field = true;
+            }
+            inner = next;
+        }
+
+        match inner.shape() {
+            _ if !self.or_cause(terms.scope.is_callable(&whole))? => {
+                return Err("passing something that can't be called as `Unconditional`");
+            }
+            Shape::Assumed(_) if is_in_field && !infers => return Err(MAY_REQUIRE),
+            Shape::Assumed(_) if self.or_cause(terms.own_unconditional(&inner))?.is_some() => {}
+            Shape::Assumed(_) => {
+                return Err(
+                    "passing on a closure as `Unconditional`, when its type lacks that bound",
+                );
+            }
+            _ if matches!(inner.as_impl(), Some(it) if self.requires_nothing(it)) => {}
+            _
+                if matches!(inner.form(), Form::BuiltIn(_, pointer) if terms.choice_for(pointer).is_none()) =>
+                {}
+            _ => return Err(MAY_REQUIRE),
+        }
+        Ok(())
+    }
+
+    /// What a written `exact` computes to is left to antt, and so is a very large key.
+    fn may_be_exact(&self, terms: &mut Terms<'a>, key: Value<'a>) -> Result<(), &'static str> {
+        let limit = self.plan.items().limits().search_depth() as usize;
+        let (mut pending, mut seen) = (vec![key], Vec::<Value<'a>>::new());
+        while let Some(next) = pending.pop() {
+            if seen.len() >= limit || has_same_type(&seen, &next) {
+                continue;
+            }
+
+            match next.as_impl() {
+                None if self.or_cause(terms.own_exact(&next))?.is_some() => {}
+                None if self.or_cause(terms.is_picked_exact(&next))? => {}
+                None => {
+                    return Err(
+                        "cloning a collection whose generic key lacks the bound `ExactClone`",
+                    );
+                }
+                Some(it)
+                    if it.get().origin() == Origin::Written
+                        && self.plan.summaries().keeps_default(it.id(), "exact") => {
+                    return Err(
+                        "cloning a collection whose key has a written `Clone` with no `ghost exact`",
+                    );
+                }
+                Some(_) => {
+                    let mut contents = self.or_cause(cloned_contents(&mut terms.scope, &next))?;
+                    pending.append(&mut contents);
+                }
+            }
+            seen.push(next);
+        }
+        Ok(())
+    }
+
+    /// Whether it is for a struct or an enum, and its `pre` isn't just a bound's, like `F-Fn.pre`.
+    fn has_own_pre(&self, it: ImplRef<'a>) -> bool {
+        if !matches!(it.self_ty().head(), Head::Named(_)) {
+            return false;
+        }
+        !matches!(self.plan.summaries().find(it.id()), Some(summary) if forwards_pre(summary))
+    }
+
+    fn has_pre_of_field(&self, it: ImplRef<'a>) -> bool {
+        matches!(self.plan.summaries().find(it.id()), Some(summary) if forwards_pre_to_field(summary))
+    }
+
+    fn requires_nothing(&self, it: ImplRef<'a>) -> bool {
+        if self.plan.summaries().keeps_default(it.id(), "pre") {
+            return true;
+        }
+
+        let methods = it.methods();
+        if methods.len() != it.get().members().len() {
+            return false;
+        }
+        for method in &methods {
+            if !matches!(self.callable(*method), Ok(it) if self.closure_lacks(it, "requires")) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn or_cause<T: Drop>(&self, outcome: Result<T, Error>) -> Result<T, &'static str> {
+        self.stated(outcome).map_err(|it| it.1)
+    }
+}

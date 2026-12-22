@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One local move of MIR, and how it changes what Mid holds.
+
+from Prim.Native.Nat use suc, ℕ, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Held use rank, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points, SpillsArePrivate, held_at, may_read
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Goes, IsInFrame, IsLaidOut, IsUnderFrame, setting
+from Rattle.o3_tracking.specs.Tracks use Tracks
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed, block_is, has_byte, is_private, is_real, own_part
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use
+    IsLocal, at_builtin, is_writable, perform_local, resumed, touched_after
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    Changes, any_at, any_found, by_equality, set_changes, unknown_block
+from RattleFunction.Proofs.Frame use Grows, Slots, change_grows, grows_transitive, or_else, own_view
+from RattleFunction.Simulation use Reaches
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Options use any, only_if
+from RattleLanguage.Value use BlockId, Byte, uninit
+from RattleLemmas.Memory use readable, unmapped, writable
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from native.Bool use leb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, false≢true, not, or-true, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Tests of all blocks
+
+same_by_both : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
+same_by_both true _ forth _ = sym (forth refl)
+same_by_both false true _ back = back refl
+same_by_both false false _ _ = refl
+
+mod _ (test : Block → Bool) {memory after : Memory} {id : BlockId} {block : Block}
+    (changes : Changes memory id block after) where
+  pub found_before :
+      test unknown_block ≡ false
+      → (test block ≡ true → any test memory ≡ true)
+      → any test after ≡ true
+      → any test memory ≡ true
+  found_before not_unknown here passes =
+      let (other, it, found, holds) = any_found test after passes in
+      by_equality other id
+        (λ same. here (
+          ap test
+            (some-injective block it (sym changes.here ∙ ap (get_elem? after) (sym same) ∙ found))
+          ∙ holds))
+        λ differs. elim (changes.elsewhere other differs) [
+          | inl same ↦ any_at test memory other it (sym same ∙ found) holds
+          | inr (_, filler) ↦ absurd (false≢true (
+                sym not_unknown
+                ∙ ap test (some-injective unknown_block it (sym filler ∙ found))
+                ∙ holds))
+        ]
+
+  pub found_after :
+      ((old : Block) → get_elem? memory id ≡ some old → test old ≡ true → any test after ≡ true)
+      → any test memory ≡ true
+      → any test after ≡ true
+  found_after here passes =
+      let (other, it, found, holds) = any_found test memory passes in
+      by_equality other id (λ same. here it (ap (get_elem? memory) (sym same) ∙ found) holds)
+        λ differs. elim (changes.elsewhere other differs) [
+          | inl same ↦ any_at test after other it (same ∙ found) holds
+          | inr (missing, _) ↦ absurd (none-ne-some it (sym missing ∙ found))
+        ]
+
+  pub same_in_place : (old : Block)
+      → get_elem? memory id ≡ some old
+      → test unknown_block ≡ false
+      → test block ≡ test old
+      → any test after ≡ any test memory
+  same_in_place old found not_unknown same =
+      same_by_both _ _
+        (found_before not_unknown λ holds. any_at test memory id old found (sym same ∙ holds))
+        (found_after λ other also holds.
+          any_at test after id block changes.here
+            (same ∙ ap test (some-injective old other (sym found ∙ also)) ∙ holds))
+
+  pub same_beside_new :
+      get_elem? memory id ≡ none
+      → test unknown_block ≡ false
+      → test block ≡ false
+      → any test after ≡ any test memory
+  same_beside_new is_new not_unknown fails =
+      same_by_both _ _ (found_before not_unknown λ holds. absurd (false≢true (sym fails ∙ holds)))
+        (found_after λ old found _. absurd (none-ne-some old (sym is_new ∙ found)))
+
+abbrev pub is_constant : (address : ℕ) → Block → Bool
+is_constant address block = has_byte address block && not block.writable
+
+pub touched_before :
+    (test : History.Access → Bool) (new : Option History.Access) (touched : List History.Access)
+    → any test touched ≡ true
+    → any test (touched_after new touched) ≡ true
+touched_before _ none _ found = found
+touched_before test (some new) touched found = ap (λ it. test new || it) found ∙ or-true (test new)
+
+-- ## What Mid holds
+
+rank_grows : (is_out writes reads writes_later reads_later : Bool)
+    → (writes ≡ true → writes_later ≡ true)
+    → (reads ≡ true → writes_later || reads_later ≡ true)
+    → rank (cond is_out unmapped (cond writes writable (cond reads readable unmapped)))
+      ≤ rank
+          (cond is_out unmapped (cond writes_later writable (cond reads_later readable unmapped)))
+rank_grows true _ _ _ _ _ _ = omega only
+rank_grows false true _ true _ _ _ = omega only
+rank_grows false true _ false _ writes _ = absurd (false≢true (writes refl))
+rank_grows false false true true _ _ _ = omega only
+rank_grows false false true false true _ _ = omega only
+rank_grows false false true false false _ reads = absurd (false≢true (reads refl))
+rank_grows false false false _ _ _ _ = omega only
+
+abbrev pub moved : MirState → Thread → Memory → Option History.Access → MirState
+moved now thread memory access = record now {
+  thread = thread;
+  memory = memory;
+  frames = frames_after now.thread now.frames;
+  touched = touched_after access now.touched;
+  steps = suc now.steps;
+}
+
+mod _ (this : Activation) (now : MirState) (thread : Thread) (memory : Memory)
+    (access : Option History.Access) where
+  abbrev later : MirState
+  later = moved now thread memory access
+
+  -- At each address the blocks are as they were, or Mid may write there.
+  pub holds_more :
+      ((address : ℕ)
+        → ((any (has_byte address) memory ≡ any (has_byte address) now.memory)
+            × (any (is_constant address) memory ≡ any (is_constant address) now.memory))
+          ⊎ (is_writable (setting this) memory later.touched address ≡ true))
+      → held_at this.frame now ≼ held_at this.frame later
+  holds_more each address =
+      let wrote =
+        touched_before
+          (λ (it : History.Access). it.writes && in_range it.location.addresses address) access
+          now.touched in
+      let read =
+        touched_before (λ (it : History.Access). in_range it.location.addresses address) access
+          now.touched in
+      rank_grows (is_spill this.frame address || leb (2 ^ 64) address)
+        (is_writable (setting this) now.memory now.touched address)
+        (may_read this.scene now address) (is_writable (setting this) memory later.touched address)
+        (may_read this.scene later address)
+        (λ could. elim (each address) [
+          | inl same ↦ grind_qf only (could, same.0, wrote)
+          | inr can ↦ can
+        ])
+        λ could. elim (each address) [
+          | inl same ↦ grind_qf only (could, same.0, same.1, read)
+          | inr can ↦ grind_qf only can
+        ]
+
+-- ## The layout after one block changes
+
+mod _ (this : Activation) {slots : Slots} {now : MirState} (laid_out : IsLaidOut this slots now)
+    (later : MirState) {id : BlockId} {block : Block}
+    (changes : Changes now.memory id block later.memory) where
+  pub laid_out_after : (new_slots : Slots)
+      → later.tables ≡ now.tables
+      → Grows (setting this) now.memory later.memory
+      → SpillsArePrivate this.frame later.memory
+      → ((other : BlockId) → ¬ (other ≡ id) → new_slots other ≡ slots other)
+      → own_view (setting this) (some block)
+        ≡ or_else (new_slots id) (own_part (setting this) this.start.memory id)
+      → ((part : Block)
+          → new_slots id ≡ some part
+          → (own_part (setting this) this.start.memory id ≡ none)
+            × (IsInFrame this part.addresses ⊎ IsUnderFrame this part.addresses))
+      → IsLaidOut this new_slots later
+  laid_out_after new_slots same_tables grows spills same_slots here is_new = record {
+    grows = grows_transitive laid_out.grows grows;
+    blocks = λ other.
+        by_equality other id
+          (λ same.
+            subst⁻¹
+              (λ it.
+                own_part (setting this) later.memory it
+                ≡ or_else (new_slots it) (own_part (setting this) this.start.memory it))
+              same (ap (own_view (setting this)) changes.here ∙ here))
+          λ differs.
+            let kept : own_part (setting this) later.memory other
+                ≡ own_part (setting this) now.memory other =
+              elim (changes.elsewhere other differs) [
+                | inl same ↦ ap (own_view (setting this)) same
+                | inr (missing, filler) ↦
+                    ap (own_view (setting this)) filler ∙ ap (own_view (setting this)) (sym missing)
+              ] in
+            kept
+            ∙ laid_out.blocks other
+            ∙ ap (λ it. or_else it (own_part (setting this) this.start.memory other))
+                (sym (same_slots other differs));
+    are_new = λ other part is_slot.
+        by_equality other id
+          (λ same.
+            let it = is_new part (ap new_slots (sym same) ∙ is_slot) in
+            (ap (own_part (setting this) this.start.memory) same ∙ it.0, it.1))
+          λ differs. laid_out.are_new other part (sym (same_slots other differs) ∙ is_slot);
+    tables = rw same_tables laid_out.tables;
+    spills_are_private = spills;
+  }
+
+-- A real block gets new contents, or is exposed.
+mod _ (it : Setting) (memory : Memory) (id : BlockId) (old : Block) (contents : ℕ → Byte)
+    (exposed : Bool) (found : get_elem? memory id ≡ some old) (is_shared : is_real old ≡ true) where
+  abbrev pub edited : Block
+  edited = record old { contents = contents; exposed = exposed }
+
+  pub record IsEdited (after : Memory) : Type 0 where
+    pub changes : Changes memory id edited after
+    pub grows : Grows it memory after
+    pub same_view : own_view it (some edited) ≡ own_part it memory id
+    pub same_bytes : (address : ℕ) → any (has_byte address) after ≡ any (has_byte address) memory
+    pub same_constants :
+        (address : ℕ) → any (is_constant address) after ≡ any (is_constant address) memory
+    pub same_real : (other : BlockId) → block_is is_real after other ≡ block_is is_real memory other
+    pub same_private : (address : ℕ) → is_private it after address ≡ is_private it memory address
+
+  pub is_edited : IsEdited (set memory id edited)
+  is_edited =
+      let changes = set_changes memory id old edited found in
+      let erased = record old { contents = λ _. uninit; exposed = false } in
+      let same_bytes =
+        λ (address : ℕ). same_in_place (has_byte address) changes old found refl refl in
+      record {
+        changes = changes;
+        grows = change_grows changes λ other also.
+            let equal = some-injective old other (sym found ∙ also) in
+            (λ i. (equal i).kind, λ i. (equal i).addresses);
+        same_view =
+            ap (only_if (old.live && RattleFunction.Agreement.is_own it old)) (
+              ap (λ test. cond test erased edited) is_shared
+              ∙ ap (λ test. cond test erased old) (sym is_shared))
+            ∙ ap (own_view it) (sym found);
+        same_bytes = same_bytes;
+        same_constants = λ address. same_in_place (is_constant address) changes old found refl refl;
+        same_real = λ other.
+            by_equality other id (λ same. rw (same, changes.here, found))
+              λ differs. elim (changes.elsewhere other differs) [
+                | inl same ↦ rw same
+                | inr (missing, filler) ↦ rw (missing, filler)
+              ];
+        same_private =
+            λ address. ap (λ taken. in_range it.stack address && not taken) (same_bytes address);
+      }
+
+-- ## The rule
+
+mod _ (this : Activation) {points : Points this.mid} {mir mid : Bool} {now : MirState}
+    {Holds : this.mid.S → Bytes → Type 0} where
+  pub by_local :
+      (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+      (choice : MemoryChoice o) (Next : MirState → Type 0)
+      → now.thread ≡ at_builtin (on_memory o) next callers
+      → ((any_bytes : Bytes)
+          → IsWellFormed (setting this) now.memory any_bytes
+          → IsLocal (setting this) now.memory o choice
+            × ((skipped : ℕ) → ¬ (perform_local now.memory o choice skipped ≡ impossible))
+            × ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+                → perform_local now.memory o choice skipped ≡ done (answer, memory)
+                → let later =
+                    moved now (resumed (next answer) callers) memory (plain_access o answer) in
+                  Next later
+                  × held_at this.frame now ≼ held_at this.frame later
+                  × SpillsArePrivate this.frame memory))
+      → ((later : MirState) → Next later → Goes this points true mid later Holds)
+      → Goes this points mir mid now Holds
+  by_local o next callers choice Next is_at moves rest =
+      Tracks.by_mir true Next
+        (λ cpu _. Reaches.assumes λ valid.
+          let (is_local, possible, each) = moves cpu.bytes valid.0 in
+          Reaches.by_memory is_at choice is_local possible λ skipped answer memory went.
+            let (holds, more, spills) = each skipped answer memory went in
+            Reaches.arrives (refl, (holds, λ _. omega only, more, spills)))
+        λ later holds.
+          subst⁻¹ (λ it. Goes this points it mid later Holds) (or-true mir) (rest later holds)

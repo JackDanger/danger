@@ -1,0 +1,121 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An import brings what its path means, given what the other imports bring.
+
+from RattleReference.Checks.Names use check_import
+from RattleReference.Names.Bindings use is_named, narrowest, same_namespace, same_target
+from RattleReference.Names.Declarations use Import, glob_import, named_import, self_import
+from RattleReference.Names.Items use
+    Item, Items, NameBinding, Namespace, Visibility, each, item, macros, put, to_item, types, values
+from RattleReference.Names.Outlines use bare_segment
+from RattleReference.Names.Scopes use item_of, lookup_here, lookup_outside, resolve_with
+from RattleReference.Prelude use
+    Bool, List, Result, Text, [], distinct, false, filter, filter_map, flat_map, for_each, invalid,
+    is_empty, length, map, none, numbered, only_if, pure, same_list, skip, some, suc, true, without,
+    zero, zip, ℕ, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌
+from RattleReference.Tries use Trie, at, change, empty
+
+-- At the start of an import's path, a glob's name doesn't shadow one outside.
+abbrev lookup_first : Items → (here : Item) → Namespace → Text → List NameBinding
+lookup_first items here namespace name =
+    let own = filter (is_named namespace name) here.bindings in
+    let others =
+      lookup_outside items here namespace name ++ lookup_here items here namespace name in
+    if is_empty own then distinct (λ a b. same_target a.target b.target) others else own
+
+abbrev sources : Items → Import → Namespace → List NameBinding
+sources items import namespace =
+    let here = item items import.into in
+    filter_map (λ found. only_if (is_empty found.rest) found.binding)
+      (resolve_with items here namespace (lookup_first items here) (map bare_segment import.path))
+
+-- An imported name is no more visible than its source. A glob brings its module.
+abbrev brought_by : Items → Import → List NameBinding
+brought_by items import = elim import.kind [
+  | named_import name ↦
+      map (λ it. renamed name it.visibility it)
+        (flat_map (sources items import) [ types, values, macros ])
+  | self_import name ↦
+      map (λ it. renamed name (item_of items it).visibility it) (sources items import types)
+  | glob_import ↦ sources items import types
+]
+  where
+    renamed : Text → (limit : Visibility) → NameBinding → NameBinding
+    renamed name limit source = record source {
+      name = name;
+      visibility = narrowest [ import.visibility, limit ];
+    }
+
+abbrev with_imported : List (Import × List NameBinding) → Item → Item
+with_imported imported scope = record scope {
+  bindings = scope.bindings ++ flat_map (λ it. if is_glob it.0 then [] else it.1) imported;
+  globs =
+      scope.globs
+      ++ flat_map
+          (λ (it : Import × List NameBinding).
+            if is_glob it.0 then ids it.0.visibility it.1 else [])
+          imported;
+}
+  where
+    is_glob : Import → Bool
+    is_glob import = elim import.kind [ glob_import ↦ true | _ ↦ false ]
+
+    ids : Visibility → List NameBinding → List (ℕ × Visibility)
+    ids seen = filter_map λ it. elim it.target [ to_item id ↦ some (id, seen) | _ ↦ none ]
+
+abbrev same_binding : NameBinding → NameBinding → Bool
+same_binding a b =
+    same_namespace a.namespace b.namespace
+    && same_target a.target b.target
+    && same_list (λ m n. m == n) a.visibility b.visibility
+
+abbrev by_module : List (ℕ × (Import × List NameBinding)) → Trie (ℕ × (Import × List NameBinding))
+by_module [] = empty
+by_module (first ∷ rest) = change (first ∷◌) (by_module rest) first.1.0.into
+
+-- With what each import brought, and the checks, which have to wait until every macro has been expanded.
+abbrev pub Resolved : Type 0
+Resolved = Items × List (List NameBinding) × Result Unit
+
+-- Each round looks paths up among the names of the round before, until a whole round changes nothing.
+-- The rounds in between take only the imports that have brought nothing yet. Only a glob sees what it
+-- brought itself.
+abbrev repeat_rounds : (rounds : ℕ) (is_whole : Bool) (declared : Items)
+    → List Import
+    → (before : List (List NameBinding)) → Result Resolved
+repeat_rounds zero _ _ _ _ = invalid "imports depend on each other"
+repeat_rounds (suc rounds) is_whole declared imports before =
+    let imported = zip imports before in
+    let items =
+      each
+        (λ old (it : Import × List NameBinding).
+          put old (with_imported [ it ] (item old it.0.into)))
+        imported declared in
+    let grouped = by_module (numbered imported) in
+    let seen_by : ℕ → Import → Items = λ index import. elim import.kind [
+      | glob_import ↦ items
+      | _ ↦
+          let others =
+            map (λ (it : ℕ × (Import × List NameBinding)). it.1)
+              (without (λ it. it.0 == index) (at grouped import.into)) in
+          put items (with_imported others (item declared import.into))
+    ] in
+    let again : ℕ × (Import × List NameBinding) → List NameBinding = λ it.
+      elim (is_whole || is_empty it.1.1) [
+        | true ↦ brought_by (seen_by it.0 it.1.0) it.1.0
+        | false ↦ it.1.1
+      ] in
+    let after = map again (numbered imported) in
+    let is_same = same_list (same_list same_binding) before after in
+    elim (is_whole && is_same) [
+      | true ↦ pure (items, before, for_each imported (check_import items))
+      | false ↦ repeat_rounds rounds is_same declared imports after
+    ]
+
+-- It starts from what the first imports brought before more macros were expanded.
+abbrev pub resolve_imports :
+    (declared : Items) → List Import → (known : List (List NameBinding)) → Result Resolved
+resolve_imports declared imports known =
+    repeat_rounds (4 * length imports + 4) false declared imports
+      (known ++ map (λ _. []) (skip (length known) imports))

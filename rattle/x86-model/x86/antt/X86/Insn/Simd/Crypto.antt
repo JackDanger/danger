@@ -1,0 +1,69 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Cryptography.
+use X86.Arith.Crypto.Aes
+use X86.Arith.Crypto.Aes.{AesRound-apply}
+use X86.Arith.Crypto.Galois.{AffineInput-transform}
+use X86.Arith.Crypto.Polynomial
+use X86.Arith.Crypto.Sha.{Sha2-schedule, Sha2-twoRounds, ShaOp-apply, sha512}
+use X86.Arith.Crypto.Sm.{Sm3Op-apply, Sm4Op-round}
+use X86.Arith.Crypto.Words.{recurrence}
+use X86.Arith.Lanes.{mapLanes, zipLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.Size.{b64, b8}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{id, if◌then◌else◌, ◌^^^◌}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-allLanesOf, Shape-faultSuppression, readSource, readUnaligned, readVec, runAt,
+  writeVec,
+}
+use X86.Sem.Sem.{Sem, quirk, ◌>>=◌}
+use X86.Syntax.Operand.{Unmasked, VecMem}
+use X86.Syntax.Operand.Encoding.{legacy, vex}
+use X86.Syntax.Operand.Length.{v128, v256}
+use X86.Syntax.Simd.{Crypto}
+use X86.Syntax.Simd.Crypto.{
+  aes, aesimc, aeskeygenassist, gf2p8affine, gf2p8mulb, pclmulqdq, sha, sha512msg, sha512rnds2, sm3,
+  sm4,
+}
+use X86.Syntax.VecShape.{
+  Half-index, Packed-operands, Shape-whole, Unmasked-operands, VecMem-source, xmm0,
+}
+
+-- Each 128-bit block is computed on its own.
+unfoldable pub Unmasked-runBlocks :
+    (v : Unmasked) (f : (left right : Bits 128) → Bits 128) → Sem Unit
+Unmasked-runBlocks v f =
+    Operands-run (Unmasked-operands v) Shape-faultSuppression
+      λ _ _ left right. zipLanes 128 f left right
+
+unfoldable pub readShaSource : (src : VecMem) → Sem (Bits 128)
+readShaSource src = do
+  if (← quirk Quirk.shaAcceptsMisaligned)
+      then readUnaligned 128 src
+      else readSource (Shape-whole legacy v128 b64) 128 (VecMem-source src)
+
+unfoldable pub run : Crypto → Sem Unit
+run (aes round v) = Unmasked-runBlocks v λ state key. AesRound-apply state round ^^^ key
+run (aesimc encoding dst src) = runAt encoding v128 dst dst src λ _ _ x. Aes.invMixColumns x
+run (aeskeygenassist encoding dst src roundConstant) =
+    runAt encoding v128 dst dst src λ _ _ x. mapLanes 64 (Aes.keyWords roundConstant) x
+run (sha op dst src) = do
+  writeVec legacy dst
+      (ShaOp-apply (← readVec 128 dst) (← readShaSource src) (← readVec 128 xmm0) op)
+run (sha512msg step dst src) =
+    runAt vex v256 dst dst (VecMem.reg src) λ old _ x. Sha2-schedule sha512 old x step
+run (sha512rnds2 dst left right) =
+    runAt vex v256 dst left (VecMem.reg right) (Sha2-twoRounds sha512)
+run (sm3 op dst left right) = runAt vex v128 dst left right λ old x y. Sm3Op-apply old x y op
+run (sm4 op v) = Unmasked-runBlocks v (recurrence (Sm4Op-round op))
+run (pclmulqdq v leftHalf rightHalf) = Unmasked-runBlocks v λ x y.
+    Polynomial.mul (Bits.lane x 64 (Half-index leftHalf)) (Bits.lane y 64 (Half-index rightHalf))
+run (gf2p8mulb v) =
+    Operands-run (Packed-operands VecMem-source b8 v) Shape-faultSuppression
+      λ _ _ x y. zipLanes 8 Aes.mul x y
+run (gf2p8affine input v constant) =
+    Operands-run (Packed-operands id b8 v) (Shape-allLanesOf b64)
+      λ _ _ xs matrices. zipLanes 64 (AffineInput-transform input constant) xs matrices

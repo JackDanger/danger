@@ -1,0 +1,108 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The stack, and jumps.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, bits as Size-bits, bytes as Size-bytes}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{upperRspFree, wordsPushedInOrder}
+use X86.Init.{
+  Bool, List, Nat, addBits, addNat, divNat, eqBits, eqNat, false, mulNat, true, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌==◌, ◌>>>◌,
+}
+use X86.Machine.Memory.{Fence}
+use X86.Sem.Access.{fence, linearAddress, load, locate, store, storeFrame}
+use X86.Sem.Physical.{MoveSource}
+use X86.Sem.Registers.{gpr, setGpr}
+use X86.Sem.Sem.{Sem, modifyRegs, pure, regs, shows, usuallyIf, void, ◌>>=◌, ◌>>◌}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs.{Regs}
+use X86.State.Regs.Gpr.{rsp}
+use X86.State.Regs.Seg.{cs, ss}
+use X86.State.Segment
+use X86.State.Translation.AccessKind.{execute, read, write}
+use X86.Std.BitVec
+use X86.Std.List
+
+unfoldable pub stackBits : (r : Regs) → Nat
+stackBits r = if Regs-in64BitMode r then 64 else if Segment.big r.ss then 32 else 16
+
+-- The stack pointer plus `delta`, at the width of the stack.
+unfoldable pub stackOffset : (delta : Bits 64) → Sem (Bits 64)
+stackOffset delta = do
+  r ← regs
+  pure (Bits.zext 64 (Bits.slice (Table.get r.gpr rsp + delta) 0 (stackBits r)))
+
+-- Bits above the width of the stack are kept, but a 32-bit stack usually clears them.
+unfoldable pub setStack : (v : Bits 64) → Sem Unit
+setStack v = do
+  r ← regs
+  let old = Table.get r.gpr rsp
+  clears ← usuallyIf upperRspFree true (stackBits r == 32 && old >>> 32 != 0 # 64)
+  setGpr rsp (Bits.splice (if clears then 0 # 64 else old) 0 (Bits.slice v 0 (stackBits r)))
+
+unfoldable pub clearUpperRsp : Sem Unit
+clearUpperRsp = do setGpr rsp (Bits.splice (← gpr rsp) 32 (0 # 32))
+
+unfoldable pub moveStack : (delta : Bits 64) → Sem Unit
+moveStack delta = do setStack ((← gpr rsp) + delta)
+
+-- The stack slot `i` places below the stack pointer.
+unfoldable pub stackSlot : (n i : Nat) → Sem Loc
+stackSlot n i = do
+  locate ss (← stackOffset (BitVec.neg (Bits.ofNat 64 (i * (n / 8))))) (n / 8) write
+
+unfoldable pub pushValue : {n : Nat} (v : Bits n) → Sem Unit
+pushValue {n} v = do store (← stackSlot n 1) v; moveStack (BitVec.neg (Bits.ofNat 64 (n / 8)))
+
+-- Store to slots 1, 2 and so on, without moving the stack pointer.
+unfoldable pub fillSlots :
+    {n : Nat} (inOrder : Bool) (slot : Nat → Sem Loc) (srcs : List (Sem (MoveSource n)))
+    (guard : Sem Unit)
+    → Sem Unit
+fillSlots inOrder slot srcs guard =
+    storeFrame inOrder
+      (List.map (λ x. do pure (record { src = (← x.0); dst = (← slot (x.1 + 1)) }))
+        (List.zipIdx srcs))
+      guard
+
+unfoldable pub pushTo :
+    {n : Nat} (inOrder : Bool) (slot : Nat → Sem Loc) (srcs : List (Sem (MoveSource n)))
+    (guard : Sem Unit)
+    → Sem Unit
+pushTo {n} inOrder slot srcs guard = do
+  fillSlots inOrder slot srcs guard
+  moveStack (BitVec.neg (Bits.ofNat 64 (List.length srcs * (n / 8))))
+
+-- The pushes of ENTER, PUSHA and a far CALL.
+unfoldable pub pushWords :
+    {n : Nat} (srcs : List (Sem (MoveSource n))) (guard : Sem Unit) → Sem Unit
+pushWords {n} srcs guard = do pushTo (← shows wordsPushedInOrder) (stackSlot n) srcs guard
+
+unfoldable pub pushAll : {n : Nat} (srcs : List (Sem (MoveSource n))) (guard : Sem Unit) → Sem Unit
+pushAll {n} srcs guard = pushTo false (stackSlot n) srcs guard
+
+unfoldable pub popValue : (n : Nat) → Sem (Bits n)
+popValue n = do
+  v ← load n (← locate ss (← stackOffset (0 # 64)) (n / 8) read)
+  moveStack (Bits.ofNat 64 (n / 8))
+  pure v
+
+-- CR4.LASS applies when code is fetched, not at the branch. SDM 3A 4.3.2.
+unfoldable pub checkTarget : (target : Bits 64) → Sem Unit
+checkTarget target = void (linearAddress cs target 1 execute)
+
+-- Go on at `target`. Code that the processor wrote is then current, but for non-temporal stores.
+-- SDM 1 10.4.6.2, 3A 11.1.3.
+unfoldable pub jump : (target : Bits 64) → Sem Unit
+jump target = do
+  checkTarget target
+  fence Fence.discardRewritten
+  modifyRegs λ r. record r { rip = target }
+
+-- The slot `offset` bytes above the stack pointer.
+unfoldable pub stackWord : (size : Size) (offset : Nat) → Sem (Bits 64)
+stackWord size offset = do
+  loc ← locate ss (← stackOffset (Bits.ofNat 64 offset)) (Size-bytes size) read
+  pure (Bits.zext 64 (← load (Size-bits size) loc))

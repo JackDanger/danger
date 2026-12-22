@@ -1,0 +1,604 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The x86-64 code that sets aside what only tables can measure, and then calls the body.
+//!
+//! It keeps a frame pointer as the one-pass backend does, and passes that in place of the descriptor.
+//! Below it is a list of words that says where things are.
+
+ghost { from Rattle.assembler.specs.Assembler use Appends, ForEach, When };
+ghost { from Rattle.assembler.specs.Labels use IsMade, SettlesWithin };
+ghost { from Rattle.assembler.types use instruction-Register as Register };
+ghost { from Rattle.ids.types use At };
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET, MAX_SHARED_BUFFERS };
+ghost { from Rattle.o3_graph.specs.Meaning use place_of };
+ghost { use Rattle.o3_interface.specs.Names };
+ghost { use Rattle.o3_tracking.specs.Shared.Wrapper as spec };
+ghost { from Rattle.to_mid.specs.Internal.Calls use AreNumbered, floats_for };
+ghost {
+  from Rattle.to_mid.specs.Internal.Shared.Wrapping use
+    AreBelow, AreInScope, AreInTable, AreSaved, CanArrive, HasOffsets, IsHome, IsSmall, IsWrapper,
+    can_arrive, home_of, homes_of, place_from, registers_in, weight, wrapper_of
+};
+ghost { from Rattle.to_mid.specs.TheConstants use shared-wrapper-CODE_ALIGN as CODE_ALIGN };
+ghost { from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, JumpWhen, LowerStack };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use above, below };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use map };
+
+use crate::generic::is_in_scope;
+use assembler::Instruction::*;
+use assembler::Precision::Double;
+use assembler::Register::*;
+use assembler::RelativeOp::{Call, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::Width::{Bits8, Bits64};
+use assembler::{Address, AluOp, Assembler, Condition, Label, Register, ShiftOp, Source, Xmm};
+use base::ItemId;
+use ids::At;
+use limits::{MAX_OFFSET, MAX_SHARED_BUFFERS};
+use mir::{Generics, TermIndex};
+use object::{Code, Runtime, Symbol};
+use tables::{ALIGN_LOG, FIRST_SLOT, INFO, Routine, SIZE};
+
+/// Where the list has the function's own table.
+pub const TABLE_OFFSET: i32 = -8;
+
+/// Where the list has the address at which the outermost storage ends.
+pub const STORAGE_OFFSET: i32 = -16;
+
+/// Aligns the body, and with it its constant pool. No proof relies on that.
+const CODE_ALIGN: usize = 16;
+
+/// A register that brings an argument.
+#[derive(Clone, Copy)]
+pub enum Saved {
+    Word(Register),
+    Float(Xmm),
+}
+
+/// The types of storage that nest, from the innermost.
+#[derive(Drop)]
+pub struct Chain {
+    pub terms: Vec<TermIndex>,
+}
+
+/// Where the descriptor has a chain's types.
+#[derive(Drop)]
+pub struct Offsets {
+    pub each: Vec<i32>,
+}
+
+#[derive(Drop)]
+pub struct Wrapper {
+    pub id: ItemId,
+    pub has_steps: bool,
+    pub saved: Vec<Saved>,
+    pub stack_words: u32,
+    /// These two say where the descriptor has each type.
+    pub buffers: Vec<i32>,
+    pub chains: Vec<Offsets>,
+}
+
+fn at(base: Register, offset: i32) -> Address
+    ensures { result ≡ record { base = base; offset = offset } }
+{
+    Address { base, offset }
+}
+
+fn buffer_depth(position: usize) -> u32
+    requires { position ≤ MAX_SHARED_BUFFERS }
+    ensures { result ≡ spec.buffer_depth position }
+{
+    24 + 8 * position as u32
+}
+
+/// Where the list has a buffer's address.
+pub fn buffer_offset(position: usize) -> i32
+    requires { position ≤ MAX_SHARED_BUFFERS }
+    ensures { result ≡ (below Register.Rbp (spec.buffer_depth position)).offset }
+{
+    in_list(buffer_depth(position)).offset
+}
+
+fn in_list(depth: u32) -> Address
+    requires { depth ≤ MAX_OFFSET }
+    ensures { result ≡ below Register.Rbp depth }
+{
+    at(Rbp, -(depth as i32))
+}
+
+fn over(base: Register, distance: u32) -> Address
+    requires { distance ≤ MAX_OFFSET }
+    ensures { result ≡ above base distance }
+{
+    at(base, distance as i32)
+}
+
+/// The table is in `rax`.
+fn in_table(slot: i32) -> Address
+    requires { IsHome slot }
+    ensures { result ≡ spec.home_in Register.Rax (home_of slot) }
+{
+    at(Rax, slot)
+}
+
+/// The wrapper reads these types' tables before the body runs.
+pub fn are_in_scope(chains: &[Chain], generics: &Generics<'_>) -> bool
+    ensures {
+        IsTrue result
+        → AreInScope (generics.now.parameter_count + length generics.now.terms) chains.now
+    }
+{
+    for chain in chains {
+        if !are_below(&chain.terms, generics) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_below(terms: &[TermIndex], generics: &Generics<'_>) -> bool
+    ensures {
+        IsTrue result
+        → AreBelow (generics.now.parameter_count + length generics.now.terms) terms.now
+    }
+{
+    for term in terms {
+        if !is_in_scope(generics, *term) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn inside(outer: &[TermIndex], term: TermIndex) -> Chain
+    ensures { result.terms ≡ term ∷ outer.now }
+{
+    let mut terms = Vec::new();
+    terms.push(term);
+    terms.extend_from_slice(outer);
+    Chain { terms }
+}
+
+/// The registers among these, but for `r10`.
+pub fn saved(locations: &[At]) -> Vec<Saved>
+    requires places { CanArrive (map place_of locations.now) }
+    requires numbered { AreNumbered locations.now }
+    ensures value { AreSaved (map place_of locations.now) (map place_from result) }
+    ensures few { length result ≤ 16 }
+{
+    let mut all = Vec::new();
+    for location in locations {
+        add_saved(&mut all, *location);
+    }
+    all
+}
+
+fn add_saved(all: &mut Vec<Saved>, location: At)
+    requires place { can_arrive (place_of location) ≡ true }
+    requires numbered { floats_for location ≤ 8 }
+    ensures value {
+        (earlier : List Names.Place)
+        → AreSaved earlier (map place_from all.old)
+        → AreSaved (earlier ++ [ place_of location ]) (map place_from all.new)
+    }
+    ensures few { length all.new ≤ length all.old + registers_in [ place_of location ] }
+{
+    match location {
+        At::Stack { nth: _nth } => {}
+        At::Gpr { n } => {
+            if n != 10 {
+                all.push(Saved::Word(argument_register(n)));
+            }
+        }
+        At::Xmm { n } => all.push(Saved::Float(float_register(n))),
+    }
+}
+
+fn argument_register(n: u8) -> Register
+    requires { (can_arrive (place_of (At.Gpr n)) ≡ true) × ¬ (n ≡ 10) }
+    ensures place { Names.in_register result ≡ place_of (At.Gpr n) }
+    ensures can { spec.can_save (Names.in_register result) ≡ true }
+{
+    match n {
+        1 => Rcx,
+        2 => Rdx,
+        6 => Rsi,
+        7 => Rdi,
+        8 => R8,
+        9 => R9,
+        11 => R11,
+        _ => unreachable!(),
+    }
+}
+
+fn float_register(n: u8) -> Xmm
+    requires { n < 8 }
+    ensures { Names.in_xmm result ≡ place_of (At.Xmm n) }
+{
+    match n {
+        0 => Xmm::Xmm0,
+        1 => Xmm::Xmm1,
+        2 => Xmm::Xmm2,
+        3 => Xmm::Xmm3,
+        4 => Xmm::Xmm4,
+        5 => Xmm::Xmm5,
+        6 => Xmm::Xmm6,
+        7 => Xmm::Xmm7,
+        _ => unreachable!(),
+    }
+}
+
+pub fn stack_words(locations: &[At]) -> u64
+    ensures { result ≡ Names.stack_words (map place_of locations.now) }
+{
+    let mut words: u64 = 0;
+    let mut first = locations.len();
+    while first > 0 {
+        first -= 1;
+        if let At::Stack { nth } = locations[first] {
+            words = words.max(nth as u64 + 1);
+        }
+    }
+    words
+}
+
+/// The body follows this.
+pub fn code(it: &Wrapper) -> Code
+    requires small { IsSmall it.now }
+    requires offsets { HasOffsets it.now.buffers it.now.chains }
+    ensures { IsWrapper (wrapper_of it.now) result }
+{
+    let unpadded = assemble(it, 0).bytes().len();
+    assemble(it, (CODE_ALIGN - unpadded % CODE_ALIGN) % CODE_ALIGN)
+}
+
+fn assemble(it: &Wrapper, padding: usize) -> Code
+    requires small { IsSmall it.now × (padding < CODE_ALIGN) }
+    requires offsets { HasOffsets it.now.buffers it.now.chains }
+    ensures { IsWrapper (wrapper_of it.now) result }
+{
+    let mut asm = Assembler::new();
+    let body = asm.new_label();
+    let to_body = body.label();
+
+    open_list(&mut asm, it);
+    borrow_registers(&mut asm, it);
+    find_table(&mut asm, it);
+    asm.emit(Store(Bits64, at(Rbp, TABLE_OFFSET), Rax));
+    take_buffers(&mut asm, &it.buffers);
+    take_storage(&mut asm, it);
+    forward_all(&mut asm, it);
+
+    asm.emit(Mov(R10, Reg(Rbp)));
+    asm.jump(Call, to_body);
+    close_frame(&mut asm);
+    asm.emit(Ret);
+
+    pad(&mut asm, padding);
+    asm.bind(body);
+    asm.finish_short()
+}
+
+fn descriptor_depth(it: &Wrapper) -> u32
+    requires { IsSmall it.now }
+    ensures value { result ≡ spec.descriptor_depth (wrapper_of it.now) }
+    ensures small { result ≤ 40000 }
+{
+    buffer_depth(it.buffers.len())
+}
+
+fn check_stack(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new CheckStack }
+    ensures settles { SettlesWithin asm.old asm.new 128 }
+{
+    asm.emit(Alu(AluOp::Cmp, Rsp, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+}
+
+/// `rsp` moves only after the test, so that a signal's handler never runs far off the stack.
+fn lower_stack(asm: &mut Assembler, to: Register)
+    ensures appends { Appends asm.old asm.new (LowerStack to) }
+    ensures settles { SettlesWithin asm.old asm.new 128 }
+{
+    asm.emit(Alu(AluOp::Cmp, to, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rsp, Reg(to)));
+}
+
+fn jump_when(asm: &mut Assembler, left: Register, test: Condition, right: Source, to: Label)
+    requires { IsMade asm.old to }
+    ensures appends { Appends asm.old asm.new (JumpWhen left test right to) }
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    asm.emit(Alu(AluOp::Cmp, left, right));
+    asm.jump(JumpIf(test), to);
+}
+
+fn close_frame(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.CloseFrame }
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    asm.emit(Lea(Rsp, at(Rbp, 8)));
+    asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+}
+
+fn list_size(it: &Wrapper) -> u32
+    requires { IsSmall it.now }
+    ensures value { result ≡ spec.list_size (wrapper_of it.now) }
+    ensures small { result ≤ MAX_OFFSET }
+{
+    (descriptor_depth(it) + 8 + 8 * it.saved.len() as u32 + 15) / 16 * 16
+}
+
+fn open_list(asm: &mut Assembler, it: &Wrapper)
+    requires { IsSmall it.now }
+    ensures appends { Appends asm.old asm.new (spec.OpenList (wrapper_of it.now)) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.emit(Store(Bits64, at(Rsp, -8), Rbp));
+    asm.emit(Lea(Rbp, at(Rsp, -8)));
+    asm.emit(Lea(Rax, in_list(list_size(it))));
+    lower_stack(asm, Rax);
+}
+
+fn borrow_registers(asm: &mut Assembler, it: &Wrapper)
+    requires { IsSmall it.now }
+    ensures appends {
+        let own = wrapper_of it.now in
+        Appends asm.old asm.new (
+          When
+            (spec.has_storage own)
+            (spec.EachWord spec.Save (spec.descriptor_depth own) (spec.borrowed own)))
+    }
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    if it.chains.len() > 0 {
+        let depth = descriptor_depth(it);
+        asm.emit(Store(Bits64, in_list(depth), R10));
+        asm.emit(Store(Bits64, in_list(depth + 8), R11));
+    }
+}
+
+fn save(asm: &mut Assembler, depth: u32, place: Saved)
+    requires { depth ≤ MAX_OFFSET }
+    ensures appends { Appends asm.old asm.new (spec.Save depth (place_from place)) }
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    match place {
+        Saved::Word(register) => asm.emit(Store(Bits64, in_list(depth), register)),
+        Saved::Float(register) => {
+            asm.emit(FromXmm(Double, Rax, register));
+            asm.emit(Store(Bits64, in_list(depth), Rax));
+        }
+    }
+}
+
+fn restore(asm: &mut Assembler, depth: u32, place: Saved)
+    requires { depth ≤ MAX_OFFSET }
+    ensures appends { Appends asm.old asm.new (spec.Restore depth (place_from place)) }
+    ensures settles { SettlesWithin asm.old asm.new 32 }
+{
+    match place {
+        Saved::Word(register) => asm.emit(Mov(register, Mem(in_list(depth)))),
+        Saved::Float(register) => {
+            asm.emit(Mov(R10, Mem(in_list(depth))));
+            asm.emit(ToXmm(register, R10));
+        }
+    }
+}
+
+fn save_all(asm: &mut Assembler, depth: u32, places: &[Saved])
+    requires { depth + 8 * length places.now ≤ MAX_OFFSET }
+    ensures appends {
+        Appends asm.old asm.new (spec.EachWord spec.Save depth (map place_from places.now))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (32 * length places.now) }
+{
+    let mut next = depth;
+    for &place in places {
+        save(asm, next, place);
+        next += 8;
+    }
+}
+
+fn restore_all(asm: &mut Assembler, depth: u32, places: &[Saved])
+    requires { depth + 8 * length places.now ≤ MAX_OFFSET }
+    ensures appends {
+        Appends asm.old asm.new (spec.EachWord spec.Restore depth (map place_from places.now))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (32 * length places.now) }
+{
+    let mut next = depth;
+    for &place in places {
+        restore(asm, next, place);
+        next += 8;
+    }
+}
+
+/// Leaves the descriptor in `rax` with its slots filled, and keeps the arguments.
+fn find_table(asm: &mut Assembler, it: &Wrapper)
+    requires { IsSmall it.now }
+    ensures appends { Appends asm.old asm.new (spec.FindTable (wrapper_of it.now)) }
+    ensures settles { SettlesWithin asm.old asm.new 2048 }
+{
+    if it.has_steps {
+        fill_slots(asm, it);
+    }
+    asm.emit(Mov(Rax, Reg(R10)));
+}
+
+fn fill_slots(asm: &mut Assembler, it: &Wrapper)
+    requires { IsSmall it.now }
+    ensures appends { Appends asm.old asm.new (spec.FillSlots (wrapper_of it.now)) }
+    ensures settles { SettlesWithin asm.old asm.new 2000 }
+{
+    let depth = descriptor_depth(it) + 16;
+    let filled = asm.new_label();
+    let to_filled = filled.label();
+    asm.emit(Mov(Rax, Mem(at(R10, FIRST_SLOT))));
+    jump_when(asm, Rax, Condition::NotEqual, Imm(0), to_filled);
+    save_all(asm, depth, &it.saved);
+    asm.refer(LoadAddress(Rdi), Symbol::Recipe(it.id));
+    asm.emit(Mov(Rsi, Reg(R10)));
+    asm.refer(Call, Routine::Start.symbol());
+    restore_all(asm, depth, &it.saved);
+    asm.emit(Mov(R10, Reg(Rax)));
+    asm.bind(filled);
+}
+
+/// Two sizes could wrap around, so each buffer has a check, and `rsp` moves only after it.
+fn take_buffer(asm: &mut Assembler, position: usize, slot: i32)
+    requires { (position ≤ MAX_SHARED_BUFFERS) × IsHome slot }
+    ensures appends {
+        (it : spec.Wrapper) → Appends asm.old asm.new (spec.TakeBuffer it position (home_of slot))
+    }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    asm.emit(Mov(R10, Mem(in_table(slot))));
+    asm.emit(Mov(R10, Mem(at(R10, SIZE))));
+    asm.emit(Imul(R10, Imm(-1)));
+    asm.emit(Alu(AluOp::Add, R10, Reg(Rsp)));
+    asm.emit(Alu(AluOp::And, R10, Imm(-8)));
+    lower_stack(asm, R10);
+    asm.emit(Store(Bits64, in_list(buffer_depth(position)), Rsp));
+}
+
+fn take_buffers(asm: &mut Assembler, buffers: &[i32])
+    requires small { length buffers.now ≤ MAX_SHARED_BUFFERS }
+    requires offsets { AreInTable buffers.now }
+    ensures appends {
+        (it : spec.Wrapper)
+        → Appends asm.old asm.new (spec.TakeBuffers it 0 (map home_of buffers.now))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (256 * MAX_SHARED_BUFFERS) }
+{
+    for position in 0..buffers.len() {
+        take_buffer(asm, position, buffers[position]);
+    }
+}
+
+/// Lowers `r11` to where the storage starts. A type with no layout takes no room.
+fn lower(asm: &mut Assembler, slot: i32)
+    requires { IsHome slot }
+    ensures appends { (it : spec.Wrapper) → Appends asm.old asm.new (spec.Lower it (home_of slot)) }
+    ensures settles { SettlesWithin asm.old asm.new 512 }
+{
+    let finished = asm.new_label();
+    let to_finished = finished.label();
+    asm.emit(Mov(Rax, Mem(at(Rbp, TABLE_OFFSET))));
+    asm.emit(Mov(Rax, Mem(in_table(slot))));
+    asm.emit(Mov(R10, Mem(at(Rax, INFO))));
+    jump_when(asm, R10, Condition::Equal, Imm(0), to_finished);
+    asm.emit(Alu(AluOp::Sub, R11, Mem(at(Rax, SIZE))));
+
+    // A shift takes its count in `rcx`, which may hold an argument.
+    asm.emit(Mov(R10, Reg(Rcx)));
+    asm.emit(Load(Rcx, Bits8, at(Rax, ALIGN_LOG)));
+    asm.emit(Shift(ShiftOp::Shr, R11));
+    asm.emit(Shift(ShiftOp::Shl, R11));
+    asm.emit(Mov(Rcx, Reg(R10)));
+
+    asm.emit(Alu(AluOp::Cmp, R11, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+    asm.bind(finished);
+}
+
+/// From the outermost storage inward.
+fn lower_all(asm: &mut Assembler, chain: &[i32])
+    requires { AreInTable chain.now }
+    ensures appends {
+        (it : spec.Wrapper) → Appends asm.old asm.new (spec.LowerAll it (map home_of chain.now))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (512 * length chain.now) }
+{
+    for index in (0..chain.len()).rev() {
+        lower(asm, chain[index]);
+    }
+}
+
+fn take_chain(asm: &mut Assembler, chain: &[i32])
+    requires { AreInTable chain.now }
+    ensures appends {
+        (it : spec.Wrapper) → Appends asm.old asm.new (spec.TakeChain it (map home_of chain.now))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (512 * (1 + length chain.now)) }
+{
+    asm.emit(Mov(R11, Mem(at(Rbp, STORAGE_OFFSET))));
+    lower_all(asm, chain);
+    asm.emit(Alu(AluOp::Cmp, R11, Reg(Rsp)));
+    asm.emit(Cmov(Condition::Below, Rsp, R11));
+}
+
+fn take_chains(asm: &mut Assembler, it: &Wrapper)
+    requires { HasOffsets it.now.buffers it.now.chains }
+    ensures appends {
+        Appends asm.old asm.new (spec.TakeChains (wrapper_of it.now) (homes_of it.now.chains))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (512 * weight (homes_of it.now.chains)) }
+{
+    for chain in &it.chains {
+        take_chain(asm, &chain.each);
+    }
+}
+
+fn take_storage(asm: &mut Assembler, it: &Wrapper)
+    requires small { IsSmall it.now }
+    requires offsets { HasOffsets it.now.buffers it.now.chains }
+    ensures appends {
+        let own = wrapper_of it.now in
+        Appends asm.old asm.new (When (spec.has_storage own) (spec.TakeStorage own))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (2048 * MAX_SHARED_BUFFERS) }
+{
+    if it.chains.len() > 0 {
+        check_stack(asm);
+        asm.emit(Store(Bits64, at(Rbp, STORAGE_OFFSET), Rsp));
+        take_chains(asm, it);
+        asm.emit(Mov(R11, Mem(in_list(descriptor_depth(it) + 8))));
+    }
+}
+
+fn make_room(asm: &mut Assembler, words: u32)
+    requires { words < 256 }
+    ensures appends { Appends asm.old asm.new (spec.MakeRoom words) }
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+{
+    if words > 0 {
+        asm.emit(Alu(AluOp::Sub, Rsp, Imm(8 * words as i32)));
+    }
+}
+
+fn forward_words(asm: &mut Assembler, it: &Wrapper)
+    requires { it.now.stack_words < 256 }
+    ensures appends {
+        Appends asm.old asm.new (ForEach it.now.stack_words (spec.Forward (wrapper_of it.now)))
+    }
+    ensures settles { SettlesWithin asm.old asm.new 8192 }
+{
+    for index in 0..it.stack_words {
+        asm.emit(Mov(Rax, Mem(over(Rbp, 16 + 8 * index))));
+        asm.emit(Store(Bits64, over(Rsp, 8 * index), Rax));
+    }
+}
+
+fn forward_all(asm: &mut Assembler, it: &Wrapper)
+    requires { IsSmall it.now }
+    ensures appends { Appends asm.old asm.new (spec.ForwardAll (wrapper_of it.now)) }
+    ensures settles { SettlesWithin asm.old asm.new 16384 }
+{
+    make_room(asm, it.stack_words);
+    asm.emit(Alu(AluOp::And, Rsp, Imm(-16)));
+    check_stack(asm);
+    forward_words(asm, it);
+}
+
+fn pad(asm: &mut Assembler, count: usize)
+    ensures appends { (it : spec.Wrapper) → Appends asm.old asm.new (spec.Padding it) }
+    ensures settles { SettlesWithin asm.old asm.new (16 * count) }
+{
+    for _index in 0..count {
+        asm.emit(Ret);
+    }
+}

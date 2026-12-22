@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A struct of one integer may allow only some of its numbers. Whether a value passes doesn't depend
+-- on which of its encodings is checked.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use from_some
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use IsInRange, with_number
+from RattleLanguage.Bytes use Bytes, Range, from_offset, number_bytes, range, read_number
+from RattleLanguage.Layout.Scalars use if_outside, in_niche, int_layout
+use RattleLanguage.Layout.Shapes as Semantics
+from RattleLanguage.Layout.Shapes use Field, Shape, decode_fields, encode_fields, is_number
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside, read_written_number
+from RattleLanguage.Proofs.Layout use GoodShape, covered_outside, read_at_zero
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Checks use all_clear_of, is_recognized, same_range
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, u8
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use
+    Values, eqb_IntTy, fits, int, next_value, no_provenance, no_values, to_bits, width
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub tagged : Shape → (variant : ℕ) → Bytes → Bytes
+tagged shape variant bytes = with_number shape.tag bytes (Semantics.tag_of_variant shape variant)
+
+abbrev pub AlwaysPasses :
+    Shape → (check : Bytes → Option Bytes) (variant : ℕ) → List Field → Values → Type 0
+AlwaysPasses shape check variant fields values =
+    (nans : ℕ) (bytes : Bytes)
+    → encode_fields nans fields values ≡ some bytes
+    → check (tagged shape variant bytes) ≡ some (tagged shape variant bytes)
+
+pub record IsCheck (shape : Shape) (check : Bytes → Option Bytes) : Type 0 where
+  pub keeps : (bytes result : Bytes) → check bytes ≡ some result → bytes ≡ result
+  pub once_encoded :
+      (variant : ℕ) (fields : List Field) (values : Values) (nans : ℕ) (bytes result : Bytes)
+      → get_elem? shape.variants variant ≡ some fields
+      → encode_fields nans fields values ≡ some bytes
+      → check (tagged shape variant bytes) ≡ some result
+      → AlwaysPasses shape check variant fields values
+  pub once_decoded : (variant : ℕ) (fields : List Field) (values : Values) (bytes result : Bytes)
+      → get_elem? shape.variants variant ≡ some fields
+      → IsInRange shape.size bytes
+      → decode_fields fields bytes ≡ some values
+      → check bytes ≡ some result
+      → AlwaysPasses shape check variant fields values
+
+pub no_check : (shape : Shape) → IsCheck shape some
+no_check _ = record {
+  keeps = λ _ _ same. cc only same;
+  once_encoded = λ _ _ _ _ _ _ _ _ _ _ _ _. refl;
+  once_decoded = λ _ _ _ _ _ _ _ _ _ _ _ _. refl;
+}
+
+pub record HasTag (shape : Shape) (variant : ℕ) (fields : List Field) (n : ℕ) : Type 0 where
+  pub is_small : ltb n (256 ^ shape.tag.size) ≡ true
+  pub comes_back : is_number variant (Semantics.variant_of_tag shape n) ≡ true
+  pub is_not_untagged : not (is_number variant shape.untagged) ≡ true
+  pub is_clear : all_clear_of shape.tag fields ≡ true
+
+first_four : (a b c d e f : Bool)
+    → a && b && c && d && e && f ≡ true
+    → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
+first_four _ _ _ _ _ _ all_hold = grind_qf only all_hold
+
+pub has_its_tag : (shape : Shape)
+    → GoodShape x86_64 shape
+    → (variant n : ℕ) (fields : List Field) → get_elem? shape.variants variant ≡ some fields
+    → Semantics.tag_of_variant shape variant ≡ some n
+    → HasTag shape variant fields n
+has_its_tag shape good variant n fields has_fields is_tagged =
+    let (is_small, comes_back, is_not_untagged, is_clear) =
+      first_four (ltb n (256 ^ shape.tag.size))
+        (is_number variant (Semantics.variant_of_tag shape n))
+        (not (is_number variant shape.untagged)) (all_clear_of shape.tag fields)
+        (same_range shape.tag shape.niche.bytes) (not (in_niche shape.niche n))
+        (subst (λ found. is_recognized shape variant fields found ≡ true) is_tagged
+          (good.variant variant fields has_fields).recognized) in
+    record {
+      is_small = is_small;
+      comes_back = comes_back;
+      is_not_untagged = is_not_untagged;
+      is_clear = is_clear;
+    }
+
+abbrev first_bits : IntTy → Values → ℕ
+first_bits ty (next_value (int _ n) _) = to_bits ty n
+first_bits _ _ = 0
+
+same_modulus : (ty : IntTy) → 256 ^ (width ty / 8) ≡ 2 ^ width ty
+same_modulus u8 = refl
+same_modulus _ = refl
+
+mod _ (ty : IntTy) where
+  abbrev pub only_field : Field
+  only_field = record { offset = 0; layout = int_layout x86_64 ty }
+
+  abbrev Spells : Bytes → Values → Type 0
+  Spells bytes values =
+      read_number little_endian (width ty / 8) (from_offset 0 bytes) ≡ some (first_bits ty values)
+
+  encoded_spells : (nans : ℕ) (values : Values) (plain bytes : Bytes)
+      → encode_fields nans [ only_field ] values ≡ some plain
+      → ((i : ℕ) → i < width ty / 8 → bytes (0 + i) ≡ plain (0 + i))
+      → Spells bytes values
+  encoded_spells nans (next_value (int own n) rest) _ bytes gives same =
+      let digits = number_bytes little_endian (width ty / 8) (to_bits ty n) no_provenance in
+      let (first, is_first, more) =
+        bind_found (only_if (eqb_IntTy own ty && fits ty n) digits) _ gives in
+      let (others, _, is_plain) = bind_found (encode_fields nans [] rest) _ more in
+      read_written_number little_endian (width ty / 8) (to_bits ty n) no_provenance
+        (from_offset 0 bytes) (omega only (to_bits-lt ty n, same_modulus ty))
+        λ i is_early.
+          same i is_early
+          ∙ from_some (λ (it : Bytes). it (0 + i) ≡ first i) is_plain
+              (overwrite_inside (range 0 (width ty / 8)) first others i is_early)
+          ∙ ap (λ (it : Bytes). it i)
+              (sym (only_if_found (eqb_IntTy own ty && fits ty n) digits is_first).1)
+  encoded_spells _ _ _ _ gives _ = absurd (cc only gives)
+
+  decoded_spells : (values : Values) (bytes : Bytes)
+      → IsInRange (width ty / 8) bytes
+      → decode_fields [ only_field ] bytes ≡ some values
+      → Spells bytes values
+  decoded_spells _ bytes is_in_range gives =
+      let (_, is_value, are_values) =
+        bind_found (only_field.layout.decode (from_offset 0 bytes)) _ gives in
+      let (bits, has_bits, is_int) =
+        bind_found (read_number little_endian (width ty / 8) (from_offset 0 bytes)) _ is_value in
+      let is_small = is_in_range bits (sym (read_at_zero x86_64 (width ty / 8) bytes) ∙ has_bits) in
+      from_some (Spells bytes) are_values (
+        from_some (λ value. Spells bytes (next_value value no_values)) is_int
+          (has_bits
+            ∙ ap some (sym (to_bits-from_bits ty bits (omega only (is_small, same_modulus ty))))))
+
+  mod _ (shape : Shape) (good : GoodShape x86_64 shape)
+      (has_variants : shape.variants ≡ [ [ only_field ] ]) (has_size : shape.size ≡ width ty / 8)
+      (numbers : Range) where
+    abbrev outside : Bytes → Option Bytes
+    outside = if_outside x86_64 (record { bytes = range 0 (width ty / 8); numbers = numbers })
+
+    is_the_field : (variant : ℕ) (fields : List Field)
+        → get_elem? shape.variants variant ≡ some fields
+        → fields ≡ [ only_field ]
+    is_the_field zero _ found = cc only (sym (ap (λ it. get_elem? it 0) has_variants) ∙ found)
+    is_the_field (suc variant) _ found =
+        absurd (cc only (sym (ap (λ it. get_elem? it (suc variant)) has_variants) ∙ found))
+
+    tagged_spells : (variant : ℕ) (fields : List Field) (values : Values) (nans : ℕ) (bytes : Bytes)
+        → get_elem? shape.variants variant ≡ some fields
+        → encode_fields nans fields values ≡ some bytes
+        → Spells (tagged shape variant bytes) values
+    tagged_spells variant fields values nans bytes has_fields gives =
+        encoded_spells nans values bytes (tagged shape variant bytes)
+          (subst (λ it. encode_fields nans it values ≡ some bytes)
+            (is_the_field variant fields has_fields) gives)
+          (by_tag (Semantics.tag_of_variant shape variant) refl)
+      where
+        by_tag : (found : Option ℕ)
+            → Semantics.tag_of_variant shape variant ≡ found
+            → (i : ℕ) → i < width ty / 8
+            → with_number shape.tag bytes found (0 + i) ≡ bytes (0 + i)
+        by_tag none _ _ _ = refl
+        by_tag (some n) is_tagged i is_early =
+            overwrite_outside shape.tag (number_bytes little_endian shape.tag.size n no_provenance)
+              bytes (0 + i)
+              (covered_outside x86_64 shape.tag [ only_field ] (0 + i)
+                (subst (λ it. all_clear_of shape.tag it ≡ true)
+                  (is_the_field variant fields has_fields)
+                  (has_its_tag shape good variant n fields has_fields is_tagged).is_clear)
+                (inl (grind_qf only is_early)))
+
+    passes_again : (variant : ℕ) (fields : List Field) (values : Values) (bytes result : Bytes)
+        → get_elem? shape.variants variant ≡ some fields
+        → Spells bytes values
+        → outside bytes ≡ some result
+        → AlwaysPasses shape outside variant fields values
+    passes_again variant fields values bytes _ has_fields spells passes nans own gives =
+        let is_allowed : ℕ → Bool =
+          λ n. not (in_niche (record { bytes = range 0 (width ty / 8); numbers = numbers }) n) in
+        let holds =
+          (only_if_found (is_allowed (first_bits ty values)) bytes
+            (sym (ap (λ found. bind found λ n. only_if (is_allowed n) bytes) spells) ∙ passes)).0 in
+        ap (λ found. bind found λ n. only_if (is_allowed n) (tagged shape variant own))
+          (tagged_spells variant fields values nans own has_fields gives)
+        ∙ ap (λ b. only_if b (tagged shape variant own)) holds
+
+    pub range_is_check :
+        IsCheck shape (if_outside x86_64 (record { bytes = range 0 shape.size; numbers = numbers }))
+    range_is_check =
+        subst⁻¹
+          (λ size.
+            IsCheck shape (if_outside x86_64 (record { bytes = range 0 size; numbers = numbers })))
+          has_size
+          (record {
+            keeps = λ bytes _ passes.
+                let (_, _, gives) =
+                  bind_found (read_number little_endian (width ty / 8) (from_offset 0 bytes)) _
+                    passes in
+                (only_if_found _ bytes gives).1;
+            once_encoded = λ variant fields values nans bytes result has_fields gives.
+                passes_again variant fields values (tagged shape variant bytes) result has_fields
+                  (tagged_spells variant fields values nans bytes has_fields gives);
+            once_decoded = λ variant fields values bytes result has_fields is_in_range gives.
+                passes_again variant fields values bytes result has_fields (
+                  decoded_spells values bytes
+                    (subst (λ size. IsInRange size bytes) has_size is_in_range)
+                    (subst (λ it. decode_fields it bytes ≡ some values)
+                      (is_the_field variant fields has_fields) gives));
+          })

@@ -1,0 +1,757 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! From a finished draft to a typed body.
+
+ghost { from Rattle.body.specs.Writer.Levels use has_body };
+ghost { from Rattle.body.specs.Writer.Planning use HasItsAwaits };
+ghost { from Rattle.body.specs.Ranges use CanStart, IsInRange, targets_needed, variables_of };
+ghost { from Rattle.body.specs.Storage use stored };
+ghost { from Rattle.body.types use statement-Statement as Statement };
+ghost { from Rattle.elaborate.specs.Internal.Balance use IsPlain };
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Drafting use
+    Declares, Has, HasOp, HasValue, IsBalanced, IsWhole
+};
+ghost { from Rattle.elaborate.specs.Internal.Ends use op_terms, ty_end, value_terms };
+ghost {
+  from Rattle.elaborate.specs.Internal.Output use
+    WroteNote, WroteStatement, WroteType, WroteVariable
+};
+ghost {
+  from Rattle.elaborate.specs.Internal.Planning use IsFor, local_end, variable_end, written_end
+};
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, Fits, HasAnyTy, HasTy };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsFalse };
+ghost { from native.List use length as vec_len };
+
+mod arithmetic;
+mod awaits;
+mod captures;
+mod in_place;
+mod layouts;
+pub(crate) mod location;
+mod macro_names;
+mod nesting;
+mod output;
+mod places;
+mod values;
+
+use crate::closures::pointed::PointedCall;
+use crate::context::Context;
+use crate::draft::{Declared, Draft, ScopeId};
+use crate::drops::{Plan, may_be_empty, needs_memory};
+use crate::frame::{Contents, Liveness, Slots};
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::{Local, Place, Use};
+use crate::writer::openings::prepare_body;
+use crate::{Error, Flaw, TypedBody};
+use base::checked::to_u32;
+use base::{ItemId, SmallVec, Span};
+use body::{Coroutine, Declaration, Function, Home, Note, Operand, Site, Statement, Variable};
+use macro_names::MacroNames;
+use output::Output;
+use std::mem::replace;
+use std::slice::from_ref;
+use types::{Generics, Head, Item, ItemKind, LangItem, Table, Ty, Variance};
+
+/// It keeps its memory from one body to the next.
+#[derive(Drop)]
+pub(crate) struct Emitter {
+    draft: Draft,
+    plan: Plan,
+    builder: Output,
+    /// Each of the draft's places, once it has been needed.
+    places: Vec<Option<body::Place>>,
+    /// The variable that each place is, if that can be an operand or a destination.
+    locals: Vec<Option<Variable>>,
+    /// The variables of the scopes that are open.
+    in_scope: Vec<Variable>,
+    macro_names: MacroNames,
+    /// Only a coroutine uses these three.
+    liveness: Liveness,
+    slots: Slots,
+    contents: Contents,
+    /// Of the statement that is being written.
+    position: usize,
+    span: Span,
+    /// Those of all of one function's bodies.
+    pointed_calls: Vec<PointedCall>,
+    /// Of all of one function's bodies, those that never hold a linear value.
+    free_of_linear: Vec<ItemId>,
+    /// In an unwind build, the impl whose witness drops a bare type parameter in a tail.
+    pub(crate) in_tail: Option<ItemId>,
+    /// Of all of one function's bodies, the places of each that must be moved and are linear.
+    linear_places: Vec<(ItemId, Vec<body::Place>)>,
+    /// Those of the body being written.
+    pending_linear: Vec<body::Place>,
+    /// It refers to the static of the body's file.
+    file: Option<Variable>,
+    borrows_each_time: bool,
+    /// Only proofs tell a macro's names from its caller's.
+    pub(crate) marks_names: bool,
+
+    ghost has_places: { vec_len places ≡ draft.places },
+    ghost has_locals: { vec_len locals ≡ draft.places },
+    ghost is_planned: { IsFor plan draft.places },
+    ghost wrote_places: { bound places written_end ≤ builder.places },
+    ghost wrote_locals: { bound locals local_end ≤ builder.variables },
+    ghost wrote_in_scope: { bound in_scope variable_end ≤ builder.variables },
+    ghost wrote_file: { local_end file ≤ builder.variables },
+}
+
+/// The result, and then the parameters. It is empty if the item has no body.
+fn signature_of(item: &Item) -> &[Ty] {
+    match item.kind() {
+        ItemKind::Function(signature) if item.table().has(signature.ty()) => item
+            .table()
+            .children_at(signature.ty()),
+        ItemKind::Const(ty) | ItemKind::Static(ty) | ItemKind::ThreadLocal(ty) => from_ref(ty),
+        _ => &[],
+    }
+}
+
+impl Emitter {
+    ghost {
+      from Rattle.elaborate.specs.Internal.Emitting use
+        Advances, CanEmit, Continues, EntersScope, HasNoHandles, HasParameters, IsInBody,
+        IsOutermost, IsOutside
+    };
+
+    pub fn new() -> Self {
+        Emitter {
+            draft: Draft::new(),
+            plan: Plan::new(),
+            builder: Output::new(),
+            places: Vec::new(),
+            locals: Vec::new(),
+            in_scope: Vec::new(),
+            macro_names: MacroNames::new(),
+            liveness: Liveness::new(),
+            slots: Slots::new(),
+            contents: Contents::new(),
+            position: 0,
+            span: Span::new(0, 0),
+            pointed_calls: Vec::new(),
+            free_of_linear: Vec::new(),
+            in_tail: None,
+            linear_places: Vec::new(),
+            pending_linear: Vec::new(),
+            file: None,
+            borrows_each_time: false,
+            marks_names: true,
+        }
+    }
+
+    /// The body's table has been started. `output` is what an `async fn`'s body returns.
+    pub fn emit(
+        &mut self,
+        cx: &mut Context<'_>,
+        span: Span,
+        mut draft: Draft,
+        item: &Item,
+        output: Option<Ty>,
+    ) -> Option<(ItemId, TypedBody)>
+        requires known { Fits cx.old.types draft × IsWhole draft × HasAnyTy cx.old.types output }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        if !cx.openings.is_empty() && !prepare_body(cx, &mut draft, item) {
+            return None;
+        }
+
+        cx.memory.recycle_draft(replace(&mut self.draft, draft));
+        self.plan.in_tail = self.in_tail;
+        self.plan.make(cx, &mut self.draft);
+        if !self.holds_linear(cx) {
+            self.free_of_linear.push(item.id());
+        }
+        self.liveness = Liveness::of(&self.draft);
+
+        self.builder.restart();
+        self.in_scope.clear();
+        self.file = None;
+        self.macro_names.truncate(0);
+        self.places.clear();
+        self.places.resize(self.draft.places().len() as usize, None);
+        self.locals.clear();
+        self.locals.resize(self.places.len(), None);
+        self.span = span;
+        self.pending_linear.clear();
+        let body = self.write(cx, item, output)?;
+        let linear = replace(&mut self.pending_linear, Vec::new());
+        self.linear_places.push((item.id(), linear));
+        Some((item.id(), body))
+    }
+
+    /// Each linear value is among the places that have to be moved, which are few.
+    fn holds_linear(&self, cx: &mut Context<'_>) -> bool
+        requires known { CanEmit self.now cx.old.types }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        for &place in self.plan.must_move.as_slice() {
+            if cx.is_linear(self.draft.places().ty(place)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn take_free_of_linear(&mut self) -> Vec<ItemId> {
+        std::mem::replace(&mut self.free_of_linear, Vec::new())
+    }
+
+    pub(crate) fn take_linear_places(&mut self) -> Vec<(ItemId, Vec<body::Place>)> {
+        std::mem::replace(&mut self.linear_places, Vec::new())
+    }
+
+    pub fn recycle(&mut self, function: Function) -> Table {
+        self.builder.recycle(function)
+    }
+
+    fn write(&mut self, cx: &mut Context<'_>, item: &Item, output: Option<Ty>) -> Option<TypedBody>
+        requires known {
+            CanEmit self.old cx.old.types
+            × HasAnyTy cx.old.types output
+            × IsBalanced self.old.draft
+            × IsInBody self.old
+            × IsOutside self.old
+        }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let generics = cx.memory.writer.generics(item, 0, Vec::new());
+        let (signature, parameters) = (self.signature(cx, item), self.parameters());
+        if signature.len() <= parameters.len() {
+            cx.wrong_shape();
+            return None;
+        }
+        let (result, types) = (signature.as_slice()[0], &signature.as_slice()[1..]);
+
+        self.begin_contents(output.is_some());
+        self.begin(cx, parameters.as_slice(), types, output.is_some());
+        self.borrow_file_for_body(cx, output.is_some());
+        // The draft's outermost scope is that of the parameters, which is open.
+        self.declare_all(cx, self.draft.outermost_scope());
+        if !item.generics().parameters().is_empty() && cx.openings.is_empty() {
+            self.declare_layouts(cx);
+        }
+        self.statements(cx);
+        self.end(cx);
+
+        let Some(ty) = output else {
+            return Some(TypedBody::of_function(self.finish(
+                cx,
+                generics,
+                parameters.len(),
+                result,
+            )?));
+        };
+        self.finish_coroutine(cx, generics, parameters.as_slice(), result, ty)
+    }
+
+    fn signature(&mut self, cx: &mut Context<'_>, item: &Item) -> SmallVec<Ty>
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { bound result ty_end ≤ self.new.builder.terms }
+    {
+        let mut signature = SmallVec::new();
+        for &ty in signature_of(item) {
+            signature.push(
+                self.builder
+                    .mention(cx.memory.writer.copy(item.table(), ty)),
+            );
+        }
+        signature
+    }
+
+    fn finish_coroutine(
+        &mut self,
+        cx: &mut Context<'_>,
+        generics: Generics,
+        parameters: &[Declared],
+        future: Ty,
+        ty: Ty,
+    ) -> Option<TypedBody>
+        requires parameters { HasParameters self.old parameters.now × IsInBody self.old }
+        requires known {
+            CanEmit self.old cx.old.types × HasTy cx.old.types ty × IsOutside self.old
+        }
+        requires wrote { 0 < self.old.builder.points }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let ready = match cx.block_output {
+            Some(shape) => self.builder.mention(cx.memory.writer.copy_shape(shape)),
+            None => self.exact(cx, ty),
+        };
+        let head = Head::Named(cx.required(self.span, LangItem::Poll)?);
+        let poll = cx.memory.writer.make(head, &[ready]);
+        let shared = self.shared_slots(cx);
+        if !cx.is_linear_future {
+            self.cancel_unstarted(cx, parameters);
+        }
+        let function = self.finish(cx, generics, parameters.len(), ready)?;
+        let it = Coroutine::planned(function, future, poll, shared, cx.is_linear_future);
+        Some(TypedBody::of_coroutine(it))
+    }
+
+    fn finish(
+        &mut self,
+        cx: &mut Context<'_>,
+        generics: Generics,
+        parameter_count: usize,
+        output: Ty,
+    ) -> Option<Function>
+        requires whole { IsOutside self.old × (0 < self.old.builder.points) }
+        requires wrote {
+            (parameter_count ≤ self.old.builder.variables) × WroteType self.old.builder output
+        }
+        ensures ranged { IfSome result (λ it. IsInRange it × CanStart it) }
+        ensures planned {
+            IfSome result (λ it.
+              (it.parameter_count ≤ variables_of it) × HasItsAwaits (stored it.tables) it.body)
+        }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        self.forget_handles();
+        let table = cx.memory.writer.lend();
+        if self.builder.terms() > table.len() as usize {
+            cx.wrong_shape();
+            return None;
+        }
+        Some(
+            self.builder
+                .finish(table, generics, to_u32(parameter_count), output),
+        )
+    }
+
+    fn forget_handles(&mut self)
+        ensures { HasNoHandles self.new × (self.new.builder ≡ self.old.builder) }
+    {
+        self.in_scope.clear();
+        self.file = None;
+        self.places.clear();
+        self.places.resize(self.locals.len(), None);
+        self.locals.clear();
+        self.locals.resize(self.places.len(), None);
+    }
+
+    /// A parameter that can't stay in its local moves to a variable of the same name.
+    fn begin(
+        &mut self,
+        cx: &mut Context<'_>,
+        declared: &[Declared],
+        types: &[Ty],
+        is_coroutine: bool,
+    )
+        requires declared {
+            Declares self.old.draft declared.now × (length declared.now ≤ length types.now)
+        }
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote { bound types.now ty_end ≤ self.old.builder.terms }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × EntersScope self.old self.new
+            × (length declared.now ≤ self.new.builder.variables)
+        }
+        ensures wrote { 0 < self.new.builder.points }
+    {
+        let mut parameters = SmallVec::new();
+        for position in 0..declared.len() {
+            let (parameter, ty) = (declared[position], types[position]);
+            let declaration = self.declaration(cx, parameter, ty, Home::InLocal);
+            parameters.push(self.builder.declare(declaration));
+        }
+        self.builder.begin_scope(Site::at(self.span));
+        let has_await = self.draft.has_await(self.draft.outermost_scope());
+        for index in 0..declared.len() {
+            let (it, ty, incoming) = (declared[index], types[index], parameters.as_slice()[index]);
+            let place = it.place;
+            if has_await
+                && let Some(future) = self.captured_future(cx, place)
+            {
+                self.take_captures_apart(cx, place, incoming, future);
+            } else if self.home(cx, place, has_await) != Home::InLocal
+                || (self.draft.places().is(place, Use::Flagged) && is_coroutine)
+            {
+                self.declare(cx, it, has_await);
+                let target = self.place(cx, place);
+                self.push(Statement::Write(target, Operand::Move(incoming)));
+                self.push(Statement::Note(Note::Ascribe(target, Variance::Invariant, ty)));
+            } else {
+                self.bind(place, incoming, Home::InLocal);
+            }
+        }
+    }
+
+    fn parameters(&self) -> SmallVec<Declared>
+        ensures { Declares self.now.draft result }
+    {
+        SmallVec::from_slice(self.draft.parameters())
+    }
+
+    fn end(&mut self, cx: &mut Context<'_>)
+        requires known { CanEmit self.old cx.old.types × IsOutermost self.old }
+        ensures typed {
+            Extends cx.old.types cx.new.types × Advances self.old self.new × IsOutside self.new
+        }
+    {
+        self.end_scope(0);
+        for &part in SmallVec::from_slice(&self.plan.flagged).as_slice() {
+            let flagged = self.place(cx, part);
+            self.builder.flag(flagged);
+        }
+        for &place in SmallVec::from_slice(&self.plan.must_move).as_slice() {
+            // A variable in unreachable code is never declared.
+            if self.is_declared(place) {
+                let linear = self.place(cx, place);
+                self.builder.require_move(linear);
+                if cx.is_linear(self.draft.places().ty(place)) {
+                    self.pending_linear.push(linear);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn op(&mut self, cx: &mut Context<'_>, op: Op, name: Name)
+        requires op { HasOp self.old.draft op × IsPlain op }
+        requires known { CanEmit self.old cx.old.types × (op_terms op ≤ cx.old.types.terms) }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let site = self.site(cx, name);
+        match op {
+            Op::Assign(place, Rvalue::Value(value)) if self.in_local(place).is_none() => {
+                let operand = self.operand(cx, value);
+                let target = self.place(cx, place);
+                self.builder.push(site, Statement::Write(target, operand));
+            }
+            Op::Assign(place, Rvalue::Cast(value))
+                if matches!(
+                    cx.lang_of(self.draft.places().ty(place)),
+                    Some(
+                        LangItem::RefDyn
+                        | LangItem::MutDyn
+                        | LangItem::PinDyn
+                        | LangItem::BoxDyn
+                        | LangItem::PinBoxDyn
+                    )
+                ) => {
+                let (target, operands) = self.upcast(cx, value, self.draft.places().ty(place));
+                let destination = self.destination(cx, place);
+                self.builder
+                    .push(site, Statement::Call(destination, target, operands));
+                self.deliver(cx, place, destination);
+            }
+            Op::Assign(place, Rvalue::Cast(value))
+                if let Head::AsyncBlock(index) = cx.types.head(self.draft.places().ty(place)) => {
+                self.start_block(cx, site, place, index, value)
+            }
+            Op::Assign(place, rvalue) => {
+                let value = self.rvalue(cx, rvalue);
+                let destination = self.destination(cx, place);
+                if let Rvalue::Checked(operator, ..) = rvalue
+                    && let body::Rvalue::Binary(_, left, right) = value
+                {
+                    let ty = self.draft.places().ty(place);
+                    self.assign_checked(cx, site, destination, ty, operator, (left, right));
+                } else {
+                    self.builder
+                        .push(site, Statement::Assign(destination, value));
+                }
+                self.deliver(cx, place, destination);
+            }
+            Op::Call(place, crate::op::Callee::Item(id, _), _) if id == cx.memory.caller => {
+                self.assign_location(cx, site, place)
+            }
+            Op::Call(place, callee, values) => {
+                let result_ty = self.draft.places().ty(place);
+                let (target, operands) = self.call(cx, callee, values, result_ty);
+                let destination = self.destination(cx, place);
+                self.builder
+                    .push(site, Statement::Call(destination, target, operands));
+                self.deliver(cx, place, destination);
+            }
+            Op::Store(place, value) => self.store(cx, place, value),
+            Op::Unpack(place, variant) => {
+                let whole = self.place(cx, place);
+                self.push(Statement::Unpack(whole, variant));
+            }
+            Op::Release(place) => self.release(cx, place),
+            Op::DropEarly(_) => self.drop_parts(cx),
+            Op::Leave(_) => cx.flaw(self.span, Flaw::UnbalancedDraft),
+
+            Op::Exit(_, depth) if depth < self.builder.targets() => self
+                .builder
+                .push(Site::at(self.span), Statement::Exit(depth)),
+            Op::Exit(..) => cx.flaw(self.span, Flaw::MissingTarget),
+            Op::Return(value) => {
+                let result = self.operand(cx, value);
+                self.push(Statement::Return(result));
+            }
+            Op::Unreachable => self.push(Statement::Unreachable),
+            Op::Nothing => {}
+
+            // A closure doesn't capture what it only mentions.
+            Op::Mention(place) | Op::Ascribe(place, ..) | Op::Freeze(_, place)
+                if !self.is_declared(place) => {}
+            Op::Prove(clause) => self.note(Note::Prove(clause)),
+            Op::Mention(place) => {
+                let note = Note::Mention(self.place(cx, place));
+                self.note(note);
+            }
+            Op::Ascribe(place, variance, ty) => {
+                let note = Note::Ascribe(self.place(cx, place), variance, self.exact(cx, ty));
+                self.note(note);
+            }
+            Op::Requires(place, witness) => {
+                let note = Note::Requires(self.place(cx, place), self.ty(cx, witness));
+                self.note(note);
+            }
+            Op::Freeze(holder, place) => {
+                let note = Note::Freeze(self.destination(cx, holder), self.place(cx, place));
+                self.note(note);
+            }
+            Op::Reserve(holder, place) => {
+                let note = Note::Reserve(self.destination(cx, holder), self.place(cx, place));
+                self.note(note);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn note(&mut self, note: Note)
+        requires wrote {
+            WroteNote self.old.builder note × (targets_needed (Statement.Note note) ≡ 0)
+        }
+        ensures { Continues self.old self.new }
+    {
+        self.push(Statement::Note(note));
+    }
+
+    fn push(&mut self, statement: Statement)
+        requires known { IsFalse (has_body statement) }
+        requires wrote {
+            WroteStatement self.old.builder statement × (targets_needed statement ≡ 0)
+        }
+        ensures { Continues self.old self.new }
+    {
+        self.builder.push(Site::at(self.span), statement);
+    }
+
+    #[inline(always)]
+    fn site(&mut self, cx: &Context<'_>, name: Name) -> Site
+        ensures { Continues self.old self.new }
+    {
+        let written = match name {
+            Name::None => return Site::at(self.span),
+            Name::Written(span) => return self.written_site(cx, self.span, span),
+            Name::While => "while",
+            Name::For => "for",
+            Name::Question => "?",
+        };
+        self.builder.named(self.span, written)
+    }
+
+    fn written_site(&mut self, cx: &Context<'_>, span: Span, name: Span) -> Site
+        ensures { Continues self.old self.new }
+    {
+        if !self.marks_names || !cx.is_from_macro(name) {
+            return self.builder.named(span, cx.text(name));
+        }
+        let marked = cx.name_from_macro(name, self.namesakes(cx, name));
+        self.builder.named(span, &marked)
+    }
+
+    /// Among the parameters before it, and the variables in scope unless it is a parameter.
+    fn namesakes(&self, cx: &Context<'_>, name: Span) -> usize {
+        let mut count = 0usize;
+        for &parameter in self.draft.parameters() {
+            if parameter.local.name == name {
+                return count;
+            }
+            if cx.is_namesake(name, parameter.local.name) {
+                count = count.saturating_add(1);
+            }
+        }
+        count.saturating_add(self.macro_names.namesakes(cx.text(name), name))
+    }
+
+    // Variables
+
+    fn begin_scope(&mut self, cx: &mut Context<'_>, scope: ScopeId)
+        requires scope { scope < self.old.draft.scopes }
+        requires known { CanEmit self.old cx.old.types }
+        ensures enters { EntersScope self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        self.builder.begin_scope(Site::at(self.span));
+        self.declare_all(cx, scope);
+    }
+
+    fn declare_all(&mut self, cx: &mut Context<'_>, scope: ScopeId)
+        requires scope { scope < self.old.draft.scopes }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let spans_await = self.draft.has_await(scope);
+        let mut index = 0;
+        while let Some(&variable) = self.draft.variables_of(scope).get(index) {
+            self.declare(cx, variable, spans_await);
+            index += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn declare(&mut self, cx: &mut Context<'_>, it: Declared, spans_await: bool)
+        requires it { Has self.old.draft it.place }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let home = self.home(cx, it.place, spans_await);
+        if home == Home::InFrame
+            && self.draft.places().is(it.place, Use::Awaited)
+            && let Some(resident) = self.awaited_where_it_is(cx, self.position.saturating_add(1))
+        {
+            return self.bind(it.place, resident, home);
+        }
+        let ty = self.ty(cx, self.draft.places().ty(it.place));
+        let declaration = self.declaration(cx, it, ty, home);
+        let index = self.in_scope.len();
+        let Local { span, name, .. } = it.local;
+        if self.marks_names && name.len() > 0 && cx.is_from_macro(span) {
+            self.macro_names.declare(index, cx.text(span), span);
+        }
+        let variable = self.add_variable(declaration);
+        self.bind(it.place, variable, home);
+        if home == Home::InFrame {
+            self.add_resident(cx, it.place, variable, ty, index);
+        }
+    }
+
+    #[inline(always)]
+    fn bind(&mut self, place: Place, variable: Variable, home: Home)
+        requires place { Has self.old.draft place }
+        requires known { WroteVariable self.old.builder variable }
+        ensures { Continues self.old self.new }
+    {
+        let whole = self.builder.place_of(variable);
+        self.places[place.index()] = Some(whole);
+        if home == Home::InLocal && !self.draft.places().is(place, Use::Flagged) {
+            self.locals[place.index()] = Some(variable);
+        }
+    }
+
+    #[inline(always)]
+    fn add_variable(&mut self, declaration: Declaration) -> Variable
+        requires wrote { WroteType self.old.builder declaration.ty }
+        ensures continues { Continues self.old self.new }
+        ensures typed { WroteVariable self.new.builder result }
+    {
+        let variable = self.builder.declare(declaration);
+        self.in_scope.push(variable);
+        variable
+    }
+
+    fn declaration(&mut self, cx: &Context<'_>, it: Declared, ty: Ty, home: Home) -> Declaration
+        requires it { Has self.old.draft it.place }
+        requires known { CanEmit self.old cx.now.types }
+        ensures continues { Continues self.old self.new }
+        ensures wrote { result.ty ≡ ty }
+    {
+        let Declared { place, local } = it;
+        let is_pinned = self.draft.places().is(place, Use::PinnedLater);
+        let site = if local.name.len() == 0 {
+            Site::at(local.span)
+        } else {
+            self.written_site(cx, local.span, local.name)
+        };
+        Declaration {
+            site,
+            ty,
+            is_mutable: local.is_mutable,
+            is_pinned,
+            home,
+        }
+    }
+
+    #[inline(always)]
+    fn home(&self, cx: &mut Context<'_>, variable: Place, spans_await: bool) -> Home
+        requires variable { Has self.now.draft variable }
+        requires known { CanEmit self.now cx.old.types }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let has_address = needs_memory(cx, self.draft.places(), variable);
+        if spans_await && (has_address || self.can_not_be_copied(cx, variable)) {
+            Home::InFrame
+        } else if has_address {
+            Home::OnStack
+        } else {
+            Home::InLocal
+        }
+    }
+
+    // Drops
+
+    #[inline(always)]
+    fn drop_parts(&mut self, cx: &mut Context<'_>)
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        while let Some(planned) = self.plan.next_drop(self.position) {
+            let statement = Statement::Drop(
+                self.place(cx, planned.place),
+                self.ty(cx, planned.witness),
+            );
+            self.push(statement);
+        }
+    }
+
+    #[inline(always)]
+    fn release(&mut self, cx: &mut Context<'_>, place: Place)
+        requires place { Has self.old.draft place }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        self.drop_parts(cx);
+        if self.in_local(place).is_none()
+            && self.draft.places().step(place).is_none()
+            && !self.is_finished(place)
+        {
+            let whole = self.place(cx, place);
+            let variable = self.builder.root_of(whole);
+            if variable.index() as usize >= self.draft.parameters().len() {
+                self.push(Statement::Note(Note::Ends(variable)));
+            }
+        }
+    }
+
+    fn store(&mut self, cx: &mut Context<'_>, place: Place, value: Value)
+        requires place { Has self.old.draft place }
+        requires value { HasValue self.old.draft value }
+        requires known { CanEmit self.old cx.old.types × (value_terms value ≤ cx.old.types.terms) }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let operand = self.operand(cx, value);
+        let target = self.place(cx, place);
+        if may_be_empty(cx, self.draft.places(), place) {
+            self.drop_parts(cx);
+            return self.push(Statement::Write(target, operand));
+        }
+
+        match cx.witness(LangItem::Drop, self.draft.places().ty(place)) {
+            Some(witness) => {
+                let evidence = self.ty(cx, witness);
+                self.push(Statement::Replace(target, operand, evidence));
+            }
+            None => cx.report(self.span, Error::AssignOverLinear),
+        }
+    }
+}

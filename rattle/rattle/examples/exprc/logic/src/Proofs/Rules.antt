@@ -1,0 +1,213 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The three rules that a program's proof uses.
+
+mod Attempts
+mod SystemCall
+from Attempts use IsPlain-clobber, IsStarting, environment, is_followed, plan
+from Prim.Native.Nat use ℕ
+from RattleX86Execution.Proofs.Rules use Wp_weaken
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Proofs.Fetching use IsUserState-after_fetch
+from RattleX86Thread.Instructions use
+    Accepts, AsksToWrite, Computes, Integers, IsCode, IsSent, Returns, integers, with_integers,
+    writing
+from RattleX86Thread.Plan use Handles, IsFollowed, IsPoised, Plan, Sight
+from RattleX86Thread.Proofs.Calls use handles_exit, handles_write
+from RattleX86Thread.Proofs.Reaches use here, then, total, total_of_ended
+from RattleX86Thread.Proofs.Step use step
+from RattleX86Thread.Setup use IsInherited, IsStill, Outside, Process, Setup, Trace, linux
+from RattleX86Thread.Thread use HasEnded, IsPlain, IsReady, Reaches, Shows
+from SystemCall use calls
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Init use List, Option, [], false, inl, inr, none, refl, some, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Isa use x86Isa
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs, UserRegs, XrstorInfo, eqGpr
+use X86.Std.List
+from X86.Syntax.General use FarInstr
+from X86.Syntax.Instr use Instr
+from X86User.Linux.Interface use ExitStatus, SyscallReply
+use X86User.Linux.State
+from X86User.Machine.Entry use clobber, nullDataSegments
+from X86User.Machine.Interface use Event, U64
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.Modelled use PrivilegedUnchanged, RestoreKept
+from X86User.Machine.Properties use Total
+from X86User.Machine.UserConfig use UserConfig
+from std.Path use ap, ◌∙◌
+
+RestoreKept_refl : (last : Option XrstorInfo) → RestoreKept last last
+RestoreKept_refl none = tt
+RestoreKept_refl (some last) = inr (last.components, refl, λ _ is_set. is_set)
+
+mod _ {config : UserConfig} {start : Regs} (starting : IsStarting config start) (next : U64)
+    (after : Integers) where
+  unfolding nullDataSegments HiddenRegs-initial
+
+  stays_plain : after.flags.df ≡ false → IsPlain (with_integers (after_fetch start next) after).user
+  stays_plain forward = assumption only (forward, starting.user)
+
+  stays_unprivileged : PrivilegedUnchanged start (with_integers (after_fetch start next) after)
+  stays_unprivileged = record {
+    system = refl;
+    hidden = (λ i. record (starting.hidden i) { interruptShadow = InterruptShadow.none },
+        RestoreKept_refl start.xrstorInfo);
+    segments = (refl, refl, starting.user.null_segments);
+    flags = (refl, refl, refl);
+    bases = λ _. (refl, refl);
+  }
+
+mod _ {setup : Setup} {world : Outside} (still : IsStill world) {start : Process} {user : UserRegs}
+    {bytes : ℕ → ℕ} (ready : IsReady setup start user bytes) (next : U64) where
+  steps : (After : Sight) (Ends : Trace → ExitStatus → Type 0)
+      → IsFollowed setup world (plan setup (integers user) bytes start.trace world After Ends)
+      → Reaches setup.config world start λ end. IsPoised setup After end ⊎ HasEnded Ends end
+  steps After Ends followed = step setup world _ start still followed (record {
+    is_alone = ready.is_alone;
+    kernel = ready.kernel;
+    user = user;
+    thread = ready.thread;
+    seen = (ready.is_plain, refl, ready.shows, refl);
+  })
+
+  -- A process whose thread sees this meets the goal.
+  abbrev Meets : (Goal : Process → Type 0) → Sight
+  Meets Goal after memory trace =
+      (end : Process)
+      → end.trace ≡ trace
+      → ((new : ℕ → ℕ) → IsPlain after → Shows setup memory new → IsReady setup end after new)
+      → Goal end
+
+  abbrev going_on : (Goal : Process → Type 0) → Plan
+  going_on Goal = plan setup (integers user) bytes start.trace world (Meets Goal) λ _ _. ⊥
+
+  goes_on : (Goal : Process → Type 0)
+      → IsFollowed setup world (going_on Goal)
+      → Reaches setup.config world start Goal
+  goes_on Goal followed =
+      then setup.config world start
+        (λ end. IsPoised setup (Meets Goal) end ⊎ HasEnded (λ _ _. ⊥) end) Goal
+        (steps (Meets Goal) (λ _ _. ⊥) followed)
+        λ end. elim [
+          | inl poised ↦
+              here setup.config world end Goal
+                (poised.seen end refl λ _ plain shows. assumption only (poised, plain, shows))
+          | inr (_, _, _, never) ↦ absurd never
+        ]
+
+  abbrev pub Computed : (Then : Integers → (ℕ → ℕ) → Type 0) → Process → Type 0
+  Computed Then end =
+      (after : UserRegs) × (new : ℕ → ℕ) × IsReady setup end after new
+      × (end.trace ≡ start.trace)
+      × Then (integers after) new
+
+  pub computes : {instruction : Instr} (Then : Integers → (ℕ → ℕ) → Type 0)
+      → IsCode setup bytes (Bits.toNat user.rip) instruction (Bits.toNat next)
+      → Computes setup instruction (record (integers user) { rip = next }) bytes Then
+      → Reaches setup.config world start (Computed Then)
+  unfolding Regs-inUserMode
+  computes Then code runs = goes_on (Computed Then) (
+      is_followed setup _ bytes start.trace world (Meets (Computed Then)) (λ _ _. ⊥) next code
+        λ cpu first starting MayPage memory same shows.
+          let env = environment setup bytes cpu starting MayPage in
+          Wp_weaken
+            (runs env (after_fetch first next) memory refl
+              (IsUserState-after_fetch env.is_user next)
+              (ap (λ (it : Integers). record it { rip = next }) same) (record { out = shows })
+              (record { out = λ may. (may, shows) }))
+            λ _ _ _ (after, new, only, forward, has, holds).
+              rw (only, env.is_user.in_user_mode) (starting.user.no_single_step,
+                  (stays_unprivileged starting next after,
+                  λ _ silent is_ready. (_, new,
+                    is_ready new (stays_plain starting next after forward) has.out, silent,
+                    holds))))
+
+  mod _
+      (code : IsCode setup bytes
+        (Bits.toNat user.rip)
+        (Instr.far FarInstr.syscall)
+        (Bits.toNat next)) where
+    -- The kernel sees the registers as they were, but for `rip`, `rcx` and `r11`.
+    is_call : (After : Sight) (Ends : Trace → ExitStatus → Type 0)
+        → let calling = plan setup (integers user) bytes start.trace world After Ends in
+          ((given : UserRegs) (flags : U64) (memory : Contents)
+            → IsPlain given
+            → given.rip ≡ next
+            → given.gpr ≡ Table.set (Table.set user.gpr Gpr.rcx next) Gpr.r11 flags
+            → Shows setup memory bytes
+            → Handles setup world calling After KernelEntry.syscall given memory start.trace)
+          → IsFollowed setup world calling
+    is_call After Ends handles =
+        is_followed setup _ bytes start.trace world After Ends next code
+          λ cpu first starting _ memory same shows.
+            let (last, call, runs) = calls (record { cpu = cpu; start = first }) next starting in
+            let gpr =
+              call.gpr
+              ∙ ap (λ (it : Integers). Table.set (Table.set it.gpr Gpr.rcx next) Gpr.r11 call.flags)
+                  same in
+            record {
+              out = record {
+                out =
+                    rw (runs, call.in_kernel) (call.no_single_step, (call.is_modeled,
+                        handles _ call.flags memory call.is_plain call.rip gpr shows));
+              };
+            }
+
+    abbrev pub Wrote : (fd : U64) (text : List Byte) → Process → Type 0
+    Wrote fd text end =
+        let call = writing fd text (Table.get user.gpr Gpr.rdx) in
+        (reply : SyscallReply) × (after : UserRegs) × IsReady setup end after bytes
+        × IsSent (List.length text) reply
+        × world.Replies tt 0 call reply tt
+        × (end.trace ≡ (start.trace ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ])
+        × (after.rip ≡ next)
+        × Returns user.gpr reply.result after.gpr
+
+    pub writes : {fd : U64} {text : List Byte}
+        → AsksToWrite setup user.gpr bytes fd text
+        → ((args : List U64) → (State.task setup.kernel 0).seccomp 1 args ≡ none)
+        → IsInherited setup.kernel (Bits.toNat fd)
+        → Accepts world fd text (Table.get user.gpr Gpr.rdx)
+        → Reaches setup.config world start (Wrote fd text)
+    unfolding clobber nullDataSegments Table.get Table.set
+    writes {fd} {text} asks passes inherited accepts = goes_on (Wrote fd text) (
+        is_call (Meets (Wrote fd text)) (λ _ _. ⊥)
+          λ given _ memory plain rip gpr shows.
+            let count : Table.get given.gpr Gpr.rdx ≡ Table.get user.gpr Gpr.rdx = rw gpr in
+            handles_write setup world (going_on (Wrote fd text)) (Meets (Wrote fd text)) given
+              memory start.trace {fd = fd} {text = text} shows (rw gpr (assumption only asks))
+              passes inherited (rw count accepts)
+              λ reply junk sent replies _ heard is_ready.
+                let back = record given { gpr = Table.set given.gpr Gpr.rax reply.result } in
+                (reply, clobber back junk,
+                  is_ready bytes (IsPlain-clobber {user = back} junk (assumption only plain)) shows,
+                  sent, rw count at replies, rw count at heard, rip,
+                  record { has_result = refl; keeps = λ _ other. rw gpr (grind_qf only other) }))
+
+    pub exits :
+        Table.get user.gpr Gpr.rax ≡ 231 # 64
+        → ((args : List U64) → (State.task setup.kernel 0).seccomp 231 args ≡ none)
+        → Total x86Isa setup.config linux world start λ _ trace status.
+          (trace ≡ start.trace)
+          × (status ≡ ExitStatus.exited (Bits.slice (Table.get user.gpr Gpr.rdi) 0 8))
+    unfolding Table.get Table.set
+    exits call passes =
+        let Ends = λ (trace : Trace) (status : ExitStatus).
+          (trace ≡ start.trace)
+          × (status ≡ ExitStatus.exited (Bits.slice (Table.get user.gpr Gpr.rdi) 0 8)) in
+        let Never : Sight = λ _ _ _. ⊥ in
+        total setup.config world start (λ end. IsPoised setup Never end ⊎ HasEnded Ends end) Ends
+          (steps Never Ends (
+            is_call Never Ends λ given _ memory _ _ gpr _.
+              handles_exit setup world
+                (plan setup (integers user) bytes start.trace world Never Ends) Never given memory
+                start.trace (rw gpr call) passes (refl, rw gpr)))
+          λ end. elim [
+            | inl poised ↦ absurd poised.seen
+            | inr ended ↦ total_of_ended setup.config world end Ends ended
+          ]

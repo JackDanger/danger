@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory once the process has claimed its stack, and has filled in its bounds, settings and pointers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.object.specs.Contents use pointers_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Bounds use beside_bounds, bounds_keep_bytes, with_bounds
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, stored_byte
+from Rattle.runtime_theory.specs.Lemmas.Environment use bounds_of, ram_has_bytes, ram_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, all_entries, bounds_range, final_ram, first_stack, has_entries, has_item,
+    has_no_pointer, image_of, is_below_stack, is_fixed, is_in_item, is_not_bounds,
+    is_outside_locals, is_per_thread, is_present, item_holds, item_is_inside, linked_of,
+    locals_are_zeros, locals_range, may_be_written, not_in_other_item, owns_bounds, owns_settings,
+    owns_slots, owns_tables, same_or_apart, same_owner, settings_are_not_bounds, settings_bytes,
+    settings_range, slots_range
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use get_or-zeros
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
+    filling_is_pointwise, stored_is_pointwise
+from Rattle.runtime_theory.specs.Lemmas.Prepare use launched_ram
+from Rattle.runtime_theory.specs.Lemmas.Requests use other_word
+from Rattle.runtime_theory.specs.Lemmas.Start use
+    Entry, HasEntries, HoldsSettings, Space, filled_in, told_bytes, with_settings
+from RattleFunction.Processor use Routine
+from RattleLanguage.Bytes use end_of, in_range, range
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub filling_keeps_bytes : (base : ℕ) (entries : List Entry) (bytes : ℕ → ℕ)
+    → AreBytes bytes
+    → AreBytes (filled_in base entries bytes)
+filling_keeps_bytes _ [] _ are_bytes = are_bytes
+filling_keeps_bytes base (first ∷ rest) bytes are_bytes = filling_keeps_bytes base rest _ λ address.
+    omega only
+      (are_bytes address, stored_byte 8 (base + first.place) (base + first.target) bytes address)
+
+mod _ (at : ℕ) (space : Space) (bytes : ℕ → ℕ) where
+  abbrev with_one : ℕ → ℕ
+  with_one = stored 8 at space.start bytes
+
+  abbrev with_two : ℕ → ℕ
+  with_two = stored 8 (at + 8) space.table_size with_one
+
+  pub settings_keep_bytes : AreBytes bytes → AreBytes (with_settings at space bytes)
+  settings_keep_bytes are_bytes address = omega only (are_bytes address,
+      stored_byte 8 at space.start bytes address,
+      stored_byte 8 (at + 8) space.table_size with_one address,
+      stored_byte 8 (at + 16) space.stack_size with_two address)
+
+  beside_settings : (address : ℕ)
+      → in_range (range at 112) address ≡ false
+      → with_settings at space bytes address ≡ bytes address
+  beside_settings address outside =
+      (stored_writes 8 (at + 16) space.stack_size with_two).keeps address (grind_qf only outside)
+      ∙ (stored_writes 8 (at + 8) space.table_size with_one).keeps address (grind_qf only outside)
+      ∙ (stored_writes 8 at space.start bytes).keeps address (grind_qf only outside)
+
+  has_settings : (ram : ℕ → ℕ)
+      → space.start + space.table_size + space.stack_size < 2 ^ 64
+      → ((address : ℕ)
+          → in_range (range at 112) address ≡ true
+          → ram address ≡ with_settings at space bytes address)
+      → HoldsSettings at space ram
+  has_settings ram are_words same =
+      let word : (address : ℕ)
+          → (at ≤ address) × (address ≤ at + 16)
+          → load 8 address ram ≡ load 8 address (with_settings at space bytes) =
+        λ address inside.
+          load_cong 8 address address _ ram λ i below.
+            ap (λ byte. byte % 256) (same (address + i) (grind_qf only (inside, below))) in
+      (word at omega
+          ∙ other_word at (at + 16) _ _ omega
+          ∙ other_word at (at + 8) _ _ omega
+          ∙ load-stored 8 _ _ _
+          ∙ omega only are_words,
+        word (at + 8) omega
+          ∙ other_word (at + 8) (at + 16) _ _ omega
+          ∙ load-stored 8 _ _ _
+          ∙ omega only are_words,
+        word (at + 16) omega ∙ load-stored 8 _ _ _ ∙ omega only are_words)
+
+abbrev pub bounded_ram : Mapped → (address : ℕ) → ℕ
+bounded_ram mapped =
+    with_bounds (bounds_range mapped).start (bounds_of mapped.is_valid) (ram_of mapped.process)
+
+mod _ (mapped : Mapped) (space : Space) where
+  -- Linux gave this stack, and the tables follow the settings and the slots.
+  pub record IsSpace : Type 0 where
+    pub has_tables :
+        (end_of (slots_range mapped) ≡ space.start)
+        × (mapped.tables ≡ space.table_size)
+        × (4096 ≤ space.table_size)
+    pub has_size : space.stack_size ≤ 2 ^ 46
+    pub is_inside : (4096 ≤ space.stack.start) × (end_of space.stack + 4096 < 2 ^ 47)
+    pub is_apart :
+        (address : ℕ) → in_range space.stack address ≡ true → is_present mapped address ≡ false
+    pub has_bytes :
+        (address : ℕ) → in_range space.stack address ≡ true → space.on_stack address < 256
+
+  abbrev launched : ℕ → ℕ
+  launched = launched_ram (linked_of mapped) space (bounded_ram mapped)
+
+  abbrev pub prepared_ram : (address : ℕ) → ℕ
+  prepared_ram =
+      filled_in mapped.program.base (all_entries mapped)
+        (launched_ram (linked_of mapped) space (bounded_ram mapped))
+
+  pub prepared_has_bytes : IsSpace → AreBytes prepared_ram
+  prepared_has_bytes it = filling_keeps_bytes mapped.program.base (all_entries mapped) launched (
+      settings_keep_bytes _ space _ λ address.
+        grind_qf only
+          (bounds_keep_bytes (bounds_range mapped).start (bounds_of mapped.is_valid) _
+              (ram_has_bytes mapped.process) address,
+            it.has_bytes address))
+
+  pub settings_are_present : (address : ℕ)
+      → in_range (settings_range mapped) address ≡ true
+      → is_present mapped address ≡ true
+  settings_are_present address inside =
+      rw (is_in_item mapped (λ _. true) (owns_settings mapped address inside) refl)
+
+  pub settings_are_in_image : (symbol_for : Routine → Option Symbol) (address : ℕ)
+      → in_range (settings_range mapped) address ≡ true
+      → (image_of mapped space symbol_for).bytes address
+        ≡ some (settings_bytes mapped space address)
+  settings_are_in_image _ address inside = rw (inside,
+      not_in_other_item mapped is_fixed (owns_settings mapped address inside)
+        (ap is_fixed mapped.has_settings.1.1))
+
+  pub holds_clock : (ram : ℕ → ℕ)
+      → ((address : ℕ)
+          → in_range (settings_range mapped) address ≡ true
+          → ram address ≡ settings_bytes mapped space address)
+      → let place = (settings_range mapped).start + 24 in load 8 place ram ≡ load 8 place space.told
+  holds_clock ram same =
+      let at = (settings_range mapped).start in
+      load_cong 8 (at + 24) (at + 24) space.told ram λ i below.
+        let address = at + 24 + i in
+        omega only (
+          same address (grind_qf only below)
+          ∙ (stored_writes 8 (at + 16) space.stack_size _).keeps address (omega only)
+          ∙ (stored_writes 8 (at + 8) space.table_size _).keeps address (omega only)
+          ∙ (stored_writes 8 at space.start (told_bytes space)).keeps address (omega only))
+
+  mod _ (it : IsSpace) where
+    pub tables_are_owned : (address : ℕ)
+        → in_range (range space.start space.table_size) address ≡ true
+        → Owns mapped mapped.settings address × (in_range (settings_range mapped) address ≡ false)
+    tables_are_owned address inside =
+        (owns_tables mapped address (rw (it.has_tables.0, it.has_tables.1) inside),
+          grind_qf only (inside, it.has_tables))
+
+    pub tables_are_not_in_image : (address : ℕ)
+        → in_range (range space.start space.table_size) address ≡ true
+        → (image_of mapped space λ _. none).bytes address ≡ none
+    tables_are_not_in_image address inside =
+        let (owns, outside) = tables_are_owned address inside in
+        rw (outside, not_in_other_item mapped is_fixed owns (ap is_fixed mapped.has_settings.1.1))
+
+    pub tables_fit :
+        (4096 ≤ space.start)
+        × (space.start % 8 ≡ 0)
+        × (space.start + space.table_size + 4096 ≤ 2 ^ 47)
+    tables_fit =
+        let bounds = mapped.program.has_bounds in
+        let (has_symbol, has_contents) = mapped.has_settings.1 in
+        omega only (it.has_tables, bounds.is_above_null, bounds.is_aligned, bounds.in_user_space,
+          rw (has_symbol, has_contents) at (has_item mapped mapped.has_settings.0).is_aligned,
+          rw (has_symbol, has_contents) at (item_is_inside mapped mapped.has_settings.0).1)
+
+    pub holds_settings : (ram : ℕ → ℕ)
+        → ((address : ℕ)
+            → in_range (settings_range mapped) address ≡ true
+            → ram address ≡ settings_bytes mapped space address)
+        → HoldsSettings (settings_range mapped).start space ram
+    holds_settings ram =
+        has_settings _ space (told_bytes space) ram (omega only (tables_fit, it.has_size))
+
+    launch_keeps : (address : ℕ)
+        → is_present mapped address ≡ true
+        → in_range (settings_range mapped) address ≡ false
+        → launched address ≡ bounded_ram mapped address
+    launch_keeps address present outside =
+        beside_settings _ space _ address outside
+        ∙ grind_qf only (present, outside, it.is_apart address)
+
+    pub keeps_file : (address : ℕ)
+        → is_present mapped address ≡ true
+        → in_range (settings_range mapped) address ≡ false
+        → in_range (bounds_range mapped) address ≡ false
+        → prepared_ram address ≡ final_ram mapped address
+    keeps_file address present outside no_bound =
+        filling_is_pointwise mapped.program.base (all_entries mapped) launched
+          (ram_of mapped.process) address
+          (launch_keeps address present outside
+            ∙ beside_bounds _ (bounds_of mapped.is_valid) _ address no_bound)
+
+    pub keeps_stack : (address : ℕ)
+        → in_range (first_stack mapped) address ≡ true
+        → prepared_ram address ≡ ram_of mapped.process address
+    keeps_stack address inside =
+        let is_unowned : (item : Definition) → ¬ (Owns mapped item address) =
+          λ _ owns. cc only (inside, is_below_stack mapped owns) in
+        let never : ¬ (in_range (settings_range mapped) address ≡ true) =
+          λ also. is_unowned _ (owns_settings mapped address also) in
+        keeps_file address (grind_qf only inside) (grind_qf only never)
+          (is_not_bounds mapped address (is_unowned _))
+        ∙ has_no_pointer mapped address (λ item owns. absurd (is_unowned item owns))
+            (ram_of mapped.process)
+
+    pub bounds_are_set : (address : ℕ)
+        → in_range (bounds_range mapped) address ≡ true
+        → prepared_ram address ≡ bounded_ram mapped address
+    bounds_are_set address inside =
+        let ours = owns_bounds mapped address inside in
+        let never : ¬ (in_range (settings_range mapped) address ≡ true) = λ also.
+          cc only (inside, settings_are_not_bounds mapped (owns_settings mapped address also)) in
+        has_no_pointer mapped address
+          (λ _ owns.
+            ap (λ (item : Definition). pointers_of item.contents) (same_owner mapped owns ours)
+            ∙ ap pointers_of mapped.input_bounds.2.1)
+          launched
+        ∙ launch_keeps address (rw (is_in_item mapped (λ _. true) ours refl)) (grind_qf only never)
+
+    pub tables_are_zeros : (address : ℕ)
+        → in_range (range space.start space.table_size) address ≡ true
+        → prepared_ram address ≡ 0
+    tables_are_zeros address inside =
+        let (owns, outside) = tables_are_owned address inside in
+        keeps_file address (rw (is_in_item mapped (λ _. true) owns refl)) outside
+          (settings_are_not_bounds mapped owns)
+        ∙ item_holds mapped owns
+        ∙ rw mapped.has_settings.1.1 (get_or-zeros _ _)
+
+    pub slots_are_zeros :
+        (address : ℕ) → in_range (slots_range mapped) address ≡ true → prepared_ram address ≡ 0
+    slots_are_zeros address inside =
+        let owns = owns_slots mapped address inside in
+        keeps_file address (rw (is_in_item mapped (λ _. true) owns refl)) (grind_qf only inside)
+          (settings_are_not_bounds mapped owns)
+        ∙ item_holds mapped owns
+        ∙ rw mapped.has_settings.1.1 (get_or-zeros _ _)
+
+    pub locals_stay_zeros :
+        (address : ℕ) → in_range (locals_range mapped) address ≡ true → prepared_ram address ≡ 0
+    locals_stay_zeros address inside =
+        let never : ¬ (in_range (settings_range mapped) address ≡ true) = λ also. cc only (inside,
+          is_outside_locals mapped (owns_settings mapped address also)
+            (ap is_per_thread mapped.has_settings.1.1)) in
+        keeps_file address (grind_qf only inside) (grind_qf only never) (
+          is_not_bounds mapped address λ owns.
+            cc only
+              (inside, is_outside_locals mapped owns (ap is_per_thread mapped.input_bounds.2.1)))
+        ∙ locals_are_zeros mapped address inside
+
+    pub settings_are_set : (address : ℕ)
+        → in_range (settings_range mapped) address ≡ true
+        → prepared_ram address ≡ settings_bytes mapped space address
+    settings_are_set address inside =
+        let at = (settings_range mapped).start in
+        let ours = owns_settings mapped address inside in
+        has_no_pointer mapped address
+          (λ _ owns. elim (same_or_apart mapped owns.is_item ours.is_item) [
+            | inl same ↦
+                ap (λ (item : Definition). pointers_of item.contents) same
+                ∙ ap pointers_of mapped.has_settings.1.1
+            | inr apart ↦ absurd (omega only (apart, owns.is_inside, ours.is_inside))
+          ])
+          launched
+        ∙ stored_is_pointwise 8 (at + 16) space.stack_size _ _ address (
+            stored_is_pointwise 8 (at + 8) space.table_size _ _ address (
+              stored_is_pointwise 8 at space.start _ _ address
+                (grind_qf only (inside, settings_are_present address inside, it.is_apart address))))
+
+    pub still_has_entries :
+        HasEntries
+          (linked_of mapped)
+          (is_present mapped)
+          (may_be_written mapped)
+          (launched_ram (linked_of mapped) space (bounded_ram mapped))
+          (all_entries mapped)
+    still_has_entries = has_entries mapped launched λ address inside.
+        let never : ¬ (in_range (settings_range mapped) address ≡ true) = λ also.
+          grind_qf only (inside, (owns_settings mapped address also).is_inside,
+            (item_is_inside mapped mapped.has_settings.0).0) in
+        launch_keeps address (grind_qf only inside) (grind_qf only never)
+        ∙ beside_bounds _ (bounds_of mapped.is_valid) _ address (
+            is_not_bounds mapped address λ owns.
+              grind_qf only (inside, owns.is_inside, (item_is_inside mapped owns.is_item).0))

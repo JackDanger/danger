@@ -1,0 +1,261 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+mod WeakGrowth where
+from RattleDenotation.Operations use AtomicOp
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer
+from Prim.Native.Nat use ℕ
+from RattleMachine.History use Access, History, Message, View, join, record_access
+from RattleMachine.Proofs.History use views_grow
+from RattleMachine.Weak use
+    Extra, FenceKind, acquire_fence, acquire_release_fence, access_of, coherence_of, fence_step,
+    gain, nothing, perform_relaxed, release_fence, seq_cst_fence, set_coherence
+from RattleMachine.WeakSimulation use Within, or_true_right, within_itself
+from RattleMachine.World use World, may_write, needs_a_number, reads, written
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use Pointer, uninit
+from RattleMachine.History use
+    Access, History, Message, View, insert_message, join, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.World use access_at
+from RattleMemory.Memory use ThreadId, load_bytes, store_bytes
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use done, require, required
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+pub by_option : {A Goal : Type 0} (found : Option A)
+    → (found ≡ none → Goal)
+    → ((a : A) → found ≡ some a → Goal)
+    → Goal
+by_option none missing _ = missing refl
+by_option (some a) _ present = present a refl
+
+pub recorded_grows : (me : ThreadId) (new : Access) (before after : History)
+    → record_access me new before ≡ done after
+    → (j : ThreadId) → Within (before.views j) (after.views j)
+recorded_grows me new before after recorded j access is =
+    subst (λ r. IfDone r λ (h : History). h.views j access ≡ true) recorded
+      (views_grow me new before j access (inl is))
+
+pub learn_grows : (me j : ThreadId) (view : View) (views : ThreadId → View)
+    → Within (views j) (cond (eqb j me) (join view (views j)) (views j))
+learn_grows me j view views = by_me (eqb j me)
+  where
+    by_me : (b : Bool) → Within (views j) (cond b (join view (views j)) (views j))
+    by_me true access is = or_true_right (view access) (views j access) is
+    by_me false _ is = is
+
+pub fence_grows : (kind : FenceKind) (me : ThreadId) (w : World) (extra : Extra) (j : ThreadId)
+    → Within (w.history.views j) ((fence_step kind me (w, extra)).0.history.views j)
+fence_grows acquire_fence me w extra j = learn_grows me j (extra.pending me) w.history.views
+fence_grows release_fence _ w _ j = within_itself (w.history.views j)
+fence_grows acquire_release_fence me w extra j = learn_grows me j (extra.pending me) w.history.views
+fence_grows seq_cst_fence me w extra j = learn_grows me j (extra.pending me) w.history.views
+
+mod _ (target : Target) (me : ThreadId) where
+  abbrev pub GrewFrom : World → Bytes × (World × Extra) → Type 0
+  GrewFrom w result = (j : ThreadId) → Within (w.history.views j) (result.1.0.history.views j)
+
+  pub relaxed_grows_if_done : (extra : Extra) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World)
+      → IfDone (perform_relaxed target me extra o pointer size age w) (GrewFrom w)
+  relaxed_grows_if_done extra o pointer size age w =
+      if_done-bind (GrewFrom w) (load_bytes w.memory pointer size size) _ λ current _.
+        if_done-bind (GrewFrom w) (required (access_at pointer size false true)) _ λ as_read _.
+          let messages = messages_at as_read.location current w.history in
+          if_done-bind (GrewFrom w)
+            (message_at_age (join (w.history.views me) (extra.observed me)) age messages) _
+            λ found _.
+              if_done-bind (GrewFrom w)
+                (require (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)))
+                _ λ _ _.
+                  if_done-bind (GrewFrom w)
+                    (cond (may_write o) (store_bytes w.memory pointer size size current) (done w.memory))
+                    _ λ _ _.
+                      by_written current as_read found (written target.endianness o size found.bytes)
+    where
+      by_written : (current : Bytes) (as_read : Access) (found : Message) (m : Option Bytes)
+          → let messages = messages_at as_read.location current w.history in
+            let real = get_elem? (w.history.messages as_read.location) age in
+            let read_view = cond (reads o) found.view nothing in
+            let read_coherence = cond (reads o) (coherence_of extra real) nothing in
+            let after_read : Extra = record extra {
+              observed = gain me (join (cond (reads o) (access_of real) nothing) read_coherence) extra.observed;
+              pending = gain me read_view extra.pending;
+              pending_coherence = gain me read_coherence extra.pending_coherence;
+            } in
+            IfDone
+              (elim m [
+                | none ↦
+                    RattleMemory.Result.◌>>=◌ (record_access me as_read w.history) λ history.
+                      done (found.bytes, (record w { history = history }, after_read))
+                | some bytes ↦
+                    RattleMemory.Result.◌>>=◌ (insert_message found age messages) λ _.
+                      RattleMemory.Result.◌>>=◌
+                        (record_access me (record as_read { writes = true }) w.history)
+                        λ history.
+                          let number = length w.history.accesses in
+                          let new : Message = record {
+                            access = number;
+                            bytes = overwrite (range 0 size) bytes λ _. uninit;
+                            view = join (eqb number) (join (extra.released me) read_view);
+                            is_update = reads o;
+                          } in
+                          RattleMemory.Result.◌>>=◌ (insert_message new age messages) λ inserted.
+                            RattleMemory.Result.◌>>=◌
+                              (store_bytes w.memory pointer size size (cond (eqb age 0) bytes current))
+                              λ memory.
+                                done (found.bytes,
+                                    (record w {
+                                      memory = memory;
+                                      history = set_messages as_read.location inserted history;
+                                    },
+                                      record after_read {
+                                        coherence = set_coherence (some number)
+                                          (join (extra.released_coherence me) read_coherence)
+                                          extra.coherence;
+                                      }))
+              ])
+              (GrewFrom w)
+      by_written _ as_read _ none =
+          if_done-bind (GrewFrom w) (record_access me as_read w.history) _ λ history recorded.
+            recorded_grows me as_read w.history history recorded
+      by_written current as_read found (some bytes) =
+          let messages = messages_at as_read.location current w.history in
+          if_done-bind (GrewFrom w) (insert_message found age messages) _ λ _ _.
+            if_done-bind (GrewFrom w)
+              (record_access me (record as_read { writes = true }) w.history) _
+              λ history recorded.
+                let number = length w.history.accesses in
+                let new : Message = record {
+                  access = number;
+                  bytes = overwrite (range 0 size) bytes λ _. uninit;
+                  view = join (eqb number) (join (extra.released me) (cond (reads o) found.view nothing));
+                  is_update = reads o;
+                } in
+                if_done-bind (GrewFrom w) (insert_message new age messages) _ λ _ _.
+                  if_done-bind (GrewFrom w)
+                    (store_bytes w.memory pointer size size (cond (eqb age 0) bytes current)) _
+                    λ _ _.
+                      recorded_grows me (record as_read { writes = true }) w.history history recorded
+
+  pub relaxed_grows :
+      (extra : Extra) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (answer : Bytes)
+      (after : World) (after_extra : Extra)
+      → perform_relaxed target me extra o pointer size age w ≡ done (answer, (after, after_extra))
+      → (j : ThreadId) → Within (w.history.views j) (after.history.views j)
+  relaxed_grows extra o pointer size age w answer after after_extra performed =
+      subst (λ r. IfDone r (GrewFrom w)) performed (relaxed_grows_if_done extra o pointer size age w)
+
+pub fence_keeps_depth : (kind : FenceKind) (me : ThreadId) (w : World) (extra : Extra)
+    → (fence_step kind me (w, extra)).1.relaxed_depth ≡ extra.relaxed_depth
+fence_keeps_depth acquire_fence _ _ _ = refl
+fence_keeps_depth release_fence _ _ _ = refl
+fence_keeps_depth acquire_release_fence _ _ _ = refl
+fence_keeps_depth seq_cst_fence _ _ _ = refl
+
+pub fence_keeps_sleepers : (kind : FenceKind) (me : ThreadId) (w : World) (extra : Extra)
+    → (fence_step kind me (w, extra)).0.sleepers ≡ w.sleepers
+fence_keeps_sleepers acquire_fence _ _ _ = refl
+fence_keeps_sleepers release_fence _ _ _ = refl
+fence_keeps_sleepers acquire_release_fence _ _ _ = refl
+fence_keeps_sleepers seq_cst_fence _ _ _ = refl
+
+mod _ (target : Target) (me : ThreadId) where
+  abbrev pub KeptFrom : World → Extra → Bytes × (World × Extra) → Type 0
+  KeptFrom w extra result =
+      (result.1.0.sleepers ≡ w.sleepers) × (result.1.1.relaxed_depth ≡ extra.relaxed_depth)
+
+  pub relaxed_keeps_if_done : (extra : Extra) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World)
+      → IfDone (perform_relaxed target me extra o pointer size age w) (KeptFrom w extra)
+  relaxed_keeps_if_done extra o pointer size age w =
+      if_done-bind (KeptFrom w extra) (load_bytes w.memory pointer size size) _ λ current _.
+        if_done-bind (KeptFrom w extra) (required (access_at pointer size false true)) _ λ as_read _.
+          let messages = messages_at as_read.location current w.history in
+          if_done-bind (KeptFrom w extra)
+            (message_at_age (join (w.history.views me) (extra.observed me)) age messages) _
+            λ found _.
+              if_done-bind (KeptFrom w extra)
+                (require (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)))
+                _ λ _ _.
+                  if_done-bind (KeptFrom w extra)
+                    (cond (may_write o) (store_bytes w.memory pointer size size current) (done w.memory))
+                    _ λ _ _.
+                      by_written current as_read found (written target.endianness o size found.bytes)
+    where
+      by_written : (current : Bytes) (as_read : Access) (found : Message) (m : Option Bytes)
+          → let messages = messages_at as_read.location current w.history in
+            let real = get_elem? (w.history.messages as_read.location) age in
+            let read_view = cond (reads o) found.view nothing in
+            let read_coherence = cond (reads o) (coherence_of extra real) nothing in
+            let after_read : Extra = record extra {
+              observed = gain me (join (cond (reads o) (access_of real) nothing) read_coherence) extra.observed;
+              pending = gain me read_view extra.pending;
+              pending_coherence = gain me read_coherence extra.pending_coherence;
+            } in
+            IfDone
+              (elim m [
+                | none ↦
+                    RattleMemory.Result.◌>>=◌ (record_access me as_read w.history) λ history.
+                      done (found.bytes, (record w { history = history }, after_read))
+                | some bytes ↦
+                    RattleMemory.Result.◌>>=◌ (insert_message found age messages) λ _.
+                      RattleMemory.Result.◌>>=◌
+                        (record_access me (record as_read { writes = true }) w.history)
+                        λ history.
+                          let number = length w.history.accesses in
+                          let new : Message = record {
+                            access = number;
+                            bytes = overwrite (range 0 size) bytes λ _. uninit;
+                            view = join (eqb number) (join (extra.released me) read_view);
+                            is_update = reads o;
+                          } in
+                          RattleMemory.Result.◌>>=◌ (insert_message new age messages) λ inserted.
+                            RattleMemory.Result.◌>>=◌
+                              (store_bytes w.memory pointer size size (cond (eqb age 0) bytes current))
+                              λ memory.
+                                done (found.bytes,
+                                    (record w {
+                                      memory = memory;
+                                      history = set_messages as_read.location inserted history;
+                                    },
+                                      record after_read {
+                                        coherence = set_coherence (some number)
+                                          (join (extra.released_coherence me) read_coherence)
+                                          extra.coherence;
+                                      }))
+              ])
+              (KeptFrom w extra)
+      by_written _ as_read _ none =
+          if_done-bind (KeptFrom w extra) (record_access me as_read w.history) _ λ _ _. (refl, refl)
+      by_written current as_read found (some bytes) =
+          let messages = messages_at as_read.location current w.history in
+          if_done-bind (KeptFrom w extra) (insert_message found age messages) _ λ _ _.
+            if_done-bind (KeptFrom w extra)
+              (record_access me (record as_read { writes = true }) w.history) _ λ _ _.
+                let number = length w.history.accesses in
+                let new : Message = record {
+                  access = number;
+                  bytes = overwrite (range 0 size) bytes λ _. uninit;
+                  view = join (eqb number) (join (extra.released me) (cond (reads o) found.view nothing));
+                  is_update = reads o;
+                } in
+                if_done-bind (KeptFrom w extra) (insert_message new age messages) _ λ _ _.
+                  if_done-bind (KeptFrom w extra)
+                    (store_bytes w.memory pointer size size (cond (eqb age 0) bytes current)) _
+                    λ _ _. (refl, refl)
+
+  pub relaxed_keeps :
+      (extra : Extra) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w : World) (answer : Bytes)
+      (after : World) (after_extra : Extra)
+      → perform_relaxed target me extra o pointer size age w ≡ done (answer, (after, after_extra))
+      → (after.sleepers ≡ w.sleepers) × (after_extra.relaxed_depth ≡ extra.relaxed_depth)
+  relaxed_keeps extra o pointer size age w answer after after_extra performed =
+      subst (λ r. IfDone r (KeptFrom w extra)) performed (relaxed_keeps_if_done extra o pointer size age w)

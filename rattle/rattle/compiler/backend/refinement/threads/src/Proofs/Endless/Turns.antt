@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Any thread of MIR can take its turn, and read only the latest writes.
+--
+-- This is adapted from the machine's `Proofs/Progress.antt`, for a program with instances.
+
+from RattleDenotation.Operations use
+    Request, RequestAnswer, abort, atomic, on_world, reserve, spawn, system_call, wait
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Fairness use missed_writes, mover
+from RattleInstances.Machine use
+    Step, StepBy, calls_platform, exhausts, halts, misuses_platform, moves, pauses, performs,
+    schedules, spawns, violates, wakes_up
+from RattleInstances.Program use Program, bare
+from RattleInstances.Thread use calls, chooses, reserves, returns
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.Options use any, without
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleMachine.Fairness use MayHang, is_runnable, passed_over
+from RattleMachine.History use join
+use RattleMachine.Machine as Mir
+from RattleMachine.Machine use
+    State, aborted, faulted, halted, has_ended, is_asleep, returned, running
+from RattleMachine.Proofs.Progress use
+    Goes, after, atomic_goes, by_option, finishes, has_choice, latest_goes, load_goes,
+    nothing_newer, progress, record_goes, seq_cst_goes, skips_none
+use RattleMachine.Thread as MirThread
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use RequestChoice, Sleeper, World, access_at, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, done, impossible, required, undefined
+from RattleTrees.Node use choose, fault, fin, op, ret
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+required_goes : {A : Type 0} (found : Option A) → Goes (required found)
+required_goes (some _) = finishes
+required_goes none = record { is_possible = tt }
+
+none_left : (test : Sleeper → Bool) (all : List Sleeper) → any test (without test all) ≡ false
+none_left _ [] = refl
+none_left test (_ ∷ rest) = grind_qf only (none_left test rest)
+
+abbrev pub IsAwake : State → ThreadId → Type 0
+IsAwake (running _ world) id = is_asleep world id ≡ false
+IsAwake (halted _ _) _ = Unit
+
+mod _ (program : Program) (me : ThreadId) where
+  record Move (before : State) : Type 0 where
+    state : State
+    step : Step program before state
+    moves : (thread : Thread) × (mover step ≡ some (me, thread))
+    reads_latest : missed_writes step ≡ []
+
+  mod _ (threads : List Thread) (world : World) (awake : is_asleep world me ≡ false) where
+    abbrev CanMove : Thread → Type 0
+    CanMove thread = get_elem? threads me ≡ some thread → Move (running threads world)
+
+    by : {thread : Thread} {state : State} (step : StepBy program threads world me thread state)
+        → ((found : get_elem? threads me ≡ some thread)
+            → missed_writes (schedules threads world me thread found awake step) ≡ [])
+        → CanMove thread
+    by {thread} {state} step latest found = record {
+      state = state;
+      step = schedules threads world me thread found awake step;
+      moves = (thread, refl);
+      reads_latest = latest found;
+    }
+
+    mod _ (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        (choice : RequestChoice request) (latest : passed_over world request choice ≡ []) where
+      by_result : (result : Result (RequestAnswer request × World))
+          → perform program.declarations.target me request choice world ≡ result
+          → Goes result
+          → CanMove (at_node (op (inl (on_world request)) next) callers)
+      by_result (done (answer, later)) same _ =
+          by (performs request next callers choice answer later same) λ _. latest
+      by_result undefined same _ = by (violates request next callers choice same) λ _. refl
+      by_result impossible _ stuck = absurd stuck.is_possible
+
+    by_request :
+        (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        → CanMove (at_node (op (inl (on_world request)) next) callers)
+    by_request (atomic acquire_release o pointer size) next callers =
+        by_result (atomic acquire_release o pointer size) next callers 0
+          (nothing_newer world pointer size) _ refl
+          (after _ _ (atomic_goes program.declarations.target me world o pointer size)
+            λ _. finishes)
+    by_request (atomic seq_cst o pointer size) next callers =
+        by_result (atomic seq_cst o pointer size) next callers 0 (nothing_newer world pointer size)
+          _ refl (seq_cst_goes program.declarations.target me world o pointer size)
+    by_request (wait pointer expected has_timeout) next callers =
+        let target = program.declarations.target in
+        let view = join (world.history.views me) (world.history.woken pointer.address) in
+        by_result (wait pointer expected has_timeout) next callers 0 (nothing_newer world pointer 4)
+          _ refl
+          (after _ _ (skips_none target me world pointer 4) λ _.
+            after _ _ (load_goes world.memory pointer 4 4) λ current.
+              after _ _ (required_goes (access_at pointer 4 false true)) λ new.
+                after _ _ (latest_goes view new.location current world.history) λ found.
+                  after _ _ (required_goes (read_number target.endianness 4 found.bytes))
+                    λ _. after _ _ (record_goes me new world.history) λ _. finishes)
+    by_request request next callers =
+        elim (has_choice program.declarations.target me world request next callers) [
+          | inl (choice, goes) ↦ by_result request next callers choice refl _ refl goes
+          | inr (kind, may) ↦ by (exhausts {kind = kind} _ may) λ _. refl
+        ]
+
+    abbrev CanCall : Thread → Type 0
+    CanCall (at_node (op (inl (system_call name operands)) next) callers) =
+        CanMove (at_node (op (inl (system_call name operands)) next) callers)
+    CanCall _ = Unit
+
+    by_call : {thread : Thread} {state : State}
+        → Mir.StepBy (bare program) threads world me thread state
+        → CanCall thread
+    by_call (Mir.calls_platform name operands next callers junk it later same) =
+        by (calls_platform name operands next callers junk it later same) λ _. refl
+    by_call (Mir.misuses_platform name operands next callers junk same) =
+        by (misuses_platform name operands next callers junk same) λ _. refl
+    by_call (Mir.halts (at_node (op (inl (system_call _ _)) _) _) _ never) = absurd (cc only never)
+    by_call (Mir.exhausts (at_node (op (inl (system_call _ _)) _) _) never) = absurd (cc only never)
+    by_call (Mir.moves (MirThread.chooses _ _ _ _)) = tt
+    by_call _ = tt
+
+    can_move : (thread : Thread) → has_ended me thread ≡ false → CanMove thread
+    can_move (at_node (ret value) []) goes_on =
+        let is_main : eqb me 0 ≡ true = grind_qf only goes_on in
+        by (halts _ (returned value) (rw is_main)) λ _. refl
+    can_move (at_node (ret value) (caller ∷ callers)) _ =
+        by (moves (returns value caller callers)) λ _. refl
+    can_move (at_node fault _) _ = by (halts _ faulted refl) λ _. refl
+    can_move (at_node (choose (fin n) next) callers) _ =
+        by (moves (chooses (fin n) next callers (0, native.Nat.zero-lt-suc n))) λ _. refl
+    can_move (at_node (choose arity next) callers) _ =
+        by (moves (chooses arity next callers 0)) λ _. refl
+    can_move (at_node (op (inr invocation) next) callers) _ =
+        by (moves (calls invocation next callers)) λ _. refl
+    can_move (at_node (op (inl (reserve room)) next) callers) _ =
+        by (moves (reserves room next callers)) λ _. refl
+    can_move (at_node (op (inl (abort kind)) _) _) _ = by (halts _ (aborted kind) refl) λ _. refl
+    can_move (at_node (op (inl (system_call name operands)) next) callers) _ =
+        let thread = at_node (op (inl (system_call name operands)) next) callers in
+        by_call (progress (bare program) threads world me thread (grind_qf only tt)).1
+    can_move (at_node (op (inl (spawn invocation _)) next) callers) _ =
+        by (spawns invocation next callers) λ _. refl
+    can_move (at_node (op (inl (on_world request)) next) callers) _ =
+        by_request request next callers
+
+  mod _ (may_hang : MayHang) where
+    abbrev pub Serves : {before after : State} → Step program before after → Type 0
+    Serves {before} step =
+        is_runnable may_hang before me ≡ true → (thread : Thread) × (mover step ≡ some (me, thread))
+
+    -- A sleeper spends its turn on waking up.
+    pub record IsTurn {before after : State} (step : Step program before after) : Type 0 where
+      pub reads_latest : missed_writes step ≡ []
+      pub if_awake : IsAwake before me → Serves step
+      pub or_wakes : Serves step ⊎ IsAwake after me
+
+    abbrev Turn : State → Type 0
+    Turn before = (next : State) × (step : Step program before next) × IsTurn step
+
+    passes : (state : State) → ¬ (is_runnable may_hang state me ≡ true) → Turn state
+    passes state never = (state, pauses state,
+        record {
+          reads_latest = refl;
+          if_awake = λ _ can. absurd (never can);
+          or_wakes = inl λ can. absurd (never can);
+        })
+
+    pub turn : (before : State) → (next : State) × (step : Step program before next) × IsTurn step
+    turn (halted _ _) = passes _ false≢true
+    turn (running threads world) =
+        by_test (is_asleep world me)
+          (λ asleep. (_, wakes_up threads world me asleep,
+            record {
+              reads_latest = refl;
+              if_awake = λ awake. absurd (false≢true (sym awake ∙ asleep));
+              or_wakes = inr (none_left (λ it. eqb it.thread me) world.sleepers);
+            }))
+          λ awake.
+            by_option (get_elem? threads me)
+              (λ missing. passes _ λ can. grind_qf only (missing, can))
+              λ thread found.
+                by_test (has_ended me thread)
+                  (λ ended. passes _ λ can. grind_qf only (found, awake, ended, can))
+                  λ goes_on.
+                    let it = can_move threads world awake thread goes_on found in
+                    (it.state, it.step,
+                      record {
+                        reads_latest = it.reads_latest;
+                        if_awake = λ _ _. it.moves;
+                        or_wakes = inl λ _. it.moves;
+                      })

@@ -1,0 +1,103 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which values an action may give.
+
+from Prim.Native.Nat use min, ℕ, ◌≤◌
+from Rattle.o3_tracking.specs.Numbers use IsScalar
+from Rattle.x64_refinement.specs.Convention use type_of, type_size
+from RattleDenotation.Context use Action, gives, performs
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleLanguage.Options use bind
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub data AnswersOnly (test : Value → Bool) : Option Action → Type 0 where
+  faulting : AnswersOnly test none
+  giving : (value : Value) → test value ≡ true → AnswersOnly test (gives value)
+  performing : (o : Builtin) (result : BuiltinAnswer o → Option Value)
+      → ((answer : BuiltinAnswer o) (value : Value)
+          → result answer ≡ some value
+          → test value ≡ true)
+      → AnswersOnly test (performs o result)
+
+mod _ {test : Value → Bool} where
+  pub answers_if : {A : Type 0} (option : Option A) (action : A → Option Action)
+      → ((a : A) → option ≡ some a → AnswersOnly test (action a))
+      → AnswersOnly test (bind option action)
+  answers_if none _ _ = faulting
+  answers_if (some a) _ answers = answers a refl
+
+  pub answers_when : (holds : Bool) (action : Option Action)
+      → (holds ≡ true → AnswersOnly test action)
+      → AnswersOnly test (cond holds action none)
+  answers_when false _ _ = faulting
+  answers_when true _ answers = answers refl
+
+abbrev pub only_after : (test : Value → Bool) (next : Value → Computation) → Value → Computation
+only_after test next value = cond (test value) (next value) (node fault)
+
+-- What follows another value doesn't matter.
+pub same_tree : {test : Value → Bool} {action : Option Action} (next : Value → Computation)
+    → AnswersOnly test action
+    → (run_action action >>= next) ≡ (run_action action >>= only_after test next)
+same_tree {test} next faulting = fault-bind next ∙ sym (fault-bind (only_after test next))
+same_tree {test} next (giving value passes) =
+    pure-bind value next ∙ rw passes refl ∙ sym (pure-bind value (only_after test next))
+same_tree {test} next (performing o result passes) =
+    let other = only_after test next in
+    let root = op (inl o) λ answer. or_fault (result answer) in
+    let each : (found : Option Value)
+        → ((value : Value) → found ≡ some value → test value ≡ true)
+        → (or_fault found >>= next) ≡ (or_fault found >>= other) =
+      elim [
+        | none ↦ λ _. fault-bind next ∙ sym (fault-bind other)
+        | some value ↦
+            λ holds. pure-bind value next ∙ rw (holds value refl) refl ∙ sym (pure-bind value other)
+      ] in
+    node-bind root next
+    ∙ (λ i. node (op (inl o) λ answer. each (result answer) (passes answer) i))
+    ∙ sym (node-bind root other)
+
+abbrev pub is_scalar : Value → Bool
+is_scalar (Value.any_bytes _ _) = false
+is_scalar (Value.aggregate _ _ _) = false
+is_scalar _ = true
+
+-- A scalar whose bytes in a word are among the first `width`.
+abbrev pub fits_in : Declarations → (width : ℕ) → Value → Bool
+fits_in declarations width value =
+    is_scalar value && leb (min (type_size declarations (type_of value)) 8) width
+
+pub what_fits : (declarations : Declarations) (width : ℕ) (value : Value)
+    → fits_in declarations width value ≡ true
+    → IsScalar value × (min (type_size declarations (type_of value)) 8 ≤ width)
+what_fits _ _ (Value.any_bytes _ _) never = absurd (cc only never)
+what_fits _ _ (Value.aggregate _ _ _) never = absurd (cc only never)
+what_fits _ _ _ fits = (tt, grind_qf only fits)
+
+pub scalar_fits : (declarations : Declarations) (value : Value)
+    → is_scalar value ≡ true
+    → fits_in declarations 8 value ≡ true
+scalar_fits declarations value is =
+    let short : (size : ℕ) → leb (min size 8) 8 ≡ true = λ _. grind_qf only in
+    rw (is, short (type_size declarations (type_of value)))
+
+pub scalars_fit : (declarations : Declarations) {action : Option Action}
+    → AnswersOnly is_scalar action
+    → AnswersOnly (fits_in declarations 8) action
+scalars_fit _ faulting = faulting
+scalars_fit declarations (giving value is) = giving value (scalar_fits declarations value is)
+scalars_fit declarations (performing o result each) =
+    performing o result
+      λ answer value found. scalar_fits declarations value (each answer value found)

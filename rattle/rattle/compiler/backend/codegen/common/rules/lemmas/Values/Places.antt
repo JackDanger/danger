@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR makes of a place, and how each projection moves an address.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.o3_tracking.specs.Places use
+    Found, IsAddressOf, IsWholeWord, Locates, Overflows, aligned, is_projected, root_pointer
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf, field_at
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Offsets use moved_address
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrays use element_at
+use Rattle.x64_refinement.specs.Lemmas.Places.Locating as Aligned
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use
+    IsCompiled, IsField, LacksLayout, layout_cases, overflow_action, place_cases, root_lacks_layout,
+    root_ty
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use to_bits-mul
+from RattleDenotation.Context use Action, Context, as_usize, with_layout
+from RattleDenotation.Expressions use Locals, read, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ, ◌*ℤ◌
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use IntTy, Place, deref, element_of, field_of, further, u64, unaligned
+from RattleLanguage.Target use unsigned_word, x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, eqb_IntTy, int, ptr, unsigned_of, width
+from native.Nat use mod-mul-mod, mul-mod-mod
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Alignment doesn't move a place
+
+is_compiled : (place : Place) → IsCompiled (aligned place)
+is_compiled (deref _ _) = tt
+is_compiled (field_of place _ _) = is_compiled place
+is_compiled (element_of place _) = is_compiled place
+is_compiled (further place _) = is_compiled place
+is_compiled (unaligned place) = is_compiled place
+
+same_root : (place : Place) → root_ty (aligned place) ≡ root_ty place
+same_root (deref _ _) = refl
+same_root (field_of place _ _) = same_root place
+same_root (element_of place _) = same_root place
+same_root (further place _) = same_root place
+same_root (unaligned place) = same_root place
+
+mod _ (context : Context) (locals : Locals) where
+  as_aligned : (place : Place) (next : Pointer → Concrete → Option Action)
+      → with_place context locals place next ≡ with_place context locals (aligned place) next
+  as_aligned (deref _ _) _ = refl
+  as_aligned (field_of place _ _) _ = as_aligned place _
+  as_aligned (element_of place source) next =
+      ap (bind (bind (read context locals source) (as_usize context)))
+        (fun_ext λ _. as_aligned place _)
+  as_aligned (further place source) next =
+      ap (bind (bind (read context locals source) (as_word context)))
+        (fun_ext λ _. as_aligned place _)
+  as_aligned (unaligned place) next = as_aligned place next
+
+  pub with_place-found : (place : Place) (next : Pointer → Concrete → Option Action) (found : Found)
+      → Locates context locals place found
+      → with_place context locals place next ≡ next found.0 found.1
+  with_place-found place next found locates =
+      as_aligned place next
+      ∙ Aligned.with_place-found context locals (aligned place) next found locates
+
+  -- Projections keep a pointer's provenance.
+  pub root_is_read : (place : Place) (found : Found)
+      → Locates context locals place found
+      → (root : Pointer) × (read context locals (root_pointer place) ≡ some (ptr root))
+        × (found.0.provenance ≡ root.provenance)
+  root_is_read (deref _ _) found locates = (found.0, locates.0, refl)
+  root_is_read (field_of place _ _) _ (outer, locates, field) =
+      let (root, is_read, same) = root_is_read place outer locates in
+      (root, is_read, ap (λ (it : Pointer). it.provenance) field.has_pointer ∙ same)
+  root_is_read (element_of place _) _ (outer, _, _, _, locates, _, _, field) =
+      let (root, is_read, same) = root_is_read place outer locates in
+      (root, is_read, ap (λ (it : Pointer). it.provenance) field.has_pointer ∙ same)
+  root_is_read (further place _) _ (outer, _, _, locates, _, _, has_pointer, _) =
+      let (root, is_read, same) = root_is_read place outer locates in
+      (root, is_read, ap (λ (it : Pointer). it.provenance) has_pointer ∙ same)
+  root_is_read (unaligned place) found locates = root_is_read place found locates
+
+-- ## How an access to a place turns out
+
+mod _ (context : Context) (locals : Locals) (place : Place) where
+  abbrev pub IsNamed : Option Action → Type 0
+  IsNamed action =
+      (action ≡ none)
+      ⊎ ((is_projected place ≡ true) × Overflows context locals place × (action ≡ overflow_action))
+      ⊎ ((found : Found) × Locates context locals place found)
+
+  pub record IsLaidOut : Type 0 where
+    pub found : Found
+    pub layout : Layout
+    pub locates : Locates context locals place found
+    pub has_layout : layout_of context.declarations found.1 ≡ some layout
+
+  abbrev pub accessing : (Pointer → Concrete → Layout → Option Action) → Option Action
+  accessing next =
+      with_place context locals place λ pointer ty. with_layout context ty (next pointer ty)
+
+  abbrev pub IsAccessed : Option Action → Type 0
+  IsAccessed action =
+      (action ≡ none) ⊎ (Overflows context locals place × (action ≡ overflow_action)) ⊎ IsLaidOut
+
+  pub accessed : (it : IsLaidOut) (next : Pointer → Concrete → Layout → Option Action)
+      → accessing next ≡ next it.found.0 it.found.1 it.layout
+  accessed it next =
+      with_place-found context locals place _ it.found it.locates
+      ∙ Aligned.with_layout-found context it.found.1 it.layout _ it.has_layout
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) (locals : Locals)
+    (place : Place) where
+  pub is_named : (next : Pointer → Concrete → Option Action)
+      → IsNamed context locals place (with_place context locals place next)
+  is_named next = subst⁻¹ (IsNamed context locals place) (as_aligned context locals place next) (
+      place_cases (IsNamed context locals place) (inl refl) context is_for_x86 locals
+        (aligned place) (is_compiled place) next
+        (λ projected lacks.
+          inr (inl (projected, subst (LacksLayout context locals) (same_root place) lacks, refl)))
+        λ found locates. inr (inr (found, locates)))
+
+  pub is_accessed : (next : Pointer → Concrete → Layout → Option Action)
+      → (IsAccessed context locals place) (accessing context locals place next)
+  is_accessed next =
+      let lacking : LacksLayout context locals (root_ty (aligned place))
+          → (IsAccessed context locals place) overflow_action =
+        λ lacks. inr (inl (subst (LacksLayout context locals) (same_root place) lacks, refl)) in
+      subst⁻¹ (IsAccessed context locals place) (as_aligned context locals place _) (
+        place_cases (IsAccessed context locals place) (inl refl) context is_for_x86 locals
+          (aligned place) (is_compiled place) _ (λ _. lacking)
+          λ found locates.
+            layout_cases (IsAccessed context locals place) (inl refl) context found.1 _
+              (λ has_none. lacking (
+                root_lacks_layout context is_for_x86 locals (aligned place) found locates has_none))
+              λ layout has_layout. inr (inr (record {
+                found = found;
+                layout = layout;
+                locates = locates;
+                has_layout = has_layout;
+              })))
+
+-- ## Projections, on words
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) (word : ℕ) where
+  pub index_word : (value : Value) (index : ℕ)
+      → as_usize context value ≡ some index
+      → IsWholeWord word value
+      → word ≡ index % 2 ^ 64
+  index_word (int ty (pos n)) _ found whole =
+      let (is_usize, same) =
+        only_if_found (eqb_IntTy ty (unsigned_word context.declarations.target)) n found in
+      let is_u64 : ty ≡ u64 = eq_of_eqb_IntTy ty u64 (rw is_for_x86 at is_usize) in
+      whole (ap width is_u64) ∙ ap (λ it. it % 2 ^ 64) same
+  index_word (int _ (negsuc _)) _ never _ = absurd (cc only never)
+  index_word _ _ never _ = absurd (cc only never)
+
+  pub count_word : (value : Value) (count : ℤ)
+      → as_word context value ≡ some count
+      → IsWholeWord word value
+      → word ≡ modulo count (2 ^ 64)
+  count_word (int ty n) _ found whole =
+      let (is_word, same) =
+        only_if_found (eqb_IntTy (unsigned_of ty) (unsigned_word context.declarations.target)) n
+          found in
+      let is_u64 : unsigned_of ty ≡ u64 =
+        eq_of_eqb_IntTy (unsigned_of ty) u64 (rw is_for_x86 at is_word) in
+      whole (sym (same_width ty) ∙ ap width is_u64) ∙ ap (λ it. modulo it (2 ^ 64)) same
+    where
+      same_width : (own : IntTy) → width (unsigned_of own) ≡ width own
+      same_width u64 = refl
+      same_width _ = refl
+  count_word _ _ never _ = absurd (cc only never)
+
+mod _ (context : Context) (locals : Locals) (outer found : Found) (address : ℕ)
+    (is_at : IsAddressOf address outer.0) where
+  pub to_field : (variant index offset : ℕ) (own : Concrete)
+      → IsField context locals outer variant index found
+      → field_at context.declarations outer.1 variant index ≡ some (offset, own)
+      → IsAddressOf ((address + offset) % 2 ^ 64) found.0 × (own ≡ found.1)
+  to_field variant index offset own field has_field =
+      let same =
+        some-injective (offset, own) (field.offset, found.1) (sym has_field ∙ field.is_at) in
+      let moved : found.0.address ≡ outer.0.address + field.offset =
+        ap (λ (it : Pointer). it.address) field.has_pointer in
+      (omega only (is_at, moved, ap (λ (it : ℕ × Concrete). it.0) same),
+        ap (λ (it : ℕ × Concrete). it.1) same)
+
+  mod _ (is_for_x86 : context.declarations.target ≡ x86_64) where
+    pub to_element : (index count : ℕ) (element : Concrete)
+        → IsArrayOf outer.1 element count
+        → IsField context locals outer 0 index found
+        → IsAddressOf
+            ((address + index % 2 ^ 64 * type_size context.declarations element % 2 ^ 64) % 2 ^ 64)
+            found.0
+          × (element ≡ found.1)
+    to_element index count element is_array field =
+        let (is_element, has_offset, _) =
+          element_at context.declarations is_for_x86 outer.1 element found.1 count index
+            field.offset field.has_layout is_array field.is_at in
+        let (moved, _) = to_field 0 index field.offset found.1 field field.is_at in
+        (omega only (moved, has_offset,
+            mod-mul-mod index (type_size context.declarations element) (2 ^ 64)),
+          sym is_element)
+
+    pub to_further : (count : ℤ) (size : ℕ)
+        → found.0 ≡ moved_by context outer.0 (count *ℤ pos size)
+        → IsAddressOf ((address + modulo count (2 ^ 64) * size % 2 ^ 64) % 2 ^ 64) found.0
+    to_further count size has_pointer =
+        let scaled : modulo (count *ℤ pos size) (2 ^ 64) ≡ modulo count (2 ^ 64) * size % 2 ^ 64 =
+          to_bits-mul u64 count (pos size) ∙ mul-mod-mod (modulo count (2 ^ 64)) size (2 ^ 64) in
+        let moved =
+          moved_address context is_for_x86 outer.0 (count *ℤ pos size)
+          ∙ sym (ap (λ (it : Pointer). it.address) has_pointer) in
+        omega only (is_at, scaled, moved)

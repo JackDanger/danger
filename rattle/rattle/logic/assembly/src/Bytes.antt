@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The layout of an instruction: its prefixes, opcode, operands and constant.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleAssembly.Operands use Address
+from RattleAssembly.State use Register, Size, number, size16, size32, size64, size8
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub low_bytes : (count n : ℕ) → List ℕ
+low_bytes zero _ = []
+low_bytes (suc count) n = n % 256 ∷ low_bytes count (n / 256)
+
+-- Whether a signed number of `width` bits keeps its value in the fewer bits of `room`.
+abbrev pub fits : (room width n : ℕ) → Bool
+fits room width n = ltb n (2 ^ (room - 1)) || leb (2 ^ width - 2 ^ (room - 1)) n
+
+abbrev pub bit : Bool → ℕ
+bit it = cond it 1 0
+
+-- ## Operands
+
+pub data Place : Type 0 where
+  direct : (register : ℕ) → Place
+  indirect : Address → Place
+
+abbrev pub three_fields : ℕ → ℕ → ℕ → ℕ
+three_fields a b c = a * 64 + b % 8 * 8 + c % 8
+
+abbrev pub scale_code : Size → ℕ
+scale_code size8 = 0
+scale_code size16 = 1
+scale_code size32 = 2
+scale_code size64 = 3
+
+-- A base of 5 with no offset would mean another kind of address.
+abbrev pub mode : Address → ℕ
+mode a = cond (eqb a.offset 0 && not (eqb (number a.base % 8) 5)) 0 (cond (fits 8 64 a.offset) 1 2)
+
+abbrev pub offset_bytes : Address → List ℕ
+offset_bytes a = low_bytes (mode a * mode a) a.offset
+
+-- A base of 4 says that a byte for the index follows, where an index of 4 is none.
+abbrev pub address_bytes : (mode register base : ℕ) → Option (Register × Size) → List ℕ
+address_bytes m r base (some index) =
+    [ three_fields m r 4, three_fields (scale_code index.1) (number index.0) base ]
+address_bytes m r base none =
+    three_fields m r base ∷ cond (eqb (base % 8) 4) [ three_fields 0 4 base ] []
+
+abbrev pub operand_bytes : (register : ℕ) → Place → List ℕ
+operand_bytes r (direct other) = [ three_fields 3 r other ]
+operand_bytes r (indirect a) = address_bytes (mode a) r (number a.base) a.index ++ offset_bytes a
+
+-- EVEX scales an offset of one byte, so we use four.
+abbrev pub far_operand_bytes : (register : ℕ) → Place → List ℕ
+far_operand_bytes r (direct other) = [ three_fields 3 r other ]
+far_operand_bytes r (indirect a) =
+    let m = cond (eqb (mode a) 0) 0 2 in
+    address_bytes m r (number a.base) a.index ++ low_bytes (m * m) a.offset
+
+abbrev pub index_number : Option (Register × Size) → ℕ
+index_number (some index) = number index.0
+index_number none = 0
+
+-- The fourth bits of the register, the index and the base, which go in a prefix.
+abbrev pub extensions : (register : ℕ) → Place → ℕ
+extensions r (direct other) = r / 8 * 4 + other / 8
+extensions r (indirect a) = r / 8 * 4 + index_number a.index / 8 * 2 + number a.base / 8
+
+-- A vector's fifth bit takes the index's place.
+abbrev pub far_extensions : (register : ℕ) → Place → ℕ
+far_extensions r (direct other) = r % 16 / 8 * 4 + other / 16 * 2 + other % 16 / 8
+far_extensions r place = extensions (r % 16) place
+
+-- ## Forms
+
+pub data Prefix : Type 0 where
+  no_prefix : Prefix
+  prefix_66 : Prefix
+  prefix_f3 : Prefix
+  prefix_f2 : Prefix
+
+pub data Form : Type 0 where
+  -- An opcode of two bytes starts with 0x0f. A register's lowest byte may need a REX prefix.
+  legacy :
+      Prefix → (needs_rex is_wide : Bool) (opcode register : ℕ) → Place → (constant : List ℕ) → Form
+  -- The opcode's high byte is its table: 1 for 0x0f, 2 for 0x0f38 and 3 for 0x0f3a.
+  vex :
+      Prefix
+      → (is_long is_wide : Bool) (opcode register second : ℕ) → Place
+      → (constant : List ℕ) → Form
+  -- The same for 512 bits. A mask of 0 is none, and 8 more than a mask's number clears the lanes
+  -- that it leaves out.
+  evex :
+      Prefix
+      → (is_wide : Bool) (opcode register second mask : ℕ) → Place
+      → (constant : List ℕ) → Form
+  load_constant : (is_wide : Bool) (register : ℕ) (constant : List ℕ) → Form
+  exactly : List ℕ → Form
+
+abbrev pub prefix_bytes : Prefix → List ℕ
+prefix_bytes no_prefix = []
+prefix_bytes prefix_66 = [ 0x66 ]
+prefix_bytes prefix_f3 = [ 0xf3 ]
+prefix_bytes prefix_f2 = [ 0xf2 ]
+
+abbrev pub prefix_code : Prefix → ℕ
+prefix_code no_prefix = 0
+prefix_code prefix_66 = 1
+prefix_code prefix_f3 = 2
+prefix_code prefix_f2 = 3
+
+abbrev pub rex_bytes : (is_needed : Bool) (bits : ℕ) → List ℕ
+rex_bytes is_needed bits = cond (is_needed || ltb 0 bits) [ 0x40 + bits ] []
+
+abbrev pub vex_bytes : (is_wide : Bool) (table extended last : ℕ) → List ℕ
+vex_bytes is_wide table extended last =
+    cond (eqb table 1 && eqb (extended % 4) 0 && not is_wide)
+      [ 0xc5, (1 - extended / 4) * 128 + last ]
+      [ 0xc4, (7 - extended) * 32 + table, bit is_wide * 128 + last ]
+
+abbrev pub bytes_of : Form → List ℕ
+bytes_of (legacy prefix needs_rex is_wide opcode r place constant) =
+    prefix_bytes prefix
+    ++ rex_bytes needs_rex (bit is_wide * 8 + extensions r place)
+    ++ cond (ltb 255 opcode) [ 0x0f ] []
+    ++ opcode % 256 ∷ (operand_bytes r place ++ constant)
+bytes_of (vex prefix is_long is_wide opcode r second place constant) =
+    vex_bytes is_wide (opcode / 256) (extensions r place)
+      ((15 - second) * 8 + bit is_long * 4 + prefix_code prefix)
+    ++ opcode % 256 ∷ (operand_bytes r place ++ constant)
+bytes_of (evex prefix is_wide opcode r second mask place constant) =
+    [ 0x62, (7 - far_extensions r place) * 32 + (1 - r / 16) * 16 + opcode / 256,
+      bit is_wide * 128 + (15 - second % 16) * 8 + 4 + prefix_code prefix,
+      mask / 8 * 128 + 64 + (1 - second / 16) * 8 + mask % 8, opcode % 256 ]
+    ++ far_operand_bytes r place
+    ++ constant
+bytes_of (load_constant is_wide r constant) =
+    rex_bytes false (bit is_wide * 8 + r / 8) ++ (0xb8 + r % 8) ∷ constant
+bytes_of (exactly all) = all

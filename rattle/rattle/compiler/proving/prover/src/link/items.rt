@@ -1,0 +1,306 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a sliced crate exports in place of its theorem: each item's code, and each item's proof.
+
+use super::rules::with_rules;
+use super::{at_all_picked, code_of, described_statics, export_table, facts, proofs, provided};
+use crate::Contracts;
+use crate::instances::{Leveled, Own};
+use crate::layers::is_linked;
+use crate::layouts::typing::{Defined, header_lists};
+use crate::select::Selected;
+use antt::{Module, Term};
+use base::{IdVec, ItemId, Name};
+use codegen::Named;
+use goals::{Group, Library, Opaque, Plan};
+use mir::Declaration;
+use statements::list;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// An item, named by its sort, with the items that its MIR, its header and its proof need.
+pub type Needs = Named<IdVec<(), ItemId>>;
+
+/// The uses that all of a crate's items have.
+pub const COMMON_USES: &str = "common_uses";
+
+/// An item of `RattleGlue.Items`.
+#[never_panics]
+pub fn of_logic(name: &str) -> Term {
+    quote::cite("RattleGlue", "Items", name)
+}
+
+#[never_panics]
+pub fn code_name(item: &Needs) -> String {
+    format!("{}-code-{:016x}", item.name().as_str(), item.id().to_bits())
+}
+
+/// A trait has only a header.
+#[never_panics]
+pub fn proof_name(item: &Needs) -> Option<String> {
+    let sort = item.name().as_str();
+    if sort == "trait" {
+        return None;
+    }
+    Some(format!("{sort}-proof-{:016x}", item.id().to_bits()))
+}
+
+/// The pick for an opaque type that a whole crate's theorem would hide.
+#[never_panics]
+pub fn pick_name(index: u32) -> String {
+    format!("pick-{index}")
+}
+
+/// What the whole crate's theorem has worked out.
+#[derive(Clone, Copy)]
+pub struct Whole<'p> {
+    pub instances: &'p Own,
+    pub kept: &'p BTreeSet<ItemId>,
+    /// The crate's own opaque types, and those that it imports.
+    pub opaque: &'p [Opaque],
+    pub imported: &'p [Opaque],
+}
+
+/// Returns the items, with the functions and the declarations each in the MIR's order.
+#[never_panics]
+pub fn define_items(
+    plan: &Plan<'_>,
+    contracts: &[Contracts],
+    whole: Whole<'_>,
+    selected: &Selected<'_, '_>,
+    headers: &[Defined],
+    generated: &mut Module,
+) -> Vec<Needs> {
+    let (mut traits, mut others) = (Vec::new(), BTreeMap::<ItemId, Vec<Defined>>::new());
+    for it in headers {
+        if it.name().as_str() == "trait" {
+            traits.push(it.clone());
+        } else {
+            let mut own = others.remove(&it.id()).unwrap_or(Vec::new());
+            own.push(it.clone());
+            others.insert(it.id(), own);
+        }
+    }
+
+    let mut items = Vec::new();
+    for it in selected.mir.functions() {
+        let (id, alone) = (it.id(), Selected::function_alone(plan, it));
+        let own = others.remove(&id).unwrap_or(Vec::new());
+        items.push(define_item(
+            plan, contracts, whole, id, "function", &alone, &own, generated,
+        ));
+    }
+    for it in &selected.functions {
+        if it.callee.is_shared_default() {
+            let (id, alone) = (it.function.id(), Selected::method_alone(*it));
+            let default_id = plan.items().shared_default(id).unwrap_or(id);
+            let sort = format!("default-{:016x}", default_id.to_bits());
+            items.push(define_item(
+                plan,
+                contracts,
+                whole,
+                id,
+                &sort,
+                &alone,
+                &[],
+                generated,
+            ));
+        }
+    }
+    for it in selected.mir.declarations() {
+        let (id, alone) = (it.id(), selected.declaration_alone(it));
+        let own = others.remove(&id).unwrap_or(Vec::new());
+        items.push(define_item(
+            plan,
+            contracts,
+            whole,
+            id,
+            "declaration",
+            &alone,
+            &own,
+            generated,
+        ));
+    }
+    for it in traits {
+        let id = it.id();
+        items.push(define_item(
+            plan,
+            contracts,
+            whole,
+            id,
+            "trait",
+            &Selected::none(),
+            &vec![it],
+            generated,
+        ));
+    }
+
+    define_picks(plan, whole.opaque, generated);
+    items
+}
+
+#[never_panics]
+fn define_item(
+    plan: &Plan<'_>,
+    contracts: &[Contracts],
+    whole: Whole<'_>,
+    id: ItemId,
+    sort: &str,
+    alone: &Selected<'_, '_>,
+    headers: &[Defined],
+    generated: &mut Module,
+) -> Needs {
+    let mir = &alone.mir;
+
+    let (lists, mut needed) = header_lists(plan.krate(), mir, headers);
+    for mut used in used_by_each(plan, alone).into_values() {
+        needed.append(&mut used);
+    }
+    for it in whole.imported {
+        needed.push(it.id());
+    }
+    needed.sort();
+    needed.dedup();
+    let item = Named::new(id, Name::new(sort), IdVec::from_vec(needed));
+
+    let code = statements::Named::new()
+        .with("code", code_of(plan.krate(), contracts, mir))
+        .with("headers", lists);
+    crate::target::define_without(
+        generated,
+        &code_name(&item),
+        of_logic("ItemCode"),
+        code.into_record(),
+        None,
+    );
+
+    if let Some(name) = proof_name(&item) {
+        let (instances, mut of_the_host, mut linked) = (whole.instances, Vec::new(), Vec::new());
+        for it in &alone.functions {
+            of_the_host.append(&mut plan.of_the_host(it.function));
+            of_the_host.append(&mut super::stubs::imports(plan, &alone.mir, it.function));
+            for instance in instances.of(plan, id) {
+                linked.append(&mut plan.linked_uses(it.function, instance));
+            }
+        }
+        for it in described_statics(plan, alone) {
+            of_the_host.append(&mut plan.static_host(it.id()));
+            linked.append(&mut plan.static_uses(it.id()));
+        }
+        linked.append(&mut facts::used_for_statics(plan, mir));
+        if mir
+            .declaration(id)
+            .is_some_and(|it| matches!(it.item().get(), Declaration::Type(_)))
+        {
+            linked.append(&mut plan.law_uses(id));
+        }
+
+        // A slice imports these along with what it asks of the host, since no slice exports them.
+        linked.retain(|(it, _)| is_linked(plan.items(), it.id()));
+        let meanings = instances.meanings(mir);
+        let library = Library::Gathered.path(plan.krate());
+
+        let proof = statements::Named::new()
+            .with("of_the_host", plan.uses_term(linked, of_the_host))
+            .with("provided", provided(plan, mir, instances))
+            .with(
+                "meanings",
+                list(meanings.into_iter().map(|it| it.1).collect()),
+            )
+            .with("exports", export_table(plan, alone, instances, whole.kept))
+            .with(
+                "proofs",
+                proofs(plan, &library, alone, instances, whole.opaque.len()),
+            );
+        generated.define(
+            &name,
+            plan.for_any(whole.imported, of_logic("ItemProof")),
+            at_all_picked(plan, &library, whole.opaque, proof.into_record()),
+            None,
+        );
+    }
+    item
+}
+
+pub type UsesByItem = BTreeMap<ItemId, Vec<ItemId>>;
+
+/// The items that each one's proof uses.
+#[never_panics]
+pub fn used_by_each(plan: &Plan<'_>, selected: &Selected<'_, '_>) -> UsesByItem {
+    let (mut all, mut beside) = (UsesByItem::new(), Vec::new());
+    for it in &selected.functions {
+        let used = all.entry(it.function.id()).or_insert(Vec::new());
+        used.extend(it.function.uses().iter().map(|one| one.id()));
+        used.extend(it.function.asked().iter().map(|one| one.item));
+    }
+    for it in described_statics(plan, selected) {
+        beside.push((it.id(), plan.static_uses(it.id())));
+    }
+
+    // Even if a type has no law, another crate may use that its private fields are `Copy`.
+    for it in selected.mir.declarations() {
+        if matches!(it.item().get(), Declaration::Type(_)) {
+            beside.push((it.id(), plan.law_uses(it.id())));
+        }
+        if let Some(shaped) = plan.shaped(it.id()) {
+            beside.push((it.id(), plan.uses_for_first(&shaped)));
+        }
+    }
+
+    for it in &with_rules(plan, &selected.mir) {
+        let used = all.entry(it.id()).or_insert(Vec::new());
+        for (group, _) in plan.rules_beside(it.id(), None) {
+            if let Group::Rule(ty, _) = group {
+                used.push(ty);
+            }
+        }
+    }
+    for (id, uses) in &beside {
+        let used = all.entry(*id).or_insert(Vec::new());
+        used.extend(uses.iter().map(|one| one.0.id()));
+        used.extend(plan.asked_beside(*id).iter().map(|one| one.item));
+        used.extend(plan.opaque_below(*id).iter().map(|one| one.id()));
+    }
+    all
+}
+
+#[never_panics]
+fn define_picks(plan: &Plan<'_>, opaque: &[Opaque], generated: &mut Module) {
+    let mut index: u32 = 0;
+    for it in opaque {
+        if it.levels().is_empty() {
+            let ty = plan.for_any(&plan.opaque_below(it.id()), it.hidden());
+            let pick = Library::Theorems.cite(plan.krate(), &it.name());
+            generated.define(&pick_name(index), ty, pick, None);
+            index = index.saturating_add(1);
+        }
+    }
+}
+
+/// Passes on what a verdict may cite.
+#[never_panics]
+pub fn for_slices(
+    krate: &str,
+    items: &[Needs],
+    parts: &[Name],
+    leveled: &Leveled,
+    picks: u32,
+) -> Module {
+    let (library, mut generated) = (Library::Gathered.path(krate), Module::new());
+    generated.pass_on(&library, &Name::new(COMMON_USES));
+    for item in items {
+        generated.pass_on(&library, &Name::new(&code_name(item)));
+        if let Some(name) = proof_name(item) {
+            generated.pass_on(&library, &Name::new(&name));
+        }
+    }
+
+    for index in 0..picks {
+        generated.pass_on(&library, &Name::new(&pick_name(index)));
+    }
+    for name in parts.iter().chain(leveled.definitions()) {
+        generated.pass_on(&library, name);
+    }
+    generated
+}

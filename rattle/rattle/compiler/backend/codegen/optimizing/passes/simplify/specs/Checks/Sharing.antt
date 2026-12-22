@@ -1,0 +1,486 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the check of lines on shared words decides.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.check_reshape.specs.Paths use block_at, code_at, line_at
+from Rattle.lanes_theory.specs.Lane use lane, per, result
+from Rattle.lanes_theory.specs.Lemmas.Lookups.Picking use of_four
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Edges use edge_at, edge_count
+from Rattle.mid.specs.Graph use End, Line, plain
+from Rattle.mid.specs.Meaning use Regs, address, effect, operand, set, test
+from Rattle.mid.specs.Ops use bin, un
+from Rattle.mid.specs.Shape use Below, line_reads, line_writes
+from Rattle.mid.specs.TheConstants use BLOCKS, REGS
+from Rattle.mid.types use
+    Addr, BinOp, Cond, Func, Inst, LaneOp, Operand, Reg-Type as Reg, Test-Type as Test, UnOp,
+    VectorOp
+use Rattle.packs_theory.specs.Merged as M
+from Rattle.packs_theory.specs.Merged use
+    Event, Holds, Known, Merges, Stands, State, Still, again, did, made, packed, ran, written
+from Rattle.packs_theory.specs.Packed use Certain
+from Rattle.simplify.specs.Checks.Packing use row_at
+from Rattle.simplify.specs.Kept use Good
+from Rattle.simplify.types use
+    sink-merged-claims-Here as Here, sink-merged-claims-Seen as Seen,
+    sink-merged-facts-Fact as Fact, sink-merged-facts-Plan as Plan, sink-merged-facts-Role as Role,
+    sink-merged-shares-Lane as Lane, sink-merged-words-Side as Side
+from Rattle.simplify_theory.specs.Uses use All, OfReg, input, output
+from Rattle.wide_run.specs.Run use AreBytes, Floats, Mem
+from RattleLanguage.Bits use bit_at
+from RattleLemmas.Memory use update
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes, w32
+from RattleLemmas.Words use truncate
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- ---- the plan
+abbrev pub part_of : Fact → ℕ → Operand
+part_of it k = get_or it.parts k (input 0)
+
+abbrev pub view : Fact → M.Fact
+view it = record {
+  w = it.w;
+  word = it.word.id;
+  parts = it.parts;
+  exact = it.exact;
+  len = cond it.is_low 1 (per it.w);
+}
+
+abbrev pub fact_row : Plan → ℕ → Fact
+fact_row p k =
+    get_or p.facts k
+      (record { w = Width.W8; word = record { id = 0 }; parts = []; exact = false; is_low = false })
+
+abbrev pub facts_of : Plan → ℕ → M.Fact
+facts_of p k = view (fact_row p k)
+
+abbrev pub at_of : Plan → ℕ → ℕ → Bool
+at_of p b k = ltb k 64 && bit_at (get_or p.at b 0) k
+
+abbrev pub role_of : Plan → ℕ → Role
+role_of p k = get_or p.roles k Role.Kept
+
+abbrev pub PartsBelow : Fact → ℕ → ℕ → Type 0
+PartsBelow it n upto = (k : ℕ) → k < upto → OfReg (λ r. r < n) (part_of it k)
+
+abbrev pub Fits : Fact → ℕ → Type 0
+Fits it n = (n ≤ it.word.id) × (it.word.id < REGS) × PartsBelow it n 8
+
+abbrev pub FactAt : Plan → ℕ → ℕ → Fact → Type 0
+FactAt p k n it = (it ≡ fact_row p k) × Fits it n
+
+abbrev pub InRegs : Operand → Type 0
+InRegs = OfReg λ r. r < REGS
+
+-- ---- what the rows of a block have done
+abbrev pub event : Func → Plan → ℕ → Role → Event
+event g p k Role.Kept = did (line_at g k)
+event g p k Role.Scratch = did (line_at g k)
+event g p k Role.Taken = again
+event g p k (Role.Makes nth) = made (facts_of p nth)
+
+abbrev pub event_at : Func → Plan → ℕ → Event
+event_at g p k = event g p k (role_of p k)
+
+abbrev pub history : Func → Plan → ℕ → ℕ → List Event
+history g p first zero = []
+history g p first (suc k) = event_at g p (first + k) ∷ history g p first k
+
+abbrev pub mark_of : Seen → ℕ → ℕ
+mark_of s r = get_or s.regs r 0
+
+abbrev pub SeenFit : Seen → Type 0
+SeenFit s = length s.regs ≡ REGS
+
+abbrev pub LeftSince : Seen → ℕ → ℕ → Type 0
+LeftSince s since r = mark_of s r ≤ since
+
+abbrev pub Marked : Seen → Seen → List ℕ → ℕ → Type 0
+Marked s s' rs next =
+    (s'.memory ≡ s.memory)
+    × All (λ r. mark_of s' r ≡ next) rs
+    × ((r : ℕ) → (mark_of s' r ≡ next) ⊎ (mark_of s' r ≡ mark_of s r))
+
+abbrev pub PartsLeft : Seen → Fact → ℕ → ℕ → Type 0
+PartsLeft s it since upto = (k : ℕ) → k < upto → OfReg (LeftSince s since) (part_of it k)
+
+-- the marks lie past each row of the block that wrote
+abbrev pub Tracks : Func → Plan → Seen → ℕ → ℕ → Type 0
+Tracks g p s first row =
+    SeenFit s
+    × ((k : ℕ)
+        → first ≤ k
+        → k < row
+        → All (λ r. k < mark_of s r) (written (event_at g p k))
+          × (Still (event_at g p k) ⊎ (k < s.memory)))
+
+abbrev pub WrittenBy : Func → Plan → ℕ → Role → Type 0
+WrittenBy g p k Role.Kept = Unit {0}
+WrittenBy g p k Role.Scratch = Unit {0}
+WrittenBy g p k Role.Taken = Unit {0}
+WrittenBy g p k (Role.Makes nth) = line_writes (line_at g k) ≡ [ (facts_of p nth).word ]
+
+abbrev pub WrittenIs : Func → Plan → ℕ → Type 0
+WrittenIs g p k = WrittenBy g p k (role_of p k)
+
+abbrev pub Ready : Here → Type 0
+Ready h =
+    Good h.g.now
+    × Tracks h.g.now h.plan.now h.seen.now h.at.first h.at.row
+    × (h.at.first ≤ h.at.row)
+    × (h.at.row ≤ h.g.now.ninsts)
+    × (h.at.block < BLOCKS)
+
+abbrev pub so_far : Here → List Event
+so_far h = history h.g.now h.plan.now h.at.first (h.at.row - h.at.first)
+
+abbrev pub StandsAt : Here → M.Claim → Type 0
+StandsAt h c = Stands h.at.n (facts_of h.plan.now) (at_of h.plan.now) h.at.block c (so_far h)
+
+pub record Knows (h : Here) (P : State) : Type 0 where
+  pub shown : Known h.at.n (facts_of h.plan.now) (at_of h.plan.now) h.at.block (so_far h) P
+
+abbrev pub MayStand : Inst → ℕ → Type 0
+MayStand i r = (output i ≡ some r) × Certain i
+
+-- the line gives the number
+abbrev pub Gives : ℕ → Regs → Mem → Inst → ℕ → Type 0
+Gives area ρ m i v = (d : ℕ) × (effect area ρ m i ≡ some (set d v))
+
+abbrev pub Standing : Here → Operand → Inst → Type 0
+Standing h a i =
+    Below REGS (line_reads (plain i)) × Knows h λ area ρ m. Gives area ρ m i (operand ρ a)
+
+abbrev pub MadeAt : Here → ℕ → ℕ → Type 0
+MadeAt h row nth = role_of h.plan.now row ≡ Role.Makes nth
+
+abbrev pub StandsHere : Here → ℕ → Fact → Type 0
+StandsHere h nth it = FactAt h.plan.now nth h.at.n it × StandsAt h (packed (view it))
+
+abbrev pub FactOf : Here → Reg → Fact → Type 0
+FactOf h word it = (it.word.id ≡ word.id) × StandsAt h (packed (view it)) × (it.is_low ≡ false)
+
+abbrev pub LowOf : Here → Reg → Fact → Type 0
+LowOf h word it = (it.word.id ≡ word.id) × StandsAt h (packed (view it)) × Passes it.is_low
+
+-- ---- one line's share
+abbrev pub Small : Width → ℕ → Type 0
+Small w v = v < 2 ^ bits (width w)
+
+abbrev pub IsLane : Width → ℕ → ℕ → ℕ → Type 0
+IsLane w x k v = lane w x k ≡ truncate (width w) v
+
+abbrev pub Share : Floats → Regs → Width → ℕ → Lane → Type 0
+Share φ ρ w v (Lane.Both op a b) =
+    ((x y k : ℕ)
+      → k < per w
+      → IsLane w x k (operand ρ a)
+      → IsLane w y k (operand ρ b)
+      → IsLane w (result φ op w x y) k v)
+    × ((c : Cond) → op ≡ LaneOp.Choose c → (v ≡ operand ρ a) ⊎ (v ≡ operand ρ b))
+Share φ ρ w v (Lane.Count op a by) =
+    (x k : ℕ)
+    → k < per w
+    → IsLane w x k (operand ρ a)
+    → IsLane w (result φ (LaneOp.Vector op) w x by) k v
+Share φ ρ w v (Lane.Move a) =
+    (truncate (width w) (operand ρ a) ≡ truncate (width w) v) × (Small w (operand ρ a) → Small w v)
+Share φ ρ w v (Lane.Load a) = Unit {0}
+Share φ ρ w v Lane.Other = Unit {0}
+
+abbrev pub LaneOf : Inst → Width → Lane → Type 0
+LaneOf i w l =
+    (area : ℕ) (ρ : Regs) (m : Mem) (v : ℕ) → Gives area ρ m i v → Share m.space.floats ρ w v l
+
+abbrev pub sum : BinOp → Size → ℕ → ℕ → ℕ
+sum op s x y = bin op (size s) (truncate (size s) x) (truncate (size s) y)
+
+abbrev pub BinShare : BinOp → Size → Operand → Operand → Width → Lane → Type 0
+BinShare op s a b w l =
+    (φ : Floats) (ρ : Regs) → Share φ ρ w (sum op s (operand ρ a) (operand ρ b)) l
+
+abbrev pub UnShare : UnOp → Size → Reg → Width → Lane → Type 0
+UnShare op s a w l =
+    (φ : Floats) (ρ : Regs) → Share φ ρ w (un op (size s) (truncate (size s) (ρ a.id))) l
+
+abbrev pub SelectShare : Test → Operand → Operand → Width → Lane → Type 0
+SelectShare t a b w l =
+    (φ : Floats) (ρ : Regs) → Share φ ρ w (cond (test ρ t) (operand ρ a) (operand ρ b)) l
+
+abbrev pub Covers : Size → Width → Type 0
+Covers s w = bits (width w) ≤ bits (size s)
+
+abbrev pub CountedBy : BinOp → Size → Width → VectorOp → Type 0
+CountedBy op s w on =
+    Covers s w
+    → (φ : Floats) (x k a by : ℕ) → k < per w
+    → by < bits (width w)
+    → IsLane w x k a
+    → IsLane w (result φ (LaneOp.Vector on) w x by) k (sum op s a by)
+
+abbrev pub Commutes : LaneOp → Type 0
+Commutes op = (φ : Floats) (w : Width) (x y : ℕ) → result φ op w x y ≡ result φ op w y x
+
+abbrev pub Past : Addr → Addr → ℕ → Type 0
+Past a b by = (area : ℕ) (ρ : Regs) → address area ρ b ≡ (address area ρ a + by) % 2 ^ 64
+
+abbrev pub JoinOf : Inst → Operand × Operand → Type 0
+JoinOf i p = (d : Reg) × (i ≡ Inst.Bin BinOp.Or Size.S64 d p.0 p.1)
+
+abbrev pub RaisedOf : Inst → Operand → Type 0
+RaisedOf i a = (d : Reg) × (i ≡ Inst.Bin BinOp.Shl Size.S64 d a (Operand.Imm 32))
+
+abbrev pub LoweredOf : Inst → Operand → Type 0
+LoweredOf i a = (d : Reg) × (i ≡ Inst.Bin BinOp.Shr Size.S64 d a (Operand.Imm 32))
+
+abbrev pub WithNumber : Inst → BinOp → ℕ → Operand → Type 0
+WithNumber i op n a = (d : Reg) × (i ≡ Inst.Bin op Size.S64 d a (Operand.Imm n))
+
+-- the parts in the first lanes are this one
+abbrev pub AllAre : Fact → Operand → ℕ → Type 0
+AllAre it a upto = (k : ℕ) → k < upto → part_of it k ≡ a
+
+abbrev pub HalvedOf : Inst → Reg → Type 0
+HalvedOf i a = (d : Reg) × (i ≡ Inst.Zext Width.W32 d a)
+
+abbrev pub LoadOf : Inst → Width × Addr → Type 0
+LoadOf i p = (d : Reg) × (i ≡ Inst.Load p.0 d p.1)
+
+abbrev pub ShiftOf : VectorOp → Inst → Operand × ℕ → Type 0
+ShiftOf on i p = (d : Reg) × (i ≡ Inst.Lanes (LaneOp.Vector on) Width.W32 d p.0 (Operand.Imm p.1))
+
+abbrev pub DroppedOf : Inst → Reg × Operand → Type 0
+DroppedOf i p = (d : Reg) × (i ≡ Inst.Bin BinOp.Shr Size.S64 d (Operand.Reg p.0) p.1)
+
+abbrev pub PickOf : Inst → (ℕ × ℕ) × (Operand × Operand) → Type 0
+PickOf i p = (w : Width) × (d : Reg) × (i ≡ Inst.Lanes (LaneOp.Pick p.0.0 p.0.1) w d p.1.0 p.1.1)
+
+abbrev pub GivesSmall : Inst → Width → Type 0
+GivesSmall i w =
+    (area : ℕ) (ρ : Regs) (m : Mem) (v : ℕ) → AreBytes m.at → Gives area ρ m i v → Small w v
+
+-- ---- the lanes of a word
+abbrev pub LaneIs : Width → ℕ → ℕ → ℕ → Type 0
+LaneIs w x k v = v ≡ lane w x k
+
+abbrev pub value : Side → Regs → ℕ
+value (Side.Number n) ρ = n
+value (Side.Word it) ρ = ρ it.word.id
+
+-- lane k of the word is the fact's part
+abbrev pub FillsAt : Fact → ℕ → Regs → ℕ → Type 0
+FillsAt it v ρ k =
+    IsLane it.w v k (operand ρ (part_of it k))
+    × (Passes it.exact → Small it.w (operand ρ (part_of it k)))
+
+abbrev pub Fills : Fact → ℕ → Regs → ℕ → Type 0
+Fills it v ρ upto = (k : ℕ) → k < upto → k < per it.w → FillsAt it v ρ k
+
+abbrev pub Lends : Side → Width → Regs → Type 0
+Lends (Side.Number n) w ρ = Unit {0}
+Lends (Side.Word it) w ρ = (it.w ≡ w) × Fills it (ρ it.word.id) ρ 8
+
+abbrev pub HasPart : Side → Width → ℕ → Operand → Type 0
+HasPart x w k a = (ρ : Regs) → Lends x w ρ → IsLane w (value x ρ) k (operand ρ a)
+
+abbrev pub IsSmall : Side → Width → Operand → Type 0
+IsSmall x w a = (ρ : Regs) → Lends x w ρ → Small w (operand ρ a)
+
+abbrev pub SideOf : Here → Operand → Width → Side → Type 0
+SideOf h a w x = Knows h λ area ρ m. Lends x w ρ × (operand ρ a ≡ value x ρ)
+
+abbrev pub PairFills : Fact → ℕ → Inst → LaneOp → Side → Side → Type 0
+PairFills it k i op x y =
+    (area : ℕ) (ρ : Regs) (m : Mem)
+    → AreBytes m.at
+    → Gives area ρ m i (operand ρ (part_of it k))
+    → Lends x it.w ρ
+    → Lends y it.w ρ
+    → FillsAt it (result m.space.floats op it.w (value x ρ) (value y ρ)) ρ k
+
+abbrev pub PicksSmall : LaneOp → Side → Side → Width → Operand → Operand → Type 0
+PicksSmall op x y w a b = (c : Cond) × (op ≡ LaneOp.Choose c) × IsSmall x w a × IsSmall y w b
+
+abbrev pub IsPair : LaneOp → Side → Side → Width → ℕ → Operand → Operand → Type 0
+IsPair op x y w k a b =
+    (HasPart x w k a × HasPart y w k b) ⊎ (Commutes op × HasPart x w k b × HasPart y w k a)
+
+abbrev pub CountFills : Fact → ℕ → Inst → VectorOp → ℕ → Side → Type 0
+CountFills it k i on by x =
+    (area : ℕ) (ρ : Regs) (m : Mem)
+    → AreBytes m.at
+    → Gives area ρ m i (operand ρ (part_of it k))
+    → Lends x it.w ρ
+    → FillsAt it (result m.space.floats (LaneOp.Vector on) it.w (value x ρ) by) ρ k
+
+abbrev pub MoveFills : Fact → ℕ → Inst → Side → Type 0
+MoveFills it k i x =
+    (area : ℕ) (ρ : Regs) (m : Mem)
+    → AreBytes m.at
+    → Gives area ρ m i (operand ρ (part_of it k))
+    → Lends x it.w ρ
+    → FillsAt it (value x ρ) ρ k
+
+abbrev pub BothFill : Here → Fact → LaneOp → Side → Side → ℕ → Type 0
+BothFill h it op x y upto = Knows h λ area ρ m.
+    Lends x it.w ρ
+    → Lends y it.w ρ
+    → Fills it (result m.space.floats op it.w (value x ρ) (value y ρ)) ρ upto
+
+abbrev pub CountsFill : Here → Fact → VectorOp → ℕ → Side → ℕ → Type 0
+CountsFill h it on by x upto = Knows h λ area ρ m.
+    Lends x it.w ρ → Fills it (result m.space.floats (LaneOp.Vector on) it.w (value x ρ) by) ρ upto
+
+abbrev pub MovesFill : Here → Fact → Side → ℕ → Type 0
+MovesFill h it x upto = Knows h λ area ρ m. Lends x it.w ρ → Fills it (value x ρ) ρ upto
+
+-- part k was loaded from its place after the address
+abbrev pub LoadedAt : Fact → Addr → ℕ → Regs → Mem → ℕ → Type 0
+LoadedAt it first area ρ m k =
+    (d : Reg) × (a : Addr) × Past first a (k * bytes (width it.w))
+    × Gives area ρ m (Inst.Load it.w d a) (operand ρ (part_of it k))
+
+abbrev pub LoadsFill : Here → Fact → Addr → ℕ → Type 0
+LoadsFill h it first upto =
+    Knows h λ area ρ m. (k : ℕ) → k < upto → k < per it.w → LoadedAt it first area ρ m k
+
+abbrev pub HalvesFill : Here → Fact → Operand → Type 0
+HalvesFill h it a = Knows h λ area ρ m. Fills it (operand ρ a) ρ 8
+
+abbrev pub LanesFill : Here → Fact → LaneOp → Operand → Operand → Type 0
+LanesFill h it op a b =
+    Knows h λ area ρ m. Fills it (result m.space.floats op it.w (operand ρ a) (operand ρ b)) ρ 8
+
+abbrev pub Within : Here → Operand → Type 0
+Within h a = Knows h λ area ρ m. Small Width.W32 (operand ρ a)
+
+abbrev pub OfFour : Operand → Operand → ℕ → Operand × ℕ → Type 0
+OfFour a b nth p =
+    (p.1 < 2)
+    × ((p.0 ≡ a) ⊎ (p.0 ≡ b))
+    × ((ρ : Regs) → of_four (operand ρ a) (operand ρ b) nth ≡ lane Width.W32 (operand ρ p.0) p.1)
+
+abbrev pub Lent : Here → Operand → Operand → ℕ → Operand → Bool → Type 0
+Lent h a b nth part exact = Knows h λ area ρ m.
+    (of_four (operand ρ a) (operand ρ b) nth ≡ truncate w32 (operand ρ part))
+    × (Passes exact → Small Width.W32 (operand ρ part))
+
+abbrev pub TurnOf : Here → Operand → Operand → Operand × ℕ → Type 0
+TurnOf h up down p =
+    InRegs p.0
+    × Knows h λ area ρ m.
+      result m.space.floats (LaneOp.Each BinOp.Or) Width.W32 (operand ρ up) (operand ρ down)
+      ≡ result m.space.floats (LaneOp.Vector VectorOp.Rol) Width.W32 (operand ρ p.0) p.1
+
+-- the low bits of x are those of a, which fits them if `small`
+abbrev pub LendsLow : Operand → Operand → Width → Bool → Regs → Type 0
+LendsLow x a w small ρ =
+    (truncate (width w) (operand ρ x) ≡ truncate (width w) (operand ρ a))
+    × (Passes small → Small w (operand ρ a))
+
+abbrev pub NumberLends : Operand → Operand → Width → Bool → Type 0
+NumberLends x a w small = (ρ : Regs) → LendsLow x a w small ρ
+
+abbrev pub LowLends : Here → Operand → Operand → Width → Bool → Type 0
+LowLends h x a w small = Knows h λ area ρ m. LendsLow x a w small ρ
+
+abbrev pub LowFills : Here → Fact → Operand → Type 0
+LowFills h it a = Knows h λ area ρ m. FillsAt it (operand ρ a) ρ 0
+
+abbrev pub LowSum : Here → Fact → BinOp → Size → Operand → Operand → Type 0
+LowSum h it op s x y = Knows h λ area ρ m. FillsAt it (sum op s (operand ρ x) (operand ρ y)) ρ 0
+
+abbrev pub row_here : Here → Inst
+row_here h = row_at h.g.now h.at.row
+
+abbrev pub IsPlain : Here → Type 0
+IsPlain h = line_at h.g.now h.at.row ≡ plain (row_here h)
+
+abbrev pub MakesHere : Here → ℕ → Type 0
+MakesHere h nth =
+    let f = facts_of h.plan.now nth in
+    IsPlain h
+    × (h.at.n ≤ f.word)
+    × (output (row_here h) ≡ some f.word)
+    × Knows h λ area ρ m.
+      (v : ℕ) × (effect area ρ m (row_here h) ≡ some (set f.word v))
+      × Holds (packed f) area (update ρ f.word v) m
+
+-- ---- numbers that leave their words
+abbrev pub ShiftedTo : Here → Reg → Operand → Fact → Type 0
+ShiftedTo h shifted part it = Knows h λ area ρ m.
+    (truncate (width it.w) (ρ shifted.id) ≡ truncate (width it.w) (operand ρ part))
+    × (Passes it.exact → Small it.w (operand ρ part))
+
+abbrev pub RaisedIn : Here → Operand → Operand → Type 0
+RaisedIn h a b =
+    InRegs b × Knows h λ area ρ m. operand ρ a ≡ sum BinOp.Shl Size.S64 (operand ρ b) 32
+
+abbrev pub HalvesOf : Here → Reg → Operand × Operand → Type 0
+HalvesOf h whole p =
+    InRegs p.0
+    × InRegs p.1
+    × Knows h λ area ρ m.
+      Small Width.W32 (operand ρ p.0)
+      → ρ whole.id ≡ operand ρ p.0 + 2 ^ 32 * truncate w32 (operand ρ p.1)
+
+abbrev pub Joins : Here → Reg → Operand → Type 0
+Joins h whole src = Knows h λ area ρ m. operand ρ src ≡ ρ whole.id
+
+abbrev pub TakesHere : Here → Type 0
+TakesHere h = IsPlain h × Knows h (Holds (ran (row_here h)))
+
+abbrev pub StoresPart : Here → Func → ℕ → Type 0
+StoresPart h f x =
+    (w : Width) × (a : Addr) × (v : Operand) × (t : Operand) × (line_at f x
+      ≡ plain (Inst.Store w a v))
+    × (line_at h.g.now h.at.row ≡ plain (Inst.Store w a t))
+    × Knows h λ area ρ m. truncate (width w) (operand ρ t) ≡ truncate (width w) (operand ρ v)
+
+-- ---- blocks
+abbrev pub Scratch : Inst → ℕ → Type 0
+Scratch i n =
+    (d : ℕ) × (n ≤ d)
+    × (output i ≡ some d)
+    × ((area : ℕ) (ρ : Regs) (m : Mem) → (v : ℕ) × (effect area ρ m i ≡ some (set d v)))
+
+abbrev pub Handed : Here → ℕ → ℕ → Type 0
+Handed h next k = Passes (at_of h.plan.now next k) → StandsAt h (packed (facts_of h.plan.now k))
+
+abbrev pub AllStand : Here → ℕ → ℕ → Type 0
+AllStand h next upto = (k : ℕ) → k < upto → Handed h next k
+
+abbrev pub HandsOn : Here → Type 0
+HandsOn h =
+    let t = (block_at h.g.now h.at.block).term in
+    (j : ℕ) → j < edge_count t → AllStand h (edge_at h.g.now t j) 64
+
+abbrev pub MergesAt : Here → End → List Event → List Line → List Line → Type 0
+MergesAt h = Merges h.at.n (facts_of h.plan.now) (at_of h.plan.now) h.at.block
+
+-- what the row adds to the two sides
+abbrev pub Steps : Here → List Line → Type 0
+Steps h source =
+    (e : End) (xs ys : List Line)
+    → MergesAt h e (event_at h.g.now h.plan.now h.at.row ∷ so_far h) xs ys
+    → MergesAt h e (so_far h) (source ++ xs) (line_at h.g.now h.at.row ∷ ys)
+
+abbrev pub RowHolds : Here → Func → ℕ → ℕ → Option ℕ → Type 0
+RowHolds h f x end Option.none = Unit {0}
+RowHolds h f x end (Option.some rows) =
+    WrittenIs h.g.now h.plan.now h.at.row
+    × (((rows ≡ 0) × Steps h []) ⊎ ((rows ≡ 1) × (x < end) × Steps h [ line_at f x ]))
+
+abbrev pub MergedAt : Func → Func → Plan → ℕ → Type 0
+MergedAt f g p b =
+    ((code_at g b).1 ≡ (code_at f b).1)
+    × Merges f.nregs (facts_of p) (at_of p) b (code_at f b).1 [] (code_at f b).0 (code_at g b).0

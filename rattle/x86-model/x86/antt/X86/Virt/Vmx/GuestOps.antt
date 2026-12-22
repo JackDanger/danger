@@ -1,0 +1,298 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Instructions whose treatment in a guest takes several steps. SDM 3C 28.1.3, 28.3, 28.5.2 and
+-- 28.5.7.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.Size.{b32}
+use X86.Config.Choice.Choice.{exitBeforeDeviceFault, guestSwitchKeepsPrefetch, vmxOptionsReportFree}
+use X86.Config.Vmx.{Vmcs}
+use X86.Delivery.Delivery
+use X86.Init.{
+  Bool, Nat, [], addNat, divNat, eqBits, eqNat, id, min, modNat, mulNat, none, some, subNat, true,
+  !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌>>>◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ExecUnit.{requireXsave}
+use X86.Insn.General.PortInstr.{Port-authorize}
+use X86.Insn.ReadWrite.{readEdxEax, readGpr}
+use X86.Insn.System.FarInstr
+use X86.Insn.System.Privileged.{readNative}
+use X86.Insn.System.Virtual8086.{Vme-takes}
+use X86.Insn.System.WaitInstr
+use X86.Insn.System.WaitInstr.{WaitOptions, WaitOptions-breaksWhenMasked, WaitOptions-monitorless}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Guest.TlbFlush
+use X86.Machine.Guest.VmxRoute.{VmxGuest-awaitsInterruptWindow}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Request.{PlatformReq}
+use X86.Machine.Request.Req.{persist, readApic}
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{CpuModel-acceptsEptPointer}
+use X86.Sem.Access.{discardPrefetch}
+use X86.Sem.Fault.{nmIf, orStuck, requireCpl0, udIf, udUnlessHidden}
+use X86.Sem.Progress.{persistResumeFlag}
+use X86.Sem.Registers.{gpr, setOnlyFlag}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, ask, askPlatform, beforeFault, commit, cpu, lift, modifyRegs, notifyHost, onFault,
+  pure, raise, regs, shows, showsIf, unlessShown, void, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flag}
+use X86.State.Debug.{DebugCtl, DebugCtl-afterDebugException}
+use X86.State.Interrupt.{Exception, Interrupt, SoftwareKind, vector as Interrupt-vector}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Regs.{Gpr, Regs, Seg, Seg-number}
+use X86.State.Regs.Gpr.{rax, rcx, rdi, rsi}
+use X86.State.Segment.{ring0}
+use X86.State.Translation.{TlbOp}
+use X86.State.Virt.{VmExit}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  EptPointer-levels, eptPointer, eptpIndex, eptpList, functionControls, instructionError, ioBitmapA,
+  pauseGap, pauseWindow, set, xssExiting,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{FarInstr, PortInstr}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Address}
+use X86.Syntax.System.{WaitInstr}
+use X86.Virt.Common.{Virt-setVirt, Virt-vmExit}
+use X86.Virt.ControlMemory.{Virt-checkLeases, Virt-loadPhysical, Virt-mapBit}
+use X86.Virt.Intercept.{Virt-PortUse, Virt-PortUse-numbers, Virt-checksOf, Virt-portUse}
+use X86.Virt.Space.{Virt-adoptCached, Virt-changeTlb}
+use X86.Virt.Vmx.ApicAccess.{Exception-reachesApic, VmxGuest-Operation, VmxGuest-throughApic}
+use X86.Virt.Vmx.Event.{VmxGuest-catches, VmxGuest-mayDropNoted, VmxGuest-signalWord}
+use X86.Virt.Vmx.Field.{VmxRoot-activated, VmxRoot-hold, VmxRoot-vmFailInvalid}
+use X86.Virt.Vmx.Format.{
+  Vmcs-iretKeepsBlocking, Vmcs-shadowVmcs, VmxGuest-persistGuest, VmxGuest-setGuest,
+}
+use X86.Virt.Vmx.Report.{
+  ExitReport, ExitReport-memory, ExitReport-nothing, ExitReport-port, ExitReport-string,
+  ExitReport-value, InfoField-segment, VmxGuest-exitWith, VmxGuest-needing, VmxGuest-setField,
+}
+use X86.Virt.Vmx.Space.{Vmcs-space}
+use X86.Virt.Vmx.Timer.{VmxGuest-startDeepWait}
+
+-- The same program, with `f` after each change to the saved registers.
+unfoldable pub Prog-mapSaved : {α : Type 0} (f : Regs → Regs) → Prog α → Prog α
+Prog-mapSaved f (Prog.ask (persist g) k) =
+    Prog.ask (persist λ r. f (g r)) λ a. Prog-mapSaved f (k a)
+Prog-mapSaved f (Prog.ask q k) = Prog.ask q λ a. Prog-mapSaved f (k a)
+Prog-mapSaved f t = t
+
+-- Run `m`, and let `undo` take back some of its changes however it ends.
+unfoldable pub Virt-undoing : (undo : Regs → Regs) (m : Sem Unit) → Sem Unit
+Virt-undoing undo m = λ c r. Prog.bind (Prog-mapSaved undo (m c r)) λ x. Prog.ret (tt, undo x.1)
+
+unfoldable pub VmxGuest-portExits : (g : VmxGuest) (u : Virt-PortUse) → Sem Bool
+VmxGuest-portExits g u =
+    if ! Vmcs-has g.vmcs VmxControl.ioBitmaps then pure (Vmcs-has g.vmcs VmxControl.ioExiting)
+    else if List.any (Virt-PortUse-numbers u) (λ x. 2 ^ 16 ≤ᵇ x) then pure true
+    else do
+      pure (
+          List.any
+            (← Sem.mapM
+              (λ k. Virt-mapBit (Vmcs.get g.vmcs (ioBitmapA + 2 * (k / 2 ^ 15))) (k % 2 ^ 15))
+              (Virt-PortUse-numbers u))
+            id)
+
+unfoldable pub VmxGuest-portReport : (u : Virt-PortUse) → PortInstr → Sem ExitReport
+VmxGuest-portReport u (PortInstr.ins _ size _) =
+    ExitReport-string (ExitReport-port u) Seg.es rdi size []
+VmxGuest-portReport u (PortInstr.outs _ seg size _) =
+    ExitReport-string (ExitReport-port u) seg rsi size [ (InfoField-segment, Seg-number seg) ]
+VmxGuest-portReport u _ = pure (ExitReport-port u)
+
+unfoldable pub VmxGuest-interceptPort : (g : VmxGuest) (i : PortInstr) → Sem Unit
+VmxGuest-interceptPort g i = do
+  u ← Virt-portUse i
+  when (← VmxGuest-portExits g u) do
+    VmxGuest-throughApic g VmxGuest-Operation.other (Port-authorize u.port)
+    VmxGuest-exitWith VmxExit.io (← VmxGuest-portReport u i)
+
+-- Start again from the element that reached the APIC-access page.
+unfoldable pub VmxGuest-retryElement : (g : VmxGuest) (e : Exception) → Sem Unit
+VmxGuest-retryElement g e = do
+  when (Vmcs-has g.vmcs VmxControl.tprShadow && Exception-reachesApic e) do
+    VmxGuest-persistGuest (record g { oneElement = true })
+    persistResumeFlag
+    lift (Prog.exit Exit.resume)
+  raise e
+
+-- Under the monitor trap flag a repeated instruction does one element, as under TF.
+unfoldable pub VmxGuest-oneRound : (g : VmxGuest) (m : Sem Unit) → Sem Unit
+VmxGuest-oneRound g m = do
+  r ← regs
+  let set : Bool → DebugCtl → Regs → Regs =
+      λ tf c s. record s { systemFlags.tf = tf; debug.debugCtl = c }
+  let stepped : Sem Unit → Sem Unit = λ x.
+      Virt-undoing (set r.systemFlags.tf r.debug.debugCtl)
+        do modifyRegs (set true (DebugCtl-afterDebugException r.debug.debugCtl)); x
+  if g.oneElement
+      then stepped (VmxGuest-throughApic g VmxGuest-Operation.basic m)
+      else onFault (if Vmcs-has g.vmcs VmxControl.monitorTrap then stepped m else m)
+          (VmxGuest-retryElement g)
+
+-- A long gap starts a new loop, and a long loop exits.
+unfoldable pub VmxGuest-timePause : (g : VmxGuest) → Sem Unit
+VmxGuest-timePause g = do
+  now ← askPlatform PlatformReq.clock
+  let same = Option.filter (λ p. now - p.last ≤ᵇ Bits.toNat (Vmcs.get g.vmcs pauseGap)) g.pauses
+  let first = Option.getD (Option.map (λ x. x.first) same) now
+  when (Bits.toNat (Vmcs.get g.vmcs pauseWindow) <ᵇ now - first)
+      (VmxGuest-exitWith VmxExit.pause ExitReport-nothing)
+  VmxGuest-setGuest (record g { pauses = some (record { first = first; last = now }) })
+
+unfoldable pub VmxGuest-pause : (g : VmxGuest) → Sem Unit
+VmxGuest-pause g = do
+  when (Vmcs-has g.vmcs VmxControl.pauseExiting)
+      (VmxGuest-exitWith VmxExit.pause ExitReport-nothing)
+  when (Vmcs-has g.vmcs VmxControl.pauseLoopExiting && (← regs).cpl == ring0) (VmxGuest-timePause g)
+
+-- A store or an event may have ended the watch.
+unfoldable pub VmxGuest-armed : Sem ExitReport
+VmxGuest-armed = do
+  ended ← if List.isEmpty (← regs).monitored then pure true else anyBool
+  pure (ExitReport-value (Bits.ofBool 64 (! ended)))
+
+-- A wait for a masked interrupt is skipped if the host wants to deliver one. Only hints 0 and 15
+-- surely name a shallow state.
+unfoldable pub VmxGuest-execMwait : (g : VmxGuest) → Sem Unit
+VmxGuest-execMwait g = do
+  (options : WaitOptions) ← readGpr b32 rcx
+  let masked = WaitOptions-breaksWhenMasked options && ! (← regs).systemFlags.ie
+  let waits = ! List.isEmpty (← regs).monitored || WaitOptions-monitorless options
+  Virt-checksOf (Instr.wait WaitInstr.mwait)
+  when (! (masked && VmxGuest-awaitsInterruptWindow g)) do
+    when (waits && ! List.contains [ 0, 15 ] (Bits.field (← gpr rax) 4 4))
+        do VmxGuest-startDeepWait g (← ask readApic).preemptionTimer
+    WaitInstr.run WaitInstr.mwait
+
+unfoldable pub VmxGuest-interceptTrap :
+    (g : VmxGuest) (e : Interrupt) (info : Sem (Bits 64)) → Sem Unit
+VmxGuest-interceptTrap g e info = do
+  when (VmxGuest-catches g (Bits.zext 64 (Interrupt-vector e))) do
+    Virt-vmExit (VmExit.vmx (record (VmxExit.qualified VmxExit.exception (← info)) {
+      event = (← VmxGuest-signalWord g e);
+      nextRip = some (← regs).rip;
+    }))
+
+unfoldable pub VmxGuest-keepingNmiBlocked : (g : VmxGuest) (m : Sem Unit) → Sem Unit
+VmxGuest-keepingNmiBlocked g m = do
+  let blocked = (← regs).nmiBlocked
+  if Vmcs-iretKeepsBlocking g.vmcs
+      then Virt-undoing (λ (r : Regs). record r { nmiBlocked = blocked }) m
+      else m
+
+-- A fault on the redirection map comes during the event's delivery. SDM 3C 30.2.4.
+unfoldable pub VmxGuest-readRedirection : (vector : Bits 8) → Sem Unit
+VmxGuest-readRedirection vector = do
+  beforeFault (void (Vme-takes vector)) (
+      notifyHost
+        (GuestNotice.delivering (Interrupt.software SoftwareKind.interrupt vector) (← regs).rip))
+
+-- With FRED a system call is an event. SDM 3C 30.2.4.
+unfoldable pub VmxGuest-enterKernel : (g : VmxGuest) (i : FarInstr) (call : Interrupt) → Sem Unit
+VmxGuest-enterKernel g i call = do
+  if ! (← regs).cr4.fred
+      then do FarInstr.run i; VmxGuest-mayDropNoted g
+      else do Virt-checksOf (Instr.far i); VmxGuest-mayDropNoted g; Delivery.enter call
+
+-- The last bit of the field stands for all higher numbers in EAX.
+unfoldable pub VmxGuest-exitIfListed : (g : VmxGuest) (field code : Nat) → Sem Unit
+VmxGuest-exitIfListed g field code = do
+  when (Bits.bit (Vmcs.get g.vmcs field) (min (Bits.toNat (← readGpr b32 rax)) 63))
+      (VmxGuest-exitWith code ExitReport-nothing)
+
+unfoldable pub VmxGuest-privilegedState : Sem Unit
+VmxGuest-privilegedState = do
+  let ts = (← regs).cr0.ts
+  nmIf (ts && ! (← showsIf exitBeforeDeviceFault ts))
+  requireCpl0
+
+unfoldable pub VmxGuest-supervisorState : (g : VmxGuest) (code : Nat) (a : Address) → Sem Unit
+VmxGuest-supervisorState g code a = VmxGuest-needing g VmxControl.enableXsaves do
+  when ((← readEdxEax) &&& (← regs).xss &&& Vmcs.get g.vmcs xssExiting != 0 # 64)
+      do requireXsave; VmxGuest-privilegedState; VmxGuest-exitWith code (← ExitReport-memory a)
+
+unfoldable pub VmxGuest-requireLoadiwkey : Sem Unit
+VmxGuest-requireLoadiwkey = do
+  r ← regs
+  udIf (! r.cr4.kl || ! r.cr4.osfxsr || r.cr0.em)
+  VmxGuest-privilegedState
+
+-- The top entries of PAE paging stay as they are.
+unfoldable pub VmxGuest-switchEptp : (g : VmxGuest) → Sem Unit
+VmxGuest-switchEptp g = do
+  c ← cpu
+  let k = Bits.zext 64 (← readGpr b32 rcx)
+  when (512 ≤ᵇ Bits.toNat k) (VmxGuest-exitWith VmxExit.vmfunc ExitReport-nothing)
+  pointer ← Virt-loadPhysical 64 (Bits.toNat (Vmcs.get g.vmcs eptpList) + 8 * Bits.toNat k)
+  Virt-checkLeases
+  let sameWalk = EptPointer-levels pointer == EptPointer-levels (Vmcs.get g.vmcs eptPointer)
+  when (! sameWalk || ! CpuModel-acceptsEptPointer c pointer)
+      (VmxGuest-exitWith VmxExit.vmfunc ExitReport-nothing)
+  let v = Vmcs.setAll g.vmcs (
+      (eptPointer, pointer)
+      ∷ (if VmxSupport.hasField c.vmx eptpIndex then [ (eptpIndex, k) ] else []))
+  old ← orStuck (Paging.space (Regs-paging (← regs)))
+  VmxGuest-setGuest (record g { vmcs = v })
+  let nested = (Vmcs-space v (← regs) (VmxSupport.eptVpid c.vmx)).nested
+  when (old.asid == 0 # 32) (Virt-changeTlb (TlbOp.flush TlbFlush.withoutVpids))
+  Virt-setVirt λ s. record s { space = record old { nested = nested } }
+  commit
+  Virt-adoptCached
+  unlessShown guestSwitchKeepsPrefetch discardPrefetch
+
+-- Only function 0 can be enabled.
+unfoldable pub VmxGuest-execVmfunc : (g : VmxGuest) → Sem Unit
+VmxGuest-execVmfunc g = do
+  let n = Bits.toNat (← readGpr b32 rax)
+  udIf (! Vmcs-has g.vmcs VmxControl.functions || 63 <ᵇ n)
+  if Vmcs-has g.vmcs (record { field = functionControls; bit = n })
+      then VmxGuest-switchEptp g
+      else VmxGuest-exitWith VmxExit.vmfunc ExitReport-nothing
+
+unfoldable pub VmxGuest-setShadowVmcs : (g : VmxGuest) (a : PAddr) (v : Vmcs) → Sem Unit
+VmxGuest-setShadowVmcs g a v = VmxGuest-setGuest (record g { root = VmxRoot-hold g.root a v })
+
+-- The manual does not say which VMCS notes the error.
+unfoldable pub VmxGuest-vmFailValid :
+    (g : VmxGuest) (a : PAddr) (shadow : Vmcs) (error : Nat) → Sem Unit
+VmxGuest-vmFailValid g a shadow error = do
+  let number = Bits.ofNat 64 error
+  if (← shows vmxOptionsReportFree)
+      then VmxGuest-setField g instructionError number
+      else VmxGuest-setShadowVmcs g a (Vmcs.set shadow instructionError number)
+  setOnlyFlag Flag.zf true
+
+-- Run `m` on the shadow VMCS, unless the bitmap asks for the exit. SDM 3C 28.1.3.
+unfoldable pub VmxGuest-shadowed :
+    (g : VmxGuest) (bitmap : Nat) (number : Gpr) (exit : Sem Unit) (m : PAddr → Vmcs → Sem Unit)
+    → Sem Unit
+VmxGuest-shadowed g bitmap number exit m = do
+  e ← readNative number
+  when (! Vmcs-has g.vmcs VmxControl.shadowing || e >>> 15 != 0 # 64) exit
+  when (← Virt-mapBit (Vmcs.get g.vmcs bitmap) (Bits.toNat e)) exit
+  requireCpl0
+  elim (Vmcs-shadowVmcs g.vmcs) [
+    | some a ↦ do m a (← VmxRoot-activated g.root a)
+    | none ↦ VmxRoot-vmFailInvalid
+  ]
+
+-- A processor with SEAM offers this control. SDM 3C 35.1.3.
+unfoldable pub VmxGuest-tdcall : Sem Unit
+VmxGuest-tdcall = do
+  when (! VmxSupport.allows (← cpu).vmx VmxControl.seamWidth) udUnlessHidden
+  requireCpl0
+  VmxGuest-exitWith VmxExit.tdcall ExitReport-nothing

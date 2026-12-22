@@ -1,0 +1,283 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! The program's allocator. Where it has no room, `Global` gives `Err`, and every other caller aborts.
+
+mod by_layout;
+pub mod program;
+mod unproved;
+
+pub use by_layout::{alloc, alloc_zeroed, dealloc, handle_alloc_error, realloc};
+pub use core::alloc::{AllocError, Allocator, GlobalAlloc, Layout, LayoutErr, LayoutError, thin};
+
+use core::marker::Owns;
+use core::ptr::NonNull;
+use crate::intrinsics;
+
+/// The allocator that the program picked, which any thread may use. A thread local whose destructor needs it says
+/// `uses(Global)`.
+#[derive(Clone, Copy)]
+#[uses(global::Held)]
+pub struct Global;
+
+unsafe impl Allocator for Global {
+    ghost heap = { λ _. specs.heap.the_heap };
+    ghost Extra = { specs.heap.Rest };
+
+    #[inline]
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let _ledger = &LEDGER;
+        take(size, align)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        let _ledger = &LEDGER;
+        unsafe { give_back(block, size, align) }
+    }
+
+    #[inline]
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let _ledger = &LEDGER;
+        take_zeroed(size, align)
+    }
+
+    #[inline]
+    unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let _ledger = &LEDGER;
+        unsafe { resize(block, size, new_size, align) }
+    }
+}
+
+#[inline(never)]
+pub fn out_of_memory() -> !
+    ensures { ⊥ }
+    spec { λ run. limited_to (λ _. runs_out_of_heap) this-clauses run }
+{
+    intrinsics::heap_overflow()
+}
+
+/// A count of values in memory. Memory runs out long before it overflows, but no contract says so.
+#[inline]
+pub fn sum(count: usize, more: usize) -> usize
+    ensures { result ≡ count + more }
+{
+    if more > !0 - count {
+        out_of_memory();
+    }
+    count + more
+}
+
+/// Room for `count` values.
+pub const fn allocate<#[may_dangle] T>(count: usize) -> NonNull<T>
+    ensures* { specs.fact (specs.IsSize count) }
+    ensures* { specs.fact (specs.IsSize (count * specs.size_of T-name)) }
+    ensures* { specs.rooms_at T-name result count }
+    ensures* { specs.allocation T-name result count }
+{
+    unsafe { intrinsics::retype(allocate_bytes(checked_size::<T>(count), intrinsics::align_of::<T>())) }
+}
+
+/// Room for `count` values, whose bytes are all 0.
+pub fn allocate_zeroed<T>(count: usize) -> NonNull<T>
+    ensures* { specs.fact (specs.IsSize count) }
+    ensures* { specs.fact (specs.IsSize (count * specs.size_of T-name)) }
+    ensures* { specs.zeroed.zeros_for T-name result count }
+    ensures* { specs.allocation T-name result count }
+{
+    unsafe { intrinsics::retype(allocate_zeros(checked_size::<T>(count), intrinsics::align_of::<T>())) }
+}
+
+/// The bytes that `count` values take. It aborts if there are too many.
+pub const fn checked_size<#[may_dangle] T>(count: usize) -> usize
+    ensures* { specs.fact (result ≡ count * specs.size_of T-name) }
+    ensures* { specs.fact (specs.IsSize count × specs.IsSize result) }
+{
+    if count > max_count::<T>() {
+        out_of_memory();
+    }
+    count * intrinsics::size_of::<T>()
+}
+
+/// The most values that a block may hold. That count and their total size fit an `isize`.
+#[inline]
+pub const fn max_count<#[may_dangle] T>() -> usize
+    ensures* { specs.fact (specs.IsSize result × specs.IsSize (result * specs.size_of T-name)) }
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    // The largest `isize`.
+    let max_size: usize = !0 >> 1;
+    let size = intrinsics::size_of::<T>();
+    if size == 0 { max_size } else { max_size / size }
+}
+
+pub unsafe fn deallocate<#[may_dangle] T>(start: NonNull<T>, count: usize)
+    requires* { specs.rooms_at T-name start count }
+    requires* { specs.allocation T-name start count }
+{
+    let size = count * intrinsics::size_of::<T>();
+    unsafe { deallocate_bytes(intrinsics::retype(start), size, intrinsics::align_of::<T>()) }
+}
+
+/// The front end's reference keeps a promoted borrow's value in one of these.
+#[lang = "allocate"]
+pub fn allocate_one<T>() -> NonNull<T>
+    ensures* { specs.room_at T-name result }
+    ensures* { specs.allocation T-name result 1 }
+{
+    let start = allocate_bytes(intrinsics::size_of::<T>(), intrinsics::align_of::<T>());
+    unsafe { intrinsics::retype(start) }
+}
+
+pub unsafe fn deallocate_one<#[may_dangle] T>(start: NonNull<T>)
+    requires* { specs.room_at T-name start }
+    requires* { specs.allocation T-name start 1 }
+{
+    let block = unsafe { intrinsics::retype(start) };
+    unsafe { deallocate_bytes(block, intrinsics::size_of::<T>(), intrinsics::align_of::<T>()) }
+}
+
+/// It aborts if there is no memory.
+#[inline]
+pub const fn allocate_bytes(size: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align }
+    ensures* { specs.bytes_at result size }
+    ensures* { specs.block result size align }
+{
+    let _ledger = &LEDGER;
+    match take(size, align) {
+        Ok(block) => block,
+        Err(_) => out_of_memory(),
+    }
+}
+
+/// It gives null if there is no memory.
+#[inline]
+pub fn try_allocate_bytes<level l>(size: usize, align: usize) -> *mut u8
+    logic l
+    requires { specs.IsAlignment align }
+    ensures* {
+        specs.layouts.unless_null result (specs.layouts.block_of {l} specs.bytes_at result (specs.layout.shape size align))
+    }
+{
+    let _ledger = &LEDGER;
+    match take(size, align) {
+        Ok(block) => block,
+        Err(_) => 0 as *mut u8,
+    }
+}
+
+/// If it gives null, the old block is still there.
+pub(crate) unsafe fn try_reallocate_bytes(
+    block: *mut u8,
+    size: usize,
+    new_size: usize,
+    align: usize,
+) -> *mut u8
+    ghost prefix: { specs.allocator.Prefix }
+    requires { specs.IsAlignment align × prefix.size ≤ new_size }
+    requires* { specs.layouts.resizable prefix block (specs.layout.shape size align) }
+    ensures* {
+        specs.layouts.if_null result (specs.layouts.block_with prefix block (specs.layout.shape size align))
+            (specs.layouts.block_with prefix result (specs.layout.shape new_size align))
+    }
+{
+    let _ledger = &LEDGER;
+    match unsafe { resize(block, size, new_size, align) } {
+        Ok(block) => block,
+        Err(_) => 0 as *mut u8,
+    }
+}
+
+#[inline]
+fn allocate_zeros(size: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align }
+    ensures* { specs.zeroed.zeros_at result size }
+    ensures* { specs.block result size align }
+{
+    let _ledger = &LEDGER;
+    match take_zeroed(size, align) {
+        Ok(block) => block,
+        Err(_) => out_of_memory(),
+    }
+}
+
+#[inline]
+pub unsafe fn deallocate_bytes(block: *mut u8, size: usize, align: usize)
+    requires* { specs.bytes_at block size }
+    requires* { specs.block block size align }
+{
+    let _ledger = &LEDGER;
+    unsafe { give_back(block, size, align) }
+}
+
+/// An empty block needs no allocator, so a constant can have one.
+#[inline]
+const fn take<level l>(size: usize, align: usize) -> Result<*mut u8, AllocError>
+    logic l
+    requires { specs.IsAlignment align }
+    ensures* { specs.allocator.if_ok result-mir (specs.heap.taken {l} specs.bytes_at size align) }
+{
+    if size == 0 {
+        return Ok(intrinsics::with_addr(0 as *const u8, align));
+    }
+    global::allocate(size, align)
+}
+
+#[inline]
+fn take_zeroed<level l>(size: usize, align: usize) -> Result<*mut u8, AllocError>
+    logic l
+    requires { specs.IsAlignment align }
+    ensures* { specs.allocator.if_ok result-mir (specs.heap.taken {l} specs.zeroed.zeros_at size align) }
+{
+    if size == 0 {
+        return Ok(intrinsics::with_addr(0 as *const u8, align));
+    }
+    global::allocate_zeroed(size, align)
+}
+
+#[inline]
+unsafe fn give_back(block: *mut u8, size: usize, align: usize)
+    requires* { specs.bytes_at block size }
+    requires* { specs.heap.backing block size align }
+{
+    if size == 0 {
+        return;
+    }
+    unsafe { global::deallocate(block, size, align) }
+}
+
+#[inline]
+unsafe fn resize<level l>(block: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError>
+    logic l
+    ghost prefix: { specs.allocator.Prefix }
+    requires { specs.IsAlignment align × prefix.size ≤ new_size }
+    requires* { specs.allocator.starts_with block size prefix }
+    requires* { specs.heap.backing block size align }
+    ensures* {
+        specs.allocator.if_ok result-mir
+            (specs.heap.taken {l} (λ p n. specs.allocator.starts_with p n prefix) new_size align)
+    }
+    ensures* {
+        specs.allocator.if_err result-mir
+            [ specs.allocator.starts_with block size prefix, specs.heap.backing block size align ]
+    }
+{
+    if size == 0 {
+        return take(new_size, align);
+    }
+    unsafe { global::reallocate(block, size, new_size, align) }
+}
+
+/// No code reads this. Proofs file the record of live blocks under its address, and reach that by naming it.
+struct Ledger(u8);
+
+unsafe impl Owns for Ledger {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.heap.ledger };
+}
+
+unsafe impl Sync for Ledger {}
+
+static LEDGER: Ledger = Ledger(0);

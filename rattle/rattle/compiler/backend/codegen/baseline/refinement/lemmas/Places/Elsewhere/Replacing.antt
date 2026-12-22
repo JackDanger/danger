@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A store of a value that the code builds where it goes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, effective, load, wrap
+from Rattle.x64_refinement.specs.Convention use type_of
+from Rattle.x64_refinement.specs.Instructions use Address
+from Rattle.x64_refinement.specs.Internal.Codegen use IsReadable
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, home, home_size
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, Shared, along, assuming, at_fault,
+    can_read_of_write, no_reserves, passed, readable_is_low, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Invariant use IsOwn, IsScratch, Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    effective-home, home_is_own, home_represents, place_is_own
+from Rattle.x64_refinement.specs.Lemmas.Places.Accesses use after_store, is_not_mirs
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use digits_of_load
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Placed use IsBuilt
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Sites use
+    HasWord, IsBuilding, Site, meanwhile, shared_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use EncodesLike
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use nans_are_unused
+from Rattle.x64_refinement.specs.Lemmas.Places.Loads use choosing_nans
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use bind_cases, with_layout-found
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use size_of_layout
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout, value_size
+from RattleDenotation.Context use Action, as_pointer, concrete, performs, with_layout
+from RattleDenotation.Denotation use choose_nans, run_action
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+use RattleLanguage.MemoryOp
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Value use Pointer, Value, has_nan, ptr, unit
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use fault-bind
+from RattleTrees.Tree use ◌>>=◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) (from to : ℕ) (before : Shared) (s : Core) (value : Value)
+    (guess : ℕ → ℕ) where
+  abbrev size : ℕ
+  size = value_size (the_declarations this) value
+
+  -- The code builds the value at any site that begins with the bytes as they are.
+  abbrev pub Builds : (word : Address) → Type 0
+  Builds word =
+      (tree : Computation) (h : Heap) (site : Site h scope locals)
+      → HasWord site scope.bottom word
+      → (site.first ≡ s.bytes)
+        × (size ≤ site.size)
+        × Advances this before (shared_at site scope.bottom)
+      → IsBuilding site scope.bottom (kept s)
+      → ((t : Core)
+          → IsBuilding site scope.bottom (kept t)
+          → IsBuilt at aim tree site scope.bottom value guess t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+
+  abbrev pub store_through : (pointer : Option Value) → Ty → (nans : ℕ) → Option Action
+  store_through pointer ty nans = bind (bind pointer as_pointer) λ address.
+      bind (concrete (the_context this) ty) λ own. with_layout (the_context this) own λ layout.
+        bind (layout.encode nans value) λ bytes.
+          performs (on_memory (MemoryOp.store address layout.size layout.align bytes))
+            λ _. some unit
+
+  mod _ (pointer : Local) (is_readable : IsReadable this.plan pointer)
+      (builds : Builds (home this.plan pointer)) (is_positive : 0 < size)
+      (next : Value → Computation)
+      (rest : (after : Heap) (t : Core)
+        → Ready scope scope.bottom locals after.shared (kept t)
+        → At aim (next unit) after to t) where
+    run_stored : (h : Heap) (address : Pointer) (align : ℕ) (encoded : Bytes)
+        → before ≡ h.shared
+        → Ready scope scope.bottom locals h.shared (kept s)
+        → locals pointer ≡ some (ptr address)
+        → ((memory : _) (actual : ℕ → ℕ) (layout : Layout)
+            → layout_of (the_declarations this) (type_of value) ≡ some layout
+            → EncodesLike (DescribedIn this h.shared.tables) memory layout value guess actual
+            → (i : ℕ) → i < size
+            → Encodes (DescribedIn this h.shared.tables) memory (encoded i) (actual i))
+        → At aim
+            (run_action
+                (performs (on_memory (MemoryOp.store address size align encoded)) λ _. some unit)
+              >>= next)
+            h from s
+    run_stored h address align encoded is_now ready has_pointer stands =
+        assuming {aim = aim} {h = h} {s = s} λ well_formed _.
+          let (is_word, is_address, is_public) =
+            home_represents h s ready pointer (ptr address) is_readable has_pointer in
+          after_store h s ready.frame well_formed address is_public size align next encoded
+            λ memory touched stored.
+              let after : Heap = record h {
+                shared.memory = memory;
+                touched = touched;
+                reserves = no_reserves;
+              } in
+              let ghost =
+                meanwhile h s ready.frame well_formed address is_public size align encoded memory
+                  touched stored is_positive in
+              let start = wrap address.address in
+              assuming {aim = aim} {h = after} {s = s} λ later _.
+                let is_apart : (a : ℕ)
+                    → IsOwn scope a ⊎ IsScratch scope a
+                    → (a < start) ⊎ (start + size ≤ a) =
+                  λ a is_ours.
+                    grind_qf only (is_not_mirs ready.frame well_formed stored.are_mirs a is_ours) in
+                let site : Site after scope locals = record {
+                  memory = ghost.hidden;
+                  start = start;
+                  size = size;
+                  first = s.bytes;
+                  frame = ghost.agrees;
+                  is_hidden = stored.keeps_private;
+                  avoids_scratch = λ a is_scratch. is_apart a (inr is_scratch);
+                  avoids_locals = λ local _ a _ inside.
+                      is_apart a (inl (place_is_own ready.frame local a inside));
+                  can_write = stored.can_write;
+                  is_low = omega only (
+                      readable_is_low this after later start size
+                        (can_read_of_write this after later start size stored.can_write)
+                        is_positive);
+                } in
+                builds _ after site
+                  (record {
+                    address = effective (home this.plan pointer) s;
+                    is_at = λ t has_rbp.
+                        effective-home scope pointer t has_rbp
+                        ∙ sym (effective-home scope pointer s ready.has_rbp);
+                    is_own = λ a inside.
+                        let is_own =
+                          home_is_own scope pointer s ready.has_rbp (ap home_size is_readable.0) a
+                            inside.0 inside.1 in
+                        (is_own, is_apart a (inl is_own));
+                    has_start = omega only (is_word, is_address);
+                  })
+                  (refl, omega only, rw is_now ghost.advances)
+                  (record {
+                    differ = λ _. inl refl;
+                    ready = record {
+                      frame = ghost.agrees s.bytes λ _. inl refl;
+                      has_rsp = ready.has_rsp;
+                      has_rbp = ready.has_rbp;
+                      keeps_others = ready.keeps_others;
+                    };
+                  })
+                  λ t now built. rest after t (record {
+                    frame =
+                        stored.catches_up t.bytes
+                          (λ i inside. ghost.encoded_before _ _ (
+                            stands ghost.hidden _ built.layout built.has_layout built.encodes i
+                              inside))
+                          now.differ;
+                    has_rsp = now.ready.has_rsp;
+                    has_rbp = now.ready.has_rbp;
+                    keeps_others = now.ready.keeps_others;
+                  })
+
+    pub run_replace : (ty : Ty) (shape : ShapeId) (h : Heap)
+        → before ≡ h.shared
+        → this.plan.shapes.shape ty ≡ some shape
+        → ((i : ℕ) → guess i < 256)
+        → Ready scope scope.bottom locals h.shared (kept s)
+        → At aim
+            (choose_nans (some value) >>= λ nans.
+              run_action (store_through (locals pointer) ty nans) >>= next)
+            h from s
+    run_replace ty shape h is_now has_shape are_bytes ready =
+        let after = passed h in
+        let Goes : Option Action → Type 0 =
+          λ action. At aim (run_action action >>= next) after from s in
+        let if_fault : Goes none = along (fault-bind next) at_fault in
+        let (own, is_own, describes) = this.has_shapes.shape ty shape has_shape in
+        let (layout, has_layout, _, _) = this.has_shapes.layout shape own describes in
+        let wanted = load size 0 guess in
+        choosing_nans (some value) wanted _ λ nans is_wanted.
+          bind_cases Goes if_fault (bind (locals pointer) as_pointer) _ λ address has_address.
+            rw (is_own, with_layout-found (the_context this) own layout _ has_layout)
+              (bind_cases Goes if_fault (layout.encode nans value) _ λ encoded encodes.
+                let (found, has_found, same_size, agrees, _) =
+                  own_layout (the_declarations this) own layout nans value encoded has_layout
+                    encodes in
+                let has_size : layout.size ≡ size = sym (
+                  size_of_layout (the_declarations this) (type_of value) found has_found
+                  ∙ same_size) in
+                let either : layout.encode wanted value ≡ layout.encode nans value =
+                  by_test (has_nan value)
+                    (λ has_some. ap (λ n. layout.encode n value) (is_wanted has_some))
+                    λ has_none.
+                      nans_are_unused (the_declarations this) this.host.is_linked.is_for_x86 own
+                        layout wanted value has_layout has_none
+                      ∙ sym (
+                          nans_are_unused (the_declarations this) this.host.is_linked.is_for_x86 own
+                            layout nans value has_layout has_none) in
+                rw has_size (
+                  run_stored after address layout.align encoded is_now ready
+                    (points_at (locals pointer) address has_address)
+                    λ memory actual built is_built encodes_like i inside.
+                      let same : built ≡ found = cc only (is_built, has_found) in
+                      let is_size : built.size ≡ size =
+                        ap (λ (it : Layout). it.size) same ∙ same_size ∙ has_size in
+                      let (bytes, gives, each) =
+                        encodes_like wanted
+                          (rw is_size (digits_of_load size guess λ j _. are_bytes j)) in
+                      let are_encoded : bytes ≡ encoded = cc only (
+                        sym gives
+                        ∙ ap (λ (it : Layout). it.encode wanted value) same
+                        ∙ agrees wanted
+                        ∙ either
+                        ∙ encodes) in
+                      rw (← are_encoded) (each i (omega only (inside, is_size)))))
+      where
+        points_at : (found : Option Value) (address : Pointer)
+            → bind found as_pointer ≡ some address
+            → found ≡ some (ptr address)
+        points_at (some (ptr _)) _ same = cc only same
+        points_at _ _ never = absurd (cc only never)

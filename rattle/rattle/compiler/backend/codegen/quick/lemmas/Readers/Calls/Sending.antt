@@ -1,0 +1,324 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations of a call are written in one go.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Calls use ops_from, result_key, wanted, word_in
+from Rattle.flat.specs.Internal.Data use IsWord
+from Rattle.flat.specs.Internal.Fine use AreFine, HasWords, IsIdle, IsSide, not_sending
+from Rattle.flat.specs.Internal.Invoking use
+    AreInSlots, AreNumbered, IsComing, IsSent, MayGo, action_for, answer_for, front_for, kind_of,
+    place_op, pointer_of, results_for, symbol_of, symbols_for
+from Rattle.flat.specs.Internal.Lines use Pushed, coming_in, going_out
+from Rattle.flat.specs.Internal.Shape use Keys, one_more
+from Rattle.flat.specs.Lemmas.Fine.Adding use any_side, may_follow, words_may_follow
+from Rattle.flat.specs.Lemmas.Fine.Words use
+    need_not_receive, receives_word, sends_all, sends_word, words_push
+from Rattle.flat.specs.Lemmas.Readers.Calls.Incoming use pushed_side
+from Rattle.flat.specs.Lemmas.Readers.Calls.Registers use
+    all_come, all_follow, all_plain, all_results, is_key, op_at_index
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Pushing use
+    ArePlain, MayAllFollow, are_at-append, last_side, may_all_follow-append, with_ops, writes_pushed
+from Rattle.flat.specs.Open use IsStart, count
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, calls-Callee as Callees, calls-Callee as Written-Callee,
+    data-Lowerer as Lowerer
+from Rattle.flat_ir.specs.Program use Program, has_right_sides, is_among, is_valid, nothing
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Reading.Keys use slot_key
+from Rattle.flat_rules.specs.Reading.Lines use AreAll, AreResults, action_of
+from Rattle.x64_backend.types use signature-Passing as Passing
+from Rattle.x64_refinement.specs.Convention use Taken, next_slot, none_taken, take_next
+from RattleLists.Cases use by_test
+from RattleLists.Elements use at_end, or_is
+from native.Bool use eqb, leb, ltb
+from native.List use length, length-append, take
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## No key goes twice
+
+abbrev taken_keys : Taken → Keys
+taken_keys taken = record {
+  is_begun = true;
+  has = λ key.
+      eqb key 10
+      || eqb key 11
+      || is_among (take taken.words [ 7, 6, 2, 1, 8, 9 ]) key
+      || leb 16 key && ltb key (16 + min taken.floats 8)
+      || leb 32 key && ltb key (32 + taken.stack);
+}
+
+takes_key : (is_float : Bool) (taken : Taken)
+    → let key = slot_key (next_slot (wanted is_float) taken) in
+      let later = taken_keys (take_next (wanted is_float) taken) in
+      ((taken_keys taken).has key ≡ false)
+      × (later.has key ≡ true)
+      × ((other : ℕ) → (taken_keys taken).has other ≡ true → later.has other ≡ true)
+takes_key _ record { words = zero; .. } = grind_qf only
+takes_key _ record { words = suc zero; .. } = grind_qf only
+takes_key _ record { words = suc (suc zero); .. } = grind_qf only
+takes_key _ record { words = suc (suc (suc zero)); .. } = grind_qf only
+takes_key _ record { words = suc (suc (suc (suc zero))); .. } = grind_qf only
+takes_key _ record { words = suc (suc (suc (suc (suc zero)))); .. } = grind_qf only
+takes_key _ record { words = suc (suc (suc (suc (suc (suc zero))))); .. } = grind_qf only
+takes_key _ _ = grind_qf only
+
+sends_in_slots : (b : Builder) (ops : List Op) (before after : Taken) (keys : Keys)
+    → AreAll Kind.Outgoing ops × AreInSlots before ops after
+    → ((key : ℕ) → keys.has key ≡ true → (taken_keys before).has key ≡ true)
+    → HasWords b false keys
+    → (last : Keys) × HasWords (with_ops b ops) false last
+sends_in_slots b [] _ _ keys _ _ words = (keys, rw (append-nil b.ops) words)
+sends_in_slots b (first ∷ rest) before after keys ((kind, kinds), (is_float, key, more)) among
+      words =
+    let (is_new, is_noted, stays) = takes_key is_float before in
+    let later = taken_keys (take_next (wanted is_float) before) in
+    let (last, has) =
+      sends_in_slots (with_ops b [ first ]) rest _ after later (kinds, more) (λ _ has. has)
+        (words_push b (with_ops b [ first ]) first false false keys later refl words
+          (λ never. absurd (cc only (kind, never)), λ never. absurd (cc only never))
+          (one_more (kind, refl)
+            (rw key (grind_qf only (is_new, among (slot_key (next_slot (wanted is_float) before)))),
+              rw key is_noted)
+            λ other was. stays other (among other was))) in
+    (last, rw (append_assoc b.ops [ first ] rest) at has)
+
+all_both : (front back : List Op)
+    → AreAll Kind.Outgoing front
+    → AreAll Kind.Outgoing back
+    → AreAll Kind.Outgoing (front ++ back)
+all_both [] _ _ late = late
+all_both (_ ∷ rest) back (kind, kinds) late = (kind, all_both rest back kinds late)
+
+may_all_go : (l : Lowerer) (ops : List Op)
+    → MayGo l l ops
+    → AreAll Kind.Outgoing ops × ArePlain ops × MayAllFollow l.b ops
+may_all_go _ [] _ = (tt, refl, tt)
+may_all_go l (first ∷ rest) may =
+    let (kind, follows) = may first (inl refl) in
+    let (kinds, plain, more) = may_all_go l rest λ op listed. may op (inr listed) in
+    ((kind, kinds), rw kind plain, (follows, more))
+
+front_goes : (b : Builder)
+    → AreFine b
+    → (way : Passing) (place pointer : ℕ) → (way ≡ Passing.Address → IsSide b false place)
+    → IsSide b false pointer
+    → let front = front_for way place pointer in
+      AreAll Kind.Outgoing front
+      × ArePlain front
+      × MayAllFollow b front
+      × (IsIdle b
+          → (keys : Keys) × HasWords (with_ops b front) false keys
+            × ((key : ℕ) → keys.has key ≡ true → (taken_keys none_taken).has key ≡ true))
+front_goes b fine way place pointer is_place is_pointer =
+    let any = (any_side b fine false).is_there in
+    let one =
+      λ (register value : ℕ) (is_one : (register ≡ 10) ⊎ (register ≡ 11))
+          (side : IsSide b false value).
+        may_follow b (going_out register value) (side.is_there, any, any)
+          (grind_qf only is_one, grind_qf only (is_one, side.side), refl) refl in
+    let r10 = going_out 10 pointer in
+    let r11 = going_out 11 place in
+    by_test (eqb pointer 0)
+      (λ none. rw none (
+        by_address way
+          (λ is. rw is ((refl, tt), refl, (one 11 place (inr refl) (is_place is), tt),
+            λ idle. (_, sends_word b (with_ops b [ r11 ]) r11 false _ refl (refl, refl) idle,
+              λ _ has. grind_qf only has)))
+          λ empty. rw empty (tt, refl, tt,
+            λ idle. (not_sending, rw (append-nil b.ops) idle, λ _ never. absurd (cc only never)))))
+      λ other. rw other (
+        by_address way
+          (λ is. rw is ((refl, (refl, tt)), refl,
+            (one 11 place (inr refl) (is_place is), (one 10 pointer (inl refl) is_pointer, tt)),
+            λ idle. (_,
+              sends_word (with_ops b [ r11 ]) (with_ops b [ r11, r10 ]) r10 false _
+                (sym (append_assoc b.ops [ r11 ] [ r10 ])) (refl, refl)
+                (sends_word b (with_ops b [ r11 ]) r11 false _ refl (refl, refl) idle),
+              λ _ has. grind_qf only has)))
+          λ empty. rw empty ((refl, tt), refl, (one 10 pointer (inl refl) is_pointer, tt),
+            λ idle. (_, sends_word b (with_ops b [ r10 ]) r10 false _ refl (refl, refl) idle,
+              λ _ has. grind_qf only has)))
+  where
+    by_address : {Goal : Type 0} (own : Passing)
+        → (own ≡ Passing.Address → Goal)
+        → (place_op own place ≡ [] → Goal)
+        → Goal
+    by_address Passing.Address is _ = is refl
+    by_address _ _ other = other refl
+
+results_may_follow : (b : Builder) → AreFine b → (way : Passing) → MayAllFollow b (results_for way)
+results_may_follow b fine way =
+    let any = (any_side b fine false).is_there in
+    let one =
+      λ (register class : ℕ)
+          (fits : (is_valid (coming_in register class) ≡ true)
+            × (has_right_sides (program_of b) (coming_in register class) ≡ true)).
+        may_follow b (coming_in register class) (any, any, any) (fits.0, fits.1, refl) refl in
+    elim way as (λ own. MayAllFollow b (results_for own)) [
+      | Passing.Float ↦ (one 16 16 (refl, refl), tt)
+      | Passing.Word ↦ (one 0 8 (refl, refl), tt)
+      | Passing.TwoWords ↦ (one 0 8 (refl, refl), (one 2 8 (refl, refl), tt))
+      | Passing.ManyWords how_many ↦ all_follow word_in b 0 how_many λ index _.
+          let key = is_key index in
+          one (result_key index) 8 (grind_qf only key.among, rw key.is_general.2)
+      | _ ↦ tt
+    ]
+
+plain_both : (front back : List Op) → ArePlain front → ArePlain back → ArePlain (front ++ back)
+plain_both [] _ _ late = late
+plain_both (_ ∷ rest) back early late =
+    grind_qf only (early, plain_both rest back (grind_qf only early) late)
+
+results_are_plain : (way : Passing) → ArePlain (results_for way)
+results_are_plain Passing.Float = refl
+results_are_plain (Passing.ManyWords how_many) = all_plain word_in (λ _. refl) 0 how_many
+results_are_plain _ = refl
+
+results_come : (b : Builder) (way : Passing)
+    → HasWords b true not_sending
+    → IsIdle (with_ops b (results_for way))
+results_come b Passing.Float words =
+    need_not_receive (with_ops b [ coming_in 16 16 ]) true _
+      (receives_word b (with_ops b [ coming_in 16 16 ]) (coming_in 16 16) refl refl words)
+results_come b Passing.Word words =
+    need_not_receive (with_ops b [ coming_in 0 8 ]) true _
+      (receives_word b (with_ops b [ coming_in 0 8 ]) (coming_in 0 8) refl refl words)
+results_come b Passing.TwoWords words =
+    let (low, high) : Op × Op = (coming_in 0 8, coming_in 2 8) in
+    need_not_receive (with_ops b [ low, high ]) true _ (
+      receives_word (with_ops b [ low ]) (with_ops b [ low, high ]) high
+        (sym (append_assoc b.ops [ low ] [ high ])) refl
+        (receives_word b (with_ops b [ low ]) low refl refl words))
+results_come b (Passing.ManyWords how_many) words =
+    need_not_receive (with_ops b (ops_from word_in 0 how_many)) true _ (all_come b 0 how_many words)
+results_come b _ words = rw (append-nil b.ops) (need_not_receive b true _ words)
+
+results_are_there : (l : Lowerer) (front : List Op) (way : Passing) (place result : ℕ)
+    → (result < 2 ^ 32) × AreNumbered way result
+    → l.b.ops ≡ front ++ results_for way
+    → result ≡ answer_for way (length front) place
+    → IsComing l way result
+results_are_there l front Passing.Float _ result small pushed is_it =
+    (small.0, last_side l.b front _ result true pushed is_it (refl, refl))
+results_are_there l front Passing.Word _ result small pushed is_it =
+    (small.0, last_side l.b front _ result false pushed is_it (refl, refl))
+results_are_there l front Passing.TwoWords _ result small pushed is_it =
+    let side = pushed_side l.b front _ pushed refl in
+    (small.1, side 0 result _ false (refl, omega only is_it) (refl, refl),
+      side 1 (result + 1) _ false (refl, omega only is_it) (refl, refl))
+results_are_there l front (Passing.ManyWords how_many) _ result small pushed is_it = (small.1,
+    λ index inside.
+      pushed_side l.b front _ pushed (all_plain word_in (λ _. refl) 0 how_many) index
+        (result + index) _ false (op_at_index word_in 0 how_many index inside, omega only is_it)
+        (refl, refl))
+results_are_there _ _ _ _ _ _ _ _ = tt
+
+are_results : (way : Passing) → AreResults (results_for way)
+are_results Passing.Float = (refl, (refl, tt))
+are_results Passing.Word = (refl, (refl, tt))
+are_results Passing.TwoWords = (refl, (refl, (refl, (refl, tt))))
+are_results (Passing.ManyWords how_many) = all_results 0 how_many
+are_results _ = tt
+
+has_action : (whole : Program) (l : Lowerer) (callee : Written-Callee)
+    → IsStart (l.b.symbols ++ symbols_for callee) whole.symbols
+    → action_of whole
+        (record nothing { kind = Kind.Call; x = kind_of callee; c = symbol_of l callee })
+      ≡ action_for callee
+has_action whole l (Callees.Function _ _) named =
+    rw (or_is whole.symbols _ _ (named _ _ (at_end l.b.symbols _)))
+has_action _ _ _ _ = refl
+
+pub is_sent : (old new : Lowerer) (callee : Written-Callee) (way : Passing) (place result : ℕ)
+    → let call : Op = record nothing {
+      kind = Kind.Call;
+      x = kind_of callee;
+      c = symbol_of old callee;
+    } in
+      let outgoing = front_for way place (pointer_of callee) ++ old.outgoing in
+      Pushed old new (outgoing ++ [ call ] ++ results_for way) (symbols_for callee)
+      → result ≡ answer_for way (count old.b + length outgoing + 1) place
+      → symbol_of old callee < 2 ^ 32
+      → (result < 2 ^ 32) × AreNumbered way result
+      → AreFine old.b
+      → (way ≡ Passing.Address → IsWord old place) × IsWord old (pointer_of callee)
+      → MayGo old old old.outgoing × ((taken : Taken) × AreInSlots none_taken old.outgoing taken)
+      → IsSent old new callee way place result
+is_sent old new callee way place result pushed is_answer short small fine (is_place, is_pointer)
+      (may_go, (taken, in_slots)) =
+    let call : Op = record nothing {
+      kind = Kind.Call;
+      x = kind_of callee;
+      c = symbol_of old callee;
+    } in
+    let front = front_for way place (pointer_of callee) in
+    let outgoing = front ++ old.outgoing in
+    let incoming = results_for way in
+    let (staged_kinds, staged_plain, staged_may) = may_all_go old old.outgoing may_go in
+    let (front_kinds, front_plain, front_may, front_words) =
+      front_goes old.b fine way place (pointer_of callee) is_place is_pointer in
+    let kinds = all_both front old.outgoing front_kinds staged_kinds in
+    let any = any_side old.b fine false in
+    let ends : count new.b ≡ suc (count old.b + length outgoing) + length incoming = rw pushed.is (
+      omega only (length-append old.b.ops (outgoing ++ [ call ] ++ incoming),
+        length-append (outgoing ++ [ call ]) incoming, length-append outgoing [ call ])) in
+    record {
+      keeps = rw pushed.is;
+      call = call;
+      ends = ends;
+      answer = is_answer ∙ ap (λ at. answer_for way at place) (omega only ends);
+      are_there =
+          results_are_there new (old.b.ops ++ (outgoing ++ [ call ])) way place result small
+            (rw (pushed.is, append_assoc old.b.ops (outgoing ++ [ call ]) incoming))
+            (is_answer
+              ∙ ap (λ at. answer_for way at place)
+                  (omega only (length-append old.b.ops (outgoing ++ [ call ]),
+                    length-append outgoing [ call ])));
+      writes =
+          writes_pushed _ _ pushed
+            (plain_both (outgoing ++ [ call ]) incoming
+                (plain_both outgoing [ call ]
+                  (plain_both front old.outgoing front_plain staged_plain) refl)
+                (results_are_plain way),
+              λ _.
+                may_all_follow-append old.b (outgoing ++ [ call ]) incoming
+                  (may_all_follow-append old.b outgoing [ call ]
+                    (may_all_follow-append old.b front old.outgoing front_may staged_may)
+                    (words_may_follow old.b call fine (any, any) (grind_qf only short, omega only)
+                        refl,
+                      tt))
+                  (results_may_follow old.b fine way))
+            (λ idle.
+              let (keys, words, among) = front_words idle in
+              let (last, sent) =
+                sends_in_slots (with_ops old.b front) old.outgoing none_taken taken keys
+                  (staged_kinds, in_slots) among words in
+              let before = with_ops old.b outgoing in
+              rw (append_assoc old.b.ops (outgoing ++ [ call ]) incoming) at (
+                results_come (with_ops old.b (outgoing ++ [ call ])) way (
+                  sends_all before (with_ops old.b (outgoing ++ [ call ])) call false true last
+                    (sym (append_assoc old.b.ops outgoing [ call ])) (inl refl, λ _. refl)
+                    (rw (append_assoc old.b.ops front old.outgoing) at sent))))
+            λ it are_at named.
+              let (before, come_in) =
+                are_at-append it.program _ (outgoing ++ [ call ]) incoming are_at in
+              let (go_out, (calls, _)) = are_at-append it.program _ outgoing [ call ] before in
+              let after : count old.b + length (outgoing ++ [ call ])
+                  ≡ suc (count old.b + length outgoing) =
+                omega only (length-append outgoing [ call ]) in
+              record {
+                holds =
+                    (record {
+                      go_out = (go_out, kinds);
+                      calls = (calls, refl, grind_qf only);
+                      come_in = (rw after at come_in, are_results way);
+                    },
+                      has_action it.program old callee named);
+              };
+    }

@@ -1,0 +1,341 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes that chunks stand for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use stored
+from Rattle.object.types use contents-Pointer as Pointer, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use entries_at
+from Rattle.runtime_theory.specs.Lemmas.Start use filled_in
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all, is_some, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleMini.Chunks use
+    Chunk, Piece, bytes_in, copies, insert, is_zero, lay, literal, pointer, pointers_in, repeated,
+    size_of, sorted, total, zeros
+from RattleMini.Item use Item, Places
+from RattleMini.Symbols use symbol_at
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub total-append : (a b : List Chunk) → total (a ++ b) ≡ total a + total b
+total-append [] _ = omega
+total-append (first ∷ rest) b = omega only (total-append rest b)
+
+pub total-copies :
+    (count : ℕ) (chunks : List Chunk) → total (copies count chunks) ≡ count * total chunks
+total-copies zero _ = omega
+total-copies (suc count) chunks =
+    omega only (total-append chunks (copies count chunks), total-copies count chunks)
+
+pub total-repeated :
+    (count : ℕ) (chunks : List Chunk) → total (repeated count chunks) ≡ count * total chunks
+total-repeated count chunks =
+    by_test (all is_zero chunks) (λ are. rw are omega)
+      λ are_not. rw are_not (total-copies count chunks)
+
+abbrev pub IsAmong : Piece → List Piece → Type 0
+IsAmong _ [] = ⊥
+IsAmong it (first ∷ rest) = (it ≡ first) ⊎ IsAmong it rest
+
+inserted : (it new : Piece) (pieces : List Piece)
+    → (it ≡ new) ⊎ IsAmong it pieces
+    → IsAmong it (insert new pieces)
+inserted _ _ [] found = found
+inserted it new (first ∷ rest) found =
+    by_test (leb new.0 first.0) (λ before. rw before found)
+      λ after. rw after (elim found [
+        | inl same ↦ inr (inserted it new rest (inl same))
+        | inr (inl same) ↦ inl same
+        | inr (inr later) ↦ inr (inserted it new rest (inr later))
+      ])
+
+pub stays_among : (it : Piece) (pieces : List Piece)
+    → 0 < total it.1
+    → IsAmong it pieces
+    → IsAmong it (sorted pieces)
+stays_among _ [] _ never = never
+stays_among it (first ∷ rest) has_bytes found =
+    by_test (eqb (total first.1) 0)
+      (λ is_empty. rw is_empty (elim found [
+        | inl same ↦
+            absurd (grind_qf only (is_empty, has_bytes, ap (λ (p : Piece). total p.1) same))
+        | inr later ↦ stays_among it rest has_bytes later
+      ]))
+      λ is_not. rw is_not (
+        inserted it first (sorted rest) (elim found [
+          | inl same ↦ inl same
+          | inr later ↦ inr (stays_among it rest has_bytes later)
+        ]))
+
+pub among_front : (it : Piece) (a b : List Piece) → IsAmong it a → IsAmong it (a ++ b)
+among_front _ [] _ never = absurd never
+among_front _ (_ ∷ _) _ (inl same) = inl same
+among_front it (_ ∷ rest) b (inr later) = inr (among_front it rest b later)
+
+pub among_back : (it : Piece) (a b : List Piece) → IsAmong it b → IsAmong it (a ++ b)
+among_back _ [] _ found = found
+among_back it (_ ∷ rest) b found = inr (among_back it rest b found)
+
+zeros_listed : (bytes : List ℕ) (i : ℕ) → all (eqb 0) bytes ≡ true → get_or bytes i 0 ≡ 0
+zeros_listed [] _ _ = refl
+zeros_listed (_ ∷ _) zero are = grind_qf only are
+zeros_listed (_ ∷ rest) (suc i) are = zeros_listed rest i (grind_qf only are)
+
+pub length-repeat : (count n : ℕ) → length (repeat count n) ≡ count
+length-repeat zero _ = refl
+length-repeat (suc count) n = ap suc (length-repeat count n)
+
+get_or-repeat : (count i : ℕ) → ◌≡◌ {A = ℕ} (get_or (repeat count 0) i 0) 0
+get_or-repeat zero _ = refl
+get_or-repeat (suc _) zero = refl
+get_or-repeat (suc count) (suc i) = get_or-repeat count i
+
+pub length-bytes_in : (chunks : List Chunk) → length (bytes_in chunks) ≡ total chunks
+length-bytes_in [] = refl
+length-bytes_in (literal bytes ∷ rest) =
+    omega only (length-append bytes (bytes_in rest), length-bytes_in rest)
+length-bytes_in (zeros size ∷ rest) =
+    omega only
+      (length-append (repeat size 0) (bytes_in rest), length-repeat size 0, length-bytes_in rest)
+length-bytes_in (pointer _ _ ∷ rest) =
+    omega only (length-append (repeat 8 0) (bytes_in rest), length-repeat 8 0, length-bytes_in rest)
+
+mod _ (address : Item → ℕ) where
+  abbrev pub byte_in : Chunk → ℕ → ℕ
+  byte_in (literal bytes) i = get_or bytes i 0
+  byte_in (zeros _) _ = 0
+  byte_in (pointer item addend) i = word_bytes (address item + addend) i
+
+  unfoldable pub byte_at : List Chunk → ℕ → ℕ
+  byte_at [] _ = 0
+  byte_at (first ∷ rest) i =
+      cond (ltb i (size_of first)) (byte_in first i) (byte_at rest (i - size_of first))
+
+  pub in_first : (first : Chunk) (rest : List Chunk) (i : ℕ)
+      → i < size_of first
+      → byte_at (first ∷ rest) i ≡ byte_in first i
+  unfolding byte_at
+  in_first first _ i inside =
+      let test : ltb i (size_of first) ≡ true = grind_qf only inside in rw test
+
+  pub in_rest : (first : Chunk) (rest : List Chunk) (i : ℕ)
+      → byte_at (first ∷ rest) (size_of first + i) ≡ byte_at rest i
+  unfolding byte_at
+  in_rest first rest i =
+      let test : ltb (size_of first + i) (size_of first) ≡ false = grind_qf in
+      let same : size_of first + i - size_of first ≡ i = omega in rw (test, same)
+
+  pub in_front : (a b : List Chunk) (i : ℕ) → i < total a → byte_at (a ++ b) i ≡ byte_at a i
+  unfolding byte_at
+  in_front [] _ _ never = absurd (omega only never)
+  in_front (first ∷ rest) b i inside =
+      by_test (ltb i (size_of first)) (λ early. rw early)
+        λ late. rw late (in_front rest b (i - size_of first) (grind_qf only (late, inside)))
+
+  pub in_back : (a b : List Chunk) (i : ℕ) → byte_at (a ++ b) (total a + i) ≡ byte_at b i
+  in_back [] b i = let same : 0 + i ≡ i = omega in ap (byte_at b) same
+  in_back (first ∷ rest) b i =
+      let same : size_of first + total rest + i ≡ size_of first + (total rest + i) = omega in
+      ap (byte_at (first ∷ (rest ++ b))) same
+      ∙ in_rest first (rest ++ b) (total rest + i)
+      ∙ in_back rest b i
+
+  pub are_zeros : (chunks : List Chunk) (i : ℕ) → all is_zero chunks ≡ true → byte_at chunks i ≡ 0
+  unfolding byte_at
+  are_zeros [] _ _ = refl
+  are_zeros (first ∷ rest) i are =
+      let own : (it : Chunk) → is_zero it ≡ true → byte_in it i ≡ 0 = elim [
+        | literal bytes ↦ zeros_listed bytes i
+        | zeros _ ↦ λ _. refl
+        | pointer _ _ ↦ λ never. absurd (cc only never)
+      ] in
+      by_test (ltb i (size_of first)) (λ early. rw early (own first (grind_qf only are)))
+        λ late. rw late (are_zeros rest (i - size_of first) (grind_qf only are))
+
+  pub record IsLaid (from end : ℕ) (pieces : List Piece) (chunks : List Chunk) : Type 0 where
+    pub size : from + total chunks ≡ end
+    pub each : (it : Piece) (i : ℕ)
+        → IsAmong it pieces
+        → i < total it.1
+        → (from ≤ it.0) × (byte_at chunks (it.0 - from + i) ≡ byte_at it.1 i)
+
+  pub is_laid : (from end : ℕ) (pieces : List Piece) (chunks : List Chunk)
+      → lay from end pieces ≡ some chunks
+      → IsLaid from end pieces chunks
+  is_laid from end [] _ found =
+      let (fits, same) = only_if_found (leb from end) [ zeros (end - from) ] found in
+      subst (IsLaid from end []) same
+        (record { size = grind_qf only fits; each = λ _ _ never. absurd never })
+  is_laid from end (first ∷ rest) chunks found =
+      by_test (leb from first.0)
+        (λ fits.
+          let (later, is_later, same) =
+            bind_found (lay (first.0 + total first.1) end rest) _ (rw fits at found) in
+          let more = is_laid (first.0 + total first.1) end rest later is_later in
+          let gap = zeros (first.0 - from) in
+          let is_after : from ≤ first.0 = grind_qf only fits in
+          subst (IsLaid from end (first ∷ rest)) (some-injective _ _ same) (record {
+            size = omega only (is_after, more.size, total-append first.1 later);
+            each = λ it i among inside. elim among [
+              | inl is_first ↦ rw is_first (is_after,
+                  in_rest gap (first.1 ++ later) i
+                    ∙ in_front first.1 later i (rw is_first at inside))
+              | inr is_later ↦
+                  let (above, holds) = more.each it i is_later inside in
+                  let j = it.0 - (first.0 + total first.1) + i in
+                  let at : it.0 - from + i ≡ first.0 - from + (total first.1 + j) =
+                    omega only (above, is_after) in
+                  (omega only (above, is_after),
+                    ap (byte_at (gap ∷ (first.1 ++ later))) at
+                      ∙ in_rest gap (first.1 ++ later) (total first.1 + j)
+                      ∙ in_back first.1 later j
+                      ∙ holds)
+            ];
+          }))
+        λ fails. absurd (cc only (rw fails at found))
+
+-- ## Once the pointers are filled in
+
+abbrev pub AllPlaced : Places → List Chunk → Type 0
+AllPlaced _ [] = Unit
+AllPlaced places (pointer item _ ∷ rest) = (is_some (places item) ≡ true) × AllPlaced places rest
+AllPlaced places (_ ∷ rest) = AllPlaced places rest
+
+pub are_placed : (places : Places) (at : ℕ) (chunks : List Chunk) (pointers : List Pointer)
+    → pointers_in places at chunks ≡ some pointers
+    → AllPlaced places chunks
+are_placed _ _ [] _ _ = tt
+are_placed places at (literal bytes ∷ rest) pointers found =
+    are_placed places (at + length bytes) rest pointers found
+are_placed places at (zeros size ∷ rest) pointers found =
+    are_placed places (at + size) rest pointers found
+are_placed places at (pointer item _ ∷ rest) _ found =
+    let (_, has_symbol, more) = bind_found _ _ found in
+    let (_, has_place, _) = bind_found (places item) _ has_symbol in
+    let (later, is_later, _) = bind_found (pointers_in places (at + 8) rest) _ more in
+    (ap is_some has_place, are_placed places (at + 8) rest later is_later)
+
+mod _ (places : Places) (base start : ℕ) (offset : Symbol → ℕ) (address : Item → ℕ)
+    (is_there : (item : Item) (n : ℕ)
+      → places item ≡ some n
+      → base + offset (symbol_at item n) ≡ address item) where
+  record Fills (at : ℕ) (chunks : List Chunk) (pointers : List Pointer) (under : ℕ → ℕ)
+      : Type 0 where
+    keeps : (a : ℕ)
+        → a < base + start + at
+        → filled_in base (entries_at base offset start pointers) under a ≡ under a
+    has : (i : ℕ)
+        → i < total chunks
+        → filled_in base (entries_at base offset start pointers) under (base + start + at + i)
+          ≡ byte_at address chunks i
+
+  abbrev Lists : (at : ℕ) → List ℕ → (under : ℕ → ℕ) → Type 0
+  Lists at bytes under =
+      (i : ℕ) → i < length bytes → under (base + start + at + i) ≡ get_or bytes i 0
+
+  lists_rest : (at : ℕ) (front rest : List ℕ) (under : ℕ → ℕ)
+      → Lists at (front ++ rest) under
+      → Lists (at + length front) rest under
+  lists_rest at front rest under lists i inside =
+      let same : base + start + (at + length front) + i ≡ base + start + at + (length front + i) =
+        omega in
+      let index : length front + i - length front ≡ i = omega in
+      ap under same
+      ∙ lists (length front + i) (omega only (inside, length-append front rest))
+      ∙ get_or-append_right front rest 0 (length front + i) omega
+      ∙ ap (λ j. get_or rest j 0) index
+
+  then_fills :
+      (at : ℕ) (first : Chunk) (rest : List Chunk) (pointers : List Pointer) (under : ℕ → ℕ)
+      → Fills (at + size_of first) rest pointers under
+      → (i : ℕ) → i < total (first ∷ rest)
+      → (i < size_of first → under (base + start + at + i) ≡ byte_in address first i)
+      → filled_in base (entries_at base offset start pointers) under (base + start + at + i)
+        ≡ byte_at address (first ∷ rest) i
+  then_fills at first rest pointers under later i inside own =
+      let cases : (i < size_of first) ⊎ (size_of first ≤ i) = omega in
+      elim cases [
+        | inl early ↦
+            later.keeps _ (omega only early) ∙ own early ∙ sym (in_first address first rest i early)
+        | inr late ↦
+            let j = i - size_of first in
+            let same : base + start + at + i ≡ base + start + (at + size_of first) + j =
+              omega only late in
+            let index : size_of first + j ≡ i = omega only late in
+            ap (filled_in base (entries_at base offset start pointers) under) same
+            ∙ later.has j (omega only (late, inside))
+            ∙ sym (in_rest address first rest j)
+            ∙ ap (byte_at address (first ∷ rest)) index
+      ]
+
+  fills : (at : ℕ) (chunks : List Chunk) (pointers : List Pointer) (under : ℕ → ℕ)
+      → pointers_in places at chunks ≡ some pointers
+      → Lists at (bytes_in chunks) under
+      → Fills at chunks pointers under
+  fills at [] pointers under found _ =
+      subst (λ all. Fills at [] all under) (some-injective _ _ found)
+        (record { keeps = λ _ _. refl; has = λ _ never. absurd (omega only never) })
+  fills at (literal bytes ∷ rest) pointers under found lists =
+      let later =
+        fills (at + length bytes) rest pointers under found
+          (lists_rest at bytes (bytes_in rest) under lists) in
+      record {
+        keeps = λ a below. later.keeps a (omega only below);
+        has = λ i inside. then_fills at (literal bytes) rest pointers under later i inside λ early.
+            lists i (omega only (early, length-append bytes (bytes_in rest)))
+            ∙ get_or-append bytes (bytes_in rest) 0 i early;
+      }
+  fills at (zeros size ∷ rest) pointers under found lists =
+      let later = fills (at + size) rest pointers under found (
+        rw (length-repeat size 0) at (lists_rest at (repeat size 0) (bytes_in rest) under lists)) in
+      record {
+        keeps = λ a below. later.keeps a (omega only below);
+        has = λ i inside. then_fills at (zeros size) rest pointers under later i inside λ early.
+            let is_early : i < length (repeat size 0) = omega only (early, length-repeat size 0) in
+            lists i (omega only (is_early, length-append (repeat size 0) (bytes_in rest)))
+            ∙ get_or-append (repeat size 0) (bytes_in rest) 0 i is_early
+            ∙ get_or-repeat size i;
+      }
+  fills at (pointer item addend ∷ rest) _ under found lists =
+      let (symbol, has_symbol, more) = bind_found _ _ found in
+      let (n, has_place, is_symbol) = bind_found (places item) _ has_symbol in
+      let (others, are_others, same) = bind_found (pointers_in places (at + 8) rest) _ more in
+      let place = base + (start + at) in
+      let word = base + (offset symbol + addend) in
+      let is_word : word ≡ address item + addend =
+        omega only (is_there item n has_place, ap offset (some-injective _ _ is_symbol)) in
+      let next = stored 8 place word under in
+      let writes = stored_writes 8 place word under in
+      let later = fills (at + 8) rest others next are_others λ i inside.
+        writes.keeps _ omega ∙ lists_rest at (repeat 8 0) (bytes_in rest) under lists i inside in
+      subst (λ all. Fills at (pointer item addend ∷ rest) all under) (some-injective _ _ same)
+        (record {
+          keeps = λ a below. later.keeps a (omega only below) ∙ writes.keeps a (omega only below);
+          has = λ i inside.
+              then_fills at (pointer item addend) rest others next later i inside λ early.
+                let here : base + start + at + i ≡ place + i = omega in
+                ap next here
+                ∙ word_bytes-stored 8 place word i under early
+                ∙ ap (λ it. word_bytes it i) is_word;
+        })
+
+  pub is_filled : (chunks : List Chunk) (pointers : List Pointer) (under : ℕ → ℕ)
+      → pointers_in places 0 chunks ≡ some pointers
+      → ((i : ℕ) → under (base + start + i) ≡ get_or (bytes_in chunks) i 0)
+      → (i : ℕ) → i < total chunks
+      → filled_in base (entries_at base offset start pointers) under (base + start + i)
+        ≡ byte_at address chunks i
+  is_filled chunks pointers under found lists i inside =
+      let same = λ (j : ℕ). let it : base + start + j ≡ base + start + 0 + j = omega in it in
+      ap (filled_in base (entries_at base offset start pointers) under) (same i)
+      ∙ (fills 0 chunks pointers under found λ j _. ap under (sym (same j)) ∙ lists j).has i inside

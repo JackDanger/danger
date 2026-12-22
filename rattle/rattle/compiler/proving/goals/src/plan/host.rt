@@ -1,0 +1,128 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a function's MIR needs of the machine that it runs on.
+
+use crate::{Declared, Group, Groups, Plan, Planned, linking, mentions, system_calls};
+use base::ItemId;
+use mir::{IntTy, Intrinsic, PackedFunction, Ty};
+
+#[derive(Clone, Default, Drop)]
+pub struct OfTheHost {
+    pub has_wide_word: bool,
+    maps_pages: bool,
+    uses_threads: bool,
+    reads_inputs: bool,
+    system_calls: Vec<Vec<u8>>,
+}
+
+impl<'a> Plan<'a> {
+    /// What a static's goal asks of the host.
+    pub fn static_host(&self, id: ItemId) -> Groups {
+        let mut groups = Vec::new();
+        if self.held.contains_key(&id) && self.has_negative_word(id) {
+            groups.push((Group::WidePointers, linking("wide_pointer_uses")));
+        }
+        groups
+    }
+
+    /// What a function asks of the host, beyond `Group::Linked`.
+    pub fn of_the_host(&self, function: &Planned) -> Groups {
+        let mut groups = vec![(Group::Target, linking("target_uses"))];
+        if function.of_the_host.has_wide_word || self.knows_word_size {
+            groups.push((Group::WidePointers, linking("wide_pointer_uses")));
+        }
+        if function.of_the_host.maps_pages {
+            groups.push((Group::Mapping, linking("mapping_uses")));
+        }
+        if function.of_the_host.uses_threads {
+            groups.push((Group::Threads, linking("thread_uses")));
+        }
+        if function.of_the_host.reads_inputs {
+            groups.push((Group::Inputs, linking("input_uses")));
+        }
+        if is_fence(function.id) {
+            groups.push((Group::Fencing, linking("fencing_uses")));
+        }
+
+        // MIR has only a call's name, so each declaration of that name has to fit the host.
+        for name in &function.of_the_host.system_calls {
+            for declaration in &self.system_calls {
+                if let Some(uses) = system_calls::uses_for(declaration, name) {
+                    groups.push((Group::SystemCall(declaration.id()), uses));
+                }
+            }
+        }
+        groups
+    }
+
+    /// Whether a static, or one that it points to, holds a negative `isize`.
+    pub fn holds_a_negative_word(&self, id: ItemId) -> bool {
+        let reached = self.reached_from(vec![id]);
+        reached
+            .iter()
+            .any(|it| self.with_negative_words.contains(it))
+    }
+
+    /// A name that no other declaration has, in any crate.
+    pub fn name_among_crates(&self, declared: &Declared) -> String {
+        if declared.krate.as_str() == self.krate {
+            String::from(declared.name())
+        } else {
+            format!("crate-{}-{}", declared.krate.as_str(), declared.name())
+        }
+    }
+}
+
+const FENCES: [&str; 4] = [
+    "acquire_fence",
+    "release_fence",
+    "acquire_release_fence",
+    "seq_cst_fence",
+];
+
+fn is_fence(id: ItemId) -> bool {
+    let atomic = ItemId::root("core").child("sync").child("atomic");
+    for name in FENCES {
+        if atomic.child(name) == id {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn asked_of_the_host(mir: &PackedFunction, mentioned: &[ItemId]) -> OfTheHost {
+    let mut intrinsics = Vec::new();
+    mentions::intrinsics(mir.get().body, &mut intrinsics);
+
+    let (mut maps_pages, mut uses_threads) = (false, false);
+    let mut has_wide_word = mentions::has_wide_word(mir.get());
+    let mut system_calls = Vec::new();
+    for intrinsic in intrinsics {
+        match intrinsic {
+            Intrinsic::MapPages
+            | Intrinsic::UnmapPages
+            | Intrinsic::RemapPages
+            | Intrinsic::MapFile
+            | Intrinsic::AdviseFile => maps_pages = true,
+            Intrinsic::Spawn | Intrinsic::Wait | Intrinsic::Wake => uses_threads = true,
+            Intrinsic::SystemCall(call) => system_calls.push(call.name().to_vec()),
+            // Only a word is known to fit an atomic.
+            Intrinsic::AtomicLoad(_, ty)
+            | Intrinsic::AtomicStore(_, ty)
+            | Intrinsic::Swap(_, ty)
+            | Intrinsic::CompareExchange(_, ty)
+            | Intrinsic::Fetch(_, _, ty) => has_wide_word |=
+                matches!(ty, Ty::Int(IntTy::U64 | IntTy::I64)),
+            _ => {}
+        }
+    }
+    OfTheHost {
+        has_wide_word,
+        maps_pages,
+        uses_threads,
+        reads_inputs: mentioned.contains(&ItemId::input_bounds()),
+        system_calls,
+    }
+}

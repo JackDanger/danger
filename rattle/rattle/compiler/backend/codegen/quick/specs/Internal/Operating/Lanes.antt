@@ -1,0 +1,241 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operations on lanes write.
+
+from Prim.Native.Nat use zero, ℕ, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Data use Goes, Holds, IsThere, KeepsLists, Lowers, NoVariable, Runs
+from Rattle.flat.specs.Internal.Operating use HoldsNumber
+from Rattle.flat.specs.Internal.Operating.Vectors use IsLong, IsVector
+from Rattle.flat.specs.Internal.Types use Checks, ForEachType, is_kept, is_signed, kept_type
+from Rattle.flat.specs.Ready use IsFormOf
+from Rattle.flat.types use
+    data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer, data-Type as Written-Type,
+    lanes-Work as Work
+from Rattle.flat_ir.specs.Operators use is_width, lane_of
+from Rattle.flat_rules.specs.Reading.Known use Run
+from Rattle.flat_rules.specs.Reading.Moving use Facts, nothing
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mir.specs.Meaning use binary_op_of
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, ty-IntTy as IntTy, ty-Ty as Ty
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_lanes.specs.Lanes
+from Rattle.o3_lanes.specs.Lanes use Bits, IsLane, in_number, top_bits
+from Rattle.o3_lanes.specs.Operators use Computes, Tests
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Numbers use int_type
+from Rattle.x64_refinement.specs.Convention use type_of
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Operators use binary_mode
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, scalar, simd_of
+from RattleLanguage.Value use Value
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Widths use bits
+from RattleLemmas.Words use sign_bit, truncate
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as prelude-Option, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub IsInteger : Written-Type → Type 0
+IsInteger lane =
+    ((lane.form ≡ Form.Signed) ⊎ (lane.form ≡ Form.Unsigned)) × (is_width lane.size ≡ true)
+
+-- The bytes of one register, or of two.
+abbrev pub IsSize : (total : ℕ) → Type 0
+IsSize total = (total ≡ 16) ⊎ (total ≡ 32)
+
+-- What an operator does to the bits of two lanes.
+pub record How : Type 0 where
+  pub computes : (index x y : ℕ) → ℕ
+  pub tests : (index x y : ℕ) → Bool
+
+mod _ (lane : Written-Type) where
+  abbrev pub width_for : Width
+  width_for = lane_of lane.size
+
+  abbrev pub type_of_lane : Mir.Ty
+  type_of_lane = Mir.Ty.int (int_type width_for (is_signed lane.form))
+
+  abbrev pub IsOne : Concrete → Type 0
+  IsOne own = own ≡ scalar type_of_lane
+
+  abbrev pub Suits : Work → How → Type 0
+  Suits (Work.Computes operator) how =
+      ¬ (binary_mode (binary_op_of operator) ≡ Mir.any_nan)
+      × ((index : ℕ)
+          → Computes width_for (is_signed lane.form) (binary_op_of operator) (how.computes index))
+  Suits (Work.Tests operator) how =
+      (binary_mode (binary_op_of operator) ≡ Mir.strict)
+      × ((index : ℕ)
+          → Tests width_for (is_signed lane.form) (binary_op_of operator) (how.tests index))
+  Suits Work.Other _ = ⊥
+  Suits _ _ = Unit
+
+  -- The lanes that the work makes of its operands' lanes.
+  abbrev pub made_by : Work → How → (a b c : Bits) → Bits
+  made_by (Work.Computes _) how a b _ index =
+      truncate (width width_for) (how.computes index (a index) (b index))
+  made_by Work.Complements _ a _ _ index = 2 ^ bits (width width_for) - 1 - a index
+  made_by (Work.Tests _) how a b _ index =
+      ones_if (width width_for) (how.tests index (a index) (b index))
+  made_by Work.Selects _ a b c index =
+      cond (sign_bit (width width_for) (a index)) (b index) (c index)
+  made_by _ _ a _ _ index = a index
+
+-- A vector has `total` bytes.
+mod _ (total : ℕ) (lane : Written-Type) where
+  abbrev pub lane_count : ℕ
+  lane_count = total / lane.size
+
+  abbrev pub IsFull : Concrete → Type 0
+  IsFull own = own ≡ simd_of (scalar (type_of_lane lane)) lane_count
+
+  abbrev pub IsEither : Concrete → Type 0
+  IsEither own = IsOne lane own ⊎ IsFull own
+
+  -- The number's lanes are those of a vector, or each is the integer.
+  abbrev pub IsSpread : (n : ℕ) → Value → Type 0
+  IsSpread n value =
+      (IsFull (type_of value)
+        × Lanes.IsVector (type_of_lane lane) lane_count (in_number (width_for lane) n) value)
+      ⊎ (IsOne lane (type_of value)
+          × (own : ℕ) × IsLane (type_of_lane lane) own value
+          × ((index : ℕ) → index < lane_count → own ≡ in_number (width_for lane) n index))
+
+  abbrev pub EachIs : (n : ℕ) → (ℕ → ℕ) → Type 0
+  EachIs n own = (index : ℕ) → index < lane_count → in_number (width_for lane) n index ≡ own index
+
+  abbrev pub Means : Work → How → (a b c n : ℕ) → Type 0
+  Means Work.TakesSigns _ a _ _ n =
+      n ≡ top_bits (width_for lane) lane_count (in_number (width_for lane) a)
+  Means work how a b c n =
+      let own = in_number (width_for lane) in
+      EachIs n (made_by lane work how (own a) (own b) (own c))
+
+-- The first operand has lanes of its own, as a mask has.
+mod _ (first lane : Written-Type) where
+  abbrev pub lane_at : (index : ℕ) → Written-Type
+  lane_at zero = first
+  lane_at _ = lane
+
+  abbrev pub AreEither : (total : ℕ) → List Value → Type 0
+  AreEither total values =
+      (index : ℕ) (value : Value)
+      → get_elem? values index ≡ some value
+      → IsEither total (lane_at index) (type_of value)
+
+  abbrev pub AreSpread : (total : ℕ) (numbers : List ℕ) → List Value → Type 0
+  AreSpread total numbers values =
+      (index : ℕ) (value : Value)
+      → get_elem? values index ≡ some value
+      → IsSpread total (lane_at index) (get_or numbers index 0) value
+
+-- The statement does this work on these operands.
+pub data IsWork : Mir.VectorOp → Work → List Mir.Operand → Type 0 where
+  fills : (a : Mir.Operand) → IsWork (Mir.each_lane (Mir.Rvalue.operand a)) Work.Fills [ a ]
+  computes : (operator : BinaryOp) (ty : Mir.Ty) (a b : Mir.Operand)
+      → IsWork
+          (Mir.each_lane (Mir.binary (binary_op_of operator) ty a b))
+          (Work.Computes operator)
+          [ a, b ]
+  complements : (ty : Mir.Ty) (a : Mir.Operand)
+      → IsWork (Mir.each_lane (Mir.unary Mir.UnaryOp.not ty a)) Work.Complements [ a ]
+  tests : (operator : BinaryOp) (ty : Mir.Ty) (a b : Mir.Operand)
+      → IsWork
+          (Mir.all_ones_if (Mir.binary (binary_op_of operator) ty a b))
+          (Work.Tests operator)
+          [ a, b ]
+  takes_signs : (a : Mir.Operand) → IsWork (Mir.to_bitmask a) Work.TakesSigns [ a ]
+  selects : (mask a b : Mir.Operand)
+      → IsWork (Mir.VectorOp.select (Mir.top_bits mask) a b) Work.Selects [ mask, a, b ]
+
+-- The lanes of the first operand, of the others and of the result, which all have one size.
+abbrev pub AreAlike : Work → (first lane made : Written-Type) → Type 0
+AreAlike Work.Selects first lane made = (first.size ≡ lane.size) × (made ≡ lane)
+AreAlike (Work.Tests _) first lane made = (first ≡ lane) × (made.size ≡ lane.size)
+AreAlike _ first lane made = (first ≡ lane) × (made ≡ lane)
+
+abbrev pub IsMadeFor : (total : ℕ) → Work → (made : Written-Type) → Option Concrete → Type 0
+IsMadeFor _ Work.TakesSigns _ _ = Unit
+IsMadeFor total _ made found =
+    found ≡ some (simd_of (scalar (type_of_lane made)) (lane_count total made))
+
+abbrev pub operand_count : Work → ℕ
+operand_count (Work.Computes _) = 2
+operand_count (Work.Tests _) = 2
+operand_count Work.Selects = 3
+operand_count _ = 1
+
+abbrev pub result_type : (total : ℕ) → Work → Written-Type
+result_type _ Work.TakesSigns = record { form = Form.Unsigned; size = 8 }
+result_type total _ = record { form = Form.Words; size = total }
+
+abbrev pub IsLaneType : Ty → Type 0
+IsLaneType ty = IsInteger (kept_type ty) × (is_kept ty ≡ true) × (own : IntTy) × (ty ≡ Ty.Int own)
+
+abbrev pub FindsLane : (Fits : Written-Type → Concrete → Type 0)
+    → Layouts
+    → (old new : Lowerer) → prelude-Option ShapeId
+    → (result : Written-Type) → Type 1
+FindsLane Fits layouts old new shape result =
+    Unit {1}
+    × Checks old new (
+        IsInteger result
+        × (id : ShapeId) × (shape ≡ Some id)
+        × ForEachType layouts id λ _. Fits result)
+
+mod _ (old new : Lowerer) where
+  abbrev pub Spreads : Datum → (lane : Written-Type) (result : ℕ) → Type 1
+  Spreads value lane result = Lowers old new (
+      IsThere old value × IsInteger lane
+      → KeepsLists old new
+        × IsVector new result
+        × Runs old new NoVariable λ it known now.
+          (own : Value) (address : ℕ) (image : Bytes)
+          → IsFormOf it.context.declarations (type_of own) value.ty
+            × IsImage it.context.declarations own image
+          → IsEither 16 lane (type_of own)
+          → (n : ℕ) × (n < 2 ^ 128 × IsSpread 16 lane n own)
+            × Goes old new it known now nothing (Holds it now old value address image)
+                (IsLong it now result n))
+
+  -- Each operation on vectors gives a number, if its operands have theirs.
+  abbrev pub GivesLong :
+      (operands a b c : ℕ) (Is : (x y z n : ℕ) → Type 0)
+      (Gives : (it : Run) → MirState → (n : ℕ) → Facts)
+      → Type 1
+  GivesLong operands a b c Is Gives = Runs old new NoVariable λ it known now.
+      (x y z : ℕ)
+      → x < 2 ^ 128 × y < 2 ^ 128 × z < 2 ^ 128
+      → (n : ℕ) × (n < 2 ^ 128 × Is x y z n)
+        × Goes old new it known now nothing
+            (λ regs bytes.
+              IsLong it now a x regs bytes
+              × (1 < operands → IsLong it now b y regs bytes)
+              × (2 < operands → IsLong it now c z regs bytes))
+            (Gives it now n)
+
+  abbrev pub Works : Work → (lane : Written-Type) (a b c : ℕ) (result : Datum) → Type 1
+  Works work lane a b c result = Lowers old new (
+      IsInteger lane × IsVector old a × IsVector old b × IsVector old c
+      → KeepsLists old new
+        × (IsThere new result × (result.ty ≡ result_type 16 work))
+        × (how : How) × Suits lane work how
+        × GivesLong (operand_count work) a b c (Means 16 lane work how)
+            λ it now. HoldsNumber it now new result)
+
+  abbrev pub WorksWhole : Work → (lane : Written-Type) (a b c result : ℕ) → Type 1
+  WorksWhole work lane a b c result = Lowers old new (
+      IsInteger lane × IsVector old a × IsVector old b × IsVector old c
+      → (new ≡ record old { b = new.b })
+        × IsVector new result
+        × (how : How) × Suits lane work how
+        × GivesLong (operand_count work) a b c (Means 16 lane work how)
+            λ it now. IsLong it now result)

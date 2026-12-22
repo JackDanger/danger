@@ -1,0 +1,730 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a row of a turn gives, from what it reads.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.bits_theory.specs.Lemmas.FloatWords use convert-lt, from_int_lt
+from Rattle.expand_theory.specs.Lemmas.Effects use given_holds
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.machine.types use Float, Size, Width
+from Rattle.mid.specs.Floats use arith, three, to_int
+from Rattle.mid.specs.Graph use line_of
+from Rattle.mid.specs.Lemmas.Floats use arith_word, fused-word, to_int-lt
+from Rattle.mid.specs.Meaning use Effect, Regs, effect, havoc, nothing, operand, set, test, write
+from Rattle.mid.specs.Ops use bin, div, un
+from Rattle.mid.specs.Shape use Below, Shaped, line_reads, operand_regs
+from Rattle.mid.types use
+    Addr, BinOp, DivOp, FloatOp, Func, Inst, Operand, Reg-Type as Reg, Test-Type as Test, ThreeOp,
+    UnOp
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map
+from Rattle.simplify_theory.specs.Uses use All, OfReg, inputs, output
+from Rattle.vector.specs.Lemmas.Planning.Bounded use div_grows, size_low, width_low
+from Rattle.vector.specs.Turns.Bounds use
+    Always, BinMost, FilledTo, Known, Listed, Most, Read, Readable, RowMost, Shapely, Small, UnMost,
+    float_most
+from Rattle.vector.specs.Turns.Tied use Among
+from Rattle.vector.specs.View use
+    InTable, as_row, carried_of, len_of, list_from, loop_of, row_at, row_of, rows_of, writes_after,
+    written_by
+from Rattle.vector.types use bounds-Bounds as Bounds, turn-Turn as Turn
+from Rattle.vector_theory.specs.Turns use
+    Files, Loop, Orderly, Row, Unwritten, Upto, carries, gives, inst_of, loads
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use between, known, mask_of
+from Rattle.walk_rules.specs.Lemmas.Transfer.Unary use
+    div_sound, rem_sound, signed_div_sound, signed_rem_sound
+from Rattle.walk_theory.specs.Facts use Known as Facts, Meets
+from Rattle.wide_run.specs.Run use AreBytes, Mem
+from RattleLanguage.Options use only_if as given, ◌>>=◌
+from RattleLemmas.Floats use convert, from_int, negated, other_format
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Proofs.Bits.Counting use
+    count_leading_zeros-le, count_ones-le, count_trailing_zeros-le
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLemmas.Proofs.Numbers use le-two-pow-sub-one_iff
+from RattleLemmas.Proofs.Tests use lt_of_Passes-ltb
+from RattleLemmas.Proofs.Words use swap_bytes-bytes-lt, truncate-lt
+from RattleLemmas.Widths use Width as W, bits, of_bool, w64, width_of
+from RattleLemmas.Words use divide, sign_extend, truncate
+from native.Bits use two-pow-pos
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from native.List use get_elem?, get_or, get_or-set_same, length, length-set, set as put
+from native.Nat use div-le_self, mod-le, mod-lt
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as Maybe, Option as Maybe', none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+listed_at : (g : ℕ → Row) (i n u : ℕ) → u < n → get_elem? (list_from g i n) u ≡ some (g (i + u))
+listed_at g i zero u l = absurd omega
+listed_at g i (suc n) zero l = let same : i ≡ i + 0 = omega in ap (λ (k : ℕ). some (g k)) same
+listed_at g i (suc n) (suc u) l =
+    let same : suc i + u ≡ i + suc u = omega in
+    listed_at g (suc i) n u omega ∙ ap (λ (k : ℕ). some (g k)) same
+
+pub row_at_lem :
+    (f : Func) (t : Turn) (u : ℕ) → u < len_of f t → get_elem? (rows_of f t) u ≡ some (row_of f t u)
+row_at_lem f t u l =
+    let same : 0 + u ≡ u = omega in
+    listed_at (row_of f t) 0 (len_of f t) u l ∙ ap (λ (k : ℕ). some (row_of f t k)) same
+
+-- no row from u on writes the register
+abbrev After : List Row → ℕ → ℕ → Type 0
+After rows u r =
+    (v : ℕ) (y : Row) → u ≤ v → get_elem? rows v ≡ some y → output (inst_of y) ≡ some r → ⊥
+
+Unwritten-After : (rows : List Row) (r : ℕ) → Unwritten rows r → After rows 0 r
+Unwritten-After [] r h v y l g o = absurd (none-ne-some y g)
+Unwritten-After (x ∷ xs) r h zero y l g o =
+    h.0 (ap (λ (z : Row). output (inst_of z)) (some-injective _ _ g) ∙ o)
+Unwritten-After (x ∷ xs) r h (suc v) y l g o = Unwritten-After xs r h.1 v y omega g o
+
+After-more : (x : Row) (later : List Row) (u r : ℕ) → After later u r → After (x ∷ later) (suc u) r
+After-more x later u r h zero y l g o = absurd omega
+After-more x later u r h (suc v) y l g o = h v y omega g o
+
+of_reg_map : (P Q : ℕ → Type 0) (o : Operand) → ((r : ℕ) → P r → Q r) → OfReg P o → OfReg Q o
+of_reg_map P Q (Operand.Reg r) f h = f r.id h
+of_reg_map P Q (Operand.Imm n) f h = tt
+
+-- what a row reads is written by no row from it on
+settled_at : (earlier rows : List Row) (u : ℕ) (d : Reg) (i : Inst)
+    → Orderly earlier rows
+    → get_elem? rows u ≡ some (gives d i)
+    → All (OfReg (After rows u)) (inputs i)
+settled_at earlier [] u d i ord e = absurd (none-ne-some (gives d i) e)
+settled_at earlier (x ∷ later) zero d i ord e =
+    let same : gives d i ≡ x = sym (some-injective _ _ e) in
+    subst (λ (z : Row). Orderly earlier (z ∷ later) → All (OfReg (After (z ∷ later) 0)) (inputs i))
+      same
+      (λ o.
+        All-map (OfReg (Unwritten (gives d i ∷ later))) (OfReg (After (gives d i ∷ later) 0))
+          (inputs i)
+          (λ q h.
+            of_reg_map (Unwritten (gives d i ∷ later)) (After (gives d i ∷ later) 0) q
+              (Unwritten-After (gives d i ∷ later)) h)
+          o.0.1)
+      ord
+settled_at earlier (x ∷ later) (suc u) d i ord e =
+    All-map (OfReg (After later u)) (OfReg (After (x ∷ later) (suc u))) (inputs i)
+      (λ o h. of_reg_map (After later u) (After (x ∷ later) (suc u)) o (After-more x later u) h)
+      (settled_at (x ∷ earlier) later u d i ord.1 e)
+
+Known-of : (b : Bounds) (f : Func) (t : Turn) (row : ℕ) (o : Operand)
+    → FilledTo b f t row
+    → OfReg (After (rows_of f t) row) o
+    → Known b f t o
+Known-of b f t row (Operand.Imm n) filled h = tt
+Known-of b f t row (Operand.Reg d) filled h = λ v l out. elim (dec_lt v row) [
+  | yes few ↦ filled v d few out
+  | no many ↦ absurd (h v (row_of f t v) omega (row_at_lem f t v l) out)
+]
+
+-- a row's inputs are known, once the rows before it are filled
+pub Known-unwritten : (b : Bounds) (f : Func) (t : Turn) (r : Reg)
+    → Unwritten (rows_of f t) r.id
+    → Known b f t (Operand.Reg r)
+Known-unwritten b f t r h u l o =
+    absurd (Unwritten-After (rows_of f t) r.id h u _ omega (row_at_lem f t u l) o)
+
+pub Reads-Known : (b : Bounds) (f : Func) (t : Turn) (row : ℕ) (d : Reg) (i : Inst)
+    → Orderly [] (rows_of f t)
+    → row < len_of f t
+    → row_of f t row ≡ gives d i
+    → FilledTo b f t row
+    → All (Known b f t) (inputs i)
+Reads-Known b f t row d i ord l is filled =
+    All-map (OfReg (After (rows_of f t) row)) (Known b f t) (inputs i)
+      (λ o h. Known-of b f t row o filled h)
+      (settled_at [] (rows_of f t) row d i ord (row_at_lem f t row l ∙ ap some is))
+
+abbrev value_of : Effect → ℕ
+value_of nothing = 0
+value_of (set d v) = v
+value_of (havoc d) = 0
+value_of (write m) = 0
+
+pub told : (d e x y : ℕ) → some (set d x) ≡ some (set e y) → x ≡ y
+told d e x y p = ap value_of (some-injective _ _ p)
+
+-- the word of a row that gives it
+pub row_gives : (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (d : Reg) (i : Inst) (r : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d i
+    → output i ≡ some d.id
+    → ((area : ℕ) (m₀ : Mem) (F : Files) (j : ℕ)
+        → AreBytes m₀.at
+        → Upto (loop_of f t) area m₀ F (suc j) 0
+        → Small b (F 0)
+        → effect area (F (suc j)) m₀ i ≡ some (set d.id (F (suc j) d.id))
+        → truncate w64 (F (suc j) d.id) ≤ r)
+    → RowMost b f t u r
+row_gives b f t u d i r l is out word = λ d' named area m₀ F j small up given.
+    let same : d.id ≡ d'.id =
+      some-injective _ _ (sym out ∙ ap (λ (x : Row). output (inst_of x)) (sym is) ∙ named) in
+    rw (sym same) (
+      word area m₀ F j small up given
+        (up.turns j u (gives d i) omega (row_at_lem f t u l ∙ ap some is)))
+
+pub Always-max : (l : Loop) (r : Reg) → Always l r (2 ^ 64 - 1)
+Always-max l r area m₀ F j up = omega
+
+pub Always-assumes : (f : Func) (t : Turn) (u : ℕ) (w : Width) (d src r : Reg) (most : ℕ)
+    → u < len_of f t
+    → row_at f t u ≡ Inst.AssumeFits w d src
+    → src.id ≡ r.id
+    → Always (loop_of f t) r most
+    → Always (loop_of f t) r (min most (2 ^ bits (width w) - 1))
+unfolding effect
+Always-assumes f t u w d src r most l is same before area m₀ F j up =
+    let ρ = F (suc j) in
+    let row : row_of f t u ≡ gives d (Inst.AssumeFits w d src) =
+      ap (as_row (writes_after f t u)) is in
+    let says =
+      up.turns j u (gives d (Inst.AssumeFits w d src)) omega (row_at_lem f t u l ∙ ap some row) in
+    let fits =
+      (given_holds (ltb (ρ src.id) (2 ^ bits (width w))) (set d.id (ρ src.id)) (set d.id (ρ d.id))
+        says).0 in
+    let small : ρ r.id < 2 ^ bits (width w) =
+      rw same at (lt_of_Passes-ltb (ρ src.id) (2 ^ bits (width w)) (rw fits tt)) in
+    let low = mod-le (ρ r.id) (2 ^ 64) in let most_is = before area m₀ F j up in omega
+
+pub Move-row : (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (d : Reg) (a : Operand) (x : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d (Inst.Move d a)
+    → Most (loop_of f t) (Small b) a x
+    → RowMost b f t u x
+unfolding effect
+Move-row b f t u d a x l is most =
+    row_gives b f t u d (Inst.Move d a) x l is refl λ area m₀ F j small up given says.
+      let v = F (suc j) d.id in
+      let same : operand (F (suc j)) a ≡ v = told d.id d.id (operand (F (suc j)) a) v says in
+      rw (sym same) (most area m₀ F j small up given)
+
+pub bin-row :
+    (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (op : BinOp) (s : Size) (d : Reg) (a c : Operand)
+    (x y r : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d (Inst.Bin op s d a c)
+    → Most (loop_of f t) (Small b) a x
+    → Most (loop_of f t) (Small b) c y
+    → BinMost op s x y c r
+    → RowMost b f t u r
+unfolding effect
+bin-row b f t u op s d a c x y r l is most most' bound =
+    row_gives b f t u d (Inst.Bin op s d a c) r l is refl λ area m₀ F j small up given says.
+      let ρ = F (suc j) in
+      let value =
+        bin op (size s) (truncate (size s) (operand ρ a)) (truncate (size s) (operand ρ c)) in
+      let same : value ≡ ρ d.id = told d.id d.id value (ρ d.id) says in
+      let word : value ≤ r =
+        bound (operand ρ a) ρ (most area m₀ F j small up given)
+          (most' area m₀ F j small up given) in
+      let low = mod-le (ρ d.id) (2 ^ 64) in omega
+
+-- a row whose word is at most n whatever it reads
+abbrev pub Tells : Inst → Reg → ℕ → Type 0
+Tells i d n =
+    (area : ℕ) (ρ : Regs) (m : Mem) (v : ℕ) → effect area ρ m i ≡ some (set d.id v) → v ≤ n
+
+pub told_row : (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (d : Reg) (i : Inst) (n : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d i
+    → output i ≡ some d.id
+    → Tells i d n
+    → RowMost b f t u n
+told_row b f t u d i n l is out tells =
+    row_gives b f t u d i n l is out λ area m₀ F j small up given says.
+      let v = F (suc j) d.id in
+      let word = tells area (F (suc j)) m₀ v says in let low = mod-le v (2 ^ 64) in omega
+
+bits_full : (s : Size) → bits (size s) ≤ 2 ^ bits (size s) - 1
+bits_full Size.S32 = omega
+bits_full Size.S64 = omega
+
+pub un_full :
+    (s : Size) (op : UnOp) (a : ℕ) → un op (size s) (truncate (size s) a) ≤ 2 ^ bits (size s) - 1
+unfolding un
+un_full s UnOp.Not a = omega
+un_full s UnOp.LeadingZeros a =
+    let low = count_leading_zeros-le (bits (size s)) (truncate (size s) a) in
+    let room = bits_full s in omega
+un_full s UnOp.TrailingZeros a =
+    let low = count_trailing_zeros-le (bits (size s)) (truncate (size s) a) in
+    let room = bits_full s in omega
+un_full s UnOp.CountOnes a =
+    let low =
+      count_ones-le (bits (size s)) (truncate (size s) a)
+        (mod-lt a (two-pow-pos (bits (size s)))) in
+    let room = bits_full s in omega
+un_full s UnOp.Reciprocal a = div-le_self _ _
+un_full s UnOp.SwapBytes a = let low = swap_bytes-bytes-lt (size s) (truncate (size s) a) in omega
+un_full s UnOp.Prefetch a =
+    let low : truncate (size s) a < 2 ^ bits (size s) = mod-lt a (two-pow-pos (bits (size s))) in
+    omega
+
+pub Un-Tells :
+    (op : UnOp) (s : Size) (d a : Reg) (n : ℕ) → UnMost op s n → Tells (Inst.Un op s d a) d n
+unfolding effect
+Un-Tells op s d a n most area ρ m v says =
+    rw (sym (told d.id d.id (un op (size s) (truncate (size s) (ρ a.id))) v says)) (most (ρ a.id))
+
+few_bits : (s : Size) → bits (size s) ≤ 64
+few_bits Size.S32 = omega
+few_bits Size.S64 = omega
+
+pub counts_few : (op : UnOp) (s : Size)
+    → (op ≡ UnOp.LeadingZeros) ⊎ ((op ≡ UnOp.TrailingZeros) ⊎ (op ≡ UnOp.CountOnes))
+    → UnMost op s 64
+unfolding un
+counts_few op s (inl e) a =
+    rw e (omega (count_leading_zeros-le (bits (size s)) (truncate (size s) a), few_bits s))
+counts_few op s (inr (inl e)) a =
+    rw e (omega (count_trailing_zeros-le (bits (size s)) (truncate (size s) a), few_bits s))
+counts_few op s (inr (inr e)) a = rw e (
+    omega
+      (count_ones-le (bits (size s)) (truncate (size s) a) (mod-lt a (two-pow-pos (bits (size s)))),
+        few_bits s))
+
+pub to_int_Tells :
+    (f : Float) (s : Size) (d a : Reg) → Tells (Inst.FloatToInt f s d a) d (2 ^ bits (size s) - 1)
+unfolding effect
+to_int_Tells f s d a area ρ m v says =
+    let value =
+      to_int m.space.floats (format f) (size s) (truncate (width_of (format f)) (ρ a.id)) in
+    let same : value ≡ v = told d.id d.id value v says in
+    rw (← same)
+      ((le-two-pow-sub-one_iff (bits (size s))).1 (to_int-lt m.space.floats (format f) (size s) _))
+
+-- a float fits its format
+pub arith_Tells :
+    (o : FloatOp) (f : Float) (d a b : Reg) → Tells (Inst.FloatBin o f d a b) d (float_most f)
+unfolding effect
+arith_Tells o f d a b area ρ m v says =
+    let w = width_of (format f) in
+    let value = arith m.space.floats o (format f) (ρ a.id) (truncate w (ρ b.id)) in
+    let same = (given_holds (ltb (ρ a.id) (2 ^ bits w)) (set d.id value) (set d.id v) says).1 in
+    rw (sym (ap value_of same)) (
+      (le-two-pow-sub-one_iff (bits w)).1
+        (arith_word m.space.floats o (format f) (ρ a.id) (truncate w (ρ b.id))).1)
+
+pub negated_Tells : (f : Float) (d a : Reg) → Tells (Inst.FloatNeg f d a) d (float_most f)
+unfolding effect negated
+negated_Tells f d a area ρ m v says =
+    let w = width_of (format f) in
+    let value = negated (format f) (ρ a.id) in
+    let same = (given_holds (ltb (ρ a.id) (2 ^ bits w)) (set d.id value) (set d.id v) says).1 in
+    rw (sym (ap value_of same)) ((le-two-pow-sub-one_iff (bits w)).1 (truncate-lt w _))
+
+pub from_int_Tells :
+    (f : Float) (s : Size) (d a : Reg) → Tells (Inst.IntToFloat f s d a) d (float_most f)
+unfolding effect
+from_int_Tells f s d a area ρ m v says =
+    let x = truncate (size s) (ρ a.id) in
+    let same : from_int (format f) (size s) x ≡ v = told d.id d.id _ v says in
+    rw (← same) ((le-two-pow-sub-one_iff (bits (width_of (format f)))).1 (from_int_lt f (size s) x))
+
+pub convert_Tells : (f : Float) (d a : Reg) → Tells (Inst.FloatToFloat f d a) d (float_most f)
+unfolding effect
+convert_Tells f d a area ρ m v says =
+    let x = truncate (width_of (other_format (format f))) (ρ a.id) in
+    let same : convert (format f) x ≡ v = told d.id d.id _ v says in
+    rw (← same) ((le-two-pow-sub-one_iff (bits (width_of (format f)))).1 (convert-lt (format f) x))
+
+pub fused_Tells :
+    (f : Float) (d a b c : Reg) → Tells (Inst.Three (ThreeOp.Fma f) d a b c) d (float_most f)
+unfolding effect three
+fused_Tells f d a b c area ρ m v says =
+    let φ = m.space.floats in
+    let w = width_of (format f) in
+    let value = three φ (ThreeOp.Fma f) (ρ a.id) (ρ b.id) (ρ c.id) in
+    let same = (given_holds (ltb (ρ c.id) (2 ^ bits w)) (set d.id value) (set d.id v) says).1 in
+    rw (sym (ap value_of same))
+      ((le-two-pow-sub-one_iff (bits w)).1 (fused-word φ (format f) _ _ _).1)
+
+pub sext_Tells :
+    (w : Width) (s : Size) (d a : Reg) → Tells (Inst.Sext w s d a) d (2 ^ bits (size s) - 1)
+unfolding effect
+sext_Tells w s d a area ρ m v says =
+    let value = truncate (size s) (sign_extend (width w) (size s) (truncate (width w) (ρ a.id))) in
+    let same =
+      (given_holds (leb (bits (width w)) (bits (size s))) (set d.id value) (set d.id v) says).1 in
+    rw (sym (ap value_of same)) (
+      (le-two-pow-sub-one_iff (bits (size s))).1 (
+        mod-lt (sign_extend (width w) (size s) (truncate (width w) (ρ a.id)))
+          (two-pow-pos (bits (size s)))))
+
+byte_small : (b : Bool) → of_bool b ≤ 1
+byte_small true = omega
+byte_small false = omega
+
+pub set_Tells : (c : Test) (d : Reg) → Tells (Inst.Set c d) d 1
+unfolding effect
+set_Tells c d area ρ m v says =
+    rw (sym (told d.id d.id (of_bool (test ρ c)) v says)) (byte_small (test ρ c))
+
+-- a division by a number
+divided : (t : Bool) (p : ℕ × ℕ) (f : ℕ × ℕ → ℕ) (d v : ℕ)
+    → ((given t p >>= λ r. some (f r)) >>= λ x. some (set d x)) ≡ some (set d v)
+    → f p ≡ v
+divided true p f d v e = told d d (f p) v e
+divided false p f d v e = absurd (none-ne-some (set d v) e)
+
+small_cut : (s : Size) (n : ℕ) → n ≤ 4294967295 → truncate (size s) n ≡ n
+small_cut Size.S32 n few = omega
+small_cut Size.S64 n few = omega
+
+pub div_most : (s : Size) (d : Reg) (a : Operand) (n x area : ℕ) (ρ : Regs) (m : Mem) (v : ℕ)
+    → 0 < n
+    → n ≤ 4294967295
+    → truncate w64 (operand ρ a) ≤ x
+    → effect area ρ m (Inst.Div DivOp.Div s d a (Operand.Imm n)) ≡ some (set d.id v)
+    → v ≤ x / n
+unfolding effect div divide
+div_most s d a n x area ρ m v positive few bound says =
+    let w = size s in
+    let p = truncate w (operand ρ a) in
+    let q = truncate w n in
+    let same : p / q ≡ v =
+      divided (ltb 0 q && ltb (p / q) (2 ^ bits w)) (p / q, p % q) (λ r. r.0) d.id v says in
+    let low = size_low s (operand ρ a) in
+    rw (sym same, small_cut s n few) (div_grows p x n positive omega)
+
+pub div_row :
+    (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (s : Size) (d : Reg) (a : Operand) (n x : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d (Inst.Div DivOp.Div s d a (Operand.Imm n))
+    → 0 < n
+    → n ≤ 4294967295
+    → Most (loop_of f t) (Small b) a x
+    → RowMost b f t u (x / n)
+div_row b f t u s d a n x l is positive few most =
+    row_gives b f t u d (Inst.Div DivOp.Div s d a (Operand.Imm n)) (x / n) l is refl
+      λ area m₀ F j small up given says.
+        let v = F (suc j) d.id in
+        let word =
+          div_most s d a n x area (F (suc j)) m₀ v positive few (most area m₀ F j small up given)
+            says in
+        let low = mod-le v (2 ^ 64) in omega
+
+pub rem_Tells : (s : Size) (d : Reg) (a : Operand) (n : ℕ)
+    → 0 < n
+    → n ≤ 4294967295
+    → Tells (Inst.Div DivOp.Rem s d a (Operand.Imm n)) d (n - 1)
+unfolding effect div divide
+rem_Tells s d a n positive few area ρ m v says =
+    let w = size s in
+    let p = truncate w (operand ρ a) in
+    let q = truncate w n in
+    let same : p % q ≡ v =
+      divided (ltb 0 q && ltb (p / q) (2 ^ bits w)) (p / q, p % q) (λ r. r.1) d.id v says in
+    let below : p % n < n = mod-lt p positive in rw (sym same, small_cut s n few) omega
+
+-- a division's value fits its size
+every_got : (P : ℕ → Type 0) (o : Maybe' ℕ) (d v : ℕ)
+    → IfSome o P
+    → (o >>= λ x. some (set d x)) ≡ some (set d v)
+    → P v
+every_got P (some r) d v p e = subst P (told d d r v e) p
+every_got P none d v p e = absurd (none-ne-some (set d v) e)
+
+abbrev any : W → Facts
+any w = known 0 (mask_of w) 0
+
+in_any : (w : W) (x : ℕ) → x < 2 ^ bits w → Meets (any w) x
+in_any w x small = between omega omega
+
+div_top : (op : DivOp) (w : W) (x y d v : ℕ)
+    → x < 2 ^ bits w
+    → y < 2 ^ bits w
+    → (div op w x y >>= λ z. some (set d z)) ≡ some (set d v)
+    → v ≤ 2 ^ bits w - 1
+div_top DivOp.Div w x y d v p q e =
+    omega ((every_got _ _ d v (div_sound w (any w) (any w) x y (in_any w x p) (in_any w y q)) e).1)
+div_top DivOp.Rem w x y d v p q e =
+    omega ((every_got _ _ d v (rem_sound w (any w) (any w) x y (in_any w x p) (in_any w y q)) e).1)
+div_top DivOp.SignedDiv w x y d v p q e =
+    (every_got _ _ d v (signed_div_sound w (any w) (any w) omega x y (in_any w x p) (in_any w y q))
+      e).1
+div_top DivOp.SignedRem w x y d v p q e =
+    (every_got _ _ d v (signed_rem_sound w (any w) (any w) omega x y (in_any w x p) (in_any w y q))
+      e).1
+
+pub div_Tells : (op : DivOp) (s : Size) (d : Reg) (a b : Operand)
+    → Tells (Inst.Div op s d a b) d (2 ^ bits (size s) - 1)
+unfolding effect
+div_Tells op s d a b area ρ m v says =
+    let w = size s in
+    let positive = two-pow-pos (bits w) in
+    div_top op w (truncate w (operand ρ a)) (truncate w (operand ρ b)) d.id v (mod-lt _ positive)
+      (mod-lt _ positive) says
+
+pub zext_row : (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (w : Width) (d a : Reg) (x : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d (Inst.Zext w d a)
+    → Most (loop_of f t) (Small b) (Operand.Reg a) x
+    → RowMost b f t u (min x (2 ^ bits (width w) - 1))
+unfolding effect
+zext_row b f t u w d a x l is most =
+    row_gives b f t u d (Inst.Zext w d a) (min x (2 ^ bits (width w) - 1)) l is refl
+      λ area m₀ F j small up given says.
+        let ρ = F (suc j) in
+        let v = ρ d.id in
+        let same : truncate (width w) (ρ a.id) ≡ v =
+          told d.id d.id (truncate (width w) (ρ a.id)) v says in
+        let bound = most area m₀ F j small up given in
+        let narrow = width_low w (ρ a.id) in
+        let full =
+          (le-two-pow-sub-one_iff (bits (width w))).1
+            (mod-lt (ρ a.id) (two-pow-pos (bits (width w)))) in
+        let low = mod-le v (2 ^ 64) in omega
+
+pub fits_row : (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (w : Width) (d a : Reg) (x : ℕ)
+    → u < len_of f t
+    → row_of f t u ≡ gives d (Inst.AssumeFits w d a)
+    → Most (loop_of f t) (Small b) (Operand.Reg a) x
+    → RowMost b f t u (min x (2 ^ bits (width w) - 1))
+unfolding effect
+fits_row b f t u w d a x l is most =
+    row_gives b f t u d (Inst.AssumeFits w d a) (min x (2 ^ bits (width w) - 1)) l is refl
+      λ area m₀ F j bytes up given says.
+        let ρ = F (suc j) in
+        let v = ρ d.id in
+        let (fits, told_is) =
+          given_holds (ltb (ρ a.id) (2 ^ bits (width w))) (set d.id (ρ a.id)) (set d.id v) says in
+        let same : ρ a.id ≡ v = ap value_of told_is in
+        let small : ρ a.id < 2 ^ bits (width w) =
+          lt_of_Passes-ltb (ρ a.id) (2 ^ bits (width w)) (rw fits tt) in
+        let bound = most area m₀ F j bytes up given in let low = mod-le v (2 ^ 64) in omega
+
+pub Load-row : (b : Bounds) (f : Func) (t : Turn) (u : ℕ) (w : Width) (d : Reg) (a : Addr)
+    → u < len_of f t
+    → row_of f t u ≡ loads w d a
+    → RowMost b f t u (2 ^ bits (width w) - 1)
+Load-row b f t u w d a l is = λ d' named area m₀ F j small up given.
+    let same : d.id ≡ d'.id =
+      some-injective _ _ (ap (λ (x : Row). output (inst_of x)) (sym is) ∙ named) in
+    let v = F (suc j) d.id in
+    let word : v ≤ 2 ^ bits (width w) - 1 =
+      up.turns j u (loads w d a) omega (row_at_lem f t u l ∙ ap some is) in
+    let low = mod-le v (2 ^ 64) in rw (sym same) omega
+
+pub listed_more : (b : Bounds) (f : Func) (t : Turn) (reg : Reg)
+    → Shapely b
+    → Listed b f t
+    → b.nlisted < 4
+    → Unwritten (rows_of f t) reg.id
+    → Read f t reg.id
+    → (i : ℕ) → i < b.nlisted + 1
+    → Unwritten (rows_of f t) (get_or (put b.listed b.nlisted reg) i (record { id = 0 })).id
+      × Read f t (get_or (put b.listed b.nlisted reg) i (record { id = 0 })).id
+listed_more b f t reg shape listed few un read i l = elim (dec_lt i b.nlisted) [
+  | yes early ↦
+      rw (get_or-set_other b.listed b.nlisted i reg (record { id = 0 }) λ e. omega) (listed i early)
+  | no late ↦
+      let same : i ≡ b.nlisted = omega in
+      rw (same, get_or-set_same b.listed b.nlisted reg (record { id = 0 }) (omega shape.1))
+        (un, read)
+]
+
+pub moved : (a b : Bounds) (f : Func) (t : Turn) → a ≡ b → Listed b f t → Listed a f t
+moved a b f t same listed = subst (λ (x : Bounds). Listed x f t) (sym same) listed
+
+IsAmong-first :
+    (o : Operand) (xs : List Operand) (r : Reg) → o ≡ Operand.Reg r → Among r.id (o ∷ xs)
+IsAmong-first o xs r e = rw e λ all. all.0 refl
+
+IsAmong-second :
+    (o p : Operand) (xs : List Operand) (r : Reg) → p ≡ Operand.Reg r → Among r.id (o ∷ p ∷ xs)
+IsAmong-second o p xs r e all = IsAmong-first p xs r e all.1
+
+pub Below-left : (n : ℕ) (xs ys : List ℕ) → Below n (xs ++ ys) → Below n xs
+Below-left n [] ys h = tt
+Below-left n (x ∷ xs) ys h = (h.0, Below-left n xs ys h.1)
+
+Below-right : (n : ℕ) (xs ys : List ℕ) → Below n (xs ++ ys) → Below n ys
+Below-right n [] ys h = h
+Below-right n (x ∷ xs) ys h = Below-right n xs ys h.1
+
+Readable-of : (f : Func) (t : Turn) (row : ℕ) (o : Operand)
+    → row < len_of f t
+    → ((r : Reg) → o ≡ Operand.Reg r → Among r.id (inputs (row_at f t row)))
+    → Below f.nregs (operand_regs o)
+    → Readable f t o
+Readable-of f t row (Operand.Imm n) l among below = tt
+Readable-of f t row (Operand.Reg r) l among below = (inl (row, l, among r refl), below.0)
+
+-- the two operands of a row, where the row's inputs start with them and its reads with their
+-- registers
+pub pair_Readable : (f : Func) (t : Turn) (row : ℕ) (a c : Operand) (rest : List Operand)
+    → row < len_of f t
+    → inputs (row_at f t row) ≡ a ∷ c ∷ rest
+    → Below f.nregs (operand_regs a ++ operand_regs c)
+    → Readable f t a × Readable f t c
+pair_Readable f t row a c rest l is both =
+    (Readable-of f t row a l (λ r e. rw is (IsAmong-first a (c ∷ rest) r e))
+        (Below-left f.nregs (operand_regs a) (operand_regs c) both),
+      Readable-of f t row c l (λ r e. rw is (IsAmong-second a c rest r e))
+        (Below-right f.nregs (operand_regs a) (operand_regs c) both))
+
+-- what a row reads is below the function's registers
+pub row-Below : (f : Func) (t : Turn) (row : ℕ)
+    → Shaped f
+    → InTable f t
+    → row < len_of f t
+    → Below f.nregs (line_reads (line_of f (row_at f t row)))
+row-Below f t row shaped table l = (shaped.rows (t.insts.first + row) (omega table.1)).1
+
+abbrev reg_id : Maybe Reg → ℕ
+reg_id Maybe.none = 0
+reg_id (Maybe.some p) = p.id
+
+abbrev option_is_some : Maybe Reg → Bool
+option_is_some Maybe.none = false
+option_is_some (Maybe.some p) = true
+
+taken_not-None : (p : Reg) → Maybe.some p ≡ Maybe.none → ⊥
+taken_not-None p e = true≢false (ap option_is_some e)
+
+moved_cond : (later : Bool) (d p : Reg)
+    → carried_of (cond later (carries d p) (gives d (Inst.Move d (Operand.Reg p)))) ≡ Maybe.none
+    → cond later (carries d p) (gives d (Inst.Move d (Operand.Reg p)))
+      ≡ gives d (Inst.Move d (Operand.Reg p))
+moved_cond true d p e = absurd (taken_not-None p e)
+moved_cond false d p e = refl
+
+-- a move that takes nothing from the turn before gives its word
+pub Moved-row : (f : Func) (t : Turn) (u : ℕ) (d : Reg) (a : Operand)
+    → row_at f t u ≡ Inst.Move d a
+    → Maybe.none ≡ carried_of (row_of f t u)
+    → row_of f t u ≡ gives d (Inst.Move d a)
+Moved-row f t u d (Operand.Imm n) is gone = ap (as_row (writes_after f t u)) is
+Moved-row f t u d (Operand.Reg p) is gone =
+    let row = ap (as_row (writes_after f t u)) is in
+    let later = writes_after f t u p.id in row ∙ moved_cond later d p (sym (rw row at gone))
+
+-- what a row outputs is what written says
+same_Reg : (d dd : Reg) (x : ℕ) → Maybe.some d ≡ Maybe.some dd → some d.id ≡ some x → dd.id ≡ x
+same_Reg d dd x e o = sym (ap reg_id e) ∙ some-injective _ _ o
+
+none-some : (dd : Reg) → Maybe.none ≡ Maybe.some dd → ⊥
+none-some dd e = taken_not-None dd (sym e)
+
+moved_out : (later : Bool) (d p : Reg)
+    → output (inst_of (cond later (carries d p) (gives d (Inst.Move d (Operand.Reg p)))))
+      ≡ some d.id
+moved_out true d p = refl
+moved_out false d p = refl
+
+pub out_written : (later : ℕ → Bool) (i : Inst) (dd : Reg) (x : ℕ)
+    → output (inst_of (as_row later i)) ≡ some x
+    → written_by i ≡ Maybe.some dd
+    → dd.id ≡ x
+out_written later Inst.Nop dd x o e = absurd (none-some dd e)
+out_written later (Inst.Move v1 (Operand.Imm n)) dd x o e = same_Reg v1 dd x e o
+out_written later (Inst.Move v1 (Operand.Reg p)) dd x o e =
+    same_Reg v1 dd x e (sym (moved_out (later p.id) v1 p) ∙ o)
+out_written later (Inst.Bin v1 v2 v3 v4 v5) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Div v1 v2 v3 v4 v5) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Un v1 v2 v3 v4) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Zext v1 v2 v3) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.Sext v1 v2 v3 v4) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.AssumeFits v1 v2 v3) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.AssumeIs v2 v3 v1) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.Set v1 v2) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.Select v1 v2 v3 v4) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.Lea v1 v2) dd x o e = same_Reg v1 dd x e o
+out_written later (Inst.Load v1 v2 v3) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.Store v1 v2 v3) dd x o e = absurd (none-some dd e)
+out_written later (Inst.Copy v1 v2 v3 v4) dd x o e = absurd (none-some dd e)
+out_written later (Inst.Bulk v1 v2 v3 v4) dd x o e = absurd (none-some dd e)
+out_written later (Inst.FloatBin v1 v2 v3 v4 v5) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Lanes v1 v2 v3 v4 v5) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Address v3 v2) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.FloatNeg v1 v2 v3) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.IntToFloat v1 v2 v3 v4) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.FloatToInt v1 v2 v3 v4) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Three v1 v3 v4 v2 c₃) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.Block v1 hi v3 v4 v2 c₃) dd x o e = same_Reg v3 dd x e o
+out_written later (Inst.FloatToFloat v1 v2 v3) dd x o e = same_Reg v2 dd x e o
+out_written later (Inst.Call v1 v2 v3) dd x o e = absurd (none-some dd e)
+out_written later (Inst.Havoc v1) dd x o e = absurd (none-some dd e)
+
+pub kept_row : (b : Bounds) (f : Func) (t : Turn) (u v z : ℕ) (dd : Reg)
+    → written_by (row_at f t u) ≡ Maybe.some dd
+    → RowMost b f t u v
+    → Always (loop_of f t) dd z
+    → RowMost b f t u (min v z)
+kept_row b f t u v z dd written row always d named area m₀ F j small up given =
+    let same : dd.id ≡ d.id =
+      out_written (writes_after f t u) (row_at f t u) dd d.id named written in
+    let first = row d named area m₀ F j small up given in
+    let second = always area m₀ F j up in
+    let moved : truncate w64 (F (suc j) d.id) ≤ z = rw same at second in omega
+
+Small-same : (a b : Bounds)
+    → a.kept ≡ b.kept
+    → a.listed ≡ b.listed
+    → a.nlisted ≡ b.nlisted
+    → a.handed ≡ b.handed
+    → a.nhanded ≡ b.nhanded
+    → (ρ : Regs) → Small a ρ
+    → Small b ρ
+Small-same a b kept listed many handed hands ρ small =
+    (λ i l. rw (sym kept, sym listed) (small.0 i (rw many l)),
+      λ k l. rw (sym handed) (small.1 k (rw hands l)))
+
+-- a row filled, beside those before it
+Filled-more : (b b' : Bounds) (f : Func) (t : Turn) (row v : ℕ)
+    → ((u : ℕ) → u < row → get_or b'.most u 0 ≡ get_or b.most u 0)
+    → get_or b'.most row 0 ≡ v
+    → ((ρ : Regs) → Small b' ρ → Small b ρ)
+    → FilledTo b f t row
+    → RowMost b f t row v
+    → FilledTo b' f t (row + 1)
+Filled-more b b' f t row v others here small filled last u d l named area m₀ F j bytes up given =
+    elim (dec_lt u row) [
+      | yes early ↦
+          rw (others u early) (filled u d early named area m₀ F j bytes up (small (F 0) given))
+      | no late ↦
+          let same : u ≡ row = omega in
+          rw (same, here) (last d (rw same at named) area m₀ F j bytes up (small (F 0) given))
+    ]
+
+-- one turn of fill's loop
+pub stepped : (b b' : Bounds) (f : Func) (t : Turn) (row v kept : ℕ) (listed : List Reg) (many : ℕ)
+    → Shapely b
+    → length b'.most ≡ 512
+    → ((u : ℕ) → u < row → get_or b'.most u 0 ≡ get_or b.most u 0)
+    → get_or b'.most row 0 ≡ v
+    → b'.kept ≡ b.kept
+    → b'.listed ≡ b.listed
+    → b'.nlisted ≡ b.nlisted
+    → b'.handed ≡ b.handed
+    → b'.nhanded ≡ b.nhanded
+    → FilledTo b f t row
+    → RowMost b f t row v
+    → b.kept ≡ kept
+    → b.listed ≡ listed
+    → b.nlisted ≡ many
+    → Shapely b'
+      × FilledTo b' f t (row + 1)
+      × (b'.kept ≡ kept)
+      × (b'.listed ≡ listed)
+      × (b'.nlisted ≡ many)
+stepped b b' f t row v kept listed many shape long others here kept' listed' many' handed' hands'
+      filled last k₀ l₀ n₀ =
+    ((long, rw listed' shape.1, rw many' shape.2, rw handed' shape.3, rw hands' shape.4),
+      Filled-more b b' f t row v others here (Small-same b' b kept' listed' many' handed' hands')
+        filled last,
+      kept' ∙ k₀, listed' ∙ l₀, many' ∙ n₀)
+
+pub put_other : (l : List ℕ) (row v u : ℕ) → u < row → get_or (put l row v) u 0 ≡ get_or l u 0
+put_other l row v u few = get_or-set_other l row u v 0 λ e. omega
+
+pub put_same : (l : List ℕ) (row v : ℕ) → row < length l → get_or (put l row v) row 0 ≡ v
+put_same l row v few = get_or-set_same l row v 0 few
+
+pub put-length : (l : List ℕ) (row v : ℕ) → length (put l row v) ≡ length l
+put-length l row v = length-set l row v

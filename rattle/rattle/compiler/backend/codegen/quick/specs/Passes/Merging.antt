@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one load may take the place of a word that is put together from loads of its bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Passes.Recalling use IsBefore, Leads, spares_memory
+from Rattle.flat_ir.specs.Program use Program, SameHeader, op_at
+from Rattle.flat_ir.types use Kind, Op
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Words that point into no hidden object
+
+-- With `is_clean`, no hidden object holds such a pointer.
+abbrev pub by_operands : Kind → (first second variable is_clean : Bool) → Bool
+by_operands Kind.Constant _ _ _ _ = true
+by_operands Kind.Incoming _ _ _ _ = true
+by_operands Kind.Symbol _ _ _ _ = true
+by_operands Kind.Multiply _ _ _ _ = true
+by_operands Kind.Compare _ _ _ _ = true
+by_operands Kind.Load first _ _ is_clean = first || is_clean
+by_operands Kind.Address first _ _ _ = first
+by_operands Kind.Alu first _ _ _ = first
+by_operands Kind.Shift first _ _ _ = first
+by_operands Kind.Extend first _ _ _ = first
+by_operands Kind.Insert first second _ _ = first && second
+by_operands Kind.Select first second _ _ = first && second
+by_operands Kind.Get _ _ variable _ = variable
+by_operands _ _ _ _ _ = false
+
+abbrev pub may_be_plain : (is_clean : Bool) (value variable : ℕ → Bool) → Op → Bool
+may_be_plain is_clean value variable op =
+    by_operands op.kind (value op.a) (value op.b) (variable op.c) is_clean
+
+abbrev pub HidesNone : (is_clean : Bool) (value : ℕ → Bool) → Op → Type 0
+HidesNone is_clean value op =
+    op.kind ≡ Kind.Store → is_clean ≡ true → (value op.a ≡ true) ⊎ (value op.c ≡ true)
+
+abbrev pub IsPlainAt : (is_clean : Bool) (value variable : ℕ → Bool) (position : ℕ) → Op → Type 0
+IsPlainAt is_clean value variable position op =
+    (value position ≡ true → may_be_plain is_clean value variable op ≡ true)
+    × (op.kind ≡ Kind.Set → variable op.c ≡ true → value op.a ≡ true)
+    × HidesNone is_clean value op
+
+abbrev pub ArePlain : Program → (is_clean : Bool) (value variable : ℕ → Bool) → Type 0
+ArePlain program is_clean value variable =
+    (position : ℕ) → IsPlainAt is_clean value variable position (op_at program position)
+
+-- ## Pieces
+
+-- Its offset has room for eight more.
+pub record IsWhole (whole : Op) : Type 0 where
+  pub kind : whole.kind ≡ Kind.Load
+  pub width : (whole.width ≡ 2) ⊎ (whole.width ≡ 4) ⊎ (whole.width ≡ 8)
+  pub is_unsigned : whole.c ≡ 0
+  pub offset : (whole.d + 8 ≤ 2 ^ 31) ⊎ (2 ^ 31 ≤ whole.d) × (whole.d + 1 ≤ 2 ^ 32)
+
+abbrev pub piece_of : (whole : Op) (start width class : ℕ) → Op
+piece_of whole start width class = record whole {
+  width = width;
+  class = class;
+  d = (whole.d + start) % 2 ^ 32;
+}
+
+abbrev pub MovesUp : Op → (piece start : ℕ) → Type 0
+MovesUp op piece start =
+    (op.kind ≡ Kind.Shift) × (op.x ≡ 4) × (op.a ≡ piece) × (op.b ≡ 0) × (op.d ≡ 8 * start)
+
+-- The operation puts a piece above the low bytes.
+pub data Joins (program : Program) (op : Op) (low piece start width : ℕ) : Type 0 where
+  inserts :
+      (op.kind ≡ Kind.Insert) × (op.d ≡ 0)
+      → (op.a ≡ low) × (op.b ≡ piece) × (op.x ≡ start) × (op.width ≡ width)
+      → Joins program op low piece start width
+  combines : (high : ℕ)
+      → (op.kind ≡ Kind.Alu) × (op.x ≡ 1)
+      → (op.a ≡ low) × (op.b ≡ high) ⊎ (op.a ≡ high) × (op.b ≡ low)
+      → MovesUp (op_at program high) piece start
+      → (start + width ≤ (op_at program high).width) × (start + width ≤ op.width)
+      → Joins program op low piece start width
+
+mod _ (program : Program) (whole : Op) (top : ℕ) where
+  -- What it loaded is still there at the top.
+  pub record IsPiece (position start width : ℕ) : Type 0 where
+    pub class : ℕ
+    pub is_word : class ≤ 8
+    pub is_op : op_at program position ≡ piece_of whole start width class
+    pub fits : start + width ≤ 8
+    pub at : ℕ
+    pub is_before : IsBefore program position at
+    pub leads : Leads program spares_memory at top
+
+  -- The value is the whole's low bytes.
+  pub data Gathers : (position bytes : ℕ) → Type 0 where
+    begins : {position bytes : ℕ} → IsPiece position 0 bytes → Gathers position bytes
+    adds : {position bytes : ℕ} (low piece start width : ℕ)
+        → Joins program (op_at program position) low piece start width
+        → start + width ≡ bytes
+        → Gathers low start
+        → IsPiece piece start width
+        → Gathers position bytes
+
+pub record Merges (old new : Program) : Type 0 where
+  pub header : SameHeader old new
+  pub same_size : (length new.ops ≡ length old.ops) × (new.is_float ≡ old.is_float)
+  pub top : ℕ
+  pub others : (position : ℕ) → ¬ (position ≡ top) → op_at new position ≡ op_at old position
+  pub same_class : (op_at new top).class ≡ (op_at old top).class
+  pub is_whole : IsWhole (op_at new top)
+  pub gathers : Gathers old (op_at new top) top top (op_at new top).width
+  pub is_clean : Bool
+  pub value : ℕ → Bool
+  pub variable : ℕ → Bool
+  pub are_plain : ArePlain old is_clean value variable
+  pub is_plain : value (op_at new top).a ≡ true

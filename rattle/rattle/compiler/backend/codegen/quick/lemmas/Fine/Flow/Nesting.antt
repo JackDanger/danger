@@ -1,0 +1,315 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that makes its own labels, and finishes them.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Internal.Flow use
+    Closes, ClosesOwn, Enters, Flow, HasFlow, IsOwn, JumpsTo, KeepsFlow, KeepsFlowIf, Leaves,
+    MayJump, MayReach, MayStart, Opens, OpensOwn, Passes, Running, Tries, closing, entering, opening
+from Rattle.flat.specs.Lemmas.Fine.Flow.Building use
+    flows_in, jumps_are_late, open_exists, same_flow, starts_before
+from Rattle.flat.types use builder-Builder as Builder
+from RattleLists.Cases use by_test
+from RattleLists.Members use in_front_or_last
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- The later flow differs only in newer labels, and in loops inside.
+pub record IsAbove (labels : ℕ) (flow later : Flow) : Type 0 where
+  pub same : (label : ℕ)
+      → label < labels
+      → (later.is_open label ≡ flow.is_open label)
+        × (later.since label ≡ flow.since label)
+        × (later.is_unused label ≡ flow.is_unused label)
+  pub loops : (it : Running) → IsIn it flow.loops → IsIn it later.loops
+
+pub above_itself : (labels : ℕ) (flow : Flow) → IsAbove labels flow flow
+above_itself _ _ = record { same = λ _ _. (refl, refl, refl); loops = λ _ it. it }
+
+mod _ {labels : ℕ} {flow later : Flow} (above : IsAbove labels flow later) (label : ℕ)
+    (is_new : labels ≤ label) where
+  apart : (other : ℕ) → other < labels → eqb other label ≡ false
+  apart _ early = grind_qf only (early, is_new)
+
+  pub above_opening : (position : ℕ) (is_unused : Bool)
+      → IsAbove labels flow (opening label position is_unused later)
+  above_opening _ _ = record {
+    same = λ other early. rw (apart other early) (above.same other early);
+    loops = above.loops;
+  }
+
+  pub above_closing : IsAbove labels flow (closing label later)
+  above_closing = record {
+    same = λ other early. rw (apart other early) (above.same other early);
+    loops = above.loops;
+  }
+
+  pub above_entering : (start : ℕ) → IsAbove labels flow (entering label start later)
+  above_entering _ = record {
+    same = λ other early. rw (apart other early) (above.same other early);
+    loops = λ it listed. inr (above.loops it listed);
+  }
+
+mod _ (b : Builder) {flow later : Flow} (was : HasFlow b flow)
+    (above : IsAbove (length b.targets) flow later) where
+  pub still_may_jump : (label : ℕ) → MayJump flow label → MayJump later label
+  still_may_jump label (inl (is_open, used)) =
+      let (opened, _, unused) =
+        above.same label (open_exists b.ops b.targets flow label was is_open) in
+      inl (opened ∙ is_open, unused ∙ used)
+  still_may_jump _ (inr (it, listed, same)) = inr (it, above.loops it listed, same)
+
+  pub still_may_reach : (labels : List ℕ) → MayReach flow labels → MayReach later labels
+  still_may_reach _ may label listed = still_may_jump label (may label listed)
+
+  pub still_own : (label : ℕ) → later.loops ≡ flow.loops → IsOwn flow label → IsOwn later label
+  still_own label loops own =
+      let (opened, since, unused) =
+        above.same label (open_exists b.ops b.targets flow label was own.is_open) in
+      record {
+        is_open = opened ∙ own.is_open;
+        is_used = unused ∙ own.is_used;
+        is_inside = rw (loops, since) own.is_inside;
+      }
+
+  -- Each newer label is closed again.
+  pub comes_back : (new : Builder)
+      → length b.targets ≤ length new.targets
+      → later.loops ≡ flow.loops
+      → ((label : ℕ) → length b.targets ≤ label → later.is_open label ≡ flow.is_open label)
+      → HasFlow new later
+      → HasFlow new flow
+  comes_back new more loops closed =
+      let exist = λ (label : ℕ). open_exists b.ops b.targets flow label was in
+      same_flow new.ops new.targets later flow (sym loops)
+        (λ label _.
+          by_test (ltb label (length b.targets))
+            (λ early.
+              let (opened, since, unused) = above.same label (grind_qf only early) in
+              (sym opened, λ _. (sym since, λ is_so. unused ∙ is_so)))
+            λ late.
+              let same = closed label (grind_qf only late) in
+              (sym same,
+                λ is_open. absurd (grind_qf only (late, exist label (sym same ∙ is_open)))))
+        λ label is_open. omega only (exist label is_open, more)
+
+pub is_own : (b : Builder) (flow : Flow) (label : ℕ)
+    → HasFlow b flow
+    → IsOwn (opening label (length b.ops) false flow) label
+is_own b flow label was =
+    let same : eqb label label ≡ true = grind_qf only in
+    record {
+      is_open = rw same refl;
+      is_used = rw same refl;
+      is_inside = rw same (starts_before b.ops b.targets flow was);
+    }
+
+pub own_may_jump : {flow : Flow} {label : ℕ} → IsOwn flow label → MayJump flow label
+own_may_jump own = inl (own.is_open, own.is_used)
+
+pub other_is_own : {flow : Flow} {label : ℕ} (other : ℕ)
+    → ¬ (label ≡ other)
+    → IsOwn flow label
+    → IsOwn (closing other flow) label
+other_is_own {label = label} other differs own =
+    let apart : eqb label other ≡ false = grind_qf only differs in
+    record { is_open = rw apart own.is_open; is_used = own.is_used; is_inside = own.is_inside }
+
+pub closes_own : (old new : Builder) (label : ℕ) → Closes old new label → ClosesOwn old new label
+closes_own old _ label closes flow own was =
+    closes flow (own.is_open,
+        λ it from listed is_it. omega only (own.is_inside it listed,
+          jumps_are_late old.ops old.targets flow label from was own.is_open is_it))
+      was
+
+pub opens_own : (old new : Builder) (label : ℕ) → Opens old new label → OpensOwn old new label
+opens_own _ _ _ (is_next, opens) = (is_next, λ flow. opens flow false)
+
+pub reaches_more : (flow : Flow) (labels : List ℕ) (label : ℕ)
+    → MayReach flow labels
+    → MayJump flow label
+    → MayReach flow (labels ++ [ label ])
+reaches_more _ labels label may own other listed =
+    elim (in_front_or_last labels label other listed) [
+      | inl early ↦ may other early
+      | inr same ↦ rw same own
+    ]
+
+mod _ (Allows : Flow → Type 0) (first opened filled last : Builder) (label : ℕ)
+    (lasts : (flow later : Flow)
+      → HasFlow first flow
+      → IsAbove (length first.targets) flow later
+      → Allows flow
+      → Allows later)
+    (more : length first.targets ≤ length last.targets) where
+  -- The code between may jump to the label.
+  pub skips :
+      OpensOwn first opened label
+      → KeepsFlowIf opened filled (λ flow. Allows flow × IsOwn flow label)
+      → ClosesOwn filled last label
+      → KeepsFlowIf first last Allows
+  skips (is_next, opens) between closes flow allows was =
+      let labels = length first.targets in
+      let inside = opening label (length first.ops) false flow in
+      let above = above_opening (above_itself labels flow) label (omega only is_next) _ false in
+      let own = is_own first flow label was in
+      comes_back first was (above_closing above label (omega only is_next)) last more refl
+        (λ other _.
+          by_test (eqb other label)
+            (λ same.
+              by_test (flow.is_open other)
+                (λ is_open. absurd (
+                  grind_qf only
+                    (same, is_next, open_exists first.ops first.targets flow other was is_open)))
+                λ closed. rw (same, closed) refl)
+            λ apart. rw apart refl)
+        (closes inside own
+          (between inside (lasts flow inside was above allows, own) (opens flow was)))
+
+  -- The code between may jump back to the start.
+  pub repeats : (ready started : Builder)
+      → Opens first opened label × KeepsFlow opened ready
+      → Enters ready started label
+      → KeepsFlowIf started filled (λ flow. Allows flow × MayJump flow label)
+      → Leaves filled last label
+      → KeepsFlowIf first last Allows
+  repeats ready _ ((is_next, opens), prepares) enters between leaves flow allows was =
+      let labels = length first.targets in
+      let made = opening label (length first.ops) true flow in
+      let start = length ready.ops in
+      let inside = entering label start made in
+      let above = above_opening (above_itself labels flow) label (omega only is_next) _ true in
+      let within = above_entering above label (omega only is_next) start in
+      let same : eqb label label ≡ true = grind_qf only in
+      let is_ready = prepares made (opens flow true was) in
+      let own = (flows_in ready.ops ready.targets made is_ready).are_open label (rw same refl) in
+      let may : MayStart ready made label = (rw same refl,
+        λ from is_it. omega only ((own.if_unused (rw same refl)).1, (own.counts from is_it).1)) in
+      comes_back first was (above_closing above label (omega only is_next)) last more refl
+        (λ other _.
+          by_test (eqb other label)
+            (λ own_label.
+              by_test (flow.is_open other)
+                (λ is_open. absurd (
+                  grind_qf only (own_label, is_next,
+                    open_exists first.ops first.targets flow other was is_open)))
+                λ closed. rw (own_label, closed) refl)
+            λ apart. rw apart refl)
+        (leaves inside start flow.loops refl (
+          between inside (lasts flow inside was within allows,
+              inr (record { label = label; start = start }, inl refl, refl))
+            (enters made may is_ready)))
+
+-- A test goes to `other`, and the first branch goes to `done`.
+pub forks :
+    (labels : List ℕ) (first named ready taken left otherwise filled last : Builder)
+    (other done : ℕ)
+    → (Opens first named other × (length named.targets ≡ suc other)) × Opens named ready done
+    → KeepsFlowIf ready taken (λ flow. MayReach flow labels × MayJump flow other)
+    → JumpsTo taken left done × Closes left otherwise other
+    → Passes otherwise filled labels × Closes filled last done
+    → length first.targets ≤ length last.targets
+    → Passes first last labels
+forks labels first named ready taken left otherwise filled last other done
+      (((is_other, opens), longer), (is_done, opens_too)) tests (jumps, binds) (passes, ends) more
+      flow may was =
+    let count = length first.targets in
+    let one = opening other (length first.ops) false flow in
+    let both = opening done (length named.ops) false one in
+    let later = closing other both in
+    let has_one = opens flow false was in
+    let above_one = above_opening (above_itself count flow) other (omega only is_other) _ false in
+    let late : count ≤ done = omega only (is_other, longer, is_done) in
+    let above_both = above_opening above_one done late _ false in
+    let above_later = above_closing above_both other (omega only is_other) in
+    let own_other =
+      still_own named has_one (above_opening (above_itself _ one) done (omega only is_done) _ false)
+        other refl (is_own first flow other was) in
+    let own_done = is_own named one done has_one in
+    let after_jump = jumps both (own_may_jump own_done) (
+      tests both (still_may_reach first was above_both labels may, own_may_jump own_other)
+        (opens_too one false has_one)) in
+    let closed = λ (label : ℕ). open_exists first.ops first.targets flow label was in
+    comes_back first was (above_closing above_later done late) last more refl
+      (λ label is_new.
+        by_test (flow.is_open label) (λ is_open. absurd (omega only (is_new, closed label is_open)))
+          λ is_closed. rw is_closed (grind_qf only))
+      (closes_own filled last done ends later
+        (other_is_own other (omega only (is_other, longer, is_done)) own_done)
+        (passes later (still_may_reach first was above_later labels may)
+          (closes_own left otherwise other binds both own_other after_jump)))
+
+mod _ (first : Builder) where
+  pub reach_lasts : (labels : List ℕ) (flow later : Flow)
+      → HasFlow first flow
+      → IsAbove (length first.targets) flow later
+      → MayReach flow labels
+      → MayReach later labels
+  reach_lasts labels _ _ was above = still_may_reach first was above labels
+
+  pub jump_lasts : (label : ℕ) (flow later : Flow)
+      → HasFlow first flow
+      → IsAbove (length first.targets) flow later
+      → MayJump flow label
+      → MayJump later label
+  jump_lasts label _ _ was above = still_may_jump first was above label
+
+-- A word is filled in unless a test skips that.
+pub fills : (first opened filled last : Builder) (label : ℕ)
+    → length first.targets ≤ length last.targets
+    → OpensOwn first opened label
+    → KeepsFlow opened filled
+    → ClosesOwn filled last label
+    → KeepsFlow first last
+fills first opened filled last label more opens between closes flow =
+    skips (λ _. Unit) first opened filled last label (λ _ _ _ _ _. tt) more opens
+      (λ it _. between it) closes flow tt
+
+mod _ (first middle last : Builder) (taken next : ℕ) (tried : Tries first middle taken next) where
+  pub tries_more :
+      KeepsFlowIf middle last (λ flow. MayJump flow taken × MayJump flow next)
+      → Tries first last taken next
+  tries_more tests = elim tried [
+    | inl (same, jumps) ↦
+        inl (same, λ flow may was. tests flow (rw same may, may) (jumps flow may was))
+    | inr (is_new, opens) ↦ inr (is_new,
+        λ flow may was.
+          let above =
+            above_opening (above_itself _ flow) taken (omega only is_new) (length first.ops)
+              false in
+          tests _
+            (own_may_jump (is_own first flow taken was), still_may_jump first was above next may)
+            (opens flow may was))
+  ]
+
+  pub tried_all :
+      ¬ (taken ≡ next)
+      → length first.targets ≤ length last.targets
+      → Closes middle last taken
+      → JumpsTo first last next
+  tried_all differs more closes = elim tried [
+    | inl (same, _) ↦ absurd (differs same)
+    | inr (is_new, opens) ↦ λ flow may was.
+        let above =
+          above_opening (above_itself _ flow) taken (omega only is_new) (length first.ops) false in
+        comes_back first was (above_closing above taken (omega only is_new)) last more refl
+          (λ label late.
+            by_test (flow.is_open label)
+              (λ is_open.
+                absurd
+                  (omega only (late, open_exists first.ops first.targets flow label was is_open)))
+              λ is_closed. rw is_closed (grind_qf only))
+          (closes_own middle last taken closes _ (is_own first flow taken was) (opens flow may was))
+  ]
+
+  pub tried_one : taken ≡ next → next < length first.targets → JumpsTo first middle next
+  tried_one same exists = elim tried [
+    | inl (_, jumps) ↦ jumps
+    | inr (is_new, _) ↦ absurd (omega only (same, exists, is_new))
+  ]

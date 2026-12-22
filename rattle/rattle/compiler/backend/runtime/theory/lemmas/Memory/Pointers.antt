@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The linker's list of pointers, and what filling them in does to each item.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.link.specs.Memory use pointer_entries, pointer_entry
+from Rattle.link.specs.Placement use start_of_item
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use contents-Pointer as Pointer, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed, filled_in
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Widths use w64
+from native.List use get_or, length
+from std.Bool use Bool
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Spans : (ram : ℕ → ℕ) (address : ℕ) (bytes : List ℕ) → Type 0
+Spans ram address bytes = (i : ℕ) → i < length bytes → ram (address + i) ≡ get_or bytes i 0
+
+spans_rest : (ram : ℕ → ℕ) (address : ℕ) (front rest : List ℕ)
+    → Spans ram address (front ++ rest)
+    → Spans ram (address + length front) rest
+spans_rest ram address [] _ spans i inside = ap ram omega ∙ spans i inside
+spans_rest ram address (_ ∷ front) rest spans i inside =
+    ap ram omega
+    ∙ spans_rest ram (address + 1) front rest
+        (λ j below. ap ram omega ∙ spans (suc j) (omega only below)) i inside
+
+abbrev value_of : List ℕ → ℕ
+value_of [] = 0
+value_of (low ∷ rest) = low % 256 + 256 * value_of rest
+
+loads_front : (ram : ℕ → ℕ) (address : ℕ) (front rest : List ℕ)
+    → Spans ram address (front ++ rest)
+    → load (length front) address ram ≡ value_of front
+unfolding load
+loads_front _ _ [] _ _ = refl
+loads_front ram address (low ∷ front) rest spans =
+    let first : ram address ≡ low = ap ram omega ∙ spans 0 omega in
+    rw (first,
+      loads_front ram (address + 1) front rest
+        (spans_rest ram address [ low ] (front ++ rest) spans))
+
+loads_word : (ram : ℕ → ℕ) (address word : ℕ) (rest : List ℕ)
+    → word < 2 ^ 64
+    → Spans ram address (to_le_bytes w64 word ++ rest)
+    → load 8 address ram ≡ word
+loads_word ram address word rest is_word spans =
+    loads_front ram address (to_le_bytes w64 word) rest spans ∙ omega only is_word
+
+part_passes : {allows : ℕ → Bool} {whole : Range}
+    → AllPass allows whole
+    → (part : Range) → (whole.start ≤ part.start) × (end_of part ≤ end_of whole)
+    → AllPass allows part
+part_passes whole _ inside = record {
+  each = λ address above below. whole.each address omega omega;
+  is_low = omega only (inside, whole.is_low);
+}
+
+filled_in-append : (base : ℕ) (xs ys : List Entry) (bytes : ℕ → ℕ)
+    → filled_in base (xs ++ ys) bytes ≡ filled_in base ys (filled_in base xs bytes)
+filled_in-append _ [] _ _ = refl
+filled_in-append base (_ ∷ xs) ys _ = filled_in-append base xs ys _
+
+pub stored_is_pointwise : (count start word : ℕ) (old new : ℕ → ℕ) (address : ℕ)
+    → old address ≡ new address
+    → stored count start word old address ≡ stored count start word new address
+unfolding stored
+stored_is_pointwise zero _ _ _ _ _ same = same
+stored_is_pointwise (suc count) start word old new address same =
+    rw (stored_is_pointwise count (start + 1) (word / 256) old new address same)
+
+pub filling_is_pointwise : (base : ℕ) (entries : List Entry) (old new : ℕ → ℕ) (address : ℕ)
+    → old address ≡ new address
+    → filled_in base entries old address ≡ filled_in base entries new address
+filling_is_pointwise _ [] _ _ _ same = same
+filling_is_pointwise base (first ∷ rest) old new address same =
+    filling_is_pointwise base rest _ _ address
+      (stored_is_pointwise 8 (base + first.place) (base + first.target) old new address same)
+
+-- A pointer lies within its item, and its addend is smaller than user space.
+abbrev pub PointerFits : (size : ℕ) → Pointer → Type 0
+PointerFits size it = (it.offset + 8 ≤ size) × (it.addend < 2 ^ 47)
+
+mod _ (base : ℕ) (offset : Symbol → ℕ) where
+  abbrev pub entries_at : (start : ℕ) → List Pointer → List Entry
+  entries_at start =
+      map λ (it : Pointer). record {
+        place = start + it.offset;
+        target = offset it.target + it.addend;
+      }
+
+  abbrev pub entries_of : Definition → List Entry
+  entries_of it = entries_at (start_of_item offset it) (pointers_of it.contents)
+
+  pub pointers_miss : (start size address : ℕ)
+      → (address < base + start) ⊎ (base + start + size ≤ address)
+      → (pointers : List Pointer) → All (PointerFits size) pointers
+      → (bytes : ℕ → ℕ) → filled_in base (entries_at start pointers) bytes address ≡ bytes address
+  pointers_miss _ _ _ _ [] _ _ = refl
+  pointers_miss start size address outside (first ∷ rest) fit bytes =
+      pointers_miss start size address outside rest
+        (λ k d inside. fit (suc k) d (omega only inside)) _
+      ∙ (stored_writes 8 (base + (start + first.offset))
+            (base + (offset first.target + first.addend)) bytes).keeps
+          address (omega only (outside, fit 0 first omega))
+
+  mod _ (address : ℕ) where
+    abbrev pub Misses : Definition → Type 0
+    Misses it = (bytes : ℕ → ℕ) → filled_in base (entries_of it) bytes address ≡ bytes address
+
+    pub all_miss : (definitions : List Definition)
+        → All Misses definitions
+        → (bytes : ℕ → ℕ)
+        → filled_in base (flat_map entries_of definitions) bytes address ≡ bytes address
+    all_miss [] _ _ = refl
+    all_miss (first ∷ rest) miss bytes =
+        rw (filled_in-append base (entries_of first) (flat_map entries_of rest) bytes) (
+          all_miss rest (λ k d inside. miss (suc k) d (omega only inside)) _
+          ∙ miss 0 first omega bytes)
+
+    pub others_miss : (definitions : List Definition) (index : ℕ) (d : Definition)
+        → index < length definitions
+        → ((k : ℕ) (default : Definition)
+            → k < length definitions
+            → ¬ (k ≡ index)
+            → Misses (get_or definitions k default))
+        → (bytes : ℕ → ℕ)
+        → filled_in base (flat_map entries_of definitions) bytes address
+          ≡ filled_in base (entries_of (get_or definitions index d)) bytes address
+    others_miss [] _ _ inside _ _ = absurd omega
+    others_miss (first ∷ rest) zero _ _ miss bytes =
+        rw (filled_in-append base (entries_of first) (flat_map entries_of rest) bytes)
+          (all_miss rest (λ k d inside. miss (suc k) d (omega only inside) omega) _)
+    others_miss (first ∷ rest) (suc index) d is_index miss bytes =
+        rw (filled_in-append base (entries_of first) (flat_map entries_of rest) bytes) (
+          others_miss rest index d (omega only is_index)
+            (λ k default inside differs.
+              miss (suc k) default (omega only inside) (omega only differs))
+            _
+          ∙ filling_is_pointwise base (entries_of (get_or rest index d)) _ bytes address
+              (miss 0 first omega omega bytes))
+
+  mod _ (readable writable : ℕ → Bool) (ram : ℕ → ℕ) (low end : ℕ)
+      (is_readable : AllPass readable (range low (end - low)))
+      (is_small : (symbol : Symbol) → IsUserAddress (base + offset symbol)) where
+    -- These bytes, wherever they lie up to the end of the list, are these entries.
+    abbrev pub Lists : (bytes : List ℕ) → List Entry → Type 0
+    Lists bytes entries =
+        (address : ℕ)
+        → (low ≤ address) × (address + length bytes ≡ end)
+        → Spans ram address bytes
+        → IsListed readable writable ram base end entries address
+
+    abbrev pub MayBeFilled : (start size : ℕ) → List Pointer → Type 0
+    MayBeFilled start size pointers =
+        All (PointerFits size) pointers
+        × (end ≤ base + start)
+        × (0 < length pointers → AllPass writable (range (base + start) size))
+
+    lists_pointers : (start size : ℕ) (bytes : List ℕ) (entries : List Entry)
+        → Lists bytes entries
+        → (pointers : List Pointer) → MayBeFilled start size pointers
+        → Lists
+            (flat_map
+                (λ it. pointer_entry (start + it.offset) (offset it.target + it.addend))
+                pointers
+              ++ bytes)
+            (entries_at start pointers ++ entries)
+    lists_pointers _ _ _ _ lists [] _ = lists
+    lists_pointers start size bytes entries lists (first ∷ rest) (fit, is_above, may_write) =
+        λ address bounds spans.
+          let place = start + first.offset in
+          let target = offset first.target + first.addend in
+          let others =
+            flat_map (λ it. pointer_entry (start + it.offset) (offset it.target + it.addend)) rest
+            ++ bytes in
+          let inside = fit 0 first omega in
+          let is_writable = may_write omega in
+          ((part_passes is_readable _ (omega only bounds),
+              part_passes is_readable _ (omega only bounds),
+              part_passes is_writable _ (omega only inside)),
+            (loads_word ram address place (flat_map (to_le_bytes w64) [ 8, target ] ++ others)
+                (omega only (inside, is_writable.is_low)) spans,
+              loads_word ram (address + 16) target others
+                (omega only (inside, is_small first.target))
+                (spans_rest ram address (flat_map (to_le_bytes w64) [ place, 8 ])
+                  (to_le_bytes w64 target ++ others) spans)),
+            omega only (bounds, is_above, inside, is_small first.target),
+            lists_pointers start size bytes entries lists rest
+              (λ k d below. fit (suc k) d (omega only below), is_above, λ _. is_writable)
+              (address + 24) (omega only bounds)
+              (spans_rest ram address (pointer_entry place target) others spans))
+
+    pub lists_items : (definitions : List Definition)
+        → All
+            (λ it.
+              MayBeFilled (start_of_item offset it) (size_of it.contents) (pointers_of it.contents))
+            definitions
+        → Lists (flat_map (pointer_entries offset) definitions) (flat_map entries_of definitions)
+    lists_items [] _ = λ _ bounds _. omega only bounds
+    lists_items (first ∷ rest) may =
+        lists_pointers (start_of_item offset first) (size_of first.contents) _ _
+          (lists_items rest λ k d inside. may (suc k) d (omega only inside))
+          (pointers_of first.contents) (may 0 first omega)

@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts about the byte-level functions of `Tokens`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Text
+from Rattle.core.specs.Text.Char use is_ascii_whitespace
+from Rattle.syntax.specs.AnttText use antt_step, close_antt, is_code, literal_len
+from Rattle.syntax.specs.Characters use has_forbidden, is_forbidden
+from Rattle.syntax.specs.Lemmas.Lists use drop_step, slice_index-drop, slice_index_past
+from Rattle.syntax.specs.Literals use append_digits, digit_value, in_128_bits, is_digit_in
+from Rattle.syntax.specs.Tokens use
+    after_comment, after_trivia, block_len, close_braces, close_brackets, closed_block_len,
+    closing_quote, closing_raw, closing_slash, hash_count, is_closer, is_hash, is_opener, is_quote,
+    is_wide, is_word_byte, punctuation_token, quoted, raw_string, skip_trivia, starts_block,
+    starts_comment, starts_raw, unit_len
+from Rattle.syntax.types use antt_text-Mode as Mode
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLemmas.Lists use get_or_zero, prefix_length
+from RattleLemmas.Options use and_then
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from native.Bool use leb, ltb
+from native.List use drop, drop-drop, get_or-drop, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, get_or, none as None, some as Some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- No punctuation is longer than three bytes, or has a zero byte.
+pub punctuation_token_padded : (text : Text)
+    → punctuation_token text
+      ≡ punctuation_token [ get_or_zero text 0, get_or_zero text 1, get_or_zero text 2 ]
+unfolding punctuation_token
+punctuation_token_padded [] = refl
+punctuation_token_padded [ a ] = refl
+punctuation_token_padded [ a, b ] = refl
+punctuation_token_padded (a ∷ b ∷ c ∷ rest) = refl
+
+pub unit_len-by_index : (text : Text)
+    → unit_len text ≡ (
+        if get_or_zero text 0 == b'/' && get_or_zero text 1 == b'/'
+        then length text - length (after_comment text)
+        else if starts_block text then get_or (block_len text) (length text)
+        else if is_quote (get_or_zero text 0) then (quoted text).1
+        else if get_or_zero text 0 == b'r' && starts_raw text then (raw_string text).1
+        else 1)
+unfolding unit_len
+unit_len-by_index [] = grind_qf
+unit_len-by_index (byte ∷ rest) = grind_qf
+
+-- Each loop's function, one byte further on.
+
+starts_comment-cons : (marker byte : ℕ) (rest : Text)
+    → 0 < marker
+    → starts_comment marker (byte ∷ rest) ≡ (byte == marker) && (get_or_zero rest 0 == marker)
+unfolding starts_comment
+starts_comment-cons marker byte [] nonzero = grind_qf
+starts_comment-cons marker byte (next ∷ _) nonzero = grind_qf
+
+skip_trivia-comment : (text : Text) → skip_trivia true text ≡ skip_trivia false (after_comment text)
+unfolding skip_trivia after_comment after_trivia
+skip_trivia-comment [] = refl
+skip_trivia-comment (byte ∷ rest) = grind_qf (skip_trivia-comment rest)
+
+after_trivia-ignored : (ignored : ℕ) (text : Text)
+    → after_trivia ignored false text ≡ skip_trivia false (drop ignored text)
+unfolding skip_trivia after_trivia
+after_trivia-ignored zero text = refl
+after_trivia-ignored (suc ignored) [] = refl
+after_trivia-ignored (suc ignored) (_ ∷ rest) = after_trivia-ignored ignored rest
+
+skip_trivia-nil : skip_trivia false [] ≡ []
+unfolding skip_trivia after_trivia
+skip_trivia-nil = refl
+
+skip_trivia-cons : (byte : ℕ) (rest : Text)
+    → let len = closed_block_len (byte ∷ rest) in
+      skip_trivia false (byte ∷ rest) ≡ (
+        if is_ascii_whitespace byte then skip_trivia false rest
+        else if starts_comment b'/' (byte ∷ rest) then skip_trivia true rest
+        else if ltb 0 len then after_trivia (len - 1) false rest
+        else byte ∷ rest)
+unfolding skip_trivia after_trivia
+skip_trivia-cons byte rest = refl
+
+pub trivia_step : (text : Text) (at : ℕ)
+    → skip_trivia false (drop at text) ≡ (
+        if leb (length text) at then drop at text
+        else if is_ascii_whitespace (get_or_zero text at)
+        then skip_trivia false (drop (at + 1) text)
+        else if (get_or_zero text at == b'/') && (get_or_zero text (at + 1) == b'/')
+        then skip_trivia false (after_comment (drop (at + 1) text))
+        else if ltb 0 (closed_block_len (drop at text))
+        then skip_trivia false (drop (at + 1 + (closed_block_len (drop at text) - 1)) text)
+        else drop at text)
+trivia_step text at =
+    let rest = drop (at + 1) text in
+    let ignored = closed_block_len (drop at text) - 1 in
+    grind_qf (skip_trivia-nil, skip_trivia-cons (get_or_zero text at) rest,
+      after_trivia-ignored ignored rest, drop-drop ignored (at + 1) text, drop_step text at,
+      slice_index-drop text (at + 1), starts_comment-cons b'/' (get_or_zero text at) rest omega,
+      skip_trivia-comment rest)
+
+pub comment_step : (text : Text) (at : ℕ)
+    → after_comment (drop at text) ≡ (
+        if leb (length text) at || (get_or_zero text at == b'\n')
+        then drop at text
+        else after_comment (drop (at + 1) text))
+unfolding after_comment
+comment_step text at = grind_qf (drop_step text at)
+
+pub word_step : (text : Text) (at : ℕ)
+    → prefix_length is_word_byte (drop at text) ≡ (
+        if ltb at (length text) && is_word_byte (get_or_zero text at)
+        then 1 + prefix_length is_word_byte (drop (at + 1) text)
+        else 0)
+word_step text at = grind_qf (drop_step text at)
+
+pub wide_step : (text : Text) (at : ℕ)
+    → prefix_length is_wide (drop at text) ≡ (
+        if ltb at (length text) && is_wide (get_or_zero text at)
+        then 1 + prefix_length is_wide (drop (at + 1) text)
+        else 0)
+wide_step text at = grind_qf (drop_step text at)
+
+pub forbidden_step : (text : Text) (at : ℕ)
+    → has_forbidden (drop at text)
+      ≡ ltb at (length text)
+        && (is_forbidden
+              (get_or_zero text at)
+              (get_or_zero text (at + 1))
+              (get_or_zero text (at + 2))
+            || has_forbidden (drop (at + 1) text))
+unfolding has_forbidden
+forbidden_step text at =
+    let third : get_or_zero (drop (at + 1) text) 1 ≡ get_or_zero text (at + 2) =
+      grind get_or-drop in
+    grind_qf (drop_step text at, slice_index-drop text (at + 1))
+
+pub quote_step : (quote : ℕ) (is_escaped : Bool) (text : Text) (index : ℕ)
+    → closing_quote quote is_escaped index (drop index text) ≡ (
+        if leb (length text) index then None
+        else if not is_escaped && get_or_zero text index == quote then Some index
+        else closing_quote quote
+            (not is_escaped && get_or_zero text index == b'\\')
+            (index + 1)
+            (drop (index + 1) text))
+unfolding closing_quote
+quote_step quote is_escaped text index = grind_qf (drop_step text index)
+
+pub run_step : (test : ℕ → Bool) (text : Text) (index : ℕ)
+    → prefix_length test (drop index text) ≡ (
+        if ltb index (length text) && test (get_or_zero text index)
+        then 1 + prefix_length test (drop (index + 1) text)
+        else 0)
+run_step test text index = grind_qf (drop_step text index)
+
+pub slash_step : (previous depth : ℕ) (text : Text) (index : ℕ)
+    → let byte = get_or_zero text index in
+      let rest = drop (index + 1) text in
+      closing_slash previous depth index (drop index text) ≡ (
+        if leb (length text) index then None
+        else if previous == b'/' && byte == b'*' then closing_slash 0 (depth + 1) (index + 1) rest
+        else if not (previous == b'*' && byte == b'/')
+        then closing_slash byte depth (index + 1) rest
+        else if depth == 1 then Some index
+        else closing_slash 0 (depth - 1) (index + 1) rest)
+unfolding closing_slash
+slash_step previous depth text index = grind_qf (drop_step text index)
+
+pub raw_step : (hashes seen : ℕ) (text : Text) (index : ℕ)
+    → let byte = get_or_zero text index in
+      let now = if byte == 0x22 then 1 else if is_hash byte && ltb 0 seen then seen + 1 else 0 in
+      closing_raw hashes seen index (drop index text) ≡ (
+        if leb (length text) index then None
+        else if ltb hashes now then Some index
+        else closing_raw hashes now (index + 1) (drop (index + 1) text))
+unfolding closing_raw
+raw_step hashes seen text index = grind_qf (drop_step text index)
+
+-- An `r` starts a raw string only before a quote or a hash.
+pub raw_goes_on : (text : Text) (index : ℕ)
+    → get_or_zero text index == b'r' && starts_raw (drop index text) ≡ true
+    → get_or_zero text (index + 1) == 0x22 || is_hash (get_or_zero text (index + 1)) ≡ true
+unfolding starts_raw hash_count
+raw_goes_on text index starts =
+    grind_qf (drop_step text index, drop_step text (index + 1), slice_index_past text index)
+
+abbrev pub closes_at : (depth : ℕ) → Text → (index : ℕ) → Result ℕ ℕ
+closes_at depth text index = close_braces 0 depth index (drop index text)
+
+close_braces-ignored : (ignored depth index : ℕ) (text : Text)
+    → close_braces ignored depth index text
+      ≡ close_braces 0 depth (index + ignored) (drop ignored text)
+unfolding close_braces
+close_braces-ignored zero depth index text = grind_qf
+close_braces-ignored (suc ignored) depth index [] = refl
+close_braces-ignored (suc ignored) depth index (_ ∷ rest) =
+    grind_qf (close_braces-ignored ignored depth (index + 1) rest)
+
+close_braces-nil : (depth index : ℕ) → close_braces 0 depth index [] ≡ Err depth
+unfolding close_braces
+close_braces-nil depth index = refl
+
+close_braces-cons : (depth index byte : ℕ) (rest : Text)
+    → close_braces 0 depth index (byte ∷ rest) ≡ (
+        if byte == b'{' then close_braces 0 (depth + 1) (index + 1) rest
+        else if byte == b'}'
+        then (if depth == 1 then Ok (index + 1) else close_braces 0 (depth - 1) (index + 1) rest)
+        else close_braces (unit_len (byte ∷ rest) - 1) depth (index + 1) rest)
+unfolding close_braces
+close_braces-cons depth index byte rest = refl
+
+pub braces_step : (depth : ℕ) (text : Text) (index : ℕ)
+    → closes_at depth text index ≡ (
+        if leb (length text) index then Err depth
+        else if get_or_zero text index == b'{' then closes_at (depth + 1) text (index + 1)
+        else if get_or_zero text index == b'}'
+        then (if depth == 1 then Ok (index + 1) else closes_at (depth - 1) text (index + 1))
+        else closes_at depth text (index + 1 + (unit_len (drop index text) - 1)))
+braces_step depth text index =
+    let rest = drop (index + 1) text in
+    let ignored = unit_len (drop index text) - 1 in
+    grind_qf (drop_step text index, drop-drop ignored (index + 1) text,
+      close_braces-nil depth index, close_braces-cons depth index (get_or_zero text index) rest,
+      close_braces-ignored ignored depth (index + 1) rest)
+
+abbrev pub antt_closes_at : Mode → (depth : ℕ) → Text → (index : ℕ) → Option ℕ
+antt_closes_at mode depth text index = close_antt mode 0 depth index (drop index text)
+
+close_antt-nil :
+    (mode : Mode) (ignored depth index : ℕ) → close_antt mode ignored depth index [] ≡ None
+unfolding close_antt
+close_antt-nil mode ignored depth index = refl
+
+close_antt-ignored : (mode : Mode) (ignored depth index : ℕ) (text : Text)
+    → close_antt mode ignored depth index text
+      ≡ close_antt mode 0 depth (index + ignored) (drop ignored text)
+unfolding close_antt
+close_antt-ignored mode zero depth index text = ap (λ end. close_antt mode 0 depth end text) omega
+close_antt-ignored mode (suc ignored) depth index [] = refl
+close_antt-ignored mode (suc ignored) depth index (_ ∷ rest) =
+    close_antt-ignored mode ignored depth (index + 1) rest
+    ∙ ap (λ end. close_antt mode 0 depth end (drop ignored rest)) omega
+
+abbrev pub next_depth : Mode → (depth byte second : ℕ) → ℕ
+next_depth mode depth byte second =
+    if is_code mode && byte == b'{' && not (second == b'-') then depth + 1
+    else if is_code mode && byte == b'}' then depth - 1
+    else depth
+
+close_antt-cons : (mode : Mode) (depth index byte : ℕ) (rest : Text)
+    → close_antt mode 0 depth index (byte ∷ rest)
+      ≡ let literal = literal_len (byte ∷ rest) 0 in
+        let next = antt_step mode byte (get_or_zero rest 0) (get_or_zero rest 1) literal in
+        if (is_code mode && byte == b'}') && depth == 1
+        then Some (index + 1)
+        else close_antt next.0 next.1
+            (next_depth mode depth byte (get_or_zero rest 0))
+            (index + 1)
+            rest
+unfolding close_antt
+close_antt-cons mode depth index byte rest = refl
+
+later_byte : (offset : ℕ) (all : Text) (start : ℕ)
+    → get_or_zero (drop start all) offset ≡ get_or_zero all (start + offset)
+later_byte offset all zero = grind_qf
+later_byte offset [] (suc start) = grind_qf
+later_byte offset (_ ∷ others) (suc start) = grind_qf (later_byte offset others start)
+
+literal_len-drop :
+    (text : Text) (start : ℕ) → literal_len (drop start text) 0 ≡ literal_len text start
+unfolding literal_len
+literal_len-drop text start = grind_qf (later_byte 0 text start, later_byte 1 text start,
+    later_byte 2 text start, later_byte 3 text start, later_byte 4 text start,
+    later_byte 5 text start, later_byte 6 text start, later_byte 7 text start)
+
+pub antt_text_step : (mode : Mode) (depth : ℕ) (text : Text) (index : ℕ)
+    → antt_closes_at mode depth text index
+      ≡ let byte = get_or_zero text index in
+        let next =
+          antt_step mode byte
+            (get_or_zero text (index + 1))
+            (get_or_zero text (index + 2))
+            (literal_len text index) in
+        if leb (length text) index then None
+        else if (is_code mode && byte == b'}') && depth == 1 then Some (index + 1)
+        else antt_closes_at next.0
+            (next_depth mode depth byte (get_or_zero text (index + 1)))
+            text
+            (index + (1 + next.1))
+antt_text_step mode depth text index =
+    let byte = get_or_zero text index in
+    let rest = drop (index + 1) text in
+    let next =
+      antt_step mode byte (get_or_zero text (index + 1)) (get_or_zero text (index + 2))
+        (literal_len text index) in
+    grind_qf (drop_step text index, drop-drop next.1 (index + 1) text,
+      slice_index-drop text (index + 1), later_byte 1 text (index + 1), literal_len-drop text index,
+      close_antt-nil mode 0 depth index, close_antt-cons mode depth index byte rest,
+      close_antt-ignored next.0 next.1 (next_depth mode depth byte (get_or_zero text (index + 1)))
+        (index + 1) rest)
+
+pub digit_step : (radix : ℕ) (text : Text) (index : ℕ)
+    → prefix_length (is_digit_in radix) (drop index text) ≡ (
+        if ltb index (length text) && is_digit_in radix (get_or_zero text index)
+        then 1 + prefix_length (is_digit_in radix) (drop (index + 1) text)
+        else 0)
+digit_step radix text index = grind_qf (drop_step text index)
+
+pub append_step : (radix : ℕ) (so_far : Option ℕ) (text : Text) (index : ℕ)
+    → append_digits radix so_far (drop index text)
+      ≡ let it = get_or_zero text index in
+        if leb (length text) index
+        then so_far
+        else append_digits radix
+            (if it == b'_' then so_far else Some (get_or so_far 0 * radix + digit_value it))
+            (drop (index + 1) text)
+unfolding append_digits
+append_step radix so_far text index = grind_qf (drop_step text index)
+
+-- More digits make no number smaller.
+pub stays_too_large : (radix number : ℕ) (text : Text)
+    → 0 < radix
+    → 2 ^ 128 ≤ number
+    → and_then in_128_bits (append_digits radix (Some number) text) ≡ None
+unfolding append_digits
+stays_too_large radix number [] positive large = grind_qf
+stays_too_large radix number (it ∷ rest) positive large =
+    let grows : number ≤ number * radix = grind in
+    grind_qf (stays_too_large radix number rest,
+      stays_too_large radix (number * radix + digit_value it) rest)
+
+close_brackets-nil : (ignored depth index : ℕ) → close_brackets ignored depth index [] ≡ Err depth
+unfolding close_brackets
+close_brackets-nil ignored depth index = refl
+
+close_brackets-cons : (ignored depth index byte : ℕ) (rest : Text)
+    → close_brackets ignored depth index (byte ∷ rest) ≡ (
+        if ltb 0 ignored then close_brackets (ignored - 1) depth (index + 1) rest
+        else if is_opener byte then close_brackets 0 (depth + 1) (index + 1) rest
+        else if is_closer byte
+        then (if depth == 1 then Ok (index + 1) else close_brackets 0 (depth - 1) (index + 1) rest)
+        else close_brackets (unit_len (byte ∷ rest) - 1) depth (index + 1) rest)
+unfolding close_brackets
+close_brackets-cons ignored depth index byte rest = refl
+
+pub brackets_step : (ignored depth : ℕ) (text : Text) (index : ℕ)
+    → let byte = get_or_zero text index in
+      let rest = drop (index + 1) text in
+      close_brackets ignored depth index (drop index text) ≡ (
+        if leb (length text) index then Err depth
+        else if ltb 0 ignored then close_brackets (ignored - 1) depth (index + 1) rest
+        else if is_opener byte then close_brackets 0 (depth + 1) (index + 1) rest
+        else if is_closer byte
+        then (if depth == 1 then Ok (index + 1) else close_brackets 0 (depth - 1) (index + 1) rest)
+        else close_brackets (unit_len (drop index text) - 1) depth (index + 1) rest)
+brackets_step ignored depth text index = grind_qf (drop_step text index,
+    close_brackets-nil ignored depth index,
+    close_brackets-cons ignored depth index (get_or_zero text index) (drop (index + 1) text))

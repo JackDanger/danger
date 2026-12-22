@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant implies that a thread asks only for services that its program needs.
+
+from RattleBehavior.Budget use new_threads
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Simulation use State
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMachine.Machine use running
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Build use Region, source_in
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Process, Task, entered, in_kernel
+from RattleThreads.Needs use
+    IsNeeded, MaySpawn, to_advise, to_discard, to_end, to_end_thread, to_map, to_map_region,
+    to_remap, to_start_thread, to_transfer, to_unmap, to_unmap_region, to_wait, to_wake, to_yield
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Past use HasPast, is_reached
+from RattleThreads.Proofs.Protocol use
+    Sequel, Serves, Spare, for_advice, for_discard, for_end, for_map, for_release, for_remap,
+    for_reserve, for_spawn, for_transfer, for_unmap, for_unreserve, for_wait, for_wake, for_yield,
+    may_transfer
+from RattleThreads.Proofs.Steps.Accounts use leftovers
+from RattleThreads.Proofs.Steps.Invariant use
+    Behaves, Core, Delay, Ghost, IsIn, Premises, leaving, living, slice_of, unborn
+from RattleThreads.Proofs.Steps.Tidy use tidy_task
+from RattleThreads.Runs use AsksOnly
+from native.List use get_elem?
+from std.Bool use Bool
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (given : Premises processor) {now : Process processor} {tags : Tags}
+    {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost)
+    (past : HasPast (source_in given.build) (running ghost.threads ghost.world) ghost.used)
+    (id : ThreadId) where
+  was_spawned : {thread : Thread}
+      → ¬ (id ≡ 0)
+      → get_elem? ghost.threads id ≡ some thread
+      → MaySpawn (source_in given.build)
+  was_spawned {thread} is_child found =
+      past.has_spawned (omega (is_child, index_in_bounds ghost.threads id thread found))
+
+  mod _ {region : Region} {spare : Spare} {state : State processor}
+      (is_in : IsIn (slice_of ghost id) region spare state) where
+    stands_at : {thread : Thread} → state.thread ≡ thread → get_elem? ghost.threads id ≡ some thread
+    stands_at is_at = is_in.thread ∙ ap some is_at
+
+    serves_a_need : {sequel : Sequel given.build} {service : Service}
+        → Serves given.build id region sequel spare state service
+        → IsNeeded (source_in given.build) service
+    serves_a_need (for_map size _ _ _ is_at _ _ _ _) =
+        to_map size (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_advice _ size _ reached _) = to_advise size reached
+    serves_a_need (for_unmap pointer size _ _ is_at _ _) =
+        to_unmap pointer size (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_discard pointer size _ _ is_at _ _ _) =
+        to_discard pointer size (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_release _ pointer size _ reached _) = to_unmap pointer size reached
+    serves_a_need (for_remap pointer size new_size _ _ is_at _ _ _ _ _ _) =
+        to_remap pointer size new_size (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_wait pointer _ timeout _ _ is_at _ _ _ _ _) =
+        to_wait pointer (is_some timeout) (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_yield pointer expected _ _ is_at _ _ _ _) =
+        to_yield pointer expected (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_wake _ count _ _ _ is_at _ _ _ _) =
+        to_wake count (is_reached past id (stands_at is_at) refl)
+    serves_a_need
+          (for_transfer (may_transfer _ operands _ _ _ _ _ _ is_at _ _ _ _ _ _ _ _ _ _ _ _) _) =
+        to_transfer operands (is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_reserve _ invocation _ _ is_at _ _ _ _ _) =
+        to_map_region (invocation, _, is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_spawn _ invocation _ _ is_at _ _ _ _ _ _) =
+        to_start_thread (invocation, _, is_reached past id (stands_at is_at) refl)
+    serves_a_need (for_unreserve _ is_spare _) =
+        let has_tried =
+          core.books.balances.has_tried id
+            (index_in_bounds ghost.threads id state.thread is_in.thread) in
+        let has_one = ap leftovers (is_in.has_spare ∙ ap some is_spare) in
+        to_unmap_region (
+          by_equality (ghost.used new_threads) 0
+            (λ none_yet. past.has_spawned (omega only (has_tried, has_one, none_yet)))
+            λ some_did. past.has_tried (omega only some_did))
+    serves_a_need (for_end _ is_child _ _ _ _ _) =
+        to_unmap_region (was_spawned is_child is_in.thread)
+    serves_a_need _ = to_end
+
+  pub asks_for_a_need : (task : Task processor) (will_retry : Bool)
+      → Behaves given id (tidy_task task will_retry) (delays id) (now.stable id) (slice_of ghost id)
+      → AsksOnly (IsNeeded (source_in given.build)) task
+  asks_for_a_need (in_kernel _ _ entered) _ (living it) = serves_a_need it.is_in it.serves
+  asks_for_a_need (in_kernel _ _ entered) _ (leaving _ is_child found _ is_end) =
+      subst (IsNeeded (source_in given.build)) (sym is_end)
+        (to_end_thread (was_spawned is_child found))
+  asks_for_a_need (in_kernel _ _ entered) _ (unborn _ _ _ _ never _) = absurd (grind_qf only never)
+  asks_for_a_need _ _ _ = tt

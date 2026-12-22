@@ -1,0 +1,275 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the output can get to each point that the source goes to.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir_optimizer.specs.Control.Blocks use points_of
+from Rattle.mir_optimizer.specs.Control.Cursors use Follows
+from Rattle.mir_optimizer.specs.Control.Leaving use
+    ArmsObey, MayCopy, ObeysInside, Rule, any_exit, in_block, is_tail, last_if
+from Rattle.mir_optimizer.specs.Control.Points use arms_of, is_assign
+from Rattle.mir_optimizer.specs.Types.Control.PassesControl use Control
+from Rattle.mir_optimizer.types use
+    passes-control-cursor-Cursor as Cursor, passes-control-points-Around as Around,
+    passes-control-points-Code as Code, passes-control-points-Node as Node,
+    passes-control-points-Points as Points, passes-control-points-Route as Route,
+    passes-control-points-Test as Test, passes-control-shapes-Measured as Measured,
+    passes-control-shapes-Shape as Shape
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Syntax use Body, Statement, exit, skip, ◌⨾◌
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## Reading the table
+
+abbrev pub route_of : Option Node → Route
+route_of (Some (Node.Start code)) = code.route
+route_of _ = Route.Jump
+
+abbrev pub route_at : List Node → (id : ℕ) → Route
+route_at nodes id = route_of (get_elem? nodes id)
+
+abbrev pub is_written : Route → Bool
+is_written Route.Move = true
+is_written (Route.Test _) = true
+is_written _ = false
+
+abbrev pub IsPlainIn : List Node → (id : ℕ) → Type 0
+IsPlainIn nodes id = (id < length nodes) × (is_written (route_at nodes id) ≡ false)
+
+abbrev pub IsStored : List Node → (id : ℕ) → Code → Type 0
+IsStored nodes id code = get_elem? nodes id ≡ Some (Node.Start code)
+
+pub data Targets (nodes : List Node) : (scope depth id : ℕ) → Type 0 where
+  innermost : {scope id : ℕ} (outer : ℕ)
+      → get_elem? nodes scope ≡ Some (Node.Scope id outer)
+      → Targets nodes scope zero id
+  further : {scope depth id : ℕ} (other outer : ℕ)
+      → get_elem? nodes scope ≡ Some (Node.Scope other outer)
+      → Targets nodes outer depth id
+      → Targets nodes scope (suc depth) id
+
+abbrev pub HasTarget : Points → (scope depth : ℕ) → Type 0
+HasTarget points scope depth = (id : ℕ) × Targets points.nodes scope depth id
+
+abbrev pub FirstHasTarget : Points → Around → Body → Type 0
+FirstHasTarget points around (exit depth ⨾ _) = HasTarget points around.scope depth
+FirstHasTarget _ _ _ = ⊤
+
+-- Where a body leads that does nothing else.
+abbrev pub OnlyLeadsTo : Points → Around → Body → (id : ℕ) → Type 0
+OnlyLeadsTo _ around skip id = id ≡ around.next
+OnlyLeadsTo points around (exit depth ⨾ _) id = Targets points.nodes around.scope depth id
+OnlyLeadsTo _ _ _ _ = ⊥
+
+-- How many arms the branch has that follows the assignments.
+abbrev pub tested_arms : Body → ℕ
+tested_arms skip = 0
+tested_arms (it ⨾ rest) = cond (is_assign it) (tested_arms rest) (length (arms_of it))
+
+-- ## Charts
+
+-- The points, those that open blocks lead to, and those whose code can be written out from here.
+pub record Chart : Type 0 where
+  pub nodes : List Node
+  pub blocks : List ℕ
+  pub live : List ℕ
+
+mod _ (chart : Chart) where
+  abbrev pub IsPlainAt : (id : ℕ) → Type 0
+  IsPlainAt = IsPlainIn chart.nodes
+
+  abbrev pub Lands : (id : ℕ) → Type 0
+  Lands id = IsPlainAt id × IsIn id chart.blocks
+
+  pub record IsLive (storages id : ℕ) : Type 0 where
+    pub listed : IsIn id chart.live
+    pub code : Code
+    pub stored : IsStored chart.nodes id code
+    pub inside : code.around.storages ≡ storages
+
+  abbrev pub Jumps : (storages id : ℕ) → Type 0
+  Jumps storages id = Lands id ⊎ IsLive storages id
+
+  abbrev pub Reaches : (storages id fall : ℕ) → Type 0
+  Reaches storages id fall = Jumps storages id ⊎ ((id ≡ fall) × IsPlainAt id)
+
+  abbrev pub Arrives : Around → (id : ℕ) (is_last is_here : Bool) → Type 0
+  Arrives around id is_last is_here =
+      Lands id
+      ⊎ (((is_here ≡ true) × Jumps around.storages id) ⊎ ((is_last ≡ true) × (id ≡ around.next)))
+
+  pub record HasWay (around : Around) (depth : ℕ) (is_last is_here : Bool) : Type 0 where
+    pub target : ℕ
+    pub found : Targets chart.nodes around.scope depth target
+    pub arrives : Arrives around target is_last is_here
+
+  abbrev pub way : Around → Rule
+  way = HasWay
+
+  abbrev pub AreOpen : (first from count : ℕ) → Type 0
+  AreOpen first from count = (i : ℕ) → from ≤ i → i < count → Lands (first + i)
+
+  abbrev pub CanTest : Cursor → Test → Type 0
+  CanTest at test = Follows any_exit at × AreOpen test.first_arm 0 (tested_arms (body_of at.body))
+
+  abbrev pub Runs : Route → Code → Type 0
+  Runs (Route.Test test) code = CanTest code.at test
+  Runs _ code = Jumps code.around.storages code.around.next × Follows (way code.around) code.at
+
+  pub record CanRun (storages id : ℕ) : Type 0 where
+    pub code : Code
+    pub stored : IsStored chart.nodes id code
+    pub inside : code.around.storages ≡ storages
+    pub runs : Runs code.route code
+
+  pub record IsClosed : Type 0 where
+    pub each : (id : ℕ)
+        → IsIn id chart.live
+        → (code : Code) × IsStored chart.nodes id code
+          × (is_written code.route ≡ true)
+          × Runs code.route code
+
+abbrev pub chart_of : Control → (live : List ℕ) → Chart
+chart_of control live = record {
+  nodes = control.points.nodes;
+  blocks = points_of control.blocks;
+  live = live;
+}
+
+pub record Charts (control : Control) (P : Chart → Type 0) : Type 0 where
+  pub live : List ℕ
+  pub closed : IsClosed (chart_of control live)
+  pub holds : P (chart_of control live)
+
+abbrev pub opened : Chart → (id : ℕ) → Chart
+opened chart id = record chart { blocks = chart.blocks ++ [ id ] }
+
+-- ## What each step needs
+
+abbrev pub GoesNext : Around → (fall : ℕ) → Chart → Type 0
+GoesNext around fall chart = Reaches chart around.storages around.next fall
+
+abbrev pub CanWrite : Around → Cursor → (fall : ℕ) → Chart → Type 0
+CanWrite around at fall chart = GoesNext around fall chart × Follows (way chart around) at
+
+pub record CanPrecede (around : Around) (it : Statement) (shapes : Measured) (rest : Cursor)
+    (fall : ℕ) (chart : Chart) : Type 0 where
+  pub next : GoesNext around fall chart
+  pub inside :
+      ObeysInside
+        (last_if (is_tail shapes.own (body_of rest.body)) (way chart around))
+        it shapes.own shapes.inside.now
+  pub copies : MayCopy (body_of rest.body) rest.shapes.now
+  pub follows : Follows (way chart around) rest
+
+abbrev pub CanEnter : Around → Statement → Measured → (fall : ℕ) → Chart → Type 0
+CanEnter around it shapes fall chart =
+    GoesNext around fall chart × ObeysInside (way chart around) it shapes.own shapes.inside.now
+
+abbrev pub CanDrop : Around → Shape → Cursor → (fall : ℕ) → Chart → Type 0
+CanDrop around own inner fall chart =
+    GoesNext around fall chart × Follows (in_block own (way chart around)) inner
+
+abbrev pub in_kept : Rule → Rule
+in_kept _ zero = any_exit 0
+in_kept P (suc depth) = P depth
+
+abbrev pub CanKeep : Around → Cursor → Chart → Type 0
+CanKeep around inner chart =
+    IsPlainAt chart around.next × Follows (in_kept (way chart around)) inner
+
+-- The arms are written out, or there are blocks that lead to this many of them.
+abbrev pub arm_rule : (first_arm : Option ℕ) → Around → Chart → Rule
+arm_rule None around chart = way chart around
+arm_rule (Some _) _ _ = any_exit
+
+abbrev pub Aims : (first_arm : Option ℕ) → Around → (count fall : ℕ) → Chart → Type 0
+Aims None around _ fall chart = GoesNext around fall chart
+Aims (Some first) _ count _ chart = AreOpen chart first 0 count
+
+abbrev pub CanBranch : (first_arm : Option ℕ)
+    → Around
+    → (count : ℕ) (arms : List Body) → List Shape
+    → (fall : ℕ) → Chart
+    → Type 0
+CanBranch first_arm around count arms shapes fall chart =
+    Aims first_arm around count fall chart × ArmsObey (arm_rule first_arm around chart) arms shapes
+
+abbrev pub CanSplit :
+    (first_arm : Option ℕ) → Around → Statement → List Shape → (fall : ℕ) → Chart → Type 0
+CanSplit first_arm around it = CanBranch first_arm around (length (arms_of it)) (arms_of it)
+
+abbrev pub CanArm :
+    (first_arm : Option ℕ) → Around → (index : ℕ) → Cursor → (fall : ℕ) → Chart → Type 0
+CanArm first_arm around index at fall chart =
+    Aims first_arm around (suc index) fall chart × Follows (arm_rule first_arm around chart) at
+
+-- The statement leads to a test. This many of its arms are still to be given blocks.
+pub record CanOutline (around : Around) (it : Statement) (shapes : Measured) (first count : ℕ)
+    (chart : Chart) : Type 0 where
+  pub code : Code
+  pub test : Test
+  pub stored : IsStored chart.nodes around.next code
+  pub storages : code.around.storages ≡ around.storages
+  pub route : code.route ≡ Route.Test test
+  pub numbered : test.first_arm ≡ first
+  pub shaped : Follows any_exit code.at
+  pub others : AreOpen chart first count (tested_arms (body_of code.at.body))
+  pub arms :
+      (i : ℕ) → i < count → IsPlainAt chart (first + i) × CanRun chart around.storages (first + i)
+  pub inside : ObeysInside (way chart around) it shapes.own shapes.inside.now
+
+abbrev pub CanEnclose : Around → Statement → Measured → (first count end : ℕ) → Chart → Type 0
+CanEnclose around it shapes first count end chart =
+    IsPlainAt chart end × CanOutline around it shapes first count (opened chart end)
+
+-- What is left of a body asks no more than the whole.
+abbrev pub IsLeft : Around → (old new : Cursor) → Type 0
+IsLeft around old new =
+    (chart : Chart) → Follows (way chart around) old → Follows (way chart around) new
+
+-- ## Threading
+
+pub record IsArm (points : Points) (id : ℕ) (around : Around) (Given : Chart → Type 0)
+    : Type 0 where
+  pub code : Code
+  pub stored : IsStored points.nodes id code
+  pub route : code.route ≡ Route.Jump
+  pub same : code.around ≡ around
+  pub follows : (chart : Chart) → Given chart → Follows (way chart around) code.at
+
+abbrev pub PlacesArms : (old new : Points) → Around → List Body → List Shape → Type 0
+PlacesArms old new around arms shapes =
+    (i : ℕ)
+    → i < length arms
+    → IsArm new (length old.nodes + i) around λ chart. ArmsObey (way chart around) arms shapes
+
+pub record Threads (points : Points) (around : Around) (before after : Cursor) (test : Test)
+    : Type 0 where
+  pub count : test.arm_count ≡ tested_arms (body_of before.body)
+  pub join : route_at points.nodes test.join ≡ Route.Join
+  pub left : IsLeft around before after
+  pub arms : (i : ℕ)
+      → i < test.arm_count
+      → IsArm points
+          (test.first_arm + i)
+          (record around { next = test.join })
+          λ chart. Follows (way chart around) before
+
+abbrev pub CanThread : Cursor → Type 0
+CanThread at = Follows any_exit at × MayCopy (body_of at.body) at.shapes.now
+
+abbrev pub TellsJump : Control → (id : ℕ) → Bool → Type 0
+TellsJump control id answer =
+    (answer ≡ false → is_written (route_at control.points.nodes id) ≡ false)
+    × (answer ≡ true
+        → (is_written (route_at control.points.nodes id) ≡ true)
+          ⊎ IsIn id (points_of control.blocks))

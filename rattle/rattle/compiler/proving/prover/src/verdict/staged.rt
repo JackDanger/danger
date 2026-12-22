@@ -1,0 +1,708 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The proof of a program's theorem.
+//!
+//! antt limits the steps of each check. So a crate's own steps leave its items sorted, and the verdict
+//! has a small check for each crate's imports, and three cheap ones over the whole program.
+
+ghost { from Rattle.antt.specs.Term use term_of };
+ghost { from Rattle.prover.specs.Verdict use quote_limits };
+ghost { from RattleLemmas.Text use codes };
+
+use crate::Theorem;
+use crate::instances::Added;
+use crate::layers::Place;
+use crate::link::items::pick_name;
+use crate::link::routines::STAND_INS;
+use antt::{Fields, Location, Module, Term};
+use base::{ItemId, ItemPath};
+use goals::{Library, instances, linking};
+use limits::CompilationConfig;
+use quote::{cite, quote_id};
+use statements::{Named, apply_all, list};
+use std::collections::BTreeSet;
+
+/// An item of one of `RattleStatements.Linking`'s modules.
+#[never_panics]
+pub fn staged(module: &str, name: &str) -> Term {
+    Term::global(
+        &ItemPath::root("RattleStatements")
+            .child("Linking")
+            .child(module),
+        name,
+    )
+}
+
+#[never_panics]
+pub fn list_type(element: Term) -> Term {
+    cite("std", "List", "List").apply(element)
+}
+
+#[never_panics]
+pub fn by_refl(generated: &mut Module, name: &str, statement: Term) {
+    generated.define_opaque(name, statement, linking("refl"), None);
+}
+
+/// The last part's number, for work of this size. Less than one full part is divided too, so that antt
+/// can check it on several threads.
+#[never_panics]
+pub fn last_part(size: usize, full: usize) -> u64 {
+    let eighths = size.saturating_mul(8).checked_div(full).unwrap_or(0);
+    (eighths / 8).max(eighths.min(7)) as u64
+}
+
+/// Gives each part a check of its own, and returns the logic's `UpTo` of them.
+#[never_panics]
+pub fn check_in_parts(
+    generated: &mut Module,
+    library: &ItemPath,
+    parts: Vec<Term>,
+    location: Option<Location>,
+) -> Term {
+    let mut all = Term::global(library, "part-0");
+    for (index, statement) in parts.into_iter().enumerate() {
+        let name = format!("part-{index}");
+        generated.define_opaque(&name, statement, linking("refl"), location);
+        if index > 0 {
+            all = Term::pair(Term::global(library, &name), all);
+        }
+    }
+    all
+}
+
+#[never_panics]
+pub fn program_path() -> ItemPath
+    ensures { result ≡ [ codes "Program" ] }
+{
+    ItemPath::root("Program")
+}
+
+/// What a program is linked for.
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub limits: CompilationConfig,
+    /// If so, `program` gets `routines` later, and their stand-ins have a crate.
+    pub has_routines: bool,
+    /// If so, the imports' stand-ins have that crate, and the proof stands under `foreign` and `axioms`.
+    pub has_imports: bool,
+}
+
+impl Host {
+    #[total]
+    fn has_stand_ins(&self) -> bool {
+        self.has_routines || self.has_imports
+    }
+}
+
+/// Defines the checks in `program`, and returns a proof of `IsVerified` from them. Each theorem comes
+/// after those that it imports from.
+#[never_panics]
+pub fn is_verified(
+    program: &mut Module,
+    theorems: &[&Theorem],
+    main_crate: &str,
+    host: &Host,
+) -> Term {
+    // The link looks up each system call that a crate makes.
+    program.unfold(ItemPath::root("RattleLinux").child("Proofs"), "call_table");
+
+    let (limits, mut crates) = (host.limits, places_of(theorems));
+    if host.has_stand_ins() {
+        define_typed_crates(program, "linked_crates", &crates, limits);
+        crates.push(Place {
+            krate: STAND_INS,
+            lower: None,
+        });
+    }
+    check_headers(program, &crates, limits);
+
+    // The weak statement depends on this witness. Check the header tuple in
+    // a body, where typed_crates unfolds, and cite the witness in signatures.
+    let linked = cite("RattleGuarantees", "Crates", "link")
+        .apply(target())
+        .apply(quote_limits(limits))
+        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
+        .apply(linked_code(host));
+    program.define_opaque(
+        "program_loads",
+        staged("Launching", "LoadsWithInputs")
+            .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+            .apply(linked),
+        loads(&crates, host),
+        None,
+    );
+
+    let mut proof = Named::new()
+        .with("typed", from_headers("program_is_typed", &crates, limits))
+        .with("loads", Term::project(own("program_loads"), "alone"))
+        .with(
+            "correct",
+            is_correct(program, theorems, main_crate, host, own("program_loads")),
+        );
+    if !host.has_imports {
+        weak_from_rows(program, theorems, main_crate, host);
+    }
+    if host.has_stand_ins() {
+        proof.push("stand_ins", stand_ins());
+    }
+    if host.has_routines {
+        proof.push("are_only_called", linking("refl"));
+    }
+    proof.into_record()
+}
+
+#[never_panics]
+fn from_headers(lemma: &str, crates: &[Place<'_>], limits: CompilationConfig) -> Term {
+    with_loader(lemma, limits)
+        .apply(for_each_crate(crates, "headers"))
+        .apply(own("fit_together"))
+}
+
+#[never_panics]
+fn loads(crates: &[Place<'_>], host: &Host) -> Term {
+    let calls = || cite("RattleLinux", "SystemCalls", "linux_calls");
+    let loads = from_headers("program_loads", crates, host.limits)
+        .apply(calls())
+        .apply(linking("refl"));
+    if !host.has_stand_ins() {
+        return loads;
+    }
+
+    let loader = cite("RattleLinuxInputs", "Inputs", "linux_loader");
+    let limits = quote_limits(host.limits);
+    apply_all(
+        cite("RattleSwapping", "Linking", "without_stand_ins"),
+        vec![
+            target(),
+            limits,
+            calls(),
+            loader,
+            stand_ins(),
+            linked_code(host),
+            loads
+        ],
+    )
+}
+
+#[never_panics]
+fn stand_ins() -> Term {
+    Term::project(Library::Code.cite(STAND_INS, "code"), "functions")
+}
+
+#[never_panics]
+fn linked_code(host: &Host) -> Term {
+    let crates = if host.has_stand_ins() {
+        "linked_crates"
+    } else {
+        "typed_crates"
+    };
+    staged("Headers", "code_in")
+        .apply(target())
+        .apply(quote_limits(host.limits))
+        .apply(own(crates))
+}
+
+#[never_panics]
+pub fn target() -> Term {
+    cite("RattleLanguage", "Target", "x86_64")
+}
+
+#[never_panics]
+pub fn quote_limits<level l>(limits: CompilationConfig) -> Term
+    logic l
+    ensures { term_of result ≡ (quote_limits {l}) limits }
+{
+    let depth = Term::Number(limits.max_type_depth() as u64);
+    Term::record_value(Fields::cons("max_type_depth", depth, Fields::Empty))
+}
+
+#[never_panics]
+fn own(name: &str) -> Term {
+    Term::global(&program_path(), name)
+}
+
+#[never_panics]
+fn on_linux(definition: Term, host: &Host) -> Term {
+    let limits = host.limits;
+    let mut known = cite("RattleLinuxHost", "Proofs", "known_linux").apply(quote_limits(limits));
+    if host.has_routines {
+        let knowing = cite("RattleSwapping", "Linking", "knowing_routines");
+        known = apply_all(knowing, vec![own("routines"), known, linking("refl")]);
+    }
+    if host.has_imports {
+        known = apply_all(
+            cite("RattleForeign", "Linking", "assuming"),
+            vec![own("assumed"), known],
+        );
+    }
+    definition
+        .apply(cite("RattleLinuxHost", "Host", "linux_host").apply(quote_limits(limits)))
+        .apply(known)
+}
+
+#[never_panics]
+fn of_typed_crates(name: &str, limits: CompilationConfig) -> Term {
+    staged("Headers", name)
+        .apply(target())
+        .apply(quote_limits(limits))
+        .apply(own("typed_crates"))
+}
+
+#[never_panics]
+fn with_loader(name: &str, limits: CompilationConfig) -> Term {
+    of_typed_crates(name, limits).apply(cite("RattleLinuxHost", "Loading", "known_linux_loader"))
+}
+
+#[never_panics]
+fn name_for(theorem: &Theorem, part: &str) -> String {
+    format!("{}-{part}", theorem.place().name())
+}
+
+#[never_panics]
+fn places_of<'a>(theorems: &[&'a Theorem]) -> Vec<Place<'a>> {
+    let mut places = Vec::new();
+    for &theorem in theorems {
+        places.push(theorem.place());
+    }
+    places
+}
+
+#[never_panics]
+fn for_each_crate(crates: &[Place<'_>], check: &str) -> Term {
+    let mut each = Named::new().into_record();
+    for krate in crates {
+        each = Term::pair(own(&format!("{}-{check}", krate.name())), each);
+    }
+    each
+}
+
+#[never_panics]
+fn check_headers(program: &mut Module, crates: &[Place<'_>], limits: CompilationConfig) {
+    define_typed_crates(program, "typed_crates", crates, limits);
+    for krate in crates.iter().rev() {
+        by_refl(
+            program,
+            &format!("{}-headers", krate.name()),
+            with_loader("HeadersAreFound", limits).apply(krate.cite(Library::Typing, "typed")),
+        );
+    }
+    by_refl(program, "fit_together", with_loader("FitTogether", limits));
+}
+
+#[never_panics]
+fn define_typed_crates(
+    program: &mut Module,
+    name: &str,
+    crates: &[Place<'_>],
+    limits: CompilationConfig,
+) {
+    let mut all = Vec::new();
+    for krate in crates.iter().rev() {
+        all.push(krate.cite(Library::Typing, "typed"));
+    }
+    let ty = staged("Headers", "TypedCrate")
+        .apply(target())
+        .apply(quote_limits(limits));
+    program.define(name, list_type(ty), list(all), None);
+}
+
+/// Each theorem comes after those of its crate's dependencies, and has an entry in `added`. With these
+/// ahead of the checks, antt shares the checks among its threads.
+#[never_panics]
+pub fn define_crates(program: &mut Module, theorems: &[Theorem], added: Vec<Added>) {
+    let mut linked = Vec::new();
+    let mut known = Vec::new();
+    for (theorem, mut more) in theorems.iter().zip(added) {
+        let name = name_for(theorem, "crate");
+        linked.push(theorem);
+
+        let proofs = std::mem::replace(&mut more.proofs, Vec::new());
+        let meanings = std::mem::replace(&mut more.meanings, Vec::new());
+        known.push(more);
+        let mut body = with_all_parts(&linked, &known, staged_crate(theorem));
+        if !proofs.is_empty() || !meanings.is_empty() {
+            let proofs = with_all_parts(&linked, &known, list(proofs));
+            let meanings = with_all_parts(&linked, &known, list(meanings));
+            body = with_instances(program, theorem, body, proofs, meanings);
+        }
+        program.define(&name, staged("Staged", "StagedCrate"), body, None);
+    }
+}
+
+#[never_panics]
+fn is_correct(
+    program: &mut Module,
+    theorems: &[&Theorem],
+    main_crate: &str,
+    host: &Host,
+    loads: Term,
+) -> Term {
+    let mut linked = Vec::new();
+    for &theorem in theorems {
+        let found = on_linux(staged("Staged", "AreExportedBy"), host)
+            .apply(staged_crates(&linked))
+            .apply(Term::project(own(&name_for(theorem, "crate")), "imports"));
+        by_refl(program, &name_for(theorem, "imports"), found);
+        linked.push(theorem);
+    }
+
+    let limit = || statements::lock_limit(main_crate);
+
+    by_refl(
+        program,
+        "have_the_code",
+        of_program("HaveTheCode", &linked, main_crate, host).apply(linked_code(host)),
+    );
+    by_refl(
+        program,
+        "has_main",
+        of_program("HasMain", &linked, main_crate, host).apply(limit()),
+    );
+    by_refl(
+        program,
+        "ids_are_apart",
+        staged("Staged", "IdsAreApart").apply(staged_crates(&linked)),
+    );
+    by_refl(
+        program,
+        "rules_agree",
+        of_program("RulesAgree", &linked, main_crate, host),
+    );
+
+    let arguments = vec![
+        linked_code(host),
+        limit(),
+        own("have_the_code"),
+        own("has_main"),
+        for_each_crate(&places_of(theorems), "imports"),
+        own("ids_are_apart"),
+        loads,
+        own("rules_agree"),
+    ];
+    if host.has_imports {
+        let kept = own("are_enough")
+            .apply(Term::Innermost(1))
+            .apply(Term::Innermost(0));
+        let correct = apply_all(
+            correct_assuming(&linked, main_crate, host.limits),
+            arguments,
+        );
+        return correct.apply(Term::Innermost(1)).apply(kept);
+    }
+    if host.has_routines {
+        return apply_all(
+            of_program("correct_beside", &linked, main_crate, host),
+            arguments,
+        );
+    }
+    Term::project(
+        apply_all(
+            of_program("staged_is_correct", &linked, main_crate, host),
+            arguments,
+        ),
+        "correct",
+    )
+}
+
+/// Specialize weak adequacy to the actual functions retained by slicing.
+/// The ordinary theorem stays separate: weak imports and row evidence are
+/// explicit premises until the link supplies them.
+#[never_panics]
+fn weak_from_rows(
+    program: &mut Module,
+    theorems: &[&Theorem],
+    main_crate: &str,
+    host: &Host,
+) {
+    let mut present = BTreeSet::new();
+    for theorem in theorems {
+        if theorem.krate.as_str() == "core" {
+            for function in theorem.mir.functions() {
+                present.insert(function.id());
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for (id, _) in super::relaxed_accesses() {
+        if present.contains(&id) {
+            entries.push((id, None));
+        }
+    }
+    let atomic = ItemId::root("core").child("sync").child("atomic");
+    for kind in super::FENCES {
+        let id = atomic.child(kind);
+        if present.contains(&id) {
+            entries.push((id, Some(kind)));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+
+    by_refl(
+        program,
+        "weak_has_main",
+        of_staged("Weak", "WeakHasMain", theorems, main_crate, host)
+            .apply(statements::lock_limit(main_crate)),
+    );
+    // Only a fence requests fencing_uses. Without one, discharge every
+    // import against the smaller host table, independently of is_correct.
+    let mut has_fence = false;
+    for (_, kind) in &entries {
+        has_fence |= kind.is_some();
+    }
+    if !has_fence {
+        let mut linked = Vec::new();
+        for &theorem in theorems {
+            let found = of_staged("Weak", "WeakImportsFor", &linked, main_crate, host)
+                .apply(Term::project(own(&name_for(theorem, "crate")), "imports"));
+            by_refl(program, &name_for(theorem, "weak_imports"), found);
+            linked.push(theorem);
+        }
+    }
+    let args = || {
+        let mut table = Vec::new();
+        for &(id, kind) in &entries {
+            let mode = match kind {
+                Some(name) => cite("RattleMachine", "Weak", "relaxed_fence")
+                    .apply(cite("RattleMachine", "Weak", name)),
+                None => cite("RattleMachine", "Weak", "relaxed_access"),
+            };
+            table.push(Term::pair(quote_id(id), mode));
+        }
+        vec![
+            list(table),
+            linked_code(host),
+            statements::lock_limit(main_crate),
+            own("have_the_code"),
+            own("ids_are_apart"),
+            own("program_loads"),
+            own("rules_agree"),
+        ]
+    };
+    let kind = if has_fence { "WeakWithImports" } else { "WeakFromRows" };
+    let goal = of_staged("Weak", kind, theorems, main_crate, host);
+    let proof = of_staged("Weak", "weak_from_rows", theorems, main_crate, host);
+    // The longest fence path runs through fence_by_swap and AtomicU32::swap.
+    // The checker rejects a deeper call graph instead of assuming safety.
+    let mut statement = apply_all(goal, args()).apply(own("weak_has_main"));
+    let mut witness = apply_all(proof, args())
+        .apply(Term::lambda("kind", Term::Number(3)))
+        .apply(linking("refl"))
+        .apply(own("weak_has_main"));
+    if !has_fence {
+        statement = statement.apply(for_each_crate(&places_of(theorems), "weak_imports"));
+        witness = witness.apply(for_each_crate(&places_of(theorems), "weak_imports"));
+    }
+    program.define_opaque("weak_from_rows", statement, witness, None);
+}
+
+/// A proof that each listed step stays inside its block, by `is_correct`'s checks and the steps that
+/// the program's crates summarize from their specs.
+#[never_panics]
+pub fn keeps_steps(stacked: &[&Theorem], main_crate: &str, host: &Host, steps: &[ItemId]) -> Term {
+    if steps.is_empty() {
+        return of_staged("Steps", "staged_keeps_no_steps", stacked, main_crate, host)
+            .apply(linked_code(host));
+    }
+    let mut crates = places_of(stacked);
+    if host.has_stand_ins() {
+        crates.push(Place {
+            krate: STAND_INS,
+            lower: None,
+        });
+    }
+    let mut ids = Vec::new();
+    for id in steps {
+        ids.push(quote_id(*id));
+    }
+    let arguments = vec![
+        linked_code(host),
+        statements::lock_limit(main_crate),
+        own("have_the_code"),
+        own("has_main"),
+        for_each_crate(&places_of(stacked), "imports"),
+        own("ids_are_apart"),
+        loads(&crates, host),
+        own("rules_agree"),
+        list(ids),
+        linking("refl"),
+    ];
+    apply_all(
+        of_staged("Steps", "staged_keeps_steps", stacked, main_crate, host),
+        arguments,
+    )
+}
+
+/// Each crate's hidden parts are instances for the crates after it.
+#[never_panics]
+pub fn with_all_parts(linked: &[&Theorem], added: &[Added], mut body: Term) -> Term {
+    for index in (0..linked.len().min(added.len())).rev() {
+        body = with_parts_of(linked[index], &added[index], body);
+    }
+    body
+}
+
+/// A `StagedCrate` that also has these `RankedFunction`s and `Meaning`s.
+#[never_panics]
+fn with_instances(
+    program: &mut Module,
+    theorem: &Theorem,
+    alone: Term,
+    proofs: Term,
+    meanings: Term,
+) -> Term {
+    let name = |part: &str| name_for(theorem, part);
+    let part = |part: &str| own(&name_for(theorem, part));
+    let of_added = |head: &str| {
+        instances(head)
+            .apply(part("proofs"))
+            .apply(part("meanings"))
+    };
+    let of_both = |head: &str| instances(head).apply(part("alone")).apply(part("added"));
+
+    program.define(&name("alone"), staged("Staged", "StagedCrate"), alone, None);
+    program.define(
+        &name("proofs"),
+        list_type(linking("RankedFunction")),
+        proofs,
+        None,
+    );
+    program.define(
+        &name("meanings"),
+        list_type(instances("Meaning")),
+        meanings,
+        None,
+    );
+    by_refl(program, &name("added_fit"), of_added("FitTogether"));
+    program.define(
+        &name("added"),
+        instances("Instances"),
+        of_added("instances_for")
+            .apply(part("alone"))
+            .apply(part("added_fit")),
+        None,
+    );
+    by_refl(program, &name("added_are_own"), of_both("AreOwnFunctions"));
+    by_refl(program, &name("needs_are_provided"), of_both("AreProvided"));
+
+    let ids = || {
+        instances("ids_with")
+            .apply(part("meanings"))
+            .apply(Term::project(part("alone"), "ids"))
+    };
+    let contents = instances("with_meanings")
+        .apply(Term::project(part("alone"), "contents"))
+        .apply(Term::project(part("added"), "contents"));
+    let has_ids = cite("RattleGenerated", "Guards", "HasIds")
+        .apply(contents)
+        .apply(ids());
+    by_refl(program, &name("has_ids"), has_ids);
+
+    of_both("staged_with")
+        .apply(ids())
+        .apply(part("has_ids"))
+        .apply(part("added_are_own"))
+        .apply(part("needs_are_provided"))
+}
+
+/// Applies one of Linux's definitions to the crates and to `main`'s claim.
+#[never_panics]
+fn of_program(name: &str, linked: &[&Theorem], main_crate: &str, host: &Host) -> Term {
+    of_staged("Program", name, linked, main_crate, host)
+}
+
+#[never_panics]
+fn of_staged(module: &str, name: &str, linked: &[&Theorem], main_crate: &str, host: &Host) -> Term {
+    let claim = Term::global(
+        &statements::Library::Contracts.path(main_crate),
+        "main-claim",
+    );
+    let module = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("Staged")
+        .child(module);
+    on_linux(Term::global(&module, name), host)
+        .apply(staged_crates(linked))
+        .apply(claim)
+}
+
+#[never_panics]
+fn correct_assuming(linked: &[&Theorem], main_crate: &str, limits: CompilationConfig) -> Term {
+    let module = ItemPath::root("RattleForeign")
+        .child("Linking")
+        .child("Program");
+    Term::global(&module, "correct_assuming")
+        .apply(cite("RattleLinuxHost", "Host", "linux_host").apply(quote_limits(limits)))
+        .apply(cite("RattleLinuxHost", "Proofs", "known_linux").apply(quote_limits(limits)))
+        .apply(own("assumed"))
+        .apply(staged_crates(linked))
+        .apply(Term::global(
+            &statements::Library::Contracts.path(main_crate),
+            "main-claim",
+        ))
+}
+
+#[never_panics]
+pub fn staged_crates(theorems: &[&Theorem]) -> Term {
+    list(
+        theorems
+            .iter()
+            .rev()
+            .map(|it| own(&name_for(*it, "crate")))
+            .collect(),
+    )
+}
+
+#[never_panics]
+fn staged_crate(theorem: &Theorem) -> Term {
+    let linked = |name: &str| theorem.place().cite(Library::Link, name);
+    Named::new()
+        .with("contents", linked("contents"))
+        .with("imports", linked("imports"))
+        .with("exports", linked("export_table"))
+        .with("theorem", Term::project(opened(theorem, theorem.opaque_count), "proved"))
+        .with("ids", linked("ids"))
+        .with("has_ids", linked("has_ids"))
+        .with("steps", linked("step_summary"))
+        .with("steps_are", Term::project(opened(theorem, theorem.opaque_count), "steps_are"))
+        .into_record()
+}
+
+/// A crate's theorem, past the first `count` of its opaque types. A slice's hides none.
+#[never_panics]
+fn opened(theorem: &Theorem, count: u32) -> Term {
+    let mut term = theorem.place().cite(Library::Link, "theorem");
+    if theorem.is_sliced {
+        return term;
+    }
+    for _ in 0..count {
+        term = Term::project(term, "theorem");
+    }
+    term
+}
+
+#[never_panics]
+pub fn with_parts_of(theorem: &Theorem, added: &Added, mut body: Term) -> Term {
+    let library = theorem.exported();
+    for index in (0..=theorem.opaque_count).rev() {
+        if index < theorem.opaque_count {
+            let hidden = if theorem.is_sliced {
+                Term::global(&library, &pick_name(index))
+            } else {
+                Term::project(opened(theorem, index), "hidden")
+            };
+            body = Term::LetInstance(Box::new(hidden), Box::new(body));
+        }
+        for pick in added.picks(&library, index).into_iter().rev() {
+            body = Term::LetInstance(Box::new(pick), Box::new(body));
+        }
+    }
+    for part in theorem.hidden_parts.as_slice().iter().rev() {
+        let real = Term::global(&library, part.as_str());
+        body = Term::LetInstance(Box::new(real), Box::new(body));
+    }
+    body
+}

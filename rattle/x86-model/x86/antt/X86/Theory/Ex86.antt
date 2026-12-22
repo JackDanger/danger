@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The reference: x86-TSO (Sewell et al., CACM 2010) with non-temporal stores and SFENCE, as in the
+-- storage machine of Ex86 (Raad et al., POPL 2022, Fig. 9) on write-back memory, where a locked
+-- instruction is one step. Unlike the papers, a location is a byte and one access may name several,
+-- there are no cache flushes, and there are string stores, which follow the profile (SDM 3A
+-- 11.2.4.1). Events and contents are those of `Memory`.
+use X86.Base.Address.{
+  ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, PAddr, newBytes, oldBytes,
+  overlap,
+}
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Config.Choice.Choice.{repeatedStores, stringStoresReorder}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, DecidableEq, List, Option, [], false, none, some, true, !◌, ◌&&◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Memory.{
+  Agent, BufferEntry, BufferedFence, Fence, MemEvent, Memory, MemorySystem, StoreKind, eqAgent,
+}
+use X86.Machine.Memory.Fence.{buffered, discardPrefetch, discardRewritten}
+use X86.Machine.Memory.MemEvent.{fence, fetch, prefetch, store, walkRead, walkUpdate}
+use X86.Machine.Memory.RmwKind.{implicit, lock}
+use X86.Std.List
+use X86.Std.Option
+
+pub data Ex86Entry : Type 0 where
+  write : (bytes : Bytes) → Ex86Entry
+  nonTemporal : (bytes : Bytes) → Ex86Entry
+  string : (bytes : Bytes) → Ex86Entry
+  sfence : Ex86Entry
+  endString : Ex86Entry
+
+unfoldable pub Ex86Entry-bytes : Ex86Entry → Bytes
+Ex86Entry-bytes (write bytes) = bytes
+Ex86Entry-bytes (nonTemporal bytes) = bytes
+Ex86Entry-bytes (string bytes) = bytes
+Ex86Entry-bytes sfence = []
+Ex86Entry-bytes endString = []
+
+-- `young` may leave the buffer before `old`.
+unfoldable pub Ex86Entry-passes : (p : Profile) (young old : Ex86Entry) → Bool
+Ex86Entry-passes p sfence _ = false
+Ex86Entry-passes p _ sfence = false
+Ex86Entry-passes p (nonTemporal x) y = ! overlap (Bytes-loc x) (Bytes-loc (Ex86Entry-bytes y))
+Ex86Entry-passes p x (nonTemporal y) = ! overlap (Bytes-loc (Ex86Entry-bytes x)) (Bytes-loc y)
+Ex86Entry-passes p (string x) (string y) =
+    Profile.allows p stringStoresReorder && ! overlap (Bytes-loc x) (Bytes-loc y)
+Ex86Entry-passes p (write _) _ = false
+Ex86Entry-passes p _ (write _) = false
+Ex86Entry-passes p endString _ = false
+Ex86Entry-passes p _ endString = false
+
+-- The event that puts an entry in the buffer.
+unfoldable pub Ex86Entry-event : Ex86Entry → MemEvent
+Ex86Entry-event (write bytes) = store StoreKind.plain bytes
+Ex86Entry-event (nonTemporal bytes) = store StoreKind.nonTemporal bytes
+Ex86Entry-event (string bytes) = store StoreKind.string bytes
+Ex86Entry-event sfence = fence (buffered BufferedFence.sfence)
+Ex86Entry-event endString = fence (buffered BufferedFence.endString)
+
+pub record Ex86 (π : Type 0) : Type 0 where
+  pub contents : Contents
+  -- Oldest entry first.
+  pub buffer : Table (Agent π) (List Ex86Entry)
+
+unfoldable pub idle : {π : Type 0} (mem : Contents) → Ex86 π
+idle mem = record { contents = mem; buffer = Table.const [] }
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (s : Ex86 π) (i : Agent π) where
+  pub data Serve : MemEvent → Ex86 π → Type 0 where
+    load :
+        (bytes : Bytes)
+        (current : Contents-holds
+            (Contents-write s.contents (List.flatMap Ex86Entry-bytes (Table.get s.buffer i)))
+            bytes
+          ≡ true)
+        → Serve (MemEvent.load bytes) s
+    enqueue : (x : Ex86Entry)
+        → Serve
+            (Ex86Entry-event x)
+            (record s { buffer = Table.set s.buffer i (Table.get s.buffer i ++ [ x ]) })
+    rmw :
+        (changes : List ByteUpdate) (empty : Table.get s.buffer i ≡ [])
+        (current : Contents-holds s.contents (oldBytes changes) ≡ true)
+        → Serve
+            (MemEvent.rmw lock changes)
+            (record s { contents = Contents-write s.contents (newBytes changes) })
+    mfence : (empty : Table.get s.buffer i ≡ []) → Serve (fence (buffered BufferedFence.mfence)) s
+    drain : (empty : Table.get s.buffer i ≡ []) → Serve (fence Fence.drain) s
+    lfence : Serve (fence Fence.lfence) s
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (s : Ex86 π) (i : Agent π) where
+  pub data Internal : Ex86 π → Type 0 where
+    propagate :
+        (older : List Ex86Entry) (x : Ex86Entry) (newer : List Ex86Entry)
+        (held : Table.get s.buffer i ≡ older ++ x ∷ newer)
+        (ready : List.all older (Ex86Entry-passes p x) ≡ true)
+        → Internal (record {
+          contents = Contents-write s.contents (Ex86Entry-bytes x);
+          buffer = Table.set s.buffer i (older ++ newer);
+        })
+    -- A string store is written and stays in the buffer, to be written again.
+    repeatStore :
+        (older : List Ex86Entry) (bytes : Bytes) (newer : List Ex86Entry)
+        (held : Table.get s.buffer i ≡ older ++ string bytes ∷ newer)
+        (ready : List.all older (Ex86Entry-passes p (string bytes)) ≡ true)
+        (allowed : Profile.allows p repeatedStores ≡ true)
+        → Internal (record s { contents = Contents-write s.contents bytes })
+
+abbrev pub ex86Memory : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) → MemorySystem π (Ex86 π)
+ex86Memory p s (i, some e) = Serve s i e
+ex86Memory p s (i, none) = Internal p s i
+
+-- The event that buffered an entry.
+unfoldable pub BufferEntry-event : BufferEntry → MemEvent
+BufferEntry-event (BufferEntry.write kind bytes) = store kind bytes
+BufferEntry-event (BufferEntry.fence m) = fence (buffered m)
+
+unfoldable pub Memory-buffered : {π : Type 0} (m : Memory π) (i : Agent π) → List MemEvent
+Memory-buffered m i = List.map BufferEntry-event (Table.get m.buffer i)
+
+-- The same contents, and the same stores and fences waiting.
+abbrev pub Memory-Mirrors : {π : Type 0} (m : Memory π) (s : Ex86 π) → Type 0
+Memory-Mirrors {π} m s =
+    (m.contents ≡ s.contents)
+    × ((i : Agent π) → Memory-buffered m i ≡ List.map Ex86Entry-event (Table.get s.buffer i))
+
+-- ## Comparing a run with the reference on the bytes in `shared`
+
+-- An event that the reference knows, cut down to the shared bytes.
+unfoldable pub MemEvent-within : (shared : PAddr → Bool) → MemEvent → Option MemEvent
+MemEvent-within shared (MemEvent.load bytes) =
+    some (MemEvent.load (List.filter (λ x. shared x.0) bytes))
+MemEvent-within shared (fence discardPrefetch) = none
+MemEvent-within shared (fence discardRewritten) = none
+MemEvent-within shared (store kind bytes) = some (store kind (List.filter (λ x. shared x.0) bytes))
+MemEvent-within shared (MemEvent.rmw lock changes) =
+    some (MemEvent.rmw lock (List.filter (λ x. shared x.addr) changes))
+MemEvent-within shared (fence f) = some (fence f)
+MemEvent-within shared (MemEvent.rmw implicit _) = none
+MemEvent-within shared (fetch _ _) = none
+MemEvent-within shared (prefetch _) = none
+MemEvent-within shared (walkRead _ _) = none
+MemEvent-within shared (walkUpdate _) = none
+
+-- What is written in a way that the reference does not know.
+unfoldable pub MemEvent-foreign : MemEvent → Bytes
+MemEvent-foreign (MemEvent.rmw implicit changes) = newBytes changes
+MemEvent-foreign (walkUpdate changes) = newBytes changes
+MemEvent-foreign (MemEvent.load _) = []
+MemEvent-foreign (store _ _) = []
+MemEvent-foreign (MemEvent.rmw lock _) = []
+MemEvent-foreign (fence _) = []
+MemEvent-foreign (fetch _ _) = []
+MemEvent-foreign (prefetch _) = []
+MemEvent-foreign (walkRead _ _) = []
+
+unfoldable pub Bytes-outside : (shared : PAddr → Bool) (bytes : Bytes) → Bool
+Bytes-outside shared bytes = ! List.any (Bytes-loc bytes) shared
+
+-- The event takes effect at once, and does not join a buffer.
+unfoldable pub MemEvent-immediate : MemEvent → Bool
+MemEvent-immediate (store _ _) = false
+MemEvent-immediate (fence (buffered _)) = false
+MemEvent-immediate (MemEvent.load _) = true
+MemEvent-immediate (MemEvent.rmw _ _) = true
+MemEvent-immediate (fence _) = true
+MemEvent-immediate (fetch _ _) = true
+MemEvent-immediate (prefetch _) = true
+MemEvent-immediate (walkRead _ _) = true
+MemEvent-immediate (walkUpdate _) = true
+
+unfoldable pub eventsOf :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {α : Type 0} (i : Agent π) (h : List (Agent π × α)) → List α
+eventsOf i h = List.map (λ x. x.1) (List.filter (λ x. x.0 == i) h)
+
+-- Both hold the same shared bytes, and what memory has buffered for them is the reference's buffer
+-- followed by `owed`, which it has not yet served. An idle reference may owe everything.
+abbrev pub Trails :
+    {π : Type 0} (s : Ex86 π) (shared : PAddr → Bool) (m : Memory π)
+    (owed : Agent π → List MemEvent)
+    → Type 0
+Trails {π} s shared m owed =
+    ((a : PAddr) → shared a ≡ true → Table.get s.contents a ≡ Table.get m.contents a)
+    × ((i : Agent π)
+        → List.map Ex86Entry-event (Table.get s.buffer i) ++ owed i
+          ≡ List.filterMap (MemEvent-within shared) (Memory-buffered m i))
+
+-- From any state that trails `initial`, the reference serves what `h` does to the shared bytes,
+-- except what is `late`, and then trails `final`. Each agent's events keep their order, after those
+-- owed, and so do the `immediate` events of all agents.
+abbrev pub Ex86Follows :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (shared : PAddr → Bool)
+    (initial final : Memory π) (h : List (Agent π × MemEvent))
+    → Type 0
+Ex86Follows {π} p shared initial final h =
+    let seen = List.filterMap (λ x. Option.map (λ e. (x.0, e)) (MemEvent-within shared x.1)) h in
+    (s : Ex86 π) (owed : Agent π → List MemEvent)
+    → Trails s shared initial owed
+    → (k : List (Agent π × MemEvent)) × (last : Ex86 π) × (late : Agent π → List MemEvent)
+      × Lts.Trace (ex86Memory p) s k last
+      × Trails last shared final late
+      × ((i : Agent π) → eventsOf i k ++ late i ≡ owed i ++ eventsOf i seen)
+      × (List.filter (λ x. MemEvent-immediate x.1) k
+          ≡ List.filter (λ x. MemEvent-immediate x.1) seen)

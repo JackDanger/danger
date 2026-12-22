@@ -1,0 +1,305 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a proof stands in a function's body, and the triple that this stands for.
+--
+-- A proof follows each path from a function's start or a cut to its end or the next cut. So the
+-- code after a loop needs no assertion of its own.
+mod Control {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleAssertions.Derived {𝓁} use Update, never
+from RattleAssertions.Quantifiers use exists, given
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, after_scope, and_then, finish_with, or_fault, reserving,
+    run_action, run_body, run_statement
+from RattleDenotation.Expressions use Locals, end_storage
+from RattleDenotation.Operations use Room, end_of_scope, for_tables, reserve
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Body, Statement, Ty, block, exit, label, seq, skip
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleOwnership.Values use HasLayout, HasType
+from RattleSep.Statements.Loops use absorb
+from RattleSep.Statements.Symbolic use Assigned, Frame, Typed, local_type, local_value
+from RattleSep.Triple {𝓁} use bind_rule, op_rule, pure_rule, triple_laws
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Judgment, Laws, Mode, held
+from RattleSpecs.Proofs.SepTriple {𝓁} use for_any₁, strengthen
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use op, pure, ◌>>=◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Claim, Code, Logic
+from RattleTriples.Triple {𝓁} use Triple
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What control is about to do.
+pub data Focus : Type 0 where
+  to_run : Statement → Focus
+  -- An operation's result, which is `none` if that is undefined.
+  to_assign : (local : ℕ) → Option Value → Focus
+  to_go_on : Focus
+  to_exit : (depth : ℕ) → Focus
+  to_return : Value → Focus
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub context_for : Frame → Context
+  context_for F = record { declarations = D; environment = F.environment }
+
+  abbrev pub reframed : Frame → Environment → (locals : List Ty) → Frame
+  reframed F environment locals = record F { environment = environment; locals = locals }
+
+  pub record Knows (A : Assigned) (l : Locals) : Type 0 where
+    pub each : (x : ℕ) (a : Typed) → local_value A x ≡ some a → (l x ≡ some a.1) × HasType a.0 a.1
+
+  -- A function starts only if each of its locals has a layout.
+  pub record Started (F : Frame) : Type 0 where
+    pub each : (x : ℕ) (c : Concrete) → local_type F x ≡ some c → HasLayout c
+
+mod _ ⦃R : Resources⦄ where
+  -- What holds at the top of a loop, or where paths join, for some ghost.
+  pub record Cut : Type (𝓁 + 2) where
+    pub Ghost : Type 0
+    pub Allowed : Ghost → Type 0
+    pub assigned : Ghost → Assigned
+    pub holds : Ghost → Assertion
+    -- Hypotheses that are the same each time.
+    pub kept : Hypotheses
+
+  -- What surrounds the focus, innermost first.
+  pub data Stack : Type (𝓁 + 2) where
+    in_function : Stack
+    before_body : Body → Stack → Stack
+    in_block : Stack → Stack
+    in_loop before_join : Cut → Stack → Stack
+    in_storage : Ty → Pointer → Stack → Stack
+    in_scope : (outer : Environment) (outer_locals : List Ty) → Stack → Stack
+
+  pub data Position : Type (𝓁 + 2) where
+    about : Focus → Stack → Position
+
+  abbrev pub advance : Position → Position
+  advance (about (to_run (block body)) s) = about to_go_on (before_body body (in_block s))
+  advance (about (to_run (exit depth)) s) = about (to_exit depth) s
+  advance (about (to_run (label _)) s) = about to_go_on s
+  advance (about to_go_on (before_body skip s)) = about to_go_on s
+  advance (about to_go_on (before_body (seq next rest) s)) =
+      about (to_run next) (before_body rest s)
+  advance (about to_go_on (in_block s)) = about to_go_on s
+  advance (about (to_exit zero) (in_block s)) = about to_go_on s
+  advance (about (to_exit zero) (in_loop cut s)) = about to_go_on (in_loop cut s)
+  advance (about (to_exit (suc depth)) (in_block s)) = about (to_exit depth) s
+  advance (about (to_exit (suc depth)) (in_loop _ s)) = about (to_exit depth) s
+  advance (about (to_exit depth) (before_body _ s)) = about (to_exit depth) s
+  advance (about (to_exit depth) (before_join _ s)) = about (to_exit depth) s
+  advance (about (to_return v) (before_body _ s)) = about (to_return v) s
+  advance (about (to_return v) (in_block s)) = about (to_return v) s
+  advance (about (to_return v) (in_loop _ s)) = about (to_return v) s
+  advance (about (to_return v) (before_join _ s)) = about (to_return v) s
+  advance position = position
+
+  abbrev pub advance_by : ℕ → Position → Position
+  advance_by zero position = position
+  advance_by (suc n) position = advance_by n (advance position)
+
+  -- The next place where the proof has something to do.
+  abbrev pub settled : Focus → Stack → Position
+  settled focus s = advance_by 32 (about focus s)
+
+  abbrev pub Result : Stack → Type 0
+  Result in_function = Flow
+  Result (before_body _ s) = Result s
+  Result (in_block s) = Result s
+  Result (in_loop _ s) = Locals ⊎ Result s
+  Result (before_join _ s) = Locals ⊎ Result s
+  Result (in_storage _ _ s) = Result s
+  Result (in_scope _ _ s) = Result s
+
+  -- One call of a function, with what is claimed of it.
+  pub record Activation ⦃D : Declarations⦄ : Type (𝓁 + 2) where
+    pub frame : Frame
+    pub claim : Claim
+    pub post : Value → Assertion
+
+abbrev pub at_join : Flow → Locals ⊎ Flow
+at_join (Flow.normally l) = inl l
+at_join flow = inr flow
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  abbrev pub resume : Frame → (s : Stack) → Flow → Code (Result s)
+  resume F in_function flow = pure flow
+  resume F (before_body body s) flow =
+      and_then (run_body (context_for F) F.locals body) flow >>= λ next. resume F s next
+  resume F (in_block s) flow = resume F s (after_block flow)
+  resume F (in_loop _ s) flow = absorb (λ next. resume F s next) (after_iteration flow)
+  resume F (before_join _ s) flow = absorb (λ next. resume F s next) (at_join flow)
+  resume F (in_storage ty p s) flow =
+      run_action (end_storage (context_for F) ty (ptr p)) >>= λ _. resume F s flow
+  resume F (in_scope outer locals s) flow =
+      reserving true end_of_scope
+        (resume (reframed F outer locals) s (after_scope (length locals) flow))
+
+  abbrev pub at_cut : Cut → Locals → Assertion
+  at_cut cut l = exists λ (z : (g : cut.Ghost) × cut.Allowed g × Knows (cut.assigned g) l).
+      cut.holds z.0 ∗ held cut.kept
+
+  abbrev pub post_of : Activation → (s : Stack) → Result s → Assertion
+  post_of X in_function (Flow.returning v) = given (HasType X.frame.result v) (X.post v)
+  post_of X in_function _ = never
+  post_of X (before_body _ s) r = post_of X s r
+  post_of X (in_block s) r = post_of X s r
+  post_of X (in_storage _ _ s) r = post_of X s r
+  post_of X (in_scope _ _ s) r = post_of X s r
+  post_of X (in_loop cut s) (inl l) = at_cut cut l
+  post_of X (in_loop cut s) (inr r) = post_of X s r
+  post_of X (before_join cut s) (inl l) = at_cut cut l
+  post_of X (before_join cut s) (inr r) = post_of X s r
+
+  abbrev pub code_at : Frame → Locals → Focus → (s : Stack) → Code (Result s)
+  code_at F l (to_run statement) s =
+      run_statement (context_for F) F.locals statement l >>= resume F s
+  code_at F l (to_assign x result) s =
+      or_fault result >>= λ v. finish_with (context_for F) F.locals l x v >>= resume F s
+  code_at F l to_go_on s = resume F s (Flow.normally l)
+  code_at F l (to_exit depth) s = resume F s (Flow.exiting depth l)
+  code_at F l (to_return v) s = resume F s (Flow.returning v)
+
+  abbrev pub FocusTyped : Frame → Focus → Type 0
+  FocusTyped F (to_return v) = HasType F.result v
+  FocusTyped F _ = Unit {0}
+
+  abbrev pub RunsFrom : Activation → Assertion → Locals → Position → Type (𝓁 + 2)
+  RunsFrom X P l (about focus s) =
+      FocusTyped X.frame focus → Triple X.claim P (code_at X.frame l focus s) (post_of X s)
+
+  pub record Executes (X : Activation) (P : Assertion) (A : Assigned) (position : Position)
+      : Type (𝓁 + 2) where
+    pub it : Started X.frame → (l : Locals) → Knows A l → RunsFrom X P l position
+
+  abbrev pub executions : Activation → Judgment
+  executions X = record {
+    Goal = Assigned × Position;
+    Holds = λ P g. Executes X P g.0 g.1;
+    Allows = Update L.world;
+  }
+
+  -- Any rule that changes a triple's precondition applies to an execution.
+  pub lifted :
+      {I : Type (𝓁 + 1)} {Φ : I → Assertion} {X : Activation} {P : Assertion} {A : Assigned}
+      {position : Position}
+      → ((B : Type 0) (t : Code B) (Q : B → Assertion)
+          → ((i : I) → Triple X.claim (Φ i) t Q)
+          → Triple X.claim P t Q)
+      → ((i : I) → Executes X (Φ i) A position)
+      → Executes X P A position
+  lifted {X} {position = about focus s} rule each = record {
+    it = λ started l knows typed.
+        rule (Result s) (code_at X.frame l focus s) (post_of X s)
+          λ i. (each i).it started l knows typed;
+  }
+
+  pub execution_laws : (X : Activation) → Laws (executions X)
+  execution_laws X = record {
+    weaken = λ P Q g e h.
+        lifted {I = Unit {𝓁 + 1}} {Φ = λ _. Q} (λ B t post each. strengthen e (each tt)) λ _. h;
+    any = λ I Φ g h. lifted {Φ = Φ} (λ B t post. for_any₁) h;
+    step = λ P Q F g e h.
+        lifted {I = Unit {𝓁 + 1}} {Φ = λ _. Q ∗ F}
+          (λ B t post each. (triple_laws X.claim B).step P Q F (t, post) e (each tt)) λ _. h;
+  }
+
+  abbrev pub executing : Activation → Mode
+  executing X = record { judgment = executions X; laws = execution_laws X }
+
+  pub same_code : {B : Type 0} {c : Claim} {P : Assertion} {t u : Code B} {Q : B → Assertion}
+      → t ≡ u
+      → Triple c P u Q
+      → Triple c P t Q
+  same_code {c} {P} {Q} e = subst (λ t. Triple c P t Q) (sym e)
+
+  -- Every contract allows running out of room, so reserving it asks nothing of a proof.
+  pub past_reserve :
+      {B : Type 0} {c : Claim} {P : Assertion} {Q : B → Assertion} (needed : Bool) (room : Room)
+      (t : Code B)
+      → Triple c P t Q
+      → Triple c P (reserving needed room t) Q
+  past_reserve {P} true room t h = op_rule (inl (reserve room)) (λ _. t) (λ _. P) λ _. h
+  past_reserve false _ _ h = h
+
+  pub reserving-bind : {A B : Type 0} (needed : Bool) (room : Room) (t : Code A) (next : A → Code B)
+      → (reserving needed room t >>= next) ≡ reserving needed room (t >>= next)
+  reserving-bind true room t next = node-bind (op (inl (reserve room)) λ _. t) next
+  reserving-bind false _ _ _ = refl
+
+  past_cut : {B : Type 0} {c : Claim} {P : Assertion} {t : Code B} (Q : Locals ⊎ B → Assertion)
+      → Triple c P t (λ b. Q (inr b))
+      → Triple c P (t >>= λ b. pure (inr b)) Q
+  past_cut Q h = bind_rule (λ b. pure (inr b)) h λ b. pure_rule (inr b) Q
+
+  advanced : (X : Activation) (P : Assertion) (l : Locals) (position : Position)
+      → RunsFrom X P l (advance position)
+      → RunsFrom X P l position
+  advanced X P l (about (to_run (block body)) s) h = λ _.
+      let t = run_body (context_for X.frame) X.frame.locals body l in
+      same_code
+        (bind_assoc t (λ flow. pure (after_block flow)) (resume X.frame s) ∙ λ i.
+          t >>= λ flow. pure-bind (after_block flow) (resume X.frame s) i)
+        (h tt)
+  advanced X P l (about (to_run (exit depth)) s) h =
+      λ _. same_code (pure-bind (Flow.exiting depth l) (resume X.frame s)) (h tt)
+  advanced X P l (about (to_run (label _)) s) h =
+      λ _. same_code (pure-bind (Flow.normally l) (resume X.frame s)) (h tt)
+  advanced X P l (about to_go_on (before_body skip s)) h =
+      λ _. same_code (pure-bind (Flow.normally l) (resume X.frame s)) (h tt)
+  advanced X P l (about to_go_on (before_body (seq next rest) s)) h = λ _.
+      let t = run_statement (context_for X.frame) X.frame.locals next l in
+      let after = resume X.frame (before_body rest s) in
+      let is_late = is_some (late_method next) in
+      let room = for_tables in
+      same_code
+        (bind_assoc (reserving is_late room t)
+            (and_then (run_body (context_for X.frame) X.frame.locals rest)) (resume X.frame s)
+          ∙ reserving-bind is_late room t after)
+        (past_reserve is_late room (t >>= after) (h tt))
+  advanced X P l (about (to_exit depth) (before_body body s)) h =
+      λ _. same_code (pure-bind (Flow.exiting depth l) (resume X.frame s)) (by_depth depth h tt)
+    where
+      by_depth : (d : ℕ)
+          → RunsFrom X P l (advance (about (to_exit d) (before_body body s)))
+          → RunsFrom X P l (about (to_exit d) s)
+      by_depth zero k = k
+      by_depth (suc d) k = k
+  advanced X P l (about (to_return v) (before_body _ s)) h =
+      λ typed. same_code (pure-bind (Flow.returning v) (resume X.frame s)) (h typed)
+  advanced X P l (about (to_exit (suc depth)) (in_loop cut s)) h =
+      λ _. past_cut (post_of X (in_loop cut s)) (h tt)
+  advanced X P l (about (to_exit zero) (before_join cut s)) h =
+      λ _. past_cut (post_of X (before_join cut s)) (h tt)
+  advanced X P l (about (to_exit (suc depth)) (before_join cut s)) h =
+      λ _. past_cut (post_of X (before_join cut s)) (h tt)
+  advanced X P l (about (to_return v) (in_loop cut s)) h =
+      λ typed. past_cut (post_of X (in_loop cut s)) (h typed)
+  advanced X P l (about (to_return v) (before_join cut s)) h =
+      λ typed. past_cut (post_of X (before_join cut s)) (h typed)
+  advanced X P l (about (to_exit zero) _) h = h
+  advanced X P l _ h = h
+
+  advanced_by : (X : Activation) (P : Assertion) (l : Locals) (n : ℕ) (position : Position)
+      → RunsFrom X P l (advance_by n position)
+      → RunsFrom X P l position
+  advanced_by X P l zero position h = h
+  advanced_by X P l (suc n) position h =
+      advanced X P l position (advanced_by X P l n (advance position) h)
+
+  pub from_settled : {X : Activation} {P : Assertion} {A : Assigned} (focus : Focus) (s : Stack)
+      → Executes X P A (settled focus s)
+      → Executes X P A (about focus s)
+  from_settled {X} {P} focus s h = record {
+    it = λ started l knows. advanced_by X P l 32 (about focus s) (h.it started l knows);
+  }

@@ -1,0 +1,421 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What VMRUN requires of a VMCB. APM 2 15.5.1, 15.15, 15.20, 15.25.4 and Appendix B.
+use X86.Base.Address.{Size32Up-wrap, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Choice.Choice.{oddVmcb, svmEffectsFree, vmrunChecksPdptes}
+use X86.Config.Config.{
+  CpuModel, CpuModel-addressLeaf, CpuModel-asReported, CpuModel-has, CpuModel-physBits,
+  CpuModel-plainBits, CpuModel-reports,
+}
+use X86.Config.Feature.{
+  avic, busLockThreshold, cetSs, eraps, flushByAsid, fred, gmet, ibsVirt, idleHltIntercept, invlpgb,
+  lbrStack, lbrVirt, nestedPaging, pauseFilter, pauseThreshold, pmcVirt, pml, rogpt, sev, sevEs,
+  specCtrlVirt, sssCheck, tlbiControl, transparentEncryption, vgif, vmsaveVirt, vnmi, x2avic,
+  x2avicExtended,
+}
+use X86.Delivery.EventKind.{VectorOf-pageFault, VectorOf-vmmCommunication}
+use X86.Delivery.EventKind.EventKind.{
+  external, hardwareException, nmi, other, privilegedException, reserved, softwareException,
+  softwareInterrupt,
+}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqBool, eqNat, false, min, mulNat, subBits, subNat,
+  true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<<<◌, ◌==◌, ◌>>>◌,
+  ◌^^^◌, ◌^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.ControlReg.{Cr4-implemented}
+use X86.Insn.System.Invalidate.{CpuModel-asidCount}
+use X86.Msr.AmdMsr
+use X86.Msr.CetMsr
+use X86.Msr.Masks.{CpuModel-aligned, CpuModel-bitsFor, bitsAt, bitsBelow, high32}
+use X86.Msr.PagingMsr
+use X86.Msr.PagingMsr.{Efer-implemented, Efer-optional, Efer-unused}
+use X86.Sem.Fault.{stuckIf, stuckUnless}
+use X86.Sem.Sem.{Sem, anyBool, cpu, pure, regs, shows, showsIf, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Cr4-linearBits, Efer-known, Efer-ofBits, SystemFlags-ofBits}
+use X86.State.Descriptor
+use X86.State.Mode.{
+  Regs-addressWidth, Regs-consistent, Regs-in64BitMode, Regs-in8086Mode, Regs-inRealMode,
+  Regs-inV86Mode, Regs-paging,
+}
+use X86.State.Paging
+use X86.State.Regs.{Regs}
+use X86.State.Segment
+use X86.State.Segment.{SegmentKind, Selector-null, eqCodeSize, ring0}
+use X86.State.Segment.CodeSize.{code16, code32, reserved}
+use X86.State.SvmExit
+use X86.State.SvmState.{Vmcb}
+use X86.State.Translation.{TlbFlush}
+use X86.State.Vmcb
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{EventWord-hasErrorCode, EventWord-isOneOf, EventWord-valid, EventWord-vector}
+use X86.Virt.Svm.Slot.{Vmcb-descriptor, Vmcb-fill, Vmcb-injected, Vmcb-namesSystem}
+use X86.Virt.Svm.Space.{Vmcb-flushes}
+use X86.Virt.Svm.Swap.{Vmcb-hasBadPdpte}
+
+unfoldable pub Vmcb-bitsIf : (b : Bool) (bits : Bits 64) → Bits 64
+Vmcb-bitsIf b bits = if b then bits else 0 # 64
+
+unfoldable pub Vmcb-span : (first count : Nat) → Bits 64
+Vmcb-span first count = bitsBelow count <<< first
+
+-- Encryption, reserved controls of nested paging, and virtual sampling and counters.
+unfoldable pub Vmcb-unmodelled : (c : CpuModel) → Vmcb
+Vmcb-unmodelled c = Vmcb.setWords (0 # 16384) [
+  (Vmcb.nestedControl,
+      Vmcb-span 8 3
+        ||| Vmcb-span 12 52
+        ||| CpuModel-bitsFor c [ (1, sev), (2, sevEs), (5, transparentEncryption) ]),
+  (Vmcb.virtEnables, CpuModel-bitsFor c [ (2, ibsVirt), (3, pmcVirt) ]),
+]
+
+-- If the count is a power of two, higher bits are taken as reserved.
+unfoldable pub Vmcb-asidBits : (c : CpuModel) → Bits 32
+Vmcb-asidBits c =
+    let last = CpuModel-asidCount c - 1 # 32 in
+    if CpuModel-asidCount c &&& last == 0 # 32 then last else Bits.allOnes 32
+
+-- The words of controls that have reserved bits, with the bits that are defined.
+unfoldable pub Vmcb-partlyDefined : (c : CpuModel) → List (Nat × Bits 64)
+Vmcb-partlyDefined c = [
+  (Vmcb.exceptionIntercepts, ~~~ bitsAt [ 2, 9 ]),
+  (Vmcb.svmIntercepts,
+      Vmcb-span 0 15
+        ||| Vmcb-span 32 (if CpuModel-has c invlpgb then 4 else 5)
+        ||| CpuModel-bitsFor c
+            [ (36, tlbiControl), (37, busLockThreshold), (38, idleHltIntercept) ]),
+  (Vmcb.pauseFilter,
+      Vmcb-bitsIf (CpuModel-has c pauseFilter) (Vmcb-span 48 16)
+        ||| Vmcb-bitsIf (CpuModel-has c pauseThreshold) (Vmcb-span 32 16)),
+  (Vmcb.asid,
+      Bits.zext 64 (Vmcb-asidBits c)
+        ||| Vmcb-span 32 8
+        ||| CpuModel-bitsFor c [ (40, eraps), (41, eraps) ]),
+  (Vmcb.intControl,
+      Vmcb-span 0 4
+        ||| Vmcb-span 16 4
+        ||| Vmcb-span 32 8
+        ||| bitsAt [ Vmcb.vIrq, Vmcb.vIgnTpr, Vmcb.vIntrMasking ]
+        ||| CpuModel-bitsFor c [
+          (Vmcb.vGif, vgif),
+          (Vmcb.vGifEnable, vgif),
+          (Vmcb.vNmi, vnmi),
+          (Vmcb.vNmiMask, vnmi),
+          (Vmcb.vNmiEnable, vnmi),
+          (Vmcb.x2AvicEnable, x2avic),
+          (Vmcb.avicEnable, avic),
+        ]),
+  (Vmcb.interruptShadow, Vmcb-span 0 2),
+  (Vmcb.nestedControl,
+      CpuModel-bitsFor c [
+        (Vmcb.npEnable, nestedPaging),
+        (Vmcb.gmetEnable, gmet),
+        (Vmcb.sssEnable, sssCheck),
+        (Vmcb.rogptEnable, rogpt),
+        (Vmcb.tlbiEnable, tlbiControl),
+        (Vmcb.pmlEnable, pml),
+      ]),
+  (Vmcb.eventInj, ~~~ Vmcb-span 12 19),
+  (Vmcb.virtEnables, CpuModel-bitsFor c [ (0, lbrVirt), (1, vmsaveVirt) ]),
+  (Vmcb.cleanBits, ~~~ high32),
+  (Vmcb.pmlIndex, Vmcb-span 0 16),
+  (Vmcb.vmsaPointer, Vmcb-span 12 40),
+  (Vmcb.vmgexitCpl, Vmcb-span 0 8),
+  (Vmcb.busLocks, Vmcb-span 0 16),
+  (Vmcb.updateIrr - 4, bitsAt [ 32 ]),
+  (Vmcb.allowedSevFeatures, ~~~ bitsAt [ 62 ]),
+  (Vmcb.guestSevFeatures, Vmcb-span 0 62),
+  (Vmcb.Save-specCtrl,
+      ~~~ Vmcb-bitsIf (CpuModel-has c specCtrlVirt) (~~~ CpuModel-bitsFor c AmdMsr.specCtrlBits)),
+]
+
+-- The reserved words of Table B-1.
+unfoldable pub Vmcb-unusedWords : List Nat
+Vmcb-unusedWords =
+    [ 0x18, 0x20, 0x28, 0x30, 0xE8, 0x100, 0x128, 0x148 ]
+    ++ List.map (λ x. 0x180 + 8 * x) (List.range 9)
+    ++ List.map (λ x. 0x1D8 + 8 * x) (List.range 65)
+
+unfoldable pub Vmcb-defined : (c : CpuModel) → Vmcb
+Vmcb-defined c =
+    Vmcb.setWords (Bits.allOnes 16384)
+      (Vmcb-partlyDefined c ++ List.map (λ x. (x, 0 # 64)) Vmcb-unusedWords)
+
+unfoldable pub Vmcb-knownFlushes : (v : Vmcb) (c : CpuModel) → Option (List TlbFlush)
+Vmcb-knownFlushes v c =
+    Option.filter (λ _. CpuModel-has c flushByAsid || Vmcb.tlbCommand v ≤ᵇ 1) (Vmcb-flushes v)
+
+-- A separate width for guest-physical addresses is modelled only if it covers all that the
+-- host's tables can map.
+unfoldable pub Vmcb-plainGuestWidth : (c : CpuModel) (host : Regs) → Bool
+Vmcb-plainGuestWidth c host =
+    let width = Bits.field (CpuModel-addressLeaf c).eax 16 8 in
+    width == 0
+    || (min (CpuModel-physBits c) (Cr4-linearBits host.cr4) ≤ᵇ width
+        && width ≤ᵇ CpuModel-physBits c)
+
+-- The block without its reserved bits, but for those that an exit may copy.
+unfoldable pub Vmcb-inForce : (raw : Vmcb) → Sem Vmcb
+Vmcb-inForce raw = do
+  c ← cpu
+  let v : Vmcb = raw &&& Vmcb-defined c
+  stuckUnless (raw &&& Vmcb-unmodelled c == 0 # 16384 && ! CpuModel-has c fred)
+  stuckUnless (! Vmcb.nests v || Vmcb-plainGuestWidth c (← regs))
+  stuckIf (← showsIf oddVmcb (v != raw || Option.isNone (Vmcb-knownFlushes v c)))
+  pure (
+      Vmcb-fill (Vmcb.setWords v [ (Vmcb.eventInj, Vmcb.word raw Vmcb.eventInj) ])
+        [ record { offset = Vmcb.intControl; bytes = 2; value = Vmcb.word raw Vmcb.intControl } ])
+
+-- The byte ranges behind each clean bit, then those that no defined bit covers.
+unfoldable pub Vmcb-cleanGroups : List (List (Nat × Nat))
+Vmcb-cleanGroups = [ [ (0, 0x18), (Vmcb.pauseFilter + 6, 2), (Vmcb.tscOffset, 8) ],
+    [ (Vmcb.iopmBase, 16) ], [ (Vmcb.asid, 4) ], [ (Vmcb.intControl, 8) ],
+    [ (Vmcb.nestedControl, 8), (Vmcb.nestedCr3, 8), (Vmcb.Save-pat, 8) ],
+    [ (Vmcb.Save-efer, 8), (Vmcb.Save-cr4, 24) ], [ (Vmcb.Save-dr7, 16) ],
+    [ (Vmcb.Save-gdtr, 16), (Vmcb.Save-idtr, 16) ], [ (Vmcb.Save-es, 64), (Vmcb.Save-cpl, 1) ],
+    [ (Vmcb.Save-cr2, 8) ], [ (Vmcb.Save-debugCtl, 40) ],
+    List.map (λ x. (x, 8))
+      [ Vmcb.apicBar, Vmcb.backingPage, Vmcb.logicalTable, Vmcb.physicalTable ],
+    [ (Vmcb.Save-sCet, 24) ],
+    [
+      (Vmcb.pauseFilter, 6),
+      (Vmcb.virtEnables, 8),
+      (Vmcb.busLocks, 2),
+      (Vmcb.pmlBase, 16),
+      (Vmcb.Save-debugExtnCtl, 8),
+      (Vmcb.Save-specCtrl, 8),
+    ] ]
+
+-- An undefined bit, up to bit 30, is set.
+unfoldable pub Vmcb-spareClean : (v : Vmcb) → Bool
+Vmcb-spareClean v = Bits.field (Vmcb.word v Vmcb.cleanBits) 13 18 != 0
+
+-- With `spare`, also the fields that have no bit.
+unfoldable pub Vmcb-markedClean : (v : Vmcb) (spare : Bool) → List (Nat × Nat)
+Vmcb-markedClean v spare =
+    let x = Bits.setBit (Vmcb.word v Vmcb.cleanBits) 13 spare in
+    List.flatMap (λ y. y.0) (List.filter (λ y. Bits.bit x y.1) (List.zipIdx Vmcb-cleanGroups))
+
+-- The range belongs to a feature that is off.
+unfoldable pub Vmcb-leavesOut : (v : Vmcb) (first : Nat) → Bool
+Vmcb-leavesOut v first =
+    (first == Vmcb.Save-debugCtl && ! Vmcb.swapsBranches v)
+    || (List.contains [ Vmcb.nestedCr3, Vmcb.Save-pat ] first && ! Vmcb.nests v)
+    || (List.contains [ Vmcb.backingPage, Vmcb.physicalTable ] first
+        && ! Vmcb.flag v Vmcb.avicEnable)
+    || (List.contains [ Vmcb.apicBar, Vmcb.logicalTable ] first && ! Vmcb.xAvic v)
+
+-- What is marked clean and used is as this processor's last exit left it. Otherwise VMRUN is
+-- undefined.
+unfoldable pub Vmcb-matchesCache : (v : Vmcb) (spare : Bool) (cached : Option Vmcb) → Bool
+Vmcb-matchesCache v spare cached = List.all (Vmcb-markedClean v spare) λ y.
+    Option.any
+      (λ old.
+        Vmcb-leavesOut v y.0
+        || (! Vmcb-leavesOut old y.0 && Bits.field (v ^^^ old) (8 * y.0) (8 * y.1) == 0))
+      cached
+
+-- Where the maps of ports and MSRs end.
+unfoldable pub Vmcb-mapEnds : (v : Vmcb) → List Nat
+Vmcb-mapEnds v =
+    List.map {A = Nat × Nat} (λ x. (Vmcb.frame v x.0 + x.1) * pageBytes)
+      [ (Vmcb.iopmBase, 3), (Vmcb.msrpmBase, 2) ]
+
+unfoldable pub Vmcb-injectsException : (v : Vmcb) (test : Nat → Bool) → Bool
+Vmcb-injectsException v test =
+    EventWord-isOneOf (Vmcb-injected v) [ hardwareException ]
+    && test (Bits.toNat (EventWord-vector (Vmcb-injected v)))
+
+unfoldable pub Vmcb-lacksBits : (v : Vmcb) (c : CpuModel) → Bool
+Vmcb-lacksBits v c =
+    ! Bits.subsetOf (Vmcb.word v Vmcb.Save-cr4) (Cr4-implemented c)
+    || ! Bits.subsetOf (Vmcb.word v Vmcb.Save-efer) (Efer-implemented c ||| Efer-unused)
+    || (CpuModel-has c cetSs && CetMsr.lacksBits c (Vmcb.word v Vmcb.Save-sCet))
+
+unfoldable pub Vmcb-lacksBitsBut : (v : Vmcb) (c : CpuModel) (eferBits : List Nat) → Bool
+Vmcb-lacksBitsBut v c eferBits =
+    Vmcb-lacksBits
+      (Vmcb.setWords v [ (Vmcb.Save-efer, Vmcb.word v Vmcb.Save-efer &&& ~~~ bitsAt eferBits) ]) c
+
+unfoldable pub Vmcb-roots : (v : Vmcb) → List (Bits 64)
+Vmcb-roots v =
+    Vmcb.word v Vmcb.Save-cr3 ∷ (if Vmcb.nests v then [ Vmcb.word v Vmcb.nestedCr3 ] else [])
+
+-- The vector names an exception; 64-bit code has no #OF or #BR. APM 2 8.2.
+unfoldable pub Vmcb-injectable : (r : Regs) (vector : Nat) → Bool
+Vmcb-injectable r vector =
+    List.contains [ 0, 1, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 28, 29, 30 ] vector
+    || (List.contains [ 4, 5 ] vector && ! Regs-in64BitMode r)
+
+-- The guest's mode does not raise the exception.
+unfoldable pub Vmcb-foreign : (r : Regs) (vector : Nat) → Bool
+Vmcb-foreign r vector =
+    (List.contains [ 10, 11, 17 ] vector && ! r.cr0.pe)
+    || (vector == 14 && ! r.cr0.pg)
+    || (vector == 21 && ! r.cr4.cet)
+
+unfoldable pub Vmcb-hasAsid : (v : Vmcb) (c : CpuModel) → Bool
+Vmcb-hasAsid v c = Bits.ult (Vmcb.guestAsid v) (CpuModel-asidCount c)
+
+-- The pointers that AVIC uses, or all four.
+unfoldable pub Vmcb-apicPointers : (v : Vmcb) (all : Bool) → List (Bits 64)
+Vmcb-apicPointers v all =
+    let more = if all || Vmcb.xAvic v then [ Vmcb.apicBar, Vmcb.logicalTable ] else [] in
+    if Vmcb.flag v Vmcb.avicEnable
+    then List.map (Vmcb.word v) (Vmcb.backingPage ∷ Vmcb.physicalTable ∷ more)
+    else []
+
+unfoldable pub Vmcb-avicRunnable : (v : Vmcb) → Bool
+Vmcb-avicRunnable v =
+    (Vmcb.nests v || ! Vmcb.flag v Vmcb.avicEnable)
+    && List.all (Vmcb-apicPointers v false) λ x. x >>> 52 == 0 # 64
+
+unfoldable pub Vmcb-apicUnaligned : (v : Vmcb) → Bool
+Vmcb-apicUnaligned v =
+    Vmcb.flag v Vmcb.avicEnable
+    && List.any [ Vmcb.apicBar, Vmcb.backingPage, Vmcb.logicalTable ]
+        λ x. Bits.field v (8 * x) 12 != 0
+
+-- These bits are reserved even while AVIC is off.
+unfoldable pub Vmcb-apicReserved : (v : Vmcb) → Bool
+Vmcb-apicReserved v =
+    List.any [ Vmcb.apicBar, Vmcb.backingPage, Vmcb.logicalTable, Vmcb.physicalTable ]
+      (λ x. Vmcb.word v x >>> 52 != 0 # 64)
+    || Bits.field v (8 * Vmcb.logicalTable) 12 != 0
+
+unfoldable pub Vmcb-apicLimit : (v : Vmcb) (c : CpuModel) → Nat
+Vmcb-apicLimit v c =
+    if Vmcb.xAvic v then 255 else if CpuModel-has c x2avicExtended then 4095 else 511
+
+-- `r` holds the guest's registers.
+unfoldable pub Vmcb-illegal : (v : Vmcb) (c : CpuModel) (host r : Regs) → Bool
+Vmcb-illegal v c host r =
+    List.contains [ ! r.efer.svme, r.cr0.nw && ! r.cr0.cd,
+        List.any [ Vmcb.Save-cr0, Vmcb.Save-dr6, Vmcb.Save-dr7 ]
+          λ x. Vmcb.word v x >>> 32 != 0 # 64,
+        Vmcb-lacksBitsBut v c (List.map (λ x. x.0) Efer-optional),
+        r.efer.lma && Vmcb.word v Vmcb.Save-cr3 >>> 52 != 0 # 64,
+        r.efer.lme && r.cr0.pg && (! r.cr4.pae || ! r.cr0.pe || Segment.codeSize r.cs == reserved),
+        ! Vmcb.intercepts v SvmExit.vmrun,
+        List.any (Vmcb-mapEnds v) λ x. 2 ^ CpuModel-physBits c <ᵇ x, Vmcb.guestAsid v == 0 # 32,
+        EventWord-isOneOf (Vmcb-injected v)
+          [ reserved, privilegedException, softwareException, other ],
+        Vmcb-injectsException v λ x. ! Vmcb-injectable r x, r.cr4.cet && ! r.cr0.wp,
+        Vmcb.flag v Vmcb.vNmiEnable && ! Vmcb.intercepts v SvmExit.nmi,
+        if Vmcb.flag v Vmcb.avicEnable
+          then Vmcb-apicLimit v c <ᵇ Vmcb.lastApic v
+          else Vmcb.flag v Vmcb.x2AvicEnable,
+        List.any (Vmcb-apicPointers v false)
+          λ x. Bits.field x (CpuModel-physBits c) (52 - CpuModel-physBits c) != 0,
+        Vmcb.control v Vmcb.sssEnable && ! Vmcb.nests v && host.cr4.pae && host.efer.nxe,
+        Vmcb.nests v && (! host.cr0.pg || ! PagingMsr.validPat r.pat) ]
+      true
+
+-- Usually refused, among them the exceptions of encrypted guests. EFER.MCOMMIT is accepted
+-- without the feature.
+unfoldable pub Vmcb-usuallyIllegal : (v : Vmcb) (c : CpuModel) → Bool
+Vmcb-usuallyIllegal v c =
+    List.any (Vmcb-roots v) (λ x. x >>> 52 != 0 # 64)
+    || Vmcb-injectsException v (List.contains [ 28, 29 ])
+    || Vmcb-lacksBitsBut v c [ 17 ]
+    || ! Vmcb-avicRunnable v
+
+-- The manual neither clearly allows nor clearly refuses these.
+unfoldable pub Vmcb-mayRefuse : (v : Vmcb) (c : CpuModel) → Bool
+Vmcb-mayRefuse v c =
+    Vmcb-lacksBits v (CpuModel-asReported c)
+    || List.any (Vmcb-mapEnds v) (λ x. 2 ^ CpuModel-plainBits c ≤ᵇ x)
+    || ! Vmcb-hasAsid v c
+    || Vmcb.word v Vmcb.Save-cr3 >>> CpuModel-physBits c != 0 # 64
+    || (Vmcb.control v Vmcb.sssEnable && ! Vmcb.nests v)
+    || Vmcb.word v (if Vmcb.nests v then Vmcb.nestedCr3 else Vmcb.Save-cr3) >>> CpuModel-plainBits c
+      != 0 # 64
+    || List.any (Vmcb-apicPointers v true) (λ x. x >>> CpuModel-plainBits c != 0 # 64)
+    || (Vmcb.swapsBranches v
+        && CpuModel-has c lbrStack
+        && Bits.setBit (Vmcb.word v Vmcb.Save-debugExtnCtl) 6 false != 0 # 64)
+    || (EventWord-isOneOf (Vmcb-injected v) [ external ]
+        && EventWord-vector (Vmcb-injected v) == VectorOf-vmmCommunication)
+    || Vmcb-injectsException v λ n. n == 21 && ! CpuModel-reports c cetSs
+
+-- Usually accepted, though the manual refuses a user shadow stack in virtual-8086 mode.
+unfoldable pub Vmcb-usuallyLegal : (v : Vmcb) (r : Regs) → Bool
+Vmcb-usuallyLegal v r =
+    Vmcb-injectsException v (Vmcb-foreign r)
+    || (r.cr4.cet && r.cet.user.shStkEn && r.systemFlags.vm)
+
+unfoldable pub Vmcb-refuses : (v : Vmcb) (host r : Regs) → Sem Bool
+Vmcb-refuses v host r = do
+  c ← cpu
+  if Vmcb-illegal v c host r then pure true
+      else if Vmcb-usuallyIllegal v c then do pure (! (← shows svmEffectsFree))
+      else if Vmcb-mayRefuse v c then do pure (! (← anyBool))
+      else do
+        if (← showsIf svmEffectsFree (Vmcb-usuallyLegal v r)) then pure true else do
+          if (← showsIf vmrunChecksPdptes (Paging.usesPae (Regs-paging r) && ! Vmcb.nests v))
+              then Vmcb-hasBadPdpte (Regs-paging r)
+              else pure false
+
+-- Whether a VMCB that was refused would have passed without its event.
+unfoldable pub Vmcb-refusedForEvent : (v : Vmcb) (host r : Regs) → Sem Bool
+Vmcb-refusedForEvent v host r = do
+  c ← cpu
+  let bad : Vmcb → Bool = λ x. Vmcb-illegal x c host r || Vmcb-usuallyIllegal x c
+  let rest = Vmcb.setWords v [ (Vmcb.eventInj, 0 # 64) ]
+  if ! EventWord-valid (Vmcb-injected v) || bad rest then pure false
+      else if bad v && ! Vmcb-mayRefuse rest c then pure true
+      else anyBool
+
+-- CS is present, has no system type and does not expand down. Outside virtual-8086 mode it is
+-- code, or data as after a reset.
+unfoldable pub Vmcb-usableCode : (v : Vmcb) (r : Regs) → Bool
+Vmcb-usableCode v r =
+    let d = Vmcb-descriptor v Vmcb.Save-cs in
+    let s = Descriptor.segment d (Selector-null ring0) in
+    Descriptor.present d
+    && ! Descriptor.isSystem d
+    && Bits.field (Descriptor.type d) 2 2 != 1
+    && (Segment.isCode s
+        || Regs-inV86Mode r
+        || ((Segment.writable s || Regs-inRealMode r)
+            && List.contains [ code16, code32 ] (Descriptor.codeSize d)))
+
+-- Paged real mode needs page faults intercepted (APM 2 15.19), and only 64-bit code may start
+-- above 4 GiB (AMD erratum 1393).
+unfoldable pub Vmcb-runnable : (v : Vmcb) (c : CpuModel) (r : Regs) → Bool
+Vmcb-runnable v c r =
+    Regs-consistent r
+    && ! r.cr0.cd
+    && Vmcb-hasAsid v c
+    && Vmcb-usableCode v r
+    && Size32Up-wrap (Regs-addressWidth r) r.rip == r.rip
+    && ! Vmcb-lacksBits v c
+    && Vmcb-avicRunnable v
+    && (! Vmcb.logs v || CpuModel-aligned c 12 (Vmcb.word v Vmcb.pmlBase))
+    && Option.isSome (Efer-ofBits (Vmcb.word v Vmcb.Save-efer &&& ~~~ Efer-unused))
+    && (r.cr0.pe || ! r.cr0.pg || Vmcb.intercepts v (SvmExit.exception VectorOf-pageFault))
+
+-- CS is data that does not act as code would, though APM 2 15.5.1 ignores its type.
+unfoldable pub Vmcb-codeIsData : (r : Regs) → Bool
+Vmcb-codeIsData r = elim r.cs.kind [
+  | SegmentKind.dataSegment _ writable _ ↦ ! Regs-in8086Mode r || ! writable
+  | _ ↦ false
+]
+
+unfoldable pub Vmcb-contradicts : (v : Vmcb) (r : Regs) → Bool
+Vmcb-contradicts v r =
+    (Efer-known (Vmcb.word v Vmcb.Save-efer)).lma != r.efer.lma
+    || (SystemFlags-ofBits (Vmcb.word v Vmcb.Save-rflags)).vm != r.systemFlags.vm
+    || 3 <ᵇ Bits.field v (8 * Vmcb.Save-cpl) 8
+    || List.any [ Vmcb.Save-es, Vmcb.Save-ss, Vmcb.Save-ds ] (Vmcb-namesSystem v)
+    || (EventWord-hasErrorCode (Vmcb-injected v)
+        && (EventWord-isOneOf (Vmcb-injected v) [ external, nmi, softwareInterrupt ]
+            || Vmcb-injectsException v (List.contains [ 3, 4 ])))
+    || Vmcb-apicUnaligned v
+    || Vmcb-apicReserved v
+    || Vmcb-codeIsData r

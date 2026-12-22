@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code for a tag reads from its type's table, and what it writes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, BinOp, Operand as Word, Reg-Type as Reg
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Shared.Delivering use Transfers
+from Rattle.o3_tracking.specs.Shared.Tags use CanBuild, plain_size, tag_words
+from Rattle.o3_tracking.specs.Statements use ground_at
+from Rattle.to_mid.specs.Internal.Branches use Branches, Quietly
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, Deed, taken_by
+from Rattle.to_mid.specs.Internal.Moves use CanRead, CanWrite, Nowhere, world_at
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use Cache, IsSeen, IsValueAt, cache_in
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, World, address_at
+from Rattle.to_mid.specs.Internal.Words use bytes_in, or_zero, truncate, whole
+from Rattle.to_mid.types use builder-Builder as Builder
+from Rattle.wide_run.specs.Run use AreBytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Shapes use tag_bytes, tag_for
+from RattleIntegers.Integer use negsuc, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Words use displace
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ (world : World) where
+  abbrev pub bits_at : (pointer : ℕ) (offset : ℤ) (size : ℕ) → ℕ
+  bits_at pointer offset size = load_bytes world.memory.at size (displace pointer offset)
+
+  abbrev pub CanReadAt : (pointer : ℕ) (offset : ℤ) (size : ℕ) → Type 0
+  CanReadAt pointer offset = CanRead world (displace pointer offset)
+
+  abbrev pub size_at : (table : ℕ) → ℕ
+  size_at table = plain_size (bits_at table (negsuc 14) 1) (bits_at table (negsuc 12) 1)
+
+  abbrev pub words_at : (table : ℕ) → ℕ
+  words_at table = tag_words table (bits_at table (negsuc 9) 2)
+
+  abbrev pub tag_at : (table pointer : ℕ) → ℕ
+  tag_at table pointer = (pointer + bits_at table (negsuc 23) 8) % 2 ^ 64
+
+  -- How far the tag at this address is past the first one.
+  abbrev pub steps_at : Width → (address words : ℕ) → ℕ
+  steps_at width address words = truncate width (
+      whole BinOp.Sub (load_bytes world.memory.at (bytes_in width) address)
+        (bits_at words (negsuc 47) 8))
+
+-- A variant with no tag writes no bytes.
+abbrev pub written : Range → (tag : Option ℕ) → ℕ
+written place (some _) = place.size
+written _ none = 0
+
+pub record IsTagged (cache : Cache) (pointer table : Word) (start : ℕ) (ty : Concrete)
+    (world : World) (regs : Regs) : Type 0 where
+  pub are_bytes : AreBytes world.memory.at
+  pub is_seen : IsSeen cache world
+  pub is_at : IsValueAt cache regs pointer table start ty
+
+abbrev pub Tagging : (old new : Builder) (pointer table : Word) (variant : ℕ) → Deed
+Tagging old new pointer table variant it graph from to =
+    (now : MirState) (start : ℕ) (ty : Concrete)
+    → CanBuild it.context.declarations ty variant
+    → let place = tag_bytes it.context.declarations ty in
+      let tag = tag_for it.context.declarations ty variant in
+      Transfers it (taken_by old) from to now (start + place.start) (written place tag)
+        (λ regs bytes.
+          IsTagged (cache_in it now.tables) pointer table start ty
+            (world_at graph (ground_at it now) new.pieces bytes) regs)
+        λ i found. found ≡ word_bytes (or_zero tag) i
+
+mod _ (old new : Builder) where
+  abbrev pub FindsSize : (table result : Word) → Type 0
+  FindsSize table result =
+      ComputesWhen old new
+        (λ world regs.
+          CanReadAt world (operand regs table) (negsuc 14) 1
+          × CanReadAt world (operand regs table) (negsuc 12) 1)
+        λ world regs. operand regs result ≡ size_at world (operand regs table)
+
+  abbrev pub FindsWords : (table result : Word) → Type 0
+  FindsWords table result =
+      ComputesWhen old new (λ world regs. CanReadAt world (operand regs table) (negsuc 9) 2)
+        λ world regs. operand regs result ≡ words_at world (operand regs table)
+
+  abbrev pub FindsTag : (table pointer : Word) (result : Addr) → Type 0
+  FindsTag table pointer result =
+      ComputesWhen old new (λ world regs. CanReadAt world (operand regs table) (negsuc 23) 8)
+        λ world regs.
+          address_at world regs result ≡ tag_at world (operand regs table) (operand regs pointer)
+
+  abbrev pub LoadsIf : Width → (size : Word) → Addr → (words : Word) (steps : Reg) → Label → Type 0
+  LoadsIf width size address words steps loaded =
+      Branches old new loaded (λ register. eqb register steps.id) Nowhere
+        (λ world regs.
+          operand regs size < 2 ^ 64
+          × (operand regs size ≡ bytes_in width
+              → CanRead world (address_at world regs address) (bytes_in width)
+                × CanReadAt world (operand regs words) (negsuc 47) 8))
+        (λ _ regs new_regs. (new_regs ≡ regs) × ¬ (operand regs size ≡ bytes_in width))
+        (Quietly λ world regs new_regs.
+          (operand regs size ≡ bytes_in width)
+          × (new_regs steps.id
+              ≡ steps_at world width (address_at world regs address) (operand regs words)))
+
+  abbrev pub StoresIf : Width → (size : Word) → Addr → (tag : Word) → Label → Type 0
+  StoresIf width size address tag done =
+      Branches old new done (λ _. false)
+        (λ world regs it.
+          (operand regs size ≡ bytes_in width)
+          × (in_range (range (address_at world regs address) (bytes_in width)) it ≡ true))
+        (λ world regs.
+          operand regs size < 2 ^ 64
+          × (operand regs size ≡ bytes_in width
+              → CanWrite world (address_at world regs address) (bytes_in width)))
+        (λ _ regs new_regs. (new_regs ≡ regs) × ¬ (operand regs size ≡ bytes_in width))
+        λ world regs _ new_bytes.
+          (operand regs size ≡ bytes_in width)
+          × (new_bytes ≡ store_bytes world.memory.at (bytes_in width)
+                (address_at world regs address) (operand regs tag))
+
+  abbrev pub WritesTag : (pointer table : Word) (variant : ℕ) → Type 1
+  WritesTag pointer table variant = Acts old new (Tagging old new pointer table variant)

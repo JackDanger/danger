@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words of a call, their locations, and the callee's row.
+
+pub mod Invoking
+pub mod Parameters
+pub mod Plain
+pub mod Usable
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use At, Class, FnId, Run
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Operand as Word, Reg-Type as Reg
+from Rattle.o3_graph.specs.Meaning use action_of, callee_of, place_of
+from Rattle.o3_graph.types use Callee as Row-Callee, Graph, Target
+from Rattle.o3_interface.specs.Names use Callee, to_symbol
+from Rattle.o3_tracking.specs.Arguments use
+    direct_for, direct_result_for, indirect_for, next_place, places_for, places_of, result_places
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.to_mid.specs.Internal.Code use
+    Fragment, Instructions, ListsWords, Nothing, Writes, bare_call, calling
+from Rattle.to_mid.specs.Internal.Existing use greatest
+from Rattle.to_mid.specs.Internal.Moves use
+    AreWordsOf, IsLongOf, IsReadable, IsScratch, IsWordOf, Matches, Moves, Nowhere, nothing, padded,
+    start_of
+from Rattle.to_mid.specs.Internal.Temporaries use Computes, World, count, is_earlier
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Arguments as Arguments,
+    call-convention-Slots as Slots, value-Value as Value
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_backend.specs.Meaning use passing_from
+from Rattle.x64_backend.types use signature-Passing as Written-Passing
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, after_arguments, by_address, in_float, in_many_words,
+    in_two_words, in_word, none_taken, not_passed, returning_by_size, take_next, word_bytes
+from Rattle.x64_refinement.specs.Internal.Statement use trap_for
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use AbortKind, FunctionId
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## How values are passed
+
+abbrev pub direct_at : Layouts → ShapeId → Passing
+direct_at layouts shape =
+    direct_for ((answers_of layouts).kind shape) ((answers_of layouts).layout shape).size
+
+abbrev pub direct_result_at : Layouts → ShapeId → Passing
+direct_result_at layouts shape =
+    direct_result_for ((answers_of layouts).kind shape) ((answers_of layouts).layout shape).size
+
+abbrev pub indirect_at : Layouts → ShapeId → Passing
+indirect_at layouts shape = indirect_for ((answers_of layouts).kind shape)
+
+abbrev pub by_size_at : Layouts → ShapeId → Passing
+by_size_at layouts shape = returning_by_size ((answers_of layouts).layout shape).size
+
+abbrev pub in_so_many : (words : ℕ) → Passing
+in_so_many zero = not_passed
+in_so_many (suc zero) = in_word
+in_so_many _ = in_two_words
+
+-- ## Locations
+
+abbrev pub taken_of : Slots → Taken
+taken_of slots = record { words = slots.words; floats = slots.floats; stack = slots.stack }
+
+abbrev pub passing_for : Class → Passing
+passing_for Class.Float = in_float
+passing_for _ = in_word
+
+-- How many float registers there must be.
+abbrev pub floats_for : At → ℕ
+floats_for (At.Xmm n) = suc n
+floats_for _ = 0
+
+abbrev pub AreNumbered : List At → Type 0
+AreNumbered locations = greatest floats_for locations ≤ 8
+
+pub record HandsOut (old new : Slots) (passing : Passing) (location : At) : Type 0 where
+  pub taken : taken_of new ≡ take_next passing (taken_of old)
+  pub place : place_of location ≡ next_place passing (taken_of old)
+  pub is_numbered : floats_for location ≤ 8
+
+-- The locations are those of arguments that are passed in these ways.
+pub record IsListed (slots : Slots) (locations : List At) (passings : List Passing) : Type 0 where
+  pub taken : taken_of slots ≡ after_arguments passings none_taken
+  pub places : map place_of locations ≡ places_of passings none_taken
+
+-- The slots have handed out these locations, and no other has been added.
+pub record IsInOrder (slots : Slots) (locations : List At) : Type 0 where
+  pub passings : List Passing
+  pub lists : IsListed slots locations passings
+
+pub record ListsMore (old new : Slots) (locations more : List At) (passing : Passing) : Type 0 where
+  pub taken : taken_of new ≡ after_argument passing (taken_of old)
+  pub places : map place_of more ≡ map place_of locations ++ places_for passing (taken_of old)
+  pub numbered : AreNumbered locations → AreNumbered more
+
+-- One more argument, in these words.
+pub record Adds (old new : Arguments) (passing : Passing) (words : List Word) : Type 0 where
+  pub lists : ListsMore old.slots new.slots old.locations new.locations passing
+  pub has_words : new.words ≡ old.words ++ words
+
+abbrev pub in_words : {A : Type 0} → List A → List Passing
+in_words = map λ _. in_word
+
+-- ## Callees
+
+abbrev pub IsRunOf : (table : List At) → Run → List At → Type 0
+IsRunOf table run locations = (run.first + run.len ≤ length table) × (rows table run ≡ locations)
+
+-- The row is written already.
+pub record IsWrittenAs (leaves : Bool) (graph : Graph) (number : ℕ) (target : Target)
+    (parameters results : List At) : Type 0 where
+  pub row : Row-Callee
+  pub is_at : get_elem? graph.callees number ≡ some row
+  pub has_target : row.target ≡ target
+  pub has_parameters : IsRunOf graph.locations row.parameters parameters
+  pub has_results : IsRunOf graph.locations row.results results
+  pub has_leave : row.leaves ≡ leaves
+
+abbrev pub callee_as : (leaves : Bool) → Target → (parameters results : List At) → Callee
+callee_as leaves target parameters results = record {
+  action = action_of target;
+  parameters = map place_of parameters;
+  results = map place_of results;
+  leaves = leaves;
+}
+
+abbrev pub callee_for : Target → (parameters results : List At) → Callee
+callee_for = callee_as false
+
+abbrev pub IsRowAs :
+    (leaves : Bool) → Graph → (number : ℕ) → Target → (parameters results : List At) → Type 0
+IsRowAs leaves graph number target parameters results =
+    callee_of graph number ≡ callee_as leaves target parameters results
+
+abbrev pub IsRow : Graph → (number : ℕ) → Target → (parameters results : List At) → Type 0
+IsRow = IsRowAs false
+
+abbrev pub HasRowAs : (leaves : Bool) → FnId → Target → (parameters results : List At) → Fragment
+HasRowAs leaves callee target parameters results graph from to =
+    (from ≡ to) × IsRowAs leaves graph callee.id target parameters results
+
+abbrev pub HasRow : FnId → Target → (parameters results : List At) → Fragment
+HasRow = HasRowAs false
+
+-- The block ends with a call that doesn't return.
+abbrev pub Traps : AbortKind → Fragment
+Traps kind graph from _ =
+    (callee : FnId) × (beyond : Code) × IsRow graph callee.id
+      (Target.Symbol (Symbol.Runtime (trap_for kind))) [] []
+    × Instructions [ bare_call callee ] graph from beyond
+
+-- The function's own row.
+abbrev pub HasFirstRow : FunctionId → (parameters : List At) (result : Written-Passing) → Fragment
+HasFirstRow id parameters result graph from to =
+    (from ≡ to)
+    × (callee_of graph 0 ≡ record {
+      action = to_symbol (Symbol.Function id);
+      parameters = map place_of parameters;
+      results = result_places (passing_from result);
+      leaves = false;
+    })
+
+-- The row is new, or was there already.
+abbrev pub IsNumberedAs : (leaves : Bool) (old new : Graph) (number : ℕ)
+    → Target
+    → (parameters results : List At) → Type 0
+IsNumberedAs leaves old new number target parameters results =
+    ((number ≡ length old.callees)
+      × (length new.callees ≡ length old.callees + 1)
+      × IsWrittenAs leaves new number target parameters results)
+    ⊎ (IsWrittenAs leaves old number target parameters results × (new.callees ≡ old.callees))
+
+abbrev pub IsNumbered :
+    (old new : Graph) (number : ℕ) → Target → (parameters results : List At) → Type 0
+IsNumbered = IsNumberedAs false
+
+-- ## The line that calls
+
+abbrev pub CallsRowAs : (leaves : Bool)
+    → Target
+    → (parameters results : List At) → List Word
+    → (returned : List Reg) → Fragment
+CallsRowAs leaves target parameters results words returned graph from to =
+    (number : ℕ) × IsRowAs leaves graph number target parameters results
+    × (from ≡ calling number words returned to)
+
+abbrev pub CallsRow :
+    Target → (parameters results : List At) → List Word → (returned : List Reg) → Fragment
+CallsRow = CallsRowAs false
+
+-- The operands have the words' values, in registers of the right class.
+abbrev pub Converts : (old new : Builder) (words operands : List Word) → Type 0
+Converts old new words operands =
+    Computes old new (λ _. true) λ regs. map (operand regs) operands ≡ map (operand regs) words
+
+-- These registers are the next ones, in order.
+abbrev pub AreFrom : (first : ℕ) → List Reg → Type 0
+AreFrom _ [] = Unit
+AreFrom first (register ∷ rest) = (register.id ≡ first) × AreFrom (first + 1) rest
+
+pub record TakesRegisters (old new : Builder) (total : ℕ) (registers : List Reg) : Type 0 where
+  pub writes : Writes old new Nothing
+  pub are_next : AreFrom (count old) registers
+  pub counts : (length registers ≡ total) × (count new ≡ count old + total)
+
+pub record ListsOperands (old new : Builder) (words : List Word) (total : ℕ) (run : Run)
+    : Type 0 where
+  pub middle : Builder
+  pub operands : List Word
+  pub converts : Converts old middle words operands
+  pub has_count : length operands ≡ total
+  pub lists : Writes middle new (ListsWords run operands)
+
+-- The code converts the words, and then calls. The results come in new registers.
+pub record MakesCall (old new : Builder) (target : Target) (parameters results : List At)
+    (words returned : List Word) : Type 0 where
+  pub middle : Builder
+  pub operands : List Word
+  pub registers : List Reg
+  pub converts : Converts old middle words operands
+  pub has_places : length operands ≡ length parameters
+  pub calls : Writes middle new (CallsRow target parameters results operands registers)
+  pub are_next : AreFrom (count middle) registers
+  pub counts : (length registers ≡ length results) × (count middle + length results ≤ count new)
+  pub gives : returned ≡ map Word.Reg registers
+
+abbrev pub CallsWithWords :
+    (leaves : Bool) → FunctionId → List Word → (returned : List Reg) → Fragment
+CallsWithWords leaves id words returned graph from to =
+    (number : ℕ) × (callee_of graph number ≡ record {
+      action = to_symbol (Symbol.Function id);
+      parameters = places_of (in_words words) none_taken;
+      results = result_places (in_so_many (length returned));
+      leaves = leaves;
+    })
+    × (from ≡ calling number words returned to)
+
+-- ## A value's words
+
+mod _ (old new : Builder) (value : Value) (world : World) (regs new_regs : Regs)
+    (new_bytes : Bytes) where
+  abbrev pub IsHandedOver : Passing → List Word → Type 0
+  IsHandedOver not_passed [] = Unit
+  IsHandedOver in_two_words [ low, high ] =
+      value.size ≤ 16 → IsLongOf world regs value (operand new_regs low) (operand new_regs high)
+  IsHandedOver (in_many_words _) [ word ] =
+      value.size ≤ 8 → IsWordOf world regs value (operand new_regs word)
+  IsHandedOver by_address [ pointer ] =
+      let start = operand new_regs pointer in
+      ((start_of world regs value ≡ some start)
+        ⊎ ((0 < world.room) × IsScratch old new world start (padded value.size)))
+      × Matches world regs value λ i. new_bytes (start + i)
+  IsHandedOver in_word [ word ] = value.size ≤ 8 → IsWordOf world regs value (operand new_regs word)
+  IsHandedOver in_float [ word ] =
+      value.size ≤ 8 → Matches world regs value (word_bytes (operand new_regs word))
+  IsHandedOver _ _ = ⊥
+
+  -- As a result.
+  abbrev pub IsGivenBack : Passing → List Word → Type 0
+  IsGivenBack (in_many_words count) words =
+      (length words ≡ min count 7) × AreWordsOf world regs value (map (operand new_regs) words)
+  IsGivenBack passing words = IsHandedOver passing words
+
+pub record GivesBack (old new : Builder) (passing : Passing) (value : Value) (words : List Word)
+    : Type 0 where
+  pub are_earlier : all (is_earlier (count new)) words ≡ true
+  pub moves :
+      Moves old new nothing Nowhere
+        (λ world regs. IsReadable world regs value)
+        λ world regs new_regs new_bytes.
+          IsGivenBack old new value world regs new_regs new_bytes passing words
+
+abbrev pub HandsFloat : (old new : Builder) → Value → Word → Type 0
+HandsFloat old new value word =
+    Moves old new nothing Nowhere (λ world regs. IsReadable world regs value)
+      λ world regs new_regs new_bytes.
+        IsHandedOver old new value world regs new_regs new_bytes in_float [ word ]
+
+abbrev pub KeepsLowHalf : (old new : Builder) (low result : Reg) → Type 0
+KeepsLowHalf old new low result =
+    Moves old new nothing Nowhere (λ _ _. Unit)
+      λ _ regs new_regs _. new_regs result.id % 2 ^ 32 ≡ regs low.id % 2 ^ 32
+
+pub record HandsOver (old new : Builder) (before after : Arguments) (passing : Passing)
+    (value : Value) : Type 0 where
+  pub words : List Word
+  pub adds : Adds before after passing words
+  pub are_earlier : all (is_earlier (count new)) words ≡ true
+  pub moves :
+      Moves old new nothing Nowhere
+        (λ world regs. IsReadable world regs value)
+        λ world regs new_regs new_bytes.
+          IsHandedOver old new value world regs new_regs new_bytes passing words

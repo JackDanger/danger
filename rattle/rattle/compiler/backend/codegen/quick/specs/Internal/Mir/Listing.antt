@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A generic method of a `dyn`: the tables of its arguments, and the list that a routine reads.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Aggregates use AreInOrder, Fields
+from Rattle.flat.specs.Internal.Callees use AreTerms, LooksUp
+use Rattle.flat.specs.Internal.Data
+from Rattle.flat.specs.Internal.Data use
+    Goes, IsNumber, IsWord, KeepsLists, Lowers, NoVariable, Writes, made_of, making
+from Rattle.flat.specs.Internal.Lines use AreWords, here, taken_by
+from Rattle.flat.specs.Internal.Mir use Reads, Runs
+from Rattle.flat.types use
+    data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer, from_mir-Reader as Reader
+from Rattle.flat_ir.specs.Meaning use word
+from Rattle.flat_ir.specs.Program use lasting
+from Rattle.flat_ir.specs.Words use Word, is_marked, number_in
+from Rattle.flat_rules.specs.Reading.Inside use inside
+from Rattle.flat_rules.specs.Reading.Known use Run, start_of
+use Rattle.flat_rules.specs.Reading.Moving
+from Rattle.flat_rules.specs.Reading.Moving use IsWithin
+from Rattle.mir.types use rvalue-GenericArg as GenericArg
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use Claim, FindsWord, HasWord
+from Rattle.o3_tracking.specs.Reading.Builtins.Tables use
+    AsksForCallee, FindsDescriptor, FindsTable, IsMethodFor, IsTableFor
+use Rattle.o3_tracking.specs.Reading.Reader as Tracked
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, IsMore, Taken
+from Rattle.o3_tracking.specs.Reading.Within use Finds
+from Rattle.recipes.specs.Slots use as_known
+from Rattle.x64_refinement.specs.Convention use padded, word_bytes
+from RattleDenotation.Expressions use read_known
+from RattleLanguage.Options use traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, lookup
+from RattleMachine.Thread use Computation
+from RattleTables.Table use IsIn
+from RattleTables.View use Represents
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## The tables
+
+abbrev pub IsTableOf : Concrete → Claim
+IsTableOf value table view = Represents view table value
+
+mod _ (it : Tracked.Reader) where
+  abbrev pub AreValuesOf : (terms : List ℕ) → List Concrete → Type 0
+  AreValuesOf terms values =
+      (index term : ℕ)
+      → get_elem? terms index ≡ some term
+      → (value : Concrete) × (lookup it.context.environment term ≡ some value)
+        × (get_elem? values index ≡ some value)
+
+  abbrev pub HaveTables :
+      List it.Word → List Concrete → (table : (index : ℕ) → ℕ) → MirState → Facts it
+  HaveTables words values table now regs bytes =
+      (index : ℕ) (own : it.Word) (value : Concrete)
+      → (get_elem? words index ≡ some own) × (get_elem? values index ≡ some value)
+      → HasWord it own (table index) (IsTableOf value) now regs bytes
+
+  pub record FindsTables (taken : Taken) (from to : it.Code) (terms : List ℕ) (words : List it.Word)
+      : Type 1 where
+    pub finds : (known : Known) (now : MirState) (tree : Computation) (values : List Concrete)
+        → AreValuesOf terms values
+        → Finds it taken from to known now tree
+            (λ _ _. Unit)
+            (λ (_ : ℕ → ℕ). tree)
+            (λ _ _. Unit)
+            (HaveTables words values)
+
+-- ## The list
+
+abbrev pub entry : (index own : ℕ) → ℕ × Datum
+entry index own = (8 * index, record { ty = record { form = Form.Unsigned; size = 8 }; at = own })
+
+-- The fields are the first words, one after another.
+pub record AreEntries (words : List ℕ) (count : ℕ) (fields : Fields) : Type 0 where
+  pub in_order : AreInOrder fields
+  pub only : (field : ℕ × Datum)
+      → IsIn field fields
+      → (index : ℕ) × (own : ℕ) × (index < count)
+        × (get_elem? words index ≡ some own)
+        × (field ≡ entry index own)
+  pub all : (index own : ℕ)
+      → (index < count) × (get_elem? words index ≡ some own)
+      → ¬ (own ≡ 2 ^ 32 - 1)
+      → IsIn (entry index own) fields
+
+abbrev pub AddsWords : (old new : Lowerer) (words : List ℕ) (count : ℕ) → Type 0
+AddsWords old new words count =
+    (new ≡ record old { fields = new.fields })
+    × (old.fields ≡ [] → AreEntries words count new.fields)
+
+mod _ (it : Run) where
+  abbrev pub AreNumbers : MirState → (words : List ℕ) (number : (index : ℕ) → ℕ) → Moving.Facts
+  AreNumbers now words number regs bytes =
+      (index own : ℕ)
+      → get_elem? words index ≡ some own
+      → IsNumber it now own (number index) regs bytes
+
+  -- The program gives up if it passes a marked pointer.
+  abbrev pub IsList : (pointer start count : ℕ) (number : (index : ℕ) → ℕ) → Moving.Facts
+  IsList pointer start count number regs bytes =
+      (own : Word) × (word it.program it.placement regs.state pointer ≡ some own)
+      × (number_in 8 own ≡ some start)
+      × (is_marked 8 own ≡ false
+          → (start + 8 * count < 2 ^ 47)
+            × ((index i : ℕ)
+                → (index < count) × (i < 8)
+                → bytes (start + (8 * index + i)) ≡ word_bytes (number index) i))
+
+mod _ (old new : Lowerer) where
+  -- The list is in a new room that lasts.
+  pub record IsListed (words : List ℕ) (result : ℕ) : Type 1 where
+    pub lists : KeepsLists old new
+    pub is_word : IsWord new result
+    pub size : ℕ
+    pub fits : 8 * length words ≤ size
+    pub room :
+        get_elem? new.b.objects (length old.b.objects)
+        ≡ some (record { size = padded size; align = 8; outer = lasting })
+    pub runs : Data.Runs old new NoVariable λ it known now. (number : ℕ → ℕ)
+        → Goes old new it known now
+            (making (length old.b.objects + 1))
+            (AreNumbers it now words number)
+            (IsList it result (start_of it (length old.b.objects)) (length words) number)
+
+  abbrev pub ListsWords : (words : List ℕ) (result : ℕ) → Type 1
+  ListsWords words result =
+      Lowers old new (AreWords old words × (old.fields ≡ []) → IsListed words result)
+
+  -- Earlier code has found the vtable and the tables.
+  pub record AsksRoutine (vtable index : ℕ) (tables : List ℕ) (result : ℕ) : Type 1 where
+    pub lists : KeepsLists old new
+    pub is_word : IsWord new result
+    pub same_reach : new.b.is_reached ≡ old.b.is_reached
+    pub writes : Writes old new NoVariable λ it.
+        (scope : Scope) (locals : Known) (now : MirState) (tree : Computation)
+        (source first : Mir.GenericArg) (rest : List Mir.GenericArg) (trait : Mir.TraitId)
+        (values : List Concrete) (address : ℕ) (table : ℕ → ℕ)
+        → let reader = inside it scope in
+          IsWithin it (made_of old) scope
+          → ((term : Mir.TermIndex) → ¬ (source ≡ Mir.known term))
+          → AsksForCallee reader tree locals (Mir.method source trait index (first ∷ rest))
+          → (traverse (read_known it.context locals.locals) (first ∷ rest) ≡ some values)
+            × (length values ≡ length tables)
+          → FindsWord reader
+              (taken_by old)
+              (here old)
+              (here new)
+              locals now tree
+              (λ regs bytes.
+                HasWord reader vtable address (IsTableFor reader locals source) now regs bytes
+                × HaveTables reader tables values table now regs bytes)
+              result
+              (IsMethodFor reader locals source trait index (first ∷ rest))
+
+  abbrev pub FindsGenericMethod : (vtable index : ℕ) (tables : List ℕ) (result : ℕ) → Type 1
+  FindsGenericMethod vtable index tables result = Lowers old new (
+      IsWord old vtable × AreWords old tables × (old.fields ≡ [])
+      → AsksRoutine vtable index tables result)
+
+-- ## The reader
+
+mod _ (old new : Reader) where
+  pub record HasTables (arguments : List GenericArg) (tables : List ℕ) : Type 1 where
+    pub terms : List ℕ
+    pub are_known : (arguments ≡ as_known terms) × (length tables ≡ length terms)
+    pub exist : AreTerms (length old.function.now.generics.terms) arguments
+    pub are_words : AreWords new.l tables
+    pub runs : Runs old new λ it scope.
+        FindsTables (inside it scope) (taken_by old.l) (here old.l) (here new.l) terms tables
+
+  abbrev pub ReadsTables : List GenericArg → (tables : List ℕ) → Type 1
+  ReadsTables arguments tables = Reads old new (HasTables arguments tables)
+
+  -- Earlier code has found the vtable.
+  abbrev pub ReadsDynMethod : (vtable index : ℕ) → List Mir.GenericArg → (result : ℕ) → Type 1
+  ReadsDynMethod vtable index more result = Reads old new (
+      IsWord old.l vtable × (old.l.b.is_reached ≡ true)
+      → LooksUp old new result λ it scope.
+        (taken : Taken) (from : (inside it scope).Code) (source : Mir.GenericArg)
+        (trait : Mir.TraitId)
+        → ((term : Mir.TermIndex) → ¬ (source ≡ Mir.known term))
+        → IsMore (inside it scope) taken (taken_by old.l)
+        → FindsTable (inside it scope) taken from (here old.l) source vtable
+        → FindsDescriptor (inside it scope) taken from (here new.l)
+            (Mir.method source trait index more) result)

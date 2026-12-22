@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for calls that pass or receive the value of an open local.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, assign, operand
+from Rattle.mid.types use Addr, Operand
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Calls.Handing use in_program, passed_at, size_in_program
+from Rattle.o3_rules.specs.Lemmas.Calls.Invoking use
+    AreLeft, IsBack, invocation_delivers, invocation_lands, result_image
+from Rattle.o3_rules.specs.Lemmas.Following use by_computing, is_now, knowing, later_again
+from Rattle.o3_rules.specs.Lemmas.Open.Lending.Borrowing use holds_at, passable_is_above
+from Rattle.o3_rules.specs.Lemmas.Open.Updating use
+    AreKept, is_draft, later_drafted, settled_drafted, shows_drafted, source_is_offered,
+    source_is_shown
+from Rattle.o3_rules.specs.Lemmas.Reading.Invoking use update_without
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Within use both_last, lasts_longer, same_operand
+from Rattle.o3_tracking.specs.Activation use Stands, setting
+from Rattle.o3_tracking.specs.Arguments use places_for, places_of
+from Rattle.o3_tracking.specs.Homes use IsImage, IsInMemory
+from Rattle.o3_tracking.specs.Invoking use
+    Calls, Invokes, IsHanded, Lands, Line, NamesResult, TakeAlike, passing, result_bytes
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, base, lending, size_of, this, types, without
+pub from Rattle.o3_tracking.specs.Reading.Invoking use waiting
+from Rattle.o3_tracking.specs.Shared.Borrowing use IsOffered, IsPassable
+from Rattle.o3_tracking.specs.Shared.Loans use AreApartFrom, Loan, Loans, Source
+from Rattle.o3_tracking.specs.Shared.Open use
+    Defines, HasSource, HaveOthers, IsAddress, Settles, drafted, room_loan
+from Rattle.o3_tracking.specs.Statements use Computes, Facts
+from Rattle.o3_tracking.specs.Within use Finds, IsEarly, IsMore, Lasts, Taken
+from Rattle.o3_tracking.specs.Words use Has
+from Rattle.wide_run.specs.Run use Bytes
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Passing, after_arguments, by_address, bytes_from
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow
+from RattleDenotation.Expressions use update
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Processor use function
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Computation
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Arguments
+
+pub source_is_held :
+    {it : Run} {scope : Scope} {known : Known} {now : MirState} {loan : Loan} {start : ℕ}
+    (value : Value) (regs : Regs) (bytes : Bytes)
+    → IsSettled it scope known now
+    → known.locals loan.local ≡ some value
+    → HasSource it known loan start
+    → Shows it known now regs bytes
+    → Has (this it) now bytes value (bytes_from start bytes)
+source_is_held {it} {now} {loan} {start} value regs bytes settled found source shows =
+    subst (λ all. Holds all (Stands (this it) now) value (bytes_from start bytes)) (in_program it)
+      (holds_at it now regs bytes start (settled.values loan.local value found)
+        (source_is_shown value regs bytes found source shows))
+
+pub handed_from_source :
+    (it : Run) (known : Known) (floor : ℕ) (taken : Taken) (now : MirState) (regs : Regs)
+    (bytes : Bytes) (loan : Loan) (value : Value) (word : Operand)
+    → IsEarly taken word
+    → known.locals loan.local ≡ some value
+    → IsPassable loan
+    → HasSource it known loan (operand regs word)
+    → IsHanded it known floor taken by_address value [ word ] now regs bytes
+handed_from_source it _ _ taken _ regs _ loan value word early found passable source = record {
+  then = λ scope later new_regs new _ _ settled valid leaves shows.
+      passed_at (this it) later new value (size_of it loan.local) (operand regs word)
+        (operand new_regs word) (same_operand taken regs new_regs word leaves.registers early,
+          size_in_program settled loan.local value found)
+        (passable_is_above it scope valid settled (source_is_offered settled valid source) passable
+          new)
+        (source_is_held value new_regs new settled found source shows);
+}
+
+pub same_places : (listed actual : List Passing) (taken : Convention.Taken)
+    → TakeAlike listed actual
+    → (places_of listed taken ≡ places_of actual taken)
+      × (after_arguments listed taken ≡ after_arguments actual taken)
+same_places [] [] _ _ = (refl, refl)
+same_places (_ ∷ rest) (own ∷ others) taken (first, alike) =
+    let later = same_places rest others (Convention.after_argument own taken) alike in
+    rw ((first taken).0, (first taken).1) (ap (places_for own taken ++◌) later.0, later.1)
+same_places _ _ _ never = absurd never
+
+-- ## Results
+
+abbrev pub HasResult : Known → Local → Value → (after : Loans) → Known → Type 0
+HasResult known target value after next =
+    (next.locals ≡ update (without known target).locals target value) × (next.loans ≡ after)
+
+-- The target has no value yet. The code fills its room, and then defines it.
+pub fills_and_defines :
+    {it : Run} {scope : Scope} {known : Known} {now : MirState} {tree : Computation} {taken : Taken}
+    {from middle to : Code} {room : Addr} {static after : Loans} {Given : Facts} (target : Local)
+    (value : Value) (ty : Ty) (image : Mir.Bytes) (start : ℕ) (within : Source)
+    → scope.owned target ≡ none
+    → (get_elem? (types it) target ≡ some ty) × (has_type it.context value ty ≡ true)
+    → IsImage it.context.declarations value image
+    → (it.plan.is_open target ≡ true) × IsOffered it now (room_loan target within) start
+    → AreApartFrom known.loans target × HaveOthers known.loans static target
+    → Computes it now from middle
+        (λ regs bytes. Shows it known now regs bytes × Given regs bytes)
+        (λ regs bytes.
+          Shows it known now regs bytes
+          × IsInMemory
+              (Stands (this it) now)
+              (base it)
+              it.pin regs bytes start
+              (size_of it target)
+              image
+          × IsAddress it room start regs bytes)
+    → Defines it taken middle to (room_loan target within) room static after
+    → Settles it scope taken from to known now tree Given
+        (HasResult known target value after)
+        λ _. Unit
+fills_and_defines {it} {scope} {known} {now} {tree} {room} target value ty image start within
+      is_free typed is_image (is_open, offered) (apart, others) fills defines =
+    let draft = room_loan target within in
+    let loans = draft ∷ known.loans in
+    let kept : AreKept known.loans loans draft =
+      λ loan. elim [ inl same ↦ inl same | inr listed ↦ inr (listed, (apart loan listed).0) ] in
+    let is_target : eqb target target ≡ true = grind_qf only in
+    let settles =
+      defines.defines (lending scope loans) (drafted known loans target start image) now tree value
+        ty start [] (λ _. Unit) is_free typed.0 typed.1 (rw is_target is_image)
+        (is_draft it known now draft start image loans kept (inl refl))
+        (λ loan listed outlasts. inr (others loan listed outlasts)) (λ _ never. absurd never)
+        λ _ _ _ _. tt in
+    record {
+      runs = λ points fits settled rest. by_computing fills (
+          knowing _
+            (λ regs bytes (shows, spelled, there).
+              (shows_drafted it known now draft start image loans kept regs bytes spelled shows,
+                (there, tt)))
+            (settles.runs points fits
+              (settled_drafted it known now draft start image loans kept is_free is_open offered
+                settled)
+              λ next later is_later still (has_locals, has_loans, _).
+                rest next later
+                  (later_again (later_drafted it known now draft start image loans kept is_now)
+                    is_later)
+                  still (has_locals, has_loans ∙ append-nil _)));
+    }
+
+mod _ {it : Run} (scope : Scope) (target : Local) (line : Line) {before : Taken}
+    {from back to : Code} {known : Known} {now : MirState} {Given : MirState → Facts}
+    (callee : Callee) (ty : Concrete) (way : ℕ) (values : List Value) (fewer : Loans)
+    (is_free : scope.owned target ≡ none)
+    (fits : (scope.depth ≤ before.depth) × (before.depth ≤ it.call.scene.area)) {after : Taken}
+    (fits_after : (scope.depth ≤ after.depth) × (after.depth ≤ it.call.scene.area)) where
+  pub lands_closed :
+      (invokes : Invokes it target line scope.depth before after from back to known now Given
+        (function callee ty way)
+        values)
+      → AreLeft scope scope.depth Given target line callee ty way values fewer invokes.calls
+      → Lands it scope [] (λ _. fewer) target before from to known now Given callee values ty
+  lands_closed invokes are_left =
+      invocation_lands scope scope.depth Given target line callee ty way values fewer [] invokes
+        are_left is_free (omega only) fits fits_after
+
+  mod _
+      (calls : Calls it target line scope.depth before from back known now Given
+        (function callee ty way)
+        values)
+      (loans : Loans) where
+    pub lands_open :
+        NamesResult it target line (function callee ty way) values calls.address
+        → AreLeft scope scope.depth Given target line callee ty way values fewer calls
+        → ((ready : MirState) (regs : Regs) (bytes : Bytes) (value : Value) (words : List ℕ)
+              (later : MirState) (new any_bytes : Bytes) (written : Ty) (image : Mir.Bytes)
+              (tree : Computation)
+            → IsBack scope scope.depth Given target line callee ty way values fewer calls ready regs
+                bytes value words later new
+            → IsWellFormed (setting it.call) later.memory any_bytes
+            → (get_elem? (types it) target ≡ some written)
+              × (has_type it.context value written ≡ true)
+            → IsImage it.context.declarations value image
+            → ((i : ℕ)
+                → i < size_of it target
+                → Stands (this it) later (image i) (
+                    result_bytes
+                      (passing it target line (function callee ty way) values calls.address)
+                      calls.address words new i))
+            → Settles it
+                (lending scope fewer)
+                after back to
+                (waiting known fewer target)
+                later tree
+                (λ own last. (own ≡ assign regs line.results words) × (last ≡ new))
+                (HasResult (waiting known fewer target) target value loans)
+                λ _. Unit)
+        → Lands it scope [] (λ _. loans) target before from to known now Given callee values ty
+    lands_open names are_left settles =
+        invocation_delivers scope scope.depth Given target line callee ty way values fewer calls []
+          loans is_free (omega only) fits are_left
+          λ ready regs bytes value words later new any_bytes written points tree is_back valid typed
+              rest.
+            let (image, is_image, spells) =
+              result_image it target line (function callee ty way) values calls.address later new
+                value written words typed.0 typed.1 names is_back.are_words.1 is_back.is_result in
+            (settles ready regs bytes value words later new any_bytes written image tree is_back
+                valid typed is_image spells).runs
+              points fits_after is_back.is_settled
+              λ next last again still (has_locals, has_loans).
+                knowing _ (λ _ _ shows. shows.0)
+                  (rest next last again (rw (← has_loans) still) (
+                    has_locals
+                    ∙ sym (
+                        update_without known target value
+                        ∙ update_without (waiting known fewer target) target value)))
+
+-- The code finds one more fact before it calls.
+pub lands_after :
+    {it : Run} {scope : Scope} {left : Flow → Loans} {before : Taken} {from to : Code}
+    {known : Known} {now : MirState} (target : Local) (callee : Callee) (values : List Value)
+    (ty : Concrete) (more : Taken) (middle : Code) (Found Handed Extra : MirState → Facts)
+    → (scope.depth ≤ before.depth) × IsMore it before more
+    → ((tree : Computation)
+        → Finds it before from middle known now tree
+            (λ _ _. Unit)
+            {Answer = Unit {0}}
+            (λ _. tree)
+            (λ _ _. Unit)
+            λ _. Extra)
+    → Lasts it scope more Extra
+    → ((later : MirState)
+        → Lands it scope [] left target more middle to known later
+            (λ state regs bytes.
+              (Found state regs bytes × Extra state regs bytes) × Handed state regs bytes)
+            callee values ty)
+    → Lands it scope [] left target before from to known now
+        (λ state regs bytes. Found state regs bytes × Handed state regs bytes)
+        callee values ty
+lands_after {scope = scope} _ _ _ _ _ _ _ _ _ (is_below, grows) finds extra_lasts lands points rest
+      first start lasts since settled continues =
+    finds _ points scope _ (omega only (is_below, grows.depth)) lasts settled (λ _ _ _. tt)
+      λ _ later is_later still _.
+        knowing _ (λ _ _ (shows, extra). (shows.0, ((shows.1.0, extra), shows.1.1)))
+          (lands later points rest first start
+            (λ now regs bytes last new_regs new leaves ((found, extra), handed).
+              let kept =
+                lasts_longer (grows.registers, grows.depth.0) lasts now regs bytes last new_regs new
+                  leaves (found, handed) in
+              ((kept.0, extra_lasts now regs bytes last new_regs new leaves extra), kept.1))
+            (later_again since is_later) still continues)
+
+-- What the first piece of code gives lasts while the second finds its answer.
+pub finds_keeping :
+    {it : Run} {known : Known} {now : MirState} {tree : Computation} {taken : Taken}
+    {from to : Code} {Answer : Type 0} {onward : Answer → Computation}
+    {IsAnswer : Answer → MirState → Type 0} {Gives : Answer → MirState → Facts} (more : Taken)
+    (middle : Code) (First : MirState → Facts)
+    → IsMore it taken more
+    → Finds it taken from middle known now tree
+        (λ _ _. Unit)
+        {Answer = Unit {0}}
+        (λ _. tree)
+        (λ _ _. Unit)
+        (λ _. First)
+    → ((scope : Scope) → Lasts it scope more First)
+    → ((later : MirState)
+        → Finds it more middle to known later tree (λ _ _. Unit) onward IsAnswer Gives)
+    → Finds it taken from to known now tree
+        (λ _ _. Unit)
+        onward IsAnswer
+        λ answer later regs bytes. First later regs bytes × Gives answer later regs bytes
+finds_keeping _ _ First grows first first_lasts second points scope Extra fits lasts settled given
+      rest =
+    first points scope Extra fits lasts settled given λ _ middle is_later still _.
+      knowing _ (λ _ _ shows. (shows.0.0, (shows.0.1, shows.1)))
+        (second middle points scope _ (omega only (fits, grows.depth))
+          (both_last Extra First (lasts_longer (grows.registers, grows.depth.0) lasts)
+            (first_lasts scope))
+          still (λ _ _ _. tt)
+          λ answer later again is_settled is_answer.
+            knowing _ (λ _ _ shows. ((shows.0.0, shows.0.1.0), (shows.0.1.1, shows.1)))
+              (rest answer later (later_again is_later again) is_settled is_answer))

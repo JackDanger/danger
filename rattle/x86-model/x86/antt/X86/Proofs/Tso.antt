@@ -1,0 +1,574 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The reference, read cell by cell, is the machine of `Words`.
+use X86.Base.Address.{
+  Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, Loc, Loc-Value, Loc-place, PAddr,
+  newBytes, oldBytes,
+}
+use X86.Base.Bits
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  DecidableEq, List, Nat, [], eqNat, false, inl, inr, mulNat, ne_of_beq_false, refl, suc, true,
+  zero, !◌, ◌++◌, ◌==◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌,
+}
+use X86.Machine.Memory.{Agent, BufferedFence, Fence, MemEvent, StoreKind, eqAgent}
+use X86.Machine.Memory.MemEvent.{fence, load, rmw, store}
+use X86.Proofs.Basics.{
+  and_left, and_right, by_cases, eq_of_beq, false_of_not, foldl_append, get_set_same, or_true,
+}
+use X86.Proofs.Bytes.{
+  Contents-get_write, Contents-holds_place, Contents-read_congr, Contents-read_write_place,
+  Loc-newBytes_change, Loc-oldBytes_change, Loc-place_loc, nodup, written_outside,
+}
+use X86.Proofs.Words
+use X86.Proofs.Words.{
+  Accesses, Queues, Run, Run-toTso, WordAccess, WordAccess-toTso, Write, by_agent, eventsOf_other,
+  eventsOf_same, flush, ofTso, put, set_other, upd, upd_other, upd_same, upd_self,
+}
+use X86.Proofs.Words.WordAccess.{update}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Theory.Ex86
+use X86.Theory.Ex86.{
+  Ex86, Ex86Entry, Ex86Entry-bytes, Ex86Entry-event, Ex86Entry-passes, eventsOf, ex86Memory,
+}
+use X86.Theory.Ex86.Ex86Entry.{endString, nonTemporal, sfence, string, write}
+use X86.Theory.Theorems
+use X86.Theory.Tso.{
+  CellAccess, CellAccess-toMemory, CellAccess-toTso, Cells, Cells-disjoint, Cells-loc, Cells-values,
+  MemEvent-idle, Performs, distinct,
+}
+use X86.Theory.Tso.CellAccess.{drain, fence, read, rmw, write}
+use std.Bool.{false≢true}
+use std.List.{append-nil}
+use std.Path.{ap, ap₂, fun_ext, subst, sym, ◌∙◌}
+
+abbrev Has : Loc → PAddr → Type 0
+Has loc x = List.contains loc x ≡ true
+
+contains_append :
+    (l m : Loc) (x : PAddr) → List.contains (l ++ m) x ≡ (List.contains l x || List.contains m x)
+contains_append [] m x = refl
+contains_append (a ∷ l) m x = by_cases (x == a) (λ c. rw c) λ c. rw c (contains_append l m x)
+
+distinct_append : (l m : Loc)
+    → distinct (l ++ m) ≡ true
+    → (nodup l ≡ true) × (distinct m ≡ true) × ((x : PAddr) → Has l x → ¬ Has m x)
+unfolding distinct
+distinct_append [] m d = (refl, d, λ x h k. cc)
+distinct_append (a ∷ l) m d =
+    let first = ! List.contains (l ++ m) a in
+    let fresh = rw (contains_append l m a) at (and_left first (distinct (l ++ m)) d) in
+    let rest = distinct_append l m (and_right first _ d) in
+    (grind_qf (fresh, rest.0), rest.1,
+      λ x h k.
+        by_cases (x == a) (λ c. grind_qf (fresh, subst (Has m) (eq_of_beq x a c) k))
+          λ c. rest.2 x (rw c at h) k)
+
+Cells-mem_flatten :
+    (cells : Cells) (a : Nat) (x : PAddr) → Has (Cells-loc cells a) x → Has (List.flatten cells) x
+Cells-mem_flatten [] a x h = h
+Cells-mem_flatten (c ∷ cells) zero x h = contains_append c _ x ∙ rw h
+Cells-mem_flatten (c ∷ cells) (suc a) x h =
+    contains_append c _ x ∙ rw (Cells-mem_flatten cells a x h) (or_true _)
+
+Cells-nodup :
+    (cells : Cells) → Cells-disjoint cells ≡ true → (a : Nat) → nodup (Cells-loc cells a) ≡ true
+unfolding Cells-disjoint
+Cells-nodup [] d a = refl
+Cells-nodup (c ∷ cells) d zero = (distinct_append c _ d).0
+Cells-nodup (c ∷ cells) d (suc a) = Cells-nodup cells (distinct_append c _ d).1 a
+
+Cells-apart : (cells : Cells)
+    → Cells-disjoint cells ≡ true
+    → (a b : Nat) (x : PAddr) → Has (Cells-loc cells a) x
+    → Has (Cells-loc cells b) x
+    → a ≡ b
+unfolding Cells-disjoint
+Cells-apart [] d a b x h k = absurd cc
+Cells-apart (c ∷ cells) d zero zero x h k = refl
+Cells-apart (c ∷ cells) d zero (suc b) x h k =
+    absurd ((distinct_append c _ d).2 x h (Cells-mem_flatten cells b x k))
+Cells-apart (c ∷ cells) d (suc a) zero x h k =
+    absurd ((distinct_append c _ d).2 x k (Cells-mem_flatten cells a x h))
+Cells-apart (c ∷ cells) d (suc a) (suc b) x h k =
+    ap suc (Cells-apart cells (distinct_append c _ d).1 a b x h k)
+
+module _ (cells : Cells) (t : Contents) where
+  Cells-holds_iff : (a : Nat) (v : Loc-Value (Cells-loc cells a))
+      → Contents-holds t (Loc-place (Cells-loc cells a) v) ≡ true
+        ↔ Bits.toNat v ≡ Cells-values cells t a
+  unfolding Cells-values
+  Cells-holds_iff a v =
+      let h = Contents-holds_place t (Cells-loc cells a) refl v in
+      (λ x. ap Bits.toNat (h.0 x), λ x. h.1 (BitVec.ext _ _ x))
+
+  Cells-value_outside : (bytes : Bytes) (a : Nat)
+      → ((x : PAddr) → Has (Cells-loc cells a) x → ¬ Has (Bytes-loc bytes) x)
+      → Cells-values cells (Contents-write t bytes) a ≡ Cells-values cells t a
+  unfolding Cells-values
+  Cells-value_outside bytes a h = ap Bits.toNat (
+      Contents-read_congr _ t (Cells-loc cells a) _
+        λ x hx. Contents-get_write t bytes x ∙ written_outside bytes x _ (false_of_not _ (h x hx)))
+
+  value_written :
+      Cells-disjoint cells ≡ true
+      → (a : Nat) (v : Loc-Value (Cells-loc cells a))
+      → Cells-values cells (Contents-write t (Loc-place (Cells-loc cells a) v)) a ≡ Bits.toNat v
+  unfolding Cells-values
+  value_written d a v = ap Bits.toNat (Contents-read_write_place t _ refl (Cells-nodup cells d a) v)
+
+  Cells-values_write :
+      Cells-disjoint cells ≡ true
+      → (a : Nat) (v : Loc-Value (Cells-loc cells a))
+      → Cells-values cells (Contents-write t (Loc-place (Cells-loc cells a) v))
+        ≡ put (Cells-values cells t) (a, Bits.toNat v)
+  unfolding put
+  Cells-values_write d a v = fun_ext λ b.
+      by_cases (b == a) (λ c. rw (c, eq_of_beq b a c) (value_written d a v))
+        λ c. rw c (
+          Cells-value_outside _ b λ x hx hb.
+            ne_of_beq_false b a c
+              (Cells-apart cells d b a x hx (rw (Loc-place_loc (Cells-loc cells a) v) at hb)))
+
+-- A buffer and its word-level form. If `B`, it may also hold entries without bytes.
+data Lines (cells : Cells) (B : Type 0) : List Ex86Entry → List Write → Type 0 where
+  nil : Lines cells B [] []
+  cons :
+      {l : List Ex86Entry} {q : List Write} {e : Ex86Entry} {x : Write} (a : Nat)
+      (v : Loc-Value (Cells-loc cells a))
+      → e ≡ write (Loc-place (Cells-loc cells a) v)
+      → x ≡ (a, Bits.toNat v)
+      → Lines cells B l q
+      → Lines cells B (e ∷ l) (x ∷ q)
+  other : {e : Ex86Entry} {l : List Ex86Entry} {q : List Write}
+      → B
+      → Ex86Entry-bytes e ≡ []
+      → Lines cells B l q
+      → Lines cells B (e ∷ l) q
+
+write_append :
+    (t : Contents) (x y : Bytes) → Contents-write t (x ++ y) ≡ Contents-write (Contents-write t x) y
+unfolding Contents-write
+write_append t x y = foldl_append _ t x y
+
+write_nil : (t : Contents) → Contents-write t [] ≡ t
+unfolding Contents-write
+write_nil t = refl
+
+module _ {cells : Cells} {B : Type 0} where
+  Lines-append : {l : List Ex86Entry} {q : List Write}
+      → Lines cells B l q
+      → {l' : List Ex86Entry} {q' : List Write} → Lines cells B l' q'
+      → Lines cells B (l ++ l') (q ++ q')
+  Lines-append nil h' = h'
+  Lines-append (cons a v e x h) h' = cons a v e x (Lines-append h h')
+  Lines-append (other b o h) h' = other b o (Lines-append h h')
+
+  Lines-values :
+      Cells-disjoint cells ≡ true
+      → {l : List Ex86Entry} {q : List Write} → Lines cells B l q
+      → (t : Contents)
+      → Cells-values cells (Contents-write t (List.flatMap Ex86Entry-bytes l))
+        ≡ flush (Cells-values cells t) q
+  unfolding flush Ex86Entry-bytes
+  Lines-values d nil t = ap (Cells-values cells) (write_nil t)
+  Lines-values d (cons a v e x h) t =
+      rw (e, x, write_append, ← Cells-values_write cells t d a v) (Lines-values d h _)
+  Lines-values d (other _ o h) t = rw o (Lines-values d h t)
+
+  Lines-empty : {q : List Write} → Lines cells B [] q → q ≡ []
+  Lines-empty nil = refl
+
+  -- An entry that leaves has no bytes or is first in the word-level buffer.
+  Lines-remove :
+      (p : Profile) (older : List Ex86Entry) (e : Ex86Entry) (newer : List Ex86Entry)
+      {q : List Write}
+      → Lines cells B (older ++ e ∷ newer) q
+      → List.all older (Ex86Entry-passes p e) ≡ true
+      → ((Ex86Entry-bytes e ≡ []) × Lines cells B (older ++ newer) q)
+        ⊎ ((a : Nat) × (v : Loc-Value (Cells-loc cells a)) × (r : List Write) × (q ≡ (a,
+                  Bits.toNat v)
+                ∷ r)
+            × (e ≡ write (Loc-place (Cells-loc cells a) v))
+            × Lines cells B (older ++ newer) r)
+  Lines-remove p [] e newer (cons {q = r} a v y x h) ready = inr (a, v, r, ap (◌∷ r) x, y, h)
+  Lines-remove p [] e newer (other _ o h) ready = inl (o, h)
+  Lines-remove p (o ∷ older) e newer (cons a v y x h) ready =
+      elim (Lines-remove p older e newer h (and_right (Ex86Entry-passes p e o) _ ready)) [
+        | inl z ↦ inl (z.0, cons a v y x z.1)
+        | inr z ↦ absurd (
+            false≢true
+              unfold Ex86Entry-passes in
+                sym (ap₂ (Ex86Entry-passes p) z.4 y) ∙ and_left (Ex86Entry-passes p e o) _ ready)
+      ]
+  Lines-remove p (o ∷ older) e newer (other b y h) ready =
+      elim (Lines-remove p older e newer h (and_right (Ex86Entry-passes p e o) _ ready)) [
+        | inl z ↦ inl (z.0, other b y z.1)
+        | inr z ↦ inr (z.0, z.1, z.2, z.3, z.4, other b y z.5)
+      ]
+
+module _ {cells : Cells} where
+  Lines-drained : {l : List Ex86Entry} → Lines cells ⊥ l [] → l ≡ []
+  Lines-drained nil = refl
+  Lines-drained (other b _ _) = absurd b
+
+  Lines-head : {x : Write} {r : List Write} {l : List Ex86Entry}
+      → Lines cells ⊥ l (x ∷ r)
+      → (a : Nat) × (v : Loc-Value (Cells-loc cells a)) × (rest : List Ex86Entry) × (l ≡ write
+              (Loc-place (Cells-loc cells a) v)
+            ∷ rest)
+        × (x ≡ (a, Bits.toNat v))
+        × Lines cells ⊥ rest r
+  Lines-head (cons {l} a v y x h) = (a, v, l, ap (◌∷ l) y, x, h)
+  Lines-head (other b _ _) = absurd b
+
+map_eq_cons : {α β : Type 0} (f : α → β) (xs : List α) (y : β) (ys : List β)
+    → List.map f xs ≡ y ∷ ys
+    → (x : α) × (r : List α) × (xs ≡ x ∷ r) × (f x ≡ y) × (List.map f r ≡ ys)
+map_eq_cons f [] y ys h = absurd cc
+map_eq_cons f (x ∷ r) y ys h = (x, r, refl, cc, cc)
+
+map_eq_nil : {α β : Type 0} (f : α → β) (xs : List α) → List.map f xs ≡ [] → xs ≡ []
+map_eq_nil f [] h = refl
+map_eq_nil f (x ∷ r) h = absurd cc
+
+abbrev Program : (π : Type 0) (cells : Cells) → Type 0
+Program π cells = Agent π → List (CellAccess cells)
+
+abbrev word : {cells : Cells} → CellAccess cells → WordAccess
+word (read a v) = Words.WordAccess.read a (Bits.toNat v)
+word (write a v) = Words.WordAccess.write a (Bits.toNat v)
+word (rmw a old new) = update a (Bits.toNat old) (Bits.toNat new)
+word fence = Words.WordAccess.fence
+word drain = Words.WordAccess.fence
+
+abbrev words : {π : Type 0} {cells : Cells} (g : Program π cells) → Accesses π
+words g = λ i. List.map word (g i)
+
+words_upd :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} (g : Program π cells) (i : Agent π)
+    (r : List (CellAccess cells))
+    → words (upd g i r) ≡ upd (words g) i (List.map word r)
+unfolding upd
+words_upd g i r = fun_ext λ j. by_cases (j == i) (λ c. rw c) λ c. rw c
+
+word_toTso : {cells : Cells} (x : CellAccess cells) → WordAccess-toTso (word x) ≡ CellAccess-toTso x
+unfolding WordAccess-toTso CellAccess-toTso
+word_toTso fence = refl
+word_toTso _ = refl
+
+words_toTso : {cells : Cells} (l : List (CellAccess cells))
+    → List.flatMap WordAccess-toTso (List.map word l) ≡ List.flatMap CellAccess-toTso l
+words_toTso [] = refl
+words_toTso (x ∷ l) = ap₂ ◌++◌ (word_toTso x) (words_toTso l)
+
+abbrev Queued :
+    {π : Type 0} (cells : Cells) (B : Type 0) (b : Table (Agent π) (List Ex86Entry)) (q : Queues π)
+    → Type 0
+Queued {π} cells B b q = (i : Agent π) → Lines cells B (Table.get b i) (q i)
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} {B : Type 0}
+    (b : Table (Agent π) (List Ex86Entry)) (q : Queues π) (hq : Queued cells B b q)
+    (i : Agent π) where
+  Queued-set : {l : List Ex86Entry} {r : List Write}
+      → Lines cells B l r
+      → Queued cells B (Table.set b i l) (upd q i r)
+  Queued-set {l} {r} x =
+      by_agent i (rw (get_set_same b i l, upd_same q i r) x)
+        λ j c. rw (set_other b i l j c, upd_other q i r j c) (hq j)
+
+  Queued-keep : {l : List Ex86Entry} → Lines cells B l (q i) → Queued cells B (Table.set b i l) q
+  Queued-keep {l} x =
+      subst (Queued cells B (Table.set b i l)) (upd_self q i (q i) refl) (Queued-set x)
+
+  Queued-other : (e : Ex86Entry)
+      → B
+      → Ex86Entry-bytes e ≡ []
+      → Queued cells B (Table.set b i (Table.get b i ++ [ e ])) q
+  Queued-other e x o =
+      Queued-keep (subst (Lines cells B _) (append-nil (q i)) (Lines-append (hq i) (other x o nil)))
+
+  Queued-empty : Table.get b i ≡ [] → q i ≡ []
+  Queued-empty e = Lines-empty (subst (λ l. Lines cells B l (q i)) e (hq i))
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (s : Ex86 π) (i : Agent π) where
+  abbrev Served : MemEvent → Ex86 π → Type 0
+  Served (load bytes) t =
+      (t ≡ s)
+      × (Contents-holds
+            (Contents-write s.contents (List.flatMap Ex86Entry-bytes (Table.get s.buffer i))) bytes
+          ≡ true)
+  Served (store StoreKind.plain bytes) t =
+      t ≡ record s { buffer = Table.set s.buffer i (Table.get s.buffer i ++ [ write bytes ]) }
+  Served (rmw _ changes) t =
+      (t ≡ record s { contents = Contents-write s.contents (newBytes changes) })
+      × (Table.get s.buffer i ≡ [])
+      × (Contents-holds s.contents (oldBytes changes) ≡ true)
+  Served (fence (Fence.buffered BufferedFence.mfence)) t = (t ≡ s) × (Table.get s.buffer i ≡ [])
+  Served (fence Fence.drain) t = (t ≡ s) × (Table.get s.buffer i ≡ [])
+  Served _ t = Unit
+
+  served : {e : MemEvent} {t : Ex86 π} → Ex86.Serve s i e t → Served e t
+  unfolding Ex86Entry-event
+  served (Ex86.Serve.load _ c) = (refl, c)
+  served (Ex86.Serve.enqueue (write _)) = refl
+  served (Ex86.Serve.rmw _ h c) = (refl, h, c)
+  served (Ex86.Serve.mfence h) = (refl, h)
+  served (Ex86.Serve.drain h) = (refl, h)
+  served _ = tt
+
+abbrev active : List MemEvent → List MemEvent
+active = List.filter λ x. ! MemEvent-idle x
+
+-- The word-level machine can run `g` from `s` and end with `F`.
+abbrev Runs :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} (F : Nat → Nat) (g : Program π cells)
+    (s : Ex86 π)
+    → Type 0
+Runs {π} {cells} F g s =
+    (q : Queues π)
+    → Queued cells Unit s.buffer q
+    → Run F (Cells-values cells s.contents) q (words g)
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} (d : Cells-disjoint cells ≡ true)
+    (F : Nat → Nat) (s : Ex86 π) (i : Agent π) where
+  Runs-idle : (g : Program π cells) {e : MemEvent} {t : Ex86 π}
+      → Ex86.Serve s i e t
+      → MemEvent-idle e ≡ true
+      → Runs F g t
+      → Runs F g s
+  unfolding MemEvent-idle Ex86Entry-event Ex86Entry-bytes
+  Runs-idle g (Ex86.Serve.enqueue sfence) idle ih =
+      λ q hq. ih q (Queued-other s.buffer q hq i _ tt refl)
+  Runs-idle g (Ex86.Serve.enqueue (nonTemporal [])) idle ih =
+      λ q hq. ih q (Queued-other s.buffer q hq i _ tt refl)
+  Runs-idle g (Ex86.Serve.enqueue endString) idle ih =
+      λ q hq. ih q (Queued-other s.buffer q hq i _ tt refl)
+  Runs-idle g (Ex86.Serve.enqueue (string [])) idle ih =
+      λ q hq. ih q (Queued-other s.buffer q hq i _ tt refl)
+  Runs-idle g Ex86.Serve.lfence idle ih = ih
+  Runs-idle g _ idle ih = absurd (false≢true idle)
+
+  Runs-internal : (p : Profile) (g : Program π cells) {t : Ex86 π}
+      → Ex86.Internal p s i t
+      → Runs F g t
+      → Runs F g s
+  Runs-internal p g (Ex86.Internal.propagate older e newer a b) ih = λ q hq.
+      elim (Lines-remove p older e newer (subst (λ l. Lines cells Unit l (q i)) a (hq i)) b) [
+        | inl z ↦ rw (z.0, write_nil s.contents) at (ih q (Queued-keep s.buffer q hq i z.1))
+        | inr z ↦ Run.dequeue i _ _ z.3 (
+            rw (← Cells-values_write cells s.contents d z.0 z.1)
+              unfold Ex86Entry-bytes in rw z.4 at (ih _ (Queued-set s.buffer q hq i z.5)))
+      ]
+  Runs-internal p g (Ex86.Internal.repeatStore older bytes newer a b _) ih = λ q hq.
+      elim (Lines-remove p older _ newer (subst (λ l. Lines cells Unit l (q i)) a (hq i)) b) [
+        | inl z ↦
+            let none : bytes ≡ [] = unfold Ex86Entry-bytes in z.0 in
+            rw (none, write_nil s.contents) at (ih q hq)
+        | inr z ↦ absurd (cc z.4)
+      ]
+
+  Runs-access : (G : Accesses π) (x : CellAccess cells) (r : List WordAccess)
+      → G i ≡ word x ∷ r
+      → (t : Ex86 π) → Served s i (CellAccess-toMemory x) t
+      → ((u : Ex86 π)
+          → t ≡ u
+          → (q : Queues π) → Queued cells Unit u.buffer q
+          → Run F (Cells-values cells u.contents) q (upd G i r))
+      → (q : Queues π) → Queued cells Unit s.buffer q
+      → Run F (Cells-values cells s.contents) q G
+  unfolding CellAccess-toMemory
+  Runs-access G (read a v) r hx t step ih q hq =
+      Run.read i a r
+        (rw (← Lines-values d (hq i) s.contents, ← (Cells-holds_iff cells _ a v).0 step.1) hx)
+        (ih _ step.0 q hq)
+  Runs-access G (write a v) r hx t step ih q hq =
+      Run.write i a _ r hx
+        (ih _ step _ (Queued-set s.buffer q hq i (Lines-append (hq i) (cons a v refl refl nil))))
+  Runs-access G (rmw a o v) r hx t step ih q hq =
+      let loc = Cells-loc cells a in
+      let old =
+        (Cells-holds_iff cells s.contents a o).0 (rw (← Loc-oldBytes_change loc o v) step.2) in
+      Run.update i a (Bits.toNat v) r (rw (← old) hx) (Queued-empty s.buffer q hq i step.1) (
+        rw (← Cells-values_write cells s.contents d a v, ← Loc-newBytes_change loc o v)
+          (ih _ step.0 q hq))
+  Runs-access G _ r hx t step ih q hq =
+      Run.fence i r hx (Queued-empty s.buffer q hq i step.1) (ih _ step.0 q hq)
+
+  Runs-event : (h : List (Agent π × MemEvent)) (g : Program π cells) {e : MemEvent} {t : Ex86 π}
+      → Ex86.Serve s i e t
+      → Performs ((i, e) ∷ h) g
+      → ((g' : Program π cells) → Performs h g' → Runs F g' t)
+      → Runs F g s
+  Runs-event h g {e} {t} step hg ih =
+      let mine = sym (ap active (eventsOf_same i e h)) ∙ hg i in
+      let others = λ (j : Agent π) (c : j ≢ i). sym (ap active (eventsOf_other i e h j c)) ∙ hg j in
+      by_cases (MemEvent-idle e)
+        (λ idle. Runs-idle g step idle (ih g (by_agent i (rw idle at mine) others)))
+        λ busy.
+          let (x, r, hx, he, hr) =
+            map_eq_cons CellAccess-toMemory (g i) e (active (eventsOf i h))
+              (sym (rw busy at mine)) in
+          let rest = ih (upd g i r) (
+            by_agent i (rw (upd_same g i r) (sym hr))
+              λ j c. rw (upd_other g i r j c) (others j c)) in
+          Runs-access (words g) x _ (ap (List.map word) hx) t
+            (subst (λ y. Served s i y t) (sym he) (served s i step))
+            λ u same q hq.
+              subst (Run F _ q) (words_upd g i r) (subst (Runs F (upd g i r)) same rest q hq)
+
+toWords : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {cells : Cells} (p : Profile)
+    → Cells-disjoint cells ≡ true
+    → {s : Ex86 π} {h : List (Agent π × MemEvent)} {t : Ex86 π} → Lts.Trace (ex86Memory p) s h t
+    → ((i : Agent π) → Table.get t.buffer i ≡ [])
+    → (g : Program π cells) → Performs h g
+    → Runs (Cells-values cells t.contents) g s
+toWords p d {s} Lts.Trace.nil done g hg = λ q hq.
+    Run.nil refl (λ i. Queued-empty s.buffer q hq i (done i))
+      λ i. ap (List.map word) (map_eq_nil CellAccess-toMemory (g i) unfold eventsOf in sym (hg i))
+toWords p d (Lts.Trace.silent step rest) done g hg =
+    Runs-internal d _ _ _ p g step (toWords p d rest done g hg)
+toWords p d (Lts.Trace.event step rest) done g hg =
+    Runs-event d _ _ _ _ g step hg (toWords p d rest done)
+
+not_idle : {cells : Cells} (x : CellAccess cells) → MemEvent-idle (CellAccess-toMemory x) ≡ false
+unfolding MemEvent-idle CellAccess-toMemory
+not_idle fence = refl
+not_idle _ = refl
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (cells : Cells)
+    (d : Cells-disjoint cells ≡ true) (F : Nat → Nat) where
+  -- The reference can make the accesses `g` and end idle with the values `F`.
+  abbrev Reaches : (s : Ex86 π) (g : Program π cells) → Type 0
+  Reaches s g =
+      (h : List (Agent π × MemEvent)) × (last : Contents) × Lts.Trace (ex86Memory p) s h
+        (Ex86.idle last)
+      × (Cells-values cells last ≡ F)
+      × Performs h g
+
+  abbrev Follows : (w : Nat → Nat) (q : Queues π) (G : Accesses π) → Type 0
+  Follows w q G =
+      (s : Ex86 π) (g : Program π cells)
+      → words g ≡ G
+      → Cells-values cells s.contents ≡ w
+      → Queued cells ⊥ s.buffer q
+      → Reaches s g
+
+  -- How the reference serves an access, and where that leaves it.
+  abbrev Answers :
+      (s : Ex86 π) (i : Agent π) (x : CellAccess cells) (w : Nat → Nat) (q : Queues π) → Type 0
+  Answers s i x w q =
+      (t : Ex86 π) × Ex86.Serve s i (CellAccess-toMemory x) t
+      × (Cells-values cells t.contents ≡ w)
+      × Queued cells ⊥ t.buffer q
+
+  Reaches-access :
+      {w : Nat → Nat} {q : Queues π} {G : Accesses π} {y : WordAccess} {l : List WordAccess}
+      (s : Ex86 π) (g : Program π cells) (i : Agent π)
+      → words g ≡ G
+      → G i ≡ y ∷ l
+      → Follows w q (upd G i l)
+      → ((x : CellAccess cells) → word x ≡ y → Answers s i x w q)
+      → Reaches s g
+  Reaches-access {y = y} {l} s g i hG hy ih answer =
+      let (x, r, hx, he, hr) = map_eq_cons word (g i) y l (ap (λ f. f i) hG ∙ hy) in
+      let next = answer x he in
+      let rest = ih next.0 (upd g i r) (words_upd g i r ∙ ap₂ (λ f. upd f i) hG hr) next.2 next.3 in
+      let e = CellAccess-toMemory x in
+      ((i, e) ∷ rest.0, rest.1, Lts.Trace.event next.1 rest.2, rest.3,
+        by_agent i (rw (eventsOf_same i e rest.0, not_idle x, rest.4 i, upd_same g i r, hx))
+          λ j c. rw (eventsOf_other i e rest.0 j c, rest.4 j, upd_other g i r j c))
+
+  module _ (s : Ex86 π) {w : Nat → Nat} (hw : Cells-values cells s.contents ≡ w) (q : Queues π)
+      (hq : Queued cells ⊥ s.buffer q) (i : Agent π) where
+    drained : q i ≡ [] → Table.get s.buffer i ≡ []
+    drained e = Lines-drained (subst (Lines cells ⊥ _) e (hq i))
+
+    answers_read : (a : Nat) (x : CellAccess cells)
+        → word x ≡ Words.WordAccess.read a (flush w (q i) a)
+        → Answers s i x w q
+    unfolding CellAccess-toMemory
+    answers_read a (read c v) e = (s,
+        Ex86.Serve.load _
+          ((Cells-holds_iff cells _ c v).1 (rw (Lines-values d (hq i) s.contents, hw) cc)),
+        hw, hq)
+    answers_read a _ e = absurd cc
+
+    answers_write : (a v : Nat) (x : CellAccess cells)
+        → word x ≡ Words.WordAccess.write a v
+        → Answers s i x w (upd q i (q i ++ [ (a, v) ]))
+    unfolding CellAccess-toMemory Ex86Entry-event
+    answers_write a v (write c u) e = (_,
+        Ex86.Serve.enqueue (write (Loc-place (Cells-loc cells c) u)), hw,
+        Queued-set s.buffer q hq i (Lines-append (hq i) (cons {x = (a, v)} c u refl cc nil)))
+    answers_write a v _ e = absurd cc
+
+    answers_update : (a v : Nat)
+        → q i ≡ []
+        → (x : CellAccess cells) → word x ≡ update a (w a) v
+        → Answers s i x (put w (a, v)) q
+    unfolding CellAccess-toMemory
+    answers_update a v empty (rmw c o u) e =
+        let loc = Cells-loc cells c in
+        (_,
+          Ex86.Serve.rmw _ (drained empty)
+            (rw (Loc-oldBytes_change loc o u) ((Cells-holds_iff cells _ c o).1 (rw hw cc))),
+          rw (Loc-newBytes_change loc o u, Cells-values_write cells s.contents d c u, hw) cc, hq)
+    answers_update a v empty _ e = absurd cc
+
+    answers_fence :
+        q i ≡ [] → (x : CellAccess cells) → word x ≡ Words.WordAccess.fence → Answers s i x w q
+    unfolding CellAccess-toMemory
+    answers_fence empty fence e = (s, Ex86.Serve.mfence (drained empty), hw, hq)
+    answers_fence empty drain e = (s, Ex86.Serve.drain (drained empty), hw, hq)
+    answers_fence empty _ e = absurd cc
+
+  ofWords : {w : Nat → Nat} {q : Queues π} {G : Accesses π} → Run F w q G → Follows w q G
+  unfolding eventsOf Ex86.idle Ex86Entry-bytes
+  ofWords {q = q} (Run.nil final e hg) = λ s g hG hw hq. ([], s.contents,
+      subst (λ b. Lts.Trace (ex86Memory p) s [] (record s { buffer = b }))
+        (Table.ext _ _ λ i. drained s hw q hq i (e i) ∙ sym (Table.get_const [] i)) Lts.Trace.nil,
+      hw ∙ final, λ i. rw (map_eq_nil word (g i) (ap (λ f. f i) hG ∙ hg i)))
+  ofWords {q = q} (Run.read i a r hg rest) =
+      λ s g hG hw hq. Reaches-access s g i hG hg (ofWords rest) (answers_read s hw q hq i a)
+  ofWords {q = q} (Run.write i a v r hg rest) =
+      λ s g hG hw hq. Reaches-access s g i hG hg (ofWords rest) (answers_write s hw q hq i a v)
+  ofWords {q = q} (Run.update i a v r hg e rest) =
+      λ s g hG hw hq. Reaches-access s g i hG hg (ofWords rest) (answers_update s hw q hq i a v e)
+  ofWords {q = q} (Run.fence i r hg e rest) =
+      λ s g hG hw hq. Reaches-access s g i hG hg (ofWords rest) (answers_fence s hw q hq i e)
+  ofWords {q = q} (Run.dequeue i x r hx rest) = λ s g hG hw hq.
+      let (a, v, l, held, y, later) = Lines-head (subst (Lines cells ⊥ _) hx (hq i)) in
+      let bytes = Loc-place (Cells-loc cells a) v in
+      let next =
+        ofWords rest
+          (record { contents = Contents-write s.contents bytes; buffer = Table.set s.buffer i l }) g
+          hG (Cells-values_write cells s.contents d a v ∙ ap₂ put hw (sym y))
+          (Queued-set s.buffer q hq i later) in
+      (next.0, next.1,
+        Lts.Trace.silent (Ex86.Internal.propagate [] (write bytes) l held refl) next.2, next.3,
+        next.4)
+
+pub ex86IsTso : Theorems.Ex86IsTso
+unfolding Table.get Table.const Ex86.idle
+ex86IsTso π eq p cells g initial final d =
+    (λ x.
+        let h =
+          Run-toTso ⦃eqπ = eq⦄ (toWords ⦃eqπ = eq⦄ p d x.2 (λ _. refl) g x.4 (λ _. []) λ _. nil)
+            (Table.const []) λ _. refl in
+        (h.0, h.1, h.2, h.3 ∙ x.3, λ i. ((h.4 i).0, (h.4 i).1 ∙ words_toTso (g i))),
+      λ h.
+        subst (λ F. Reaches ⦃eqπ = eq⦄ p cells d F (Ex86.idle initial) g) h.3
+          (ofWords ⦃eqπ = eq⦄ p cells d _
+            (ofTso ⦃eqπ = eq⦄ h.2 (λ i. (h.4 i).0) {m = Cells-values cells initial} {q = λ _. []}
+              {g = words g}
+              (record {
+                others = λ i _. (refl, (h.4 i).1 ∙ sym (words_toTso (g i)));
+                free = λ _. refl;
+                held = λ i o. absurd cc;
+              }))
+            (Ex86.idle initial) g refl refl λ _. nil))

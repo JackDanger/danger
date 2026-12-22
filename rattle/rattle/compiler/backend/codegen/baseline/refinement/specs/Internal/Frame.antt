@@ -1,0 +1,357 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pass knows of a function's types, and where it keeps the locals. See `src/frame.rt`.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId as Declared-ShapeId
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Signature, by_address, in_float, in_word, not_passed, padded, passing_by_size,
+    returning_by_size
+from Rattle.x64_refinement.specs.Instructions use Address, Rbp, Register
+from RattleDenotation.Coroutine use Coroutine
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌ as IntN-+ℤ
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use
+    Function, FunctionId, IntTy, Local, TermIndex, Ty, generic, i128, i64, isize, local_types,
+    non_null, raw_pointer, u128, u64, usize
+from RattleTables.Requests use Needs
+from RattleTables.Table use Item
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub ShapeId : Type 0
+ShapeId = Declared-ShapeId
+
+pub data Kind : Type 0 where
+  scalar_kind : Ty → Kind
+  array_kind : (count : ℕ) → Kind  -- or a vector
+  other_kind : Kind
+
+-- The answers of a `Layouts`.
+pub record Shapes : Type 0 where
+  pub terms_have_values : Bool
+  pub shape : Ty → Option ShapeId
+  pub size : ShapeId → ℕ
+  pub align : ShapeId → ℕ
+  pub kind : ShapeId → Kind
+  pub is_vector : ShapeId → Bool
+  pub offset : ShapeId → (variant index : ℕ) → Option ℕ
+  pub field : ShapeId → (variant index : ℕ) → Option ShapeId
+  pub element : ShapeId → Option ShapeId
+  pub variant_count : ShapeId → ℕ
+  pub tag : ShapeId → Range
+  pub tag_of_variant : ShapeId → (variant : ℕ) → Option ℕ
+  pub variant_of_tag : ShapeId → (tag : ℕ) → Option ℕ
+  pub untagged : ShapeId → Option ℕ
+
+pub data Scalar : Type 0 where
+  a_bool : Scalar
+  an_int : IntTy → Scalar
+  a_float : Format → Scalar
+
+pub data Repr : Type 0 where
+  unit_repr : Repr
+  scalar_repr : Scalar → Repr
+  fixed_repr : (size : ℕ) → ShapeId → Repr
+  open_repr : TermIndex → Repr
+  no_repr : Repr  -- for a type that the pass can't be given, or a local that isn't in the frame
+
+abbrev pub is_scalar : Repr → Bool
+is_scalar (scalar_repr _) = true
+is_scalar _ = false
+
+abbrev pub is_fixed : Repr → Bool
+is_fixed (fixed_repr _ _) = true
+is_fixed _ = false
+
+abbrev pub has_home : Repr → Bool
+has_home no_repr = false
+has_home _ = true
+
+abbrev pub are_as_large : Repr → Repr → Bool
+are_as_large (fixed_repr a _) (fixed_repr b _) = eqb a b && ltb 64 a
+are_as_large _ _ = false
+
+-- A result of this size may be built early, in the caller's place.
+abbrev pub is_large : Repr → Bool
+is_large (fixed_repr size _) = ltb 64 size
+is_large _ = false
+
+-- A parameter like this comes by address.
+abbrev pub is_far : Repr → Bool
+is_far (fixed_repr size _) = ltb 16 size
+is_far (open_repr _) = true
+is_far _ = false
+
+abbrev pub open_term : Repr → Option TermIndex
+open_term (open_repr term) = some term
+open_term _ = none
+
+abbrev pub is_term : TermIndex → Option TermIndex → Bool
+is_term term (some other) = eqb other term
+is_term _ none = false
+
+abbrev pub largest_fixed : ℕ
+largest_fixed = 2 ^ 24
+
+-- For a scalar that fits a word.
+abbrev pub repr_of_scalar : Ty → Repr
+repr_of_scalar Ty.unit = unit_repr
+repr_of_scalar Ty.bool = scalar_repr a_bool
+repr_of_scalar usize = scalar_repr (an_int u64)
+repr_of_scalar raw_pointer = scalar_repr (an_int u64)
+repr_of_scalar non_null = scalar_repr (an_int u64)
+repr_of_scalar isize = scalar_repr (an_int i64)
+repr_of_scalar (Ty.int u128) = no_repr
+repr_of_scalar (Ty.int i128) = no_repr
+repr_of_scalar (Ty.int ty) = scalar_repr (an_int ty)
+repr_of_scalar (Ty.float format) = scalar_repr (a_float format)
+repr_of_scalar (Ty.maybe_nan format) = scalar_repr (a_float format)
+repr_of_scalar _ = no_repr
+
+-- A 128-bit integer is kept as its 16 bytes.
+abbrev pub long_repr : Option ShapeId → Repr
+long_repr (some shape) = fixed_repr 16 shape
+long_repr none = no_repr
+
+abbrev pub repr_of_known : Shapes → Ty → Repr
+repr_of_known shapes (Ty.int u128) = long_repr (shapes.shape (Ty.int u128))
+repr_of_known shapes (Ty.int i128) = long_repr (shapes.shape (Ty.int i128))
+repr_of_known _ ty = repr_of_scalar ty
+
+abbrev pub is_long : Shapes → Repr → Bool
+is_long shapes (fixed_repr size shape) = elim (shapes.kind shape) [
+  | scalar_kind _ ↦ eqb size 16
+  | _ ↦ false
+]
+is_long _ _ = false
+
+abbrev pub is_lane : Shapes → Repr → Bool
+is_lane shapes repr = is_scalar repr || is_long shapes repr
+
+abbrev pub is_signed_long : Shapes → Repr → Bool
+is_signed_long shapes (fixed_repr _ shape) = elim (shapes.kind shape) [
+  | scalar_kind (Ty.int i128) ↦ true
+  | _ ↦ false
+]
+is_signed_long _ _ = false
+
+abbrev pub repr_of_shape : Shapes → TermIndex → Option ShapeId → Repr
+repr_of_shape _ term none = open_repr term
+repr_of_shape shapes term (some shape) = elim (shapes.kind shape) [
+  | scalar_kind ty ↦ repr_of_known shapes ty
+  | _ ↦
+      cond (leb (shapes.size shape) largest_fixed) (fixed_repr (shapes.size shape) shape)
+        (open_repr term)
+]
+
+abbrev pub repr_of : Shapes → Ty → Repr
+repr_of shapes (generic term) = repr_of_shape shapes term (shapes.shape (generic term))
+repr_of shapes ty = repr_of_known shapes ty
+
+abbrev pub passing_of : Repr → Passing
+passing_of unit_repr = not_passed
+passing_of (scalar_repr (a_float _)) = in_float
+passing_of (scalar_repr _) = in_word
+passing_of (fixed_repr size _) = passing_by_size size
+passing_of _ = by_address
+
+abbrev pub returning_of : Repr → Passing
+returning_of (fixed_repr size _) = returning_by_size size
+returning_of repr = passing_of repr
+
+abbrev pub passing_for : Shapes → Ty → Passing
+passing_for shapes ty = passing_of (repr_of shapes ty)
+
+abbrev pub signature_for : Shapes → (parameters : List Ty) (result : Ty) → Signature
+signature_for shapes parameters result = record {
+  parameters = map (passing_for shapes) parameters;
+  result = returning_of (repr_of shapes result);
+}
+
+abbrev pub home_size : Repr → ℕ
+home_size unit_repr = 0
+home_size (fixed_repr size _) = padded size
+home_size _ = 8
+
+-- How far below `rbp` a new allocation starts, if `depth` bytes are taken.
+abbrev pub deeper : (depth size align : ℕ) → ℕ
+deeper depth size align = (depth + size + align - 1) / align * align
+
+abbrev pub above : Register → (offset : ℕ) → Address
+above base offset = record { base = base; offset = pos offset }
+
+abbrev pub minus : ℕ → ℤ
+minus zero = pos 0
+minus (suc n) = negsuc n
+
+abbrev pub below : Register → (offset : ℕ) → Address
+below base offset = record { base = base; offset = minus offset }
+
+abbrev pub plus : Address → (bytes : ℕ) → Address
+plus address bytes = record address { offset = IntN-+ℤ address.offset (pos bytes) }
+
+abbrev pub tables_home : Address
+tables_home = below Rbp 8
+
+abbrev pub result_home : Address
+result_home = below Rbp 16
+
+-- Where some code is among its function's scopes.
+pub record Nest : Type 0 where
+  pub item : Item  -- the function, or the scope that the code is in
+  pub scopes : (id : ℕ) → Option Needs  -- all that the function has
+
+-- What all of a function's code shares.
+pub record Plan : Type 0 where
+  pub f : Function
+  pub coroutine : Option Coroutine  -- the one that `f` resumes
+  pub spare : List Ty  -- locals that MIR doesn't have, which come after its own
+  pub is_elided : Local → Bool  -- it only carries a value to the next statement
+  pub shapes : Shapes
+  pub signatures : FunctionId → Option Signature
+  pub system_call_id : (name : String) → ℕ  -- the hash that names its routine
+  pub room : ℕ  -- the bytes below `rbp` that are kept for homes, if it has a scope with more
+  pub greatest_depth : ℕ
+  pub instantiates : Bool  -- its frame holds its table
+  pub needs : Needs
+  pub is_plain : Bool  -- its table is globals
+  pub nest : Nest
+
+mod _ (plan : Plan) where
+  abbrev pub all_types : List Ty
+  all_types = local_types plan.f ++ plan.spare
+
+  -- The spare that holds a lane of this local, if it is a vector.
+  abbrev pub spare_of : Local → Local
+  spare_of local = length (local_types plan.f) + local
+
+  abbrev pub local_ty : Local → Ty
+  local_ty local = elim (get_elem? all_types local) [ some ty ↦ ty | none ↦ Ty.unit ]
+
+  abbrev pub type_repr : Local → Repr
+  type_repr local = repr_of plan.shapes (local_ty local)
+
+  -- A variable whose value is built where the next statement puts it.
+  unfoldable pub is_placed : Local → Bool
+  is_placed local =
+      eqb plan.room 0
+      && eqb (length plan.spare) 0
+      && plan.is_elided local
+      && is_fixed (type_repr local)
+      && leb (length plan.f.parameters) local
+      && ltb local (length (local_types plan.f))
+
+  -- An argument may share its place with the result, which then has to wait for the return.
+  abbrev pub may_lend : Bool
+  may_lend = not (is_large (repr_of plan.shapes plan.f.result))
+
+  -- A parameter that is read where the caller has it. Its home holds the address.
+  unfoldable pub is_lent : Local → Bool
+  is_lent local =
+      eqb plan.room 0
+      && eqb (length plan.spare) 0
+      && plan.is_elided local
+      && is_far (type_repr local)
+      && ltb local (length plan.f.parameters)
+      && may_lend
+
+  abbrev pub is_away : Local → Bool
+  is_away local = is_placed local || is_lent local
+
+  unfoldable pub local_repr : Local → Repr
+  local_repr local = cond (is_away local) no_repr (type_repr local)
+
+  -- For code that only reads the value.
+  unfoldable pub source_repr : Local → Repr
+  source_repr local = cond (is_lent local) (type_repr local) (local_repr local)
+
+  -- The local is as large as the function's result, which goes back by address.
+  abbrev pub fits_result : Local → Bool
+  fits_result local = are_as_large (repr_of plan.shapes plan.f.result) (type_repr local)
+
+  -- The first variable may keep its value in the caller's place for the result.
+  unfoldable pub is_result : Local → Bool
+  is_result local = is_placed local && eqb local (length plan.f.parameters) && fits_result local
+
+  abbrev pub IsHoused : Local → Type 0
+  IsHoused local = ¬ (local_repr local ≡ no_repr)
+
+  -- The bytes below `rbp` that the first `count` locals end at.
+  unfoldable pub depth_after : (count : ℕ) → ℕ
+  depth_after zero = 16
+  depth_after (suc local) = depth_after local + home_size (local_repr local)
+
+  abbrev pub locals_depth : ℕ
+  locals_depth = depth_after (length all_types)
+
+  -- The prologue gives buffers to MIR's own locals only.
+  abbrev pub SparesAreClosed : Type 0
+  SparesAreClosed =
+      (local : Local) (term : TermIndex)
+      → local_repr local ≡ open_repr term
+      → local < length (local_types plan.f)
+
+  -- Temporaries and storage come after this.
+  abbrev pub homes_depth : ℕ
+  homes_depth = max locals_depth plan.room
+
+  abbrev pub home : Local → Address
+  home local = below Rbp (depth_after (suc local))
+
+  abbrev pub own_signature : Signature
+  own_signature = signature_for plan.shapes plan.f.parameters plan.f.result
+
+  -- Whether the frame has the local's value.
+  unfoldable pub is_kept : Local → Bool
+  is_kept local =
+      has_home (local_repr local) && not (plan.is_elided local && is_scalar (local_repr local))
+
+  abbrev pub has_lane_spare : Local → Bool
+  has_lane_spare local = is_lane plan.shapes (local_repr (spare_of local))
+
+  -- ## Variables that share an allocation, as in `src/generic/pools.rt`
+
+  abbrev pub may_share : Local → Bool
+  may_share local =
+      eqb plan.room 0
+      && leb (length plan.f.parameters) local
+      && ltb local (length (local_types plan.f))
+      && not (has_lane_spare local)
+
+  -- The type of a variable that may share.
+  unfoldable pub pool_of : Local → Option TermIndex
+  pool_of local = cond (may_share local) (open_term (local_repr local)) none
+
+  -- How many of the first `count` locals are in this type's pool.
+  unfoldable pub members : TermIndex → (count : ℕ) → ℕ
+  members _ zero = 0
+  members term (suc local) = members term local + cond (is_term term (pool_of local)) 1 0
+
+  abbrev pub members_of : Option TermIndex → (count : ℕ) → ℕ
+  members_of (some term) count = members term count
+  members_of none _ = 0
+
+  unfoldable pub rank : Local → ℕ
+  rank local = members_of (pool_of local) local
+
+  unfoldable pub pool_size : Local → ℕ
+  pool_size local = members_of (pool_of local) (length (local_types plan.f))
+
+  abbrev pub is_pooled : Local → Bool
+  is_pooled local = ltb 2 (pool_size local)
+
+  -- `other` has this rank in the pool of `local`.
+  pub record IsMate (local other : Local) (place : ℕ) : Type 0 where
+    pub same_pool : pool_of other ≡ pool_of local
+    pub has_rank : rank other ≡ place
+
+  abbrev pub AreAlone : Type 0
+  AreAlone = (local : Local) → pool_of local ≡ none

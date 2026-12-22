@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's constants are what `IsLinked` asks for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Layout.Scalars use Layout, scalar_layout
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleTables.BuiltIn use
+    built_in_bytes, built_in_words, bytes_of, powers, scalar_info, table_words
+from RattleTables.Encoding use IsConstantTable
+from RattleTables.Executable use Executable, number_at
+from RattleTables.Format use
+    const_head, explicit_flag, first_argument, first_power, info_at, layout_slots, no_layout,
+    scalar_flag, scalar_words, uninhabited_flag, zero_const
+from RattleTables.Metadata use all_fields, digit_of, has_flag
+from RattleTables.Proofs.Lists use holds_at, in_back, in_front, is_inside
+from RattleTables.Steps use scalars
+from RattleTables.Table use slot_at, word_at
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev is_encoded : Layout → Bool
+is_encoded it =
+    let info = scalar_info it in
+    eqb (2 ^ digit_of info 0 8) it.align
+    && leb it.size 16
+    && leb it.align 16
+    && eqb (digit_of info 32 16) 1
+    && has_flag info scalar_flag
+    && not (has_flag info uninhabited_flag)
+    && it.inhabited
+    && not (has_flag info explicit_flag)
+    && eqb it.niche.bytes.start 0
+    && eqb (digit_of info 16 8) it.niche.bytes.size
+    && eqb it.niche.numbers.start (it.niche.numbers.start % 256 ^ it.niche.bytes.size)
+
+is_power : (count first index : ℕ)
+    → index < count
+    → get_elem? (powers count first) index ≡ some (first * 2 ^ index)
+is_power zero _ _ inside = absurd (omega only inside)
+is_power (suc _) first zero _ = let same : first ≡ first * 2 ^ 0 = omega in ap some same
+is_power (suc count) first (suc index) inside =
+    let same : 2 * first * 2 ^ index ≡ first * 2 ^ suc index = grind in
+    is_power count (2 * first) index (omega only inside) ∙ ap some same
+
+one_times : (n : ℕ) → 1 * n ≡ n
+one_times n = omega
+
+mod _ (executable : Executable) where
+  abbrev pub HasBytes : List ℕ → (address : ℕ) → Type 0
+  HasBytes items address =
+      (index n : ℕ) → get_elem? items index ≡ some n → executable.byte (address + index) ≡ some n
+
+  abbrev HasWords : List ℕ → (address : ℕ) → Type 0
+  HasWords items address =
+      (index n at : ℕ)
+      → get_elem? items index ≡ some n
+      → at ≡ word_at address index
+      → number_at executable 8 at ≡ some n
+
+  reads_number : (size n address : ℕ) (rest : List ℕ)
+      → n < 256 ^ size
+      → HasBytes (bytes_of size n ++ rest) address
+      → (number_at executable size address ≡ some n) × HasBytes rest (address + size)
+  reads_number zero n address rest small has =
+      let same : 0 ≡ n = omega only small in
+      (ap some same,
+        λ index byte found.
+          let at : address + 0 + index ≡ address + index = omega only small in
+          ap executable.byte at ∙ has index byte found)
+  reads_number (suc size) n address rest small has =
+      let power : 256 ^ suc size ≡ 256 * 256 ^ size = grind in
+      let (is_high, others) =
+        reads_number size (n / 256) (address + 1) rest (omega only (small, power))
+          λ index byte found.
+            let at : address + 1 + index ≡ address + suc index = omega only small in
+            ap executable.byte at ∙ has (suc index) byte found in
+      let first : address ≡ address + 0 = omega only small in
+      let is_low = ap executable.byte first ∙ has 0 (n % 256) refl in
+      let sum : n % 256 + 256 * (n / 256) ≡ n = omega only small in
+      let last : address + 1 + size ≡ address + suc size = omega only small in
+      ((λ i. bind (is_low i) λ low. bind (is_high i) λ high. some (low + 256 * high)) ∙ ap some sum,
+        subst (HasBytes rest) last others)
+
+  reads_words : (items : List ℕ) (address : ℕ)
+      → all (λ n. ltb n (2 ^ 64)) items ≡ true
+      → HasBytes (all_fields (map (bytes_of 8) items)) address
+      → HasWords items address
+  reads_words [] _ _ _ _ _ _ wrong _ = cc only wrong
+  reads_words (first ∷ rest) address fit has index n at found is_at =
+      let (is_first, others) =
+        reads_number 8 first address (all_fields (map (bytes_of 8) rest)) (grind_qf only fit) has in
+      (elim index
+          as (λ i.
+            get_elem? (first ∷ rest) i ≡ some n
+            → at ≡ word_at address i
+            → number_at executable 8 at ≡ some n) [
+              | zero ↦ λ same here.
+                  let there : at ≡ address = omega only here in
+                  ap (number_at executable 8) there ∙ is_first ∙ same
+              | suc i ↦ λ later here.
+                  reads_words rest (address + 8) (grind_qf only fit) others i n at later
+                    (omega only here)
+            ])
+        found is_at
+
+  after_words : (front back : List ℕ) (address : ℕ)
+      → HasWords (front ++ back) address
+      → HasWords back (word_at address (length front))
+  after_words front back address has index n at found is_at =
+      has (length front + index) n at (in_back front back index ∙ found) (omega only is_at)
+
+  six_words : (it : Option Layout) → length (table_words it) ≡ 6
+  six_words none = refl
+  six_words (some _) = refl
+
+  words_of_scalar : (types : List Ty) (address index : ℕ) (ty : Ty)
+      → HasWords (all_fields (map (λ own. table_words (scalar_layout x86_64 own)) types)) address
+      → get_elem? types index ≡ some ty
+      → HasWords (table_words (scalar_layout x86_64 ty)) (word_at address (6 * index))
+  words_of_scalar [] _ _ _ _ wrong = cc only wrong
+  words_of_scalar (first ∷ _) address zero ty has same =
+      let is_ty : first ≡ ty = cc only same in
+      subst (λ own. HasWords (table_words (scalar_layout x86_64 own)) (word_at address (6 * 0)))
+        is_ty
+        λ index n at found is_at.
+          has index n at
+            (in_front _ _ index (is_inside (table_words (scalar_layout x86_64 first)) index found)
+              ∙ found)
+            (omega only is_at)
+  words_of_scalar (first ∷ rest) address (suc position) ty has later = λ index n at found is_at.
+      words_of_scalar rest _ position ty
+        (after_words (table_words (scalar_layout x86_64 first)) _ address has) later index n at
+        found (omega only (is_at, six_words (scalar_layout x86_64 first)))
+
+  mod _ (is_x86_64 : executable.program.declarations.target ≡ x86_64) where
+    is_scalar_table : (ty : Ty) (found : Option Layout) (address table : ℕ)
+        → scalar_layout x86_64 ty ≡ found
+        → holds_of found is_encoded ≡ true
+        → HasWords (table_words found) address
+        → table ≡ word_at address layout_slots
+        → IsConstantTable executable table (scalar ty)
+    is_scalar_table _ none _ _ _ wrong _ _ = cc only wrong
+    is_scalar_table ty (some it) address table found fine has is_table =
+        let has_layout = ap (λ target. scalar_layout target ty) is_x86_64 ∙ found in
+        let is_shallow : digit_of (scalar_info it) 32 16 ≡ 1 = grind_qf only fine in
+        record {
+          head = has 5 _ table refl is_table;
+          layout = inl (record {
+            layout = it;
+            info = scalar_info it;
+            has_layout = has_layout;
+            words = (has 4 _ _ refl (omega only is_table), has 3 _ _ refl (omega only is_table));
+            is_small = grind_qf only fine;
+            align = grind_qf only fine;
+            flags = grind_qf only fine;
+            explicit_is_named = grind_qf only fine;
+            depth = record {
+              from_then_on = elim [
+                | zero ↦ λ enough. absurd (omega only (enough, is_shallow))
+                | suc _ ↦ λ _. has_layout
+              ];
+              not_before = elim [
+                | zero ↦ λ _. refl
+                | suc _ ↦ λ less. absurd (omega only (less, is_shallow))
+              ];
+            };
+            has_niche = record {
+              offset = 0;
+              start = it.niche.numbers.start;
+              words = (has 2 _ _ refl (omega only is_table), has 1 _ _ refl (omega only is_table),
+                  has 0 _ _ refl (omega only is_table));
+              if_any = λ _. grind_qf only fine;
+            };
+            tag = λ _ wrong. cc only wrong;
+            members = λ _ _ wrong. cc only wrong;
+          });
+        }
+
+    pub record HasBuiltIn : Type 0 where
+      pub has_scalar : (index : ℕ) (ty : Ty)
+          → get_elem? scalars index ≡ some ty
+          → IsConstantTable executable
+              (word_at executable.built_in_address (scalar_words * index + layout_slots))
+              (scalar ty)
+      pub has_zero :
+          (number_at executable 8 (word_at executable.built_in_address zero_const)
+            ≡ some const_head)
+          × (number_at executable 8
+                (word_at executable.built_in_address (zero_const + first_argument))
+              ≡ some 0)
+      pub has_no_layout :
+          number_at executable 8 (slot_at (word_at executable.built_in_address no_layout) info_at)
+          ≡ some 0
+      pub has_power : (exponent : ℕ)
+          → exponent < 64
+          → number_at executable 8 (word_at executable.built_in_address (first_power + exponent))
+            ≡ some (2 ^ exponent)
+
+    pub has_built_in : HasBytes built_in_bytes executable.built_in_address → HasBuiltIn
+    unfolding built_in_bytes
+    has_built_in bytes =
+        let has = reads_words built_in_words executable.built_in_address refl bytes in
+        let own = all_fields (map (λ ty. table_words (scalar_layout x86_64 ty)) scalars) in
+        record {
+          has_scalar = λ index ty found.
+              is_scalar_table ty _ _ _ refl
+                (holds_at (λ one. holds_of (scalar_layout x86_64 one) is_encoded) scalars refl index
+                  found)
+                (words_of_scalar scalars executable.built_in_address index ty
+                  (λ i n at is_n.
+                    has i n at
+                      (in_front own (drop 108 built_in_words) i (is_inside own i is_n) ∙ is_n))
+                  found)
+                omega;
+          has_zero =
+              (has zero_const _ _ refl refl, has (zero_const + first_argument) _ _ refl refl);
+          has_no_layout = has (no_layout - 2) _ _ refl omega;
+          has_power = λ exponent small.
+              after_words (take first_power built_in_words) (powers 64 1)
+                executable.built_in_address has exponent _ _
+                (is_power 64 1 exponent small ∙ ap some (one_times (2 ^ exponent)))
+                (omega only small);
+        }

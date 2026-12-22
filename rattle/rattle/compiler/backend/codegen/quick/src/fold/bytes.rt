@@ -1,0 +1,579 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Parts of words, floats as words, and comparisons.
+
+ghost {
+  from Rattle.flat.specs.Adding use
+    Appends, Computes, Does, Finds, Has, extracted, ideal, the_float, the_word
+};
+ghost {
+  from Rattle.flat.specs.Internal.Existing use GivesExisting, IsIndexed, MayAdd, ValueExists
+};
+ghost {
+  from Rattle.flat.specs.Internal.Fine use
+    AreCompared, AreFine, AreWords, IsConstant, IsPart, IsSide, IsStorable, IsTest, IsThere, IsWide,
+    Makes
+};
+ghost { from Rattle.flat.specs.Internal.Flow use KeepsFlow };
+ghost { from Rattle.flat.specs.Internal.Shape use has_label };
+ghost {
+  from Rattle.flat.specs.Parts use
+    AreAround, HasLowBytes, IsInside, IsMoved, IsPlainKey, IsTop, IsWideAlready, KeepsByte,
+    MovesDown, Tests
+};
+ghost { from Rattle.flat.specs.View use program_of };
+ghost { from Rattle.flat_ir.specs.Operators use is_width };
+ghost { from Rattle.flat_ir.types use Kind };
+ghost { from Rattle.flat_stages.specs.Building use result_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::builder::Builder;
+use crate::fold;
+use crate::fold::{alike, arithmetic, choices, origins, overflow, ranges, widened};
+use flat_ir::*;
+
+/// The first if the low byte of the test isn't zero, and otherwise the second.
+pub fn select(b: &mut Builder, test: Value, if_set: Value, otherwise: Value) -> Value
+    requires {
+        IsIndexed b.old
+        × ValueExists b.old test
+        × ValueExists b.old if_set
+        × ValueExists b.old otherwise
+    }
+    ensures meaning {
+        Appends b.old b.new (record (ideal Kind.Select 8 0 if_set otherwise 0) { c = test }) result
+    }
+    ensures fine {
+        AreFine b.old
+        → IsSide b.old false test × AreWords b.old if_set otherwise
+        → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    b.push(Op {
+        c: test,
+        ..op(Kind::Select, 8, 0, 8, if_set, otherwise)
+    })
+}
+
+/// A value with the same low bytes.
+#[inline(always)]
+pub fn low_bytes(b: &Builder, value: Value, width: u8) -> Value
+    requires { IsIndexed b.now × ValueExists b.now value }
+    ensures meaning { Has b.now value → HasLowBytes b.now value width result }
+    ensures fine {
+        AreFine b.now
+        → (is_float : Bool) → IsSide b.now is_float value
+        → IsSide b.now is_float result
+    }
+    ensures exists { ValueExists b.now result }
+{
+    let op = b.at(value);
+    if op.kind == Kind::Extend && op.width >= width {
+        op.a
+    } else {
+        value
+    }
+}
+
+#[inline(always)]
+pub fn extend(b: &mut Builder, value: Value, width: u8, is_signed: bool) -> Value
+    requires { IsIndexed b.old × ValueExists b.old value }
+    ensures meaning {
+        Has b.old value → Computes b.old b.new result (extracted value 0 width is_signed)
+    }
+    ensures fine {
+        AreFine b.old
+        → IsSide b.old false value × (0 < width) × (width ≤ 8)
+        → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    if width == 8 {
+        value
+    } else {
+        extract(b, value, 0, width, is_signed)
+    }
+}
+
+/// Some bytes of a word, extended. With a width of 3, 5, 6 or 7, any bytes may come above them.
+pub fn extract(b: &mut Builder, word: Value, start: u8, width: u8, is_signed: bool) -> Value
+    requires exist { IsIndexed b.old × ValueExists b.old word }
+    requires part { start < 8 }
+    ensures meaning {
+        Has b.old word → Computes b.old b.new result (extracted word start width is_signed)
+    }
+    ensures fine {
+        AreFine b.old
+        → IsSide b.old false word × IsPart start width
+        → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let (word, start) = innermost(b, word, start, width);
+    take_out(b, word, start, width, is_signed)
+}
+
+/// Where the bytes came from.
+#[inline(always)]
+fn innermost(b: &Builder, mut word: Value, mut start: u8, width: u8) -> (Value, u8)
+    requires exist { IsIndexed b.now × ValueExists b.now word }
+    requires part { start < 8 }
+    ensures meaning { Has b.now word → IsInside b.now word start width result.0 result.1 }
+    ensures fine {
+        AreFine b.now
+        → IsSide b.now false word × IsPart start width
+        → IsSide b.now false result.0 × IsPart result.1 width
+    }
+    ensures exists { ValueExists b.now result.0 }
+    ensures part { result.1 < 8 }
+{
+    for _ in 0..16 {
+        let Some(inner) = further_in(b, word, start, width) else {
+            break;
+        };
+        (word, start) = inner;
+    }
+    (word, start)
+}
+
+#[inline(always)]
+fn further_in(b: &Builder, word: Value, start: u8, width: u8) -> Option<(Value, u8)>
+    requires { IsIndexed b.now × ValueExists b.now word }
+    ensures meaning {
+        Has b.now word → IfSome result λ it. IsInside b.now word start width it.0 it.1
+    }
+    ensures fine {
+        AreFine b.now
+        → IsSide b.now false word × IsPart start width
+        → IfSome result λ it. IsSide b.now false it.0 × IsPart it.1 width
+    }
+    ensures exists { IfSome result λ it. ValueExists b.now it.0 }
+    ensures part { start < 8 → IfSome result λ it. it.1 < 8 }
+{
+    let whole = b.at(word);
+    let end = start as u32 + width as u32;
+    if whole.kind == Kind::Extend
+        && end <= whole.width as u32
+        && (start > 0 || width < whole.width)
+    {
+        return Some((whole.a, start));
+    } else if moves_parts_down(b, whole)
+        && start as u32 + whole.d / 8 < 8
+        && end + whole.d / 8 <= 8
+    {
+        return Some((whole.a, start + byte(whole.d / 8)));
+    } else if whole.kind != Kind::Insert {
+        return None;
+    }
+
+    let (first, part_start) = (start as u32, whole.x as u32);
+    let part_end = part_start + whole.width as u32;
+    if end <= part_start || part_end <= first {
+        Some((whole.a, start))
+    } else if whole.x <= start && end <= part_end {
+        Some((whole.b, start - whole.x))
+    } else {
+        None
+    }
+}
+
+/// It shifts a word that was put together by whole bytes.
+#[inline(always)]
+fn moves_parts_down(b: &Builder, op: Op) -> bool
+    requires { IsIndexed b.now × ValueExists b.now op.a }
+    ensures { IsTrue result → MovesDown op }
+{
+    op.kind == Kind::Shift
+        && op.x == SHR
+        && op.width == 8
+        && op.b == ANY
+        && op.d % 8 == 0
+        && op.d < 64
+        && b.at(op.a).kind == Kind::Insert
+}
+
+#[inline(always)]
+fn take_out(b: &mut Builder, word: Value, start: u8, width: u8, is_signed: bool) -> Value
+    requires exist { IsIndexed b.old × ValueExists b.old word }
+    requires part { start < 8 }
+    ensures meaning {
+        Has b.old word → Computes b.old b.new result (extracted word start width is_signed)
+    }
+    ensures fine {
+        AreFine b.old
+        → IsSide b.old false word × IsPart start width
+        → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    if word == ANY {
+        return ANY;
+    } else if let Some(x) = fold::bits(b, word) {
+        let part = extended(shifted_down(x, start * 8), width, is_signed);
+        return if part == x {
+            word
+        } else {
+            fold::constant(b, part)
+        };
+    }
+
+    if start == 0 {
+        return widen(b, word, width, is_signed);
+    }
+    let moved = arithmetic::push_shift(b, SHR, 8, word, start * 8);
+    widen(b, moved, width, is_signed)
+}
+
+/// The same as `extend`, but it doesn't look into the word.
+#[inline(always)]
+pub fn widen(b: &mut Builder, word: Value, width: u8, is_signed: bool) -> Value
+    requires { IsIndexed b.old × ValueExists b.old word }
+    ensures meaning {
+        Has b.old word → Computes b.old b.new result (extracted word 0 width is_signed)
+    }
+    ensures fine {
+        AreFine b.old
+        → IsSide b.old false word × (0 < width) × (width ≤ 8)
+        → Makes b.old b.new false result
+    }
+    ensures varies { ¬ (IsConstant b.old word) → ¬ (IsConstant b.new result) }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let source = b.at(word);
+    if needs_no_extending(source, width, is_signed) {
+        return word;
+    }
+    b.push(op(
+        Kind::Extend,
+        width,
+        is_signed as u8,
+        if is_signed { 8 } else { width },
+        word,
+        ANY,
+    ))
+}
+
+#[inline(always)]
+fn needs_no_extending(source: Op, width: u8, is_signed: bool) -> bool
+    ensures if_so { result ≡ true → IsWideAlready source width is_signed }
+    ensures if_not { result ≡ false → width ≤ 8 → is_width width ≡ true }
+    ensures short { result ≡ false → ¬ (width ≡ 8) }
+{
+    if source.class as u32 + is_signed as u32 <= width as u32 {
+        return true;
+    } else if source.kind == Kind::Extend && source.width == width && source.x == is_signed as u8 {
+        return true;
+    } else if width == 8 {
+        return true;
+    }
+    !width.is_power_of_two()
+}
+
+/// `is_top` says that the bytes above the part don't matter.
+pub fn insert(
+    b: &mut Builder,
+    word: Value,
+    start: u8,
+    width: u8,
+    part: Value,
+    is_top: bool,
+) -> Value
+    requires exist { IsIndexed b.old × ValueExists b.old word × ValueExists b.old part }
+    requires part { start + width ≤ 8 }
+    ensures meaning {
+        Has b.old word
+        → Has b.old part
+        → Does b.old b.new result Kind.Insert width start word part (cond is_top 1 0)
+    }
+    ensures fine {
+        AreFine b.old
+        → AreWords b.old word part × IsPart start width
+        → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let is_top = has_nothing_above(b, word, start, width, part, is_top);
+    if part == ANY {
+        return word;
+    } else if start == 0 && is_top {
+        return part;
+    } else if is_top
+        && let Some(source) = origins::of_both(b, word, start, width, part)
+    {
+        return source;
+    }
+
+    if let (Some(x), Some(y)) = (fold::bits(b, word), fold::bits(b, part)) {
+        let kept = bytes_around(start, width, is_top);
+        return fold::constant(b, x & kept | shifted_up(y & mask(width), start * 8));
+    }
+    b.push(Op {
+        d: is_top as u32,
+        ..op(Kind::Insert, width, start, 8, word, part)
+    })
+}
+
+#[inline(always)]
+fn has_nothing_above(
+    b: &Builder,
+    word: Value,
+    start: u8,
+    width: u8,
+    part: Value,
+    is_top: bool,
+) -> bool
+    requires exist { IsIndexed b.now × ValueExists b.now word × ValueExists b.now part }
+    requires part { start + width ≤ 8 }
+    ensures { result ≡ true → IsTop word start width is_top }
+{
+    (is_top || word == ANY || start + width == 8) && !follows_in_memory(b, word, start, part)
+}
+
+/// One load may come to stand for both. It gives zeros above, so the word has to keep its own.
+#[inline(always)]
+fn follows_in_memory(b: &Builder, word: Value, start: u8, part: Value) -> bool
+    requires { IsIndexed b.now × ValueExists b.now word × ValueExists b.now part }
+{
+    let last = b.at(part);
+    if last.kind != Kind::Load || start == 0 {
+        return false;
+    }
+    let below = b.at(word);
+    let (earlier, at) = if below.kind == Kind::Insert && below.d == 0 {
+        (b.at(below.b), below.x)
+    } else {
+        (below, 0)
+    };
+    earlier.kind == Kind::Load
+        && earlier.a == last.a
+        && earlier.b == last.b
+        && earlier.d.wrapping_add(start.wrapping_sub(at) as u32) == last.d
+}
+
+#[inline(always)]
+fn bytes_around(start: u8, width: u8, is_top: bool) -> u64
+    requires { start + width ≤ 8 }
+    ensures { AreAround start width is_top result }
+{
+    if is_top {
+        mask(start)
+    } else {
+        mask(start) | !mask(start + width)
+    }
+}
+
+pub fn to_float(b: &mut Builder, word: Value, width: u8) -> Value
+    requires { IsIndexed b.old × ValueExists b.old word }
+    ensures meaning {
+        Has b.old word
+        → Finds b.old b.new (the_float result) (result_of (ideal Kind.ToFloat width 0 word 0 0))
+          × Finds b.old b.new (the_float result) (the_float word)
+          × Has b.new result
+    }
+    ensures fine {
+        AreFine b.old → IsThere b.old word × IsWide width → Makes b.old b.new true result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let word = low_bytes(b, word, width);
+    let source = b.at(word);
+    if source.kind == Kind::FromFloat && source.width == width {
+        return source.a;
+    } else if word == ANY || source.class == FLOAT {
+        return word;
+    }
+    b.push(op(Kind::ToFloat, width, 0, FLOAT, word, ANY))
+}
+
+#[inline(always)]
+pub fn to_word(b: &mut Builder, value: Value, width: u8) -> Value
+    requires { IsIndexed b.old × ValueExists b.old value }
+    ensures meaning {
+        Has b.old value
+        → Does b.old b.new result Kind.FromFloat width 0 value 0 0
+          × Finds b.old b.new (the_word result) (the_word value)
+    }
+    ensures fine { AreFine b.old → IsStorable b.old width value → Makes b.old b.new false result }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let source = b.at(value);
+    if source.class != FLOAT {
+        return value;
+    } else if source.kind == Kind::ToFloat && source.width == width {
+        return extend(b, source.a, width, false);
+    }
+    b.push(op(Kind::FromFloat, width, 0, width, value, ANY))
+}
+
+pub fn compare(b: &mut Builder, condition: u8, width: u8, left: Value, right: Value) -> Value
+    requires { IsIndexed b.old × ValueExists b.old left × ValueExists b.old right }
+    ensures meaning {
+        Has b.old left
+        → Has b.old right
+        → Does b.old b.new result Kind.Compare width condition left right 0
+    }
+    ensures fine {
+        AreFine b.old
+        → AreCompared b.old condition width left right
+        → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let folded = alike::test_or_answer(b, condition, width, left, right);
+    b.push(ranges::settled(b, folded))
+}
+
+/// A `Compare` or a `Constant`. Words are extended, so the width only says how much need be
+/// compared.
+pub fn test(b: &Builder, condition: u8, width: u8, left: Value, right: Value) -> Op
+    requires { IsIndexed b.now × ValueExists b.now left × ValueExists b.now right }
+    ensures meaning {
+        Has b.now left → Has b.now right → Tests b.now condition width left right result
+    }
+    ensures fine {
+        AreFine b.now → AreCompared b.now condition width left right → IsTest b.now result
+    }
+    ensures kind { ¬ (IsConstant b.now left) → result.kind ≡ Kind.Compare }
+    ensures plain { has_label result.kind ≡ false }
+    ensures exists { MayAdd b.now result }
+{
+    if condition < BELOW {
+        return op(Kind::Compare, width, condition, 1, left, right);
+    }
+    let first = b.at(left);
+    match (fold::bits(b, left), fold::bits(b, right)) {
+        (Some(x), Some(y)) => {
+            let is_signed = condition >= LESS;
+            let answer = holds(
+                condition,
+                extended(x, width, is_signed),
+                extended(y, width, is_signed),
+            );
+            Op {
+                class: 1,
+                ..marker(Kind::Constant, answer as u32, 0)
+            }
+        }
+        (Some(_), None) if b.at(right).class != FLOAT => {
+            op(Kind::Compare, width, mirrored(condition), 1, right, left)
+        }
+        (None, Some(y)) if first.kind == Kind::Compare && is_equality(condition) && y <= 1 => Op {
+            x: or_opposite(first.x, condition, byte(low(y))),
+            class: 1,
+            ..first
+        },
+        (None, Some(y))
+            if first.kind == Kind::Extend
+                && first.x == 0
+                && condition < LESS
+                && y <= mask(first.width) / 2
+                && first.width != 2 => {
+            op(
+                Kind::Compare,
+                first.width.min(width),
+                condition,
+                1,
+                first.a,
+                right,
+            )
+        }
+        (None, Some(y))
+            if first.kind == Kind::Select
+                && is_equality(condition)
+                && width >= 4
+                && let Some(test) = choices::test_for(b, left, y) => {
+            Op {
+                x: condition,
+                class: 1,
+                ..b.at(test)
+            }
+        }
+        (None, None)
+            if first.kind == Kind::Compare
+                && is_equality(condition)
+                && let Some(it) = overflow::signed(b, left, right) => {
+            let overflows = or_opposite(OVERFLOW, condition, 0);
+            op(Kind::Compare, it.width, overflows, 1, it.from, it.by)
+        }
+        _ => op(Kind::Compare, width, condition, 1, left, right),
+    }
+}
+
+/// A word, a width and a number whose equality is that of these, with no counting from a tag.
+pub fn plain_key(b: &Builder, word: Value, width: u8, bits: u64) -> (Value, u8, u64)
+    requires { IsIndexed b.now × ValueExists b.now word }
+    ensures meaning { IsPlainKey b.now word width bits result }
+    ensures exists { ValueExists b.now result.0 }
+{
+    let op = b.at(word);
+    if is_moved(op) {
+        return (op.a, width, bits.wrapping_sub(widened(op.d)));
+    } else if bits > 255 || !keeps_byte(b, op) {
+        return (word, width, bits);
+    }
+    let inner = b.at(op.a);
+    if is_moved(inner) {
+        (inner.a, 1, bits.wrapping_sub(widened(inner.d)) % 256)
+    } else {
+        (word, width, bits)
+    }
+}
+
+#[inline(always)]
+fn is_moved(op: Op) -> bool
+    ensures { IsTrue result → IsMoved op }
+{
+    matches!(op.kind, Kind::Address) && op.b == ANY
+}
+
+#[inline(always)]
+fn keeps_byte(b: &Builder, op: Op) -> bool
+    requires { IsIndexed b.now × ValueExists b.now op.b }
+    ensures { IsTrue result → KeepsByte b.now op }
+{
+    matches!(op.kind, Kind::Alu) && op.x == AND && fold::bits(b, op.b) == Some(255)
+}
+
+/// A test for equality that stays as it is written.
+pub fn equals(b: &mut Builder, width: u8, left: Value, right: Value) -> Value
+    requires { IsIndexed b.old × ValueExists b.old left × ValueExists b.old right }
+    ensures meaning {
+        Has b.old left → Has b.old right → Does b.old b.new result Kind.Compare width 4 left right 0
+    }
+    ensures fine {
+        AreFine b.old → AreCompared b.old 4 width left right → Makes b.old b.new false result
+    }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    b.push(op(Kind::Compare, width, EQUAL, 1, left, right))
+}
+
+#[inline(always)]
+fn is_equality(condition: u8) -> bool
+    ensures { result ≡ true → condition < 16 → (condition ≡ 4) ⊎ (condition ≡ 5) }
+{
+    condition & 14 == EQUAL
+}
+
+/// The condition that holds when a test's answer is equal to the flag, or differs from it.
+#[inline(always)]
+fn or_opposite(tested: u8, equality: u8, flag: u8) -> u8
+    ensures {
+        flag ≤ 1 → (result / 2 ≡ tested / 2) × (result % 2 ≡ (tested + equality + flag + 1) % 2)
+    }
+{
+    tested ^ (equality & 1) ^ flag ^ 1
+}

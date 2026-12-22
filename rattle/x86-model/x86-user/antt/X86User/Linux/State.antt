@@ -1,0 +1,818 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What Linux keeps: frames, address spaces, and the processes that use each.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, divNat, eqBits, eqNat, false, none, ofDiscrete,
+  some, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌∷◌,
+}
+use X86.State.Regs.{UserRegs}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+use X86.Std.Option.{pure, ◌>>=◌}
+use X86User.Abi.Commands.{FileKind}
+use X86User.Abi.Elf.{File}
+use X86User.Abi.Errno.{Errno}
+use X86User.Abi.Signal.{SIG_DFL, SIG_IGN, SS_DISABLE, Signo}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.Attr.{Attrs}
+use X86User.Linux.Interface.{
+  Auxv, ExitStatus, ExitStatus-nextProgram, NextProgram, SigInfo, TimerState,
+}
+use X86User.Linux.Settings.{Settings}
+use X86User.Machine.AddressSpace.{AddressSpace, Buffer, Mapping}
+use X86User.Machine.Interface.{U64}
+
+-- What a futex wait or wake names.
+pub record FutexKey : Type 0 where
+  pub address : U64
+  pub isPrivate : Bool
+  pub mask : Bits 32
+
+-- A lock that inherits priorities, while threads are queued for it.
+pub record PiLock : Type 0 where
+  pub key : FutexKey
+  -- As Linux counts it. It has not taken the lock while it is still waiting. None once it has
+  -- ended.
+  pub owner : Option Nat
+  -- Those that wait, oldest first, and those that are queued but no longer wait.
+  pub waiting : List Nat
+  pub leaving : List Nat
+
+pub record Sigaction : Type 0 where
+  pub handler : U64
+  pub flags : U64
+  pub restorer : U64
+  pub mask : U64
+
+-- What a new program starts with.
+abbrev pub Sigaction-initial : (ignored : Bool) → Sigaction
+Sigaction-initial ignored = record {
+  handler = if ignored then SIG_IGN else SIG_DFL;
+  flags = 0 # 64;
+  restorer = 0 # 64;
+  mask = 0 # 64;
+}
+
+-- A stack for handlers (`sigaltstack`).
+pub record AltStack : Type 0 where
+  pub base : U64
+  pub flags : Bits 32
+  pub size : U64
+
+unfoldable pub AltStack-disabled : AltStack
+AltStack-disabled = record { base = 0 # 64; flags = SS_DISABLE; size = 0 # 64 }
+
+-- What `restart_syscall` does.
+pub data Restart : Type 0 where
+  -- Nothing is claimed.
+  unknown : Restart
+  -- It fails with EINTR, as after `rt_sigreturn`.
+  interrupted : Restart
+  -- It repeats this call, once. The registers must still hold `args`.
+  again : (number : U64) (args : List U64) → Restart
+
+pub data SeccompAction : Type 0 where
+  errno : (code : Errno) → SeccompAction
+  -- SIGSYS, with this error number in its details.
+  trap : (code : Bits 16) → SeccompAction
+  -- The thread ends with the signal as its status.
+  killThread : (signo : Signo) → SeccompAction
+  killProcess : SeccompAction
+  -- Nothing is claimed.
+  other : SeccompAction
+
+instance abbrev pub eqSeccompAction : DecidableEq SeccompAction
+eqSeccompAction = ofDiscrete (hlevel (BitVec.discreteBits, Nat.discreteNat))
+
+-- What happens in place of a call that is turned down before it starts, as by `seccomp`.
+abbrev pub SeccompFilter : Type 0
+SeccompFilter = (number : Nat) (args : List U64) → Option SeccompAction
+
+unfoldable pub SeccompFilter-allowAll : SeccompFilter
+SeccompFilter-allowAll = λ _ _. none
+
+-- What Linux keeps for a thread, starting with its index in the model and its number in the
+-- kernel.
+pub record KernelTask : Type 0 where
+  pub thread : Nat
+  pub tid : U64
+  -- The word that gets its number before it first runs.
+  pub setChildTid : Option U64
+  -- The word to clear when the thread ends, or zero.
+  pub clearChildTid : U64
+  -- The head of the list of robust locks, or zero.
+  pub robustList : U64
+  -- The area for restartable sequences, or zero.
+  pub rseq : U64
+  -- The length and signature given with `rseq`.
+  pub rseqLen : Bits 32
+  pub rseqSig : Bits 32
+  -- What a long area held when Linux last updated it.
+  pub rseqBytes : List Byte
+  -- Sets of signals: those held back, and those that `sigtimedwait` is waiting for.
+  pub blocked : U64
+  pub sigwaitSet : U64
+  -- The set to block again after a call that waits under another.
+  pub savedMask : Option U64
+  pub altStack : AltStack
+  -- It has tried to use AMX tile data, with permission.
+  pub hasTiles : Bool
+  -- It was woken or its mask changed, so it acts as if a signal were due until it has looked.
+  pub sigpending : Bool
+  -- A call that waits under another mask let a signal in or changed the mask back, so
+  -- `deliverOrLeave` delivers.
+  pub recounted : Bool
+  -- It has looked for signals since it started.
+  pub settled : Bool
+  -- With other threads about, it has made a call that the end of the process may cut or wait for.
+  -- Only `execve` clears this.
+  pub exposed : Bool
+  pub restartBlock : Restart
+  -- How often in a row a `boundedChance` may still come, by call.
+  pub retries : List (Sysno × Nat)
+  pub attrs : Attrs
+  pub seccomp : SeccompFilter
+  -- The threads that added to it since the program or process started, oldest first.
+  pub filterAdders : List Nat
+
+unfoldable pub KernelTask-new : (thread : Nat) (tid clearChildTid blocked : U64) → KernelTask
+KernelTask-new thread tid clearChildTid blocked = record {
+  thread = thread;
+  tid = tid;
+  setChildTid = none;
+  clearChildTid = clearChildTid;
+  robustList = 0 # 64;
+  rseq = 0 # 64;
+  rseqLen = 0 # 32;
+  rseqSig = 0 # 32;
+  rseqBytes = [];
+  blocked = blocked;
+  sigwaitSet = 0 # 64;
+  savedMask = none;
+  altStack = AltStack-disabled;
+  hasTiles = false;
+  sigpending = false;
+  recounted = false;
+  settled = false;
+  exposed = false;
+  restartBlock = unknown;
+  retries = [];
+  attrs = [];
+  seccomp = SeccompFilter-allowAll;
+  filterAdders = [];
+}
+
+-- Bytes at an address that stand for registers.
+pub record SavedRegs : Type 0 where
+  pub address : U64
+  pub bytes : List Byte
+  pub regs : UserRegs
+
+-- ## Descriptors
+
+-- What is known of an open descriptor. `access` is as `accessOf` gives it.
+pub record FdInfo : Type 0 where
+  pub kind : Option FileKind
+  pub access : Option Nat
+  pub cloexec : Option Bool
+
+unfoldable pub FdInfo-unknown : FdInfo
+FdInfo-unknown = record { kind = none; access = none; cloexec = none }
+
+abbrev pub NewFds : Type 0
+NewFds = List (Nat × FdInfo)
+
+-- What is known of the file and mark at each number.
+pub record FdFiles : Type 0 where
+  -- It holds while the number is live and `steady`.
+  pub info : Table Nat FdInfo
+  -- How many calls have given or marked the number.
+  pub gives : Table Nat Nat
+  pub marks : Table Nat Nat
+  -- No number from here on is live.
+  pub top : Nat
+
+unfoldable pub FdFiles-of : (info : Table Nat FdInfo) (top : Nat) → FdFiles
+FdFiles-of info top = record {
+  info = info;
+  gives = Table.const 0;
+  marks = Table.const 0;
+  top = top;
+}
+
+-- `live` is open unless a call under way closes it, `free` unused unless one holds it.
+pub data FdState : Type 0 where
+  live : FdState
+  free : FdState
+  unknown : FdState
+
+instance abbrev pub eqFdState : DecidableEq FdState
+eqFdState = ofDiscrete hlevel
+
+abbrev pub FdSlots : Type 0
+FdSlots = Table Nat FdState
+
+-- What a call does. New numbers come as the result (`returns`) or in a buffer (`fills`). `clone`
+-- `copies` until its reply, and then has the slots of the child.
+pub data FdWork : Type 0 where
+  returns : FdWork
+  fills : FdWork
+  copies : FdWork
+  replaces : (number : Nat) → FdWork
+  closes : (first count : Nat) → FdWork
+  -- It changes what `execve` closes.
+  marks : (first count : Nat) → FdWork
+  copied : (child : FdSlots) → FdWork
+
+-- A call between its request and its reply.
+pub record FdCall : Type 0 where
+  pub thread : Nat
+  pub work : FdWork
+  -- How many numbers it may have taken that do not show yet.
+  pub holds : Nat
+  -- The most that other calls may have held at one time since the request.
+  pub othersHeld : Nat
+  -- The slots at the request, but free ones used since are unknown, and a copy loses more
+  -- (`doubt`). A call that closes starts from all free.
+  pub seen : FdSlots
+  -- How often others may have closed or replaced what it installed there.
+  pub overtaken : Table Nat Nat
+
+pub record FdTable : Type 0 where
+  pub slots : FdSlots
+  pub calls : List FdCall
+  -- Live numbers given again beside a close, oldest first, each with the threads that were closing
+  -- it.
+  pub reused : List (Nat × List Nat)
+  pub files : FdFiles
+
+unfoldable pub FdTable-of : (slots : FdSlots) (files : FdFiles) → FdTable
+FdTable-of slots files = record { slots = slots; calls = []; reused = []; files = files }
+
+-- A read under way, perhaps of a `signalfd`, with the table at its start and the signals taken.
+pub record Reading : Type 0 where
+  pub thread : Nat
+  pub fd : Nat
+  pub table : Option FdTable
+  -- How many records fit, if the reply shows them.
+  pub room : Option Nat
+  pub taken : List SigInfo
+
+-- Calls that change something: how many began, and got a reply.
+pub record CallCount : Type 0 where
+  pub begun : Nat
+  pub done : Nat
+
+unfoldable pub CallCount-none : CallCount
+CallCount-none = record { begun = 0; done = 0 }
+
+unfoldable pub CallCount-begin : (c : CallCount) (n : Nat) → CallCount
+CallCount-begin c n = record c { begun = c.begun + n }
+
+unfoldable pub CallCount-finish : (c : CallCount) (n : Nat) → CallCount
+CallCount-finish c n = record c { done = c.done + n }
+
+-- None was under way, and only `own` calls have begun since.
+unfoldable pub CallCount-calmUntil : (c later : CallCount) (own : Nat) → Bool
+CallCount-calmUntil c later own = c.begun == c.done && later.begun == c.begun + own
+
+-- An entry of an `epoll` list. If known, `turn` is the `gives` of the number when it was added, and
+-- `file` an index in `OpenFiles.files`. A wait under way may still report one that is `gone`.
+pub record Watch : Type 0 where
+  pub number : Nat
+  pub turn : Option Nat
+  pub file : Option Nat
+  pub events : Nat
+  pub «data» : Nat
+  -- The thread whose call is adding it.
+  pub adder : Option Nat
+  pub gone : Bool
+
+instance abbrev pub eqWatch : DecidableEq Watch
+eqWatch = ofDiscrete (hlevel Nat.discreteNat)
+
+-- What is followed by kind: nothing, the offset of a `memfd`, the count of an `eventfd`, or an
+-- `epoll` list.
+pub data FileBody : Type 0 where
+  stream : FileBody
+  offset : (position : Option Nat) → FileBody
+  count : (value : Option Nat) (semaphore : Bool) → FileBody
+  -- With the calls that change the entries for a number, and those that wait.
+  watches : (list : List Watch) (changes : Table Nat CallCount) (waits : CallCount) → FileBody
+
+-- What descriptors share after `dup`.
+pub record OpenFile : Type 0 where
+  -- The flags that `F_SETFL` sets.
+  pub flags : Option Nat
+  pub body : FileBody
+  -- Calls that set the flags, and those that may change the offset or count.
+  pub flagSets : CallCount
+  pub moves : CallCount
+  -- It may outlive its first number.
+  pub copied : Bool
+  -- Others may hold it, so nothing of it is sure.
+  pub shared : Bool
+
+pub record OpenFiles : Type 0 where
+  -- The index of the file last put at a number, if the process made or opened it.
+  pub names : Table Nat (Option Nat)
+  -- By index. None once it is surely closed, or lost.
+  pub files : Table Nat (Option OpenFile)
+  -- The next index.
+  pub made : Nat
+  -- How often all files were lost: others may have got them, or calls raced on a number.
+  pub losses : Nat
+  -- Threads with the numbers that their calls look up.
+  pub users : List (Nat × Nat)
+
+unfoldable pub OpenFiles-empty : OpenFiles
+OpenFiles-empty = record {
+  names = Table.const none;
+  files = Table.const none;
+  made = 0;
+  losses = 0;
+  users = [];
+}
+
+unfoldable pub OpenFiles-lose : (o : OpenFiles) → OpenFiles
+OpenFiles-lose o = record o { files = Table.const none; losses = o.losses + 1 }
+
+-- ## Pages
+
+-- Consecutive page numbers.
+pub record PageRange : Type 0 where
+  pub first : Nat
+  pub count : Nat
+
+-- Consecutive frame numbers.
+abbrev pub FrameRange : Type 0
+FrameRange = PageRange
+
+-- Pages that were mapped to a file from its page `offset` on, which was read into the frames from
+-- `frame` on.
+pub record FileMap : Type 0 where
+  pub number : Nat
+  pub file : U64
+  pub pages : PageRange
+  pub offset : Nat
+  pub frame : Nat
+  pub shared : Bool
+  -- It was made by `shmat`.
+  pub segment : Bool
+  -- No page was ever writable, nor, if it is private, covered by a writable shared mapping.
+  pub neverWritable : Bool
+
+-- A page that is not `normal` is not promised, whatever its rights. The states say for how long.
+-- `unpromised`, `lingers` and `pageFault` say what an access finds.
+pub data PageState : Type 0 where
+  normal : PageState
+  -- While a call maps it, or reads it again.
+  inTransition : PageState
+  -- While a call discards it. The old frame lingers.
+  discarding : (old : Nat) → PageState
+  -- While a call installs a guard. If the call starts again, it is `lost`.
+  guarding : PageState
+  -- While a call removes a guard.
+  unguarding : PageState
+  -- Until it is written or dropped. Loads may find its bytes.
+  lazyFree : PageState
+  -- Until the guard is removed.
+  guard : PageState
+  -- Until a call or an act gives it another state.
+  lost : PageState
+  -- Until its file grows. A copy is then `lost`.
+  pastEnd : PageState
+  -- For all but the vDSO, since Linux may clear it at any time.
+  droppable : PageState
+
+instance abbrev pub eqPageState : DecidableEq PageState
+eqPageState = ofDiscrete (hlevel Nat.discreteNat)
+
+pub record UserPage : Type 0 where
+  pub frame : Nat
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+  pub state : PageState
+
+unfoldable pub UserPage-lingers : (m : UserPage) → Option Nat
+UserPage-lingers m = elim m.state [
+  | lazyFree ↦ if m.readable && ! m.executable then some m.frame else none
+  | discarding old ↦ if m.readable then some old else none
+  | _ ↦ none
+]
+
+unfoldable pub UserPage-promised : (m : UserPage) → Mapping
+UserPage-promised m =
+    let usable = m.state == normal in
+    record {
+      frame = m.frame;
+      readable = usable && m.readable;
+      writable = usable && m.writable;
+      executable = usable && m.executable;
+      lingers = UserPage-lingers m;
+    }
+
+-- By page number.
+abbrev pub PageMap : Type 0
+PageMap = Table Nat (Option UserPage)
+
+abbrev pub PageMap-space : (pages : PageMap) → AddressSpace
+PageMap-space pages =
+    Table.ofFn λ page. Option.map (λ x. UserPage-promised x) (Table.get pages page)
+
+-- ## Address spaces
+
+pub record SyscallArgs : Type 0 where
+  pub call : Sysno
+  pub args : List U64
+
+-- What the allocator is asked.
+pub data AllocRequest : Type 0 where
+  -- Map `new`, or as many pages elsewhere in `room` if there is one. The pages `moved` are
+  -- carried over, and those `removed` are unmapped.
+  map :
+      (cause : SyscallArgs) (moved removed new : PageRange) (room : Option PageRange) → AllocRequest
+  unmap : (cause : SyscallArgs) (pages : PageRange) → AllocRequest
+  -- Change or inspect mapped pages.
+  modify : (cause : SyscallArgs) (pages : PageRange) → AllocRequest
+  -- Extend the main stack.
+  growStack : (gained : PageRange) → AllocRequest
+  -- Back the pages that were never used.
+  faultIn : (used : PageRange) → AllocRequest
+  -- Start a thread or process, as the flags of `clone` say.
+  thread : (cause : SyscallArgs) (flags : U64) → AllocRequest
+
+-- A child lacks the page, or finds zeros in it.
+pub record ForkAdvice : Type 0 where
+  pub dontFork : Bool
+  pub wipeOnFork : Bool
+
+-- The stack of the main thread, which grows on demand (`Linux/Mm/Stack`).
+pub record MainStack : Type 0 where
+  -- Its lowest page, unless a call removed that. It has none below.
+  pub low : Nat
+  -- The first page above it.
+  pub top : Nat
+  -- The lowest page at which a call may have split it.
+  pub seam : Nat
+  -- Frames set aside for pages that it gains, the newest first, or given to discarded pages.
+  pub frames : List FrameRange
+  -- Linux looks for room down from the first of these pages, then up from the second.
+  pub mmapBase : Nat
+  pub legacyBase : Nat
+  -- The soft limit (`RLIMIT_STACK`), in bytes.
+  pub limit : U64
+
+-- It is surely one mapping.
+unfoldable pub MainStack-whole : (s : MainStack) → Bool
+MainStack-whole s = s.top ≤ᵇ s.seam
+
+unfoldable pub MainStack-limitPages : (s : MainStack) → Nat
+MainStack-limitPages s = Bits.toNat s.limit / pageBytes
+
+-- The library that Linux maps into a process.
+pub record Vdso : Type 0 where
+  -- Less than `KERNEL_IMAGE_SIZE`.
+  pub size : Bits 30
+  pub byte : Nat → Byte
+  -- The offsets of the functions that may be called, with the calls they stand for.
+  pub entries : List (Nat × Sysno)
+  -- It may lie above the stack, as before Linux 6.9.
+  pub aboveStack : Bool
+
+unfoldable pub Vdso-image : (v : Vdso) → File
+Vdso-image v = record { size = Bits.toNat v.size; byte = v.byte }
+
+-- What Linux keeps of its `Host`.
+pub record Boot : Type 0 where
+  pub settings : Settings
+  pub open settings use *
+  pub la57 : Bool
+  pub vdsoFile : Option Vdso
+  -- The components that XSAVE stores, or zero if it is off.
+  pub xfeatures : U64
+  pub fsgsbase : Bool
+
+-- What all address spaces share.
+pub record Frames : Type 0 where
+  -- Frames from here on are unused and hold zeros.
+  pub nextFrame : Nat
+  -- The frames shared with files.
+  pub shared : Table Nat Bool
+  -- The shared mappings that added a page of a file that is still mapped, newest first.
+  pub pageCache : List FileMap
+  -- Frames used since the start, if the allocator is `demandPaged`.
+  pub touched : Table Nat Bool
+
+-- The mappings of one address space, on its host.
+pub record Vm : Type 0 where
+  pub pages : PageMap
+  -- Where `mremap` may have left pages that `pages` does not show. No range is ever dropped.
+  pub maybeMapped : List PageRange
+  -- Among these is each page below the main stack that `endsRun`.
+  pub runEnds : List Nat
+  -- Threads in calls that map or unmap pages, and where free pages may be in use meanwhile.
+  pub remapping : List (U64 × PageRange)
+  -- Parts of buffers that calls under way expect to fault.
+  pub expectedFaults : List (U64 × Buffer)
+  -- Freed pages that calls under way may fill.
+  pub borrowed : Table Nat Bool
+  -- `MADV_FREE` was used.
+  pub hasFreed : Bool
+  -- Pages on which processors allow no more than their rights.
+  pub rightsExact : Table Nat Bool
+  pub forkAdvice : Table Nat ForkAdvice
+  -- The frames that were loaded.
+  pub initialFrames : FrameRange
+  -- For each loaded segment, its last pages with no file behind them, if any.
+  pub bss : List PageRange
+  -- Frames that may have come from a file, are loaded, stack, droppable or sealed, or were gained
+  -- when such pages grew.
+  pub immovable : List FrameRange
+  -- The pages that `mseal` has sealed.
+  pub sealed : Table Nat Bool
+  -- Pages that may be locked, as by `mlock`.
+  pub locked : Table Nat Bool
+  -- New mappings are locked (`MCL_FUTURE`).
+  pub locksNew : Bool
+  -- The mappings of files that the world has not let go of, newest first.
+  pub files : List FileMap
+  -- The number of the next mapping of a file.
+  pub nextMapping : Nat
+  -- At each page, the number of the last file mapping put there.
+  pub lastMapping : Table Nat Nat
+  pub startBrk : Nat
+  pub brk : Nat
+  pub stack : MainStack
+  pub savedAuxv : Auxv
+  -- Threads that wait on futexes, oldest first.
+  pub futexQueue : List (Nat × FutexKey)
+  -- Those among them that wait on several words.
+  pub waitingOnMany : List Nat
+  pub piLocks : List PiLock
+  -- The kinds of `membarrier` that are registered.
+  pub barriers : List Nat
+  -- How many pages are `mappedSinceExec` or were ever gained by the stack, and how many are
+  -- `isResident`.
+  pub mapped : Nat
+  pub resident : Nat
+  -- Requests to the allocator with the pages they got, and `noteChange`, newest first.
+  pub allocHistory : List (AllocRequest × Option PageRange)
+  pub boot : Boot
+
+-- Memory, as one address space sees it.
+pub record MmState : Type 0 where
+  pub frames : Frames
+  pub open frames use *
+  pub vm : Vm
+  pub open vm use *
+
+-- ## Processes
+
+-- What the threads share about signals.
+pub record Signals : Type 0 where
+  pub actions : Table Signo Sigaction
+  -- Oldest first.
+  pub pending : List SigInfo
+  -- POSIX timers, by number.
+  pub timers : Table (Bits 32) TimerState
+  -- Threads that may have been woken for a signal that is gone, so a wait may end for nothing and
+  -- they may leave signals to other threads.
+  pub spuriouslyWoken : List Nat
+  -- A signal for the process for which only the thread that it names was woken.
+  pub picked : Option SigInfo
+  -- Signals for the process, with threads that were woken for them.
+  pub wokenFor : List (Signo × Nat)
+  -- Threads that have joined a stop, or taken a signal to start one. CONT empties the list.
+  pub halting : List Nat
+  pub stopped : Bool
+  -- Default actions spare process 1 of a PID namespace, until it faults without a handler.
+  pub unkillable : Bool
+  -- The size of the XSAVE area in the frame of a handler.
+  pub xsaveSize : Nat
+  -- The XSAVE areas stored in frames of handlers.
+  pub savedXsave : List SavedRegs
+
+-- The process and its threads.
+pub record ThreadGroup : Type 0 where
+  pub pid : U64
+  -- It is the first process.
+  pub isRoot : Bool
+  -- All its threads. Those that are letting go of memory have left `tasks`.
+  pub threads : List Nat
+  pub tasks : List KernelTask
+  -- Those that have left and may still own locks.
+  pub ending : List KernelTask
+  -- The numbers of new threads that may not run yet.
+  pub unborn : List U64
+  -- The numbers of threads that have ended, with their last masks if these are known.
+  pub lastMasks : List (U64 × Option U64)
+  -- The sizes of their alternate signal stacks.
+  pub lastStacks : List U64
+  -- How the process ends, once it is `dying`.
+  pub groupExit : Option ExitStatus
+  -- Threads that are adding a filter, and whether it is for all.
+  pub addingFilter : List (Nat × Bool)
+  -- With permission to use AMX tile data, the size that a new alternate stack must exceed.
+  pub tileGrant : Option U64
+  -- It got the address space by `vfork`.
+  pub inVfork : Bool
+  -- The number of the thread that made it, which waits for it after `vfork`.
+  pub madeBy : U64
+  -- The thread with which it began. This names it, as numbers are given again.
+  pub firstThread : Nat
+  -- The `firstThread` of the parent that it got, if that was in the model.
+  pub parent : Option Nat
+  -- The flags of each `unshare` and `setns` so far, even in its ancestors and earlier programs.
+  pub unshared : U64
+  -- The waiters that its futex calls serve first, in this order.
+  pub wakeFirst : List Nat
+  -- A private word at `clearChildTid` is cleared even in a `dying` process.
+  pub endsLate : Bool
+  -- None while another process may share the table.
+  pub fds : Option FdTable
+  pub openFiles : OpenFiles
+  -- As in `Launch`, until `forgetFds`.
+  pub lowestFds : Bool
+  -- The soft limit on new descriptors (`RLIMIT_NOFILE`), if it is known.
+  pub fdLimit : Option Nat
+  -- As in `Launch`.
+  pub refusals : List Errno
+  -- The attributes of threads are followed.
+  pub keepsIds : Bool
+  pub readings : List Reading
+
+-- Every thread has been told to end, except one whose `execve` is replacing the program.
+abbrev pub ThreadGroup-dying : (g : ThreadGroup) → Bool
+ThreadGroup-dying g = Option.isSome g.groupExit
+
+-- Where the vDSO is, and the calls to it.
+pub record VdsoMap : Type 0 where
+  -- The pages of the vDSO and its data.
+  pub vdso : PageRange
+  -- The addresses of its functions, with the calls they stand for.
+  pub vdsoEntries : List (U64 × Sysno)
+  -- Calls that a signal stopped.
+  pub interruptedVdso : List SavedRegs
+  -- The places in frames of the seeds of `getrandom`, with the addresses of those in use.
+  pub seeds : List (Nat × Option Nat)
+
+pub record ProcessState : Type 0 where
+  pub signals : Signals
+  pub open signals use *
+  pub group : ThreadGroup
+  pub open group use *
+
+-- An address space, and the processes that use it. `vfork` adds a user.
+pub record Space : Type 0 where
+  pub vm : Vm
+  pub vdsoMap : VdsoMap
+  pub users : List ProcessState
+
+-- A child that a process in the model made, and whose end sends SIGCHLD.
+pub record KnownChild : Type 0 where
+  pub parent : U64
+  pub pid : U64
+  -- The value of `births` when it had become visible.
+  pub born : Option Nat
+  pub inModel : Bool
+  -- How it left the model, if it has.
+  pub status : Option ExitStatus
+
+-- Children that Linux keeps for their parents, unless a wait under way has collected them.
+pub record Family : Type 0 where
+  pub children : List KnownChild
+  -- How many children have become visible.
+  pub births : Nat
+  -- Threads whose last wait has no reply, or only a refusal.
+  pub waiters : List Nat
+
+unfoldable pub Family-empty : Family
+Family-empty = record { children = []; births = 0; waiters = [] }
+
+-- The whole state, arranged around the current process and its address space.
+pub record State : Type 0 where
+  pub mm : MmState
+  pub open mm use *
+  pub vdsoMap : VdsoMap
+  pub open vdsoMap use *
+  pub current : ProcessState
+  pub open current use *
+  -- The other users of the address space.
+  pub sharers : List ProcessState
+  pub otherSpaces : List Space
+  -- How the first process ended, once it has.
+  pub rootStatus : Option ExitStatus
+  pub family : Family
+
+-- What stays in the model. The rest is part of the world. A child of `vfork` stays at least until
+-- it gives the address space back.
+pub record Scope : Type 0 where
+  -- Children of `fork`, by the registers with which they start.
+  pub children : UserRegs → Bool
+  -- Programs that `execve` starts.
+  pub programs : NextProgram → Bool
+
+unfoldable pub Scope-alone : Scope
+Scope-alone = record { children = λ _. false; programs = λ _. false }
+
+-- ## The current process
+
+abbrev pub space : (x : State) → AddressSpace
+space x = PageMap-space x.pages
+
+unfoldable pub onMm : (f : MmState → MmState) (x : State) → State
+onMm f x = record x { mm = f x.mm }
+
+unfoldable pub task : (x : State) (i : Nat) → KernelTask
+task x i =
+    Option.getD (List.find? (λ t. t.thread == i) x.tasks)
+      (KernelTask-new i (0 # 64) (0 # 64) (0 # 64))
+
+unfoldable pub updateTask : (i : Nat) (f : KernelTask → KernelTask) (x : State) → State
+updateTask i f x = record x { tasks = List.map (λ t. if t.thread == i then f t else t) x.tasks }
+
+-- The users of the space: its threads, and those of the sharers that are not dying.
+unfoldable pub mmUsers : (x : State) → List Nat
+mmUsers x =
+    List.map (λ t. t.thread)
+      (x.tasks
+        ++ List.flatMap (λ y. y.tasks) (List.filter (λ y. ! ThreadGroup-dying y.group) x.sharers))
+
+-- All threads of the processes in the space, with those that are ending.
+unfoldable pub spaceThreads : (x : State) → List Nat
+spaceThreads x = List.flatMap (λ y. y.threads) (x.current ∷ x.sharers)
+
+unfoldable pub singleThreaded : (x : State) → Bool
+singleThreaded x = List.length x.tasks == 1 && List.isEmpty x.sharers
+
+-- The first status stays, but a process can still be killed on its way to another program.
+unfoldable pub setGroupExit : (status : ExitStatus) (x : State) → State
+setGroupExit status x = record x {
+  groupExit =
+      Option.or (Option.filter (λ y. Option.isNone (ExitStatus-nextProgram y)) x.groupExit)
+        (some status);
+}
+
+-- ## All processes
+
+unfoldable pub alone : (x : State) → Bool
+alone x = List.isEmpty x.sharers && List.isEmpty x.otherSpaces
+
+unfoldable pub spaces : (x : State) → List Space
+spaces x = record { vm = x.vm; vdsoMap = x.vdsoMap; users = x.current ∷ x.sharers } ∷ x.otherSpaces
+
+unfoldable pub processes : (x : State) → List ProcessState
+processes x = List.flatMap (λ y. y.users) (spaces x)
+
+-- What is left without the current process.
+unfoldable pub spacesLeft : (x : State) → List Space
+spacesLeft x =
+    if List.isEmpty x.sharers
+    then x.otherSpaces
+    else record { vm = x.vm; vdsoMap = x.vdsoMap; users = x.sharers } ∷ x.otherSpaces
+
+-- The state with these spaces, in which the first process that passes the test is current.
+unfoldable pub focus : (x : State) (spaces : List Space) (test : ProcessState → Bool) → Option State
+focus x spaces test = do
+  space ← List.find? (λ y. List.any y.users test) spaces
+  user ← List.find? test space.users
+  pure (record x {
+    vm = space.vm;
+    vdsoMap = space.vdsoMap;
+    current = user;
+    sharers = List.eraseP test space.users;
+    otherSpaces = List.eraseP (λ y. List.any y.users test) spaces;
+  })
+
+-- Change the process that passes the test, if there is one. It becomes current.
+unfoldable pub onProcess : (test : ProcessState → Bool) (f : State → State) (x : State) → State
+onProcess test f x = Option.getD (Option.map f (focus x (spaces x) test)) x
+
+unfoldable pub onProcessOf : (i : Nat) → (State → State) → State → State
+onProcessOf i = onProcess λ y. List.contains y.threads i
+
+abbrev pub onPid : (id : U64) → (State → State) → State → State
+onPid id = onProcess λ y. y.pid == id
+
+-- The process of thread `i` becomes the current one.
+unfoldable pub switchTo : (i : Nat) → State → State
+switchTo i = onProcessOf i λ x. x
+
+-- Change the mappings of every space, but not the frames.
+unfoldable pub onEachVm : (f : MmState → MmState) (x : State) → State
+onEachVm f x = record x {
+  vm = (f x.mm).vm;
+  otherSpaces =
+      List.map (λ (y : Space). record y { vm = (f (record { frames = x.frames; vm = y.vm })).vm })
+        x.otherSpaces;
+}

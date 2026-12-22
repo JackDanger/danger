@@ -1,0 +1,231 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The layouts that have no fields: scalars and `maybe_uninit`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Bytes use
+    Bytes, byte_provenance, from_list, number_bytes, read_digits, read_provenance, same_provenance,
+    to_list
+from RattleLanguage.Floats use float_size, is_pattern, some_nan
+from RattleLanguage.Layout use Layout, scalar_layout
+from RattleLanguage.Layout.Scalars use
+    bool_layout, float_layout, int_layout, is_byte, maybe_nan_layout, maybe_uninit_layout,
+    pattern_bytes, pointer_layout, unit_layout
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Options use all, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, Ty, non_null, raw_pointer, u8
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use Concrete, compare_concrete, same_type
+from RattleLanguage.Value use
+    Byte, Provenance, Value, bool, eqb_Format, eqb_IntTy, fits, from_bits, has_nan, maybe_nan,
+    no_provenance, ptr, to_bits, uninit, width
+from RattleLemmas.Proofs.Tests use cond_of_true
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Encodings.Digits use
+    HasDigits, StandFor, digits_of_read, digits_stand, same_digits
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub data IsLeaf : Layout → Type 0 where
+  unit_leaf : IsLeaf unit_layout
+  bool_leaf : IsLeaf (bool_layout x86_64)
+  int_leaf : (ty : IntTy) → IsLeaf (int_layout x86_64 ty)
+  float_leaf : (format : Format) → IsLeaf (float_layout x86_64 format)
+  maybe_nan_leaf : (format : Format) → IsLeaf (maybe_nan_layout x86_64 format)
+  pointer_leaf : (lowest : ℕ) → IsLeaf (pointer_layout x86_64 lowest)
+  uninit_leaf : (ty : Concrete) (inner : Layout) → IsLeaf (maybe_uninit_layout ty inner)
+
+pub from_some : {A : Type 0} (P : A → Type 0) {a b : A} → some a ≡ some b → P a → P b
+from_some P {a} same = subst (λ (found : Option _). P (elim found [ some it ↦ it | none ↦ a ])) same
+
+pub scalar_is_leaf :
+    (ty : Ty) (layout : Layout) → scalar_layout x86_64 ty ≡ some layout → IsLeaf layout
+scalar_is_leaf Ty.unit _ found = from_some IsLeaf found unit_leaf
+scalar_is_leaf Ty.bool _ found = from_some IsLeaf found bool_leaf
+scalar_is_leaf (Ty.int ty) _ found = from_some IsLeaf found (int_leaf ty)
+scalar_is_leaf (Ty.float format) _ found = from_some IsLeaf found (float_leaf format)
+scalar_is_leaf (Ty.maybe_nan format) _ found = from_some IsLeaf found (maybe_nan_leaf format)
+scalar_is_leaf raw_pointer _ found = from_some IsLeaf found (pointer_leaf 0)
+scalar_is_leaf non_null _ found = from_some IsLeaf found (pointer_leaf 1)
+scalar_is_leaf _ _ found = absurd (cc only found)
+
+pub is_own_type : (ty : Concrete) → same_type ty ty ≡ true
+is_own_type ty =
+    elim (compare_concrete ty ty)
+      as (λ found. ◌≡◌ {A = Bool} (elim found [ yes _ ↦ true | no _ ↦ false ]) true) [
+        | yes _ ↦ refl
+        | no differs ↦ absurd (differs refl)
+      ]
+
+is_own_format : (format : Format) → eqb_Format format format ≡ true
+is_own_format binary32 = refl
+is_own_format binary64 = refl
+
+byte_width : (ty : IntTy) → 256 ^ (width ty / 8) ≡ 2 ^ width ty
+byte_width u8 = refl
+byte_width _ = refl
+
+pub leaf_ignores_nans : (layout : Layout) (nans others : ℕ) (value : Value)
+    → IsLeaf layout
+    → has_nan value ≡ false
+    → layout.encode nans value ≡ layout.encode others value
+leaf_ignores_nans _ nans others value (maybe_nan_leaf format) = by_value value
+  where
+    by_value : (it : Value)
+        → has_nan it ≡ false
+        → (maybe_nan_layout x86_64 format).encode nans it
+          ≡ (maybe_nan_layout x86_64 format).encode others it
+    by_value (maybe_nan _ none) has_none = absurd (cc only has_none)
+    by_value _ _ = refl
+leaf_ignores_nans _ _ _ _ _ = λ _. refl
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+  -- The value encodes as these bytes, if its NaNs take their bits from them.
+  abbrev pub EncodesAs : Layout → Value → (actual : ℕ → ℕ) → Type 0
+  EncodesAs layout value actual =
+      (nans : ℕ)
+      → HasDigits layout.size nans actual
+      → (bytes : Bytes) × (layout.encode nans value ≡ some bytes)
+        × ((i : ℕ) → i < layout.size → Encodes Describes memory (bytes i) (actual i))
+
+  public_byte : (it : Byte) (actual : ℕ) (keeps : Bool)
+      → Encodes Describes memory it actual
+      → IsPublic Describes memory (cond keeps (byte_provenance it) no_provenance)
+  public_byte _ _ false _ = tt
+  public_byte uninit _ true _ = tt
+  public_byte (Byte.byte _ _) _ true stands = stands.1
+
+  small_byte : (it : Byte) (actual : ℕ)
+      → Encodes Describes memory it actual × actual < 256
+      → is_byte it ≡ true
+  small_byte uninit _ _ = refl
+  small_byte (Byte.byte n _) actual (stands, is_small) = grind_qf only (stands.0, is_small)
+
+  listed_bytes : (size : ℕ) (bytes : Bytes)
+      → ((i : ℕ) → i < size → is_byte (bytes i) ≡ true)
+      → (length (to_list size bytes) ≡ size)
+        × (all is_byte (to_list size bytes) ≡ true)
+        × ((i : ℕ) → i < size → from_list (to_list size bytes) i ≡ bytes i)
+  listed_bytes zero _ _ = (refl, refl, λ i is_early. absurd (omega only is_early))
+  listed_bytes (suc size) bytes are_bytes =
+      let (has_length, later_are_bytes, later) =
+        listed_bytes size (λ i. bytes (suc i))
+          λ i is_early. are_bytes (suc i) (omega only is_early) in
+      (omega only has_length, grind_qf only (are_bytes 0 (omega only), later_are_bytes),
+        elim [ zero ↦ λ _. refl | suc i ↦ λ is_early. later i (omega only is_early) ])
+
+  pattern_encodes : (format : Format) (bits : ℕ)
+      → bits < 256 ^ float_size format
+      → pattern_bytes x86_64 format bits
+        ≡ some (number_bytes little_endian (float_size format) bits no_provenance)
+  pattern_encodes format bits is_small =
+      cond_of_true (is_pattern format bits) _ _ (grind_qf only is_small)
+
+  maybe_nan_encodes : (format : Format) (bits nans : ℕ) (answer : Bool)
+      → nan_bits format bits ≡ answer
+      → nans % 256 ^ float_size format ≡ bits
+      → (maybe_nan_layout x86_64 format).encode nans (maybe_nan format (only_if (not answer) bits))
+        ≡ pattern_bytes x86_64 format bits
+  maybe_nan_encodes format bits nans false is_number _ =
+      cond_of_true (eqb_Format format format) _ _ (is_own_format format)
+      ∙ ap (λ it. cond it none (pattern_bytes x86_64 format bits)) is_number
+  maybe_nan_encodes format bits nans true is_no_number has_bits =
+      let is_chosen : some_nan format nans ≡ bits = rw (has_bits, is_no_number) in
+      cond_of_true (eqb_Format format format) _ _ (is_own_format format)
+      ∙ ap (pattern_bytes x86_64 format) is_chosen
+
+  pub leaf_encodes : (layout : Layout) (bytes : Bytes) (value : Value) (actual : ℕ → ℕ)
+      → IsLeaf layout
+      → layout.decode bytes ≡ some value
+      → StandFor Describes memory layout.size bytes actual
+      → EncodesAs layout value actual
+  leaf_encodes _ _ _ actual unit_leaf decodes _ =
+      from_some (λ it. EncodesAs unit_layout it actual) decodes
+        λ _ _. (λ _. uninit, refl, λ _ _. tt)
+  leaf_encodes _ bytes _ actual bool_leaf decodes stand =
+      let (n, reads_it, gives) = bind_found (read_digits 1 bytes) _ decodes in
+      let (is_bit, is_value) = only_if_found (ltb n 2) (bool (eqb n 1)) gives in
+      let same : cond (eqb n 1) 1 0 ≡ n = grind_qf only is_bit in
+      subst (λ it. EncodesAs (bool_layout x86_64) it actual) is_value
+        λ _ _. (_, refl,
+          digits_stand Describes memory 1 (cond (eqb n 1) 1 0) no_provenance actual
+            (subst⁻¹ (λ m. HasDigits 1 m actual) same
+              (digits_of_read Describes memory 1 n bytes actual reads_it stand).1)
+            tt)
+  leaf_encodes _ bytes _ actual (int_leaf ty) decodes stand =
+      let size = width ty / 8 in
+      let (bits, reads_it, gives) = bind_found (read_digits size bytes) _ decodes in
+      let (is_small, has_digits) =
+        digits_of_read Describes memory size bits bytes actual reads_it stand in
+      let in_width = subst (λ limit. bits < limit) (byte_width ty) is_small in
+      let is_typed : eqb_IntTy ty ty && fits ty (from_bits ty bits) ≡ true =
+        ap (λ it. it && fits ty (from_bits ty bits)) (eqb_IntTy_refl ty)
+        ∙ fits-from_bits ty bits in_width in
+      from_some (λ it. EncodesAs (int_layout x86_64 ty) it actual) gives
+        λ _ _. (_, cond_of_true _ _ _ is_typed,
+          digits_stand Describes memory size (to_bits ty (from_bits ty bits)) no_provenance actual
+            (subst⁻¹ (λ m. HasDigits size m actual) (to_bits-from_bits ty bits in_width) has_digits)
+            tt)
+  leaf_encodes _ bytes _ actual (float_leaf format) decodes stand =
+      let (bits, reads_it, gives) = bind_found (read_digits (float_size format) bytes) _ decodes in
+      let (is_small, has_digits) =
+        digits_of_read Describes memory (float_size format) bits bytes actual reads_it stand in
+      from_some (λ it. EncodesAs (float_layout x86_64 format) it actual) gives
+        λ _ _. (_,
+          cond_of_true (eqb_Format format format) _ _ (is_own_format format)
+            ∙ pattern_encodes format bits is_small,
+          digits_stand Describes memory (float_size format) bits no_provenance actual has_digits tt)
+  leaf_encodes _ bytes _ actual (maybe_nan_leaf format) decodes stand =
+      let (bits, reads_it, gives) = bind_found (read_digits (float_size format) bytes) _ decodes in
+      let (is_small, has_digits) =
+        digits_of_read Describes memory (float_size format) bits bytes actual reads_it stand in
+      from_some (λ it. EncodesAs (maybe_nan_layout x86_64 format) it actual) gives
+        λ nans has_nans.
+          let has_bits =
+            same_digits (float_size format) nans bits
+              (λ i is_early. has_nans i is_early ∙ sym (has_digits i is_early))
+            ∙ mod-eq_of_lt is_small in
+          (_,
+            maybe_nan_encodes format bits nans (nan_bits format bits) refl has_bits
+              ∙ pattern_encodes format bits is_small,
+            digits_stand Describes memory (float_size format) bits no_provenance actual has_digits
+              tt)
+  leaf_encodes _ bytes _ actual (pointer_leaf lowest) decodes stand =
+      let (address, reads_it, gives) = bind_found (read_digits 8 bytes) _ decodes in
+      let provenance = read_provenance 8 bytes in
+      let (is_high, is_value) =
+        only_if_found (leb lowest address)
+          (ptr (record { address = address; provenance = provenance })) gives in
+      let (is_small, has_digits) =
+        digits_of_read Describes memory 8 address bytes actual reads_it stand in
+      let is_typed : leb lowest address && ltb address (256 ^ 8) ≡ true =
+        grind_qf only (is_high, is_small) in
+      let agree =
+        all_below 8 λ i. same_provenance (byte_provenance (bytes i)) (byte_provenance (bytes 0)) in
+      subst (λ it. EncodesAs (pointer_layout x86_64 lowest) it actual) is_value
+        λ _ _. (_, cond_of_true _ _ _ is_typed,
+          digits_stand Describes memory 8 address provenance actual has_digits
+            (public_byte (bytes 0) (actual 0) agree (stand 0 (omega only)).0))
+  leaf_encodes _ bytes _ actual (uninit_leaf ty inner) decodes stand =
+      let list = to_list inner.size bytes in
+      let (has_length, are_bytes, same) =
+        listed_bytes inner.size bytes
+          λ i is_early. small_byte (bytes i) (actual i) (stand i is_early) in
+      let is_typed : eqb (length list) inner.size && all is_byte list ≡ true =
+        grind_qf only (has_length, are_bytes) in
+      from_some (λ it. EncodesAs (maybe_uninit_layout ty inner) it actual) decodes
+        λ _ _. (from_list list,
+          cond_of_true (same_type ty ty) _ _ (is_own_type ty) ∙ cond_of_true _ _ _ is_typed,
+          λ i is_early.
+            subst⁻¹ (λ it. Encodes Describes memory it (actual i)) (same i is_early)
+              (stand i is_early).0)

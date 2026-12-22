@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- An `AttributeHeader` is a pointer and then two `u32`s, with no padding, on every target.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.std.crate.proofs.System.Vectored.Layout use
+    IsSmall, as_last, has_shape, larger, no_padding, pointer, word
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Layout use Layout, has_overlaid_fields, is_overlaid
+from RattleLanguage.Layout.Rules use round_up
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use TypeDefinition, default_repr, u32
+from RattleLanguage.Target use bits32, bits64, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, instance_of, no_args
+from RattleLanguage.Value use Value, Values, aggregate, fits, from_bits, int, next_value, no_values
+from RattleOwnership.Values use
+    HasLayout, HasVariants, IsValidTarget, int_type, layout_for, raw_pointer_type, type_size
+from RattleSep.Places.Aggregates use arranged
+from RattleSep.Places.Alignments use
+    align_1, alignment_bounds, capped, int_alignment, less_aligned, rounding
+from RattleSep.Places.Layouts use hiding
+from RattleSep.Places.Shapes use pointer_alignment, word_alignment
+from RattleSep.Places.Typing use flat_is, structure_of
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub is_number : (found : Option ℕ) (n : ℕ)
+    → ((bits : ℕ) → found ≡ some bits → bits < 2 ^ 32)
+    → (bind found λ bits. some (int u32 (from_bits u32 bits))) ≡ some (int u32 (pos n))
+    → found ≡ some n
+is_number none _ _ never = absurd (cc only never)
+is_number (some bits) _ is_small same =
+    let does_fit : fits u32 (pos bits) ≡ true = grind_qf only (is_small bits refl) in
+    cc only (rw does_fit at same)
+
+abbrev pub as_header : Concrete → (start size flags : Value) → Value
+as_header c start size flags = aggregate c 0 (next_value start (next_value size (next_value flags no_values)))
+
+abbrev before : Option Value → Option Values → Option Values
+before first rest = bind first λ x. bind rest λ others. some (next_value x others)
+
+all_decode : {c : Concrete} {start size flags : Value} (a b d : Option Value)
+    → bind (before a (before b (before d (some no_values)))) (λ values. some (aggregate c 0 values))
+      ≡ some (as_header c start size flags)
+    → (a ≡ some start) × (b ≡ some size) × (d ≡ some flags)
+all_decode (some _) (some _) (some _) same = (cc only same, cc only same, cc only same)
+all_decode _ _ _ same = absurd (cc only same)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev number : Layout
+  number = int_layout D.target u32
+
+  abbrev pub header_fields : List Concrete
+  header_fields = [ raw_pointer_type, int_type u32, int_type u32 ]
+
+  abbrev header_shape : Shape
+  header_shape = arranged default_repr [ [ pointer, number, number ] ]
+
+  abbrev first_offset : ℕ
+  first_offset = round_up 0 pointer.align
+
+  abbrev second_offset : ℕ
+  second_offset = round_up (first_offset + word) number.align
+
+  abbrev third_offset : ℕ
+  third_offset = round_up (second_offset + 4) number.align
+
+  word_sizes : 4 ≤ word × ((word + 4) % 4 ≡ 0) × ((word + 8) % word ≡ 0)
+  word_sizes =
+      elim D.target.pointer_size
+        as (λ size.
+          let own = word_bytes (record D.target { pointer_size = size }) in
+          4 ≤ own × ((own + 4) % 4 ≡ 0) × ((own + 8) % own ≡ 0)) [
+            | bits32 ↦ (omega, refl, refl)
+            | bits64 ↦ (omega, refl, refl)
+          ]
+
+  offsets :
+      IsValidTarget D.target
+      → (first_offset ≡ 0) × (second_offset ≡ word) × (third_offset ≡ word + 4) × (header_shape.size ≡ word + 8)
+  offsets valid =
+      let (positive, at_zero, at_word) = alignment_bounds word_alignment in
+      let (is_wide, at_half, at_end) = word_sizes in
+      let one : IsSmall 1 = (align_1, positive) in
+      let a : IsSmall pointer.align = (pointer_alignment valid, valid.pointers_fit) in
+      let b : IsSmall number.align = (capped (int_alignment u32) valid.int_max_align, omega only is_wide) in
+      let all = larger one (larger a (larger b (as_last b))) in
+      let first = no_padding a 0 0 refl at_zero in
+      let second = no_padding b (first_offset + word) word (omega only first) at_word in
+      let third : third_offset ≡ word + 4 =
+        ap (λ n. round_up (n + 4) number.align) second
+        ∙ (rounding (word + 4) b.0).1 (less_aligned (word + 4) b.0 (int_alignment u32) omega at_half) in
+      let ends = max (first_offset + word) (max (second_offset + 4) (max (third_offset + 4) 0)) in
+      let padded = no_padding all ends (word + 8) (omega only (first, second, third)) at_end in
+      (first, second, third, no_padding (larger one (as_last all)) _ (word + 8) (omega only padded) at_end)
+
+  pub record IsHeader (c : Concrete) : Type 0 where
+    pub size : HasLayout c → type_size c ≡ word + 8
+    pub decodes : {start size flags : Value} (bytes : Bytes)
+        → HasLayout c
+        → (layout_for c).decode bytes ≡ some (as_header c start size flags)
+        → (pointer.decode (from_offset (0 * word) bytes) ≡ some start)
+          × (number.decode (from_offset word bytes) ≡ some size)
+          × (number.decode (from_offset (word + 4) bytes) ≡ some flags)
+
+  pub is_header : {id : ℕ} {definition : TypeDefinition} {hides : Bool}
+      → HasVariants (instance_of id no_args) hides [ header_fields ]
+      → D.types id ≡ some definition
+      → definition.repr ≡ default_repr
+      → IsValidTarget D.target
+      → IsHeader (instance_of id no_args)
+  is_header {id} {hides} declared defined is_plain valid =
+      let c = instance_of id no_args in
+      let (first, second, third, at_end) = offsets valid in
+      let flat : has_overlaid_fields D c ≡ false =
+        (λ i. elim (defined i) as (λ _. Bool) [ some t ↦ is_overlaid t.repr | none ↦ false ])
+        ∙ λ i. is_overlaid (is_plain i) in
+      let has_layout = λ (laid : HasLayout c).
+        ap (λ shape. hiding hides (aggregate_layout D.target c shape))
+          (has_shape declared defined is_plain [ [ pointer, number, number ] ]
+            (elim [ zero ↦ tt | suc _ ↦ refl ]) laid)
+        ∙ flat_is (structure_of laid declared) flat in
+      record {
+        size = λ laid. ap (λ (it : Layout). it.size) (sym (has_layout laid)) ∙ at_end;
+        decodes = λ bytes laid found.
+            let at_offset = λ (it : Layout) (offset : ℕ). it.decode (from_offset offset bytes) in
+            let (start, size, flags) =
+              all_decode (at_offset pointer first_offset) (at_offset number second_offset)
+                (at_offset number third_offset)
+                (ap (λ (it : Layout). it.decode bytes) (has_layout laid) ∙ found) in
+            (ap (at_offset pointer) {x = 0 * word} {y = first_offset} (omega only first) ∙ start,
+              ap (at_offset number) (sym second) ∙ size, ap (at_offset number) (sym third) ∙ flags);
+      }

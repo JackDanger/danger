@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's search for the clock's symbol, one record at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Read use zero_byte
+from X86.Base.Bits use Byte, ofBytes, ofNat, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use eqBits, eqList, eqNat, ◌!=◌, ◌==◌
+from X86.Proofs.Basics use beq_false_of_ne, by_cases, eq_of_beq
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Elf use
+    File, File-bytes, File-get, File-uint, ProgramHeader, ProgramHeader-parse, Segment-inFile,
+    dynamic, findSymbol, isElf, phoff, programHeaders, symbols
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `__vdso_clock_gettime`
+abbrev clock_codes : List ℕ
+clock_codes =
+    [ 95, 95, 118, 100, 115, 111, 95, 99, 108, 111, 99, 107, 95, 103, 101, 116, 116, 105, 109, 101 ]
+
+abbrev pub clock_name : List Byte
+clock_name = map (ofNat 8) clock_codes
+
+from_codes : (bytes : List Byte) → bytes ≡ map (ofNat 8) (map toNat bytes)
+from_codes [] = refl
+from_codes (first ∷ rest) =
+    let same =
+      BitVec.ext first (ofNat 8 (toNat first))
+        (omega only (BitVec.toNat_ofNat 8 (toNat first), BitVec.toNat_lt first)) in
+    λ i. same i ∷ from_codes rest i
+
+mod _ (file : File) where
+  abbrev field : (offset size : ℕ) → ℕ
+  field = File-uint file
+
+  pub is_an_elf :
+      4096 ≤ file.size
+      → map toNat (File-bytes file 0 6) ≡ [ 0x7f, 0x45, 0x4c, 0x46, 2, 1 ]
+      → field 18 2 ≡ 62
+      → isElf file ≡ true
+  is_an_elf has_page starts machine =
+      let same = from_codes (File-bytes file 0 6) ∙ ap (map (ofNat 8)) starts in
+      let magic : field 0 6 ≡ 0x0102_464c_457f =
+        unfold x86_user-specs-Proofs-Unfold-all in ap (λ bytes. toNat (ofBytes 64 bytes)) same in
+      unfold isElf in grind_qf only (has_page, magic, machine)
+
+  -- ## The dynamic section
+
+  abbrev pub header_at : (index : ℕ) → ℕ
+  header_at index = field 32 8 + index * 56
+
+  abbrev first_dynamic : List ProgramHeader → Option ProgramHeader
+  first_dynamic = List.find? λ (it : ProgramHeader). it.type == 2
+
+  -- The headers before this one aren't it.
+  pub record SeeksHeader (index left : ℕ) : Type 0 where
+    same :
+        Option.bind (programHeaders file) first_dynamic
+        ≡ first_dynamic
+            (List.map (λ i. ProgramHeader-parse file (header_at i)) (List.range' index left))
+
+  pub starts_headers :
+      4096 ≤ file.size × (field 54 2 ≡ 56) × field 32 8 ≤ 2047 × field 56 2 ≤ 36
+      → SeeksHeader 0 (field 56 2)
+  unfolding programHeaders phoff
+  starts_headers fits =
+      let passes : field 54 2 == 56
+            && field 56 2 * 56 ≤ᵇ 2 ^ 16
+            && field 32 8 + field 56 2 * 56 ≤ᵇ file.size
+          ≡ true =
+        grind_qf only fits in
+      record { same = rw passes }
+
+  mod _ {index left : ℕ} (it : SeeksHeader index (suc left)) where
+    pub skips_header : eqb (field (header_at index) 4) 2 ≡ false → SeeksHeader (suc index) left
+    unfolding ProgramHeader-parse
+    skips_header differs =
+        let fails : field (header_at index) 4 == 2 ≡ false = grind_qf only differs in
+        record { same = it.same ∙ rw fails }
+
+  abbrev pairs_from : (start index left : ℕ) → List (ℕ × ℕ)
+  pairs_from start index left =
+      List.takeWhile (λ (it : ℕ × ℕ). it.0 != 0)
+        (List.map (λ k. (field (start + 16 * k) 8, field (start + 16 * k + 8) 8))
+          (List.range' index left))
+
+  pub record SeeksPair (tag start index left : ℕ) : Type 0 where
+    same : List.lookup tag (dynamic file) ≡ List.lookup tag (pairs_from start index left)
+
+  abbrev pub IsDynamic : (start size : ℕ) → Type 0
+  IsDynamic start size = (tag : ℕ) → SeeksPair tag start 0 (size / 16)
+
+  pub takes_header : {index left : ℕ}
+      → SeeksHeader index (suc left)
+      → let header = header_at index in
+        (field header 4 ≡ 2)
+          × (field (header + 16) 8 ≡ field (header + 8) 8)
+          × field (header + 8) 8 + field (header + 32) 8 ≤ file.size
+        → IsDynamic (field (header + 8) 8) (field (header + 32) 8)
+  unfolding dynamic ProgramHeader-parse Segment-inFile
+  takes_header {index} it has tag =
+      let header = header_at index in
+      let is_it : field header 4 == 2 ≡ true = grind_qf only has in
+      let fits : field (header + 8) 8 + field (header + 32) 8 ≤ᵇ file.size
+            && field (header + 16) 8 == field (header + 8) 8
+          ≡ true =
+        grind_qf only has in
+      let found : Option.bind (programHeaders file) first_dynamic
+          ≡ some (ProgramHeader-parse file header) =
+        it.same ∙ rw is_it in
+      let pairs = pairs_from (field (header + 8) 8) 0 (field (header + 32) 8 / 16) in
+      let same : dynamic file ≡ pairs = rw found (rw fits (append-nil pairs)) in
+      record { same = ap (List.lookup tag) same }
+
+  abbrev pub HasTable : (tag value : ℕ) → Type 0
+  HasTable tag value = List.lookup tag (dynamic file) ≡ some value
+
+  mod _ {tag start index left : ℕ} (it : SeeksPair tag start index (suc left))
+      (goes_on : 0 < field (start + 16 * index) 8) where
+    is_no_end : field (start + 16 * index) 8 == 0 ≡ false
+    is_no_end = grind_qf only goes_on
+
+    pub skips_pair :
+        eqb (field (start + 16 * index) 8) tag ≡ false → SeeksPair tag start (suc index) left
+    skips_pair differs =
+        let fails : tag == field (start + 16 * index) 8 ≡ false = grind_qf only differs in
+        record { same = it.same ∙ rw is_no_end (rw fails) }
+
+    pub takes_pair :
+        field (start + 16 * index) 8 ≡ tag → HasTable tag (field (start + 16 * index + 8) 8)
+    takes_pair is_it =
+        let passes : tag == field (start + 16 * index) 8 ≡ true = grind_qf only is_it in
+        it.same ∙ rw is_no_end (rw passes)
+
+  -- ## Names
+
+  abbrev name_at : (start left : ℕ) → List Byte
+  name_at start left = List.takeWhile (◌!= ofNat 8 0) (File-bytes file start left)
+
+  abbrev IsSpelled : (start left : ℕ) (name : List Byte) → Type 0
+  IsSpelled start left name =
+      (File-bytes file start (List.length name) ≡ name)
+      × (List.length name < left
+          → File-bytes file start (suc (List.length name)) ≡ name ++ [ ofNat 8 0 ])
+
+  is_spelled : (left start : ℕ) → IsSpelled start left (name_at start left)
+  unfolding File-bytes
+  is_spelled zero _ = (refl, λ never. absurd (omega only never))
+  is_spelled (suc left) start =
+      let first = File-get file start in
+      by_cases (first == ofNat 8 0)
+        (λ ends.
+          let same : [] ≡ name_at start (suc left) = rw ends in
+          subst (IsSpelled start (suc left)) same
+            (refl, λ _ i. [ eq_of_beq first (ofNat 8 0) ends i ]))
+        λ goes_on.
+          let same : first ∷ name_at (suc start) left ≡ name_at start (suc left) = rw goes_on in
+          let later = is_spelled left (suc start) in
+          subst (IsSpelled start (suc left)) same
+            (ap (first ∷◌) later.0, λ fits. ap (first ∷◌) (later.1 (omega only fits)))
+
+  is_read : (name : List Byte) (start left : ℕ)
+      → List.all name (λ it. ltb 0 (toNat it)) ≡ true
+      → List.length name < left
+      → File-bytes file start (suc (List.length name)) ≡ name ++ [ ofNat 8 0 ]
+      → name ≡ name_at start left
+  unfolding File-bytes
+  is_read _ _ zero _ never _ = absurd (omega only never)
+  is_read [] start (suc _) _ _ same =
+      let ends : File-get file start == ofNat 8 0 ≡ true =
+        grind_qf only (ap (λ all. List.headD all (ofNat 8 0)) same) in
+      rw ends
+  is_read (first ∷ rest) start (suc left) no_zero fits same =
+      let is_first : File-get file start ≡ first = ap (λ all. List.headD all first) same in
+      let goes_on =
+        beq_false_of_ne (File-get file start) (ofNat 8 0)
+          λ is_zero. grind_qf only (no_zero, ap toNat (sym is_first ∙ is_zero) ∙ zero_byte) in
+      let later =
+        is_read rest (suc start) left (grind_qf only no_zero) (omega only fits)
+          (ap (List.drop 1) same) in
+      rw goes_on λ i. sym is_first i ∷ later i
+
+  first_bytes : (size more start : ℕ)
+      → File-bytes file start size ≡ List.take size (File-bytes file start (size + more))
+  unfolding File-bytes
+  first_bytes zero _ _ = refl
+  first_bytes (suc size) more start =
+      let longer : suc (size + more) ≡ suc size + more = omega only in
+      ap (File-get file start ∷◌) (first_bytes size more (suc start))
+      ∙ ap (λ count. List.take (suc size) (File-bytes file start count)) longer
+
+  later_bytes : (offset more start : ℕ)
+      → File-bytes file (start + offset) more
+        ≡ List.drop offset (File-bytes file start (offset + more))
+  unfolding File-bytes
+  later_bytes zero more start =
+      let same : (start + 0 ≡ start) × (more ≡ 0 + more) = omega only in
+      λ i. File-bytes file (same.0 i) (same.1 i)
+  later_bytes (suc offset) more start =
+      let same : (start + suc offset ≡ suc start + offset)
+          × (suc (offset + more) ≡ suc offset + more) =
+        omega only in
+      (λ i. File-bytes file (same.0 i) more) ∙ later_bytes offset more (suc start) ∙ λ i.
+      List.drop (suc offset) (File-bytes file start (same.1 i))
+
+  word_in : {start : ℕ} {all : List Byte} (offset size more : ℕ)
+      → File-bytes file start (offset + (size + more)) ≡ all
+      → field (start + offset) size ≡ toNat (ofBytes 64 (List.take size (List.drop offset all)))
+  unfolding File-uint
+  word_in {start} offset size more same =
+      ap (λ bytes. toNat (ofBytes 64 bytes))
+        (first_bytes size more (start + offset)
+          ∙ ap (List.take size)
+              (later_bytes offset (size + more) start ∙ ap (List.drop offset) same))
+
+  -- What the lookup tests.
+  abbrev pub HasWords : (start left : ℕ) → Type 0
+  HasWords start left =
+      (field (start + 0) 8 ≡ 0x635f_6f73_6476_5f5f)
+      × (field (start + 8) 8 ≡ 0x7465_675f_6b63_6f6c)
+      × (field (start + 16) 4 ≡ 0x656d_6974)
+      × (20 < left → field (start + 20) 1 ≡ 0)
+
+  has_words : (start left : ℕ) → clock_name ≡ name_at start left → HasWords start left
+  has_words start left same =
+      let (has_name, ends) = subst (IsSpelled start left) (sym same) (is_spelled left start) in
+      let word = λ (offset size : ℕ).
+        toNat (ofBytes 64 (List.take size (List.drop offset (clock_name ++ [ ofNat 8 0 ])))) in
+      let words : (word 0 8 ≡ 0x635f_6f73_6476_5f5f)
+          × (word 8 8 ≡ 0x7465_675f_6b63_6f6c)
+          × (word 16 4 ≡ 0x656d_6974)
+          × (word 20 1 ≡ 0) =
+        unfold x86_user-specs-Proofs-Unfold-all in (refl, refl, refl, refl) in
+      (word_in 0 8 12 has_name ∙ words.0, word_in 8 8 4 has_name ∙ words.1,
+        word_in 16 4 0 has_name ∙ words.2, λ fits. word_in 20 1 0 (ends fits) ∙ words.3)
+
+  -- ## Symbols
+
+  pub record Tables : Type 0 where
+    pub hashes : ℕ
+    pub strings : ℕ
+    pub strings_size : ℕ
+    pub symbols : ℕ
+    pub are_listed :
+        HasTable 4 hashes × HasTable 5 strings × HasTable 10 strings_size × HasTable 6 symbols
+    pub are_near :
+        hashes ≤ 2047
+        × strings ≤ 2047
+        × strings_size ≤ 2047
+        × symbols ≤ 2047
+        × field (hashes + 4) 4 ≤ 85
+
+  mod _ (it : Tables) where
+    abbrev pub symbol_at : (index : ℕ) → ℕ
+    symbol_at index = it.symbols + 24 * index
+
+    abbrev name_of : (index : ℕ) → List Byte
+    name_of index =
+        name_at (it.strings + field (symbol_at index) 4)
+          (it.strings_size - field (symbol_at index) 4)
+
+    pub record SeeksSymbol (index left : ℕ) : Type 0 where
+      same :
+          findSymbol file clock_name
+          ≡ List.lookup clock_name
+              (List.map (λ k. (name_of k, field (symbol_at k + 8) 8)) (List.range' index left))
+
+    pub starts_symbols :
+        4096 ≤ file.size → isElf file ≡ true → SeeksSymbol 0 (field (it.hashes + 4) 4)
+    unfolding findSymbol symbols
+    starts_symbols has_page is_elf =
+        let fits : isElf file
+              && it.hashes + 8 ≤ᵇ file.size
+              && it.symbols + 24 * field (it.hashes + 4) 4 ≤ᵇ file.size
+              && it.strings + it.strings_size <ᵇ file.size
+            ≡ true =
+          grind_qf only (has_page, is_elf, it.are_near) in
+        record {
+          same = rw (it.are_listed.0, it.are_listed.1, it.are_listed.2, it.are_listed.3) (rw fits);
+        }
+
+    mod _ {index left : ℕ} (seeks : SeeksSymbol index (suc left)) where
+      pub skips_symbol :
+          ¬ HasWords
+            (it.strings + field (symbol_at index) 4)
+            (it.strings_size - field (symbol_at index) 4)
+          → SeeksSymbol (suc index) left
+      skips_symbol never =
+          let fails =
+            beq_false_of_ne clock_name (name_of index) λ same. never (has_words _ _ same) in
+          record { same = seeks.same ∙ rw fails }
+
+      pub takes_symbol :
+          field (symbol_at index) 4 + 21 ≤ it.strings_size
+          → map toNat (File-bytes file (it.strings + field (symbol_at index) 4) 21)
+            ≡ clock_codes ++ [ 0 ]
+          → findSymbol file clock_name ≡ some (field (symbol_at index + 8) 8)
+      takes_symbol fits spelled =
+          let same : clock_name ≡ name_of index =
+            is_read clock_name _ _ (unfold x86_user-specs-Proofs-Unfold-all in refl)
+              (omega only fits) (from_codes _ ∙ ap (map (ofNat 8)) spelled) in
+          let passes : clock_name == name_of index ≡ true =
+            ap (clock_name ==◌) (sym same) ∙ unfold x86_user-specs-Proofs-Unfold-all in refl in
+          seeks.same ∙ rw passes

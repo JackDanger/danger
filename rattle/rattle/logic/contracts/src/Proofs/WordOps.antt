@@ -1,0 +1,530 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each of MIR's atomic expressions reads and writes, as values.
+mod WordOps {𝓁} where
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleContracts.Proofs.Digits use Below, four_bytes, read_wraps, written_are_bytes
+from RattleDenotation.Intrinsics use fetched
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, Request, on_world
+from RattleIntegers.Integer use pos, ◌+ℤ◌
+from RattleLanguage.Bytes use Bytes, number_bytes, read_number, read_provenance
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout, pointer_layout
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Operand, Rvalue, Ty, acquire_release, can_fetch, intrinsic, u32, wrapping
+from RattleLanguage.Target use bits32, bits64, word_bytes
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Pointer, Value, fits, from_bits, int, no_provenance, ptr, to_bits, uninit, unit
+from RattleMachine.World use atomic_answer, needs_a_number, reads
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use
+    AreBytes, HasType, Represents, int_type, integer_of, layout_for, raw_pointer_type, type_size
+from RattleSep.Operations.Atomics {𝓁} use needs_no_number
+from RattleSep.Places.Typing use int_typed, layout_is, stored_are_bytes, stored_decodes
+from RattleSep.Proofs.Operators use to_bits-add, to_bits-wrap
+from RattleSep.State.Messages {𝓁} use stored_by
+from RattleSep.Statements.Control {𝓁} use context_for
+from RattleSep.Statements.Effects {𝓁} use
+    Acts, Does, added_bytes, adds_atomically, atomic_in, exchanges, fetch_op, fetched_bytes,
+    reads_atomically, stores_atomically, swaps, updates_atomically, zero_bytes, zero_is_read
+from RattleSep.Statements.Scalars use typed_int
+from RattleSep.Statements.Symbolic use Frame, type_in
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleTypes.Rules.Words {𝓁} use IsAtomic, Stores
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub u32_fits : (n : ℕ) → n < 4294967296 → fits u32 (pos n) ≡ true
+u32_fits n small = grind
+
+abbrev pub u32_number : Value → ℕ
+u32_number (int _ (pos n)) = n
+u32_number _ = 0
+
+abbrev pub ChangedBy : (ℕ → ℕ) → (old new : Value) → Type 0
+ChangedBy f old new =
+    (n : ℕ) × (int u32 (pos n) ≡ old) × n < 4294967296 × (int u32 (pos (f n % 4294967296)) ≡ new)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub IsNumber : (size : ℕ) → Bytes → Type 0
+  IsNumber size b = is_some (read_number D.target.endianness size b) ≡ true
+
+  pub found_some : {v : Value} (f : ℕ → Option Value) (found : Option ℕ)
+      → bind found f ≡ some v
+      → is_some found ≡ true
+  found_some _ (some _) _ = refl
+  found_some _ none e = absurd cc
+
+  -- An expression is an atomic operation on the c at p. `Wrote` relates what it found to what it wrote.
+  pub record WordOp (F : Frame) (r : Rvalue) (values : List Value) (c : Concrete) (p : Pointer)
+      (reading : Bool) (Wrote : Value → Option Value → Type 0) : Type 0 where
+    pub op : AtomicOp
+    pub result : AtomicAnswer op → Option Value
+    pub does : Does F r values (on_world (Request.atomic acquire_release op p (type_size c))) result
+    pub is_reading : reading ≡ reads op
+    pub finds_a_number :
+        needs_a_number op ≡ true
+        → (v : Value) (b : Bytes) → Represents c p v b
+        → IsNumber (type_size c) b
+    pub answers : (v : Value) (b : Bytes)
+        → Represents c p v b
+        → result (atomic_answer op b) ≡ some (cond reading v unit)
+    pub writes : (v : Value) (b : Bytes)
+        → Represents c p v b
+        → (w : Option Value) × Stores c p w (stored_by op (type_size c) b) × Wrote v w
+
+  pub record AtomicType (c : Concrete) (layout : Layout) : Type 0 where
+    pub is : layout ≡ layout_for c
+    pub is_number : (v : Value) (b : Bytes) → layout.decode b ≡ some v → IsNumber layout.size b
+
+  pub atomic_u32 : AtomicType (int_type u32) (int_layout D.target u32)
+  atomic_u32 = record {
+    is = sym (layout_is (int_type u32) (int_layout D.target u32) refl);
+    is_number = λ v b.
+        found_some (λ bits. some (int u32 (from_bits u32 bits)))
+          (read_number D.target.endianness 4 b);
+  }
+
+  pub atomic_pointer : AtomicType raw_pointer_type (pointer_layout D.target 0)
+  atomic_pointer = record {
+    is = sym (layout_is raw_pointer_type (pointer_layout D.target 0) refl);
+    is_number = λ v b.
+        found_some
+          (λ address. only_if (leb 0 address) (
+            ptr
+              (record { address = address; provenance = read_provenance (word_bytes D.target) b })))
+          (read_number D.target.endianness (word_bytes D.target) b);
+  }
+
+  pub represents_a_number : {c : Concrete} {layout : Layout} {p : Pointer}
+      → AtomicType c layout
+      → (v : Value) (b : Bytes) → Represents c p v b
+      → IsNumber (type_size c) b
+  represents_a_number type v b it =
+      subst (λ (l : Layout). l.decode b ≡ some v → IsNumber l.size b) type.is (type.is_number v b)
+        it.decodes
+
+  -- An atomic has to be aligned to its size, and MIR can't ask for more alignment than a type has.
+  -- So a crate that makes one supports only some targets.
+  pub record HasAtomics : Type 0 where
+    pub aligned : 4 ≤ D.target.int_max_align
+
+  pub record HasAtomicPointers : Type 0 where
+    pub aligned : D.target.pointer_align ≡ word_bytes D.target
+    pub wide : word_bytes D.target ≤ D.target.max_atomic_size
+
+  is_atomic : {c : Concrete} (layout : Layout)
+      → AtomicType c layout
+      → 0 < layout.size
+      → layout.align ≡ layout.size
+      → IsAtomic c
+  is_atomic layout type sized aligned = record {
+    sized = subst (λ (l : Layout). 0 < l.size) type.is sized;
+    aligned = subst (λ (l : Layout). l.align ≡ l.size) type.is aligned;
+  }
+
+  pub u32_is_atomic : ⦃A : HasAtomics⦄ → IsAtomic (int_type u32)
+  u32_is_atomic ⦃A⦄ =
+      let enough = A.aligned in
+      let aligned : min 4 D.target.int_max_align ≡ 4 = grind only enough in
+      is_atomic (int_layout D.target u32) atomic_u32 omega aligned
+
+  pub pointer_is_atomic : ⦃A : HasAtomicPointers⦄ → IsAtomic raw_pointer_type
+  pointer_is_atomic ⦃A⦄ =
+      is_atomic (pointer_layout D.target 0) atomic_pointer
+        (elim D.target.pointer_size
+          as (λ size. 0 < word_bytes (record D.target { pointer_size = size })) [
+            | bits32 ↦ omega
+            | bits64 ↦ omega
+          ])
+        A.aligned
+
+  as_bytes : {c : Concrete} {p : Pointer} {v u : Value} {b : Bytes}
+      → Represents c p v b
+      → (typed : HasType c u) → Represents c p u typed.bytes
+  as_bytes old typed = record {
+    place = old.place;
+    typed = typed;
+    decodes = stored_decodes typed;
+    are_bytes = stored_are_bytes typed;
+  }
+
+  stores_if : {c : Concrete} {p : Pointer} {u : Value} {xs : Bytes} (expected : ℕ)
+      → Represents c p u xs
+      → (found : Option ℕ)
+      → Stores c p
+          (bind found λ n. only_if (eqb n expected) u)
+          (bind found λ n. only_if (eqb n expected) xs)
+  stores_if expected it none = tt
+  stores_if {c} {p} {u} {xs} expected it (some n) =
+      elim (eqb n expected) as (λ b. Stores c p (only_if b u) (only_if b xs)) [
+        | true ↦ it
+        | false ↦ tt
+      ]
+
+  -- In each of these the equation is `refl`.
+  mod _ {F : Frame} {sources : List Operand} {ty : Ty} {c : Concrete} {layout : Layout}
+      {p : Pointer} (type : AtomicType c layout) (found : atomic_in F ty ≡ some layout) where
+    pub loads_atomically :
+        Does F
+          (intrinsic (Intrinsic.atomic_load acquire_release ty) sources)
+          [ ptr p ]
+          (on_world (Request.atomic acquire_release AtomicOp.atomic_load p (type_size c)))
+          (layout_for c).decode
+    loads_atomically = reads_atomically (found ∙ ap some type.is)
+
+    pub a_load :
+        WordOp F
+          (intrinsic (Intrinsic.atomic_load acquire_release ty) sources)
+          [ ptr p ]
+          c p true
+          λ _ w. none ≡ w
+    a_load = record {
+      op = AtomicOp.atomic_load;
+      finds_a_number = needs_no_number;
+      result = (layout_for c).decode;
+      does = loads_atomically;
+      is_reading = refl;
+      answers = λ v b it. it.decodes;
+      writes = λ v b it. (none, tt, refl);
+    }
+
+    pub a_store : {u : Value}
+        → HasType c u
+        → WordOp F
+            (intrinsic (Intrinsic.atomic_store acquire_release ty) sources)
+            [ ptr p, u ]
+            c p false
+            λ _ w. some u ≡ w
+    a_store {u} typed = record {
+      op = AtomicOp.atomic_store typed.bytes;
+      finds_a_number = needs_no_number;
+      result = λ _. some unit;
+      does = stores_atomically (found ∙ ap some type.is) typed.encodes;
+      is_reading = refl;
+      answers = λ v b it. refl;
+      writes = λ v b it. (some u, as_bytes it typed, refl);
+    }
+
+    pub a_swap : {u : Value}
+        → HasType c u
+        → WordOp F
+            (intrinsic (Intrinsic.swap acquire_release ty) sources)
+            [ ptr p, u ]
+            c p true
+            λ _ w. some u ≡ w
+    a_swap {u} typed = record {
+      op = AtomicOp.swap typed.bytes;
+      finds_a_number = needs_no_number;
+      result = (layout_for c).decode;
+      does = swaps (found ∙ ap some type.is) typed.encodes;
+      is_reading = refl;
+      answers = λ v b it. it.decodes;
+      writes = λ v b it. (some u, as_bytes it typed, refl);
+    }
+
+    -- It compares numbers, so a pointer that it replaces may have any provenance.
+    pub an_exchange : {old u : Value} (expected : ℕ)
+        → bind ((layout_for c).encode 0 old) (read_number D.target.endianness (type_size c))
+          ≡ some expected
+        → HasType c u
+        → WordOp F
+            (intrinsic (Intrinsic.compare_exchange acquire_release ty) sources)
+            [ ptr p, old, u ]
+            c p true
+            λ v w.
+              (b : Bytes) × Represents c p v b
+              × (bind
+                    (read_number D.target.endianness (type_size c) b)
+                    (λ n. only_if (eqb n expected) u)
+                  ≡ w)
+    an_exchange {u} expected encodes typed = record {
+      op = AtomicOp.compare_exchange expected typed.bytes;
+      finds_a_number = λ _. represents_a_number type;
+      result = (layout_for c).decode;
+      does = exchanges (found ∙ ap some type.is) encodes typed.encodes;
+      is_reading = refl;
+      answers = λ v b it. it.decodes;
+      writes = λ v b it.
+          (bind (read_number D.target.endianness (type_size c) b) λ n. only_if (eqb n expected) u,
+            stores_if expected (as_bytes it typed)
+              (read_number D.target.endianness (type_size c) b),
+            (b, it, refl));
+    }
+
+  -- ---- Counting in a `u32`
+
+  pub u32_read : {v : Value} (b : Bytes)
+      → AreBytes b
+      → (layout_for (int_type u32)).decode b ≡ some v
+      → (n : ℕ) × (int u32 (pos n) ≡ v)
+        × n < 4294967296
+        × (read_number D.target.endianness (type_size (int_type u32)) b ≡ some n)
+  u32_read {v} b are_bytes decodes =
+      by_number (read_number D.target.endianness 4 b) refl
+        (ap (λ (l : Layout). l.decode b) atomic_u32.is ∙ decodes)
+    where
+      by_number : (found : Option ℕ)
+          → read_number D.target.endianness 4 b ≡ found
+          → bind found (λ bits. some (int u32 (from_bits u32 bits))) ≡ some v
+          → (n : ℕ) × (int u32 (pos n) ≡ v)
+            × n < 4294967296
+            × (read_number D.target.endianness (type_size (int_type u32)) b ≡ some n)
+      by_number none _ e = absurd cc
+      by_number (some n) read e =
+          let small : n < 4294967296 =
+            subst (Below 4294967296) read (four_bytes D.target.endianness b are_bytes) in
+          let same_value : int u32 (from_bits u32 n) ≡ v = cc in
+          (n,
+            ap (λ ok. int u32 (cond ok (pos n) (RattleIntegers.Integer.difference n 4294967296)))
+                (sym (u32_fits n small))
+              ∙ same_value,
+            small,
+            ap (λ (l : Layout). read_number D.target.endianness l.size b) (sym atomic_u32.is)
+              ∙ read)
+
+  wrapped : {p : Pointer} {v : Value} {b : Bytes}
+      → Represents (int_type u32) p v b
+      → (n : ℕ)
+      → Represents
+          (int_type u32)
+          p
+          (int u32 (pos (n % 4294967296)))
+          (number_bytes D.target.endianness 4 n no_provenance)
+  wrapped old n =
+      let fitting = u32_fits (n % 4294967296) omega in
+      record {
+        place = old.place;
+        typed = int_typed u32 _ fitting;
+        decodes =
+            ap (λ (l : Layout). l.decode (number_bytes D.target.endianness 4 n no_provenance))
+              (sym atomic_u32.is)
+            ∙ ap (λ o. bind o λ bits. some (int u32 (from_bits u32 bits)))
+                (read_wraps D.target.endianness n)
+            ∙ ap
+                (λ ok. some (
+                  int u32 (
+                    cond ok (pos (n % 4294967296))
+                      (RattleIntegers.Integer.difference (n % 4294967296) 4294967296))))
+                fitting;
+        are_bytes = written_are_bytes D.target.endianness n;
+      }
+
+  same_sum : (n k bits : ℕ)
+      → bits ≡ (n % 4294967296 + k) % 4294967296
+      → (n + k) % 4294967296 ≡ bits % 4294967296
+  same_sum n k bits is = omega only is
+
+  -- The equation is `refl`.
+  pub an_addition : {F : Frame} {sources : List Operand} {ty : Ty} {p : Pointer} (amount : ℕ)
+      → ◌≡◌ {A = Option Layout × Option Concrete}
+          (atomic_in F ty, type_in F ty)
+          (some (int_layout D.target u32), some (int_type u32))
+      → fits u32 (pos amount) ≡ true
+      → WordOp F
+          (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) acquire_release ty) sources)
+          [ ptr p, int u32 (pos amount) ]
+          (int_type u32)
+          p true
+          λ v w.
+            (n : ℕ) × (int u32 (pos n) ≡ v)
+            × n < 4294967296
+            × (some (int u32 (pos ((n + to_bits u32 (pos amount)) % 4294967296))) ≡ w)
+  an_addition {F} {sources} {ty} {p} amount types _ =
+      let k = to_bits u32 (pos amount) in
+      let adding =
+        fetch_op F (BinaryOp.add wrapping) (int_layout D.target u32) (int u32 (pos amount)) in
+      record {
+        op = adding;
+        finds_a_number = λ _. represents_a_number atomic_u32;
+        result = (layout_for (int_type u32)).decode;
+        does =
+            subst
+              (λ (l : Layout).
+                Does F
+                  (intrinsic (Intrinsic.fetch (BinaryOp.add wrapping) acquire_release ty) sources)
+                  [ ptr p, int u32 (pos amount) ]
+                  (on_world (Request.atomic acquire_release adding p l.size)) l.decode)
+              atomic_u32.is (adds_atomically types);
+        is_reading = refl;
+        answers = λ v b it. it.decodes;
+        writes = λ v b it.
+            let (n, is, small, _) = u32_read b it.are_bytes it.decodes in
+            let sum = pos n +ℤ pos amount in
+            let bits = to_bits u32 (wrap u32 sum) in
+            let added =
+              added_bytes F u32 (pos amount) b (pos n)
+                (ap (λ (l : Layout). l.decode b) atomic_u32.is ∙ it.decodes ∙ ap some (sym is)) in
+            let is_sum : bits ≡ (n % 4294967296 + k) % 4294967296 =
+              to_bits-wrap u32 sum ∙ to_bits-add u32 (pos n) (pos amount) in
+            (some (int u32 (pos (bits % 4294967296))),
+              subst {A = Option Bytes}
+                (λ found.
+                  Represents (int_type u32) p (int u32 (pos (bits % 4294967296)))
+                    (elim found [ some new ↦ new | none ↦ λ _. uninit ]))
+                (sym added) (wrapped it bits),
+              (n, is, small, ap (λ m. some (int u32 (pos m))) (same_sum n k bits is_sum)));
+      }
+
+  -- An expression updates the c at p. It gives a d, which depends on the value that it found.
+  pub record WordUpdate (F : Frame) (r : Rvalue) (values : List Value) (c : Concrete) (p : Pointer)
+      (d : Concrete) (answer : Value → Value) (Wrote : (old new : Value) → Type 0) : Type 0 where
+    pub change : Bytes → Bytes
+    pub result : Bytes → Option Value
+    pub does :
+        Acts F r values
+          (on_world (Request.atomic acquire_release (AtomicOp.update change) p (type_size c)))
+          result
+    -- What a compare-exchange compares.
+    pub number : Value → ℕ
+    pub has_number : (v : Value) (b : Bytes)
+        → Represents c p v b
+        → read_number D.target.endianness (type_size c) b ≡ some (number v)
+    pub answers : (v : Value) (b : Bytes)
+        → Represents c p v b
+        → (result b ≡ some (answer v)) × HasType d (answer v)
+    pub writes : (v : Value) (b : Bytes)
+        → Represents c p v b
+        → (new : Value) × Represents c p new (change b) × Wrote v new
+
+  abbrev pub Computes : Frame → BinaryOp → (operand : Value) → (ℕ → ℕ) → Type 0
+  Computes F how operand f =
+      (n : ℕ)
+      → n < 4294967296
+      → fetched (context_for F) how (int u32 (pos n)) operand
+        ≡ some (int u32 (pos (f n % 4294967296)))
+
+  -- It is given what it computes. The equations are `refl`.
+  pub a_u32_fetch :
+      {F : Frame} {sources : List Operand} {ty : Ty} {p : Pointer} {given : Value} (how : BinaryOp)
+      (f : ℕ → ℕ)
+      → atomic_in F ty ≡ some (int_layout D.target u32)
+      → can_fetch how ≡ true
+      → Computes F how given f
+      → WordUpdate F
+          (intrinsic (Intrinsic.fetch how acquire_release ty) sources)
+          [ ptr p, given ]
+          (int_type u32)
+          p
+          (int_type u32)
+          (λ old. old)
+          (ChangedBy f)
+  a_u32_fetch {F} {sources} {ty} {p} {given} how f found can computes =
+      let layout = int_layout D.target u32 in
+      let bits : ℕ → ℕ = λ n. to_bits u32 (pos (f n % 4294967296)) in
+      let new_bytes : ℕ → Bytes = λ n. number_bytes D.target.endianness 4 (bits n) no_provenance in
+      let gives : (b : Bytes) (n : ℕ)
+          → n < 4294967296
+          → layout.decode b ≡ some (int u32 (pos n))
+          → fetched_bytes F how layout given b ≡ some (new_bytes n) =
+        λ b n small decodes.
+          (λ i.
+            bind (bind (decodes i) λ it. fetched (context_for F) how it given) (layout.encode 0))
+          ∙ (λ i. bind (computes n small i) (layout.encode 0))
+          ∙ λ i. only_if (u32_fits (f n % 4294967296) omega i) (new_bytes n) in
+      let decoded : (v : Value) (b : Bytes)
+          → Represents (int_type u32) p v b
+          → layout.decode b ≡ some v =
+        λ v b it. ap (λ (l : Layout). l.decode b) atomic_u32.is ∙ it.decodes in
+      record {
+        change = λ old. elim (fetched_bytes F how layout given old) [
+          | some new ↦ new
+          | none ↦ λ _. uninit
+        ];
+        result = layout.decode;
+        does =
+            subst
+              (λ (l : Layout).
+                Acts F (intrinsic (Intrinsic.fetch how acquire_release ty) sources) [ ptr p, given ]
+                  (on_world (Request.atomic acquire_release (fetch_op F how layout given) p l.size))
+                  layout.decode)
+              atomic_u32.is
+              (updates_atomically how acquire_release ty p given found can (
+                gives zero_bytes 0 omega (
+                  ap (λ o. bind o λ read. some (int u32 (from_bits u32 read)))
+                    (zero_is_read D.target.endianness u32))));
+        number = u32_number;
+        has_number = λ v b it.
+            let (_, is, _, read) = u32_read b it.are_bytes it.decodes in
+            read ∙ ap (λ u. some (u32_number u)) is;
+        answers = λ v b it.
+            let (n, is, small, _) = u32_read b it.are_bytes it.decodes in
+            (decoded v b it,
+              subst (HasType (int_type u32)) is (int_typed u32 (pos n) (u32_fits n small)));
+        writes = λ v b it.
+            let (n, is, small, _) = u32_read b it.are_bytes it.decodes in
+            let made = gives b n small (decoded v b it ∙ ap some (sym is)) in
+            let same : f n % 4294967296 ≡ (f n % 4294967296 % 4294967296) % 4294967296 = omega in
+            (int u32 (pos (bits n % 4294967296)),
+              subst {A = Option Bytes}
+                (λ o.
+                  Represents (int_type u32) p (int u32 (pos (bits n % 4294967296)))
+                    (elim o [ some new ↦ new | none ↦ λ _. uninit ]))
+                (sym made) (wrapped it (bits n)),
+              (n, is, small, ap (λ m. int u32 (pos m)) same));
+      }
+
+  -- The equation is `refl`.
+  pub a_u32_exchange :
+      {F : Frame} {sources : List Operand} {ty : Ty} {p : Pointer} {u : Value} (old : ℕ)
+      → atomic_in F ty ≡ some (int_layout D.target u32)
+      → old < 4294967296
+      → HasType (int_type u32) u
+      → WordOp F
+          (intrinsic (Intrinsic.compare_exchange acquire_release ty) sources)
+          [ ptr p, int u32 (pos old), u ]
+          (int_type u32)
+          p true
+          λ v w. (n : ℕ) × (int u32 (pos n) ≡ v) × (only_if (eqb n old) u ≡ w)
+  a_u32_exchange {F} {sources} {ty} {p} {u} old found small typed =
+      let expected = int_typed u32 (pos old) (u32_fits old small) in
+      let (m, is, _, read) =
+        u32_read expected.bytes (stored_are_bytes expected) (stored_decodes expected) in
+      let it =
+        an_exchange {F = F} {sources = sources} {ty = ty} {p = p} atomic_u32 found
+          {old = int u32 (pos old)} old
+          (ap (λ b. bind b (read_number D.target.endianness (type_size (int_type u32))))
+              expected.encodes
+            ∙ read
+            ∙ ap (λ v. some (RattleOwnership.Values.number_of v)) is)
+          typed in
+      record {
+        op = it.op;
+        finds_a_number = it.finds_a_number;
+        result = it.result;
+        does = it.does;
+        is_reading = it.is_reading;
+        answers = it.answers;
+        writes = λ v b represents.
+            let (w, stores, (bytes, again, wrote)) = it.writes v b represents in
+            let (n, is_n, _, read_n) = u32_read bytes again.are_bytes again.decodes in
+            (w, stores, (n, is_n,
+              ap (λ o. bind o λ k. only_if (eqb k old) u) (sym read_n) ∙ wrote));
+      }
+
+  pub u32_value : {v : Value} → HasType (int_type u32) v → (n : ℕ) × (int u32 (pos n) ≡ v)
+  u32_value {v} typed =
+      let (is, fitting) = typed_int typed in
+      let n = to_bits u32 (integer_of v) in
+      (n,
+        ap (λ ok. int u32 (cond ok (pos n) (RattleIntegers.Integer.difference n 4294967296)))
+            (sym (u32_fits n (to_bits-lt u32 (integer_of v))))
+          ∙ ap (int u32) (from_bits-to_bits u32 (integer_of v) fitting)
+          ∙ sym is)
+
+  pub not_that : {flag : Value} (key : ℕ)
+      → HasType (int_type u32) flag
+      → ¬ (integer_of flag ≡ from_bits u32 key)
+      → eqb (to_bits u32 (integer_of flag)) key ≡ false
+  not_that {flag} key typed other =
+      let differs : ¬ (to_bits u32 (integer_of flag) ≡ key) = λ e. other (
+        sym (from_bits-to_bits u32 (integer_of flag) (typed_int typed).1) ∙ ap (from_bits u32) e) in
+      grind

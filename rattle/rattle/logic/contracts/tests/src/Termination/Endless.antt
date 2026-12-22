@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program whose calls never stop has no total guarantee.
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use Call, Invocation, Op, Room, reserve
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use missed_writes, mover
+from RattleMachine.Machine use Starts, Step, has_returned, is_asleep, moves, running, schedules
+from RattleMachine.Proofs.Fairness use EndlessRun, as_run
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.Thread use Caller, Thread, ThreadStep, at_node, calls, new_thread, reserves
+from RattleMachine.World use World
+from RattleSep.Conclusion use EndsFairly, Guarantee, Guarantees, sets_back
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use Node, Tree, graft, node, op, pure, root, trigger, ◌>>=◌, ◌⊕◌
+from RattleTriples.Fold use may_deadlock
+from RattleTriples.Outside use Outside
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+pub data LeadsTo {A : Type 0} (callee : Invocation)
+    : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Type 0 where
+  at_call : (next : Value → Tree (Op ⊕ Call) A) → LeadsTo callee (op (inr callee) next)
+  at_reserve : (room : Room) (next : Unit {0} → Tree (Op ⊕ Call) A)
+      → LeadsTo callee (root (next tt))
+      → LeadsTo callee (op (inl (reserve room)) next)
+
+-- Apart from reserving room, the first thing that the tree does is this call.
+pub record FirstCalls {A : Type 0} (t : Tree (Op ⊕ Call) A) (callee : Invocation) : Type 0 where
+  pub leads : LeadsTo callee (root t)
+
+pub calls_now : (callee : Invocation) → FirstCalls (trigger {E = Op ⊕ Call} (inr callee)) callee
+calls_now callee = record { leads = subst (LeadsTo callee) (sym (root-node _)) (at_call pure) }
+
+pub calls_later : {A : Type 0} {callee : Invocation} (room : Room) (t : Tree (Op ⊕ Call) A)
+    → FirstCalls t callee
+    → FirstCalls (node (op (inl (reserve room)) λ _. t)) callee
+calls_later {callee} room t h = record {
+  leads = subst (LeadsTo callee) (sym (root-node _)) (at_reserve room (λ _. t) h.leads);
+}
+
+grafted :
+    {A B : Type 0} {callee : Invocation} (k : A → Tree (Op ⊕ Call) B)
+    (n : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A))
+    → LeadsTo callee n
+    → LeadsTo callee (graft (λ a. root (k a)) (λ u. u >>= k) n)
+grafted k _ (at_call next) = at_call λ v. next v >>= k
+grafted {callee} k _ (at_reserve room next rest) =
+    at_reserve room (λ a. next a >>= k)
+      (subst (LeadsTo callee) (sym (root-bind (next tt) k)) (grafted k (root (next tt)) rest))
+
+pub calls_first :
+    {A B : Type 0} {t : Tree (Op ⊕ Call) A} {callee : Invocation} (k : A → Tree (Op ⊕ Call) B)
+    → FirstCalls t callee
+    → FirstCalls (t >>= k) callee
+calls_first {t} {callee} k h = record {
+  leads = subst (LeadsTo callee) (sym (root-bind t k)) (grafted k (root t) h.leads);
+}
+
+pub calls_next : {A B : Type 0} {callee : Invocation} (a : A) (k : A → Tree (Op ⊕ Call) B)
+    → FirstCalls (k a) callee
+    → FirstCalls (pure a >>= k) callee
+calls_next {callee} a k h = subst (λ t. FirstCalls t callee) (sym (pure-bind a k)) h
+
+mod _ {I : Type 0} (program : Program) (call_of : I → Invocation) (after : I → I)
+    (goes_on : (i : I) → FirstCalls (enter program (call_of i)) (call_of (after i))) where
+  -- A thread on its way to one of the calls.
+  abbrev Stage : Type 0
+  Stage =
+      (i : I) × (top : Node (Op ⊕ Call) Value (Tree (Op ⊕ Call) Value)) × List Caller
+      × LeadsTo (call_of i) top
+
+  abbrev thread_of : Stage → Thread
+  thread_of stage = at_node stage.1 stage.2
+
+  abbrev advance_from :
+      (i : I) (top : Node (Op ⊕ Call) Value (Tree (Op ⊕ Call) Value)) (callers : List Caller)
+      → LeadsTo (call_of i) top
+      → (later : Stage) × ThreadStep program (at_node top callers) (thread_of later)
+  advance_from i _ callers (at_call next) = ((after i, root (enter program (call_of i)),
+        next ∷ callers, (goes_on i).leads),
+      calls (call_of i) next callers)
+  advance_from i _ callers (at_reserve room next rest) =
+      ((i, root (next tt), callers, rest), reserves room next callers)
+
+  abbrev advance :
+      (now : Stage) → (later : Stage) × ThreadStep program (thread_of now) (thread_of later)
+  advance now = advance_from now.0 now.1 now.2 now.3
+
+  still_running :
+      {callee : Invocation} (top : Node (Op ⊕ Call) Value (Tree (Op ⊕ Call) Value))
+      (callers : List Caller)
+      → LeadsTo callee top
+      → false ≡ has_returned (at_node top callers)
+  still_running _ _ (at_call _) = refl
+  still_running _ _ (at_reserve _ _ _) = refl
+
+  abbrev first_stage : I → Stage
+  first_stage i = (i, op (inr (call_of i)) pure, [], at_call pure)
+
+  mod _ (first_call : I) (w : World) (awake : is_asleep w 0 ≡ false) where
+    abbrev stage_at : (time : ℕ) → Stage
+    stage_at zero = first_stage first_call
+    stage_at (suc k) = (advance (stage_at k)).0
+
+    abbrev thread_at : ℕ → Thread
+    thread_at k = thread_of (stage_at k)
+
+    pub never_returns : (k : ℕ) → false ≡ has_returned (thread_at k)
+    never_returns k = still_running (stage_at k).1 (stage_at k).2 (stage_at k).3
+
+    pub step_at : (k : ℕ)
+        → (s : Step program (running [ thread_at k ] w) (running [ thread_at (suc k) ] w)) × (mover
+              s
+            ≡ some (0, thread_at k))
+          × ((outside : Outside) → false ≡ sets_back outside s)
+          × ([] ≡ missed_writes s)
+    step_at k =
+        (schedules [ thread_at k ] w 0 (thread_at k) refl awake (moves (advance (stage_at k)).1),
+          refl, λ _. refl, refl)
+
+    abbrev pub calling_forever : EndlessRun program
+    calling_forever = record {
+      threads = λ k. [ thread_at k ];
+      world = λ _. w;
+      step = λ k. (step_at k).0;
+    }
+
+    never_ends_fairly : (outside : Outside)
+        → ¬ (EndsFairly program outside (running [ new_thread (call_of first_call) ] w))
+    never_ends_fairly outside ends = ends (record {
+      run = as_run calling_forever;
+      starts = refl;
+      endless = λ k. ([ thread_at k ], w, refl);
+      quiet = (λ _. 0, λ k. ap (λ b. cond b 1 0) ((step_at k).2 outside));
+      fair = record {
+        to_threads = elim [
+          | zero ↦ λ k. (k, omega, λ _. (thread_at k, (step_at k).1))
+          | suc t ↦ λ k. (k, omega, λ (clash : false ≡ true). absurd (cc only clash))
+        ];
+        to_writes =
+            λ _. (0, λ k _. subst (NoneBelow (length w.history.accesses)) (step_at k).3 refl);
+      };
+    })
+
+  pub not_total {κ} : (i : I) (w : World)
+      → is_asleep w 0 ≡ false
+      → Starts program (call_of i) (running [ new_thread (call_of i) ] w)
+      → (g : Guarantee {κ}) → may_deadlock g.fold ≡ false
+      → ¬ (Guarantees program (call_of i) g)
+  not_total i w awake starts g careful kept =
+      never_ends_fairly i w awake g.outside ((kept _ starts).ends_fairly careful)

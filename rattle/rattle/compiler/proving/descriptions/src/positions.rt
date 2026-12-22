@@ -1,0 +1,516 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! antt takes parameters and fields by position, so reordering them could change a contract. A header
+//! therefore has to spell each one with its own name or `_`, and after a reordering it is refused.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use crate::clauses::beside::BESIDE;
+use crate::clauses::{LIMIT, kind_of, name_of as parameter_name};
+use crate::data::{model_member, written_variants};
+use crate::terms::name_of;
+use crate::traits::ghost_members;
+use crate::{Error, Written};
+use antt::Import;
+use base::{ItemId, Name};
+use std::collections::{BTreeMap, BTreeSet};
+use types::location::takes_location;
+use types::{Field, Form, HeadRef, ItemRef, KindRef, OwnerRef, ProofView, Variant};
+
+/// A name that a clause can give a constructor, after any path, with its fields' names.
+#[derive(Drop)]
+pub struct Constructor {
+    name: String,
+    /// Its type's, as the crate's `types` has it.
+    owner: String,
+    /// That type, and the index of its variant.
+    variant: (ItemId, usize),
+    fields: Vec<String>,
+}
+
+#[derive(Drop)]
+pub struct Constructors {
+    all: Vec<Constructor>,
+    /// The whole paths of the modules that have one type's constructors, with that type.
+    modules: BTreeMap<String, String>,
+    /// The functions that `specs/` declares, by their paths.
+    of_specs: BTreeSet<Name>,
+}
+
+/// Those of each variant, and of each struct in a ring.
+pub fn constructors_in(
+    all: &BTreeMap<ItemId, Written<'_>>,
+    of_specs: BTreeSet<Name>,
+) -> Constructors {
+    let (mut found, mut modules) = (Vec::new(), BTreeMap::new());
+    for written in all.values() {
+        if let KindRef::Type(it) = &written.item.kind() {
+            let owner = name_of(written.item.get());
+            let is_enum = it.get().is_enum();
+            if is_enum || written.choices.rings.contains_key(&written.item.id()) {
+                for (index, variant) in it.get().variants().iter().enumerate() {
+                    let plain = if is_enum { variant.name() } else { "make" };
+                    let place = (written.item.id(), index);
+                    add_constructor(String::from(plain), &owner, place, variant, &mut found);
+                    add_constructor(
+                        format!("{owner}::{plain}"),
+                        &owner,
+                        place,
+                        variant,
+                        &mut found,
+                    );
+                }
+            }
+            let krate = written.item.krate();
+            modules.insert(format!("Rattle.{krate}.types.{owner}"), owner.clone());
+            modules.insert(format!("types.{owner}"), owner);
+        }
+    }
+    Constructors {
+        all: found,
+        modules,
+        of_specs,
+    }
+}
+
+fn add_constructor(
+    name: String,
+    owner: &str,
+    place: (ItemId, usize),
+    variant: &Variant,
+    found: &mut Vec<Constructor>,
+) {
+    if !reorderable_fields(variant).is_empty() {
+        found.push(Constructor {
+            name,
+            owner: String::from(owner),
+            variant: place,
+            fields: fields_as_written(variant),
+        });
+    }
+}
+
+/// Their names, in the order in which a constructor takes them.
+pub fn fields_as_written(variant: &Variant) -> Vec<String> {
+    let mut written: Vec<&Field> = variant.fields().iter().collect();
+    written.sort_by_key(|it| it.position());
+    written.iter().map(|it| String::from(it.name())).collect()
+}
+
+/// Code tells a variant's fields apart by their names only if it has several, in braces.
+fn reorderable_fields(variant: &Variant) -> Vec<String> {
+    let mut names = Vec::new();
+    if matches!(variant.form(), Form::Braces) && variant.fields().len() > 1 {
+        for field in variant.fields() {
+            names.push(String::from(field.name()));
+        }
+    }
+    names
+}
+
+/// `model` is the item's `impl Model` or `impl Owns`, and `imports` has each import of the crate.
+pub fn check_positions(
+    written: Written<'_>,
+    model: Option<Written<'_>>,
+    constructors: &Constructors,
+    imports: &[Import],
+) -> Result<(), Error>
+    panics_only_if { AnttMayPanic }
+{
+    for text in &texts_of(written) {
+        for constructor in &constructors.all {
+            if !applies_by_name(text, constructor, constructors, written, imports) {
+                let (ty, index) = constructor.variant;
+                return Err(Error::MisplacedFieldOf(ty, index));
+            }
+        }
+    }
+
+    if let Some(model) = model
+        && let KindRef::Type(it) = &written.item.kind()
+    {
+        let is_owned = it.get().proof_view() == ProofView::Custom;
+        if is_owned && reaches_fields_out_of_order(written.item) {
+            return Err(Error::PrivateFieldFirst);
+        }
+        if !is_owned && !models_by_name(it.get().variants(), model) {
+            return Err(Error::MisplacedField);
+        }
+    }
+
+    match written.syntax.kind() {
+        syntax::ItemKind::Function(function) if hides_an_import(written, function, imports) => Err(
+            Error::AmbiguousName,
+        ),
+        syntax::ItemKind::Function(function) => check_function(written.item, function),
+        _ => Ok(()),
+    }
+}
+
+/// Whether its spec names its own clauses, where an import gives those names another meaning.
+fn hides_an_import(written: Written<'_>, function: syntax::Function<'_>, imports: &[Import]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let (clauses, mut names_clauses) = (function.clauses(), false);
+    for index in 0..clauses.len() {
+        if kind_of(&clauses.element(index)).as_str() == BESIDE {
+            names_clauses = true;
+        }
+    }
+    if !names_clauses {
+        return false;
+    }
+
+    for import in imports {
+        if import.scope.has_start_of(&written.location())
+            && (import.whole_path("requires").is_some() || import.whole_path("ensures").is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_function(item: ItemRef<'_>, function: syntax::Function<'_>) -> Result<(), Error>
+    panics_only_if { AnttMayPanic }
+{
+    let mut names = Vec::new();
+    let parameters = function.parameters();
+    for index in 0..parameters.len() {
+        names.push(String::from(parameter_name(function, parameters.element(index))));
+    }
+    if takes_location(item.get()) {
+        names.push(String::from("_"));
+    }
+
+    let clauses = function.clauses();
+    for index in 0..clauses.len() {
+        let clause = clauses.element(index);
+        let (text, is_spec) = (clause.text().as_str(), clause.keyword().as_str() == "spec");
+
+        let is_bound = if kind_of(&clause).as_str() == LIMIT {
+            each_binds(&antt::arguments(text, "limited_to", 0), 1, &names)
+        } else if kind_of(&clause).as_str() == BESIDE {
+            each_binds(&antt::arguments(text, "partial", 0), 1, &names)
+                && each_binds(&antt::arguments(text, "total", 0), 1, &names)
+                && each_binds(&antt::arguments(text, "total_if", 0), 1, &names)
+                && each_binds(&antt::arguments(text, "total_if", 1), 1, &names)
+        } else {
+            !is_spec || spec_binds(text, &names)
+        };
+        if !is_bound {
+            return Err(Error::MisplacedBinder);
+        }
+
+        let is_rows = is_spec && clause.name().is_some_and(|it| it.as_str() == "rows");
+        if (clause.has_star() || is_rows) && reaches_fields_out_of_order(item) {
+            return Err(Error::PrivateFieldFirst);
+        }
+    }
+    Ok(())
+}
+
+/// The parameters follow `this-call`, and in a `_triple` the thread's account as well.
+fn spec_binds(text: &str, names: &[String]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    triples_bind(text, "partial", 1, names)
+        && triples_bind(text, "total", 1, names)
+        && triples_bind(text, "partial_triple", 2, names)
+        && triples_bind(text, "total_triple", 2, names)
+        && rules_bind(text, names)
+        && locks_bind(text, names)
+        && each_binds(&antt::arguments(text, "performs_only", 0), 1, names)
+}
+
+/// This is `total_if ends allows pre run post`.
+fn rules_bind(text: &str, names: &[String]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let mut with_result = names.to_vec();
+    with_result.push(String::from("result"));
+
+    each_binds(&antt::arguments(text, "total_if", 0), 1, names)
+        && each_binds(&antt::arguments(text, "total_if", 1), 1, names)
+        && each_binds(&antt::arguments(text, "total_if", 2), 1, names)
+        && each_binds(&antt::arguments(text, "total_if", 4), 1, &with_result)
+}
+
+/// These are `acquiring allows debt total_if run post` and `releasing allows debt run`.
+fn locks_bind(text: &str, names: &[String]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let mut with_result = names.to_vec();
+    with_result.push(String::from("result"));
+
+    each_binds(&antt::arguments(text, "acquiring", 0), 1, names)
+        && each_binds(&antt::arguments(text, "acquiring", 2), 1, names)
+        && each_binds(&antt::arguments(text, "acquiring", 4), 1, &with_result)
+        && each_binds(&antt::arguments(text, "releasing", 0), 1, names)
+        && each_binds(&antt::arguments(text, "releasing", 1), 1, names)
+}
+
+/// A triple is `head allows pre run post`.
+fn triples_bind(text: &str, head: &str, first: usize, names: &[String]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let mut with_result = names.to_vec();
+    with_result.push(String::from("result"));
+
+    each_binds(&antt::arguments(text, head, 0), first, names)
+        && each_binds(&antt::arguments(text, head, 1), first, names)
+        && each_binds(&antt::arguments(text, head, 3), first, &with_result)
+}
+
+fn each_binds(conditions: &[String], first: usize, names: &[String]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    for condition in conditions {
+        if !binds(condition, first, names) {
+            return false;
+        }
+    }
+    true
+}
+
+fn models_by_name(variants: &[Variant], model: Written<'_>) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    for variant in variants {
+        for member in ghost_members(model.syntax) {
+            if let Some(function) = member.value
+                && member.name == model_member(variant)
+                && !binds(function.as_str(), 0, &reorderable_fields(variant))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether it is a λ that has these names, from its binder `first` on.
+fn binds(text: &str, first: usize, names: &[String]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let binders = antt::binders(text);
+    for (index, name) in names.iter().enumerate() {
+        match binders.get(first.saturating_add(index)) {
+            Some(binder) if stands_for(binder, name) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Any path may lead to the constructor, but one to another type's module, one to a function of the specs,
+/// and one that is imported from elsewhere.
+fn applies_by_name(
+    text: &str,
+    constructor: &Constructor,
+    constructors: &Constructors,
+    written: Written<'_>,
+    imports: &[Import],
+) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    // This only saves parsing.
+    if !text.contains(constructor.name.rsplit(':').next().unwrap_or_default()) {
+        return true;
+    }
+
+    for (index, field) in constructor.fields.iter().enumerate() {
+        let uses = antt::arguments_by_last_part(text, &constructor.name, index);
+        for (which, it) in uses.iter().enumerate() {
+            let is_right = stands_for(&it.argument, field)
+                || is_of_another_type(&it.name, constructor, &constructors.modules)
+                || is_of_the_specs(&it.name, &constructors.of_specs)
+                || is_from_elsewhere(&it.name, constructor, constructors, written, imports)
+                || it.ends_a_pattern
+                    && has_another_count(text, which, constructor, &constructors.all);
+            if !is_right {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_of_another_type(
+    path: &str,
+    constructor: &Constructor,
+    modules: &BTreeMap<String, String>,
+) -> bool {
+    let owner = path.rsplit_once('.').and_then(|it| modules.get(it.0));
+    !constructor.name.contains(':') && owner.is_some_and(|it| *it != constructor.owner)
+}
+
+fn is_of_the_specs(path: &str, declared: &BTreeSet<Name>) -> bool {
+    path.strip_prefix("specs.")
+        .is_some_and(|name| declared.contains(&Name::new(name)))
+}
+
+/// Whether an import brings the path's first name, and none brings it from where `constructor` is declared.
+fn is_from_elsewhere(
+    path: &str,
+    constructor: &Constructor,
+    constructors: &Constructors,
+    written: Written<'_>,
+    imports: &[Import],
+) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let (own_types, mut is_imported) = (format!("Rattle.{}.types.", written.item.krate()), false);
+    // No import takes these paths over, though one that a field's name hides may be spelled so.
+    if path.starts_with("types.") || path.starts_with(own_types.as_str()) {
+        return false;
+    }
+
+    for import in imports {
+        if import.scope.has_start_of(&written.location())
+            && let Some(whole) = import.whole_path(path)
+        {
+            if whole.starts_with(own_types.as_str())
+                && !is_of_another_type(&whole, constructor, &constructors.modules)
+            {
+                return false;
+            }
+            is_imported = true;
+        }
+    }
+    is_imported
+}
+
+/// antt picks among constructors of one name by their types, and a pattern has all of the fields of
+/// the one that it picks. Whether this one has fewer or more than `constructor`.
+fn has_another_count(
+    text: &str,
+    which: usize,
+    constructor: &Constructor,
+    all: &[Constructor],
+) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let count = constructor.fields.len();
+    for index in 0..=count {
+        let uses = antt::arguments_by_last_part(text, &constructor.name, index);
+        let Some(argument) = uses.get(which).map(|it| it.argument.trim_start()) else {
+            return false;
+        };
+        if argument.is_empty() {
+            return index < count;
+        }
+        // An implicit argument is no field, and a name after the last field may be an operator.
+        let is_field = match argument.chars().next() {
+            Some('(' | '[') => true,
+            Some(first) if first.is_alphanumeric() || first == '_' => {
+                index < count
+                    || argument == "_"
+                    || is_named_at(index, argument, &constructor.name, all)
+            }
+            _ => false,
+        };
+        if !is_field {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a constructor of this name has such a field there.
+fn is_named_at(index: usize, field: &str, name: &str, all: &[Constructor]) -> bool {
+    all.iter().any(|it| it.name == name && it.fields.get(index).is_some_and(|it| it == field))
+}
+
+fn stands_for(spelling: &str, name: &str) -> bool {
+    spelling == name || spelling == "_"
+}
+
+/// An `impl Owns`, a starred clause or a row sees MIR's values, where a struct's public fields come first.
+fn reaches_fields_out_of_order(item: ItemRef<'_>) -> bool {
+    let (mut rest, mut seen) = (vec![item], BTreeSet::new());
+    while let Some(next) = rest.pop() {
+        if seen.insert(next.id()) {
+            if has_fields_out_of_order(next) {
+                return true;
+            }
+            push_named_types(next, &mut rest);
+        }
+    }
+    false
+}
+
+fn has_fields_out_of_order(item: ItemRef<'_>) -> bool {
+    if let KindRef::Type(it) = &item.kind() {
+        for variant in it.get().variants() {
+            for (index, field) in variant.fields().iter().enumerate() {
+                if field.position() as usize != index {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A method also sees its impl's `Self`.
+fn push_named_types<'a>(item: ItemRef<'a>, found: &mut Vec<ItemRef<'a>>) {
+    for ty in item.types() {
+        if let HeadRef::Named(it) = &ty.head_ref() {
+            found.push(it.item());
+        }
+    }
+
+    if let KindRef::Function(function) = &item.kind()
+        && let OwnerRef::Impl(owner) = &function.owner()
+    {
+        found.push(owner.item());
+    }
+}
+
+/// Those that the imports around an item give.
+pub fn terms_around(written: Written<'_>) -> Vec<String> {
+    let mut texts = Vec::new();
+    for import in written.imports {
+        if !import.terms.is_empty() && import.scope.has_start_of(&written.location()) {
+            texts.push(import.terms.clone());
+        }
+    }
+    texts
+}
+
+/// All the antt text of an item's header. If it has any, the terms of the imports around it count too.
+pub fn texts_of(written: Written<'_>) -> Vec<String> {
+    let mut texts = Vec::new();
+    if let syntax::ItemKind::Function(function) = written.syntax.kind() {
+        let clauses = function.clauses();
+        for index in 0..clauses.len() {
+            texts.push(String::from(clauses.element(index).text().as_str()));
+        }
+    }
+
+    for member in ghost_members(written.syntax) {
+        if let Some(ty) = member.ty {
+            texts.push(String::from(ty.as_str()));
+        }
+        if let Some(value) = member.value {
+            texts.push(String::from(value.as_str()));
+        }
+    }
+
+    for variant in written_variants(written) {
+        if let syntax::Fields::Named(all) | syntax::Fields::Tuple(all) = variant {
+            for index in 0..all.len() {
+                if let syntax::FieldKind::Ghost { ty, .. } = all.element(index).kind() {
+                    texts.push(String::from(ty.as_str()));
+                }
+            }
+        }
+    }
+
+    if !texts.is_empty() {
+        texts.append(&mut terms_around(written));
+    }
+    texts
+}

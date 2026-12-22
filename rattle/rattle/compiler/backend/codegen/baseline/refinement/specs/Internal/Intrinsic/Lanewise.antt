@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/vector/lanes.rt` emits: loops over lanes, and one lane of an operand.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Binds, Fragment, Given, Is, Nothing, When, WithLabel, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Add, Address, Alu, And, Below, Bits16, Bits32, Bits64, Bits8, Cmov, Cmp,
+    Load, Mem, Mov, NotEqual, Rax, Rbp, Rcx, Rdx, Reg, Rsi, Shift, ShiftImm, Shl, Shr, Store
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    FindLocal, JumpWhen, LoadScalar, LoadWord, Never, PutAddress, Read, Spill, StoreWord, is_scalar,
+    local_address, operand_repr, scalar_width, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, above, below, deeper, is_long, local_repr, scalar_repr, spare_of
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector
+from Rattle.x64_refinement.specs.Internal.Long use LoadLong, LoadPair, StorePair, is_long_operand
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use LoadSize
+from Rattle.x64_refinement.specs.Internal.Number.Integer use all_ones
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use CompareWith
+from RattleLanguage.Syntax use
+    Local, Mask, Operand, constant, copy, first_lanes, set_bits, top_bits, true_lanes
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- The base-two logarithm of a lane's size.
+abbrev pub log_size : (lane : Repr) → ℕ
+log_size (scalar_repr kind) = elim (scalar_width kind) [
+  | Bits8 ↦ 0
+  | Bits16 ↦ 1
+  | Bits32 ↦ 2
+  | Bits64 ↦ 3
+]
+log_size _ = 4
+
+-- A lane's bytes, to and from `rdx:rax`.
+abbrev pub LoadBytes : (lane : Repr) → Address → Fragment
+LoadBytes (scalar_repr kind) from = Is (Load Rax (scalar_width kind) from)
+LoadBytes _ from = LoadPair from
+
+abbrev pub StoreBytes : (lane : Repr) → Address → Fragment
+StoreBytes (scalar_repr kind) to = Is (Store (scalar_width kind) to Rax)
+StoreBytes _ to = StorePair to
+
+-- ## Loops
+
+-- A loop keeps the number of lanes, and then the current one, in the two words past this depth.
+abbrev pub count_depth : (loop : ℕ) → ℕ
+count_depth loop = deeper loop 8 8
+
+abbrev pub lanes_depth : (loop : ℕ) → ℕ
+lanes_depth loop = deeper (count_depth loop) 8 8
+
+abbrev pub count_at : (loop : ℕ) → Address
+count_at loop = below Rbp (count_depth loop)
+
+abbrev pub index_at : (loop : ℕ) → Address
+index_at loop = below Rbp (lanes_depth loop)
+
+abbrev pub NextLane : (loop : ℕ) → Fragment
+NextLane loop =
+    Is (Mov Rax (Mem (index_at loop))) ▹ Is (Alu Add Rax (small 1)) ▹ StoreWord (index_at loop) Rax
+
+-- A vector has at least one lane.
+abbrev pub EachLane : (loop : ℕ) (body : Fragment) → Fragment
+EachLane loop body =
+    WithLabel
+      λ start. Binds start ▹ body ▹ NextLane loop ▹ JumpWhen Rax Below (Mem (count_at loop)) start
+
+mod _ (plan : Plan) where
+  abbrev pub lane_repr : Local → Repr
+  lane_repr local = local_repr plan (spare_of plan local)
+
+  abbrev pub OnVector : Operand → (Local → Fragment) → Fragment
+  OnVector (copy local) code = Given (IsVector plan local) (code local)
+  OnVector (constant _ _) _ = Never
+
+  -- Leaves the number in `rax`.
+  abbrev pub CountLanes : Local → Fragment
+  CountLanes local =
+      LoadSize plan Rax (local_repr plan local) ▹ Is (ShiftImm Shr Rax (log_size (lane_repr local)))
+
+  abbrev pub StartLanes : (loop : ℕ) → Local → Fragment
+  StartLanes loop local =
+      CountLanes local
+      ▹ Spill plan loop Rax
+      ▹ Is (Mov Rax (small 0))
+      ▹ Spill plan (count_depth loop) Rax
+
+  -- Leaves the address of lane `rcx` in `rsi`.
+  abbrev pub FindLane : Local → Fragment
+  FindLane local =
+      FindLocal plan Rsi local
+      ▹ PutAddress Rsi (local_address plan Rsi local)
+      ▹ Is (ShiftImm Shl Rcx (log_size (lane_repr local)))
+      ▹ Is (Alu Add Rsi (Reg Rcx))
+
+  abbrev pub LoadLane : Local → Fragment
+  LoadLane local = FindLane local ▹ LoadBytes (lane_repr local) (above Rsi 0)
+
+  -- ## Operands
+
+  -- It stands for itself in every lane.
+  abbrev pub is_plain : Operand → Bool
+  is_plain source =
+      is_scalar (operand_repr plan source) || is_long plan.shapes (operand_repr plan source)
+
+  abbrev pub in_lane : Operand → Operand
+  in_lane (copy local) = cond (is_plain (copy local)) (copy local) (copy (spare_of plan local))
+  in_lane other = other
+
+  abbrev pub LoadPlain : Operand → Fragment
+  LoadPlain source =
+      cond (is_long_operand plan source) (LoadLong plan Rax Rdx source) (LoadScalar plan Rax source)
+
+  -- Loads an integer that isn't negative into `rcx`, stopping at the largest word.
+  abbrev pub LoadIndex : Operand → Fragment
+  LoadIndex source =
+      LoadLong plan Rcx Rdx source
+      ▹ Is (Mov Rax all_ones)
+      ▹ Is (Alu Cmp Rdx (small 0))
+      ▹ Is (Cmov NotEqual Rcx Rax)
+
+  -- Leaves bit `rcx` of an integer in `rax`.
+  abbrev pub TestBit : Operand → Fragment
+  TestBit source =
+      LoadLong plan Rax Rdx source
+      ▹ Is (Alu Cmp Rcx (small 64))
+      ▹ Is (Cmov AboveOrEqual Rax Rdx)
+      ▹ Is (Shift Shr Rax)
+      ▹ Is (Alu And Rax (small 1))
+
+  mod _ (loop : ℕ) where
+    -- Puts a vector's current lane in its spare.
+    abbrev pub Fetch : Operand → Fragment
+    Fetch source = When (not (is_plain source)) (
+        OnVector source λ local.
+          Is (Mov Rcx (Mem (index_at loop)))
+          ▹ FindLane local
+          ▹ Read plan (spare_of plan local) (above Rsi 0))
+
+    abbrev pub FetchAll : List Operand → Fragment
+    FetchAll [] = Nothing
+    FetchAll (first ∷ rest) = Fetch first ▹ FetchAll rest
+
+    -- Leaves its current lane in `rdx:rax`.
+    abbrev pub LaneOf : Operand → Fragment
+    LaneOf source =
+        cond (is_plain source) (LoadPlain source)
+          (OnVector source λ local. Is (Mov Rcx (Mem (index_at loop))) ▹ LoadLane local)
+
+    -- Leaves 1 in `rax` if the current lane is active, and otherwise 0.
+    abbrev pub TestMask : Mask → Fragment
+    TestMask (true_lanes source) = Fetch source ▹ LoadScalar plan Rax (in_lane source)
+    TestMask (top_bits source) =
+        Fetch source
+        ▹ LoadWord Rcx (8 * 2 ^ log_size (operand_repr plan (in_lane source)) - 1)
+        ▹ TestBit (in_lane source)
+    TestMask (set_bits source) = Is (Mov Rcx (Mem (index_at loop))) ▹ TestBit source
+    TestMask (first_lanes source) =
+        LoadIndex source ▹ Is (Mov Rax (Reg Rcx)) ▹ CompareWith Above (Mem (index_at loop))

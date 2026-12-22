@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which trait a witness shows, and what a bound has at each place.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.borrowck.specs.Internal.Known.Reading use HaveRoles
+from Rattle.borrowck.specs.Internal.Known.Roles use AllFix, Assigns, Fixes, Keeps, role_for
+from Rattle.borrowck.specs.Internal.Known.Witnesses use IsAtPlace, IsTraitOf
+from Rattle.borrowck.specs.Lemmas.OnEvidence.Roles use
+    Refines, assigned_refines, fixes_later, kept_refines, role_kept
+from Rattle.borrowck.specs.Lemmas.Reading use with_some
+from Rattle.known.specs.Lemmas.Families use asked_get, length-asked
+from Rattle.known.specs.Lemmas.Kinded use with_item
+from Rattle.known.specs.Lemmas.Roles use fills_each, is_for_at, role_at
+from Rattle.known.specs.Roles use Role, Rows, asked, filled, is_for, plain, witness
+from Rattle.known.specs.Witnesses use IsBound
+from Rattle.known.specs.World use IsReadable, Reach
+from Rattle.types.specs.Checks.Kinds use
+    Binds, HasArguments, Suits, World, asked_at, family_at, impl_shows, is_binding, lifetime_count,
+    parameter_count, parameter_shows, part_shows, shows, shows_within
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.specs.Lemmas.Closure.Closed use All-found
+from Rattle.types.specs.Table use Has, node_at
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.types use head-Head as Head, item-Generics as Generics, table-Ty as Ty
+from RattleLemmas.Options use IsSome, IsSomeAnd, and_then
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLemmas.Proofs.Rules use elements
+from RattleLists.Cases use same_or_not
+from RattleLists.Elements use at_take
+from native.List use drop, get_elem?, length, take
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌≡◌
+
+slice_get-drop : (count : ℕ) (types : List Ty) (index : ℕ)
+    → get_elem? (drop count types) index ≡ get_elem? types (count + index)
+slice_get-drop zero _ index = let same : 0 + index ≡ index = omega only in rw same
+slice_get-drop (suc _) [] _ = refl
+slice_get-drop (suc count) (_ ∷ rest) index =
+    let same : suc count + index ≡ suc (count + index) = omega only in
+    rw same (slice_get-drop count rest index)
+
+pub is_kinded : (world : Reach) (table : Table) (generics : Generics) (ty : Ty) (head : Head)
+    → IsReadable world table generics
+    → Has table ty
+    → (node_at table ty).head ≡ head
+    → HasArguments world.full table generics head
+        (node_at table ty).lifetimes
+        (node_at table ty).children
+unfolding IsReadable
+is_kinded _ _ _ ty _ readable has same = rw (← same) (readable.0.entries ty has).arguments
+
+mod _ (world : World) (table : Table) (generics : Generics) where
+  -- One step of `shows`.
+  abbrev pub shown_by : Head → (outer : Option ℕ) → Option ℕ
+  shown_by head outer = elim head [
+    | Head.Parameter index ↦ parameter_shows table generics index
+    | Head.Impl id ↦ impl_shows world id
+    | Head.BuiltIn id ↦ Some id
+    | Head.Part index ↦ and_then (λ trait. part_shows world trait index) outer
+    | Head.Apply index ↦ and_then (λ trait. family_at world trait index) outer
+    | _ ↦ None
+  ]
+
+  abbrev first_shows : (fuel : ℕ) → Ty → Option ℕ
+  first_shows fuel ty =
+      and_then (λ first. shows_within world table generics fuel first)
+        (get_elem? (node_at table ty).children 0)
+
+  one_step : (fuel : ℕ) (ty : Ty)
+      → shows_within world table generics (suc fuel) ty
+        ≡ shown_by (node_at table ty).head (first_shows fuel ty)
+  one_step _ _ = refl
+
+  step_more : (head : Head) (outer more : Option ℕ) (trait : ℕ)
+      → ((it : ℕ) → outer ≡ Some it → more ≡ Some it)
+      → shown_by head outer ≡ Some trait
+      → shown_by head more ≡ Some trait
+  step_more (Head.Part _) outer _ trait same shown =
+      by_bind outer _ {b = trait} shown λ it found is. rw (same it found) is
+  step_more (Head.Apply _) outer _ trait same shown =
+      by_bind outer _ {b = trait} shown λ it found is. rw (same it found) is
+  step_more _ _ _ _ _ shown = shown
+
+  shows_more : (fuel more : ℕ) (ty : Ty) (trait : ℕ)
+      → fuel ≤ more
+      → shows_within world table generics fuel ty ≡ Some trait
+      → shows_within world table generics more ty ≡ Some trait
+  shows_more zero _ _ _ _ never = absurd (cc only never)
+  shows_more (suc _) zero _ _ never _ = absurd (omega only never)
+  shows_more (suc fuel) (suc more) ty trait less shown =
+      step_more (node_at table ty).head (first_shows fuel ty) (first_shows more ty) trait
+        (λ it found.
+          by_bind (get_elem? (node_at table ty).children 0)
+            (λ first. shows_within world table generics fuel first) {b = it} found
+            λ first there is. rw there (shows_more fuel more first it (omega only less) is))
+        shown
+
+  -- With any outer trait, if the head has no use for one.
+  pub shows_alone : (ty : Ty) (head : Head)
+      → (node_at table ty).head ≡ head
+      → (outer : Option ℕ) × (shows world table generics ty ≡ shown_by head outer)
+  unfolding shows
+  shows_alone ty _ same = (first_shows ty.index ty, rw (← same) (one_step ty.index ty))
+
+  pub shows_through : (ty first : Ty) (head : Head) (trait : ℕ)
+      → (node_at table ty).head ≡ head
+      → get_elem? (node_at table ty).children 0 ≡ Some first
+      → first.index < ty.index
+      → shows world table generics first ≡ Some trait
+      → shows world table generics ty ≡ shown_by head (Some trait)
+  unfolding shows
+  shows_through ty first _ trait same there earlier shown = rw (one_step ty.index ty, same, there,
+      shows_more (suc first.index) ty.index first trait earlier shown)
+
+  pub is_of_witness : (head : Head) (outer : Option ℕ)
+      → IsSome (shown_by head outer)
+      → ((index : ℕ) → ¬ (head ≡ Head.Parameter index))
+      → ((id : ℕ) → ¬ (head ≡ Head.Impl id))
+      → ((id : ℕ) → ¬ (head ≡ Head.BuiltIn id))
+      → ((index : ℕ) → ¬ (head ≡ Head.Part index))
+      → ((index : ℕ) → ¬ (head ≡ Head.Apply index))
+      → ⊥
+  is_of_witness (Head.Parameter index) _ _ other _ _ _ _ = other index refl
+  is_of_witness (Head.Impl id) _ _ _ other _ _ _ = other id refl
+  is_of_witness (Head.BuiltIn id) _ _ _ _ other _ _ = other id refl
+  is_of_witness (Head.Part index) _ _ _ _ _ other _ = other index refl
+  is_of_witness (Head.Apply index) _ _ _ _ _ _ other = other index refl
+  is_of_witness _ _ never _ _ _ _ _ = cc only never
+
+  pub record HasPlaces (missing : ℕ) (bound : Ty) (item : Header) : Type 0 where
+    pub lifetimes : length (node_at table bound).lifetimes ≡ lifetime_count item
+    pub count : parameter_count item ≤ length (node_at table bound).children + missing + 1
+    pub least : missing < parameter_count item
+    pub given : (index : ℕ) (part : Ty)
+        → get_elem? (node_at table bound).children index ≡ Some part
+        → index + missing + 1 < parameter_count item
+        → (is_binding (node_at table part).head ≡ false)
+          × Suits world table generics item (missing + index) part
+    pub value : (index : ℕ) (part : Ty)
+        → get_elem? (node_at table bound).children index ≡ Some part
+        → parameter_count item ≤ index + missing + 1
+        → Binds world table generics missing item.path.id part
+
+  pub has_places : (missing : ℕ) (bound : Ty) (item : Header)
+      → IsBound world table generics missing bound
+      → IsTraitOf world table bound item
+      → HasPlaces missing bound item
+  unfolding IsBound
+  has_places missing bound item is (named, found) =
+      let children = (node_at table bound).children in
+      let given = parameter_count item - 1 - missing in
+      let (_, (lifetimes, arguments, plain_ones, bindings)) = rw found at (rw named at is) in
+      record {
+        lifetimes = lifetimes;
+        count = grind only (arguments.count, elements);
+        least = omega only arguments.count;
+        given = λ index part there early.
+            let taken : get_elem? (take given children) index ≡ Some part =
+              rw (at_take children given index (omega only early)) there in
+            (All-found (λ child. is_binding (node_at table child).head ≡ false) _ index part
+                plain_ones taken,
+              arguments.each index part taken);
+        value = λ index part there late.
+            let later = index - given in
+            let same : given + later ≡ index = omega only late in
+            All-found (Binds world table generics missing item.path.id) _ later part bindings
+              (rw (slice_get-drop given children later, same) there);
+      }
+
+-- ## Roles, one place after another
+
+pub roles_next :
+    (Holds : Rows → ℕ → Role → Type 0) {old middle new : Rows} {start count : ℕ} {role : Role}
+    → ((first later : Rows) (index : ℕ) (it : Role)
+        → Refines first later
+        → Holds first index it
+        → Holds later index it)
+    → HaveRoles Holds old start count
+    → Keeps old middle
+    → Holds middle count role
+    → Assigns middle new (start + count) role
+    → HaveRoles Holds new start (count + 1)
+roles_next Holds {old} {middle} {new} {start} {count} {role} later before keeps holds assigns =
+    record {
+      each = λ index below. elim (same_or_not index count) [
+        | inl same ↦
+            rw (same, role_at new _ role assigns.has)
+              (later middle new count role (assigned_refines assigns) holds)
+        | inr differs ↦
+            earlier index differs _ refl (before.each index (omega only (below, differs)))
+      ];
+    }
+  where
+    earlier : (index : ℕ)
+        → ¬ (index ≡ count)
+        → (found : Option Role) → get_elem? old.roles (start + index) ≡ found
+        → IsSomeAnd found (Holds old index)
+        → IsSomeAnd (get_elem? new.roles (start + index)) (Holds new index)
+    earlier _ _ None _ never = absurd never
+    earlier index differs (Some it) there holds_it =
+        let kept = is_for_at middle _ it (role_kept old middle _ it keeps there) in
+        let other : ¬ (is_for (start + index) it ≡ is_for (start + count) plain) = λ same.
+          let at : start + index ≡ start + count = cc only same in omega only (at, differs) in
+        rw (role_at new _ it (omega only (kept, assigns.keeps _ other))) (
+          later middle new index it (assigned_refines assigns)
+            (later old middle index it (kept_refines keeps) holds_it))
+
+mod _ (world : World) (item : Header) where
+  pub place_later : (first later : Rows) (index : ℕ) (it : Role)
+      → Refines first later
+      → IsAtPlace world first item index it
+      → IsAtPlace world later item index it
+  place_later _ _ _ _ refines placed = record {
+    given = placed.given;
+    value = λ late. fixes_later world refines (placed.value late);
+  }
+
+  mod _ (rows : Rows) (start count : ℕ)
+      (placed : HaveRoles (λ rows. IsAtPlace world rows item) rows start count)
+      (enough : parameter_count item ≤ count + 1) where
+    at_place : {Goal : Type 0} (index : ℕ)
+        → index < count
+        → ((role : Role)
+            → get_elem? rows.roles (start + index) ≡ Some role
+            → IsAtPlace world rows item index role
+            → Goal)
+        → Goal
+    at_place {Goal} index below next = by_role _ refl (placed.each index below)
+      where
+        by_role : (found : Option Role)
+            → get_elem? rows.roles (start + index) ≡ found
+            → IsSomeAnd found (IsAtPlace world rows item index)
+            → Goal
+        by_role None _ never = absurd never
+        by_role (Some role) there holds = next role there holds
+
+    pub places_fill : parameter_count item ≤ filled rows start (asked item.table item.generics) + 1
+    places_fill =
+        let some = parameter_count item - 1 in
+        omega only (
+          fills_each rows start (asked item.table item.generics) some
+            (omega only (length-asked item.table item.generics))
+            λ index trait below asks.
+              at_place index (omega only (below, enough)) λ role there holds.
+                let wanted : asked_at item index ≡ Some trait =
+                  cc only (asks, asked_get item index (omega only below)) in
+                is_for_at rows _ _ (rw (holds.given (omega only below), wanted) at there))
+
+    pub places_fix : (from : ℕ)
+        → 0 < parameter_count item
+        → from + 1 ≡ start + parameter_count item
+        → AllFix world rows item.path.id from (start + count)
+    places_fix from some first = record {
+      each = λ id after below.
+          let index = id - start in
+          let same : start + index ≡ id = omega only (after, some, first) in
+          at_place index (omega only (below, same))
+            λ role there holds. rw (← same, there) (holds.value (omega only (after, first, same)));
+    }

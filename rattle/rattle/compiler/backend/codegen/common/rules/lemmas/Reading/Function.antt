@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a function's reserves to its body, and from its body to its result.
+
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, at_fault, by_silent_step, knowing, still_free, still_settled, still_shows, unless_fault
+from Rattle.o3_tracking.specs.Activation use IsLaidOut
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use Reader, Shows, steady, types
+from Rattle.o3_tracking.specs.Reading.Statements use At, Passes
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use
+    Flow, exiting, normally, or_fault, prologue, reserving, returned_value, returning, run_body
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Room, for_frame, for_tables, reserve
+from RattleFunction.Frames use frames_after
+from RattleFunction.Proofs.Frame use no_slots
+from RattleInstances.Thread use reserves
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use Function, local_types
+from RattleMachine.Thread use Computation, at_node
+use RattleTrees.Node
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind-pure, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Logic use inl
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub whole_body : Context → Function → Locals → Computation
+whole_body context f locals = run_body context (local_types f) f.body locals >>= λ flow.
+    or_fault (returned_value context f.result flow)
+
+abbrev TakesNoStack : Room → Type 0
+TakesNoStack for_frame = Unit
+TakesNoStack for_tables = Unit
+TakesNoStack _ = ⊥
+
+mod _ (it : Reader) ⦃laws : Obeys it⦄ (scope : Scope) (known : Known) (points : Points it.call.mid)
+    (code : it.Code) where
+  abbrev Onward : Computation → Type 1
+  Onward tree =
+      (later : MirState)
+      → it.IsSettled scope known later
+      → At it points tree later code (Shows it known later)
+
+  past_reserve : (is_needed : Bool) (room : Room) (tree : Computation)
+      → TakesNoStack room
+      → Onward tree
+      → Onward (reserving is_needed room tree)
+  past_reserve false _ _ _ onward now settled = onward now settled
+  past_reserve true room tree is_plain onward now settled =
+      let waiting = op (inl (reserve room)) λ _. tree in
+      let same_frames : (own : Room)
+          → TakesNoStack own
+          → frames_after (at_node (op (inl (reserve own)) λ _. tree) it.call.site.callers)
+              now.frames
+            ≡ now.frames =
+        elim [ for_frame ↦ λ _. refl | for_tables ↦ λ _. refl | _ ↦ λ never. absurd never ] in
+      record {
+        goes = λ is_running.
+            (by_silent_step {it = it} {points = points} {now = now} {tree = node waiting} tree
+                (steady it settled).is_laid_out
+                (rw (root-node waiting) (reserves room (λ _. tree) it.call.site.callers))
+                λ later stepped.
+                  let frames : later.frames ≡ now.frames =
+                    stepped.frames
+                    ∙ rw (is_running, root-node waiting) (same_frames room is_plain) in
+                  knowing _ (still_shows now later stepped.memory stepped.tables it) (
+                    onward later (
+                      still_settled now later stepped.memory stepped.tables it frames
+                        stepped.holds_more settled))).goes
+              is_running;
+      }
+
+  pub past_prologue : (f : Function) (tree : Computation) (now : MirState)
+      → it.IsSettled scope known now
+      → ((later : MirState)
+          → it.IsSettled scope known later
+          → At it points tree later code (Shows it known later))
+      → At it points (prologue f tree) now code (Shows it known now)
+  past_prologue _ tree now settled onward =
+      past_reserve true for_frame _ tt (past_reserve _ for_tables tree tt onward) now settled
+
+mod _ {it : Reader} ⦃laws : Obeys it⦄ {scope : Scope} {known : Known} {now : MirState} where
+  pub body_rule : {points : Points it.call.mid} {left : Flow → Loans} {first bottom : it.Code}
+      → Passes it scope [] left (run_body it.context (types it) it.call.function.body) first bottom
+      → known.slots ≡ no_slots
+      → known.frames ≡ it.call.start.frames
+      → it.IsSettled scope known now
+      → At it points
+          (whole_body it.context it.call.function known.locals)
+          now first
+          (Shows it known now)
+  body_rule {points} is_body has_none has_frames settled =
+      is_body.runs _ _ known now settled (elim [
+        | normally _ ↦ λ _ _ _ _ _ _. at_fault
+        | exiting _ _ ↦ λ _ _ _ _ _ _. at_fault
+        | returning value ↦ λ code last later is_later is_settled _.
+            let typed = has_type it.context value it.call.function.result in
+            let all_gone : last.slots ≡ no_slots =
+              fun_ext λ id. still_free is_later id (ap (λ slots. slots id) has_none) in
+            as_tree (sym (bind-pure (or_fault (only_if typed value)))) (
+              unless_fault (only_if typed value) pure λ result found.
+                let checked = only_if_found typed value found in
+                knowing _ (λ _ _ left. left checked.0)
+                  (record {
+                    goes = λ is_running.
+                        laws.by_returning points later code value
+                          (is_running
+                            ∙ ap (λ n. at_node n it.call.site.callers) (root-node (Node.ret result))
+                            ∙ ap (λ v. at_node (Node.ret v) it.call.site.callers) (sym checked.1))
+                          ((steady it is_settled).has_frames ∙ is_later.frames ∙ has_frames)
+                          (subst (λ slots. IsLaidOut it.call slots later) all_gone
+                            (steady it is_settled).is_laid_out)
+                          checked.0;
+                  }))
+      ])
+
+-- MIR passes its reserves, and the body runs.
+pub runs_body :
+    (it : Reader) ⦃laws : Obeys it⦄ (scope : Scope) (known : Known) (now : MirState)
+    (points : Points it.call.mid) {left : Flow → Loans} {first bottom : it.Code}
+    → Passes it scope [] left (run_body it.context (types it) it.call.function.body) first bottom
+    → (known.slots ≡ no_slots) × (known.frames ≡ it.call.start.frames)
+    → it.IsSettled scope known now
+    → At it points
+        (prologue it.call.function (whole_body it.context it.call.function known.locals))
+        now first
+        (Shows it known now)
+runs_body it scope known now points {first} is_body is_new settled =
+    past_prologue it scope known points first it.call.function _ now settled
+      λ later still. body_rule is_body is_new.0 is_new.1 still

@@ -1,0 +1,803 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Resolves the crate and computes its constants.
+//!
+//! A body is checked only once every header has resolved, but a header such as `[u8; SIZE]` needs a
+//! constant's value. So the crate resolves in rounds. A header holds a stand-in for each value that no
+//! earlier round computed, and a body that needs such a header fails until the next round. An early
+//! round that finds a number skips the constants that no header leads to. A later round starts from
+//! the last one's headers, if the numbers decide nothing else in them.
+
+mod ahead;
+mod early;
+mod in_place;
+mod layers;
+mod worker;
+
+use crate::batch::{Member, is_computable};
+use crate::checked::Gathering;
+use crate::error::{Diagnostic, Error, Failure, Rule};
+use crate::evaluate::Loaded;
+use crate::imports::Imported;
+use crate::passes::{Claim, Number};
+use crate::scope::reals::reveal_for_constants;
+use crate::scope::{Members, Scope, resolve_round};
+use crate::scratch::{Scratch, Scratches};
+use crate::{Session, known, macros, passes};
+use ahead::StandIns;
+use base::{ItemId, Span};
+use early::EarlyValues;
+use in_place::Resolved;
+use limits::{
+    CONSTANT_BYTES_KEPT_TO_LOWER, CompilationConfig, LEAST_CONSTANT_BYTES, MAX_CONSTANT_TRIES,
+    MAX_SHORT_CONSTANT_ROUNDS,
+};
+use lower::Lowered;
+use pool::Pool;
+use resolve::Location;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use types::{Head, Initializer, Item, Items, Scalar, Tested, Ty, Written};
+pub(crate) use worker::Kept;
+use worker::{Settled, Worker};
+
+/// What computing a value needs, besides the resolved items.
+#[derive(Drop)]
+pub struct Computing {
+    pub(crate) imported: Imported,
+    pub(crate) limits: CompilationConfig,
+    /// The crate's computable items, in source order.
+    pub(crate) items: Vec<ItemId>,
+    /// The constants among them that have a body to compute.
+    written: Vec<ItemId>,
+    /// Those of the written ones that have parameters, and those that are scalars.
+    generic: Vec<ItemId>,
+    scalars: HashSet<ItemId>,
+    /// The `const fn`s and the statics.
+    pub(crate) non_constants: Vec<ItemId>,
+
+    /// Of the items, and of each item whose header has a stand-in.
+    pub(crate) sites: HashMap<ItemId, Site>,
+    stand_ins: Vec<Head>,
+    /// The errors of the impls that lack a witness, which a stand-in's value may yet give them.
+    pub(crate) unmet: Vec<Diagnostic>,
+    /// The constants that a body has to wait for, so that it needn't run them.
+    waiting: HashSet<ItemId>,
+
+    /// The MIR of each computed constant that isn't a scalar.
+    pub(crate) values: HashMap<ItemId, Lowered>,
+    /// Those of them that waited for every constant, so that computing them again would change nothing.
+    pub(crate) final_values: HashSet<ItemId>,
+    /// Those that are left for [`run_put_off`].
+    put_off: Vec<ItemId>,
+    /// What checking gave for some of those that waited, until the crate has its batches.
+    pub(crate) kept: HashMap<ItemId, Kept>,
+    bytes_kept: Mutex<u32>,
+    /// The item of each value's static, and of each static that a value may point to.
+    pub(crate) owners: HashMap<ItemId, ItemId>,
+    /// The files with a computed constant.
+    pub(crate) files: HashSet<ItemId>,
+    /// All that the constants and the headers' numbers depend on.
+    pub(crate) reads: Vec<ItemId>,
+    /// The ids of the parts that were made up for them.
+    pub(crate) claims: Vec<Claim>,
+}
+
+/// Where an item is written.
+#[derive(Clone, Drop)]
+pub struct Site {
+    module: ItemId,
+    pub(crate) member: Member,
+    pub(crate) is_computable: bool,
+}
+
+#[derive(Drop)]
+pub enum Found {
+    Item(Member, Role),
+    StandIn(Head),
+}
+
+/// What kind of computable item something is.
+#[derive(Clone, Copy)]
+pub enum Role {
+    Written { is_generic: bool, is_scalar: bool },
+    OtherConstant,
+    NonConstant,
+}
+
+impl Role {
+    fn of(item: &Item) -> Role {
+        match item.constant() {
+            Some((_, Initializer::Written)) => Role::Written {
+                is_generic: !item.generics().parameters().is_empty(),
+                is_scalar: is_scalar(item),
+            },
+            Some(_) => Role::OtherConstant,
+            None => Role::NonConstant,
+        }
+    }
+}
+
+pub fn find_computable(items: &Items, locations: &[Location<'_>]) -> Result<Vec<Found>, Rule> {
+    let mut found = Vec::new();
+    for location in locations {
+        let item = known::found(items, location.id).map_err(|_| Rule::IdsAreItems)?;
+        if is_computable(items, item) {
+            found.push(Found::Item(Member::at(location), Role::of(item)));
+        }
+        add_stand_ins(item, &mut found);
+    }
+    Ok(found)
+}
+
+fn add_stand_ins(item: &Item, out: &mut Vec<Found>) {
+    let table = item.table();
+    for index in 0..table.len() {
+        let head = table.head_at(Ty::from_index(index));
+        if matches!(head, Head::Uncomputed(..)) {
+            out.push(Found::StandIn(head));
+        }
+    }
+}
+
+impl Computing {
+    pub fn new(imported: Imported, limits: CompilationConfig) -> Self {
+        Computing {
+            imported,
+            limits,
+            items: Vec::new(),
+            written: Vec::new(),
+            generic: Vec::new(),
+            scalars: HashSet::new(),
+            non_constants: Vec::new(),
+            sites: HashMap::new(),
+            stand_ins: Vec::new(),
+            unmet: Vec::new(),
+            waiting: HashSet::new(),
+            values: HashMap::new(),
+            final_values: HashSet::new(),
+            put_off: Vec::new(),
+            kept: HashMap::new(),
+            bytes_kept: Mutex::new(0),
+            owners: HashMap::new(),
+            files: HashSet::new(),
+            reads: Vec::new(),
+            claims: Vec::new(),
+        }
+    }
+
+    pub fn add_all(&mut self, found: &[Found], locations: &[Location<'_>]) {
+        let (mut seen, mut owners) = (HashSet::new(), HashSet::new());
+        for it in found {
+            match it {
+                Found::Item(member, role) => {
+                    self.add_item(member.id, *role);
+                    self.add_site(member, true);
+                    if !matches!(role, Role::NonConstant) {
+                        self.owners.insert(lower::value_id(member.id), member.id);
+                    }
+                }
+                Found::StandIn(head) => {
+                    if seen.insert(*head) {
+                        self.stand_ins.push(*head);
+                        owners.insert(owner_of(*head));
+                    }
+                }
+            }
+        }
+
+        if !owners.is_empty() {
+            for location in locations {
+                if owners.contains(&Some(location.id)) && !self.sites.contains_key(&location.id) {
+                    self.add_site(&Member::at(location), false);
+                }
+            }
+        }
+    }
+
+    fn add_item(&mut self, id: ItemId, role: Role) {
+        self.items.push(id);
+        match role {
+            Role::Written {
+                is_generic,
+                is_scalar,
+            } => {
+                self.written.push(id);
+                if is_generic {
+                    self.generic.push(id);
+                }
+                if is_scalar {
+                    self.scalars.insert(id);
+                }
+            }
+            Role::OtherConstant => {}
+            Role::NonConstant => self.non_constants.push(id),
+        }
+    }
+
+    /// Whether there is room for a constant's bodies, which this then takes.
+    fn has_room_for(&self, id: ItemId) -> bool {
+        let written = self.sites.get(&id).map_or(0, |it| it.member.span.len());
+        let bytes = written.max(LEAST_CONSTANT_BYTES);
+        let mut kept = self.bytes_kept.lock();
+        let total = kept.saturating_add(bytes);
+        if total <= CONSTANT_BYTES_KEPT_TO_LOWER {
+            *kept = total;
+        }
+        total <= CONSTANT_BYTES_KEPT_TO_LOWER
+    }
+
+    fn add_site(&mut self, member: &Member, is_computable: bool) {
+        let site = Site {
+            module: member.source,
+            member: member.clone(),
+            is_computable,
+        };
+        self.sites.insert(member.id, site);
+    }
+
+    /// Whether computing a value may run one of them.
+    pub(crate) fn may_run(&self, members: &[Member]) -> bool {
+        members.iter().any(|it| self.sites.contains_key(&it.id))
+    }
+
+    fn add_reads(&mut self, reads: &[ItemId]) {
+        self.reads.extend_from_slice(reads);
+        self.reads.sort_unstable();
+        self.reads.dedup();
+    }
+
+    /// After an edit that left their text as it was.
+    pub(crate) fn move_sites(&mut self, members: &[Member]) {
+        for member in members {
+            if let Some(site) = self.sites.get_mut(&member.id) {
+                site.member = member.clone();
+            }
+        }
+    }
+
+    /// A step with no codegen interfaces can leave a constant to one that has them. It can't leave a
+    /// scalar, as that step would put the value at each use, and so have other MIR.
+    pub fn can_leave(&self, id: ItemId) -> bool {
+        self.imported.interfaces.is_empty() && !self.scalars.contains(&id)
+    }
+
+    pub fn has_stand_ins(&self) -> bool {
+        !self.stand_ins.is_empty()
+    }
+
+    /// Gives `None` if a value may depend on the difference.
+    pub fn replace_imported(&mut self, imported: Imported) -> Option<()> {
+        for &id in &self.reads {
+            if !self.imported.agrees_on(&imported, id) {
+                return None;
+            }
+        }
+        self.imported = imported;
+        Some(())
+    }
+}
+
+fn owner_of(stand_in: Head) -> Option<ItemId> {
+    match stand_in {
+        Head::Uncomputed(_, _, _, id) => Some(id),
+        _ => None,
+    }
+}
+
+/// A constant that a body in the item `id` has to wait for.
+pub fn awaited(scope: &Scope, id: ItemId, reads: &Option<Vec<ItemId>>) -> Option<ItemId> {
+    let waiting = &scope.computing.waiting;
+    if !waiting.is_empty()
+        && let Some(reads) = reads
+    {
+        for &read in reads {
+            if read != id && waiting.contains(&read) {
+                return Some(read);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_and_compute(
+    session: &Session,
+    for_headers: &Pool,
+    for_constants: &Pool,
+) -> Result<(Scope, Members), Vec<Diagnostic>> {
+    let (mut computed, mut wanted) = (HashMap::new(), Vec::new());
+    let (mut guessing, mut written) = (Guessing::Allowed, None);
+    let (mut fresh, mut last, mut short_rounds) = (None, None, 0);
+    let mut bounded = resolve::Bounded::new();
+    loop {
+        let bounded_before = bounded.count();
+        let again = numbered(&fresh, last.take(), &computed);
+        let is_fresh = again.is_none();
+        let resolved = match again {
+            Some(again) => Ok(again),
+            None => resolve_round(
+                session,
+                for_headers,
+                computed.clone(),
+                &mut bounded,
+                &mut written,
+            ),
+        };
+        if bounded.count() > bounded_before {
+            continue;
+        }
+        if resolved.is_err() && guessing == Guessing::Done {
+            (computed, guessing) = (HashMap::new(), Guessing::Refused);
+            continue;
+        }
+        let (mut scope, members) = resolved?;
+        let constants = scope.computing.written.clone();
+        if computed.is_empty() {
+            wanted = scope.computing.stand_ins.clone();
+        }
+        if is_fresh && computed.len() < wanted.len() {
+            fresh = Resolved::of(&scope);
+        }
+        let has_all = computed.len() == wanted.len() && guessing != Guessing::Done;
+        if has_all && !scope.computing.unmet.is_empty() {
+            return Err(macros::Placer::new(
+                session,
+                &scope.expansions,
+                &scope.definitions,
+            ).place_all(&scope.computing.unmet));
+        }
+        if constants.is_empty() && wanted.is_empty() {
+            return Ok((scope, members));
+        }
+
+        let mut round = Round::new(&session.passes.scratches, for_constants);
+        round.reveal(&mut scope);
+        round.start(&mut scope, &constants);
+
+        if short_rounds < MAX_SHORT_CONSTANT_ROUNDS
+            && round.find_numbers(&mut scope, &wanted, &mut computed)
+        {
+            (short_rounds, last) = (short_rounds + 1, Some((scope, members)));
+            continue;
+        }
+        round.compute_rest(&mut scope, &constants);
+
+        let earlier = computed.len();
+        round.compute_numbers(&scope, &wanted, &mut computed);
+        if round.has_lost_number && guessing == Guessing::Done {
+            (computed, guessing) = (HashMap::new(), Guessing::Refused);
+            continue;
+        }
+        if computed.len() == earlier {
+            if !scope.computing.unmet.is_empty() {
+                return Err(macros::Placer::new(
+                    session,
+                    &scope.expansions,
+                    &scope.definitions,
+                ).place_all(&scope.computing.unmet));
+            }
+            let errors = round.finish(session, &mut scope, &wanted);
+            return if errors.is_empty() {
+                Ok((scope, members))
+            } else {
+                Err(errors)
+            };
+        }
+
+        let found = computed.len();
+        if found < wanted.len()
+            && guessing != Guessing::Refused
+            && let Some(mut stand_ins) = StandIns::find(scope.definitions.items())
+        {
+            round.guess(&mut scope, &mut stand_ins, &wanted, &mut computed);
+        }
+        if computed.len() > found {
+            guessing = Guessing::Done;
+        }
+        last = Some((scope, members));
+    }
+}
+
+/// Call this once the real types are known. Each use of these constants runs the body again, so only
+/// their failures are kept.
+pub fn run_put_off(scope: &mut Scope) -> Vec<Failure> {
+    if scope.computing.put_off.is_empty() {
+        return Vec::new();
+    }
+    let mut scratch = Scratch::new();
+    let failures = failures_of(scope, &mut scratch, &scope.computing.put_off);
+    scope.computing.add_reads(&scratch.evaluation_reads);
+    failures
+}
+
+fn failures_of(scope: &Scope, scratch: &mut Scratch, constants: &[ItemId]) -> Vec<Failure> {
+    let tested = &mut Tested::new(scope.definitions.items());
+    let (mut worker, mut failures) = (Worker::new(scope, scratch, tested), Vec::new());
+    for &id in constants {
+        let typed = worker.check(id);
+        if let Err(failure) = worker.finish(id, typed, true) {
+            failures.push(failure);
+        }
+    }
+    failures
+}
+
+/// The last round's scope, as the next would resolve it.
+fn numbered(
+    fresh: &Option<Resolved>,
+    last: Option<(Scope, Members)>,
+    computed: &HashMap<Head, u64>,
+) -> Option<(Scope, Members)> {
+    let (mut scope, members) = last?;
+    fresh.as_ref()?.restore(&mut scope, computed)?;
+    Some((scope, members))
+}
+
+/// If a round fails after a guess, the rounds start again without any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guessing {
+    Allowed,
+    Done,
+    Refused,
+}
+
+#[derive(Drop)]
+struct Round<'a> {
+    scratches: &'a Scratches,
+    pool: &'a Pool,
+    scratch: Box<Scratch>,
+    /// Each with its item's file and start.
+    errors: Vec<(ItemId, u32, Failure)>,
+
+    waiting: HashSet<ItemId>,
+    early: EarlyValues,
+    /// Those that failed in their own turn.
+    failed: HashSet<ItemId>,
+    /// Whether a number that was known has failed, or come out as another.
+    has_lost_number: bool,
+}
+
+impl<'a> Round<'a> {
+    fn new(scratches: &'a Scratches, pool: &'a Pool) -> Self {
+        Round {
+            scratches,
+            pool,
+            scratch: Scratch::new(),
+            errors: Vec::new(),
+            waiting: HashSet::new(),
+            early: EarlyValues::new(),
+            failed: HashSet::new(),
+            has_lost_number: false,
+        }
+    }
+
+    /// Ends the last round, and gives its errors.
+    fn finish(&mut self, session: &Session, scope: &mut Scope, wanted: &[Head]) -> Vec<Diagnostic> {
+        if !self.errors.is_empty() {
+            self.report_causes(scope);
+        }
+        scope.computing.add_reads(&self.scratch.evaluation_reads);
+        scope.computing.stand_ins = wanted.to_vec();
+        scope.computing.claims = self.scratch.claims.clone();
+
+        let (placer, mut placed) = (
+            macros::Placer::new(session, &scope.expansions, &scope.definitions),
+            Vec::new(),
+        );
+        for (file, start, failure) in &self.errors {
+            placer.add_failure(*file, *start, failure, &mut placed);
+        }
+        placed
+    }
+
+    fn reveal(&mut self, scope: &mut Scope) {
+        let mut reads = reveal_for_constants(scope);
+        self.scratch.evaluation_reads.append(&mut reads);
+    }
+
+    /// A `const fn` may read any impl's constant, so a round first finds those that only forward.
+    fn start(&mut self, scope: &mut Scope, constants: &[ItemId]) {
+        let generic = scope.computing.generic.clone();
+        self.add_waiting(&generic);
+        self.visit_all(scope, &generic, false);
+        self.errors.clear();
+        self.failed.clear();
+        self.add_waiting(constants);
+    }
+
+    fn compute_rest(&mut self, scope: &mut Scope, constants: &[ItemId]) {
+        let mut rest = constants.to_vec();
+        rest.retain(|id| self.waiting.contains(id));
+        self.visit_all(scope, &rest, true);
+    }
+
+    fn add_waiting(&mut self, constants: &[ItemId]) {
+        for &id in constants {
+            self.waiting.insert(id);
+        }
+    }
+
+    /// Lends the waiting constants to the scope, or takes them back. While it has them, a body that
+    /// reads one fails.
+    fn swap_waiting(&mut self, scope: &mut Scope) {
+        std::mem::swap(&mut self.waiting, &mut scope.computing.waiting);
+        self.scratch.awaited.clear();
+    }
+
+    /// Visits each of these waiting constants after those that it reads.
+    fn visit_all(&mut self, scope: &mut Scope, roots: &[ItemId], runs: bool) {
+        self.visit_layers(scope, roots, runs);
+        for &root in roots {
+            self.visit_leftover(scope, root, runs);
+        }
+    }
+
+    /// Unlike a layer, this goes on into a cycle. The stack is explicit, since chains can be long.
+    fn visit_leftover(&mut self, scope: &mut Scope, root: ItemId, runs: bool) {
+        // Those that fail on the way to the root, which may be what they needed.
+        let mut put_off = Vec::new();
+        let mut stack = vec![(root, false)];
+        while let Some((id, has_started)) = stack.pop() {
+            if !self.waiting.remove(&id) && !has_started {
+                continue;
+            }
+            match self.visit(scope, id, runs, &mut stack) {
+                Ok(()) => {}
+                Err(failure) if id == root => {
+                    self.failed.insert(id);
+                    self.report(scope, failure);
+                }
+                Err(_) => put_off.push(id),
+            }
+        }
+        self.add_waiting(&put_off);
+    }
+
+    /// If the body reads waiting constants, it goes back on the stack below them.
+    fn visit(
+        &mut self,
+        scope: &mut Scope,
+        id: ItemId,
+        runs: bool,
+        stack: &mut Vec<(ItemId, bool)>,
+    ) -> Result<(), Failure> {
+        let first_read = self.scratch.evaluation_reads.len();
+        if let Some(it) = self.try_alone(scope, id, runs, stack)? {
+            self.settle_alone(scope, id, it, first_read, stack);
+        }
+        Ok(())
+    }
+
+    fn try_alone(
+        &mut self,
+        scope: &Scope,
+        id: ItemId,
+        runs: bool,
+        stack: &mut Vec<(ItemId, bool)>,
+    ) -> Result<Option<Settled>, Failure> {
+        let first_read = self.scratch.evaluation_reads.len();
+        let tested = &mut Tested::new(scope.definitions.items());
+        let mut worker = Worker::new(scope, &mut self.scratch, tested);
+        let typed = worker.check(id);
+
+        let needed = worker.scratch.reads_among(first_read, &self.waiting);
+        if needed.is_empty() {
+            return Ok(Some(worker.finish(id, typed, runs)?));
+        }
+        stack.push((id, true));
+        for read in needed {
+            stack.push((read, false));
+        }
+        Ok(None)
+    }
+
+    /// Computes just the constants that the missing numbers read, and says whether it found any number.
+    fn find_numbers(
+        &mut self,
+        scope: &mut Scope,
+        wanted: &[Head],
+        found: &mut HashMap<Head, u64>,
+    ) -> bool {
+        let (earlier, mut left) = (found.len(), wanted.to_vec());
+        left.retain(|it| !found.contains_key(it));
+        for _ in 0..MAX_CONSTANT_TRIES {
+            let (first_read, waiting) = (self.scratch.evaluation_reads.len(), self.waiting.len());
+            self.swap_waiting(scope);
+            left = try_numbers(scope, &mut self.scratch, &left, found);
+            self.swap_waiting(scope);
+            if left.is_empty() {
+                break;
+            }
+
+            let needed = self.scratch.reads_among(first_read, &self.waiting);
+            self.visit_layers(scope, &needed, true);
+            if self.waiting.len() == waiting {
+                break;
+            }
+        }
+        found.len() > earlier
+    }
+
+    fn compute_numbers(
+        &mut self,
+        scope: &Scope,
+        wanted: &[Head],
+        computed: &mut HashMap<Head, u64>,
+    ) {
+        for (stand_in, outcome) in numbers(scope, &mut self.scratch, wanted) {
+            self.keep_number(scope, stand_in, outcome, computed);
+        }
+    }
+
+    /// A stand-in can hide an impl, so a value counts only if each later round finds it again.
+    fn keep_number(
+        &mut self,
+        scope: &Scope,
+        stand_in: Head,
+        outcome: Result<u64, Failure>,
+        computed: &mut HashMap<Head, u64>,
+    ) {
+        let Head::Uncomputed(_, written, start, id) = stand_in else {
+            return;
+        };
+        match outcome {
+            Ok(value) if computed.insert(stand_in, value).unwrap_or(value) != value => {
+                self.has_lost_number = true;
+                self.report(scope, lost(scope, stand_in, id, start));
+            }
+            Ok(_) => {}
+            Err(failure) => {
+                self.has_lost_number |= computed.contains_key(&stand_in);
+                // The constant's own error may have been reported.
+                if written != Written::Elsewhere || self.errors.is_empty() {
+                    self.report(scope, failure);
+                }
+            }
+        }
+    }
+
+    /// A constant may have failed because of a shared id, or an error in a `const fn` or a static.
+    fn report_causes(&mut self, scope: &Scope) {
+        if let Err(failure) = passes::check_owners(&self.scratch.claims) {
+            self.report(scope, failure);
+        }
+
+        let tested = &mut Tested::new(scope.definitions.items());
+        let loaded = &mut Loaded::new(scope);
+        for id in &scope.computing.non_constants {
+            if let Some(site) = scope.computing.sites.get(id) {
+                let (scratch, empty) = (&mut self.scratch, Gathering::new(1, false));
+                let out = passes::lower_item(scope, scratch, tested, loaded, &site.member, empty);
+                for failure in out.failures.iter().filter(|it| !it.needs_real_type()) {
+                    self.add_errors(site.module, site.start(), failure);
+                }
+            }
+        }
+    }
+
+    /// Another crate's constant has no site, so its error goes at the top of the root.
+    fn report(&mut self, scope: &Scope, failure: Failure) {
+        let (module, start) = match scope.computing.sites.get(&failure.item) {
+            Some(site) => (site.module, site.start()),
+            None => (ItemId::root(scope.definitions.krate()), 0),
+        };
+        self.add_errors(module, start, &failure.counted_from(start));
+    }
+
+    fn add_errors(&mut self, module: ItemId, start: u32, failure: &Failure) {
+        if !failure.errors.is_empty() {
+            self.errors.push((module, start, failure.clone()));
+        }
+    }
+}
+
+impl Site {
+    fn start(&self) -> u32 {
+        self.member.span.start()
+    }
+}
+
+fn uncomputed(id: ItemId, span: Span) -> Failure {
+    Failure::new(id, span, Error::Resolve(resolve::Error::Uncomputed))
+}
+
+/// The error for a stand-in whose value changed.
+fn lost(scope: &Scope, stand_in: Head, id: ItemId, start: u32) -> Failure {
+    let Some(site) = scope.computing.sites.get(&id) else {
+        return uncomputed(id, Span::new(start, 0));
+    };
+    match Number::of(stand_in, site.member.file(), None) {
+        Ok(Some(number)) => uncomputed(id, number.span),
+        Ok(None) => uncomputed(id, Span::new(start, 0)),
+        Err(failure) => failure,
+    }
+}
+
+fn numbers(
+    scope: &Scope,
+    scratch: &mut Scratch,
+    stand_ins: &[Head],
+) -> Vec<(Head, Result<u64, Failure>)> {
+    let tested = &mut Tested::new(scope.definitions.items());
+    let (mut worker, mut outcomes) = (Worker::new(scope, scratch, tested), Vec::new());
+    for &stand_in in stand_ins {
+        if let Some(outcome) = worker.number(stand_in) {
+            outcomes.push((stand_in, outcome));
+        }
+    }
+    outcomes
+}
+
+/// Gives those that fail.
+fn try_numbers(
+    scope: &Scope,
+    scratch: &mut Scratch,
+    stand_ins: &[Head],
+    found: &mut HashMap<Head, u64>,
+) -> Vec<Head> {
+    let mut failed = Vec::new();
+    for (stand_in, outcome) in numbers(scope, scratch, stand_ins) {
+        if let Ok(number) = outcome {
+            found.insert(stand_in, number);
+        } else {
+            failed.push(stand_in);
+        }
+    }
+    failed
+}
+
+fn settle(scope: &mut Scope, id: ItemId, settled: Settled) {
+    let Settled {
+        initializer,
+        variant,
+        value,
+        is_put_off,
+        ..
+    } = settled;
+    update_item(scope, id, initializer, variant);
+    if let Some(lowered) = value {
+        scope.computing.values.insert(id, lowered);
+    }
+    if is_put_off {
+        scope.computing.put_off.push(id);
+    }
+}
+
+fn add_owners(scope: &mut Scope, owners: &HashMap<ItemId, ItemId>) {
+    for (pointee, owner) in owners.iter() {
+        scope.computing.owners.insert(*pointee, *owner);
+    }
+}
+
+fn update_item(
+    scope: &mut Scope,
+    id: ItemId,
+    initializer: Initializer,
+    variant: Option<(u32, u32)>,
+) {
+    if let Some(module) = scope.computing.sites.get(&id).map(|site| site.module) {
+        scope.computing.files.insert(module);
+    }
+    if scope.definitions.is_local(id)
+        && let Some(mut item) = scope.definitions.items().find(id).cloned()
+        && let Some((owner, _)) = item.constant()
+    {
+        item.set_constant(owner, initializer);
+        item.set_variant(variant);
+        if let Some(revealed) = &mut scope.revealed {
+            revealed.insert(item.clone());
+        }
+        scope.definitions.items_mut().insert(item);
+    }
+}
+
+fn is_scalar(constant: &Item) -> bool {
+    let Some(ty) = constant.constant_ty() else {
+        return false;
+    };
+    matches!(
+        constant.own_table().head_at(ty),
+        Head::Scalar(Scalar::Bool | Scalar::Char | Scalar::Int(_) | Scalar::Float(_))
+    )
+}

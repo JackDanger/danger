@@ -1,0 +1,416 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code joins the parts into pairs, if they are short.
+from RattleGenerated.Prelude use ThisTarget
+mod Pairs {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use min
+from Rattle.blocks.crate.proofs.PutWide.Call {𝓁} use
+    AreSet, At, Call, Kept, Lanes, answer, body, call, constants
+from Rattle.blocks.crate.proofs.PutWide.Parts {𝓁} use HasParts
+from Rattle.blocks.crate.proofs.PutWide.Stages use Rest, begins, skips
+from Rattle.blocks.crate.proofs.PutWide.Words {𝓁} use HasPairs
+from Rattle.blocks.crate.proofs.WideLaws use append-fits, each_short, spelled-fits
+from Rattle.blocks.specs.Labels use finish, pairs, words
+from Rattle.blocks.specs.Wide use
+    Piece, append, are_short, first_part, pair, second_part, single, size, spelled
+from Rattle.common.specs.Lists use at
+from Rattle.lemmas.specs.Base use
+    Bool, List, add-zero, and_mask, ap, bit_or, drop, false, ltb, ltb-false, mod-eq_of_lt, mul-one,
+    or_above, or_comm, pow-add, refl, shl-shr, shr_le, some, suc, sym, true, zero, zero-add, ℕ, ◌%◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.Vectors.Lanes use down, halves, up
+from RattleAssembly.Calls use Scalar
+from RattleAssembly.Machine use after_label
+from RattleAssembly.Operands use left, right
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lt
+from RattleAssembly.Proofs.Running use Contents, job
+from RattleAssembly.Scalar use leading_zeros
+from RattleAssembly.State use Registers, Size, bytes, joined, lane, size32, size64
+from RattleAssembly.Vector use
+    OnIntegers, any_bits, both_bits, difference, differing_bits, on_integers, only_second_bits,
+    shifted_by, sum, with_bits
+from native.Bits use
+    bit_and-bit_not-two-pow-sub-one, bit_and_comm, bit_or-eq-zero_iff, bit_xor-lt-two-pow,
+    digit_laws, eq_of_test_bit-eq, mul-two-pow-lt-two-pow, two-pow-pos
+from native.Nat use lt_of_le_of_lt
+
+-- ---- Numbers
+
+-- a piece at the top of w bits
+abbrev top : ℕ → Piece → ℕ
+top w p = p.0 * 2 ^ (w - p.1)
+
+scaled : (x a b c : ℕ) → c ≡ a + b → x * 2 ^ c ≡ x * 2 ^ a * 2 ^ b
+scaled x a b c e = rw (e, pow-add 2 a b) omega
+
+pushed : (w : ℕ) (p : Piece) (k x : ℕ)
+    → p.0 < 2 ^ p.1
+    → p.1 + k ≤ w
+    → bit_or (top w p / 2 ^ k) (x % 2 ^ k * 2 ^ (w - k)) % 2 ^ w ≡ top w (append p k x)
+pushed w p k x fits room =
+    let r = w - (p.1 + k) in
+    let joins : bit_or (top w p / 2 ^ k) (x % 2 ^ k * 2 ^ (w - k)) ≡ top w (append p k x) =
+      rw (scaled p.0 r k (w - p.1) omega, shl-shr,
+          or_above _ _ _ (mul-two-pow-lt-two-pow p.1 r (w - k) p.0 fits omega),
+          scaled _ p.1 r (w - k) omega)
+        omega in
+    rw joins (mod-eq_of_lt (mul-two-pow-lt-two-pow _ r w _ (append-fits p k x fits) omega))
+
+cut : (x k : ℕ) → k ≤ 32 → x * 2 ^ (32 - k) % 2 ^ 32 % 2 ^ 32 ≡ x % 2 ^ k * 2 ^ (32 - k)
+cut x k few = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+zeros-le : (w n : ℕ) → leading_zeros w n ≤ w
+unfolding leading_zeros
+zeros-le zero n = omega
+zeros-le (suc w) n = grind_qf (zeros-le w (n / 2))
+
+none_set : (n : ℕ) (f : ℕ → Bool) → ((k : ℕ) → k < n → f k ≡ false) → with_bits n f ≡ 0
+unfolding with_bits
+none_set zero f none = refl
+none_set (suc n) f none = rw (none n omega, none_set n f λ k h. none k omega) omega
+
+is_clear : (n : ℕ) (f : ℕ → Bool) → with_bits n f ≡ 0 → (k : ℕ) → k < n → f k ≡ false
+unfolding with_bits
+is_clear zero f none k h = absurd omega
+is_clear (suc n) f none k h = grind_qf (is_clear n f omega k, two-pow-pos n)
+
+all_short : (tokens codes symbols : List ℕ) (i n : ℕ)
+    → ((j : ℕ) → j < 2 * n → (single tokens codes symbols (i + j)).1 ≤ 31)
+    → ((k : ℕ) → k < n → (pair tokens codes symbols i k).1 ≤ 56)
+    → are_short tokens codes symbols i n ≡ true
+unfolding are_short
+all_short tokens codes symbols i zero one two = refl
+all_short tokens codes symbols i (suc n) one two =
+    grind_qf (all_short tokens codes symbols i n (λ j h. one j omega) λ k h. two k omega,
+      one (2 * n) omega, one (2 * n + 1) omega, two n omega)
+
+-- ---- Vectors
+
+abbrev each : OnIntegers → Size → (a b : ℕ) → ℕ
+each o s a b = joined s (64 / bytes s) λ k. on_integers o s (lane s k a) (lane s k b)
+
+mod _ (c32 : ℕ) where
+  abbrev raised : (from count : ℕ) → ℕ
+  raised from count = each (shifted_by left) size32 from (each difference size32 c32 count)
+
+  abbrev appended : (v from count : ℕ) → ℕ
+  appended v from count =
+      each any_bits size32 (each (shifted_by right) size32 v count) (raised from count)
+
+  mod _ (j : ℕ) (inside : j < 16) (is32 : lane size32 j c32 ≡ 32) {from count x k : ℕ}
+      (source : lane size32 j from ≡ x) (counted : lane size32 j count ≡ k) where
+    raises : k ≤ 32 → lane size32 j (raised from count) ≡ x % 2 ^ k * 2 ^ (32 - k)
+    raises few =
+        let shift : min (lane size32 j (each difference size32 c32 count)) 32 ≡ 32 - k =
+          simp lane-joined omega in
+        lane-joined size32 j 16 _ inside ∙ rw (shift, source) (cut x k few)
+
+    appends : {v : ℕ} (p : Piece)
+        → p.1 + k ≤ 32
+        → (p.0 < 2 ^ p.1) × (lane size32 j v ≡ top 32 p)
+        → let q = append p k x in
+          (q.0 < 2 ^ q.1) × (lane size32 j (appended v from count) ≡ top 32 q)
+    appends {v = v} p room old =
+        let shift : min (lane size32 j count) 32 ≡ k = omega in
+        let lower : lane size32 j (each (shifted_by right) size32 v count) ≡ top 32 p / 2 ^ k =
+          lane-joined size32 j 16 _ inside
+          ∙ rw (shift, ← old.1) (omega (lane-lt size32 j v, shr_le (lane size32 j v) k)) in
+        (append-fits p k x old.0,
+          lane-joined size32 j 16 _ inside ∙ rw (lower, raises omega) (pushed 32 p k x old.0 room))
+
+mod _ (it : Call) (i : ℕ) (s : Registers) (set : AreSet constants s) (has : HasParts it i s) where
+  abbrev v : ℕ → ℕ
+  v = s.vector
+
+  abbrev one : ℕ → Piece
+  one j = single it.tokens it.codes it.symbols (i + j)
+
+  abbrev two : ℕ → Piece
+  two = pair it.tokens it.codes it.symbols i
+
+  is31 : Lanes size32 (v 20) λ _. 31
+  is31 = set.1.1.1.1.0
+
+  is_low : Lanes size64 (v 22) λ _. 2 ^ 32 - 1
+  is_low = set.1.1.1.1.1.1.0
+
+  abbrev sizes : ℕ → ℕ
+  sizes codes =
+      each differing_bits size32 (joined size32 16 λ k. leading_zeros 32 (lane size32 k codes))
+        (v 20)
+
+  sized : {codes code : ℕ} (j : ℕ)
+      → j < 16
+      → lane size32 j codes ≡ code
+      → (lane size32 j (sizes codes) ≡ size code) × (size code < 64)
+  unfolding size
+  sized {code = code} j h is =
+      let few = zeros-le 32 code in
+      let small = bit_xor-lt-two-pow 6 (leading_zeros 32 code) 31 omega omega in
+      let whole : leading_zeros 32 code % 2 ^ 32 ≡ leading_zeros 32 code = omega in
+      (simp (lane-joined, is31, is, whole) omega, small)
+
+  extras : (t : ℕ)
+      → ((first_part it.codes it.symbols t).1 < 2 ^ 16)
+        × ((second_part it.codes it.symbols t).1 < 2 ^ 16)
+  unfolding first_part second_part
+  extras t =
+      grind_qf
+        ((it.valid (320 + at it.symbols (t % 256) % 64)).1, (it.valid (320 + t / 2 ^ 24 % 64)).1)
+
+  abbrev counts : ℕ
+  counts =
+      each sum size32 (each sum size32 (sizes (v 2)) (v 4)) (each sum size32 (sizes (v 3)) (v 5))
+
+  abbrev tops : ℕ
+  tops =
+      let more = appended (v 21) in
+      more (more (more (raised (v 21) (v 2) (sizes (v 2))) (v 0) (v 4)) (v 3) (sizes (v 3)))
+        (down size32 16 (v 0) 9) (v 5)
+
+  counted : Lanes size32 counts λ j. (one j).1
+  unfolding spelled
+  counted j h =
+      let a = sized j h (has.1 j h) in
+      let b = sized j h (has.3 j h) in
+      let add = λ (x y : ℕ). lane-joined size32 j 16 (λ k. lane size32 k x + lane size32 k y) h in
+      add _ _
+      ∙ rw (add (sizes (v 2)) (v 4), add (sizes (v 3)) (v 5), a.0, b.0, has.2 j h, has.4 j h)
+          (omega only (a.1, b.1, extras (at it.tokens (i + j))))
+
+  topped : (j : ℕ) → j < 16 → (one j).1 ≤ 31 → lane size32 j tops ≡ top 32 (one j)
+  unfolding spelled
+  topped j h short =
+      let is32 = set.1.1.1.1.1.0 j h in
+      let a = (sized j h (has.1 j h)).0 in
+      let rest : lane size32 j (down size32 16 (v 0) 9) ≡ at it.tokens (i + j) / 512 =
+        simp lane-joined (omega only (has.0 j h, lane-lt size32 j (v 0))) in
+      (appends _ j h is32 rest (has.4 j h) _ omega (
+        appends _ j h is32 (has.3 j h) (sized j h (has.3 j h)).0 _ omega (
+          appends _ j h is32 (has.0 j h) (has.2 j h) _ omega (append-fits (0, 0) _ _ omega,
+            raises _ j h is32 (has.1 j h) a omega ∙ simp (zero-add, add-zero, mul-one))))).1
+
+  abbrev highs : ℕ
+  highs = down size64 8 counts 32
+
+  abbrev totals : ℕ
+  totals = each sum size64 (each both_bits size64 counts (v 22)) highs
+
+  abbrev joint : ℕ
+  joint =
+      each any_bits size64 (each only_second_bits size64 (v 22) tops)
+        (each (shifted_by right) size64 (up size64 8 tops 32) highs)
+
+  mod _ (k : ℕ) (h : k < 8) where
+    odd : i + 2 * k + 1 ≡ i + (2 * k + 1)
+    odd = omega
+
+    split : (a : ℕ)
+        → (lane size64 k a % 2 ^ 32 ≡ lane size32 (2 * k) a)
+          × (lane size64 k a / 2 ^ 32 ≡ lane size32 (2 * k + 1) a)
+          × (lane size64 k a < 2 ^ 64)
+    split a = omega only (halves size32 k a refl, lane-lt size32 (2 * k) a, lane-lt size64 k a)
+
+    high : lane size64 k highs ≡ (one (2 * k + 1)).1
+    high = lane-joined size64 k 8 _ h ∙ omega only (split counts, counted (2 * k + 1) omega)
+
+    total : lane size64 k totals ≡ (two k).1
+    total =
+        let low : lane size64 k (each both_bits size64 counts (v 22)) ≡ (one (2 * k)).1 =
+          lane-joined size64 k 8 _ h
+          ∙ rw (is_low k h, and_mask _ 32) (omega only (split counts, counted (2 * k) omega)) in
+        lane-joined size64 k 8 _ h
+        ∙ rw (low, high, odd)
+            (omega only (split counts, counted (2 * k) omega, counted (2 * k + 1) omega))
+
+    joins : ((j : ℕ) → j < 16 → (one j).1 ≤ 31) → lane size64 k joint ≡ top 64 (two k)
+    joins short =
+        let p = one (2 * k) in
+        let q = one (2 * k + 1) in
+        let few : (p.1 ≤ 31) × (q.1 ≤ 31) = (short (2 * k) omega, short (2 * k + 1) omega) in
+        let wider = λ (j : ℕ) (inside : j < 16).
+          scaled (one j).0 (32 - (one j).1) 32 (64 - (one j).1) (omega only (short j inside))
+          ∙ ap (λ x. x * 2 ^ 32) (sym (topped j inside (short j inside))) in
+        let upper : lane size64 k (each only_second_bits size64 (v 22) tops)
+            ≡ q.0 % 2 ^ q.1 * 2 ^ (64 - q.1) =
+          lane-joined size64 k 8 _ h
+          ∙ rw (is_low k h, mod-eq_of_lt (spelled-fits _ _ _), wider (2 * k + 1) omega)
+              (ap (λ x. x % 2 ^ 64)
+                  (bit_and_comm _ _ ∙ bit_and-bit_not-two-pow-sub-one 64 32 _ (split tops).2)
+                ∙ omega only (split tops)) in
+        let moved : lane size64 k (up size64 8 tops 32) ≡ top 64 p =
+          lane-joined size64 k 8 _ h ∙ rw (wider (2 * k) omega) (omega only (split tops)) in
+        let shift : min (lane size64 k highs) 64 ≡ q.1 = rw high (omega only few) in
+        let lower : lane size64 k (each (shifted_by right) size64 (up size64 8 tops 32) highs)
+            ≡ top 64 p / 2 ^ q.1 =
+          lane-joined size64 k 8 _ h
+          ∙ rw (shift, ← moved) (mod-eq_of_lt (lt_of_le_of_lt (shr_le _ _) (lane-lt size64 k _))) in
+        lane-joined size64 k 8 _ h
+        ∙ rw (upper, lower, or_comm, odd)
+            (pushed 64 p q.1 q.0 (spelled-fits _ _ _) (omega only few))
+
+  abbrev long : ℕ
+  long =
+      bit_or (with_bits 16 λ j. ltb (lane size32 j (v 20)) (lane size32 j counts))
+        (with_bits 8 λ k. ltb (lane size64 k (v 23)) (lane size64 k totals))
+
+  is56 : Lanes size64 (v 23) λ _. 56
+  is56 = set.1.1.1.1.1.1.1.0
+
+  passes : are_short it.tokens it.codes it.symbols i 8 ≡ true → long ≡ 0
+  passes all =
+      let short = each_short _ _ _ i 8 all in
+      (bit_or-eq-zero_iff _ _).1
+        (none_set 16 _ λ j h. rw (is31 j h, counted j h) (grind_qf only (h, short (j / 2) omega)),
+          none_set 8 _ λ k h. rw (is56 k h, total k h) (grind_qf only (short k h)))
+
+  passed :
+      long ≡ 0
+      → (are_short it.tokens it.codes it.symbols i 8 ≡ true)
+        × Lanes size64 joint λ k. top 64 (two k)
+  passed none =
+      let clear = (bit_or-eq-zero_iff _ _).0 none in
+      let short : (j : ℕ) → j < 16 → (one j).1 ≤ 31 =
+        λ j h. ltb-false _ _ (rw (is31 j h, counted j h) at (is_clear 16 _ clear.0 j h)) in
+      (all_short _ _ _ i 8 short
+          λ k h. ltb-false _ _ (rw (is56 k h, total k h) at (is_clear 8 _ clear.1 k h)),
+        λ k h. joins k h short)
+
+mod _ (it : Call) (i place word count : ℕ) (first : Registers) (c : Contents)
+    (set : AreSet constants first) (has : HasParts it i first)
+    (stop : (s : Registers)
+      → Kept it i place word count s
+      → are_short it.tokens it.codes it.symbols i 8 ≡ false
+      → At it finish s c)
+    (go : (s : Registers)
+      → Kept it i place word count s
+      → are_short it.tokens it.codes it.symbols i 8 ≡ true
+      → HasPairs (pair it.tokens it.codes it.symbols i) s
+      → At it words s c) where
+  abbrev Left : ℕ → Registers → Type 0
+  Left n s =
+      Rest (job body.code (call it) (some (Scalar.word size64 (answer it).0)) it.entry)
+        (drop n (after_label pairs body.code)) s c
+
+  abbrev was : ℕ → ℕ
+  was = first.vector
+
+  abbrev Same : Registers → Type 0
+  Same s =
+      Kept it i place word count s
+      × (s.vector 20 ≡ was 20)
+      × (s.vector 21 ≡ was 21)
+      × (s.vector 22 ≡ was 22)
+      × (s.vector 23 ≡ was 23)
+
+  abbrev Sized : Registers → Type 0
+  Sized s =
+      (s.vector 4 ≡ was 4)
+      × (s.vector 5 ≡ was 5)
+      × (s.vector 6 ≡ sizes it i first set has (was 2))
+      × (s.vector 7 ≡ sizes it i first set has (was 3))
+
+  abbrev one_field : ℕ
+  one_field = raised (was 21) (was 2) (sizes it i first set has (was 2))
+
+  abbrev two_fields : ℕ
+  two_fields = appended (was 21) one_field (was 0) (was 4)
+
+  abbrev three_fields : ℕ
+  three_fields = appended (was 21) two_fields (was 3) (sizes it i first set has (was 3))
+
+  from_totals : (s : Registers)
+      → Same s
+      → (s.vector 1 ≡ tops it i first set has)
+        × (s.vector 2 ≡ totals it i first set has)
+        × (s.vector 6 ≡ counts it i first set has)
+        × (s.vector 7 ≡ highs it i first set has)
+      → Left 25 s
+  from_totals s same are =
+      let tested : bit_or
+            (with_bits 16 λ j. ltb (lane size32 j (s.vector 20)) (lane size32 j (s.vector 6)))
+            (with_bits 8 λ k. ltb (lane size64 k (s.vector 23)) (lane size64 k (s.vector 2)))
+          ≡ long it i first set has =
+        λ x.
+          bit_or (with_bits 16 λ j. ltb (lane size32 j (same.1 x)) (lane size32 j (are.2 x)))
+            (with_bits 8 λ k. ltb (lane size64 k (same.4 x)) (lane size64 k (are.1 x))) in
+      let joined_up = λ (mask tops highs : ℕ).
+        each any_bits size64 (each only_second_bits size64 mask tops)
+          (each (shifted_by right) size64 (up size64 8 tops 32) highs) in
+      let is_joint : joined_up (s.vector 22) (s.vector 1) (s.vector 7) ≡ joint it i first set has =
+        λ x. joined_up (same.3 x) (are.0 x) (are.3 x) in
+      record {
+        block =
+            (λ some_long.
+                stop _ same.0 (grind_qf only (some_long, tested, passes it i first set has)),
+              λ none_long.
+                let good = passed it i first set has (grind_qf only (none_long, tested)) in
+                go _ same.0 good.0 (λ k h. ap (lane size64 k) is_joint ∙ good.1 k h,
+                  λ k h. ap (lane size64 k) are.1 ∙ total it i first set has k h));
+      }
+
+  from_tops : (s : Registers) → Same s → Sized s → s.vector 1 ≡ tops it i first set has → Left 19 s
+  from_tops s same sized is =
+      let all = λ (a b c d : ℕ). each sum size32 (each sum size32 a b) (each sum size32 c d) in
+      let counted : all (s.vector 6) (s.vector 4) (s.vector 7) (s.vector 5)
+          ≡ counts it i first set has =
+        λ x. all (sized.2 x) (sized.0 x) (sized.3 x) (sized.1 x) in
+      skips 6 (tt, (tt, (tt, (tt, (tt, (tt, tt))))))
+        (from_totals _ same (is,
+          λ x.
+            each sum size64 (each both_bits size64 (counted x) (same.3 x))
+              (down size64 8 (counted x) 32),
+          counted, λ x. down size64 8 (counted x) 32))
+
+  from_three : (s : Registers)
+      → Same s
+      → Sized s
+      → s.vector 0 ≡ was 0
+      → s.vector 1 ≡ three_fields
+      → Left 14 s
+  from_three s same sized tokens is =
+      skips 5 (tt, (tt, (tt, (tt, (tt, tt)))))
+        (from_tops _ same sized
+          λ x. appended (same.2 x) (is x) (down size32 16 (tokens x) 9) (sized.1 x))
+
+  from_two : (s : Registers)
+      → Same s
+      → Sized s
+      → (s.vector 0 ≡ was 0) × (s.vector 3 ≡ was 3)
+      → s.vector 1 ≡ two_fields
+      → Left 10 s
+  from_two s same sized parts is =
+      skips 4 (tt, (tt, (tt, (tt, tt))))
+        (from_three _ same sized parts.0 λ x. appended (same.2 x) (is x) (parts.1 x) (sized.3 x))
+
+  from_one : (s : Registers)
+      → Same s
+      → Sized s
+      → (s.vector 0 ≡ was 0) × (s.vector 3 ≡ was 3)
+      → s.vector 1 ≡ one_field
+      → Left 6 s
+  from_one s same sized parts is =
+      skips 4 (tt, (tt, (tt, (tt, tt))))
+        (from_two _ same sized parts λ x. appended (same.2 x) (is x) (parts.0 x) (sized.0 x))
+
+  from_none : Kept it i place word count first → Left 0 first
+  from_none kept =
+      skips 6 (tt, (tt, (tt, (tt, (tt, (tt, tt))))))
+        (from_one _ (kept, refl, refl, refl, refl) (refl, refl, refl, refl) (refl, refl) refl)
+
+pub by_pairs : (it : Call) (i place word count : ℕ) (s : Registers) (c : Contents)
+    → Kept it i place word count s
+    → HasParts it i s
+    → ((s : Registers)
+        → Kept it i place word count s
+        → are_short it.tokens it.codes it.symbols i 8 ≡ false
+        → At it finish s c)
+    → ((s : Registers)
+        → Kept it i place word count s
+        → are_short it.tokens it.codes it.symbols i 8 ≡ true
+        → HasPairs (pair it.tokens it.codes it.symbols i) s
+        → At it words s c)
+    → At it pairs s c
+by_pairs it i place word count s c kept has stop go =
+    begins (from_none it i place word count s c kept.2.0 has stop go kept)

@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread sees through its store buffer, and what keeps a fact about prefetched code.
+
+from Prim.Native.Nat use ℕ
+from RattleLists.Cases use by_test
+from RattleX86Process.Memory use AllBytes, AllPrefetched
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Contents-write, Loc, PAddr, byteAfter, overlap
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Profile use Profile
+from X86.Init use
+    Bool, List, [], addNat, eqBits, eqList, eqNat, eqOption, false, inl, inr, refl, true, ◌++◌,
+    ◌==◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌≢◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferEntry-passes, Memory, Prefetched, Prefetched-bytes,
+    Prefetched-miss, Prefetched-note, StoreKind, eqAgent
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, get_set_other, get_set_same
+from X86.Proofs.Bytes use
+    Contents-get_write, get_missing, land_prefetched, seenBy_eq, written_outside
+use X86.Std.List
+from X86User.Abi.Sysno use eqSysno
+from X86User.Linux.External.Rows use memory
+from X86User.Linux.Interface use eqArg
+from X86User.Linux.Mm.PageRange use address
+from X86User.Machine.Interface use Interface
+from X86User.Machine.Pins use Thread-contested
+from X86User.Machine.Step use UserMachine-copyingTo
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use Threads-get, UserMachine
+from X86User.Proofs.Basics use
+    by_eq, by_mem, forall_mem_cons, forall_mem_map, mem_cons, mem_left, mem_middle, mem_right,
+    not_contains
+from X86User.Proofs.Lent use fills_at, overlap_eq_false
+from std.Path use ap, fun_ext, sym, ◌∙◌
+
+-- ## One store
+
+pub byteAfter_unwritten : (bytes : Bytes) (address : PAddr) (old : Byte)
+    → ¬ (address ∈ Bytes-loc bytes)
+    → byteAfter address old bytes ≡ old
+byteAfter_unwritten bytes address old missed =
+    written_outside bytes address old (not_contains (Bytes-loc bytes) address missed)
+
+pub byteAfter_written : (bytes : Bytes) (address : PAddr)
+    → address ∈ Bytes-loc bytes
+    → (old other : Byte) → byteAfter address old bytes ≡ byteAfter address other bytes
+unfolding byteAfter Bytes-loc
+byteAfter_written [] _ written _ _ = elim written [ ]
+byteAfter_written (first ∷ rest) address written _ _ = elim (mem_cons written) [
+  | inl is_first ↦ rw (is_first, beq_self first.0)
+  | inr later ↦ byteAfter_written rest address later _ _
+]
+
+pub get-write_unwritten : (contents : Contents) (bytes : Bytes) (address : PAddr)
+    → ¬ (address ∈ Bytes-loc bytes)
+    → Table.get (Contents-write contents bytes) address ≡ Table.get contents address
+get-write_unwritten contents bytes address missed =
+    Contents-get_write contents bytes address ∙ byteAfter_unwritten bytes address _ missed
+
+pub passes_apart : (profile : Profile) (newer older : BufferEntry)
+    → BufferEntry-passes profile newer older ≡ true
+    → (address : PAddr) → address ∈ Bytes-loc (BufferEntry-bytes newer)
+    → ¬ (address ∈ Bytes-loc (BufferEntry-bytes older))
+unfolding BufferEntry-passes
+passes_apart _ newer older passes =
+    (overlap_eq_false (Bytes-loc (BufferEntry-bytes newer)) (Bytes-loc (BufferEntry-bytes older))).0
+      (grind_qf only passes)
+
+-- ## One byte, through a buffer
+
+mod _ (address : PAddr) where
+  abbrev after : BufferEntry → Byte → Byte
+  after entry old = byteAfter address old (BufferEntry-bytes entry)
+
+  abbrev after_all : List BufferEntry → Byte → Byte
+  after_all entries old = List.foldl (byteAfter address) old (List.map BufferEntry-bytes entries)
+
+  after_twice : (entry : BufferEntry) (old : Byte) → after entry (after entry old) ≡ after entry old
+  after_twice entry old =
+      by_mem address (Bytes-loc (BufferEntry-bytes entry))
+        (λ written. byteAfter_written _ address written _ old) (byteAfter_unwritten _ address _)
+
+  after_commutes : (profile : Profile) (newer older : BufferEntry) (old : Byte)
+      → BufferEntry-passes profile newer older ≡ true
+      → after older (after newer old) ≡ after newer (after older old)
+  after_commutes profile newer older _ passes =
+      by_mem address (Bytes-loc (BufferEntry-bytes newer))
+        (λ written. simp λ (byte : Byte).
+          byteAfter_unwritten _ address byte
+            (passes_apart profile newer older passes address written))
+        λ missed. simp λ (byte : Byte). byteAfter_unwritten _ address byte missed
+
+  -- An entry that passes the older ones may as well come before them.
+  overtakes : (profile : Profile) (entry : BufferEntry) (left was older : List BufferEntry)
+      → ((old : Byte) → after_all left (after entry old) ≡ after_all was old)
+      → List.all older (BufferEntry-passes profile entry) ≡ true
+      → (old : Byte) → after_all (older ++ left) (after entry old) ≡ after_all (older ++ was) old
+  overtakes _ _ _ _ [] same _ = same
+  overtakes profile entry left was (first ∷ rest) same passes = λ old.
+      ap (after_all (rest ++ left)) (after_commutes profile entry first old (grind_qf only passes))
+      ∙ overtakes profile entry left was rest same (grind_qf only passes) (after first old)
+
+  after_all_unwritten : (entries : List BufferEntry) (old : Byte)
+      → ((entry : BufferEntry)
+          → entry ∈ entries
+          → ¬ (address ∈ Bytes-loc (BufferEntry-bytes entry)))
+      → after_all entries old ≡ old
+  after_all_unwritten [] _ _ = refl
+  after_all_unwritten (first ∷ rest) old missed =
+      after_all_unwritten rest _ (λ entry later. missed entry (List.tail later))
+      ∙ byteAfter_unwritten _ address old (missed first List.head)
+
+-- ## An agent's view
+
+mod _ (memory : Memory ℕ) (agent : Agent ℕ) where
+  pub get-view : (address : PAddr)
+      → Table.get (Memory.view memory agent) address
+        ≡ List.foldl
+            (byteAfter address)
+            (Table.get memory.contents address)
+            (List.map BufferEntry-bytes (Table.get memory.buffer agent))
+  unfolding Memory.view Memory.pending Table.get Table.ofFn
+  get-view _ = refl
+
+  pub get-view_unwritten : (address : PAddr)
+      → ((entry : BufferEntry)
+          → entry ∈ Table.get memory.buffer agent
+          → ¬ (address ∈ Bytes-loc (BufferEntry-bytes entry)))
+      → Table.get (Memory.view memory agent) address ≡ Table.get memory.contents address
+  get-view_unwritten address missed = get-view address ∙ after_all_unwritten address _ _ missed
+
+  pub buffer-setBuffer : (entries : List BufferEntry)
+      → Table.get (Memory.setBuffer memory agent entries).buffer agent ≡ entries
+  unfolding Memory.setBuffer
+  buffer-setBuffer = get_set_same memory.buffer agent
+
+pub view-enqueue : (memory : Memory ℕ) (agent : Agent ℕ) (entry : BufferEntry)
+    → Memory.view (Memory.enqueue memory agent entry) agent
+      ≡ Contents-write (Memory.view memory agent) (BufferEntry-bytes entry)
+unfolding Memory.enqueue Memory.setBuffer Memory.pending
+view-enqueue memory agent entry =
+    rw (seenBy_eq memory agent, seenBy_eq (Memory.enqueue memory agent entry) agent,
+        get_set_same memory.buffer agent)
+      (last (Table.get memory.buffer agent) memory.contents)
+  where
+    last : (entries : List BufferEntry) (start : Contents)
+        → List.foldl Contents-write start (List.map BufferEntry-bytes (entries ++ [ entry ]))
+          ≡ Contents-write
+              (List.foldl Contents-write start (List.map BufferEntry-bytes entries))
+              (BufferEntry-bytes entry)
+    last [] _ = refl
+    last (_ ∷ rest) _ = last rest _
+
+-- The kernel may split a copy into any parts, if no one contests its bytes.
+pub write_of_copyingTo :
+    {I : Interface} {Kernel : Type 0} (machine : UserMachine I Kernel) (thread : ℕ) (target : Loc)
+    (whole parts : Bytes)
+    → Thread-contested (Threads-get machine.threads thread) ≡ []
+    → UserMachine-copyingTo machine thread target whole parts ≡ true
+    → Contents-write (UserMachine.memView machine thread) parts
+      ≡ Contents-write (UserMachine.memView machine thread) whole
+write_of_copyingTo machine thread target whole parts uncontested copies = Table.ext _ _ λ address.
+    by_mem address (Bytes-loc whole ++ Bytes-loc parts)
+      (λ written.
+        simp Contents-get_write
+          ((fills_at machine thread target whole parts copies address written).2 uncontested))
+      λ missed.
+        get-write_unwritten _ parts address (λ it. missed (mem_right (Bytes-loc whole) it))
+        ∙ sym (get-write_unwritten _ whole address λ it. missed (mem_left (Bytes-loc parts) it))
+
+-- ## A store leaves the buffer
+
+mod _ {profile : Profile} {before : Memory ℕ} {agent : Agent ℕ} where
+  unfolding Memory.view Memory.pending Memory.setBuffer Memory.land Memory.overwrite
+
+  -- Its own agent sees no change.
+  pub Internal_keeps_view : {now : Memory ℕ}
+      → Memory.Internal profile before agent now
+      → Memory.view now agent ≡ Memory.view before agent
+  Internal_keeps_view (Memory.propagate older entry newer held passes) = ap Table.ofFn (
+      fun_ext λ address.
+        rw (get_set_same before.buffer agent, held, Contents-get_write)
+          (overtakes address profile entry newer (entry ∷ newer) older (λ _. refl) passes _))
+  Internal_keeps_view (Memory.repeatStore older entry newer held passes _ _) = ap Table.ofFn (
+      fun_ext λ address.
+        rw (held, Contents-get_write)
+          (overtakes address profile entry (entry ∷ newer) (entry ∷ newer) older
+            (λ old. ap (after_all address newer) (after_twice address entry old)) passes _))
+
+  pub Internal_keeps_others : {now : Memory ℕ}
+      → Memory.Internal profile before agent now
+      → (other : Agent ℕ) → other ≢ agent
+      → Table.get now.buffer other ≡ Table.get before.buffer other
+  Internal_keeps_others (Memory.propagate _ _ _ _ _) other differs =
+      get_set_other before.buffer agent other _ (beq_false_of_ne other agent differs)
+  Internal_keeps_others _ _ _ = refl
+
+  pub Internal_adds_nothing : {now : Memory ℕ}
+      → Memory.Internal profile before agent now
+      → (other : Agent ℕ) (entry : BufferEntry) → entry ∈ Table.get now.buffer other
+      → entry ∈ Table.get before.buffer other
+  Internal_adds_nothing (Memory.propagate older gone newer held _) other entry left =
+      by_eq other agent
+        (λ same.
+          rw (same, held)
+            ((mem_middle older gone newer entry).1
+              (List.tail (rw (same, get_set_same before.buffer agent) at left))))
+        λ differs.
+          rw (get_set_other before.buffer agent other _ (beq_false_of_ne other agent differs)) at
+            left
+  Internal_adds_nothing _ _ _ left = left
+
+pub not-drained_of_Internal :
+    (before : Memory ℕ) (agent : Agent ℕ) {profile : Profile} {now : Memory ℕ}
+    → Memory.Internal profile before agent now
+    → Memory.drained before agent ≡ false
+unfolding Memory.drained
+not-drained_of_Internal _ _ (Memory.propagate [] _ _ held _) = rw held
+not-drained_of_Internal _ _ (Memory.propagate _ _ _ held _) = rw held
+not-drained_of_Internal _ _ (Memory.repeatStore [] _ _ held _ _ _) = rw held
+not-drained_of_Internal _ _ (Memory.repeatStore _ _ _ held _ _ _) = rw held
+
+-- ## Prefetched code
+
+pub AllPrefetched-set :
+    (Fact : PAddr × Byte → Type 0) (copies : Table (Agent ℕ) (List Prefetched)) (agent : Agent ℕ)
+    (new : List Prefetched)
+    → AllPrefetched Fact copies
+    → ((copy : Prefetched) → copy ∈ new → AllBytes Fact copy)
+    → AllPrefetched Fact (Table.set copies agent new)
+unfolding Table.get Table.set
+AllPrefetched-set _ _ agent _ of_old of_new other =
+    by_test (other == agent) (λ same. rw same of_new) λ differs. rw differs (of_old other)
+
+mod _ (Fact : PAddr × Byte → Type 0) (memory : Memory ℕ)
+    (all : AllPrefetched Fact memory.prefetched) where
+  unfolding Prefetched-bytes Prefetched-miss Prefetched-note Memory.noteWrites Memory.addPrefetched
+      Memory.setPrefetched
+
+  pub AllPrefetched-markMissed :
+      (bytes : Bytes) → AllPrefetched Fact (Memory.markMissed memory bytes)
+  AllPrefetched-markMissed bytes agent =
+      rw (get_missing memory bytes agent) (forall_mem_map (AllBytes Fact) _ _ (all agent))
+
+  pub AllPrefetched-land : (is_noticed : Bool) (bytes : Bytes)
+      → AllPrefetched Fact (Memory.land memory is_noticed bytes).prefetched
+  AllPrefetched-land is_noticed bytes agent =
+      rw (land_prefetched memory is_noticed bytes agent)
+        (forall_mem_map (AllBytes Fact) _ _ (all agent))
+
+  pub AllPrefetched-noteWrites : (agent : Agent ℕ) (kind : StoreKind) (written : Loc)
+      → AllPrefetched Fact (Memory.noteWrites memory agent kind written).prefetched
+  AllPrefetched-noteWrites agent kind written = AllPrefetched-set Fact _ agent _ all (
+      forall_mem_map (AllBytes Fact) (λ copy. Prefetched-note copy kind written) _
+        λ copy held.
+          by_test (overlap written (Bytes-loc copy.below))
+            (λ hit.
+              rw hit (forall_mem_cons (all agent copy held _ List.head) λ _ never. elim never [ ]))
+            λ missed. rw missed (all agent copy held))
+
+  pub AllPrefetched-addPrefetched : (agent : Agent ℕ) (address : PAddr)
+      → Fact (address, Table.get (Memory.codeView memory agent) address)
+      → ((below : PAddr) → Fact (below, Table.get (Memory.view memory agent) below))
+      → AllPrefetched Fact (Memory.addPrefetched memory agent address).prefetched
+  AllPrefetched-addPrefetched agent _ here below = AllPrefetched-set Fact _ agent _ all (
+      forall_mem_cons {P = AllBytes Fact}
+        (forall_mem_cons here (forall_mem_map Fact _ _ λ _ _. below _)) (all agent))

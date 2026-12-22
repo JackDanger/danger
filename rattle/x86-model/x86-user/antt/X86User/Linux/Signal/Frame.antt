@@ -1,0 +1,343 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What Linux puts on the stack for a handler, and takes back when it returns.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqList, eqNat, false, max, mulNat, none,
+  some, subBits, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌,
+  ◌<<<◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.Xsave.Fields.{extendedGpr}
+use X86.State.Control.{Flags-ofBits, Flags-toBits, SystemFlags-toBits}
+use X86.State.Mxcsr
+use X86.State.Regs.{Gpr, UserRegs, VReg, eqGpr}
+use X86.State.Regs.Gpr.{
+  r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp,
+}
+use X86.State.Tiles
+use X86.State.Translation.{AccessKind}
+use X86.State.X87
+use X86.State.X87.{X87, X87Control-ofBits, X87Control-toBits, X87Status-ofBits}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.ElfNumbers.{USER_CS, USER_DS}
+use X86User.Abi.Errno.{EINVAL, ENOMEM, EPERM, Errno}
+use X86User.Abi.Flags.{has}
+use X86User.Abi.Sigframe
+use X86User.Abi.Signal.{
+  FP_XSTATE_MAGIC1, MINSIGSTKSZ, SA_NODEFER, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SS_AUTODISARM,
+  SS_DISABLE, Signo,
+}
+use X86User.Linux.Choose.{choose}
+use X86User.Linux.Interface.{Chance, KernelChoice, SigInfo}
+use X86User.Linux.Mm.Pages.{MmState-bufferMustFault, State-isUserAddress}
+use X86User.Linux.Mm.Stack.{growToRefused}
+use X86User.Linux.Mm.UserCopy.{splitByPage}
+use X86User.Linux.Monad.{
+  M, anyBits, chance, copyOutAny, demand, forM, modifyState, orUnmodelled, pin, pinRead, u64At,
+}
+use X86User.Linux.Signal.Pending.{KernelTask-setBlocked, changeMask, siginfoBytes, sigset}
+use X86User.Linux.State
+use X86User.Linux.State.{
+  AltStack, AltStack-disabled, KernelTask, Restart, SavedRegs, Sigaction, State, updateTask,
+}
+use X86User.Machine.AddressSpace.{Buffer}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, getModifyState, store}
+use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
+
+unfoldable pub AltStack-contains : (s : AltStack) (sp : U64) → Bool
+AltStack-contains s sp = Bits.ult s.base sp && Bits.ule (sp - s.base) s.size
+
+-- It is given up while a handler runs.
+unfoldable pub AltStack-autoDisarm : (s : AltStack) → Bool
+AltStack-autoDisarm s = s.flags &&& SS_AUTODISARM != 0 # 32
+
+unfoldable pub AltStack-mode : (s : AltStack) → Bits 32
+AltStack-mode s = s.flags &&& ~~~ SS_AUTODISARM
+
+unfoldable pub AltStack-inUse : (s : AltStack) (sp : U64) → Bool
+AltStack-inUse s sp = ! AltStack-autoDisarm s && AltStack-contains s sp
+
+unfoldable pub AltStack-read : (bytes : List Byte) → AltStack
+AltStack-read bytes = record {
+  base = u64At bytes 0;
+  flags = Bits.slice (u64At bytes 8) 0 32;
+  size = u64At bytes 16;
+}
+
+unfoldable pub AltStack-errno : (old new : AltStack) (sp : U64) (tiles : Option U64) → Option Errno
+AltStack-errno old new sp tiles =
+    let same = old.base == new.base && old.flags == new.flags && old.size == new.size in
+    let small = Bits.ult new.size MINSIGSTKSZ || Option.any (Bits.ule new.size) tiles in
+    if AltStack-inUse old sp then some EPERM
+    else if Bits.ult SS_DISABLE (AltStack-mode new) then some EINVAL
+    else if AltStack-mode new != SS_DISABLE && ! same && small then some ENOMEM
+    else none
+
+-- Nothing changes if the new stack is refused.
+unfoldable pub setAltStack : (i : Nat) (new : AltStack) (sp : U64) (x : State) → State
+setAltStack i new sp x =
+    let set : AltStack =
+      if AltStack-mode new == SS_DISABLE
+      then record { base = 0 # 64; flags = new.flags; size = 0 # 64 }
+      else new in
+    let refused =
+      λ (t : KernelTask). Option.isSome (AltStack-errno t.altStack new sp x.tileGrant) in
+    updateTask i (λ t. if refused t then t else record t { altStack = set }) x
+
+-- ## Registers that XSAVE stores
+
+-- Bytes by offset.
+abbrev pub Overlay : Type 0
+Overlay = List (Nat × List Byte)
+
+unfoldable pub overlay : (bytes : List Byte) (parts : Overlay) → List Byte
+overlay bytes parts =
+    List.foldl (λ all x. List.take x.0 all ++ x.1 ++ List.drop (x.0 + List.length x.1) all) bytes
+      parts
+
+-- MXCSR and XMM0 to XMM15, at their offsets in the FXSAVE layout.
+unfoldable pub sseImage : (u : UserRegs) → Overlay
+sseImage u =
+    (24, Bits.toBytes (Mxcsr.toBits u.mxcsr))
+    ∷ List.map
+        (λ v. (160 + 16 * v, Bits.toBytes (Bits.slice (Table.get u.vec (Bits.ofNat 5 v)) 0 128)))
+        (List.range 16)
+
+-- The x87 and SSE registers. The other bytes are not described.
+unfoldable pub fxsaveImage : (u : UserRegs) → Overlay
+fxsaveImage u =
+    let f = u.x87 in
+    (0, Bits.toBytes (X87.shortTags f +++ X87.statusWord f +++ X87Control-toBits f.control))
+      ∷ sseImage u
+    ++ List.map
+        (λ k. (32 + 16 * k,
+          Bits.toBytes (Table.get f.reg (X87.physical f (record { depth = Bits.ofNat 3 k })))))
+        (List.range 8)
+
+-- Linux adds a magic number and the size of the area. The size counts a final marker, even for an
+-- area of 512 bytes, which has none.
+unfoldable pub xsaveImage : (size : Nat) (u : UserRegs) → Overlay
+xsaveImage size u =
+    (464, Bits.toBytes (Bits.ofNat 32 (max 516 size) +++ FP_XSTATE_MAGIC1)) ∷ fxsaveImage u
+
+unfoldable pub readSse : (bytes : List Byte) (u : UserRegs) → UserRegs
+readSse bytes u =
+    let load : Table VReg (Bits 512) → Nat → Table VReg (Bits 512) = λ t k.
+      let v = Bits.ofNat 5 k in
+      Table.set t v
+        (Bits.splice (Table.get t v) 0 (Bits.ofBytes 128 (List.drop (160 + 16 * k) bytes))) in
+    record u {
+      mxcsr = Mxcsr.ofBits (Bits.slice (u64At bytes 24) 0 32);
+      vec = List.foldl load u.vec (List.range 16);
+    }
+
+unfoldable pub readX87 : (bytes : List Byte) (f : X87) → X87
+readX87 bytes f =
+    let words = u64At bytes 0 in
+    let status = X87Status-ofBits (Bits.slice words 16 16) in
+    record (X87.withShortTags f (Bits.slice words 32 8)) {
+      control = X87Control-ofBits (Bits.slice words 0 16);
+      status = status;
+      reg =
+          Table.ofFn λ r. Bits.ofBytes 80 (List.drop (32 + 16 * Bits.toNat (r - status.top)) bytes);
+    }
+
+-- A handler may change the x87 and SSE registers, which fill the first 416 bytes. The upper half
+-- of MXCSR must then be zero.
+unfoldable pub restoreXsave : (s : SavedRegs) → M UserRegs
+restoreXsave s = do
+  bytes ← pinRead s.address (List.length s.bytes)
+  if bytes == s.bytes then pure s.regs else do
+    demand (List.drop 416 bytes == List.drop 416 s.bytes && Bits.field (u64At bytes 24) 16 16 == 0)
+    let legacy = List.take 416 bytes
+    pure (record (readSse legacy s.regs) { x87 = readX87 legacy s.regs.x87 })
+
+unfoldable pub resetXsave : (keys : Bits 32) (u : UserRegs) → UserRegs
+resetXsave keys u = record u {
+  gpr = List.foldl (λ t k. Table.set t (extendedGpr k) (0 # 64)) u.gpr (List.range 16);
+  vec = Table.const (0 # 512);
+  mask = Table.const (0 # 64);
+  x87 = X87.initial;
+  mxcsr = Mxcsr.initial;
+  tiles = Tiles.initial;
+  pkru = keys;
+}
+
+unfoldable pub insertSaved : (s : SavedRegs) (all : List SavedRegs) → List SavedRegs
+insertSaved s all = s ∷ List.filter (λ x. x.address != s.address) all
+
+-- ## The frame
+
+-- In the order of the frame, with RSP last.
+unfoldable pub sigcontextGprs : List Gpr
+sigcontextGprs = [ r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp ]
+
+unfoldable pub sigcontextWords : (u : UserRegs) → List U64
+sigcontextWords u =
+    List.map (Table.get u.gpr) sigcontextGprs
+    ++ [ u.rip, Flags-toBits u.flags ||| SystemFlags-toBits u.systemFlags ]
+
+-- SS, zeros for FS and GS, and CS in the low bits.
+unfoldable pub selectors : U64
+selectors = USER_DS +++ 0 # 32 +++ USER_CS
+
+-- The bytes from the start of a frame to the registers that XSAVE stores.
+unfoldable pub sigframeBytes : Nat
+sigframeBytes = 456
+
+-- The words that are described, by offset. `trap` has those about the last fault.
+unfoldable pub sigframeImage :
+    (t : KernelTask) (a : Sigaction) (g : SigInfo) (u : UserRegs) (xsave : U64) (trap : Overlay)
+    → Overlay
+sigframeImage t a g u xsave trap =
+    let mask = Bits.toBytes (Option.getD t.savedMask t.blocked) in
+    [
+      (Sigframe.pretcode, Bits.toBytes a.restorer),
+      (Sigframe.link, Bits.toBytes (0 # 64)),
+      (Sigframe.stack, Bits.toBytes t.altStack.base),
+      (Sigframe.stack + 8, Bits.toBytes t.altStack.flags),
+      (Sigframe.stack + 16, Bits.toBytes t.altStack.size),
+      (Sigframe.gregs, List.flatMap Bits.toBytes (sigcontextWords u ++ [ selectors ])),
+      (Sigframe.oldmask, mask),
+      (Sigframe.fpstate, Bits.toBytes xsave),
+      (Sigframe.sigmask, mask),
+      (Sigframe.info, if has a.flags SA_SIGINFO then siginfoBytes g else []),
+    ]
+    ++ trap
+
+-- The bytes below the stack pointer that frames spare.
+abbrev pub redZone : U64
+redZone = 128 # 64
+
+-- The handler moves to the other stack.
+unfoldable pub usesAltStack : (t : KernelTask) (a : Sigaction) (sp : U64) → Bool
+usesAltStack t a sp =
+    has a.flags SA_ONSTACK
+    && t.altStack.size != 0 # 64
+    && ! AltStack-inUse t.altStack (sp - redZone)
+
+unfoldable pub xsaveAddress : (t : KernelTask) (a : Sigaction) (sp : U64) (size : Nat) → U64
+xsaveAddress t a sp size =
+    let top = if usesAltStack t a sp then t.altStack.base + t.altStack.size else sp - redZone in
+    (top - Bits.ofNat 64 size) &&& ~~~ 63 # 64
+
+unfoldable pub handlerRegs : (a : Sigaction) (g : SigInfo) (frame : U64) (u : UserRegs) → UserRegs
+handlerRegs a g frame u =
+    let args : List (Gpr × U64) = [
+      (rsp, frame),
+      (rdi, Bits.ofNat 64 g.signo),
+      (rsi, frame + Bits.ofNat 64 Sigframe.info),
+      (rdx, frame + Bits.ofNat 64 Sigframe.uc),
+      (rax, 0 # 64),
+    ] in
+    record u {
+      gpr = List.foldl (λ t x. Table.set t x.0 x.1) u.gpr args;
+      rip = a.handler;
+      flags.df = false;
+      systemFlags.tf = false;
+      systemFlags.rf = false;
+    }
+
+unfoldable pub KernelTask-enterHandler :
+    (t : KernelTask) (a : Sigaction) (signo : Signo) → KernelTask
+KernelTask-enterHandler t a signo = record t {
+  blocked = t.blocked ||| a.mask ||| sigset (if has a.flags SA_NODEFER then [] else [ signo ]);
+  savedMask = none;
+  altStack = if AltStack-autoDisarm t.altStack then AltStack-disabled else t.altStack;
+  retries = [];
+}
+
+abbrev pub State-sigframeRoom : (x : State) (i : Nat) (a : Sigaction) (sp : U64) → Buffer
+State-sigframeRoom x i a sp = record {
+  start = xsaveAddress (State.task x i) a sp x.xsaveSize - Bits.ofNat 64 sigframeBytes;
+  size = sigframeBytes + x.xsaveSize;
+  kind = AccessKind.write;
+}
+
+-- The registers with which the handler starts. It must have a user address. PKRU allows key 0 and
+-- is otherwise unknown.
+unfoldable pub setupSigframe :
+    (i : Nat) (a : Sigaction) (g : SigInfo) (trap : Overlay) (old : UserRegs) → M UserRegs
+setupSigframe i a g trap old = do
+  x ← get
+  let t = State.task x i
+  let u = record old { systemFlags.rf = (← chance Chance.resumeFlag) }
+  let keys = (← anyBits 32) <<< 2
+  let sp = Table.get u.gpr rsp
+  let xsave = xsaveAddress t a sp x.xsaveSize
+  let frame = State-sigframeRoom x i a sp
+  demand (State-isUserAddress x a.handler)
+  pin frame.start frame.size
+  let context =
+      overlay (← choose (KernelChoice.bytes sigframeBytes)) (sigframeImage t a g u xsave trap)
+  let image = overlay (← choose (KernelChoice.bytes x.xsaveSize)) (xsaveImage x.xsaveSize u)
+  store frame.start (context ++ image)
+  modifyState λ y.
+      let z = updateTask i (λ task. KernelTask-enterHandler task a g.signo) y in
+      record z {
+        savedXsave = insertSaved (record { address = xsave; bytes = image; regs = u }) y.savedXsave;
+      }
+  pure (handlerRegs a g frame.start (resetXsave keys u))
+
+-- False if there is no restorer, or the frame leaves the other stack or meets a page that refuses.
+-- The other pages may have been written by then, and that page must still refuse it.
+unfoldable pub findsRoom : (i : Nat) (a : Sigaction) (sp : U64) → M Bool
+findsRoom i a sp = do
+  x ← get
+  let t = State.task x i
+  let frame = (State-sigframeRoom x i a sp).start
+  let parts = splitByPage (State-sigframeRoom x i a sp)
+  let written = List.filter (λ y. ! MmState-bufferMustFault x.mm y) parts
+  let leaves =
+      (usesAltStack t a sp || AltStack-inUse t.altStack sp) && ! AltStack-contains t.altStack frame
+  if ! has a.flags SA_RESTORER || leaves then pure false
+      else if List.length written == List.length parts then pure true
+      else do
+        growToRefused x.mm parts
+        forM (λ r. copyOutAny r.start r.size) written
+        demand (
+            List.all (List.filter (MmState-bufferMustFault x.mm) parts)
+              (MmState-bufferMustFault (← get).mm))
+        pure false
+
+-- The segments and some system flags stay as the handler left them in `u`.
+unfoldable pub restoreSigcontext : (frame : List Byte) (u saved : UserRegs) → UserRegs
+restoreSigcontext frame u saved =
+    let flags = u64At frame Sigframe.eflags in
+    let gpr : Nat → U64 = λ k. u64At frame (Sigframe.gregs + 8 * k) in
+    record u {
+      gpr = List.foldl (λ t x. Table.set t x.0 (gpr x.1)) saved.gpr (List.zipIdx sigcontextGprs);
+      rip = u64At frame Sigframe.rip;
+      flags = Flags-ofBits flags;
+      systemFlags.tf = Bits.bit flags 8;
+      systemFlags.rf = Bits.bit flags 16;
+      systemFlags.ac = Bits.bit flags 18;
+      vec = saved.vec;
+      mask = saved.mask;
+      x87 = saved.x87;
+      mxcsr = saved.mxcsr;
+      tiles = saved.tiles;
+      pkru = saved.pkru;
+    }
+
+-- The handler has popped the first word. The selectors and XSAVE area must come from Linux.
+unfoldable pub restoreSigframe : (i : Nat) (u : UserRegs) → M UserRegs
+restoreSigframe i u = do
+  let sp = Table.get u.gpr rsp
+  frame ← pinRead (sp - 8 # 64) Sigframe.info
+  let mask = u64At frame Sigframe.sigmask
+  let back : KernelTask → KernelTask =
+      λ t. record (KernelTask-setBlocked t mask) { restartBlock = Restart.interrupted }
+  x ←
+      getModifyState
+        λ y. setAltStack i (AltStack-read (List.drop Sigframe.stack frame)) sp (changeMask i back y)
+  demand (
+      u64At frame Sigframe.segments == selectors
+      && State-isUserAddress x (u64At frame Sigframe.rip))
+  saved ← orUnmodelled (List.find? (λ s. s.address == u64At frame Sigframe.fpstate) x.savedXsave)
+  pure (restoreSigcontext frame u (← restoreXsave saved))

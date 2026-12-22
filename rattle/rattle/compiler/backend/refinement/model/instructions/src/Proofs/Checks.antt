@@ -1,0 +1,105 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model checks for breakpoints, single steps and the like around each instruction. In a user
+-- state, none of those does anything.
+
+from RattleX86Decoding.Decoding use user_dialect
+from RattleX86Execution.Proofs.User use IsUserState-in64BitMode, IsUserState-watching
+from RattleX86Execution.Proofs.Yields use Yields-regs, Yields-when, bind_of_Yields
+from RattleX86Execution.User use IsUserState, Yields
+from RattleX86Words.Proofs.Bits use bit-and, bit-zero, same_bits
+from X86.Base.Bits use Bits, ofFlags
+from X86.Config.Choice use Choice
+from X86.Cycle use beforeFetch, singleStep, virtualInterruptDue
+from X86.Fetch use dialectOf
+from X86.Init use Bool, [], false, refl, true, if◌then◌else◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌≡◌, ◌≢◌
+from X86.Insn.Instr use dispatch, run
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Machine.Prog
+from X86.Sem.Breakpoint use
+    activeBreakpoints, breakpoints, checkBreakpoints, codeBreakpoint, codeHits, comparedSlots,
+    dropUndefined, hitsAt, memoryBreakpoint, watchingAccesses
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Debug use BreakpointKind
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+from X86.Syntax.Instr use Instr
+from std.Bool use and-false
+from std.Path use ◌∙◌
+
+if_same : {A : Type 0} (test : Bool) (value : A) → (if test then value else value) ≡ value
+if_same true _ = refl
+if_same false _ = refl
+
+none_enabled : (enabled : Bits 4) → 0 # 4 &&& enabled ≡ 0 # 4
+none_enabled enabled = same_bits _ _ λ i _. rw (bit-and (0 # 4) enabled i, bit-zero)
+
+mod _ {context : Sem.Env} {regs : Regs} where
+  -- With the monad open, a check computes as soon as the settings that it reads are known.
+  unfolding ◌>>=◌ Sem.pure Sem.regs Sem.startRegs Sem.cpu Sem.when Sem.raiseIf Sem.showsIf
+      Sem.quirkIf Prog.bind BitVec.toNat BitVec.ofNat
+
+  mod _ (is_user : IsUserState regs) where
+    no_breakpoints : (kind : BreakpointKind)
+        → kind ≢ BreakpointKind.off
+        → Yields context regs (breakpoints kind) []
+    unfolding breakpoints comparedSlots
+    no_breakpoints kind is_on = record {
+      out = simp (is_user.no_breakpoints, IsUserState-watching is_user kind is_on, and-false);
+    }
+
+    no_hits : Yields context regs codeHits (0 # 4)
+    unfolding codeHits hitsAt dropUndefined ofFlags
+    no_hits = record {
+      out = simp ((no_breakpoints BreakpointKind.code cc).out,
+          IsUserState-watching is_user BreakpointKind.code cc,
+          IsUserState-watching is_user BreakpointKind.port cc, if_same, none_enabled);
+    }
+
+    pub Yields-beforeFetch : Yields context regs (beforeFetch regs) tt
+    unfolding beforeFetch virtualInterruptDue checkBreakpoints memoryBreakpoint codeBreakpoint
+    Yields-beforeFetch = record {
+      out = simp (is_user.no_virtual_interrupts, IsUserState-in64BitMode is_user,
+          is_user.no_interrupt_shadow, is_user.no_pending_trap, no_hits.out, none_enabled,
+          and-false);
+    }
+
+    pub watchingAccesses_unwatched : (choice : Choice) (action : Sem Unit)
+        → watchingAccesses choice action context regs ≡ action context regs
+    unfolding watchingAccesses activeBreakpoints
+    watchingAccesses_unwatched _ _ =
+        simp ((no_breakpoints BreakpointKind.memory cc).out,
+          (no_breakpoints BreakpointKind.port cc).out)
+
+  pub Yields-dialectOf : {start : Regs}
+      → IsUserState start
+      → Yields context regs
+          (dialectOf start)
+          (user_dialect context.cpu (start.cr4.osxsave && start.xcr0.apx))
+  unfolding dialectOf
+  Yields-dialectOf is_user = record {
+    out = simp (is_user.no_pointer_masking, is_user.is_long_mode);
+  }
+
+  pub Yields-singleStep : {start : Regs} (instruction : Instr)
+      → IsUserState start
+      → regs.systemFlags.tf ≡ false
+      → Yields context regs (singleStep instruction start) tt
+  unfolding singleStep Instr-stepTrap
+  Yields-singleStep _ is_user still_off = record { out = simp (is_user.no_single_step, still_off) }
+
+  pub Yields-checkEndbranch : IsUserState context.start → Yields context regs checkEndbranch tt
+  unfolding checkEndbranch Regs-awaitsEndbranch
+  Yields-checkEndbranch is_user = record { out = simp is_user.no_branch_tracking }
+
+pub run_untracked : {context : Sem.Env}
+    → IsUserState context.start
+    → (instruction : Instr) (regs : Regs)
+    → run instruction context regs ≡ dispatch instruction context regs
+unfolding run
+run_untracked is_user _ _ =
+    bind_of_Yields Yields-regs _ ∙ bind_of_Yields (Yields-when _ (Yields-checkEndbranch is_user)) _

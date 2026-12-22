@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a row of the x86 model's table of system calls means for MIR.
+--
+-- The operands are Linux's arguments, and then the size of each path, which Linux doesn't take.
+-- A number is unsigned, so a negative one is passed wrapped.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from RattleCallTable.Linux.External.Signature use Check, Extent, Param, Result
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Options use all, any, bind, is_some, only_if
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, or-true, true, ◌&&◌, ◌||◌
+from std.List use List, [], drop, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+-- What a buffer holds, if a call both reads and writes it.
+pub data Form : Type 0 where
+  any_bytes poll_entries : Form
+  -- The size of another buffer, as a `socklen_t` is. It has to start as `room`.
+  size_of_room : (room : ℕ) → Form
+  -- Any `room_size` bytes, whose size Linux reads from memory.
+  in_room : Form
+
+-- This is enough for any socket's address, and is the size of a set of 1024 descriptors.
+abbrev pub room_size : ℕ
+room_size = 128
+
+pub data Kind : Type 0 where
+  narrow wide path : Kind
+  -- A call reads an input and may overwrite an output. If it is counted, a success has used as many
+  -- items as its result says, or all of a fixed extent. Only one that isn't may be null.
+  input output : Extent → (is_counted : Bool) → Kind
+  -- A call reads it and may then overwrite it. Only one of `any_bytes` may be null.
+  updated : Extent → Form → Kind
+  -- A call that has one is undefined.
+  unknown : Kind
+
+-- A buffer whose size is in a `socklen_t` has `room` bytes.
+mod _ (room : ℕ) where
+  -- This forgets what Linux checks of an argument, and what it promises of an output's bytes.
+  abbrev pub kind_of : Param → Kind
+  kind_of Param.int = narrow
+  kind_of (Param.const _) = narrow
+  kind_of (Param.flags _) = narrow
+  kind_of (Param.descriptor _ _) = narrow
+  kind_of Param.long = wide
+  kind_of Param.maxCount = wide
+  kind_of Param.null = wide
+  kind_of Param.cString = path
+  kind_of Param.taskName = path
+  kind_of (Param.inCounted index) = input (Extent.items index 1) true
+  kind_of (Param.inSized index) = input (Extent.items index 1) false
+  kind_of (Param.inStruct size) = input (Extent.fixed size) false
+  kind_of (Param.inArray extent) = input extent false
+  kind_of (Param.outReceived index) = output (Extent.items index 1) true
+  kind_of (Param.outShaped index _) = output (Extent.items index 1) true
+  kind_of (Param.outCounted index size) = output (Extent.items index size) true
+  kind_of (Param.outOrCount index size) = output (Extent.items index size) true
+  kind_of (Param.outStruct size) = output (Extent.fixed size) true
+  kind_of (Param.outChecked size _) = output (Extent.fixed size) true
+  kind_of (Param.outEvenOnError size) = output (Extent.fixed size) true
+  kind_of (Param.outStrings count size) = output (Extent.fixed (count * size)) true
+  kind_of (Param.outPartial size) = output (Extent.fixed size) false
+  kind_of (Param.outPartialSized index) = output (Extent.items index 1) false
+  kind_of (Param.outSizedBy _) = output (Extent.fixed room) false
+  kind_of (Param.inout (Extent.fixed size)) =
+      updated (Extent.fixed size) (cond (eqb size 4) (size_of_room room) any_bytes)
+  kind_of (Param.inout (Extent.items _ _)) = updated (Extent.fixed room_size) in_room
+  kind_of (Param.fdSet _) = updated (Extent.fixed room_size) any_bytes
+  kind_of (Param.pollfds index) = updated (Extent.items index 8) poll_entries
+  kind_of (Param.optional it) = kind_of it
+  kind_of (Param.perhaps it) = kind_of it
+  kind_of (Param.checked _ it) = kind_of it
+  kind_of _ = unknown
+
+abbrev pub size_of : Extent → (count : ℕ) → ℕ
+size_of (Extent.fixed size) _ = size
+size_of (Extent.items _ size) count = count * size
+size_of _ _ = 0
+
+abbrev pub may_be_null : Kind → Bool
+may_be_null (input _ is_counted) = not is_counted
+may_be_null (output _ is_counted) = not is_counted
+may_be_null (updated _ any_bytes) = true
+may_be_null _ = false
+
+abbrev pub is_missing : Kind → Value → Bool
+is_missing (input _ false) (ptr start) = eqb start.address 0
+is_missing (output _ false) (ptr start) = eqb start.address 0
+is_missing (updated _ any_bytes) (ptr start) = eqb start.address 0
+is_missing _ _ = false
+
+abbrev pub counts_bytes : Extent → Bool
+counts_bytes (Extent.items _ item_size) = eqb item_size 1
+counts_bytes _ = false
+
+-- An empty buffer starts at 1, since Linux checks its address and MIR may put a block anywhere.
+abbrev pub may_lend : Extent → (address size : ℕ) → Bool
+may_lend extent address size = ltb 0 size || (counts_bytes extent && eqb address 1)
+
+mod _ (operands : List Value) where
+  abbrev pub number_at : (index : ℕ) → ℕ
+  number_at index = elim (get_elem? operands index) [ some (int _ (pos n)) ↦ n | _ ↦ 0 ]
+
+  abbrev pub buffer_at : Pointer → Extent → Option Buffer
+  buffer_at start extent =
+      let size = size_of extent (elim extent [ Extent.items index _ ↦ number_at index | _ ↦ 0 ]) in
+      only_if (may_lend extent start.address size) (record { start = start; size = size })
+
+  abbrev pub add_operand : Kind → Value → Footprint → Option Footprint
+  add_operand narrow (int u32 (pos n)) it = some (record it { arguments = it.arguments ++ [ n ] })
+  add_operand wide (int u64 (pos n)) it = some (record it { arguments = it.arguments ++ [ n ] })
+  add_operand (input extent _) (ptr start) it =
+      bind (buffer_at start extent) λ buffer. some (record it { sent = it.sent ++ [ buffer ] })
+  add_operand (output extent _) (ptr start) it =
+      bind (buffer_at start extent) λ buffer. some (record it { filled = it.filled ++ [ buffer ] })
+  add_operand (updated extent _) (ptr start) it =
+      bind (buffer_at start extent) λ buffer.
+        some (record it { sent = it.sent ++ [ buffer ]; filled = it.filled ++ [ buffer ] })
+  add_operand _ _ _ = none
+
+  -- A pointer that may be null shows as an argument in its place: 0 if it is null, and 1 if not.
+  abbrev pub add_or_skip : Kind → Value → Footprint → Option Footprint
+  add_or_skip kind value it =
+      let arguments = cond (may_be_null kind) (it.arguments ++ [ 1 ]) it.arguments in
+      cond (is_missing kind value) (add_operand wide (int u64 (pos 0)) it)
+        (add_operand kind value (record it { arguments = arguments }))
+
+  -- A path is sent like any buffer. The next one's size is the operand at `size_index`.
+  abbrev pub add_operands : (size_index : ℕ) → List Kind → List Value → Footprint → Option Footprint
+  add_operands size_index [] _ it = only_if (eqb (length operands) size_index) it
+  add_operands size_index (path ∷ kinds) (value ∷ values) it =
+      bind (add_operand (input (Extent.items size_index 1) false) value it)
+        (add_operands (suc size_index) kinds values)
+  add_operands size_index (kind ∷ kinds) (value ∷ values) it =
+      bind (add_or_skip kind value it) (add_operands size_index kinds values)
+  add_operands _ _ _ _ = none
+
+abbrev pub ends_at_first_zero : (bytes : List ℕ) → Bool
+ends_at_first_zero [] = false
+ends_at_first_zero (first ∷ rest) =
+    cond (eqb first 0) (eqb (length rest) 0) (ends_at_first_zero rest)
+
+-- Linux reads a path up to its first zero, and reads at most 4096 bytes.
+abbrev pub is_path : (bytes : List ℕ) → Bool
+is_path bytes = ends_at_first_zero bytes && leb (length bytes) 4096
+
+-- The model hides the last two bytes of each of `poll`'s entries, so they have to be zero.
+abbrev pub are_unanswered : (entries : List ℕ) → Bool
+are_unanswered [] = true
+are_unanswered (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ low ∷ high ∷ rest) =
+    eqb low 0 && eqb high 0 && are_unanswered rest
+are_unanswered _ = false
+
+abbrev pub has_form : Form → (bytes : List ℕ) → Bool
+has_form any_bytes _ = true
+has_form in_room _ = true
+has_form poll_entries bytes = are_unanswered bytes
+has_form (size_of_room room) bytes =
+    eqb (get_or bytes 0 0) (room % 256)
+    && eqb (get_or bytes 1 0) (room / 256)
+    && all (eqb 0) (drop 2 bytes)
+
+-- Nothing that this checks may follow a sent buffer that can be null.
+abbrev pub has_forms : List Kind → (sent : List (List ℕ)) → Bool
+has_forms [] _ = true
+has_forms (path ∷ kinds) sent = is_path (get_or sent 0 []) && has_forms kinds (drop 1 sent)
+has_forms (input _ _ ∷ kinds) sent = has_forms kinds (drop 1 sent)
+has_forms (updated _ form ∷ kinds) sent =
+    has_form form (get_or sent 0 []) && has_forms kinds (drop 1 sent)
+has_forms (_ ∷ kinds) sent = has_forms kinds sent
+
+-- A success is below this. MIR ignores the rest of what a row says of its result, so any call may
+-- fail.
+abbrev pub limit_of : Result → Option ℕ
+limit_of Result.zero = some 1
+limit_of Result.small = some (2 ^ 31)
+limit_of (Result.atLeast _) = some (2 ^ 31)
+limit_of Result.unsigned = some (2 ^ 32)
+limit_of (Result.passing (Check.bits most)) = only_if (ltb most (2 ^ 31)) (2 ^ 31)
+limit_of (Result.passing (Check.range _ most)) = only_if (ltb most (2 ^ 31)) (2 ^ 31)
+limit_of (Result.infallible it) = limit_of it
+limit_of (Result.failsWith _ it) = limit_of it
+limit_of (Result.noWait it) = limit_of it
+limit_of (Result.cutWith _ it) = limit_of it
+limit_of _ = none
+
+abbrev pub allows_success : Result → (result : ℕ) → Bool
+allows_success kind result = elim (limit_of kind) [ some limit ↦ ltb result limit | none ↦ true ]
+
+-- Any call may overwrite more, even if it fails. Only the first input is checked.
+abbrev pub allows_count : Exchange → (count : ℕ) → Kind → Bool
+allows_count call count (input extent true) =
+    leb (size_of extent count) (length (get_or call.request.sent 0 []))
+allows_count call count (output extent true) =
+    leb (size_of extent count) (length (get_or call.received 0 []))
+allows_count _ _ _ = true
+
+abbrev pub is_filled : Kind → Bool
+is_filled (output _ _) = true
+is_filled (updated _ _) = true
+is_filled _ = false
+
+-- No counted output may follow a filled buffer that can be null.
+abbrev pub allows_counts : Exchange → (count : ℕ) → List Kind → Bool
+allows_counts _ _ [] = true
+allows_counts call count (kind ∷ kinds) =
+    let later = cond (is_filled kind) (drop 1 call.received) call.received in
+    allows_count call count kind && allows_counts (record call { received = later }) count kinds
+
+abbrev pub bounds_result : Kind → Bool
+bounds_result (input (Extent.items _ _) is_counted) = is_counted
+bounds_result (output (Extent.items _ _) is_counted) = is_counted
+bounds_result _ = false
+
+-- A result that nothing limits may be any word.
+abbrev pub is_unbounded : Result → List Kind → Bool
+is_unbounded result kinds = not (is_some (limit_of result) || any bounds_result kinds)
+
+abbrev pub is_a_size : Kind → Bool
+is_a_size (updated _ (size_of_room _)) = true
+is_a_size _ = false
+
+abbrev pub is_polled : Kind → Bool
+is_polled (updated _ poll_entries) = true
+is_polled (updated (Extent.fixed size) any_bytes) = eqb size room_size  -- a set of descriptors
+is_polled _ = false
+
+abbrev pub any_overlap : List Range → Bool
+any_overlap [] = false
+any_overlap (first ∷ rest) =
+    any (λ (other : Range). ltb other.start (end_of first) && ltb first.start (end_of other)) rest
+    || any_overlap rest
+
+-- `recvfrom` reads its address's size after it stores the data, and a `ppoll` or `select` that starts
+-- again reads its descriptors after it stores the time left. So their buffers can't overlap.
+abbrev pub keeps_apart : List Kind → (filled : List Range) → Bool
+keeps_apart kinds filled =
+    let reads_late = any is_polled kinds || (any is_a_size kinds && any bounds_result kinds) in
+    not (reads_late && any_overlap filled)
+
+abbrev pub no_load : Buffer
+no_load = record { start = null; size = 0 }
+
+-- A negative result is an error number, unless the result is unbounded.
+abbrev pub call_with : (may_pass : List ℕ → Bool) → Result → List Kind → SystemCall
+call_with may_pass result kinds = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _ operands.
+      let empty : Footprint = record { arguments = []; sent = []; filled = [] } in
+      bind (add_operands operands (length kinds) kinds operands empty) λ it.
+        let filled = map (λ (own : Buffer). range own.start.address own.size) it.filled in
+        only_if (keeps_apart kinds filled && may_pass it.arguments) it;
+  accepts = has_forms kinds;
+  exits = false;
+  allows = λ _ call. elim call.result [
+    | pos count ↦ allows_success result count && allows_counts call count kinds
+    | negsuc error ↦ is_unbounded result kinds || ltb error 4095
+  ];
+  can_answer = λ _ _. (negsuc 0, refl, or-true (is_unbounded result kinds));
+}

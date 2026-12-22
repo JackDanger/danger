@@ -1,0 +1,730 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Starting a thread, and how that thread ends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Placement, RefersToLabel, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass, HasCode
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, exchanged, load, set_register
+from Rattle.assembler.types use
+    Alu, Cmp, Equal, Imm, Jump, JumpIf, Mem, Mov, NotEqual, R10, R8, R9, Rax, Rbx, Rdi, Rdx, Reg,
+    Ret, Rsi, Rsp, instruction-Register as Register
+from Rattle.object.types use LocalsEnd, Settings, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use
+    Calls, ClearsLocals, Clones, EndsChild, FindsRegion, FindsStackEnd, MakesRoom, MapsStack,
+    OffersTo, RunsChild, SpawnCode, SplitsThreads, UnmapsRegion, offset_from
+from Rattle.runtime_theory.specs.Built use locals_size, region_with, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Regions use
+    HasLocalsOnTop, IsFirstCall, IsStack, Stack, enters, finds_locals_size, finds_region_size,
+    finds_stack_end, is_first_call
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    CallsLinux, Goal, HasFrame, IsBack, IsIntact, IsRequest, Returning, SameOn, checks, in_frame,
+    mmap_words, other_word, requests_with, returns, same_word, saved_registers, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Has, Performs, Runs, RunsFrom, Site, Task, adds, branches, falls_through, goes_on, here, jumps,
+    labeled, labeled_first, later, loads, looking_ahead, passes, plainly, regroups, selects, stops,
+    stops_reading, stores, subtracts, symbol_is_low, takes_address, within, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Simple use requests_pages_with
+from Rattle.runtime_theory.specs.Lemmas.Slots use
+    Clearing, Defaults, HasDefault, IsClearing, IsExchange, IsSwap, Reading, Releasing,
+    clears_locals, finds_default_size, makes_room, reading_task, takes
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use range
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The code here ends the thread, and touches no memory.
+pub record Exits (image : Image) (pc : ℕ) : Type 0 where
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub to : ℕ
+  pub code : (Is (Mov Rdi (Imm (pos 0))) ▹ Calls 60) at pc to
+
+-- The code here jumps to that.
+pub record JumpsOut (image : Image) (pc : ℕ) (s : Core) : Type 0 where
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub label : Label
+  pub to : ℕ
+  pub code : RefersToLabel (JumpIf Equal) label at pc to
+  pub is_taken : s.flags ≡ exchanged true
+  pub exits : Exits image (label_address at label)
+
+mod _ (image : Image) (linked : Linked) {reserve : ℕ} (defaults : Defaults linked reserve) where
+  abbrev pub unmap_words : Stack → List ℕ
+  unmap_words stack = [ 11, stack.base, stack.top + locals_size linked - stack.base ]
+
+  abbrev pub IsUnmapping : (scratch : ℕ → Bool) → Stack → Goal
+  IsUnmapping scratch stack =
+      IsRequest image scratch (unmap_words stack) λ _ next _. Exits image next
+
+  abbrev pub IsOffer : (slot : ℕ) → Stack → (IfFull : Goal) → Goal
+  IsOffer slot stack IfFull =
+      IsExchange image (settings_address linked + slot) stack.base
+        λ old pc s. (old ≡ 0 → JumpsOut image pc s) × (¬ (old ≡ 0) → IfFull pc s)
+
+  abbrev pub has_default_size : Stack → Bool
+  has_default_size stack = eqb (stack.top + locals_size linked) (defaults.size + stack.base)
+
+  abbrev pub IsEnding : (scratch : ℕ → Bool) → Stack → (offers : Bool) → Goal
+  IsEnding scratch stack false = IsUnmapping scratch stack
+  IsEnding scratch stack true = IsOffer 112 stack (
+      Runs image scratch scratch
+        (IsOffer 120 stack (Runs image scratch scratch (IsUnmapping scratch stack))))
+
+  abbrev pub ChildEnds : Stack → Goal
+  ChildEnds stack pc s =
+      (scratch : ℕ → Bool) (offers : Bool)
+      → has_default_size stack ≡ offers
+      → Reading image scratch defaults (IsEnding scratch stack offers) pc s
+
+  abbrev pub IsChildsCall : (stack : Stack) (descriptor argument entry : ℕ) → Goal
+  IsChildsCall stack descriptor argument entry pc s =
+      IsFirstCall linked stack entry (ChildEnds stack) pc s
+      × (s.register Rdi ≡ argument)
+      × (s.register R10 ≡ descriptor)
+
+  abbrev pub ChildBegins : (stack : Stack) (descriptor argument : ℕ) → Goal
+  ChildBegins stack descriptor argument pc s =
+      (readable writable : ℕ → Bool)
+      → 8 ≤ descriptor × AllPass readable (range (descriptor - 8) 8)
+      → AllPass writable (range (stack.top - 8) 8)
+      → let entry = load 8 (descriptor - 8) s.bytes in
+        IsUserAddress entry
+        → Runs image readable writable (IsChildsCall stack descriptor argument entry) pc s
+
+  mod _ (scratch : ℕ → Bool) (start : Core) where
+    abbrev pub GivesUp : Goal
+    GivesUp =
+        Releasing image scratch defaults 112
+          (Releasing image scratch defaults 120 (Returning image scratch start λ it. it ≡ 0))
+
+    pub record AfterClone (stack : Stack) (result pc : ℕ) (s : Core) : Type 0 where
+      pub succeeded :
+          0 < result → result < 2 ^ 63 → Returning image scratch start (λ it. it ≡ 1) pc s
+      pub failed :
+          2 ^ 63 ≤ result → CallsLinux image scratch (unmap_words stack) (λ _. GivesUp) pc s
+      pub in_child : (child : Core)
+          → child.register Rax ≡ 0
+          → (child.register Rdx ≡ s.register Rdx)
+            × (child.register R8 ≡ s.register R8)
+            × (child.register R9 ≡ s.register R9)
+            × (child.register Rsi ≡ s.register Rsi)
+          → ChildBegins stack (start.register Rdi) (start.register Rsi) pc child
+
+    abbrev pub stack_at : (base top locals : ℕ) → Stack
+    stack_at base top locals = record { base = base; reserve = reserve; top = top; locals = locals }
+
+    abbrev pub IsCloning : Stack → Goal
+    IsCloning stack = IsRequest image scratch [ 56, 0x5_0f00, stack.top ] (AfterClone stack)
+
+    -- The goal may depend on how the region is divided.
+    abbrev pub OnStack : (size base : ℕ) → (Stack → Type 0) → Type 0
+    OnStack size base Then =
+        (top locals : ℕ)
+        → top + locals_size linked ≡ size + base
+        → IsStack (stack_at base top locals)
+        → HasLocalsOnTop linked (stack_at base top locals)
+        → Then (stack_at base top locals)
+
+    pub record AfterMap (size base pc : ℕ) (s : Core) : Type 0 where
+      pub succeeded : OnStack size base λ stack. Runs image scratch scratch (IsCloning stack) pc s
+      pub failed : 2 ^ 63 ≤ base → GivesUp pc s
+
+    abbrev pub IsMapping : (size : ℕ) → Goal
+    IsMapping size = IsRequest image scratch (mmap_words 0x2_0022 size) (AfterMap size)
+
+    abbrev pub AfterSwap : (IfEmpty : Goal) (old : ℕ) → Goal
+    AfterSwap IfEmpty old pc s =
+        (old ≡ 0 → IfEmpty pc s)
+        × (¬ (old ≡ 0)
+            → (count : ℕ) → 8 * count ≡ locals_size linked
+            → OnStack defaults.size old λ stack.
+              Clearing image scratch count stack.top (Runs image scratch scratch (IsCloning stack))
+                pc s)
+
+    abbrev pub IsFinding : (size : ℕ) (may_take : Bool) → Goal
+    IsFinding size false = IsMapping size
+    IsFinding size true = IsSwap image (settings_address linked + 112) (
+        AfterSwap (
+          Runs image scratch scratch (
+            IsSwap image (settings_address linked + 120)
+              (AfterSwap (Runs image scratch scratch (IsMapping size))))))
+
+mod _ (site : Site) (has_locals : 0 < locals_size site.at.image) {reserve : ℕ}
+    (defaults : Defaults site.at.image reserve) where
+  unmaps :
+      {scratch : ℕ → Bool} {Then : (result : ℕ) → Goal} {Rest : Fragment} {s : Core} {r : Register}
+      (stack : Stack)
+      → IsStack stack
+      → (s.register r ≡ stack.base) × (s.register Rsi ≡ stack.top)
+      → ((after : Core)
+          → (after.register Rsp ≡ s.register Rsp) × (saved_registers after ≡ saved_registers s)
+          → SameOn scratch s.bytes after.bytes
+          → (from to : ℕ) → Rest site.at from to
+          → Then (after.register Rax) from after)
+      → Performs
+          (task_of site scratch (
+            IsRequest site.image scratch
+              (unmap_words site.image site.at.image defaults stack)
+              Then))
+          (UnmapsRegion r ▹ Rest)
+          s
+  unmaps stack is_stack has next =
+      let linked = site.at.image in
+      let end = stack.top + locals_size linked in
+      let is_small = symbol_is_low linked (Symbols.Marker LocalsEnd) in
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ finds_locals_size has_locals λ _.
+        regroups
+        ◁ adds end refl (omega only (has, is_stack, is_small)) λ _.
+          regroups
+          ◁ subtracts (end - stack.base) refl (omega only (has, is_stack, is_small)) λ _.
+            requests_with (ap (λ base. [ 11, base, end - stack.base ]) has.0)
+              λ _ _ _. next _ (refl, refl)
+
+  abbrev child_task :
+      (readable writable : ℕ → Bool) (stack : Stack) (descriptor argument entry : ℕ) → Task
+  child_task readable writable stack descriptor argument entry = record {
+    site = site;
+    readable = readable;
+    writable = writable;
+    Then = IsChildsCall site.image site.at.image defaults stack descriptor argument entry;
+  }
+
+  abbrev Exit : Fragment
+  Exit = Is (Mov Rdi (Imm (pos 0))) ▹ Calls 60
+
+  exits : {from to : ℕ} → Exit site.at from to → Exits site.image from
+  exits {to} code = record { at = site.at; has_code = site.has_code; to = to; code = code }
+
+  mod _ {scratch : ℕ → Bool} (stack : Stack) (is_stack : IsStack stack) (gone : Label) where
+    unmaps_own : {s : Core}
+        → (s.register Rbx ≡ stack.base) × (s.register Rsp ≡ stack.top)
+        → Performs
+            (task_of site scratch (IsUnmapping site.image site.at.image defaults scratch stack))
+            (Is (Mov Rsi (Reg Rsp)) ▹ UnmapsRegion Rbx ▹ Binds gone ▹ Exit)
+            s
+    unmaps_own has =
+        plainly
+        ◁ unmaps stack is_stack has
+            λ _ _ _ _ _ rest. subst (Exits site.image) rest.first.0 (exits rest.rest)
+
+    offers : {Rest : Fragment} {Then : Goal} {s : Core} (slot : ℕ)
+        → slot < 4096
+        → Has Rest gone Exit
+        → (s.register Rbx ≡ stack.base) × (s.register Rsp ≡ stack.top)
+        → ((after : Core)
+            → (after.register Rbx ≡ stack.base) × (after.register Rsp ≡ stack.top)
+            → Performs (task_of site scratch Then) Rest after)
+        → Performs
+            (task_of site scratch (
+              IsOffer site.image site.at.image defaults slot stack
+                (Runs site.image scratch scratch Then)))
+            (OffersTo (pos slot) gone ▹ Rest)
+            s
+    offers {Then} slot is_near on_exit has next =
+        regroups ◁ takes_address ◁ regroups ◁ plainly ◁ regroups ◁ record {
+          from = λ code. stops (record {
+            at = site.at;
+            has_code = site.has_code;
+            place = _;
+            register = _;
+            next = _;
+            is = code.first;
+            is_at = omega only (is_near, symbol_is_low site.at.image (Symbols.Runtime Settings));
+            has_words = (refl, has.0);
+            after = λ old.
+                (λ is_empty. record {
+                  at = site.at;
+                  has_code = site.has_code;
+                  label = gone;
+                  to = _;
+                  code = code.rest.first;
+                  is_taken = rw is_empty;
+                  exits = exits (on_exit.find code.rest.rest);
+                },
+                  λ is_full.
+                    (falls_through {task = task_of site scratch Then} refl (grind_qf only is_full)
+                        ◁ next _ has).from
+                      code.rest);
+          });
+        }
+
+    decides : {s : Core} (not_left : Label) (may_offer : Bool)
+        → (s.register Rbx ≡ stack.base) × (s.register Rsp ≡ stack.top)
+        → eqb (s.register Rsi) (s.register Rsp) ≡ may_offer
+        → Performs
+            (task_of site scratch
+              (IsEnding site.image site.at.image defaults scratch stack may_offer))
+            (Is (Alu Cmp Rsi (Reg Rsp))
+              ▹ RefersToLabel (JumpIf NotEqual) not_left
+              ▹ OffersTo (pos 112) gone
+              ▹ OffersTo (pos 120) gone
+              ▹ Binds not_left
+              ▹ Is (Mov Rsi (Reg Rsp))
+              ▹ UnmapsRegion Rbx
+              ▹ Binds gone
+              ▹ Exit)
+            s
+    decides _ true has same =
+        plainly
+        ◁ falls_through refl (grind_qf only same)
+        ◁ offers 112 omega (later (later (later (later here)))) has λ _ first.
+          offers 120 omega (later (later (later here))) first
+            λ _ second. passes _ ◁ unmaps_own second
+    decides _ false has differs =
+        plainly
+        ◁ branches (later (later here)) refl (λ _. unmaps_own has)
+            λ same. absurd (grind_qf only (same, differs))
+
+  child_ends : {from to : ℕ}
+      → EndsChild (pos reserve) site.at from to
+      → (stack : Stack) → IsStack stack
+      → (s : Core) → (s.register Rbx ≡ stack.base) × (s.register Rsp ≡ stack.top)
+      → ChildEnds site.image site.at.image defaults stack from s
+  child_ends code stack is_stack s has scratch may_offer is_default has_default =
+      let locals = locals_size site.at.image in
+      let is_small = symbol_is_low site.at.image (Symbols.Marker LocalsEnd) in
+      let end = defaults.size + stack.base - locals in
+      let Ends = IsEnding site.image site.at.image defaults scratch stack in
+      let runs : Performs (reading_task site scratch defaults.constant (Ends may_offer))
+          (EndsChild (pos reserve)) s =
+        labeled λ not_left. labeled λ gone.
+          finds_default_size defaults has_locals has_default λ sized has_size (_, most, saved).
+            let has_base = ap (λ words. get_or words 0 0) saved ∙ has.0 in
+            regroups
+            ◁ adds (defaults.size + stack.base) refl
+                (omega only
+                  (has_size, has_base, is_stack, defaults.is_size, defaults.fits, is_small))
+                λ _.
+                  regroups
+                  ◁ finds_locals_size has_locals λ _.
+                    subtracts end refl
+                      (omega only (is_stack, defaults.is_size, defaults.fits, is_small, has_locals))
+                      λ _.
+                        let still : (sized.register Rbx ≡ stack.base)
+                            × (sized.register Rsp ≡ stack.top) =
+                          (has_base, ap (λ words. get_or words 4 0) most ∙ has.1) in
+                        decides stack is_stack gone not_left may_offer still
+                          (grind_qf only (is_default, still.1, defaults.is_size)) in
+      runs.from code
+
+  runs_child :
+      {s : Core} {readable writable : ℕ → Bool} {stack : Stack} {descriptor argument entry : ℕ}
+      → stack.reserve ≡ reserve
+      → IsStack stack
+      → HasLocalsOnTop site.at.image stack
+      → (s.register Rdx ≡ stack.base)
+        × (s.register R8 ≡ argument)
+        × (s.register R9 ≡ descriptor)
+        × (s.register Rsi ≡ stack.top)
+      → 8 ≤ descriptor × AllPass readable (range (descriptor - 8) 8)
+      → AllPass writable (range (stack.top - 8) 8)
+      → load 8 (descriptor - 8) s.bytes ≡ entry
+      → IsUserAddress entry
+      → Performs
+          (child_task readable writable stack descriptor argument entry)
+          (RunsChild (pos stack.reserve))
+          s
+  runs_child {stack} {descriptor} {entry} same is_stack on_top has may_read may_write holds is_low =
+      plainly
+      ◁ enters stack (has.0, has.3, on_top) is_stack
+          λ after inside _ same_bytes kept.
+            plainly
+            ◁ plainly
+            ◁ loads (descriptor - 8) (omega only (kept.1, has.2, may_read.0, may_read.1.is_low))
+                may_read.1 (ap (load 8 (descriptor - 8)) same_bytes ∙ holds)
+            ◁ record {
+              from = λ code.
+                  goes_on site.has_code code.first (is_low, omega only (inside.1, is_stack))
+                    (rw inside.1 may_write)
+                    λ _.
+                      let calling = set_register Rax entry (
+                        set_register R10 (after.register R9)
+                          (set_register Rdi (after.register R8) after)) in
+                      stops
+                        (is_first_call calling code.first inside
+                            (child_ends (rw same at code.rest) stack is_stack),
+                          kept.0 ∙ has.1, kept.1 ∙ has.2);
+            }
+
+  mod _ {scratch : ℕ → Bool} {start : Core} (frame : HasFrame scratch start) where
+    abbrev Gives : (result : ℕ) → Task
+    Gives result = task_of site scratch (IsBack start λ it. it ≡ result)
+
+    abbrev GivesFalse : (child : Label) → Fragment
+    GivesFalse child =
+        MakesRoom (pos reserve)
+        ▹ Is (Mov Rax (Imm (pos 0)))
+        ▹ Is Ret
+        ▹ Binds child
+        ▹ RunsChild (pos reserve)
+
+    gives_up : {child : Label} {s : Core} {from to : ℕ}
+        → IsIntact start s
+        → GivesFalse child site.at from to
+        → GivesUp site.image site.at.image defaults scratch start from s
+    gives_up intact =
+        makes_room site has_locals frame defaults intact
+          λ _ still. plainly ◁ returns frame still refl
+
+    after_clone : (base top locals : ℕ) (child clone_failed map_failed : Label) {from to : ℕ}
+        → let stack = stack_at site.image site.at.image defaults scratch start base top locals in
+          SplitsThreads (pos reserve) child clone_failed map_failed site.at from to
+          → IsStack stack
+          → HasLocalsOnTop site.at.image stack
+          → (s : Core) → s.register Rax < 2 ^ 64
+          → IsIntact start s
+          → (s.register Rdx ≡ stack.base)
+            × (s.register R8 ≡ start.register Rsi)
+            × (s.register R9 ≡ start.register Rdi)
+            × (s.register Rsi ≡ stack.top)
+          → AfterClone site.image site.at.image defaults scratch start stack (s.register Rax) from s
+    after_clone base top locals child clone_failed map_failed code is_stack on_top s fits intact
+          has =
+        let stack = stack_at site.image site.at.image defaults scratch start base top locals in
+        let Code = SplitsThreads (pos reserve) child clone_failed map_failed in
+        let on_child = later (later (later (later (later (later (later (later here))))))) in
+        record {
+          succeeded = λ above below.
+              let runs : Performs (Gives 1) Code s =
+                checks (later (later (later here))) fits
+                  (λ failed. absurd (omega only (failed, below)))
+                  λ _.
+                    branches on_child refl (λ is_zero. absurd (grind_qf only (is_zero, above)))
+                      λ _. plainly ◁ returns frame intact refl in
+              runs.from code;
+          failed = λ failed.
+              let words = unmap_words site.image site.at.image defaults in
+              let runs : Performs
+                  (task_of site scratch (
+                    IsRequest site.image scratch (words stack)
+                      λ _. GivesUp site.image site.at.image defaults scratch start))
+                  Code s =
+                checks (later (later (later here))) fits
+                  (λ _.
+                    unmaps stack is_stack (has.0, has.3)
+                      λ after kept same _ _ rest.
+                        subst
+                          (λ pc. GivesUp site.image site.at.image defaults scratch start pc after)
+                          rest.first.0
+                          (gives_up (kept.0 ∙ intact.0, kept.1 ∙ intact.1,
+                              same_word s.bytes after.bytes same
+                                  (in_frame frame (start.register Rsp) omega)
+                                ∙ intact.2)
+                            rest.rest))
+                  λ below. absurd (omega only (failed, below)) in
+              runs.from code;
+          in_child = λ new is_zero same readable writable may_read may_write is_low.
+              let runs : Performs
+                  (child_task readable writable stack (start.register Rdi) (start.register Rsi)
+                    (load 8 (start.register Rdi - 8) new.bytes))
+                  Code new =
+                checks (later (later (later here))) (omega only is_zero)
+                  (λ failed. absurd (omega only (failed, is_zero)))
+                  λ _.
+                    branches on_child refl
+                      (λ _.
+                        runs_child refl is_stack on_top
+                          (same.0 ∙ has.0, same.1 ∙ has.1, same.2 ∙ has.2, same.3 ∙ has.3) may_read
+                          may_write refl is_low)
+                      λ not_zero. absurd (grind_qf only (not_zero, is_zero)) in
+              runs.from code;
+        }
+
+    -- The entry and the argument wait on the stack.
+    abbrev HasSaved : Core → Type 0
+    HasSaved s =
+        IsIntact start s
+        × (load 8 (start.register Rsp - 16) s.bytes ≡ start.register Rsi)
+        × (load 8 (start.register Rsp - 8) s.bytes ≡ start.register Rdi)
+
+    still_saved : (s after : Core)
+        → HasSaved s
+        → (after.register Rsp ≡ s.register Rsp) × (saved_registers after ≡ saved_registers s)
+        → SameOn scratch s.bytes after.bytes
+        → HasSaved after
+    still_saved s after saved kept same =
+        let top = start.register Rsp in
+        let reads = λ (address : ℕ) (inside : (top - 16 ≤ address) × (address ≤ top)).
+          same_word s.bytes after.bytes same (in_frame frame address inside) in
+        ((kept.0 ∙ saved.0.0, kept.1 ∙ saved.0.1, reads top omega ∙ saved.0.2),
+          reads (top - 16) omega ∙ saved.1, reads (top - 8) omega ∙ saved.2)
+
+    mod _ (child clone_failed map_failed : Label) where
+      abbrev UsesRegion : Fragment
+      UsesRegion =
+          Is (Mov R8 (Mem (offset_from Rsp (negsuc 15))))
+          ▹ Is (Mov R9 (Mem (offset_from Rsp (negsuc 7))))
+          ▹ Clones (pos reserve) child clone_failed map_failed
+
+      abbrev restored : Core → Core
+      restored s = set_register R9 (start.register Rdi) (set_register R8 (start.register Rsi) s)
+
+      restores : {Then : Goal} {s : Core}
+          → HasSaved s
+          → Performs
+              (task_of site scratch Then)
+              (Clones (pos reserve) child clone_failed map_failed)
+              (restored s)
+          → Performs (task_of site scratch Then) UsesRegion s
+      restores saved rest =
+          let top = start.register Rsp in
+          loads (top - 16) (omega only (frame.is_low, saved.0.0)) (in_frame frame _ omega) saved.1
+          ◁ loads (top - 8) (omega only (frame.is_low, saved.0.0)) (in_frame frame _ omega) saved.2
+              rest
+
+      on_failure :
+          Has
+            (Is (Mov Rdx (Reg Rax))
+              ▹ Is (Mov Rdi (Imm (pos 0x5_0f00)))
+              ▹ FindsStackEnd Rdx
+              ▹ Calls 56
+              ▹ SplitsThreads (pos reserve) child clone_failed map_failed)
+            map_failed
+            (GivesFalse child)
+      on_failure =
+          later (later (later (later (later (later (later (later (later (later here)))))))))
+
+      clones : (size : ℕ) (s : Core)
+          → HasSaved s
+          → s.register Rsi ≡ size
+          → OnStack site.image site.at.image defaults scratch start size (s.register Rax) λ stack.
+            Performs
+              (task_of site scratch
+                (IsCloning site.image site.at.image defaults scratch start stack))
+              UsesRegion s
+      clones _ s saved in_rsi end locals is_end is_stack on_top =
+          restores saved
+          ◁ checks on_failure (omega only is_stack)
+              (λ failed. absurd (omega only (failed, is_stack)))
+              λ _.
+                plainly
+                ◁ plainly
+                ◁ finds_stack_end end has_locals (omega only (is_end, in_rsi)) is_stack.1
+                    λ ready has_end (same_bytes, most, still).
+                      let kept = λ (i : ℕ). ap (λ words. get_or words i 0) most in
+                      requests_with (λ i. [ 56, kept 1 i, has_end i ])
+                        λ result other is_word unchanged _ _ rest.
+                          after_clone (s.register Rax) end locals child clone_failed map_failed rest
+                            is_stack on_top _ is_word (kept 4 ∙ saved.0.0, still ∙ saved.0.1,
+                              same_word ready.bytes other.bytes unchanged
+                                  (in_frame frame (start.register Rsp) omega)
+                                ∙ ap (load 8 (start.register Rsp)) same_bytes
+                                ∙ saved.0.2)
+                            (kept 0, kept 2, kept 3, has_end)
+
+      -- The flags still tell that the result is an error.
+      fails : {s : Core} {from to : ℕ}
+          → HasSaved s
+          → 2 ^ 63 ≤ s.register Rax × s.register Rax < 2 ^ 64
+          → UsesRegion site.at from to
+          → GivesUp site.image site.at.image defaults scratch start from s
+      fails saved failed code =
+          (restores saved
+              ◁ checks on_failure failed.1 (λ _. record { from = gives_up saved.0 })
+                  λ below. absurd (omega only (failed, below))).from
+            code
+
+      maps : (size : ℕ) (found : Label) {s : Core}
+          → HasSaved s
+          → s.register Rsi ≡ size
+          → Performs
+              (task_of site scratch
+                (IsMapping site.image site.at.image defaults scratch start size))
+              ((MapsStack ▹ Binds found) ▹ UsesRegion)
+              s
+      maps size found {s} saved has_size =
+          regroups
+          ◁ requests_pages_with has_size λ after fits (same_stack, in_rsi) keeps same from _ code.
+            let still = still_saved s after saved (same_stack, keeps) same in
+            record {
+              succeeded = λ end locals is_end is_stack on_top.
+                  (passes found
+                      ◁ clones size after still in_rsi end locals is_end is_stack on_top).from
+                    code;
+              failed = λ failed.
+                  subst (λ pc. GivesUp site.image site.at.image defaults scratch start pc after)
+                    code.first.0 (fails still (failed, fits) code.rest);
+            }
+
+      mod _ (fresh found : Label) where
+        abbrev Reuses : Fragment
+        Reuses =
+            (ClearsLocals
+              ▹ Is (Mov Rax (Reg R8))
+              ▹ RefersToLabel Jump found
+              ▹ Binds fresh
+              ▹ MapsStack
+              ▹ Binds found)
+            ▹ UsesRegion
+
+        reuses : (count : ℕ) (s : Core)
+            → 8 * suc count ≡ locals_size site.at.image
+            → HasSaved s
+            → s.register Rsi ≡ defaults.size
+            → OnStack site.image site.at.image defaults scratch start defaults.size
+                (s.register R8)
+                λ stack.
+                  Performs
+                    (task_of site scratch (
+                      IsClearing site.image stack.top (
+                        Clearing site.image scratch count (stack.top + 8) (
+                          Runs site.image scratch scratch
+                            (IsCloning site.image site.at.image defaults scratch start stack)))))
+                    Reuses s
+        reuses count s is_all saved in_rsi end locals is_end is_stack on_top =
+            let is_small = symbol_is_low site.at.image (Symbols.Marker LocalsEnd) in
+            regroups
+            ◁ clears_locals site has_locals s
+                (λ after (same_bytes, in_r8, same_size, same_stack, keeps).
+                  regroups
+                  ◁ plainly
+                  ◁ regroups
+                  ◁ looking_ahead (later (within (later (within (later here))))) λ there.
+                    jumps found (
+                      there _ (
+                        rw in_r8 (
+                          clones defaults.size (set_register Rax (s.register R8) after)
+                            (still_saved s after saved (same_stack, keeps)
+                              λ address _ i. same_bytes i address)
+                            (same_size ∙ in_rsi) end locals is_end is_stack on_top))))
+                count end (is_all, omega only (is_end, in_rsi),
+                  omega only (is_end, in_rsi, is_stack, is_small))
+
+      finds_region : (size : ℕ) (may_take : Bool) (s : Core)
+          → HasSaved s
+          → s.register Rsi ≡ size
+          → eqb (s.register Rdx) (s.register R9) ≡ may_take
+          → (may_take ≡ true → size ≡ defaults.size)
+          → Performs
+              (task_of site scratch
+                (IsFinding site.image site.at.image defaults scratch start size may_take))
+              (FindsRegion ▹ UsesRegion)
+              s
+      finds_region size false s saved has_size differs _ = labeled_first λ fresh.
+          labeled_first λ taken. labeled_first λ found.
+            regroups
+            ◁ plainly
+            ◁ regroups
+            ◁ branches
+                (within (later (within (later (within (later (within (later (within (later (within (
+                  later (within (later (within (later (within here)))))))))))))))))
+                refl (λ _. maps size found saved has_size)
+                λ same. absurd (grind_qf only (same, differs))
+      finds_region size true s saved has_size same is_default = labeled_first λ fresh.
+          labeled_first λ taken. labeled_first λ found.
+            let in_rsi = has_size ∙ is_default refl in
+            regroups
+            ◁ plainly
+            ◁ regroups
+            ◁ falls_through refl (grind_qf only same)
+            ◁ regroups
+            ◁ takes 112 omega (refl, refl)
+                λ old _ _ _ code.
+                  (λ is_empty.
+                      (plainly
+                          ◁ regroups
+                          ◁ falls_through refl (grind_qf only is_empty)
+                          ◁ regroups
+                          ◁ takes {site = site} 120 omega (refl, refl)
+                              λ other _ _ _ rest.
+                                (λ also_empty.
+                                    (plainly
+                                        ◁ regroups
+                                        ◁ branches
+                                            (within (later (within (later (within (later (within (
+                                              later (within here)))))))))
+                                            refl (λ _. maps size found saved has_size)
+                                            λ not_zero.
+                                              absurd (grind_qf only (not_zero, also_empty))).from
+                                      rest,
+                                  λ is_full. elim [
+                                    | zero ↦ λ none. absurd (omega only (none, has_locals))
+                                    | suc count ↦ λ is_all end locals is_end is_stack on_top.
+                                        (plainly
+                                            ◁ regroups
+                                            ◁ falls_through refl (grind_qf only is_full)
+                                            ◁ regroups
+                                            ◁ passes taken
+                                            ◁ reuses fresh found count _ is_all saved in_rsi end
+                                                locals is_end is_stack on_top).from
+                                          rest
+                                  ])).from
+                        code,
+                    λ is_full. elim [
+                      | zero ↦ λ none. absurd (omega only (none, has_locals))
+                      | suc count ↦ λ is_all end locals is_end is_stack on_top.
+                          (plainly
+                              ◁ regroups
+                              ◁ branches (within (later (within (later (within here))))) refl
+                                  (λ _.
+                                    reuses fresh found count _ is_all saved in_rsi end locals is_end
+                                      is_stack on_top)
+                                  λ is_zero. absurd (grind_qf only (is_zero, is_full))).from
+                            code
+                    ])
+
+    abbrev pub wanted_size : ℕ
+    wanted_size = cond (eqb (start.register Rdx) 0) defaults.default (start.register Rdx)
+
+    pub runs_spawn : (size : ℕ) (may_take : Bool)
+        → (start.register Rdi < 2 ^ 64) × (start.register Rsi < 2 ^ 64)
+        → region_with wanted_size (locals_size site.at.image + reserve + 16) ≡ size
+        → eqb wanted_size defaults.default ≡ may_take
+        → HasDefault defaults start.bytes
+        → Performs
+            (reading_task site scratch defaults.constant
+              (IsFinding site.image site.at.image defaults scratch start size may_take))
+            (SpawnCode (pos reserve))
+            start
+    runs_spawn size may_take are_words is_size is_default has_default =
+        let top = start.register Rsp in
+        let is_low = frame.is_low in
+        let may_read = defaults.may_read in
+        labeled λ child. labeled λ clone_failed. labeled λ map_failed.
+          takes_address
+          ◁ loads (settings_address site.at.image + 16) (omega only may_read.is_low)
+              (record {
+                each = λ address above below. grind_qf only (may_read.each address above below);
+                is_low = may_read.is_low;
+              })
+              has_default
+          ◁ plainly
+          ◁ selects wanted_size refl refl
+          ◁ plainly
+          ◁ stops_reading _ (λ _ may_write. rw may_write) (λ _ _ it. it)
+          ◁ stores (top - 8) (omega only is_low) (in_frame frame _ omega)
+          ◁ stores (top - 16) (omega only is_low) (in_frame frame _ omega)
+          ◁ plainly
+          ◁ finds_region_size reserve size (has_locals, defaults.fits) is_size
+              λ s has_size (kept_bytes, kept_most, kept_saved).
+                let kept = λ (i : ℕ). ap (λ words. get_or words i 0) kept_most in
+                let reads = λ (address : ℕ). ap (load 8 address) kept_bytes in
+                finds_region child clone_failed map_failed size may_take s ((kept 4, kept_saved,
+                      reads top
+                        ∙ other_word top (top - 16) _ _ (omega only is_low)
+                        ∙ other_word top (top - 8) _ _ (omega only is_low)),
+                    reads (top - 16) ∙ load-stored 8 _ _ _ ∙ omega only are_words,
+                    reads (top - 8)
+                      ∙ other_word (top - 8) (top - 16) _ _ (omega only is_low)
+                      ∙ load-stored 8 _ _ _
+                      ∙ omega only are_words)
+                  has_size ((λ i. eqb (kept 0 i) (kept 3 i)) ∙ is_default)
+                  λ takes_one.
+                    let same : wanted_size ≡ defaults.default =
+                      grind_qf only (is_default, takes_one) in
+                    sym is_size
+                    ∙ ap (λ it. region_with it (locals_size site.at.image + reserve + 16)) same
+                    ∙ defaults.is_size

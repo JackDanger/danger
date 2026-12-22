@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code for a place computes.
+
+pub mod Accesses
+pub mod Tags
+pub mod Leaves
+pub mod Relaying
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Shape use at_field, offsets_in
+from Rattle.layout.specs.Soundness use AreSound
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, Base, BinOp, Inst, Operand as Word, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use place_of
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from Rattle.mir.types use rvalue-Projection as Projection
+from Rattle.o3_tracking.specs.Places use Found, IsAddressOf, IsWholeWord, Locates
+from Rattle.to_mid.specs.Internal.Slots use IsCovered, IsWordFor, word_for
+from Rattle.to_mid.specs.Internal.Temporaries use Computes, address_in, count, is_earlier_address
+from Rattle.to_mid.specs.Internal.Values use bits_of, is_compound
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.types use builder-Builder as Builder, place-address-Movement as Movement
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleLemmas.Widths use bytes as Widths-bytes
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub IsWord : Value → Type 0
+IsWord value = IsCovered value × ((is_compound value ≡ false) × ¬ (value ≡ Value.unit))
+
+-- If the operand's local holds a word, its own register has the bits.
+abbrev pub HoldsWord : Locals → Regs → Mir.Operand → Type 0
+HoldsWord locals regs (Mir.copy local) =
+    (value : Value) → locals local ≡ some value → IsWord value → regs local ≡ bits_of value
+HoldsWord _ _ (Mir.constant _ _) = Unit
+
+abbrev pub is_based : Addr → Bool
+is_based address = elim address.base [ Base.Area ↦ false | Base.Reg _ ↦ true ]
+
+abbrev pub Addresses : (old new : Builder) → Addr → (value : Regs → ℕ) → Type 0
+Addresses old new address value =
+    (is_based address ≡ true)
+    × Computes old new (λ _. true) λ regs. address_in regs address ≡ value regs % 2 ^ 64
+
+abbrev pub distance : Regs → Movement → ℕ
+distance _ (Movement.Bytes bytes) = bytes
+distance regs (Movement.Steps steps stride) =
+    Words.binary BinOp.Mul Size.S64 (operand regs steps) stride
+
+abbrev pub size_for : prelude-Option Width → ℕ
+size_for (Some w) = Widths-bytes (width w)
+size_for None = 0
+
+-- One access reaches this many bytes, or none is needed.
+abbrev pub is_access_size : ℕ → Bool
+is_access_size size = leb size 2 || eqb size 4 || eqb size 8
+
+abbrev pub loading : Reg → prelude-Option Width → Addr → Inst
+loading to (Some w) address = Inst.Load w to address
+loading to None _ = Inst.Move to (Word.Imm 0)
+
+abbrev pub pausing : (is_needed : Bool) → List Inst
+pausing true = [ Inst.Nop ]
+pausing false = []
+
+mod _ (context : Context) (locals : Locals) (regs : Regs) where
+  abbrev pub HasWord : Mir.Operand → Type 0
+  HasWord source =
+      (word : Word) (value : Value)
+      → IsWordFor source word
+      → read context locals source ≡ some value
+      → IsWholeWord (operand regs word) value
+
+  -- Each operand of the place is in its word.
+  abbrev pub HasWords : Mir.Place → Type 0
+  HasWords (Mir.deref source _) = HasWord source
+  HasWords (Mir.field_of place _ _) = HasWords place
+  HasWords (Mir.element_of place source) = HasWords place × HasWord source
+  HasWords (Mir.further place source) = HasWords place × HasWord source
+  HasWords (Mir.unaligned place) = HasWords place
+
+mod _ (layouts : Layouts) where
+  abbrev pub HasFields : prelude-Option ShapeId → Shape → Type 0
+  HasFields (Some shape) own = Some own ≡ (answers_of layouts).get shape
+  HasFields None _ = ⊥
+
+  abbrev pub offset_of : ShapeId → (variant index : ℕ) → Option ℕ
+  offset_of shape variant index = elim ((answers_of layouts).get shape) [
+    | Some own ↦ at_field (offsets_in own.parts) variant index
+    | None ↦ none
+  ]
+
+  abbrev pub tag_size : ShapeId → ℕ
+  tag_size shape = elim ((answers_of layouts).get shape) [ Some own ↦ own.tag.size | None ↦ 0 ]
+
+  abbrev pub HasOffsets : ShapeId → (variant count : ℕ) → Type 0
+  HasOffsets shape variant count =
+      (index : ℕ) → index < count → is_some (offset_of shape variant index) ≡ true
+
+  abbrev pub Projects :
+      prelude-Option ShapeId → Projection → Movement → (inner : prelude-Option ShapeId) → Type 0
+  Projects ty Projection.Unaligned movement inner = (movement ≡ Movement.Bytes 0) × (inner ≡ ty)
+  Projects None _ _ _ = ⊥
+  Projects (Some shape) (Projection.Field variant index) movement inner =
+      let offset = Words.or_zero (offset_of shape variant index) in
+      (movement ≡ Movement.Bytes offset)
+      × (inner ≡ (answers_of layouts).field shape variant index)
+      × (offset_of shape variant index ≡ some offset)
+  Projects (Some shape) (Projection.Element index) movement inner =
+      (movement ≡ Movement.Steps (word_for index) (Words.or_zero (offset_of shape 0 1)))
+      × (inner ≡ (answers_of layouts).element shape)
+  Projects (Some shape) (Projection.Further steps) movement inner =
+      (movement ≡ Movement.Steps (word_for steps) ((answers_of layouts).layout shape).size)
+      × (inner ≡ Some shape)
+
+  abbrev pub Describes : Context → prelude-Option ShapeId → Concrete → Type 0
+  Describes context (Some shape) ty = StandsFor layouts context.declarations shape ty
+  Describes _ None _ = Unit
+
+  abbrev pub Trusts : Context → Type 0
+  Trusts context =
+      (context.declarations.target ≡ x86_64)
+      × AreSound (answers_of layouts) context.declarations context.environment
+          (StandsFor layouts context.declarations)
+
+  -- If MIR finds the place, it has this address, and a type of this shape.
+  pub record IsFoundAt (place : Mir.Place) (address : ℕ) (shape : prelude-Option ShapeId)
+      (regs : Regs) : Type 0 where
+    pub out : (context : Context) (locals : Locals) (found : Found)
+        → Trusts context
+        → HasWords context locals regs place
+        → Locates context locals place found
+        → IsAddressOf address found.0 × Describes context shape found.1
+
+abbrev pub HasLocated : (old new : Builder)
+    → Layouts
+    → (root : ShapeId) → Place
+    → Addr
+    → prelude-Option ShapeId
+    → Type 0
+HasLocated old new layouts root place address shape =
+    (answers_of layouts).shape place.ty ≡ Some root
+    → ((is_based address ≡ true) × (is_earlier_address (count new) address ≡ true))
+      × Computes old new (λ _. true)
+          λ regs. IsFoundAt layouts (place_of place) (address_in regs address) shape regs

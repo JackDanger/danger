@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program is still closed without its routines' stand-ins, since it only calls those.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.codegen.specs.Closed use HasHeadOf, IsClosed, arms_names, body_names, statement_names
+from Rattle.codegen.specs.Lemmas.Closed.Crates use is_listed
+from Rattle.codegen.specs.Lemmas.Closed.Lists use both, in_either, passes
+use Rattle.x64_refinement.specs.Internal.Uses
+from RattleDenotation.Platform use SystemCall
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Constant, Constants, Function, FunctionRef, GenericArg, Impl, Statement, Static,
+    TermIndex, aggregate_constant, arm, assign, block, call, function_constant, function_pointer,
+    loop, next_constant, no_constants, otherwise, repeat_constant, seq, skip, switch, with_storage
+from RattleLanguage.Target use x86_64
+from RattleRoutines.Pointers use
+    in_arms, in_body, in_constant, in_constants, in_statement, points_only_to_mir
+from RattleRoutines.Tree use Routine
+from RattleRoutines.Verified use only_functions, with_routines
+from RattleTables.Table use IsIn, function_item, impl_item, type_item
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (has_mir : ℕ → Bool) where
+  abbrev may_name : FunctionRef → Bool
+  may_name (FunctionRef.function id _) = has_mir id
+  may_name _ = true
+
+  abbrev AllPass : {A : Type 0} → (A → Bool) → List A → Type 0
+  AllPass {A} test list = (it : A) → IsIn it list → test it ≡ true
+
+  of_both : {A : Type 0} (test : A → Bool) (a b : Bool) (xs ys : List A)
+      → (a ≡ true → AllPass test xs)
+      → (b ≡ true → AllPass test ys)
+      → a && b ≡ true
+      → AllPass test (xs ++ ys)
+  of_both _ a b xs ys front rear holds it is_in = elim (in_either it xs ys is_in) [
+    | inl early ↦ front (both a b holds).0 it early
+    | inr late ↦ rear (both a b holds).1 it late
+  ]
+
+  of_one : {A : Type 0} (test : A → Bool) (it : A) → test it ≡ true → AllPass test [ it ]
+  of_one test _ holds _ (inl same) = ap test same ∙ holds
+  of_one _ _ _ _ (inr never) = absurd never
+
+  mutual
+    body_passes : (it : Body) → in_body has_mir it ≡ true → AllPass may_name (body_names it)
+    body_passes skip = λ _ _ never. absurd never
+    body_passes (seq first rest) =
+        of_both may_name (in_statement has_mir first) (in_body has_mir rest) (statement_names first)
+          (body_names rest) (statement_passes first) (body_passes rest)
+
+    statement_passes :
+        (it : Statement) → in_statement has_mir it ≡ true → AllPass may_name (statement_names it)
+    statement_passes (assign _ (function_pointer (FunctionRef.function id arguments))) =
+        of_one may_name (FunctionRef.function id arguments)
+    statement_passes (assign _ (function_pointer name)) = of_one may_name name
+    statement_passes (call _ (FunctionRef.method source trait index arguments) _) =
+        of_one may_name (FunctionRef.method source trait index arguments)
+    statement_passes (call _ (FunctionRef.function id (first ∷ rest)) _) =
+        of_one may_name (FunctionRef.function id (first ∷ rest))
+    statement_passes (with_storage _ _ body) = body_passes body
+    statement_passes (Statement.cond _ a b) =
+        of_both may_name (in_body has_mir a) (in_body has_mir b) (body_names a) (body_names b)
+          (body_passes a) (body_passes b)
+    statement_passes (switch _ arms) = arms_pass arms
+    statement_passes (block body) = body_passes body
+    statement_passes (loop body) = body_passes body
+    statement_passes _ = λ _ _ never. absurd never
+
+    arms_pass : (it : Arms) → in_arms has_mir it ≡ true → AllPass may_name (arms_names it)
+    arms_pass (arm _ body rest) =
+        of_both may_name (in_body has_mir body) (in_arms has_mir rest) (body_names body)
+          (arms_names rest) (body_passes body) (arms_pass rest)
+    arms_pass (otherwise body) = body_passes body
+
+  abbrev may_hold : ℕ × List TermIndex → Bool
+  may_hold it = has_mir it.0
+
+  mutual
+    constant_passes : (it : Constant)
+        → in_constant has_mir it ≡ true
+        → AllPass may_hold (Uses.function_constants it)
+    constant_passes (function_constant id arguments) = of_one may_hold (id, arguments)
+    constant_passes (aggregate_constant _ _ fields) = constants_pass fields
+    constant_passes (repeat_constant _ _ element) = constant_passes element
+    constant_passes _ = λ _ _ never. absurd never
+
+    constants_pass :
+        (it : Constants) → in_constants has_mir it ≡ true → AllPass may_hold (Uses.in_constants it)
+    constants_pass no_constants = λ _ _ never. absurd never
+    constants_pass (next_constant first rest) =
+        of_both may_hold (in_constant has_mir first) (in_constants has_mir rest)
+          (Uses.function_constants first) (Uses.in_constants rest) (constant_passes first)
+          (constants_pass rest)
+
+skipping : (id : ℕ) (front rear : List (ℕ × Function))
+    → not (is_some (with_id front id)) ≡ true
+    → with_id (front ++ rear) id ≡ with_id rear id
+skipping _ [] _ = λ _. refl
+skipping id (one ∷ front) rear =
+    let or_later = λ (b : Bool) (later : Option Function). elim b as (λ _. Option Function) [
+      | true ↦ some one.1
+      | false ↦ later
+    ] in
+    elim (eqb one.0 id)
+      as (λ b.
+        not (is_some (or_later b (with_id front id))) ≡ true
+        → or_later b (with_id (front ++ rear) id) ≡ with_id rear id) [
+          | true ↦ λ clash. absurd (false≢true clash)
+          | false ↦ skipping id front rear
+        ]
+
+pub still_closed :
+    (routines : List (ℕ × Routine)) (limits : CompilationConfig)
+    (calls : String → Option SystemCall) (stand_ins : List (ℕ × Function)) (crates : List CrateCode)
+    → points_only_to_mir (λ id. not (is_some (with_id stand_ins id))) (all_code crates) ≡ true
+    → IsClosed (link x86_64 limits calls (only_functions stand_ins ∷ crates))
+    → IsClosed (with_routines routines (link x86_64 limits calls crates))
+still_closed _ limits calls stand_ins crates checks closed =
+    let code = all_code crates in
+    let has_mir = λ (id : ℕ). not (is_some (with_id stand_ins id)) in
+    let of_function = λ (one : ℕ × Function). has_mir one.0 && in_body has_mir one.1.body in
+    let of_impl = λ (one : ℕ × Impl). all (may_hold has_mir) one.1.methods in
+    let of_static = λ (one : Static). in_constant has_mir one.initial in
+    let outer =
+      both (all of_function code.functions && all of_impl code.impls) (all of_static code.statics)
+        checks in
+    let inner = both (all of_function code.functions) (all of_impl code.impls) outer.0 in
+    let function = λ (id : ℕ) (f : Function) (found : with_id code.functions id ≡ some f).
+      both (has_mir id) (in_body has_mir f.body)
+        (passes (id, f) of_function code.functions inner.0 (is_listed id f code.functions found)) in
+    let was_found = λ (id : ℕ) (f : Function) (found : with_id code.functions id ≡ some f).
+      skipping id stand_ins code.functions (function id f found).0 ∙ found in
+    let is_kept =
+      λ (id : ℕ) (is_own : has_mir id ≡ true)
+          (had : is_some (with_id (stand_ins ++ code.functions) id) ≡ true).
+        ap is_some (sym (skipping id stand_ins code.functions is_own)) ∙ had in
+    record {
+      terms = elim [
+        | function_item id ↦ λ generics term.
+            let of = λ (o : Option Function). bind o λ f. some f.generics in
+            (elim (with_id code.functions id)
+                as (λ o.
+                  with_id code.functions id ≡ o
+                  → of o ≡ some generics
+                  → IsIn term generics.terms
+                  → HasHeadOf (link x86_64 limits calls crates) term) [
+                    | none ↦ λ _ clash. absurd (none-ne-some generics clash)
+                    | some f ↦ λ found same.
+                        closed.terms (function_item id) generics term
+                          (ap of (was_found id f found) ∙ same)
+                  ])
+              refl
+        | other ↦ closed.terms other
+      ];
+      methods = λ id it method found is_in.
+          is_kept method.0
+            (passes method (may_hold has_mir) it.methods
+              (passes (id, it) of_impl code.impls inner.1 (is_listed id it code.impls found)) is_in)
+            (closed.methods id it method found is_in);
+      bodies = λ caller id f arguments found is_in.
+          is_kept id
+            (body_passes has_mir f.body (function caller f found).1
+              (FunctionRef.function id arguments) is_in)
+            (closed.bodies caller id f arguments (was_found caller f found) is_in);
+      static_terms = closed.static_terms;
+      static_functions = λ item it has_item is_in.
+          is_kept it.0
+            (constant_passes has_mir item.initial
+              (passes item of_static code.statics outer.1 has_item) it is_in)
+            (closed.static_functions item it has_item is_in);
+      static_values = closed.static_values;
+    }

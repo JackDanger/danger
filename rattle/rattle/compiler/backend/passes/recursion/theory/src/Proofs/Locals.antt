@@ -1,0 +1,331 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the two versions' locals keep agreeing.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use only_first, with_terms, write
+from RattleDenotation.Expressions use Locals, holds_of, update
+from RattleLanguage.Options use any, bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use Local, Term, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Agreement use update-other, update-same
+from RattleMirOptimizer.Proofs.Renaming use Kept, unchanged, was_faulty
+from RattleRecursion.Owed use Join, compare_types, is_same_type, type_of
+from RattleRecursion.Proofs.Joins use same_word_type
+from RattleRecursion.Proofs.Setup use Agree, AgreeAmong, Case, Within, types
+from RattleRecursion.Turning use can_join, is_gatherer
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_elem?-eq-none, length, length-append
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub same_type_lem : (a b : Ty) → is_same_type a b ≡ true → a ≡ b
+same_type_lem a b =
+    elim (compare_types a b)
+      as (λ it. elim it as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ] ≡ true → a ≡ b) [
+        | yes same ↦ λ _. same
+        | no _ ↦ λ never. absurd (false≢true never)
+      ]
+
+pub both_hold : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_hold a b p = grind_qf
+
+pub found_holding : {A : Type 0} (it : Option A) (test : A → Bool)
+    → holds_of it test ≡ true
+    → (a : A) × (it ≡ some a) × (test a ≡ true)
+found_holding (some a) _ p = (a, refl, p)
+found_holding none _ never = absurd (false≢true never)
+
+pub found_in_front : {A : Type 0} (front back : List A) (x : ℕ) (a : A)
+    → get_elem? front x ≡ some a
+    → get_elem? (front ++ back) x ≡ some a
+found_in_front [] _ _ a never = absurd (none-ne-some a never)
+found_in_front (_ ∷ _) _ zero _ p = p
+found_in_front (_ ∷ rest) back (suc x) a p = found_in_front rest back x a p
+
+mod _ (context : Context) where
+  pub as_many_values : (values : List Value) (parameters : List Ty)
+      → have_types context values parameters ≡ true
+      → length values ≡ length parameters
+  as_many_values [] [] _ = refl
+  as_many_values (value ∷ values) (ty ∷ rest) p = ap suc (
+      as_many_values values rest
+        (both_hold (has_type context value ty) (have_types context values rest) p).1)
+  as_many_values _ _ never = absurd (false≢true never)
+
+  pub argument_has_type : (values : List Value) (parameters variables : List Ty)
+      → have_types context values parameters ≡ true
+      → (x : Local) (value : Value) (ty : Ty) → get_elem? values x ≡ some value
+      → get_elem? (parameters ++ variables) x ≡ some ty
+      → has_type context value ty ≡ true
+  argument_has_type [] _ _ _ _ value _ never _ = absurd (none-ne-some value never)
+  argument_has_type (_ ∷ _) [] _ never _ _ _ _ _ = absurd (false≢true never)
+  argument_has_type (first ∷ values) (own ∷ rest) _ p zero value ty q r =
+      (λ i.
+        has_type context (sym (some-injective first value q) i) (sym (some-injective own ty r) i))
+      ∙ (both_hold (has_type context first own) (have_types context values rest) p).0
+  argument_has_type (first ∷ values) (own ∷ rest) variables p (suc x) value ty q r =
+      argument_has_type values rest variables
+        (both_hold (has_type context first own) (have_types context values rest) p).1 x value ty q r
+
+is_below :
+    {A : Type 0} (list : List A) (x : ℕ) → x < length list → is_some (get_elem? list x) ≡ true
+is_below [] _ never = absurd omega
+is_below (_ ∷ _) zero _ = refl
+is_below (_ ∷ rest) (suc x) p = is_below rest x omega
+
+-- A fact about a changed local, or about any other.
+pub at_update : (P : Option Value → Type 0) (locals : Locals) (x y : Local) (value : Value)
+    → (y ≡ x → P (some value))
+    → ((y ≡ x → ⊥) → P (locals y))
+    → P (update locals x value y)
+at_update P locals x y value same other = by_test (eqb y x) refl
+  where
+    by_test : (b : Bool) → eqb y x ≡ b → P (cond b (some value) (locals y))
+    by_test true p = same ((eqb-eq-true_iff y x).0 p)
+    by_test false p = other ((eqb-eq-false_iff y x).0 p)
+
+mod _ (c : Case) where
+  pub record Gatherer (it : Join) : Type 0 where
+    pub is_variable : length c.f.parameters ≤ it.gatherer
+    pub result_type : c.f.result ≡ type_of it.word
+    pub own_type : get_elem? (types c) it.gatherer ≡ some (type_of it.word)
+
+  pub gatherer_of : (it : Join) → c.join ≡ some it → Gatherer it
+  gatherer_of it p =
+      let can : can_join c.f (some it) ≡ true =
+        subst (λ join. can_join c.f join ≡ true) p c.joins in
+      let (first, others) = both_hold (not (ltb it.gatherer (length c.f.parameters))) _ can in
+      let (second, third) = both_hold (is_same_type c.f.result (type_of it.word)) _ others in
+      let (ty, found, same) =
+        found_holding (get_elem? (types c) it.gatherer) (is_same_type (type_of it.word)) third in
+      record {
+        is_variable = (ltb-eq-false_iff _ _).0 (not_true _ first);
+        result_type = same_type_lem _ _ second;
+        own_type = found ∙ λ i. some (sym (same_type_lem _ ty same) i);
+      }
+    where
+      not_true : (b : Bool) → not b ≡ true → b ≡ false
+      not_true b p = grind_qf
+
+  pub is_not_gatherer : (it : Join) (x : Local)
+      → c.join ≡ some it
+      → is_gatherer c.join x ≡ false
+      → it.gatherer ≡ x
+      → ⊥
+  is_not_gatherer it x p differs same =
+      (eqb-eq-false_iff x it.gatherer).0 (sym (ap (λ join. is_gatherer join x) p) ∙ differs)
+        (sym same)
+
+  pub at_top : Within c c.context (types c)
+  at_top = record { declarations = refl; more = []; extends = sym (append-nil (types c)) }
+
+  pub in_witness : {context : Context} {all_types : List Ty}
+      → Within c context all_types
+      → (witness : Concrete) (terms : List Term) (variables : List Ty)
+      → Within c (with_terms context witness terms) (all_types ++ variables)
+  in_witness it _ _ variables = record {
+    declarations = it.declarations;
+    more = it.more ++ variables;
+    extends = ap (λ all. all ++ variables) it.extends ∙ append_assoc (types c) it.more variables;
+  }
+
+  mod _ {count : ℕ} {so_far : Value} {assigned : List Local} {new old : Locals} where
+    pub agree_forgets : (fewer : List Local)
+        → ((x : Local) → any (eqb x) fewer ≡ true → any (eqb x) assigned ≡ true)
+        → AgreeAmong c count so_far assigned new old
+        → AgreeAmong c count so_far fewer new old
+    agree_forgets _ fewer h = record {
+      carries = h.carries;
+      unset = h.unset;
+      parameters = h.parameters;
+      variables = λ x below p. h.variables x below (fewer x p);
+      typed = h.typed;
+      gathers = h.gathers;
+    }
+
+    pub agree_among_more : (more : ℕ)
+        → count ≤ more
+        → AgreeAmong c count so_far assigned new old
+        → AgreeAmong c more so_far assigned new old
+    agree_among_more _ more h = record {
+      carries = h.carries;
+      unset = λ x beyond. h.unset x (omega only (more, beyond));
+      parameters = h.parameters;
+      variables = h.variables;
+      typed = h.typed;
+      gathers = h.gathers;
+    }
+
+    pub agree_leaves_scope : (outer : ℕ)
+        → length (types c) ≤ outer
+        → AgreeAmong c count so_far assigned new old
+        → AgreeAmong c outer so_far assigned (only_first outer new) (only_first outer old)
+    agree_leaves_scope outer enough h = record {
+      carries = λ x. carried x (ltb x outer);
+      unset = λ x beyond i. cond ((ltb-eq-false_iff x outer).1 beyond i) (old x) none;
+      parameters = λ x below.
+          ap is_some (inner old x (omega only (below, length-append c.f.parameters c.f.variables)))
+          ∙ h.parameters x below;
+      variables = λ x below p. ap is_some (inner old x below) ∙ h.variables x below p;
+      typed = λ it x value p found q.
+          h.typed it x value p found (sym (inner old x (index_in_bounds (types c) x _ found)) ∙ q);
+      gathers = λ it p.
+          let below = index_in_bounds (types c) it.gatherer _ (gatherer_of it p).own_type in
+          let (first, second, third) = h.gathers it p in
+          (inner new it.gatherer below ∙ first, inner old it.gatherer below ∙ second, third);
+    }
+      where
+        inner : (locals : Locals) (x : Local)
+            → x < length (types c)
+            → only_first outer locals x ≡ locals x
+        inner locals x below =
+            λ i. cond ((ltb-eq-true_iff x outer).1 (omega only (below, enough)) i) (locals x) none
+
+        carried : (x : Local) (b : Bool) → Kept (cond b (old x) none) (cond b (new x) none)
+        carried x true = h.carries x
+        carried _ false = unchanged refl
+
+    pub agree_gathers : (it : Join) (later : Value)
+        → c.join ≡ some it
+        → has_type c.context later (type_of it.word) ≡ true
+        → AgreeAmong c count so_far assigned new old
+        → AgreeAmong c count later assigned (update new it.gatherer later) old
+    agree_gathers it later p typed h = record {
+      carries = λ x.
+          at_update (Kept (old x)) new it.gatherer x later
+            (λ same. was_faulty (ap old same ∙ (h.gathers it p).1)) λ _. h.carries x;
+      unset = h.unset;
+      parameters = h.parameters;
+      variables = h.variables;
+      typed = h.typed;
+      gathers = λ other q.
+          let same = some-injective it other (sym p ∙ q) in
+          (update-same new it.gatherer other.gatherer later λ i. (sym same i).gatherer,
+            (h.gathers other q).1,
+            subst (λ (join : Join). has_type c.context later (type_of join.word) ≡ true) same
+              typed);
+    }
+
+  -- Both write the same value to a local that isn't the gatherer.
+  pub agree_writes :
+      {context : Context} {all_types : List Ty} {so_far : Value} {assigned : List Local}
+      {new old : Locals} (x : Local) (value : Value) (changed : Locals)
+      → Within c context all_types
+      → is_gatherer c.join x ≡ false
+      → write context all_types old x value ≡ some changed
+      → AgreeAmong c (length all_types) so_far assigned new old
+      → (also : Locals) × (write context all_types new x value ≡ some also)
+        × AgreeAmong c (length all_types) so_far (x ∷ assigned) also changed
+  agree_writes {context} {all_types} {so_far} {assigned} {new} {old} x value changed within spares
+        written h =
+      let (ty, found, checked) = bind_found (get_elem? all_types x) _ written in
+      let (typed, same) = only_if_found (has_type context value ty) (update old x value) checked in
+      (update new x value,
+        (λ i. bind (found i) λ own. only_if (has_type context value own) (update new x value))
+          ∙ λ i. only_if (typed i) (update new x value),
+        subst (AgreeAmong c (length all_types) so_far (x ∷ assigned) (update new x value)) same
+          (agree ty found typed))
+    where
+      carried :
+          (y : Local) (b : Bool) → Kept (cond b (some value) (old y)) (cond b (some value) (new y))
+      carried _ true = unchanged refl
+      carried y false = h.carries y
+
+      listed : (y : Local)
+          → (y ≡ x → ⊥)
+          → any (eqb y) (x ∷ assigned) ≡ true
+          → any (eqb y) assigned ≡ true
+      listed y differs p = sym (λ i. (eqb-eq-false_iff y x).1 differs i || any (eqb y) assigned) ∙ p
+
+      agree : (ty : Ty)
+          → get_elem? all_types x ≡ some ty
+          → has_type context value ty ≡ true
+          → AgreeAmong c
+              (length all_types)
+              so_far
+              (x ∷ assigned)
+              (update new x value)
+              (update old x value)
+      agree ty found typed = record {
+        carries = λ y. carried y (eqb y x);
+        unset = λ y beyond.
+            at_update (λ it. it ≡ none) old x y value
+              (λ same. absurd (omega only (same, beyond, index_in_bounds all_types x ty found)))
+              λ _. h.unset y beyond;
+        parameters = λ y below.
+            at_update (λ it. is_some it ≡ true) old x y value (λ _. refl) λ _. h.parameters y below;
+        variables = λ y below p.
+            at_update (λ it. is_some it ≡ true) old x y value (λ _. refl)
+              λ differs. h.variables y below (listed y differs p);
+        typed = λ it y other p declared.
+            at_update
+              (λ held. held ≡ some other → has_type c.context other (type_of it.word) ≡ true) old x
+              y value
+              (λ same q.
+                let also : get_elem? all_types x ≡ some (type_of it.word) =
+                  (λ i. get_elem? (within.extends i) (sym same i))
+                  ∙ found_in_front (types c) within.more y _ declared in
+                sym (same_word_type context c.context it.word other within.declarations)
+                ∙ (λ i.
+                    has_type context (sym (some-injective value other q) i)
+                      (some-injective _ ty (sym also ∙ found) i))
+                ∙ typed)
+              λ _. h.typed it y other p declared;
+        gathers = λ it p.
+            let differs = is_not_gatherer it x p spares in
+            let (first, second, third) = h.gathers it p in
+            (update-other new x it.gatherer value differs ∙ first,
+              update-other old x it.gatherer value differs ∙ second, third);
+      }
+
+  -- A call's locals, with the gatherer set if there is one.
+  pub agree_at_start : (values : List Value) (start : Value)
+      → have_types c.context values c.f.parameters ≡ true
+      → ((it : Join) → c.join ≡ some it → has_type c.context start (type_of it.word) ≡ true)
+      → Agree c start []
+          (elim c.join as (λ _. Locals) [
+            | some it ↦ update (get_elem? values) it.gatherer start
+            | none ↦ get_elem? values
+          ])
+          (get_elem? values)
+  agree_at_start values start typed is_word = record {
+    carries = λ x. carried x c.join refl;
+    unset = λ x beyond.
+        get_elem?-eq-none values
+          (omega only (beyond, count, length-append c.f.parameters c.f.variables));
+    parameters = λ x below. is_below values x (omega only (below, count));
+    variables = λ _ _ never. absurd (false≢true never);
+    typed = λ it x value _ declared found.
+        argument_has_type c.context values c.f.parameters c.f.variables typed x value _ found
+          declared;
+    gathers = λ it p.
+        ((λ i. started (p i) it.gatherer)
+            ∙ update-same (get_elem? values) it.gatherer it.gatherer start refl,
+          no_argument it p, is_word it p);
+  }
+    where
+      started : Option Join → Locals
+      started (some it) = update (get_elem? values) it.gatherer start
+      started none = get_elem? values
+
+      count : length values ≡ length c.f.parameters
+      count = as_many_values c.context values c.f.parameters typed
+
+      no_argument : (it : Join) → c.join ≡ some it → get_elem? values it.gatherer ≡ none
+      no_argument it p =
+          get_elem?-eq-none values (omega only (count, (gatherer_of it p).is_variable))
+
+      carried : (x : Local) (join : Option Join)
+          → c.join ≡ join
+          → Kept (get_elem? values x) (started join x)
+      carried x (some it) p =
+          at_update (Kept (get_elem? values x)) (get_elem? values) it.gatherer x start
+            (λ same. was_faulty (ap (get_elem? values) same ∙ no_argument it p)) λ _. unchanged refl
+      carried _ none _ = unchanged refl

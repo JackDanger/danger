@@ -1,0 +1,443 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of the code that fills an array with one value.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use set_register-same, set_register-twice
+from Rattle.assembler.specs.Machine use
+    Core, Flags, effective, immediate_word, load, negate, set_bytes, set_flags, set_register, wrap
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use type_of, type_size
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, Rax, Rbp, Rcx, Rdi, Rdx, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CallRuntime, LoadScalar, Spill, constant_word, operand_repr, size_in
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, above, below, deeper, fixed_repr, home_size, local_repr, minus, no_repr, open_repr,
+    scalar_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use
+    CopyFilled, FillBytes, LoadSize, WriteLast, is_open, is_open_constant
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, PublicIn, assuming, at_core,
+    can_read_of_write, frame_base, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Copies use OnlyWrites, run_call_fill, run_copy_routine_call
+from Rattle.x64_refinement.specs.Lemmas.Invariant use IsScratch, Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, constant_represents, effective-below, home_represents,
+    repr_of_operand, run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Placed use HoldsAt, write_part
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Sites use
+    IsBuilding, Site, after_writing, can_call_on_part, can_write_part, keeps_others, part_is_clear,
+    shared_at, still_building
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use size_is_small
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+use Rattle.x64_refinement.specs.Lemmas.Tables.Reading
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    HasOwnTable, IsLaidOut, reading_layout, run_own_local_table
+from Rattle.x64_refinement.specs.Lemmas.Transfers use home_is_readable, operand_bytes, own_table_of
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, represents_word, scalar_size, size_of_layout, value_size
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Ty
+from RattleLanguage.Value use Value, has_nan
+from RattleMachine.Thread use Computation
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (own_table : HasOwnTable this h s) (r : Register)
+    (value : Value) where
+  load_size : (repr : Repr)
+      → LoadSize this.plan r repr at from to
+      → HasRepr this repr value
+      → (is_open repr ≡ true → (local : Local) × (local_repr this.plan local ≡ repr))
+      → ((size : ℕ)
+          → value_size (the_declarations this) value ≡ size
+          → At aim tree h to (set_register r size s))
+      → At aim tree h from s
+  load_size unit_repr code is_unit _ rest =
+      run_load_word at to r 0 code (omega only)
+        (rest 0 (ap (value_size (the_declarations this)) is_unit))
+  load_size (scalar_repr kind) code has_kind _ rest =
+      let has_size =
+        scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+          (DescribedIn this h.shared.tables) h.shared.memory value kind has_kind in
+      run_load_word at to r _ code
+        (omega only (has_size,
+          size_is_small (the_declarations this) this.host.is_linked.is_for_x86 (type_of value)))
+        (rest _ has_size)
+  load_size (fixed_repr size _) code has_repr _ rest =
+      run_load_word at to r size code (omega only has_repr.2) (rest size has_repr.1)
+  load_size (open_repr term) code has_repr is_local rest =
+      run_own_local_table at code.middle own_table r term (is_local refl).0 code.first
+        (is_local refl).1
+        λ ty table is_type is_laid_out.
+          reading_layout {this = this} {h = h} {s = set_register r table s} r ty
+            (subst⁻¹ (λ it. IsLaidOut this h.shared it ty) (set_register-same r table s)
+              is_laid_out)
+            λ shows.
+              let size = load 8 (effective (size_in r) (set_register r table s)) s.bytes in
+              let same : has_repr.0 ≡ ty = cc only (sym has_repr.1 ∙ is_type) in
+              go code.rest tt shows.size.can_read refl (
+                at_core (sym (set_register-twice r table size s)) (
+                  rest size (
+                    has_repr.2
+                    ∙ ap (type_size (the_declarations this)) same
+                    ∙ size_of_layout (the_declarations this) ty shows.layout shows.has_layout
+                    ∙ sym shows.size.has_word)))
+  load_size no_repr never _ _ _ = absurd never
+
+pub run_load_size :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    → Ready scope rsp locals h.shared (kept s)
+    → (r : Register) (value : Value) (repr : Repr) → LoadSize this.plan r repr at from to
+    → HasRepr this repr value
+    → (is_open repr ≡ true → (local : Local) × (local_repr this.plan local ≡ repr))
+    → ((size : ℕ)
+        → value_size (the_declarations this) value ≡ size
+        → At aim tree h to (set_register r size s))
+    → At aim tree h from s
+run_load_size at {aim} {h} to {s} ready r value repr code has_repr is_local rest =
+    assuming {aim = aim} {h = h} {s = s} λ well_formed _.
+      load_size at to (Reading.own_table_of h s ready well_formed) r value repr code has_repr
+        is_local rest
+
+is_a_local : (plan : Plan) (source : Operand)
+    → is_open_constant plan source ≡ false
+    → is_open (operand_repr plan source) ≡ true
+    → (local : Local) × (local_repr plan local ≡ operand_repr plan source)
+is_a_local _ (Mir.copy local) _ _ = (local, refl)
+is_a_local _ (Mir.constant _ _) is_not is_so = absurd (cc only (is_not, is_so))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) {h : Heap}
+    {scope : Scope this} {locals : Locals} (site : Site h scope locals) where
+  abbrev pub IsFilling : Core → Type 0
+  IsFilling s = IsBuilding site scope.bottom (kept s)
+
+  abbrev pub Finds : Fragment → Type 0
+  Finds Find =
+      (from to : ℕ) (s : Core)
+      → Find at from to
+      → IsFilling s
+      → ((flags : Flags) → At aim tree h to (set_register Rdi site.start (set_flags flags s)))
+      → At aim tree h from s
+
+  -- A value with this `Repr` is in the code's tables, if it needs them.
+  abbrev pub IsSized : Repr → Value → Type 0
+  IsSized repr value =
+      HasRepr this repr value
+      × (is_open repr ≡ true → (local : Local) × (local_repr this.plan local ≡ repr))
+
+  pub size_for : (r : Register) (repr : Repr) (value : Value) (from to : ℕ) (s : Core)
+      → LoadSize this.plan r repr at from to
+      → IsFilling s
+      → IsSized repr value
+      → At aim tree h to (set_register r (value_size (the_declarations this) value) s)
+      → At aim tree h from s
+  size_for r repr value _ to s code now is_sized rest =
+      load_size at to (own_table_of h site.memory s now.ready site.is_hidden) r value repr code
+        is_sized.0 is_sized.1 λ _ same. at_core (ap (λ n. set_register r n s) same) rest
+
+  -- The rest of the array keeps its bytes.
+  abbrev pub KeepsOthers : (position size : ℕ) (s t : Core) → Type 0
+  KeepsOthers position size s t =
+      (i : ℕ)
+      → (i < site.size) × ((i < position) ⊎ (position + size ≤ i))
+      → t.bytes (site.start + i) ≡ s.bytes (site.start + i)
+
+  -- ## The word that counts the bytes still to fill
+
+  abbrev slot : ℕ
+  slot = frame_base this - deeper scope.depth 8 8
+
+  -- Code that changes a part of the array, between saving `rcx` and loading it again.
+  saving : (position size from middle last to : ℕ) (s : Core) (Done : Core → Type 0)
+      → Spill this.plan scope.depth Rcx at from middle
+      → Is (Mov Rcx (Mem (below Rbp (deeper scope.depth 8 8)))) at last to
+      → IsFilling s
+      → position + size ≤ site.size
+      → (IsFilling (set_bytes 8 slot (s.register Rcx) s)
+          → KeepsOthers 0 0 s (set_bytes 8 slot (s.register Rcx) s)
+          → ((flags : Flags) (t : Core)
+              → OnlyWrites
+                  (site.start + position)
+                  size
+                  (set_flags flags (set_bytes 8 slot (s.register Rcx) s))
+                  t
+              → Done t
+              → At aim tree h last t)
+          → At aim tree h middle (set_bytes 8 slot (s.register Rcx) s))
+      → ((t : Core)
+          → IsFilling t
+          → KeepsOthers position size s t
+          → Done t
+          → At aim tree h to (set_register Rcx (s.register Rcx) t))
+      → At aim tree h from s
+  saving position size _ _ _ to s _ spill reloads now part between rest =
+      assuming {aim = aim} {h = h} {s = s} λ _ words.
+        let ready = now.ready in
+        let depth = deeper scope.depth 8 8 in
+        let word = s.register Rcx in
+        let spilled = set_bytes 8 slot word s in
+        let is_inside : scope.bottom + depth ≤ frame_base this =
+          omega only (spill.fact, scope.places.is_ordered, ready.frame.is_scope.has_bottom) in
+        let is_slot : effective (below Rbp depth) s ≡ slot =
+          omega only
+            (effective-below Rbp depth s
+                (omega only (is_inside, ready.has_rbp), words.register Rbp),
+              ready.has_rbp) in
+        let is_scratch : (a : ℕ) → (slot ≤ a) × (a < slot + 8) → IsScratch scope a =
+          λ a inside. inr (omega only (inside, is_inside, spill.fact)) in
+        let keeps = (stored_writes 8 slot word s.bytes).keeps in
+        let is_ready : IsFilling spilled = still_building site scope.bottom now spilled.bytes λ a.
+          by_test (in_range (range slot 8) a)
+            (λ inside. inr (inr (is_scratch a (grind_qf only inside))))
+            λ outside. inl (keeps a (grind_qf only outside)) in
+        let keeps_array : KeepsOthers 0 0 s spilled = λ i inside.
+          by_test (in_range (range slot 8) (site.start + i))
+            (λ in_slot. absurd (
+              omega only (inside,
+                site.avoids_scratch _ (is_scratch (site.start + i) (grind_qf only in_slot)))))
+            λ outside. keeps _ (grind_qf only outside) in
+        let is_hidden = λ (a : ℕ) (low : slot ≤ a) (high : a < slot + 8).
+          site.is_hidden a (inr (is_scratch a (low, high))) in
+        go {aim = aim} {h = h} {s = s} spill.code tt
+          (subst⁻¹ (λ a. CanWrite this h a 8) is_slot (can_write_private this h slot 8 is_hidden))
+          refl
+          (at_core (ap (λ a. set_bytes 8 a word s) (sym is_slot)) (
+            between is_ready keeps_array λ flags t changes done.
+              let before = set_flags flags spilled in
+              let still =
+                after_writing site scope.bottom position size part before t is_ready changes in
+              let is_saved : (i : ℕ) → i < 8 → t.bytes (slot + i) ≡ spilled.bytes (slot + i) =
+                λ i inside. elim (changes.1 (slot + i)) [
+                  | inl same ↦ same
+                  | inr (inl in_array) ↦ absurd (
+                      omega only (in_array, part,
+                        site.avoids_scratch _ (is_scratch (slot + i) (omega only inside))))
+                  | inr (inr is_pushed) ↦
+                      absurd (omega only (is_pushed, ready.has_rsp.0, is_inside))
+                ] in
+              let same_slot : effective (below Rbp depth) t ≡ slot =
+                ap (λ base. wrap (base + immediate_word (minus depth)))
+                  (still.ready.has_rbp ∙ sym ready.has_rbp)
+                ∙ is_slot in
+              let is_word : load 8 (effective (below Rbp depth) t) t.bytes ≡ word =
+                ap (λ a. load 8 a t.bytes) same_slot
+                ∙ load_cong 8 slot slot spilled.bytes t.bytes
+                    (λ i inside. ap (λ n. n % 256) (is_saved i inside))
+                ∙ load-stored 8 slot word s.bytes
+                ∙ omega only (words.register Rcx) in
+              go {aim = aim} {h = h} {s = t} reloads tt
+                (subst⁻¹ (λ a. CanRead this h a 8) same_slot
+                  (can_read_private this h slot 8 is_hidden))
+                refl
+                (at_core (ap (λ it. set_register Rcx it t) (sym is_word)) (
+                  rest t still
+                    (λ i is_other.
+                      keeps_others site scope.bottom position size part before t is_ready changes i
+                        is_other
+                      ∙ keeps_array i (is_other.0, inr (omega only)))
+                    done))))
+
+  -- ## Copying and filling
+
+  abbrev pub AreCopied : (position size : ℕ) (s t : Core) → Type 0
+  AreCopied position size s t =
+      (i : ℕ)
+      → i < size
+      → t.bytes (site.start + (position + i)) ≡ s.bytes (site.start + (position + size + i))
+
+  call_copy : (position size from to : ℕ) (s : Core)
+      → CallRuntime Runtime.Copy at from to
+      → IsFilling s
+      → (s.register Rdi ≡ site.start + position)
+        × (s.register Rsi ≡ site.start + (position + size))
+        × (s.register Rdx ≡ size)
+      → position + size + size ≤ site.size
+      → ((t : Core)
+          → OnlyWrites (site.start + position) size s t
+          → AreCopied position size s t
+          → At aim tree h to t)
+      → At aim tree h from s
+  call_copy position size _ to s code now registers parts rest =
+      assuming {aim = aim} {h = h} {s = s} λ well_formed _.
+        run_copy_routine_call at to s _ size (registers.0, registers.2) _ code registers.1
+          (record {
+            can_call = can_call_on_part site scope.bottom position size (omega only parts) s now;
+            can_read =
+                can_read_of_write this h well_formed _ size
+                  (can_write_part site scope.bottom (position + size) size parts);
+            is_clear = omega only (now.ready.has_rsp.0,
+                part_is_clear site scope.bottom (position + size) size parts now);
+          })
+          λ t (wrote, each).
+            rest t wrote
+              λ i inside. ap t.bytes (omega only) ∙ each i inside ∙ ap s.bytes (omega only)
+
+  mod _ (array : Repr) (Find : Fragment) (finds : Finds Find) (whole : Value)
+      (is_sized : IsSized array whole) (total : ℕ)
+      (has_total : (value_size (the_declarations this) whole ≡ total) × (total ≤ site.size)) where
+    pub copy_filled : (left from to : ℕ) (s : Core)
+        → CopyFilled this.plan scope.depth array Find at from to
+        → IsFilling s
+        → (s.register Rcx ≡ left) × (left ≤ total)
+        → ((t : Core)
+            → IsFilling t
+            → t.register Rcx ≡ left - min left (total - left)
+            → KeepsOthers (left - min left (total - left)) (min left (total - left)) s t
+            → AreCopied (left - min left (total - left)) (min left (total - left)) s t
+            → At aim tree h to t)
+        → At aim tree h from s
+    copy_filled left _ to s code now facts rest =
+        let takes = code.rest.first in
+        let spill = code.rest.rest.first in
+        let copies = code.rest.rest.rest in
+        let adds = copies.rest in
+        let size = min left (total - left) in
+        let position = left - size in
+        let low = site.is_low in
+        let own = value_size (the_declarations this) whole in
+        let above_it = wrap (own + negate (s.register Rcx + 0)) in
+        let least = cond (ltb (s.register Rcx) above_it) (s.register Rcx) above_it in
+        let is_least : least ≡ size = grind_qf only (facts, has_total, low) in
+        let is_position : wrap (s.register Rcx + negate (least + 0)) ≡ position =
+          ap (λ n. wrap (s.register Rcx + negate (n + 0))) is_least
+          ∙ omega only (facts, has_total, low) in
+        let into = wrap (site.start + wrap (s.register Rcx + negate (least + 0)) + 0) in
+        let is_target : into ≡ site.start + position =
+          ap (λ n. wrap (site.start + n + 0)) is_position ∙ omega only (facts, has_total, low) in
+        let is_source : wrap (into + least + 0) ≡ site.start + (position + size) =
+          ap₂ (λ a n. wrap (a + n + 0)) is_target is_least ∙ omega only (facts, has_total, low) in
+        size_for Rdx array whole _ code.middle s code.first now is_sized (
+          go takes.first tt tt refl (
+            go takes.rest.first tt tt refl (
+              go takes.rest.rest.first refl tt refl (
+                go takes.rest.rest.rest tt tt refl (
+                  saving position size _ _ _ to _ (AreCopied position size s) spill
+                    adds.rest.rest.rest.rest now (omega only (facts, has_total, low))
+                    (λ is_ready keeps reload. finds _ _ _ copies.first is_ready λ flags.
+                      go adds.first tt tt refl (
+                        go adds.rest.first tt tt refl (
+                          go adds.rest.rest.first tt tt refl (
+                            call_copy position size _ _ _ adds.rest.rest.rest.first is_ready
+                              (is_target, is_source, is_least) (omega only (facts, has_total, low))
+                              λ t wrote each. reload flags t wrote λ i is_byte.
+                                each i is_byte
+                                ∙ keeps (position + size + i)
+                                    (omega only (is_byte, facts, has_total, low))))))
+                    λ t still keeps done. rest _ still is_position keeps done)))))
+
+    pub fill_bytes : (from to : ℕ) (s : Core) (source : Operand) (value : Value)
+        → FillBytes this.plan array Find source at from to
+        → IsFilling s
+        → Expressions.read (the_context this) locals source ≡ some value
+        → ((t : Core) (word : ℕ)
+            → IsFilling t
+            → Represents (PublicIn this (shared_at site scope.bottom)) word value
+            → ((ty : Ty) (bits : ℕ)
+                → source ≡ Mir.constant ty bits
+                → word ≡ constant_word this.plan ty bits)
+            → ((i : ℕ) → i < total → t.bytes (site.start + i) ≡ word % 256)
+            → At aim tree h to t)
+        → At aim tree h from s
+    fill_bytes _ to s source value code now is_read rest =
+        let own = value_size (the_declarations this) whole in
+        size_for Rdx array whole _ code.middle s code.first now is_sized (
+          load_value source code.rest.first is_read (set_register Rdx own s) now
+            λ word represents is_constant. go code.rest.rest.first tt tt refl (
+              finds _ _ _ code.rest.rest.rest.first now λ flags.
+                let u = set_register Rdi site.start (
+                  set_flags flags (
+                    set_register Rsi (word % 256)
+                      (set_register Rsi word (set_register Rdx own s)))) in
+                let all : 0 + total ≤ site.size = omega only has_total in
+                run_call_fill at to u (site.start + 0) total (omega only, has_total.0) (word % 256)
+                  code.rest.rest.rest.rest (refl, omega only)
+                  (can_call_on_part site scope.bottom 0 total all u now)
+                  λ t wrote each.
+                    rest t word (after_writing site scope.bottom 0 total all u t now wrote)
+                      represents is_constant λ i inside. ap t.bytes (omega only) ∙ each i inside))
+      where
+        load_value : (own : Operand) {start end : ℕ}
+            → LoadScalar this.plan Rsi own at start end
+            → Expressions.read (the_context this) locals own ≡ some value
+            → (u : Core) → IsFilling u
+            → ((word : ℕ)
+                → Represents (PublicIn this (shared_at site scope.bottom)) word value
+                → ((ty : Ty) (bits : ℕ)
+                    → own ≡ Mir.constant ty bits
+                    → word ≡ constant_word this.plan ty bits)
+                → At aim tree h end (set_register Rsi word u))
+            → At aim tree h start u
+        load_value (Mir.copy local) loads reads u still next =
+            go loads.code tt
+              (home_is_readable h site.memory u still.ready site.is_hidden local
+                (ap home_size loads.fact.0))
+              refl
+              (next _
+                (home_represents (record h { shared.memory = site.memory }) u still.ready local
+                  value loads.fact reads)
+                λ _ _ never. absurd (cc only never))
+        load_value (Mir.constant ty bits) {end} loads reads _ _ next =
+            let represents =
+              constant_represents this (shared_at site scope.bottom) bits ty value reads
+                loads.fact in
+            run_load_word at end Rsi (constant_word this.plan ty bits) loads.code
+              (represents_word _ _ value represents) (next _ represents λ _ _ same. cc only same)
+
+  -- ## Writing an element
+
+  mod _ (source : Operand) (value : Value)
+      (is_read : Expressions.read (the_context this) locals source ≡ some value) where
+    abbrev size : ℕ
+    size = value_size (the_declarations this) value
+
+    -- The value is here, with the NaNs that the operand has.
+    abbrev pub IsElement : (position : ℕ) (bytes : ℕ → ℕ) → Type 0
+    IsElement position bytes =
+        HoldsAt at aim tree site scope.bottom value position bytes
+        × (has_nan value ≡ true
+            → (i : ℕ) → i < size
+            → bytes (site.start + (position + i)) ≡ operand_bytes scope source site.first i)
+
+    pub write_last : (Find : Fragment)
+        → Finds Find
+        → (position from to : ℕ) (s : Core) → WriteLast this.plan scope.depth Find source at from to
+        → is_open_constant this.plan source ≡ false
+        → IsFilling s
+        → s.register Rcx ≡ position + size
+        → position + size ≤ site.size
+        → ((t : Core)
+            → IsFilling t
+            → t.register Rcx ≡ position
+            → IsElement position t.bytes
+            → At aim tree h to t)
+        → At aim tree h from s
+    write_last _ finds position _ to s code is_closed now has_end part rest =
+        let adds = code.rest.rest.rest.rest in
+        let is_left : wrap (s.register Rcx + negate (size + 0)) ≡ position =
+          omega only (has_end, part, site.is_low) in
+        size_for Rax (operand_repr this.plan source) value _ code.middle s code.first now
+          (repr_of_operand now.ready.frame source value is_read,
+            is_a_local this.plan source is_closed)
+          (go code.rest.first tt tt refl (
+            saving position size _ _ _ to _ (λ t. IsElement position t.bytes) code.rest.rest.first
+              adds.rest.rest now part
+              (λ is_ready _ reload. finds _ _ _ code.rest.rest.rest.first is_ready λ flags.
+                go adds.first tt tt refl (
+                  write_part at aim tree site scope.bottom source value (above Rdi 0) position _ _ _
+                    adds.rest.first is_ready is_read
+                    ((inl refl, omega only), omega only (is_left, part, site.is_low)) part
+                    λ t wrote holds is_right. reload flags t wrote (holds, is_right)))
+              λ t still _ holds. rest _ still is_left holds))

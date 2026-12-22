@@ -1,0 +1,165 @@
+-- Copyright (c) 2016 Intel Corporation
+-- Copyright (c) 2019 Intel Corporation
+-- Copyright (c) 2020 Intel Corporation
+-- Copyright (c) 2021 Intel Corporation
+-- Copyright (c) 2022 Intel Corporation
+-- Copyright (c) 2023 Intel Corporation
+-- Copyright (c) 2024 Intel Corporation
+--
+--   Licensed under the Apache License, Version 2.0 (the "License");
+--   you may not use this file except in compliance with the License.
+--   You may obtain a copy of the License at
+--
+--       http://www.apache.org/licenses/LICENSE-2.0
+--
+--   Unless required by applicable law or agreed to in writing, software
+--   distributed under the License is distributed on an "AS IS" BASIS,
+--   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+--   See the License for the specific language governing permissions and
+--   limitations under the License.
+-- Modified by Anthropic, 2026-12-13
+-- Mirrors the Lean file of the same name.
+-- Forms of data transfer.
+--
+-- Modified from the data files of Intel XED, Copyright (c) 2016-2024 Intel Corporation (NOTICE).
+use X86.Base.Size.{Size, Size16Up, Size32Down, Size32Down-size, eqSize, eqSize16Up}
+use X86.Base.Size.Size16Up.{b16, b64}
+use X86.Base.Size.Size32Down.{b16, b32, b8}
+use X86.Config.Feature
+use X86.Config.Feature.{cmov, movbe, sse2}
+use X86.Decode.GeneralField.{halfOf}
+use X86.Decode.Head.MandatoryPrefix.{np, p66, pF2, pF3}
+use X86.Decode.Line.{When}
+use X86.Decode.Line.WBit.{w0, w1}
+use X86.Decode.Line.When.{
+  amd, digit, has, intel, mandatory, memory, noRep, noRex2, only64, register, w,
+}
+use X86.Encode.Field.{
+  addressSize, cond, dataSeg, fullImm, mem, memoryAt, moffs, nd, nf, opSize, opSize32or64,
+  opSizeOrByte, opcodeGpr, opcodeReg, reg, regGpr, regSource, rm, rmGpr, rmOperands, rmSource,
+  unsigned, vvvvGpr,
+}
+use X86.Encode.Form.{Form, map4, onlyIf, op, promoted, withApx}
+use X86.Encode.GeneralField.{wide}
+use X86.Encode.Operands.{Operands}
+use X86.Init.{List, [], none, some, ◌&&◌, ◌++◌, ◌==◌, ◌∷◌}
+use X86.State.Regs.{Gpr, eqGpr}
+use X86.State.Regs.Gpr.{rax}
+use X86.Syntax.General.{EnqcmdOp, Move, Sign}
+use X86.Syntax.General.CfcmovOperands.{select, toMem, toReg}
+use X86.Syntax.General.Move.{
+  bswap, cfcmovcc, cmovcc, cwd, enqcmd, lea, mov, movbeLoad, movbeStore, movdir64b, movdiri, movnti,
+  nop, ud2, xlat,
+}
+use X86.Syntax.Operand.{AddrOrigin, Cond, Ndd, RegImm, RegMem, RegMemImm, Scale, TwoOperands}
+use X86.Syntax.Operand.Reg.{low}
+
+-- The forms of MOV with a bare address or a register in the opcode.
+unfoldable pub shortMov : (sz : Size) → TwoOperands sz → List Form
+shortMov sz (TwoOperands.reg (low r) (RegMemImm.mem a)) =
+    onlyIf (r == rax) (op 0xA0 [ noRex2 ] [ opSizeOrByte sz, moffs a ])
+shortMov sz (TwoOperands.mem a (RegImm.reg (low r))) =
+    onlyIf (r == rax) (op 0xA2 [] [ opSizeOrByte sz, moffs a ])
+shortMov sz (TwoOperands.reg r (RegMemImm.imm v)) =
+    onlyIf (sz == Size.b8) (op 0xB0 [] [ opcodeReg r, unsigned v ])
+    ++ wide (λ s. op 0xB8 [] [ opSize s, opcodeReg r, unsigned v ]) sz
+shortMov _ _ = []
+
+unfoldable pub load : (sz : Size) → TwoOperands sz → List Form
+load sz (TwoOperands.reg dst src) = op 0x8A [] [ opSizeOrByte sz, reg dst, rmSource src ]
+load sz (TwoOperands.mem _ _) = []
+
+unfoldable pub movrs : (sz : Size) (x : List Operands) → List Form
+movrs sz x =
+    op 0x0F388A [ only64, noRep, has Feature.movrs ] x
+    ++ onlyIf (sz == Size.b8) (map4 0x048A [ only64, noRep, w w0, has Feature.movrs ] x)
+    ++ wide (λ _. map4 0x048A [ only64, noRep, has Feature.movrs ] x) sz
+
+-- CBW, CWDE and CDQE.
+unfoldable pub extendRax : (sz : Size16Up) (dst : Gpr) (half : Size) → RegMem half → List Form
+extendRax sz dst half (RegMem.reg (low src)) =
+    onlyIf (half == Size32Down-size (halfOf sz) && dst == rax && src == rax)
+      (op 0x98 [] [ opSize sz ])
+extendRax sz dst _ _ = []
+
+unfoldable pub movsxd : (x : List Operands) → List Form
+movsxd x = op 0x63 [ only64, w w0, register ] x ++ op 0x63 [ intel, only64, w w0, memory ] x
+
+-- MOVSXD from 32 bits. From memory AMD reads 32 bits at every operand size.
+unfoldable pub extendDouble : (x : List Operands) → Size16Up → List Form
+extendDouble x b16 = op 0x63 [ amd, only64, w w0, memory ] (opSize b16 ∷ x)
+extendDouble x sz =
+    onlyIf (sz == b64) (op 0x63 [ only64, w w1 ] x)
+    ++ op 0x63 [ amd, only64, w w0, memory ] (opSize sz ∷ x)
+    ++ movsxd (opSize sz ∷ x)
+
+unfoldable pub extend : (sz : Size16Up) (x : List Operands) → Sign → Size32Down → List Form
+extend sz x Sign.unsigned b8 = op 0x0FB6 [] (opSize sz ∷ x)  -- MOVZX
+extend sz x Sign.unsigned b16 = op 0x0FB7 [] (opSize sz ∷ x)  -- MOVZX
+extend sz x Sign.unsigned b32 = []
+extend sz x Sign.signed b8 = op 0x0FBE [] (opSize sz ∷ x)  -- MOVSX
+extend sz x Sign.signed b16 =  -- MOVSX MOVSXD
+    op 0x0FBF [] (opSize sz ∷ x) ++ onlyIf (sz == b16) (movsxd (opSize sz ∷ x))
+extend sz x Sign.signed b32 = extendDouble x sz
+
+-- The forms that apply when the operand is a register.
+unfoldable pub ifGpr : (forms : Gpr → List Form) {sz : Size} → RegMem sz → List Form
+ifGpr forms (RegMem.reg (low r)) = forms r
+ifGpr forms _ = []
+
+unfoldable pub promotedMove : (c : Cond) (sz : Size16Up) (x : List Operands) → List Form
+promotedMove c sz x = promoted 0x0440 [] (cond c ∷ opSize sz ∷ x)
+
+-- With each width of displacement, these pad from 1 to 9 bytes, or to 2 in 16-bit code.
+unfoldable pub nops : (conditions : List When) → List Form
+nops conditions =
+    op 0x90 conditions []
+    ++ op 0x0F1F conditions [ memoryAt (AddrOrigin.regs (some rax) none) ]
+    ++ op 0x0F1F conditions
+        [ memoryAt (AddrOrigin.regs (some rax) (some (record { reg = rax; scale = Scale.x1 }))) ]
+
+unfoldable pub moveForms : Move → List Form
+moveForms (mov sz x) =
+    shortMov sz x
+    ++ op 0x88 [] [ opSizeOrByte sz, rmOperands regSource x ]
+    ++ load sz x
+    ++ op 0xC6 [ digit 0 ] [ opSizeOrByte sz, rmOperands fullImm x ]
+moveForms (Move.extend Sign.signed sz dst half src) =
+    extendRax sz dst (Size32Down-size half) src ++ extend sz [ regGpr dst, rm src ] Sign.signed half
+moveForms (Move.extend Sign.unsigned sz dst half src) =
+    extend sz [ regGpr dst, rm src ] Sign.unsigned half
+moveForms (cwd sz) = op 0x99 [] [ opSize sz ]  -- CWD CDQ CQO
+moveForms (Move.movrs sz dst src) = movrs sz [ opSizeOrByte sz, reg dst, mem src ]
+moveForms (movbeLoad sz dst src) =
+    op 0x0F38F0 [ noRep, has movbe, memory ] [ opSize sz, regGpr dst, rm src ]
+    ++ map4 0x0460 [ noRep, has movbe ] [ opSize sz, regGpr dst, rm src ]
+    ++ ifGpr (λ r. map4 0x0461 [ noRep, has movbe ] [ opSize sz, regGpr r, rmGpr dst ]) src
+moveForms (movbeStore sz dst src) =
+    let parts : List Operands = [ opSize sz, regGpr src, mem dst ] in
+    op 0x0F38F1 [ noRep, has movbe, memory ] parts ++ map4 0x0461 [ noRep, has movbe ] parts
+moveForms (bswap sz dst) = op 0x0FC8 [] [ opSize sz, opcodeGpr dst ]
+moveForms (xlat s asz) = op 0xD7 [] [ dataSeg s, addressSize asz ]
+moveForms (lea sz dst src) = op 0x8D [] [ opSize sz, regGpr dst, mem src ]
+moveForms (cmovcc c sz (Ndd.inPlace dst) src) =
+    op 0x0F40 [ has cmov ] [ cond c, opSize sz, regGpr dst, rm src ]
+moveForms (cmovcc c sz (Ndd.into dst other) src) =
+    promotedMove c sz [ regGpr other, nd, vvvvGpr dst, rm src ]
+moveForms (cfcmovcc c sz (toReg dst src)) =
+    promotedMove c sz [ regGpr dst, rm src ]
+    ++ ifGpr (λ r. promotedMove c sz [ regGpr r, nf, rmGpr dst ]) src
+moveForms (cfcmovcc c sz (toMem dst src)) = promotedMove c sz [ regGpr src, nf, mem dst ]
+moveForms (cfcmovcc c sz (select dst other src)) =
+    promotedMove c sz [ regGpr other, nd, nf, vvvvGpr dst, rm src ]
+moveForms (movnti sz dst src) =
+    op 0x0FC3 [ mandatory np, has sse2 ] [ opSize32or64 sz, mem dst, regGpr src ]
+moveForms (movdiri sz dst src) =
+    withApx 0x0F38F9 0x04F9 [ mandatory np, has Feature.movdiri ]
+      [ opSize32or64 sz, mem dst, regGpr src ]
+moveForms (movdir64b dst src) =
+    withApx 0x0F38F8 0x04F8 [ mandatory p66, has Feature.movdir64b ] [ regGpr dst, mem src ]
+moveForms (enqcmd EnqcmdOp.enqcmd dst src) =
+    withApx 0x0F38F8 0x04F8 [ mandatory pF2, memory, has Feature.enqcmd ] [ regGpr dst, mem src ]
+moveForms (enqcmd EnqcmdOp.enqcmds dst src) =
+    withApx 0x0F38F8 0x04F8 [ mandatory pF3, memory, has Feature.enqcmd ] [ regGpr dst, mem src ]
+moveForms nop = nops [] ++ nops [ mandatory p66 ]
+moveForms ud2 = op 0x0F0B [] []

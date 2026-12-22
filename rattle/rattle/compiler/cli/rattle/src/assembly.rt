@@ -1,0 +1,138 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Refuses an `asm fn` whose reference may do more than give its answer, since its machine code doesn't.
+
+use base::ItemId;
+use codegen::Named;
+use mir::{
+    AllStatements, Declaration, FunctionRef, Intrinsic, PackedDeclaration, PackedFunction, Rvalue,
+    Statement,
+};
+use prover::Verdict;
+use std::collections::{HashMap, HashSet};
+
+type Functions<'a> = HashMap<ItemId, &'a Named<PackedFunction>>;
+
+type Declarations<'a> = HashMap<ItemId, &'a Named<PackedDeclaration>>;
+
+#[never_panics]
+pub fn check_references(verdict: &Verdict) -> Result<(), String> {
+    let references = verdict.references().functions();
+    if references.is_empty() {
+        return Ok(());
+    }
+
+    let (mut functions, mut declarations) = (HashMap::new(), HashMap::new());
+    add_all(references, &mut functions);
+    'crates: for unit in verdict.crates() {
+        add_all(unit.functions(), &mut functions);
+        add_all(unit.declarations(), &mut declarations);
+    }
+
+    'references: for it in references {
+        if let Some(effect) = first_effect(it.id(), &functions, &declarations) {
+            return Err(format!(
+                "error: the body of the `asm fn` `{}` may only compute, but it reaches {effect}",
+                it.name().as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn add_all<'a, T>(items: &'a [Named<T>], by_id: &mut HashMap<ItemId, &'a Named<T>>) {
+    for it in items {
+        by_id.insert(it.id(), it);
+    }
+}
+
+/// Follows all that the function names, including an impl's methods and what a static points to.
+#[never_panics]
+fn first_effect(
+    start: ItemId,
+    functions: &Functions<'_>,
+    declarations: &Declarations<'_>,
+) -> Option<String> {
+    let (mut pending, mut seen) = (vec![start], HashSet::new());
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+
+        if let Some(it) = declarations.get(&id) {
+            match it.item().get() {
+                Declaration::Type(_) => {}
+                Declaration::Impl(declared) => goals::in_impl(declared, &mut pending),
+                Declaration::Static(declared) if !declared.writable => {
+                    goals::in_static(declared, &mut pending)
+                }
+                Declaration::Static(_) | Declaration::ThreadLocal(_) => {
+                    return Some(format!("`{}`, which can change", it.name().as_str()));
+                }
+            }
+        }
+        if let Some(it) = functions.get(&id) {
+            if let Some(effect) = effect_in(it.item(), functions) {
+                return Some(format!("{effect} in `{}`", it.name().as_str()));
+            }
+            goals::in_function(it.item().get(), &mut pending);
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn effect_in(function: &PackedFunction, functions: &Functions<'_>) -> Option<&'static str> {
+    for statement in AllStatements::new(function.get().body) {
+        if let Some(effect) = effect_of(&statement, functions) {
+            return Some(effect);
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn effect_of(statement: &Statement<'_>, functions: &Functions<'_>) -> Option<&'static str> {
+    match statement {
+        Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _)) => effect_of_intrinsic(intrinsic),
+        Statement::Call(_, FunctionRef::Function(id, _), _) if !functions.contains_key(id) => Some(
+            "a call of a foreign or unproved function",
+        ),
+        Statement::Call(_, FunctionRef::Indirect(_) | FunctionRef::IndirectC(_), _)
+        | Statement::WithWitness(..) => Some("an indirect call"),
+        _ => None,
+    }
+}
+
+#[total]
+fn effect_of_intrinsic(intrinsic: &Intrinsic<'_>) -> Option<&'static str> {
+    use Intrinsic::*;
+
+    match intrinsic {
+        // Only a panic makes this call, and the reference is proved not to panic.
+        SystemCall(call) if matches!(call.name(), b"report") => None,
+        MapPages | RemapPages | UnmapPages | MapFile | AdviseFile | Spawn | Wait | Wake | SystemCall(_) => Some(
+            "a system call",
+        ),
+        AtomicLoad(..) | AtomicStore(..) | Swap(..) | CompareExchange(..) | Fetch(..) | Fence =>
+            Some("an atomic"),
+        Wide(..)
+        | FunnelShl
+        | FunnelShr
+        | Select(_)
+        | Repeat(_)
+        | BlackBox(_)
+        | Transmute(..)
+        | Prefetch
+        | SpinLoop
+        | Offset
+        | Distance
+        | Addr
+        | WithAddr
+        | ExposeProvenance
+        | WithExposedProvenance => None,
+    }
+}

@@ -1,0 +1,794 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes an item through the passes, along with all that it needs on the way.
+//!
+//! Checking a body may need the value of a const argument, and computing a value may need another
+//! item. Those may need more in turn, so this is a [`Machine`] and not a recursion.
+
+use super::arguments::{Arguments, Needed, Number, Progress};
+use super::borrows::{admit, check_borrows, real_of};
+use super::failures::next_promotion;
+use super::revealing::{needs_revealing, note_header, reveal_bodies};
+use super::stages::{Early, Typed, check_types};
+use super::statics::{lower_statics, promoted_ids, static_of};
+use super::{
+    Text, check_declaration, check_item, check_typed, check_whole, lower_code, lower_declaration,
+    made_up,
+};
+use crate::batch::{Kind, Member, kind_of};
+use crate::checked::{Gathering, Output};
+use crate::error::{Error, Failure};
+use crate::evaluate::{Loaded, Run};
+use crate::known::Known;
+use crate::macros::{ExpandedBody, expand_body, note_body};
+use crate::scope::Scope;
+use crate::scratch::{LazyTested, Scratch};
+use base::{ItemId, Span};
+use elaborate::Elaborated;
+use known::{Admission, Listing};
+use lower::Lowered;
+use stack::Machine;
+use std::sync::Arc;
+use syntax::ParsedFile;
+use typeck::Promoting;
+use types::{Item, Tested};
+
+/// Each task gives what it has lowered, and why it failed if it did.
+#[derive(Drop)]
+pub(super) enum Task {
+    /// Adds to the given output.
+    Item(Member, Output),
+    /// The same, for one that has been through its first stage.
+    Typed(Typed, Output),
+    Number(Arc<ParsedFile>, Number),
+    /// One whose types have been checked.
+    Constant(ItemId, Box<Elaborated>),
+}
+
+pub(super) fn run(
+    scope: &Scope,
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    loaded: &mut Loaded,
+    task: Task,
+) -> Output {
+    let mut revealed = LazyTested::new(scope.revealed_items());
+    run_with(scope, scratch, tested, &mut revealed, loaded, task)
+}
+
+pub(super) fn run_with(
+    scope: &Scope,
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    revealed: &mut LazyTested<'_>,
+    loaded: &mut Loaded,
+    task: Task,
+) -> Output {
+    let mut demands = Demands {
+        scope,
+        scratch,
+        tested,
+        revealed,
+        loaded,
+    };
+    stack::run(&mut demands, task)
+}
+
+/// A written item that has been looked up.
+#[derive(Drop)]
+struct Found<'a> {
+    member: Member,
+    known: Known<'a>,
+}
+
+impl<'a> Found<'a> {
+    fn item(&self) -> &'a Item {
+        self.known.item()
+    }
+
+    fn id(&self) -> ItemId {
+        self.member.id
+    }
+}
+
+#[derive(Drop)]
+enum Frame<'a> {
+    ArgumentInItem(Found<'a>, Output, Arguments, Needed),
+    /// With its item, and how many failures there were before the expansion.
+    ExpandedItem(Arc<ExpandedBody>, ItemId, usize),
+    /// With the value of `Scratch::promoting` to put back.
+    PromotedItem(Option<(ItemId, Promoting)>),
+    ArgumentInNumber(Arc<ParsedFile>, Number, Output, Arguments, Needed),
+    LoadedItem(Box<Lowering<'a>>, ItemId),
+}
+
+/// Checked bodies, whose statics are being computed.
+#[derive(Drop)]
+struct Lowering<'a> {
+    purpose: Purpose<'a>,
+    elaborated: Box<Elaborated>,
+    run: Run,
+    out: Output,
+}
+
+#[derive(Drop)]
+enum Purpose<'a> {
+    Item(Found<'a>),
+    /// With where to report an error.
+    Value(ItemId, Span),
+}
+
+/// The statics that are left, once all that needs no computing is lowered.
+pub(crate) type Begun = Result<Run, Error>;
+
+type Step<'a> = stack::Step<Task, Frame<'a>, Output>;
+
+#[derive(Drop)]
+struct Demands<'a, 'i, 's> {
+    scope: &'a Scope,
+    scratch: &'a mut Scratch,
+    tested: &'a mut Tested<'i>,
+    revealed: &'a mut LazyTested<'s>,
+    loaded: &'a mut Loaded,
+}
+
+impl<'a> Machine<Task> for Demands<'a, '_, '_> {
+    type Frame = Frame<'a>;
+
+    type Value = Output;
+
+    fn start(&mut self, task: Task) -> Step<'a> {
+        match task {
+            Task::Item(member, out) => self.start_item(member, out),
+            Task::Typed(typed, out) => self.start_typed(typed, out),
+            Task::Number(file, number) => self.start_number(file, number),
+            Task::Constant(id, elaborated) => self.start_constant(id, elaborated),
+        }
+    }
+
+    fn resume(&mut self, frame: Frame<'a>, value: Output) -> Step<'a> {
+        match frame {
+            Frame::ArgumentInItem(found, out, arguments, needed) => {
+                return self.resume_item(found, out, arguments, needed, value);
+            }
+            Frame::ExpandedItem(body, id, first) => return end_expansion(body, id, first, value),
+            Frame::PromotedItem(outer) => return self.end_promotion(outer, value),
+            Frame::ArgumentInNumber(file, number, out, arguments, needed) => {
+                return self.resume_number(file, number, out, arguments, needed, value);
+            }
+            Frame::LoadedItem(lowering, id) => self.resume_run(
+                Box::into_inner(lowering),
+                id,
+                value,
+            ),
+        }
+    }
+}
+
+impl<'a> Demands<'a, '_, '_> {
+    fn start_item(&mut self, member: Member, mut out: Output) -> Step<'a> {
+        let reads = &mut out.reads;
+        let typed = check_types(self.scope, self.scratch, self.tested, member, reads);
+        self.start_typed(typed, out)
+    }
+
+    fn start_typed(&mut self, mut typed: Typed, mut out: Output) -> Step<'a> {
+        if let Some(body) = typed.expansion.take() {
+            let frame = Frame::ExpandedItem(body, typed.id(), out.failures.len());
+            return Step::Call(Task::Typed(typed, out), frame);
+        }
+        let Typed {
+            member,
+            arguments,
+            progress,
+            mut claims,
+            early,
+            ..
+        } = typed;
+        self.scratch.claims.append(&mut claims);
+        match self.claim_header(member.id, &mut out) {
+            Ok(known) => self.after_check(Found { member, known }, out, arguments, progress, early),
+            Err(failure) => failed(out, failure),
+        }
+    }
+
+    fn claim_header(&mut self, id: ItemId, out: &mut Output) -> Result<Known<'a>, Failure> {
+        let (items, known) = (self.scope.definitions.items(), Known::find(self.scope, id)?);
+        let ids = made_up::ids_in_header(known.item());
+        made_up::claim(items, id, ids, &mut out.reads, &mut self.scratch.claims)?;
+        Ok(known)
+    }
+
+    fn check_again(
+        &mut self,
+        found: Found<'a>,
+        mut out: Output,
+        mut arguments: Arguments,
+    ) -> Step<'a> {
+        let progress = check_item(
+            found.known,
+            self.scratch,
+            self.tested,
+            &found.member,
+            &mut arguments,
+            &mut out.reads,
+        );
+        self.after_check(found, out, arguments, progress, None)
+    }
+
+    fn after_check(
+        &mut self,
+        found: Found<'a>,
+        out: Output,
+        arguments: Arguments,
+        progress: Result<Progress<Option<Box<Elaborated>>>, Failure>,
+        early: Option<Box<Early>>,
+    ) -> Step<'a> {
+        let needed = match progress {
+            Ok(Progress::Needs(needed)) => needed,
+            Ok(Progress::Checked(Some(elaborated))) => {
+                return self.lower_item(found, out, elaborated, early);
+            }
+            Ok(Progress::Checked(None)) => return self.lower_declaration(&found, out),
+            Err(failure) => return self.retry_item(found, out, failure),
+        };
+
+        let task = Task::Number(found.member.file().clone(), needed.number);
+        Step::Call(task, Frame::ArgumentInItem(found, out, arguments, needed))
+    }
+
+    fn resume_item(
+        &mut self,
+        found: Found<'a>,
+        out: Output,
+        mut arguments: Arguments,
+        needed: Needed,
+        computed: Output,
+    ) -> Step<'a> {
+        match arguments.add(needed, computed) {
+            Ok(()) => self.check_again(found, out, arguments),
+            Err(failure) => self.retry_item(found, out, failure),
+        }
+    }
+
+    /// Ends with the failure, unless expanding macros or promoting constants may avoid it.
+    fn retry_item(&mut self, found: Found<'a>, out: Output, failure: Failure) -> Step<'a> {
+        if failure.is_unexpanded() {
+            self.expand(&found, out)
+        } else if let Some(promoting) = next_promotion(self.scratch, found.item(), &failure) {
+            self.promote(&found, out, promoting)
+        } else {
+            ended(&found.member, out, Err(failure))
+        }
+    }
+
+    /// Lowers a function with the calls in its body replaced. Any that are left then fail to expand.
+    fn expand(&mut self, found: &Found<'a>, mut out: Output) -> Step<'a> {
+        let scratch = &mut self.scratch.syntax;
+        match expand_body(self.scope, &found.member, scratch, &mut out.reads) {
+            Ok((member, origins)) => check_expanded(member, origins, out),
+            Err(failure) => failed(out, failure),
+        }
+    }
+
+    fn promote(&mut self, found: &Found<'a>, out: Output, promoting: Promoting) -> Step<'a> {
+        let own = (found.member.id, promoting);
+        let frame = Frame::PromotedItem(self.scratch.promoting.replace(own));
+        Step::Call(Task::Item(found.member.clone(), out), frame)
+    }
+
+    fn end_promotion(&mut self, outer: Option<(ItemId, Promoting)>, out: Output) -> Step<'a> {
+        self.scratch.promoting = outer;
+        Step::Done(out)
+    }
+
+    fn lower_declaration(&mut self, found: &Found<'a>, mut out: Output) -> Step<'a> {
+        let member = &found.member;
+        let items = self.scope.definitions.items();
+        out.add_promises(items, found.item());
+        let outcome = self.declare(found.item(), &mut out);
+        out.add_if_linked(self.tested, found.item(), &mut self.scratch.lower);
+        out.end_item(self.tested, &[], member.id, false, &mut self.scratch.lower);
+        ended(member, out, outcome)
+    }
+
+    fn declare(&mut self, item: &Item, out: &mut Output) -> Result<(), Failure> {
+        check_declaration(self.scope, self.scratch, self.tested, item)?;
+        let items = self.scope.definitions.items();
+        let orders = field_order::choose(items, item, &mut out.simple_types);
+        if item.is_hidden() || !items.hides_in(item.table()) {
+            return lower_declaration(self.scratch, self.tested, item, orders, &mut out.lowered);
+        }
+
+        note_header(self.scope, item.id(), &mut out.reads);
+        let tested = self.revealed.get();
+        lower_declaration(self.scratch, tested, item, orders, &mut out.lowered)
+    }
+
+    fn lower_item(
+        &mut self,
+        found: Found<'a>,
+        mut out: Output,
+        mut elaborated: Box<Elaborated>,
+        early: Option<Box<Early>>,
+    ) -> Step<'a> {
+        if out.reals.is_some() {
+            return self.add_real(found, out, elaborated);
+        }
+        out.set_holdings(&found.member, elaborated.take_holdings());
+        match self.begin_item(found.item(), &mut elaborated, early, &mut out) {
+            Ok(begun) => self.lower_bodies(Purpose::Item(found), elaborated, begun, out),
+            Err(failure) => self.end_item(found, out, elaborated, Err(failure)),
+        }
+    }
+
+    fn add_real(
+        &mut self,
+        found: Found<'a>,
+        mut out: Output,
+        elaborated: Box<Elaborated>,
+    ) -> Step<'a> {
+        let real = match real_of(
+            self.scope,
+            self.scratch,
+            self.tested,
+            found.id(),
+            &elaborated,
+        ) {
+            Ok(real) => real,
+            Err(failure) => return self.retry_item(found, out, failure),
+        };
+        if let Some(reals) = &mut out.reals {
+            reals.push(real);
+        }
+        self.scratch.elaborate.recycle(Box::into_inner(elaborated));
+        Step::Done(out)
+    }
+
+    fn begin_item(
+        &mut self,
+        item: &Item,
+        elaborated: &mut Elaborated,
+        early: Option<Box<Early>>,
+        out: &mut Output,
+    ) -> Result<Begun, Failure> {
+        let usable = if is_empty(&out.lowered) { early } else { None };
+        let plain = match usable {
+            Some(early) => {
+                let Early { lowered, begun } = Box::into_inner(early);
+                out.lowered = lowered;
+                begun
+            }
+            None => self.begin_plain_item(item, elaborated, out),
+        };
+        match plain? {
+            Some(begun) => Ok(begun),
+            None => self.begin_revealed(item.id(), elaborated, false, out),
+        }
+    }
+
+    /// It only checks one that has to be revealed.
+    fn begin_plain_item(
+        &mut self,
+        item: &Item,
+        elaborated: &Elaborated,
+        out: &mut Output,
+    ) -> Result<Option<Begun>, Failure> {
+        let (mut marks, mut listing) = (self.tested.marks(), Listing::new());
+        let admitted = check_typed(
+            self.scope,
+            self.scratch,
+            self.tested,
+            &mut marks,
+            &mut listing,
+            item,
+            elaborated,
+            &mut out.lowered,
+        )?;
+        Ok(begin_if_plain(
+            self.scope,
+            self.scratch,
+            self.tested,
+            item.id(),
+            elaborated,
+            &admitted,
+            false,
+            &mut out.lowered,
+        ))
+    }
+
+    fn begin_value(
+        &mut self,
+        id: ItemId,
+        elaborated: &mut Elaborated,
+        is_number: bool,
+        out: &mut Output,
+    ) -> Result<Begun, Failure> {
+        let mut begun = match self.begin_plain_value(id, elaborated, !is_number, out)? {
+            Some(it) => it,
+            None => self.begin_revealed(id, elaborated, !is_number, out)?,
+        };
+
+        // The statics of a length or a const argument have the same ids as those of the item around it.
+        if is_number
+            && let Ok(run) = &mut begun
+        {
+            run.isolate(self.scope);
+        }
+        Ok(begun)
+    }
+
+    fn begin_plain_value(
+        &mut self,
+        id: ItemId,
+        elaborated: &Elaborated,
+        computes: bool,
+        out: &mut Output,
+    ) -> Result<Option<Begun>, Failure> {
+        let (mut marks, mut listing) = (self.tested.marks(), Listing::new());
+        let admitted = check_borrows(
+            self.scratch,
+            self.tested,
+            &mut marks,
+            &mut listing,
+            id,
+            elaborated,
+        )?;
+        Ok(begin_if_plain(
+            self.scope,
+            self.scratch,
+            self.tested,
+            id,
+            elaborated,
+            &admitted,
+            computes,
+            &mut out.lowered,
+        ))
+    }
+
+    #[cold]
+    fn begin_revealed(
+        &mut self,
+        id: ItemId,
+        elaborated: &mut Elaborated,
+        computes: bool,
+        out: &mut Output,
+    ) -> Result<Begun, Failure> {
+        reveal_bodies(self.scope, id, elaborated, &mut out.reads)?;
+        admit_and_begin(
+            self.scratch,
+            self.revealed.get(),
+            id,
+            elaborated,
+            computes,
+            out,
+        )
+    }
+
+    fn end_item(
+        &mut self,
+        found: Found<'a>,
+        mut out: Output,
+        elaborated: Box<Elaborated>,
+        outcome: Result<(), Failure>,
+    ) -> Step<'a> {
+        let (items, item) = (self.scope.definitions.items(), found.item());
+        if let Err(failure) = &outcome
+            && let Some(promoting) = next_promotion(self.scratch, item, failure)
+        {
+            return self.promote(&found, out, promoting);
+        }
+
+        // Another crate's static may point to a closure that a constant or a `const fn` makes.
+        let is_shared = matches!(
+            kind_of(items, item),
+            Kind::AsyncFunctions | Kind::Declarations
+        );
+        let (local, scratch) = (elaborated.items(), &mut self.scratch.lower);
+        if is_shared && self.scope.revealed.is_some() {
+            out.end_item(self.revealed.get(), local, item.id(), true, scratch);
+        } else {
+            out.end_item(self.tested, local, item.id(), is_shared, scratch);
+        }
+        self.scratch.elaborate.recycle(Box::into_inner(elaborated));
+        ended(&found.member, out, outcome)
+    }
+
+    fn start_number(&mut self, file: Arc<ParsedFile>, number: Number) -> Step<'a> {
+        let mut out = Gathering::new(0, true);
+        out.reads = Some(vec![number.id]);
+        self.check_number(file, number, out, Arguments::new())
+    }
+
+    fn check_number(
+        &mut self,
+        file: Arc<ParsedFile>,
+        number: Number,
+        mut out: Output,
+        mut arguments: Arguments,
+    ) -> Step<'a> {
+        let progress = check_whole(
+            self.scope,
+            self.scratch,
+            self.tested,
+            &file,
+            None,
+            number.id,
+            Text::Number(number),
+            &mut arguments,
+            &mut out.reads,
+        );
+        let needed = match progress {
+            Ok(Progress::Needs(needed)) => needed,
+            Ok(Progress::Checked(it)) => return self.lower_number(number, out, Ok(it)),
+            Err(failure) => return self.lower_number(number, out, Err(failure)),
+        };
+
+        let task = Task::Number(file.clone(), needed.number);
+        let frame = Frame::ArgumentInNumber(file, number, out, arguments, needed);
+        Step::Call(task, frame)
+    }
+
+    fn resume_number(
+        &mut self,
+        file: Arc<ParsedFile>,
+        number: Number,
+        out: Output,
+        mut arguments: Arguments,
+        needed: Needed,
+        computed: Output,
+    ) -> Step<'a> {
+        match arguments.add(needed, computed) {
+            Ok(()) => self.check_number(file, number, out, arguments),
+            Err(failure) => self.lower_number(number, out, Err(failure)),
+        }
+    }
+
+    fn lower_number(
+        &mut self,
+        number: Number,
+        mut out: Output,
+        checked: Result<Box<Elaborated>, Failure>,
+    ) -> Step<'a> {
+        if let Some(reads) = &mut out.reads {
+            self.scratch.evaluation_reads.append(reads);
+        }
+        let elaborated = match checked {
+            Ok(elaborated) => elaborated,
+            Err(failure) => return failed(out, failure),
+        };
+        self.lower_value(number.id, number.span, elaborated, true, out)
+    }
+
+    fn start_constant(&mut self, id: ItemId, elaborated: Box<Elaborated>) -> Step<'a> {
+        self.lower_value(
+            id,
+            Span::new(0, 0),
+            elaborated,
+            false,
+            Gathering::new(0, false),
+        )
+    }
+
+    fn lower_value(
+        &mut self,
+        id: ItemId,
+        span: Span,
+        mut elaborated: Box<Elaborated>,
+        is_number: bool,
+        mut out: Output,
+    ) -> Step<'a> {
+        match self.begin_value(id, &mut elaborated, is_number, &mut out) {
+            Ok(begun) => self.lower_bodies(Purpose::Value(id, span), elaborated, begun, out),
+            Err(failure) => failed(out, failure),
+        }
+    }
+
+    fn lower_bodies(
+        &mut self,
+        purpose: Purpose<'a>,
+        elaborated: Box<Elaborated>,
+        begun: Begun,
+        out: Output,
+    ) -> Step<'a> {
+        let run = match begun {
+            Ok(run) if run.is_done() => return self.end_bodies(purpose, elaborated, out, Ok(())),
+            Ok(run) => run,
+            Err(error) => return self.end_bodies(purpose, elaborated, out, Err(error)),
+        };
+
+        let lowering = Lowering {
+            purpose,
+            elaborated,
+            run,
+            out,
+        };
+        self.compute_statics(lowering)
+    }
+
+    fn compute_statics(&mut self, mut lowering: Lowering<'a>) -> Step<'a> {
+        let (scope, run, out) = (self.scope, &mut lowering.run, &mut lowering.out.lowered);
+        let outcome = if scope.revealed.is_some() && !run.is_done() {
+            run.go_on(scope, self.scratch, self.revealed.get(), self.loaded, out)
+        } else {
+            run.go_on(scope, self.scratch, self.tested, self.loaded, out)
+        };
+        let site = match outcome {
+            Ok(Some(site)) => site,
+            Ok(None) => return self.end_lowering(lowering, Ok(())),
+            Err(error) => return self.end_lowering(lowering, Err(error)),
+        };
+
+        let frame = Frame::LoadedItem(Box::new(lowering), site.member.id);
+        Step::Call(
+            Task::Item(site.member.clone(), Gathering::new(1, true)),
+            frame,
+        )
+    }
+
+    fn resume_run(&mut self, mut lowering: Lowering<'a>, id: ItemId, out: Output) -> Step<'a> {
+        match lowering.run.end_loading(self.scratch, self.loaded, id, out) {
+            Ok(()) => self.compute_statics(lowering),
+            Err(error) => self.end_lowering(lowering, Err(error)),
+        }
+    }
+
+    fn end_lowering(&mut self, lowering: Lowering<'a>, outcome: Result<(), Error>) -> Step<'a> {
+        let Lowering {
+            purpose,
+            elaborated,
+            out,
+            ..
+        } = lowering;
+        self.end_bodies(purpose, elaborated, out, outcome)
+    }
+
+    fn end_bodies(
+        &mut self,
+        purpose: Purpose<'a>,
+        elaborated: Box<Elaborated>,
+        mut out: Output,
+        outcome: Result<(), Error>,
+    ) -> Step<'a> {
+        let found = match purpose {
+            Purpose::Item(found) => found,
+            Purpose::Value(id, span) => {
+                out.valued = Some(elaborated);
+                return computed(id, span, out, outcome);
+            }
+        };
+
+        let id = found.id();
+        let outcome = outcome.map_err(|error| Failure::at_item(id, error));
+        self.end_item(found, out, elaborated, outcome)
+    }
+}
+
+/// For bodies that have been revealed.
+fn admit_and_begin(
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    id: ItemId,
+    elaborated: &Elaborated,
+    computes: bool,
+    out: &mut Output,
+) -> Result<Begun, Failure> {
+    lower_exported(scratch, tested, elaborated.exported(), out)?;
+
+    let (mut marks, mut listing) = (tested.marks(), Listing::new());
+    let admitted = match admit(tested, &mut marks, &mut listing, elaborated) {
+        Ok(it) => it,
+        Err(error) => return Err(Failure::at_item(id, error)),
+    };
+    Ok(begin(
+        scratch,
+        tested,
+        id,
+        elaborated,
+        &admitted,
+        computes,
+        &mut out.lowered,
+    ))
+}
+
+fn lower_exported(
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    exported: &[Item],
+    out: &mut Output,
+) -> Result<(), Failure> {
+    for item in exported {
+        lower_declaration(scratch, tested, item, None, &mut out.lowered)?;
+    }
+    Ok(())
+}
+
+pub(super) fn begin_if_plain(
+    scope: &Scope,
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    id: ItemId,
+    elaborated: &Elaborated,
+    admitted: &Admission<'_>,
+    computes: bool,
+    out: &mut Lowered,
+) -> Option<Begun> {
+    if needs_revealing(scope, elaborated) {
+        return None;
+    }
+    Some(begin(scratch, tested, id, elaborated, admitted, computes, out))
+}
+
+/// An item that failed after it was partly lowered may have left some.
+fn is_empty(lowered: &Lowered) -> bool {
+    lowered.functions().is_empty()
+        && lowered.declarations().is_empty()
+        && lowered.generic_calls().is_empty()
+}
+
+fn begin(
+    scratch: &mut Scratch,
+    tested: &mut Tested<'_>,
+    id: ItemId,
+    elaborated: &Elaborated,
+    admitted: &Admission<'_>,
+    computes: bool,
+    out: &mut Lowered,
+) -> Begun {
+    let own = static_of(tested.items(), elaborated, computes);
+    let promoted = promoted_ids(elaborated.items());
+    let first = out.declarations().len();
+    let first_function = out.functions().len();
+    lower_code(
+        tested,
+        &mut scratch.lower,
+        elaborated,
+        admitted,
+        &promoted,
+        own.is_some(),
+        out,
+    )?;
+
+    let in_const_blocks = elaborated.in_const_blocks();
+    let statics = lower_statics(scratch, admitted, &promoted, in_const_blocks, own)?;
+    Ok(Run::new(id, statics, first, first_function))
+}
+
+fn end_expansion<'a>(
+    body: Arc<ExpandedBody>,
+    id: ItemId,
+    first: usize,
+    mut out: Output,
+) -> Step<'a> {
+    out.note_expansion(id, &body);
+    Step::Done(note_body(out, first, &body))
+}
+
+fn ended<'a>(member: &Member, out: Output, outcome: Result<(), Failure>) -> Step<'a> {
+    if let Err(failure) = outcome {
+        return failed(out, failure.counted_from(member.span.start()));
+    }
+    Step::Done(out)
+}
+
+fn computed<'a>(id: ItemId, span: Span, out: Output, outcome: Result<(), Error>) -> Step<'a> {
+    if let Err(error) = outcome {
+        return failed(out, Failure::new(id, span, error));
+    }
+    Step::Done(out)
+}
+
+fn failed<'a>(mut out: Output, failure: Failure) -> Step<'a> {
+    out.failures.push(failure);
+    Step::Done(out)
+}
+
+fn check_expanded<'a>(member: Member, origins: expansion::Origins, out: Output) -> Step<'a> {
+    let frame = Frame::ExpandedItem(
+        ExpandedBody::new(&member, origins),
+        member.id,
+        out.failures.len(),
+    );
+    Step::Call(Task::Item(member, out), frame)
+}

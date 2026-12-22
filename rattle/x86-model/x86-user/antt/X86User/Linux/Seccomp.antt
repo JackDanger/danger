@@ -1,0 +1,239 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Filters that a process puts on its own calls, and what happens in place of a refused call.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqList, eqNat, eqOption, false, min, modNat,
+  mulNat, none, some, subNat, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌-◌, ◌/◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Regs.{UserRegs}
+use X86.State.Regs.Gpr.{rax}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Bpf.{
+  AUDIT_ARCH_X86_64, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
+  SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRAP,
+}
+use X86User.Abi.Commands.{
+  SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER,
+  SECCOMP_SET_MODE_STRICT,
+}
+use X86User.Abi.Errno.{ERESTARTNOHAND, ERESTARTSYS, MAX_ERRNO}
+use X86User.Abi.Flags.{has}
+use X86User.Abi.Signal.{SA_IMMUTABLE, SIGKILL, SIGSYS, SIG_DFL, SYS_SECCOMP}
+use X86User.Abi.Sysno
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.Bpf.{runBpf}
+use X86User.Linux.Descriptors.{onReply}
+use X86User.Linux.Exit.{exitGroup, exitThread}
+use X86User.Linux.External.Marshal.{expose, external}
+use X86User.Linux.Interface.{Chance, ExitStatus}
+use X86User.Linux.Monad.{
+  M, chance, demand, errnoOf, isErrno, modifyState, negErrno, ofWord, pinRead, toWord, u64At,
+  unmodelled, void, when,
+}
+use X86User.Linux.Return.{asksToRepeat, deliverSignal, looksForSignals, syscallReturn}
+use X86User.Linux.Rseq.{refreshRseq}
+use X86User.Linux.Signal.Pending.{State-forking, dumpsCore, forceInfo, setSigpending}
+use X86User.Linux.State
+use X86User.Linux.State.{
+  KernelTask, SeccompAction, SeccompFilter, State, ThreadGroup-dying, eqSeccompAction,
+}
+use X86User.Linux.State.SeccompAction.{errno, killProcess, killThread, other, trap}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{admitIf, get, getModifyState}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{◌>>=◌, ◌>>◌}
+
+-- ## Running a filter
+
+-- The input of a filter, by offset: the number of the call, the architecture, the address of the
+-- call, which the model does not know, and the arguments.
+unfoldable pub seccompData : (number : Nat) (args : List U64) (offset : Nat) → Option (Bits 32)
+seccompData number args offset =
+    if offset == 0 then some (Bits.ofNat 32 number)
+    else if offset == 4 then some AUDIT_ARCH_X86_64
+    else if offset <ᵇ 16 then none
+    else some (Bits.slice (List.getD args (offset / 8 - 2) (0 # 64)) (8 * (offset % 8)) 32)
+
+-- The action is in the upper half, and its data in the lower. Errors are capped.
+unfoldable pub SeccompAction-decode : (v : Bits 32) → Option SeccompAction
+SeccompAction-decode v =
+    let code = Bits.field v 0 16 in
+    let error = errno (min code MAX_ERRNO) in
+    Option.getD
+      (List.lookup (Bits.toNat v - code) [
+        (SECCOMP_RET_ALLOW, none),
+        (SECCOMP_RET_LOG, none),
+        (SECCOMP_RET_ERRNO, some error),
+        (SECCOMP_RET_TRAP, some (trap (Bits.slice v 0 16))),
+        (SECCOMP_RET_KILL_THREAD, some (killThread SIGSYS)),
+        (SECCOMP_RET_KILL_PROCESS, some killProcess),
+      ])
+      (some other)
+
+unfoldable pub SeccompFilter-ofProgram : (program : List U64) → SeccompFilter
+SeccompFilter-ofProgram program = λ number args.
+    elim (runBpf (seccompData number args)
+      (record { a = 0 # 32; x = 0 # 32; scratch = []; skip = 0 }) program) [
+        | none ↦ some other
+        | some v ↦ SeccompAction-decode v
+      ]
+
+-- Strict mode allows four calls and kills the thread at any other.
+unfoldable pub SeccompFilter-strict : SeccompFilter
+SeccompFilter-strict = λ number _.
+    if Sysno.among [ Sysno.read, Sysno.write, Sysno.exit, Sysno.rt_sigreturn ] number
+    then none
+    else some (killThread SIGKILL)
+
+-- ## Adding a filter
+
+-- Linux's order, with what the model leaves out on top.
+unfoldable pub severity : Option SeccompAction → Nat
+severity none = 0
+severity (some (errno _)) = 1
+severity (some (trap _)) = 2
+severity (some (killThread _)) = 3
+severity (some killProcess) = 4
+severity (some other) = 5
+
+-- The harshest answer counts, and the newest among equals. No filter sees `Sysno.probes`.
+unfoldable pub SeccompFilter-over : (new old : SeccompFilter) → SeccompFilter
+SeccompFilter-over new old = λ number args.
+    let newer = new number args in
+    let older = old number args in
+    if severity newer <ᵇ severity older || List.contains Sysno.probes number then older else newer
+
+-- Nothing is claimed where they differ.
+unfoldable pub SeccompFilter-agreed : (one two : SeccompFilter) → SeccompFilter
+SeccompFilter-agreed one two =
+    λ number args. if one number args == two number args then one number args else some other
+
+-- No other thread has a filter that thread `i` lacks.
+unfoldable pub State-canShareFilter : (x : State) (i : Nat) → Bool
+State-canShareFilter x i =
+    ThreadGroup-dying x.group
+    || List.all x.tasks
+        λ (t : KernelTask). List.isPrefixOf t.filterAdders (State.task x i).filterAdders
+
+-- Threads may have the old filter or the new one.
+unfoldable pub beginFilter : (i : Nat) (new : SeccompFilter) (shared : Bool) (x : State) → State
+beginFilter i new shared x =
+    let after = SeccompFilter-over new (State.task x i).seccomp in
+    expose i (record x {
+      tasks =
+          List.map
+            (λ (t : KernelTask).
+              if shared then record t { seccomp = SeccompFilter-agreed after t.seccomp } else t)
+            x.tasks;
+      addingFilter = (i, shared) ∷ x.addingFilter;
+    })
+
+-- What a thread has after a call that began in `old`.
+unfoldable pub endFilter :
+    (i : Nat) (new : SeccompFilter) (added : Bool) (old : State) (t : KernelTask) → KernelTask
+endFilter i new added old t =
+    let caller = State.task old i in
+    let same =
+      Option.getD (List.find? (λ (y : KernelTask). y.filterAdders == t.filterAdders) old.tasks) t in
+    if added
+    then record t {
+      seccomp = SeccompFilter-over new caller.seccomp;
+      filterAdders = caller.filterAdders ++ [ i ];
+    }
+    else record t { seccomp = same.seccomp }
+
+-- A filter that is `shared` goes to all threads with those of the caller. What it changes is
+-- undefined until all have it, and for good in a dying process. It must not overlap another
+-- addition, nor begin during a `fork`, as Linux copies filters later than pages.
+unfoldable pub addFilter : (i : Nat) (new : SeccompFilter) (shared : Bool) (world : M U64) → M U64
+addFilter i new shared world = do
+  x ← getModifyState (beginFilter i new shared)
+  demand (List.all x.addingFilter (λ y. ! shared && ! y.1) && ! (shared && State-forking x))
+  result ← toWord (
+      KernelProg.interpret
+        (onReply
+          λ a y. admitIf (λ r. r != 0 # 64 || ! shared || State-canShareFilter y i) a.result y)
+        world)
+  let done : KernelTask → KernelTask =
+      λ t. if shared || t.thread == i then endFilter i new (result == 0 # 64) x t else t
+  modifyState λ y. if ThreadGroup-dying y.group then y else record y {
+    tasks = List.map done y.tasks;
+    addingFilter = List.filter (λ z. z.0 != i) y.addingFilter;
+  }
+  ofWord result
+
+-- A 16-byte header has the number of instructions and their address. The world checks them. No
+-- row has the flag for a listener. What strict mode does to RDTSC is left to the claim (L20).
+unfoldable pub seccomp : (i op : Nat) (flags a : U64) → M U64
+seccomp i op flags a = do
+  let world : List U64 → M U64 = λ more. external i Sysno.seccomp (Bits.ofNat 64 op ∷ flags ∷ more)
+  if op == SECCOMP_SET_MODE_FILTER && a != 0 # 64
+      then do
+        header ← pinRead a 16
+        let count = Bits.field (u64At header 0) 0 16
+        bytes ← pinRead (u64At header 8) (8 * count)
+        let word : Nat → U64 = λ k. u64At (List.take 8 (List.drop (8 * k) bytes)) 0
+        addFilter i (SeccompFilter-ofProgram (List.map word (List.range count)))
+            (has flags (Bits.ofNat 64 SECCOMP_FILTER_FLAG_TSYNC))
+            (world [ u64At header 8, Bits.ofNat 64 count ])
+      else if op == SECCOMP_SET_MODE_STRICT && flags == 0 # 64
+      then addFilter i SeccompFilter-strict false (world [ a ])
+      else world [ a ]
+
+unfoldable pub prctlSeccomp : (i : Nat) (mode a : U64) → M U64
+prctlSeccomp i mode a =
+    if Bits.toNat mode == SECCOMP_MODE_STRICT
+    then seccomp i SECCOMP_SET_MODE_STRICT (0 # 64) (0 # 64)
+    else do
+      demand (Bits.toNat mode == SECCOMP_MODE_FILTER)
+      seccomp i SECCOMP_SET_MODE_FILTER (0 # 64) a
+
+-- ## Refused calls
+
+-- The details are the address after the call, its number and the architecture.
+unfoldable pub forceSigsys : (i : Nat) (u : UserRegs) (code : Bits 16) → State → State
+forceSigsys i u code =
+    forceInfo i SIGSYS SYS_SECCOMP
+      (Bits.zext 256 (AUDIT_ARCH_X86_64 +++ Bits.slice (Table.get u.gpr rax) 0 32 +++ u.rip))
+      (some (Bits.zext 32 code, 0 # 32))
+
+-- The default action is fixed for good.
+unfoldable pub killBySigsys : (i : Nat) (u : UserRegs) → M UserRegs
+killBySigsys i u = do
+  demand (! isErrno (Table.get u.gpr rax) || errnoOf (Table.get u.gpr rax) <ᵇ ERESTARTSYS)
+  modifyState λ x. forceSigsys i u (0 # 16) (record x {
+    actions =
+        Table.set x.actions SIGSYS
+          (record { handler = SIG_DFL; flags = SA_IMMUTABLE; restorer = 0 # 64; mask = 0 # 64 });
+  })
+  void (deliverSignal i u)
+  exitGroup i (ExitStatus.killed SIGSYS)
+
+-- An error that `asksToRepeat` does so if Linux looks for signals. A handler finds the registers
+-- as they were at the call. Killing the only thread by SIGSYS acts as `killProcess`, unless Linux
+-- still counts a thread that is ending.
+unfoldable pub refuseSyscall : (i : Nat) (u : UserRegs) → SeccompAction → M UserRegs
+refuseSyscall i u (errno code) = do
+  demand (code ≤ᵇ ERESTARTNOHAND)
+  when (asksToRepeat code) do
+    demand (! Bits.bit (Table.get u.gpr rax) 31)
+    refreshRseq i (← get)
+    when (← looksForSignals i) (modifyState (setSigpending i))
+  syscallReturn i u (negErrno code)
+refuseSyscall i u (trap code) = do
+  demand (! isErrno (Table.get u.gpr rax))
+  modifyState (forceSigsys i u code)
+  deliverSignal i u
+refuseSyscall i u (killThread signo) = do
+  let last = List.length (← get).tasks == 1 && dumpsCore signo
+  if ! (← chance Chance.zombieFound) && last
+      then killBySigsys i u
+      else exitThread i (ExitStatus.killed signo)
+refuseSyscall i u killProcess = killBySigsys i u
+refuseSyscall i u other = unmodelled

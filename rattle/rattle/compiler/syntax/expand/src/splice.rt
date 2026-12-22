@@ -1,0 +1,800 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Replaces the calls in an item, and then those in what they write.
+
+mod appending;
+mod eager;
+mod marks;
+mod placing;
+mod statements;
+
+ghost { from Rattle.expansion.specs.Arguments use AreRead };
+ghost { from Rattle.syntax.specs.Input use KeepsToken, has_token };
+ghost { from Rattle.syntax.specs.Parsing use HasItem };
+ghost { from Rattle.syntax.specs.Views use file_in };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::arguments::Arguments;
+use crate::built_in::BuiltIn;
+use crate::contracts::{Binding, Written, has_item, is_source};
+use crate::matcher::match_rule;
+use crate::trace::Traces;
+use crate::transcribe::Transcriber;
+use crate::writers::{add_defined, declared_files};
+use crate::{Conditions, Error, Fuel, Macro, docs};
+use appending::{Expansion, InnerCall};
+use base::{ItemId, Name, Span};
+pub(crate) use eager::text_of;
+use limits::EffortConfig;
+use marks::{has_contract, is_partial_call};
+use std::collections::{HashMap, HashSet};
+use syntax::{
+    Bracket, Call, Fragment, Input, Kind, Nonterminal, Origin, ParsedFile, Path, Token, TokenBuf,
+    TokenKind, Trace,
+};
+
+pub type Macros = HashMap<ItemId, Macro>;
+
+/// Which macro a path names.
+pub trait Scope<'m> {
+    /// Later paths are of this call, or of those that it writes.
+    fn move_to(&mut self, call: Span);
+
+    fn find(&mut self, path: Vec<(Name, Origin)>) -> Option<&'m Macro>;
+
+    /// The names of the macros that a `mod name;` would bring into scope, with a `#[macro_use]` or without.
+    fn macros_from(&self, name: &str, is_marked: bool) -> Vec<String>;
+
+    fn conditions(&self) -> Conditions<'m>;
+
+    fn answer(&self, question: &Question) -> Result<String, Error>;
+}
+
+/// What a built-in macro asks about the call in the source that led to it.
+#[derive(Drop)]
+pub enum Question {
+    /// With the innermost call in the item that led to it. That counts from the item's start.
+    Line(Span),
+    /// The same, for `column!`.
+    Column(Span),
+    File,
+    Module,
+    /// The text of a file, by its path from the call's folder.
+    Text(String),
+    /// The bytes of a file, as the body of a byte string, by its path from the call's folder.
+    Bytes(String),
+}
+
+/// A path as [`Scope::find`] takes it.
+pub fn names_in(path: Path<'_>) -> Vec<(Name, Origin)> {
+    let (segments, mut names) = (path.segments(), Vec::new());
+    for index in 0..segments.len() {
+        let name = segments.element(index).name();
+        names.push((Name::new(name.as_str()), name.origin()));
+    }
+    names
+}
+
+/// A rooted name alone is called as if it followed a `$crate`.
+fn called_path(path: Path<'_>) -> Vec<(Name, Origin)> {
+    let mut names = names_in(path);
+    if names.len() == 1
+        && let Origin::Rooted(_, root) = names[0].1
+    {
+        names.insert(0, (Name::new("crate"), Origin::Crate(root)));
+    }
+    names
+}
+
+/// Where the parts of an expanded item came from. Both sides count from the item's start.
+#[derive(Clone, Drop)]
+pub struct Origins {
+    /// Each call, and where its expansion starts and ends. They are in order.
+    calls: Vec<(Span, u32, u32)>,
+    macros: Vec<(Name, Span)>,
+    bindings: Vec<Binding>,
+    traces: Traces,
+}
+
+impl Origins {
+    /// For a copy of the text from this offset on.
+    pub fn after(offset: u32) -> Self {
+        Origins {
+            calls: vec![(Span::new(0, offset), 0, 0)],
+            macros: Vec::new(),
+            bindings: Vec::new(),
+            traces: Traces::new(0),
+        }
+    }
+
+    /// Each macro that the item's own text calls, even in another's arguments, and what it wrote. A call
+    /// comes before any that it is inside.
+    pub fn macros(&self) -> &[(Name, Span)] {
+        &self.macros
+    }
+
+    /// What each `$name` stands for, in the antt text that the macros wrote.
+    pub fn bindings(&self) -> &[Binding] {
+        &self.bindings
+    }
+}
+
+/// Expands one item. Its result depends only on the item and on the macros that it finds, unless it
+/// reaches a limit.
+#[derive(Drop)]
+pub struct Expander {
+    /// Marks need only differ within an item, since no variable outlives one.
+    last_mark: u32,
+    /// A derive's input stays in the crate, so a mark such as `#[total]` on it isn't lost.
+    is_deriving: bool,
+    fuel: Fuel,
+    max_depth: usize,
+    /// For [`Origins::macros`].
+    called: Vec<(Name, Span)>,
+    bindings: Vec<Binding>,
+    /// Whether whoever wrote the next call may write contracts.
+    is_caller_local: bool,
+    /// The item's own calls so far, as [`Origins`] has them.
+    replaced: Vec<(Span, u32, u32)>,
+    /// The crate's items are all known by the time that a body is checked.
+    is_late: bool,
+    /// The macros that it has written, or whose files it has declared. The scope doesn't know those yet,
+    /// so their calls wait.
+    defined: HashSet<String>,
+    has_left_call: bool,
+    has_used_local: bool,
+    traces: Traces,
+    /// The trace of the last call that was begun.
+    latest: Trace,
+}
+
+impl Expander {
+    /// Replaces the calls in `item`, which starts at `origin` in the text that they are from. A call
+    /// whose macro isn't found stays as it is. If they are a body's, `header` is what precedes that.
+    pub fn item<'m, S: Scope<'m>>(
+        scope: &mut S,
+        item: Input<'_>,
+        header: TokenBuf,
+        origin: u32,
+        calls: &[Call<'_>],
+        limits: &EffortConfig,
+    ) -> Result<(ParsedFile, Origins), (Span, Error)>
+        ensures { has_token header ≡ true → IfOk result λ it. HasItem (file_in it.0) }
+    {
+        let first = calls
+            .first()
+            .ok_or((Span::new(origin, 0), Error::UnknownMacro))?
+            .span;
+        if item.has_local_origin() {
+            return Err((first, Error::LocalAndWaiting));
+        }
+
+        let (mut expander, mut out) = (Expander::new(item, limits), header);
+        expander.is_late = !out.input().as_str().is_empty();
+        expander.splice(scope, origin, calls, &mut out)?;
+
+        if expander.replaced.is_empty() {
+            return Err((first, Error::UnknownMacro));
+        }
+        let origins = Origins {
+            calls: expander.replaced.clone(),
+            macros: expander.called.clone(),
+            bindings: expander.bindings.clone(),
+            traces: expander.traces.clone(),
+        };
+        Ok((at(first, parse(out))?, origins))
+    }
+
+    /// What the derive that `path` names adds next to a type.
+    pub fn derive<'m, S: Scope<'m>>(
+        scope: &mut S,
+        item: Input<'_>,
+        origin: u32,
+        path: Path<'_>,
+        limits: &EffortConfig,
+    ) -> Result<(ParsedFile, Origins), (Span, Error)> {
+        let span = path.span();
+        let derive = scope
+            .find(names_in(path))
+            .ok_or((span, Error::UnknownMacro))?;
+
+        let mut expander = Expander::new(item, limits);
+        expander.is_deriving = true;
+        expander.is_caller_local = is_source(item);
+
+        let call = expander.traces.for_span(counted_from(origin, span));
+        let input = at(
+            span,
+            crate::derive::input_of(item, derive.built_in().is_empty(), call),
+        )?;
+        let written = at(
+            span,
+            expander.apply_to(scope.conditions(), derive, true, input.input(), call),
+        )?;
+        expander.items(scope, written, origin, span)
+    }
+
+    /// What the macro with this name in the crate `library` adds next to the item at `span`. No other macro
+    /// can hide it.
+    pub fn beside<'m, S: Scope<'m>>(
+        scope: &mut S,
+        library: &str,
+        name: &str,
+        arguments: Input<'_>,
+        span: Span,
+        limits: &EffortConfig,
+    ) -> Result<(ParsedFile, Origins), (Span, Error)> {
+        let found = scope.find(vec![
+            (
+                Name::new(library),
+                Origin::Crate(base::ItemId::root(library))
+            ),
+            (Name::new(name), Origin::Source),
+        ]);
+
+        let called = found.ok_or((span, Error::UnknownMacro))?;
+        let mut expander = Expander::new(arguments, limits);
+        let written = at(
+            span,
+            expander.apply_to(scope.conditions(), called, false, arguments, 0),
+        )?;
+        expander.items(scope, written, span.start(), span)
+    }
+
+    fn items<'m, S: Scope<'m>>(
+        &mut self,
+        scope: &mut S,
+        written: Written,
+        origin: u32,
+        span: Span,
+    ) -> Result<(ParsedFile, Origins), (Span, Error)> {
+        let mut out = TokenBuf::new();
+        let setting = Setting {
+            position: Nonterminal::Items,
+            may_be_followed: false,
+            trace: 0,
+        };
+        at(span, self.finish(scope, setting, written, false, &mut out))?;
+
+        let calls = vec![(counted_from(origin, span), 0, u32::MAX)];
+        Ok((
+            at(span, parse(out))?,
+            Origins {
+                calls,
+                macros: Vec::new(),
+                bindings: self.bindings.clone(),
+                traces: Traces::new(0),
+            },
+        ))
+    }
+
+    fn new(item: Input<'_>, limits: &EffortConfig) -> Self {
+        Expander {
+            last_mark: item.last_mark(),
+            is_deriving: false,
+            called: Vec::new(),
+            bindings: Vec::new(),
+            is_caller_local: true,
+            replaced: Vec::new(),
+            is_late: false,
+            defined: HashSet::new(),
+            has_left_call: false,
+            has_used_local: false,
+            traces: Traces::new(item.as_str().len()),
+            latest: 0,
+            fuel: Fuel {
+                steps: limits.max_macro_steps,
+            },
+            max_depth: limits.max_macro_depth,
+        }
+    }
+
+    /// Appends the item with its calls replaced.
+    fn splice<'m, S: Scope<'m>>(
+        &mut self,
+        scope: &mut S,
+        origin: u32,
+        calls: &[Call<'_>],
+        out: &mut TokenBuf,
+    ) -> Result<(), (Span, Error)>
+        ensures { KeepsToken out.old out.new }
+    {
+        let (mut rest, mut unfinished) = (Input::source(""), None);
+        for call in calls {
+            out.append(call.before);
+            rest = call.after;
+            scope.move_to(call.span);
+            let path = called_path(call.path);
+            let name = path.last().map(|last| last.0.clone());
+
+            let span = counted_from(origin, call.span);
+            self.is_caller_local = is_source(call.written);
+            let (start, end) = match self.replace(scope, path, call, span, out) {
+                Ok(Some(extent)) => extent,
+                Ok(None) => {
+                    unfinished = unfinished.or(Some(call.span));
+                    out.append(call.written);
+                    continue;
+                }
+                Err(error) => return Err((self.latest_call(origin).unwrap_or(call.span), error)),
+            };
+            unfinished = unfinished.or(self.has_left_call.then_some(call.span));
+            self.replaced.push((span, start, end));
+            self.note_call(name, start, end);
+        }
+
+        out.append(rest);
+
+        // Expanding it again would move the offsets that local names hold.
+        match unfinished {
+            Some(span) if self.has_used_local && self.defined.is_empty() => Err((
+                span,
+                Error::UnknownMacro,
+            )),
+            Some(span) if self.has_used_local => Err((span, Error::LocalAndWaiting)),
+            _ => Ok(()),
+        }
+    }
+
+    fn find<'m, S: Scope<'m>>(
+        &mut self,
+        scope: &mut S,
+        path: Vec<(Name, Origin)>,
+    ) -> Option<&'m Macro> {
+        let has_to_wait = path.len() == 1 && self.defined.contains(path[0].0.as_str());
+        let found = if has_to_wait { None } else { scope.find(path) };
+        match found {
+            Some(it) => self.has_used_local |= it.defined_at.is_some(),
+            None => self.has_left_call = true,
+        }
+        found
+    }
+
+    /// Where an offset in the item is in the output, if no later call comes before it.
+    fn moved(&self, offset: u32) -> u32 {
+        for &(call, _, end) in self.replaced.iter().rev() {
+            if let Some(distance) = offset.checked_sub(call.start().saturating_add(call.len())) {
+                return end.saturating_add(distance);
+            }
+        }
+        offset
+    }
+
+    /// The innermost call in the item's text that led to the last one. The item starts at `origin`.
+    fn latest_call(&self, origin: u32) -> Option<Span> {
+        let span = self.traces.find_token(self.latest)?.in_item;
+        Some(Span::new(origin.saturating_add(span.start()), span.len()))
+    }
+
+    /// Appends what one of the item's calls stands for, and gives where that starts and ends. It gives
+    /// `None` if the call has to wait.
+    fn replace<'m, S: Scope<'m>>(
+        &mut self,
+        scope: &mut S,
+        path: Vec<(Name, Origin)>,
+        call: &Call<'_>,
+        span: Span,
+        out: &mut TokenBuf,
+    ) -> Result<Option<(u32, u32)>, Error>
+        ensures { KeepsToken out.old out.new }
+    {
+        let Some(called) = self.find(scope, path) else {
+            return Ok(None);
+        };
+        let setting = Setting::of(call, self.traces.for_span(span));
+        self.latest = setting.trace;
+
+        let offset = call
+            .arguments
+            .start_in(call.written)
+            .saturating_add(span.start() as usize);
+        let documented = docs::in_arguments(call.arguments, offset)?;
+        let arguments = Arguments::in_item(call.arguments, offset, documented.as_ref())?;
+        let Some(written) = self.call_or_wait(scope, called, arguments, setting.trace)? else {
+            return Ok(None);
+        };
+
+        let start = end_of(out)?;
+        let is_partial = is_partial_call(called, setting.position, call.arguments)?;
+        self.finish(scope, setting, written, is_partial, out)?;
+
+        // The prover gives each line of an expansion one line of the source, and a call may have several.
+        out.append(Input::source("\n"));
+        Ok(Some((start, end_of(out)?)))
+    }
+
+    fn note_call(&mut self, name: Option<Name>, start: u32, end: u32) {
+        if let Some(name) = name {
+            self.called
+                .push((name, Span::new(start, end.saturating_sub(start))));
+        }
+    }
+
+    /// Checks what a macro wrote, and appends it with its calls replaced, and theirs in turn.
+    fn finish<'m, S: Scope<'m>>(
+        &mut self,
+        scope: &mut S,
+        setting: Setting,
+        written: Written,
+        is_partial: bool,
+        out: &mut TokenBuf,
+    ) -> Result<(), Error>
+        ensures { KeepsToken out.old out.new }
+    {
+        let (conditions, room) = (scope.conditions(), self.max_depth);
+        let mut current = Expansion::start(
+            conditions,
+            setting,
+            written,
+            is_partial,
+            room,
+            self.is_late,
+            &mut self.traces,
+            out,
+        )?;
+        let mut paused: Vec<(Expansion, Replacing)> = Vec::new();
+        loop {
+            if let Some(call) = current.next_call() {
+                let room = self.max_depth.saturating_sub(paused.len() + 1);
+                current.pass(call.before.input(), out, &mut self.bindings)?;
+                current.skip(call.itself.input());
+                if current.setting.position == Nonterminal::Items {
+                    self.note_files(scope, call.before.input());
+                }
+                self.is_caller_local = current.written.may_have_contracts;
+                if let Some((inner, replacing)) = self.enter(scope, call, room, out)? {
+                    paused.push((std::mem::replace(&mut current, inner), replacing));
+                }
+                continue;
+            }
+
+            current.append_rest(out, &mut self.bindings)?;
+            let Some((outer, Replacing { name, start })) = paused.pop() else {
+                return Ok(());
+            };
+            self.note_call(name, start, end_of(out)?);
+            current = outer;
+        }
+    }
+
+    fn note_files<'m, S: Scope<'m>>(&mut self, scope: &S, items: Input<'_>) {
+        for (module, is_marked) in declared_files(items) {
+            for name in scope.macros_from(&module, is_marked) {
+                self.defined.insert(name);
+            }
+        }
+    }
+
+    /// Appends what comes before a call, and starts on what the call writes. If the call has to wait,
+    /// it appends that as it is.
+    fn enter<'m, S: Scope<'m>>(
+        &mut self,
+        scope: &mut S,
+        call: InnerCall,
+        room: usize,
+        out: &mut TokenBuf,
+    ) -> Result<Option<(Expansion, Replacing)>, Error>
+        ensures { KeepsToken out.old out.new }
+    {
+        let InnerCall {
+            setting,
+            path,
+            before,
+            itself,
+            arguments,
+        } = call;
+        let name = match path.last() {
+            Some((name, Origin::Source)) => Some(name.clone()),
+            _ => None,
+        };
+
+        out.append(before.input());
+        let mut outcome = None;
+        if let Some(found) = self.find(scope, path) {
+            self.latest = setting.trace;
+            let input = Arguments::new(arguments.input())?;
+            outcome = self.call_or_wait(scope, found, input, setting.trace)?;
+        }
+        let Some(written) = outcome else {
+            out.append(statements::waiting(setting.position, itself, arguments.input()).input());
+            return Ok(None);
+        };
+
+        let start = end_of(out)?;
+        Ok(Some((
+            Expansion::start(
+                scope.conditions(),
+                setting,
+                written,
+                false,
+                room,
+                self.is_late,
+                &mut self.traces,
+                out,
+            )?,
+            Replacing { name, start },
+        )))
+    }
+
+    /// `apply`, for tokens that aren't the item's own.
+    fn apply_to(
+        &mut self,
+        conditions: Conditions<'_>,
+        called: &Macro,
+        is_derive: bool,
+        input: Input<'_>,
+        call: Trace,
+    ) -> Result<Written, Error> {
+        let arguments = Arguments::new(input)?;
+        self.apply(conditions, called, is_derive, arguments, call)
+    }
+
+    /// What the first rule that matches writes.
+    fn apply(
+        &mut self,
+        conditions: Conditions<'_>,
+        called: &Macro,
+        is_derive: bool,
+        input: Arguments<'_>,
+        call: Trace,
+    ) -> Result<Written, Error>
+        requires { AreRead input }
+    {
+        let tokens = &called.tokens;
+        if !self.is_deriving && has_contract(&input.tokens, conditions.allows_any) {
+            return Err(Error::TakesContract);
+        }
+        let may_have_contracts = self.is_caller_local
+            && called.is_local
+            && !conditions.allows_any
+            && (self.is_deriving || !has_item(&input.tokens));
+
+        for rule in &called.rules {
+            if rule.is_derive == is_derive
+                && let Some(matched) = match_rule(called, rule, &input, &mut self.fuel)?
+            {
+                if let Some(built_in) = BuiltIn::of(tokens, rule.body, call) {
+                    self.last_mark = self.last_mark.checked_add(1).ok_or(Error::TooLarge)?;
+                    let written = built_in.write(
+                        rule,
+                        &matched,
+                        self.last_mark,
+                        conditions,
+                        &mut self.traces,
+                    )?;
+                    self.fuel.spend(written.weight())?;
+                    add_defined(written.input(), &mut self.defined);
+                    let mut written = Written::new(written, false);
+                    written.plain_form = built_in.plain_form(rule, &matched);
+                    return Ok(written);
+                }
+
+                let mut transcriber = Transcriber {
+                    tokens,
+                    texts: &called.texts,
+                    rule,
+                    marks: Vec::new(),
+                    last_mark: self.last_mark,
+                    defined_at: called.defined_at.map(|offset| self.moved(offset)),
+                    stamp: self
+                        .traces
+                        .stamp(called.home, tokens.at(rule.body.close).end, call),
+                    out: Written::new(TokenBuf::new(), may_have_contracts),
+                };
+                transcriber.write(&matched, &mut self.fuel, &mut self.traces)?;
+                self.fuel.spend(transcriber.out.tokens.weight())?;
+                self.last_mark = transcriber.last_mark;
+                add_defined(transcriber.out.input(), &mut self.defined);
+                return Ok(transcriber.out);
+            }
+        }
+        Err(Error::NoRuleMatches)
+    }
+}
+
+/// A call whose replacement is being appended.
+#[derive(Drop)]
+struct Replacing {
+    /// The macro's name, if it is from the item's own text.
+    name: Option<Name>,
+    /// Where the replacement starts in the output.
+    start: u32,
+}
+
+fn copy_of(input: Input<'_>) -> TokenBuf {
+    let mut copy = TokenBuf::new();
+    copy.append(input);
+    copy
+}
+
+/// What a call has to write, and what goes around that.
+#[derive(Clone, Copy)]
+struct Setting {
+    position: Nonterminal,
+    /// Whether another statement may come after it, with no `;` between them.
+    may_be_followed: bool,
+    /// It stands for the whole call.
+    trace: Trace,
+}
+
+impl Setting {
+    fn of(call: &Call<'_>, trace: Trace) -> Setting {
+        use TokenKind::{CloseBrace, CloseFragment, CloseParen, End, Semicolon};
+
+        let (position, has_braces) = (call.position, call.written.as_str().ends_with("}"));
+        let (position, may_be_followed) = match (position, call.after.kind_after(0)) {
+            (Nonterminal::Statements, CloseParen | CloseFragment) => {
+                (Nonterminal::Expression, false)
+            }
+            // A call that is a whole `$s:stmt` writes statements.
+            (Nonterminal::Statements, CloseBrace)
+                if !has_braces && !call.after.starts_with_unseen_end() => {
+                (Nonterminal::Expression, false)
+            }
+            (Nonterminal::Statements, next) => (
+                position,
+                !matches!(next, Semicolon | CloseBrace | End),
+            ),
+            _ => (position, false),
+        };
+        Setting {
+            position,
+            may_be_followed,
+            trace,
+        }
+    }
+
+    fn brackets(self, written: Input<'_>) -> Option<(Fragment, Bracket)> {
+        match self.position {
+            Nonterminal::Expression => Some((Fragment::Expr, Bracket::Expression)),
+            Nonterminal::Pattern if written.as_str().trim() != ".." => Some((
+                Fragment::Pat,
+                Bracket::Pattern,
+            )),
+            Nonterminal::Type => Some((Fragment::Ty, Bracket::Type)),
+            _ => None,
+        }
+    }
+}
+
+fn end_of(out: &TokenBuf) -> Result<u32, Error> {
+    u32::try_from(out.input().as_str().len())
+        .ok()
+        .ok_or(Error::TooLarge)
+}
+
+fn parse(tokens: TokenBuf) -> Result<ParsedFile, Error>
+    ensures { has_token tokens ≡ true → IfOk result λ it. HasItem (file_in it) }
+{
+    let tokens = rewrite_expanded_unions(tokens);
+    let file = syntax::parse_expansion(tokens).map_err(Error::Syntax)?;
+    match file.file().errors().first().copied() {
+        Some((_, error)) => Err(Error::Syntax(error)),
+        None => Ok(file),
+    }
+}
+
+pub(super) fn rewrite_expanded_unions(tokens: TokenBuf) -> TokenBuf {
+    if !tokens.input().as_str().contains("union") {
+        return tokens;
+    }
+    let Some(all) = tokens.input().tokens() else {
+        return tokens;
+    };
+    let mut out = TokenBuf::new();
+    let mut index = 0usize;
+    let mut vis_start: Option<usize> = None;
+    let mut in_vis_parens = false;
+    let mut emitted_up_to = 0usize;
+    let mut prev_plain = TokenKind::End;
+    let mut macro_depth: usize = 0;
+    while index < all.len() {
+        let token = &all[index].1;
+        let kind = token.kind();
+        if let Kind::Plain(plain) = kind {
+            if macro_depth == 0
+                && prev_plain == TokenKind::Bang
+                && matches!(plain, TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket)
+            {
+                macro_depth = 1;
+            } else if macro_depth > 0 {
+                if matches!(plain, TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket) {
+                    macro_depth = macro_depth.saturating_add(1);
+                } else if matches!(plain, TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket) {
+                    macro_depth = macro_depth.saturating_sub(1);
+                }
+            }
+        }
+        if macro_depth == 0
+            && kind == Kind::Plain(TokenKind::Identifier)
+            && token.spelling() == "union"
+            && let Some((_, next)) = next_plain_token(&all, index + 1)
+            && next.kind() == Kind::Plain(TokenKind::Identifier)
+        {
+            let mut at = vis_start.unwrap_or(index);
+            while at > emitted_up_to && matches!(all[at - 1].1.kind(), Kind::Open(_)) {
+                at -= 1;
+            }
+            for k in emitted_up_to..at {
+                push_token_spaced(&mut out, &all[k].1);
+            }
+            out.append(Input::source("#[union] "));
+            for k in at..index {
+                push_token_spaced(&mut out, &all[k].1);
+            }
+            if let Some(struct_tok) = Token::first("struct") {
+                let struct_tok = struct_tok
+                    .with(token.origin(), false)
+                    .with_trace(token.trace());
+                out.push(&struct_tok);
+                out.append(Input::source(" "));
+            } else {
+                push_token_spaced(&mut out, token);
+            }
+            emitted_up_to = index + 1;
+            vis_start = None;
+            in_vis_parens = false;
+            prev_plain = TokenKind::Struct;
+            index += 1;
+            continue;
+        }
+        match kind {
+            Kind::Open(_) | Kind::Close => {}
+            Kind::Plain(TokenKind::Pub) if macro_depth == 0 => {
+                vis_start = Some(index);
+                in_vis_parens = false;
+            }
+            Kind::Plain(TokenKind::OpenParen) if macro_depth == 0 && vis_start.is_some() && !in_vis_parens => {
+                in_vis_parens = true;
+            }
+            Kind::Plain(TokenKind::CloseParen) if macro_depth == 0 && in_vis_parens => {
+                in_vis_parens = false;
+            }
+            _ if in_vis_parens => {}
+            _ => vis_start = None,
+        }
+        if let Kind::Plain(plain) = kind {
+            prev_plain = plain;
+        }
+        index += 1;
+    }
+    if emitted_up_to == 0 {
+        return tokens;
+    }
+    for k in emitted_up_to..all.len() {
+        push_token_spaced(&mut out, &all[k].1);
+    }
+    out
+}
+
+fn push_token_spaced(out: &mut TokenBuf, token: &Token) {
+    out.push(token);
+    if !token.is_joint() {
+        out.append(Input::source(" "));
+    }
+}
+
+fn next_plain_token<'a>(all: &'a [(usize, Token)], mut index: usize) -> Option<&'a (usize, Token)> {
+    while index < all.len() {
+        if matches!(all[index].1.kind(), Kind::Plain(_)) {
+            return Some(&all[index]);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn counted_from(origin: u32, span: Span) -> Span {
+    Span::new(span.start().saturating_sub(origin), span.len())
+}
+
+fn at<T>(span: Span, outcome: Result<T, Error>) -> Result<T, (Span, Error)>
+    ensures { IfOk result λ value. outcome ≡ Ok value }
+{
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => Err((span, error)),
+    }
+}

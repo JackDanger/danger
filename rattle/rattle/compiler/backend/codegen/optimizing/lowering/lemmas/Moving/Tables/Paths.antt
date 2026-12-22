@@ -1,0 +1,420 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for a place's projections.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of, project
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Paths use
+    Leads, has_not_moved, leads_to_element, leads_to_field, leads_to_root
+from Rattle.o3_rules.specs.Lemmas.Values.Places use count_word, index_word, to_further
+from Rattle.o3_tracking.specs.Places use Found, IsWholeWord, Locates
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.to_mid.specs.Internal.Asking use AreMore
+from Rattle.to_mid.specs.Internal.Places use HasWord, HasWords
+from Rattle.to_mid.specs.Internal.Shared.Tables.Paths use Arrives, Follows, IsPath, Path
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use
+    FindsOffset, FindsType, IsMember, IsThere, Replies, Skips, declared
+from Rattle.to_mid.specs.Internal.Slots use word_for
+from Rattle.to_mid.specs.Internal.Temporaries use Gives, World, count, is_earlier
+from Rattle.to_mid.specs.Internal.Words use whole
+from Rattle.to_mid.specs.Lemmas.Moving.Branching use is_spared, reckons_less, word_is_kept
+from Rattle.to_mid.specs.Lemmas.Moving.Tables.Asking use
+    Keeps, replies_at_once, replies_by_computing, replies_less, replies_then, still_at,
+    still_covers, sum_of
+from Rattle.to_mid.specs.Lemmas.Values.Locals use is_word_for
+from Rattle.to_mid.types use builder-Builder as Builder, shared-place-Located as Located
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Lemmas.Values use size_of_layout
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, read
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleTables.Requests use FieldPath, along
+from native.Bool use ltb
+from native.List use length, take
+from native.Nat use mod-mul-mod
+from std.Bool use true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Places
+
+project-append : (place : Mir.Place) (done : List Projection) (last : Projection)
+    → project place (done ++ [ last ]) ≡ project (project place done) [ last ]
+project-append _ [] = λ _. refl
+project-append place (Projection.Unaligned ∷ rest) = project-append (Mir.unaligned place) rest
+project-append _ (_ ∷ rest) = project-append _ rest
+
+pub one_more : (done rest : List Projection) {left all : List Projection} {step last : Projection}
+    → done ++ left ≡ all
+    → left ≡ step ∷ rest
+    → step ≡ last
+    → (done ++ [ last ]) ++ rest ≡ all
+one_more done rest {last = last} is_all steps same =
+    append_assoc done [ last ] rest ∙ rw (← is_all, steps, same)
+
+any_word :
+    (word : ℕ) (value : Value) → IsWholeWord 0 value → IsWholeWord 1 value → IsWholeWord word value
+any_word _ (ptr _) first second = omega only (first, second)
+any_word _ (int _ _) first second = λ wide. omega only (first wide, second wide)
+any_word _ _ _ _ = tt
+
+mod _ (context : Context) (locals : Locals) where
+  pub outer_of : (place : Mir.Place) (last : Projection) (found : Found)
+      → Locates context locals (project place [ last ]) found
+      → (outer : Found) × Locates context locals place outer
+  outer_of _ Projection.Unaligned found locates = (found, locates)
+  outer_of _ (Projection.Field _ _) _ locates = (locates.0, locates.1)
+  outer_of _ (Projection.Element _) _ (outer, _, _, _, locates, _, _, _) = (outer, locates)
+  outer_of _ (Projection.Further _) _ (outer, _, _, locates, _, _, _, _) = (outer, locates)
+
+  pub outer_words : (regs : Regs) (place : Mir.Place) (last : Projection)
+      → HasWords context locals regs (project place [ last ])
+      → HasWords context locals regs place
+  outer_words _ _ Projection.Unaligned has = has
+  outer_words _ _ (Projection.Field _ _) has = has
+  outer_words _ _ (Projection.Element _) has = has.0
+  outer_words _ _ (Projection.Further _) has = has.0
+
+  mod _ {old new : Builder} {regs last : Regs} (kept : Keeps old new regs last)
+      (early : (local : ℕ) (value : Value) → locals local ≡ some value → local < count old) where
+    still_word : (source : Mir.Operand)
+        → HasWord context locals regs source
+        → HasWord context locals last source
+    still_word (Mir.copy local) has word value is_word found =
+        rw (is_word, kept.each local (inl (early local value found)) refl) (has _ value refl found)
+    still_word (Mir.constant _ bits) has word value is_word found =
+        by_test (ltb bits (2 ^ 64))
+          (λ small. rw (is_word (grind_qf only small)) (has _ value (λ _. refl) found))
+          λ large.
+            any_word _ value (has (Word.Imm 0) value (λ never. grind_qf only (never, large)) found)
+              (has (Word.Imm 1) value (λ never. grind_qf only (never, large)) found)
+
+-- The element is so many of its kind past the first.
+spread : (pointer before word index size result offset address distance target : ℕ)
+    → (pointer ≡ before) × (word ≡ index % 2 ^ 64)
+    → result ≡ (pointer + word * size % 2 ^ 64) % 2 ^ 64
+    → (before + offset) % 2 ^ 64 ≡ address % 2 ^ 64
+    → (target ≡ address + distance) × (distance ≡ index * size)
+    → (result + offset) % 2 ^ 64 ≡ target % 2 ^ 64
+spread _ _ _ index size _ _ _ _ _ (same, is_index) moved short place =
+    omega only (same, rw is_index at moved, short, place, mod-mul-mod index size (2 ^ 64))
+
+-- The same, for a count that may be negative.
+goes_on : (pointer before word count size own result offset address target : ℕ)
+    → (pointer ≡ before) × (word ≡ count) × (own ≡ size)
+    → result ≡ (pointer + word * own % 2 ^ 64) % 2 ^ 64
+    → (before + offset) % 2 ^ 64 ≡ address % 2 ^ 64
+    → (address % 2 ^ 64 + count * size % 2 ^ 64) % 2 ^ 64 ≡ target % 2 ^ 64
+    → (result + offset) % 2 ^ 64 ≡ target % 2 ^ 64
+goes_on _ _ _ _ _ _ _ _ _ _ (same, is_count, is_size) moved short place =
+    omega only (same, rw (is_count, is_size) at moved, short, place)
+
+-- ## The walk
+
+-- The pointer lacks the offset that the path's fields add up to.
+pub record IsShortOf (path : FieldPath) (moving : ℕ) (it : Path) (pointer : ℕ) : Type 0 where
+  pub offset : ℕ
+  pub leads : Leads (declared it.cache) it.whole path moving offset it.found.1
+  pub is_short : (pointer + offset) % 2 ^ 64 ≡ it.found.0.address % 2 ^ 64
+  pub is_word : pointer < 2 ^ 64
+
+abbrev pub Approaches : (old new : Builder)
+    → Located
+    → Slots
+    → List Projection
+    → FieldPath
+    → (moving : ℕ) (pointer : Word) → Type 0
+Approaches old new root slots projections path moving pointer =
+    Replies old new (IsPath old root slots projections)
+      λ it regs. IsShortOf path moving it (operand regs pointer)
+
+pub approaches_root : (builder : Builder) (root : Located) (slots : Slots)
+    → IsThere builder root
+    → Approaches builder builder root slots [] [] 0 root.pointer
+approaches_root builder root _ there = replies_at_once _ _ builder λ it _ _ _ path kept.
+    let (is_address, is_whole) = path.starts it.found path.locates in
+    let at = (still_at there (is_spared builder builder (omega only)) kept path.is_at).value in
+    record {
+      offset = 0;
+      leads = rw is_whole (leads_to_root (ap is_some at.is_laid_out.1.has_layout));
+      is_short = omega only (at.is_address, is_address);
+      is_word = omega only at.is_address;
+    }
+
+mod _ {old : Builder} {root : Located} {slots later : Slots} (more : AreMore slots later) where
+  fewer_slots : {projections : List Projection} {it : Path} {world : World} {regs : Regs}
+      → IsPath old root later projections it world regs
+      → IsPath old root slots projections it world regs
+  fewer_slots {it = it} path = record {
+    is_seen = path.is_seen;
+    covers = still_covers it.cache more path.covers;
+    are_early = path.are_early;
+    has_words = path.has_words;
+    is_at = path.is_at;
+    starts = path.starts;
+    locates = path.locates;
+  }
+
+  with_more :
+      {new : Builder} {projections : List Projection} {path : FieldPath} {moving : ℕ}
+      (pointer : Word)
+      → Approaches old new root slots projections path moving pointer
+      → Approaches old new root later projections path moving pointer
+  with_more _ approaches =
+      replies_less _ _ approaches λ it _ _ path. (it, fewer_slots path, λ _ _ short. short)
+
+mod _ {old : Builder} {root : Located} {slots : Slots} (done : List Projection)
+    (last : Projection) where
+  located : {it : Path} {world : World} {regs : Regs}
+      → IsPath old root slots (done ++ [ last ]) it world regs
+      → Locates it.cache.context it.locals (project (project it.start done) [ last ]) it.found
+  located {it} path =
+      subst (λ place. Locates it.cache.context it.locals place it.found)
+        (project-append it.start done last) path.locates
+
+  last_words : {it : Path} {world : World} {regs : Regs}
+      → IsPath old root slots (done ++ [ last ]) it world regs
+      → HasWords it.cache.context it.locals regs (project (project it.start done) [ last ])
+  last_words {it} {regs = regs} path =
+      subst (HasWords it.cache.context it.locals regs) (project-append it.start done last)
+        path.has_words
+
+  shorter : {it : Path} {world : World} {regs : Regs} (outer : Found)
+      → IsPath old root slots (done ++ [ last ]) it world regs
+      → Locates it.cache.context it.locals (project it.start done) outer
+      → IsPath old root slots done (record it { found = outer }) world regs
+  shorter {it} {regs = regs} _ path locates = record {
+    is_seen = path.is_seen;
+    covers = path.covers;
+    are_early = path.are_early;
+    has_words =
+        outer_words it.cache.context it.locals regs (project it.start done) last (last_words path);
+    is_at = path.is_at;
+    starts = path.starts;
+    locates = locates;
+  }
+
+  -- What the code so far finds, said of the longer place.
+  so_far : {new : Builder} {path : FieldPath} {moving : ℕ} (pointer : Word)
+      → Approaches old new root slots done path moving pointer
+      → Replies old new (IsPath old root slots (done ++ [ last ])) λ it regs. (outer : Found)
+          → Locates it.cache.context it.locals (project it.start done) outer
+          → IsShortOf path moving (record it { found = outer }) (operand regs pointer)
+  so_far _ approaches = reckons_less _ _ _ approaches λ _ _ (it, path).
+      let (outer, locates) =
+        outer_of it.cache.context it.locals (project it.start done) last it.found (located path) in
+      ((_, shorter outer path locates),
+        λ _ _ gave _ also other is_other. gave _ (shorter other also is_other))
+
+member_at :
+    {old new : Builder} {root : Located} {slots : Slots} {projections : List Projection} {it : Path}
+    {world : World} {regs now : Regs} (path : FieldPath) (offset : ℕ) (ty : Concrete)
+    → IsThere old root
+    → Keeps old new regs now
+    → IsPath old root slots projections it world regs
+    → along (declared it.cache) path it.whole ≡ some (offset, ty)
+    → IsMember root slots path
+        (record {
+          cache = it.cache;
+          address = it.address;
+          whole = it.whole;
+          offset = offset;
+          ty = ty;
+        })
+        world now
+member_at {old} _ _ _ there kept path found = record {
+  is_seen = path.is_seen;
+  is_at = still_at there (is_spared old old (omega only)) kept path.is_at;
+  covers = path.covers;
+  is_found = found;
+}
+
+mod _ {a b : Builder} {root : Located} {slots : Slots} {path : FieldPath} {moving : ℕ}
+    (pointer : Word) (done : List Projection)
+    (approaches : Approaches a b root slots done path moving pointer) where
+  pub approaches_unaligned :
+      Approaches a b root slots (done ++ [ Projection.Unaligned ]) path moving pointer
+  approaches_unaligned =
+      replies_less _ _ (so_far done Projection.Unaligned pointer approaches) λ it _ _ whole.
+        (it, whole, λ _ _ gave. gave it.found (located done Projection.Unaligned whole))
+
+  pub approaches_field : (variant index : ℕ)
+      → let longer = path ++ [ (variant, index) ] in
+        Approaches a b root slots
+          (done ++ [ Projection.Field variant index ])
+          longer
+          (length longer)
+          pointer
+  approaches_field variant index =
+      let last = Projection.Field variant index in
+      replies_less _ _ (so_far done last pointer approaches) λ it _ _ whole. (it, whole,
+        λ _ _ gave.
+          let (outer, locates, field) = located done last whole in
+          let short = gave outer locates in
+          record {
+            offset = short.offset + field.offset;
+            leads =
+                leads_to_field short.leads whole.is_seen.is_for_x86 variant index field.offset
+                  it.found.1 (rw whole.is_seen.is_declared field.is_at);
+            is_short =
+                omega only (short.is_short, ap (λ (own : Pointer). own.address) field.has_pointer);
+            is_word = short.is_word;
+          })
+
+  mod _ {c : Builder} {later : Slots} (result : Word) (more : AreMore slots later)
+      (there : IsThere a root) (exists : is_earlier (count b) pointer ≡ true) where
+    pub approaches_element : (index : Operand)
+        → Skips b c result root later (path ++ [ (0, 0) ]) pointer (word_for index)
+        → Approaches a c root later
+            (done ++ [ Projection.Element index ])
+            (path ++ [ (0, 0) ])
+            moving result
+    approaches_element index skips =
+        let last = Projection.Element index in
+        replies_then _ _ (so_far done last pointer (with_more more pointer approaches)) skips
+          λ it _ regs now whole kept gave.
+            let seen = whole.is_seen in
+            let (outer, number, element, total, locates, has_index, is_array, field) =
+              located done last whole in
+            let (value, is_read, is_number) =
+              bind_found (read it.cache.context it.locals (operand_of index)) _ has_index in
+            let short = gave outer locates in
+            let (leads, is_distance) =
+              leads_to_element short.leads seen.is_for_x86 element it.found.1 total number
+                field.offset is_array (rw seen.is_declared field.is_at) in
+            (_, member_at _ short.offset it.found.1 there kept whole leads.whole,
+              λ final again moved.
+                let words =
+                  still_word it.cache.context it.locals again
+                    (λ local own found.
+                      omega only (whole.are_early local own found, approaches.advances.registers))
+                    _
+                    (still_word it.cache.context it.locals kept whole.are_early _
+                      (last_words done last whole).1) in
+                let is_index =
+                  index_word it.cache.context (rw (← seen.is_declared) seen.is_for_x86) _ value
+                    number is_number (words (word_for index) value (is_word_for index) is_read) in
+                let same = word_is_kept pointer exists (is_spared b b (omega only)) again in
+                record {
+                  offset = short.offset;
+                  leads = leads;
+                  is_short =
+                      spread _ _ _ number _ _ short.offset outer.0.address field.offset _
+                        (same, is_index) moved short.is_short
+                        (ap (λ (own : Pointer). own.address) field.has_pointer, is_distance);
+                  is_word = omega only moved;
+                })
+
+    pub approaches_further : (steps : Operand)
+        → Skips b c result root later path pointer (word_for steps)
+        → Approaches a c root later (done ++ [ Projection.Further steps ]) path moving result
+    approaches_further steps skips =
+        let last = Projection.Further steps in
+        replies_then _ _ (so_far done last pointer (with_more more pointer approaches)) skips
+          λ it _ regs now whole kept gave.
+            let seen = whole.is_seen in
+            let is_for_x86 : it.cache.context.declarations.target ≡ x86_64 =
+              rw (← seen.is_declared) seen.is_for_x86 in
+            let (outer, number, layout, locates, has_count, has_layout, has_pointer, has_type) =
+              located done last whole in
+            let (value, is_read, is_number) =
+              bind_found (read it.cache.context it.locals (operand_of steps)) _ has_count in
+            let short = gave outer locates in
+            (_, member_at _ short.offset outer.1 there kept whole short.leads.whole,
+              λ final again moved.
+                let words =
+                  still_word it.cache.context it.locals again
+                    (λ local own found.
+                      omega only (whole.are_early local own found, approaches.advances.registers))
+                    _
+                    (still_word it.cache.context it.locals kept whole.are_early _
+                      (last_words done last whole).1) in
+                let is_count =
+                  count_word it.cache.context is_for_x86 _ value number is_number
+                    (words (word_for steps) value (is_word_for steps) is_read) in
+                let is_size : type_size (declared it.cache) outer.1 ≡ layout.size =
+                  size_of_layout (declared it.cache) outer.1 layout
+                    (rw seen.is_declared has_layout) in
+                let same = word_is_kept pointer exists (is_spared b b (omega only)) again in
+                let target =
+                  to_further it.cache.context it.locals outer it.found _ refl is_for_x86 number
+                    layout.size has_pointer in
+                record {
+                  offset = short.offset;
+                  leads = rw has_type short.leads;
+                  is_short =
+                      goes_on _ _ _ _ layout.size _ _ short.offset outer.0.address _
+                        (same, is_count, is_size) moved short.is_short target;
+                  is_word = omega only moved;
+                })
+
+    pub follows_moved : {d : Builder} (distance : Word)
+        → FindsOffset b c distance root later (take moving path)
+        → Gives c d result (λ regs. whole BinOp.Add (operand regs pointer) (operand regs distance))
+        → is_earlier (count c) distance ≡ true
+        → Follows a d root later done path result
+    follows_moved distance finds adds is_there =
+        replies_then _ _
+          {First = λ it regs.
+            (short : IsShortOf path moving it (operand regs pointer)) × (operand regs distance
+              ≡ short.offset)}
+          (replies_then _ _ (with_more more pointer approaches) finds λ _ _ _ _ whole kept short.
+            (_, member_at _ short.offset short.leads.reached there kept whole short.leads.moved,
+              λ _ again is_offset.
+                let same = word_is_kept pointer exists (is_spared b b (omega only)) again in
+                (record {
+                  offset = short.offset;
+                  leads = short.leads;
+                  is_short = rw same short.is_short;
+                  is_word = rw same short.is_word;
+                },
+                  is_offset)))
+          (replies_by_computing _ adds)
+          λ _ _ _ _ _ _ (short, is_offset). (tt, tt,
+            λ final again added.
+              let first =
+                word_is_kept pointer exists (is_spared b c finds.advances.registers) again in
+              let second = word_is_kept distance is_there (is_spared c c (omega only)) again in
+              (added
+                  ∙ sum_of (operand final pointer) (operand final distance)
+                  ∙ rw (first, second, is_offset) short.is_short,
+                short.offset, short.leads.whole))
+
+  pub follows_unmoved : moving ≡ 0 → Follows a b root slots done path pointer
+  follows_unmoved still = replies_less _ _ approaches λ it _ _ whole. (it, whole,
+      λ _ _ short. (omega only (short.is_short, short.is_word, has_not_moved short.leads still),
+        short.offset, short.leads.whole))
+
+pub arrives :
+    {a b c : Builder} {root : Located} {slots later : Slots} {projections : List Projection}
+    (path : FieldPath) (pointer table : Word)
+    → AreMore slots later
+    → IsThere a root
+    → is_earlier (count b) pointer ≡ true
+    → Follows a b root slots projections path pointer
+    → FindsType b c table root later path
+    → Arrives a c root later projections pointer table
+arrives {a} {b} {root = root} {later = later} {projections} path pointer _ more there exists follows
+      finds =
+    replies_then _ _
+      (replies_less (IsPath a root later projections) _ follows
+        λ it _ _ whole. (it, fewer_slots more whole, λ _ _ gave. gave))
+      finds
+      λ it _ _ _ whole kept (is_address, offset, found). (_,
+        member_at path offset it.found.1 there kept whole found,
+        λ _ again is_laid_out. record {
+          is_address = word_is_kept pointer exists (is_spared b b (omega only)) again ∙ is_address;
+          is_laid_out = is_laid_out;
+        })

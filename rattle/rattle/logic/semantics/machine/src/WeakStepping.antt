@@ -1,0 +1,444 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+mod WeakStepping where
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use
+    Request, RequestAnswer, advise_file, atomic, await_reply, call, fence, find_thread_local,
+    map_file, on_world, plain, remap_pages, wait, wake
+from RattleDenotation.Platform use Event, spawn_refused
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use any, bind, without
+from RattleLanguage.Syntax use FunctionId, acquire_release, seq_cst
+from RattleMachine.History use History, learn
+from RattleMachine.Machine use
+    Outcome, State, StepBy, Steps, aborted, awaken, calls_platform, cleans_up, exhausts, faulted,
+    halted, halts, is_asleep, misuses_platform, moves, pauses, performs, running, schedules,
+    spawn_fails, spawns, stopped, violates, wakes_up
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
+from RattleMachine.Weak use
+    Extra, FenceKind, Relaxing, WeakState, WeakStepBy, acquire_fence, acquire_release_fence,
+    acquiring, and_false, depth_says, fence_step, gain, lift, nothing, relaxed_access, relaxed_fence,
+    relaxed_here, release_fence, releasing, seq_cst_fence, w_calls, w_calls_relaxed, w_fences,
+    w_lifts, w_performs, w_relaxed, w_relaxed_violates, w_returns, w_spawns, w_violates,
+    weak_halted, weak_running, weak_schedules, weak_wakes_up
+from RattleMachine.Weak use after_request as after_extra
+from RattleMachine.WeakAtomic use faults_too, perform_below, unobserved_if_done
+from RattleMachine.WeakBasics use
+    Alike, ExtraBelow, WeakAnswer, alike_of, answers, extra_of, faults, gain_within, learn_both,
+    learned_view, nothing_inside, replace_within, to_world, weak_answer, weak_faults_when,
+    within_trans
+from RattleMachine.WeakGrowth use learn_grows
+from RattleMachine.WeakPlain use call_below
+from RattleMachine.WeakRelaxed use relaxed_below
+from RattleMachine.WeakSimulation use
+    Below, Reaches, StepsMatched, WorldBelow, faults_first, halted_below, matches_step,
+    pauses_matched, runs_reach, running_below
+from RattleMachine.World use RequestChoice, Sleeper, World, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub depth_false : (depth : Option ℕ) (callers : ℕ) → depth_says depth callers false ≡ false
+depth_false none _ = refl
+depth_false (some depth) callers = and_false (eqb depth callers) false refl
+
+pub extra_depth : {extra : Extra} {today : History} (depth : ThreadId → Option ℕ)
+    → ExtraBelow extra today → ExtraBelow (record extra { relaxed_depth = depth }) today
+extra_depth _ below = record {
+  observed_below = below.observed_below;
+  released_below = below.released_below;
+  released_coherence_below = below.released_coherence_below;
+  pending_below = below.pending_below;
+  pending_coherence_below = below.pending_coherence_below;
+  fenced_coherence_below = below.fenced_coherence_below;
+  coherent = below.coherent;
+}
+
+pub depth_only : {extra : Extra} {weak today : World} (depth : ThreadId → Option ℕ)
+    → WorldBelow extra weak today → WorldBelow (record extra { relaxed_depth = depth }) weak today
+depth_only depth below = to_world (alike_of below) (extra_depth depth (extra_of below))
+
+pub retraced : {extra : Extra} {weak today : World} (weak_trace today_trace : List Event)
+    → weak_trace ≡ today_trace
+    → WorldBelow extra weak today
+    → WorldBelow extra (record weak { trace = weak_trace }) (record today { trace = today_trace })
+retraced _ _ same below =
+    let alike = alike_of below in
+    to_world
+      (record {
+        same_memory = alike.same_memory;
+        same_sleepers = alike.same_sleepers;
+        same_trace = same;
+        history_below = alike.history_below;
+      })
+      (extra_of below)
+
+pub awakened : {extra : Extra} {weak today : World} (id : ThreadId)
+    → WorldBelow extra weak today
+    → WorldBelow extra (awaken id weak) (awaken id today)
+awakened id below =
+    let alike = alike_of below in
+    to_world
+      (record {
+        same_memory = alike.same_memory;
+        same_sleepers = ap (without (λ (it : Sleeper). eqb it.thread id)) alike.same_sleepers;
+        same_trace = alike.same_trace;
+        history_below = alike.history_below;
+      })
+      (extra_of below)
+
+pub asleep_alike : (weak today : World) (id : ThreadId) → weak.sleepers ≡ today.sleepers
+    → is_asleep weak id ≡ is_asleep today id
+asleep_alike _ _ id same = ap (any (λ (it : Sleeper). eqb it.thread id)) same
+
+pub halted_alike : (outcome : Outcome) (weak_trace today_trace : List Event)
+    → weak_trace ≡ today_trace → Below (weak_halted outcome weak_trace) (halted outcome today_trace)
+halted_alike outcome _ today_trace same =
+    subst (λ trace. Below (weak_halted outcome trace) (halted outcome today_trace)) (sym same) halted_below
+
+
+mod _ (me : ThreadId) where
+  pub acquire_below : {extra : Extra} {weak today : World}
+      → WorldBelow extra weak today
+      → WorldBelow (acquiring me (weak, extra)).1 (acquiring me (weak, extra)).0 today
+  acquire_below {extra} {weak} {today} below =
+      let alike = alike_of below in
+      let kept = extra_of below in
+      to_world
+        (record {
+          same_memory = alike.same_memory;
+          same_sleepers = alike.same_sleepers;
+          same_trace = alike.same_trace;
+          history_below = record {
+            same_accesses = alike.history_below.same_accesses;
+            messages_below = alike.history_below.messages_below;
+            views_below =
+                gain_within me (extra.pending me) weak.history.views today.history.views
+                  (kept.pending_below me) alike.history_below.views_below;
+            fenced_below = alike.history_below.fenced_below;
+            woken_below = alike.history_below.woken_below;
+          };
+        })
+        (record {
+          observed_below =
+              gain_within me (extra.pending_coherence me) extra.observed today.history.views
+                (kept.pending_coherence_below me) kept.observed_below;
+          released_below = kept.released_below;
+          released_coherence_below = kept.released_coherence_below;
+          pending_below =
+              replace_within me nothing extra.pending today.history.views (nothing_inside _)
+                kept.pending_below;
+          pending_coherence_below =
+              replace_within me nothing extra.pending_coherence today.history.views (nothing_inside _)
+                kept.pending_coherence_below;
+          fenced_coherence_below = kept.fenced_coherence_below;
+          coherent = kept.coherent;
+        })
+
+  pub release_below : {extra : Extra} {weak today : World}
+      → WorldBelow extra weak today
+      → WorldBelow (releasing me (weak, extra)).1 (releasing me (weak, extra)).0 today
+  release_below {extra} {weak} {today} below =
+      let kept = extra_of below in
+      to_world (alike_of below)
+        (record {
+          observed_below = kept.observed_below;
+          released_below =
+              replace_within me (weak.history.views me) extra.released today.history.views
+                (below.views_below me) kept.released_below;
+          released_coherence_below =
+              replace_within me (extra.observed me) extra.released_coherence today.history.views
+                (kept.observed_below me) kept.released_coherence_below;
+          pending_below = kept.pending_below;
+          pending_coherence_below = kept.pending_coherence_below;
+          fenced_coherence_below = kept.fenced_coherence_below;
+          coherent = kept.coherent;
+        })
+
+  pub fence_below : (kind : FenceKind) {extra : Extra} {weak today : World}
+      → WorldBelow extra weak today
+      → WorldBelow (fence_step kind me (weak, extra)).1 (fence_step kind me (weak, extra)).0 today
+  fence_below acquire_fence below = acquire_below below
+  fence_below release_fence below = release_below below
+  fence_below acquire_release_fence below = release_below (acquire_below below)
+  fence_below seq_cst_fence below = release_below (acquire_below below)
+
+
+pub spawn_below : {extra : Extra} {weak today : World} (me child : ThreadId)
+    → WorldBelow extra weak today
+    → WorldBelow (record extra { observed = gain child (extra.observed me) extra.observed })
+        (record weak { history = learn child (weak.history.views me) weak.history })
+        (record today { history = learn child (today.history.views me) today.history })
+spawn_below {extra} {weak} {today} me child below =
+    let alike = alike_of below in
+    let kept = extra_of below in
+    let views = today.history.views in
+    let grows = λ (id : ThreadId). learn_grows child id (views me) views in
+    to_world
+      (record {
+        same_memory = alike.same_memory;
+        same_sleepers = alike.same_sleepers;
+        same_trace = alike.same_trace;
+        history_below = record {
+          same_accesses = alike.history_below.same_accesses;
+          messages_below = alike.history_below.messages_below;
+          views_below =
+              learn_both child (weak.history.views me) (views me) weak.history.views views
+                (alike.history_below.views_below me) alike.history_below.views_below;
+          fenced_below = alike.history_below.fenced_below;
+          woken_below = alike.history_below.woken_below;
+        };
+      })
+      (record {
+        observed_below =
+            gain_within child (extra.observed me) extra.observed
+              (λ id. gain child (views me) views id)
+              (within_trans (kept.observed_below me) (learned_view child (views me) views))
+              (λ id. within_trans (kept.observed_below id) (grows id));
+        released_below = λ id. within_trans (kept.released_below id) (grows id);
+        released_coherence_below = λ id. within_trans (kept.released_coherence_below id) (grows id);
+        pending_below = λ id. within_trans (kept.pending_below id) (grows id);
+        pending_coherence_below = λ id. within_trans (kept.pending_coherence_below id) (grows id);
+        fenced_coherence_below = kept.fenced_coherence_below;
+        coherent = record {
+          coherence_below = kept.coherent.coherence_below;
+          numbered = kept.coherent.numbered;
+          fresh_coherence = kept.coherent.fresh_coherence;
+        };
+      })
+
+
+
+pub by_bool : {Goal : Type 0} (b : Bool) → (b ≡ false → Goal) → (b ≡ true → Goal) → Goal
+by_bool false is_false _ = is_false refl
+by_bool true _ is_true = is_true refl
+
+pub by_relaxing : {Goal : Type 0} (found : Option Relaxing)
+    → (found ≡ none → Goal)
+    → (found ≡ some relaxed_access → Goal)
+    → ((kind : FenceKind) → found ≡ some (relaxed_fence kind) → Goal)
+    → Goal
+by_relaxing none plain_call _ _ = plain_call refl
+by_relaxing (some relaxed_access) _ relaxed _ = relaxed refl
+by_relaxing (some (relaxed_fence kind)) _ _ fenced = fenced kind refl
+
+pub exits_below : {extra : Extra} {weak today : World} (exits : Bool) (threads : List Thread)
+    → WorldBelow extra weak today
+    → Below (lift (cond exits (halted stopped weak.trace) (running threads weak)) extra)
+        (cond exits (halted stopped today.trace) (running threads today))
+exits_below true _ below = halted_alike stopped _ _ below.same_trace
+exits_below false _ below = running_below below
+
+mod _ (program : Program) (relaxing : FunctionId → Option Relaxing) where
+  pub data ByMatched (threads : List Thread) (weak : World) (extra : Extra) (me : ThreadId)
+      (thread : Thread) (after : State) : Type 0 where
+    by_step : (t : WeakState) → Below t after
+        → WeakStepBy program relaxing threads weak extra me thread t
+        → ByMatched threads weak extra me thread after
+    by_fault : (trace : List Event)
+        → WeakStepBy program relaxing threads weak extra me thread (weak_halted faulted trace)
+        → ByMatched threads weak extra me thread after
+
+  mod _ (threads : List Thread) (weak today : World) (extra : Extra) (me : ThreadId)
+      (below : WorldBelow extra weak today) where
+    pub performs_relaxed :
+        (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+        → relaxed_here extra me callers request ≡ true
+        → perform program.declarations.target me request choice today ≡ done (answer, after)
+        → ByMatched threads weak extra me (at_node (op (inl (on_world request)) next) callers)
+            (running (set threads me (at_node (root (next answer)) callers)) after)
+    performs_relaxed (atomic acquire_release o pointer size) next callers age answer after here done_it =
+        elim
+          (weak_answer
+            (relaxed_below program.declarations.target me o pointer size age weak today extra
+              (alike_of below) (extra_of below))
+            done_it) [
+          | answers a performed related ↦
+              by_step _
+                (subst
+                  (λ x. Below
+                    (weak_running (set threads me (at_node (root (next x)) callers)) a.1.0 a.1.1)
+                    (running (set threads me (at_node (root (next answer)) callers)) after))
+                  (sym related.0)
+                  (running_below (to_world related.1 related.2)))
+                (w_relaxed o pointer size next callers age a.0 a.1.0 a.1.1 here performed)
+          | faults performed ↦
+              by_fault weak.trace (w_relaxed_violates o pointer size next callers age here performed)
+        ]
+    performs_relaxed (atomic seq_cst _ _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (plain _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (remap_pages _ _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (map_file _ _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (advise_file _ _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (find_thread_local _ _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed fence _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (wait _ _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (wake _ _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    performs_relaxed (await_reply _) _ callers _ _ _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+
+    pub violates_relaxed :
+        (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        (choice : RequestChoice request)
+        → relaxed_here extra me callers request ≡ true
+        → perform program.declarations.target me request choice today ≡ undefined
+        → ByMatched threads weak extra me (at_node (op (inl (on_world request)) next) callers)
+            (halted faulted today.trace)
+    violates_relaxed (atomic acquire_release o pointer size) next callers age here faulted_today =
+        by_fault weak.trace
+          (w_relaxed_violates o pointer size next callers age here
+            (weak_faults_when
+              (relaxed_below program.declarations.target me o pointer size age weak today extra
+                (alike_of below) (extra_of below))
+              faulted_today))
+    violates_relaxed (atomic seq_cst _ _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (plain _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (remap_pages _ _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (map_file _ _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (advise_file _ _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (find_thread_local _ _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed fence _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (wait _ _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (wake _ _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+    violates_relaxed (await_reply _) _ callers _ here _ =
+        absurd (false≢true (sym (depth_false (extra.relaxed_depth me) (length callers)) ∙ here))
+
+    pub by_matched : (thread : Thread) (after : State)
+        → StepBy program threads today me thread after
+        → ByMatched threads weak extra me thread after
+    by_matched _ _ (moves (chooses arity next callers choice)) =
+        by_step _ (running_below below) (w_lifts (moves (chooses arity next callers choice)) refl)
+    by_matched _ _ (moves (reserves room next callers)) =
+        by_step _ (running_below below) (w_lifts (moves (reserves room next callers)) refl)
+    by_matched _ _ (moves (calls (call callee arguments result) next callers)) =
+        by_relaxing (relaxing callee.id)
+          (λ plain_call. by_step _ (running_below below)
+            (w_calls callee arguments result next callers plain_call))
+          (λ relaxed. by_step _ (running_below (depth_only _ below))
+            (w_calls_relaxed callee arguments result next callers relaxed))
+          λ kind fenced. by_step _ (running_below (fence_below me kind below))
+            (w_fences callee arguments result next callers kind fenced)
+    by_matched _ _ (moves (returns value caller callers)) =
+        by_step _ (running_below (depth_only _ below)) (w_returns value caller callers)
+    by_matched thread _ (halts _ outcome ends) =
+        by_step _ (halted_alike outcome _ _ below.same_trace) (w_lifts (halts thread outcome ends) refl)
+    by_matched thread _ (exhausts {kind = kind} _ runs) =
+        by_step _ (halted_alike (aborted kind) _ _ below.same_trace) (w_lifts (exhausts thread runs) refl)
+    by_matched _ _ (performs request next callers choice answer after done_it) =
+        by_bool (relaxed_here extra me callers request)
+          (λ not_here.
+            let target = program.declarations.target in
+            let alike = alike_of below in
+            let kept = extra_of below in
+            let seen = unobserved_if_done target me request choice weak today extra alike kept answer after done_it in
+            elim (weak_answer (perform_below target me request choice weak today extra alike kept) done_it) [
+              | answers a performed related ↦
+                  by_step _
+                    (subst
+                      (λ x. Below
+                        (weak_running (set threads me (at_node (root (next x)) callers)) a.1
+                          (after_extra me request choice weak extra))
+                        (running (set threads me (at_node (root (next answer)) callers)) after))
+                      (sym related.0)
+                      (running_below (to_world related.1 related.2)))
+                    (w_performs request next callers choice a.0 a.1 not_here seen performed)
+              | faults performed ↦
+                  by_fault weak.trace (w_violates request next callers choice not_here seen performed)
+            ])
+          λ here. performs_relaxed request next callers choice answer after here done_it
+    by_matched _ _ (violates request next callers choice faulted_today) =
+        by_bool (relaxed_here extra me callers request)
+          (λ not_here.
+            let found =
+              faults_too program.declarations.target me request choice weak today extra (alike_of below)
+                (extra_of below) faulted_today in
+            by_fault weak.trace (w_violates request next callers found.0 not_here found.1 found.2))
+          λ here. violates_relaxed request next callers choice here faulted_today
+    by_matched _ _ (calls_platform name operands next callers junk it after started) =
+        elim
+          (weak_answer
+            (call_below program.declarations.target me (program.system_calls name) name operands junk weak
+              today extra (alike_of below) (extra_of below))
+            started) [
+          | answers a performed related ↦
+              let started_weak = performed ∙ ap (λ x. done (x, a.1)) related.0 in
+              by_step _
+                (exits_below it.row.exits
+                  (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+                  (to_world related.1 related.2))
+                (w_lifts (calls_platform name operands next callers junk it a.1 started_weak) refl)
+          | faults performed ↦
+              by_fault weak.trace (w_lifts (misuses_platform name operands next callers junk performed) refl)
+        ]
+    by_matched _ _ (misuses_platform name operands next callers junk refused) =
+        by_fault weak.trace
+          (w_lifts
+            (misuses_platform name operands next callers junk
+              (weak_faults_when
+                (call_below program.declarations.target me (program.system_calls name) name operands junk
+                  weak today extra (alike_of below) (extra_of below))
+                refused))
+            refl)
+    by_matched _ _ (cleans_up value id o found) =
+        by_step _ (running_below below)
+          (w_lifts
+            (cleans_up value id o
+              (subst (λ memory. bind (get_elem? memory id) (cleanup me id) ≡ some o) (sym below.same_memory)
+                found))
+            refl)
+    by_matched _ _ (spawns invocation next callers) =
+        by_step _ (running_below (spawn_below me (length threads) below)) (w_spawns invocation next callers)
+    by_matched _ _ (spawn_fails {stack_size = stack_size} invocation next callers) =
+        by_step _
+          (running_below
+            (retraced _ _ (ap (λ trace. trace ++ [ spawn_refused stack_size ]) below.same_trace) below))
+          (w_lifts (spawn_fails invocation next callers) refl)
+
+
+  pub steps_matched : StepsMatched program relaxing
+  steps_matched _ _ _ (schedules threads world me thread found awake by)
+        (running_below {weak = weak} {extra = extra} below) =
+      let awake_weak = asleep_alike weak world me below.same_sleepers ∙ awake in
+      elim (by_matched threads weak world extra me below thread _ by) [
+        | by_step t matched step ↦
+            matches_step t matched (weak_schedules threads weak extra me thread found awake_weak step)
+        | by_fault trace step ↦
+            faults_first trace (weak_schedules threads weak extra me thread found awake_weak step)
+      ]
+  steps_matched _ _ _ (wakes_up threads world id asleep) (running_below {weak = weak} {extra = extra} below) =
+      matches_step _ (running_below (awakened id below))
+        (weak_wakes_up threads weak extra id (asleep_alike weak world id below.same_sleepers ∙ asleep))
+  steps_matched a _ s (pauses _) matched = pauses_matched program relaxing a s matched
+
+  pub todays_runs_are_below : (a c : State) (s : WeakState) → Steps program a c → Below s a
+      → Reaches program relaxing s c
+  todays_runs_are_below = runs_reach program relaxing steps_matched

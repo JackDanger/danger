@@ -1,0 +1,592 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a table, or making it. A block gets its name once it has its key and its code.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Options use any, is_some
+from RattleTableRuntime.Keys use
+    IsCodeOf, IsKeyWord, Position, a_slot, count_below, head_for, is_global, key_count, location
+from RattleTableRuntime.Language use intern
+from RattleTableRuntime.Meaning use Caller, Exchanges, Memory, Reads
+from RattleTableRuntime.Proofs.Adopt use
+    GivesKey, HasOuter, IsFoundAt, has_head_word, head_at, measure_key_spec, same_depth, same_hash,
+    same_key_word, search_spec
+from RattleTableRuntime.Proofs.Blocks use memory_of, reads_first
+from RattleTableRuntime.Proofs.Changes use
+    Adds, IsNamed, adds, changes_view, fill_extends, filled, grows_twice, name_extends, same_or_not,
+    still_key, still_leads, still_matches, unchanged, with_name
+from RattleTableRuntime.Proofs.Heads use descriptor_has_room, head_range, same_table
+from RattleTableRuntime.Proofs.Links use is_now_filled
+from RattleTableRuntime.Proofs.Rules use Returns
+from RattleTableRuntime.Proofs.Slots use
+    IsPlain, begin, is_cache_word, not_counter, reads_plain, same_position, word_after_fill
+from RattleTableRuntime.Proofs.Tables use
+    cached, constant_head_word, depth_fits, depth_in, full_key_head, table_fits
+from RattleTableRuntime.Proofs.Words use block_word, fits_in_block, is_outside, not_in_both
+from RattleTableRuntime.Protocol use
+    Differs, Grows, HasPosition, IsCache, IsCached, IsKeyOf, IsWithin, IsWord, Key, LeadsTo,
+    Matches, depth_of, has_code, hash_of, in_block, in_globals, of_block, roots
+from RattleTables.Encoding use IsLinked
+from RattleTables.Executable use Executable, IsNested
+from RattleTables.Format use code_slot, const_head, depth_unit, first_link, max_nesting, vtable_flag
+from RattleTables.Proofs.Lists use inspect, value_in
+from RattleTables.Proofs.View use ◌then◌
+from RattleTables.Stored use Tables
+from RattleTables.Table use
+    Table, descriptor, fields_of, globals, or_zero, scope_table, slot_at, uncallable, value_table,
+    vtable
+from RattleTables.View use Extends, View
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+mod _ (executable : Executable) (view : View) where
+  not_both : (table : ℕ) (key : Key)
+      → Matches executable view table key
+      → ¬ Differs executable view table key
+  not_both _ _ matches (_, inl (has, other)) = other (ap or_zero (sym has ∙ matches.0))
+  not_both _ _ matches (_, inr (index, inside, has, other)) =
+      other (ap or_zero (sym has ∙ matches.1 index inside))
+
+  leads_once : (one two : Key) (a b : ℕ)
+      → Matches executable view a two
+      → Matches executable view b one
+      → (p q link hash : ℕ) → LeadsTo executable view one a p link hash
+      → LeadsTo executable view two b q link hash
+      → a ≡ b
+  leads_once _ _ _ _ _ _ zero zero _ _ first second = ap or_zero (sym first ∙ second)
+  leads_once _ two a _ matches _ zero (suc _) _ _ first second = absurd (
+      not_both a two matches
+        (subst (λ it. Differs executable view it two) (ap or_zero (sym second.1 ∙ first)) second.2))
+  leads_once one _ _ b _ matches (suc _) zero _ _ first second = absurd (
+      not_both b one matches
+        (subst (λ it. Differs executable view it one) (ap or_zero (sym first.1 ∙ second)) first.2))
+  leads_once one two a b left right (suc p) (suc q) _ hash first second =
+      leads_once one two a b left right p q (first.0 + (hash % 2 + first_link) * 8) (hash / 2)
+        first.3
+        (subst (λ it. LeadsTo executable view two b q (it + (hash % 2 + first_link) * 8) (hash / 2))
+          (ap or_zero (sym second.1 ∙ first.1)) second.3)
+
+  also_matches : (table : ℕ) (one two : Key)
+      → one.head ≡ two.head
+      → ((index : ℕ) → index < key_count executable one.head → one.word index ≡ two.word index)
+      → Matches executable view table one
+      → Matches executable view table two
+  also_matches _ _ _ same_head same_words it = (it.0 ∙ ap some same_head,
+      λ index inside.
+        let less = subst⁻¹ (λ head. index < key_count executable head) same_head inside in
+        it.1 index less ∙ ap some (same_words index less))
+
+mod _ (table_at : ℕ → Option Table) (address : ℕ) (table : Table) where
+  which_name : (at : ℕ) (own : Table)
+      → cond (eqb at address) (some table) (table_at at) ≡ some own
+      → ((address ≡ at) × (table ≡ own)) ⊎ (table_at at ≡ some own)
+  which_name at _ has = elim (same_or_not address at) [
+    | inl same ↦ inl (same, grind_qf only (same, has))
+    | inr differs ↦ inr (grind_qf only (differs, has))
+  ]
+
+  is_now_named : cond (eqb address address) (some table) (table_at address) ≡ some table
+  is_now_named = grind_qf
+
+same_low : (a b one two : ℕ)
+    → one ≤ max_nesting
+    → two ≤ max_nesting
+    → (a < depth_unit) ⊎ (vtable_flag ≤ a × (one ≡ 0))
+    → (b < depth_unit) ⊎ (vtable_flag ≤ b × (two ≡ 0))
+    → one * depth_unit + a ≡ two * depth_unit + b
+    → a ≡ b
+same_low _ _ _ _ p q r s same = omega
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  code_is_set : (table : Table) (code other : ℕ)
+      → IsCodeOf executable table code
+      → ¬ (code ≡ 0)
+      → IsCodeOf executable table other
+      → 0 < other
+  code_is_set (descriptor _) _ other _ _ it =
+      omega only (linked.targets_fit it.id other (inl it.is_at))
+  code_is_set uncallable _ _ _ _ it = omega only (it, linked.overflow_fits)
+  code_is_set (value_table _) _ _ is_none any _ = absurd (any is_none)
+  code_is_set (vtable _) _ _ is_none any _ = absurd (any is_none)
+  code_is_set (globals _) _ _ is_none any _ = absurd (any is_none)
+  code_is_set (fields_of _) _ _ is_none any _ = absurd (any is_none)
+  code_is_set (scope_table _ _ _) _ _ is_none any _ = absurd (any is_none)
+
+  has_code_slot : (table : Table) (head code : ℕ)
+      → head_for executable table ≡ some head
+      → IsCodeOf executable table code
+      → ¬ (code ≡ 0)
+      → 0 < count_below executable head
+  has_code_slot (descriptor callee) head _ has _ _ = descriptor_has_room linked callee head has
+  has_code_slot uncallable _ _ has _ _ =
+      subst (λ head. 0 < count_below executable head) (ap or_zero has) omega
+  has_code_slot (value_table _) _ _ _ is_none any = absurd (any is_none)
+  has_code_slot (vtable _) _ _ _ is_none any = absurd (any is_none)
+  has_code_slot (globals _) _ _ _ is_none any = absurd (any is_none)
+  has_code_slot (fields_of _) _ _ _ is_none any = absurd (any is_none)
+  has_code_slot (scope_table _ _ _) _ _ _ is_none any = absurd (any is_none)
+
+  is_callable : (table : Table) (code : ℕ)
+      → IsCodeOf executable table code
+      → ¬ (code ≡ 0)
+      → (has_code table ≡ true) × (is_global table ≡ false)
+  is_callable (descriptor _) _ _ _ = (refl, refl)
+  is_callable uncallable _ _ _ = (refl, refl)
+  is_callable (value_table _) _ is_none any = absurd (any is_none)
+  is_callable (vtable _) _ is_none any = absurd (any is_none)
+  is_callable (globals _) _ is_none any = absurd (any is_none)
+  is_callable (fields_of _) _ is_none any = absurd (any is_none)
+  is_callable (scope_table _ _ _) _ is_none any = absurd (any is_none)
+
+  not_the_code : {table : Table} {position : Position} (address code : ℕ)
+      → HasPosition linked table position
+      → IsCodeOf executable table code
+      → ¬ (code ≡ 0)
+      → 16 ≤ address
+      → ¬ (slot_at address code_slot ≡ location table address position)
+  not_the_code _ _ (in_globals _ _) is_none any _ _ = any is_none
+  not_the_code {table} {position} address code (in_block _ _ _ not_first) is_code any large same =
+      let it = is_callable table code is_code any in
+      let is_at : location table address (a_slot code_slot) ≡ slot_at address code_slot =
+        grind_qf only it.1 in
+      not_first it.0 (
+        sym (
+          same_position table address (a_slot code_slot) position it.1 (omega only (is_at, large))
+            (is_at ∙ same)))
+
+  -- All of `IsCached` but the code.
+  record IsFound (tables : Tables) (address : ℕ) (table : Table) : Type 0 where
+    pub has_block : is_some (tables.block_at address) ≡ true
+    pub key : Key
+    pub is_key : IsKeyOf executable tables.view key table
+    pub matches : Matches executable tables.view address key
+    pub passed : ℕ
+    pub is_found :
+        let hash = hash_of is_key.head key.word (key_count executable is_key.head) / 2 ^ 32 in
+        LeadsTo executable tables.view key address passed
+          (executable.cache.start + 64 + 8 * (hash * roots executable / 2 ^ 32))
+          hash
+    pub is_nested : IsNested executable table
+
+  still_found : {old new : Tables} {address : ℕ} {table : Table}
+      → Adds old new
+      → IsFound old address table
+      → IsFound new address table
+  still_found {old} {address} more it = record {
+    has_block = ap is_some (more.block_at _ _ (value_in (old.block_at address) it.has_block).1);
+    key = it.key;
+    is_key = still_key executable more.extends it.is_key;
+    matches = still_matches executable more.extends address it.key it.matches;
+    passed = it.passed;
+    is_found = still_leads executable more.extends it.key address it.passed _ _ it.is_found;
+    is_nested = it.is_nested;
+  }
+
+  mod _ {tables : Tables} (is_cache : IsCache linked tables) {address : ℕ} {table : Table}
+      (it : IsFound tables address table) where
+    has_own_name : (other : Table)
+        → tables.view.table_at address ≡ some other
+        → (other ≡ table) × IsCached executable tables.view address other
+    has_own_name other has_name =
+        let block = value_in (tables.block_at address) it.has_block in
+        let fits = (is_cache.blocks address block.0 block.1).fits in
+        elim (is_cache.named address other has_name) [
+          | inl constant ↦
+              absurd
+                (elim (constant_head_word linked (linked.only_constants address other constant)) [
+                  | inl (n, has) ↦ omega only (fits.0, fits.2, is_outside linked 7 address n has)
+                  | inr (_, _, inl global) ↦
+                      not_in_both linked address (omega only fits.0, omega only fits.2) global
+                  | inr (_, _, inr outside) ↦ omega only (fits.0, fits.2, outside)
+                ])
+          | inr (_, own) ↦
+              let one =
+                depth_fits own.is_key.head
+                  (depth_of own.is_key.heads (key_count executable own.is_key.head))
+                  own.is_key.is_shallow in
+              let two =
+                depth_fits it.is_key.head
+                  (depth_of it.is_key.heads (key_count executable it.is_key.head))
+                  it.is_key.is_shallow in
+              let same_head : own.is_key.head ≡ it.is_key.head =
+                same_low _ _ (depth_in own.is_key) (depth_in it.is_key) one.0 two.0
+                  (elim (head_range linked other _ own.is_key.has_head) [
+                    | inl small ↦ inl small
+                    | inr large ↦ inr (large, one.1 large)
+                  ])
+                  (elim (head_range linked table _ it.is_key.has_head) [
+                    | inl small ↦ inl small
+                    | inr large ↦ inr (large, two.1 large)
+                  ])
+                  (sym own.is_key.with_depth
+                    ∙ ap or_zero (sym own.matches.0 ∙ it.matches.0)
+                    ∙ it.is_key.with_depth) in
+              (same_table linked tables.view other table it.is_key.head it.key.word
+                  (elim (inspect (tables.view.table_at 1)) [
+                    | inl lacks ↦ lacks
+                    | inr (_, has) ↦ absurd (omega only (table_fits linked is_cache has))
+                  ])
+                  (own.is_key.has_head ∙ ap some same_head) it.is_key.has_head own.is_nested
+                  it.is_nested
+                  λ index inside.
+                    let less =
+                      subst⁻¹ (λ head. index < key_count executable head) same_head inside in
+                    (subst (IsKeyWord tables.view other index)
+                        (ap or_zero (
+                          sym (
+                            own.matches.1 index
+                              (subst⁻¹ (λ n. index < n) (full_key_head linked own.is_key).key less))
+                          ∙ it.matches.1 index (
+                              subst⁻¹ (λ n. index < n) (full_key_head linked it.is_key).key
+                                inside)))
+                        (own.is_key.words index less),
+                      it.is_key.words index inside),
+                own)
+        ]
+
+    is_only : (other : ℕ) → tables.view.table_at other ≡ some table → address ≡ other
+    is_only other has_name =
+        let own = (cached linked is_cache it.is_key.head has_name it.is_key.has_head).1 in
+        let count = key_count executable it.is_key.head in
+        let same_head : it.is_key.head ≡ own.is_key.head =
+          ap or_zero (sym it.is_key.has_head ∙ own.is_key.has_head) in
+        let less = λ (index : ℕ) (inside : index < count).
+          subst (λ head. index < key_count executable head) same_head inside in
+        let same_words : (index : ℕ) → index < count → it.key.word index ≡ own.key.word index =
+          λ index inside.
+            same_key_word linked is_cache (it.is_key.words index inside)
+              (own.is_key.words index (less index inside)) in
+        let deep = same_depth it.is_key.heads own.is_key.heads count λ index inside.
+          let same = same_words index inside in
+          elim (it.is_key.are_heads index inside) [
+            | inl one ↦ elim (own.is_key.are_heads index (less index inside)) [
+              | inl two ↦ one.1 ∙ sym two.1
+              | inr two ↦ absurd (omega only (same, same_head, one.0, two.0, two.1))
+            ]
+            | inr one ↦ elim (own.is_key.are_heads index (less index inside)) [
+              | inl two ↦ absurd (omega only (same, same_head, two.0, one.0, one.1))
+              | inr two ↦ one.3 ∙ sym one.4 ∙ ap tables.view.word same ∙ two.4 ∙ sym two.3
+            ]
+          ] in
+        let same_whole : it.key.head ≡ own.key.head =
+          it.is_key.with_depth
+          ∙ (λ i. cond (ltb it.is_key.head vtable_flag) (deep i) 0 * depth_unit + it.is_key.head)
+          ∙ (λ i.
+              cond (ltb (same_head i) vtable_flag)
+                  (depth_of own.is_key.heads (key_count executable (same_head i))) 0
+                * depth_unit
+              + same_head i)
+          ∙ sym own.is_key.with_depth in
+        let counted = (full_key_head linked it.is_key).key in
+        leads_once executable tables.view it.key own.key address other
+          (also_matches executable tables.view address it.key own.key same_whole
+            (λ index inside. same_words index (subst (λ n. index < n) counted inside)) it.matches)
+          (also_matches executable tables.view other own.key it.key (sym same_whole)
+            (λ index inside. sym (
+              same_words index (
+                subst (λ n. index < n) (ap (key_count executable) (sym same_whole) ∙ counted)
+                  inside)))
+            own.matches)
+          it.passed own.passed _ _ it.is_found
+          (subst⁻¹
+            (λ hash.
+              LeadsTo executable tables.view own.key other own.passed
+                (executable.cache.start + 64 + 8 * (hash / 2 ^ 32 * roots executable / 2 ^ 32))
+                (hash / 2 ^ 32))
+            (same_hash it.is_key.head it.key.word own.key.word count same_words ∙ λ i.
+              hash_of (same_head i) own.key.word (key_count executable (same_head i)))
+            own.is_found)
+
+    -- The new view may also have the code.
+    gives_name : (word : ℕ → Option ℕ) (code : ℕ)
+        → tables.view.table_at address ≡ none
+        → IsCodeOf executable table code
+        → (0 < code → word (slot_at address code_slot) ≡ some code)
+        → ((at n : ℕ) → tables.view.word at ≡ some n → word at ≡ some n)
+        → let after = record tables {
+          view = with_name address table (record tables.view { word = word });
+        } in
+          ((at n : ℕ)
+            → word at ≡ some n
+            → (tables.view.word at ≡ some n) ⊎ (n < 2 ^ 64 × IsWord linked after at n))
+          → Grows linked tables after
+    gives_name word code unnamed is_code has_code kept are_words =
+        let view = with_name address table (record tables.view { word = word }) in
+        let extends : Extends tables.view view = record {
+          word = kept;
+          table_at = (name_extends tables.view address table unnamed).table_at;
+        } in
+        let now : IsFound (record tables { view = view }) address table =
+          still_found
+            (record { extends = extends; mark = λ _ _ has. has; block_at = λ _ _ has. has }) it in
+        let either = which_name tables.view.table_at address table in
+        changes_view linked is_cache view extends are_words
+          (λ at own has. elim (either at own has) [
+            | inr old ↦ inl old
+            | inl same ↦ inr (
+                transport
+                  (λ i. IsNamed linked (record tables { view = view }) (same.0 i) (same.1 i))
+                  (inr (now.has_block,
+                    record {
+                      key = now.key;
+                      is_key = now.is_key;
+                      matches = now.matches;
+                      passed = now.passed;
+                      is_found = now.is_found;
+                      code = code;
+                      is_code = is_code;
+                      has_code = has_code;
+                      is_nested = now.is_nested;
+                    })))
+          ])
+          λ own a b one two. elim (either a own one) [
+            | inl first ↦ elim (either b own two) [
+              | inl second ↦ sym first.0 ∙ second.0
+              | inr old ↦ sym first.0 ∙ is_only b (old ∙ ap some (sym first.1))
+            ]
+            | inr old ↦ elim (either b own two) [
+              | inl second ↦ sym (is_only a (old ∙ ap some (sym second.1))) ∙ second.0
+              | inr also ↦ is_cache.is_unique own a b old also
+            ]
+          ]
+
+mod _ (caller : Caller) (own : ℕ → ℕ) where
+  abbrev executable : Executable
+  executable = caller.executable
+
+  abbrev linked : IsLinked executable
+  linked = caller.is_linked
+
+  mod _ {tables : Tables} (is_cache : IsCache linked tables) {address : ℕ} {table : Table}
+      (it : IsFound linked tables address table) (Then : Memory → Type 0)
+      (goes_on : (later : Tables)
+        → Grows linked tables later
+        → later.view.table_at address ≡ some table
+        → Then (memory_of caller own later)) where
+    if_named : (later : Tables)
+        → Grows linked tables later
+        → (other : Table) → later.view.table_at address ≡ some other
+        → Then (memory_of caller own later)
+    if_named later grows other has = goes_on later grows (
+        has
+        ∙ ap some
+            (has_own_name linked grows.is_cache (still_found linked (adds linked grows) it) other
+              has).0)
+
+    without_code :
+        IsCodeOf executable table 0 → Reads caller (memory_of caller own tables) address λ _. Then
+    without_code is_code =
+        let block = value_in (tables.block_at address) it.has_block in
+        let fits = (is_cache.blocks address block.0 block.1).fits in
+        record {
+          is_inside = (inr (omega only fits.0, omega only fits.2), fits.1);
+          goes_on = λ later grows. elim (inspect (later.view.table_at address)) [
+            | inr (other, has) ↦
+                (later, unchanged linked grows.is_cache, λ _. refl, if_named later grows other has)
+            | inl unnamed ↦
+                let more =
+                  gives_name linked grows.is_cache (still_found linked (adds linked grows) it)
+                    later.view.word 0 unnamed is_code (λ wrong. absurd (omega only wrong))
+                    (λ _ _ has. has) λ _ _ has. inl has in
+                (_, more, λ _. refl,
+                  goes_on _ (grows_twice linked grows more)
+                    (is_now_named later.view.table_at address table))
+          ];
+        }
+
+    with_code : (code : ℕ)
+        → IsCodeOf executable table code
+        → ¬ (code ≡ 0)
+        → Reads caller (memory_of caller own tables) (slot_at address code_slot) λ n memory.
+          (n ≡ 0 → Exchanges caller memory (slot_at address code_slot) 0 code λ _. Then)
+          × (¬ (n ≡ 0) → Then memory)
+    with_code code is_code any =
+        let block = value_in (tables.block_at address) it.has_block in
+        let fits = (is_cache.blocks address block.0 block.1).fits in
+        let at = slot_at address code_slot in
+        let is_head =
+          (fits_in_block linked is_cache block.1 address it.key.head
+              (omega only any, omega only any) it.matches.0).if_head
+            refl in
+        let has_room : 0 < count_below executable block.0.head =
+          subst (λ n. 0 < n)
+            (sym (full_key_head linked it.is_key).below ∙ ap (count_below executable) is_head)
+            (has_code_slot linked table it.is_key.head code it.is_key.has_head is_code any) in
+        let within : IsWithin executable address block.0 at =
+          (omega only has_room, omega only any) in
+        let is_below : at < address = omega only fits.0 in
+        let is_plain : IsPlain caller tables at = λ _ grows.
+          block_word linked grows.is_cache (grows.block_at _ _ block.1) at within
+            (omega only (fits.0, fits.1)) λ child. omega only (child, is_below) in
+        let shared = (is_plain _ (unchanged linked is_cache)).0 in
+        let state : (later : Tables)
+            → Grows linked tables later
+            → ((later.view.word at ≡ none) × (later.view.table_at address ≡ none))
+              ⊎ (0 < or_zero (later.view.word at) × Then (memory_of caller own later)) =
+          λ later grows. elim (inspect (later.view.table_at address)) [
+            | inr (other, has) ↦
+                let named =
+                  has_own_name linked grows.is_cache (still_found linked (adds linked grows) it)
+                    other has in
+                let is_set =
+                  code_is_set linked table code named.1.code is_code any
+                    (subst (λ own. IsCodeOf executable own named.1.code) named.0 named.1.is_code) in
+                inr (subst⁻¹ (λ found. 0 < or_zero found) (named.1.has_code is_set) is_set,
+                  if_named later grows other has)
+            | inl unnamed ↦ elim (inspect (later.view.word at)) [
+              | inl empty ↦ inl (empty, unnamed)
+              | inr (n, has) ↦
+                  let wrong =
+                    sym unnamed
+                    ∙ ((fits_in_block linked grows.is_cache (grows.block_at _ _ block.1) at n within
+                          has).if_own
+                        (inl is_below)).1 in
+                  absurd (grind_qf only wrong)
+            ]
+          ] in
+        reads_plain caller (memory_of caller own tables) at is_cache is_plain _ λ now before.
+          (λ _. record {
+            is_inside = is_cache_word caller at shared;
+            fails = λ later grows differs.
+                let whole = grows_twice linked before grows in
+                elim (state later whole) [
+                  | inl empty ↦ absurd (differs ((is_plain later whole).1 ∙ ap or_zero empty.0))
+                  | inr done ↦ done.1
+                ];
+            succeeds = λ later grows was_zero small.
+                let whole = grows_twice linked before grows in
+                elim (state later whole) [
+                  | inr done ↦ absurd (omega only (done.0, sym (is_plain later whole).1 ∙ was_zero))
+                  | inl empty ↦
+                      let after = record later {
+                        view = with_name address table (filled at code later.view);
+                      } in
+                      let has_name = is_now_named later.view.table_at address table in
+                      let is_word : IsWord linked after at code =
+                        of_block address block.0 (whole.block_at _ _ block.1) within
+                          (omega only (fits.0, fits.1))
+                          (record {
+                            if_head = λ same. absurd (omega only (same, is_below));
+                            if_link = λ child. absurd (omega only (child, is_below));
+                            if_key = λ low _. absurd (omega only (low, is_below));
+                            if_own = λ _. (table, has_name,
+                                λ position has_position same. absurd (
+                                  not_the_code linked address code has_position is_code any
+                                    (omega only fits.0) same));
+                          }) in
+                      let more =
+                        gives_name linked grows.is_cache (still_found linked (adds linked whole) it)
+                          (filled at code later.view).word code empty.1 is_code
+                          (λ _. is_now_filled later.view at code)
+                          (fill_extends later.view at code empty.0).word
+                          λ other n has. elim (same_or_not at other) [
+                            | inl same ↦
+                                let also : code ≡ n = ap or_zero (
+                                  sym (is_now_filled later.view at code)
+                                  ∙ ap (filled at code later.view).word same
+                                  ∙ has) in
+                                inr (omega only (also, small),
+                                  transport (λ i. IsWord linked after (same i) (also i)) is_word)
+                            | inr differs ↦ inl (grind_qf only (differs, has))
+                          ] in
+                      (after, more,
+                        word_after_fill executable later at code (not_counter caller at shared),
+                        goes_on after (grows_twice linked whole more) has_name)
+                ];
+          },
+            λ nonzero. elim (state now before) [
+              | inl empty ↦ absurd (nonzero (ap or_zero empty.0))
+              | inr done ↦ done.1
+            ])
+
+mod _ (caller : Caller) where
+  pub intern_spec :
+      {room : ℕ} {memory : Memory} (table : Table) (head code : ℕ) ⦃has_outer : HasOuter table⦄
+      → 6 ≤ room
+      → caller.MayRunOut
+      → IsCache caller.is_linked memory.tables
+      → head_for caller.executable table ≡ some head
+      → IsNested caller.executable table
+      → IsCodeOf caller.executable table code
+      → GivesKey caller memory table (key_count caller.executable head)
+      → Returns caller room intern
+          [ head, key_count caller.executable head, code ]
+          memory
+          λ result after.
+            (after.tables.view.table_at result ≡ some table)
+            × (after.scratch_word ≡ memory.scratch_word)
+  intern_spec {room} {memory} table head code ⦃has_outer⦄ has_room runs_out is_cache has_head
+        is_nested is_code gives_key Then goes_on =
+      let executable = caller.executable in
+      let linked = caller.is_linked in
+      let own = memory.scratch_word in
+      let count = key_count executable head in
+      begin caller omega refl λ _ _.
+        measure_key_spec caller own is_cache table head has_head gives_key has_outer _ omega
+          runs_out _
+          λ it depth shallow is_depth.
+            let n = depth * 2 ^ 32 + it.hash / 2 ^ 32 in
+            let key : Key = record { head = n / 2 ^ 32 * depth_unit + head; word = it.word } in
+            let high : n / 2 ^ 32 ≡ depth = omega only it.fit.0 in
+            let low : bit_and n 0xFFFF_FFFF ≡ it.hash / 2 ^ 32 =
+              bit_and-two-pow-sub-one 32 n ∙ (omega only it.fit.0) in
+            let is_key : IsKeyOf executable memory.tables.view key table = record {
+              head = head;
+              has_head = has_head;
+              words = it.are_words;
+              heads = λ index. head_at memory.tables.view head (it.word index);
+              are_heads = λ index inside. elim (same_or_not head const_head) [
+                | inl is_const ↦ inl (inl is_const, grind_qf only is_const)
+                | inr not_const ↦ elim (same_or_not (it.word index) 1) [
+                  | inl is_one ↦ inl (inr is_one, grind_qf only is_one)
+                  | inr not_one ↦
+                      let found =
+                        has_head_word linked is_cache head has_outer has_head
+                          (it.are_words index inside) not_const not_one in
+                      inr (not_const, not_one, found.0, grind_qf only (not_const, not_one, found.1),
+                        found.1)
+                ]
+              ];
+              is_shallow = subst (λ own. own ≤ max_nesting) it.is_depth shallow;
+              with_depth =
+                  ap (λ own. own * depth_unit + head)
+                    (high ∙ is_depth ∙ λ i. cond (ltb head vtable_flag) (it.is_depth i) 0);
+            } in
+            let full = full_key_head linked is_key in
+            (omega only has_room, (omega only full.is_head.fits.1,
+              search_spec caller own is_cache table head has_head gives_key key full it.are_words _
+                _ (omega only has_room) runs_out (omega only (low, it.fit.0)) _
+                λ address now before outcome.
+                  let at =
+                    subst (λ hash. IsFoundAt executable key now hash address)
+                      (low ∙ λ i. it.is_hash i / 2 ^ 32) outcome in
+                  let found : IsFound linked now address table = record {
+                    has_block = at.0;
+                    key = key;
+                    is_key = still_key executable before.extends is_key;
+                    matches = at.1;
+                    passed = at.2;
+                    is_found = at.3;
+                    is_nested = is_nested;
+                  } in
+                  let ends : (later : Tables)
+                      → Grows linked now later
+                      → later.view.table_at address ≡ some table
+                      → Then address (memory_of caller own later) =
+                    λ later grows has.
+                      goes_on address _
+                        (record {
+                          is_cache = grows.is_cache;
+                          extends = before.extends then grows.extends;
+                        })
+                        (has, refl) in
+                  (λ is_none. reads_first caller own _ _ _ (
+                      without_code caller own before.is_cache found (Then address) ends
+                        (subst (IsCodeOf executable table) is_none is_code)),
+                    with_code caller own before.is_cache found (Then address) ends code is_code)))

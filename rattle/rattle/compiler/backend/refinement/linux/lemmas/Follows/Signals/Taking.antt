@@ -1,0 +1,336 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread takes only its own trap or a fatal signal, and no unmarked thread notices.
+--
+-- This restates a few lines of the model's `Linux/Signal/Pending.antt`.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Executable use Subscription
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    IsGroup, IsSpared, aims_at, has_signal, has_trap, is_deadly, is_held, is_lethal, is_trap_among,
+    is_trap_for, known_in, listing, other_than, threatens, trap_signo
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use
+    all_erase, any_erase, erase_keeps_any, filter_keeps_any
+from Rattle.linux.specs.Lemmas.Follows.Signals.Quiet use
+    held_is_hidden, offered_is_fatal, pipe_is_hidden, task_is, threat_is_due, trap_is_for
+from Rattle.linux.specs.Lemmas.Follows.Signals.Steps use KeepsOthers
+from RattleLanguage.Options use is_some
+from RattleX86Words.Proofs.Bits use bit-zero
+from X86.Base.Bits use toNat
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use eqBits, eqNat, eqOption, eqPair, !◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use and_left, and_right, by_cases, by_option, eq_of_beq, false_of_not
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Signal use SIGKILL, SIGPIPE, Signo
+from X86User.Linux.Interface use SigInfo, eqSigInfo
+from X86User.Linux.Return use State-deliverable
+from X86User.Linux.Signal.Pending use
+    KernelTask-accepts, State-hides, State-nextSignal, State-recipients, dequeueRank, eqDisposition,
+    isFor, sigismember
+use X86User.Linux.State
+from X86User.Linux.State use KernelTask, ProcessState, State
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use
+    all_of_forall, all_of_mem, any_append, any_map, any_of_mem, forall_mem_cons, mem_filter,
+    mem_of_any, of_find?
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub finds_any : {A : Type 0} (test : A → Bool) (items : List A)
+    → List.any items test ≡ true
+    → Option.isSome (List.find? test items) ≡ true
+finds_any _ [] never = never
+finds_any test (first ∷ rest) holds = grind_qf (finds_any test rest)
+
+pub in_filter : {A : Type 0} (test : A → Bool) {it : A} (items : List A)
+    → it ∈ items
+    → test it ≡ true
+    → it ∈ List.filter test items
+in_filter _ _ ◌∈◌.head passes = simp passes ◌∈◌.head
+in_filter test (first ∷ rest) (◌∈◌.tail member) passes =
+    by_cases (test first) (λ on. simp on (◌∈◌.tail (in_filter test rest member passes)))
+      λ off. simp off (in_filter test rest member passes)
+
+has_least : {A : Type 0} (rank : A → ℕ) (first : A) (rest : List A)
+    → (it : A) × it ∈ first ∷ rest × ((other : A) → other ∈ first ∷ rest → rank it ≤ rank other)
+has_least rank first [] = (first, ◌∈◌.head,
+    forall_mem_cons {P = λ other. rank first ≤ rank other} {y = first} {xs = []} (omega only)
+      λ _ member. elim member [ ])
+has_least rank first (second ∷ rest) =
+    let (it, member, least) = has_least rank second rest in
+    let order : rank first ≤ rank it ⊎ rank it ≤ rank first = omega only in
+    elim order [
+      | inl lower ↦ (first, ◌∈◌.head,
+          forall_mem_cons {P = λ other. rank first ≤ rank other} {y = first} {xs = second ∷ rest}
+            (omega only) λ other listed. omega only (lower, least other listed))
+      | inr higher ↦ (it, ◌∈◌.tail member,
+          forall_mem_cons {P = λ other. rank it ≤ rank other} {y = first} {xs = second ∷ rest}
+            higher least)
+    ]
+
+finds_least : {A : Type 0} (rank : A → ℕ) {it : A} (items : List A)
+    → it ∈ items
+    → Option.isSome (List.find? (λ least. List.all items λ other. rank least ≤ᵇ rank other) items)
+      ≡ true
+finds_least _ [] member = elim member [ ]
+finds_least {A} rank (first ∷ rest) _ =
+    let (it, member, least) = has_least rank first rest in
+    let is_least = λ (one : A). List.all (first ∷ rest) λ other. rank one ≤ᵇ rank other in
+    finds_any is_least (first ∷ rest) (
+      any_of_mem is_least member (
+        all_of_forall (λ other. rank it ≤ᵇ rank other) (first ∷ rest)
+          λ other listed. grind_qf only (least other listed)))
+
+mod _ {world : Subscription} (kernel : State) (slot : ℕ)
+    (group : IsGroup world kernel.current) where
+  pub recipient_accepts : (it : SigInfo)
+      → List.contains (State-recipients kernel it) slot ≡ true
+      → KernelTask-accepts (State.task kernel slot) it ≡ true
+  unfolding State-recipients
+  recipient_accepts it named =
+      let hears =
+        λ (task : KernelTask). KernelTask-accepts task it && ! State-hides kernel task it in
+      let (entry, member, is_slot) = mem_of_any _ (List.filter hears kernel.tasks) (
+        sym (
+          any_map (λ (task : KernelTask). task.thread) (λ who. slot == who)
+            (List.filter hears kernel.tasks))
+        ∙ named) in
+      let (is_task, does_hear) = mem_filter hears kernel.tasks member in
+      let same : slot ≡ entry.thread = grind_qf only is_slot in
+      ap (λ task. KernelTask-accepts task it)
+        (task_is kernel slot entry
+          (ap (listing kernel.tasks) same ∙ group.listed.has_all entry is_task))
+      ∙ and_left (KernelTask-accepts entry it) _ does_hear
+
+mod _ {world : Subscription} (kernel : State) (slot : ℕ) (group : IsGroup world kernel.current)
+    (own : KernelTask) (found : listing kernel.tasks slot ≡ some own) where
+  abbrev set : U64
+  set = State-deliverable kernel slot true
+
+  is_hidden : group.blocks_pipe && sigismember set SIGPIPE ≡ false
+  unfolding State-deliverable
+  is_hidden =
+      by_cases (Option.isSome kernel.groupExit)
+        (λ on. simp on unfold sigismember in grind_qf only (bit-zero 64 12))
+        λ off. simp off (pipe_is_hidden kernel slot group own found)
+
+  lacks_held : (signo : Signo) → is_held kernel.tasks signo ≡ true → sigismember set signo ≡ false
+  unfolding State-deliverable
+  lacks_held signo held =
+      by_cases (Option.isSome kernel.groupExit)
+        (λ on. simp on unfold sigismember in bit-zero 64 (signo - 1))
+        λ off. simp off (held_is_hidden kernel slot group own found signo held)
+
+  lacks_kill : is_some kernel.groupExit && sigismember set SIGKILL ≡ false
+  unfolding State-deliverable sigismember
+  lacks_kill =
+      by_option kernel.groupExit (λ alive. rw alive) λ _ ending. simp ending (bit-zero 64 8)
+
+  abbrev is_offered : SigInfo → Bool
+  is_offered it = isFor (State.task kernel slot).tid it && sigismember set it.signo
+
+  is_alive : (it : SigInfo) → is_offered it ≡ true → kernel.groupExit ≡ none
+  unfolding State-deliverable sigismember
+  is_alive it offered =
+      by_option kernel.groupExit (λ alive. alive)
+        λ _ ending.
+          let lacks : sigismember set it.signo ≡ false = simp ending (bit-zero 64 (it.signo - 1)) in
+          absurd (false≢true (sym lacks ∙ and_right _ _ offered))
+
+  pub next_is_fatal : (it : SigInfo)
+      → State-nextSignal kernel slot set ≡ some it
+      → (is_trap_for (toNat own.tid) it || is_deadly world kernel.pid it.signo ≡ true)
+        × (kernel.groupExit ≡ none)
+  unfolding State-nextSignal
+  next_is_fatal it next =
+      let facts = mem_filter is_offered kernel.pending (of_find? _ _ next).0 in
+      (offered_is_fatal kernel slot group own found set is_hidden lacks_held lacks_kill it
+          (all_of_mem (known_in group kernel.groupExit kernel.tasks) facts.0 group.only_known)
+          facts.1,
+        is_alive it facts.1)
+
+  pub has_signo : (is_panic : Bool)
+      → has_trap (other_than is_panic) kernel.pending (toNat own.tid) ≡ false
+      → (it : SigInfo) → it ∈ kernel.pending
+      → is_trap_for (toNat own.tid) it ≡ true
+      → it.signo ≡ trap_signo is_panic
+  has_signo is_panic no_other _ member aimed =
+      grind_qf only
+        (no_other, aimed, any_of_mem (is_trap_among (other_than is_panic) (toNat own.tid)) member)
+
+  pub next_is_pending :
+      (it : SigInfo) → State-nextSignal kernel slot set ≡ some it → it ∈ kernel.pending
+  unfolding State-nextSignal
+  next_is_pending _ next = (mem_filter is_offered kernel.pending (of_find? _ _ next).0).0
+
+  has_next : (it : SigInfo)
+      → it ∈ List.filter is_offered kernel.pending
+      → State-nextSignal kernel slot set ≢ none
+  unfolding State-nextSignal
+  has_next _ member nothing = false≢true (
+      ap Option.isSome (sym nothing)
+      ∙ finds_least dequeueRank (List.filter is_offered kernel.pending) member)
+
+  pub spared_if_none : State-nextSignal kernel slot set ≡ none → IsSpared kernel.current own
+  unfolding State-deliverable
+  spared_if_none nothing alive = false_of_not _ λ threatened.
+      let (it, member, due) = threat_is_due kernel slot group own found threatened in
+      has_next it (in_filter is_offered kernel.pending member (simp alive due)) nothing
+
+  mod _ (is_panic : Bool)
+      (no_other : has_trap (other_than is_panic) kernel.pending (toNat own.tid) ≡ false)
+      (due : has_signal kernel.pending (toNat own.tid) ≡ true)
+      (is_open : kernel.groupExit ≡ none → sigismember set (trap_signo is_panic) ≡ true) where
+    trap_is_offered :
+        kernel.groupExit ≡ none
+        → (it : SigInfo) × it ∈ List.filter is_offered kernel.pending × (dequeueRank it ≡ 0)
+    trap_is_offered alive =
+        let (it, member, aimed) = mem_of_any _ kernel.pending due in
+        let open_to =
+          ap (sigismember set) (has_signo is_panic no_other it member aimed) ∙ is_open alive in
+        (it,
+          in_filter is_offered kernel.pending member (
+            grind_qf only (open_to, aimed, trap_is_for own.tid it,
+              ap (λ (entry : KernelTask). isFor entry.tid it) (task_is kernel slot own found))),
+          grind_qf only aimed)
+
+    pub finds_trap : kernel.groupExit ≡ none → State-nextSignal kernel slot set ≢ none
+    finds_trap alive = has_next _ (trap_is_offered alive).1
+
+    pub trap_comes_first : (it : SigInfo)
+        → State-nextSignal kernel slot set ≡ some it
+        → is_trap_for (toNat own.tid) it ≡ true
+    unfolding State-nextSignal
+    trap_comes_first it next =
+        let (fatal, alive) = next_is_fatal it next in
+        let (_, member, is_first) = trap_is_offered alive in
+        let offered = List.filter is_offered kernel.pending in
+        let is_least =
+          (of_find? (λ one. List.all offered λ other. dequeueRank one ≤ᵇ dequeueRank other) offered
+            next).1 in
+        let is_later : is_lethal it.signo ≡ true → 0 < dequeueRank it =
+          λ kills. unfold dequeueRank in grind_qf only kills in
+        grind_qf only (fatal, is_first, is_later,
+          all_of_mem (λ other. dequeueRank it ≤ᵇ dequeueRank other) member is_least)
+
+  abbrev is_taken : Option SigInfo → SigInfo → Bool
+  is_taken next other = next == some other
+
+  abbrev hearing : Option SigInfo → List ℕ
+  hearing next = List.flatMap (State-recipients kernel) (List.ofOption next)
+
+  abbrev woken_by : Option SigInfo → List ℕ
+  woken_by next =
+      hearing next ++ List.filter (λ who. ! List.contains (hearing next) who) kernel.spuriouslyWoken
+
+  abbrev seen : List (Signo × ℕ)
+  seen =
+      List.map (λ (it : SigInfo). (it.signo, slot))
+        (List.filter (λ it. it.processDirected) kernel.pending)
+
+  abbrev after_taking : Option SigInfo → ProcessState
+  after_taking next = record kernel.current {
+    pending = List.eraseP (is_taken next) kernel.pending;
+    picked = none;
+    spuriouslyWoken = woken_by next;
+    wokenFor = seen ++ List.filter (λ it. ! List.contains seen it) kernel.wokenFor;
+  }
+
+  abbrev next : Option SigInfo
+  next = State-nextSignal kernel slot set
+
+  mod _ (other : ℕ) (theirs : KernelTask) (differ : other ≢ slot)
+      (listed : listing kernel.tasks other ≡ some theirs) where
+    is_apart : toNat theirs.tid ≢ toNat own.tid
+    is_apart same = differ (group.listed.distinct other slot theirs own listed found same)
+
+    leaves_alone : (test : SigInfo → Bool)
+        → ((it : SigInfo) → next ≡ some it → test it ≡ false)
+        → List.any (after_taking next).pending test ≡ List.any kernel.pending test
+    leaves_alone test fails =
+        erase_keeps_any test (is_taken next) (known_in group kernel.groupExit kernel.tasks)
+          (λ it _ passes.
+            false_of_not _ λ on. false≢true (sym (fails it (eq_of_beq next (some it) on)) ∙ passes))
+          kernel.pending group.only_known
+
+    mod _ (spared : IsSpared kernel.current theirs) where
+      is_not_theirs : (it : SigInfo) → next ≡ some it → KernelTask-accepts theirs it ≡ false
+      is_not_theirs it is_next =
+          let (fatal, alive) = next_is_fatal it is_next in
+          grind_qf only (fatal, spared alive, is_apart, trap_is_for theirs.tid it,
+            any_of_mem (threatens theirs) (next_is_pending it is_next))
+
+      does_not_hear : List.contains (hearing next) other ≡ false
+      does_not_hear =
+          by_option next (λ nothing. rw nothing)
+            λ it is_next.
+              let test : ℕ → Bool = λ who. other == who in
+              let unheard : List.any (State-recipients kernel it) test ≡ false =
+                false_of_not _ λ on. false≢true (
+                  sym (is_not_theirs it is_next)
+                  ∙ ap (λ task. KernelTask-accepts task it)
+                      (sym (task_is kernel other theirs listed))
+                  ∙ recipient_accepts kernel other group it on) in
+              rw is_next (grind_qf only (unheard, any_append (State-recipients kernel it) [] test))
+
+      is_not_woken :
+          List.contains (woken_by next) other ≡ List.contains kernel.spuriouslyWoken other
+      is_not_woken =
+          let test : ℕ → Bool = λ who. other == who in
+          let is_new : ℕ → Bool = λ who. ! List.contains (hearing next) who in
+          grind_qf only (does_not_hear,
+            any_append (hearing next) (List.filter is_new kernel.spuriouslyWoken) test,
+            filter_keeps_any test is_new
+              (λ who same. rw (← eq_of_beq other who same, does_not_hear)) kernel.spuriouslyWoken)
+
+  pub taking_is_group : IsGroup world (after_taking next)
+  taking_is_group = record {
+    is_usual = group.is_usual;
+    are_default = group.are_default;
+    is_killable = group.is_killable;
+    was_sent = group.was_sent;
+    orders_once = group.orders_once;
+    is_single = group.is_single;
+    pipe_can_change = group.pipe_can_change;
+    blocks_pipe = group.blocks_pipe;
+    masks = group.masks;
+    has_no_handler = group.has_no_handler;
+    is_not_replaced = group.is_not_replaced;
+    listed = group.listed;
+    only_known =
+        all_erase (known_in group kernel.groupExit kernel.tasks) (is_taken next) kernel.pending
+          group.only_known;
+    has_targets = λ number due.
+        group.has_targets number (any_erase (aims_at number) (is_taken next) kernel.pending due);
+  }
+
+  pub taking_keeps : KeepsOthers slot kernel.current (after_taking next)
+  taking_keeps = record {
+    entries = λ other theirs differ listed. (listed,
+        λ wanted.
+          leaves_alone other theirs differ listed (is_trap_among wanted (toNat theirs.tid))
+            λ it is_next.
+              grind_qf only ((next_is_fatal it is_next).0, is_apart other theirs differ listed));
+    threats = λ other theirs differ listed. elim [
+      | inl spared ↦
+          leaves_alone other theirs differ listed (threatens theirs)
+            λ it is_next. grind_qf only (is_not_theirs other theirs differ listed spared it is_next)
+      | inr alone ↦ absurd (differ (sym (alone slot (group.listed.each slot own found).2)))
+    ];
+    woken = λ other theirs differ listed. elim [
+      | inl spared ↦ λ off. is_not_woken other theirs differ listed spared ∙ off
+      | inr alone ↦ absurd (differ (sym (alone slot (group.listed.each slot own found).2)))
+    ];
+    ending = λ it. it;
+    fatal = λ _ it. it;
+    filter = λ _ _ it. it;
+    held = λ _ it. it;
+    given = refl;
+    table = refl;
+    pipe = λ it. it;
+  }

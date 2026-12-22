@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moving lanes about in 512 bits.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Direct use of_size, source, zmm
+from Rattle.assembly_theory.specs.Lemmas.Direct.Performs use IsRight, Wide, by_operands, toNat-lane
+from Rattle.assembly_theory.specs.Lemmas.Lanes use joined-own, lane-div, lane-mod
+from Rattle.assembly_theory.specs.Lemmas.Vectors use fills-lt
+from Rattle.x64.specs.Operand use byte
+from RattleAssembly.Forms use are_far
+from RattleAssembly.Operands use Width, width32, width64
+from RattleAssembly.Proofs.Lanes use joined-cong
+from RattleAssembly.State use Size, bits, joined, lane, size32, size64, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleX86Arithmetic.Proofs.Wide use pow-mul
+from RattleX86Instructions.Vectors use unmasked_operands
+from RattleX86Words.Proofs.Lanes use lane-append, lane-lane, lane-mapLanes, lane-ofLanes
+from RattleX86Words.Proofs.Words use field_value, toNat-mod, toNat-ofNat_of_lt, toNat-slice
+from X86.Arith.Shuffle use ShuffleOp-apply, VpermOp-apply, alignRight, pickLanes, shuffleGroups
+use X86.Base.Bits
+from X86.Base.Bits use Bits, field, toNat
+use X86.Insn.Instr as Model
+from X86.Insn.Simd.MmxOperand use OrMmx-run
+use X86.Insn.Simd.SimdShuffle
+from X86.Insn.Simd.VecOperand use Operands-run, Shape-noFaultSuppression, VecFn
+from X86.Std.BitVec use append
+from X86.Syntax.Instr use Instr
+from X86.Syntax.LaneSize use ShuffleOp-lane
+from X86.Syntax.Operand use Encoding, Length
+from X86.Syntax.VecShape use Packed-operands, Unary-operands
+from native.Bool use ltb
+from std.Bool use cond, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub count_of : Size → ℕ
+count_of = V.lane_count V.bits512
+
+all_bits : (size : Size) → 512 ≡ bits size * count_of size
+all_bits size8 = refl
+all_bits _ = refl
+
+-- Each lane of the result is the one that we compute.
+pub by_lanes :
+    {it : Instr} (size : Size) (to a : ℕ) (b : V.Source) (theirs : VecFn)
+    (ours : (old a b index : ℕ) → ℕ)
+    → are_far to a b ≡ true
+    → Model.exec it
+      ≡ Operands-run
+          (unmasked_operands Encoding.evex Length.v512 (of_size size) (zmm to) (zmm a) (source b))
+          Shape-noFaultSuppression theirs
+    → ((x y z : Bits 512) (k : ℕ)
+        → k < count_of size
+        → toNat (Bits.lane (theirs 512 x y z) (bits size) k) ≡ ours (toNat x) (toNat y) (toNat z) k)
+    → Wide (λ s. V.fetch 64 b s λ n. W.fill to s size (ours (s.vector to) (s.vector a) n)) it
+unfolding Shape-noFaultSuppression
+by_lanes size to a b theirs ours is_valid runs each =
+    by_operands to a b (of_size size) (of_size size) Shape-noFaultSuppression theirs
+      (λ x y z. joined size (count_of size) (ours x y z)) is_valid runs refl
+      (λ x y z.
+        let it = theirs 512 x y z in
+        sym (toNat-mod it)
+        ∙ ap (λ n. toNat it % 2 ^ n) (all_bits size)
+        ∙ sym (joined-own size (count_of size) (toNat it))
+        ∙ joined-cong size _ _ _ λ k is_in. sym (toNat-lane size it k) ∙ each x y z k is_in)
+      λ x y z. fills-lt size V.bits512 (ours x y z)
+
+of_two : (size : Size) (low high : Bits 512) (k : ℕ)
+    → toNat (Bits.lane (append high low) (bits size) k)
+      ≡ W.lane_of_two size k (toNat low) (toNat high)
+of_two size low high k = rw (lane-append (bits size) (count_of size) low high k (all_bits size)) (
+    by_cases (ltb k (count_of size)) (λ it. rw it (toNat-lane size low k))
+      λ it. rw it (toNat-lane size high (k - count_of size)))
+
+picks :
+    (order k : ℕ) → order < 256 → k / 4 * 4 + field (byte order) (2 * k % 8) 2 ≡ V.picked order k
+picks order k is_byte =
+    let place : 2 * k % 8 ≡ 2 * (k % 4) = omega in
+    rw (place, field_value (byte order) (2 * (k % 4)) 2, toNat-ofNat_of_lt 8 order is_byte,
+      pow-mul 2 2 (k % 4))
+
+slides : (size : Size) (count : ℕ) (low high : Bits 512) (k : ℕ)
+    → k < count_of size
+    → toNat (Bits.lane (alignRight (bits size * count) high low) (bits size) k)
+      ≡ W.lane_of_two size (count + k) (toNat low) (toNat high)
+unfolding alignRight
+slides size count low high k is_in =
+    let both = toNat (append high low) in
+    toNat-lane size _ k
+    ∙ ap (lane size k) (toNat-slice (append high low) (bits size * count) 512)
+    ∙ ap (λ n. lane size k (both / 2 ^ (bits size * count) % 2 ^ n)) (all_bits size)
+    ∙ lane-mod size (count_of size) k _ is_in
+    ∙ lane-div size count k both
+    ∙ sym (toNat-lane size (append high low) (count + k))
+    ∙ of_two size low high (count + k)
+
+looks_up : {n : ℕ} (size : Size) (table : Bits n) (indices : Bits 512) (k : ℕ)
+    → k < 512 / bits size
+    → Bits.lane (pickLanes (bits size) table indices) (bits size) k
+      ≡ Bits.lane table (bits size) (lane size k (toNat indices) % (n / bits size))
+unfolding pickLanes
+looks_up size table indices k is_in =
+    lane-mapLanes (bits size) _ indices k is_in ∙ rw (toNat-lane size indices k)
+
+runs : Unit {0}
+unfolding Model.exec SimdShuffle.run OrMmx-run Unary-operands Packed-operands ShuffleOp-lane
+    ShuffleOp-apply VpermOp-apply shuffleGroups
+runs = tt
+
+pub shuffle : (to from order : ℕ) → IsRight (W.shuffle to from order)
+unfolding runs
+shuffle to from order is_valid =
+    by_lanes size32 to to (V.vreg from) (λ _ _ _ z. shuffleGroups 32 4 (byte order) z z)
+      (λ _ _ z k. lane size32 (V.picked order k) z) (grind_qf only is_valid) refl
+      λ _ _ z k is_in.
+        let either : cond (ltb (k % 4) 2) z z ≡ z = grind_qf in
+        ap toNat (lane-ofLanes 512 32 _ k is_in)
+        ∙ rw (either, picks order k (grind_qf only is_valid)) (toNat-lane size32 z _)
+
+pub slide :
+    (w : Width) (to high : ℕ) (low : V.Source) (count : ℕ) → IsRight (W.slide w to high low count)
+unfolding runs
+slide width32 to high low count is_valid =
+    let few : count < 16 = grind_qf only is_valid in
+    let start : 32 * toNat (byte count) % 512 ≡ 32 * count =
+      omega (toNat-ofNat_of_lt 8 count omega) in
+    by_lanes size32 to high low (λ n _. alignRight (32 * toNat (byte count) % n))
+      (λ _ y z k. W.lane_of_two size32 (count + k) z y) (grind_qf only is_valid) refl
+      λ _ y z k is_in. rw start (slides size32 count z y k is_in)
+slide width64 to high low count is_valid =
+    let few : count < 8 = grind_qf only is_valid in
+    let start : 64 * toNat (byte count) % 512 ≡ 64 * count =
+      omega (toNat-ofNat_of_lt 8 count omega) in
+    by_lanes size64 to high low (λ n _. alignRight (64 * toNat (byte count) % n))
+      (λ _ y z k. W.lane_of_two size64 (count + k) z y) (grind_qf only is_valid) refl
+      λ _ y z k is_in. rw start (slides size64 count z y k is_in)
+
+pub pick_blocks : (to a : ℕ) (b : V.Source) (order : ℕ) → IsRight (W.pick_blocks to a b order)
+unfolding runs
+pick_blocks to a b order is_valid =
+    by_lanes size64 to a b (λ n _. shuffleGroups 128 (n / 128) (byte order))
+      (λ _ y z k. lane size64 (V.picked order (k / 2) * 2 + k % 2) (cond (ltb k 4) y z))
+      (grind_qf only is_valid) refl
+      λ _ y z k is_in.
+        let block = V.picked order (k / 2) in
+        let is_early : ltb (k / 2 % 4) 2 ≡ ltb k 4 = grind_qf only is_in in
+        let from = λ (x : Bits 512).
+          ap toNat (lane-lane x 128 64 2 block (k % 2) refl omega ∙ ap (Bits.lane x 64) omega)
+          ∙ toNat-lane size64 x (block * 2 + k % 2) in
+        ap toNat (
+          ap (Bits.lane _ 64) omega
+          ∙ sym (lane-lane _ 128 64 2 (k / 2) (k % 2) refl omega)
+          ∙ ap (λ x. Bits.lane x 64 (k % 2)) (lane-ofLanes 512 128 _ (k / 2) omega))
+        ∙ rw (is_early, picks order (k / 2) (grind_qf only is_valid))
+            (by_cases (ltb k 4) (λ it. rw it (from y)) λ it. rw it (from z))
+
+pub look_up :
+    (size : Size) (to indices : ℕ) (table : V.Source) → IsRight (W.look_up size to indices table)
+unfolding runs
+look_up size8 to indices table is_valid =
+    by_lanes size8 to indices table (λ _ _ y z. pickLanes 8 z y)
+      (λ _ y z k. lane size8 (lane size8 k y % 64) z) is_valid refl
+      λ _ y z k is_in. ap toNat (looks_up size8 z y k is_in) ∙ toNat-lane size8 z _
+look_up size to indices table is_valid =
+    by_lanes size to indices table (λ _ _ y z. pickLanes (bits size) z y)
+      (λ _ y z k. lane size (lane size k y % count_of size) z) is_valid refl
+      λ _ y z k is_in. ap toNat (looks_up size z y k is_in) ∙ toNat-lane size z _
+
+pub look_up_in_two : (size : Size) (to indices : ℕ) (high : V.Source)
+    → IsRight (W.look_up_in_two size to indices high)
+unfolding runs
+look_up_in_two size8 to indices high is_valid =
+    by_lanes size8 to indices high (λ _ x y z. pickLanes 8 (append z x) y)
+      (λ x y z k. W.lane_of_two size8 (lane size8 k y % 128) x z) is_valid refl
+      λ x y z k is_in. ap toNat (looks_up size8 (append z x) y k is_in) ∙ of_two size8 x z _
+look_up_in_two size to indices high is_valid =
+    by_lanes size to indices high (λ _ x y z. pickLanes (bits size) (append z x) y)
+      (λ x y z k. W.lane_of_two size (lane size k y % (2 * count_of size)) x z) is_valid refl
+      λ x y z k is_in. ap toNat (looks_up size (append z x) y k is_in) ∙ of_two size x z _
+
+pub look_up_in_place :
+    (size : Size) (to low : ℕ) (high : V.Source) → IsRight (W.look_up_in_place size to low high)
+unfolding runs
+look_up_in_place size8 to low high is_valid =
+    by_lanes size8 to low high (λ _ x y z. pickLanes 8 (append z y) x)
+      (λ x y z k. W.lane_of_two size8 (lane size8 k x % 128) y z) is_valid refl
+      λ x y z k is_in. ap toNat (looks_up size8 (append z y) x k is_in) ∙ of_two size8 y z _
+look_up_in_place size to low high is_valid =
+    by_lanes size to low high (λ _ x y z. pickLanes (bits size) (append z y) x)
+      (λ x y z k. W.lane_of_two size (lane size k x % (2 * count_of size)) y z) is_valid refl
+      λ x y z k is_in. ap toNat (looks_up size (append z y) x k is_in) ∙ of_two size y z _

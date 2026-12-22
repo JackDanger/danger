@@ -1,0 +1,583 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A library's items as its file has them. Most are bytes, which a dependent decodes only if it uses them.
+
+ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, KnowsItem };
+ghost { from Rattle.types.specs.Internal.Needs use IsFound };
+ghost { use Rattle.types.specs.Internal.Stored as spec };
+ghost { from RattleLemmas.Options use IfSome, IsSome, and_then };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.Option use map as option_map };
+
+use super::like::Like;
+use super::outlines::{Outlines, number_of, sort_numbered};
+use super::reader::Reader;
+use super::sorted::Sorted;
+use crate::closed::Sort;
+use crate::library::needs::{ANY_COUNT, Need, has_sorts, needs_of};
+use crate::{Item, Items, List};
+use base::ItemId;
+use base::checked::to_u32;
+use encoding::{Keys, Compact, Numbers, SharedBytes, Splicer, Words, keys, numbers};
+
+/// The kept items, the likes, three columns with a row for each item, what the items need of other
+/// libraries, and the bytes, which have all the paths and then all the rests.
+pub type Directory = (
+    (List<Item>, List<(Compact, u8)>),
+    (Columns, (List<Listed>, SharedBytes)),
+);
+
+/// An item's id, a like of its sort with as many parameters, and where its path and its rest start.
+/// The last column has one more row, since each ends where the next starts.
+type Columns = (keys::Columns, (numbers::Columns, Words));
+
+/// A start is a word, with the path's in the low half.
+const HALF: u64 = 0x1_0000_0000;
+
+/// A need's id, its sort, and one more than its most parameters, or else 0.
+type Listed = (ItemId, (u8, Compact));
+
+/// An item is its like with its id, unless the bytes hold one like it that the outlines admit. So
+/// even a forged file has only items that keep to its directory.
+#[derive(Drop)]
+pub struct Packed {
+    outlines: Outlines,
+    starts: Words,
+    bytes: SharedBytes,
+}
+
+/// A kept item has no bytes.
+#[derive(Clone, Copy)]
+pub struct Entry {
+    path_start: u32,
+    path_end: u32,
+    start: u32,
+    end: u32,
+}
+
+pub fn pack(krate: &str, items: &[Item]) -> Directory {
+    let (outlines, listed) = outlines_of(items);
+    let are_admitted: Vec<bool> = items.iter().map(|it| outlines.admit(it)).collect();
+    let narrowest = narrowest_of(items, &are_admitted);
+
+    // These come first, so that each row can name one.
+    let (mut kept, mut likes) = (Vec::new(), Vec::new());
+    'narrowest: for &item in &narrowest {
+        kept.push(item.clone());
+    }
+
+    let (mut classes, mut common, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut bytes, mut rests) = (Vec::new(), Rests::new(krate, items));
+    let mut paths_len = 0usize;
+    'items: for (item, &is_admitted) in items.iter().zip(are_admitted.iter()) {
+        starts.push((paths_len, rests.len()));
+        let like = match find_like(item, &narrowest) {
+            Some(like) if is_admitted => like,
+            _ => {
+                classes.push(to_u32(likes.len()));
+                likes.push((compact(kept.len()), 0));
+                kept.push(item.clone());
+                continue;
+            }
+        };
+        classes.push(class_of(like, &mut likes, &mut common).number);
+        if narrowest.iter().any(|it| it.is_clone_of(item)) {
+            continue;
+        }
+
+        let path = item.path().as_str().as_bytes();
+        paths_len = paths_len.saturating_add(path.len());
+        rests.add(path, &item.to_unnamed_bytes(), &mut bytes);
+    }
+    starts.push((paths_len, rests.len()));
+    let words = words_of(&starts, bytes.len());
+    bytes.append(&mut rests.into_bytes());
+
+    let columns = (
+        Sorted::columns(outlines.ids()),
+        (Numbers::columns(&classes), words),
+    );
+    let rest = (List::from_vec(listed), SharedBytes::from_vec(bytes));
+    (
+        (List::from_vec(kept), List::from_vec(likes)),
+        (columns, rest),
+    )
+}
+
+/// The rests come after this many bytes of paths.
+fn words_of(starts: &[(usize, usize)], paths_len: usize) -> Words {
+    let mut words = Vec::with_capacity(starts.len());
+    for &(path, rest) in starts {
+        let (low, high) = (compact(path), compact(paths_len.saturating_add(rest)));
+        words.push(high.number as u64 * HALF + low.number as u64);
+    }
+    Words::of(&words)
+}
+
+/// Each starts with a byte that says how it is written. A spliced one has its path, and not its id.
+#[derive(Drop)]
+enum Rests {
+    Plain(Vec<u8>),
+    Spliced(Splicer),
+}
+
+const PLAIN: u8 = 0;
+
+const SPLICED: u8 = 1;
+
+/// Splicing takes longer than reading, so it is for the large crates that all others read.
+const SPLICED_FROM: usize = 2048;
+
+fn is_lang_item_of(krate: &str, item: &Item) -> bool {
+    item.lang().is_some() && item.path().as_str().split("::").next() == Some(krate)
+}
+
+/// An item's bytes start with its id. Without one, it wouldn't read back in either form.
+fn text_of(path: &[u8], rest: &[u8]) -> Vec<u8> {
+    let (_id, after_id) = rest.split_at(rest.len().min(8));
+    let mut text = after_id.to_vec();
+    text.extend_from_slice(path);
+    text
+}
+
+impl Rests {
+    fn new(krate: &str, items: &[Item]) -> Self {
+        if items.len() >= SPLICED_FROM && items.iter().any(|it| is_lang_item_of(krate, it)) {
+            let texts: Vec<Vec<u8>> = items
+                .iter()
+                .map(|it| text_of(it.path().as_str().as_bytes(), &it.to_unnamed_bytes()))
+                .collect();
+            Rests::Spliced(Splicer::for_texts(&texts))
+        } else {
+            Rests::Plain(Vec::new())
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Rests::Plain(bytes) => bytes.len(),
+            Rests::Spliced(splicer) => splicer.len(),
+        }
+    }
+
+    fn add(&mut self, path: &[u8], rest: &[u8], paths: &mut Vec<u8>) {
+        match self {
+            Rests::Plain(bytes) => {
+                paths.extend_from_slice(path);
+                bytes.push(PLAIN);
+                bytes.extend_from_slice(rest);
+            }
+            Rests::Spliced(splicer) => {
+                splicer.push(SPLICED);
+                splicer.add(&text_of(path, rest));
+            }
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Rests::Plain(bytes) => bytes,
+            Rests::Spliced(splicer) => splicer.into_bytes(),
+        }
+    }
+}
+
+/// For each sort, the first admitted item with the fewest parameters.
+fn narrowest_of<'a>(items: &'a [Item], are_admitted: &[bool]) -> Vec<&'a Item> {
+    let mut narrowest: Vec<&Item> = Vec::new();
+    for (item, &is_admitted) in items.iter().zip(are_admitted.iter()) {
+        let sort = Sort::of(item);
+        if is_admitted
+            && !narrowest.iter().any(|it| Sort::of(it) == sort && width_of(it) <= width_of(item))
+        {
+            narrowest.retain(|it| Sort::of(it) != sort);
+            narrowest.push(item);
+        }
+    }
+    narrowest
+}
+
+fn width_of(item: &Item) -> u32 {
+    item.generics().parameter_count()
+}
+
+fn find_like(item: &Item, narrowest: &[&Item]) -> Option<(Compact, u8)> {
+    let position = narrowest
+        .iter()
+        .position(|it| Sort::of(it) == Sort::of(item))?;
+    let extra = width_of(item).checked_sub(width_of(narrowest.get(position)?))?;
+    Some((compact(position), u8::try_from(extra).ok()?))
+}
+
+/// `common` has the classes that this has given.
+fn class_of(
+    like: (Compact, u8),
+    likes: &mut Vec<(Compact, u8)>,
+    common: &mut Vec<((u32, u8), Compact)>,
+) -> Compact {
+    let key = (like.0.number, like.1);
+    if let Some(known) = common.iter().find(|it| it.0 == key) {
+        return known.1;
+    }
+    let class = compact(likes.len());
+    likes.push(like);
+    common.push((key, class));
+    class
+}
+
+/// Those that a reader will have, but that here each item is its own like.
+fn outlines_of(items: &[Item]) -> (Outlines, Vec<Listed>) {
+    let (mut ids, mut classes, mut likes) = (Vec::new(), Vec::new(), Vec::new());
+    'own: for item in items {
+        classes.push(to_u32(ids.len()));
+        likes.push((compact(ids.len()), 0));
+        ids.push(item.id());
+    }
+
+    let own = Sorted::new(Sorted::columns(&ids));
+    let mut needs = needs_of(items);
+    needs.retain(|it| own.position_of(it.0).is_none());
+
+    let mut listed = Vec::new();
+    'needs: for it in &needs {
+        let count = if it.2 == ANY_COUNT {
+            compact(0)
+        } else {
+            compact(it.2.saturating_add(1))
+        };
+        listed.push((it.0, (number_of(it.1), count)));
+    }
+    let outlines = Outlines::new(
+        own,
+        Numbers::new(Numbers::columns(&classes)),
+        likes,
+        items.to_vec(),
+        needs,
+    );
+    (outlines, listed)
+}
+
+fn compact(count: usize) -> Compact {
+    Compact {
+        number: to_u32(count),
+    }
+}
+
+fn is_like(item: &Item, id: ItemId, like: &Like<'_>) -> bool
+    ensures { result ≡ spec.is_like item.now id like.now }
+{
+    item.id().to_bits() == id.to_bits()
+        && number_of(Sort::of(item)) == number_of(like.sort())
+        && item.generics().parameters().len() == like.parameter_count()
+}
+
+/// A trait's last parameter is its own witness, which it doesn't inherit.
+fn is_intact(item: &Item) -> bool {
+    let generics = item.generics();
+    item.table().is_intact()
+        && (Sort::of(item) != Sort::Trait || generics.inherited() < generics.parameter_count())
+}
+
+impl Packed {
+    pub fn new(directory: Directory) -> Option<Self> {
+        let ((kept, likes), ((ids, (classes, starts)), (listed, bytes))) = directory;
+        let kept = kept.into_vec();
+        if kept.iter().any(|it| !is_intact(it)) || starts.len() <= ids.0.len() {
+            return None;
+        }
+
+        let mut needs = Vec::with_capacity(listed.as_slice().len());
+        'needs: for &(id, (sort, count)) in listed.as_slice() {
+            let parameters = (count.number as usize).checked_sub(1);
+            needs.push((id, sort_numbered(sort), parameters.unwrap_or(ANY_COUNT)));
+        }
+        let own = Sorted::new(ids);
+        Some(Packed {
+            outlines: Outlines::new(own, Numbers::new(classes), likes.into_vec(), kept, needs),
+            starts,
+            bytes,
+        })
+    }
+
+    #[inline]
+    fn id(&self, position: usize) -> Option<ItemId>
+        ensures { result ≡ slice_get self.now.outlines.own.keys.keys position }
+    {
+        self.outlines.own().get(position)
+    }
+
+    #[inline]
+    fn entry(&self, position: usize) -> Option<Entry>
+        ensures { result ≡ spec.entry_at self.now.starts position }
+    {
+        if position >= self.starts.len().saturating_sub(1) {
+            return None;
+        }
+        let (first, last) = (self.starts.get(position), self.starts.get(position + 1));
+        Some(Entry {
+            path_start: (first % HALF) as u32,
+            path_end: (last % HALF) as u32,
+            start: (first / HALF) as u32,
+            end: (last / HALF) as u32,
+        })
+    }
+
+    /// The ids, for other columns to refer to.
+    pub fn id_words(&self) -> Words {
+        self.outlines.own().words()
+    }
+
+    pub(super) fn len(&self) -> usize
+        ensures value { result ≡ length self.now.outlines.own.keys.keys }
+        ensures small { result < 2 ^ 61 }
+    {
+        self.outlines.own().len()
+    }
+
+    #[inline]
+    pub(super) fn position_of(&self, id: ItemId) -> Option<usize> {
+        self.outlines.own().position_of(id)
+    }
+
+    pub(super) fn keys(&self) -> Keys
+        ensures { result ≡ self.now.outlines.own.keys }
+    {
+        self.outlines.own().keys()
+    }
+
+    /// Whether each row gives an item.
+    pub(super) fn is_whole(&self) -> bool
+        ensures { IsTrue result → spec.HaveLikes self.now.outlines }
+    {
+        self.outlines.are_whole()
+    }
+
+    pub(super) fn kept(&self) -> &[Item] {
+        self.outlines.kept()
+    }
+
+    #[inline]
+    pub(super) fn ids(&self) -> &[ItemId]
+        ensures { result.now ≡ self.now.outlines.own.keys.keys }
+    {
+        self.outlines.ids()
+    }
+
+    #[inline]
+    pub(super) fn outline<R: Reader>(&self, position: usize) -> Option<Need>
+        ensures { result ≡ option_map spec.outline_of (spec.item_in R-Reader.meaning self.now position) }
+    {
+        let id = self.id(position)?;
+        let like = self.outlines.like_at(position)?;
+        Some((id, like.sort(), like.parameter_count()))
+    }
+
+    /// It is `None` for a spliced item.
+    pub(super) fn path(&self, position: usize) -> Option<&[u8]> {
+        let entry = self.entry(position)?;
+        if entry.start == entry.end {
+            return Some(self.outlines.like_at(position)?.path());
+        }
+        Some(self.slices_at(position)?.0)
+    }
+
+    /// For a spliced item, this takes a fraction of the time that decoding does.
+    pub(super) fn has_path(&self, position: usize, path: &[u8]) -> Option<bool> {
+        if let Some(own) = self.path(position) {
+            return Some(own == path);
+        }
+        let entry = self.entry(position)?;
+        let (start, end) = (entry.start as usize + 1, entry.end as usize);
+        let whole = encoding::unsplice(Vec::with_capacity(256), self.bytes.as_slice(), start, end)?;
+        let len = entry.path_end.saturating_sub(entry.path_start) as usize;
+        Some(len == path.len() && whole.ends_with(path))
+    }
+
+    /// Its path and the rest, unless it is kept or needs other bytes.
+    fn slices_at(&self, position: usize) -> Option<(&[u8], &[u8])>
+        ensures {
+            IfSome result λ it.
+              (id : ℕ) → spec.parts_at self.now position id ≡ Some (it.0.now, it.1.now)
+        }
+    {
+        let (entry, bytes) = (self.entry(position)?, self.bytes.as_slice());
+        let (&form, rest) = between(bytes, entry.start, entry.end)?.split_first()?;
+        if form != PLAIN {
+            return None;
+        }
+        Some((between(bytes, entry.path_start, entry.path_end)?, rest))
+    }
+
+    /// Whether a reader is given the same bytes for an item of each. A kept item has none.
+    pub(super) fn packs_like(&self, position: usize, other: &Packed, in_other: usize) -> bool
+        ensures { IsTrue result → spec.PackAlike self.now position other.now in_other }
+    {
+        let (Some(id), Some(others)) = (self.id(position), other.id(in_other)) else {
+            return false;
+        };
+        if let (Some(own), Some(theirs)) = (self.slices_at(position), other.slices_at(in_other)) {
+            return are_same(own.0, theirs.0) && are_same(own.1, theirs.1);
+        }
+        match (self.text_at(position, id), other.text_at(in_other, others)) {
+            (Some(own), Some(theirs)) => own.1 == theirs.1 && are_same(&own.0, &theirs.0),
+            _ => false,
+        }
+    }
+
+    /// The rest of it, then its path, and the path's length.
+    fn text_at(&self, position: usize, id: ItemId) -> Option<(Vec<u8>, usize)>
+        ensures {
+            IfSome result λ it.
+              spec.parts_at self.now position id ≡ Some (spec.split_whole it.0 it.1)
+        }
+    {
+        if let Some((path, rest)) = self.slices_at(position) {
+            let mut text = Vec::with_capacity(256);
+            text.extend_from_slice(rest);
+            text.extend_from_slice(path);
+            return Some((text, path.len()));
+        }
+        let (entry, bytes) = (self.entry(position)?, self.bytes.as_slice());
+        let (&form, _) = between(bytes, entry.start, entry.end)?.split_first()?;
+        if form == PLAIN {
+            return None;
+        }
+        let mut start = Vec::with_capacity(256);
+        start.extend_from_slice(&id.to_bits().to_le_bytes());
+        let text = encoding::unsplice(start, bytes, entry.start as usize + 1, entry.end as usize)?;
+        Some((
+            text,
+            entry.path_end.saturating_sub(entry.path_start) as usize,
+        ))
+    }
+
+    pub(super) fn decode<R: Reader>(&self, position: usize) -> Option<Item>
+        ensures { result ≡ spec.item_in R-Reader.meaning self.now position }
+    {
+        let id = self.id(position)?;
+        let like = self.outlines.like_at(position)?;
+        self.or_stand_in(self.read_at::<R>(position, id), id, &like)
+    }
+
+    fn read_at<R: Reader>(&self, position: usize, id: ItemId) -> Option<Item>
+        ensures {
+            result ≡ spec.read_at R-Reader.meaning self.now position id
+        }
+    {
+        read::<R>(self.bytes.as_slice(), self.entry(position)?, id)
+    }
+
+    fn or_stand_in(&self, found: Option<Item>, id: ItemId, like: &Like<'_>) -> Option<Item>
+        ensures { result ≡ Some (spec.or_stand_in self.now.outlines found id like.now) }
+    {
+        match found {
+            Some(item) if is_like(&item, id, like) && self.outlines.admit(&item) => Some(item),
+            _ => like.with_id(id),
+        }
+    }
+
+    /// The part of [`Self::is_known_to`] that name resolution needs first.
+    pub(super) fn has_traits_in<R: Reader>(&self, items: &Items) -> bool
+        ensures {
+            IsTrue result
+            → (position : _)
+            → IfSome (spec.item_in R-Reader.meaning self.now position) (HasItsTraits items.now)
+        }
+    {
+        self.outlines.traits_are_met(items) && all_have_traits(items, self.outlines.kept())
+    }
+
+    pub(super) fn is_known_to<R: Reader>(&self, items: &Items) -> bool
+        ensures {
+            IsTrue result
+            → (position : _)
+            → IfSome (spec.item_in R-Reader.meaning self.now position) (KnowsItem items.now)
+        }
+    {
+        self.outlines.are_met(items) && knows_all(items, self.outlines.kept())
+    }
+
+    /// The same, where its own items' outlines take no test.
+    pub(super) fn is_known_where_found<R: Reader>(&self, items: &Items) -> bool
+        requires {
+            (position : _) → IfSome (spec.item_in R-Reader.meaning self.now position) (IsFound items.now)
+        }
+        ensures {
+            IsTrue result
+            → (position : _)
+            → IfSome (spec.item_in R-Reader.meaning self.now position) (KnowsItem items.now)
+        }
+    {
+        has_sorts(items, self.outlines.needs()) && knows_all(items, self.outlines.kept())
+    }
+}
+
+fn read<R: Reader>(bytes: &[u8], entry: Entry, id: ItemId) -> Option<Item>
+    ensures {
+        result
+        ≡ and_then (λ it. R-Reader.meaning it.0 it.1) (spec.parts_in bytes.now entry id)
+    }
+{
+    let (&form, plain) = between(bytes, entry.start, entry.end)?.split_first()?;
+    if form == PLAIN {
+        return R::read(between(bytes, entry.path_start, entry.path_end)?, plain);
+    }
+
+    let mut start = Vec::with_capacity(256);
+    start.extend_from_slice(&id.to_bits().to_le_bytes());
+    let whole = encoding::unsplice(start, bytes, entry.start as usize + 1, entry.end as usize)?;
+    let path_len = entry.path_end.saturating_sub(entry.path_start);
+    read_whole::<R>(whole.as_slice(), path_len as usize)
+}
+
+fn read_whole<R: Reader>(whole: &[u8], path_len: usize) -> Option<Item>
+    ensures {
+        let it = spec.split_whole whole.now path_len in result ≡ R-Reader.meaning it.0 it.1
+    }
+{
+    let (rest, path) = whole.split_at(whole.len().saturating_sub(path_len));
+    R::read(path, rest)
+}
+
+#[inline]
+fn are_same(one: &[u8], other: &[u8]) -> bool
+    ensures { IsTrue result → one.now ≡ other.now }
+{
+    one == other
+}
+
+#[inline]
+fn between(bytes: &[u8], start: u32, end: u32) -> Option<&[u8]>
+    ensures { option_copied result ≡ spec.between bytes.now start end }
+{
+    if start > end || end as usize > bytes.len() {
+        return None;
+    }
+    Some(bytes.split_at(end as usize).0.split_at(start as usize).1)
+}
+
+pub(crate) fn knows_all(items: &Items, all: &[Item]) -> bool
+    ensures { IsTrue result → All (KnowsItem items.now) all.now }
+{
+    for item in all {
+        if items.check_item(item).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_have_traits(items: &Items, all: &[Item]) -> bool
+    ensures { IsTrue result → All (HasItsTraits items.now) all.now }
+{
+    for item in all {
+        if !items.has_its_traits(item) {
+            return false;
+        }
+    }
+    true
+}

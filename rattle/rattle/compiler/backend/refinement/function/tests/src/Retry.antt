@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loop of compare-exchanges, as MIR has for a `fetch` that the target lacks. Each try is one atomic
+-- step on both sides.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleDenotation.Operations use Call, Op, atomic, compare_exchange, on_world
+from RattleFunction.Agreement use IsPublic, IsWellFormed
+from RattleFunction.Function use Implements
+from RattleFunction.Operations use IsShared, is_atomic, number, resumed
+from RattleFunction.Processor use Cpu, Setting
+from RattleFunction.Proofs.Blocks use when_done
+from RattleFunction.Proofs.Frame use
+    Grows, callers_stay_private, frame_after_others, grows_transitive, no_slots, stays_public
+from RattleFunction.Proofs.Moves use mapped_done, public_is_shared, store_keeps_private
+from RattleFunctionTests.Atomics use after_claim
+from RattleFunctionTests.Goes use
+    Activation, FromTop, Goes, HasTree, IsLinked, IsPlacedAt, Keeps, at_top, bind_done, implements,
+    reads_number
+from RattleFunctionTests.Rules use
+    atomically, finishes, given_well_formed, is_undefined, loaded_encodes, opens, repeats, runs,
+    runs_either, stays_shared, unrolls
+from RattleFunctionTests.Toy use
+    Instruction, PointsToCode, Registers, exchange_if, go_to, increment, integer, jump,
+    jump_if_equal, move, nothing, r0, r1, r2, read_word, reference, return, toy, two, write_word
+from RattleFunctionTests.Trees use takes_two, with_tree
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, digits, read_digits
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use seq_cst, u32
+from RattleLanguage.Value use Pointer, Value, int, no_provenance, ptr, unit
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, require, undefined, ◌>>=◌
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use generate, node
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Try : Type 0 where
+  trying : (expected : ℕ) → Try
+  succeeded broken : Try
+
+abbrev after_try : (expected : ℕ) (found : Option ℕ) → Try
+after_try expected (some n) = cond (eqb n expected) succeeded (trying n)
+after_try _ none = broken
+
+abbrev one_more : ℕ → Bytes
+one_more n = digits (n + 1) no_provenance
+
+abbrev tries : Pointer → Try → Node (Op ⊕ Call) Value Try
+tries pointer (trying expected) =
+    op (inl (on_world (atomic seq_cst (compare_exchange expected (one_more expected)) pointer 4)))
+      λ old. after_try expected (read_digits 4 old)
+tries _ succeeded = ret unit
+tries _ broken = fault
+
+-- The caller has loaded the first guess.
+abbrev adds_one : (word guess : Value) → Computation
+adds_one (ptr pointer) (int _ (pos guess)) = generate (tries pointer) (trying guess)
+adds_one _ _ = node fault
+
+abbrev retrying : List Instruction
+retrying =
+    [ increment r2 r1, exchange_if 4 r0 r1 r2, jump_if_equal r2 r1 5, move r1 r2, jump 0, return ]
+
+with_number : {A : Type 0} (found : Option ℕ) (word : ℕ) (rest : Option ℕ → Result A) (a : A)
+    → ((n : ℕ) → found ≡ some n → word ≡ n)
+    → (require (is_some found) >>= λ _. rest found) ≡ done a
+    → rest (some word) ≡ done a
+with_number (some n) _ rest _ same went = ap (λ own. rest (some own)) (same n refl) ∙ went
+with_number none _ _ _ _ never = absurd (when_done (λ _. ⊥) undefined never tt)
+
+abbrev or_old : (new : Option Bytes) (old : Bytes) → Bytes
+or_old new old = elim new [ some bytes ↦ bytes | none ↦ old ]
+
+mod _ {setting : Setting} (it : Activation retrying setting 0 (takes_two adds_one)) where
+  after_exchange :
+      (wins : Bool) (pointer : Pointer) (expected : ℕ) (old : Bytes) (memory stored : Memory)
+      (bytes : ℕ → ℕ)
+      → Keeps it no_slots memory bytes
+      → IsWellFormed setting memory bytes
+      → IsShared memory pointer
+      → load_bytes memory pointer 4 4 ≡ done old
+      → store_bytes memory pointer 4 4 (or_old (only_if wins (one_more expected)) old) ≡ done stored
+      → Keeps it no_slots stored
+          (cond wins (write_word bytes pointer.address 4 (expected + 1)) bytes)
+        × Grows setting memory stored
+  after_exchange true pointer expected = after_claim it true (expected + 1) pointer
+  after_exchange false pointer expected = after_claim it false (expected + 1) pointer
+
+  abbrev cpu_at : (pc : ℕ) → Pointer → (expected found : ℕ) (bytes : ℕ → ℕ) → Cpu Registers
+  cpu_at pc pointer expected found bytes = go_to pc (at_top it pointer.address expected found bytes)
+
+  branches_alike : (pointer : Pointer) (expected found : ℕ) (memory : Memory) (bytes : ℕ → ℕ)
+      → IsPublic (PointsToCode setting.image) memory pointer.provenance
+      → Keeps it no_slots memory bytes
+      → Goes it 1 1 1
+          (resumed (generate (tries pointer) (after_try expected (some found))) it.site.callers)
+          it.start.frames memory []
+          (cpu_at 2 pointer expected found bytes)
+  branches_alike pointer expected found _ bytes is_public keeps =
+      let next_tree =
+        λ (wins : Bool). generate (tries pointer) (cond wins succeeded (trying found)) in
+      runs_either (eqb found expected) (cpu_at 5 pointer expected found bytes)
+        (cpu_at 3 pointer expected found bytes) (refl, refl)
+        (λ wins. with_tree (ap next_tree (sym wins)) (
+          unrolls (tries pointer) succeeded
+            (runs tt (finishes pointer.address keeps (λ _. refl) nothing (refl, refl)))))
+        λ loses. with_tree (ap next_tree (sym loses)) (
+          runs tt (
+            runs tt (
+              repeats {it = it} {arguments = [ ptr pointer, number u32 found ]} refl
+                (two (reference pointer (refl, is_public)) (integer (pos found))) keeps)))
+
+  retries : FromTop it
+  retries _ _ _ _ memory _ _ (two (reference pointer is_public) (integer (pos expected))) keeps =
+      unrolls (tries pointer) (trying expected) (
+        runs tt (
+          given_well_formed λ well_formed. record {
+            out = λ origin m n a b.
+                let Describes = PointsToCode setting.image in
+                let is_shared = public_is_shared Describes memory pointer is_public.1 in
+                atomically retrying setting (is_atomic is_shared refl false) keeps.agree
+                  λ middle seen becomes agree still_well_formed thread stored went.
+                    let grown : Grows setting memory middle = record {
+                      keeps = becomes.same_addresses;
+                    } in
+                    let still_shared = stays_shared grown pointer is_shared in
+                    let new = λ (old : Bytes) (held : Option ℕ).
+                      or_old (bind held λ own. only_if (eqb own expected) (one_more expected))
+                        old in
+                    let finished : Option ℕ → Memory → Thread × Memory = λ held own.
+                      (resumed (generate (tries pointer) (after_try expected held)) it.site.callers,
+                        own) in
+                    let storing : Bytes → Option ℕ → Result (Thread × Memory) = λ old held.
+                      store_bytes middle pointer 4 4 (new old held) >>= λ own.
+                      done (finished held own) in
+                    let (old, is_loaded, then) =
+                      bind_done (load_bytes middle pointer 4 4)
+                        (λ old. require (is_some (read_digits 4 old)) >>= λ _.
+                          storing old (read_digits 4 old))
+                        (thread, stored) went in
+                    let found = read_word seen pointer.address 4 in
+                    let (own, is_own_stored, same) =
+                      mapped_done (store_bytes middle pointer 4 4 (new old (some found)))
+                        (finished (some found)) (thread, stored)
+                        (with_number (read_digits 4 old) found (storing old) (thread, stored)
+                          (λ held.
+                            reads_number Describes middle 4 held old
+                              (λ i. seen (pointer.address + i))
+                              (loaded_encodes Describes middle seen pointer 4 4 old agree
+                                still_shared is_loaded))
+                          then) in
+                    let is_stored : store_bytes middle pointer 4 4 (new old (some found))
+                        ≡ done stored =
+                      is_own_stored ∙ λ i. done (same i).1 in
+                    let kept =
+                      frame_after_others keeps Describes (callers_stay_private keeps well_formed)
+                        becomes (λ _ _ _. refl) agree in
+                    let (also_kept, grown_again) =
+                      after_exchange (eqb found expected) pointer expected old middle stored seen
+                        kept still_well_formed still_shared is_loaded is_stored in
+                    (refl, also_kept.agree,
+                      λ after bytes later agree_later _.
+                        (subst
+                            (λ resuming.
+                              Goes it 1 1 1 resuming it.start.frames after []
+                                (cpu_at 2 pointer expected found bytes))
+                            (λ i. (same i).0)
+                            (branches_alike pointer expected found after bytes
+                              (stays_public Describes
+                                (grows_transitive grown (
+                                  grows_transitive {c = after} grown_again
+                                    (record { keeps = later.same_addresses })))
+                                pointer.provenance is_public.1)
+                              (frame_after_others also_kept Describes
+                                (λ other above was_private.
+                                  store_keeps_private setting middle pointer 4 4
+                                    (new old (some found)) stored (omega only a) is_stored other
+                                  ∙ callers_stay_private kept still_well_formed other above
+                                      was_private)
+                                later (λ _ _ _. refl) agree_later))).out
+                          origin (suc m) (suc n) (omega only a) (omega only b));
+          }))
+  retries _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+pub a_retry_loop : {setting : Setting}
+    → IsLinked setting
+    → IsPlacedAt setting 0 0
+    → HasTree setting 0 (takes_two adds_one)
+    → Implements (toy retrying) setting 0
+a_retry_loop is_linked is_placed has_tree =
+    implements (takes_two adds_one) is_linked is_placed has_tree retries

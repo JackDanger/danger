@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The laws of `Renumbers`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Denotation use aborting, or_fault, reserving
+from RattleDenotation.Operations use
+    Call, Op, Request, RequestAnswer, Room, abort, atomic, atomic_store, await_reply,
+    find_thread_local, map_file, on_world, plain, remap_pages, reserve
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, find_exposed, find_static, load, map_pages
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use BlockId
+from RattleMirOptimizer.BlockIds use in_pointer, in_value, map_some
+from RattleMirOptimizer.Proofs.BlockIds.Options use Moved, both_none, both_some
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use
+    Commutes, Renumbers, RenumbersFor, RenumbersRoot, choice_number, in_bytes, in_memory_op,
+    in_operation, in_reply, in_request, reply
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleTrees.Node use Arity, Choice, choose, fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, iterate_unfold, root-bind, root-node
+from RattleTrees.Tree use iterate, node, pure, root, ◌>>=◌
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+mod _ (f : BlockId → BlockId) where
+  abbrev pub in_memory_answer : (o : MemoryOp) → MemoryAnswer o → MemoryAnswer (in_memory_op f o)
+  in_memory_answer (load _ _ _) bytes = in_bytes f bytes
+  in_memory_answer (allocate_stack _ _) pointer = in_pointer f pointer
+  in_memory_answer (map_pages _) pointer = map_some (in_pointer f) pointer
+  in_memory_answer (find_exposed _) pointer = in_pointer f pointer
+  in_memory_answer (find_static _) pointer = in_pointer f pointer
+  in_memory_answer _ _ = tt
+
+  abbrev pub in_request_answer : (o : Request) → RequestAnswer o → RequestAnswer (in_request f o)
+  in_request_answer (plain o) answer = in_memory_answer o answer
+  in_request_answer (remap_pages _ _ _) pointer = map_some (in_pointer f) pointer
+  in_request_answer (map_file _ _ _) pointer = map_some (in_pointer f) pointer
+  in_request_answer (find_thread_local _ _ _) pointer = in_pointer f pointer
+  in_request_answer (atomic _ (atomic_store _) _ _) _ = tt
+  in_request_answer (atomic _ _ _ _) bytes = in_bytes f bytes
+  in_request_answer (await_reply _) result = result
+  in_request_answer _ _ = tt
+
+  abbrev pub in_answer :
+      (o : (Op ⊕ Call).Operation) → (Op ⊕ Call).Answer o → (Op ⊕ Call).Answer (in_operation f o)
+  in_answer (inl (on_world request)) answer = in_request_answer request answer
+  in_answer (inl _) answer = answer
+  in_answer (inr _) value = in_value f value
+
+  answer_found :
+      (o : (Op ⊕ Call).Operation) (a : (Op ⊕ Call).Answer o)
+      (b : (Op ⊕ Call).Answer (in_operation f o))
+      → reply (in_operation f o) b ≡ in_reply f (reply o a)
+      → b ≡ in_answer o a
+  answer_found (inl (abort _)) a _ _ = absurd a
+  answer_found (inl (on_world (plain (map_pages _)))) none none _ = refl
+  answer_found (inl (on_world (plain (map_pages _)))) _ none e = cc
+  answer_found (inl (on_world (remap_pages _ _ _))) none none _ = refl
+  answer_found (inl (on_world (remap_pages _ _ _))) _ none e = cc
+  answer_found (inl (on_world (map_file _ _ _))) none none _ = refl
+  answer_found (inl (on_world (map_file _ _ _))) _ none e = cc
+  answer_found (inl (on_world (atomic _ (atomic_store _) _ _))) _ _ _ = refl
+  answer_found _ a b e = cc
+
+mod _ (f : BlockId → BlockId) {A : Type 0} (g : A → A) where
+  at_every_depth : (n m : Root A)
+      → ((steps : ℕ) → RenumbersRoot f g (RenumbersFor f g steps) n m)
+      → RenumbersRoot f g (Renumbers f g) n m
+  at_every_depth (choose _ _) (choose _ _) h =
+      ((h 0).0, λ a b e. record { for = λ steps. (h steps).1 a b e })
+  at_every_depth (op _ _) (op _ _) h =
+      ((h 0).0, (h 0).1, λ a b e. record { for = λ steps. (h steps).2 a b e })
+  at_every_depth _ fault h = h 0
+  at_every_depth _ _ h = h 0
+
+mod _ {f : BlockId → BlockId} {A : Type 0} {g : A → A} where
+  by_roots : {t u : Code A} (n m : Root A)
+      → root t ≡ n
+      → root u ≡ m
+      → ((steps : ℕ) → RenumbersRoot f g (RenumbersFor f g steps) n m)
+      → Renumbers f g t u
+  by_roots {t} {u} _ _ p q each = record { for = go }
+    where
+      go : (steps : ℕ) → RenumbersFor f g steps t u
+      go zero = tt
+      go (suc steps) = rw (p, q) (each steps)
+
+  pub renumbers_pure : (a b : A) → b ≡ g a → Renumbers f g (pure a) (pure b)
+  renumbers_pure a b e = by_roots (ret a) (ret b) (root-node _) (root-node _) λ _. e
+
+  pub renumbers_fault : Renumbers f g (node fault) (node fault)
+  renumbers_fault = by_roots fault fault (root-node _) (root-node _) λ _. tt
+
+  pub renumbers_choose : (arity : Arity) (k l : Choice arity → Code A)
+      → ((a b : Choice arity)
+          → choice_number arity b ≡ choice_number arity a
+          → Renumbers f g (k a) (l b))
+      → Renumbers f g (node (choose arity k)) (node (choose arity l))
+  renumbers_choose arity k l each =
+      by_roots (choose arity k) (choose arity l) (root-node _) (root-node _)
+        λ steps. (refl, λ a b e. (each a b e).for steps)
+
+  pub renumbers_op :
+      (o : (Op ⊕ Call).Operation) (k : (Op ⊕ Call).Answer o → Code A)
+      (l : (Op ⊕ Call).Answer (in_operation f o) → Code A)
+      → Commutes f o
+      → ((a : (Op ⊕ Call).Answer o) → Renumbers f g (k a) (l (in_answer f o a)))
+      → Renumbers f g (node (op o k)) (node (op (in_operation f o) l))
+  renumbers_op o k l commutes each =
+      by_roots (op o k) (op (in_operation f o) l) (root-node _) (root-node _) λ steps. (refl,
+        commutes,
+        λ a b e.
+          (subst⁻¹ (λ it. Renumbers f g (k a) (l it)) (answer_found f o a b e) (each a)).for steps)
+
+  pub renumbers_or_fault : {o p : Option A} → Moved g o p → Renumbers f g (or_fault o) (or_fault p)
+  renumbers_or_fault both_none = renumbers_fault
+  renumbers_or_fault (both_some {a} {b} it) = renumbers_pure a b it.path
+
+  pub renumbers_abort : (kind : AbortKind) → Renumbers f g (aborting kind) (aborting kind)
+  renumbers_abort kind = renumbers_op (inl (abort kind)) _ _ tt λ a. absurd a
+
+  pub renumbers_reserve : (needed : Bool) (room : Room) {t u : Code A}
+      → Renumbers f g t u
+      → Renumbers f g (reserving needed room t) (reserving needed room u)
+  renumbers_reserve true room it = renumbers_op (inl (reserve room)) _ _ tt λ _. it
+  renumbers_reserve false _ it = it
+
+  pub renumbers_cond : {b c : Bool} {t u t' u' : Code A}
+      → c ≡ b
+      → Renumbers f g t u
+      → Renumbers f g t' u'
+      → Renumbers f g (cond b t t') (cond c u u')
+  renumbers_cond {b = true} e it _ = rw e it
+  renumbers_cond {b = false} e _ it = rw e it
+
+  pub renumbers_root :
+      {t u : Code A} → Renumbers f g t u → RenumbersRoot f g (Renumbers f g) (root t) (root u)
+  renumbers_root {t} {u} it = at_every_depth f g (root t) (root u) λ steps. it.for (suc steps)
+
+record Within (f : BlockId → BlockId) {A : Type 0} (g : A → A) (steps : ℕ) (t u : Code A)
+    : Type 0 where
+  holds : RenumbersFor f g steps t u
+
+mod _ {f : BlockId → BlockId} {A B : Type 0} {g : A → A} {h : B → B} where
+  -- The continuations need only be good for as many steps.
+  bind_for : (k l : A → Code B) (steps : ℕ) {t u : Code A}
+      → Renumbers f g t u
+      → ((a : A) (fewer : ℕ) → fewer ≤ steps → Within f h fewer (k a) (l (g a)))
+      → Within f h steps (t >>= k) (u >>= l)
+  bind_for _ _ zero _ _ = record { holds = tt }
+  bind_for k l (suc steps) {t} {u} first next = record {
+    holds =
+        rw (root-bind t k, root-bind u l)
+          (go (λ _ _ it. (bind_for k l steps it λ a fewer small. next a fewer omega).holds) (root t)
+            (root u) (renumbers_root first));
+  }
+    where
+      go :
+          ((t u : Code A) → Renumbers f g t u → RenumbersFor f h steps (t >>= k) (u >>= l))
+          → (n m : Root A) → RenumbersRoot f g (Renumbers f g) n m
+          → RenumbersRoot f h
+              (RenumbersFor f h steps)
+              (graft (λ a. root (k a)) (λ t. t >>= k) n)
+              (graft (λ a. root (l a)) (λ t. t >>= l) m)
+      go _ (ret a) (ret _) e = rw e (next a (suc steps) omega).holds
+      go _ fault fault _ = tt
+      go later (choose _ _) (choose _ _) it = (it.0, λ a b e. later _ _ (it.1 a b e))
+      go later (op _ _) (op _ _) it = (it.0, it.1, λ a b e. later _ _ (it.2 a b e))
+      go _ _ _ it = absurd it
+
+  pub renumbers_bind : {t u : Code A} {k : A → Code B} (l : A → Code B)
+      → Renumbers f g t u
+      → ((a : A) → Renumbers f h (k a) (l (g a)))
+      → Renumbers f h (t >>= k) (u >>= l)
+  renumbers_bind {k} l first next = record {
+    for = λ steps.
+        (bind_for k l steps first λ a fewer _. record { holds = (next a).for fewer }).holds;
+  }
+
+abbrev pub either : {A B : Type 0} → (A → A) → (B → B) → A ⊎ B → A ⊎ B
+either g _ (inl a) = inl (g a)
+either _ h (inr b) = inr (h b)
+
+mod _ {f : BlockId → BlockId} {A B : Type 0} (g : A → A) (h : B → B) (k l : A → Code (A ⊎ B))
+    (body : (a : A) → Renumbers f (either g h) (k a) (l (g a))) where
+  again_for : (steps : ℕ) (x : A ⊎ B)
+      → ((fewer : ℕ) (a : A) → fewer < steps → Within f h fewer (iterate k a) (iterate l (g a)))
+      → RenumbersFor f h steps (again k x) (again l (either g h x))
+  again_for zero _ _ = tt
+  again_for (suc steps) (inl a) earlier =
+      simp root-node (refl, λ _ _ _. (earlier steps a omega).holds)
+  again_for (suc steps) (inr b) _ = (renumbers_pure {f = f} {g = h} b (h b) refl).for (suc steps)
+
+  iterate_for :
+      (most steps : ℕ) (a : A) → steps < most → Within f h steps (iterate k a) (iterate l (g a))
+  iterate_for zero steps _ small = absurd omega
+  iterate_for (suc most) steps a small =
+      rw (iterate_unfold k a, iterate_unfold l (g a))
+        (bind_for (again k) (again l) steps (body a) λ x fewer within. record {
+          holds = again_for fewer x λ less b smaller. iterate_for most less b omega;
+        })
+
+  pub renumbers_iterate : (a : A) → Renumbers f h (iterate k a) (iterate l (g a))
+  renumbers_iterate a = record { for = λ steps. (iterate_for (suc steps) steps a omega).holds }

@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operand that is made for an address names it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Accessing use
+    Addresses, CanPoint, HasAddress, IsAddress, IsRoomy, Points, can_add, displaced
+from Rattle.flat.specs.Internal.Writing.Effects use Has, IsGiven, Suits, scratch, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsMemory, instruction, mem_of, signed
+from Rattle.flat.specs.Internal.Writing.Moving use Holds, address_in, holder
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use takes_address
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    gpr_kept, reaches_less, reaches_now, reaches_then, spares_less, spares_now, spares_then,
+    spent_is_scratch, still_readable, word_kept, word_register
+from Rattle.flat.specs.Lemmas.Writing.Lines.Sides use
+    IsWordPlace, is_word_place, suited_is_apart, word_holder, word_is_moved
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use after, has_number
+from Rattle.flat.types use emit-Place as Place, encode-Rm as Rm
+from Rattle.flat_ir.specs.Lemmas.Numbers use among_cases
+from Rattle.flat_ir.specs.Meaning use State, address, number
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use Placement, Program
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.specs.Sizes use factor
+from Rattle.machine.types use Scale, Size
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Op-Type as Machine-Op
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What an operand names
+
+signed_is_widened : (offset : ℕ) → offset < 2 ^ 32 → of_ℤ w64 (signed offset) ≡ widened offset
+signed_is_widened offset small = let same : offset % 2 ^ 32 ≡ offset = omega only small in rw same
+
+pub based_address : (core : Core) (base offset : ℕ)
+    → offset < 2 ^ 32
+    → address_in core (record { base = base; index = 4; scale = 0; offset = offset })
+      ≡ (core.gpr base + widened offset) % 2 ^ 64
+based_address _ _ offset small = rw (signed_is_widened offset small)
+
+pub address_further : (core : Core) (it : Rm) (more : ℕ)
+    → IsRoomy it
+    → (more ≤ 256) × (address_in core it + more < 2 ^ 64)
+    → address_in core
+        (record { base = it.base; index = 4; scale = 0; offset = (it.offset + more) % 2 ^ 32 })
+      ≡ address_in core it + more
+address_further core it more roomy (few, low) =
+    let plainly : eqb it.index 4 ≡ true = grind_qf only roomy.form.1 in
+    let start : address_in core it ≡ (core.gpr it.base + widened it.offset) % 2 ^ 64 =
+      rw (plainly, signed_is_widened it.offset roomy.offset.0) in
+    let sum : widened ((it.offset + more) % 2 ^ 32) ≡ (widened it.offset + more) % 2 ^ 64 =
+      grind_qf only (roomy.offset, few) in
+    based_address core it.base ((it.offset + more) % 2 ^ 32) omega
+    ∙ rw sum (omega only (start, low))
+
+scale_is : (scale : ℕ)
+    → scale ≤ 3
+    → factor (get_or [ Scale.X1, Scale.X2, Scale.X4 ] scale Scale.X8) ≡ 2 ^ scale
+scale_is scale small =
+    among_cases (λ it. factor (get_or [ Scale.X1, Scale.X2, Scale.X4 ] it Scale.X8) ≡ 2 ^ it)
+      [ 0, 1, 2, 3 ] (refl, (refl, (refl, (refl, tt)))) scale (grind_qf only small)
+
+indexed_address : (core : Core) (base index scale offset : ℕ)
+    → ¬ (index ≡ 4) × (scale ≤ 3) × (offset < 2 ^ 32)
+    → address_in core (record { base = base; index = index; scale = scale; offset = offset })
+      ≡ (core.gpr base + core.gpr index * 2 ^ scale + widened offset) % 2 ^ 64
+indexed_address _ _ index scale offset (other, small, short) =
+    let indexed : eqb index 4 ≡ false = grind_qf only other in
+    rw (indexed, scale_is scale small, signed_is_widened offset short)
+
+-- ## Pointers
+
+pub points_in_frame : (offset spare more : ℕ)
+    → (offset < 2 ^ 31) × (more < 2 ^ 32)
+    → can_add offset more ≡ true
+    → Points (Place.Frame offset) spare more []
+points_in_frame offset spare more small can _ core _ fits _ =
+    let sum : widened ((offset + more) % 2 ^ 32) ≡ (widened offset + widened more) % 2 ^ 64 =
+      grind_qf only (small, can) in
+    reaches_now (spares_now [ spare ] fits,
+      rw can (based_address core 4 ((offset + more) % 2 ^ 32) omega ∙ rw sum omega))
+
+pub displaced_by_register : (from : Place) (spare more : ℕ)
+    → ((offset : ℕ) → from ≡ Place.Frame offset → can_add offset more ≡ false)
+    → displaced from spare more
+      ≡ record { base = holder from spare; index = 4; scale = 0; offset = more }
+displaced_by_register (Place.Frame offset) _ _ far = rw (far offset refl)
+displaced_by_register _ _ _ _ = refl
+
+pub points_by_register : (from : Place) (spare more : ℕ) (lines : List Line)
+    → displaced from spare more
+      ≡ record { base = holder from spare; index = 4; scale = 0; offset = more }
+    → (spare < 16) × (holder from spare < 16) × (more < 2 ^ 32)
+    → Holds from spare lines
+    → Points from spare more lines
+points_by_register from spare more _ form (is_word, has_word, small) holds place core are_low fits
+      reads =
+    reaches_less (holds place core are_low fits reads) λ new (spares, held). (spares,
+      rw (form, ← held (word_is_moved spare is_word from), word_register new _ has_word)
+        (based_address new _ more small))
+
+mod _ (program : Program) (index : ℕ) where
+  pub can_point : (place : Place) → Suits program index place → CanPoint place
+  can_point (Place.Frame _) suits = suits.1
+  can_point _ _ = tt
+
+pub displaced_base : (place : Place) (spare more : ℕ)
+    → IsWordPlace place
+    → spare < 16
+    → let base = (displaced place spare more).base in
+      (base < 16) × ((base ≡ spare) ⊎ ¬ IsIn base scratch)
+displaced_base (Place.Register _) _ _ holds _ = grind_qf only holds
+displaced_base (Place.Frame offset) _ more _ is_word =
+    by_test (can_add offset more) (λ near. rw near (omega, inr grind_qf))
+      λ far. rw far (is_word, inl refl)
+displaced_base _ _ _ _ is_word = (is_word, inl refl)
+
+pub displaced_form : (place : Place) (spare more : ℕ)
+    → more < 2 ^ 32
+    → let it = displaced place spare more in (it.index ≡ 4) × (it.scale ≡ 0) × (it.offset < 2 ^ 32)
+displaced_form (Place.Frame _) _ _ small = (refl, refl, grind_qf only small)
+displaced_form _ _ _ small = (refl, refl, small)
+
+pub displaced_is_plain : (place : Place) (spare more : ℕ)
+    → let it = displaced place spare more in
+      record { base = it.base; index = 4; scale = 0; offset = it.offset } ≡ it
+displaced_is_plain (Place.Frame _) _ _ = refl
+displaced_is_plain _ _ _ = refl
+
+pub is_roomy : (program : Program) (index : ℕ) (place : Place) (spare : ℕ)
+    → Suits program index place × IsWordPlace place
+    → spare < 16
+    → IsRoomy (displaced place spare 0)
+is_roomy _ _ (Place.Frame offset) _ _ is_word = record {
+  form = (grind_qf only is_word, refl, refl);
+  offset = grind_qf only;
+}
+is_roomy _ _ place spare (_, side) is_word = record {
+  form = ((displaced_base place spare 0 side is_word).0, refl, refl);
+  offset = (omega, omega);
+}
+
+holder_is_free : (place : Place) (spare : ℕ)
+    → IsWordPlace place
+    → (holder place spare ≡ spare) ⊎ ¬ IsIn (holder place spare) (4 ∷ scratch)
+holder_is_free (Place.Register _) _ holds = inr (grind_qf only holds)
+holder_is_free _ _ _ = inl refl
+
+-- ## Addresses
+
+mod _ (program : Program) (op : Op) (base index : Place) (given : IsGiven program op base index)
+    (kind : HasAddress op) where
+  abbrev start : Rm
+  start = displaced base 0 op.d
+
+  pub record IsAccess : Type 0 where
+    pub fields : (op.x ≤ 3) × (op.d < 2 ^ 32)
+    pub first : IsWordPlace base
+    pub second : IsWordPlace index
+
+  pub is_access : IsAccess
+  is_access =
+      let sides = given.has_right_sides in
+      record {
+        fields = grind_qf only (kind, given.is_valid);
+        first =
+            is_word_place program given.any_is_zero op.a base given.has_first
+              (grind_qf only (kind, sides));
+        second =
+            is_word_place program given.any_is_zero op.b index given.has_second
+              (grind_qf only (kind, sides));
+      }
+
+  pub can_start : (0 < 16) × (start.base < 16) × CanPoint base
+  can_start = (omega, (displaced_base base 0 op.d is_access.first omega).0,
+      can_point program op.a base given.has_first)
+
+  pub start_is_address : IsAddress op start
+  start_is_address =
+      let (is_word, which) = displaced_base base 0 op.d is_access.first omega in
+      let (no_index, no_scale, _) = displaced_form base 0 op.d is_access.fields.1 in
+      record {
+        is_memory = (is_word, omega only no_index, omega only no_scale, λ _. no_scale);
+        frees_r11 = λ _. grind_qf only (which, no_index);
+      }
+
+  -- The address, in the numbers that the core has.
+  address_is : (placement : Placement) (now : State) (core : Core) (at : ℕ)
+      → Has program placement now core op.a base × Has program placement now core op.b index
+      → address program placement now op ≡ some at
+      → at ≡ (word_at core base % 2 ^ 64
+            + cond (eqb op.b 0) 0 (word_at core index % 2 ^ 64) * 2 ^ op.x
+            + widened op.d)
+          % 2 ^ 64
+  address_is placement now core at (has_a, has_b) found =
+      after (number program placement now 8 op.a) _ found λ left is_left rest.
+        after (cond (eqb op.b 0) (some 0) (number program placement now 8 op.b)) _ rest
+          λ right is_right last.
+            let has_right = has_number has_b 8 right omega in
+            let same : right ≡ cond (eqb op.b 0) 0 (word_at core index % 2 ^ 64) =
+              grind_qf only (is_right, has_right) in
+            sym (only_if_found _ _ last).1 ∙ rw (← has_number has_a 8 left omega is_left, ← same)
+
+  pub addresses_plainly : (lines : List Line)
+      → op.b ≡ 0
+      → Points base 0 op.d lines
+      → Addresses program op base index start lines
+  addresses_plainly _ no_index points at placement now place core are_low fits
+        (has_a, has_b, found) =
+      reaches_less (points place core are_low fits has_a.can_read) λ new (spares, names).
+        let is_any : eqb op.b 0 ≡ true = grind_qf only no_index in
+        let sum = rw is_any at (address_is placement now core at (has_a, has_b) found) in
+        (spares_less scratch (spares_less [ 0 ] spares (spent_is_scratch base 0))
+            λ _ is. grind_qf only is,
+          omega only (names, sum))
+
+  mod _ (spare : ℕ) (is_spare : spare ≡ cond (eqb start.base 0) 11 0) where
+    abbrev pub indexed : Rm
+    indexed = record start { index = holder index spare; scale = op.x }
+
+    pub spare_is_small : spare < 32
+    spare_is_small = grind_qf only is_spare
+
+    pub indexed_is_memory : IsMemory indexed
+    indexed_is_memory =
+        let free = holder_is_free index spare is_access.second in
+        ((displaced_base base 0 op.d is_access.first omega).0,
+          word_holder spare (grind_qf only is_spare) index is_access.second,
+          omega only is_access.fields.0, grind_qf only (free, is_spare))
+
+    pub indexed_is_address :
+        (op.kind ≡ Kind.Store → ¬ (holder index spare ≡ 11)) → IsAddress op indexed
+    indexed_is_address frees = record {
+      is_memory = indexed_is_memory;
+      frees_r11 = λ is_store.
+          let which = (displaced_base base 0 op.d is_access.first omega).1 in
+          (grind_qf only which, frees is_store);
+    }
+
+    pub addresses_by_index : (first second : List Line)
+        → ¬ (op.b ≡ 0)
+        → Points base 0 op.d first
+        → Holds index spare second
+        → Addresses program op base index indexed (first ++ second)
+    addresses_by_index _ _ has_index points holds at placement now place core are_low fits
+          (has_a, has_b, found) =
+        let is_word : spare < 16 = grind_qf only is_spare in
+        let (base_is_word, which) = displaced_base base 0 op.d is_access.first omega in
+        let short = (displaced_form base 0 op.d is_access.fields.1).2 in
+        let free = holder_is_free index spare is_access.second in
+        reaches_then (points place core are_low fits has_a.can_read) λ one (spent, names).
+          let spares =
+            spares_less scratch (spares_less [ 0 ] spent (spent_is_scratch base 0))
+              λ _ is. grind_qf only is in
+          reaches_less
+            (holds place one are_low spares.0.fits
+              (still_readable spares.0 grind_qf index has_b.can_read))
+            λ new (taken, held).
+              let spared = spares_less [ spare ] taken (spent_is_scratch index spare) in
+              let in_base : new.gpr start.base ≡ one.gpr start.base =
+                gpr_kept spared.0 start.base base_is_word (grind_qf only (which, is_spare)) in
+              let in_index : new.gpr (holder index spare) ≡ word_at core index =
+                sym (word_register new _ (word_holder spare is_word index is_access.second))
+                ∙ held (word_is_moved spare is_word index)
+                ∙ word_kept spares index (suited_is_apart program op.b index given.has_second) in
+              let plainly : (one.gpr start.base + widened start.offset) % 2 ^ 64
+                  ≡ (word_at core base + widened op.d) % 2 ^ 64 =
+                sym (based_address one start.base start.offset short)
+                ∙ ap (address_in one) (displaced_is_plain base 0 op.d)
+                ∙ names in
+              let later : eqb op.b 0 ≡ false = grind_qf only has_index in
+              let sum = rw later at (address_is placement now core at (has_a, has_b) found) in
+              let fits_index : word_at core index % 2 ^ 64 ≡ word_at core index =
+                omega only (in_index, spared.0.fits.0 (holder index spare)) in
+              (spares_then spares spared λ _ is. grind_qf only (is, is_spare),
+                indexed_address new start.base (holder index spare) op.x start.offset
+                    (grind_qf only (free, is_spare), is_access.fields.0, short)
+                  ∙ rw (in_base, in_index) (omega only (plainly, rw fits_index at sum)))
+
+  -- The whole address is put in `rax`.
+  pub addresses_in_rax : (it : Rm) (before : List Line)
+      → Addresses program op base index it before
+      → Addresses program op base index
+          (record { base = 0; index = 4; scale = 0; offset = 0 })
+          (before ++ [ instruction (Machine-Op.Lea Size.S64 (register 0) (mem_of it)) ])
+  addresses_in_rax it _ addresses at placement now place core are_low fits given_now =
+      reaches_then (addresses at placement now place core are_low fits given_now)
+        λ one (spares, names).
+          reaches_less (takes_address place one spares.0.fits 0 omega Size.S64 (mem_of it))
+            λ new sets.
+              let has : new.gpr 0 ≡ at = sym (word_register new 0 omega) ∙ sets.has ∙ names in
+              (spares_then spares sets.spares λ _ is. grind_qf only is,
+                based_address new 0 0 omega ∙ omega only (has, sets.spares.0.fits.0 0))

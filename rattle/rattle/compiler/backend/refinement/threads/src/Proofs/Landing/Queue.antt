@@ -1,0 +1,400 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The store buffers with their tags, as relations.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Store, assigned, patched, through
+from RattleThreads.Proofs.Foresight use MayAppend, Tag, Tags
+from RattleThreads.Proofs.Landing.Facts use
+    AllBefore, IsAmong, IsSorted, among_any, among_back, among_front, among_parts, any_among,
+    assigned_at, assigned_off, map_joined, never_both, none_or_some, not_both, patched_at,
+    patched_off, same_or_not, same_some, sorted_joined, sorted_pair, sorted_parts
+from RattleThreads.Proofs.Landing.Invariant use Final, final_of_equal
+from RattleThreads.Proofs.Landing.Stores use IsOrderly
+from RattleThreads.Runs use is_buffered
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record Entry : Type 0 where
+  pub store : Store
+  pub tag : Tag
+
+abbrev pub Queue : Type 0
+Queue = ThreadId → List Entry
+
+abbrev pub store_of : Entry → Store
+store_of it = it.store
+
+abbrev pub tag_of : Entry → Tag
+tag_of it = it.tag
+
+abbrev pub LandsBefore : Entry → Entry → Type 0
+LandsBefore a b = a.tag.due < b.tag.due
+
+abbrev pub ListPuts : List Entry → (due address value : ℕ) → Type 0
+ListPuts list due address n =
+    (it : Entry) × IsAmong it list × (it.tag.due ≡ due) × (it.store.patch address ≡ some n)
+
+abbrev pub QueuePuts : Queue → ThreadId → (due address value : ℕ) → Type 0
+QueuePuts queue id = ListPuts (queue id)
+
+abbrev pub QueueFirm : Queue → ThreadId → (due stamp : ℕ) → Type 0
+QueueFirm queue id due stamp =
+    (it : Entry) × IsAmong it (queue id)
+    × (it.tag.due ≡ due)
+    × (it.tag.stamp ≡ stamp)
+    × (it.store.is_unordered ≡ false)
+
+pub record IsQueue (buffers : ThreadId → List Store) (tags : Tags) (queue : Queue) : Type 0 where
+  pub has_stores : (id : ThreadId) → buffers id ≡ map store_of (queue id)
+  pub has_tags : (id : ThreadId) → tags id ≡ map tag_of (queue id)
+  pub sorted : (id : ThreadId) → IsSorted LandsBefore (queue id)
+  pub apart : (id other : ThreadId) (a b : Entry)
+      → IsAmong a (queue id)
+      → IsAmong b (queue other)
+      → a.tag.due ≡ b.tag.due
+      → id ≡ other
+
+tag_position : (list : List Entry) (it : Entry)
+    → IsAmong it list
+    → (i : ℕ) × (get_elem? (map tag_of list) i ≡ some it.tag)
+tag_position [] _ never = absurd never
+tag_position (_ ∷ _) _ (inl same) = (0, ap (λ (it : Entry). some it.tag) (sym same))
+tag_position (_ ∷ rest) it (inr later) =
+    let found = tag_position rest it later in (suc found.0, found.1)
+
+through_is_final : (list : List Entry) (ram : ℕ → ℕ) (address : ℕ)
+    → IsSorted LandsBefore list
+    → Final
+        (λ due n. ListPuts list due address n)
+        (ram address)
+        (through (map store_of list) ram address)
+through_is_final [] _ _ _ = inr (λ _ _ it. it.1, refl)
+through_is_final (first ∷ rest) ram address sorted =
+    elim (through_is_final rest (patched first.store.patch ram) address sorted.1) [
+      | inl (due, (it, found, when, value), is_last) ↦ inl (due, (it, inr found, when, value),
+          λ other n puts. elim puts.1 [
+            | inl same ↦ omega (sorted.0 it found, ap (λ (e : Entry). e.tag.due) same, puts.2)
+            | inr later ↦ is_last other n (puts.0, later, puts.2, puts.3)
+          ])
+      | inr (never, equal) ↦ elim (none_or_some (first.store.patch address)) [
+        | inl empty ↦
+            inr
+              (λ other n puts. elim puts.1 [
+                | inl same ↦
+                    not_both (ap (λ (e : Entry). e.store.patch address) same ∙ empty) puts.3
+                | inr later ↦ never other n (puts.0, later, puts.2, puts.3)
+              ],
+                sym (patched_off first.store.patch ram address empty) ∙ equal)
+        | inr (n, value) ↦ inl (first.tag.due, (first, inl refl, refl,
+              value ∙ ap some (sym (patched_at first.store.patch ram address value) ∙ equal)),
+            λ other m puts. elim puts.1 [
+              | inl same ↦ omega (ap (λ (e : Entry). e.tag.due) same, puts.2)
+              | inr later ↦ absurd (never other m (puts.0, later, puts.2, puts.3))
+            ])
+      ]
+    ]
+
+-- What holds of two tables' entries still does after both are assigned.
+both_assigned :
+    {A B : Type 0} (Fits : A → B → Type 0) (one : ThreadId → A) (two : ThreadId → B) (id : ThreadId)
+    (a : A) (b : B)
+    → ((other : ThreadId) → Fits (one other) (two other))
+    → Fits a b
+    → (other : ThreadId) → Fits (assigned one id a other) (assigned two id b other)
+both_assigned Fits one two id a b old new other =
+    elim (eqb other id) as (λ it. Fits (cond it a (one other)) (cond it b (two other))) [
+      | true ↦ new
+      | false ↦ old other
+    ]
+
+mod _ (queue : Queue) (id : ThreadId) (list : List Entry) (other : ThreadId) (it : Entry) where
+  from_assigned :
+      IsAmong it (assigned queue id list other)
+      → (¬ (other ≡ id) × IsAmong it (queue other)) ⊎ ((other ≡ id) × IsAmong it list)
+  from_assigned found = elim (same_or_not other id) [
+    | inl same ↦ inr (same, subst (IsAmong it) (assigned_at queue list same) found)
+    | inr differs ↦ inl (differs, subst (IsAmong it) (assigned_off queue list differs) found)
+  ]
+
+  to_assigned :
+      IsAmong it (queue other)
+      → (IsAmong it (queue id) → IsAmong it list)
+      → IsAmong it (assigned queue id list other)
+  to_assigned found kept = elim (same_or_not other id) [
+    | inl same ↦
+        subst⁻¹ (IsAmong it) (assigned_at queue list same)
+          (kept (subst (λ owner. IsAmong it (queue owner)) same found))
+    | inr differs ↦ subst⁻¹ (IsAmong it) (assigned_off queue list differs) found
+  ]
+
+mod _ {buffers : ThreadId → List Store} {tags : Tags} {queue : Queue}
+    (holds : IsQueue buffers tags queue) where
+  pub one_entry : (id other : ThreadId) (a b : Entry)
+      → IsAmong a (queue id)
+      → IsAmong b (queue other)
+      → a.tag.due ≡ b.tag.due
+      → a ≡ b
+  one_entry id other a b one two same =
+      elim (sorted_pair LandsBefore (queue id) a b (holds.sorted id) one
+        (subst⁻¹ (λ it. IsAmong b (queue it)) (holds.apart id other a b one two same) two)) [
+          | inl equal ↦ equal
+          | inr (inl less) ↦ absurd omega
+          | inr (inr more) ↦ absurd omega
+        ]
+
+  pub queue_is_orderly : IsOrderly (QueuePuts queue)
+  queue_is_orderly id other _ _ _ _ _ one two =
+      let same = one.2 ∙ sym two.2 in
+      (holds.apart id other one.0 two.0 one.1 two.1 same,
+        λ equal. same_some one.3 (
+          ap₂ (λ (e : Entry) address. e.store.patch address)
+            (one_entry id other one.0 two.0 one.1 two.1 same) equal
+          ∙ two.3))
+
+  pub seen_is_final : (id : ThreadId) (ram : ℕ → ℕ) (address : ℕ)
+      → Final
+          (λ due n. QueuePuts queue id due address n)
+          (ram address)
+          (through (buffers id) ram address)
+  seen_is_final id ram address =
+      final_of_equal refl (ap (λ list. through list ram address) (holds.has_stores id))
+        (through_is_final (queue id) ram address (holds.sorted id))
+
+  pub puts_is_buffered : (id : ThreadId) (due address n : ℕ)
+      → QueuePuts queue id due address n
+      → any (λ (it : Store). is_some (it.patch address)) (buffers id) ≡ true
+  puts_is_buffered id _ address _ puts =
+      ap (any λ (it : Store). is_some (it.patch address)) (holds.has_stores id)
+      ∙ among_any store_of (λ (it : Store). is_some (it.patch address)) (queue id) puts.0 puts.1
+          (ap is_some puts.3)
+
+  pub buffered_puts : (id : ThreadId) (address : ℕ)
+      → any (λ (it : Store). is_some (it.patch address)) (buffers id) ≡ true
+      → (due n : ℕ) × QueuePuts queue id due address n
+  buffered_puts id address is_buffered =
+      let found =
+        any_among store_of (λ (it : Store). is_some (it.patch address)) (queue id)
+          (ap (any λ (it : Store). is_some (it.patch address)) (sym (holds.has_stores id))
+            ∙ is_buffered) in
+      elim (none_or_some (found.0.store.patch address)) [
+        | inl empty ↦ absurd (never_both found.2 (ap is_some empty))
+        | inr (n, value) ↦ (found.0.tag.due, n, (found.0, found.1, refl, value))
+      ]
+
+  pub drained_puts_nothing :
+      (id : ThreadId) → buffers id ≡ [] → (due address n : ℕ) → ¬ (QueuePuts queue id due address n)
+  drained_puts_nothing id empty due address n puts =
+      never_both (puts_is_buffered id due address n puts)
+        (ap (any λ (it : Store). is_some (it.patch address)) empty)
+
+  pub has_tag : (id : ThreadId) (it : Entry)
+      → IsAmong it (queue id)
+      → (i : ℕ) × (get_elem? (tags id) i ≡ some it.tag)
+  has_tag id it found =
+      let position = tag_position (queue id) it found in
+      (position.0, ap (λ list. get_elem? list position.0) (holds.has_tags id) ∙ position.1)
+
+  mod _ (id : ThreadId) (new : Entry) (may : MayAppend tags id new.tag.due) where
+    pub new_is_due_last : (other : ThreadId) (due address n : ℕ)
+        → QueuePuts queue other due address n
+        → ¬ (due ≡ new.tag.due) × (other ≡ id → due < new.tag.due)
+    new_is_due_last other _ _ _ puts =
+        let found = has_tag other puts.0 puts.1 in
+        subst (λ due. ¬ (due ≡ new.tag.due) × (other ≡ id → due < new.tag.due)) puts.2
+          (may other found.0 puts.0.tag found.1)
+
+  pub from_appended : (id : ThreadId) (new : Entry) (other : ThreadId) (it : Entry)
+      → IsAmong it (assigned queue id (queue id ++ [ new ]) other)
+      → IsAmong it (queue other) ⊎ ((other ≡ id) × (it ≡ new))
+  from_appended id new other it found =
+      elim (from_assigned queue id (queue id ++ [ new ]) other it found) [
+        | inl theirs ↦ inl theirs.1
+        | inr (own, mine) ↦ elim (among_parts it (queue id) [ new ] mine) [
+          | inl old ↦ inl (subst⁻¹ (λ owner. IsAmong it (queue owner)) own old)
+          | inr (inl same) ↦ inr (own, same)
+          | inr (inr never) ↦ absurd never
+        ]
+      ]
+
+  pub to_appended : (id : ThreadId) (new : Entry) (other : ThreadId) (it : Entry)
+      → IsAmong it (queue other) ⊎ ((other ≡ id) × (it ≡ new))
+      → IsAmong it (assigned queue id (queue id ++ [ new ]) other)
+  to_appended id new other it (inl old) =
+      to_assigned queue id (queue id ++ [ new ]) other it old (among_front it (queue id) [ new ])
+  to_appended id new _ it (inr (own, same)) =
+      subst⁻¹ (IsAmong it) (assigned_at queue (queue id ++ [ new ]) own)
+        (among_back it (queue id) [ new ] (inl same))
+
+  pub queue_appended : (id : ThreadId) (new : Entry)
+      → MayAppend tags id new.tag.due
+      → IsQueue
+          (assigned buffers id (buffers id ++ [ new.store ]))
+          (assigned tags id (tags id ++ [ new.tag ]))
+          (assigned queue id (queue id ++ [ new ]))
+  queue_appended id new may =
+      let earlier : (other : ThreadId) (it : Entry)
+          → IsAmong it (queue other)
+          → ¬ (it.tag.due ≡ new.tag.due) × (other ≡ id → it.tag.due < new.tag.due) =
+        λ other it found. may other (has_tag other it found).0 it.tag (has_tag other it found).1 in
+      record {
+        has_stores =
+            both_assigned (λ a b. a ≡ map store_of b) buffers queue id _ (queue id ++ [ new ])
+              holds.has_stores
+              (ap (λ list. list ++ [ new.store ]) (holds.has_stores id)
+                ∙ sym (map_joined store_of (queue id) [ new ]));
+        has_tags =
+            both_assigned (λ a b. a ≡ map tag_of b) tags queue id _ (queue id ++ [ new ])
+              holds.has_tags
+              (ap (λ list. list ++ [ new.tag ]) (holds.has_tags id)
+                ∙ sym (map_joined tag_of (queue id) [ new ]));
+        sorted =
+            both_assigned (λ _ b. IsSorted LandsBefore b) queue queue id [] (queue id ++ [ new ])
+              holds.sorted
+              (sorted_joined LandsBefore (queue id) [ new ] (holds.sorted id)
+                (λ _ never. absurd never, tt)
+                λ a _ found. elim [
+                  | inl same ↦ subst⁻¹ (LandsBefore a) same ((earlier id a found).1 refl)
+                  | inr never ↦ absurd never
+                ]);
+        apart = λ one two a b first second same. elim (from_appended id new one a first) [
+          | inl old ↦ elim (from_appended id new two b second) [
+            | inl also ↦ holds.apart one two a b old also same
+            | inr it ↦ absurd ((earlier one a old).0 (same ∙ ap (λ (e : Entry). e.tag.due) it.1))
+          ]
+          | inr it ↦ elim (from_appended id new two b second) [
+            | inl old ↦
+                absurd ((earlier two b old).0 (sym same ∙ ap (λ (e : Entry). e.tag.due) it.1))
+            | inr also ↦ it.0 ∙ sym also.0
+          ]
+        ];
+      }
+
+-- One entry of a queue, and those around it.
+pub record Cursor (queue : Queue) (id : ThreadId) : Type 0 where
+  pub older : List Entry
+  pub entry : Entry
+  pub newer : List Entry
+  pub splits : queue id ≡ older ++ entry ∷ newer
+
+abbrev pub replaced :
+    {queue : Queue} {id : ThreadId} → Cursor queue id → (instead : List Entry) → Queue
+replaced {queue} {id} cursor instead = assigned queue id (cursor.older ++ (instead ++ cursor.newer))
+
+mod _ {buffers : ThreadId → List Store} {tags : Tags} {queue : Queue}
+    (holds : IsQueue buffers tags queue) {id : ThreadId} (cursor : Cursor queue id) where
+  pub cursor_is_among : IsAmong cursor.entry (queue id)
+  cursor_is_among =
+      subst⁻¹ (IsAmong cursor.entry) cursor.splits
+        (among_back cursor.entry cursor.older _ (inl refl))
+
+  around :
+      IsSorted LandsBefore cursor.older
+      × IsSorted LandsBefore (cursor.entry ∷ cursor.newer)
+      × AllBefore LandsBefore cursor.older (cursor.entry ∷ cursor.newer)
+  around =
+      sorted_parts LandsBefore cursor.older _
+        (subst (IsSorted LandsBefore) cursor.splits (holds.sorted id))
+
+  pub older_or_later : (it : Entry)
+      → IsAmong it (queue id)
+      → IsAmong it cursor.older ⊎ cursor.entry.tag.due ≤ it.tag.due
+  older_or_later it found =
+      elim (among_parts it cursor.older (cursor.entry ∷ cursor.newer)
+        (subst (IsAmong it) cursor.splits found)) [
+          | inl older ↦ inl older
+          | inr (inl same) ↦ inr (omega (ap (λ (e : Entry). e.tag.due) same))
+          | inr (inr newer) ↦ inr (omega (around.1.0 it newer))
+        ]
+
+  pub from_replaced : (instead : List Entry) (other : ThreadId) (it : Entry)
+      → IsAmong it (replaced cursor instead other)
+      → (IsAmong it (queue other) × ¬ (it.tag.due ≡ cursor.entry.tag.due))
+        ⊎ ((other ≡ id) × IsAmong it instead)
+  from_replaced instead other it found =
+      let mine : other ≡ id
+          → IsAmong it (cursor.older ++ cursor.entry ∷ cursor.newer)
+          → IsAmong it (queue other) =
+        λ own. subst⁻¹ (IsAmong it) (ap queue own ∙ cursor.splits) in
+      elim (from_assigned queue id (cursor.older ++ (instead ++ cursor.newer)) other it found) [
+        | inl theirs ↦ inl (theirs.1,
+            λ same. theirs.0 (holds.apart other id it cursor.entry theirs.1 cursor_is_among same))
+        | inr (own, among) ↦ elim (among_parts it cursor.older (instead ++ cursor.newer) among) [
+          | inl older ↦ inl (mine own (among_front it cursor.older _ older),
+              λ same. omega (around.2 it cursor.entry older (inl refl)))
+          | inr rest ↦ elim (among_parts it instead cursor.newer rest) [
+            | inl new ↦ inr (own, new)
+            | inr newer ↦ inl (mine own (among_back it cursor.older _ (inr newer)),
+                λ same. omega (around.1.0 it newer))
+          ]
+        ]
+      ]
+
+  pub to_replaced : (instead : List Entry) (other : ThreadId) (it : Entry)
+      → IsAmong it (queue other)
+      → (it ≡ cursor.entry → IsAmong cursor.entry instead)
+      → IsAmong it (replaced cursor instead other)
+  to_replaced instead other it found kept =
+      to_assigned queue id (cursor.older ++ (instead ++ cursor.newer)) other it found λ own.
+        elim (among_parts it cursor.older (cursor.entry ∷ cursor.newer)
+          (subst (IsAmong it) cursor.splits own)) [
+            | inl older ↦ among_front it cursor.older _ older
+            | inr (inl same) ↦ among_back it cursor.older _ (
+                among_front it instead cursor.newer
+                  (subst⁻¹ (λ e. IsAmong e instead) same (kept same)))
+            | inr (inr newer) ↦
+                among_back it cursor.older _ (among_back it instead cursor.newer newer)
+          ]
+
+  pub queue_replaced : (instead : List Entry) (new_stores : List Store) (new_tags : Tags)
+      → IsSorted LandsBefore instead
+      → ((it : Entry) → IsAmong it instead → it.tag.due ≡ cursor.entry.tag.due)
+      → new_stores ≡ map store_of (cursor.older ++ (instead ++ cursor.newer))
+      → ((other : ThreadId) → new_tags other ≡ map tag_of (replaced cursor instead other))
+      → IsQueue (assigned buffers id new_stores) new_tags (replaced cursor instead)
+  queue_replaced instead new_stores _ sorted same_due has_stores has_tags =
+      let origin : (other : ThreadId) (it : Entry)
+          → IsAmong it (replaced cursor instead other)
+          → (old : Entry) × IsAmong old (queue other) × (it.tag.due ≡ old.tag.due) =
+        λ other it found. elim (from_replaced instead other it found) [
+          | inl old ↦ (it, old.0, refl)
+          | inr (own, new) ↦ (cursor.entry,
+              subst⁻¹ (λ owner. IsAmong cursor.entry (queue owner)) own cursor_is_among,
+              same_due it new)
+        ] in
+      record {
+        has_stores =
+            both_assigned (λ a b. a ≡ map store_of b) buffers queue id _
+              (cursor.older ++ (instead ++ cursor.newer)) holds.has_stores has_stores;
+        has_tags = has_tags;
+        sorted =
+            both_assigned (λ _ b. IsSorted LandsBefore b) queue queue id []
+              (cursor.older ++ (instead ++ cursor.newer)) holds.sorted
+              (sorted_joined LandsBefore cursor.older (instead ++ cursor.newer) around.0
+                (sorted_joined LandsBefore instead cursor.newer sorted around.1.1
+                  λ a b one two. omega (same_due a one, around.1.0 b two))
+                λ a b one two. elim (among_parts b instead cursor.newer two) [
+                  | inl new ↦ omega (same_due b new, around.2 a cursor.entry one (inl refl))
+                  | inr newer ↦ around.2 a b one (inr newer)
+                ]);
+        apart = λ one two a b first second same.
+            let x = origin one a first in
+            let y = origin two b second in
+            holds.apart one two x.0 y.0 x.1 y.1 (sym x.2 ∙ same ∙ y.2);
+      }
+
+  pub tags_replaced : (instead : List Entry) (list : List Tag)
+      → list ≡ map tag_of (cursor.older ++ (instead ++ cursor.newer))
+      → (other : ThreadId)
+      → assigned tags id list other ≡ map tag_of (replaced cursor instead other)
+  tags_replaced instead list =
+      both_assigned (λ a b. a ≡ map tag_of b) tags queue id list
+        (cursor.older ++ (instead ++ cursor.newer)) holds.has_tags
